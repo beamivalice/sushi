@@ -4,6 +4,8 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const model_mod = @import("../model.zig");
 const Trunk = @import("../trunk.zig").Trunk;
+const mtp_round = @import("../mtp_round.zig");
+const prefill_job = @import("../prefill_job.zig");
 
 /// One per format Sushi Cooler runs (`qwen4_cooler.formatOf`): the STQ toy, the served-geometry STQ cut a full-suite
 /// run names (`docs/testsuite.md`: only it reaches the served kernels' widths), and the BF16 tiny.
@@ -97,11 +99,11 @@ pub fn specTokensAt(a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, n: u32,
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     try xfm.resetCache();
-    var gen = try Generator.initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, xfm, &tok, ids, n, sampling, &.{}, specOptions(xfm, depth));
+    var gen = try prefill_job.initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, xfm, &tok, ids, n, sampling, &.{}, specOptions(xfm, depth));
     defer gen.deinit(a);
     var got: std.ArrayList(u32) = .empty;
     errdefer got.deinit(a);
-    while (try gen.nextMtp(a)) |r| {
+    while (try mtp_round.nextMtp(&gen, a)) |r| {
         defer a.free(r.tokens);
         try got.appendSlice(a, r.tokens);
     }

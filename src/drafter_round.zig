@@ -10,7 +10,10 @@
 //!   round's meter.
 const std = @import("std");
 const drafter_rows = @import("drafter_rows.zig");
+const decode_constraints = @import("decode_constraints.zig");
 const generate_mod = @import("generate.zig");
+const mtp_round = @import("mtp_round.zig");
+const spec_types = @import("spec_types.zig");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const mlx = @import("mlx.zig");
@@ -20,11 +23,11 @@ const mtp_plan = @import("mtp_plan.zig");
 const rp_mod = @import("reasoning_protocol.zig");
 const sampler = @import("sampler.zig");
 const Trunk = @import("trunk.zig").Trunk;
-const Constraint = generate_mod.Constraint;
+const Constraint = decode_constraints.Constraint;
 const DrafterStepResult = Generator.DrafterStepResult;
 const Generator = generate_mod.Generator;
-const isEosId = generate_mod.isEosId;
-const verifyArgmax = generate_mod.verifyArgmax;
+const isEosId = spec_types.isEosId;
+const verifyArgmax = spec_types.verifyArgmax;
 const arch_cooler = @import("arch/cooler.zig");
 const seen_penalty = @import("seen_penalty.zig");
 pub const RoundMeter = @import("round_meter.zig").RoundMeter;
@@ -119,7 +122,7 @@ pub fn Rounds(comptime A: type) type {
             const cap = @min(drafts.len, remaining -| 1, rows -| 1);
             const block: usize = arm.block;
             if (cap <= block) return 0;
-            const idx = try self.mtpLookupIndex(allocator);
+            const idx = try mtp_round.mtpLookupIndex(self, allocator);
             const match = idx.matchBest(t1, @intCast(cap)) orelse return 0;
             const available = idx.copyAvailable(t1, match, block);
             const width_cap = if (match.suffix >= mtp_lookup.STRONG_SUFFIX) cap else @min(cap, copy_narrow);
@@ -140,7 +143,7 @@ pub fn Rounds(comptime A: type) type {
             if (suspendedNarrowCap(self.xfm)) |vmax| cap = @min(cap, vmax);
             const extra = @min(cap -| rows, rows - 1);
             if (extra == 0) return rows;
-            const idx = try self.mtpLookupIndex(allocator);
+            const idx = try mtp_round.mtpLookupIndex(self, allocator);
             const match = idx.matchTail(ids[0..rows], @intCast(extra)) orelse return rows;
             if (match.suffix < rows - 1) return rows;
             @memcpy(ids[rows..][0..match.draft.len], match.draft);

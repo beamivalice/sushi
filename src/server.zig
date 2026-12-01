@@ -147,7 +147,7 @@ pub var after_drain_loop_for_test: ?*const fn () void = null;
 
 const io_util = @import("io_util.zig");
 const ws_mod = @import("ws.zig");
-const mtp_plan = @import("mtp_plan.zig");
+const decode_constraints = @import("decode_constraints.zig");
 const prefill_plan = @import("prefill_plan.zig");
 const sampler = @import("sampler.zig");
 
@@ -454,14 +454,14 @@ const THINK_BOUND_EARLY_STOP = "\n\nConsidering the limited time by the user, I 
 /// Arm a decode-time thinking bound for this request, or null when nothing
 /// bounds it (no budget, thinking off, markers not atomic). `forced` is
 /// allocated; the caller frees it after generation.
-pub fn armThinkBound(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer, prompt_ids: []const u32, enable_thinking: bool, budget: i32) ?mtp_plan.ThinkBound {
+pub fn armThinkBound(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer, prompt_ids: []const u32, enable_thinking: bool, budget: i32) ?decode_constraints.ThinkBound {
     if (budget < 0) return null;
     return thinkBoundWithBudget(allocator, lm, tok, prompt_ids, enable_thinking, @intCast(budget), true);
 }
 
 /// The bound a loop convicted inside a thought closes it with, built when the loop is
 /// convicted: a request carrying a `think_bound` from the start is refused DFlash2.
-pub fn loopCloseBound(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer, prompt_ids: []const u32, enable_thinking: bool) ?mtp_plan.ThinkBound {
+pub fn loopCloseBound(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer, prompt_ids: []const u32, enable_thinking: bool) ?decode_constraints.ThinkBound {
     return thinkBoundWithBudget(allocator, lm, tok, prompt_ids, enable_thinking, std.math.maxInt(u32), false);
 }
 
@@ -481,7 +481,7 @@ fn thinkBoundForced(allocator: std.mem.Allocator, tok: *const Tokenizer, chat_co
     return forced;
 }
 
-fn thinkBoundWithBudget(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer, prompt_ids: []const u32, enable_thinking: bool, budget: u32, announce: bool) ?mtp_plan.ThinkBound {
+fn thinkBoundWithBudget(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer, prompt_ids: []const u32, enable_thinking: bool, budget: u32, announce: bool) ?decode_constraints.ThinkBound {
     if (!enable_thinking or lm.handle == null) return null;
     const closer = atomicTokenId(allocator, tok, think_tags.BARE_THINK_CLOSER) orelse {
         if (announce) log.info("  reasoning budget {d}: think markers are not atomic tokens, delivery cap only\n", .{budget});
@@ -531,7 +531,7 @@ pub fn armCallForce(
     enable_thinking: bool,
     choice: tool_calls_mod.ToolChoice,
     tools_json: ?[]const u8,
-) ?generate_mod.CallForce {
+) ?decode_constraints.CallForce {
     const name: ?[]const u8 = switch (choice) {
         .auto, .none => return null,
         .required => null,
@@ -545,7 +545,7 @@ pub fn armCallForce(
     defer text.deinit(allocator);
     const closer = atomicTokenId(allocator, tok, think_tags.BARE_THINK_CLOSER);
     const opener = atomicTokenId(allocator, tok, think_tags.BARE_THINK_OPENER);
-    const phase: generate_mod.CallForce.Phase = if (promptOpensThink(allocator, tok, prompt_ids)) blk: {
+    const phase: decode_constraints.CallForce.Phase = if (promptOpensThink(allocator, tok, prompt_ids)) blk: {
         if (closer == null) {
             log.info("  [tool-choice] forced call is prompt-only: the think closer is not one token\n", .{});
             return null;
@@ -2972,7 +2972,7 @@ pub fn handleChatCompletions(
     // Build grammar-constrained sampling state if a JSON schema was supplied.
     // Lifetime is scoped to this request — the SchemaConstraint must NOT be
     // moved (the embedded Constraint holds pointers into it).
-    var sc: generate_mod.SchemaConstraint = undefined;
+    var sc: decode_constraints.SchemaConstraint = undefined;
     var sc_init = false;
     defer if (sc_init) sc.deinit();
 

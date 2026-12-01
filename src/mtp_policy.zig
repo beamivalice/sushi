@@ -4,10 +4,10 @@ const depth_bounds = @import("mtp_depth_bounds.zig");
 const generate_mod = @import("generate.zig");
 const spec_types = @import("spec_types.zig");
 const group_cost = @import("mtp_group_cost.zig");
-const mtp_round = @import("mtp_round.zig");
 const group_planner = @import("mtp_group_planner.zig");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
+const mtp_lookup = @import("mtp_lookup.zig");
 const mtp_mod = @import("mtp.zig");
 const round_cost = @import("round_cost.zig");
 const sampler = @import("sampler.zig");
@@ -19,7 +19,21 @@ const registry = @import("arch/registry.zig");
 const Generator = generate_mod.Generator;
 const MtpHeadRef = generate_mod.MtpHeadRef;
 const MtpWidthTrial = round_cost.TrialSchedule;
-const mtpRoundOff0 = Generator.mtpRoundOff0;
+const MtpEvCosts = spec_types.MtpEvCosts;
+const MTP_EV_DEFAULT_COSTS = spec_types.MTP_EV_DEFAULT_COSTS;
+const MtpRoundPlan = spec_types.MtpRoundPlan;
+const MtpTrace = spec_types.MtpTrace;
+const MtpRegime = spec_types.MtpRegime;
+const MtpAdaptiveVote = spec_types.MtpAdaptiveVote;
+const MtpAdaptiveArm = spec_types.MtpAdaptiveArm;
+const MtpAdaptiveAction = spec_types.MtpAdaptiveAction;
+const MtpAdaptive = spec_types.MtpAdaptive;
+const MTP_DEPTH_WINDOW = spec_types.MTP_DEPTH_WINDOW;
+const MTP_EV_PRIOR = spec_types.MTP_EV_PRIOR;
+const MTP_ADAPTIVE_CONFIRM = spec_types.MTP_ADAPTIVE_CONFIRM;
+const mtpAdaptiveEnabled = spec_types.mtpAdaptiveEnabled;
+const mtpPinnedDepth = spec_types.mtpPinnedDepth;
+const mtpRoundOff0 = spec_types.mtpRoundOff0;
 const readEnvBool = spec_types.readEnvBool;
 const testing = std.testing;
 
@@ -37,16 +51,33 @@ pub fn mtpAdaptiveModelOk(self: *const Generator) bool {
 /// per-request `enable_mtp:false` on a calibrated checkpoint is the cleanest serial sample.
 pub fn serialCellWanted(self: *const Generator) bool {
     if (!mtpAdaptiveSerialEnabled() or !mtpCostTableEnabled()) return false;
-    if (!self.mtpAdaptiveModelOk()) return false;
+    if (!mtpAdaptiveModelOk(self)) return false;
     // Not whether the head is loaded: the weights load with the trunk even under `--no-mtp`.
     if (!self.model_has_mtp) return false;
     return mtpAdaptiveKvEligible(self.mtpKvLen(), mtpAdaptiveMinKvFor(&self.xfm.config));
 }
 
+/// Inter-tick wall clock for the table's serial cell (twin of `mtpRegimeWallMs`). Null on the first read of a block,
+/// and across other work of the scheduler's loop (a prefill chunk).
+pub fn mtpSerialWallMs(self: *Generator) ?f32 {
+    const ns = self.mtp_serial_clock.lap(self.timer.read(), self.work_epoch) orelse return null;
+    return @as(f32, @floatFromInt(ns)) / @as(f32, std.time.ns_per_ms);
+}
+
+/// End a round that stays out of the cost table. The regime clock runs from
+/// the last observed round, so an unobserved round must end the interval too.
+pub fn mtpRoundUntimed(self: *Generator) void {
+    // Across an epoch move the clock stops: the next round times itself.
+    const now = self.timer.read();
+    if (self.mtp_regime_clock.read(now, self.work_epoch) != null) self.mtp_regime_clock.start(now, self.work_epoch) else self.mtp_regime_clock.stop();
+    self.mtp_serial_clock.stop();
+    self.mtp_serial_warm = 0;
+}
+
 /// Fold one plain serial decode token into the model's serial cell. The first
 /// `MTP_ADAPTIVE_PROBE_WARM` ticks of a block are transitions; contention restarts the clock.
 pub fn observeSerialTick(self: *Generator) void {
-    if (!self.serialCellWanted()) {
+    if (!serialCellWanted(self)) {
         self.mtp_serial_clock.stop();
         self.mtp_serial_warm = 0;
         return;
@@ -56,7 +87,7 @@ pub fn observeSerialTick(self: *Generator) void {
         self.mtp_serial_warm = 0;
         return;
     }
-    const ms = self.mtpSerialWallMs() orelse return;
+    const ms = mtpSerialWallMs(self) orelse return;
     const warm = self.mtp_serial_warm < MTP_ADAPTIVE_PROBE_WARM;
     if (warm) self.mtp_serial_warm += 1;
     _ = self.xfm.spec.round_cost.observeSerial(self.mtpKvLen(), ms, true, warm);
@@ -150,7 +181,7 @@ pub fn mtpRoundEndObserve(self: *Generator, m: u32, tokens: u32, two_chunk: bool
     // ends warmup was still the legacy controller's (a w2 sample there
     // anchored the table at 2 on the M4 base 9B).
     const ev_planned = self.mtp_ev_rounds > MTP_EV_WARMUP_ROUNDS;
-    const wall = if (post_warmup) self.mtpRegimeWallMs(round_ms) else round_ms;
+    const wall = if (post_warmup) mtpRegimeWallMs(self, round_ms) else round_ms;
     self.mtp_round_log.add(m, wall);
     const tok: f32 = @floatFromInt(tokens);
     if (post_warmup and self.spec_cost_solo and !width_trial and !epoch_moved) mtpRegimeObserve(&self.mtp_regime, two_chunk, m_lo, wall, tok);
@@ -168,8 +199,8 @@ pub fn mtpRoundEndObserve(self: *Generator, m: u32, tokens: u32, two_chunk: bool
     self.spec_round_prev_two_chunk = two_chunk;
     // The realized price of speculation for this request (every non-trial round, extension
     // included). Gated with its one consumer, `mtpAdaptiveVoteFor`.
-    if (post_warmup and self.spec_cost_solo and !epoch_moved and self.mtpAdaptiveModelOk()) self.mtp_price.observe(wall, tok, width_trial);
-    self.specObserveRound(m, wall, tok, ev_planned and !two_chunk, shape_changed);
+    if (post_warmup and self.spec_cost_solo and !epoch_moved and mtpAdaptiveModelOk(self)) self.mtp_price.observe(wall, tok, width_trial);
+    specObserveRound(self, m, wall, tok, ev_planned and !two_chunk, shape_changed);
 }
 
 /// Feed the model's round-cost table (`Trunk.spec.round_cost`, shared
@@ -451,21 +482,6 @@ pub fn mtpChainLogConf(confs: []const f32) f32 {
     return sum;
 }
 
-/// Adaptive (EV) controller gate — DEFAULT ON. SUSHI_MTP_ADAPTIVE=0
-/// reverts to the fixed-depth windowed controller for same-boot A/Bs.
-pub var mtp_adaptive_cache: ?bool = null;
-
-pub fn mtpAdaptiveEnabled() bool {
-    if (mtp_adaptive_cache) |v| return v;
-    var on = true;
-    if (std.c.getenv("SUSHI_MTP_ADAPTIVE")) |p| {
-        const val = std.mem.span(p);
-        if (val.len > 0 and val[0] == '0') on = false;
-    }
-    mtp_adaptive_cache = on;
-    return on;
-}
-
 pub fn mtpTraceOn() bool {
     return mtpTraceEnabled();
 }
@@ -655,18 +671,6 @@ pub fn mtpRegimeForceAt(r: *MtpRegime, round_idx: u32) ?bool {
     return majority;
 }
 
-/// Per-round draft plan. Fixed mode (and EV warmup): today's adaptive
-/// depth, no extension — byte-identical round shape to the legacy path.
-/// Post-warmup EV mode: the pure plan over the acceptance EMAs, with the
-/// base-depth climb damped to one step per round and two-chunk plans
-/// gated by the extension dry-spell policy.
-/// `--mtp-min-depth n --mtp-max-depth n`: every round drafts exactly n, the
-/// EV/windowed controllers never demote or disable — the per-index
-/// acceptance meter (`acc_idx=` on the trace line) and the byte bar's mode.
-pub fn mtpPinnedDepth() ?u32 {
-    return depth_bounds.active.pinned();
-}
-
 /// A plan held inside the depth range: the EV argmax may sit outside it.
 pub fn mtpPlanInBounds(plan: MtpRoundPlan, lo: u32, hi: u32) MtpRoundPlan {
     var p = plan;
@@ -679,14 +683,19 @@ pub fn mtpPlanInBounds(plan: MtpRoundPlan, lo: u32, hi: u32) MtpRoundPlan {
 /// Drafts per round whose verify rows stay byte-identical to serial decode: an arch whose verify keeps a decode row's
 /// arithmetic only to `arch_state.verifyRowsMax` rows never plans past it; another arch's rows are row-identical at any
 /// width up to `MAX_DEPTH`.
-pub fn mtpVerifyDraftsMax(config: *const @import("model.zig").ModelConfig) u32 {
+pub fn mtpVerifyDraftsMax(config: *const model_mod.ModelConfig) u32 {
     return if (arch_state.verifyRowsMax(config)) |rows| @intCast(rows - 1) else mtp_mod.MAX_DEPTH;
+}
+
+/// A lookup's drafts are verify rows too, so MiMo's stop at its decode-row budget.
+pub fn mtpLookupDraftCap(config: *const model_mod.ModelConfig) u32 {
+    return @min(mtp_lookup.MAX_DRAFT_STRONG, mtpVerifyDraftsMax(config));
 }
 
 /// The widest drafts a round of the load verifies, which its warm compiles: the MTP head's depth cap `depth_cap`, or
 /// a prompt-lookup chain's (`--mtp-max-depth` holds both), never past the rows a verify keeps at their decode bits.
-pub fn mtpWarmVerifyCap(config: *const @import("model.zig").ModelConfig, depth_cap: u32) u32 {
-    const lookup = depth_bounds.lookupCap(@import("mtp_round.zig").mtpLookupDraftCap(config), depth_bounds.active);
+pub fn mtpWarmVerifyCap(config: *const model_mod.ModelConfig, depth_cap: u32) u32 {
+    const lookup = depth_bounds.lookupCap(mtpLookupDraftCap(config), depth_bounds.active);
     return @min(@max(depth_cap, lookup), mtpVerifyDraftsMax(config));
 }
 
@@ -808,10 +817,6 @@ pub fn mtpAdaptiveSerialEnabled() bool {
     return on;
 }
 
-/// Drift between the head's position bookkeeping and what its next forward demands
-/// (`pos_offset == pos_base + seq_offset`; `seq_offset == 0` re-seeds). 0 = in sync.
-pub const mtpHeadPositionDrift = spec_types.headPositionDrift;
-
 /// The drift the next round would hit. A serial block advances the trunk while the head's
 /// `seq_offset` stays put. Null = no head state.
 pub fn mtpHeadDriftNow(self: *const Generator) ?i64 {
@@ -876,11 +881,11 @@ pub fn mtpAdaptiveArchEligible(self: *const Generator) bool {
 pub fn mtpAdaptiveSerialStep(self: *Generator, m_lo: u32, kv_len: u32) bool {
     // Read after the plan (m_lo is the width it prices) and before the width trial.
     if (mtpAdaptiveSerialEnabled() and mtpCostTableEnabled() and
-        self.mtpAdaptiveArchEligible() and
+        mtpAdaptiveArchEligible(self) and
         mtpAdaptiveKvEligible(kv_len, mtpAdaptiveMinKvFor(&self.xfm.config)))
     {
         const t = &self.xfm.spec.round_cost;
-        const b = self.mtpAdaptiveBucket(kv_len);
+        const b = mtpAdaptiveBucket(self, kv_len);
         const table_ms_tok = t.msPerTok(m_lo, b);
         const window_ms_tok = self.mtp_price.msPerTok();
         const serial_ms = t.serialMsPerTok(b);
@@ -888,7 +893,7 @@ pub fn mtpAdaptiveSerialStep(self: *Generator, m_lo: u32, kv_len: u32) bool {
         const prev_bucket = self.mtp_adaptive.bucket;
         const prev_arm = self.mtp_adaptive.arm;
         const action = self.mtp_adaptive.round(self.mtp_ev_rounds, b, vote, MTP_ADAPTIVE_CONFIRM);
-        self.mtpAdaptiveSyncWindow(prev_bucket, prev_arm);
+        mtpAdaptiveSyncWindow(self, prev_bucket, prev_arm);
         if (action == .to_serial) {
             // The round under construction still runs; the switch takes effect next tick.
             log.info(
@@ -903,7 +908,7 @@ pub fn mtpAdaptiveSerialStep(self: *Generator, m_lo: u32, kv_len: u32) bool {
         }
         // Nothing to decide with: teach the bucket a serial token, once.
         const idle = self.mtp_serial_left == 0 and self.mtp_serial_exit == .none;
-        if (mtpSerialProbeArm(t, b, self.spec_cost_solo, idle, self.mtpAdaptiveHeadMayResume(), mtpSerialProbeUseful(window_ms_tok))) |own| {
+        if (mtpSerialProbeArm(t, b, self.spec_cost_solo, idle, mtpAdaptiveHeadMayResume(self), mtpSerialProbeUseful(window_ms_tok))) |own| {
             self.mtp_serial_left = MTP_ADAPTIVE_PROBE_TOKENS;
             log.info(
                 "  [mtp] adaptive: bucket {s} has no serial cell -> probing {d} serial tokens\n",
@@ -915,16 +920,70 @@ pub fn mtpAdaptiveSerialStep(self: *Generator, m_lo: u32, kv_len: u32) bool {
     return false;
 }
 
+/// Target temperatures at or below this are sharp enough that the head's argmax
+/// matches or beats a sampled proposal. Above it, the target is flat enough that
+/// argmax misses mass and sampled proposals win.
+pub const MTP_SAMPLED_PROPOSAL_MIN_TEMP: f32 = 0.5;
+pub const MTP_DRAFT_TEMP: f32 = 0.6;
+pub const MTP_DRAFT_TOP_P: f32 = 0.95;
+pub const MTP_DRAFT_TOP_K: u32 = 20;
+
+/// Whether a round draws every draft and verify row from the engine's keyed draw
+/// of the position they predict (`self.sampling.draw` being the round's first).
+pub fn mtpDrawsAtPositions(self: *const Generator) bool {
+    return self.sampling.draw_root != null;
+}
+
+/// Whether a round's draft chain keeps each draft's proposal probabilities (`q_probs`): sampled drafts not drawn at
+/// positions. The planner's price key reads the same answer (`mtp_policy.mtpPlannerMode`), or it prices no round.
+pub fn mtpKeepsDraftProbs(draft: sampler.SamplingParams, draws_at_positions: bool) bool {
+    return !sampler.isGreedyTemperature(draft.temperature) and !draws_at_positions;
+}
+
+/// Whether this request's draft proposal stays greedy: greedy targets, sharp targets, or top_k == 1
+/// whose filtered p is one-hot, so its argmax proposal is already optimal.
+/// A greedy target keeps the argmax proposal (the temp-0 identity contract); a sampled
+/// target proposes from the draft sampler, where `min(1, p[argmax])` collapses on a flat row.
+pub fn mtpDraftGreedyFor(target: sampler.SamplingParams) bool {
+    return target.temperature <= MTP_SAMPLED_PROPOSAL_MIN_TEMP or target.top_k == 1;
+}
+
+pub fn mtpDraftTempFor(config: *const model_mod.ModelConfig) f32 {
+    return (arch_config.facts(config) orelse arch_config.Facts{}).mtp_draft_temp orelse MTP_DRAFT_TEMP;
+}
+
+/// Draft-proposal sampler for a round: greedy targets keep greedy drafts
+/// (temp-0 identity), and stochastic targets draw from a FIXED sharpened
+/// proposal (temp 0.6, top_p 0.95, top_k 20) — matching oMLX Lightning's
+/// `_DRAFT_SAMPLER_*`.
+pub fn mtpDraftSamplingFor(target: sampler.SamplingParams, force_greedy: bool, draft_temp: f32) sampler.SamplingParams {
+    var d = target;
+    if (force_greedy or sampler.isGreedyTemperature(target.temperature)) {
+        d.temperature = 0.0;
+        return d;
+    }
+    d.temperature = draft_temp;
+    d.top_p = MTP_DRAFT_TOP_P;
+    d.top_k = MTP_DRAFT_TOP_K;
+    return d;
+}
+
+/// This request's draft sampler: the per-request proposal mode and the loaded family's draft temperature, resolved
+/// in ONE place so no call site can read a different proposal than the one the verify's q came from.
+pub fn mtpDraftSampling(self: *const Generator) sampler.SamplingParams {
+    return mtpDraftSamplingFor(self.sampling, mtpDraftGreedyFor(self.sampling), mtpDraftTempFor(&self.xfm.config));
+}
+
 /// One debug line per planned round with every input the planner read.
 pub fn mtpPlannerMode(self: *const Generator) u8 {
     const head = self.mtp orelse return 0;
-    return plannerModeFor(head.canRerankDrafts(), self.mtpDraftSampling(), self.mtpDrawsAtPositions(), !sampler.isGreedyTemperature(self.sampling.temperature));
+    return plannerModeFor(head.canRerankDrafts(), mtpDraftSampling(self), mtpDrawsAtPositions(self), !sampler.isGreedyTemperature(self.sampling.temperature));
 }
 
 /// The sampling mode a planner key names: the mode its round records (`mtp_tick.observeGroupRound`), whose proposal bit
 /// is the chain's kept probabilities.
 pub fn plannerModeFor(rerank: bool, draft: sampler.SamplingParams, draws_at_positions: bool, stochastic: bool) u8 {
-    return group_cost.GroupShape.samplingMode(rerank, false, mtp_round.mtpKeepsDraftProbs(draft, draws_at_positions), stochastic);
+    return group_cost.GroupShape.samplingMode(rerank, false, mtpKeepsDraftProbs(draft, draws_at_positions), stochastic);
 }
 
 pub fn mtpPlannerObserve(self: *Generator, observed: u32, accepted: u32) void {
@@ -945,7 +1004,7 @@ pub fn mtpRoundPlan(self: *Generator) MtpRoundPlan {
     if (group_planner.enabled()) if (self.mtp_planner_width) |width| {
         return .{ .m_lo = width, .m_hi = width, .tau_ln = 0 };
     };
-    var plan = self.mtpRoundPlanTraced();
+    var plan = mtpRoundPlanTraced(self);
     if (self.mtp_group_cap > 0) {
         plan.m_lo = @min(plan.m_lo, self.mtp_group_cap);
         plan.m_hi = @min(plan.m_hi, self.mtp_group_cap);
@@ -954,13 +1013,13 @@ pub fn mtpRoundPlan(self: *Generator) MtpRoundPlan {
 }
 
 pub fn mtpRoundPlanTraced(self: *Generator) MtpRoundPlan {
-    if (!log.isDebug()) return self.mtpRoundPlanInner();
+    if (!log.isDebug()) return mtpRoundPlanInner(self);
     const disabled_before = self.spec_disabled_runtime;
     const serial_left_before = self.mtp_serial_left;
-    const plan = self.mtpRoundPlanInner();
+    const plan = mtpRoundPlanInner(self);
     const kv_len = self.mtpKvLen();
     const t = &self.xfm.spec.round_cost;
-    const b = self.mtpAdaptiveBucket(kv_len);
+    const b = mtpAdaptiveBucket(self, kv_len);
     const src = MtpCostSource.init(self.mtp_ev_costs, kv_len, if (mtpCostTableEnabled()) t else null);
     const serial_step: []const u8 = if (!disabled_before and self.spec_disabled_runtime)
         "switch"
@@ -1047,7 +1106,7 @@ pub fn mtpRoundPlanInner(self: *Generator) MtpRoundPlan {
         const d = depth_bounds.clampWidth(self.mtp_depth_current, depth_bounds.floorFor(depth_bounds.active, cap), cap);
         self.mtp_ev_m_lo_prev = d;
         // Independent of the depth controller's kill switch and warmup.
-        _ = self.mtpAdaptiveSerialStep(d, kv_len);
+        _ = mtpAdaptiveSerialStep(self, d, kv_len);
         return .{ .m_lo = d, .m_hi = d, .tau_ln = 0.0 };
     }
     const src = MtpCostSource.init(self.mtp_ev_costs, kv_len, if (mtpCostTableEnabled()) &self.xfm.spec.round_cost else null);
@@ -1095,7 +1154,7 @@ pub fn mtpRoundPlanInner(self: *Generator) MtpRoundPlan {
             plan.tau_ln = 0.0;
         }
     }
-    if (self.mtpAdaptiveSerialStep(plan.m_lo, kv_len)) return plan;
+    if (mtpAdaptiveSerialStep(self, plan.m_lo, kv_len)) return plan;
     // Width trial: a single-chunk round at the width the table needs
     // next (`mtpWidthTrialTarget`), one 2-round block per period. Never
     // inside a regime trial block (that block is the regime's own
@@ -1212,7 +1271,7 @@ pub fn updateMtpEvRound(self: *Generator, drafted: u32, accepted: u32) void {
     self.mtp_ev_rounds += 1;
     if (mtpPinnedDepth() != null) return;
     if (self.mtp_ev_rounds <= MTP_EV_WARMUP_ROUNDS) {
-        self.updateMtpDepth(drafted, accepted);
+        updateMtpDepth(self, drafted, accepted);
         // Warmup may evaluate several depths. None of that mixed evidence
         // belongs in the post-warmup depth-one sticky-disable window.
         if (self.mtp_ev_rounds == MTP_EV_WARMUP_ROUNDS) self.mtp_window_idx = 0;
@@ -1282,8 +1341,6 @@ pub fn mtpTraceRoundEnd(self: *Generator, m: u32, accepted: u32, m_lo: u32) void
 // depth 2 (1.45× AR). A windowed controller demotes/promotes between
 // depths and only disables outright when even depth 1 can't pay for its
 // verify overhead.
-pub const MTP_DEPTH_WINDOW: u32 = 16; // rounds in the moving window
-
 pub const MTP_DEPTH_SWITCH_WARMUP: u32 = 5; // rounds before re-evaluating after a switch
 
 // Thresholds assume the capture-based rollback (no re-forward on partial
@@ -1330,17 +1387,6 @@ pub const MTP_EV_WARMUP_ROUNDS: u32 = 10;
 /// single unlucky round move the plan.
 pub const MTP_EV_EMA_BETA: f32 = 0.15;
 
-/// Optimistic prior for unobserved indices. Deliberately ABOVE the
-/// measured average per-draft rate (~77%): a deep index is only ever
-/// observed when extension fires, and on this cost surface the
-/// break-even conditional acceptance for a ramp position is ~0.78 — a
-/// realistic prior would sit razor-under it and extension would never
-/// get its first trial (measured live: ext_rounds=0 on a pure-echo
-/// workload). The tau gate (only near-perfect-confidence rounds extend)
-/// plus demote-fast EMAs bound the cost of an optimistic trial to a few
-/// rounds.
-pub const MTP_EV_PRIOR: f32 = 0.85;
-
 /// Clamp band for the extension confidence threshold.
 pub const MTP_EV_TAU_MIN: f32 = 0.05;
 
@@ -1353,93 +1399,6 @@ pub const MTP_EV_TAU_MAX: f32 = 0.95;
 /// keeps fully-cold EMAs collapsed on every cost profile (cold best_r:
 /// generic 1.00, G17-NAX 1.07/1.08).
 pub const MTP_EV_EXPLORE_MIN_R: f32 = 1.10;
-
-/// Round-cost model in units of the fixed round cost (verify-forward
-/// floor + round eval/read + commit ≈ 1.0 ≈ 32 ms on the 27B since the
-/// deferred history append). Ratios are machine-stable where absolute ms
-/// are not. Refit via SUSHI_MTP_TRACE on a 27B GDN trunk (M4 Max,
-/// 2026-07-13, saturated fixed depths, same-session sweep AFTER the
-/// deferred-append round shape landed): T(1)=42.0, T(3)=62.6,
-/// T(6)=111.6, T(7)=114.9 ms — the surface is PIECEWISE: ~10.3 ms
-/// marginal per position in the flat verify region (seq <= 4), ~16.3
-/// ms/pos for positions 4-6, and position 7 nearly free (+3.3 ms —
-/// verify seq 8 rides the same row tile as 5-7), averaged into
-/// per_pos_hi. ATTRIBUTION (a GDN-vs-qmm microbench): the ladder is ~90% qmm
-/// ROW-COUNT cost — the
-/// GDN recurrence kernel is nearly flat over verify widths (0.13→0.26 ms
-/// per dispatch, T 2→64) and contributes <1 ms/round; the earlier
-/// "GDN sequential width ramp" reading was a mis-attribution.
-/// The old linear ~1.5 ms/pos model came from a depth-6 run whose
-/// windowed controller was silently demoting underneath — never fit
-/// costs from a run whose realized m_avg you didn't check.
-pub const MtpEvCosts = struct {
-    draft: f32, // one sequential MTP-head step (fwd + draft lm_head)
-    per_pos_lo: f32, // marginal verify+capture per position, flat region
-    per_pos_hi: f32, // ... beyond flat_max (qmm row-tile ramp)
-    flat_max: u32, // last draft index in the flat verify region
-    sync: f32, // the chunk-A confidence read-back
-    /// First draft depth whose verify forward lands on the M5 NAX tile.
-    /// Zero disables the third region. Depth k verifies k+1 rows, so the
-    /// default NAX M=8 takeover starts at draft position 7.
-    nax_from: u32 = 0,
-    per_pos_nax: f32 = 0.0,
-    /// Serial-floor cost in ms at kv ~= 0 (the probe's width-1 rung).
-    /// Zero — every hand-typed table — makes the kv term below a no-op,
-    /// so the tables keep behaving exactly as they did.
-    floor_ms: f32 = 0,
-    /// Context length the marginals above were FITTED AT. The kv term
-    /// scales relative to THIS, not to zero: refit #4 was measured at 8K,
-    /// so its 0.20 already contains 8K of KV read and re-scaling it from
-    /// a kv~=0 floor would discount it twice. Zero = unknown, which
-    /// disables the kv term for that surface rather than guessing.
-    kv_ref_tokens: u32 = 0,
-    /// Learned per-KV-token round cost B (ms/token), the term that makes
-    /// wide speculation approach FREE at long context.
-    ///
-    /// A verify forward of width k reads the weights once and the KV
-    /// once, both SHARED across all k query rows; only arithmetic scales
-    /// with k. So T(k, L) ~= W + B*L + C(k) and T(k,L)/T(1,L) -> 1 as L
-    /// grows: the optimal width RISES with context, and every constant
-    /// this controller ever shipped was fitted at ONE context length.
-    /// Learned online rather than probed — a boot probe measures at
-    /// kv ~= 0, where B is invisible, and probing it would mean
-    /// allocating a 32k KV cache purely to time it.
-    kv_ms_per_token: f32 = 0,
-};
-
-/// 2026-08-15 refit #4, AFTER the hd-256 causal sdpa split
-/// (`splitCausalSdpa` — dense verify q 6..9 now rides the vector path,
-/// invalidating the ramp the old hi partially priced): same-session
-/// saturated ECHO sweep, Jundot oQ4e 27B @8K cold reps
-/// (prefix cache off), M4 Max, SUSHI_MTP_ADAPTIVE=0 forced
-/// depths, saturated (m_avg==N) trace windows only — T(1)=44.6,
-/// T(2)=51.0, T(3)=59.2, T(4)=68.2, T(6)=95.4, T(8)=142.3 ms → floor
-/// ≈ 38.2 ms. Composite marginals in floor units: k<=4 ≈ 0.20 (6.4-9.0
-/// ms/pos — flat_max moves 3 → 4, the old hi over-priced k4 at 0.34 and
-/// under-drafted it on moderate content), k5-6 ≈ 0.36 (13.6 ms/pos),
-/// k7-8 ≈ 0.62 (23.5 ms/pos — the plain-SIMD verify-qmm register cliff
-/// at M 8/9, expressed through the generic third region; only reachable
-/// when --mtp-max-depth forces past the generic cap of 6). The G17 NAX
-/// tables below predate the sdpa split — refit them on an M5 when one
-/// is available. draft/verify split not separately identifiable; only
-/// the sums enter the controller.
-/// (Refit #3, 2026-07-22, post round-pipelining, for the record:
-/// T(1)=45.4, T(2)=53.3 → .10/.10/.24@3/.01 on a ~37.9 ms floor.
-/// Refit #2, 2026-07-13, post-verify-qmm: T(1)=44.6, T(3)=54.4,
-/// T(6)=89.9 → .06/.06/.24/.02 on a ~40 ms floor.)
-pub const MTP_EV_DEFAULT_COSTS: MtpEvCosts = .{ .draft = 0.10, .per_pos_lo = 0.10, .per_pos_hi = 0.26, .flat_max = 4, .sync = 0.01, .nax_from = 7, .per_pos_nax = 0.52 };
-
-/// One round's draft plan. `m_hi > m_lo` means "pay the chunk-A sync and
-/// extend to m_hi when the chain log-confidence clears tau_ln".
-pub const MtpRoundPlan = struct {
-    m_lo: u32,
-    m_hi: u32,
-    tau_ln: f32,
-    /// A width-trial round (single-chunk at m_lo+1, measuring the round
-    /// cost table): skipped by the regime gate, which compares shapes
-    /// at ONE base depth.
-    width_trial: bool = false,
-};
 
 /// Smallest marginal the table may report, in floor units: a measured
 /// pair that reads a wider round CHEAPER is noise, and a non-positive
@@ -1521,89 +1480,6 @@ pub const MtpCostSource = struct {
     }
 };
 
-/// Per-phase wall-time accumulator behind SUSHI_MTP_TRACE=1. Pure
-/// bookkeeping; `nextMtp` stamps phases with a Stopwatch and emits one
-/// summary line every LOG_EVERY rounds. Zero cost when the env is absent
-/// (every stamp is guarded on the cached env check).
-pub const MtpTrace = struct {
-    pub const LOG_EVERY: u32 = 32;
-    pub const Phase = enum(u4) { draft, sync, ext, verify, corr, eval, hist, commit, predraft, gap };
-    pub const N_PHASES = @typeInfo(Phase).@"enum".field_names.len;
-    // Sub-laps attribute time inside a phase and are not a partition of it: a group's build lap is
-    // stamped into every row while each row's `verify` carries only its own share.
-    pub const Sub = enum(u3) { build, ple, ple_sync, dispatch, wait, chain };
-    pub const N_SUBS = @typeInfo(Sub).@"enum".field_names.len;
-
-    rounds: u32 = 0,
-    ns: [N_PHASES]u64 = @splat(0),
-    sub_ns: [N_SUBS]u64 = @splat(0),
-    drafted: u64 = 0,
-    accepted: u64 = 0,
-    extended: u32 = 0,
-    /// Per draft index: rounds that drafted index i / accepted it.
-    drafted_idx: [mtp_mod.MAX_DEPTH]u32 = @splat(0),
-    accepted_idx: [mtp_mod.MAX_DEPTH]u32 = @splat(0),
-
-    pub fn add(self: *MtpTrace, phase: Phase, dur_ns: u64) void {
-        self.ns[@backingInt(phase)] += dur_ns;
-    }
-
-    pub fn addSub(self: *MtpTrace, sub: Sub, dur_ns: u64) void {
-        self.sub_ns[@backingInt(sub)] += dur_ns;
-    }
-
-    /// Close one round; true when a summary line is due (caller logs,
-    /// then calls reset()).
-    pub fn endRound(self: *MtpTrace, drafted_n: u32, accepted_n: u32, was_extended: bool) bool {
-        self.rounds += 1;
-        self.drafted += drafted_n;
-        self.accepted += accepted_n;
-        if (was_extended) self.extended += 1;
-        var i: usize = 0;
-        while (i < drafted_n and i < mtp_mod.MAX_DEPTH) : (i += 1) {
-            self.drafted_idx[i] += 1;
-            if (i < accepted_n) self.accepted_idx[i] += 1;
-        }
-        return self.rounds >= LOG_EVERY;
-    }
-
-    /// `a0/a1/...` acceptance per drafted index (only indices ever drafted).
-    pub fn accIdxStr(self: *const MtpTrace, buf: []u8) []const u8 {
-        var w: std.Io.Writer = .fixed(buf);
-        var i: usize = 0;
-        while (i < mtp_mod.MAX_DEPTH and self.drafted_idx[i] > 0) : (i += 1) {
-            w.print("{s}{d:.2}", .{ if (i == 0) "" else "/", @as(f64, @floatFromInt(self.accepted_idx[i])) / @as(f64, @floatFromInt(self.drafted_idx[i])) }) catch break;
-        }
-        return w.buffered();
-    }
-
-    pub fn avgMs(self: *const MtpTrace, phase: Phase) f64 {
-        if (self.rounds == 0) return 0.0;
-        return @as(f64, @floatFromInt(self.ns[@backingInt(phase)])) /
-            (@as(f64, @floatFromInt(self.rounds)) * 1e6);
-    }
-
-    pub fn subAvgMs(self: *const MtpTrace, sub: Sub) f64 {
-        if (self.rounds == 0) return 0.0;
-        return @as(f64, @floatFromInt(self.sub_ns[@backingInt(sub)])) /
-            (@as(f64, @floatFromInt(self.rounds)) * 1e6);
-    }
-
-    pub fn totalAvgMs(self: *const MtpTrace) f64 {
-        if (self.rounds == 0) return 0.0;
-        var total: u64 = 0;
-        for (self.ns) |v| total += v;
-        return @as(f64, @floatFromInt(total)) / (@as(f64, @floatFromInt(self.rounds)) * 1e6);
-    }
-
-    // Profilers parse the phase summary as one run from `rounds=` to `acc_idx=`; new fields go behind it.
-    pub const LINE_FMT = "  [mtp-trace] rounds={d} avg_ms draft={d:.2} sync={d:.2} ext={d:.2} verify={d:.2} corr={d:.2} eval={d:.2} hist={d:.2} commit={d:.2} predraft={d:.2} gap={d:.2} total={d:.2} | m_avg={d:.2} acc_avg={d:.2} ext_rate={d:.2} acc_idx={s} | sub_ms build={d:.2} ple={d:.2} ple_sync={d:.2} dispatch={d:.2} wait={d:.2} chain={d:.2}\n";
-
-    pub fn reset(self: *MtpTrace) void {
-        self.* = .{};
-    }
-};
-
 pub const SubLap = struct {
     watch: ?io_util.Stopwatch,
 
@@ -1666,51 +1542,6 @@ pub const MTP_EXT_SYNC_BUDGET: f32 = 0.30;
 /// paired with the seed-on-first-sample rule so warmup fills them cleanly.
 pub const MTP_EV_COST_BETA: f32 = 0.10;
 
-/// Measured ms-per-emitted-token of the two round SHAPES the EV plan can
-/// take: a two-chunk plan (extension considered, sync paid whether or not
-/// it fires) against a single-chunk plan at m_lo. Throughput is tokens
-/// over round cost, and both halves are observable per round — no cost
-/// surface, no units. The hand-fitted marginals can only say whether the
-/// extension's VERIFY pays; they cannot see that on an M4 base the whole
-/// two-chunk round runs 17.4 ms/token against 14.4 single (cap 5+ lost
-/// 17% to cap 4 on echo) while on an M4 Max the same shape is a wash.
-pub const MtpRegime = struct {
-    two_ms: f32 = 0,
-    two_tok: f32 = 0,
-    two_m: u32 = 0,
-    two_n: u32 = 0,
-    one_ms: f32 = 0,
-    one_tok: f32 = 0,
-    one_m: u32 = 0,
-    one_n: u32 = 0,
-    /// Shape of the previous round: a round whose shape differs from its
-    /// predecessor is a TRANSITION and is not observed. The minority shape
-    /// was only ever measured on transition rounds and read 5-7% slow
-    /// (M4 Max 27B @16k interleaved 13.65 vs 12.9 ms/tok; homogeneous arms
-    /// 13.0 vs 13.2) — the verify width change is a one-off cost.
-    last_two: ?bool = null,
-    /// Trial schedule: the minority shape runs for rounds [trial_start,
-    /// trial_end) and the next block starts at next_trial. Explicit, not
-    /// `idx % period` — the period moves with the EMAs, and a block's own
-    /// observation moved it by one per round so `idx % period` stayed
-    /// inside the block: M4 base v4 ran 14 of 72 rounds as trials
-    /// against 7 on v3 and lost 2-4%.
-    sched_verdict: ?bool = null,
-    trial_end: u32 = 0,
-    next_trial: u32 = 0,
-    /// Diagnostics for `[spec-stats]`: the round the first verdict formed
-    /// at, and trial blocks started — splits ext_rounds into pre-verdict
-    /// (seeding) and scheduled exploration.
-    verdict_round: u32 = 0,
-    trials: u32 = 0,
-    /// Idempotency: `mtpRegimeForce` mutates the schedule, and
-    /// `mtpRoundPlan` has two call sites (pre-draft at the previous
-    /// round's tail, or the round's own entry). Asking twice for the
-    /// same round answers the same and advances nothing.
-    last_idx: ?u32 = null,
-    last_force: ?bool = null,
-};
-
 /// The worse regime still runs one round in this many (at least) so its
 /// EMAs keep tracking the live workload (context grows, thermals move).
 pub const MTP_REGIME_EXPLORE_PERIOD: u32 = 8;
@@ -1740,9 +1571,6 @@ pub const MTP_REGIME_MIN_SAMPLES: u32 = 4;
 /// A round worse than serial by less than this is a tie.
 pub const MTP_ADAPTIVE_MARGIN: f32 = 0.05;
 
-/// Consecutive rounds that must vote serial.
-pub const MTP_ADAPTIVE_CONFIRM: u32 = 3;
-
 /// Serial ticks one probe runs; `MTP_ADAPTIVE_PROBE_WARM` of them are discarded.
 pub const MTP_ADAPTIVE_PROBE_TOKENS: u32 = 8;
 
@@ -1751,147 +1579,6 @@ pub const MTP_ADAPTIVE_PROBE_WARM: u32 = 2;
 /// KV below which the switch does not exist: no vote, no probe. Rounds lose to serial from
 /// the 32-64k bucket up; below that the probes cost more than a switch could buy.
 pub const MTP_ADAPTIVE_MIN_KV: u32 = 32768;
-
-/// Rounds in the realized price window. Full-window-only: a restore's warmup rounds must not vote.
-pub const MTP_PRICE_WINDOW: u32 = 16;
-
-/// This request's realized ms per emitted token over a trailing window of speculative
-/// rounds. Width trials are skipped, extension rounds kept. A new request starts empty.
-pub const MtpPriceWindow = struct {
-    ms: [MTP_PRICE_WINDOW]f32 = @splat(0),
-    tok: [MTP_PRICE_WINDOW]f32 = @splat(0),
-    idx: u32 = 0,
-    filled: u32 = 0,
-
-    pub fn reset(self: *MtpPriceWindow) void {
-        self.idx = 0;
-        self.filled = 0;
-    }
-
-    pub fn observe(self: *MtpPriceWindow, round_ms: f32, emitted: f32, width_trial: bool) void {
-        if (width_trial) return;
-        if (!std.math.isFinite(round_ms) or !(round_ms > 0)) return;
-        if (!std.math.isFinite(emitted) or !(emitted > 0)) return;
-        const i = self.idx % MTP_PRICE_WINDOW;
-        self.ms[i] = round_ms;
-        self.tok[i] = emitted;
-        self.idx +%= 1;
-        if (self.filled < MTP_PRICE_WINDOW) self.filled += 1;
-    }
-
-    /// Realized ms per emitted token, or null until the window is full. Summed, not averaged per round.
-    pub fn msPerTok(self: *const MtpPriceWindow) ?f32 {
-        if (self.filled < MTP_PRICE_WINDOW) return null;
-        var ms: f32 = 0;
-        var tok: f32 = 0;
-        for (self.ms, self.tok) |m, t| {
-            ms += m;
-            tok += t;
-        }
-        if (!(ms > 0) or !(tok > 0)) return null;
-        const v = ms / tok;
-        return if (std.math.isFinite(v)) v else null;
-    }
-};
-
-pub const MtpAdaptiveVote = enum { undecided, mtp, serial };
-
-pub const MtpAdaptiveArm = enum { undecided, mtp, serial };
-
-pub const MtpAdaptiveAction = enum { none, to_serial, to_mtp };
-
-/// The standing choice and the streak behind it. Pure.
-pub const MtpAdaptive = struct {
-    arm: MtpAdaptiveArm = .undecided,
-    confirm: u32 = 0,
-    bucket: ?usize = null,
-    /// A re-entry was refused because the head's position bookkeeping is out of sync; latched.
-    reentry_declined: bool = false,
-    /// The switch left MTP on a module-owned head, so the arm is sticky: no re-entry, probe
-    /// or round for the rest of the request. That is what buys the head's release.
-    sticky_serial: bool = false,
-    /// Round index of the last `round()`: `mtpRoundPlan` has two call sites per round.
-    last_round: ?u32 = null,
-    switches: u32 = 0,
-    /// The request's own KV bucket at its first serial tick. The crossing watches it: the
-    /// read bucket resolves a never-measured bucket back onto the one the switch read.
-    serial_own: ?usize = null,
-
-    pub fn round(self: *MtpAdaptive, round_idx: u32, bucket: usize, vote: MtpAdaptiveVote, need: u32) MtpAdaptiveAction {
-        if (self.sticky_serial) return .none;
-        if (self.last_round) |r| {
-            if (r == round_idx) return .none;
-        }
-        self.last_round = round_idx;
-        // A crossing invalidates the streak.
-        if (self.bucket == null or self.bucket.? != bucket) {
-            self.bucket = bucket;
-            self.confirm = 0;
-        }
-        switch (vote) {
-            .undecided => {
-                self.confirm = 0;
-                return .none;
-            },
-            .mtp => {
-                self.confirm = 0;
-                self.arm = .mtp;
-                return .none;
-            },
-            .serial => {
-                self.confirm += 1;
-                if (self.confirm < @max(@as(u32, 1), need)) return .none;
-                self.confirm = 0;
-                self.arm = .serial;
-                self.serial_own = null;
-                self.switches += 1;
-                return .to_serial;
-            },
-        }
-    }
-
-    /// Latch a refused re-entry: back to the serial arm, never ask again for this request.
-    pub fn declineReentry(self: *MtpAdaptive) void {
-        self.arm = .serial;
-        self.reentry_declined = true;
-    }
-
-    /// Make the serial arm permanent for this request (a `to_serial` on a module-owned head).
-    pub fn stickSerial(self: *MtpAdaptive) void {
-        self.arm = .serial;
-        self.sticky_serial = true;
-    }
-
-    /// `serialTick` plus a crossing of the request's own bucket (`own`).
-    pub fn serialTickAt(self: *MtpAdaptive, bucket: usize, own: usize) MtpAdaptiveAction {
-        if (self.arm == .serial and !self.sticky_serial and !self.reentry_declined) {
-            const at = self.serial_own orelse own;
-            self.serial_own = at;
-            if (own != at) return self.reopen(bucket);
-        }
-        return self.serialTick(bucket);
-    }
-
-    pub fn serialTick(self: *MtpAdaptive, bucket: usize) MtpAdaptiveAction {
-        // Sticky outranks both re-entry triggers, the bucket crossing included.
-        if (self.sticky_serial) return .none;
-        if (self.reentry_declined) return .none;
-        if (self.arm != .serial) return .none;
-        if (self.bucket) |b| {
-            if (b == bucket) return .none; // only a bucket crossing re-opens the decision
-        }
-        return self.reopen(bucket);
-    }
-
-    fn reopen(self: *MtpAdaptive, bucket: usize) MtpAdaptiveAction {
-        self.bucket = bucket;
-        self.confirm = 0;
-        self.serial_own = null;
-        self.arm = .undecided;
-        self.switches += 1;
-        return .to_mtp;
-    }
-};
 
 test "decode clocks: an interval the scheduler's loop ran other work in is no sample, for the round clock and the serial cell" {
     var gen: Generator = undefined;
@@ -1903,28 +1590,28 @@ test "decode clocks: an interval the scheduler's loop ran other work in is no sa
     gen.mtp_serial_warm = 0;
     gen.spec_round_prev_width = 2;
     // The first round times itself; the one after it reads the wall since. A tick in the same epoch changes nothing.
-    try testing.expectEqual(@as(f32, 7.5), gen.mtpRegimeWallMs(7.5));
+    try testing.expectEqual(@as(f32, 7.5), mtpRegimeWallMs(&gen, 7.5));
     gen.enterEpoch(3);
-    try testing.expect(gen.mtpRegimeWallMs(1e9) < 1e9);
+    try testing.expect(mtpRegimeWallMs(&gen, 1e9) < 1e9);
     try testing.expectEqual(@as(?u32, 2), gen.spec_round_prev_width);
     // The loop ran a prefill chunk: the round times itself again and is a transition.
     gen.enterEpoch(4);
-    try testing.expectEqual(@as(f32, 9.25), gen.mtpRegimeWallMs(9.25));
+    try testing.expectEqual(@as(f32, 9.25), mtpRegimeWallMs(&gen, 9.25));
     try testing.expectEqual(@as(?u32, null), gen.spec_round_prev_width);
-    try testing.expect(gen.mtpRegimeWallMs(1e9) < 1e9);
+    try testing.expect(mtpRegimeWallMs(&gen, 1e9) < 1e9);
     // A round outside the cost table restarts the clock inside an epoch, and leaves it stopped across a move.
-    gen.mtpRoundUntimed();
+    mtpRoundUntimed(&gen);
     try testing.expect(gen.mtp_regime_clock.running);
     gen.enterEpoch(5);
-    gen.mtpRoundUntimed();
+    mtpRoundUntimed(&gen);
     try testing.expect(!gen.mtp_regime_clock.running);
 
-    try testing.expectEqual(@as(?f32, null), gen.mtpSerialWallMs());
-    try testing.expect(gen.mtpSerialWallMs() != null);
+    try testing.expectEqual(@as(?f32, null), mtpSerialWallMs(&gen));
+    try testing.expect(mtpSerialWallMs(&gen) != null);
     // The serial block's warm-up starts again after the chunk.
     gen.mtp_serial_warm = 2;
     gen.enterEpoch(6);
-    try testing.expectEqual(@as(?f32, null), gen.mtpSerialWallMs());
+    try testing.expectEqual(@as(?f32, null), mtpSerialWallMs(&gen));
     try testing.expectEqual(@as(u32, 0), gen.mtp_serial_warm);
 }
 
@@ -1962,20 +1649,20 @@ test "mtpRoundEndObserve suppresses regime and price samples on the first round 
     gen.spec_round_prev_width2 = 2;
 
     // Warm baseline round in epoch 3.
-    gen.mtpRoundEndObserve(2, 3, false, 2, false, 10.0);
+    mtpRoundEndObserve(&gen, 2, 3, false, 2, false, 10.0);
     try testing.expectEqual(@as(u32, 1), gen.mtp_regime.one_n);
     try testing.expectEqual(@as(u32, 1), gen.mtp_price.filled);
 
     // An epoch move (e.g. async prefill chunk) precedes the next round: its 500 ms tail must not poison regime or price.
     gen.enterEpoch(4);
-    gen.mtpRoundEndObserve(2, 3, false, 2, false, 500.0);
+    mtpRoundEndObserve(&gen, 2, 3, false, 2, false, 500.0);
     try testing.expectEqual(@as(u32, 1), gen.mtp_regime.one_n);
     try testing.expectEqual(@as(u32, 1), gen.mtp_price.filled);
 
     // The next round in the same epoch resumes observing cleanly (wait one clock tick so lap() > 0).
     while (gen.timer.read() == gen.mtp_regime_clock.at_ns) {}
     gen.enterEpoch(4);
-    gen.mtpRoundEndObserve(2, 3, false, 2, false, 12.0);
+    mtpRoundEndObserve(&gen, 2, 3, false, 2, false, 12.0);
     try testing.expectEqual(@as(u32, 2), gen.mtp_regime.one_n);
     try testing.expectEqual(@as(u32, 2), gen.mtp_price.filled);
 }
@@ -1983,75 +1670,75 @@ test "mtpRoundEndObserve suppresses regime and price samples on the first round 
 test "mtpNextDepth: adaptive depth policy transitions" {
     const configured: u32 = 3;
     // Hot at configured depth: stay.
-    try testing.expectEqual(@as(u32, 3), Generator.mtpNextDepth(3, configured, 0.9));
+    try testing.expectEqual(@as(u32, 3), mtpNextDepth(3, configured, 0.9));
     // Sagging at depth > 1: step down (one level at a time). The demote
     // floor is 0.40 under capture-based rollback (a rejected draft costs
     // only its own head pass, not a trunk re-forward).
-    try testing.expectEqual(@as(u32, 2), Generator.mtpNextDepth(3, configured, 0.35));
-    try testing.expectEqual(@as(u32, 1), Generator.mtpNextDepth(2, configured, 0.30));
+    try testing.expectEqual(@as(u32, 2), mtpNextDepth(3, configured, 0.35));
+    try testing.expectEqual(@as(u32, 1), mtpNextDepth(2, configured, 0.30));
     // Mid-band (0.40..0.60): hold.
-    try testing.expectEqual(@as(u32, 3), Generator.mtpNextDepth(3, configured, 0.48));
-    try testing.expectEqual(@as(u32, 2), Generator.mtpNextDepth(2, configured, 0.55));
-    try testing.expectEqual(@as(u32, 1), Generator.mtpNextDepth(1, configured, 0.55));
+    try testing.expectEqual(@as(u32, 3), mtpNextDepth(3, configured, 0.48));
+    try testing.expectEqual(@as(u32, 2), mtpNextDepth(2, configured, 0.55));
+    try testing.expectEqual(@as(u32, 1), mtpNextDepth(1, configured, 0.55));
     // Hot below configured depth: promote (band top is 0.60).
-    try testing.expectEqual(@as(u32, 2), Generator.mtpNextDepth(1, configured, 0.73));
-    try testing.expectEqual(@as(u32, 3), Generator.mtpNextDepth(2, configured, 0.70));
+    try testing.expectEqual(@as(u32, 2), mtpNextDepth(1, configured, 0.73));
+    try testing.expectEqual(@as(u32, 3), mtpNextDepth(2, configured, 0.70));
     // Never exceeds configured.
-    try testing.expectEqual(@as(u32, 3), Generator.mtpNextDepth(3, configured, 0.99));
+    try testing.expectEqual(@as(u32, 3), mtpNextDepth(3, configured, 0.99));
     // Depth 1 at 0.40: speculation still pays (~+27% over AR at current
     // round costs — the disable floor sits at the measured breakeven, not
     // at "acceptance feels low"). The old 0.50 floor DISABLED here and
     // cratered the oQ4e 16K/32K ladder cells to bare AR (24-26 tok/s).
-    try testing.expectEqual(@as(u32, 1), Generator.mtpNextDepth(1, configured, 0.40));
+    try testing.expectEqual(@as(u32, 1), mtpNextDepth(1, configured, 0.40));
     // Depth 1 below the true breakeven (+margin): disable (0).
-    try testing.expectEqual(@as(u32, 0), Generator.mtpNextDepth(1, configured, 0.15));
+    try testing.expectEqual(@as(u32, 0), mtpNextDepth(1, configured, 0.15));
     // Demote-before-disable: a terrible rate at depth 2 still goes through 1.
-    try testing.expectEqual(@as(u32, 1), Generator.mtpNextDepth(2, configured, 0.10));
+    try testing.expectEqual(@as(u32, 1), mtpNextDepth(2, configured, 0.10));
 }
 
 test "mtpDepthDecision: confidence gates on disable, promote, cooldown" {
     const W = MTP_DEPTH_WINDOW;
     // Disable needs a FULL window of evidence; small samples hold at depth 1.
-    try testing.expectEqual(@as(u32, 1), Generator.mtpDepthDecision(1, 3, 0.15, 5, false));
-    try testing.expectEqual(@as(u32, 1), Generator.mtpDepthDecision(1, 3, 0.15, W - 1, false));
-    try testing.expectEqual(@as(u32, 0), Generator.mtpDepthDecision(1, 3, 0.15, W, false));
+    try testing.expectEqual(@as(u32, 1), mtpDepthDecision(1, 3, 0.15, 5, false));
+    try testing.expectEqual(@as(u32, 1), mtpDepthDecision(1, 3, 0.15, W - 1, false));
+    try testing.expectEqual(@as(u32, 0), mtpDepthDecision(1, 3, 0.15, W, false));
     // Rates the old 0.50 floor killed keep speculating at any window size.
-    try testing.expectEqual(@as(u32, 1), Generator.mtpDepthDecision(1, 3, 0.40, W, false));
+    try testing.expectEqual(@as(u32, 1), mtpDepthDecision(1, 3, 0.40, W, false));
     // Promote needs >= 8 rounds AND no active cooldown.
-    try testing.expectEqual(@as(u32, 1), Generator.mtpDepthDecision(1, 3, 0.95, 7, false));
-    try testing.expectEqual(@as(u32, 2), Generator.mtpDepthDecision(1, 3, 0.95, 8, false));
-    try testing.expectEqual(@as(u32, 1), Generator.mtpDepthDecision(1, 3, 0.95, 8, true));
+    try testing.expectEqual(@as(u32, 1), mtpDepthDecision(1, 3, 0.95, 7, false));
+    try testing.expectEqual(@as(u32, 2), mtpDepthDecision(1, 3, 0.95, 8, false));
+    try testing.expectEqual(@as(u32, 1), mtpDepthDecision(1, 3, 0.95, 8, true));
     // Demote reacts on a small sample, even during cooldown.
-    try testing.expectEqual(@as(u32, 1), Generator.mtpDepthDecision(2, 3, 0.30, 5, true));
+    try testing.expectEqual(@as(u32, 1), mtpDepthDecision(2, 3, 0.30, 5, true));
 }
 
 test "mtpDepthCapFor: auto cap follows the selected cost profile; explicit always wins" {
     // 0 = auto (--mtp-max-depth not passed).
     // .generic's auto cap is per-silicon, so the chip must be injected here
     // or the assertion is a property of whichever Mac runs the suite.
-    try testing.expectEqual(MTP_ADAPTIVE_DEFAULT_CAP, Generator.mtpDepthCapForProfileChip(0, true, .generic, "Apple M4 Max"));
-    try testing.expectEqual(@as(u32, 6), Generator.mtpDepthCapForProfileChip(0, true, .generic, ""));
-    try testing.expectEqual(@as(u32, 4), Generator.mtpDepthCapForProfileChip(0, true, .generic, "Apple M1 Pro"));
+    try testing.expectEqual(MTP_ADAPTIVE_DEFAULT_CAP, mtpDepthCapForProfileChip(0, true, .generic, "Apple M4 Max"));
+    try testing.expectEqual(@as(u32, 6), mtpDepthCapForProfileChip(0, true, .generic, ""));
+    try testing.expectEqual(@as(u32, 4), mtpDepthCapForProfileChip(0, true, .generic, "Apple M1 Pro"));
     // EXL3 packs included: the M5 Max row is the default.
-    try testing.expectEqual(@as(u32, 6), Generator.mtpDepthCapForProfileChip(0, true, .generic, "Apple M5 Max"));
+    try testing.expectEqual(@as(u32, 6), mtpDepthCapForProfileChip(0, true, .generic, "Apple M5 Max"));
     // An explicit depth still outranks the table on a measured chip.
-    try testing.expectEqual(@as(u32, 8), Generator.mtpDepthCapForProfileChip(8, true, .generic, "Apple M1 Pro"));
-    try testing.expectEqual(mtp_mod.DEFAULT_DEPTH, Generator.mtpDepthCapForProfileChip(0, false, .generic, "Apple M1 Pro"));
+    try testing.expectEqual(@as(u32, 8), mtpDepthCapForProfileChip(8, true, .generic, "Apple M1 Pro"));
+    try testing.expectEqual(mtp_mod.DEFAULT_DEPTH, mtpDepthCapForProfileChip(0, false, .generic, "Apple M1 Pro"));
     // qwen4's calibrated surface keeps the DEFAULT cap: no NAX region exists
     // to justify opening depths 7-8 on that arch.
-    try testing.expectEqual(MTP_ADAPTIVE_DEFAULT_CAP, Generator.mtpDepthCapForProfile(0, true, .g17_nax_qwen4_q4_gs64));
-    try testing.expectEqual(@as(u32, 6), Generator.mtpDepthCapForProfile(0, true, .g17_nax_qwen4_q4_gs64));
+    try testing.expectEqual(MTP_ADAPTIVE_DEFAULT_CAP, mtpDepthCapForProfile(0, true, .g17_nax_qwen4_q4_gs64));
+    try testing.expectEqual(@as(u32, 6), mtpDepthCapForProfile(0, true, .g17_nax_qwen4_q4_gs64));
     for ([_]mtp_mod.MtpCostProfile{ .generic, .g17_nax_qwen4_q4_gs64, .g17_nax_qwen4_mixed_4_8_gs64 }) |profile| {
-        try testing.expectEqual(mtp_mod.DEFAULT_DEPTH, Generator.mtpDepthCapForProfile(0, false, profile));
+        try testing.expectEqual(mtp_mod.DEFAULT_DEPTH, mtpDepthCapForProfile(0, false, profile));
     }
     // Explicit values ignore both controller mode and profile, and remain
     // clamped to [1, MAX_DEPTH].
-    try testing.expectEqual(@as(u32, 5), Generator.mtpDepthCapForProfile(5, true, .generic));
-    try testing.expectEqual(@as(u32, 5), Generator.mtpDepthCapForProfile(5, false, .g17_nax_qwen4_q4_gs64));
-    try testing.expectEqual(@as(u32, 7), Generator.mtpDepthCapForProfile(7, true, .generic));
-    try testing.expectEqual(@as(u32, 8), Generator.mtpDepthCapForProfile(8, true, .generic));
-    try testing.expectEqual(@as(u32, 2), Generator.mtpDepthCapForProfile(2, true, .g17_nax_qwen4_q4_gs64));
-    try testing.expectEqual(mtp_mod.MAX_DEPTH, Generator.mtpDepthCapForProfile(12, true, .generic));
+    try testing.expectEqual(@as(u32, 5), mtpDepthCapForProfile(5, true, .generic));
+    try testing.expectEqual(@as(u32, 5), mtpDepthCapForProfile(5, false, .g17_nax_qwen4_q4_gs64));
+    try testing.expectEqual(@as(u32, 7), mtpDepthCapForProfile(7, true, .generic));
+    try testing.expectEqual(@as(u32, 8), mtpDepthCapForProfile(8, true, .generic));
+    try testing.expectEqual(@as(u32, 2), mtpDepthCapForProfile(2, true, .g17_nax_qwen4_q4_gs64));
+    try testing.expectEqual(mtp_mod.MAX_DEPTH, mtpDepthCapForProfile(12, true, .generic));
 }
 
 test "mtpFloorDisableObserve: extension misses do not poison depth one" {
@@ -2063,7 +1750,7 @@ test "mtpFloorDisableObserve: extension misses do not poison depth one" {
     var rate: ?f32 = null;
     for (0..W) |_| {
         // An eight-wide extension accepted its first draft but no later one.
-        rate = Generator.mtpFloorDisableObserve(&drafted, &accepted, &idx, 1, 8, 1);
+        rate = mtpFloorDisableObserve(&drafted, &accepted, &idx, 1, 8, 1);
     }
     try testing.expectApproxEqAbs(@as(f32, 1.0), rate.?, 1e-5);
     for (drafted) |sample| try testing.expectEqual(@as(u8, 1), sample);
@@ -2072,7 +1759,7 @@ test "mtpFloorDisableObserve: extension misses do not poison depth one" {
     accepted = @splat(0);
     idx = 0;
     for (0..W) |i| {
-        rate = Generator.mtpFloorDisableObserve(
+        rate = mtpFloorDisableObserve(
             &drafted,
             &accepted,
             &idx,
@@ -2097,13 +1784,13 @@ test "mtpFloorDisableObserve: disable needs 16 fresh failures at base depth one"
     for (0..W - 1) |_| {
         try testing.expectEqual(
             @as(?f32, null),
-            Generator.mtpFloorDisableObserve(&drafted, &accepted, &idx, 1, 1, 0),
+            mtpFloorDisableObserve(&drafted, &accepted, &idx, 1, 1, 0),
         );
     }
     // A wider base round invalidates that probation window.
     try testing.expectEqual(
         @as(?f32, null),
-        Generator.mtpFloorDisableObserve(&drafted, &accepted, &idx, 2, 4, 0),
+        mtpFloorDisableObserve(&drafted, &accepted, &idx, 2, 4, 0),
     );
     try testing.expectEqual(@as(u32, 0), idx);
 
@@ -2111,32 +1798,32 @@ test "mtpFloorDisableObserve: disable needs 16 fresh failures at base depth one"
     for (0..W - 1) |_| {
         try testing.expectEqual(
             @as(?f32, null),
-            Generator.mtpFloorDisableObserve(&drafted, &accepted, &idx, 1, 1, 0),
+            mtpFloorDisableObserve(&drafted, &accepted, &idx, 1, 1, 0),
         );
     }
-    const rate = Generator.mtpFloorDisableObserve(&drafted, &accepted, &idx, 1, 1, 0);
+    const rate = mtpFloorDisableObserve(&drafted, &accepted, &idx, 1, 1, 0);
     try testing.expectApproxEqAbs(@as(f32, 0.0), rate.?, 1e-5);
 }
 
 test "mtpEvExpectedTokens: 1 + sum of acceptance chain products" {
     const a = [_]f32{ 0.5, 0.5, 0.5 };
-    try testing.expectApproxEqAbs(@as(f32, 1.5), Generator.mtpEvExpectedTokens(&a, 1), 1e-5);
-    try testing.expectApproxEqAbs(@as(f32, 1.75), Generator.mtpEvExpectedTokens(&a, 2), 1e-5);
-    try testing.expectApproxEqAbs(@as(f32, 1.875), Generator.mtpEvExpectedTokens(&a, 3), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1.5), mtpEvExpectedTokens(&a, 1), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1.75), mtpEvExpectedTokens(&a, 2), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1.875), mtpEvExpectedTokens(&a, 3), 1e-5);
     // Zero acceptance: every round still commits exactly the t1 bonus token.
     const z = [_]f32{ 0.0, 0.0 };
-    try testing.expectApproxEqAbs(@as(f32, 1.0), Generator.mtpEvExpectedTokens(&z, 2), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), mtpEvExpectedTokens(&z, 2), 1e-5);
 }
 
 test "mtpEvRoundCost: piecewise marginals (flat verify region, then the GDN width ramp)" {
     const costs = MtpEvCosts{ .draft = 0.10, .per_pos_lo = 0.09, .per_pos_hi = 0.22, .flat_max = 3, .sync = 0.02 };
-    try testing.expectApproxEqAbs(@as(f32, 1.19), Generator.mtpEvRoundCost(costs, 1, false), 1e-5);
-    try testing.expectApproxEqAbs(@as(f32, 1.57), Generator.mtpEvRoundCost(costs, 3, false), 1e-5);
-    try testing.expectApproxEqAbs(@as(f32, 1.59), Generator.mtpEvRoundCost(costs, 3, true), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1.19), mtpEvRoundCost(costs, 1, false), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1.57), mtpEvRoundCost(costs, 3, false), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1.59), mtpEvRoundCost(costs, 3, true), 1e-5);
     // Positions 4+ pay the ramp: +0.32 each instead of +0.19.
-    try testing.expectApproxEqAbs(@as(f32, 2.21), Generator.mtpEvRoundCost(costs, 5, false), 1e-5);
-    try testing.expectApproxEqAbs(@as(f32, 0.19), Generator.mtpEvMarginalCost(costs, 3), 1e-6);
-    try testing.expectApproxEqAbs(@as(f32, 0.32), Generator.mtpEvMarginalCost(costs, 4), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 2.21), mtpEvRoundCost(costs, 5, false), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.19), mtpEvMarginalCost(costs, 3), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.32), mtpEvMarginalCost(costs, 4), 1e-6);
 }
 
 test "mtpEvPlanFor: mid-decay acceptance picks a shallow base and a confidence-gated extension" {
@@ -2145,7 +1832,7 @@ test "mtpEvPlanFor: mid-decay acceptance picks a shallow base and a confidence-g
     // marginal chain CONDITIONAL on chunk A landing stays profitable through
     // the flat verify region — the "draft deeper on easy stretches" shape.
     const a = [_]f32{ 0.7, 0.6, 0.55, 0.5, 0.45, 0.42, 0.4, 0.38 };
-    const plan = Generator.mtpEvPlanFor(&a, 8, costs, 8);
+    const plan = mtpEvPlanFor(&a, 8, costs, 8);
     try testing.expectEqual(@as(u32, 2), plan.m_lo);
     try testing.expectEqual(@as(u32, 3), plan.m_hi);
     // tau = r(m_lo)*t_ext/S = 1.5362*0.19/0.55 = 0.5307 -> ln = -0.6335.
@@ -2155,7 +1842,7 @@ test "mtpEvPlanFor: mid-decay acceptance picks a shallow base and a confidence-g
 test "mtpEvPlanFor: hot flat acceptance rides the flat region and extends into the ramp on confidence" {
     const costs = MtpEvCosts{ .draft = 0.10, .per_pos_lo = 0.09, .per_pos_hi = 0.22, .flat_max = 3, .sync = 0.02 };
     const a = [_]f32{ 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9 };
-    const plan = Generator.mtpEvPlanFor(&a, 8, costs, 8);
+    const plan = mtpEvPlanFor(&a, 8, costs, 8);
     // Static optimum m=3 (r=2.1904); ramp positions 4..6 pay only under full
     // confidence (0.9^k chain vs r*0.32 = 0.70 threshold).
     try testing.expectEqual(@as(u32, 3), plan.m_lo);
@@ -2173,7 +1860,7 @@ test "mtpEvPlanFor: a stale-cold EMA one past m_lo cannot close the horizon perm
     // exploration tau; realized extensions then re-observe a[1] honestly.
     const costs = MTP_EV_DEFAULT_COSTS;
     const a = [_]f32{ 0.75, 0.28, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85 };
-    const plan = Generator.mtpEvPlanFor(&a, 8, costs, 8);
+    const plan = mtpEvPlanFor(&a, 8, costs, 8);
     try testing.expectEqual(@as(u32, 1), plan.m_lo);
     try testing.expectEqual(@as(u32, 2), plan.m_hi);
     // tau clamps to TAU_MAX: only near-perfect-confidence rounds extend.
@@ -2183,7 +1870,7 @@ test "mtpEvPlanFor: a stale-cold EMA one past m_lo cannot close the horizon perm
 test "mtpEvPlanFor: cold acceptance collapses to depth 1, single chunk" {
     const costs = MtpEvCosts{ .draft = 0.10, .per_pos_lo = 0.09, .per_pos_hi = 0.22, .flat_max = 3, .sync = 0.02 };
     const a = [_]f32{ 0.2, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1 };
-    const plan = Generator.mtpEvPlanFor(&a, 8, costs, 8);
+    const plan = mtpEvPlanFor(&a, 8, costs, 8);
     try testing.expectEqual(@as(u32, 1), plan.m_lo);
     try testing.expectEqual(@as(u32, 1), plan.m_hi);
 }
@@ -2193,7 +1880,7 @@ test "mtpEvPlanFor: m_lo_max damps the climb without killing the extension horiz
     const a = [_]f32{ 0.7, 0.6, 0.55, 0.5, 0.45, 0.42, 0.4, 0.38 };
     // Same EMAs as the mid-decay case, but the controller may only raise the
     // base one step (hysteresis): m_lo caps at 1 while m_hi stays deeper.
-    const plan = Generator.mtpEvPlanFor(&a, 8, costs, 1);
+    const plan = mtpEvPlanFor(&a, 8, costs, 1);
     try testing.expectEqual(@as(u32, 1), plan.m_lo);
     try testing.expectEqual(@as(u32, 3), plan.m_hi);
     try testing.expect(plan.tau_ln < 0.0);
@@ -2208,7 +1895,7 @@ test "mtpEvPlanFor: unobserved deep indices at the prior still open the extensio
     // break-even of ~0.78 and extension never fired on pure echo).
     const p = MTP_EV_PRIOR;
     const a = [_]f32{ 0.97, 0.97, p, p, p, p, p };
-    const plan = Generator.mtpEvPlanFor(&a, 7, costs, 8);
+    const plan = mtpEvPlanFor(&a, 7, costs, 8);
     try testing.expectEqual(@as(u32, 3), plan.m_lo);
     try testing.expect(plan.m_hi > plan.m_lo);
     // tau = r(3)*0.32/0.85 = 0.8898 -> ln = -0.1168 (under the 0.95 clamp).
@@ -2218,37 +1905,37 @@ test "mtpEvPlanFor: unobserved deep indices at the prior still open the extensio
 test "mtpRegime: the worse shape runs as a scheduled trial block, unmeasured runs as planned" {
     const measure = struct {
         fn shape(r: *MtpRegime, two_chunk: bool, ms: f32, tok: f32) void {
-            for (0..MTP_REGIME_MIN_SAMPLES) |_| Generator.mtpRegimeObserve(r, two_chunk, 4, ms, tok);
+            for (0..MTP_REGIME_MIN_SAMPLES) |_| mtpRegimeObserve(r, two_chunk, 4, ms, tok);
         }
     };
     var r = MtpRegime{};
     // Unseeded: the plan stands (two-chunk measures itself); once two-chunk
     // is measured, an unmeasured single is forced AT ONCE. The first round
     // of a shape is its transition and is not observed.
-    try testing.expect(Generator.mtpRegimeTwoChunkWorse(r) == null);
-    try testing.expect(Generator.mtpRegimeForce(&r, 1) == null);
+    try testing.expect(mtpRegimeTwoChunkWorse(r) == null);
+    try testing.expect(mtpRegimeForce(&r, 1) == null);
     measure.shape(&r, true, 129.0, 5.65); // first round counts
-    try testing.expect(Generator.mtpRegimeForce(&r, 2) == false);
+    try testing.expect(mtpRegimeForce(&r, 2) == false);
     // M4 base echo (measured): two-chunk 22.83 vs single 18.11 ms/tok = 26%
     // worse, so a 2-round trial block recurs every 53 rounds (1% drag). The
     // single's first round is a transition (dropped), the next ones measure.
-    Generator.mtpRegimeObserve(&r, false, 4, 90.5, 5.0);
-    try testing.expect(Generator.mtpRegimeForce(&r, 3) == false);
+    mtpRegimeObserve(&r, false, 4, 90.5, 5.0);
+    try testing.expect(mtpRegimeForce(&r, 3) == false);
     measure.shape(&r, false, 90.5, 5.0);
-    try testing.expect(Generator.mtpRegimeTwoChunkWorse(r).?);
-    try testing.expectEqual(@as(u32, 53), Generator.mtpRegimeExplorePeriod(r));
-    try testing.expect(Generator.mtpRegimeForce(&r, 14) == false); // verdict forms: next trial at 67
-    try testing.expect(Generator.mtpRegimeForce(&r, 66) == false);
-    try testing.expect(Generator.mtpRegimeForce(&r, 67) == null); // block
-    try testing.expect(Generator.mtpRegimeForce(&r, 68) == null);
-    try testing.expect(Generator.mtpRegimeForce(&r, 69) == false); // and not a third
+    try testing.expect(mtpRegimeTwoChunkWorse(r).?);
+    try testing.expectEqual(@as(u32, 53), mtpRegimeExplorePeriod(r));
+    try testing.expect(mtpRegimeForce(&r, 14) == false); // verdict forms: next trial at 67
+    try testing.expect(mtpRegimeForce(&r, 66) == false);
+    try testing.expect(mtpRegimeForce(&r, 67) == null); // block
+    try testing.expect(mtpRegimeForce(&r, 68) == null);
+    try testing.expect(mtpRegimeForce(&r, 69) == false); // and not a third
     try testing.expectEqual(@as(u32, 69 + 53), r.next_trial);
     try testing.expectEqual(@as(u32, 14), r.verdict_round);
     try testing.expectEqual(@as(u32, 1), r.trials);
     // Asked twice for the same round (pre-draft + entry): same answer, no
     // schedule drift.
-    try testing.expect(Generator.mtpRegimeForce(&r, 122) == null);
-    try testing.expect(Generator.mtpRegimeForce(&r, 122) == null);
+    try testing.expect(mtpRegimeForce(&r, 122) == null);
+    try testing.expect(mtpRegimeForce(&r, 122) == null);
     try testing.expectEqual(@as(u32, 2), r.trials);
     try testing.expectEqual(@as(u32, 124 + 53), r.next_trial);
     // Two-chunk 64 ms for 6 (10.7) against single 56 for 4.96 (11.3):
@@ -2256,30 +1943,30 @@ test "mtpRegime: the worse shape runs as a scheduled trial block, unmeasured run
     // per period to keep the other regime's EMA alive.
     var m = MtpRegime{};
     measure.shape(&m, true, 64.0, 6.0);
-    Generator.mtpRegimeObserve(&m, false, 4, 56.0, 4.96);
+    mtpRegimeObserve(&m, false, 4, 56.0, 4.96);
     measure.shape(&m, false, 56.0, 4.96);
-    try testing.expect(!Generator.mtpRegimeTwoChunkWorse(m).?);
-    try testing.expectEqual(@as(u32, 12), Generator.mtpRegimeExplorePeriod(m)); // 5.8% gap
-    try testing.expect(Generator.mtpRegimeForce(&m, 5) == null); // verdict forms: next trial at 17
-    try testing.expect(Generator.mtpRegimeForce(&m, 16) == null);
-    try testing.expect(Generator.mtpRegimeForce(&m, 17) == false);
-    try testing.expect(Generator.mtpRegimeForce(&m, 18) == false);
-    try testing.expect(Generator.mtpRegimeForce(&m, 19) == null);
+    try testing.expect(!mtpRegimeTwoChunkWorse(m).?);
+    try testing.expectEqual(@as(u32, 12), mtpRegimeExplorePeriod(m)); // 5.8% gap
+    try testing.expect(mtpRegimeForce(&m, 5) == null); // verdict forms: next trial at 17
+    try testing.expect(mtpRegimeForce(&m, 16) == null);
+    try testing.expect(mtpRegimeForce(&m, 17) == false);
+    try testing.expect(mtpRegimeForce(&m, 18) == false);
+    try testing.expect(mtpRegimeForce(&m, 19) == null);
     // M4 Max 27B @16k: 13.4 vs 12.95 ms/tok is inside the margin — the plan
     // stands (two-chunk measured +3.7% at arm level).
     var n = MtpRegime{};
     measure.shape(&n, true, 80.4, 6.0);
-    Generator.mtpRegimeObserve(&n, false, 4, 64.75, 5.0);
+    mtpRegimeObserve(&n, false, 4, 64.75, 5.0);
     measure.shape(&n, false, 64.75, 5.0);
-    try testing.expect(!Generator.mtpRegimeTwoChunkWorse(n).?);
+    try testing.expect(!mtpRegimeTwoChunkWorse(n).?);
     // Hysteresis (M1 Pro 9B v5.2): a standing "worse" at 26.4 vs 23.8 does
     // not flip when the post-block single reads 25.3 (ratio 1.04, inside the
     // margin); it flips only once two-chunk is at or below single.
     var h = MtpRegime{ .two_ms = 26.4, .two_tok = 1.0, .two_m = 4, .two_n = 4, .one_ms = 25.3, .one_tok = 1.0, .one_m = 4, .one_n = 4 };
-    try testing.expect(Generator.mtpRegimeVerdict(h, true).?);
-    try testing.expect(!Generator.mtpRegimeVerdict(h, null).?);
+    try testing.expect(mtpRegimeVerdict(h, true).?);
+    try testing.expect(!mtpRegimeVerdict(h, null).?);
     h.one_ms = 26.5;
-    try testing.expect(!Generator.mtpRegimeVerdict(h, true).?);
+    try testing.expect(!mtpRegimeVerdict(h, true).?);
 }
 
 test "mtpRegime: a simulated round loop reaches BOTH shapes, and the worse one keeps being re-tried" {
@@ -2299,9 +1986,9 @@ test "mtpRegime: a simulated round loop reaches BOTH shapes, and the worse one k
             var i: u32 = 0;
             while (i < rounds) : (i += 1) {
                 // The plan always offers two-chunk (pure echo); the gate decides.
-                const two_chunk = Generator.mtpRegimeForce(&r, i) orelse true;
+                const two_chunk = mtpRegimeForce(&r, i) orelse true;
                 if (two_chunk) two += 1 else one += 1;
-                Generator.mtpRegimeObserve(&r, two_chunk, 4, if (two_chunk) two_ms else one_ms, if (two_chunk) 6.0 else 5.0);
+                mtpRegimeObserve(&r, two_chunk, 4, if (two_chunk) two_ms else one_ms, if (two_chunk) 6.0 else 5.0);
             }
             return .{ .two = two, .one = one };
         }
@@ -2322,14 +2009,14 @@ test "mtpRegime: one all-rejected round cannot set the verdict" {
     // its first single round 3 in 33.09 ms; alone they read 61.2 vs 11.0 ms/tok. Pooled over the
     // rounds that follow, two-chunk is the cheaper shape (14.3 vs 14.9 ms/tok).
     var r = MtpRegime{};
-    Generator.mtpRegimeObserve(&r, true, 1, 61.19, 1.0);
-    Generator.mtpRegimeObserve(&r, false, 1, 33.0, 3.0); // transition
-    Generator.mtpRegimeObserve(&r, false, 1, 33.09, 3.0);
-    try testing.expect(Generator.mtpRegimeTwoChunkWorse(r) == null);
-    for ([_]f32{ 34.0, 33.0, 34.0 }) |ms| Generator.mtpRegimeObserve(&r, false, 1, ms, 2.0);
-    Generator.mtpRegimeObserve(&r, true, 1, 40.0, 4.0); // transition
-    for ([_]f32{ 42.0, 40.0, 43.0 }) |ms| Generator.mtpRegimeObserve(&r, true, 1, ms, 4.0);
-    try testing.expect(!Generator.mtpRegimeTwoChunkWorse(r).?);
+    mtpRegimeObserve(&r, true, 1, 61.19, 1.0);
+    mtpRegimeObserve(&r, false, 1, 33.0, 3.0); // transition
+    mtpRegimeObserve(&r, false, 1, 33.09, 3.0);
+    try testing.expect(mtpRegimeTwoChunkWorse(r) == null);
+    for ([_]f32{ 34.0, 33.0, 34.0 }) |ms| mtpRegimeObserve(&r, false, 1, ms, 2.0);
+    mtpRegimeObserve(&r, true, 1, 40.0, 4.0); // transition
+    for ([_]f32{ 42.0, 40.0, 43.0 }) |ms| mtpRegimeObserve(&r, true, 1, ms, 4.0);
+    try testing.expect(!mtpRegimeTwoChunkWorse(r).?);
 }
 
 test "mtpRegime: a shape is measured over MTP_REGIME_MIN_SAMPLES rounds before it is judged" {
@@ -2339,20 +2026,20 @@ test "mtpRegime: a shape is measured over MTP_REGIME_MIN_SAMPLES rounds before i
     // The planned shape (two-chunk) runs until it has its samples, then single-chunk does:
     // its first round is the transition, the next n are its samples.
     while (i < n) : (i += 1) {
-        try testing.expect(Generator.mtpRegimeForce(&r, i) == null);
-        Generator.mtpRegimeObserve(&r, true, 4, 60.0, 3.0);
+        try testing.expect(mtpRegimeForce(&r, i) == null);
+        mtpRegimeObserve(&r, true, 4, 60.0, 3.0);
     }
     while (i < 2 * n + 1) : (i += 1) {
-        try testing.expect(Generator.mtpRegimeForce(&r, i) == false);
-        Generator.mtpRegimeObserve(&r, false, 4, 45.0, 2.0);
+        try testing.expect(mtpRegimeForce(&r, i) == false);
+        mtpRegimeObserve(&r, false, 4, 45.0, 2.0);
     }
-    try testing.expect(!Generator.mtpRegimeTwoChunkWorse(r).?);
-    try testing.expect(Generator.mtpRegimeForce(&r, i) == null);
+    try testing.expect(!mtpRegimeTwoChunkWorse(r).?);
+    try testing.expect(mtpRegimeForce(&r, i) == null);
     // A new base depth starts both shapes over.
-    Generator.mtpRegimeObserve(&r, true, 5, 70.0, 4.0); // transition
-    Generator.mtpRegimeObserve(&r, true, 5, 70.0, 4.0);
-    try testing.expect(Generator.mtpRegimeTwoChunkWorse(r) == null);
-    try testing.expect(Generator.mtpRegimeForce(&r, i + 1) == null);
+    mtpRegimeObserve(&r, true, 5, 70.0, 4.0); // transition
+    mtpRegimeObserve(&r, true, 5, 70.0, 4.0);
+    try testing.expect(mtpRegimeTwoChunkWorse(r) == null);
+    try testing.expect(mtpRegimeForce(&r, i + 1) == null);
 }
 
 test "mtpRegime: rounds with random acceptance run the cheaper shape most of the time" {
@@ -2370,14 +2057,14 @@ test "mtpRegime: rounds with random acceptance run the cheaper shape most of the
         var r = MtpRegime{};
         var i: u32 = 0;
         while (i < 300) : (i += 1) {
-            const two_chunk = Generator.mtpRegimeForce(&r, i) orelse true;
+            const two_chunk = mtpRegimeForce(&r, i) orelse true;
             const drafts: u32 = if (two_chunk) 2 else 1;
             var tokens: f32 = 1.0;
             var d: u32 = 0;
             while (d < drafts and rand.float(f32) < p) : (d += 1) tokens += 1.0;
             if (two_chunk) two_rounds += 1;
             rounds += 1;
-            Generator.mtpRegimeObserve(&r, two_chunk, 1, if (two_chunk) two_ms else one_ms, tokens);
+            mtpRegimeObserve(&r, two_chunk, 1, if (two_chunk) two_ms else one_ms, tokens);
         }
     }
     try testing.expect(@as(f32, @floatFromInt(two_rounds)) > 0.72 * @as(f32, @floatFromInt(rounds)));
@@ -2388,7 +2075,7 @@ test "MtpCostSource: a measured cliff stops the plan where the fitted surface wo
     // position 5 at 0.26 floor units and extends; the table has measured
     // it. Same acceptance, same cap, two answers.
     const a = [_]f32{ 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95 };
-    const prior = Generator.mtpEvPlanForAt(&a, 8, MTP_EV_DEFAULT_COSTS, 8, 10000);
+    const prior = mtpEvPlanForAt(&a, 8, MTP_EV_DEFAULT_COSTS, 8, 10000);
     try testing.expect(prior.m_hi >= 5);
     var t = round_cost.Table{};
     for (0..round_cost.MIN_SAMPLES) |_| {
@@ -2400,13 +2087,13 @@ test "MtpCostSource: a measured cliff stops the plan where the fitted surface wo
     try testing.expect(src.fromTable());
     // Anchored at the narrowest measured width: the two sources agree
     // there, and below it the prior's shape fills in.
-    try testing.expectApproxEqAbs(Generator.mtpEvRoundCostAt(MTP_EV_DEFAULT_COSTS, 3, false, 10000), src.roundCost(3, false), 1e-4);
-    try testing.expectApproxEqAbs(Generator.mtpEvRoundCostAt(MTP_EV_DEFAULT_COSTS, 2, false, 10000), src.roundCost(2, false), 1e-4);
+    try testing.expectApproxEqAbs(mtpEvRoundCostAt(MTP_EV_DEFAULT_COSTS, 3, false, 10000), src.roundCost(3, false), 1e-4);
+    try testing.expectApproxEqAbs(mtpEvRoundCostAt(MTP_EV_DEFAULT_COSTS, 2, false, 10000), src.roundCost(2, false), 1e-4);
     try testing.expect(src.marginal(5) > 2.5 * src.marginal(4));
     // Past the widest measured width the cliff's slope continues (it is
     // steeper than the prior's marginal here).
     try testing.expectApproxEqAbs(src.roundCost(5, false) + (src.roundCost(5, false) - src.roundCost(4, false)), src.roundCost(6, false), 1e-3);
-    const measured = Generator.mtpEvPlanSrc(&a, 8, src, 8);
+    const measured = mtpEvPlanSrc(&a, 8, src, 8);
     try testing.expectEqual(@as(u32, 4), measured.m_hi);
     try testing.expect(measured.m_lo <= 4);
     // ONE sample at the cliff (untrusted) already floors the horizon.
@@ -2417,20 +2104,20 @@ test "MtpCostSource: a measured cliff stops the plan where the fitted surface wo
     }
     _ = t1.observe(5, 10000, 102.0, 6.0, true, false);
     const src1 = MtpCostSource.init(MTP_EV_DEFAULT_COSTS, 10000, &t1);
-    try testing.expectEqual(@as(u32, 4), Generator.mtpEvPlanSrc(&a, 8, src1, 8).m_hi);
+    try testing.expectEqual(@as(u32, 4), mtpEvPlanSrc(&a, 8, src1, 8).m_hi);
     // ...and the trial stops asking for it (two-chunk plan, nothing owed).
-    try testing.expect(Generator.mtpWidthTrialTarget(&t1, 10000, .{ .m_lo = 4, .m_hi = 5, .tau_ln = 0 }, 8, true) == null);
+    try testing.expect(mtpWidthTrialTarget(&t1, 10000, .{ .m_lo = 4, .m_hi = 5, .tau_ln = 0 }, 8, true) == null);
     // An unmeasured base is trialled only under a two-chunk plan with a settled base.
     const empty_t = round_cost.Table{};
-    try testing.expect(Generator.mtpWidthTrialTarget(&empty_t, 1000, .{ .m_lo = 3, .m_hi = 3, .tau_ln = 0 }, 8, true) == null);
-    try testing.expect(Generator.mtpWidthTrialTarget(&empty_t, 1000, .{ .m_lo = 3, .m_hi = 5, .tau_ln = 0 }, 8, false) == null);
-    try testing.expectEqual(@as(u32, 3), Generator.mtpWidthTrialTarget(&empty_t, 1000, .{ .m_lo = 3, .m_hi = 5, .tau_ln = 0 }, 8, true).?);
-    try testing.expect(Generator.mtpWidthTrialPeriod(&t1, 10000, 4) >= 100);
+    try testing.expect(mtpWidthTrialTarget(&empty_t, 1000, .{ .m_lo = 3, .m_hi = 3, .tau_ln = 0 }, 8, true) == null);
+    try testing.expect(mtpWidthTrialTarget(&empty_t, 1000, .{ .m_lo = 3, .m_hi = 5, .tau_ln = 0 }, 8, false) == null);
+    try testing.expectEqual(@as(u32, 3), mtpWidthTrialTarget(&empty_t, 1000, .{ .m_lo = 3, .m_hi = 5, .tau_ln = 0 }, 8, true).?);
+    try testing.expect(mtpWidthTrialPeriod(&t1, 10000, 4) >= 100);
     // An inactive bucket with no active neighbour is the prior, verbatim.
     const empty = round_cost.Table{};
     const cold = MtpCostSource.init(MTP_EV_DEFAULT_COSTS, 10000, &empty);
     try testing.expect(!cold.fromTable());
-    const cold_plan = Generator.mtpEvPlanSrc(&a, 8, cold, 8);
+    const cold_plan = mtpEvPlanSrc(&a, 8, cold, 8);
     try testing.expectEqual(prior.m_hi, cold_plan.m_hi);
     try testing.expectEqual(prior.m_lo, cold_plan.m_lo);
 }
@@ -2440,8 +2127,8 @@ test "mtpWidthTrial: blocks per period, idempotent per round, period grows with 
     var forced: u32 = 0;
     var i: u32 = 10;
     while (i < 210) : (i += 1) {
-        const f = Generator.mtpWidthTrialForce(&wt, i, 8, true);
-        try testing.expectEqual(f, Generator.mtpWidthTrialForce(&wt, i, 8, true)); // asked twice, same answer
+        const f = mtpWidthTrialForce(&wt, i, 8, true);
+        try testing.expectEqual(f, mtpWidthTrialForce(&wt, i, 8, true)); // asked twice, same answer
         if (f) forced += 1;
     }
     // Identity checkable from the log: forced rounds == block * trials.
@@ -2449,19 +2136,19 @@ test "mtpWidthTrial: blocks per period, idempotent per round, period grows with 
     try testing.expect(wt.trials >= 17 and wt.trials <= 19);
     // Unmeasured next width: default period. 10% worse: 60. 21% worse: 128.
     var t = round_cost.Table{};
-    try testing.expectEqual(round_cost.EXPLORE_PERIOD_COLD, Generator.mtpWidthTrialPeriod(&t, 1000, 4));
+    try testing.expectEqual(round_cost.EXPLORE_PERIOD_COLD, mtpWidthTrialPeriod(&t, 1000, 4));
     for (0..round_cost.MIN_SAMPLES) |_| {
         _ = t.observe(4, 1000, 40.0, 4.0, true, false);
         _ = t.observe(5, 1000, 55.0, 5.0, true, false);
     }
-    try testing.expectEqual(@as(u32, 60), Generator.mtpWidthTrialPeriod(&t, 1000, 4));
+    try testing.expectEqual(@as(u32, 60), mtpWidthTrialPeriod(&t, 1000, 4));
     // One better-looking sample is not a period: cold until trusted.
     var u = round_cost.Table{};
     for (0..round_cost.MIN_SAMPLES) |_| _ = u.observe(4, 1000, 40.0, 4.0, true, false);
     _ = u.observe(5, 1000, 45.0, 5.0, true, false);
-    try testing.expectEqual(round_cost.EXPLORE_PERIOD_COLD, Generator.mtpWidthTrialPeriod(&u, 1000, 4));
+    try testing.expectEqual(round_cost.EXPLORE_PERIOD_COLD, mtpWidthTrialPeriod(&u, 1000, 4));
     for (0..round_cost.MIN_SAMPLES) |_| _ = t.observe(6, 1000, 80.0, 6.0, true, false);
-    try testing.expectEqual(@as(u32, 128), Generator.mtpWidthTrialPeriod(&t, 1000, 5));
+    try testing.expectEqual(@as(u32, 128), mtpWidthTrialPeriod(&t, 1000, 5));
 }
 
 test "round_cost: a simulated round loop measures every width the chooser picks and settles under the cliff" {
@@ -2497,11 +2184,11 @@ test "round_cost: a simulated round loop measures every width the chooser picks 
     var i: u32 = 10;
     while (i < 600) : (i += 1) {
         const src = MtpCostSource.init(MTP_EV_DEFAULT_COSTS, 1000, &t);
-        var plan = Generator.mtpEvPlanSrc(&a, 8, src, m_lo_prev + 1);
+        var plan = mtpEvPlanSrc(&a, 8, src, m_lo_prev + 1);
         if (plan.m_lo == m_lo_prev) streak += 1 else streak = 0;
-        if (Generator.mtpWidthTrialTarget(&t, 1000, plan, 8, streak >= 2)) |target| {
+        if (mtpWidthTrialTarget(&t, 1000, plan, 8, streak >= 2)) |target| {
             // `t` is a default (`.legacy`) table, so this loop runs the arm-once schedule it was fitted on.
-            if (Generator.mtpWidthTrialForce(&wt, i, Generator.mtpWidthTrialPeriod(&t, 1000, plan.m_lo), round_cost.schedulePeriodReread(t.layout))) plan = Generator.mtpWidthTrialPlan(target);
+            if (mtpWidthTrialForce(&wt, i, mtpWidthTrialPeriod(&t, 1000, plan.m_lo), round_cost.schedulePeriodReread(t.layout))) plan = mtpWidthTrialPlan(target);
         }
         // Run it: a two-chunk plan extends (confidence is high), so the
         // realized width is m_hi — and, as in mtpRoundEndObserve, only a
@@ -2511,7 +2198,7 @@ test "round_cost: a simulated round loop measures every width the chooser picks 
         picked[m] += 1;
         if (i >= 200 and m >= 5) late_wide += 1;
         last_m = m;
-        const tokens: f32 = Generator.mtpEvExpectedTokens(&a, m);
+        const tokens: f32 = mtpEvExpectedTokens(&a, m);
         const transition = prev_two or prev_two2 or (if (prev) |p| p != m else true) or (if (prev2) |p| p != m else true);
         if (!two_chunk) _ = t.observe(m, 1000, Machine.roundMs(m), tokens, true, transition);
         prev2 = prev;
@@ -2550,19 +2237,19 @@ test "mtpEvPlanFor: DEFAULT costs carry the post-sdpa-split surface (2026-08-15 
     // Hot uniform 90%: base now rides the WIDER flat region (m_lo 4, was 3
     // under refit #3), extension one step into the ramp.
     const hot = [_]f32{ 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9 };
-    const hot_plan = Generator.mtpEvPlanFor(&hot, 8, costs, 8);
+    const hot_plan = mtpEvPlanFor(&hot, 8, costs, 8);
     try testing.expectEqual(@as(u32, 4), hot_plan.m_lo);
     try testing.expectEqual(@as(u32, 5), hot_plan.m_hi);
     try testing.expectApproxEqAbs(@as(f32, -0.0943), hot_plan.tau_ln, 5e-3);
     // Marginal 75%: base stays 3, one cheap flat extension position.
     const mid = [_]f32{ 0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75 };
-    const mid_plan = Generator.mtpEvPlanFor(&mid, 8, costs, 8);
+    const mid_plan = mtpEvPlanFor(&mid, 8, costs, 8);
     try testing.expectEqual(@as(u32, 3), mid_plan.m_lo);
     try testing.expectEqual(@as(u32, 4), mid_plan.m_hi);
     try testing.expectApproxEqAbs(@as(f32, -0.786), mid_plan.tau_ln, 5e-3);
     // The oQ4e head's measured decayed chain still plans a 2-deep base.
     const oq4e = [_]f32{ 0.78, 0.50, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45 };
-    const oq4e_plan = Generator.mtpEvPlanFor(&oq4e, 8, costs, 8);
+    const oq4e_plan = mtpEvPlanFor(&oq4e, 8, costs, 8);
     try testing.expectEqual(@as(u32, 2), oq4e_plan.m_lo);
 }
 
@@ -2573,20 +2260,20 @@ test "mtpExtDryAllows: a dry streak collapses to single-chunk, cooldown expires 
     // Considering rounds below the streak threshold stay allowed.
     var i: u32 = 0;
     while (i < thr - 1) : (i += 1) {
-        try testing.expect(Generator.mtpExtDryAllows(&streak, &cooldown, thr));
+        try testing.expect(mtpExtDryAllows(&streak, &cooldown, thr));
         streak += 1; // caller records "considered, did not extend"
     }
     // The full dry streak trips the cooldown: consideration collapses.
     streak = thr;
-    try testing.expect(!Generator.mtpExtDryAllows(&streak, &cooldown, thr));
+    try testing.expect(!mtpExtDryAllows(&streak, &cooldown, thr));
     try testing.expectEqual(@as(u32, 0), streak);
     // Cooldown rounds stay collapsed and count down.
     var blocked: u32 = 0;
-    while (!Generator.mtpExtDryAllows(&streak, &cooldown, thr)) blocked += 1;
+    while (!mtpExtDryAllows(&streak, &cooldown, thr)) blocked += 1;
     try testing.expectEqual(MTP_EXT_DRY_COOLDOWN - 1, blocked);
     // After the cooldown, consideration re-opens (fresh trial, streak 0).
     try testing.expectEqual(@as(u32, 0), streak);
-    try testing.expect(Generator.mtpExtDryAllows(&streak, &cooldown, thr));
+    try testing.expect(mtpExtDryAllows(&streak, &cooldown, thr));
     // An extension firing resets the streak (caller does streak = 0) — the
     // gate never trips on workloads where extension pays.
 }
@@ -2597,42 +2284,41 @@ test "mtpExtDryAllows: a lower cost-aware threshold trips the cooldown sooner" {
     const thr: u32 = 4; // e.g. an expensive sync throttled hard
     var i: u32 = 0;
     while (i < thr - 1) : (i += 1) {
-        try testing.expect(Generator.mtpExtDryAllows(&streak, &cooldown, thr));
+        try testing.expect(mtpExtDryAllows(&streak, &cooldown, thr));
         streak += 1;
     }
     streak = thr;
-    try testing.expect(!Generator.mtpExtDryAllows(&streak, &cooldown, thr));
+    try testing.expect(!mtpExtDryAllows(&streak, &cooldown, thr));
     try testing.expectEqual(@as(u32, 0), streak);
     // The fresh trial still fits inside an echo stretch even at the floor.
     try testing.expect(MTP_EXT_DRY_MIN + MTP_EXT_DRY_COOLDOWN < 70);
 }
 
 test "mtpExtDryThresholdFor: cost-aware dry threshold scales inversely with the measured sync fraction" {
-    const D = Generator;
     // Unmeasured (either EMA still 0) keeps the fixed dry budget — no behavior
     // change until the live cost is known.
-    try testing.expectEqual(MTP_EXT_DRY_ROUNDS, D.mtpExtDryThresholdFor(0.0, 45.0));
-    try testing.expectEqual(MTP_EXT_DRY_ROUNDS, D.mtpExtDryThresholdFor(2.4, 0.0));
+    try testing.expectEqual(MTP_EXT_DRY_ROUNDS, mtpExtDryThresholdFor(0.0, 45.0));
+    try testing.expectEqual(MTP_EXT_DRY_ROUNDS, mtpExtDryThresholdFor(2.4, 0.0));
     // A near-free sync (tiny fraction) tolerates the full dry budget.
-    try testing.expectEqual(MTP_EXT_DRY_ROUNDS, D.mtpExtDryThresholdFor(0.2, 45.0));
+    try testing.expectEqual(MTP_EXT_DRY_ROUNDS, mtpExtDryThresholdFor(0.2, 45.0));
     // An expensive sync (large fraction) collapses toward the floor.
-    try testing.expectEqual(MTP_EXT_DRY_MIN, D.mtpExtDryThresholdFor(9.0, 45.0));
+    try testing.expectEqual(MTP_EXT_DRY_MIN, mtpExtDryThresholdFor(9.0, 45.0));
     // Monotonic: a costlier sync never tolerates MORE dry rounds.
-    try testing.expect(D.mtpExtDryThresholdFor(4.0, 45.0) <= D.mtpExtDryThresholdFor(1.0, 45.0));
+    try testing.expect(mtpExtDryThresholdFor(4.0, 45.0) <= mtpExtDryThresholdFor(1.0, 45.0));
     // Always bounded — never below the floor (a zero threshold would trip
     // every round and close the horizon; the fresh-trial guarantee survives
     // any cost).
-    try testing.expect(D.mtpExtDryThresholdFor(1000.0, 45.0) >= MTP_EXT_DRY_MIN);
+    try testing.expect(mtpExtDryThresholdFor(1000.0, 45.0) >= MTP_EXT_DRY_MIN);
     // The measured 8K operating point (sync ~2.4 ms of a ~45 ms round) lands
     // in the throttled band, well below the fixed 16.
-    const at_8k = D.mtpExtDryThresholdFor(2.4, 45.0);
+    const at_8k = mtpExtDryThresholdFor(2.4, 45.0);
     try testing.expect(at_8k >= MTP_EXT_DRY_MIN and at_8k < MTP_EXT_DRY_ROUNDS);
 }
 
 test "mtpEvPlanFor: cap 1 is a plain depth-1 round" {
     const costs = MTP_EV_DEFAULT_COSTS;
     const a = [_]f32{ 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9 };
-    const plan = Generator.mtpEvPlanFor(&a, 1, costs, 8);
+    const plan = mtpEvPlanFor(&a, 1, costs, 8);
     try testing.expectEqual(@as(u32, 1), plan.m_lo);
     try testing.expectEqual(@as(u32, 1), plan.m_hi);
 }
@@ -2641,75 +2327,73 @@ test "mtpEvObserve: conditional EMA updates hit accepted indices, the reject ind
     var a = [_]f32{ 0.5, 0.5, 0.5, 0.5 };
     // 3 drafted, 1 accepted: index 0 saw a success, index 1 saw the reject,
     // index 2 was never conditionally reached (no observation).
-    Generator.mtpEvObserve(&a, 3, 1, 0.15);
+    mtpEvObserve(&a, 3, 1, 0.15);
     try testing.expectApproxEqAbs(@as(f32, 0.575), a[0], 1e-5);
     try testing.expectApproxEqAbs(@as(f32, 0.425), a[1], 1e-5);
     try testing.expectApproxEqAbs(@as(f32, 0.5), a[2], 1e-5);
     try testing.expectApproxEqAbs(@as(f32, 0.5), a[3], 1e-5);
     // Full accept: every drafted index saw a success, none saw a reject.
     var b = [_]f32{ 0.5, 0.5, 0.5, 0.5 };
-    Generator.mtpEvObserve(&b, 2, 2, 0.15);
+    mtpEvObserve(&b, 2, 2, 0.15);
     try testing.expectApproxEqAbs(@as(f32, 0.575), b[0], 1e-5);
     try testing.expectApproxEqAbs(@as(f32, 0.575), b[1], 1e-5);
     try testing.expectApproxEqAbs(@as(f32, 0.5), b[2], 1e-5);
 }
 
 test "mtpChainLogConf: sums clamped log-confidences; NaN can never pass a gate" {
-    try testing.expectApproxEqAbs(@as(f32, -0.3), Generator.mtpChainLogConf(&[_]f32{ -0.1, -0.2 }), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, -0.3), mtpChainLogConf(&[_]f32{ -0.1, -0.2 }), 1e-5);
     // Positive numeric noise clamps to 0 (a log-prob is never > 0).
-    try testing.expectApproxEqAbs(@as(f32, -0.1), Generator.mtpChainLogConf(&[_]f32{ 0.05, -0.1 }), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, -0.1), mtpChainLogConf(&[_]f32{ 0.05, -0.1 }), 1e-5);
     // NaN -> -inf: `chain >= tau_ln` is false for every finite tau.
-    const nan_chain = Generator.mtpChainLogConf(&[_]f32{ -0.1, std.math.nan(f32) });
+    const nan_chain = mtpChainLogConf(&[_]f32{ -0.1, std.math.nan(f32) });
     try testing.expect(nan_chain == -std.math.inf(f32));
     try testing.expect(!(nan_chain >= @log(@as(f32, 0.05))));
 }
 
 test "mtpAdaptiveVoteFor: a switch needs BOTH measured prices past the margin" {
-    const G = Generator;
     const margin = MTP_ADAPTIVE_MARGIN;
-    try testing.expectEqual(MtpAdaptiveVote.serial, G.mtpAdaptiveVoteFor(12.0, 12.0, 10.0, margin));
+    try testing.expectEqual(MtpAdaptiveVote.serial, mtpAdaptiveVoteFor(12.0, 12.0, 10.0, margin));
     // Either price inside the bar keeps speculation.
-    try testing.expectEqual(MtpAdaptiveVote.mtp, G.mtpAdaptiveVoteFor(12.0, 9.0, 10.0, margin));
-    try testing.expectEqual(MtpAdaptiveVote.mtp, G.mtpAdaptiveVoteFor(9.0, 12.0, 10.0, margin));
-    try testing.expectEqual(MtpAdaptiveVote.mtp, G.mtpAdaptiveVoteFor(9.0, 9.0, 10.0, margin));
-    try testing.expectEqual(MtpAdaptiveVote.mtp, G.mtpAdaptiveVoteFor(12.0, 12.0, 11.5, margin));
-    try testing.expectEqual(MtpAdaptiveVote.serial, G.mtpAdaptiveVoteFor(12.0, 12.0, 11.4, margin));
-    try testing.expectEqual(MtpAdaptiveVote.mtp, G.mtpAdaptiveVoteFor(12.0, 12.0, 12.0, 0.0));
+    try testing.expectEqual(MtpAdaptiveVote.mtp, mtpAdaptiveVoteFor(12.0, 9.0, 10.0, margin));
+    try testing.expectEqual(MtpAdaptiveVote.mtp, mtpAdaptiveVoteFor(9.0, 12.0, 10.0, margin));
+    try testing.expectEqual(MtpAdaptiveVote.mtp, mtpAdaptiveVoteFor(9.0, 9.0, 10.0, margin));
+    try testing.expectEqual(MtpAdaptiveVote.mtp, mtpAdaptiveVoteFor(12.0, 12.0, 11.5, margin));
+    try testing.expectEqual(MtpAdaptiveVote.serial, mtpAdaptiveVoteFor(12.0, 12.0, 11.4, margin));
+    try testing.expectEqual(MtpAdaptiveVote.mtp, mtpAdaptiveVoteFor(12.0, 12.0, 12.0, 0.0));
 
     const nan = std.math.nan(f32);
-    try testing.expectEqual(MtpAdaptiveVote.undecided, G.mtpAdaptiveVoteFor(null, 12.0, 10.0, margin));
-    try testing.expectEqual(MtpAdaptiveVote.undecided, G.mtpAdaptiveVoteFor(12.0, null, 10.0, margin));
-    try testing.expectEqual(MtpAdaptiveVote.undecided, G.mtpAdaptiveVoteFor(12.0, 12.0, null, margin));
-    try testing.expectEqual(MtpAdaptiveVote.undecided, G.mtpAdaptiveVoteFor(0.0, 12.0, 10.0, margin));
-    try testing.expectEqual(MtpAdaptiveVote.undecided, G.mtpAdaptiveVoteFor(12.0, 0.0, 10.0, margin));
-    try testing.expectEqual(MtpAdaptiveVote.undecided, G.mtpAdaptiveVoteFor(12.0, 12.0, 0.0, margin));
-    try testing.expectEqual(MtpAdaptiveVote.undecided, G.mtpAdaptiveVoteFor(nan, 12.0, 10.0, margin));
-    try testing.expectEqual(MtpAdaptiveVote.undecided, G.mtpAdaptiveVoteFor(12.0, nan, 10.0, margin));
-    try testing.expectEqual(MtpAdaptiveVote.undecided, G.mtpAdaptiveVoteFor(12.0, 12.0, nan, margin));
-    try testing.expectEqual(MtpAdaptiveVote.undecided, G.mtpAdaptiveVoteFor(12.0, 12.0, 10.0, nan));
+    try testing.expectEqual(MtpAdaptiveVote.undecided, mtpAdaptiveVoteFor(null, 12.0, 10.0, margin));
+    try testing.expectEqual(MtpAdaptiveVote.undecided, mtpAdaptiveVoteFor(12.0, null, 10.0, margin));
+    try testing.expectEqual(MtpAdaptiveVote.undecided, mtpAdaptiveVoteFor(12.0, 12.0, null, margin));
+    try testing.expectEqual(MtpAdaptiveVote.undecided, mtpAdaptiveVoteFor(0.0, 12.0, 10.0, margin));
+    try testing.expectEqual(MtpAdaptiveVote.undecided, mtpAdaptiveVoteFor(12.0, 0.0, 10.0, margin));
+    try testing.expectEqual(MtpAdaptiveVote.undecided, mtpAdaptiveVoteFor(12.0, 12.0, 0.0, margin));
+    try testing.expectEqual(MtpAdaptiveVote.undecided, mtpAdaptiveVoteFor(nan, 12.0, 10.0, margin));
+    try testing.expectEqual(MtpAdaptiveVote.undecided, mtpAdaptiveVoteFor(12.0, nan, 10.0, margin));
+    try testing.expectEqual(MtpAdaptiveVote.undecided, mtpAdaptiveVoteFor(12.0, 12.0, nan, margin));
+    try testing.expectEqual(MtpAdaptiveVote.undecided, mtpAdaptiveVoteFor(12.0, 12.0, 10.0, nan));
 }
 
 test "mtpAdaptiveBucketOf: the decision and the re-entry resolve ONE bucket (H6 oscillation)" {
-    const G = Generator;
     const kv: u32 = 40_000;
     const own = round_cost.bucketFor(kv);
 
-    try testing.expectEqual(own, G.mtpAdaptiveBucketOf(null, kv, .long));
-    try testing.expectEqual(@as(usize, own + 1), G.mtpAdaptiveBucketOf(own + 1, kv, .long));
-    try testing.expect(G.mtpAdaptiveBucketOf(own + 1, kv, .long) != round_cost.bucketFor(kv));
+    try testing.expectEqual(own, mtpAdaptiveBucketOf(null, kv, .long));
+    try testing.expectEqual(@as(usize, own + 1), mtpAdaptiveBucketOf(own + 1, kv, .long));
+    try testing.expect(mtpAdaptiveBucketOf(own + 1, kv, .long) != round_cost.bucketFor(kv));
 
     // Two resolvers oscillated: switch, crossing, re-enter, switch again.
     var osc = MtpAdaptive{};
-    _ = osc.round(0, G.mtpAdaptiveBucketOf(own + 1, kv, .long), .serial, 1);
+    _ = osc.round(0, mtpAdaptiveBucketOf(own + 1, kv, .long), .serial, 1);
     try testing.expectEqual(MtpAdaptiveArm.serial, osc.arm);
     try testing.expectEqual(MtpAdaptiveAction.to_mtp, osc.serialTick(round_cost.bucketFor(kv)));
 
     var ok = MtpAdaptive{};
-    const b = G.mtpAdaptiveBucketOf(own + 1, kv, .long);
+    const b = mtpAdaptiveBucketOf(own + 1, kv, .long);
     _ = ok.round(0, b, .serial, 1);
     var i: u32 = 0;
     while (i < 50) : (i += 1) {
-        try testing.expectEqual(MtpAdaptiveAction.none, ok.serialTick(G.mtpAdaptiveBucketOf(own + 1, kv, .long)));
+        try testing.expectEqual(MtpAdaptiveAction.none, ok.serialTick(mtpAdaptiveBucketOf(own + 1, kv, .long)));
     }
     try testing.expectEqual(MtpAdaptiveArm.serial, ok.arm);
 }
@@ -2717,64 +2401,61 @@ test "mtpAdaptiveBucketOf: the decision and the re-entry resolve ONE bucket (H6 
 test "adaptive serial re-enters when the request crosses into a bucket nothing has measured" {
     // The pagoda request: w2 trusted in 32-64k only, the switch at 33k, then 58k serial tokens
     // to 91.8k that never re-entered: the read bucket kept resolving 64-128k back onto 32-64k.
-    const G = Generator;
     var t = round_cost.Table{ .layout = .long };
     for (0..round_cost.MIN_SAMPLES) |_| _ = t.observe(2, 33_000, 36.8, 1.65, true, false);
     const kv_switch: u32 = 33_000;
-    const read = G.mtpAdaptiveBucketOf(t.bucketToRead(kv_switch), kv_switch, t.layout);
+    const read = mtpAdaptiveBucketOf(t.bucketToRead(kv_switch), kv_switch, t.layout);
     var a = MtpAdaptive{};
     for (0..MTP_ADAPTIVE_CONFIRM) |i| _ = a.round(@intCast(i), read, .serial, MTP_ADAPTIVE_CONFIRM);
     try testing.expectEqual(MtpAdaptiveArm.serial, a.arm);
 
     var kv: u32 = kv_switch + 1;
     while (kv < 65_536) : (kv += 61) {
-        try testing.expectEqual(MtpAdaptiveAction.none, G.mtpAdaptiveSerialTickFor(&a, &t, kv));
+        try testing.expectEqual(MtpAdaptiveAction.none, mtpAdaptiveSerialTickFor(&a, &t, kv));
     }
-    try testing.expectEqual(MtpAdaptiveAction.to_mtp, G.mtpAdaptiveSerialTickFor(&a, &t, 65_536));
+    try testing.expectEqual(MtpAdaptiveAction.to_mtp, mtpAdaptiveSerialTickFor(&a, &t, 65_536));
     try testing.expectEqual(MtpAdaptiveArm.undecided, a.arm);
 
     // A switch that read a neighbour (own bucket unmeasured) must not re-enter on its next tick (H6).
     var lo = round_cost.Table{ .layout = .long };
     for (0..round_cost.MIN_SAMPLES) |_| _ = lo.observe(2, 20_000, 36.8, 1.65, true, false);
     var n = MtpAdaptive{};
-    _ = n.round(0, G.mtpAdaptiveBucketOf(lo.bucketToRead(40_000), 40_000, lo.layout), .serial, 1);
+    _ = n.round(0, mtpAdaptiveBucketOf(lo.bucketToRead(40_000), 40_000, lo.layout), .serial, 1);
     kv = 40_001;
     while (kv < 65_536) : (kv += 61) {
-        try testing.expectEqual(MtpAdaptiveAction.none, G.mtpAdaptiveSerialTickFor(&n, &lo, kv));
+        try testing.expectEqual(MtpAdaptiveAction.none, mtpAdaptiveSerialTickFor(&n, &lo, kv));
     }
-    try testing.expectEqual(MtpAdaptiveAction.to_mtp, G.mtpAdaptiveSerialTickFor(&n, &lo, 65_536));
+    try testing.expectEqual(MtpAdaptiveAction.to_mtp, mtpAdaptiveSerialTickFor(&n, &lo, 65_536));
 }
 
 test "mtpAdaptiveRegimeMoved: a switch either way, or a crossing, drops the price window" {
-    const G = Generator;
     const A = MtpAdaptiveArm;
-    try testing.expect(!G.mtpAdaptiveRegimeMoved(null, .undecided, null, .undecided));
-    try testing.expect(!G.mtpAdaptiveRegimeMoved(3, .mtp, 3, .mtp));
-    try testing.expect(G.mtpAdaptiveRegimeMoved(3, A.mtp, 3, A.serial));
-    try testing.expect(G.mtpAdaptiveRegimeMoved(3, A.serial, 3, A.undecided));
-    try testing.expect(G.mtpAdaptiveRegimeMoved(3, A.undecided, 3, A.mtp));
-    try testing.expect(G.mtpAdaptiveRegimeMoved(3, A.mtp, 4, A.mtp));
-    try testing.expect(G.mtpAdaptiveRegimeMoved(null, A.mtp, 4, A.mtp));
-    try testing.expect(G.mtpAdaptiveRegimeMoved(3, A.mtp, null, A.mtp));
+    try testing.expect(!mtpAdaptiveRegimeMoved(null, .undecided, null, .undecided));
+    try testing.expect(!mtpAdaptiveRegimeMoved(3, .mtp, 3, .mtp));
+    try testing.expect(mtpAdaptiveRegimeMoved(3, A.mtp, 3, A.serial));
+    try testing.expect(mtpAdaptiveRegimeMoved(3, A.serial, 3, A.undecided));
+    try testing.expect(mtpAdaptiveRegimeMoved(3, A.undecided, 3, A.mtp));
+    try testing.expect(mtpAdaptiveRegimeMoved(3, A.mtp, 4, A.mtp));
+    try testing.expect(mtpAdaptiveRegimeMoved(null, A.mtp, 4, A.mtp));
+    try testing.expect(mtpAdaptiveRegimeMoved(3, A.mtp, null, A.mtp));
 
     var a = MtpAdaptive{};
     var pb = a.bucket;
     var pa = a.arm;
     _ = a.round(0, 5, .serial, 1); // first vote: bucket null -> 5, arm -> serial
-    try testing.expect(G.mtpAdaptiveRegimeMoved(pb, pa, a.bucket, a.arm));
+    try testing.expect(mtpAdaptiveRegimeMoved(pb, pa, a.bucket, a.arm));
     pb = a.bucket;
     pa = a.arm;
     _ = a.serialTick(6); // crossing: re-opens the decision
-    try testing.expect(G.mtpAdaptiveRegimeMoved(pb, pa, a.bucket, a.arm));
+    try testing.expect(mtpAdaptiveRegimeMoved(pb, pa, a.bucket, a.arm));
     // A tick that changes nothing must not drop the window, or it can never fill.
     pb = a.bucket;
     pa = a.arm;
     _ = a.serialTick(6);
-    try testing.expect(!G.mtpAdaptiveRegimeMoved(pb, pa, a.bucket, a.arm));
+    try testing.expect(!mtpAdaptiveRegimeMoved(pb, pa, a.bucket, a.arm));
 }
 
 test "mtpAdaptiveKvEligible: short context is below the floor, and the floor is the default" {
-    const G = Generator;
     const floor = MTP_ADAPTIVE_MIN_KV;
     try testing.expectEqual(@as(u32, 32768), floor);
 
@@ -2782,29 +2463,28 @@ test "mtpAdaptiveKvEligible: short context is below the floor, and the floor is 
     var i: u32 = 0;
     while (i < 30) : (i += 1) {
         const kv: u32 = 60 + i * 7 + 200;
-        if (G.mtpAdaptiveKvEligible(kv, floor)) reached += 1;
+        if (mtpAdaptiveKvEligible(kv, floor)) reached += 1;
     }
     try testing.expectEqual(@as(u32, 0), reached);
 
-    try testing.expect(!G.mtpAdaptiveKvEligible(0, floor));
-    try testing.expect(!G.mtpAdaptiveKvEligible(floor - 1, floor));
-    try testing.expect(!G.mtpAdaptiveKvEligible(8_200, floor));
-    try testing.expect(!G.mtpAdaptiveKvEligible(16_400, floor));
-    try testing.expect(G.mtpAdaptiveKvEligible(floor, floor));
-    try testing.expect(G.mtpAdaptiveKvEligible(62_755, floor)); // the A/B prose prompt
-    try testing.expect(G.mtpAdaptiveKvEligible(374_000, floor)); // the ladder's top rung
+    try testing.expect(!mtpAdaptiveKvEligible(0, floor));
+    try testing.expect(!mtpAdaptiveKvEligible(floor - 1, floor));
+    try testing.expect(!mtpAdaptiveKvEligible(8_200, floor));
+    try testing.expect(!mtpAdaptiveKvEligible(16_400, floor));
+    try testing.expect(mtpAdaptiveKvEligible(floor, floor));
+    try testing.expect(mtpAdaptiveKvEligible(62_755, floor)); // the A/B prose prompt
+    try testing.expect(mtpAdaptiveKvEligible(374_000, floor)); // the ladder's top rung
 
-    try testing.expect(G.mtpAdaptiveKvEligible(1, 0));
-    try testing.expect(!G.mtpAdaptiveKvEligible(62_755, 131_072));
+    try testing.expect(mtpAdaptiveKvEligible(1, 0));
+    try testing.expect(!mtpAdaptiveKvEligible(62_755, 131_072));
 }
 
 test "mtpHeadPositionDrift: re-entry may only resume a head that is provably in sync" {
-    const G = Generator;
-    try testing.expectEqual(@as(i64, 0), G.mtpHeadPositionDrift(100, 20, 120));
-    try testing.expectEqual(@as(i64, 7), G.mtpHeadPositionDrift(100, 20, 127));
-    try testing.expectEqual(@as(i64, -3), G.mtpHeadPositionDrift(100, 20, 117));
-    try testing.expectEqual(@as(i64, 0), G.mtpHeadPositionDrift(100, 0, 999));
-    try testing.expectEqual(@as(i64, 0), G.mtpHeadPositionDrift(0, 0, 0));
+    try testing.expectEqual(@as(i64, 0), spec_types.headPositionDrift(100, 20, 120));
+    try testing.expectEqual(@as(i64, 7), spec_types.headPositionDrift(100, 20, 127));
+    try testing.expectEqual(@as(i64, -3), spec_types.headPositionDrift(100, 20, 117));
+    try testing.expectEqual(@as(i64, 0), spec_types.headPositionDrift(100, 0, 999));
+    try testing.expectEqual(@as(i64, 0), spec_types.headPositionDrift(0, 0, 0));
 
     var a = MtpAdaptive{};
     _ = a.round(0, 3, .serial, 1);
@@ -2817,44 +2497,42 @@ test "mtpHeadPositionDrift: re-entry may only resume a head that is provably in 
 }
 
 test "mtpSerialProbeArm: bounded RETRIES per bucket, and none once the cell is trusted" {
-    const G = Generator;
     var t = round_cost.Table{};
     const b = round_cost.bucketFor(20_000);
 
     var fired: u32 = 0;
     var i: u32 = 0;
     while (i < 50) : (i += 1) {
-        if (G.mtpSerialProbeArm(&t, b, true, true, true, true) != null) fired += 1;
+        if (mtpSerialProbeArm(&t, b, true, true, true, true) != null) fired += 1;
     }
     try testing.expectEqual(@as(u32, round_cost.MAX_SERIAL_PROBES), fired);
     try testing.expect(round_cost.MAX_SERIAL_PROBES > 1); // else it is the old flag
 
     var u = round_cost.Table{};
     const kv: u32 = 20_000;
-    try testing.expect(G.mtpSerialProbeArm(&u, b, true, true, true, true) != null);
+    try testing.expect(mtpSerialProbeArm(&u, b, true, true, true, true) != null);
     var k: u32 = 0;
     while (k < round_cost.MIN_SAMPLES) : (k += 1) _ = u.observeSerial(kv, 16.0, true, false);
     try testing.expect(u.serialMsPerTok(b) != null);
-    try testing.expect(G.mtpSerialProbeArm(&u, b, true, true, true, true) == null);
+    try testing.expect(mtpSerialProbeArm(&u, b, true, true, true, true) == null);
 
     var v = round_cost.Table{};
-    try testing.expect(G.mtpSerialProbeArm(&v, round_cost.bucketFor(1000), true, true, true, true) != null);
-    try testing.expect(G.mtpSerialProbeArm(&v, b, true, true, true, true) != null);
+    try testing.expect(mtpSerialProbeArm(&v, round_cost.bucketFor(1000), true, true, true, true) != null);
+    try testing.expect(mtpSerialProbeArm(&v, b, true, true, true, true) != null);
 
     var w = round_cost.Table{};
-    try testing.expect(G.mtpSerialProbeArm(&w, b, false, true, true, true) == null);
-    try testing.expect(G.mtpSerialProbeArm(&w, b, true, false, true, true) == null);
-    try testing.expect(G.mtpSerialProbeArm(&w, b, true, true, false, true) == null);
-    try testing.expect(G.mtpSerialProbeArm(&w, round_cost.N_BUCKETS, true, true, true, true) == null);
+    try testing.expect(mtpSerialProbeArm(&w, b, false, true, true, true) == null);
+    try testing.expect(mtpSerialProbeArm(&w, b, true, false, true, true) == null);
+    try testing.expect(mtpSerialProbeArm(&w, b, true, true, false, true) == null);
+    try testing.expect(mtpSerialProbeArm(&w, round_cost.N_BUCKETS, true, true, true, true) == null);
     try testing.expectEqual(@as(u8, 0), w.serial_probes[b]);
 }
 
 test "S21: a to_serial on a per-request head is not sticky; the release stays a one-shot" {
     if (comptime !@import("arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
-    const G = Generator;
     // The qwen4 head keeps per-request state now (`Qwen4MtpState`), so a serial switch
     // no longer has to give the module back.
-    try testing.expect(!G.stickyOnSerialSwitch(MtpHeadRef.of("qwen4", undefined)));
+    try testing.expect(!stickyOnSerialSwitch(MtpHeadRef.of("qwen4", undefined)));
 
     var a = MtpAdaptive{};
     try testing.expectEqual(MtpAdaptiveAction.to_serial, a.round(0, 3, .serial, 1));
@@ -2872,17 +2550,16 @@ test "S21: a to_serial on a per-request head is not sticky; the release stays a 
     try testing.expectEqual(MtpAdaptiveAction.none, a.round(2, 4, .serial, 1));
     try testing.expectEqual(MtpAdaptiveArm.serial, a.arm);
 
-    try testing.expect(G.stickyReleaseNow(true, false));
-    try testing.expect(!G.stickyReleaseNow(true, true));
-    try testing.expect(!G.stickyReleaseNow(false, false));
-    try testing.expect(!G.stickyReleaseNow(false, true));
+    try testing.expect(stickyReleaseNow(true, false));
+    try testing.expect(!stickyReleaseNow(true, true));
+    try testing.expect(!stickyReleaseNow(false, false));
+    try testing.expect(!stickyReleaseNow(false, true));
 }
 
 test "S21: a head that is not module-owned keeps its re-arm, and nothing about it changes" {
     if (comptime !@import("arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
-    const G = Generator;
-    try testing.expect(!G.stickyOnSerialSwitch(MtpHeadRef.of("qwen4", undefined)));
-    try testing.expect(!G.stickyOnSerialSwitch(null));
+    try testing.expect(!stickyOnSerialSwitch(MtpHeadRef.of("qwen4", undefined)));
+    try testing.expect(!stickyOnSerialSwitch(null));
 
     var b = MtpAdaptive{};
     try testing.expectEqual(MtpAdaptiveAction.to_serial, b.round(0, 3, .serial, 1));
@@ -2890,21 +2567,20 @@ test "S21: a head that is not module-owned keeps its re-arm, and nothing about i
     try testing.expectEqual(MtpAdaptiveAction.to_mtp, b.serialTick(4));
     try testing.expectEqual(MtpAdaptiveArm.undecided, b.arm);
 
-    try testing.expect(!Generator.mtpAdaptiveSerialEnabledFromEnv("0"));
+    try testing.expect(!mtpAdaptiveSerialEnabledFromEnv("0"));
 }
 
 test "mtpAdaptiveSerialEnabledFromEnv: the mechanism is on unless the lever says 0" {
-    try testing.expect(Generator.mtpAdaptiveSerialEnabledFromEnv(null));
-    try testing.expect(Generator.mtpAdaptiveSerialEnabledFromEnv(""));
-    try testing.expect(Generator.mtpAdaptiveSerialEnabledFromEnv("1"));
-    try testing.expect(!Generator.mtpAdaptiveSerialEnabledFromEnv("0"));
+    try testing.expect(mtpAdaptiveSerialEnabledFromEnv(null));
+    try testing.expect(mtpAdaptiveSerialEnabledFromEnv(""));
+    try testing.expect(mtpAdaptiveSerialEnabledFromEnv("1"));
+    try testing.expect(!mtpAdaptiveSerialEnabledFromEnv("0"));
 }
 
 test "characterization: a sidecar (legacy-layout) boot plans exactly as 26.9.1 did" {
     // A sidecar (legacy-layout) boot must plan exactly as before: a store-version bump made
     // every boot cold and a cold table runs every round as a two-chunk round (-25% decode on
     // the 27B). Every expectation below was recorded by running the 26.9.1 planner.
-    const G = Generator;
     const a = [_]f32{ 0.85, 0.78, 0.70, 0.60, 0.50, 0.42, 0.35, 0.30 };
     const kv: u32 = 8192; // one 27B rung; ~3.0-3.5 tok/round at m_lo 2-3
     const costs = MTP_EV_DEFAULT_COSTS;
@@ -2923,7 +2599,7 @@ test "characterization: a sidecar (legacy-layout) boot plans exactly as 26.9.1 d
     // Warm: a measured marginal the position cannot repay closes the valve; every round is single-chunk.
     var prev: u32 = 1;
     for (0..8) |_| {
-        const p = G.mtpEvPlanSrc(&a, cap, warm_src, prev + 1);
+        const p = mtpEvPlanSrc(&a, cap, warm_src, prev + 1);
         try testing.expectEqual(@as(u32, 2), p.m_lo);
         try testing.expectEqual(@as(u32, 2), p.m_hi); // no extension
         try testing.expectEqual(@as(f32, 0.0), p.tau_ln);
@@ -2933,13 +2609,13 @@ test "characterization: a sidecar (legacy-layout) boot plans exactly as 26.9.1 d
     // The same request on a cold table: every round extends.
     const cold_src = MtpCostSource.init(costs, kv, null);
     try testing.expect(!cold_src.fromTable());
-    const cold0 = G.mtpEvPlanSrc(&a, cap, cold_src, 2);
+    const cold0 = mtpEvPlanSrc(&a, cap, cold_src, 2);
     try testing.expectEqual(@as(u32, 2), cold0.m_lo);
     try testing.expectEqual(@as(u32, 4), cold0.m_hi);
     try testing.expectApproxEqAbs(@as(f32, -0.444614), cold0.tau_ln, 1e-5);
     prev = cold0.m_lo;
     for (0..7) |_| {
-        const p = G.mtpEvPlanSrc(&a, cap, cold_src, prev + 1);
+        const p = mtpEvPlanSrc(&a, cap, cold_src, prev + 1);
         try testing.expectEqual(@as(u32, 3), p.m_lo);
         try testing.expectEqual(@as(u32, 4), p.m_hi); // two-chunk, every round
         try testing.expectApproxEqAbs(@as(f32, -0.477666), p.tau_ln, 1e-5);
@@ -2956,7 +2632,7 @@ test "characterization: a sidecar (legacy-layout) boot plans exactly as 26.9.1 d
     const shallow_src = MtpCostSource.init(costs, kv, &shallow);
     prev = 1;
     for (0..8) |_| {
-        const p = G.mtpEvPlanSrc(&a, cap, shallow_src, prev + 1);
+        const p = mtpEvPlanSrc(&a, cap, shallow_src, prev + 1);
         try testing.expectEqual(@as(u32, 2), p.m_lo);
         try testing.expectEqual(@as(u32, 3), p.m_hi);
         try testing.expectApproxEqAbs(@as(f32, -0.488353), p.tau_ln, 1e-5);
@@ -2974,7 +2650,7 @@ test "characterization: a sidecar (legacy-layout) boot plans exactly as 26.9.1 d
     const wide_src = MtpCostSource.init(costs, kv, &wide);
     prev = 1;
     for (0..8) |_| {
-        const p = G.mtpEvPlanSrc(&a, cap, wide_src, prev + 1);
+        const p = mtpEvPlanSrc(&a, cap, wide_src, prev + 1);
         try testing.expectEqual(@as(u32, 2), p.m_lo);
         try testing.expectEqual(@as(u32, 4), p.m_hi);
         try testing.expectApproxEqAbs(@as(f32, -0.506371), p.tau_ln, 1e-5);
@@ -2983,23 +2659,22 @@ test "characterization: a sidecar (legacy-layout) boot plans exactly as 26.9.1 d
     prev = 1;
     var cold_final: u32 = 0;
     for (0..8) |_| {
-        const p = G.mtpEvPlanSrc(&a, cap, cold_src, prev + 1);
+        const p = mtpEvPlanSrc(&a, cap, cold_src, prev + 1);
         cold_final = p.m_lo;
         prev = p.m_lo;
     }
     try testing.expectEqual(@as(u32, 3), cold_final);
-    try testing.expect(cold_final != G.mtpEvPlanSrc(&a, cap, wide_src, 8).m_lo);
+    try testing.expect(cold_final != mtpEvPlanSrc(&a, cap, wide_src, 8).m_lo);
 
     try testing.expectEqual(
         @as(?u32, 3),
-        G.mtpWidthTrialTarget(&warm, kv, .{ .m_lo = 2, .m_hi = 2, .tau_ln = 0 }, cap, true),
+        mtpWidthTrialTarget(&warm, kv, .{ .m_lo = 2, .m_hi = 2, .tau_ln = 0 }, cap, true),
     );
 }
 
 test "characterization: a sidecar boot's width-trial SCHEDULE re-reads its period like qwen4" {
     // Which ROUND carries a trial: the previous arm-once schedule kept a
     // neighbour bucket's date; the re-read is every layout's.
-    const G = Generator;
     const legacy = round_cost.Table{ .layout = .legacy };
     const long = round_cost.Table{ .layout = .long };
     try testing.expect(round_cost.schedulePeriodReread(legacy.layout));
@@ -3011,7 +2686,7 @@ test "characterization: a sidecar boot's width-trial SCHEDULE re-reads its perio
             var i: u32 = 12;
             while (i < 200) : (i += 1) {
                 const period: u32 = if (i < 18) 124 else round_cost.EXPLORE_PERIOD_COLD;
-                if (G.mtpWidthTrialForce(&wt, i, period, reread)) return i;
+                if (mtpWidthTrialForce(&wt, i, period, reread)) return i;
             }
             return null;
         }
@@ -3021,37 +2696,33 @@ test "characterization: a sidecar boot's width-trial SCHEDULE re-reads its perio
 }
 
 test "mtpAdaptiveHeadEligible: the qwen4 head and MiMo's heads switch to serial, DSpark does not" {
-    const G = Generator;
     inline for (.{ .{ "qwen4", true }, .{ "mimo2", true }, .{ "dsv41", false } }) |c| {
-        if (comptime MtpHeadRef.has(c[0])) try testing.expectEqual(c[1], G.mtpAdaptiveHeadEligible(MtpHeadRef.of(c[0], undefined).kind()));
+        if (comptime MtpHeadRef.has(c[0])) try testing.expectEqual(c[1], mtpAdaptiveHeadEligible(MtpHeadRef.of(c[0], undefined).kind()));
     }
 }
 
 test "mtpAdaptiveMinKvFor: an arch's own floor, else the shared one" {
-    const G = Generator;
-    if (registry.ofModelType("mimo_v2") != null) try testing.expectEqual(@as(u32, 65536), G.mtpAdaptiveMinKvFor(&.{ .model_type = "mimo_v2" }));
-    try testing.expectEqual(MTP_ADAPTIVE_MIN_KV, G.mtpAdaptiveMinKvFor(&.{ .model_type = "not_a_served_arch" }));
+    if (registry.ofModelType("mimo_v2") != null) try testing.expectEqual(@as(u32, 65536), mtpAdaptiveMinKvFor(&.{ .model_type = "mimo_v2" }));
+    try testing.expectEqual(MTP_ADAPTIVE_MIN_KV, mtpAdaptiveMinKvFor(&.{ .model_type = "not_a_served_arch" }));
 }
 
 test "mtpAdaptiveModelEligible: the serial row and its price window are the module head's, not every MTP model's" {
-    const G = Generator;
-    try testing.expect(!G.mtpAdaptiveModelEligible(true, false));
-    try testing.expect(G.mtpAdaptiveModelEligible(true, true));
+    try testing.expect(!mtpAdaptiveModelEligible(true, false));
+    try testing.expect(mtpAdaptiveModelEligible(true, true));
     // `--no-mtp` on the calibrated arch still declines: the head's weights load with the trunk.
-    try testing.expect(!G.mtpAdaptiveModelEligible(false, true));
-    try testing.expect(!G.mtpAdaptiveModelEligible(false, false));
+    try testing.expect(!mtpAdaptiveModelEligible(false, true));
+    try testing.expect(!mtpAdaptiveModelEligible(false, false));
 }
 
 test "mtpSerialProbeUseful: a probe buys the LAST missing input, never the first" {
-    const G = Generator;
-    try testing.expect(!G.mtpSerialProbeUseful(null));
-    try testing.expect(G.mtpSerialProbeUseful(12.5));
+    try testing.expect(!mtpSerialProbeUseful(null));
+    try testing.expect(mtpSerialProbeUseful(12.5));
 
     var t = round_cost.Table{ .layout = .long };
     const b = round_cost.bucketFor(20_000);
-    try testing.expect(G.mtpSerialProbeArm(&t, b, true, true, true, G.mtpSerialProbeUseful(null)) == null);
+    try testing.expect(mtpSerialProbeArm(&t, b, true, true, true, mtpSerialProbeUseful(null)) == null);
     try testing.expectEqual(@as(u8, 0), t.serial_probes[b]);
-    try testing.expectEqual(@as(?usize, b), G.mtpSerialProbeArm(&t, b, true, true, true, G.mtpSerialProbeUseful(12.5)));
+    try testing.expectEqual(@as(?usize, b), mtpSerialProbeArm(&t, b, true, true, true, mtpSerialProbeUseful(12.5)));
     try testing.expectEqual(@as(u8, 1), t.serial_probes[b]);
 }
 
@@ -3070,22 +2741,22 @@ test "selected depth bypasses legacy planning and keeps acceptance private" {
     gen.mtp_planner_spec_rounds = 0;
     gen.mtp_planner_history = .{};
     gen.mtp_hidden_stale = true;
-    const plan = gen.mtpRoundPlan();
+    const plan = mtpRoundPlan(&gen);
     try testing.expectEqual(@as(u32, 2), plan.m_lo);
     try testing.expectEqual(plan.m_lo, plan.m_hi);
     try testing.expect(!plan.width_trial);
-    gen.mtpPlannerObserve(2, 1);
+    mtpPlannerObserve(&gen, 2, 1);
     try testing.expectEqual(@as(u16, 1), gen.mtp_planner_history.accepted[0]);
     try testing.expectEqual(@as(u16, 0), gen.mtp_planner_history.accepted[1]);
     // The round's acceptance is observed whether or not its cost sample is recorded; the probe counts only there.
     try testing.expectEqual(@as(u8, 0), gen.mtp_planner_probes);
-    gen.mtpPlannerProbeRecorded();
+    mtpPlannerProbeRecorded(&gen);
     try testing.expectEqual(@as(u8, 1), gen.mtp_planner_probes);
     try testing.expect(!gen.mtp_hidden_stale);
     gen.mtp_planner_recovering = true;
     gen.completion_tokens = 12;
-    gen.mtpPlannerObserve(2, 2);
-    gen.mtpPlannerProbeRecorded();
+    mtpPlannerObserve(&gen, 2, 2);
+    mtpPlannerProbeRecorded(&gen);
     try testing.expectEqual(@as(u8, 1), gen.mtp_planner_probes);
     try testing.expectEqual(@as(u8, 1), gen.mtp_planner_recovery.rounds);
     try testing.expectEqual(@as(u32, 12), gen.mtp_planner_recovery.last_spec_tokens);
@@ -3093,22 +2764,22 @@ test "selected depth bypasses legacy planning and keeps acceptance private" {
 
 test "MTP depth bounds: an EV plan outside min..max is clamped, one inside is untouched" {
     const wide = MtpRoundPlan{ .m_lo = 3, .m_hi = 7, .tau_ln = -1.5 };
-    const low = Generator.mtpPlanInBounds(wide, 5, 8);
+    const low = mtpPlanInBounds(wide, 5, 8);
     try testing.expectEqual(@as(u32, 5), low.m_lo);
     try testing.expectEqual(@as(u32, 7), low.m_hi);
     try testing.expectEqual(@as(f32, -1.5), low.tau_ln);
 
-    const high = Generator.mtpPlanInBounds(wide, 1, 2);
+    const high = mtpPlanInBounds(wide, 1, 2);
     try testing.expectEqual(@as(u32, 2), high.m_lo);
     try testing.expectEqual(@as(u32, 2), high.m_hi);
     // The extension collapsed: no confidence read, as in any single-chunk plan.
     try testing.expectEqual(@as(f32, 0.0), high.tau_ln);
 
-    const pinned = Generator.mtpPlanInBounds(wide, 4, 4);
+    const pinned = mtpPlanInBounds(wide, 4, 4);
     try testing.expectEqual(@as(u32, 4), pinned.m_lo);
     try testing.expectEqual(@as(u32, 4), pinned.m_hi);
 
-    const inside = Generator.mtpPlanInBounds(wide, 1, 8);
+    const inside = mtpPlanInBounds(wide, 1, 8);
     try testing.expectEqual(wide, inside);
 }
 
@@ -3116,9 +2787,252 @@ test "MTP depth bounds: a min above the default cap lifts both caps, an explicit
     const before = depth_bounds.active;
     defer depth_bounds.active = before;
     depth_bounds.active = .{ .min = 7 };
-    try testing.expectEqual(@as(u32, 7), Generator.mtpDepthCapForProfile(0, true, .generic));
-    try testing.expectEqual(@as(u32, 7), Generator.mtpDepthCapFree(0));
+    try testing.expectEqual(@as(u32, 7), mtpDepthCapForProfile(0, true, .generic));
+    try testing.expectEqual(@as(u32, 7), mtpDepthCapFree(0));
     depth_bounds.active = .{ .min = 2, .max = 4 };
-    try testing.expectEqual(@as(u32, 4), Generator.mtpDepthCapForProfile(4, true, .generic));
-    try testing.expectEqual(@as(u32, 4), Generator.mtpDepthCapFree(4));
+    try testing.expectEqual(@as(u32, 4), mtpDepthCapForProfile(4, true, .generic));
+    try testing.expectEqual(@as(u32, 4), mtpDepthCapFree(4));
+}
+
+test "mtpDraftSamplingFor: sharpened fixed proposal for stochastic targets, greedy stays greedy" {
+    // Stochastic target: drafts sample from the FIXED sharpened distribution
+    // (temp 0.6 / top_p 0.95 / top_k 20 — oMLX Lightning's _DRAFT_SAMPLER_*
+    // constants; matched-temp drafting collapses on high-entropy content).
+    const target = sampler.SamplingParams{ .temperature = 1.0, .top_p = 1.0, .top_k = 0, .repeat_penalty = 1.1 };
+    const d = mtpDraftSamplingFor(target, false, MTP_DRAFT_TEMP);
+    try testing.expectEqual(@as(f32, 0.6), d.temperature);
+    try testing.expectEqual(@as(f32, 0.95), d.top_p);
+    try testing.expectEqual(@as(u32, 20), d.top_k);
+    // Non-sampler fields ride through untouched.
+    try testing.expectEqual(@as(f32, 1.1), d.repeat_penalty);
+
+    // Greedy target keeps greedy drafts (the temp-0 identity contract).
+    const greedy = sampler.SamplingParams{ .temperature = 0.0 };
+    try testing.expectEqual(@as(f32, 0.0), mtpDraftSamplingFor(greedy, false, MTP_DRAFT_TEMP).temperature);
+    const near_greedy = sampler.SamplingParams{ .temperature = 0.005 };
+    try testing.expectEqual(@as(f32, 0.0), mtpDraftSamplingFor(near_greedy, false, MTP_DRAFT_TEMP).temperature);
+
+    // An explicit greedy request wins.
+    try testing.expectEqual(@as(f32, 0.0), mtpDraftSamplingFor(target, true, MTP_DRAFT_TEMP).temperature);
+
+    // The draft temperature is the FAMILY's, passed in, never a global.
+    try testing.expectEqual(@as(f32, 1.0), mtpDraftSamplingFor(target, false, 1.0).temperature);
+}
+
+test "mtpDraftGreedyFor: the proposal mode is a property of the REQUEST" {
+    const sampled = sampler.SamplingParams{ .temperature = 1.0 };
+    const warm = sampler.SamplingParams{ .temperature = 0.7 };
+    const cold = sampler.SamplingParams{ .temperature = 0.0 };
+    const near_cold = sampler.SamplingParams{ .temperature = 0.005 };
+    // top_k 1 is a deterministic target: its filtered p is one-hot, so the
+    // argmax proposal already accepts with probability 1.
+    const one_way = sampler.SamplingParams{ .temperature = 1.0, .top_k = 1 };
+
+    // Sampled targets propose from the shortlist, greedy ones do not.
+    try testing.expect(!mtpDraftGreedyFor(sampled));
+    try testing.expect(!mtpDraftGreedyFor(warm));
+    try testing.expect(mtpDraftGreedyFor(cold));
+    // Bar: a sharp target keeps the argmax, a flat one samples.
+    try testing.expect(mtpDraftGreedyFor(.{ .temperature = 0.3 }));
+    try testing.expect(mtpDraftGreedyFor(near_cold));
+    try testing.expect(mtpDraftGreedyFor(one_way));
+}
+
+test "serial and MTP agree at the greedy temperature cutoff" {
+    const cutoff: f32 = 0.01;
+    const bits: u32 = @bitCast(cutoff);
+    for ([_]f32{ 0.0, 0.005, @bitCast(bits - 1), cutoff, @bitCast(bits + 1), 0.6 }) |temperature| {
+        const sampling = sampler.SamplingParams{ .temperature = temperature };
+        const serial_greedy = sampler.sampleRowsAllGreedy(&.{sampling});
+        const mtp_greedy = mtpDraftSamplingFor(sampling, false, 0.6).temperature == 0.0;
+        try testing.expectEqual(temperature < cutoff, serial_greedy);
+        try testing.expectEqual(serial_greedy, mtp_greedy);
+    }
+}
+
+test "mtpRegimeObserve: averages the first 1/beta samples, then moves by the cost beta, reseeds on a new base depth" {
+    var r = MtpRegime{};
+    mtpRegimeObserve(&r, true, 3, 45.0, 4.0); // first round counts
+    try testing.expect(r.two_tok > 0.0);
+    mtpRegimeObserve(&r, false, 3, 45.0, 4.0); // transition: dropped
+    try testing.expect(r.one_tok == 0.0);
+    mtpRegimeObserve(&r, false, 3, 50.0, 4.0);
+    try testing.expectApproxEqAbs(@as(f32, 50.0), r.one_ms, 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 4.0), r.one_tok, 1e-6);
+    mtpRegimeObserve(&r, false, 3, 60.0, 5.0);
+    try testing.expectApproxEqAbs(@as(f32, 55.0), r.one_ms, 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 4.5), r.one_tok, 1e-4);
+    for (0..8) |_| mtpRegimeObserve(&r, false, 3, 60.0, 5.0);
+    try testing.expectApproxEqAbs(@as(f32, 59.0), r.one_ms, 1e-3);
+    mtpRegimeObserve(&r, false, 3, 70.0, 5.0);
+    try testing.expectApproxEqAbs(59.0 + MTP_EV_COST_BETA * 11.0, r.one_ms, 1e-3);
+    // The climb moved m_lo: the depth-3 rounds are not the depth-4 regime.
+    mtpRegimeObserve(&r, false, 4, 70.0, 5.0);
+    try testing.expectApproxEqAbs(@as(f32, 70.0), r.one_ms, 1e-6);
+    // A two-chunk reading at a different base depth yields no verdict.
+    mtpRegimeObserve(&r, true, 3, 80.0, 6.0);
+    mtpRegimeObserve(&r, true, 3, 80.0, 6.0);
+    try testing.expect(mtpRegimeTwoChunkWorse(r) == null);
+}
+
+test "mtpEmaMs: seeds on the first sample then folds nanoseconds into a ms EMA" {
+    // First sample seeds (prev <= 0): 45 ms == 45_000_000 ns, exactly.
+    try testing.expectApproxEqAbs(@as(f32, 45.0), mtpEmaMs(0.0, 45_000_000), 1e-3);
+    // A subsequent sample folds at MTP_EV_COST_BETA toward the new value.
+    const folded = mtpEmaMs(45.0, 40_000_000); // 40 ms sample
+    try testing.expectApproxEqAbs(45.0 + MTP_EV_COST_BETA * (40.0 - 45.0), folded, 1e-3);
+    // Env parse: default on, "0" off, "" on.
+    try testing.expect(mtpCostTableEnabledFromEnv(null));
+    try testing.expect(!mtpCostTableEnabledFromEnv("0"));
+    try testing.expect(mtpCostTableEnabledFromEnv(""));
+}
+
+fn mtpEvTestGenerator() Generator {
+    var g: Generator = undefined;
+    g.mtp_depth = MTP_ADAPTIVE_DEFAULT_CAP;
+    g.mtp_depth_current = 1;
+    g.mtp_window_drafted = @splat(0);
+    g.mtp_window_accepted = @splat(0);
+    g.mtp_window_idx = 0;
+    g.mtp_rounds_since_switch = 0;
+    g.mtp_promote_cooldown = 0;
+    g.mtp_ev_accept = @splat(MTP_EV_PRIOR);
+    g.mtp_ev_rounds = MTP_EV_WARMUP_ROUNDS;
+    g.mtp_ev_m_lo_prev = 1;
+    g.mtp_ev_costs = MTP_EV_DEFAULT_COSTS;
+    g.spec_disabled_runtime = false;
+    return g;
+}
+
+test "updateMtpEvRound: sticky disable uses the first draft at base depth one" {
+    var good = mtpEvTestGenerator();
+    for (0..MTP_DEPTH_WINDOW * 2) |_| updateMtpEvRound(&good, 8, 1);
+    try testing.expect(!good.spec_disabled_runtime);
+    for (good.mtp_window_drafted) |sample| try testing.expectEqual(@as(u8, 1), sample);
+    for (good.mtp_window_accepted) |sample| try testing.expectEqual(@as(u8, 1), sample);
+
+    var bad = mtpEvTestGenerator();
+    for (0..MTP_DEPTH_WINDOW - 1) |_| {
+        updateMtpEvRound(&bad, 8, 0);
+        try testing.expect(!bad.spec_disabled_runtime);
+    }
+    updateMtpEvRound(&bad, 8, 0);
+    try testing.expect(bad.spec_disabled_runtime);
+}
+
+test "updateMtpEvRound: warmup and wider base rounds reset floor evidence" {
+    var g = mtpEvTestGenerator();
+    g.mtp_ev_rounds = MTP_EV_WARMUP_ROUNDS - 1;
+    g.mtp_window_idx = 7;
+    updateMtpEvRound(&g, 4, 0);
+    try testing.expectEqual(MTP_EV_WARMUP_ROUNDS, g.mtp_ev_rounds);
+    try testing.expectEqual(@as(u32, 0), g.mtp_window_idx);
+
+    for (0..MTP_DEPTH_WINDOW - 1) |_| updateMtpEvRound(&g, 1, 0);
+    try testing.expect(!g.spec_disabled_runtime);
+    try testing.expectEqual(MTP_DEPTH_WINDOW - 1, g.mtp_window_idx);
+
+    g.mtp_ev_m_lo_prev = 2;
+    updateMtpEvRound(&g, 4, 0);
+    try testing.expectEqual(@as(u32, 0), g.mtp_window_idx);
+    try testing.expect(!g.spec_disabled_runtime);
+}
+
+fn mtpBoundsPlanFixture(xfm: *@import("trunk.zig").Trunk, model_type: []const u8, prompt: []u32, depth: u32) Generator {
+    xfm.config = .{ .model_type = model_type };
+    xfm.spec = .{ .round_cost = .{ .layout = .long, .first_use_logged = true } };
+    for (0..round_cost.MIN_SAMPLES) |_| {
+        _ = xfm.spec.round_cost.observe(2, 1000, 29.0, 2.6, true, false);
+        _ = xfm.spec.round_cost.observe(3, 1000, 31.0, 2.9, true, false);
+        _ = xfm.spec.round_cost.observe(4, 1000, 36.0, 3.1, true, false);
+        _ = xfm.spec.round_cost.observe(5, 1000, 42.0, 3.5, true, false);
+    }
+    return Generator{
+        .opts = .{},
+        .xfm = xfm,
+        .ctx = undefined,
+        .tok = undefined,
+        .next_token_id = 0,
+        .step = 0,
+        .max_tokens = 1,
+        .sampling = .{ .temperature = 0 },
+        .prompt_tokens = 0,
+        .completion_tokens = 0,
+        .finish_reason = "length",
+        .done = false,
+        .eos_token_ids = &.{},
+        .generated_ids = .empty,
+        .timeout_ns = 0,
+        .timer = io_util.Stopwatch.init(testing.io),
+        .last_hidden = .{ .ctx = null },
+        .has_last_hidden = false,
+        .prompt_ids_owned = prompt,
+        .mtp_depth = depth,
+        .mtp_depth_free = depth,
+        .mtp_ev_rounds = 64,
+        .mtp_ev_accept = .{ 0.92, 0.9, 0.88, 0.86, 0.84, 0.8, 0.8, 0.8 },
+        .mtp_ev_m_lo_prev = 4,
+        .spec_cost_solo = false,
+    };
+}
+
+test "MTP depth bounds: the planner reads min..max from its table-priced plan" {
+    const before = depth_bounds.active;
+    defer depth_bounds.active = before;
+    var xfm: @import("trunk.zig").Trunk = undefined;
+    var prompt: [1000]u32 = @splat(0);
+
+    depth_bounds.active = .{};
+    var gen = mtpBoundsPlanFixture(&xfm, "qwen4_exp", &prompt, 6);
+    try testing.expectEqual(@as(u32, 3), mtpRoundPlan(&gen).m_lo);
+
+    depth_bounds.active = .{ .min = 5 };
+    gen = mtpBoundsPlanFixture(&xfm, "qwen4_exp", &prompt, 6);
+    var plan = mtpRoundPlan(&gen);
+    try testing.expect(plan.m_lo >= 5 and plan.m_hi >= plan.m_lo and plan.m_hi <= 6);
+
+    depth_bounds.active = .{ .max = 2 };
+    gen = mtpBoundsPlanFixture(&xfm, "qwen4_exp", &prompt, 2);
+    plan = mtpRoundPlan(&gen);
+    try testing.expect(plan.m_lo <= 2 and plan.m_hi <= 2);
+}
+
+test "MTP depth bounds: min == max drafts that depth every round" {
+    const before = depth_bounds.active;
+    defer depth_bounds.active = before;
+    var xfm: @import("trunk.zig").Trunk = undefined;
+    var prompt: [1000]u32 = @splat(0);
+    for ([_]u32{ 2, 4, 5 }) |depth| {
+        depth_bounds.active = .{ .min = depth, .max = depth };
+        var gen = mtpBoundsPlanFixture(&xfm, "qwen4_exp", &prompt, depth);
+        for (0..4) |_| {
+            const plan = mtpRoundPlan(&gen);
+            try testing.expectEqual(depth, plan.m_lo);
+            try testing.expectEqual(depth, plan.m_hi);
+        }
+    }
+}
+
+test "MTP depth bounds: the windowed controller never leaves min..max and never disables above a floor of 1" {
+    const before = depth_bounds.active;
+    defer depth_bounds.active = before;
+    depth_bounds.active = .{ .min = 3, .max = 5 };
+    var hot = mtpEvTestGenerator();
+    hot.mtp_depth = 5;
+    hot.mtp_depth_current = 3;
+    for (0..64) |_| {
+        updateMtpDepth(&hot, 5, 5);
+        try testing.expect(hot.mtp_depth_current >= 3 and hot.mtp_depth_current <= 5);
+    }
+    try testing.expectEqual(@as(u32, 5), hot.mtp_depth_current);
+
+    var cold = mtpEvTestGenerator();
+    cold.mtp_depth = 5;
+    cold.mtp_depth_current = 5;
+    for (0..64) |_| {
+        updateMtpDepth(&cold, 5, 0);
+        try testing.expect(cold.mtp_depth_current >= 3 and cold.mtp_depth_current <= 5);
+    }
+    try testing.expectEqual(@as(u32, 3), cold.mtp_depth_current);
+    try testing.expect(!cold.spec_disabled_runtime);
 }

@@ -13,15 +13,12 @@ const Trunk = trunk.Trunk;
 const Tokenizer = tokenizer_mod.Tokenizer;
 const dflash_mod = @import("dflash.zig");
 const testing = std.testing;
-const mtp_plan = @import("mtp_plan.zig");
-const ThinkBound = mtp_plan.ThinkBound;
-const generate = @import("generate.zig");
-const mtp_round = @import("mtp_round.zig");
-const mtp_policy = @import("mtp_policy.zig");
-const CallForce = generate.CallForce;
-const Constraint = generate.Constraint;
-const Generator = generate.Generator;
-const verifyArgmax = generate.verifyArgmax;
+const decode_constraints = @import("decode_constraints.zig");
+const spec_types = @import("spec_types.zig");
+const CallForce = decode_constraints.CallForce;
+const Constraint = decode_constraints.Constraint;
+const ThinkBound = decode_constraints.ThinkBound;
+const verifyArgmax = spec_types.verifyArgmax;
 
 pub fn isGreedyTemperature(temperature: f32) bool {
     return temperature < 0.01;
@@ -585,7 +582,7 @@ pub fn verifyDraws(logits: mlx.mlx_array, m: u32, sampling: SamplingParams, s: m
     var masked = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(masked);
     if (sampling.suppress_mask) |mask| try applySuppressMask(&masked, logits, mask, s);
-    const rows2d = try generate.verifyRows2d(if (sampling.suppress_mask != null) masked else logits, m, s);
+    const rows2d = try spec_types.verifyRows2d(if (sampling.suppress_mask != null) masked else logits, m, s);
     defer _ = mlx.mlx_array_free(rows2d);
     return engineDraws(rows2d, sampling, s);
 }
@@ -768,12 +765,6 @@ pub fn penalizedSampleLazy(allocator: std.mem.Allocator, logits: mlx.mlx_array, 
     return try sampleTokenLazy(logits, sampling, s);
 }
 
-/// Prefill's first token.
-pub fn firstTokenSample(xfm: *Trunk, logits: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
-    if (firstForced(sampling)) |id| return try generate.forcedToken(xfm, id);
-    return sampleStep(std.heap.page_allocator, firstStep(xfm, logits, sampling), s);
-}
-
 /// The token a forced call owns at position 0, if it does.
 pub fn firstForced(sampling: SamplingParams) ?u32 {
     const cf = sampling.call_force orelse return null;
@@ -938,7 +929,7 @@ pub fn sampleRowsHomogeneous(params: []const SamplingParams) bool {
     return true;
 }
 
-fn sampleRowsAllGreedy(params: []const SamplingParams) bool {
+pub fn sampleRowsAllGreedy(params: []const SamplingParams) bool {
     for (params) |p| {
         if (!isGreedyTemperature(p.temperature)) return false;
     }
@@ -2265,72 +2256,6 @@ test "sampleToken from prefill logits (seq_len > 1)" {
     try testing.expectEqual(@as(u32, 0), result.token_id); // pos 2, index 0 = 9.0
 }
 
-/// Ids a CallForce commits after `published`, each published in turn, until it samples.
-fn drainCallForce(cf: *CallForce, published: []const u32) ![]u32 {
-    var gen = std.ArrayList(u32).empty;
-    defer gen.deinit(std.testing.allocator);
-    try gen.appendSlice(std.testing.allocator, published);
-    while (true) switch (cf.decide(gen.items)) {
-        .force => |id| try gen.append(std.testing.allocator, id),
-        .sample => break,
-        .choose => return error.UnexpectedChoice,
-    };
-    return std.testing.allocator.dupe(u32, gen.items[published.len..]);
-}
-
-test "CallForce: the call follows the closed thought, every other position samples" {
-    const OPEN: u32 = 900;
-    const CLOSE: u32 = 901;
-    const NL2: u32 = 271;
-    const forced = [_]u32{ NL2, 10, 11, 12 }; // separator, then the call
-    const call = forced[1..];
-    const t = std.testing;
-
-    // A prompt-opened thought runs free; the closer brings the separator and the call.
-    {
-        var cf = CallForce{ .forced = &forced, .call_at = 1, .closer_id = CLOSE, .phase = .thinking, .last = 5 };
-        try t.expect(cf.pending());
-        try t.expect(cf.decide(&.{ 1, 2 }) == .sample);
-        const got = try drainCallForce(&cf, &.{ 1, 2, CLOSE });
-        defer t.allocator.free(got);
-        try t.expectEqualSlices(u32, &forced, got);
-        try t.expect(!cf.pending());
-    }
-    // A thought the prompt closed on the closer itself: from token 0, separator first.
-    {
-        var cf = CallForce{ .forced = &forced, .call_at = 1, .closer_id = CLOSE, .phase = .answer, .last = CLOSE };
-        const got = try drainCallForce(&cf, &.{});
-        defer t.allocator.free(got);
-        try t.expectEqualSlices(u32, &forced, got);
-    }
-    // The prompt already wrote the separator: only the call.
-    {
-        var cf = CallForce{ .forced = &forced, .call_at = 1, .closer_id = CLOSE, .phase = .answer, .last = NL2 };
-        const got = try drainCallForce(&cf, &.{});
-        defer t.allocator.free(got);
-        try t.expectEqualSlices(u32, call, got);
-    }
-    // A reasoning-budget commit already wrote the separator after the closer.
-    {
-        var cf = CallForce{ .forced = &forced, .call_at = 1, .closer_id = CLOSE, .phase = .thinking, .last = 5 };
-        const got = try drainCallForce(&cf, &.{ 1, CLOSE, NL2 });
-        defer t.allocator.free(got);
-        try t.expectEqualSlices(u32, call, got);
-    }
-    // The template leaves the opener to the model: it is committed at token 0,
-    // the thought then runs free until its closer.
-    {
-        var cf = CallForce{ .forced = &forced, .call_at = 1, .closer_id = CLOSE, .opener = .{OPEN}, .phase = .open, .last = 5 };
-        const first = try drainCallForce(&cf, &.{});
-        defer t.allocator.free(first);
-        try t.expectEqualSlices(u32, &.{OPEN}, first);
-        try t.expect(cf.decide(&.{ OPEN, 1, 2 }) == .sample);
-        const got = try drainCallForce(&cf, &.{ OPEN, 1, 2, CLOSE });
-        defer t.allocator.free(got);
-        try t.expectEqualSlices(u32, &forced, got);
-    }
-}
-
 /// One flat f32 host copy of a lazy array, for the proposal-row assertions.
 pub fn proposalTestRead(allocator: std.mem.Allocator, arr: mlx.mlx_array, n: usize, s: mlx.mlx_stream) ![]f32 {
     var as_f32 = mlx.mlx_array_new();
@@ -2372,7 +2297,7 @@ test "shortlistProposal: q is zero off the shortlist, sums to 1, and peaks on th
     var sl = mtp_mod.Shortlist{ .cands = cands, .exact = exact, .rows = V };
     defer sl.deinit();
 
-    const sampling = Generator.mtpDraftSamplingFor(.{ .temperature = 1.0 }, false, mtp_round.MTP_DRAFT_TEMP);
+    const sampling = SamplingParams{ .temperature = 0.6, .top_p = 0.95, .top_k = 20 };
     const prop = try shortlistProposal(sl, sampling, s);
     defer _ = mlx.mlx_array_free(prop.id);
     defer _ = mlx.mlx_array_free(prop.q);
@@ -2438,7 +2363,7 @@ test "shortlistProposalRows: every row's q belongs to that row's own shortlist" 
     }
     defer for (&sl) |*x| x.deinit();
 
-    const sampling = Generator.mtpDraftSamplingFor(.{ .temperature = 1.0 }, false, mtp_round.MTP_DRAFT_TEMP);
+    const sampling = SamplingParams{ .temperature = 0.6, .top_p = 0.95, .top_k = 20 };
     const rows = [_]usize{ 0, 1, 2 };
     const draws = [_]SamplingParams{ sampling, sampling, sampling };
     const out = try shortlistProposalRows(&sl, &rows, sampling, &draws, s);
@@ -2463,64 +2388,6 @@ test "shortlistProposalRows: every row's q belongs to that row's own shortlist" 
         defer allocator.free(drawn);
         try testing.expect(std.mem.indexOfScalar(u32, &ids[r], @intFromFloat(drawn[0])) != null);
     }
-}
-
-test "mtpDraftStepPath: a sampled proposal keeps the rerank shortlist" {
-    // Bar: a sampled proposal reads the rerank shortlist; only the chunk-A
-    // confidence gate needs the full lm_head.
-    const P = mtp_round.DraftStepPath;
-    try testing.expectEqual(P.rerank_sampled, Generator.mtpDraftStepPath(true, true, false));
-    try testing.expectEqual(P.rerank_greedy, Generator.mtpDraftStepPath(true, false, false));
-    // The extension gate wants ln p_head over the whole vocabulary.
-    try testing.expectEqual(P.full_logits, Generator.mtpDraftStepPath(true, true, true));
-    try testing.expectEqual(P.full_logits, Generator.mtpDraftStepPath(true, false, true));
-    // No coarse head: nothing to shortlist.
-    try testing.expectEqual(P.full_logits, Generator.mtpDraftStepPath(false, true, false));
-    try testing.expectEqual(P.full_logits, Generator.mtpDraftStepPath(false, false, false));
-}
-
-test "mtpDraftSamplingFor: sharpened fixed proposal for stochastic targets, greedy stays greedy" {
-    // Stochastic target: drafts sample from the FIXED sharpened distribution
-    // (temp 0.6 / top_p 0.95 / top_k 20 — oMLX Lightning's _DRAFT_SAMPLER_*
-    // constants; matched-temp drafting collapses on high-entropy content).
-    const target = SamplingParams{ .temperature = 1.0, .top_p = 1.0, .top_k = 0, .repeat_penalty = 1.1 };
-    const d = Generator.mtpDraftSamplingFor(target, false, mtp_round.MTP_DRAFT_TEMP);
-    try testing.expectEqual(@as(f32, 0.6), d.temperature);
-    try testing.expectEqual(@as(f32, 0.95), d.top_p);
-    try testing.expectEqual(@as(u32, 20), d.top_k);
-    // Non-sampler fields ride through untouched.
-    try testing.expectEqual(@as(f32, 1.1), d.repeat_penalty);
-
-    // Greedy target keeps greedy drafts (the temp-0 identity contract).
-    const greedy = SamplingParams{ .temperature = 0.0 };
-    try testing.expectEqual(@as(f32, 0.0), Generator.mtpDraftSamplingFor(greedy, false, mtp_round.MTP_DRAFT_TEMP).temperature);
-    const near_greedy = SamplingParams{ .temperature = 0.005 };
-    try testing.expectEqual(@as(f32, 0.0), Generator.mtpDraftSamplingFor(near_greedy, false, mtp_round.MTP_DRAFT_TEMP).temperature);
-
-    // An explicit greedy request wins.
-    try testing.expectEqual(@as(f32, 0.0), Generator.mtpDraftSamplingFor(target, true, mtp_round.MTP_DRAFT_TEMP).temperature);
-
-    // The draft temperature is the FAMILY's, passed in, never a global.
-    try testing.expectEqual(@as(f32, 1.0), Generator.mtpDraftSamplingFor(target, false, 1.0).temperature);
-}
-
-test "mtpDraftGreedyFor: the proposal mode is a property of the REQUEST" {
-    const sampled = SamplingParams{ .temperature = 1.0 };
-    const warm = SamplingParams{ .temperature = 0.7 };
-    const cold = SamplingParams{ .temperature = 0.0 };
-    const near_cold = SamplingParams{ .temperature = 0.005 };
-    // top_k 1 is a deterministic target: its filtered p is one-hot, so the
-    // argmax proposal already accepts with probability 1.
-    const one_way = SamplingParams{ .temperature = 1.0, .top_k = 1 };
-
-    // Sampled targets propose from the shortlist, greedy ones do not.
-    try testing.expect(!Generator.mtpDraftGreedyFor(sampled));
-    try testing.expect(!Generator.mtpDraftGreedyFor(warm));
-    try testing.expect(Generator.mtpDraftGreedyFor(cold));
-    // Bar: a sharp target keeps the argmax, a flat one samples.
-    try testing.expect(Generator.mtpDraftGreedyFor(.{ .temperature = 0.3 }));
-    try testing.expect(Generator.mtpDraftGreedyFor(near_cold));
-    try testing.expect(Generator.mtpDraftGreedyFor(one_way));
 }
 
 /// Toy-vocab helpers for the host-level exactness simulations.
@@ -2603,147 +2470,6 @@ test "spec sampling exactness: a sampled depth then a one-hot depth reproduce th
     }
     // The argmax tail lands (0.17 of rounds here), so the joint is not the target by rejection alone.
     try testing.expect(tail_accepts > N / 10);
-}
-
-test "mtpRegimeObserve: averages the first 1/beta samples, then moves by the cost beta, reseeds on a new base depth" {
-    var r = mtp_policy.MtpRegime{};
-    Generator.mtpRegimeObserve(&r, true, 3, 45.0, 4.0); // first round counts
-    try testing.expect(r.two_tok > 0.0);
-    Generator.mtpRegimeObserve(&r, false, 3, 45.0, 4.0); // transition: dropped
-    try testing.expect(r.one_tok == 0.0);
-    Generator.mtpRegimeObserve(&r, false, 3, 50.0, 4.0);
-    try testing.expectApproxEqAbs(@as(f32, 50.0), r.one_ms, 1e-6);
-    try testing.expectApproxEqAbs(@as(f32, 4.0), r.one_tok, 1e-6);
-    Generator.mtpRegimeObserve(&r, false, 3, 60.0, 5.0);
-    try testing.expectApproxEqAbs(@as(f32, 55.0), r.one_ms, 1e-4);
-    try testing.expectApproxEqAbs(@as(f32, 4.5), r.one_tok, 1e-4);
-    for (0..8) |_| Generator.mtpRegimeObserve(&r, false, 3, 60.0, 5.0);
-    try testing.expectApproxEqAbs(@as(f32, 59.0), r.one_ms, 1e-3);
-    Generator.mtpRegimeObserve(&r, false, 3, 70.0, 5.0);
-    try testing.expectApproxEqAbs(59.0 + mtp_policy.MTP_EV_COST_BETA * 11.0, r.one_ms, 1e-3);
-    // The climb moved m_lo: the depth-3 rounds are not the depth-4 regime.
-    Generator.mtpRegimeObserve(&r, false, 4, 70.0, 5.0);
-    try testing.expectApproxEqAbs(@as(f32, 70.0), r.one_ms, 1e-6);
-    // A two-chunk reading at a different base depth yields no verdict.
-    Generator.mtpRegimeObserve(&r, true, 3, 80.0, 6.0);
-    Generator.mtpRegimeObserve(&r, true, 3, 80.0, 6.0);
-    try testing.expect(Generator.mtpRegimeTwoChunkWorse(r) == null);
-}
-
-test "mtpEmaMs: seeds on the first sample then folds nanoseconds into a ms EMA" {
-    const D = Generator;
-    // First sample seeds (prev <= 0): 45 ms == 45_000_000 ns, exactly.
-    try testing.expectApproxEqAbs(@as(f32, 45.0), D.mtpEmaMs(0.0, 45_000_000), 1e-3);
-    // A subsequent sample folds at MTP_EV_COST_BETA toward the new value.
-    const folded = D.mtpEmaMs(45.0, 40_000_000); // 40 ms sample
-    try testing.expectApproxEqAbs(45.0 + mtp_policy.MTP_EV_COST_BETA * (40.0 - 45.0), folded, 1e-3);
-    // Env parse: default on, "0" off, "" on.
-    try testing.expect(D.mtpCostTableEnabledFromEnv(null));
-    try testing.expect(!D.mtpCostTableEnabledFromEnv("0"));
-    try testing.expect(D.mtpCostTableEnabledFromEnv(""));
-}
-
-test "batched corrections: point-mass residuals sample deterministically, accept vec gathers draft probs" {
-    const s = mlx.gpuStream();
-    // V=4, m=2. Row residuals are POINT MASSES so the batched categorical
-    // is deterministic end-to-end (no seed dependence):
-    //   row0: p=[.5,.5,0,0], draft=0 → residual [0,.5,0,0] → corr 1
-    //   row1: p=[0,.25,.75,0], draft=2 → residual [0,.25,0,0] → corr 1
-    //   bonus: p=[0,0,0,1] → corr 3
-    const p_data = [_]f32{ 0.5, 0.5, 0, 0, 0, 0.25, 0.75, 0, 0, 0, 0, 1.0 };
-    const p_shape = [_]c_int{ 1, 3, 4 };
-    const probs_all = mlx.mlx_array_new_data(&p_data, &p_shape, 3, .float32);
-    defer _ = mlx.mlx_array_free(probs_all);
-    const id_shape = [_]c_int{1};
-    const d0_data: i32 = 0;
-    const d1_data: i32 = 2;
-    const d0 = mlx.mlx_array_new_data(&d0_data, &id_shape, 1, .int32);
-    defer _ = mlx.mlx_array_free(d0);
-    const d1 = mlx.mlx_array_new_data(&d1_data, &id_shape, 1, .int32);
-    defer _ = mlx.mlx_array_free(d1);
-    const drafts = [_]mlx.mlx_array{ d0, d1 };
-
-    // Greedy proposals (q == null): one-hot residuals.
-    var g = try Generator.mtpBatchedAcceptGraph(probs_all, &drafts, null, 2, .{}, s);
-    defer g.deinit();
-    try mlx.check(mlx.mlx_array_eval(g.corr_samples));
-    const corr = mlx.mlx_array_data_int32(g.corr_samples) orelse return error.InvalidDtype;
-    try testing.expectEqual(@as(i32, 1), corr[0]);
-    try testing.expectEqual(@as(i32, 1), corr[1]);
-    try testing.expectEqual(@as(i32, 3), corr[2]);
-    try mlx.check(mlx.mlx_array_eval(g.accept_p));
-    const ap = mlx.mlx_array_data_float32(g.accept_p) orelse return error.InvalidDtype;
-    try testing.expectApproxEqAbs(@as(f32, 0.5), ap[0], 1e-6);
-    try testing.expectApproxEqAbs(@as(f32, 0.75), ap[1], 1e-6);
-    try testing.expect(g.accept_q.ctx == null);
-
-    // Sharp proposals: q rows equal to the one-hots reproduce the same
-    // residuals, and accept_q gathers the proposal's own density.
-    const q_data0 = [_]f32{ 1, 0, 0, 0 };
-    const q_data1 = [_]f32{ 0, 0, 1, 0 };
-    const q_shape = [_]c_int{ 1, 4 };
-    const q0 = mlx.mlx_array_new_data(&q_data0, &q_shape, 2, .float32);
-    defer _ = mlx.mlx_array_free(q0);
-    const q1 = mlx.mlx_array_new_data(&q_data1, &q_shape, 2, .float32);
-    defer _ = mlx.mlx_array_free(q1);
-    const qs = [_]mlx.mlx_array{ q0, q1 };
-    var gs = try Generator.mtpBatchedAcceptGraph(probs_all, &drafts, &qs, 2, .{}, s);
-    defer gs.deinit();
-    try mlx.check(mlx.mlx_array_eval(gs.corr_samples));
-    const corr2 = mlx.mlx_array_data_int32(gs.corr_samples) orelse return error.InvalidDtype;
-    try testing.expectEqual(@as(i32, 1), corr2[0]);
-    try testing.expectEqual(@as(i32, 1), corr2[1]);
-    try testing.expectEqual(@as(i32, 3), corr2[2]);
-    try mlx.check(mlx.mlx_array_eval(gs.accept_q));
-    const aq = mlx.mlx_array_data_float32(gs.accept_q) orelse return error.InvalidDtype;
-    try testing.expectApproxEqAbs(@as(f32, 1.0), aq[0], 1e-6);
-    try testing.expectApproxEqAbs(@as(f32, 1.0), aq[1], 1e-6);
-}
-
-test "seeded MTP draft and correction draws replay despite unrelated MLX random draws" {
-    const s = mlx.gpuStream();
-    const q_data = [_]f32{ 0.5, 0.5, 0.0, 0.0 };
-    const q_shape = [_]c_int{ 1, 4 };
-    const q = mlx.mlx_array_new_data(&q_data, &q_shape, 2, .float32);
-    defer _ = mlx.mlx_array_free(q);
-    const p_data = [_]f32{ 0.5, 0.5, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0 };
-    const p_shape = [_]c_int{ 1, 2, 4 };
-    const p = mlx.mlx_array_new_data(&p_data, &p_shape, 3, .float32);
-    defer _ = mlx.mlx_array_free(p);
-    const d_data: i32 = 3;
-    const d_shape = [_]c_int{1};
-    const d = mlx.mlx_array_new_data(&d_data, &d_shape, 1, .int32);
-    defer _ = mlx.mlx_array_free(d);
-    const drafts = [_]mlx.mlx_array{d};
-
-    var runs: [2][16][3]i32 = undefined;
-    for (&runs) |*run| {
-        for (run, 0..) |*out, index| {
-            const draft_params = SamplingParams{ .seed = 0xC0FFEE, .draw = @as(u64, @intCast(index)) * 2 };
-            const lazy_draft = try sampleFromProbsLazy(q, draft_params, s);
-            defer _ = mlx.mlx_array_free(lazy_draft);
-            try mlx.check(mlx.mlx_array_eval(lazy_draft));
-            try mlx.check(mlx.mlx_array_item_int32(&out[0], lazy_draft));
-
-            const correction_params = SamplingParams{ .seed = 0xC0FFEE, .draw = draft_params.draw + 1 };
-            var graph = try Generator.mtpBatchedAcceptGraph(p, &drafts, null, 1, correction_params, s);
-            defer graph.deinit();
-            try mlx.check(mlx.mlx_array_eval(graph.corr_samples));
-            const corrected = mlx.mlx_array_data_int32(graph.corr_samples) orelse return error.MlxArrayDataNull;
-            out[1] = corrected[0];
-            out[2] = corrected[1];
-        }
-
-        // A seeded replay must not depend on unrelated requests consuming the
-        // process-global MLX RNG between runs.
-        const unrelated = try sampleFromProbsLazy(q, SamplingParams{}, s);
-        defer _ = mlx.mlx_array_free(unrelated);
-        try mlx.check(mlx.mlx_array_eval(unrelated));
-    }
-    try testing.expectEqualSlices([3]i32, &runs[0], &runs[1]);
-    var all_same = true;
-    for (runs[0][1..]) |draw| all_same = all_same and std.mem.eql(i32, &draw, &runs[0][0]);
-    try testing.expect(!all_same);
 }
 
 fn evalLazyToken(lazy: mlx.mlx_array) !u32 {
@@ -3419,18 +3145,6 @@ test "a group's joined probability block slices row-for-row into the per-row fil
     }
 }
 
-test "the group accept block declines a mixed sampler and any seeded row" {
-    const a = SamplingParams{ .temperature = 1.0, .top_p = 0.95, .top_k = 20 };
-    var b = a;
-    b.top_k = 40;
-    var seeded = a;
-    seeded.seed = 7;
-    try testing.expect(Generator.mtpGroupAcceptBatchable(&.{ a, a }));
-    try testing.expect(!Generator.mtpGroupAcceptBatchable(&.{ a, b }));
-    try testing.expect(!Generator.mtpGroupAcceptBatchable(&.{ a, seeded }));
-    try testing.expect(!Generator.mtpGroupAcceptBatchable(&.{}));
-}
-
 /// The composition every sampling site ran before `filterTopKTopP`: top-k, then
 /// top-p bounded by that same k. The reference the one-pass filter is pinned to.
 fn samplerTestComposed(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, top_k: u32, s: mlx.mlx_stream) !void {
@@ -3535,18 +3249,6 @@ fn suppressedArgmaxCase(allocator: std.mem.Allocator, s: mlx.mlx_stream, v: usiz
     const ids = try samplerTestReadFlat(allocator, masked.lazy(), rows, s);
     defer allocator.free(ids);
     for (ids, 0..) |id, r| try testing.expectEqual(@as(f32, @floatFromInt(100 + r)), id);
-}
-
-test "serial and MTP agree at the greedy temperature cutoff" {
-    const cutoff: f32 = 0.01;
-    const bits: u32 = @bitCast(cutoff);
-    for ([_]f32{ 0.0, 0.005, @bitCast(bits - 1), cutoff, @bitCast(bits + 1), 0.6 }) |temperature| {
-        const sampling = SamplingParams{ .temperature = temperature };
-        const serial_greedy = sampleRowsAllGreedy(&.{sampling});
-        const mtp_greedy = Generator.mtpDraftSamplingFor(sampling, false, 0.6).temperature == 0.0;
-        try testing.expectEqual(temperature < cutoff, serial_greedy);
-        try testing.expectEqual(serial_greedy, mtp_greedy);
-    }
 }
 
 test "argmax-only requests: greedy with nothing that reads past the argmax" {

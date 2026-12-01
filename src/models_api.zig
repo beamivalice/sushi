@@ -7,6 +7,7 @@ const http = @import("http.zig");
 const gpu_mem = @import("gpu_mem.zig");
 const trunk = @import("trunk.zig");
 const generate_mod = @import("generate.zig");
+const spec_types = @import("spec_types.zig");
 const mtp_depth_bounds = @import("mtp_depth_bounds.zig");
 const chat_mod = @import("chat.zig");
 const model_mod = @import("model.zig");
@@ -909,7 +910,7 @@ fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
         .mtp_choice = mtpChoiceFor(config),
         .mtp_depth = lm.mtp_depth,
         .mtp_depth_source = if (mtp_depth_bounds.active.explicit()) "--mtp-min-depth/--mtp-max-depth" else "default",
-        .mtp_adaptive = mtp_depth_bounds.active.adaptive(generate_mod.Generator.mtpAdaptiveEnabled()),
+        .mtp_adaptive = mtp_depth_bounds.active.adaptive(spec_types.mtpAdaptiveEnabled()),
         .max_mtp_ctx = generate_mod.max_mtp_ctx,
         .drafter = drafterPropsName(if (lm.mtp) |head| head.kind() else null, lm.dflash != null),
         .max_concurrent = config.max_concurrent,

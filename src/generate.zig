@@ -1,17 +1,15 @@
 const std = @import("std");
 const test_note = @import("test_note.zig");
 const mlx = @import("mlx.zig");
-const gpu_mem = @import("gpu_mem.zig");
 const model_handle = @import("model_handle.zig");
 const trunk = @import("trunk.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const model_mod = @import("model.zig");
 const log = @import("log.zig");
-const stop_seq_mod = @import("stop_sequences.zig");
-const json_grammar = @import("json_grammar.zig");
-const json_schema = @import("json_schema.zig");
+const decode_constraints = @import("decode_constraints.zig");
 const token_mask = @import("token_mask.zig");
 const rp_mod = @import("reasoning_protocol.zig");
+const stop_seq_mod = @import("stop_sequences.zig");
 const io_util = @import("io_util.zig");
 const sched_policy = @import("sched_policy.zig");
 const mtp_lookup = @import("mtp_lookup.zig");
@@ -20,7 +18,6 @@ const round_cost = @import("round_cost.zig");
 const spec_cost_gate = @import("spec_cost_gate.zig");
 const spec_stats = @import("spec_stats.zig");
 const group_planner = @import("mtp_group_planner.zig");
-const depth_bounds = @import("mtp_depth_bounds.zig");
 const seen_penalty = @import("seen_penalty.zig");
 
 const Trunk = trunk.Trunk;
@@ -34,19 +31,20 @@ const dflash_policy = @import("dflash_policy.zig");
 const drafter_rows = @import("drafter_rows.zig");
 const arch_drafter_rounds = @import("arch/drafter_rounds.zig");
 const prefix_arch = @import("arch/prefix.zig");
-const arch_config = @import("arch/config.zig");
 const DflashModel = dflash_mod.DflashModel;
 const KVCache = trunk.KVCache;
 const sampler = @import("sampler.zig");
 const prefill_plan = @import("prefill_plan.zig");
 const mtp_plan = @import("mtp_plan.zig");
 const degenerate = @import("degenerate.zig");
-const mtp_policy = @import("mtp_policy.zig");
-const mtp_round = @import("mtp_round.zig");
 const drafter = @import("arch/drafter.zig");
 const spec_types = @import("spec_types.zig");
-const registry = @import("arch/registry.zig");
 const arch_cooler = @import("arch/cooler.zig");
+const registry = @import("arch/registry.zig");
+const Constraint = decode_constraints.Constraint;
+const forcedBoundaryCanContinue = decode_constraints.forcedBoundaryCanContinue;
+const Pending = spec_types.Pending;
+const isEosId = spec_types.isEosId;
 
 /// `--no-mtp-lookup`: no prompt-lookup drafts in MTP rounds or GLM DFlash2 chains .
 pub var mtp_lookup_disabled: bool = false;
@@ -128,12 +126,6 @@ pub var max_mtp_ctx: u32 = 0;
 /// forward's transient.
 pub var held_between_chunks_for_test: usize = 0;
 
-pub const CommittedArgmax = spec_types.CommittedArgmax;
-pub const verifyArgmax = spec_types.verifyArgmax;
-pub const verifyRows2d = spec_types.verifyRows2d;
-pub const isEosId = spec_types.isEosId;
-pub const readEnvBool = spec_types.readEnvBool;
-
 pub const MtpHeadRef = drafter.Drafter;
 pub const MtpCacheRef = MtpHeadRef.Cache;
 
@@ -141,217 +133,12 @@ pub const MtpCacheRef = MtpHeadRef.Cache;
 /// absolute target position its index 0 represents.
 pub const MtpRestored = struct { cache: MtpCacheRef, base: usize };
 
-/// Grammar-constrained sampling state. The caller owns `grammar`, `token_bytes`,
-/// and `mask_buf`; the generator only reads them. `mask_buf.len` must equal
-/// `token_bytes.bytes.len` (the tokenizer's vocab size).
-pub const Constraint = struct {
-    grammar: *json_grammar.Grammar,
-    token_bytes: *const token_mask.TokenBytes,
-    mask_buf: []bool,
-    /// Final-answer grammars normally apply at token 0 (thinking-off and all
-    /// prompt-committed content channels). A reasoning protocol instead makes
-    /// generation start in the model's channel machinery: either inside an
-    /// already-open reasoning block (prompt-opened) or at the unresolved
-    /// opener choice. The protocol state drives the phase switches below.
-    proto: ?*const rp_mod.Protocol = null,
-    pstate: rp_mod.State = .{},
-    /// Where the constrained payload begins in the generated stream — the
-    /// authoritative reasoning→answer boundary the response emitters route
-    /// on. Set exactly once, at the transition; `null` until then.
-    pending_span: ?rp_mod.ConstraintSpan = null,
-    /// The loaded model's drafter verifies rows under per-row masks (`row_grammar`), so this request may speculate.
-    row_masks: bool = false,
-
-    /// Whether drafter rounds can serve this constraint: the protocol never reaches a channel header or an opener
-    /// choice.
-    pub fn rowsDraftable(self: *const Constraint) bool {
-        if (!self.row_masks) return false;
-        const proto = self.proto orelse return true;
-        return proto.header_len == 0 and (self.pstate.phase == .reasoning or self.pstate.phase == .json_body);
-    }
-};
-
-/// Whether a reasoning protocol routes the request's reply (`Constraint.proto`): its payload is authoritative, so marker
-/// text inside it is data and no surface normalizes it (`reply.Ask.normalize`), streamed or not.
-pub fn payloadRouted(constraint: ?*const Constraint) bool {
-    const c = constraint orelse return false;
-    return c.proto != null;
-}
-
-/// A forced recovery must leave room for the whole remaining transition AND
-/// at least one constrained answer token. At the ordinary completion cap the
-/// caller keeps the existing length-stop behavior — no reserve is created.
-pub fn forcedBoundaryCanContinue(completion_tokens: u32, max_tokens: u32, transition_tokens: usize) bool {
-    return completion_tokens +| @as(u32, @intCast(transition_tokens)) + 1 <= max_tokens;
-}
-
-/// RAII bundle for grammar-constrained sampling. Owns the parsed schema,
-/// grammar state machine, and per-step mask buffer. The embedded `Constraint`
-/// holds pointers/slices into the surrounding struct, so this struct must NOT
-/// be moved after `initFromValue`. Construct via `var sc: SchemaConstraint =
-/// undefined; try sc.initFromValue(...);` and pass `&sc.constraint` to
-/// `SamplingParams`.
-pub const SchemaConstraint = struct {
-    schema: json_schema.Schema,
-    grammar: json_grammar.Grammar,
-    mask_buf: []bool,
-    constraint: Constraint,
-    allocator: std.mem.Allocator,
-
-    /// Initialize in-place from a JSON schema value. On failure, any partial
-    /// allocations made during this call are freed and the struct is left
-    /// undefined (do not call `deinit`).
-    pub fn initFromValue(
-        self: *SchemaConstraint,
-        allocator: std.mem.Allocator,
-        schema_value: std.json.Value,
-        token_bytes: *const token_mask.TokenBytes,
-    ) !void {
-        self.allocator = allocator;
-        self.schema = try json_schema.parse(allocator, schema_value);
-        errdefer self.schema.deinit();
-
-        self.grammar = try json_grammar.Grammar.init(allocator, &self.schema);
-        errdefer self.grammar.deinit();
-
-        self.mask_buf = try allocator.alloc(bool, token_bytes.bytes.len);
-        errdefer allocator.free(self.mask_buf);
-
-        self.constraint = .{
-            .grammar = &self.grammar,
-            .token_bytes = token_bytes,
-            .mask_buf = self.mask_buf,
-        };
-    }
-
-    pub fn deinit(self: *SchemaConstraint) void {
-        self.allocator.free(self.mask_buf);
-        self.grammar.deinit();
-        self.schema.deinit();
-    }
-
-    /// Route this request through a resolved reasoning protocol. Must be
-    /// called before generation starts; the protocol is a per-request value
-    /// the caller keeps alive (the Constraint borrows it).
-    pub fn deferWithProtocol(self: *SchemaConstraint, proto: *const rp_mod.Protocol) void {
-        self.constraint.proto = proto;
-        self.constraint.pstate = proto.startState();
-        if (self.constraint.pstate.phase == .json_body) self.constraint.pending_span = .{ .token_index = 0, .byte_offset = 0 };
-    }
-};
-
 test "decode tick ubench count is off unless a positive integer" {
     try std.testing.expectEqual(@as(u32, 0), tickUbenchN(null));
     try std.testing.expectEqual(@as(u32, 0), tickUbenchN("0"));
     try std.testing.expectEqual(@as(u32, 1), tickUbenchN("1"));
     try std.testing.expectEqual(@as(u32, 8), tickUbenchN("8"));
 }
-
-test "forced recovery leaves room for the whole transition and one answer token" {
-    try std.testing.expect(forcedBoundaryCanContinue(0, 2, 1));
-    try std.testing.expect(forcedBoundaryCanContinue(8, 10, 1));
-    try std.testing.expect(!forcedBoundaryCanContinue(0, 1, 1));
-    try std.testing.expect(!forcedBoundaryCanContinue(9, 10, 1));
-    // A multi-token transition plans against the WHOLE sequence.
-    try std.testing.expect(forcedBoundaryCanContinue(0, 4, 3));
-    try std.testing.expect(!forcedBoundaryCanContinue(0, 3, 3));
-    // An in-place activation needs no transition token.
-    try std.testing.expect(forcedBoundaryCanContinue(0, 1, 0));
-}
-
-/// A forced tool call (`tool_choice` required or named) enforced while
-/// decoding: the thought runs free, and the position after its closer (or
-/// token 0 when the prompt already closed it) is `forced` instead of a sample.
-/// For `required` the name follows as one of `names`, the model choosing among
-/// the ids that continue one. Handler-owned like `ThinkBound`; every successor
-/// decision consults `decide`, which reads the published tokens incrementally.
-pub const CallForce = struct {
-    /// Separator ids, then the call's; `call_at` indexes the call, which alone
-    /// is committed when whitespace already follows the closer.
-    forced: []const u32,
-    call_at: usize,
-    closer_id: ?u32,
-    /// Committed at token 0 in `.open`, where the template leaves the think
-    /// opener to the model.
-    opener: [1]u32 = .{0},
-    phase: Phase,
-    /// The token before the next position: the last prompt id until one is published.
-    last: u32,
-    /// Each declared function's name and closing delimiter as ids; empty when
-    /// `forced` already names the function.
-    names: []const []const u32 = &.{},
-    /// The storage `names` slice into, when allocated.
-    names_flat: []const u32 = &.{},
-    /// Scratch for a branch's choices, at least `names.len` long.
-    choice_buf: []u32 = &.{},
-    name_from: ?usize = null,
-    cursor: usize = 0,
-    queue: []const u32 = &.{},
-
-    pub const Phase = enum { open, thinking, answer, name, done };
-    pub const Decision = union(enum) { sample, force: u32, choose: []const u32 };
-
-    pub fn pending(self: *const CallForce) bool {
-        return self.phase != .done or self.queue.len > 0;
-    }
-
-    /// What the next position must be.
-    pub fn decide(self: *CallForce, published: []const u32) Decision {
-        while (self.cursor < published.len) : (self.cursor += 1) {
-            const id = published[self.cursor];
-            if (self.phase == .thinking and self.closer_id != null and id == self.closer_id.?) self.phase = .answer;
-            self.last = id;
-        }
-        if (self.queue.len == 0) switch (self.phase) {
-            .open => {
-                self.queue = &self.opener;
-                self.phase = .thinking;
-            },
-            .answer => {
-                const after_closer = self.closer_id != null and self.last == self.closer_id.?;
-                self.queue = if (after_closer) self.forced else self.forced[self.call_at..];
-                self.phase = if (self.names.len > 0) .name else .done;
-            },
-            .name => return self.nextNameToken(published),
-            .thinking, .done => return .sample,
-        };
-        if (self.queue.len == 0) return .sample;
-        const id = self.queue[0];
-        self.queue = self.queue[1..];
-        return .{ .force = id };
-    }
-
-    fn nextNameToken(self: *CallForce, published: []const u32) Decision {
-        const from = self.name_from orelse published.len;
-        self.name_from = from;
-        const typed = published[from..];
-        var n: usize = 0;
-        var complete = false;
-        for (self.names) |name| {
-            if (name.len < typed.len or !std.mem.eql(u32, name[0..typed.len], typed)) continue;
-            if (name.len == typed.len) {
-                complete = true;
-                break;
-            }
-            if (std.mem.indexOfScalar(u32, self.choice_buf[0..n], name[typed.len]) == null) {
-                self.choice_buf[n] = name[typed.len];
-                n += 1;
-            }
-        }
-        if (!complete and n == 1) return .{ .force = self.choice_buf[0] };
-        if (!complete and n > 1) return .{ .choose = self.choice_buf[0..n] };
-        self.phase = .done;
-        return .sample;
-    }
-
-    /// Frees what `server.armCallForce` allocated.
-    pub fn deinit(self: *CallForce, allocator: std.mem.Allocator) void {
-        allocator.free(self.forced);
-        allocator.free(self.names_flat);
-        allocator.free(self.names);
-        allocator.free(self.choice_buf);
-    }
-};
 
 pub const LogprobEntry = struct {
     token_id: u32,
@@ -441,7 +228,7 @@ pub const SpecWindow = struct { snapshot: trunk.KVCacheSnapshot, base_pos: usize
 
 /// A prefill checkpoint at absolute `pos`: the slot's SSM entries, the GLM request's KDA state, or DeepSeek's whole request state.
 /// `to_ssd`: a write-through takes the point to the SSD tier before the next forward, so DeepSeek's shares its rows.
-fn capturePrefillCheckpoint(allocator: std.mem.Allocator, xfm: *Trunk, ctx: *const ForwardCtx, arch_request: ?arch_state.RequestRef, pos: usize, to_ssd: bool) !SSMCheckpoint {
+pub fn capturePrefillCheckpoint(allocator: std.mem.Allocator, xfm: *Trunk, ctx: *const ForwardCtx, arch_request: ?arch_state.RequestRef, pos: usize, to_ssd: bool) !SSMCheckpoint {
     if (try prefix_arch.captureCheckpoint(allocator, xfm, ctx, pos, to_ssd)) |cp| return cp;
     if (arch_request) |request| return prefix_arch.captureRequest(allocator, request, pos, xfm.s);
     return captureSsmCheckpoint(allocator, ctx.ssm_entries.?, pos, xfm.s);
@@ -459,30 +246,7 @@ pub fn reserveRequestCapacity(cache: *KVCache, config: *const model_mod.ModelCon
     return reserved;
 }
 
-/// What the caches give the next chunk, read where the width is asked at `kv_len` rows in (`bills.chunkGrowthBytes`
-/// prices the growth from it): the KV buffers' rows, the QSA history's and the arch's own row stores' (`Room.rows`).
-fn chunkRoom(xfm: *Trunk, ctx: *const ForwardCtx, config: *const model_mod.ModelConfig, kv_len: usize) !trunk.Room {
-    var room = ctx.cache.roomAt(kv_len);
-    const ratio: u64 = @max(config.indexer_compress_ratio, 1);
-    room.state_free = prefix_arch.aux.qsaPooledCapacity(ctx.ssm_entries) -| (kv_len + ratio - 1) / ratio;
-    try prefix_arch.rowCaps(xfm, ctx, &room.rows);
-    return room;
-}
-
-/// What a decode step leaves for the next one. `logits` are for the position after the last token in the cache;
-/// `token`, when set, is that last token, sampled lazily and forwarded but not yet emitted. A step takes the whole
-/// value and stores a new one only once its forward succeeded, so a failed step leaves one owner of every handle.
-pub const Pending = struct {
-    logits: mlx.mlx_array,
-    token: ?mlx.mlx_array = null,
-
-    pub fn deinit(self: Pending) void {
-        _ = mlx.mlx_array_free(self.logits);
-        if (self.token) |t| _ = mlx.mlx_array_free(t);
-    }
-};
-
-/// Step-based generator. Call `init` to prefill, then `next` per token.
+/// Step-based generator. Call `prefill_job.init` / `PrefillJob` to prefill, then `next` per token.
 /// Uses a fully-lazy async pipeline matching mlx-lm: sample + next forward are
 /// built as a single lazy computation graph, async_eval'd together. The GPU
 /// never idles between token generation steps.
@@ -674,8 +438,8 @@ pub const Generator = struct {
     /// Stats: cumulative draft tokens accepted (excluding always-accepted t1).
     mtp_accepted_tokens: u64 = 0,
     /// Adaptive-depth moving window: per-round drafted/accepted counts.
-    mtp_window_drafted: [mtp_policy.MTP_DEPTH_WINDOW]u8 = @splat(0),
-    mtp_window_accepted: [mtp_policy.MTP_DEPTH_WINDOW]u8 = @splat(0),
+    mtp_window_drafted: [spec_types.MTP_DEPTH_WINDOW]u8 = @splat(0),
+    mtp_window_accepted: [spec_types.MTP_DEPTH_WINDOW]u8 = @splat(0),
     mtp_window_idx: u32 = 0,
     mtp_rounds_since_switch: u32 = 0,
     /// Rounds remaining during which promotion is blocked (set after a
@@ -716,7 +480,7 @@ pub const Generator = struct {
     /// EV controller: conditional acceptance EMA per draft index,
     /// a[i] = P(draft i accepted | drafts 0..i-1 accepted). Optimistic prior;
     /// warmup rounds pull the low indices to reality before it can matter.
-    mtp_ev_accept: [mtp_mod.MAX_DEPTH]f32 = @splat(mtp_policy.MTP_EV_PRIOR),
+    mtp_ev_accept: [mtp_mod.MAX_DEPTH]f32 = @splat(spec_types.MTP_EV_PRIOR),
     /// Rounds seen by the EV controller (drives the legacy-behavior warmup).
     mtp_ev_rounds: u32 = 0,
     /// Last round's planned m_lo (base-depth climb damping: +1/round max).
@@ -724,7 +488,7 @@ pub const Generator = struct {
     /// Round-cost surface selected once for this target+MTP head. The M5/G17
     /// NAX surface requires the measured trunk, native sidecar, and 3-bit
     /// draft-only head; every other combination keeps the M1-M4 surface.
-    mtp_ev_costs: mtp_policy.MtpEvCosts = mtp_policy.MTP_EV_DEFAULT_COSTS,
+    mtp_ev_costs: spec_types.MtpEvCosts = spec_types.MTP_EV_DEFAULT_COSTS,
     /// Live-cost EMAs (ms), 0 = unseeded. `mtp_ev_sync_ms` is the measured
     /// chunk-A confidence-read sync — updated ONLY on extension-considered
     /// rounds, so it holds the true cost of a sync when one happens (not the
@@ -734,7 +498,7 @@ pub const Generator = struct {
     /// fraction of the round. Always-on; the trace is not required.
     mtp_ev_sync_ms: f32 = 0,
     mtp_ev_round_ms: f32 = 0,
-    mtp_regime: mtp_policy.MtpRegime = .{},
+    mtp_regime: spec_types.MtpRegime = .{},
     mtp_regime_verdict: ?bool = null,
     /// Width-trial schedule for the round-cost table (one 2-round block per
     /// period at m_lo+1, so the table learns the next cliff once).
@@ -781,7 +545,7 @@ pub const Generator = struct {
     /// scheduler can run the head step for the group in one graph.
     mtp_batch_head: bool = false,
     /// Per-phase wall-time trace (SUSHI_MTP_TRACE=1; else untouched).
-    mtp_trace: mtp_policy.MtpTrace = .{},
+    mtp_trace: spec_types.MtpTrace = .{},
     /// Trace-only: stopwatch running across the scheduler gap (round return
     /// → next round entry); bills the `.gap` phase. Null when not tracing.
     mtp_gap_watch: ?io_util.Stopwatch = null,
@@ -790,13 +554,13 @@ pub const Generator = struct {
     /// multi-row head forward instead of a separate appendHistory forward.
     /// Rounds with no successor (EOS/length/runtime disable) never pay for
     /// the append; the stash is freed unconsumed in `deinit`.
-    mtp_hist_stash: ?mtp_round.MtpHistStash = null,
+    mtp_hist_stash: ?spec_types.MtpHistStash = null,
     /// Cross-round pre-draft (round pipelining): the NEXT round's chunk-A
     /// draft chain, built and async-dispatched at the CURRENT round's tail
     /// so the head chain runs on the GPU while the CPU emits tokens. The
     /// build consumes `mtp_hist_stash`, so the two are mutually exclusive
     /// (asserted at consume). Freed unconsumed in `deinit`.
-    mtp_pre_draft: ?mtp_round.MtpPreDraft = null,
+    mtp_pre_draft: ?spec_types.MtpPreDraft = null,
 
     // ── Phase 1: SSM checkpoints captured during prefill ──
     /// Owned SSM-state snapshots taken at stride-aligned positions during
@@ -831,31 +595,27 @@ pub const Generator = struct {
     /// A loop convicted inside the thought already closed it: one recovery per request.
     think_closed_by_loop: bool = false,
     /// Adaptive serial controller: which arm this request is on and the KV bucket it was decided in.
-    mtp_adaptive: mtp_policy.MtpAdaptive = .{},
+    mtp_adaptive: spec_types.MtpAdaptive = .{},
     /// This request has released the module-owned MTP head (sticky serial arm reached a serial
     /// block boundary). Per request: one slow request must not turn MTP off process-wide.
     mtp_head_released: bool = false,
     /// This request's realized MTP price (ms per emitted token) over a trailing window.
-    mtp_price: mtp_policy.MtpPriceWindow = .{},
+    mtp_price: spec_types.MtpPriceWindow = .{},
     /// Ticks left in a bounded serial block (the serial probe); the slot stays an MTP slot.
     mtp_serial_left: u32 = 0,
     /// Where a serial block sits in its ramp back to `nextMtp`'s entry invariant.
-    mtp_serial_exit: mtp_round.MtpSerialExit = .none,
+    mtp_serial_exit: spec_types.MtpSerialExit = .none,
     /// Ticks of the current serial block spent warming (the previous round's tail).
     mtp_serial_warm: u32 = 0,
     mtp_serial_giveup_logged: bool = false,
     /// Inter-tick wall clock feeding the table's serial cell. Stopped = the next read seeds.
     mtp_serial_clock: sched_policy.EpochClock = .{},
-    pub const dflashBreakEvenAccepted = dflash_policy.dflashBreakEvenAccepted;
-    pub const dflashGateShouldDisable = dflash_policy.dflashGateShouldDisable;
 
     /// Verifier rows a round of this request carried on average: the block's until a round has run.
     pub fn dflashMeanRows(self: *const Generator) f32 {
         if (self.dflash_attempted == 0 or self.dflash_drafts_verified == 0) return @floatFromInt(self.dflash_block_size);
         return 1 + @as(f32, @floatFromInt(self.dflash_drafts_verified)) / @as(f32, @floatFromInt(self.dflash_attempted));
     }
-
-    pub const dflashSerialPrice = dflash_policy.dflashSerialPrice;
 
     /// Emit a stable, easy-to-grep one-line summary of spec-decode acceptance
     /// for this request. External tooling parses the `[spec-stats]` prefix;
@@ -1096,8 +856,8 @@ pub const Generator = struct {
             // GLM's native path keeps its historical line: it has no yield gate and prints the old generic bar.
             var gate_buf: [16]u8 = undefined;
             var serial_buf: [32]u8 = undefined;
-            const gate_txt = std.fmt.bufPrint(&gate_buf, "{d:.2}", .{if (self.native_dflash) 1.80 else dflashBreakEvenAccepted(self.dflashMeanRows())}) catch "";
-            const serial_txt = if (self.native_dflash) "" else std.fmt.bufPrint(&serial_buf, " serial_ms={d:.2}", .{dflashSerialPrice(&self.xfm.spec.round_cost, table_bucket) orelse 0.0}) catch "";
+            const gate_txt = std.fmt.bufPrint(&gate_buf, "{d:.2}", .{if (self.native_dflash) 1.80 else dflash_policy.dflashBreakEvenAccepted(self.dflashMeanRows())}) catch "";
+            const serial_txt = if (self.native_dflash) "" else std.fmt.bufPrint(&serial_buf, " serial_ms={d:.2}", .{dflash_policy.dflashSerialPrice(&self.xfm.spec.round_cost, table_bucket) orelse 0.0}) catch "";
             log.info(
                 "  [spec-stats] mode=dflash attempts={d} accepts={d} avg_per_round={d:.2} gate_min={s}{s} per_draft_pct={d:.1}% block_size={d} partial_rounds={d} runtime_disabled={s} table={s}:{s} table_drops=t{d}/c{d}/b{d}/i{d} req={d}\n",
                 .{
@@ -1122,21 +882,6 @@ pub const Generator = struct {
             if (self.native_dflash) drafter.logNativeRoundStats(self, req);
             return;
         }
-    }
-
-    /// Prefill the prompt and prepare for token-by-token generation.
-    /// Backwards-compatible — prefer `initWithOptions` for new callers.
-    pub fn init(
-        io: std.Io,
-        allocator: std.mem.Allocator,
-        xfm: *Trunk,
-        tok: *const Tokenizer,
-        prompt_ids: []const u32,
-        max_tokens: u32,
-        sampling: sampler.SamplingParams,
-        eos_token_ids: []const u32,
-    ) !Generator {
-        return initWithOptions(io, allocator, xfm, tok, prompt_ids, max_tokens, sampling, eos_token_ids, .{});
     }
 
     /// Receiver for SSM checkpoints salvaged out of a cancelled prefill.
@@ -1337,1273 +1082,6 @@ pub const Generator = struct {
     /// caller's `prompt_ids` is used (back-compat path).
     pub fn pickLookupPromptSource(prompt_ids: []const u32, lookup_prompt: ?[]const u32) []const u32 {
         return lookup_prompt orelse prompt_ids;
-    }
-
-    /// A prompt's prefill as a resumable cursor: `init` reserves and plans, each `step` forwards one chunk of the prefix,
-    /// and `finish` forwards the final span and hands the state to the Generator. `deinit` is idempotent and frees what
-    /// the job still holds: everything before `finish` returned a Generator, its scratch after.
-    ///
-    /// Borrowed lifetimes: the caller must keep `xfm`, `tok`, `prompt_ids`, `eos_token_ids`, `options.mtp`,
-    /// `options.dflash`, the pointees of `options.ctx` (cache/SSM/vision handles), the pointees of `sampling`
-    /// (`constraint`, `call_force`, `think_bound`), and any `options` hook/progress/cancel pointers alive from `init`
-    /// through `finish` (and keep `xfm` alive through `deinit` on an aborted job, since `mtp_cache.deinit()` releases
-    /// its head state from `xfm`).
-    pub const PrefillJob = struct {
-        io: std.Io,
-        allocator: std.mem.Allocator,
-        xfm: *Trunk,
-        tok: *const Tokenizer,
-        prompt_ids: []const u32,
-        max_tokens: u32,
-        eos_token_ids: []const u32,
-        round_opts: spec_types.RoundOpts,
-        sampling: sampler.SamplingParams,
-        options: InitOptions,
-        native_dflash: bool,
-        ctx: ForwardCtx,
-        ids_i32: []i32,
-        /// The Generator's from `finish` on.
-        prompt_owned: ?[]u32,
-
-        prefill_chunk: usize,
-        has_vision: bool,
-        vision_chunked: bool,
-        arch_request: ?arch_state.RequestRef,
-        want_ssm_cp: bool,
-        ssm_cp_stride: usize,
-        cp_grid: usize,
-        ssm_cp_offset: usize,
-        cp_thin: trunk.ThinPolicy,
-        mtp_active: bool,
-        dflash_active: bool,
-        adapt_chunked: bool,
-        width_is_adaptive: bool,
-        cap_adapt: u32,
-        /// The chunk loop covers `prompt_ids[0..loop_end]`; the final span starts at `final_start`.
-        loop_end: usize,
-        final_start: usize,
-
-        /// Prompt tokens the chunks so far have forwarded.
-        pos: usize = 0,
-        phase: enum { stepping, prefix_done, finished, failed } = .stepping,
-        cur_chunk: usize,
-        adapt_state: mtp_plan.AdaptiveWidthState,
-        /// The next chunk's width is up for `repriceWidth`: after a wide start and at every boundary.
-        reprice_due: bool,
-        /// A wider width `repriceWidth` was given, until `confirmWiden`.
-        pending_widen: u32 = 0,
-        vision_rows_consumed: usize,
-        ssm_checkpoints: std.ArrayList(SSMCheckpoint) = std.ArrayList(SSMCheckpoint).empty,
-        ssm_cp_peak: u32 = 0,
-        mtp_cache: ?MtpCacheRef,
-        mtp_position_base: usize,
-        mtp_history_started: bool,
-        dflash_ctx: ?dflash_mod.DflashCtx,
-        dfl_out_buf: []mlx.mlx_array,
-        dfl_cl: model_handle.CaptureLayers,
-
-        trace_enabled: bool,
-        chunk_peak: bool,
-        prefill_sw: io_util.Stopwatch,
-        chunked_ns: u64 = 0,
-        eval_ns: u64 = 0,
-        n_chunks: usize = 0,
-
-        pub const Step = enum { more, done };
-
-        pub fn init(
-            io: std.Io,
-            allocator: std.mem.Allocator,
-            xfm: *Trunk,
-            tok: *const Tokenizer,
-            prompt_ids: []const u32,
-            max_tokens: u32,
-            sampling_in: sampler.SamplingParams,
-            eos_token_ids: []const u32,
-            options_in: InitOptions,
-        ) !PrefillJob {
-            // Ownership of restored spec caches transfers at entry; free any handle left unadopted on error or when
-            // its mode is disabled.
-            var mtp_given = options_in.mtp_cache_restored;
-            defer if (mtp_given) |*r| r.cache.deinit();
-            var dflash_given = options_in.dflash_ctx_restored;
-            defer if (dflash_given) |*dc| dc.deinit();
-            // The logits forward starts at the prompt's last token; there is none to index.
-            if (prompt_ids.len == 0) return error.EmptyPrompt;
-            // The embedding gather reads past its table for an id outside the vocabulary; the server refuses one at parse.
-            for (prompt_ids) |id| if (id >= xfm.config.vocab_size) return error.PromptTokenOutOfVocab;
-            const round_opts: spec_types.RoundOpts = .{ .lookup_disabled = mtp_lookup_disabled, .max_mtp_ctx = max_mtp_ctx };
-            // Reserved-token suppression rides the sampling params from HERE —
-            // the one chokepoint every init site funnels through — so every
-            // sampling path (serial, DFlash/MTP corrections, draft heads,
-            // stochastic-verify filters, batched decode via `gen.sampling`)
-            // inherits the model's mask without per-site wiring.
-            var sampling = sampling_in;
-            sampling.suppress_mask = xfm.suppress_mask;
-            if (mlx.engine.isStream(xfm.outStream())) sampling.draw_root = try drawRoot(io, sampling.seed);
-            var options = options_in;
-            options.mtp_cache_restored = null;
-            options.dflash_ctx_restored = null;
-            if (options.top_logprobs != null) {
-                options.drafter_enabled = false;
-                options.dflash_enabled = false;
-                options.mtp_enabled = false;
-                options.skip_lazy_preforward = true;
-            }
-            const native_dflash = options.dflash_enabled and options.dflash != null and drafter.nativeDflashEligible(xfm, sampling);
-            if (arch_state.runsOwnModel(&xfm.arch_state)) {
-                options.mtp_enabled = false;
-                options.dflash_enabled = native_dflash;
-            }
-            const s = xfm.s;
-            // Per-slot ForwardCtx (Phase 2). Stored by value on the Generator;
-            // callers either supply one (scheduler) or fall through to
-            // `xfm.defaultCtx()` for the legacy single-slot path. We pass
-            // `&ctx` to every forward call below; the cache/moe/ssm fields
-            // mutate in-place through their pointers.
-            var ctx: ForwardCtx = options.ctx orelse xfm.defaultCtx();
-
-            // lm_head gate: the certified prune and MiMo's coarse shortlist serve
-            // the ARGMAX, not the tail distribution, so they engage only when this
-            // request consumes nothing else (`argmaxOnlyRequest`). Logprobs needs full logits.
-            ctx.want_logprobs = options.top_logprobs != null;
-            ctx.argmax_only = if (ctx.want_logprobs) false else sampler.argmaxOnlyRequest(sampling) and sameMaskHandle(sampling.suppress_mask, xfm.suppress_mask);
-
-            const ids_i32 = try allocator.alloc(i32, prompt_ids.len);
-            errdefer allocator.free(ids_i32);
-            for (prompt_ids, 0..) |id, i| {
-                ids_i32[i] = @intCast(id);
-            }
-
-            // Clone the lookup prompt for the lifetime of the Generator. The MTP
-            // lookup index needs `prompt + generated`, and the caller-owned
-            // slice can be freed after init. When `options.lookup_prompt`
-            // is set (server cache-reuse path), it carries the full original prompt
-            // so the match coverage isn't gutted when only a trailing tail was
-            // forwarded into the KV cache. Defaults to `prompt_ids` otherwise.
-            // Allocated up front so init's errdefer paths don't have to track
-            // partial state.
-            const owned_src = pickLookupPromptSource(prompt_ids, options.lookup_prompt);
-            const prompt_owned = try allocator.dupe(u32, owned_src);
-            errdefer allocator.free(prompt_owned);
-
-            // Split prefill: process first N-1 tokens (cache-only, skip lm_head eval),
-            // then the last token (produces logits for sampling). This mirrors mlx-lm's
-            // generate_step which avoids the expensive lm_head projection over the full
-            // sequence length. For vocab_size=262144, skipping lm_head on N-1 tokens
-            // avoids a [N-1, hidden] @ [hidden, 262144] matmul.
-            //
-            // Chunked prefill: large prompts are processed in PREFILL_CHUNK-sized pieces
-            // to bound peak activation memory. Each chunk fills KV cache entries for its
-            // positions, gets eval'd, and intermediates are freed before the next chunk.
-            // Without chunking, a MoE's stacked layers can spike to
-            // ~20 GB of activations alone on a 50k-token prompt, causing Metal OOM.
-            // Vision requests skip chunking since image token positions must be visible
-            // in a single forward pass for spliceVisionEmbeddings to work correctly.
-            //
-            // Safety cap: on unfused head dims (>128)
-            // the composed SDPA materializes [heads, chunk, total_kv] scores per
-            // layer, so the chunk shrinks with the prompt's FINAL KV length to keep
-            // that one tensor bounded (boundedPrefillChunk). Warm-path restores
-            // start at ssm_checkpoint_pos_offset, so the final KV length is that
-            // offset plus everything we're about to forward.
-            const total_ctx_for_chunk = options.ssm_checkpoint_pos_offset + prompt_ids.len;
-            const PREFILL_CHUNK: usize = prefill_plan.prefillWidth(&xfm.config, total_ctx_for_chunk, options.pinned_prefill_chunk);
-            // Where cold prefill time goes (chunked-forward vs eval vs last-token-forward), at debug level.
-            const trace_enabled = log.isDebug();
-            const chunk_peak = trace_enabled and trunk.diagEnvOn("SUSHI_PREFILL_CHUNK_PEAK");
-            const prefill_sw = io_util.Stopwatch.init(io);
-
-            // Phase 1: SSM checkpointing during prefill. When enabled, the chunked
-            // prefill loop forces a chunk boundary at every multiple of
-            // `ssm_checkpoint_stride`, then snapshots `ctx.ssm_entries` after that
-            // chunk evaluates. Snapshots accumulate in `Generator.ssm_checkpoints`
-            // for the scheduler to drain in `commitSlotIfApplicable`. Plain-attn
-            // models have an empty `ssm_entries` slice, so this becomes a no-op
-            // even at stride > 0 — but we still bail early so we never allocate
-            // empty checkpoints.
-            const has_vision = ctx.vision_embeddings != null;
-            const arch_request = prefix_arch.prefillRequest(&ctx);
-            const want_ssm_cp = prefill_plan.shouldCheckpointSsmPrefill(
-                options.ssm_checkpoint_stride,
-                (ctx.ssm_entries != null and ctx.ssm_entries.?.len > 0) or arch_request != null or prefix_arch.restorePointModel(xfm),
-                has_vision,
-            );
-            // The snapshot backoff: a checkpoint AT the prompt end is
-            // unreachable next turn.
-            const want_state_cp = want_ssm_cp;
-            // Coarsen the checkpoint stride so checkpointing never sub-divides the
-            // prefill chunk, on ANY arch (see effectiveSsmCheckpointStride: fine
-            // strides push every projection under prefillDqGemm's M>=2048 floor and
-            // multiply per-chunk fixed costs — 17-25% cold-prefill tax measured on
-            // dense AND MoE hybrids). Warm reuse keeps chunk-granularity snapshots
-            // plus the always-on end-of-prompt snapshot (the append-growth case
-            // llmprobe's cache-hit tests pin — verified green at coarse strides).
-            // Coarsen against the UNCAPPED base chunk: the head_dim safety cap
-            // above must not densify checkpoint spacing (16× more captures at
-            // 255K ctx otherwise). nextChunkEnd already shortens a chunk to land
-            // on stride boundaries, so a capped chunk stays compatible.
-            // The stride covers the chunk and the load's hold grid (`bills.walkStrideBase`), the bills' own reading.
-            const cp_stride_base: usize = @import("bills.zig").walkStrideBase(&xfm.config, PREFILL_CHUNK, options.adaptive_chunk_width);
-            const ssm_cp_stride: usize = if (!want_ssm_cp)
-                0
-            else if (arch_request != null)
-                prefix_arch.requestCheckpointStride()
-            else
-                prefill_plan.effectiveSsmCheckpointStride(@intCast(options.ssm_checkpoint_stride), cp_stride_base);
-            // Where a checkpoint is captured: GLM chunks on its chunk grid but keeps points only on the wider
-            // restore-point grid.
-            const cp_grid: usize = if (arch_request != null and want_ssm_cp) prefix_arch.requestCaptureStride() else ssm_cp_stride;
-            // Absolute KV position of `prompt_ids[0]`. Warm-path callers (the
-            // scheduler after restoring a checkpoint) pass the matched prefix
-            // length so the snapshots stamp positions valid in the full original
-            // sequence, not relative offsets inside the tail-only prefill.
-            const ssm_cp_offset: usize = options.ssm_checkpoint_pos_offset;
-
-            // Qwen native MTP: build the head's committed-history KV cache during
-            // prefill. Entry j pairs (trunk hidden at prompt position j, token at
-            // j+1); the (hidden[last], t1) pair is appended by the first nextMtp
-            // round. On KV-prefix reuse the history covers only the freshly
-            // forwarded tail — RoPE offsets are cache-relative, so a late-starting
-            // history is self-consistent (sliding-window history semantics).
-            const mtp_active = options.mtp_enabled and options.mtp != null;
-            var mtp_cache: ?MtpCacheRef = null;
-            var mtp_position_base: usize = ssm_cp_offset;
-            var mtp_history_started = false;
-            if (mtp_active) {
-                if (mtp_given) |restored| {
-                    // A restored history already covers [base, ssm_cp_offset);
-                    // the tail prefill APPENDS to it (RoPE offsets are
-                    // cache-relative, so continuation is self-consistent).
-                    std.debug.assert(restored.base + restored.cache.step() == ssm_cp_offset);
-                    mtp_cache = restored.cache;
-                    mtp_given = null;
-                    mtp_position_base = restored.base;
-                    mtp_history_started = true;
-                } else {
-                    mtp_cache = try options.mtp.?.makeCache(allocator);
-                }
-            } else if (mtp_given) |*r| {
-                r.cache.deinit();
-                mtp_given = null;
-            }
-            errdefer if (mtp_cache) |*mc| mc.deinit();
-
-            // DFlash: build the assistant's context cache during prefill — every
-            // chunk's target_layer_ids captures project through the encoder and
-            // append immediately (the chunk's activation graph then frees with
-            // the chunk eval). On KV-prefix reuse the context covers only the
-            // freshly forwarded tail (`base_pos = ssm_cp_offset`) — sliding-
-            // window semantics, same rule as the MTP history.
-            const dflash_active = options.dflash_enabled and options.dflash != null;
-            var dflash_ctx: ?dflash_mod.DflashCtx = if (!dflash_active) blk: {
-                if (dflash_given) |*dc| {
-                    dc.deinit();
-                    dflash_given = null;
-                }
-                break :blk null;
-            } else if (dflash_given) |restored| blk: {
-                std.debug.assert(restored.absLen() == ssm_cp_offset);
-                dflash_given = null;
-                break :blk restored;
-            } else try dflash_mod.DflashCtx.init(allocator, options.dflash.?, ssm_cp_offset);
-            errdefer if (dflash_ctx) |*dc| dc.deinit();
-            var dfl_out_buf: []mlx.mlx_array = &.{};
-            errdefer if (dfl_out_buf.len > 0) allocator.free(dfl_out_buf);
-            var dfl_cl: model_handle.CaptureLayers = .{ .ids = &.{}, .out = &.{} };
-            if (dflash_active) {
-                dfl_out_buf = try allocator.alloc(mlx.mlx_array, options.dflash.?.config.target_layer_ids.len);
-                dfl_cl = .{ .ids = options.dflash.?.config.target_layer_ids, .out = dfl_out_buf, .hc_mean = xfm.config.hc_count };
-            }
-
-            // Start of the final (logits) forward's token span. Without SSM
-            // checkpointing this is the last prompt token (the classic 1-token
-            // logits forward); with checkpointing the chunk loop stops
-            // SSM_SNAPSHOT_BACKOFF tokens early so the always-on snapshot lands
-            // where the next turn's prefix match can actually reach it (see
-            // ssmSnapshotBackoff), and the final forward covers the held-back
-            // tail + the last token in the same weight sweep.
-            var final_start: usize = prompt_ids.len - 1;
-            // Chunked vision prefill (issue #197): placeholder rows consumed by
-            // completed chunks, fed to ctx.vision_splice_offset per forward
-            // (chunk loop AND final-span forward). Stays 0 on the kill-switch arm
-            // so that path is byte-identical to the old whole-prompt behavior.
-            const vision_chunked = has_vision and prefill_plan.visionChunkedPrefillEnabled();
-            var adapt_state: mtp_plan.AdaptiveWidthState = .{
-                .width_min = @intCast(PREFILL_CHUNK),
-                .width_max = @intCast(PREFILL_CHUNK),
-            };
-
-            const prefix_len = prompt_ids.len - 1;
-            const snapshot_backoff = if (prefix_len == 0)
-                0
-            else if (arch_request != null and want_state_cp)
-                prefix_arch.requestCaptureBackoff(options.ssm_checkpoint_max, ssm_cp_offset, prompt_ids.len)
-            else
-                prefill_plan.snapshotBackoffOf(want_state_cp, prefix_len, ssm_cp_offset > 0, arch_config.snapshotBackoff(&xfm.config, tok, prompt_ids) orelse prefill_plan.SSM_SNAPSHOT_BACKOFF);
-            const loop_end = prefix_len - snapshot_backoff;
-            // Vision prompts chunk like text (issue #197) — the splice offset
-            // below keeps the row scatter chunk-exact. Kill switch restores
-            // the whole-prompt forward.
-            const default_chunk = if (has_vision and !vision_chunked) loop_end else PREFILL_CHUNK;
-
-            // Every request bounds its caches at its last row before anything writes, a one-token tail (a full hot-cache
-            // match) as much as a prompt: an unbound cache cannot grow (`KVCache.grownCapacity`). A grow is not in place,
-            // so the whole request's capacity is reserved before the first chunk writes: a long prefill's peak carried a
-            // second copy of everything so far (~7.75 GB at 458k on qwen4_exp, #353). Same number the admission guard
-            // billed (`KVCache.reservedTokens`), in ABSOLUTE positions: `prompt_ids` is the tail after a prefix-cache hit.
-            const past_end = @import("bills.zig").speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = mtp_active });
-            const reserved_tokens = try reserveRequestCapacity(ctx.cache, &xfm.config, total_ctx_for_chunk, max_tokens, default_chunk, past_end, s);
-            try prefix_arch.bindRows(xfm, &ctx, ctx.cache.end_tokens);
-            // The arch's own per-request buffers reserve at the same length; the head reserves its own KV and QSA
-            // history inside `mc.reserve` relative to its base so a non-MTP slot never touches another slot's active head.
-            if (mtp_cache) |*mc| try mc.reserve(.{ .reserve = reserved_tokens -| mtp_position_base, .end = ctx.cache.end_tokens -| mtp_position_base }, s);
-            prefix_arch.aux.reserveQsaHistoryWithHead(
-                ctx.ssm_entries,
-                null,
-                .{ .reserve = reserved_tokens, .end = ctx.cache.end_tokens },
-            );
-
-            // Per-chunk adaptive width: the first chunk runs the arch's widest width, and every
-            // boundary re-asks the same estimator. `cap_adapt` is the widest this arch forwards
-            // for this prompt, never wider than `ssm_cp_stride`.
-            const adapt_chunked = !(has_vision and !vision_chunked);
-            // The scaled tail-merge bound reads the arch predicate, never `width_priced` (priced process-wide).
-            const width_is_adaptive = adapt_chunked and options.adaptive_chunk_width;
-            const bounds = @import("bills.zig").chunkBoundsOf(&xfm.config);
-            const cap_adapt: u32 = if (!adapt_chunked) 0 else @intCast(@min(prefill_plan.effectivePrefillChunk(
-                xfm.config.prefillScoreHeadDim(),
-                xfm.config.num_attention_heads,
-                total_ctx_for_chunk,
-                xfm.config.has_sliding_window,
-                xfm.config.isMoe(),
-                xfm.config.longCtxGated(),
-                0,
-                bounds.max,
-                bounds.max_given,
-            ), @as(usize, bounds.max)));
-            // `cp_thin` names this site's previous retention policy.
-            const cp_thin: trunk.ThinPolicy =
-                if (xfm.config.longCtxGated() or arch_request != null) .min_span_recency else .oldest;
-            var cur_chunk: usize = default_chunk;
-            var reprice_due = false;
-
-            if (prompt_ids.len > 1) {
-                final_start = loop_end;
-                adapt_state.width_min = @intCast(default_chunk);
-                adapt_state.width_max = @intCast(default_chunk);
-                adapt_state.loop_end = ssm_cp_offset + loop_end;
-
-                // Admission billed the request at `default_chunk`; where the hook may, the first chunk starts wider and
-                // steps down only where it no longer fits.
-                const start_chunk = prefill_plan.firstChunkWidth(&xfm.config, cur_chunk, cap_adapt, width_is_adaptive);
-                if (start_chunk > cur_chunk) {
-                    cur_chunk = start_chunk;
-                    adapt_state.width_min = @intCast(start_chunk);
-                    adapt_state.width_max = @intCast(start_chunk);
-                    reprice_due = options.width_priced;
-                }
-            }
-            // Clear consumed borrows so `self.options` holds no stale inputs.
-            options.lookup_prompt = null;
-            options.ctx = null;
-            return .{
-                .io = io,
-                .allocator = allocator,
-                .xfm = xfm,
-                .tok = tok,
-                .prompt_ids = prompt_ids,
-                .max_tokens = max_tokens,
-                .eos_token_ids = eos_token_ids,
-                .round_opts = round_opts,
-                .sampling = sampling,
-                .options = options,
-                .native_dflash = native_dflash,
-                .ctx = ctx,
-                .ids_i32 = ids_i32,
-                .prompt_owned = prompt_owned,
-                .prefill_chunk = PREFILL_CHUNK,
-                .has_vision = has_vision,
-                .vision_chunked = vision_chunked,
-                .arch_request = arch_request,
-                .want_ssm_cp = want_ssm_cp,
-                .ssm_cp_stride = ssm_cp_stride,
-                .cp_grid = cp_grid,
-                .ssm_cp_offset = ssm_cp_offset,
-                .cp_thin = cp_thin,
-                .mtp_active = mtp_active,
-                .dflash_active = dflash_active,
-                .adapt_chunked = adapt_chunked,
-                .width_is_adaptive = width_is_adaptive,
-                .cap_adapt = cap_adapt,
-                .loop_end = loop_end,
-                .final_start = final_start,
-                .cur_chunk = cur_chunk,
-                .adapt_state = adapt_state,
-                .reprice_due = reprice_due,
-                .vision_rows_consumed = options.vision_rows_before,
-                .mtp_cache = mtp_cache,
-                .mtp_position_base = mtp_position_base,
-                .mtp_history_started = mtp_history_started,
-                .dflash_ctx = dflash_ctx,
-                .dfl_out_buf = dfl_out_buf,
-                .dfl_cl = dfl_cl,
-                .trace_enabled = trace_enabled,
-                .chunk_peak = chunk_peak,
-                .prefill_sw = prefill_sw,
-            };
-        }
-
-        /// Forwards the next chunk of the prefix, at most `cap` rows of it (0 = its own width: the load's width beside
-        /// a decoding request, `ModelConfig.interleave_prefill_chunk`). `.done` once the prefix is in and its end
-        /// point is taken.
-        pub fn step(self: *PrefillJob, cap: usize) !Step {
-            std.debug.assert(self.phase != .finished and self.phase != .failed);
-            errdefer self.phase = .failed;
-            try self.checkCancelled();
-            if (self.phase == .prefix_done) return .done;
-            if (self.prompt_ids.len == 1) {
-                self.phase = .prefix_done;
-                return .done;
-            }
-            if (self.pos < self.loop_end) {
-                try self.forwardChunk(cap);
-                if (self.pos < self.loop_end) return .more;
-                try self.checkCancelled();
-            }
-            try self.closePrefix();
-            self.phase = .prefix_done;
-            return .done;
-        }
-
-        /// Abandoned-request abort: the client disconnected and the conn thread flagged the slot.
-        /// Salvages forwarded progress and captured SSM checkpoints when chunks have already run (`pos > 0`).
-        fn checkCancelled(self: *PrefillJob) error{Cancelled}!void {
-            const cf = self.options.cancel_flag orelse return;
-            if (!cf.load(.acquire)) return;
-            if (self.pos > 0) {
-                if (self.options.cancelled_checkpoint_sink) |sink| {
-                    sink.forwarded = self.ssm_cp_offset + self.pos;
-                    if (self.ssm_checkpoints.items.len > 0) {
-                        if (self.ctx.ssm_entries) |ents| {
-                            prefix_arch.aux.commitQsaHistoryToLatest(self.ssm_checkpoints.items, ents, self.xfm.s) catch |err| {
-                                log.warn("[hot-cache] cancelled prefill QSA handoff failed: {s} — committing without it\n", .{mlx.settledErrorName(err)});
-                            };
-                        }
-                        if (self.ssm_checkpoints.toOwnedSlice(self.allocator)) |owned| {
-                            sink.checkpoints = owned;
-                            sink.alloc = self.allocator;
-                        } else |_| {}
-                    }
-                }
-            }
-            return error.Cancelled;
-        }
-
-        /// Steps the prefix has left at its width, or at `cap` where that is narrower (0 = none): its chunks, one
-        /// while it is not `.done` (and 1 when `.prefix_done` is waiting on its `finish()` unit).
-        pub fn stepsLeft(self: *const PrefillJob, cap: usize) u32 {
-            if (self.phase == .prefix_done) return 1;
-            if (self.phase != .stepping) return 0;
-            const rows = self.loop_end -| self.pos;
-            const width = @max(if (cap > 0) @min(self.cur_chunk, cap) else self.cur_chunk, 1);
-            return @intCast(@max(1, std.math.divCeil(usize, rows, width) catch 1));
-        }
-
-        /// Prices the next chunk's width where one is due: after a wide start, and at each boundary of a prefill
-        /// whose owner prices (`InitOptions.width_priced`). The owner calls it right before the next step, once
-        /// whatever it runs between two chunks has allocated. A narrower width is taken at once; a wider one waits
-        /// for `confirmWiden`, which follows.
-        pub fn repriceWidth(self: *PrefillJob, pricing: WidthPricing) !void {
-            if (!self.reprice_due) return;
-            self.reprice_due = false;
-            const at = self.ssm_cp_offset + self.pos;
-            self.adapt_state.room = try chunkRoom(self.xfm, &self.ctx, &self.xfm.config, at);
-            const w = pricing.call(pricing.ctx, at, @intCast(self.cur_chunk), self.cap_adapt, &self.adapt_state);
-            if (w == 0 or w == self.cur_chunk) return;
-            // The first chunk starts at the arch's widest: nothing wider is priced for it.
-            if (w < self.cur_chunk) mtp_plan.commitAdaptiveWidth(&self.cur_chunk, &self.adapt_state, w) else if (self.pos > 0) self.pending_widen = w;
-        }
-
-        pub fn confirmWiden(self: *PrefillJob, pricing: WidthPricing) void {
-            const want = self.pending_widen;
-            if (want == 0) return;
-            self.pending_widen = 0;
-            if (pricing.confirm(pricing.ctx, self.ssm_cp_offset + self.pos, want)) {
-                mtp_plan.commitAdaptiveWidth(&self.cur_chunk, &self.adapt_state, want);
-            } else {
-                self.adapt_state.supporting = 0;
-            }
-        }
-
-        fn forwardChunk(self: *PrefillJob, cap: usize) !void {
-            const allocator = self.allocator;
-            const xfm = self.xfm;
-            const options = &self.options;
-            const ctx = &self.ctx;
-            // An MLX failure in a previous chunk latched instead of killing the process (#353);
-            // abandon this request, keep the server. No checkpoint salvage: the state failed.
-            try mlx.checkError();
-            if (comptime @import("builtin").is_test) {
-                // Every buffer the last chunk freed is returned once its passes complete.
-                _ = mlx.mlx_synchronize(xfm.s);
-                var active: usize = 0;
-                _ = mlx.mlx_get_active_memory(&active);
-                held_between_chunks_for_test = @max(held_between_chunks_for_test, active);
-            }
-            // Pick this chunk's end. Normal path: hit the configured chunk
-            // size. Phase 1 path: if a checkpoint stride boundary lands
-            // inside the would-be chunk, shrink the chunk so it ends
-            // exactly on that boundary. That gives us an snapshot-point
-            // every `stride` tokens without changing the model's seen
-            // input — the forward result is identical to the unchunked
-            // version because attention is causal and SSM/conv update
-            // chunk-locally. Boundary alignment is in ABSOLUTE position
-            // (pos + offset), so the saved snapshot list is correct for
-            // the full prompt, not the truncated tail.
-            const step_chunk = if (cap > 0) @min(self.cur_chunk, cap) else self.cur_chunk;
-            const end = if (self.arch_request != null)
-                prefix_arch.requestChunkEnd(self.pos, self.loop_end, step_chunk, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
-            else
-                prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, self.pos, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive);
-            if (self.has_vision) ctx.vision_splice_offset = self.vision_rows_consumed;
-            // The model reads the next forward's Engram rows while this chunk runs: the next chunk, or the final span.
-            if (prefix_arch.restorePointModel(xfm)) {
-                const ahead_end = if (end < self.loop_end)
-                    prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, end, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
-                else
-                    self.prompt_ids.len;
-                ctx.ahead_ids = self.ids_i32[end..ahead_end];
-                ctx.prefill_rest = self.prompt_ids.len - end;
-                // A narrower width can follow the owner's step-down at this boundary, never below the ladder's floor.
-                const floor: usize = if (self.adapt_chunked and options.width_priced) @min(self.cap_adapt, prefill_plan.PREFILL_CHUNK_FLOOR) else std.math.maxInt(usize);
-                ctx.ahead_min_rows = if (options.skip_unread_tails and end < self.loop_end) @min(ahead_end - end, floor) else 0;
-                ctx.holds_point = self.want_ssm_cp and self.cp_grid > 0 and (end + self.ssm_cp_offset) % self.cp_grid == 0;
-            }
-            defer ctx.ahead_ids = &.{};
-            defer ctx.prefill_rest = 0;
-            defer ctx.ahead_min_rows = 0;
-            defer ctx.holds_point = false;
-            const chunk_len: c_int = @intCast(end - self.pos);
-            const chunk_shape = [_]c_int{ 1, chunk_len };
-            const chunk_input = try idsArray(xfm, @ptrCast(&self.ids_i32[self.pos]), &chunk_shape);
-            defer _ = mlx.mlx_array_free(chunk_input);
-
-            const chunk_start_ns = if (self.trace_enabled) self.prefill_sw.read() else 0;
-            var chunk_hidden_all = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(chunk_hidden_all);
-            if (self.dflash_active) {
-                for (self.dfl_out_buf) |*a| a.* = mlx.mlx_array_new();
-                ctx.capture_layers = &self.dfl_cl;
-            }
-            defer if (self.dflash_active) {
-                ctx.capture_layers = null;
-            };
-            errdefer if (self.dflash_active) {
-                for (self.dfl_out_buf) |a| _ = mlx.mlx_array_free(a);
-            };
-            // No row of a chunk before the tail is sampled: MLX never evaluates its logits, an eager engine would.
-            ctx.skip_lm_head = true;
-            defer ctx.skip_lm_head = false;
-            const chunk_logits = if (self.mtp_active) blk: {
-                var last_unused = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(last_unused);
-                break :blk try xfm.forwardWithCaptureAll(ctx, chunk_input, &last_unused, &chunk_hidden_all);
-            } else try xfm.forwardWith(ctx, chunk_input);
-            _ = mlx.mlx_array_free(chunk_logits);
-            if (self.dflash_active) {
-                ctx.capture_layers = null;
-                try dflash_mod.appendContext(options.dflash.?, &self.dflash_ctx.?, self.dfl_out_buf, self.ssm_cp_offset + self.pos);
-                for (self.dfl_out_buf) |*a| {
-                    _ = mlx.mlx_array_free(a.*);
-                    a.* = .{ .ctx = null };
-                }
-            }
-            if (self.trace_enabled) {
-                const dt = self.prefill_sw.read() - chunk_start_ns;
-                self.chunked_ns += dt;
-                log.debug(
-                    "  [prefill-trace] chunk pos={d} end={d} width={d} ms={d}\n",
-                    .{ self.pos, end, end - self.pos, dt / std.time.ns_per_ms },
-                );
-            }
-
-            // MTP history for this chunk: hiddens [pos, end) pair with
-            // tokens [pos+1, end+1) — prompt_ids[end] always exists since
-            // the chunk loop spans [0, prefix_len) and prompt_ids has
-            // prefix_len + 1 entries.
-            if (self.mtp_active) {
-                if (!self.mtp_history_started) {
-                    std.debug.assert(self.mtp_cache.?.step() == 0);
-                    self.mtp_position_base = self.ssm_cp_offset + self.pos;
-                    self.mtp_history_started = true;
-                }
-                const mtp_mrope_ctx: ?mtp_mod.MropeContext = if (arch_state.mropeOf(&ctx.arch_ctx)) |positions| .{
-                    .pos = positions.pos,
-                    .total = positions.total,
-                    .delta = positions.delta,
-                    .base = self.mtp_position_base,
-                } else null;
-                try options.mtp.?.appendHistory(
-                    xfm,
-                    &self.mtp_cache.?,
-                    self.prompt_ids[self.pos + 1 .. end + 1],
-                    chunk_hidden_all,
-                    @intCast(self.mtp_cache.?.step()),
-                    mtp_mrope_ctx,
-                    allocator,
-                );
-            }
-
-            // Eval KV cache — materializes this chunk's K/V, frees activation graph
-            const eval_start_ns = if (self.trace_enabled) self.prefill_sw.read() else 0;
-            {
-                const host = mlx.engine.enter(xfm.outStream());
-                defer host.end();
-                const eval_vec = mlx.mlx_vector_array_new();
-                defer _ = mlx.mlx_vector_array_free(eval_vec);
-                for (ctx.cache.entries) |*entry| {
-                    if (!entry.initialized) continue;
-                    _ = mlx.mlx_vector_array_append_value(eval_vec, entry.keys.array);
-                    _ = mlx.mlx_vector_array_append_value(eval_vec, entry.values.array);
-                }
-                if (chunk_hidden_all.ctx != null) {
-                    _ = mlx.mlx_vector_array_append_value(eval_vec, chunk_hidden_all);
-                }
-                // Materialize this chunk's MTP history entries alongside
-                // the trunk KV so the chunk's activation graph (incl. the
-                // full-hidden capture) can be freed before the next chunk.
-                // MiMo's last chunk leaves its heads' catch-up to the first draft chain,
-                // which runs after the scheduler streams t1.
-                if (self.mtp_cache) |*mc| if (!mc.rebuiltFromTail() or end < self.loop_end) mc.appendEvalArrays(eval_vec);
-                // Same discipline for the DFlash context appended above.
-                if (self.dflash_ctx) |*dc| dc.appendEvalArrays(eval_vec);
-                // Every chunk materializes the state it wrote, checkpointing or not: a snapshot then holds a concrete
-                // tensor (a lazy one re-ran the last chunk's GDN scan, -4% on an 8K 27B prefill), and no state keeps
-                // the chunk's graph and inputs alive into the next.
-                if (ctx.ssm_entries) |entries| for (entries) |*ssm| {
-                    if (ssm.initialized) @import("ssm_cache.zig").appendEvalArrays(eval_vec, ssm);
-                };
-                // A chunk that left nothing to materialize asks for no eval.
-                if (mlx.mlx_vector_array_size(eval_vec) > 0) try mlx.check(mlx.mlx_eval(eval_vec));
-            }
-            if (prefill_plan.clearsPoolAfterChunk(mlx.engine.isStream(xfm.outStream()), end >= self.loop_end)) clearPool(xfm);
-            if (self.trace_enabled) {
-                const eval_dt = self.prefill_sw.read() - eval_start_ns;
-                self.eval_ns += eval_dt;
-                var mem_buf: [256]u8 = undefined;
-                const line = formatPrefillMemLine(&mem_buf, self.pos, end, eval_dt / std.time.ns_per_ms, prefillMem());
-                log.debug("{s}", .{line});
-                // The next line's peak is then its own chunk's: what a transient bill is fitted to.
-                if (self.chunk_peak) gpu_mem.resetPeak();
-            }
-
-            // This chunk's latch, read before anything persists it, snapshots it or yields
-            // the thread: Metal returns zeros before it aborts, so a later read let the
-            // write-through index garbage and a co-tenant decode eat the latch.
-            try mlx.checkError();
-
-            // Phase 1: snapshot SSM state at stride-aligned boundaries.
-            // We snapshot AFTER the eval above so the underlying buffers
-            // are realized; the snapshot is just a refcount-share of the
-            // already-resident state.
-            const abs_end_for_cp2 = end + self.ssm_cp_offset;
-            if (self.want_ssm_cp and self.cp_grid > 0 and abs_end_for_cp2 % self.cp_grid == 0 and prefix_arch.restorableCheckpoint(self.arch_request, abs_end_for_cp2)) {
-                const cp = try capturePrefillCheckpoint(allocator, xfm, ctx, self.arch_request, abs_end_for_cp2, options.write_through_hook != null);
-                self.ssm_checkpoints.append(allocator, cp) catch |e| {
-                    var doomed = cp;
-                    doomed.deinit(allocator);
-                    return e;
-                };
-                self.ssm_cp_peak = @max(self.ssm_cp_peak, @as(u32, @intCast(self.ssm_checkpoints.items.len)));
-                // The head's own QSA leftover at this position: its ring is 32 rows and
-                // the clamp back to this checkpoint comes a whole generated tail later.
-                if (self.mtp_active) {
-                    self.mtp_cache.?.activate();
-                }
-                if (self.mtp_active) arch_state.markHeadCheckpointLogged(xfm, abs_end_for_cp2 -| self.mtp_position_base);
-                // Thin the interior, never the oldest (#330): drop-oldest survivors covered only
-                // the last `max * stride` tokens and left no affordable trim point.
-                prefill_plan.thinHeldCheckpoints(allocator, &self.ssm_checkpoints, options.ssm_checkpoint_max, self.cp_thin);
-            }
-
-            if (self.vision_chunked) {
-                self.vision_rows_consumed += prefill_plan.countSpliceRows(
-                    self.ids_i32[self.pos..end],
-                    xfm.config.image_token_id,
-                    xfm.config.video_token_id,
-                );
-            }
-            self.pos = end;
-            self.n_chunks += 1;
-            // Publish progress once per chunk — same cadence discipline as
-            // the live-token gauge (once per decode tick), never per token.
-            if (options.prefill_computed) |c| c.* = @intCast(self.pos);
-            if (options.prefill_progress_abs) |p| p.store(@intCast(self.pos + self.ssm_cp_offset), .monotonic);
-            if (options.prefill_progress_ms) |p| p.store(self.prefill_sw.read() / std.time.ns_per_ms, .monotonic);
-            if (options.prefill_wake) |w| w.call(w.ctx);
-            // Persist this chunk now: the KV bytes for [0, pos) are final.
-            if (options.write_through_hook) |wt| {
-                wt.call(wt.ctx, self.pos + self.ssm_cp_offset, self.ssm_checkpoints.items, self.pos == self.loop_end);
-            }
-            // The next chunk's width is priced at this boundary, after the `mlx_clear_cache` (steady state).
-            self.reprice_due = options.width_priced and self.adapt_chunked and self.pos < self.loop_end;
-        }
-
-        fn closePrefix(self: *PrefillJob) !void {
-            const allocator = self.allocator;
-            const xfm = self.xfm;
-            const options = &self.options;
-            const ctx = &self.ctx;
-            try mlx.checkError();
-            // One line per request when the width moved.
-            if (self.adapt_state.transitions > 0) {
-                log.info("[prefill] adaptive: {d} chunks, width {d}..{d}, {d} change(s)\n", .{
-                    self.n_chunks,
-                    self.adapt_state.width_min,
-                    self.adapt_state.width_max,
-                    self.adapt_state.transitions,
-                });
-            }
-
-            // Phase 1: always-on snapshot at the post-prefill position
-            // (= prefix_len, i.e., prompt_ids.len - 1). The stride loop
-            // captures snapshots at [stride, 2*stride, ...]; this final
-            // capture covers the most common warm-path case where the next
-            // turn's prompt fully matches turn-1's prompt and matched lands
-            // at prompt_ids.len. Without this, a stride=256 setup with a
-            // 750-token prompt could only restore at position 512 (losing
-            // ~234 tokens of potential reuse to the next stride boundary).
-            // With it, the cache restores to position 749 (~99% of the
-            // prompt) and only the last token + new tail re-forwards.
-            // Skipped on `prompt_ids.len == 1` (no prefill chunks ran).
-            if (self.want_ssm_cp and self.loop_end > 0) {
-                // The snapshot sits at the chunk loop's end — snapshot_backoff
-                // tokens BEFORE the prompt end, where the next turn's prefix
-                // match can actually reach it (the template's generation
-                // suffix renders differently in history, so a match always
-                // falls a few tokens short of the full prompt).
-                const final_abs = self.loop_end + self.ssm_cp_offset;
-                // Skip if we already captured at this exact position (the
-                // chunked loop would have done so when loop_end happens
-                // to be a stride multiple).
-                const already_have = self.ssm_checkpoints.items.len > 0 and
-                    self.ssm_checkpoints.items[self.ssm_checkpoints.items.len - 1].pos == final_abs;
-                if (!already_have and prefix_arch.restorableCheckpoint(self.arch_request, final_abs)) {
-                    // SSM state is already materialized — the chunked loop
-                    // evaluated it at every chunk boundary. The final chunk
-                    // may have been a stride-aligned one (already evaluated)
-                    // or a partial tail (also evaluated). The snapshot is a
-                    // cheap refcount-share.
-                    const cp = try capturePrefillCheckpoint(allocator, xfm, ctx, self.arch_request, final_abs, options.write_through_hook != null);
-                    self.ssm_checkpoints.append(allocator, cp) catch |e| {
-                        var doomed = cp;
-                        doomed.deinit(allocator);
-                        return e;
-                    };
-                    // DeepSeek's shared point leaves before the final span appends to the rows it views.
-                    if (prefix_arch.restorePointModel(xfm)) if (options.write_through_hook) |wt| wt.call(wt.ctx, final_abs, self.ssm_checkpoints.items, true);
-                    self.ssm_cp_peak = @max(self.ssm_cp_peak, @as(u32, @intCast(self.ssm_checkpoints.items.len)));
-                    // The head's own QSA leftover at this position: its ring is 32 rows and
-                    // the clamp back to this checkpoint comes a whole generated tail later.
-                    if (self.mtp_active) {
-                        self.mtp_cache.?.activate();
-                    }
-                    if (self.mtp_active) arch_state.markHeadCheckpointLogged(xfm, final_abs -| self.mtp_position_base);
-                    prefill_plan.thinHeldCheckpoints(allocator, &self.ssm_checkpoints, options.ssm_checkpoint_max, self.cp_thin);
-                }
-            }
-        }
-
-        /// Forwards the final span and samples the first token. The Generator owns the prompt copy, the restore points
-        /// and the draft state from here.
-        pub fn finish(self: *PrefillJob) !Generator {
-            std.debug.assert(self.phase == .prefix_done);
-            errdefer self.phase = .failed;
-            const allocator = self.allocator;
-            const xfm = self.xfm;
-            const options = &self.options;
-            const ctx = &self.ctx;
-            // Chunked vision: the final-span forward continues the row scatter
-            // where the chunk loop left it (an image ending in the final span
-            // otherwise re-splices from row 0). One-shot engagement line — the
-            // silent-no-op class.
-            if (self.has_vision) {
-                ctx.vision_splice_offset = self.vision_rows_consumed;
-                if (self.vision_chunked and self.n_chunks > 1) log.debug("[vision] chunked prefill: {d} chunks, {d} placeholder rows consumed\n", .{ self.n_chunks, self.vision_rows_consumed });
-            }
-
-            // Process the final span — the last token, plus (under SSM
-            // checkpointing) the snapshot-backoff tail held back from the chunk
-            // loop. One forward, one weight sweep, logits sliced to the last
-            // position so every consumer sees the classic [1, 1, V] shape.
-            const tail_len: usize = self.prompt_ids.len - self.final_start;
-            const last_shape = [_]c_int{ 1, @as(c_int, @intCast(tail_len)) };
-            const last_input = try idsArray(xfm, @ptrCast(&self.ids_i32[self.final_start]), &last_shape);
-            defer _ = mlx.mlx_array_free(last_input);
-
-            // The MTP head needs the post-final-norm hidden as its first-step h_prev.
-            // `forwardWithCapture` captures the LAST position regardless of span
-            // length. When the span holds backed-off tokens the head's history must
-            // also cover them (a hole right before the generation point is
-            // acceptance-critical), so capture ALL positions and append.
-            const need_capture = self.mtp_active;
-            var captured_hidden: mlx.mlx_array = mlx.mlx_array_new();
-            var has_captured_hidden = false;
-            // A forward that fails may already have written the capture.
-            errdefer _ = mlx.mlx_array_free(captured_hidden);
-            const last_start_ns = if (self.trace_enabled) self.prefill_sw.read() else 0;
-            const tail_mtp_capture = self.mtp_active and tail_len > 1;
-            var tail_hidden_all = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(tail_hidden_all);
-            // DFlash context for the tail span (rides ctx into all three forward
-            // arms below; the forwardWithCapture* wrappers only override
-            // capture_hidden/_all).
-            if (self.dflash_active) {
-                for (self.dfl_out_buf) |*a| a.* = mlx.mlx_array_new();
-                ctx.capture_layers = &self.dfl_cl;
-            }
-            defer if (self.dflash_active) {
-                ctx.capture_layers = null;
-            };
-            errdefer if (self.dflash_active) {
-                for (self.dfl_out_buf) |a| _ = mlx.mlx_array_free(a);
-            };
-            const raw_logits = if (tail_mtp_capture) blk: {
-                has_captured_hidden = true;
-                break :blk try xfm.forwardWithCaptureAll(ctx, last_input, &captured_hidden, &tail_hidden_all);
-            } else if (need_capture) blk: {
-                has_captured_hidden = true;
-                break :blk try xfm.forwardWithCapture(ctx, last_input, &captured_hidden);
-            } else try xfm.forwardWith(ctx, last_input);
-            if (options.prefill_progress_abs) |p| p.store(@intCast(self.prompt_ids.len + self.ssm_cp_offset), .monotonic);
-            if (options.prefill_progress_ms) |p| p.store(self.prefill_sw.read() / std.time.ns_per_ms, .monotonic);
-            // The prefill's last logits are this function's until a path frees them or hands them to the Generator.
-            var held = raw_logits;
-            errdefer if (held.ctx != null) {
-                _ = mlx.mlx_array_free(held);
-            };
-            // History entries for the held-back span: (hidden[j], token[j+1]) for
-            // j in [final_start, prefix_len) — same pairing as the chunk loop.
-            // The last row's pair (hidden[last], t1) is appended by the first
-            // nextMtp round, exactly as before.
-            if (tail_mtp_capture) {
-                if (!self.mtp_history_started) {
-                    std.debug.assert(self.mtp_cache.?.step() == 0);
-                    self.mtp_position_base = self.ssm_cp_offset + self.final_start;
-                    self.mtp_history_started = true;
-                }
-                var tail_hist_hidden = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(tail_hist_hidden);
-                const all_shape = mlx.getShape(tail_hidden_all);
-                const start = [_]c_int{ 0, 0, 0 };
-                const stop = [_]c_int{ all_shape[0], @intCast(tail_len - 1), all_shape[2] };
-                const strides = [_]c_int{ 1, 1, 1 };
-                try mlx.check(mlx.mlx_slice(&tail_hist_hidden, tail_hidden_all, &start, 3, &stop, 3, &strides, 3, xfm.s));
-                const tail_mrope_ctx: ?mtp_mod.MropeContext = if (arch_state.mropeOf(&ctx.arch_ctx)) |positions| .{
-                    .pos = positions.pos,
-                    .total = positions.total,
-                    .delta = positions.delta,
-                    .base = self.mtp_position_base,
-                } else null;
-                try options.mtp.?.appendHistory(
-                    xfm,
-                    &self.mtp_cache.?,
-                    self.prompt_ids[self.final_start + 1 .. self.prompt_ids.len],
-                    tail_hist_hidden,
-                    @intCast(self.mtp_cache.?.step()),
-                    tail_mrope_ctx,
-                    allocator,
-                );
-            }
-            if (self.dflash_active) {
-                ctx.capture_layers = null;
-                try dflash_mod.appendContext(options.dflash.?, &self.dflash_ctx.?, self.dfl_out_buf, self.ssm_cp_offset + self.final_start);
-                for (self.dfl_out_buf) |*a| {
-                    _ = mlx.mlx_array_free(a.*);
-                    a.* = .{ .ctx = null };
-                }
-            }
-            // Slice to the last position when the span is longer than one token,
-            // so downstream sampling/grammar paths see the classic shape.
-            const logits = if (tail_len == 1) raw_logits else blk: {
-                defer _ = mlx.mlx_array_free(raw_logits);
-                held = .{ .ctx = null };
-                const lshape = mlx.getShape(raw_logits);
-                const glue = try arch_cooler.beginGlue(xfm);
-                errdefer glue.abort();
-                var sliced = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(sliced);
-                const start = [_]c_int{ 0, lshape[1] - 1, 0 };
-                const stop = [_]c_int{ lshape[0], lshape[1], lshape[2] };
-                const strides = [_]c_int{ 1, 1, 1 };
-                try mlx.check(mlx.mlx_slice(&sliced, raw_logits, &start, 3, &stop, 3, &strides, 3, xfm.outStream()));
-                try glue.keep(&sliced);
-                try glue.end();
-                break :blk sliced;
-            };
-            held = logits;
-            if (self.trace_enabled) {
-                const last_ns = self.prefill_sw.read() - last_start_ns;
-                const total_ns = self.prefill_sw.read();
-                const ms = std.time.ns_per_ms;
-                log.debug(
-                    "  [prefill-trace] tokens={d} chunks={d} chunk_size={d} chunk_widths={d}..{d} chunked={d}ms eval={d}ms last_token={d}ms total={d}ms{s}\n",
-                    .{
-                        self.prompt_ids.len,
-                        self.n_chunks,
-                        self.prefill_chunk,
-                        self.adapt_state.width_min,
-                        self.adapt_state.width_max,
-                        self.chunked_ns / ms,
-                        self.eval_ns / ms,
-                        last_ns / ms,
-                        total_ns / ms,
-                        if (need_capture) " [capture-hidden]" else "",
-                    },
-                );
-            }
-
-            // Constrained generation skips the lazy first-sample fast path: we cannot
-            // sample the first token until we have applied the grammar mask, and we
-            // cannot pipeline because grammar advancement depends on the realized id.
-            if (self.sampling.constraint != null) {
-                // Grammar-constrained requests never speculate; release the MTP
-                // history cache / DFlash context if dispatch enabled them anyway.
-                if (self.mtp_cache) |*mc| {
-                    mc.deinit();
-                    self.mtp_cache = null;
-                }
-                if (self.dflash_ctx) |*dc| {
-                    dc.deinit();
-                    self.dflash_ctx = null;
-                }
-                var gen = Generator{
-                    .opts = self.round_opts,
-                    .xfm = xfm,
-                    .model_has_mtp = options.model_has_mtp,
-                    .ctx = ctx.*,
-                    .tok = self.tok,
-                    .next_token_id = 0,
-                    .step = 0,
-                    .max_tokens = self.max_tokens,
-                    .sampling = self.sampling,
-                    .prompt_tokens = @intCast(self.prompt_ids.len),
-                    .completion_tokens = 0,
-                    .finish_reason = "length",
-                    .done = false,
-                    .eos_token_ids = self.eos_token_ids,
-                    .generated_ids = std.ArrayList(u32).empty,
-                    .timeout_ns = 0,
-                    .timer = io_util.Stopwatch.init(self.io),
-                    .last_hidden = if (has_captured_hidden) captured_hidden else mlx.mlx_array_new(),
-                    .has_last_hidden = has_captured_hidden,
-                    .prompt_ids_owned = self.prompt_owned.?,
-                    .prompt_ids_alloc = allocator,
-                    .prng = std.Random.DefaultPrng.init(self.sampling.seed orelse @intCast(std.Io.Timestamp.now(self.io, .real).toMilliseconds())),
-                    .drafter_on = options.drafter_enabled and drafter_rows.eligible(self.sampling),
-                    .drafter_diag = arch_drafter_rounds.drafterDiag(xfm),
-                    .drafter_policy = drafter_rows.Policy.init(depth_bounds.active, arch_drafter_rounds.stageBlock(xfm)),
-                };
-                gen.pending = .{ .logits = logits };
-                held = .{ .ctx = null };
-                self.handOver(&gen);
-                return gen;
-            }
-
-            // A forced tool call decides each successor after its predecessor is
-            // known, which no draft path does: drafts never start for it.
-            if (self.sampling.call_force != null) {
-                if (self.mtp_cache) |*mc| {
-                    mc.deinit();
-                    self.mtp_cache = null;
-                }
-                if (self.dflash_ctx) |*dc| {
-                    dc.deinit();
-                    self.dflash_ctx = null;
-                }
-            }
-
-            // DFlash / MTP path: sample synchronously and DO NOT
-            // pre-forward the sampled token. The first nextDflash /
-            // nextMtp call needs the cache at exactly prompt_len (last prompt
-            // token forwarded; first sampled token deferred). The lazy
-            // pre-forward path below would over-advance the cache and corrupt
-            // every verify forward.
-            if (self.sampling.call_force == null and (self.mtp_active or self.dflash_active)) {
-                const sample_lazy = try firstSample(xfm, logits, self.sampling);
-                defer _ = mlx.mlx_array_free(sample_lazy);
-                _ = mlx.mlx_array_free(logits);
-                held = .{ .ctx = null };
-                try mlx.check(mlx.mlx_array_eval(sample_lazy));
-                var first_val: i32 = 0;
-                try mlx.check(mlx.mlx_array_item_int32(&first_val, sample_lazy));
-
-                if (self.native_dflash) try drafter.reserveNativeDflash(&xfm.config, ctx.*, &self.dflash_ctx.?, self.max_tokens, xfm.s);
-                var native_window: ?SpecWindow = if (self.native_dflash and self.want_ssm_cp) .{ .snapshot = try self.dflash_ctx.?.cache.snapshot(), .base_pos = self.dflash_ctx.?.base_pos } else null;
-                errdefer if (native_window) |*w| w.snapshot.deinit();
-                const mtp_cost_profile: mtp_mod.MtpCostProfile = if (self.mtp_active)
-                    options.mtp.?.costProfile(xfm, ctx.cache.config)
-                else
-                    .generic;
-                const dflash_bs: u32 = if (self.dflash_active)
-                    (if (options.dflash_block_size > 0) options.dflash_block_size else options.dflash.?.config.block_size)
-                else if (options.dflash_block_size > 0)
-                    options.dflash_block_size
-                else
-                    0;
-                const mtp_cap = resolveMtpDepthCapForProfile(options.mtp_depth, mtp_cost_profile);
-                var gen = Generator{
-                    .opts = self.round_opts,
-                    .xfm = xfm,
-                    .model_has_mtp = options.model_has_mtp,
-                    .ctx = ctx.*,
-                    .tok = self.tok,
-                    .next_token_id = @intCast(first_val),
-                    .step = 0,
-                    .max_tokens = self.max_tokens,
-                    .sampling = blk: {
-                        var sp = self.sampling;
-                        sp.draw = 1; // t1 above was draw 0
-                        break :blk sp;
-                    },
-                    .prompt_tokens = @intCast(self.prompt_ids.len),
-                    .completion_tokens = 0,
-                    .finish_reason = "length",
-                    .done = false,
-                    .eos_token_ids = self.eos_token_ids,
-                    .generated_ids = std.ArrayList(u32).empty,
-                    .timeout_ns = 0,
-                    .timer = io_util.Stopwatch.init(self.io),
-                    .last_hidden = if (need_capture) captured_hidden else mlx.mlx_array_new(),
-                    .has_last_hidden = need_capture,
-                    .prng = std.Random.DefaultPrng.init(self.sampling.seed orelse @intCast(std.Io.Timestamp.now(self.io, .real).toMilliseconds())),
-                    .prompt_ids_owned = self.prompt_owned.?,
-                    .prompt_ids_alloc = allocator,
-                    .drafter_block_size = options.drafter_block_size,
-                    .dflash = if (self.dflash_active) options.dflash else null,
-                    .dflash_ctx = self.dflash_ctx,
-                    .native_dflash = self.native_dflash,
-                    .native_prefill_window = native_window,
-                    .dflash_block_size = dflash_bs,
-                    .mtp = if (self.mtp_active) options.mtp else null,
-                    .mtp_cache = self.mtp_cache,
-                    .mtp_position_base = self.mtp_position_base,
-                    .mtp_depth = mtp_cap,
-                    .mtp_depth_free = if (xfm.spec.mtp_depth_free != 0) xfm.spec.mtp_depth_free else mtpDepthCapFree(options.mtp_depth),
-                    .mtp_ev_costs = mtpEvCostsForProfile(mtp_cost_profile),
-                    // Start at the floor (depth 1 by default) and climb with evidence:
-                    // the cheap depth is the safe default (1.11x on cold/creative
-                    // content), and hot workloads promote within ~8 rounds.
-                    .mtp_depth_current = depth_bounds.floorFor(depth_bounds.active, mtp_cap),
-                };
-                self.mtp_cache = null; // ownership transferred to the Generator
-                self.dflash_ctx = null; // ownership transferred to the Generator
-                native_window = null;
-                // `pending` left empty — the lazy pipeline is
-                // skipped under drafter / MTP. The speculative `next*` paths
-                // drive every subsequent step with predictable cache offset.
-                self.handOver(&gen);
-                return gen;
-            }
-
-            // Phase 2: scheduler-managed slots ask init to sample t1 synchronously
-            // and skip the lazy pre-forward. Cache lands at prompt_len with t1 NOT
-            // in cache — matches `forwardBatchedDecode`'s expectation and
-            // the drafter init path's invariant. Generator.next's transition
-            // shim handles the bootstrap on the first decode tick.
-            if (options.skip_lazy_preforward or options.drafter_enabled) {
-                const sample_lazy = try firstSample(xfm, logits, self.sampling);
-                defer _ = mlx.mlx_array_free(sample_lazy);
-                try mlx.check(mlx.mlx_array_eval(sample_lazy));
-                var first_val: i32 = 0;
-                try mlx.check(mlx.mlx_array_item_int32(&first_val, sample_lazy));
-                var pending_lp: ?TokenLogprob = if (options.top_logprobs) |lp_k|
-                    try computeTokenLogprob(allocator, logits, xfm.outStream(), @intCast(first_val), lp_k, self.tok.definedVocabSize())
-                else
-                    null;
-                errdefer if (pending_lp) |lp| lp.deinit(allocator);
-                _ = mlx.mlx_array_free(logits);
-                held = .{ .ctx = null };
-
-                var gen = Generator{
-                    .opts = self.round_opts,
-                    .xfm = xfm,
-                    .model_has_mtp = options.model_has_mtp,
-                    .ctx = ctx.*,
-                    .tok = self.tok,
-                    .next_token_id = @intCast(first_val),
-                    .step = 0,
-                    .max_tokens = self.max_tokens,
-                    .sampling = blk: {
-                        var sp = self.sampling;
-                        sp.draw = 1; // t1 above was draw 0
-                        break :blk sp;
-                    },
-                    .prompt_tokens = @intCast(self.prompt_ids.len),
-                    .completion_tokens = 0,
-                    .finish_reason = "length",
-                    .done = false,
-                    .eos_token_ids = self.eos_token_ids,
-                    .generated_ids = std.ArrayList(u32).empty,
-                    .timeout_ns = 0,
-                    .timer = io_util.Stopwatch.init(self.io),
-                    .last_hidden = if (has_captured_hidden) captured_hidden else mlx.mlx_array_new(),
-                    .has_last_hidden = has_captured_hidden,
-                    .prng = std.Random.DefaultPrng.init(self.sampling.seed orelse @intCast(std.Io.Timestamp.now(self.io, .real).toMilliseconds())),
-                    .prompt_ids_owned = self.prompt_owned.?,
-                    .prompt_ids_alloc = allocator,
-                    .drafter_on = options.drafter_enabled and drafter_rows.eligible(self.sampling),
-                    .drafter_diag = arch_drafter_rounds.drafterDiag(xfm),
-                    .drafter_policy = drafter_rows.Policy.init(depth_bounds.active, arch_drafter_rounds.stageBlock(xfm)),
-                    .top_logprobs = options.top_logprobs,
-                    .pending_logprob = pending_lp,
-                };
-                pending_lp = null;
-                self.handOver(&gen);
-                return gen;
-            }
-
-            // Regular path: sample first token lazily, then build the next forward pass
-            const lazy_token = try firstSample(xfm, logits, self.sampling);
-            defer _ = mlx.mlx_array_free(lazy_token);
-
-            const next_logits = try lazyForward(xfm, ctx, lazy_token, ctx.argmax_only);
-            errdefer _ = mlx.mlx_array_free(next_logits);
-
-            // Async-eval the decode pipeline (single-token graphs, much smaller)
-            {
-                const host = mlx.engine.enter(xfm.outStream());
-                defer host.end();
-                const eval_vec = mlx.mlx_vector_array_new();
-                defer _ = mlx.mlx_vector_array_free(eval_vec);
-                _ = mlx.mlx_vector_array_append_value(eval_vec, lazy_token);
-                _ = mlx.mlx_vector_array_append_value(eval_vec, next_logits);
-                _ = mlx.mlx_async_eval(eval_vec);
-            }
-
-            // Sync to get the first token value
-            try mlx.check(mlx.mlx_array_eval(lazy_token));
-            var val: i32 = 0;
-            try mlx.check(mlx.mlx_array_item_int32(&val, lazy_token));
-            _ = mlx.mlx_array_free(logits);
-            held = .{ .ctx = null };
-
-            var gen = Generator{
-                .opts = self.round_opts,
-                .xfm = xfm,
-                .model_has_mtp = options.model_has_mtp,
-                .ctx = ctx.*,
-                .tok = self.tok,
-                .next_token_id = @intCast(val),
-                .step = 0,
-                .max_tokens = self.max_tokens,
-                .sampling = blk: {
-                    var sp = self.sampling;
-                    sp.draw = 1; // t1 above was draw 0
-                    break :blk sp;
-                },
-                .prompt_tokens = @intCast(self.prompt_ids.len),
-                .completion_tokens = 0,
-                .finish_reason = "length",
-                .done = false,
-                .eos_token_ids = self.eos_token_ids,
-                .generated_ids = std.ArrayList(u32).empty,
-                .timeout_ns = 0,
-                .timer = io_util.Stopwatch.init(self.io),
-                .last_hidden = if (has_captured_hidden) captured_hidden else mlx.mlx_array_new(),
-                .has_last_hidden = has_captured_hidden,
-                .prng = std.Random.DefaultPrng.init(self.sampling.seed orelse @intCast(std.Io.Timestamp.now(self.io, .real).toMilliseconds())),
-                .prompt_ids_owned = self.prompt_owned.?,
-                .prompt_ids_alloc = allocator,
-            };
-
-            gen.pending = .{ .logits = next_logits };
-
-            self.handOver(&gen);
-            return gen;
-        }
-
-        /// Gives `g`, which `finish` built around the prompt copy, the restore points too. Every path of `finish`
-        /// calls this once before it returns, so `deinit` frees neither.
-        fn handOver(self: *PrefillJob, g: *Generator) void {
-            g.ssm_checkpoints = self.ssm_checkpoints;
-            g.ssm_cp_peak = self.ssm_cp_peak;
-            g.ssm_checkpoint_alloc = self.allocator;
-            self.ssm_checkpoints = .empty;
-            self.prompt_owned = null;
-            self.phase = .finished;
-        }
-
-        pub fn deinit(self: *PrefillJob) void {
-            const allocator = self.allocator;
-            if (self.dfl_out_buf.len > 0) {
-                allocator.free(self.dfl_out_buf);
-                self.dfl_out_buf = &.{};
-                self.dfl_cl = .{ .ids = &.{}, .out = &.{} };
-            }
-            if (self.dflash_ctx) |*dc| {
-                dc.deinit();
-                self.dflash_ctx = null;
-            }
-            if (self.mtp_cache) |*mc| {
-                mc.deinit();
-                self.mtp_cache = null;
-            }
-            for (self.ssm_checkpoints.items) |*cp| cp.deinit(allocator);
-            self.ssm_checkpoints.deinit(allocator);
-            self.ssm_checkpoints = .empty;
-            if (self.prompt_owned) |owned| {
-                allocator.free(owned);
-                self.prompt_owned = null;
-            }
-            if (self.ids_i32.len > 0) {
-                allocator.free(self.ids_i32);
-                self.ids_i32 = &.{};
-            }
-            self.phase = .finished;
-        }
-    };
-
-    pub fn initWithOptions(
-        io: std.Io,
-        allocator: std.mem.Allocator,
-        xfm: *Trunk,
-        tok: *const Tokenizer,
-        prompt_ids: []const u32,
-        max_tokens: u32,
-        sampling_in: sampler.SamplingParams,
-        eos_token_ids: []const u32,
-        options_in: InitOptions,
-    ) !Generator {
-        return initPricingWidth(io, allocator, xfm, tok, prompt_ids, max_tokens, sampling_in, eos_token_ids, options_in, null);
-    }
-
-    /// A whole prefill whose every chunk's width `pricing` prices, as the scheduler's loop does between two steps.
-    pub fn initPricingWidth(
-        io: std.Io,
-        allocator: std.mem.Allocator,
-        xfm: *Trunk,
-        tok: *const Tokenizer,
-        prompt_ids: []const u32,
-        max_tokens: u32,
-        sampling_in: sampler.SamplingParams,
-        eos_token_ids: []const u32,
-        options_in: InitOptions,
-        pricing: ?WidthPricing,
-    ) !Generator {
-        var options = options_in;
-        options.width_priced = pricing != null;
-        var job = try PrefillJob.init(io, allocator, xfm, tok, prompt_ids, max_tokens, sampling_in, eos_token_ids, options);
-        defer job.deinit();
-        while (true) {
-            if (pricing) |p| {
-                try job.repriceWidth(p);
-                job.confirmWiden(p);
-            }
-            if (try job.step(0) == .done) break;
-        }
-        return job.finish();
     }
 
     /// Return the prefill's parked transients once, at the handover to decode.
@@ -2818,7 +1296,7 @@ pub const Generator = struct {
             // A pinned-depth run never consulted the EV plan, so its surface
             // is not one the controller chose — publishing it would hand a
             // later ordinary request a diagnostic's numbers.
-            if (mtpAdaptiveEnabled() and mtpPinnedDepth() == null and
+            if (spec_types.mtpAdaptiveEnabled() and spec_types.mtpPinnedDepth() == null and
                 !self.spec_disabled_runtime and self.mtp_attempted >= 8 and
                 (!group_planner.enabled() or !self.mtp_planner_owned))
             {
@@ -2970,7 +1448,7 @@ pub const Generator = struct {
     }
 
     /// What a forced tool call makes of the next position.
-    fn forcedNext(self: *Generator) CallForce.Decision {
+    fn forcedNext(self: *Generator) decode_constraints.CallForce.Decision {
         const cf = self.sampling.call_force orelse return .sample;
         return cf.decide(self.generated_ids.items);
     }
@@ -3228,7 +1706,7 @@ pub const Generator = struct {
     /// which the next prompt repeats only when it is `head_token`. Without that row the head restores blind.
     fn completeMtpHistory(self: *Generator, allocator: std.mem.Allocator, pos: usize, head_token: ?u32) void {
         const mc = if (self.mtp_cache) |*m| m else return;
-        if (self.mtpModuleHeadReleased() or !self.has_last_hidden or self.mtp_pre_draft != null) return;
+        if (self.mtp_head_released or !self.has_last_hidden or self.mtp_pre_draft != null) return;
         mc.activate();
         self.mtpApplyStash() catch |err| {
             log.info("[prefix] MTP history not extended to the decode end: {s}\n", .{mlx.settledErrorName(err)});
@@ -3304,64 +1782,67 @@ pub const Generator = struct {
         }
     }
 
-    pub const mtpAcceptRowGreedy = mtp_round.mtpAcceptRowGreedy;
-    pub const mtpApplyStash = mtp_round.mtpApplyStash;
-    pub const mtpBatchHeadPosition = mtp_round.mtpBatchHeadPosition;
-    pub const mtpBatchedAcceptGraph = mtp_round.mtpBatchedAcceptGraph;
-    pub const mtpChainBuild = mtp_round.mtpChainBuild;
-    pub const mtpChainBuildBatched = mtp_round.mtpChainBuildBatched;
-    pub const mtpChainBuildBatchedActive = mtp_round.mtpChainBuildBatchedActive;
-    pub const mtpChainDispatch = mtp_round.mtpChainDispatch;
-    pub const mtpChainDispatchBatched = mtp_round.mtpChainDispatchBatched;
-    pub const mtpChainInit = mtp_round.mtpChainInit;
-    pub const mtpCommittedHistoryLen = mtp_round.mtpCommittedHistoryLen;
-    pub const mtpCommittedLen = mtp_round.mtpCommittedLen;
-    pub const mtpDetachHead = mtp_round.mtpDetachHead;
-    pub const mtpDraftActiveRows = mtp_round.mtpDraftActiveRows;
-    pub const mtpDraftDraw = mtp_round.mtpDraftDraw;
-    pub const mtpDraftGreedyFor = mtp_round.mtpDraftGreedyFor;
-    pub const mtpDraftSampling = mtp_round.mtpDraftSampling;
-    pub const mtpDraftSamplingFor = mtp_round.mtpDraftSamplingFor;
-    pub const mtpDraftStepPath = mtp_round.mtpDraftStepPath;
-    pub const mtpDraftTempFor = mtp_round.mtpDraftTempFor;
-    pub const mtpDrawsAtPositions = mtp_round.mtpDrawsAtPositions;
-    pub const mtpFullAccept = mtp_round.mtpFullAccept;
-    pub const mtpGreedyVerdict = mtp_round.mtpGreedyVerdict;
-    pub const mtpGroupAccept = mtp_round.mtpGroupAccept;
-    pub const mtpGroupAcceptBatchable = mtp_round.mtpGroupAcceptBatchable;
-    pub const mtpGroupSampledAccept = mtp_round.mtpGroupSampledAccept;
-    pub const mtpGroupSampledDrafts = mtp_round.mtpGroupSampledDrafts;
-    pub const mtpGroupVerify = mtp_round.mtpGroupVerify;
-    pub const mtpKvLen = mtp_round.mtpKvLen;
-    pub const mtpLookupAllowed = mtp_round.mtpLookupAllowed;
-    pub const mtpLookupChain = mtp_round.mtpLookupChain;
-    pub const mtpLookupCostsFor = mtp_round.mtpLookupCostsFor;
-    pub const mtpLookupDraftCap = mtp_round.mtpLookupDraftCap;
-    pub const mtpLookupIndex = mtp_round.mtpLookupIndex;
-    pub const mtpLookupObserve = mtp_round.mtpLookupObserve;
-    pub const mtpLookupPriceWidth = mtp_round.mtpLookupPriceWidth;
-    pub const mtpMaybePreDraft = mtp_round.mtpMaybePreDraft;
-    pub const mtpMropeContext = mtp_round.mtpMropeContext;
-    pub const mtpPreDraftOpenAllows = mtp_round.mtpPreDraftOpenAllows;
-    pub const mtpResumeAfterForced = mtp_round.mtpResumeAfterForced;
-    pub const mtpRetained = mtp_round.mtpRetained;
-    pub const mtpRoundAcceptObserve = mtp_round.mtpRoundAcceptObserve;
-    pub const mtpRoundAfterChain = mtp_round.mtpRoundAfterChain;
-    pub const mtpRoundBegin = mtp_round.mtpRoundBegin;
-    pub const mtpRoundContinue = mtp_round.mtpRoundContinue;
-    pub const mtpRoundFinish = mtp_round.mtpRoundFinish;
-    pub const mtpRoundOff0 = mtp_round.mtpRoundOff0;
-    pub const mtpRoundUntimed = mtp_round.mtpRoundUntimed;
-    pub const mtpRoundVerify = mtp_round.mtpRoundVerify;
-    pub const mtpRowRerankMode = mtp_round.mtpRowRerankMode;
-    pub const mtpSamplingDraw = mtp_round.mtpSamplingDraw;
-    pub const mtpSerialCaptureReady = mtp_round.mtpSerialCaptureReady;
-    pub const mtpSerialCaptureTick = mtp_round.mtpSerialCaptureTick;
-    pub const mtpSerialExitAfterForced = mtp_round.mtpSerialExitAfterForced;
-    pub const mtpSerialGiveUp = mtp_round.mtpSerialGiveUp;
-    pub const mtpSerialMayResume = mtp_round.mtpSerialMayResume;
-    pub const mtpSerialOneToken = mtp_round.mtpSerialOneToken;
-    pub const mtpSerialTick = mtp_round.mtpSerialTick;
+    /// Committed history rows currently in the head KV cache (excluding any
+    /// pending stash tail or cross-round pre-draft tail).
+    pub fn mtpCommittedLen(cache_step: usize, pre_draft_off0: ?usize, stash_off0: ?usize) usize {
+        var committed = cache_step;
+        if (pre_draft_off0) |o| committed = @min(committed, o);
+        if (stash_off0) |o| committed = @min(committed, o);
+        return committed;
+    }
+
+    /// `mtpCommittedLen` over this Generator's live state; 0 when MTP is
+    /// not active.
+    pub fn mtpCommittedHistoryLen(self: *const Generator) usize {
+        if (self.mtp_cache == null) return 0;
+        return mtpCommittedLen(
+            self.mtp_cache.?.step(),
+            if (self.mtp_pre_draft) |*pd| pd.off0 else null,
+            if (self.mtp_hist_stash) |*st| st.off0 else null,
+        );
+    }
+
+    pub fn mtpMropeContext(self: *const Generator) ?mtp_mod.MropeContext {
+        const positions = arch_state.mropeOf(&self.ctx.arch_ctx) orelse return null;
+        return .{
+            .pos = positions.pos,
+            .total = positions.total,
+            .delta = positions.delta,
+            .base = self.mtp_position_base,
+        };
+    }
+
+    /// Append the deferred history stash to the head cache now, as a
+    /// history-only head forward (lazy; the next head forward realizes it).
+    pub fn mtpApplyStash(self: *Generator) !void {
+        const late_was = mlx.engine.lateWhere("an MTP history re-append");
+        defer _ = mlx.engine.lateWhere(late_was);
+        var st = self.mtp_hist_stash orelse return;
+        self.mtp_hist_stash = null;
+        defer st.deinit();
+        const mc = &self.mtp_cache.?;
+        try mc.truncate(st.off0, self.xfm.s);
+        // A committed-history append: the mixer and the vocab projection are dead work.
+        const out = try self.mtp.?.forward(
+            self.xfm,
+            mc,
+            st.ids,
+            st.hidden,
+            @intCast(st.off0),
+            .none,
+            self.mtpMropeContext(),
+            st.host_ids[0..st.n],
+        );
+        if (out.logits.ctx != null) _ = mlx.mlx_array_free(out.logits);
+        if (out.hidden_next.ctx != null) _ = mlx.mlx_array_free(out.hidden_next);
+        if (out.rerank_x.ctx != null) _ = mlx.mlx_array_free(out.rerank_x);
+    }
+
+    /// KV length the next verify forward reads.
+    pub fn mtpKvLen(self: *const Generator) u32 {
+        return @intCast(self.prompt_ids_owned.len + self.generated_ids.items.len);
+    }
+
     /// The scheduler's tick names its epoch: after a move, the last round's width and the serial block's warm-up
     /// are another interval's, as the clocks' open laps are.
     pub fn enterEpoch(self: *Generator, epoch: u64) void {
@@ -3372,122 +1853,11 @@ pub const Generator = struct {
         self.mtp_serial_warm = 0;
     }
 
-    pub const mtpSerialWallMs = mtp_round.mtpSerialWallMs;
-    pub const mtpStopPrefix = mtp_round.mtpStopPrefix;
-    pub const nextMtp = mtp_round.nextMtp;
-    pub const specAcceptProb = mtp_round.specAcceptProb;
-
     // Prompt lookup inside the MTP round, ported from mlx-serve #523/#533 (Samuel Reed).
     comptime {
         // A lookup round commits up to MAX_DRAFT_STRONG drafts into `MtpHistStash`.
         std.debug.assert(mtp_lookup.MAX_DRAFT_STRONG <= mtp_mod.MAX_DEPTH);
     }
-
-    // Serial blocks inside nextMtp. Leaving MTP is cheap; coming back needs `t1 NOT in cache`
-    // and an `h_prev` for that position: `drainPipelineForSpec` lands the first, the capture
-    // tick the second. The head's committed history does not grow across a serial block
-    // (a content gap that costs acceptance for a while); M-RoPE turns never come back.
-
-    pub const mtpAdaptiveArchEligible = mtp_policy.mtpAdaptiveArchEligible;
-    pub const mtpAdaptiveBucket = mtp_policy.mtpAdaptiveBucket;
-    pub const mtpAdaptiveBucketOf = mtp_policy.mtpAdaptiveBucketOf;
-    pub const mtpAdaptiveEnabled = mtp_policy.mtpAdaptiveEnabled;
-    pub const mtpAdaptiveHeadEligible = mtp_policy.mtpAdaptiveHeadEligible;
-    pub const mtpAdaptiveHeadMayResume = mtp_policy.mtpAdaptiveHeadMayResume;
-    pub const mtpAdaptiveKvEligible = mtp_policy.mtpAdaptiveKvEligible;
-    pub const mtpAdaptiveMinKvFor = mtp_policy.mtpAdaptiveMinKvFor;
-    pub const mtpAdaptiveModelEligible = mtp_policy.mtpAdaptiveModelEligible;
-    pub const mtpAdaptiveModelOk = mtp_policy.mtpAdaptiveModelOk;
-    pub const mtpAdaptiveRegimeMoved = mtp_policy.mtpAdaptiveRegimeMoved;
-    pub const mtpAdaptiveSerialEnabled = mtp_policy.mtpAdaptiveSerialEnabled;
-    pub const mtpAdaptiveSerialEnabledFromEnv = mtp_policy.mtpAdaptiveSerialEnabledFromEnv;
-    pub const mtpAdaptiveSerialStep = mtp_policy.mtpAdaptiveSerialStep;
-    pub const mtpAdaptiveSerialTickFor = mtp_policy.mtpAdaptiveSerialTickFor;
-    pub const mtpAdaptiveSyncWindow = mtp_policy.mtpAdaptiveSyncWindow;
-    pub const mtpAdaptiveVoteFor = mtp_policy.mtpAdaptiveVoteFor;
-    pub const mtpChainLogConf = mtp_policy.mtpChainLogConf;
-    pub const mtpCostTableEnabled = mtp_policy.mtpCostTableEnabled;
-    pub const mtpCostTableEnabledFromEnv = mtp_policy.mtpCostTableEnabledFromEnv;
-    pub const mtpDepthCapForProfile = mtp_policy.mtpDepthCapForProfile;
-    pub const mtpDepthCapForProfileChip = mtp_policy.mtpDepthCapForProfileChip;
-    pub const mtpDepthCapFree = mtp_policy.mtpDepthCapFree;
-    pub const mtpDepthCapResolved = mtp_policy.mtpDepthCapResolved;
-    pub const mtpDepthDecision = mtp_policy.mtpDepthDecision;
-    pub const mtpEmaMs = mtp_policy.mtpEmaMs;
-    pub const mtpEvCostsForProfile = mtp_policy.mtpEvCostsForProfile;
-    pub const mtpEvExpectedTokens = mtp_policy.mtpEvExpectedTokens;
-    pub const mtpEvMarginalCost = mtp_policy.mtpEvMarginalCost;
-    pub const mtpEvMarginalCostAt = mtp_policy.mtpEvMarginalCostAt;
-    pub const mtpEvObserve = mtp_policy.mtpEvObserve;
-    pub const mtpEvPlanFor = mtp_policy.mtpEvPlanFor;
-    pub const mtpEvPlanForAt = mtp_policy.mtpEvPlanForAt;
-    pub const mtpEvPlanSrc = mtp_policy.mtpEvPlanSrc;
-    pub const mtpEvRoundCost = mtp_policy.mtpEvRoundCost;
-    pub const mtpEvRoundCostAt = mtp_policy.mtpEvRoundCostAt;
-    pub const mtpExtDryAllows = mtp_policy.mtpExtDryAllows;
-    pub const mtpExtDryThresholdFor = mtp_policy.mtpExtDryThresholdFor;
-    pub const mtpFloorDisableObserve = mtp_policy.mtpFloorDisableObserve;
-    pub const mtpForcedWidth = mtp_policy.mtpForcedWidth;
-    pub const mtpHeadDriftNow = mtp_policy.mtpHeadDriftNow;
-    pub const mtpHeadPositionDrift = mtp_policy.mtpHeadPositionDrift;
-    pub const mtpMaybeReleaseModuleHead = mtp_policy.mtpMaybeReleaseModuleHead;
-    pub const mtpModuleHeadReleased = mtp_policy.mtpModuleHeadReleased;
-    pub const mtpNextDepth = mtp_policy.mtpNextDepth;
-    pub const mtpPinnedDepth = mtp_policy.mtpPinnedDepth;
-    pub const mtpPlanInBounds = mtp_policy.mtpPlanInBounds;
-    pub const mtpPlannerMode = mtp_policy.mtpPlannerMode;
-    pub const mtpPlannerObserve = mtp_policy.mtpPlannerObserve;
-    pub const mtpPlannerProbeRecorded = mtp_policy.mtpPlannerProbeRecorded;
-    pub const mtpRegimeExplorePeriod = mtp_policy.mtpRegimeExplorePeriod;
-    pub const mtpRegimeForce = mtp_policy.mtpRegimeForce;
-    pub const mtpRegimeForceAt = mtp_policy.mtpRegimeForceAt;
-    pub const mtpRegimeMeasured = mtp_policy.mtpRegimeMeasured;
-    pub const mtpRegimeObserve = mtp_policy.mtpRegimeObserve;
-    pub const mtpRegimeTwoChunkWorse = mtp_policy.mtpRegimeTwoChunkWorse;
-    pub const mtpRegimeVerdict = mtp_policy.mtpRegimeVerdict;
-    pub const mtpRegimeWallMs = mtp_policy.mtpRegimeWallMs;
-    pub const mtpReleasePending = mtp_policy.mtpReleasePending;
-    pub const mtpRoundEndObserve = mtp_policy.mtpRoundEndObserve;
-    pub const mtpRoundPlan = mtp_policy.mtpRoundPlan;
-    pub const mtpRoundPlanInner = mtp_policy.mtpRoundPlanInner;
-    pub const mtpRoundPlanTraced = mtp_policy.mtpRoundPlanTraced;
-    pub const mtpSerialProbeArm = mtp_policy.mtpSerialProbeArm;
-    pub const mtpSerialProbeUseful = mtp_policy.mtpSerialProbeUseful;
-    pub const mtpTraceEnabled = mtp_policy.mtpTraceEnabled;
-    pub const mtpTraceOn = mtp_policy.mtpTraceOn;
-    pub const mtpTraceRoundEnd = mtp_policy.mtpTraceRoundEnd;
-    pub const mtpTraceSub = mtp_policy.mtpTraceSub;
-    pub const mtpVerifyDraftsMax = mtp_policy.mtpVerifyDraftsMax;
-    pub const mtpWarmVerifyCap = mtp_policy.mtpWarmVerifyCap;
-    pub const mtpWidthTrialForce = mtp_policy.mtpWidthTrialForce;
-    pub const mtpWidthTrialPeriod = mtp_policy.mtpWidthTrialPeriod;
-    pub const mtpWidthTrialPlan = mtp_policy.mtpWidthTrialPlan;
-    pub const mtpWidthTrialTarget = mtp_policy.mtpWidthTrialTarget;
-    pub const observeSerialTick = mtp_policy.observeSerialTick;
-    pub const persistRoundCost = mtp_policy.persistRoundCost;
-    pub const regimeFold = mtp_policy.regimeFold;
-    pub const resolveMtpDepthCapForProfile = mtp_policy.resolveMtpDepthCapForProfile;
-    pub const serialCellWanted = mtp_policy.serialCellWanted;
-    pub const specObserveRound = mtp_policy.specObserveRound;
-    pub const stickyOnSerialSwitch = mtp_policy.stickyOnSerialSwitch;
-    pub const stickyReleaseNow = mtp_policy.stickyReleaseNow;
-    pub const updateMtpDepth = mtp_policy.updateMtpDepth;
-    pub const updateMtpEvRound = mtp_policy.updateMtpEvRound;
-
-    // ── MTP EV (expected-value) adaptive controller ──
-    // Fixed-depth drafting is the warm-decode ceiling: at ~77% per-draft the
-    // marginal chain decays with index, so one global depth wastes verify
-    // width on hard stretches and leaves easy stretches (code boilerplate
-    // where 8/8 accept) under-drafted. The EV controller tracks CONDITIONAL
-    // per-index acceptance EMAs a[i] = P(draft i accepted | i-1 accepted) and
-    // plans each round as two chunks: a base chunk `m_lo` (the static EV
-    // optimum), then — when the head's own confidence on chunk A clears a
-    // cost-derived threshold tau — an extension to `m_hi`. Only rounds that
-    // CONSIDER extension pay the one bounded chunk-A sync; when the plan
-    // collapses to m_lo == m_hi the round is byte-identical in shape to the
-    // fixed-depth path (no confidence graph, no sync).
-    // Disable via SUSHI_MTP_ADAPTIVE=0 (reverts to the windowed
-    // fixed-depth controller above).
 
     /// Per-phase wall-time accumulator behind SUSHI_DFLASH_TRACE=1.
     /// `nextDflash` stamps phases with a Stopwatch and emits one summary line
@@ -4172,15 +2542,21 @@ fn sampleRun(xfm: *Trunk, step: sampler.Step) !mlx.mlx_array {
     return run.token(lazy);
 }
 
-/// Prefill's first token: a forced call's when it owns token 0, else a draw (`sampler.firstTokenSample`).
-fn firstSample(xfm: *Trunk, logits: mlx.mlx_array, sampling: sampler.SamplingParams) !mlx.mlx_array {
+/// Prefill's first token: a forced call's when it owns token 0, else a draw (`firstTokenSample`).
+pub fn firstSample(xfm: *Trunk, logits: mlx.mlx_array, sampling: sampler.SamplingParams) !mlx.mlx_array {
     if (sampler.firstForced(sampling)) |id| return try forcedToken(xfm, id);
     return sampleRun(xfm, sampler.firstStep(xfm, logits, sampling));
 }
 
+/// First-token sampling outside Cooler sample plans (used by standalone tests).
+pub fn firstTokenSample(xfm: *Trunk, logits: mlx.mlx_array, sampling: sampler.SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
+    if (sampler.firstForced(sampling)) |id| return try forcedToken(xfm, id);
+    return sampler.sampleStep(std.heap.page_allocator, sampler.firstStep(xfm, logits, sampling), s);
+}
+
 /// Build forward pass from a lazy sampled token array.
 /// Reshapes [1] -> [1, 1] and calls transformer forward. All lazy (no eval).
-fn lazyForward(xfm: *Trunk, ctx: *ForwardCtx, lazy_token: mlx.mlx_array, lazy_logits: bool) !mlx.mlx_array {
+pub fn lazyForward(xfm: *Trunk, ctx: *ForwardCtx, lazy_token: mlx.mlx_array, lazy_logits: bool) !mlx.mlx_array {
     const tok_shape = [_]c_int{ 1, 1 };
     var reshaped = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(reshaped);
@@ -4206,14 +2582,14 @@ fn lazyForward(xfm: *Trunk, ctx: *ForwardCtx, lazy_token: mlx.mlx_array, lazy_lo
     return logits;
 }
 
-fn sameMaskHandle(a: ?mlx.mlx_array, b: ?mlx.mlx_array) bool {
+pub fn sameMaskHandle(a: ?mlx.mlx_array, b: ?mlx.mlx_array) bool {
     if (a == null and b == null) return true;
     if (a == null or b == null) return false;
     return a.?.ctx == b.?.ctx;
 }
 
 /// The root of an engine request's draw keys: its seed, else one number from the OS, taken once.
-fn drawRoot(io: std.Io, seed: ?u64) !u64 {
+pub fn drawRoot(io: std.Io, seed: ?u64) !u64 {
     if (seed) |v| return v;
     var bytes: [8]u8 = undefined;
     try io.randomSecure(&bytes);
@@ -4255,7 +2631,7 @@ pub fn logMlxCalls() void {
 }
 
 /// Between prefill chunks and before decode: the free buffers no pass still binds go back, on either side.
-fn clearPool(xfm: *const Trunk) void {
+pub fn clearPool(xfm: *const Trunk) void {
     if (mlx.engine.isStream(xfm.outStream())) mlx.engine.trim() else _ = mlx.mlx_clear_cache();
 }
 
@@ -4263,7 +2639,7 @@ fn clearPool(xfm: *const Trunk) void {
 /// engine's own array for a model that forwards there, with no array of MLX's to take in; on a load whose arch holds its
 /// forward input (`arch_cooler.forwardIds`), that block's.
 pub fn idsArray(xfm: *Trunk, ids: [*]const i32, shape: *const [2]c_int) !mlx.mlx_array {
-    if (try @import("arch/cooler.zig").forwardIds(xfm, ids[0..@intCast(shape[1])])) |a| return a;
+    if (try arch_cooler.forwardIds(xfm, ids[0..@intCast(shape[1])])) |a| return a;
     const host = mlx.engine.enter(xfm.outStream());
     defer host.end();
     return mlx.newData(ids, shape, .int32);
@@ -4278,68 +2654,6 @@ pub fn forcedToken(xfm: *Trunk, id: u32) !mlx.mlx_array {
 pub fn tokenArray(id: u32) mlx.HostArrayRefused!mlx.mlx_array {
     const v: i32 = @intCast(id);
     return mlx.newData(&v, &.{1}, .int32);
-}
-
-/// Convenience: generate all tokens at once (non-streaming).
-pub fn generate(
-    io: std.Io,
-    allocator: std.mem.Allocator,
-    xfm: *Trunk,
-    tok: *const Tokenizer,
-    prompt_ids: []const u32,
-    max_tokens: u32,
-    sampling: sampler.SamplingParams,
-    eos_token_ids: []const u32,
-    timeout_ns: u64,
-) !GenerationResult {
-    var timer = io_util.Stopwatch.init(io);
-    var gen = try Generator.initWithOptions(io, allocator, xfm, tok, prompt_ids, max_tokens, sampling, eos_token_ids, .{});
-    gen.timeout_ns = timeout_ns;
-    defer gen.deinit(allocator);
-
-    const prefill_ns = timer.read();
-    const prefill_tps: f64 = if (prefill_ns > 0)
-        @as(f64, @floatFromInt(prompt_ids.len)) * @as(f64, @floatFromInt(std.time.ns_per_s)) / @as(f64, @floatFromInt(prefill_ns))
-    else
-        0.0;
-    log.debug("Prefill: {d}ms ({d} tokens, {d:.3} tok/s)\n", .{
-        prefill_ns / std.time.ns_per_ms,
-        prompt_ids.len,
-        prefill_tps,
-    });
-
-    var output_ids = std.ArrayList(u32).empty;
-    defer output_ids.deinit(allocator);
-
-    timer.reset();
-    while (try gen.next(allocator)) |token_id| {
-        try output_ids.append(allocator, token_id);
-    }
-
-    const decode_ns = timer.read();
-    const num_decoded = output_ids.items.len;
-    const decode_tps: f64 = if (decode_ns > 0)
-        @as(f64, @floatFromInt(num_decoded)) * @as(f64, @floatFromInt(std.time.ns_per_s)) / @as(f64, @floatFromInt(decode_ns))
-    else
-        0.0;
-    log.debug("Decode: {d}ms ({d} tokens, {d:.3} tok/s)\n", .{
-        decode_ns / std.time.ns_per_ms,
-        num_decoded,
-        decode_tps,
-    });
-
-    const text = try tok.decode(allocator, output_ids.items);
-    const token_ids = try output_ids.toOwnedSlice(allocator);
-
-    return .{
-        .text = text,
-        .token_ids = token_ids,
-        .prompt_tokens = gen.prompt_tokens,
-        .completion_tokens = gen.completion_tokens,
-        .finish_reason = gen.finish_reason,
-        .prefill_tps = prefill_tps,
-        .decode_tps = decode_tps,
-    };
 }
 
 /// Token-only stop conditions of `checkStop`; `consecutive_pad` is carried state reset by any real token.
@@ -4380,38 +2694,6 @@ test "tokensPerSec basic and zero-time" {
     try testing.expectApproxEqAbs(@as(f64, 100.0), tokensPerSec(50, std.time.ns_per_s / 2), 1e-6);
     // Zero elapsed → 0, never inf/NaN.
     try testing.expectEqual(@as(f64, 0.0), tokensPerSec(100, 0));
-}
-
-/// `pool_in_use` and `pool_in_use_peak`: the engine pool's bytes in use now and at its fullest, free buffers left out:
-/// what a Cooler bill prices.
-const PrefillMem = struct { active: usize, cache: usize, peak: usize, pool_in_use: usize, pool_in_use_peak: usize };
-
-fn prefillMem() PrefillMem {
-    return .{ .active = gpu_mem.activeBytes(), .cache = gpu_mem.cacheBytes(), .peak = gpu_mem.peakBytes(), .pool_in_use = mlx.engine.poolTotal() - mlx.engine.poolFree(), .pool_in_use_peak = mlx.engine.poolPeak(.process) };
-}
-
-fn formatPrefillMemLine(buf: []u8, pos: usize, end: usize, eval_ms: u64, mem: PrefillMem) []const u8 {
-    return std.fmt.bufPrint(buf, "  [prefill-trace] mem pos={d} end={d} eval_ms={d} active_bytes={d} cache_bytes={d} peak_bytes={d} pool_in_use_bytes={d} pool_in_use_peak_bytes={d}\n", .{
-        pos,
-        end,
-        eval_ms,
-        mem.active,
-        mem.cache,
-        mem.peak,
-        mem.pool_in_use,
-        mem.pool_in_use_peak,
-    }) catch "";
-}
-
-test "prefill-trace mem line names active_bytes, cache_bytes and the engine pool's in-use bytes and peak" {
-    var buf: [256]u8 = undefined;
-    const line = formatPrefillMemLine(&buf, 8192, 16384, 12, .{ .active = 11, .cache = 22, .peak = 33, .pool_in_use = 55, .pool_in_use_peak = 44 });
-    try std.testing.expect(std.mem.indexOf(u8, line, "pool_in_use_bytes=55") != null);
-    try std.testing.expect(std.mem.indexOf(u8, line, "pool_in_use_peak_bytes=44") != null);
-    try std.testing.expect(std.mem.indexOf(u8, line, "active_bytes=11") != null);
-    try std.testing.expect(std.mem.indexOf(u8, line, "cache_bytes=22") != null);
-    try std.testing.expect(std.mem.indexOf(u8, line, "peak_bytes=33") != null);
-    try std.testing.expect(std.mem.indexOf(u8, line, "eval_ms=12") != null);
 }
 
 test "prefillTokensPerSec divides by uncached tokens" {
@@ -4457,100 +2739,6 @@ test "InitOptions.lookup_prompt = null preserves existing behavior" {
     try testing.expectEqual(@as([*]const u32, prompt[0..].ptr), src.ptr);
 }
 
-test "CallForce: a required call names one of the declared functions, the model picking among them" {
-    const CLOSE: u32 = 901;
-    const t = std.testing;
-    const head = [_]u32{ 10, 11 }; // the call up to the name
-    // Each declared name as ids, its closing delimiter included.
-    const get_time = [_]u32{ 20, 21, 30 };
-    const get_weather = [_]u32{ 20, 22, 30 };
-    const list_files = [_]u32{ 23, 30 };
-    const names = [_][]const u32{ &get_time, &get_weather, &list_files };
-    var choices: [names.len]u32 = undefined;
-    var cf = CallForce{ .forced = &head, .call_at = 0, .closer_id = CLOSE, .phase = .answer, .last = CLOSE, .names = &names, .choice_buf = &choices };
-
-    var gen = std.ArrayList(u32).empty;
-    defer gen.deinit(t.allocator);
-    for (head) |want| {
-        try t.expectEqual(want, cf.decide(gen.items).force);
-        try gen.append(t.allocator, want);
-    }
-    try t.expectEqualSlices(u32, &.{ 20, 23 }, cf.decide(gen.items).choose);
-    try gen.append(t.allocator, 20); // the model's pick
-    try t.expectEqualSlices(u32, &.{ 21, 22 }, cf.decide(gen.items).choose);
-    try gen.append(t.allocator, 22);
-    try t.expect(cf.pending());
-    try t.expectEqual(@as(u32, 30), cf.decide(gen.items).force);
-    try gen.append(t.allocator, 30);
-    try t.expect(cf.decide(gen.items) == .sample);
-    try t.expect(!cf.pending());
-}
-
-test "MtpTrace: per-phase accumulation, round averaging, log cadence, reset" {
-    var t = mtp_policy.MtpTrace{};
-    // 2 rounds: draft 2ms+4ms, eval 10ms+30ms.
-    t.add(.draft, 2_000_000);
-    t.add(.eval, 10_000_000);
-    try testing.expect(!t.endRound(3, 2, false));
-    t.add(.draft, 4_000_000);
-    t.add(.eval, 30_000_000);
-    try testing.expect(!t.endRound(7, 6, true));
-    try testing.expectApproxEqAbs(@as(f64, 3.0), t.avgMs(.draft), 1e-9);
-    try testing.expectApproxEqAbs(@as(f64, 20.0), t.avgMs(.eval), 1e-9);
-    try testing.expectApproxEqAbs(@as(f64, 0.0), t.avgMs(.sync), 1e-9);
-    try testing.expectApproxEqAbs(@as(f64, 23.0), t.totalAvgMs(), 1e-9);
-    try testing.expectEqual(@as(u64, 10), t.drafted);
-    try testing.expectEqual(@as(u64, 8), t.accepted);
-    try testing.expectEqual(@as(u32, 1), t.extended);
-    // Log line falls due exactly at LOG_EVERY rounds.
-    var i: u32 = 2;
-    while (i < mtp_policy.MtpTrace.LOG_EVERY - 1) : (i += 1) {
-        try testing.expect(!t.endRound(1, 1, false));
-    }
-    try testing.expect(t.endRound(1, 1, false));
-    t.reset();
-    try testing.expectEqual(@as(u32, 0), t.rounds);
-    try testing.expectApproxEqAbs(@as(f64, 0.0), t.avgMs(.draft), 1e-9);
-}
-
-test "the [mtp-trace] phase summary stays contiguous for its log consumers" {
-    const line = try std.fmt.allocPrint(testing.allocator, mtp_policy.MtpTrace.LINE_FMT, .{
-        @as(u32, 32), 0.45, 0.0, 0.0,         4.09, 56.86, 0.0,  0.0,   0.03, 0.0,  0.07, 61.57,
-        2.0,          1.4,  0.0, "0.91/0.80", 4.09, 7.13,  6.40, 52.28, 0.94, 0.44,
-    });
-    defer testing.allocator.free(line);
-    try testing.expect(std.mem.indexOf(u8, line, "total=61.57 | m_avg=") != null);
-    const acc_at = std.mem.indexOf(u8, line, "acc_idx=").?;
-    const sub_at = std.mem.indexOf(u8, line, "| sub_ms ").?;
-    try testing.expect(acc_at < sub_at);
-}
-
-test "MtpTrace sub-laps attribute inside a phase without changing the round total" {
-    var t = mtp_policy.MtpTrace{};
-    t.add(.verify, 20_000_000);
-    t.addSub(.build, 15_000_000);
-    t.addSub(.ple, 3_000_000);
-    t.addSub(.ple_sync, 2_000_000);
-    t.add(.corr, 6_000_000);
-    t.addSub(.dispatch, 2_000_000);
-    t.add(.eval, 60_000_000);
-    t.addSub(.wait, 58_000_000);
-    t.add(.gap, 12_000_000);
-    t.addSub(.chain, 2_000_000);
-    try testing.expect(!t.endRound(2, 2, false));
-    try testing.expectApproxEqAbs(@as(f64, 98.0), t.totalAvgMs(), 1e-9);
-    try testing.expectApproxEqAbs(@as(f64, 20.0), t.avgMs(.verify), 1e-9);
-    try testing.expectApproxEqAbs(@as(f64, 20.0), t.subAvgMs(.build) + t.subAvgMs(.ple) + t.subAvgMs(.ple_sync), 1e-9);
-    try testing.expectApproxEqAbs(@as(f64, 58.0), t.subAvgMs(.wait), 1e-9);
-    try testing.expectApproxEqAbs(@as(f64, 2.0), t.subAvgMs(.chain), 1e-9);
-    t.reset();
-    try testing.expectApproxEqAbs(@as(f64, 0.0), t.subAvgMs(.build), 1e-9);
-    try testing.expectApproxEqAbs(@as(f64, 0.0), t.totalAvgMs(), 1e-9);
-}
-
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-
 test "Tokenizer.definedVocabSize: highest defined id + 1, 0 when nothing is defined" {
     const allocator = testing.allocator;
     var tok = Tokenizer.initEmpty(allocator);
@@ -4562,114 +2750,6 @@ test "Tokenizer.definedVocabSize: highest defined id + 1, 0 when nothing is defi
     try tok.id_to_token.put(1, "b");
     try tok.id_to_token.put(11, "<|special|>");
     try testing.expectEqual(@as(usize, 12), tok.definedVocabSize());
-}
-
-test "MtpTrace per-index acceptance: index i counts only rounds that drafted it" {
-    var t: mtp_policy.MtpTrace = .{};
-    _ = t.endRound(3, 3, false); // all three accepted
-    _ = t.endRound(3, 1, false); // a0 accepted, a1 rejected, a2 never judged
-    _ = t.endRound(1, 0, false); // depth-1 round: only index 0 drafted
-    var buf: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("0.67/0.50/0.50", t.accIdxStr(&buf));
-    t.reset();
-    try std.testing.expectEqualStrings("", t.accIdxStr(&buf));
-}
-
-test "MtpPriceWindow: reads nothing until FULL, skips width trials, prices per TOKEN" {
-    const N = mtp_policy.MTP_PRICE_WINDOW;
-    var w = mtp_policy.MtpPriceWindow{};
-    try testing.expect(w.msPerTok() == null);
-
-    var i: u32 = 0;
-    while (i < N - 1) : (i += 1) {
-        w.observe(20.0, 2.0, false);
-        try testing.expect(w.msPerTok() == null); // still not full
-    }
-    w.observe(20.0, 2.0, false);
-    try testing.expectApproxEqAbs(@as(f32, 10.0), w.msPerTok().?, 1e-4);
-
-    var t = mtp_policy.MtpPriceWindow{};
-    i = 0;
-    while (i < N * 2) : (i += 1) t.observe(999.0, 1.0, true);
-    try testing.expect(t.msPerTok() == null);
-    try testing.expectEqual(@as(u32, 0), t.filled);
-
-    var d = mtp_policy.MtpPriceWindow{};
-    d.observe(std.math.nan(f32), 2.0, false);
-    d.observe(20.0, 0.0, false);
-    d.observe(-1.0, 2.0, false);
-    try testing.expectEqual(@as(u32, 0), d.filled);
-
-    // Summed over the window: 8 rounds at 1 tok/30 ms + 8 at 4 tok/60 ms = 18.0 ms/tok, not 22.5.
-    var m = mtp_policy.MtpPriceWindow{};
-    i = 0;
-    while (i < N / 2) : (i += 1) m.observe(30.0, 1.0, false);
-    while (i < N) : (i += 1) m.observe(60.0, 4.0, false);
-    try testing.expectApproxEqAbs(@as(f32, 18.0), m.msPerTok().?, 1e-4);
-
-    i = 0;
-    while (i < N) : (i += 1) m.observe(10.0, 2.0, false);
-    try testing.expectApproxEqAbs(@as(f32, 5.0), m.msPerTok().?, 1e-4);
-    m.reset();
-    try testing.expect(m.msPerTok() == null);
-}
-
-test "MtpAdaptive: the switch needs CONFIRM consecutive rounds, counted once per round" {
-    const need = mtp_policy.MTP_ADAPTIVE_CONFIRM;
-    var a = mtp_policy.MtpAdaptive{};
-    var r: u32 = 0;
-    while (r < need - 1) : (r += 1) {
-        try testing.expectEqual(mtp_policy.MtpAdaptiveAction.none, a.round(r, 3, .serial, need));
-    }
-    try testing.expectEqual(mtp_policy.MtpAdaptiveAction.to_serial, a.round(need - 1, 3, .serial, need));
-    try testing.expectEqual(mtp_policy.MtpAdaptiveArm.serial, a.arm);
-    try testing.expectEqual(@as(u32, 1), a.switches);
-
-    // `mtpRoundPlan` has two call sites per round: the second call at the same index must not advance the streak.
-    var b = mtp_policy.MtpAdaptive{};
-    var i: u32 = 0;
-    while (i < need - 1) : (i += 1) {
-        try testing.expectEqual(mtp_policy.MtpAdaptiveAction.none, b.round(i, 3, .serial, need));
-        try testing.expectEqual(mtp_policy.MtpAdaptiveAction.none, b.round(i, 3, .serial, need));
-    }
-    try testing.expectEqual(mtp_policy.MtpAdaptiveArm.undecided, b.arm);
-    try testing.expectEqual(mtp_policy.MtpAdaptiveAction.to_serial, b.round(need - 1, 3, .serial, need));
-
-    var c = mtp_policy.MtpAdaptive{};
-    _ = c.round(0, 3, .serial, need);
-    _ = c.round(1, 3, .serial, need);
-    try testing.expectEqual(mtp_policy.MtpAdaptiveAction.none, c.round(2, 3, .mtp, need));
-    try testing.expectEqual(mtp_policy.MtpAdaptiveArm.mtp, c.arm);
-    try testing.expectEqual(mtp_policy.MtpAdaptiveAction.none, c.round(3, 3, .serial, need));
-    try testing.expectEqual(mtp_policy.MtpAdaptiveAction.none, c.round(4, 3, .serial, need));
-    try testing.expectEqual(mtp_policy.MtpAdaptiveAction.to_serial, c.round(5, 3, .serial, need));
-
-    var d = mtp_policy.MtpAdaptive{};
-    _ = d.round(0, 3, .serial, need);
-    _ = d.round(1, 3, .serial, need);
-    try testing.expectEqual(mtp_policy.MtpAdaptiveAction.none, d.round(2, 3, .undecided, need));
-    try testing.expectEqual(mtp_policy.MtpAdaptiveAction.none, d.round(3, 3, .serial, need));
-    try testing.expectEqual(mtp_policy.MtpAdaptiveArm.undecided, d.arm);
-
-    var e = mtp_policy.MtpAdaptive{};
-    _ = e.round(0, 3, .serial, need);
-    _ = e.round(1, 3, .serial, need);
-    try testing.expectEqual(mtp_policy.MtpAdaptiveAction.none, e.round(2, 4, .serial, need));
-    try testing.expectEqual(@as(u32, 1), e.confirm);
-
-    var f = mtp_policy.MtpAdaptive{};
-    try testing.expectEqual(mtp_policy.MtpAdaptiveAction.to_serial, f.round(0, 3, .serial, 0));
-}
-
-test "MtpAdaptive: only a bucket crossing re-opens the serial decision" {
-    var off = mtp_policy.MtpAdaptive{};
-    _ = off.round(0, 3, .serial, 1);
-    var i: u32 = 0;
-    while (i < 1024) : (i += 1) {
-        try testing.expectEqual(mtp_policy.MtpAdaptiveAction.none, off.serialTick(3));
-    }
-    try testing.expectEqual(mtp_policy.MtpAdaptiveArm.serial, off.arm);
-    try testing.expectEqual(mtp_policy.MtpAdaptiveAction.to_mtp, off.serialTick(4));
 }
 
 test "a warm prefill grows its restored layers to the reservation before the first chunk writes" {
@@ -4863,226 +2943,6 @@ test "drafterSpecMetrics: folds group_plain honestly without double-counting sol
         g.drafter_stats = .{};
         try testing.expectEqual(Generator.SpecMode.none, g.specMode());
     }
-}
-
-test "PrefillJob.step returns error.Cancelled on a 1-token prompt and at pos == loop_end with salvage" {
-    var cancel = std.atomic.Value(bool).init(true);
-    var sink: Generator.CancelledCheckpointSink = .{};
-    defer sink.deinit();
-
-    // 1-token prompt: step must return error.Cancelled before setting prefix_done (and salvage nothing since pos == 0).
-    var job1: Generator.PrefillJob = undefined;
-    job1.allocator = testing.allocator;
-    job1.phase = .stepping;
-    job1.prompt_ids = &.{42};
-    job1.loop_end = 0;
-    job1.pos = 0;
-    job1.ssm_cp_offset = 10;
-    job1.ssm_checkpoints = .empty;
-    job1.options = .{ .cancel_flag = &cancel, .cancelled_checkpoint_sink = &sink };
-    try testing.expectError(error.Cancelled, job1.step(0));
-    try testing.expectEqual(@as(usize, 0), sink.forwarded);
-
-    // pos == loop_end after chunks forwarded: step must abort before closePrefix and salvage forwarded progress.
-    var job2: Generator.PrefillJob = undefined;
-    job2.allocator = testing.allocator;
-    job2.phase = .stepping;
-    job2.prompt_ids = &.{ 1, 2, 3 };
-    job2.loop_end = 2;
-    job2.pos = 2;
-    job2.ssm_cp_offset = 10;
-    job2.want_ssm_cp = false;
-    job2.adapt_state = .{ .width_min = 1, .width_max = 1 };
-    job2.ssm_checkpoints = .empty;
-    job2.ctx = .{ .cache = undefined, .moe_seq_offset = undefined, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
-    job2.options = .{ .cancel_flag = &cancel, .cancelled_checkpoint_sink = &sink };
-    try testing.expectError(error.Cancelled, job2.step(0));
-    try testing.expectEqual(@as(usize, 12), sink.forwarded);
-}
-
-test "PrefillJob.init frees unadopted restored DFlash context on early error or disabled mode" {
-    try mlx.requireGpu();
-    const a = testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const s = mlx.gpuStream();
-    const tag: registry.Tag = @enumFromInt(0);
-    const model_type = registry.Mod(tag).model_types[0];
-    var xfm = @import("test_support.zig").testTrunk(model_type);
-    xfm.arch = tag;
-    xfm.config.vocab_size = 1024;
-    xfm.config.num_hidden_layers = 1;
-    xfm.config.max_position_embeddings = 4096;
-    xfm.s = s;
-    xfm.allocator = a;
-    xfm.suppress_mask = null;
-    var tok = Tokenizer.initEmpty(a);
-    defer tok.deinit();
-    var slot_kv = try KVCache.init(a, 1);
-    defer slot_kv.deinit();
-    var slot_off: usize = 0;
-    const ctx: ForwardCtx = .{
-        .cache = &slot_kv,
-        .moe_seq_offset = &slot_off,
-        .ssm_entries = null,
-        .capture_hidden = null,
-        .vision_embeddings = null,
-    };
-
-    const makeRestored = struct {
-        fn call(alloc: std.mem.Allocator, stream: mlx.mlx_stream) !dflash_mod.DflashCtx {
-            var kv = try KVCache.init(alloc, 1);
-            errdefer kv.deinit();
-            kv.bound(1024);
-            var rows = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(rows);
-            try mlx.check(mlx.mlx_zeros(&rows, &[_]c_int{ 1, 2, 1024, 64 }, 4, .bfloat16, stream));
-            var view = try kv.update(0, rows, rows, stream, 0);
-            defer view.deinit();
-            try mlx.check(mlx.mlx_array_eval(kv.entries[0].keys.array));
-            try mlx.check(mlx.mlx_array_eval(kv.entries[0].values.array));
-            try mlx.check(mlx.mlx_synchronize(stream));
-            return .{ .cache = kv, .base_pos = 0 };
-        }
-    }.call;
-
-    try mlx.check(mlx.mlx_synchronize(s));
-    var base_active: usize = 0;
-    _ = mlx.mlx_get_active_memory(&base_active);
-
-    // (a) EmptyPrompt
-    {
-        const restored = try makeRestored(a, s);
-        var active_with: usize = 0;
-        _ = mlx.mlx_get_active_memory(&active_with);
-        try testing.expect(active_with > base_active);
-        try testing.expectError(error.EmptyPrompt, Generator.PrefillJob.init(
-            io,
-            a,
-            &xfm,
-            &tok,
-            &.{},
-            4,
-            .{ .temperature = 0 },
-            &.{},
-            .{ .ctx = ctx, .dflash_enabled = true, .dflash_ctx_restored = restored },
-        ));
-        try mlx.check(mlx.mlx_synchronize(s));
-        var active_after: usize = 0;
-        _ = mlx.mlx_get_active_memory(&active_after);
-        try testing.expectEqual(base_active, active_after);
-    }
-
-    // (b) PromptTokenOutOfVocab
-    {
-        const restored = try makeRestored(a, s);
-        try testing.expectError(error.PromptTokenOutOfVocab, Generator.PrefillJob.init(
-            io,
-            a,
-            &xfm,
-            &tok,
-            &.{1024},
-            4,
-            .{ .temperature = 0 },
-            &.{},
-            .{ .ctx = ctx, .dflash_enabled = true, .dflash_ctx_restored = restored },
-        ));
-        try mlx.check(mlx.mlx_synchronize(s));
-        var active_after: usize = 0;
-        _ = mlx.mlx_get_active_memory(&active_after);
-        try testing.expectEqual(base_active, active_after);
-    }
-
-    // (c) Disabled mode (dflash_enabled = false) on happy path
-    {
-        const restored = try makeRestored(a, s);
-        var job = try Generator.PrefillJob.init(
-            io,
-            a,
-            &xfm,
-            &tok,
-            &.{1},
-            4,
-            .{ .temperature = 0 },
-            &.{},
-            .{ .ctx = ctx, .dflash_enabled = false, .dflash_ctx_restored = restored },
-        );
-        job.deinit();
-        try mlx.check(mlx.mlx_synchronize(s));
-        var active_after: usize = 0;
-        _ = mlx.mlx_get_active_memory(&active_after);
-        try testing.expectEqual(base_active, active_after);
-    }
-
-    // (d) Allocation failure (ids_i32 OOM) after early validation
-    {
-        const restored = try makeRestored(a, s);
-        var failing = testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-        try testing.expectError(error.OutOfMemory, Generator.PrefillJob.init(
-            io,
-            failing.allocator(),
-            &xfm,
-            &tok,
-            &.{1},
-            4,
-            .{ .temperature = 0 },
-            &.{},
-            .{ .ctx = ctx, .dflash_enabled = true, .dflash_ctx_restored = restored },
-        ));
-        try mlx.check(mlx.mlx_synchronize(s));
-        var active_after: usize = 0;
-        _ = mlx.mlx_get_active_memory(&active_after);
-        try testing.expectEqual(base_active, active_after);
-    }
-}
-
-test "PrefillJob transitions to .failed on error in step and allows idempotent deinit" {
-    try mlx.requireGpu();
-    const a = testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const s = mlx.gpuStream();
-    const tag: registry.Tag = @enumFromInt(0);
-    const model_type = registry.Mod(tag).model_types[0];
-    var xfm = @import("test_support.zig").testTrunk(model_type);
-    xfm.arch = tag;
-    xfm.config.vocab_size = 1024;
-    xfm.config.num_hidden_layers = 1;
-    xfm.config.max_position_embeddings = 4096;
-    xfm.s = s;
-    xfm.allocator = a;
-    xfm.suppress_mask = null;
-    var tok = Tokenizer.initEmpty(a);
-    defer tok.deinit();
-    var slot_kv = try KVCache.init(a, 1);
-    defer slot_kv.deinit();
-    var slot_off: usize = 0;
-    const ctx: ForwardCtx = .{
-        .cache = &slot_kv,
-        .moe_seq_offset = &slot_off,
-        .ssm_entries = null,
-        .capture_hidden = null,
-        .vision_embeddings = null,
-    };
-
-    var cancelled = std.atomic.Value(bool).init(true);
-    var job = try Generator.PrefillJob.init(
-        io,
-        a,
-        &xfm,
-        &tok,
-        &.{ 1, 2 },
-        4,
-        .{ .temperature = 0 },
-        &.{},
-        .{ .ctx = ctx, .pinned_prefill_chunk = 1, .cancel_flag = &cancelled },
-    );
-    defer job.deinit();
-    try testing.expectEqual(.stepping, job.phase);
-    try testing.expectError(error.Cancelled, job.step(0));
-    try testing.expectEqual(.failed, job.phase);
-    job.deinit();
-    try testing.expectEqual(.finished, job.phase);
-    job.deinit();
-    try testing.expectEqual(.finished, job.phase);
 }
 
 pub fn computeTokenLogprob(

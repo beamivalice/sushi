@@ -43,6 +43,10 @@ const model_handle = @import("model_handle.zig");
 const trunk = @import("trunk.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const generate_mod = @import("generate.zig");
+const decode_constraints = @import("decode_constraints.zig");
+const mtp_policy = @import("mtp_policy.zig");
+const mtp_round = @import("mtp_round.zig");
+const prefill_job = @import("prefill_job.zig");
 const model_mod = @import("model.zig");
 const chat_mod = @import("chat.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
@@ -1818,7 +1822,7 @@ pub const Scheduler = struct {
     /// Does this slot owe a module-head release? One single-slot tick lands it.
     fn slotReleasePending(slot: *const Slot) bool {
         const gen = if (slot.legacy_gen) |*g| g else return false;
-        return gen.mtpReleasePending();
+        return mtp_policy.mtpReleasePending(gen);
     }
 
     /// Active-tick gate. Decides whether a slot is eligible for the batched
@@ -3430,7 +3434,7 @@ fn runSideTick(sch: *Scheduler, all: []*Slot, own: bool) anyerror!void {
             if (sched_policy.crowdFits(j - i, mtp_tick.mtpCrowdThresholdFor(mtp_buf[i]), batchable_n) and !mtp_tick.anyPenalised(mtp_buf[i..j])) {
                 for (mtp_buf[i..j]) |slot| {
                     const gen = &slot.legacy_gen.?;
-                    gen.mtpDetachHead(slot.allocator, true) catch |e| {
+                    mtp_round.mtpDetachHead(gen, slot.allocator, true) catch |e| {
                         slot.markError(mlx.settledErrorName(e));
                         continue;
                     };
@@ -3657,7 +3661,7 @@ fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot, guards: Guards) !void 
     if (tick_mode == .mtp) {
         gen.mtp_group_cap = 0;
         capMtpRoundToThinkBound(gen);
-        const result = try gen.nextMtp(slot.allocator);
+        const result = try mtp_round.nextMtp(gen, slot.allocator);
         defer if (result) |r| slot.allocator.free(r.tokens);
         publishSpeculativeResult(sch, slot, gen, result);
         return;
@@ -4293,15 +4297,15 @@ test "a cancel mid batched tick keeps generated_ids level with the KV rows" {
 
 test "retained position: a padded row can never take the full-accept arm" {
     // Unpadded full accept commits 1+m and keeps the trunk state the forward left.
-    try testing.expect(generate_mod.Generator.mtpFullAccept(2, 2, 3));
-    try testing.expectEqual(@as(u32, 3), generate_mod.Generator.mtpRetained(2));
+    try testing.expect(mtp_round.mtpFullAccept(2, 2, 3));
+    try testing.expectEqual(@as(u32, 3), mtp_round.mtpRetained(2));
     // Same accept count, row padded to a neighbour's width: rollback arm.
-    try testing.expect(!generate_mod.Generator.mtpFullAccept(2, 2, 5));
-    try testing.expectEqual(@as(u32, 3), generate_mod.Generator.mtpRetained(2));
+    try testing.expect(!mtp_round.mtpFullAccept(2, 2, 5));
+    try testing.expectEqual(@as(u32, 3), mtp_round.mtpRetained(2));
     // Partial and zero accepts are rollback at any width.
-    try testing.expect(!generate_mod.Generator.mtpFullAccept(1, 2, 3));
-    try testing.expect(!generate_mod.Generator.mtpFullAccept(0, 2, 3));
-    try testing.expectEqual(@as(u32, 1), generate_mod.Generator.mtpRetained(0));
+    try testing.expect(!mtp_round.mtpFullAccept(1, 2, 3));
+    try testing.expect(!mtp_round.mtpFullAccept(0, 2, 3));
+    try testing.expectEqual(@as(u32, 1), mtp_round.mtpRetained(0));
 }
 
 test "single MTP slot reaches the round entry through runDecodeTick, and its refusal fails that slot alone" {
@@ -4327,7 +4331,7 @@ test "single MTP slot reaches the round entry through runDecodeTick, and its ref
     gen.dflash = null;
     gen.done = false;
     // A forced tool call is a request a draft round cannot honour: the round entry refuses it.
-    var forced = generate_mod.CallForce{ .forced = &.{1}, .call_at = 0, .closer_id = null, .phase = .answer, .last = 0 };
+    var forced = decode_constraints.CallForce{ .forced = &.{1}, .call_at = 0, .closer_id = null, .phase = .answer, .last = 0 };
     gen.sampling = .{ .call_force = &forced };
     var slot = Slot.initForTest(std.testing.io, std.testing.allocator, &model);
     slot.bindCtxForTest();
@@ -5269,8 +5273,8 @@ test "loopUnit advances work_epoch on pre-start cancel and preserves owed decode
         sch.deinitCleanupQueueForTest();
     }
     const makeCancelledJob = struct {
-        fn init(alloc: std.mem.Allocator, sl: *Slot) Generator.PrefillJob {
-            var j: Generator.PrefillJob = undefined;
+        fn init(alloc: std.mem.Allocator, sl: *Slot) prefill_job.PrefillJob {
+            var j: prefill_job.PrefillJob = undefined;
             j.allocator = alloc;
             j.phase = .stepping;
             j.prompt_ids = sl.full_prompt;
@@ -7220,7 +7224,7 @@ test "prefillUnitsLeft returns 1 in prefix_done and PrefillJob.step honors cance
 
     const sp = try SlotPrefill.of(&sch, slot);
     sp.phase = .chunks;
-    var j: Generator.PrefillJob = undefined;
+    var j: prefill_job.PrefillJob = undefined;
     j.allocator = allocator;
     j.phase = .prefix_done;
     j.prompt_ids = slot.full_prompt;
@@ -7243,7 +7247,7 @@ test "prefillUnitsLeft returns 1 in prefix_done and PrefillJob.step honors cance
     // A yielded prefill waiting on its `finish()` unit reports 1 unit left to pickPrefill.
     try testing.expectEqual(@as(u32, 1), prefillUnitsLeft(slot));
     // Uncancelled step in `.prefix_done` advances straight to `.done` without touching `pos`.
-    try testing.expectEqual(Generator.PrefillJob.Step.done, try sp.job.?.step(0));
+    try testing.expectEqual(prefill_job.PrefillJob.Step.done, try sp.job.?.step(0));
     try testing.expectEqual(@as(usize, 3), sp.job.?.pos);
 
     // If cancelled while yielded between last chunk and finish(), step() aborts with Cancelled
@@ -7713,7 +7717,7 @@ test "loopGuardTick defers thinkBoundTick and closeThoughtOnLoop during hosted t
     slot.state = .decoding;
 
     const forced = [_]u32{ 99, 100 };
-    var tb: mtp_plan.ThinkBound = .{
+    var tb: decode_constraints.ThinkBound = .{
         .budget = 4,
         .opener_id = 10,
         .closer_id = 100,

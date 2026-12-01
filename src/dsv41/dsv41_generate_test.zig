@@ -22,14 +22,16 @@ const prefill_plan = @import("../prefill_plan.zig");
 const CACHE_CLEAR_INTERVAL = prefill_plan.CACHE_CLEAR_INTERVAL;
 const sampler = @import("../sampler.zig");
 const SamplingParams = sampler.SamplingParams;
+const decode_constraints = @import("../decode_constraints.zig");
 const mtp_plan = @import("../mtp_plan.zig");
 const SpecDisableReason = mtp_plan.SpecDisableReason;
-const ThinkBound = mtp_plan.ThinkBound;
+const ThinkBound = decode_constraints.ThinkBound;
 const generate = @import("../generate.zig");
+const prefill_job = @import("../prefill_job.zig");
 const dsv41_dspark = @import("dsv41_dspark.zig");
 const DrafterDiag = dsv41_dspark.DrafterDiag;
 const Generator = generate.Generator;
-const SchemaConstraint = generate.SchemaConstraint;
+const SchemaConstraint = decode_constraints.SchemaConstraint;
 const drafterEligible = dsv41_dspark.drafterEligible;
 const drafterRowsForRoom = dsv41_dspark.drafterRowsForRoom;
 const dsv41_max_drafts = dsv41_dspark.dsv41_max_drafts;
@@ -472,7 +474,7 @@ fn censusOf(dir: []const u8, work: *[9]u64, throwaway: bool) ![9]Asked {
         fn run(f: *EngineFixture, t: *Tokenizer, ids: []const u32, sampling: SamplingParams, opts: Generator.InitOptions) !void {
             const al = testing.allocator;
             try f.xfm.resetCache();
-            var gen = try Generator.initWithOptions(std.Io.Threaded.global_single_threaded.io(), al, &f.xfm, t, ids, 12, sampling, &.{}, opts);
+            var gen = try prefill_job.initWithOptions(std.Io.Threaded.global_single_threaded.io(), al, &f.xfm, t, ids, 12, sampling, &.{}, opts);
             defer gen.deinit(al);
             if (opts.drafter_enabled) {
                 gen.drafter_diag = .sweep;
@@ -820,7 +822,7 @@ fn thinkBoundRun(
     try xfm.resetCache();
     var sampling = params;
     sampling.think_bound = &bound;
-    var gen = try Generator.initWithOptions(io, a, xfm, tok, prompt, want, sampling, &.{}, switch (mode) {
+    var gen = try prefill_job.initWithOptions(io, a, xfm, tok, prompt, want, sampling, &.{}, switch (mode) {
         .serial => .{ .skip_lazy_preforward = true },
         .tail, .spark => .{ .drafter_enabled = true },
     });
@@ -898,7 +900,7 @@ const TailArm = struct {
             .ssm_checkpoint_pos_offset = offset,
             .skip_unread_tails = skip,
         };
-        self.gen = try Generator.initWithOptions(io, a, xfm, tok, prompt[offset..], 6, .{ .temperature = 0.0 }, &.{}, opts);
+        self.gen = try prefill_job.initWithOptions(io, a, xfm, tok, prompt[offset..], 6, .{ .temperature = 0.0 }, &.{}, opts);
         errdefer self.gen.deinit(a);
         errdefer self.tokens.deinit(a);
         try self.tokens.append(a, self.gen.next_token_id);
@@ -998,7 +1000,7 @@ fn grammarRun(
     var sampling = params;
     sampling.constraint = &sc.constraint;
     try xfm.resetCache();
-    var gen = try Generator.initWithOptions(io, a, xfm, tok, prompt, want, sampling, &.{eos}, switch (mode) {
+    var gen = try prefill_job.initWithOptions(io, a, xfm, tok, prompt, want, sampling, &.{eos}, switch (mode) {
         .serial => .{ .skip_lazy_preforward = true },
         .spark => .{ .drafter_enabled = true },
     });
@@ -1265,7 +1267,7 @@ fn engineIds(fx: *EngineFixture, tok: *Tokenizer, prompt: []const u32, want: u32
         .serial_lazy => .{},
         else => .{ .drafter_enabled = true },
     };
-    var gen = try Generator.initWithOptions(io, a, &fx.xfm, tok, prompt, want, sampling, &.{}, opts);
+    var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, tok, prompt, want, sampling, &.{}, opts);
     defer gen.deinit(a);
     switch (mode) {
         .serial, .serial_lazy => while (try gen.next(a)) |t| try out.append(a, t),
@@ -1318,7 +1320,7 @@ const Sheet = struct {
 fn runRequest(f: *EngineFixture, t: *Tokenizer, ids: []const u32, sampling: SamplingParams, opts: Generator.InitOptions, n: u32, stop_after: ?usize, out: ?*std.ArrayList(u32)) !void {
     const al = testing.allocator;
     try f.xfm.resetCache();
-    var gen = try Generator.initWithOptions(std.Io.Threaded.global_single_threaded.io(), al, &f.xfm, t, ids, n, sampling, &.{}, opts);
+    var gen = try prefill_job.initWithOptions(std.Io.Threaded.global_single_threaded.io(), al, &f.xfm, t, ids, n, sampling, &.{}, opts);
     defer gen.deinit(al);
     var done: usize = 0;
     if (opts.drafter_enabled) {
@@ -1388,7 +1390,7 @@ fn stateBytes(a: std.mem.Allocator, m: *@import("dsv41_model.zig").Model, pos: u
 fn refusedStepTokens(fx: *EngineFixture, t: *Tokenizer, ids: []const u32, sampling: SamplingParams, point: ?mlx.FaultSites.SitePoint, out: *std.ArrayList(u32)) !bool {
     const a = testing.allocator;
     try fx.xfm.resetCache();
-    var gen = try Generator.initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, &fx.xfm, t, ids, 12, sampling, &.{}, .{ .skip_lazy_preforward = true });
+    var gen = try prefill_job.initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, &fx.xfm, t, ids, 12, sampling, &.{}, .{ .skip_lazy_preforward = true });
     defer gen.deinit(a);
     for (0..3) |_| try out.append(a, (try gen.next(a)).?);
     if (point) |p| mlx.engine.fault.armAt(p);
@@ -1546,7 +1548,7 @@ fn roundIds(fx: *EngineFixture, tok: *Tokenizer, prompt: []const u32, want: u32,
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     try fx.xfm.resetCache();
-    var gen = try Generator.initWithOptions(io, a, &fx.xfm, tok, prompt, want, sampling, &.{}, .{ .drafter_enabled = true });
+    var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, tok, prompt, want, sampling, &.{}, .{ .drafter_enabled = true });
     defer gen.deinit(a);
     gen.drafter_diag = diag;
     while (try gen.nextDrafterRound(a)) |r| {
@@ -1572,7 +1574,7 @@ fn dsparkTokens(a: std.mem.Allocator, fx: *EngineFixture, prompt: []const u32, w
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     try fx.xfm.resetCache();
-    var gen = try Generator.initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, &fx.xfm, &tok, prompt, want, .{ .temperature = 0.0 }, &.{}, .{ .drafter_enabled = true });
+    var gen = try prefill_job.initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, &fx.xfm, &tok, prompt, want, .{ .temperature = 0.0 }, &.{}, .{ .drafter_enabled = true });
     defer gen.deinit(a);
     if (mode) |d| gen.drafter_diag = d;
     var got: std.ArrayList(u32) = .empty;
@@ -1599,7 +1601,7 @@ fn expectOneTextAtEveryCost(fx: *EngineFixture, sampling: SamplingParams) !void 
         defer for (&said) |*s| s.deinit(a);
         for ([_]bool{ true, false }, &said) |dear, *got| {
             try fx.xfm.resetCache();
-            var gen = try Generator.initWithOptions(io, a, &fx.xfm, &tok, &buf, 24, sampling, &.{}, .{ .drafter_enabled = true });
+            var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, &tok, &buf, 24, sampling, &.{}, .{ .drafter_enabled = true });
             defer gen.deinit(a);
             gen.drafter_policy.cost = if (dear) .{ .plain_ms = 900, .step_ms = 3, .draft_ms = 1, .prior = 3 } else .{ .plain_ms = 5, .step_ms = 40, .draft_ms = 1, .prior = 40 };
             gen.drafter_timing = gen.drafter_policy.cost;
@@ -1661,7 +1663,7 @@ test "dsv41 generator: on MLX's route a seeded sampled request verifies at one w
     defer base_tokens.deinit(a);
     for ([_]Perturb{ .none, .dear, .cheap, .owed }) |perturb| {
         try xfm.resetCache();
-        var gen = try Generator.initWithOptions(io, a, &xfm, &tok, prompt, want, .{ .temperature = 0.8, .seed = 7 }, &.{}, .{ .drafter_enabled = true });
+        var gen = try prefill_job.initWithOptions(io, a, &xfm, &tok, prompt, want, .{ .temperature = 0.8, .seed = 7 }, &.{}, .{ .drafter_enabled = true });
         defer gen.deinit(a);
         try testing.expect(gen.drafter_on);
         switch (perturb) {
@@ -1699,7 +1701,7 @@ test "dsv41 generator: on MLX's route a seeded sampled request verifies at one w
     var widths: [2][dsv41_max_drafts + 2]u32 = undefined;
     for ([_]Perturb{ .dear, .cheap }, 0..) |perturb, i| {
         try xfm.resetCache();
-        var gen = try Generator.initWithOptions(io, a, &xfm, &tok, prompt, want, .{ .temperature = 0.8 }, &.{}, .{ .drafter_enabled = true });
+        var gen = try prefill_job.initWithOptions(io, a, &xfm, &tok, prompt, want, .{ .temperature = 0.8 }, &.{}, .{ .drafter_enabled = true });
         defer gen.deinit(a);
         gen.drafter_policy.cost = if (perturb == .dear) .{ .plain_ms = 900, .step_ms = 3, .draft_ms = 1, .prior = 3 } else .{ .plain_ms = 5, .step_ms = 40, .draft_ms = 1, .prior = 40 };
         gen.drafter_timing = gen.drafter_policy.cost;
@@ -1739,7 +1741,7 @@ test "dsv41 generator: DSpark requests leave the MLX active memory flat (DSV41_T
     var active: usize = 0;
     for (0..6) |i| {
         try xfm.resetCache();
-        var gen = try Generator.initWithOptions(io, a, &xfm, &tok, ids[0..30], 12, .{ .temperature = 0.0 }, &.{}, .{ .drafter_enabled = true });
+        var gen = try prefill_job.initWithOptions(io, a, &xfm, &tok, ids[0..30], 12, .{ .temperature = 0.0 }, &.{}, .{ .drafter_enabled = true });
         while (try gen.nextDrafterRound(a)) |r| a.free(r.tokens);
         gen.deinit(a);
         if (i == 2) try mlx.check(mlx.mlx_get_active_memory(&baseline));
@@ -1790,7 +1792,7 @@ test "dsv41 generator: the restore point behind a thought's closer, written mid-
     var plain: std.ArrayList(u32) = .empty;
     defer plain.deinit(a);
     {
-        var gen = try Generator.initWithOptions(io, a, xfm, &tok, &prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
+        var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, &prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
         defer gen.deinit(a);
         gen.drafter_diag = .{ .rows = 4 };
         while (try gen.nextDrafterRound(a)) |r| {
@@ -1816,7 +1818,7 @@ test "dsv41 generator: the restore point behind a thought's closer, written mid-
         var ctx = xfm.defaultCtx();
         ctx.cache = &cache;
         ctx.moe_seq_offset = &off;
-        var gen = try Generator.initWithOptions(io, a, xfm, &tok, &prompt, want, greedy, &.{}, .{ .ctx = ctx, .drafter_enabled = true });
+        var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, &prompt, want, greedy, &.{}, .{ .ctx = ctx, .drafter_enabled = true });
         defer gen.deinit(a);
         gen.drafter_diag = .{ .rows = 4 };
         gen.drafter_round_ends_at = end_id;
@@ -1859,7 +1861,7 @@ test "dsv41 generator: the restore point behind a thought's closer, written mid-
         var ctx = xfm.defaultCtx();
         ctx.cache = &cache;
         ctx.moe_seq_offset = &off;
-        var gen = try Generator.initWithOptions(io, a, xfm, &tok, &prompt, want, greedy, &.{}, .{ .ctx = ctx, .drafter_enabled = true });
+        var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, &prompt, want, greedy, &.{}, .{ .ctx = ctx, .drafter_enabled = true });
         defer gen.deinit(a);
         gen.drafter_diag = .{ .rows = 4 };
         gen.drafter_round_ends_at = end_id;
@@ -1966,7 +1968,7 @@ test "dsv41 generator: a one-row decode that hands its logits back unevaluated a
         const before = m.heads_deferred;
         const before_starts = m.lazy_starts;
         try xfm.resetCache();
-        var gen = try Generator.initWithOptions(io, a, xfm, &tok, prompt, @intCast(steps + 1), .{ .temperature = 0.0 }, &.{}, .{});
+        var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, @intCast(steps + 1), .{ .temperature = 0.0 }, &.{}, .{});
         defer gen.deinit(a);
         while (try gen.next(a)) |t| try out.append(a, t);
         n.* = m.heads_deferred - before;
@@ -1999,7 +2001,7 @@ test "dsv41 generator: a one-row decode that hands its logits back unevaluated a
     // A request that reads the logits themselves keeps the evaluated head.
     const kept = m.heads_deferred;
     try xfm.resetCache();
-    var penalised = try Generator.initWithOptions(io, a, xfm, &tok, prompt, 8, .{ .temperature = 0.0, .presence_penalty = 0.5 }, &.{}, .{});
+    var penalised = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, 8, .{ .temperature = 0.0, .presence_penalty = 0.5 }, &.{}, .{});
     defer penalised.deinit(a);
     while (try penalised.next(a)) |_| {}
     try testing.expectEqual(kept, m.heads_deferred);
@@ -3208,7 +3210,7 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
             for ([_]?u64{ 7, null }) |seed| for ([_]bool{ false, true }) |masked| for ([_][2]f32{ .{ 0, 1 }, .{ 40, 1 }, .{ 0, 0.95 }, .{ 40, 0.95 } }) |filter| {
                 const sampled = SamplingParams{ .temperature = 0.8, .top_k = @intFromFloat(filter[0]), .top_p = filter[1], .seed = seed };
                 try xfm.resetCache();
-                var gen = try Generator.initWithOptions(io, a, xfm, &tok, fx.ids[0..30], 30, sampled, &.{}, .{ .drafter_enabled = true });
+                var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, fx.ids[0..30], 30, sampled, &.{}, .{ .drafter_enabled = true });
                 defer gen.deinit(a);
                 if (masked) gen.sampling.suppress_mask = mask;
                 gen.drafter_diag = .sweep;
@@ -3227,7 +3229,7 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
             };
             for (serial) |c| for ([_]bool{ true, false }) |skip_lazy| {
                 try xfm.resetCache();
-                var gen = try Generator.initWithOptions(io, a, xfm, &tok, fx.ids[0..30], 12, c.sampling, &.{}, .{ .skip_lazy_preforward = skip_lazy });
+                var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, fx.ids[0..30], 12, c.sampling, &.{}, .{ .skip_lazy_preforward = skip_lazy });
                 defer gen.deinit(a);
                 if (c.masked) gen.sampling.suppress_mask = mask;
                 while (try gen.next(a)) |_| {}
@@ -3238,7 +3240,7 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
                 .{ .temperature = 0.0, .presence_penalty = 0.5, .frequency_penalty = 0.3 },
             }) |c| {
                 try xfm.resetCache();
-                var gen = try Generator.initWithOptions(io, a, xfm, &tok, fx.ids[0..30], 30, c, &.{}, .{ .drafter_enabled = true });
+                var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, fx.ids[0..30], 30, c, &.{}, .{ .drafter_enabled = true });
                 defer gen.deinit(a);
                 gen.drafter_diag = .sweep;
                 while (try gen.nextDrafterRound(a)) |r| a.free(r.tokens);
@@ -4018,7 +4020,7 @@ test "dsv41 engine: consecutive low acceptance shortens the stage draft and a re
     const io = std.Io.Threaded.global_single_threaded.io();
     var serial: [18]u32 = undefined;
     {
-        var plain = try Generator.initWithOptions(io, a, &fx.xfm, &tok, prompt, serial.len, .{ .temperature = 0 }, &.{}, .{ .drafter_enabled = true });
+        var plain = try prefill_job.initWithOptions(io, a, &fx.xfm, &tok, prompt, serial.len, .{ .temperature = 0 }, &.{}, .{ .drafter_enabled = true });
         defer plain.deinit(a);
         plain.drafter_diag = .{ .rows = 1 };
         for (&serial) |*t| {
@@ -4028,7 +4030,7 @@ test "dsv41 engine: consecutive low acceptance shortens the stage draft and a re
         }
     }
     try fx.xfm.resetCache();
-    var gen = try Generator.initWithOptions(io, a, &fx.xfm, &tok, prompt, serial.len, .{ .temperature = 0 }, &.{}, .{ .drafter_enabled = true });
+    var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, &tok, prompt, serial.len, .{ .temperature = 0 }, &.{}, .{ .drafter_enabled = true });
     defer gen.deinit(a);
     gen.drafter_copy = false;
     var offset: usize = 0;
@@ -4306,7 +4308,7 @@ test "dsv41 generator: DSpark rounds through the Generator keep the budget, the 
     var serial: std.ArrayList(u32) = .empty;
     defer serial.deinit(a);
     {
-        var gen = try Generator.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .skip_lazy_preforward = true });
+        var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .skip_lazy_preforward = true });
         defer gen.deinit(a);
         while (try gen.next(a)) |t| try serial.append(a, t);
     }
@@ -4315,7 +4317,7 @@ test "dsv41 generator: DSpark rounds through the Generator keep the budget, the 
 
     var spec: std.ArrayList(u32) = .empty;
     defer spec.deinit(a);
-    var gen = try Generator.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
+    var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
     defer gen.deinit(a);
     try testing.expect(gen.drafter_on);
     var accepted_sum: u64 = 0;
@@ -4337,7 +4339,7 @@ test "dsv41 generator: DSpark rounds through the Generator keep the budget, the 
     // A forced verify width keeps the budget and the first token; one row is the serial decode step itself.
     for ([_]u8{ 1, 6 }) |width| {
         try xfm.resetCache();
-        var w = try Generator.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
+        var w = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
         defer w.deinit(a);
         w.drafter_diag = .{ .rows = width };
         var got: std.ArrayList(u32) = .empty;
@@ -4359,7 +4361,7 @@ test "dsv41 generator: DSpark rounds through the Generator keep the budget, the 
         defer depth_bounds.active = saved;
         depth_bounds.active = .{ .min = 2, .max = 2 };
         try xfm.resetCache();
-        var pin = try Generator.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
+        var pin = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
         defer pin.deinit(a);
         try testing.expectEqual(@as(u32, 3), pin.drafter_policy.range.min_rows);
         try testing.expectEqual(@as(u32, 3), pin.drafter_policy.range.max_rows);
@@ -4370,7 +4372,7 @@ test "dsv41 generator: DSpark rounds through the Generator keep the budget, the 
         for (pin.drafter_stats.rows_hist, 0..) |n, rows| if (rows > 3) try testing.expectEqual(@as(u32, 0), n);
         depth_bounds.active = .{ .max = 1 };
         try xfm.resetCache();
-        var cap = try Generator.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
+        var cap = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
         defer cap.deinit(a);
         while (try cap.nextDrafterRound(a)) |r| a.free(r.tokens);
         try testing.expect(cap.drafter_stats.drafted <= cap.drafter_stats.rounds);
@@ -4382,11 +4384,11 @@ test "dsv41 generator: DSpark rounds through the Generator keep the budget, the 
     defer for (&distinct) |*r| r.deinit(a);
     {
         try xfm.resetCache();
-        var g = try Generator.initWithOptions(io, a, xfm, &tok, prompt, want, penalized_params, &.{}, .{ .skip_lazy_preforward = true });
+        var g = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, penalized_params, &.{}, .{ .skip_lazy_preforward = true });
         defer g.deinit(a);
         while (try g.next(a)) |t| try distinct[0].append(a, t);
         try xfm.resetCache();
-        var d = try Generator.initWithOptions(io, a, xfm, &tok, prompt, want, penalized_params, &.{}, .{ .drafter_enabled = true });
+        var d = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, penalized_params, &.{}, .{ .drafter_enabled = true });
         defer d.deinit(a);
         try testing.expect(d.drafter_on);
         while (try d.nextDrafterRound(a)) |r| {
@@ -4405,7 +4407,7 @@ test "dsv41 generator: DSpark rounds through the Generator keep the budget, the 
     defer single.deinit(a);
     {
         try xfm.resetCache();
-        var one = try Generator.initWithOptions(io, a, xfm, &tok, prompt, want, .{ .temperature = 0.8, .seed = 7 }, &.{}, .{ .drafter_enabled = true });
+        var one = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, .{ .temperature = 0.8, .seed = 7 }, &.{}, .{ .drafter_enabled = true });
         defer one.deinit(a);
         try testing.expect(one.drafter_on);
         one.drafter_diag = .{ .rows = 1 };
@@ -4436,7 +4438,7 @@ test "dsv41 generator: copy rounds keep greedy text the serial decode's, whole o
     defer serial.deinit(a);
     {
         try xfm.resetCache();
-        var gen = try Generator.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
+        var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
         defer gen.deinit(a);
         gen.drafter_diag = .{ .rows = 1 };
         while (try gen.nextDrafterRound(a)) |r| {
@@ -4478,7 +4480,7 @@ test "dsv41 generator: copy rounds keep greedy text the serial decode's, whole o
         }
         @memcpy(ctx[ctx.len - prompt.len ..], prompt);
         try xfm.resetCache();
-        var gen = try Generator.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true, .lookup_prompt = ctx });
+        var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true, .lookup_prompt = ctx });
         defer gen.deinit(a);
         gen.drafter_copy = true;
         gen.drafter_copy_backoff.kept = case.kept;
@@ -4531,7 +4533,7 @@ test "dsv41 engine: a seeded sampled DSpark request under a suppress mask repeat
     defer first.deinit(a);
     for ([_]?DrafterDiag{ .{ .rows = 1 }, .sweep, null }, 0..) |mode, i| {
         try fx.xfm.resetCache();
-        var gen = try Generator.initWithOptions(io, a, &fx.xfm, &tok, fx.ids[0..30], want, .{ .temperature = 0.8, .top_k = 40, .top_p = 0.95, .seed = 7 }, &.{}, .{ .drafter_enabled = true });
+        var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, &tok, fx.ids[0..30], want, .{ .temperature = 0.8, .top_k = 40, .top_p = 0.95, .seed = 7 }, &.{}, .{ .drafter_enabled = true });
         defer gen.deinit(a);
         gen.sampling.suppress_mask = mask;
         if (mode) |d| gen.drafter_diag = d;
@@ -4564,7 +4566,7 @@ test "dsv41 generator: a DSpark round ends right behind the id it is told to, at
         defer plain.deinit(a);
         try xfm.resetCache();
         {
-            var gen = try Generator.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
+            var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
             defer gen.deinit(a);
             gen.drafter_diag = .{ .rows = width };
             while (try gen.nextDrafterRound(a)) |r| {
@@ -4574,7 +4576,7 @@ test "dsv41 generator: a DSpark round ends right behind the id it is told to, at
         }
         const end_id = plain.items[9];
         try xfm.resetCache();
-        var gen = try Generator.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
+        var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
         defer gen.deinit(a);
         gen.drafter_diag = .{ .rows = width };
         gen.drafter_round_ends_at = end_id;
@@ -4616,7 +4618,7 @@ test "dsv41 generator: a DSpark round verifies an end-of-turn draft and nothing 
         try xfm.resetCache();
         // The end-of-turn id is read through this slice, so the test names it one round ahead: that round's first draft.
         var eos = [_]u32{std.math.maxInt(u32)};
-        var gen = try Generator.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &eos, .{ .drafter_enabled = true });
+        var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &eos, .{ .drafter_enabled = true });
         defer gen.deinit(a);
         gen.drafter_diag = .{ .rows = width };
         var total: usize = 0;
@@ -4665,7 +4667,7 @@ test "dsv41 generator: serial decode serves sampling and penalties, one request 
         defer for (&runs) |*r| r.deinit(a);
         for (&runs) |*out| {
             try xfm.resetCache();
-            var gen = try Generator.initWithOptions(io, a, xfm, &tok, prompt, c.want, c.sampling, &.{}, .{ .skip_lazy_preforward = true });
+            var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, c.want, c.sampling, &.{}, .{ .skip_lazy_preforward = true });
             defer gen.deinit(a);
             while (try gen.next(a)) |t| try out.append(a, t);
             if (c.want > CACHE_CLEAR_INTERVAL) try testing.expect(gen.last_cache_clear_step > 0);
@@ -4966,7 +4968,7 @@ test "dsv41 engine: a prompt's tokens and the logits after them do not depend on
         defer want_logits.deinit(a);
         for (case.widths, 0..) |width, run| {
             try fx.xfm.resetCache();
-            var gen = try Generator.initWithOptions(io, a, &fx.xfm, &tok, case.prompt, 8, .{ .temperature = 0.0 }, &.{}, .{
+            var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, &tok, case.prompt, 8, .{ .temperature = 0.0 }, &.{}, .{
                 .skip_lazy_preforward = true,
                 .pinned_prefill_chunk = width,
                 .adaptive_chunk_width = false,
@@ -5131,7 +5133,7 @@ test "dsv41 engine: a prompt prefilled in chunks on the engine of our own with s
     for (&runs, [_]bool{ false, true }) |*r, skip| {
         try xfm.resetCache();
         const only_before = m.state_only_used;
-        var gen = try Generator.initWithOptions(io, a, xfm, &tok, &prompt, 12, .{ .temperature = 0.0 }, &.{}, .{
+        var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, &prompt, 12, .{ .temperature = 0.0 }, &.{}, .{
             .skip_lazy_preforward = true,
             .pinned_prefill_chunk = 256,
             .adaptive_chunk_width = false,
@@ -5242,7 +5244,7 @@ test "dsv41 generator: a chat prompt's snapshot sits before its last assistant o
     const xfm = &hfx.xfm;
     var want: std.ArrayList(u32) = .empty;
     defer want.deinit(a);
-    var gen = try Generator.initWithOptions(io, a, xfm, &tok, &prompt, 6, greedy, &.{}, opts);
+    var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, &prompt, 6, greedy, &.{}, opts);
     defer gen.deinit(a);
     try testing.expectEqual(@as(usize, 1), gen.ssm_checkpoints.items.len);
     try testing.expectEqual(@as(usize, 98), gen.ssm_checkpoints.items[0].pos);
@@ -5255,7 +5257,7 @@ test "dsv41 generator: a chat prompt's snapshot sits before its last assistant o
     far[98] = 5;
     far[70] = opener;
     {
-        var shared = try Generator.initWithOptions(io, a, xfm, &tok, &far, 1, greedy, &.{}, opts);
+        var shared = try prefill_job.initWithOptions(io, a, xfm, &tok, &far, 1, greedy, &.{}, opts);
         defer shared.deinit(a);
         try testing.expectEqual(@as(usize, 69), shared.ssm_checkpoints.items[0].pos);
     }
@@ -5265,7 +5267,7 @@ test "dsv41 generator: a chat prompt's snapshot sits before its last assistant o
     xfm.cache.step = 98;
     var warm_opts = opts;
     warm_opts.ssm_checkpoint_pos_offset = 98;
-    var warm = try Generator.initWithOptions(io, a, xfm, &tok, prompt[98..], 6, greedy, &.{}, warm_opts);
+    var warm = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt[98..], 6, greedy, &.{}, warm_opts);
     defer warm.deinit(a);
     var got: std.ArrayList(u32) = .empty;
     defer got.deinit(a);
@@ -5292,7 +5294,7 @@ test "dsv41 generator: under a write-through every restore point the tier takes 
     var want: std.ArrayList(u32) = .empty;
     defer want.deinit(a);
     {
-        var kept = try Generator.initWithOptions(io, a, xfm, &tok, &prompt, 6, greedy, &.{}, base);
+        var kept = try prefill_job.initWithOptions(io, a, xfm, &tok, &prompt, 6, greedy, &.{}, base);
         defer kept.deinit(a);
         try want.append(a, kept.next_token_id);
         while (try kept.next(a)) |t| try want.append(a, t);
@@ -5316,7 +5318,7 @@ test "dsv41 generator: under a write-through every restore point the tier takes 
     var opts = base;
     opts.write_through_hook = .{ .ctx = &tier, .call = Tier.call };
     try xfm.resetCache();
-    var gen = try Generator.initWithOptions(io, a, xfm, &tok, &prompt, 6, greedy, &.{}, opts);
+    var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, &prompt, 6, greedy, &.{}, opts);
     defer gen.deinit(a);
     // Points at 256, 512 and 768 and the prompt-end snapshot at 1369, which the tier sees before the final span runs.
     try testing.expectEqual(@as(usize, 1369), tier.seen[tier.n - 1]);
@@ -5399,7 +5401,7 @@ test "dsv41 generator: a chunked prefill tells the model the tokens after each c
     const opts: Generator.InitOptions = .{ .skip_lazy_preforward = true, .pinned_prefill_chunk = 256, .adaptive_chunk_width = false, .ssm_checkpoint_stride = 256, .ssm_checkpoint_max = 4, .write_through_hook = .{ .ctx = &count, .call = Count.call } };
     const xfm = &hfx.xfm;
     const used0 = dsv41_state.modelOf(xfm).?.engram_ahead_used;
-    var gen = try Generator.initWithOptions(io, a, xfm, &tok, &prompt, 6, greedy, &.{}, opts);
+    var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, &prompt, 6, greedy, &.{}, opts);
     defer gen.deinit(a);
     try testing.expect(count.n > 4);
     // Every forward but the first, the final span included, started with the rows read during the one before it.
@@ -5420,7 +5422,7 @@ test "dsv41 DSpark: --max-mtp-ctx ends drafting once the context passes it (DSV4
     defer generate.max_mtp_ctx = saved;
     // The prompt is admitted (30 <= 34); the ceiling is crossed a few tokens into the reply.
     generate.max_mtp_ctx = 34;
-    var g = try Generator.initWithOptions(io, a, xfm, &tok, prompt, 30, .{ .temperature = 0.0 }, &.{}, .{ .drafter_enabled = true });
+    var g = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, 30, .{ .temperature = 0.0 }, &.{}, .{ .drafter_enabled = true });
     defer g.deinit(a);
     g.drafter_diag = .{ .rows = 3 };
     var drafted_past: u64 = 0;
@@ -5446,7 +5448,7 @@ test "dsv41 DSpark: a drafted image-token id rides the verify chunk as a plain t
     const xfm = &hfx.xfm;
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
-    var g = try Generator.initWithOptions(io, a, xfm, &tok, hfx.ids[0..30], 8, .{ .temperature = 0.0 }, &.{}, .{ .drafter_enabled = true });
+    var g = try prefill_job.initWithOptions(io, a, xfm, &tok, hfx.ids[0..30], 8, .{ .temperature = 0.0 }, &.{}, .{ .drafter_enabled = true });
     defer g.deinit(a);
     g.drafter_diag = .{ .rows = 4 };
 
@@ -5487,7 +5489,7 @@ test "dsv41 generator: DSpark rounds under a grammar emit serial decode's tokens
     var free: std.ArrayList(u32) = .empty;
     defer free.deinit(a);
     {
-        var gen = try Generator.initWithOptions(io, a, xfm, &tok, prompt, 12, greedy, &.{}, .{ .skip_lazy_preforward = true });
+        var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, 12, greedy, &.{}, .{ .skip_lazy_preforward = true });
         defer gen.deinit(a);
         while (try gen.next(a)) |t| try free.append(a, t);
     }
@@ -5584,7 +5586,7 @@ test "every generator start path copies the launch round options (DSV41_TINY)" {
     generate.max_mtp_ctx = 77;
     const starts = [_]Generator.InitOptions{ .{}, .{ .skip_lazy_preforward = true }, .{ .drafter_enabled = true } };
     for (starts) |opts| {
-        var g = try Generator.initWithOptions(io, a, xfm, &tok, hfx.ids[0..30], 8, .{ .temperature = 0.0 }, &.{}, opts);
+        var g = try prefill_job.initWithOptions(io, a, xfm, &tok, hfx.ids[0..30], 8, .{ .temperature = 0.0 }, &.{}, opts);
         defer g.deinit(a);
         try testing.expect(g.opts.lookup_disabled);
         try testing.expectEqual(@as(u32, 77), g.opts.max_mtp_ctx);
@@ -5599,7 +5601,7 @@ test "dsv41 generator: a DFlash round is refused by name, not asserted (DSV41_TI
     const xfm = &hfx.xfm;
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
-    var g = try Generator.initWithOptions(io, a, xfm, &tok, hfx.ids[0..30], 8, .{ .temperature = 0.0 }, &.{}, .{});
+    var g = try prefill_job.initWithOptions(io, a, xfm, &tok, hfx.ids[0..30], 8, .{ .temperature = 0.0 }, &.{}, .{});
     defer g.deinit(a);
     try testing.expectError(error.DrafterUnsupported, g.nextDflash(a));
 }
@@ -5639,7 +5641,7 @@ test "dsv41 engine: a request's first token and every serial step put no op on M
             sampling.draw_root = 5;
             if (c.masked) sampling.suppress_mask = mask;
             const before = mlx.engine.mlx_ops;
-            const lazy = try sampler.firstTokenSample(&fx.xfm, lg, sampling, fx.xfm.outStream());
+            const lazy = try generate.firstTokenSample(&fx.xfm, lg, sampling, fx.xfm.outStream());
             defer _ = mlx.mlx_array_free(lazy);
             try mlx.check(mlx.mlx_array_eval(lazy));
             var first: i32 = 0;
@@ -5647,7 +5649,7 @@ test "dsv41 engine: a request's first token and every serial step put no op on M
             try testing.expectEqual(before, mlx.engine.mlx_ops);
         }
         try fx.xfm.resetCache();
-        var gen = try Generator.initWithOptions(io, a, &fx.xfm, &tok, prompt, 12, c.sampling, &.{}, c.opts);
+        var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, &tok, prompt, 12, c.sampling, &.{}, c.opts);
         defer gen.deinit(a);
         if (c.masked) gen.sampling.suppress_mask = mask;
         _ = try opsOver(&gen, a, 2);
@@ -5670,7 +5672,7 @@ test "dsv41 engine: a DSpark round with penalties puts no op on MLX (DSV41_STQ_T
     };
     for (cases) |c| {
         try fx.xfm.resetCache();
-        var gen = try Generator.initWithOptions(io, a, &fx.xfm, &tok, prompt, 30, c, &.{}, .{ .drafter_enabled = true });
+        var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, &tok, prompt, 30, c, &.{}, .{ .drafter_enabled = true });
         defer gen.deinit(a);
         gen.drafter_diag = .sweep;
         if (try gen.nextDrafterRound(a)) |r| a.free(r.tokens);
@@ -5711,7 +5713,7 @@ test "dsv41 engine: a seeded sampled request takes the adaptive widths and copy 
     for ([_]bool{ true, false }, &widths, &drafted, &plain_steps) |dear, *hist, *d, *plain| {
         checked = if (dear) "tokens under a dear cost model" else "tokens under a cheap cost model";
         try fx.xfm.resetCache();
-        var gen = try Generator.initWithOptions(io, a, &fx.xfm, &tok, prompt, want, seeded, &.{}, .{ .drafter_enabled = true });
+        var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, &tok, prompt, want, seeded, &.{}, .{ .drafter_enabled = true });
         defer gen.deinit(a);
         gen.drafter_policy.cost = if (dear) .{ .plain_ms = 900, .step_ms = 3, .draft_ms = 1, .prior = 3 } else .{ .plain_ms = 5, .step_ms = 40, .draft_ms = 1, .prior = 40 };
         gen.drafter_timing = gen.drafter_policy.cost;
@@ -5740,7 +5742,7 @@ test "dsv41 engine: a seeded sampled request takes the adaptive widths and copy 
     @memcpy(ctx[prompt.len..][0..fixed.items.len], fixed.items);
     @memcpy(ctx[prompt.len + fixed.items.len ..], prompt);
     try fx.xfm.resetCache();
-    var gen = try Generator.initWithOptions(io, a, &fx.xfm, &tok, prompt, want, seeded, &.{}, .{ .drafter_enabled = true, .lookup_prompt = ctx });
+    var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, &tok, prompt, want, seeded, &.{}, .{ .drafter_enabled = true, .lookup_prompt = ctx });
     defer gen.deinit(a);
     gen.drafter_copy = true;
     var got: std.ArrayList(u32) = .empty;
@@ -5855,7 +5857,7 @@ test "dsv41 engine: a serial step refused at any of its pool buffers leaks nothi
             sampling: SamplingParams,
             fn run(q: @This()) anyerror!void {
                 try q.fx.xfm.resetCache();
-                var gen = try Generator.initWithOptions(std.Io.Threaded.global_single_threaded.io(), testing.allocator, &q.fx.xfm, q.t, q.ids, 12, q.sampling, &.{}, .{ .skip_lazy_preforward = true });
+                var gen = try prefill_job.initWithOptions(std.Io.Threaded.global_single_threaded.io(), testing.allocator, &q.fx.xfm, q.t, q.ids, 12, q.sampling, &.{}, .{ .skip_lazy_preforward = true });
                 defer gen.deinit(testing.allocator);
                 for (0..3) |_| _ = (try gen.next(testing.allocator)).?;
                 // A recording counts from an arm: the fourth step's asks alone.
@@ -5915,7 +5917,7 @@ test "dsv41 engine: a DSpark round refused at any of its pool buffers leaks noth
         fn third(q: @This(), point: ?mlx.FaultSites.SitePoint) !bool {
             const al = testing.allocator;
             try q.fx.xfm.resetCache();
-            var gen = try Generator.initWithOptions(std.Io.Threaded.global_single_threaded.io(), al, &q.fx.xfm, q.tok, q.prompt, 64, .{ .temperature = 0.0 }, &.{}, .{ .drafter_enabled = true, .skip_lazy_preforward = true });
+            var gen = try prefill_job.initWithOptions(std.Io.Threaded.global_single_threaded.io(), al, &q.fx.xfm, q.tok, q.prompt, 64, .{ .temperature = 0.0 }, &.{}, .{ .drafter_enabled = true, .skip_lazy_preforward = true });
             defer gen.deinit(al);
             gen.drafter_diag = .{ .rows = q.width };
             for (0..2) |_| {
@@ -6753,7 +6755,7 @@ test "dsv41 engine: the round meter accounts for the served dispatches and waits
     defer tok.deinit();
     var buf: [48]u32 = undefined;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var gen = try Generator.initWithOptions(io, a, &fx.xfm, &tok, fx.prompt(&buf)[0..40], 32, .{ .temperature = 0 }, &.{}, .{ .drafter_enabled = true });
+    var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, &tok, fx.prompt(&buf)[0..40], 32, .{ .temperature = 0 }, &.{}, .{ .drafter_enabled = true });
     defer gen.deinit(a);
     for ([_]u8{ 1, 3, 3 }, [_]bool{ false, false, true }) |width, fence| {
         gen.drafter_diag = .{ .rows = width };
@@ -6814,7 +6816,7 @@ test "dsv41 engine: a full stage block found in history verifies its continuatio
     const greedy = SamplingParams{ .temperature = 0 };
     var serial: [24]u32 = undefined;
     {
-        var probe = try Generator.initWithOptions(io, a, &fx.xfm, &tok, prompt, serial.len, greedy, &.{}, .{ .drafter_enabled = true });
+        var probe = try prefill_job.initWithOptions(io, a, &fx.xfm, &tok, prompt, serial.len, greedy, &.{}, .{ .drafter_enabled = true });
         defer probe.deinit(a);
         var draft = try dsv41_serving.dsv41DraftImpl(&fx.xfm, &probe.ctx, probe.next_token_id);
         defer draft.deinit();
@@ -6836,7 +6838,7 @@ test "dsv41 engine: a full stage block found in history verifies its continuatio
         .{ .allow = true, .shallow = true, .drafts = 1 },
     }) |case| {
         try fx.xfm.resetCache();
-        var gen = try Generator.initWithOptions(io, a, &fx.xfm, &tok, prompt, serial.len, greedy, &.{}, .{ .drafter_enabled = true, .lookup_prompt = lookup[0 .. 2 * block + 3] });
+        var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, &tok, prompt, serial.len, greedy, &.{}, .{ .drafter_enabled = true, .lookup_prompt = lookup[0 .. 2 * block + 3] });
         defer gen.deinit(a);
         gen.drafter_copy = case.allow;
         if (case.shallow) {

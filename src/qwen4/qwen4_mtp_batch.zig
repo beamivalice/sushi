@@ -3,10 +3,12 @@ const qwen4_forward = @import("qwen4_forward.zig");
 const mlx = @import("../mlx.zig");
 const arch_cooler = @import("../arch/cooler.zig");
 const generate = @import("../generate.zig");
+const mtp_policy = @import("../mtp_policy.zig");
 const mtp_round = @import("../mtp_round.zig");
+const spec_types = @import("../spec_types.zig");
 const sampler = @import("../sampler.zig");
 const Generator = generate.Generator;
-const MtpPreDraft = mtp_round.MtpPreDraft;
+const MtpPreDraft = spec_types.MtpPreDraft;
 
 /// Chains `[from, to)` of every request, one head forward per step. Rows are row-axis stacked, so no request may
 /// carry M-RoPE positions (the caller sends those down the solo build).
@@ -121,15 +123,15 @@ pub fn build(gens: []const *Generator, chains: []MtpPreDraft, from: u32, to: u32
             for (gens, chains, 0..) |g, *c, k| {
                 const glue = try arch_cooler.beginGlue(xfm);
                 errdefer glue.abort();
-                const draft_sampling = g.mtpDraftSampling();
+                const draft_sampling = mtp_policy.mtpDraftSampling(g);
                 if (c.q_probs) |slots| {
-                    const prop = try sampler.logitsStepProposal(outs[k].logits, g.mtpSamplingDraw(draft_sampling), xfm.s);
+                    const prop = try sampler.logitsStepProposal(outs[k].logits, mtp_round.mtpSamplingDraw(g, draft_sampling), xfm.s);
                     slots[i] = prop.q;
                     c.n_qp = i + 1;
                     c.draft_arrs[i] = prop.id;
                     try glue.keep(&slots[i]);
                 } else {
-                    c.draft_arrs[i] = try sampler.sampleTokenLazy(outs[k].logits, g.mtpDraftDraw(draft_sampling, i), xfm.s);
+                    c.draft_arrs[i] = try sampler.sampleTokenLazy(outs[k].logits, mtp_round.mtpDraftDraw(g, draft_sampling, i), xfm.s);
                 }
                 c.n_drafted = i + 1;
                 if (c.conf_arrs != null and i < c.plan.m_lo) {

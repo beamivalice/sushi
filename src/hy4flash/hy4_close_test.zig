@@ -10,6 +10,7 @@ const hy4_contract = @import("hy4_contract.zig");
 const hy4_held = @import("hy4_held.zig");
 const sampler = @import("../sampler.zig");
 const Generator = @import("../generate.zig").Generator;
+const prefill_job = @import("../prefill_job.zig");
 const Tokenizer = @import("../tokenizer.zig").Tokenizer;
 const arch_handle = @import("../arch/handle.zig");
 
@@ -45,7 +46,7 @@ fn generated(ld: *contract.Load, prompt: []const u32, n: u32, sampling: sampler.
     const before = core.stats().closed_asks;
     var out: Said = .{};
     errdefer out.deinit();
-    var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, prompt, n, sampling, &.{}, opts);
+    var gen = try prefill_job.initWithOptions(io, a, ld.xfm, &tok, prompt, n, sampling, &.{}, opts);
     defer gen.deinit(a);
     if (opts.drafter_enabled) {
         while (try gen.nextDrafterRound(a)) |r| {

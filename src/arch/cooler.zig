@@ -11,6 +11,7 @@ const registry = @import("registry.zig");
 const model_mod = @import("../model.zig");
 const cooler_side = @import("../cooler_side.zig");
 const generate = @import("../generate.zig");
+const decode_constraints = @import("../decode_constraints.zig");
 const sampler = @import("../sampler.zig");
 const sampler_draw = @import("../sampler_draw.zig");
 const sample_arena = @import("../tensor/plan/sample_arena.zig");
@@ -403,7 +404,7 @@ test "cooler: sampleRowsBatchable checks emptiness, seeds, homogeneity, constrai
     g1.generated_ids.clearRetainingCapacity();
 
     // Any constrained slot (on Generator.sampling or direct SamplingParams) disqualifies batched sampling.
-    var dummy_constraint: generate.Constraint = undefined;
+    var dummy_constraint: decode_constraints.Constraint = undefined;
     g0.sampling.constraint = &dummy_constraint;
     try t.expect(!sampleRowsBatchable(&gens, &homo));
     g0.sampling.constraint = null;

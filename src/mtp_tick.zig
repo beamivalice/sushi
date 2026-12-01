@@ -30,6 +30,8 @@ const scheduler_mod = @import("scheduler.zig");
 const slot_outcome = @import("slot_outcome.zig");
 const mtp_round = @import("mtp_round.zig");
 const mtp_policy = @import("mtp_policy.zig");
+const spec_types = @import("spec_types.zig");
+const decode_constraints = @import("decode_constraints.zig");
 const LoopAction = scheduler_mod.LoopAction;
 const Scheduler = scheduler_mod.Scheduler;
 const Slot = scheduler_mod.Slot;
@@ -57,10 +59,10 @@ pub fn plannerShape(slots: []const *Slot, widths: []const u8) group_cost_mod.Gro
         if (width == 0) {
             shape.rows[i] = group_cost_mod.GroupShape.row(0, 0, 0, kv, 0, 0, group_cost_mod.GroupShape.samplingMode(false, false, false, !sampler.isGreedyTemperature(gen.sampling.temperature)));
         } else {
-            const off = Generator.mtpRoundOff0(gen.mtp_hist_stash, gen.mtp_cache.?.step());
+            const off = spec_types.mtpRoundOff0(gen.mtp_hist_stash, gen.mtp_cache.?.step());
             const history = 1 + if (gen.mtp_hist_stash) |stash| stash.n else @as(usize, 0);
             shape.head_format = cacheCostFormat(arch_state.headCache(&xfm.arch_state).?.config);
-            shape.rows[i] = group_cost_mod.GroupShape.row(width, width, width, kv, @intCast(xfm.spec.round_cost.bucketOf(@intCast(off))), @intCast(@min(history, round_cost_mod.MAX_WIDTH + 2)), gen.mtpPlannerMode());
+            shape.rows[i] = group_cost_mod.GroupShape.row(width, width, width, kv, @intCast(xfm.spec.round_cost.bucketOf(@intCast(off))), @intCast(@min(history, round_cost_mod.MAX_WIDTH + 2)), mtp_policy.mtpPlannerMode(gen));
         }
     }
     return shape;
@@ -518,7 +520,7 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
     if (entry == .drain) {
         for (active, rows[0..active.len]) |slot, row| {
             const gen = &slot.legacy_gen.?;
-            if (gen.mtp != null) try gen.mtpDetachHead(slot.allocator, true);
+            if (gen.mtp != null) try mtp_round.mtpDetachHead(gen, slot.allocator, true);
             if (row.cap > 0) gen.mtp_planner_owned = true;
             const dec = slot.ensureDecoding();
             dec.planner_plain_transition = true;
@@ -587,7 +589,7 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
         const gen = &slot.legacy_gen.?;
         const dec = slot.ensureDecoding();
         dec.planner_plain_transition = gen.mtp_hist_stash != null or gen.mtp_pre_draft != null or prime;
-        if (gen.mtp != null) try gen.mtpDetachHead(slot.allocator, true);
+        if (gen.mtp != null) try mtp_round.mtpDetachHead(gen, slot.allocator, true);
         dec.mtp_plain_tick = execution.capture[row];
         plains[i] = slot;
     }
@@ -642,7 +644,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
     };
     var tick_sw = io_util.Stopwatch.init(group[0].io);
     var gens: [MAX_BATCH_GROUP]*generate_mod.Generator = undefined;
-    var chains: [MAX_BATCH_GROUP]mtp_round.MtpPreDraft = undefined;
+    var chains: [MAX_BATCH_GROUP]spec_types.MtpPreDraft = undefined;
     var opens: [MAX_BATCH_GROUP]mtp_round.MtpRoundOpen = undefined;
     var live: [MAX_BATCH_GROUP]*Slot = undefined;
     var n: usize = 0;
@@ -658,7 +660,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
         gen.mtp_group_cap = 0;
         capMtpRoundToThinkBound(gen);
         gen.mtp_batch_head = true;
-        const begun = gen.mtpRoundBegin(slot.allocator) catch |e| {
+        const begun = mtp_round.mtpRoundBegin(gen, slot.allocator) catch |e| {
             gen.mtp_batch_head = false;
             slot.markError(mlx.settledErrorName(e));
             continue;
@@ -668,7 +670,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
             .verify => |st_in| {
                 var state = st_in;
                 defer state.deinit(slot.allocator);
-                gen.mtpRoundVerify(&state) catch |e| {
+                mtp_round.mtpRoundVerify(gen, &state) catch |e| {
                     slot.markError(mlx.settledErrorName(e));
                     continue;
                 };
@@ -707,12 +709,12 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
     }
 
     sch.noteJoinedForward(n);
-    const chain_lap = mtp_policy.SubLap.start(generate_mod.Generator.mtpTraceOn(), live[0].io);
-    generate_mod.Generator.mtpChainBuildBatched(gens[0..n], chains[0..n], 0, depth) catch |e| return failRows(live[0..n], e);
+    const chain_lap = mtp_policy.SubLap.start(mtp_policy.mtpTraceOn(), live[0].io);
+    mtp_round.mtpChainBuildBatched(gens[0..n], chains[0..n], 0, depth) catch |e| return failRows(live[0..n], e);
     // Dispatched before the verify build so the chain's GPU time covers the build.
-    generate_mod.Generator.mtpChainDispatchBatched(chains[0..n]) catch |e| return failRows(live[0..n], e);
+    mtp_round.mtpChainDispatchBatched(chains[0..n]) catch |e| return failRows(live[0..n], e);
     if (chain_lap.read()) |chain_ns| {
-        for (gens[0..n]) |gen| gen.mtpTraceSub(.chain, chain_ns);
+        for (gens[0..n]) |gen| mtp_policy.mtpTraceSub(gen, .chain, chain_ns);
     }
 
     const taken = n;
@@ -727,7 +729,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
     };
     for (0..taken) |i| {
         opens[i].chain = chains[i];
-        states[vn] = gens[i].mtpRoundContinue(live[i].allocator, opens[i]) catch |e| {
+        states[vn] = mtp_round.mtpRoundContinue(gens[i], live[i].allocator, opens[i]) catch |e| {
             live[i].markError(mlx.settledErrorName(e));
             continue;
         };
@@ -739,8 +741,8 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
 
     var sts: [MAX_BATCH_GROUP]*mtp_round.MtpRoundState = undefined;
     for (states[0..vn], 0..) |*st, i| sts[i] = st;
-    if (generate_mod.Generator.mtpGroupVerify(vgens[0..vn], sts[0..vn])) |_| {
-        generate_mod.Generator.mtpGroupAccept(vgens[0..vn], sts[0..vn]) catch |e| return failRows(vlive[0..vn], e);
+    if (mtp_round.mtpGroupVerify(vgens[0..vn], sts[0..vn])) |_| {
+        mtp_round.mtpGroupAccept(vgens[0..vn], sts[0..vn]) catch |e| return failRows(vlive[0..vn], e);
     } else |e| return failRows(vlive[0..vn], e);
     for (states[0..vn], vgens[0..vn], vlive[0..vn]) |*st, gen, slot| {
         if (slot.state == .errored) continue;
@@ -821,14 +823,14 @@ fn observeGroupRound(live: []*Slot, states: []const mtp_round.MtpRoundState, exp
 fn recordRound(table: *group_cost_mod.Table, key: group_cost_mod.GroupShape, ms: f32, emitted: []const u32, rows: []const *Slot) void {
     const verdict = table.observeShape(key, ms, emitted, .round);
     if (verdict != .folded and verdict != .reseeded) return;
-    for (rows) |slot| slot.legacy_gen.?.mtpPlannerProbeRecorded();
+    for (rows) |slot| mtp_policy.mtpPlannerProbeRecorded(&slot.legacy_gen.?);
 }
 
 /// One verify forward for a whole group: ragged rows ride the row-axis form, equal-lane
 /// trunks the merged padded forward, one row a solo round.
 /// Finish one row's round and publish it; a failed finish errors the slot instead.
 fn mtpFinishPublish(sch: *Scheduler, slot: *Slot, gen: *Generator, st: *mtp_round.MtpRoundState) void {
-    const r = gen.mtpRoundFinish(slot.allocator, st) catch |e| {
+    const r = mtp_round.mtpRoundFinish(gen, slot.allocator, st) catch |e| {
         slot.markError(mlx.settledErrorName(e));
         return;
     };
@@ -907,7 +909,7 @@ test "a fired thinking bound keeps an MTP slot speculating and the answer in MTP
     if (comptime !@import("arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
     var t: trunk.Trunk = undefined;
     var forced = [_]u32{7};
-    var tb = mtp_plan.ThinkBound{ .budget = 4, .opener_id = null, .closer_id = 7, .forced = &forced, .in_think = true, .fired = true };
+    var tb = decode_constraints.ThinkBound{ .budget = 4, .opener_id = null, .closer_id = 7, .forced = &forced, .in_think = true, .fired = true };
     var gen: Generator = undefined;
     gen.sampling = .{ .think_bound = &tb };
     gen.think_closed_by_loop = false;
@@ -934,7 +936,7 @@ test "an MTP round never accepts past the position serial decode closes the thou
     // Serial decode fires when the thought holds `budget` tokens; a round emits t1 plus its accepted drafts.
     for ([_]u32{ 1, 2, 3, 9, 48 }) |budget| {
         for ([_]u32{ 0, 1, 2, 3, 5, 8 }) |accept_every| {
-            var tb = mtp_plan.ThinkBound{ .budget = budget, .opener_id = null, .closer_id = 99, .forced = &.{99}, .in_think = true };
+            var tb = decode_constraints.ThinkBound{ .budget = budget, .opener_id = null, .closer_id = 99, .forced = &.{99}, .in_think = true };
             var emitted: u32 = 0;
             var rounds: u32 = 0;
             while (!tb.due()) : (rounds += 1) {
@@ -948,7 +950,7 @@ test "an MTP round never accepts past the position serial decode closes the thou
             try testing.expectEqual(budget, emitted);
         }
     }
-    var tb = mtp_plan.ThinkBound{ .budget = 5, .opener_id = null, .closer_id = 9, .forced = &.{9}, .in_think = true, .count = 4 };
+    var tb = decode_constraints.ThinkBound{ .budget = 5, .opener_id = null, .closer_id = 9, .forced = &.{9}, .in_think = true, .count = 4 };
     try testing.expectEqual(@as(?u32, 1), tb.room());
     try testing.expectEqual(@as(?u32, null), mtp_plan.mtpDraftCapForRoom(1));
     try testing.expectEqual(@as(?u32, 3), mtp_plan.mtpDraftCapForRoom(4));
@@ -960,7 +962,7 @@ test "an MTP round never accepts past the position serial decode closes the thou
 }
 
 test "the last thought token before the bound runs serial, wider rooms cap the drafts" {
-    var tb = mtp_plan.ThinkBound{ .budget = 5, .opener_id = null, .closer_id = 9, .forced = &.{9}, .in_think = true, .count = 4 };
+    var tb = decode_constraints.ThinkBound{ .budget = 5, .opener_id = null, .closer_id = 9, .forced = &.{9}, .in_think = true, .count = 4 };
     var gen: Generator = undefined;
     gen.sampling = .{ .think_bound = &tb };
     gen.mtp_group_cap = 0;
@@ -980,7 +982,7 @@ test "the last thought token before the bound runs serial, wider rooms cap the d
 }
 
 test "a group's row cap and the thought room both bound a round's drafts" {
-    var tb = mtp_plan.ThinkBound{ .budget = 12, .opener_id = null, .closer_id = 9, .forced = &.{9}, .in_think = true, .count = 1 };
+    var tb = decode_constraints.ThinkBound{ .budget = 12, .opener_id = null, .closer_id = 9, .forced = &.{9}, .in_think = true, .count = 1 };
     var gen: Generator = undefined;
     gen.sampling = .{ .think_bound = &tb };
     // Room 11 leaves the group's row cap of 3 in force.
@@ -997,7 +999,7 @@ test "a group's row cap and the thought room both bound a round's drafts" {
 }
 
 test "a planner row never gets more drafts than its thought room" {
-    var tb = mtp_plan.ThinkBound{ .budget = 20, .opener_id = null, .closer_id = 9, .forced = &.{9}, .in_think = true, .count = 0 };
+    var tb = decode_constraints.ThinkBound{ .budget = 20, .opener_id = null, .closer_id = 9, .forced = &.{9}, .in_think = true, .count = 0 };
     var gen: Generator = undefined;
     gen.mtp_depth = 4;
     gen.mtp_depth_current = 4;
@@ -1020,7 +1022,7 @@ test "a planner row never gets more drafts than its thought room" {
 test "a plain batched tick checks the thinking budget before its rows forward" {
     // A thought past its budget with no room left to close it: the bound fires, the slot decodes on.
     const forced = [_]u32{ 9, 7 };
-    var tb = mtp_plan.ThinkBound{ .budget = 2, .opener_id = 5, .closer_id = 7, .forced = &forced, .in_think = false };
+    var tb = decode_constraints.ThinkBound{ .budget = 2, .opener_id = 5, .closer_id = 7, .forced = &forced, .in_think = false };
     var ids: std.ArrayList(u32) = .empty;
     defer ids.deinit(testing.allocator);
     try ids.appendSlice(testing.allocator, &.{ 5, 11, 12, 13 });
@@ -1588,7 +1590,7 @@ test "loop recovery: a loop inside an open think block closes the thought once" 
     const OPEN: u32 = 10;
     const CLOSE: u32 = 11;
     const forced = [_]u32{ 30, 31, CLOSE, 32 };
-    var tb = mtp_plan.ThinkBound{ .budget = std.math.maxInt(u32), .opener_id = OPEN, .closer_id = CLOSE, .forced = &forced, .in_think = true };
+    var tb = decode_constraints.ThinkBound{ .budget = std.math.maxInt(u32), .opener_id = OPEN, .closer_id = CLOSE, .forced = &forced, .in_think = true };
     var ids: std.ArrayList(u32) = .empty;
     defer ids.deinit(testing.allocator);
     try ids.appendSlice(testing.allocator, &.{ 5, 6 });
@@ -1605,11 +1607,11 @@ test "loop recovery: an answer-side loop is still cut, a thought the prompt open
     const OPEN: u32 = 10;
     const CLOSE: u32 = 11;
     const forced = [_]u32{ 30, CLOSE, 32 };
-    var tb = mtp_plan.ThinkBound{ .budget = std.math.maxInt(u32), .opener_id = OPEN, .closer_id = CLOSE, .forced = &forced, .in_think = true };
+    var tb = decode_constraints.ThinkBound{ .budget = std.math.maxInt(u32), .opener_id = OPEN, .closer_id = CLOSE, .forced = &forced, .in_think = true };
     const closed = [_]u32{ 5, 6, CLOSE, 7, 8 };
     try testing.expectEqual(LoopAction.cut, loopRecoveryAction(&tb, &closed, 5, 4096, false));
 
-    var reopened = mtp_plan.ThinkBound{ .budget = std.math.maxInt(u32), .opener_id = OPEN, .closer_id = CLOSE, .forced = &forced, .in_think = false };
+    var reopened = decode_constraints.ThinkBound{ .budget = std.math.maxInt(u32), .opener_id = OPEN, .closer_id = CLOSE, .forced = &forced, .in_think = false };
     const inside = [_]u32{ 7, OPEN, 5, 6 };
     try testing.expectEqual(LoopAction.close_thought, loopRecoveryAction(&reopened, &inside, 4, 4096, false));
 }

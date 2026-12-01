@@ -404,7 +404,7 @@ test "hy4 request: a drafting slot rides rows only on a batching load, unconstra
     const gen = &slot.legacy_gen.?;
     try testing.expect(gen.drafter_on);
     try testing.expectEqual(sched.TickClass.rows_company, sched.tickClass(slot));
-    var con: @import("../generate.zig").Constraint = undefined;
+    var con: @import("../decode_constraints.zig").Constraint = undefined;
     slot.sampling.constraint = &con;
     try testing.expectEqual(sched.TickClass.none, sched.tickClass(slot));
     slot.sampling.constraint = null;

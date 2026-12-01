@@ -6,7 +6,6 @@ const glm5_flags = @import("glm5_flags.zig");
 const glm5_state = @import("glm5_state.zig");
 const arch_state = @import("../arch/arch_state.zig");
 const tokenizer_mod = @import("../tokenizer.zig");
-const generate_mod = @import("../generate.zig");
 const glm5_generate = @import("glm5_generate.zig");
 const model_mod = @import("../model.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
@@ -24,7 +23,7 @@ const dflash_mod = @import("../dflash.zig");
 const glm5_forward_mod = @import("glm5_forward.zig");
 const DflashModel = dflash_mod.DflashModel;
 const LoadedModel = model_registry_mod.LoadedModel;
-const mtp_plan = @import("../mtp_plan.zig");
+const decode_constraints = @import("../decode_constraints.zig");
 const sampler = @import("../sampler.zig");
 const testing = std.testing;
 const scheduler_mod = @import("../scheduler.zig");
@@ -355,10 +354,10 @@ test "glmNativeDflashArmed: eligible greedy/sampled requests arm it, constrained
     try t.expect(!glmNativeDflashArmed(true, false, true, .{ .temperature = 0 }));
     try t.expect(!glmNativeDflashArmed(true, true, false, .{ .temperature = 0 }));
 
-    var constraint: generate_mod.Constraint = undefined;
+    var constraint: decode_constraints.Constraint = undefined;
     try t.expect(!glmNativeDflashArmed(true, true, true, .{ .temperature = 0, .constraint = &constraint }));
     try t.expect(!glmNativeDflashArmed(true, true, true, .{ .temperature = 0, .presence_penalty = 1 }));
-    var think_bound: mtp_plan.ThinkBound = undefined;
+    var think_bound: decode_constraints.ThinkBound = undefined;
     try t.expect(!glmNativeDflashArmed(true, true, true, .{ .temperature = 0, .think_bound = &think_bound }));
 }
 

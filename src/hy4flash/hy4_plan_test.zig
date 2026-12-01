@@ -437,7 +437,6 @@ fn oneRound(a: std.mem.Allocator, m: anytype, ids: []const u32, p: usize, rows: 
 /// checked against what it ran: its draft, its verify and its verdict's draw; a round that kept fewer rows than it
 /// verified keeps them in place (`Model.keepRows`), running no replay.
 fn servedRounds(a: std.mem.Allocator, ld: *contract.Load, prompt: []const u32, n: u32, rows: u8, planned: bool, out: *std.ArrayList(u8)) !void {
-    const Generator = @import("../generate.zig").Generator;
     const m = ld.xfm.arch_state.hy4flash.model.?;
     const saved = m.plans;
     if (!planned) m.plans = null;
@@ -445,7 +444,7 @@ fn servedRounds(a: std.mem.Allocator, ld: *contract.Load, prompt: []const u32, n
     var tok = @import("../tokenizer.zig").Tokenizer.initEmpty(a);
     defer tok.deinit();
     try ld.xfm.resetCache();
-    var gen = try Generator.initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, ld.xfm, &tok, prompt, n, .{ .temperature = 0.0 }, &.{}, .{ .drafter_enabled = true });
+    var gen = try @import("../prefill_job.zig").initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, ld.xfm, &tok, prompt, n, .{ .temperature = 0.0 }, &.{}, .{ .drafter_enabled = true });
     defer gen.deinit(a);
     gen.drafter_diag = .{ .rows = rows };
     var rounds: u64 = 0;

@@ -118,7 +118,6 @@ const begin = shared.begin;
 const Case = shared.Case;
 const trunk_mod = @import("../trunk.zig");
 const tokenizer_mod = @import("../tokenizer.zig");
-const generate = @import("../generate.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const test_support = @import("../test_support.zig");
 const dsv41_serving = @import("dsv41_serving.zig");
@@ -200,7 +199,7 @@ const Served = struct {
     fn tokens(self: *Served) ![]u32 {
         const a = self.a;
         try self.xfm.resetCache();
-        var gen = try generate.Generator.initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, &self.xfm, &self.tok, self.ids[0..30], 24, .{ .temperature = 0.0 }, &.{}, .{ .drafter_enabled = true });
+        var gen = try @import("../prefill_job.zig").initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, &self.xfm, &self.tok, self.ids[0..30], 24, .{ .temperature = 0.0 }, &.{}, .{ .drafter_enabled = true });
         defer gen.deinit(a);
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(a);

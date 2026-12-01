@@ -8,6 +8,7 @@ const json_text = @import("json_text.zig");
 const trunk = @import("trunk.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const generate_mod = @import("generate.zig");
+const decode_constraints = @import("decode_constraints.zig");
 const chat_mod = @import("chat.zig");
 const tool_calls_mod = @import("tool_calls.zig");
 const think_tags = @import("think_tags.zig");
@@ -622,7 +623,7 @@ pub fn handleAnthropicMessages(
     // Grammar-constrained sampling for `output_config.format` json_schema —
     // the chat-completions block, same lifetime rule: the SchemaConstraint
     // must NOT be moved (the embedded Constraint holds pointers into it).
-    var sc: generate_mod.SchemaConstraint = undefined;
+    var sc: decode_constraints.SchemaConstraint = undefined;
     var sc_init = false;
     defer if (sc_init) sc.deinit();
     if (output_cfg.schema) |sv| {
@@ -1063,7 +1064,7 @@ fn handleAnthropicNonStreaming(
     const settled = try reply_mod.settle(allocator, generation_stream.generatedOf(&result), .{
         .reading = reading,
         .stops = stop_sequences,
-        .normalize = !generate_mod.payloadRouted(sampling.constraint),
+        .normalize = !decode_constraints.payloadRouted(sampling.constraint),
         .has_tools = has_tools,
         .tools_json = tools_json,
         .allow_parallel = allow_parallel_tools,
@@ -1305,7 +1306,7 @@ fn handleAnthropicStreaming(
 
     const prompt_opened_think = promptOpensThink(allocator, tok, prompt_ids);
     const reading = generation_stream.replyReading(tok, sampling);
-    const constrained_proto = generate_mod.payloadRouted(sampling.constraint);
+    const constrained_proto = decode_constraints.payloadRouted(sampling.constraint);
     const dialect: ?tool_syntax.Dialect = if (has_tools) (if (lm.chat_config) |cc| try chat_mod.callDialect(allocator, cc) else null) else null;
 
     var rs = reply_stream.ReplyStream.init(.{

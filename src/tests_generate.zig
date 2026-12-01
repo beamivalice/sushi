@@ -27,6 +27,7 @@ test {
     _ = @import("mtp_policy.zig");
     _ = @import("mtp_round.zig");
     _ = @import("mtp_tick.zig");
+    _ = @import("prefill_job.zig");
     _ = @import("prefill_plan.zig");
     _ = @import("restore_dump.zig");
     _ = @import("row_store.zig");
@@ -39,6 +40,7 @@ test {
     _ = @import("scheduler/token_sink.zig");
     _ = @import("slot_admission.zig");
     _ = @import("slot_outcome.zig");
+    _ = @import("spec_types.zig");
     _ = @import("ssm_cache.zig");
     _ = @import("trunk_helpers_test.zig");
     _ = @import("trunk_stq.zig");

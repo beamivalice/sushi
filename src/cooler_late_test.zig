@@ -23,10 +23,11 @@ const serialWith = contract.serialWith;
 /// compile no kernel after the load's served warm.
 fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
     const a = testing.allocator;
-    const G = @import("generate.zig").Generator;
+    const mtp_policy = @import("mtp_policy.zig");
+    const prefill_job = @import("prefill_job.zig");
     var cooler: Load = undefined;
     try cooler.prepare(C, dir, true);
-    const verify_cap: ?usize = if (@hasDecl(C, "specTokens")) G.mtpVerifyDraftsMax(&cooler.config) else null;
+    const verify_cap: ?usize = if (@hasDecl(C, "specTokens")) mtp_policy.mtpVerifyDraftsMax(&cooler.config) else null;
     const warms = @import("cooler_warm.zig").runs_for_test;
     try cooler.loadServedWith(dir, verify_cap);
     defer _ = cooler.close();
@@ -78,8 +79,8 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
     // 2. Widest chunk and past-budget sparse-indexer checks (when the arch has an indexer budget).
     const budget: usize = cooler.config.indexer_budget;
     if (budget > 0) {
-        const depth_cap = @import("mtp_policy.zig").mtpDepthCapForProfile(0, true, .generic);
-        const widest = @min(@max(depth_cap, G.mtpLookupDraftCap(&cooler.config)), G.mtpVerifyDraftsMax(&cooler.config));
+        const depth_cap = mtp_policy.mtpDepthCapForProfile(0, true, .generic);
+        const widest = @min(@max(depth_cap, mtp_policy.mtpLookupDraftCap(&cooler.config)), mtp_policy.mtpVerifyDraftsMax(&cooler.config));
         // A chunk of 4096 rows is what a short prompt's request takes; a cycle of 61 tokens is what prompt lookup drafts.
         const wide = try a.alloc(u32, 4097);
         defer a.free(wide);
@@ -134,7 +135,7 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
 
             {
                 const policy = @import("mtp_policy.zig");
-                var plans: [64]policy.MtpRoundPlan = undefined;
+                var plans: [64]@import("spec_types.zig").MtpRoundPlan = undefined;
                 policy.warm_plans = policy.everyPlan(&plans, widest);
                 defer policy.warm_plans = &.{};
                 const turn = arch_handle.turnFor(cooler.h, &cooler.config);
@@ -252,7 +253,7 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
         var tok = @import("tokenizer.zig").Tokenizer.initEmpty(a);
         defer tok.deinit();
         try cooler.xfm.resetCache();
-        var job = try G.PrefillJob.init(io, a, cooler.xfm, &tok, prompt, 2, .{ .temperature = 0 }, &.{}, .{ .pinned_prefill_chunk = cooler.config.static_prefill_chunk });
+        var job = try prefill_job.PrefillJob.init(io, a, cooler.xfm, &tok, prompt, 2, .{ .temperature = 0 }, &.{}, .{ .pinned_prefill_chunk = cooler.config.static_prefill_chunk });
         defer job.deinit();
         while (try job.step(beside) == .more) {}
         var gen = try job.finish();
@@ -286,7 +287,7 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
             var tok = @import("tokenizer.zig").Tokenizer.initEmpty(a);
             defer tok.deinit();
             try cooler.xfm.resetCache();
-            var job = try G.PrefillJob.init(io, a, cooler.xfm, &tok, prompt, 4, .{ .temperature = 0 }, &.{}, .{ .pinned_prefill_chunk = chunk });
+            var job = try @import("prefill_job.zig").PrefillJob.init(io, a, cooler.xfm, &tok, prompt, 4, .{ .temperature = 0 }, &.{}, .{ .pinned_prefill_chunk = chunk });
             defer job.deinit();
             while (try job.step(chunk) == .more) {}
             var gen = try job.finish();
@@ -335,7 +336,6 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
 /// served warm must pre-compile `gatherQsa256` before the seal.
 fn checkLateDenseFollowUp(comptime C: type, dir: []const u8, ids: []const u32) !void {
     const a = testing.allocator;
-    const G = @import("generate.zig").Generator;
     const qsa_gather = @import("qwen4/qwen4_qsa_gather.zig");
     const prev_nax = qsa_gather.qsa_nax_override;
     qsa_gather.qsa_nax_override = false;
@@ -343,7 +343,7 @@ fn checkLateDenseFollowUp(comptime C: type, dir: []const u8, ids: []const u32) !
     var cooler: Load = undefined;
     try cooler.prepare(C, dir, true);
     cooler.config.overrides.kv_quant = @import("kv_quant.zig").KVQuantConfig.dense;
-    const verify_cap: ?usize = if (@hasDecl(C, "specTokens")) G.mtpVerifyDraftsMax(&cooler.config) else null;
+    const verify_cap: ?usize = if (@hasDecl(C, "specTokens")) @import("mtp_policy.zig").mtpVerifyDraftsMax(&cooler.config) else null;
     try cooler.loadServedWith(dir, verify_cap);
     defer _ = cooler.close();
 
@@ -361,7 +361,7 @@ fn checkLateDenseFollowUp(comptime C: type, dir: []const u8, ids: []const u32) !
     var tok = @import("tokenizer.zig").Tokenizer.initEmpty(a);
     defer tok.deinit();
     try cooler.xfm.resetCache();
-    var job = try G.PrefillJob.init(io, a, cooler.xfm, &tok, prompt, 4, .{ .temperature = 0 }, &.{}, .{ .pinned_prefill_chunk = chunk });
+    var job = try @import("prefill_job.zig").PrefillJob.init(io, a, cooler.xfm, &tok, prompt, 4, .{ .temperature = 0 }, &.{}, .{ .pinned_prefill_chunk = chunk });
     defer job.deinit();
     while (try job.step(chunk) == .more) {}
     var gen = try job.finish();
