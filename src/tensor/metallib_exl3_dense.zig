@@ -19,7 +19,18 @@ fn srcRows(comptime raw: []const u8, comptime is_nax: bool, comptime is_counted:
     if (!custom.is_codegen) return null;
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
-            const tr = try common.transformRowsSource(a, raw, is_nax, is_counted);
+            var tr = try common.transformRowsSource(a, raw, is_nax, is_counted);
+            if (std.mem.eql(u8, raw, project_rows.ROWS_NAX_SOURCE) or
+                std.mem.eql(u8, raw, project_rows.ROWS_NAX_PEND_SOURCE))
+            {
+                tr = try common.replaceOnceAlloc(a, tr, "constexpr uint SGS = 4u * uint(KPH);", "constexpr uint COL_GROUPS = ROW_CAP == 1 ? 8u : 4u;\nconstexpr uint SGS = COL_GROUPS * uint(KPH);");
+                tr = try common.replaceOnceAlloc(a, tr, "constexpr uint TGT = 8u;", "constexpr uint TGT = 2u * COL_GROUPS;");
+                tr = try common.replaceOnceAlloc(a, tr, "const uint col0 = sg & 3u;", "const uint col0 = sg % COL_GROUPS;");
+                tr = try common.replaceOnceAlloc(a, tr, "const uint kslice = sg >> 2u;", "const uint kslice = sg / COL_GROUPS;");
+                tr = try common.replaceOnceAlloc(a, tr, "threadgroup float tgm[PREP_F > PART_F ? PREP_F : PART_F];", std.fmt.comptimePrint("threadgroup float tgm[ROW_CAP == 1 ? {d}u : (PREP_F > PART_F ? PREP_F : PART_F)];", .{@divExact(project_rows.NAX_WIDE_CHUNK, 2)}));
+                tr = try common.replaceOnceAlloc(a, tr, "const uint nb = (c1 - c0) / 8u;\n  threadgroup_barrier(mem_flags::mem_threadgroup);", "const uint nb = (c1 - c0) / 8u;\n  if (ROW_CAP != 1 || c0 != tk0) threadgroup_barrier(mem_flags::mem_threadgroup);");
+                tr = try common.replaceOnceAlloc(a, tr, "threadgroup_barrier(mem_flags::mem_threadgroup);\nfor (uint h", "if constexpr (ROW_CAP != 1) threadgroup_barrier(mem_flags::mem_threadgroup);\nfor (uint h");
+            }
             return common.fcSingleRateNhw(a, tr);
         }
     }.f;
@@ -156,6 +167,7 @@ fn rowsSimdPendFilter(vals: []const CtVal) bool {
     const tgrp = vals[4].int;
     const kph = vals[5].int;
     if (out_t != xt) return false;
+    if (cap == 4 and tgrp == 4 and kph == 4) return out_t == .bfloat16 and y_t == .float32;
     const geom_ok = (cap == 1 and tgrp == 1 and kph == 4) or
         ((cap == 4 or cap == 8) and tgrp == 2 and kph == 4) or
         ((cap == 4 or cap == 8) and tgrp == 4 and kph == 2);
@@ -422,6 +434,7 @@ fn rowsNaxFilter(vals: []const CtVal) bool {
     const cap = vals[2].int;
     const kph = vals[3].int;
     if (y_t != .float32 and y_t != out_t) return false;
+    if (cap == 1) return out_t == .bfloat16 and y_t == .float32 and kph == 1 and vals[4].int == 2;
     if (kph == 1 and cap != 16) return false;
     if (kph == 2 and cap != 16) return false;
     if (kph == 4 and cap != 8 and cap != 16) return false;
@@ -452,6 +465,7 @@ fn rowsNaxPendFilter(vals: []const CtVal) bool {
     if (out_t != xt) return false;
     if (y_t != .float32 and y_t != out_t) return false;
     if (unr != 2) return false;
+    if (cap == 1) return out_t == .bfloat16 and y_t == .float32 and kph == 1;
     if (kph < 4) return cap == 16;
     return cap == 8 or cap == 16;
 }
@@ -486,7 +500,7 @@ pub const rows_nax_specs = [_]KernelSpec{
         .params = &.{
             .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &common.floats },
             .{ .name = "Y", .kind = .io_dtype, .dtypes = &common.floats },
-            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 8, 16 } },
+            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 1, 8, 16 } },
             .{ .name = "KPH", .kind = .ct_int, .ints = &.{ 1, 2, 4 } },
             .{ .name = "UNR", .kind = .ct_int, .ints = &.{ 1, 2 } },
             common.fcInt("NHW"),
@@ -644,7 +658,7 @@ pub const rows_nax_specs = [_]KernelSpec{
             .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &common.floats },
             .{ .name = "XT", .kind = .ct_dtype, .dtypes = &common.floats },
             .{ .name = "Y", .kind = .io_dtype, .dtypes = &common.floats },
-            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 8, 16 } },
+            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 1, 8, 16 } },
             .{ .name = "KPH", .kind = .ct_int, .ints = &.{ 1, 2, 4 } },
             .{ .name = "UNR", .kind = .ct_int, .ints = &.{ 1, 2 } },
             common.fcInt("NHW"),

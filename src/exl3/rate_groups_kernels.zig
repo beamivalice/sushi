@@ -244,7 +244,8 @@ pub const REDUCE_FUSED_PREFILL_BASE: [:0]const u8 = REDUCE_FUSED_HEAD ++
 /// The finish reduce with the shared expert's down finish in one more simdgroup per threadgroup: its H128 and `svh`
 /// scale, rounded to the shared chain's dtype `ST`, then the routed sum's own `T` add, in the statements of the two
 /// reduces it replaces. Sums `S_DOWN_NSPLIT` k-split partials when the shared down ran on NAX.
-pub const REDUCE_FUSED_SOURCE: [:0]const u8 = REDUCE_FUSED_HEAD ++ REDUCE_LOAD_PLAIN ++ REDUCE_FUSED_TAIL;
+const REDUCE_FUSED_BASE: [:0]const u8 = REDUCE_FUSED_HEAD ++ REDUCE_LOAD_PLAIN ++ REDUCE_FUSED_TAIL;
+pub const REDUCE_FUSED_SOURCE: [:0]const u8 = REDUCE_FUSED_HEAD ++ REDUCE_LOAD_PLAIN ++ REDUCE_TRANSFORM ++ REDUCE_STORE_STRIPED;
 
 /// The same reduce reading the planes of the picks `part` holds (`redo[slot]` is a row of `part`, -1 where the kept plane
 /// of `inner` stands): a settle that recomputed some picks sums over the kept planes and theirs, in the same order.
@@ -294,7 +295,8 @@ const REDUCE_LOAD_REDO =
     \\
 ;
 
-pub const REDUCE_FUSED_TAIL =
+pub const REDUCE_FUSED_TAIL = REDUCE_TRANSFORM ++ REDUCE_STORE;
+const REDUCE_TRANSFORM =
     \\const float scv = 0.08838834764831845f;
     \\for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
     \\  const float p0 = simd_shuffle_xor(v.x, bit);
@@ -316,6 +318,27 @@ pub const REDUCE_FUSED_TAIL =
     \\vals[sg * 128u + lane + 64u] = (s0 - s2) * scv * float(scale[sb + lane + 64u]);
     \\vals[sg * 128u + lane + 96u] = (s1 - s3) * scv * float(scale[sb + lane + 96u]);
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+;
+
+const REDUCE_STORE_STRIPED =
+    \\if (TOPK == 6 && ODIM == 5120 && S_DOWN_NSPLIT == 1) {
+    \\  if (sg < 4u) {
+    \\    const uint col = sg * 32u + lane;
+    \\    float routed = 0.0f;
+    \\    for (uint k = 0u; k < uint(TOPK); k++) {
+    \\      const float weight = sc[row * uint(TOPK) + k];
+    \\      if (weight != 0.0f) routed += vals[k * 128u + col] * weight;
+    \\    }
+    \\    float shared = 0.0f;
+    \\    shared += vals[uint(TOPK) * 128u + col] * unit[0];
+    \\    y[(size_t)row * uint(ODIM) + base + col] = OutT(float(T(routed)) + float(ST(shared)));
+    \\  }
+    \\} else
+    \\
+++ REDUCE_STORE;
+
+const REDUCE_STORE =
     \\if (sg == 0u) {
     \\  float a0 = 0.0f;
     \\  float a1 = 0.0f;
@@ -381,7 +404,7 @@ const REDUCE_EXPAND_STORE: [:0]const u8 =
     \\}
 ;
 
-pub const REDUCE_EXPAND_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(src_f16.metalReplaceFound(src_f16.metalReplaceFound(src_f16.metalReplaceFound(src_f16.metalReplaceFound(REDUCE_FUSED_SOURCE, "const float scv = 0.08838834764831845f;", REDUCE_EXPAND_PREFETCH ++ "const float scv = 0.08838834764831845f;"), "y[yb + lane] = OutT(float(T(a0)) + float(ST(b0)));", REDUCE_EXPAND_STORE), "y[yb + lane + 32u] = OutT(float(T(a1)) + float(ST(b1)));", ""), "y[yb + lane + 64u] = OutT(float(T(a2)) + float(ST(b2)));", ""), "y[yb + lane + 96u] = OutT(float(T(a3)) + float(ST(b3)));", "");
+pub const REDUCE_EXPAND_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(src_f16.metalReplaceFound(src_f16.metalReplaceFound(src_f16.metalReplaceFound(src_f16.metalReplaceFound(REDUCE_FUSED_BASE, "const float scv = 0.08838834764831845f;", REDUCE_EXPAND_PREFETCH ++ "const float scv = 0.08838834764831845f;"), "y[yb + lane] = OutT(float(T(a0)) + float(ST(b0)));", REDUCE_EXPAND_STORE), "y[yb + lane + 32u] = OutT(float(T(a1)) + float(ST(b1)));", ""), "y[yb + lane + 64u] = OutT(float(T(a2)) + float(ST(b2)));", ""), "y[yb + lane + 96u] = OutT(float(T(a3)) + float(ST(b3)));", "");
 
 /// One threadgroup (a thread per expert) builds the window table with one segment per group, group g
 /// at `g * C + base_g` with room for `C + E_g` windows (C windows of all rows, plus one partial window

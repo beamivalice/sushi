@@ -1116,6 +1116,8 @@ pub fn finishVerify(m: *Model, accepted: usize) !void {
     const v = &(st.verify orelse return if (accepted == 0) {} else error.Dsv41NoVerify);
     const keep = accepted + 1;
     if (keep > v.rows) return error.Dsv41VerifyTooWide;
+    const armed = m.arm(.verify);
+    defer armed.end();
     var sc = m.scope();
     defer sc.deinit();
     const end = v.n0 + keep;

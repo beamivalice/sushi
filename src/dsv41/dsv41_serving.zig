@@ -840,13 +840,24 @@ pub fn dsv41BeginGroupVerify(self: *Trunk, ctx: *ForwardCtx, rows: usize) !void 
     const req = dsv41_state.requestOf(ctx) orelse return error.Dsv41NoRequest;
     const st = req.state orelse return error.Dsv41NoLiveState;
     if (st.n != ctx.cache.step) return error.Dsv41CachePositionMismatch;
-    if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
-        try syncReqStateIfNeeded(m, req, st.n + rows + 64);
-        req.tp_led = true;
-        const rid: u64 = @intFromPtr(req);
-        try tp.lead(.begin_group, .{ .pos = @truncate(rid), .arg = @truncate(rid >> 32), .rows = @intCast(rows) }, &.{});
-    }
-    try dsv41_forward.beginVerifyReq(m, req, rows);
+    try tp.rpc.beginGroupVerify(struct {
+        m: *dsv41_model.Model,
+        req: *dsv41_model.Request,
+        goal: usize,
+        pub fn beginLocal(c: @This(), r: usize) !void {
+            try dsv41_forward.beginVerifyReq(c.m, c.req, r);
+        }
+        pub fn dropLocal(c: @This()) void {
+            dsv41_forward.dropVerifyReq(c.req);
+        }
+        pub fn leadBeginGroup(c: @This(), r: usize) !void {
+            if (!tp.on() or !tp.isLead() or tp.leadSuppressed()) return;
+            try syncReqStateIfNeeded(c.m, c.req, c.goal);
+            c.req.tp_led = true;
+            const rid: u64 = @intFromPtr(c.req);
+            try tp.lead(.begin_group, .{ .pos = @truncate(rid), .arg = @truncate(rid >> 32), .rows = @intCast(r) }, &.{});
+        }
+    }{ .m = m, .req = req, .goal = st.n + rows + 64 }, rows);
 }
 
 /// Aborts an open group verify snapshot on `ctx`'s request, rolling back any mutations from a failed verify pass.
@@ -1474,4 +1485,58 @@ test "dsv41 warm: the wide warm plans every compressed-row count of every ratio,
     };
     try std.testing.expect(plans.len > 64);
     try std.testing.expectEqual([2]usize{ width, 0 }, plans[plans.len - 1]);
+}
+
+test "dsv41BeginGroupVerify: validates and opens local verify before broadcasting begin_group" {
+    const t = std.testing;
+    const saved_size = tp.size;
+    const saved_rank = tp.rank;
+    const saved_sup = tp.suppress_lead;
+    defer {
+        tp.size = saved_size;
+        tp.rank = saved_rank;
+        tp.suppress_lead = saved_sup;
+    }
+    tp.size = 2;
+    tp.rank = 0;
+    tp.suppress_lead = false;
+
+    var model: dsv41_model.Model = undefined;
+    model.gpa = t.allocator;
+    model.cfg = std.mem.zeroes(dsv41_config.Config);
+
+    var req: dsv41_model.Request = .{};
+    req.state = .{ .gpa = t.allocator, .layers = &.{} };
+    defer if (req.state) |*st| st.dropVerify();
+
+    var kv_cache: trunk_mod.KVCache = undefined;
+    kv_cache.step = 0;
+    var moe_off: usize = 0;
+    var ctx: ForwardCtx = .{
+        .cache = &kv_cache,
+        .moe_seq_offset = &moe_off,
+        .ssm_entries = null,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
+    ctx.arch_ctx.dsv41.request = &req;
+
+    var xfm: Trunk = undefined;
+    xfm.arch_state = .{};
+    xfm.arch_state.dsv41.model = &model;
+
+    // 1. beginVerifyReq fails (too wide) BEFORE leadBeginGroup: must return Dsv41VerifyTooWide
+    //    and must not mark req.tp_led or open a verify snapshot.
+    try t.expectError(error.Dsv41VerifyTooWide, dsv41BeginGroupVerify(&xfm, &ctx, dsv41_config.ring_slack + 1));
+    try t.expect(!req.tp_led);
+    try t.expect(req.state.?.verify == null);
+
+    // 2. When a verify snapshot is already open, Dsv41VerifyOpen returns BEFORE leadBeginGroup
+    //    and preserves the existing snapshot (lead-failure rollback is covered deterministically
+    //    by src/tp/rpc.zig's Wire test without relying on global tp dry-plan state).
+    req.tp_led = false;
+    try dsv41_forward.beginVerifyReq(&model, &req, 2);
+    try t.expectError(error.Dsv41VerifyOpen, dsv41BeginGroupVerify(&xfm, &ctx, 2));
+    try t.expect(!req.tp_led);
+    try t.expect(req.state.?.verify != null);
 }

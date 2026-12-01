@@ -699,6 +699,18 @@ fn resolveSingleRate(
                 break :blk if (rows <= 4) 4 else 8;
             }
             const kph = common.findIntTarg(targs, "KPH") orelse return false;
+            if (common.findIntTarg(targs, "TGRP") == 8) {
+                const odim = common.findIntTarg(targs, "ODIM") orelse return false;
+                const nsplit = common.findIntTarg(targs, "NSPLIT") orelse return false;
+                const idim = common.findIntTarg(targs, "IDIM") orelse return false;
+                if (idim <= 0 or nsplit <= 1 or @rem(@as(i64, idim), @as(i64, nsplit) * 128) != 0 or
+                    @rem(chunk, 128) != 0) return false;
+                if (rows != 1 or kph != 1 or chunk > exl3_mod.project_rows.NAX_WIDE_CHUNK or
+                    odim <= 0 or @rem(odim, 256) != 0 or common.findIntTarg(targs, "FOLD") != 0 or
+                    common.findIntTarg(targs, "GROUPS") != 1 or common.findIntTarg(targs, "SB1") != odim)
+                    return false;
+                break :blk 1;
+            }
             if (rows < 1 or rows > 16) return false;
             if (kph == 4 and rows <= 8) break :blk 8;
             break :blk 16;
@@ -843,4 +855,43 @@ pub fn emitUnit(out: *std.ArrayList(u8), a: std.mem.Allocator, unit_name: []cons
         return true;
     }
     return false;
+}
+
+test "exl3 one-row NAX: doubled output tiles resolve a different split kernel" {
+    const testing = std.testing;
+    const inputs = [_]RuntimeInput{
+        .{ .name = "x", .dtype = .bfloat16 },
+        .{ .name = "trellis", .dtype = .uint16 },
+        .{ .name = "suh", .dtype = .float16 },
+        .{ .name = "svh", .dtype = .float16 },
+    };
+    var args = [_]RuntimeTarg{
+        .{ .name = "TGRP", .value = .{ .int = 4 } },
+        .{ .name = "CHUNK", .value = .{ .int = 256 } },
+        .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "KPH", .value = .{ .int = 1 } },
+        .{ .name = "UNR", .value = .{ .int = 2 } },
+        .{ .name = "NHW", .value = .{ .int = 80 } },
+        .{ .name = "IDIM", .value = .{ .int = 1280 } },
+        .{ .name = "ODIM", .value = .{ .int = 8192 } },
+        .{ .name = "ROWS", .value = .{ .int = 1 } },
+        .{ .name = "GROUPS", .value = .{ .int = 1 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 5 } },
+        .{ .name = "FOLD", .value = .{ .int = 0 } },
+        .{ .name = "R32", .value = .{ .int = 1 } },
+        .{ .name = "SW", .value = .{ .int = 1 } },
+        .{ .name = "SB1", .value = .{ .int = 8192 } },
+        .{ .name = "SB2", .value = .{ .int = 8192 } },
+        .{ .name = "SB3", .value = .{ .int = 8192 } },
+    };
+    const name = "sushi_exl3_rows_nax_alpha";
+    const out = &.{.float32};
+    var normal: Resolved = .{};
+    var wide: Resolved = .{};
+    try testing.expect(resolve(name, &inputs, out, &args, &normal));
+    args[0].value.int = 8;
+    try testing.expect(resolve(name, &inputs, out, &args, &wide));
+    try testing.expect(!std.mem.eql(u8, normal.fnName(), wide.fnName()));
+    args[1].value.int = 640;
+    try testing.expect(!resolve(name, &inputs, out, &args, &wide));
 }

@@ -432,6 +432,9 @@ or from 1024 rows the decoded path below.
   threadgroup never straddles two. A threadgroup shifts `suh` to its linear's row (`SB1..SB3`), and the output is
   segment-major: each linear's `[rows, width]` contiguous. Its k split follows the stacked width, so a row's sum order
   may differ from the linear's own launch; each holds its own f32-truth bar (`linears sharing their input`).
+- The plain, RoPE and RMS/KV-ring split-K finishes read four consecutive f32 columns per lane. The first two H128
+  butterfly stages run in registers and the next five exchange lanes. The ring finish keeps those four values for
+  the RMS sum of squares, so each SIMD group shares only its norm subtotal.
 - **A stacked launch can leave its first linear rms-normed** (`linearSharedNormed`, `project_rows.launchRowsNormed`,
   kernel `sushi_exl3_rows_finish_rms`): one threadgroup a row finishes the row and norms its first segment as MLX's
   `rms_norm` does, sum for sum, so the finish and the norm are one dispatch. Bytes equal the launch, its finish and
@@ -455,6 +458,8 @@ or from 1024 rows the decoded path below.
   applies the output H128 and svh and rounds, as `rows_finish` does, so the finish dispatch (and the transpose of a
   grouped bank) is gone at equal bytes (`a pair whose second launch sums the first's partials`). The finish then runs
   again in every threadgroup of the reader: it pays at one row only ([perf-baselines](perf-baselines.md#decode-fusions)).
+  On M5 Max and Ultra, the one-row K5 scalar reader for 2048 or 4096 inputs and 5120 outputs prepares the eight
+  input partials once per four output tile pairs. Its K split and the order of the four K phases stay fixed.
 - **A one-bank launch through bf16 can leave its partials to another kernel** (`linearParts`, `trunk.matmulThruBf16Parts`):
   `[rows * nsplit, out]` f32, for a reader that finishes them in `rows_finish_thru`'s order; null where the launch folds
   its finish. Hy4-Flash's route launch finishes its latent down this way.
@@ -573,6 +578,15 @@ or from 1024 rows the decoded path below.
     (+8 us), the finish folded into the launch (the last threadgroup of an output block sums its partials in split order,
     arrival counters in a persistent buffer: 0 of 9e7 values differ, `wq_b` -1.1 / -2.6 us at 2 / 8 rows, `wo_b` ±1,
     `wq_a`+`wkv` +2.4 us at 8 rows with 40 splits).
+- **Share prep across 256 output columns on one-row NAX trunk shards.** TP2/TP4 `wq_b` and split-input `wo_b`
+  use eight simdgroups on their measured K5 shapes. They stage at most 512 halves and keep the original K splits
+  and FP32 partials. On M5 Max (TP4 dimensions, `taskpolicy -a`, GPU lock, 16 ABBA blocks), the generated TP4
+  kernels save 2.89 µs for `wq_b` and 3.30 µs for `wo_b` per dispatch, with 16 out of 16 paired blocks faster
+  in each case. On M5 Ultra (`taskpolicy -a`, GPU lock, 16 ABBA blocks), the TP4 `wq_b` arm lost 0.740 µs in
+  all 16 blocks, so it keeps four simdgroups; TP4 `wo_b` saves 0.071 µs, and the TP2 `wq_b` and `wo_b` shapes
+  save 0.148 µs and 0.799 µs per dispatch. All partial bytes matched over 12 seeded banks per shape. A separate
+  prep dispatch lost on all four TP4 trunk shapes, and folding the original K splits into one threadgroup kept
+  the bytes and lost time.
 - **k sliced across the simdgroups of a threadgroup (sum order changes).** The NAX rows kernel takes `kph` slices of
   four simdgroups each: slice j walks the k-tiles with `(tk - tk0) % kph == j`, the slices sum in threadgroup memory in
   slice order, and `nsplit` 1 folds the finish into the launch (one dispatch, no partials). A row's bytes still do not
@@ -605,6 +619,8 @@ or from 1024 rows the decoded path below.
 `dsv41-stq-d4` (plan `d4-four-2.5`): routed experts PAIR1 (`pair1-w16-v1`, window 16) at K1.5/1.625/2/2.5 = n24/26/32/40,
 four groups per layer (five where one expert's down sits below its gate/up: layer 23 has gate/up n32, down n26), streamed;
 trunk SPEC1 (`spec1-w15`) n64, head n96, DSpark stage experts PAIR1 n32 resident, embedding affine 4/64.
+
+The one-row 640- and 512-wide FFN shards schedule all shared gate/up and down groups first. A 16-block interleaved M5 Max microbenchmark found median gate/up time reductions of 9.22% and 17.57% at those widths and down reductions of 3.53% and 4.06%, with all ten mixed-rate banks matching byte for byte.
 
 | tensor (per layer) | codec, n | in -> out | 1 row | verify 2-8 | prefill |
 |---|---|---|---|---|---|
@@ -670,6 +686,8 @@ helpers renamed `s_`, `S_`, `sx_exl3_`, so SPEC1's decoder lives beside PAIR1's)
 simdgroup per threadgroup for the shared down finish and adds its bf16 result, rounded as the shared chain's own reduce
 rounded it. Every part runs its own statements and its own K split, so the output is the bytes of the shared chain folded
 into `moeDecodeClamped`'s reduce.
+On the native one-row 5120×1152, top-6 PAIR1 gate/up path, the default grid places a shared threadgroup before each of the first pairs of routed threadgroups. The remaining routed groups retain their original order.
+At width 1152 the shared down projection also runs first. In the six-expert reduction, four SIMD groups each finish 32 columns of the H128 block, preserving the routed summation order. On the M5 Max the dependent down/reduce pair saved a median 1.181 µs per layer (2.77%, 15 of 16 interleaved blocks), with all 18 reduction dtype variants matching byte for byte over 72 configurations.
 - **Proof** (`exl3 rate groups: the shared expert riding ...`): bytes equal to `moeClamped` plus the folded reduce at 1
   to 16 rows (512/256 over four rate groups with a mixed class), a DSpark stage's one group at top-3, and the real
   5120/2304 geometry at 1, 2, 4 and 6 rows, with either part's threadgroups first, and five launches per layer.

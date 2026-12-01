@@ -2465,3 +2465,67 @@ test "exl3 rate groups: 2560x640 ungated fused decode skips group=2 just like st
     try mlx.check(mlx.mlx_array_eval(y_fused));
     try t.expectEqual(@as(c_int, 0), kernels.grouped_widest);
 }
+
+test "exl3 rate groups: per-call shared_nax_off preserves one-row sum order without mutating global state" {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    defer kernels.setDecodeParams(.mul1);
+    defer {
+        rg.prepared_force = null;
+        rg.fused_shared_first = null;
+        rg.shared_nax_off = false;
+    }
+    rg.prepared_force = true;
+    rg.shared_nax_off = false;
+    const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 40, 40, 40 } };
+    const experts = [_]u32{ 3, 3 };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var f = try sharedLayer(arena.allocator(), s, 1024, 512, &rates, &experts, 6, 0x51a0);
+    defer f.deinit();
+    var se = try sharedOf(&f);
+    defer freeBank(&se.bank);
+    try f.redraw(arena.allocator(), 4, 400, null, 0x51a4);
+
+    const xb = try rg.cast(s, f.x, .bfloat16);
+    defer _ = mlx.mlx_array_free(xb);
+    const limit: c_int = 10;
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+    kernels.setDecodeParams(se.dec);
+    const want = try separateShared(s, xb, &f.rb, f.slots, f.scores, f.topk(), se, limit, dec);
+    defer _ = mlx.mlx_array_free(want);
+    var cw = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cw);
+    const want_bytes = try bytesOf(s, want, &cw);
+
+    var kept_exact: rg.Kept = .{};
+    defer kept_exact.deinit();
+    kernels.setDecodeParams(dec);
+    const got = (try rg.moeDecodeClampedSharedFusedWith(s, xb, &f.rb, f.slots, f.scores, f.topk(), .float32, se, limit, .{
+        .keep = &kept_exact,
+        .shared_nax_off = true,
+    })) orelse return error.TestUnexpectedResult;
+    defer _ = mlx.mlx_array_free(got);
+    var cg = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cg);
+    const got_bytes = try bytesOf(s, got, &cg);
+
+    try t.expect(!rg.shared_nax_off);
+    try t.expectEqual(@as(c_int, 1), kept_exact.shared_nsplit);
+    try t.expectEqualSlices(u8, want_bytes, got_bytes);
+
+    if (kernels.gemmNaxOn()) {
+        var kept_nax: rg.Kept = .{};
+        defer kept_nax.deinit();
+        kernels.setDecodeParams(dec);
+        const got_nax = (try rg.moeDecodeClampedSharedFusedWith(s, xb, &f.rb, f.slots, f.scores, f.topk(), .float32, se, limit, .{
+            .keep = &kept_nax,
+            .shared_nax_off = false,
+        })) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(got_nax);
+        try mlx.check(mlx.mlx_array_eval(got_nax));
+        try t.expect(!rg.shared_nax_off);
+        try t.expectEqual(@as(c_int, 4), kept_nax.shared_nsplit);
+    }
+}
