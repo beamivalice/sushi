@@ -53,6 +53,7 @@ test {
     _ = @import("bills_machine.zig");
     _ = @import("bills_refusal.zig");
     _ = @import("streaming_budget.zig");
+    _ = @import("memory_bill.zig");
     _ = @import("effort.zig");
     _ = @import("reasoning_protocol.zig");
     _ = @import("decode_constraints.zig");

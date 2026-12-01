@@ -104,7 +104,7 @@ pub const Before = struct {
 
     /// The load's model bill from the engine's own counts (part 4): the weights the loader mapped, the expert slabs,
     /// the arena, what the pool keeps (`static`), and what Metal allocated past them (`pipelines`); the margin is
-    /// `bills.BILL_MARGIN_BYTES` until one is measured per GPU class (D7).
+    /// the S6 per-GPU constant (`bills_machine.billMarginBytes()`, D7).
     pub fn modelBill(b: Before) ledger.ModelBill {
         const h = gpu_mem.engineHeld();
         return .{
@@ -113,7 +113,7 @@ pub const Before = struct {
             .static = h.pool -| b.held.pool,
             .arena = h.arena -| b.held.arena,
             .pipelines = b.pipelinesSince(),
-            .margin = bills.BILL_MARGIN_BYTES,
+            .margin = bills_machine.billMarginBytes(),
         };
     }
 };
@@ -162,7 +162,7 @@ pub fn open(config: *ModelConfig, b: Before) error{OutOfMemory}!u64 {
         log.info("[ledger] budget {d} MB (--memory-budget-gb, inside the {d} MB the planning ceiling leaves beside MLX and the other models); the load holds {d} MB so far\n", .{ l.budget() / mb, room / mb, held / mb })
     else
         log.info("[ledger] budget {d} MB (the planning ceiling less what MLX and the other models hold); the load holds {d} MB so far\n", .{ l.budget() / mb, held / mb });
-    return l.budget() -| held -| bills.BILL_MARGIN_BYTES -| bills.heldPointsBill(config);
+    return l.budget() -| held -| bills_machine.billMarginBytes() -| bills.heldPointsBill(config);
 }
 
 /// The load ends or fails: its ledger goes with it.
@@ -222,9 +222,10 @@ pub fn seal(config: *ModelConfig, b: Before, arena: bills.ArenaAt) !void {
             ctx.tokens,
         });
     }
-    log.info("[ledger] model bill {d} MB: weights {d} MB, slots {d} MB, static {d} MB, pipelines {d} MB, arena {d} MB, host {d} MB, margin {d} MB (BILL_MARGIN_BYTES); budget {d} MB (floor {d} MB, cedable {d} MB); context {d} tokens ({t}) at {d} B a token beside {d} MB fixed and {d} MB of restore points a request, chunk {d}; Metal holds {d} MB for the process, its footprint is {d} MB\n", .{
+    const margin_info = bills_machine.billMarginNow();
+    log.info("[ledger] model bill {d} MB: weights {d} MB, slots {d} MB, static {d} MB, pipelines {d} MB, arena {d} MB, host {d} MB, margin {d} MB ({s}); budget {d} MB (floor {d} MB, cedable {d} MB); context {d} tokens ({t}) at {d} B a token beside {d} MB fixed and {d} MB of restore points a request, chunk {d}; Metal holds {d} MB for the process, its footprint is {d} MB\n", .{
         bill.sum() / mb,  bill.weights / mb, bill.slots / mb, bill.static / mb, bill.pipelines / mb,         bill.arena / mb,                     bill.host / mb,
-        bill.margin / mb, l.budget() / mb,   floor / mb,      l.cedableNow() / mb, ctx.tokens,               ctx.source,                          terms.per_token,
+        bill.margin / mb, margin_info.source.label(), l.budget() / mb, floor / mb, l.cedableNow() / mb, ctx.tokens, ctx.source, terms.per_token,
         terms.fixed / mb, terms.points / mb, config.static_prefill_chunk, gpu_mem.metalAllocated().metal / mb, metrics.getAppMemFootprintMb(),
     });
 }

@@ -761,6 +761,25 @@ pub fn decodePlanEnvelope(
     expected_arch: []const u8,
     expected_key: [digest_len]u8,
 ) EnvelopeDecodeError!LoadedPlanEnvelope {
+    return decodePlanEnvelopeInner(a, bytes, expected_arch, expected_key);
+}
+
+/// Decodes and verifies a plan envelope's magic, SHA-256 checksum, version, and `expected_arch`
+/// (returning its embedded 32-byte key) for read-only inspection (`sushi memory-bill`).
+pub fn inspectPlanEnvelope(
+    a: std.mem.Allocator,
+    bytes: []const u8,
+    expected_arch: []const u8,
+) EnvelopeDecodeError!LoadedPlanEnvelope {
+    return decodePlanEnvelopeInner(a, bytes, expected_arch, null);
+}
+
+fn decodePlanEnvelopeInner(
+    a: std.mem.Allocator,
+    bytes: []const u8,
+    expected_arch: []const u8,
+    expected_key: ?[digest_len]u8,
+) EnvelopeDecodeError!LoadedPlanEnvelope {
     const min_len = envelope_magic.len + 4 + digest_len + 4 + 32 + 4 + 4 + digest_len;
     if (bytes.len < min_len) return error.EnvelopeTruncated;
     if (!std.mem.eql(u8, bytes[0..envelope_magic.len], envelope_magic)) return error.EnvelopeMagic;
@@ -772,7 +791,9 @@ pub fn decodePlanEnvelope(
     var r: EnvReader = .{ .bytes = body, .at = envelope_magic.len };
     if (try r.u32_() != envelope_version) return error.EnvelopeVersion;
     const key_bytes = try r.take(digest_len);
-    if (!std.mem.eql(u8, key_bytes, &expected_key)) return error.EnvelopeKey;
+    var stored_key: [digest_len]u8 = undefined;
+    @memcpy(&stored_key, key_bytes);
+    if (expected_key) |want| if (!std.mem.eql(u8, &stored_key, &want)) return error.EnvelopeKey;
     const arch = try r.slice();
     if (!std.mem.eql(u8, arch, expected_arch)) return error.EnvelopeArch;
 
@@ -792,7 +813,7 @@ pub fn decodePlanEnvelope(
     if (extra_raw.len > max_envelope_extra_bytes or r.at != body.len) return error.EnvelopeCorrupt;
     const extra = try a.dupe(u8, extra_raw);
     return .{
-        .key = expected_key,
+        .key = stored_key,
         .narrow = narrow,
         .encode = encode_need,
         .wide = wide,

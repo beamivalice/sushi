@@ -5475,7 +5475,7 @@ test "solveMemoryBudgetForPack: zero gap between planner and all three checks ac
             // weights budget alone used to take it.
             const dearest = @max(ev.breakdown.budget_need_bytes, @max(ev.breakdown.fit_need_bytes, ev.breakdown.preflight_need_bytes));
             try testing.expectEqual(dearest + ev.breakdown.cooler_bytes, ev.breakdown.total_need_bytes);
-            if (on_cooler) try testing.expect(ev.breakdown.cooler_bytes >= bills.BILL_MARGIN_BYTES) else try testing.expectEqual(@as(u64, 0), ev.breakdown.cooler_bytes);
+            if (on_cooler) try testing.expect(ev.breakdown.cooler_bytes >= bills_machine.billMarginBytes()) else try testing.expectEqual(@as(u64, 0), ev.breakdown.cooler_bytes);
             try testing.expect(ev.breakdown.budget_need_bytes <= B);
             try testing.expect(ev.breakdown.fit_need_bytes <= B);
             try testing.expect(ev.breakdown.preflight_need_bytes <= B);

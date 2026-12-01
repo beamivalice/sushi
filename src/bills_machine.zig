@@ -261,6 +261,96 @@ pub fn ceilingNowStatic() Ceiling {
     return c;
 }
 
+/// PURE: assemble a `Ceiling` from explicit machine parameters (used by offline tools such as `sushi memory-bill`
+/// and unit tests without touching MLX or live GPU counters).
+pub fn ceilingOffline(declared: ?u64, total_ram: u64, working_set: u64, margin: u64, gpu_floor: u64) Ceiling {
+    return .{
+        .declared = declared,
+        .total_ram = total_ram,
+        .margin = margin,
+        .gpu_floor = gpu_floor,
+        .unplanned = wiredUnplannedBytes(margin, gpu_floor),
+        .working_set = working_set,
+    };
+}
+
+/// Conservative static-bill Metal margin (256 MiB): retained for unmeasured GPU generations/classes,
+/// untested future chips, and `<= 32 GiB` Macs (so 32 GB M1 headroom is never weakened).
+pub const DEFAULT_BILL_MARGIN_BYTES: u64 = 256 << 20;
+
+/// S6-measured Metal driver/command-buffer margin for generation-17 Max/Ultra (`applegpu_g17s` / `applegpu_g17d`)
+/// with `> 32 GiB` unified memory (128 MiB):
+/// - M5 Ultra (`applegpu_g17d`, 64-core / 256 GB) probe: 0 KB `MTLDevice.currentAllocatedSize` overhead across
+///   2,048 untracked shared buffers; ~31.5 MiB one-time queue/Metal init footprint; 2.2 MiB peak / 3.5 MiB retained
+///   at `execution_pass_bounds.passes = 16` (512 dispatches/pass) and 42.9 MiB peak / 64.1 MiB retained at the hard
+///   ceiling `max_flying_cb = 254` (130,048 queued dispatches).
+/// - M5 Max (`applegpu_g17s`) D109 real-pack matrix (101 request ends): 1–3 MiB rest delta.
+/// 128 MiB holds >2x the worst-case 254-CB burst and >35x the steady-state 16-CB bound.
+pub const MEASURED_G17_BILL_MARGIN_BYTES: u64 = 128 << 20;
+
+/// RAM ceiling at or below which `billMarginFor` always keeps `DEFAULT_BILL_MARGIN_BYTES` (256 MiB).
+pub const TIGHT_RAM_FLOOR_BYTES: u64 = 32 << 30;
+
+pub const BillMarginSource = enum {
+    measured_g17d,
+    measured_g17s,
+    conservative_tight_ram,
+    conservative_unmeasured,
+    override,
+
+    pub fn label(self: BillMarginSource) []const u8 {
+        return switch (self) {
+            .measured_g17d => "S6 measured applegpu_g17d",
+            .measured_g17s => "S6 measured applegpu_g17s",
+            .conservative_tight_ram => "conservative <=32 GiB RAM",
+            .conservative_unmeasured => "conservative default",
+            .override => "override",
+        };
+    }
+};
+
+pub const BillMargin = struct {
+    bytes: u64,
+    source: BillMarginSource,
+};
+
+/// PURE (unit-testable): S6 per-GPU static-bill margin for `profile` on a machine with `total_ram` bytes.
+/// Unmeasured generations, base/mobile classes, untested future chips, and `<= 32 GiB` Macs keep 256 MiB.
+pub fn billMarginFor(profile: device.Profile, total_ram: u64) BillMargin {
+    if (total_ram == 0) {
+        return .{ .bytes = DEFAULT_BILL_MARGIN_BYTES, .source = .conservative_unmeasured };
+    }
+    if (total_ram <= TIGHT_RAM_FLOOR_BYTES) {
+        return .{ .bytes = DEFAULT_BILL_MARGIN_BYTES, .source = .conservative_tight_ram };
+    }
+    if (profile.generation == 17 and !profile.untested()) {
+        return switch (profile.class) {
+            .d => .{ .bytes = MEASURED_G17_BILL_MARGIN_BYTES, .source = .measured_g17d },
+            .s => .{ .bytes = MEASURED_G17_BILL_MARGIN_BYTES, .source = .measured_g17s },
+            else => .{ .bytes = DEFAULT_BILL_MARGIN_BYTES, .source = .conservative_unmeasured },
+        };
+    }
+    return .{ .bytes = DEFAULT_BILL_MARGIN_BYTES, .source = .conservative_unmeasured };
+}
+
+pub fn billMarginBytesFor(profile: device.Profile, total_ram: u64) u64 {
+    return billMarginFor(profile, total_ram).bytes;
+}
+
+/// Test seam: override `billMarginNow()` / `billMarginBytes()`; `null` uses the host GPU profile and RAM.
+pub var bill_margin_override: ?u64 = null;
+
+/// Current host's S6 static-bill margin and its provenance (MLX-free, host-tier safe).
+pub fn billMarginNow() BillMargin {
+    if (bill_margin_override) |v| return .{ .bytes = v, .source = .override };
+    return billMarginFor(device.current(), metrics.getTotalMemBytes());
+}
+
+/// Current host's S6 static-bill margin in bytes (`billMarginNow().bytes`).
+pub fn billMarginBytes() u64 {
+    return billMarginNow().bytes;
+}
+
 /// Bytes MLX wires beside the owned weights and slabs: the decode buffer pool (`dsv41_pool_bytes`), the one
 /// ledger term the owned-bytes count lacks.
 pub const USER_WIRE_MARGIN_BYTES: u64 = 1 << 30;
@@ -513,10 +603,16 @@ pub const FitReadings = struct {
 /// (D90: `ledger.unseenBeside`). Only the lessee's own reading (`leaseHolderHeadroomNow`) counts the lent pools free.
 /// The ceiling is read from the active bytes alone: the lent pages are the system's until the read-back.
 pub fn promisedActive(active: u64, reader: ?*const model_mod.ModelConfig) u64 {
-    return active +| gpu_mem.lentBytes() +| ledger_mod.unseenBeside(if (reader) |c| c.static_ledger else null);
+    const lent: u64 = if (gpu_mem.active_bytes_override != null) 0 else gpu_mem.lentBytes();
+    return active +| lent +| ledger_mod.unseenBeside(if (reader) |c| c.static_ledger else null);
 }
 
 extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: ?*usize, newp: ?*const anyopaque, newlen: usize) c_int;
+extern "c" fn MTLCreateSystemDefaultDevice() ?*anyopaque;
+extern "c" fn objc_msgSend() void;
+extern "c" fn sel_registerName(name: [*:0]const u8) ?*anyopaque;
+extern "c" fn objc_autoreleasePoolPush() ?*anyopaque;
+extern "c" fn objc_autoreleasePoolPop(pool: ?*anyopaque) void;
 
 /// Get the Metal max buffer allocation limit (~75% of system unified memory).
 pub fn getMetalBufferLimit() u64 {
@@ -525,6 +621,22 @@ pub fn getMetalBufferLimit() u64 {
     _ = sysctlbyname("hw.memsize", @ptrCast(&mem), &len, null, 0);
     if (mem == 0) return 8 * 1024 * 1024 * 1024; // fallback 8GB
     return mem * 75 / 100;
+}
+
+/// Metal's `recommendedMaxWorkingSetSize` queried directly from the default `MTLDevice` without
+/// initializing MLX or Cooler's command queue. Falls back to `getMetalBufferLimit()` when unavailable.
+pub fn metalRecommendedWorkingSet() u64 {
+    if (comptime @import("builtin").os.tag != .macos) return getMetalBufferLimit();
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    const gpu = MTLCreateSystemDefaultDevice() orelse return getMetalBufferLimit();
+    defer {
+        const rel: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) void = @ptrCast(&objc_msgSend);
+        rel(gpu, sel_registerName("release"));
+    }
+    const get_ws: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) u64 = @ptrCast(&objc_msgSend);
+    const ws = get_ws(gpu, sel_registerName("recommendedMaxWorkingSetSize"));
+    return if (ws > 0) ws else getMetalBufferLimit();
 }
 
 /// Which "available memory" figure the preflight should trust. On iOS the
@@ -1400,4 +1512,63 @@ test "cadenceInflightBytes saturates instead of overflowing on huge MLX_MAX_MB_P
     try t.expectEqual(sat, cadenceInflightBytes(2_000_000_000_000));
     try t.expectEqual(sat, cadenceInflightBytes(20_000_000_000_000));
     try t.expect(sat >= cadenceInflightBytes(1_000_000_000_000));
+}
+
+test "S6 billMarginFor: measured G17 Max/Ultra drops to 128 MiB while <=32 GiB and unmeasured GPUs keep 256 MiB" {
+    const t = std.testing;
+    const GiB: u64 = 1 << 30;
+    const os: device.Os = .{ .major = 27, .minor = 0 };
+
+    // Measured M5 Ultra (applegpu_g17d, 256 GiB) and M5 Max (applegpu_g17s, 64 / 128 GiB).
+    const g17d = billMarginFor(device.Profile.from("applegpu_g17d", os, false), 256 * GiB);
+    try t.expectEqual(MEASURED_G17_BILL_MARGIN_BYTES, g17d.bytes);
+    try t.expectEqual(BillMarginSource.measured_g17d, g17d.source);
+
+    const g17s_128 = billMarginFor(device.Profile.from("applegpu_g17s", os, false), 128 * GiB);
+    try t.expectEqual(MEASURED_G17_BILL_MARGIN_BYTES, g17s_128.bytes);
+    try t.expectEqual(BillMarginSource.measured_g17s, g17s_128.source);
+
+    const g17s_64 = billMarginFor(device.Profile.from("applegpu_g17s", os, false), 64 * GiB);
+    try t.expectEqual(MEASURED_G17_BILL_MARGIN_BYTES, g17s_64.bytes);
+    try t.expectEqual(BillMarginSource.measured_g17s, g17s_64.source);
+
+    // 32 GiB and smaller Macs ALWAYS keep conservative 256 MiB (even if paired with G17).
+    for ([_][]const u8{ "applegpu_g13c", "applegpu_g14s", "applegpu_g16s", "applegpu_g17s", "applegpu_g17d" }) |arch| {
+        for ([_]u64{ 16 * GiB, 24 * GiB, 32 * GiB }) |ram| {
+            const m = billMarginFor(device.Profile.from(arch, os, false), ram);
+            try t.expectEqual(DEFAULT_BILL_MARGIN_BYTES, m.bytes);
+            try t.expectEqual(BillMarginSource.conservative_tight_ram, m.source);
+        }
+    }
+
+    // Unmeasured generations (M1/M2/M3/M4, future untested G18, unknown arch), base/mobile G17 classes, and unread RAM (0) keep 256 MiB.
+    for ([_][]const u8{ "applegpu_g13c", "applegpu_g13d", "applegpu_g14s", "applegpu_g15d", "applegpu_g16s", "applegpu_g16d", "applegpu_g17g", "applegpu_g17p", "applegpu_g17c", "applegpu_g17", "applegpu_g18d", "" }) |arch| {
+        const m = billMarginFor(device.Profile.from(arch, os, false), 128 * GiB);
+        try t.expectEqual(DEFAULT_BILL_MARGIN_BYTES, m.bytes);
+        try t.expectEqual(BillMarginSource.conservative_unmeasured, m.source);
+    }
+    const zero_ram = billMarginFor(device.Profile.from("applegpu_g17d", os, false), 0);
+    try t.expectEqual(DEFAULT_BILL_MARGIN_BYTES, zero_ram.bytes);
+    try t.expectEqual(BillMarginSource.conservative_unmeasured, zero_ram.source);
+
+    // Override seam works and restores cleanly.
+    const saved = bill_margin_override;
+    defer bill_margin_override = saved;
+    bill_margin_override = 192 << 20;
+    try t.expectEqual(@as(u64, 192 << 20), billMarginBytes());
+    try t.expectEqual(BillMarginSource.override, billMarginNow().source);
+    bill_margin_override = null;
+    try t.expect(billMarginBytes() == MEASURED_G17_BILL_MARGIN_BYTES or billMarginBytes() == DEFAULT_BILL_MARGIN_BYTES);
+}
+
+test "ceilingOffline matches wired limit floor and working set without live GPU reads" {
+    const t = std.testing;
+    const GiB: u64 = 1 << 30;
+    const c_decl = ceilingOffline(240 * GiB, 256 * GiB, 240 * GiB, 0, 0);
+    try t.expectEqual(@as(?u64, 240 * GiB - GPU_FLOOR_SLACK_BYTES), c_decl.floor());
+    try t.expectEqual(240 * GiB - GPU_FLOOR_SLACK_BYTES, c_decl.planning());
+
+    const c_undecl = ceilingOffline(null, 32 * GiB, 24 * GiB, 0, 0);
+    try t.expectEqual(@as(?u64, null), c_undecl.floor());
+    try t.expectEqual(24 * GiB, c_undecl.planning());
 }

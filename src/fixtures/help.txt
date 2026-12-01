@@ -66,6 +66,12 @@ Commands:
                         stamp (repeatable; a symlinked shard needs it)
                       --check  read only: every shard not unstamped
                         carries the config's revision
+  memory-bill <pack>  Dry-load memory breakdown from pack headers and
+                      config without waking MLX or loading weights onto
+                      GPU. Prints resident/streamed weights, KV cache,
+                      arenas/scratch, S6 Metal margin, admitted chunk,
+                      and context fit (or refusal breakdown).
+                      `sushi memory-bill --help` for options
   update              Replace this install with the newest release,
                       after checking its SHA-256, its signature and
                       that it runs; the old one stays as

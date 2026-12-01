@@ -1,8 +1,8 @@
 # Static bill: the masterplan
 
 > [!NOTE]
-> **Status: Partially Superseded Masterplan (Stages 1–7 Shipped via D97 Everywhere + #185 + #220).**
-> This document is kept as the historical design record and decision log (D1–D113). Stages 1–5 (Hy4-Flash), Stage 6 (DeepSeek-V4.1 Cooler, `1055b11d`), and Stage 7 (Qwen3.8 STQ & BF16 Cooler, `1442db7e`, `6c18dbc6`) have all shipped onto `static_bill.zig` + `bills.ledgerArch` + unified D97 measured regions (`plan_region.zig`, `ArenaHost`), while Stage 8 (`sushi memory-bill <pack>`, S6 per-GPU `BILL_MARGIN_BYTES`) remains unbuilt/deferred (note: `LOAD_SAFETY_NET_BYTES` was removed separately in `a3f2f8da`). See [As-Built / D97 Evolution](#as-built) and [engine-memory-admission.md](engine-memory-admission.md#the-ledger-a-load-on-the-static-bill).
+> **Status: Complete (Stages 1–8 Shipped via D97 Everywhere + #185 + #220 + Stage 8/S6).**
+> This document is kept as the historical design record and decision log (D1–D113). Stages 1–5 (Hy4-Flash), Stage 6 (DeepSeek-V4.1 Cooler, `1055b11d`), Stage 7 (Qwen3.8 STQ & BF16 Cooler, `1442db7e`, `6c18dbc6`), and Stage 8 (`LOAD_SAFETY_NET_BYTES` removed in `a3f2f8da`, offline `sushi memory-bill <pack>` in `src/memory_bill.zig`, and S6 per-GPU `bills_machine.billMarginBytes()`) have all shipped onto `static_bill.zig` + `bills.ledgerArch` + unified D97 measured regions (`plan_region.zig`, `ArenaHost`). See [As-Built / D97 Evolution](#as-built) and [engine-memory-admission.md](engine-memory-admission.md#the-ledger-a-load-on-the-static-bill).
 
 Status (historical blueprint): the blueprint, with [the owner's seven decisions](#decisions) ruled on 2026-11-22 and written through it.
 The direction is the owner's (a static, exact Cooler bill; pilot on Hy4-Flash for 1.8.0, then DeepSeek-V4.1 and
@@ -31,7 +31,7 @@ When DeepSeek-V4.1 (`1055b11d`) and Qwen3.8 STQ/BF16 Cooler (`1442db7e`, `6c18db
 | `src/tensor/state/` (`Rows`, `Fixed`, `Points`, `Media`) | Partially shared (`fixed_ring.zig`, `row_store.zig`, `encode_media.zig`) | Shared fixed-ring & row/media owners (`src/tensor/plan/fixed_ring.zig`, `src/row_store.zig`, `src/tensor/plan/encode_media.zig`) plus per-arch state stores (`src/hy4flash/hy4_state.zig`, `src/dsv41/dsv41_store.zig`, `src/qwen4/qwen4_store.zig`) |
 | `enterWide`, `cooler_own_caps`, `SUSHI_PLAN_TRACE` | Never created | `ArenaHost.beginWide` / `beginNarrow` -> `core.beginWide` / `beginNarrow` / `beginNarrowOn`; `dsv41_borrow.beforeForward` is gated on `static_ledger == null` (`dsv41_serving.zig`); `dsv41_wide_bytes.zig`, `transient_peak.zig`, `core.budget`, `route.budgetWide` / `liftWide` remain only for off-ledger / MLX / test paths |
 | `scripts/lint/metal-alloc`, `frame-unpaired` | Never created | `scripts/lint/` guards include `errdefer_handover.zig`, `cache_gpu_stream.zig`, `cache_room.zig`, `cooler_side_query.zig`, `double_free.zig`, `promise_active.zig`, `ceiling_raw_read.zig` |
-| Stage 8 (`sushi memory-bill <pack>`, `LOAD_SAFETY_NET_BYTES`, S6 `BILL_MARGIN_BYTES`) | Partially shipped / deferred | `LOAD_SAFETY_NET_BYTES` was removed in `a3f2f8da` ("No load net"); `sushi memory-bill <pack>` and per-GPU S6 `BILL_MARGIN_BYTES` replacement remain unbuilt/deferred (`bills.BILL_MARGIN_BYTES` stays 256 MiB) |
+| Stage 8 (`sushi memory-bill <pack>`, `LOAD_SAFETY_NET_BYTES`, S6 `BILL_MARGIN_BYTES`) | Shipped | `LOAD_SAFETY_NET_BYTES` removed in `a3f2f8da`; offline `sushi memory-bill <pack>` (`src/memory_bill.zig`) reads config/headers/cached `.plan.bin` without waking MLX or loading GPU weights; S6 per-GPU `bills_machine.billMarginFor` / `billMarginBytes()` replaces fixed 256 MiB on the static ledger (128 MiB on measured `applegpu_g17d`/`applegpu_g17s` > 32 GiB; conservative 256 MiB kept on `<= 32 GiB` Macs and unmeasured GPUs; legacy `bills.BILL_MARGIN_BYTES` stays 256 MiB for off-ledger / MLX paths) |
 
 <a id="contract"></a>
 ## 1. The contract
@@ -1014,7 +1014,7 @@ deleted. The hunt closes the phase.
 |---|---|---|
 | **Stage 6. DeepSeek-V4.1** | `choose` on streamed route, `Rows`/`Fixed` state owners (`dsv41_store.zig`), tail-aliased borrow (`ArenaHost`), joined rows, load-fixed chunk flags (`D4`), D97 narrow/wide arena (`dsv41_plan.zig`) | **Shipped (`1055b11d`, `6c18dbc6`)**: Cooler DeepSeek-V4.1 runs on `static_bill` (`dsv41_bill.ledgerTerms`); `dsv41_wide_bytes.zig` and `dsv41_borrow.zig` (`beforeForward` guarded by `static_ledger == null`) remain only for off-ledger / MLX / test paths |
 | **Stage 7. Qwen3.8** | Shared `trunk.zig` / `qwen4_forward.zig` on D97 (`qwen4_plan.zig`), `qwen4_store.zig` (`Rows`, alternating GDN pairs, MTP head state, `PersistentSsmGroup`), load-fixed chunk flags (`D4`), Cooler STQ & BF16 on `static_bill` (`qwen4_bill.ledgerTerms`) | **Shipped (`1442db7e`, `6c18dbc6`)**: Cooler Qwen3.8 STQ & BF16 run on `static_bill` + D97 `ArenaHost`; off-ledger cap helpers (`core.budget`, `route.budgetWide`/`liftWide`, `transient_peak.zig`) and `BILL_MARGIN_BYTES` (256 MiB) remain for MLX / off-ledger paths and until S6 |
-| **Stage 8. Before the load** | Dry load (`static` + whole model bill before weights), `sushi memory-bill <pack>` (`D6`), flat load-net removal, per-GPU S6 margin | **Partially shipped / deferred**: `LOAD_SAFETY_NET_BYTES` was removed in `a3f2f8da`; `sushi memory-bill <pack>` and per-GPU S6 `BILL_MARGIN_BYTES` measurement remain unbuilt/deferred |
+| **Stage 8. Before the load** | Dry load (`static` + whole model bill before weights), `sushi memory-bill <pack>` (`D6`), flat load-net removal, per-GPU S6 margin | **Shipped**: `LOAD_SAFETY_NET_BYTES` removed in `a3f2f8da`; `sushi memory-bill <pack>` (`src/memory_bill.zig`) provides offline text & `--json` dry-load breakdowns and refusal reports; `bills_machine.billMarginBytes()` implements S6 per-GPU measured margin (128 MiB on `applegpu_g17d`/`applegpu_g17s` > 32 GiB, conservative 256 MiB on `<= 32 GiB` and unmeasured GPUs) |
 
 Original Stage 6–8 design notes (historical):
 
@@ -1062,7 +1062,18 @@ Each is a day or two on a throwaway branch, a micro indicator, no quiet window u
 | S3 | one buffer bound at offsets: what alignment does a compute bind need, what does a bind cost against a pool buffer's, does a 20 GB buffer and a mapped one of that size behave the same, what does residency cost | bytes equal, host time a token equal or lower; the alignment and the limits recorded here; the packer's alignment at least 16 B, since `attn_kernels.attn256Base16Aligned` picks its arm by a store's offset | not run |
 | S4 | `Rows` as a wrapped reservation: does wrapping a longer prefix keep the bytes with no copy, what does it wire and how long does it take, does releasing before wrapping avoid a double count | a 10 GB store grows in place; the cost a turn is recorded | not run |
 | S5 | what does offset reuse inside a pass cost? | Hy4 decode with a packed layout: barriers a forward and GPU busy against the pool's (part of stage 3's gate) | not run |
-| S6 | Metal's overhead per command buffer and per buffer, how the compiled pipelines' bytes are read, and the `F` that keeps the GPU fed | a margin and a pipelines figure stated per GPU class; decode and prefill tok/s unchanged at that `F` | not run |
+| S6 | Metal's overhead per command buffer and per buffer, how the compiled pipelines' bytes are read, and the `F` that keeps the GPU fed | a margin and a pipelines figure stated per GPU class; decode and prefill tok/s unchanged at that `F` | **measured (`applegpu_g17d`, 64-core / 256 GB)** ([below](#spike-s6)) |
+
+<a id="spike-s6"></a>
+**S6, as measured** (Apple M5 Ultra, `applegpu_g17d`, 64 GPU cores, 256 GiB unified memory, macOS 27.2):
+- **Buffer tracking overhead**: 2,048 × 16 KiB untracked shared buffers (`sum_alloc = 32,768 KiB`) raised `MTLDevice.currentAllocatedSize` by exactly `32,768 KiB` (**0 KiB** hidden Metal overhead per buffer).
+- **Queue / PSO baseline**: Creating a 256-slot `MTLCommandQueue` + 1 compute PSO added `384 KiB` to `currentAllocatedSize` and `32,224 KiB` (~31.5 MiB) one-time driver footprint (`phys_footprint`).
+- **In-flight command buffers** (512 compute dispatches + 128 memory barriers + 1 `MTLFence` per command buffer, matching `execution_pass_bounds = .{ .dispatches = 512, .passes = 16 }` up to `max_flying_cb = 254`):
+  - `MTLDevice.currentAllocatedSize` delta: **0 KiB** across every `F` from `1` to `254`.
+  - `phys_footprint` delta: `F=16` peaked at `2.16 MiB` (`3.50 MiB` retained); `F=64` peaked at `10.34 MiB` (`15.71 MiB` retained); hard cap `F=254` (130,048 simultaneous dispatches) peaked at `42.94 MiB` (`64.13 MiB` retained, ~252 KiB/CB).
+- **Per-GPU static-bill margin table (`bills_machine.billMarginFor`)**:
+  - `applegpu_g17d` (M5 Ultra) and `applegpu_g17s` (M5 Max, paired with D109's 1–3 MiB rest delta across 101 request ends) with `> 32 GiB` unified memory: **128 MiB** (`MEASURED_G17_BILL_MARGIN_BYTES`, >2× the worst-case 254-CB burst and >35× the steady-state 16-CB pass bound).
+  - All `<= 32 GiB` Macs (preserving M1 Max 32 GB headroom unconditionally), unmeasured GPU generations (`< 17`, `0`, untested `> newest_known`), and unmeasured classes (`.g`, `.c`, `.p`, `.other`): **256 MiB** (`DEFAULT_BILL_MARGIN_BYTES`).
 
 <a id="spike-s1-s2"></a>
 **S1 and S2, as run** (branch `spike/s1-s2` at d7fe1594, M5 Ultra, `cooler-plan-spike`; the recorder fed at

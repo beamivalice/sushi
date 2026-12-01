@@ -366,7 +366,7 @@ pub fn expertStreamingServingBytes(config: *const model_mod.ModelConfig) u64 {
 /// the chunk). The pool's kept buffers and the pipelines are known only once the load made them: the ledger, held to
 /// the same budget (`static_bill.budgetWithin`), refuses a load whose measured bill is past it. 0 for a load off the ledger.
 pub fn ledgerBesideLoadBytes(config: *const model_mod.ModelConfig) u64 {
-    return if (ledgerArch(config)) BILL_MARGIN_BYTES +| heldPointsBill(config) +| warmFloorChunkBytes(config) else 0;
+    return if (ledgerArch(config)) bills_machine.billMarginBytes() +| heldPointsBill(config) +| warmFloorChunkBytes(config) else 0;
 }
 
 /// PURE budget math (no MLX/Metal calls — unit-testable): the largest context
