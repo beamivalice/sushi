@@ -94,15 +94,46 @@ pub fn glm5TransientBytes(config: *const model_mod.ModelConfig, seq: u64, chunk:
         selection +| attention.attention_scratch_bytes +| bills.PREFILL_RUNTIME_FLOOR_BYTES;
 }
 
-/// MiMo's raw-FP8 prefill route retains BF16 scratch for each projection until
-/// the pending layer graph is evaluated. Decode uses its direct GEMV, with none.
+/// Raw-FP8 prefill route retains BF16 dequant scratch (or zero-copy INT8 activation scratch when
+/// `fp8_int8_nax` serves both the chunk width and any tail-merged chunk) until the pending layer
+/// graph is evaluated. Decode uses its direct GEMV, with none.
 pub fn glmFp8DequantScratchBytes(config: *const model_mod.ModelConfig, rows: u64, pending_layers: u64) u64 {
     if (!config.fp8_block128_trunk or rows <= @as(u64, @intCast(fp8_block.gemv_max_rows))) return 0;
     const fp8_int8_nax = @import("../fp8_int8_nax.zig");
-    if (!fp8_block.reference_route and !glm5_model.reference_numerics and !glm5_model.teacher and fp8_int8_nax.takesBlock(rows)) {
-        return 3 *| fp8_int8_nax.scratchBytes(rows, @max(config.hidden_size, config.intermediate_size)) *| pending_layers;
-    }
+    const prefill_plan = @import("../prefill_plan.zig");
     const hidden: u64 = config.hidden_size;
+    const rows_usize = std.math.cast(usize, rows) orelse std.math.maxInt(usize);
+    const tail_rows_usize = rows_usize +| prefill_plan.TAIL_MERGE_MAX;
+    if (!fp8_block.reference_route and !glm5_model.reference_numerics and !glm5_model.teacher and
+        fp8_int8_nax.takesBlock(rows_usize) and fp8_int8_nax.takesBlock(tail_rows_usize))
+    {
+        const mla_v_width: u64 = @as(u64, config.num_attention_heads) *| config.mla_v_head_dim;
+        const kda_d: u64 = config.linear_key_head_dim;
+        const kda_width: u64 = @as(u64, config.linear_num_value_heads) *| kda_d;
+        const s_hidden = fp8_int8_nax.scratchBytesBlock(rows, hidden);
+        const kda_attn: u64 = if (kda_width > 0)
+            6 *| s_hidden +|
+                (if (kda_d > 0) 2 *| fp8_int8_nax.scratchBytesBlock(rows, kda_d) else 0) +|
+                fp8_int8_nax.scratchBytesBlock(rows, kda_width)
+        else
+            0;
+        const mla_attn: u64 = if (mla_v_width > 0)
+            4 *| s_hidden +|
+                (if (config.mla_q_lora_rank > 0) 2 *| fp8_int8_nax.scratchBytesBlock(rows, config.mla_q_lora_rank) else 0) +|
+                fp8_int8_nax.scratchBytesBlock(rows, mla_v_width)
+        else
+            0;
+        const dense_ffn: u64 = if (config.intermediate_size > 0)
+            2 *| s_hidden +| fp8_int8_nax.scratchBytesBlock(rows, config.intermediate_size)
+        else
+            0;
+        const shared_ffn: u64 = if (config.moe_intermediate_size > 0)
+            2 *| s_hidden +| fp8_int8_nax.scratchBytesBlock(rows, config.moe_intermediate_size)
+        else
+            0;
+        const per_layer = @max(kda_attn, mla_attn) +| @max(dense_ffn, shared_ffn);
+        return per_layer *| pending_layers;
+    }
     const dense = 3 *| hidden *| config.intermediate_size;
     const shared = 3 *| hidden *| config.moe_intermediate_size;
     const mla = @as(u64, config.mla_q_lora_rank) *| (hidden +| @as(u64, config.num_attention_heads) *| config.mla_qk_nope_head_dim) +|
@@ -370,10 +401,6 @@ test "GLM raw FP8 scratch bills all pending projections only beyond direct decod
     fp8_int8_nax.block_override = false;
     try std.testing.expectEqual(@as(u64, 576 * 1024 * 1024), glmFp8DequantScratchBytes(&cfg, 2048, 2));
     try std.testing.expectEqual(glmFp8DequantScratchBytes(&cfg, 17, 1) * 2, glmFp8DequantScratchBytes(&cfg, 2048, 2));
-    fp8_int8_nax.block_override = null;
-    if (fp8_int8_nax.takesBlock(256)) {
-        try std.testing.expect(glmFp8DequantScratchBytes(&cfg, 256, 2) < 64 * 1024 * 1024);
-    }
 }
 
 test "GLM billed checkpoint peak equals the checkpoints its prefill captures, whatever stride is configured" {

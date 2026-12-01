@@ -222,6 +222,21 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
   the dequant + MLX GEMM route serves. `kld capture` keeps that route at every width (`fp8_block.reference_route`),
   so teacher fixtures reproduce; GLM's raw-FP8 trunk keeps `fp8_block.linear`.
   [perf-baselines](mimo2-perf.md#mimo-fp8-tile) has the audit.
+- Zero-copy `int8 x int8` NAX prefill (`src/fp8_int8_nax.zig`, NAX GPUs only, precompiled in `sushi.metallib` for Cooler
+  and warmed via `warmMlxKernels` on legacy MLX): replaces BF16 weight materialization + GEMM on `fp8_block` (128x128
+  block-scaled E4M3 dense, split-QKV, and routed gather) and stock `mlx_quantized_matmul` on `mxfp8` (32x1 E8M0 E4M3
+  dense and batched projections), quantizing activations once into `int8` (`GS=128` for `fp8_block`, `GS=32` for `mxfp8`)
+  and decoding weights on the fly into threadgroup memory (`BK=128, BKP=144` double-buffered, `WM=BM/16, WN=1` full-width
+  `16x64x32` NAX `matmul2d`, `BM=64` 128t for `M < 128` and `BM=128` 256t for `M >= 128`).
+  - Weight decode uses the exact exponent-cancelled `half2` identity `as_type<half>(ushort(b & 0x7fu) << 7) == |E4M3(b)| / 256.0`
+    with a 128-entry `half` inverse-amax LUT (`SUSHI_FP8_INV_H_LUT`) and a uniform FP32 fallback for ultra-tiny blocks
+    (`mcode < 0x30`, where `127 / amax_raw` would overflow FP16), direct `tensor<device int8_t>` `tA`, and
+    `#pragma clang loop unroll(disable)` on the inner `mxfp8` loop to avoid Clang's register-occupancy cliff.
+  - Default routing bounds (measured on `shared.fp8_int8_prefill`): `fp8_block` dense `M >= 129` (uncapped above),
+    `fp8_block` gather `avg_rows >= 8`, `mxfp8` dense `M >= 64` with `K >= 1024` (uncapped above), `mxfp8` batched
+    `M >= 512` with `K >= 1024`, and `mxfp8` gather disabled by default (`mlx_gather_qmm` stays faster). Bypassed under
+    `fp8_block.reference_route`, `glm5_model.reference_numerics`, `glm5_model.teacher`, and `dsv41_model.exact_matmul`.
+    Eliminates per-layer BF16 dequant transient buffers in the prefill memory bills (`glm5_bill`, `mimo_bill`).
 - Qwen4 HC + GDN prefill fusions take the chunk WIDTH as a scalar INPUT.
 - GDN prefill (S >= 64) takes one of three recurrences (`GdnRoute`): stock, blocked-seq, or oMLX's software-pipelined
   kernel (mlx-serve #641; 8 lanes per value row, 12-token blocks prefetched), the route of qwen4_exp on NAX GPUs;

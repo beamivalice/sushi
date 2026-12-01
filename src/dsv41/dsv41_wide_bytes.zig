@@ -260,6 +260,21 @@ fn attention(c: *const Config, li: usize, L: u64, p0: u64) u64 {
     const wo_a_dec = decodedTrunkWeight(c, L, H * hd * c.o_lora);
     const wo_b_out = pool_class.poolBytes(@intCast(L * c.dim * act));
     const wo_b_dec = decodedTrunkWeight(c, L, @as(u64, c.o_groups) * c.o_lora * c.dim);
+    const mxfp8_int8 = c.trunk_dec == null and !fp8_block.reference_route and fp8_int8_nax.takesMxfp8(@intCast(L));
+    const wq_a_wkv_scratch: u64 = if (mxfp8_int8 and c.dim % 64 == 0 and
+        (fp8_int8_nax.takesMxfp8Dims(L, c.dim, c.q_lora) or fp8_int8_nax.takesMxfp8Dims(L, c.dim, hd)))
+        fp8_int8_nax.scratchBytes(L, c.dim)
+    else
+        0;
+    const wq_b_scratch: u64 = if (mxfp8_int8 and c.q_lora % 64 == 0 and
+        fp8_int8_nax.takesMxfp8Dims(L, c.q_lora, H * hd))
+        fp8_int8_nax.scratchBytes(L, c.q_lora)
+    else
+        0;
+    const wq_a_peak = pool_class.poolBytes(@intCast(L * c.q_lora * act)) + pool_class.poolBytes(@intCast(L * hd * act)) + wq_a_wkv_scratch;
+    const wq_b_peak = 2 * pool_class.poolBytes(@intCast(L * c.q_lora * act)) + pool_class.poolBytes(@intCast(L * hd * act)) +
+        pool_class.poolBytes(@intCast(L * H * hd * act)) + wq_b_scratch;
+
     if (c.trunk_dec != null) {
         // `exl3.linear.run` holds `prepared` and `inner` live alongside the decoded weight or `finishIndexedAs` output;
         // on the composed arm, `linearGroupedWith` also flattens transposed `obg` (`flat`).
@@ -269,15 +284,14 @@ fn attention(c: *const Config, li: usize, L: u64, p0: u64) u64 {
         const wo_b_peak = oa_bytes + mid_bytes + oa_bytes + wo_b_out + @max(wo_b_dec, wo_b_out);
         out.bytes += @max(wo_a_peak, wo_b_peak);
     } else {
-        const mxfp8_int8 = !fp8_block.reference_route and fp8_int8_nax.takesMxfp8(@intCast(L));
         const wo_b_in: u64 = c.o_groups * c.o_lora;
         const wo_b_scratch = if (mxfp8_int8 and wo_b_in % 64 == 0 and fp8_int8_nax.takesMxfp8Dims(L, wo_b_in, c.dim)) fp8_int8_nax.scratchBytes(L, wo_b_in) else 0;
         const wo_a_in: u64 = H * hd / c.o_groups;
-        const wo_a_scratch = if (mxfp8_int8 and wo_a_in >= 1024 and wo_a_in % 64 == 0 and fp8_int8_nax.takesMxfp8Dims(L, wo_a_in, c.o_lora)) fp8_int8_nax.scratchBytesBatched(c.o_groups, L, wo_a_in) else 0;
+        const wo_a_scratch = if (mxfp8_int8 and wo_a_in >= 1024 and wo_a_in % 64 == 0 and fp8_int8_nax.takesMxfp8BatchedDims(L, wo_a_in, c.o_lora)) fp8_int8_nax.scratchBytesBatched(c.o_groups, L, wo_a_in) else 0;
         out.bytes += @max(oa_bytes + wo_a_scratch, oa_bytes + mid_bytes + wo_b_out + wo_b_scratch);
     }
     const last_heads = if (grouped) 0 else pool_class.poolBytes(@intCast((L - last) * H * hd * act));
-    return t.bytes + heads.bytes + @max(span, last_heads + out.bytes);
+    return @max(@max(wq_a_peak, wq_b_peak), t.bytes + heads.bytes + @max(span, last_heads + out.bytes));
 }
 
 /// Transient f16 bank decoded once by `trunk_gemm.decodeDense` when `Stq.apply` / `Stq.applyGrouped` takes the
@@ -512,8 +526,9 @@ fn combinedChain(c: *const Config, L: u64, p: u64) u64 {
     var shared: Tally = .{};
     shared.t(1, n * i32b);
     shared.t(1, n * 4);
+    const shared_prefix = shared.bytes;
     sharedOps(&shared, c, L);
-    const shared_peak = sharedOpsPeak(c, L, shared.bytes);
+    const shared_peak = sharedOpsPeak(c, L, shared_prefix, shared.bytes);
     var base = shared;
     base.t(1, n * 4);
     windows(&base, c, n, p);
@@ -573,14 +588,27 @@ fn sharedOps(t: *Tally, c: *const Config, L: u64) void {
     t.t(3, 4);
 }
 
-/// Peak during `sharedExpert` when `c.trunk_dec` routes `ly.shared[2]` (`I -> D`) through `exl3.linear.run`:
-/// `prepared` (`[L, I]`) and `inner` (`[L, D]`, matching `sharedOps`'s output slot) stay live alongside either
-/// the decoded f16 weight (`decodedTrunkWeight`) or `finishIndexedAs`'s output (`[L, D]`). Non-`trunk_dec` loads
-/// return `shared_bytes` untouched.
-fn sharedOpsPeak(c: *const Config, L: u64, shared_bytes: u64) u64 {
-    if (c.trunk_dec == null) return shared_bytes;
+/// Peak during `sharedExpert`:
+/// - With `c.trunk_dec`: `ly.shared[2]` (`I -> D`) routes through `exl3.linear.run`, keeping `prepared` (`[L, I]`)
+///   and `inner` (`[L, D]`) live alongside the decoded f16 weight (`decodedTrunkWeight`) or `finishIndexedAs`'s output.
+/// - Without `c.trunk_dec` (MXFP8 trunk): `ly.shared[0..1]` (`D -> I`) and `ly.shared[2]` (`I -> D`) hold their
+///   `fp8_int8_nax` activation scratch (`xq` + `xs`) whenever `takesMxfp8Dims` applies at width `L`.
+fn sharedOpsPeak(c: *const Config, L: u64, prefix_bytes: u64, shared_bytes: u64) u64 {
     const D: u64 = c.dim;
     const I: u64 = c.moe_inter;
+    if (c.trunk_dec == null) {
+        if (fp8_block.reference_route or !fp8_int8_nax.takesMxfp8(@intCast(L))) return shared_bytes;
+        const gu_scratch: u64 = if (D % 64 == 0 and fp8_int8_nax.takesMxfp8Dims(L, D, I))
+            fp8_int8_nax.scratchBytes(L, D)
+        else
+            0;
+        const down_scratch: u64 = if (I % 64 == 0 and fp8_int8_nax.takesMxfp8Dims(L, I, D))
+            fp8_int8_nax.scratchBytes(L, I)
+        else
+            0;
+        const gu_peak = prefix_bytes + 2 * pool_class.poolBytes(@intCast(L * I * act)) + gu_scratch;
+        return @max(gu_peak, shared_bytes + down_scratch);
+    }
     const down_dec = decodedTrunkWeight(c, L, D * I);
     return shared_bytes + pool_class.poolBytes(@intCast(L * I * act)) + @max(down_dec, pool_class.poolBytes(@intCast(L * D * act)));
 }
@@ -593,7 +621,7 @@ fn fp4Routed(c: *const Config, L: u64) u64 {
     const n = L * c.top_k;
     var shared: Tally = .{};
     sharedOps(&shared, c, L);
-    const shared_peak = sharedOpsPeak(c, L, shared.bytes);
+    const shared_peak = sharedOpsPeak(c, L, 0, shared.bytes);
     var t = shared;
     t.t(6, n * 4);
     t.t(1, n * D * act);
@@ -667,4 +695,57 @@ test "dsv41 wide routed prices trunk_dec sharedGemm decoded f16 weight in fusedC
         pool_class.poolBytes(@intCast(@as(u64, comb_cfg.dim) * comb_cfg.moe_inter * 2));
     try std.testing.expectEqual(expected_comb_shared_peak, combinedChain(&comb_cfg, L, direct_planes + 1));
     try std.testing.expect(combinedChain(&comb_cfg, L, direct_planes + 1) > combinedChain(&comb_no_trunk, L, direct_planes + 1));
+}
+
+test "dsv41 wide bytes prices mxfp8 INT8 scratch for wq_a/wkv, wq_b, and sharedExpert when trunk_dec is null" {
+    const std = @import("std");
+    const prev_ref = fp8_block.reference_route;
+    const prev_ov = fp8_int8_nax.mxfp8_override;
+    const prev_max = fp8_int8_nax.mxfp8_max_m;
+    const prev_wmax = fp8_int8_nax.mxfp8_wide_n_max_m;
+    defer {
+        fp8_block.reference_route = prev_ref;
+        fp8_int8_nax.mxfp8_override = prev_ov;
+        fp8_int8_nax.mxfp8_max_m = prev_max;
+        fp8_int8_nax.mxfp8_wide_n_max_m = prev_wmax;
+    }
+    fp8_block.reference_route = false;
+    fp8_int8_nax.mxfp8_override = null;
+    fp8_int8_nax.mxfp8_max_m = std.math.maxInt(usize);
+    fp8_int8_nax.mxfp8_wide_n_max_m = std.math.maxInt(usize);
+
+    var c = try cfg_mod.releaseStqForTest();
+    c.trunk_dec = null;
+    c.expert_dec = null;
+    const L: u64 = 256;
+    if (!fp8_int8_nax.takesMxfp8(@intCast(L))) return;
+
+    // 1. `sharedOpsPeak` adds `scratchBytes(L, moe_inter)` to `shared_bytes` when `shared[2]` takes INT8.
+    var shared_t: Tally = .{};
+    sharedOps(&shared_t, &c, L);
+    const down_scratch = fp8_int8_nax.scratchBytes(L, c.moe_inter);
+    try std.testing.expect(down_scratch > 0);
+    try std.testing.expectEqual(shared_t.bytes + down_scratch, sharedOpsPeak(&c, L, 0, shared_t.bytes));
+    // With `reference_route = true`, INT8 scratch drops back to 0.
+    fp8_block.reference_route = true;
+    try std.testing.expectEqual(shared_t.bytes, sharedOpsPeak(&c, L, 0, shared_t.bytes));
+    fp8_block.reference_route = false;
+
+    // 2. Narrow-head config where `wq_a/wkv` INT8 scratch dominates attention peak.
+    var narrow = c;
+    narrow.heads = 2;
+    narrow.head_dim = 64;
+    narrow.q_lora = 128;
+    narrow.o_groups = 1;
+    narrow.o_lora = 64;
+    narrow.dim = 4096;
+    narrow.ratios = @splat(0);
+    const attn_int8 = attention(&narrow, 0, L, 0);
+    fp8_block.reference_route = true;
+    const attn_ref = attention(&narrow, 0, L, 0);
+    try std.testing.expect(attn_int8 >= attn_ref);
+    const wq_a_peak = pool_class.poolBytes(@intCast(L * narrow.q_lora * act)) +
+        pool_class.poolBytes(@intCast(L * narrow.head_dim * act)) +
+        fp8_int8_nax.scratchBytes(L, narrow.dim);
+    try std.testing.expect(attn_int8 >= wq_a_peak);
 }

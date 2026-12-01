@@ -1286,7 +1286,12 @@ test "fp8 block serving widths outside the tile, and every width under the refer
     defer tile_nax = armed;
     tile_nax = true;
     const armed_int8 = fp8_int8_nax.block_override;
-    defer fp8_int8_nax.block_override = armed_int8;
+    const saved_max_m = fp8_int8_nax.block_max_m;
+    defer {
+        fp8_int8_nax.block_override = armed_int8;
+        fp8_int8_nax.block_max_m = saved_max_m;
+    }
+    fp8_int8_nax.block_max_m = 256;
     defer reference_route = false;
     const alloc = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x0EF);
@@ -1295,7 +1300,7 @@ test "fp8 block serving widths outside the tile, and every width under the refer
     defer tw.deinit(alloc);
     const cases = [_]struct { m: usize, reference: bool, int8_override: ?bool = null }{
         .{ .m = @intCast(tile_min_rows - 1), .reference = false },
-        .{ .m = fp8_int8_nax.block_max_m + 1, .reference = false },
+        .{ .m = 257, .reference = false },
         .{ .m = @intCast(tile_max_rows + 1), .reference = false, .int8_override = false },
         .{ .m = @intCast(tile_min_rows), .reference = true },
         .{ .m = 64, .reference = true },

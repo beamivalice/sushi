@@ -4806,32 +4806,37 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
                 .{ .name = "M_size", .dtype = .int32, .scalar = true },
                 .{ .name = "E_size", .dtype = .int32, .scalar = true },
             };
-            for ([_]bool{ false, true }) |aligned_n| {
-                const targs = [_]catalog.RuntimeTarg{
-                    .{ .name = "T", .value = .{ .dtype = dt } },
-                    .{ .name = "ALIGNED_N", .value = .{ .boolean = aligned_n } },
-                };
-                try testing.expect(catalog.resolve("sushi_fp8_block_int8_qmm_nax", &bq_ins, &.{dt}, &targs, &res));
-                try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
-                try testing.expect(catalog.resolve("sushi_fp8_block_int8_gather_qmm_nax", &bgq_ins, &.{dt}, &targs, &res));
-                try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
-                try testing.expect(catalog.resolve("sushi_mxfp8_int8_qmm_nax", &mq_ins, &.{dt}, &targs, &res));
-                try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
-                try testing.expect(catalog.resolve("sushi_mxfp8_int8_gather_qmm_nax", &mgq_ins, &.{dt}, &targs, &res));
-                try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+            for ([_]i32{ 64, 128 }) |bm| {
+                const min_threads: usize = if (bm == 128) 256 else 128;
+                for ([_]bool{ false, true }) |aligned_n| {
+                    const targs = [_]catalog.RuntimeTarg{
+                        .{ .name = "T", .value = .{ .dtype = dt } },
+                        .{ .name = "BM", .value = .{ .int = bm } },
+                        .{ .name = "ALIGNED_N", .value = .{ .boolean = aligned_n } },
+                    };
+                    try testing.expect(catalog.resolve("sushi_fp8_block_int8_qmm_nax", &bq_ins, &.{dt}, &targs, &res));
+                    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= min_threads);
+                    try testing.expect(catalog.resolve("sushi_fp8_block_int8_gather_qmm_nax", &bgq_ins, &.{dt}, &targs, &res));
+                    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= min_threads);
+                    try testing.expect(catalog.resolve("sushi_mxfp8_int8_qmm_nax", &mq_ins, &.{dt}, &targs, &res));
+                    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= min_threads);
+                    try testing.expect(catalog.resolve("sushi_mxfp8_int8_gather_qmm_nax", &mgq_ins, &.{dt}, &targs, &res));
+                    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= min_threads);
 
-                const targs3 = [_]catalog.RuntimeTarg{
-                    .{ .name = "T", .value = .{ .dtype = dt } },
-                    .{ .name = "ALIGNED_N", .value = .{ .boolean = aligned_n } },
-                    .{ .name = "TP", .value = .{ .int = 4 } },
-                    .{ .name = "P0", .value = .{ .int = 128 } },
-                    .{ .name = "P1", .value = .{ .int = 64 } },
-                    .{ .name = "P2", .value = .{ .int = 64 } },
-                    .{ .name = "BPR", .value = .{ .int = 2 } },
-                    .{ .name = "VSB", .value = .{ .int = 0x3f800000 } },
-                };
-                try testing.expect(catalog.resolve("sushi_fp8_block_int8_qmm3_nax", &bq_ins, &.{ dt, dt, dt }, &targs3, &res));
-                try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+                    const targs3 = [_]catalog.RuntimeTarg{
+                        .{ .name = "T", .value = .{ .dtype = dt } },
+                        .{ .name = "BM", .value = .{ .int = bm } },
+                        .{ .name = "ALIGNED_N", .value = .{ .boolean = aligned_n } },
+                        .{ .name = "TP", .value = .{ .int = 4 } },
+                        .{ .name = "P0", .value = .{ .int = 128 } },
+                        .{ .name = "P1", .value = .{ .int = 64 } },
+                        .{ .name = "P2", .value = .{ .int = 64 } },
+                        .{ .name = "BPR", .value = .{ .int = 2 } },
+                        .{ .name = "VSB", .value = .{ .int = 0x3f800000 } },
+                    };
+                    try testing.expect(catalog.resolve("sushi_fp8_block_int8_qmm3_nax", &bq_ins, &.{ dt, dt, dt }, &targs3, &res));
+                    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= min_threads);
+                }
             }
         }
     }

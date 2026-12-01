@@ -511,19 +511,19 @@ fn runGemmPeak(run: *report.Run) anyerror!void {
 pub const fp8_int8_prefill: report.Bench = .{
     .name = "shared.fp8_int8_prefill",
     .scope = .shared,
-    .what = "A/B/B/A prefill crossover (us) for zero-copy int8xint8 NAX vs baseline across fp8_block (dense, qkv) and mxfp8 (dense, batched wo_a, grouped sorted MoE)",
+    .what = "A/B/B/A prefill crossover (us) for zero-copy int8xint8 NAX vs baseline across fp8_block (dense, qkv, gather) and mxfp8 (dense, batched wo_a, grouped sorted MoE)",
     .unit = .us,
     .steps = 8,
     .axes = &.{
-        .{ .name = "case", .values = &.{ "fp8_dense_4k", "fp8_qkv", "mxfp8_dense_4k", "mxfp8_gate_12k", "mxfp8_wo_b8", "mxfp8_gather_e64" }, .numeric = false },
-        .{ .name = "rows", .values = &.{ "64", "128", "256", "512", "1024", "2048" } },
+        .{ .name = "case", .values = &.{ "fp8_dense_4k", "fp8_qkv", "fp8_gather_e64", "mxfp8_dense_4k", "mxfp8_gate_12k", "mxfp8_wo_b8", "mxfp8_gather_e64" }, .numeric = false },
+        .{ .name = "rows", .values = &.{ "64", "128", "256", "512", "1024", "2048", "4096" } },
     },
     .arms = &.{ "baseline", "int8_nax" },
     .ref = "baseline",
     .run = runFp8Int8Prefill,
 };
 
-const Fp8CaseKind = enum { fp8_dense, fp8_qkv, mxfp8_dense, mxfp8_wo, mxfp8_gather };
+const Fp8CaseKind = enum { fp8_dense, fp8_qkv, fp8_gather, mxfp8_dense, mxfp8_wo, mxfp8_gather };
 
 const Fp8PrefillCtx = struct {
     kind: Fp8CaseKind,
@@ -550,8 +550,64 @@ fn fp8PrefillStep(ca: Fp8PrefillArm, s: mlx.mlx_stream, _: usize, x: Arr) anyerr
             } else {
                 try fp8_block.projectServing(s, x, ca.c.w, ca.c.sc, ca.c.split, &outs);
             }
-            for (outs[1..ca.c.split.outputs()]) |a| _ = mlx.mlx_array_free(a);
-            return outs[0];
+            if (ca.c.split.outputs() == 1) return outs[0];
+            // Keep all 3 QKV outputs live in the lazy graph so baseline cannot prune K/V matmuls.
+            var acc = mlx.mlx_array_new();
+            errdefer if (acc.ctx != null) {
+                _ = mlx.mlx_array_free(acc);
+            };
+            const starts = [_]c_int{ 0, 0 };
+            const stops = [_]c_int{ 1, 1 };
+            const strides = [_]c_int{ 1, 1 };
+            for (0..ca.c.split.outputs()) |p| {
+                var elem = mlx.mlx_array_new();
+                defer if (elem.ctx != null) {
+                    _ = mlx.mlx_array_free(elem);
+                };
+                try mlx.check(mlx.mlx_slice(&elem, outs[p], &starts, 2, &stops, 2, &strides, 2, s));
+                _ = mlx.mlx_array_free(outs[p]);
+                outs[p] = .{};
+                if (p == 0) {
+                    acc = elem;
+                    elem = .{};
+                } else {
+                    var next = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(next);
+                    try mlx.check(mlx.mlx_add(&next, acc, elem, s));
+                    _ = mlx.mlx_array_free(acc);
+                    acc = next;
+                }
+            }
+            return acc;
+        },
+        .fp8_gather => {
+            if (ca.int8) {
+                return (try fp8_int8_nax.gatherBlockMatmul(s, x, ca.c.w, ca.c.sc, ca.c.inds, true)) orelse return error.IneligibleInt8;
+            }
+            const ws = mlx.getShape(ca.c.w);
+            const ss = mlx.getShape(ca.c.sc);
+            const e = ws[0];
+            const n = ws[1];
+            const k = ws[2];
+            var w2 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(w2);
+            var s2 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(s2);
+            try mlx.check(mlx.mlx_reshape(&w2, ca.c.w, &[_]c_int{ e * n, k }, 2, s));
+            try mlx.check(mlx.mlx_reshape(&s2, ca.c.sc, &[_]c_int{ e * ss[1], ss[2] }, 2, s));
+            var dq: [1]Arr = .{.{}};
+            try fp8_block.dequantize(s, w2, s2, fp8_block.RowSplit.dense(@intCast(e * n)), &dq);
+            defer _ = mlx.mlx_array_free(dq[0]);
+            var dq3 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(dq3);
+            try mlx.check(mlx.mlx_reshape(&dq3, dq[0], &[_]c_int{ e, n, k }, 3, s));
+            var wt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(wt);
+            try mlx.check(mlx.mlx_transpose_axes(&wt, dq3, &[_]c_int{ 0, 2, 1 }, 3, s));
+            var y = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(y);
+            try mlx.check(mlx.mlx_gather_mm(&y, x, wt, .{}, ca.c.inds, true, s));
+            return y;
         },
         .mxfp8_dense, .mxfp8_wo => {
             if (ca.int8) {
@@ -575,6 +631,14 @@ fn fp8PrefillStep(ca: Fp8PrefillArm, s: mlx.mlx_stream, _: usize, x: Arr) anyerr
 }
 
 fn fp8PrefillSample(smp: Fp8PrefillSample, arm: usize) anyerror!f64 {
+    const prev_bov = fp8_int8_nax.block_override;
+    const prev_mov = fp8_int8_nax.mxfp8_override;
+    defer {
+        fp8_int8_nax.block_override = prev_bov;
+        fp8_int8_nax.mxfp8_override = prev_mov;
+    }
+    fp8_int8_nax.block_override = (arm == 1);
+    fp8_int8_nax.mxfp8_override = (arm == 1);
     const ns = try bench.chainNs(mlx.gpuStream(), smp.c.x0, smp.steps, Fp8PrefillArm{ .c = smp.c, .int8 = arm == 1 }, fp8PrefillStep);
     return (@as(f64, @floatFromInt(ns)) - smp.c.link_ns) / @as(f64, @floatFromInt(smp.steps));
 }
@@ -591,18 +655,44 @@ fn makeBenchFp8Weights(s: mlx.mlx_stream, split: fp8_block.RowSplit, k: c_int) !
     defer _ = mlx.mlx_array_free(bits);
     const lo = try mlx.newInt(0);
     defer _ = mlx.mlx_array_free(lo);
-    const hi = try mlx.newInt(250);
+    const hi = try mlx.newInt(254);
     defer _ = mlx.mlx_array_free(hi);
     try mlx.check(mlx.mlx_random_randint(&bits, lo, hi, &[_]c_int{ n, k }, 2, .int32, k0, s));
+    const nan_lo = try mlx.newInt(0x7f);
+    defer _ = mlx.mlx_array_free(nan_lo);
+    var is_nan = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(is_nan);
+    try mlx.check(mlx.mlx_equal(&is_nan, bits, nan_lo, s));
+    const zero = try mlx.newInt(0);
+    defer _ = mlx.mlx_array_free(zero);
+    var finite_bits = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(finite_bits);
+    try mlx.check(mlx.mlx_where(&finite_bits, is_nan, zero, bits, s));
     var w = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(w);
-    try mlx.check(mlx.mlx_astype(&w, bits, .uint8, s));
+    try mlx.check(mlx.mlx_astype(&w, finite_bits, .uint8, s));
     var sc = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(sc);
     try mlx.check(mlx.mlx_random_normal(&sc, &[_]c_int{ srows, @divExact(k, 128) }, 2, .float32, 0, 1e-3, .{}, s));
     try eval(w);
     try eval(sc);
     return .{ .w = w, .sc = sc };
+}
+
+fn makeBenchFp8GatherWeights(s: mlx.mlx_stream, experts: c_int, n: c_int, k: c_int) !WeightPair {
+    const flat = try makeBenchFp8Weights(s, fp8_block.RowSplit.dense(@intCast(experts * n)), k);
+    defer _ = mlx.mlx_array_free(flat.w);
+    defer _ = mlx.mlx_array_free(flat.sc);
+    var w3 = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(w3);
+    try mlx.check(mlx.mlx_reshape(&w3, flat.w, &[_]c_int{ experts, n, k }, 3, s));
+    const srows_e: c_int = @divTrunc(n + 127, 128);
+    var sc3 = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(sc3);
+    try mlx.check(mlx.mlx_random_normal(&sc3, &[_]c_int{ experts, srows_e, @divExact(k, 128) }, 3, .float32, 0, 1e-3, .{}, s));
+    try eval(w3);
+    try eval(sc3);
+    return .{ .w = w3, .sc = sc3 };
 }
 
 fn makeBenchMxfp8Weights(s: mlx.mlx_stream, shape: []const c_int) !WeightPair {
@@ -627,9 +717,11 @@ fn runFp8Int8Prefill(run: *report.Run) anyerror!void {
     const s = mlx.gpuStream();
     const prev_bmin = fp8_int8_nax.block_min_m;
     const prev_bmax = fp8_int8_nax.block_max_m;
+    const prev_bgmin = fp8_int8_nax.block_gather_min_avg_rows;
     const prev_mmin = fp8_int8_nax.mxfp8_min_m;
     const prev_mmax = fp8_int8_nax.mxfp8_max_m;
     const prev_mk = fp8_int8_nax.mxfp8_min_k;
+    const prev_mbmin = fp8_int8_nax.mxfp8_batched_min_m;
     const prev_wnmax = fp8_int8_nax.mxfp8_wide_n_max_m;
     const prev_gmin = fp8_int8_nax.mxfp8_gather_min_avg_rows;
     const prev_gmax = fp8_int8_nax.mxfp8_gather_max_avg_rows;
@@ -639,9 +731,11 @@ fn runFp8Int8Prefill(run: *report.Run) anyerror!void {
     defer {
         fp8_int8_nax.block_min_m = prev_bmin;
         fp8_int8_nax.block_max_m = prev_bmax;
+        fp8_int8_nax.block_gather_min_avg_rows = prev_bgmin;
         fp8_int8_nax.mxfp8_min_m = prev_mmin;
         fp8_int8_nax.mxfp8_max_m = prev_mmax;
         fp8_int8_nax.mxfp8_min_k = prev_mk;
+        fp8_int8_nax.mxfp8_batched_min_m = prev_mbmin;
         fp8_int8_nax.mxfp8_wide_n_max_m = prev_wnmax;
         fp8_int8_nax.mxfp8_gather_min_avg_rows = prev_gmin;
         fp8_int8_nax.mxfp8_gather_max_avg_rows = prev_gmax;
@@ -651,20 +745,21 @@ fn runFp8Int8Prefill(run: *report.Run) anyerror!void {
     }
     fp8_int8_nax.block_min_m = 1;
     fp8_int8_nax.block_max_m = std.math.maxInt(usize);
+    fp8_int8_nax.block_gather_min_avg_rows = 1;
     fp8_int8_nax.mxfp8_min_m = 1;
     fp8_int8_nax.mxfp8_max_m = std.math.maxInt(usize);
     fp8_int8_nax.mxfp8_min_k = 64;
+    fp8_int8_nax.mxfp8_batched_min_m = 1;
     fp8_int8_nax.mxfp8_wide_n_max_m = std.math.maxInt(usize);
     fp8_int8_nax.mxfp8_gather_min_avg_rows = 1;
     fp8_int8_nax.mxfp8_gather_max_avg_rows = std.math.maxInt(usize);
-    fp8_int8_nax.block_override = true;
-    fp8_int8_nax.mxfp8_override = true;
     fp8_block.tile_nax = true;
 
     const CaseSpec = struct { name: []const u8, kind: Fp8CaseKind, b: c_int, n: c_int, k: c_int, split: fp8_block.RowSplit };
     const specs = [_]CaseSpec{
         .{ .name = "fp8_dense_4k", .kind = .fp8_dense, .b = 1, .n = 4096, .k = 4096, .split = fp8_block.RowSplit.dense(4096) },
         .{ .name = "fp8_qkv", .kind = .fp8_qkv, .b = 1, .n = 3840, .k = 4096, .split = .{ .tp = 4, .parts = .{ 768, 128, 64 }, .v_scale = 0.707 } },
+        .{ .name = "fp8_gather_e64", .kind = .fp8_gather, .b = 64, .n = 1536, .k = 2048, .split = fp8_block.RowSplit.dense(1536) },
         .{ .name = "mxfp8_dense_4k", .kind = .mxfp8_dense, .b = 1, .n = 4096, .k = 4096, .split = fp8_block.RowSplit.dense(4096) },
         .{ .name = "mxfp8_gate_12k", .kind = .mxfp8_dense, .b = 1, .n = 12288, .k = 4096, .split = fp8_block.RowSplit.dense(12288) },
         .{ .name = "mxfp8_wo_b8", .kind = .mxfp8_wo, .b = 8, .n = 4096, .k = 512, .split = fp8_block.RowSplit.dense(4096) },
@@ -675,6 +770,7 @@ fn runFp8Int8Prefill(run: *report.Run) anyerror!void {
         if (!listed(run.axis("case"), sp.name)) continue;
         const wpair = switch (sp.kind) {
             .fp8_dense, .fp8_qkv => try makeBenchFp8Weights(s, sp.split, sp.k),
+            .fp8_gather => try makeBenchFp8GatherWeights(s, sp.b, sp.n, sp.k),
             .mxfp8_dense => try makeBenchMxfp8Weights(s, &.{ sp.n, sp.k }),
             .mxfp8_wo, .mxfp8_gather => try makeBenchMxfp8Weights(s, &.{ sp.b, sp.n, sp.k }),
         };
@@ -689,19 +785,26 @@ fn runFp8Int8Prefill(run: *report.Run) anyerror!void {
                 if (c.x0.ctx != null) _ = mlx.mlx_array_free(c.x0);
                 if (c.inds.ctx != null) _ = mlx.mlx_array_free(c.inds);
             }
-            if (sp.kind == .mxfp8_gather) {
-                const tok_rows: usize = rows_u * 8; // top-8 routing -> e.g. M=256 => 2048 routed = 32 rows/expert
-                const ih = try alloc.alloc(u32, tok_rows);
-                defer alloc.free(ih);
-                for (ih, 0..) |*v, i| v.* = @intCast((i * @as(usize, @intCast(sp.b))) / tok_rows);
-                c.inds = mlx.mlx_array_new_data(ih.ptr, &.{@intCast(tok_rows)}, 1, .uint32);
-                try eval(c.inds);
-                try mlx.check(mlx.mlx_random_normal(&c.x0, &[_]c_int{ @intCast(tok_rows), 1, sp.k }, 3, .bfloat16, 0, 1.0, .{}, s));
-            } else if (sp.kind == .mxfp8_wo) {
-                try mlx.check(mlx.mlx_random_normal(&c.x0, &[_]c_int{ sp.b, rows, sp.k }, 3, .bfloat16, 0, 1.0, .{}, s));
-            } else {
-                try mlx.check(mlx.mlx_random_normal(&c.x0, &[_]c_int{ rows, sp.k }, 2, .bfloat16, 0, 1.0, .{}, s));
-            }
+            const eff_rows: u64 = switch (sp.kind) {
+                .fp8_gather, .mxfp8_gather => blk: {
+                    const tok_rows: usize = rows_u * 8; // top-8 routing -> e.g. M=256 => 2048 routed = 32 rows/expert
+                    const ih = try alloc.alloc(u32, tok_rows);
+                    defer alloc.free(ih);
+                    for (ih, 0..) |*v, i| v.* = @intCast((i * @as(usize, @intCast(sp.b))) / tok_rows);
+                    c.inds = mlx.mlx_array_new_data(ih.ptr, &.{@intCast(tok_rows)}, 1, .uint32);
+                    try eval(c.inds);
+                    try mlx.check(mlx.mlx_random_normal(&c.x0, &[_]c_int{ @intCast(tok_rows), 1, sp.k }, 3, .bfloat16, 0, 1.0, .{}, s));
+                    break :blk @intCast(tok_rows);
+                },
+                .mxfp8_wo => blk: {
+                    try mlx.check(mlx.mlx_random_normal(&c.x0, &[_]c_int{ sp.b, rows, sp.k }, 3, .bfloat16, 0, 1.0, .{}, s));
+                    break :blk @as(u64, @intCast(sp.b)) * rows_u;
+                },
+                else => blk: {
+                    try mlx.check(mlx.mlx_random_normal(&c.x0, &[_]c_int{ rows, sp.k }, 2, .bfloat16, 0, 1.0, .{}, s));
+                    break :blk rows_u;
+                },
+            };
             try eval(c.x0);
             const steps = run.steps(8);
             var t: [5]u64 = undefined;
@@ -709,6 +812,8 @@ fn runFp8Int8Prefill(run: *report.Run) anyerror!void {
             c.link_ns = bench.median(&t);
             const label = try std.fmt.allocPrint(run.a, "{s} [{d}x{d}] M={d}", .{ sp.name, sp.n, sp.k, rows_u });
             try run.interleave(label, Fp8PrefillSample{ .c = &c, .steps = steps }, fp8PrefillSample);
+            const flop: f64 = 2.0 * @as(f64, @floatFromInt(eff_rows)) * @as(f64, @floatFromInt(sp.k)) * @as(f64, @floatFromInt(sp.n));
+            for ([_][]const u8{ "baseline", "int8_nax" }) |arm| if (run.hasArm(arm)) try run.metric(arm, "TFLOP/s", "TFLOP/s", flop / run.lastMedianNs(arm) / 1e3);
         }
     }
 }

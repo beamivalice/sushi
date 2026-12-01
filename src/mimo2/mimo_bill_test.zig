@@ -50,3 +50,62 @@ test "a kv8 sliding ring's appends on MLX stay inside the slot bill when MLX's p
     try std.testing.expect(copied > 0);
     try std.testing.expect(copied <= bills.ringAppendCopyBytes(&cfg, 8) / 39);
 }
+
+test "mimo fp8Scratch guards tail-merge cap cliffs, o_proj width, and non-NAX fallback" {
+    const t = std.testing;
+    const mimo_bill = @import("mimo_bill.zig");
+    const fp8_block = @import("../fp8_block.zig");
+    const fp8_int8_nax = @import("../fp8_int8_nax.zig");
+
+    const saved_ov = fp8_int8_nax.block_override;
+    const saved_max = fp8_int8_nax.block_max_m;
+    const saved_ref = fp8_block.reference_route;
+    defer {
+        fp8_int8_nax.block_override = saved_ov;
+        fp8_int8_nax.block_max_m = saved_max;
+        fp8_block.reference_route = saved_ref;
+    }
+
+    var cfg = @import("../bills_fixtures_test.zig").mimoV2FlashBillConfig();
+    cfg.expert_layout = .mxfp4_individual;
+    cfg.intermediate_size = 12288;
+    fp8_block.reference_route = false;
+
+    fp8_int8_nax.block_override = false;
+    const bf16_bytes = mimo_bill.fp8Scratch(&cfg, 512).?;
+    try t.expect(bf16_bytes > 100 * 1024 * 1024);
+
+    fp8_int8_nax.block_override = null;
+    {
+        const matrix_on = @import("sushi_exl3").device.forceMatrix(true);
+        defer matrix_on.end();
+
+        try t.expect(fp8_int8_nax.takesBlock(512));
+        // Finite cap admitting 512 but not 512 + TAIL_MERGE_MAX must retain the BF16 dequant bill.
+        fp8_int8_nax.block_max_m = 512;
+        try t.expectEqual(bf16_bytes, mimo_bill.fp8Scratch(&cfg, 512).?);
+
+        // Uncapped takes the much smaller INT8 activation scratch bill through M=4096.
+        fp8_int8_nax.block_max_m = std.math.maxInt(usize);
+        const int8_512 = mimo_bill.fp8Scratch(&cfg, 512).?;
+        const int8_2048 = mimo_bill.fp8Scratch(&cfg, 2048).?;
+        try t.expect(int8_512 > 0 and int8_512 < bf16_bytes / 4);
+        try t.expect(int8_2048 > int8_512 and int8_2048 < bf16_bytes);
+
+        // Widening o_proj input past intermediate_size increases the billed INT8 scratch.
+        var wide_o = cfg;
+        wide_o.v_head_dim = 256;
+        try t.expect(mimo_bill.fp8Scratch(&wide_o, 512).? > int8_512);
+
+        // Reference route retains the full BF16 dequant bill.
+        fp8_block.reference_route = true;
+        try t.expectEqual(bf16_bytes, mimo_bill.fp8Scratch(&cfg, 512).?);
+        fp8_block.reference_route = false;
+    }
+    {
+        const matrix_off = @import("sushi_exl3").device.forceMatrix(false);
+        defer matrix_off.end();
+        try t.expect(!fp8_int8_nax.takesBlock(512));
+        try t.expectEqual(bf16_bytes, mimo_bill.fp8Scratch(&cfg, 512).?);
+    }
+}
