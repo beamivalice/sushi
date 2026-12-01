@@ -32,6 +32,18 @@ pub const ROWS_HELPERS: [:0]const u8 =
     \\  const float s3 = v.z - v.w;
     \\  return float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
     \\}
+    \\// Four consecutive columns per lane. The two register butterflies precede the five SIMD stages.
+    \\static inline float4 exl3_finish4(const device float *part, uint splits, uint stride, uint lane) {
+    \\  float4 v = 0.0f;
+    \\  for (uint s = 0; s < splits; ++s) v += *((const device float4 *)(part + (size_t)s * stride));
+    \\  const float4 a(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    \\  v = float4(a.x + a.z, a.y + a.w, a.x - a.z, a.y - a.w);
+    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\    const float4 other = simd_shuffle_xor(v, bit);
+    \\    v = (lane & bit) == 0u ? v + other : other - v;
+    \\  }
+    \\  return v;
+    \\}
     \\template <typename OutT>
     \\static inline OutT exl3_rope_lane(OutT a, uint ch, uint lane, float pf, const device float *freqs, int HD, int RD) {
     \\  #pragma clang fp contract(off)
@@ -488,21 +500,13 @@ const ROWS_FINISH_AT_ROW_MAJOR =
 
 pub const ROWS_FINISH_SOURCE: [:0]const u8 =
     \\const uint lane = uint(thread_index_in_simdgroup);
-    \\const uint b = uint(threadgroup_position_in_grid.x) * 128u + lane;
-    \\const uint r = uint(threadgroup_position_in_grid.z) * uint(ROWS) + uint(threadgroup_position_in_grid.y);
+    \\const uint b = uint(threadgroup_position_in_grid.x) * 128u + lane * 4u;
     \\const uint g = uint(threadgroup_position_in_grid.z);
-    \\float4 v = 0.0f;
-    \\for (uint s = 0u; s < uint(NSPLIT); s++) {
-    \\  const device float *p = part + (size_t)(r * uint(NSPLIT) + s) * uint(ODIM) + b;
-    \\  v += float4(p[0], p[32], p[64], p[96]);
-    \\}
-    \\v = exl3_h128(v, lane);
+    \\const uint r = g * uint(ROWS) + uint(threadgroup_position_in_grid.y);
+    \\const float4 v = exl3_finish4(part + (size_t)r * uint(NSPLIT) * uint(ODIM) + b, uint(NSPLIT), uint(ODIM), lane);
     \\const float psc = 0.08838834764831845f;
 ++ ROWS_FINISH_AT ++
-    \\yr[0] = OutT(v.x * psc * float(svh[g * uint(ODIM) + b]));
-    \\yr[32] = OutT(v.y * psc * float(svh[g * uint(ODIM) + b + 32u]));
-    \\yr[64] = OutT(v.z * psc * float(svh[g * uint(ODIM) + b + 64u]));
-    \\yr[96] = OutT(v.w * psc * float(svh[g * uint(ODIM) + b + 96u]));
+    \\for (uint i = 0; i < 4; ++i) yr[i] = OutT(v[i] * psc * float(svh[g * uint(ODIM) + b + i]));
 ;
 
 /// `ROWS_FINISH_SOURCE` storing each output as its OutT (bf16) rounding into f32 rows (`Mode.thru_bf16`).
@@ -512,24 +516,25 @@ pub const ROWS_FINISH_ROW_MAJOR_SOURCE: [:0]const u8 = src_f16.metalReplaceFound
 
 /// `ROWS_FINISH_SOURCE` for a one-bank query projection whose `HD`-channel heads leave tail-rotated by `RD`.
 pub const ROWS_FINISH_ROPE_SOURCE: [:0]const u8 =
+    \\#pragma clang fp contract(off)
     \\const uint lane = uint(thread_index_in_simdgroup);
-    \\const uint tg = uint(threadgroup_position_in_grid.x);
-    \\const uint b = tg * 128u + lane;
+    \\const uint b = uint(threadgroup_position_in_grid.x) * 128u + lane * 4u;
     \\const uint r = uint(threadgroup_position_in_grid.y);
-    \\float4 v = 0.0f;
-    \\for (uint s = 0u; s < uint(NSPLIT); s++) {
-    \\  const device float *p = part + (size_t)(r * uint(NSPLIT) + s) * uint(ODIM) + b;
-    \\  v += float4(p[0], p[32], p[64], p[96]);
-    \\}
-    \\v = exl3_h128(v, lane);
+    \\float4 v = exl3_finish4(part + (size_t)r * uint(NSPLIT) * uint(ODIM) + b, uint(NSPLIT), uint(ODIM), lane);
     \\const float psc = 0.08838834764831845f;
-    \\const uint ch = (tg * 128u) % uint(HD) + lane;
-    \\const float pf = float(pos[r]);
+    \\for (uint i = 0; i < 4; ++i) v[i] = float(OutT(v[i] * psc * float(svh[b + i])));
+    \\const uint ch = b % uint(HD);
+    \\if (ch >= uint(HD - RD)) {
+    \\  for (uint i = 0; i < 4; i += 2) {
+    \\    const float theta = float(pos[r]) * freqs[(ch + i - uint(HD - RD)) / 2u];
+    \\    const float cs = metal::precise::cos(theta), sn = metal::precise::sin(theta);
+    \\    const float x1 = v[i], x2 = v[i + 1];
+    \\    v[i] = x1 * cs - x2 * sn;
+    \\    v[i + 1] = x1 * sn + x2 * cs;
+    \\  }
+    \\}
     \\device OutT *yr = y + (size_t)r * uint(ODIM) + b;
-    \\yr[0] = exl3_rope_lane<OutT>(OutT(v.x * psc * float(svh[b])), ch, lane, pf, freqs, HD, RD);
-    \\yr[32] = exl3_rope_lane<OutT>(OutT(v.y * psc * float(svh[b + 32u])), ch + 32u, lane, pf, freqs, HD, RD);
-    \\yr[64] = exl3_rope_lane<OutT>(OutT(v.z * psc * float(svh[b + 64u])), ch + 64u, lane, pf, freqs, HD, RD);
-    \\yr[96] = exl3_rope_lane<OutT>(OutT(v.w * psc * float(svh[b + 96u])), ch + 96u, lane, pf, freqs, HD, RD);
+    \\for (uint i = 0; i < 4; ++i) yr[i] = OutT(v[i]);
 ;
 
 /// `ROWS_FINISH_SOURCE` of a one-bank launch whose row `y` leaves as HC streams: stream i is
@@ -647,67 +652,33 @@ pub const ROWS_RING_HELPERS: [:0]const u8 = ROWS_HELPERS ++
 /// `kv_norm` + tail RoPE + optional fp8 QAT on the `KV_D` segment in the idle simdgroups and copies unchanged rows
 /// of `ring` into `rout` in parallel threadgroups, eliminating the `ropeKvRing` barrier and DRAM roundtrip.
 const ROWS_FINISH_RMS_RING_BODY: [:0]const u8 =
-    \\threadgroup float fin[NORM];
-    \\threadgroup float kfin[KV_D];
     \\threadgroup float sums[32];
     \\threadgroup float ksums[32];
     \\threadgroup float inv_mean[1];
     \\threadgroup float kinv[1];
-    \\const uint b = sg * 128u + lane;
+    \\const uint b = sg * 128u + lane * 4u;
     \\const bool normed = sg * 128u < uint(NORM);
     \\constexpr uint Q_SGS = uint(NORM) / 128u;
     \\const uint ksg = sg - Q_SGS;
-    \\float4 v = 0.0f;
-    \\for (uint s = 0u; s < uint(NSPLIT); s++) {
-    \\  const device float *p = part + (size_t)(r * uint(NSPLIT) + s) * uint(ODIM) + b;
-    \\  v += float4(p[0], p[32], p[64], p[96]);
-    \\}
-    \\v = exl3_h128(v, lane);
+    \\const float4 v = exl3_finish4(part + (size_t)r * uint(NSPLIT) * uint(ODIM) + b, uint(NSPLIT), uint(ODIM), lane);
     \\const float psc = 0.08838834764831845f;
-    \\const OutT o0 = OutT(v.x * psc * float(svh[b]));
-    \\const OutT o1 = OutT(v.y * psc * float(svh[b + 32u]));
-    \\const OutT o2 = OutT(v.z * psc * float(svh[b + 64u]));
-    \\const OutT o3 = OutT(v.w * psc * float(svh[b + 96u]));
-    \\if (normed) {
-    \\  fin[b] = float(o0);
-    \\  fin[b + 32u] = float(o1);
-    \\  fin[b + 64u] = float(o2);
-    \\  fin[b + 96u] = float(o3);
-    \\} else {
-    \\  const uint kb = ksg * 128u + lane;
-    \\  kfin[kb] = float(o0);
-    \\  kfin[kb + 32u] = float(o1);
-    \\  kfin[kb + 64u] = float(o2);
-    \\  kfin[kb + 96u] = float(o3);
-    \\}
-    \\if (sg == 0u) {
-    \\  sums[lane] = 0.0f;
-    \\  ksums[lane] = 0.0f;
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\float tx[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    \\float4 tx;
     \\float acc = 0.0f;
-    \\if (normed) {
-    \\  for (int i = 0; i < 4; i++) {
-    \\    tx[i] = fin[sg * 128u + lane * 4u + uint(i)];
-    \\    acc = metal::fma(tx[i], tx[i], acc);
-    \\  }
-    \\  acc = simd_sum(acc);
-    \\  if (lane == 0u) sums[sg] = acc;
-    \\} else {
-    \\  for (int i = 0; i < 4; i++) {
-    \\    tx[i] = kfin[ksg * 128u + lane * 4u + uint(i)];
-    \\    acc = metal::fma(tx[i], tx[i], acc);
-    \\  }
-    \\  acc = simd_sum(acc);
-    \\  if (lane == 0u) ksums[ksg] = acc;
+    \\for (uint i = 0; i < 4; ++i) {
+    \\  tx[i] = float(OutT(v[i] * psc * float(svh[b + i])));
+    \\  acc = metal::fma(tx[i], tx[i], acc);
+    \\}
+    \\acc = simd_sum(acc);
+    \\if (lane == 0u) {
+    \\  if (normed) sums[sg] = acc;
+    \\  else ksums[ksg] = acc;
     \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\if (sg == 0u) {
-    \\  const float s = simd_sum(sums[lane]);
+    \\  const float s = simd_sum(lane < Q_SGS ? sums[lane] : 0.0f);
     \\  if (lane == 0u) inv_mean[0] = metal::precise::rsqrt(s / uint(NORM) + eps[0]);
     \\} else if (sg == Q_SGS) {
-    \\  const float s = simd_sum(ksums[lane]);
+    \\  const float s = simd_sum(lane < uint(KV_D) / 128u ? ksums[lane] : 0.0f);
     \\  if (lane == 0u) kinv[0] = metal::precise::rsqrt(s / float(KV_D) + eps[0]);
     \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3240,7 +3211,6 @@ test "exl3 project_rows: countedFits and normedRingFits enforce SRAM caps and pi
     bad_l.rows = NAX_ROWS_MAX;
     try t.expect(!countedFits(s, bad_l, g, .thru));
 
-    // normedRingFits must cap kv_dim at 2048 (matching kfin[2048] in ROWS_FINISH_RMS_RING_SOURCE).
     const bf2048: [2048]u16 = @splat(0);
     const f0 = [_]f32{1e-5};
     const iv0 = [_]i32{0};

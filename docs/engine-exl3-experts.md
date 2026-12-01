@@ -432,6 +432,9 @@ or from 1024 rows the decoded path below.
   threadgroup never straddles two. A threadgroup shifts `suh` to its linear's row (`SB1..SB3`), and the output is
   segment-major: each linear's `[rows, width]` contiguous. Its k split follows the stacked width, so a row's sum order
   may differ from the linear's own launch; each holds its own f32-truth bar (`linears sharing their input`).
+- The plain, RoPE and RMS/KV-ring split-K finishes read four consecutive f32 columns per lane. The first two H128
+  butterfly stages run in registers and the next five exchange lanes. The ring finish keeps those four values for
+  the RMS sum of squares, so each SIMD group shares only its norm subtotal.
 - **A stacked launch can leave its first linear rms-normed** (`linearSharedNormed`, `project_rows.launchRowsNormed`,
   kernel `sushi_exl3_rows_finish_rms`): one threadgroup a row finishes the row and norms its first segment as MLX's
   `rms_norm` does, sum for sum, so the finish and the norm are one dispatch. Bytes equal the launch, its finish and

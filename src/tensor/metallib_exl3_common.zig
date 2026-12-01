@@ -1154,7 +1154,6 @@ pub fn fcCleanSource(a: std.mem.Allocator, base: []const u8) ![]u8 {
     s = try replaceOptAlloc(a, s, "threadgroup float partial[SERIAL_REDUCTION?1024:3072];", "threadgroup float partial[3072];");
     s = try replaceOptAlloc(a, s, "if constexpr(SERIAL_REDUCTION)", "if (SERIAL_REDUCTION)");
     s = try replaceOptAlloc(a, s, "threadgroup float fin[NORM];", std.fmt.comptimePrint("threadgroup float fin[{d}];", .{tg_caps.rms_fin}));
-    s = try replaceOptAlloc(a, s, "threadgroup float kfin[KV_D];", std.fmt.comptimePrint("threadgroup float kfin[{d}];", .{tg_caps.rms_kfin}));
     s = try replaceOptAlloc(a, s, "constexpr uint U = uint(KV_D) * sizeof(OutT) / 16u;", "const uint U = uint(KV_D) * sizeof(OutT) / 16u;");
     s = try replaceOptAlloc(a, s, "constexpr uint Q_SGS = uint(NORM) / 128u;", "const uint Q_SGS = uint(NORM) / 128u;");
     s = try replaceOptAlloc(a, s, "constexpr uint KHEAD = uint(KV_D - RD);", "const uint KHEAD = uint(KV_D - RD);");
