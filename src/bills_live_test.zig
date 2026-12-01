@@ -1594,3 +1594,297 @@ test "bills: Trunk-billed affine INT8 NAX covers gs=64 {4,6,8}-bit and excludes 
         }
     }
 }
+
+test "bills: prefillTransientReserve and prefillTransientReserveAtKv match forwardWidthBytes with exact NAX delta" {
+    const affine_int8 = @import("affine_int8_nax.zig");
+    const nax_gate = @import("nax_gate.zig");
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+
+    var cfg = fixtures.qwen4DeployedTestConfig();
+    cfg.quant_bits = 4;
+    cfg.quant_group_size = 64;
+    cfg.quant_mode = .affine;
+
+    const saved = affine_int8.override;
+    defer affine_int8.override = saved;
+
+    for ([_]u64{ 512, 1024 }) |chunk| {
+        affine_int8.override = false;
+        const reserve_off = bills.prefillTransientReserve(&cfg, 8, chunk);
+        const reserve_kv_off = bills.prefillTransientReserveAtKv(&cfg, 8, chunk, 65_536);
+        const fw_off = bills.forwardWidthBytes(&cfg, 8, chunk, 65_536, false);
+
+        affine_int8.override = true;
+        const reserve_on = bills.prefillTransientReserve(&cfg, 8, chunk);
+        const reserve_kv_on = bills.prefillTransientReserveAtKv(&cfg, 8, chunk, 65_536);
+        const fw_on = bills.forwardWidthBytes(&cfg, 8, chunk, 65_536, false);
+        const expected_scratch = bills.affineInt8ScratchBytes(&cfg, chunk);
+
+        try testing.expect(expected_scratch > 0);
+        try testing.expectEqual(expected_scratch, fw_on - fw_off);
+        try testing.expectEqual(expected_scratch, reserve_on - reserve_off);
+        try testing.expectEqual(expected_scratch, reserve_kv_on - reserve_kv_off);
+        try testing.expectEqual(reserve_kv_on - fw_on, reserve_kv_off - fw_off);
+        try testing.expectEqual(reserve_on, bills.prefillTransientReserveAtKv(&cfg, 8, chunk, chunk));
+    }
+}
+
+test "bills: mixed-quant 5-bit override keeps DQ weight reserve and affine-64 override in mxfp4 bills INT8 scratch on M5" {
+    const affine_int8 = @import("affine_int8_nax.zig");
+    const nax_gate = @import("nax_gate.zig");
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+
+    const saved = affine_int8.override;
+    affine_int8.override = true;
+    defer affine_int8.override = saved;
+
+    const mixed_dq_json =
+        \\{
+        \\  "model_type": "qwen4_exp",
+        \\  "hidden_size": 2560,
+        \\  "intermediate_size": 7040,
+        \\  "num_hidden_layers": 4,
+        \\  "full_attention_interval": 4,
+        \\  "num_attention_heads": 16,
+        \\  "num_key_value_heads": 4,
+        \\  "head_dim": 256,
+        \\  "vocab_size": 151936,
+        \\  "num_experts": 512,
+        \\  "num_experts_per_tok": 10,
+        \\  "moe_intermediate_size": 768,
+        \\  "ple_layer_ids": [1],
+        \\  "ngram_size": 3,
+        \\  "heads_per_ngram": 8,
+        \\  "ngram_vocab_size_base": 20000000,
+        \\  "make_ngram_vocab_size_divisible_by": 128,
+        \\  "indexer_n_heads": 4,
+        \\  "indexer_head_dim": 128,
+        \\  "indexer_budget": 2048,
+        \\  "indexer_compress_ratio": 4,
+        \\  "quantization": {
+        \\    "bits": 4,
+        \\    "group_size": 64,
+        \\    "mode": "affine",
+        \\    "language_model.model.layers.0.mlp.gate": { "bits": 5, "group_size": 128 }
+        \\  }
+        \\}
+    ;
+    var mixed_cfg = try model_mod.parseConfigFromJson(testing.allocator, mixed_dq_json);
+    try testing.expect(mixed_cfg.affine_prefill.has_dq_fallback);
+    try testing.expect(!bills.affineInt8NaxCoversConfig(&mixed_cfg));
+    try testing.expectEqual(
+        3 * bills.prefillFfnWidth(&mixed_cfg) * @as(u64, mixed_cfg.hidden_size) * 2,
+        bills.prefillDequantWeightBytes(&mixed_cfg),
+    );
+    try testing.expect(bills.prefillDequantWeightBytes(&mixed_cfg) > 0);
+    try testing.expect(bills.affineInt8ScratchBytes(&mixed_cfg, 512) > 0);
+
+    // Scanned profile uses the exact max DQ tensor size when NAX is active, and conservative full FFN when NAX is off.
+    mixed_cfg.affine_prefill = .{
+        .scanned = true,
+        .has_int8_dense = true,
+        .has_int8_moe = true,
+        .has_dq_fallback = true,
+        .max_int8_dense_in = 10_240,
+        .max_int8_moe_in = 2560,
+        .max_dq_weight_bytes = 5120 * 2560 * 2,
+    };
+    try testing.expect(!bills.affineInt8NaxCoversConfig(&mixed_cfg));
+    try testing.expectEqual(@as(u64, 3 * 5120 * 2560 * 2), bills.prefillDequantWeightBytes(&mixed_cfg));
+    affine_int8.override = false;
+    try testing.expectEqual(
+        3 * bills.prefillFfnWidth(&mixed_cfg) * @as(u64, mixed_cfg.hidden_size) * 2,
+        bills.prefillDequantWeightBytes(&mixed_cfg),
+    );
+    affine_int8.override = true;
+
+    const mxfp4_affine_override_json =
+        \\{
+        \\  "model_type": "qwen4_exp",
+        \\  "hidden_size": 2560,
+        \\  "intermediate_size": 7040,
+        \\  "num_hidden_layers": 4,
+        \\  "full_attention_interval": 4,
+        \\  "num_attention_heads": 16,
+        \\  "num_key_value_heads": 4,
+        \\  "head_dim": 256,
+        \\  "vocab_size": 151936,
+        \\  "num_experts": 512,
+        \\  "num_experts_per_tok": 10,
+        \\  "moe_intermediate_size": 768,
+        \\  "ple_layer_ids": [1],
+        \\  "ngram_size": 3,
+        \\  "heads_per_ngram": 8,
+        \\  "ngram_vocab_size_base": 20000000,
+        \\  "make_ngram_vocab_size_divisible_by": 128,
+        \\  "indexer_n_heads": 4,
+        \\  "indexer_head_dim": 128,
+        \\  "indexer_budget": 2048,
+        \\  "indexer_compress_ratio": 4,
+        \\  "quantization": {
+        \\    "bits": 4,
+        \\    "group_size": 32,
+        \\    "mode": "mxfp4",
+        \\    "language_model.model.layers.0.self_attn.q_proj": { "bits": 8, "group_size": 64 }
+        \\  }
+        \\}
+    ;
+    const mxfp4_cfg = try model_mod.parseConfigFromJson(testing.allocator, mxfp4_affine_override_json);
+    try testing.expectEqual(model_mod.QuantMode.mxfp4, mxfp4_cfg.quant_mode);
+    try testing.expect(mxfp4_cfg.affine_prefill.has_int8_dense);
+    try testing.expect(!mxfp4_cfg.affine_prefill.has_dq_fallback);
+    try testing.expect(!bills.affineInt8NaxCoversConfig(&mxfp4_cfg));
+    try testing.expectEqual(@as(u64, 0), bills.prefillDequantWeightBytes(&mxfp4_cfg));
+    try testing.expect(bills.affineInt8ScratchBytes(&mxfp4_cfg, 512) > 0);
+}
+
+test "bills: Qwen HC (K=10240) and grouped MoE +16 pad boundary billing on M5" {
+    const affine_int8 = @import("affine_int8_nax.zig");
+    const nax_gate = @import("nax_gate.zig");
+    const pool = @import("tensor/pool_class.zig").poolBytes;
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+
+    const saved = affine_int8.override;
+    affine_int8.override = true;
+    defer affine_int8.override = saved;
+
+    var cfg = fixtures.qwen4DeployedTestConfig();
+    cfg.hc_count = 4;
+    cfg.quant_bits = 4;
+    cfg.quant_group_size = 64;
+    cfg.quant_mode = .affine;
+
+    var no_hc = cfg;
+    no_hc.hc_count = 1;
+
+    // Qwen HC down projects from hc_count * hidden_size = 4 * 2560 = 10240 (vs FFN width 7040).
+    try testing.expectEqual(@as(u64, 10_240), bills.maxDenseAffineInDim(&cfg));
+    try testing.expectEqual(@as(u64, 7_040), bills.maxDenseAffineInDim(&no_hc));
+    var dense_hc = cfg;
+    dense_hc.num_experts = 0;
+    try testing.expectEqual(affine_int8.scratchBytes(8192, 10_240), bills.affineInt8ScratchBytes(&dense_hc, 8192));
+    try testing.expectEqual(
+        @as(u64, 28_311_552),
+        affine_int8.scratchBytes(8192, 10_240) - affine_int8.scratchBytes(8192, 7040),
+    );
+    try testing.expect(affine_int8.scratchBytes(8192, 10_240) > affine_int8.scratchBytes(8192, 7040) + 28_000_000);
+
+    // Grouped MoE adds +16 row padding before rounding up to 64-row tiles, plus expert offsets.
+    // fwd=1024, top_k=10, E=512 -> sorted_rows=10240 (exact multiple of 64) pads to rpad=10304 (+1,179,648 bytes).
+    const dense_1024 = affine_int8.scratchBytes(1024, 10_240);
+    const unpadded_moe_1024 = affine_int8.scratchBytes(10_240, 2560);
+    const total_1024 = bills.affineInt8ScratchBytes(&cfg, 1024);
+    try testing.expectEqual(@as(u64, 1_179_648) + pool(512 * 4), total_1024 - (dense_1024 + unpadded_moe_1024));
+
+    // Boundary where sorted_rows % 64 in 49..63 (fwd=825, sorted_rows=8250, % 64 == 58 -> rpad=8320 vs 8256).
+    const dense_825 = affine_int8.scratchBytes(825, 10_240);
+    const expected_825 = dense_825 + affine_int8.scratchBytes(8250 + 16, 2560) + pool(512 * 4);
+    try testing.expectEqual(expected_825, bills.affineInt8ScratchBytes(&cfg, 825));
+
+    // At K=5056 (79*64), rpad jumping from 8256 to 8320 also crosses the 2560-page pool size class.
+    var cfg_cross = cfg;
+    cfg_cross.hc_count = 1;
+    cfg_cross.hidden_size = 5056;
+    const dense_cross = affine_int8.scratchBytes(825, bills.maxDenseAffineInDim(&cfg_cross));
+    const padded_cross = bills.affineInt8ScratchBytes(&cfg_cross, 825);
+    const unpadded_cross = dense_cross + affine_int8.scratchBytes(8250, 5056) + pool(512 * 4);
+    try testing.expectEqual(dense_cross + affine_int8.scratchBytes(8250 + 16, 5056) + pool(512 * 4), padded_cross);
+    try testing.expect(padded_cross > unpadded_cross);
+}
+
+test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk propagates profile" {
+    const affine_int8 = @import("affine_int8_nax.zig");
+    const mlx = @import("mlx.zig");
+    const model_load = @import("model_load.zig");
+    const nax_gate = @import("nax_gate.zig");
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+
+    const saved = affine_int8.override;
+    affine_int8.override = true;
+    defer affine_int8.override = saved;
+
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const putOnes = struct {
+        fn f(weights: *model_mod.Weights, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, st: mlx.mlx_stream) !void {
+            var arr = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(arr);
+            try mlx.check(mlx.mlx_ones(&arr, shape.ptr, @intCast(shape.len), dt, st));
+            try mlx.check(mlx.mlx_array_eval(arr));
+            const key = try weights.allocator.dupe(u8, name);
+            errdefer weights.allocator.free(key);
+            try weights.map.put(key, arr);
+        }
+    }.f;
+
+    // Case 1: 4-bit / gs=64 quantized lm_head -> INT8 NAX covered, DQ zero.
+    {
+        var weights = model_mod.Weights.init(testing.allocator);
+        defer weights.deinit();
+        try putOnes(&weights, "model.embed_tokens.weight", &.{ 64, 128 }, .bfloat16, s);
+        try putOnes(&weights, "model.norm.weight", &.{128}, .bfloat16, s);
+        try putOnes(&weights, "model.lm_head.weight", &.{ 64, 16 }, .uint32, s);
+        try putOnes(&weights, "model.lm_head.scales", &.{ 64, 2 }, .bfloat16, s);
+        try putOnes(&weights, "model.lm_head.biases", &.{ 64, 2 }, .bfloat16, s);
+
+        var cfg = model_mod.ModelConfig{
+            .model_type = "mimo_v2",
+            .weight_prefix = "model",
+            .expert_layout = .mxfp4_individual,
+            .num_hidden_layers = 0,
+            .hidden_size = 128,
+            .vocab_size = 64,
+            .quant_bits = 4,
+            .quant_group_size = 64,
+            .quant_mode = .affine,
+            .has_final_norm = true,
+            .norm_has_offset = false,
+            .tie_word_embeddings = false,
+        };
+        var t = try model_load.initTrunk(testing.io, testing.allocator, &cfg, &weights);
+        defer t.deinit();
+
+        try testing.expect(cfg.affine_prefill.scanned);
+        try testing.expect(cfg.affine_prefill.has_int8_dense);
+        try testing.expect(!cfg.affine_prefill.has_dq_fallback);
+        try testing.expectEqual(@as(u64, 128), cfg.affine_prefill.max_int8_dense_in);
+        try testing.expect(bills.affineInt8NaxCoversConfig(&cfg));
+        try testing.expectEqual(@as(u64, 0), bills.prefillDequantWeightBytes(&cfg));
+    }
+
+    // Case 2: 5-bit / gs=64 override on lm_head inside 4-bit model -> stamps has_dq_fallback and exact weight size.
+    {
+        var weights = model_mod.Weights.init(testing.allocator);
+        defer weights.deinit();
+        try putOnes(&weights, "model.embed_tokens.weight", &.{ 64, 128 }, .bfloat16, s);
+        try putOnes(&weights, "model.norm.weight", &.{128}, .bfloat16, s);
+        try putOnes(&weights, "model.lm_head.weight", &.{ 64, 20 }, .uint32, s);
+        try putOnes(&weights, "model.lm_head.scales", &.{ 64, 2 }, .bfloat16, s);
+        try putOnes(&weights, "model.lm_head.biases", &.{ 64, 2 }, .bfloat16, s);
+
+        var cfg = model_mod.ModelConfig{
+            .model_type = "mimo_v2",
+            .weight_prefix = "model",
+            .expert_layout = .mxfp4_individual,
+            .num_hidden_layers = 0,
+            .hidden_size = 128,
+            .vocab_size = 64,
+            .quant_bits = 4,
+            .quant_group_size = 64,
+            .quant_mode = .affine,
+            .has_final_norm = true,
+            .norm_has_offset = false,
+            .tie_word_embeddings = false,
+        };
+        var t = try model_load.initTrunk(testing.io, testing.allocator, &cfg, &weights);
+        defer t.deinit();
+
+        try testing.expect(cfg.affine_prefill.scanned);
+        try testing.expect(!cfg.affine_prefill.has_int8_dense);
+        try testing.expect(cfg.affine_prefill.has_dq_fallback);
+        try testing.expectEqual(@as(u64, 64 * 128 * 2), cfg.affine_prefill.max_dq_weight_bytes);
+        try testing.expect(!bills.affineInt8NaxCoversConfig(&cfg));
+        try testing.expectEqual(@as(u64, 3 * 64 * 128 * 2), bills.prefillDequantWeightBytes(&cfg));
+    }
+}

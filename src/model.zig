@@ -147,6 +147,18 @@ pub const CoolerPolicy = struct {
     for_test: ?bool = null,
 };
 
+/// Summary of affine INT8 NAX vs fallback DQ weight routing across a model's linear banks.
+/// Pre-load JSON parsing sets override presence flags; `Trunk.init` stamps `scanned = true` and exact widths.
+pub const AffinePrefillProfile = struct {
+    scanned: bool = false,
+    has_int8_dense: bool = false,
+    has_int8_moe: bool = false,
+    has_dq_fallback: bool = false,
+    max_int8_dense_in: u64 = 0,
+    max_int8_moe_in: u64 = 0,
+    max_dq_weight_bytes: u64 = 0,
+};
+
 pub const ModelConfig = struct {
     // Architecture identity
     model_type: []const u8 = "",
@@ -189,6 +201,7 @@ pub const ModelConfig = struct {
     quant_bits: u32 = 0,
     quant_group_size: u32 = 64,
     quant_mode: QuantMode = .affine,
+    affine_prefill: AffinePrefillProfile = .{},
     expert_streaming: bool = false,
     /// The streaming plan holds every routed expert (`CachePlan.resident`): no union workspace, no misses.
     expert_resident: bool = false,

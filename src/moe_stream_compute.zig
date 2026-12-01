@@ -547,8 +547,8 @@ pub fn gatherExpertMm(res: *mlx.mlx_array, x: mlx.mlx_array, w: mlx.mlx_array, s
     } else {
         if (mode == .affine and bi.ctx != null) {
             if (try affine_int8_nax.gatherMatmul(s, x, w, sc, bi, lhs_idx, rhs_idx, bits, group_size, sorted)) |gy| {
+                defer _ = mlx.mlx_array_free(gy);
                 try mlx.check(mlx.mlx_array_set(res, gy));
-                _ = mlx.mlx_array_free(gy);
                 return;
             }
         }
@@ -1480,7 +1480,12 @@ test "gatherPairExpertMm reuses INT8 NAX when both projections qualify and falls
     var r0 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(r0);
     try gatherExpertMm(&r0, x, w0, sc0, bi0, .{}, rhs, 4, 64, .affine, true, s);
+    var r1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(r1);
+    try gatherExpertMm(&r1, x, w1, sc1, bi1, .{}, rhs, 8, 64, .affine, true, s);
     try testing.expect(try test_support.qsaArraysAllEqual(p0, r0, s));
+    try testing.expect(try test_support.qsaArraysAllEqual(p1, r1, s));
+    try testing.expect(!(try test_support.qsaArraysAllEqual(r0, r1, s)));
 
     // Partial fallback (w0 4-bit + w1 2-bit): falls back per projection cleanly (1 INT8 + 1 stock).
     var f0 = mlx.mlx_array_new();
@@ -1490,8 +1495,13 @@ test "gatherPairExpertMm reuses INT8 NAX when both projections qualify and falls
     const before_fb = affine_int8_nax.gather_engaged;
     try gatherPairExpertMm(&f0, &f1, x, w0, sc0, bi0, 4, 64, .affine, w2, sc2, bi2, 2, 64, .affine, .{}, rhs, true, s);
     try testing.expectEqual(before_fb + 1, affine_int8_nax.gather_engaged);
+    var r2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(r2);
+    try gatherExpertMm(&r2, x, w2, sc2, bi2, .{}, rhs, 2, 64, .affine, true, s);
     try testing.expect(try test_support.qsaArraysAllEqual(f0, r0, s));
+    try testing.expect(try test_support.qsaArraysAllEqual(f1, r2, s));
+    try testing.expect(!(try test_support.qsaArraysAllEqual(f0, f1, s)));
     const f1_vals = try test_support.evalToF32(alloc, f1, @intCast(rows * n), s);
     defer alloc.free(f1_vals);
-    try testing.expect(std.math.isFinite(f1_vals[0]));
+    for (f1_vals) |v| try testing.expect(std.math.isFinite(v));
 }

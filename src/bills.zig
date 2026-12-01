@@ -645,10 +645,7 @@ pub fn prefillTransientReserveAtKv(
             .dequant_scratch_bytes = kvDequantScratchBytes(config, seq, @min(chunk, seq)),
             .uplift_16ths = fittedNet16ths(config, seq),
         },
-    ) + qsaMaskBytes(config, @min(chunk, @max(seq, 1)), seq) +
-        slidingBandScoreBytes(config, @min(chunk, @max(seq, 1))) +
-        fp8DequantScratchBytes(config, @min(chunk, @max(seq, 1))) +
-        trunkDecodeScratchBytes(config, @min(chunk, @max(seq, 1))) +
+    ) + forwardWidthBytes(config, kv_bits, @min(chunk, @max(seq, 1)), seq, false) +
         (if (config.expert_streaming) config.expert_fill_peak_bytes else 0) +
         bills_machine.cadenceInflightBytes(bills_machine.mlx_mb_per_buffer);
 }
@@ -2450,28 +2447,69 @@ pub fn rateGroupedPrefillBytesPerRow(config: *const model_mod.ModelConfig) u64 {
     return top_k * 2 * (@as(u64, config.hidden_size) * (2 + down) + 3 * @as(u64, config.moe_intermediate_size));
 }
 
-/// Whether `affine_int8_nax` handles this model's affine projections on the active machine,
+/// Whether `affine_int8_nax` is enabled and supported on the active hardware.
+pub fn affineInt8NaxAvailable() bool {
+    return @import("affine_int8_nax.zig").enabled() and @import("nax_gate.zig").verifyQmmNaxAvailable();
+}
+
+/// Widest input dimension of any dense affine projection that may enter `affine_int8_nax`.
+pub fn maxDenseAffineInDim(config: *const model_mod.ModelConfig) u64 {
+    if (config.affine_prefill.scanned) return config.affine_prefill.max_int8_dense_in;
+    const hidden: u64 = config.hidden_size;
+    const hc_dim: u64 = if (config.hc_count > 1) @as(u64, config.hc_count) *| hidden else 0;
+    const gdn_out_dim: u64 = @as(u64, config.linear_num_value_heads) *| @as(u64, config.linear_value_head_dim);
+    const heads: u64 = config.num_attention_heads;
+    const attn_o_dim: u64 = heads *| @as(u64, config.head_dim);
+    const attn_v_dim: u64 = heads *| @as(u64, config.v_head_dim);
+    const attn_gv_dim: u64 = heads *| @as(u64, config.global_v_head_dim);
+    return @max(
+        @max(hidden, prefillFfnWidth(config)),
+        @max(@max(hc_dim, gdn_out_dim), @max(attn_o_dim, @max(attn_v_dim, attn_gv_dim))),
+    );
+}
+
+/// Whether `affine_int8_nax` handles every affine projection of this model on the active machine,
 /// unpacking weights in threadgroup SRAM with zero decoded BF16 weight matrix.
 pub fn affineInt8NaxCoversConfig(config: *const model_mod.ModelConfig) bool {
     const affine_int8 = @import("affine_int8_nax.zig");
-    if (config.quant_mode != .affine) return false;
-    if (!affine_int8.covers(config.quant_bits, config.quant_group_size)) return false;
-    return affine_int8.enabled() and @import("nax_gate.zig").verifyQmmNaxAvailable();
+    if (!affineInt8NaxAvailable() or config.affine_prefill.has_dq_fallback) return false;
+    if (config.affine_prefill.scanned) return config.affine_prefill.has_int8_dense;
+    return config.quant_mode == .affine and affine_int8.covers(config.quant_bits, config.quant_group_size);
 }
 
 /// Quantized activation scratch (`xq` + `xs`, plus grouped MoE `offsets`) held by
 /// `affine_int8_nax` on NAX-eligible prefill forwards (`fwd >= MIN_M`).
 pub fn affineInt8ScratchBytes(config: *const model_mod.ModelConfig, fwd: u64) u64 {
     const affine_int8 = @import("affine_int8_nax.zig");
-    if (!affineInt8NaxCoversConfig(config) or fwd < affine_int8.MIN_M) return 0;
-    const in_dim: u64 = @max(@as(u64, config.hidden_size), prefillFfnWidth(config));
-    var bytes: u64 = affine_int8.scratchBytes(fwd, in_dim);
-    if (config.isMoe() and config.num_experts > 0) {
+    if (!affineInt8NaxAvailable()) return 0;
+
+    var dense_possible = false;
+    var moe_possible = false;
+    var dense_in: u64 = 0;
+    var moe_in: u64 = 0;
+
+    if (config.affine_prefill.scanned) {
+        dense_possible = config.affine_prefill.has_int8_dense;
+        moe_possible = config.affine_prefill.has_int8_moe;
+        dense_in = config.affine_prefill.max_int8_dense_in;
+        moe_in = config.affine_prefill.max_int8_moe_in;
+    } else {
+        const base_int8 = (config.quant_mode == .affine and affine_int8.covers(config.quant_bits, config.quant_group_size)) or config.affine_prefill.has_int8_dense;
+        dense_possible = base_int8;
+        moe_possible = base_int8 and config.isMoe() and !config.expert_streaming and config.expert_layout != .exl3_k4;
+        if (dense_possible) dense_in = maxDenseAffineInDim(config);
+        if (moe_possible) moe_in = @max(@max(@as(u64, config.hidden_size), @as(u64, config.expert_hidden)), @as(u64, config.moe_intermediate_size));
+    }
+
+    var bytes: u64 = 0;
+    if (dense_possible and fwd >= affine_int8.MIN_M and dense_in >= 64) {
+        bytes +|= affine_int8.scratchBytes(fwd, dense_in);
+    }
+    if (moe_possible and config.num_experts > 0 and moe_in >= 64) {
         const top_k: u64 = @max(@as(u64, config.num_experts_per_tok), 1);
         const sorted_rows = fwd *| top_k;
-        if (sorted_rows / @as(u64, config.num_experts) >= affine_int8.GATHER_MIN_AVG_ROWS) {
-            const moe_dim: u64 = @max(@as(u64, config.hidden_size), @as(u64, config.moe_intermediate_size));
-            bytes +|= affine_int8.scratchBytes(sorted_rows, moe_dim) + @as(u64, config.num_experts) * 4;
+        if (sorted_rows >= 64 and sorted_rows / @as(u64, config.num_experts) >= affine_int8.GATHER_MIN_AVG_ROWS) {
+            bytes +|= affine_int8.groupedScratchBytes(sorted_rows, moe_in, config.num_experts);
         }
     }
     return bytes;
@@ -2481,14 +2519,28 @@ pub fn affineInt8ScratchBytes(config: *const model_mod.ModelConfig, fwd: u64) u6
 /// (a bf16 copy of the weight plus its transpose, ~3 alive across the layer
 /// loop). Chunk-INDEPENDENT — it is weights, not activations — and billed only
 /// where the route can fire: affine-quantized weights when INT8 NAX does not
-/// cover the config, and (inside `prefillMemoryNeeded`) forwards at least
+/// cover the tensor, and (inside `prefillMemoryNeeded`) forwards at least
 /// `PREFILL_DQ_GEMM_MIN_M` wide. Reads the same kill switches the routes do,
 /// so an A/B with a route off reflects its real allocation.
 pub fn prefillDequantWeightBytes(config: *const model_mod.ModelConfig) u64 {
-    if (config.quant_bits == 0 or config.quant_mode != .affine) return 0;
     if (!trunk.prefillDqGemmEnabled()) return 0;
-    if (affineInt8NaxCoversConfig(config)) return 0;
-    return 3 * prefillFfnWidth(config) * @as(u64, config.hidden_size) * 2;
+    const affine_int8 = @import("affine_int8_nax.zig");
+    const fallback = 3 * prefillFfnWidth(config) * @as(u64, config.hidden_size) * 2;
+    if (config.affine_prefill.scanned) {
+        if (affineInt8NaxAvailable()) {
+            if (!config.affine_prefill.has_dq_fallback) return 0;
+            return if (config.affine_prefill.max_dq_weight_bytes > 0) 3 *| config.affine_prefill.max_dq_weight_bytes else fallback;
+        }
+        return if (config.affine_prefill.has_int8_dense or config.affine_prefill.has_dq_fallback) fallback else 0;
+    }
+    const has_any_affine = (config.quant_bits > 0 and config.quant_mode == .affine) or
+        config.affine_prefill.has_int8_dense or
+        config.affine_prefill.has_dq_fallback;
+    if (!has_any_affine) return 0;
+    if (affineInt8NaxAvailable() and !config.affine_prefill.has_dq_fallback) {
+        if (config.quant_mode != .affine or affine_int8.covers(config.quant_bits, config.quant_group_size)) return 0;
+    }
+    return fallback;
 }
 
 pub fn prefillFfnWidth(config: *const model_mod.ModelConfig) u64 {
@@ -3097,8 +3149,8 @@ fn requestPhasesWith(
 }
 
 /// What a forward of `fwd` rows over `keys` holds past `prefillMemoryNeeded`'s terms: the QSA select's mask, a ringed arch's
-/// band sheet, and the FP8 and trellis weight copies.
-/// The prefill chunk and the decode step are priced by it alike.
+/// band sheet, the FP8 and trellis weight copies, and the INT8 NAX activation scratch.
+/// The prefill chunk, the load-time sizer, and the decode step are priced by it alike.
 pub fn forwardWidthBytes(config: *const model_mod.ModelConfig, _: u64, fwd: u64, keys: u64, _: bool) u64 {
     return qsaMaskBytes(config, fwd, keys) +
         slidingBandScoreBytes(config, fwd) +

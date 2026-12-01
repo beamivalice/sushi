@@ -566,6 +566,37 @@ pub fn parseConfigFromJsonFor(allocator: std.mem.Allocator, content: []const u8,
                 },
             }
         }
+        // Scan predicate / per-tensor override entries for mixed-quant billing prior to weight load.
+        var q_it = q.iterator();
+        while (q_it.next()) |entry| {
+            const key = entry.key_ptr.*;
+            if (std.mem.eql(u8, key, "bits") or std.mem.eql(u8, key, "group_size") or std.mem.eql(u8, key, "mode")) continue;
+            if (entry.value_ptr.* != .object) continue;
+            const ov = entry.value_ptr.object;
+            if (ov.get("bits") == null and ov.get("group_size") == null and ov.get("mode") == null) continue;
+            const ov_bits: u32 = if (cfgField(ov, "bits")) |bv| try cfgInt(u32, bv) else config.quant_bits;
+            const ov_gs: u32 = if (cfgField(ov, "group_size")) |gv| try cfgInt(u32, gv) else config.quant_group_size;
+            const explicit_mode: ?QuantMode = if (ov.get("mode")) |mv|
+                if (mv == .string) QuantMode.fromString(mv.string) orelse {
+                    log.err("unsupported quantization mode '{s}' (supported: affine, mxfp4, mxfp8)\n", .{mv.string});
+                    return error.UnsupportedQuantMode;
+                } else null
+            else
+                null;
+            const ov_mode: QuantMode = explicit_mode orelse
+                if (config.quant_mode != .affine and (ov_gs == 64 or (ov_bits != 4 and ov_bits != 8)))
+                    .affine
+                else
+                    config.quant_mode;
+            if (ov_mode == .affine and ov_bits > 0) {
+                if (ov_gs == 64 and (ov_bits == 4 or ov_bits == 6 or ov_bits == 8)) {
+                    config.affine_prefill.has_int8_dense = true;
+                    if (config.isMoe()) config.affine_prefill.has_int8_moe = true;
+                } else {
+                    config.affine_prefill.has_dq_fallback = true;
+                }
+            }
+        }
     }
 
     // EOS tokens
@@ -596,6 +627,9 @@ pub fn parseConfigFromJsonFor(allocator: std.mem.Allocator, content: []const u8,
         config.model_type = for (registry.registered_model_types) |t| {
             if (std.mem.eql(u8, t, model_type)) break t;
         } else "unsupported";
+    }
+    if (config.affine_prefill.has_int8_dense and config.isMoe()) {
+        config.affine_prefill.has_int8_moe = true;
     }
 
     config.overrides.yarn_factor = applied;
