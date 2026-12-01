@@ -250,3 +250,38 @@ storeChecks.then(() => console.log('Web UI admin views: passed'), (e) => { conso
   assert.match(source, /max_concurrent:\s*\["Max concurrent requests"/);
   assert.match(source, /expert_cache_bias:\s*\["Expert cache bias"/);
 }
+
+// Pre-load eviction & donor-cede preview formatting (`adminLoadPreviewNote`).
+{
+  const note = (p, others) => page.adminLoadPreviewNote(p, others);
+  // Fallback when server has no preview row.
+  assert.equal(note(null, ['Model-A']), 'May unload Model-A to make room');
+  assert.equal(note(null, []), '');
+  // Already loaded / pure co-residence.
+  assert.equal(note({ already_loaded: true, fits: true }, ['Model-A']), '');
+  assert.equal(note({ already_loaded: false, fits: true, unload: [], cede: [] }, ['Model-A']), 'Co-resides alongside Model-A (no unload needed)');
+  assert.equal(note({ already_loaded: false, fits: true, unload: [], cede: [] }, []), '');
+  // Donor cede (idle only vs flushing parked prompt cache).
+  assert.equal(
+    note({ fits: true, unload: [], cede: [{ id: 'Model-A', bytes: 60 * GiB, idle_bytes: 60 * GiB, parked_bytes: 0, flushes_parked: false }] }, ['Model-A']),
+    'Model-A will cede 60.0 GiB',
+  );
+  assert.equal(
+    note({ fits: true, unload: [], cede: [{ id: 'Model-A', bytes: 60 * GiB, idle_bytes: 50 * GiB, parked_bytes: 10 * GiB, flushes_parked: true }] }, ['Model-A']),
+    'Model-A will cede 60.0 GiB (flushing cached prompts)',
+  );
+  // Unload + surviving donor cede combined.
+  assert.equal(
+    note({ fits: true, unload: [{ id: 'Old-A' }], cede: [{ id: 'Keep-B', bytes: 20 * GiB, parked_bytes: 0 }] }, ['Old-A', 'Keep-B']),
+    'Will unload Old-A · Keep-B will cede 20.0 GiB',
+  );
+  // Pinned blockers on count cap vs memory cap.
+  assert.equal(
+    note({ fits: false, reason: 'count_cap', pinned: ['Model-A'] }, ['Model-A']),
+    'Cannot load now: active model limit reached (in use: Model-A)',
+  );
+  assert.equal(
+    note({ fits: false, reason: 'memory_cap', pinned: ['Model-A', 'Model-B'] }, ['Model-A', 'Model-B']),
+    'Cannot load now: not enough resident memory (in use: Model-A, Model-B)',
+  );
+}

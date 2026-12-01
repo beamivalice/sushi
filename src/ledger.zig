@@ -287,6 +287,31 @@ pub const Ledger = struct {
         }
     }
 
+    /// Single atomic seqlock view of all donor-cede and residency-pricing quantities on this ledger.
+    /// Ensures `budget`, `floor`, `cedable_now`, `cedable_after_parked`, and `post_cede_unseen` are
+    /// mutually consistent even under concurrent `reserveMany` / `replaceLine` / `cede`.
+    pub const CedeSnapshot = struct {
+        budget: u64,
+        /// Non-cedable seal floor, clamped to `budget` (equals `budget` before `sealFloor`).
+        floor: u64,
+        cedable_now: u64,
+        cedable_after_parked: u64,
+        post_cede_unseen: u64,
+    };
+
+    pub fn cedeSnapshot(l: *const Ledger) CedeSnapshot {
+        const st = l.readCedeState();
+        const eff_floor = @min(st.limit, st.floor);
+        const post_cede_limit = @min(st.limit, @max(st.floor, st.total -| st.parked));
+        return .{
+            .budget = st.limit,
+            .floor = eff_floor,
+            .cedable_now = st.limit -| @max(st.floor, st.total),
+            .cedable_after_parked = st.limit -| @max(st.floor, st.total -| st.parked),
+            .post_cede_unseen = if (st.held_whole) post_cede_limit -| st.seen else 0,
+        };
+    }
+
     /// The sealed non-cedable floor (`maxInt(u64)` before `sealFloor`).
     pub fn floorBytes(l: *const Ledger) u64 {
         return l.readCedeState().floor;
@@ -294,14 +319,12 @@ pub const Ledger = struct {
 
     /// Room above `@max(floor, committed)` that can be ceded right now without flushing parked state.
     pub fn cedableNow(l: *const Ledger) u64 {
-        const st = l.readCedeState();
-        return st.limit -| @max(st.floor, st.total);
+        return l.cedeSnapshot().cedable_now;
     }
 
     /// Room above `@max(floor, committed -| parked)` that can be ceded once parked state is flushed (D86).
     pub fn cedableAfterParked(l: *const Ledger) u64 {
-        const st = l.readCedeState();
-        return st.limit -| @max(st.floor, st.total -| st.parked);
+        return l.cedeSnapshot().cedable_after_parked;
     }
 
     /// Post-cede unseen budget bytes above `seen` once parked state is flushed and excess above `@max(floor, committed -| parked)`
@@ -309,10 +332,7 @@ pub const Ledger = struct {
     /// Read atomically under the seqlock so registry pricing does not double-subtract `.parked` (which `LoadedModel.bytes_resident`
     /// does not include) and preserves the seal floor when `.parked > 0`.
     pub fn postCedeUnseen(l: *const Ledger) u64 {
-        const st = l.readCedeState();
-        if (!st.held_whole) return 0;
-        const post_cede_limit = @min(st.limit, @max(st.floor, st.total -| st.parked));
-        return post_cede_limit -| st.seen;
+        return l.cedeSnapshot().post_cede_unseen;
     }
 
     /// Caller holds `writeLock`.
@@ -1075,6 +1095,13 @@ test "postCedeUnseen preserves seal floor when parked > 0 and tracks active stat
     try t.expectEqual(@as(u64, 0), l.postCedeUnseen());
     l.holdWhole(50);
     try t.expectEqual(@as(u64, 71), l.postCedeUnseen());
+    // Atomic cedeSnapshot agrees with every scalar accessor and clamps unsealed floor to budget.
+    const unsealed = l.cedeSnapshot();
+    try t.expectEqual(@as(u64, 121), unsealed.budget);
+    try t.expectEqual(@as(u64, 121), unsealed.floor);
+    try t.expectEqual(@as(u64, 0), unsealed.cedable_now);
+    try t.expectEqual(@as(u64, 0), unsealed.cedable_after_parked);
+    try t.expectEqual(@as(u64, 71), unsealed.post_cede_unseen);
     l.letGo();
     try t.expectEqual(base_unseen, unseenBeside(null));
 }

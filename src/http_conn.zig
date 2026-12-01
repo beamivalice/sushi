@@ -604,6 +604,7 @@ const ROUTE_PATHS = [_][]const u8{
     "/v1/messages",
     "/v1/messages/count_tokens",
     "/v1/models",
+    "/v1/models/load-preview",
     "/v1/models/rescan",
     "/v1/prefix-cache",
     "/v1/prefix-cache/clear",
@@ -658,7 +659,7 @@ fn hostHeaderIp(headers: []const u8) ?[]const u8 {
 
 const ROUTES_GET = [_][]const u8{
     "/",             "/chat",    "/dashboard", "/downloads", "/models",    "/settings", "/health",
-    "/metrics",      "/metrics.json", "/props", "/v1/models", "/v1/prefix-cache",
+    "/metrics",      "/metrics.json", "/props", "/v1/models", "/v1/models/load-preview", "/v1/prefix-cache",
 };
 const ROUTES_POST = [_][]const u8{
     "/detokenize",         "/tokenize",              "/metrics/enable",      "/v1/chat/completions", "/v1/completions",
@@ -691,6 +692,7 @@ test "allowedMethods names each route's methods, and HEAD rides GET" {
     try t.expectEqualStrings("GET, HEAD", allowedMethods("/health").?);
     try t.expectEqualStrings("POST", allowedMethods("/v1/chat/completions").?);
     try t.expectEqualStrings("POST", allowedMethods("/v1/models/rescan").?);
+    try t.expectEqualStrings("GET, HEAD", allowedMethods("/v1/models/load-preview").?);
     try t.expectEqualStrings("GET, HEAD", allowedMethods("/v1/models/some-id").?);
     try t.expectEqualStrings("GET, HEAD, DELETE", allowedMethods("/v1/responses/resp_1").?);
     try t.expectEqualStrings("POST", allowedMethods("/v1/responses/compact").?);

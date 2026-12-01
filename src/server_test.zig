@@ -4127,6 +4127,101 @@ test "server: a reply continued after its thought is one request in the counters
     }.run);
 }
 
+test "server: GET /v1/models/load-preview previews co-residence, unload, pinned refusal, and batch list without mutating state" {
+    try eachArch(1, .{ .cold = true, .tiny2 = true }, struct {
+        fn run() !void {
+            const reg = server_state.global_registry orelse return error.NoRegistry;
+            // Start with `tiny` loaded and `tiny2` unloaded.
+            const load = try request("POST", "/v1/load-model", "{\"model\":\"tiny\"}");
+            defer gpa.free(load);
+            if (!std.mem.startsWith(u8, load, "HTTP/1.1 200")) return error.LoadRefused;
+
+            // 1. Unknown model id -> 404.
+            const miss = try request("GET", "/v1/models/load-preview?model=no-such-model", "");
+            defer gpa.free(miss);
+            try testing.expect(std.mem.startsWith(u8, miss, "HTTP/1.1 404 "));
+
+            // 2. Ready model reports already_loaded = true, fits = true, empty unload/cede.
+            const ready_resp = try request("GET", "/v1/models/load-preview?model=tiny", "");
+            defer gpa.free(ready_resp);
+            try testing.expect(std.mem.startsWith(u8, ready_resp, "HTTP/1.1 200 "));
+            var rp = try std.json.parseFromSlice(std.json.Value, gpa, bodyOf(ready_resp), .{});
+            defer rp.deinit();
+            try testing.expect(rp.value.object.get("already_loaded").?.bool);
+            try testing.expect(rp.value.object.get("fits").?.bool);
+            try testing.expectEqual(@as(usize, 0), rp.value.object.get("unload").?.array.items.len);
+            try testing.expect(rp.value.object.get("caps") != null);
+
+            // 3. With room for 2 resident models, previewing `tiny2` reports fits = true and empty unload.
+            const saved_cap = blk: {
+                reg.mutex.lockUncancelable(reg.io);
+                defer reg.mutex.unlock(reg.io);
+                const prev = reg.max_resident_models;
+                reg.max_resident_models = 2;
+                break :blk prev;
+            };
+            defer {
+                reg.mutex.lockUncancelable(reg.io);
+                reg.max_resident_models = saved_cap;
+                reg.mutex.unlock(reg.io);
+            }
+            const cores_resp = try request("GET", "/v1/models/load-preview?model=tiny2", "");
+            defer gpa.free(cores_resp);
+            try testing.expect(std.mem.startsWith(u8, cores_resp, "HTTP/1.1 200 "));
+            var cp = try std.json.parseFromSlice(std.json.Value, gpa, bodyOf(cores_resp), .{});
+            defer cp.deinit();
+            try testing.expect(cp.value.object.get("fits").?.bool);
+            try testing.expect(!cp.value.object.get("already_loaded").?.bool);
+            try testing.expectEqual(@as(usize, 0), cp.value.object.get("unload").?.array.items.len);
+
+            // 4. Tightening max_resident_models = 1 predicts unloading `tiny` to load `tiny2` (without unloading `tiny`!).
+            {
+                reg.mutex.lockUncancelable(reg.io);
+                reg.max_resident_models = 1;
+                reg.mutex.unlock(reg.io);
+            }
+            const evict_resp = try request("GET", "/v1/models/load-preview?model=tiny2", "");
+            defer gpa.free(evict_resp);
+            try testing.expect(std.mem.startsWith(u8, evict_resp, "HTTP/1.1 200 "));
+            var ep = try std.json.parseFromSlice(std.json.Value, gpa, bodyOf(evict_resp), .{});
+            defer ep.deinit();
+            try testing.expect(ep.value.object.get("fits").?.bool);
+            try testing.expect(!ep.value.object.get("already_loaded").?.bool);
+            const unloads = ep.value.object.get("unload").?.array.items;
+            try testing.expectEqual(@as(usize, 1), unloads.len);
+            try testing.expectEqualStrings("tiny", unloads[0].object.get("id").?.string);
+            // Dry-run guarantee: neither model's state changed.
+            try testing.expect(modelState("tiny") == .ready);
+            try testing.expect(modelState("tiny2") == .unloaded);
+
+            // 5. Pinning `tiny` makes preview report fits = false, reason = count_cap, pinned = ["tiny"].
+            const tiny_entry = reg.peek("tiny") orelse return error.MissingTiny;
+            _ = tiny_entry.refcount.fetchAdd(1, .acq_rel);
+            defer _ = tiny_entry.refcount.fetchSub(1, .acq_rel);
+            const pin_resp = try request("GET", "/v1/models/load-preview?model=tiny2", "");
+            defer gpa.free(pin_resp);
+            try testing.expect(std.mem.startsWith(u8, pin_resp, "HTTP/1.1 200 "));
+            var pp = try std.json.parseFromSlice(std.json.Value, gpa, bodyOf(pin_resp), .{});
+            defer pp.deinit();
+            try testing.expect(!pp.value.object.get("fits").?.bool);
+            try testing.expectEqualStrings("count_cap", pp.value.object.get("reason").?.string);
+            const pinned = pp.value.object.get("pinned").?.array.items;
+            try testing.expectEqual(@as(usize, 1), pinned.len);
+            try testing.expectEqualStrings("tiny", pinned[0].string);
+
+            // 6. Batch query (no `?model=`) returns `{"object":"list","caps":{...},"data":[...]}` with both models.
+            const list_resp = try request("GET", "/v1/models/load-preview", "");
+            defer gpa.free(list_resp);
+            try testing.expect(std.mem.startsWith(u8, list_resp, "HTTP/1.1 200 "));
+            var lp = try std.json.parseFromSlice(std.json.Value, gpa, bodyOf(list_resp), .{});
+            defer lp.deinit();
+            try testing.expectEqualStrings("list", lp.value.object.get("object").?.string);
+            try testing.expect(lp.value.object.get("caps") != null);
+            try testing.expect(lp.value.object.get("data").?.array.items.len >= 2);
+        }
+    }.run);
+}
+
 test "server: shared server tears down cleanly before later modules" {
     SharedServer.stop();
     try testing.expect(!SharedServer.active);

@@ -2485,6 +2485,41 @@ fn cedeDonorsForLoad(sch: *Scheduler, exclude_id: []const u8, txn: *LoadTransact
     return .{ .given = given, .flushed = flushed };
 }
 
+/// Unified pre-load donor-cede loop (D90/D86): iteratively reads unclamped `RawMemoryReadings` and cedes
+/// unused budget room above ready ledger donors' seal floors (`cedeDonorsForLoad`, refreshing `txn.engine_before`
+/// if parked state flushed) whenever donors can feasibly supply `min_want` toward `target_want`.
+/// Returns true if any donor ceded bytes.
+fn cedeDonorsToFit(
+    sch: *Scheduler,
+    exclude_id: []const u8,
+    txn: *LoadTransaction,
+    config: *const ModelConfig,
+    warmup_eager: bool,
+    target_want: u64,
+    min_want: u64,
+    for_streamed_fit: bool,
+) bool {
+    const is_ledger = bills.ledgerArch(config);
+    const on_ledger = static_bill.onLedger(config, warmup_eager);
+    var any_given = false;
+    for (0..2) |_| {
+        const extra_others: u64 = if (on_ledger)
+            (gpu_mem.cacheBytes() -| gpu_mem.engineFree()) +| txn.engine_before.held.free
+        else
+            0;
+        const raw = bills_machine.RawMemoryReadings.nowFor(is_ledger);
+        const cedable = sch.registry.cedableLedgerBytes(exclude_id);
+        const shortfall = raw.cedeShortfall(target_want, extra_others);
+        if (shortfall == 0 or cedable == 0) break;
+        if (!raw.feasibleWithCedable(min_want, cedable, for_streamed_fit)) break;
+        const res = cedeDonorsForLoad(sch, exclude_id, txn, shortfall);
+        if (res.flushed) txn.engine_before = static_bill.Before.now();
+        if (res.given == 0) break;
+        any_given = true;
+    }
+    return any_given;
+}
+
 pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     load_clock.begin();
     defer load_clock.end();
@@ -2611,22 +2646,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 @max(active_budget.bytes, min_want)
             else
                 min_want +| bills.ledgerBesideLoadBytes(params.config);
-            const is_ledger = bills.ledgerArch(params.config);
-            const on_ledger = static_bill.onLedger(params.config, params.warmup_eager);
-            for (0..2) |_| {
-                const extra_others: u64 = if (on_ledger)
-                    (gpu_mem.cacheBytes() -| gpu_mem.engineFree()) +| txn.engine_before.held.free
-                else
-                    0;
-                const raw = bills_machine.RawMemoryReadings.nowFor(is_ledger);
-                const cedable = sch.registry.cedableLedgerBytes(params.entry.id);
-                const shortfall = raw.cedeShortfall(target_want, extra_others);
-                if (shortfall == 0 or cedable == 0) break;
-                if (!raw.feasibleWithCedable(min_want, cedable, true)) break;
-                const res = cedeDonorsForLoad(sch, params.entry.id, &txn, shortfall);
-                if (res.flushed) txn.engine_before = static_bill.Before.now();
-                if (res.given == 0) break;
-            }
+            _ = cedeDonorsToFit(sch, params.entry.id, &txn, params.config, params.warmup_eager, target_want, min_want, true);
         }
         if (params.expert_cache_fit_resolver) |fit| if (fit(params.config, streaming_resident_bytes.?)) |refused| {
             var refusal = refused.refusal;
@@ -2705,7 +2725,6 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         // Uses unclamped `RawMemoryReadings` so saturation deficits and `static_bill.open`'s cache/free term are covered.
         if (avail_bytes != null) {
             const is_ledger = bills.ledgerArch(params.config);
-            const on_ledger = static_bill.onLedger(params.config, params.warmup_eager);
             const want_preflight: u64 = if (is_ledger)
                 (if (params.config.expert_memory_budget_tenths > 0)
                     @max(streaming_budget_mod.memoryBudgetTenthsToBytes(params.config.expert_memory_budget_tenths), needed)
@@ -2713,23 +2732,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                     @max(bills.ledgerDesiredBudget(params.config, weights_bytes), needed))
             else
                 needed;
-            var any_given = false;
-            for (0..2) |_| {
-                const extra_others: u64 = if (on_ledger)
-                    (gpu_mem.cacheBytes() -| gpu_mem.engineFree()) +| txn.engine_before.held.free
-                else
-                    0;
-                const raw = bills_machine.RawMemoryReadings.nowFor(is_ledger);
-                const cedable = sch.registry.cedableLedgerBytes(params.entry.id);
-                const shortfall = raw.cedeShortfall(want_preflight, extra_others);
-                if (shortfall == 0 or cedable == 0) break;
-                if (!raw.feasibleWithCedable(needed, cedable, false)) break;
-                const res = cedeDonorsForLoad(sch, params.entry.id, &txn, shortfall);
-                if (res.flushed) txn.engine_before = static_bill.Before.now();
-                if (res.given == 0) break;
-                any_given = true;
-            }
-            if (any_given) {
+            if (cedeDonorsToFit(sch, params.entry.id, &txn, params.config, params.warmup_eager, want_preflight, needed, false)) {
                 avail_bytes = reader.read();
                 priced = preflightServing(params.config, weights_bytes, mtp_on, reader.last.?, sch.services.storage.load_serving_bill);
                 serving = priced.serving;

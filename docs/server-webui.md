@@ -34,7 +34,7 @@ Guard: `tests/test_webui_theme.cjs` (run by `tests/test_webui.sh`).
   Save, a Remove, a clear, a load) calls `invalidate`, which reads the stores it names again; no view keeps a copy of
   an answer an action has outdated. A failed load is the server's `error` for a failed model; the page's own
   `modelStore.failed` note exists only for a refusal, which the server keeps no record of, and goes on the next Save,
-  Remove, Rescan or restart. The model list is `/v1/models`; `/v1/settings` only adds each model's settings. Guards: the
+  Remove, Rescan or restart. The model list is `/v1/models`; `/v1/settings` only adds each model's settings. Before loading an unloaded model, the Models tab also reads `GET /v1/models/load-preview` (non-fatal fallback when unavailable) to show whether the load fits beside current residents, would trim donor headroom, would unload specific idle models, or is blocked by pinned active requests (`adminLoadPreviewNote` in `tests/test_webui_admin.cjs`). Guards: the
   load-failure, refusal-note and rescan scenarios in `tests/test_webui_admin_ui.cjs`.
   A finished download is listed by the server a moment after it reports it done, so the page asks again (`landed`, six
   answers, one second apart) until the model at the pack's folder is listed (never by the folder's name: a model's id may

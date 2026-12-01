@@ -149,6 +149,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-tool-calling](serv
 - `/props` `settings.engine` is the side a loaded model's forwards run on (`sushi-cooler` or `mlx`); an unloaded model's
   row names none, as its load decides.
 - `/v1/models` `meta.quantization` names the expert format, its configured rate and the trunk, from the pack's config, for loaded and unloaded packs: `EXL3 3bpw experts, 8-bit dense`, `STQ experts up to 5bpw, 6-bit STQ trunk` (an STQ `k` is the highest rate its rate-grouped layers hold); affine labels remain `{bits}-bit`, and `/props` numeric quantization fields retain their dense-trunk meaning.
+- `GET /v1/models/load-preview` (and `GET /v1/models/load-preview?model=<id>`) is a read-only dry run of `residency_policy.planLoad` / `ModelRegistry.previewLoadLocked` that predicts, without mutating registry or ledger state, whether loading a model fits alongside current residents (`fits`), whether it is already resident (`already_loaded`), which resident ledgers would cede spare headroom (`cede`: `id`, `bytes`, `idle_bytes`, `parked_bytes`, `flushes_parked`, `budget_before`, `budget_after`, `floor_bytes`), which idle resident models would be unloaded (`unload`: `id`, `bytes_resident`, `is_ledger`), and if refused, why (`reason`: `count_cap` or `memory_cap`, plus `pinned` active-request blockers, `bounds`, and `caps`). Omitting `model` returns a batch `{"object":"list","caps":{...},"data":[...]}` across all registered entries; an unknown `model` id returns 404 `model_not_found`.
 - Endpoint EXISTENCE never depends on model state and the 404 is answered BEFORE the model resolves (`ROUTE_PATHS`);
   a status route never reaches `ensureLoaded` (`handlePropsNoModel`). Removed upstream routes answer named 404s.
 - **Only an unknown NAME falls back to the default model** (SDK names like `gpt-4`); a PATH (`/…`, `~/…`, never
@@ -187,7 +188,7 @@ answers while the weights load:
   when the port opened only after the load; a liveness probe reads any answer. Headless boots answer 200 at once.
 - The page (`/`, `/chat`, `/dashboard`, `/models`, `/settings`, `/downloads`), `/v1/models` (the launch model's row has
   `"state":"loading"`), `/props` (the no-model body with the live memory counters), `/metrics`, `/metrics.json`,
-  `GET`/`POST /v1/settings`, `GET /v1/prefix-cache`, the stored Responses routes and `/v1/models/rescan` answer at once.
+  `GET`/`POST /v1/settings`, `GET /v1/prefix-cache`, `GET /v1/models/load-preview`, the stored Responses routes and `/v1/models/rescan` answer at once.
 - A generation request (and `/tokenize`, `/detokenize`, `count_tokens`, `POST /v1/load-model` for the launch model)
   waits in `ensureLoaded` for the load, as for a cold load, then at the boot gate until the context is pinned; a
   failed load answers it with the load's named error (`sendLoadFailedResponse`, `sendNamedLoadRefusal`). A

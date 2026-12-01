@@ -113,6 +113,7 @@ test {
     _ = @import("row_grammar.zig");
     _ = @import("dflash_policy.zig");
     _ = @import("prefix_policy.zig");
+    _ = @import("residency_policy.zig");
     _ = @import("sched_policy.zig");
     _ = @import("scheduler/slot.zig");
     _ = @import("disk_format.zig");

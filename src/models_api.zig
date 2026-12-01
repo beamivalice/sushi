@@ -20,12 +20,17 @@ const model_load = @import("model_load.zig");
 const model_registry_mod = @import("model_registry.zig");
 const model_discovery = @import("model_discovery.zig");
 const bills = @import("bills.zig");
+const bills_machine = @import("bills_machine.zig");
 const bills_refusal = @import("bills_refusal.zig");
 const streaming_budget = @import("streaming_budget.zig");
 const model_settings = @import("model_settings.zig");
 const metrics = @import("status.zig");
 const arch_chat = @import("arch/chat.zig");
+const arch_config = @import("arch/config.zig");
+const arch_flags = @import("arch/flags.zig");
 const arch_serve = @import("arch/serve.zig");
+const cooler_side = @import("cooler_side.zig");
+const residency_policy = @import("residency_policy.zig");
 const update_mod = @import("update.zig");
 const pack_update = @import("pack_update.zig");
 const LoadedModel = model_registry_mod.LoadedModel;
@@ -740,6 +745,348 @@ pub fn handleModelsRescan(allocator: std.mem.Allocator, stream: *Conn) !void {
     const body = try std.fmt.allocPrint(allocator, "{{\"added\":{d},\"removed\":{d}}}", .{ r.added, r.removed });
     defer allocator.free(body);
     try sendResponse(stream, "200 OK", "application/json", body);
+}
+
+const PreviewEstimate = struct {
+    estimate_bytes: u64,
+    on_ledger: bool,
+};
+
+/// Lightweight pre-load estimate for dry-run preview (`GET /v1/models/load-preview`): reads only the tiny
+/// `config.json` stub metadata (and, when needed on opt-out unquantized packs, `model.safetensors.index.json`)
+/// plus saved `model-settings.json` overrides outside `registry.mutex`, never mapping weights or touching GPU state.
+fn estimateForPreview(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    settings: *const model_settings.Settings,
+    path: []const u8,
+    bytes_on_disk: ?u64,
+    arch_hint: []const u8,
+    streaming_index_complete: bool,
+) PreviewEstimate {
+    const sm = model_discovery.readStubMeta(io, allocator, path);
+    const effective_arch = if (arch_hint.len > 0) arch_hint else sm.modelType();
+    const o = settings.lookup(path);
+    var probe_cfg = model_mod.ModelConfig{
+        .model_type = effective_arch,
+        .quant_bits = sm.quant_bits,
+    };
+    if (sm.quantized_experts) {
+        probe_cfg.expert_layout = .exl3_k4;
+        probe_cfg.expert_quant_codebook = sm.expert_quant_codebook;
+    }
+    if (sm.trunk_quant_codebook) |cb| {
+        probe_cfg.trunk_quant = .{ .codebook = cb };
+        probe_cfg.trunk_quant_rate = sm.trunk_quant_rate;
+    }
+    const arch_tag = arch_config.tagOf(&probe_cfg);
+    probe_cfg.cooler.flag = if (arch_tag) |t| (if (model_mod.cooler_off.contains(t)) false else null) else null;
+    const has_cooler_opt_out = if (arch_tag) |tag| switch (tag) {
+        inline else => |t| arch_config.coolerOptOut(t) != null,
+    } else false;
+    if (has_cooler_opt_out and !sm.quantized_experts and sm.quant_bits == 0 and sm.trunk_quant_rate == null) {
+        // `ModelConfig.expert_layout` defaults to `.bf16_fused`; probe `model.safetensors.index.json`
+        // so non-BF16/missing-index opt-out packs do not inherit `.bf16_fused` by default.
+        const probed: ?expert_quant.Layout = if (std.math.cast(u16, sm.num_hidden_layers)) |layers| blk: {
+            if (layers == 0) break :blk null;
+            const first_moe: u16 = std.math.cast(u16, sm.first_moe_layer) orelse 0;
+            break :blk expert_quant.layoutOfDirWithFirstMoe(allocator, io, effective_arch, path, layers, first_moe);
+        } else null;
+        probe_cfg.expert_layout = probed orelse .quantized_split;
+    }
+    if (comptime @import("builtin").is_test) {
+        const test_on_cooler: ?bool = if (server_state.global_scheduler) |sch| sch.test_on_cooler else server_state.server_config.test_on_cooler;
+        if (test_on_cooler) |on| cooler_side.forTest(&probe_cfg, on);
+    }
+    probe_cfg.overrides.cooler = arch_flags.coolerSettingOf(&probe_cfg, o);
+    probe_cfg.stampCooler();
+    const on_ledger = bills.ledgerArch(&probe_cfg);
+
+    const sch_mem_tenths: u32 = if (server_state.global_scheduler) |sch| sch.memory_budget_tenths else 0;
+    const sch_ssd_bytes: u64 = if (server_state.global_scheduler) |sch| sch.ssd_budget_bytes else 0;
+    const supports_streaming = expert_quant.isExpertStreamingArch(effective_arch) and streaming_index_complete;
+    const budget = streaming_budget.resolveBudget(
+        sch_mem_tenths,
+        sch_ssd_bytes,
+        o.memory_budget_gb orelse 0,
+        o.ssd_budget_gb orelse 0,
+        supports_streaming,
+    );
+    const estimate_bytes: u64 = if (budget.bytes > 0 and supports_streaming)
+        budget.bytes
+    else
+        model_load.gateEstimateBytes(bytes_on_disk, sm.num_hidden_layers, sm.hidden_size);
+    return .{ .estimate_bytes = estimate_bytes, .on_ledger = on_ledger };
+}
+
+fn writePreviewCapsJson(w: *std.Io.Writer, policy: residency_policy.Policy) !void {
+    try w.print(
+        "{{\"max_resident_models\":{d},\"max_resident_mem\":{d},\"static_ceiling_bytes\":{d},\"mem_cap_binds_alone\":{}}}",
+        .{
+            policy.effectiveMaxModels(),
+            policy.max_resident_mem,
+            policy.effectiveStaticCeiling(),
+            policy.mem_cap_binds_alone,
+        },
+    );
+}
+
+fn renderLoadPreviewEntry(
+    allocator: std.mem.Allocator,
+    entry: *const LoadedModel,
+    est: PreviewEstimate,
+    preview: model_registry_mod.ModelRegistry.LoadPreview,
+    unloads: []const *LoadedModel,
+    cedes: []const model_registry_mod.ModelRegistry.PreviewDonor,
+    pinned: []const *LoadedModel,
+    include_caps: bool,
+) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.print(
+        "{{\"model\":{f},\"state\":\"{s}\",\"already_loaded\":{},\"in_transition\":{},\"other_loading\":{},\"fits\":{},\"loads_alone\":{},\"reason\":",
+        .{
+            json_text.Str{ .s = entry.id },
+            model_registry_mod.ModelStatus.stateName(entry.state),
+            preview.already_loaded,
+            preview.in_transition,
+            preview.other_loading,
+            preview.fits,
+            preview.loads_alone,
+        },
+    );
+    if (preview.refusal_reason) |reason| {
+        try w.print("\"{s}\"", .{@tagName(reason)});
+    } else {
+        try w.writeAll("null");
+    }
+    try w.print(",\"estimated_bytes\":{d},\"on_ledger\":{},\"unload\":[", .{ est.estimate_bytes, est.on_ledger });
+    for (unloads, 0..) |v, i| {
+        if (i > 0) try w.writeByte(',');
+        const v_ledger = if (v.config) |c| c.static_ledger != null else false;
+        try w.print(
+            "{{\"id\":{f},\"bytes_resident\":{d},\"is_ledger\":{}}}",
+            .{ json_text.Str{ .s = v.id }, v.bytes_resident, v_ledger },
+        );
+    }
+    try w.writeAll("],\"cede\":[");
+    for (cedes, 0..) |c, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.print(
+            "{{\"id\":{f},\"bytes\":{d},\"idle_bytes\":{d},\"parked_bytes\":{d},\"flushes_parked\":{},\"budget_before\":{d},\"budget_after\":{d},\"floor_bytes\":{d}}}",
+            .{
+                json_text.Str{ .s = c.entry.id },
+                c.total_bytes,
+                c.idle_bytes,
+                c.parked_bytes,
+                c.parked_bytes > 0,
+                c.budget_before,
+                c.budget_after,
+                c.floor_bytes,
+            },
+        );
+    }
+    try w.writeAll("],\"pinned\":[");
+    for (pinned, 0..) |p, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.print("{f}", .{json_text.Str{ .s = p.id }});
+    }
+    try w.writeByte(']');
+    if (!preview.fits and preview.refusal_reason != null) {
+        try w.print(",\"bounds\":{{\"cap\":{d},\"held\":{d}}}", .{ preview.bounds.cap, preview.bounds.held });
+    }
+    if (include_caps) {
+        try w.writeAll(",\"caps\":");
+        try writePreviewCapsJson(w, preview.policy);
+    }
+    try w.writeByte('}');
+    return out.toOwnedSlice();
+}
+
+/// `GET /v1/models/load-preview[?model=<id>]`: read-only dry-run showing which idle resident models would be
+/// unloaded or would cede static-ledger headroom (idle vs D86 parked flush) before loading a target model, or which
+/// pinned active models prevent admission. Never mutates registry state, refcounts, reservations, or donor ledgers.
+pub fn handleModelsLoadPreview(allocator: std.mem.Allocator, stream: *Conn, raw_path: []const u8) !void {
+    const registry = server_state.global_registry orelse {
+        try sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
+        return;
+    };
+
+    const TargetSnap = struct {
+        id: []u8,
+        path: []u8,
+        bytes_on_disk: ?u64,
+        arch_hint: []const u8,
+        streaming_index_complete: bool,
+        state: model_registry_mod.LoadState,
+        last_used_ns: i64,
+        is_default: bool,
+        est: PreviewEstimate = .{ .estimate_bytes = 0, .on_ledger = false },
+    };
+
+    var qbuf: [512]u8 = undefined;
+    const single_query = queryModel(&qbuf, raw_path);
+
+    var targets: std.ArrayList(TargetSnap) = .empty;
+    defer {
+        for (targets.items) |t| {
+            allocator.free(t.id);
+            allocator.free(t.path);
+        }
+        targets.deinit(allocator);
+    }
+
+    // Lock #1: copy lightweight target metadata (never perform disk I/O while holding registry.mutex).
+    var not_found = false;
+    {
+        registry.mutex.lockUncancelable(stream.io);
+        defer registry.mutex.unlock(stream.io);
+        const default_id = registry.default_id;
+        if (single_query) |raw_id| {
+            const resolved_id = if (std.mem.eql(u8, raw_id, "sushi")) default_id else raw_id;
+            if (resolved_id.len == 0) {
+                not_found = true;
+            } else if (registry.peekLocked(resolved_id)) |entry| {
+                const id_copy = try allocator.dupe(u8, entry.id);
+                errdefer allocator.free(id_copy);
+                const path_copy = try allocator.dupe(u8, entry.path);
+                errdefer allocator.free(path_copy);
+                try targets.append(allocator, .{
+                    .id = id_copy,
+                    .path = path_copy,
+                    .bytes_on_disk = entry.bytes_on_disk,
+                    .arch_hint = entry.archHint(),
+                    .streaming_index_complete = entry.streaming_index_complete,
+                    .state = entry.state,
+                    .last_used_ns = entry.last_used_ns,
+                    .is_default = std.mem.eql(u8, entry.id, default_id),
+                });
+            } else {
+                not_found = true;
+            }
+        } else {
+            try targets.ensureTotalCapacity(allocator, registry.entries.count());
+            var it = registry.entries.valueIterator();
+            while (it.next()) |entry_ptr| {
+                const entry = entry_ptr.*;
+                const id_copy = try allocator.dupe(u8, entry.id);
+                errdefer allocator.free(id_copy);
+                const path_copy = try allocator.dupe(u8, entry.path);
+                errdefer allocator.free(path_copy);
+                targets.appendAssumeCapacity(.{
+                    .id = id_copy,
+                    .path = path_copy,
+                    .bytes_on_disk = entry.bytes_on_disk,
+                    .arch_hint = entry.archHint(),
+                    .streaming_index_complete = entry.streaming_index_complete,
+                    .state = entry.state,
+                    .last_used_ns = entry.last_used_ns,
+                    .is_default = std.mem.eql(u8, entry.id, default_id),
+                });
+            }
+        }
+    }
+
+    if (not_found) {
+        try sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
+        return;
+    }
+
+    // Sort batch targets deterministically (default first, then last_used_ns desc, then id asc).
+    if (single_query == null and targets.items.len > 1) {
+        std.sort.pdq(TargetSnap, targets.items, {}, struct {
+            fn lt(_: void, a: TargetSnap, b: TargetSnap) bool {
+                if (a.is_default != b.is_default) return a.is_default;
+                if (a.last_used_ns != b.last_used_ns) return a.last_used_ns > b.last_used_ns;
+                return std.mem.lessThan(u8, a.id, b.id);
+            }
+        }.lt);
+    }
+
+    // Outside lock: read settings ONCE and compute stub estimates for all targets (including `.ready`
+    // entries so a concurrent `.ready -> .unloaded` transition between Lock #1 and Lock #2 never sees 0 bytes).
+    var settings_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const settings_path = registry.settings_path orelse model_settings.defaultPath(&settings_path_buf);
+    var settings = model_settings.load(allocator, stream.io, settings_path);
+    defer settings.deinit();
+    for (targets.items) |*t| {
+        t.est = estimateForPreview(allocator, stream.io, &settings, t.path, t.bytes_on_disk, t.arch_hint, t.streaming_index_complete);
+    }
+    const fallback_ceiling = bills_machine.ceilingNowStatic().planning();
+
+    // Lock #2: evaluate live residency plan atomically without mutating anything, and serialize JSON.
+    var body: ?[]u8 = null;
+    defer if (body) |b| allocator.free(b);
+    {
+        registry.mutex.lockUncancelable(stream.io);
+        defer registry.mutex.unlock(stream.io);
+
+        var unload_buf: [16]*LoadedModel = undefined;
+        var cede_buf: [16]model_registry_mod.ModelRegistry.PreviewDonor = undefined;
+        var pinned_buf: [16]*LoadedModel = undefined;
+
+        if (single_query != null) {
+            const t = targets.items[0];
+            if (registry.peekLocked(t.id)) |entry| {
+                const est: PreviewEstimate = if (entry.state == .ready)
+                    .{ .estimate_bytes = entry.bytes_resident, .on_ledger = if (entry.config) |c| c.static_ledger != null else false }
+                else
+                    t.est;
+                const preview = registry.previewLoadLocked(entry, est.estimate_bytes, est.on_ledger, fallback_ceiling, &unload_buf, &cede_buf, &pinned_buf);
+                body = try renderLoadPreviewEntry(
+                    allocator,
+                    entry,
+                    est,
+                    preview,
+                    unload_buf[0..preview.unload_len],
+                    cede_buf[0..preview.cede_len],
+                    pinned_buf[0..preview.pinned_len],
+                    true,
+                );
+            } else {
+                not_found = true;
+            }
+        } else {
+            var out: std.Io.Writer.Allocating = .init(allocator);
+            errdefer out.deinit();
+            const w = &out.writer;
+            try w.writeAll("{\"object\":\"list\",\"caps\":");
+            try writePreviewCapsJson(w, registry.residencyPolicyLocked());
+            try w.writeAll(",\"data\":[");
+            var emitted: usize = 0;
+            for (targets.items) |t| {
+                const entry = registry.peekLocked(t.id) orelse continue;
+                const est: PreviewEstimate = if (entry.state == .ready)
+                    .{ .estimate_bytes = entry.bytes_resident, .on_ledger = if (entry.config) |c| c.static_ledger != null else false }
+                else
+                    t.est;
+                const preview = registry.previewLoadLocked(entry, est.estimate_bytes, est.on_ledger, fallback_ceiling, &unload_buf, &cede_buf, &pinned_buf);
+                const row = try renderLoadPreviewEntry(
+                    allocator,
+                    entry,
+                    est,
+                    preview,
+                    unload_buf[0..preview.unload_len],
+                    cede_buf[0..preview.cede_len],
+                    pinned_buf[0..preview.pinned_len],
+                    false,
+                );
+                defer allocator.free(row);
+                if (emitted > 0) try w.writeByte(',');
+                try w.writeAll(row);
+                emitted += 1;
+            }
+            try w.writeAll("]}");
+            body = try out.toOwnedSlice();
+        }
+    }
+
+    if (not_found or body == null) {
+        try sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
+        return;
+    }
+    try sendResponse(stream, "200 OK", "application/json", body.?);
 }
 
 /// Pure body-builder for `GET /props`. Split out from `handleProps` so it
@@ -1782,4 +2129,222 @@ test "models_api: streamingRowPartWith emits memory_budget_gb with 1 decimal dig
         ",\"streaming\":true,\"ssd_budget_gb\":41",
         streamingRowPartWith(&buf, true, false, 0, 41),
     );
+}
+
+test "models_api: renderLoadPreviewEntry emits valid JSON for donor cede, unload, and pinned refusal" {
+    const t = std.testing;
+    var donor_entry = model_registry_mod.LoadedModel{
+        .allocator = t.allocator,
+        .id = "donor\"a",
+        .path = "/preview/donor",
+        .bytes_on_disk = 55,
+        .arch_hint = .static("example_arch"),
+        .config = null,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 1,
+        .bytes_resident = 55,
+        .state = .ready,
+        .error_name = null,
+    };
+    var target_entry = donor_entry;
+    target_entry.id = "target-b";
+    target_entry.state = .unloaded;
+    target_entry.bytes_resident = 0;
+
+    const pol: residency_policy.Policy = .{
+        .max_resident_models = 3,
+        .max_resident_mem = 180,
+        .mem_cap_binds_alone = false,
+        .static_ceiling_bytes = 220,
+    };
+    const cede = [_]model_registry_mod.ModelRegistry.PreviewDonor{.{
+        .entry = &donor_entry,
+        .idle_bytes = 140,
+        .parked_bytes = 5,
+        .total_bytes = 145,
+        .budget_before = 215,
+        .budget_after = 70,
+        .floor_bytes = 65,
+    }};
+    const cede_json = try renderLoadPreviewEntry(
+        t.allocator,
+        &target_entry,
+        .{ .estimate_bytes = 150, .on_ledger = true },
+        .{ .policy = pol, .fits = true, .cede_len = 1, .total_cede_bytes = 145, .idle_cede_bytes = 140, .parked_cede_bytes = 5 },
+        &.{},
+        &cede,
+        &.{},
+        true,
+    );
+    defer t.allocator.free(cede_json);
+    var parsed_cede = try std.json.parseFromSlice(std.json.Value, t.allocator, cede_json, .{});
+    defer parsed_cede.deinit();
+    const co = parsed_cede.value.object;
+    try t.expectEqualStrings("target-b", co.get("model").?.string);
+    try t.expect(co.get("fits").?.bool);
+    try t.expect(co.get("reason").? == .null);
+    try t.expectEqual(@as(usize, 0), co.get("unload").?.array.items.len);
+    try t.expectEqual(@as(usize, 1), co.get("cede").?.array.items.len);
+    const c0 = co.get("cede").?.array.items[0].object;
+    try t.expectEqualStrings("donor\"a", c0.get("id").?.string);
+    try t.expectEqual(@as(i64, 145), c0.get("bytes").?.integer);
+    try t.expectEqual(@as(i64, 140), c0.get("idle_bytes").?.integer);
+    try t.expectEqual(@as(i64, 5), c0.get("parked_bytes").?.integer);
+    try t.expect(c0.get("flushes_parked").?.bool);
+    try t.expectEqual(@as(i64, 220), co.get("caps").?.object.get("static_ceiling_bytes").?.integer);
+
+    // Pinned refusal renders reason, pinned list, and bounds.
+    const pinned = [_]*LoadedModel{&donor_entry};
+    const refuse_json = try renderLoadPreviewEntry(
+        t.allocator,
+        &target_entry,
+        .{ .estimate_bytes = 160, .on_ledger = true },
+        .{ .policy = pol, .fits = false, .refusal_reason = .memory_cap, .bounds = .{ .cap = 220, .held = 65 }, .pinned_len = 1 },
+        &.{},
+        &.{},
+        &pinned,
+        false,
+    );
+    defer t.allocator.free(refuse_json);
+    var parsed_ref = try std.json.parseFromSlice(std.json.Value, t.allocator, refuse_json, .{});
+    defer parsed_ref.deinit();
+    const ro = parsed_ref.value.object;
+    try t.expect(!ro.get("fits").?.bool);
+    try t.expectEqualStrings("memory_cap", ro.get("reason").?.string);
+    try t.expectEqualStrings("donor\"a", ro.get("pinned").?.array.items[0].string);
+    try t.expectEqual(@as(i64, 220), ro.get("bounds").?.object.get("cap").?.integer);
+    try t.expect(ro.get("caps") == null);
+}
+
+test "models_api: estimateForPreview classifies ledger eligibility across quantized, unquantized, cooler opt-out, and empty arch_hint stubs" {
+    const t = std.testing;
+    const io = t.io;
+    const arch_reg = @import("arch/registry.zig");
+
+    const saved_test_cooler = server_state.server_config.test_on_cooler;
+    const saved_global_sch = server_state.global_scheduler;
+    const saved_cooler_off = model_mod.cooler_off;
+    defer {
+        server_state.server_config.test_on_cooler = saved_test_cooler;
+        server_state.global_scheduler = saved_global_sch;
+        model_mod.cooler_off = saved_cooler_off;
+    }
+    server_state.global_scheduler = null;
+    server_state.server_config.test_on_cooler = true;
+    model_mod.cooler_off = .empty;
+
+    var empty_settings = try model_settings.parse(t.allocator, "{}");
+    defer empty_settings.deinit();
+
+    const spec1_eq = "{\"format\":\"stq\",\"k\":4,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\"}";
+    const spec1_tq = "{\"format\":\"stq\",\"k\":6,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\"}";
+    const mcg_eq = "{\"format\":\"exl3\",\"k\":2.5,\"codebook\":\"mcg\"}";
+    const mcg_tq = "{\"format\":\"exl3\",\"k\":4,\"codebook\":\"mcg\"}";
+
+    const Helper = struct {
+        fn makePack(
+            dir_name: []const u8,
+            parent: std.Io.Dir,
+            cfg_json: []const u8,
+            index_json: ?[]const u8,
+            path_buf: *[std.fs.max_path_bytes]u8,
+        ) ![]const u8 {
+            try parent.createDir(io, dir_name, .default_dir);
+            var sub = try parent.openDir(io, dir_name, .{});
+            defer sub.close(io);
+            try sub.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+            if (index_json) |idx| {
+                try sub.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx });
+            }
+            const len = try sub.realPath(io, path_buf);
+            return path_buf[0..len];
+        }
+    };
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    var case_name: []const u8 = "init";
+    errdefer std.debug.print("estimateForPreview failed at case={s}\n", .{case_name});
+
+    if (comptime @hasField(arch_reg.Tag, "qwen4")) {
+        // 1. qwen4_exp STQ spec1 (with and without trunk_quant spec1) -> on_ledger = true.
+        case_name = "q-stq-full";
+        const stq_full = try Helper.makePack("q-stq-full", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"expert_quant\":" ++ spec1_eq ++ ",\"trunk_quant\":" ++ spec1_tq ++ "}", null, &pbuf);
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, stq_full, 1 << 30, "qwen4_exp", true).on_ledger);
+        // Empty arch_hint (as from registerLaunchFolder / --model) falls back to sm.modelType().
+        case_name = "q-stq-empty-hint";
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, stq_full, 1 << 30, "", true).on_ledger);
+
+        case_name = "q-stq-notq";
+        const stq_notq = try Helper.makePack("q-stq-notq", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"quantization\":{\"bits\":8,\"group_size\":64},\"expert_quant\":" ++ spec1_eq ++ "}", null, &pbuf);
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, stq_notq, 1 << 30, "qwen4_exp", true).on_ledger);
+
+        // 2. qwen4_exp EXL3 mcg experts or mcg trunk -> on_ledger = false.
+        case_name = "q-mcg-exp";
+        const mcg_exp = try Helper.makePack("q-mcg-exp", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"expert_quant\":" ++ mcg_eq ++ "}", null, &pbuf);
+        try t.expect(!estimateForPreview(t.allocator, io, &empty_settings, mcg_exp, 1 << 30, "qwen4_exp", true).on_ledger);
+
+        case_name = "q-mcg-trunk";
+        const mcg_trunk = try Helper.makePack("q-mcg-trunk", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"expert_quant\":" ++ spec1_eq ++ ",\"trunk_quant\":" ++ mcg_tq ++ "}", null, &pbuf);
+        try t.expect(!estimateForPreview(t.allocator, io, &empty_settings, mcg_trunk, 1 << 30, "qwen4_exp", true).on_ledger);
+
+        // 3. qwen4_exp affine 4-bit -> on_ledger = false.
+        case_name = "q-aff4";
+        const affine4 = try Helper.makePack("q-aff4", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"quantization\":{\"bits\":4,\"group_size\":64}}", null, &pbuf);
+        try t.expect(!estimateForPreview(t.allocator, io, &empty_settings, affine4, 1 << 30, "qwen4_exp", false).on_ledger);
+
+        // 4. qwen4_exp unquantized BF16 fused index -> on_ledger = true; without BF16 keys -> on_ledger = false.
+        case_name = "q-bf16";
+        const bf16_idx =
+            \\{"weight_map":{
+            \\  "model.language_model.layers.0.mlp.experts.gate_up_proj":"s0.safetensors",
+            \\  "model.language_model.layers.0.mlp.experts.down_proj":"s0.safetensors",
+            \\  "model.language_model.layers.1.mlp.experts.gate_up_proj":"s0.safetensors",
+            \\  "model.language_model.layers.1.mlp.experts.down_proj":"s0.safetensors"
+            \\}}
+        ;
+        const bf16_pack = try Helper.makePack("q-bf16", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256}", bf16_idx, &pbuf);
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, bf16_pack, 1 << 30, "qwen4_exp", true).on_ledger);
+
+        case_name = "q-nobf16";
+        const no_bf16_pack = try Helper.makePack("q-nobf16", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256}", "{\"weight_map\":{}}", &pbuf);
+        try t.expect(!estimateForPreview(t.allocator, io, &empty_settings, no_bf16_pack, 1 << 30, "qwen4_exp", false).on_ledger);
+    }
+
+    if (comptime @hasField(arch_reg.Tag, "dsv41")) {
+        // 5. deepseek_v41: on_ledger = true by default, false when CLI cooler_off flag or model-settings opt-out is set.
+        case_name = "ds-default";
+        const ds_pack = try Helper.makePack("ds-pack", tmp.dir, "{\"model_type\":\"deepseek_v41\",\"num_hidden_layers\":2,\"hidden_size\":256}", null, &pbuf);
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, ds_pack, 1 << 30, "deepseek_v41", true).on_ledger);
+
+        case_name = "ds-flag-off";
+        model_mod.cooler_off.insert(.dsv41);
+        try t.expect(!estimateForPreview(t.allocator, io, &empty_settings, ds_pack, 1 << 30, "deepseek_v41", true).on_ledger);
+        model_mod.cooler_off = .empty;
+
+        case_name = "ds-setting-off";
+        const ds_settings_json = try std.fmt.allocPrint(t.allocator, "{{{f}:{{\"ds41_cooler\":false}}}}", .{json_text.Str{ .s = ds_pack }});
+        defer t.allocator.free(ds_settings_json);
+        var ds_settings = try model_settings.parse(t.allocator, ds_settings_json);
+        defer ds_settings.deinit();
+        try t.expect(!estimateForPreview(t.allocator, io, &ds_settings, ds_pack, 1 << 30, "deepseek_v41", true).on_ledger);
+    }
+
+    if (comptime @hasField(arch_reg.Tag, "hy4flash")) {
+        // 6. hy_v4_flash: always on_ledger = true, including with empty arch_hint fallback.
+        case_name = "hy-default";
+        const hy_pack = try Helper.makePack("hy-pack", tmp.dir, "{\"model_type\":\"hy_v4_flash\",\"num_hidden_layers\":2,\"hidden_size\":256}", null, &pbuf);
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, hy_pack, 1 << 30, "hy_v4_flash", true).on_ledger);
+        case_name = "hy-empty-hint";
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, hy_pack, 1 << 30, "", true).on_ledger);
+    }
 }

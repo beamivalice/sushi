@@ -1552,26 +1552,28 @@ pub const Scheduler = struct {
             // (multi-victim). On failure — every other resident model is pinned
             // by an in-flight request — roll back and surface a 503 instead of
             // loading anyway and crashing.
-            const n = self.registry.planEvictionsLocked(entry.id, &victims_buf) orelse {
-                // Name the numbers. A refusal that logs NOTHING sends the user
-                // hunting for a concurrent request that does not exist: on an
-                // idle server the cause is always the static cap (#126), and
-                // the flag that moves it is not otherwise discoverable.
-                const count_cap = self.registry.countHeldLocked(entry.id) + 1 > self.registry.max_resident_models;
-                if (count_cap) {
-                    log.err("Refusing to load {s}: --max-resident-models is {d} and {d} model(s) are resident, none evictable (each is serving a request). Retry when one ends, or raise the cap.\n", .{
-                        entry.id, self.registry.max_resident_models, self.registry.countLoadedLocked(),
-                    });
-                } else {
+            switch (self.registry.planEvictionsDetailedLocked(entry.id, &victims_buf)) {
+                .admit => |ad| {
+                    n_victims = ad.victims_len;
+                },
+                .refuse => |r| {
+                    // Name the numbers. A refusal that logs NOTHING sends the user
+                    // hunting for a concurrent request that does not exist: on an
+                    // idle server the cause is always the static cap (#126), and
+                    // the flag that moves it is not otherwise discoverable.
+                    if (r.reason == .count_cap) {
+                        log.err("Refusing to load {s}: --max-resident-models is {d} and {d} model(s) are resident, none evictable (each is serving a request). Retry when one ends, or raise the cap.\n", .{
+                            entry.id, self.registry.max_resident_models, self.registry.countLoadedLocked(),
+                        });
+                        return error.ResidentModelsCapReached;
+                    }
                     var text_buf: [768]u8 = undefined;
-                    const refusal_mem = self.registry.memCapForRefusalLocked(entry.id, estimated);
-                    const text = bills_refusal.residentBudgetRefusalText(&text_buf, estimated, refusal_mem.cap, refusal_mem.held, self.registry.countLoadedLocked());
+                    const text = bills_refusal.residentBudgetRefusalText(&text_buf, estimated, r.bounds.cap, r.bounds.held, self.registry.countLoadedLocked());
                     log.err("Refusing to load {s}: {s}\n", .{ entry.id, text });
                     rep.record(text);
-                }
-                return if (count_cap) error.ResidentModelsCapReached else error.NotEnoughMemory;
-            };
-            n_victims = n;
+                    return error.NotEnoughMemory;
+                },
+            }
             attempt.victims = victims_buf[0..n_victims];
             // Drain readers on each victim before the inference thread frees it.
             for (victims_buf[0..n_victims]) |v| try self.registry.waitForRefcountZeroLocked(v);

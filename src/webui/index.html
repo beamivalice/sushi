@@ -3733,6 +3733,34 @@ function adminSizeLine(memory, total, streams) {
   return total > memory * 1.05 ? `${adminBytes(memory)} in memory · ${adminBytes(total)} total` : `${adminBytes(memory)} in memory`;
 }
 
+// Pre-load residency summary from `/v1/models/load-preview` (unloads, donor cedes, co-residence, or pinned blockers).
+// Falls back to the coarse ready-list hint when the server has not returned a preview row.
+function adminLoadPreviewNote(preview, otherReadyIds) {
+  const others = otherReadyIds ?? [];
+  if (!preview || typeof preview !== "object") {
+    return others.length ? `May unload ${others.join(", ")} to make room` : "";
+  }
+  if (preview.already_loaded) return "";
+  if (preview.in_transition) return preview.state === "loading" ? "Already loading" : "Unloading in progress";
+  if (!preview.fits) {
+    const pinned = (preview.pinned ?? []).filter(Boolean);
+    const why = preview.reason === "count_cap" ? "active model limit reached" : "not enough resident memory";
+    return pinned.length ? `Cannot load now: ${why} (in use: ${pinned.join(", ")})` : `Cannot load now: ${why}`;
+  }
+  const unloads = (preview.unload ?? []).map((x) => x && x.id).filter(Boolean);
+  const cedes = (preview.cede ?? []).filter((x) => x && x.id && Number(x.bytes) > 0);
+  const parts = [];
+  if (unloads.length) parts.push(`Will unload ${unloads.join(", ")}`);
+  if (cedes.length) {
+    const totalCede = cedes.reduce((s, x) => s + (Number(x.bytes) || 0), 0);
+    const parked = cedes.some((x) => x.flushes_parked || Number(x.parked_bytes) > 0);
+    const names = cedes.map((x) => x.id).join(", ");
+    parts.push(`${names} will cede ${adminBytes(totalCede)}${parked ? " (flushing cached prompts)" : ""}`);
+  }
+  if (parts.length) return parts.join(" · ");
+  return others.length ? `Co-resides alongside ${others.join(", ")} (no unload needed)` : "";
+}
+
 function adminTokens(n) {
   return Number(n) > 0 ? fmtTokens(n) : "";
 }
@@ -3945,7 +3973,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     get cache() { return this.stores.cache.value; },
     // The cache's failure counts only while the page wants the cache.
     get error() { const e = this.stores.settings.error ?? (needCache() ? this.stores.cache.error : null); return e && adminErrorText(e); },
-    sel: null, auto: null, leaving: false, passNav: false, form: null, per: new Map(), cacheText: null, dirText: null, portText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, tbody: "",
+    sel: null, auto: null, leaving: false, passNav: false, form: null, per: new Map(), previews: new Map(), previewSig: "", previewBusy: false, cacheText: null, dirText: null, portText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, tbody: "",
     busy: new Set(), wsample: null, rates: new Map() };
   const per = (id) => { if (!A.per.has(id)) A.per.set(id, { texts: {}, errors: {}, refused: {}, moreOpen: null, saveError: "" }); return A.per.get(id); };
 
@@ -3978,12 +4006,31 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (prev && now - prev.t < 60_000) for (const [id, bytes] of cur) if (prev.cur.has(id) && bytes >= prev.cur.get(id)) A.rates.set(id, (bytes - prev.cur.get(id)) / ((now - prev.t) / 1000));
     A.wsample = { t: now, cur };
   }
+  async function refreshPreviews() {
+    if (A.view !== "models" || A.previewBusy) return;
+    A.previewBusy = true;
+    try {
+      const r = await api("/v1/models/load-preview");
+      if (!r.ok) return;
+      const body = await r.json();
+      if (!Array.isArray(body?.data)) return;
+      const next = new Map(body.data.map((row) => [row.model, row]));
+      const sig = JSON.stringify(body.data);
+      A.previews = next;
+      if (sig !== A.previewSig) {
+        A.previewSig = sig;
+        renderAll();
+      }
+    } catch { /* non-fatal: falls back to coarse ready-list hint */ } finally {
+      A.previewBusy = false;
+    }
+  }
   async function refresh() {
     if (A.view !== "models" && A.view !== "settings" && A.view !== "downloads") return;
     const wantCache = needCache();
     clearTimeout(A.retry);
     // Each store applies its own answer: one failing read never costs the other its good one.
-    const [, cache] = await Promise.all([A.stores.settings.read(() => apiText("/v1/settings")), wantCache ? A.stores.cache.read(() => apiText("/v1/prefix-cache")) : null]);
+    const [, cache] = await Promise.all([A.stores.settings.read(() => apiText("/v1/settings")), wantCache ? A.stores.cache.read(() => apiText("/v1/prefix-cache")) : null, A.view === "models" ? refreshPreviews() : null]);
     if (wantCache && cache && !cache.stale && !cache.error && A.cache) sampleWrites(A.cache, Date.now());
     if (A.error) { clearTimeout(A.retry); A.retry = setTimeout(refresh, 4000); }
     renderAll();
@@ -4033,7 +4080,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
 
   // Why the last load failed: the server's own answer for a failed model, else this session's note of a refusal.
   const loadError = (m) => m.state === "error" ? loadFailureText(m.error ?? "") : modelStore.failed.get(m.id)?.message ?? "";
-  const evictNote = (m) => { const others = modelStore.list.filter((x) => x.state === "ready" && x.id !== m.id).map((x) => x.id); return others.length ? `May unload ${others.join(", ")} to make room` : ""; };
+  const evictNote = (m) => adminLoadPreviewNote(A.previews.get(m.id), modelStore.list.filter((x) => x.state === "ready" && x.id !== m.id).map((x) => x.id));
   function metaOf(m) {
     const failed = loadError(m), n = savedCount(m), ready = m.state === "ready" && !!m.bytes_resident, streams = streamsExperts(m);
     const phrase = modelStore.pending.has(m.id) || m.state === "loading" ? "Loading…" : m.state === "error" || (failed && m.state === "unloaded") ? `Load failed${failed && m.id !== A.sel ? ` · ${failed.split("\n")[0].slice(0, 60)}` : ""}` : !ready && streams ? "runs partly from SSD" : n ? `${n} saved` : "";
@@ -4341,6 +4388,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   function buildDetail(m) {
     const F = A.form = { id: m.id, sig: "", sets: new Map() };
     F.name = h("h2"); F.facts = h("div", { class: "facts" }); F.actions = h("div", { class: "d-actions" });
+    F.preview = h("div", { class: "think-line", hidden: true });
     F.alert = h("div", { class: "alert err", role: "alert", hidden: true });
     F.callout = h("div", { class: "callout", hidden: true }, h("span", { text: "Your saved settings are not in use yet. Reload the model to apply them." }),
       h("button", { class: "btn sm primary", type: "button", text: "Reload now", onclick: () => modelStore.act(F.id, "reload") }));
@@ -4358,7 +4406,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     F.savebar = h("div", { class: "savebar", hidden: true }, F.saveMsg, F.discard, F.save);
     const lead = h("div", { class: "lead", text: "Saved for this model. They apply the next time it loads. A value set when sushi was started wins over these." });
     delete q("modelsDetail").dataset.sig;
-    q("modelsDetail").replaceChildren(h("div", { class: "d-head" }, h("div", { class: "grow" }, F.name, F.facts), F.actions), F.alert,
+    q("modelsDetail").replaceChildren(h("div", { class: "d-head" }, h("div", { class: "grow" }, F.name, F.facts), F.actions), F.preview, F.alert,
       h("div", { class: "sect" }, h("h3", { text: "Settings" }), lead, F.think, F.callout, F.update, F.saveErr, F.rows), F.cacheSect, F.savebar);
   }
   function buildRows(F, m) {
@@ -4392,6 +4440,10 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       return pend ? [btn(pend === "unload" ? "Unloading…" : pend === "reload" ? "Reloading…" : "Loading…", "", "primary", true)]
         : m.state === "ready" ? [...(stale ? [] : [btn("Reload", "reload")]), btn("Unload", "unload")] : m.state === "loading" ? [btn("Loading…", "", "primary", true)] : [btn("Load", "load", "primary", false, evictNote(m))];
     });
+    const note = evictNote(m);
+    const showPreview = !pend && m.state !== "ready" && A.previews.has(m.id) && !!note;
+    setHidden(F.preview, !showPreview);
+    if (showPreview) setText(F.preview, note);
     alertIn(F.alert, !pend && m.state !== "ready" && (why || m.state === "error") ? (why ? `Load failed: ${why}` : "The last load failed.") : "");
     alertIn(F.saveErr, P.saveError ? `Couldn't save: ${P.saveError}` : "");
     setHidden(F.callout, !stale);
@@ -4994,8 +5046,14 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     }
     if (A.view === "models") renderModels(); else if (A.view === "settings") renderSettings(); else if (A.view === "downloads") renderDownloads();
   }
+  let lastReadySig = "";
   modelStore.subscribe(() => {
     if (modelStore.online && A.error) refresh();
+    const readySig = modelStore.list.map((m) => `${m.id}:${m.state}:${m.bytes_resident}`).join("|");
+    if (A.view === "models" && modelStore.online && readySig !== lastReadySig) {
+      lastReadySig = readySig;
+      refreshPreviews();
+    }
     renderAll();
   });
   window.addEventListener("sushi-mode", () => { if (A.view === "models" || A.view === "settings") renderAll(); });

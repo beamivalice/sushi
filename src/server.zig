@@ -1487,6 +1487,11 @@ pub fn handleConnection(
         try models_api.handleModels(allocator, stream);
         return;
     }
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/models/load-preview")) {
+        log.debug("GET  /v1/models/load-preview -> 200\n", .{});
+        try models_api.handleModelsLoadPreview(allocator, stream, raw_path);
+        return;
+    }
     if (std.mem.eql(u8, method, "GET") and std.mem.startsWith(u8, path, "/v1/models/")) {
         try models_api.handleModelGet(allocator, stream, path["/v1/models/".len..]);
         return;
