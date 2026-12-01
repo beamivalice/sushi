@@ -4,8 +4,10 @@
 #include <errno.h>
 #include <infiniband/verbs.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/sysctl.h>
 
 #ifdef ibv_query_port
 #undef ibv_query_port
@@ -382,8 +384,43 @@ int ibv_shim_poll_cq(ibv_shim_cq* cq, int num_entries, ibv_shim_wc* out_wcs) {
     return n;
 }
 
-__attribute__((target("arch=armv8.6-a")))
-void ibv_shim_bf16_sum_inplace(const uint16_t* __restrict src, uint16_t* __restrict dst, size_t n) {
+static _Atomic int ibv_shim_bf16_state = 0; // 0 = unknown, 1 = yes, -1 = no
+
+static __attribute__((noinline, cold))
+int ibv_shim_probe_bf16(void) {
+    int val = 0;
+    size_t len = sizeof(val);
+    int has = (sysctlbyname("hw.optional.arm.FEAT_BF16", &val, &len, NULL, 0) == 0 &&
+               len == sizeof(val) && val != 0)
+        ? 1
+        : -1;
+    atomic_store_explicit(&ibv_shim_bf16_state, has, memory_order_relaxed);
+    return has > 0;
+}
+
+static inline int ibv_shim_has_bf16(void) {
+    int state = atomic_load_explicit(&ibv_shim_bf16_state, memory_order_relaxed);
+    if (__builtin_expect(state != 0, 1)) return state > 0;
+    return ibv_shim_probe_bf16();
+}
+
+static inline float bf16_to_f32_sw(uint16_t v) {
+    uint32_t u = (uint32_t)v << 16;
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static inline uint16_t f32_to_bf16_sw(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x0040u);
+    uint32_t bias = 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t)((u + bias) >> 16);
+}
+
+static __attribute__((target("arch=armv8.6-a"), noinline))
+void bf16_sum_inplace_hw(const uint16_t* __restrict src, uint16_t* __restrict dst, size_t n) {
     const __bf16* __restrict ps = (const __bf16*)src;
     __bf16* __restrict pd = (__bf16*)dst;
     for (size_t i = 0; i < n; i++) {
@@ -391,12 +428,42 @@ void ibv_shim_bf16_sum_inplace(const uint16_t* __restrict src, uint16_t* __restr
     }
 }
 
-__attribute__((target("arch=armv8.6-a")))
-void ibv_shim_bf16_sum2(const uint16_t* __restrict a, const uint16_t* __restrict b, uint16_t* __restrict out, size_t n) {
+static __attribute__((target("arch=armv8.6-a"), noinline))
+void bf16_sum2_hw(const uint16_t* __restrict a, const uint16_t* __restrict b, uint16_t* __restrict out, size_t n) {
     const __bf16* __restrict pa = (const __bf16*)a;
     const __bf16* __restrict pb = (const __bf16*)b;
     __bf16* __restrict po = (__bf16*)out;
     for (size_t i = 0; i < n; i++) {
         po[i] = pa[i] + pb[i];
+    }
+}
+
+__attribute__((noinline))
+void ibv_shim_bf16_sum_inplace_sw(const uint16_t* __restrict src, uint16_t* __restrict dst, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        dst[i] = f32_to_bf16_sw(bf16_to_f32_sw(dst[i]) + bf16_to_f32_sw(src[i]));
+    }
+}
+
+__attribute__((noinline))
+void ibv_shim_bf16_sum2_sw(const uint16_t* __restrict a, const uint16_t* __restrict b, uint16_t* __restrict out, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        out[i] = f32_to_bf16_sw(bf16_to_f32_sw(a[i]) + bf16_to_f32_sw(b[i]));
+    }
+}
+
+void ibv_shim_bf16_sum_inplace(const uint16_t* __restrict src, uint16_t* __restrict dst, size_t n) {
+    if (ibv_shim_has_bf16()) {
+        bf16_sum_inplace_hw(src, dst, n);
+    } else {
+        ibv_shim_bf16_sum_inplace_sw(src, dst, n);
+    }
+}
+
+void ibv_shim_bf16_sum2(const uint16_t* __restrict a, const uint16_t* __restrict b, uint16_t* __restrict out, size_t n) {
+    if (ibv_shim_has_bf16()) {
+        bf16_sum2_hw(a, b, out, n);
+    } else {
+        ibv_shim_bf16_sum2_sw(a, b, out, n);
     }
 }
