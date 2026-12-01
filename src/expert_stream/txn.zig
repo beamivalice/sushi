@@ -175,7 +175,9 @@ pub const FillTxn = struct {
             try CacheUndo.begin(self.allocator, log_list, cache, experts)
         else
             .{ .full = try CacheSnapshot.take(self.allocator, cache) };
-        if (snapshot_counter) |counter| counter.* += @intFromBool(undo == .full);
+        if (snapshot_counter) |counter| if (undo == .full) {
+            _ = @atomicRmw(u64, counter, .Add, 1, .monotonic);
+        };
         self.caches[self.cache_count] = .{ .cache = cache, .undo = undo };
         self.cache_count += 1;
     }
@@ -184,7 +186,9 @@ pub const FillTxn = struct {
     pub fn captureSnapshot(self: *FillTxn, cache: *GroupCache, snapshot_counter: ?*u64) !void {
         std.debug.assert(self.cache_count < self.caches.len);
         const snap = try CacheSnapshot.take(self.allocator, cache);
-        if (snapshot_counter) |counter| counter.* += 1;
+        if (snapshot_counter) |counter| {
+            _ = @atomicRmw(u64, counter, .Add, 1, .monotonic);
+        }
         self.caches[self.cache_count] = .{ .cache = cache, .undo = .{ .full = snap } };
         self.cache_count += 1;
     }
@@ -699,4 +703,46 @@ test "FillTxn: partial beginSlabs failure, pre-barrier restore vs post-barrier i
         }
         try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
     }
+}
+
+test "FillTxn captureSnapshot and captureUndo increment shared snapshot counter atomically across threads" {
+    const t = std.testing;
+    const n_threads: usize = 4;
+    const iters: usize = 4000;
+    var shared_counter: u64 = 0;
+
+    const Worker = struct {
+        fn run(counter: *u64, use_undo: bool, err_out: *?anyerror) void {
+            const alloc = std.heap.c_allocator;
+            var cache = GroupCache.init(alloc, 2, 4) catch |e| {
+                err_out.* = e;
+                return;
+            };
+            defer cache.deinit();
+            for (0..iters) |_| {
+                var txn = FillTxn.init(alloc, null);
+                defer txn.deinit();
+                if (use_undo) {
+                    txn.captureUndo(&cache, &.{0}, counter) catch |e| {
+                        err_out.* = e;
+                        return;
+                    };
+                } else {
+                    txn.captureSnapshot(&cache, counter) catch |e| {
+                        err_out.* = e;
+                        return;
+                    };
+                }
+            }
+        }
+    };
+
+    var threads: [n_threads]std.Thread = undefined;
+    var errs: [n_threads]?anyerror = @splat(null);
+    for (0..n_threads) |i| {
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{ &shared_counter, (i & 1) == 1, &errs[i] });
+    }
+    for (threads) |th| th.join();
+    for (errs) |maybe_err| if (maybe_err) |e| return e;
+    try t.expectEqual(@as(u64, n_threads * iters), @atomicLoad(u64, &shared_counter, .acquire));
 }

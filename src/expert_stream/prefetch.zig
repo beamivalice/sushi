@@ -78,6 +78,10 @@ pub const PrefillTask = struct {
         self.cv.broadcast(io);
         self.mu.unlock(io);
         self.thread.join();
+        if (self.plan) |*p| {
+            p.deinit();
+            self.plan = null;
+        }
         allocator.destroy(self);
     }
 
@@ -472,4 +476,19 @@ test "prefetcher: touches inspects busy layer and wrapped job ring accurately" {
     try t.expect(pf.touches(11));
     try t.expect(pf.touches(19));
     try t.expect(!pf.touches(3));
+}
+
+test "PrefillTask stop releases an untaken FillPlan without leaking" {
+    const t = std.testing;
+    const pool = try io_mod.FillPool.create(t.allocator, .{
+        .workers = 1,
+        .bounce_cap = 64 * 1024,
+        .coalesce_max = COALESCE_MAX,
+    });
+    defer pool.destroy();
+
+    const task = try PrefillTask.create(t.allocator, pool, &.{});
+    const plan = try io_mod.FillPlan.init(t.allocator, &.{}, COALESCE_MAX, 1, false);
+    task.submit(plan);
+    task.stop(t.allocator);
 }

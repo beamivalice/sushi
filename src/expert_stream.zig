@@ -963,7 +963,10 @@ pub const Engine = struct {
         errdefer self.allocator.free(remapped);
         if (layer.grouped) |gl| {
             if (workspace and (self.grouped_union.len == 0 or self.grouped_union.len != layer.slabs.len)) return error.ExpertDryNoWorkspace;
-            for (occurrences, remapped) |expert, *d| d.* = @intCast(gl.slot_base[gl.groups.groupOf(expert)]);
+            for (occurrences, remapped) |expert, *d| {
+                const g = gl.groups.groupOf(expert);
+                d.* = @intCast(if (workspace) gl.union_base[g] else gl.slot_base[g]);
+            }
             return .{ .allocator = self.allocator, .remapped = remapped, .quantized = true, .workspace = workspace, .ragged = if (workspace) &gl.union_ragged else &gl.cache_ragged };
         }
         if (self.store.quantized != null) {
@@ -1225,7 +1228,7 @@ pub const Engine = struct {
     }
 
     fn snapshotCache(self: *Engine, cache: *const GroupCache) !CacheSnapshot {
-        self.cache_snapshots += 1;
+        _ = @atomicRmw(u64, &self.cache_snapshots, .Add, 1, .monotonic);
         return CacheSnapshot.take(self.allocator, cache);
     }
 
@@ -1382,6 +1385,7 @@ pub const Engine = struct {
     /// to a layer at each of `probe_widths`, for `probe_ns` each. The caches and counters are put back as they were.
     pub fn probeReadRate(self: *Engine) !ProbeReading {
         try self.awaitAsyncWarmCache();
+        self.prefetchQuiesce();
         var out: ProbeReading = .{ .bps = @splat(0), .max_bps = 0 };
         if (self.plan.resident) return out;
         const Held = struct { layer: u16, caches: [quant.rate_group_limit]CacheSnapshot, count: usize, stats: LayerStats };
@@ -1418,9 +1422,14 @@ pub const Engine = struct {
             }
             if (!h0_empty) self.warm_done_async = false;
         }
-        const totals = .{ self.fill_experts_total, self.fill_bytes_total, self.fill_ns_total, self.cache_snapshots, self.copy_ns_total, self.copy_bytes_total };
+        const totals = .{ self.fill_experts_total, self.fill_bytes_total, self.fill_ns_total, @atomicLoad(u64, &self.cache_snapshots, .monotonic), self.copy_ns_total, self.copy_bytes_total };
         defer {
-            self.fill_experts_total, self.fill_bytes_total, self.fill_ns_total, self.cache_snapshots, self.copy_ns_total, self.copy_bytes_total = totals;
+            self.fill_experts_total = totals[0];
+            self.fill_bytes_total = totals[1];
+            self.fill_ns_total = totals[2];
+            @atomicStore(u64, &self.cache_snapshots, totals[3], .monotonic);
+            self.copy_ns_total = totals[4];
+            self.copy_bytes_total = totals[5];
         }
         var prng = std.Random.DefaultPrng.init(0x5eed);
         const rnd = prng.random();
@@ -4221,6 +4230,22 @@ test "expert stream: multi-rate-group routeMayOverflow reads only active caches,
         // Both active pools hold 1 slot, so 1 pick cannot overflow either pool; poisoned tail has len 0.
         try t.expect(!fx.eng.routeMayOverflow(1, 1));
         try t.expect(fx.eng.routeMayOverflow(1, 2));
+
+        // prepareDry remaps cache routes with gl.slot_base and workspace routes with gl.union_base.
+        try t.expectEqual(@as(u32, 0), gl.slot_base[0]);
+        try t.expectEqual(@as(u32, 1), gl.slot_base[1]);
+        try t.expectEqual(@as(u32, 0), gl.union_base[0]);
+        try t.expectEqual(@as(u32, 2), gl.union_base[1]);
+
+        var dry_cache = try fx.eng.prepareDry(1, &.{ 0, 2 }, false);
+        defer dry_cache.deinit();
+        try t.expect(!dry_cache.workspace);
+        try t.expectEqualSlices(u16, &.{ 0, 1 }, dry_cache.remapped);
+
+        var dry_union = try fx.eng.prepareDry(1, &.{ 0, 2 }, true);
+        defer dry_union.deinit();
+        try t.expect(dry_union.workspace);
+        try t.expectEqualSlices(u16, &.{ 0, 2 }, dry_union.remapped);
     }
 }
 

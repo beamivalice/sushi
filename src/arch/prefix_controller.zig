@@ -746,6 +746,8 @@ pub fn Controller(comptime B: type, comptime A: type) type {
                 defer for (cps) |*cp| cp.release();
                 defer if (live == null) A.dropUnseatedLive(m);
                 const disk = B.cacheDisk(hc) orelse return;
+                const latch = B.beginLatch();
+                defer B.dropLatch(latch);
                 writeThroughDisk(hc, disk, live, m, cache, prompt, has_tools, media, chain, restored, cps, stage, s);
                 return;
             }
@@ -1990,24 +1992,29 @@ test "prefix controller writeThrough: grid filtering, unseated tips, base propag
         var kv: TestKVCache = .{};
         const prompt: [192]u32 = @splat(2);
 
-        // Even with disk == null, cps are released and unseated live points are dropped.
+        // Even with disk == null, cps are released and unseated live points are dropped, without touching latch.
+        const drops_no_disk = hc.latch_drops;
         var cps0 = [_]TestCheckpoint{.{ .pos = 128 }};
         Ctrl.writeThroughChain(&hc, &m, &kv, &prompt, false, .{}, &.{}, null, &cps0, .chunk, {});
         try testing.expect(cps0[0].isReleased());
         try testing.expectEqual(@as(usize, 1), unseated_req.unseated_live_dropped);
+        try testing.expectEqual(drops_no_disk, hc.latch_drops);
 
-        // With disk: unseated .chunk writes only 128; .prompt_end writes 128 AND tip 192 with base=rows_base(96).
+        // With disk: unseated .chunk writes only 128; .prompt_end writes 128 AND tip 192 with base=rows_base(96),
+        // and each write-through brackets writeThroughDisk with beginLatch/dropLatch so MLX errors cannot abort prefill.
         hc.disk = &disk;
         var cps_chunk = [_]TestCheckpoint{ .{ .pos = 128 }, .{ .pos = 192 } };
         Ctrl.writeThroughChain(&hc, &m, &kv, &prompt, false, .{}, &.{}, null, &cps_chunk, .chunk, {});
         try testing.expectEqual(@as(usize, 1), disk.last_write_count);
         try testing.expectEqual(@as(usize, 96), disk.last_write_base);
+        try testing.expectEqual(drops_no_disk + 1, hc.latch_drops);
 
         var cps_end = [_]TestCheckpoint{ .{ .pos = 128 }, .{ .pos = 192 } };
         Ctrl.writeThroughChain(&hc, &m, &kv, &prompt, false, .{}, &.{}, null, &cps_end, .prompt_end, {});
         try testing.expectEqual(@as(usize, 2), disk.last_write_count);
         try testing.expectEqual(@as(usize, 128), disk.last_write_positions[0]);
         try testing.expectEqual(@as(usize, 192), disk.last_write_positions[1]);
+        try testing.expectEqual(drops_no_disk + 2, hc.latch_drops);
     }
 }
 

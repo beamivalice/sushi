@@ -791,6 +791,7 @@ pub const Scheduler = struct {
             .end_turn_for_test = null,
             .cancel_after_chunks_for_test = null,
         };
+        errdefer if (self.load_error_name) |n| allocator.free(n);
 
         if (!params.no_initial_load and try params.registry.claimStartupLoad(
             params.entry,
@@ -3402,6 +3403,7 @@ fn runSideTick(sch: *Scheduler, all: []*Slot, own: bool) anyerror!void {
     // care — each slot runs against its own `slot.model.handle`.
     var batchable_buf: [sched_policy.MAX_BATCH_GROUP]*Slot = undefined;
     var batchable_n: usize = 0;
+    defer for (batchable_buf[0..batchable_n]) |s| s.setMtpPlainTick(false);
     var mtp_buf: [sched_policy.MAX_BATCH_GROUP]*Slot = undefined;
     var mtp_n: usize = 0;
     var rows_buf: [sched_policy.MAX_BATCH_GROUP]*Slot = undefined;
@@ -3481,6 +3483,7 @@ fn runSideTick(sch: *Scheduler, all: []*Slot, own: bool) anyerror!void {
         const row_cap = sched_policy.rowsKept(group.len, group[0].facts.row_cap);
         if (group.len > row_cap) {
             for (group[row_cap..]) |s| {
+                s.setMtpPlainTick(false);
                 slot_admission.noteSerial(sch, s, .row_cap);
                 tickUnit((&s)[0..1], runSingleDecodeTick(sch, s), "[scheduler] a row past the group's cap");
             }
@@ -3510,6 +3513,7 @@ fn runSideTick(sch: *Scheduler, all: []*Slot, own: bool) anyerror!void {
                     });
                 }
                 for (group[keep..]) |s| {
+                    s.setMtpPlainTick(false);
                     slot_admission.noteSerial(sch, s, .pad_waste);
                     tickUnit((&s)[0..1], runSingleDecodeTick(sch, s), "[scheduler] a row past the pad-waste cap");
                 }
@@ -3521,6 +3525,7 @@ fn runSideTick(sch: *Scheduler, all: []*Slot, own: bool) anyerror!void {
         if (group.len >= 2 or (sch.force_batched and group.len == 1)) {
             tickUnit(group, runBatchedDecodeTick(sch, group), "[batched] a joined group");
         } else if (group.len == 1) {
+            group[0].setMtpPlainTick(false);
             tickUnit(group, runSingleDecodeTick(sch, group[0]), "[scheduler] a row");
         }
         start = end;
@@ -3959,6 +3964,7 @@ fn serialFallback(sch: *Scheduler, xfm: *const Trunk, active: []*Slot, comptime 
         if (!sched.readyToBatch(xfm, &gen.ctx)) break false;
     } else true;
     if (all_ready) return false;
+    for (active) |s| s.setMtpPlainTick(false);
     for (active) |s| try serial(sch, s);
     return true;
 }
@@ -3966,6 +3972,7 @@ fn serialFallback(sch: *Scheduler, xfm: *const Trunk, active: []*Slot, comptime 
 fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !?*Slot {
     const N = active.len;
     if (N == 0) return null;
+    defer for (active) |s| s.setMtpPlainTick(false);
     const allocator = sch.allocator;
 
     // Phase D: all batched slots must share the same model — the caller
@@ -8429,4 +8436,68 @@ test "prefillInterleaveEnabled and prefillDecodeShare stay race-free across conc
     for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Runner.run, .{expected});
     for (&threads) |t| t.join();
     try testing.expectEqual(@as(u32, 0), Runner.mismatches.load(.acquire));
+}
+
+test "batched decode early exit and serialFallback clear stale mtp_plain_tick" {
+    // 1. runBatchedDecodeTickInner returning early (e.g. .none when all slots fail drain) must clear mtp_plain_tick.
+    {
+        var xfm = testTrunk("test");
+        var model: model_registry_mod.LoadedModel = undefined;
+        model.handle = arch_handle.fixtureHandle(&xfm);
+        var slot0 = Slot.initForTest(testing.io, testing.allocator, &model);
+        defer if (slot0.error_code) |c| testing.allocator.free(c);
+        var slot1 = Slot.initForTest(testing.io, testing.allocator, &model);
+        defer if (slot1.error_code) |c| testing.allocator.free(c);
+        slot0.setMtpPlainTick(true);
+        slot1.setMtpPlainTick(true);
+        var sch = Scheduler.initForTest(testing.io, testing.allocator);
+        var active = [_]*Slot{ &slot0, &slot1 };
+        const alone = try runBatchedDecodeTickInner(&sch, &active);
+        try testing.expectEqual(@as(?*Slot, null), alone);
+        try testing.expect(!slot0.mtpPlainTick());
+        try testing.expect(!slot1.mtpPlainTick());
+    }
+
+    // 2. serialFallback must clear mtp_plain_tick before running the serial callback.
+    if (@import("arch/registry.zig").ofModelType("qwen4_exp") != null) {
+        const Serial = struct {
+            var saw_plain_tick: bool = false;
+            fn tick(_: *Scheduler, slot: *Slot) !void {
+                if (slot.mtpPlainTick()) saw_plain_tick = true;
+            }
+        };
+        var xfm = testTrunk("qwen4_exp");
+        xfm.config.full_attention_interval = 4;
+        xfm.moe_layers = &.{};
+        var slot = Slot.initForTest(testing.io, testing.allocator, testSlotModel());
+        slot.bindCtxForTest();
+        var gen: Generator = undefined;
+        gen.ctx = slot.ctx;
+        slot.legacy_gen = gen;
+        slot.setMtpPlainTick(true);
+        var sch = Scheduler.initForTest(testing.io, testing.allocator);
+        var active = [_]*Slot{&slot};
+        Serial.saw_plain_tick = false;
+        try testing.expect(try serialFallback(&sch, &xfm, &active, Serial.tick));
+        try testing.expect(!Serial.saw_plain_tick);
+        try testing.expect(!slot.mtpPlainTick());
+    }
+}
+
+test "Scheduler.init frees load_error_name on startup load refusal" {
+    var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("bad-arch", "/nonexistent", 1);
+    var cpu = try model_load.headlessStubCpuState(testing.allocator);
+    defer model_load.freeCpuState(testing.allocator, &cpu);
+
+    try testing.expectError(error.LoadFailed, Scheduler.init(testing.allocator, testing.io, .{
+        .registry = reg,
+        .entry = entry,
+        .config = cpu.config,
+        .tok = cpu.tok,
+        .chat_config = cpu.chat_config,
+        .model_dir = "/nonexistent",
+        .no_initial_load = false,
+    }, 1));
 }
