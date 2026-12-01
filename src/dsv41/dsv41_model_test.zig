@@ -3399,6 +3399,7 @@ test "dsv41 abortVerifyReq drains pipelined layers and falls back to resetState 
 }
 
 test "dsv41 finishVerifyJoined preserves verify snapshots on error for caller abortVerifyReq rollback" {
+    mlx.installErrorHandler();
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     const m = try testing.allocator.create(Model);
