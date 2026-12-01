@@ -241,7 +241,9 @@ Each is optional; shared code asks through the dispatch file named, never the ar
   `arch/drafter_rounds.zig` binds them for the generator and the scheduler, or a stand-in that refuses in a build without such an arch. The
   generator's drafter types, DSpark's and DFly2's, are the shared `drafter_rows.zig`; their grouped-speculation width allocator,
   `CostPolicy`-parameterized `GroupCost`, plain-tick classifier, and per-model `GroupSchedState` (stored directly on each arch's
-  `State.group_sched`) live in the MLX-free host-tier `src/group_spec_policy.zig`.
+  `State.group_sched`) live in the MLX-free host-tier `src/group_spec_policy.zig`, and their MLX/engine grouped-speculation runtime
+  (`Runtime(Traits)`: `batchedForward`, `plainBatchedForward`, `groupForward`, `evalGroupVerdicts`, `unwindGroupForwardOnError`,
+  NaN-safe `allSlotsUnseededNonGreedy` / `batchAllowsLmHeadNax`, and seated `restoreEnd` helpers) lives in `src/group_sched.zig`.
 - `ubench` in `arch.zig`: the arch's microbench module, whose `benches` `ubench_main.zig` lists. It may also declare
   `sharedFold(run, stream, layouts)`, the arch's arm of `shared.shared_expert_fold` (`glm5` does).
 - A `State` may declare `specRollsBack` (`arch_state.zig`): its decode state rewinds across a speculative verify.
@@ -330,7 +332,7 @@ A drop is one commit that removes:
 - arch-specific strings in the web UI.
 
 What a DeepSeek drop leaves behind, by design: `src/expert_usage.zig` (the pack's `expert_usage.json` and the `--drop-expert` set; no arch
-declares the trait, so the flag is refused at load), `src/drafter_rows.zig` and `src/group_spec_policy.zig` (the solo and grouped drafter policies, which Hy4-Flash's DFly2 also takes) and
+declares the trait, so the flag is refused at load), `src/drafter_rows.zig`, `src/group_spec_policy.zig`, and `src/group_sched.zig` (the solo and grouped drafter policies and grouped runtime, which Hy4-Flash's DFly2 also takes) and
 `src/weights_where.zig`; `ModelConfig.dsv41` (an empty struct without the arch); and, in `src/fixtures/`, the DeepSeek chat template
 and its cases, which 30-odd shared template tests embed (a drop skips them through `arch_chat.pinOf`).
 

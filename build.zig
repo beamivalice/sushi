@@ -697,7 +697,7 @@ const test_domains = [_]TestDomain{
         },
     },
     .{ .name = "generate", .root = "src/tests_generate.zig", .compile_gib = 8, .run_gib = 2, .weight = 10, .folders = &.{"scheduler"}, .files = &.{
-        "arm_trial",     "degenerate",   "dflash",             "dflash_round",   "drafter_round", "forward_diag", "generate",       "hc_prefill",   "kv_cache",
+        "arm_trial",     "degenerate",   "dflash",             "dflash_round",   "drafter_round", "forward_diag", "generate",       "group_sched", "hc_prefill",   "kv_cache",
         "kv_quant",      "mtp",                "mtp_plan",     "mtp_policy",     "mtp_round",    "mtp_tick",
         "prefill_plan",  "restore_dump", "row_store",          "sampler",      "scheduler",      "slot_admission", "slot_outcome",
         "ssm_cache",     "trunk_helpers_test", "trunk_stq", "trunk_test",

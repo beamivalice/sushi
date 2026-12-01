@@ -15,6 +15,7 @@ const scheduler = @import("../scheduler.zig");
 const generate = @import("../generate.zig");
 const sched = @import("../arch/sched.zig");
 const group_policy = @import("../group_spec_policy.zig");
+const group_sched = @import("../group_sched.zig");
 const dsv41_prefix = @import("dsv41_prefix.zig");
 const dsv41_borrow = @import("dsv41_borrow.zig");
 const thought_point = @import("dsv41_thought_point.zig");
@@ -94,8 +95,7 @@ pub fn sampleJoinedRows(
 }
 
 pub fn rowCap(config: *const ModelConfig) ?usize {
-    const n = joinedRows(config);
-    return if (n > 1) n else null;
+    return group_sched.rowCapFrom(joinedRows(config));
 }
 
 pub fn modelBatches(xfm: *const Trunk) bool {
@@ -108,17 +108,14 @@ pub fn padsBatch(config: *const ModelConfig) bool {
     return joinedRows(config) <= 1;
 }
 
-/// Two or more DeepSeek slots decoding together join into one tick: when DSpark is active, `groupForward` runs batched
+/// Two or more DeepSeek slots decoding together join into one tick: when DSpark is active, `group_sched` runs batched
 /// DSpark drafting + joined multi-row verify across the group instead of serializing one slot at a time.
 pub const rows_company_min: usize = 2;
 
 /// A DSpark slot on a load that joins rows joins the group tick when in company (running grouped DSpark); alone it
 /// runs solo DSpark.
 pub fn tickClass(slot: *const Slot) sched.TickClass {
-    const gen = if (slot.legacy_gen) |*g| g else return .none;
-    if (!gen.drafter_on or gen.done) return .none;
-    if (slot.sampling.constraint != null or @import("../sampler.zig").penaltyActive(slot.sampling)) return .none;
-    return if (modelBatches(arch_handle.trunk(slot.model.handle orelse return .none))) .rows_company else .none;
+    return group_sched.drafterTickClass(slot, modelBatches);
 }
 
 /// A slot joins once its prefill made its request's state.
@@ -209,450 +206,403 @@ fn allocateDraftWidths(
     }
 }
 
-fn batchSignature(ctxs: []const *ForwardCtx) u64 {
-    var h: u64 = 0;
-    for (ctxs) |ctx| {
-        const id: u64 = if (ctx.ssm_member_gen != 0) ctx.ssm_member_gen else @intFromPtr(ctx);
-        h ^= id *% 0x9e3779b97f4a7c15;
-    }
-    return h;
-}
+const GroupTraits = struct {
+    pub const Model = *dsv41_model.Model;
+    pub const Request = *dsv41_model.Request;
+    pub const Rounds = @import("dsv41_dspark.zig");
+    pub const cost_policy = dsv41_cost_policy;
+    pub const joined_rows_min: usize = 1;
+    pub const deferred_tick_obs: bool = false;
+    pub const uniform_widths_in_test: bool = false;
+    pub const NoModelErr = error.Dsv41NoModel;
+    pub const NoRequestErr = error.Dsv41NoRequest;
+    pub const NoGeneratorErr = error.Dsv41NoRequest;
+    pub const RowsWidthErr = error.Dsv41RowsWidth;
 
-fn resetAllSlotsOnError(
-    m: *dsv41_model.Model,
-    ctxs: []const *ForwardCtx,
-    segs: []const dsv41_model.Seg,
-) void {
-    for (ctxs, segs) |ctx, sg| {
-        if (sg.request.state != null) {
-            const lent = dsv41_model.lend(m, sg.request);
+    pub const DraftScope = struct {
+        blocks: [max_rows]dsv41_model.Draft = undefined,
+        widths: [max_rows]u32 = undefined,
+        slot_draft_idx: [max_rows]?usize = @splat(null),
+        n_drafting: usize = 0,
+        draft_ns: u64 = 0,
+        planned: bool = false,
+        wide: ?@import("../tensor/core.zig").Wide = null,
+
+        pub fn deinit(self: *DraftScope) void {
+            if (self.wide) |w| w.end();
+            for (self.blocks[0..self.n_drafting]) |*b| b.deinit();
+            self.wide = null;
+            self.n_drafting = 0;
+        }
+
+        pub fn idsFor(self: *const DraftScope, d: usize) []const u32 {
+            return self.blocks[d].ids[0 .. 1 + self.widths[d]];
+        }
+
+        pub fn confFor(self: *const DraftScope, d: usize) []const f32 {
+            return self.blocks[d].conf;
+        }
+    };
+
+    pub fn modelOf(xfm: *const Trunk) ?Model {
+        return xfm.arch_state.dsv41.model;
+    }
+
+    pub fn groupSched(xfm: *Trunk) *group_policy.GroupSchedState {
+        return &xfm.arch_state.dsv41.group_sched;
+    }
+
+    pub fn requestOf(ctx: *const ForwardCtx) ?Request {
+        return dsv41_state.requestOf(ctx);
+    }
+
+    pub fn hasDrafter(xfm: *const Trunk) bool {
+        return if (xfm.arch_state.dsv41.model) |m| m.dspark != null else false;
+    }
+
+    pub fn groupsAllowed(xfm: *const Trunk) bool {
+        return hasDrafter(xfm);
+    }
+
+    pub fn joinedCap(_: *const Trunk, m: Model) usize {
+        return m.servedJoinedRows();
+    }
+
+    pub fn plainRowsCap(_: Model) usize {
+        return max_rows;
+    }
+
+    pub fn draftBlockLen(m: Model) usize {
+        return m.cfg.dspark.block;
+    }
+
+    pub fn groupFitsCap(m: Model, cap: usize, n: usize) bool {
+        return m.cfg.dspark.block > 0 and n < cap;
+    }
+
+    pub fn groupEligible(gen: *const Generator) bool {
+        return Rounds.groupEligible(gen);
+    }
+
+    pub fn slotReadyToDraft(_: Model, gen: *const Generator, _: *const ForwardCtx, _: Request) bool {
+        return group_sched.slotWantsGroupDraft(gen, Rounds.groupEligible(gen));
+    }
+
+    pub fn lmHeadNaxEligible(m: Model) bool {
+        return m.dspark_exact;
+    }
+
+    pub fn hasOpenVerify(req: Request) bool {
+        return if (req.state) |st| st.verify != null else false;
+    }
+
+    pub fn requestPos(req: Request) ?usize {
+        return if (req.state) |st| st.n else null;
+    }
+
+    pub fn samplePlanned(_: Model, scope: *const DraftScope) bool {
+        return scope.planned;
+    }
+
+    pub const verdictStream = dsv41_serving.verdictStream;
+
+    pub fn resetRequest(m: Model, req: Request) void {
+        if (req.state != null) {
+            const lent = dsv41_model.lend(m, req);
             defer lent.end();
             dsv41_model.resetState(m);
         }
-        ctx.cache.step = 0;
     }
-}
 
-/// Resets every plain (non-verifying) slot in a grouped verify batch on error, unconditionally (even when
-/// `st.n == ctx.cache.step`, because `extendRows` can mutate layer state before `advancePass` updates `st.n`).
-fn resetPlainSlotsOnError(
-    m: *dsv41_model.Model,
-    ctxs: []const *ForwardCtx,
-    segs: []const dsv41_model.Seg,
-    slot_verify_idx: []const ?usize,
-) void {
-    for (ctxs, segs, 0..) |ctx, sg, i| {
-        if (slot_verify_idx[i] != null) continue;
-        if (sg.request.state != null) {
-            const lent = dsv41_model.lend(m, sg.request);
-            defer lent.end();
-            dsv41_model.resetState(m);
-        }
-        ctx.cache.step = 0;
-    }
-}
-
-fn unwindGroupForwardOnError(
-    xfm: *Trunk,
-    m: *dsv41_model.Model,
-    ctxs: []const *ForwardCtx,
-    segs: []const dsv41_model.Seg,
-    slot_verify_idx: []const ?usize,
-    opened_ctxs: []const *ForwardCtx,
-    forwarded: bool,
-) void {
-    for (opened_ctxs) |ctx| {
-        const req = dsv41_state.requestOf(ctx);
-        const had_verify = if (req) |r| (if (r.state) |st| st.verify != null else false) else false;
+    pub fn dropGroupVerify(xfm: *Trunk, ctx: *ForwardCtx, _: bool) void {
         dsv41_serving.dsv41DropGroupVerify(xfm, ctx);
-        if (forwarded) {
-            if (req) |r| {
-                if (r.state) |st| {
-                    // If `finishVerifyJoined` already committed and dropped `st.verify` before a late failure (e.g.
-                    // `narrow.finish()`), `dsv41DropGroupVerify` could not roll back: reset any unrolled/desynced slot.
-                    if (!had_verify or st.n != ctx.cache.step) {
-                        const lent = dsv41_model.lend(m, r);
-                        defer lent.end();
-                        dsv41_model.resetState(m);
-                        ctx.cache.step = 0;
-                    }
-                } else {
-                    ctx.cache.step = 0;
-                }
-            }
+    }
+
+    pub fn onPlainForwardEnter(gs: *group_policy.GroupSchedState, n: usize) void {
+        if (!gs.rows_logged) {
+            gs.rows_logged = true;
+            log.info("[dsv41-rows] joined decode tick engaged: {d} rows\n", .{n});
         }
     }
-    if (forwarded) {
-        if (opened_ctxs.len == 0) {
-            resetAllSlotsOnError(m, ctxs, segs);
-        } else {
-            resetPlainSlotsOnError(m, ctxs, segs, slot_verify_idx);
+
+    pub fn forwardPlain(
+        allocator: std.mem.Allocator,
+        xfm: *Trunk,
+        m: Model,
+        next_tokens: []const u32,
+        reqs: []const Request,
+        nax_ok: bool,
+        eval_timer: ?*@import("../io_util.zig").Stopwatch,
+        forwarded: *bool,
+    ) !group_sched.PlainForwardRaw {
+        const n = reqs.len;
+        var segs: [max_rows]dsv41_model.Seg = undefined;
+        var ids: [max_rows][1]u32 = undefined;
+        for (reqs, next_tokens, 0..) |req, t, i| {
+            ids[i] = .{t};
+            segs[i] = .{ .request = req, .ids = &ids[i] };
         }
-    }
-}
-
-/// Grouped DSpark speculative tick across `batch`: drafts all eligible slots in ONE batched stage+LM-head pass,
-/// allocates verify rows across slots by calibrated confidence marginal gain (`allocateGroupWidths`), verifies
-/// all slots (drafting + pruned/plain slots) in ONE joined trunk forward, evaluates ALL verifying verdicts in ONE GPU
-/// wait, cuts back & commits kept main rows in ONE joined `finishVerifyJoined`, and publishes each speculating slot's
-/// accepted block. Plain and pruned 1-row slots stay in `batch.*` with their `[1, 1, vocab]` logits returned for sampling.
-fn groupForward(
-    sch: *Scheduler,
-    allocator: std.mem.Allocator,
-    xfm: *Trunk,
-    batch: *[]*Slot,
-    next_tokens: []const u32,
-    ctxs: []const *ForwardCtx,
-) ![]mlx.mlx_array {
-    const dspark = @import("dsv41_dspark.zig");
-    const sampler = @import("../sampler.zig");
-    const io_util = @import("../io_util.zig");
-    const m = xfm.arch_state.dsv41.model orelse return error.Dsv41NoModel;
-    const gs = &xfm.arch_state.dsv41.group_sched;
-    gs.ensure(cost_policy, xfm.config.expert_resident);
-    const n = ctxs.len;
-    if (n == 0 or n > max_rows) return error.Dsv41RowsWidth;
-    const cap = m.servedJoinedRows();
-    const epoch_moved = anyEpochMoved(batch.*);
-
-    // When a new set of requests enters concurrency `n`, clear any stale `.plain` cooldown inherited from an earlier
-    // low-acceptance batch while keeping the calibrated `serial_ms` baseline.
-    gs.resetGateOnBatchChange(n, batchSignature(ctxs));
-
-    var any_forced = false;
-    var wants_draft: [max_rows]bool = @splat(false);
-    var n_drafting: usize = 0;
-    for (batch.*, 0..) |slot, i| {
-        const gen = if (slot.legacy_gen) |*g| g else continue;
-        if (!slotWantsGroupDraft(gen)) continue;
-        const diag = gen.drafter_diag;
-        const forced = gen.drafter_policy.range.min_rows > 1 or diag == .rows or diag == .sweep;
-        wants_draft[i] = true;
-        n_drafting += 1;
-        if (forced) any_forced = true;
-    }
-    if (n_drafting == 0 or n >= cap) {
-        return plainBatchedForward(sch, allocator, xfm, batch.*, next_tokens, ctxs, false, epoch_moved, if (n_drafting > 0) .cap else .ineligible);
-    }
-    if (!@import("builtin").is_test and !any_forced and gs.gates[n].next() == .plain) {
-        return plainBatchedForward(sch, allocator, xfm, batch.*, next_tokens, ctxs, true, epoch_moved, .gate);
-    }
-
-    var draft_slot_idx: [max_rows]usize = undefined;
-    var draft_reqs: [max_rows]*dsv41_model.Request = undefined;
-    var draft_t1s: [max_rows]u32 = undefined;
-    var draft_widths: [max_rows]u32 = undefined;
-    var slot_min_d: [max_rows]usize = undefined;
-    var slot_max_d: [max_rows]usize = undefined;
-    var slot_priors: [max_rows]f32 = undefined;
-    var draft_blocks: [max_rows]dsv41_model.Draft = undefined;
-    var drafted_made: usize = 0;
-    defer for (draft_blocks[0..drafted_made]) |*b| b.deinit();
-
-    var di: usize = 0;
-    for (batch.*, ctxs, 0..) |slot, ctx, i| {
-        if (!wants_draft[i]) continue;
-        const gen = &slot.legacy_gen.?;
-        const req = dsv41_state.requestOf(ctx) orelse return error.Dsv41NoRequest;
-        const rem = gen.max_tokens -| gen.completion_tokens;
-        var max_d = @min(m.cfg.dspark.block, @min(cap - n, rem -| 1));
-        var min_d: usize = 1;
-        switch (gen.drafter_diag) {
-            .rows => |r| {
-                max_d = @min(max_d, r -| 1);
-                min_d = @min(max_d, @max(@as(usize, 1), r -| 1));
-            },
-            .off, .log => {
-                max_d = @min(max_d, gen.drafter_policy.range.max_rows -| 1);
-                if (gen.drafter_policy.draftLimit()) |lim| max_d = @min(max_d, lim);
-                min_d = @min(max_d, @max(@as(usize, 1), gen.drafter_policy.range.min_rows -| 1));
-            },
-            .sweep => {},
-        }
-        if (max_d == 0) {
-            wants_draft[i] = false;
-            continue;
-        }
-        draft_slot_idx[di] = i;
-        draft_reqs[di] = req;
-        draft_t1s[di] = gen.next_token_id;
-        slot_min_d[di] = min_d;
-        slot_max_d[di] = max_d;
-        slot_priors[di] = gen.drafter_policy.group_accept_prior;
-        di += 1;
-    }
-    n_drafting = di;
-    if (n_drafting == 0) return plainBatchedForward(sch, allocator, xfm, batch.*, next_tokens, ctxs, false, epoch_moved, .ineligible);
-    allocateDraftWidths(
-        n_drafting,
-        cap,
-        slot_min_d[0..n_drafting],
-        slot_max_d[0..n_drafting],
-        slot_priors[0..n_drafting],
-        gs.draft_rr,
-        draft_widths[0..n_drafting],
-    );
-    gs.draft_rr +%= 1;
-
-    // A load whose plans hold the tick runs its draft, its verify rows, each verdict and its finish as narrow
-    // executions on the arena. Any other planned load takes the wide region for the tick, entered only once grouped
-    // DSpark runs: `PoolGate.refuse` stays in force over `plainBatchedForward`.
-    const planned = dsv41_plan.groupPlanned(m);
-    const wide_opt: ?@import("../tensor/core.zig").Wide = if (m.plans != null and !planned) @import("../tensor/core.zig").widePhase() else null;
-    defer if (wide_opt) |w| w.end();
-    if (m.plans) |p| if (!planned) {
-        if (@import("builtin").is_test) dsv41_plan.group_wide_ticks_for_test += 1;
-        try p.releaseAliasLease();
-    };
-
-    var draft_timer = io_util.Stopwatch.init(sch.io);
-    try dsv41_serving.dsv41DraftBatch(xfm, draft_reqs[0..n_drafting], draft_t1s[0..n_drafting], draft_widths[0..n_drafting], draft_blocks[0..n_drafting], planned);
-    drafted_made = n_drafting;
-    const draft_ns = draft_timer.read();
-    const draft_ms: f64 = @as(f64, @floatFromInt(draft_ns)) / 1e6;
-
-    // Allocate verify rows across all slots by calibrated confidence marginal gain (exact greedy knapsack).
-    var slot_draft_idx: [max_rows]?usize = @splat(null);
-    for (0..n_drafting) |d| slot_draft_idx[draft_slot_idx[d]] = d;
-    var min_rows_slot: [max_rows]usize = @splat(1);
-    var max_rows_slot: [max_rows]usize = @splat(1);
-    var prob_buf: [max_rows][16]f32 = undefined;
-    var prob_slices: [max_rows][]const f32 = @splat(&.{});
-    var chosen_rows: [max_rows]usize = @splat(1);
-    const fair_budget = groupBudget(m.cfg.dspark.block, cap, n, n_drafting);
-    for (batch.*, 0..) |slot, i| {
-        const d = slot_draft_idx[i] orelse continue;
-        const gen = &slot.legacy_gen.?;
-        const full_len = 1 + draft_widths[d];
-        const cut = dspark.roundRows(gen, draft_blocks[d].ids[0..full_len], full_len);
-        max_rows_slot[i] = cut;
-        min_rows_slot[i] = switch (gen.drafter_diag) {
-            .rows => |r| @min(cut, @max(@as(usize, 1), @min(r, fair_budget))),
-            .sweep => @min(cut, fair_budget),
-            .off, .log => @min(cut, @max(@as(usize, 1), @min(gen.drafter_policy.range.min_rows, fair_budget))),
-        };
-        const n_conf = @min(cut -| 1, draft_blocks[d].conf.len);
-        for (0..n_conf) |j| {
-            prob_buf[i][j] = gen.drafter_policy.calib.probability(group_policy.unitProbF32(group_policy.sigmoidF32(draft_blocks[d].conf[j])));
-        }
-        prob_slices[i] = prob_buf[i][0..n_conf];
-    }
-    // Price marginal verify rows against true plain tick latency (`plainAt(n)`, excluding sunk `draft_ms`) so we only
-    // spend extra verify rows whose marginal tokens/ms beat plain joined decode.
-    var alloc_census: group_policy.AllocCensus = .{};
-    group_policy.allocateGroupWidthsWithCensus(
-        n,
-        cap,
-        gs.cost.plainAt(n),
-        gs.cost.row_ms,
-        min_rows_slot[0..n],
-        max_rows_slot[0..n],
-        prob_slices[0..n],
-        chosen_rows[0..n],
-        &alloc_census,
-    );
-
-    var segs: [max_rows]dsv41_model.Seg = undefined;
-    var plain_ids: [max_rows][1]u32 = undefined;
-    var verify_slot_idx: [max_rows]usize = undefined;
-    var verify_draft_idx: [max_rows]usize = undefined;
-    var verify_reqs: [max_rows]*dsv41_model.Request = undefined;
-    var slot_verify_idx: [max_rows]?usize = @splat(null);
-    var n_verifying: usize = 0;
-    var total_verify_rows: usize = 0;
-
-    var opened_ctxs: [max_rows]*ForwardCtx = undefined;
-    var opened: usize = 0;
-    var forwarded = false;
-    errdefer unwindGroupForwardOnError(xfm, m, ctxs, segs[0..n], slot_verify_idx[0..n], opened_ctxs[0..opened], forwarded);
-    for (ctxs, 0..) |ctx, i| {
-        const req = dsv41_state.requestOf(ctx) orelse return error.Dsv41NoRequest;
-        if (slot_draft_idx[i]) |d| if (chosen_rows[i] >= 2) {
-            const cut = chosen_rows[i];
-            try dsv41_serving.dsv41BeginGroupVerify(xfm, ctx, cut);
-            opened_ctxs[opened] = ctx;
-            opened += 1;
-            segs[i] = .{ .request = req, .ids = draft_blocks[d].ids[0..cut] };
-            slot_verify_idx[i] = n_verifying;
-            verify_slot_idx[n_verifying] = i;
-            verify_draft_idx[n_verifying] = d;
-            verify_reqs[n_verifying] = req;
-            n_verifying += 1;
-            total_verify_rows += cut;
-            continue;
-        };
-        plain_ids[i] = .{next_tokens[i]};
-        segs[i] = .{ .request = req, .ids = &plain_ids[i] };
-        total_verify_rows += 1;
-    }
-
-    if (!gs.group_logged and n_verifying > 0) {
-        gs.group_logged = true;
-        log.info("[dsv41-dspark] grouped DSpark engaged: {d} slots ({d} verifying, {d} total rows)\n", .{ n, n_verifying, total_verify_rows });
-    }
-
-    var verify_timer = io_util.Stopwatch.init(sch.io);
-    var views: [max_rows]mlx.mlx_array = @splat(mlx.mlx_array_new());
-    defer for (views[0..n]) |v| if (v.ctx != null) {
-        _ = mlx.mlx_array_free(v);
-    };
-    // On the plans each request's rows land in its own logits block (`[1, rows, vocab]`); in the wide region they
-    // are views of the one joined array.
-    if (planned and m.logits_fixed[0] != null) for (segs[0..n]) |sg| try m.makeRequestLogits(sg.request);
-    forwarded = true;
-    const joined = blk: {
-        const push_nax = if (batchAllowsLmHeadNax(m, batch.*, total_verify_rows)) m.pushRowsLmHeadNax(true) else null;
-        defer if (push_nax) |p| p.end();
-        if (planned) {
-            try dsv41_serving.forwardRowsViews(xfm, segs[0..n], true, views[0..n]);
-            break :blk mlx.mlx_array_new();
-        }
-        break :blk try dsv41_serving.forwardRowsDeferred(xfm, segs[0..n]);
-    };
-    defer _ = mlx.mlx_array_free(joined);
-
-    const vs = dsv41_serving.verdictStream(xfm, xfm.s);
-    const vocab: c_int = if (planned) 0 else mlx.getShape(joined)[1];
-    var row_off: usize = 0;
-    if (!planned) for (segs[0..n], 0..) |sg, i| {
-        const rows_i = sg.ids.len;
-        const start = [2]c_int{ @intCast(row_off), 0 };
-        const stop = [2]c_int{ @intCast(row_off + rows_i), vocab };
-        const step = [2]c_int{ 1, 1 };
-        var slice2 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(slice2);
-        try mlx.check(mlx.mlx_slice(&slice2, joined, &start, 2, &stop, 2, &step, 2, vs));
-        const shape3 = [3]c_int{ 1, @intCast(rows_i), vocab };
-        try mlx.check(mlx.mlx_reshape(&views[i], slice2, &shape3, 3, vs));
-        row_off += rows_i;
-    };
-
-    // If confidence pruning kept every slot at 1 row, evaluate once (for gate accounting) and return plain views.
-    if (n_verifying == 0) {
-        try mlx.check(mlx.mlx_array_eval(if (planned) views[0] else joined));
-        const verify_ns = verify_timer.read();
-        if (comptime !@import("builtin").is_test) {
-            const verify_ms: f64 = @as(f64, @floatFromInt(verify_ns)) / 1e6;
-            gs.observePlain(n, verify_ms, if (!any_forced) draft_ms else null, epoch_moved or anyEpochMoved(batch.*));
-        }
-        const out = try allocator.alloc(mlx.mlx_array, n);
-        for (batch.*, ctxs, segs[0..n], 0..) |slot, ctx, sg, i| {
-            ctx.cache.step = sg.request.state.?.n;
-            out[i] = views[i];
-            views[i] = mlx.mlx_array_new();
-            if (slot.legacy_gen) |*gen| if (gen.drafter_on) {
-                if (slot_draft_idx[i] != null and prob_slices[i].len > 0) {
-                    gen.drafter_policy.observeGroupPrior(prob_slices[i][0], 1.0);
-                }
-                gen.drafter_stats.group_refused_drafts += alloc_census.refused_drafts[i];
-                gen.drafter_stats.group_refused_exp_tok += alloc_census.refused_exp_tok[i];
-                recordGroupPlainSlot(gen, draft_ns + verify_ns, group_policy.classifyGroupPlain(slot_draft_idx[i], max_rows_slot[i], alloc_census.cap_blocked_first_draft[i]));
+        if (m.plans != null) {
+            if (m.logits_fixed[0] != null) for (segs[0..n]) |sg| try m.makeRequestLogits(sg.request);
+            var raw_views: [max_rows]mlx.mlx_array = @splat(mlx.mlx_array_new());
+            errdefer for (raw_views[0..n]) |v| if (v.ctx != null) {
+                _ = mlx.mlx_array_free(v);
             };
+            forwarded.* = true;
+            {
+                const push_nax = if (nax_ok) m.pushRowsLmHeadNax(true) else null;
+                defer if (push_nax) |p| p.end();
+                try dsv41_serving.forwardRowsViews(xfm, segs[0..n], true, raw_views[0..n]);
+            }
+            var eval_ns: u64 = 0;
+            if (eval_timer) |t| {
+                try mlx.check(mlx.mlx_array_eval(raw_views[0]));
+                eval_ns = t.read();
+            }
+            const out = try allocator.alloc(mlx.mlx_array, n);
+            for (raw_views[0..n], 0..) |v, i| {
+                out[i] = v;
+                raw_views[i] = mlx.mlx_array_new();
+            }
+            return .{ .out = out, .eval_ns = eval_ns };
         }
-        return out;
-    }
-
-    var verdicts: [max_rows]dspark.Verdict = undefined;
-    var accepteds: [max_rows]usize = undefined;
-    try evalGroupVerdicts(
-        xfm,
-        batch.*,
-        views[0..n],
-        segs[0..n],
-        verify_slot_idx[0..n_verifying],
-        planned,
-        verdicts[0..n_verifying],
-        accepteds[0..n_verifying],
-    );
-    const verify_eval_ns = verify_timer.read();
-
-    // Allocate the exact output slice before committing verify state so OOM rolls back cleanly while snapshots are open.
-    const plain_n = n - n_verifying;
-    const out = try allocator.alloc(mlx.mlx_array, plain_n);
-    errdefer allocator.free(out);
-
-    // Cut back all verifying requests and commit kept main rows in ONE joined `ds.main_proj` pass.
-    try dsv41_serving.dsv41FinishGroupVerify(xfm, verify_reqs[0..n_verifying], accepteds[0..n_verifying], planned);
-    if (@import("builtin").is_test and planned) dsv41_plan.group_plan_ticks_for_test += 1;
-    opened = 0;
-    const finish_total_ns = verify_timer.read();
-    if (comptime !@import("builtin").is_test) {
-        const verify_only_ms: f64 = @as(f64, @floatFromInt(verify_eval_ns)) / 1e6;
-        const finish_overhead_ms: f64 = @max(0.0, @as(f64, @floatFromInt(finish_total_ns -| verify_eval_ns)) / 1e6);
-        var total_tokens: u32 = @intCast(plain_n);
-        for (accepteds[0..n_verifying]) |acc| total_tokens += @intCast(1 + acc);
-        gs.observeVerify(n, total_verify_rows, draft_ms, verify_only_ms, finish_overhead_ms, total_tokens, any_forced, epoch_moved or anyEpochMoved(batch.*));
-    }
-
-    // Complete all fallible verdict commits before any irreversible publish or `batch.*` compaction.
-    var results: [max_rows]Generator.DrafterStepResult = undefined;
-    var committed: usize = 0;
-    errdefer for (results[0..committed]) |r| allocator.free(r.tokens);
-    for (0..n_verifying) |vi| {
-        const si = verify_slot_idx[vi];
-        const slot = batch.*[si];
-        const gen = &slot.legacy_gen.?;
-        const d = verify_draft_idx[vi];
-        const cut = segs[si].ids.len;
-        const conf_slice = draft_blocks[d].conf[0..@min(cut -| 1, draft_blocks[d].conf.len)];
-        results[vi] = try dspark.commitVerdict(gen, allocator, segs[si].ids, conf_slice, verdicts[vi], draft_ns, finish_total_ns);
-        committed = vi + 1;
-    }
-
-    var kept: usize = 0;
-    for (batch.*, ctxs, 0..) |slot, ctx, i| {
-        const req = segs[i].request;
-        ctx.cache.step = req.state.?.n;
-        if (slot.legacy_gen) |*gen| if (gen.drafter_on) {
-            gen.drafter_stats.group_refused_drafts += alloc_census.refused_drafts[i];
-            gen.drafter_stats.group_refused_exp_tok += alloc_census.refused_exp_tok[i];
+        forwarded.* = true;
+        const joined = blk: {
+            const push_nax = if (nax_ok) m.pushRowsLmHeadNax(true) else null;
+            defer if (push_nax) |p| p.end();
+            break :blk try dsv41_serving.forwardRowsDeferred(xfm, segs[0..n]);
         };
-        if (slot_verify_idx[i]) |vi| {
+        defer _ = mlx.mlx_array_free(joined);
+        var eval_ns: u64 = 0;
+        if (eval_timer) |t| {
+            try mlx.check(mlx.mlx_array_eval(joined));
+            eval_ns = t.read();
+        }
+        const out = try group_sched.rowsOf(allocator, joined, n, dsv41_serving.verdictStream(xfm, xfm.s));
+        return .{ .out = out, .eval_ns = eval_ns };
+    }
+
+    pub fn draftGroup(
+        sch: *Scheduler,
+        xfm: *Trunk,
+        m: Model,
+        gs: *group_policy.GroupSchedState,
+        batch: []const *Slot,
+        _: []const *ForwardCtx,
+        reqs: []const Request,
+        wants_draft: []const bool,
+        cap: usize,
+        scope: *DraftScope,
+    ) !?group_policy.PlainReason {
+        const io_util = @import("../io_util.zig");
+        const n = batch.len;
+        var draft_slot_idx: [max_rows]usize = undefined;
+        var draft_reqs: [max_rows]Request = undefined;
+        var draft_t1s: [max_rows]u32 = undefined;
+        var slot_min_d: [max_rows]usize = undefined;
+        var slot_max_d: [max_rows]usize = undefined;
+        var slot_priors: [max_rows]f32 = undefined;
+        var di: usize = 0;
+        for (batch, reqs, 0..) |slot, req, i| {
+            if (!wants_draft[i]) continue;
             const gen = &slot.legacy_gen.?;
-            if (!sampler.isGreedyTemperature(gen.sampling.temperature)) gen.sampling.draw +%= verdicts[vi].accepted + 1;
-            slot.moe_seq_offset = req.state.?.n;
-            defer allocator.free(results[vi].tokens);
-            @import("../scheduler.zig").publishSpeculativeBlock(sch, slot, gen, results[vi].tokens);
-            afterSpecBlock(slot, gen, results[vi].tokens);
-            const verified_drafts = segs[i].ids.len -| 1;
-            if (verified_drafts > 0) {
-                const trials = @min(verdicts[vi].accepted + 1, verified_drafts);
-                gen.drafter_policy.observeGroupPrior(@floatFromInt(verdicts[vi].accepted), @floatFromInt(trials));
+            const rem = gen.max_tokens -| gen.completion_tokens;
+            var max_d = @min(m.cfg.dspark.block, @min(cap - n, rem -| 1));
+            var min_d: usize = 1;
+            switch (gen.drafter_diag) {
+                .rows => |r| {
+                    max_d = @min(max_d, r -| 1);
+                    min_d = @min(max_d, @max(@as(usize, 1), r -| 1));
+                },
+                .off, .log => {
+                    max_d = @min(max_d, gen.drafter_policy.range.max_rows -| 1);
+                    if (gen.drafter_policy.draftLimit()) |lim| max_d = @min(max_d, lim);
+                    min_d = @min(max_d, @max(@as(usize, 1), gen.drafter_policy.range.min_rows -| 1));
+                },
+                .sweep => {},
             }
-        } else {
-            if (slot.legacy_gen) |*gen| if (gen.drafter_on) {
-                if (slot_draft_idx[i] != null and prob_slices[i].len > 0) {
-                    gen.drafter_policy.observeGroupPrior(prob_slices[i][0], 1.0);
-                }
-                recordGroupPlainSlot(gen, draft_ns + finish_total_ns, group_policy.classifyGroupPlain(slot_draft_idx[i], max_rows_slot[i], alloc_census.cap_blocked_first_draft[i]));
-            };
-            out[kept] = views[i];
-            views[i] = mlx.mlx_array_new();
-            batch.*[kept] = slot;
-            kept += 1;
+            if (max_d == 0) continue;
+            draft_slot_idx[di] = i;
+            draft_reqs[di] = req;
+            draft_t1s[di] = gen.next_token_id;
+            slot_min_d[di] = min_d;
+            slot_max_d[di] = max_d;
+            slot_priors[di] = gen.drafter_policy.group_accept_prior;
+            di += 1;
+        }
+        if (di == 0) return .ineligible;
+
+        allocateDraftWidths(
+            di,
+            cap,
+            slot_min_d[0..di],
+            slot_max_d[0..di],
+            slot_priors[0..di],
+            gs.draft_rr,
+            scope.widths[0..di],
+        );
+        gs.draft_rr +%= 1;
+
+        // A load whose plans hold the tick runs its draft, verify rows, verdicts, and finish as narrow
+        // executions on the arena. Any other planned load takes the wide region only once grouped DSpark runs.
+        const planned = dsv41_plan.groupPlanned(m);
+        scope.planned = planned;
+        if (m.plans) |p| if (!planned) {
+            scope.wide = @import("../tensor/core.zig").widePhase();
+            if (@import("builtin").is_test) dsv41_plan.group_wide_ticks_for_test += 1;
+            try p.releaseAliasLease();
+        };
+
+        var draft_timer = io_util.Stopwatch.init(sch.io);
+        try dsv41_serving.dsv41DraftBatch(xfm, draft_reqs[0..di], draft_t1s[0..di], scope.widths[0..di], scope.blocks[0..di], planned);
+        scope.n_drafting = di;
+        scope.draft_ns = draft_timer.read();
+        for (0..di) |d| scope.slot_draft_idx[draft_slot_idx[d]] = d;
+        return null;
+    }
+
+    pub fn fillSlotBounds(
+        m: Model,
+        _: *const group_policy.GroupSchedState,
+        batch: []const *Slot,
+        scope: *const DraftScope,
+        cap: usize,
+        n: usize,
+        min_rows_slot: []usize,
+        max_rows_slot: []usize,
+        prob_buf: *[max_rows][max_rows]f32,
+        prob_slices: [][]const f32,
+        _: []usize,
+    ) void {
+        const fair_budget = groupBudget(m.cfg.dspark.block, cap, n, scope.n_drafting);
+        for (batch, 0..) |slot, i| {
+            const d = scope.slot_draft_idx[i] orelse continue;
+            const gen = &slot.legacy_gen.?;
+            const ids = scope.idsFor(d);
+            const cut = Rounds.roundRows(gen, ids, ids.len);
+            max_rows_slot[i] = cut;
+            min_rows_slot[i] = group_sched.minRowsForDiag(gen, cut, fair_budget);
+            const conf = scope.confFor(d);
+            const n_conf = @min(cut -| 1, conf.len);
+            for (0..n_conf) |j| {
+                prob_buf[i][j] = gen.drafter_policy.calib.probability(group_policy.unitProbF32(group_policy.sigmoidF32(conf[j])));
+            }
+            prob_slices[i] = prob_buf[i][0..n_conf];
         }
     }
-    batch.* = batch.*[0..kept];
-    return out;
-}
 
-fn allSlotsUnseededNonGreedy(batch: []const *Slot) bool {
-    const sampler = @import("../sampler.zig");
-    if (batch.len == 0) return false;
-    for (batch) |slot| {
-        const sp = if (slot.legacy_gen) |*gen| gen.sampling else slot.sampling;
-        if (sampler.isGreedyTemperature(sp.temperature) or sp.seed != null) return false;
-        if (sp.top_k == 1 or sp.top_p <= 0.0 or sp.min_p >= 1.0) return false;
+    pub fn beginGroupVerify(xfm: *Trunk, ctx: *ForwardCtx, ids: []const u32) !void {
+        return dsv41_serving.dsv41BeginGroupVerify(xfm, ctx, ids.len);
     }
-    return true;
-}
 
-fn batchAllowsLmHeadNax(m: *const dsv41_model.Model, batch: []const *Slot, total_rows: usize) bool {
-    const exl3 = @import("sushi_exl3");
-    if (!m.dspark_exact or !exl3.kernels.gemmNaxOn()) return false;
-    if (total_rows <= @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX))) return false;
-    return allSlotsUnseededNonGreedy(batch);
-}
+    pub fn onVerifyForwardEnter(
+        gs: *group_policy.GroupSchedState,
+        n: usize,
+        n_verifying: usize,
+        total_rows: usize,
+        _: []const usize,
+        _: []const usize,
+    ) void {
+        if (!gs.group_logged and n_verifying > 0) {
+            gs.group_logged = true;
+            log.info("[dsv41-dspark] grouped DSpark engaged: {d} slots ({d} verifying, {d} total rows)\n", .{ n, n_verifying, total_rows });
+        }
+    }
+
+    pub fn forwardVerify(
+        xfm: *Trunk,
+        m: Model,
+        reqs: []const Request,
+        _: []const usize,
+        seg_ids: []const []const u32,
+        _: usize,
+        nax_ok: bool,
+        scope: *const DraftScope,
+        rollback_reset: *bool,
+        views_out: []mlx.mlx_array,
+    ) !mlx.mlx_array {
+        const n = reqs.len;
+        var segs: [max_rows]dsv41_model.Seg = undefined;
+        for (0..n) |i| segs[i] = .{ .request = reqs[i], .ids = seg_ids[i] };
+        // On the plans each request's rows land in its own logits block (`[1, rows, vocab]`); in the wide region they
+        // are views of the one joined array.
+        if (scope.planned and m.logits_fixed[0] != null) for (segs[0..n]) |sg| try m.makeRequestLogits(sg.request);
+        rollback_reset.* = true;
+        const joined = blk: {
+            const push_nax = if (nax_ok) m.pushRowsLmHeadNax(true) else null;
+            defer if (push_nax) |p| p.end();
+            if (scope.planned) {
+                try dsv41_serving.forwardRowsViews(xfm, segs[0..n], true, views_out[0..n]);
+                break :blk mlx.mlx_array_new();
+            }
+            break :blk try dsv41_serving.forwardRowsDeferred(xfm, segs[0..n]);
+        };
+        errdefer _ = mlx.mlx_array_free(joined);
+        if (!scope.planned) {
+            const vs = dsv41_serving.verdictStream(xfm, xfm.s);
+            const vocab: c_int = mlx.getShape(joined)[1];
+            var row_off: usize = 0;
+            for (segs[0..n], 0..) |sg, i| {
+                const rows_i = sg.ids.len;
+                const start = [2]c_int{ @intCast(row_off), 0 };
+                const stop = [2]c_int{ @intCast(row_off + rows_i), vocab };
+                const step = [2]c_int{ 1, 1 };
+                var slice2 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(slice2);
+                try mlx.check(mlx.mlx_slice(&slice2, joined, &start, 2, &stop, 2, &step, 2, vs));
+                const shape3 = [3]c_int{ 1, @intCast(rows_i), vocab };
+                try mlx.check(mlx.mlx_reshape(&views_out[i], slice2, &shape3, 3, vs));
+                row_off += rows_i;
+            }
+        }
+        return joined;
+    }
+
+    pub fn finishGroupVerify(
+        xfm: *Trunk,
+        _: []const *ForwardCtx,
+        verify_reqs: []const Request,
+        _: []const usize,
+        accepteds: []const usize,
+        scope: *const DraftScope,
+        opened_ctxs: []?*ForwardCtx,
+    ) !void {
+        // Cut back all verifying requests and commit kept main rows in ONE joined `ds.main_proj` pass.
+        try dsv41_serving.dsv41FinishGroupVerify(xfm, verify_reqs, accepteds, scope.planned);
+        if (@import("builtin").is_test and scope.planned) dsv41_plan.group_plan_ticks_for_test += 1;
+        @memset(opened_ctxs, null);
+    }
+
+    pub fn onPlainSlotAfterDraft(gen: *Generator, draft_idx: ?usize, probs: []const f32) void {
+        if (draft_idx != null and probs.len > 0) {
+            gen.drafter_policy.observeGroupPrior(probs[0], 1.0);
+        }
+    }
+
+    pub fn beforePublishVerifySlot(slot: *Slot, req: Request) void {
+        slot.moe_seq_offset = req.state.?.n;
+    }
+
+    pub fn afterPublishVerifySlot(
+        _: *group_policy.GroupSchedState,
+        slot: *Slot,
+        gen: *Generator,
+        tokens: []const u32,
+        _: []const f32,
+        ids: []const u32,
+        verdict: Rounds.Verdict,
+    ) void {
+        afterSpecBlock(slot, gen, tokens);
+        const verified_drafts = ids.len -| 1;
+        if (verified_drafts > 0) {
+            const trials = @min(verdict.accepted + 1, verified_drafts);
+            gen.drafter_policy.observeGroupPrior(@floatFromInt(verdict.accepted), @floatFromInt(trials));
+        }
+    }
+};
+
+const dsv41_cost_policy = cost_policy;
+const group_rt = group_sched.Runtime(GroupTraits);
 
 /// Encodes all verifying slots' verdicts lazily inside at most ONE `cooler.beginSample` scope, waits ONCE via
 /// `mlx_eval`, reads all verdicts, frees every `LazyVerdict` (releasing narrow-arena allocations) before `run.end()`,
@@ -667,189 +617,20 @@ pub fn evalGroupVerdicts(
     verdicts_out: []@import("dsv41_dspark.zig").Verdict,
     accepteds_out: []usize,
 ) !void {
-    const dspark = @import("dsv41_dspark.zig");
-    const sampler = @import("../sampler.zig");
-    const cooler = @import("../arch/cooler.zig");
     const n_verifying = verify_slot_idx.len;
     if (n_verifying == 0) return;
-    if (n_verifying > max_rows or verdicts_out.len < n_verifying or accepteds_out.len < n_verifying) return error.Dsv41RowsWidth;
-
-    const run: cooler.Sample = if (planned) blk: {
-        var verifying_rows: usize = 0;
-        var any_sampled = false;
-        var any_suppress = false;
-        for (verify_slot_idx) |si| {
-            const gen = &batch[si].legacy_gen.?;
-            verifying_rows += segs[si].ids.len;
-            if (!sampler.isGreedyTemperature(gen.sampling.temperature)) any_sampled = true;
-            if (gen.sampling.suppress_mask != null) any_suppress = true;
-        }
-        break :blk try cooler.beginSample(xfm, .{
-            .entry = .verdict,
-            .rows = @intCast(verifying_rows),
-            .suppress = any_suppress,
-            .greedy = !any_sampled,
-        });
-    } else .{ .xfm = xfm, .on = false };
-    var run_done = !run.on;
-    errdefer if (!run_done) run.fail();
-    {
-        var lvs: [max_rows]dspark.LazyVerdict = @splat(.{});
-        var lv_made: usize = 0;
-        defer for (lvs[0..lv_made]) |*lv| lv.deinit();
-        var lazy_arrs: [max_rows]mlx.mlx_array = undefined;
-        for (verify_slot_idx, 0..) |si, vi| {
-            const gen = &batch[si].legacy_gen.?;
-            lvs[vi] = try dspark.verdictBegin(dspark.verdictInFor(gen, views[si], segs[si].ids, null));
-            lv_made = vi + 1;
-            lazy_arrs[vi] = lvs[vi].lazy();
-        }
-        const eval_vec = mlx.mlx_vector_array_new_data(&lazy_arrs, n_verifying);
-        defer _ = mlx.mlx_vector_array_free(eval_vec);
-        try mlx.check(mlx.mlx_eval(eval_vec));
-        for (verify_slot_idx, 0..) |si, vi| {
-            verdicts_out[vi] = try lvs[vi].read(segs[si].ids[1..]);
-            accepteds_out[vi] = verdicts_out[vi].accepted;
-        }
+    if (n_verifying > max_rows) return error.Dsv41RowsWidth;
+    var verify_logits: [max_rows]mlx.mlx_array = undefined;
+    var verify_ids: [max_rows][]const u32 = undefined;
+    for (verify_slot_idx, 0..) |si, vi| {
+        verify_logits[vi] = views[si];
+        verify_ids[vi] = segs[si].ids;
     }
-    if (!run_done) {
-        run_done = true;
-        try run.end();
-    }
+    return group_rt.evalGroupVerdicts(xfm, batch, verify_slot_idx, verify_logits[0..n_verifying], verify_ids[0..n_verifying], planned, verdicts_out, accepteds_out);
 }
 
-fn slotWantsGroupDraft(gen: *const Generator) bool {
-    return group_policy.slotWantsGroupDraft(.{
-        .eligible = @import("dsv41_dspark.zig").groupEligible(gen),
-        .rem_tokens = gen.max_tokens -| gen.completion_tokens,
-        .diag_rows = switch (gen.drafter_diag) {
-            .rows => |r| r,
-            else => null,
-        },
-        .diag_sweep = gen.drafter_diag == .sweep,
-        .policy_max_rows = gen.drafter_policy.range.max_rows,
-        .policy_draft_limit = gen.drafter_policy.draftLimit(),
-    });
-}
-
-fn recordGroupPlainSlot(gen: *Generator, plain_ns: u64, reason: group_policy.PlainReason) void {
-    const st = &gen.drafter_stats;
-    st.group_plain += 1;
-    st.group_plain_ns += plain_ns;
-    switch (reason) {
-        .cap => st.group_plain_cap += 1,
-        .gate => st.group_plain_gate += 1,
-        .gain => st.group_plain_gain += 1,
-        .ineligible => st.group_plain_inelig += 1,
-        .none => {},
-    }
-}
-
-fn recordGroupPlainBatch(batch: []const *Slot, plain_ns: u64, reason: group_policy.PlainReason) void {
-    for (batch) |slot| {
-        const gen = if (slot.legacy_gen) |*g| g else continue;
-        if (!gen.drafter_on) continue;
-        const slot_reason: group_policy.PlainReason = if (!slotWantsGroupDraft(gen)) .ineligible else reason;
-        recordGroupPlainSlot(gen, plain_ns, slot_reason);
-    }
-}
-
-fn plainBatchedForward(
-    sch: *Scheduler,
-    allocator: std.mem.Allocator,
-    xfm: *Trunk,
-    batch: []const *Slot,
-    next_tokens: []const u32,
-    ctxs: []const *ForwardCtx,
-    observe_gate: bool,
-    epoch_moved: bool,
-    reason: group_policy.PlainReason,
-) ![]mlx.mlx_array {
-    const io_util = @import("../io_util.zig");
-    var segs: [max_rows]dsv41_model.Seg = undefined;
-    var ids: [max_rows][1]u32 = undefined;
-    if (ctxs.len == 0 or ctxs.len > max_rows) return error.Dsv41RowsWidth;
-    for (ctxs, next_tokens, 0..) |ctx, t, i| {
-        ids[i] = .{t};
-        segs[i] = .{ .request = dsv41_state.requestOf(ctx) orelse return error.Dsv41NoRequest, .ids = &ids[i] };
-    }
-    const gs = &xfm.arch_state.dsv41.group_sched;
-    gs.ensure(cost_policy, xfm.config.expert_resident);
-    if (!gs.rows_logged) {
-        gs.rows_logged = true;
-        log.info("[dsv41-rows] joined decode tick engaged: {d} rows\n", .{ctxs.len});
-    }
-    const observe = observe_gate and !epoch_moved;
-    var timer = if (observe) io_util.Stopwatch.init(sch.io) else undefined;
-    const m = xfm.arch_state.dsv41.model orelse return error.Dsv41NoModel;
-    if (m.plans != null) {
-        if (m.logits_fixed[0] != null) for (segs[0..ctxs.len]) |sg| try m.makeRequestLogits(sg.request);
-        var forwarded = false;
-        errdefer if (forwarded) resetAllSlotsOnError(m, ctxs, segs[0..ctxs.len]);
-        var raw_views: [max_rows]mlx.mlx_array = @splat(.{ .ctx = null });
-        var views_made: usize = 0;
-        errdefer for (raw_views[0..ctxs.len]) |v| if (v.ctx != null) {
-            _ = mlx.mlx_array_free(v);
-        };
-        forwarded = true;
-        {
-            const push_nax = if (batchAllowsLmHeadNax(m, batch, ctxs.len)) m.pushRowsLmHeadNax(true) else null;
-            defer if (push_nax) |p| p.end();
-            try dsv41_serving.forwardRowsViews(xfm, segs[0..ctxs.len], true, raw_views[0..ctxs.len]);
-        }
-        var plain_ns: u64 = 0;
-        if (observe) {
-            try mlx.check(mlx.mlx_array_eval(raw_views[0]));
-            plain_ns = timer.read();
-            if (comptime !@import("builtin").is_test) {
-                const ms: f64 = @as(f64, @floatFromInt(plain_ns)) / 1e6;
-                gs.observePlain(ctxs.len, ms, null, epoch_moved or anyEpochMoved(batch));
-            }
-        } else {
-            plain_ns = gs.estimatedPlainNs(ctxs.len);
-        }
-        const out = try allocator.alloc(mlx.mlx_array, ctxs.len);
-        errdefer {
-            for (out[0..views_made]) |o| _ = mlx.mlx_array_free(o);
-            allocator.free(out);
-        }
-        for (ctxs, segs[0..ctxs.len], raw_views[0..ctxs.len], 0..) |ctx, sg, v, i| {
-            ctx.cache.step = sg.request.state.?.n;
-            out[i] = v;
-            raw_views[i] = .{ .ctx = null };
-            views_made = i + 1;
-        }
-        if (m.dspark != null and reason != .none) recordGroupPlainBatch(batch, plain_ns, reason);
-        return out;
-    }
-    var forwarded = false;
-    errdefer if (forwarded) resetAllSlotsOnError(m, ctxs, segs[0..ctxs.len]);
-    forwarded = true;
-    const joined = blk: {
-        const push_nax = if (batchAllowsLmHeadNax(m, batch, ctxs.len)) m.pushRowsLmHeadNax(true) else null;
-        defer if (push_nax) |p| p.end();
-        break :blk try dsv41_serving.forwardRowsDeferred(xfm, segs[0..ctxs.len]);
-    };
-    defer _ = mlx.mlx_array_free(joined);
-    var plain_ns: u64 = 0;
-    if (observe) {
-        try mlx.check(mlx.mlx_array_eval(joined));
-        plain_ns = timer.read();
-        if (comptime !@import("builtin").is_test) {
-            const ms: f64 = @as(f64, @floatFromInt(plain_ns)) / 1e6;
-            gs.observePlain(ctxs.len, ms, null, epoch_moved or anyEpochMoved(batch));
-        }
-    } else {
-        plain_ns = gs.estimatedPlainNs(ctxs.len);
-    }
-    const out = try rowsOf(allocator, joined, ctxs.len, dsv41_serving.verdictStream(xfm, xfm.s));
-    for (ctxs, segs[0..ctxs.len]) |ctx, sg| ctx.cache.step = sg.request.state.?.n;
-    if (m.dspark != null and reason != .none) recordGroupPlainBatch(batch, plain_ns, reason);
-    return out;
-}
-
-/// One decode forward over the group's requests: runs grouped DSpark (`groupForward`) whenever any slot in the batch
-/// is DSpark-eligible and fits in the joined row budget, else plain joined rows (`plainBatchedForward`).
+/// One decode forward over the group's requests: runs grouped DSpark (`group_sched.Runtime.groupForward`) whenever any
+/// slot in the batch is DSpark-eligible and fits in the joined row budget, else plain joined rows.
 pub fn batchedForward(
     sch: *Scheduler,
     allocator: std.mem.Allocator,
@@ -861,56 +642,7 @@ pub fn batchedForward(
     arm: sched.BatchArm,
     hidden_rows: ?*?[]mlx.mlx_array,
 ) ![]mlx.mlx_array {
-    _ = .{ rope_offsets, arm, hidden_rows };
-    if (ctxs.len == 0 or ctxs.len > max_rows) return error.Dsv41RowsWidth;
-    const m = xfm.arch_state.dsv41.model orelse return error.Dsv41NoModel;
-    xfm.arch_state.dsv41.group_sched.ensure(cost_policy, xfm.config.expert_resident);
-    if (m.dspark != null and ctxs.len < m.servedJoinedRows()) {
-        const dspark = @import("dsv41_dspark.zig");
-        for (batch.*) |slot| {
-            if (slot.legacy_gen) |*g| if (dspark.groupEligible(g)) {
-                return groupForward(sch, allocator, xfm, batch, next_tokens, ctxs);
-            };
-        }
-    }
-    const fallback_reason: group_policy.PlainReason = if (m.dspark == null)
-        .none
-    else if (ctxs.len >= m.servedJoinedRows())
-        .cap
-    else
-        .ineligible;
-    return plainBatchedForward(sch, allocator, xfm, batch.*, next_tokens, ctxs, false, anyEpochMoved(batch.*), fallback_reason);
-}
-
-fn anyEpochMoved(batch: []const *Slot) bool {
-    for (batch) |slot| {
-        if (slot.legacy_gen) |*g| if (g.epoch_moved) return true;
-    }
-    return false;
-}
-
-/// Row `i` of `[n, vocab]` logits as the `[1, 1, vocab]` a one-row step returns, for each row.
-fn rowsOf(allocator: std.mem.Allocator, joined: mlx.mlx_array, n: usize, s: mlx.mlx_stream) ![]mlx.mlx_array {
-    const out = try allocator.alloc(mlx.mlx_array, n);
-    var made: usize = 0;
-    errdefer {
-        for (out[0..made]) |o| _ = mlx.mlx_array_free(o);
-        allocator.free(out);
-    }
-    const vocab: c_int = mlx.getShape(joined)[1];
-    for (0..n) |i| {
-        const start = [2]c_int{ @intCast(i), 0 };
-        const stop = [2]c_int{ @intCast(i + 1), vocab };
-        const step = [2]c_int{ 1, 1 };
-        var row = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(row);
-        try mlx.check(mlx.mlx_slice(&row, joined, &start, 2, &stop, 2, &step, 2, s));
-        out[i] = mlx.mlx_array_new();
-        made = i + 1;
-        const shape = [3]c_int{ 1, 1, vocab };
-        try mlx.check(mlx.mlx_reshape(&out[i], row, &shape, 3, s));
-    }
-    return out;
+    return group_rt.batchedForward(sch, allocator, xfm, batch, next_tokens, ctxs, rope_offsets, arm, hidden_rows);
 }
 
 /// A slot's request holds the decode state while it runs; the model parks it between requests.
@@ -923,17 +655,10 @@ pub fn modelStateBytes(slot: *const Slot) u64 {
     return thought_point.dsv41StateBytes(slot);
 }
 
-fn entryLedger(entry: *const model_registry.LoadedModel, xfm: *const Trunk) ?*const @import("../ledger.zig").Ledger {
-    if (entry.config) |c| if (c.static_ledger) |l| return l;
-    return xfm.config.static_ledger;
-}
-
 pub fn parkedStateBytes(entry: *model_registry.LoadedModel) u64 {
     const xfm = arch_handle.trunk(entry.handle orelse return 0);
     const m = xfm.arch_state.dsv41.model orelse return 0;
-    if (!m.serves_rows) {
-        if (entryLedger(entry, xfm)) |l| if (l.of(.state) > 0) return 0;
-    }
+    if (!m.serves_rows and group_sched.singleRowStateActive(entry, xfm)) return 0;
     return thought_point.dsv41ModelStateBytes(entry);
 }
 
@@ -945,15 +670,15 @@ pub fn releaseParked(entry: *model_registry.LoadedModel, ask: sched.ParkedAsk) v
     if (m.serves_rows) {
         const hc = if (entry.prefix_cache) |*p| p else return;
         if (dsv41_prefix.releaseSeats(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits) > 0) {
-            if (m.onEngine()) syncAndTrim();
+            if (m.onEngine()) group_sched.syncAndTrim();
         }
         return;
     }
     // Single-row load with an active request owning the sole state: never reset or release it as parked.
-    if (entryLedger(entry, xfm)) |l| if (l.of(.state) > 0) return;
+    if (group_sched.singleRowStateActive(entry, xfm)) return;
     if (entry.prefix_cache) |*hc| dsv41_prefix.releaseLive(hc, m, "admission");
     dsv41_model.resetState(m);
-    if (m.onEngine()) syncAndTrim();
+    if (m.onEngine()) group_sched.syncAndTrim();
 }
 
 /// The next exclusive request is admitted as soon as the slot leaves `decoding` and takes the record over, so a
@@ -1006,15 +731,9 @@ pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
     return .{ .rec = prefix_arch.recurrent("dsv41", dsv), .log_tag = "[dsv41-prefix]" };
 }
 
-fn slotEnd(slot: *const Slot, xfm: *const Trunk) usize {
-    const past_end = @import("../bills.zig").speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = slot.enable_mtp and slot.mtp != null });
-    return @intCast(transformer.KVCache.requestEnd(slot.full_prompt.len, slot.max_tokens, slot.full_prompt.len +| slot.max_tokens, past_end));
-}
-
 /// The state the model runs reserved to `slot`'s request (`dsv41_prefix.reserveRequest`).
 fn reserveSlot(dsv: *dsv41_model.Model, slot: *const Slot, xfm: *const Trunk) !void {
-    const past_end = @import("../bills.zig").speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = slot.enable_mtp and slot.mtp != null });
-    try dsv41_prefix.reserveRequest(dsv, slot.full_prompt.len, slot.max_tokens, past_end);
+    try dsv41_prefix.reserveRequest(dsv, slot.full_prompt.len, slot.max_tokens, group_sched.slotPastEnd(slot, xfm));
 }
 
 /// What a load that joins rows parks beside its running requests: the other conversations' seats.
@@ -1022,11 +741,6 @@ pub fn parkedBesideLive(entry: *model_registry.LoadedModel) u64 {
     const dsv = arch_handle.trunk(entry.handle orelse return 0).arch_state.dsv41.model orelse return 0;
     if (!dsv.serves_rows) return 0;
     return if (entry.prefix_cache) |*hc| dsv41_prefix.seatsBytes(hc, dsv) else 0;
-}
-
-fn syncAndTrim() void {
-    mlx.engine.sync() catch {};
-    mlx.engine.trim();
 }
 
 /// A joined request's end, before its state parks on its seat (`Request.reset`): empty, unpublished, errored, or
@@ -1041,14 +755,14 @@ pub fn parkState(slot: *Slot) void {
         const on_engine = m.onEngine();
         const had_state = r.state != null;
         r.dropState();
-        if (on_engine and (had_state or mlx.engine.poolFree() > 0)) syncAndTrim();
+        if (on_engine and (had_state or mlx.engine.poolFree() > 0)) group_sched.syncAndTrim();
         return;
     };
     const hc = if (slot.model.prefix_cache) |*p| p else {
         const on_engine = if (r.model) |m| m.onEngine() else false;
         const had_state = r.state != null;
         r.dropState();
-        if (on_engine and (had_state or mlx.engine.poolFree() > 0)) syncAndTrim();
+        if (on_engine and (had_state or mlx.engine.poolFree() > 0)) group_sched.syncAndTrim();
         return;
     };
     const live = &hc.arch.dsv41.recs[seat];
@@ -1065,7 +779,7 @@ pub fn parkState(slot: *Slot) void {
         const on_engine = if (r.model) |m| m.onEngine() else false;
         const had_state = r.state != null;
         r.dropState();
-        if (on_engine and (had_state or mlx.engine.poolFree() > 0)) syncAndTrim();
+        if (on_engine and (had_state or mlx.engine.poolFree() > 0)) group_sched.syncAndTrim();
         return;
     }
     if (live.open) {
@@ -1089,42 +803,47 @@ pub fn restoreResume(slot: *Slot, xfm: *Trunk) void {
     _ = dsv41_model.lendFor(dsv, slotRequest(slot));
 }
 
+const RestoreHooks = struct {
+    pub const log_tag = "[dsv41-prefix]";
+    pub fn modelOf(xfm: *Trunk) ?*dsv41_model.Model {
+        return xfm.arch_state.dsv41.model;
+    }
+    pub fn servesMulti(dsv: *dsv41_model.Model) bool {
+        return dsv.serves_rows;
+    }
+    pub fn onEngine(dsv: *dsv41_model.Model) bool {
+        return dsv.onEngine();
+    }
+    pub fn assertBound(dsv: *dsv41_model.Model, slot: *Slot) void {
+        std.debug.assert(dsv.bound == slotRequest(slot));
+    }
+    pub fn clearLiveAndReset(slot: *Slot, dsv: *dsv41_model.Model) void {
+        if (slot.model.prefix_cache) |*hc| if (dsv41_prefix.liveFor(hc, dsv)) |live| live.clear(hc.allocator);
+        dsv41_model.resetState(dsv);
+    }
+    pub fn reserveSlot(dsv: *dsv41_model.Model, slot: *Slot, xfm: *Trunk) !void {
+        return @This().reserve(dsv, slot, xfm);
+    }
+    fn reserve(dsv: *dsv41_model.Model, slot: *const Slot, xfm: *const Trunk) !void {
+        return dsv41_prefix.reserveRequest(dsv, slot.full_prompt.len, slot.max_tokens, group_sched.slotPastEnd(slot, xfm));
+    }
+    pub fn heldBytes(dsv: *dsv41_model.Model) u64 {
+        return if (dsv41_model.currentState(dsv) catch null) |st| @import("dsv41_store.zig").heldBytes(st) else 0;
+    }
+    pub fn storesExceed(dsv: *dsv41_model.Model, end: usize) bool {
+        return dsv41_model.storesExceed(dsv, end);
+    }
+    pub fn unbind(dsv: *dsv41_model.Model) void {
+        dsv41_model.unbindRows(dsv, null);
+    }
+};
+
 /// The lookup runs off any forward, where nothing is lent: the lend `restoreTarget` opened is the only one to end.
 /// On a cold miss (`slot.cache.step == 0`), any evicted seat state (or pre-lookup reserve) is reset and trimmed before
 /// `syncParked` lets `.parked` drop it; on a hit (`slot.cache.step > 0`) on Cooler, shrinks or resizes the stores to the
 /// incoming request's own bill, or drops an unshrinkable oversized state back to cold prefill.
 pub fn restoreEnd(slot: *Slot, xfm: *Trunk) void {
-    const dsv = xfm.arch_state.dsv41.model orelse return;
-    if (dsv.serves_rows) std.debug.assert(dsv.bound == slotRequest(slot));
-    const had = mlx.errorPending();
-    defer mlx.dropLatchedErrorUnless(had);
-    var dropped = false;
-    if (slot.cache.step == 0) {
-        if (slot.model.prefix_cache) |*hc| if (dsv41_prefix.liveFor(hc, dsv)) |live| live.clear(hc.allocator);
-        dsv41_model.resetState(dsv);
-        dropped = true;
-    } else if (dsv.onEngine()) {
-        // A seat's (or one-row model's) state that stood past this request's end was rolled back by the lookup:
-        // cut its stores to this request's bill before `syncParked` lets go of them, or fall back to cold prefill.
-        reserveSlot(dsv, slot, xfm) catch |e| {
-            log.warn("[dsv41-prefix] the request's state keeps the reserve its seat parked ({t}): its first forward cuts it req={d}\n", .{ e, slot.request_id });
-            const bill = if (slot.ledger) |lg| lg.state() else 0;
-            const held = if (dsv41_model.currentState(dsv) catch null) |st|
-                @import("dsv41_store.zig").heldBytes(st)
-            else
-                0;
-            if ((bill > 0 and held > bill) or dsv41_model.storesExceed(dsv, slotEnd(slot, xfm))) {
-                if (slot.model.prefix_cache) |*hc| if (dsv41_prefix.liveFor(hc, dsv)) |live| live.clear(hc.allocator);
-                dsv41_model.resetState(dsv);
-                slot.cache.step = 0;
-                slot.moe_seq_offset = 0;
-                dropped = true;
-            }
-        };
-    }
-    if (dsv.onEngine() and (dropped or mlx.engine.poolFree() > 0)) syncAndTrim();
-    if (dsv.serves_rows) dsv41_model.unbindRows(dsv, null);
-    @import("../static_bill.zig").syncParked(slot.model);
+    group_sched.restoreEnd(RestoreHooks, slot, xfm);
 }
 
 /// The slot's DeepSeek request; null when it holds none.
@@ -1263,6 +982,12 @@ test "dsv41 groupForward error unwind resets plain slots even when st.n still eq
     };
     defer m.deinit();
 
+    var xfm = testTrunk("deepseek_v41");
+    xfm.s = s;
+    xfm.arch = .dsv41;
+    xfm.arch_state.dsv41.model = m;
+    defer xfm.arch_state.dsv41.model = null;
+
     var req_plain: dsv41_model.Request = .{ .model = m };
     defer req_plain.deinit();
     req_plain.state = .{ .gpa = testing.allocator, .n = 5, .layers = try testing.allocator.alloc(@import("dsv41_store.zig").LState, 0) };
@@ -1280,24 +1005,21 @@ test "dsv41 groupForward error unwind resets plain slots even when st.n still eq
     var off1: usize = 0;
     var ctx0 = ForwardCtx{ .cache = &kv0, .moe_seq_offset = &off0, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
     var ctx1 = ForwardCtx{ .cache = &kv1, .moe_seq_offset = &off1, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
-    const id0 = [_]u32{1};
-    const id1 = [_]u32{ 2, 3 };
-    const segs = [_]dsv41_model.Seg{
-        .{ .request = &req_plain, .ids = &id0 },
-        .{ .request = &req_verify, .ids = &id1 },
-    };
-    const verify_map = [_]?usize{ null, 0 };
+    ctx0.arch_ctx.dsv41.request = &req_plain;
+    ctx1.arch_ctx.dsv41.request = &req_verify;
+    const reqs = [_]*dsv41_model.Request{ &req_plain, &req_verify };
+    try dsv41_model.beginVerifyReq(m, &req_verify, 2);
 
     // Simulate extendRows mutating layer state before advancePass updates st.n (so st.n == ctx.cache.step == 5).
-    resetPlainSlotsOnError(m, &.{ &ctx0, &ctx1 }, &segs, &verify_map);
+    group_rt.unwindGroupForwardOnError(&xfm, m, &.{ &ctx0, &ctx1 }, &reqs, &.{ null, &ctx1 }, true);
     try testing.expect(req_plain.state == null);
     try testing.expectEqual(@as(usize, 0), ctx0.cache.step);
-    // Verifying slot is left for dsv41DropGroupVerify.
+    // Verifying slot was rolled back cleanly to n0 == ctx.cache.step by dsv41DropGroupVerify.
     try testing.expect(req_verify.state != null);
     try testing.expectEqual(@as(usize, 5), ctx1.cache.step);
 
     // resetAllSlotsOnError (used by plainBatchedForward and post-finish groupForward OOM) resets all slots.
-    resetAllSlotsOnError(m, &.{ &ctx0, &ctx1 }, &segs);
+    group_rt.resetAllSlotsOnError(m, &.{ &ctx0, &ctx1 }, &reqs);
     try testing.expect(req_verify.state == null);
     try testing.expectEqual(@as(usize, 0), ctx1.cache.step);
 }
@@ -1349,18 +1071,12 @@ test "dsv41 groupForward error unwind resets verifying slots committed before a 
     var ctx1 = ForwardCtx{ .cache = &kv1, .moe_seq_offset = &off1, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
     ctx0.arch_ctx.dsv41.request = &req_plain;
     ctx1.arch_ctx.dsv41.request = &req_verify;
-    const id0 = [_]u32{1};
-    const id1 = [_]u32{ 2, 3, 4 };
-    const segs = [_]dsv41_model.Seg{
-        .{ .request = &req_plain, .ids = &id0 },
-        .{ .request = &req_verify, .ids = &id1 },
-    };
-    const verify_map = [_]?usize{ null, 0 };
+    const reqs = [_]*dsv41_model.Request{ &req_plain, &req_verify };
 
     // Case 1: Error while snapshot is still open -> rolls verifying slot back to n0 == ctx.cache.step.
     try dsv41_model.beginVerifyReq(m, &req_verify, 3);
     req_verify.state.?.n = 8;
-    unwindGroupForwardOnError(&xfm, m, &.{ &ctx0, &ctx1 }, &segs, &verify_map, &.{&ctx1}, true);
+    group_rt.unwindGroupForwardOnError(&xfm, m, &.{ &ctx0, &ctx1 }, &reqs, &.{ null, &ctx1 }, true);
     try testing.expect(req_plain.state == null);
     try testing.expectEqual(@as(usize, 0), ctx0.cache.step);
     try testing.expect(req_verify.state != null);
@@ -1369,12 +1085,12 @@ test "dsv41 groupForward error unwind resets verifying slots committed before a 
     try testing.expectEqual(@as(usize, 5), ctx1.cache.step);
 
     // Case 2: finishVerifyJoined already advanced st.n = 7 and dropped st.verify = null, then narrow.finish() failed
-    // before `opened = 0`: verifying slot must be reset rather than left half-committed with st.n != ctx.cache.step.
+    // before `opened_ctxs` cleared: verifying slot must be reset rather than left half-committed with st.n != ctx.cache.step.
     req_plain.state = .{ .gpa = testing.allocator, .n = 6, .layers = try testing.allocator.alloc(@import("dsv41_store.zig").LState, 0) };
     kv0.step = 5;
     req_verify.state.?.n = 7;
     kv1.step = 5;
-    unwindGroupForwardOnError(&xfm, m, &.{ &ctx0, &ctx1 }, &segs, &verify_map, &.{&ctx1}, true);
+    group_rt.unwindGroupForwardOnError(&xfm, m, &.{ &ctx0, &ctx1 }, &reqs, &.{ null, &ctx1 }, true);
     try testing.expect(req_plain.state == null);
     try testing.expectEqual(@as(usize, 0), ctx0.cache.step);
     try testing.expect(req_verify.state == null);
@@ -1540,12 +1256,12 @@ test "epoch-move suppression: dsv41 grouped cost and gate skip samples when any 
     slot0.legacy_gen = g0;
     slot1.legacy_gen = g1;
     const batch = [_]*Slot{ &slot0, &slot1 };
-    try testing.expect(!anyEpochMoved(&batch));
+    try testing.expect(!group_sched.anyEpochMoved(&batch));
 
     var gs: group_policy.GroupSchedState = .{};
     gs.ensure(cost_policy, true);
     gs.gates[2].serial_ms = 10.0;
-    gs.observeVerify(2, 6, 4.0, 20.0, 2.0, 5, false, anyEpochMoved(&batch));
+    gs.observeVerify(2, 6, 4.0, 20.0, 2.0, 5, false, group_sched.anyEpochMoved(&batch));
     try testing.expectEqual(@as(u32, 1), gs.cost.row_samples);
     try testing.expectEqual(@as(u32, 1), gs.gates[2].window);
     const row_ms_before = gs.cost.row_ms;
@@ -1553,18 +1269,18 @@ test "epoch-move suppression: dsv41 grouped cost and gate skip samples when any 
 
     // One slot moves epoch: both group verify and group plain must skip updates.
     slot1.legacy_gen.?.enterEpoch(2);
-    try testing.expect(anyEpochMoved(&batch));
-    gs.observeVerify(2, 6, 50.0, 500.0, 50.0, 5, false, anyEpochMoved(&batch));
+    try testing.expect(group_sched.anyEpochMoved(&batch));
+    gs.observeVerify(2, 6, 50.0, 500.0, 50.0, 5, false, group_sched.anyEpochMoved(&batch));
     try testing.expectEqual(@as(u32, 1), gs.cost.row_samples);
     try testing.expectEqual(row_ms_before, gs.cost.row_ms);
     try testing.expectEqual(@as(u32, 1), gs.gates[2].window);
     try testing.expectEqual(gate_ms_before, gs.gates[2].ms);
 
-    gs.observePlain(2, 500.0, null, anyEpochMoved(&batch));
+    gs.observePlain(2, 500.0, null, group_sched.anyEpochMoved(&batch));
     try testing.expectEqual(@as(f64, 0), gs.cost.plain_ms[2]);
     try testing.expectEqual(@as(u32, 0), gs.gates[2].plain_tokens);
 
-    gs.observePlain(2, 500.0, 10.0, anyEpochMoved(&batch));
+    gs.observePlain(2, 500.0, 10.0, group_sched.anyEpochMoved(&batch));
     try testing.expectEqual(@as(f64, 0), gs.cost.plain_ms[2]);
     try testing.expectEqual(@as(u32, 1), gs.gates[2].window);
 }
@@ -1735,15 +1451,15 @@ test "grouped plain census leaves rows_hist scoped to rounds and classifies max_
     gen_max1.drafter_policy.range.max_rows = 1;
     gen_max1.drafter_stats = .{};
 
-    try testing.expect(slotWantsGroupDraft(&gen_elig));
-    try testing.expect(!slotWantsGroupDraft(&gen_max1));
+    try testing.expect(group_sched.slotWantsGroupDraft(&gen_elig, GroupTraits.groupEligible(&gen_elig)));
+    try testing.expect(!group_sched.slotWantsGroupDraft(&gen_max1, GroupTraits.groupEligible(&gen_max1)));
 
     var slot_elig = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
     var slot_max1 = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
     slot_elig.legacy_gen = gen_elig;
     slot_max1.legacy_gen = gen_max1;
 
-    recordGroupPlainBatch(&.{ &slot_elig, &slot_max1 }, 12_000_000, .cap);
+    group_rt.recordPlainBatch(null, &.{ &slot_elig, &slot_max1 }, null, 12_000_000, .cap);
 
     const st_elig = slot_elig.legacy_gen.?.drafter_stats;
     try testing.expectEqual(@as(u64, 1), st_elig.group_plain);
@@ -1904,37 +1620,43 @@ test "dsv41 grouped .rows pushRowsLmHeadNax eligibility predicate requires unsee
     const with_greedy = [_]*Slot{ &s_unseeded0, &s_greedy };
     const with_seeded = [_]*Slot{ &s_unseeded0, &s_seeded };
 
-    try testing.expect(allSlotsUnseededNonGreedy(&all_unseeded));
-    try testing.expect(!allSlotsUnseededNonGreedy(&with_greedy));
-    try testing.expect(!allSlotsUnseededNonGreedy(&with_seeded));
-    try testing.expect(!allSlotsUnseededNonGreedy(&.{}));
+    try testing.expect(group_sched.allSlotsUnseededNonGreedy(&all_unseeded));
+    try testing.expect(!group_sched.allSlotsUnseededNonGreedy(&with_greedy));
+    try testing.expect(!group_sched.allSlotsUnseededNonGreedy(&with_seeded));
+    try testing.expect(!group_sched.allSlotsUnseededNonGreedy(&.{}));
 
     // Enabled only when dspark_exact == true, > 8 total rows, and every slot is unseeded non-greedy.
-    try testing.expect(batchAllowsLmHeadNax(m, &all_unseeded, 9));
-    try testing.expect(batchAllowsLmHeadNax(m, &all_unseeded, 16));
-    try testing.expect(!batchAllowsLmHeadNax(m, &all_unseeded, 8));
-    try testing.expect(!batchAllowsLmHeadNax(m, &with_greedy, 16));
-    try testing.expect(!batchAllowsLmHeadNax(m, &with_seeded, 16));
+    try testing.expect(group_sched.batchAllowsLmHeadNax(m.dspark_exact, &all_unseeded, 9));
+    try testing.expect(group_sched.batchAllowsLmHeadNax(m.dspark_exact, &all_unseeded, 16));
+    try testing.expect(!group_sched.batchAllowsLmHeadNax(m.dspark_exact, &all_unseeded, 8));
+    try testing.expect(!group_sched.batchAllowsLmHeadNax(m.dspark_exact, &with_greedy, 16));
+    try testing.expect(!group_sched.batchAllowsLmHeadNax(m.dspark_exact, &with_seeded, 16));
 
     // When dspark_exact == false, rowsOf(.rows).lm_head_nax is already true by default; override is unneeded.
     m.dspark_exact = false;
-    try testing.expect(!batchAllowsLmHeadNax(m, &all_unseeded, 16));
+    try testing.expect(!group_sched.batchAllowsLmHeadNax(m.dspark_exact, &all_unseeded, 16));
     m.dspark_exact = true;
 
-    // Also checks fallback to slot.sampling when legacy_gen is null and deterministic argmax configs.
+    // Also checks fallback to slot.sampling when legacy_gen is null, deterministic argmax configs, and NaN safety.
     s_unseeded0.legacy_gen = null;
     s_unseeded0.sampling = .{ .temperature = 0.8, .seed = null };
-    try testing.expect(batchAllowsLmHeadNax(m, &all_unseeded, 12));
+    try testing.expect(group_sched.batchAllowsLmHeadNax(m.dspark_exact, &all_unseeded, 12));
     s_unseeded0.sampling.top_k = 1;
-    try testing.expect(!batchAllowsLmHeadNax(m, &all_unseeded, 12));
+    try testing.expect(!group_sched.batchAllowsLmHeadNax(m.dspark_exact, &all_unseeded, 12));
     s_unseeded0.sampling = .{ .temperature = 0.8, .top_p = 0.0, .seed = null };
-    try testing.expect(!batchAllowsLmHeadNax(m, &all_unseeded, 12));
+    try testing.expect(!group_sched.batchAllowsLmHeadNax(m.dspark_exact, &all_unseeded, 12));
+    s_unseeded0.sampling = .{ .temperature = 0.8, .top_p = std.math.nan(f32), .seed = null };
+    try testing.expect(!group_sched.batchAllowsLmHeadNax(m.dspark_exact, &all_unseeded, 12));
     s_unseeded0.sampling = .{ .temperature = 0.8, .min_p = 1.0, .seed = null };
-    try testing.expect(!batchAllowsLmHeadNax(m, &all_unseeded, 12));
+    try testing.expect(!group_sched.batchAllowsLmHeadNax(m.dspark_exact, &all_unseeded, 12));
+    s_unseeded0.sampling = .{ .temperature = 0.8, .min_p = std.math.nan(f32), .seed = null };
+    try testing.expect(!group_sched.batchAllowsLmHeadNax(m.dspark_exact, &all_unseeded, 12));
+    s_unseeded0.sampling = .{ .temperature = std.math.nan(f32), .seed = null };
+    try testing.expect(!group_sched.batchAllowsLmHeadNax(m.dspark_exact, &all_unseeded, 12));
     s_unseeded0.sampling = .{ .temperature = 0.8, .seed = 42 };
-    try testing.expect(!batchAllowsLmHeadNax(m, &all_unseeded, 12));
+    try testing.expect(!group_sched.batchAllowsLmHeadNax(m.dspark_exact, &all_unseeded, 12));
     s_unseeded0.sampling = .{ .temperature = 0.0, .seed = null };
-    try testing.expect(!batchAllowsLmHeadNax(m, &all_unseeded, 12));
+    try testing.expect(!group_sched.batchAllowsLmHeadNax(m.dspark_exact, &all_unseeded, 12));
 }
 
 test "dsv41 evalGroupVerdicts batches multi-slot verdicts with greedy and seeded parity" {
