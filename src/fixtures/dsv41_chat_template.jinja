@@ -12,10 +12,13 @@
 {%- set budgets = {'low': 50, 'high': 75, 'max': 100} -%}
 {%- set budget = budgets[effort] if effort is string else effort -%}
 {%- set DSML = '｜DSML｜' -%}
+{%- set task_tokens = {'action': '<｜action｜>', 'query': '<｜query｜>', 'authority': '<｜authority｜>', 'domain': '<｜domain｜>', 'title': '<｜title｜>', 'read_url': '<｜read_url｜>'} -%}
 {#- A late system turn counts as a user turn; tools anywhere keep every thought. -#}
-{%- set st = namespace(last_user=-1, prev='') -%}
+{#- `find_last_user_index`: only a user turn (and a late system turn) opens one. A tool result is a user turn's
+    block, never a turn of its own, so it never moves this index. -#}
+{%- set st = namespace(last_user=-1, prev='', task=none) -%}
 {%- for m in messages -%}
-{%- if m['role'] == 'user' or m['role'] == 'tool' or (m['role'] == 'system' and not loop.first) -%}
+{%- if m['role'] == 'user' or (m['role'] == 'system' and not loop.first) -%}
 {%- set st.last_user = loop.index0 -%}
 {%- endif -%}
 {%- endfor -%}
@@ -53,14 +56,25 @@ Otherwise, output directly after </think> with tool calls or final response.
 {% endif -%}
 {%- for m in messages -%}
 {%- set idx = loop.index0 -%}
+{#- The encoder MERGES a turn before it renders one: a tool result joins the user turn before it, and a user turn
+    joins the one before that unless that turn carries a quick instruction (a task is the turn's own tail). A message
+    the merge keeps apart opens its own <｜User｜> header. -#}
+{%- set own_task = m['task'] if (m['task'] is defined and m['task'] is not none) else none -%}
+{%- set absorbed = (m['role'] == 'tool' and st.prev in ['user', 'task']) or (m['role'] == 'user' and st.prev == 'user') -%}
+{#- The merged turn's task is the one its tail token renders: a tool result carries none of its own (the encoder
+    drops it), and a user turn that merges into a tool-only turn keeps none either. -#}
+{%- set turn_task = st.task if absorbed else (none if m['role'] == 'tool' else own_task) -%}
+{%- set prev_has_task = st.task is not none -%}
 {%- if m['role'] == 'system' -%}
 {%- if not loop.first -%}<｜System｜>{{- m['content'] or '' -}}{%- endif -%}
 {%- elif m['role'] == 'user' -%}
-{%- if st.prev == 'user' -%}{{- '\n\n' -}}{%- else -%}<｜User｜>{%- endif -%}{{- m['content'] or '' -}}
+{%- if absorbed -%}{{- '\n\n' -}}{%- else -%}<｜User｜>{%- endif -%}{{- m['content'] or '' -}}
+{%- elif m['role'] == 'latest_reminder' -%}
+<｜latest_reminder｜>{{- m['content'] or '' -}}
 {%- elif m['role'] == 'tool' -%}
-{%- if st.prev == 'user' -%}{{- '\n\n' -}}{%- else -%}<｜User｜>{%- endif -%}<tool_result>{{- m['content'] or '' -}}</tool_result>
+{%- if absorbed -%}{{- '\n\n' -}}{%- else -%}<｜User｜>{%- endif -%}<tool_result>{{- m['content'] or '' -}}</tool_result>
 {%- elif m['role'] == 'assistant' -%}
-{%- if thinking and (not drop or idx > st.last_user) -%}{{- m['reasoning_content'] if m['reasoning_content'] is string else '' -}}</think>{%- endif -%}
+{%- if thinking and not prev_has_task and (not drop or idx > st.last_user) -%}{{- m['reasoning_content'] if m['reasoning_content'] is string else '' -}}</think>{%- endif -%}
 {{- m['content'] or '' -}}
 {%- if m['tool_calls'] -%}{{ '\n\n' }}<{{ DSML }} calls>
 {% for tc in m['tool_calls'] %}<{{ DSML }} invoke name="{{ tc['function']['name'] }}">
@@ -69,10 +83,23 @@ Otherwise, output directly after </think> with tool calls or final response.
 {%- endif -%}
 <｜end▁of▁sentence｜>
 {%- endif -%}
+{#- The turn's task is the tail of the MERGED turn, so a tool result renders the instruction its user turn carries. -#}
+{%- set st.task = turn_task -%}
+{#- A turn a task closes absorbs no further user turn: the next one opens its own header. -#}
+{%- set st.prev = 'task' if (turn_task is not none and m['role'] in ['user', 'tool']) else ('user' if m['role'] in ['user', 'tool'] else m['role']) -%}
 {#- The assistant turn opens after the last user-side message before it. -#}
 {%- set user_side = m['role'] in ['user', 'tool'] or (m['role'] == 'system' and not loop.first) -%}
-{%- set st.prev = 'user' if m['role'] in ['user', 'tool'] else m['role'] -%}
-{%- if user_side and ((loop.last and add_generation_prompt) or (not loop.last and messages[idx + 1]['role'] == 'assistant')) -%}
+{%- set next_role = messages[idx + 1]['role'] if not loop.last else none -%}
+{%- set transition = (loop.last and add_generation_prompt) or (not loop.last and next_role in ['assistant', 'latest_reminder']) -%}
+{%- if transition -%}
+{%- if turn_task is not none -%}
+{%- if turn_task == 'action' -%}
+<｜Assistant｜>{%- if thinking -%}<think>{%- else -%}</think>{%- endif -%}{{ task_tokens['action'] }}
+{%- else -%}
+{{ task_tokens[turn_task] }}
+{%- endif -%}
+{%- elif user_side -%}
 <｜Assistant｜>{%- if thinking and (not drop or idx >= st.last_user) -%}<think>{%- else -%}</think>{%- endif -%}
+{%- endif -%}
 {%- endif -%}
 {%- endfor -%}

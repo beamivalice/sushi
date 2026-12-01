@@ -78,6 +78,15 @@ pub const VideoData = struct {
 /// Every role a chat or Responses request may give a message; `canonicalRole` reads each as a template role.
 pub const request_roles = [_][]const u8{ "system", "developer", "user", "assistant", "tool", "function" };
 
+/// The roles `/v1/chat/completions` reads besides `request_roles`: DeepSeek-V4.1's standing reminder, whose turn only
+/// the arch declaring `reminder_role` renders; every other arch refuses the role at the render, by name.
+pub const chat_roles = request_roles ++ [_][]const u8{"latest_reminder"};
+
+/// The six quick instructions an encoder writes as a token of their own (a message's `task`), read by
+/// `request_fields` on the surfaces that take the field. Only the arch declaring `tasks` renders one; every other arch
+/// refuses the field at the render, by name (`ChatTaskUnsupported`).
+pub const task_names = arch_chat.task_names;
+
 /// The roles every template is rendered with: readers spell a request's role through `canonicalRole` into one of them.
 pub const template_roles = [_][]const u8{ "system", "user", "assistant", "tool" };
 
@@ -200,15 +209,20 @@ pub const Message = struct {
     /// turns read it; templates that strip history reasoning
     /// (Qwen, Gemma) never reference the field and render unchanged.
     reasoning_content: ?[]const u8 = null,
+    /// DeepSeek-V4.1's quick instruction (`action`, `query`, `authority`, ...): the template opens this message's
+    /// transition with the instruction's own token instead of a plain assistant turn.
+    task: ?[]const u8 = null,
     /// Who wrote each byte of `content` when the server put it together from its own text and the client's (the tool
     /// fallbacks); null when all of it is the role's.
     content_origins: ?[]const template_engine.Run = null,
 
     /// A message a client sent with nothing in it: no text, call, media or reasoning. Every surface's reader drops
-    /// one, so a conversation renders the same prompt on each; a tool result is kept, empty or not.
+    /// one, so a conversation renders the same prompt on each; a tool result is kept, empty or not, and so is a
+    /// reminder turn, whose header is all it carries.
     pub fn carriesNothing(self: Message) bool {
         return self.content.len == 0 and self.tool_calls == null and self.images == null and self.videos == null and
-            self.audio == null and self.reasoning_content == null and !std.mem.eql(u8, self.role, "tool");
+            self.audio == null and self.reasoning_content == null and self.task == null and
+            !std.mem.eql(u8, self.role, "tool") and !std.mem.eql(u8, self.role, "latest_reminder");
     }
 
     /// This message as `role`, its content `before ++ content ++ after`: every other field is carried, and its media
@@ -869,7 +883,27 @@ pub fn renderChatSpans(
     // once, which it only does when the trailing assistant is not in `messages`.
     // The partial is joined to the render as it is, so it is mended once here, as the engine mends what it reads.
     // A role no template is written for would raise, and the ChatML fallback would write it into a turn header.
-    for (messages) |m| if (!isTemplateRole(m.role)) return refuseRole(m.role);
+    // The reminder turn is the one role an arch adds to its own template; no other arch renders it.
+    const reminder = arch_chat.reminderRole(chat_config.model_type orelse "");
+    for (messages) |m| {
+        if (isTemplateRole(m.role)) continue;
+        if (reminder) |r| if (std.mem.eql(u8, m.role, r)) continue;
+        return refuseRole(m.role);
+    }
+    // A quick instruction is a field of its own, and only an arch whose template writes its token renders one. An arch
+    // without it refuses the field by name here, as it refuses the reminder's role: a request control that silently
+    // vanishes is worse than one the client is told about.
+    const tasks = arch_chat.taskNames(chat_config.model_type orelse "");
+    for (messages) |m| {
+        const task = m.task orelse continue;
+        const shown = task[0..@min(task.len, 32)];
+        if (std.mem.eql(u8, m.role, "tool"))
+            return refuseTask("a tool message carries no task (got one, \"{s}\"): this encoder reads no task there, so it would be silently dropped", .{shown});
+        const names = tasks orelse return refuseTask("task \"{s}\" is a quick instruction, and this model's chat template renders none (model_type \"{s}\")", .{ shown, chat_config.model_type orelse "(unset)" });
+        for (names) |name| {
+            if (std.mem.eql(u8, name, task)) break;
+        } else return refuseTask("task \"{s}\" is no quick instruction this model's chat template renders", .{shown});
+    }
     var mend = std.heap.ArenaAllocator.init(allocator);
     defer mend.deinit();
     const prefill = if (think_tags.continuationPrefill(messages, continue_final)) |p| try utf8Text(mend.allocator(), p) else null;
@@ -1642,6 +1676,9 @@ const TemplateMessage = struct {
     /// Reasoning a client round-trips on an assistant turn; absent, not null, when there is none: templates gate on
     /// `message.reasoning_content is string`, and a null would still pass an `is defined` check.
     reasoning_content: ?[]const u8 = null,
+    /// DeepSeek-V4.1's quick instruction; absent, not null, unless the client set it (the template gates on
+    /// `m['task'] is defined and m['task'] is not none`).
+    task: ?[]const u8 = null,
 
     const Content = union(enum) { text: template_engine.Str, parts: []const Part, none };
     /// A vision template's part list: text pieces, and a placeholder where each image or video sits.
@@ -1723,6 +1760,7 @@ fn templateMessages(arena: std.mem.Allocator, messages: []const Message, image_a
             .content = try templateContent(arena, msg, image_atom),
             .tool_call_id = if (msg.tool_call_id) |id| try utf8Text(arena, id) else null,
             .reasoning_content = if (msg.reasoning_content) |rc| try utf8Text(arena, rc) else null,
+            .task = if (msg.task) |task| try utf8Text(arena, task) else null,
         };
         if (msg.tool_calls) |tcs| {
             const calls = try arena.alloc(TemplateCall, tcs.len);
@@ -2070,6 +2108,25 @@ fn refuseRole(role: []const u8) error{ChatRoleUnknown} {
     role_refusal_len = @min(role.len, role_refusal_buf.len);
     @memcpy(role_refusal_buf[0..role_refusal_len], role[0..role_refusal_len]);
     return error.ChatRoleUnknown;
+}
+
+threadlocal var task_refusal_buf: [192]u8 = undefined;
+threadlocal var task_refusal_len: usize = 0;
+
+/// Why the last refused render on this thread refused a message's `task` (`ChatTaskUnsupported`): the field an arch
+/// without one does not render, or a role the encoder never reads it on.
+pub fn taskRefusal() []const u8 {
+    return task_refusal_buf[0..task_refusal_len];
+}
+
+fn refuseTask(comptime fmt: []const u8, args: anytype) error{ChatTaskUnsupported} {
+    const s = std.fmt.bufPrint(&task_refusal_buf, fmt, args) catch blk: {
+        const fixed = "a message task is not rendered by this model's chat template";
+        @memcpy(task_refusal_buf[0..fixed.len], fixed);
+        break :blk task_refusal_buf[0..fixed.len];
+    };
+    task_refusal_len = s.len;
+    return error.ChatTaskUnsupported;
 }
 
 fn refuseTemplate(reason: []const u8) error{ChatTemplateUnusable} {
@@ -3634,6 +3691,31 @@ test "renderChatTemplate: continuation is declined when the last message is not 
     const cont = try renderChatTemplate(allocator, &messages, &config, null, null, true, null, true);
     defer allocator.free(cont);
     try testing.expect(std.mem.endsWith(u8, cont, "<|im_start|>assistant"));
+}
+
+test "renderChatTemplate: a continuation is declined for an assistant turn that carries a task" {
+    // The instruction's token is the turn's tail, and the continuation cut rebuilds the turn without the field: a
+    // prefill past it would drop the token the client asked for. The turn renders as history instead.
+    if (arch_chat.taskNames("deepseek_v41") == null) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const tpl = "{%- for message in messages -%}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}{% if message['task'] is defined and message['task'] is not none %}<{{ message['task'] }}>{% endif %}<|im_end|>\n{%- endfor -%}{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+    var config = ChatConfig{
+        .chat_template = tpl,
+        .bos_token = "",
+        .eos_token = "<|im_end|>",
+        .add_bos_token = false,
+        .allocator = allocator,
+        .model_type = "deepseek_v41",
+    };
+    const messages = [_]Message{
+        .{ .role = "user", .content = "hi" },
+        .{ .role = "assistant", .content = "My Tit", .task = "title" },
+    };
+    try testing.expect(!think_tags.continuationRequested(&messages));
+    const cont = try renderChatTemplate(allocator, &messages, &config, null, null, false, null, true);
+    defer allocator.free(cont);
+    // The turn stays whole, its instruction's token included, and the generation prompt opens after it.
+    try testing.expect(std.mem.indexOf(u8, cont, "My Tit<title><|im_end|><|im_start|>assistant") != null);
 }
 
 test "renderChatTemplate: a NUL byte in message content does not truncate the prompt" {
@@ -5350,6 +5432,88 @@ test "a message role outside system, user, assistant and tool is refused by name
             try testing.expectEqual(before, template_fallbacks.load(.monotonic));
         }
     }
+}
+
+test "the reminder turn renders on the arch that declares it and no other" {
+    if (arch_chat.reminderRole("deepseek_v41") == null) return error.SkipZigTest;
+    const msgs = [_]Message{ .{ .role = "user", .content = "hi" }, .{ .role = "latest_reminder", .content = "remember" } };
+    var dsv = ChatConfig{
+        .chat_template = @embedFile("fixtures/dsv41_chat_template.jinja"),
+        .bos_token = null,
+        .eos_token = "<｜end▁of▁sentence｜>",
+        .add_bos_token = false,
+        .allocator = testing.allocator,
+        .model_type = "deepseek_v41",
+    };
+    try dsv.compile();
+    defer dsv.dropCompiled();
+    const got = try renderChatTemplate(testing.allocator, &msgs, &dsv, null, null, false, "low", false);
+    defer testing.allocator.free(got);
+    try testing.expect(std.mem.indexOf(u8, got, "remember") != null);
+
+    var qwen = ChatConfig{
+        .chat_template = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja"),
+        .bos_token = null,
+        .eos_token = "<|im_end|>",
+        .add_bos_token = false,
+        .allocator = testing.allocator,
+        .model_type = "qwen4_exp",
+    };
+    try qwen.compile();
+    defer qwen.dropCompiled();
+    try testing.expectError(error.ChatRoleUnknown, renderChatTemplate(testing.allocator, &msgs, &qwen, null, null, false, null, false));
+    try testing.expectEqualStrings("latest_reminder", roleRefusal());
+}
+
+test "a quick instruction renders on the arch that declares it and is refused by name on every other" {
+    if (arch_chat.taskNames("deepseek_v41") == null) return error.SkipZigTest;
+    const msgs = [_]Message{.{ .role = "user", .content = "hi", .task = "query" }};
+    var dsv = ChatConfig{
+        .chat_template = @embedFile("fixtures/dsv41_chat_template.jinja"),
+        .bos_token = null,
+        .eos_token = "<｜end▁of▁sentence｜>",
+        .add_bos_token = false,
+        .allocator = testing.allocator,
+        .model_type = "deepseek_v41",
+    };
+    try dsv.compile();
+    defer dsv.dropCompiled();
+    const got = try renderChatTemplate(testing.allocator, &msgs, &dsv, null, null, false, "low", false);
+    defer testing.allocator.free(got);
+    try testing.expect(std.mem.endsWith(u8, got, "<｜query｜>"));
+
+    var qwen = ChatConfig{
+        .chat_template = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja"),
+        .bos_token = null,
+        .eos_token = "<|im_end|>",
+        .add_bos_token = false,
+        .allocator = testing.allocator,
+        .model_type = "qwen4_exp",
+    };
+    try qwen.compile();
+    defer qwen.dropCompiled();
+    // A field the client asked for and no template renders is a 400 naming it, never a reply that quietly ignored it.
+    try testing.expectError(error.ChatTaskUnsupported, renderChatTemplate(testing.allocator, &msgs, &qwen, null, null, false, null, false));
+    try testing.expect(std.mem.indexOf(u8, taskRefusal(), "query") != null);
+}
+
+test "a task on a tool result is refused, not dropped: the encoder reads no task there" {
+    var dsv = ChatConfig{
+        .chat_template = @embedFile("fixtures/dsv41_chat_template.jinja"),
+        .bos_token = null,
+        .eos_token = "<｜end▁of▁sentence｜>",
+        .add_bos_token = false,
+        .allocator = testing.allocator,
+        .model_type = "deepseek_v41",
+    };
+    try dsv.compile();
+    defer dsv.dropCompiled();
+    const msgs = [_]Message{
+        .{ .role = "user", .content = "hi" },
+        .{ .role = "tool", .content = "r", .tool_call_id = "c1", .task = "query" },
+    };
+    try testing.expectError(error.ChatTaskUnsupported, renderChatTemplate(testing.allocator, &msgs, &dsv, null, null, false, "low", false));
+    try testing.expect(std.mem.indexOf(u8, taskRefusal(), "tool") != null);
 }
 
 test "every role a request may spell reads as a role a template renders" {

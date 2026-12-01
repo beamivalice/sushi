@@ -86,6 +86,14 @@ LATER_TURN = PARALLEL + [
 
 CLIENT_ORDER = [OUT_OF_ORDER, MIXED_TURN, LATER_TURN]
 
+# DeepSeek-V4.1's standing reminder turn, and the six quick instructions (`task` on a message).
+REMINDER_LAST = [{"role": "user", "content": "hello"}, {"role": "latest_reminder", "content": "remember"}]
+
+
+def _task(name):
+    return [{"role": "user", "content": "hello", "task": name}]
+
+
 # (label, messages, tools, thinking_mode, reasoning_effort)
 CASES = [
     ("simple/chat", SIMPLE, None, "chat", "low"),
@@ -109,6 +117,37 @@ CASES = [
     ("a user message and an unknown id among the results/thinking", MIXED_TURN, TOOLS, "thinking", "high"),
     ("a later turn's results/chat", LATER_TURN, TOOLS, "chat", "low"),
     ("a call without arguments/thinking", NO_ARGUMENTS, TOOLS, "thinking", "high"),
+    # The reminder turn is its own header, inside the turn's thought when thinking is on.
+    ("reminder last/chat", REMINDER_LAST, None, "chat", "low"),
+    ("reminder last/thinking", REMINDER_LAST, None, "thinking", "high"),
+    ("reminder then assistant/chat", REMINDER_LAST + [{"role": "assistant", "content": "yes"}], None, "chat", "low"),
+    ("reminder then user/chat", REMINDER_LAST + [{"role": "user", "content": "next"}], None, "chat", "low"),
+    ("reminder first/chat", [{"role": "latest_reminder", "content": "remember"}], None, "chat", "low"),
+    ("two reminders/chat", [{"role": "user", "content": "hello"}, {"role": "latest_reminder", "content": "one"},
+                            {"role": "latest_reminder", "content": "two"}], None, "chat", "low"),
+    ("reminder after assistant/chat", [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "yes"},
+                                       {"role": "latest_reminder", "content": "remember"}], None, "chat", "low"),
+    ("empty reminder/chat", [{"role": "latest_reminder", "content": ""}], None, "chat", "low"),
+    # The six quick instructions: the message's tail is the instruction's token instead of an assistant turn.
+    ("task action/chat", _task("action"), None, "chat", "low"),
+    ("task action/thinking", _task("action"), None, "thinking", "high"),
+    ("task query/chat", _task("query"), None, "chat", "low"),
+    ("task query/thinking", _task("query"), None, "thinking", "high"),
+    ("task authority/chat", _task("authority"), None, "chat", "low"),
+    ("task authority/thinking", _task("authority"), None, "thinking", "high"),
+    ("task domain/chat", _task("domain"), None, "chat", "low"),
+    ("task domain/thinking", _task("domain"), None, "thinking", "high"),
+    ("task title/chat", [{"role": "assistant", "content": "hello", "task": "title"}], None, "chat", "low"),
+    ("task title/thinking", [{"role": "assistant", "content": "hello", "task": "title"}], None, "thinking", "high"),
+    ("task read_url/chat", _task("read_url"), None, "chat", "low"),
+    ("task read_url/thinking", _task("read_url"), None, "thinking", "high"),
+    ("title task then assistant/thinking", [{"role": "user", "content": "hello"},
+                                           {"role": "assistant", "content": "reply", "task": "title"},
+                                           {"role": "assistant", "content": "My Title"}], None, "thinking", "high"),
+    ("query task then assistant/chat", _task("query") + [{"role": "assistant", "content": "search terms"}], None, "chat", "low"),
+    ("query task then system guard/chat", _task("query") + [{"role": "system", "content": "note"}], None, "chat", "low"),
+    ("query task then reminder/chat", _task("query") + [{"role": "latest_reminder", "content": "remember"}], None, "chat", "low"),
+    ("action task then assistant/chat", _task("action") + [{"role": "assistant", "content": "yes"}], None, "chat", "low"),
 ]
 
 

@@ -95,6 +95,10 @@ pub const TokenizeCache = struct {
             try h.update("\x1e");
             if (m.reasoning_content) |rc| try h.field(rc);
             try h.update("\x1e");
+            // A task is a header token in some templates (V4.1): absent and
+            // present must key apart, and so must two different tasks.
+            if (m.task) |task| try h.field(task);
+            try h.update("\x1e");
             if (m.media_parts) |parts| for (parts) |part| {
                 try h.update(std.mem.asBytes(&part.at));
                 try h.field(@tagName(part.kind));
@@ -239,6 +243,26 @@ test "TokenizeCache key distinguishes assistant reasoning_content" {
     const k1 = (try testKey(&m1, null, null, true, null, false, null));
     const k2 = (try testKey(&m2, null, null, true, null, false, null));
     try std.testing.expect(k1 != k2);
+}
+
+test "TokenizeCache key distinguishes a message's task" {
+    // The V4.1 template renders a task as its own header token: two histories
+    // differing only in the task must not share a cached tokenization.
+    const plain = [_]chat_mod.Message{
+        .{ .role = "user", .content = "hello" },
+    };
+    const query = [_]chat_mod.Message{
+        .{ .role = "user", .content = "hello", .task = "query" },
+    };
+    const domain = [_]chat_mod.Message{
+        .{ .role = "user", .content = "hello", .task = "domain" },
+    };
+    const k_plain = (try testKey(&plain, null, null, false, null, false, null));
+    const k_query = (try testKey(&query, null, null, false, null, false, null));
+    const k_domain = (try testKey(&domain, null, null, false, null, false, null));
+    try std.testing.expect(k_plain != k_query);
+    // Six instructions render six different prompts.
+    try std.testing.expect(k_query != k_domain);
 }
 
 test "TokenizeCache key distinguishes reasoning_effort" {

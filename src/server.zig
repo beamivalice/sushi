@@ -401,17 +401,42 @@ pub fn promptOpensThink(
     prompt_ids: []const u32,
 ) bool {
     if (prompt_ids.len == 0) return false;
-    const n = @min(prompt_ids.len, 8);
-    var ids = prompt_ids[prompt_ids.len - n ..];
-    // Where the opener is one token, the text after it must be whitespace: request text spelling it is not it.
-    if (atomicTokenId(allocator, tok, think_tags.BARE_THINK_OPENER)) |open| {
-        const at = std.mem.lastIndexOfScalar(u32, ids, open) orelse return false;
-        ids = ids[at + 1 ..];
-        const rest = tok.decode(allocator, ids) catch return false;
-        defer allocator.free(rest);
-        return std.mem.trim(u8, rest, "\n\r\t ").len == 0;
-    }
-    const tail = tok.decode(allocator, ids) catch return false;
+    const open = atomicTokenId(allocator, tok, think_tags.BARE_THINK_OPENER) orelse
+        return promptTailOpensThink(allocator, tok, prompt_ids);
+    const close = atomicTokenId(allocator, tok, think_tags.BARE_THINK_CLOSER);
+    var cut: [think_tags.turn_boundaries.len]?u32 = undefined;
+    for (think_tags.turn_boundaries, 0..) |text, i| cut[i] = tok.specialTokenId(text);
+    // Which side of the closer the opener falls on is the question, never how near the end it is: a turn the template
+    // OPENS and then fills writes the opener, then the reminder's own token, then the reminder's text, so the reach back
+    // must cover the whole turn — a reminder's length must not decide the channel. The walk stops at the first marker,
+    // which is a handful of tokens back in every render the templates write; only a prompt holding no marker at all
+    // reads the whole of it, and the answer there is the closed one (`encode` is what the marker check pays for).
+    var at = prompt_ids.len;
+    while (at > 0) {
+        at -= 1;
+        const id = prompt_ids[at];
+        // A closer PAST the opener is the one that ended the block (a thinking-off render ends CLOSED).
+        if (close) |c| if (id == c) return false;
+        // A turn or task the template wrote after the opener cut the block: the conversation moved on inside the
+        // turn the opener belongs to, so nothing the model writes now is that turn's reasoning.
+        for (cut) |maybe| if (maybe) |c| if (c == id) return false;
+        if (id == open) break;
+    } else return false;
+    const after = prompt_ids[at + 1 ..];
+    // The token a turn writes directly after the opener settles the turn's channel.
+    if (after.len > 0) for (think_tags.opener_followers) |f| {
+        const id = tok.specialTokenId(f.text) orelse continue;
+        if (after[0] == id) return f.opens;
+    };
+    const rest = tok.decode(allocator, after) catch return false;
+    defer allocator.free(rest);
+    return std.mem.trim(u8, rest, "\n\r\t ").len == 0;
+}
+
+/// The tail a tokenizer without an atomic opener is read by: its last few tokens, decoded.
+fn promptTailOpensThink(allocator: std.mem.Allocator, tok: *const Tokenizer, prompt_ids: []const u32) bool {
+    const n = @min(prompt_ids.len, 64);
+    const tail = tok.decode(allocator, prompt_ids[prompt_ids.len - n ..]) catch return false;
     defer allocator.free(tail);
     return think_tags.promptTailOpensThink(tail);
 }
@@ -645,10 +670,19 @@ pub fn resolveReasoningProtocol(
                 if (!proto.setCloser(think_tags.BARE_THINK_CLOSER)) return false;
             },
             .none => {
-                const opener = chat_mod.templateThinkOpener(chat_config) orelse return false;
-                var closer_buf: [rp_mod.MAX_MARKER_BYTES]u8 = undefined;
-                const close = std.fmt.bufPrint(&closer_buf, "</{s}", .{opener[1..]}) catch return false;
-                if (!proto.setOpener(opener) or !proto.setCloser(close)) return false;
+                // A turn the template OPENS and then fills leaves the opener behind text — DeepSeek-V4.1's
+                // `latest_reminder` stands inside the thought — so the render does not END with it and the tail class
+                // cannot see it. The scan over the whole prompt decides, and it reads only the plain `<think>`: a
+                // variant spelling (Hy4's `<think:opensource>`) never matches, so its closer stays its own.
+                if (promptOpensThink(allocator, tok, prompt_ids)) {
+                    proto.kind = .bare_think;
+                    if (!proto.setCloser(think_tags.BARE_THINK_CLOSER)) return false;
+                } else {
+                    const opener = chat_mod.templateThinkOpener(chat_config) orelse return false;
+                    var closer_buf: [rp_mod.MAX_MARKER_BYTES]u8 = undefined;
+                    const close = std.fmt.bufPrint(&closer_buf, "</{s}", .{opener[1..]}) catch return false;
+                    if (!proto.setOpener(opener) or !proto.setCloser(close)) return false;
+                }
             },
         }
     }
@@ -3502,6 +3536,9 @@ fn readOpenAiMessages(wire: *WireMessages, items: []const std.json.Value, vp: ch
         else
             null;
 
+        // DeepSeek-V4.1's quick instruction; `request_fields` refused any name outside the six.
+        const msg_task: ?[]const u8 = if (obj.get("task")) |v| (if (v == .string) v.string else null) else null;
+
         try wire.push(.{
             .role = role,
             .content = read.text,
@@ -3512,6 +3549,7 @@ fn readOpenAiMessages(wire: *WireMessages, items: []const std.json.Value, vp: ch
             .audio = read.audio,
             .media_parts = read.media_parts,
             .reasoning_content = msg_reasoning,
+            .task = msg_task,
         });
     }
 }
@@ -4293,6 +4331,100 @@ test "promptOpensThink: only the think token opens a think block, never its spel
     try std.testing.expect(!promptOpensThink(a, &tok, &spelled));
     try std.testing.expect(promptOpensThink(a, &tok, &.{ 'x', 256, '\n' }));
     try std.testing.expect(!promptOpensThink(a, &tok, &.{ 256, 'x' }));
+}
+
+test "promptOpensThink: a reminder turn stands inside the turn's thought, an action instruction is answered without one" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var pack = try tokenizer_mod.packTokenizerForTests(a, arena, "dsv41");
+    defer tokenizer_mod.deinitTestTokenizer(&pack.tok);
+    const open = pack.tok.specialTokenId(think_tags.BARE_THINK_OPENER).?;
+    const close = pack.tok.specialTokenId(think_tags.BARE_THINK_CLOSER).?;
+    const reminder = pack.tok.specialTokenId("<｜latest_reminder｜>").?;
+    const action = pack.tok.specialTokenId("<｜action｜>").?;
+    // The turn the encoder writes for a standing reminder: the opener, the reminder's token, then its text — the
+    // block the template opened is still the model's reasoning channel behind it.
+    const text = try pack.tok.encode(arena, "Date: 2026-11-30, 09:41 UTC, turn 17 of a long session");
+    var ids = std.ArrayList(u32).empty;
+    defer ids.deinit(a);
+    try ids.appendSlice(a, &.{ open, reminder });
+    try ids.appendSlice(a, text);
+    try std.testing.expect(promptOpensThink(a, &pack.tok, ids.items));
+    // The action instruction's turn writes an opener too and is answered with a bare label: nothing there is a thought.
+    try std.testing.expect(!promptOpensThink(a, &pack.tok, &.{ open, action }));
+    // A turn that closed its block leaves the prompt outside it, whatever follows.
+    try std.testing.expect(!promptOpensThink(a, &pack.tok, &.{ open, close, reminder }));
+    // The reminder's own text never opens a block.
+    try std.testing.expect(!promptOpensThink(a, &pack.tok, &.{ reminder, 'D', 'a', 't', 'e' }));
+    // A reminder LONGER than any fixed window still stands inside the turn's thought: the reach back covers the
+    // turn, so the reminder's length cannot decide the channel.
+    const long = try pack.tok.encode(arena, "Date: 2026-11-30, 09:41 UTC, workspace /workspace/project, " ++
+        "locale en-GB, turn 17 of a long session, model deepseek-v4.1-flash, effort high, tools 0, history 42k tokens. ");
+    var wide = std.ArrayList(u32).empty;
+    defer wide.deinit(a);
+    try wide.appendSlice(a, &.{ open, reminder });
+    for (0..40) |_| try wide.appendSlice(a, long);
+    try std.testing.expect(wide.items.len > 64);
+    try std.testing.expect(promptOpensThink(a, &pack.tok, wide.items));
+    // The reminder turn that CARRIES a quick instruction is answered by the instruction, not by a thought: the task
+    // token is the turn's own tail, so the block the reminder sits inside is cut.
+    const query = pack.tok.specialTokenId("<｜query｜>").?;
+    var tasked = std.ArrayList(u32).empty;
+    defer tasked.deinit(a);
+    try tasked.appendSlice(a, &.{ open, reminder });
+    try tasked.appendSlice(a, text);
+    try tasked.append(a, query);
+    try std.testing.expect(!promptOpensThink(a, &pack.tok, tasked.items));
+    // The next user turn cuts an open block the same way, and the opener the template writes AFTER it reopens one.
+    const user = pack.tok.specialTokenId("<｜User｜>").?;
+    try std.testing.expect(!promptOpensThink(a, &pack.tok, &.{ open, reminder, 'r', user, 'b' }));
+    try std.testing.expect(promptOpensThink(a, &pack.tok, &.{ open, reminder, 'r', user, 'b', user, open }));
+    // The reviewed sequence, token for token: a reminder turn, then a user turn carrying `query`. Whatever the review's
+    // own render ends with (`</think>` and a bare task token, as the encoder writes it), the tail holds no open block.
+    try std.testing.expect(!promptOpensThink(a, &pack.tok, &.{ open, reminder, 'r', user, 'b', query }));
+    try std.testing.expect(!promptOpensThink(a, &pack.tok, &.{ open, close, reminder, 'r', user, 'b', query }));
+}
+
+test "a reminder turn's rendered prompt resolves the bare think protocol, and a variant opener keeps its own closer" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var pack = try tokenizer_mod.packTokenizerForTests(a, arena, "dsv41");
+    defer tokenizer_mod.deinitTestTokenizer(&pack.tok);
+    var cc = chat_mod.ChatConfig{
+        .chat_template = @embedFile("fixtures/dsv41_chat_template.jinja"),
+        .bos_token = null,
+        .eos_token = "<｜end▁of▁sentence｜>",
+        .add_bos_token = false,
+        .allocator = a,
+        .model_type = "deepseek_v41",
+    };
+    try cc.compile();
+    defer cc.dropCompiled();
+    try pack.tok.bindTemplate(cc.printedFacts(), pack.stops, &.{});
+    // The opener spelling a variant render uses is never the plain one, so the scan cannot reach it: Hy4's
+    // `<think:opensource>` reads closed here and keeps the closer its own template writes.
+    const variant = "<｜hy_middle:opensource｜>assistant\n<think:opensource>";
+    try std.testing.expect(!think_tags.promptTailOpensThink(variant));
+    // The render `resolveReasoningProtocol` reads: the template opens the thought and the reminder's turn FILLS it, so
+    // the prompt does not end with the opener and `promptThinkTailClass` would call it closed. The scan sees it open.
+    const msgs = [_]chat_mod.Message{
+        .{ .role = "user", .content = "a" },
+        .{ .role = "latest_reminder", .content = "Date: 2026-11-30, 09:41 UTC" },
+    };
+    const ids = chat_mod.formatChat(a, &pack.tok, &msgs, &cc, null, null, true, null, false) catch |err| switch (err) {
+        // A build that dropped the arch serves no reminder role: the case cannot be rendered here.
+        error.ChatRoleUnknown => return error.SkipZigTest,
+        else => return err,
+    };
+    defer a.free(ids);
+    const n = @min(ids.len, 64);
+    const tail = try pack.tok.decode(arena, ids[ids.len - n ..]);
+    try std.testing.expect(think_tags.promptThinkTailClass(tail) == .none);
+    try std.testing.expect(promptOpensThink(a, &pack.tok, ids));
 }
 
 test "a request a non-Sushi bill refuses for its max_tokens names the max_tokens that fits, and that one is admitted" {

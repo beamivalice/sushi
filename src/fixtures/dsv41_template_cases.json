@@ -892,5 +892,411 @@
   "thinking_mode": "thinking",
   "reasoning_effort": "high",
   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Get weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>What is in the scene?<｜Assistant｜><think></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"scene_summary\">\n\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>3 objects</tool_result>\n\n<tool_result>Paris: sunny, 22C</tool_result><｜Assistant｜><think>"
+ },
+ {
+  "label": "reminder last/chat",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hello"
+   },
+   {
+    "role": "latest_reminder",
+    "content": "remember"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "reasoning_effort": "low",
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜></think><｜latest_reminder｜>remember"
+ },
+ {
+  "label": "reminder last/thinking",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hello"
+   },
+   {
+    "role": "latest_reminder",
+    "content": "remember"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "reasoning_effort": "high",
+  "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>hello<｜Assistant｜><think><｜latest_reminder｜>remember"
+ },
+ {
+  "label": "reminder then assistant/chat",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hello"
+   },
+   {
+    "role": "latest_reminder",
+    "content": "remember"
+   },
+   {
+    "role": "assistant",
+    "content": "yes"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "reasoning_effort": "low",
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜></think><｜latest_reminder｜>rememberyes<｜end▁of▁sentence｜>"
+ },
+ {
+  "label": "reminder then user/chat",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hello"
+   },
+   {
+    "role": "latest_reminder",
+    "content": "remember"
+   },
+   {
+    "role": "user",
+    "content": "next"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "reasoning_effort": "low",
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜></think><｜latest_reminder｜>remember<｜User｜>next<｜Assistant｜></think>"
+ },
+ {
+  "label": "reminder first/chat",
+  "messages": [
+   {
+    "role": "latest_reminder",
+    "content": "remember"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "reasoning_effort": "low",
+  "expected": "<｜begin▁of▁sentence｜><｜latest_reminder｜>remember"
+ },
+ {
+  "label": "two reminders/chat",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hello"
+   },
+   {
+    "role": "latest_reminder",
+    "content": "one"
+   },
+   {
+    "role": "latest_reminder",
+    "content": "two"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "reasoning_effort": "low",
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜></think><｜latest_reminder｜>one<｜latest_reminder｜>two"
+ },
+ {
+  "label": "reminder after assistant/chat",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hello"
+   },
+   {
+    "role": "assistant",
+    "content": "yes"
+   },
+   {
+    "role": "latest_reminder",
+    "content": "remember"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "reasoning_effort": "low",
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜></think>yes<｜end▁of▁sentence｜><｜latest_reminder｜>remember"
+ },
+ {
+  "label": "empty reminder/chat",
+  "messages": [
+   {
+    "role": "latest_reminder",
+    "content": ""
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "reasoning_effort": "low",
+  "expected": "<｜begin▁of▁sentence｜><｜latest_reminder｜>"
+ },
+ {
+  "label": "task action/chat",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hello",
+    "task": "action"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "reasoning_effort": "low",
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜></think><｜action｜>"
+ },
+ {
+  "label": "task action/thinking",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hello",
+    "task": "action"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "reasoning_effort": "high",
+  "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>hello<｜Assistant｜><think><｜action｜>"
+ },
+ {
+  "label": "task query/chat",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hello",
+    "task": "query"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "reasoning_effort": "low",
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>hello<｜query｜>"
+ },
+ {
+  "label": "task query/thinking",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hello",
+    "task": "query"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "reasoning_effort": "high",
+  "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>hello<｜query｜>"
+ },
+ {
+  "label": "task authority/chat",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hello",
+    "task": "authority"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "reasoning_effort": "low",
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>hello<｜authority｜>"
+ },
+ {
+  "label": "task authority/thinking",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hello",
+    "task": "authority"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "reasoning_effort": "high",
+  "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>hello<｜authority｜>"
+ },
+ {
+  "label": "task domain/chat",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hello",
+    "task": "domain"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "reasoning_effort": "low",
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>hello<｜domain｜>"
+ },
+ {
+  "label": "task domain/thinking",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hello",
+    "task": "domain"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "reasoning_effort": "high",
+  "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>hello<｜domain｜>"
+ },
+ {
+  "label": "task title/chat",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "hello",
+    "task": "title"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "reasoning_effort": "low",
+  "expected": "<｜begin▁of▁sentence｜>hello<｜end▁of▁sentence｜><｜title｜>"
+ },
+ {
+  "label": "task title/thinking",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "hello",
+    "task": "title"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "reasoning_effort": "high",
+  "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n</think>hello<｜end▁of▁sentence｜><｜title｜>"
+ },
+ {
+  "label": "task read_url/chat",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hello",
+    "task": "read_url"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "reasoning_effort": "low",
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>hello<｜read_url｜>"
+ },
+ {
+  "label": "task read_url/thinking",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hello",
+    "task": "read_url"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "reasoning_effort": "high",
+  "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>hello<｜read_url｜>"
+ },
+ {
+  "label": "title task then assistant/thinking",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hello"
+   },
+   {
+    "role": "assistant",
+    "content": "reply",
+    "task": "title"
+   },
+   {
+    "role": "assistant",
+    "content": "My Title"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "reasoning_effort": "high",
+  "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>hello<｜Assistant｜><think></think>reply<｜end▁of▁sentence｜><｜title｜>My Title<｜end▁of▁sentence｜>"
+ },
+ {
+  "label": "query task then assistant/chat",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hello",
+    "task": "query"
+   },
+   {
+    "role": "assistant",
+    "content": "search terms"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "reasoning_effort": "low",
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>hello<｜query｜>search terms<｜end▁of▁sentence｜>"
+ },
+ {
+  "label": "query task then system guard/chat",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hello",
+    "task": "query"
+   },
+   {
+    "role": "system",
+    "content": "note"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "reasoning_effort": "low",
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>hello<｜System｜>note<｜Assistant｜></think>"
+ },
+ {
+  "label": "query task then reminder/chat",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hello",
+    "task": "query"
+   },
+   {
+    "role": "latest_reminder",
+    "content": "remember"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "reasoning_effort": "low",
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>hello<｜query｜><｜latest_reminder｜>remember"
+ },
+ {
+  "label": "action task then assistant/chat",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hello",
+    "task": "action"
+   },
+   {
+    "role": "assistant",
+    "content": "yes"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "reasoning_effort": "low",
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜></think><｜action｜>yes<｜end▁of▁sentence｜>"
  }
 ]
