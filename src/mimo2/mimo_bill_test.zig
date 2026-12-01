@@ -109,3 +109,49 @@ test "mimo fp8Scratch guards tail-merge cap cliffs, o_proj width, and non-NAX fa
         try t.expectEqual(bf16_bytes, mimo_bill.fp8Scratch(&cfg, 512).?);
     }
 }
+
+test "mimo Wave-3 producer fusion tightens wired fp8Scratch to unfused o_proj width and guards fallback" {
+    const t = std.testing;
+    const mimo_bill = @import("mimo_bill.zig");
+    const fp8_block = @import("../fp8_block.zig");
+    const fp8_int8_nax = @import("../fp8_int8_nax.zig");
+
+    const saved_bov = fp8_int8_nax.block_override;
+    const saved_bmax = fp8_int8_nax.block_max_m;
+    const saved_ref = fp8_block.reference_route;
+    defer {
+        fp8_int8_nax.block_override = saved_bov;
+        fp8_int8_nax.block_max_m = saved_bmax;
+        fp8_block.reference_route = saved_ref;
+    }
+    fp8_int8_nax.block_override = null;
+    fp8_int8_nax.block_max_m = std.math.maxInt(usize);
+    fp8_block.reference_route = false;
+
+    var fp8_cfg = @import("../bills_fixtures_test.zig").mimoV2FlashBillConfig();
+    fp8_cfg.expert_layout = .mxfp4_individual;
+    fp8_cfg.intermediate_size = 12288;
+
+    const matrix_on = @import("sushi_exl3").device.forceMatrix(true);
+    defer matrix_on.end();
+
+    // Tightened fp8Scratch holds only unfused o_proj INT8 scratch (o_in=8192), strictly < unfused 2x widest_in (12288).
+    const fused_2048 = mimo_bill.fp8Scratch(&fp8_cfg, 2048).?;
+    const fused_4096 = mimo_bill.fp8Scratch(&fp8_cfg, 4096).?;
+    const want_2048 = fp8_int8_nax.scratchBytesBlock(2048, 64 * 128);
+    const want_4096 = fp8_int8_nax.scratchBytesBlock(4096, 64 * 128);
+    const unfused_2x_2048 = 2 * fp8_int8_nax.scratchBytesBlock(2048, fp8_cfg.intermediate_size);
+    try t.expectEqual(want_2048, fused_2048);
+    try t.expectEqual(want_4096, fused_4096);
+    try t.expect(fused_2048 < unfused_2x_2048 / 2);
+
+    // Reference route and tail-merge cliff revert to full BF16 dequant scratch (widest is sliding QKV=14848 > 12288).
+    const qkv_w: u64 = 64 * 192 + 8 * (192 + 128);
+    const bf16_2048 = 2 * @max(@as(u64, fp8_cfg.intermediate_size), qkv_w) * @as(u64, fp8_cfg.hidden_size) * 2;
+    fp8_block.reference_route = true;
+    try t.expectEqual(bf16_2048, mimo_bill.fp8Scratch(&fp8_cfg, 2048).?);
+    fp8_block.reference_route = false;
+
+    fp8_int8_nax.block_max_m = 2048;
+    try t.expectEqual(bf16_2048, mimo_bill.fp8Scratch(&fp8_cfg, 2048).?);
+}

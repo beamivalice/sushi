@@ -9,6 +9,10 @@ const moe_router = @import("../moe_router.zig");
 const Trunk = trunk_mod.Trunk;
 const std = @import("std");
 const fp8_block = @import("../fp8_block.zig");
+const fp8_int8_nax = @import("../fp8_int8_nax.zig");
+const linear_mod = @import("../linear.zig");
+const Linear = linear_mod.Linear;
+const trunk_ops = @import("../trunk_ops.zig");
 const mlx = @import("../mlx.zig");
 const kv_quant = @import("../kv_quant.zig");
 pub const KVQuantConfig = kv_quant.KVQuantConfig;
@@ -707,10 +711,16 @@ pub fn forwardMoeWith(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array) 
     // MiMo: each residual add runs fused with the norm that reads its sum
     // next, so the next layer's input norm arrives with the add.
     const fuse_norms = is_mimo;
+    const allow_prequant = is_prefill and !ctx.arch_ctx.mimo2.verify_rows and
+        ctx.arch_ctx.mimo2.batch_rows == null and self.imatrix == null and trunk_mod.linear_tap == null;
+    const h_shape = [_]c_int{ batch, seq_len, @intCast(cfg.hidden_size) };
+    const fwd_rows: usize = @intCast(@as(i64, batch) * @as(i64, seq_len));
     var carried_normed: mlx.mlx_array = .{ .ctx = null };
     defer if (carried_normed.ctx != null) {
         _ = mlx.mlx_array_free(carried_normed);
     };
+    var carried_qa: ?linear_mod.PreQuantActivation = null;
+    defer if (carried_qa) |qa| qa.deinit();
 
     // DIAGNOSTIC (SUSHI_LAYER_CAP=N): run only the first N layers, so a
     // ms-vs-N sweep separates the forward's per-layer slope from its fixed
@@ -719,18 +729,38 @@ pub fn forwardMoeWith(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array) 
     for (0..layerCap(cfg.num_hidden_layers)) |layer_idx| {
         const li: u32 = @intCast(layer_idx);
         const lw = &ml[layer_idx];
+        const h_dt = mlx.mlx_array_dtype(h);
 
         if (dumping) forward_diag.moe_dump_layer = li;
-        const normed = if (carried_normed.ctx != null) blk: {
-            const c = carried_normed;
-            carried_normed = .{ .ctx = null };
-            break :blk c;
-        } else try self.rmsNorm(h, lw.input_norm);
-        defer _ = mlx.mlx_array_free(normed);
+        const attn_out = blk: {
+            if (carried_qa) |qa| {
+                carried_qa = null;
+                defer qa.deinit();
+                break :blk switch (lw.attn) {
+                    .linear => return error.UnsupportedLinearAttention,
+                    .full => |*fa| try mimoAttnWithPreQuant(self, ctx, qa, &h_shape, fa, li, @intCast(offset), batch, seq_len, is_prefill, &local_prefill_mask, local_decode_mask),
+                };
+            }
+            if (carried_normed.ctx == null and allow_prequant and lw.attn == .full) {
+                const qkv_plan = mimoQkvPreQuantPlan(self, &lw.attn.full, li, fwd_rows, h_shape[2], h_dt);
+                if (qkv_plan != .none) {
+                    if (try qkv_plan.quantizeRmsNorm(self.s, h, lw.input_norm, cfg.rms_norm_eps, false)) |qa| {
+                        defer qa.deinit();
+                        break :blk try mimoAttnWithPreQuant(self, ctx, qa, &h_shape, &lw.attn.full, li, @intCast(offset), batch, seq_len, is_prefill, &local_prefill_mask, local_decode_mask);
+                    }
+                }
+            }
+            const normed = if (carried_normed.ctx != null) inner: {
+                const c = carried_normed;
+                carried_normed = .{ .ctx = null };
+                break :inner c;
+            } else try self.rmsNorm(h, lw.input_norm);
+            defer _ = mlx.mlx_array_free(normed);
 
-        const attn_out = switch (lw.attn) {
-            .linear => return error.UnsupportedLinearAttention,
-            .full => |*fa| try mimoAttnWith(self, ctx, normed, fa, li, @intCast(offset), batch, seq_len, is_prefill, &local_prefill_mask, local_decode_mask),
+            break :blk switch (lw.attn) {
+                .linear => return error.UnsupportedLinearAttention,
+                .full => |*fa| try mimoAttnWith(self, ctx, normed, fa, li, @intCast(offset), batch, seq_len, is_prefill, &local_prefill_mask, local_decode_mask),
+            };
         };
         defer _ = mlx.mlx_array_free(attn_out);
         if (prof) {
@@ -739,56 +769,84 @@ pub fn forwardMoeWith(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array) 
         }
 
         {
-            // Simple residual + post_attn_norm before MLP. The two
-            // are strictly serial (the norm waits on the add, the MLP waits
-            // on the norm), so one kernel does both — see fusedAddRmsNorm.
-            var ff_normed = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(ff_normed);
-            // MiMo's router reads the same normed row widened to f32.
-            var router_x32: mlx.mlx_array = .{ .ctx = null };
-            defer if (router_x32.ctx != null) {
-                _ = mlx.mlx_array_free(router_x32);
-            };
-            const post_fused = if (fuse_norms)
-                try fusedAddRmsNormRouted(self.s, h, attn_out, lw.post_attn_norm, self.scalars.rms_eps_arr)
-            else
-                null;
-            if (post_fused) |fused| {
-                _ = mlx.mlx_array_free(h);
-                h = fused.sum;
-                _ = mlx.mlx_array_free(ff_normed);
-                ff_normed = fused.normed;
-                router_x32 = fused.normed_f32;
-            } else {
-                var h_new = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_add(&h_new, h, attn_out, self.s));
-                _ = mlx.mlx_array_free(h);
-                h = h_new;
-                _ = mlx.mlx_array_free(ff_normed);
-                ff_normed = try self.rmsNorm(h, lw.post_attn_norm);
-            }
-            if (lw.mlp == .moe) moeDumpTensor(self.s, "hin", forward_diag.moe_dump_layer, h);
-            const mlp_out = switch (lw.mlp) {
-                .moe => |*mw| if (is_mimo and self.expert_stream != null)
-                    try self.moeMLPStreamed(ctx, ff_normed, mw, @intCast(layer_idx))
-                else if (router_x32.ctx != null)
-                    try self.moeMLP2(router_x32, ff_normed, mw)
+            const mlp_out = mlp_blk: {
+                if (allow_prequant and lw.mlp == .dense and lw.mlp.dense.gate_up_stack == null) {
+                    const dw = &lw.mlp.dense;
+                    const ff_plan = Linear.sharedPreQuantPlan(self.linearCtx(), &.{ &dw.gate, &dw.up }, fwd_rows, h_shape[2], h_dt);
+                    if (ff_plan != .none) {
+                        if (try ff_plan.quantizeAddRmsNorm(self.s, h, attn_out, lw.post_attn_norm, cfg.rms_norm_eps, false)) |ar| {
+                            defer ar.qa.deinit();
+                            _ = mlx.mlx_array_free(h);
+                            h = ar.sum;
+                            break :mlp_blk try trunk_ops.denseMLPPreQuant(self, ar.qa, &h_shape, dw);
+                        }
+                    }
+                }
+                // Simple residual + post_attn_norm before MLP. The two
+                // are strictly serial (the norm waits on the add, the MLP waits
+                // on the norm), so one kernel does both — see fusedAddRmsNorm.
+                var ff_normed = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(ff_normed);
+                // MiMo's router reads the same normed row widened to f32.
+                var router_x32: mlx.mlx_array = .{ .ctx = null };
+                defer if (router_x32.ctx != null) {
+                    _ = mlx.mlx_array_free(router_x32);
+                };
+                const post_fused = if (fuse_norms)
+                    try fusedAddRmsNormRouted(self.s, h, attn_out, lw.post_attn_norm, self.scalars.rms_eps_arr)
                 else
-                    try self.moeMLP(ff_normed, mw),
-                .dense => |*dw| try self.denseMLP(ff_normed, dw),
+                    null;
+                if (post_fused) |fused| {
+                    _ = mlx.mlx_array_free(h);
+                    h = fused.sum;
+                    _ = mlx.mlx_array_free(ff_normed);
+                    ff_normed = fused.normed;
+                    router_x32 = fused.normed_f32;
+                } else {
+                    var h_new = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_add(&h_new, h, attn_out, self.s));
+                    _ = mlx.mlx_array_free(h);
+                    h = h_new;
+                    _ = mlx.mlx_array_free(ff_normed);
+                    ff_normed = try self.rmsNorm(h, lw.post_attn_norm);
+                }
+                if (lw.mlp == .moe) moeDumpTensor(self.s, "hin", forward_diag.moe_dump_layer, h);
+                break :mlp_blk switch (lw.mlp) {
+                    .moe => |*mw| if (is_mimo and self.expert_stream != null)
+                        try self.moeMLPStreamed(ctx, ff_normed, mw, @intCast(layer_idx))
+                    else if (router_x32.ctx != null)
+                        try self.moeMLP2(router_x32, ff_normed, mw)
+                    else
+                        try self.moeMLP(ff_normed, mw),
+                    .dense => |*dw| try self.denseMLP(ff_normed, dw),
+                };
             };
             defer _ = mlx.mlx_array_free(mlp_out);
 
-            const next_norm = if (layer_idx + 1 < layerCap(cfg.num_hidden_layers)) ml[layer_idx + 1].input_norm else self.final_norm;
-            if (if (fuse_norms) try fusedAddRmsNormUngated(self.s, h, mlp_out, next_norm, self.scalars.rms_eps_arr) else null) |fused| {
-                _ = mlx.mlx_array_free(h);
-                h = fused.sum;
-                carried_normed = fused.normed;
-            } else {
-                var h_next = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_add(&h_next, h, mlp_out, self.s));
-                _ = mlx.mlx_array_free(h);
-                h = h_next;
+            var carried_next = false;
+            if (allow_prequant and layer_idx + 1 < layerCap(cfg.num_hidden_layers) and ml[layer_idx + 1].attn == .full) {
+                const next_plan = mimoQkvPreQuantPlan(self, &ml[layer_idx + 1].attn.full, li + 1, fwd_rows, h_shape[2], mlx.mlx_array_dtype(h));
+                if (next_plan != .none) {
+                    if (try next_plan.quantizeAddRmsNorm(self.s, h, mlp_out, ml[layer_idx + 1].input_norm, cfg.rms_norm_eps, false)) |ar| {
+                        _ = mlx.mlx_array_free(h);
+                        h = ar.sum;
+                        carried_qa = ar.qa;
+                        carried_next = true;
+                    }
+                }
+            }
+            if (!carried_next) {
+                const next_norm = if (layer_idx + 1 < layerCap(cfg.num_hidden_layers)) ml[layer_idx + 1].input_norm else self.final_norm;
+                if (if (fuse_norms) try fusedAddRmsNormUngated(self.s, h, mlp_out, next_norm, self.scalars.rms_eps_arr) else null) |fused| {
+                    _ = mlx.mlx_array_free(h);
+                    h = fused.sum;
+                    carried_normed = fused.normed;
+                } else {
+                    var h_next = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_add(&h_next, h, mlp_out, self.s));
+                    _ = mlx.mlx_array_free(h);
+                    h = h_next;
+                }
             }
         }
 
@@ -887,6 +945,103 @@ pub fn mimoDecodePrep(
 /// optional sink columns. Prefill takes `sushi_attn_pd` at qk 192 / v 128 (sliding
 /// layers with their sinks, sink-free global layers), a packed global decode
 /// `sushi_qkv_mpp`; the rest is native SDPA.
+fn mimoQkvPreQuantPlan(
+    self: *const Trunk,
+    fa: *const FullAttnWeights,
+    layer: u32,
+    rows: usize,
+    k: c_int,
+    dt: mlx.mlx_dtype,
+) linear_mod.PreQuantPlan {
+    if (!mlx.streamIsGpu(self.s) or !verifyQmmNaxAvailable()) return .none;
+    if ((dt != .bfloat16 and dt != .float16) or k <= 0) return .none;
+    if (fa.q == .fp8_block) {
+        if (fp8_block.reference_route or fa.q_w.ctx == null or fa.q_s.ctx == null) return .none;
+        const cfg = &self.config;
+        const h_count = cfg.layerNumHeads(layer);
+        const kv_h = cfg.layerKVHeads(layer);
+        const hd = cfg.layerHeadDim(layer);
+        const vhd = cfg.layerVHeadDim(layer);
+        var split = fp8_block.RowSplit.qkv(h_count * hd, kv_h * hd, kv_h * vhd, @intCast(mlx.getShape(fa.q_s)[0])) catch return .none;
+        split.v_scale = cfg.attention_value_scale;
+        return if (fp8_int8_nax.canProjectBlock(rows, k, dt, fa.q_w, fa.q_s, split)) .fp8_block_g128 else .none;
+    }
+    return Linear.sharedPreQuantPlan(self.linearCtx(), &.{ &fa.q, &fa.k, &fa.v }, rows, k, dt);
+}
+
+fn mimoAttnFinish(
+    self: *Trunk,
+    ctx: *ForwardCtx,
+    proj: [3]mlx.mlx_array,
+    fa: *const FullAttnWeights,
+    layer: u32,
+    offset: c_int,
+    batch: c_int,
+    seq_len: c_int,
+    is_prefill: bool,
+    local_prefill_mask: *mlx.mlx_array,
+    local_decode_mask: mlx.mlx_array,
+) !mlx.mlx_array {
+    const cfg = &self.config;
+    const h_count: c_int = @intCast(cfg.layerNumHeads(layer));
+    const vhd: c_int = @intCast(cfg.layerVHeadDim(layer));
+    const flat_shape = [_]c_int{ batch, seq_len, h_count * vhd };
+    const perm = [_]c_int{ 0, 2, 1, 3 };
+
+    const attn_out = if (ctx.arch_ctx.mimo2.batch_rows) |rows|
+        try mimoBatchRowsAttn(self, rows, ctx.arch_ctx.mimo2.batch_row_offsets, proj, fa, layer, local_decode_mask)
+    else
+        try mimoAttnCore(self, ctx, proj, fa, layer, offset, batch, seq_len, is_prefill, local_prefill_mask, local_decode_mask);
+    defer _ = mlx.mlx_array_free(attn_out);
+
+    var attn_t = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(attn_t);
+    try mlx.check(mlx.mlx_transpose_axes(&attn_t, attn_out, &perm, 4, self.s));
+    var attn_flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(attn_flat);
+    try mlx.check(mlx.mlx_reshape(&attn_flat, attn_t, &flat_shape, 3, self.s));
+    if (self.imatrix) |c| try c.observeLinear(.{ .o_proj = layer }, attn_flat);
+    return self.qmatmul(attn_flat, &fa.o);
+}
+
+pub fn mimoAttnWithPreQuant(
+    self: *Trunk,
+    ctx: *ForwardCtx,
+    qa: linear_mod.PreQuantActivation,
+    x_shape: []const c_int,
+    fa: *const FullAttnWeights,
+    layer: u32,
+    offset: c_int,
+    batch: c_int,
+    seq_len: c_int,
+    is_prefill: bool,
+    local_prefill_mask: *mlx.mlx_array,
+    local_decode_mask: mlx.mlx_array,
+) !mlx.mlx_array {
+    const cfg = &self.config;
+    const h_count: c_int = @intCast(cfg.layerNumHeads(layer));
+    const kv_h: c_int = @intCast(cfg.layerKVHeads(layer));
+    const hd: c_int = @intCast(cfg.layerHeadDim(layer));
+    const vhd: c_int = @intCast(cfg.layerVHeadDim(layer));
+
+    var proj: [3]mlx.mlx_array = .{ .{}, .{}, .{} };
+    defer for (proj) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
+    if (fa.q == .fp8_block) {
+        var split = try fp8_block.RowSplit.qkv(@intCast(h_count * hd), @intCast(kv_h * hd), @intCast(kv_h * vhd), @intCast(mlx.getShape(fa.q_s)[0]));
+        split.v_scale = cfg.attention_value_scale;
+        if (qa != .fp8 or !(try fp8_int8_nax.blockQmmPreQuant(self.s, qa.fp8, x_shape, fa.q_w, fa.q_s, split, &proj))) {
+            return error.PreQuantApplyFailed;
+        }
+    } else {
+        if (!(try Linear.applySharedPreQuant(self.linearCtx(), qa, x_shape, &.{ &fa.q, &fa.k, &fa.v }, &proj))) {
+            return error.PreQuantApplyFailed;
+        }
+    }
+    return mimoAttnFinish(self, ctx, proj, fa, layer, offset, batch, seq_len, is_prefill, local_prefill_mask, local_decode_mask);
+}
+
 pub fn mimoAttnWith(
     self: *Trunk,
     ctx: *ForwardCtx,
@@ -905,8 +1060,6 @@ pub fn mimoAttnWith(
     const kv_h: c_int = @intCast(cfg.layerKVHeads(layer));
     const hd: c_int = @intCast(cfg.layerHeadDim(layer));
     const vhd: c_int = @intCast(cfg.layerVHeadDim(layer));
-    const flat_shape = [_]c_int{ batch, seq_len, h_count * vhd };
-    const perm = [_]c_int{ 0, 2, 1, 3 };
 
     var proj: [3]mlx.mlx_array = .{ .{}, .{}, .{} };
     defer for (proj) |a| {
@@ -918,22 +1071,9 @@ pub fn mimoAttnWith(
         split.v_scale = cfg.attention_value_scale;
         try fp8_block.projectServing(self.s, x, fa.q_w, fa.q_s, split, &proj);
     } else {
-        try @import("../linear.zig").Linear.applyShared(self.linearCtx(), x, &.{ &fa.q, &fa.k, &fa.v }, &proj);
+        try Linear.applyShared(self.linearCtx(), x, &.{ &fa.q, &fa.k, &fa.v }, &proj);
     }
-    const attn_out = if (ctx.arch_ctx.mimo2.batch_rows) |rows|
-        try mimoBatchRowsAttn(self, rows, ctx.arch_ctx.mimo2.batch_row_offsets, proj, fa, layer, local_decode_mask)
-    else
-        try mimoAttnCore(self, ctx, proj, fa, layer, offset, batch, seq_len, is_prefill, local_prefill_mask, local_decode_mask);
-    defer _ = mlx.mlx_array_free(attn_out);
-
-    var attn_t = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(attn_t);
-    try mlx.check(mlx.mlx_transpose_axes(&attn_t, attn_out, &perm, 4, self.s));
-    var attn_flat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(attn_flat);
-    try mlx.check(mlx.mlx_reshape(&attn_flat, attn_t, &flat_shape, 3, self.s));
-    if (self.imatrix) |c| try c.observeLinear(.{ .o_proj = layer }, attn_flat);
-    return self.qmatmul(attn_flat, &fa.o);
+    return mimoAttnFinish(self, ctx, proj, fa, layer, offset, batch, seq_len, is_prefill, local_prefill_mask, local_decode_mask);
 }
 
 /// Rope, KV append and attention of one MiMo layer over the QKV projection `proj`, on

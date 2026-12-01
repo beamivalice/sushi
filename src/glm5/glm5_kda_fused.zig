@@ -476,9 +476,14 @@ pub fn step(s: mlx.mlx_stream, in: Inputs) !?Result {
 }
 
 var post_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var post_quant_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var post_calls: usize = 0;
+var post_quant_calls: usize = 0;
 pub fn postDispatchCount() usize {
     return post_calls;
+}
+pub fn postQuantDispatchCount() usize {
+    return post_quant_calls;
 }
 
 fn postGeometryFits(tokens: c_int, heads: c_int) bool {
@@ -549,6 +554,189 @@ pub fn post(s: mlx.mlx_stream, y: Arr, gate: Arr, norm: Arr, epsilon: f32) !?Arr
     try mlx.check(mlx.mlx_vector_array_get(&out, outputs, 0));
     post_calls += 1;
     return out;
+}
+
+const POST_QUANT_SOURCE: [:0]const u8 =
+    \\const int T = input_shape[1];
+    \\const int H = input_shape[2];
+    \\const int K = H * 128;
+    \\const int t = int(threadgroup_position_in_grid.y);
+    \\const int h = int(threadgroup_position_in_grid.x);
+    \\const uint lane = thread_index_in_simdgroup;
+    \\if (t >= T) {
+    \\  const int64_t xq_off = int64_t(t) * K + int64_t(h) * 128 + int(lane) * 4;
+    \\  ((device uint*)xq)[xq_off / 4] = 0u;
+    \\  if (lane == 0u) {
+    \\    if (WITH_QSUM != 0) {
+    \\      device float* row_xs = xs + int64_t(t) * (2 * H);
+    \\      row_xs[h] = 0.0f;
+    \\      row_xs[H + h] = 0.0f;
+    \\    } else {
+    \\      xs[int64_t(t) * H + h] = 0.0f;
+    \\    }
+    \\  }
+    \\  return;
+    \\}
+    \\const int64_t row = int64_t(t) * H + h;
+    \\float x[4];
+    \\float total = 0.0f;
+    \\#pragma clang loop unroll(full)
+    \\for (int e = 0; e < 4; e++) {
+    \\  x[e] = float(input[row * 128 + 4 * lane + e]);
+    \\  float square = x[e] * x[e];
+    \\  total = square + total;
+    \\}
+    \\total = simd_sum(total);
+    \\const float variance = total * (1.0f / 128.0f);
+    \\const float inv = glm_rsqrt<RSQ_F>(variance + eps[0]);
+    \\bfloat16_t bv[4];
+    \\ushort raw_b[4];
+    \\uint max_ab = 0u;
+    \\int has_nan = 0;
+    \\#pragma clang loop unroll(full)
+    \\for (int e = 0; e < 4; e++) {
+    \\  const uint c = 4 * lane + e;
+    \\  const float normalized = x[e] * inv;
+    \\  const float weighted = normalized * float(weight[c]);
+    \\  const float sigmoid = glm_sigmoid<float, SIG_F>(float(gate[row * 128 + c]));
+    \\  const bfloat16_t val = bfloat16_t(weighted * sigmoid);
+    \\  bv[e] = val;
+    \\  const ushort rb = as_type<ushort>(val);
+    \\  raw_b[e] = rb;
+    \\  const uint ab = uint(rb & 0x7FFFu);
+    \\  has_nan |= int(ab > 0x7F80u);
+    \\  max_ab = max(max_ab, ab);
+    \\}
+    \\#pragma clang loop unroll(full)
+    \\for (short o = 1; o < 32; o *= 2) {
+    \\  max_ab = max(max_ab, simd_shuffle_xor(max_ab, ushort(o)));
+    \\  has_nan |= simd_shuffle_xor(has_nan, ushort(o));
+    \\}
+    \\const bool nan_grp = has_nan != 0;
+    \\const bool finite_grp = !nan_grp && (max_ab < 0x7F80u);
+    \\const bool tiny_grp = finite_grp && (max_ab > 0u) && (max_ab < 0x0E00u);
+    \\float amax = 0.0f;
+    \\float fv_arr[4];
+    \\if (tiny_grp) {
+    \\  amax = (max_ab < 0x0080u)
+    \\      ? (as_type<float>(0x1D000000u) * float(max_ab))
+    \\      : as_type<float>((max_ab + 0x2000u) << 16);
+    \\  #pragma clang loop unroll(full)
+    \\  for (short e = 0; e < 4; e++) {
+    \\    const ushort rb = raw_b[e];
+    \\    const uint ab = uint(rb & 0x7FFFu);
+    \\    const uint sign32 = uint(rb & 0x8000u) << 16;
+    \\    fv_arr[e] = (ab < 0x0080u)
+    \\        ? (as_type<float>(sign32 | 0x1D000000u) * float(ab))
+    \\        : as_type<float>((uint(rb) + 0x2000u) << 16);
+    \\  }
+    \\} else {
+    \\  amax = (max_ab == 0u) ? 0.0f : as_type<float>(max_ab << 16);
+    \\  #pragma clang loop unroll(full)
+    \\  for (short e = 0; e < 4; e++) {
+    \\    fv_arr[e] = float(bv[e]);
+    \\  }
+    \\}
+    \\const float qinv = (finite_grp && amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    \\char4 q4;
+    \\int qsum = 0;
+    \\if (finite_grp) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (short e = 0; e < 4; e++) {
+    \\    const int qv = clamp(int(rint(fv_arr[e] * qinv)), -127, 127);
+    \\    q4[e] = static_cast<char>(qv);
+    \\    qsum += qv;
+    \\  }
+    \\} else {
+    \\  #pragma clang loop unroll(full)
+    \\  for (short e = 0; e < 4; e++) {
+    \\    const float f = fv_arr[e];
+    \\    const int qv = nan_grp ? 0 : (isinf(f) ? (f > 0.0f ? 127 : -127) : 0);
+    \\    q4[e] = static_cast<char>(qv);
+    \\    qsum += qv;
+    \\  }
+    \\}
+    \\if (WITH_QSUM != 0) {
+    \\  qsum = simd_sum(qsum);
+    \\}
+    \\const int64_t xq_off = int64_t(t) * K + int64_t(h) * 128 + int(lane) * 4;
+    \\((device uint*)xq)[xq_off / 4] = as_type<uint>(q4);
+    \\if (lane == 0u) {
+    \\  const float scale = nan_grp ? NAN : (tiny_grp ? -(amax / 127.0f) : (amax / 127.0f));
+    \\  if (WITH_QSUM != 0) {
+    \\    device float* row_xs = xs + int64_t(t) * (2 * H);
+    \\    row_xs[h] = scale;
+    \\    row_xs[H + h] = nan_grp ? NAN : float(qsum);
+    \\  } else {
+    \\    xs[int64_t(t) * H + h] = scale;
+    \\  }
+    \\}
+;
+
+fn postQuantRun(s: mlx.mlx_stream, y: Arr, gate: Arr, norm: Arr, epsilon: f32, comptime with_qsum: bool) !?struct { xq: Arr, xs: Arr, rows: c_int, k: c_int, rpad: c_int } {
+    if (!mlx.streamIsGpu(s) or y.ctx == null or gate.ctx == null or norm.ctx == null or !std.math.isFinite(epsilon) or epsilon <= 0) return null;
+    const sh = mlx.getShape(y);
+    if (sh.len != 4 or sh[0] != 1 or sh[1] <= 0 or sh[2] <= 0 or sh[3] != 128 or
+        !std.mem.eql(c_int, sh, mlx.getShape(gate)) or !std.mem.eql(c_int, &.{128}, mlx.getShape(norm)) or
+        mlx.mlx_array_dtype(y) != .bfloat16 or mlx.mlx_array_dtype(gate) != .bfloat16 or
+        (mlx.mlx_array_dtype(norm) != .bfloat16 and mlx.mlx_array_dtype(norm) != .float32)) return null;
+    if (!postGeometryFits(sh[1], sh[2])) return null;
+    const tokens = sh[1];
+    const heads = sh[2];
+    const k = std.math.mul(c_int, heads, 128) catch return null;
+    const rpad: c_int = std.math.cast(c_int, @divTrunc(@as(i64, tokens) + 63, 64) * 64) orelse return null;
+    const grid_x = std.math.mul(c_int, heads, 32) catch return null;
+    const mode = (try modes(s)) orelse return null;
+    if (post_quant_kernel == null) {
+        const inputs = mlx.mlx_vector_string_new_data(&.{ "input", "gate", "weight", "eps" }, 4);
+        defer _ = mlx.mlx_vector_string_free(inputs);
+        const outputs = mlx.mlx_vector_string_new_data(&.{ "xq", "xs" }, 2);
+        defer _ = mlx.mlx_vector_string_free(outputs);
+        const mk = mlx.mlx_fast_metal_kernel_new("sushi_glm_kda_post_int8", inputs, outputs, POST_QUANT_SOURCE, HEADER, true, false);
+        if (mk.ctx == null) return error.MetalKernelCompileFailed;
+        post_quant_kernel = mk;
+    }
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    if (with_qsum) {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rpad, k }, 2, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rpad, 2 * heads }, 2, .float32));
+    } else {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, rpad, k }, 3, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, rpad, heads }, 3, .float32));
+    }
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, rpad, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SIG_F", @intFromBool(mode.sig_f)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RSQ_F", @intFromBool(mode.rsq_f)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "WITH_QSUM", @intFromBool(with_qsum)));
+    const eps = mlx.mlx_array_new_data(&epsilon, &.{1}, 1, .float32);
+    defer _ = mlx.mlx_array_free(eps);
+    const inputs = mlx.mlx_vector_array_new_data(&.{ y, gate, norm, eps }, 4);
+    defer _ = mlx.mlx_vector_array_free(inputs);
+    var outputs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, post_quant_kernel.?, inputs, cfg, s));
+    var xq = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(xq);
+    var xs = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(xs);
+    try mlx.check(mlx.mlx_vector_array_get(&xq, outputs, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&xs, outputs, 1));
+    post_quant_calls += 1;
+    return .{ .xq = xq, .xs = xs, .rows = tokens, .k = k, .rpad = rpad };
+}
+
+/// Fused KDA norm-gate -> `int8` (affine `GS=128` `(scale, qsum)`), eliminating the `[1, T, H, 128]` BF16 buffer.
+pub fn postQuantAffine(s: mlx.mlx_stream, y: Arr, gate: Arr, norm: Arr, epsilon: f32) !?@import("../affine_int8_nax.zig").QuantizedActivation {
+    const r = (try postQuantRun(s, y, gate, norm, epsilon, true)) orelse return null;
+    return .{ .xq = r.xq, .xs = r.xs, .rows = r.rows, .k = r.k, .rpad = r.rpad, .dtype = .bfloat16, .group_size = 128 };
+}
+
+/// Fused KDA norm-gate -> `int8` (`fp8_block` `GS=128` `scale`), eliminating the `[1, T, H, 128]` BF16 buffer.
+pub fn postQuantFp8(s: mlx.mlx_stream, y: Arr, gate: Arr, norm: Arr, epsilon: f32) !?@import("../fp8_int8_nax.zig").QuantizedActivation {
+    const r = (try postQuantRun(s, y, gate, norm, epsilon, false)) orelse return null;
+    return .{ .xq = r.xq, .xs = r.xs, .batch = 1, .rows = r.rows, .k = r.k, .rpad = r.rpad, .dtype = .bfloat16, .group_size = 128 };
 }
 
 test "GLM KDA fused post preserves staged BF16 output at prefill widths" {
@@ -724,5 +912,45 @@ test "GLM KDA body projects f_b and g_b in kernel with MLX's BF16 GEMV bits" {
             try std.testing.expect(!sameBytes(want.state, other.state));
             try std.testing.expect(!sameBytes(want.y, other.y));
         }
+    }
+}
+
+test "GLM KDA fused postQuantAffine and postQuantFp8 match post + quantizeRows bit-for-bit" {
+    try mlx.requireGpu();
+    if (!@import("../nax_gate.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const Ops = @import("glm5_model.zig").Ops;
+    const affine_int8 = @import("../affine_int8_nax.zig");
+    const fp8_int8 = @import("../fp8_int8_nax.zig");
+    const stream = mlx.gpuStream();
+
+    for ([_]c_int{ 1, 17, 256 }) |rows| {
+        var ops = Ops{ .s = stream };
+        defer ops.deinit();
+        const heads: c_int = if (rows == 256) 16 else 3;
+        const shape = [_]c_int{ 1, rows, heads, 128 };
+        const y = try randn(&ops, &shape, .bfloat16, 0, 0.8, 1201 + @as(u64, @intCast(rows)));
+        const gate = try randn(&ops, &shape, .bfloat16, -0.2, 2.5, 1301 + @as(u64, @intCast(rows)));
+        const norm = try randn(&ops, &.{128}, .bfloat16, 1.0, 0.25, 1401 + @as(u64, @intCast(rows)));
+
+        const bf_post = try ops.own((try post(stream, y, gate, norm, 1e-5)) orelse return error.TestExpectedFusedPost);
+        const flat_post = try ops.reshape(bf_post, &.{ 1, rows, heads * 128 });
+
+        // Affine GS=128: bit-exact xq and xs.
+        const qa_ref = (try affine_int8.quantizeRows(stream, flat_post, 128, false)).?;
+        defer qa_ref.deinit();
+        const before_cnt = postQuantDispatchCount();
+        const qa_got = (try postQuantAffine(stream, y, gate, norm, 1e-5)) orelse return error.TestExpectedFusedPost;
+        defer qa_got.deinit();
+        try std.testing.expectEqual(before_cnt + 1, postQuantDispatchCount());
+        try expectSameBits(try ops.cast(qa_ref.xq, .float32), try ops.cast(qa_got.xq, .float32));
+        try expectSameBits(qa_ref.xs, qa_got.xs);
+
+        // FP8 GS=128: bit-exact xq and xs.
+        const qf_ref = (try fp8_int8.quantizeRowsGs(stream, flat_post, false, 128)).?;
+        defer qf_ref.deinit();
+        const qf_got = (try postQuantFp8(stream, y, gate, norm, 1e-5)) orelse return error.TestExpectedFusedPost;
+        defer qf_got.deinit();
+        try expectSameBits(try ops.cast(qf_ref.xq, .float32), try ops.cast(qf_got.xq, .float32));
+        try expectSameBits(qf_ref.xs, qf_got.xs);
     }
 }

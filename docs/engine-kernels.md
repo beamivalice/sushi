@@ -237,6 +237,30 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
     `M >= 512` with `K >= 1024`, and `mxfp8` gather disabled by default (`mlx_gather_qmm` stays faster). Bypassed under
     `fp8_block.reference_route`, `glm5_model.reference_numerics`, `glm5_model.teacher`, and `dsv41_model.exact_matmul`.
     Eliminates per-layer BF16 dequant transient buffers in the prefill memory bills (`glm5_bill`, `mimo_bill`).
+- Wave-3 INT8 NAX Producer → `int8` Activation Fusion (`src/affine_int8_nax.zig`, `src/fp8_int8_nax.zig`, `src/linear.zig`,
+  `src/trunk_ops.zig`, `src/trunk_moe.zig`, `src/glm5/*`, `src/mimo2/*`; precompiled in `sushi.metallib` + warmed in
+  `warmMlxKernels`): eliminates live BF16/F16 intermediate activation tensors AND standalone `quantizeRows` passes before
+  INT8 NAX GEMMs by fusing activation producers directly into per-group symmetric `int8` + fp32 `(scale[, qsum])`:
+  - **Fused `SwiGLU → int8`** (`sushi_affine_swiglu_int8_quant` for `GS in {64, 128}`, `sushi_fp8_swiglu_int8_quant` for
+    `GS in {32, 128}`, optional `CLAMP` function constant + scalar `limit` for GLM clamped SwiGLU): feeds dense FFN
+    `down_proj` (`trunk_ops.denseMLP`, `glm5_model.DenseMlp`), shared expert `down_proj` (`trunk_moe.moeSharedDown`),
+    and sorted MoE `down_proj` (`trunk_moe.moeMLP2WithRouter`, `glm5_stream.fp8RoutedInt8`) via `qmatmulPreQuant` /
+    `gatherQmmPreQuant` / `blockQmmPreQuant` / `blockGatherPreQuant` / `mxfp8QmmPreQuant` / `mxfp8GatherPreQuant` +
+    `Linear.applyPreQuant`. Eliminates `[M, intermediate]` and `[M * top_k, moe_intermediate]` BF16 buffers.
+  - **Fused `RMSNorm → int8` and `Add + RMSNorm → (sum, int8)`** (`sushi_affine_rmsnorm_int8_quant`,
+    `sushi_affine_add_rmsnorm_int8_quant`, `sushi_fp8_rmsnorm_int8_quant`, `sushi_fp8_add_rmsnorm_int8_quant`): single-pass
+    register-resident for `K <= 4096` (`tg <= 512`, 8 elems/thread) with uniform multi-pass fallback for `K > 4096`. Feeds
+    MiMo-2 QKV (`mimoAttnWithPreQuant`, carried across layers via `Add+RMSNorm -> (sum, qa)`), MiMo-2 dense MLP (`denseMLPPreQuant`),
+    GLM-5 MLA `qa_norm -> (qb, iq)`, GLM-5 dense FFN `norm_ffn -> (gate, up)`, and GLM-5 `headLogits` when all consumers are
+    guaranteed to take INT8 NAX (`Linear.sharedPreQuantPlan`).
+  - **Fused GLM-5 KDA norm-gate → `int8`** (`sushi_glm_kda_post_int8` in `src/glm5/glm5_kda_fused.zig`): maps each 128-dim
+    KDA head (1 simdgroup of 32 lanes × 4 elems) directly onto one `GS=128` quantization group with zero extra barriers,
+    matching `post + quantizeRows` bit-for-bit and eliminating the `[1, T, 64, 128]` BF16 `gated` buffer before KDA `o_proj`.
+  - Preserves exact `tiny_grp` negative-scale subnormal handling, NaN/±Inf semantics, and strict fallback gates
+    (`reference_route`, `reference_numerics`, `teacher`, `linear_tap`, `imatrix`, non-NAX, decode widths). Peak prefill
+    memory reductions are wired into `glm5_bill` (`glm5ProducerFusionSavedBytes` netting routed `qa_act` + shared FP8
+    scratch) and `mimo_bill` (unfused `o_proj`-only `fp8Scratch`). Benchmarked on `shared.int8_producer_fusion` and
+    `glm5.kda_post_fusion`.
 - Qwen4 HC + GDN prefill fusions take the chunk WIDTH as a scalar INPUT.
 - GDN prefill (S >= 64) takes one of three recurrences (`GdnRoute`): stock, blocked-seq, or oMLX's software-pipelined
   kernel (mlx-serve #641; 8 lanes per value row, 12-token blocks prefetched), the route of qwen4_exp on NAX GPUs;

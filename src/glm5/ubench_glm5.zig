@@ -13,6 +13,10 @@ const latent_store = @import("glm5_latent.zig");
 const a6 = @import("glm5_a6_dense_once.zig");
 const dflash_qmm = @import("glm5_dflash_qmm.zig");
 const kda_prework = @import("glm5_kda_prework.zig");
+const kda_fused = @import("glm5_kda_fused.zig");
+const affine_int8_nax = @import("../affine_int8_nax.zig");
+const exl3_ubench = @import("sushi_exl3_ubench");
+const bench_util = exl3_ubench.bench_util;
 
 const shared = @import("../ubench_shared.zig");
 const api = @import("sushi_exl3");
@@ -26,7 +30,7 @@ const Linear = glm.Linear;
 const Scope = attention.Scope;
 const packed_nax = attention.packed_nax;
 
-pub const benches = [_]report.Bench{ verify_qmm, a6_trunk, nax_arms, kda_prefill, mla_decode_attn, mla_chunk_attn, mla_chunk_stages };
+pub const benches = [_]report.Bench{ verify_qmm, a6_trunk, nax_arms, kda_prefill, kda_post_fusion, mla_decode_attn, mla_chunk_attn, mla_chunk_stages };
 
 fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
@@ -849,6 +853,98 @@ pub fn sharedFold(run: *report.Run, s: mlx.mlx_stream, layouts: []const []const 
         const rung: GlmRung = .{ .s = s, .rows = rows, .layers = layers, .sigmoid = sigmoid, .routed = routed[0..layers], .gate = gate[0..layers], .up = up[0..layers], .down = down[0..layers], .ids = ids[0..layers], .scores = scores[0..layers] };
         const label = try std.fmt.allocPrint(run.a, "glm5 bank rows {d}", .{rows});
         try run.interleave(label, &rung, glmSample);
+    }
+}
+
+// ── glm5.kda_post_fusion ────────────────────────────────────────────────
+
+pub const kda_post_fusion: report.Bench = .{
+    .name = "glm5.kda_post_fusion",
+    .scope = .glm5,
+    .what = "GLM-5 KDA norm-gate -> int8 fusion before affine GS=128 o_proj [K=8192,N=4096]: unfused post + quantizeRows + matmul vs fused postQuantAffine + qmatmulPreQuant",
+    .unit = .ms,
+    .steps = 8,
+    .axes = &.{.{ .name = "rows", .values = &.{ "512", "1024", "2048", "4096" } }},
+    .arms = &.{ "unfused", "fused" },
+    .ref = "unfused",
+    .run = runKdaPostFusion,
+};
+
+const KdaPostCtx = struct {
+    rows: c_int,
+    gate: Arr,
+    nw: Arr,
+    w: Arr,
+    sc: Arr,
+    bi: Arr,
+    link_ns: f64,
+};
+
+const KdaPostArm = struct { c: *const KdaPostCtx, fused: bool };
+const KdaPostSample = struct { c: *const KdaPostCtx, y: Arr, steps: usize };
+
+fn kdaPostStep(ka: KdaPostArm, s: mlx.mlx_stream, _: usize, x: Arr) anyerror!Arr {
+    const c = ka.c;
+    const xsh = [_]c_int{ 1, c.rows, 8192 };
+    if (ka.fused) {
+        const qa = (try kda_fused.postQuantAffine(s, x, c.gate, c.nw, 1e-5)) orelse return error.IneligibleInt8;
+        defer qa.deinit();
+        return (try affine_int8_nax.qmatmulPreQuant(s, qa, &xsh, c.w, c.sc, c.bi, 6, 128)) orelse return error.IneligibleInt8;
+    }
+    const gated = (try kda_fused.post(s, x, c.gate, c.nw, 1e-5)) orelse return error.IneligibleInt8;
+    defer _ = mlx.mlx_array_free(gated);
+    var flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(flat);
+    try mlx.check(mlx.mlx_reshape(&flat, gated, &xsh, 3, s));
+    const qa = (try affine_int8_nax.quantizeRows(s, flat, 128, false)) orelse return error.IneligibleInt8;
+    defer qa.deinit();
+    return (try affine_int8_nax.matmulQuantized(s, qa, &xsh, c.w, c.sc, c.bi, 6, 128)) orelse return error.IneligibleInt8;
+}
+
+fn kdaPostSample(smp: KdaPostSample, arm: usize) anyerror!f64 {
+    const ns = try bench_util.chainNs(mlx.gpuStream(), smp.y, smp.steps, KdaPostArm{ .c = smp.c, .fused = arm == 1 }, kdaPostStep);
+    return (@as(f64, @floatFromInt(ns)) - smp.c.link_ns) / @as(f64, @floatFromInt(smp.steps));
+}
+
+fn runKdaPostFusion(run: *report.Run) anyerror!void {
+    const s = mlx.gpuStream();
+    var ops = Ops{ .s = s };
+    defer ops.deinit();
+    const out_lin = try affineBank(&ops, 4096, 8192, 6, 911);
+    const nw = try ops.ones(&.{128}, .bfloat16);
+    try eval(nw);
+
+    for (run.axis("rows")) |rows_text| {
+        const rows_u = try std.fmt.parseInt(usize, rows_text, 10);
+        const rows: c_int = @intCast(rows_u);
+        var y = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(y);
+        var gate = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gate);
+        try mlx.check(mlx.mlx_random_normal(&y, &[_]c_int{ 1, rows, 64, 128 }, 4, .bfloat16, 0, 1.0, .{}, s));
+        try mlx.check(mlx.mlx_random_normal(&gate, &[_]c_int{ 1, rows, 64, 128 }, 4, .bfloat16, 0, 1.0, .{}, s));
+        try evalAll(&.{ y, gate });
+
+        const steps = run.steps(8);
+        var t: [5]u64 = undefined;
+        for (&t) |*v| v.* = try bench_util.chainNs(s, y, steps, {}, bench_util.linkOnly);
+        const ctx = KdaPostCtx{
+            .rows = rows,
+            .gate = gate,
+            .nw = nw,
+            .w = out_lin.w,
+            .sc = out_lin.scales,
+            .bi = out_lin.biases,
+            .link_ns = bench_util.median(&t),
+        };
+        const label = try std.fmt.allocPrint(run.a, "kda_post_aff128 [K=8192,N=4096] M={d}", .{rows_u});
+        try run.interleave(label, KdaPostSample{ .c = &ctx, .y = y, .steps = steps }, kdaPostSample);
+
+        const bf16_bytes: u64 = rows_u * 8192 * 2;
+        const int8_bytes: u64 = affine_int8_nax.scratchBytesForGroup(rows_u, 8192, 128);
+        const mib = 1024.0 * 1024.0;
+        if (run.hasArm("unfused")) try run.metric("unfused", "act_MiB", "MiB", @as(f64, @floatFromInt(bf16_bytes + int8_bytes)) / mib);
+        if (run.hasArm("fused")) try run.metric("fused", "act_MiB", "MiB", @as(f64, @floatFromInt(int8_bytes)) / mib);
     }
 }
 

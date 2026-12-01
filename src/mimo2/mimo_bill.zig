@@ -39,6 +39,9 @@ pub fn decodeRows(config: *const model_mod.ModelConfig) ?u64 {
 
 /// The bf16 copy `fp8_block.project` dequantizes a source FP8 linear into when a forward is wider than its GEMV:
 /// the widest linear's, and one more for the copy MLX's buffer cache still holds when the next linear dequantizes.
+/// On NAX with Wave-3 producer fusion (`SwiGLU -> int8`, `RMSNorm/Add+RMSNorm -> int8`), dense FFN and QKV replace
+/// their live BF16 intermediates (~1.03 B/elem vs 2.0 + 1.03 B/elem), leaving only unfused `o_proj` holding INT8
+/// scratch beside a live BF16 activation.
 pub fn fp8Scratch(config: *const model_mod.ModelConfig, fwd: u64) ?u64 {
     if (!mimo_config.usesSourceTrunk(config) or fwd <= @as(u64, @intCast(fp8_block.gemv_max_rows))) return 0;
     const fp8_int8_nax = @import("../fp8_int8_nax.zig");
@@ -48,13 +51,13 @@ pub fn fp8Scratch(config: *const model_mod.ModelConfig, fwd: u64) ?u64 {
         fp8_int8_nax.takesBlock(fwd_usize) and
         fp8_int8_nax.takesBlock(fwd_usize +| prefill_plan.TAIL_MERGE_MAX))
     {
-        var widest_in: u64 = @max(config.hidden_size, config.intermediate_size);
+        var widest_unfused: u64 = config.hidden_size;
         for (0..config.num_hidden_layers) |i| {
             const l: u32 = @intCast(i);
             const o_in: u64 = @as(u64, config.layerNumHeads(l)) *| config.layerVHeadDim(l);
-            widest_in = @max(widest_in, o_in);
+            widest_unfused = @max(widest_unfused, o_in);
         }
-        return 2 *| fp8_int8_nax.scratchBytesBlock(fwd, widest_in);
+        return fp8_int8_nax.scratchBytesBlock(fwd, widest_unfused);
     }
     var widest: u64 = config.intermediate_size;
     for (0..config.num_hidden_layers) |i| {

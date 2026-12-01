@@ -66,6 +66,89 @@ pub const Ctx = struct {
     wide: bool = false,
 };
 
+/// Pre-quantized activation format consumed directly by `Linear.applyPreQuant` / `Linear.applySharedPreQuant`.
+pub const PreQuantPlan = enum {
+    none,
+    affine_g64,
+    affine_g128,
+    fp8_block_g128,
+    mxfp8_g32,
+
+    pub fn quantizeSwiglu(
+        self: PreQuantPlan,
+        s: mlx.mlx_stream,
+        gate: mlx.mlx_array,
+        up: mlx.mlx_array,
+        grouped_pad: bool,
+        clamp_limit: ?f32,
+    ) !?PreQuantActivation {
+        return switch (self) {
+            .none => null,
+            .affine_g64 => if (try affine_int8_nax.quantizeSwigluRows(s, gate, up, 64, grouped_pad, clamp_limit)) |qa| .{ .affine = qa } else null,
+            .affine_g128 => if (try affine_int8_nax.quantizeSwigluRows(s, gate, up, 128, grouped_pad, clamp_limit)) |qa| .{ .affine = qa } else null,
+            .fp8_block_g128 => if (try fp8_int8_nax.quantizeSwigluRowsGs(s, gate, up, grouped_pad, 128, clamp_limit)) |qa| .{ .fp8 = qa } else null,
+            .mxfp8_g32 => if (try fp8_int8_nax.quantizeSwigluRowsGs(s, gate, up, grouped_pad, 32, clamp_limit)) |qa| .{ .fp8 = qa } else null,
+        };
+    }
+
+    pub fn quantizeRmsNorm(
+        self: PreQuantPlan,
+        s: mlx.mlx_stream,
+        x: mlx.mlx_array,
+        w: mlx.mlx_array,
+        eps: f32,
+        grouped_pad: bool,
+    ) !?PreQuantActivation {
+        return switch (self) {
+            .none => null,
+            .affine_g64 => if (try affine_int8_nax.quantizeRmsNormRows(s, x, w, eps, 64, grouped_pad)) |qa| .{ .affine = qa } else null,
+            .affine_g128 => if (try affine_int8_nax.quantizeRmsNormRows(s, x, w, eps, 128, grouped_pad)) |qa| .{ .affine = qa } else null,
+            .fp8_block_g128 => if (try fp8_int8_nax.quantizeRmsNormRowsGs(s, x, w, eps, grouped_pad, 128)) |qa| .{ .fp8 = qa } else null,
+            .mxfp8_g32 => if (try fp8_int8_nax.quantizeRmsNormRowsGs(s, x, w, eps, grouped_pad, 32)) |qa| .{ .fp8 = qa } else null,
+        };
+    }
+
+    pub fn quantizeAddRmsNorm(
+        self: PreQuantPlan,
+        s: mlx.mlx_stream,
+        a: mlx.mlx_array,
+        b: mlx.mlx_array,
+        w: mlx.mlx_array,
+        eps: f32,
+        grouped_pad: bool,
+    ) !?PreQuantAddRmsNorm {
+        return switch (self) {
+            .none => null,
+            .affine_g64 => if (try affine_int8_nax.quantizeAddRmsNormRows(s, a, b, w, eps, 64, grouped_pad)) |r| .{ .sum = r.sum, .qa = .{ .affine = r.qa } } else null,
+            .affine_g128 => if (try affine_int8_nax.quantizeAddRmsNormRows(s, a, b, w, eps, 128, grouped_pad)) |r| .{ .sum = r.sum, .qa = .{ .affine = r.qa } } else null,
+            .fp8_block_g128 => if (try fp8_int8_nax.quantizeAddRmsNormRowsGs(s, a, b, w, eps, grouped_pad, 128)) |r| .{ .sum = r.sum, .qa = .{ .fp8 = r.qa } } else null,
+            .mxfp8_g32 => if (try fp8_int8_nax.quantizeAddRmsNormRowsGs(s, a, b, w, eps, grouped_pad, 32)) |r| .{ .sum = r.sum, .qa = .{ .fp8 = r.qa } } else null,
+        };
+    }
+};
+
+pub const PreQuantActivation = union(enum) {
+    affine: affine_int8_nax.QuantizedActivation,
+    fp8: fp8_int8_nax.QuantizedActivation,
+
+    pub fn deinit(self: PreQuantActivation) void {
+        switch (self) {
+            .affine => |qa| qa.deinit(),
+            .fp8 => |qa| qa.deinit(),
+        }
+    }
+};
+
+pub const PreQuantAddRmsNorm = struct {
+    sum: mlx.mlx_array,
+    qa: PreQuantActivation,
+
+    pub fn deinit(self: PreQuantAddRmsNorm) void {
+        _ = mlx.mlx_array_free(self.sum);
+        self.qa.deinit();
+    }
+};
+
 pub const Linear = union(enum) {
     /// No weight bound: an absent projection, or a weight struct nobody bound.
     absent,
@@ -305,6 +388,97 @@ pub const Linear = union(enum) {
             out.* = try lin.apply(ctx, x);
             done += 1;
         }
+    }
+
+    /// Returns the INT8 NAX pre-quantized activation format this linear is guaranteed to consume
+    /// directly without falling back to BF16, or `.none` when ineligible.
+    pub fn preQuantPlan(self: *const Linear, ctx: Ctx, rows: usize, k: c_int, dt: mlx.mlx_dtype, shared: bool) PreQuantPlan {
+        if (!mlx.streamIsGpu(ctx.s) or !nax_gate.verifyQmmNaxAvailable()) return .none;
+        if ((dt != .bfloat16 and dt != .float16) or k <= 0) return .none;
+        return switch (self.*) {
+            .fp8_block => |f| blk: {
+                if (fp8_block.reference_route or f.w.ctx == null) break :blk .none;
+                const wsh = mlx.getShape(f.w);
+                if (wsh.len != 2 or wsh[0] <= 0) break :blk .none;
+                break :blk if (fp8_int8_nax.canProjectBlock(rows, k, dt, f.w, f.s, fp8_block.RowSplit.dense(@intCast(wsh[0]))))
+                    .fp8_block_g128
+                else
+                    .none;
+            },
+            .affine => |*a| blk: {
+                const qp = a.solve(ctx.config, @intCast(k)) catch break :blk .none;
+                if (!fp8_block.reference_route and isMxfp8Compat(qp, a)) {
+                    break :blk if (fp8_int8_nax.canMatmulMxfp8(rows, k, dt, a.w, a.s)) .mxfp8_g32 else .none;
+                }
+                if (a.b.ctx != null and qp.mode == .affine and
+                    affine_int8_nax.canMatmulPreQuant(rows, k, dt, a.w, a.s, a.b, qp.bits, qp.group_size, shared))
+                {
+                    break :blk if (qp.group_size == 128) .affine_g128 else .affine_g64;
+                }
+                break :blk .none;
+            },
+            .absent, .dense, .trellis => .none,
+        };
+    }
+
+    /// Returns a shared `PreQuantPlan` ONLY when EVERY linear in `linears` consumes that exact format.
+    pub fn sharedPreQuantPlan(ctx: Ctx, linears: []const *const Linear, rows: usize, k: c_int, dt: mlx.mlx_dtype) PreQuantPlan {
+        if (linears.len == 0) return .none;
+        const shared = linears.len >= 2;
+        const plan = linears[0].preQuantPlan(ctx, rows, k, dt, shared);
+        if (plan == .none) return .none;
+        for (linears[1..]) |lin| {
+            if (lin.preQuantPlan(ctx, rows, k, dt, true) != plan) return .none;
+        }
+        return plan;
+    }
+
+    /// Project a pre-quantized INT8 activation directly through this linear with zero BF16 activation
+    /// materialization and zero standalone `quantizeRows` dispatch.
+    pub fn applyPreQuant(self: *const Linear, ctx: Ctx, qa: PreQuantActivation, x_shape: []const c_int) !?mlx.mlx_array {
+        if (x_shape.len < 2 or x_shape.len > 8) return null;
+        const k = x_shape[x_shape.len - 1];
+        if (k <= 0) return null;
+        return switch (self.*) {
+            .fp8_block => |f| blk: {
+                if (fp8_block.reference_route or qa != .fp8 or f.w.ctx == null) break :blk null;
+                const wsh = mlx.getShape(f.w);
+                if (wsh.len != 2 or wsh[0] <= 0) break :blk null;
+                var one: [1]mlx.mlx_array = .{.{}};
+                if (try fp8_int8_nax.blockQmmPreQuant(ctx.s, qa.fp8, x_shape, f.w, f.s, fp8_block.RowSplit.dense(@intCast(wsh[0])), &one)) {
+                    break :blk one[0];
+                }
+                break :blk null;
+            },
+            .affine => |*a| blk: {
+                const qp = a.solve(ctx.config, @intCast(k)) catch break :blk null;
+                if (!fp8_block.reference_route and isMxfp8Compat(qp, a)) {
+                    if (qa != .fp8) break :blk null;
+                    break :blk try fp8_int8_nax.mxfp8QmmPreQuant(ctx.s, qa.fp8, x_shape, a.w, a.s);
+                }
+                if (qa != .affine or a.b.ctx == null or qp.mode != .affine) break :blk null;
+                break :blk try affine_int8_nax.qmatmulPreQuant(ctx.s, qa.affine, x_shape, a.w, a.s, a.b, qp.bits, qp.group_size);
+            },
+            .absent, .dense, .trellis => null,
+        };
+    }
+
+    /// Project multiple sibling linears from a single pre-quantized INT8 activation.
+    pub fn applySharedPreQuant(ctx: Ctx, qa: PreQuantActivation, x_shape: []const c_int, linears: []const *const Linear, outs: []mlx.mlx_array) !bool {
+        std.debug.assert(linears.len == outs.len);
+        var done: usize = 0;
+        errdefer for (outs[0..done]) |o| {
+            _ = mlx.mlx_array_free(o);
+        };
+        for (linears, outs) |lin, *out| {
+            const y = (try lin.applyPreQuant(ctx, qa, x_shape)) orelse {
+                for (outs[0..done]) |o| _ = mlx.mlx_array_free(o);
+                return false;
+            };
+            out.* = y;
+            done += 1;
+        }
+        return true;
     }
 
     pub const AffinePrefillKind = enum { none, int8_nax, dq_fallback };
@@ -1076,4 +1250,73 @@ test "linear: affinePrefillInfo classifies {4,5,6,8}-bit gs={64,128}, narrow/unc
     const mxfp_lin = try Linear.bind(&mxfp_cfg, mx_w, mx_s, none);
     try testing.expectEqual(Linear.AffinePrefillKind.none, mxfp_lin.affinePrefillInfo(&mxfp_cfg, 128).kind);
     try testing.expectEqual(@as(u64, 0), mxfp_lin.scratchBytes(.{ .s = s, .config = &mxfp_cfg }, 2048, 128, 128));
+}
+
+test "linear: PreQuantPlan and applyPreQuant/applySharedPreQuant match apply across affine, fp8_block, and mxfp8" {
+    try mlx.requireGpu();
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x90A1);
+    const rnd = prng.random();
+    const none = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(none);
+
+    const m: c_int = 256;
+    const k: c_int = 1024;
+    const n: c_int = 512;
+    const x = try randBf16(rnd, &.{ 1, m, k }, 1.5, s);
+    defer _ = mlx.mlx_array_free(x);
+    const nw = try randBf16(rnd, &.{k}, 1.0, s);
+    defer _ = mlx.mlx_array_free(nw);
+    var normed = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(normed);
+    try mlx.check(mlx.mlx_fast_rms_norm(&normed, x, nw, 1e-6, s));
+
+    // 1. Affine GS=64 shared PreQuant.
+    const cfg64 = ModelConfig{ .quant_bits = 4, .quant_group_size = 64, .quant_mode = .affine };
+    const ctx64: Ctx = .{ .s = s, .config = &cfg64 };
+    const qa0 = try quantizeTestAffine(rnd, n, k, 4, 64, s);
+    defer for (qa0) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const qa1 = try quantizeTestAffine(rnd, n, k, 4, 64, s);
+    defer for (qa1) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const la0 = try Linear.bind(&cfg64, qa0[0], qa0[1], qa0[2]);
+    const la1 = try Linear.bind(&cfg64, qa1[0], qa1[1], qa1[2]);
+    const plan64 = Linear.sharedPreQuantPlan(ctx64, &.{ &la0, &la1 }, @intCast(m), k, .bfloat16);
+    try testing.expectEqual(PreQuantPlan.affine_g64, plan64);
+    const qact64 = (try plan64.quantizeRmsNorm(s, x, nw, 1e-6, false)).?;
+    defer qact64.deinit();
+    var pq_outs: [2]mlx.mlx_array = undefined;
+    try testing.expect(try Linear.applySharedPreQuant(ctx64, qact64, &.{ 1, m, k }, &.{ &la0, &la1 }, &pq_outs));
+    defer for (pq_outs) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    var ref_outs: [2]mlx.mlx_array = undefined;
+    try Linear.applyShared(ctx64, normed, &.{ &la0, &la1 }, &ref_outs);
+    defer for (ref_outs) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    for (0..2) |i| {
+        const gf = try @import("test_support.zig").evalToF32(testing.allocator, pq_outs[i], @intCast(m * n), s);
+        defer testing.allocator.free(gf);
+        const rf = try @import("test_support.zig").evalToF32(testing.allocator, ref_outs[i], @intCast(m * n), s);
+        defer testing.allocator.free(rf);
+        var num: f64 = 0;
+        var den: f64 = 0;
+        for (gf, rf) |g_v, r_v| {
+            const d: f64 = @as(f64, g_v) - @as(f64, r_v);
+            num += d * d;
+            den += @as(f64, r_v) * @as(f64, r_v);
+        }
+        try testing.expect(@sqrt(num / @max(den, 1e-12)) < 1e-3);
+    }
+
+    // 2. Mixed affine + dense must decline sharedPreQuantPlan.
+    const wd = try randBf16(rnd, &.{ k, n }, 0.2, s);
+    defer _ = mlx.mlx_array_free(wd);
+    const ld = try Linear.bind(&cfg64, wd, none, none);
+    try testing.expectEqual(PreQuantPlan.none, Linear.sharedPreQuantPlan(ctx64, &.{ &la0, &ld }, @intCast(m), k, .bfloat16));
 }

@@ -549,37 +549,11 @@ pub const SWIGLU_SOURCE =
     \\y[i] = act * up[i];
 ;
 
-/// `mlx_sigmoid` tabulated over every 16-bit float pattern, by dtype.
-var swiglu_sig_tables: @import("sushi_exl3").side_cache.SideCache(mlx.mlx_dtype, 2) = .{};
-
 /// The sigmoid of every 16-bit pattern of `dt`, made once a process on each side: an array belongs to the side that
-/// made it (MLX's streams or the engine's).
+/// made it (MLX's streams or the engine's). Shares one `SideCache` with `affine_int8_nax` so Cooler pre-warm and
+/// `side_cache.dropAll(1)` manage both `sushi_swiglu` and fused `SwiGLU -> int8` together.
 pub fn swigluSigTable(s: mlx.mlx_stream, dt: mlx.mlx_dtype, allocator: std.mem.Allocator) !mlx.mlx_array {
-    const side: u1 = @intFromBool(mlx.engine.isStream(s));
-    if (dt != .bfloat16 and dt != .float16) return error.UnsupportedSwigluDtype;
-    if (swiglu_sig_tables.get(side, dt)) |t| return t;
-
-    const N: usize = 1 << 16;
-    const buf = try allocator.alloc(f32, N);
-    defer allocator.free(buf);
-    // Every 16-bit pattern, widened to the f32 that converts back to it
-    // EXACTLY, so the astype below is a relabel and not a rounding.
-    for (buf, 0..) |*v, i| v.* = switch (dt) {
-        .bfloat16 => @bitCast(@as(u32, @intCast(i)) << 16),
-        else => @floatCast(@as(f16, @bitCast(@as(u16, @intCast(i))))),
-    };
-    const sh = [_]c_int{@intCast(N)};
-    const v32 = try mlx.newData(buf.ptr, &sh, .float32);
-    defer _ = mlx.mlx_array_free(v32);
-    var vals = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(vals);
-    try mlx.check(mlx.mlx_astype(&vals, v32, dt, s));
-    var table = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(table);
-    try mlx.check(mlx.mlx_sigmoid(&table, vals, s));
-    // Materialize now: the table outlives every graph that reads it.
-    try mlx.check(mlx.mlx_array_eval(table));
-    return swiglu_sig_tables.put(side, dt, table);
+    return @import("affine_int8_nax.zig").swigluSigTable(s, dt, allocator);
 }
 
 var swiglu_kernel: ?mlx.mlx_fast_metal_kernel = null;

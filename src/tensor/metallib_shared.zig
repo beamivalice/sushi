@@ -1417,12 +1417,70 @@ const static_specs = [_]KernelSpec{
         .fc_filter = vqmmNaxFcFilter,
     },
 
-    // ── src/affine_int8_nax.zig (4 kernels, 2 NAX) ──
+    // ── src/affine_int8_nax.zig (7 kernels, 2 NAX) ──
     .{
         .name = "sushi_affine_int8_quant",
         .source = if (custom.is_codegen) affine_int8.QUANT_SOURCE else "",
         .inputs = &.{.{ .name = "x", .ty = par("T") }},
         .outputs = &.{
+            .{ .name = "xq", .ty = fix(.int8) },
+            .{ .name = "xs", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "GS", .kind = .fc_int, .ints = &.{ 64, 128 } },
+        },
+    },
+    .{
+        .name = "sushi_affine_swiglu_int8_quant",
+        .header = if (custom.is_codegen) affine_int8.QUANT_HEADER else "",
+        .source = if (custom.is_codegen) affine_int8.SWIGLU_QUANT_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "gate", .ty = par("T") },
+            .{ .name = "up", .ty = par("T") },
+            .{ .name = "sigtab", .ty = par("T") },
+            .{ .name = "limit", .ty = fix(.float32), .scalar = true },
+        },
+        .outputs = &.{
+            .{ .name = "xq", .ty = fix(.int8) },
+            .{ .name = "xs", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "GS", .kind = .fc_int, .ints = &.{ 64, 128 } },
+            .{ .name = "CLAMP", .kind = .fc_bool },
+        },
+    },
+    .{
+        .name = "sushi_affine_rmsnorm_int8_quant",
+        .header = if (custom.is_codegen) affine_int8.QUANT_HEADER else "",
+        .source = if (custom.is_codegen) affine_int8.RMSNORM_QUANT_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = par("T") },
+            .{ .name = "w", .ty = par("T") },
+            .{ .name = "eps", .ty = fix(.float32), .scalar = true },
+        },
+        .outputs = &.{
+            .{ .name = "xq", .ty = fix(.int8) },
+            .{ .name = "xs", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "GS", .kind = .fc_int, .ints = &.{ 64, 128 } },
+        },
+    },
+    .{
+        .name = "sushi_affine_add_rmsnorm_int8_quant",
+        .header = if (custom.is_codegen) affine_int8.QUANT_HEADER else "",
+        .source = if (custom.is_codegen) affine_int8.ADD_RMSNORM_QUANT_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "a", .ty = par("T") },
+            .{ .name = "b", .ty = par("T") },
+            .{ .name = "w", .ty = par("T") },
+            .{ .name = "eps", .ty = fix(.float32), .scalar = true },
+        },
+        .outputs = &.{
+            .{ .name = "sum", .ty = par("T") },
             .{ .name = "xq", .ty = fix(.int8) },
             .{ .name = "xs", .ty = fix(.float32) },
         },
@@ -1486,12 +1544,70 @@ const static_specs = [_]KernelSpec{
         },
     },
 
-    // ── src/fp8_int8_nax.zig (7 kernels, 5 NAX) ──
+    // ── src/fp8_int8_nax.zig (10 kernels, 5 NAX) ──
     .{
         .name = "sushi_fp8_int8_quant",
         .source = if (custom.is_codegen) fp8_int8.QUANT_SOURCE else "",
         .inputs = &.{.{ .name = "x", .ty = par("T") }},
         .outputs = &.{
+            .{ .name = "xq", .ty = fix(.int8) },
+            .{ .name = "xs", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "GS", .kind = .fc_int, .ints = &.{ 32, 128 } },
+        },
+    },
+    .{
+        .name = "sushi_fp8_swiglu_int8_quant",
+        .header = if (custom.is_codegen) fp8_int8.QUANT_HEADER else "",
+        .source = if (custom.is_codegen) fp8_int8.SWIGLU_QUANT_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "gate", .ty = par("T") },
+            .{ .name = "up", .ty = par("T") },
+            .{ .name = "sigtab", .ty = par("T") },
+            .{ .name = "limit", .ty = fix(.float32), .scalar = true },
+        },
+        .outputs = &.{
+            .{ .name = "xq", .ty = fix(.int8) },
+            .{ .name = "xs", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "GS", .kind = .fc_int, .ints = &.{ 32, 128 } },
+            .{ .name = "CLAMP", .kind = .fc_bool },
+        },
+    },
+    .{
+        .name = "sushi_fp8_rmsnorm_int8_quant",
+        .header = if (custom.is_codegen) fp8_int8.QUANT_HEADER else "",
+        .source = if (custom.is_codegen) fp8_int8.RMSNORM_QUANT_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = par("T") },
+            .{ .name = "w", .ty = par("T") },
+            .{ .name = "eps", .ty = fix(.float32), .scalar = true },
+        },
+        .outputs = &.{
+            .{ .name = "xq", .ty = fix(.int8) },
+            .{ .name = "xs", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "GS", .kind = .fc_int, .ints = &.{ 32, 128 } },
+        },
+    },
+    .{
+        .name = "sushi_fp8_add_rmsnorm_int8_quant",
+        .header = if (custom.is_codegen) fp8_int8.QUANT_HEADER else "",
+        .source = if (custom.is_codegen) fp8_int8.ADD_RMSNORM_QUANT_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "a", .ty = par("T") },
+            .{ .name = "b", .ty = par("T") },
+            .{ .name = "w", .ty = par("T") },
+            .{ .name = "eps", .ty = fix(.float32), .scalar = true },
+        },
+        .outputs = &.{
+            .{ .name = "sum", .ty = par("T") },
             .{ .name = "xq", .ty = fix(.int8) },
             .{ .name = "xs", .ty = fix(.float32) },
         },

@@ -360,23 +360,21 @@ fn fp8RoutedInt8(
     const x_flat = try ops.reshape(x, &.{ bs_b * bs_s, hidden });
     const x_rep = try ops.reshape(try ops.take(x_flat, lhs_arr, 0), &.{ total_i, 1, hidden });
 
-    var gu_pair: [2]Arr = .{ .{}, .{} };
-    if (!(try fp8_int8.gatherBlockPairMatmul(ops.s, x_rep, sorted_arr, parts[0], parts[1], parts[2], parts[3], true, &gu_pair))) {
-        return null;
-    }
-    errdefer if (gu_pair[1].ctx != null) {
-        _ = mlx.mlx_array_free(gu_pair[1]);
+    const offsets = try fp8_int8.gatherOffsets(ops.s, sorted_arr, total_i, n);
+    defer _ = mlx.mlx_array_free(offsets);
+    const qa_act = blk: {
+        const qa_x = (try fp8_int8.quantizeRowsGs(ops.s, x_rep, true, 128)) orelse return null;
+        defer qa_x.deinit();
+        const g_raw = (try fp8_int8.blockGatherPreQuant(ops.s, qa_x, offsets, parts[0], parts[1])) orelse return null;
+        defer _ = mlx.mlx_array_free(g_raw);
+        const u_raw = (try fp8_int8.blockGatherPreQuant(ops.s, qa_x, offsets, parts[2], parts[3])) orelse return null;
+        defer _ = mlx.mlx_array_free(u_raw);
+        const clamp_opt: ?f32 = if (limit > 0 and std.math.isFinite(limit)) limit else null;
+        break :blk (try fp8_int8.quantizeSwigluRowsGs(ops.s, g_raw, u_raw, true, 128, clamp_opt)) orelse return null;
     };
-    const g = try ops.own(gu_pair[0]);
-    const u_raw = gu_pair[1];
-    gu_pair[1] = .{};
-    const u = try ops.own(u_raw);
+    defer qa_act.deinit();
 
-    const hi = try ops.scalar(limit, .bfloat16);
-    const lo = try ops.scalar(-limit, .bfloat16);
-    const act = try ops.binary(.mul, try ops.silu(try ops.binary(.min, g, hi)), try ops.binary(.max, try ops.binary(.min, u, hi), lo));
-
-    const y_sorted = try ops.own((try fp8_int8.gatherBlockMatmul(ops.s, act, parts[4], parts[5], sorted_arr, true)) orelse return null);
+    const y_sorted = try ops.own((try fp8_int8.blockGatherPreQuant(ops.s, qa_act, offsets, parts[4], parts[5])) orelse return null);
     const y_unsorted = try ops.take(try ops.reshape(y_sorted, &.{ total_i, hidden }), inv_arr, 0);
     const y4 = try ops.reshape(y_unsorted, &.{ bs_b, bs_s, @intCast(topk), hidden });
     const weights = try ops.reshape(scores, &.{ bs_b, bs_s, @intCast(topk), 1 });

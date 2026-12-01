@@ -6,6 +6,7 @@ const model = @import("../model.zig");
 const primitive = @import("glm5_next.zig");
 const Arr = mlx.mlx_array;
 const fp8_block = @import("../fp8_block.zig");
+const fp8_int8_nax = @import("../fp8_int8_nax.zig");
 const affine_int8_nax = @import("../affine_int8_nax.zig");
 
 /// Every GLM fast kernel defers to its reference arm.
@@ -34,6 +35,11 @@ pub fn naxArms() bool {
 /// Disabled in reference/teacher modes, on non-NAX GPUs, or when `affine_int8_nax.override == false`.
 pub fn int8NaxEnabled() bool {
     return !reference_numerics and !teacher and affine_int8_nax.enabled() and naxArms();
+}
+
+/// Whether GLM prefill routes FP8 block-128 projections through zero-copy INT8 NAX by default.
+pub fn fp8Int8NaxEnabled() bool {
+    return !reference_numerics and !teacher and !fp8_block.reference_route and fp8_int8_nax.blockEnabled() and naxArms();
 }
 
 fn shapeRows(xs: []const c_int) ?usize {
@@ -125,6 +131,20 @@ pub const Linear = struct {
         return self.kind == .dense_bf16;
     }
 
+    pub const PreQuantKind = enum { none, affine_g128, fp8_g128 };
+
+    pub const PreQuantAct = union(enum) {
+        affine: affine_int8_nax.QuantizedActivation,
+        fp8: fp8_int8_nax.QuantizedActivation,
+
+        pub fn deinit(self: PreQuantAct) void {
+            switch (self) {
+                .affine => |qa| qa.deinit(),
+                .fp8 => |qa| qa.deinit(),
+            }
+        }
+    };
+
     fn canUseInt8Nax(self: Linear, xs: []const c_int, x_dtype: mlx.mlx_dtype, rows: usize) bool {
         if (!int8NaxEnabled() or rows < affine_int8_nax.MIN_M or xs.len < 2) return false;
         if (self.kind != .affine_a6 and self.kind != .affine) return false;
@@ -134,14 +154,105 @@ pub const Linear = struct {
         return affine_int8_nax.weightEligibleFor(self.w, self.scales, self.biases, x_dtype, bits, 128, xs[xs.len - 1]);
     }
 
+    /// Returns the INT8 NAX pre-quantized format this linear is guaranteed to consume directly, or `.none`.
+    pub fn preQuantKind(self: Linear, s: mlx.mlx_stream, rows: usize, k: c_int, x_dtype: mlx.mlx_dtype, shared: bool) PreQuantKind {
+        if (linear_tap != null or !mlx.streamIsGpu(s) or k <= 0 or @mod(k, 128) != 0) return .none;
+        if (x_dtype != .bfloat16 and x_dtype != .float16) return .none;
+        return switch (self.kind) {
+            .fp8 => if (fp8Int8NaxEnabled() and self.output > 0 and
+                fp8_int8_nax.canProjectBlock(rows, k, x_dtype, self.w, self.scales, fp8_block.RowSplit.dense(@intCast(self.output))))
+                .fp8_g128
+            else
+                .none,
+            .affine_a6, .affine => if (int8NaxEnabled() and self.bits > 0 and
+                affine_int8_nax.canMatmulPreQuant(rows, k, x_dtype, self.w, self.scales, self.biases, @intCast(self.bits), 128, shared))
+                .affine_g128
+            else
+                .none,
+            .dense_bf16, .dense => .none,
+        };
+    }
+
+    /// Returns a shared `PreQuantKind` only if EVERY linear in `linears` consumes that exact format.
+    pub fn sharedPreQuantKind(s: mlx.mlx_stream, linears: []const Linear, rows: usize, k: c_int, x_dtype: mlx.mlx_dtype) PreQuantKind {
+        if (linears.len == 0) return .none;
+        const shared = linears.len >= 2;
+        const first = linears[0].preQuantKind(s, rows, k, x_dtype, shared);
+        if (first == .none) return .none;
+        for (linears[1..]) |lin| {
+            if (lin.preQuantKind(s, rows, k, x_dtype, true) != first) return .none;
+        }
+        return first;
+    }
+
+    /// Project a pre-quantized `int8` activation directly through this linear (zero BF16 middleman).
+    pub fn applyPreQuant(self: Linear, ops: *Ops, qa: PreQuantAct, x_shape: []const c_int) !?Arr {
+        if (linear_tap != null) return null;
+        return switch (self.kind) {
+            .fp8 => blk: {
+                if (!fp8Int8NaxEnabled() or qa != .fp8 or self.output <= 0) break :blk null;
+                var one: [1]Arr = .{.{}};
+                if (try fp8_int8_nax.blockQmmPreQuant(ops.s, qa.fp8, x_shape, self.w, self.scales, fp8_block.RowSplit.dense(@intCast(self.output)), &one)) {
+                    break :blk try ops.own(one[0]);
+                }
+                break :blk null;
+            },
+            .affine_a6, .affine => blk: {
+                if (!int8NaxEnabled() or qa != .affine or self.bits <= 0) break :blk null;
+                if (try affine_int8_nax.qmatmulPreQuant(ops.s, qa.affine, x_shape, self.w, self.scales, self.biases, @intCast(self.bits), 128)) |y| {
+                    break :blk try ops.own(y);
+                }
+                break :blk null;
+            },
+            .dense_bf16, .dense => null,
+        };
+    }
+
+    /// Project sibling linears directly from a single pre-quantized `int8` activation.
+    pub fn applySharedPreQuant(ops: *Ops, qa: PreQuantAct, x_shape: []const c_int, linears: []const Linear, outs: []Arr) !bool {
+        std.debug.assert(linears.len == outs.len);
+        for (linears, 0..) |lin, i| {
+            outs[i] = (try lin.applyPreQuant(ops, qa, x_shape)) orelse return false;
+        }
+        return true;
+    }
+
     /// Project one activation through sibling linears, quantizing `x` once for all eligible affine g128
-    /// prefill projections when zero-copy INT8 NAX is active.
+    /// or FP8 block-128 prefill projections when zero-copy INT8 NAX is active.
     pub fn applyShared(ops: *Ops, x: Arr, linears: []const Linear, outs: []Arr) !void {
-        if (int8NaxEnabled() and linear_tap == null and mlx.streamIsGpu(ops.s) and x.ctx != null and linears.len >= 2) {
+        if (linear_tap == null and mlx.streamIsGpu(ops.s) and x.ctx != null and linears.len >= 2) {
             const xs = mlx.getShape(x);
             if (shapeRows(xs)) |rows| {
-                if (rows >= affine_int8_nax.MIN_M) {
-                    const x_dtype = mlx.mlx_array_dtype(x);
+                const k = xs[xs.len - 1];
+                const x_dtype = mlx.mlx_array_dtype(x);
+                if (fp8Int8NaxEnabled() and fp8_int8_nax.takesBlock(rows) and (x_dtype == .bfloat16 or x_dtype == .float16) and @mod(k, 64) == 0) {
+                    var mask: u32 = 0;
+                    var count: usize = 0;
+                    for (linears, 0..) |lin, i| {
+                        if (i < 32 and lin.kind == .fp8 and lin.output > 0 and
+                            fp8_int8_nax.canProjectBlock(rows, k, x_dtype, lin.w, lin.scales, fp8_block.RowSplit.dense(@intCast(lin.output))))
+                        {
+                            mask |= @as(u32, 1) << @intCast(i);
+                            count += 1;
+                        }
+                    }
+                    if (count >= 2) {
+                        if (try fp8_int8_nax.quantizeRowsGs(ops.s, x, false, 128)) |qa| {
+                            defer qa.deinit();
+                            for (linears, 0..) |lin, i| {
+                                if (i < 32 and (mask & (@as(u32, 1) << @intCast(i))) != 0) {
+                                    if (try lin.applyPreQuant(ops, .{ .fp8 = qa }, xs)) |y| {
+                                        outs[i] = y;
+                                        continue;
+                                    }
+                                }
+                                outs[i] = try lin.apply(ops, x);
+                            }
+                            return;
+                        }
+                    }
+                }
+                if (int8NaxEnabled() and rows >= affine_int8_nax.MIN_M) {
                     var mask: u32 = 0;
                     var count: usize = 0;
                     for (linears, 0..) |lin, i| {
@@ -240,13 +351,26 @@ pub const DenseMlp = struct {
         return @import("glm5_shared.zig").folded(ops.s, x, bank(self.gate), bank(self.up), bank(self.down), routed, ids, scores, dec, limit, try @import("../hc_prefill.zig").sigmoidTable(ops.s));
     }
 
-    pub fn apply(self: DenseMlp, ops: *Ops, x: Arr, limit: f32) !Arr {
-        if (linear_tap == null) if (try @import("glm5_shared.zig").gateUp(ops.s, x, .{ .weight = self.gate.w, .scales = self.gate.scales, .biases = self.gate.biases }, .{ .weight = self.up.w, .scales = self.up.scales, .biases = self.up.biases }, limit, try @import("../hc_prefill.zig").sigmoidTable(ops.s))) |middle|
-            return self.down.apply(ops, try ops.own(middle));
-        var pair: [2]Arr = undefined;
-        try Linear.applyShared(ops, x, &.{ self.gate, self.up }, &pair);
-        const gate = pair[0];
-        const up = pair[1];
+    fn applyDown(self: DenseMlp, ops: *Ops, gate: Arr, up: Arr, limit: f32) !Arr {
+        if (linear_tap == null and mlx.streamIsGpu(ops.s) and gate.ctx != null and up.ctx != null) {
+            const gsh = mlx.getShape(gate);
+            if (shapeRows(gsh)) |rows| {
+                const dt = mlx.mlx_array_dtype(gate);
+                const k = gsh[gsh.len - 1];
+                const clamp_opt: ?f32 = if (limit > 0 and std.math.isFinite(limit)) limit else null;
+                switch (self.down.preQuantKind(ops.s, rows, k, dt, false)) {
+                    .affine_g128 => if (try affine_int8_nax.quantizeSwigluRows(ops.s, gate, up, 128, false, clamp_opt)) |qa| {
+                        defer qa.deinit();
+                        if (try self.down.applyPreQuant(ops, .{ .affine = qa }, gsh)) |out| return out;
+                    },
+                    .fp8_g128 => if (try fp8_int8_nax.quantizeSwigluRowsGs(ops.s, gate, up, false, 128, clamp_opt)) |qa| {
+                        defer qa.deinit();
+                        if (try self.down.applyPreQuant(ops, .{ .fp8 = qa }, gsh)) |out| return out;
+                    },
+                    .none => {},
+                }
+            }
+        }
         if (try @import("glm5_activation.zig").apply(ops.s, gate, up, limit)) |middle|
             return self.down.apply(ops, try ops.own(middle));
         const hi = try ops.scalar(limit, mlx.mlx_array_dtype(gate));
@@ -254,6 +378,24 @@ pub const DenseMlp = struct {
         const cg = try ops.binary(.min, gate, hi);
         const cu = try ops.binary(.max, try ops.binary(.min, up, hi), lo);
         return self.down.apply(ops, try ops.binary(.mul, try ops.silu(cg), cu));
+    }
+
+    pub fn apply(self: DenseMlp, ops: *Ops, x: Arr, limit: f32) !Arr {
+        if (linear_tap == null) if (try @import("glm5_shared.zig").gateUp(ops.s, x, .{ .weight = self.gate.w, .scales = self.gate.scales, .biases = self.gate.biases }, .{ .weight = self.up.w, .scales = self.up.scales, .biases = self.up.biases }, limit, try @import("../hc_prefill.zig").sigmoidTable(ops.s))) |middle|
+            return self.down.apply(ops, try ops.own(middle));
+        var pair: [2]Arr = undefined;
+        try Linear.applyShared(ops, x, &.{ self.gate, self.up }, &pair);
+        return self.applyDown(ops, pair[0], pair[1], limit);
+    }
+
+    /// Dense MLP consuming a pre-quantized `int8` input (e.g. fused `RMSNorm -> int8`),
+    /// then fusing clamped `SwiGLU -> int8` directly into `down`.
+    pub fn applyPreQuant(self: DenseMlp, ops: *Ops, qa: Linear.PreQuantAct, x_shape: []const c_int, limit: f32) !Arr {
+        var pair: [2]Arr = undefined;
+        if (!(try Linear.applySharedPreQuant(ops, qa, x_shape, &.{ self.gate, self.up }, &pair))) {
+            return error.PreQuantApplyFailed;
+        }
+        return self.applyDown(ops, pair[0], pair[1], limit);
     }
 };
 
@@ -609,6 +751,20 @@ pub const KdaLayer = struct {
         try mlx.check(mlx.mlx_array_set(&state.ssm_state, result.state));
         state.initialized = true;
         const gate = try ops.reshape(try self.gb.apply(ops, if (clustered) |banks| banks[1] else try self.ga.apply(ops, x)), &dims);
+        if (sh[1] > 1 and linear_tap == null) {
+            const out_shape = [_]c_int{ sh[0], sh[1], width };
+            switch (self.out.preQuantKind(ops.s, @intCast(sh[1]), width, mlx.mlx_array_dtype(x), false)) {
+                .affine_g128 => if (try @import("glm5_kda_fused.zig").postQuantAffine(ops.s, result.y, gate, self.out_norm, cfg.rms_norm_eps)) |qa| {
+                    defer qa.deinit();
+                    if (try self.out.applyPreQuant(ops, .{ .affine = qa }, &out_shape)) |out| return out;
+                },
+                .fp8_g128 => if (try @import("glm5_kda_fused.zig").postQuantFp8(ops.s, result.y, gate, self.out_norm, cfg.rms_norm_eps)) |qa| {
+                    defer qa.deinit();
+                    if (try self.out.applyPreQuant(ops, .{ .fp8 = qa }, &out_shape)) |out| return out;
+                },
+                .none => {},
+            }
+        }
         const candidate = if (sh[1] > 1) try @import("glm5_kda_fused.zig").post(ops.s, result.y, gate, self.out_norm, cfg.rms_norm_eps) else null;
         const gated = if (candidate) |value| try ops.own(value) else blk: {
             const y = try ops.cast(result.y, .float32);
@@ -1533,4 +1689,93 @@ test "GLM affine INT8 NAX: prefill engages on A5/A6/A8 g128 with shared reuse an
     try Linear.applyShared(&ops, x, &mixed_lins, &mixed_outs);
     try std.testing.expectEqual(eng_mix, affine_int8_nax.engaged);
     try std.testing.expectEqual(q_mix, affine_int8_nax.quant_calls);
+}
+
+test "GLM DenseMlp fuses clamped SwiGLU -> int8 for affine and FP8 prefill and respects reference/teacher/tap gates" {
+    try mlx.requireGpu();
+    if (!naxArms()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var ops = Ops{ .s = s };
+    defer ops.deinit();
+
+    const saved_ref = reference_numerics;
+    const saved_teacher = teacher;
+    const saved_tap = linear_tap;
+    const saved_aff_ov = affine_int8_nax.override;
+    const saved_fp8_ov = fp8_int8_nax.block_override;
+    const saved_fp8_ref = fp8_block.reference_route;
+    defer {
+        reference_numerics = saved_ref;
+        teacher = saved_teacher;
+        linear_tap = saved_tap;
+        affine_int8_nax.override = saved_aff_ov;
+        fp8_int8_nax.block_override = saved_fp8_ov;
+        fp8_block.reference_route = saved_fp8_ref;
+    }
+    reference_numerics = false;
+    teacher = false;
+    linear_tap = null;
+    affine_int8_nax.override = true;
+    fp8_int8_nax.block_override = true;
+    fp8_block.reference_route = false;
+
+    const m: c_int = 256;
+    const hidden: u32 = 512;
+    const inter: u32 = 512;
+    const key = try ops.slot();
+    try mlx.check(mlx.mlx_random_key(key, 0x6150));
+    const x = try ops.slot();
+    try mlx.check(mlx.mlx_random_normal(x, &[_]c_int{ 1, m, @intCast(hidden) }, 3, .bfloat16, 0, 0.8, key.*, s));
+
+    // 1. Affine DenseMlp: fused SwiGLU -> int8 engages and skips glm5_activation BF16 materialization.
+    var w_aff = model.Weights.init(std.testing.allocator);
+    defer w_aff.deinit();
+    try putKind(&w_aff, .affine6, @intCast(inter), @intCast(hidden));
+    const gate_lin = try Linear.load(&w_aff, "p", hidden);
+    var w_down = model.Weights.init(std.testing.allocator);
+    defer w_down.deinit();
+    try putKind(&w_down, .affine6, @intCast(hidden), @intCast(inter));
+    const down_lin = try Linear.load(&w_down, "p", inter);
+    const mlp_aff = DenseMlp{ .gate = gate_lin, .up = gate_lin, .down = down_lin };
+
+    const sw_before = affine_int8_nax.fused_swiglu_quant_calls;
+    const q_before = affine_int8_nax.quant_calls;
+    const y_fused = try mlp_aff.apply(&ops, x.*, 10);
+    // 1 shared quantizeRows for (gate, up), 1 fused SwiGLU->int8 for down (NOT 2 quantizeRows!).
+    try std.testing.expectEqual(sw_before + 1, affine_int8_nax.fused_swiglu_quant_calls);
+    try std.testing.expectEqual(q_before + 1, affine_int8_nax.quant_calls);
+
+    // Reference mode bypasses fusion and matches closely.
+    reference_numerics = true;
+    const sw_ref = affine_int8_nax.fused_swiglu_quant_calls;
+    const y_ref = try mlp_aff.apply(&ops, x.*, 10);
+    try std.testing.expectEqual(sw_ref, affine_int8_nax.fused_swiglu_quant_calls);
+    reference_numerics = false;
+
+    const gf = try @import("../test_support.zig").evalToF32(std.testing.allocator, y_fused, @intCast(m * @as(c_int, @intCast(hidden))), s);
+    defer std.testing.allocator.free(gf);
+    const rf = try @import("../test_support.zig").evalToF32(std.testing.allocator, y_ref, @intCast(m * @as(c_int, @intCast(hidden))), s);
+    defer std.testing.allocator.free(rf);
+    var num: f64 = 0;
+    var den: f64 = 0;
+    for (gf, rf) |g_v, r_v| {
+        const d: f64 = @as(f64, g_v) - @as(f64, r_v);
+        num += d * d;
+        den += @as(f64, r_v) * @as(f64, r_v);
+    }
+    try std.testing.expect(@sqrt(num / @max(den, 1e-12)) < 0.05);
+
+    // 2. FP8 DenseMlp: fused SwiGLU -> int8 engages and Linear.applyShared shares 1 FP8 quant across gate+up.
+    var w_fp8 = model.Weights.init(std.testing.allocator);
+    defer w_fp8.deinit();
+    try putKind(&w_fp8, .fp8, @intCast(inter), @intCast(hidden));
+    const fp8_lin = try Linear.load(&w_fp8, "p", hidden);
+    const mlp_fp8 = DenseMlp{ .gate = fp8_lin, .up = fp8_lin, .down = fp8_lin };
+
+    const fsw_before = fp8_int8_nax.fused_swiglu_quant_calls;
+    const fq_before = fp8_int8_nax.quant_calls;
+    const y_fp8 = try mlp_fp8.apply(&ops, x.*, 10);
+    try mlx.check(mlx.mlx_array_eval(y_fp8));
+    try std.testing.expectEqual(fsw_before + 1, fp8_int8_nax.fused_swiglu_quant_calls);
+    try std.testing.expectEqual(fq_before + 1, fp8_int8_nax.quant_calls);
 }

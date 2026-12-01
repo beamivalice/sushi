@@ -4840,6 +4840,76 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
             }
         }
     }
+
+    // 15. Wave-3 fused Producer -> int8 quantization kernels resolve and compile PSOs across bf16/f16, GS, and CLAMP.
+    for ([_]@import("metallib_spec.zig").Dtype{ .bfloat16, .float16 }) |dt| {
+        const sw_ins = [_]catalog.RuntimeInput{
+            .{ .name = "gate", .dtype = dt },
+            .{ .name = "up", .dtype = dt },
+            .{ .name = "sigtab", .dtype = dt },
+            .{ .name = "limit", .dtype = .float32, .scalar = true },
+        };
+        const rn_ins = [_]catalog.RuntimeInput{
+            .{ .name = "x", .dtype = dt },
+            .{ .name = "w", .dtype = dt },
+            .{ .name = "eps", .dtype = .float32, .scalar = true },
+        };
+        const arn_ins = [_]catalog.RuntimeInput{
+            .{ .name = "a", .dtype = dt },
+            .{ .name = "b", .dtype = dt },
+            .{ .name = "w", .dtype = dt },
+            .{ .name = "eps", .dtype = .float32, .scalar = true },
+        };
+        for ([_]i32{ 64, 128 }) |gs| {
+            const rn_targs = [_]catalog.RuntimeTarg{
+                .{ .name = "T", .value = .{ .dtype = dt } },
+                .{ .name = "GS", .value = .{ .int = gs } },
+            };
+            try testing.expect(catalog.resolve("sushi_affine_rmsnorm_int8_quant", &rn_ins, &.{ .int8, .float32 }, &rn_targs, &res));
+            try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 512);
+            try testing.expect(catalog.resolve("sushi_affine_add_rmsnorm_int8_quant", &arn_ins, &.{ dt, .int8, .float32 }, &rn_targs, &res));
+            try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 512);
+            for ([_]bool{ false, true }) |clamp| {
+                const sw_targs = [_]catalog.RuntimeTarg{
+                    .{ .name = "T", .value = .{ .dtype = dt } },
+                    .{ .name = "GS", .value = .{ .int = gs } },
+                    .{ .name = "CLAMP", .value = .{ .boolean = clamp } },
+                };
+                try testing.expect(catalog.resolve("sushi_affine_swiglu_int8_quant", &sw_ins, &.{ .int8, .float32 }, &sw_targs, &res));
+                try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 256);
+            }
+        }
+        const bad_aff_targs = [_]catalog.RuntimeTarg{
+            .{ .name = "T", .value = .{ .dtype = dt } },
+            .{ .name = "GS", .value = .{ .int = 32 } },
+        };
+        try testing.expect(!catalog.resolve("sushi_affine_rmsnorm_int8_quant", &rn_ins, &.{ .int8, .float32 }, &bad_aff_targs, &res));
+
+        for ([_]i32{ 32, 128 }) |gs| {
+            const rn_targs = [_]catalog.RuntimeTarg{
+                .{ .name = "T", .value = .{ .dtype = dt } },
+                .{ .name = "GS", .value = .{ .int = gs } },
+            };
+            try testing.expect(catalog.resolve("sushi_fp8_rmsnorm_int8_quant", &rn_ins, &.{ .int8, .float32 }, &rn_targs, &res));
+            try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 512);
+            try testing.expect(catalog.resolve("sushi_fp8_add_rmsnorm_int8_quant", &arn_ins, &.{ dt, .int8, .float32 }, &rn_targs, &res));
+            try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 512);
+            for ([_]bool{ false, true }) |clamp| {
+                const sw_targs = [_]catalog.RuntimeTarg{
+                    .{ .name = "T", .value = .{ .dtype = dt } },
+                    .{ .name = "GS", .value = .{ .int = gs } },
+                    .{ .name = "CLAMP", .value = .{ .boolean = clamp } },
+                };
+                try testing.expect(catalog.resolve("sushi_fp8_swiglu_int8_quant", &sw_ins, &.{ .int8, .float32 }, &sw_targs, &res));
+                try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 256);
+            }
+        }
+        const bad_fp8_targs = [_]catalog.RuntimeTarg{
+            .{ .name = "T", .value = .{ .dtype = dt } },
+            .{ .name = "GS", .value = .{ .int = 64 } },
+        };
+        try testing.expect(!catalog.resolve("sushi_fp8_rmsnorm_int8_quant", &rn_ins, &.{ .int8, .float32 }, &bad_fp8_targs, &res));
+    }
 }
 
 test "stock metallib: affine FC PSO occupancy across all 1152 specializations and archive.bin round-trip" {

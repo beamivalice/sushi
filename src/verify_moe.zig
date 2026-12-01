@@ -1699,11 +1699,13 @@ test "verify_moe: moeSharedDown .qmatmul reuses INT8 NAX across shared gate/up/d
 
     const before_shared = affine_int8_nax.engaged;
     const before_shared_q = affine_int8_nax.quant_calls;
+    const before_shared_sw = affine_int8_nax.fused_swiglu_quant_calls;
     const got = (try xfm.moeSharedDown(.qmatmul, x, &mw, &.{})).?;
     defer _ = mlx.mlx_array_free(got);
     try testing.expectEqual(before_shared + 3, affine_int8_nax.engaged);
-    // Shared gate + up quantize x once; shared_down quantizes act once (2 total instead of 3).
-    try testing.expectEqual(before_shared_q + 2, affine_int8_nax.quant_calls);
+    // Shared gate + up quantize x once; shared_down fuses SwiGLU -> int8 directly (1 standalone + 1 fused).
+    try testing.expectEqual(before_shared_q + 1, affine_int8_nax.quant_calls);
+    try testing.expectEqual(before_shared_sw + 1, affine_int8_nax.fused_swiglu_quant_calls);
 
     const before_ref = affine_int8_nax.engaged;
     const before_ref_q = affine_int8_nax.quant_calls;

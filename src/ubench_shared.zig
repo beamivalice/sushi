@@ -13,13 +13,14 @@ const api = @import("sushi_exl3");
 const arch_registry = @import("arch/registry.zig");
 const fp8_block = @import("fp8_block.zig");
 const fp8_int8_nax = @import("fp8_int8_nax.zig");
+const affine_int8_nax = @import("affine_int8_nax.zig");
 
 const Arr = mlx.mlx_array;
 const kernels = api.kernels;
 const exl3_ubench = @import("sushi_exl3_ubench");
 const bench = exl3_ubench.bench_util;
 
-pub const benches = [_]report.Bench{ shared_expert_fold, kernel_launch, trunk_prefill, read_bandwidth, gemm_peak, fp8_int8_prefill };
+pub const benches = [_]report.Bench{ shared_expert_fold, kernel_launch, trunk_prefill, read_bandwidth, gemm_peak, fp8_int8_prefill, int8_producer_fusion };
 
 pub const alloc = std.heap.page_allocator;
 pub const max_layers = 32;
@@ -814,6 +815,390 @@ fn runFp8Int8Prefill(run: *report.Run) anyerror!void {
             try run.interleave(label, Fp8PrefillSample{ .c = &c, .steps = steps }, fp8PrefillSample);
             const flop: f64 = 2.0 * @as(f64, @floatFromInt(eff_rows)) * @as(f64, @floatFromInt(sp.k)) * @as(f64, @floatFromInt(sp.n));
             for ([_][]const u8{ "baseline", "int8_nax" }) |arm| if (run.hasArm(arm)) try run.metric(arm, "TFLOP/s", "TFLOP/s", flop / run.lastMedianNs(arm) / 1e3);
+        }
+    }
+}
+
+// ── Wave-3 INT8 NAX Producer -> int8 Activation Fusion microbenchmark ──
+
+pub const int8_producer_fusion: report.Bench = .{
+    .name = "shared.int8_producer_fusion",
+    .scope = .shared,
+    .what = "BEFORE (unfused SwiGLU/RMSNorm BF16 + quantizeRows + INT8 NAX GEMM) vs AFTER (fused producer -> int8 + PreQuant GEMM) across dense & MoE shapes (M=512..4096), reporting latency and peak intermediate activation MiB",
+    .unit = .ms,
+    .steps = 8,
+    .axes = &.{
+        .{ .name = "case", .values = &.{
+            "swiglu_dense_aff64",
+            "swiglu_dense_aff128",
+            "swiglu_dense_fp8",
+            "swiglu_moe_aff64",
+            "swiglu_moe_fp8",
+            "rmsnorm_qkv_fp8",
+            "rmsnorm_shared_aff128",
+        }, .numeric = false },
+        .{ .name = "rows", .values = &.{ "512", "1024", "2048", "4096" } },
+    },
+    .arms = &.{ "unfused", "fused" },
+    .ref = "unfused",
+    .run = runInt8ProducerFusion,
+};
+
+const FusionCaseKind = enum {
+    swiglu_dense_aff64,
+    swiglu_dense_aff128,
+    swiglu_dense_fp8,
+    swiglu_moe_aff64,
+    swiglu_moe_fp8,
+    rmsnorm_qkv_fp8,
+    rmsnorm_shared_aff128,
+};
+
+const FusionCtx = struct {
+    kind: FusionCaseKind,
+    rows: c_int,
+    k: c_int,
+    n: c_int,
+    split: fp8_block.RowSplit = fp8_block.RowSplit.dense(4096),
+    a0: Arr = .{},
+    a1: Arr = .{},
+    nw: Arr = .{},
+    w: Arr = .{},
+    sc: Arr = .{},
+    bi: Arr = .{},
+    w2: Arr = .{},
+    sc2: Arr = .{},
+    bi2: Arr = .{},
+    offsets: Arr = .{},
+    link_ns: f64 = 0,
+};
+
+const FusionArm = struct { c: *const FusionCtx, fused: bool };
+const FusionSample = struct { c: *const FusionCtx, steps: usize };
+
+fn makeBenchAffineWeights(s: mlx.mlx_stream, shape: []const c_int, bits: u32, gs: u32) ![3]Arr {
+    var w_bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w_bf);
+    try mlx.check(mlx.mlx_random_normal(&w_bf, shape.ptr, shape.len, .bfloat16, 0, 0.02, .{}, s));
+    var triple = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(triple);
+    try mlx.check(mlx.mlx_quantize(&triple, w_bf, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{}, s));
+    var out = [3]Arr{ .{}, .{}, .{} };
+    for (&out, 0..) |*a, i| {
+        try mlx.check(mlx.mlx_vector_array_get(a, triple, i));
+        try eval(a.*);
+    }
+    return out;
+}
+
+fn benchSwigluUnfused(s: mlx.mlx_stream, gate: Arr, up: Arr, clamp_lim: ?f32) !Arr {
+    var g = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(g);
+    var u = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(u);
+    if (clamp_lim) |lim| {
+        const hi_f = mlx.mlx_array_new_float(lim);
+        defer _ = mlx.mlx_array_free(hi_f);
+        var hi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(hi);
+        try mlx.check(mlx.mlx_astype(&hi, hi_f, .bfloat16, s));
+        const lo_f = mlx.mlx_array_new_float(-lim);
+        defer _ = mlx.mlx_array_free(lo_f);
+        var lo = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(lo);
+        try mlx.check(mlx.mlx_astype(&lo, lo_f, .bfloat16, s));
+        try mlx.check(mlx.mlx_minimum(&g, gate, hi, s));
+        var uh = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(uh);
+        try mlx.check(mlx.mlx_minimum(&uh, up, hi, s));
+        try mlx.check(mlx.mlx_maximum(&u, uh, lo, s));
+    } else {
+        try mlx.check(mlx.mlx_array_set(&g, gate));
+        try mlx.check(mlx.mlx_array_set(&u, up));
+    }
+    var sig = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sig);
+    try mlx.check(mlx.mlx_sigmoid(&sig, g, s));
+    var silu = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(silu);
+    try mlx.check(mlx.mlx_multiply(&silu, g, sig, s));
+    var act = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(act);
+    try mlx.check(mlx.mlx_multiply(&act, silu, u, s));
+    return act;
+}
+
+fn linkOutputs2D(s: mlx.mlx_stream, outs: []Arr) !Arr {
+    var acc = mlx.mlx_array_new();
+    errdefer if (acc.ctx != null) {
+        _ = mlx.mlx_array_free(acc);
+    };
+    const starts = [_]c_int{ 0, 0 };
+    const stops = [_]c_int{ 1, 1 };
+    const strides = [_]c_int{ 1, 1 };
+    for (outs, 0..) |*a, p| {
+        var elem = mlx.mlx_array_new();
+        defer if (elem.ctx != null) {
+            _ = mlx.mlx_array_free(elem);
+        };
+        try mlx.check(mlx.mlx_slice(&elem, a.*, &starts, 2, &stops, 2, &strides, 2, s));
+        _ = mlx.mlx_array_free(a.*);
+        a.* = .{};
+        if (p == 0) {
+            acc = elem;
+            elem = .{};
+        } else {
+            var next = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(next);
+            try mlx.check(mlx.mlx_add(&next, acc, elem, s));
+            _ = mlx.mlx_array_free(acc);
+            acc = next;
+        }
+    }
+    return acc;
+}
+
+fn fusionStep(fa: FusionArm, s: mlx.mlx_stream, _: usize, x: Arr) anyerror!Arr {
+    const c = fa.c;
+    switch (c.kind) {
+        .swiglu_dense_aff64, .swiglu_dense_aff128 => {
+            const gs: u32 = if (c.kind == .swiglu_dense_aff128) 128 else 64;
+            const bits: u32 = if (c.kind == .swiglu_dense_aff128) 6 else 4;
+            const lim: ?f32 = if (c.kind == .swiglu_dense_aff128) 10.0 else null;
+            const xsh = [_]c_int{ c.rows, c.k };
+            if (fa.fused) {
+                const qa = (try affine_int8_nax.quantizeSwigluRows(s, x, c.a1, gs, false, lim)) orelse return error.IneligibleInt8;
+                defer qa.deinit();
+                return (try affine_int8_nax.qmatmulPreQuant(s, qa, &xsh, c.w, c.sc, c.bi, bits, gs)) orelse return error.IneligibleInt8;
+            }
+            const act = try benchSwigluUnfused(s, x, c.a1, lim);
+            defer _ = mlx.mlx_array_free(act);
+            const qa = (try affine_int8_nax.quantizeRows(s, act, gs, false)) orelse return error.IneligibleInt8;
+            defer qa.deinit();
+            return (try affine_int8_nax.matmulQuantized(s, qa, &xsh, c.w, c.sc, c.bi, bits, gs)) orelse return error.IneligibleInt8;
+        },
+        .swiglu_dense_fp8 => {
+            const xsh = [_]c_int{ c.rows, c.k };
+            var out: [1]Arr = .{.{}};
+            if (fa.fused) {
+                const qa = (try fp8_int8_nax.quantizeSwigluRowsGs(s, x, c.a1, false, 128, null)) orelse return error.IneligibleInt8;
+                defer qa.deinit();
+                if (!(try fp8_int8_nax.blockQmmPreQuant(s, qa, &xsh, c.w, c.sc, c.split, &out))) return error.IneligibleInt8;
+                return out[0];
+            }
+            const act = try benchSwigluUnfused(s, x, c.a1, null);
+            defer _ = mlx.mlx_array_free(act);
+            const qa = (try fp8_int8_nax.quantizeRowsGs(s, act, false, 128)) orelse return error.IneligibleInt8;
+            defer qa.deinit();
+            if (!(try fp8_int8_nax.projectBlockQuantized(s, qa, &xsh, c.w, c.sc, c.split, &out))) return error.IneligibleInt8;
+            return out[0];
+        },
+        .swiglu_moe_aff64 => {
+            if (fa.fused) {
+                const qa = (try affine_int8_nax.quantizeSwigluRows(s, x, c.a1, 64, true, null)) orelse return error.IneligibleInt8;
+                defer qa.deinit();
+                return (try affine_int8_nax.gatherQmmPreQuant(s, qa, c.offsets, c.w, c.sc, c.bi, 4, 64)) orelse return error.IneligibleInt8;
+            }
+            const act = try benchSwigluUnfused(s, x, c.a1, null);
+            defer _ = mlx.mlx_array_free(act);
+            const qa = (try affine_int8_nax.quantizeRows(s, act, 64, true)) orelse return error.IneligibleInt8;
+            defer qa.deinit();
+            return (try affine_int8_nax.gatherMatmulQuantized(s, qa, c.offsets, c.w, c.sc, c.bi, 4, 64)) orelse return error.IneligibleInt8;
+        },
+        .swiglu_moe_fp8 => {
+            if (fa.fused) {
+                const qa = (try fp8_int8_nax.quantizeSwigluRowsGs(s, x, c.a1, true, 128, 10.0)) orelse return error.IneligibleInt8;
+                defer qa.deinit();
+                return (try fp8_int8_nax.blockGatherPreQuant(s, qa, c.offsets, c.w, c.sc)) orelse return error.IneligibleInt8;
+            }
+            const act = try benchSwigluUnfused(s, x, c.a1, 10.0);
+            defer _ = mlx.mlx_array_free(act);
+            const qa = (try fp8_int8_nax.quantizeRowsGs(s, act, true, 128)) orelse return error.IneligibleInt8;
+            defer qa.deinit();
+            return (try fp8_int8_nax.gatherBlockMatmulQuantized(s, qa, c.offsets, c.w, c.sc)) orelse return error.IneligibleInt8;
+        },
+        .rmsnorm_qkv_fp8 => {
+            const xsh = [_]c_int{ c.rows, c.k };
+            var outs: [3]Arr = .{ .{}, .{}, .{} };
+            errdefer for (&outs) |*a| if (a.ctx != null) {
+                _ = mlx.mlx_array_free(a.*);
+            };
+            if (fa.fused) {
+                const qa = (try fp8_int8_nax.quantizeRmsNormRowsGs(s, x, c.nw, 1e-6, false, 128)) orelse return error.IneligibleInt8;
+                defer qa.deinit();
+                if (!(try fp8_int8_nax.blockQmmPreQuant(s, qa, &xsh, c.w, c.sc, c.split, &outs))) return error.IneligibleInt8;
+                return linkOutputs2D(s, &outs);
+            }
+            var normed = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(normed);
+            try mlx.check(mlx.mlx_fast_rms_norm(&normed, x, c.nw, 1e-6, s));
+            const qa = (try fp8_int8_nax.quantizeRowsGs(s, normed, false, 128)) orelse return error.IneligibleInt8;
+            defer qa.deinit();
+            if (!(try fp8_int8_nax.projectBlockQuantized(s, qa, &xsh, c.w, c.sc, c.split, &outs))) return error.IneligibleInt8;
+            return linkOutputs2D(s, &outs);
+        },
+        .rmsnorm_shared_aff128 => {
+            const xsh = [_]c_int{ c.rows, c.k };
+            var outs: [2]Arr = .{ .{}, .{} };
+            errdefer for (&outs) |*a| if (a.ctx != null) {
+                _ = mlx.mlx_array_free(a.*);
+            };
+            if (fa.fused) {
+                const qa = (try affine_int8_nax.quantizeRmsNormRows(s, x, c.nw, 1e-6, 128, false)) orelse return error.IneligibleInt8;
+                defer qa.deinit();
+                outs[0] = (try affine_int8_nax.qmatmulPreQuant(s, qa, &xsh, c.w, c.sc, c.bi, 6, 128)) orelse return error.IneligibleInt8;
+                outs[1] = (try affine_int8_nax.qmatmulPreQuant(s, qa, &xsh, c.w2, c.sc2, c.bi2, 6, 128)) orelse return error.IneligibleInt8;
+                return linkOutputs2D(s, &outs);
+            }
+            var normed = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(normed);
+            try mlx.check(mlx.mlx_fast_rms_norm(&normed, x, c.nw, 1e-6, s));
+            const qa = (try affine_int8_nax.quantizeRows(s, normed, 128, false)) orelse return error.IneligibleInt8;
+            defer qa.deinit();
+            outs[0] = (try affine_int8_nax.matmulQuantized(s, qa, &xsh, c.w, c.sc, c.bi, 6, 128)) orelse return error.IneligibleInt8;
+            outs[1] = (try affine_int8_nax.matmulQuantized(s, qa, &xsh, c.w2, c.sc2, c.bi2, 6, 128)) orelse return error.IneligibleInt8;
+            return linkOutputs2D(s, &outs);
+        },
+    }
+}
+
+fn fusionSample(smp: FusionSample, arm: usize) anyerror!f64 {
+    const ns = try bench.chainNs(mlx.gpuStream(), smp.c.a0, smp.steps, FusionArm{ .c = smp.c, .fused = arm == 1 }, fusionStep);
+    return (@as(f64, @floatFromInt(ns)) - smp.c.link_ns) / @as(f64, @floatFromInt(smp.steps));
+}
+
+fn runInt8ProducerFusion(run: *report.Run) anyerror!void {
+    const s = mlx.gpuStream();
+    const Spec = struct { name: []const u8, kind: FusionCaseKind, k: c_int, n: c_int, e: c_int = 1, split: fp8_block.RowSplit = fp8_block.RowSplit.dense(4096) };
+    const specs = [_]Spec{
+        .{ .name = "swiglu_dense_aff64", .kind = .swiglu_dense_aff64, .k = 12288, .n = 4096 },
+        .{ .name = "swiglu_dense_aff128", .kind = .swiglu_dense_aff128, .k = 12288, .n = 4096 },
+        .{ .name = "swiglu_dense_fp8", .kind = .swiglu_dense_fp8, .k = 12288, .n = 4096, .split = fp8_block.RowSplit.dense(4096) },
+        .{ .name = "swiglu_moe_aff64", .kind = .swiglu_moe_aff64, .k = 2048, .n = 4096, .e = 64 },
+        .{ .name = "swiglu_moe_fp8", .kind = .swiglu_moe_fp8, .k = 2048, .n = 4096, .e = 64 },
+        .{ .name = "rmsnorm_qkv_fp8", .kind = .rmsnorm_qkv_fp8, .k = 4096, .n = 3840, .split = .{ .tp = 4, .parts = .{ 768, 128, 64 }, .v_scale = 0.707 } },
+        .{ .name = "rmsnorm_shared_aff128", .kind = .rmsnorm_shared_aff128, .k = 4096, .n = 4096 },
+    };
+
+    for (specs) |sp| {
+        if (!listed(run.axis("case"), sp.name)) continue;
+        var c = FusionCtx{ .kind = sp.kind, .rows = 0, .k = sp.k, .n = sp.n, .split = sp.split };
+        defer {
+            inline for (.{ "w", "sc", "bi", "w2", "sc2", "bi2", "nw" }) |f| {
+                const arr = @field(c, f);
+                if (arr.ctx != null) _ = mlx.mlx_array_free(arr);
+            }
+        }
+        switch (sp.kind) {
+            .swiglu_dense_aff64 => {
+                const t = try makeBenchAffineWeights(s, &.{ sp.n, sp.k }, 4, 64);
+                c.w = t[0];
+                c.sc = t[1];
+                c.bi = t[2];
+            },
+            .swiglu_dense_aff128 => {
+                const t = try makeBenchAffineWeights(s, &.{ sp.n, sp.k }, 6, 128);
+                c.w = t[0];
+                c.sc = t[1];
+                c.bi = t[2];
+            },
+            .rmsnorm_shared_aff128 => {
+                const t0 = try makeBenchAffineWeights(s, &.{ sp.n, sp.k }, 6, 128);
+                const t1 = try makeBenchAffineWeights(s, &.{ sp.n, sp.k }, 6, 128);
+                c.w = t0[0];
+                c.sc = t0[1];
+                c.bi = t0[2];
+                c.w2 = t1[0];
+                c.sc2 = t1[1];
+                c.bi2 = t1[2];
+            },
+            .swiglu_dense_fp8, .rmsnorm_qkv_fp8 => {
+                const wp = try makeBenchFp8Weights(s, sp.split, sp.k);
+                c.w = wp.w;
+                c.sc = wp.sc;
+            },
+            .swiglu_moe_aff64 => {
+                const t = try makeBenchAffineWeights(s, &.{ sp.e, sp.n, sp.k }, 4, 64);
+                c.w = t[0];
+                c.sc = t[1];
+                c.bi = t[2];
+            },
+            .swiglu_moe_fp8 => {
+                const wp = try makeBenchFp8GatherWeights(s, sp.e, sp.n, sp.k);
+                c.w = wp.w;
+                c.sc = wp.sc;
+            },
+        }
+        if (sp.kind == .rmsnorm_qkv_fp8 or sp.kind == .rmsnorm_shared_aff128) {
+            try mlx.check(mlx.mlx_ones(&c.nw, &[_]c_int{sp.k}, 1, .bfloat16, s));
+            try eval(c.nw);
+        }
+
+        for (run.axis("rows")) |rows_text| {
+            const rows_u = try std.fmt.parseInt(usize, rows_text, 10);
+            const rows: c_int = @intCast(rows_u);
+            c.rows = rows;
+            defer {
+                if (c.a0.ctx != null) {
+                    _ = mlx.mlx_array_free(c.a0);
+                    c.a0 = .{};
+                }
+                if (c.a1.ctx != null) {
+                    _ = mlx.mlx_array_free(c.a1);
+                    c.a1 = .{};
+                }
+                if (c.offsets.ctx != null) {
+                    _ = mlx.mlx_array_free(c.offsets);
+                    c.offsets = .{};
+                }
+            }
+            const eff_rows: u64 = switch (sp.kind) {
+                .swiglu_moe_aff64, .swiglu_moe_fp8 => blk: {
+                    const tok_rows: usize = rows_u * 8;
+                    const ih = try alloc.alloc(u32, tok_rows);
+                    defer alloc.free(ih);
+                    for (ih, 0..) |*v, i| v.* = @intCast((i * @as(usize, @intCast(sp.e))) / tok_rows);
+                    const inds = mlx.mlx_array_new_data(ih.ptr, &.{@intCast(tok_rows)}, 1, .uint32);
+                    defer _ = mlx.mlx_array_free(inds);
+                    c.offsets = if (sp.kind == .swiglu_moe_aff64)
+                        try affine_int8_nax.gatherOffsets(s, inds, @intCast(tok_rows), sp.e)
+                    else
+                        try fp8_int8_nax.gatherOffsets(s, inds, @intCast(tok_rows), sp.e);
+                    try eval(c.offsets);
+                    try mlx.check(mlx.mlx_random_normal(&c.a0, &[_]c_int{ @intCast(tok_rows), 1, sp.k }, 3, .bfloat16, 0, 1.0, .{}, s));
+                    try mlx.check(mlx.mlx_random_normal(&c.a1, &[_]c_int{ @intCast(tok_rows), 1, sp.k }, 3, .bfloat16, 0, 1.0, .{}, s));
+                    try eval(c.a1);
+                    break :blk @intCast(tok_rows);
+                },
+                else => blk: {
+                    try mlx.check(mlx.mlx_random_normal(&c.a0, &[_]c_int{ rows, sp.k }, 2, .bfloat16, 0, 1.0, .{}, s));
+                    if (sp.kind == .swiglu_dense_aff64 or sp.kind == .swiglu_dense_aff128 or sp.kind == .swiglu_dense_fp8) {
+                        try mlx.check(mlx.mlx_random_normal(&c.a1, &[_]c_int{ rows, sp.k }, 2, .bfloat16, 0, 1.0, .{}, s));
+                        try eval(c.a1);
+                    }
+                    break :blk rows_u;
+                },
+            };
+            try eval(c.a0);
+
+            const steps = run.steps(8);
+            var t: [5]u64 = undefined;
+            for (&t) |*v| v.* = try bench.chainNs(s, c.a0, steps, {}, bench.linkOnly);
+            c.link_ns = bench.median(&t);
+            const label = try std.fmt.allocPrint(run.a, "{s} [K={d},N={d}] M={d}", .{ sp.name, sp.k, sp.n, rows_u });
+            try run.interleave(label, FusionSample{ .c = &c, .steps = steps }, fusionSample);
+
+            const bf16_bytes: u64 = eff_rows * @as(u64, @intCast(sp.k)) * 2;
+            const int8_bytes: u64 = switch (sp.kind) {
+                .swiglu_dense_aff64 => affine_int8_nax.scratchBytesForGroup(eff_rows, @intCast(sp.k), 64),
+                .swiglu_dense_aff128, .rmsnorm_shared_aff128 => affine_int8_nax.scratchBytesForGroup(eff_rows, @intCast(sp.k), 128),
+                .swiglu_moe_aff64 => affine_int8_nax.groupedScratchBytesForGroup(eff_rows, @intCast(sp.k), @intCast(sp.e), 64),
+                .swiglu_dense_fp8, .rmsnorm_qkv_fp8 => fp8_int8_nax.scratchBytesBlock(eff_rows, @intCast(sp.k)),
+                .swiglu_moe_fp8 => fp8_int8_nax.scratchBytesBlock(eff_rows + 16, @intCast(sp.k)),
+            };
+            const mib = 1024.0 * 1024.0;
+            if (run.hasArm("unfused")) try run.metric("unfused", "act_MiB", "MiB", @as(f64, @floatFromInt(bf16_bytes + int8_bytes)) / mib);
+            if (run.hasArm("fused")) try run.metric("fused", "act_MiB", "MiB", @as(f64, @floatFromInt(int8_bytes)) / mib);
         }
     }
 }

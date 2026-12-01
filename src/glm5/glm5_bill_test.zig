@@ -356,7 +356,13 @@ test "GLM affine INT8 NAX transient bill replaces A6 dense-once at 2048 and cove
     try t.expect(int8_2048 > 0 and int8_2048 < a6_2048);
     try t.expect(int8_512 > 0 and int8_512 < int8_2048);
     try t.expectEqual(@as(u64, 0), int8_128);
-    try t.expectEqual(a6_2048 - int8_2048, total_off_2048 - total_on_2048);
+    // Wave-3 producer fusion removes live BF16 SwiGLU, KDA norm-gate, and MLA qr buffers alongside A6 -> INT8.
+    affine_int8_nax.override = true;
+    const saved_2048 = glm_bill.glm5ProducerFusionSavedBytes(&cfg, 2048, 2);
+    try t.expect(saved_2048 >= 50 * 1024 * 1024);
+    try t.expectEqual((a6_2048 - int8_2048) + saved_2048, total_off_2048 - total_on_2048);
+    affine_int8_nax.override = false;
+    try t.expectEqual(@as(u64, 0), glm_bill.glm5ProducerFusionSavedBytes(&cfg, 2048, 2));
 
     // Tightened MLA-pending billing uses gs=128 halved xs and charges MLA q_lora + mla_v only on mla_pending
     // (1 of 2 pending layers on glm5_config.json), strictly below billing MLA on both pending layers.
@@ -450,5 +456,108 @@ test "GLM FP8 INT8 NAX scratch bill guards tail-merge cap cliffs, mla_v_width, a
         defer matrix_off.end();
         try t.expect(!fp8_int8_nax.takesBlock(256));
         try t.expectEqual(bf16_bytes, glm_bill.glmFp8DequantScratchBytes(&cfg, 2048, 2));
+        try t.expectEqual(@as(u64, 0), glm_bill.glm5ProducerFusionSavedBytes(&cfg, 2048, 2));
     }
+}
+
+test "GLM Wave-3 producer fusion reduces transient peak across affine and FP8 trunks and respects fallback gates" {
+    const t = std.testing;
+    const fp8_block = @import("../fp8_block.zig");
+    const fp8_int8_nax = @import("../fp8_int8_nax.zig");
+    const affine_int8_nax = @import("../affine_int8_nax.zig");
+    const glm5_model = @import("glm5_model.zig");
+    var cfg = try model_mod.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
+    defer cfg.deinit(t.allocator);
+
+    const saved_aff = affine_int8_nax.override;
+    const saved_fp8 = fp8_int8_nax.block_override;
+    const saved_fp8_max = fp8_int8_nax.block_max_m;
+    const saved_gather_min = fp8_int8_nax.block_gather_min_avg_rows;
+    const saved_ref_route = fp8_block.reference_route;
+    const saved_ref_num = glm5_model.reference_numerics;
+    const saved_teacher = glm5_model.teacher;
+    defer {
+        affine_int8_nax.override = saved_aff;
+        fp8_int8_nax.block_override = saved_fp8;
+        fp8_int8_nax.block_max_m = saved_fp8_max;
+        fp8_int8_nax.block_gather_min_avg_rows = saved_gather_min;
+        fp8_block.reference_route = saved_ref_route;
+        glm5_model.reference_numerics = saved_ref_num;
+        glm5_model.teacher = saved_teacher;
+    }
+    affine_int8_nax.override = null;
+    fp8_int8_nax.block_override = null;
+    fp8_int8_nax.block_max_m = std.math.maxInt(usize);
+    fp8_int8_nax.block_gather_min_avg_rows = 8;
+    fp8_block.reference_route = false;
+    glm5_model.reference_numerics = false;
+    glm5_model.teacher = false;
+
+    const matrix_on = @import("sushi_exl3").device.forceMatrix(true);
+    defer matrix_on.end();
+
+    // Affine trunk: SwiGLU (2 * 2048 * 2048 * 2) + KDA gated (1 * 2048 * 8192 * 2) + MLA qr (1 * 2048 * 1536 * 2) = 54 MiB.
+    const trunk_saved_2048: u64 = 54 * 1024 * 1024;
+    const aff_saved_2048 = glm_bill.glm5ProducerFusionSavedBytes(&cfg, 2048, 2);
+    const aff_saved_512 = glm_bill.glm5ProducerFusionSavedBytes(&cfg, 512, 2);
+    try t.expectEqual(trunk_saved_2048, aff_saved_2048);
+    try t.expectEqual(trunk_saved_2048 / 4, aff_saved_512);
+    try t.expectEqual(@as(u64, 0), glm_bill.glm5ProducerFusionSavedBytes(&cfg, 128, 2));
+
+    // FP8 trunk with non-FP8 routed experts (.bf16_individual, .exl3_k4) must get 0 routed-MoE credit.
+    var fp8_bf16_exp = cfg;
+    fp8_bf16_exp.fp8_block128_trunk = true;
+    fp8_bf16_exp.expert_layout = .bf16_individual;
+    try t.expectEqual(trunk_saved_2048, glm_bill.glm5ProducerFusionSavedBytes(&fp8_bf16_exp, 2048, 2));
+    var fp8_exl3_exp = cfg;
+    fp8_exl3_exp.fp8_block128_trunk = true;
+    fp8_exl3_exp.expert_layout = .exl3_k4;
+    try t.expectEqual(trunk_saved_2048, glm_bill.glm5ProducerFusionSavedBytes(&fp8_exl3_exp, 2048, 2));
+
+    // FP8 trunk with .fp8_individual routed experts adds NET routed SwiGLU savings (BF16 act minus qa_act + offsets).
+    var fp8_cfg = cfg;
+    fp8_cfg.fp8_block128_trunk = true;
+    fp8_cfg.expert_layout = .fp8_individual;
+    const pool = @import("../tensor/pool_class.zig").poolBytes;
+    const routed_2048: u64 = 2048 * @as(u64, fp8_cfg.num_experts_per_tok);
+    const bf16_act: u64 = routed_2048 * @as(u64, fp8_cfg.moe_intermediate_size) * 2;
+    const qa_act: u64 = fp8_int8_nax.scratchBytesBlock(routed_2048 + 16, fp8_cfg.moe_intermediate_size) +
+        pool((@as(u64, fp8_cfg.num_experts) + 1) * 4);
+    const want_fp8_saved = trunk_saved_2048 + 2 * (bf16_act -| qa_act);
+    const fp8_saved_2048 = glm_bill.glm5ProducerFusionSavedBytes(&fp8_cfg, 2048, 2);
+    try t.expectEqual(want_fp8_saved, fp8_saved_2048);
+    try t.expect(fp8_saved_2048 > trunk_saved_2048 and fp8_saved_2048 < trunk_saved_2048 + 2 * bf16_act);
+
+    // Tail-merge cliff guard: block_max_m admitting 512 but not 512 + TAIL_MERGE_MAX disables FP8 fusion credit.
+    fp8_int8_nax.block_max_m = 512;
+    try t.expectEqual(@as(u64, 0), glm_bill.glm5ProducerFusionSavedBytes(&fp8_cfg, 512, 2));
+    fp8_int8_nax.block_max_m = std.math.maxInt(usize);
+    // Gather avg-row guard: raising block_gather_min_avg_rows above 2048*top_k/E drops routed credit only.
+    fp8_int8_nax.block_gather_min_avg_rows = 1000;
+    try t.expectEqual(trunk_saved_2048, glm_bill.glm5ProducerFusionSavedBytes(&fp8_cfg, 2048, 2));
+    fp8_int8_nax.block_gather_min_avg_rows = 8;
+
+    // KDA FP8 scratch bills 4x s_hidden (1x shared q/k/v + 3x unshared fa/beta/ga).
+    const s_hidden = fp8_int8_nax.scratchBytesBlock(2048, fp8_cfg.hidden_size);
+    const kda_d: u64 = fp8_cfg.linear_key_head_dim;
+    const kda_w: u64 = @as(u64, fp8_cfg.linear_num_value_heads) * kda_d;
+    const kda_attn_min = 4 * s_hidden + 2 * fp8_int8_nax.scratchBytesBlock(2048, kda_d) + fp8_int8_nax.scratchBytesBlock(2048, kda_w);
+    const ffn_min = s_hidden + fp8_int8_nax.scratchBytesBlock(2048, fp8_cfg.intermediate_size);
+    try t.expect(glm_bill.glmFp8DequantScratchBytes(&fp8_cfg, 2048, 2) >= 2 * kda_attn_min + 2 * ffn_min);
+
+    const fp8_transient_on = glm_bill.glm5TransientBytes(&fp8_cfg, 5000, 2048, 8);
+    fp8_block.reference_route = true;
+    try t.expectEqual(@as(u64, 0), glm_bill.glm5ProducerFusionSavedBytes(&fp8_cfg, 2048, 2));
+    const fp8_transient_ref = glm_bill.glm5TransientBytes(&fp8_cfg, 5000, 2048, 8);
+    try t.expect(fp8_transient_ref > fp8_transient_on + fp8_saved_2048);
+    fp8_block.reference_route = false;
+
+    // Reference numerics and teacher disable fusion savings on both trunks.
+    glm5_model.reference_numerics = true;
+    try t.expectEqual(@as(u64, 0), glm_bill.glm5ProducerFusionSavedBytes(&cfg, 2048, 2));
+    try t.expectEqual(@as(u64, 0), glm_bill.glm5ProducerFusionSavedBytes(&fp8_cfg, 2048, 2));
+    glm5_model.reference_numerics = false;
+    glm5_model.teacher = true;
+    try t.expectEqual(@as(u64, 0), glm_bill.glm5ProducerFusionSavedBytes(&cfg, 2048, 2));
+    try t.expectEqual(@as(u64, 0), glm_bill.glm5ProducerFusionSavedBytes(&fp8_cfg, 2048, 2));
 }

@@ -65,6 +65,68 @@ pub fn glm5AffinePrefillTransientBytes(config: *const model_mod.ModelConfig, row
     return try @import("glm5_a6_dense_once.zig").transientBudget(rows, pending);
 }
 
+/// Live BF16 intermediate activation bytes eliminated across `pending` in-flight prefill layers
+/// by Wave-3 producer -> `int8` fusion (clamped `SwiGLU -> int8` before dense/shared/routed down_proj,
+/// `KDA norm-gate -> int8` before KDA `o_proj`, and `RMSNorm -> int8` before MLA `qb`/`iq`).
+/// Returns 0 on non-NAX hardware, under reference/teacher fallbacks, or below INT8 NAX row floors.
+pub fn glm5ProducerFusionSavedBytes(config: *const model_mod.ModelConfig, rows: u64, pending: u64) u64 {
+    if (rows == 0 or pending == 0) return 0;
+    const p32 = std.math.cast(u32, pending) orelse return 0;
+    const mla_pending: u64 = if (p32 <= config.num_hidden_layers)
+        glmMlaLayersPending(config, p32)
+    else blk: {
+        var total: u64 = 0;
+        for (0..config.num_hidden_layers) |i| total += @intFromBool(!config.isLinearLayer(@intCast(i)));
+        break :blk total;
+    };
+    const kda_pending: u64 = pending -| mla_pending;
+    const kda_width: u64 = @as(u64, config.linear_num_value_heads) *| config.linear_value_head_dim;
+    const q_lora: u64 = config.mla_q_lora_rank;
+    const ffn_k: u64 = if (config.moe_intermediate_size > 0 and config.intermediate_size > 0)
+        @min(@as(u64, config.moe_intermediate_size), @as(u64, config.intermediate_size))
+    else
+        @max(@as(u64, config.moe_intermediate_size), @as(u64, config.intermediate_size));
+
+    if (config.fp8_block128_trunk) {
+        const fp8_int8_nax = @import("../fp8_int8_nax.zig");
+        const prefill_plan = @import("../prefill_plan.zig");
+        const rows_usize = std.math.cast(usize, rows) orelse return 0;
+        const tail_rows_usize = rows_usize +| prefill_plan.TAIL_MERGE_MAX;
+        if (fp8_block.reference_route or glm5_model.reference_numerics or glm5_model.teacher or
+            !fp8_int8_nax.takesBlock(rows_usize) or !fp8_int8_nax.takesBlock(tail_rows_usize))
+        {
+            return 0;
+        }
+        var saved: u64 = pending *| rows *| ffn_k *| 2;
+        saved +|= kda_pending *| rows *| kda_width *| 2;
+        saved +|= mla_pending *| rows *| q_lora *| 2;
+        if (config.expert_layout == .fp8_individual and
+            config.num_experts > 0 and config.num_experts_per_tok > 0 and config.moe_intermediate_size > 0)
+        {
+            const routed_rows = rows_usize *| config.num_experts_per_tok;
+            const tail_routed_rows = tail_rows_usize *| config.num_experts_per_tok;
+            if (fp8_int8_nax.takesBlockGather(routed_rows, config.num_experts, true) and
+                fp8_int8_nax.takesBlockGather(tail_routed_rows, config.num_experts, true))
+            {
+                const pool = @import("../tensor/pool_class.zig").poolBytes;
+                const bf16_act: u64 = @as(u64, routed_rows) *| @as(u64, config.moe_intermediate_size) *| 2;
+                // Net out the replacement INT8 activation (`qa_act`, grouped_pad=+16) + shared `offsets`
+                // since `glmFp8DequantScratchBytes` does not separately bill routed-MoE `qa_act`.
+                const qa_act: u64 = fp8_int8_nax.scratchBytesBlock(@as(u64, routed_rows) +| 16, config.moe_intermediate_size) +|
+                    pool((@as(u64, config.num_experts) +| 1) *| 4);
+                saved +|= pending *| (bf16_act -| qa_act);
+            }
+        }
+        return saved;
+    }
+
+    if (!glm5_model.int8NaxEnabled() or rows < affine_int8_nax.MIN_M) return 0;
+    var saved: u64 = pending *| rows *| ffn_k *| 2;
+    saved +|= kda_pending *| rows *| kda_width *| 2;
+    saved +|= mla_pending *| rows *| q_lora *| 2;
+    return saved;
+}
+
 /// Native MLA fuses attention and bounds index scores internally. It stores no
 /// per-head K/V, affine rebuild, QSA score bank or generic SSM checkpoints.
 pub fn glm5TransientBytes(config: *const model_mod.ModelConfig, seq: u64, chunk: u64, kv_bits: u64) u64 {
@@ -90,7 +152,8 @@ pub fn glm5TransientBytes(config: *const model_mod.ModelConfig, seq: u64, chunk:
     const attention = @import("glm5_attention.zig");
     const history = std.math.cast(usize, seq) orelse return std.math.maxInt(u64);
     const selection = @max(attention.score_scratch_bytes, attention.selectionScratchBytes(history) catch return std.math.maxInt(u64));
-    return rows *| per_row +| grow +| quant_scratch +| bills.slotRingBytes(config, 16) +| native +| dflash +| glmFp8DequantScratchBytes(config, rows, pending) +|
+    const act_bytes = (rows *| per_row) -| glm5ProducerFusionSavedBytes(config, rows, pending);
+    return act_bytes +| grow +| quant_scratch +| bills.slotRingBytes(config, 16) +| native +| dflash +| glmFp8DequantScratchBytes(config, rows, pending) +|
         selection +| attention.attention_scratch_bytes +| bills.PREFILL_RUNTIME_FLOOR_BYTES;
 }
 
@@ -111,28 +174,43 @@ pub fn glmFp8DequantScratchBytes(config: *const model_mod.ModelConfig, rows: u64
         const kda_d: u64 = config.linear_key_head_dim;
         const kda_width: u64 = @as(u64, config.linear_num_value_heads) *| kda_d;
         const s_hidden = fp8_int8_nax.scratchBytesBlock(rows, hidden);
+        // Shared-input FP8 quantization (`applyShared`) and fused producers (`RMSNorm/SwiGLU/KDA-post -> int8`):
+        // KDA shares `x` across q/k/v (1x) while fa/beta/ga remain 3 separate projections on FP8 (4x total),
+        // MLA shares `x` across qa/kva/ik/iw (1x) and `qr` across qb/iq (1x), and FFN shares `fx` across gate/up (1x).
         const kda_attn: u64 = if (kda_width > 0)
-            6 *| s_hidden +|
+            4 *| s_hidden +|
                 (if (kda_d > 0) 2 *| fp8_int8_nax.scratchBytesBlock(rows, kda_d) else 0) +|
                 fp8_int8_nax.scratchBytesBlock(rows, kda_width)
         else
             0;
         const mla_attn: u64 = if (mla_v_width > 0)
-            4 *| s_hidden +|
-                (if (config.mla_q_lora_rank > 0) 2 *| fp8_int8_nax.scratchBytesBlock(rows, config.mla_q_lora_rank) else 0) +|
+            s_hidden +|
+                (if (config.mla_q_lora_rank > 0) fp8_int8_nax.scratchBytesBlock(rows, config.mla_q_lora_rank) else 0) +|
                 fp8_int8_nax.scratchBytesBlock(rows, mla_v_width)
         else
             0;
         const dense_ffn: u64 = if (config.intermediate_size > 0)
-            2 *| s_hidden +| fp8_int8_nax.scratchBytesBlock(rows, config.intermediate_size)
+            s_hidden +| fp8_int8_nax.scratchBytesBlock(rows, config.intermediate_size)
         else
             0;
         const shared_ffn: u64 = if (config.moe_intermediate_size > 0)
-            2 *| s_hidden +| fp8_int8_nax.scratchBytesBlock(rows, config.moe_intermediate_size)
+            s_hidden +| fp8_int8_nax.scratchBytesBlock(rows, config.moe_intermediate_size)
         else
             0;
-        const per_layer = @max(kda_attn, mla_attn) +| @max(dense_ffn, shared_ffn);
-        return per_layer *| pending_layers;
+        const p32 = std.math.cast(u32, pending_layers) orelse return std.math.maxInt(u64);
+        const mla_pending: u64 = if (p32 <= config.num_hidden_layers)
+            glmMlaLayersPending(config, p32)
+        else blk: {
+            var total: u64 = 0;
+            for (0..config.num_hidden_layers) |i| total += @intFromBool(!config.isLinearLayer(@intCast(i)));
+            break :blk total;
+        };
+        const kda_pending: u64 = pending_layers -| mla_pending;
+        const attn_total: u64 = if (mla_attn >= kda_attn)
+            mla_attn *| mla_pending +| kda_attn *| kda_pending
+        else
+            kda_attn *| pending_layers;
+        return attn_total +| @max(dense_ffn, shared_ffn) *| pending_layers;
     }
     const dense = 3 *| hidden *| config.intermediate_size;
     const shared = 3 *| hidden *| config.moe_intermediate_size;
