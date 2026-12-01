@@ -507,8 +507,10 @@ pub fn beginExec(xfm: *Trunk, wide: bool) !Exec {
     if (plan.session.mode != .off) return .{};
     const gs = try @import("sushi_exl3").linear.GemmScope.begin();
     errdefer gs.end();
+    const guard: @FieldType(Exec, "guard") = if (wide) .{ .wide = try p.host.beginWide() } else .{ .narrow = try p.host.beginNarrow() };
+    xfm.arch_state.qwen4.exec_caches_owned = true;
     return .{
-        .guard = if (wide) .{ .wide = try p.host.beginWide() } else .{ .narrow = try p.host.beginNarrow() },
+        .guard = guard,
         .plans = p,
         .xfm = xfm,
         .gemm_scope = gs,
@@ -518,6 +520,7 @@ pub fn beginExec(xfm: *Trunk, wide: bool) !Exec {
 fn clearExecCaches(xfm: *Trunk) void {
     xfm.clearQkAngleCache();
     xfm.arch_state.qwen4.qsa_pooled_rope.deinit();
+    xfm.arch_state.qwen4.exec_caches_owned = false;
 }
 
 pub fn endExec(ex: *Exec) !void {
@@ -963,6 +966,8 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
         defer prep_driver.deinit();
         try core.beginRecording(.{ .dry = .{ .driver = &prep_driver } }, &rec);
         defer core.endRecording() catch {};
+        xfm.arch_state.qwen4.exec_caches_owned = true;
+        defer clearExecCaches(xfm);
 
         for (0..n_slots) |i| {
             slots[i] = try DrySlot.init(xfm, gpa, p.kv, p.has_mtp);
@@ -1014,7 +1019,6 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
             defer _ = mlx.mlx_array_free(v_arr);
             _ = mlx.mlx_array_free(try qwen4_forward.forwardQwen4With(xfm, &slots[0].ctx, v_arr));
         }
-        clearExecCaches(xfm);
     }
 
     var rec = plan.Recorder.begin(gpa);
@@ -1022,6 +1026,7 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
     {
         try core.beginRecording(.{ .dry = .{ .driver = driver, .fill = fill } }, &rec);
         defer core.endRecording() catch {};
+        xfm.arch_state.qwen4.exec_caches_owned = true;
         defer clearExecCaches(xfm);
         const gs = try @import("sushi_exl3").linear.GemmScope.begin();
         defer gs.end();

@@ -83,14 +83,24 @@ pub fn qsaAttnNSplit() c_int {
 /// Test and microbench seam: forces the simdgroups per threadgroup (floored at the computing ones).
 pub var qsa_attn_simdgroups_override: ?c_int = null;
 
-/// Simdgroups per QSA split-K threadgroup: a small grid stages each tile with loader simdgroups.
+/// Simdgroups per QSA split-K threadgroup: scale loader simdgroups inversely with grid size
+/// (`seq_len * h_kv * nsplit`) to keep total resident simdgroups around 512..768 on verify widths.
 pub fn qsaAttnSimdgroups(seq_len: c_int, h_kv: c_int, nsg: c_int, nsplit: c_int) c_int {
-    const fallback: c_int = if (seq_len * h_kv * nsplit <= 32) 16 else nsg;
+    const tgs = seq_len * h_kv * nsplit;
+    const fallback: c_int = if (tgs <= 32)
+        16
+    else if (tgs <= 96)
+        8
+    else if (tgs <= 192)
+        4
+    else
+        nsg;
     return @max(nsg, @min(qsa_attn_simdgroups_override orelse fallback, 32));
 }
 
-/// Settles the decode split pass's width over a cache stored as `kv` (`attn_kernels.grantedNsgt`), before a load's
-/// plans record: a planned execution settles none.
+/// Settles the decode split pass's width over a cache stored as `kv` (`attn_kernels.grantedNsgt`)
+/// and pre-warms every distinct `nsgt` variant the ladder selects across packed widths before
+/// pipeline seal so no verify width compiles a pipeline late.
 pub fn settleQsaAttnWidth(s: mlx.mlx_stream, cfg: *const model_mod.ModelConfig, kv: KVQuantConfig) !void {
     if (!qsaAttnKernelEnabled() or !mlx.streamIsGpu(s) or cfg.head_dim != 256 or cfg.indexer_compress_ratio == 0) return;
     const h_kv: c_int = @intCast(cfg.num_key_value_heads);
@@ -98,7 +108,8 @@ pub fn settleQsaAttnWidth(s: mlx.mlx_stream, cfg: *const model_mod.ModelConfig, 
     const gqa = @divExact(@as(c_int, @intCast(cfg.num_attention_heads)), h_kv);
     const quant = kv.scheme != .off;
     const nsg = @divTrunc(gqa + 7, 8);
-    _ = try attn_kernels.grantedNsgt(s, .{
+    const nsplit = qsaAttnNSplit();
+    const base_key: QsaAttnCfgKey = .{
         .q_shape = ShapeKey.from(&.{ 1, gqa * h_kv, 1, 256 }),
         .h_kv = h_kv,
         .dv = 256,
@@ -107,12 +118,23 @@ pub fn settleQsaAttnWidth(s: mlx.mlx_stream, cfg: *const model_mod.ModelConfig, 
         .quant = quant,
         .sparse = true,
         .nsg = nsg,
-        .nsgt = qsaAttnSimdgroups(1, h_kv, nsg, qsaAttnNSplit()),
-        .nsplit = qsaAttnNSplit(),
+        .nsgt = qsaAttnSimdgroups(1, h_kv, nsg, nsplit),
+        .nsplit = nsplit,
         .bk = qsaAttnBk(),
         .ratio = @intCast(cfg.indexer_compress_ratio),
         .dtype = .bfloat16,
-    }, 256);
+    };
+    const granted = try attn_kernels.grantedNsgt(s, base_key, 256);
+    var warmed: u64 = 0;
+    if (granted > nsg and granted <= 32) warmed |= @as(u64, 1) << @intCast(granted);
+    var seq: c_int = 1;
+    while (seq <= QSA_ATTN_PACKED_MAX_S) : (seq += 1) {
+        const nsgt = @max(nsg, @min(qsaAttnSimdgroups(seq, h_kv, nsg, nsplit), granted));
+        const bit = @as(u64, 1) << @intCast(nsgt);
+        if ((warmed & bit) != 0) continue;
+        warmed |= bit;
+        try attn_kernels.warmSplitKWidth(s, base_key, 256, nsgt);
+    }
 }
 
 /// Widest query width the split-K kernel serves on a PACKED cache: past it the gathers win
@@ -3159,3 +3181,107 @@ test "QSA verify preserves serial arithmetic across the sparse budget boundary" 
 /// A unit test's cache stands for one request whose end lies past every row the test writes: the +25% policy alone
 /// sizes its grows (`KVCache.heldRows`).
 const test_request_end: usize = 1 << 20;
+
+test "qsa sparse attn: loader simdgroup ladder scales inversely with grid size and stays bit-exact" {
+    defer qsa_attn_simdgroups_override = null;
+    qsa_attn_simdgroups_override = null;
+    // h_kv=2, nsg=2, nsplit=16 -> tgs = 32 * S.
+    try std.testing.expectEqual(@as(c_int, 16), qsaAttnSimdgroups(1, 2, 2, 16));
+    try std.testing.expectEqual(@as(c_int, 8), qsaAttnSimdgroups(2, 2, 2, 16));
+    try std.testing.expectEqual(@as(c_int, 8), qsaAttnSimdgroups(3, 2, 2, 16));
+    try std.testing.expectEqual(@as(c_int, 4), qsaAttnSimdgroups(4, 2, 2, 16));
+    try std.testing.expectEqual(@as(c_int, 4), qsaAttnSimdgroups(6, 2, 2, 16));
+    try std.testing.expectEqual(@as(c_int, 2), qsaAttnSimdgroups(8, 2, 2, 16));
+    // Floor at computing simdgroups (`nsg`).
+    try std.testing.expectEqual(@as(c_int, 6), qsaAttnSimdgroups(4, 2, 6, 16));
+
+    // GPU parity across NSGT in {16, 8, 4, 2} and zero late compiles after settleQsaAttnWidth under grant_cap = 384.
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const was_eng = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_eng);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const a = testing.allocator;
+    const budget: c_int = 128;
+    const ratio: c_int = 4;
+    const length: c_int = 256;
+    const width: c_int = 4;
+    var random = std.Random.DefaultPrng.init(0x5A17_9567);
+    const kd = try qkvIdentityArray(s, 2, length, 256, 0.7, .bfloat16);
+    defer _ = mlx.mlx_array_free(kd);
+    const vd = try qkvIdentityArray(s, 2, length, 256, 1.7, .bfloat16);
+    defer _ = mlx.mlx_array_free(vd);
+    var cache = try KVCache.initWithConfig(a, 1, KVQuantConfig.affine(8));
+    defer cache.deinit();
+    cache.bound(test_request_end);
+    var view = try cache.updatePacked(0, kd, vd, s, 0);
+    defer view.deinit();
+    const q = try qkvIdentityArray(s, 24, width, 256, 0.31, .bfloat16);
+    defer _ = mlx.mlx_array_free(q);
+    const bh = try qsaVerifyBlocksHost(a, random.random(), width, length, budget / ratio, ratio);
+    defer a.free(bh);
+    const blocks = try mlx.newData(bh.ptr, &[_]c_int{ 1, width, budget / ratio }, .int32);
+    defer _ = mlx.mlx_array_free(blocks);
+
+    qsa_attn_simdgroups_override = 2;
+    const ref = (try qsaAlignedSparseAttn(s, q, &view, blocks, ratio, 1.0 / 16.0, budget)) orelse return error.QsaDeclined;
+    defer _ = mlx.mlx_array_free(ref);
+    for ([_]c_int{ 4, 8, 16 }) |nsgt| {
+        qsa_attn_simdgroups_override = nsgt;
+        const got = (try qsaAlignedSparseAttn(s, q, &view, blocks, ratio, 1.0 / 16.0, budget)) orelse return error.QsaDeclined;
+        defer _ = mlx.mlx_array_free(got);
+        try qkvExpectBitsEqual(s, ref, got);
+    }
+    qsa_attn_simdgroups_override = null;
+
+    // Verify settleQsaAttnWidth warms all distinct nsgt values under grant_cap = 384 with zero late compiles after seal.
+    attn_kernels.forgetQsaGrants();
+    defer attn_kernels.forgetQsaGrants();
+    defer {
+        mlx.engine.kernel.grant_cap = std.math.maxInt(usize);
+        mlx.engine.kernel.grant_cap_name = "";
+    }
+    mlx.engine.kernel.grant_cap = 384;
+    mlx.engine.kernel.grant_cap_name = "sushi_attn_qsa256_qsplit";
+    var cfg: model_mod.ModelConfig = .{};
+    cfg.head_dim = 256;
+    cfg.num_attention_heads = 24;
+    cfg.num_key_value_heads = 2;
+    cfg.indexer_compress_ratio = 4;
+    try settleQsaAttnWidth(s, &cfg, KVQuantConfig.affine(8));
+
+    const test_widths = [_]c_int{ 1, 2, 3, 4, 6, 8 };
+    var qws: [test_widths.len]mlx.mlx_array = undefined;
+    var bws: [test_widths.len]mlx.mlx_array = undefined;
+    var built_w: usize = 0;
+    defer for (0..built_w) |i| {
+        _ = mlx.mlx_array_free(qws[i]);
+        _ = mlx.mlx_array_free(bws[i]);
+    };
+    for (test_widths, 0..) |w, i| {
+        qws[i] = try qkvIdentityArray(s, 24, w, 256, 0.31, .bfloat16);
+        errdefer _ = mlx.mlx_array_free(qws[i]);
+        const bhw = try qsaVerifyBlocksHost(a, random.random(), w, length, budget / ratio, ratio);
+        defer a.free(bhw);
+        bws[i] = try mlx.newData(bhw.ptr, &[_]c_int{ 1, w, budget / ratio }, .int32);
+        built_w += 1;
+    }
+
+    const was_sealed = core.sealed;
+    core.sealed = true;
+    defer {
+        core.sealed = was_sealed;
+        mlx.engine.late_names.clear();
+    }
+    const late0 = mlx.engine.latePipelines();
+    for (0..test_widths.len) |i| {
+        const out = (try qsaAlignedSparseAttn(s, qws[i], &view, bws[i], ratio, 1.0 / 16.0, budget)) orelse return error.QsaDeclined;
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_eval(out));
+    }
+    try testing.expectEqual(late0, mlx.engine.latePipelines());
+}

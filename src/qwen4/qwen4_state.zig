@@ -36,6 +36,9 @@ pub const State = struct {
     qsa_consts: qwen4_qsa_select.QsaBlockConsts = .{},
     /// QSA pooled-block cos/sin, built once per forward.
     qsa_pooled_rope: qwen4_qsa_select.QsaPooledRope = .{},
+    /// True while `qwen4_plan` owns the active execution/dry-probe scope and will call `clearExecCaches`
+    /// before that execution ends; false when an external arena/recording wraps a Qwen4 forward.
+    exec_caches_owned: bool = false,
     /// Test meter: how many times `qsaScoreBank` built or extended the transposed f32 operand.
     qsa_score_bank_builds: usize = 0,
     /// The MTP head, loaded when the pack carries `mtp.*`.

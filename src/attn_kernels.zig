@@ -1316,6 +1316,14 @@ pub fn grantedNsgt(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int) !c_int {
     return nsgt;
 }
 
+/// Compiles the split-K pipeline for `nsgt` simdgroups a group before pipeline seal so wider
+/// decode/verify widths that step down from `grantedNsgt` incur zero late pipeline compiles.
+pub fn warmSplitKWidth(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, nsgt: c_int) !void {
+    if (nsgt < key.nsg or nsgt > 32) return;
+    if (@import("tensor/plan/plan_api.zig").planned()) return;
+    _ = try probeSplitK(s, key, dk, nsgt);
+}
+
 /// Whether the GPU runs `key`'s split pass at `nsgt` simdgroups a group: one row over zeros, one kv head, one split.
 /// Uses a throwaway config so probing never evicts or counts against `qsa_attn_cfgs`.
 fn probeSplitK(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, nsgt: c_int) !bool {
