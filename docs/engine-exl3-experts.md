@@ -678,6 +678,7 @@ simdgroup per threadgroup for the shared down finish and adds its bf16 result, r
 rounded it. Every part runs its own statements and its own K split, so the output is the bytes of the shared chain folded
 into `moeDecodeClamped`'s reduce.
 On the native one-row 5120×1152, top-6 PAIR1 gate/up path, the default grid places a shared threadgroup before each of the first pairs of routed threadgroups. The remaining routed groups retain their original order.
+At width 1152 the shared down projection also runs first. In the six-expert reduction, four SIMD groups each finish 32 columns of the H128 block, preserving the routed summation order. On the M5 Max the dependent down/reduce pair saved a median 1.181 µs per layer (2.77%, 15 of 16 interleaved blocks) against the 97f38880 library. All 18 reduction dtype variants matched the frozen kernel over 72 configurations.
 - **Proof** (`exl3 rate groups: the shared expert riding ...`): bytes equal to `moeClamped` plus the folded reduce at 1
   to 16 rows (512/256 over four rate groups with a mixed class), a DSpark stage's one group at top-3, and the real
   5120/2304 geometry at 1, 2, 4 and 6 rows, with either part's threadgroups first, and five launches per layer.

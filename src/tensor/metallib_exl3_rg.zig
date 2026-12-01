@@ -370,7 +370,7 @@ fn narrowShardGrid(comptime shape: []const u8) []const u8 {
     ;
 }
 
-const narrow_down_grid = narrowShardGrid("FZ_AY == 6 && ODIM == 5120 && S_ODIM == ODIM && S_IDIM == IDIM && (IDIM == 640 || IDIM == 512)");
+const narrow_down_grid = narrowShardGrid("FZ_AY == 6 && ODIM == 5120 && S_ODIM == ODIM && S_IDIM == IDIM && (IDIM == 1152 || IDIM == 640 || IDIM == 512)");
 
 // The one-row shared gate/up groups walk longer K spans on the TP2 shard (ODIM 1152). Start them throughout the
 // first waves. Both remaps preserve the original coordinates within each projection and never apply together.
