@@ -10,7 +10,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
 
 ## Entry points
 
-- `src/main.zig`: entry, CLI flags + subcommands (`run/pull/list/serve/launch/kld/update`).
+- `src/main.zig`: entry, CLI flags + subcommands (`run/pull/list/launch/kld/bench/convert/repack/update/serve`).
 - `--model <path>` and `sushi run <path>` accept a relative path: `cli.resolveRelativeDir` makes an existing directory absolute (cwd at launch) before anything reads it, because the layout, discovery and cache helpers take absolute paths only.
 - `src/cli.zig`: alias → HF repo, resumable pull into `~/.sushi/models/<org>/<repo>`, `list`, `run` REPL.
 - `pull` takes top-level files, `mtp/` and GLM's `GLM-5.3-Flash-DFlash2/` assistant (the loader auto-detects that folder; a
@@ -31,7 +31,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   loop it is the ordinary graceful shutdown. Test: `tests/test_parent_pid.sh`.
 - **`sushi --guest-manifest`** prints the JSON such a host checks before routing (`version.writeGuestManifest`):
   version, commit, `guest_api`, the mlx/mlx-c pins, `min_macos` from the binary's own target, `model_types`
-  (`registry.guest_model_types`: the built archs whose registry line is marked `guest`, so not the unsupported MiMo) and the codebooks and window range the decoder
+  (`registry.guest_model_types`: the built archs whose registry line is marked `guest`, so not `mimo2` (unsupported) or `hy4flash` (`guest = false` in `src/arch/registry.zig`)) and the codebooks and window range the decoder
   accepts: `codebooks` under format `exl3`, `stq_codebooks` under format `stq` (the pairs `parseExpertQuant` admits).
   The release tarball ships it as `guest.json`, next to a `.sha256` of the tarball.
 
@@ -86,7 +86,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
 - Explicit prompts use the normal scheduler and chat request policy through a private loopback listener on an OS-assigned
   port. They never connect to an existing server or enter the REPL; the client is joined and the listener closes on exit.
 - `--think` enables thinking; `--think <word>` selects an effort the `--model` model's served effort table takes (built-in GLM low|high|max, with
-  `medium` served as `high` and `xhigh` as `max` and logged; Qwen off|low|medium|xhigh, with `high` and `max` served as `xhigh` and logged; MiMo off or any level as on; `/think` alike); another word fails with the accepted list and a
+  `medium` served as `high` and `xhigh` as `max` and logged; Hy4-Flash off|high|max, with `low` and `medium` served as `high` under 2048/16384 caps, `xhigh` as `max`, `minimal` → `low`, `on` → `high`; Qwen off|low|medium|xhigh, with `high` and `max` served as `xhigh` and logged; MiMo off or any level as on; `/think` alike); another word fails with the accepted list and a
   nonzero exit. Omission keeps the model default, one-shot and REPL alike. A model loaded on demand takes the word where it can, else keeps its own
   default ([server-http-apis](server-http-apis.md)).
 - MTP/KV settings, context, timeout, reasoning budgets, and sampling flags follow the serving policy, including
@@ -156,21 +156,24 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   `global_scheduler`, `global_registry`, `configured_mtp`, `configured_kv_quant`, the `prefix_cache_*` set, the SSD
   permit, the SSM checkpoint stride and cap, `max_concurrent`, the wired margin, the per-thread refusal slots) lives in
   `src/server_state.zig`. A Zig `var` cannot be re-exported, so a reader names `server_state`, never `server`.
-  `server.zig` keeps `serve`, `handleConnection` and the handlers; `src/http.zig` is the transport (bind, response
-  writers, the debug body log, `sendErrorResponse`, `jsonEscape`) and `src/request_parse.zig` reads a request (model id,
-  seed, cache key, content parts, tool definitions); both run in the host tier.
+  `server.zig` keeps `serve`, `handleConnection` and the handlers; `src/http.zig` is the HTTP bind/response/error
+  writer (`resolveBind`, `sendResponse*`, `sendErrorResponse`, `jsonEscape`), `src/http_conn.zig` owns the connection,
+  socket reader/writer, chunked/WS framing, `ROUTE_PATHS`, and `crossOriginRefused`, `src/byte_budget.zig` enforces
+  payload and idle-framing caps (`ByteBudget`), and `src/request_parse.zig` reads a request (model id,
+  seed, cache key, content parts, tool definitions); these run in the host tier.
 - **Bind**: `http.resolveBind` takes `--port`, else `server.port` of `model-settings.json`, else `127.0.0.1:12345`; `--host` takes an IPv4 literal, `0.0.0.0` or
   `localhost` (= 127.0.0.1; anything else is refused by name, never widened). Before any model loads,
   `ensurePortFree` probes the address with a connect AND a bind, so a listener or a bound-but-silent socket both refuse
   with "port N is already in use"; the listener binds with SO_REUSEADDR only, so a racing second sushi fails its bind
   with the same message instead of co-binding. Guard: `tests/test_port_conflict.sh`.
 - The arch gate: the loader refuses any `model_type` outside `model.served_model_types` (the registry's list of every
-  registered type, `-Darchs` or not: `qwen4_exp`, `mimo_v2`, `glm5_next`, `deepseek_v41`) by name
+  registered type, `-Darchs` or not: `qwen4_exp`, `mimo_v2`, `glm5_next`, `deepseek_v41`, `hy_v4_flash`) by name
   (`ArchitectureUnsupported` → 503). A registered type the build left out keeps its name in the refusal; the text lists
   the enabled archs in `gate_rank` order, each with its pack family from its `packs` slot. A checkpoint in an
   unsupported file format is refused by name (`ModelFormatUnsupported` → 503; `--model` exits); that text lists the
   enabled archs' types. A served arch off the supported list (MiMo, from 1.5.1) sets
-  `ModelConfig.unsupported_note` at parse, and the server logs that `[load]` warning on every load.
+  `ModelConfig.unsupported_note` at parse (and `guest = false` in `src/arch/registry.zig`), and the server logs that
+  `[load]` warning on every load; `hy4flash` also marks `guest = false`.
 - The pack-revision check is the first thing `loadWeightsForConfig` does after the arch gate, for every arch: a config
   that names `pack_revision` and a shard (MTP shards included) that carries another revision or none is refused
   `PackRevisionMixed` (503 `pack_revision_mixed`; the log names each file) before any weight bytes load
@@ -259,8 +262,8 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   process that was not given it (every test) reads and writes no manifest, and says so in its `[pipelines]` line. No
   flag, no env twin. Written after a complete Cooler warm (DeepSeek, Qwen4, Hy4-Flash), read at the next load of the
   same pack: [engine-own-forward](engine-own-forward.md#the-pipeline-manifest-and-binary-archive).
-- MTP's default is ON for `qwen4_exp` and `mimo_v2` (GLM's MTP stays off; source `default`; `/props settings.mtp.default_on` true); the flag and
-  the file can only turn it off, or on for an SSD-streamed pack. `settings.mtp.source` is that on/off choice's;
+- MTP's default is ON for `qwen4_exp`, `mimo_v2`, `deepseek_v41` (`DSpark` when shipped, resident or on supported streamed layouts), and `hy_v4_flash` (`DFly2` when shipped, resident or on supported streamed layouts), whereas GLM has no MTP head (`no_mtp_head = true`, using optional DFlash2 sidecar via `--drafter`); source `default`; `/props settings.mtp.default_on` true; the flag and
+  the file can only turn it off, or on for an SSD-streamed pack (an unsupported streamed pack drops the default head unless `--mtp` is forced). `settings.mtp.source` is that on/off choice's;
   `settings.mtp.depth_source` names `--mtp-min-depth/--mtp-max-depth` when they bound the depth, and `adaptive` is false
   while equal values pin one depth.
 - A load refused by `--max-resident-models` (every resident model serving a request) is a 503 `resident_models_cap`
@@ -269,7 +272,7 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   flight before it plans its evictions, so a model switch queues behind it; a model still pinned by its requests then
   refuses as above.
 - Per-model settings live in `~/.sushi/model-settings.json` (`src/model_settings.zig`: `ctx_size`, `kv_quant`,
-  `mtp`, `memory_budget_gb` (total RAM streaming budget in GiB, `0.1..512.0`, up to 1 decimal digit; mutually exclusive with legacy `ssd_budget_gb`), `ssd_budget_gb` (deprecated in 1.x, removed in Sushi 2.0: weights-only streaming budget in whole GiB `1..512`), `ssd_prefetch` (0..100; ignored with a log line on an arch with no expert prefetcher, whereas the flag is refused there), `preserve_thinking`, `vision`, `qwen_cooler` (bool, the same for Qwen3.8 and `--qwen-mlx-engine`; each arch reads only its own key, `arch_flags.coolerSettingOf`, and another arch's key is ignored with a log line), `ds41_cooler` (bool, default true: DeepSeek-V4.1 decodes on Sushi Cooler; false decodes on MLX, as `--ds41-mlx-engine` pins; ignored with a log line on other archs, disabled with its reason on the page for a pack or Mac Cooler cannot serve), `max_tokens`: the per-model twin of `--max-tokens`, a positive integer at most the model's context, the omitted-`max_tokens` budget of `ModelConfig.defaultMaxTokens`), `expert_cache_bias` (0..2, one constant, `expert_cache_bias_max`: a value outside it is refused by name by the flag, the file and the API, never clamped; the web UI shows an enable toggle (off = 0, the default; enabling starts a slider at 0.2, turning it off saves 0); the twin of `--expert-cache-bias`, which wins; `ModelConfig.expertCacheBias` hands the load's own value to its expert engine and its prefix namespace; offered only to a DeepSeek-V4.1, Qwen3.8 or Hy4-Flash STQ pack that streams, `ExpertStreamTraits.cache_bias`), stamped at BOTH load construction sites and resolved
+  `mtp`, `memory_budget_gb` (total RAM streaming budget in GiB, `0.1..512.0`, up to 1 decimal digit; mutually exclusive with legacy `ssd_budget_gb`), `ssd_budget_gb` (deprecated in 1.x, removed in Sushi 2.0: weights-only streaming budget in whole GiB `1..512`), `ssd_prefetch` (0..100; ignored with a log line on an arch with no expert prefetcher, whereas the flag is refused there), `preserve_thinking`, `vision`, `qwen_cooler` and `ds41_cooler` (bools, default `true` — Cooler-first: Qwen3.8 and DeepSeek-V4.1 decode on Sushi Cooler by default; `false` or `--qwen-mlx-engine` / `--ds41-mlx-engine` routes back to MLX; each arch reads only its own key via `arch_flags.coolerSettingOf` and another arch's key is ignored with a log line; disabled with its reason on the page for a pack or Mac Cooler cannot serve; these MLX opt-out controls are temporary in `1.x` through `1.9` before Sushi `2.0` becomes Cooler-only and removes MLX), `max_tokens`: the per-model twin of `--max-tokens`, a positive integer at most the model's context, the omitted-`max_tokens` budget of `ModelConfig.defaultMaxTokens`), `expert_cache_bias` (0..2, one constant, `expert_cache_bias_max`: a value outside it is refused by name by the flag, the file and the API, never clamped; the web UI shows an enable toggle (off = 0, the default; enabling starts a slider at 0.2, turning it off saves 0); the twin of `--expert-cache-bias`, which wins; `ModelConfig.expertCacheBias` hands the load's own value to its expert engine and its prefix namespace; offered only to a DeepSeek-V4.1, Qwen3.8 or Hy4-Flash STQ pack that streams, `ExpertStreamTraits.cache_bias`), `prefill_chunk_max` / `prefill_chunk_min` (`512|1024|2048|4096|8192`), `max_concurrent` (`1..32`, `sched_policy.MAX_BATCH_GROUP`; capped at `1` on exclusive-decode models like Hy4-Flash), `max_kv_tokens` (`0` = no cap)), stamped at BOTH load construction sites and resolved
   ONCE in `doLoadOnInferenceThread` (`preserve_thinking` per render, where a request can override it, and logged as
   `[chat] preserve_thinking on|off (source)` at load); read via `server.manualContext(config)` / `configuredKvQuantFor(config)`, never the raw
   server config.
@@ -290,7 +293,7 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   flag's line. Only the kv_quant refusal is in `ModelRegistry.refusals` (a hand-edited file decides it, so the next
   load re-reads the file); a flag against an arch is fixed until restart, so it is not a stored retry.
 - **A save is judged against the resolved context**: a `max_kv_tokens` below the `--ctx-size` in force is refused naming the flag (`Fit.ctx_flag`, set from the launch lock in `settings_api.save`), as the next load would; so is a `yarn_factor` that leaves the window below it. The flag in force is judged before the file's `ctx_size` it outranks.
-- **Effort tables live under `"effort:<family>"`** (`qwen4_exp`, `deepseek_v41`, `glm5_next`): `default` and one
+- **Effort tables live under `"effort:<family>"`** (`qwen4_exp`, `deepseek_v41`, `glm5_next`, `hy_v4_flash`): `default` and one
   object per effort word holding only the changed `offered`, `sends` and `cap` (shape, validation and precedence:
   [server-http-apis](server-http-apis.md#effort-tables)). Read once at start (`model_settings.loadEffortTables`, a bad
   field skipped with an `[effort]` line), replaced by a settings save at once, with no reload. Precedence: a request's
@@ -309,16 +312,16 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   batch group, every model's default for requests at once: `--max-concurrent` > the model's key > this key > 1, read at
   each load, which names the source in its `[concurrency]` line; the flag pins this key and each model's). A load resolves
   `max_concurrent` again once its streaming plan sets residency, which a resident load's row cap reads, and logs the
-  line once it is placed (`model_load.logConcurrency`).
+  line once it is placed (`model_load.logConcurrency`); `continue_after_thought` (bool, default `true`; `--no-continue-after-thought` pins it off; applies at once); and `hf_cache` (bool, default `false`; `--hf-cache` pins it on; saving rescans the Hugging Face Hub cache at once).
   The order is the same: `--prefix-cache-disk` / `--model-dir` outrank the file, which
   outranks the default; a file value counts as the operator's own number (no formula sizing). `main.zig` records which
   flags were given (`model_settings.launch_locks`), and `GET /v1/settings` reports those keys locked. The web UI edits the
   file through `POST /v1/settings` (validated, temp file + rename, [server-http-apis](server-http-apis.md#ssd-prefix-cache-and-settings-v1prefix-cache-v1settings));
   `model_settings.model_keys` is the one list of editable per-model keys, and the loader applies exactly the values its `validate` accepts
-  (one parse and one range: a hand-edited `ssd_budget_gb` over 512 is unset to both). The SSD ask (`server.diskAsk`) is atomic: the settings POST
+  (one parse and one range: a hand-edited `ssd_budget_gb` over 512 is unset to both). The SSD ask (`bills.diskAsk`, re-exported at `server.diskAsk` and read by the scheduler through `services.storage.currentDiskAsk()`) is atomic: the settings POST
   writes it from a connection thread, and every load, cold loads and their checkpoint stride included, reads it at load time rather than a boot snapshot.
   A key that does not apply to an arch (`model_settings.applies`) is logged as ignored at load and listed as not applying by `GET /v1/settings`;
-  `ssd_prefetch` also logs that it is ignored on a DeepSeek pack without STQ experts. `model_settings.Fit` (built by `arch_flags.settingsFit` from a loaded config, by the settings API from a stub's files) is the one set of facts behind `applies`, `limit` and `refuseEdits`; add a gate there, never in the page (`Fit.prefetch` is the arch's `ExpertStreamTraits.prefetch`; the arch that has a prefetcher also keeps no KV cache). A `kv_quant` file value GLM's latent cannot store (4) is dropped at stamping with a warning, never a refused load. `SUSHI_MODELS_DIR` is a test variable the engine does not read.
+  `ssd_prefetch` also logs that it is ignored on a DeepSeek or Hy4-Flash pack without STQ experts. `model_settings.Fit` (built by `arch_flags.settingsFit` from a loaded config, by the settings API from a stub's files) is the one set of facts behind `applies`, `limit` and `refuseEdits`; add a gate there, never in the page (`Fit.prefetch` is the arch's `ExpertStreamTraits.prefetch`; the arch that has a prefetcher also keeps no KV cache). A `kv_quant` file value GLM's latent cannot store (4) is dropped at stamping with a warning, never a refused load. `SUSHI_MODELS_DIR` is a test variable the engine does not read.
 - **The prefix cache's other tiers are launch flags only**: RAM retention is off unless
   `--prefix-cache-mem` is given with a size (`off` or `0` keeps it off), and the SSD tier is on unless `--prefix-cache-disk 0`,
   sized per model at load ([engine-prefix-cache](engine-prefix-cache.md#defaults)); its size alone has the
@@ -330,8 +333,24 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
 
 ## Scheduler and batching
 
-- `src/scheduler.zig`: slots, inference thread (sole MLX caller), queues, batching, admission, spec wiring, hot-cache
-  budget revise.
+- `src/scheduler.zig`: thin coordinator owning the inference thread (executes **Sushi Cooler** and, until MLX is cut off in Sushi 2.0, remains the sole legacy MLX caller), `Slot`, queues (`pending`,
+  `decoding`, `prefilling`, `admin_queue`, `cleanup_head`/`cleanup_tail`), tick orchestration, and `CancelReason` /
+  `Slot.detached` lifecycle, delegating acyclic logic to the four leaf modules under `src/scheduler/`:
+  - `src/scheduler/services.zig`: dependency-injection hook interfaces (`Services`, `StorageHooks`, `ThinkingHooks`,
+    `AdmissionFitsFn`, `AdmissionNumbersFn`, `DiskAsk`, `MediaFault`).
+  - `src/scheduler/control_plane.zig`: unified `AdminCmdFor` queue (`load_model`, `unload_model`, `prefix_admin`), `post`,
+    `popSettledLocked`, `failQueuedWaiters`, `runCommand`, `coldLoadDisk` (reading `services.storage.currentDiskAsk()`),
+    hot-cache budget revision/residency publishing (`reviseHotCacheBudgets`, `publishHotCacheResidency`),
+    `rearmDeclinedTiers`, `gpuWarmTick`, and `flushLiveStates`.
+  - `src/scheduler/token_sink.zig`: decode-time token emission, stop checks, and per-tick loop/thinking guards via
+    `Target` (`emitSerialToken`, `emitBlock`, `emitSpeculativeResult`, `emitPipelineDrain`, `checkBatchEntryStop`,
+    `checkDispatchStop`, `emitBatchedRow`, `loopRecoveryAction`, `runLoopGuards`) returning `EmitOutcome` / `GuardOutcome`
+    (`FinishDecision`).
+  - `src/scheduler/prefix_ops.zig`: prefix-cache commit, write-through, restore bookkeeping, cull/cleanup
+    orchestration, and idempotent slot finalization (`finalizeSlotStateOnce` latching `prefix_committed`/`state_released`,
+    `commitsAtCull`, `postPrefillTerminalWith`, `cullDecodingWith`, `commitCancelledAtCleanup`, `cleanupSlot`).
+  - AST lint rule `scheduler-leaf-import` (`scripts/lint/scheduler_leaf_import.zig`): enforces that no module under
+    `src/scheduler/` ever `@import`s `src/scheduler.zig` or `src/server.zig` (directly, via relative paths, or in tests).
 <a id="scheduler-policy"></a>
 - `src/sched_policy.zig` (host tier, MLX-free, names no arch): the scheduler's decisions over flags, counts and lengths.
   Each has a host test; `scheduler.zig` and `slot_admission.zig` gather the facts from the slot and act on the answer.
@@ -487,18 +506,30 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
 - **An exclusive slot blocks admission until the inference thread releases it** (`heldExclusive`: `prefilling`,
   `decoding` and `cleanup_head`; `complete()` keeps a slot in `decoding` until its pass is out): a disconnect must not let the next
   request prefill while the slot still owns the stream (`GlmStreamRequestBusy`).
+- **Normal client detach is separated from `CancelReason`**: `Scheduler.complete` checks `Slot.finished` / `Slot.error_code`
+  under `out_mu`, sets `Slot.detached`, and leaves `Slot.cancelled` false and `Slot.cancelReason() == .none` when the slot
+  already finished or errored. True cancellations assign `CancelReason` (`.client_cancel` on `cancel()` or unfinished
+  detach, `.stop_sequence` on `cancelOnStop()`, `.shutdown` on `cancelForShutdown()`) and set `cancelled` so in-flight
+  work stops promptly before `waitPassesOut` drains `Slot.in_pass`, preserving `may_continue` / `record_held` accounting in
+  `slot_outcome.cleanupOutcome`.
 - **A cancelled slot commits at the cull when its state is not the slot's own** (`commitsAtCull`: GLM's native request,
-  DeepSeek's live record), and its cleanup drain skips the commit (`committed_at_cull`). The cull drops the slot from
-  `decoding` before `complete()` queues it, so the next exclusive request is admitted in between; a DeepSeek commit
-  run after that publishes onto the next request's state.
-- **A plain batched tick stop-checks a slot with no pipeline state** (`batchEntryStops`) before forwarding its pending
-  token: a fresh DFlash2 slot whose prefill sampled EOS finishes `stop` with nothing published, as solo does.
+  DeepSeek's live record, or a `static_ledger` load), and `prefix_ops.finalizeSlotStateOnce` latches `Slot.prefix_committed`
+  so its cleanup drain skips committing again (`commitCancelledAtCleanup`). Non-shared slots leave `prefix_committed == false`
+  through the cull (`state_released` latches independently) and commit once at `cleanupSlot` before pending-disk flush and
+  `static_bill.syncParked`. The cull drops the slot from `decoding` before `complete()` queues it, so the next exclusive
+  request is admitted in between; a DeepSeek commit run after that would publish onto the next request's state.
+- **A plain batched tick stop-checks a slot with no pipeline state** (`token_sink.checkBatchEntryStop` / internal
+  `batchEntryStops`) before forwarding its pending token: a fresh DFlash2 slot whose prefill sampled EOS finishes `stop`
+  with nothing published, as solo does.
 - **Count a pending token once, in the decoder that consumes it.** Planner preflight uses `checkDispatchStop`
   (budget/EOS only), never the stateful pad-run check. Batch sampling does not count the next token; batch entry
   does, including a new token sampled while draining a pipeline. `tests/test_pad_run_replay.py` replays a local
   `SUSHI_PAD_REPLAY_REQUEST` fixture in warm concurrent waves; private captures are never committed.
-- **A slot the inference thread drops releases its GLM state there** (`releaseNativeState`: finish, error, cancel
-  (also one landing after prefill, `postPrefillTerminal`), failed prefill), not when its connection thread completes it: an errored request's reserve once held 11 GB.
+- **A slot the inference thread drops finalizes state once there** (`finalizeSlotStateOnce` / `releaseNativeState`: finish,
+  error, cancel — also one landing after prefill, `postPrefillTerminal` — or failed prefill), committing before
+  `releaseRequestState` (`sched.releaseState` + `static_bill.requestEnded` / `syncParked`) and latching `Slot.state_released`
+  so `cleanupSlot` never double-releases, rather than waiting for its connection thread to call `complete()`: an errored
+  request's reserve once held 11 GB.
 - `src/generate.zig`: generation, `commitForcedTokens`; `src/mtp_policy.zig` / `src/mtp_round.zig`: MTP policy and rounds; `src/sampler.zig`: sampling;
   `src/prefill_plan.zig`: prefill chunking; `src/degenerate.zig`: `StallClock`, loop-stop tiers. `src/tokenize_cache.zig`: per-LoadedModel LRU of rendered+encoded prompts, a hit matched by the key's bytes, never its hash alone; `src/segment_cache.zig`: per-model token ids of prompt segments.
 
@@ -580,7 +611,7 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
 - A handler frees no embeddings array itself: a request refused after its media was encoded (`PreparedMedia.deinit`, the
   sub-handlers' early returns) parks it through `Scheduler.orphanVision` in the same `orphan_vision` list.
 - A request's sampling state (`think_bound`, `constraint`) lives in its handler's frame: `complete` waits out any
-  inference pass holding the slot (`Slot.in_pass`, taken under `queue_mu`, woken via `pass_cond`) before the handler may free it.
+  inference pass holding the slot (`Slot.in_pass`, taken under `queue_mu` across decode ticks, `endPrefillPass`, and `cullDecodingWith`, woken via `pass_cond`) before the handler may free it.
   Guard: `tests/test_cancel_mid_tick.sh`.
 - **A request the admission tick holds (single-flight arch, memory) logs `[queue] waiting behind N request(s); running: P+G of
   max M tokens (~S s at R tok/s)` once, and `[queue] started after X s` when it starts**; the ETA is the running request's
@@ -593,8 +624,8 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   `beginShutdown` stops it at the next chunk; it ran a MiMo 512k prefill on past 120 s until SIGKILL.
 - **A shutdown is a gate, not a sweep**: `beginShutdown` sets `draining` under `queue_mu` in the same hold that cancels
   the slots, so a submit (one waiting for room too), a cold load, an image encode, an unload and a cache job after it
-  are refused with `error.Shutdown`, and queued loads and encodes fail then, not at `deinit`; with a connection thread
-  still alive past the drain bound `serve` skips the teardown that would free what it holds and returns
+  are refused with `error.Shutdown`, and queued loads and encodes fail then, not at `deinit`; `arch_serve.uninstall` runs only after `stopServing` and `scheduler.deinit` finish; with a connection thread
+  still alive past the drain bound `serve` skips the teardown (`scheduler.deinit`, `arch_serve.uninstall`, response store) that would free what it holds and returns
   `error.ConnectionsOutliveShutdown` (the CLI exits 1 on it before its own defers free anything). Every wait a connection
   thread can hold wakes on the shutdown: a send to a full socket (`SocketWriter.sendWithin`), and `close` skips the flush
   after a failed write; the registry's wait for a model's last user; queued unloads and cache clears; the vision orphan
@@ -607,11 +638,11 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   and `Conn.close` block on the same self-pipe, and `idleEvictLoop` waits on `ModelRegistry.state_cond` (parking at 0
   wakeups/s when no idle `.ready` model exists). A request whose line arrived gets the shutdown error (`Conn.readArrived`
   takes what is already there, bounded); only a request in flight holds the drain.
-- **`Conn.read(buf, limit_ms)` is the one read of a connection**: it waits first (`error.ReadStalled` past the limit,
+- **`Conn.read(buf, limit_ms)` (`src/http_conn.zig`) is the one read of a connection**: it waits first (`error.ReadStalled` past the limit,
   `error.Shutdown`), returns the bytes the reader holds alone and reads the socket only after it was seen readable,
   since a `readVec` past the held bytes blocks in the socket with no limit and no shutdown poll (a chunked upload sent
   whole got no answer); lint `conn-read-unbounded` keeps the reader and `takeReadable` inside it.
-- **Every byte a decoder takes counts toward a cap**: one `ByteBudget` for the chunked reader and the WebSocket reader
+- **Every byte a decoder takes counts toward a cap**: one `ByteBudget` (`src/byte_budget.zig`) for `ChunkDecoder` (`src/http_conn.zig`) and the WebSocket reader
   charges decoded payload against the cap (a message of exactly the cap is read, in pieces of any size: a piece's own
   minimal size line and CRLFs, or frame head, ride free with its bytes) and framing that carries nothing (chunk
   extensions and padding, the last chunk and trailers, empty fragments) against a fixed 8 KiB allowance, refused by
@@ -689,6 +720,7 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   `src/qwen4/qwen_vision.zig` / `src/mimo2/mimo_vision.zig` / `src/glm5/glm5_vision.zig` (Qwen3-VL
   image/video tower, M-RoPE positions over every block; MiMo-ViT images, [mimo2-arch](mimo2-arch.md#vision));
   `src/dsv41/dsv41_vision.zig` (DeepSeek-V4.1 images, [dsv41-arch](dsv41-arch.md#image-input));
+  `src/hy4flash/hy4_vision.zig` and `src/hy4flash/hy4_media.zig` (Hy4-Flash vision tower, merger, and processor);
   `stb_image` (JPEG, PNG, GIF first frame, BMP) + libwebp decode image input; `lib/stb_image_impl.c` names the formats compiled in.
 
 <a id="machine-state"></a>

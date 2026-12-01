@@ -239,16 +239,22 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
     if (expert_eng) |eng| eng.setWarmCacheOnly(true);
     defer if (expert_eng) |eng| eng.setWarmCacheOnly(prev_warm_clamp);
     var stages = StageTracker.init(io, expert_eng);
-    for (1..narrow_max + 1) |n| try request(io, a, xfm, ids[0..n], spec, .{ .temperature = 0 }, 2, 0);
-    stages.record("narrow");
-    for (wide) |n| try request(io, a, xfm, ids[0..n], spec, .{ .temperature = 0 }, 2, 0);
-    stages.record("wide");
-    // A chunk beside a decoding request runs the width the load fixes for it: one chunk of exactly those rows.
     const beside = besideChunk(c, chunk);
-    if (beside != 0 and beside < chunk) {
-        try request(io, a, xfm, ids[0 .. beside + 1], .{ .drafter = spec.drafter, .drafter_on = spec.drafter_on, .chunk = beside }, .{ .temperature = 0 }, 2, 0);
-        if (@import("builtin").is_test) beside_rows_for_test = beside;
-        stages.record("beside");
+    const dry_covered = try archWarmDryPipelines(xfm, chunk, beside);
+    if (dry_covered) stages.record("dry");
+    if (!dry_covered) {
+        for (1..narrow_max + 1) |n| try request(io, a, xfm, ids[0..n], spec, .{ .temperature = 0 }, 2, 0);
+        stages.record("narrow");
+        for (wide) |n| try request(io, a, xfm, ids[0..n], spec, .{ .temperature = 0 }, 2, 0);
+        stages.record("wide");
+        // A chunk beside a decoding request runs the width the load fixes for it: one chunk of exactly those rows.
+        if (beside != 0 and beside < chunk) {
+            try request(io, a, xfm, ids[0 .. beside + 1], .{ .drafter = spec.drafter, .drafter_on = spec.drafter_on, .chunk = beside }, .{ .temperature = 0 }, 2, 0);
+            if (@import("builtin").is_test) beside_rows_for_test = beside;
+            stages.record("beside");
+        }
+    } else if (@import("builtin").is_test and beside != 0 and beside < chunk) {
+        beside_rows_for_test = beside;
     }
     // Split where a served prompt is, at its prefix-cache restore point: its tail and the drafter's history take the
     // pieces' shapes.
@@ -288,14 +294,19 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
         try ran;
     }
     stages.record("longest");
-    // Reuse the cache state left by the `longest` request above instead of resetting and re-prefilling `longest` tokens a second time.
-    try narrowAfterOn(xfm, ids[0..longest]);
-    stages.record("narrow_after");
+    if (!dry_covered) {
+        // Reuse the cache state left by the `longest` request above instead of resetting and re-prefilling `longest` tokens a second time.
+        try narrowAfterOn(xfm, ids[0..longest]);
+        stages.record("narrow_after");
+    }
     try archWarmPackedGather(xfm);
     stages.record("packed_gather");
-    for (sampled ++ penalized) |sp| {
-        try request(io, a, xfm, ids[0..9], spec, sp, 8, 0);
-        try request(io, a, xfm, ids[0..9], .{}, sp, 4, 0);
+    // Keep one sampled request per drafter arm for model-side readout differences, plus direct synthetic
+    // sampler/penalty/grammar/verdict warming across every filter and penalty combination.
+    try warmSamplerPipelines(a, xfm, spec);
+    try request(io, a, xfm, ids[0..9], spec, sampled[3], 8, 0);
+    if (spec.drafter != null or spec.drafter_on) {
+        try request(io, a, xfm, ids[0..9], .{}, sampled[3], 4, 0);
     }
     try request(io, a, xfm, ids[0..9], .{}, .{ .temperature = 0 }, 4, 0);
     stages.record("sampled");
@@ -579,6 +590,424 @@ pub fn narrowAfter(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, ids: []const u
     try narrowAfterOn(xfm, ids);
 }
 
+/// Dry-discovers Metal pipelines for architectures providing `warmDryPipelines`; returns false otherwise.
+fn archWarmDryPipelines(xfm: *Trunk, chunk: u32, beside: u32) !bool {
+    const registry = @import("arch/registry.zig");
+    switch (registry.handleOf(xfm)) {
+        inline else => |m, t| if (comptime @hasDecl(registry.Mod(t), "warmDryPipelines")) return registry.Mod(t).warmDryPipelines(m, chunk, beside),
+    }
+    return false;
+}
+
+/// Output logit dtypes emitted by an architecture name's forward path, preserving sample-arena sizing contracts.
+pub fn logitsDtypesForArchName(arch_name: []const u8) []const mlx.mlx_dtype {
+    if (std.mem.eql(u8, arch_name, "hy4flash") or std.mem.eql(u8, arch_name, "dsv41")) return &.{.float32};
+    if (std.mem.eql(u8, arch_name, "qwen4")) return &.{.bfloat16};
+    return &.{ .float32, .bfloat16 };
+}
+
+fn warmLogitsDtypes(xfm: *const Trunk) []const mlx.mlx_dtype {
+    return switch (xfm.arch) {
+        inline else => |t| logitsDtypesForArchName(@tagName(t)),
+    };
+}
+
+fn warmSlice3d(src: mlx.mlx_array, start_row: c_int, stop_row: c_int, vocab: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    const start = [_]c_int{ 0, start_row, 0 };
+    const stop = [_]c_int{ 1, stop_row, vocab };
+    const strides = [_]c_int{ 1, 1, 1 };
+    try mlx.check(mlx.mlx_slice(&out, src, &start, 3, &stop, 3, &strides, 3, s));
+    return out;
+}
+
+fn warmSampleStepOnce(a: std.mem.Allocator, xfm: *Trunk, s: mlx.mlx_stream, logits: mlx.mlx_array, sp: sampler.SamplingParams, seen: []const u32, grammar: ?[]const bool) !void {
+    const arch_cooler = @import("arch/cooler.zig");
+    const st: sampler.Step = .{ .logits = logits, .sampling = sp, .generated = seen, .grammar = grammar };
+    const run = try arch_cooler.beginSample(xfm, st.mix());
+    const lazy = sampler.sampleStep(a, st, s) catch |e| {
+        run.fail();
+        return e;
+    };
+    const kept = try run.token(lazy);
+    defer _ = mlx.mlx_array_free(kept);
+    try mlx.check(mlx.mlx_array_eval(kept));
+}
+
+fn warmSampleSyncOnce(xfm: *Trunk, s: mlx.mlx_stream, logits: mlx.mlx_array, sp: sampler.SamplingParams, seen: []const u32) !void {
+    const arch_cooler = @import("arch/cooler.zig");
+    const run = try arch_cooler.beginSample(xfm, sampler.syncMix(sp, seen));
+    _ = sampler.sampleToken(logits, sp, seen, s) catch |e| {
+        run.fail();
+        return e;
+    };
+    try run.end();
+}
+
+fn warmSampleSeq2(a: std.mem.Allocator, s: mlx.mlx_stream, logits2: mlx.mlx_array, sp: sampler.SamplingParams, seen: []const u32) !void {
+    const wp = mlx.engine.widePhase();
+    defer wp.end();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    const lazy = try sampler.sampleStep(a, .{ .logits = logits2, .sampling = sp, .generated = seen }, s);
+    defer _ = mlx.mlx_array_free(lazy);
+    try mlx.check(mlx.mlx_array_eval(lazy));
+    _ = try sampler.sampleToken(logits2, sp, seen, s);
+}
+
+fn warmVerdictOnce(s: mlx.mlx_stream, xfm: *Trunk, logits_r: mlx.mlx_array, row_ids: mlx.mlx_array, committed: ?mlx.mlx_array, row_masks: ?[]const bool, sp: sampler.SamplingParams, rows: usize, vocab: usize) !void {
+    const seen_penalty = @import("seen_penalty.zig");
+    const spec_types = @import("spec_types.zig");
+    const arch_cooler = @import("arch/cooler.zig");
+    var mix: sampler.Mix = .{
+        .entry = .verdict,
+        .rows = @intCast(rows),
+        .suppress = sp.suppress_mask != null,
+        .greedy = sampler.isGreedyTemperature(sp.temperature),
+        .grammar = row_masks != null,
+    };
+    if (committed != null and sampler.penaltyActive(sp)) mix.penalties(sampler.penaltiesOf(sp));
+    const run = try arch_cooler.beginSample(xfm, mix);
+    var succeeded = false;
+    errdefer if (!succeeded) run.fail();
+    {
+        var held: [2]mlx.mlx_array = @splat(mlx.mlx_array_new());
+        var n_held: usize = 0;
+        defer for (held[0..n_held]) |h| {
+            _ = mlx.mlx_array_free(h);
+        };
+        var cur = logits_r;
+        if (committed) |comm| if (sampler.penaltyActive(sp)) {
+            held[n_held] = mlx.mlx_array_new();
+            n_held += 1;
+            try seen_penalty.shiftRows(&held[n_held - 1], cur, row_ids, comm, sampler.penaltiesOf(sp), s);
+            cur = held[n_held - 1];
+        };
+        if (row_masks) |rm| {
+            held[n_held] = mlx.mlx_array_new();
+            n_held += 1;
+            try sampler.applyRowMasks(&held[n_held - 1], cur, rm, rows, vocab, s);
+            cur = held[n_held - 1];
+        }
+        if (mix.greedy) {
+            var argm = try spec_types.verifyArgmax(cur, sp.suppress_mask, s);
+            defer argm.deinit();
+            try mlx.check(mlx.mlx_array_eval(argm.lazy()));
+        } else if (mlx.engine.isStream(s)) {
+            const draws = try sampler.verifyDraws(cur, @intCast(rows - 1), sp, s);
+            defer _ = mlx.mlx_array_free(draws);
+            try mlx.check(mlx.mlx_array_eval(draws));
+        } else {
+            const probs = try sampler.probsAllPositions(cur, sp, s);
+            defer _ = mlx.mlx_array_free(probs);
+            try mlx.check(mlx.mlx_array_eval(probs));
+        }
+    }
+    succeeded = true;
+    try run.end();
+}
+
+fn warmGlueShiftOnce(xfm: *Trunk, s: mlx.mlx_stream, logits_r: mlx.mlx_array, row_ids: mlx.mlx_array, committed: mlx.mlx_array, rows: usize, sp: sampler.SamplingParams) !void {
+    const seen_penalty = @import("seen_penalty.zig");
+    const spec_types = @import("spec_types.zig");
+    const arch_cooler = @import("arch/cooler.zig");
+    const glue = try arch_cooler.beginGlue(xfm);
+    errdefer glue.abort();
+    var shifted = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(shifted);
+    try seen_penalty.shiftRows(&shifted, logits_r, row_ids, committed, sampler.penaltiesOf(sp), s);
+    try glue.keep(&shifted);
+    var argm: spec_types.CommittedArgmax = .{};
+    defer argm.deinit();
+    var draws: mlx.mlx_array = .{ .ctx = null };
+    defer if (draws.ctx != null) {
+        _ = mlx.mlx_array_free(draws);
+    };
+    var probs: mlx.mlx_array = .{ .ctx = null };
+    defer if (probs.ctx != null) {
+        _ = mlx.mlx_array_free(probs);
+    };
+    if (sampler.isGreedyTemperature(sp.temperature)) {
+        argm = try spec_types.verifyArgmax(shifted, sp.suppress_mask, s);
+        if (argm.present()) try glue.keep(&argm.arr);
+        try glue.end();
+        try mlx.check(mlx.mlx_array_eval(argm.lazy()));
+    } else if (mlx.engine.isStream(s)) {
+        draws = try sampler.verifyDraws(shifted, @intCast(rows - 1), sp, s);
+        try glue.keep(&draws);
+        try glue.end();
+        try mlx.check(mlx.mlx_array_eval(draws));
+    } else {
+        probs = try sampler.probsAllPositions(shifted, sp, s);
+        try glue.keep(&probs);
+        try glue.end();
+        try mlx.check(mlx.mlx_array_eval(probs));
+    }
+}
+
+fn warmGlueVerdict(xfm: *Trunk, s: mlx.mlx_stream, logits_r: mlx.mlx_array, row_ids: mlx.mlx_array, row_ids_i64: ?mlx.mlx_array, committed: mlx.mlx_array, rows: usize, filter_list: []const sampler.SamplingParams, pen_list: []const sampler.SamplingParams) !void {
+    const spec_types = @import("spec_types.zig");
+    const arch_cooler = @import("arch/cooler.zig");
+    {
+        const glue = try arch_cooler.beginGlue(xfm);
+        errdefer glue.abort();
+        var argm = try spec_types.verifyArgmax(logits_r, xfm.suppress_mask, s);
+        defer argm.deinit();
+        if (argm.present()) try glue.keep(&argm.arr);
+        try glue.end();
+        try mlx.check(mlx.mlx_array_eval(argm.lazy()));
+    }
+    if (mlx.engine.isStream(s)) {
+        const glue = try arch_cooler.beginGlue(xfm);
+        errdefer glue.abort();
+        var sp = sampled[3];
+        sp.suppress_mask = xfm.suppress_mask;
+        sp.draw_root = 1;
+        var draws = try sampler.verifyDraws(logits_r, @intCast(rows - 1), sp, s);
+        defer _ = mlx.mlx_array_free(draws);
+        try glue.keep(&draws);
+        try glue.end();
+        try mlx.check(mlx.mlx_array_eval(draws));
+    }
+    for (filter_list) |sp| {
+        {
+            const glue = try arch_cooler.beginGlue(xfm);
+            errdefer glue.abort();
+            var probs = try sampler.probsAllPositions(logits_r, sp, s);
+            defer _ = mlx.mlx_array_free(probs);
+            try glue.keep(&probs);
+            try glue.end();
+            try mlx.check(mlx.mlx_array_eval(probs));
+        }
+        {
+            const glue = try arch_cooler.beginGlue(xfm);
+            errdefer glue.abort();
+            var last_p = try sampler.probsAtLastPos(logits_r, sp, s);
+            defer _ = mlx.mlx_array_free(last_p);
+            try glue.keep(&last_p);
+            try glue.end();
+            try mlx.check(mlx.mlx_array_eval(last_p));
+        }
+    }
+    for (pen_list) |sp| {
+        try warmGlueShiftOnce(xfm, s, logits_r, row_ids, committed, rows, sp);
+        // Concatenating i32 target token with u32 sampled/argmax draft tokens yields i64 `verify_input`.
+        if (row_ids_i64) |ids64| {
+            try warmGlueShiftOnce(xfm, s, logits_r, ids64, committed, rows, sp);
+        }
+    }
+}
+
+/// Directly exercises every sampler, filter, penalty, grammar mask, and verify-verdict kernel over synthetic
+/// logits in the architecture's native output dtype(s) instead of running full multi-step text requests.
+pub fn warmSamplerPipelines(a: std.mem.Allocator, xfm: *Trunk, spec: Spec) !void {
+    const seen_penalty = @import("seen_penalty.zig");
+    const arch_sched = @import("arch/sched.zig");
+    const sampler_draw = @import("sampler_draw.zig");
+    const s = xfm.outStream();
+    const vocab = xfm.config.vocab_size;
+    if (vocab == 0) return;
+    const vocab_c: c_int = @intCast(vocab);
+
+    const has_draft = spec.drafter != null or spec.drafter_on;
+    const raw_max = @import("generate.zig").Generator.mtpVerifyDraftsMax(&xfm.config) + 1;
+    const max_v_rows: usize = if (has_draft) @max(@as(usize, 2), @min(@max(raw_max, if (spec.drafter_on) @as(usize, 8) else 2), sampler_draw.max_rows)) else 2;
+
+    var seen_ids: [4]u32 = .{ 1, 2, 2, 7 };
+    for (&seen_ids, 0..) |*id, i| id.* = @intCast((i + 1) % vocab);
+
+    const grammar = try a.alloc(bool, vocab);
+    defer a.free(grammar);
+    @memset(grammar, true);
+    grammar[0] = false;
+
+    const row_masks: ?[]bool = if (spec.drafter_on) blk: {
+        const rm = try a.alloc(bool, max_v_rows * vocab);
+        @memset(rm, true);
+        rm[0] = false;
+        break :blk rm;
+    } else null;
+    defer if (row_masks) |rm| a.free(rm);
+
+    const sp_templates = [_]sampler.SamplingParams{
+        .{ .temperature = 0 },
+        sampled[0],
+        sampled[1],
+        sampled[2],
+        sampled[3],
+        .{ .temperature = 0.7, .min_p = 0.05 },
+        .{ .temperature = 0.7, .top_k = 40, .top_p = 0.9, .min_p = 0.05 },
+        .{ .temperature = 1.0, .top_k = 40, .top_p = 0.9 },
+        penalized[0],
+        penalized[1],
+        penalized[2],
+    };
+    var sp_list: [sp_templates.len]sampler.SamplingParams = undefined;
+    for (sp_templates, &sp_list) |src, *dst| {
+        dst.* = src;
+        dst.suppress_mask = xfm.suppress_mask;
+        dst.draw_root = 1;
+    }
+
+    for (warmLogitsDtypes(xfm)) |dt| {
+        var logits_block = mlx.mlx_array_new();
+        defer if (logits_block.ctx != null) {
+            _ = mlx.mlx_array_free(logits_block);
+        };
+        var logits_1 = mlx.mlx_array_new();
+        defer if (logits_1.ctx != null) {
+            _ = mlx.mlx_array_free(logits_1);
+        };
+        var logits_2 = mlx.mlx_array_new();
+        defer if (logits_2.ctx != null) {
+            _ = mlx.mlx_array_free(logits_2);
+        };
+        var committed = mlx.mlx_array_new();
+        defer if (committed.ctx != null) {
+            _ = mlx.mlx_array_free(committed);
+        };
+        {
+            const wp = mlx.engine.widePhase();
+            defer wp.end();
+            const host = mlx.engine.enter(s);
+            defer host.end();
+            try mlx.check(mlx.mlx_zeros(&logits_block, &[_]c_int{ 1, @intCast(max_v_rows), vocab_c }, 3, dt, s));
+            try mlx.check(mlx.mlx_array_eval(logits_block));
+            logits_1 = try warmSlice3d(logits_block, 0, 1, vocab_c, s);
+            logits_2 = try warmSlice3d(logits_block, 0, 2, vocab_c, s);
+            committed = try seen_penalty.buildCounts(a, &seen_ids, vocab);
+        }
+
+        for (sp_list) |sp| {
+            try warmSampleStepOnce(a, xfm, s, logits_1, sp, &seen_ids, null);
+            try warmSampleSyncOnce(xfm, s, logits_1, sp, &seen_ids);
+        }
+        // Grammar mask on greedy, filtered sampled, repeat-only, and full-penalized steps.
+        for ([_]sampler.SamplingParams{ sp_list[0], sp_list[4], sp_list[8], sp_list[10] }) |sp| {
+            try warmSampleStepOnce(a, xfm, s, logits_1, sp, &seen_ids, grammar);
+        }
+        // Multi-row seq_len > 1 slice branches in sampleStep / sampleToken.
+        for ([_]sampler.SamplingParams{ sp_list[0], sp_list[4], sp_list[8], sp_list[9], sp_list[10] }) |sp| {
+            try warmSampleSeq2(a, s, logits_2, sp, &seen_ids);
+        }
+
+        if (arch_sched.hasRowsForward(xfm)) {
+            const wp = mlx.engine.widePhase();
+            defer wp.end();
+            const host = mlx.engine.enter(s);
+            defer host.end();
+            const row_logits = [_]mlx.mlx_array{ logits_1, logits_1 };
+            var drawn: [2]i32 = undefined;
+            for ([_]?u64{ 1, null }) |seed| {
+                var row_sp = [_]sampler.SamplingParams{
+                    .{ .temperature = 0.7, .min_p = 0.05, .seed = seed, .suppress_mask = xfm.suppress_mask, .draw_root = 1 },
+                    .{ .temperature = 0.7, .min_p = 0.05, .seed = seed, .suppress_mask = xfm.suppress_mask, .draw_root = 2 },
+                };
+                try sampler.sampleRows(&drawn, &row_logits, &row_sp, s);
+            }
+        }
+
+        if (!has_draft) continue;
+        // Exercise `probsAtLastPos` (`seq_len == 1`) and `logitsStepProposal` across `mtpDraftSamplingFor`
+        // (including penalized targets) and `min_p`/`temp=1.0`.
+        {
+            const mtp_round = @import("mtp_round.zig");
+            const arch_cooler = @import("arch/cooler.zig");
+            const draft_temp = mtp_round.mtpDraftTempFor(&xfm.config);
+            const draft_pen = mtp_round.mtpDraftSamplingFor(sp_list[10], false, draft_temp);
+            const draft_minp = mtp_round.mtpDraftSamplingFor(sp_list[6], false, draft_temp);
+            for ([_]sampler.SamplingParams{ draft_pen, draft_minp, sp_list[7] }) |dsp| {
+                const glue = try arch_cooler.beginGlue(xfm);
+                errdefer glue.abort();
+                if (!spec.drafter_on) {
+                    var prop = try sampler.logitsStepProposal(logits_1, dsp, s);
+                    defer {
+                        _ = mlx.mlx_array_free(prop.id);
+                        _ = mlx.mlx_array_free(prop.q);
+                    }
+                    try glue.keep(&prop.id);
+                    try glue.keep(&prop.q);
+                    try glue.end();
+                    try mlx.check(mlx.mlx_array_eval(prop.id));
+                    try mlx.check(mlx.mlx_array_eval(prop.q));
+                } else {
+                    var probs = try sampler.probsAtLastPos(logits_1, dsp, s);
+                    defer _ = mlx.mlx_array_free(probs);
+                    try glue.keep(&probs);
+                    try glue.end();
+                    try mlx.check(mlx.mlx_array_eval(probs));
+                }
+            }
+        }
+
+        const min_v_rows: usize = if (spec.drafter_on) 1 else 2;
+        for (min_v_rows..max_v_rows + 1) |rows| {
+            var logits_r = mlx.mlx_array_new();
+            defer if (logits_r.ctx != null) {
+                _ = mlx.mlx_array_free(logits_r);
+            };
+            var row_ids = mlx.mlx_array_new();
+            defer if (row_ids.ctx != null) {
+                _ = mlx.mlx_array_free(row_ids);
+            };
+            var row_ids_i64 = mlx.mlx_array_new();
+            defer if (row_ids_i64.ctx != null) {
+                _ = mlx.mlx_array_free(row_ids_i64);
+            };
+            var row_ids_buf: [sampler_draw.max_rows]i32 = undefined;
+            var row_ids_i64_buf: [sampler_draw.max_rows]i64 = undefined;
+            for (row_ids_buf[0..rows], row_ids_i64_buf[0..rows], 0..) |*dst, *dst64, idx| {
+                dst.* = @intCast((idx + 1) % vocab);
+                dst64.* = dst.*;
+            }
+            {
+                const wp = mlx.engine.widePhase();
+                defer wp.end();
+                const host = mlx.engine.enter(s);
+                defer host.end();
+                logits_r = try warmSlice3d(logits_block, 0, @intCast(rows), vocab_c, s);
+                row_ids = try mlx.newData(&row_ids_buf, &[_]c_int{ 1, @intCast(rows) }, .int32);
+                if (!spec.drafter_on) {
+                    row_ids_i64 = try mlx.newData(&row_ids_i64_buf, &[_]c_int{ 1, @intCast(rows) }, .int64);
+                }
+            }
+
+            if (spec.drafter_on) {
+                try warmVerdictOnce(s, xfm, logits_r, row_ids, null, null, sp_list[0], rows, vocab);
+                const is_edge = rows == 1 or rows == 2 or rows == max_v_rows;
+                const filter_slice = if (!mlx.engine.isStream(s) and is_edge) sp_list[1..8] else sp_list[4..5];
+                for (filter_slice) |flt_sp| {
+                    try warmVerdictOnce(s, xfm, logits_r, row_ids, null, null, flt_sp, rows, vocab);
+                }
+                for (sp_list[8..11]) |pen_sp| {
+                    try warmVerdictOnce(s, xfm, logits_r, row_ids, committed, null, pen_sp, rows, vocab);
+                }
+                if (is_edge) {
+                    const rm = row_masks.?[0 .. rows * vocab];
+                    try warmVerdictOnce(s, xfm, logits_r, row_ids, null, rm, sp_list[0], rows, vocab);
+                    try warmVerdictOnce(s, xfm, logits_r, row_ids, committed, rm, sp_list[10], rows, vocab);
+                }
+            } else {
+                const is_edge = rows == 2 or rows == max_v_rows;
+                const filter_slice = if (is_edge) sp_list[1..8] else sp_list[4..5];
+                const pen_slice = if (is_edge) sp_list[8..11] else sp_list[10..11];
+                try warmGlueVerdict(
+                    xfm,
+                    s,
+                    logits_r,
+                    row_ids,
+                    if (row_ids_i64.ctx != null) row_ids_i64 else null,
+                    committed,
+                    rows,
+                    filter_slice,
+                    pen_slice,
+                );
+            }
+        }
+    }
+}
+
 /// What a prompt restored from the prefix cache past a sparse indexer's budget reads that no cold chunk does (the
 /// cached keys in their stored form), made over the keys `narrowAfter` left in the cache, by the arch that has it.
 fn archWarmPackedGather(xfm: *Trunk) !void {
@@ -651,4 +1080,132 @@ test "cooler warm: stage tracker computes per-stage deltas and formats concise s
         "narrow=400ms(45p,17f) longest=2000ms(15p,6f,2.50GB) packed_gather=50ms(2p)",
         tr.format(&buf),
     );
+}
+
+test "cooler warm: logitsDtypesForArchName returns exact model logit dtypes per architecture" {
+    const t = std.testing;
+    try t.expectEqualSlices(mlx.mlx_dtype, &.{.float32}, logitsDtypesForArchName("hy4flash"));
+    try t.expectEqualSlices(mlx.mlx_dtype, &.{.float32}, logitsDtypesForArchName("dsv41"));
+    try t.expectEqualSlices(mlx.mlx_dtype, &.{.bfloat16}, logitsDtypesForArchName("qwen4"));
+    try t.expectEqualSlices(mlx.mlx_dtype, &.{ .float32, .bfloat16 }, logitsDtypesForArchName("mimo2"));
+    try t.expectEqualSlices(mlx.mlx_dtype, &.{ .float32, .bfloat16 }, logitsDtypesForArchName("glm5"));
+}
+
+test "cooler warm: archWarmDryPipelines returns false on non-hy4 trunks" {
+    const t = std.testing;
+    const registry = @import("arch/registry.zig");
+    for ([_][]const u8{ "qwen4_exp", "deepseek_v41", "mimo_v2", "glm5_next" }) |model_type| {
+        if (registry.ofModelType(model_type)) |tag| {
+            var xfm = @import("test_support.zig").testTrunk(model_type);
+            xfm.arch = tag;
+            try t.expectEqual(false, try archWarmDryPipelines(&xfm, 512, 0));
+        }
+    }
+}
+
+test "cooler warm: warmSamplerPipelines and warmGlueVerdict exercise greedy, filtered, penalized, grammar, and 9-row verdict paths cleanly on CPU, MLX GPU, and engine streams" {
+    const t = std.testing;
+    const registry = @import("arch/registry.zig");
+    const sampler_draw = @import("sampler_draw.zig");
+    const seen_penalty = @import("seen_penalty.zig");
+    const tag = registry.ofModelType("hy_v4_flash") orelse return;
+    const q_tag = registry.ofModelType("qwen4_exp") orelse return;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    var mask_host: [64]bool = @splat(false);
+    mask_host[0] = true;
+    const mask_arr = try mlx.newData(&mask_host, &.{64}, .bool_);
+    defer _ = mlx.mlx_array_free(mask_arr);
+
+    var xfm = @import("test_support.zig").testTrunk("hy_v4_flash");
+    xfm.arch = tag;
+    xfm.allocator = t.allocator;
+    xfm.config.vocab_size = 64;
+    xfm.s = cpu;
+    xfm.suppress_mask = mask_arr;
+    try warmSamplerPipelines(t.allocator, &xfm, .{ .drafter_on = true, .chunk = 64 });
+    try warmSamplerPipelines(t.allocator, &xfm, .{ .drafter_on = false, .chunk = 64 });
+
+    var xfm9 = @import("test_support.zig").testTrunk("qwen4_exp");
+    xfm9.arch = q_tag;
+    xfm9.allocator = t.allocator;
+    xfm9.config.vocab_size = 64;
+    xfm9.s = cpu;
+    xfm9.suppress_mask = mask_arr;
+    try t.expectEqual(@as(u32, 8), generate.Generator.mtpVerifyDraftsMax(&xfm9.config));
+    const draft9: ?generate.MtpHeadRef = if (comptime generate.MtpHeadRef.has("qwen4")) generate.MtpHeadRef.of("qwen4", &xfm9) else null;
+    if (draft9 != null) try warmSamplerPipelines(t.allocator, &xfm9, .{ .drafter = draft9, .drafter_on = false, .chunk = 64 });
+
+    try mlx.requireGpu();
+    var flt = [_]sampler.SamplingParams{ sampled[0], sampled[3], .{ .temperature = 0.7, .min_p = 0.05 } };
+    for (&flt) |*sp| {
+        sp.suppress_mask = mask_arr;
+        sp.draw_root = 1;
+    }
+    var pens = penalized;
+    for (&pens) |*sp| {
+        sp.suppress_mask = mask_arr;
+        sp.draw_root = 1;
+    }
+
+    // Non-engine MLX GPU stream (e.g., glm5 / mimo2).
+    const gpu = mlx.gpuStream();
+    xfm.s = gpu;
+    xfm9.s = gpu;
+    try warmSamplerPipelines(t.allocator, &xfm, .{ .drafter_on = true, .chunk = 64 });
+    if (draft9 != null) try warmSamplerPipelines(t.allocator, &xfm9, .{ .drafter = draft9, .drafter_on = false, .chunk = 64 });
+    {
+        var logits_r = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(logits_r);
+        try mlx.check(mlx.mlx_zeros(&logits_r, &[_]c_int{ 1, 9, 64 }, 3, .bfloat16, gpu));
+        try mlx.check(mlx.mlx_array_eval(logits_r));
+        const row_ids_buf = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+        const row_ids = try mlx.newData(&row_ids_buf, &[_]c_int{ 1, 9 }, .int32);
+        defer _ = mlx.mlx_array_free(row_ids);
+        const row_ids_i64_buf = [_]i64{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+        const row_ids_i64 = try mlx.newData(&row_ids_i64_buf, &[_]c_int{ 1, 9 }, .int64);
+        defer _ = mlx.mlx_array_free(row_ids_i64);
+        const committed = try seen_penalty.buildCounts(t.allocator, &.{ 1, 2, 2 }, 64);
+        defer _ = mlx.mlx_array_free(committed);
+        try warmGlueVerdict(&xfm, gpu, logits_r, row_ids, row_ids_i64, committed, 9, &flt, &pens);
+    }
+
+    // Engine GPU stream (e.g., hy4flash / dsv41 / qwen4) after settling `sampler_draw`.
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("test_support.zig").restoreEngine(was);
+    defer sampler_draw.ladderForTest(std.math.maxInt(usize));
+    const eng = mlx.engine.stream();
+    try sampler_draw.settle(64, .float32, eng);
+    try sampler_draw.settle(64, .bfloat16, eng);
+    xfm.s = eng;
+    xfm9.s = eng;
+    {
+        const wp = mlx.engine.widePhase();
+        defer wp.end();
+        const host = mlx.engine.enter(eng);
+        defer host.end();
+        const mask_eng = try mlx.newData(&mask_host, &.{64}, .bool_);
+        defer _ = mlx.mlx_array_free(mask_eng);
+        xfm.suppress_mask = mask_eng;
+        xfm9.suppress_mask = mask_eng;
+        for (&flt) |*sp| sp.suppress_mask = mask_eng;
+        for (&pens) |*sp| sp.suppress_mask = mask_eng;
+        try warmSamplerPipelines(t.allocator, &xfm, .{ .drafter_on = true, .chunk = 64 });
+        if (draft9 != null) try warmSamplerPipelines(t.allocator, &xfm9, .{ .drafter = draft9, .drafter_on = false, .chunk = 64 });
+        var logits_r = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(logits_r);
+        try mlx.check(mlx.mlx_zeros(&logits_r, &[_]c_int{ 1, 9, 64 }, 3, .float32, eng));
+        try mlx.check(mlx.mlx_array_eval(logits_r));
+        const row_ids_buf = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+        const row_ids = try mlx.newData(&row_ids_buf, &[_]c_int{ 1, 9 }, .int32);
+        defer _ = mlx.mlx_array_free(row_ids);
+        const row_ids_i64_buf = [_]i64{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+        const row_ids_i64 = try mlx.newData(&row_ids_i64_buf, &[_]c_int{ 1, 9 }, .int64);
+        defer _ = mlx.mlx_array_free(row_ids_i64);
+        const committed = try seen_penalty.buildCounts(t.allocator, &.{ 1, 2, 2 }, 64);
+        defer _ = mlx.mlx_array_free(committed);
+        try warmGlueVerdict(&xfm, eng, logits_r, row_ids, row_ids_i64, committed, 9, &flt, &pens);
+    }
 }

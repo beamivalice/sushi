@@ -1,6 +1,6 @@
 # GLM-5.3: prefix cache, restore and spec state
 
-GLM-5.3 prefix cache, restore and spec state, split out of [engine-prefix-cache](engine-prefix-cache.md); everything shared by the served architectures stays there.
+GLM-5.3 prefix cache, restore and spec state (`glm5_next`, running on the **legacy MLX** backend slated for cutoff/migration in Sushi 2.0), split out of [engine-prefix-cache](engine-prefix-cache.md); everything shared by the served architectures stays there.
 
 
 <a id="glm"></a>
@@ -48,7 +48,7 @@ pooled index (`src/glm5/glm5_prefix.zig`; [glm5-arch](glm5-arch.md)).
   - Decode is unchanged, 29.9 to 30.2 tok/s.
   - SSD-only (`--prefix-cache-mem off --prefix-cache-disk 12GB`), turns growing from 32K to 42K tokens: 6.5 to 7.6 s
     warm against 33.9 s cold at 28K. A restart restored 41,720 tokens from disk in 115 ms.
-- **Sushi-2.5bpw + vision + A4, cache on at its defaults** (this change on fbdedc01, kv8, `--prefix-cache-entries 1`
+- **Sushi-2.5bpw + vision + A4, cache on at its defaults** (this change on fbdedc01, kv8, `--prefix-cache-entries 1` — historical CLI; `--prefix-cache-entries` has since been removed —
   so the cold arms follow an eviction, `taskpolicy -a`, lock held, 2026-10-05):
   - It advertises 1,048,576 and admits every request at 2048-row chunks.
   - An 8.6K appended prompt reuses 8,552 tokens and prefills in 0.60 s against 13.0 s cold. First-token |Δ logprob|
@@ -97,7 +97,7 @@ pooled index (`src/glm5/glm5_prefix.zig`; [glm5-arch](glm5-arch.md)).
     pending flush, which lands whole after the response ([SSD flush](engine-prefix-cache.md#ssd-flush)). Only
     SSD-only storage writes through during the prefill (next bullet).
 - **SSD-only prefill writes through, and a checkpoint leaves RAM once it is on SSD.** After each chunk
-  (`HotPrefixCache.writeThroughGlm`, armed by the gate every arch shares: SSD-first, a live writer, no media, at least
+  (`glm5_prefix.writeThroughGlm` via `prefix_ops.prefillWriteThroughCb` / `glm5_sched.writeThrough`, armed by the gate every arch shares: SSD-first, a live writer, no media, at least
   one disk chunk of new tokens) the rows through the chunk and the checkpoints so far go to the entry the commit later
   extends.
   - `DiskTier.settleCheckpoints` then waits out every checkpoint file but the newest one's and frees that state
@@ -116,9 +116,7 @@ pooled index (`src/glm5/glm5_prefix.zig`; [glm5-arch](glm5-arch.md)).
     without drafts.
   - A flush that swaps one checkpoint position for another compares the position lists, not their lengths
     (`appendCommitWithSpecBounded`); with eight kept, the prompt-end checkpoint was otherwise dropped from the index.
-- **A decode-phase cancel commits in `cullDecoding`**, before `releaseNativeState` resets the request that the
-  cleanup drain's commit would otherwise read. The drop decision is taken once per slot under `queue_mu`; the commit
-  and the release run outside it on the dropped slots, so a late cancel waits for the next tick.
+- **A decode-phase cancel commits before release** (`cullDecodingWith` -> `prefix_ops.cullDecodingWith`): the drop decision is taken once per slot under `queue_mu`, and `prefix_ops.finalizeSlotStateOnce` runs outside it on the dropped slots, gating the prefix commit (`slot.prefix_committed`) before `releaseNativeState` (`releaseStateOnce`, `slot.state_released`) resets the request (`postPrefillTerminalWith` enforces the same order on prefill cancels in `glm5_rows_tick.zig`), so a late cancel waits for the next tick.
 - **`commitImpl` owns the transferred checkpoints on every outcome**, including a failure of the retention snapshot.
 - **One schedule drives the capture and its bill** (`glm5_generate.glmCaptureSchedule`: the grid points in the tail, the
   prompt-end checkpoint, pool alignment, cold/warm backoff, the cap). The configured stride never enters, and

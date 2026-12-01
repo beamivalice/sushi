@@ -38,12 +38,12 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [perf-baselines](perf-base
   (the text holds EOS-like tokens): read `mean_kld` or the per-position rows.
 
 Native GLM capture runs the native forward through `sushi kld capture` with individual BF16 expert streaming,
-`--no-template --kv-quant off`, plus `--ssd-budget-gb` only because GLM has no RAM default to stream its BF16 experts under. It audits indexed text headers before loading:
+`--no-template --kv-quant off`, plus `--memory-budget-gb` (or legacy `--ssd-budget-gb`, deprecated and removed in Sushi 2.0) only because GLM has no RAM default to stream its BF16 experts under. It audits indexed text headers before loading:
 the trunk must be BF16/F32 and routed experts BF16. The capture selects the reference arm of every GLM fast path
 (`glm5_model.reference_numerics`) and runs with `MLX_ENABLE_TF32=0`.
 Other architecture capture behavior, serving defaults and compare profiles remain unchanged. The total ledger includes
-the trunk, full expert union, I/O bounce slabs, per-layer LRU and at least8 GiB request reserve; allocator cache is0.
-Dense prefill uses at most512 tokens per chunk and synchronous layers, with BF16 compressed MLA and FP32 KDA state.
+the trunk, full expert union, I/O bounce slabs, per-layer LRU and at least 8 GiB request reserve; allocator cache is 0.
+Dense prefill uses at most 512 tokens per chunk and synchronous layers, with BF16 compressed MLA and FP32 KDA state.
 Capture refuses any kv-quant; `kld compare --kv-quant 8` or `6` scores a GLM student with its served kv8 or kv6 latent.
 `sushi kld` loads through `model_load.launchRefusal`, the serving load's one question: an unserved arch, a launch flag or `--kv-quant` the arch cannot act on, and a context above the window or `max_kv_tokens` are refused by name before a weight is read.
 A GLM pack (not `bf16_individual`) captures through the generic path instead: a student self-reference of its served
@@ -116,7 +116,7 @@ main and for the reordered trunk rows) and is gated by the f32-truth bars and th
 
 `kld capture` and `compare` run `hy_v4_flash` through the generic path on serve's RAM default, as DeepSeek's, with
 exact routing. The model takes the latent width from the cache config at a request's step 0, so `--kv-quant off|16`
-(BF16, the teacher's) and `--kv-quant 8` (the engine's affine kv8, group 64) both capture and compare: the 1y reading
+(BF16, the teacher's) and `--kv-quant 8` (the engine's affine kv8, group 64) both capture and compare: the standard reading
 is a kv8 compare against a BF16-KV capture. Refused by name at load (`hy4_kld_capture.refuse`): another KV width
 (`Hy4KvQuantUnsupported`), `--qwen-gdn 16`, `--hidden-out` / `SUSHI_HIDDEN_OUT`, `SUSHI_IMATRIX_OUT`,
 `--expert-pick-tolerance` and `--drop-expert` (the routing is the host's exact top-k). `capture` refuses
@@ -178,7 +178,7 @@ Refused by name: a quantized latent,
 <a id="dsv41-capture"></a>
 ### DeepSeek-V4.1 calibration capture (layer-major)
 
-`--layer-major --tokens 1 --no-template` on a `deepseek_v41` checkpoint (`kld_capture.zig`) runs W windows through
+`--layer-major --tokens 1 --no-template` on a `deepseek_v41` checkpoint (`src/dsv41/kld_capture.zig`) runs W windows through
 layer 0, then layer 1, and so on, with one pinned union of the layer's 384 FP4 experts per batch
 (`dsv41_stream.Stream.pin`, the budget sizes W: the cache itself stays at its two-slot floor). The budget is the load's own (the setting, else serve's RAM default through `model_load.withRamDefault`) (a resident default sizes W as an explicit budget of its size would); a default that buys no window, or a box outside the tiers, is refused before the load, naming the budget one window needs. A window is one
 forward of at most 2048 rows (longer ones run in 2048-row chunks, each layer over all its chunks in order); the layer step
@@ -247,8 +247,8 @@ sushi kld compare --model "$STUDENT_MODEL" --fixture teacher-standard4 \
 ```
 
 A capture or compare needs no expert budget on DeepSeek or Hy4: the load takes serve's RAM default (streamed experts
-score the same logits). `--ssd-budget-gb` is for a box outside the RAM tiers, or a source with no RAM default that does
-not fit resident (GLM, MiMo BF16). A GLM pack is scored with `sushi kld compare --model <pack> --fixture <teacher>`.
+score the same logits; `compare` runs on Sushi Cooler by default for Qwen4 STQ/BF16, DeepSeek, and Hy4-Flash). `--memory-budget-gb <n[.d]>` is for a box outside the RAM tiers, or a source with no RAM default that does
+not fit resident (GLM, MiMo BF16; `--ssd-budget-gb` is deprecated and removed in Sushi 2.0). A GLM pack is scored with `sushi kld compare --model <pack> --fixture <teacher>`.
 
 The saved fixture contains token IDs and all 512 full-vocabulary rows per prompt,
 including rows after EOS. Compare reports all positions and the first-EOS-inclusive
@@ -372,12 +372,12 @@ but regressed wikitext KLD on this fixture and was replaced by the bit-exact FP3
 | Flash-Next 60x64 | Flash-Next | the 60x64 screen |
 | MiMo 16x512 raw | MiMo | the MOPD checkpoint as stored (FP8 trunk: bf16 weights in prefill, FP8 code x f32 block scale in decode), dense KV; captured 2026-09-30 by 83dc9b6c; mean strict NLL 0.2664; 652 s capture |
 
-Commands (MiMo; `--ssd-budget-gb` only because MiMo has no RAM default to stream its source under):
+Commands (MiMo; `--memory-budget-gb` only because MiMo has no RAM default to stream its source under):
 
 ```sh
 sushi kld capture --model <original checkpoint> \
   --prompts <the Flash-Next 16x512 raw fixture> --out <teacher dir> \
-  --tokens 512 --top-k 10 --label <label> --no-template --kv-quant off --ctx-size 8192 --ssd-budget-gb <n>
+  --tokens 512 --top-k 10 --label <label> --no-template --kv-quant off --ctx-size 8192 --memory-budget-gb <n[.d]>
 sushi kld compare --model <pack> --fixture <teacher dir> --label <label> \
   --kv-quant 8 --tokens 512 --top-k 10 --ctx-size 8192 --json <out>.json
 ```

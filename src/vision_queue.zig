@@ -58,7 +58,7 @@ pub const DeferredMedia = struct {
 
 /// A media encode the engine could not run: the connection thread's refusal of a request's media, the same text
 /// and status.
-pub const MediaRefusal = @import("request_media.zig").MediaFault;
+pub const MediaRefusal = @import("scheduler/services.zig").MediaRefusal;
 
 /// What a restored prefix lets the encode leave out.
 pub const MediaSkip = struct { blocks: usize = 0, images: usize = 0, videos: usize = 0, rows: usize = 0 };
@@ -135,7 +135,7 @@ pub const MediaEncode = struct {
         self.req.images = self.pix;
         self.req.videos = self.vids;
         self.req.order = self.order;
-        self.req.bill_bytes = if (cfg.qv_heads == 0) 0 else if (scheduler_mod.vision_encode_bill) |bill| bill(cfg, self.images, self.videos, rows) else 0;
+        self.req.bill_bytes = if (cfg.qv_heads == 0) 0 else if (sch.services.vision.encode_bill) |bill| bill(cfg, self.images, self.videos, rows) else 0;
         self.run = EncodeRun.begin(sch, &self.req);
     }
 
@@ -184,7 +184,7 @@ pub const MediaEncode = struct {
             // A refusal for memory is the request's own 503, as a prefill's is.
             if (std.mem.eql(u8, name, "TransientCapExceeded")) return error.TransientCapExceeded;
             if (std.mem.eql(u8, name, "OutOfMemory")) return error.OutOfMemory;
-            const fit = if (std.mem.eql(u8, name, vision_headroom_error)) (if (scheduler_mod.vision_fit_fault) |f| f(cfg, self.images, self.videos, self.rows, req.available_bytes) else null) else null;
+            const fit = if (std.mem.eql(u8, name, vision_headroom_error)) (if (self.run.?.sch.services.vision.fit_fault) |f| f(cfg, self.images, self.videos, self.rows, req.available_bytes) else null) else null;
             refusal.* = fit orelse MediaRefusal.init(true, "vision encoding failed: {s}", .{name});
             return error.MediaRefused;
         }
@@ -481,7 +481,7 @@ pub const EncodeRun = struct {
     pub const Step = enum { more, done };
 
     pub fn begin(sch: *Scheduler, req: *VisionEncodeRequest) EncodeRun {
-        return .{ .sch = sch, .req = req, .window = .{ .allocator = req.allocator, .config = req.model.config, .decode = scheduler_mod.vision_image_decode, .images = req.images } };
+        return .{ .sch = sch, .req = req, .window = .{ .allocator = req.allocator, .config = req.model.config, .decode = sch.services.vision.image_decode, .images = req.images } };
     }
 
     pub fn end(self: *EncodeRun) void {
@@ -521,7 +521,7 @@ pub const EncodeRun = struct {
             // The connection thread's fit check ran before the queue: a prefill's cache growth, or the
             // output of an encode ahead of this one, may have taken the headroom since. A load on the ledger reserved the encode
             // with its request (`static_bill.admit`), so no live reading gates it.
-            if (req.bill_bytes > 0) if (scheduler_mod.vision_encode_available) |available_fn| if (req.model.config) |cfg| if (cfg.static_ledger == null) {
+            if (req.bill_bytes > 0) if (self.sch.services.vision.encode_available) |available_fn| if (req.model.config) |cfg| if (cfg.static_ledger == null) {
                 const available = available_fn(cfg);
                 if (req.bill_bytes > available) {
                     req.available_bytes = available;
@@ -942,11 +942,8 @@ test "a queued vision encode is refused when its bill no longer fits, and an ear
     model.config = &cfg;
     model.vision_encoder = @ptrFromInt(@alignOf(VisionEncoder));
     vision_block_test_hook = Probe.tower;
-    scheduler_mod.vision_encode_available = Probe.available;
-    defer {
-        vision_block_test_hook = null;
-        scheduler_mod.vision_encode_available = null;
-    }
+    sch.services.vision.encode_available = Probe.available;
+    defer vision_block_test_hook = null;
 
     // Headroom shrank after the connection thread's check: the tower never runs.
     Probe.capacity = 50;
@@ -1052,13 +1049,9 @@ test "a restored prefix lets the encode skip its images, and the rest match a fu
     var encoder: VisionEncoder = .{ .allocator = testing.allocator, .s = mlx.mlx_default_cpu_stream_new() };
     model.vision_encoder = &encoder;
     vision_block_test_hook = Probe.tower;
-    scheduler_mod.vision_encode_available = Probe.available;
-    scheduler_mod.vision_encode_bill = Probe.bill;
-    defer {
-        vision_block_test_hook = null;
-        scheduler_mod.vision_encode_available = null;
-        scheduler_mod.vision_encode_bill = null;
-    }
+    sch.services.vision.encode_available = Probe.available;
+    sch.services.vision.encode_bill = Probe.bill;
+    defer vision_block_test_hook = null;
 
     const images = [_]chat_mod.ImageData{
         .{ .pixels = "\x01", .width = 4, .height = 1 },
@@ -1185,13 +1178,9 @@ test "undecoded images are decoded a window at a time, freed after their tower c
     var encoder: VisionEncoder = .{ .allocator = testing.allocator, .s = mlx.mlx_default_cpu_stream_new() };
     model.vision_encoder = &encoder;
     vision_block_test_hook = Probe.tower;
-    scheduler_mod.vision_encode_available = Probe.available;
-    scheduler_mod.vision_image_decode = Probe.decode;
-    defer {
-        vision_block_test_hook = null;
-        scheduler_mod.vision_encode_available = null;
-        scheduler_mod.vision_image_decode = null;
-    }
+    sch.services.vision.encode_available = Probe.available;
+    sch.services.vision.image_decode = Probe.decode;
+    defer vision_block_test_hook = null;
 
     const n = 20;
     var eager: [n]chat_mod.ImageData = undefined;
@@ -1263,15 +1252,10 @@ test "an encode refused for headroom after the restore names the bill of what it
     model.config = &cfg;
     model.vision_encoder = @ptrFromInt(@alignOf(VisionEncoder));
     vision_block_test_hook = Probe.tower;
-    scheduler_mod.vision_encode_available = Probe.available;
-    scheduler_mod.vision_encode_bill = Probe.bill;
-    scheduler_mod.vision_fit_fault = Probe.fault;
-    defer {
-        vision_block_test_hook = null;
-        scheduler_mod.vision_encode_available = null;
-        scheduler_mod.vision_encode_bill = null;
-        scheduler_mod.vision_fit_fault = null;
-    }
+    sch.services.vision.encode_available = Probe.available;
+    sch.services.vision.encode_bill = Probe.bill;
+    sch.services.vision.fit_fault = Probe.fault;
+    defer vision_block_test_hook = null;
     const images = [_]chat_mod.ImageData{ .{ .pixels = "\x01", .width = 4, .height = 1 }, .{ .pixels = "\x02", .width = 2, .height = 1 } };
     const blocks = [_]MediaBlock{ .{ .kind = .image, .rows = 4 }, .{ .kind = .image, .rows = 2 } };
     const media = DeferredMedia{ .allocator = testing.allocator, .images = &images, .videos = &.{}, .blocks = &blocks };
@@ -1514,11 +1498,8 @@ test "EncodeRun.step checks cancellation before opening headroom gate and frees 
     model.handle = null;
     model.vision_encoder = @ptrFromInt(@alignOf(VisionEncoder));
     vision_block_test_hook = Probe.tower;
-    scheduler_mod.vision_encode_available = Probe.available;
-    defer {
-        vision_block_test_hook = null;
-        scheduler_mod.vision_encode_available = null;
-    }
+    sch.services.vision.encode_available = Probe.available;
+    defer vision_block_test_hook = null;
 
     var cancel = std.atomic.Value(bool).init(true);
     const pixels = [_]VisionImagePixels{.{ .pixels = &.{}, .width = 1, .height = 1 }};

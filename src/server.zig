@@ -24,6 +24,7 @@ const arch_serve = @import("arch/serve.zig");
 const responses_mod = @import("responses.zig");
 const tokenize_cache_mod = @import("tokenize_cache.zig");
 const scheduler_mod = @import("scheduler.zig");
+const services_mod = @import("scheduler/services.zig");
 const model_load = @import("model_load.zig");
 const slot_admission = @import("slot_admission.zig");
 const model_registry_mod = @import("model_registry.zig");
@@ -742,27 +743,7 @@ fn thoughtFinishDetails(d: []const u8) ?[]const u8 {
 /// request body never re-parses, and a harvester silently pairs a model output
 /// with some EARLIER request's schema), and concurrent requests interleave.
 ///
-/// Framing is by byte COUNT, never a delimiter: both payloads are arbitrary bytes
-/// and any sentinel can occur inside them. libc `write(2)` like log.zig's sink
-/// (callers here carry no `Io`); O_APPEND keeps conn threads from interleaving.
-pub fn appendRawToolDump(path: []const u8, tools_json: ?[]const u8, text: []const u8) void {
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    if (path.len == 0 or path.len >= path_buf.len) return;
-    @memcpy(path_buf[0..path.len], path);
-    path_buf[path.len] = 0;
-    const path_z: [*:0]const u8 = @ptrCast(&path_buf);
-
-    const fd = std.c.open(path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o644));
-    if (fd < 0) return;
-    defer _ = std.c.close(fd);
-
-    const tools = tools_json orelse "";
-    var hdr: [96]u8 = undefined;
-    const h = std.fmt.bufPrint(&hdr, "\n===MLX_RAW_DUMP tools={d} raw={d}===\n", .{ tools.len, text.len }) catch return;
-    _ = std.c.write(fd, h.ptr, h.len);
-    if (tools.len > 0) _ = std.c.write(fd, tools.ptr, tools.len);
-    if (text.len > 0) _ = std.c.write(fd, text.ptr, text.len);
-}
+pub const appendRawToolDump = reply_mod.appendRawToolDump;
 
 /// Installs the load gate and says why the launch folder cannot load, or null: a `--model` folder the gate refuses ends
 /// the boot, as a failed startup load does.
@@ -780,6 +761,44 @@ fn launchRefusal(params: model_load.LoadParams, buf: []u8) ?[]const u8 {
 ///
 /// Order: bind; start the launch model's load and wait out its refusals (`Scheduler.init`); serve while the rest of
 /// the load runs; then the post-load lines and hooks, which a request that got the model waits for (`boot_gate`).
+fn noteGaugeActivity() void {
+    server_state.gauge_sampler.noteActivity();
+}
+
+/// Scheduler service callbacks and shutdown flag wired by the HTTP server.
+pub fn serverServices() services_mod.Services {
+    return .{
+        .admission = .{
+            .fits = &prefillFitsNow,
+            .numbers = &prefillBillNumbersNow,
+            .request_chunk = &requestPrefillChunkNow,
+            .adapt = &adaptivePrefillWidthNow,
+            .adaptive_enabled = &adaptivePrefillChunkEnabled,
+            .widen_ok = &adaptivePrefillWidenStillFits,
+            .refused_log = &logPrefillRefusal,
+        },
+        .vision = .{
+            .encode_available = &request_media.visionEncodeAvailable,
+            .image_decode = &request_media.decodeEncodedImage,
+            .encode_bill = &request_media.visionEncodeBillBytes,
+            .fit_fault = &towerFitFault,
+        },
+        .storage = .{
+            .load_serving_bill = &loadServingBill,
+            .hot_cache_budget_invalidate = &clearResolvedPrefixCacheMem,
+            .disk_ask = &diskAsk,
+            .effective_ssm_stride = &effectiveSsmCheckpointStride,
+        },
+        .thinking = .{
+            .loop_close_bound = &loopCloseBound,
+        },
+        .activity = .{
+            .note_activity = &noteGaugeActivity,
+        },
+        .shutdown_flag = &server_state.shutdown_requested,
+    };
+}
+
 pub fn serve(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -809,11 +828,6 @@ pub fn serve(
     defer server_state.configured_kv_quant = null;
     server_state.configured_mtp = load_params.mtp;
     defer server_state.configured_mtp = null;
-    scheduler_mod.load_serving_bill = &loadServingBill;
-    defer scheduler_mod.load_serving_bill = null;
-
-    scheduler_mod.prefill_ubench_chunk = &requestPrefillChunkNow;
-    defer scheduler_mod.prefill_ubench_chunk = null;
     if (comptime @import("builtin").is_test) if (cfg.test_on_cooler) |on| @import("cooler_side.zig").forTest(load_params.config, on);
 
     server_state.listen_host = host;
@@ -839,11 +853,17 @@ pub fn serve(
     //    are bound to that thread's GPU stream. `init` returns once the load
     //    has passed its refusals, so a refusal still ends the boot unserved.
     // False once a shutdown left connection threads running: what they hold is then never freed (`stopServing`).
+    var params = load_params;
+    params.services = params.services.withDefaults(serverServices());
     var drained = true;
+    var arch_hooks_installed = false;
+    // Uninstalled AFTER `stopServing` and `scheduler.deinit` finish so active connections and the
+    // inference thread never observe zeroed arch hooks (and skipped when `!drained`, like `deinit`).
+    defer if (drained and arch_hooks_installed) arch_serve.uninstall();
     var scheduler = scheduler_mod.Scheduler.init(
         allocator,
         io,
-        load_params,
+        params,
         server_state.max_concurrent,
     ) catch |err| {
         if (listener) |*l| l.deinit(io);
@@ -875,40 +895,18 @@ pub fn serve(
     defer if (!stopped) {
         drained = stopServing(io, &accept_thread, &listener, &client_thread);
     };
-    // A `--model` boot accepts while its model loads: a request that got the model waits at `boot_gate` for the hooks
-    // below. A headless boot has no gate and loads nothing, so it accepts once they are installed.
-    if (boots_model) accept_thread = try startAccepting(allocator, io, &listener, host, load_params.entry.id);
+    var post_load_hooks_ready = false;
+    // A `--model` boot accepts while its model loads: a request that got the model waits at `boot_gate` for the startup
+    // load and post-load hooks; headless boots have no gate, so they accept only after startup load, services, and
+    // arch serve hooks are all installed.
+    if (boots_model) accept_thread = try startAccepting(allocator, io, &listener, host, load_params.entry.id, scheduler, post_load_hooks_ready);
 
     try scheduler.awaitStartupLoad();
 
-    // The inference thread's evict-or-refuse hook (#353); the scheduler has no server import.
-    scheduler_mod.prefill_admission_fits = &prefillFitsNow;
-    defer scheduler_mod.prefill_admission_fits = null;
-    scheduler_mod.prefill_admission_numbers = &prefillBillNumbersNow;
-    defer scheduler_mod.prefill_admission_numbers = null;
-    scheduler_mod.prefill_request_chunk = &requestPrefillChunkNow;
-    defer scheduler_mod.prefill_request_chunk = null;
-    // The published budget is per model; retire it whenever the scheduler drops the cache.
-    scheduler_mod.hot_cache_budget_invalidate = &clearResolvedPrefixCacheMem;
-    defer scheduler_mod.hot_cache_budget_invalidate = null;
-    scheduler_mod.prefill_admission_refused_log = &logPrefillRefusal;
-    defer scheduler_mod.prefill_admission_refused_log = null;
-    // Asked by the prefill loop: the width of the next chunk, re-priced at every boundary.
-    scheduler_mod.prefill_chunk_adapt = &adaptivePrefillWidthNow;
-    defer scheduler_mod.prefill_chunk_adapt = null;
     arch_serve.install(mlxCacheLimitBytes(metrics.getTotalMemBytes()));
-    defer arch_serve.uninstall();
-    scheduler_mod.prefill_chunk_widen_ok = &adaptivePrefillWidenStillFits;
-    defer scheduler_mod.prefill_chunk_widen_ok = null;
-    // Whether the hook above can move anything for a given model (the installs are process-wide, so presence is not a gate).
-    scheduler_mod.prefill_chunk_adaptive_enabled = &adaptivePrefillChunkEnabled;
-    defer scheduler_mod.prefill_chunk_adaptive_enabled = null;
-    scheduler_mod.vision_encode_available = &request_media.visionEncodeAvailable;
-    scheduler_mod.vision_encode_bill = &request_media.visionEncodeBillBytes;
-    scheduler_mod.vision_image_decode = &request_media.decodeEncodedImage;
-    scheduler_mod.vision_fit_fault = &towerFitFault;
-    defer scheduler_mod.vision_encode_available = null;
-    if (!boots_model) accept_thread = try startAccepting(allocator, io, &listener, host, "");
+    arch_hooks_installed = true;
+    post_load_hooks_ready = true;
+    if (!boots_model) accept_thread = try startAccepting(allocator, io, &listener, host, "", scheduler, post_load_hooks_ready);
 
     // Idle eviction (--idle-evict-secs). Same lifetime shape as the sampler,
     // and never in `Scheduler.deinit` — see `IdleEvictCtx.stop`.
@@ -1075,16 +1073,29 @@ pub fn serve(
     log.info("\nShutting down gracefully...\n", .{});
 }
 
-/// Whether the request hooks were installed when the accept thread was spawned (a test reads it).
+/// Whether request services and post-load serve hooks were ready when the accept thread was spawned (a test reads it).
 pub var accept_spawned_with_hooks: bool = false;
+
+fn requestHooksReady(scheduler: *const scheduler_mod.Scheduler, post_load_hooks_ready: bool) bool {
+    const admission = scheduler.services.admission;
+    return post_load_hooks_ready and
+        scheduler.started.load(.acquire) and
+        arch_serve.isInstalled() and
+        admission.fits != null and
+        admission.numbers != null and
+        admission.request_chunk != null and
+        scheduler.services.vision.encode_available != null and
+        scheduler.services.storage.load_serving_bill != null and
+        scheduler.services.shutdown_flag != null;
+}
 
 /// Logs the listening line and starts the accept thread; null for a boot without a listener. `loading_id` is the launch
 /// model still loading ("" for a headless boot).
-fn startAccepting(allocator: std.mem.Allocator, io: std.Io, listener: *?std.Io.net.Server, host: []const u8, loading_id: []const u8) !?std.Thread {
+fn startAccepting(allocator: std.mem.Allocator, io: std.Io, listener: *?std.Io.net.Server, host: []const u8, loading_id: []const u8, scheduler: *const scheduler_mod.Scheduler, post_load_hooks_ready: bool) !?std.Thread {
     if (listener.* == null) return null;
     log.info("\nServer listening on http://{s}:{d}\n", .{ host, server_state.listen_port });
     if (loading_id.len > 0) log.info("  {s} is loading: the page, /health, /v1/models, /props, /v1/settings and the metrics answer now; generation waits for the model\n", .{loading_id});
-    if (comptime @import("builtin").is_test) accept_spawned_with_hooks = scheduler_mod.prefill_admission_fits != null;
+    if (comptime @import("builtin").is_test) accept_spawned_with_hooks = requestHooksReady(scheduler, post_load_hooks_ready);
     return try std.Thread.spawn(.{}, acceptLoop, .{ allocator, io, &listener.*.? });
 }
 
@@ -2962,48 +2973,8 @@ pub fn handleChatCompletions(
     }
 }
 
-pub const BudgetedReasoning = struct {
-    text: []const u8,
-    owned: bool,
-    truncated: bool = false,
-    total_tokens: usize = 0,
-};
-
-pub fn reasoningWithinBudget(allocator: std.mem.Allocator, tok: *const Tokenizer, reasoning: []const u8, budget: i32) !BudgetedReasoning {
-    if (budget < 0) return .{ .text = reasoning, .owned = false };
-    const bare = try think_tags.withoutLead(allocator, reasoning);
-    const clean = bare orelse reasoning;
-    const ids = tok.encode(allocator, clean) catch |err| {
-        if (bare) |b| allocator.free(b);
-        return err;
-    };
-    defer allocator.free(ids);
-    const n: usize = @intCast(budget);
-    if (ids.len <= n) {
-        return if (bare) |b|
-            .{ .text = b, .owned = true, .truncated = false, .total_tokens = ids.len }
-        else
-            .{ .text = reasoning, .owned = false, .truncated = false, .total_tokens = ids.len };
-    }
-    if (bare) |b| allocator.free(b);
-    const cut = try tok.decode(allocator, ids[0..n]);
-    const whole = wholeCharsLen(cut);
-    if (whole == cut.len) return .{ .text = cut, .owned = true, .truncated = true, .total_tokens = ids.len };
-    defer allocator.free(cut);
-    return .{ .text = try allocator.dupe(u8, cut[0..whole]), .owned = true, .truncated = true, .total_tokens = ids.len };
-}
-
-/// The length of `text` without a trailing character a token cut left half-written.
-fn wholeCharsLen(text: []const u8) usize {
-    var i = text.len;
-    while (i > text.len -| 3) {
-        i -= 1;
-        if (text[i] & 0xC0 == 0x80) continue;
-        const want = std.unicode.utf8ByteSequenceLength(text[i]) catch return text.len;
-        return if (i + want > text.len) i else text.len;
-    }
-    return text.len;
-}
+pub const BudgetedReasoning = think_tags.BudgetedReasoning;
+pub const reasoningWithinBudget = think_tags.reasoningWithinBudget;
 
 /// Will this request build the MTP head's cache? The admission bill prices the head's KV, state and QSA ring
 /// only then: a request a DFlash2 drafter serves never allocates them.
@@ -3825,30 +3796,6 @@ test "defaultEnableMtp: a served MoE pack with its head loaded defaults ON; stre
     try t.expect(model_mod.isServedArch("qwen4_exp") and model_mod.isServedArch("mimo_v2"));
 }
 
-test "reasoningWithinBudget cuts a thought at the budget and keeps a shorter one whole" {
-    const a = std.testing.allocator;
-    var tok = Tokenizer.initEmpty(a);
-    defer tok.vocab.deinit();
-    defer tok.id_to_token.deinit();
-    defer tok.merge_ranks.deinit();
-    defer tok.special_tokens.deinit();
-    defer tok.unicode_to_byte.deinit();
-    try tok.special_tokens.put("aa", 1);
-    try tok.special_tokens.put("bb", 2);
-    try tok.special_tokens.put("cc", 3);
-    try tok.id_to_token.put(1, "aa");
-    try tok.id_to_token.put(2, "bb");
-    try tok.id_to_token.put(3, "cc");
-    const thought = "aabbcc";
-    const under = try reasoningWithinBudget(a, &tok, thought, 3);
-    defer if (under.owned) a.free(under.text);
-    try std.testing.expect(!under.owned);
-    try std.testing.expectEqualStrings(thought, under.text);
-    const over = try reasoningWithinBudget(a, &tok, thought, 2);
-    defer if (over.owned) a.free(over.text);
-    try std.testing.expectEqualStrings("aabb", over.text);
-}
-
 test "a budget-closed thought commits the separator its template writes before an answer" {
     const a = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
@@ -3898,49 +3845,6 @@ test "a reasoning budget closes a thought with the :opensource closer token the 
     defer a.free(early);
     try std.testing.expectEqualSlices(u32, early, forced[0..early.len]);
     try std.testing.expectEqualSlices(u32, &.{closer_id}, forced[early.len..]);
-}
-
-test "reasoningWithinBudget never cuts inside a character" {
-    const a = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(a);
-    defer arena_state.deinit();
-    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{});
-    defer tokenizer_mod.deinitTestTokenizer(&tok);
-    const thought = "a\u{e9}\u{4e2d}\u{1F600}b";
-    const ids = try tok.encode(a, thought);
-    defer a.free(ids);
-    for (0..ids.len) |n| {
-        const cut = try reasoningWithinBudget(a, &tok, thought, @intCast(n));
-        defer if (cut.owned) a.free(cut.text);
-        try std.testing.expect(std.unicode.utf8ValidateSlice(cut.text));
-        try std.testing.expect(std.mem.startsWith(u8, thought, cut.text));
-    }
-}
-
-test "reasoningWithinBudget strips structural tag leads before encoding and never splits them" {
-    const a = std.testing.allocator;
-    const lead = think_tags.Reading.call_token.lead();
-    var arena_state = std.heap.ArenaAllocator.init(a);
-    defer arena_state.deinit();
-    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>" });
-    defer tokenizer_mod.deinitTestTokenizer(&tok);
-    const bare = "ab<tool_call>cd";
-    const thought = try std.mem.concat(a, u8, &.{ "ab", lead, "<tool_call>cd" });
-    defer a.free(thought);
-    const bare_ids = try tok.encode(a, bare);
-    defer a.free(bare_ids);
-    try std.testing.expectEqual(@as(usize, 5), bare_ids.len);
-    const full = try reasoningWithinBudget(a, &tok, thought, @intCast(bare_ids.len));
-    defer if (full.owned) a.free(full.text);
-    try std.testing.expectEqualStrings(bare, full.text);
-    for (0..bare_ids.len + 1) |n| {
-        const cut = try reasoningWithinBudget(a, &tok, thought, @intCast(n));
-        defer if (cut.owned) a.free(cut.text);
-        try std.testing.expect(std.unicode.utf8ValidateSlice(cut.text));
-        try std.testing.expect(std.mem.indexOf(u8, cut.text, lead) == null);
-        try std.testing.expect(std.mem.indexOf(u8, cut.text, "\u{fffd}") == null);
-        try std.testing.expect(std.mem.startsWith(u8, bare, cut.text));
-    }
 }
 
 test "the out-of-memory 503 names the cap's flag and never blames concurrency" {
@@ -4716,4 +4620,90 @@ test "sampleGauges excludes queued waiting requests from requests_running" {
     const p2 = m.loadPhases();
     try std.testing.expectEqual(@as(u64, 0), p2.running());
     try std.testing.expectEqual(@as(u64, 2), p2.pending);
+}
+
+test "requestHooksReady requires services, startup completion, arch_serve.install, and post-load readiness" {
+    var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    try std.testing.expect(!requestHooksReady(&sch, false));
+    try std.testing.expect(!requestHooksReady(&sch, true));
+
+    sch.services = serverServices();
+    try std.testing.expect(!requestHooksReady(&sch, false));
+    try std.testing.expect(!requestHooksReady(&sch, true));
+
+    sch.started.store(true, .release);
+    try std.testing.expect(!requestHooksReady(&sch, false));
+    try std.testing.expect(!requestHooksReady(&sch, true));
+
+    arch_serve.install(0);
+    defer arch_serve.uninstall();
+    try std.testing.expect(!requestHooksReady(&sch, false));
+    try std.testing.expect(requestHooksReady(&sch, true));
+}
+
+test "serve keeps arch_serve installed until stopServing and scheduler.deinit finish" {
+    const a = std.testing.allocator;
+    const prev_shutdown = server_state.shutdown_requested.swap(false, .acq_rel);
+    const prev_cfg = server_state.server_config;
+    const prev_host = server_state.listen_host;
+    const prev_port = server_state.listen_port;
+    const prev_hook = after_drain_loop_for_test;
+    defer {
+        after_drain_loop_for_test = prev_hook;
+        server_state.server_config = prev_cfg;
+        server_state.listen_host = prev_host;
+        server_state.listen_port = prev_port;
+        server_state.shutdown_requested.store(prev_shutdown, .release);
+        server_state.drainShutdownWakeIfNotRequested();
+        if (arch_serve.isInstalled()) arch_serve.uninstall();
+    }
+    server_state.drainShutdownWakeIfNotRequested();
+
+    const Probe = struct {
+        var installed_during_stop: bool = false;
+        var scheduler_live_during_stop: bool = false;
+
+        fn dummyClient() anyerror!std.Thread {
+            return error.ShouldNotStartClient;
+        }
+        fn failOnReady(_: u16) anyerror!std.Thread {
+            return error.TestAbortAfterInstall;
+        }
+        fn afterDrain() void {
+            installed_during_stop = arch_serve.isInstalled();
+            scheduler_live_during_stop = server_state.global_scheduler != null;
+        }
+    };
+    Probe.installed_during_stop = false;
+    Probe.scheduler_live_during_stop = false;
+    after_drain_loop_for_test = Probe.afterDrain;
+
+    var reg = try ModelRegistry.init(a, std.testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    var stub = try model_load.headlessStubCpuState(a);
+    defer model_load.freeCpuState(a, &stub);
+    const entry = try reg.registerStub("tiny", "serve-uninstall-stub", 64 << 20);
+    try reg.setDefault("tiny");
+
+    const load_params = model_load.LoadParams{
+        .registry = reg,
+        .entry = entry,
+        .config = stub.config,
+        .tok = stub.tok,
+        .chat_config = stub.chat_config,
+        .model_dir = "",
+        .no_initial_load = true,
+        .load_vision = false,
+        .warmup_eager = false,
+    };
+    const cfg = server_state.ServerConfig{
+        .embedded_client = &Probe.dummyClient,
+        .on_ready = &Probe.failOnReady,
+        .test_skip_warm = true,
+    };
+
+    try std.testing.expectError(error.TestAbortAfterInstall, serve(std.testing.io, a, load_params, stub.config, "127.0.0.1", 0, cfg));
+    try std.testing.expect(Probe.scheduler_live_during_stop);
+    try std.testing.expect(Probe.installed_during_stop);
+    try std.testing.expect(!arch_serve.isInstalled());
 }

@@ -1,6 +1,6 @@
 # Hy4-Flash (`hy_v4_flash`): the design for Sushi Cooler
 
-Tencent's Hy4-Flash is served from sushi 1.8.0, on Sushi Cooler. This doc maps its forward pass onto the engine, component by component:
+Tencent's Hy4-Flash has been served since sushi 1.8.0 (current `main` `1.9.0-dev1`), on Sushi Cooler. This doc maps its forward pass onto the engine, component by component:
 the formula, the public source that pins it, and the engine piece it reuses or needs. It also lists the seams the
 engine must generalize first, the memory bill, what a pack needs, the parity plan, the open questions, and the parts
 the work lands in.
@@ -13,11 +13,11 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-arch-seam](engine-
 
 ## Release plan
 
-- Hy4-Flash ships in **sushi 1.8.0**, on Sushi Cooler only. No MLX route is built for it, so it has no MLX opt-out.
-  The engine therefore needs a way to declare an arch that is on Sushi Cooler with no opt-out ([seam R1](#r1)).
-- The existing archs' MLX opt-outs (`--ds41-mlx-engine`, `--qwen-mlx-engine`) stay through 1.7, 1.8 and 1.9.
-- From 2.0, sushi is Sushi Cooler only, with no MLX route for any arch.
-- Text first, then images, then the DFly2 drafter: all three ship in 1.8.0. Video is outside 1.8.0.
+- Hy4-Flash shipped in **sushi 1.8.0**, on Sushi Cooler only (`arch_config.Cooler = .{ .opt_out = null }` in [seam R1](#r1)).
+  No MLX route was ever built for it, so it has no MLX opt-out.
+- The existing archs' MLX opt-outs (`--ds41-mlx-engine`, `--qwen-mlx-engine`) remain deprecated through 1.9.x and are removed in Sushi 2.0.
+- From Sushi 2.0, sushi is Sushi Cooler only, with no MLX route for any arch.
+- Text, images, and the DFly2 drafter all shipped in 1.8.0 (`hy4-flash:4bpw` and `hy4-flash:2.25bpw` packs). Video remains outside scope.
 
 ## Sources
 
@@ -135,7 +135,8 @@ activation dtype before the weight multiplies.
   each 128-row chunk and along the token's column and scale by `suh·svh`, in the host decode's f32 order, so a row is
   `EmbedGather.rows`' bytes. The decode needs only NAX's fragment layout, not its matrix units, so an M1 or M2 runs it
   too (a host gather made the DFly2 draft read each slot's token back to the CPU: five waits a draft, not one). On the
-  M1 Max 32 GB, STQ 2.25bpw, `--ctx-size 200000 --prefill-chunk-max 1024 --ssd-budget-gb 20 --expert-cache-bias 0.2`,
+  M1 Max 32 GB, STQ 2.25bpw, `--ctx-size 200000 --prefill-chunk-max 1024 --ssd-budget-gb 20 --expert-cache-bias 0.2`
+  (recorded `afc846e2` run; `--ssd-budget-gb` is deprecated and removed in 2.0 in favor of `--memory-budget-gb`),
   a cold 4k code request, GPU lock, one run each: DFly2 decode 16.5 tok/s against 13.5 on the host gather, prefill 61
   against 55 tok/s (afc846e2 against 25739537), and the load's two region measures 2.4 and 2.8 s against 5.3 and 5.2. The host
   gather serves only off the GPU; it keeps the blocks it decoded last, to `EmbedGather.block_cache_bytes` (64 MiB, 42
@@ -177,7 +178,7 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
   - The hash is DeepSeek's `Hash` with two parameters, the seed and the id the multipliers are drawn with
     ([R2](#r2)).
   - The table is never resident. That is 126.7 GB BF16, or 63.4 GB as plain e4m3: read by row from SSD through DeepSeek's
-    `Table`, `RowCache` and `Prefetch`. `forwardSpliced` wires `engramRowsAfterWithPf` and `startEngramPrefetch`
+    `Table` and `Prefetch` (Hy4 keeps no `RowCache` — `EngramW` reads rows directly through the shard). `forwardSpliced` wires `engramRowsAfterWithPf` and `startEngramPrefetch`
     (`75a20f8b`, paired with `engram.zig` condvar prefetch wait `3a5217ee`) so the prompt's next chunk reads from SSD
     asynchronously while the GPU runs the current chunk, and a decode token's rows hide behind the layers before layer 1;
     `Prefetch.markEnded` broadcasts under `item_mu` so stopped or cancelled prefetches wake `take` with `EngramRead`,
@@ -458,7 +459,7 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
       fills any unfilled tail slots (e.g. from `NaN` logits) with sentinel `maxInt(u16)` / `-inf`, and
       `prefetch_plan.rankWanted` skips `NaN` scores so ordering stays strictly weak-ordered.
   - The routed chain is the STQ rate-group chain with the clamped SwiGLU at 1536 × 1536, streamed through the expert
-    cache from `--ssd-budget-gb` as DeepSeek's are ([engine-exl3-experts](engine-exl3-experts.md#rate-groups)). Both
+    cache from `--memory-budget-gb` (total unified RAM budget; `--ssd-budget-gb` is deprecated and removed in 2.0) as DeepSeek's are ([engine-exl3-experts](engine-exl3-experts.md#rate-groups)). Both
     run tile-major: the resident bank is `raggedOwned(.pair_major)` and the stream's pools take the pack's tiles
     unchanged (`ExpertStreamTraits.tile_major`, no CPU reshuffle; a page-aligned pack reads straight into them, its
     pools' page padding billed with the layer by the stream), the funnel decode arms and the `_tm` prefill GEMMs read
@@ -581,11 +582,17 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
   - Each slot's logits are the target's head over `h'_j`, with no other norm. Its confidence is `σ(proj(h'_j))`.
   - The chain is 5 head passes and 5 host reads a draft, one after another.
 - **Grouped DFly2** (`hy4_sched.groupForward`, `hy4_dfly.draftBatch`, `hy4_plan.groupWidthTemplates`, `hy4_model.extendGroups`):
-  when two or more slots decode together on a resident Cooler load, eligible handover-ready slots (`Model.hasHandover`)
-  draft in one batched 5-layer DFly2 pass running `n_use + 1` causal rows/slot on the static arena (`runDraftBatch`),
-  verify widths are allocated by calibrated marginal-gain confidence knapsack (`allocateGroupWidths` +
-  `pickPlannedTemplate`, treating non-finite probabilities as 0 and disarming finished verify slots from error rollback) and ordered descending to match recorded `groupWidthTemplates`, and sliding-window layers
-  past the window run batched attention across all verify rows in three launches (`hy4_latent.ringWindows` +
+  when two or more slots decode together on a resident or `>= 2 * top_k`-slot streamed Cooler load (`hy4_plan.streamedRowsCap`,
+  `hy4_sched.joined_rows_min = 2`), eligible handover-ready slots (`Model.hasHandover`) draft in one batched 5-layer DFly2
+  pass running `n_use + 1` causal rows/slot on the static arena (`hy4_plan.runDraftBatch`, capping `total <= 64` rows, with
+  `hy4_plan.groupDraftWidth` bounding per-slot drafts by `by_batch = (64 / slots) -| 1` and uniform `share = groupRows -| 1`).
+  Verify widths are allocated by calibrated marginal-gain confidence knapsack (`allocateGroupWidths` + `pickPlannedTemplate`,
+  treating non-finite probabilities as 0 and disarming finished verify slots from error rollback) and ordered descending to
+  match recorded `groupWidthTemplates` (`joinedGroupProbeSlots`), online cost/gating runs via `GroupCost` (`GroupCost.forLoad`:
+  `12.4 / 2.5 / 4.5` ms resident and `35.0 / 14.0 / 5.0` ms streamed) and `group_gates` (`reprobe_scale = n`), batched
+  verdicts and draws run on the sample arena (`hy4_sample_plan.zig`, `hy4_sched.sampleJoinedRows`), LM-head NAX batching
+  opts in when eligible (`hy4_sched.batchAllowsLmHeadNax` / `hy4_plan.pushRowsLmHeadNax`), and sliding-window layers past
+  the window run batched attention across all verify rows in three launches (`hy4_latent.ringWindows` +
   `attendJoinedLatentStacked`). Any slot missing handover (e.g. joining mid-plain-pipeline) rides as a plain 1-row slot
   for one tick to refresh `last_hidden` and sparse `last_picks` with zero `PlanMiss`.
 - **Parity**: proven against AngelSpec's own modules in f32 on CPU, on the tiny's drafter weights over the target
@@ -595,7 +602,7 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
   replaced `E(x_a)` and skipped the target's final norm, the correction ran on every input row from the target's `h`
   with the embedding first, the block was fully visible and the confidence read the uncorrected hidden. On the tiny
   that left the drafts wrong, the logits 1.28 of peak off and the confidence 0.46 off.
-- **Cooler**: in 1.8.0.
+- **Cooler**: shipped in 1.8.0.
   - On by default, as every arch's drafter is (`--no-mtp` or the model's `mtp` setting turns it off): served on the
     release it decodes about 5.5% faster than plain over greedy code and prose replies, winning on each (M5 Ultra, STQ
     4bpw, 512-token replies, 06fddc60 on 3083cdea). With the guessed wiring before 1z a round accepted 2.3-2.7% of its
@@ -645,16 +652,17 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
     noise at the rows' bar moves them (0.225 against 0.385). The codes' product equals the tower over their f32 values
     within the 2e-5 tower bar.
   - The merger is new arch code. Both GELUs are the tanh form, as llama.cpp's encoder runs them.
-  - Video is refused by name in 1.8.0.
+  - Video is refused by name.
 - **Served** (`hy4_media.zig`, 2a): the slot claims a config with a tower; a load asked for vision keeps its 441
   tensors (0.93 GB BF16, 0.63 GB at affine 8 with its grids; billed in the streamed split as stored). Attention scores
   512 query rows at a time and each stage runs in a scope of its own, so an encode holds the stream and one stage's
-  buffers. `encodeHeldBytes` bills it by replaying the encode's buffers per pool size class, an affine product with its
-  split-K partials (`quantized.partialsBytesHere`; a pass frees them only when handed over); a test holds the measured
-  held peak under it and within 5% of it, BF16 and affine. The rows
-  splice inside the model's pass, `offset` rows on from earlier chunks; an image id with no row left is a plain token.
-  On the static bill an encode is an execution on the arena writing the request's `Media`
-  ([bill_redesign](bill_redesign.md), stage 4c).
+  buffers. For standalone scratch/test checks, `hy4_media.scratchBytes` calls `hy4_vision.encodeHeldBytes` to replay
+  the encode's buffers per pool size class, an affine product with its split-K partials (`quantized.partialsBytesHere`;
+  a pass frees them only when handed over); a test holds the measured held peak under it and within 5% of it, BF16 and
+  affine. Live request admission bills via `hy4_media.mediaBill` -> `hy4_encode_plan.mediaBytes(v, rows) +| input_bytes`.
+  The rows splice inside the model's pass, `offset` rows on from earlier chunks; an image id with no row left is a plain token.
+  On the static bill ([bill_redesign](bill_redesign.md)), the encode itself ships as a wide execution on the static arena
+  writing the request's `Media` (`hy4_encode_plan.run`).
   The tower warms at load, before the seal (`Tower.warmEngine`, as Qwen's and DeepSeek's do): one block at every cell
   count the one-launch gemv serves (a pipeline per row count, which the merger runs at the cells), at seven wider patch
   counts, and the attention over 8,192 keys by shape alone (the looped softmax past 4,096 keys), so an image of any grid
@@ -818,14 +826,16 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
   verify 21.70 to 21.24 ms, 6 rows 31.18 to 29.86; one row unchanged.
 - **Every 2..8-row linear is per-row exact** (BF16 `linearStoredAs` and the indexer pool through `isVerifyBlock`):
   a BF16 `W_kva` at 6..8 rows takes MLX's wide GEMV otherwise. Cost at 461af929 (M5 Ultra, fwd-ubench @4K): a 3-row
-  verify 21.26 to 21.50 ms, 6 rows 29.90 to 30.80. A load's warm makes the STQ head's 2..8-row pipelines. It also runs one joined tick at every width the load joins (`Model.warmJoined`): a joined
-  tick's plan is recorded dry, so nothing else makes its attention side's kernels before the first such tick. Each
-  width runs twice, each row's own attention and the grouped chain forced (`warm_grouped`, set only there): the grouped
-  kernels follow the ring, never the position, so one-token-deep requests make what a past-the-window tick needs.
-  A joined root records the grouped attention arm once, at the first depth past the window (`Model.joined_grouped_at`):
-  that arm reads each row's full ring at every depth past it; the per-row arm is recorded at every depth.
-  A joined tick's width is bounded by the load's joined cap, never by its reach (a tick's rows are requests, each at a
-  position below the reach): the book records every width 2..cap, and `beginJoined` refuses a wider one by name (`Hy4RowsWidth`).
+  verify 21.26 to 21.50 ms, 6 rows 29.90 to 30.80. On a cold load without a settled manifest, `Model.warmJoined` runs
+  each joined width `2..cap` across both attention arms (`warm_grouped`, set only there: the grouped kernels follow the
+  ring, never the position, so one-token-deep requests compile what a past-the-window tick needs) and both LM-head
+  modes (`pushRowsLmHeadNax` above `PROJECT_ROWS_MAX`), and `Model.warmJoinedGroups` warms `draftBatch` and
+  `extendGroups` across planned `(slots, n_use)` and template widths. Under D97 static plans (`hy4_plan`), worst-case
+  probes (`hy4_plan.record` over `joinedGroupProbeSlots` / `groupWidthTemplates`, plus `warmDryPipelines` ->
+  `hy4_plan.makeWarmPipelines` across `coveringProbes` with `core.dry_makes = true` and `warmSamplerPipelines`) measure
+  the shared arena and discover Metal pipelines into `manifest.bin` + `archive.bin` + `<32-hex>.plan.bin`. A joined
+  tick's width is bounded by the load's joined cap (`p.joined`), and `beginJoined` / `beginJoinedGroups` refuse a
+  wider one by name (`Hy4RowsWidth`).
 - **The 2..8-row rule is one predicate, by the span's own width** (`fwd.isVerifyBlock`): every site that must give a
   verify row its one-row bytes (row linears, absorb and value-out with or without `hy4_absorb`, scores, the ring)
   asks it, and a chunk's short last span decides by its own rows, so the shared launch keeps each span's bytes.
@@ -976,12 +986,12 @@ state rates below and `ledgerTerms`, and shared code holds no other Hy4 term or 
 | term | bytes |
 |---|---|
 | resident trunk (BF16 checkpoint) | 14,016,920,660 B streamed, every tensor `hy4_load.kept` keeps at its stored bytes (`residentLoadBytes`, pinned against the release's tensor list): sliding attention 8.22 GB, sparse attention 1.70, shared experts 1.16, latent projections 0.77, embedding 0.74, head 0.74 (BF16; its f32 widening is a forward's transient), dense FFN 0.25, the small tensors 0.42; an STQ pack bills its banks' stored bytes |
-| expert cache | `--ssd-budget-gb` less the trunk, the selected slab and the bounce. A BF16 expert is 14,155,776 B; a layer's 512 are 7.25 GB, so Hy4 keeps no union workspace: its picks route in groups the cache holds (above). On the M1 (32 GB) at `--ssd-budget-gb 18` that is 4.06 GB, 7 slots a layer |
+| expert cache | `--memory-budget-gb` (total unified RAM budget; deprecated `--ssd-budget-gb` is removed in 2.0) less the trunk, selected slab, bounce, planned arena, and state/vision overhead. A BF16 expert is 14,155,776 B; a layer's 512 are 7.25 GB, so Hy4 keeps no union workspace: its picks route in groups the cache holds (above). On the M1 (32 GB) at legacy weights-only `--ssd-budget-gb 18` that was 4.06 GB, 7 slots a layer |
 | Engram rows | none held: a load keeps no `RowCache`, so each forward reads its rows through the shard and the page cache, nothing billed (the decode benched at that) |
 | state per token, per request | 9,600 B a token at the 8-bit affine default, 15,360 B at BF16, and 10,340,352 B / 17,713,152 B of rings and open groups (above). A request holds the state at its stores' most rows (`hy4_ledger.stateBytes`, `capRows`: the rows and a sixteenth, 64 at least), each array a pool buffer at its size class; the ledger's rate counts both slacks (`heldRate`), because a forward submits the state arrays it leaves as graphs (a ring's write, the pooled keys and open group no span read) in one batch with its logits (`Model.submitState`: a submit, no wait), so no graph holds a chunk's inputs |
 | restore points | a stored point holds views of the rows and leaves RAM before the next forward (the write-through takes it, or it is its position alone): `hy4_ledger.checkpointCap` is the cap of the writer's copy of the request's state SSD-first, its permit (`disk_writer_permit_bytes`), else 0 (`RequestTerms.copy_cap`, D108). Live points and a mark are small states (`hy4_ledger.pointBytes`): the `Points` slots, the record's 8 and the request's 4, are the request's state (`pointsBytes`), under 250 MB at any context; a drafting load's mark blocks are its state too (`markBytes`). The model's own holding is `hy4_prefix.heldBytes` (each buffer once, past what the entries hold), what the ledger parks at a request's end and `/props` reads (`hy4_sched.modelStateBytes`, `parkedStateBytes`) |
-| a load that drafts | with DFly2 on (`arch.drafterOn`), every request holds, drafting or not, the blocks `reserveFor` makes beside its state (D56): the mark (`markBytes`), the model's selections and hidden state (`pickBytes`, `hiddenBytes`) and each point's hidden state (`pointsBytes`); a speculative round writes up to a verify block's rows past the reply (`sampler_draw.max_rows`). All are in `ledgerTerms`' fixed term |
-| forwards | every forward runs on the load's plans (decode, verify, draft, sample) or in the region its load measured (a prefill chunk, an image's encode, a round wider than a verify block; D97, D98), refused by name past it (`WideFull`, `PlanMiss`): the model bill's `arena`, measured, never a request's term. A forward runs under no pool cap (`arch/cooler.zig` `plansForwards`): the pool is its turn's gate (D64). The arena is made when the chunk is fixed, before the warm, so the warm runs what a request runs (D107) |
+| a load that drafts | with DFly2 on (`arch.drafterOn`), every request holds, drafting or not, the blocks `reserveFor` makes beside its state (D56): the mark (`markBytes`), the model's selections, `verify_rows_max` scratch buffers (`rows * width * 4`, `rows * width`, `rows * head_dim * 4`, and `rows * hc_mult * dim * 4`), and hidden state (`pickBytes`, `hiddenBytes`), plus each point's hidden state (`pointsBytes`); a speculative round writes up to a verify block's rows past the reply (`sampler_draw.max_rows`). All are in `ledgerTerms`' fixed term |
+| forwards | every forward runs on the load's plans (decode, verify, draft, sample) or in the region its load measured (a prefill chunk, an image's encode, a round wider than a verify block; D97, D98), refused by name past it (`WideFull`, `PlanMiss`): the model bill's `arena`, measured, never a request's term. A forward runs under no pool cap (`arch/cooler.zig` `restCap` = `0`, `planLoad` + `static_bill.onLedger`, zero free buffer held past a request; D64), and planned arenas place narrow allocations via `Fit.takePreferCold` (`src/tensor/plan/plan_region.zig`) to avoid fragmentation. The arena is made when the chunk is fixed, before the warm, so the warm runs what a request runs (D107). On cold loads without a manifest hit, `warmDryPipelines` (`hy4_plan.makeWarmPipelines`) uses `core.dry_makes` over `coveringProbes` (shallow `n=0..1`, indexer/window/sparse-threshold/straddle boundaries, narrow `1..narrow_cap` depths, `lm_head_nax` probes, and `wide` chunk/span/tail edges, opening `GemmScope` above `verify_rows_max`) and `warmSamplerPipelines` (`src/cooler_warm.zig`) directly warms sampler/verdict pipelines so `warmServed` skips redundant real GPU sweeps while still running `longest` (`WarmOverBill`) and `warmPackedGather`, persisting `<32-hex>.plan.bin` beside `manifest.bin` and `archive.bin` (`hy4_plan.saveEnvelope` / `loadPlanEnvelope`). Joined microbenches live in `src/hy4flash/ubench.zig` (`hy4.joined_decode` / `hy4.joined_shape`) |
 | the plans' reach | `bills.planReach`: a manual context (`--ctx-size`, `ctx_size` in model-settings.json) caps every request, so the plans record to it, its region measured at no wider than it; one narrower than the load's own served warm records to the warm's reach (`warmReach` at the widest candidate chunk, a verify block past it). Auto context is solved on the ledger after the plans, so it records to `contextCap` |
 | on the ledger | every Hy4 load that warms is on its ledger ([engine-memory-admission](engine-memory-admission.md#the-ledger-a-load-on-the-static-bill)); one that does not warm is refused by name (`StaticBillLoadDoesNotWarm`). Its budget is read once at load, its model bill committed at the seal, its context in closed form over `hy4_ledger.ledgerTerms` (the state at a token's held rate, the fixed blocks, the restore points), admission on the ledger's lines at the load's KV width (D103), every reader of a request's bill on one `static_bill.Reservation`. Before the load, the preflight and the streamed fit price a request by the same terms (D105): the arena is the ledger's, chosen with the chunk |
 | the prefill chunk | fixed once at load (stage 4b, D4: `bills.fixStaticPrefillChunk`, before the warm and the plans, `ModelConfig.static_prefill_chunk`): the context is priced at `--prefill-chunk-min` (default 512), then the load takes the widest rung (512, 1024, 2048, 4096 or 8192 rows; a bound off them is refused by name, D106) from `--prefill-chunk-max` (default 4096, `hy4_config.default_chunk`, raised to a wider min; at most `hy4_config.widest_chunk`, 8192, the forward's 256 gathered spans) down to the min whose arena (measured, D98: the plans recorded before the warm and the region a prefill of that chunk asks, D97) fits beside it; none fits refuses the load with the numbers, and a fixed context (`--ctx-size`, the model's `ctx_size`, a pinned one) that the seal's lines no longer hold (the warm's static and pipelines were unknown to the choice) refuses it there, naming the widest narrower chunk that holds it. Every prefill then runs chunks of exactly that width and one shorter tail (`prefill_plan.chunkEndFor` merges none): the per-request chooser and the adaptive width are off for the load, and the bills read the chunk (`requestPrefillPick`, `requestForwardRows`, `sushiContextWidth`). |
@@ -1036,7 +1046,8 @@ seam is generalized first, as its own part, with every existing arch's bytes, bi
 <a id="r2"></a>
 - **R2. Engram's hash and table reader, shared.**
   - DeepSeek's `dsv41_engram.zig` held the reference Engram hash (numpy-seeded multipliers, prime buckets, rolling
-    XOR) and the SSD row reader (`Table`, `RowCache`, `Prefetch`). Hy4 uses the same hash and the same read pattern.
+    XOR) and the SSD row reader (`Table`, `RowCache`, `Prefetch`). Hy4 reuses `Table` and `Prefetch` with the same hash
+    and read pattern, keeping no `RowCache` (and synthesizes zeroed rows via `Table.dequantDry` for dry probes).
   - An arch folder cannot import another's, and a copy would fork the hash.
   - The general seam: `src/engram.zig`, named by capability, with an `engram.Geometry` that carries the layer each
     module sits at and the id its multipliers are drawn with (Hy4 hashes with the 1-based id, DeepSeek with the
@@ -1119,7 +1130,7 @@ session, ReleaseFast, GPU lock and QUIET:
 
 | tree | prefill 4K | prefill 8K | decode |
 |---|---|---|---|
-| f2c57141 (`--ssd-budget-gb 220`) | 498 | 517 | 17.9-18.3 |
+| f2c57141 (`--ssd-budget-gb 220`, deprecated for `--memory-budget-gb`) | 498 | 517 | 17.9-18.3 |
 | 8014b557 | 758-763 | 749-752 | 37.9-38.0 |
 | 13c8fa96 (through-bf16 trunk launches, norm folds, iHC expand, gate and W_o once a chunk) | 853-861 | 854-856 | 39.1-39.2 |
 
@@ -1139,7 +1150,7 @@ Code decodes faster than prose because DFly2's drafts are accepted more often on
 tree (kv8, `--no-mtp`) is 0.022150 to the first EOS.
 
 The M5 Ultra ladder at `75a20f8b` (Landing 2 onto `422bf88f`, binary SHA-256 `b0eb1b544b072fe6`, warm `book-<hash>.bin`
-+ `archive.bin` 6 s repeat load, `--tokens 256` on code / `128` on prose, kv8, every routed expert resident,
++ `archive.bin` 6 s repeat load — note `<32-hex>.plan.bin` + `manifest.bin` + `archive.bin` later superseded `book-<hash>.bin` — `--tokens 256` on code / `128` on prose, kv8, every routed expert resident,
 `taskpolicy -a`, GPU lock, zero late compiles / zero `PlanMiss`, tok/s; full comparison against `a22fe330` and
 `b18faea6` in [perf-baselines](perf-baselines.md)):
 
@@ -1233,12 +1244,17 @@ reference difference (the Engram norm ε and rows, the streams' dtype, image pos
    is held to `hy4_plan.joinedRows`, one that cannot stays at 1.
    A joined tick runs from two rows (`hy4_sched.joined_rows_min`, the widths the plans record): a group a drain or an
    entry stop leaves with one row ticks that row serially, and `batchedForward` refuses one row by name (`Hy4RowsWidth`).
-   Drafting requests in company run grouped DFly2 (`hy4_dfly.draftBatch` + `hy4_model.extendGroups` with batched
-   sliding-window attention `hy4_latent.ringWindows` + `attendJoinedLatentStacked`, calibrated marginal-gain width
-   knapsack `hy4_sched.allocateGroupWidths`, descending planned width templates, and online `GroupCost` / `group_gates`
-   gating), on both resident and concurrent streamed loads.
+   Drafting requests in company run grouped DFly2 (`hy4_dfly.draftBatch` + `hy4_model.extendGroups` with
+   `hy4_plan.groupDraftWidth` `(64 / slots) -| 1` & `share` caps, batched sliding-window attention
+   `hy4_latent.ringWindows` + `attendJoinedLatentStacked`, calibrated marginal-gain width knapsack
+   `hy4_sched.allocateGroupWidths`, descending planned width templates, online `GroupCost.forLoad` / `group_gates`
+   gating with `reprobe_scale = n`, `hy4_sched.batchAllowsLmHeadNax`, and `hy4_sample_plan.zig`), on both resident
+   and concurrent streamed loads (`rows >= 2 * top_k`).
 
 ## Implementation plan
+
+> [!NOTE]
+> **Historical 1.8.x bring-up plan (completed on `main`, `1.9.0-dev1`).** The shipped packs (`hy4-flash:4bpw`, `2.25bpw`), grouped DFly2, streamed batched decode (`>= 2 * top_k`), static Cooler planner (`restCap = 0`, `.plan.bin` manifests, `Fit.takePreferCold`, `warmSamplerPipelines`), and matrix gates are now live. References below to `packs.unreleased` / `Hy4ForwardNotBuilt` (`1i2`) and `--ssd-budget-gb` (`1k2`, `1s2`) reflect the original bring-up steps; live serving uses `--memory-budget-gb`.
 
 Row 1 of the 1.8.x board; each part is one reviewable unit of about half a day that lands green on its own: its test
 first (TDD), then the subset of the suite its diff reaches.

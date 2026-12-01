@@ -82,8 +82,14 @@ fn selfFinished(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.
 /// `matmul` and casting its rows to f32, with no cast dispatch at decode widths and, where `selfFinished` serves, no
 /// finish dispatch.
 pub fn matmulThruBf16(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode, wide: bool) !mlx.mlx_array {
+    return matmulThruBf16With(s, x, w, suh, svh, dec, wide, false);
+}
+
+/// `matmulThruBf16` with explicit `Mode.lm_head_nax` opt-in for `9..16`-row non-bit-exact `lm_head` paths.
+pub fn matmulThruBf16With(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode, wide: bool, lm_head_nax: bool) !mlx.mlx_array {
     var opts = launchOpts(wide);
     opts.rows.thru_bf16 = true;
+    opts.rows.lm_head_nax = lm_head_nax;
     if (try selfFinished(s, x, w, suh, svh, dec, opts, .thru)) |y| return y;
     return matmulWith(s, x, w, suh, svh, dec, opts);
 }

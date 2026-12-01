@@ -862,7 +862,7 @@ test "cooler contract: a DeepSeek decode whose read-back of a released pool is r
     ld.config.pinned_prefill_chunk = 2048;
     var long: [2048]u32 = undefined;
     for (&long, 0..) |*t, i| t.* = ids[(i * 7 + i / ids.len) % ids.len];
-    const wide = long.len - (prefill_plan.SSM_SNAPSHOT_BACKOFF + 1);
+    const wide = long.len - (@import("dsv41/arch.zig").completion_backoff + 1);
     const need = borrow.prefillNeed(&m.cfg, @import("cooler_side.zig").onEngine(&ld.config), wide, wide);
     LeaseProbe.engine = engine;
     defer LeaseProbe.engine = null;
@@ -1058,7 +1058,7 @@ test "cooler contract: a DeepSeek decode forward reads back every pool its prefi
     ld.config.pinned_prefill_chunk = 2048;
     var long: [2048]u32 = undefined;
     for (&long, 0..) |*t, i| t.* = ids[(i * 7 + i / ids.len) % ids.len];
-    const wide = long.len - (prefill_plan.SSM_SNAPSHOT_BACKOFF + 1);
+    const wide = long.len - (@import("dsv41/arch.zig").completion_backoff + 1);
     const need = borrow.prefillNeed(&m.cfg, @import("cooler_side.zig").onEngine(&ld.config), wide, wide);
     LeaseProbe.engine = engine;
     defer LeaseProbe.engine = null;
@@ -2200,8 +2200,8 @@ test "cooler contract: a prefill cancelled between two chunks commits the rows i
             _ = sch.pending.orderedRemove(0);
             // Past the first restore point: the load's 4096-row chunks checkpoint on the 8192 grid, and rows under it
             // are no entry a request could restore.
-            scheduler.cancel_after_chunks_for_test = 2;
-            defer scheduler.cancel_after_chunks_for_test = null;
+            sch.setCancelAfterChunksForTest(2);
+            defer sch.setCancelAfterChunksForTest(null);
             try testing.expectError(error.Cancelled, scheduler.runPrefill(sch, slot));
             scheduler.commitCancelledAtCleanup(sch, slot, scheduler.commitSlotIfApplicable);
             const hc = &sv.entry.prefix_cache.?;

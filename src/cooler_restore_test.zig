@@ -261,9 +261,9 @@ test "cooler contract: a served Qwen takeover turn refused at each pool site it 
             if (recording) rec.paused = true;
             var c = try PartialShare.serve(sv, q.ids, 200);
             defer c.deinit();
-            const fits_was = Served.scheduler.prefill_admission_fits;
-            defer Served.scheduler.prefill_admission_fits = fits_was;
-            if (!q.plain_turn3) Served.scheduler.prefill_admission_fits = fitsOnlyTaken;
+            const fits_was = sv.sch.services.admission.fits;
+            defer sv.sch.services.admission.fits = fits_was;
+            if (!q.plain_turn3) sv.sch.services.admission.fits = fitsOnlyTaken;
             if (recording) rec.paused = false;
             if (at) |pt| {
                 // As the inference loop runs a failing request: failPrefill or failTick, then the cleanup drain.

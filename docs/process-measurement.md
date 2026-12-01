@@ -99,10 +99,7 @@ the fans and the idle on a Mac Studio and says so in the report's stamp, and `su
 Under this protocol one A arm then one B arm is enough. Run A B B A only when the expected difference is within a few
 percent, where a thermal or drift step between two single arms would read as the effect.
 
-Set the fans back to auto when the bench ends, but only when `gpu-lock.sh status` shows the lock free with an empty
-queue: an exit trap that sets auto under another job's lock lets the next boot start at 105 °C. The fan control and temperature readout are the box's own tooling (on this
-box, the fan-control MCP: `max_fans`, `set_fan_auto`, `get_thermal_status`). A bench script waits on a marker file that
-the driver touches once the fans are at max. Nothing else may compute during the idle and the bench (quiet box).
+Set the fans back to auto when the bench ends (`fanctl auto`), ideally only when `gpu-lock.sh status` shows the lock free with an empty queue (an exit trap that sets auto under another job's lock lets the next boot start at 105 °C; note `tests/bench.sh` and `src/bench_box.zig` currently call `fanctl max --ttl 900`, `fanctl status`, and `fanctl auto` directly). Nothing else may compute during the idle and the bench (quiet box).
 
 <a id="release-bench"></a>
 ## 4c. The release bench
@@ -125,7 +122,7 @@ bench with no server to boot: the pack loads in this process, through the serve 
 to the scheduler (`completions.completeIds`, the resolution `/v1/completions` does for a token-id body: default sampling,
 speculative mode, context clamp). It reads prefill, decode, TTFT, the restore time and the speculative mode that
 engaged off the finished slot instead of the HTTP reply and the log, so a request is the one `--url` mode would send.
-Every serve flag applies as it does to `sushi serve --model` (`--ssd-budget-gb`, `--kv-quant`, `--no-mtp`, `--ctx-size`);
+Every serve flag applies as it does to `sushi serve --model` (`--memory-budget-gb`, `--kv-quant`, `--no-mtp`, `--ctx-size`);
 `--host`, `--port` and `--prompt` are refused. The ladder grows in 8192-token windows to the largest rung and decodes
 only at the listed ones; the run ends with a compact arm-by-rung table and any warnings, and `bench.json` lands in
 `--out` (default `~/.sushi/runs/bench-<UTC stamp>/`, with the run's `server.log`). The prefix cache is a private
@@ -138,7 +135,7 @@ The protocol, fixed for every model and release:
   arm is Pride and Prejudice (`src/fixtures/prose_pride_and_prejudice.txt`, Project Gutenberg #1342, public domain, header
   and footer removed): speculative decoding accepts fewer tokens on prose than on code (1.95 against 2.9 a round on a 209k
   DSpark trace), so code decode alone flatters it. Each is tokenized through the server's `/tokenize`, sent as token ids
-  on `/v1/completions`: greedy, `ignore_eos`, 512 decoded tokens on the code arm (DeepSeek 256; `bench.sh` defaults to 256, so a Qwen or GLM release run passes `--tokens 512`) and 128 on the prose arm, the server's default speculative mode (the
+  on `/v1/completions`: greedy, `ignore_eos`, 512 decoded tokens on the code arm (DeepSeek and Hy4-Flash 256; `bench.sh` defaults to 256, so a Qwen or GLM release run passes `--tokens 512`) and 128 on the prose arm, the server's default speculative mode (the
   `[spec-stats] mode=` lines of each request name it in the report). One `sushi bench` run does the code arm, then the
   prose arm, each with the whole schedule below, on one server and one private prefix-cache directory: the two prompts
   share no prefix, so the prose arm's 4k request is cold. It is not expert-cache cold: the code arm has run before it.
@@ -279,7 +276,7 @@ local path.
 - A Zig bump changes `ZIG_VERSION` and the sha256 table in `scripts/fetch-zig.sh` together, and lands only on a tree
   that builds and passes the full suite.
 - A git worktree has neither `.zig-toolchain/` nor the built `lib/mlx/`: symlink both from the main checkout.
-- `lib/mlx-src` and `lib/mlxc-src` are the only submodules; they are needed only to rebuild MLX.
+- `lib/mlx-src` and `lib/mlxc-src` are the only submodules; they and `libmlxc` belong to the legacy MLX backend scheduled for removal in Sushi 2.0, and are needed only to rebuild MLX.
 - `scripts/build-mlx.sh` leaves its patches applied in both submodules, which reads as a dirty tree to `sushi-ubench` and
   `tests/bench.sh`. On a new box set `git config submodule.lib/mlx-src.ignore dirty` (and the same for `lib/mlxc-src`).
 - Pins: `lib/mlx-src` v0.32.3 and `lib/mlxc-src` 56b2d39 (mlx-serve's). Bumping: check out the tag, `git add` the

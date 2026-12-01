@@ -2,7 +2,7 @@
 
 What each HTTP surface promises its clients: the OpenAI chat/completions/Responses and Anthropic Messages contracts,
 streaming and usage chunks, seeds and sampling, reasoning budgets and constrained JSON, plus the agent
-launcher. Read this before touching `src/server.zig`, `src/http.zig`, `src/request_parse.zig`, `src/http_conn.zig`, `src/anthropic.zig`, `src/responses_api.zig`, `src/completions.zig`, `src/generation_stream.zig`, `src/request_policy.zig`, `src/responses.zig`, `src/launch.zig` or the sampler.
+launcher. Read this before touching `src/server.zig`, `src/http.zig`, `src/request_fields.zig`, `src/request_parse.zig`, `src/http_conn.zig`, `src/anthropic.zig`, `src/responses_api.zig`, `src/completions.zig`, `src/generation_stream.zig`, `src/request_policy.zig`, `src/responses.zig`, `src/launch.zig` or the sampler.
 
 Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-tool-calling](server-tool-calling.md),
 [server-lifecycle](server-lifecycle.md), [engine-mtp](engine-mtp.md).
@@ -18,7 +18,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-tool-calling](serv
   `reasoning_budget_tokens` outranks); a request naming neither takes the arch default (`defaultEnableThinking`);
   on Responses a `reasoning` object decides alone, and without one the same rule applies; `n>1` 400s.
 - **Effort vocabulary** `off on minimal low medium high xhigh max` (`none` = off; `minimal` keeps the legacy 1024
-  budget on inherited arches). Qwen, DeepSeek and GLM each serve a **thinking-effort table** (`effort.Table`): one row
+  budget on inherited arches). Qwen, DeepSeek, GLM and Hy4-Flash each serve a **thinking-effort table** (`effort.Table`): one row
   per word (`off low medium high xhigh max`) with `offered`, `sends` (what the template's `reasoning_effort`
   receives) and `cap` (thinking tokens; null = no cap), plus a default word. The built-in tables
   (`effort.builtin`) are the engine's own; `model-settings.json` holds only the fields an operator changed and the
@@ -44,8 +44,8 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-tool-calling](serv
   takes any whole number 1-100; 50, 75 and 100 reach the encoder as its own words, `chat.scaleEffortFor`); no caps.
 - glm5_next (built-in): low, high, max (uncapped, a prompt instruction; `sends` takes low|high|max); `medium` folds to
   `high` and `xhigh` to `max`; off can never be offered (the template has no thinking-off switch).
-- hy_v4_flash (built-in, not served until its quant ships): off (the template's `no_think`), low and medium at `high`
-  under 2048 and 16384, high, and xhigh and max at `max`. The template reads the word; a row that sends it another
+- hy_v4_flash (built-in): off (the template's `no_think`), low and medium at `high`
+  under 2048 and 16384, high, and xhigh and max at `max` (`default = .high`; aliases `minimal` → `low` and `on` → `high`). The template reads the word; a row that sends it another
   level's word (low and medium) keeps its cap where a template-read word otherwise drops it, since the cap is all that
   tells those levels from high (`reasoningEffortFromWord`). The template's literal `no_think` makes `chat.templateSettings`
   pass the arm's word through (`asks.noThinkWord`). Its preserve switch is spelled `preserved_thinking`; the same
@@ -57,8 +57,8 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-tool-calling](serv
   words; folds are not listed), `default_reasoning_effort`, the word a request naming none runs at
   (`model.defaultReasoningEffort`: `--think`, else the table's default word, else off/on per `defaultEnableThinking`),
   `reasoning_effort_budgets`, the thinking-token cap of each capped word (built-in: Qwen `low` 2048, `medium` 8192;
-  `{}` for MiMo, GLM and DeepSeek), and `reasoning_effort_values`, the template value of each offered thinking word
-  (a word for Qwen and GLM, a number for DeepSeek: `{"low":50,"medium":62,...}`; `{}` for MiMo).
+  Hy4-Flash `low` 2048, `medium` 16384; `{}` for MiMo, GLM and DeepSeek), and `reasoning_effort_values`, the template value of each offered thinking word
+  (a word for Qwen, GLM and Hy4-Flash, a number for DeepSeek: `{"low":50,"medium":62,...}`; `{}` for MiMo).
 - CLI `--think X` requires an explicit effort word and is checked against the `--model` model only; a model loaded on demand takes X by the same rule (MiMo:
   any X but off is on) or, lacking it, keeps its own default. It never fails a load.
 - **Qwen thinks at medium by default** (owner decision): a request naming no thinking field (no `enable_thinking`,
@@ -101,7 +101,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-tool-calling](serv
   for a template that cannot place it ([server-tool-calling](server-tool-calling.md#templates)); `developer` reads as
   `system` and OpenAI's older `function` result as `tool` (`canonicalRole`): every role in `chat.request_roles`
   reaches every served template's prompt, never a fallback. A role outside system, user, assistant and tool is a 400
-  naming it (chat and Responses `chatFieldFault`/`responsesFieldFault`; Messages carries only user and assistant), and
+  naming it (`request_fields.fault` / `conversationFault` on chat and Responses; Messages carries `user`, `assistant` and `system` turns), and
   `renderChatSpans` refuses it too (`ChatRoleUnknown`), so no reader can reach the ChatML fallback with one.
 - **`/v1/messages/count_tokens`** takes a `/v1/messages` body (`max_tokens` optional, ignored) and answers
   `{"input_tokens": N}`: the prompt `/v1/messages` prefills for it, through the same `renderAnthropicPrompt`.
@@ -111,7 +111,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-tool-calling](serv
   is still counted (only `/v1/messages` 400s it). The effort word counts as the word it is served at (the template
   renders it), and a rerouted one carries the effort notice, header and field, as on `/v1/messages`. The count equals
   `usage.input_tokens + cache_read_input_tokens`.
-- **`preserve_thinking`** (templates that read it: Qwen3.8), resolved per request as `chat_template_kwargs.preserve_thinking`
+- **`preserve_thinking`** (templates that read it: Qwen3.8, Hy4-Flash), resolved per request as `chat_template_kwargs.preserve_thinking`
   (bool, all three surfaces) > `--preserve-thinking on|off` > `preserve_thinking` in model-settings.json > the template
   default (undefined: every turn's thinking kept). Off renders only the latest user turn's thinking.
 - `tool_choice` reads every surface's wire shape; `required`/`any` and a named function are enforced at decode, a
@@ -175,7 +175,7 @@ answers while the weights load:
   `{"status":"ok"}` once the model is ready and its boot is done, 503 `{"status":"error"}` while a failed boot exits.
   A readiness poll (the `run` REPL, `tests/lib/boot.sh`, scripts, load balancers) thus waits for the model as it did
   when the port opened only after the load; a liveness probe reads any answer. Headless boots answer 200 at once.
-- The page (`/`, `/chat`, `/dashboard`, `/models`, `/settings`), `/v1/models` (the launch model's row has
+- The page (`/`, `/chat`, `/dashboard`, `/models`, `/settings`, `/downloads`), `/v1/models` (the launch model's row has
   `"state":"loading"`), `/props` (the no-model body with the live memory counters), `/metrics`, `/metrics.json`,
   `GET`/`POST /v1/settings`, `GET /v1/prefix-cache`, the stored Responses routes and `/v1/models/rescan` answer at once.
 - A generation request (and `/tokenize`, `/detokenize`, `count_tokens`, `POST /v1/load-model` for the launch model)
@@ -191,7 +191,7 @@ answers while the weights load:
 - **A stream and a non-stream answer are the SAME BYTES**; whitespace is the one thing a stream may withhold: a
   leading run of a content part, inside its first token too (`streamContentLead`, `ContentStream`), and a token's trailing whitespace until text follows (`ContentStream`). The held
   tail ships at the end of the reply unless the non-stream reply trims it: after a closed thought, or before tool
-  markup (`ContentStream.finish`). The format corpus pins it for any token split. A spent reasoning budget WITHHOLDS the rest of the thought; a thought cut to a token budget after the fact ends on a whole character (`reasoningWithinBudget` drops the half a token cut); a tool-call reply, streamed or not,
+  markup (`ContentStream.finish`). The format corpus pins it for any token split. A spent reasoning budget WITHHOLDS the rest of the thought (and an exhausted zero budget emits no empty thinking block or `reasoning_content`, streamed or not); a thought cut to a token budget after the fact ends on a whole character (`think_tags.reasoningWithinBudget` drops the half a token cut); a tool-call reply, streamed or not,
   carries the pre-markup text (`visibleToolPreamble`; Responses lists it as a message item ahead of its `function_call`s,
   and stores it, so an input replay and a `previous_response_id` chain render the same prompt); a Responses stream's
   `usage` and `timings` come from `StreamingTokenStream.result`, the one place a stream's stats become a result; its
@@ -199,7 +199,7 @@ answers while the weights load:
   the counts; a non-stream disconnect reports `client_disconnect`, never
   `length`, and is noticed after every decoded token as well as during prefill, so a client's timed-out retry never
   leaves a ghost decoding to `max_tokens`; a request integer outside the range its field takes is a 400, never narrowed
-  (`generationFieldFault`).
+  (`request_fields.fault`).
 - **A stop sequence cuts at the EARLIEST occurrence in the text** (shortest stop at the same start, never the first one
   listed): `stop_sequences.earliest` on every non-stream surface, `stop_sequences.Gate` on every stream, ahead of the
   reasoning/content/tool paths. The gate HOLDS back a tail that could still complete a stop (or an earlier match) and
@@ -236,7 +236,7 @@ answers while the weights load:
   `sushi launch omp` sets the Sushi provider's `compat.streamIdleTimeoutMs: 0` so buffered calls can finish;
   explicit omp timeout settings, environment overrides and per-call options still take precedence (verified with
   omp 18.3.0). Non-loopback `--url` targets also have a separate first-event deadline: omp's
-  `providers.streamFirstEventTimeoutSeconds` controls it, with zero allowing unlimited initial buffering.
+  `compat.streamFirstEventTimeoutMs` (and per-call `streamFirstEventTimeoutMs`) controls it, with zero allowing unlimited initial buffering.
   `--timeout` remains a token-progress STALL timeout (`degenerate.StallClock`).
 - **NO string built from model bytes is guaranteed UTF-8**: sanitizing lives INSIDE the escaper (`chat.utf8Next`
   under every `jsonEscape`/`appendJsonString`); Hand-written error text is
@@ -313,14 +313,14 @@ before reading a completed stream and requires clean EOF.
   frame (a body, a WebSocket turn's frame, each surface's stream event: chat's `delta`, completions' `text`); lint
   `error-body-literal` refuses an envelope spelled in any other file however the literal is spaced, split, formatted,
   built for a JSON writer or declared as a struct, and an `ErrorEnvelope` made by hand (`ErrorEnvelope{`, `: ErrorEnvelope = .{`); a reader declares its `error` field optional.
-- **A field the server reads is used or refused by name, never read as absent** (`request_parse.generationFieldFault`,
-  one check for chat, completions, Messages and Responses; `chatFieldFault` adds roles, `response_format.type`, `tools`,
-  `tool_choice` (an object is a mode `parseToolChoice` honours, none, auto, any or required, or a function or tool it names; `allowed_tools` is refused by name) and chat's `logprobs` (refused unless false), `responsesFieldFault` the Responses
+- **A field the server reads is used or refused by name, never read as absent** (`request_fields.fault` / `request_fields.check` over `request_fields.rows`,
+  one table for chat, completions, Messages, Responses and `/v1/responses/compact`: adding roles via `conversationFault`, `response_format.type` / `text.format.type`, `tools` via `request_parse.toolsFault`,
+  `tool_choice` via `chatToolChoiceFault` / `responsesToolChoiceShape` / `anthropicToolChoiceFault` (an object is a mode `tool_calls.parseToolChoice` honours, none, auto, any or required, or a function or tool it names; `allowed_tools` is refused by name), `logprobs` (refused on chat unless false, and on completions at any value), the Responses
   strings (`instructions`, `previous_response_id`, `safety_identifier`, `prompt_cache_key`), `truncation` (auto or
-  disabled) and `max_tool_calls` (on `/v1/responses/compact` too; the envelope echoes the whole number accepted, `3.0` as 3), `completionsFieldFault` the legacy integer `logprobs`, refused at any value): `max_tokens`/`max_completion_tokens` (Responses: `max_output_tokens`; the first positive one wins, a null or 0 leaves the next in force) and `seed` take an integer or a whole
+  disabled) and `max_tool_calls` (on `/v1/responses` only, not `/v1/responses/compact`; the envelope echoes the whole number accepted, `3.0` as 3)): `max_tokens`/`max_completion_tokens` (Responses: `max_output_tokens`; the first positive one wins, a null or 0 leaves the next in force) and `seed` take an integer or a whole
   float (`7.0`); `temperature`, `top_p`, `top_k`, the penalties take a number; `stop` a string or
   strings; `kv_quant` `off|0|4|6|8|16` (a load on the static bill serves only the width it loaded with and refuses another
-  by name, saying which width it serves); every bool (`request_parse.BoolField`, `stream_options.include_usage`, the `chat_template_kwargs` bools) takes true or false and is read by `request_parse.boolField` alone (lint `request-bool-read`), `service_tier` a string; null is absent. A wrong type is a 400 naming the field, and so is a number out of
+  by name, saying which width it serves); every bool (`.flag` rows read via `Checked.flag`, `stream_options.include_usage`, the `chat_template_kwargs` bools) takes true or false (and lint `request-bool-read` in `scripts/lint/request_bool_read.zig` still forbids raw `== .bool` / `!= .bool` comparisons), `service_tier` a string; null is absent. A wrong type is a 400 naming the field, and so is a number out of
   its range, with the range in the message (`tests/test_api_edges.sh`): `temperature` 0..2, `top_p` 0..1, `top_k` 0..1000
   (0 = off), the penalties -2..2, `repeat_penalty`/`repetition_penalty` 0..10 (0 = off), `max_tokens` 0..4294967295 where 0 is an omission (the app's Auto sends 0)
   and a negative is refused, `seed` any 64-bit integer (a negative one means unseeded, a wider one is refused),
@@ -344,18 +344,18 @@ before reading a completed stream and requires clean EOF.
 - A sampler never draws a RESERVED special or PADDING row (`Tokenizer.bindTemplate` derives the set, `sampler.installSuppressMask` applies it).
 - **A non-streaming `/v1/completions` reply carries the chat reply's `timings`** (`prompt_n`, `cached_n`, `prompt_ms`, `predicted_ms`); `sushi bench` reads it.
 - **`timings.prompt_ms` is the prefill's compute**: the decode ticks it hosted and its prefix-cache lookup and restore are not in it, so `prompt_per_second` is the new tokens over the time that computed them. The restore is timed apart (`Slot.restore_ns`, the `lookup and restore X ms` of the request's `reused` line).
-- **A text `/v1/completions` prompt is encoded raw, plus the model's own opening id** (`ModelConfig.textPromptBosId`: DeepSeek's BOS, which its chat template writes literally; its base model answers EOS at once without it). Other families add none, and Qwen's config "BOS" is `<|endoftext|>`.
+- **A text `/v1/completions` prompt is encoded raw, plus the model's own opening id** (`ModelConfig.text_prompt_bos` via `withTextPromptBos`: DeepSeek's BOS, which its chat template writes literally; its base model answers EOS at once without it). Other families add none, and Qwen's config "BOS" is `<|endoftext|>`.
 - **`ignore_eos: true`** (vLLM's field) decodes a `/v1/completions` request past EOS to `max_tokens`
   (`requestEosSlice`); stop sequences and the loop stops still end it, and its text skips `special: true` tokens
   (`completionShowsToken`, vLLM's default `skip_special_tokens`). Chat refuses it with a named 400
-  (`chatIgnoreEosRejectReason`): past its end of turn the model writes another turn, and that turn's think block is
+  (`ignore_eos`'s `.unread` message in `request_fields.zig`): past its end of turn the model writes another turn, and that turn's think block is
   merged into the reasoning by the non-stream reply (`normalizeEmbeddedThinkBlocks`) but not by the live stream.
 - **A repeat/presence/frequency penalty samples on the synchronous serial path** (`samplesSync`): no DFlash or
   drafter path (`mtp_plan.draftsRefused`), no batched tick (`.penalty`), never the lazy pipeline, which never applied it.
   MTP does run: each verify row carries the penalty ([engine-mtp](engine-mtp.md#spec-verify-invariant)).
   A penalty-mask allocation failure fails the request instead of sampling without its penalty. Chat and
-  completions parse it alike (`parseRepeatPenalty`); a repeat penalty of 0 or below is off. OpenAI's `presence_penalty` and
-  `frequency_penalty` (-2 to 2, `parseAdditivePenalty`) are subtracted from the logit once per seen id and once per
+  completions parse it alike (`Checked.repeatPenalty`); a repeat penalty of 0 or below is off. OpenAI's `presence_penalty` and
+  `frequency_penalty` (-2 to 2, `Checked.additivePenalty`) are subtracted from the logit once per seen id and once per
   occurrence; `frequency_penalty` is never read as `repeat_penalty` 1 + x, which halved every seen logit at 1.0.
 - **Think penalty & logit bias (removed):** `think_penalty` and `logit_bias` are no longer served. Off/empty values
   (`think_penalty: 0` or `null`; `logit_bias: {}`, `[]` or `null` on chat/completions) are accepted; any non-zero
@@ -382,9 +382,9 @@ launch flag is gone ([flags](flags.md#removed)). Built-in GLM and DeepSeek words
 ## Effort tables
 
 - **Storage**: one section per family in `model-settings.json`, `"effort:qwen4_exp"`, `"effort:deepseek_v41"`,
-  `"effort:glm5_next"` (a model's key is an absolute path, so the two never meet; `effort.sectionName`). Keys: `default`
+  `"effort:glm5_next"`, `"effort:hy_v4_flash"` (a model's key is an absolute path, so the two never meet; `effort.sectionName`). Keys: `default`
   (a word) and each row word, whose object holds only the changed fields: `offered` (bool), `sends` (Qwen
-  low|medium|xhigh, GLM low|high|max, DeepSeek an integer 1-100), `cap` (integer ≥ 1, or null = no cap). A row's
+  low|medium|xhigh, GLM low|high|max, Hy4-Flash high|max, DeepSeek an integer 1-100), `cap` (integer ≥ 1, or null = no cap). A row's
   `sends` or `cap` on `off` is refused (off sends nothing and has nothing to cap); `offered: true` on GLM's off is
   refused. The default word must be offered as itself. Under `--think`, a save that would unoffer the word `--think`
   serves on that family is refused: the flag would stop binding and the next start with it would exit.
@@ -420,7 +420,7 @@ launch flag is gone ([flags](flags.md#removed)). Built-in GLM and DeepSeek words
 - The payload offset is AUTHORITATIVE (`reasoning_protocol.Delivery`, all surfaces, stream + non-stream).
 - The grammar mask never walks the whole vocabulary (`token_mask.buildMask`); every grammar state has a legal byte;
   no whitespace OUTSIDE the root value, the model's OWN layout inside (`MAX_FREE_WS` 16).
-- A root number ends only at EOS, so it is complete once terminable; the empty-mask disable in `nextConstrainedToken`
+- A root number ends only at EOS, so it is complete once terminable; the empty-mask disable in `Generator.nextConstrained`
   is the logged last resort (a new dead end gets a schema in the `no reachable grammar state is a dead end` test).
 - DeepSeek's DSpark verifies each row under that row's mask (`row_grammar.zig`), before and after the reasoning close; forced calls still disable spec.
 - Every schema-mask surface uses ONE thinking policy (`schemaMasksThinking`); tools present = no mask. Per-model
@@ -614,10 +614,11 @@ All four routes sit behind `--api-key` like the other admin routes, and a reques
   publishes its tier's namespace when it attaches the tier, and the disk-stats publisher leaves a loading or unloading
   model's snapshot as it is, so that model owns its namespace until it is unloaded.
 - `GET /v1/settings` reports `~/.sushi/model-settings.json` as the page edits it: `server.max_request_mb` (`file`, `default: 128`, `min: 1`, `max: 1024`, `source`, `locked: false`, `applies`; null resets to the default), `server.wired_margin_gib` (the same shape with `default: 1`, `min: 0`, `max: 32`, and `flag`, `locked: true` when `--wired-margin-gib` is given), `server.models_dir`,
+  `server.hf_cache` (boolean, `default: false`, `file`, `flag`, `path` for the resolved HF Hub cache directory or null, `source`, `locked`, `applies` `"models are rescanned at once"`; `--hf-cache` pins it and reports `flag: "--hf-cache"`),
   `server.update_check` and `server.pack_update_check` (booleans, `default: true`, `file`, `flag`, `source`, `locked`;
   `--no-update-check` pins both and reports `flag: "--no-update-check"`; a change reaches the check loops at once, no
   restart), `server.skip_mem_preflight` (the same fields, `default: false`; `--skip-mem-preflight` pins it and reports
-  `flag: "--skip-mem-preflight"`; the next load reads it, no restart), `server.port` (an integer 1-65535: `file`, `flag` as typed when `--port` pins it, `default: 12345`, `source`,
+  `flag: "--skip-mem-preflight"`; the next load reads it, no restart), `server.continue_after_thought` (boolean, `default: true`, `file`, `flag`, `source`, `locked`, `applies` `"applies at once"`; `--no-continue-after-thought` pins it and reports `flag: "--no-continue-after-thought"`), `server.max_concurrent` (integer `1..32` (`sched_policy.MAX_BATCH_GROUP`), `default: 1`, `file`, `flag`, `source`, `locked`, `applies` `"applies to each model's next load; a model's own value outranks it"`; `--max-concurrent` pins it), `server.port` (an integer 1-65535: `file`, `flag` as typed when `--port` pins it, `default: 12345`, `source`,
   `locked`, `applies` "the next start; a running server keeps its port"; the port a server binds without `--port`, and what
   sushibar and `sushi launch` target) and
   `server.prefix_cache_disk_gb` (`file`, `flag` when a launch flag pins it, as typed: `models_dir` whole, the size in the
@@ -631,8 +632,8 @@ All four routes sit behind `--api-key` like the other admin routes, and a reques
   `model_keys` metadata (type, range, choices) and, per registered model, each key's `file` value, `flag`, `source` and
   `locked`; a saved value the loader ignores (out of range, or the wrong type) has `file: null`, `source: default` and `invalid: {key, value, expected}`, which the page shows on the key's row. A pinned model key reports its value alone; and `effort`, the thinking-effort tables ([Effort tables](#effort-tables)). `POST /v1/settings` takes `{"server":{key:value|null}}`, `{"model":id,"set":{key:value|null}}` and/or `{"effort":{...}}`; null removes
   a key. Each model row also carries `keys`, the keys that apply to that model (`model_settings.applies`, the same gates
-  the loader's ignored-key log lines use: `memory_budget_gb` and legacy `ssd_budget_gb` need expert streaming (setting both on the same model is rejected with 400 `invalid_setting`; `memory_budget_gb` carries `max_decimals: 1` for 1-decimal-digit GiB values `0.1..512.0`), `ssd_prefetch` and `ds41_cooler` (Sushi Cooler on or off; reports `--ds41-mlx-engine` when pinned) are DeepSeek-V4.1's,
-  `kv_quant` is not DeepSeek-V4.1's, `vision` needs a tower), and `loaded_with`,
+  the loader's ignored-key log lines use: `memory_budget_gb` and legacy `ssd_budget_gb` need expert streaming (setting both on the same model is rejected with 400 `invalid_setting`; `memory_budget_gb` carries `max_decimals: 1` for 1-decimal-digit GiB values `0.1..512.0`), `ssd_prefetch` applies to architectures with an expert prefetcher (`deepseek_v41` and `hy_v4_flash`) on STQ packs, `ds41_cooler` (DeepSeek-V4.1; reports `--ds41-mlx-engine` when pinned) and `qwen_cooler` (Qwen3.8; reports `--qwen-mlx-engine` when pinned) turn Sushi Cooler on or off (these MLX opt-out settings are temporary in `1.x` before Sushi 2.0 removes MLX),
+  `kv_quant` is disabled under `model_settings.unavailable` when `fit.prefetch` is true (`deepseek_v41` and `hy_v4_flash`), `vision` needs a tower), and `loaded_with`,
   null while the model is not loaded and otherwise `{key: value|null}` for every key: the file value the load stamped
   (null: the file had none then), in the shape of `settings.<key>.file`, so a page tells "saved differs from loaded".
   Each model row also carries `rope`, what its own `config.json` declares before any setting or flag (`method`
@@ -646,7 +647,7 @@ All four routes sit behind `--api-key` like the other admin routes, and a reques
   from it and a bare "Default" when a key is absent.
   Each row also carries `limits`, an object holding an entry only for a key the model constrains (`model_settings.limit`, read
   from the same `Fit` the loader's gates use): `disabled: true` (the loader ignores the key; every key missing from `keys` has
-  one), `choices` (the subset a choice key takes: GLM's `kv_quant` is `off|6|8`, the widths its MLA latent stores), `max`
+  one), `choices` (the subset a choice key takes: GLM's `kv_quant` is `off|6|8` and Hy4-Flash's is `off|8` per `hy4_flags.kv_quant_choices` and `kvQuantRequestRefusal`, the widths their latent caches store), `max`
   (`ctx_size`: the model's context window, YaRN-aware) and `unset: ["memory_budget_gb", "ssd_budget_gb"]` (a key the pack ignores while a memory/SSD
   budget makes it stream, because its MTP head cannot run then; `ssd_budget_gb` also sets `unset: ["memory_budget_gb"]`), each with a one-sentence `why`. A POST for a model refuses
   with a 400 `invalid_setting` naming the key and the reason a non-null value of a disabled key, a choice or integer outside
@@ -757,9 +758,9 @@ catalog, thread) and `src/download_progress.zig` (host tier: names, space, byte 
 
 - Design rules (tokens, salmon accent, motion, logo, tooltips): [server-webui](server-webui.md).
 - One self-contained file, `src/webui/index.html` (CSS, JS and the logo inline, no external fetch), embedded with
-  `@embedFile` and served as `text/html; charset=utf-8`. Any other method on those three paths is a 405 answered BEFORE
+  `@embedFile` and served as `text/html; charset=utf-8`. Any other method on those six paths is a 405 answered BEFORE
   model resolution, so it can never cold-load a model. `GET /dashboard` serves the same page and is open under
-  `--api-key` like the other two. Guards: `tests/test_webui.sh`, the `chat page:` and `dashboard page:` tests.
+  `--api-key` like the other UI paths. Guards: `tests/test_webui.sh`, the `chat page:` and `dashboard page:` tests.
 - The root `/` lands on the Dashboard (`viewOf` maps it there), `/chat` is the chat. A **Dashboard | Chat | Models | Settings** navigator in the top bar, each tab a small icon beside its label (the icon
   alone on a phone, 640 px and under), switches the views of that one page in place (`history.pushState`,
   `popstate` for Back/Forward). The chat panel is hidden with `inert` and `visibility`, never detached, so the open
@@ -810,14 +811,14 @@ catalog, thread) and `src/download_progress.zig` (host tier: names, space, byte 
   a tap (the nearest point; a tap elsewhere hides it) and the arrow keys (the canvases take focus; Escape hides).
   The Decode and Prefill tiles of both views are the same function (`speedTiles`).
 - **Dashboard charts** (`#dashCharts`, one `.chart` card per `data-chart` id, every card half the row from 900 px and one per
-  row below), fourteen of them: canvas time series (prefill, decode, requests stacked as generating, reading the prompt and
+  row below), fifteen of them: canvas time series (prefill, decode, requests stacked as generating, reading the prompt and
   waiting with batched as a line over them, GPU, memory stacked as MLX active, MLX cache and other under the machine
   ceiling, draft acceptance) and cards of bars, columns and histograms built from the `/metrics.json` counters,
-  histograms, `decode_serial`, `speculative`, `prefix_cache_tiers`, `sessions` and the request log: prefix cache reuse
+  histograms, `decode_serial`, `speculative`, `prefix_cache_tiers`, `expert_stream`, `sessions` and the request log: prefix cache reuse
   (the share of prompt tokens restored, cached vs computed tokens per request, requests that reused, hits by tier),
   storage (hot and SSD use, evictions per tier), writes by kind, request outcomes, response time (the average request as
   one bar of waiting, prefill and decode, then TTFT and end-to-end per bucket), prompt and output length side by side per
-  bucket, serial-decode reasons and the block drafters' (DSpark, DFly2) rows per round. The draft acceptance card is one dot per request whose log row
+  bucket, serial-decode reasons, the block drafters' (DSpark, DFly2) rows per round, and expert streaming (`data-chart="experts"`). The draft acceptance card is one dot per request whose log row
   carries `spec`, with a row per drafting mode under it (acceptance and mean accepted per round, DSpark and DFly2 plain-round
   share); the dots alone say when nothing drafted or the server does not report it. Each bar row prints its exact value and has a tip (`data-tip` text). A card's bar
   rows (and the cached-vs-computed columns) are one Tab stop the arrow keys, Home and End walk; a poll that changes them
@@ -988,7 +989,8 @@ catalog, thread) and `src/download_progress.zig` (host tier: names, space, byte 
   the REPL's public-address restrictions. No MCP configuration is added.
 - Writing rides the same bridge and gate (loopback peer, loopback bind, the page's Origin); every chat starts off.
   The model never supplies `directory`: the page does, from its own per-chat state, so no tool call moves the root.
-- Same-origin rule: `POST /v1/load-model`, `/v1/unload-model`, `/v1/models/rescan` and the `/v1/responses` WebSocket
+- Same-origin rule: `/v1/load-model`, `/v1/unload-model`, `/v1/models/rescan`, `/v1/prefix-cache`, `/v1/prefix-cache/clear`,
+  `/v1/settings`, `/metrics/enable`, `/v1/downloads`, `/v1/downloads/cancel`, `/v1/slots/cancel` and the `/v1/responses` WebSocket
   upgrade answer 403 when the request carries an Origin other than this server's own page (`crossOriginRefused`);
   an explicit bind compares against its host, a wildcard bind against the request's `Host` when that is an IP literal
   (a LAN page is its own page at the address it reached; a DNS name is never trusted, since one rebound to this Mac
@@ -1035,7 +1037,7 @@ catalog, thread) and `src/download_progress.zig` (host tier: names, space, byte 
   `list_dir`, `search_files` (substring or regex, ≤100 hits), `view_image` (only when `/v1/models` lists `vision`),
   and with `/edit on` also `write_file` and `edit_file` (see the writing rules below).
 - **8 tool rounds per user turn**, then a user nudge and one request WITHOUT tools for the final answer.
-- **Only the latest USER turn's images are decoded** (`server.activeWireMediaIndex`): a tool image rides a synthetic
+- **Images are decoded across every message turn on the server** (`readOpenAiMessages`, `RequestMedia.addImage`, up to `chat.MAX_REQUEST_IMAGES` = 1024); in the REPL (`cli.runToolTurn`), a tool image still rides a synthetic
   user turn after the tool results. `/image <path>` attaches to the next message; a pasted path is never attached.
 - **File tools are confined to one folder by REAL path**, the start folder until `/cd <folder>` moves it
   (`changeRoot`: absolute, `~` or relative to the current folder; must be a directory, symlinks resolved, a path with

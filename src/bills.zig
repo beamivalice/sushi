@@ -139,19 +139,7 @@ pub fn clearResolvedPrefixCacheMem() void {
     hot_cache_mem_resolved.store(HOT_CACHE_MEM_UNRESOLVED, .monotonic);
 }
 
-pub const DiskAsk = struct {
-    bytes: u64,
-    source: settings_resolve.Source,
-
-    /// An operator named the number, by flag or in the file: it is the budget as given.
-    pub fn explicit(self: DiskAsk) bool {
-        return self.source != .default;
-    }
-
-    pub fn sourceName(self: DiskAsk) []const u8 {
-        return if (self.source == .model_settings) "model-settings.json" else "--prefix-cache-disk";
-    }
-};
+pub const DiskAsk = @import("scheduler/services.zig").DiskAsk;
 
 /// The ask as of now. `POST /v1/settings` changes it from a connection thread while loads and bills read it, so
 /// every read after boot comes through here.
@@ -3722,7 +3710,7 @@ pub fn requestPrefillPick(config: *const model_mod.ModelConfig, seq: u64, max_to
     return chooseRequestPrefillChunk(config, seq, max_tokens, kv_bits, available, config.pinned_prefill_chunk, warm);
 }
 
-/// Impure wrapper the scheduler reaches through `prefill_request_chunk`, mirroring
+/// Impure wrapper the scheduler reaches through `services.admission.request_chunk`, mirroring
 /// `prefillFitsNow`'s inputs. Reads live memory, so it must run after the eviction pass.
 pub fn requestPrefillChunkNow(
     config: *const model_mod.ModelConfig,
@@ -4076,7 +4064,7 @@ pub fn adaptivePrefillWidenStillFits(
     return false;
 }
 
-/// Impure wrapper the prefill loop reaches through `scheduler.prefill_chunk_adapt`. Logs one
+/// Impure wrapper the prefill loop reaches through `services.admission.adapt`. Logs one
 /// line per change, never per boundary (the bench harness greps it).
 pub fn adaptivePrefillWidthNow(
     config: *const model_mod.ModelConfig,
@@ -10437,4 +10425,34 @@ test "RawMemoryReadings: cedeShortfall captures D91/OS-free saturation deficits 
     };
     try t.expectEqual(@as(u64, 30), with_pool.cedeShortfall(50, 0));
     try t.expectEqual(@as(u64, 35), with_pool.cedeShortfall(50, 5));
+}
+
+test "a load bills weights, then the larger of the measured warmup and the context bill" {
+    try test_note.needArchs(&.{ "mimo2", "glm5" });
+    const gib: u64 = 1 << 30;
+    var f = try fixtures.LoadBillFixtures.init();
+    defer f.deinit();
+    // Flash-Next's MTP head load peaks above its resident bytes, so only an MTP-on load pays for it.
+    try testing.expectEqual(44 * gib + gib / 8, loadRequirementBytes(&f.qwen, 44 * gib, false, 0));
+    try testing.expectEqual(44 * gib + gib * 5 / 4, loadRequirementBytes(&f.qwen, 44 * gib, true, 0));
+    try testing.expectEqual(90 * gib + gib / 4, loadRequirementBytes(&f.mimo, 90 * gib, true, 0));
+    const glm_state = f.glm.ssmCheckpointBytes() + f.glm.qsaRingBytes() + (f.glm.kvBytesPerToken() + f.glm.qsaHistoryBytesPerToken()) * 1024;
+    try testing.expect(glm_state > 0);
+    try testing.expectEqual(90 * gib + glm_state + gib * 3 / 8, loadRequirementBytes(&f.glm, 90 * gib, false, 0));
+    // A requested context's admission bill replaces the warmup once it is the larger: no request has allocated
+    // during the warmup, and request admission bills that context again.
+    try testing.expectEqual(44 * gib + 6 * gib, loadRequirementBytes(&f.qwen, 44 * gib, true, 6 * gib));
+    try testing.expectEqual(44 * gib + gib * 5 / 4, loadRequirementBytes(&f.qwen, 44 * gib, true, gib));
+    try testing.expectEqual(44 * gib + gib * 9 / 4, loadRequirementBytes(&f.qwen, 44 * gib, true, gib * 9 / 4));
+}
+
+test "a streamed Flash-Next load bills no expert fill peak; MiMo and GLM keep theirs" {
+    try test_note.needArchs(&.{"qwen4"});
+    const fill: u64 = 1_848_000_000;
+    const qwen = model_mod.ModelConfig{ .model_type = "qwen4_exp", .expert_streaming = true };
+    const mimo = model_mod.ModelConfig{ .model_type = "mimo_v2", .expert_streaming = true };
+    const glm = model_mod.ModelConfig{ .model_type = "glm5_next", .expert_streaming = true };
+    try testing.expectEqual(@as(u64, 0), billedFillPeakBytes(&qwen, fill));
+    try testing.expectEqual(fill, billedFillPeakBytes(&mimo, fill));
+    try testing.expectEqual(fill, billedFillPeakBytes(&glm, fill));
 }

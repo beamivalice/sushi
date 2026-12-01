@@ -15,12 +15,19 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [pack-format](pack-format.
 | `src/expert_store.zig` | Expert layout detection from PACKED shapes: `.quantized_split` (affine banks) vs `.exl3_k4` (trellis); affine (bits, group_size) solved from geometry. `src/expert_quant.zig` re-exports it |
 | `src/exl3/pack.zig` | EXL3/STQ pack reading, std only: tensor keys, bank completeness, tile order, `LayerGroups`, the span plan of a rate-grouped layer |
 | `src/exl3/root.zig` | The `sushi_exl3` module's public names ([mlx-serve-integration](mlx-serve-integration.md) lists them): `expert_quant` parse (`parseExpertQuant`), `admitTopK`, `trellisAdmitted`, `moe` (the one dispatch), `moeRagged` (a rate-grouped layer), `version` |
-| `src/exl3/host_min.zig` | The minimal host root `zig build exl3-host-check` compiles the module against: exactly `mlx`, `log`, `io_util` |
+| `src/exl3/host_min.zig`, `src/exl3/host_side.zig` | The minimal host root `zig build exl3-host-check` compiles the module against (`mlx`, `log`, `io_util`) and the module-side host bridge |
+| `src/exl3/device.zig` | GPU family/generation detection and compute-unit dispatch policy (`Unit`, `unit_rows`) |
+| `src/exl3/layout.zig` | Rate-group constants (`max_groups = 32`), `pad_prefix = "__pad__."`, `page = 16384`, and `tileMajor` layout helpers |
 | `src/exl3/codebook_tables.zig` | STQ's named codebook tables: rows, pinned digests, per-table rate range, `resolve` and its refusals |
 | `src/exl3/rate_groups.zig` | Rate-grouped layers: the ragged bank (`Ragged`), the one-dispatch mixed-rate decode kernels, the per-group prefill GEMMs |
 | `src/exl3/expert_exl3.zig` | Host reference decoders (MUL1, MCG, alpha, STD1, SPEC1, PAIR1), `Rate`, `Window`, `Decode`, fixtures |
 | `src/exl3/expert_exl3_kernels.zig` | Prefill run-aligned 32-row window GEMM (NAX body, K4 fast branch; simdgroup-matrix body off NAX; scalar body), decode chain (`moeSwigluFused`), `DECODE_ROWS_MAX` (16), `usesPrefillArm` |
 | `src/exl3/kernel_source.zig` | Kernel source assembly: codebook and decode helpers, the slot table of built kernels, `CfgCache` |
+| `src/exl3/side_cache.zig` | Process-wide GPU/host array side cache (`dropAll`) partitioned by host vs engine side |
+| `src/exl3/linear.zig` | Dense trellis linears (`Geo`, `GemmScope`, `linearShared`, `linearSharedNormed`, `linearPair`, `linearExpanded`) over `project_rows.zig` |
+| `src/exl3/trunk.zig` | Dense STQ trunk projections (`Shared`, `matmul`, `matmulGeo`, `matmulThruBf16*`, `fuse`) over affine-triple slots |
+| `src/exl3/trunk_gemm.zig` | Wide prefill GEMM (`>= 1024` rows): decodes a one-bank trunk linear once to f16 and multiplies via MLX GEMM (`denseOrderMatches`, `DECODED_MAX_WEIGHTS`) |
+| `src/exl3/fuse.zig`, `src/exl3/shared_trellis.zig` | Two-kernel launch fusion (`fuse.zig`) and trellis-stored shared experts fused into routed decode chains (`shared_trellis.zig`) |
 | `src/exl3/project_rows.zig` | The dense multi-row projection (`projectRows`, `PROJECT_ROWS_MAX`, the per-call `Mode`) behind `linear.zig` |
 | `src/exl3/sorted_windows.zig` | The GPU window table and the sorted-inverse finish (`gpuWindowPrefillOn`) that every model's prefill rides |
 | `src/exl3/coop_rows2.zig` | Cooperative-rows kernels: the lane layout, serial reduction and grouped down for 2 to 4 verify rows (was `glm_group2`) |
@@ -112,7 +119,7 @@ kernel on supported hardware.
 - **The lane, one-row, cooperative-rows and prefill-grid kernels serve the codebooks `Codebook.servesLaneFastPaths` names**
   (MCG, std1, spec1, pair1), each held to its own bytes.
 - **A shard's `__metadata__` stamp is CHECKED against `expert_quant` before upload**
-  (`mimo_source.validateShardStamps`): see [pack-format](pack-format.md#the-shard-stamp).
+  (`mimo_source.validateShardStamps` delegates to shared `pack_index.validateShardStamps`, also called by `pack_index.validateExl3Catalog` for `PackLayout.stamped` layouts such as `mimo_v2` and `glm5_next`, while `pack_index.validateTileOrderCatalog` validates `tile_order` across all `.exl3_k4` packs): see [pack-format](pack-format.md#the-shard-stamp).
 - `num_experts_per_tok` above 32 refuses by name (`Exl3TopKExceedsReduceBank`).
 
 <a id="mimo"></a>
@@ -290,7 +297,7 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
 - **`moeGroups` is not a served path (ubench only)**: it decodes every out-of-group slot at local expert 0
   with weight 0, sums each group's slots in f32 and adds the group totals in f32. Its output differs from the
   served path by at most one rounding of the output dtype; a KLD gate judges that.
-- **SSD streaming of a grouped layer** (Flash-Next) keeps one slot pool per rate group and builds this `Ragged` bank
+- **SSD streaming of a grouped layer** (Flash-Next, DeepSeek-V4.1, and Hy4-Flash) keeps one slot pool per rate group and builds this `Ragged` bank
   over the slabs (`Ragged.initPools`); MiMo and GLM refuse it ([engine-expert-streaming](engine-expert-streaming.md#rate-groups)).
   A wide route through an overflowing group gets a prefill-only bank (`Ragged.initSplit`): the group's cache pool
   and its spill in the union workspace as two pools, scales concatenated per route; the decode kernels refuse it.
@@ -387,8 +394,8 @@ or from 1024 rows the decoded path below.
   4096 rows) and `a billed one-bank linear past the decoded width ...`. MLX splits K when K is large against the output
   (K >= 3 max(M, N), or max(M, N) <= 1024 with K > 2 max(M, N); mlx 0.32.3). That changes the order, so
   `denseOrderMatches` keeps those shapes on the sorted GEMM, as it does the lm_head (`DECODED_MAX_WEIGHTS`) and rows under
-  1024, where the decode pass does not pay. The f16 bank and the previous one MLX's cache may hold are billed
-  (`trunkDecodeScratchBytes`, 128 MB; on an exact Cooler bill beside its matmul's rows, `forwardMomentsBilled`). An MLX
+  1024, where the decode pass does not pay. On MLX (`--qwen-mlx-engine` / off-ledger), the f16 bank and the previous one MLX's cache may hold are billed
+  (`bills.trunkDecodeScratchBytes`, 128 MB); on Qwen4 Cooler (`ledgerArch`), the legacy `forwardMomentsBilled` estimator was removed (`1442db7e`) and wide decoded-trunk scratch is measured via `qwen4_plan.zig` D97 dry probes inside `linear.GemmScope`. An MLX
   bump re-runs these tests.
   - `sushi-ubench run shared.exl3_trunk_prefill --rungs k=6`, 5481a90e, GPU lock, QUIET, fans max, AC, `taskpolicy -a`, 7 rounds
     x 4 steps, us a call at 4096 rows. Columns: sorted / decoded / affine-8 `quantized_matmul` / dense bf16 ceiling.

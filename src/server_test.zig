@@ -297,9 +297,9 @@ const SharedServer = struct {
         model_load.unwire_wait_max_ms = 0;
         errdefer model_load.unwire_wait_max_ms = unwire_was;
 
-        prev_gpu_warm_secs = scheduler_mod.gpu_warm_secs;
-        scheduler_mod.gpu_warm_secs = 0;
-        errdefer scheduler_mod.gpu_warm_secs = prev_gpu_warm_secs;
+        prev_gpu_warm_secs = scheduler_mod.control_plane.gpu_warm_secs;
+        scheduler_mod.control_plane.gpu_warm_secs = 0;
+        errdefer scheduler_mod.control_plane.gpu_warm_secs = prev_gpu_warm_secs;
 
         prev_max = server_state.max_concurrent;
         prev_flag = server_state.max_concurrent_flag;
@@ -389,7 +389,7 @@ const SharedServer = struct {
         server_state.max_concurrent_flag = prev_flag;
         server_state.setMaxConcurrentFile(prev_file);
         model_load.unwire_wait_max_ms = unwire_was;
-        scheduler_mod.gpu_warm_secs = prev_gpu_warm_secs;
+        scheduler_mod.control_plane.gpu_warm_secs = prev_gpu_warm_secs;
         test_support.restoreEngine(was_enabled);
         _ = unsetenv("SUSHI_PREFIX_CACHE_DIR");
         if (old_home_len) |l| {
@@ -1033,10 +1033,10 @@ fn readLimit(fd: std.posix.fd_t, sec: i64) !void {
     (try wireOf(fd)).limit_ms = sec * 1000;
 }
 
-/// Holds the inference thread in the next request's prefill, before its first forward (`prefill_request_chunk`),
+/// Holds the inference thread in the next request's prefill, before its first forward (`services.admission.request_chunk`),
 /// until the test lets go: a request already decoding stands still between two tokens, the held one before its first.
 const PrefillHold = struct {
-    const ChunkFn = @typeInfo(@TypeOf(scheduler_mod.prefill_request_chunk)).optional.child;
+    const ChunkFn = @import("scheduler/services.zig").RequestChunkFn;
     var served: ?ChunkFn = null;
     var armed: std.atomic.Value(bool) = .init(false);
     var held: std.atomic.Value(bool) = .init(false);
@@ -1056,12 +1056,13 @@ const PrefillHold = struct {
     }
     /// After a first request: serve installs the hook this one wraps.
     fn install() !void {
-        served = scheduler_mod.prefill_request_chunk orelse return error.NoPrefillChunkHook;
-        scheduler_mod.prefill_request_chunk = &chunk;
+        const sch = server_state.global_scheduler orelse return error.NoPrefillChunkHook;
+        served = sch.services.admission.request_chunk orelse return error.NoPrefillChunkHook;
+        sch.services.admission.request_chunk = &chunk;
     }
     fn uninstall() void {
         released.store(true, .release);
-        scheduler_mod.prefill_request_chunk = served;
+        if (server_state.global_scheduler) |sch| sch.services.admission.request_chunk = served;
     }
     fn arm() void {
         held.store(false, .release);
@@ -1620,10 +1621,10 @@ test "server test client: a descriptor past the table of connections it tracks i
 
 test "server: gpu_warm_tick_ns caps gpuWarmParkNs while keeping the served default" {
     const policy = @import("sched_policy.zig");
-    try testing.expectEqual(policy.GPU_WARM_TICK_NS, scheduler_mod.gpu_warm_tick_ns);
-    const was = scheduler_mod.gpu_warm_tick_ns;
-    scheduler_mod.gpu_warm_tick_ns = 10 * std.time.ns_per_ms;
-    defer scheduler_mod.gpu_warm_tick_ns = was;
+    try testing.expectEqual(policy.GPU_WARM_TICK_NS, scheduler_mod.control_plane.gpu_warm_tick_ns);
+    const was = scheduler_mod.control_plane.gpu_warm_tick_ns;
+    scheduler_mod.control_plane.gpu_warm_tick_ns = 10 * std.time.ns_per_ms;
+    defer scheduler_mod.control_plane.gpu_warm_tick_ns = was;
     try testing.expectEqual(@as(?u64, 10 * std.time.ns_per_ms), scheduler_mod.effectiveGpuWarmParkNs(0, 60 * std.time.ns_per_s));
     try testing.expectEqual(@as(?u64, null), scheduler_mod.effectiveGpuWarmParkNs(null, 60 * std.time.ns_per_s));
 }
@@ -2135,11 +2136,13 @@ test "server: a request that asks for logprobs is refused 400 naming the field o
             .{ .path = chat, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .field = "logprobs" },
             .{ .path = chat, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":true,\"top_logprobs\":2,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .field = "logprobs" },
             .{ .path = chat, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"top_logprobs\":2,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .field = "top_logprobs" },
-            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":1,\"prompt\":\"a long tale\"}", .field = "logprobs" },
-            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":5,\"stream\":true,\"prompt\":\"a long tale\"}", .field = "logprobs" },
+            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":1,\"prompt\":\"a long tale\"}", .field = null },
+            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":5,\"stream\":true,\"prompt\":\"a long tale\"}", .field = null },
+            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":1024,\"prompt\":\"a long tale\"}", .field = null },
+            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":2048,\"stream\":true,\"prompt\":\"a long tale\"}", .field = null },
             .{ .path = resp, .body = "{\"model\":\"tiny\",\"max_output_tokens\":2,\"top_logprobs\":3,\"input\":\"hi\"}", .field = "top_logprobs" },
             .{ .path = resp, .body = "{\"model\":\"tiny\",\"max_output_tokens\":2,\"include\":[\"message.output_text.logprobs\"],\"input\":\"hi\"}", .field = "include" },
-            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":0,\"prompt\":\"a long tale\"}", .field = "logprobs" },
+            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":0,\"prompt\":\"a long tale\"}", .field = null },
             // Turned off, a request is served: a status is all this cell asks of the model.
             .{ .path = chat, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":false,\"top_logprobs\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .field = null },
             .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":null,\"prompt\":\"a long tale\"}", .field = null },
@@ -2789,8 +2792,9 @@ test "server: a reply whose turn ends inside its thought is continued once after
         const continued = "\"finish_details\":{\"type\":\"continued_after_thought\"";
         /// The reply to `body` whose turn the seam ends inside its thought after `n` tokens.
         fn endedInThought(n: u32, path: []const u8, body: []const u8) ![]u8 {
-            defer scheduler_mod.end_turn_for_test = null;
-            scheduler_mod.end_turn_for_test = .{ .cache_key = std.hash.Wyhash.hash(1, "thought-seam"), .after = n };
+            const sch = server_state.global_scheduler.?;
+            defer sch.setEndTurnForTest(null);
+            sch.setEndTurnForTest(.{ .cache_key = std.hash.Wyhash.hash(1, "thought-seam"), .after = n });
             const resp = try request("POST", path, body);
             errdefer gpa.free(resp);
             try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200"));
@@ -3952,9 +3956,9 @@ test "server: a second serve in one process takes downloads, as the first did: i
 
 test "server: the loaded model stays on the GPU before its first request" {
     const metal = @import("metal.zig");
-    const tick_was = scheduler_mod.gpu_warm_tick_ns;
-    scheduler_mod.gpu_warm_tick_ns = 10 * std.time.ns_per_ms;
-    defer scheduler_mod.gpu_warm_tick_ns = tick_was;
+    const tick_was = scheduler_mod.control_plane.gpu_warm_tick_ns;
+    scheduler_mod.control_plane.gpu_warm_tick_ns = 10 * std.time.ns_per_ms;
+    defer scheduler_mod.control_plane.gpu_warm_tick_ns = tick_was;
     const before = metal.touchesCount();
     try eachArch(1, .{}, struct {
         var arch_before: u64 = 0;
@@ -4083,8 +4087,9 @@ test "server: a reply continued after its thought is one request in the counters
             const base_success: u64 = @intCast(bsp.value.object.get("counters").?.object.get("requests_success_total").?.integer);
             const base_rows: usize = if (bsp.value.object.get("requests")) |r| r.array.items.len else 0;
 
-            scheduler_mod.end_turn_for_test = .{ .cache_key = std.hash.Wyhash.hash(1, "thought-seam"), .after = 4 };
-            defer scheduler_mod.end_turn_for_test = null;
+            const sch = server_state.global_scheduler.?;
+            sch.setEndTurnForTest(.{ .cache_key = std.hash.Wyhash.hash(1, "thought-seam"), .after = 4 });
+            defer sch.setEndTurnForTest(null);
             const resp = try request("POST", "/v1/chat/completions", "{\"prompt_cache_key\":\"thought-seam\",\"model\":\"tiny\",\"max_tokens\":24,\"temperature\":0,\"enable_thinking\":true,\"messages\":" ++ user ++ "}");
             defer gpa.free(resp);
             if (!std.mem.startsWith(u8, resp, "HTTP/1.1 200")) {

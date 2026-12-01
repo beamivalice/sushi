@@ -1,8 +1,8 @@
 # Test suite
 
 A test earns its place by catching a failure nothing else catches, on code a served model reaches. Anything else is
-cut: there is no "might be useful" tier. The supported models are Flash-Next (`qwen4`), GLM (`glm5`) and DeepSeek
-(`dsv41`). MiMo (`mimo2`) still loads and keeps its tests, but is unsupported from 1.5.1: no release gate runs its
+cut: there is no "might be useful" tier. The supported models are Flash-Next (`qwen4`), GLM (`glm5`), DeepSeek
+(`dsv41`), and Hy4-Flash (`hy4flash`). MiMo (`mimo2`) still loads and keeps its tests, but is unsupported from 1.5.1: no release gate runs its
 pass. MiniCPM5 and Gemma tool-call parsing stay because quant work and agents use them. The TDD order and the change
 classes are in [CLAUDE.md](../CLAUDE.md#testing--tdd-is-mandatory); the script matrix is in
 [tests/CLAUDE.md](../tests/CLAUDE.md).
@@ -141,13 +141,13 @@ Every test has exactly one of these purposes. A test that fits none is not writt
   shorter steps (`weight < 40`) behind `lint_step` so every heavy pole claims its RSS slot at `t = 0` without
   head-of-line blocking on Zig's LIFO `memory_blocked_steps` stack. Without `--maxrss` the budget is the machine's RAM
   (`hw.memsize`); a box under the largest bound refuses the build by name.
-- **The Sushi Cooler contract** (`src/cooler_contract_test.zig`, its runner and helpers, and its cells in one file per
-  family, `cooler_<family>_test.zig`, split across `test-cooler` and `test-cooler-requests` for parallel LLVM codegen
+- **The Sushi Cooler contract** (`src/cooler_contract_test.zig`, its runner and helpers, and its aspect cells in
+  `cooler_<aspect>_test.zig` — `load`, `load_fault`, `manifest`, `pool`, `prefill_bill`, `requests`, `requests_fault`, `held_requests`, `restore`, `held_restore`, `late`, plus `hy4flash/hy4_late_test.zig` — split across `test-cooler` and `test-cooler-requests` for parallel LLVM codegen
   while `-Dtest-step=test-cooler` selects both; tests `cooler contract:`) runs on the tiny fixtures of
   every arch that declares `cooler_contract`: the side, every weight in an owned region, a request and the model's
   teardown asking MLX nothing, an exact speculative request saying its greedy tokens, fault sweeps over the load and a
   request, nothing compiled after it, and a load of more than one row (`coolerRows`) giving each row its solo request's
-  tokens (the arch's `greedyRows`; skipped at one row). It holds no cell against the MLX load: Sushi Cooler is proven.
+  tokens (the arch's `greedyRows`; skipped at one row). Cooler contract cells no longer run side-by-side output parity against MLX (Sushi Cooler is proven), though three pool/restore regression cells in `cooler_pool_test.zig` (`headPrefillWithinStorage`, `oneTokenRequestHeld`) and `cooler_restore_test.zig` still instantiate `cooler = false` (legacy MLX) on `QWEN4_STQ_TINY` until MLX is cut off in Sushi 2.0.
   A cell that asserts nothing the warm compiles or grows opens a light load (`Load.openLight`, `test_skip_warm`), which
   skips the served warm; every cell that reads a kernel compile, a manifest, a pipeline count or the pool's grown
   buffers keeps the full warm.
@@ -237,20 +237,22 @@ a test that skips only inside a helper counts as gpu or cpu.
 
 | folder | model | test files | host | gpu | pack | cpu | tests |
 |---|---|---|---|---|---|---|---|
-| `src/` | shared (every model) | 134 | 1068 | 149 | 70 | 1638 | 2925 |
-| `src/exl3/` | shared (the sushi_exl3 module) | 15 | 0 | 31 | 91 | 143 | 265 |
-| `src/encoder/` | shared (the encoder, `-Dmodel=enc`) | 17 | 0 | 23 | 4 | 51 | 78 |
-| `src/qwen4/` | qwen4 | 21 | 0 | 132 | 72 | 206 | 410 |
-| `src/mimo2/` | mimo2 | 10 | 0 | 13 | 20 | 67 | 100 |
-| `src/glm5/` | glm5 | 50 | 9 | 159 | 27 | 126 | 321 |
-| `src/dsv41/` | dsv41 | 23 | 22 | 148 | 40 | 112 | 322 |
-| total | | 270 | 1099 | 655 | 324 | 2343 | 4421 |
+| `src/` | shared (every model) | 216 | 1735 | 274 | 205 | 2335 | 4549 |
+| `src/exl3/` | shared (the sushi_exl3 module) | 19 | 0 | 48 | 79 | 166 | 293 |
+| `src/encoder/` | shared (the encoder, `-Dmodel=enc`) | 29 | 0 | 24 | 23 | 148 | 195 |
+| `src/qwen4/` | qwen4 | 39 | 83 | 183 | 93 | 254 | 613 |
+| `src/mimo2/` | mimo2 | 19 | 5 | 19 | 24 | 80 | 128 |
+| `src/glm5/` | glm5 | 59 | 16 | 146 | 60 | 140 | 362 |
+| `src/dsv41/` | dsv41 | 37 | 48 | 222 | 148 | 164 | 582 |
+| total | | 418 | 1887 | 916 | 632 | 3287 | 6722 |
+
+(`tests/suite_guards.py --map` currently counts those 7 roots and does not yet list `src/hy4flash/`.)
 
 A hermetic guard keeps the folders honest. It is checked by `python3 tests/test_suite_guards.py` (the hermetic guards run it) and
 reads an allowlist that `python3 tests/suite_guards.py --write` regenerates; run it after every landing that moves code,
 and commit the allowlist diff with it. `python3 tests/suite_guards.py` alone checks.
 
-- **Arch-test guard.** A test whose name mentions a model (`qwen`, `mimo`, `glm`, `dsv41`, `deepseek`) must sit in a
+- **Arch-test guard.** A test whose name mentions a model (`qwen`, `mimo`, `glm`, `dsv41`, `deepseek`; `suite_guards.py` does not yet include `hy4`) must sit in a
   folder of a model it names, or its name is in `tests/guards/arch-tests.allow`: shared code tested at that model's
   geometry. The list keys the test name, so moving a test between shared files changes nothing. A stale entry (the
   test moved into its folder, or renamed) only prints a note; `--write` drops it, and a renamed test needs the same
@@ -271,7 +273,7 @@ and commit the allowlist diff with it. `python3 tests/suite_guards.py` alone che
 ## Lint
 
 `zig build lint` runs `scripts/lint/` over every `.zig` file under `src/`: `main.zig` parses each file once with
-`std.zig.Ast` (no Sema) and runs every rule on the tree. It is a build step that `zig build test` and `test-host` depend
+`std.zig.Ast` (no Sema) and runs all **60** registered rules on the tree. It is a build step that `zig build test` and `test-host` depend
 on, and it runs every time, so a new or edited file is always read. A report reads `file:line:col [rule] fn: message`.
 
 - A rule is one file in `scripts/lint/` that exports `name`, `reason` and `check(arena, tree, report)`, plus one line in
@@ -364,6 +366,13 @@ on, and it runs every time, so a new or edited file is always read. A report rea
   its own is not one): the result has the bound's width ([Zig](engine-mlx-gotchas.md#zig)).
   `yield-wait-unbounded` flags a `while` whose body is `std.Thread.yield()` and that counts nothing
   ([how a test is built](#how-a-test-is-built)).
+  Additional rules in `scripts/lint/main.zig` (reaching 60 rules total): `std-xxhash3` (use `src/xxh3.zig`),
+  `tag-lead-named` (`think_tags`), `folder-bytes-compare` (`FolderId`), `undefined-partial-pass`, `cwd-make-dir`
+  (`io_util.makeDirPath`), `reply-bypass`, `shape-offset-write`, `error-fallback`, `config-free-stale`,
+  `returned-handle-unguarded`, `closure-compile-seam`, `random-draw-seam`, `disk-read-stream`,
+  `host-maker-unchecked`, `array-unowned-across-try`, `conn-read-unbounded`, `ceiling-raw-read`,
+  `detached-global-read`, `pack-state-seam`, `usage-hand-built`, `slice-after-clear`, `unchecked-mlx-eval`, and
+  `scheduler-leaf-import` (`src/scheduler/` must not import `scheduler.zig` or `server.zig`).
 - `tests/guards/lint.allow` holds `<rule> <file>:<fn> <reason>`, one per line, for a hit that is deliberate. An entry
   that matches nothing is stale and fails, so the list only shrinks; an entry without a reason fails naming the line.
 - A new rule ships its red probe in `tests/test_lint.sh`, a green case for the near miss it must leave alone, and its
@@ -384,7 +393,7 @@ Timing code still inside a `SUSHI_*_UBENCH` test block moves there.
 ## Where a test lives
 
 - Beside the code it tests, at the bottom of that file. Tests move with their code.
-- A test's model is its file's folder (`src/qwen4/`, `src/mimo2/`, `src/glm5/`, `src/dsv41/`); the `src/` root is shared.
+- A test's model is its file's folder (`src/qwen4/`, `src/mimo2/`, `src/glm5/`, `src/dsv41/`, `src/hy4flash/`); the `src/` root is shared.
   `-Dmodel=<arch>` makes one folder's step plus every shared step, and `zig build test` runs them all;
   `-Dtest-step=<step>` (repeatable) runs only the steps it names and compiles only their binaries (`zig-out/test-plan.json` lists them: `test-qwen`,
   `test-mimo`, `test-glm`, `test-deepseek`, `test-hy4`), and a name that is no run step fails. A new test file of an arch is listed in that
@@ -474,8 +483,8 @@ pass after its neighbours warm a cache. That is why a wide change and a version 
 one area does not.
 A full-suite run (series end, version bump) also sets `QWEN4_TEST_MODEL` to a Qwen cut fixture
 (`QWEN4_STQ_CUT`, then `QWEN4_STQ4_CUT`): the real-pack Qwen tests run nowhere else, and left unset they rot unseen.
-Only a box of 64 GB or more sets it: the contract holds an MLX reference load and a Cooler load of the cut at once,
-beside the served warm's widest chunk (about 6 GB of transient).
+Only a box of 64 GB or more sets it: a Cooler load of the cut beside the served warm's widest chunk (about 6 GB of
+transient; `cut_run_gib = 12` GiB declared per cut-holding step in `build.zig`) runs cleanly alongside the other parallel test steps.
 It sets `QWEN4_BF16_TINY` to `tiny-models/qwen4-bf16-tiny-hd256` (the HF BF16 source of the STQ hd256 tiny), so the
 Cooler contract holds the BF16 checkpoint's format at served head geometry.
 A full-suite run compares its test total (`Build Summary` plus `test-host`) with the previous full run's: an

@@ -53,23 +53,18 @@ const prefix_cache_mod = @import("prefix_cache.zig");
 const restore_dump = @import("restore_dump.zig");
 const metrics_mod = @import("metrics.zig");
 const kv_disk_cache = @import("kv_disk_cache.zig");
-const disk_placement = @import("disk_placement.zig");
 const model_registry_mod = @import("model_registry.zig");
 const FolderId = @import("folder_identity.zig").FolderId;
 const model_settings = @import("model_settings.zig");
-const catalog_mod = @import("checkpoint_catalog.zig");
-const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const log = @import("log.zig");
 const io_util = @import("io_util.zig");
 const sleep_inhibit = @import("sleep_inhibit.zig");
-const server_state = @import("server_state.zig");
 
 const Trunk = trunk.Trunk;
 const KVCache = trunk.KVCache;
 const SSMCacheEntry = trunk.SSMCacheEntry;
 const ForwardCtx = model_handle.ForwardCtx;
 const ModelConfig = model_mod.ModelConfig;
-const Tokenizer = tokenizer_mod.Tokenizer;
 const Generator = generate_mod.Generator;
 const Drafter = @import("arch/drafter.zig").Drafter;
 const SamplingParams = sampler.SamplingParams;
@@ -77,18 +72,122 @@ const dflash_mod = @import("dflash.zig");
 const group_cost_mod = @import("mtp_group_cost.zig");
 const expert_stream_mod = @import("expert_stream.zig");
 const DflashModel = dflash_mod.DflashModel;
-const ChatConfig = chat_mod.ChatConfig;
 const ModelRegistry = model_registry_mod.ModelRegistry;
 const LoadedModel = model_registry_mod.LoadedModel;
 const slot_outcome = @import("slot_outcome.zig");
 const mtp_tick = @import("mtp_tick.zig");
 const prefix_cache_admin = @import("prefix_cache_admin.zig");
 const slot_admission = @import("slot_admission.zig");
+pub const control_plane = @import("scheduler/control_plane.zig");
+pub const prefix_ops = @import("scheduler/prefix_ops.zig");
+const services_mod = @import("scheduler/services.zig");
+pub const token_sink = @import("scheduler/token_sink.zig");
 const vision_queue = @import("vision_queue.zig");
 const model_load = @import("model_load.zig");
 const bills = @import("bills.zig");
 const sched = @import("arch/sched.zig");
 const arch_prefix = @import("arch/prefix.zig");
+
+pub const FinalizeMode = prefix_ops.FinalizeMode;
+
+const PrefixOps = struct {
+    pub fn prepareCommit(slot: *Slot) !void {
+        return sched.prepareCommit(slot);
+    }
+    pub fn prepareCommitLabel(slot: *Slot) []const u8 {
+        return sched.prepareCommitLabel(slot);
+    }
+    pub fn publishLive(sch: *Scheduler, slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, total_tokens: []const u32) void {
+        sched.publishLive(sch, slot, hc, total_tokens);
+    }
+    pub fn commitOwn(
+        hc: *prefix_cache_mod.HotPrefixCache,
+        slot: *Slot,
+        gen_opt: ?*Generator,
+        total_tokens: []const u32,
+        ssm_cps: ?[]trunk.SSMCheckpoint,
+        prompt_len: usize,
+    ) bool {
+        return sched.commitOwn(hc, slot, gen_opt, total_tokens, ssm_cps, prompt_len);
+    }
+    pub fn mtpHeadCommit(slot: *Slot, t: *trunk.Trunk, own_rows: bool) ?sched.HeadParts {
+        return sched.mtpHeadCommit(slot, t, own_rows);
+    }
+    pub fn handoffHistory(slot: *Slot, cps: []trunk.SSMCheckpoint) void {
+        sched.handoffHistory(slot, cps);
+    }
+    pub fn cancelledNeedsCheckpoints(slot: *const Slot) bool {
+        return sched.cancelledNeedsCheckpoints(slot);
+    }
+    pub fn cancelledEntryLabel(slot: *const Slot) []const u8 {
+        return sched.cancelledEntryLabel(slot);
+    }
+    pub fn writeThrough(
+        hc: *prefix_cache_mod.HotPrefixCache,
+        slot: *Slot,
+        entry_id: *?u64,
+        tokens: []const u32,
+        media: prefix_cache_mod.MediaStamp,
+        cps: []trunk.SSMCheckpoint,
+        prompt_end: bool,
+        s: mlx.mlx_stream,
+    ) bool {
+        return sched.writeThrough(hc, slot, entry_id, tokens, media, cps, prompt_end, s);
+    }
+    pub fn commitsAtCull(slot: *const Slot) bool {
+        return sched.commitsAtCull(slot);
+    }
+    pub fn releaseState(slot: *Slot) void {
+        sched.releaseState(slot);
+    }
+    pub fn requestEnded(slot: *Slot) void {
+        @import("static_bill.zig").requestEnded(slot);
+    }
+    pub fn syncParked(model: *LoadedModel) void {
+        @import("static_bill.zig").syncParked(model);
+    }
+    pub fn publishHotCacheResidency(sch: *Scheduler) void {
+        Scheduler_publishHotCacheResidency(sch);
+    }
+    pub fn publishLiveKvResidency(sch: *Scheduler) void {
+        Scheduler_publishLiveKvResidency(sch);
+    }
+    pub fn ranOther(sch: *Scheduler) void {
+        Scheduler_ranOther(sch);
+    }
+    pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
+        slot_outcome.finishSlot(sch, slot, reason);
+    }
+    pub fn finishSpec(slot: *Slot, g: *Generator) void {
+        slot_outcome.finishSpec(slot, g);
+    }
+    pub fn finishSpecAtCleanup(slot: *Slot) void {
+        slot_outcome.finishSpecAtCleanup(slot);
+    }
+    pub fn resetTables(xfm: *Trunk) void {
+        arch_state.resetTables(xfm);
+    }
+    pub fn closeRequest(cfg: *const ModelConfig) void {
+        sched.closeRequest(cfg);
+    }
+    pub fn publishModelReserved(sch: *Scheduler, model: *LoadedModel) void {
+        slot_admission.publishModelReserved(sch, model);
+    }
+};
+
+fn Scheduler_publishHotCacheResidency(sch: *Scheduler) void {
+    publishHotCacheResidency(sch);
+}
+fn Scheduler_publishLiveKvResidency(sch: *Scheduler) void {
+    publishLiveKvResidency(sch);
+}
+fn Scheduler_ranOther(sch: *Scheduler) void {
+    ranOther(sch);
+}
+
+pub fn finalizeSlotStateOnce(sch: *Scheduler, slot: *Slot, mode: FinalizeMode) void {
+    prefix_ops.finalizeSlotStateOnce(sch, slot, mode, PrefixOps, null);
+}
 
 /// A session row with `request_id` 0 is a cached entry, not a request, so live ids start at 1.
 pub const first_request_id: u64 = 1;
@@ -100,7 +199,6 @@ pub const first_request_id: u64 = 1;
 /// Test seam: the next slot submitted under `cache_key` ends after `after` tokens as on its end-of-turn token
 /// (one-shot), so a served test can end a tiny's turn inside its thought and no other request.
 pub const EndTurnForTest = struct { cache_key: u64, after: u32 };
-pub var end_turn_for_test: ?EndTurnForTest = null;
 
 pub const SubmitParams = struct {
     /// The id its handler took when it read the request (`Scheduler.takeRequestId`), which its log lines carry
@@ -171,79 +269,15 @@ pub const SubmitParams = struct {
     may_continue: bool = false,
     /// Set on the continuation's slot: the reply it carries on, whose request it counts and logs as.
     continuation_of: ?slot_outcome.Head = null,
+    /// Per-token top-k logprobs requested (`/v1/completions` `logprobs`); null = disabled.
+    top_logprobs: ?u32 = null,
 };
 
 /// The KDA checkpoints a GLM request keeps for the prefix cache, as admission bills them: how many it
 /// keeps, and whether its prefill moves each to SSD and drops the RAM copy (`checkpointsRelease`).
-pub const CheckpointPlan = struct {
-    keep: u32 = 0,
-    released: bool = false,
-    /// The request will take a thought point mid-decode (`thoughtPointWanted`): one more state held to its commit.
-    thought: bool = false,
-};
+pub const CheckpointPlan = services_mod.CheckpointPlan;
 
-/// Set by `server.installPrefillAdmission`: does a request of this shape fit in GPU memory
-/// right now? Null (unit tests, no HTTP server) disables evict-to-admit. The trailing warm
-/// arguments are the restored rows, their capacity, and whether the restore checked the
-/// entry out (the only restore whose rows the request will not allocate); then MTP and the GLM
-/// checkpoints the request keeps (`server.WarmPrefix.checkpoints`).
-pub var prefill_admission_fits: ?*const fn (*const model_mod.ModelConfig, usize, u32, trunk.KVQuantConfig, bool, u64, u64, bool, bool, CheckpointPlan) bool = null;
-
-/// {needed, available, commit} of the same cold bill, live memory re-read (`server.prefillBillNumbersNow`).
-/// Null (unit tests) skips the inference thread's hold for an ungated arch.
-pub var prefill_admission_numbers: ?*const fn (*const model_mod.ModelConfig, usize, u32, trunk.KVQuantConfig, bool, bool) slot_admission.MemoryBill = null;
-
-/// The prefill width this request should run at, chosen against live post-eviction memory
-/// (`server.requestPrefillChunkNow`). Null keeps the model's load-time pin.
-pub var prefill_request_chunk: ?*const fn (*const model_mod.ModelConfig, usize, u32, trunk.KVQuantConfig, bool, u64, u64, bool, bool) u32 = null;
-/// The same chooser for the load-time prefill meter, installed before the load (the one above
-/// arrives after it); only the meter reads it.
-pub var prefill_ubench_chunk: ?*const fn (*const model_mod.ModelConfig, usize, u32, trunk.KVQuantConfig, bool, u64, u64, bool, bool) u32 = null;
-
-/// Asked by the prefill loop: the width of the next chunk, re-priced at every chunk boundary
-/// (`server.adaptivePrefillWidthNow`). Null keeps the admitted width.
-pub var prefill_chunk_adapt: ?*const fn (
-    *const model_mod.ModelConfig,
-    u64,
-    usize,
-    u32,
-    u32,
-    *mtp_plan.AdaptiveWidthState,
-    u64,
-) u32 = null;
-
-/// Whether the per-chunk adaptive width is enabled for this model. The hook above is
-/// installed process-wide, so its presence is not the arch gate.
-pub var prefill_chunk_adaptive_enabled: ?*const fn (*const model_mod.ModelConfig) bool = null;
-
-/// Re-price a widen after the interleave tick (`server.adaptivePrefillWidenStillFits`). Null declines every widen.
-pub var prefill_chunk_widen_ok: ?*const fn (
-    *const model_mod.ModelConfig,
-    u64,
-    usize,
-    u32,
-    ?usize,
-    trunk.Room,
-    u64,
-) bool = null;
-
-/// Logs the numbers the estimator compared on a refusal.
-pub var prefill_admission_refused_log: ?*const fn (*const model_mod.ModelConfig, ?*LoadedModel, usize, u32, trunk.KVQuantConfig, bool, u64, u64, bool, bool, CheckpointPlan) ?model_registry_mod.MemoryContextRefusal = null;
-
-/// GPU bytes a vision encode may still take, read live (`request_media.visionEncodeAvailable`). Null skips the recheck.
-pub var vision_encode_available: ?*const fn (*const model_mod.ModelConfig) u64 = null;
-
-/// `request_media.decodeEncodedImage`: an `undecoded` image's file to the pixels its tower reads. Null cannot decode.
-pub var vision_image_decode: ?*const fn (std.mem.Allocator, []const u8, *const model_mod.ModelConfig) ?chat_mod.ImageData = null;
-
-/// `request_media.visionEncodeBill`: the GPU bytes an encode of these blocks peaks at.
-pub var vision_encode_bill: ?*const fn (*const model_mod.ModelConfig, []const chat_mod.ImageData, []const chat_mod.VideoData, usize) u64 = null;
-
-/// `server.towerFitFault`: the refusal when `available` bytes do not hold the encode.
-pub var vision_fit_fault: ?*const fn (*const model_mod.ModelConfig, []const chat_mod.ImageData, []const chat_mod.VideoData, usize, u64) ?vision_queue.MediaRefusal = null;
-
-/// Invalidate the published hot-cache budget on unload/switch (`server.clearResolvedPrefixCacheMem`).
-pub var hot_cache_budget_invalidate: ?*const fn () void = null;
+pub const Services = services_mod.Services;
 
 
 /// The error name latched when the real one cannot be copied; `Slot.deinit` must not free it.
@@ -299,6 +333,16 @@ fn firstMediaPlaceholder(
     }
     return null;
 }
+
+/// Why a slot stopped running. Normal finished or errored completions detach via
+/// `Slot.detached` with `cancelReason() == .none`; only client cancellations, stop
+/// sequences, or server shutdowns carry a non-`.none` reason.
+pub const CancelReason = enum(u8) {
+    none = 0,
+    client_cancel = 1,
+    stop_sequence = 2,
+    shutdown = 3,
+};
 
 /// Per-request state. Owned by the Scheduler from `submit` until `complete`.
 pub const Slot = struct {
@@ -429,6 +473,8 @@ pub const Slot = struct {
     /// prefills instead of blocking until the first token.
     out_event: std.Io.Event,
     out_buf: std.ArrayList(u32),
+    out_logprobs: std.ArrayList(generate_mod.TokenLogprob) = .empty,
+    top_logprobs: ?u32 = null,
     out_idx: usize,
     finished: bool,
     error_code: ?[]const u8,
@@ -452,8 +498,14 @@ pub const Slot = struct {
     cancelled: std.atomic.Value(bool),
     /// The server, not the client, ended this slot (shutdown drain): readers see an error, never a finish reason.
     shutdown_cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    /// Inference thread only: `cullDecodingWith` committed this cancelled slot, so its cleanup drain must not.
-    committed_at_cull: bool = false,
+    /// Explicit cancellation cause (`.none` for normal finished/errored detaches).
+    cancel_reason: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(CancelReason.none)),
+    /// True once the connection thread has detached via `Scheduler.complete` (whether finished, errored, or cancelled).
+    detached: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Inference thread only: prefix commit has run (or been terminally skipped), so cleanup will not commit twice.
+    prefix_committed: bool = false,
+    /// Inference thread only: `releaseRequestState` has released request, checkout, and ledger state.
+    state_released: bool = false,
     /// The request's outcome has been counted in `Metrics`: by the inference thread, or by `settleHeld` before the
     /// connection thread completes the slot.
     metrics_recorded: bool = false,
@@ -649,6 +701,8 @@ pub const Slot = struct {
             .out_cond = .init,
             .out_event = .unset,
             .out_buf = std.ArrayList(u32).empty,
+            .out_logprobs = std.ArrayList(generate_mod.TokenLogprob).empty,
+            .top_logprobs = params.top_logprobs,
             .out_idx = 0,
             .finished = false,
             .error_code = null,
@@ -657,6 +711,8 @@ pub const Slot = struct {
             .loop_trim_start = null,
             .cancelled = std.atomic.Value(bool).init(false),
             .shutdown_cancelled = std.atomic.Value(bool).init(false),
+            .cancel_reason = std.atomic.Value(u8).init(@intFromEnum(CancelReason.none)),
+            .detached = std.atomic.Value(bool).init(false),
             .constraint_payload_at = std.atomic.Value(u32).init(std.math.maxInt(u32)),
             .constraint_payload_offset = std.atomic.Value(u32).init(0),
             .prompt_tokens = 0,
@@ -724,6 +780,8 @@ pub const Slot = struct {
         if (self.error_code) |code| {
             if (code.ptr != static_error_name.ptr) self.allocator.free(code);
         }
+        for (self.out_logprobs.items) |lp| lp.deinit(self.allocator);
+        self.out_logprobs.deinit(self.allocator);
         self.out_buf.deinit(self.allocator);
         self.allocator.destroy(self);
     }
@@ -748,7 +806,7 @@ pub const Slot = struct {
 
     /// Inference thread: record the reasoning→payload boundary so it is
     /// visible to the conn thread no later than the token that carries it.
-    fn publishConstraintSpan(self: *Slot, token_index: u32, byte_offset: u32) void {
+    pub fn publishConstraintSpan(self: *Slot, token_index: u32, byte_offset: u32) void {
         self.constraint_payload_offset.store(byte_offset, .release);
         self.constraint_payload_at.store(token_index, .release);
     }
@@ -765,21 +823,80 @@ pub const Slot = struct {
 
     /// True once, for the first token published after the handover when it is t1 again.
     fn takeHandoverEcho(self: *Slot, t: u32) bool {
-        const h = self.handover_token orelse return false;
-        self.handover_token = null;
-        if (h == t) return true;
-        log.err("[mtp] handover streamed {d} but the first committed token is {d}\n", .{ h, t });
-        return false;
+        return token_sink.takeHandoverEcho(&self.handover_token, t);
     }
 
     /// Inference thread: enqueue a generated token for the consumer.
     pub fn pushToken(self: *Slot, t: u32) void {
-        if (self.takeHandoverEcho(t)) return;
+        self.pushTokenWithLogprob(t, null);
+    }
+
+    /// Inference thread: enqueue a generated token and optional aligned logprob for the consumer.
+    pub fn pushTokenWithLogprob(self: *Slot, t: u32, lp_opt: ?generate_mod.TokenLogprob) void {
+        if (self.takeHandoverEcho(t)) {
+            if (lp_opt) |lp| lp.deinit(self.allocator);
+            return;
+        }
         self.out_mu.lockUncancelable(self.io);
         defer self.out_mu.unlock(self.io);
-        self.out_buf.append(self.allocator, t) catch |err| self.latchErrorLocked(@errorName(err));
+        self.out_buf.ensureUnusedCapacity(self.allocator, 1) catch {
+            if (lp_opt) |lp| lp.deinit(self.allocator);
+            self.latchErrorLocked("OutOfMemory");
+            self.out_cond.broadcast(self.io);
+            self.out_event.set(self.io);
+            return;
+        };
+        if (lp_opt) |lp| {
+            self.out_logprobs.append(self.allocator, lp) catch {
+                lp.deinit(self.allocator);
+                self.latchErrorLocked("OutOfMemory");
+                self.out_cond.broadcast(self.io);
+                self.out_event.set(self.io);
+                return;
+            };
+        }
+        self.out_buf.appendAssumeCapacity(t);
         self.out_cond.broadcast(self.io);
         self.out_event.set(self.io);
+    }
+
+    fn pushTokenOpaque(ctx: *anyopaque, t: u32) void {
+        const self: *Slot = @ptrCast(@alignCast(ctx));
+        self.pushToken(t);
+    }
+
+    fn pushTokenLogprobOpaque(ctx: *anyopaque, t: u32, lp_opt: ?generate_mod.TokenLogprob) void {
+        const self: *Slot = @ptrCast(@alignCast(ctx));
+        self.pushTokenWithLogprob(t, lp_opt);
+    }
+
+    fn publishConstraintSpanOpaque(ctx: *anyopaque, token_index: u32, byte_offset: u32) void {
+        const self: *Slot = @ptrCast(@alignCast(ctx));
+        self.publishConstraintSpan(token_index, byte_offset);
+    }
+
+    pub fn sinkTarget(self: *Slot) token_sink.Target {
+        return .{
+            .ctx = self,
+            .push_token = pushTokenOpaque,
+            .push_token_logprob = pushTokenLogprobOpaque,
+            .publish_constraint_span = publishConstraintSpanOpaque,
+            .allocator = self.allocator,
+            .request_id = self.request_id,
+            .model = self.model,
+            .full_prompt = self.full_prompt,
+            .enable_thinking = self.enable_thinking,
+            .eos_token_ids = self.eos_token_ids,
+            .max_tokens = self.max_tokens,
+            .end_turn_at_cap_for_test = self.end_turn_at_cap_for_test,
+            .cancelled = &self.cancelled,
+            .decode_ns = &self.decode_ns,
+            .mtp_publish_decode_ns = &self.mtp_publish_decode_ns,
+            .completion_tokens = &self.completion_tokens,
+            .was_pad_only = &self.was_pad_only,
+            .handover_token = &self.handover_token,
+            .hosted_needs_toplevel = &self.hosted_needs_toplevel,
+        };
     }
 
     /// The end-of-turn token (or pad) that ended the turn, never pushed or counted: the generator's one record of it
@@ -788,10 +905,23 @@ pub const Slot = struct {
         return if (self.legacy_gen) |*g| g.stop_token else null;
     }
 
-    /// The tick loop still drives this slot: not cancelled, finished, deferred-finish, or errored.
+    /// Connection thread: take ownership of logprob at `idx` (0-based token index). Caller frees with `slot.allocator`.
+    pub fn takeLogprob(self: *Slot, idx: usize, dst_alloc: std.mem.Allocator) !?generate_mod.TokenLogprob {
+        self.out_mu.lockUncancelable(self.io);
+        defer self.out_mu.unlock(self.io);
+        if (idx >= self.out_logprobs.items.len) return null;
+        const src = self.out_logprobs.items[idx];
+        if (src.top.len == 0 and src.token_id == std.math.maxInt(u32)) return null;
+        const dup = try dst_alloc.dupe(generate_mod.LogprobEntry, src.top);
+        src.deinit(self.allocator);
+        self.out_logprobs.items[idx] = .{ .token_id = std.math.maxInt(u32), .logprob = 0.0, .top = &.{} };
+        return .{ .token_id = src.token_id, .logprob = src.logprob, .top = dup };
+    }
+
+    /// The tick loop still drives this slot: not cancelled, detached, finished, deferred-finish, or errored.
     pub fn joinsTick(self: *const Slot) bool {
         return self.deferred_finish_reason == null and
-            sched_policy.joinsTick(self.cancelled.load(.acquire), self.finished, self.error_code != null);
+            sched_policy.joinsTick(self.cancelled.load(.acquire) or self.detached.load(.acquire), self.finished, self.error_code != null);
     }
 
     /// Inference thread: signal normal completion. Safe to call multiple
@@ -949,7 +1079,48 @@ pub const Slot = struct {
     }
 
     fn cancelledResult(self: *Slot) NextResult {
-        return if (self.shutdown_cancelled.load(.acquire)) .{ .err = {} } else .{ .cancelled = {} };
+        return if (self.cancelReason() == .shutdown) .{ .err = {} } else .{ .cancelled = {} };
+    }
+
+    /// Records the slot's cancellation cause atomically. Preserves a specific cause
+    /// (such as `.stop_sequence` or `.shutdown`) against later generic `.client_cancel`
+    /// calls while allowing escalation to `.stop_sequence` (from `.client_cancel`) or `.shutdown`.
+    pub fn recordCancelReason(self: *Slot, reason: CancelReason) void {
+        if (reason == .none) return;
+        const target = @intFromEnum(reason);
+        while (true) {
+            const cur = self.cancel_reason.load(.acquire);
+            if (cur == target) return;
+            if (cur != @intFromEnum(CancelReason.none) and
+                reason != .shutdown and
+                !(cur == @intFromEnum(CancelReason.client_cancel) and reason == .stop_sequence))
+            {
+                return;
+            }
+            if (self.cancel_reason.cmpxchgWeak(cur, target, .acq_rel, .acquire) == null) return;
+        }
+    }
+
+    pub fn cancelReason(self: *const Slot) CancelReason {
+        if (self.shutdown_cancelled.load(.acquire)) return .shutdown;
+        const recorded: CancelReason = switch (self.cancel_reason.load(.acquire)) {
+            @intFromEnum(CancelReason.client_cancel) => .client_cancel,
+            @intFromEnum(CancelReason.stop_sequence) => .stop_sequence,
+            @intFromEnum(CancelReason.shutdown) => .shutdown,
+            else => .none,
+        };
+        if (recorded != .none) return recorded;
+        if (self.stop_hit.load(.acquire) and self.cancelled.load(.acquire)) return .stop_sequence;
+        if (self.cancelled.load(.acquire)) return .client_cancel;
+        return .none;
+    }
+
+    pub fn isCancelled(self: *const Slot) bool {
+        return self.cancelReason() != .none;
+    }
+
+    pub fn isDetached(self: *const Slot) bool {
+        return self.detached.load(.acquire);
     }
 
     /// Connection thread: signal cancellation. The inference thread will
@@ -957,15 +1128,18 @@ pub const Slot = struct {
     /// Connection thread: the request's own stop sequence completed; end generation as a normal stop.
     pub fn cancelOnStop(self: *Slot) void {
         self.stop_hit.store(true, .release);
+        self.recordCancelReason(.stop_sequence);
         self.cancel();
     }
 
     pub fn cancelForShutdown(self: *Slot) void {
         self.shutdown_cancelled.store(true, .release);
+        self.recordCancelReason(.shutdown);
         self.cancel();
     }
 
     pub fn cancel(self: *Slot) void {
+        self.recordCancelReason(.client_cancel);
         self.cancelled.store(true, .release);
         self.out_mu.lockUncancelable(self.io);
         defer self.out_mu.unlock(self.io);
@@ -1056,7 +1230,10 @@ pub const Slot = struct {
             .end_turn_at_cap_for_test = false,
             .cancelled = std.atomic.Value(bool).init(false),
             .shutdown_cancelled = std.atomic.Value(bool).init(false),
-            .committed_at_cull = false,
+            .cancel_reason = std.atomic.Value(u8).init(@intFromEnum(CancelReason.none)),
+            .detached = std.atomic.Value(bool).init(false),
+            .prefix_committed = false,
+            .state_released = false,
             .metrics_recorded = false,
             .live_published = 0,
             .may_continue = false,
@@ -1108,149 +1285,15 @@ const SlotTestCtx = struct {
 /// inference thread drains the queue between ticks. The conn thread parses
 /// `config.json` / tokenizer / chat_config on its own thread (CPU only,
 /// no mlx ops) and hands the pre-parsed CPU state to the inference thread,
-/// which does the mlx-allocating work (weights + Trunk + vision +
-/// drafter + JIT + warmup) and installs everything on `entry`.
-///
-/// Eviction: when set, `evict_entry` is unloaded on the inference thread
-/// BEFORE the new load starts. The conn thread has already marked the
-/// victim `.evicting` and waited for refcount == 0, so freeing GPU memory
-/// is safe.
-pub const LoadRequest = struct {
-    /// Target entry to populate. Already transitioned to `.loading` by
-    /// the conn thread before posting; the inference thread completes the
-    /// load and calls `registry.markReadyLocked(entry, bytes)` or
-    /// `markErrorLocked` on failure.
-    entry: *LoadedModel,
-    /// Pre-parsed CPU state. Ownership transfers to `entry` on success;
-    /// on failure the conn thread takes them back via the `done` cond-var
-    /// and frees them.
-    config: *ModelConfig,
-    tok: *Tokenizer,
-    chat_config: *ChatConfig,
-
-    /// Borrowed paths. Conn thread keeps the buffers alive until `done`.
-    model_dir: []const u8,
-    /// Optional single-pass catalog opened during the cold-load gate; borrowed until `done`.
-    catalog: ?*const CheckpointCatalog = null,
-    drafter_dir: []const u8 = "",
-    /// `--no-drafter`: never load a drafter, including one MERGED into the
-    /// checkpoint. `drafter_dir == ""` stopped meaning "off" the moment a
-    /// checkpoint could carry its own, so the opt-out needs its own bit.
-    no_drafter: bool = false,
-    /// Auto-load the Qwen native MTP sidecar when the model dir ships one.
-    mtp: ?bool = null,
-    mtp_head_kv_quant: bool = false,
-    /// Max MTP draft depth (CLI --mtp-max-depth; 0 = auto, resolved by
-    /// generate_mod.resolveMtpDepthCap at load/Generator init).
-    mtp_depth: u32 = 0,
-
-    load_vision: bool = false,
-    warmup_eager: bool = true,
-    kv_quant: ?trunk.KVQuantConfig = null,
-    prefix_cache_capacity: u32 = 1,
-    prefix_cache_ram_enabled: bool = true,
-    prefix_cache_mem_bytes: u64 = 0,
-    prefix_cache_mem_resolver: ?*const fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64 = null,
-    /// SSD tier byte budget (mirrors `LoadParams.prefix_cache_disk_bytes`).
-    prefix_cache_disk_bytes: u64 = 0,
-    prefix_cache_disk_resolver: ?model_load.DiskResolver = null,
-    memory_budget_tenths: u32 = 0,
-    ssd_budget_bytes: u64 = 0,
-    expert_cache_fit_resolver: ?model_load.FitResolver = null,
-    /// Phase 1 (perf-plan): SSM/conv state snapshot stride during prefill.
-    /// Zero disables (hybrid models bypass the hot prefix cache, as before).
-    /// Non-zero enables multi-turn warm reuse on hybrid SSM archs. Plumbed
-    /// to `HotPrefixCache.shouldUse(enable_ssm_checkpoints = stride > 0)`
-    /// and to every `Generator.initWithOptions` call so the prefill loop
-    /// captures snapshots.
-    ssm_checkpoint_stride: u32 = 0,
-    /// Phase 1: maximum checkpoints retained per request. Older ones are
-    /// dropped front-first when the buffer would grow past this. 0 = no cap
-    /// beyond the prefix-cache byte budget.
-    ssm_checkpoint_max: u32 = 16,
-    /// Iteration 2: tokenize cache LRU capacity. Mirrored on
-    /// `LoadParams.tokenize_cache_entries`; both paths feed
-    /// `doLoadOnInferenceThread`.
-    tokenize_cache_entries: u32 = 4,
-
-    /// Victims to evict before the load (LRU-selected by the planner). Each is
-    /// already marked `.evicting` with refcount == 0 by the conn thread under
-    /// registry.mutex. The inference thread calls `unloadResident()` on each to
-    /// free GPU memory, drops its resident-bytes accounting via
-    /// `registry.accountEvictedLocked`, then `registry.finalizeEvictionLocked`.
-    /// Borrows the conn thread's stack buffer; valid until `done`.
-    evict_entries: []*LoadedModel = &.{},
-
-    /// Output, read once `done`.
-    outcome: model_registry_mod.LoadAttempt.Outcome = .pending,
-    memory_context_refusal: ?model_registry_mod.MemoryContextRefusal = null,
-    /// Output: the refusal text a load's memory check wrote, which the client gets whole.
-    refusal_text: [load_refusal_cap]u8 = undefined,
-    refusal_text_len: usize = 0,
-
-    /// Conn-thread synchronization. Inference thread broadcasts when done.
-    done: bool = false,
-    done_mu: std.Io.Mutex = .init,
-    done_cond: std.Io.Condition = .init,
-
-    pub fn recordRefusalText(self: *LoadRequest, text: []const u8) void {
-        warnPastStore(text.len);
-        self.refusal_text_len = @min(text.len, self.refusal_text.len);
-        @memcpy(self.refusal_text[0..self.refusal_text_len], text[0..self.refusal_text_len]);
-    }
-};
-
-/// Model-unload work item. Posted by `unloadModel` after the conn thread
-/// marked the entry `.evicting` and drained its refcount. The inference thread
-/// frees the entry's resident mlx state (stream-bound) and finalizes the
-/// eviction accounting, then the entry returns to `.unloaded` (the stub stays
-/// in the registry so it can reload later).
-pub const UnloadRequest = struct {
-    entry: *model_registry_mod.LoadedModel,
-    shutdown: bool = false,
-    done: bool = false,
-    done_mu: std.Io.Mutex = .init,
-    done_cond: std.Io.Condition = .init,
-};
-
-const ColdLoadDisk = struct { bytes: u64, stride: u32 };
-
-/// The SSD ask and checkpoint stride a cold load starts with: the settings as they are now, since
-/// `POST /v1/settings` may have changed the ask since boot. `raw_stride` is the launch stride before the ask gates it.
-fn coldLoadDisk(raw_stride: u32, capacity: u32, ram_enabled: bool) ColdLoadDisk {
-    const ask = @import("server.zig").diskAsk();
-    return .{ .bytes = ask.bytes, .stride = @import("server.zig").effectiveSsmCheckpointStride(raw_stride, capacity, ram_enabled, ask.bytes) };
-}
-
-pub const load_refusal_cap = 2048;
-
-/// What the caller's own cold load reports beside its error, handed back to that caller as a value (`ensureLoaded`'s
-/// out-parameter), never left on the thread for a later reader.
-pub const LoadReport = struct {
-    /// The error the load, or its files read, ended with.
-    failed: ?anyerror = null,
-    /// The context a memory refusal names.
-    context: ?model_registry_mod.MemoryContextRefusal = null,
-    /// The stored failure the request was answered with fast, when it ran no load of its own.
-    stored: model_registry_mod.FailureName = .{},
-    text: [load_refusal_cap]u8 = undefined,
-    text_len: usize = 0,
-
-    /// The text a setting, launch-flag or memory check wrote, which the client gets whole.
-    pub fn record(self: *LoadReport, text: []const u8) void {
-        warnPastStore(text.len);
-        self.text_len = @min(text.len, self.text.len);
-        @memcpy(self.text[0..self.text_len], text[0..self.text_len]);
-    }
-
-    pub fn refusalText(self: *const LoadReport) ?[]const u8 {
-        return if (self.text_len == 0) null else self.text[0..self.text_len];
-    }
-};
-
-fn warnPastStore(len: usize) void {
-    if (len > load_refusal_cap) log.warn("[load] a refusal of {d} bytes is past its {d}-byte store: the client reads its start\n", .{ len, load_refusal_cap });
-}
+/// inference thread, which does the mlx-allocating work (weights + Trunk + vision +
+/// drafter). Re-exported from `control_plane`.
+pub const load_refusal_cap = control_plane.load_refusal_cap;
+pub const BudgetRevise = control_plane.BudgetRevise;
+pub const LoadRequest = control_plane.LoadRequestFor(model_load.FitResolver);
+pub const UnloadRequest = control_plane.UnloadRequest;
+pub const LoadReport = control_plane.LoadReport;
+pub const AdminCmd = control_plane.AdminCmdFor(LoadRequest, prefix_cache_admin.ClearRequest);
+const coldLoadDisk = control_plane.coldLoadDisk;
 
 /// Continuous-batching scheduler. One per server. Owns the inference
 /// thread, the queue of in-flight slots, AND (post-A1) the loaded model
@@ -1329,6 +1372,12 @@ pub const Scheduler = struct {
     req_seq: std.atomic.Value(u64) = .init(first_request_id),
     /// Requests that reached the queue (queue_mu): a test tells one still on its way there from one queued.
     submitted_for_test: u64 = 0,
+    /// Server-side service callbacks and flags injected at `init` (defaults to null no-ops in tests; isolated per-instance overrides allowed in tests).
+    services: Services = .{},
+    /// Test seam: one-shot end-of-turn override consumed under `queue_mu` in `submit`.
+    end_turn_for_test: ?EndTurnForTest = null,
+    /// Test seam: cancels a prefill after this many chunks, read under `queue_mu` in `prefillChunk`.
+    cancel_after_chunks_for_test: ?u32 = null,
     /// Every ready model's hot-cache entries for `/metrics.json`, under `digest_mu`.
     cached_sessions: [metrics_mod.MAX_SESSIONS]metrics_mod.Session = undefined,
     cached_session_count: usize = 0,
@@ -1362,19 +1411,9 @@ pub const Scheduler = struct {
     queue_cond: std.Io.Condition,
     pending: std.ArrayList(*Slot),
     decoding: std.ArrayList(*Slot),
-    /// Phase D: pending cold-load requests. Conn threads post here via
-    /// `scheduler.ensureLoaded`; the inference thread drains between ticks
-    /// (load runs after cleanup + vision/embed, before prefill). Multiple
-    /// concurrent requesters for the same id share one load via the
-    /// `.loading` state on the entry — `ensureLoaded` only posts when it
-    /// successfully flips the entry from `.unloaded` → `.loading`.
-    load_queue: std.ArrayList(*LoadRequest),
-    /// Pending model-unload jobs. Conn threads post here via `unloadModel`
-    /// after marking the entry `.evicting` + draining its refcount; the
-    /// inference thread frees the mlx state (stream-bound, like cleanup).
-    unload_queue: std.ArrayList(*UnloadRequest),
-    /// SSD prefix-tier clears (`POST /v1/prefix-cache/clear`): the tier is the inference thread's.
-    prefix_clear_queue: std.ArrayList(*prefix_cache_admin.ClearRequest),
+    /// Unified inference-thread admin command queue (`load_model`, `unload_model`, `prefix_admin`),
+    /// popped only once `cleanupSettledLocked()` holds (`docs/server-lifecycle.md#threads`).
+    admin_queue: std.ArrayList(AdminCmd),
     /// A saved SSD-cache setting asks the loop to try again, at once, the tiers the loads declined.
     rearm_forced: std.atomic.Value(bool),
     /// Ready models whose SSD tier the load declined while an SSD size is asked (`publishDiskStats`).
@@ -1514,9 +1553,7 @@ pub const Scheduler = struct {
             .queue_cond = .init,
             .pending = std.ArrayList(*Slot).empty,
             .decoding = std.ArrayList(*Slot).empty,
-            .load_queue = std.ArrayList(*LoadRequest).empty,
-            .unload_queue = std.ArrayList(*UnloadRequest).empty,
-            .prefix_clear_queue = std.ArrayList(*prefix_cache_admin.ClearRequest).empty,
+            .admin_queue = std.ArrayList(AdminCmd).empty,
             .rearm_forced = std.atomic.Value(bool).init(false),
             .tiers_declined = std.atomic.Value(u32).init(0),
             .rearm_sw = io_util.Stopwatch.init(io),
@@ -1545,6 +1582,9 @@ pub const Scheduler = struct {
             .load_error_name = null,
             .prechecked = false,
             .startup_pin = null,
+            .services = params.services,
+            .end_turn_for_test = null,
+            .cancel_after_chunks_for_test = null,
         };
 
         if (!params.no_initial_load and try params.registry.claimStartupLoad(
@@ -1626,9 +1666,7 @@ pub const Scheduler = struct {
         for (self.orphan_vision[0..self.orphan_vision_n]) |ve| vision_queue.freeVisionArray(ve);
         self.prefilling.deinit(self.allocator);
         self.failQueuedWaiters();
-        self.load_queue.deinit(self.allocator);
-        self.unload_queue.deinit(self.allocator);
-        self.prefix_clear_queue.deinit(self.allocator);
+        self.admin_queue.deinit(self.allocator);
 
         // Plan 05: mlx-allocating state lives on the `LoadedModel` owned by
         // the registry. We can't free the entries here (registry teardown
@@ -1651,7 +1689,7 @@ pub const Scheduler = struct {
             }
         }
         self.current_model = null;
-        if (hot_cache_budget_invalidate) |f| f();
+        self.services.storage.invalidateHotCacheBudget();
         if (self.load_error_name) |n| self.allocator.free(n);
 
         self.allocator.destroy(self);
@@ -1660,52 +1698,59 @@ pub const Scheduler = struct {
     /// Whether new work is refused: a shutdown was asked (queue_mu). The flag counts before `beginShutdown`, which
     /// runs when the accept loop next sees it, up to a second later: no waiting request is admitted in that gap.
     fn refusingLocked(self: *const Scheduler) bool {
-        return self.draining or self.shutdown.load(.acquire) or server_state.shutdown_requested.load(.acquire);
+        return self.draining or self.shutdown.load(.acquire) or self.services.shutdownRequested();
     }
 
-    /// Ends every queued cold load the inference thread has not taken with the shutdown error: their requesters roll
-    /// back their entry and free what they hold.
+    fn residencyTarget(self: *Scheduler) control_plane.ResidencyTarget {
+        return .{
+            .io = self.io,
+            .registry = self.registry,
+            .storage = self.services.storage,
+            .tiers_declined = &self.tiers_declined,
+            .metrics = self.metrics,
+            .digest_mu = &self.digest_mu,
+            .cached_sessions = &self.cached_sessions,
+            .cached_session_count = &self.cached_session_count,
+        };
+    }
+
+    fn budgetReviseTarget(self: *Scheduler) control_plane.BudgetReviseTarget {
+        return .{
+            .residency = self.residencyTarget(),
+            .current_model = self.current_model,
+            .prefix_cache_mem_bytes = self.prefix_cache_mem_bytes,
+            .prefix_cache_mem_resolver = self.prefix_cache_mem_resolver,
+            .budget_revise_gen = &self.budget_revise_gen,
+            .sync_parked = @import("static_bill.zig").syncParked,
+        };
+    }
+
+    /// Ends every queued admin waiter the inference thread has not taken with the shutdown error: their requesters
+    /// roll back their entry and free what they hold.
     fn failQueuedWaiters(self: *Scheduler) void {
-        for (self.load_queue.items) |req| finishShutdown(self, req);
-        self.load_queue.clearRetainingCapacity();
-        for (self.unload_queue.items) |req| {
-            req.done_mu.lockUncancelable(self.io);
-            req.shutdown = true;
-            req.done = true;
-            req.done_cond.broadcast(self.io);
-            req.done_mu.unlock(self.io);
-        }
-        self.unload_queue.clearRetainingCapacity();
-        for (self.prefix_clear_queue.items) |req| {
-            req.done_mu.lockUncancelable(self.io);
-            req.shutdown = true;
-            req.done = true;
-            req.done_cond.broadcast(self.io);
-            req.done_mu.unlock(self.io);
-        }
-        self.prefix_clear_queue.clearRetainingCapacity();
+        control_plane.failQueuedWaiters(self.io, &self.admin_queue);
     }
 
-    fn finishShutdown(self: *Scheduler, req: *LoadRequest) void {
-        req.done_mu.lockUncancelable(self.io);
-        req.outcome = .shutdown;
-        req.done = true;
-        req.done_cond.broadcast(self.io);
-        req.done_mu.unlock(self.io);
-    }
-
-    /// Hands `req` to the inference thread through `queue`, refused once a shutdown was asked.
-    fn post(self: *Scheduler, queue: anytype, req: anytype) (error{Shutdown} || std.mem.Allocator.Error)!void {
-        self.queue_mu.lockUncancelable(self.io);
-        defer self.queue_mu.unlock(self.io);
-        if (self.refusingLocked()) return error.Shutdown;
-        try queue.append(self.allocator, req);
-        self.queue_cond.broadcast(self.io);
+    /// Hands `cmd` to the inference thread through `admin_queue`, refused once a shutdown was asked.
+    fn postAdmin(self: *Scheduler, cmd: AdminCmd) (error{Shutdown} || std.mem.Allocator.Error)!void {
+        return control_plane.post(self.allocator, self.io, &self.queue_mu, &self.queue_cond, &self.admin_queue, cmd, self, refusingLocked);
     }
 
     /// Submit a new request. Builds a Slot, queues it, returns the handle.
     /// Blocks if the queue is full (i.e. `in_flight >= queue_cap`). When
     /// the scheduler is shutting down this returns `error.Shutdown`.
+    pub fn setEndTurnForTest(self: *Scheduler, v: ?EndTurnForTest) void {
+        self.queue_mu.lockUncancelable(self.io);
+        defer self.queue_mu.unlock(self.io);
+        self.end_turn_for_test = v;
+    }
+
+    pub fn setCancelAfterChunksForTest(self: *Scheduler, n: ?u32) void {
+        self.queue_mu.lockUncancelable(self.io);
+        defer self.queue_mu.unlock(self.io);
+        self.cancel_after_chunks_for_test = n;
+    }
+
     pub fn submit(self: *Scheduler, params: SubmitParams) !*Slot {
         // Construct the slot up front so we don't hold the queue mutex
         // through any allocation. Per-request `kv_quant_config` override (Wave
@@ -1720,11 +1765,6 @@ pub const Scheduler = struct {
             if (params.vision_embeddings) |ve| self.orphanVision(ve);
             if (params.deferred_media) |d| d.deinit();
             return err;
-        };
-        if (comptime @import("builtin").is_test) if (end_turn_for_test) |e| if (e.cache_key == params.cache_key) {
-            end_turn_for_test = null;
-            slot.max_tokens = @min(slot.max_tokens, e.after);
-            slot.end_turn_at_cap_for_test = true;
         };
         // The slot may own GPU arrays that only the inference thread frees.
         errdefer self.abandon(slot);
@@ -1744,6 +1784,11 @@ pub const Scheduler = struct {
         if (comptime @import("builtin").is_test) self.submitted_for_test += 1;
 
         try self.pending.append(self.allocator, slot);
+        if (comptime @import("builtin").is_test) if (self.end_turn_for_test) |e| if (e.cache_key == params.cache_key) {
+            self.end_turn_for_test = null;
+            slot.max_tokens = @min(slot.max_tokens, e.after);
+            slot.end_turn_at_cap_for_test = true;
+        };
         self.in_flight += 1;
         self.queue_cond.broadcast(self.io);
         return slot;
@@ -1794,9 +1839,18 @@ pub const Scheduler = struct {
     /// So we remove the slot from any active list (so the inference thread
     /// stops touching it) and queue it for cleanup on the inference thread.
     pub fn complete(self: *Scheduler, slot: *Slot) void {
-        // Mark cancelled so any in-flight tick filters this slot out of its
-        // active list before we remove it from `decoding`. Idempotent.
-        slot.cancelled.store(true, .release);
+        // Distinguish a normal or errored client detach from cancellation: finished or
+        // errored slots set `detached` without touching `cancelled` or `cancelReason()`,
+        // whereas unfinished detaches assign a cancel reason and mark `cancelled` so any
+        // in-flight prefill or decode pass aborts before `waitPassesOut`. Idempotent.
+        slot.out_mu.lockUncancelable(self.io);
+        const ended_cleanly = slot.finished or slot.error_code != null;
+        slot.out_mu.unlock(self.io);
+        slot.detached.store(true, .release);
+        if (!ended_cleanly) {
+            slot.recordCancelReason(if (slot.stop_hit.load(.acquire)) .stop_sequence else .client_cancel);
+            slot.cancelled.store(true, .release);
+        }
 
         self.queue_mu.lockUncancelable(self.io);
 
@@ -1811,9 +1865,9 @@ pub const Scheduler = struct {
                 break;
             }
         }
-        // No new pass can take it (cancelled); wait out the one that has it. It stays in `decoding`
-        // meanwhile, so exclusive admission sees it until it reaches the cleanup queue, unless a cull
-        // already dropped it, which commits first (`commitsAtCull`).
+        // No new pass can take it (cancelled, detached, finished, or errored); wait out
+        // the one that has it. It stays in `decoding` meanwhile, so exclusive admission sees
+        // it until it reaches the cleanup queue, unless a cull already dropped it (`commitsAtCull`).
         waitPassesOut(self, &slot.in_pass);
         i = 0;
         while (i < self.decoding.items.len) : (i += 1) {
@@ -1885,7 +1939,9 @@ pub const Scheduler = struct {
         self.leavePassBatch(&.{slot});
     }
 
-    fn leavePassBatch(self: *Scheduler, slots: []const *Slot) void {
+    /// Releases one pass reference on each slot in `slots` and wakes any waiter when an `in_pass` hits 0.
+    /// Caller must NOT hold `self.queue_mu`.
+    pub fn leavePassBatch(self: *Scheduler, slots: []const *Slot) void {
         var wake = false;
         for (slots) |s| {
             if (s.in_pass.fetchSub(1, .seq_cst) == 1 and self.pass_waiters.load(.seq_cst) > 0) {
@@ -2059,7 +2115,7 @@ pub const Scheduler = struct {
     /// Every route asked after a shutdown answers it, whatever the model's state: checked at the entry of every model
     /// call, and again on a model held or loaded as the shutdown came.
     fn shutdownAsked(self: *const Scheduler) bool {
-        return self.registry.shutting_down.load(.acquire) or server_state.shutdown_requested.load(.acquire);
+        return self.registry.shutting_down.load(.acquire) or self.services.shutdownRequested();
     }
 
     fn refuseAfterShutdown(self: *Scheduler, lm: *LoadedModel) error{Shutdown}!*LoadedModel {
@@ -2225,6 +2281,7 @@ pub const Scheduler = struct {
                 .mtp_on = model_load.mtpChoiceFor(self.mtp, owned.config).on,
                 .no_drafter = self.no_drafter,
                 .drafter_dir = model_load.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path),
+                .load_serving_bill = self.services.storage.load_serving_bill,
             })) |bill|
                 bill
             else if (model_mod.usesSushiQuantMemoryBill(owned.config))
@@ -2237,6 +2294,7 @@ pub const Scheduler = struct {
                     model_load.mtpChoiceFor(self.mtp, owned.config).on,
                     self.no_drafter,
                     model_load.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path),
+                    self.services.storage.load_serving_bill,
                 )
             else
                 null;
@@ -2320,7 +2378,7 @@ pub const Scheduler = struct {
         }
 
         // ── Stage 2: build + post LoadRequest, wait for completion.
-        const cold_disk = coldLoadDisk(self.ssm_checkpoint_stride, self.prefix_cache_capacity, self.prefix_cache_ram_enabled);
+        const cold_disk = coldLoadDisk(self.services.storage, self.ssm_checkpoint_stride, self.prefix_cache_capacity, self.prefix_cache_ram_enabled);
         if (comptime @import("builtin").is_test) owned.config.test_skip_warm = self.test_skip_warm;
         var req = LoadRequest{
             .entry = entry,
@@ -2361,7 +2419,7 @@ pub const Scheduler = struct {
             .evict_entries = victims_buf[0..n_victims],
         };
 
-        try self.post(&self.load_queue, &req);
+        try self.postAdmin(.{ .load_model = &req });
         attempt.posted();
 
         // Block until the inference thread signals done.
@@ -2482,7 +2540,7 @@ pub const Scheduler = struct {
         }
 
         var req = UnloadRequest{ .entry = entry };
-        self.post(&self.unload_queue, &req) catch |err| {
+        self.postAdmin(.{ .unload_model = &req }) catch |err| {
             // Refused at the queue: the model serves on, so a request waiting on it does not wait on a job that never runs.
             self.registry.mutex.lockUncancelable(self.io);
             defer self.registry.mutex.unlock(self.io);
@@ -2512,13 +2570,7 @@ pub const Scheduler = struct {
     /// Runs an SSD prefix-tier job (a clear, or a new byte ceiling) on the inference thread and waits for the answer.
     pub fn prefixAdmin(self: *Scheduler, req_in: prefix_cache_admin.ClearRequest) !prefix_cache_admin.ClearRequest {
         var req = req_in;
-        {
-            self.queue_mu.lockUncancelable(self.io);
-            defer self.queue_mu.unlock(self.io);
-            if (self.refusingLocked()) return error.Shutdown;
-            try self.prefix_clear_queue.append(self.allocator, &req);
-            self.queue_cond.broadcast(self.io);
-        }
+        try self.postAdmin(.{ .prefix_admin = &req });
         req.done_mu.lockUncancelable(self.io);
         while (!req.done) req.done_cond.waitUncancelable(self.io, &req.done_mu);
         const shut = req.shutdown;
@@ -2592,7 +2644,7 @@ pub const Scheduler = struct {
             .release_pending = slotReleasePending(slot),
             .grammar = slot.sampling.constraint != null,
             .forced_call_pending = if (slot.sampling.call_force) |cf| cf.pending() else false,
-            .penalty = sampler.penaltyActive(slot.sampling),
+            .penalty = sampler.penaltyActive(slot.sampling) or slot.top_logprobs != null,
             .model_batches = if (slot.model.handle) |h| sched.modelBatches(arch_handle.trunk(h)) else null,
         });
     }
@@ -2638,9 +2690,7 @@ pub const Scheduler = struct {
             .queue_cond = .init,
             .pending = .empty,
             .decoding = .empty,
-            .load_queue = .empty,
-            .unload_queue = .empty,
-            .prefix_clear_queue = .empty,
+            .admin_queue = .empty,
             .rearm_forced = std.atomic.Value(bool).init(false),
             .tiers_declined = std.atomic.Value(u32).init(0),
             .rearm_sw = io_util.Stopwatch.init(io),
@@ -2673,6 +2723,9 @@ pub const Scheduler = struct {
             .load_error_name = null,
             .prechecked = false,
             .startup_pin = null,
+            .services = .{},
+            .end_turn_for_test = null,
+            .cancel_after_chunks_for_test = null,
         };
     }
 };
@@ -2720,182 +2773,34 @@ pub fn skipMemPreflight() bool {
     return skip_mem_preflight.load(.acquire);
 }
 
-pub var load_serving_bill: ?*const fn (*const ModelConfig, u64) ?model_load.LoadServingBill = null;
-
-test "a cold load takes the SSD ask and the checkpoint stride the settings hold now, not the boot snapshot" {
-    const srv = @import("server.zig");
-    const saved = srv.diskAsk();
-    defer srv.setDiskAsk(saved.bytes, saved.source);
-
-    srv.setDiskAsk(0, .model_settings);
-    const off = coldLoadDisk(256, 32, false);
-    try std.testing.expectEqual(@as(u64, 0), off.bytes);
-    try std.testing.expectEqual(@as(u32, 0), off.stride);
-
-    srv.setDiskAsk(40 << 30, .model_settings);
-    const on = coldLoadDisk(256, 32, false);
-    try std.testing.expectEqual(@as(u64, 40 << 30), on.bytes);
-    try std.testing.expectEqual(@as(u32, 256), on.stride);
-}
-
-test "a loaded model's hot-cache budget is the resolver's clamp, never the raw launch flag" {
-    const Stub = struct {
-        fn clamp(_: *model_mod.ModelConfig, requested: u64, _: BudgetRevise, idle_out: *u64) u64 {
-            idle_out.* = 7;
-            return requested / 4;
-        }
-    };
-    var cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
-    const forty_gb: u64 = 40 << 30;
-    var idle: u64 = 0;
-    try testing.expectEqual(forty_gb / 4, hotCacheMemForLoad(true, Stub.clamp, &cfg, forty_gb, &idle));
-    try testing.expectEqual(@as(u64, 7), idle);
-    try testing.expectEqual(@as(u64, 0), hotCacheMemForLoad(false, Stub.clamp, &cfg, forty_gb, &idle));
-    try testing.expectEqual(forty_gb, hotCacheMemForLoad(true, null, &cfg, forty_gb, &idle));
-}
-
-test "a load bills weights, then the larger of the measured warmup and the context bill" {
-
-    try test_note.needArchs(&.{ "mimo2", "glm5" });
-    const gib: u64 = 1 << 30;
-    var f = try @import("bills_fixtures_test.zig").LoadBillFixtures.init();
-    defer f.deinit();
-    // Flash-Next's MTP head load peaks above its resident bytes, so only an MTP-on load pays for it.
-    try testing.expectEqual(44 * gib + gib / 8, model_load.loadRequirementBytes(&f.qwen, 44 * gib, false, 0));
-    try testing.expectEqual(44 * gib + gib * 5 / 4, model_load.loadRequirementBytes(&f.qwen, 44 * gib, true, 0));
-    try testing.expectEqual(90 * gib + gib / 4, model_load.loadRequirementBytes(&f.mimo, 90 * gib, true, 0));
-    const glm_state = f.glm.ssmCheckpointBytes() + f.glm.qsaRingBytes() + (f.glm.kvBytesPerToken() + f.glm.qsaHistoryBytesPerToken()) * 1024;
-    try testing.expect(glm_state > 0);
-    try testing.expectEqual(90 * gib + glm_state + gib * 3 / 8, model_load.loadRequirementBytes(&f.glm, 90 * gib, false, 0));
-    // A requested context's admission bill replaces the warmup once it is the larger: no request has allocated
-    // during the warmup, and request admission bills that context again.
-    try testing.expectEqual(44 * gib + 6 * gib, model_load.loadRequirementBytes(&f.qwen, 44 * gib, true, 6 * gib));
-    try testing.expectEqual(44 * gib + gib * 5 / 4, model_load.loadRequirementBytes(&f.qwen, 44 * gib, true, gib));
-    try testing.expectEqual(44 * gib + gib * 9 / 4, model_load.loadRequirementBytes(&f.qwen, 44 * gib, true, gib * 9 / 4));
-}
-
-test "a streamed Flash-Next load bills no expert fill peak; MiMo and GLM keep theirs" {
-
-    try test_note.needArchs(&.{"qwen4"});
-    const fill: u64 = 1_848_000_000;
-    const qwen = ModelConfig{ .model_type = "qwen4_exp", .expert_streaming = true };
-    const mimo = ModelConfig{ .model_type = "mimo_v2", .expert_streaming = true };
-    const glm = ModelConfig{ .model_type = "glm5_next", .expert_streaming = true };
-    try testing.expectEqual(@as(u64, 0), model_load.billedFillPeakBytes(&qwen, fill));
-    try testing.expectEqual(fill, model_load.billedFillPeakBytes(&mimo, fill));
-    try testing.expectEqual(fill, model_load.billedFillPeakBytes(&glm, fill));
-}
-
 /// Republish the hot cache's residency for the connection thread's admission guard.
 /// Called from the inference thread after a commit, eviction, invalidation or model switch.
-const BUDGET_REVISE_WINDOW_NS: u64 = 10 * std.time.ns_per_s;
-
-/// How a budget resolve differs from the load-time one: the cache's own resident bytes
-/// are excluded from the machine read, and the resolver keeps quiet (`setBudget` logs).
-pub const BudgetRevise = struct { exclude_bytes: u64 = 0, quiet: bool = false };
+const BUDGET_REVISE_WINDOW_NS: u64 = control_plane.budget_revise_window_ns;
 
 fn takeOwned(comptime T: type, held: *?T) ?T {
     defer held.* = null;
     return held.*;
 }
 
-pub fn hotCacheMemForLoad(
-    ram_prefix_cache: bool,
-    resolver: ?*const fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64,
-    config: *model_mod.ModelConfig,
-    requested: u64,
-    ssd_idle_out: *u64,
-) u64 {
-    if (!ram_prefix_cache) return 0;
-    const resolve = resolver orelse return requested;
-    return resolve(config, requested, .{}, ssd_idle_out);
-}
+pub const hotCacheMemForLoad = control_plane.hotCacheMemForLoad;
 
 /// Re-clamp every resident model's hot-cache budget after residency changed (#364): the
 /// load-time clamp read the machine with the other models on it and was never revisited, so
 /// a model loaded beside a large one kept a ~0 budget for life. Each cache's own resident
 /// entries are excluded from the read so a full cache cannot ratchet itself down.
 fn reviseHotCacheBudgets(sch: *Scheduler) void {
-    defer _ = sch.budget_revise_gen.fetchAdd(1, .release);
-    const resolve = sch.prefix_cache_mem_resolver orelse return;
-    sch.registry.mutex.lockUncancelable(sch.io);
-    // The resolver publishes the process-global budget the admission guard reads, so the
-    // current model goes last.
-    for ([_]bool{ false, true }) |current_pass| {
-        var it = sch.registry.entries.valueIterator();
-        while (it.next()) |entry_ptr| {
-            const entry = entry_ptr.*;
-            if ((entry == sch.current_model) != current_pass) continue;
-            if (entry.state != .ready) continue;
-            const hc = if (entry.prefix_cache) |*h| h else continue;
-            if (!hc.ram_enabled) continue;
-            const config = entry.config orelse continue;
-            var idle: u64 = 0;
-            hc.setBudget(resolve(config, sch.prefix_cache_mem_bytes, .{ .exclude_bytes = hc.residentBytes(), .quiet = true }, &idle));
-            hc.ssd_idle_mem = idle;
-            @import("static_bill.zig").syncParked(entry);
-        }
-    }
-    sch.registry.mutex.unlock(sch.io);
-    publishHotCacheResidency(sch);
+    control_plane.reviseHotCacheBudgets(sch.budgetReviseTarget());
 }
 
 pub fn publishHotCacheResidency(sch: *Scheduler) void {
-    cache_stats.process.setHotBytes(publishModelGauges(sch));
-    publishDiskStats(sch);
-    if (sch.metrics != null) publishCachedSessions(sch);
+    control_plane.publishHotCacheResidency(sch.residencyTarget());
 }
 
-/// Every model's `hot_gauge` from its own cache, none for a model that is not ready; returns what the ready models'
-/// caches hold together. Caller must not hold `registry.mutex`.
-fn publishModelGauges(sch: *Scheduler) u64 {
-    sch.registry.mutex.lockUncancelable(sch.io);
-    defer sch.registry.mutex.unlock(sch.io);
-    var sum: u64 = 0;
-    var it = sch.registry.entries.valueIterator();
-    while (it.next()) |entry_ptr| {
-        const entry = entry_ptr.*;
-        const hc: ?*prefix_cache_mod.HotPrefixCache = if (entry.state != .ready) null else if (entry.prefix_cache) |*h| h else null;
-        entry.hot_gauge.publish(entry.allocator, sch.io, hc);
-        if (hc) |h| sum += h.residentBytes();
-    }
-    return sum;
-}
-
-/// Caller must not hold `registry.mutex`.
-fn publishCachedSessions(sch: *Scheduler) void {
-    var rows: [metrics_mod.MAX_SESSIONS]metrics_mod.Session = undefined;
-    var n: usize = 0;
-    {
-        sch.registry.mutex.lockUncancelable(sch.io);
-        defer sch.registry.mutex.unlock(sch.io);
-        var it = sch.registry.entries.valueIterator();
-        outer: while (it.next()) |entry_ptr| {
-            const entry = entry_ptr.*;
-            if (entry.state != .ready) continue;
-            const hc = if (entry.prefix_cache) |*h| h else continue;
-            for (hc.entries.items) |*e| {
-                if (n == rows.len) break :outer;
-                const len: u32 = @intCast(@min(e.tokens.len, std.math.maxInt(u32)));
-                rows[n] = .init(entry.id, .cached, len, len, 0, e.kv_bytes);
-                rows[n].entry_id = e.id;
-                n += 1;
-            }
-        }
-    }
-    sch.digest_mu.lockUncancelable(sch.io);
-    defer sch.digest_mu.unlock(sch.io);
-    @memcpy(sch.cached_sessions[0..n], rows[0..n]);
-    sch.cached_session_count = n;
-}
-
-
-/// What one inference pass takes under `queue_mu` for teardown and model jobs.
+/// What one inference pass takes under `queue_mu` for teardown and admin commands.
 const TeardownTake = struct {
     cleanup_n: usize,
     abandoned: ?*Slot,
-    load: ?*LoadRequest,
-    unload: ?*UnloadRequest,
+    admin: ?AdminCmd,
 };
 
 /// Caller holds `queue_mu`.
@@ -2913,8 +2818,7 @@ pub fn takeTeardownLocked(sch: *Scheduler, batch: []*Slot) TeardownTake {
     return .{
         .cleanup_n = n,
         .abandoned = abandoned,
-        .load = if (settled and sch.load_queue.items.len > 0) sch.load_queue.orderedRemove(0) else null,
-        .unload = if (settled and sch.unload_queue.items.len > 0) sch.unload_queue.orderedRemove(0) else null,
+        .admin = control_plane.popSettledLocked(&sch.admin_queue, settled),
     };
 }
 
@@ -2947,93 +2851,54 @@ fn hasWorkPendingLocked(sch: *const Scheduler) bool {
         sch.cleanup_head != null or
         sch.abandoned != null or
         sch.orphan_vision_n > 0 or
-        sch.load_queue.items.len > 0 or
-        sch.unload_queue.items.len > 0 or
-        sch.prefix_clear_queue.items.len > 0 or
+        sch.admin_queue.items.len > 0 or
         sch.rearm_forced.load(.acquire);
 }
 
 fn rearmCheckDue(sch: *const Scheduler) bool {
-    const declined = sch.tiers_declined.load(.acquire);
-    return sched_policy.rearmDue(sch.rearm_forced.load(.acquire), declined, if (declined > 0) sch.rearm_sw.read() else 0, sch.rearm_wait_ns);
+    return control_plane.rearmCheckDue(&sch.rearm_forced, &sch.tiers_declined, &sch.rearm_sw, sch.rearm_wait_ns);
 }
 
 /// The settings a cold load runs on, for a tier the load declined to attach later.
 fn cacheAttach(sch: *const Scheduler) model_load.CacheAttach {
-    return .{
-        .capacity = sch.prefix_cache_capacity,
-        .ram_enabled = sch.prefix_cache_ram_enabled,
-        .mem_bytes = sch.prefix_cache_mem_bytes,
-        .mem_resolver = sch.prefix_cache_mem_resolver,
-        .disk_resolver = sch.prefix_cache_disk_resolver,
-        .ssm_checkpoint_stride = coldLoadDisk(sch.ssm_checkpoint_stride, sch.prefix_cache_capacity, sch.prefix_cache_ram_enabled).stride,
-        .ssm_checkpoint_max = sch.ssm_checkpoint_max,
-    };
+    return control_plane.cacheAttach(
+        model_load.CacheAttach,
+        sch.services.storage,
+        sch.prefix_cache_capacity,
+        sch.prefix_cache_ram_enabled,
+        sch.prefix_cache_mem_bytes,
+        sch.prefix_cache_mem_resolver,
+        sch.prefix_cache_disk_resolver,
+        sch.ssm_checkpoint_stride,
+        sch.ssm_checkpoint_max,
+    );
 }
 
 /// Between requests: re-arms the SSD tiers loads declined, once the volume has room again or an SSD-cache setting
 /// was saved. A model a request holds waits for the next look. The check never blocks a request: the loop is its
 /// only caller, and it runs when no tick is pending.
 fn rearmDeclinedTiers(sch: *Scheduler) void {
-    if (!rearmCheckDue(sch)) return;
-    const forced = sch.rearm_forced.swap(false, .acq_rel);
-    var found: [16]*LoadedModel = undefined;
-    var n: usize = 0;
-    {
-        sch.registry.mutex.lockUncancelable(sch.io);
-        defer sch.registry.mutex.unlock(sch.io);
-        var it = sch.registry.entries.valueIterator();
-        while (it.next()) |entry_ptr| {
-            const entry = entry_ptr.*;
-            const config = entry.config orelse continue;
-            if (entry.state != .ready or !config.prefix_cache_disk_declined or n == found.len) continue;
-            found[n] = entry;
-            n += 1;
-        }
-    }
-    var busy = false;
-    var armed = false;
-    for (found[0..n]) |entry| {
-        if (entry.refcount.load(.acquire) > 0) {
-            busy = true;
-            continue;
-        }
-        if (!model_load.rearmDiskTier(sch.allocator, sch.io, entry, cacheAttach(sch), if (forced) "SSD-cache setting changed" else "free space returned")) continue;
-        armed = true;
-    }
-    sch.rearm_wait_ns = sched_policy.rearmWaitNs(busy);
-    sch.rearm_sw.reset();
-    if (!armed) return;
-    reviseHotCacheBudgets(sch);
-    publishHotCacheResidency(sch);
+    control_plane.rearmDeclinedTiers(
+        model_load.CacheAttach,
+        sch.allocator,
+        &sch.rearm_forced,
+        &sch.tiers_declined,
+        &sch.rearm_sw,
+        &sch.rearm_wait_ns,
+        cacheAttach(sch),
+        sch.budgetReviseTarget(),
+        model_load.rearmDiskTier,
+    );
 }
 
-/// `--gpu-warm-secs` (0 = off): how long after its last prefill or decode the idle inference
-/// thread keeps the GPU awake. Left idle, the driver drops the resident set's state, and the next
-/// submission then waits before any work runs (docs/server-lifecycle.md#threads).
-pub var gpu_warm_secs: u32 = 60;
-pub var gpu_warm_tick_ns: u64 = sched_policy.GPU_WARM_TICK_NS;
-
-pub fn effectiveGpuWarmParkNs(idle_ns: ?u64, window_ns: u64) ?u64 {
-    const park = gpuWarmParkNs(idle_ns, window_ns) orelse return null;
-    return @min(park, gpu_warm_tick_ns);
-}
+pub const effectiveGpuWarmParkNs = control_plane.effectiveGpuWarmParkNs;
 const gpuWarmTickDue = sched_policy.gpuWarmTickDue;
-const gpuWarmParkNs = sched_policy.gpuWarmParkNs;
 const gpuWarmBeforePark = sched_policy.gpuWarmBeforePark;
 
 /// Inference thread only. Beside a load that holds the engine's scope, a model on MLX has its queue touched in a turn
 /// of MLX's; with none loaded MLX is asked nothing.
 fn gpuWarmTick(sch: *Scheduler) void {
-    var on_mlx = false;
-    if (mlx.engine.holding()) {
-        sch.registry.mutex.lockUncancelable(sch.io);
-        defer sch.registry.mutex.unlock(sch.io);
-        on_mlx = sch.registry.anyOnMlxLocked();
-    }
-    const turn = mlx.engine.turnTo(!on_mlx);
-    defer turn.end();
-    mlx.gpuTouch();
+    control_plane.gpuWarmTick(sch.io, sch.registry);
 }
 
 const TO_PREFILL_MAX = 16;
@@ -3156,6 +3021,19 @@ fn inferenceLoop(ctx: ThreadCtx) void {
         if (model_load.doLoadOnInferenceThread(sch, params)) |_| {
             log.info("Model ready (loaded on inference thread).\n", .{});
             model_load.signalStarted(sch);
+            const tp = @import("tp.zig");
+            if (tp.isFollower()) {
+                if (comptime @hasField(@import("arch/registry.zig").Arch, "dsv41")) {
+                    if (params.entry.handle) |h| switch (h) {
+                        .dsv41 => |xfm_ptr| @import("dsv41/dsv41_serving.zig").followLoop(xfm_ptr) catch |err| {
+                            log.err("[tp] follower loop exited with error: {s}\n", .{mlx.settledErrorName(err)});
+                        },
+                        else => {},
+                    };
+                }
+                @import("server_state.zig").wakeShutdown();
+                return;
+            }
         } else |err| {
             model_load.recordLoadError(sch, @errorName(err));
             sch.registry.mutex.lockUncancelable(sch.io);
@@ -3185,15 +3063,9 @@ fn inferenceLoop(ctx: ThreadCtx) void {
         var abandoned: ?*Slot = null;
         var orphan_vision: [vision_queue.orphan_vision_cap]mlx.mlx_array = undefined;
         var orphan_vision_n: usize = 0;
-        // Phase D: cold-load drain. Process ONE load per tick — loading a
-        // model is heavy (~seconds; weight read + JIT compile + warmup)
-        // and we want the rest of the inference loop to stay responsive.
-        // Other pending loads wait in queue and get picked up next tick.
-        var load_req: ?*LoadRequest = null;
-        // Unload work item (one per tick, like load — heavy, and we re-check
-        // the loop between them).
-        var unload_req: ?*UnloadRequest = null;
-        var clear_req: ?*prefix_cache_admin.ClearRequest = null;
+        // Phase D: admin drain. Process ONE control-plane command per tick — load/unload
+        // are heavy (~seconds) and re-check the loop between them.
+        var admin_cmd: ?AdminCmd = null;
         {
             sch.queue_mu.lockUncancelable(sch.io);
             defer sch.queue_mu.unlock(sch.io);
@@ -3201,10 +3073,7 @@ fn inferenceLoop(ctx: ThreadCtx) void {
             cleanup_n = teardown.cleanup_n;
             abandoned = teardown.abandoned;
             orphan_vision_n = takeOrphanedVisionLocked(sch, &orphan_vision);
-            load_req = teardown.load;
-            unload_req = teardown.unload;
-            // After the teardown settles, like a load: a finished slot's flush has run by then.
-            if (sch.cleanupSettledLocked() and sch.prefix_clear_queue.items.len > 0) clear_req = sch.prefix_clear_queue.orderedRemove(0);
+            admin_cmd = teardown.admin;
         }
         drainSlots(sch, cleanup_batch[0..cleanup_n]);
         destroyAbandoned(abandoned);
@@ -3215,30 +3084,31 @@ fn inferenceLoop(ctx: ThreadCtx) void {
             defer turn.end();
             for (orphan_vision[0..orphan_vision_n]) |ve| vision_queue.freeVisionArray(ve);
         }
-        if (load_req) |req| worked = model_load.runLoadRequest(sch, req) or worked;
-        if (unload_req) |req| model_load.runUnloadRequest(sch, req);
-        if (clear_req) |req| {
-            prefix_cache_admin.runClear(sch.io, req);
-            publishDiskStats(sch);
-        }
+        const admin_res: control_plane.CommandResult = if (admin_cmd) |cmd| control_plane.runCommand(cmd, sch, .{
+            .runLoad = model_load.runLoadRequest,
+            .runUnload = model_load.runUnloadRequest,
+            .runClear = runPrefixClear,
+        }) else .{};
+        worked = admin_res.worked or worked;
         rearmDeclinedTiers(sch);
-        if (load_req != null or unload_req != null) reviseHotCacheBudgets(sch);
-        if (cleanup_n > 0 or abandoned != null or orphan_vision_n > 0 or load_req != null or unload_req != null or clear_req != null) ranOther(sch);
-        switch (gpuWarmBeforePark(worked, unload_req != null)) {
+        if (admin_res.budget_changed) reviseHotCacheBudgets(sch);
+        if (cleanup_n > 0 or abandoned != null or orphan_vision_n > 0 or admin_cmd != null) ranOther(sch);
+        switch (gpuWarmBeforePark(worked, admin_res.unloaded)) {
             .keep => {},
             .restart => warm_since = io_util.Stopwatch.init(sch.io),
             .close => warm_since = null,
         }
-        if (worked or unload_req != null) warm_ticks = 0;
+        if (worked or admin_res.unloaded) warm_ticks = 0;
         worked = false;
-        if (unload_req != null) sch.budget_revise_sw = io_util.Stopwatch.init(sch.io);
+        if (admin_res.unloaded) sch.budget_revise_sw = io_util.Stopwatch.init(sch.io);
 
         // 1. Wait for work, then admit: the admitted slots join `prefilling`.
         var n_prefill: usize = 0;
         {
             sch.queue_mu.lockUncancelable(sch.io);
             defer sch.queue_mu.unlock(sch.io);
-            const warm_ns: u64 = @as(u64, gpu_warm_secs) * std.time.ns_per_s;
+            const warm_secs = control_plane.gpuWarmSecs();
+            const warm_ns: u64 = @as(u64, warm_secs) * std.time.ns_per_s;
             while (!hasWorkPendingLocked(sch) and !rearmCheckDue(sch) and !sch.shutdown.load(.acquire)) {
                 // No later tick runs while parked, so release here.
                 sleep_inhibit.setActive(false);
@@ -3250,7 +3120,7 @@ fn inferenceLoop(ctx: ThreadCtx) void {
                         .clock = .awake,
                     } })) |_| false else |err| err == error.Timeout;
                     if (timed_out and gpuWarmTickDue(hasWorkPendingLocked(sch), if (warm_since) |sw| sw.read() else null, warm_ns)) {
-                        if (warm_ticks == 0) log.debug("[gpu-warm] keeping the GPU awake for {d} s\n", .{gpu_warm_secs});
+                        if (warm_ticks == 0) log.debug("[gpu-warm] keeping the GPU awake for {d} s\n", .{warm_secs});
                         warm_ticks += 1;
                         sch.parked = false;
                         sch.queue_mu.unlock(sch.io);
@@ -3288,7 +3158,7 @@ fn inferenceLoop(ctx: ThreadCtx) void {
             sch.metrics = metrics_mod.adoptPublished(sch.metrics, metrics_mod.current());
             // Hold until the loop parks again.
             sleep_inhibit.setActive(true);
-            server_state.gauge_sampler.noteActivity();
+            sch.services.activity.noteActivity();
 
             // If only vision/embed/cleanup/load work is pending, loop back to drain it.
             if (sch.pending.items.len == 0 and sch.decoding.items.len == 0 and sch.prefilling.items.len == 0) continue;
@@ -3698,11 +3568,8 @@ fn prefillComputeNs(units_ns: u64, restore_ns: ?u64) u64 {
     return units_ns -| (restore_ns orelse 0);
 }
 
-/// A restore that landed `matched` tokens from `source`: on the slot at once, so a live row shows it through the
-/// prefill. `discardRestore` takes it back.
 fn noteRestore(slot: anytype, matched: u32, source: cache_stats.Source) void {
-    slot.cached_tokens = matched;
-    slot.restore_tier = source;
+    prefix_ops.noteRestore(slot, matched, source);
 }
 
 /// Records a prefix restore on `slot` and updates prefill progress before publishing so a live session row
@@ -3720,27 +3587,12 @@ fn publishRestoredPrefill(sch: *Scheduler, slot: *Slot, matched: u32, source: ca
     }
 }
 
-/// Counts the tier hit of the restore a request keeps, once its prefill completes: a restore a retry or an abort throws
-/// away is no hit, so hits never exceed the requests that logged `cached_tokens`.
 fn recordKeptRestore(slot: anytype) void {
-    const tier = slot.restore_tier orelse return;
-    slot.restore_tier = null;
-    cache_stats.process.recordHit(tier);
+    prefix_ops.recordKeptRestore(slot);
 }
 
-/// The cold re-prefill of a request whose restore failed its check: nothing it restored stays.
 fn discardRestore(slot: anytype) void {
-    slot.restore_tier = null;
-    slot.cached_tokens = 0;
-    if (@hasField(@TypeOf(slot.*), "restored_entry")) slot.restored_entry = 0;
-    if (@hasField(@TypeOf(slot.*), "restored_whole")) slot.restored_whole = false;
-    if (@hasField(@TypeOf(slot.*), "restored_disk")) slot.restored_disk = null;
-    if (@hasField(@TypeOf(slot.*), "cache")) slot.cache.ring_marks = &.{};
-    if (@hasField(@TypeOf(slot.*), "ring_cps")) slot.ring_cps.deinit();
-    if (@hasField(@TypeOf(slot.*), "prefill_progress")) {
-        slot.prefill_progress.processed.store(0, .monotonic);
-        slot.prefill_progress.cache.store(0, .monotonic);
-    }
+    prefix_ops.discardRestore(slot);
 }
 
 pub fn postPrefillTerminal(sch: *Scheduler, slot: *Slot) bool {
@@ -3750,16 +3602,7 @@ pub fn postPrefillTerminal(sch: *Scheduler, slot: *Slot) bool {
 /// A slot cancelled as its prefill ends joins neither `decoding` nor the cleanup queue until its connection completes
 /// it, so the next exclusive request may take the state first: it commits here, before the release, as a cull does.
 pub fn postPrefillTerminalWith(sch: *Scheduler, slot: *Slot, commit: *const fn (*Scheduler, *Slot) void) bool {
-    if (slot.state == .errored) return true;
-    if (!slot.cancelled.load(.acquire)) return false;
-    const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
-    defer turn.end();
-    if (commitsAtCull(slot)) {
-        commit(sch, slot);
-        slot.committed_at_cull = true;
-    }
-    releaseNativeState(slot);
-    return true;
+    return prefix_ops.postPrefillTerminalWith(sch, slot, PrefixOps, commit);
 }
 
 /// The slot still belongs to its connection thread until that thread calls `complete`; the
@@ -3769,69 +3612,11 @@ pub fn cullDecoding(sch: *Scheduler) void {
 }
 
 pub fn cullDecodingWith(sch: *Scheduler, commit: *const fn (*Scheduler, *Slot) void) void {
-    // One drop decision per slot, under the lock `complete()` removes under. A slot dropped here is
-    // out of `decoding`, and its memory lives until this thread's cleanup drain.
-    var dropped: std.ArrayList(*Slot) = .empty;
-    defer dropped.deinit(sch.allocator);
-    sch.queue_mu.lockUncancelable(sch.io);
-    var i: usize = 0;
-    while (i < sch.decoding.items.len) {
-        const s = sch.decoding.items[i];
-        const drop = !s.joinsTick();
-        // An allocation failure keeps the slot for the next tick; every pass skips it meanwhile.
-        if (drop and if (dropped.append(sch.allocator, s)) true else |_| false) {
-            _ = sch.decoding.orderedRemove(i);
-        } else i += 1;
-    }
-    if (sch.decoding.items.len == 0) sch.resetJoinedGauge();
-    publishLiveKvResidency(sch);
-    sch.queue_mu.unlock(sch.io);
-    // A GLM decode-phase cancel commits before its native state is released; the cleanup drain's
-    // commit would read a reset request and add nothing.
-    for (dropped.items) |s| {
-        const turn = arch_handle.turnFor(s.model.handle, s.model.config);
-        defer turn.end();
-        if (s.deferred_finish_reason) |reason| {
-            s.deferred_finish_reason = null;
-            const deferred_err = s.deferred_finish_error;
-            s.deferred_finish_error = null;
-            if (deferred_err) |name| {
-                s.markError(name);
-                releaseNativeState(s);
-            } else if (s.error_code != null) {
-                releaseNativeState(s);
-            } else if (s.cancelled.load(.acquire)) {
-                if (commitsAtCull(s)) {
-                    commit(sch, s);
-                    s.committed_at_cull = true;
-                }
-                releaseNativeState(s);
-            } else {
-                slot_outcome.finishSlot(sch, s, reason);
-            }
-            continue;
-        }
-        if (commitsAtCull(s)) {
-            commit(sch, s);
-            s.committed_at_cull = true;
-        }
-        releaseNativeState(s);
-    }
-    if (dropped.items.len > 0) {
-        sch.queue_mu.lockUncancelable(sch.io);
-        publishLiveKvResidency(sch);
-        sch.queue_mu.unlock(sch.io);
-        ranOther(sch);
-    }
+    prefix_ops.cullDecodingWith(sch, PrefixOps, commit);
 }
 
-/// A cancelled decode-phase slot commits at the cull when its state is not the slot's own, or is reset right after
-/// (`sched.commitsAtCull`), or its model runs on the static ledger (so `static_bill.requestEnded` observes the
-/// committed prefix-cache entry before releasing the slot's reservation).
 fn commitsAtCull(s: *const Slot) bool {
-    if (!sched_policy.cancelOpen(s.cancelled.load(.acquire), s.finished, s.error_code != null)) return false;
-    if (s.model.config) |c| if (c.static_ledger != null) return true;
-    return sched.commitsAtCull(s);
+    return prefix_ops.commitsAtCull(s, PrefixOps);
 }
 
 /// The cleanup drain's step for one slot the connection thread completed, before its deinit (inference thread).
@@ -3875,80 +3660,15 @@ pub fn drainSlots(sch: *Scheduler, slots: []const *Slot) void {
 }
 
 pub fn cleanupSlot(sch: *Scheduler, s: *Slot) void {
-    const turn = arch_handle.turnFor(s.model.handle, s.model.config);
-    defer turn.end();
-    // If a hosted tick deferred this slot's finish with a latched error and the connection cancelled before
-    // `cullDecodingWith` ran, preserve and apply the error BEFORE checking `s.error_code == null` so corrupted
-    // KV is never committed by `commitCancelledAtCleanup`.
-    const deferred_err = s.deferred_finish_error;
-    s.deferred_finish_reason = null;
-    s.deferred_finish_error = null;
-    if (deferred_err) |name| s.markError(name);
-    // Decode-phase cancel: `complete()` pulled this slot straight
-    // into the cleanup queue, so it never went through finishSlot
-    // and its committed KV (prompt + every emitted token) would die
-    // right here with the slot. Commit it first — the same guards
-    // as a normal finish apply inside (pad-only / error / vision /
-    // empty all decline) — then flush what was committed to the
-    // SSD tier, since no finishSlot will. Normally-finished slots
-    // arrive here with `finished` already set (finishSlot committed
-    // them) and skip; errored slots decline via the error guard.
-    // Runs on the inference thread — the sole mlx caller — which is
-    // what makes the refcount-sharing snapshot legal here.
-    if (s.cancelled.load(.acquire) and !s.finished and s.error_code == null) {
-        // Streams end this way on a stop sequence or a client that leaves: finishSlot's line is theirs too.
-        if (s.legacy_gen) |*g| {
-            slot_outcome.finishSpec(s, g);
-            g.logArchMeters();
-        }
-        commitCancelledAtCleanup(sch, s, commitSlotIfApplicable);
-        if (s.model.prefix_cache) |*hc| {
-            if (s.model.handle) |h| {
-                const flushed = hc.disk_dirty;
-                hc.flushPendingDisk(arch_handle.stream(h));
-                if (flushed) @import("static_bill.zig").syncParked(s.model);
-            }
-        }
-        mlx.settleHandled("[disk-cache] a cancelled request's flush");
-    }
-    slot_outcome.finishSpecAtCleanup(s);
-    if (s.model.handle) |h| arch_state.resetTables(arch_handle.trunk(h));
-    // Second slot-end path: a client that left mid-decode never reaches the inference thread's release, so its
-    // checkout, its state and its reservation end here, before `closeRequest` closes the engine pass and `s.deinit()`
-    // frees or parks what they stand for.
-    releaseRequestState(s, "slot cleanup");
-    if (s.model.config) |c| sched.closeRequest(c);
-    slot_admission.publishModelReserved(sch, s.model);
+    prefix_ops.cleanupSlot(sch, s, PrefixOps);
 }
 
 pub fn commitCancelledAtCleanup(sch: *Scheduler, s: *Slot, commit: *const fn (*Scheduler, *Slot) void) void {
-    if (!s.committed_at_cull) commit(sch, s);
+    prefix_ops.commitCancelledAtCleanup(sch, s, PrefixOps, commit);
 }
 
-/// The end of a request's native state, the one sequence of every path that ends one: its prefix-cache checkout is
-/// released (so an entry it held counts as parked and evictable), its state is freed or parked on the model, and its
-/// reservation gives way to what the model now parks (`requestEnded`, or `syncParked` if a checkout/state moved without
-/// a live ledger reservation). The bill reads the parked bytes after the state moved, never before. A no-op second call
-/// on an already-ended slot changes no ledger line.
 pub fn releaseRequestState(slot: *Slot, why: []const u8) void {
-    const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
-    defer turn.end();
-    const static_bill = @import("static_bill.zig");
-    // Drop any pending decode lookahead logits/token views immediately so an ended slot awaiting
-    // `complete()` never pins a logits ring buffer (or MLX/Cooler array) past `releaseState`.
-    if (slot.legacy_gen) |*g| g.dropPending();
-    // Drop any un-written restored shared views immediately so an ended prefiller awaiting `complete()`
-    // never holds refcount +1 on a hot-cache snapshot after leaving `prefilling`.
-    slot.cache.releaseSharedViews();
-    const released_checkout = if (slot.model.prefix_cache) |*hc| hc.releaseCheckoutMoved(@intFromPtr(slot), why) else false;
-    slot.restored_entry = 0;
-    slot.restored_whole = false;
-    const state_before = if (slot.request) |*r| r.residentBytes() else 0;
-    sched.releaseState(slot);
-    const state_after = if (slot.request) |*r| r.residentBytes() else 0;
-    const had_ledger = slot.ledger != null;
-    static_bill.requestEnded(slot);
-    if (!had_ledger and (released_checkout or state_before != state_after)) static_bill.syncParked(slot.model);
+    prefix_ops.releaseRequestState(slot, why, PrefixOps);
 }
 
 /// Native GLM has no reusable prefix snapshot: a slot the inference thread stops touching
@@ -3956,7 +3676,7 @@ pub fn releaseRequestState(slot: *Slot, why: []const u8) void {
 /// admission read, not when its connection thread completes it. A request on a load's ledger parks what its state
 /// holds here too: its connection thread completes it after the next request may run.
 pub fn releaseNativeStateWith(slot: *Slot, reason: []const u8) void {
-    releaseRequestState(slot, reason);
+    prefix_ops.releaseStateOnce(slot, reason, PrefixOps);
 }
 
 pub fn releaseNativeState(slot: *Slot) void {
@@ -4043,319 +3763,36 @@ const live_flush_idle_secs: u64 = 300;
 
 /// Writes the live restore points of one resident model that keeps any (DeepSeek). Inference thread.
 pub fn flushLiveState(entry: *model_registry_mod.LoadedModel, why: []const u8) void {
-    const turn = arch_handle.turnFor(entry.handle, entry.config);
-    defer turn.end();
-    sched.flushResident(entry, why);
-    @import("static_bill.zig").syncParked(entry);
+    control_plane.flushLiveState(entry, why, sched.flushResident, @import("static_bill.zig").syncParked);
 }
 
 /// `flushLiveState` for every resident model, the registry lock held only to list them.
 fn flushLiveStates(sch: *Scheduler, why: []const u8) void {
-    sch.live_unflushed.store(false, .release);
-    var picked: [16]*model_registry_mod.LoadedModel = undefined;
-    var n: usize = 0;
-    {
-        sch.registry.mutex.lockUncancelable(sch.io);
-        defer sch.registry.mutex.unlock(sch.io);
-        var it = sch.registry.entries.valueIterator();
-        while (it.next()) |entry_ptr| {
-            if (n < picked.len and entry_ptr.*.state == .ready) {
-                picked[n] = entry_ptr.*;
-                n += 1;
-            }
-        }
-    }
-    for (picked[0..n]) |entry| flushLiveState(entry, why);
+    control_plane.flushLiveStates(sch.io, sch.registry, &sch.live_unflushed, why, sched.flushResident, @import("static_bill.zig").syncParked);
 }
 
 /// Shutdown exit: an armed activation capture is written HERE, the last point
 /// this thread is alive. `Scheduler.deinit` unloads on the caller's thread,
 /// where the capture's mlx stream does not exist.
 fn flushImatrixCaptures(sch: *Scheduler) void {
-    sch.registry.mutex.lockUncancelable(sch.io);
-    defer sch.registry.mutex.unlock(sch.io);
-    var it = sch.registry.entries.valueIterator();
-    while (it.next()) |entry_ptr| {
-        if (entry_ptr.*.handle) |h| arch_handle.flushImatrix(h);
-    }
+    control_plane.flushImatrixCaptures(sch.io, sch.registry);
 }
 
-fn dflashContextCoversPrefix(context_len: usize, prefix_len: usize) bool {
-    return context_len == prefix_len;
+fn runPrefixClear(sch: *Scheduler, req: *prefix_cache_admin.ClearRequest) void {
+    prefix_cache_admin.runClear(sch.io, req);
+    publishDiskStats(sch);
 }
 
-/// Only an all-pad generation poisons the prefix; a zero-token one still holds a real prefill.
-fn commitDeclinesPadOnly(n_gen: usize, all_pad: bool) bool {
-    return n_gen > 0 and all_pad;
-}
-
-/// Whether the slot's model runs on Sushi Cooler, where a request reserved its last row.
-fn coolerSlot(slot: *const Slot) bool {
-    const config = slot.model.config orelse return false;
-    return @import("cooler_side.zig").onEngine(config);
-}
-
-/// A Sushi Cooler request reserved its last row, and a hot-cache entry bills the capacity of its buffers: the cache is cut
-/// to the rows it holds before it is committed (`KVCache.shrinkToRows`, priced by `bills.commitTrimBytes`).
-/// Skipped when RAM prefix caching is off (`!hc.ram_enabled`), since SSD-only commits slice `0..step` rows directly and
-/// `slot.cache` is released when the slot drains.
-fn shrinkForCommit(slot: *Slot, hc: *const prefix_cache_mod.HotPrefixCache) !void {
-    if (!hc.ram_enabled or !coolerSlot(slot)) return;
-    try slot.cache.shrinkToRows(arch_handle.trunk(slot.model.handle.?).s);
-}
-
-/// Phase A6: commit a successfully completed slot's KV cache to the hot
-/// prefix cache. Called from the inference thread BEFORE `markFinished`
-/// broadcasts, so the slot is still alive (the conn thread is blocked in
-/// `waitNext`). Skipped for pad-only generations, vision-bearing slots
-/// (stale embeddings would be reused), and slots with no generated tokens.
+/// Phase A6: commit a slot's KV cache to the hot prefix cache.
+/// Delegated to `prefix_ops.commitSlotIfApplicable`.
 pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
-    // Phase D: per-model prefix cache — read off the slot's LoadedModel.
-    const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return;
-    if (slot.error_code != null) return;
-    // `finishSlot` can be reached on an EOS the failing forward itself produced, before the
-    // tick wrapper reads the latch: an unread latch means the KV under this commit may be garbage.
-    if (mlx.errorPending()) return;
-    defer mlx.settleHandled("[hot-cache] the commit");
-    // Transient commit metadata (`commit_end_note`, `commit_restored`, `commit_media_chain`, `commit_slot`) must never
-    // leak to the next request even when `sched.commitOwn` skips early or an error returns before `commitImpl`.
-    defer _ = hc.takeCommitMeta();
-    const gen_ptr = if (slot.legacy_gen) |*g| g else {
-        // A Generator-less slot whose cache is non-empty is a prefill the
-        // client disconnected from mid-chunk-loop: initWithOptions threw
-        // error.Cancelled before `slot.legacy_gen = gen` ever ran, but every
-        // chunk that DID forward still lives in slot.cache. Commit that
-        // forwarded prefix instead of dropping it. This arm sits ABOVE the
-        // pad-only guard: `was_pad_only` starts true and only flips on the
-        // first pushed token, so a slot that never pushed one is not
-        // pad-POISONED, it is merely empty.
-        commitCancelledPrefillSlot(slot, hc);
-        publishHotCacheResidency(sch);
-        return;
-    };
-    const n_gen = gen_ptr.generated_ids.items.len;
-    if (commitDeclinesPadOnly(n_gen, slot.was_pad_only)) return;
-
-    // Construct the full token sequence: the original prompt + everything
-    // generated this turn. The cache reflects exactly this state — Generator
-    // forwarded each emitted token into slot.cache as it was sampled.
-    const total_len = slot.full_prompt.len + gen_ptr.generated_ids.items.len;
-    sched.prepareCommit(slot) catch |err| {
-        log.warn("[hot-cache] {s} failed: {s} — not committed\n", .{ sched.prepareCommitLabel(slot), mlx.settledErrorName(err) });
-        return;
-    };
-    shrinkForCommit(slot, hc) catch |err| {
-        log.warn("[hot-cache] cutting the cache to its rows failed: {s} — not committed\n", .{mlx.settledErrorName(err)});
-        return;
-    };
-    const total_tokens = sch.allocator.alloc(u32, total_len) catch return;
-    defer sch.allocator.free(total_tokens);
-    @memcpy(total_tokens[0..slot.full_prompt.len], slot.full_prompt);
-    @memcpy(total_tokens[slot.full_prompt.len..], gen_ptr.generated_ids.items);
-    sched.publishLive(sch, slot, hc, total_tokens);
-
-    // Phase 1: drain any SSM checkpoints captured by the Generator's prefill
-    // loop and hand them to the cache alongside the KV snapshot. For plain-
-    // attn models this returns an empty slice (no allocator hit). Ownership
-    // transfers to the cache via `commitWithSsm`; freeing happens on
-    // eviction.
-    if (takeDecodeEndPoint(slot, gen_ptr)) |end| {
-        hc.commit_end_note = end.label();
-        if (end == .taken) {
-            log.info("[prefix] decode-end restore point at {d}\n", .{total_len});
-        } else {
-            log.info("[prefix] no decode-end restore point: {s}\n", .{end.label()});
-        }
-    }
-    settleThoughtPoint(slot, gen_ptr);
-    const ssm_cps_slice = gen_ptr.takeSsmCheckpoints();
-    const ssm_cps_opt: ?[]trunk.SSMCheckpoint = if (ssm_cps_slice.len > 0) ssm_cps_slice else null;
-    if (ssm_cps_slice.len == 0 and gen_ptr.ssm_checkpoint_alloc != null) {
-        // Empty list — free the (zero-length) slice we got back so the
-        // allocator's bookkeeping stays clean.
-        gen_ptr.ssm_checkpoint_alloc.?.free(ssm_cps_slice);
-    }
-    if (sched.commitOwn(hc, slot, gen_ptr, total_tokens, ssm_cps_opt, slot.full_prompt.len)) {
-        publishHotCacheResidency(sch);
-        return;
-    }
-    // MTP committed history: unlike dflash there is no exact-coverage
-    // requirement — the restore clamps to the matched length and declines a
-    // history that ends short, so a partial history (the deferred-stash lag,
-    // a runtime disable) is still worth committing. What MUST hold is that
-    // only COMMITTED entries are snapshotted: truncate off the speculative
-    // draft tail first (offset-only, cheap). Cut and settle the head's KV and
-    // QSA bank BEFORE `handoffHistory` copies the trunk's pooled QSA banks so
-    // the two never coexist in the pool (`bills.commitTrimBytes`).
-    const mtp_commit: ?prefix_cache_mod.DflashCommit = blk: {
-        const mc = if (gen_ptr.mtp_cache) |*m| m else break :blk null;
-        // A released module head is another slot's to read now; the history stopped
-        // growing at the switch anyway.
-        if (gen_ptr.mtpModuleHeadReleased()) break :blk null;
-        const committed = gen_ptr.mtpCommittedHistoryLen();
-        if (committed == 0) break :blk null;
-        mc.truncate(committed, arch_handle.trunk(slot.model.handle.?).s) catch |err| {
-            log.warn("[hot-cache] mtp history trim failed: {s} — not committed\n", .{mlx.settledErrorName(err)});
-            break :blk null;
-        };
-        const own_rows = hc.ram_enabled and coolerSlot(slot);
-        if (own_rows) if (mc.kv()) |head_kv| head_kv.shrinkToRows(arch_handle.trunk(slot.model.handle.?).s) catch |err| {
-            log.warn("[hot-cache] cutting the mtp history to its rows failed: {s} — not committed\n", .{mlx.settledErrorName(err)});
-            break :blk null;
-        };
-        // An in-checkpoint head commits its own half beside the KV.
-        mc.activate();
-        const head = mc.head();
-        const parts = if (head) |t| sched.mtpHeadCommit(slot, t, own_rows) orelse break :blk null else sched.HeadParts{};
-        break :blk .{
-            .cache = mc.kv() orelse break :blk null,
-            .base_pos = gen_ptr.mtp_position_base,
-            .head = parts.entry,
-            .head_pos_base = parts.pos_base,
-            .head_marks = parts.marks,
-        };
-    };
-    if (ssm_cps_opt) |cps| sched.handoffHistory(slot, cps);
-    // A runtime fallback leaves the dormant assistant context at its last
-    // speculative boundary while serial decode continues growing the trunk.
-    // Only pair the assistant payload with this prefix when both end at the
-    // exact same absolute position; otherwise the next turn must rebuild it.
-    const dflash_commit: ?prefix_cache_mod.DflashCommit = if (gen_ptr.dflash_ctx) |*dc|
-        if (dflashContextCoversPrefix(dc.absLen(), total_len))
-            .{ .cache = &dc.cache, .base_pos = dc.base_pos }
-        else
-            null
-    else
-        null;
-    // Ownership transfers to the cache on every outcome, like the checkpoints.
-    const ring_cps = slot.ring_cps;
-    slot.ring_cps = .{};
-    hc.commit_restored = slot.restored_disk;
-    hc.commit_media_chain = slot.media_chain;
-    hc.commit_slot = @intFromPtr(slot);
-    const finish_st = hc.commitWithRing(&slot.cache, total_tokens, slot.has_tools, slot.vision_key, slot.cache_key, slot.media_start, ssm_cps_opt, dflash_commit, mtp_commit, slot.full_prompt.len, ring_cps) catch |err| {
-        // Ownership of the checkpoints transferred to the cache regardless of
-        // the outcome — its error paths free them (#330 adjacent: freeing
-        // here too was a double free, with a different allocator).
-        log.warn("[hot-cache] commit failed: {s}\n", .{mlx.settledErrorName(err)});
-        return;
-    };
-    publishHotCacheResidency(sch);
-    // The decline paths already log their reason inside the cache; a silent
-    // `_ =` here is fine — this caller has no commit-shaped log to lie about.
-    _ = finish_st;
-}
-
-/// Logical committed length for a cancelled-prefill commit: the tokens
-/// actually forwarded into the KV when the chunk loop aborted, clamped to
-/// the prompt and gated on the floor below which an entry is LRU pollution
-/// rather than saved work. Pure so the policy is unit-testable without a slot.
-fn cancelledPrefillCommitLen(step: usize, prompt_len: usize) ?usize {
-    const len = @min(step, prompt_len);
-    if (len < prefix_cache_mod.MIN_CANCELLED_COMMIT_TOKENS) return null;
-    return len;
-}
-
-/// Commit the forwarded prefix of a prefill the client disconnected from
-/// (error.Cancelled out of `Generator.initWithOptions`; `legacy_gen` was
-/// never assigned). The partial KV in `slot.cache` is valid — every chunk
-/// that ran was a real forward — so the next request sharing this prefix
-/// skips exactly those chunks. The entry key is the forwarded prefix ONLY:
-/// `full_prompt` beyond `cache.step` was never forwarded and must not ride
-/// the key (a key longer than its KV is the alignment-error class).
-///
-/// Hybrids commit iff checkpoints were salvaged (`slot.cancelled_prefill`):
-/// `initWithOptions` hands its captured stride checkpoints to the slot on
-/// the abort, and they restore exactly like a normal finish's. KV-only
-/// hybrid entries still restore as a cold miss ("hybrid miss") while
-/// occupying an LRU slot, so a salvage-less hybrid prefill is declined —
-/// the cancel landed before the first stride boundary. decode-phase cancels
-/// keep their checkpoints in the live Generator and commit through the
-/// normal arm above.
-fn commitCancelledPrefillSlot(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache) void {
-    const salvage = &slot.cancelled_prefill;
-    // Hybrid restore requires SSM checkpoints; a checkpoint-less hybrid
-    // entry restores as a cold miss ("hybrid miss") while occupying an LRU
-    // slot. Non-hybrids commit KV-only.
-    if (slot.ssm_entries != null and salvage.checkpoints.len == 0) {
-        log.debug("[hot-cache] cancelled prefill carried no stride checkpoints — a hybrid entry would restore as a miss; not committed\n", .{});
-        return;
-    }
-    if (sched.cancelledNeedsCheckpoints(slot) and salvage.checkpoints.len == 0) {
-        log.debug("[hot-cache] cancelled prefill carried no checkpoints — {s} would restore as a miss; not committed\n", .{sched.cancelledEntryLabel(slot)});
-        return;
-    }
-    // The sink's `forwarded` is the authoritative length — `cache.step`
-    // only advances when Generator init completes, so it reads 0 on every
-    // aborted prefill.
-    const len = cancelledPrefillCommitLen(salvage.forwarded, slot.full_prompt.len) orelse {
-        log.debug("[hot-cache] cancelled prefill forwarded < {d} tokens — below the commit floor; not committed\n", .{prefix_cache_mod.MIN_CANCELLED_COMMIT_TOKENS});
-        return;
-    };
-    const cps: ?[]trunk.SSMCheckpoint = if (salvage.checkpoints.len > 0) salvage.checkpoints else null;
-    sched.prepareCommit(slot) catch return;
-    shrinkForCommit(slot, hc) catch |err| {
-        log.warn("[hot-cache] cutting the cache to its rows failed: {s} — not committed\n", .{mlx.settledErrorName(err)});
-        return;
-    };
-    // Pass the media boundary RAW: when the cancelled prefill forwarded less
-    // than the media position, the cache re-keys the pure-text entry to the
-    // null vision key (a kept pixel key with no boundary is the
-    // conservative-rejection poison shape; live 2026-09-07).
-    // A cancelled prefill stopped mid-prompt, so the entry claims only the media blocks it
-    // forwarded (`truncatedMediaKey`), not the whole request's chain.
-    const media = prefix_cache_mod.truncatedMediaKey(slot.media_chain, slot.vision_key, slot.media_start, len);
-    const media_start: ?usize = if (media.start) |v| @as(usize, v) else null;
-    // Ownership of the checkpoints transfers to the cache unconditionally —
-    // its error paths free them (#330 adjacent) — so detach from the slot
-    // BEFORE the call or Slot.deinit frees them a second time.
-    slot.cancelled_prefill = .{};
-    defer _ = hc.takeCommitMeta();
-    if (sched.commitOwn(hc, slot, null, slot.full_prompt[0..len], cps, len)) return;
-    hc.commit_restored = slot.restored_disk;
-    hc.commit_media_chain = slot.media_chain;
-    hc.commit_slot = @intFromPtr(slot);
-    const st = hc.commitWithMediaState(&slot.cache, slot.full_prompt[0..len], slot.has_tools, media.key, slot.cache_key, media_start, cps, null, null, len) catch |err| {
-        log.warn("[hot-cache] cancelled-prefill commit failed: {s}\n", .{mlx.settledErrorName(err)});
-        return;
-    };
-    // Truthful outcome only: a budget decline must never print as a commit
-    // (live 2026-09-07: "skipped oversized" + "committed N/M" were the SAME
-    // event and the cache looked healthy while a 122k session re-prefilled
-    // ~95k tokens per retry).
-    switch (st) {
-        .ok => |n| log.info("[hot-cache] committed {d}/{d} prompt tokens from a cancelled prefill\n", .{ n, slot.full_prompt.len }),
-        .disk_only => |n| log.info("[disk-cache] captured {d}/{d} prompt tokens from a cancelled prefill\n", .{ n, slot.full_prompt.len }),
-        .kept_resident => |n| log.info("[hot-cache] kept resident {d}-token entry; oversized candidate declined\n", .{n}),
-        .declined => {},
-    }
+    prefix_ops.commitSlotIfApplicable(sch, slot, PrefixOps);
 }
 
 /// Publish every resident model's SSD tier (budget, bytes in use, entries, bytes written) onto its own `LoadedModel`.
 /// Inference thread.
 pub fn publishDiskStats(sch: *Scheduler) void {
-    sch.registry.mutex.lockUncancelable(sch.io);
-    defer sch.registry.mutex.unlock(sch.io);
-    const asked = @import("server.zig").diskAsk().bytes > 0;
-    var declined: u32 = 0;
-    defer sch.tiers_declined.store(declined, .release);
-    var it = sch.registry.entries.valueIterator();
-    while (it.next()) |entry_ptr| {
-        const entry = entry_ptr.*;
-        // A loading model's snapshot is its load's (the namespace its tier attached), and an evicting one keeps its
-        // last: it owns that namespace until it is unloaded, so a namespace clear meets its 409.
-        if (entry.state == .loading or entry.state == .evicting) continue;
-        var snap: model_registry_mod.DiskStats.Snapshot = .{};
-        if (entry.state == .ready) {
-            if (asked) if (entry.config) |c| {
-                if (c.prefix_cache_disk_declined) declined += 1;
-            };
-            if (entry.prefix_cache) |*hc| if (hc.disk) |*d| {
-                snap = .{ .budget = d.max_bytes, .used = d.diskBytes(), .entries = d.entryCount(), .written = d.stats.snapshot().totalWritten(), .namespace = disk_placement.namespaceOfRoot(d.root, d.private_root) };
-            };
-        }
-        entry.disk_stats.publish(snap);
-    }
+    control_plane.publishDiskStats(sch.io, sch.registry, sch.services.storage, &sch.tiers_declined);
 }
 
 /// Free finished slots on the inference thread. The request-end clear ran before this, so a
@@ -4378,13 +3815,25 @@ fn deinitSlotsReturningPool(slots: []const *Slot) void {
 
 /// Kill switch for prefill-side interleaving (SUSHI_PREFILL_INTERLEAVE=0: a prefill that started runs to its end
 /// before another, at its own width, and the streams tick once after each). Default ON.
-var prefill_interleave_cached: ?bool = null;
+var prefill_interleave_cached: std.atomic.Value(u8) = .init(0);
+
 pub fn prefillInterleaveEnabled() bool {
-    if (prefill_interleave_cached) |v| return v;
+    const cached = prefill_interleave_cached.load(.acquire);
+    if (cached != 0) return cached == 2;
     const raw = std.c.getenv("SUSHI_PREFILL_INTERLEAVE");
     const on = raw == null or !std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "0");
-    prefill_interleave_cached = on;
+    prefill_interleave_cached.store(if (on) 2 else 1, .release);
     return on;
+}
+
+fn swapPrefillInterleaveForTest(next: ?bool) ?bool {
+    const encoded: u8 = if (next) |on| (if (on) 2 else 1) else 0;
+    const prev = prefill_interleave_cached.swap(encoded, .acq_rel);
+    return switch (prev) {
+        0 => null,
+        1 => false,
+        else => true,
+    };
 }
 
 pub var prefill_decode_share: f32 = 0.25;
@@ -4393,73 +3842,15 @@ pub fn prefillDecodeShare() f32 {
     return if (prefillInterleaveEnabled()) prefill_decode_share else 0;
 }
 
-/// SSD-first write-through: persist each completed prefill chunk as the prefill produces it,
-/// so a cancelled or killed prefill leaves a restorable prefix, to its last point on the tier's grid.
-/// Armed only with a live background writer, so the inference thread never pays the file write.
-/// `prompt_end`: this call's position is the prompt's end, where a point off the grid may be the request's tip.
 fn prefillWriteThroughCb(opaque_ctx: *anyopaque, abs_kv_pos: usize, cps: []trunk.SSMCheckpoint, prompt_end: bool) void {
-    const wc: *WriteThroughCtx = @ptrCast(@alignCast(opaque_ctx));
-    const slot = wc.slot;
-    const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return;
-    if (!hc.ssd_first) return;
-    const d = if (hc.disk) |*dd| dd else return;
-    if (d.writer == null) return;
-    if (abs_kv_pos == 0 or abs_kv_pos > slot.full_prompt.len) return;
-    const s = if (slot.model.handle) |h| arch_handle.stream(h) else return;
-    wc.chunks += 1;
-    // A chunk record covers a prefix, so it may claim only the media blocks inside it.
-    const media = prefix_cache_mod.truncatedMediaKey(slot.media_chain, slot.vision_key, slot.media_start, abs_kv_pos);
-    if (sched.writeThrough(hc, slot, &wc.entry_id, slot.full_prompt[0..abs_kv_pos], media, cps, prompt_end, s)) return;
-    hc.commit_media_chain = slot.media_chain;
-    // RAM-backed mode banks one chunk as crash salvage. SSD-only mode must keep pace with
-    // prefill or the first completed turn can leave most of its prefix unavailable after restart.
-    hc.writeThroughHybrid(
-        slot.cache.entries,
-        slot.cache.config,
-        slot.full_prompt[0..abs_kv_pos],
-        slot.has_tools,
-        media,
-        slot.restored_disk,
-        cps,
-        slot.ssm_entries orelse &.{},
-        if (hc.ram_enabled) WRITE_THROUGH_FLUSH_BOUND_BYTES else std.math.maxInt(u64),
-        s,
-    );
+    prefix_ops.prefillWriteThroughCb(Slot, PrefixOps, opaque_ctx, abs_kv_pos, cps, prompt_end);
 }
 
-/// The write-through hook's per-call flush bound: one byte, so the chunk loop stops after the first chunk it writes.
-pub const WRITE_THROUGH_FLUSH_BOUND_BYTES: u64 = 1;
+pub const WRITE_THROUGH_FLUSH_BOUND_BYTES: u64 = prefix_ops.WRITE_THROUGH_FLUSH_BOUND_BYTES;
+const WriteThroughCtx = prefix_ops.WriteThroughCtx(Slot);
 
-const WriteThroughCtx = struct {
-    slot: *Slot,
-    chunks: u32 = 0,
-    /// The SSD entry this prefill is writing, for an arch whose entry grows across chunks.
-    entry_id: ?u64 = null,
-};
-
-/// The write-through only pays when this turn's prefill produces at least one whole disk
-/// chunk: below that it persisted a warm turn's whole restored prefix inside TTFT
-/// (+183/+369/+737 ms at 16k/32k/64k) for a prefix the end-of-request commit persists anyway.
-fn writeThroughSpanReached(new_span: usize, chunk_tokens: u32) bool {
-    return new_span >= chunk_tokens;
-}
-
-var write_through_span_declined_logged = std.atomic.Value(bool).init(false);
-/// The one gate for the write-through: SSD-first + a live writer + a disk tier + a new span
-/// worth at least one chunk.
 fn writeThroughArmed(slot: *Slot, new_span: usize) bool {
-    const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return false;
-    if (!hc.ssd_first) return false;
-    const d = if (hc.disk) |*dd| dd else return false;
-    if (d.writer == null) return false;
-    if (slot.facts.always_write_through) return true;
-    if (!writeThroughSpanReached(new_span, d.chunk_tokens)) {
-        if (!write_through_span_declined_logged.swap(true, .monotonic)) {
-            log.info("  [disk-cache] prefill write-through declined: {d} new tokens is under one chunk ({d}) — the end-of-request commit persists this turn\n", .{ new_span, d.chunk_tokens });
-        }
-        return false;
-    }
-    return true;
+    return prefix_ops.writeThroughArmed(slot, new_span);
 }
 
 /// The checkpoints a request may list when no write-through frees them as they land: with an SSD tier
@@ -4506,7 +3897,7 @@ fn chunkWidthStagedBytes(wc: *ChunkWidthCtx) u64 {
 fn chunkWidenConfirmCb(opaque_ctx: *anyopaque, pos: usize, want: u32) bool {
     const wc: *ChunkWidthCtx = @ptrCast(@alignCast(opaque_ctx));
     const cfg = wc.cfg orelse return false;
-    const ok = prefill_chunk_widen_ok orelse return false;
+    const ok = wc.sch.services.admission.widen_ok orelse return false;
     return ok(cfg, wc.kv_bits, pos, want, wc.loop_end, wc.room, chunkWidthStagedBytes(wc));
 }
 
@@ -4519,7 +3910,7 @@ fn chunkWidthCb(
 ) u32 {
     const wc: *ChunkWidthCtx = @ptrCast(@alignCast(opaque_ctx));
     const cfg = wc.cfg orelse return cur;
-    const pick = prefill_chunk_adapt orelse return cur;
+    const pick = wc.sch.services.admission.adapt orelse return cur;
     wc.loop_end = st.loop_end;
     wc.room = st.room;
     const next = pick(cfg, wc.kv_bits, pos, cur, cap, st, chunkWidthStagedBytes(wc));
@@ -4574,15 +3965,11 @@ fn endPrefillPass(sch: *Scheduler, slot: *Slot) void {
 
 /// t1 is on the host once an MTP prefill ends; the first round would only stream it after its
 /// verify. An EOS t1 stays with the round, which ends the answer the usual way.
-fn handoverToken(mtp: bool, completion_tokens: u32, done: bool, t1: u32, eos: []const u32) ?u32 {
-    if (!mtp or completion_tokens != 0 or done or generate_mod.isEosId(t1, eos)) return null;
-    return t1;
-}
+const handoverToken = token_sink.handoverToken;
 
 fn publishHandoverToken(slot: *Slot, gen: *const Generator) void {
-    const t1 = handoverToken(gen.mtp != null, gen.completion_tokens, gen.done, gen.next_token_id, slot.eos_token_ids) orelse return;
-    slot.pushToken(t1);
-    slot.handover_token = t1;
+    var target = slot.sinkTarget();
+    token_sink.publishHandover(&target, gen);
 }
 
 /// The SSM checkpoint stride a request's prefill walks at: the load's, where its hot cache attached, else none (a
@@ -4700,7 +4087,7 @@ pub const SlotPrefill = struct {
     }
 
     fn pricing(sp: *SlotPrefill) ?Generator.WidthPricing {
-        return if (prefill_chunk_adapt != null) .{ .ctx = &sp.width, .call = chunkWidthCb, .confirm = chunkWidenConfirmCb } else null;
+        return if (sp.sch.services.admission.adapt != null) .{ .ctx = &sp.width, .call = chunkWidthCb, .confirm = chunkWidenConfirmCb } else null;
     }
 };
 
@@ -5363,7 +4750,7 @@ fn prefillPlan(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !void {
     var admitted_prefill_chunk: u32 = 0;
     var evicted_live_bytes: u64 = 0;
     // `publishHotCacheResidency` is not gated.
-    if (slot_admission.admissionPassArmed(slot.model.config)) if (prefill_admission_fits) |fits_fn| {
+    if (slot_admission.admissionPassArmed(slot.model.config)) if (sch.services.admission.fits) |fits_fn| {
         if (slot.model.config) |cfg| {
             // Bills the request's own kv-quant scheme and vision chunking, not the process defaults.
             const Probe = struct {
@@ -5428,7 +4815,7 @@ fn prefillPlan(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !void {
             };
             if (!fits) {
                 // The width admission was billed at, read before anything is evicted.
-                if (prefill_request_chunk) |pick_pre| {
+                if (sch.services.admission.request_chunk) |pick_pre| {
                     admitted_prefill_chunk = pick_pre(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.unchunked, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp);
                 }
                 // Per-model, off the slot: `sch.hotPrefixCache()` is whichever model loaded last's.
@@ -5470,7 +4857,7 @@ fn prefillPlan(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !void {
                 }
                 if (!report.admitted and kept == null) {
                     log.warn("[scheduler] prefill refused: {d} tokens do not fit after evicting every hot-cache entry but the one it restores from\n", .{slot.full_prompt.len});
-                    if (prefill_admission_refused_log) |report_fn| {
+                    if (sch.services.admission.refused_log) |report_fn| {
                         slot.memory_context_refusal = report_fn(cfg, slot.model, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.unchunked, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp, probe.checkpoints);
                     }
                     // Not `error.OutOfMemory` (the MLX latch's name, a 503): this is a request the
@@ -5485,7 +4872,7 @@ fn prefillPlan(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !void {
     // back to the load-time pin without the hook or the arch opt-in.
     const req_prefill_chunk: u32 = if (slot.model.config) |cfg| blk: {
         const pin = cfg.pinned_prefill_chunk;
-        const pick = prefill_request_chunk orelse break :blk pin;
+        const pick = sch.services.admission.request_chunk orelse break :blk pin;
         const reasked = pick(
             cfg,
             slot.full_prompt.len,
@@ -5612,13 +4999,11 @@ fn prefillPlan(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !void {
                 null,
             .width_priced = pricing != null,
             // The pricing above is process-wide, so it is not the arch gate.
-            .adaptive_chunk_width = slot_admission.adaptiveChunkWidthFor(sp.width.cfg),
+            .adaptive_chunk_width = slot_admission.adaptiveChunkWidthFor(sch.services.admission, sp.width.cfg),
+            .top_logprobs = slot.top_logprobs,
         },
     );
 }
-
-/// Test builds: the slot being prefilled is cancelled once this many of its chunks have run, so the cancel lands between two chunks.
-pub var cancel_after_chunks_for_test: ?u32 = null;
 
 /// The width a chunk beside a decoding request is capped at: the one the load fixed (0 = the chunk keeps its own).
 fn interleaveCap(sch: *Scheduler, slot: *const Slot) usize {
@@ -5642,14 +5027,14 @@ fn prefillChunk(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !PrefillStep {
     const ran_chunk = job.pos > pos_before;
     if (stepped == .more or sched_policy.yieldBeforePrefillFinish(prefillInterleaveEnabled(), ran_chunk, hasActiveDecoders(sch))) {
         sp.chunks_seen += 1;
-        if (comptime @import("builtin").is_test) if (cancel_after_chunks_for_test) |n| {
-            if (sp.chunks_seen == n) slot.cancelled.store(true, .release);
-        };
         // Refresh the snapshot at the chunk boundary: the prefill row's token
         // counts, its growing KV and every decode row's age move between chunks,
         // and inside a long prefill this is the only point that republishes them.
         sch.queue_mu.lockUncancelable(sch.io);
         defer sch.queue_mu.unlock(sch.io);
+        if (comptime @import("builtin").is_test) if (sch.cancel_after_chunks_for_test) |n| {
+            if (sp.chunks_seen == n) slot.cancelled.store(true, .release);
+        };
         publishLiveKvResidency(sch);
         return .more;
     }
@@ -5934,189 +5319,54 @@ fn runSideTick(sch: *Scheduler, all: []*Slot, own: bool) anyerror!void {
 }
 
 
-/// The decode time charged to the slot between two of its publishes (`decode_ns` moves when a tick it sat in ends),
-/// for the planner's stats line: what the loop ran between its ticks (a prefill chunk, a restore) is not in it, and no
-/// clock is reset by hand. It prices nothing: the planner reads a round's own measured cost.
-fn plannerOutputClock(slot: *Slot, gen: *Generator) void {
-    const gap_ns = slot.decode_ns -| slot.mtp_publish_decode_ns;
-    slot.mtp_publish_decode_ns = slot.decode_ns;
-    if (!Planner.enabled() or !gen.mtp_planner_owned) return;
-    gen.mtp_planner_max_gap_ms = @max(gen.mtp_planner_max_gap_ms, @as(f32, @floatFromInt(gap_ns)) / std.time.ns_per_ms);
+pub fn finishWithDecision(sch: *Scheduler, slot: *Slot, d: token_sink.FinishDecision) void {
+    if (d.details) |details| slot.finish_details = details;
+    if (d.trim_start) |trim| slot.loop_trim_start = trim;
+    if (d.stop_path.len > 0) slot.stop_path = d.stop_path;
+    slot_outcome.finishSlot(sch, slot, d.reason);
+}
+
+pub fn applyEmitOutcome(sch: *Scheduler, slot: *Slot, outcome: token_sink.EmitOutcome) bool {
+    switch (outcome) {
+        .continue_gen => return false,
+        .finish => |d| {
+            finishWithDecision(sch, slot, d);
+            return true;
+        },
+    }
 }
 
 pub fn publishSpeculativeBlock(sch: *Scheduler, slot: *Slot, gen: *Generator, tokens: []const u32) void {
-    if (publishBlockTokens(slot, gen, tokens)) |reason| slot_outcome.finishSlot(sch, slot, reason);
+    var target = slot.sinkTarget();
+    _ = applyEmitOutcome(sch, slot, token_sink.emitBlock(&target, gen, tokens));
 }
 
-/// Publishes `tokens` one by one; the result is the reason the block ended the slot, null when it did not.
-fn publishBlockTokens(slot: *Slot, gen: *Generator, tokens: []const u32) ?[]const u8 {
-    // Ahead of the block: a reader handed any of its tokens already sees where the payload starts.
-    if (gen.takeConstraintSpan()) |span| slot.publishConstraintSpan(span.token_index, span.byte_offset);
-    if (gen.mtp != null and tokens.len > 0) {
-        plannerOutputClock(slot, gen);
-    }
-    // The Generator has already committed the whole block internally. Publish
-    // it incrementally so streaming, cancellation, EOS and usage all observe
-    // the same per-token boundary. The generator-side cap guarantees max_tokens
-    // cannot land before the returned block ends.
-    for (tokens, 0..) |t, i| {
-        if (slot.cancelled.load(.acquire)) {
-            if (gen.mtp != null) log.debug("[mtp-publish] cancelled after round: discarded={d}\n", .{tokens.len - i});
-            return null;
-        }
-        if (gen.rowStop(t)) {
-            slot.stop_path = "spec";
-            return "stop";
-        }
-        slot.pushToken(t);
-        slot.incCompletionTokens();
-        if (t != 0) slot.was_pad_only = false;
-        if (slot.completion_tokens >= slot.max_tokens) return "length";
-    }
-    std.debug.assert(slot.completion_tokens == gen.completion_tokens);
-    return null;
+pub fn publishSpeculativeResult(sch: *Scheduler, slot: *Slot, gen: *Generator, result: ?Generator.DrafterStepResult) void {
+    var target = slot.sinkTarget();
+    _ = applyEmitOutcome(sch, slot, token_sink.emitSpeculativeResult(&target, gen, result));
 }
+
+pub fn checkDispatchStop(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
+    var target = slot.sinkTarget();
+    return applyEmitOutcome(sch, slot, try token_sink.checkDispatchStop(&target, gen));
+}
+
+pub const LoopAction = token_sink.LoopAction;
+pub const loopRecoveryAction = token_sink.loopRecoveryAction;
 
 /// Every single-slot decode tick funnels through here, so a decode-time MLX failure is
 /// attributed to the slot whose forward raised it instead of the next request's prefill.
-/// The repetition-loop guard every decode tick runs first. True = the slot was finished here.
+/// The repetition-loop and thinking-budget guard every decode tick runs first. True = the slot is finished or spent.
 pub fn loopGuardTick(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
-    if (!sch.in_hosted_tick) slot.hosted_needs_toplevel = false;
-    // Stop a runaway repetition loop before generating more. Some models
-    // collapse after a large/confusing tool result into spamming
-    // one short cycle — e.g. the thinking opener — forever;
-    // with no repeat penalty by default and a generous max_tokens, nothing else
-    // halts it until the cap. Checked here, before this tick's step, so it
-    // covers the regular, PLD, and drafter paths uniformly.
-    const loop_guard_start = gen.loopGuardStart();
-    if (slot_outcome.loopStopDecisionTracked(&gen.loop_guard, gen.generated_ids.items, loop_guard_start)) |relative_stop| {
-        if (gen.hasPrePayloadConstraint()) {
-            switch (try gen.forceConstraintTransition(slot.allocator)) {
-                .committed => |boundary| {
-                    slot.pushToken(boundary);
-                    slot.incCompletionTokens();
-                    std.debug.assert(slot.completion_tokens == gen.completion_tokens);
-                    if (boundary != 0) slot.was_pad_only = false;
-                    log.warn("[grammar] reasoning boundary forced after repetition loop at {d} generated tokens req={d}\n", .{ gen.generated_ids.items.len - 1, slot.request_id });
-                    return true;
-                },
-                .activated => return true,
-                // The completion cap won the race with recovery: fall through
-                // to the ordinary loop-stop cut.
-                .refused => {},
-            }
-        }
-        if (try closeThoughtOnLoop(sch, slot, gen)) return true;
-        var stop = relative_stop;
-        stop.trim_start += loop_guard_start;
-        // Never cut silently: the 2026-07-14 php.html post-mortem took log
-        // archaeology because this guard left no trace of having fired. The
-        // tier and the trim point are logged too — five cuts in a row is a
-        // different diagnosis from one, and the trim is what breaks the chain.
-        log.warn("[loop-stop] degenerate tail loop cut after {d} generated tokens (finish_reason={s} details={s} tier={s} trim_start={d}) req={d}\n", .{
-            gen.generated_ids.items.len, stop.finish_reason, stop.finish_details,
-            @tagName(stop.tier),         stop.trim_start,
-            slot.request_id,
-        });
-        slot.finish_details = stop.finish_details;
-        if (slot_outcome.loopTrimEnabled()) slot.loop_trim_start = stop.trim_start;
-        slot_outcome.finishSlot(sch, slot, stop.finish_reason);
-        return true;
-    }
-    return thinkBoundTick(sch, slot, gen);
-}
-
-pub const LoopAction = enum { cut, close_thought };
-
-/// A loop convicted INSIDE an open think block is recoverable once per request: the
-/// bound's early-stop line and closer are committed and the model answers. Anything else
-/// (answer-side loop, a second loop, no room before `max_tokens`) keeps the ordinary cut.
-pub fn loopRecoveryAction(tb: *mtp_plan.ThinkBound, ids: []const u32, completion_tokens: u32, max_tokens: u32, recovered: bool) LoopAction {
-    tb.observe(ids);
-    if (recovered or tb.fired or !tb.in_think) return .cut;
-    if (!generate_mod.forcedBoundaryCanContinue(completion_tokens, max_tokens, tb.forced.len + 1)) return .cut;
-    return .close_thought;
-}
-
-/// The thought a loop was convicted in is closed instead of the turn ending. The closing line
-/// is built here, not at request start: a request carrying a `think_bound` is refused DFlash2.
-/// True = the slot's tick is spent.
-fn closeThoughtOnLoop(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
-    var lazy: ?mtp_plan.ThinkBound = null;
-    defer if (lazy) |b| slot.allocator.free(b.forced);
-    const tb: *mtp_plan.ThinkBound = gen.sampling.think_bound orelse blk: {
-        const tok = slot.model.tokenizer orelse return false;
-        lazy = @import("server.zig").loopCloseBound(slot.allocator, slot.model, tok, slot.full_prompt, slot.enable_thinking) orelse return false;
-        break :blk &lazy.?;
-    };
-    if (loopRecoveryAction(tb, gen.generated_ids.items, gen.completion_tokens, gen.max_tokens, gen.think_closed_by_loop) == .cut) return false;
-    if (sch.in_hosted_tick) {
-        // Defer forced-token thought close to the next top-level tick so `commitForcedTokens` never runs a
-        // multi-token `beginWide()` forward while another execution is suspended.
-        slot.hosted_needs_toplevel = true;
-        return true;
-    }
-    log.warn("[loop-recover] repetition loop inside the thought at {d} generated tokens; closing it req={d}\n", .{ gen.generated_ids.items.len, slot.request_id });
-    tb.fired = true;
-    gen.think_closed_by_loop = true;
-    _ = try commitThoughtClose(sch, slot, gen, tb.forced);
-    return true;
-}
-
-/// A thinking budget at its limit: commit the early-stop line and the closer
-/// through the model this tick; an MTP or drafter-round slot goes back to speculating, any other spec mode
-/// decodes the answer regular (`spec_disable_reason = .think_bound`). True = the slot's tick is spent.
-fn thinkBoundTick(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
-    const tb = gen.sampling.think_bound orelse return false;
-    tb.observe(gen.generated_ids.items);
-    if (!tb.due()) return false;
-    if (sch.in_hosted_tick) {
-        slot.hosted_needs_toplevel = true;
-        return true;
-    }
-    tb.fired = true;
-    if (!generate_mod.forcedBoundaryCanContinue(gen.completion_tokens, gen.max_tokens, tb.forced.len + 1)) {
-        log.warn("[think-bound] budget {d} reached with no room to close the thought (max_tokens {d}) req={d}\n", .{ tb.budget, gen.max_tokens, slot.request_id });
-        return false;
-    }
-    if (!try commitThoughtClose(sch, slot, gen, tb.forced)) {
-        log.info("[think-bound] reasoning budget {d} reached at {d} generated tokens; thought closed req={d}\n", .{ tb.budget, gen.generated_ids.items.len, slot.request_id });
-    }
-    return true;
-}
-
-/// Commits `forced` (early-stop line, closer, separator) through the model and decodes the rest
-/// regular. True = the slot finished on the way.
-fn commitThoughtClose(sch: *Scheduler, slot: *Slot, gen: *Generator, forced: []const u32) !bool {
-    const r = try gen.commitForcedTokens(slot.allocator, forced);
-    defer slot.allocator.free(r.emitted);
-    for (r.emitted) |t| pushForcedToken(slot, t);
-    std.debug.assert(slot.completion_tokens == gen.completion_tokens);
-    if (r.stopped) {
-        slot_outcome.finishSlot(sch, slot, gen.finish_reason);
-        return true;
-    }
-    if (gen.drafter_on) switch (try gen.drafterResumeAfterForced(slot.allocator)) {
-        .resumed => |closer| {
-            pushForcedToken(slot, closer);
-            std.debug.assert(slot.completion_tokens == gen.completion_tokens);
-            return false;
-        },
-        .stopped => {
-            slot_outcome.finishSlot(sch, slot, gen.finish_reason);
+    var target = slot.sinkTarget();
+    switch (try token_sink.runLoopGuards(&target, gen, sch.in_hosted_tick, sch.services.thinking)) {
+        .proceed => return false,
+        .spent => return true,
+        .finish => |d| {
+            finishWithDecision(sch, slot, d);
             return true;
         },
-        .refused => {},
-    } else if (try gen.mtpResumeAfterForced(slot.allocator)) return false;
-    gen.spec_disabled_runtime = true;
-    gen.spec_disable_reason = .think_bound;
-    return false;
-}
-
-fn pushForcedToken(slot: *Slot, t: u32) void {
-    slot.pushToken(t);
-    slot.incCompletionTokens();
-    if (t != 0) slot.was_pad_only = false;
+    }
 }
 
 /// The request shape that takes a thought point: admission bills the state from this answer, the arming acts on it.
@@ -6152,59 +5402,6 @@ fn armDecodeEndPoint(slot: *Slot, gen: *Generator, checkpoints_on: bool) void {
     if (!checkpoints_on or slot.ssm_entries == null) return;
     if (gen.mtp_cache == null or gen.drafter_on or gen.dflash != null) return;
     gen.end_point_armed = true;
-}
-
-/// At a natural finish the slot's state stands right behind its reply, which the next prompt repeats: it becomes the
-/// entry's newest restore point. Null when the request armed none.
-fn takeDecodeEndPoint(slot: *Slot, gen: *Generator) ?mtp_plan.EndPoint {
-    if (!gen.end_point_armed) return null;
-    const stop = gen.stop_token orelse return .not_eos;
-    if (slot.cancelled.load(.acquire) or !generate_mod.isEosId(stop, slot.eos_token_ids)) return .not_eos;
-    const generated = gen.generated_ids.items;
-    if (generated.len == 0) return .not_eos;
-    if (!replyReRendered(slot, generated)) return .edges;
-    // The template writes `<|im_end|>` after the reply: only that stop is the next prompt's token at the point.
-    const im_end = if (slot.model.tokenizer) |tok| tok.specialTokenId("<|im_end|>") else null;
-    return gen.handOverEndPoint(slot.full_prompt.len + generated.len, if (im_end == stop) stop else null);
-}
-
-/// Does the next prompt repeat `generated` token for token? Read off the edges the template trims.
-fn replyReRendered(slot: *Slot, generated: []const u32) bool {
-    const tok = slot.model.tokenizer orelse return false;
-    const a = slot.allocator;
-    const first = tok.decode(a, generated[0..1]) catch return false;
-    defer a.free(first);
-    const last = tok.decode(a, generated[generated.len - 1 ..]) catch return false;
-    defer a.free(last);
-    var answer: ?[]u8 = null;
-    defer if (answer) |t| a.free(t);
-    if (tok.specialTokenId("</think>")) |close| if (std.mem.indexOfScalar(u32, generated, close)) |at| {
-        if (at < 2) return false;
-        const tail = tok.decode(a, generated[at - 2 .. at]) catch return false;
-        defer a.free(tail);
-        if (!mtp_plan.thoughtEdgesSurvive(.newline_before_closer, first, tail)) return false;
-        answer = tok.decode(a, generated[at + 1 .. @min(at + 3, generated.len)]) catch return false;
-    };
-    return mtp_plan.replyEdgesSurvive(first, answer, last);
-}
-
-/// A thought the next prompt would re-render differently is no restore point: its state is dropped before the commit.
-fn settleThoughtPoint(slot: *Slot, gen: *Generator) void {
-    const tp = gen.thought_point orelse return;
-    if (tp.state != .taken) return;
-    const tok = slot.model.tokenizer orelse return gen.dropThoughtPoint();
-    const generated = gen.generated_ids.items;
-    const end = std.mem.indexOfScalar(u32, generated, tp.closer) orelse return gen.dropThoughtPoint();
-    if (end < 2) return gen.dropThoughtPoint();
-    const first = tok.decode(slot.allocator, generated[0..1]) catch return gen.dropThoughtPoint();
-    defer slot.allocator.free(first);
-    const tail = tok.decode(slot.allocator, generated[end - 2 .. end]) catch return gen.dropThoughtPoint();
-    defer slot.allocator.free(tail);
-    const style: mtp_plan.CloserStyle = if (gen.native_dflash) .bare_closer else .newline_before_closer;
-    if (!mtp_plan.thoughtEdgesSurvive(style, first, tail)) {
-        log.info("[prefix] no thought restore point: the template re-renders the thought's edges\n", .{});
-        gen.dropThoughtPoint();
-    }
 }
 
 fn thinkBoundFired(gen: *const Generator) bool {
@@ -6288,36 +5485,24 @@ fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot, guards: Guards) !void 
     );
     if (tick_mode == .mtp and gen.drafter_on) {
         const result = try gen.nextDrafterRound(slot.allocator);
-        if (result == null) {
-            slot_outcome.finishSlot(sch, slot, gen.finish_reason);
-            return;
-        }
-        defer slot.allocator.free(result.?.tokens);
-        publishSpeculativeBlock(sch, slot, gen, result.?.tokens);
-        sched.afterSpecBlock(slot, gen, result.?.tokens);
+        defer if (result) |r| slot.allocator.free(r.tokens);
+        publishSpeculativeResult(sch, slot, gen, result);
+        if (result) |r| sched.afterSpecBlock(slot, gen, r.tokens);
         return;
     }
     if (tick_mode == .mtp) {
         gen.mtp_group_cap = 0;
         capMtpRoundToThinkBound(gen);
         const result = try gen.nextMtp(slot.allocator);
-        if (result == null) {
-            slot_outcome.finishSlot(sch, slot, gen.finish_reason);
-            return;
-        }
-        defer slot.allocator.free(result.?.tokens);
-        publishSpeculativeBlock(sch, slot, gen, result.?.tokens);
+        defer if (result) |r| slot.allocator.free(r.tokens);
+        publishSpeculativeResult(sch, slot, gen, result);
         return;
     }
 
     if (tick_mode == .dflash) {
         const result = try gen.nextDflash(slot.allocator);
-        if (result == null) {
-            slot_outcome.finishSlot(sch, slot, gen.finish_reason);
-            return;
-        }
-        defer slot.allocator.free(result.?.tokens);
-        publishSpeculativeBlock(sch, slot, gen, result.?.tokens);
+        defer if (result) |r| slot.allocator.free(r.tokens);
+        publishSpeculativeResult(sch, slot, gen, result);
         return;
     }
 
@@ -6327,26 +5512,9 @@ fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot, guards: Guards) !void 
     var tick_sw = if (tick_on) io_util.Stopwatch.init(sch.io) else undefined;
     const tok_opt = try gen.next(slot.allocator);
     const next_ns: u64 = if (tick_on) tick_sw.read() else 0;
-    if (tok_opt == null) {
-        slot_outcome.finishSlot(sch, slot, gen.finish_reason);
-        return;
-    }
-    gen.observeSerialTick();
-    if (Planner.enabled()) {
-        if (slot.planner_force_plain) gen.mtp_planner_plain_ticks += 1;
-        plannerOutputClock(slot, gen);
-    }
-    const t = tok_opt.?;
-    // Publish the reasoning→payload boundary (if this is the token that
-    // carries it) BEFORE the token itself, so a streaming reader handed token
-    // i already sees its span.
-    if (gen.takeConstraintSpan()) |span| {
-        slot.publishConstraintSpan(span.token_index, span.byte_offset);
-    }
-    slot.pushToken(t);
-    if (t != 0) slot.was_pad_only = false;
-    slot.setCompletionTokens(gen.completion_tokens);
-    if (tick_on) {
+    var target = slot.sinkTarget();
+    _ = applyEmitOutcome(sch, slot, token_sink.emitSerialToken(&target, gen, tok_opt, Planner.enabled() and slot.planner_force_plain));
+    if (tok_opt != null and tick_on) {
         const rest_ns = tick_sw.read() - next_ns;
         log.info("[tick-ubench] sched next={d:.3} ms rest={d:.3} ms\n", .{
             @as(f64, @floatFromInt(next_ns)) / 1e6,
@@ -6355,34 +5523,12 @@ fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot, guards: Guards) !void 
     }
 }
 
-test "DFlash cache payload is committed only when it spans the trunk prefix" {
-    try testing.expect(dflashContextCoversPrefix(128, 128));
-    try testing.expect(!dflashContextCoversPrefix(96, 128));
-}
-
 test "firstMediaPlaceholder finds every dynamic media kind and ignores disabled ids" {
     const tokens = [_]u32{ 0, 11, 22, 33, 44 };
     try testing.expectEqual(@as(?usize, 2), firstMediaPlaceholder(true, &tokens, 22, 0));
     try testing.expectEqual(@as(?usize, 4), firstMediaPlaceholder(true, &tokens, 0, 44));
     try testing.expectEqual(@as(?usize, 2), firstMediaPlaceholder(true, &tokens, 22, 44));
     try testing.expect(firstMediaPlaceholder(true, &tokens, 0, 0) == null);
-}
-
-test "cancelled-prefill commit length: floor, clamp, and zero" {
-    // A cancelled prefill only pays its way into the LRU once the forwarded
-    // prefix is past the chat-template-prologue class (~dozens of tokens);
-    // below the floor the entry is pollution, not saved work.
-    try testing.expect(cancelledPrefillCommitLen(0, 1000) == null);
-    try testing.expect(cancelledPrefillCommitLen(1, 1000) == null);
-    try testing.expect(cancelledPrefillCommitLen(255, 1000) == null);
-    try testing.expectEqual(@as(?usize, 256), cancelledPrefillCommitLen(256, 1000));
-    try testing.expectEqual(@as(?usize, 300), cancelledPrefillCommitLen(300, 1000));
-    // cache.step can never exceed the prompt (restore clamps to matched and
-    // chunks stop at the tail); clamp defensively anyway so a bad step can
-    // never key tokens the KV does not hold.
-    try testing.expectEqual(@as(?usize, 1000), cancelledPrefillCommitLen(5000, 1000));
-    // A short prompt is not worth an entry at any step.
-    try testing.expect(cancelledPrefillCommitLen(50, 50) == null);
 }
 
 test "a decode-phase cancel that never passed the cull commits at the cleanup drain, once" {
@@ -6395,11 +5541,11 @@ test "a decode-phase cancel that never passed the cull commits at the cleanup dr
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
     var slot = Slot.initForTest(std.testing.io, std.testing.allocator, testSlotModel());
     slot.bindCtxForTest();
-    slot.committed_at_cull = false;
+    slot.prefix_committed = false;
     Hook.commits = 0;
     commitCancelledAtCleanup(&sch, &slot, Hook.commit);
     try testing.expectEqual(@as(usize, 1), Hook.commits);
-    slot.committed_at_cull = true;
+    try testing.expect(slot.prefix_committed);
     commitCancelledAtCleanup(&sch, &slot, Hook.commit);
     try testing.expectEqual(@as(usize, 1), Hook.commits);
 }
@@ -6590,31 +5736,8 @@ fn drainTickRows(sch: *Scheduler, active: []*Slot, live: []*Slot) !usize {
                 slot.markError(mlx.settledErrorName(err));
                 continue;
             };
-            if (emitted) |tok| {
-                slot.pushToken(tok);
-                if (Planner.enabled() and gen.mtp_planner_owned) {
-                    gen.mtp_planner_plain_ticks += 1;
-                    plannerOutputClock(slot, gen);
-                }
-                if (tok != 0) slot.was_pad_only = false;
-                slot.setCompletionTokens(gen.completion_tokens);
-                if (gen.rowStop(gen.next_token_id)) {
-                    slot.stop_path = "batch";
-                    slot_outcome.finishSlot(sch, slot, "stop");
-                    continue;
-                }
-                if (slot.completion_tokens >= slot.max_tokens) {
-                    slot_outcome.finishSlot(sch, slot, "length");
-                    continue;
-                }
-            } else {
-                // checkStop fired on the pipelined lookahead (EOS / pad-run
-                // / max_tokens / timeout); nothing to emit.
-                slot.setCompletionTokens(gen.completion_tokens);
-                slot.stop_path = "batch";
-                slot_outcome.finishSlot(sch, slot, gen.finish_reason);
-                continue;
-            }
+            var target = slot.sinkTarget();
+            if (applyEmitOutcome(sch, slot, token_sink.emitPipelineDrain(&target, gen, emitted))) continue;
         }
         live[live_n] = slot;
         live_n += 1;
@@ -6630,12 +5753,8 @@ fn entryStopRows(sch: *Scheduler, rows: []*Slot, pads: []u32) !usize {
     for (rows) |slot| {
         const gen = &slot.legacy_gen.?;
         const pad = gen.consecutive_pad;
-        if (try batchEntryStops(gen)) {
-            slot.setCompletionTokens(gen.completion_tokens);
-            slot.stop_path = "batch";
-            slot_outcome.finishSlot(sch, slot, gen.finish_reason);
-            continue;
-        }
+        var target = slot.sinkTarget();
+        if (applyEmitOutcome(sch, slot, try token_sink.checkBatchEntryStop(&target, gen))) continue;
         rows[kept] = slot;
         pads[kept] = pad;
         kept += 1;
@@ -6830,24 +5949,8 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !?*Slot {
         gen.advanceStep(1);
         // The tick forwarded `emit` and nothing past it: the trunk stands right behind the committed tokens.
         if (gen.end_point_armed) gen.trunk_stands_at = gen.ctx.moe_seq_offset.*;
-        if (emit != 0) slot.was_pad_only = false;
-        const val = sampled orelse continue;
-        gen.next_token_id = @intCast(val);
-        if (Planner.enabled()) plannerOutputClock(slot, gen);
-
-        slot.pushToken(emit);
-        slot.setCompletionTokens(gen.completion_tokens);
-
-        // The sampled token is on the host, not forwarded: an end of turn stops the row where its reply ends.
-        if (gen.rowStop(gen.next_token_id)) {
-            slot.stop_path = "batch";
-            slot_outcome.finishSlot(sch, slot, "stop");
-            continue;
-        }
-        if (slot.completion_tokens >= slot.max_tokens) {
-            slot_outcome.finishSlot(sch, slot, "length");
-            continue;
-        }
+        var target = slot.sinkTarget();
+        if (applyEmitOutcome(sch, slot, token_sink.emitBatchedRow(&target, gen, emit, sampled))) continue;
     }
     if (price_clean and live_n == N) {
         for (batch) |slot| {
@@ -6976,86 +6079,6 @@ pub fn expectOutcomes(m: *const metrics_mod.Metrics, success: u64, cancelled: u6
     try testing.expectEqual(cancelled, m.requests_cancelled_total.load());
     try testing.expectEqual(failed, m.requests_failed_total.load());
     try testing.expectEqual(rejected, m.requests_rejected_total.load());
-}
-
-test "writeThroughSpanReached: a sub-chunk warm turn never persists inside the prefill" {
-    const chunk: u32 = 1024;
-    // Warm turn: a restored 32k prefix plus a 31-token instruction tail.
-    try testing.expect(!writeThroughSpanReached(31, chunk));
-    try testing.expect(!writeThroughSpanReached(0, chunk));
-    try testing.expect(!writeThroughSpanReached(1023, chunk));
-    try testing.expect(writeThroughSpanReached(1024, chunk));
-    try testing.expect(writeThroughSpanReached(4096, chunk));
-    try testing.expect(writeThroughSpanReached(65_665, chunk));
-    try testing.expect(writeThroughSpanReached(4096, 4096));
-    try testing.expect(!writeThroughSpanReached(4095, 4096));
-}
-
-test "prefix-cache commit declines a pad-only generation, never a zero-token one" {
-    // Bar: a zero-token answer still commits; only an all-pad generation is declined.
-    try testing.expect(!commitDeclinesPadOnly(0, true));
-    try testing.expect(!commitDeclinesPadOnly(0, false));
-    try testing.expect(commitDeclinesPadOnly(3, true));
-    try testing.expect(!commitDeclinesPadOnly(3, false));
-}
-
-test "a speculative block ending on EOS records the stop token and leaves it out of the count" {
-    var gen: Generator = undefined;
-    gen.mtp = null;
-    gen.sampling = .{};
-    gen.completion_tokens = 0;
-    var slot = Slot.initForTest(std.testing.io, std.testing.allocator, testSlotModel());
-    slot.bindCtxForTest();
-    slot.io = testing.io;
-    slot.allocator = testing.allocator;
-    slot.out_mu = .init;
-    slot.out_cond = .init;
-    slot.out_event = .unset;
-    slot.out_buf = .empty;
-    defer slot.out_buf.deinit(testing.allocator);
-    slot.handover_token = null;
-    slot.cancelled = .init(false);
-    var eos = [_]u32{ 248046, 248044 };
-    slot.eos_token_ids = &eos;
-    slot.completion_tokens = 0;
-    slot.max_tokens = 100;
-    slot.was_pad_only = true;
-    slot.stop_path = "";
-    gen.eos_token_ids = &eos;
-    gen.stop_token = null;
-    slot.legacy_gen = gen;
-    const g = &slot.legacy_gen.?;
-
-    const reason = publishBlockTokens(&slot, g, &.{ 1510, 248046 }) orelse return error.TestExpectedFinish;
-    try testing.expectEqualStrings("stop", reason);
-    try testing.expectEqual(@as(?u32, 248046), slot.stopToken());
-    try testing.expectEqualStrings("spec", slot.stop_path);
-    try testing.expectEqual(@as(u32, 1), slot.completion_tokens);
-    try testing.expectEqualSlices(u32, &.{1510}, slot.out_buf.items);
-
-    // A block that runs out of tokens without an EOS or the cap names no stop token.
-    g.stop_token = null;
-    slot.completion_tokens = 1;
-    g.completion_tokens = 3;
-    try testing.expect(publishBlockTokens(&slot, g, &.{ 5, 6 }) == null);
-    try testing.expectEqual(@as(?u32, null), slot.stopToken());
-}
-
-test "the planner's publish gap is the decode time charged to the slot between two publishes, whatever ran between its ticks" {
-    var gen: Generator = undefined;
-    gen.mtp_planner_owned = true;
-    gen.mtp_planner_max_gap_ms = 0;
-    var slot = Slot.initForTest(std.testing.io, std.testing.allocator, testSlotModel());
-    slot.decode_ns = 0;
-    plannerOutputClock(&slot, &gen);
-    slot.decode_ns += 40 * std.time.ns_per_ms;
-    plannerOutputClock(&slot, &gen);
-    try testing.expectEqual(@as(f32, 40), gen.mtp_planner_max_gap_ms);
-    // No tick of the slot's ended since: a second publish reads nothing, however long the loop spent elsewhere.
-    plannerOutputClock(&slot, &gen);
-    slot.decode_ns += 10 * std.time.ns_per_ms;
-    plannerOutputClock(&slot, &gen);
-    try testing.expectEqual(@as(f32, 40), gen.mtp_planner_max_gap_ms);
 }
 
 test "complete waits out an inference pass that still holds the slot" {
@@ -7340,15 +6363,14 @@ test "a model load or unload waits for every queued slot to be destroyed" {
         defer sch.pending.deinit(allocator);
         defer sch.deinitCleanupQueueForTest();
         defer sch.prefilling.deinit(allocator);
-        defer sch.load_queue.deinit(allocator);
-        defer sch.unload_queue.deinit(allocator);
+        defer sch.admin_queue.deinit(allocator);
         var load: LoadRequest = undefined;
         var unload = UnloadRequest{ .entry = &model };
         for (0..17) |_| {
             const slot = try sch.submit(.{ .model = &model, .prompt_ids = &.{1}, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 });
             sch.complete(slot);
         }
-        if (evicting) try sch.load_queue.append(allocator, &load) else try sch.unload_queue.append(allocator, &unload);
+        try sch.admin_queue.append(allocator, if (evicting) .{ .load_model = &load } else .{ .unload_model = &unload });
         var destroyed: usize = 0;
         var model_job_after: ?usize = null;
         var batch: [16]*Slot = undefined;
@@ -7356,7 +6378,7 @@ test "a model load or unload waits for every queued slot to be destroyed" {
             const take = takeTeardownLocked(&sch, &batch);
             for (batch[0..take.cleanup_n]) |s| s.deinit();
             destroyed += take.cleanup_n;
-            if (take.load != null or take.unload != null) {
+            if (take.admin != null) {
                 model_job_after = destroyed;
                 break;
             }
@@ -7851,11 +6873,12 @@ test "a shutdown asked and not yet begun admits no waiting request, takes no new
     defer sch.pending.deinit(testing.allocator);
     defer sch.deinitCleanupQueueForTest();
     defer sch.prefilling.deinit(testing.allocator);
+    var shutdown_flag = std.atomic.Value(bool).init(false);
+    sch.services.shutdown_flag = &shutdown_flag;
     const params: SubmitParams = .{ .model = &model, .prompt_ids = &.{1}, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 };
     const waiting = try sch.submit(params);
     // The accept loop sees the flag up to a second later; `beginShutdown` runs only then.
-    server_state.shutdown_requested.store(true, .release);
-    defer server_state.shutdown_requested.store(false, .release);
+    shutdown_flag.store(true, .release);
     {
         sch.queue_mu.lockUncancelable(sch.io);
         defer sch.queue_mu.unlock(sch.io);
@@ -7901,21 +6924,22 @@ test "a shutdown drain ends a queued request with an error, a client cancel ends
 
 
 test "decode share: the default is 0.25 and reaches /props" {
-    const saved = prefill_interleave_cached;
-    defer prefill_interleave_cached = saved;
-    prefill_interleave_cached = true;
+    const saved = swapPrefillInterleaveForTest(true);
+    defer _ = swapPrefillInterleaveForTest(saved);
     try testing.expectEqual(@as(f32, 0.25), prefill_decode_share);
     try testing.expectEqual(@as(f32, 0.25), prefillDecodeShare());
 }
 
 test "decode share: the kill switch disables the effective share" {
     const saved_share = prefill_decode_share;
-    const saved_interleave = prefill_interleave_cached;
-    defer { prefill_decode_share = saved_share; prefill_interleave_cached = saved_interleave; }
+    const saved_interleave = swapPrefillInterleaveForTest(false);
+    defer {
+        prefill_decode_share = saved_share;
+        _ = swapPrefillInterleaveForTest(saved_interleave);
+    }
     prefill_decode_share = 0.5;
-    prefill_interleave_cached = false;
     try testing.expectEqual(@as(f32, 0), prefillDecodeShare());
-    prefill_interleave_cached = true;
+    _ = swapPrefillInterleaveForTest(true);
     try testing.expectEqual(@as(f32, 0.5), prefillDecodeShare());
     try testing.expectEqual(std.math.maxInt(u64), sched_policy.decodeShareBudgetNs(std.math.maxInt(u64), 0.9));
 }
@@ -7963,9 +6987,8 @@ test "prefill pick: the loop runs the request with the fewest units left, one it
     slots[0].prefill.?.hot_matched = 0;
     // With the interleave off a prefill that started runs to its end before another gets a unit.
     {
-        const saved = prefill_interleave_cached;
-        defer prefill_interleave_cached = saved;
-        prefill_interleave_cached = false;
+        const saved = swapPrefillInterleaveForTest(false);
+        defer _ = swapPrefillInterleaveForTest(saved);
         try testing.expectEqual(slots[0], pickPrefillSlot(&sch).?);
     }
     // One not started yet runs before any that has, whatever they have left: admission waits on it.
@@ -8699,7 +7722,7 @@ test "an unload ended before the inference thread takes it leaves its model read
     defer reg.deinit();
     const e = try reg.registerStub("m", "m", 10);
     var sch = submitTestScheduler(testing.allocator, 1);
-    defer sch.unload_queue.deinit(testing.allocator);
+    defer sch.admin_queue.deinit(testing.allocator);
     sch.registry = reg;
     const drain_was = Scheduler.unload_drain_ms;
     Scheduler.unload_drain_ms = 1000;
@@ -8709,9 +7732,11 @@ test "an unload ended before the inference thread takes it leaves its model read
     reg.mutex.lockUncancelable(reg.io);
     reg.markReadyLocked(e, 10);
     reg.mutex.unlock(reg.io);
+    var shutdown_flag = std.atomic.Value(bool).init(false);
+    sch.services.shutdown_flag = &shutdown_flag;
     for ([_]bool{ true, false }) |asked| {
-        server_state.shutdown_requested.store(asked, .release);
-        defer server_state.shutdown_requested.store(false, .release);
+        shutdown_flag.store(asked, .release);
+        defer shutdown_flag.store(false, .release);
         var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
         sch.allocator = if (asked) testing.allocator else failing.allocator();
         defer sch.allocator = testing.allocator;
@@ -8762,7 +7787,7 @@ test "a cold load ended before the inference thread takes it returns its model a
     reg.mutex.unlock(io);
 
     var sch = coldLoadTestScheduler(reg);
-    defer sch.load_queue.deinit(testing.allocator);
+    defer sch.admin_queue.deinit(testing.allocator);
 
     // What a test does at the gate check the claim makes under the registry mutex, or at the one before the files.
     const Gate = struct {
@@ -8792,9 +7817,11 @@ test "a cold load ended before the inference thread takes it returns its model a
     reg.load_gate = Gate.check;
 
     // Refused at the queue: the shutdown was asked, or the queue could not grow.
+    var shutdown_flag = std.atomic.Value(bool).init(false);
+    sch.services.shutdown_flag = &shutdown_flag;
     for ([_]bool{ true, false }) |asked| {
-        server_state.shutdown_requested.store(asked, .release);
-        defer server_state.shutdown_requested.store(false, .release);
+        shutdown_flag.store(asked, .release);
+        defer shutdown_flag.store(false, .release);
         Gate.mode = if (asked) .none else .fail_post;
         defer sch.allocator = testing.allocator;
         try testing.expectError(if (asked) error.Shutdown else error.OutOfMemory, sch.ensureLoaded("b", null));
@@ -8911,58 +7938,12 @@ test "ensureLoaded: a streamed pack with no ssd budget is gated at its RAM-tier 
 
 pub var queue_test_prompt: [4096]u32 = undefined;
 
-test "the hot-tier bytes gauge sums the RAM tier of every ready model, and each model's gauge is its own cache's" {
-    var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 3, 0, null);
-    defer reg.deinit();
-    var entries: [3]*LoadedModel = undefined;
-    for ([_][]const u8{ "a", "b", "c" }, [_]u64{ 100, 20, 3 }, [_]model_registry_mod.LoadState{ .ready, .ready, .evicting }, &entries) |id, bytes, state, *e| {
-        const entry = try reg.registerStub(id, id, 1);
-        entry.state = state;
-        entry.prefix_cache = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 4);
-        entry.prefix_cache.?.current_kv_bytes = bytes;
-        e.* = entry;
-    }
-    var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
-    sch.registry = reg;
-    sch.io = testing.io;
-    try testing.expectEqual(@as(u64, 120), publishModelGauges(&sch));
-    for (entries, [_]u64{ 100, 20, 0 }) |e, bytes| try testing.expectEqual(bytes, e.hot_gauge.resident.load(.monotonic));
-    for (entries) |e| e.state = .unloaded;
-}
-
-test "a restore is on the slot as it lands: its tokens and its source, before the prefill forwards a chunk" {
-    const Stub = struct { restore_tier: ?cache_stats.Source = null, cached_tokens: u32 = 0 };
-    var slot = Stub{};
-    noteRestore(&slot, 900, .held);
-    try testing.expectEqual(@as(u32, 900), slot.cached_tokens);
-    try testing.expectEqual(@as(?cache_stats.Source, .held), slot.restore_tier);
-    discardRestore(&slot);
-    try testing.expectEqual(@as(u32, 0), slot.cached_tokens);
-}
-
 test "a prefill's time is its compute: its units less the restore lookups in them" {
     const ms = std.time.ns_per_ms;
     // 3.5 s in its units, 1 s of it restoring from SSD.
     try testing.expectEqual(@as(u64, 2500 * ms), prefillComputeNs(3500 * ms, 1000 * ms));
     try testing.expectEqual(@as(u64, 5000 * ms), prefillComputeNs(5000 * ms, null));
     try testing.expectEqual(@as(u64, 0), prefillComputeNs(2 * ms, 4 * ms));
-}
-
-test "tier hits: a restore a retry throws away is not counted, the one a prefill keeps is, once" {
-    const Stub = struct { restore_tier: ?cache_stats.Source = null, cached_tokens: u32 = 0 };
-    const before = cache_stats.process.snapshot();
-    var retried = Stub{ .restore_tier = .ssd, .cached_tokens = 900 };
-    discardRestore(&retried);
-    recordKeptRestore(&retried);
-    try testing.expectEqual(@as(u32, 0), retried.cached_tokens);
-    var kept = Stub{ .restore_tier = .ssd, .cached_tokens = 900 };
-    recordKeptRestore(&kept);
-    recordKeptRestore(&kept);
-    var cold = Stub{};
-    recordKeptRestore(&cold);
-    const after = cache_stats.process.snapshot();
-    try testing.expectEqual(before.hits[0], after.hits[0]);
-    try testing.expectEqual(before.hits[1] + 1, after.hits[1]);
 }
 
 fn readLogFileForTest(path: [*:0]const u8, buf: []u8) []const u8 {
@@ -9055,9 +8036,9 @@ const FailNextLoad = struct {
     fn run(self: *@This()) void {
         const s = self.sch;
         s.queue_mu.lockUncancelable(s.io);
-        while (s.load_queue.items.len == 0 and !self.stop.load(.acquire)) s.queue_cond.waitUncancelable(s.io, &s.queue_mu);
-        if (s.load_queue.items.len == 0) return s.queue_mu.unlock(s.io);
-        const req = s.load_queue.orderedRemove(0);
+        while (s.admin_queue.items.len == 0 and !self.stop.load(.acquire)) s.queue_cond.waitUncancelable(s.io, &s.queue_mu);
+        if (s.admin_queue.items.len == 0) return s.queue_mu.unlock(s.io);
+        const req = s.admin_queue.orderedRemove(0).load_model;
         s.queue_mu.unlock(s.io);
         req.done_mu.lockUncancelable(s.io);
         req.outcome = .{ .failed = self.err };
@@ -9100,7 +8081,7 @@ test "a setting saved after a cold load read its settings and before it claims t
         defer reg.deinit();
         const target = try reg.registerStub("b", dir, 10);
         var sch = coldLoadTestScheduler(reg);
-        defer sch.load_queue.deinit(testing.allocator);
+        defer sch.admin_queue.deinit(testing.allocator);
 
         var infer = FailNextLoad{ .sch = &sch, .err = error.FileNotFound };
         const it = try std.Thread.spawn(.{}, FailNextLoad.run, .{&infer});
@@ -9148,7 +8129,7 @@ test "a queued cold load a shutdown ends with no memory left for its answer stil
     reg.markReadyLocked(victim, 10);
     reg.mutex.unlock(io);
     var sch = coldLoadTestScheduler(reg);
-    defer sch.load_queue.deinit(testing.allocator);
+    defer sch.admin_queue.deinit(testing.allocator);
 
     var call: ModelCall = .{ .sch = &sch, .id = "b", .load = true };
     const t = try std.Thread.spawn(.{}, ModelCall.run, .{&call});
@@ -9156,7 +8137,7 @@ test "a queued cold load a shutdown ends with no memory left for its answer stil
     var posted = false;
     for (0..20_000) |_| {
         sch.queue_mu.lockUncancelable(io);
-        posted = sch.load_queue.items.len == 1;
+        posted = sch.admin_queue.items.len == 1;
         sch.queue_mu.unlock(io);
         if (posted) break;
         const ts = std.c.timespec{ .sec = 0, .nsec = 1_000_000 };
@@ -9199,7 +8180,7 @@ test "an explicit load of a failed model refused at its claim keeps the stored f
     reg.markErrorLocked(target, "Exl3ShardStampMismatch");
     reg.mutex.unlock(io);
     var sch = coldLoadTestScheduler(reg);
-    defer sch.load_queue.deinit(testing.allocator);
+    defer sch.admin_queue.deinit(testing.allocator);
     // A download into the folder starts between the gate before the files and the one at the claim.
     const Gate = struct {
         var r: *ModelRegistry = undefined;
@@ -9231,7 +8212,7 @@ test "a cold load whose files read runs out of memory is not stored, as a load's
     defer reg.deinit();
     const target = try reg.registerStub("b", dir, 10);
     var sch = coldLoadTestScheduler(reg);
-    defer sch.load_queue.deinit(testing.allocator);
+    defer sch.admin_queue.deinit(testing.allocator);
     // Every allocation of the files read fails, as under memory pressure.
     var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
     sch.allocator = failing.allocator();
@@ -9261,7 +8242,7 @@ test "a files-read failure is not stored on a model another request loaded and u
     defer reg.deinit();
     const target = try reg.registerStub("b", dir, 10);
     var sch = coldLoadTestScheduler(reg);
-    defer sch.load_queue.deinit(testing.allocator);
+    defer sch.admin_queue.deinit(testing.allocator);
     var call: ModelCall = .{ .sch = &sch, .id = "b", .load = true };
     const t = try std.Thread.spawn(.{}, ModelCall.run, .{&call});
     defer t.join();
@@ -9326,7 +8307,7 @@ test "an explicit retry whose load turns ready before it is marked posted frees 
     reg.markErrorLocked(target, "Exl3ShardStampMismatch");
     reg.mutex.unlock(io);
     var sch = coldLoadTestScheduler(reg);
-    defer sch.load_queue.deinit(testing.allocator);
+    defer sch.admin_queue.deinit(testing.allocator);
     // Hold the queue so the request stops at its post, then the registry once it has claimed.
     sch.queue_mu.lockUncancelable(io);
     var call: FreshCall = .{ .sch = &sch };
@@ -9352,8 +8333,8 @@ test "an explicit retry whose load turns ready before it is marked posted frees 
     var req: *LoadRequest = undefined;
     while (true) {
         sch.queue_mu.lockUncancelable(io);
-        if (sch.load_queue.items.len > 0) {
-            req = sch.load_queue.orderedRemove(0);
+        if (sch.admin_queue.items.len > 0) {
+            req = sch.admin_queue.orderedRemove(0).load_model;
             sch.queue_mu.unlock(io);
             break;
         }
@@ -9431,7 +8412,7 @@ test "a setting saved while an explicit retry holds its claim ends the stored fa
     reg.markErrorLocked(target, "Exl3ShardStampMismatch");
     reg.mutex.unlock(io);
     var sch = coldLoadTestScheduler(reg);
-    defer sch.load_queue.deinit(testing.allocator);
+    defer sch.admin_queue.deinit(testing.allocator);
     var hook: SaveThenFail = .{ .reg = reg, .target = target };
     sch.allocator = hook.allocator();
     const got = sch.ensureLoadedFresh("b", null);
@@ -9461,27 +8442,6 @@ test "a request answered fast from a stored failure carries that failure's name 
     try testing.expect(report.failed == null);
 }
 
-test "the disk-stats publisher keeps the namespace of a model that is loading or evicting, so a namespace clear meets its 409" {
-    var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 3, 0, null);
-    defer reg.deinit();
-    const entry = try reg.registerStub("m", "/m", 1);
-    var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
-    sch.registry = reg;
-    sch.io = testing.io;
-    sch.tiers_declined = std.atomic.Value(u32).init(0);
-    defer entry.state = .unloaded;
-    for ([_]model_registry_mod.LoadState{ .loading, .evicting }) |st| {
-        entry.state = st;
-        entry.disk_stats.publish(.{ .namespace = 0xa1, .budget = 1 });
-        publishDiskStats(&sch);
-        try testing.expectEqual(@as(u64, 0xa1), entry.disk_stats.snapshot().namespace);
-    }
-    // An unloaded model owns none.
-    entry.state = .unloaded;
-    publishDiskStats(&sch);
-    try testing.expectEqual(@as(u64, 0), entry.disk_stats.snapshot().namespace);
-}
-
 test "beginShutdown fails a queued unload with error.Shutdown and restores the entry" {
     const io = testing.io;
     var reg = try ModelRegistry.init(testing.allocator, io, null, 2, 0, null);
@@ -9491,7 +8451,7 @@ test "beginShutdown fails a queued unload with error.Shutdown and restores the e
     reg.markReadyLocked(entry, 10);
     reg.mutex.unlock(io);
     var sch = coldLoadTestScheduler(reg);
-    defer sch.unload_queue.deinit(testing.allocator);
+    defer sch.admin_queue.deinit(testing.allocator);
 
     const State = struct {
         sch: *Scheduler,
@@ -9505,15 +8465,15 @@ test "beginShutdown fails a queued unload with error.Shutdown and restores the e
     var st: State = .{ .sch = &sch };
     const th = try std.Thread.spawn(.{}, State.run, .{&st});
     sch.queue_mu.lockUncancelable(io);
-    while (sch.unload_queue.items.len == 0) {
+    while (sch.admin_queue.items.len == 0) {
         sch.queue_cond.waitTimeout(io, &sch.queue_mu, .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } }) catch break;
     }
-    const queued = sch.unload_queue.items.len == 1;
+    const queued = sch.admin_queue.items.len == 1;
     sch.queue_mu.unlock(io);
     if (!queued) {
         sch.beginShutdown();
         th.join();
-        std.debug.print("unloadModel never posted to unload_queue within 10000 ms\n", .{});
+        std.debug.print("unloadModel never posted to admin_queue within 10000 ms\n", .{});
         return error.UnloadNeverQueued;
     }
     sch.beginShutdown();
@@ -9523,13 +8483,7 @@ test "beginShutdown fails a queued unload with error.Shutdown and restores the e
     };
     if (!woke) {
         sch.queue_mu.lockUncancelable(io);
-        for (sch.unload_queue.items) |req| {
-            req.done_mu.lockUncancelable(io);
-            req.done = true;
-            req.done_cond.broadcast(io);
-            req.done_mu.unlock(io);
-        }
-        sch.unload_queue.clearRetainingCapacity();
+        control_plane.failQueuedWaiters(io, &sch.admin_queue);
         sch.queue_mu.unlock(io);
     }
     th.join();
@@ -9551,7 +8505,7 @@ test "beginShutdown fails a queued prefix-cache clear with error.Shutdown" {
     defer reg.deinit();
     const entry = try reg.registerStub("a", "/a", 10);
     var sch = coldLoadTestScheduler(reg);
-    defer sch.prefix_clear_queue.deinit(testing.allocator);
+    defer sch.admin_queue.deinit(testing.allocator);
 
     const State = struct {
         sch: *Scheduler,
@@ -9566,15 +8520,15 @@ test "beginShutdown fails a queued prefix-cache clear with error.Shutdown" {
     var st: State = .{ .sch = &sch, .entry = entry };
     const th = try std.Thread.spawn(.{}, State.run, .{&st});
     sch.queue_mu.lockUncancelable(io);
-    while (sch.prefix_clear_queue.items.len == 0) {
+    while (sch.admin_queue.items.len == 0) {
         sch.queue_cond.waitTimeout(io, &sch.queue_mu, .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } }) catch break;
     }
-    const queued = sch.prefix_clear_queue.items.len == 1;
+    const queued = sch.admin_queue.items.len == 1;
     sch.queue_mu.unlock(io);
     if (!queued) {
         sch.beginShutdown();
         th.join();
-        std.debug.print("prefixAdmin never posted to prefix_clear_queue within 10000 ms\n", .{});
+        std.debug.print("prefixAdmin never posted to admin_queue within 10000 ms\n", .{});
         return error.ClearNeverQueued;
     }
     sch.beginShutdown();
@@ -9584,13 +8538,7 @@ test "beginShutdown fails a queued prefix-cache clear with error.Shutdown" {
     };
     if (!woke) {
         sch.queue_mu.lockUncancelable(io);
-        for (sch.prefix_clear_queue.items) |req| {
-            req.done_mu.lockUncancelable(io);
-            req.done = true;
-            req.done_cond.broadcast(io);
-            req.done_mu.unlock(io);
-        }
-        sch.prefix_clear_queue.clearRetainingCapacity();
+        control_plane.failQueuedWaiters(io, &sch.admin_queue);
         sch.queue_mu.unlock(io);
     }
     th.join();
@@ -10579,7 +9527,7 @@ test "hosted finishSlot preserves MLX error latch for sibling slots and cleanupS
     try testing.expectEqualStrings("MlxError", s_race.error_code.?);
     try testing.expectEqual(@as(?[]const u8, null), s_race.deferred_finish_reason);
     try testing.expectEqual(@as(?[]const u8, null), s_race.deferred_finish_error);
-    try testing.expect(!s_race.committed_at_cull);
+    try testing.expect(!s_race.prefix_committed);
     try testing.expect(!s_race.finished);
 }
 
@@ -10956,4 +9904,355 @@ test "waitPassesOut wakes promptly via pass_cond without 1 ms polling and never 
     end_thread.join();
     try testing.expectEqual(@as(u32, 0), prefill_slot.in_pass.load(.acquire));
     try testing.expectEqual(@as(u32, 0), sch.pass_waiters.load(.acquire));
+}
+
+test "two schedulers hold distinct Services and test seams without cross-talk" {
+    const Probes = struct {
+        var hits_a: u32 = 0;
+        var hits_b: u32 = 0;
+
+        fn fitsTrue(
+            _: *const model_mod.ModelConfig,
+            _: usize,
+            _: u32,
+            _: trunk.KVQuantConfig,
+            _: bool,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: bool,
+            _: CheckpointPlan,
+        ) bool {
+            return true;
+        }
+
+        fn fitsFalse(
+            _: *const model_mod.ModelConfig,
+            _: usize,
+            _: u32,
+            _: trunk.KVQuantConfig,
+            _: bool,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: bool,
+            _: CheckpointPlan,
+        ) bool {
+            return false;
+        }
+
+        fn noteA() void {
+            hits_a += 1;
+        }
+
+        fn noteB() void {
+            hits_b += 1;
+        }
+    };
+
+    Probes.hits_a = 0;
+    Probes.hits_b = 0;
+    var shutdown_a = std.atomic.Value(bool).init(false);
+    var shutdown_b = std.atomic.Value(bool).init(true);
+
+    var sch_a = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    var sch_b = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+
+    try testing.expect(sch_a.services.admission.fits == null);
+    try testing.expect(sch_b.services.admission.fits == null);
+    try testing.expect(sch_a.services.shutdown_flag == null);
+    try testing.expect(sch_b.services.shutdown_flag == null);
+
+    sch_a.services = .{
+        .admission = .{ .fits = &Probes.fitsTrue },
+        .activity = .{ .note_activity = &Probes.noteA },
+        .shutdown_flag = &shutdown_a,
+    };
+    sch_b.services = .{
+        .admission = .{ .fits = &Probes.fitsFalse },
+        .activity = .{ .note_activity = &Probes.noteB },
+        .shutdown_flag = &shutdown_b,
+    };
+
+    sch_a.setEndTurnForTest(.{ .cache_key = 11, .after = 3 });
+    sch_b.setCancelAfterChunksForTest(2);
+
+    var cfg: model_mod.ModelConfig = .{};
+    try testing.expect(sch_a.services.admission.fits.?(&cfg, 0, 8, trunk.KVQuantConfig.dense, false, 0, 0, false, false, .{}));
+    try testing.expect(!sch_b.services.admission.fits.?(&cfg, 0, 8, trunk.KVQuantConfig.dense, false, 0, 0, false, false, .{}));
+    try testing.expect(!sch_a.services.shutdownRequested());
+    try testing.expect(sch_b.services.shutdownRequested());
+
+    sch_a.services.activity.noteActivity();
+    try testing.expectEqual(@as(u32, 1), Probes.hits_a);
+    try testing.expectEqual(@as(u32, 0), Probes.hits_b);
+
+    sch_b.services.activity.noteActivity();
+    try testing.expectEqual(@as(u32, 1), Probes.hits_a);
+    try testing.expectEqual(@as(u32, 1), Probes.hits_b);
+
+    try testing.expectEqual(@as(?u32, 3), if (sch_a.end_turn_for_test) |e| e.after else null);
+    try testing.expectEqual(@as(?EndTurnForTest, null), sch_b.end_turn_for_test);
+    try testing.expectEqual(@as(?u32, null), sch_a.cancel_after_chunks_for_test);
+    try testing.expectEqual(@as(?u32, 2), sch_b.cancel_after_chunks_for_test);
+}
+
+test "coldLoadDisk with bills takes the SSD ask and the checkpoint stride the settings hold now, not the boot snapshot" {
+    const server_state = @import("server_state.zig");
+    const saved = bills.diskAsk();
+    defer server_state.setDiskAsk(saved.bytes, saved.source);
+
+    var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    sch.services.storage = .{
+        .disk_ask = &bills.diskAsk,
+        .effective_ssm_stride = &bills.effectiveSsmCheckpointStride,
+    };
+
+    server_state.setDiskAsk(0, .model_settings);
+    const off = coldLoadDisk(sch.services.storage, 256, 32, false);
+    try testing.expectEqual(@as(u64, 0), off.bytes);
+    try testing.expectEqual(@as(u32, 0), off.stride);
+
+    server_state.setDiskAsk(40 << 30, .model_settings);
+    const on = coldLoadDisk(sch.services.storage, 256, 32, false);
+    try testing.expectEqual(@as(u64, 40 << 30), on.bytes);
+    try testing.expectEqual(@as(u32, 256), on.stride);
+}
+
+test "CancelReason and complete(): normal or errored detach leaves cancelled false while unfinished cancel sets reason" {
+    const allocator = testing.allocator;
+    var sch = Scheduler.initForTest(testing.io, allocator);
+    defer sch.decoding.deinit(allocator);
+
+    // 1. Normal completion detach: finished == true -> detached == true, cancelled == false, cancelReason == .none.
+    var finished_slot = Slot.initForTest(testing.io, allocator, testSlotModel());
+    finished_slot.bindCtxForTest();
+    finished_slot.markFinished("stop");
+    try sch.decoding.append(allocator, &finished_slot);
+    sch.complete(&finished_slot);
+    try testing.expect(finished_slot.isDetached());
+    try testing.expect(!finished_slot.cancelled.load(.acquire));
+    try testing.expect(!finished_slot.isCancelled());
+    try testing.expectEqual(CancelReason.none, finished_slot.cancelReason());
+    try testing.expect(!finished_slot.joinsTick());
+    try testing.expectEqual(@as(usize, 0), sch.decoding.items.len);
+    _ = sch.popCleanupLocked();
+    // Cleanup on normally detached finished slot runs release once and skips cancelled commit.
+    cleanupSlot(&sch, &finished_slot);
+    try testing.expect(!finished_slot.prefix_committed);
+    try testing.expect(finished_slot.state_released);
+
+    // 2. Errored detach: error_code != null -> detached == true, cancelled == false, cancelReason == .none.
+    var err_slot = Slot.initForTest(testing.io, allocator, testSlotModel());
+    err_slot.bindCtxForTest();
+    defer if (err_slot.error_code) |e| allocator.free(e);
+    err_slot.markError("OutOfMemory");
+    sch.complete(&err_slot);
+    try testing.expect(err_slot.isDetached());
+    try testing.expect(!err_slot.cancelled.load(.acquire));
+    try testing.expect(!err_slot.isCancelled());
+    try testing.expectEqual(CancelReason.none, err_slot.cancelReason());
+    _ = sch.popCleanupLocked();
+
+    // 3. Unfinished detach: !finished and error_code == null -> cancelled == true, cancelReason == .client_cancel.
+    var aborted = Slot.initForTest(testing.io, allocator, testSlotModel());
+    aborted.bindCtxForTest();
+    sch.complete(&aborted);
+    try testing.expect(aborted.isDetached());
+    try testing.expect(aborted.cancelled.load(.acquire));
+    try testing.expect(aborted.isCancelled());
+    try testing.expectEqual(CancelReason.client_cancel, aborted.cancelReason());
+    _ = sch.popCleanupLocked();
+
+    // 4. Stop-sequence vs shutdown reasons and priority escalation.
+    var stopped = Slot.initForTest(testing.io, allocator, testSlotModel());
+    stopped.bindCtxForTest();
+    stopped.cancelOnStop();
+    try testing.expectEqual(CancelReason.stop_sequence, stopped.cancelReason());
+    stopped.cancel(); // Must not downgrade `.stop_sequence` to `.client_cancel`.
+    try testing.expectEqual(CancelReason.stop_sequence, stopped.cancelReason());
+    sch.complete(&stopped);
+    try testing.expect(stopped.isDetached());
+    try testing.expectEqual(CancelReason.stop_sequence, stopped.cancelReason());
+    _ = sch.popCleanupLocked();
+
+    var shut = Slot.initForTest(testing.io, allocator, testSlotModel());
+    shut.bindCtxForTest();
+    shut.cancel();
+    shut.cancelForShutdown();
+    try testing.expectEqual(CancelReason.shutdown, shut.cancelReason());
+    try testing.expect(shut.cancelledResult() == .err);
+}
+
+test "cullDecodingWith holds Slot.in_pass across finalization so complete() waits before cleanup" {
+    const allocator = testing.allocator;
+    var sch = Scheduler.initForTest(testing.io, allocator);
+    defer sch.decoding.deinit(allocator);
+
+    var slot = Slot.initForTest(testing.io, allocator, testSlotModel());
+    slot.bindCtxForTest();
+    slot.deferred_finish_reason = "stop";
+    defer _ = sch.popCleanupLocked();
+    try sch.decoding.append(allocator, &slot);
+
+    const Harness = struct {
+        var sch_ptr: *Scheduler = undefined;
+        var slot_ptr: *Slot = undefined;
+        var entered_finish: std.atomic.Value(bool) = .init(false);
+        var completer_done: std.atomic.Value(bool) = .init(false);
+        var finished_before_complete: bool = false;
+        var timed_out: bool = false;
+        var held_in_pass: u32 = 0;
+
+        fn completer() void {
+            var wait: @import("test_wait.zig").Bounded = .{ .what = "cullDecodingWith test entered_finish" };
+            while (!entered_finish.load(.acquire)) wait.tick() catch return;
+            sch_ptr.complete(slot_ptr);
+            completer_done.store(true, .release);
+        }
+
+        const HookOps = struct {
+            pub fn publishLiveKvResidency(s: *Scheduler) void {
+                PrefixOps.publishLiveKvResidency(s);
+            }
+            pub fn commitsAtCull(sl: *const Slot) bool {
+                return PrefixOps.commitsAtCull(sl);
+            }
+            pub fn finishSlot(s: *Scheduler, sl: *Slot, reason: []const u8) void {
+                entered_finish.store(true, .release);
+                var wait: @import("test_wait.zig").Bounded = .{ .what = "cullDecodingWith test complete contention" };
+                while (!completer_done.load(.acquire) and s.pass_waiters.load(.acquire) == 0) {
+                    wait.tick() catch {
+                        timed_out = true;
+                        break;
+                    };
+                }
+                held_in_pass = sl.in_pass.load(.acquire);
+                finished_before_complete = !completer_done.load(.acquire);
+                PrefixOps.finishSlot(s, sl, reason);
+            }
+            pub fn releaseState(sl: *Slot) void {
+                PrefixOps.releaseState(sl);
+            }
+            pub fn requestEnded(sl: *Slot) void {
+                PrefixOps.requestEnded(sl);
+            }
+            pub fn syncParked(m: *LoadedModel) void {
+                PrefixOps.syncParked(m);
+            }
+            pub fn publishModelReserved(s: *Scheduler, m: *LoadedModel) void {
+                PrefixOps.publishModelReserved(s, m);
+            }
+            pub fn publishHotCacheResidency(s: *Scheduler) void {
+                PrefixOps.publishHotCacheResidency(s);
+            }
+            pub fn ranOther(s: *Scheduler) void {
+                PrefixOps.ranOther(s);
+            }
+            pub fn prepareCommit(sl: *Slot) !void {
+                return PrefixOps.prepareCommit(sl);
+            }
+            pub fn prepareCommitLabel(sl: *Slot) []const u8 {
+                return PrefixOps.prepareCommitLabel(sl);
+            }
+            pub fn publishLive(s: *Scheduler, sl: *Slot, hc: *prefix_cache_mod.HotPrefixCache, total_tokens: []const u32) void {
+                PrefixOps.publishLive(s, sl, hc, total_tokens);
+            }
+            pub fn commitOwn(
+                hc: *prefix_cache_mod.HotPrefixCache,
+                sl: *Slot,
+                gen_opt: ?*Generator,
+                total_tokens: []const u32,
+                ssm_cps: ?[]trunk.SSMCheckpoint,
+                prompt_len: usize,
+            ) bool {
+                return PrefixOps.commitOwn(hc, sl, gen_opt, total_tokens, ssm_cps, prompt_len);
+            }
+            pub fn mtpHeadCommit(sl: *Slot, t: *trunk.Trunk, own_rows: bool) ?sched.HeadParts {
+                return PrefixOps.mtpHeadCommit(sl, t, own_rows);
+            }
+            pub fn handoffHistory(sl: *Slot, cps: []trunk.SSMCheckpoint) void {
+                PrefixOps.handoffHistory(sl, cps);
+            }
+            pub fn cancelledNeedsCheckpoints(sl: *const Slot) bool {
+                return PrefixOps.cancelledNeedsCheckpoints(sl);
+            }
+            pub fn cancelledEntryLabel(sl: *const Slot) []const u8 {
+                return PrefixOps.cancelledEntryLabel(sl);
+            }
+            pub fn writeThrough(
+                hc: *prefix_cache_mod.HotPrefixCache,
+                sl: *Slot,
+                entry_id: *?u64,
+                tokens: []const u32,
+                media: prefix_cache_mod.MediaStamp,
+                cps: []trunk.SSMCheckpoint,
+                prompt_end: bool,
+                st: mlx.mlx_stream,
+            ) bool {
+                return PrefixOps.writeThrough(hc, sl, entry_id, tokens, media, cps, prompt_end, st);
+            }
+            pub fn finishSpec(sl: *Slot, g: *Generator) void {
+                PrefixOps.finishSpec(sl, g);
+            }
+            pub fn finishSpecAtCleanup(sl: *Slot) void {
+                PrefixOps.finishSpecAtCleanup(sl);
+            }
+            pub fn resetTables(xfm: *Trunk) void {
+                PrefixOps.resetTables(xfm);
+            }
+            pub fn closeRequest(cfg: *const ModelConfig) void {
+                PrefixOps.closeRequest(cfg);
+            }
+        };
+
+        fn noopCommit(_: *Scheduler, _: *Slot) void {}
+    };
+
+    Harness.sch_ptr = &sch;
+    Harness.slot_ptr = &slot;
+    Harness.entered_finish = .init(false);
+    Harness.completer_done = .init(false);
+    Harness.finished_before_complete = false;
+    Harness.timed_out = false;
+    Harness.held_in_pass = 0;
+
+    var joined = false;
+    const th = try std.Thread.spawn(.{}, Harness.completer, .{});
+    defer if (!joined) th.join();
+
+    prefix_ops.cullDecodingWith(&sch, Harness.HookOps, Harness.noopCommit);
+    th.join();
+    joined = true;
+
+    try testing.expect(!Harness.timed_out);
+    try testing.expect(Harness.finished_before_complete);
+    try testing.expectEqual(@as(u32, 1), Harness.held_in_pass);
+    try testing.expectEqual(@as(u32, 0), slot.in_pass.load(.acquire));
+    try testing.expect(slot.isDetached());
+    try testing.expect(slot.finished);
+}
+
+test "prefillInterleaveEnabled and prefillDecodeShare stay race-free across concurrent callers" {
+    const saved = swapPrefillInterleaveForTest(null);
+    defer _ = swapPrefillInterleaveForTest(saved);
+
+    const Runner = struct {
+        var mismatches: std.atomic.Value(u32) = .init(0);
+        fn run(expected: bool) void {
+            for (0..200) |_| {
+                if (prefillInterleaveEnabled() != expected) _ = mismatches.fetchAdd(1, .monotonic);
+                const expected_share: f32 = if (expected) prefill_decode_share else 0;
+                if (prefillDecodeShare() != expected_share) _ = mismatches.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+    Runner.mismatches.store(0, .release);
+    const expected = prefillInterleaveEnabled();
+    _ = swapPrefillInterleaveForTest(null);
+
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Runner.run, .{expected});
+    for (&threads) |t| t.join();
+    try testing.expectEqual(@as(u32, 0), Runner.mismatches.load(.acquire));
 }

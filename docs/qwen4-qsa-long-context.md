@@ -99,16 +99,29 @@ separate M-RoPE guard.
 
 ## Admission and load-time bills
 
-- Past 32k a request RESERVES its KV capacity up front (`KVCache.reservedTokens`).
-- A long prefill EVICTS the hot cache to be admitted on the INFERENCE thread (`evictLruToAdmit`, credits only
-  PROVABLY reclaimable bytes, refuses by NAME `PrefillDoesNotFit` → 400, defers a warm prompt to the `WarmPrefix`
-  bill); ONE `[admission]` line.
-- The prefill width is per-REQUEST and re-chosen per CHUNK (`chooseRequestPrefillChunk`, `adaptivePrefillWidth`).
-- The select sheet is billed at the score-sheet budget's cells where that budget bounds its rows (`qsaBilledSheetCells`):
-  the forward's rows x blocks falls as the history grows past a row of the budget, which a bill may never do.
-- **Load-time bills** run in the load, on the inference thread (the preflight before `Scheduler.init` returns): KV width from `configuredKvQuantFor(config)`, context from
-  `resolvedContextForLoad` with the CONSTANT `CTX_SIZING_CACHE_RESERVE`, the hot-cache clamp reserves the ladder
-  FLOOR. A KV bill is per CACHING LAYER (`kvBytesPerToken` via `attnCacheLayerCount`); `prefillStreamBytesPerToken`
-  adds the arch's own streams (GDN chunk-wide q/k/v, MoE `top_k` replication); the chunk-independent part is a
-  RUNTIME floor.
+- **Sushi Cooler (default for STQ packs and the BF16 checkpoint, `bills.ledgerArch == true`)**:
+  - **Static ledger & context**: `static_bill.seal` (`src/static_bill.zig:178-190`) solves served context on the closed-form
+    ledger (`qwen4_bill.ledgerTerms`); `resolvedContextForLoad` reads `l.context` (`src/bills.zig:2501`), and
+    `prefixCacheMemForLoad` returns `requested` (`src/bills.zig:2339-2342`).
+  - **Load-fixed chunking**: prefill width is fixed once at load (`model_load.zig:487` sets `static_prefill_chunk`,
+    returned directly by `bills.requestPrefillPick` at `src/bills.zig:3703`, bypassing `chooseRequestPrefillChunk` and
+    `adaptivePrefillWidth`).
+  - **Upfront KV & admission**: `prefill_plan.reservedPrefillTokens` (`src/prefill_plan.zig:411-413`) reserves
+    `KVCache.requestEnd` up front at **all** prompt lengths (`KVCache.reservedTokens` past 32k is MLX-only), and
+    `scheduler.zig:4403` admits via `static_bill.admitProtecting` (`bills.prefillFitsNow` at `src/bills.zig:4239` returns
+    `true` when `static_ledger != null`, bypassing `evictLruToAdmit` at `scheduler.zig:4756`).
+- **Legacy MLX (`--qwen-mlx-engine` / `qwen_cooler: false`, cut in Sushi 2.0, and non-STQ affine packs)**:
+  - Past 32k a request RESERVES its KV capacity up front (`KVCache.reservedTokens`).
+  - A long prefill EVICTS the hot cache to be admitted on the INFERENCE thread (`evictLruToAdmit`, credits only
+    PROVABLY reclaimable bytes, refuses by NAME `PrefillDoesNotFit` → 400, defers a warm prompt to the `WarmPrefix`
+    bill); ONE `[admission]` line.
+  - The prefill width is per-REQUEST and re-chosen per CHUNK (`chooseRequestPrefillChunk`, `adaptivePrefillWidth`).
+  - The select sheet is billed at the score-sheet budget's cells where that budget bounds its rows (`qsaBilledSheetCells`):
+    the forward's rows x blocks falls as the history grows past a row of the budget, which a bill may never do.
+  - **Load-time bills** run in the load, on the inference thread (the preflight before `Scheduler.init` returns): KV width
+    from `configuredKvQuantFor(config)`, context from `resolvedContextForLoad` with the CONSTANT
+    `CTX_SIZING_CACHE_RESERVE`, and the hot-cache clamp reserves the ladder FLOOR.
+- **Shared KV & stream rates**: a KV bill is per CACHING LAYER (`kvBytesPerToken` via `attnCacheLayerCount`);
+  `prefillStreamBytesPerToken` adds the arch's own streams (GDN chunk-wide q/k/v, MoE `top_k` replication); the
+  chunk-independent part is a RUNTIME floor.
 - The general admission and memory rules: [engine-memory-admission](engine-memory-admission.md).

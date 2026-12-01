@@ -356,6 +356,12 @@ pub fn planBuild(xfm: Model) !void {
     m.plans = p;
 }
 
+/// Dry-discovers all Hy4 served Metal pipelines across covering widths, depths, and prefill chunks.
+pub fn warmDryPipelines(xfm: Model, chunk: u32, beside: u32) !bool {
+    const m = xfm.arch_state.hy4flash.model orelse return false;
+    return @import("hy4_plan.zig").makeWarmPipelines(m, xfm.allocator, chunk, beside);
+}
+
 /// A draw of a served request begins (`arch/cooler.zig` `Sample`): a narrow execution where the load planned it.
 pub fn sampleBegin(xfm: Model, mix: @import("../sampler.zig").Mix) !bool {
     const m = xfm.arch_state.hy4flash.model orelse return false;

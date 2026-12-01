@@ -36,6 +36,8 @@ pub const StoreShape = struct {
     kept_bytes: u64 = 0,
 };
 
+pub const TpMoeSlice = struct { lo: u32, hi: u32, grains: u32 };
+
 pub const Geometry = struct {
     layers: u16,
     experts: u16,
@@ -61,6 +63,8 @@ pub const Geometry = struct {
     drop: ?*const expert_drop.DropSet = null,
     /// `expert_quant.tile_order`: the order the pack's routed trellis tensors are stored in.
     tile_order: expert_exl3.TileOrder = .pack,
+    /// When set, the shard holds unsplit routed experts and the store slices `[lo, hi)` of `grains` on the fly.
+    tp_moe_slice: ?TpMoeSlice = null,
 
     /// Routed experts a layer that can still be picked.
     pub fn kept(self: Geometry) u16 {
@@ -1403,19 +1407,53 @@ fn populateExl3GroupedLayer(
             .f16 => .f16,
             else => .other,
         };
-        _ = try plan.add(key[start.len..], region.shape[0..region.rank], dtype);
         if (region.shape[0] == 0 or region.tensor_bytes % region.shape[0] != 0) return error.InvalidExpertTensor;
+        const full_per_expert = region.tensor_bytes / region.shape[0];
+        var sliced_shape: [8]u64 = undefined;
+        if (region.rank > sliced_shape.len) return error.InvalidExpertTensor;
+        @memcpy(sliced_shape[0..region.rank], region.shape[0..region.rank]);
+        var lo_off: u64 = 0;
+        var out_per_expert: u64 = full_per_expert;
+        var strided: ?pack.Strided = null;
+        if (geometry.tp_moe_slice) |sl| {
+            const slice_ax: ?usize = switch (name.part) {
+                0 => if (name.projection == 2) (if (name.pair_major) @as(usize, 2) else @as(usize, 1)) else (if (name.pair_major) @as(usize, 1) else @as(usize, 2)),
+                1 => if (name.projection == 2) @as(usize, 1) else null,
+                2 => if (name.projection < 2) @as(usize, 1) else null,
+                else => null,
+            };
+            if (slice_ax) |ax| {
+                if (ax == 0 or ax >= region.rank or sl.grains == 0 or sl.lo >= sl.hi or sl.hi > sl.grains) return error.InvalidExpertTensor;
+                const ax_dim = region.shape[ax];
+                if (ax_dim % sl.grains != 0) return error.InvalidExpertTensor;
+                var outer: u64 = 1;
+                for (1..ax) |di| outer *= region.shape[di];
+                var inner: u64 = 2; // u16 & f16 are both 2 bytes
+                for (ax + 1 .. region.rank) |di| inner *= region.shape[di];
+                const run_bytes = ax_dim * inner;
+                const grain_bytes = run_bytes / sl.grains;
+                lo_off = @as(u64, sl.lo) * grain_bytes;
+                const piece_bytes = @as(u64, sl.hi - sl.lo) * grain_bytes;
+                sliced_shape[ax] = ax_dim / sl.grains * (sl.hi - sl.lo);
+                out_per_expert = outer * piece_bytes;
+                if (outer > 1) strided = .{ .outer = @intCast(outer), .stride = run_bytes, .piece = piece_bytes };
+            }
+        }
+        _ = try plan.add(key[start.len..], sliced_shape[0..region.rank], dtype);
         // Components run (weight, scales, biases) per projection, as (trellis, suh, svh) do here.
         pieces[name.group][name.projection * 3 + name.part] = .{
             .file = file,
-            .base = std.math.add(u64, region.data_offset, region.tensor_offset) catch return error.InvalidExpertTensor,
-            .per_expert = region.tensor_bytes / region.shape[0],
+            .base = std.math.add(u64, std.math.add(u64, region.data_offset, region.tensor_offset) catch return error.InvalidExpertTensor, lo_off) catch return error.InvalidExpertTensor,
+            .per_expert = out_per_expert,
+            .per_expert_file = full_per_expert,
+            .strided = strided,
             .experts = @intCast(region.shape[0]),
         };
     }
     try plan.finish(geometry.experts, 1, false, geometry.experts);
     // A pair-major pack starts every trellis on a page of its shard, so its pools start on pages and a fill can skip the bounce.
-    const on_pages = store.tile_order == .pair_major;
+    // On-the-fly TP slicing offsets into an unsplit shard, so skip page-aligned bounce bypass.
+    const on_pages = store.tile_order == .pair_major and geometry.tp_moe_slice == null;
     const layer_spans = store.spans[@as(usize, layer) * geometry.experts * component_count ..][0 .. @as(usize, geometry.experts) * component_count];
     const cut = try pack.groupedLayerSpans(
         &plan,

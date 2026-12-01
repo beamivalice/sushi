@@ -351,6 +351,10 @@ const shared =
     \\                      Default: ~/.sushi/logs/sushi-<port>.log
     \\  --parent-pid <pid>  Shut down when process <pid> exits (for a host
     \\                        that runs sushi as its engine).
+    \\  --rank <n>          Tensor-parallel rank (overrides MLX_RANK)
+    \\  --world-size <n>    Tensor-parallel world size (overrides MLX_WORLD_SIZE)
+    \\  --tp-coord <ip:p>   JACCL coordinator address (overrides MLX_JACCL_COORDINATOR)
+    \\  --ibv-devices <p>   JACCL IBV device matrix JSON path or string (overrides MLX_IBV_DEVICES)
     \\  --no-update-check   Never ask GitHub for a newer release (a server
     \\                        otherwise checks at most once a day)
     \\  --version           Print version and exit

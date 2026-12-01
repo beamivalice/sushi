@@ -1,6 +1,10 @@
 # Static bill: the masterplan
 
-Status: the blueprint, with [the owner's seven decisions](#decisions) ruled on 2026-11-22 and written through it.
+> [!NOTE]
+> **Status: Partially Superseded Masterplan (Stages 1–7 Shipped via D97 Everywhere + #185 + #220).**
+> This document is kept as the historical design record and decision log (D1–D113). Stages 1–5 (Hy4-Flash), Stage 6 (DeepSeek-V4.1 Cooler, `1055b11d`), and Stage 7 (Qwen3.8 STQ & BF16 Cooler, `1442db7e`, `6c18dbc6`) have all shipped onto `static_bill.zig` + `bills.ledgerArch` + unified D97 measured regions (`plan_region.zig`, `ArenaHost`), while Stage 8 (`sushi memory-bill <pack>`, S6 per-GPU `BILL_MARGIN_BYTES`) remains unbuilt/deferred (note: `LOAD_SAFETY_NET_BYTES` was removed separately in `a3f2f8da`). See [As-Built / D97 Evolution](#as-built) and [engine-memory-admission.md](engine-memory-admission.md#the-ledger-a-load-on-the-static-bill).
+
+Status (historical blueprint): the blueprint, with [the owner's seven decisions](#decisions) ruled on 2026-11-22 and written through it.
 The direction is the owner's (a static, exact Cooler bill; pilot on Hy4-Flash for 1.8.0, then DeepSeek-V4.1 and
 Qwen3.8; MLX-side loads keep today's bills). This file works that direction out into mechanisms, an order of work
 and gates. It changes four things in the first outline, each with its reason, in [what changed](#changed). Two
@@ -13,6 +17,21 @@ settled. Parts 3 to 9 are the mechanism. [The build](#build) is what an agent ta
 **The foundations are written** ([part 11](#built)): the plan's pure core and the ledger, host tier, with a test
 that records, packs and replays generated forwards. An implementor wires the engine to them and does not redesign
 them; [what may not change](#fixed) is the list.
+
+<a id="as-built"></a>
+## As-Built / D97 Evolution
+
+When DeepSeek-V4.1 (`1055b11d`) and Qwen3.8 STQ/BF16 Cooler (`1442db7e`, `6c18dbc6`) joined Hy4-Flash on `static_bill`, the exact-trace packer/binder described in Sections 5, 6, and 11 was replaced uniformly across all three Cooler architectures (`bills.ledgerArch`) by **D97 Everywhere** (`plan_region` first-fit arenas for both narrow and wide executions), PR `#185` (per-model `NarrowArena` + execution suspend/resume), and PR `#220` (`Fit.takePreferCold`):
+
+| Blueprint / Stage 1–5 concept | Status in live code (`src/`) | Live replacement / current location |
+|---|---|---|
+| `plan_frame.zig`, `plan_shape.zig`, `plan_pack.zig`, `plan_binder.zig`, `plan_book.zig`, `plan_soundness_test.zig` | Deleted (`1055b11d`) | `src/tensor/plan/`: `plan_api.zig` (`Mode = { off, real, dry, narrow, wide }`, `choose`, `bound`, `Driver`), `plan_trace.zig` (flat `Recorder`/`Trace`/`Wait`), `plan_region.zig` (`Layout`, `Need`, `Fit.take`, `Fit.takePreferCold`), `arena_host.zig` (`ArenaHost`: shared wide `[H x 2 \| G]` + tail-aliasing + per-model `NarrowArena`), `sample_arena.zig`, `encode_media.zig` |
+| `hy4_bill.zig`, `plan.frame`, `plan.each`, `plan.boundaries`, `plan.hostResult` | Deleted / never created | `src/hy4flash/hy4_ledger.zig`, `src/dsv41/dsv41_bill.zig`, `src/qwen4/qwen4_bill.zig` (`ledgerTerms`); `core.into`, `core.freshOut`, `core.hostResult` (`src/tensor/core.zig`), `route.hostResult` (`src/tensor/route.zig`), `mlx.hostResult` (`src/mlx.zig`); per-arch planners `hy4_plan.zig`, `dsv41_plan.zig`, `qwen4_plan.zig` |
+| `book-<hash>.bin`, `region-<hash>-<rows>.bin`, `plan-shapes` | Deleted / superseded | `<key_hex32>.plan.bin` cached beside `manifest.bin` (`src/pipeline_manifest.zig`, `src/arch/cooler_pipelines.zig`) |
+| `src/tensor/state/` (`Rows`, `Fixed`, `Points`, `Media`) | Never created | Per-arch state owners: `src/hy4flash/hy4_state.zig` + `src/row_store.zig`, `src/dsv41/dsv41_store.zig`, `src/qwen4/qwen4_store.zig` |
+| `enterWide`, `cooler_own_caps`, `SUSHI_PLAN_TRACE` | Never created | `ArenaHost.beginWide` / `beginNarrow` -> `core.beginWide` / `beginNarrow` / `beginNarrowOn`; `dsv41_borrow.beforeForward` is gated on `static_ledger == null` (`dsv41_serving.zig`); `dsv41_wide_bytes.zig`, `transient_peak.zig`, `core.budget`, `route.budgetWide` / `liftWide` remain only for off-ledger / MLX / test paths |
+| `scripts/lint/metal-alloc`, `frame-unpaired` | Never created | `scripts/lint/` guards include `errdefer_handover.zig`, `cache_gpu_stream.zig`, `cache_room.zig`, `cooler_side_query.zig`, `double_free.zig`, `promise_active.zig`, `ceiling_raw_read.zig` |
+| Stage 8 (`sushi memory-bill <pack>`, `LOAD_SAFETY_NET_BYTES`, S6 `BILL_MARGIN_BYTES`) | Partially shipped / deferred | `LOAD_SAFETY_NET_BYTES` was removed in `a3f2f8da` ("No load net"); `sushi memory-bill <pack>` and per-GPU S6 `BILL_MARGIN_BYTES` replacement remain unbuilt/deferred (`bills.BILL_MARGIN_BYTES` stays 256 MiB) |
 
 <a id="contract"></a>
 ## 1. The contract
@@ -607,8 +626,7 @@ GPU. "A bill follows the storage in the same commit" holds throughout: a phase t
 term from the old bill in that landing. Until an arch's cutover its pool and the arena coexist; the engine's
 recorder orders work on both.
 
-**1.8.0 ships stages 0 to 5 (D17):** Hy4 on the static bill. Stages 6 to 8 are after 1.8.0; DeepSeek and Qwen serve
-on today's code and bills, and the pool with its budget machinery stays for them.
+**1.8.0 shipped stages 0 to 5 (D17); Stages 6 and 7 have since shipped too (see [As-Built / D97 Evolution](#as-built)).** In the original 1.8.0 plan, Hy4 moved onto the static bill first while DeepSeek and Qwen kept the pool and budget machinery until Stages 6–7; both Cooler architectures now run on `static_bill` + D97 `ArenaHost` as well, while MLX paths keep their dynamic bills.
 
 **Stage 0. Spikes** ([below](#spikes)). Throwaway branches; each answer lands in this file. S1 and S2 gate the
 rest: if a dry trace cannot be made equal to a real one, stop and go back to the owner.
@@ -992,6 +1010,14 @@ deleted. The hunt closes the phase.
   are `hy4_ledger.ledgerTerms`. Release config, resident, dry: 1,048,576 tokens at chunk 4,096 on 128 GB, 8,192 on
   256 GB ([engine-memory-admission](engine-memory-admission.md#the-ledger-a-load-on-the-static-bill)).
 
+| Stage | Scope | Current status |
+|---|---|---|
+| **Stage 6. DeepSeek-V4.1** | `choose` on streamed route, `Rows`/`Fixed` state owners (`dsv41_store.zig`), tail-aliased borrow (`ArenaHost`), joined rows, load-fixed chunk flags (`D4`), D97 narrow/wide arena (`dsv41_plan.zig`) | **Shipped (`1055b11d`, `6c18dbc6`)**: Cooler DeepSeek-V4.1 runs on `static_bill` (`dsv41_bill.ledgerTerms`); `dsv41_wide_bytes.zig` and `dsv41_borrow.zig` (`beforeForward` guarded by `static_ledger == null`) remain only for off-ledger / MLX / test paths |
+| **Stage 7. Qwen3.8** | Shared `trunk.zig` / `qwen4_forward.zig` on D97 (`qwen4_plan.zig`), `qwen4_store.zig` (`Rows`, alternating GDN pairs, MTP head state, `PersistentSsmGroup`), load-fixed chunk flags (`D4`), Cooler STQ & BF16 on `static_bill` (`qwen4_bill.ledgerTerms`) | **Shipped (`1442db7e`, `6c18dbc6`)**: Cooler Qwen3.8 STQ & BF16 run on `static_bill` + D97 `ArenaHost`; off-ledger cap helpers (`core.budget`, `route.budgetWide`/`liftWide`, `transient_peak.zig`) and `BILL_MARGIN_BYTES` (256 MiB) remain for MLX / off-ledger paths and until S6 |
+| **Stage 8. Before the load** | Dry load (`static` + whole model bill before weights), `sushi memory-bill <pack>` (`D6`), flat load-net removal, per-GPU S6 margin | **Partially shipped / deferred**: `LOAD_SAFETY_NET_BYTES` was removed in `a3f2f8da`; `sushi memory-bill <pack>` and per-GPU S6 `BILL_MARGIN_BYTES` measurement remain unbuilt/deferred |
+
+Original Stage 6–8 design notes (historical):
+
 **Stage 6. DeepSeek-V4.1** (after 1.8.0, D17). `choose` on the streamed route and its frames; `Rows` under `dsv41_model.Rows` (its
 `bind` is already the reserve); `Fixed` for the pending groups and DSpark; the borrow as an alias; joined rows as
 row keys; the stream's maps and scales fixed at load; the two chunk flags join DeepSeek's (D4). Deleted:
@@ -1011,8 +1037,8 @@ so the preflight is the bill itself and `LOAD_SAFETY_NET_BYTES` goes for Cooler.
 it (D6). Release pins feed `Alias.tier_gb` and `recommend_gb` in each `arch.zig` and the tier table in
 `docs/usage.md`.
 
-**What stays untouched**: GLM, MiMo, a Qwen or DeepSeek load on its MLX opt-out, and every MLX branch of
-`bills.zig`. After stage 7 that file holds MLX bills only.
+**What stays untouched**: GLM, MiMo, a Qwen or DeepSeek load on its MLX opt-out (`--*-mlx-engine` in 1.x), and every MLX branch of
+`bills.zig`.
 
 **Joining or dropping an arch.** An arch on Cooler owes, in its own folder: its frames and keys, its `choose` and
 `bound` sites, its context boundaries, its state module over the shared owners, and its lend order if it lends. It

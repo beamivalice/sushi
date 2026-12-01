@@ -321,6 +321,9 @@ pub const Model = struct {
     decode_eye_dim: usize = 0,
     /// The one-byte array a stored point's absent arrays share (`hy4_prefix.pack`), made at load.
     placeholder: ?Arr = null,
+    /// Optional override for `lmHead`'s `lm_head_nax` flag (null = false, preserving solo 1-row bits).
+    /// Callers may opt unseeded non-greedy joined ticks (`> 8` rows) into `lm_head_nax = true` via `pushRowsLmHeadNax`.
+    rows_lm_head_nax: ?bool = null,
 
     pub const Seat = struct {
         /// The parked request: its state, its points' slots and its history. Empty while a slot request holds the seat.
@@ -897,9 +900,25 @@ pub const Model = struct {
         try shareInto(&req_.last_hidden, req_.hidden_fixed);
     }
 
+    pub const RowsLmHeadNax = struct {
+        m: *Model,
+        prev: ?bool,
+
+        pub fn end(self: RowsLmHeadNax) void {
+            self.m.rows_lm_head_nax = self.prev;
+        }
+    };
+
+    /// Scoped override of `lmHead`'s `lm_head_nax` flag until `end()`.
+    pub fn pushRowsLmHeadNax(self: *Model, v: ?bool) RowsLmHeadNax {
+        const saved: RowsLmHeadNax = .{ .m = self, .prev = self.rows_lm_head_nax };
+        self.rows_lm_head_nax = v;
+        return saved;
+    }
+
     /// The head's logits [T, vocab] f32 over the normed rows `x` [T, D]: the f32 head, or its trellis bank.
     pub fn lmHead(self: *Model, o: *Ops, x: Arr) !Arr {
-        if (self.lm_head_stq) |b| return hy4_stq.apply(o, x, b);
+        if (self.lm_head_stq) |b| return hy4_stq.applyWith(o, x, b, self.rows_lm_head_nax orelse false);
         return fwd.linearF32(o, x, self.lm_head);
     }
 
@@ -2077,19 +2096,13 @@ pub const Model = struct {
                 return fwd.headNorm(ops, x, m.head_mix, @intCast(m.config.hc_mult), m.config.hc_eps, m.config.eps, m.final_norm);
             }
         }.rows;
-        const logits = struct {
-            fn of(m: *Model, ops: *Ops, x: Arr) !Arr {
-                if (m.lm_head_stq) |b| return hy4_stq.apply(ops, x, b);
-                return fwd.linearF32(ops, x, m.lm_head);
-            }
-        }.of;
         const all = if (self.tap != null or readout == .all) try head_in(self, &o, hs) else null;
         if (self.tap) |tp| try tp.input(tp.ctx, c.layers, .head_in, all.?);
         return switch (readout) {
             .none => mlx.mlx_array_new(),
-            .all => o.result(try logits(self, &o, all.?)),
+            .all => o.result(try self.lmHead(&o, all.?)),
             // The read row on its own, as with no tap: a product over one row need not round as one over T.
-            .last => o.result(try logits(self, &o, try head_in(self, &o, try o.slice(hs, 0, t - 1, t)))),
+            .last => o.result(try self.lmHead(&o, try head_in(self, &o, try o.slice(hs, 0, t - 1, t)))),
             .hidden_last => o.result(try head_in(self, &o, try o.slice(hs, 0, t - 1, t))),
         };
     }
@@ -3284,14 +3297,19 @@ pub const Model = struct {
         var w: usize = 2;
         while (w <= cap) : (w += 1) {
             for (0..w) |i| segs[i] = .{ .request = &reqs[i], .id = 0 };
-            for ([_]bool{ false, true }) |grouped| {
-                self.warm_grouped = grouped;
-                defer self.warm_grouped = false;
-                if (self.experts) |e| e.beginForward();
-                defer if (self.experts) |e| e.finishForward(w);
-                const out = try self.extendRows(segs[0..w]);
-                defer _ = mlx.mlx_array_free(out);
-                try mlx.check(mlx.mlx_array_eval(out));
+            for ([_]bool{ false, true }) |nax| {
+                if (nax and (w <= @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) or !exl3.kernels.gemmNaxOn())) continue;
+                const push = self.pushRowsLmHeadNax(if (nax) true else null);
+                defer push.end();
+                for ([_]bool{ false, true }) |grouped| {
+                    self.warm_grouped = grouped;
+                    defer self.warm_grouped = false;
+                    if (self.experts) |e| e.beginForward();
+                    defer if (self.experts) |e| e.finishForward(w);
+                    const out = try self.extendRows(segs[0..w]);
+                    defer _ = mlx.mlx_array_free(out);
+                    try mlx.check(mlx.mlx_array_eval(out));
+                }
             }
         }
     }
@@ -3373,7 +3391,7 @@ pub const Model = struct {
                 try drafter.draftBatch(self, req_ptrs[0..slots], t1s[0..slots], n_use, drafts[0..slots]);
                 for (drafts[0..slots]) |*d| d.deinit();
             }
-            var templates: [20][max_g]u16 = undefined;
+            var templates: [hy4_plan.max_group_templates][max_g]u16 = undefined;
             const n_tpl = hy4_plan.groupWidthTemplates(@as(usize, self.config.dfly.draft), cap, slots, &templates);
             for (templates[0..n_tpl]) |tpl| for (tpl[0..slots]) |tw| if (tw >= 2 and tw <= fwd.verify_rows_max) {
                 seen_w |= @as(u32, 1) << @intCast(tw);
@@ -3705,11 +3723,14 @@ pub const Model = struct {
             // Each width a readout takes: a verify block's, and a joined tick's up to what the load's logits blocks hold.
             var rows: c_int = 2;
             while (rows <= @max(fwd.verify_rows_max, self.logits_rows)) : (rows += 1) {
-                var o: Ops = .{ .s = self.s };
-                defer o.deinit();
-                const x = try o.slot();
-                try mlx.check(mlx.mlx_zeros(x, &[_]c_int{ rows, bank.inDim() }, 2, .float32, self.s));
-                try mlx.check(mlx.mlx_array_eval(try hy4_stq.apply(&o, x.*, bank)));
+                for ([_]bool{ false, true }) |nax| {
+                    if (nax and (rows <= exl3.project_rows.PROJECT_ROWS_MAX or !exl3.kernels.gemmNaxOn())) continue;
+                    var o: Ops = .{ .s = self.s };
+                    defer o.deinit();
+                    const x = try o.slot();
+                    try mlx.check(mlx.mlx_zeros(x, &[_]c_int{ rows, bank.inDim() }, 2, .float32, self.s));
+                    try mlx.check(mlx.mlx_array_eval(try hy4_stq.applyWith(&o, x.*, bank, nax)));
+                }
             }
         }
     }
@@ -5323,4 +5344,22 @@ test "hy4 writeFixed and openFrom reject null, rank-mismatched, rank>4, and out-
     try m.openFrom(&st, z);
     try std.testing.expect(st.open_buf != null);
     try std.testing.expect(st.open == null);
+}
+
+test "hy4 model: pushRowsLmHeadNax scopes rows_lm_head_nax override and restores prior state" {
+    var m: Model = undefined;
+    m.rows_lm_head_nax = null;
+    try std.testing.expectEqual(@as(?bool, null), m.rows_lm_head_nax);
+    {
+        const p1 = m.pushRowsLmHeadNax(true);
+        defer p1.end();
+        try std.testing.expectEqual(@as(?bool, true), m.rows_lm_head_nax);
+        {
+            const p2 = m.pushRowsLmHeadNax(false);
+            defer p2.end();
+            try std.testing.expectEqual(@as(?bool, false), m.rows_lm_head_nax);
+        }
+        try std.testing.expectEqual(@as(?bool, true), m.rows_lm_head_nax);
+    }
+    try std.testing.expectEqual(@as(?bool, null), m.rows_lm_head_nax);
 }

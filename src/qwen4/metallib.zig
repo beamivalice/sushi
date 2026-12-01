@@ -170,12 +170,12 @@ const hc_du_params = [_]ParamSpec{
     .{ .name = "HC", .kind = .fc_int, .ints = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } },
     .{ .name = "H", .kind = .fc_int },
     .{ .name = "R", .kind = .fc_int },
-    .{ .name = "ROWS", .kind = .fc_int, .ints = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } },
+    .{ .name = "ROWS", .kind = .ct_int, .ints = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } },
     .{ .name = "NROWS", .kind = .fc_int },
 };
 
 pub const specs: []const KernelSpec = &.{
-    // ── gdn_decode.zig (4 SIMD kernels) ──
+    // ── gdn_decode.zig (6 SIMD kernels) ──
     .{
         .name = "sushi_gdn_decode_recur",
         .header = trunk.GDN_KERNEL_HEADER,
@@ -280,6 +280,68 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "DV", .kind = .ct_int, .ints = &.{128} },
             .{ .name = "C", .kind = .fc_int },
             .{ .name = "NT", .kind = .fc_int, .ints = &.{ 1024, 2048 } },
+            .{ .name = "SPLIT", .kind = .ct_int, .ints = &.{1} },
+            .{ .name = "CAP", .kind = .fc_int, .ints = &.{ 2, 4, 9 } },
+            .{ .name = "TL", .kind = .fc_int },
+            .{ .name = "SWISH", .kind = .fc_int, .ints = &.{ 0, 1 } },
+            .{ .name = "AL", .kind = .io_dtype, .dtypes = &bf_f32 },
+        },
+        .fc_filter = gdnDecodeSeqFilter,
+    },
+    .{
+        .name = "sushi_gdn_decode_fold",
+        .header = trunk.GDN_KERNEL_HEADER,
+        .source = gdn_dec.K1_FOLD_SOURCE,
+        .inputs = &(gdn_dec_ins ++ [_]InputSlot{
+            .{ .name = "z", .ty = par("T") },
+            .{ .name = "norm_w", .ty = par("T") },
+            .{ .name = "eps", .ty = fix(.float32), .scalar = true },
+        }),
+        .outputs = &.{
+            .{ .name = "gated", .ty = par("T") },
+            .{ .name = "conv_out", .ty = par("T") },
+            .{ .name = "state_out", .ty = par("StT") },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "StT", .kind = .ct_dtype, .dtypes = &bf_f32 },
+            .{ .name = "GATE_F32", .kind = .fc_int, .ints = &.{ 0, 1 } },
+            .{ .name = "HK", .kind = .fc_int },
+            .{ .name = "HV", .kind = .fc_int },
+            .{ .name = "DK", .kind = .ct_int, .ints = &.{128} },
+            .{ .name = "DV", .kind = .ct_int, .ints = &.{128} },
+            .{ .name = "C", .kind = .fc_int },
+            .{ .name = "NT", .kind = .ct_int, .ints = &.{ 256, 512 } },
+            .{ .name = "SWISH", .kind = .fc_int, .ints = &.{ 0, 1 } },
+            .{ .name = "AL", .kind = .io_dtype, .dtypes = &bf_f32 },
+        },
+        .fc_filter = gdnDecodeRecurFilter,
+    },
+    .{
+        .name = "sushi_gdn_verify_fold_nocap",
+        .header = trunk.GDN_KERNEL_HEADER,
+        .source = gdn_dec.K1S_FOLD_NOCAP_SOURCE,
+        .inputs = &(gdn_dec_ins ++ [_]InputSlot{
+            .{ .name = "z", .ty = par("T") },
+            .{ .name = "norm_w", .ty = par("T") },
+            .{ .name = "eps", .ty = fix(.float32), .scalar = true },
+        }),
+        .outputs = &.{
+            .{ .name = "gated", .ty = par("T") },
+            .{ .name = "conv_out", .ty = par("T") },
+            .{ .name = "state_out", .ty = par("StT") },
+            .{ .name = "conv_in", .ty = par("T") },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "StT", .kind = .ct_dtype, .dtypes = &bf_f32 },
+            .{ .name = "GATE_F32", .kind = .fc_int, .ints = &.{ 0, 1 } },
+            .{ .name = "HK", .kind = .fc_int },
+            .{ .name = "HV", .kind = .fc_int },
+            .{ .name = "DK", .kind = .ct_int, .ints = &.{128} },
+            .{ .name = "DV", .kind = .ct_int, .ints = &.{128} },
+            .{ .name = "C", .kind = .fc_int },
+            .{ .name = "NT", .kind = .ct_int, .ints = &.{ 256, 512 } },
             .{ .name = "SPLIT", .kind = .ct_int, .ints = &.{1} },
             .{ .name = "CAP", .kind = .fc_int, .ints = &.{ 2, 4, 9 } },
             .{ .name = "TL", .kind = .fc_int },

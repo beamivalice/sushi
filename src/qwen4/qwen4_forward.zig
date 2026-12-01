@@ -1051,6 +1051,7 @@ pub fn mtpMoeRows(self: *Trunk, x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx
     if (mw.shared_expert_gate == .absent or qwen4Standin().moe_shared) return self.moeMLP(x, mw);
     var routed = mw.*;
     routed.shared_expert_gate = .absent;
+    routed.shared_gate_vec = .{ .ctx = null };
     const expert_sum = try self.moeMLP(x, &routed);
     defer _ = mlx.mlx_array_free(expert_sum);
     const down = (try self.moeSharedDown(.mtp_rows, x, mw, &.{})).?;
@@ -1222,8 +1223,10 @@ pub fn qwen4MtpForwardBatched(
                 defer pre.deinit();
                 const ao = try qwen4AttnWith(self, slot_ptrs[i], pre.mixed, fa, &r.st.entry, li, @intCast(r.st.seq_offset), r.st.pos_base, 1, seqs[i], seqs[i] > 1);
                 defer _ = mlx.mlx_array_free(ao);
-                h_i = try qwen4_hc.hcWrite(self, h_i, ao, pre.inj, 1, seqs[i]);
-                const pre2 = try qwen4_hc.hcRead(self, h_i, &lw.hc_mlp.?, 1, seqs[i]);
+                var slot_pending: ?HcPending = null;
+                defer if (slot_pending) |*pd| pd.deinit();
+                try qwen4_hc.hcWriteOrDefer(self, &h_i, ao, pre.inj, 1, seqs[i], lw.hc_mlp.?.inject_flat, &slot_pending);
+                const pre2 = try qwen4_hc.hcReadPending(self, &h_i, &lw.hc_mlp.?, 1, seqs[i], &slot_pending);
                 mlp_mix[i] = pre2.mixed;
                 mlp_inj[i] = pre2.inj;
                 h_parts[i] = h_i;
@@ -1397,36 +1400,39 @@ fn qwen4MtpForwardSlot(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_p
         defer endMropeChunk(&ctx);
         const li: u32 = cfg.num_hidden_layers;
         const lw = &m.layer;
+        var pending: ?HcPending = null;
+        defer if (pending) |*pd| pd.deinit();
         {
-            var pre = try qwen4_hc.hcRead(self, h, &lw.hc_attn.?, batch, seq_len);
+            var pre = try qwen4_hc.hcReadPending(self, &h, &lw.hc_attn.?, batch, seq_len, &pending);
             defer pre.deinit();
             const attn_out = switch (lw.attn) {
                 .full => |*fa| try qwen4AttnWith(self, &ctx, pre.mixed, fa, live.entry, li, @intCast(live.seq_offset.*), live.pos_base.*, batch, seq_len, is_prefill),
                 .linear => return error.MtpLayerNotAttention,
             };
             defer _ = mlx.mlx_array_free(attn_out);
-            h = try qwen4_hc.hcWrite(self, h, attn_out, pre.inj, batch, seq_len);
+            try qwen4_hc.hcWriteOrDefer(self, &h, attn_out, pre.inj, batch, seq_len, lw.hc_mlp.?.inject_flat, &pending);
         }
         {
-            var pre2 = try qwen4_hc.hcRead(self, h, &lw.hc_mlp.?, batch, seq_len);
+            var pre2 = try qwen4_hc.hcReadPending(self, &h, &lw.hc_mlp.?, batch, seq_len, &pending);
             defer pre2.deinit();
             const mlp_out = switch (lw.mlp) {
                 .moe => |*mw| try self.moeMLP(pre2.mixed, mw),
                 .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
             };
             defer _ = mlx.mlx_array_free(mlp_out);
-            h = try qwen4_hc.hcWrite(self, h, mlp_out, pre2.inj, batch, seq_len);
+            try qwen4_hc.hcWriteOrDefer(self, &h, mlp_out, pre2.inj, batch, seq_len, .{ .ctx = null }, &pending);
         }
         qwen4MtpAdvance(live.cache, live.seq_offset, seq_len);
 
         // History append wants the KV/QSA update and nothing else: at wide widths (`appendHistory`)
         // the caller immediately discards `stream`, so drop `h` inside the wide scope without a fixed copy.
         if (project == .none) {
-            if (ex.plans) |p| {
-                if (seq_len > verify_max) {
-                    _ = mlx.mlx_array_free(h);
-                    h = .{ .ctx = null };
-                } else {
+            if (ex.plans != null and seq_len > verify_max) {
+                _ = mlx.mlx_array_free(h);
+                h = .{ .ctx = null };
+            } else {
+                try qwen4_hc.hcFlush(self, &h, batch, seq_len, &pending);
+                if (ex.plans) |p| {
                     try qwen4_plan.keepInFixedSlice(&p.mtp_stream_fixed[slot_idx], &p.mtp_stream_turn[slot_idx], &h, 1, self.s);
                 }
             }
@@ -1436,6 +1442,7 @@ fn qwen4MtpForwardSlot(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_p
         // instead of S. Same values as slicing the outputs afterwards.
         var out_seq: c_int = seq_len;
         if ((project == .last_row or project == .mixed_last_row) and seq_len > 1) {
+            if (batch != 1) try qwen4_hc.hcFlush(self, &h, batch, seq_len, &pending);
             const hs = mlx.getShape(h);
             var h_last = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(h_last);
@@ -1450,12 +1457,26 @@ fn qwen4MtpForwardSlot(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_p
                 3,
                 self.s,
             ));
+            if (pending) |*pd| {
+                const osh = mlx.getShape(pd.out);
+                var out_last = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(out_last);
+                try mlx.check(mlx.mlx_slice(&out_last, pd.out, &[_]c_int{ 0, seq_len - 1, 0 }, 3, &[_]c_int{ osh[0], seq_len, osh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
+                const ish = mlx.getShape(pd.inj);
+                var inj_last = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(inj_last);
+                try mlx.check(mlx.mlx_slice(&inj_last, pd.inj, &[_]c_int{ 0, seq_len - 1, 0, 0 }, 4, &[_]c_int{ ish[0], seq_len, ish[2], ish[3] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, self.s));
+                _ = mlx.mlx_array_free(pd.out);
+                _ = mlx.mlx_array_free(pd.inj);
+                pd.out = out_last;
+                pd.inj = inj_last;
+            }
             _ = mlx.mlx_array_free(h);
             h = h_last;
             out_seq = 1;
         }
 
-        const mix = try qwen4_hc.hcRead(self, h, &m.mixer, batch, out_seq);
+        const mix = try qwen4_hc.hcReadPending(self, &h, &m.mixer, batch, out_seq, &pending);
         if (mix.inj.ctx != null) _ = mlx.mlx_array_free(mix.inj);
         // Rerank draft: the mixer output IS the answer. Skipping
         // `lmHeadProject` here is the whole point — the 248320-wide 8-bit
@@ -2419,7 +2440,9 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         if (ctx.arch_ctx.qwen4.capture_stream_all) |target| try capturePrefillHidden(self.s, target, h, true);
         // On this arch the spec "hidden" IS the pre-mixer stream: the MTP head
         // consumes `[B, L, hc*hidden]`, never the mixed 2560 (vLLM/SGLang).
-        const settle = !ctx.arch_ctx.qwen4.verify_rows;
+        // Settle only chunked prefill so its large chunk releases before `lm_head`;
+        // 1-row capture and verify rows skip the mid-forward GPU drain.
+        const settle = is_prefill and !ctx.arch_ctx.qwen4.verify_rows;
         if (ctx.capture_hidden) |target| {
             try capturePrefillHiddenLast(self.s, target, h, settle);
         }

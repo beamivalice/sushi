@@ -10,8 +10,11 @@ without it. An arch added later joins the list in the landing that adds it.
 
 ## The rules
 
-- `src/arch/registry.zig` is the only file outside `src/<arch>/` that names an architecture: one entry per arch, marked
-  `// arch:<name>`.
+- `src/arch/registry.zig` is the primary architecture registry outside `src/<arch>/`: one entry per arch, marked
+  `// arch:<name>`. Test roots (`src/tests_host.zig`, `src/tests_cooler.zig`, `src/tests_prefix_cache.zig`) also hold
+  `// arch:<name>` lines stripped by `tests/test_arch_drop.sh`; `build.zig` lists the arch folders in `test_domains`,
+  `test_dirs`, `TestModel`, and explicit `AloneTest` / `TestRef` entries; and `src/tests_server.zig` and
+  `src/tests_encoder_host.zig` import `dsv41/...` and `hy4flash/...` test helpers directly.
 - `src/<arch>/arch.zig` is the arch's only public face. It declares `model_types`, `Config`, `Model`, the operations
   the dispatch files call (`init`, `deinit`, `resetCache`, `warmup`, `forward`, ...), the slot `bill` (its
   `<arch>_bill.zig`), the slot `sched` (its `<arch>_sched.zig`), and the slots `packs` and `flags`.
@@ -42,8 +45,9 @@ without it. An arch added later joins the list in the landing that adds it.
   The QSA history the prefix cache and the SSD tier keep on SSM entries and checkpoints is `arch/prefix.zig`'s `aux`;
   the kernel arms shared code sizes by (the batched gather admission caps a batch's KV by, a slot's score bank, the
   env reads warmed at startup, the diagnostic MoE stand-ins) are `arch/kernels.zig`, asked by the config's arch (the
-  stand-ins and env reads by every built arch). No `Trunk` field names an arch, and `trunk.zig` re-exports no arch module's names; MiMo's three
-  `ForwardCtx` fields (`verify_rows`, `batch_rows`, `batch_row_offsets`) are the last to move into `arch_ctx`.
+  stand-ins and env reads by every built arch). No `Trunk`, `ForwardCtx`, or `Slot` field names an arch, and `trunk.zig`
+  re-exports no arch module's names (`mimo2`'s `verify_rows`, `batch_rows`, and `batch_row_offsets` live in
+  `src/mimo2/mimo2_state.zig` `Ctx`).
 - **The trunk archs' hooks.** `initTrunk` fills the state last, through `arch_state.initState`: the config's arch's
   `State.init` gets `InitArgs` (allocator, config, weights, name prefix, stream, the trunk's owned arrays) and returns
   a streamed load's expert engine; nothing after it can fail. The lm head's argmax-only readout asks
@@ -85,8 +89,9 @@ without it. An arch added later joins the list in the landing that adds it.
   holds the archs whose flag was given, each load stamps only its own, a model of another arch loads as it would and its
   load names the flag, and `main` pins each given flag's setting). A load's side is one decision for every arch,
   `cooler_side.sideOf` (the opt-out, then the arch's gap, then a test's side; lint `cooler-side-query`), and its stream
-  is `cooler_side.stream`. `cooler_own_caps` with `coolerRestCap` (an arch that installs its forwards' pool caps itself and the cap a
-  request's end leaves; without them `arch/cooler.zig` trims to the transient bill and caps nothing), `cooler_contract` (the fixtures and the arch's own reads the shared Sushi Cooler contract runs on). The `load` slot (`arch/load.zig`) beside its
+  is `cooler_side.stream`. Every Cooler arch now serves on `bills.ledgerArch` with `arch/cooler.zig` `restCap == 0`
+  (no `cooler_own_caps` / `coolerRestCap` hooks remain), and declares `cooler_contract` (the fixtures and the arch's
+  own reads the shared Sushi Cooler contract runs on). The `load` slot (`arch/load.zig`) beside its
   `weights` and `residentLoadBytes`: `drafterOff`, `stageDrafter`, `prepareDrafter`, `loadDflash`, `bindDflash`,
   `dflashRowBounds(min, max, drafter_block)`, `logLoad`, `logDflashReady`, `warmUbench`, which `model_load.zig` calls by the
   config's arch; `bindDflash` returns whether the arch takes the drafter (an error is a bind that failed), and the refusal that
@@ -99,7 +104,7 @@ without it. An arch added later joins the list in the landing that adds it.
   that two archs once borrowed from one is named by capability and lives in `src/` (`mlx_ops.zig`: the eager-graph `Ops`).
 - **The seam guard** (`arch_state.zig`, at compile time) covers `Trunk`, `ForwardCtx` and `Slot` only, not `Generator`,
   `LoadedModel` or `ModelConfig`. A field there fails the build when it holds a registered arch's name stem (`glm`,
-  `dsv`, `qwen`, `mimo`) or, as whole `_`-separated words, one of the `seam_terms` on that arch's registry line (qwen4:
+  `dsv`, `qwen`, `hy4flash`, `mimo`) or, as whole `_`-separated words, one of the `seam_terms` on that arch's registry line (qwen4:
   `qsa`, `gdn`, `ple`, `compiled_hc`), and is not on the allowlist; a listed field that is gone fails too. The list is
   empty: the seam is done for these three handles. A term names a concept only that arch owns, never a
   shared one (`hc_mean`).
@@ -175,7 +180,7 @@ without it. An arch added later joins the list in the landing that adds it.
   lists every registered type, enabled or not (`registry.registered_model_types`, from each registry line's own
   `model_types` and `gate_rank`, its place in the gate's refusal text, so a left-out arch's files are never read); a test of one arch skips when `registry.ofModelType` says the build left it out. Shared parse code calls those, never a type name.
 - **The guest line.** A registry line's `guest` says whether a host may route the arch's model types to this release
-  line (false for an unsupported arch such as MiMo, which is still served). `registry.guest_model_types`, the built archs
+  line (false for `mimo2` and `hy4flash`, which are still served). `registry.guest_model_types`, the built archs
   marked `guest` in `gate_rank` order, is the `model_types` of `sushi --guest-manifest`; a new arch decides its `guest`
   on its registry line.
 - A shared file only one arch uses moves into that arch's folder. A shared file a shared engine path also reaches stays
@@ -187,13 +192,14 @@ without it. An arch added later joins the list in the landing that adds it.
    forward, config parse and refusals, bills, drafter, prefix/SSD codec parts, media, kernels only it uses, its tests
    and fixtures.
 2. One entry in `src/arch/registry.zig`, marked `// arch:<arch>`. Its `arch.zig` tests run with the registry's.
-   The test files of its folder are listed in `src/<arch>/arch_tests.zig`, which the registry line reaches as `tests`,
-   one `@import("<file>.zig"),` a line: `pub const tests = .{ ... }` for the MLX root `src/tests.zig`, and `pub const
-   host_tests = .{ ... }` for the MLX-free files of `src/tests_host.zig` (leave it out when there are none). Both roots
-   walk the registry's enabled archs, so no shared file names the folder; `build.zig` reads `host_tests` as text,
-   hence the one-import-a-line form, and a host file sits in the arch's folder (no `/` in its import). A host file must
-   stay out of `tests`. The lists are not in `arch.zig`: a test file reaches engine helpers by path, which the
-   arch-slice build refuses.
+   The test files of its folder are listed in `src/<arch>/arch_tests.zig`, one `@import("<file>.zig"),` a line:
+   `pub const tests = .{ ... }` for the arch's own MLX domain root (`src/tests_<arch>.zig`, one of the 12 `test_domains`
+   in `build.zig`; `src/tests.zig` is now strictly the `load` domain root for `test-load`), and `pub const host_tests =
+   .{ ... }` for the MLX-free files reached via `// arch:<arch>` in `src/tests_host.zig` (leave it out when there are
+   none). `build.zig` reads `host_tests` and `arch_tests.zig` as text, hence the one-import-a-line form, and a host file
+   sits in the arch's folder (no `/` in its import). A host file must stay out of `tests`. The lists are not in
+   `arch.zig`: a test file reaches engine helpers by path, which the arch-slice build refuses. Any cross-cutting
+   cooler/prefix-cache tests also add `// arch:<arch>` lines in `src/tests_cooler.zig` / `src/tests_prefix_cache.zig`.
 3. Its packs: the `packs` rows in its `arch.zig`, the tier table and recommended launch in [usage](usage.md), the
    README pack line (the CLAUDE.md "Adding a pack" rule).
 4. Its docs, prefixed `<arch>-`: at least `<arch>-arch.md`; their rows in CLAUDE.md's docs index and in
@@ -202,8 +208,9 @@ without it. An arch added later joins the list in the landing that adds it.
 5. Its live tests in `tests/<arch>/`, their rows in `tests/CLAUDE.md`, its pack-tier env in [testsuite](testsuite.md).
 6. `NOTICE` for any kernel it ports.
 7. The arch joins `DROPPABLE` in `tests/test_arch_drop.sh` in the same landing.
-8. `build.zig` names its folder in `test_dirs` and its `-Dmodel` value in `TestModel`: without them its MLX tests
-   join no bucket and never run, filtered or not.
+8. `build.zig` names its folder in `test_dirs`, adds a domain entry in `test_domains` (with its `src/tests_<arch>.zig`
+   root), and adds its `-Dmodel` value in `TestModel`: without them its MLX tests join no bucket and never run, filtered
+   or not.
 
 ## What an arch's `arch.zig` and slot modules offer shared code
 
@@ -255,13 +262,16 @@ frames and keys, its `choose` and `bound` sites, its context boundaries, its sta
 lend order if it lends, and its `bill` slot's `ledgerTerms` (a request's bill in closed form over its reach, which the
 ledger reads through the registry) with the state rates they read. It owes shared code nothing: no other hook in
 `bills.zig`, no term, no cap. Dropping one deletes its folder and its registry line; the ledger, the plan module and
-the owners do not name it. Hy4-Flash is the first (`hy4flash/hy4_ledger.zig`); DeepSeek-V4.1 and Qwen3.8 join at
-stages 6 and 7, on `bills.zig`'s hooks until then.
+the owners do not name it. All three Cooler architectures — Hy4-Flash (`hy4flash/hy4_ledger.zig`), DeepSeek-V4.1
+(`dsv41/dsv41_bill.zig`, `dsv41_plan.zig`), and Qwen3.8 (`qwen4/qwen4_bill.zig`, `qwen4_plan.zig`) — implement
+`ledgerTerms` and serve on `bills.ledgerArch` (with `dsv41_bill.zig` and `qwen4_bill.zig` keeping legacy `archHook`
+terms only for their MLX routes).
 
 ## Dropping an architecture
 
 `tests/test_arch_drop.sh` proves a drop compiles before anyone makes it: for each arch it takes, in a temporary
-worktree of HEAD, it deletes `src/<arch>/` and the `// arch:<arch>` registry lines, then runs `zig build`,
+worktree of HEAD, it deletes `src/<arch>/` and the `// arch:<arch>` lines across `src/arch/registry.zig`,
+`src/tests_host.zig`, `src/tests_cooler.zig`, and `src/tests_prefix_cache.zig`, then runs `zig build`,
 `zig build test-build` (every test binary compiles) and `zig build test-host` with `-Darchs=<the rest>` (Debug), and
 `tests/test_doc_links.sh`. Deleting the folder is the real
 check: with the folder present, `-Darchs` alone still resolves a stray import. No GPU, no model, no lock; it obeys the
@@ -269,7 +279,7 @@ QUIET marker like any build. Before any drop it checks that each registry entry 
 folder. `DROP_TRY=<arch>` runs the same check for an arch not in the list (a stray reference fails it in seconds),
 `DROP_KEEP=1` keeps the worktrees.
 
-It takes every arch in `DROPPABLE` (mimo2, dsv41, glm5 and qwen4 today) by default, and with `--since <ref>` only those
+It takes every arch in `DROPPABLE` (`mimo2`, `dsv41`, `glm5`, `qwen4`, and `hy4flash`) by default, and with `--since <ref>` only those
 whose folder `src/<arch>/` changed after that commit: the run a series' end and a version bump owe
 ([testsuite](testsuite.md#what-a-change-runs)). `--plan` prints the choice and builds nothing. It runs locally, never
 on CI. The jobs are independent (a worktree each, an install directory each), so they all run at once and a stop of the
@@ -285,8 +295,9 @@ archs that declare something is empty in a build with none: `UnionOf` in `arch/d
 `src/<name>/arch.zig` as a module of its own, with `build_options`, `sushi_exl3` and `arch_host` (here
 `arch_host_stub.zig`) as its only imports, and walks its public declarations (`src/arch/slice_check.zig`). Zig reads a
 module only inside its root folder, so every `../` import of an engine file is an error; what the folder needs of the
-engine goes through `arch_host`. Nothing links or runs. Until an arch's S4 stage lands the step fails on the first stray
-import (one error is shown at a time); `tests/test_arch_slice.sh` pins both outcomes on probe folders. The test lists
+engine goes through `arch_host`. Nothing links or runs. All five production `src/<arch>/arch.zig` files still carry
+`../` imports (S4 is not yet landed for them), so `arch-slice` currently fails on the first stray import;
+`tests/test_arch_slice.sh` pins both outcomes on probe folders. The test lists
 are in `arch_tests.zig`, outside the slice's module graph, so a test file may reach the engine by path.
 
 A passing drop of one arch costs about 2.7 minutes on the M5 Max (cold `.zig-cache`, warm global cache,
@@ -298,9 +309,9 @@ A drop is one commit that removes:
 - `src/<arch>/` (its fixtures go with it), its registry entry (its packs and flags go with the folder), and its
   `tests/guards/lint.allow` entries (lint fails an entry whose file is gone; the drop test removes them). A shared test
   never names an arch's own types: one that does belongs in `src/<arch>/`;
-- what `build.zig` still names for the arch (`test_dirs`, `TestModel`) until
-  those leave the shared files; its test lists leave with its `arch_tests.zig` and registry line, and `src/tests.zig` and `src/tests_host.zig`
-  name no arch folder;
+- what `build.zig` still names for the arch (`test_domains`, `test_dirs`, `TestModel`, and any `AloneTest`/`TestRef`
+  entries), its `// arch:<name>` lines in `src/tests_host.zig`, `src/tests_cooler.zig`, and `src/tests_prefix_cache.zig`
+  (plus its `src/tests_<arch>.zig` root and any direct test imports in `src/tests_server.zig` / `src/tests_encoder_host.zig`);
 - its sections of `src/fixtures/model-configs/parsed.pins`: the pins test skips a case whose arch is not built, so they
   stay behind as dead entries;
 - `tests/<arch>/`, its rows in `tests/CLAUDE.md`, its pack-tier env in [testsuite](testsuite.md);

@@ -45,6 +45,7 @@ const tool_calls_mod = @import("tool_calls.zig");
 const tool_schema = @import("tool_schema.zig");
 const stop_sequences = @import("stop_sequences.zig");
 const reply_mod = @import("reply.zig");
+const reply_stream = @import("reply_stream.zig");
 const tool_reading = @import("tool_reading.zig");
 const request_fields = @import("request_fields.zig");
 const responses_mod = @import("responses.zig");
@@ -3425,51 +3426,65 @@ test "format corpus: a continued turn holding only its thought ends where the fa
     }
 }
 
-/// Streams the thought in `raw` one byte at a time the way each chat stream path
-/// does and returns (tools path, no-tools path) deltas joined.
+fn driveReplyStream(allocator: std.mem.Allocator, cfg: reply_stream.Config, tokens: []const []const u8) ![2][]u8 {
+    var rs = reply_stream.ReplyStream.init(cfg);
+    defer rs.deinit(allocator);
+    var reasoning = std.ArrayList(u8).empty;
+    errdefer reasoning.deinit(allocator);
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    const collect = struct {
+        fn add(a: std.mem.Allocator, r: *std.ArrayList(u8), c: *std.ArrayList(u8), evs: []const reply_stream.Event) !void {
+            for (evs) |ev| switch (ev) {
+                .reasoning_delta => |d| try r.appendSlice(a, d),
+                .content_delta => |d| try c.appendSlice(a, d),
+                .reasoning_close, .budget_exhausted, .tool_beat => {},
+            };
+        }
+    }.add;
+
+    for (tokens) |tt| {
+        try collect(allocator, &reasoning, &out, try rs.pushChunk(allocator, null, tt, false));
+    }
+    if (rs.armsWait()) {
+        try collect(allocator, &reasoning, &out, try rs.pushChunk(allocator, null, "", true));
+    }
+    try collect(allocator, &reasoning, &out, try rs.drainTail(allocator, null));
+    if (rs.gated_stream) {
+        var gs = try rs.settleGated(allocator, null, null, "stop", null);
+        defer gs.deinit(allocator);
+        try collect(allocator, &reasoning, &out, gs.events);
+    }
+    const r = try reasoning.toOwnedSlice(allocator);
+    errdefer allocator.free(r);
+    return .{ r, try out.toOwnedSlice(allocator) };
+}
+
+fn streamByteTokens(allocator: std.mem.Allocator, cfg: reply_stream.Config, opener: ?[]const u8, body: []const u8) ![2][]u8 {
+    var toks = std.ArrayList([]const u8).empty;
+    defer toks.deinit(allocator);
+    if (opener) |o| if (o.len > 0) try toks.append(allocator, o);
+    for (0..body.len) |i| try toks.append(allocator, body[i .. i + 1]);
+    return driveReplyStream(allocator, cfg, toks.items);
+}
+
+/// Streams the thought in `raw` one byte at a time through `ReplyStream` and returns (tools path, no-tools path) deltas joined.
 fn streamThought(allocator: std.mem.Allocator, raw: []const u8, opened: bool) ![2][]u8 {
     const close_at = think_tags.indexOfThinkCloseTag(.text, raw, 0).?.pos;
     const through_close = raw[0 .. close_at + "</think>".len];
+    const tools = try streamByteTokens(allocator, .{ .reading = .text, .prompt_opened_think = opened, .enable_thinking = !opened, .has_tools = true }, null, through_close);
+    defer allocator.free(tools[1]);
+    errdefer allocator.free(tools[0]);
 
-    // Tools path: the open block's split, settled, then the closed split's rest.
-    var tools = std.ArrayList(u8).empty;
-    errdefer tools.deinit(allocator);
-    var streamed: usize = 0;
-    for (1..through_close.len + 1) |i| {
-        const buf = through_close[0..i];
-        const split = think_tags.splitThinkBlock(.text, buf, true, opened);
-        const rc = split.reasoning_content orelse continue;
-        const closed = i == through_close.len;
-        const ready = if (closed) rc else think_tags.settledReasoning(.text, rc);
-        if (think_tags.unstreamedReasoning(ready, streamed)) |fresh| {
-            try tools.appendSlice(allocator, fresh);
-            streamed = ready.len;
-        }
-    }
-
-    // No-tools path: raw thought bytes flushed from a buffer that keeps what may not ship yet.
-    var plain = std.ArrayList(u8).empty;
-    errdefer plain.deinit(allocator);
     const body_from: usize = if (!opened and std.mem.startsWith(u8, raw, "<think>")) "<think>".len else 0;
-    var pending = std.ArrayList(u8).empty;
-    defer pending.deinit(allocator);
-    var shipped = false;
-    const body = raw[body_from .. close_at + "</think>".len];
-    for (body, 1..) |byte, n| {
-        try pending.append(allocator, byte);
-        if (think_tags.thoughtClose(.text, pending.items, n == body.len)) |close| {
-            try plain.appendSlice(allocator, think_tags.closedThoughtDelta(pending.items[0..close.pos], shipped));
-            break;
-        }
-        const flush = think_tags.openThoughtFlush(.text, pending.items, shipped);
-        const delta = pending.items[flush.skip..][0..flush.ship];
-        if (delta.len > 0) shipped = true;
-        try plain.appendSlice(allocator, delta);
-        const keep = pending.items[flush.skip + flush.ship ..];
-        std.mem.copyForwards(u8, pending.items[0..keep.len], keep);
-        pending.shrinkRetainingCapacity(keep.len);
-    }
-    return .{ try tools.toOwnedSlice(allocator), try plain.toOwnedSlice(allocator) };
+    const plain = try streamByteTokens(
+        allocator,
+        .{ .reading = .text, .prompt_opened_think = opened, .has_tools = false },
+        if (body_from > 0) through_close[0..body_from] else null,
+        through_close[body_from..],
+    );
+    defer allocator.free(plain[1]);
+    return .{ tools[0], plain[0] };
 }
 
 test "format corpus: streamed reasoning adds up to the non-stream reasoning, on both stream paths" {
@@ -3510,136 +3525,9 @@ test "format corpus: streamed reasoning adds up to the non-stream reasoning, on 
     }
 }
 
-fn appendReasoning(allocator: std.mem.Allocator, reasoning: *std.ArrayList(u8), join: *think_tags.ThoughtJoin, delta: []const u8) !void {
-    try reasoning.appendSlice(allocator, join.lead(delta));
-    try reasoning.appendSlice(allocator, delta);
-}
-
-/// The (reasoning, content) a no-tools chat stream delivers for these tokens, through the `think_tags` steps
-/// its arms take: the thought arm streams what the closed thought will deliver, and the content arm
-/// (`ContentStream`) drops markers, re-opens a thought and joins the parts around it.
+/// The (reasoning, content) a no-tools stream delivers for these tokens through `ReplyStream`.
 fn streamedReply(reading: think_tags.Reading, allocator: std.mem.Allocator, tokens: []const []const u8, opened: bool) ![2][]u8 {
-    var reasoning = std.ArrayList(u8).empty;
-    errdefer reasoning.deinit(allocator);
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    var content = think_tags.ContentStream{ .reading = reading, .mark = .{ .on = true } };
-    defer content.deinit(allocator);
-    var thought_mark = think_tags.MarkupCut{ .on = true };
-    var join = think_tags.ThoughtJoin{};
-    var think_buf = std.ArrayList(u8).empty;
-    defer think_buf.deinit(allocator);
-    var in_think = opened;
-    var skipped = false;
-    var shipped = false;
-    var channel_armed = false;
-    // One pass per token, and one more with none once the reply ends: what the arms held for bytes that decide it is read as it stands.
-    var i: usize = 0;
-    while (true) : (i += 1) {
-        const over = i >= tokens.len;
-        if (i > tokens.len or (over and !(content.waiting() or (in_think and think_buf.items.len > 0)))) break;
-        const tt = if (over) "" else tokens[i];
-        var think_has_token = false;
-        if (!in_think) {
-            if (tt.len > 0) try content.arrive(allocator, tt);
-            while (try content.ready(allocator, channel_armed, over)) |r| switch (r) {
-                .opens => |opener| {
-                    try out.appendSlice(allocator, try content.finish(allocator, true));
-                    content.endPart();
-                    channel_armed = false;
-                    in_think = true;
-                    skipped = false;
-                    try think_buf.appendSlice(allocator, opener);
-                    try think_buf.appendSlice(allocator, content.takeWaiting().bytes);
-                    think_has_token = true;
-                    break;
-                },
-                .step => |st| {
-                    channel_armed = st.step == .marker and std.mem.eql(u8, st.text, "<|channel>");
-                    switch (st.step) {
-                        .send => |bytes| try out.appendSlice(allocator, bytes),
-                        else => {},
-                    }
-                },
-            };
-        }
-        if (!in_think) continue;
-        if (!think_has_token) try think_buf.appendSlice(allocator, tt);
-        if (!skipped and (think_buf.items.len >= reading.open().len or !think_tags.thinkOpenerPossible(reading, think_buf.items))) {
-            skipped = true;
-            const opener_len = think_tags.thinkOpenLenAt(reading, think_buf.items) orelse
-                (if (reading.readsChannel() and std.mem.startsWith(u8, think_buf.items, "<|channel>thought")) "<|channel>thought".len else null);
-            if (opener_len) |l| {
-                var skip = l;
-                while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
-                const rest = think_buf.items.len - skip;
-                std.mem.copyForwards(u8, think_buf.items[0..rest], think_buf.items[skip..]);
-                think_buf.shrinkRetainingCapacity(rest);
-            }
-        }
-        if (!skipped) continue;
-        if (thought_mark.thoughtClose(reading, think_buf.items, over)) |close| {
-            const closed = think_tags.closedThoughtDelta(think_buf.items[0..close.pos], shipped);
-            try appendReasoning(allocator, &reasoning, &join, closed[0..thought_mark.closedThought(reading, closed)]);
-            join.close();
-            shipped = false;
-            var close_tail = try think_tags.parseCloseTail(reading, allocator, think_buf.items[close.pos + close.len ..]);
-            defer close_tail.deinit(allocator);
-            if (close_tail.pre_content.len > 0) switch (try content.deliver(allocator, close_tail.pre_content)) {
-                .send => |bytes| try out.appendSlice(allocator, bytes),
-                else => {},
-            };
-            if (close_tail.had_closed_thought) {
-                try out.appendSlice(allocator, try content.finish(allocator, true));
-                if (close_tail.closed_reasoning.len > 0) try appendReasoning(allocator, &reasoning, &join, close_tail.closed_reasoning);
-                join.close();
-                content.endPart();
-                if (close_tail.post_content.len > 0) {
-                    switch (try content.deliver(allocator, close_tail.post_content)) {
-                        .send => |bytes| try out.appendSlice(allocator, bytes),
-                        else => {},
-                    }
-                    content.endPart();
-                }
-            }
-            if (close_tail.content.len > 0) switch (try content.deliver(allocator, close_tail.content)) {
-                .send => |bytes| try out.appendSlice(allocator, bytes),
-                else => {},
-            };
-            const next_think: ?[]u8 = if (close_tail.open_thought.len > 0) try allocator.dupe(u8, close_tail.open_thought) else null;
-            defer if (next_think) |nt| allocator.free(nt);
-            if (next_think != null) {
-                try out.appendSlice(allocator, try content.finish(allocator, true));
-                content.endPart();
-            }
-            think_buf.clearRetainingCapacity();
-            if (next_think) |nt| {
-                try think_buf.appendSlice(allocator, nt);
-                in_think = true;
-                skipped = false;
-            } else {
-                in_think = false;
-            }
-            continue;
-        }
-        const flush = think_tags.openThoughtFlush(reading, think_buf.items, shipped);
-        const ship = thought_mark.thoughtSendable(reading, think_buf.items[flush.skip..][0..flush.ship]);
-        const delta = think_buf.items[flush.skip..][0..ship];
-        try appendReasoning(allocator, &reasoning, &join, delta);
-        if (delta.len > 0) shipped = true;
-        const keep = think_buf.items.len - flush.skip - ship;
-        std.mem.copyForwards(u8, think_buf.items[0..keep], think_buf.items[flush.skip + ship ..][0..keep]);
-        think_buf.shrinkRetainingCapacity(keep);
-    }
-    if (in_think) {
-        const rest = join.cutTail(think_tags.cutThoughtDelta(reading, think_buf.items, skipped, shipped));
-        try appendReasoning(allocator, &reasoning, &join, rest[0..thought_mark.final(reading, rest)]);
-    } else {
-        try out.appendSlice(allocator, try content.finish(allocator, join.closed));
-    }
-    const r = try reasoning.toOwnedSlice(allocator);
-    errdefer allocator.free(r);
-    return .{ r, try out.toOwnedSlice(allocator) };
+    return driveReplyStream(allocator, .{ .reading = reading, .prompt_opened_think = opened, .has_tools = false }, tokens);
 }
 
 /// The non-stream (reasoning, content) of `raw` must equal the stream's for `tokens`; a stream may still
@@ -3873,49 +3761,16 @@ test "r174-f-stream-channel-midreply: a Gemma thought opened after content is re
     }
 }
 
-/// Streams `raw` cut by the length limit after `cut` bytes, the way each stream
-/// path does, and returns (tools path, no-tools path) reasoning deltas joined. A
-/// thought the model opens arrives as one `<think>` token, every later byte as a token.
+/// Streams `raw` cut by the length limit after `cut` bytes through `ReplyStream` and returns (tools path, no-tools path) reasoning deltas joined.
 fn streamCutThought(allocator: std.mem.Allocator, raw: []const u8, cut: usize, opened: bool) ![2][]u8 {
     const first: usize = if (opened) 0 else "<think>".len;
-
-    var tools = std.ArrayList(u8).empty;
-    errdefer tools.deinit(allocator);
-    var streamed: usize = 0;
-    for (@max(first, 1)..cut + 1) |i| {
-        const rc = think_tags.splitThinkBlock(.text, raw[0..i], true, opened).reasoning_content orelse "";
-        const ready = if (i == cut) rc else think_tags.settledReasoning(.text, rc);
-        if (think_tags.unstreamedReasoning(ready, streamed)) |fresh| {
-            try tools.appendSlice(allocator, fresh);
-            streamed = ready.len;
-        }
-    }
-
-    var plain = std.ArrayList(u8).empty;
-    errdefer plain.deinit(allocator);
-    var held = std.ArrayList(u8).empty;
-    defer held.deinit(allocator);
-    if (!opened) try held.appendSlice(allocator, think_tags.modelThinkOpener(.text, false, raw[0..first]).?);
-    var consumed = false;
-    var shipped = false;
-    for (raw[first..cut]) |byte| {
-        try held.append(allocator, byte);
-        if (!consumed and (held.items.len >= "<think>".len or !think_tags.thinkOpenerPossible(.text, held.items))) {
-            consumed = true;
-            const l = think_tags.thinkOpenTagLenAt(held.items) orelse 0;
-            std.mem.copyForwards(u8, held.items[0 .. held.items.len - l], held.items[l..]);
-            held.shrinkRetainingCapacity(held.items.len - l);
-        }
-        if (!consumed) continue;
-        const flush = think_tags.openThoughtFlush(.text, held.items, shipped);
-        try plain.appendSlice(allocator, held.items[flush.skip..][0..flush.ship]);
-        if (flush.ship > 0) shipped = true;
-        const keep = held.items[flush.skip + flush.ship ..];
-        std.mem.copyForwards(u8, held.items[0..keep.len], keep);
-        held.shrinkRetainingCapacity(keep.len);
-    }
-    try plain.appendSlice(allocator, think_tags.cutThoughtDelta(.text, held.items, consumed, shipped));
-    return .{ try tools.toOwnedSlice(allocator), try plain.toOwnedSlice(allocator) };
+    const opener: ?[]const u8 = if (first > 0) raw[0..first] else null;
+    const tools = try streamByteTokens(allocator, .{ .reading = .text, .prompt_opened_think = opened, .enable_thinking = !opened, .has_tools = true }, opener, raw[first..cut]);
+    defer allocator.free(tools[1]);
+    errdefer allocator.free(tools[0]);
+    const plain = try streamByteTokens(allocator, .{ .reading = .text, .prompt_opened_think = opened, .has_tools = false }, opener, raw[first..cut]);
+    defer allocator.free(plain[1]);
+    return .{ tools[0], plain[0] };
 }
 
 test "format corpus: a thought cut by the length limit streams the non-stream reasoning, on both stream paths" {
@@ -4943,159 +4798,7 @@ test "format corpus: a stream and the whole reply agree at every cut of two arg_
 /// text whole, streams an open thought through `heldThoughtSoFarScan`, splits at a close the gate sees, flushes prose
 /// through the content arm, and splits what is left once the reply ends.
 fn streamedToolsReply(reading: think_tags.Reading, allocator: std.mem.Allocator, tokens: []const []const u8, opens_think: bool) ![2][]u8 {
-    var reasoning = std.ArrayList(u8).empty;
-    errdefer reasoning.deinit(allocator);
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    var content = think_tags.ContentStream{ .reading = reading, .opens_thoughts = false };
-    defer content.deinit(allocator);
-    var join = think_tags.ThoughtJoin{};
-    var text_buf = std.ArrayList(u8).empty;
-    defer text_buf.deinit(allocator);
-    var pending = std.ArrayList([]const u8).empty;
-    defer pending.deinit(allocator);
-    var delivered: usize = 0;
-    var think_scan = think_tags.ThinkScan{ .reading = reading };
-    var thought_scan = think_tags.ThoughtScan{ .think = .{ .reading = reading } };
-    var tool_scan = think_tags.ToolHoldScan{ .reading = reading };
-    var think_closed = false;
-    var streamed: usize = 0;
-    for (tokens) |tt| {
-        try text_buf.appendSlice(allocator, tt);
-        try pending.append(allocator, tt);
-        const buf = text_buf.items;
-        const undelivered = buf[delivered..];
-        if (think_tags.streamShouldBufferForToolsScan(buf, &tool_scan)) continue;
-        switch (think_tags.streamThinkGateScan(buf, true, think_closed, opens_think, &think_scan)) {
-            .hold_thinking => if (!think_scan.unresolved) if (think_tags.heldThoughtSoFarScan(undelivered, opens_think, think_closed, &tool_scan, &thought_scan)) |settled| {
-                if (think_tags.unstreamedReasoning(settled, streamed)) |fresh| {
-                    try appendReasoning(allocator, &reasoning, &join, fresh);
-                    streamed = settled.len;
-                }
-            },
-            .split_think => {
-                const ctx = try think_tags.spanContextSlice(reading, allocator, buf, delivered);
-                defer ctx.deinit(allocator);
-                const stripped = if (think_closed) try think_tags.stripLeadingOrphanClosers(reading, allocator, ctx.text) else null;
-                defer if (stripped) |s| allocator.free(s);
-                const split_src = stripped orelse ctx.text;
-                const cut_at = think_tags.lastClosedThoughtEnd(reading, split_src, opens_think and !think_closed) orelse split_src.len;
-                const head = split_src[0..cut_at];
-                const tail = split_src[cut_at..];
-                const opened = opens_think and !think_closed;
-                const prefix_len = think_tags.firstThoughtPrefixLen(reading, head, opened);
-                const pre_raw = if (prefix_len > ctx.pad_len) head[ctx.pad_len..prefix_len] else "";
-                const pre_body = think_tags.trimLeakedToolMarkup(reading, std.mem.trimEnd(u8, pre_raw, "\n "));
-                if (pre_body.len > 0) switch (try content.deliver(allocator, pre_body)) {
-                    .send => |bytes| try out.appendSlice(allocator, bytes),
-                    else => {},
-                };
-                try out.appendSlice(allocator, try content.finish(allocator, true));
-
-                const post = head[prefix_len..];
-                const split_norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, post, opened);
-                defer if (split_norm) |n| allocator.free(n);
-                const split = think_tags.splitThinkBlock(reading, split_norm orelse post, true, opened);
-                if (split.reasoning_content) |rc| if (think_tags.unstreamedReasoning(rc, streamed)) |fresh| try appendReasoning(allocator, &reasoning, &join, fresh);
-                join.close();
-                streamed = 0;
-                content.endPart();
-                if (split.content.len > 0) {
-                    switch (try content.deliver(allocator, split.content)) {
-                        .send => |bytes| try out.appendSlice(allocator, bytes),
-                        else => {},
-                    }
-                    content.endPart();
-                }
-                if (tail.len > 0) {
-                    const tail_stripped = try think_tags.stripLeadingOrphanClosers(reading, allocator, tail);
-                    defer if (tail_stripped) |ts_buf| allocator.free(ts_buf);
-                    const tail_clean = think_tags.trimLeakedToolMarkup(reading, tail_stripped orelse tail);
-                    if (tail_clean.len > 0) switch (try content.deliver(allocator, tail_clean)) {
-                        .send => |bytes| try out.appendSlice(allocator, bytes),
-                        else => {},
-                    };
-                }
-                pending.clearRetainingCapacity();
-                text_buf.clearRetainingCapacity();
-                delivered = 0;
-                think_scan.reset();
-                tool_scan.reset();
-                thought_scan.reset();
-                think_closed = true;
-            },
-            .flush_text => {
-                for (pending.items) |t| try content.arrive(allocator, t);
-                while (try content.ready(allocator, false, true)) |r| switch (r) {
-                    .opens => unreachable,
-                    .step => |st| switch (st.step) {
-                        .send => |bytes| try out.appendSlice(allocator, bytes),
-                        else => {},
-                    },
-                };
-                pending.clearRetainingCapacity();
-                delivered = buf.len;
-                thought_scan.reset();
-            },
-        }
-    }
-    const ctx = try think_tags.spanContextSlice(reading, allocator, text_buf.items, delivered);
-    defer ctx.deinit(allocator);
-    const stripped = if (think_closed) try think_tags.stripLeadingOrphanClosers(reading, allocator, ctx.text) else null;
-    defer if (stripped) |s| allocator.free(s);
-    const flush_src = stripped orelse ctx.text;
-    const norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, flush_src, opens_think and !think_closed);
-    defer if (norm) |n| allocator.free(n);
-    const split = think_tags.splitThinkBlock(reading, norm orelse flush_src, true, opens_think and !think_closed);
-    if (split.closed) {
-        const opened = opens_think and !think_closed;
-        const prefix_len = think_tags.firstThoughtPrefixLen(reading, flush_src, opened);
-        const pre_raw = if (prefix_len > ctx.pad_len) flush_src[ctx.pad_len..prefix_len] else "";
-        const pre_body = think_tags.trimLeakedToolMarkup(reading, std.mem.trimEnd(u8, pre_raw, "\n "));
-        if (pre_body.len > 0) switch (try content.deliver(allocator, pre_body)) {
-            .send => |bytes| try out.appendSlice(allocator, bytes),
-            else => {},
-        };
-        try out.appendSlice(allocator, try content.finish(allocator, true));
-
-        const post = flush_src[prefix_len..];
-        const post_norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, post, opened);
-        defer if (post_norm) |n| allocator.free(n);
-        const post_split = think_tags.splitThinkBlock(reading, post_norm orelse post, true, opened);
-        if (think_tags.unstreamedReasoning(post_split.reasoning_content orelse "", streamed)) |fresh| try appendReasoning(allocator, &reasoning, &join, fresh);
-        join.close();
-        content.endPart();
-        if (post_split.content.len > 0) switch (try content.deliver(allocator, post_split.content)) {
-            .send => |bytes| try out.appendSlice(allocator, bytes),
-            else => {},
-        };
-        try out.appendSlice(allocator, try content.finish(allocator, join.closed));
-    } else if (split.reasoning_content != null or think_tags.nextThinkOpen(reading, flush_src, 0) != null or (opens_think and !think_closed)) {
-        if (split.content.len > ctx.pad_len) {
-            const pre_content = if (!content.lead and norm == null)
-                flush_src[ctx.pad_len .. (@intFromPtr(split.content.ptr) - @intFromPtr(flush_src.ptr)) + split.content.len]
-            else
-                split.content[ctx.pad_len..];
-            switch (try content.deliver(allocator, pre_content)) {
-                .send => |bytes| try out.appendSlice(allocator, bytes),
-                else => {},
-            }
-        }
-        try out.appendSlice(allocator, try content.finish(allocator, true));
-        const flush_r = join.cutTail(split.reasoning_content orelse "");
-        if (think_tags.unstreamedReasoning(flush_r, streamed)) |fresh| try appendReasoning(allocator, &reasoning, &join, fresh);
-        content.endPart();
-    } else {
-        const tail_content = if (!content.lead) think_tags.trimLeakedToolMarkup(reading, flush_src[ctx.pad_len..]) else split.content[ctx.pad_len..];
-        if (tail_content.len > 0) switch (try content.deliver(allocator, tail_content)) {
-            .send => |bytes| try out.appendSlice(allocator, bytes),
-            else => {},
-        };
-        try out.appendSlice(allocator, try content.finish(allocator, join.closed));
-    }
-    const r = try reasoning.toOwnedSlice(allocator);
-    errdefer allocator.free(r);
-    return .{ r, try out.toOwnedSlice(allocator) };
+    return driveReplyStream(allocator, .{ .reading = reading, .prompt_opened_think = opens_think, .enable_thinking = true, .has_tools = true }, tokens);
 }
 
 const tk_open = think_tags.Reading.token.open();

@@ -1295,12 +1295,22 @@ fn prepareSharedCaches(xfm: *Trunk, joined: usize) !void {
     try @import("qwen4_gdn.zig").prepareSharedConstants(xfm);
     if (xfm.arch_state.qwen4.gdn_q_scale) |qs| {
         const gdn_dec = @import("gdn_decode.zig");
+        const a_log_dtype: mlx.mlx_dtype = blk: {
+            if (xfm.moe_layers) |layers| {
+                for (layers) |*lw| {
+                    if (lw.attn == .linear and lw.attn.linear.A_log.ctx != null) {
+                        break :blk mlx.mlx_array_dtype(lw.attn.linear.A_log);
+                    }
+                }
+            }
+            break :blk .float32;
+        };
         try gdn_dec.prepareFoldAndReplay(.{
             .hk = @intCast(cfg.linear_num_key_heads),
             .hv = @intCast(cfg.linear_num_value_heads),
             .dk = @intCast(cfg.linear_key_head_dim),
             .dv = @intCast(cfg.linear_value_head_dim),
-        }, @intCast(@min(mtp_mod.MAX_DEPTH + 1, gdn_dec.MAX_SEQ)), cfg.gdnStateDtype(), cfg.gdnGateDtype(), !cfg.kda_sigmoid_out_gate, qs, xfm.arch_state.qwen4.gdn_k_scale.?, xfm.arch_state.qwen4.gdn_eps.?, s);
+        }, @intCast(@min(mtp_mod.MAX_DEPTH + 1, gdn_dec.MAX_SEQ)), cfg.gdnStateDtype(), cfg.gdnGateDtype(), a_log_dtype, !cfg.kda_sigmoid_out_gate, qs, xfm.arch_state.qwen4.gdn_k_scale.?, xfm.arch_state.qwen4.gdn_eps.?, s);
     }
     if (xfm.yarn.mscale) |ym| _ = try trunk_mod.constTableAs(ym, .bfloat16, &xfm.yarn.mscale_cast, s);
     const rope_dims: c_int = @intFromFloat(@as(f32, @floatFromInt(cfg.head_dim)) * cfg.partial_rotary_factor);

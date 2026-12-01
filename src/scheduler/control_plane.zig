@@ -1,0 +1,914 @@
+//! Acyclic control-plane logic for the scheduler: unified `AdminCmd` queue (`load_model`, `unload_model`,
+//! `prefix_admin`), hot-cache budget/residency/disk-stat publishing, declined SSD-tier re-arming,
+//! idle GPU warming, and resident live-state / imatrix flushes.
+//! Never imports `scheduler.zig`, `server.zig`, `model_load.zig`, `bills.zig`, or `static_bill.zig`.
+
+const std = @import("std");
+const arch_handle = @import("../arch/handle.zig");
+const cache_stats = @import("../cache_stats.zig");
+const chat_mod = @import("../chat.zig");
+const catalog_mod = @import("../checkpoint_catalog.zig");
+const disk_placement = @import("../disk_placement.zig");
+const io_util = @import("../io_util.zig");
+const log = @import("../log.zig");
+const metrics_mod = @import("../metrics.zig");
+const mlx = @import("../mlx.zig");
+const model_mod = @import("../model.zig");
+const model_registry_mod = @import("../model_registry.zig");
+const prefix_cache_mod = @import("../prefix_cache.zig");
+const sched_policy = @import("../sched_policy.zig");
+const services_mod = @import("services.zig");
+const tokenizer_mod = @import("../tokenizer.zig");
+const trunk = @import("../trunk.zig");
+
+const LoadedModel = model_registry_mod.LoadedModel;
+const ModelRegistry = model_registry_mod.ModelRegistry;
+
+pub const load_refusal_cap = 2048;
+pub const budget_revise_window_ns: u64 = 10 * std.time.ns_per_s;
+
+/// How a budget resolve differs from the load-time one: the cache's own resident bytes
+/// are excluded from the machine read, and the resolver keeps quiet (`setBudget` logs).
+pub const BudgetRevise = struct {
+    exclude_bytes: u64 = 0,
+    quiet: bool = false,
+};
+
+/// Sizes the SSD budget for a model under a cache directory, null when the tier is off.
+pub const DiskResolver = *const fn (*model_mod.ModelConfig, []const u8, u64, bool) ?disk_placement.DefaultDiskBudget;
+
+pub const ColdLoadDisk = struct {
+    bytes: u64,
+    stride: u32,
+};
+
+/// The SSD ask and checkpoint stride a cold load starts with: the settings as they are now, since
+/// `POST /v1/settings` may have changed the ask since boot. `raw_stride` is the launch stride before the ask gates it.
+pub fn coldLoadDisk(storage: services_mod.StorageHooks, raw_stride: u32, capacity: u32, ram_enabled: bool) ColdLoadDisk {
+    const ask = storage.currentDiskAsk();
+    return .{ .bytes = ask.bytes, .stride = storage.ssmCheckpointStride(raw_stride, capacity, ram_enabled, ask.bytes) };
+}
+
+fn warnPastStore(len: usize) void {
+    if (len > load_refusal_cap) log.warn("[load] a refusal of {d} bytes is past its {d}-byte store: the client reads its start\n", .{ len, load_refusal_cap });
+}
+
+/// What the caller's own cold load reports beside its error, handed back to that caller as a value (`ensureLoaded`'s
+/// out-parameter), never left on the thread for a later reader.
+pub const LoadReport = struct {
+    /// The error the load, or its files read, ended with.
+    failed: ?anyerror = null,
+    /// The context a memory refusal names.
+    context: ?model_registry_mod.MemoryContextRefusal = null,
+    /// The stored failure the request was answered with fast, when it ran no load of its own.
+    stored: model_registry_mod.FailureName = .{},
+    text: [load_refusal_cap]u8 = undefined,
+    text_len: usize = 0,
+
+    /// The text a setting, launch-flag or memory check wrote, which the client gets whole.
+    pub fn record(self: *LoadReport, text: []const u8) void {
+        warnPastStore(text.len);
+        self.text_len = @min(text.len, self.text.len);
+        @memcpy(self.text[0..self.text_len], text[0..self.text_len]);
+    }
+
+    pub fn refusalText(self: *const LoadReport) ?[]const u8 {
+        return if (self.text_len == 0) null else self.text[0..self.text_len];
+    }
+};
+
+/// Cold model-load work item posted from a connection thread to the inference thread.
+/// Parameterized on `FitResolver` so `control_plane.zig` stays free of cyclic `bills.zig` / `model_load.zig` imports.
+pub fn LoadRequestFor(comptime FitResolver: type) type {
+    return struct {
+        /// Target entry to populate. Already transitioned to `.loading` by the conn thread before posting.
+        entry: *LoadedModel,
+        /// Pre-parsed CPU state. Ownership transfers to `entry` on success; on failure conn thread frees it.
+        config: *model_mod.ModelConfig,
+        tok: *tokenizer_mod.Tokenizer,
+        chat_config: *chat_mod.ChatConfig,
+
+        /// Borrowed paths. Conn thread keeps the buffers alive until `done`.
+        model_dir: []const u8,
+        /// Optional single-pass catalog opened during the cold-load gate; borrowed until `done`.
+        catalog: ?*const catalog_mod.CheckpointCatalog = null,
+        drafter_dir: []const u8 = "",
+        no_drafter: bool = false,
+        mtp: ?bool = null,
+        mtp_head_kv_quant: bool = false,
+        mtp_depth: u32 = 0,
+
+        load_vision: bool = false,
+        warmup_eager: bool = true,
+        kv_quant: ?trunk.KVQuantConfig = null,
+        prefix_cache_capacity: u32 = 1,
+        prefix_cache_ram_enabled: bool = true,
+        prefix_cache_mem_bytes: u64 = 0,
+        prefix_cache_mem_resolver: ?*const fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64 = null,
+        prefix_cache_disk_bytes: u64 = 0,
+        prefix_cache_disk_resolver: ?DiskResolver = null,
+        memory_budget_tenths: u32 = 0,
+        ssd_budget_bytes: u64 = 0,
+        expert_cache_fit_resolver: ?FitResolver = null,
+        ssm_checkpoint_stride: u32 = 0,
+        ssm_checkpoint_max: u32 = 16,
+        tokenize_cache_entries: u32 = 4,
+
+        /// Victims to evict before the load (already `.evicting`, refcount == 0).
+        evict_entries: []*LoadedModel = &.{},
+
+        /// Output, read once `done`.
+        outcome: model_registry_mod.LoadAttempt.Outcome = .pending,
+        memory_context_refusal: ?model_registry_mod.MemoryContextRefusal = null,
+        refusal_text: [load_refusal_cap]u8 = undefined,
+        refusal_text_len: usize = 0,
+
+        /// Conn-thread synchronization. Inference thread broadcasts when done.
+        done: bool = false,
+        done_mu: std.Io.Mutex = .init,
+        done_cond: std.Io.Condition = .init,
+
+        pub fn recordRefusalText(self: *@This(), text: []const u8) void {
+            warnPastStore(text.len);
+            self.refusal_text_len = @min(text.len, self.refusal_text.len);
+            @memcpy(self.refusal_text[0..self.refusal_text_len], text[0..self.refusal_text_len]);
+        }
+    };
+}
+
+/// Model-unload work item posted by `unloadModel` after marking `.evicting` and draining refcount.
+pub const UnloadRequest = struct {
+    entry: *LoadedModel,
+    shutdown: bool = false,
+    done: bool = false,
+    done_mu: std.Io.Mutex = .init,
+    done_cond: std.Io.Condition = .init,
+};
+
+/// Unified inference-thread control-plane command queued under `queue_mu`.
+/// Parameterized on `LoadReq` and `ClearReq` to preserve strict leaf acyclicity.
+pub fn AdminCmdFor(comptime LoadReq: type, comptime ClearReq: type) type {
+    return union(enum) {
+        load_model: *LoadReq,
+        unload_model: *UnloadRequest,
+        prefix_admin: *ClearReq,
+    };
+}
+
+/// Hands `cmd` to the inference thread through `queue`, refused once a shutdown was asked.
+pub fn post(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    queue_mu: *std.Io.Mutex,
+    queue_cond: *std.Io.Condition,
+    queue: anytype,
+    cmd: anytype,
+    refusing_ctx: anytype,
+    comptime is_refusing: fn (@TypeOf(refusing_ctx)) bool,
+) (error{Shutdown} || std.mem.Allocator.Error)!void {
+    queue_mu.lockUncancelable(io);
+    defer queue_mu.unlock(io);
+    if (is_refusing(refusing_ctx)) return error.Shutdown;
+    try queue.append(allocator, cmd);
+    queue_cond.broadcast(io);
+}
+
+/// Pops the oldest queued `AdminCmd` only when `settled` (`cleanup_head == null and abandoned == null`)
+/// holds under `queue_mu` (`docs/server-lifecycle.md#threads`).
+pub fn popSettledLocked(queue: anytype, settled: bool) ?std.meta.Elem(@TypeOf(queue.items)) {
+    if (!settled or queue.items.len == 0) return null;
+    return queue.orderedRemove(0);
+}
+
+/// Ends every queued admin waiter with the shutdown status so requesters roll back and free what they hold.
+pub fn failQueuedWaiters(io: std.Io, queue: anytype) void {
+    for (queue.items) |cmd| switch (cmd) {
+        .load_model => |req| finishLoadShutdown(io, req),
+        .unload_model => |req| finishWaiterShutdown(io, req),
+        .prefix_admin => |req| finishWaiterShutdown(io, req),
+    };
+    queue.clearRetainingCapacity();
+}
+
+fn finishLoadShutdown(io: std.Io, req: anytype) void {
+    req.done_mu.lockUncancelable(io);
+    req.outcome = .shutdown;
+    req.done = true;
+    req.done_cond.broadcast(io);
+    req.done_mu.unlock(io);
+}
+
+fn finishWaiterShutdown(io: std.Io, req: anytype) void {
+    req.done_mu.lockUncancelable(io);
+    req.shutdown = true;
+    req.done = true;
+    req.done_cond.broadcast(io);
+    req.done_mu.unlock(io);
+}
+
+pub const CommandResult = struct {
+    worked: bool = false,
+    unloaded: bool = false,
+    budget_changed: bool = false,
+};
+
+/// Dispatches one popped `AdminCmd` to caller-provided inference-thread executors.
+pub fn runCommand(cmd: anytype, ctx: anytype, comptime handlers: anytype) CommandResult {
+    return switch (cmd) {
+        .load_model => |req| .{
+            .worked = handlers.runLoad(ctx, req),
+            .budget_changed = true,
+        },
+        .unload_model => |req| blk: {
+            handlers.runUnload(ctx, req);
+            break :blk .{ .unloaded = true, .budget_changed = true };
+        },
+        .prefix_admin => |req| blk: {
+            handlers.runClear(ctx, req);
+            break :blk .{};
+        },
+    };
+}
+
+/// Resolves a loaded model's RAM prefix-cache budget through `resolver`, or returns `requested` when null.
+pub fn hotCacheMemForLoad(
+    ram_prefix_cache: bool,
+    resolver: ?*const fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64,
+    config: *model_mod.ModelConfig,
+    requested: u64,
+    ssd_idle_out: *u64,
+) u64 {
+    if (!ram_prefix_cache) return 0;
+    const resolve = resolver orelse return requested;
+    return resolve(config, requested, .{}, ssd_idle_out);
+}
+
+pub const ResidencyTarget = struct {
+    io: std.Io,
+    registry: *ModelRegistry,
+    storage: services_mod.StorageHooks,
+    tiers_declined: *std.atomic.Value(u32),
+    metrics: ?*metrics_mod.Metrics,
+    digest_mu: *std.Io.Mutex,
+    cached_sessions: []metrics_mod.Session,
+    cached_session_count: *usize,
+};
+
+pub const BudgetReviseTarget = struct {
+    residency: ResidencyTarget,
+    current_model: ?*LoadedModel,
+    prefix_cache_mem_bytes: u64,
+    prefix_cache_mem_resolver: ?*const fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64,
+    budget_revise_gen: *std.atomic.Value(u64),
+    sync_parked: *const fn (*LoadedModel) void,
+};
+
+/// Re-clamps every resident model's hot-cache budget after residency changed, excluding each cache's own entries.
+pub fn reviseHotCacheBudgets(target: BudgetReviseTarget) void {
+    defer _ = target.budget_revise_gen.fetchAdd(1, .release);
+    const resolve = target.prefix_cache_mem_resolver orelse return;
+    target.residency.registry.mutex.lockUncancelable(target.residency.io);
+    // The resolver publishes the process-global budget the admission guard reads, so the current model goes last.
+    for ([_]bool{ false, true }) |current_pass| {
+        var it = target.residency.registry.entries.valueIterator();
+        while (it.next()) |entry_ptr| {
+            const entry = entry_ptr.*;
+            if ((entry == target.current_model) != current_pass) continue;
+            if (entry.state != .ready) continue;
+            const hc = if (entry.prefix_cache) |*h| h else continue;
+            if (!hc.ram_enabled) continue;
+            const config = entry.config orelse continue;
+            var idle: u64 = 0;
+            hc.setBudget(resolve(config, target.prefix_cache_mem_bytes, .{ .exclude_bytes = hc.residentBytes(), .quiet = true }, &idle));
+            hc.ssd_idle_mem = idle;
+            target.sync_parked(entry);
+        }
+    }
+    target.residency.registry.mutex.unlock(target.residency.io);
+    publishHotCacheResidency(target.residency);
+}
+
+/// Republishes RAM hot-cache gauges, SSD tier stats, and (when `--metrics` is active) cached session rows.
+pub fn publishHotCacheResidency(target: ResidencyTarget) void {
+    cache_stats.process.setHotBytes(publishModelGauges(target.io, target.registry));
+    publishDiskStats(target.io, target.registry, target.storage, target.tiers_declined);
+    if (target.metrics != null) publishCachedSessions(target.io, target.registry, target.digest_mu, target.cached_sessions, target.cached_session_count);
+}
+
+/// Every model's `hot_gauge` from its own cache, none for a model that is not ready; returns ready models' sum.
+/// Caller must not hold `registry.mutex`.
+pub fn publishModelGauges(io: std.Io, registry: *ModelRegistry) u64 {
+    registry.mutex.lockUncancelable(io);
+    defer registry.mutex.unlock(io);
+    var sum: u64 = 0;
+    var it = registry.entries.valueIterator();
+    while (it.next()) |entry_ptr| {
+        const entry = entry_ptr.*;
+        const hc: ?*prefix_cache_mod.HotPrefixCache = if (entry.state != .ready) null else if (entry.prefix_cache) |*h| h else null;
+        entry.hot_gauge.publish(entry.allocator, io, hc);
+        if (hc) |h| sum += h.residentBytes();
+    }
+    return sum;
+}
+
+/// Publishes every ready model's hot-cache entries into `cached_sessions` under `digest_mu`.
+/// Caller must not hold `registry.mutex`.
+pub fn publishCachedSessions(
+    io: std.Io,
+    registry: *ModelRegistry,
+    digest_mu: *std.Io.Mutex,
+    cached_sessions: []metrics_mod.Session,
+    cached_session_count: *usize,
+) void {
+    var rows: [metrics_mod.MAX_SESSIONS]metrics_mod.Session = undefined;
+    var n: usize = 0;
+    {
+        registry.mutex.lockUncancelable(io);
+        defer registry.mutex.unlock(io);
+        var it = registry.entries.valueIterator();
+        outer: while (it.next()) |entry_ptr| {
+            const entry = entry_ptr.*;
+            if (entry.state != .ready) continue;
+            const hc = if (entry.prefix_cache) |*h| h else continue;
+            for (hc.entries.items) |*e| {
+                if (n == rows.len or n == cached_sessions.len) break :outer;
+                const len: u32 = @intCast(@min(e.tokens.len, std.math.maxInt(u32)));
+                rows[n] = .init(entry.id, .cached, len, len, 0, e.kv_bytes);
+                rows[n].entry_id = e.id;
+                n += 1;
+            }
+        }
+    }
+    digest_mu.lockUncancelable(io);
+    defer digest_mu.unlock(io);
+    @memcpy(cached_sessions[0..n], rows[0..n]);
+    cached_session_count.* = n;
+}
+
+/// Publishes every resident model's SSD tier snapshot onto its own `LoadedModel`. Inference thread.
+pub fn publishDiskStats(
+    io: std.Io,
+    registry: *ModelRegistry,
+    storage: services_mod.StorageHooks,
+    tiers_declined: *std.atomic.Value(u32),
+) void {
+    registry.mutex.lockUncancelable(io);
+    defer registry.mutex.unlock(io);
+    const asked = storage.currentDiskAsk().bytes > 0;
+    var declined: u32 = 0;
+    defer tiers_declined.store(declined, .release);
+    var it = registry.entries.valueIterator();
+    while (it.next()) |entry_ptr| {
+        const entry = entry_ptr.*;
+        // A loading model keeps its load's namespace snapshot, and an evicting one keeps its last until unloaded.
+        if (entry.state == .loading or entry.state == .evicting) continue;
+        var snap: model_registry_mod.DiskStats.Snapshot = .{};
+        if (entry.state == .ready) {
+            if (asked) if (entry.config) |c| {
+                if (c.prefix_cache_disk_declined) declined += 1;
+            };
+            if (entry.prefix_cache) |*hc| if (hc.disk) |*d| {
+                snap = .{
+                    .budget = d.max_bytes,
+                    .used = d.diskBytes(),
+                    .entries = d.entryCount(),
+                    .written = d.stats.snapshot().totalWritten(),
+                    .namespace = disk_placement.namespaceOfRoot(d.root, d.private_root),
+                };
+            };
+        }
+        entry.disk_stats.publish(snap);
+    }
+}
+
+pub fn rearmCheckDue(
+    rearm_forced: *const std.atomic.Value(bool),
+    tiers_declined: *const std.atomic.Value(u32),
+    rearm_sw: *const io_util.Stopwatch,
+    rearm_wait_ns: u64,
+) bool {
+    const declined = tiers_declined.load(.acquire);
+    return sched_policy.rearmDue(rearm_forced.load(.acquire), declined, if (declined > 0) rearm_sw.read() else 0, rearm_wait_ns);
+}
+
+/// Builds the cache-attach settings used when re-arming declined SSD tiers.
+pub fn cacheAttach(
+    comptime Attach: type,
+    storage: services_mod.StorageHooks,
+    capacity: u32,
+    ram_enabled: bool,
+    mem_bytes: u64,
+    mem_resolver: ?*const fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64,
+    disk_resolver: ?DiskResolver,
+    ssm_checkpoint_stride: u32,
+    ssm_checkpoint_max: u32,
+) Attach {
+    return .{
+        .capacity = capacity,
+        .ram_enabled = ram_enabled,
+        .mem_bytes = mem_bytes,
+        .mem_resolver = mem_resolver,
+        .disk_resolver = disk_resolver,
+        .ssm_checkpoint_stride = coldLoadDisk(storage, ssm_checkpoint_stride, capacity, ram_enabled).stride,
+        .ssm_checkpoint_max = ssm_checkpoint_max,
+    };
+}
+
+/// Between requests: re-arms the SSD tiers loads declined, once the volume has room again or an SSD-cache setting
+/// was saved. A model a request holds waits for the next look.
+pub fn rearmDeclinedTiers(
+    comptime Attach: type,
+    allocator: std.mem.Allocator,
+    rearm_forced: *std.atomic.Value(bool),
+    tiers_declined: *std.atomic.Value(u32),
+    rearm_sw: *io_util.Stopwatch,
+    rearm_wait_ns: *u64,
+    attach: Attach,
+    revise_target: BudgetReviseTarget,
+    rearm_disk_tier: *const fn (std.mem.Allocator, std.Io, *LoadedModel, Attach, []const u8) bool,
+) void {
+    if (!rearmCheckDue(rearm_forced, tiers_declined, rearm_sw, rearm_wait_ns.*)) return;
+    const forced = rearm_forced.swap(false, .acq_rel);
+    const registry = revise_target.residency.registry;
+    const io = revise_target.residency.io;
+    var found: [16]*LoadedModel = undefined;
+    var n: usize = 0;
+    {
+        registry.mutex.lockUncancelable(io);
+        defer registry.mutex.unlock(io);
+        var it = registry.entries.valueIterator();
+        while (it.next()) |entry_ptr| {
+            const entry = entry_ptr.*;
+            const config = entry.config orelse continue;
+            if (entry.state != .ready or !config.prefix_cache_disk_declined or n == found.len) continue;
+            found[n] = entry;
+            n += 1;
+        }
+    }
+    var busy = false;
+    var armed = false;
+    for (found[0..n]) |entry| {
+        if (entry.refcount.load(.acquire) > 0) {
+            busy = true;
+            continue;
+        }
+        if (!rearm_disk_tier(allocator, io, entry, attach, if (forced) "SSD-cache setting changed" else "free space returned")) continue;
+        armed = true;
+    }
+    rearm_wait_ns.* = sched_policy.rearmWaitNs(busy);
+    rearm_sw.reset();
+    if (!armed) return;
+    reviseHotCacheBudgets(revise_target);
+    // `reviseHotCacheBudgets` already publishes residency when a resolver is present.
+    if (revise_target.prefix_cache_mem_resolver == null) publishHotCacheResidency(revise_target.residency);
+}
+
+/// `--gpu-warm-secs` (0 = off): how long after its last prefill or decode the idle inference
+/// thread keeps the GPU awake.
+pub var gpu_warm_secs: u32 = 60;
+pub var gpu_warm_tick_ns: u64 = sched_policy.GPU_WARM_TICK_NS;
+
+pub fn gpuWarmSecs() u32 {
+    return gpu_warm_secs;
+}
+
+pub fn effectiveGpuWarmParkNs(idle_ns: ?u64, window_ns: u64) ?u64 {
+    const park = sched_policy.gpuWarmParkNs(idle_ns, window_ns) orelse return null;
+    return @min(park, gpu_warm_tick_ns);
+}
+
+/// Inference thread only. Beside a load that holds the engine's scope, a model on MLX has its queue touched in a turn
+/// of MLX's; with none loaded MLX is asked nothing.
+pub fn gpuWarmTick(io: std.Io, registry: *ModelRegistry) void {
+    var on_mlx = false;
+    if (mlx.engine.holding()) {
+        registry.mutex.lockUncancelable(io);
+        defer registry.mutex.unlock(io);
+        on_mlx = registry.anyOnMlxLocked();
+    }
+    const turn = mlx.engine.turnTo(!on_mlx);
+    defer turn.end();
+    mlx.gpuTouch();
+}
+
+/// Writes the live restore points of one resident model that keeps any (DeepSeek/Hy4). Inference thread.
+pub fn flushLiveState(
+    entry: *LoadedModel,
+    why: []const u8,
+    flush_resident: *const fn (*LoadedModel, []const u8) void,
+    sync_parked: *const fn (*LoadedModel) void,
+) void {
+    const turn = arch_handle.turnFor(entry.handle, entry.config);
+    defer turn.end();
+    flush_resident(entry, why);
+    sync_parked(entry);
+}
+
+/// `flushLiveState` for every resident model, the registry lock held only to list them.
+pub fn flushLiveStates(
+    io: std.Io,
+    registry: *ModelRegistry,
+    live_unflushed: *std.atomic.Value(bool),
+    why: []const u8,
+    flush_resident: *const fn (*LoadedModel, []const u8) void,
+    sync_parked: *const fn (*LoadedModel) void,
+) void {
+    live_unflushed.store(false, .release);
+    var picked: [16]*LoadedModel = undefined;
+    var n: usize = 0;
+    {
+        registry.mutex.lockUncancelable(io);
+        defer registry.mutex.unlock(io);
+        var it = registry.entries.valueIterator();
+        while (it.next()) |entry_ptr| {
+            if (n < picked.len and entry_ptr.*.state == .ready) {
+                picked[n] = entry_ptr.*;
+                n += 1;
+            }
+        }
+    }
+    for (picked[0..n]) |entry| flushLiveState(entry, why, flush_resident, sync_parked);
+}
+
+/// Shutdown exit: writes any armed activation capture while the inference thread is still alive.
+pub fn flushImatrixCaptures(io: std.Io, registry: *ModelRegistry) void {
+    registry.mutex.lockUncancelable(io);
+    defer registry.mutex.unlock(io);
+    var it = registry.entries.valueIterator();
+    while (it.next()) |entry_ptr| {
+        if (entry_ptr.*.handle) |h| arch_handle.flushImatrix(h);
+    }
+}
+
+// ── Tests ──
+
+const testing = std.testing;
+
+test "control_plane: a cold load takes the SSD ask and checkpoint stride the settings hold now, not the boot snapshot" {
+    const State = struct {
+        var ask_bytes: u64 = 0;
+        fn ask() services_mod.DiskAsk {
+            return .{ .bytes = ask_bytes, .source = .model_settings };
+        }
+        fn stride(raw: u32, _: u32, _: bool, disk_bytes: u64) u32 {
+            return if (disk_bytes > 0) raw else 0;
+        }
+    };
+    const storage: services_mod.StorageHooks = .{
+        .disk_ask = &State.ask,
+        .effective_ssm_stride = &State.stride,
+    };
+
+    State.ask_bytes = 0;
+    const off = coldLoadDisk(storage, 256, 32, false);
+    try testing.expectEqual(@as(u64, 0), off.bytes);
+    try testing.expectEqual(@as(u32, 0), off.stride);
+
+    State.ask_bytes = 40 << 30;
+    const on = coldLoadDisk(storage, 256, 32, false);
+    try testing.expectEqual(@as(u64, 40 << 30), on.bytes);
+    try testing.expectEqual(@as(u32, 256), on.stride);
+}
+
+test "control_plane: a loaded model's hot-cache budget is the resolver's clamp, never the raw launch flag" {
+    const Stub = struct {
+        fn clamp(_: *model_mod.ModelConfig, requested: u64, _: BudgetRevise, idle_out: *u64) u64 {
+            idle_out.* = 7;
+            return requested / 4;
+        }
+    };
+    var cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
+    const forty_gb: u64 = 40 << 30;
+    var idle: u64 = 0;
+    try testing.expectEqual(forty_gb / 4, hotCacheMemForLoad(true, Stub.clamp, &cfg, forty_gb, &idle));
+    try testing.expectEqual(@as(u64, 7), idle);
+    try testing.expectEqual(@as(u64, 0), hotCacheMemForLoad(false, Stub.clamp, &cfg, forty_gb, &idle));
+    try testing.expectEqual(forty_gb, hotCacheMemForLoad(true, null, &cfg, forty_gb, &idle));
+}
+
+test "control_plane: single AdminCmd queue preserves FIFO order, enforces drain barrier, and wakes shutdown waiters" {
+    const DummyFit = *const fn (*const model_mod.ModelConfig, u64) ?u8;
+    const ClearReq = struct {
+        id: u32,
+        shutdown: bool = false,
+        done: bool = false,
+        done_mu: std.Io.Mutex = .init,
+        done_cond: std.Io.Condition = .init,
+    };
+    const LoadReq = LoadRequestFor(DummyFit);
+    const Cmd = AdminCmdFor(LoadReq, ClearReq);
+
+    var queue: std.ArrayList(Cmd) = .empty;
+    defer queue.deinit(testing.allocator);
+    var mu: std.Io.Mutex = .init;
+    var cond: std.Io.Condition = .init;
+    var refusing = false;
+    const Refusing = struct {
+        fn check(r: *const bool) bool {
+            return r.*;
+        }
+    };
+
+    var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    const e = try reg.registerStub("m", "/m", 1);
+
+    var load_req = LoadReq{
+        .entry = e,
+        .config = undefined,
+        .tok = undefined,
+        .chat_config = undefined,
+        .model_dir = "/m",
+    };
+    var unload_req = UnloadRequest{ .entry = e };
+    var clear_req = ClearReq{ .id = 9 };
+
+    try post(testing.allocator, testing.io, &mu, &cond, &queue, Cmd{ .load_model = &load_req }, &refusing, Refusing.check);
+    try post(testing.allocator, testing.io, &mu, &cond, &queue, Cmd{ .unload_model = &unload_req }, &refusing, Refusing.check);
+    try post(testing.allocator, testing.io, &mu, &cond, &queue, Cmd{ .prefix_admin = &clear_req }, &refusing, Refusing.check);
+
+    // Barrier: unsettled cleanup/abandoned refuses every admin pop.
+    try testing.expect(popSettledLocked(&queue, false) == null);
+    try testing.expectEqual(@as(usize, 3), queue.items.len);
+
+    // Settled: pops in strict FIFO order across all 3 variants and runs via runCommand.
+    const Order = struct {
+        calls: [3]u8 = .{ 0, 0, 0 },
+        n: usize = 0,
+        fn runLoad(self: *@This(), _: *LoadReq) bool {
+            self.calls[self.n] = 'L';
+            self.n += 1;
+            return true;
+        }
+        fn runUnload(self: *@This(), _: *UnloadRequest) void {
+            self.calls[self.n] = 'U';
+            self.n += 1;
+        }
+        fn runClear(self: *@This(), _: *ClearReq) void {
+            self.calls[self.n] = 'C';
+            self.n += 1;
+        }
+    };
+    var order: Order = .{};
+    const r1 = runCommand(popSettledLocked(&queue, true).?, &order, Order);
+    try testing.expect(r1.worked and r1.budget_changed and !r1.unloaded);
+    const r2 = runCommand(popSettledLocked(&queue, true).?, &order, Order);
+    try testing.expect(!r2.worked and r2.budget_changed and r2.unloaded);
+    const r3 = runCommand(popSettledLocked(&queue, true).?, &order, Order);
+    try testing.expect(!r3.worked and !r3.budget_changed and !r3.unloaded);
+    try testing.expect(popSettledLocked(&queue, true) == null);
+    try testing.expectEqualStrings("LUC", &order.calls);
+
+    // Shutdown: post refuses; failQueuedWaiters wakes and marks every variant.
+    try post(testing.allocator, testing.io, &mu, &cond, &queue, Cmd{ .load_model = &load_req }, &refusing, Refusing.check);
+    try post(testing.allocator, testing.io, &mu, &cond, &queue, Cmd{ .unload_model = &unload_req }, &refusing, Refusing.check);
+    try post(testing.allocator, testing.io, &mu, &cond, &queue, Cmd{ .prefix_admin = &clear_req }, &refusing, Refusing.check);
+    refusing = true;
+    try testing.expectError(error.Shutdown, post(testing.allocator, testing.io, &mu, &cond, &queue, Cmd{ .unload_model = &unload_req }, &refusing, Refusing.check));
+
+    failQueuedWaiters(testing.io, &queue);
+    try testing.expectEqual(@as(usize, 0), queue.items.len);
+    try testing.expect(load_req.done);
+    try testing.expectEqual(model_registry_mod.LoadAttempt.Outcome.shutdown, load_req.outcome);
+    try testing.expect(unload_req.done and unload_req.shutdown);
+    try testing.expect(clear_req.done and clear_req.shutdown);
+}
+
+test "control_plane: hot-tier bytes gauge sums ready models and disk-stats preserves loading/evicting namespaces" {
+    var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
+    defer reg.deinit();
+
+    var entries: [3]*LoadedModel = undefined;
+    for ([_][]const u8{ "a", "b", "c" }, [_]u64{ 100, 20, 3 }, [_]model_registry_mod.LoadState{ .ready, .ready, .evicting }, &entries) |id, bytes, state, *e| {
+        const entry = try reg.registerStub(id, id, 1);
+        entry.state = state;
+        entry.prefix_cache = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 4);
+        entry.prefix_cache.?.current_kv_bytes = bytes;
+        e.* = entry;
+    }
+    try testing.expectEqual(@as(u64, 120), publishModelGauges(testing.io, reg));
+    for (entries, [_]u64{ 100, 20, 0 }) |e, bytes| try testing.expectEqual(bytes, e.hot_gauge.resident.load(.monotonic));
+    for (entries) |e| e.state = .unloaded;
+
+    const ns_entry = try reg.registerStub("m", "/m", 1);
+    var tiers_declined = std.atomic.Value(u32).init(0);
+    defer ns_entry.state = .unloaded;
+    for ([_]model_registry_mod.LoadState{ .loading, .evicting }) |st| {
+        ns_entry.state = st;
+        ns_entry.disk_stats.publish(.{ .namespace = 0xa1, .budget = 1 });
+        publishDiskStats(testing.io, reg, .{}, &tiers_declined);
+        try testing.expectEqual(@as(u64, 0xa1), ns_entry.disk_stats.snapshot().namespace);
+    }
+    ns_entry.state = .unloaded;
+    publishDiskStats(testing.io, reg, .{}, &tiers_declined);
+    try testing.expectEqual(@as(u64, 0), ns_entry.disk_stats.snapshot().namespace);
+}
+
+test "control_plane: rearmCheckDue and gpuWarmSecs / effectiveGpuWarmParkNs" {
+    var forced = std.atomic.Value(bool).init(false);
+    var declined = std.atomic.Value(u32).init(1);
+    const sw = io_util.Stopwatch.init(testing.io);
+    try testing.expect(!rearmCheckDue(&forced, &declined, &sw, sched_policy.REARM_PROBE_NS));
+    forced.store(true, .release);
+    try testing.expect(rearmCheckDue(&forced, &declined, &sw, sched_policy.REARM_PROBE_NS));
+    forced.store(false, .release);
+    declined.store(0, .release);
+    try testing.expect(!rearmCheckDue(&forced, &declined, &sw, 0));
+
+    try testing.expectEqual(gpu_warm_secs, gpuWarmSecs());
+    const was = gpu_warm_tick_ns;
+    gpu_warm_tick_ns = 10 * std.time.ns_per_ms;
+    defer gpu_warm_tick_ns = was;
+    try testing.expectEqual(@as(?u64, 10 * std.time.ns_per_ms), effectiveGpuWarmParkNs(0, 60 * std.time.ns_per_s));
+    try testing.expectEqual(@as(?u64, null), effectiveGpuWarmParkNs(null, 60 * std.time.ns_per_s));
+}
+
+test "control_plane: reviseHotCacheBudgets orders current_model last, excludes resident bytes, and publishes cached sessions" {
+    var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 3, 0, null);
+    defer reg.deinit();
+
+    var cfg_a: model_mod.ModelConfig = .{ .model_type = "qwen4_exp" };
+    var cfg_b: model_mod.ModelConfig = .{ .model_type = "qwen4_exp" };
+    const a = try reg.registerStub("a", "/a", 1);
+    const b = try reg.registerStub("b", "/b", 1);
+    a.state = .ready;
+    b.state = .ready;
+    a.config = &cfg_a;
+    b.config = &cfg_b;
+    defer {
+        a.state = .unloaded;
+        b.state = .unloaded;
+        a.config = null;
+        b.config = null;
+    }
+
+    a.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(testing.allocator, 4, 1000);
+    b.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(testing.allocator, 4, 1000);
+    a.prefix_cache.?.current_kv_bytes = 300;
+    b.prefix_cache.?.current_kv_bytes = 500;
+    try b.prefix_cache.?.entries.append(testing.allocator, .{
+        .tokens = try testing.allocator.dupe(u32, &.{ 1, 2, 3, 4 }),
+        .has_tools = false,
+        .snapshot = .{ .entries = try testing.allocator.alloc(trunk.KVCacheEntry, 0), .step = 0, .allocator = testing.allocator, .config = trunk.KVQuantConfig.dense },
+        .last_used = 1,
+        .quant_config = trunk.KVQuantConfig.dense,
+        .kv_bytes = 500,
+        .ssm_checkpoints = null,
+        .ssm_bytes = 0,
+    });
+
+    const Hooks = struct {
+        var order_configs: [2]*model_mod.ModelConfig = undefined;
+        var order_excludes: [2]u64 = undefined;
+        var calls: usize = 0;
+        var synced: usize = 0;
+
+        fn resolve(cfg: *model_mod.ModelConfig, requested: u64, revise: BudgetRevise, idle_out: *u64) u64 {
+            order_configs[calls] = cfg;
+            order_excludes[calls] = revise.exclude_bytes;
+            calls += 1;
+            idle_out.* = 42;
+            return requested -| revise.exclude_bytes;
+        }
+        fn syncParked(_: *LoadedModel) void {
+            synced += 1;
+        }
+    };
+    Hooks.calls = 0;
+    Hooks.synced = 0;
+
+    var tiers_declined = std.atomic.Value(u32).init(0);
+    var gen = std.atomic.Value(u64).init(0);
+    var digest_mu: std.Io.Mutex = .init;
+    var cached_sessions: [metrics_mod.MAX_SESSIONS]metrics_mod.Session = undefined;
+    var cached_count: usize = 0;
+    var m = metrics_mod.Metrics.init();
+
+    reviseHotCacheBudgets(.{
+        .residency = .{
+            .io = testing.io,
+            .registry = reg,
+            .storage = .{},
+            .tiers_declined = &tiers_declined,
+            .metrics = &m,
+            .digest_mu = &digest_mu,
+            .cached_sessions = &cached_sessions,
+            .cached_session_count = &cached_count,
+        },
+        .current_model = b,
+        .prefix_cache_mem_bytes = 1000,
+        .prefix_cache_mem_resolver = Hooks.resolve,
+        .budget_revise_gen = &gen,
+        .sync_parked = Hooks.syncParked,
+    });
+
+    try testing.expectEqual(@as(u64, 1), gen.load(.acquire));
+    try testing.expectEqual(@as(usize, 2), Hooks.calls);
+    try testing.expectEqual(@as(usize, 2), Hooks.synced);
+    try testing.expectEqual(&cfg_a, Hooks.order_configs[0]);
+    try testing.expectEqual(&cfg_b, Hooks.order_configs[1]);
+    try testing.expectEqual(@as(u64, 300), Hooks.order_excludes[0]);
+    try testing.expectEqual(@as(u64, 500), Hooks.order_excludes[1]);
+    try testing.expectEqual(@as(u64, 700), a.prefix_cache.?.max_kv_bytes);
+    try testing.expectEqual(@as(u64, 500), b.prefix_cache.?.max_kv_bytes);
+    try testing.expectEqual(@as(u64, 42), b.prefix_cache.?.ssd_idle_mem);
+    try testing.expectEqual(@as(usize, 1), cached_count);
+    try testing.expectEqual(@as(u32, 4), cached_sessions[0].context_tokens);
+    try testing.expectEqual(metrics_mod.Session.Phase.cached, cached_sessions[0].phase);
+}
+
+test "control_plane: rearmDeclinedTiers skips held models, rearms idle ones, and flushLiveStates clears dirty flag" {
+    var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 3, 0, null);
+    defer reg.deinit();
+
+    var cfg_busy: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .prefix_cache_disk_declined = true };
+    var cfg_idle: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .prefix_cache_disk_declined = true };
+    const busy = try reg.registerStub("busy", "/busy", 1);
+    const idle = try reg.registerStub("idle", "/idle", 1);
+    busy.state = .ready;
+    idle.state = .ready;
+    busy.config = &cfg_busy;
+    idle.config = &cfg_idle;
+    busy.refcount.store(1, .release);
+    defer {
+        busy.refcount.store(0, .release);
+        busy.state = .unloaded;
+        idle.state = .unloaded;
+        busy.config = null;
+        idle.config = null;
+    }
+
+    const StubAttach = struct { tag: u32 = 7 };
+    const Hooks = struct {
+        var rearmed_id: ?[]const u8 = null;
+        var rearm_why: ?[]const u8 = null;
+        var flushed: usize = 0;
+        var synced: usize = 0;
+
+        fn rearm(_: std.mem.Allocator, _: std.Io, entry: *LoadedModel, _: StubAttach, why: []const u8) bool {
+            rearmed_id = entry.id;
+            rearm_why = why;
+            entry.config.?.prefix_cache_disk_declined = false;
+            return true;
+        }
+        fn flushResident(_: *LoadedModel, _: []const u8) void {
+            flushed += 1;
+        }
+        fn syncParked(_: *LoadedModel) void {
+            synced += 1;
+        }
+    };
+    Hooks.rearmed_id = null;
+    Hooks.flushed = 0;
+    Hooks.synced = 0;
+
+    var forced = std.atomic.Value(bool).init(true);
+    var declined = std.atomic.Value(u32).init(2);
+    var sw = io_util.Stopwatch.init(testing.io);
+    var wait_ns: u64 = sched_policy.REARM_PROBE_NS;
+    var gen = std.atomic.Value(u64).init(0);
+    var digest_mu: std.Io.Mutex = .init;
+    var cached_sessions: [4]metrics_mod.Session = undefined;
+    var cached_count: usize = 0;
+
+    rearmDeclinedTiers(
+        StubAttach,
+        testing.allocator,
+        &forced,
+        &declined,
+        &sw,
+        &wait_ns,
+        .{},
+        .{
+            .residency = .{
+                .io = testing.io,
+                .registry = reg,
+                .storage = .{},
+                .tiers_declined = &declined,
+                .metrics = null,
+                .digest_mu = &digest_mu,
+                .cached_sessions = &cached_sessions,
+                .cached_session_count = &cached_count,
+            },
+            .current_model = idle,
+            .prefix_cache_mem_bytes = 0,
+            .prefix_cache_mem_resolver = null,
+            .budget_revise_gen = &gen,
+            .sync_parked = Hooks.syncParked,
+        },
+        Hooks.rearm,
+    );
+
+    try testing.expect(!forced.load(.acquire));
+    try testing.expectEqualStrings("idle", Hooks.rearmed_id.?);
+    try testing.expectEqualStrings("SSD-cache setting changed", Hooks.rearm_why.?);
+    try testing.expectEqual(sched_policy.rearmWaitNs(true), wait_ns);
+    try testing.expectEqual(@as(u64, 1), gen.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), declined.load(.acquire));
+
+    var live_unflushed = std.atomic.Value(bool).init(true);
+    flushLiveStates(testing.io, reg, &live_unflushed, "idle", Hooks.flushResident, Hooks.syncParked);
+    try testing.expect(!live_unflushed.load(.acquire));
+    try testing.expectEqual(@as(usize, 2), Hooks.flushed);
+    try testing.expectEqual(@as(usize, 2), Hooks.synced);
+}

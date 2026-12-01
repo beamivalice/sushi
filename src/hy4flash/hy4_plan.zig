@@ -19,9 +19,11 @@ const Model = hy4_model.Model;
 const Readout = Model.Readout;
 const KVQuantConfig = @import("../kv_quant.zig").KVQuantConfig;
 const Drafter = @import("hy4_dfly.zig").Drafter;
-const GemmScope = @import("sushi_exl3").linear.GemmScope;
+const exl3 = @import("sushi_exl3");
+const GemmScope = exl3.linear.GemmScope;
 
 const joined_rows_max: usize = @intCast(@import("sushi_exl3").project_rows.NAX_ROWS_MAX);
+pub const max_group_templates: usize = 32;
 
 /// Maximum joined rows for a streamed Cooler load whose expert cache holds `slots` experts per layer:
 /// requires at least `2 * top_k` slots so >= 2 concurrent rows fit in one cache working set without intra-tick
@@ -52,6 +54,7 @@ pub const Probe = struct {
     drafter: ?*const Drafter = null,
     groups: []const u16 = &.{},
     ns: []const usize = &.{},
+    lm_head_nax: bool = false,
 };
 
 pub const Phase = enum {
@@ -170,7 +173,7 @@ fn recordPass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fil
     const ids = try gpa.alloc(u32, probe.rows);
     defer gpa.free(ids);
     spreadIds(&m.config, ids, ids_kind);
-    const wide_ok = probe.phase == .wide;
+    const wide_ok = probe.phase == .wide or probe.rows > @as(usize, @intCast(fwd.verify_rows_max));
     var rec = plan.Recorder.begin(gpa);
     defer rec.deinit();
     {
@@ -228,6 +231,8 @@ fn recordJoined(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, f
     {
         try core.beginRecording(.{ .dry = .{ .driver = driver, .fill = fill } }, &rec);
         defer core.endRecording() catch {};
+        const push = m.pushRowsLmHeadNax(if (probe.lm_head_nax) true else null);
+        defer push.end();
         const scope = try GemmScope.begin();
         defer scope.end();
         spreadIds(&m.config, ids[0..n], ids_kind);
@@ -292,6 +297,8 @@ fn recordJoinedGroups(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: us
     {
         try core.beginRecording(.{ .dry = .{ .driver = driver, .fill = fill } }, &rec);
         defer core.endRecording() catch {};
+        const push = m.pushRowsLmHeadNax(if (probe.lm_head_nax) true else null);
+        defer push.end();
         const scope = try GemmScope.begin();
         defer scope.end();
         for (0..n) |i| {
@@ -434,6 +441,24 @@ fn measureProbe(m: *Model, p: *Plans, probe: Probe) !void {
     }
 }
 
+/// Measures a joined-groups probe at `depth` for both default SIMD `lmHead` and (past `PROJECT_ROWS_MAX`) `lm_head_nax`.
+fn measureJoinedGroupProbe(
+    m: *Model,
+    p: *Plans,
+    kv: KVQuantConfig,
+    groups: []const u16,
+    sum_ti: usize,
+    depth: usize,
+    probes: *usize,
+) !void {
+    try measureProbe(m, p, .{ .rows = sum_ti, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = depth, .phase = .joined, .groups = groups });
+    probes.* += 1;
+    if (sum_ti > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) and exl3.kernels.gemmNaxOn()) {
+        try measureProbe(m, p, .{ .rows = sum_ti, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = depth, .phase = .joined, .groups = groups, .lm_head_nax = true });
+        probes.* += 1;
+    }
+}
+
 /// Sizes Hy4-Flash's D97 narrow arena envelopes from worst-case dry probes (no exact-trace book or cartesian sweeps).
 pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const Drafter, kv: KVQuantConfig, encode: ?Encode, joined: usize) !*Plans {
     const drafts = drafter != null;
@@ -498,12 +523,17 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const 
             }
             if (p.joined > 2) {
                 var probe_slots: [joined_rows_max]usize = undefined;
-                for (joinedGroupProbeSlots(p.joined, &probe_slots)) |slots| {
+                const valid_slots = joinedGroupProbeSlots(p.joined, &probe_slots);
+                for (valid_slots, 0..) |slots, si| {
                     const n_use = groupDraftWidth(@as(usize, c.dfly.draft), p.joined, slots);
                     if (n_use == 0 or slots * (n_use + 1) > 64) continue;
                     var widths: [Drafter.max_batch_slots]u16 = @splat(@intCast(n_use));
                     try measureProbe(m, p, .{ .rows = n_use, .readout = .all, .keep_hidden = true, .kv = kv, .n = draft_deep, .phase = .draft, .drafter = d, .groups = widths[0..slots] });
                     probes += 1;
+                    if (si + 1 == valid_slots.len and draft_deep != 1 and reach > n_use + 1) {
+                        try measureProbe(m, p, .{ .rows = n_use, .readout = .all, .keep_hidden = true, .kv = kv, .n = 1, .phase = .draft, .drafter = d, .groups = widths[0..slots] });
+                        probes += 1;
+                    }
                 }
             }
         };
@@ -514,25 +544,50 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const 
         const deep = reach -| 1;
         try measureProbe(m, p, .{ .rows = p.joined, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = deep, .phase = .joined });
         probes += 1;
+        if (p.joined > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) and exl3.kernels.gemmNaxOn()) {
+            try measureProbe(m, p, .{ .rows = p.joined, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = deep, .phase = .joined, .lm_head_nax = true });
+            probes += 1;
+        }
         if (drafter != null and p.joined > 2) {
             var probe_slots: [joined_rows_max]usize = undefined;
-            for (joinedGroupProbeSlots(p.joined, &probe_slots)) |slots| {
-                var templates: [20][joined_rows_max]u16 = undefined;
+            const valid_slots = joinedGroupProbeSlots(p.joined, &probe_slots);
+            for (valid_slots, 0..) |slots, si| {
+                var templates: [max_group_templates][joined_rows_max]u16 = undefined;
                 const n_tpl = groupWidthTemplates(@as(usize, c.dfly.draft), p.joined, slots, &templates);
                 if (n_tpl > 0) {
                     var best_sum: usize = 0;
                     var best_ti: usize = 0;
+                    var widest_w: u16 = 0;
+                    var widest_sum: usize = 0;
+                    var widest_ti: usize = 0;
                     for (0..n_tpl) |ti| {
                         var sum: usize = 0;
                         for (templates[ti][0..slots]) |w| sum += w;
-                        if (sum >= best_sum) {
+                        if (sum > best_sum or (sum == best_sum and templates[ti][0] > templates[best_ti][0])) {
                             best_sum = sum;
                             best_ti = ti;
                         }
+                        if (templates[ti][0] > widest_w or (templates[ti][0] == widest_w and sum > widest_sum)) {
+                            widest_w = templates[ti][0];
+                            widest_sum = sum;
+                            widest_ti = ti;
+                        }
                     }
-                    const max_w = templates[best_ti][0];
-                    try measureProbe(m, p, .{ .rows = best_sum, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = reach -| max_w, .phase = .joined, .groups = templates[best_ti][0..slots] });
-                    probes += 1;
+                    const probe_tis = [_]usize{ best_ti, widest_ti };
+                    const probe_sums = [_]usize{ best_sum, widest_sum };
+                    const n_probes: usize = if (templates[widest_ti][0] > templates[best_ti][0]) 2 else 1;
+                    for (probe_tis[0..n_probes], probe_sums[0..n_probes]) |ti, sum_ti| {
+                        const max_w = templates[ti][0];
+                        const n_deep = reach -| max_w;
+                        try measureJoinedGroupProbe(m, p, kv, templates[ti][0..slots], sum_ti, n_deep, &probes);
+                        const n_straddle = straddleDepth(c, reach, max_w);
+                        if (n_straddle) |ns| if (ns != n_deep) {
+                            try measureJoinedGroupProbe(m, p, kv, templates[ti][0..slots], sum_ti, ns, &probes);
+                        };
+                        if (si + 1 == valid_slots.len and reach > max_w and 1 != n_deep and 1 != (n_straddle orelse 0)) {
+                            try measureJoinedGroupProbe(m, p, kv, templates[ti][0..slots], sum_ti, 1, &probes);
+                        }
+                    }
                 }
             }
         }
@@ -599,6 +654,218 @@ pub fn makeArena(m: *Model, p: *Plans, wide_rows: usize) !void {
     try p.host.mount(p.narrow, wide_need.max(p.encode), p.alignment, p.guard, null, .within_wide);
     const layout = p.layoutWith(wide_need);
     log.info("[plan] arena ready: wide scratch {d} KB, host ring {d} KB x {d}; own narrow {d} KB (wide chunk {d})\n", .{ layout.g >> 10, layout.h >> 10, layout.replicas, p.host.narrowBytes() >> 10, wide_rows });
+}
+
+/// Deterministic shape specification for dry pipeline discovery across all served boundaries.
+pub const WarmSpec = struct {
+    rows: usize,
+    n: usize,
+    readout: Readout,
+    phase: Phase = .forward,
+    keep_hidden: bool = false,
+};
+
+fn appendUniqueWarmSpec(list: *std.ArrayList(WarmSpec), gpa: std.mem.Allocator, reach: usize, spec: WarmSpec) !void {
+    if (spec.rows == 0 or spec.rows > reach or spec.n + spec.rows > reach) return;
+    if (spec.readout == .all and spec.rows > @as(usize, @intCast(fwd.verify_rows_max))) return;
+    for (list.items) |existing| if (std.meta.eql(existing, spec)) return;
+    try list.append(gpa, spec);
+}
+
+/// Builds the minimal deduplicated set of dry probes covering every narrow template width (`1..narrow_cap`),
+/// verifier/replay depth, group/window/sparse-threshold/straddle boundary, and wide prefill/DECODED boundary.
+pub fn coveringProbes(
+    gpa: std.mem.Allocator,
+    c: *const hy4_config.Config,
+    reach: usize,
+    chunk: usize,
+    beside: usize,
+    keep_hidden: bool,
+    drafts: bool,
+) ![]WarmSpec {
+    if (reach == 0) return gpa.alloc(WarmSpec, 0);
+    var list: std.ArrayList(WarmSpec) = .empty;
+    errdefer list.deinit(gpa);
+
+    const narrow_cap: usize = @min(@import("../sampler_draw.zig").max_rows * 2 + 1, reach);
+    const verify_max: usize = @min(@as(usize, @intCast(fwd.verify_rows_max)), reach);
+    const decode_max: usize = @min(@as(usize, @import("sushi_exl3").kernels.DECODE_ROWS_MAX), reach);
+    const g: usize = c.indexer.group;
+    const thr: usize = @as(usize, c.indexer.group_topk) * g;
+    const w: usize = c.window;
+    const full_span: usize = @min(@as(usize, @intCast(hy4_model.attn_span)), reach);
+    const g_span: usize = @min(full_span, @as(usize, @intCast(hy4_model.gathered_span)));
+    const wide_chunk: usize = @min(@max(chunk, 1), reach);
+
+    // 1. Shallow depths (n = 0 and n = 1) before sliding window and sparse indexer thresholds engage.
+    try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = 0, .readout = .last, .keep_hidden = keep_hidden });
+    if (drafts) try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = 0, .readout = .all, .keep_hidden = keep_hidden });
+    if (keep_hidden) try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = 0, .readout = .last, .keep_hidden = false });
+    if (verify_max >= 2) {
+        for (2..verify_max + 1) |vr| {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = vr, .n = 0, .readout = .all, .keep_hidden = keep_hidden });
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = vr, .n = 0, .readout = .last, .keep_hidden = keep_hidden });
+        }
+    }
+    if (g > 1) {
+        for ([_]usize{ g - 1, g, g + 1 }) |gw| {
+            const ph: Phase = if (gw <= verify_max) .forward else .wide;
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = gw, .n = 0, .readout = .last, .phase = ph, .keep_hidden = keep_hidden });
+        }
+    }
+    if (decode_max > verify_max) {
+        for (verify_max + 1..decode_max + 1) |dr| {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = dr, .n = 0, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
+        }
+    }
+    if (decode_max + 1 <= narrow_cap) {
+        const ph: Phase = if (decode_max + 1 <= verify_max) .forward else .wide;
+        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = decode_max + 1, .n = 0, .readout = .last, .phase = ph, .keep_hidden = keep_hidden });
+    }
+    if (narrow_cap > verify_max) {
+        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = narrow_cap, .n = 0, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
+    }
+
+    try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = 1, .readout = .last, .keep_hidden = keep_hidden });
+    if (verify_max >= 2) {
+        for (2..verify_max + 1) |vr| {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = vr, .n = 1, .readout = .all, .keep_hidden = keep_hidden });
+        }
+    }
+    if (drafts and verify_max >= 2) {
+        for (1..verify_max) |rr| {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rr, .n = 1, .readout = .none, .keep_hidden = true });
+        }
+    }
+
+    // 2. Group close, sliding window, and sparse threshold / straddle boundaries.
+    if (g > 2) {
+        for ([_]usize{ g - 1, g, g + 1 }) |d| {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = d, .readout = .last, .keep_hidden = keep_hidden });
+        }
+        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 2, .n = g - 1, .readout = .all, .keep_hidden = keep_hidden });
+    }
+    if (w > 0) {
+        for ([_]usize{ w -| 1, w, w + 1 }) |d| {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = d, .readout = .last, .keep_hidden = keep_hidden });
+        }
+        if (verify_max >= 2) {
+            for (2..verify_max + 1) |vr| {
+                try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = vr, .n = w -| 1, .readout = .all, .keep_hidden = keep_hidden });
+                if (w < thr or thr == 0) {
+                    try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = vr, .n = w, .readout = .all, .keep_hidden = keep_hidden });
+                }
+            }
+        }
+        if (decode_max > verify_max and (w < thr or thr == 0)) {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = decode_max, .n = w, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
+        }
+    }
+    if (thr > 1) {
+        for ([_]usize{ thr - 1, thr, thr + 1 }) |d| {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = d, .readout = .last, .keep_hidden = keep_hidden });
+        }
+        if (verify_max >= 2) {
+            for (2..verify_max + 1) |vr| {
+                try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = vr, .n = thr - 1, .readout = .all, .keep_hidden = keep_hidden });
+                try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = vr, .n = thr, .readout = .all, .keep_hidden = keep_hidden });
+            }
+        }
+        if (decode_max > verify_max) {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = decode_max, .n = thr - 1, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = decode_max, .n = thr, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
+        }
+    }
+
+    // 3. Every narrow chunk width 1..narrow_cap at deep context past sliding window and sparse threshold.
+    for (1..narrow_cap + 1) |r| {
+        const n_deep = reach - r;
+        const ph: Phase = if (r <= verify_max) .forward else .wide;
+        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = r, .n = n_deep, .readout = .last, .phase = ph, .keep_hidden = keep_hidden });
+        if (r <= verify_max) {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = r, .n = n_deep, .readout = .all, .phase = .forward, .keep_hidden = keep_hidden });
+        }
+        if (drafts and r < verify_max) {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = r, .n = n_deep, .readout = .none, .phase = .forward, .keep_hidden = true });
+        }
+    }
+    if (keep_hidden) {
+        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = reach - 1, .readout = .last, .keep_hidden = false });
+        if (reach >= 2) try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 2, .n = reach - 2, .readout = .last, .keep_hidden = false });
+    }
+
+    // 4. Wide prefill widths covering unaligned tails, pooled/dense span switches, DECODED_MIN_ROWS, beside, and chunk.
+    const decoded_min: usize = @intCast(@import("sushi_exl3").trunk_gemm.DECODED_MIN_ROWS);
+    const wide_cands = [_]usize{
+        narrow_cap + 1,
+        64,
+        100,
+        128,
+        full_span -| 1,
+        full_span,
+        full_span + 1,
+        full_span + g_span,
+        512,
+        decoded_min,
+        decoded_min + 1,
+        beside,
+        wide_chunk -| 1,
+        wide_chunk,
+    };
+    for (wide_cands) |rw| {
+        if (rw <= narrow_cap or rw > wide_chunk) continue;
+        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rw, .n = 0, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
+        if (rw == wide_chunk) {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rw, .n = 0, .readout = .none, .phase = .wide, .keep_hidden = keep_hidden });
+        }
+        if (straddleDepth(c, reach, rw)) |ns| {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rw, .n = ns, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
+        }
+        if (w > 1 and (thr == 0 or w < thr) and wide_chunk <= w) {
+            const half_straddle = @max(@as(usize, 1), w -| (rw / 2));
+            const win_straddle = if (half_straddle + rw <= reach) half_straddle else @max(@as(usize, 1), (w + 1) -| rw);
+            if (win_straddle < w and win_straddle + rw > w) {
+                try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rw, .n = win_straddle, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
+            }
+        }
+        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rw, .n = reach - rw, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
+    }
+
+    return list.toOwnedSlice(gpa);
+}
+
+/// Discovers and compiles all served Metal pipelines across `coveringProbes` with `core.dry_makes = true`
+/// without executing GPU forwards or reading streamed SSD experts. Returns false when no plans exist or sealed.
+pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside: usize) !bool {
+    const p = m.plans orelse m.recorded orelse return false;
+    if (core.sealed) return false;
+    const drafts = p.drafter != null;
+    const keep_h = drafts or m.keep_hidden;
+    const specs = try coveringProbes(gpa, &m.config, p.reach, chunk, beside, keep_h, drafts);
+    defer gpa.free(specs);
+
+    const was_dry = core.dry_makes;
+    core.dry_makes = true;
+    defer core.dry_makes = was_dry;
+
+    const made0 = core.pipelines;
+    const t0 = @import("../load_clock.zig").now();
+    var passes_ran: usize = 0;
+    for (specs) |sp| {
+        var passes = try recordPasses(m, gpa, .{
+            .rows = sp.rows,
+            .readout = sp.readout,
+            .keep_hidden = sp.keep_hidden,
+            .kv = p.kv,
+            .n = sp.n,
+            .phase = sp.phase,
+        }, p.reach, .zeros, .spread);
+        passes_ran += passes.traces.len;
+        passes.deinit();
+    }
+    const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
+    log.info("[hy4-plan] dry warm: {d} pipelines from {d} probes ({d} passes) in {d} ms\n", .{ core.pipelines - made0, specs.len, passes_ran, ms });
+    return true;
 }
 
 fn isNarrowForward(m: *const Model, p: *const Plans, ids: []const u32, vision: ?Model.VisionRows, req_: *const hy4_model.Request) bool {
@@ -732,15 +999,17 @@ pub fn endJoined(guard: *ArenaHost.NarrowGuard, segs: []const Model.Seg) !void {
     };
 }
 
-pub fn groupWidthTemplates(drafts: usize, joined: usize, slots: usize, out: *[20][joined_rows_max]u16) usize {
+pub fn groupWidthTemplates(drafts: usize, joined: usize, slots: usize, out: *[max_group_templates][joined_rows_max]u16) usize {
     const max_g = joined_rows_max;
-    if (slots < 2 or slots > max_g or slots >= joined) return 0;
+    if (drafts == 0 or slots < 2 or slots > max_g or slots >= joined) return 0;
     const uniform_max = fwd.groupRows(drafts, joined, slots);
     if (uniform_max < 2) return 0;
-    const max_w = uniform_max;
+    const block_max = @min(drafts + 1, @as(usize, @intCast(fwd.verify_rows_max)));
+    const max_w = @min(block_max, (joined - slots) + 1);
+    if (max_w < 2) return 0;
     var count: usize = 0;
     const Helper = struct {
-        fn add(dst: *[20][max_g]u16, cnt: *usize, sl: usize, lim: usize, cap_w: usize, vals: []const u16) void {
+        fn add(dst: *[max_group_templates][max_g]u16, cnt: *usize, sl: usize, lim: usize, cap_w: usize, vals: []const u16) void {
             if (cnt.* >= dst.len or vals.len != sl) return;
             var sum: usize = 0;
             var any_multi = false;
@@ -755,7 +1024,7 @@ pub fn groupWidthTemplates(drafts: usize, joined: usize, slots: usize, out: *[20
             @memcpy(dst[cnt.*][0..sl], vals);
             cnt.* += 1;
         }
-        fn addFill(dst: *[20][max_g]u16, cnt: *usize, sl: usize, lim: usize, cap_w: usize, k: usize, hi: u16) void {
+        fn addFill(dst: *[max_group_templates][max_g]u16, cnt: *usize, sl: usize, lim: usize, cap_w: usize, k: usize, hi: u16) void {
             if (k == 0 or k > sl) return;
             var row: [max_g]u16 = @splat(1);
             @memset(row[0..k], hi);
@@ -768,22 +1037,44 @@ pub fn groupWidthTemplates(drafts: usize, joined: usize, slots: usize, out: *[20
     }
     switch (slots) {
         2 => {
-            for ([_]u16{ 2, 4, 6 }) |w0| Helper.add(out, &count, 2, joined, max_w, &.{ w0, 1 });
+            for ([_]u16{ 2, 3, 4, 5, 6 }) |w0| Helper.add(out, &count, 2, joined, max_w, &.{ w0, 1 });
             Helper.add(out, &count, 2, joined, max_w, &.{ 6, 2 });
+            Helper.add(out, &count, 2, joined, max_w, &.{ 6, 4 });
+            Helper.add(out, &count, 2, joined, max_w, &.{ 5, 2 });
+            Helper.add(out, &count, 2, joined, max_w, &.{ 4, 2 });
         },
         3 => {
-            for ([_]u16{ 2, 4, 5 }) |w| Helper.add(out, &count, 3, joined, max_w, &.{ w, w, 1 });
-            for ([_]u16{ 2, 4, 5 }) |w| Helper.add(out, &count, 3, joined, max_w, &.{ w, 1, 1 });
+            for ([_]u16{ 2, 3, 4, 5, 6 }) |w| Helper.add(out, &count, 3, joined, max_w, &.{ w, w, 1 });
+            for ([_]u16{ 2, 3, 4, 5, 6 }) |w| Helper.add(out, &count, 3, joined, max_w, &.{ w, 1, 1 });
+            Helper.add(out, &count, 3, joined, max_w, &.{ 6, 4, 1 });
+            Helper.add(out, &count, 3, joined, max_w, &.{ 5, 4, 1 });
         },
         4 => {
-            for ([_]u16{ 2, 3, 4 }) |w| Helper.add(out, &count, 4, joined, max_w, &.{ w, w, 1, 1 });
-            Helper.add(out, &count, 4, joined, max_w, &.{ 4, 4, 4, 1 });
-            Helper.add(out, &count, 4, joined, max_w, &.{ 3, 3, 3, 1 });
-            for ([_]u16{ 2, 3, 4 }) |w| Helper.add(out, &count, 4, joined, max_w, &.{ w, 1, 1, 1 });
+            for ([_]u16{ 2, 3, 4, 5, 6 }) |w| Helper.add(out, &count, 4, joined, max_w, &.{ w, w, 1, 1 });
+            for ([_]u16{ 5, 4, 3, 2 }) |w| Helper.add(out, &count, 4, joined, max_w, &.{ w, w, w, 1 });
+            for ([_]u16{ 2, 3, 4, 5, 6 }) |w| Helper.add(out, &count, 4, joined, max_w, &.{ w, 1, 1, 1 });
+            Helper.add(out, &count, 4, joined, max_w, &.{ 6, 4, 4, 1 });
+            Helper.add(out, &count, 4, joined, max_w, &.{ 5, 4, 4, 1 });
+            Helper.add(out, &count, 4, joined, max_w, &.{ 4, 4, 2, 2 });
         },
         else => {
+            for ([_]u16{ 6, 5, 4 }) |hi| {
+                for ([_]usize{ 1, 2, 3 }) |k| if (k < slots) Helper.addFill(out, &count, slots, joined, max_w, k, hi);
+            }
             for ([_]usize{ 1, 2, 3, 4 }) |k| if (k < slots) Helper.addFill(out, &count, slots, joined, max_w, k, 3);
-            for ([_]usize{ 1, 2, slots / 2, slots -| 2, slots -| 1 }) |k| if (k >= 1 and k < slots) Helper.addFill(out, &count, slots, joined, max_w, k, 2);
+            for (1..slots) |k| Helper.addFill(out, &count, slots, joined, max_w, k, 2);
+            const two_tier = [_][4]u16{
+                .{ 5, 3, 3, 1 },
+                .{ 4, 4, 3, 1 },
+                .{ 4, 3, 3, 2 },
+                .{ 4, 4, 2, 2 },
+                .{ 4, 3, 1, 1 },
+            };
+            for (two_tier) |prefix| {
+                var row: [max_g]u16 = @splat(1);
+                @memcpy(row[0..4], &prefix);
+                Helper.add(out, &count, slots, joined, max_w, row[0..slots]);
+            }
         },
     }
     return count;
@@ -791,16 +1082,19 @@ pub fn groupWidthTemplates(drafts: usize, joined: usize, slots: usize, out: *[20
 
 pub fn groupDraftWidth(drafts: usize, joined: usize, slots: usize) usize {
     if (drafts == 0 or slots < 2 or slots > Drafter.max_batch_slots or slots >= joined) return 0;
-    var templates: [20][joined_rows_max]u16 = undefined;
+    var templates: [max_group_templates][joined_rows_max]u16 = undefined;
     const n_tpl = groupWidthTemplates(drafts, joined, slots, &templates);
     var max_w: usize = 0;
     for (templates[0..n_tpl]) |tpl| {
         if (tpl[0] > max_w) max_w = tpl[0];
     }
-    if (max_w < 2) return 0;
-    const by_batch = 64 / slots;
-    if (by_batch < 2) return 0;
-    return @min(drafts, @min(max_w - 1, by_batch - 1));
+    if (n_tpl == 0 or max_w < 2) return 0;
+    // Cap batched draft depth to the per-slot uniform share so high concurrency
+    // (e.g. N=8 at cap=16) drafts 1 token in one lmHead pass rather than 5 sequential
+    // passes that get clipped by the verify row budget.
+    const share = fwd.groupRows(drafts, joined, slots) -| 1;
+    const by_batch = (64 / slots) -| 1;
+    return @min(share, @min(max_w -| 1, by_batch));
 }
 
 pub fn beginJoinedGroups(m: *Model, groups: []const Model.Group) !ArenaHost.NarrowGuard {
@@ -821,16 +1115,13 @@ pub fn beginJoinedGroups(m: *Model, groups: []const Model.Group) !ArenaHost.Narr
     return p.host.beginNarrow();
 }
 
-/// Distinct valid slot counts (`2 <= slots <= joined / 2` and `slots <= Drafter.max_batch_slots`, where
-/// `groupRows >= 2`) covering widest-per-slot (`2`), balanced mid, and widest multi-row concurrency (`joined / 2`).
+/// All valid slot counts (`2 <= slots <= joined / 2` and `slots <= Drafter.max_batch_slots`, where
+/// `groupRows >= 2`) so every legal multi-slot concurrency width is covered by dry probes.
 pub fn joinedGroupProbeSlots(joined: usize, out: *[joined_rows_max]usize) []usize {
     if (joined < 4) return out[0..0];
     const max_sl = @min(joined / 2, Drafter.max_batch_slots);
-    const cands = [_]usize{ 2, @max(@as(usize, 2), max_sl / 2), max_sl };
     var n: usize = 0;
-    for (cands) |sl| {
-        if (sl < 2 or sl > max_sl) continue;
-        if (std.mem.indexOfScalar(usize, out[0..n], sl) != null) continue;
+    for (2..max_sl + 1) |sl| {
         out[n] = sl;
         n += 1;
     }
@@ -1240,19 +1531,177 @@ test "hy4 plan: joined-groups verify and batched draft probe slots are non-empty
     // Document the bug: slots == joined always returns 0 from groupWidthTemplates and groupDraftWidth.
     for (4..joined_rows_max + 1) |joined| {
         const slots = @min(joined, Drafter.max_batch_slots);
-        var templates: [20][joined_rows_max]u16 = undefined;
+        var templates: [max_group_templates][joined_rows_max]u16 = undefined;
         try t.expectEqual(@as(usize, 0), groupWidthTemplates(drafts, joined, slots, &templates));
         try t.expectEqual(@as(usize, 0), groupDraftWidth(drafts, joined, slots));
     }
-    // Verify joinedGroupProbeSlots covers valid templates AND batched draft widths for every joined in 4..16.
+    // Verify joinedGroupProbeSlots covers every valid slot count 2..joined/2 (including odd/intermediate widths)
+    // and valid templates + batched draft widths for every joined in 4..16.
     var probe_slots_buf: [joined_rows_max]usize = undefined;
     for (4..joined_rows_max + 1) |joined| {
         const valid = joinedGroupProbeSlots(joined, &probe_slots_buf);
-        try t.expect(valid.len > 0);
-        for (valid) |sl| {
-            var templates: [20][joined_rows_max]u16 = undefined;
+        const max_sl = @min(joined / 2, Drafter.max_batch_slots);
+        try t.expectEqual(max_sl - 1, valid.len);
+        for (valid, 2..) |sl, want_sl| {
+            try t.expectEqual(want_sl, sl);
+            var templates: [max_group_templates][joined_rows_max]u16 = undefined;
             try t.expect(groupWidthTemplates(drafts, joined, sl, &templates) > 0);
             try t.expect(groupDraftWidth(drafts, joined, sl) > 0);
         }
     }
+    // Verify all slots 2..8 stay strictly below max_group_templates (no silent truncation) and cover mixed shapes.
+    var tpl_buf: [max_group_templates][joined_rows_max]u16 = undefined;
+    for (2..9) |slots| {
+        const cnt = groupWidthTemplates(drafts, 16, slots, &tpl_buf);
+        try t.expect(cnt > 0 and cnt < max_group_templates);
+    }
+    const cnt5 = groupWidthTemplates(drafts, 16, 5, &tpl_buf);
+    for ([_][5]u16{ .{ 4, 4, 2, 2, 1 }, .{ 4, 3, 1, 1, 1 } }) |w| {
+        var found = false;
+        for (tpl_buf[0..cnt5]) |row| if (std.mem.eql(u16, row[0..5], &w)) {
+            found = true;
+            break;
+        };
+        try t.expect(found);
+    }
+    const cnt8 = groupWidthTemplates(drafts, 16, 8, &tpl_buf);
+    const wants = [_][8]u16{
+        .{ 6, 1, 1, 1, 1, 1, 1, 1 },
+        .{ 5, 5, 1, 1, 1, 1, 1, 1 },
+        .{ 4, 4, 3, 1, 1, 1, 1, 1 },
+        .{ 3, 3, 3, 3, 1, 1, 1, 1 },
+        .{ 2, 2, 2, 2, 2, 1, 1, 1 },
+    };
+    for (wants) |w| {
+        var found = false;
+        for (tpl_buf[0..cnt8]) |row| if (std.mem.eql(u16, row[0..8], &w)) {
+            found = true;
+            break;
+        };
+        try t.expect(found);
+    }
+}
+
+test "hy4 plan: coveringProbes covers shallow boundaries, narrow 1..narrow_cap depths, straddles, decoded wide edges, and deduplicates" {
+    const t = std.testing;
+    const a = t.allocator;
+    const rel_cfg = try hy4_config.parseText(hy4_config.release_file);
+
+    const hasProbe = struct {
+        fn find(list: []const WarmSpec, rows: usize, n: usize, readout: Readout, phase: Phase) bool {
+            for (list) |p| if (p.rows == rows and p.n == n and p.readout == readout and p.phase == phase) return true;
+            return false;
+        }
+        fn findAnyDepth(list: []const WarmSpec, rows: usize, readout: Readout, phase: Phase) bool {
+            for (list) |p| if (p.rows == rows and p.readout == readout and p.phase == phase) return true;
+            return false;
+        }
+    };
+
+    // 1. Release geometry: reach=100000, chunk=4096, beside=2048, drafts=true.
+    const reach: usize = 100_000;
+    const rel = try coveringProbes(a, &rel_cfg, reach, 4096, 2048, true, true);
+    defer a.free(rel);
+    try t.expect(rel.len > 0);
+
+    // Every entry must be unique (deduplicated).
+    for (rel, 0..) |p0, i| {
+        for (rel[i + 1 ..]) |p1| try t.expect(!std.meta.eql(p0, p1));
+    }
+
+    // Every narrow width 1..narrow_cap at deep past-threshold context, plus .all/.none on verify widths.
+    const narrow_cap: usize = @import("../sampler_draw.zig").max_rows * 2 + 1;
+    const verify_max: usize = @intCast(fwd.verify_rows_max);
+    for (1..narrow_cap + 1) |r| {
+        const ph: Phase = if (r <= verify_max) .forward else .wide;
+        try t.expect(hasProbe.find(rel, r, reach - r, .last, ph));
+        if (r <= verify_max) try t.expect(hasProbe.find(rel, r, reach - r, .all, .forward));
+        if (r >= 1 and r < verify_max) try t.expect(hasProbe.find(rel, r, reach - r, .none, .forward));
+    }
+
+    // Shallow/boundary checks: n = 0, n = 1, indexer group edge, sliding window, sparse threshold.
+    try t.expect(hasProbe.find(rel, 1, 0, .last, .forward));
+    try t.expect(hasProbe.find(rel, 1, 1, .last, .forward));
+    const rel_g: usize = rel_cfg.indexer.group;
+    const rel_w: usize = rel_cfg.window;
+    const rel_thr: usize = @as(usize, rel_cfg.indexer.group_topk) * rel_g;
+    for ([_]usize{ rel_g - 1, rel_g, rel_g + 1, rel_w - 1, rel_w, rel_w + 1, rel_thr - 1, rel_thr, rel_thr + 1 }) |boundary| {
+        try t.expect(hasProbe.find(rel, 1, boundary, .last, .forward));
+    }
+    var wide_group_cfg = rel_cfg;
+    wide_group_cfg.indexer.group = 32;
+    wide_group_cfg.indexer.group_topk = 64;
+    const wg = try coveringProbes(a, &wide_group_cfg, reach, 4096, 2048, true, true);
+    defer a.free(wg);
+    for ([_]usize{ 31, 32, 33, 511, 512, 513, 2047, 2048, 2049 }) |boundary| {
+        try t.expect(hasProbe.find(wg, 1, boundary, .last, .forward));
+    }
+    // Pre-threshold and straddle verify widths (window < thr, straddle thr - 1, direct_sparse at thr).
+    for (2..verify_max + 1) |vr| {
+        try t.expect(hasProbe.find(rel, vr, 0, .all, .forward));
+        try t.expect(hasProbe.find(rel, vr, 1, .all, .forward));
+        try t.expect(hasProbe.find(rel, vr, 512, .all, .forward));
+        try t.expect(hasProbe.find(rel, vr, 2047, .all, .forward));
+        try t.expect(hasProbe.find(rel, vr, 2048, .all, .forward));
+    }
+
+    // Wide edges: unaligned tail, full_span + 1, DECODED_MIN_ROWS, beside, chunk - 1, chunk.
+    for ([_]usize{ narrow_cap + 1, 64, 100, 128, 255, 256, 257, 288, 512, 1024, 1025, 2048, 4095, 4096 }) |w_width| {
+        try t.expect(hasProbe.find(rel, w_width, reach - w_width, .last, .wide));
+        try t.expect(hasProbe.findAnyDepth(rel, w_width, .last, .wide));
+    }
+
+    // 2. Non-drafter tiny geometry: replays (.none) must not be emitted; degenerate reach == 0 empty.
+    var tiny_cfg = rel_cfg;
+    tiny_cfg.window = 8;
+    tiny_cfg.indexer.group = 4;
+    tiny_cfg.indexer.group_topk = 4;
+    const tiny = try coveringProbes(a, &tiny_cfg, 128, 64, 32, false, false);
+    defer a.free(tiny);
+    for (tiny) |p| if (p.phase == .forward) try t.expect(p.readout != .none);
+
+    // 3. Boundary nuances: synthetic w == 1 keeps decode_max at n = 1, and w < thr with wide_chunk <= w straddles w.
+    var w1_cfg = rel_cfg;
+    w1_cfg.window = 1;
+    const w1 = try coveringProbes(a, &w1_cfg, reach, 4096, 2048, true, true);
+    defer a.free(w1);
+    const decode_max: usize = @intCast(@import("sushi_exl3").kernels.DECODE_ROWS_MAX);
+    try t.expect(hasProbe.find(w1, 1, 2, .last, .forward));
+    if (decode_max > verify_max) {
+        try t.expect(hasProbe.find(w1, decode_max, 1, .last, .wide));
+    }
+
+    const w512 = try coveringProbes(a, &rel_cfg, reach, 512, 256, true, true);
+    defer a.free(w512);
+    for ([_]usize{ 64, 512 }) |rw| {
+        var straddles_w = false;
+        for (w512) |p| {
+            if (p.rows == rw and p.phase == .wide and p.readout == .last and p.n > 0 and p.n < rel_w and p.n + p.rows > rel_w) {
+                straddles_w = true;
+                break;
+            }
+        }
+        try t.expect(straddles_w);
+    }
+
+    const empty = try coveringProbes(a, &rel_cfg, 0, 4096, 2048, false, false);
+    defer a.free(empty);
+    try t.expectEqual(@as(usize, 0), empty.len);
+}
+
+test "hy4 plan: makeWarmPipelines declines sealed engine and model without plans cleanly" {
+    const t = std.testing;
+    var m: Model = undefined;
+    m.plans = null;
+    m.recorded = null;
+    try t.expectEqual(false, try makeWarmPipelines(&m, t.allocator, 512, 0));
+
+    var p: Plans = .{ .gpa = t.allocator, .reach = 32, .kv = KVQuantConfig.engine_default };
+    m.plans = &p;
+    const was_sealed = core.sealed;
+    core.sealed = true;
+    defer core.sealed = was_sealed;
+    const dry_before = core.dry_makes;
+    try t.expectEqual(false, try makeWarmPipelines(&m, t.allocator, 512, 0));
+    try t.expectEqual(dry_before, core.dry_makes);
 }

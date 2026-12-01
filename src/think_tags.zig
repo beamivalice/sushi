@@ -1,7 +1,8 @@
 const std = @import("std");
 const testing = std.testing;
 const chat = @import("chat.zig");
-const Tokenizer = @import("tokenizer.zig").Tokenizer;
+const tokenizer_mod = @import("tokenizer.zig");
+const Tokenizer = tokenizer_mod.Tokenizer;
 const tool_calls_mod = @import("tool_calls.zig");
 const BARE_INVOKE = tool_calls_mod.BARE_INVOKE;
 const tool_reading = @import("tool_reading.zig");
@@ -2563,6 +2564,69 @@ pub fn unstreamedReasoning(reasoning: []const u8, already: usize) ?[]const u8 {
     return reasoning[already..];
 }
 
+pub const BudgetedReasoning = struct {
+    text: []const u8,
+    owned: bool,
+    truncated: bool = false,
+    total_tokens: usize = 0,
+};
+
+pub fn reasoningWithinBudget(allocator: std.mem.Allocator, tok: *const Tokenizer, reasoning: []const u8, budget: i32) !BudgetedReasoning {
+    if (budget < 0) return .{ .text = reasoning, .owned = false };
+    const bare = try withoutLead(allocator, reasoning);
+    const clean = bare orelse reasoning;
+    const ids = tok.encode(allocator, clean) catch |err| {
+        if (bare) |b| allocator.free(b);
+        return err;
+    };
+    defer allocator.free(ids);
+    const n: usize = @intCast(budget);
+    if (ids.len <= n) {
+        return if (bare) |b|
+            .{ .text = b, .owned = true, .truncated = false, .total_tokens = ids.len }
+        else
+            .{ .text = reasoning, .owned = false, .truncated = false, .total_tokens = ids.len };
+    }
+    if (bare) |b| allocator.free(b);
+    const cut = try tok.decode(allocator, ids[0..n]);
+    const whole = wholeCharsLen(cut);
+    if (whole == cut.len) return .{ .text = cut, .owned = true, .truncated = true, .total_tokens = ids.len };
+    defer allocator.free(cut);
+    return .{ .text = try allocator.dupe(u8, cut[0..whole]), .owned = true, .truncated = true, .total_tokens = ids.len };
+}
+
+/// The length of `text` without a trailing character a token cut left half-written.
+fn wholeCharsLen(text: []const u8) usize {
+    var i = text.len;
+    while (i > text.len -| 3) {
+        i -= 1;
+        if (text[i] & 0xC0 == 0x80) continue;
+        const want = std.unicode.utf8ByteSequenceLength(text[i]) catch return text.len;
+        return if (i + want > text.len) i else text.len;
+    }
+    return text.len;
+}
+
+/// Remainder of `reasoning` past the `already` bytes streamed (in raw `reasoning` coordinates), capped to `budget`.
+/// When `budget >= 0`, `reasoningWithinBudget` drops structural tag leads, so `already` maps to its lead-free byte count.
+pub fn unstreamedBudgetedReasoning(
+    allocator: std.mem.Allocator,
+    tok: ?*const Tokenizer,
+    reasoning: []const u8,
+    already: usize,
+    budget: i32,
+) !struct { capped: BudgetedReasoning, rest: ?[]const u8 } {
+    if (budget < 0 or tok == null) {
+        return .{
+            .capped = .{ .text = reasoning, .owned = false },
+            .rest = unstreamedReasoning(reasoning, already),
+        };
+    }
+    const capped = try reasoningWithinBudget(allocator, tok.?, reasoning, budget);
+    const offset = bareLen(reasoning[0..@min(already, reasoning.len)]);
+    return .{ .capped = capped, .rest = unstreamedReasoning(capped.text, offset) };
+}
+
 test "split content: think tags never reach content" {
     try testing.expectEqualStrings("Hello", splitThinkBlock(.text, "<think>reasoning</think>Hello", true, false).content);
     try testing.expectEqualStrings("Hello", splitThinkBlock(.text, "<think>reasoning</think>\nHello", true, false).content);
@@ -3862,7 +3926,6 @@ test "decodeReply: a think tag token carries the lead, plain pieces spelling it 
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
-    const tokenizer_mod = @import("tokenizer.zig");
     var lone = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<think>"});
     defer tokenizer_mod.deinitTestTokenizer(&lone);
     // A pack with one of the pair as an added token has no tag token: its tags are text.
@@ -3891,7 +3954,6 @@ test "decodeReply: a call opener token carries the lead where the tokenizer has 
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
-    const tokenizer_mod = @import("tokenizer.zig");
     var hermes = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>", "</tool_call>" });
     defer tokenizer_mod.deinitTestTokenizer(&hermes);
     try testing.expectEqual(Reading.call_token, readingOf(&hermes));
@@ -3955,7 +4017,6 @@ test "decodeReply: a call opener token carries the lead where the tokenizer has 
 test "streaming reply decode matches whole decodeReply on split tag_lead UTF-8 bytes" {
     const a = testing.allocator;
     const stop_seq = @import("stop_sequences.zig");
-    const tokenizer_mod = @import("tokenizer.zig");
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
     var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>" });
@@ -4030,7 +4091,6 @@ test "openThoughtFlush and settledReasoning hold back trailing tabs and carriage
 
 test "reasoningTokenCount: counts split thought tokens without tag/content collisions or tok.encode fallback" {
     const a = testing.allocator;
-    const tokenizer_mod = @import("tokenizer.zig");
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -4102,7 +4162,6 @@ test "reasoningTokenCount: counts split thought tokens without tag/content colli
 
 test "thoughtBodySpans and reasoningTokenCount: template-opened thought containing an inner <think> token keeps leading text through close or end" {
     const a = testing.allocator;
-    const tokenizer_mod = @import("tokenizer.zig");
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -4213,4 +4272,97 @@ test "ThinkScan: per-token work stays flat after a close while holding a reopene
     try testing.expect(max_span <= 64);
     try buf.appendSlice(testing.allocator, "</think>");
     try testing.expectEqual(StreamThinkGate.split_think, streamThinkGateScan(buf.items, true, false, false, &scan));
+}
+
+test "reasoningWithinBudget cuts a thought at the budget and keeps a shorter one whole" {
+    const a = std.testing.allocator;
+    var tok = Tokenizer.initEmpty(a);
+    defer tok.vocab.deinit();
+    defer tok.id_to_token.deinit();
+    defer tok.merge_ranks.deinit();
+    defer tok.special_tokens.deinit();
+    defer tok.unicode_to_byte.deinit();
+    try tok.special_tokens.put("aa", 1);
+    try tok.special_tokens.put("bb", 2);
+    try tok.special_tokens.put("cc", 3);
+    try tok.id_to_token.put(1, "aa");
+    try tok.id_to_token.put(2, "bb");
+    try tok.id_to_token.put(3, "cc");
+    const thought = "aabbcc";
+    const under = try reasoningWithinBudget(a, &tok, thought, 3);
+    defer if (under.owned) a.free(under.text);
+    try std.testing.expect(!under.owned);
+    try std.testing.expectEqualStrings(thought, under.text);
+    const over = try reasoningWithinBudget(a, &tok, thought, 2);
+    defer if (over.owned) a.free(over.text);
+    try std.testing.expectEqualStrings("aabb", over.text);
+}
+
+test "reasoningWithinBudget never cuts inside a character" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const thought = "a\u{e9}\u{4e2d}\u{1F600}b";
+    const ids = try tok.encode(a, thought);
+    defer a.free(ids);
+    for (0..ids.len) |n| {
+        const cut = try reasoningWithinBudget(a, &tok, thought, @intCast(n));
+        defer if (cut.owned) a.free(cut.text);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(cut.text));
+        try std.testing.expect(std.mem.startsWith(u8, thought, cut.text));
+    }
+}
+
+test "reasoningWithinBudget strips structural tag leads before encoding and never splits them" {
+    const a = std.testing.allocator;
+    const lead = Reading.call_token.lead();
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const bare = "ab<tool_call>cd";
+    const thought = try std.mem.concat(a, u8, &.{ "ab", lead, "<tool_call>cd" });
+    defer a.free(thought);
+    const bare_ids = try tok.encode(a, bare);
+    defer a.free(bare_ids);
+    try std.testing.expectEqual(@as(usize, 5), bare_ids.len);
+    const full = try reasoningWithinBudget(a, &tok, thought, @intCast(bare_ids.len));
+    defer if (full.owned) a.free(full.text);
+    try std.testing.expectEqualStrings(bare, full.text);
+    for (0..bare_ids.len + 1) |n| {
+        const cut = try reasoningWithinBudget(a, &tok, thought, @intCast(n));
+        defer if (cut.owned) a.free(cut.text);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(cut.text));
+        try std.testing.expect(std.mem.indexOf(u8, cut.text, lead) == null);
+        try std.testing.expect(std.mem.indexOf(u8, cut.text, "\u{fffd}") == null);
+        try std.testing.expect(std.mem.startsWith(u8, bare, cut.text));
+    }
+}
+
+test "unstreamedBudgetedReasoning aligns already-streamed offset across structural tag leads" {
+    const a = std.testing.allocator;
+    const lead = Reading.call_token.lead();
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const streamed_prefix = try std.mem.concat(a, u8, &.{ "plan ", lead, "<tool_call> " });
+    defer a.free(streamed_prefix);
+    const full = try std.mem.concat(a, u8, &.{ streamed_prefix, "more" });
+    defer a.free(full);
+
+    const unbounded = try unstreamedBudgetedReasoning(a, &tok, full, streamed_prefix.len, -1);
+    defer if (unbounded.capped.owned) a.free(unbounded.capped.text);
+    try std.testing.expectEqualStrings("more", unbounded.rest.?);
+
+    const within = try unstreamedBudgetedReasoning(a, &tok, full, streamed_prefix.len, 100);
+    defer if (within.capped.owned) a.free(within.capped.text);
+    try std.testing.expectEqualStrings("more", within.rest.?);
+
+    // Bare text is "plan <tool_call> more": 5 ("plan ") + 1 (<tool_call>) + 1 (" ") + 2 ("mo") = 9 tokens.
+    const cut = try unstreamedBudgetedReasoning(a, &tok, full, streamed_prefix.len, 9);
+    defer if (cut.capped.owned) a.free(cut.capped.text);
+    try std.testing.expectEqualStrings("mo", cut.rest.?);
 }

@@ -99,8 +99,8 @@ pub fn moeRoutingChainOn(router_logits: mlx.mlx_array, select: mlx.mlx_array, k:
 /// before selection. The composed chain is ~28 dispatches per MoE layer x 41 layers,
 /// and a dispatch prices at 1.76 us on this arch (SUSHI_DISPATCH_PROBE
 /// slope over 1000 injected ops), so that chain alone is ~2 ms of a 19 ms token.
-/// `softmax_gate` is `softmax` plus the shared-expert gate's logit, a dot of one x row with a flat
-/// weight vector that the simdgroups sitting out the selection compute meanwhile.
+/// `softmax_gate` is `softmax` plus the shared-expert gate's logit, a dot of each `x` row (1..32 rows)
+/// with a flat weight vector that the simdgroups sitting out the selection compute meanwhile.
 const RouterMode = enum(u8) { softmax = 0, sigmoid_bias = 1, sigmoid_bias_grouped = 2, softmax_gate = 3 };
 
 /// Largest expert count the kernel will stage in threadgroup memory. The
@@ -440,7 +440,7 @@ pub fn moeRouterFusedEnabled() bool {
     return moe_router_fused_override orelse true;
 }
 
-/// The shared-expert gate's logit folded into a softmax router: one `x` row and the flat weight vector `w`.
+/// The shared-expert gate's logit folded into a softmax router: 1..32 `x` rows and the flat weight vector `w`.
 pub const RouterGate = struct { x: mlx.mlx_array, w: mlx.mlx_array };
 
 /// One-kernel replacement for `moeRoutingChain` / `sigmoidBiasRoutingChain`.
@@ -500,14 +500,14 @@ pub fn moeRouterTopKGate(
     if (rows < 1) return null;
 
     const tg = moeRouterThreadGroup(num_experts);
-    // Bit-equality holds only for the one-row dot MLX runs as a single 512-thread block, and each
-    // 1024 elements of it needs a simdgroup besides the selecting one.
+    // Bit-equality holds per row with MLX's one-block 512-thread `dot_product` (`mtp_dense_rows`,
+    // rows 1..32), and each 1024 elements of it needs a simdgroup besides the selecting one.
     var gate_k: c_int = 0;
     var gate_dtype: mlx.mlx_dtype = .bfloat16;
     if (gate) |gt| {
         const wn = mlx.mlx_array_size(gt.w);
         gate_dtype = mlx.mlx_array_dtype(gt.x);
-        if (rows != 1 or wn == 0 or wn > 16384 or wn % 8 != 0 or mlx.mlx_array_size(gt.x) != wn) return null;
+        if (rows > 32 or wn == 0 or wn > 16384 or wn % 8 != 0 or mlx.mlx_array_size(gt.x) != @as(usize, @intCast(rows)) * wn) return null;
         if ((gate_dtype != .bfloat16 and gate_dtype != .float16) or mlx.mlx_array_dtype(gt.w) != gate_dtype or out_dtype != gate_dtype) return null;
         if (@divTrunc(tg, 32) - 1 < @as(c_int, @intCast((wn + 1023) / 1024))) return null;
         gate_k = @intCast(wn);
@@ -540,7 +540,9 @@ pub fn moeRouterTopKGate(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &out_shape, lsh.len, .uint32));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &out_shape, lsh.len, out_dtype));
         if (mode == .softmax_gate) {
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &[_]c_int{1}, 1, out_dtype));
+            var gate_shape = out_shape;
+            gate_shape[lsh.len - 1] = 1;
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &gate_shape, lsh.len, out_dtype));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GK", gate_k));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "TX", gate_dtype));
         }
@@ -1004,4 +1006,101 @@ test "a route scale the engine's pool refuses is an error and is not kept: the n
     const a = try routeScale(es, 2.5);
     try std.testing.expect(a.ctx != null);
     try std.testing.expect(!mlx.errorPending());
+}
+
+test "softmax_gate multi-row matches mtp_dense_rows and single-row routing bit-for-bit across rows 1..16" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    moe_router_fused_override = true;
+    defer moe_router_fused_override = null;
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x50F76A7E);
+    const rnd = prng.random();
+    const mtp_dense_rows = @import("mtp_dense_rows.zig");
+
+    const E: c_int = 512;
+    const K: c_int = 10;
+    const GK: usize = 2560;
+    const bf = struct {
+        fn f(buf: []const f32, shape: []const c_int, st: mlx.mlx_stream) !mlx.mlx_array {
+            const a32 = mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float32);
+            defer _ = mlx.mlx_array_free(a32);
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_astype(&out, a32, .bfloat16, st));
+            return out;
+        }
+    }.f;
+
+    const wbuf = try allocator.alloc(f32, GK);
+    defer allocator.free(wbuf);
+    for (wbuf) |*v| v.* = (rnd.float(f32) - 0.5) * 0.4;
+
+    for ([_]mlx.mlx_stream{ mlx.gpuStream(), mlx.engine.stream() }) |s| {
+        const scope = mlx.engine.enter(s);
+        defer scope.end();
+        const w_row = try bf(wbuf, &.{ 1, @intCast(GK) }, s);
+        defer _ = mlx.mlx_array_free(w_row);
+        try mlx.check(mlx.mlx_array_eval(w_row));
+        const w_t = try transposeBf16Weight(w_row, s);
+        defer _ = mlx.mlx_array_free(w_t);
+        try mlx.check(mlx.mlx_array_eval(w_t));
+        var w_flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w_flat);
+        try mlx.check(mlx.mlx_reshape(&w_flat, w_t, &[_]c_int{@intCast(GK)}, 1, s));
+        var w_vec = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w_vec);
+        try mlx.check(mlx.mlx_contiguous(&w_vec, w_flat, false, s));
+
+        for ([_]c_int{ 1, 2, 3, 4, 8, 16 }) |rows| {
+            const lbuf = try allocator.alloc(f32, @intCast(rows * E));
+            defer allocator.free(lbuf);
+            const xbuf = try allocator.alloc(f32, @as(usize, @intCast(rows)) * GK);
+            defer allocator.free(xbuf);
+            for (lbuf) |*v| v.* = (rnd.float(f32) - 0.5) * 8.0;
+            for (xbuf) |*v| v.* = (rnd.float(f32) - 0.5) * 4.0;
+            const logits = try bf(lbuf, &.{ 1, rows, E }, s);
+            defer _ = mlx.mlx_array_free(logits);
+            const x = try bf(xbuf, &.{ 1, rows, @intCast(GK) }, s);
+            defer _ = mlx.mlx_array_free(x);
+
+            const want_gate = (try mtp_dense_rows.matmul(s, x, w_t)) orelse return error.MtpDenseDeclined;
+            defer _ = mlx.mlx_array_free(want_gate);
+            const plain = (try moeRouterTopK(s, logits, .{ .ctx = null }, K, .softmax, true, 1.0, .bfloat16, 0, 0)) orelse
+                return error.FusedRouterDeclined;
+            defer _ = mlx.mlx_array_free(plain.inds);
+            defer _ = mlx.mlx_array_free(plain.norm_scores);
+            const gated = (try moeRouterTopKGate(s, logits, .{ .ctx = null }, K, .softmax, true, 1.0, .bfloat16, 0, 0, .{ .x = x, .w = w_vec })) orelse
+                return error.FusedRouterDeclined;
+            defer _ = mlx.mlx_array_free(gated.inds);
+            defer _ = mlx.mlx_array_free(gated.norm_scores);
+            defer _ = mlx.mlx_array_free(gated.gate_logit);
+
+            try testing.expectEqualSlices(c_int, &.{ 1, rows, 1 }, mlx.getShape(gated.gate_logit));
+            const a = try allocator.alloc(f32, @intCast(rows));
+            defer allocator.free(a);
+            const b = try allocator.alloc(f32, @intCast(rows));
+            defer allocator.free(b);
+            try testReadF32(want_gate, a, s);
+            try testReadF32(gated.gate_logit, b, s);
+            for (a, b) |av, bv| try testing.expectEqual(@as(u32, @bitCast(av)), @as(u32, @bitCast(bv)));
+
+            const pi = try allocator.alloc(f32, @intCast(rows * K));
+            defer allocator.free(pi);
+            const gi = try allocator.alloc(f32, @intCast(rows * K));
+            defer allocator.free(gi);
+            const ps = try allocator.alloc(f32, @intCast(rows * K));
+            defer allocator.free(ps);
+            const gs = try allocator.alloc(f32, @intCast(rows * K));
+            defer allocator.free(gs);
+            try testReadF32(plain.inds, pi, s);
+            try testReadF32(gated.inds, gi, s);
+            try testReadF32(plain.norm_scores, ps, s);
+            try testReadF32(gated.norm_scores, gs, s);
+            try testing.expectEqualSlices(f32, pi, gi);
+            try testing.expectEqualSlices(f32, ps, gs);
+        }
+    }
 }

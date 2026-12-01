@@ -2,19 +2,19 @@
 
 # Running DeepSeek-V4.1-Flash on 64 GB and 96 GB Macs with Sushi
 
-This guide shows how to build [Sushi](https://github.com/beamivalice/sushi) with the DS4.1 expert-prefetcher fixes from [PR #128](https://github.com/beamivalice/sushi/pull/128) and serve `DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw` on 64 GB or 96 GB Apple Silicon Macs (plus a 48 GB stretch config) using SSD expert streaming, `--expert-cache-bias`, and DSpark speculative decoding.
+This guide shows how to build [Sushi](https://github.com/beamivalice/sushi) with the DS4.1 expert-prefetcher fixes from [PR #128](https://github.com/beamivalice/sushi/pull/128) (now merged on `main`, `1.9.0-dev1`, alongside Sushi Cooler defaults, D97 static arenas, and 48/64/96 GB RAM auto-budgets) and serve `DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw` on 64 GB or 96 GB Apple Silicon Macs (plus a 48 GB stretch config) using SSD expert streaming, `--expert-cache-bias`, and DSpark speculative decoding.
 
-On a 64 GB budget (`--ssd-budget-gb 42`, 47 cached experts/layer), this setup keeps exact 7,498-position KLD at `0.1188` (`bias=0.6`) or `0.1612` (`bias=0.9`) against the FP8 teacher while reaching `48-82 tok/s` across prose, code, echo, and rename workloads on a fast internal NVMe SSD. On a 96 GB M5 Ultra Studio (`--ssd-budget-gb 80`, ~120 cached experts/layer), you get ~2.5x the expert cache, letting you lower `--expert-cache-bias` to `0.3-0.4` for near-resident 2.7bpw quality (`~0.08-0.10` KLD) with 256K-1M context.
+In `@STRML`'s 2026-11-26 PR #128 measurements (recorded with the deprecated weights-only `--ssd-budget-gb 42`, 47 cached experts/layer — current Sushi uses `--memory-budget-gb` for total unified RAM or auto-budgets on 48/64/96 GB Macs when omitted), this setup keeps exact 7,498-position KLD at `0.1188` (`bias=0.6`) or `0.1612` (`bias=0.9`) against the FP8 teacher while reaching `48-82 tok/s` across prose, code, echo, and rename workloads on a fast internal NVMe SSD. On a 96 GB M5 Ultra Studio (recorded at `--ssd-budget-gb 80`, ~120 cached experts/layer), you get ~2.5x the expert cache, letting you lower `--expert-cache-bias` to `0.3-0.4` for near-resident 2.7bpw quality (`~0.08-0.10` KLD) with 256K-1M context.
 
-## Why build from `main` instead of stock `brew install sushi`
+## Building from `main` vs. Homebrew
 
-[PR #128](https://github.com/beamivalice/sushi/pull/128) is merged on `beamivalice/sushi` `main`. Until it ships in a tagged Homebrew release, building from `main` gives you three fixes that matter directly for 64 GB streaming decode:
+[PR #128](https://github.com/beamivalice/sushi/pull/128) is merged on `beamivalice/sushi` `main` (`1.9.0-dev1`), along with Sushi Cooler (`ds41_cooler`, on by default), D97 static-ledger chunking, and automatic `48/64/96 GB` RAM budgeting (`model_load.RamTier`). Building from `main` (or installing a release newer than `1.8.0` on Homebrew) gives you three fixes that matter directly for 64 GB streaming decode:
 
 1. **Fractional-share prefetch pacing (`PrefetchCredit.nextAffords` + enqueue reservation).** On 40-layer DS4.1 packs (`37` target layers at `lead = 3`, ~`11.7 MB` per expert), normal decode rounds grant less than one expert per layer, which left `--ssd-prefetch` at `0` queued jobs during decode. Carrying skipped layers' shares and reserving `min_bytes` on enqueue keeps prefetching active without burst-queuing into the worker.
 2. **Pre-faulted SSD read-rate probe (`Engine.probeReadRate`).** Previously, probing newly mapped virtual slab pages across every layer and dividing by loop wall time let first-touch VM page faults drag readings down to `3.5-3.6 GB/s` on a `12 GB/s` SSD. Pre-faulting one layer's probe slots and measuring `fill_ns` keeps the probe steady at true NVMe speed.
 3. **Cache-bias-aware prefetch ranking (`Engine.prefetchPenalty`).** Under `--expert-cache-bias`, the prefetch predictor now scores all 384 experts with the layer's host cache penalty (`cachePenaltyHost`) over `top_k` candidates instead of queuing uncached experts that the biased router will skip.
 
-Once a release newer than `1.8.0` ships on Homebrew, you can install with `brew install beamivalice/tap/sushi` and skip the build section.
+Note: `1.8.0` predated PR #128; releases newer than `1.8.0` (or builds from `main`) include these changes out of the box.
 
 ## Prerequisites
 
@@ -107,11 +107,21 @@ An interrupted pull resumes from `.partial` checksums when you rerun the command
 
 ## 4. Launch profiles
 
-`--ssd-budget-gb` budgets weights and expert streaming buffers only; the KV cache and RAM prefix cache sit on top of it, and everything together must fit under the wired limit.
+Current Sushi uses `--memory-budget-gb` (total unified RAM budget covering resident weights, expert cache, streaming
+scratch, planned D97 arena, KV/state, and vision overhead via `solveMemoryBudgetForPack`), and **auto-selects a default
+budget when `--memory-budget-gb` is omitted on 48, 64, and 96 GB Macs** (`model_load.RamTier`: `96 GB -> 80 GiB`; `48/64 GB`
+try resident then the largest streamed budget that fits). On default Sushi Cooler (`ds41_cooler`, on by default),
+`bills.fixStaticPrefillChunk` also fixes one static prefill chunk at load (`static_chunk_default = 2048`, up to `--prefill-chunk-max 8192`).
+
+> [!NOTE]
+> `@STRML`'s 2026-11-26 recipes below were recorded with `--ssd-budget-gb` (now **deprecated and removed in Sushi 2.0**;
+> `--ssd-budget-gb` budgeted weights and expert streaming buffers only, while KV cache and RAM prefix cache sat on top of
+> it under the wired limit). On current `main`, omit `--memory-budget-gb` for auto-budgeting on 48/64/96 GB Macs, or pass
+> `--memory-budget-gb <total_ram_gib>` (so cache-only numbers differ from legacy `--ssd-budget-gb` totals).
 
 ### 64 GB Mac - Profile A: Balanced quality (recommended default, KLD `0.1188`)
 
-Use `--expert-cache-bias 0.6` when you want near-2.7bpw quality (`KLD = 0.1188`, `91.72%` top-1 agreement vs FP8 teacher, well below `STQ-1.75bpw`'s `0.1525-0.169`):
+Use `--expert-cache-bias 0.6` when you want near-2.7bpw quality (`KLD = 0.1188`, `91.72%` top-1 agreement vs FP8 teacher, well below `STQ-1.75bpw`'s `0.1525-0.169`). Omit `--memory-budget-gb` for auto-budgeting (or pass `--memory-budget-gb` sized to total RAM; the 2026-11-26 command below used legacy `--ssd-budget-gb 42`):
 
 ```bash
 ./zig-out/bin/sushi serve \
@@ -149,7 +159,10 @@ Raise `--expert-cache-bias` to `0.9` for higher cache hit rates and `46-82 tok/s
 
 ### 96 GB M5 Ultra Mac Studio (`STQ-2.7bpw`, ~120 slots/layer, 256K-1M context)
 
-Keep `STQ-2.7bpw` on 96 GB rather than dropping to `1.75bpw`. At `--ssd-budget-gb 80` (`85.9 GB`), fixed overhead (`18.4 GB`) leaves ~`67.5 GB` for the expert cache (~`120 slots/layer`, ~31% of all 384 experts) plus ~`7 GB` under the `93000` MB wired limit for KV, prefill transient, and prefix cache. Because DS4.1 KV state is only `890 B/token` (`0.93 GB` at 1M tokens), long contexts fit easily:
+Keep `STQ-2.7bpw` on 96 GB rather than dropping to `1.75bpw`. With `RamTier` auto-budgeting (or `--memory-budget-gb`
+replacing legacy weights-only `--ssd-budget-gb 80`, which gave `85.9 GB` total less `18.4 GB` fixed overhead = ~`67.5 GB`
+for the expert cache, ~`120 slots/layer`, ~31% of all 384 experts, plus ~`7 GB` under the `93000` MB wired limit for KV,
+prefill transient, and prefix cache), DS4.1 KV state is only `890 B/token` (`0.93 GB` at 1M tokens), so long contexts fit easily:
 
 ```bash
 ./zig-out/bin/sushi serve \
@@ -167,34 +180,36 @@ Keep `STQ-2.7bpw` on 96 GB rather than dropping to `1.75bpw`. At `--ssd-budget-g
 ```
 
 Tuning the 96 GB M5 Ultra launch:
-- **1M context (`--ctx-size 1000000`):** Keep `--ssd-budget-gb 80` with `--prefix-cache-mem 0` (using `--prefix-cache-disk 20GB`), or step down to `--ssd-budget-gb 78` (~116 slots/layer).
+- **1M context (`--ctx-size 1000000`):** Omit `--memory-budget-gb` (or keep legacy `--ssd-budget-gb 80` with `--prefix-cache-mem 0` and `--prefix-cache-disk 20GB`, or step down slightly if free RAM is tight).
 - **`--expert-cache-bias` dial at ~120 slots/layer:**
   - `0.3-0.4` (daily driver): near-resident 2.7bpw quality (`~0.08-0.10` KLD) with a large hit-rate bump over `0`.
   - `0.5-0.6` (max speed): ~`0.10-0.11` KLD with near-resident decode speed.
   - `0` (exact): bit-exact 2.7bpw (`KLD 0.0772`), slower than `0.35` but practical at 120 slots/layer on a ~12 GB/s SSD.
-- **M5 Ultra acceleration:** Building `lib/mlx` with `./scripts/build-mlx.sh` (SDK >= 26.2) enables M5 NAX kernels alongside Sushi Cooler (`ds41_cooler`, on by default).
+- **M5 Ultra acceleration:** Building `lib/mlx` with `./scripts/build-mlx.sh` (SDK >= 26.2) enables M5 NAX kernels alongside Sushi Cooler (`ds41_cooler`, on by default; legacy MLX opt-out cut in 2.0).
 
 ### General tuning knobs
 
 - **Text-only workloads (`--no-vision`):** DeepSeek loads the vision tower by default (`0.51 GB`). Pass `--no-vision` if you do not send images; that memory returns directly to the expert cache.
-- **Reclaiming more cache slots on 64 GB:** If you set `--prefix-cache-mem 0` (relying on `--prefix-cache-disk 20GB`) and close heavy desktop apps, you can raise `--ssd-budget-gb` from `42` toward `46-48` to add more cached experts per layer. If a budget is too large for current free RAM, Sushi refuses to load and prints the largest `--ssd-budget-gb` that fits.
-- **48 GB Mac stretch:** With the `43000` MB sysctl limit above, pass `--ssd-budget-gb 30 --expert-cache-bias 0.6 --ssd-prefetch 65 --no-vision --prefix-cache-mem 0` (exact 7,498-pos KLD `0.1383`, `91.18%` top-1 agreement).
+- **Reclaiming more cache slots on 64 GB:** If you set `--prefix-cache-mem 0` (relying on `--prefix-cache-disk 20GB`) and close heavy desktop apps, you can raise `--memory-budget-gb` (just as legacy `--ssd-budget-gb` was raised from `42` toward `46-48`) to add more cached experts per layer. If a budget is too large for current free RAM, Sushi refuses to load and prints the largest budget that fits.
+- **48 GB Mac stretch:** With the `43000` MB sysctl limit above, omit `--memory-budget-gb` for auto-budgeting (or pass `--memory-budget-gb` sized to total RAM; the 2026-11-26 test used legacy `--ssd-budget-gb 30 --expert-cache-bias 0.6 --ssd-prefetch 65 --no-vision --prefix-cache-mem 0`, exact 7,498-pos KLD `0.1383`, `91.18%` top-1 agreement).
 
-## Memory layout (`42 GiB` vs `80 GiB` budget)
+## Memory layout (PR #128 snapshot: `--ssd-budget-gb 42` vs `80` GiB)
+
+*(Historical PR #128 pre-Cooler-static-ledger accounting snapshot; on current Sushi Cooler `static_bill`, `billedParkedBytes = 0` and `restCap = 0` — D97 static arenas replace the MLX pool — and `dsv41_source.dsparkBytes` bills resident DSpark at `~7.9 GB`.)*
 
 With `--mtp` and vision enabled (`--no-vision` frees `0.51 GB` back into the expert cache):
 
-| Component | 64 GB Mac (`--ssd-budget-gb 42`) | 96 GB Studio (`--ssd-budget-gb 80`) |
+| Component | 64 GB Mac (`--ssd-budget-gb 42`, historical) | 96 GB Studio (`--ssd-budget-gb 80`, historical) |
 | --- | ---: | ---: |
 | Resident trunk | `6.06 GB` | `6.06 GB` |
-| MTP / DSpark head | `4.77 GB` | `4.77 GB` |
+| MTP / DSpark head (snapshot; live `dsparkBytes` ~`7.9 GB`) | `4.77 GB` | `4.77 GB` |
 | Vision tower (`0.00 GB` with `--no-vision`) | `0.51 GB` | `0.51 GB` |
 | Streaming workspace | `5.37 GB` | `5.37 GB` |
 | Kept scales | `0.68 GB` | `0.68 GB` |
-| Bounce + MLX pool + selected buffers | `1.02 GB` | `1.02 GB` |
+| Bounce + MLX pool + selected buffers (legacy MLX pool; `0` on Cooler `static_bill`) | `1.02 GB` | `1.02 GB` |
 | **Routed expert cache** | **`26.28 GB` (`47 slots/layer`, profile `39..93`)** | **~`67.5 GB` (~`120 slots/layer`)** |
 
-KV cache (`890 B/token`, `0.06 GB` at 64K, `0.93 GB` at 1M) and optional RAM prefix cache sit beside this budget under the wired limit (`59000` MB on 64 GB, `93000` MB on 96 GB).
+KV cache (`890 B/token`, `0.06 GB` at 64K, `0.93 GB` at 1M) and optional RAM prefix cache sat beside this legacy weights-only `--ssd-budget-gb` budget under the wired limit (`59000` MB on 64 GB, `93000` MB on 96 GB); under `--memory-budget-gb`, total RAM accounting includes them inside the single budget.
 
 ## 5. Verify the running server
 
@@ -270,8 +285,8 @@ The bottleneck on 819 GB/s unified memory is structural draft latency: DFly2 run
 ## Troubleshooting
 
 - **`build-mlx.sh` fails on Metal compiler or SDK < 26.2:** Run `xcodebuild -downloadComponent MetalToolchain` and verify `xcrun --sdk macosx --show-sdk-version` is `26.2` or higher.
-- **Sushi refuses to load with a `sudo sysctl` message:** Run the exact three-variable `sysctl` command it prints (always including `vm.global_user_wire_limit` and `vm.user_wire_limit`), or lower `--ssd-budget-gb` / `--prefix-cache-mem` / `--ctx-size`.
-- **Unknown flag `--prefill-chunk`:** Newer Sushi commits (including PR #128) replaced `--prefill-chunk` with `--prefill-chunk-max` and removed `--prefix-cache-entries`.
+- **Sushi refuses to load with a `sudo sysctl` message:** Run the exact three-variable `sysctl` command it prints (always including `vm.global_user_wire_limit` and `vm.user_wire_limit`), or lower `--memory-budget-gb` (or legacy `--ssd-budget-gb`) / `--prefix-cache-mem` / `--ctx-size`.
+- **Unknown flag `--prefill-chunk`:** Newer Sushi commits (including PR #128) replaced `--prefill-chunk` with `--prefill-chunk-max` and `--prefill-chunk-min`, and removed `--prefix-cache-entries`. On Cooler, `bills.fixStaticPrefillChunk` fixes one static chunk at load (`static_chunk_default = 2048`, max `8192`).
 - **Low `probeReadRate` (`< 3 GB/s`) even with PR #128:** Check that the model folder lives on the internal NVMe SSD and not an external drive or network share.
 
 ---

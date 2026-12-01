@@ -1,8 +1,9 @@
 # DeepSeek-V4.1 against Qwen3.8-Flash-Next: serving parity
 
-What `qwen4_exp` serves that `deepseek_v41` does not, or serves differently, with the evidence for each row. Geometry,
-bills and the DSpark drafter are in [dsv41-arch](dsv41-arch.md); memory is in [dsv41-memory](dsv41-memory.md); this file
-is the feature ledger.
+What `qwen4_exp` serves that `deepseek_v41` does not, or serves differently, with the evidence for each row. Both
+architectures default to **Sushi Cooler** (`static_bill` + load-fixed `static_prefill_chunk`; the legacy MLX opt-outs
+`--ds41-mlx-engine` and `--qwen-mlx-engine` are deprecated and cut in Sushi 2.0). Geometry, bills and the DSpark
+drafter are in [dsv41-arch](dsv41-arch.md); memory is in [dsv41-memory](dsv41-memory.md); this file is the feature ledger.
 
 Index: [CLAUDE.md](../CLAUDE.md#docs-index). Status words: **works** (proven by the named test or live log), **gap**
 (named, with a design below), **N/A** (by design, said why), **main-wide** (the same defect on every arch; not a DeepSeek
@@ -17,9 +18,10 @@ item).
 | Spec decode under repeat / presence penalty | works | verify rows shifted by `penaltyShiftRows`; distinct-id test |
 | Spec decode under a thinking bound (Anthropic `budget_tokens`, `reasoning_budget_tokens`) | works | bound checked between rounds (a round is cut to the thought room), DSpark resumes for the answer; `a thinking bound that fires mid-round` |
 | Spec decode with a forced call | N/A | MTP refuses it (`mtp_plan.mtpRefusal`); it decodes serially |
-| Batched decode, several slots | done (resident) | a fully resident load joins up to `maxJoinedRows` slots as rows of one decode forward, each its solo step's bytes (`dsv41_sched.batchedForward`); a streamed load is one request at a time (`ownsModuleDecodeState`, `/props` `batching.reason = exclusive`) |
+| Batched decode, several slots | done (resident, and streamed with `>= 2 * top_k` slots) | resident loads join up to `maxJoinedRows` slots (`16` NAX / `8` SIMD), and streamed Cooler loads with `>= 2 * top_k` slots/layer join up to `dsv41_config.streamedRowsCap` slots (`min(maxJoinedRows, slots / top_k)`), including Grouped DSpark (`dsv41_sched.groupForward`, `rows_company_min = 2`); tighter streamed caches and non-width-exact loads stay at `1` (`dsv41_sched.coolerRows`, `ownsModuleDecodeState`; Qwen also batches up to 8 rows on Cooler) |
 | Hot / SSD prefix cache | works | restore points of the whole state, RAM and SSD tiers, bit-identical to cold ([dsv41-arch](dsv41-arch.md#prefix-cache)) |
-| Per-request prefill chunk ladder | works | `perRequestPrefillChunk` is true for the arch; each request takes the widest rung its bill admits ([dsv41-arch](dsv41-arch.md#ced)) |
+| Prefill chunk sizing | fixed at load (Cooler); ladder on MLX opt-out | on Cooler (`static_bill`), `bills.fixStaticPrefillChunk` fixes one static chunk at load (`static_chunk_default = 2048`, `static_chunk_max = 8192`; `perRequestPrefillChunk` returns `false`, matching Qwen's Cooler `static_prefill_chunk` default `4096` / max `8192`); on legacy `--ds41-mlx-engine` (cut in 2.0), `perRequestPrefillChunk` runs the per-request rung ladder ([dsv41-arch](dsv41-arch.md#ced)) |
+| Prompt-lookup / copy rounds | works | `dsv41_dspark.copyArm` and `drafter_round.zig` (`mtp_lookup`) replace stage drafts with verbatim context copies when suffix matches (`16`-row copy rounds on NAX, `8` without; [dsv41-arch](dsv41-arch.md#dspark)) |
 | `--mtp-min-depth` / `--mtp-max-depth` | works | bound the DSpark verify width to depth + 1 rows; the boot log prints `[spec] DSpark verifies a..b rows a round` when either is given |
 | `--kv-quant`, `--qwen-gdn`, `--mtp-head-kv-quant` | N/A, refused | no KV cache or GDN; a launch flag refuses the load before the weights (`archFlagRefusal`, `LaunchFlagUnsupported`), a model-settings `kv_quant` is ignored with one log line (`settingsKvQuantIgnoredLine`) |
 | Image input | works | the release's processor and tower, on by default (`--no-vision` skips them) ([dsv41-arch](dsv41-arch.md#image-input)) |
@@ -35,9 +37,9 @@ item).
 | `/v1/messages/count_tokens` | main-wide gap | not served by any arch |
 | Anthropic `/v1/messages`, Responses, completions | works by construction | same handlers; the smoke matrix boots the arch |
 | `/props` | works, three fields mislead | `mtp.depth` (6) and `mtp.adaptive` describe MTP, not the DSpark block; `model_info.quantization_bits` 0 |
-| `/metrics` | works | no acceptance counters on any arch |
+| `/metrics` | works | `/metrics` and `/metrics.json` export per-mode `spec_stats` acceptance counters (`dspark`, `mtp`, `dflash`, `dfly2`: `requests`, `rounds`, `drafted`, `accepted`, `plain`, `rows`; `src/metrics.zig`, `src/spec_stats.zig`) |
 | `sushi launch <agent>` | works by construction | rows come from `/v1/models`; the efforts list is the arch's four words |
-| `model-settings.json` | works | `ssd_budget_gb`, `mtp`, `ctx_size`; `kv_quant` is ignored |
+| `model-settings.json` | works | `memory_budget_gb` (and deprecated `ssd_budget_gb`), `ds41_cooler`, `prefill_chunk_max`, `prefill_chunk_min`, `ssd_prefetch`, `expert_cache_bias`, `vision`, `max_concurrent`, `max_kv_tokens`, `max_tokens`, `yarn_factor`, `preserve_thinking`, `mtp`, `ctx_size`; `kv_quant` is ignored |
 | `sushi kld` | works | capture and compare through the generic path; `--drop-expert` scores a pruned student ([quality-kld](quality-kld.md)) |
 | Smoke and format matrices | works | `tests/test_smoke_matrix.sh` carries a `deepseek_v41` row; `tests/test_format_matrix.sh` attaches to every model pass |
 | Engram read-ahead | works | every pass reads its rows on a thread from `beginPass` ([dsv41-arch](dsv41-arch.md#what-loads)) |
@@ -46,23 +48,15 @@ item).
 
 Ranked by what an agent client feels.
 
-1. **Prompt-lookup rounds.** MTP replaces its draft with a verbatim copy of the context when the suffix matches
-   (`mtpLookupChain`); DSpark never does, and agent edits repeat their context. Design: `mtp_lookup.Index` over prompt and
-   generated ids, and in `nextDrafterRound` a match with a strong suffix becomes the verify block (up to `ring_slack` = 16 rows,
-   then `dsv41_serving.dsv41FinishImpl(accepted)` as now); a simple gate (suffix length, expected rows against the 5-row block, since each
-   extra row widens the expert union read from SSD). Needs a live measurement of verify ms against rows.
-2. **Prefill throughput.** The routed experts' fill and grouped GEMM are about 55% of a warm chunk
+1. **Prefill throughput.** The routed experts' fill and grouped GEMM are about 55% of a warm chunk
    ([dsv41-arch](dsv41-arch.md#ced)). A layer-ahead read of the next layer's guessed experts was tried and cut: it guessed
    about a quarter of the picks and bought nothing.
-3. **Batched decode.** The model holds one request's rings, compressed rows, Engram history and DSpark windows
-   (`Model.state`). Batching needs that state per slot (a `State` already exists as one struct), a batched
-   `extend` over rows of different positions, and the expert union across slots. Large.
-4. **Hard thinking budgets per effort word.** None built in (Qwen caps low and medium); an operator can set one per word in the effort table.
-5. **`/props` DSpark fields**, **`count_tokens`**: small, generic, outside this arch.
+2. **Hard thinking budgets per effort word.** None built in (Qwen caps low and medium); an operator can set one per word in the effort table.
+3. **`/props` DSpark fields**, **`count_tokens`**: small, generic, outside this arch.
 
 ## Live checks (a real pack)
 
-All with `--ssd-budget-gb` sized to the box, a binary built from the head under test (stamp commit and mtime beside every
+All with `--memory-budget-gb` sized to the box (or auto-budgeted on `48/64/96/128/192/256 GB` Macs; deprecated `--ssd-budget-gb` is removed in 2.0), a binary built from the head under test (stamp commit and mtime beside every
 number), under the GPU lock.
 
 1. `tests/run.sh --tier live --model dsv41 --only test_smoke_matrix.sh` (cells `default` and `nospec`; the pass SKIPs the

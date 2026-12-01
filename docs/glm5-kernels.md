@@ -1,6 +1,7 @@
 # Engine: GLM-5.3 native kernels
 
-What the native `glm5_next` forward runs in prefill, decode and DFlash2 verification, the arithmetic contract of each
+What the native `glm5_next` forward runs in prefill, decode and DFlash2 verification on the **legacy MLX** backend
+(slated for cutoff/migration in Sushi 2.0; `src/glm5/arch.zig` has no `cooler` hook), the arithmetic contract of each
 path, and the alternatives that lost. Every path here is always on for its eligible shape; anything else falls back to
 the staged MLX chain. Read this before touching `src/glm5/glm5_*.zig`. Architecture, bills and numbers:
 [glm5-arch](glm5-arch.md); routed experts: [engine-exl3-experts](glm5-clamped-experts.md#glm).

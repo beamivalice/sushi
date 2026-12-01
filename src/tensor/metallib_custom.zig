@@ -23,7 +23,7 @@ pub inline fn codegenFn(comptime f: SourceFn) ?SourceFn {
 pub const Dtype = spec.Dtype;
 
 pub const max_inputs = 32;
-pub const max_outputs = 8;
+pub const max_outputs = 12;
 pub const max_ct = 16;
 pub const max_fc_ints = spec.fc_int_count;
 pub const max_fc_bools = spec.fc_bool_count;

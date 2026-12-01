@@ -29,6 +29,7 @@ test {
     _ = @import("think_tags.zig");
     _ = @import("tool_reading.zig");
     _ = @import("reply.zig");
+    _ = @import("reply_stream.zig");
     _ = @import("tool_progress.zig");
     _ = @import("format_corpus_test.zig");
     _ = @import("template_oracle_test.zig");
@@ -134,4 +135,7 @@ test {
     _ = @import("tensor/plan/plan_trace.zig");
     _ = @import("tensor/plan/plan_region.zig");
     _ = @import("tensor/plan/plan_api.zig");
+    _ = @import("tp/jaccl.zig");
+    _ = @import("tp/slice_plan.zig");
+    _ = @import("tp/rpc.zig");
 }

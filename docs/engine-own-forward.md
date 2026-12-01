@@ -3,25 +3,35 @@
 The engine of our own ships as **Sushi Cooler**: users read that name in the settings page, `--help`, the load line and
 the release notes; the code and these internal docs keep their names.
 
-A decode forward that runs on our own Metal queue instead of MLX's. The goal is an engine with no MLX in it, decode
-first; DeepSeek-V4.1 STQ is the pilot. It sits behind `src/mlx.zig`, so a model's code is the same on either side:
-the stream a call carries says which side runs it.
+Sushi Cooler runs decode, prefill, vision, and sampling on our own Metal queue (`src/tensor/`) instead of MLX's,
+behind `src/mlx.zig` so shared trunk and model code speaks the same stream seam: the stream a call carries says which
+side runs it. **Hy4-Flash** is Cooler-only (no MLX arm), **DeepSeek-V4.1** and **Qwen3.8-Flash-Next** (STQ and BF16
+without `--drafter`) default to Cooler across every forward, and **GLM-5.3** plus unsupported **MiMo-V2.6** stay on
+legacy **MLX**, which is frozen in `1.x` and **scheduled for removal in Sushi 2.0** ([hy4-parity](hy4-parity.md#matrix),
+[flags](flags.md)).
 
 ## Where it serves
 
-One decision at the load for every arch, `cooler_side.sideOf`, which the bills ask too; the load line names the side and, on
-MLX, the reason. A user opts out of the engine up front, never per forward: `--ds41-mlx-engine` or the model's
-`ds41_cooler: false` (the settings page's "Use Sushi's Cooler Engine instead of MLX" checkbox, ticked by default) moves
-every forward of the table below to MLX at the next load (`DecodeSide.mlx_by_flag` / `.mlx_by_setting`); the flag
-outranks the file. There is no fallback after a start: a forward of the engine that fails is the request's error.
+One decision at the load for every arch, `cooler_side.sideOf` / `cooler_side.onEngine`, which the bills ask too; the load
+line names the side and, on MLX, the reason (`cooler_side.Side`: `.engine`, `.mlx_no_engine`, `.mlx_by_flag`,
+`.mlx_by_setting`, `.mlx_gap`, `.mlx_in_test`). Where an arch carries a `1.x` MLX fallback, a user opts out up front,
+never per forward: `--ds41-mlx-engine` / `ds41_cooler: false` (DeepSeek-V4.1) and `--qwen-mlx-engine` /
+`qwen_cooler: false` (Qwen3.8-Flash-Next) — both wired to the settings page's `"Use Sushi's Cooler Engine instead of MLX"`
+checkbox, ticked by default — move every forward of that arch to legacy MLX at the next load (the flag outranks the
+settings file; both opt-outs are temporary in `1.x` and removed in Sushi 2.0). **Hy4-Flash** declares
+`cooler.opt_out = null` and has no MLX arm to opt out to. There is no fallback after a start: a forward of the engine
+that fails is the request's error.
 
-Prefill follows decode (`Model.engine_prefill`, set at the load): a pack that decodes on the engine prefills there, a
-chunk of any width included, and a pack that decodes on MLX prefills on MLX.
+Decode, prefill (every chunk width), vision, and sampling all follow the load's side (`cooler_side.onEngine` /
+`Model.onEngine()`): a pack on Cooler runs every forward on Cooler, and a pack on legacy MLX runs every forward on
+MLX.
 
 | pack and GPU | forwards on the engine |
 |---|---|
-| DeepSeek-V4.1, STQ or the release's own FP8 trunk and MXFP4 experts, any GPU | every forward: decode, DSpark draft and verify, every prefill chunk, wider than 16 rows or not, with image rows or without; on a GPU with matrix units (M5) the NAX arms, on one without (M1 to M4) the SIMD arms of the same kernels and of the stock tiles |
-| every other architecture | none: MLX |
+| **Hy4-Flash** (`hy4flash`), STQ or BF16 release, any GPU | **Cooler-only** (`.opt_out = null`, no MLX arm): every forward — decode, DFly2 draft and verify, every prefill chunk, vision tower, and sampling; NAX arms on M5, SIMD arms on M1–M4 |
+| **DeepSeek-V4.1** (`dsv41`), STQ or the release's own FP8 trunk and MXFP4 experts, any GPU | every forward by default (legacy opt-out `--ds41-mlx-engine` / `ds41_cooler: false`): decode, DSpark draft and verify, every prefill chunk (wider than 16 rows or not), vision tower, and sampling; on M5 the NAX arms, on M1–M4 the SIMD arms of the same kernels and stock tiles |
+| **Qwen3.8-Flash-Next** (`qwen4`), STQ or BF16 checkpoint without `--drafter`, any GPU | every forward by default (legacy opt-out `--qwen-mlx-engine` / `qwen_cooler: false`): decode, MTP draft and verify, every prefill chunk, Qwen3-VL vision tower, and sampling; `qwen4_cooler.coolerGap` routes non-STQ/BF16 (affine/MXFP4) checkpoints and `--drafter` (DFlash2) loads to legacy MLX |
+| **GLM-5.3** (`glm5`) and unsupported **MiMo-V2.6** (`mimo2`) | none (`cooler` undeclared): stay on legacy **MLX** (frozen in `1.x`, scheduled for removal in **Sushi 2.0**) |
 
 The release's own layout reaches two ops an STQ pack does not, both MLX's plans on `sushi.metallib`'s kernels
 (`tensor/quantized.zig`): `quantized_matmul` in `mxfp8` (every trunk linear, the grouped output projection as a batch
@@ -37,13 +47,14 @@ a single row per pick (`m == 1`, both kernel orientations), held to MLX's bytes.
 MLX's sorted one-row kernels (`gather_mm_rhs`) are refused by name: no caller asks for them, since every dense expert
 caller dispatches one row per pick (`m == 1`) and MLX's dense sorted path gives wrong rows (`gatherExpertMm`).
 
-The vision tower of an image request (once per image, on a load that decodes on the engine) runs on the engine whole:
-the table's `quantized_matmul`, `fast::scaled_dot_product_attention` and `erf` rows. Its load-time requantization
-(bf16 to affine 8-bit in groups of 128) is the engine's too (`stock.quantize`: MLX's own `affine_quantize` kernel,
-so MLX's codes, scales and biases), and the weights it makes are the engine's tensors, not imports.
+The vision tower of an image request on any Cooler load (DeepSeek-V4.1 `dsv41_vision.zig`, Qwen3.8 `qwen4_media.zig` /
+`qwen_vision.zig`, and Hy4-Flash `hy4_media.zig` / `hy4_vision.zig`, warmed by `warmEngine`) runs on the engine whole:
+the table's `quantized_matmul`, attention, and `erf` / GELU rows. DeepSeek and Qwen requantize BF16 tower weights to
+affine 8-bit in groups of 128 at load (`stock.quantize` unless `--vision-bf16`), whereas Hy4-Flash serves its vision
+weights as stored (BF16 or `vision_quant` affine codes); the built weights are the engine's tensors, not imports.
 
-A forward that splices image rows runs on the engine like any other, and so does one issued while a DSpark verify is
-open (only after a round failed), with no op on MLX. An image row takes the non-queued route (a
+A forward that splices image rows runs on the engine across all three Cooler architectures (on DeepSeek also while a
+DSpark verify is open after a failed round), with no op on MLX. On DeepSeek, an image row takes the non-queued route (a
 routing bias read row by row, the Engram write masked by row), whose pipelines a load with the image bias warms at
 every decode width and at a prefill width (`dsv41_model.warmOwnImages`).
 
@@ -135,16 +146,17 @@ expert's GEMMs encoded ahead of the first group would otherwise wait in the pass
 
 The load also runs the wide forwards a prompt reaches (`warmWide`: a full-width state-only and head chunk, head chunks
 whole, part and not at all on the GEMM tiles, the held-back tail, one chunk per pick-sort size and one per
-compressed-row count under 17), so a request compiles no kernel; MLX's own prefill warm stays beside it, for the image
-forwards.
+compressed-row count under 17), so a request compiles no kernel; on Cooler loads `dsv41_model.warmKernelsFor` skips
+MLX prefill completely (`if (m.onEngine() and scope == .mlx) return;`), and vision forwards warm and run on Cooler.
 
-A wide chunk on the engine bills the one `Config.forwardCap` it always did and the engine's pool takes it whole: the
-state rows the chunk appends grow in that pool (a ring's new buffer beside its old one), and MLX allocates nothing
-under a Cooler load. The split that left the state's growth to MLX (`forwardCapMlx`) dates from the state on MLX; it
-under-capped the pool by 0.18 GB at 225k tokens and 0.58 GB at 1M. `serve` installs the caps after the load, so the load's warm
-gives every forward of the engine, decode-width or wide, the engine's share a request's forward has (`warm_budget`,
-`enterWarm`, the same `splitOf` as serve): a forward the bill does not cover fails the load with `PoolOverBudget`, not a
-request with a Metal OOM, and the budget is lifted when the warm ends.
+All three Cooler architectures (`dsv41`, `qwen4`, and `hy4flash`) now serve on `bills.ledgerArch` (`ledgerTerms` in
+`dsv41_bill.zig`, `qwen4_bill.zig`, and `hy4_ledger.zig`) with pre-allocated static plan arenas (`dsv41_plan.zig`,
+`qwen4_plan.zig`, `hy4_plan.zig`) and `arch/cooler.zig` `restCap == 0` (`dsv41_serving.zig` skips `dsv41_borrow`
+whenever `m.plans != null or self.config.static_ledger != null`, keeping `dsv41_borrow` only for legacy MLX /
+non-ledger paths). *(Historical pre-ledger finding: before the static plan arenas, splitting state growth to MLX under
+a removed `forwardCapMlx` helper under-capped the pool by 0.18 GB at 225k tokens and 0.58 GB at 1M, and non-ledger warm
+forwards ran under `warm_budget` / `splitOf` so an under-billed forward failed the load with `PoolOverBudget` instead
+of a Metal OOM in a request.)*
 
 A ranged route builds its bank on the engine once stage 0 has landed (`Engine.stageBank`, called through
 `FillStages.scales`): the union's slab views (`rate_groups.rowsView` slice and reshape) are engine ops over the slabs,
@@ -257,8 +269,8 @@ route and the MLX arm still build the bank at prepare time.
 - **A kernel is noted in a served process whatever the engine's state**, so a kernel or config a module made before
   the first Cooler load launches on the engine like one made after it.
 - **A Cooler pack loads again after its unload** (the contract's `requests, repeated, ...`, load after load).
-  `dsv41_borrow.unloadModel` leaves the pool empty and uncapped, and
-  `initDsv41` sets its own budget and unseals the pipelines before it proves a kernel. The NAX GEMM arm proven on the
+  `arch/cooler.zig` `unloadModel` leaves the pool empty and uncapped, and `LoadScope` / model init sets the budget
+  and unseals the pipelines before proving kernels (`initDsv41` / `prepareGemmNax`). The NAX GEMM arm proven on the
   engine's side stays proven: a later build that fails there is an error, never a switch to another arm.
 - **The device is asked once a process** (`mlx.deviceArchitecture`, `maxRecommendedWorkingSet`; `main` asks what a
   load would, the NAX question of the EXL3 kernels included, above every GPU command: `sushi kld` loads too). A live Cooler process (STQ 1.75bpw, 348b99fb plus this
@@ -359,21 +371,22 @@ Each one cost a wrong result or a large slowdown before it was a rule.
 - **The pool keeps no more free bytes than MLX's cache may** (`core.free_cap`, set beside `mlx_set_cache_limit` by
   `gpu_mem`): past it a freed buffer's class is released at once. Without it a Qwen prefill chunk on the 32 GB M1 held
   2.3 GB of free buffers of sizes nothing asked for again.
-- **A prefill chunk holds no more than its bill** (`arch/cooler.zig` `enterForward`): a forward wider than a verify
-  block runs under `budget(forwardCap(rows, seq))`, so the pool gives up its free buffers before it asks Metal for
-  more; the next narrow forward, or the request's end, lifts it. Uncapped, the Qwen STQ 2.75 cut's 4096-row chunk held
-  4.95 GB on 2.93 GB in use against a 3.51 GB bill, and the real pack's 8162-row chunk 8.52 GB against 7.03; capped,
-  3.48 and 6.84. The trim may wait on the GPU for buffers a pass still binds: ~0.5% on the real pack's 8.5k prefill,
-  ~5% on the cut's isolated 4096-row chunk. The STQ 4bpw cut stays inside its bill uncapped.
+- **A prefill chunk holds no more than its bill** (now enforced by pre-allocated static plan arenas under
+  `bills.ledgerArch` across `dsv41`, `qwen4`, and `hy4flash`; historically governed by `dsv41_borrow.enterForward` /
+  `budget(forwardCap(rows, seq))` before the ledger migration, where `arch/cooler.zig` no longer exposes `enterForward`
+  or `readoutCap`): the pool gives up free buffers before asking Metal for more. *(Historical pre-ledger measurements:
+  uncapped, the Qwen STQ 2.75 cut's 4096-row chunk held 4.95 GB on 2.93 GB in use against a 3.51 GB bill, and the real
+  pack's 8162-row chunk held 8.52 GB against 7.03; capped, 3.48 and 6.84 GB, with trims waiting ~0.5% on the real pack's
+  8.5k prefill and ~5% on the cut's isolated 4096-row chunk; the STQ 4bpw cut stayed inside its bill uncapped.)*
 - **A trim waits only for the passes that free enough** (`core.pendingFrees`): the oldest pass after whose end the free
   buffers still bound bring the pool under the cap, not every pass in flight, so the later ones keep the GPU busy while
   the host builds on. Waiting for all of them drained the queue at each trim: on DeepSeek STQ 1.75bpw (M5 Ultra, 29k
   tokens) GPU idle 254 to 140 ms a request at 2048-row chunks and 1,063 to 364 ms at 8192 rows.
-- **A wide forward that reads out every row is billed for its readout** (`cooler.readoutCap`): a served chunk sets
-  `skip_lm_head` (so does the decode meter's prefill, `model_load.meterPrefill`), but `sushi kld` reads out the whole chunk, whose logits (`rows x vocab x 2`) and
-  head scratch (a trellis GEMM's f16 plane, an affine head's dequantized weight) the chunk
-  bill never named. Under the bare chunk cap a 418-row KLD prompt on the STQ 2.75 pack met `PoolOverBudget` at the
-  head's `sushi_exl3_finish_h128`.
+- **A wide forward that reads out every row must account for its readout:** a served chunk sets `skip_lm_head` (so does
+  the decode meter's prefill, `model_load.meterPrefill`), while `sushi kld` reads out the whole chunk (logits
+  `rows x vocab x 2` plus head scratch) and runs uncapped off the static ledger. *(Historical pre-ledger finding: before
+  readout billing and static plan arenas, a 418-row KLD prompt on the STQ 2.75 pack hit `PoolOverBudget` at the head's
+  `sushi_exl3_finish_h128` under the bare chunk cap.)*
 - **Hand the GPU nothing a layer early.** On the engine an async eval commits the open pass, and the next one waits on
   its fence; the kicks already start the GPU. A resident expert route that handed each layer over cut a decode
   forward into 52 command buffers and left the GPU idle 2.2 ms a forward on an M1 Max (`Stats.handovers` counts them).
@@ -406,11 +419,11 @@ Each one cost a wrong result or a large slowdown before it was a rule.
 - **A host read waits for the pass that wrote the bytes, not for the queue.** Waiting for everything in flight loses
   the layer the forward queued ahead (25.5 against 20.4 ms per forward).
 - The pool never hands out a store the open pass binds.
-- **Every custom kernel is precompiled in `sushi.metallib` with MLX's bfloat preamble.** `metallib_custom.zig` emits
+- **Every custom kernel is precompiled in `sushi.metallib` with MLX's bfloat preamble.** `src/tensor/metallib_custom.zig` emits
   MLX's bfloat math and simd overloads (`mlx_bf16_math.metal`) at build time into each generated unit (compiled with
   `-fmetal-math-mode=safe` so FP32 math matches `MTLMathModeSafe` bit-for-bit): without them `metal::abs` on a bfloat
   does not compile and `metal::exp` returns float where MLX rounds to bfloat. At runtime `kernel.zig` resolves every
-  launch through `metallib_catalog.zig` to a precompiled function and `[[function_constant]]` table — never compiling
+  launch through `src/metallib_catalog.zig` to a precompiled function and `[[function_constant]]` table — never compiling
   Metal source — and refuses any unregistered kernel or failed launch by name.
 - **Residency is kept the way MLX keeps it** (`metal.zig`, after mlx/backend/metal/resident.cpp): every buffer of
   ours sits in a residency set attached to our queue with a standing request, and the sets are capped at 5% of the
@@ -514,6 +527,7 @@ Each one cost a wrong result or a large slowdown before it was a rule.
   trim, `close` and the warm tick): a set that still lists a released buffer keeps its pages wired, and after an
   unload no pass of ours may come. **MLX's wired limit gives up what the engine wires** (`mlx.applyWiredPolicy`
   subtracts `mappedTotal`), so the two sets of residency together stay under the working set.
+<a id="memory"></a>
 - **The pool is the engine's allocator**: a tensor's bytes are a Metal buffer of whole pages, in sizes sixteen to an
   octave, so a buffer is under 1/16 larger than what was asked. A dropped buffer waits in the pool for the next tensor
   of its size.
@@ -547,19 +561,27 @@ Each one cost a wrong result or a large slowdown before it was a rule.
 - **Maps are the engine's inside its scope** (`route.zig`: names to arrays, names to strings, the iterator): a map
   made under `engine.enter` is tagged like a vector, every call that takes one follows it, and a name it lacks
   answers 2 with no error latched, as mlx-c does. The SSD tier's readers hand tensors around in them.
-- **One seam owns the pool for every Cooler arch** (`arch/cooler.zig`): the first decode forward after a prefill
-  leaves at most the cap's margin of free buffers (the forward's own asks, which a parked buffer of another size does
-  not serve, come on top of them, so the transient bill `bills.prefillTransientReserveAtKv` at a verify block's rows
-  plus the margin holds), a request's end trims them to the arch's resting cap, and an unload, and the last Cooler
-  hold's end, leave the pool empty.
-- **The shared bill trims and never caps.** As a hard cap it refused a Qwen verify after a 10k prefill on the
-  release pack (762 MB in use, a 1290 MB limit): buffers an open pass binds outlive their tensors, which no bill term
-  counts. A hard cap needs a measured forward cap, as DeepSeek's.
+- **One seam owns the pool for every Cooler arch** (`arch/cooler.zig`, backed by `bills.ledgerArch`): every Cooler
+  architecture (`hy4flash`, `dsv41`, `qwen4`) implements `ledgerTerms` (`hy4_ledger.zig`, `dsv41_bill.zig`,
+  `qwen4_bill.zig`) and serves on the static bill with planned narrow/wide arenas (`hy4_plan.zig`, `dsv41_plan.zig`,
+  `qwen4_plan.zig`; `planLoad` / `planRecord` / `planArena`), so `arch/cooler.zig` `restCap` returns `0` for every
+  Cooler arch (no `cooler_own_caps` / `coolerRestCap` hooks remain). A request's end closes its pass and leaves `0` free
+  buffers in the pool, and an unload (or the last Cooler hold's end) leaves the pool empty. *(Historical pre-ledger note:
+  before static plan arenas landed across all three archs, shared trim-only limits refused a Qwen verify after a 10k
+  prefill at 762 MB in use vs a 1290 MB limit while DeepSeek used `dsv41_borrow` hard forward caps; today
+  `dsv41_serving.zig` skips `dsv41_borrow` whenever `m.plans != null or self.config.static_ledger != null`, keeping
+  `dsv41_borrow` only for legacy MLX / non-ledger test paths.)*
 - **A forward whose logits nobody reads asks for no head** (`skip_lm_head`, a prefill chunk before the tail): MLX
   never evaluates such logits, an eager engine does (344 MB at 700 rows on the tiny fixture, ~4 GB at an 8k chunk).
-- **DeepSeek installs and bills its own** (`cooler_own_caps`, `dsv41_borrow`, `dsv41_bill`), a hard cap: a decode
-  forward's measured cap (`Config.forwardCap`), set as every forward begins beside the expert pools a prefill releases, and the
-  request bill carries that cap a second time, beside MLX's. Its resting cap is the decode pool its ledger parks.
+- **`matmulInto` writes a product into a slice of a larger buffer** (`route.matmulInto` / `matmul.matmulInto`;
+  `freshArray` makes the buffer unwritten): the kernel and bytes are `matmul`'s at that shape; Hy4's verify rows fill
+  one block result this way instead of a concat.
+- **A Hy4 request's logits pair is `logits_rows` x vocab on every path and turn** (`Model.makeRequestLogits`,
+  `writeGroupBlock`, `forwardServed`): a block of another shape is remade, and a view left unfreed makes the next write
+  copy, an ask no plan recorded.
+- **`launchInPlace` writes a custom kernel's outputs into existing engine tensors** (`route.launchInPlace` /
+  `kernel.launchInPlace` / `metal_def.launchInPlace`): it settles a pending update first and copies a shared or strided
+  destination before writing, so no other holder sees the write.
 
 ## Load
 
@@ -571,19 +593,21 @@ Each one cost a wrong result or a large slowdown before it was a rule.
   `arch_handle.turnFor` makes that slot the turn's (`engine.turnToModel`), `engine.budget` records into it, and a
   turn puts it back when another model installed the cap in force. Two Cooler models in one process never run under
   each other's cap; one model alone sees its own cap with what `core.room` added, untouched.
-- **A load decides its side for its life.** The side is its config's (`mlx_ask`, or a test's `cooler.for_test` set
-  before the load) and every hook reads it through `Model.onEngine`, so no switch can flip it over a load. A Cooler
-  load holds the engine's scope until it is freed, and its seal ends with the last hold: a test that leaves either
-  open fails by name after it ends (the test runner's rest check, [testsuite](testsuite.md)).
+- **A load decides its side for its life.** The side is its config's (`cooler.ask` in `src/cooler_side.zig`, or a test's
+  `cooler.for_test` set before the load) and every hook reads it through `cooler_side.onEngine` / `Model.onEngine`, so
+  no switch can flip it over a load. A Cooler load holds the engine's scope until it is freed, and its seal ends with
+  the last hold: a test that leaves either open fails by name after it ends (the test runner's rest check,
+  [testsuite](testsuite.md)).
 - **A pipeline is compiled per side.** MLX's warm at load compiles MLX's; the engine's are its own, so the load runs
   the engine's decode widths too (`dsv41_model.warmOwn`). Without it the first verify of each width paid its compile
   inside a request (up to 2 s), and the round-cost policy stopped drafting for the rest of that request.
 - **A load with no drafter warms widths 2 to 16 itself** (`warmOwn`), from a state of some rows, of none and of one:
   a forward's attention over no compressed row or a single one takes other kernels (a gemv), and a short first prompt
   meets them. The pin sweeps positions 0 to 8 and 30.
-- **With decode on the engine the load does not warm MLX's widths 1 to 16.** No forward of 16 rows or fewer is MLX's
-  any more (see the table), so `warmKernels` skips MLX's decode widths and DSpark rounds and keeps MLX's prefill
-  (256, 42 and 31 rows), which the image forwards still run. An MLX-decode load warms as before.
+- **On a Cooler load, `warmKernelsFor` runs no MLX forwards.** In `src/dsv41/dsv41_model.zig`, `if (m.onEngine() and scope
+  == .mlx) return;` skips MLX prefill completely when on Cooler (every decode, DSpark, prefill, and image forward runs
+  on Sushi Cooler; under `scope == .mlx` after a same-key manifest preload, nothing remains on MLX to warm). Only
+  legacy MLX-route loads warm MLX decode and prefill widths.
 - **The vision tower warms itself on a first load only** (`Dsv41Vision.warmEngine`, from `VisionEncoder.init`, after the
   model's seal): one block over five patch counts, the seal lifted for its span. Its recipes ride the manifest with a
   `marker` recipe (`vision tower`, keyed by the tower's widths) that says the warm is whole; a same-key load makes the
@@ -640,18 +664,30 @@ Each one cost a wrong result or a large slowdown before it was a rule.
 - **A kernel reached only past a threshold of context is found by a bench at that context**, not by the tiny
   fixture: the 128k rung showed three compiles (0.26 s) inside its first decode step.
 - **Every Cooler load ends its warm with served requests** (`cooler_warm.warmServed`): the Generator as the scheduler
-  runs it, at every chunk width to 33 rows (kernels take a narrow width as a template value), 100 and 128 rows (off
-  and on the GEMM tiles), and one prompt of a short request's whole chunk, past a sparse indexer's budget when it has
-  one (a module's path chosen from a row count, as EXL3's decoded trunk GEMM from 1024 rows, runs only there), then
-  every narrow width appended after it (a prompt restored from the prefix cache prefills its tail there), and the
-  the arch's gather of the cached keys in their stored form (`warmPackedGather`; Flash-Next: the packed gather a
-  restored tail past the budget takes, `packedGatherTail` its width, called over the keys `narrowAfter` left), which
-  no cold chunk reads and whose kernel a GPU without NAX makes nowhere else, greedy and each sampler filter mix, with
-  the load's drafter and without. On streamed expert loads, `warmServed` enables `Engine.setWarmCacheOnly(true)` across
-  every stage except the billed `longest` request so uncached routed ids are clamped on the host to ready cached slots
-  within the same rate group (and background prefetch fills are suppressed), avoiding throwaway SSD reads while keeping
-  real fills and `WarmOverBill` accounting on `longest`; a `[warm] stages:` line reports per-stage duration, pipelines,
-  forwards, and SSD GB read. The contract holds it: after the warm no prompt of 1 to 40 tokens compiles a pipeline.
+  runs it across narrow widths (`1..narrow_max` to 33 rows), wide edges (`100` and `128` rows), optional interleave
+  `beside` width, a real billed `longest` request (`WarmOverBill`) that allocates/grows caches and exercises real SSD
+  expert fills, post-budget narrow widths (`narrowAfterOn`), and `archWarmPackedGather`, plus sampling/verdict
+  warming (`warmSamplerPipelines`) with greedy and filtered sampled checks and one sampled request per drafter arm.
+  Where the loaded arch declares `warmDryPipelines` (Hy4-Flash's `hy4_plan.makeWarmPipelines` over
+  `hy4_plan.coveringProbes`), `warmServed` runs dry pipeline discovery with `core.dry_makes = true` (`dry` stage) across
+  every narrow width `1..narrow_cap` (`@min(sampler_draw.max_rows * 2 + 1, reach)`), verifier/replay depth,
+  group/window/threshold/straddle boundary, and wide chunk/span/tail edge without running throwaway GPU forwards or SSD
+  expert fills, skipping the redundant `narrow` (`1..narrow_max`), `wide`, `beside`, and `narrow_after` real forward
+  sweeps while still running `longest` (`warm_cache_only = false` for `WarmOverBill`) and `archWarmPackedGather`; all
+  other architectures keep their full real-forward sweeps unchanged. Directly in shared sampler
+  warming, `cooler_warm.warmSamplerPipelines` exercises step, sync, `seq_len > 1`, grammar, penalty (`shiftRows` on
+  both `int32` and `int64` `verify_input` ids across `2..max_v_rows`, bounded by `sampler_draw.max_rows`), `sampleRows`,
+  `probsAtLastPos` / `logitsStepProposal` (including `mtpDraftSamplingFor` over penalized targets at `seq_len == 1`), and
+  `verdict`/`glue` pipelines over synthetic logits in the architecture's native output dtype(s) (`logitsDtypesForArchName`),
+  gating `sampler_draw` (`verifyDraws`) to engine streams (`mlx.engine.isStream`), running `probsAllPositions` /
+  `probsAtLastPos` unconditionally for `filter_list` on `!spec.drafter_on` (`warmGlueVerdict`), and using
+  `probsAllPositions` across the full `sp_list` filter set as the `!mlx.engine.isStream(s)` fallback in
+  `warmVerdictOnce` (`spec.drafter_on`) and `warmGlueShiftOnce`. On
+  streamed expert loads, `warmServed` enables `Engine.setWarmCacheOnly(true)` across every remaining non-`longest` stage
+  so uncached routed ids clamp to ready cached slots within the same rate group, avoiding throwaway SSD reads while
+  keeping real fills and `WarmOverBill` accounting on `longest`; a `[warm] stages:` line reports per-stage duration,
+  pipelines, forwards, and SSD GB read. The contract holds it: after the warm no prompt of 1 to 40 tokens compiles a
+  pipeline.
 - **A path no text request takes is made ahead by the warm** (`cooler_warm`): each penalty kind, greedy and sampled,
   with the drafter and without; every concatenate part count and the contiguous copy at each state dtype
   (`makeCopiesAhead`); one small image splice (`spliceAhead`), whose kernels follow the dtypes, not the rows; and on an
@@ -670,8 +706,9 @@ Each one cost a wrong result or a large slowdown before it was a rule.
   the budget never ran: a 60k request then compiled the head's split-K attention in its first head chain.
 - **The warm's widest chunk is what fits the live headroom** (`bills.widestChunkAdmitted`, nothing borrowed): it runs
   before the server installs a request's adaptive width and borrow, so a fixed widest chunk (8192 rows, 23.6 GB billed)
-  wired past a `--ssd-budget-gb 108` DeepSeek load and the watchdog panicked the box (2026-11-17). DeepSeek's forwards
-  run under the warm budget (`servedWarmBegin`), the cap a request of that width has.
+  wired past a `--ssd-budget-gb 108` DeepSeek load and the watchdog panicked the box (2026-11-17). DeepSeek's warm
+  forwards run on its static planned arena when `m.plans != null`, or under `servedWarmBegin` (`dsv41_borrow.warm_budget`)
+  on non-ledger paths.
 - **A synthetic prompt stays inside the vocabulary; `Generator` refuses an id past it** (`PromptTokenOutOfVocab`): the
   embedding gather reads past its table, and on a tiny fixture (vocab 96) the warm's ids up to 1420 fed the router
   whatever an earlier load left there, so a DeepSeek warm failed `ExpertOutOfRange` one run in two.
@@ -706,8 +743,9 @@ Each one cost a wrong result or a large slowdown before it was a rule.
 - **A dry execution can make its pipelines** (`core.dry_makes`): a dry recording looks no pipeline up and caches none
   (`core.dry_pipeline`); with the flag each kernel site makes the pipeline a real launch would (`kernel.launchPipeline`,
   `stock.kernel*`, the `ops` kernels, a matmul dtype's family) and the dispatch is still dropped. A warm can then be
-  read off recorded plans with no forward run: DeepSeek's grouped DSpark ticks are warmed so
-  ([dsv41-arch](dsv41-arch.md)). A cache that keeps a pipeline takes the made one, never the dry one
+  read off recorded plans with no forward run: DeepSeek's grouped DSpark ticks (`dsv41_plan.makeGroupPipelines`,
+  [dsv41-arch](dsv41-arch.md)) and Hy4-Flash's covering warm (`hy4_plan.makeWarmPipelines` over `coveringProbes`,
+  [hy4-flash-arch](hy4-flash-arch.md)) are warmed so. A cache that keeps a pipeline takes the made one, never the dry one
   (`stock.kernelMade` into `kernel.instanceOf`): a kept dry pipeline is a null state at the next real launch. Guards:
   `a dry pass told to make its pipelines`, `kernel: a dry pass that makes its pipelines leaves a real launch`.
 
@@ -718,11 +756,14 @@ Every Sushi Cooler kernel — stock MLX ops, generated elementwise/gather/cast `
 and per-arch kernel — ships precompiled in `zig-out/lib/sushi.metallib` (`build.zig:addSushiMetallib`). Cooler never
 calls `newLibraryWithSource` at runtime and never falls back to `mlx.metallib`:
 
-- **Single source of truth.** Stock MLX units live in `src/tensor/metallib/*.metal` (compiled with `-fno-fast-math` to
-  match MLX) plus small whole-file kernels in `lib/mlx-src`. Generated Cooler units are emitted at build time by
-  `src/metallib_gen_main.zig` from `src/tensor/metallib_spec.zig` (`ops` / chains) and `src/metallib_catalog.zig`
-  (`src/tensor/metallib_shared.zig`, `src/tensor/metallib_exl3.zig`, and each enabled arch's `src/<arch>/metallib.zig`
-  registered in `src/arch/registry.zig`), compiled with `-fmetal-math-mode=safe` so FP32 transcendentals match
+- **Single source of truth.** `build.zig:addSushiMetallib` compiles **53 units** (`488b7573`; **51,669,897 B /
+  ~49.28 MiB**, **2,831** kernel functions): **24** lean stock MLX units in `src/tensor/metallib/*.metal` (compiled
+  with `-fno-fast-math` to match MLX), **4** whole-file MLX kernels (`dot`, `gather_mm_offsets`, `logsumexp`,
+  `softmax`) in `lib/mlx-src`, and **25** generated Cooler units emitted at build time by `src/metallib_gen_main.zig`
+  (22 shared/EXL3/NAX/`ops` shards plus 3 per-arch `arch_{dsv41,hy4flash,qwen4}_simd` units) from
+  `src/tensor/metallib_spec.zig` (`ops` / chains) and `src/metallib_catalog.zig` (`src/tensor/metallib_shared.zig`,
+  `src/tensor/metallib_exl3.zig`, and each enabled arch's `src/<arch>/metallib.zig` registered in
+  `src/arch/registry.zig`), compiled with `-fmetal-math-mode=safe` so FP32 transcendentals match
   `MTLCompileOptions.mathMode = Safe` bit-for-bit.
 - **Function-constant-first `KernelSpec` design.** Register every new or changed Cooler custom kernel in
   `metallib_shared.zig`, `metallib_exl3.zig`, or `src/<arch>/metallib.zig`. **Default to Metal function constants
@@ -774,8 +815,7 @@ A complete warm leaves two files in `~/.sushi/cache/pipelines/<scope>-<build>/`:
    for each by name (`Report.archive_missed`) and never takes the manifest's count for the archive's. It inherits
    `<scope>-<build>` (binary SHA-256, `sushi.metallib` SHA-256, GPU architecture, OS build, manifest version) and
    is pruned together with older build directories by `manifest.prune`.
-   On DeepSeek-V4.1, `initDsv41` writes `manifest.bin` only (`storeManifestOnly`) and `model_load.warmLoad` finalizes
-   `archive.bin` once (`finalizeLate`) after vision and served warm complete so all ~1,210+ pipelines land in one pass.
+   `model_load.warmLoadWith` stores the manifest and binary archive once vision and served warm complete (`if (plan) |p| p.store() else cooler_pipelines.finalizeLate()` at `src/model_load.zig:445`) so all ~1,210+ pipelines land in one pass.
 
 - **Every Cooler load keeps one** (`arch/cooler_pipelines.zig`): the arch names its scope (`coolerPipelineScope`, or
   DeepSeek's own load, which also decides from it which warm forwards run); `model_load.beginPipelinesAsync` kicks off
@@ -822,18 +862,20 @@ A complete warm leaves two files in `~/.sushi/cache/pipelines/<scope>-<build>/`:
   warm forwards are skipped (`WarmScope.mlx` for DeepSeek; `[warm] served requests skipped` for every Cooler arch). A
   reload reads the same recipes again, so `pipeline_registry.putStock` keeps one copy per key, and `encode` allocates
   its buffer once at its exact size so reload loops do not climb in RSS.
-- **The plan book** (Hy4-Flash, [D113](bill_redesign.md#decisions)): `book-<hash>.bin` beside `manifest.bin`, named
-  by every fact the load's recording reads past the build and the scope (`hy4_plan.BookKey`: the pack, the merged
-  config, reach, joined cap, KV width, drafter, streaming slots, bias, tower, suppress mask, threadgroup grants) and
-  the content of `plan-shapes`. A write removes the other `book-*.bin` of the directory, one a setting or shapes
-  state left. A repeat load maps it and reads its head; a root's traces are read when a miss learns it. The region
-  files beside it (`region-<hash>-<rows>.bin`) take the merged config into their hash and are pruned the same way.
+- **Plan envelopes** (`pipeline_manifest.PlanEnvelope`, `src/pipeline_manifest.zig`): `<32-hex>.plan.bin` (magic
+  `SUSHIPLN`, trailing SHA-256) beside `manifest.bin` inside `<root>/<scope>-<build>/`, shared across all three Cooler
+  architectures (`hy4flash`, `dsv41`, and `qwen4` via per-arch `envelopeKeyFor` and
+  `cooler_pipelines.loadPlanEnvelope` / `savePlanEnvelope`). Each envelope persists the load's static-bill narrow,
+  encode, and wide arena needs plus any arch-private extra payload (e.g. latched GPU kernel grants) keyed by the
+  manifest key and all load facts (config, reach, KV width, joined rows, vision bounds, masks), replacing the legacy
+  `book-*.bin` format. A repeat warm load (`trusted_warm`, outside `SUSHI_VERIFY_PLAN=1`) reads and verifies the
+  envelope instead of re-probing plans.
 - **A load whose manifest is the one it found** writes none, and still prunes the older builds of its scope.
 - **Another build of the same scope.** The newest such manifest's recipes are preloaded from `sushi.metallib` AIR on
   worker threads, then the full warm runs and writes the new build's `manifest.bin` and `archive.bin`; older build
   directories (beyond the newest other one) and stale manifest-less directories of the same scope (older than
   `orphan_grace_ns`, 1 hour, across directory and entry mtimes) are pruned. A manifest rewritten after load opens
-  its root again from the path so a recreated root is never a stale handle (`plan_book.Cache` does the same).
+  its root again from the path so a recreated root is never a stale handle (`cooler_pipelines` `reopenRoot`).
 - **A warm gap hides behind another build's manifest.** Check warm changes on two same-key loads in a row: both must
   report `0 kernels compiled after the load` (and `0` `[engine] compiled` lines on the warm load).
 - **No manifest, or one that cannot be read** (the reason is named): full warm runs, then writes `manifest.bin` and
@@ -967,9 +1009,3 @@ A complete warm leaves two files in `~/.sushi/cache/pipelines/<scope>-<build>/`:
   21.1 to 21.2 ms against 21.0 to 21.1, and prose tok/s stayed inside noise at every rung (M5 Max, AC, STQ 1.75bpw,
   in-process `sushi bench --prose-only --tokens 128`, the change on 537e8e91). The pause between one-row rounds is
   not where prose is won: a one-row verify is 20 to 21 ms on both sides, so it needs less GPU work in the forward.
-- **`matmulInto` writes a product into a slice of a larger buffer** (`freshArray` makes the buffer unwritten): the
-  kernel and bytes are `matmul`'s at that shape; Hy4's verify rows fill one block result this way instead of a concat.
-- **A Hy4 request's logits pair is `logits_rows` x vocab on every path and turn** (`Model.makeRequestLogits`, `writeGroupBlock`,
-  `forwardServed`): a block of another shape is remade, and a view left unfreed makes the next write copy, an ask no plan recorded.
-- **`launchInPlace` writes a custom kernel's outputs into existing tensors** (an arch's store): it settles a pending
-  update first and copies a shared or strided destination before writing, so no other holder sees the write.

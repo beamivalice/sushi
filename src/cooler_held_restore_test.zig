@@ -327,12 +327,11 @@ test "cooler contract: a served Qwen turn whose partial share fits once an idle 
             var more = try heldPrompt(a, ids, 200, 1);
             defer more.deinit(a);
             try next.appendSlice(a, more.items);
-            const scheduler = @import("scheduler.zig");
-            const fits_was = scheduler.prefill_admission_fits;
-            defer scheduler.prefill_admission_fits = fits_was;
+            const fits_was = sv.sch.services.admission.fits;
+            defer sv.sch.services.admission.fits = fits_was;
             cache = hc;
             defer cache = null;
-            scheduler.prefill_admission_fits = fitsAlone;
+            sv.sch.services.admission.fits = fitsAlone;
             var got = try sv.request(next.items, 16, &f);
             defer got.deinit(a);
             try testing.expect(sv.reused > 0);
@@ -357,9 +356,9 @@ test "cooler contract: a served Qwen conversation of takeovers, partial, regener
             mlx.engine.poison.byte = poison;
             defer mlx.engine.poison.byte = null;
             var f: u32 = 0;
-            const fits_was = Served.scheduler.prefill_admission_fits;
-            defer Served.scheduler.prefill_admission_fits = fits_was;
-            if (taken) Served.scheduler.prefill_admission_fits = fitsOnlyTaken;
+            const fits_was = sv.sch.services.admission.fits;
+            defer sv.sch.services.admission.fits = fits_was;
+            if (taken) sv.sch.services.admission.fits = fitsOnlyTaken;
             var prompt = try heldPrompt(a, ids, 1500, 0);
             defer prompt.deinit(a);
             const plans = [_]struct { cut: usize, say: usize, seed: usize }{
@@ -438,9 +437,9 @@ test "cooler contract: a served Qwen turn of every prompt shape against a RAM en
             try prompt.appendSlice(a, said.items);
             // A diverging shape really leaves the entry where its new text starts.
             if (sh.cut > 0 and sh.say > 0) try testing.expect(said.items[0] != e[e.len - sh.cut]);
-            const fits_was = Served.scheduler.prefill_admission_fits;
-            defer Served.scheduler.prefill_admission_fits = fits_was;
-            if (taken) Served.scheduler.prefill_admission_fits = fitsOnlyTaken;
+            const fits_was = sv.sch.services.admission.fits;
+            defer sv.sch.services.admission.fits = fits_was;
+            if (taken) sv.sch.services.admission.fits = fitsOnlyTaken;
             var f: u32 = 0;
             var got = try sv.request(prompt.items, 8, &f);
             defer got.deinit(a);
@@ -484,9 +483,9 @@ test "cooler contract: a served Qwen takeover turn cancelled as its prefill ends
             var c = try PartialShare.serve(&sv, ids, 200);
             defer c.deinit();
             {
-                const fits_was = scheduler.prefill_admission_fits;
-                defer scheduler.prefill_admission_fits = fits_was;
-                if (taken) scheduler.prefill_admission_fits = fitsOnlyTaken;
+                const fits_was = sv.sch.services.admission.fits;
+                defer sv.sch.services.admission.fits = fits_was;
+                if (taken) sv.sch.services.admission.fits = fitsOnlyTaken;
                 const sch = &sv.sch;
                 const slot = try sch.submit(.{ .model = sv.entry, .prompt_ids = c.third.items, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = 16 });
                 _ = sch.pending.orderedRemove(0);
@@ -542,9 +541,9 @@ test "cooler contract: a served speculative Qwen conversation of takeovers, part
             mlx.engine.poison.byte = poison;
             defer mlx.engine.poison.byte = null;
             var f: u32 = 0;
-            const fits_was = Served.scheduler.prefill_admission_fits;
-            defer Served.scheduler.prefill_admission_fits = fits_was;
-            if (taken) Served.scheduler.prefill_admission_fits = fitsOnlyTaken;
+            const fits_was = sv.sch.services.admission.fits;
+            defer sv.sch.services.admission.fits = fits_was;
+            if (taken) sv.sch.services.admission.fits = fitsOnlyTaken;
             var prompt = try heldPrompt(a, ids, 1500, 0);
             defer prompt.deinit(a);
             const plans = [_]struct { cut: usize, say: usize, seed: usize }{
@@ -607,9 +606,9 @@ test "cooler contract: a served Qwen partial takeover refused before it donates 
             defer c.deinit();
             const hc = &sv.entry.prefix_cache.?;
             if (refused_turn) {
-                const fits_was = Served.scheduler.prefill_admission_fits;
-                defer Served.scheduler.prefill_admission_fits = fits_was;
-                Served.scheduler.prefill_admission_fits = fitsNoWarm;
+                const fits_was = sv.sch.services.admission.fits;
+                defer sv.sch.services.admission.fits = fits_was;
+                sv.sch.services.admission.fits = fitsNoWarm;
                 _ = try sv.requestToCleanup(c.third.items, 16, false);
                 // Refused before its append donated: turn 2's entry is back, whole.
                 try testing.expect(takeoverAtRest(hc));
@@ -911,10 +910,9 @@ test "cooler contract: a served Qwen turn that shares part of the last turn's RA
             var more = try heldPrompt(a, ids, 200, 1);
             defer more.deinit(a);
             try next.appendSlice(a, more.items);
-            const scheduler = @import("scheduler.zig");
-            const fits_was = scheduler.prefill_admission_fits;
-            defer scheduler.prefill_admission_fits = fits_was;
-            if (taken) scheduler.prefill_admission_fits = onlyTaken;
+            const fits_was = sv.sch.services.admission.fits;
+            defer sv.sch.services.admission.fits = fits_was;
+            if (taken) sv.sch.services.admission.fits = onlyTaken;
             var got = try sv.request(next.items, 8, &f);
             errdefer got.deinit(a);
             reused.* = sv.reused;
@@ -993,9 +991,9 @@ test "cooler contract: a served Qwen takeover turn, whole or partial, is credite
             defer sv.deinit();
             var conv = try PartialShare.serve(&sv, ids, 200);
             defer conv.deinit();
-            const fits_was = Served.scheduler.prefill_admission_fits;
-            defer Served.scheduler.prefill_admission_fits = fits_was;
-            Served.scheduler.prefill_admission_fits = fitsTaken;
+            const fits_was = sv.sch.services.admission.fits;
+            defer sv.sch.services.admission.fits = fits_was;
+            sv.sch.services.admission.fits = fitsTaken;
             defer taken = null;
             // A whole take (turn 3 extends turn 2's entry), then a partial one (turn 4 re-renders turn 3's tail).
             var third: std.ArrayList(u32) = .empty;

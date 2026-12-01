@@ -174,8 +174,13 @@ fn applyWideDecoded(o: *Ops, x: Arr, b: Bank) !?Arr {
 /// `x · Wᵀ` through the bank as f32: the rows rounded to BF16 (the kernels' input, as the BF16 forward rounds them), the
 /// kernel's sums, the result rounded to BF16 and widened.
 pub fn apply(o: *Ops, x: Arr, b: Bank) !Arr {
+    return applyWith(o, x, b, false);
+}
+
+/// `apply` with explicit `lm_head_nax` opt-in for `9..16`-row non-bit-exact `lm_head` paths.
+pub fn applyWith(o: *Ops, x: Arr, b: Bank, lm_head_nax: bool) !Arr {
     if (!joinedWide(x)) if (try applyWideDecoded(o, x, b)) |y| return o.cast(y, .float32);
-    return o.own(try trunk_stq.matmulThruBf16(o.s, x, b.w, b.suh, b.svh, b.dec, wideRows(x)));
+    return o.own(try trunk_stq.matmulThruBf16With(o.s, x, b.w, b.suh, b.svh, b.dec, wideRows(x), lm_head_nax));
 }
 
 /// `apply` before its widening: the kernel's BF16 rows, f32 rows read through bf16 in the launch where it serves.

@@ -1,6 +1,6 @@
 # GLM-5.3: clamped EXL3 experts
 
-GLM-5.3 clamped experts, split out of [engine-exl3-experts](engine-exl3-experts.md); everything shared by the served architectures stays there.
+GLM-5.3 clamped experts (`glm5_next`, running on the **legacy MLX** backend slated for cutoff/migration in Sushi 2.0), split out of [engine-exl3-experts](engine-exl3-experts.md); everything shared by the served architectures stays there.
 
 
 <a id="glm"></a>
