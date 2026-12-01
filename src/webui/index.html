@@ -494,6 +494,8 @@ dialog.confirm .acts { display: flex; justify-content: flex-end; gap: var(--s2);
 .callout span { flex: 1; }
 .gpu-limit .cmd { display: flex; align-items: center; gap: var(--s2); padding: var(--s2) var(--s3); border-radius: var(--r-md); background: var(--code-bg); }
 .gpu-limit .cmd code { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.gpu-limit .kv { margin-bottom: var(--s2); }
+.gpu-limit .warn { margin-bottom: var(--s2); color: var(--warn); font-size: var(--fs-sm); }
 details.more-set > summary { cursor: pointer; padding: var(--s3) 0 var(--s1) var(--s3); color: var(--text-2); font-weight: 600; }
 .savebar { position: sticky; bottom: 0; display: flex; align-items: center; gap: var(--s2); padding: var(--s3) var(--s4); background: var(--surface); border-top: 1px solid var(--border); border-radius: 0 0 var(--r-lg) var(--r-lg); box-shadow: 0 -6px 16px var(--sh-2); }
 .savebar[hidden] { display: none; }
@@ -1001,6 +1003,8 @@ details.more-set > summary { cursor: pointer; padding: var(--s3) 0 var(--s1) var
     <section class="card" id="wiredCard" hidden>
       <div class="card-h">GPU memory limit</div>
       <div class="card-b gpu-limit">
+        <div class="kv" id="wiredNow"></div>
+        <div class="warn" id="wiredWarn" role="status" hidden></div>
         <div id="wiredSet"></div>
         <div class="cmd"><code class="mono" id="wiredCmd"></code><button class="icon-btn" id="wiredCopy" type="button" title="Copy" aria-label="Copy command"></button></div>
         <div class="lead">Run it in Terminal, then restart sushi: the GPU limit is read when sushi starts, and macOS resets all three at reboot. All three limits move together.</div>
@@ -4347,10 +4351,6 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     F.think = h("div", { class: "think-line", hidden: true });
     F.cacheKv = h("div", { class: "kv" });
     F.cacheBtn = h("button", { class: "btn sm danger", type: "button", onclick: () => clearModel(F.id) });
-    F.gpuKv = h("div", { class: "kv" }); F.gpuWarn = h("div", { class: "warn", role: "status", hidden: true }); F.gpuCmd = h("code", { class: "mono" });
-    F.gpu = h("div", { class: "sect gpu-limit", hidden: true }, h("h3", { text: "GPU memory limit" }), F.gpuKv, F.gpuWarn,
-      h("div", { class: "cmd" }, F.gpuCmd, h("button", { class: "icon-btn", type: "button", title: "Copy", "aria-label": "Copy command", onclick: () => copyText(F.gpuCmd.textContent) }, icon("copy", 14))),
-      h("div", { class: "lead", text: "This sets all three to the standard. Run it in Terminal, then restart sushi: the GPU limit is read when sushi starts, and macOS resets all three at reboot. A higher limit lets larger settings load; it does not promise every request fits." }));
     F.cacheSect = h("div", { class: "sect", hidden: true }, h("h3", { text: "Prompt cache" }), h("div", { class: "lead", text: "Saved conversations, so a follow-up skips re-reading its prompt." }), F.cacheKv, h("div", {}, F.cacheBtn));
     F.saveMsg = h("span", { class: "msg" });
     F.discard = h("button", { class: "btn sm ghost", type: "button", text: "Discard", onclick: () => { Object.assign(per(F.id), { texts: {}, errors: {}, refused: {}, saveError: "" }); for (const S of F.sets.values()) S.control.node.removeAttribute?.("aria-invalid"); patchDetail(info(F.id)); } });
@@ -4359,7 +4359,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const lead = h("div", { class: "lead", text: "Saved for this model. They apply the next time it loads. A value set when sushi was started wins over these." });
     delete q("modelsDetail").dataset.sig;
     q("modelsDetail").replaceChildren(h("div", { class: "d-head" }, h("div", { class: "grow" }, F.name, F.facts), F.actions), F.alert,
-      h("div", { class: "sect" }, h("h3", { text: "Settings" }), lead, F.think, F.callout, F.update, F.saveErr, F.rows), F.gpu, F.cacheSect, F.savebar);
+      h("div", { class: "sect" }, h("h3", { text: "Settings" }), lead, F.think, F.callout, F.update, F.saveErr, F.rows), F.cacheSect, F.savebar);
   }
   function buildRows(F, m) {
     const specs = F.specs = specsOf(m), P = per(F.id);
@@ -4414,17 +4414,6 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       setText(F.moreSum, `More settings (${F.moreList.length})${invalid ? ` · ${invalid} invalid` : changed ? ` · ${changed} changed` : saved ? ` · ${saved} saved` : ""}`);
       const open = invalid > 0 || (P.moreOpen ?? modeNow() === "advanced");
       if (F.more.open !== open) { F.moreProg = true; F.more.open = open; setTimeout(() => { F.moreProg = false; }); }
-    }
-    // The three wire limits as they read now, and the command that sets the standard (all but 4 GiB of RAM).
-    const g = A.settings?.gpu_limit, mb = (n) => n ? adminBytes(n * 2 ** 20) : "macOS default";
-    setHidden(F.gpu, !g);
-    if (g) {
-      const kv = [["iogpu.wired_limit_mb", mb(g.iogpu_mb)], ["vm.global_user_wire_limit", adminBytes(g.global_user_wire_bytes)], ["vm.user_wire_limit", adminBytes(g.user_wire_bytes)],
-        ["Standard", `${mb(g.standard_mb)} (${adminBytes(g.total_ram_bytes)} of RAM less 4 GiB)`]];
-      fill(F.gpuKv, JSON.stringify(kv), () => kvRows(kv, kv.slice(0, 3).map(([k]) => k)));
-      setHidden(F.gpuWarn, g.iogpu_mb === g.in_use_mb);
-      setText(F.gpuWarn, `sushi started with ${mb(g.in_use_mb)}. Restart sushi to use the new GPU limit.`);
-      setText(F.gpuCmd, g.command);
     }
     renderList(rowsOf());
     setHidden(F.cacheSect, m.state !== "ready");
@@ -4570,6 +4559,12 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     setText(wiredRow.bad, text !== "" && !parsed.ok ? "Enter a whole number of MB." : "");
     wiredIn.setAttribute("aria-invalid", String(!!wiredRow.bad.textContent));
     setText(wiredDefaultNote, `Default ${def} (Mac memory ${Math.round(A.settings.gpu_limit.total_ram_bytes / 2 ** 30)} GB less 4)`);
+    // The three wire limits as they read now, and whether sushi started under another one.
+    const g = A.settings.gpu_limit, mbText = (n) => n ? adminBytes(n * 2 ** 20) : "macOS default";
+    const kv = [["iogpu.wired_limit_mb", mbText(g.iogpu_mb)], ["vm.global_user_wire_limit", adminBytes(g.global_user_wire_bytes)], ["vm.user_wire_limit", adminBytes(g.user_wire_bytes)]];
+    fill(q("wiredNow"), JSON.stringify(kv), () => kvRows(kv, kv.map(([k]) => k)));
+    setHidden(q("wiredWarn"), g.iogpu_mb === g.in_use_mb);
+    setText(q("wiredWarn"), `sushi started with ${mbText(g.in_use_mb)}. Restart sushi to use the new GPU limit.`);
   }
   // The range is the server's, as for the request limit. The launch flag shows read-only in the box.
   const marginSpec = (p) => ({ type: "int", min: p.min, max: p.max });
@@ -5005,7 +5000,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   });
   window.addEventListener("sushi-mode", () => { if (A.view === "models" || A.view === "settings") renderAll(); });
   document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
-  // Back from Terminal after raising a limit: the model page reads the sysctls again.
+  // Back from Terminal after raising a limit: Settings reads the sysctls again.
   window.addEventListener("focus", () => refresh());
 
   // Downloads: the packs on Hugging Face, this Mac's fit and the server's download queue (/v1/downloads).

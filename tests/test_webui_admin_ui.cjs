@@ -1629,22 +1629,23 @@ async function main() {
       assert.deepEqual(await page.$$eval('#settingsPanel section.card:not([hidden])', (cs) => cs.filter((c) => !c.inert).map((c) => c.id)), []);
     });
 
-    await scenario('the model page shows the three wire limits now and one copyable command that sets all three', { path: '/models#Deep-C' }, async ({ page }) => {
-      await page.waitForSelector('#modelsDetail .gpu-limit:not([hidden])');
-      assert.equal(await page.textContent('#modelsDetail .gpu-limit code'), 'sudo sysctl iogpu.wired_limit_mb=45056 vm.global_user_wire_limit=47244640256 vm.user_wire_limit=47244640256');
-      assert.equal(await page.textContent('#modelsDetail .gpu-limit .kv'), 'iogpu.wired_limit_mb40.0 GiBvm.global_user_wire_limit40.0 GiBvm.user_wire_limit38.0 GiBStandard44.0 GiB (48.0 GiB of RAM less 4 GiB)');
-      assert.equal(await page.isVisible('#modelsDetail .gpu-limit .warn'), false, 'sushi uses the GPU limit that reads now');
-      assert.match(await page.innerText('#modelsDetail .gpu-limit'), /then restart sushi/);
-      assert.ok(await page.isVisible('#modelsDetail .gpu-limit button[aria-label="Copy command"]'));
+    await scenario('the model page has no GPU memory limit; Settings shows the three wire limits now beside its command', { path: '/models#Deep-C' }, async ({ page }) => {
+      await page.waitForSelector('#modelsDetail h2');
+      await settle(page);
+      assert.equal(await page.locator('#modelsDetail .gpu-limit').count(), 0, 'the limit lives on Settings alone');
+      await page.click('#navSettings');
+      await page.waitForSelector('#wiredCard:not([hidden])');
+      assert.equal(await page.textContent('#wiredCard .kv'), 'iogpu.wired_limit_mb40.0 GiBvm.global_user_wire_limit40.0 GiBvm.user_wire_limit38.0 GiB');
+      assert.equal(await page.isVisible('#wiredCard .warn'), false, 'sushi uses the GPU limit that reads now');
     });
-    await scenario('a GPU limit raised since start says to restart; an undeclared one reads macOS default', { path: '/models#Deep-C', setup: (s) => { s.state.gpuLimit.iogpu_mb = 45056; } }, async ({ page, server }) => {
-      await page.waitForSelector('#modelsDetail .gpu-limit .warn:not([hidden])');
-      assert.equal(await page.textContent('#modelsDetail .gpu-limit .warn'), 'sushi started with 40.0 GiB. Restart sushi to use the new GPU limit.');
+    await scenario('a GPU limit raised since start says on Settings to restart; an undeclared one reads macOS default', { path: '/settings', setup: (s) => { s.state.gpuLimit.iogpu_mb = 45056; } }, async ({ page, server }) => {
+      await page.waitForSelector('#wiredCard .warn:not([hidden])');
+      assert.equal(await page.textContent('#wiredCard .warn'), 'sushi started with 40.0 GiB. Restart sushi to use the new GPU limit.');
       Object.assign(server.state.gpuLimit, { iogpu_mb: 0, in_use_mb: 0 });
       await page.evaluate(() => window.dispatchEvent(new Event('focus')));
       await settle(page);
-      assert.match(await page.textContent('#modelsDetail .gpu-limit .kv'), /^iogpu\.wired_limit_mbmacOS default/);
-      assert.equal(await page.isVisible('#modelsDetail .gpu-limit .warn'), false);
+      assert.match(await page.textContent('#wiredCard .kv'), /^iogpu\.wired_limit_mbmacOS default/);
+      assert.equal(await page.isVisible('#wiredCard .warn'), false);
     });
     await scenario('Settings opens with a copyable wired-limit command, adjustable and saved in the browser', { path: '/settings' }, async ({ page }) => {
       await page.waitForSelector('#wiredCard:not([hidden])');
@@ -1675,11 +1676,6 @@ async function main() {
     await scenario('unknown RAM hides the wired-limit command', { path: '/settings', setup: (s) => { s.state.gpuLimit = null; } }, async ({ page }) => {
       await page.waitForSelector('#cacheCard:not([hidden])');
       assert.equal(await page.isVisible('#wiredCard'), false);
-    });
-    await scenario('unknown RAM shows no GPU limit section', { path: '/models#Deep-C', setup: (s) => { s.state.gpuLimit = null; } }, async ({ page }) => {
-      await page.waitForSelector('#modelsDetail h2');
-      await settle(page);
-      assert.equal(await page.isVisible('#modelsDetail .gpu-limit'), false);
     });
 
     await scenario('Change folder browses the server\'s folders and saves the pick, then rescans', { path: '/models' }, async ({ page, server }) => {
