@@ -614,6 +614,79 @@ pub const GroupResolution = struct {
     }
 };
 
+pub const RouteScratch = struct {
+    // Indexed by expert count (grown up to `max_experts = self.geometry.experts`, never sized by `picks`).
+    last: []usize = &.{},
+    counts: []u32 = &.{},
+    union_slots: []u16 = &.{},
+    position: []i32 = &.{},
+    to_slot: []u16 = &.{},
+    // Append-only regions sized by `picks` across rate groups.
+    local: std.ArrayList(u16) = .empty,
+    order: std.ArrayList(usize) = .empty,
+    union_ids: std.ArrayList(u16) = .empty,
+    bindings: std.ArrayList(Binding) = .empty,
+    remapped: std.ArrayList(u16) = .empty,
+    // Fill miss staging (written after `resolveInto`; sized up to `min(picks, max_experts) * quant.component_count`).
+    spans: std.ArrayList(io_mod.FillSpan) = .empty,
+    scale_reads: std.ArrayList(ScaleRead) = .empty,
+    in_route: bool = false,
+
+    fn ensureSlice(comptime T: type, allocator: std.mem.Allocator, buf: *[]T, need: usize) !void {
+        if (buf.*.len >= need) return;
+        const fresh = try allocator.alloc(T, need);
+        if (buf.*.len != 0) allocator.free(buf.*);
+        buf.* = fresh;
+    }
+
+    /// Resets scratch cursors and reserves worst-case capacities so `resolveInto` never resizes or fails mid-route.
+    pub fn begin(self: *RouteScratch, allocator: std.mem.Allocator, picks: usize, max_experts: usize) !void {
+        std.debug.assert(!self.in_route);
+        self.local.clearRetainingCapacity();
+        self.order.clearRetainingCapacity();
+        self.union_ids.clearRetainingCapacity();
+        self.bindings.clearRetainingCapacity();
+        self.remapped.clearRetainingCapacity();
+        self.spans.clearRetainingCapacity();
+        self.scale_reads.clearRetainingCapacity();
+
+        try ensureSlice(usize, allocator, &self.last, max_experts);
+        try ensureSlice(u32, allocator, &self.counts, max_experts);
+        try ensureSlice(u16, allocator, &self.union_slots, max_experts);
+        try ensureSlice(i32, allocator, &self.position, max_experts);
+        try ensureSlice(u16, allocator, &self.to_slot, max_experts);
+
+        try self.local.ensureTotalCapacity(allocator, picks);
+        try self.order.ensureTotalCapacity(allocator, picks);
+        try self.union_ids.ensureTotalCapacity(allocator, picks);
+        try self.bindings.ensureTotalCapacity(allocator, picks);
+        try self.remapped.ensureTotalCapacity(allocator, picks);
+
+        self.in_route = true;
+    }
+
+    pub fn end(self: *RouteScratch) void {
+        std.debug.assert(self.in_route);
+        self.in_route = false;
+    }
+
+    pub fn deinit(self: *RouteScratch, allocator: std.mem.Allocator) void {
+        if (self.last.len != 0) allocator.free(self.last);
+        if (self.counts.len != 0) allocator.free(self.counts);
+        if (self.union_slots.len != 0) allocator.free(self.union_slots);
+        if (self.position.len != 0) allocator.free(self.position);
+        if (self.to_slot.len != 0) allocator.free(self.to_slot);
+        self.local.deinit(allocator);
+        self.order.deinit(allocator);
+        self.union_ids.deinit(allocator);
+        self.bindings.deinit(allocator);
+        self.remapped.deinit(allocator);
+        self.spans.deinit(allocator);
+        self.scale_reads.deinit(allocator);
+        self.* = undefined;
+    }
+};
+
 pub const MAX_PICK_TOLERANCE: f32 = 0.6;
 
 pub var pick_tolerance: f32 = 0;
@@ -807,56 +880,63 @@ pub const GroupCache = struct {
         return slot;
     }
 
-    pub fn resolve(self: *GroupCache, allocator: std.mem.Allocator, occurrences: []const u16) !GroupResolution {
-        const last = try allocator.alloc(usize, self.expert_to_slot.len);
-        defer allocator.free(last);
+    /// Valid until the scratch's next `begin`. When `!workspace`, `union_slots` memset and `remapped` population are skipped.
+    pub fn resolveInto(self: *GroupCache, scratch: *RouteScratch, occurrences: []const u16) error{ExpertOutOfRange}!GroupResolution {
+        return self.resolveIntoImpl(scratch, occurrences, false);
+    }
+
+    fn resolveIntoImpl(self: *GroupCache, scratch: *RouteScratch, occurrences: []const u16, always_remap: bool) error{ExpertOutOfRange}!GroupResolution {
+        std.debug.assert(scratch.in_route);
+        const expert_count = self.expert_to_slot.len;
+        std.debug.assert(scratch.last.len >= expert_count);
+        std.debug.assert(scratch.counts.len >= expert_count);
+        std.debug.assert(scratch.union_ids.capacity - scratch.union_ids.items.len >= occurrences.len);
+        std.debug.assert(scratch.bindings.capacity - scratch.bindings.items.len >= occurrences.len);
+        std.debug.assert(scratch.order.capacity >= occurrences.len);
+
+        const last = scratch.last[0..expert_count];
         @memset(last, std.math.maxInt(usize));
-        const counts = try allocator.alloc(u32, self.expert_to_slot.len);
-        defer allocator.free(counts);
+        const counts = scratch.counts[0..expert_count];
         @memset(counts, 0);
         for (occurrences, 0..) |expert, i| {
-            if (expert >= self.expert_to_slot.len) return error.ExpertOutOfRange;
+            if (expert >= expert_count) return error.ExpertOutOfRange;
             last[expert] = i;
             counts[expert] += 1;
         }
 
-        var union_list: std.ArrayList(u16) = .empty;
-        defer union_list.deinit(allocator);
+        const union_start = scratch.union_ids.items.len;
         for (occurrences, 0..) |expert, i| {
-            if (last[expert] == i) try union_list.append(allocator, expert);
+            if (last[expert] == i) scratch.union_ids.appendAssumeCapacity(expert);
         }
-        const union_ids = try union_list.toOwnedSlice(allocator);
-        errdefer allocator.free(union_ids);
-        const bindings = try allocator.alloc(Binding, union_ids.len);
-        errdefer allocator.free(bindings);
+        const union_ids = scratch.union_ids.items[union_start..];
 
+        const bindings_start = scratch.bindings.items.len;
         var hits: usize = 0;
         var misses: usize = 0;
-        for (union_ids, 0..) |expert, i| {
+        for (union_ids) |expert| {
             const raw_slot = self.expert_to_slot[expert];
             if (raw_slot >= 0 and self.ready[@intCast(raw_slot)]) {
                 const slot: u16 = @intCast(raw_slot);
-                bindings[i] = .{ .expert = expert, .slot = slot, .hit = true };
+                scratch.bindings.appendAssumeCapacity(.{ .expert = expert, .slot = slot, .hit = true });
                 self.touch(slot);
                 hits += 1;
             } else {
                 if (raw_slot >= 0) self.evict(@intCast(raw_slot));
-                bindings[i] = .{ .expert = expert, .slot = null, .hit = false };
+                scratch.bindings.appendAssumeCapacity(.{ .expert = expert, .slot = null, .hit = false });
                 misses += 1;
             }
         }
+        const bindings = scratch.bindings.items[bindings_start..];
 
         const workspace = union_ids.len > self.slot_to_expert.len;
         const admission_cap = self.slot_to_expert.len - hits;
         const admit_count = @min(admission_cap, misses);
-        const order = try allocator.alloc(usize, misses);
-        defer allocator.free(order);
-        var pending: usize = 0;
+        scratch.order.clearRetainingCapacity();
         for (bindings, 0..) |binding, i| {
             if (binding.hit) continue;
-            order[pending] = i;
-            pending += 1;
+            scratch.order.appendAssumeCapacity(i);
         }
+        const order = scratch.order.items;
         if (workspace) {
             const Sorter = struct {
                 counts: []const u32,
@@ -880,13 +960,18 @@ pub const GroupCache = struct {
         } else {
             for (order[0..admit_count]) |i| bindings[i].slot = self.admit(bindings[i].expert);
         }
-        const remapped = try allocator.alloc(u16, occurrences.len);
-        errdefer allocator.free(remapped);
-        const union_slots = try allocator.alloc(u16, self.expert_to_slot.len);
-        defer allocator.free(union_slots);
-        @memset(union_slots, std.math.maxInt(u16));
-        for (union_ids, 0..) |expert, i| union_slots[expert] = @intCast(i);
-        for (occurrences, 0..) |expert, i| remapped[i] = union_slots[expert];
+
+        var remapped: []u16 = &.{};
+        if (workspace or always_remap) {
+            std.debug.assert(scratch.union_slots.len >= expert_count);
+            std.debug.assert(scratch.remapped.capacity - scratch.remapped.items.len >= occurrences.len);
+            const union_slots = scratch.union_slots[0..expert_count];
+            @memset(union_slots, std.math.maxInt(u16));
+            for (union_ids, 0..) |expert, i| union_slots[expert] = @intCast(i);
+            const remapped_start = scratch.remapped.items.len;
+            for (occurrences) |expert| scratch.remapped.appendAssumeCapacity(union_slots[expert]);
+            remapped = scratch.remapped.items[remapped_start..];
+        }
 
         return .{
             .union_ids = union_ids,
@@ -896,6 +981,28 @@ pub const GroupCache = struct {
             .misses = misses,
             .declined = misses - admit_count,
             .workspace = workspace,
+        };
+    }
+
+    pub fn resolve(self: *GroupCache, allocator: std.mem.Allocator, occurrences: []const u16) !GroupResolution {
+        var scratch: RouteScratch = .{};
+        defer scratch.deinit(allocator);
+        try scratch.begin(allocator, occurrences.len, self.expert_to_slot.len);
+        defer scratch.end();
+        const borrowed = try self.resolveIntoImpl(&scratch, occurrences, true);
+        const union_ids = try allocator.dupe(u16, borrowed.union_ids);
+        errdefer allocator.free(union_ids);
+        const remapped = try allocator.dupe(u16, borrowed.remapped);
+        errdefer allocator.free(remapped);
+        const bindings = try allocator.dupe(Binding, borrowed.bindings);
+        return .{
+            .union_ids = union_ids,
+            .remapped = remapped,
+            .bindings = bindings,
+            .hits = borrowed.hits,
+            .misses = borrowed.misses,
+            .declined = borrowed.declined,
+            .workspace = borrowed.workspace,
         };
     }
 };
@@ -2753,6 +2860,8 @@ pub const Engine = struct {
     cache_snapshots: u64 = 0,
     /// The ages a hit-only resolve overwrote, kept between routes.
     age_log: std.ArrayList(AgedSlot) = .empty,
+    /// Reused per-route buffers for host routes (`prepareSlab`, `prepareGrouped`, `prepareSplit`, `prepareBorrowed`).
+    route_scratch: RouteScratch = .{},
     copy_ns_total: u64 = 0,
     copy_bytes_total: u64 = 0,
     /// Wide routes whose fill the caller staged (`prepareHostStaged`).
@@ -2888,6 +2997,8 @@ pub const Engine = struct {
             .cache_bias = opts.cache_bias,
         };
         errdefer engine.releaseSlabs();
+        errdefer engine.age_log.deinit(allocator);
+        errdefer engine.route_scratch.deinit(allocator);
         const fds = try allocator.alloc(std.c.fd_t, engine.store.fileCount());
         for (fds, 0..) |*fd, i| fd.* = engine.store.fdAt(i);
         engine.fds = fds;
@@ -3064,6 +3175,7 @@ pub const Engine = struct {
         for (self.layers) |*layer| if (layer.active) layer.cache.deinit();
         self.allocator.free(self.layers);
         self.age_log.deinit(self.allocator);
+        self.route_scratch.deinit(self.allocator);
         self.store.deinit();
         for (self.drop_masks) |m| if (m.ctx != null) {
             _ = mlx.mlx_array_free(m);
@@ -5099,16 +5211,16 @@ pub const Engine = struct {
         const layer = &self.layers[layer_index];
         const n = quant.component_count;
         if (self.grouped_union.len != n) return error.MissingExpertSlab;
-        const position = try self.allocator.alloc(i32, self.geometry.experts);
-        defer self.allocator.free(position);
+        for (occurrences) |expert| if (expert >= self.geometry.experts) return error.ExpertOutOfRange;
+        try self.route_scratch.begin(self.allocator, occurrences.len, self.geometry.experts);
+        defer self.route_scratch.end();
+        const position = self.route_scratch.position[0..self.geometry.experts];
         @memset(position, -1);
 
         var txn = FillTxn.init(self.allocator, null);
         defer txn.deinit();
         const union_set = try txn.beginSlabs(self.grouped_union, .all);
 
-        var spans: std.ArrayList(io_mod.FillSpan) = .empty;
-        defer spans.deinit(self.allocator);
         var next: [quant.rate_group_limit]u32 = @splat(0);
         for (occurrences) |expert| {
             if (position[expert] >= 0) continue;
@@ -5117,12 +5229,12 @@ pub const Engine = struct {
             for (0..n) |ci| {
                 const source = self.store.spanAt(layer_index, expert, ci);
                 const dst = gl.unionRegion(&self.grouped_union[ci], g, ci, next[g]);
-                try spans.append(self.allocator, gl.fillSpan(source, dst, g, ci));
+                try self.route_scratch.spans.append(self.allocator, gl.fillSpan(source, dst, g, ci));
             }
             next[g] += 1;
         }
         txn.markIoStarted();
-        try self.runFill(layer_index, spans.items);
+        try self.runFill(layer_index, self.route_scratch.spans.items);
         var distinct: u64 = 0;
         for (next[0..gl.groups.count]) |count| distinct += count;
 
@@ -5138,7 +5250,7 @@ pub const Engine = struct {
         layer.stats.union_members += distinct;
         layer.stats.misses += distinct;
         layer.stats.groups += 1;
-        for (spans.items) |span_value| layer.stats.fill_bytes += span_value.len;
+        for (self.route_scratch.spans.items) |span_value| layer.stats.fill_bytes += span_value.len;
         return .{
             .allocator = self.allocator,
             .remapped = remapped,
@@ -5163,23 +5275,23 @@ pub const Engine = struct {
         var txn = FillTxn.init(self.allocator, &self.age_log);
         defer txn.deinit();
 
+        try self.route_scratch.begin(self.allocator, occurrences.len, self.geometry.experts);
+        defer self.route_scratch.end();
+
         var resolutions: [quant.rate_group_limit]GroupResolution = undefined;
         var resolved: usize = 0;
-        defer for (resolutions[0..resolved]) |*resolution| resolution.deinit(self.allocator);
         var use_union = false;
-        {
-            var local: std.ArrayList(u16) = .empty;
-            defer local.deinit(self.allocator);
-            while (resolved < count) {
-                local.clearRetainingCapacity();
-                for (occurrences) |expert| {
-                    if (gl.groups.groupOf(expert) == resolved) try local.append(self.allocator, expert - gl.groups.base[resolved]);
+        while (resolved < count) {
+            self.route_scratch.local.clearRetainingCapacity();
+            for (occurrences) |expert| {
+                if (gl.groups.groupOf(expert) == resolved) {
+                    self.route_scratch.local.appendAssumeCapacity(expert - gl.groups.base[resolved]);
                 }
-                try txn.captureUndo(&gl.caches[resolved], local.items, &self.cache_snapshots);
-                resolutions[resolved] = try gl.caches[resolved].resolve(self.allocator, local.items);
-                use_union = use_union or resolutions[resolved].workspace;
-                resolved += 1;
             }
+            try txn.captureUndo(&gl.caches[resolved], self.route_scratch.local.items, &self.cache_snapshots);
+            resolutions[resolved] = try gl.caches[resolved].resolveInto(&self.route_scratch, self.route_scratch.local.items);
+            use_union = use_union or resolutions[resolved].workspace;
+            resolved += 1;
         }
         if ((use_union or wide) and self.geometry.union_within_cache) return error.RouteWiderThanCache;
         if (use_union and self.grouped_union.len != n) return error.MissingExpertSlab;
@@ -5189,10 +5301,6 @@ pub const Engine = struct {
         const read_set_idx = try txn.beginSlabs(read_set, .all);
         const cache_set_idx: ?usize = if (use_union) try txn.beginSlabs(layer.slabs, .all) else null;
 
-        var spans: std.ArrayList(io_mod.FillSpan) = .empty;
-        defer spans.deinit(self.allocator);
-        var scale_reads: std.ArrayList(ScaleRead) = .empty;
-        defer scale_reads.deinit(self.allocator);
         var misses: u64 = 0;
         var copy_clock = Clock.init();
         for (resolutions[0..count], 0..) |resolution, g| {
@@ -5220,17 +5328,17 @@ pub const Engine = struct {
                         if (self.copyKeptScale(&txn, !use_union, layer_index, global, ci, dst[0..source.len])) continue;
                         read.dst[ci] = dst[0..source.len];
                     }
-                    try spans.append(self.allocator, gl.fillSpan(source, dst, g, ci));
+                    try self.route_scratch.spans.append(self.allocator, gl.fillSpan(source, dst, g, ci));
                 }
-                if (self.kept != null and read.dst[1].len > 0) try scale_reads.append(self.allocator, read);
+                if (self.kept != null and read.dst[1].len > 0) try self.route_scratch.scale_reads.append(self.allocator, read);
             }
         }
         const copied = copy_clock.lap();
         layer.stats.copy_ns += copied;
         self.copy_ns_total += copied;
-        if (!use_union and spans.items.len > 0) txn.markIoStarted();
-        try self.runFill(layer_index, spans.items);
-        try self.keepRead(layer_index, scale_reads.items);
+        if (!use_union and self.route_scratch.spans.items.len > 0) txn.markIoStarted();
+        try self.runFill(layer_index, self.route_scratch.spans.items);
+        try self.keepRead(layer_index, self.route_scratch.scale_reads.items);
 
         if (use_union) {
             _ = copy_clock.lap();
@@ -5259,15 +5367,18 @@ pub const Engine = struct {
 
         const remapped = try self.allocator.alloc(u16, occurrences.len);
         errdefer self.allocator.free(remapped);
-        var next_local: [quant.rate_group_limit]usize = @splat(0);
-        for (occurrences, 0..) |expert, i| {
-            const g = gl.groups.groupOf(expert);
-            const local = expert - gl.groups.base[g];
-            if (use_union) {
-                const resolution = resolutions[g];
-                remapped[i] = @intCast(gl.union_base[g] + resolution.remapped[next_local[g]]);
-                next_local[g] += 1;
-            } else {
+        if (use_union) {
+            const position = self.route_scratch.position[0..self.geometry.experts];
+            for (resolutions[0..count], 0..) |resolution, g| {
+                for (resolution.union_ids, 0..) |local, pos| {
+                    position[gl.groups.base[g] + local] = @intCast(gl.union_base[g] + pos);
+                }
+            }
+            for (occurrences, remapped) |expert, *slot| slot.* = @intCast(position[expert]);
+        } else {
+            for (occurrences, 0..) |expert, i| {
+                const g = gl.groups.groupOf(expert);
+                const local = expert - gl.groups.base[g];
                 const raw = gl.caches[g].expert_to_slot[local];
                 if (raw < 0) return error.ExpertBindingMissing;
                 remapped[i] = @intCast(gl.slot_base[g] + @as(u32, @intCast(raw)));
@@ -5289,7 +5400,7 @@ pub const Engine = struct {
             layer.stats.misses += resolution.misses;
         }
         layer.stats.groups += 1;
-        for (spans.items) |span_value| layer.stats.fill_bytes += span_value.len;
+        for (self.route_scratch.spans.items) |span_value| layer.stats.fill_bytes += span_value.len;
         return .{
             .allocator = self.allocator,
             .remapped = remapped,
@@ -5335,8 +5446,9 @@ pub const Engine = struct {
             _ = try txn.beginSlabs(set[0..n], .all);
         }
 
-        const to_slot = try self.allocator.alloc(u16, experts);
-        defer self.allocator.free(to_slot);
+        std.debug.assert(self.route_scratch.in_route);
+        std.debug.assert(self.route_scratch.to_slot.len >= experts);
+        const to_slot = self.route_scratch.to_slot[0..experts];
         // What each stage writes in each slab, as one range: a group's pool is its own region of the slab.
         var cover: [1 + quant.rate_group_limit][2][n]?[2]usize = @splat(@splat(@splat(null)));
         for (resolutions, 0..) |resolution, g| {
@@ -5637,8 +5749,10 @@ pub const Engine = struct {
         defer txn.deinit();
         try txn.captureSnapshot(&layer.cache, &self.cache_snapshots);
 
-        var resolution = try layer.cache.resolve(self.allocator, eff_occurrences);
-        defer resolution.deinit(self.allocator);
+        try self.route_scratch.begin(self.allocator, eff_occurrences.len, self.geometry.experts);
+        defer self.route_scratch.end();
+
+        const resolution = try layer.cache.resolveInto(&self.route_scratch, eff_occurrences);
         const use_union = resolution.workspace;
         // A store with no union workspace serves routes of at most its cache's slots (`Geometry.union_within_cache`).
         if (use_union and self.geometry.union_within_cache) return error.RouteWiderThanCache;
@@ -5652,8 +5766,6 @@ pub const Engine = struct {
             operand.stride = cached.stride;
         };
 
-        var spans: std.ArrayList(io_mod.FillSpan) = .empty;
-        defer spans.deinit(self.allocator);
         var misses: u64 = 0;
         for (resolution.bindings, 0..) |binding, position| {
             if (binding.hit and use_union) {
@@ -5673,11 +5785,11 @@ pub const Engine = struct {
                     read_set[ci].slotBytes(position)
                 else
                     layer.slabs[ci].slotBytes(binding.slot orelse return error.ExpertBindingMissing);
-                try spans.append(self.allocator, .{ .file = source.file, .offset = source.offset, .len = source.len, .dst = dst.ptr });
+                try self.route_scratch.spans.append(self.allocator, .{ .file = source.file, .offset = source.offset, .len = source.len, .dst = dst.ptr });
             }
         }
-        if (!use_union and spans.items.len > 0) txn.markIoStarted();
-        try self.runFill(layer_index, spans.items);
+        if (!use_union and self.route_scratch.spans.items.len > 0) txn.markIoStarted();
+        try self.runFill(layer_index, self.route_scratch.spans.items);
 
         if (use_union) {
             for (resolution.bindings, 0..) |binding, position| {
@@ -5751,7 +5863,7 @@ pub const Engine = struct {
         layer.stats.union_members += resolution.union_ids.len;
         layer.stats.hits += resolution.hits;
         layer.stats.misses += resolution.misses;
-        for (spans.items) |span_value| layer.stats.fill_bytes += span_value.len;
+        for (self.route_scratch.spans.items) |span_value| layer.stats.fill_bytes += span_value.len;
         return .{
             .allocator = self.allocator,
             .gate = views.gate,
@@ -9397,4 +9509,262 @@ test "expert stream: FillWaitHook bypasses when idle and yields hosted ticks dur
     try t.expect(eng.layers[1].stats.fill_wait_ns >= eng.layers[1].stats.fill_ns + active_ctx.overshoot_ns);
     try t.expectEqual(@as(u64, 3), eng.hosted_ticks_total.load(.acquire));
     try expectReadySlotsHoldTheirExperts(&eng, source_file);
+}
+
+test "expert stream GroupCache.resolve characterization over empty, misses, hits, duplicates, and overflowing union" {
+    const t = std.testing;
+    const Case = struct {
+        occurrences: []const u16,
+        mark_ready: bool = true,
+        union_ids: []const u16,
+        remapped: []const u16,
+        bindings: []const Binding,
+        hits: usize,
+        misses: usize,
+        declined: usize,
+        workspace: bool,
+        expert_to_slot: [5]i32,
+        slot_to_expert: [2]u16,
+        ages: [2]u64,
+        ready: [2]bool,
+        tick: u64,
+    };
+    const max_u16 = std.math.maxInt(u16);
+    const cases = [_]Case{
+        .{
+            .occurrences = &.{},
+            .union_ids = &.{},
+            .remapped = &.{},
+            .bindings = &.{},
+            .hits = 0,
+            .misses = 0,
+            .declined = 0,
+            .workspace = false,
+            .expert_to_slot = .{ -1, -1, -1, -1, -1 },
+            .slot_to_expert = .{ max_u16, max_u16 },
+            .ages = .{ 0, 0 },
+            .ready = .{ false, false },
+            .tick = 0,
+        },
+        .{
+            .occurrences = &.{ 1, 3, 1 },
+            .union_ids = &.{ 3, 1 },
+            .remapped = &.{ 1, 0, 1 },
+            .bindings = &.{
+                .{ .expert = 3, .slot = 0, .hit = false },
+                .{ .expert = 1, .slot = 1, .hit = false },
+            },
+            .hits = 0,
+            .misses = 2,
+            .declined = 0,
+            .workspace = false,
+            .expert_to_slot = .{ -1, 1, -1, 0, -1 },
+            .slot_to_expert = .{ 3, 1 },
+            .ages = .{ 1, 2 },
+            .ready = .{ true, true },
+            .tick = 2,
+        },
+        .{
+            .occurrences = &.{ 3, 1, 3 },
+            .union_ids = &.{ 1, 3 },
+            .remapped = &.{ 1, 0, 1 },
+            .bindings = &.{
+                .{ .expert = 1, .slot = 1, .hit = true },
+                .{ .expert = 3, .slot = 0, .hit = true },
+            },
+            .hits = 2,
+            .misses = 0,
+            .declined = 0,
+            .workspace = false,
+            .expert_to_slot = .{ -1, 1, -1, 0, -1 },
+            .slot_to_expert = .{ 3, 1 },
+            .ages = .{ 4, 3 },
+            .ready = .{ true, true },
+            .tick = 4,
+        },
+        .{
+            .occurrences = &.{2},
+            .union_ids = &.{2},
+            .remapped = &.{0},
+            .bindings = &.{
+                .{ .expert = 2, .slot = 1, .hit = false },
+            },
+            .hits = 0,
+            .misses = 1,
+            .declined = 0,
+            .workspace = false,
+            .expert_to_slot = .{ -1, -1, 1, 0, -1 },
+            .slot_to_expert = .{ 3, 2 },
+            .ages = .{ 4, 5 },
+            .ready = .{ true, true },
+            .tick = 5,
+        },
+        .{
+            .occurrences = &.{ 0, 3, 4, 0, 4, 1, 4 },
+            .union_ids = &.{ 3, 0, 1, 4 },
+            .remapped = &.{ 1, 0, 3, 1, 3, 2, 3 },
+            .bindings = &.{
+                .{ .expert = 3, .slot = 0, .hit = true },
+                .{ .expert = 0, .slot = null, .hit = false },
+                .{ .expert = 1, .slot = null, .hit = false },
+                .{ .expert = 4, .slot = 1, .hit = false },
+            },
+            .hits = 1,
+            .misses = 3,
+            .declined = 2,
+            .workspace = true,
+            .expert_to_slot = .{ -1, -1, -1, 0, 1 },
+            .slot_to_expert = .{ 3, 4 },
+            .ages = .{ 6, 7 },
+            .ready = .{ true, true },
+            .tick = 7,
+        },
+        .{
+            .occurrences = &.{0},
+            .mark_ready = false,
+            .union_ids = &.{0},
+            .remapped = &.{0},
+            .bindings = &.{
+                .{ .expert = 0, .slot = 0, .hit = false },
+            },
+            .hits = 0,
+            .misses = 1,
+            .declined = 0,
+            .workspace = false,
+            .expert_to_slot = .{ 0, -1, -1, -1, 1 },
+            .slot_to_expert = .{ 0, 4 },
+            .ages = .{ 8, 7 },
+            .ready = .{ false, true },
+            .tick = 8,
+        },
+        .{
+            .occurrences = &.{0},
+            .union_ids = &.{0},
+            .remapped = &.{0},
+            .bindings = &.{
+                .{ .expert = 0, .slot = 0, .hit = false },
+            },
+            .hits = 0,
+            .misses = 1,
+            .declined = 0,
+            .workspace = false,
+            .expert_to_slot = .{ 0, -1, -1, -1, 1 },
+            .slot_to_expert = .{ 0, 4 },
+            .ages = .{ 9, 7 },
+            .ready = .{ true, true },
+            .tick = 9,
+        },
+    };
+
+    var cache = try GroupCache.init(t.allocator, 2, 5);
+    defer cache.deinit();
+
+    for (cases) |c| {
+        var res = try cache.resolve(t.allocator, c.occurrences);
+        defer res.deinit(t.allocator);
+        if (c.mark_ready) markResolvedReady(&cache, &res);
+
+        try t.expectEqualSlices(u16, c.union_ids, res.union_ids);
+        try t.expectEqualSlices(u16, c.remapped, res.remapped);
+        try t.expectEqualSlices(Binding, c.bindings, res.bindings);
+        try t.expectEqual(c.hits, res.hits);
+        try t.expectEqual(c.misses, res.misses);
+        try t.expectEqual(c.declined, res.declined);
+        try t.expectEqual(c.workspace, res.workspace);
+
+        try t.expectEqualSlices(i32, &c.expert_to_slot, cache.expert_to_slot);
+        try t.expectEqualSlices(u16, &c.slot_to_expert, cache.slot_to_expert);
+        try t.expectEqualSlices(u64, &c.ages, cache.ages);
+        try t.expectEqualSlices(bool, &c.ready, cache.ready);
+        try t.expectEqual(c.tick, cache.tick);
+    }
+
+    var before_err = try CacheSnapshot.take(t.allocator, &cache);
+    defer before_err.deinit(t.allocator);
+    try t.expectError(error.ExpertOutOfRange, cache.resolve(t.allocator, &.{ 0, 5 }));
+    try expectCacheIs(&before_err, &cache);
+}
+
+test "expert stream hit-only host route on OneSlotPools makes at most 1 allocation and zero scratch resizes" {
+    const t = std.testing;
+    var failing = std.testing.FailingAllocator.init(t.allocator, .{});
+    var fx: OneSlotPools = undefined;
+    try fx.open(failing.allocator());
+    defer fx.close();
+
+    var first = try fx.eng.prepareHost(1, &.{ 1, 3 });
+    first.deinit();
+
+    const allocs_before = failing.alloc_index;
+    const resizes_before = failing.resize_index;
+    var second = try fx.eng.prepareHost(1, &.{ 1, 3 });
+    const alloc_delta = failing.alloc_index - allocs_before;
+    const resize_delta = failing.resize_index - resizes_before;
+    defer second.deinit();
+
+    try t.expect(!second.workspace);
+    try t.expectEqual(@as(usize, 1), alloc_delta);
+    try t.expectEqual(@as(usize, 0), resize_delta);
+}
+
+test "expert stream GroupCache.resolveInto skips union_slots and remapped when !workspace and remaps partial-group union/borrowed routes" {
+    const t = std.testing;
+    // 1. resolveInto skips union_slots memset and remapped when !workspace, populates remapped when workspace,
+    //    and leaves the cache untouched on ExpertOutOfRange.
+    {
+        var cache = try GroupCache.init(t.allocator, 2, 5);
+        defer cache.deinit();
+        var scratch: RouteScratch = .{};
+        defer scratch.deinit(t.allocator);
+
+        {
+            try scratch.begin(t.allocator, 2, 5);
+            defer scratch.end();
+            @memset(scratch.union_slots, 0xAA55);
+            const non_union = try cache.resolveInto(&scratch, &.{ 1, 3 });
+            try t.expect(!non_union.workspace);
+            try t.expectEqual(@as(usize, 0), non_union.remapped.len);
+            for (scratch.union_slots) |v| try t.expectEqual(@as(u16, 0xAA55), v);
+            markResolvedReady(&cache, &non_union);
+        }
+
+        {
+            try scratch.begin(t.allocator, 4, 5);
+            defer scratch.end();
+            const union_res = try cache.resolveInto(&scratch, &.{ 0, 3, 4, 0 });
+            try t.expect(union_res.workspace);
+            try t.expectEqualSlices(u16, &.{ 2, 0, 1, 2 }, union_res.remapped);
+            try t.expectEqualSlices(u16, &.{ 3, 4, 0 }, union_res.union_ids);
+
+            var snap = try CacheSnapshot.take(t.allocator, &cache);
+            defer snap.deinit(t.allocator);
+            try t.expectError(error.ExpertOutOfRange, cache.resolveInto(&scratch, &.{ 1, 5 }));
+            try expectCacheIs(&snap, &cache);
+        }
+    }
+
+    // 2. Partial-group overflow in prepareGrouped (group 0 overflows, group 1 fits -> use_union == true while
+    //    group 1's resolution has !workspace) and prepareBorrowed both remap correctly via RouteScratch.
+    {
+        var fx: OneSlotPools = undefined;
+        try fx.open(t.allocator);
+        defer fx.close();
+
+        const gl = fx.eng.layers[1].grouped.?;
+        // Route {0, 1, 2}: group 0 has {0, 1} (overflows 1 slot), group 1 has {2} (fits 1 slot).
+        {
+            var partial = try fx.eng.prepareHost(1, &.{ 0, 1, 2 });
+            defer partial.deinit();
+            try t.expect(partial.workspace);
+            try t.expectEqualSlices(u16, &.{ @intCast(gl.union_base[0] + 0), @intCast(gl.union_base[0] + 1), @intCast(gl.union_base[1] + 0) }, partial.remapped);
+        }
+        fx.eng.drainPendingReaders();
+
+        // Borrow layer 1 and verify prepareBorrowed uses RouteScratch cleanly.
+        _ = try fx.eng.borrowLayer(1);
+        var borrowed = try fx.eng.prepareHost(1, &.{ 0, 2, 1, 2 });
+        defer borrowed.deinit();
+        try t.expect(borrowed.workspace);
+        try t.expectEqualSlices(u16, &.{ @intCast(gl.union_base[0] + 0), @intCast(gl.union_base[1] + 0), @intCast(gl.union_base[0] + 1), @intCast(gl.union_base[1] + 0) }, borrowed.remapped);
+    }
 }
