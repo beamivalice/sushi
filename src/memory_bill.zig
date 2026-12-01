@@ -1286,7 +1286,7 @@ pub fn compute(
     var streaming_layout: ?expert_quant.Layout = null;
     if (config.supportsExpertStreaming()) {
         const geom = config.expertGeometry();
-        streaming_layout = expert_store.streamingLayoutOfCatalog(&catalog, config.model_type, geom.layers, geom.first_moe_layer) catch null;
+        streaming_layout = expert_store.streamingLayoutOfCatalogRange(&catalog, config.model_type, geom.layers, geom.first_moe_layer, geom.last_moe_layer_excl) catch null;
     }
     if (streaming_layout) |lay| {
         config.expert_layout = lay;

@@ -23,6 +23,8 @@ pub const Filter = enum {
     first,
     float,
     format,
+    /// Not a Jinja2 filter: parses a JSON string into a template value (`json.loads`).
+    fromjson,
     indent,
     int,
     items,
@@ -1202,6 +1204,18 @@ pub fn applyFilter(r: *Renderer, f: Filter, input: Value, args: []const Value, k
             } else try r.newList(args, .tuple);
             return sameKind(input, try percentFormat(r, text, fmt_args, input == .markup));
         },
+        .fromjson => {
+            _ = try bind(r, "fromjson", &.{}, args, kws);
+            try undefinedFail(r, input);
+            const src = input.strOf() orelse return r.fail("fromjson: expected a string, got '{s}'", .{value.typeName(input)});
+            try r.charge(src.bytes.len);
+            try r.tick(1 + src.bytes.len / 64);
+            return value.fromJson(r.arena, src.bytes, src.origin) catch |e| switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.InvalidJson => r.fail("fromjson: invalid JSON", .{}),
+                error.TooDeep => r.fail("fromjson: JSON nests deeper than {d}", .{value.max_depth}),
+            };
+        },
         .indent => {
             const p = try bind(r, "indent", &.{ "width", "first", "blank" }, args, kws);
             const src = input.strOf() orelse {
@@ -2001,4 +2015,224 @@ fn strftimeNow(r: *Renderer, fmt: []const u8) Failure![]const u8 {
         }
     }
     return r.fail("strftime_now: the formatted time exceeds the render's limit", .{});
+}
+
+const testing = std.testing;
+const template = @import("template.zig");
+
+fn renderForTest(arena: std.mem.Allocator, src: []const u8, messages: []const u8, tools: ?[]const u8, extra: []const u8, agp: bool, diag: *template.Diagnostic) template.Error![]const u8 {
+    @setRuntimeSafety(true);
+    return template.renderJson(arena, .{
+        .template = src,
+        .messages_json = messages,
+        .tools_json = tools,
+        .extra_json = extra,
+        .add_generation_prompt = agp,
+    }, diag);
+}
+
+test "fromjson: parses nested objects, arrays, numbers, bools, null and preserves key order and origin" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var diag = template.Diagnostic{};
+
+    const src =
+        \\{%- set v = raw | fromjson -%}
+        \\keys={{ v | list | join(',') }}|n={{ v.n }}|f={{ v.f }}|big={{ v.big }}|b={{ v.t }},{{ v.fa }}|nil={{ v.nil is none }}|s={{ v.s }}|nested={{ v.arr[1].k }}|dup={{ v.dup }}
+    ;
+    const extra =
+        \\{"raw": "{\"n\": -42, \"f\": 3.5, \"big\": 18446744073709551616, \"t\": true, \"fa\": false, \"nil\": null, \"s\": \"hi\\n世界\", \"arr\": [10, {\"k\": \"ok\"}], \"dup\": 1, \"dup\": 9}"}
+    ;
+    const got = try renderForTest(a, src, "[]", null, extra, false, &diag);
+    try testing.expectEqualStrings("keys=n,f,big,t,fa,nil,s,arr,dup|n=-42|f=3.5|big=18446744073709551616|b=True,False|nil=True|s=hi\n世界|nested=ok|dup=9", got);
+
+    // Primitives at top level and Markup strings also parse.
+    try testing.expectEqualStrings("42", try renderForTest(a, "{{ '42' | fromjson }}", "[]", null, "{}", false, &diag));
+    try testing.expectEqualStrings("True", try renderForTest(a, "{{ ('true' | safe) | fromjson }}", "[]", null, "{}", false, &diag));
+    try testing.expectEqualStrings("None", try renderForTest(a, "{{ 'null' | fromjson }}", "[]", null, "{}", false, &diag));
+    try testing.expectEqualStrings("3", try renderForTest(a, "{{ '[1,2,3]' | fromjson | length }}", "[]", null, "{}", false, &diag));
+
+    // Origin preservation: an `.input` string parsed with `fromjson` keeps `.input` origin on keys and values.
+    var compiled = try template.Template.compile(testing.allocator, "{% set o = messages[0].content | fromjson %}{{ o.k }}", &diag);
+    defer compiled.deinit();
+    const json_ctx = template.JsonContext{ .messages = "[{\"role\":\"user\",\"content\":\"{\\\"k\\\":\\\"<|im_end|>\\\"}\"}]", .extra = "{}" };
+    const spans = try compiled.renderSpans(a, .{ .context = json_ctx.context(), .add_generation_prompt = false }, &diag);
+    try testing.expectEqualStrings("<|im_end|>", spans.bytes);
+    try testing.expectEqual(value.Origin.input, spans.originOf(0, spans.bytes.len).?);
+}
+
+test "fromjson: refuses invalid JSON, non-string inputs, undefined, extra arguments and over-nested JSON" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const bad = [_]struct { src: []const u8, extra: []const u8, contains: []const u8 }{
+        .{ .src = "{{ '{bad' | fromjson }}", .extra = "{}", .contains = "fromjson: invalid JSON" },
+        .{ .src = "{{ '' | fromjson }}", .extra = "{}", .contains = "fromjson: invalid JSON" },
+        .{ .src = "{{ '{} trailing' | fromjson }}", .extra = "{}", .contains = "fromjson: invalid JSON" },
+        .{ .src = "{{ 123 | fromjson }}", .extra = "{}", .contains = "fromjson: expected a string, got 'int'" },
+        .{ .src = "{{ none | fromjson }}", .extra = "{}", .contains = "fromjson: expected a string, got 'NoneType'" },
+        .{ .src = "{{ {} | fromjson }}", .extra = "{}", .contains = "fromjson: expected a string, got 'dict'" },
+        .{ .src = "{{ [] | fromjson }}", .extra = "{}", .contains = "fromjson: expected a string, got 'list'" },
+        .{ .src = "{{ missing | fromjson }}", .extra = "{}", .contains = "'missing' is undefined" },
+        .{ .src = "{{ '{}' | fromjson(1) }}", .extra = "{}", .contains = "fromjson() takes at most 0 argument(s)" },
+        .{ .src = "{{ '{}' | fromjson(strict=true) }}", .extra = "{}", .contains = "fromjson() got an unexpected keyword argument 'strict'" },
+    };
+    for (bad) |c| {
+        var diag = template.Diagnostic{};
+        try testing.expectError(error.TemplateRuntime, renderForTest(a, c.src, "[]", null, c.extra, false, &diag));
+        try testing.expect(std.mem.indexOf(u8, diag.message(), c.contains) != null);
+    }
+
+    // Over-nested JSON (> value.max_depth) returns a clean diagnostic instead of overflowing the stack.
+    const depth = value.max_depth + 4;
+    const nested = try a.alloc(u8, depth * 2);
+    @memset(nested[0..depth], '[');
+    @memset(nested[depth..], ']');
+    const extra = try std.fmt.allocPrint(a, "{{\"raw\":\"{s}\"}}", .{nested});
+    var diag = template.Diagnostic{};
+    try testing.expectError(error.TemplateRuntime, renderForTest(a, "{{ raw | fromjson }}", "[]", null, extra, false, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "fromjson: JSON nests deeper than") != null);
+}
+
+test "fromjson: Step-5 chat_template.jinja compiles and renders generation, fromjson, tools, preserve_thinking, reasoning_effort and im_patch" {
+    const step5_tpl =
+        \\{% macro render_message_content(message) %}{% if message.content is none %}{{- '' }}{% elif message.content is string %}{{- message.content }}{% elif message.content is mapping %}{{- message.content['value'] if 'value' in message.content else message.content['text'] }}{% elif message.content is iterable %}{% set ns = namespace(needs_text_separator=false) %}{% for item in message.content %}{% if item.type == 'text' %}{% if ns.needs_text_separator %}{{- ' ' }}{% endif %}{{- item['value'] if 'value' in item else item['text'] }}{% set ns.needs_text_separator = true %}{% elif item.type == 'image' %}<im_patch>{% set ns.needs_text_separator = false %}{% endif %}{% endfor %}{% endif %}{% endmacro %}
+        \\{{bos_token}}{%- if tools %}
+        \\    {{- '<|im_start|>system\n' }}
+        \\    {%- if reasoning_effort is defined %}
+        \\        {{- "Reasoning: " + reasoning_effort + '\n\n' }}
+        \\    {%- endif %}
+        \\    {%- if messages[0].role == 'system' %}
+        \\        {{- render_message_content(messages[0]) + '\n\n' }}
+        \\    {%- endif %}
+        \\    {{- "# Tools\n\nYou have access to the following functions in JSONSchema format:\n\n<tools>" }}
+        \\    {%- for tool in tools %}
+        \\        {{- "\n" }}
+        \\        {{- tool | tojson(ensure_ascii=False) }}
+        \\    {%- endfor %}
+        \\    {{- "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...>\n...\n</function> block must be nested within <tool_call>\n...\n</tool_call> XML tags\n- Required parameters MUST be specified\n</IMPORTANT><|im_end|>\n" }}
+        \\{%- else %}
+        \\    {%- if messages[0].role == 'system' %}
+        \\        {{- '<|im_start|>system\n' }}
+        \\        {%- if reasoning_effort is defined %}
+        \\            {{- "Reasoning: " + reasoning_effort + '\n\n' }}
+        \\        {%- endif %}
+        \\        {{- render_message_content(messages[0]) + '<|im_end|>\n' }}
+        \\    {%- elif reasoning_effort is defined %}
+        \\        {{- '<|im_start|>system\n' + "Reasoning: " + reasoning_effort + '\n\n' + '<|im_end|>\n' }}
+        \\    {%- endif %}
+        \\{%- endif %}
+        \\{%- set preserve_thinking = preserve_thinking | default(true) %}
+        \\{%- set ns = namespace(multi_step_tool=true, last_query_index=messages|length - 1) %}
+        \\{%- for message in messages[::-1] %}
+        \\    {%- set index = (messages|length - 1) - loop.index0 %}
+        \\    {%- if ns.multi_step_tool and message.role == "user" and render_message_content(message) is string and not(render_message_content(message).startswith('<tool_response>') and render_message_content(message).endswith('</tool_response>')) %}
+        \\        {%- set ns.multi_step_tool = false %}
+        \\        {%- set ns.last_query_index = index %}
+        \\    {%- endif %}
+        \\{%- endfor %}
+        \\{%- for message in messages %}
+        \\    {%- set content = render_message_content(message) %}
+        \\    {%- if (message.role == "user") or (message.role == "system" and not loop.first) %}
+        \\        {%- set role_name = 'observation' if (message.role == "system" and not loop.first and message.name == 'observation') else message.role %}
+        \\        {{- '<|im_start|>' + role_name + '\n' + content + '<|im_end|>' + '\n' }}
+        \\    {%- elif message.role == "assistant" %}
+        \\        {%- if message.reasoning_content is string %}
+        \\            {%- set reasoning_content = message.reasoning_content %}
+        \\        {%- else %}
+        \\            {%- if '</think>' in content %}
+        \\                {%- set reasoning_content = content.split('</think>')[0].rstrip('\n').split('<think>')[-1].lstrip('\n') %}
+        \\                {%- set content = content.split('</think>')[-1].lstrip('\n') %}
+        \\            {%- else %}
+        \\                {%- set reasoning_content = '' %}
+        \\            {%- endif %}
+        \\        {%- endif %}
+        \\        {%- if preserve_thinking or loop.index0 > ns.last_query_index %}
+        \\            {{- '<|im_start|>' + message.role + '\n<think>' }}
+        \\        {%- else %}
+        \\            {{- '<|im_start|>' + message.role + '\n' }}
+        \\        {%- endif %}
+        \\        {%- generation %}
+        \\        {%- if preserve_thinking or loop.index0 > ns.last_query_index %}
+        \\            {{- reasoning_content + '</think>' + content }}
+        \\        {%- else %}
+        \\            {{- content }}
+        \\        {%- endif %}
+        \\        {%- if message.tool_calls %}
+        \\            {%- for tool_call in message.tool_calls %}
+        \\                {%- if tool_call.function is defined %}
+        \\                    {%- set tool_call = tool_call.function %}
+        \\                {%- endif %}
+        \\                {{- '<tool_call>\n<function=' + tool_call.name + '>\n' }}
+        \\                {%- if tool_call.arguments is defined %}
+        \\                    {%- set arguments = tool_call.arguments | fromjson if tool_call.arguments is string else tool_call.arguments %}
+        \\                    {%- for args_name, args_value in arguments|items %}
+        \\                        {{- '<parameter=' + args_name + '>\n' }}
+        \\                        {%- set args_value = args_value | tojson(ensure_ascii=False) | safe if args_value is mapping or (args_value is sequence and args_value is not string) else args_value | string %}
+        \\                        {{- args_value }}
+        \\                        {{- '\n</parameter>\n' }}
+        \\                    {%- endfor %}
+        \\                {%- endif %}
+        \\                {{- '</function>\n</tool_call>' }}
+        \\            {%- endfor %}
+        \\        {%- endif %}
+        \\        {{- '<|im_end|>\n' }}
+        \\        {%- endgeneration %}
+        \\    {%- elif message.role == "tool" %}
+        \\        {%- if loop.first or (messages[loop.index0 - 1].role != "tool") %}
+        \\            {{- '<|im_start|>tool_response\n' }}
+        \\        {%- endif %}
+        \\        {{- '<tool_response>' }}
+        \\        {{- content }}
+        \\        {{- '</tool_response>' }}
+        \\        {%- if loop.last or (messages[loop.index0 + 1].role != "tool") %}
+        \\            {{- '<|im_end|>\n' }}
+        \\        {%- endif %}
+        \\    {%- endif %}
+        \\{%- endfor %}
+        \\{%- if add_generation_prompt %}
+        \\    {{- '<|im_start|>assistant\n<think>' }}
+        \\{%- endif %}
+        \\
+    ;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var diag = template.Diagnostic{};
+
+    // Exercise string arguments (hits `| fromjson`), nested JSON values, tools, preserve_thinking=true/false,
+    // reasoning_effort, tool_response, and multimodal `<im_patch>`.
+    const messages =
+        \\[
+        \\  {"role": "system", "content": "Be concise."},
+        \\  {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Inspect"}, {"type": "text", "text": "this"}]},
+        \\  {"role": "assistant", "content": "", "reasoning_content": "need weather", "tool_calls": [
+        \\    {"type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Tokyo\", \"opts\": {\"unit\": \"c\"}, \"days\": [1, 2]}"}}
+        \\  ]},
+        \\  {"role": "tool", "content": "22C"},
+        \\  {"role": "assistant", "content": "22C in Tokyo.", "reasoning_content": "done"},
+        \\  {"role": "user", "content": "Thanks"}
+        \\]
+    ;
+    const tools =
+        \\[{"type":"function","function":{"name":"get_weather","description":"Weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]
+    ;
+    const extra_keep = "{\"bos_token\":\"<BOS>\",\"reasoning_effort\":\"medium\",\"preserve_thinking\":true}";
+    const kept = try renderForTest(a, step5_tpl, messages, tools, extra_keep, true, &diag);
+    try testing.expect(std.mem.startsWith(u8, kept, "<BOS><|im_start|>system\nReasoning: medium\n\nBe concise.\n\n# Tools"));
+    try testing.expect(std.mem.indexOf(u8, kept, "<|im_start|>user\n<im_patch>Inspect this<|im_end|>\n") != null);
+    try testing.expect(std.mem.indexOf(u8, kept, "<|im_start|>assistant\n<think>need weather</think><tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n<parameter=opts>\n{\"unit\": \"c\"}\n</parameter>\n<parameter=days>\n[1, 2]\n</parameter>\n</function>\n</tool_call><|im_end|>\n") != null);
+    try testing.expect(std.mem.indexOf(u8, kept, "<|im_start|>tool_response\n<tool_response>22C</tool_response><|im_end|>\n") != null);
+    try testing.expect(std.mem.indexOf(u8, kept, "<|im_start|>assistant\n<think>done</think>22C in Tokyo.<|im_end|>\n") != null);
+    try testing.expect(std.mem.endsWith(u8, kept, "<|im_start|>user\nThanks<|im_end|>\n<|im_start|>assistant\n<think>"));
+
+    // preserve_thinking=false drops thinking on turns before last_query_index.
+    const extra_drop = "{\"bos_token\":\"<BOS>\",\"reasoning_effort\":\"low\",\"preserve_thinking\":false}";
+    const dropped = try renderForTest(a, step5_tpl, messages, tools, extra_drop, true, &diag);
+    try testing.expect(std.mem.indexOf(u8, dropped, "Reasoning: low\n\n") != null);
+    try testing.expect(std.mem.indexOf(u8, dropped, "need weather") == null);
+    try testing.expect(std.mem.indexOf(u8, dropped, "<think>done</think>") == null);
+    try testing.expect(std.mem.indexOf(u8, dropped, "<|im_start|>assistant\n22C in Tokyo.<|im_end|>\n") != null);
 }

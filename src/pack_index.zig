@@ -195,7 +195,7 @@ pub fn validateExl3Layer(source: *const SourceIndex, allocator: Allocator, confi
     const layout = arch_config.packLayout(config);
     plan.streams_groups = layout.streams_groups;
     const prefix = try std.fmt.allocPrint(allocator, "{s}.mlp.switch_mlp.", .{layer_prefix});
-    const router = source.tensors.get(try std.fmt.allocPrint(allocator, "{s}.mlp.gate.weight", .{layer_prefix})) orelse return error.MissingPackRequiredTensor;
+    const router = source.tensors.get(try std.fmt.allocPrint(allocator, "{s}.{s}", .{ layer_prefix, layout.router_suffix })) orelse return error.MissingPackRequiredTensor;
     if (router.shape.len != 2 or router.shape[0] > std.math.maxInt(u32)) return error.Exl3RouterWidthMismatch;
     var it = source.tensors.iterator();
     while (it.next()) |entry| {
@@ -425,7 +425,8 @@ pub fn validateExl3Source(source: *const SourceIndex, alloc: Allocator, config: 
     const layout = arch_config.packLayout(config);
     if (layout.stamped) try validateShardStamps(source, config);
     const prefix = layout.prefix;
-    for (config.first_k_dense_replace..config.num_hidden_layers) |layer| {
+    const geo = config.expertGeometry();
+    for (geo.first_moe_layer..geo.moeEnd()) |layer| {
         const base = try std.fmt.allocPrint(alloc, "{s}.layers.{d}", .{ prefix, layer });
         _ = try validateExl3Layer(source, alloc, config, base);
     }

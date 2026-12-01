@@ -701,12 +701,12 @@ pub const Generator = struct {
     /// The mode `logSpecStats` reports: the first that drafted.
     pub fn specMode(self: *const Generator) SpecMode {
         if (self.drafter_on and (self.drafter_stats.rounds > 0 or self.drafter_stats.group_plain > 0 or self.drafter_stats.group_refused_drafts > 0)) {
-            // `arch/drafter_rounds.zig` refuses to build an arch whose rounds have no block-drafter kind.
-            const kind = drafter.Drafter.blockKindOf(self.xfm) orelse @panic("drafter rounds ran on an arch with no block drafter");
+            const kind = drafter.Drafter.roundKindOf(self.xfm) orelse @panic("drafter rounds ran on an arch with no drafter_rounds");
             return switch (kind) {
                 .dspark => .dspark,
                 .dfly2 => .dfly2,
-                .mtp, .dflash2 => @panic("drafter rounds ran under a drafter that drafts no block"),
+                .mtp => .mtp,
+                .dflash2 => @panic("drafter rounds ran under a dflash2 drafter"),
             };
         }
         if (self.mtp != null and (self.mtp_attempted > 0 or self.mtp_lookup_rounds > 0)) return .mtp;
@@ -716,7 +716,12 @@ pub const Generator = struct {
 
     /// This request's speculative sums: what `logSpecStats` prints and the server's totals add.
     pub fn specTotals(self: *const Generator) spec_stats.Totals {
-        return switch (self.specMode()) {
+        const mode = self.specMode();
+        if (mode == .none) return .{};
+        if (self.drafter_on) {
+            return .{ .rounds = self.drafter_stats.rounds, .drafted = self.drafter_stats.drafted, .accepted = self.drafter_stats.accepted, .plain = self.drafter_stats.plain };
+        }
+        return switch (mode) {
             .none => .{},
             .dspark, .dfly2 => .{ .rounds = self.drafter_stats.rounds, .drafted = self.drafter_stats.drafted, .accepted = self.drafter_stats.accepted, .plain = self.drafter_stats.plain },
             // A prompt-lookup round is a verify forward too; `[spec-stats]` prints it apart, as `lookup=`.
@@ -739,10 +744,11 @@ pub const Generator = struct {
         return spec_stats.proposed(self.mtp_drafted_tokens, self.mtp_attempted, self.mtp_depth);
     }
 
-    /// Rounds by verifier rows, for the modes that keep it (the block drafters).
+    /// Rounds by verifier rows, for the modes that keep it (`drafter_rounds` modes).
     pub fn specRows(self: *const Generator) []const u32 {
         comptime std.debug.assert(@typeInfo(@FieldType(@FieldType(Generator, "drafter_stats"), "rows_hist")).array.len <= spec_stats.rows_cap);
-        return if (self.specMode().block()) &self.drafter_stats.rows_hist else &.{};
+        const mode = self.specMode();
+        return if (mode.block() or (self.drafter_on and mode != .none)) &self.drafter_stats.rows_hist else &.{};
     }
 
     /// `req`: the request these lines are about, their trailing `req=N`.
@@ -751,7 +757,7 @@ pub const Generator = struct {
         var lookup_buf: [256]u8 = undefined;
         const mode = self.specMode();
         logEngineStats(req);
-        if (mode.block()) {
+        if (mode.block() or (self.drafter_on and mode != .none)) {
             const st = self.drafter_stats;
             const m = drafterSpecMetrics(st);
             var rows_buf: [160]u8 = undefined;

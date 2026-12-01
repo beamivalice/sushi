@@ -45,8 +45,11 @@ pub const Geometry = struct {
     hidden: u32,
     intermediate: u32,
     /// Absolute layer at which routed expert banks begin; earlier layers stay
-    /// addressable but get no bank (MiMo and GLM keep a dense prefix).
+    /// addressable but get no bank (dense prefix).
     first_moe_layer: u16 = 0,
+    /// Exclusive upper bound on routed expert layers (`[first_moe_layer .. moeEnd())`);
+    /// null defaults to `layers` (no trailing dense layers).
+    last_moe_layer_excl: ?u16 = null,
     /// The arch never asks one route for more distinct experts than a layer's cache holds (it routes in groups of at
     /// most the cache's slots): the store keeps no union workspace and the fill peak is the cache's.
     union_within_cache: bool = false,
@@ -66,6 +69,16 @@ pub const Geometry = struct {
     tile_order: expert_exl3.TileOrder = .pack,
     /// When set, the shard holds unsplit routed experts and the store slices `[lo, hi)` of `grains` on the fly.
     tp_moe_slice: ?TpMoeSlice = null,
+
+    /// Exclusive upper bound on routed MoE layers (`last_moe_layer_excl orelse layers`).
+    pub fn moeEnd(self: Geometry) u16 {
+        return self.last_moe_layer_excl orelse self.layers;
+    }
+
+    /// True when `layer` carries routed expert banks (`first_moe_layer <= layer < moeEnd()`).
+    pub fn isMoeLayer(self: Geometry, layer: u16) bool {
+        return layer < self.layers and layer >= self.first_moe_layer and layer < self.moeEnd();
+    }
 
     /// Routed experts a layer that can still be picked.
     pub fn kept(self: Geometry) u16 {
@@ -109,9 +122,10 @@ pub fn isExpertStreamingArch(model_type: []const u8) bool {
 /// Routed experts are leading-index banks or individual source tensors.
 /// Both MXFP4 layouts use nine component ids with three absent bias slots; GLM's
 /// FP8 source keeps e4m3 weights and their f32 block-128 `weight_scale_inv` grids.
+/// `bf16_split` holds three separate 3D BF16 banks (`model.layers.L.moe.{gate,up,down}_proj.weight`).
 /// `mxfp4_w123` is `mxfp4_individual` under DeepSeek's names (`layers.L.ffn.experts.E.w1|w3|w2`, `.scale`),
 /// with routed experts in every layer.
-pub const Layout = enum { bf16_individual, bf16_fused, quantized_split, exl3_k4, mxfp4_split, mxfp4_individual, mxfp4_w123, fp8_individual };
+pub const Layout = enum { bf16_individual, bf16_fused, bf16_split, quantized_split, exl3_k4, mxfp4_split, mxfp4_individual, mxfp4_w123, fp8_individual };
 
 pub const Component = pack.Component;
 pub const component_count = pack.component_count;
@@ -167,16 +181,24 @@ fn rejectExl3RateGroups(map: anytype) !void {
 }
 
 pub fn streamingLayoutOfCatalog(catalog: *const CheckpointCatalog, model_type: []const u8, layers: u16, first_moe_layer: u16) !Layout {
+    return streamingLayoutOfCatalogRange(catalog, model_type, layers, first_moe_layer, null);
+}
+
+pub fn streamingLayoutOfCatalogRange(catalog: *const CheckpointCatalog, model_type: []const u8, layers: u16, first_moe_layer: u16, last_moe_layer_excl: ?u16) !Layout {
     if (!catalog.has_index) return if (catalog.index_raw != null) error.InvalidSafetensorsIndex else error.FileNotFound;
     if (!(arch_config.factsOfType(model_type) orelse arch_config.Facts{}).streams_rate_groups)
         try rejectExl3RateGroups(&catalog.weight_map);
-    return layoutOfWeightMap(model_type, &catalog.weight_map, layers, first_moe_layer) orelse
+    return layoutOfWeightMapRange(model_type, &catalog.weight_map, layers, first_moe_layer, last_moe_layer_excl) orelse
         error.ExpertStreamingUnsupportedLayout;
 }
 
 pub fn streamingLayoutOfDir(allocator: std.mem.Allocator, io: std.Io, model_type: []const u8, model_dir: []const u8, layers: u16, first_moe_layer: u16) !Layout {
+    return streamingLayoutOfDirRange(allocator, io, model_type, model_dir, layers, first_moe_layer, null);
+}
+
+pub fn streamingLayoutOfDirRange(allocator: std.mem.Allocator, io: std.Io, model_type: []const u8, model_dir: []const u8, layers: u16, first_moe_layer: u16, last_moe_layer_excl: ?u16) !Layout {
     if (CheckpointCatalog.currentFor(model_dir)) |cat| {
-        return streamingLayoutOfCatalog(cat, model_type, layers, first_moe_layer);
+        return streamingLayoutOfCatalogRange(cat, model_type, layers, first_moe_layer, last_moe_layer_excl);
     }
     var dir = try std.Io.Dir.openDirAbsolute(io, model_dir, .{});
     defer dir.close(io);
@@ -188,13 +210,21 @@ pub fn streamingLayoutOfDir(allocator: std.mem.Allocator, io: std.Io, model_type
     const map = parsed.value.object.get("weight_map") orelse return error.InvalidSafetensorsIndex;
     if (map != .object) return error.InvalidSafetensorsIndex;
     if (!(arch_config.factsOfType(model_type) orelse arch_config.Facts{}).streams_rate_groups) try rejectExl3RateGroups(map.object);
-    return layoutOfWeightMap(model_type, map.object, layers, first_moe_layer) orelse error.ExpertStreamingUnsupportedLayout;
+    return layoutOfWeightMapRange(model_type, map.object, layers, first_moe_layer, last_moe_layer_excl) orelse error.ExpertStreamingUnsupportedLayout;
 }
 
 pub fn fusedTensorKey(buf: []u8, layer: u16, down: bool) ![]const u8 {
     return std.fmt.bufPrint(buf, "model.language_model.layers.{d}.mlp.experts.{s}", .{
         layer,
         if (down) "down_proj" else "gate_up_proj",
+    });
+}
+
+/// Three-bank BF16 routed expert weight key: `model.layers.{L}.moe.{gate,up,down}_proj.weight`.
+pub fn splitBf16TensorKey(buf: []u8, layer: u16, projection: Projection) ![]const u8 {
+    return std.fmt.bufPrint(buf, "model.layers.{d}.moe.{s}_proj.weight", .{
+        layer,
+        @tagName(projection),
     });
 }
 
@@ -375,8 +405,8 @@ fn hasFp8ScaleKey(map: anytype) bool {
     return false;
 }
 
-fn validateBf16IndividualMap(map: anytype, layers: u16, first: u16, experts: ?u16, fp8: bool) !void {
-    if (first >= layers) return error.InvalidExpertGeometry;
+fn validateBf16IndividualMap(map: anytype, layers: u16, first: u16, moe_end: u16, experts: ?u16, fp8: bool) !void {
+    if (moe_end > layers or first >= moe_end) return error.InvalidExpertGeometry;
     var count: u32 = 0;
     var it = map.iterator();
     while (it.next()) |entry| {
@@ -387,18 +417,18 @@ fn validateBf16IndividualMap(map: anytype, layers: u16, first: u16, experts: ?u1
             .malformed => return error.InvalidExpertTensor,
             .valid => |key| {
                 if (key.part == .scales and !fp8) return error.InvalidExpertTensor;
-                if (key.layer < first or key.layer > layers) return error.ExpertLayerOutOfRange;
+                if (key.layer < first or (key.layer >= moe_end and key.layer < layers) or key.layer > layers) return error.ExpertLayerOutOfRange;
                 if (experts) |n| if (key.expert >= n) return error.ExpertOutOfRange;
                 if (!mapValueIsString(entry.value_ptr.*)) return error.InvalidSafetensorsIndex;
                 // The next layer is the optional MTP head, outside the trunk's store.
-                if (key.layer < layers) count = @max(count, @as(u32, key.expert) + 1);
+                if (key.layer < moe_end) count = @max(count, @as(u32, key.expert) + 1);
             },
         }
     }
     if (experts) |n| count = n;
     if (count == 0 or count > std.math.maxInt(u16)) return error.MissingExpertTensor;
     var buf: [192]u8 = undefined;
-    for (first..layers) |layer| {
+    for (first..moe_end) |layer| {
         for (0..count) |expert| {
             for ([_]Projection{ .gate, .up, .down }) |projection| {
                 const key = try bf16IndividualTensorKey(&buf, @intCast(layer), @intCast(expert), projection);
@@ -417,11 +447,12 @@ fn populateBf16IndividualStore(
     open_fds: bool,
 ) !void {
     const g = store.geometry;
+    const moe_end = g.moeEnd();
     const fp8 = store.layout == .fp8_individual;
-    try validateBf16IndividualMap(&catalog.weight_map, g.layers, g.first_moe_layer, g.experts, fp8);
+    try validateBf16IndividualMap(&catalog.weight_map, g.layers, g.first_moe_layer, moe_end, g.experts, fp8);
     if (fp8 and (g.hidden % 128 != 0 or g.intermediate % 128 != 0)) return error.InvalidExpertGeometry;
     var buf: [192]u8 = undefined;
-    for (g.first_moe_layer..g.layers) |layer| {
+    for (g.first_moe_layer..moe_end) |layer| {
         for (0..g.experts) |expert| {
             for ([_]Projection{ .gate, .up, .down }) |projection| {
                 const rows = if (projection == .down) g.hidden else g.intermediate;
@@ -465,6 +496,10 @@ pub fn isRoutedExpertKey(layout: Layout, key: []const u8) bool {
         .bf16_fused => (std.mem.startsWith(u8, key, "model.language_model.layers.") or std.mem.startsWith(u8, key, "model.layers.")) and
             (std.mem.endsWith(u8, key, ".mlp.experts.gate_up_proj") or
                 std.mem.endsWith(u8, key, ".mlp.experts.down_proj")),
+        .bf16_split => std.mem.startsWith(u8, key, "model.layers.") and
+            (std.mem.endsWith(u8, key, ".moe.gate_proj.weight") or
+                std.mem.endsWith(u8, key, ".moe.up_proj.weight") or
+                std.mem.endsWith(u8, key, ".moe.down_proj.weight")),
         .quantized_split => std.mem.startsWith(u8, key, AFFINE_PREFIX) and
             std.mem.indexOf(u8, key, ".mlp.switch_mlp.") != null,
         .exl3_k4 => (std.mem.startsWith(u8, key, "language_model.model.layers.") or
@@ -477,6 +512,54 @@ pub fn isRoutedExpertKey(layout: Layout, key: []const u8) bool {
         .mxfp4_individual => parseMxfp4IndividualKey(key) == .valid,
         .mxfp4_w123 => parseW123Key(key) == .valid,
     };
+}
+
+fn splitBf16BankComplete(map: anytype, layers: u16, first_moe_layer: u16, moe_end: u16) bool {
+    if (layers == 0 or moe_end > layers or first_moe_layer >= moe_end) return false;
+    var buf: [192]u8 = undefined;
+    for (first_moe_layer..moe_end) |layer_usize| {
+        const layer: u16 = @intCast(layer_usize);
+        for ([_]Projection{ .gate, .up, .down }) |projection| {
+            const key = splitBf16TensorKey(&buf, layer, projection) catch return false;
+            if (!stringAt(map, key)) return false;
+        }
+    }
+    for (0..first_moe_layer) |layer_usize| {
+        const layer: u16 = @intCast(layer_usize);
+        for ([_]Projection{ .gate, .up, .down }) |projection| {
+            const key = splitBf16TensorKey(&buf, layer, projection) catch return false;
+            if (map.get(key) != null) return false;
+        }
+    }
+    for (moe_end..layers) |layer_usize| {
+        const layer: u16 = @intCast(layer_usize);
+        for ([_]Projection{ .gate, .up, .down }) |projection| {
+            const key = splitBf16TensorKey(&buf, layer, projection) catch return false;
+            if (map.get(key) != null) return false;
+        }
+    }
+    return true;
+}
+
+fn hasAnySplitBf16Key(map: anytype) bool {
+    var it = map.iterator();
+    while (it.next()) |entry| {
+        if (isRoutedExpertKey(.bf16_split, entry.key_ptr.*)) return true;
+    }
+    return false;
+}
+
+fn hasStrayExl3OutsideRange(map: anytype, prefix: []const u8, layers: u16, first_moe_layer: u16, moe_end: u16) bool {
+    var it = map.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (!std.mem.startsWith(u8, key, prefix)) continue;
+        const at = std.mem.indexOf(u8, key, ".mlp.switch_mlp.") orelse continue;
+        _ = gl.Name.parse(key[at + ".mlp.switch_mlp.".len ..]) catch continue;
+        const layer = decimalU16(key[prefix.len..at]) orelse continue;
+        if (layer < first_moe_layer or (layer >= moe_end and layer < layers)) return true;
+    }
+    return false;
 }
 
 fn mxfp4BankCompleteFromFirst(map: anytype, layers: u16, first_moe_layer: u16) bool {
@@ -764,20 +847,43 @@ pub fn layoutFromIndexJsonWithFirstMoe(
     layers: u16,
     first_moe_layer: u16,
 ) ?Layout {
+    return layoutFromIndexJsonRange(allocator, model_type, raw, layers, first_moe_layer, null);
+}
+
+pub fn layoutFromIndexJsonRange(
+    allocator: std.mem.Allocator,
+    model_type: []const u8,
+    raw: []const u8,
+    layers: u16,
+    first_moe_layer: u16,
+    last_moe_layer_excl: ?u16,
+) ?Layout {
     if (!isExpertStreamingArch(model_type)) return null;
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const map = parsed.value.object.get("weight_map") orelse return null;
     if (map != .object) return null;
-    return layoutOfWeightMap(model_type, map.object, layers, first_moe_layer);
+    return layoutOfWeightMapRange(model_type, map.object, layers, first_moe_layer, last_moe_layer_excl);
 }
 
 fn layoutOfWeightMap(model_type: []const u8, map: anytype, layers: u16, first_moe_layer: u16) ?Layout {
+    return layoutOfWeightMapRange(model_type, map, layers, first_moe_layer, null);
+}
+
+fn layoutOfWeightMapRange(model_type: []const u8, map: anytype, layers: u16, first_moe_layer: u16, last_moe_layer_excl: ?u16) ?Layout {
     if (!isExpertStreamingArch(model_type)) return null;
-    const source = expertSourceOf(model_type);
+    return layoutOfWeightMapForSource(expertSourceOf(model_type), map, layers, first_moe_layer, last_moe_layer_excl);
+}
+
+/// Resolves a checkpoint's routed-expert `Layout` from its weight map for a given `ExpertSource` capability
+/// and active MoE layer span `[first_moe_layer .. last_moe_layer_excl orelse layers)`.
+pub fn layoutOfWeightMapForSource(source: arch_config.ExpertSource, map: anytype, layers: u16, first_moe_layer: u16, last_moe_layer_excl: ?u16) ?Layout {
+    if (source == .none) return null;
+    const moe_end = last_moe_layer_excl orelse layers;
+    if (moe_end > layers) return null;
     if (source == .individual_source) {
-        if (exl3BankCompleteAny(map, EXL3_PREFIXES[2], first_moe_layer, layers)) {
+        if (exl3BankCompleteAny(map, EXL3_PREFIXES[2], first_moe_layer, moe_end)) {
             var it = map.iterator();
             while (it.next()) |entry| {
                 const key = entry.key_ptr.*;
@@ -786,35 +892,46 @@ fn layoutOfWeightMap(model_type: []const u8, map: anytype, layers: u16, first_mo
                     const rest = key[EXL3_PREFIXES[2].len..];
                     const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
                     const layer = std.fmt.parseInt(u32, rest[0..dot], 10) catch return null;
-                    if (layer < first_moe_layer or std.mem.endsWith(u8, key, ".weight") or
+                    if (layer < first_moe_layer or (layer >= moe_end and layer < layers) or std.mem.endsWith(u8, key, ".weight") or
                         std.mem.endsWith(u8, key, ".scales") or std.mem.endsWith(u8, key, ".biases")) return null;
                 }
             }
             return .exl3_k4;
         }
         const fp8 = hasFp8ScaleKey(map);
-        validateBf16IndividualMap(map, layers, first_moe_layer, null, fp8) catch return null;
+        validateBf16IndividualMap(map, layers, first_moe_layer, moe_end, null, fp8) catch return null;
         return if (fp8) .fp8_individual else .bf16_individual;
     }
     if (source == .mxfp4_w123) {
         // An STQ pack's trellis banks under the routed nesting, or the release's own e2m1 experts in every layer, and
         // no other routed bank beside them.
-        if (exl3BankCompleteAny(map, EXL3_PREFIXES[1], first_moe_layer, layers)) return .exl3_k4;
-        if (!mxfp4IndividualBankCompleteFromFirst(.mxfp4_w123, map, layers, null, first_moe_layer)) return null;
+        if (exl3BankCompleteAny(map, EXL3_PREFIXES[1], first_moe_layer, moe_end)) return .exl3_k4;
+        if (!mxfp4IndividualBankCompleteFromFirst(.mxfp4_w123, map, moe_end, null, first_moe_layer)) return null;
         return .mxfp4_w123;
     }
     if (source == .fused_banks) {
-        // An STQ pack's rate-group trellis banks under the routed nesting (Hy4-Flash's), or the release's fused banks.
-        if (exl3BankCompleteAny(map, EXL3_PREFIXES[1], first_moe_layer, layers)) return .exl3_k4;
+        // An STQ pack's rate-group trellis banks under the routed nesting, or the release's fused banks.
+        if (exl3BankCompleteAny(map, EXL3_PREFIXES[1], first_moe_layer, moe_end)) return .exl3_k4;
+        if (first_moe_layer >= moe_end) return null;
         var key_buf: [96]u8 = undefined;
-        for (first_moe_layer..layers) |l| for ([_][]const u8{ "gate_up_proj", "down_proj" }) |part| {
+        for (first_moe_layer..moe_end) |l| for ([_][]const u8{ "gate_up_proj", "down_proj" }) |part| {
             const key = std.fmt.bufPrint(&key_buf, "model.layers.{d}.mlp.experts.{s}", .{ l, part }) catch return null;
             if (map.get(key) == null) return null;
         };
         return .bf16_fused;
     }
+    if (source == .split_bf16_banks) {
+        // An STQ pack's trellis banks under `model.layers.`, or three separate 3D BF16 banks per routed layer.
+        if (exl3BankCompleteAny(map, EXL3_PREFIXES[1], first_moe_layer, moe_end)) {
+            if (hasAnySplitBf16Key(map) or hasStrayExl3OutsideRange(map, EXL3_PREFIXES[1], layers, first_moe_layer, moe_end)) return null;
+            return .exl3_k4;
+        }
+        if (!splitBf16BankComplete(map, layers, first_moe_layer, moe_end)) return null;
+        if (hasAnyExl3KeyAny(map)) return null;
+        return .bf16_split;
+    }
     const mimo = source == .flat_banks;
-    const layout = layoutFromWeightMapWithFirstMoe(map, layers, first_moe_layer, mimo) orelse return null;
+    const layout = layoutFromWeightMapWithFirstMoe(map, moe_end, first_moe_layer, mimo) orelse return null;
     if (layout == .mxfp4_split or layout == .mxfp4_individual) {
         return if (mimo) layout else null;
     }
@@ -833,8 +950,18 @@ pub fn layoutOfCatalogWithFirstMoe(
     layers: u16,
     first_moe_layer: u16,
 ) ?Layout {
+    return layoutOfCatalogRange(catalog, model_type, layers, first_moe_layer, null);
+}
+
+pub fn layoutOfCatalogRange(
+    catalog: *const CheckpointCatalog,
+    model_type: []const u8,
+    layers: u16,
+    first_moe_layer: u16,
+    last_moe_layer_excl: ?u16,
+) ?Layout {
     if (!isExpertStreamingArch(model_type) or !catalog.has_index) return null;
-    return layoutOfWeightMap(model_type, &catalog.weight_map, layers, first_moe_layer);
+    return layoutOfWeightMapRange(model_type, &catalog.weight_map, layers, first_moe_layer, last_moe_layer_excl);
 }
 
 pub fn layoutOfDirWithFirstMoe(
@@ -845,16 +972,28 @@ pub fn layoutOfDirWithFirstMoe(
     layers: u16,
     first_moe_layer: u16,
 ) ?Layout {
+    return layoutOfDirRange(allocator, io, model_type, model_dir, layers, first_moe_layer, null);
+}
+
+pub fn layoutOfDirRange(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    model_type: []const u8,
+    model_dir: []const u8,
+    layers: u16,
+    first_moe_layer: u16,
+    last_moe_layer_excl: ?u16,
+) ?Layout {
     if (!isExpertStreamingArch(model_type)) return null;
     if (model_dir.len == 0 or !std.fs.path.isAbsolute(model_dir)) return null;
     if (CheckpointCatalog.currentFor(model_dir)) |cat| {
-        return layoutOfCatalogWithFirstMoe(cat, model_type, layers, first_moe_layer);
+        return layoutOfCatalogRange(cat, model_type, layers, first_moe_layer, last_moe_layer_excl);
     }
     var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return null;
     defer dir.close(io);
     const raw = dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 * 1024 * 1024)) catch return null;
     defer allocator.free(raw);
-    return layoutFromIndexJsonWithFirstMoe(allocator, model_type, raw, layers, first_moe_layer);
+    return layoutFromIndexJsonRange(allocator, model_type, raw, layers, first_moe_layer, last_moe_layer_excl);
 }
 
 pub fn hasGroupedExl3Catalog(catalog: *const CheckpointCatalog) bool {
@@ -922,8 +1061,9 @@ pub fn loadDrop(allocator: std.mem.Allocator, model_dir: []const u8, geometry: G
 }
 
 pub fn moeLayerCount(geometry: Geometry) u16 {
-    if (geometry.first_moe_layer >= geometry.layers) return 0;
-    return geometry.layers - geometry.first_moe_layer;
+    const end = geometry.moeEnd();
+    if (end > geometry.layers or geometry.first_moe_layer >= end) return 0;
+    return end - geometry.first_moe_layer;
 }
 
 /// The nine leading-index banks of a streamed quantized expert pack, resolved
@@ -960,11 +1100,11 @@ pub const QuantStore = struct {
     }
 
     pub fn hasExpertLayer(self: *const QuantStore, layer: u16) bool {
-        return layer < self.geometry.layers and layer >= self.geometry.first_moe_layer;
+        return self.geometry.isMoeLayer(layer);
     }
 
     pub fn componentPresent(self: *const QuantStore, c: Component) bool {
-        if (self.layout == .bf16_individual) return partOf(c) == .weight;
+        if (self.layout == .bf16_individual or self.layout == .bf16_split) return partOf(c) == .weight;
         if (self.layout == .fp8_individual) return partOf(c) != .biases;
         return !isMxfp4Layout(self.layout) or partOf(c) != .biases;
     }
@@ -1005,7 +1145,7 @@ pub const QuantStore = struct {
         var out: StoreShape = .{};
         var grouped = false;
         var uniform = false;
-        for (self.geometry.first_moe_layer..self.geometry.layers) |layer| {
+        for (self.geometry.first_moe_layer..self.geometry.moeEnd()) |layer| {
             const lg = self.groupsOf(@intCast(layer)) orelse {
                 uniform = true;
                 continue;
@@ -1102,15 +1242,17 @@ pub const QuantStore = struct {
 
         var key_buf: [192]u8 = undefined;
         const first_layer = geometry.first_moe_layer;
+        const moe_end = geometry.moeEnd();
         const exl3_prefix = blk: {
-            for (EXL3_PREFIXES) |prefix| if (exl3BankCompleteAny(weight_map, prefix, first_layer, geometry.layers)) break :blk prefix;
+            for (EXL3_PREFIXES) |prefix| if (exl3BankCompleteAny(weight_map, prefix, first_layer, moe_end)) break :blk prefix;
             break :blk AFFINE_PREFIX;
         };
         if (chosen == .mxfp4_split) {
-            // Banks before first_moe_layer must be absent. A dense layer with a
+            // Banks outside [first_moe_layer .. moe_end) must be absent. A dense layer with a
             // stray switch tensor is not safe to reinterpret as a routed bank.
-            for (0..first_layer) |layer_usize| {
+            for (0..geometry.layers) |layer_usize| {
                 const layer: u16 = @intCast(layer_usize);
+                if (geometry.isMoeLayer(layer)) continue;
                 for ([_]Projection{ .gate, .up, .down }) |projection| {
                     for ([_]Part{ .weight, .scales }) |part| {
                         const key = mxfp4TensorKey(&key_buf, layer, projection, part) catch return error.InvalidExpertGeometry;
@@ -1127,6 +1269,8 @@ pub const QuantStore = struct {
 
         if (chosen == .bf16_individual or chosen == .fp8_individual) {
             try populateBf16IndividualStore(allocator, catalog, &files_list, &store, open_fds);
+        } else if (chosen == .bf16_split) {
+            try populateBf16SplitStore(allocator, catalog, &files_list, &store, open_fds);
         } else if (chosen == .mxfp4_individual or chosen == .mxfp4_w123) {
             try populateMxfp4IndividualStore(allocator, catalog, &files_list, &store, open_fds);
         } else {
@@ -1135,7 +1279,7 @@ pub const QuantStore = struct {
                 store.tile_order = try tileOrderOfAny(weight_map);
                 if (store.tile_order != geometry.tile_order) return error.Exl3TileOrderMismatch;
             }
-            for (first_layer..geometry.layers) |layer_usize| {
+            for (first_layer..moe_end) |layer_usize| {
                 const layer: u16 = @intCast(layer_usize);
                 if (chosen == .exl3_k4 and exl3LayerGroupedAny(weight_map, exl3_prefix, layer)) {
                     if (store.layer_groups.len == 0) {
@@ -1234,7 +1378,7 @@ pub const QuantStore = struct {
             if (!metadata_ready) return error.MissingExpertTensor;
         }
         for ([_]Projection{ .gate, .up, .down }) |p| {
-            if (chosen == .exl3_k4 or chosen == .bf16_individual or chosen == .fp8_individual) continue;
+            if (chosen == .exl3_k4 or chosen == .bf16_individual or chosen == .bf16_split or chosen == .fp8_individual) continue;
             const in_dim: u64 = if (p == .down) geometry.intermediate else geometry.hidden;
             const out_rows: u64 = if (p == .down) geometry.hidden else geometry.intermediate;
             const w = weightOf(p);
@@ -1274,7 +1418,7 @@ pub const QuantStore = struct {
         }
 
         if (chosen == .exl3_k4) {
-            for (first_layer..geometry.layers) |layer| {
+            for (first_layer..moe_end) |layer| {
                 if (store.groupsOf(@intCast(layer)) != null) continue;
                 if (store.span(@intCast(layer), 0, .gate_w).len != store.span(@intCast(layer), 0, .up_w).len)
                     return error.Exl3GateUpRateMismatch;
@@ -1318,9 +1462,11 @@ pub const QuantStore = struct {
 };
 
 fn validateStoreGeometry(geometry: Geometry, chosen: Layout) !void {
+    const moe_end = geometry.moeEnd();
     if (geometry.layers == 0 or geometry.experts == 0 or geometry.hidden == 0 or geometry.intermediate == 0 or
-        geometry.first_moe_layer > geometry.layers)
+        moe_end > geometry.layers or geometry.first_moe_layer > moe_end)
         return error.InvalidExpertGeometry;
+    if (chosen == .bf16_split and moeLayerCount(geometry) == 0) return error.InvalidExpertGeometry;
     if (isMxfp4Layout(chosen) and
         ((geometry.first_moe_layer == 0 and chosen != .mxfp4_w123) or moeLayerCount(geometry) == 0))
         return error.Mxfp4DensePrefixMismatch;
@@ -1330,6 +1476,60 @@ fn validateStoreGeometry(geometry: Geometry, chosen: Layout) !void {
         if (d.n != geometry.drop_n or d.first_layer != geometry.first_moe_layer or d.rows.len != moeLayerCount(geometry) or geometry.drop_n >= geometry.experts)
             return error.ExpertDropListMismatch;
     } else if (geometry.drop != null) return error.ExpertDropListMismatch;
+}
+
+fn populateBf16SplitStore(
+    allocator: std.mem.Allocator,
+    catalog: *const CheckpointCatalog,
+    files: *std.ArrayList(SourceFile),
+    store: *QuantStore,
+    open_fds: bool,
+) !void {
+    const g = store.geometry;
+    const moe_end = g.moeEnd();
+    if (moe_end > g.layers or g.first_moe_layer >= moe_end) return error.InvalidExpertGeometry;
+    var key_buf: [192]u8 = undefined;
+    // Dense prefix and trailing dense layers must not carry routed banks.
+    for (0..g.layers) |layer_usize| {
+        const layer: u16 = @intCast(layer_usize);
+        if (g.isMoeLayer(layer)) continue;
+        for ([_]Projection{ .gate, .up, .down }) |projection| {
+            const key = splitBf16TensorKey(&key_buf, layer, projection) catch return error.InvalidExpertGeometry;
+            if (catalog.weight_map.get(key) != null) return error.ExpertLayerOutOfRange;
+        }
+    }
+    for (g.first_moe_layer..moe_end) |layer_usize| {
+        const layer: u16 = @intCast(layer_usize);
+        for ([_]Projection{ .gate, .up, .down }) |projection| {
+            const rows: u32 = if (projection == .down) g.hidden else g.intermediate;
+            const cols: u32 = if (projection == .down) g.intermediate else g.hidden;
+            const key = splitBf16TensorKey(&key_buf, layer, projection) catch return error.InvalidExpertGeometry;
+            const shard_name = catalog.weight_map.get(key) orelse return error.MissingExpertTensor;
+            const file = try openSource(allocator, files, catalog, shard_name, open_fds);
+            const region = try catalogTensorRegion(catalog, shard_name, key);
+            const per_expert = std.math.mul(u64, std.math.mul(u64, rows, cols) catch return error.InvalidExpertGeometry, 2) catch return error.InvalidExpertGeometry;
+            const expected_bytes = std.math.mul(u64, g.experts, per_expert) catch return error.InvalidExpertGeometry;
+            if (region.dtype != .bf16 or region.rank != 3 or
+                region.shape[0] != g.experts or region.shape[1] != rows or region.shape[2] != cols or
+                region.tensor_bytes != expected_bytes)
+                return error.InvalidExpertTensor;
+            const c = weightOf(projection);
+            const ci = @backingInt(c);
+            store.rows[ci] = rows;
+            store.cols[ci] = cols;
+            store.dtypes[ci] = .bf16;
+            store.slot_bytes[ci] = per_expert;
+            const base = std.math.add(u64, region.data_offset, region.tensor_offset) catch return error.InvalidExpertTensor;
+            for (0..g.experts) |expert_usize| {
+                const expert: u16 = @intCast(expert_usize);
+                store.spans[store.sourceIndex(layer, expert, c)] = .{
+                    .file = file,
+                    .offset = std.math.add(u64, base, @as(u64, expert) * per_expert) catch return error.InvalidExpertTensor,
+                    .len = per_expert,
+                };
+            }
+        }
+    }
 }
 
 pub const tileOrderOfMap = pack.tileOrderOfMap;
@@ -1509,10 +1709,11 @@ fn validateMxfp4IndividualMap(
     map: anytype,
     geometry: Geometry,
 ) !void {
+    const moe_end = geometry.moeEnd();
     const state = inspectMxfp4IndividualMap(
         layout,
         map,
-        geometry.layers,
+        moe_end,
         geometry.experts,
         geometry.first_moe_layer,
     );
@@ -1523,7 +1724,7 @@ fn validateMxfp4IndividualMap(
     if (!mxfp4IndividualBankCompleteFromFirst(
         layout,
         map,
-        geometry.layers,
+        moe_end,
         geometry.experts,
         geometry.first_moe_layer,
     ))
@@ -1542,7 +1743,7 @@ fn populateMxfp4IndividualStore(
 
     var metadata_ready = false;
     var key_buf: [192]u8 = undefined;
-    for (geometry.first_moe_layer..geometry.layers) |layer_usize| {
+    for (geometry.first_moe_layer..geometry.moeEnd()) |layer_usize| {
         const layer: u16 = @intCast(layer_usize);
         for (0..geometry.experts) |expert_usize| {
             const expert: u16 = @intCast(expert_usize);
@@ -2118,4 +2319,202 @@ test "streamingLayoutOfDir names the layout of a supported arch and refuses any 
     try t.expectError(error.ExpertStreamingUnsupportedLayout, streamingLayoutOfDir(t.allocator, t.io, "not_a_served_arch", path, 1, 0));
     try tmp.dir.writeFile(t.io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":3}" });
     try t.expectError(error.InvalidSafetensorsIndex, streamingLayoutOfDir(t.allocator, t.io, "qwen4_exp", path, 1, 0));
+}
+
+/// Writes a synthetic three-bank BF16 checkpoint (`model.layers.{L}.moe.{gate,up,down}_proj.weight`)
+/// for MoE layers `[first_moe_layer .. moeEnd())`, leaving dense prefix and trailing dense layers empty.
+pub fn writeTinyBf16SplitCheckpoint(
+    allocator: std.mem.Allocator,
+    dir: std.Io.Dir,
+    geometry: Geometry,
+) ![]u8 {
+    const moe_end = geometry.moeEnd();
+    if (geometry.layers == 0 or geometry.experts == 0 or geometry.hidden == 0 or geometry.intermediate == 0 or
+        moe_end > geometry.layers or geometry.first_moe_layer >= moe_end)
+        return error.InvalidExpertGeometry;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const Plan = struct { offset: u64, len: u64, tag: usize };
+    var plans: std.ArrayList(Plan) = .empty;
+    defer plans.deinit(allocator);
+    var header: std.ArrayList(u8) = .empty;
+    defer header.deinit(allocator);
+    var index: std.ArrayList(u8) = .empty;
+    defer index.deinit(allocator);
+    try header.append(allocator, '{');
+    try index.appendSlice(allocator, "{\"weight_map\":{");
+
+    var payload_len: u64 = 0;
+    var key_buf: [192]u8 = undefined;
+    var entry_count: usize = 0;
+    for (geometry.first_moe_layer..moe_end) |layer_usize| {
+        const layer: u16 = @intCast(layer_usize);
+        for ([_]Projection{ .gate, .up, .down }) |projection| {
+            const rows: u64 = if (projection == .down) geometry.hidden else geometry.intermediate;
+            const cols: u64 = if (projection == .down) geometry.intermediate else geometry.hidden;
+            const len = std.math.mul(u64, std.math.mul(u64, geometry.experts, rows * cols) catch return error.InvalidExpertGeometry, 2) catch return error.InvalidExpertGeometry;
+            const key = try splitBf16TensorKey(&key_buf, layer, projection);
+            const sep: []const u8 = if (entry_count == 0) "" else ",";
+            const entry = try std.fmt.allocPrint(
+                allocator,
+                "{s}\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d},{d}],\"data_offsets\":[{d},{d}]}}",
+                .{ sep, key, geometry.experts, rows, cols, payload_len, payload_len + len },
+            );
+            defer allocator.free(entry);
+            try header.appendSlice(allocator, entry);
+            const mapping = try std.fmt.allocPrint(allocator, "{s}\"{s}\":\"bf16-split.safetensors\"", .{ sep, key });
+            defer allocator.free(mapping);
+            try index.appendSlice(allocator, mapping);
+            try plans.append(allocator, .{ .offset = payload_len, .len = len, .tag = layer_usize * 11 + @as(usize, @intFromEnum(projection)) * 3 + 1 });
+            payload_len = std.math.add(u64, payload_len, len) catch return error.InvalidExpertGeometry;
+            entry_count += 1;
+        }
+    }
+    try header.append(allocator, '}');
+    try index.appendSlice(allocator, "}}");
+
+    const payload_size: usize = std.math.cast(usize, payload_len) orelse return error.InvalidExpertGeometry;
+    const total_size = std.math.add(usize, 8 + header.items.len, payload_size) catch return error.InvalidExpertGeometry;
+    const file_bytes = try allocator.alloc(u8, total_size);
+    errdefer allocator.free(file_bytes);
+    std.mem.writeInt(u64, file_bytes[0..8], header.items.len, .little);
+    @memcpy(file_bytes[8..][0..header.items.len], header.items);
+    const payload = file_bytes[8 + header.items.len ..];
+    for (plans.items) |plan| {
+        const out = payload[@intCast(plan.offset)..][0..@intCast(plan.len)];
+        for (out, 0..) |*byte, j| byte.* = @truncate(j * 13 + plan.tag * 37 + 0x5B);
+    }
+    try dir.writeFile(io, .{ .sub_path = "bf16-split.safetensors", .data = file_bytes });
+    try dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index.items });
+    return file_bytes;
+}
+
+test "Geometry moeEnd, isMoeLayer, and moeLayerCount skip dense prefix and trailing dense layers" {
+    const t = std.testing;
+    const default_geo = Geometry{ .layers = 48, .experts = 256, .hidden = 4096, .intermediate = 2048, .first_moe_layer = 1 };
+    try t.expectEqual(@as(u16, 48), default_geo.moeEnd());
+    try t.expectEqual(@as(u16, 47), moeLayerCount(default_geo));
+    try t.expect(!default_geo.isMoeLayer(0));
+    try t.expect(default_geo.isMoeLayer(1));
+    try t.expect(default_geo.isMoeLayer(47));
+    try t.expect(!default_geo.isMoeLayer(48));
+
+    const trailing_geo = Geometry{
+        .layers = 92,
+        .experts = 352,
+        .hidden = 4096,
+        .intermediate = 1536,
+        .first_moe_layer = 3,
+        .last_moe_layer_excl = 91,
+    };
+    try t.expectEqual(@as(u16, 91), trailing_geo.moeEnd());
+    try t.expectEqual(@as(u16, 88), moeLayerCount(trailing_geo));
+    try t.expect(!trailing_geo.isMoeLayer(0));
+    try t.expect(!trailing_geo.isMoeLayer(2));
+    try t.expect(trailing_geo.isMoeLayer(3));
+    try t.expect(trailing_geo.isMoeLayer(90));
+    try t.expect(!trailing_geo.isMoeLayer(91));
+    try t.expect(!trailing_geo.isMoeLayer(92));
+
+    const invalid_geo = Geometry{ .layers = 8, .experts = 4, .hidden = 64, .intermediate = 32, .first_moe_layer = 5, .last_moe_layer_excl = 4 };
+    try t.expectEqual(@as(u16, 0), moeLayerCount(invalid_geo));
+    const oob_geo = Geometry{ .layers = 8, .experts = 4, .hidden = 64, .intermediate = 32, .first_moe_layer = 1, .last_moe_layer_excl = 9 };
+    try t.expectEqual(@as(u16, 0), moeLayerCount(oob_geo));
+}
+
+test "bf16_split detection, trailing dense layer skipping, exact billing, and span readback" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // 6 layers: dense prefix 0..1, MoE 2..4, trailing dense 5.
+    const geometry = Geometry{
+        .layers = 6,
+        .experts = 4,
+        .hidden = 32,
+        .intermediate = 16,
+        .first_moe_layer = 2,
+        .last_moe_layer_excl = 5,
+    };
+    const raw_file = try writeTinyBf16SplitCheckpoint(t.allocator, tmp.dir, geometry);
+    defer t.allocator.free(raw_file);
+    const index_raw = try tmp.dir.readFileAlloc(t.io, "model.safetensors.index.json", t.allocator, .limited(1 << 20));
+    defer t.allocator.free(index_raw);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, index_raw, .{});
+    defer parsed.deinit();
+    const map = parsed.value.object.get("weight_map").?.object;
+
+    try t.expectEqual(Layout.bf16_split, layoutOfWeightMapForSource(.split_bf16_banks, map, 6, 2, 5).?);
+    // Requiring layer 5 as MoE fails because trailing dense layer 5 has no routed bank.
+    try t.expect(layoutOfWeightMapForSource(.split_bf16_banks, map, 6, 2, null) == null);
+    // Other sources never claim split_bf16_banks keys.
+    try t.expect(layoutOfWeightMapForSource(.fused_banks, map, 6, 2, 5) == null);
+
+    // Key predicate matches only routed 3D banks, never router or dense MLP keys.
+    try t.expect(isRoutedExpertKey(.bf16_split, "model.layers.3.moe.gate_proj.weight"));
+    try t.expect(isRoutedExpertKey(.bf16_split, "model.layers.3.moe.up_proj.weight"));
+    try t.expect(isRoutedExpertKey(.bf16_split, "model.layers.3.moe.down_proj.weight"));
+    try t.expect(!isRoutedExpertKey(.bf16_split, "model.layers.3.moe.gate.weight"));
+    try t.expect(!isRoutedExpertKey(.bf16_split, "model.layers.3.moe.router_bias"));
+    try t.expect(!isRoutedExpertKey(.bf16_split, "model.layers.0.mlp.gate_proj.weight"));
+    try t.expect(!isRoutedExpertKey(.bf16_split, "model.layers.3.share_expert.gate_proj.weight"));
+
+    // Stray routed bank on trailing dense layer 5 is rejected.
+    const stray_json = try std.fmt.allocPrint(t.allocator, "{s},\"model.layers.5.moe.gate_proj.weight\":\"bf16-split.safetensors\"}}}}", .{index_raw[0 .. index_raw.len - 2]});
+    defer t.allocator.free(stray_json);
+    const stray_parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, stray_json, .{});
+    defer stray_parsed.deinit();
+    try t.expect(layoutOfWeightMapForSource(.split_bf16_banks, stray_parsed.value.object.get("weight_map").?.object, 6, 2, 5) == null);
+
+    // Open QuantStore and verify exact metadata, active layer range, billing, and byte readback.
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+    var store = try QuantStore.openForLayout(t.allocator, path, geometry, .bf16_split);
+    defer store.deinit();
+
+    try t.expectEqual(Layout.bf16_split, store.layout);
+    try t.expect(!store.hasExpertLayer(0));
+    try t.expect(!store.hasExpertLayer(1));
+    try t.expect(store.hasExpertLayer(2));
+    try t.expect(store.hasExpertLayer(4));
+    try t.expect(!store.hasExpertLayer(5));
+
+    try t.expect(store.componentPresent(.gate_w));
+    try t.expect(store.componentPresent(.up_w));
+    try t.expect(store.componentPresent(.down_w));
+    try t.expect(!store.componentPresent(.gate_s));
+    try t.expect(!store.componentPresent(.gate_b));
+    try t.expect(!store.componentPresent(.up_s));
+    try t.expect(!store.componentPresent(.down_b));
+
+    const expected_proj: u64 = 16 * 32 * 2;
+    try t.expectEqual(expected_proj, store.slotBytes(.gate_w));
+    try t.expectEqual(expected_proj, store.slotBytes(.up_w));
+    try t.expectEqual(expected_proj, store.slotBytes(.down_w));
+    try t.expectEqual(@as(u64, 3 * expected_proj), store.expertBytes());
+    try t.expectEqual(@as(u32, 16), store.rowsOf(.gate_w));
+    try t.expectEqual(@as(u32, 32), store.colsOf(.gate_w));
+    try t.expectEqual(@as(u32, 32), store.rowsOf(.down_w));
+    try t.expectEqual(@as(u32, 16), store.colsOf(.down_w));
+    try t.expectEqual(io_mod.Dtype.bf16, store.dtypeOf(.gate_w));
+    try t.expectEqual(io_mod.Dtype.bf16, store.dtypeOf(.up_w));
+    try t.expectEqual(io_mod.Dtype.bf16, store.dtypeOf(.down_w));
+
+    const buf = try t.allocator.alloc(u8, @intCast(store.expertBytes()));
+    defer t.allocator.free(buf);
+    try t.expectError(error.ExpertLayerAbsent, store.readExpert(0, 0, buf));
+    try t.expectError(error.ExpertLayerAbsent, store.readExpert(5, 0, buf));
+    for ([_]u16{ 2, 3, 4 }) |layer| {
+        for (0..geometry.experts) |e_usize| {
+            const e: u16 = @intCast(e_usize);
+            try store.readExpert(layer, e, buf);
+            var at: usize = 0;
+            for ([_]Component{ .gate_w, .up_w, .down_w }) |c| {
+                const s = store.span(layer, e, c);
+                const len: usize = @intCast(s.len);
+                try t.expectEqualSlices(u8, raw_file[@intCast(s.offset)..][0..len], buf[at..][0..len]);
+                at += len;
+            }
+            try t.expectEqual(buf.len, at);
+        }
+    }
 }

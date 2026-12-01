@@ -1110,12 +1110,14 @@ pub const MID_SOURCE: [:0]const u8 =
     \\float u2 = (s0 - s2) * sc * float(svhu[sb + lane + 64u]);
     \\float u3 = (s1 - s3) * sc * float(svhu[sb + lane + 96u]);
     \\if constexpr (CLAMP_LIMIT > 0) {
-    \\  g0 = min(g0, float(CLAMP_LIMIT)); g1 = min(g1, float(CLAMP_LIMIT));
-    \\  g2 = min(g2, float(CLAMP_LIMIT)); g3 = min(g3, float(CLAMP_LIMIT));
-    \\  u0 = clamp(u0, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
-    \\  u1 = clamp(u1, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
-    \\  u2 = clamp(u2, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
-    \\  u3 = clamp(u3, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\  if constexpr (CLAMP_LIMIT <= 128) {
+    \\    g0 = min(g0, float(CLAMP_LIMIT)); g1 = min(g1, float(CLAMP_LIMIT));
+    \\    g2 = min(g2, float(CLAMP_LIMIT)); g3 = min(g3, float(CLAMP_LIMIT));
+    \\    u0 = clamp(u0, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\    u1 = clamp(u1, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\    u2 = clamp(u2, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\    u3 = clamp(u3, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\  }
     \\}
     \\const float ysig0 = 1 / (1 + exp(abs(g0)));
     \\const float ysig1 = 1 / (1 + exp(abs(g1)));
@@ -1125,10 +1127,19 @@ pub const MID_SOURCE: [:0]const u8 =
     \\const float sig1 = (g1 < 0) ? ysig1 : 1 - ysig1;
     \\const float sig2 = (g2 < 0) ? ysig2 : 1 - ysig2;
     \\const float sig3 = (g3 < 0) ? ysig3 : 1 - ysig3;
-    \\const float silu0 = g0 * sig0;
-    \\const float silu1 = g1 * sig1;
-    \\const float silu2 = g2 * sig2;
-    \\const float silu3 = g3 * sig3;
+    \\float silu0 = g0 * sig0;
+    \\float silu1 = g1 * sig1;
+    \\float silu2 = g2 * sig2;
+    \\float silu3 = g3 * sig3;
+    \\if constexpr (CLAMP_LIMIT > 256) {
+    \\  const float plim = float(CLAMP_LIMIT - 256);
+    \\  silu0 = min(silu0, plim); silu1 = min(silu1, plim);
+    \\  silu2 = min(silu2, plim); silu3 = min(silu3, plim);
+    \\  u0 = clamp(u0, -plim, plim);
+    \\  u1 = clamp(u1, -plim, plim);
+    \\  u2 = clamp(u2, -plim, plim);
+    \\  u3 = clamp(u3, -plim, plim);
+    \\}
     \\const float h0 = silu0 * u0;
     \\const float h1 = silu1 * u1;
     \\const float h2 = silu2 * u2;
@@ -1223,12 +1234,14 @@ pub const MID_MULTI_SOURCE: [:0]const u8 =
     \\  float u2 = (s0 - s2) * sc * shu.z;
     \\  float u3 = (s1 - s3) * sc * shu.w;
     \\  if constexpr (CLAMP_LIMIT > 0) {
-    \\    g0 = min(g0, float(CLAMP_LIMIT)); g1 = min(g1, float(CLAMP_LIMIT));
-    \\    g2 = min(g2, float(CLAMP_LIMIT)); g3 = min(g3, float(CLAMP_LIMIT));
-    \\    u0 = clamp(u0, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
-    \\    u1 = clamp(u1, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
-    \\    u2 = clamp(u2, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
-    \\    u3 = clamp(u3, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\    if constexpr (CLAMP_LIMIT <= 128) {
+    \\      g0 = min(g0, float(CLAMP_LIMIT)); g1 = min(g1, float(CLAMP_LIMIT));
+    \\      g2 = min(g2, float(CLAMP_LIMIT)); g3 = min(g3, float(CLAMP_LIMIT));
+    \\      u0 = clamp(u0, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\      u1 = clamp(u1, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\      u2 = clamp(u2, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\      u3 = clamp(u3, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\    }
     \\  }
     \\  const float ysig0 = 1 / (1 + exp(abs(g0)));
     \\  const float ysig1 = 1 / (1 + exp(abs(g1)));
@@ -1238,10 +1251,19 @@ pub const MID_MULTI_SOURCE: [:0]const u8 =
     \\  const float sig1 = (g1 < 0) ? ysig1 : 1 - ysig1;
     \\  const float sig2 = (g2 < 0) ? ysig2 : 1 - ysig2;
     \\  const float sig3 = (g3 < 0) ? ysig3 : 1 - ysig3;
-    \\  const float silu0 = g0 * sig0;
-    \\  const float silu1 = g1 * sig1;
-    \\  const float silu2 = g2 * sig2;
-    \\  const float silu3 = g3 * sig3;
+    \\  float silu0 = g0 * sig0;
+    \\  float silu1 = g1 * sig1;
+    \\  float silu2 = g2 * sig2;
+    \\  float silu3 = g3 * sig3;
+    \\  if constexpr (CLAMP_LIMIT > 256) {
+    \\    const float plim = float(CLAMP_LIMIT - 256);
+    \\    silu0 = min(silu0, plim); silu1 = min(silu1, plim);
+    \\    silu2 = min(silu2, plim); silu3 = min(silu3, plim);
+    \\    u0 = clamp(u0, -plim, plim);
+    \\    u1 = clamp(u1, -plim, plim);
+    \\    u2 = clamp(u2, -plim, plim);
+    \\    u3 = clamp(u3, -plim, plim);
+    \\  }
     \\  const float h0 = silu0 * u0;
     \\  const float h1 = silu1 * u1;
     \\  const float h2 = silu2 * u2;
@@ -1379,3 +1401,12 @@ pub const REDUCE_GATED_SHARED_SOURCE: [:0]const u8 = blk: {
         \\  y[yb + lane + 96u] = T(float(T(a3)) + float(T(sig * float(shared[yb + lane + 96u]))));
     );
 };
+
+/// Bias added to `|limit|` in `CLAMP_LIMIT` template/FC integer args to request post-SiLU clamping
+/// (`min(silu(g), L) * clamp(u, -L, L)`). Keeps template args non-negative so MLX's JIT identifier
+/// hashing never emits a `-` sign.
+pub const POST_SILU_CLAMP_BIAS: c_int = 256;
+
+pub fn encodeClampLimit(limit: c_int) c_int {
+    return if (limit < 0) POST_SILU_CLAMP_BIAS + @as(c_int, @intCast(@abs(limit))) else limit;
+}

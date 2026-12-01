@@ -96,7 +96,7 @@ pub const ExpertBill = struct { expert_bytes: u64, shape: quant.StoreShape = .{}
 pub fn expertBillFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, geometry: Geometry, layout: quant.Layout) !ExpertBill {
     switch (layout) {
         .bf16_fused => return .{ .expert_bytes = try expertBytes(2 * geometry.intermediate, geometry.hidden, geometry.intermediate), .shape = .{ .union_sets = if (geometry.union_within_cache) 0 else 1 } },
-        .bf16_individual, .fp8_individual, .quantized_split, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .exl3_k4 => {
+        .bf16_split, .bf16_individual, .fp8_individual, .quantized_split, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .exl3_k4 => {
             var store = try quant.QuantStore.openForLayoutFromCatalogWithMode(allocator, catalog, geometry, layout, false);
             defer store.deinit();
             return .{ .expert_bytes = store.expertBytes(), .shape = store.shape() };
@@ -108,7 +108,7 @@ pub fn expertBillFromCatalog(allocator: std.mem.Allocator, catalog: *const Check
 pub fn expertBillFor(allocator: std.mem.Allocator, model_dir: []const u8, geometry: Geometry, layout: quant.Layout) !ExpertBill {
     switch (layout) {
         .bf16_fused => return .{ .expert_bytes = try expertBytes(2 * geometry.intermediate, geometry.hidden, geometry.intermediate), .shape = .{ .union_sets = if (geometry.union_within_cache) 0 else 1 } },
-        .bf16_individual, .fp8_individual, .quantized_split, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .exl3_k4 => {
+        .bf16_split, .bf16_individual, .fp8_individual, .quantized_split, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .exl3_k4 => {
             if (CheckpointCatalog.currentFor(model_dir)) |cat| {
                 return expertBillFromCatalog(allocator, cat, geometry, layout);
             }
@@ -1047,4 +1047,52 @@ test "expert cache profile: the load line names the split" {
     var buf: [128]u8 = undefined;
     try t.expectEqualStrings("[expert-stream] slots per layer: profile (212..374)\n", cacheSplitLine(&buf, true, 212, 374));
     try t.expectEqualStrings("[expert-stream] slots per layer: uniform (234)\n", cacheSplitLine(&buf, false, 234, 234));
+}
+
+test "bf16_split byte billing and trailing dense layer planning" {
+    const t = std.testing;
+    const store_mod = @import("expert_store.zig");
+
+    // 92 layers: dense 0..2 and trailing dense 91 -> 88 routed layers, 36 MiB per expert.
+    const release_geo = Geometry{
+        .layers = 92,
+        .experts = 352,
+        .hidden = 4096,
+        .intermediate = 1536,
+        .first_moe_layer = 3,
+        .last_moe_layer_excl = 91,
+    };
+    const per_release = try expertBytes(2 * release_geo.intermediate, release_geo.hidden, release_geo.intermediate);
+    try t.expectEqual(@as(u64, 36 * 1024 * 1024), per_release);
+    try t.expectEqual(@as(u16, 88), moeLayerCount(release_geo));
+    const plan_release = try cachePlanBytesForGeometry(88 * 16 * per_release, release_geo, per_release);
+    try t.expectEqual(@as(u16, 16), plan_release.slots_per_layer);
+    try t.expectEqual(@as(u64, 88 * 16 * per_release), plan_release.cache_bytes);
+    try t.expectEqual(@as(u64, 352 * per_release), plan_release.workspace_bytes);
+
+    // End-to-end catalog and directory billing on a tiny bf16_split checkpoint with dense prefix + trailing dense.
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const tiny_geo = Geometry{
+        .layers = 5,
+        .experts = 4,
+        .hidden = 32,
+        .intermediate = 16,
+        .first_moe_layer = 1,
+        .last_moe_layer_excl = 4,
+    };
+    const raw = try store_mod.writeTinyBf16SplitCheckpoint(t.allocator, tmp.dir, tiny_geo);
+    defer t.allocator.free(raw);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+
+    var cat = try CheckpointCatalog.open(t.allocator, t.io, path);
+    defer cat.deinit();
+    const bill_cat = try expertBillFromCatalog(t.allocator, &cat, tiny_geo, .bf16_split);
+    const bill_dir = try expertBillFor(t.allocator, path, tiny_geo, .bf16_split);
+    const expected_bytes: u64 = 3 * 16 * 32 * 2;
+    try t.expectEqual(expected_bytes, bill_cat.expert_bytes);
+    try t.expectEqual(expected_bytes, bill_dir.expert_bytes);
+    try t.expectEqual(@as(u8, 1), bill_cat.shape.union_sets);
+    try t.expectEqual(@as(u16, 3), moeLayerCount(tiny_geo));
 }

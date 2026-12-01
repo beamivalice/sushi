@@ -526,7 +526,7 @@ pub fn prefillAdmit(sch: anytype, slot: anytype, sp: anytype, comptime ops: anyt
         slot.dflash != null,
     );
     const use_mtp = wiring.use_mtp;
-    const use_drafter_rounds = use_mtp and if (slot.mtp) |h| h.kind().blockDrafter() else false;
+    const use_drafter_rounds = use_mtp and if (slot.mtp) |h| h.usesDrafterRounds() else false;
     const use_head_mtp = use_mtp and !use_drafter_rounds;
     const use_dflash = wiring.use_dflash or ops.nativeDflashArmed(slot);
     log.debug("[spec-wiring] mtp={} dflash={} (slot: drafter_flag={} dflash_handle={})\n", .{

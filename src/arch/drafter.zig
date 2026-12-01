@@ -88,6 +88,13 @@ pub const Drafter = struct {
         };
     }
 
+    /// True when this head runs through the shared `drafter_round.Rounds` loop (`drafter_rounds`).
+    pub fn usesDrafterRounds(self: Drafter) bool {
+        return switch (self.u) {
+            inline else => |_, t| @hasDecl(D(t), "drafter_rounds"),
+        };
+    }
+
     /// The block drafter (DSpark, DFly2) the loaded model's arch drafts with, or null.
     pub fn blockKindOf(model: *trunk.Trunk) ?spec_types.Kind {
         return switch (registry.handleOf(model)) {
@@ -95,6 +102,16 @@ pub const Drafter = struct {
                 if (!@hasDecl(registry.Mod(t), "drafter") or !@hasDecl(registry.Mod(t).drafter, "kinds")) break :blk null;
                 for (registry.Mod(t).drafter.kinds) |k| if (k.blockDrafter()) break :blk k;
                 break :blk null;
+            },
+        };
+    }
+
+    /// The drafter kind of any arch that runs `drafter_rounds` (`.dspark`, `.dfly2`, or `.mtp`), or null.
+    pub fn roundKindOf(model: *trunk.Trunk) ?spec_types.Kind {
+        return switch (registry.handleOf(model)) {
+            inline else => |_, t| comptime blk: {
+                if (!@hasDecl(registry.Mod(t), "drafter") or !@hasDecl(registry.Mod(t).drafter, "drafter_rounds")) break :blk null;
+                break :blk registry.Mod(t).drafter.head_kind;
             },
         };
     }

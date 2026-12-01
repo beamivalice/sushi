@@ -108,7 +108,9 @@ pub const fc_pair1_mask0: u32 = fc_hash_mask;
 
 pub const fc_pair1_mask1: u32 = fc_table_id;
 
-pub const fc_clamp_limit: u32 = 41; // int >= 0 (rg_mid / rg_down / fz_mid / rg_fold_down)
+pub const fc_clamp_limit: u32 = 41; // non-negative int: 0 unclamped, 1..128 pre-SiLU, 256+L post-SiLU (rg_mid / rg_down / fz_mid / rg_fold_down)
+
+pub const post_silu_clamp_bias: i32 = src_f16.POST_SILU_CLAMP_BIAS;
 
 pub const fc_b_cb_kind: u32 = 42; // Part B scalar cb_kind
 
@@ -1149,6 +1151,8 @@ pub fn fcSingleRateNhw(a: std.mem.Allocator, base: []const u8) ![]u8 {
 pub fn fcCleanSource(a: std.mem.Allocator, base: []const u8) ![]u8 {
     var s = try a.dupe(u8, base);
     s = try replaceOptAlloc(a, s, "if constexpr (CLAMP_LIMIT > 0) {", "if (CLAMP_LIMIT > 0) {");
+    s = try replaceOptAlloc(a, s, "if constexpr (CLAMP_LIMIT <= 128) {", "if (CLAMP_LIMIT <= 128) {");
+    s = try replaceOptAlloc(a, s, "if constexpr (CLAMP_LIMIT > 256) {", "if (CLAMP_LIMIT > 256) {");
     s = try replaceOptAlloc(a, s, "threadgroup float vals[uint(TOPK) * 128u];", std.fmt.comptimePrint("threadgroup float vals[{d}u * 128u];", .{tg_caps.topk}));
     s = try replaceOptAlloc(a, s, "threadgroup float vals[(uint(TOPK) + 1u) * 128u];", std.fmt.comptimePrint("threadgroup float vals[{d}u * 128u];", .{tg_caps.topk_fused + 1}));
     s = try replaceOptAlloc(a, s, "threadgroup uint counts[uint(EXPERTS)];", std.fmt.comptimePrint("threadgroup uint counts[{d}u];", .{tg_caps.experts}));
@@ -1174,18 +1178,20 @@ pub fn fcCleanSource(a: std.mem.Allocator, base: []const u8) ![]u8 {
     return s;
 }
 
-/// Adds FC_I41 (`EXL3_CLAMP_LIMIT`) SwiGLU clamping to `DECODE_MID_SOURCE` / `DOWN_FUSED_SOURCE`.
+/// Adds FC_I41 (`EXL3_CLAMP_LIMIT`) SwiGLU clamping to `DECODE_MID_SOURCE` / `DOWN_FUSED_SOURCE`:
+/// `1..128` clamps gate pre-SiLU (`silu(min(g, L)) * clamp(u, -L, L)`),
+/// `256 + L` (`> 256`) clamps post-SiLU (`min(silu(g), L) * clamp(u, -L, L)`).
 pub fn addFcClamp(a: std.mem.Allocator, base: []const u8) ![]u8 {
     var s = try a.dupe(u8, base);
-    for ([_]u8{ 'g', 'u' }) |w| for (0..4) |k| {
+    for ([_][]const u8{ "g", "u", "silu" }) |w| for (0..4) |k| {
         var old_buf: [32]u8 = undefined;
         var new_buf: [32]u8 = undefined;
-        const old = std.fmt.bufPrint(&old_buf, "const float {c}{d} = ", .{ w, k }) catch unreachable;
-        const new = std.fmt.bufPrint(&new_buf, "float {c}{d} = ", .{ w, k }) catch unreachable;
+        const old = std.fmt.bufPrint(&old_buf, "const float {s}{d} = ", .{ w, k }) catch unreachable;
+        const new = std.fmt.bufPrint(&new_buf, "float {s}{d} = ", .{ w, k }) catch unreachable;
         s = try replaceOnceAlloc(a, s, old, new);
     };
     const clamp_block =
-        \\if (FC_I41 > 0) {
+        \\if (FC_I41 > 0 && FC_I41 <= 128) {
         \\  g0 = min(g0, float(FC_I41)); g1 = min(g1, float(FC_I41));
         \\  g2 = min(g2, float(FC_I41)); g3 = min(g3, float(FC_I41));
         \\  u0 = clamp(u0, -float(FC_I41), float(FC_I41));
@@ -1195,7 +1201,20 @@ pub fn addFcClamp(a: std.mem.Allocator, base: []const u8) ![]u8 {
         \\}
         \\const float ysig0 =
     ;
-    return replaceOnceAlloc(a, s, "const float ysig0 =", clamp_block);
+    s = try replaceOnceAlloc(a, s, "const float ysig0 =", clamp_block);
+    const post_clamp_block =
+        \\if (FC_I41 > 256) {
+        \\  const float plim = float(FC_I41 - 256);
+        \\  silu0 = min(silu0, plim); silu1 = min(silu1, plim);
+        \\  silu2 = min(silu2, plim); silu3 = min(silu3, plim);
+        \\  u0 = clamp(u0, -plim, plim);
+        \\  u1 = clamp(u1, -plim, plim);
+        \\  u2 = clamp(u2, -plim, plim);
+        \\  u3 = clamp(u3, -plim, plim);
+        \\}
+        \\const float h0 = silu0 * u0;
+    ;
+    return replaceOnceAlloc(a, s, "const float h0 = silu0 * u0;", post_clamp_block);
 }
 
 /// Builds a mixed-rate `rate_groups` kernel body with unrolled `proj = 0u` / `proj = 1u` rate switches,

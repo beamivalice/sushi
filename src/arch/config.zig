@@ -18,8 +18,9 @@ pub const CostLayout = @import("../round_cost.zig").Layout;
 
 /// How a pack stores the routed experts the streamed loader reads; the layout probe of its weight map follows it. The
 /// first two are banks under the checkpoint's `language_model.model.layers.` and `model.layers.` nesting.
-/// `fused_banks`: fused BF16 banks `model.layers.L.mlp.experts.{gate_up,down}_proj` in every routed layer (Hy4-Flash).
-pub const ExpertSource = enum { none, language_model_banks, flat_banks, individual_source, mxfp4_w123, fused_banks };
+/// `fused_banks`: fused BF16 banks `model.layers.L.mlp.experts.{gate_up,down}_proj` in every routed layer.
+/// `split_bf16_banks`: 3 separate 3D BF16 banks `model.layers.L.moe.{gate,up,down}_proj.weight` per routed layer.
+pub const ExpertSource = enum { none, language_model_banks, flat_banks, individual_source, mxfp4_w123, fused_banks, split_bf16_banks };
 
 /// Constants an arch states about its config; the defaults are what an arch with nothing special says.
 pub const Facts = struct {
@@ -467,6 +468,8 @@ pub fn trailingPackLayers(config: *const model.ModelConfig) u32 {
 pub const PackLayout = struct {
     /// Key prefix of the trunk's layers.
     prefix: []const u8 = "language_model.model",
+    /// Router weight suffix under `<prefix>.layers.<L>.` (`moe.gate.weight` on Step-5, `mlp.gate.weight` elsewhere).
+    router_suffix: []const u8 = "mlp.gate.weight",
     /// Every shard's codebook stamp must agree with the config.
     stamped: bool = false,
     /// The MTP head's routed layer: a key prefix of its own, the `trailingPackLayers` under `prefix`, or none.

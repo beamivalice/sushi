@@ -381,6 +381,7 @@ pub const ModelConfig = struct {
     /// deepseek_v41's own geometry, parsed once from config.json.
     dsv41: ?arch_config.OwnConfig("dsv41") = null,
     hy4flash: ?arch_config.OwnConfig("hy4flash") = null,
+    step5: ?arch_config.OwnConfig("step5") = null,
     serve_defaults: ServeDefaults = .{},
 
     // Multi-head Latent Attention (GLM's full-attention layers,
@@ -948,6 +949,9 @@ pub const ModelConfig = struct {
     }
 
     pub fn expertLayerCount(self: *const ModelConfig) u32 {
+        if (comptime @hasDecl(arch_config.OwnConfig("step5"), "moeLayerCount")) {
+            if (self.step5) |s| return s.moeLayerCount();
+        }
         return self.num_hidden_layers -| self.first_k_dense_replace;
     }
 
@@ -1054,6 +1058,12 @@ pub const ModelConfig = struct {
                 tp_moe = .{ .lo = mr.lo, .hi = mr.hi, .grains = pl.moe_grains };
             } else |_| {}
         }
+        const last_moe_excl: ?u16 = blk: {
+            if (comptime @hasDecl(arch_config.OwnConfig("step5"), "moeLayerEndExcl")) {
+                if (self.step5) |s| break :blk @intCast(s.moeLayerEndExcl());
+            }
+            break :blk null;
+        };
         return .{
             .layers = @intCast(self.num_hidden_layers),
             .experts = @intCast(self.num_experts),
@@ -1062,6 +1072,7 @@ pub const ModelConfig = struct {
             .union_within_cache = self.expert_union_within_cache,
             .intermediate = inter,
             .first_moe_layer = @intCast(self.first_k_dense_replace),
+            .last_moe_layer_excl = last_moe_excl,
             .exl3_n = self.expert_quant_rate.n,
             .exl3_rates = self.expert_quant_rates,
             .tile_order = self.expert_tile_order,

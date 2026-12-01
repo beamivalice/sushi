@@ -931,6 +931,7 @@ test "template: every string builtin keeps each byte's origin, the template's an
         .{ .tpl = "{{ c|string }}{{ c|safe }}{{ c|default('-') }}{{ d|default('-') }}", .want = "«xyxyxy»-", .covers = &.{ "string", "safe", "default" } },
         .{ .tpl = "{{ c|indent(2) }}+{{ c.indent(2) }}", .c = "x\ny", .want = "«x\n  y»+«x\n  y»", .covers = &.{ "indent", "str.indent" } },
         .{ .tpl = "{{ c|tojson }}", .want = "«\"xy\"»", .covers = &.{"tojson"} },
+        .{ .tpl = "{{ (c|fromjson).k }}-{{ ('{\"k\":\"v\"}'|fromjson).k }}", .c = "{\"k\":\"xy\"}", .want = "«xy»-v", .covers = &.{"fromjson"} },
         .{ .tpl = "{{ messages[0] }}", .want = "«{'role': 'user', 'content': 'xy'}»", .covers = &.{"repr"} },
         .{ .tpl = "{{ [c]|map('upper')|first }}", .want = "«XY»", .covers = &.{"map"} },
         .{ .tpl = "{% for k in messages[0] %}{{ k }}.{% endfor %}", .want = "«role».«content».", .covers = &.{"dict keys"} },

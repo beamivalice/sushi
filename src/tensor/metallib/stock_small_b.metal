@@ -65,13 +65,19 @@ instantiate_scan_helper(sum_float16_float16,     half,        half,        CumSu
 instantiate_scan_helper(sum_float32_float32,     float,       float,       CumSum, 4)
 instantiate_scan_helper(sum_bfloat16_bfloat16,   bfloat16_t,  bfloat16_t,  CumSum, 4)
 
-// ── SIMD full-attention (head-dim-64 tile off NAX) ──
+// ── SIMD full-attention (head-dim-64/96/192 tiles off NAX) ──
 #include "mlx/backend/metal/kernels/steel/attn/kernels/steel_attention.h"
 
-#define instantiate_sushi_attn(tname, dtype)                                \
-  instantiate_kernel(                                                       \
-      "steel_attention_" #tname "_bq32_bk32_bd64_bv64_wm4_wn1_mask" #tname, \
-      attention, dtype, 32, 32, 64, 64, 4, 1, dtype, float)
+#define instantiate_sushi_attn(tname, dtype)                                      \
+  instantiate_kernel(                                                             \
+      "steel_attention_" #tname "_bq32_bk32_bd64_bv64_wm4_wn1_mask" #tname,       \
+      attention, dtype, 32, 32, 64, 64, 4, 1, dtype, float)                       \
+  instantiate_kernel(                                                             \
+      "steel_attention_" #tname "_bq32_bk32_bd96_bv96_wm4_wn1_mask" #tname,       \
+      attention, dtype, 32, 32, 96, 96, 4, 1, dtype, float)                       \
+  instantiate_kernel(                                                             \
+      "steel_attention_" #tname "_bq32_bk16_bd192_bv192_wm4_wn2_mask" #tname,     \
+      attention, dtype, 32, 16, 192, 192, 4, 2, dtype, float)
 
 instantiate_sushi_attn(float16, half);
 instantiate_sushi_attn(bfloat16, bfloat16_t);

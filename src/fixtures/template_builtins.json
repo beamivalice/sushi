@@ -74,6 +74,14 @@
 "python_error": null
 },
 {
+"covers": "filter fromjson",
+"label": "filter fromjson #1",
+"template": "{% set obj = '{\"a\": [1, 2], \"b\": true, \"c\": null}'|fromjson %}{{ obj.a[1] }} {{ obj.b }} {{ obj.c }}",
+"extra": "{}",
+"python": null,
+"python_error": "TemplateAssertionError: No filter named 'fromjson'."
+},
+{
 "covers": "filter indent",
 "label": "filter indent #1",
 "template": "{{ 'a\\nb\\n\\nc'|indent }}|{{ 'a\\nb\\n\\nc'|indent(2, true, true) }}|{{ 'a\\nb'|indent('> ') }}",

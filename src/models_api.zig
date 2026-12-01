@@ -568,8 +568,9 @@ pub fn renderModelEntry(
     // presence, the same rule the loaded path uses) plus "vision" when a vision
     // config is present. Reasoning/audio stay load-gated (they need the live
     // template / encoder), so an unloaded stub may under-report those two.
+    const strip_vision = streaming_required and !(arch_config.factsOfType(entry.archHint()) orelse arch_config.Facts{}).vision_on_streamed;
     const caps_part: []const u8 = blk: {
-        if (!sm.found or !(sm.has_chat or sm.has_vision)) break :blk try allocator.dupe(u8, "");
+        if (!sm.found or !(sm.has_chat or (sm.has_vision and !strip_vision))) break :blk try allocator.dupe(u8, "");
         var b = std.ArrayList(u8).empty;
         errdefer b.deinit(allocator);
         try b.appendSlice(allocator, ",\"capabilities\":[");
@@ -589,7 +590,7 @@ pub fn renderModelEntry(
             try add(allocator, &b, &n, "streaming");
             try add(allocator, &b, &n, "json_schema");
         }
-        if (sm.has_vision and !streaming_required) try add(allocator, &b, &n, "vision");
+        if (sm.has_vision and !strip_vision) try add(allocator, &b, &n, "vision");
         try b.append(allocator, ']');
         break :blk try b.toOwnedSlice(allocator);
     };
@@ -597,7 +598,7 @@ pub fn renderModelEntry(
     const efforts_part = try request_policy.reasoningEffortsJson(allocator, &.{ .model_type = entry.archHint(), .gen_enable_thinking = sm.enable_thinking });
     defer allocator.free(efforts_part);
 
-    const mods_part: []const u8 = if (streaming_required)
+    const mods_part: []const u8 = if (strip_vision)
         ",\"input_modalities\":[\"text\"]"
     else if (sm.found and sm.has_vision and sm.has_video)
         ",\"input_modalities\":[\"text\",\"image\",\"video\"]"
@@ -2350,4 +2351,85 @@ test "models_api: estimateForPreview classifies ledger eligibility across quanti
         case_name = "hy-empty-hint";
         try t.expect(estimateForPreview(t.allocator, io, &empty_settings, hy_pack, 1 << 30, "", true).on_ledger);
     }
+
+    if (comptime @hasField(arch_reg.Tag, "step5")) {
+        // 7. step5_vl: always on_ledger = true, including with empty arch_hint fallback.
+        case_name = "step5-default";
+        const s5_pack = try Helper.makePack("s5-pack", tmp.dir, "{\"model_type\":\"step5_vl\",\"text_config\":{\"num_hidden_layers\":2,\"hidden_size\":256}}", null, &pbuf);
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, s5_pack, 1 << 30, "step5_vl", true).on_ledger);
+        case_name = "step5-empty-hint";
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, s5_pack, 1 << 30, "", true).on_ledger);
+    }
+}
+
+test "models_api: unloaded streaming step5_vl stub keeps vision capability while qwen4_exp strips it" {
+    try test_note.needArchs(&.{ "step5", "qwen4" });
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(t.io, "step5");
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "step5/config.json",
+        .data =
+        \\{"model_type":"step5_vl","vision_config":{},"text_config":{
+        \\  "vocab_size":512,"hidden_size":256,"num_hidden_layers":8,
+        \\  "max_position_embeddings":2048,"moe_num_experts":8,"moe_top_k":2,"moe_intermediate_size":128
+        \\}}
+        ,
+    });
+    try tmp.dir.createDirPath(t.io, "qwen4");
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "qwen4/config.json",
+        .data =
+        \\{"model_type":"qwen4_exp","vision_config":{},
+        \\  "vocab_size":512,"hidden_size":256,"num_hidden_layers":8,
+        \\  "max_position_embeddings":2048,"num_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":128
+        \\}
+        ,
+    });
+
+    const root_abs = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root_abs);
+    const step5_path = try std.fmt.allocPrint(t.allocator, "{s}/step5", .{root_abs});
+    defer t.allocator.free(step5_path);
+    const qwen4_path = try std.fmt.allocPrint(t.allocator, "{s}/qwen4", .{root_abs});
+    defer t.allocator.free(qwen4_path);
+
+    var step5_entry: LoadedModel = .{
+        .id = "step5-bf16",
+        .path = step5_path,
+        .bytes_on_disk = 1 << 30,
+        .arch_hint = .static("step5_vl"),
+        .streaming_index_complete = true,
+        .config = null,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .unloaded,
+        .error_name = null,
+    };
+    const step5_row = try renderModelEntry(t.allocator, t.io, &step5_entry);
+    defer t.allocator.free(step5_row);
+    try t.expect(std.mem.indexOf(u8, step5_row, "\"streaming_required\":true") != null);
+    try t.expect(std.mem.indexOf(u8, step5_row, "\"vision\"") != null);
+    try t.expect(std.mem.indexOf(u8, step5_row, "\"input_modalities\":[\"text\",\"image\"]") != null);
+
+    var qwen4_entry = step5_entry;
+    qwen4_entry.id = "qwen4-bf16";
+    qwen4_entry.path = qwen4_path;
+    qwen4_entry.arch_hint = .static("qwen4_exp");
+    const qwen4_row = try renderModelEntry(t.allocator, t.io, &qwen4_entry);
+    defer t.allocator.free(qwen4_row);
+    try t.expect(std.mem.indexOf(u8, qwen4_row, "\"streaming_required\":true") != null);
+    try t.expect(std.mem.indexOf(u8, qwen4_row, "\"vision\"") == null);
+    try t.expect(std.mem.indexOf(u8, qwen4_row, "\"input_modalities\":[\"text\"]") != null);
 }

@@ -3,9 +3,10 @@
 //! (mlx/backend/metal/scaled_dot_product_attention.cpp) over the compiled kernels of `sushi.metallib`, so the output
 //! has the bytes and the strides it has under MLX. Ported from MLX's Metal backend (MIT, see NOTICE). `routeOf` is
 //! MLX's choice between these kernels and its op chain (the route runs the chain on the engine's own ops). Ported, with
-//! no array mask and no sinks and one dtype: the vector kernels at head dimensions 64 to 256, causal or not; the full
-//! kernel on NAX at 64 and, head-split, at 256, causal or not; on the SIMD tiles (no matrix units, or f32 without TF32)
-//! at 64 with no mask. Any other fused call is refused by name.
+//! no array mask and no sinks and one dtype: the vector kernels at head dimensions 64, 96, 128, 192 and 256 (plus wide
+//! GQA=16 at 192), causal or not; the full kernel on NAX at 64, 96 and, head-split, at 192 and 256, causal or not; on
+//! the SIMD tiles (no matrix units, or f32 without TF32) at 64, 96 and 192, causal or not. Any other fused call is
+//! refused by name.
 
 const std = @import("std");
 const metal = @import("../metal.zig");
@@ -39,7 +40,6 @@ const AttnParams = extern struct {
     o_strides: [3]i64,
 };
 
-const head_dim = 64;
 /// The vector kernels take at most this many query rows; a longer query takes the full kernel.
 const vector_rows = 8;
 /// The full kernel's query and key tiles, on the NAX arm and on the SIMD arm.
@@ -47,10 +47,26 @@ const Tiles = struct { bq: usize, bk: usize };
 const nax_tiles: Tiles = .{ .bq = 64, .bk = 32 };
 const simd_tiles: Tiles = .{ .bq = 32, .bk = 32 };
 
-/// The tiles MLX's `sdpa_full_self_attention_metal` takes for a head dimension of 64: NAX with matrix units, and for f32
-/// only with TF32.
-fn tilesOf(g: matmul.Gpu, dtype: core.Dtype) Tiles {
-    return if (g.nax and (dtype != .float32 or g.tf32)) nax_tiles else simd_tiles;
+fn usesNaxFull(g: matmul.Gpu, dtype: core.Dtype) bool {
+    return g.nax and (dtype != .float32 or g.tf32);
+}
+
+fn isNaxFullDim(dim: usize) bool {
+    return dim == 64 or dim == 96 or dim == 192 or dim == 256;
+}
+
+fn isSimdFullDim(dim: usize) bool {
+    return dim == 64 or dim == 96 or dim == 192;
+}
+
+fn isVectorDim(dim: usize) bool {
+    return dim == 64 or dim == 96 or dim == 128 or dim == 192 or dim == 256;
+}
+
+/// The tiles `full` takes for `dim`: NAX with matrix units (and TF32 for f32), else SIMD (`bk = 16` from 128 up).
+fn tilesOf(g: matmul.Gpu, dtype: core.Dtype, dim: usize) Tiles {
+    if (usesNaxFull(g, dtype)) return nax_tiles;
+    return .{ .bq = simd_tiles.bq, .bk = if (dim >= 128) 16 else simd_tiles.bk };
 }
 
 /// The pipeline `attention` runs for `q_len` query rows over `k_len` keys, `gqa` query heads to a key head, on `g`:
@@ -69,13 +85,30 @@ fn alignedOf(t: Tiles, q_len: usize, k_len: usize) Aligned {
 }
 
 pub fn planOf(g: matmul.Gpu, dtype: core.Dtype, q_len: usize, k_len: usize, gqa: usize, dim: usize) Plan {
-    if (q_len > vector_rows) return .{ .full = alignedOf(tilesOf(g, dtype), q_len, k_len) };
+    if (q_len > vector_rows) return .{ .full = alignedOf(tilesOf(g, dtype, dim), q_len, k_len) };
     // Two passes for a long key axis on a Max or an Ultra, or for keys shared by many heads.
     if (((g.class == .d or g.class == .s) and k_len >= 1024) or (gqa > 1 and k_len >= 4096)) {
-        const gqa_dims = (gqa == 8 and dim == 64) or (gqa == 8 and dim == 128) or ((gqa == 12 or gqa == 16) and dim == 128);
+        const gqa_dims = (gqa == 8 and dim == 64) or (gqa == 8 and dim == 128) or ((gqa == 12 or gqa == 16) and dim == 128) or (gqa == 16 and dim == 192);
         return .{ .two_pass = .{ .blocks = blocksOf(g, k_len, gqa * q_len), .wide = q_len == 1 and gqa_dims and k_len >= 8192 } };
     }
     return .one_pass;
+}
+
+/// True when `attention` can serve `a` directly via a precompiled `sushi.metallib` fused kernel on `g`.
+pub fn canServe(g: matmul.Gpu, a: Ask) bool {
+    switch (a.dtype) {
+        .float16, .bfloat16, .float32 => {},
+        else => return false,
+    }
+    if (a.mask == .array) return false;
+    if (a.q_len == 0 or a.k_len == 0 or a.heads == 0 or a.kv_heads == 0 or a.heads % a.kv_heads != 0) return false;
+    if (a.q_dim != a.v_dim) return false;
+    if (a.q_len > vector_rows) {
+        if (a.mask == .causal and a.q_len > a.k_len) return false;
+        return if (usesNaxFull(g, a.dtype)) isNaxFullDim(a.q_dim) else isSimdFullDim(a.q_dim);
+    }
+    const gqa = a.heads / a.kv_heads;
+    return isVectorDim(a.q_dim) and a.q_len <= a.k_len and a.q_len * gqa <= 32;
 }
 
 pub const MaskKind = enum { none, causal, array };
@@ -167,21 +200,19 @@ pub fn attention(q_pre: *Tensor, k_pre: *Tensor, v_pre: *Tensor, scale: f32, cau
 
     if (q_len > vector_rows) {
         if (causal and q_len > k_len) return core.refusing("a causal full attention kernel with more queries than keys", error.TensorUnsupported);
-        const dim = q_pre.shape[3];
-        if (v_pre.shape[3] != dim) return core.refusing("a full attention kernel with value and query head dimensions that differ", error.TensorUnsupported);
-        const tiles = tilesOf(g, q_pre.dtype);
-        if (tiles.bq == nax_tiles.bq) {
-            if (dim != 64 and dim != 256) return core.refusing("a full attention kernel on NAX at a head dimension other than 64 and 256", error.TensorUnsupported);
+        const dim: usize = @intCast(q_pre.shape[3]);
+        if (v_pre.shape[3] != q_pre.shape[3]) return core.refusing("a full attention kernel with value and query head dimensions that differ", error.TensorUnsupported);
+        const tiles = tilesOf(g, q_pre.dtype, dim);
+        if (usesNaxFull(g, q_pre.dtype)) {
+            if (!isNaxFullDim(dim)) return core.refusing("a full attention kernel on NAX at a head dimension other than 64, 96, 192 and 256", error.TensorUnsupported);
         } else {
-            if (dim != head_dim) return core.refusing("a full attention kernel on SIMD tiles at a head dimension other than 64", error.TensorUnsupported);
-            if (causal) return core.refusing("a full attention kernel on SIMD tiles with a causal mask", error.TensorUnsupported);
+            if (!isSimdFullDim(dim)) return core.refusing("a full attention kernel on SIMD tiles at a head dimension other than 64, 96 and 192", error.TensorUnsupported);
         }
         return full(tiles, q_pre, k_pre, v_pre, scale, causal);
     }
-    if (q_pre.shape[3] != v_pre.shape[3] or switch (q_pre.shape[3]) {
-        64, 96, 128, 256 => false,
-        else => true,
-    }) return core.refusing("a vector attention kernel at a head dimension other than 64, 96, 128 and 256", error.TensorUnsupported);
+    const dim: usize = @intCast(q_pre.shape[3]);
+    if (q_pre.shape[3] != v_pre.shape[3] or !isVectorDim(dim))
+        return core.refusing("a vector attention kernel at a head dimension other than 64, 96, 128, 192 and 256", error.TensorUnsupported);
     if (q_len > k_len or q_len * gqa > 32) return core.refusing("a vector attention with more queries than keys, or over 32 query rows per key head", error.TensorUnsupported);
     return vector(g, q_pre, k_pre, v_pre, scale, gqa, causal and q_len > 1);
 }
@@ -195,7 +226,8 @@ fn copyUnlessLastDense(t: *Tensor) Error!*Tensor {
 }
 
 /// `sdpa_full_self_attention_nax` or `_metal`: the output is laid out `[B, qL, H, D]` and read as `[B, H, qL, D]`. On
-/// NAX a head dimension of 256 takes the head-split kernel (`steel_attention_dsplit_`), two simdgroup columns of 128.
+/// NAX head dimensions 192 and 256 take the head-split kernel (`steel_attention_dsplit_`, `wn = 2`); on SIMD 192 also
+/// splits across `wn = 2` so f32 stays under the 32 KiB threadgroup memory limit.
 fn full(tiles: Tiles, q_pre: *Tensor, k_pre: *Tensor, v_pre: *Tensor, scale: f32, causal: bool) Error!*Tensor {
     const q = try copyUnlessLastDense(q_pre);
     defer core.release(q);
@@ -205,11 +237,12 @@ fn full(tiles: Tiles, q_pre: *Tensor, k_pre: *Tensor, v_pre: *Tensor, scale: f32
     defer core.release(v);
 
     const dim: usize = @intCast(q.shape[3]);
-    const split = dim == 256;
+    const is_nax = tiles.bq == nax_tiles.bq;
+    const split = is_nax and (dim == 192 or dim == 256);
     const bq = tiles.bq;
     const bk = tiles.bk;
     const wm: usize = 4;
-    const wn: usize = if (split) dim / 128 else 1;
+    const wn: usize = if (split or (!is_nax and dim == 192)) 2 else 1;
     const b: usize = @intCast(q.shape[0]);
     const h: usize = @intCast(q.shape[1]);
     const q_len: usize = @intCast(q.shape[2]);

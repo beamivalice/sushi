@@ -194,11 +194,15 @@ pub fn streamingIndexLayout(allocator: std.mem.Allocator, model_type: []const u8
     return streamingIndexLayoutWithFirstMoe(allocator, model_type, raw, layers, factsOf(model_type).stub_first_moe, ple_shards);
 }
 
-fn streamingIndexLayoutWithFirstMoe(allocator: std.mem.Allocator, model_type: []const u8, raw: []const u8, layers: u16, first_moe: u16, ple_shards: u16) ?expert_quant.Layout {
-    const layout = expert_quant.layoutFromIndexJsonWithFirstMoe(allocator, model_type, raw, layers, first_moe) orelse return null;
+fn streamingIndexLayoutRange(allocator: std.mem.Allocator, model_type: []const u8, raw: []const u8, layers: u16, first_moe: u16, last_moe_excl: ?u16, ple_shards: u16) ?expert_quant.Layout {
+    const layout = expert_quant.layoutFromIndexJsonRange(allocator, model_type, raw, layers, first_moe, last_moe_excl) orelse return null;
     if (layout != .bf16_fused) return layout;
     if (!fusedPleShardsComplete(allocator, raw, ple_shards)) return null;
     return layout;
+}
+
+fn streamingIndexLayoutWithFirstMoe(allocator: std.mem.Allocator, model_type: []const u8, raw: []const u8, layers: u16, first_moe: u16, ple_shards: u16) ?expert_quant.Layout {
+    return streamingIndexLayoutRange(allocator, model_type, raw, layers, first_moe, null, ple_shards);
 }
 
 fn fusedPleShardsComplete(allocator: std.mem.Allocator, raw: []const u8, ple_shards: u16) bool {
@@ -243,15 +247,19 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
     const geometry = expert_quant.Geometry{
         .layers = @intCast(meta.num_hidden_layers),
         .experts = @intCast(meta.num_experts),
-        .hidden = meta.hidden_size,
+        .hidden = if (meta.expert_hidden > 0) meta.expert_hidden else meta.hidden_size,
         .intermediate = meta.moe_intermediate_size,
         .first_moe_layer = @intCast(meta.first_moe_layer),
+        .last_moe_layer_excl = meta.last_moe_layer_excl,
+        .exl3_n = if (meta.expert_quant_rate) |r| r.n else 64,
+        .exl3_rates = meta.expert_quant_rates,
+        .tile_order = meta.expert_tile_order,
     };
     var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return null;
     defer dir.close(io);
     const raw = dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 * 1024 * 1024)) catch return null;
     defer allocator.free(raw);
-    const layout = streamingIndexLayoutWithFirstMoe(allocator, meta.modelType(), raw, geometry.layers, geometry.first_moe_layer, 128) orelse return null;
+    const layout = streamingIndexLayoutRange(allocator, meta.modelType(), raw, geometry.layers, geometry.first_moe_layer, geometry.last_moe_layer_excl, 128) orelse return null;
     var shards = indexShardSet(io, dir) orelse return null;
     defer freeShardSet(&shards);
     var keys = shards.keyIterator();
@@ -278,13 +286,17 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
             var experts = expert_quant.QuantStore.open(allocator, model_dir, geometry) catch return null;
             experts.deinit();
         },
-        .bf16_individual, .fp8_individual, .mxfp4_split, .mxfp4_individual, .mxfp4_w123 => {
+        .bf16_individual, .bf16_split, .fp8_individual, .mxfp4_split, .mxfp4_individual, .mxfp4_w123 => {
             var experts = expert_quant.QuantStore.openForLayout(allocator, model_dir, geometry, layout) catch return null;
             experts.deinit();
         },
         .exl3_k4 => {
-            const stat = dir.statFile(io, "ngram_table.bin", .{}) catch return null;
-            if (stat.kind != .file) return null;
+            if (factsOf(meta.modelType()).expert_source == .language_model_banks) {
+                const stat = dir.statFile(io, "ngram_table.bin", .{}) catch return null;
+                if (stat.kind != .file) return null;
+            }
+            var experts = expert_quant.QuantStore.openForLayout(allocator, model_dir, geometry, layout) catch return null;
+            experts.deinit();
         },
     }
     return layout;
@@ -1141,6 +1153,8 @@ pub const StubMeta = struct {
     quant_bits: u32 = 0,
     expert_quant_rate: ?expert_quant.expert_exl3.Rate = null,
     expert_quant_codebook: expert_quant.expert_exl3.Codebook = .mul1,
+    expert_quant_rates: ?u128 = null,
+    expert_tile_order: expert_quant.expert_exl3.TileOrder = .pack,
     trunk_quant_rate: ?expert_quant.expert_exl3.Rate = null,
     trunk_quant_codebook: ?expert_quant.expert_exl3.Codebook = null,
     /// The pack carries an `expert_quant` block: its routed experts are already
@@ -1151,8 +1165,10 @@ pub const StubMeta = struct {
     has_mtp: bool = false,
     num_experts: u32 = 0,
     num_experts_per_tok: u32 = 0,
+    expert_hidden: u32 = 0,
     moe_intermediate_size: u32 = 0,
     first_moe_layer: u32 = 0,
+    last_moe_layer_excl: ?u16 = null,
     has_vision: bool = false,
     /// Qwen3-VL-family video input: a `video_token_id` alongside `has_vision`
     /// (video piggybacks the vision tower — see src/qwen_vision.zig).
@@ -1221,18 +1237,29 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
     if (meta.quantized_experts) if (sushi_exl3.parseExpertQuant(root)) |spec| {
         meta.expert_quant_rate = spec.rate;
         meta.expert_quant_codebook = spec.codebook;
+        meta.expert_quant_rates = spec.rates;
+        meta.expert_tile_order = spec.tile_order;
     } else |_| {};
+    if (root.get("expert_tile_order")) |to| {
+        if (to == .string) if (expert_quant.expert_exl3.TileOrder.fromName(to.string)) |ord| {
+            meta.expert_tile_order = ord;
+        };
+    }
     if (root.get("trunk_quant")) |b| if (sushi_exl3.parseQuantBlock(b)) |spec| {
         meta.trunk_quant_rate = spec.rate;
         meta.trunk_quant_codebook = spec.codebook;
     } else |_| {};
     meta.is_moe = cfgU32(root, text_cfg, "num_experts") > 0 or
         cfgU32(root, text_cfg, "num_local_experts") > 0 or
-        cfgU32(root, text_cfg, "n_routed_experts") > 0;
+        cfgU32(root, text_cfg, "n_routed_experts") > 0 or
+        cfgU32(root, text_cfg, "moe_num_experts") > 0;
     meta.num_experts = cfgU32(root, text_cfg, "num_experts");
     if (meta.num_experts == 0) meta.num_experts = cfgU32(root, text_cfg, "n_routed_experts");
     if (meta.num_experts == 0) meta.num_experts = cfgU32(root, text_cfg, "num_local_experts");
+    if (meta.num_experts == 0) meta.num_experts = cfgU32(root, text_cfg, "moe_num_experts");
     meta.num_experts_per_tok = cfgU32(root, text_cfg, "num_experts_per_tok");
+    if (meta.num_experts_per_tok == 0) meta.num_experts_per_tok = cfgU32(root, text_cfg, "moe_top_k");
+    meta.expert_hidden = cfgU32(root, text_cfg, "routed_expert_hidden_size");
     meta.moe_intermediate_size = cfgU32(root, text_cfg, "moe_intermediate_size");
     const mt: []const u8 = if (root.get("model_type")) |v|
         (if (v == .string) v.string else "")
@@ -1246,6 +1273,51 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
         const cfg = text_cfg orelse root;
         const freq = cfg.get("moe_layer_freq") orelse return .{};
         meta.first_moe_layer = denseMoePrefix(freq, meta.num_hidden_layers) catch return .{};
+    } else {
+        const cfg = text_cfg orelse root;
+        const enum_val: ?[]const u8 = if (cfg.get("moe_layers_enum")) |v| (if (v == .string) v.string else null) else null;
+        if (enum_val) |s| {
+            var it = std.mem.tokenizeScalar(u8, s, ',');
+            var first: ?u32 = null;
+            var last: u32 = 0;
+            var valid = true;
+            while (it.next()) |tok| {
+                const idx = std.fmt.parseInt(u32, std.mem.trim(u8, tok, " \t"), 10) catch {
+                    valid = false;
+                    break;
+                };
+                first = if (first) |f| @min(f, idx) else idx;
+                last = @max(last, idx);
+            }
+            if (valid) if (first) |f| {
+                meta.first_moe_layer = f;
+                if (last + 1 <= meta.num_hidden_layers and last + 1 <= std.math.maxInt(u16))
+                    meta.last_moe_layer_excl = @intCast(last + 1);
+            };
+        } else if (cfg.get("moe_layer_list")) |v| {
+            if (v == .array) {
+                var first: ?u32 = null;
+                var last: u32 = 0;
+                var valid = true;
+                for (v.array.items) |item| {
+                    if (item != .integer) {
+                        valid = false;
+                        break;
+                    }
+                    const idx = std.math.cast(u32, item.integer) orelse {
+                        valid = false;
+                        break;
+                    };
+                    first = if (first) |f| @min(f, idx) else idx;
+                    last = @max(last, idx);
+                }
+                if (valid) if (first) |f| {
+                    meta.first_moe_layer = f;
+                    if (last + 1 <= meta.num_hidden_layers and last + 1 <= std.math.maxInt(u16))
+                        meta.last_moe_layer_excl = @intCast(last + 1);
+                };
+            }
+        }
     }
     // Vision: a `vision_config` block on a non-`_text` arch (the `_text` guard
     // skips text-only quantized checkpoints with a vestigial block).
@@ -2438,4 +2510,100 @@ test "discoverModels skips malformed models--* HF cache directories instead of s
     var res = try discoverModels(io, a, hf_abs);
     defer res.deinit();
     try std.testing.expectEqual(@as(usize, 0), res.models.len);
+}
+
+test "parseStubMeta falls back to moe_layer_list when moe_layers_enum is absent" {
+    const json =
+        \\{"model_type":"step5_vl","vision_config":{},"text_config":{
+        \\  "vocab_size":512,"hidden_size":64,"num_hidden_layers":8,
+        \\  "moe_num_experts":4,"moe_top_k":2,"moe_intermediate_size":32,
+        \\  "moe_layer_list":[5,3,6,4]
+        \\}}
+    ;
+    const m = parseStubMeta(std.testing.allocator, json, false);
+    try std.testing.expect(m.found);
+    try std.testing.expectEqualStrings("step5_vl", m.modelType());
+    try std.testing.expectEqual(@as(u32, 3), m.first_moe_layer);
+    try std.testing.expectEqual(@as(?u16, 7), m.last_moe_layer_excl);
+    try std.testing.expect(m.has_vision);
+}
+
+test "streamingIndexComplete accepts Step-5 pair_major STQ pack without ngram_table.bin" {
+    try test_note.needArchs(&.{"step5"});
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "step5-stq");
+    var dir = try tmp.dir.openDir(io, "step5-stq", .{ .iterate = true });
+    defer dir.close(io);
+
+    // Minimal valid Step-5 pair_major STQ shard for layers 1..3 (first_moe_layer=1, last_moe_layer_excl=3, 4 layers total).
+    // hidden=32, intermediate=32, experts=2, k=2 (n=32), pair_major trellis_pm shape [2, 2, 2, 32] U16 = 512 bytes, suh/svh [2, 32] F16 = 128 bytes.
+    const cfg =
+        \\{"model_type":"step5_vl","vision_config":{},"text_config":{
+        \\  "vocab_size":256,"hidden_size":32,"num_hidden_layers":4,
+        \\  "moe_num_experts":2,"moe_top_k":1,"moe_intermediate_size":32,
+        \\  "moe_layer_list":[1,2]
+        \\},
+        \\"expert_quant":{"format":"stq","k":2,"codebook":"pair1","window":16,"codebook_table":"pair1-w16-v1","codebook_digest":"c089b4eb","tile_order":"pair_major"}}
+    ;
+    try dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg });
+
+    var header: std.ArrayList(u8) = .empty;
+    defer header.deinit(a);
+    var index: std.ArrayList(u8) = .empty;
+    defer index.deinit(a);
+    try header.append(a, '{');
+    try index.appendSlice(a, "{\"weight_map\":{");
+    var at: u64 = 0;
+    var first = true;
+    for ([_]u16{ 1, 2 }) |l| {
+        for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }) |proj| {
+            const specs = [_]struct { suffix: []const u8, dtype: []const u8, shape: []const u8, bytes: u64 }{
+                .{ .suffix = "g0.trellis_pm", .dtype = "U16", .shape = "[2,2,2,32]", .bytes = 2 * 2 * 2 * 32 * 2 },
+                .{ .suffix = "g0.suh", .dtype = "F16", .shape = "[2,32]", .bytes = 2 * 32 * 2 },
+                .{ .suffix = "g0.svh", .dtype = "F16", .shape = "[2,32]", .bytes = 2 * 32 * 2 },
+            };
+            for (specs) |sp| {
+                var key_buf: [160]u8 = undefined;
+                const key = try std.fmt.bufPrint(&key_buf, "model.layers.{d}.mlp.switch_mlp.{s}.{s}", .{ l, proj, sp.suffix });
+                const h_entry = try std.fmt.allocPrint(a, "{s}\"{s}\":{{\"dtype\":\"{s}\",\"shape\":{s},\"data_offsets\":[{d},{d}]}}", .{
+                    if (first) "" else ",", key, sp.dtype, sp.shape, at, at + sp.bytes,
+                });
+                defer a.free(h_entry);
+                try header.appendSlice(a, h_entry);
+                const i_entry = try std.fmt.allocPrint(a, "{s}\"{s}\":\"model.safetensors\"", .{
+                    if (first) "" else ",", key,
+                });
+                defer a.free(i_entry);
+                try index.appendSlice(a, i_entry);
+                at += sp.bytes;
+                first = false;
+            }
+        }
+    }
+    try header.append(a, '}');
+    try index.appendSlice(a, "}}");
+
+    const file_bytes = try a.alloc(u8, 8 + header.items.len + @as(usize, @intCast(at)));
+    defer a.free(file_bytes);
+    std.mem.writeInt(u64, file_bytes[0..8], header.items.len, .little);
+    @memcpy(file_bytes[8 .. 8 + header.items.len], header.items);
+    @memset(file_bytes[8 + header.items.len ..], 0);
+    try dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = file_bytes });
+    try dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index.items });
+
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+    const pack_abs = try std.fmt.allocPrint(a, "{s}/step5-stq", .{root_abs});
+    defer a.free(pack_abs);
+
+    // No ngram_table.bin present — Step-5 STQ must still discover as complete .exl3_k4.
+    try std.testing.expectEqual(expert_quant.Layout.exl3_k4, streamingIndexComplete(io, a, pack_abs).?);
+    var res = try discoverModels(io, a, root_abs);
+    defer res.deinit();
+    try std.testing.expectEqual(@as(usize, 1), res.models.len);
+    try std.testing.expectEqualStrings("step5_vl", res.models[0].model_type);
+    try std.testing.expect(res.models[0].streaming_index_complete);
 }

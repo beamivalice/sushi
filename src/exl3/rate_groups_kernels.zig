@@ -53,7 +53,7 @@ fn retile(alloc: std.mem.Allocator, src: []const u8) ![]u8 {
 /// projections unrolled: a switch inside its projection loop kept the loop rolled, +40% at 21 cases.
 pub fn mixedSource(alloc: std.mem.Allocator, kind: Kind, classes: []const RateClass, limit: c_int, tile_major: bool) ![:0]u8 {
     const down = kind.isDown();
-    const clamped = if (kind == .down and limit > 0) try clampSwiglu(alloc, src_fused.DOWN_FUSED_SOURCE, limit) else null;
+    const clamped = if (kind == .down and limit != 0) try clampSwiglu(alloc, src_fused.DOWN_FUSED_SOURCE, limit) else null;
     defer if (clamped) |c| alloc.free(c);
     const base: []const u8 = clamped orelse switch (kind) {
         .pair, .pair_split => src_fused.PAIR_GEMV_SOURCE,
@@ -141,24 +141,44 @@ pub fn mixedSource(alloc: std.mem.Allocator, kind: Kind, classes: []const RateCl
     return out.toOwnedSliceSentinel(alloc, 0);
 }
 
-/// The fused mid with the gate capped at `limit` and the up branch clipped to +-limit, after their output scales.
+/// The fused mid with clamped SwiGLU after output scales: `limit > 0` caps gate pre-SiLU (`silu(min(g, L)) * clamp(u, -L, L)`),
+/// `limit < 0` caps post-SiLU (`min(silu(g), -L) * clamp(u, L, -L)`).
 pub fn clampSwiglu(alloc: std.mem.Allocator, src: []const u8, limit: c_int) ![]u8 {
     var out = try alloc.dupe(u8, src);
-    for ([_]u8{ 'g', 'u' }) |which| for (0..4) |k| {
-        var head_buf: [32]u8 = undefined;
-        const head = try std.fmt.bufPrint(&head_buf, "const float {c}{d} = ", .{ which, k });
-        const at = std.mem.indexOf(u8, out, head) orelse return error.RateGroupSourceAnchor;
-        const end = std.mem.indexOfScalarPos(u8, out, at, ';') orelse return error.RateGroupSourceAnchor;
-        const rhs = out[at + head.len .. end];
-        const wrapped = if (which == 'g')
-            try std.fmt.allocPrint(alloc, "{s}min({s}, {d}.0f)", .{ head, rhs, limit })
-        else
-            try std.fmt.allocPrint(alloc, "{s}clamp({s}, -{d}.0f, {d}.0f)", .{ head, rhs, limit, limit });
-        defer alloc.free(wrapped);
-        const next = try replaceOnce(alloc, out, out[at..end], wrapped);
-        alloc.free(out);
-        out = next;
-    };
+    if (limit > 0) {
+        for ([_]u8{ 'g', 'u' }) |which| for (0..4) |k| {
+            var head_buf: [32]u8 = undefined;
+            const head = try std.fmt.bufPrint(&head_buf, "const float {c}{d} = ", .{ which, k });
+            const at = std.mem.indexOf(u8, out, head) orelse return error.RateGroupSourceAnchor;
+            const end = std.mem.indexOfScalarPos(u8, out, at, ';') orelse return error.RateGroupSourceAnchor;
+            const rhs = out[at + head.len .. end];
+            const wrapped = if (which == 'g')
+                try std.fmt.allocPrint(alloc, "{s}min({s}, {d}.0f)", .{ head, rhs, limit })
+            else
+                try std.fmt.allocPrint(alloc, "{s}clamp({s}, -{d}.0f, {d}.0f)", .{ head, rhs, limit, limit });
+            defer alloc.free(wrapped);
+            const next = try replaceOnce(alloc, out, out[at..end], wrapped);
+            alloc.free(out);
+            out = next;
+        };
+    } else if (limit < 0) {
+        const mag = @abs(limit);
+        for ([_][]const u8{ "silu", "u" }) |which| for (0..4) |k| {
+            var head_buf: [32]u8 = undefined;
+            const head = try std.fmt.bufPrint(&head_buf, "const float {s}{d} = ", .{ which, k });
+            const at = std.mem.indexOf(u8, out, head) orelse return error.RateGroupSourceAnchor;
+            const end = std.mem.indexOfScalarPos(u8, out, at, ';') orelse return error.RateGroupSourceAnchor;
+            const rhs = out[at + head.len .. end];
+            const wrapped = if (which[0] == 's')
+                try std.fmt.allocPrint(alloc, "{s}min({s}, {d}.0f)", .{ head, rhs, mag })
+            else
+                try std.fmt.allocPrint(alloc, "{s}clamp({s}, -{d}.0f, {d}.0f)", .{ head, rhs, mag, mag });
+            defer alloc.free(wrapped);
+            const next = try replaceOnce(alloc, out, out[at..end], wrapped);
+            alloc.free(out);
+            out = next;
+        };
+    }
     return out;
 }
 
@@ -777,12 +797,14 @@ pub const MID_PLANES_MULTI_SOURCE: [:0]const u8 =
     \\  float u2 = (s0 - s2) * sc * shu.z;
     \\  float u3 = (s1 - s3) * sc * shu.w;
     \\  if constexpr (CLAMP_LIMIT > 0) {
-    \\    g0 = min(g0, float(CLAMP_LIMIT)); g1 = min(g1, float(CLAMP_LIMIT));
-    \\    g2 = min(g2, float(CLAMP_LIMIT)); g3 = min(g3, float(CLAMP_LIMIT));
-    \\    u0 = clamp(u0, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
-    \\    u1 = clamp(u1, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
-    \\    u2 = clamp(u2, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
-    \\    u3 = clamp(u3, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\    if constexpr (CLAMP_LIMIT <= 128) {
+    \\      g0 = min(g0, float(CLAMP_LIMIT)); g1 = min(g1, float(CLAMP_LIMIT));
+    \\      g2 = min(g2, float(CLAMP_LIMIT)); g3 = min(g3, float(CLAMP_LIMIT));
+    \\      u0 = clamp(u0, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\      u1 = clamp(u1, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\      u2 = clamp(u2, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\      u3 = clamp(u3, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\    }
     \\  }
     \\  const float ysig0 = 1 / (1 + exp(abs(g0)));
     \\  const float ysig1 = 1 / (1 + exp(abs(g1)));
@@ -792,10 +814,19 @@ pub const MID_PLANES_MULTI_SOURCE: [:0]const u8 =
     \\  const float sig1 = (g1 < 0) ? ysig1 : 1 - ysig1;
     \\  const float sig2 = (g2 < 0) ? ysig2 : 1 - ysig2;
     \\  const float sig3 = (g3 < 0) ? ysig3 : 1 - ysig3;
-    \\  const float silu0 = g0 * sig0;
-    \\  const float silu1 = g1 * sig1;
-    \\  const float silu2 = g2 * sig2;
-    \\  const float silu3 = g3 * sig3;
+    \\  float silu0 = g0 * sig0;
+    \\  float silu1 = g1 * sig1;
+    \\  float silu2 = g2 * sig2;
+    \\  float silu3 = g3 * sig3;
+    \\  if constexpr (CLAMP_LIMIT > 256) {
+    \\    const float plim = float(CLAMP_LIMIT - 256);
+    \\    silu0 = min(silu0, plim); silu1 = min(silu1, plim);
+    \\    silu2 = min(silu2, plim); silu3 = min(silu3, plim);
+    \\    u0 = clamp(u0, -plim, plim);
+    \\    u1 = clamp(u1, -plim, plim);
+    \\    u2 = clamp(u2, -plim, plim);
+    \\    u3 = clamp(u3, -plim, plim);
+    \\  }
     \\  const float h0 = silu0 * u0;
     \\  const float h1 = silu1 * u1;
     \\  const float h2 = silu2 * u2;
@@ -880,12 +911,14 @@ pub const SHARED_MID_MULTI_SOURCE: [:0]const u8 =
     \\  float u2 = float(bfloat16_t((s0 - s2) * sc * shu.z));
     \\  float u3 = float(bfloat16_t((s1 - s3) * sc * shu.w));
     \\  if constexpr (CLAMP_LIMIT > 0) {
-    \\    g0 = min(g0, float(CLAMP_LIMIT)); g1 = min(g1, float(CLAMP_LIMIT));
-    \\    g2 = min(g2, float(CLAMP_LIMIT)); g3 = min(g3, float(CLAMP_LIMIT));
-    \\    u0 = clamp(u0, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
-    \\    u1 = clamp(u1, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
-    \\    u2 = clamp(u2, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
-    \\    u3 = clamp(u3, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\    if constexpr (CLAMP_LIMIT <= 128) {
+    \\      g0 = min(g0, float(CLAMP_LIMIT)); g1 = min(g1, float(CLAMP_LIMIT));
+    \\      g2 = min(g2, float(CLAMP_LIMIT)); g3 = min(g3, float(CLAMP_LIMIT));
+    \\      u0 = clamp(u0, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\      u1 = clamp(u1, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\      u2 = clamp(u2, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\      u3 = clamp(u3, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\    }
     \\  }
     \\  const float ysig0 = 1 / (1 + exp(abs(g0)));
     \\  const float ysig1 = 1 / (1 + exp(abs(g1)));
@@ -895,10 +928,19 @@ pub const SHARED_MID_MULTI_SOURCE: [:0]const u8 =
     \\  const float sig1 = (g1 < 0) ? ysig1 : 1 - ysig1;
     \\  const float sig2 = (g2 < 0) ? ysig2 : 1 - ysig2;
     \\  const float sig3 = (g3 < 0) ? ysig3 : 1 - ysig3;
-    \\  const float silu0 = g0 * sig0;
-    \\  const float silu1 = g1 * sig1;
-    \\  const float silu2 = g2 * sig2;
-    \\  const float silu3 = g3 * sig3;
+    \\  float silu0 = g0 * sig0;
+    \\  float silu1 = g1 * sig1;
+    \\  float silu2 = g2 * sig2;
+    \\  float silu3 = g3 * sig3;
+    \\  if constexpr (CLAMP_LIMIT > 256) {
+    \\    const float plim = float(CLAMP_LIMIT - 256);
+    \\    silu0 = min(silu0, plim); silu1 = min(silu1, plim);
+    \\    silu2 = min(silu2, plim); silu3 = min(silu3, plim);
+    \\    u0 = clamp(u0, -plim, plim);
+    \\    u1 = clamp(u1, -plim, plim);
+    \\    u2 = clamp(u2, -plim, plim);
+    \\    u3 = clamp(u3, -plim, plim);
+    \\  }
     \\  const float h0 = float(bfloat16_t(silu0 * u0));
     \\  const float h1 = float(bfloat16_t(silu1 * u1));
     \\  const float h2 = float(bfloat16_t(silu2 * u2));

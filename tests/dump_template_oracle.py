@@ -234,6 +234,7 @@ BUILTIN_CASES = [
     ('filter format', "{{ '%s-%d-%r'|format('a', 5, 'q') }} {{ '%(k)s'|format(k='v') }} {{ '%.2f%%'|format(1.5) }}", {}),
     ('filter format', "{{ '%.2f|%.0f|%f'|format(2.675, 0.5, 123456789.125) }}", {}),
     ('filter format', "{{ '<b>%s</b>'|safe|format('<') }} {{ '<%s>'|format('<') }}", {}),
+    ('filter fromjson', """{% set obj = '{"a": [1, 2], "b": true, "c": null}'|fromjson %}{{ obj.a[1] }} {{ obj.b }} {{ obj.c }}""", {}),
     ('filter indent', "{{ 'a\\nb\\n\\nc'|indent }}|{{ 'a\\nb\\n\\nc'|indent(2, true, true) }}|{{ 'a\\nb'|indent('> ') }}", {}),
     ('filter int', "{{ '42'|int }} {{ 3.9|int }} {{ 'x'|int }} {{ 'x'|int(7) }} {{ '0x1A'|int(base=16) }} {{ '2.5'|int }} {{ true|int }}", {}),
     ('filter int', "{{ '99999999999999999999'|int }}", {}),

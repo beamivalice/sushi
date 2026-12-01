@@ -120,9 +120,9 @@ pub fn headDrafterName(lm: *const LoadedModel) []const u8 {
     return if (lm.mtp) |head| @tagName(head.kind()) else "mtp";
 }
 
-/// A block drafter (DSpark, DFly2) verifies each row under that row's grammar mask.
+/// A block drafter (DSpark, DFly2) or Step-5 MTP-3 drafter verifies each row under that row's grammar mask.
 pub fn rowMaskedDrafter(lm: *LoadedModel) bool {
-    return if (lm.mtp) |head| head.kind().blockDrafter() else false;
+    return if (lm.mtp) |head| head.usesDrafterRounds() else false;
 }
 
 /// `--max-mtp-ctx` admission: MTP is refused past the operator's context ceiling.

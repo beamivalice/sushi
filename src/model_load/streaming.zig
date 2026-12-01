@@ -40,7 +40,7 @@ pub fn streamedHeadSupportedFromCatalog(io: std.Io, allocator: std.mem.Allocator
     const scope = catalog.enter();
     defer scope.end();
     const geometry = config.expertGeometry();
-    const layout = expert_store_mod.streamingLayoutOfCatalog(catalog, config.model_type, geometry.layers, geometry.first_moe_layer) catch return false;
+    const layout = expert_store_mod.streamingLayoutOfCatalogRange(catalog, config.model_type, geometry.layers, geometry.first_moe_layer, geometry.last_moe_layer_excl) catch return false;
     if (!settings.headLayoutSupported(config, layout)) return false;
     return arch_load.shipsHead(io, allocator, config, catalog.dir_path) orelse true;
 }
@@ -52,7 +52,7 @@ pub fn streamedHeadSupportedAt(io: std.Io, allocator: std.mem.Allocator, config:
     const span = load_clock.beginCatalog();
     defer span.end();
     const geometry = config.expertGeometry();
-    const layout = expert_plan.quant.streamingLayoutOfDir(allocator, io, config.model_type, model_dir, geometry.layers, geometry.first_moe_layer) catch return false;
+    const layout = expert_plan.quant.streamingLayoutOfDirRange(allocator, io, config.model_type, model_dir, geometry.layers, geometry.first_moe_layer, geometry.last_moe_layer_excl) catch return false;
     if (!settings.headLayoutSupported(config, layout)) return false;
     return arch_load.shipsHead(io, allocator, config, model_dir) orelse true;
 }
@@ -203,7 +203,7 @@ pub fn computeStreamingGeometry(
     var geometry = config.expertGeometry();
     if (config.drop_expert != 0 and !admission.expertStream(config).drop_expert) return error.LaunchFlagUnsupported;
     var streamed = config.*;
-    streamed.expert_layout = try expert_store_mod.streamingLayoutOfCatalog(catalog, config.model_type, geometry.layers, geometry.first_moe_layer);
+    streamed.expert_layout = try expert_store_mod.streamingLayoutOfCatalogRange(catalog, config.model_type, geometry.layers, geometry.first_moe_layer, geometry.last_moe_layer_excl);
     var drop: ?expert_usage.Drop = if (config.drop_expert == 0) null else expert_store_mod.loadDropFromCatalog(allocator, catalog, geometry, streamed.expert_layout, config.expertDropRequest()) catch |err| {
         log.err("{s}\n", .{expert_usage.describe(err)});
         return error.ExpertDropRefused;

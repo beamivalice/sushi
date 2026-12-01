@@ -75,7 +75,7 @@ pub const ExpertStore = struct {
 
     pub fn hasExpertLayer(self: *const ExpertStore, layer: u16) bool {
         if (self.quantized) |*q| return q.hasExpertLayer(layer);
-        return layer < self.geometry.layers and layer >= self.geometry.first_moe_layer;
+        return self.geometry.isMoeLayer(layer);
     }
 
     pub fn componentPresent(self: *const ExpertStore, ci: usize) bool {
@@ -154,7 +154,9 @@ pub const ExpertStore = struct {
 
     pub fn openFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, geometry: Geometry) !ExpertStore {
         if (geometry.drop_n != 0) return error.ExpertDropUnsupported;
-        if (geometry.layers == 0 or geometry.experts == 0 or geometry.hidden == 0 or geometry.intermediate == 0) return error.InvalidExpertGeometry;
+        const moe_end = geometry.moeEnd();
+        if (geometry.layers == 0 or geometry.experts == 0 or geometry.hidden == 0 or geometry.intermediate == 0 or
+            moe_end > geometry.layers or geometry.first_moe_layer > moe_end) return error.InvalidExpertGeometry;
         if (!catalog.has_index) return if (catalog.index_raw != null) error.InvalidSafetensorsIndex else error.FileNotFound;
         const weight_map = &catalog.weight_map;
 
@@ -191,7 +193,7 @@ pub const ExpertStore = struct {
 
         var key_buf: [192]u8 = undefined;
         @memset(spans, .{ .file = 0, .offset = 0, .len = 0 });
-        for (geometry.first_moe_layer..geometry.layers) |layer_usize| {
+        for (geometry.first_moe_layer..moe_end) |layer_usize| {
             const layer: u16 = @intCast(layer_usize);
             const gate_key = std.fmt.bufPrint(&key_buf, "{s}{d}.mlp.experts.gate_up_proj", .{ geometry.fused_prefix, layer }) catch return error.InvalidExpertGeometry;
             const gate_shard = weight_map.get(gate_key) orelse return error.MissingExpertTensor;
@@ -253,7 +255,9 @@ pub const ExpertStore = struct {
     }
 
     pub fn readExpert(self: *const ExpertStore, layer: u16, expert: u16, dst: []u8) !void {
+        if (self.quantized) |*q| return q.readExpert(layer, expert, dst);
         if (layer >= self.geometry.layers or expert >= self.geometry.experts) return error.ExpertOutOfRange;
+        if (!self.hasExpertLayer(layer)) return error.ExpertLayerAbsent;
         const gate = self.span(layer, expert, .gate_up);
         const down = self.span(layer, expert, .down);
         if (dst.len != gate.len + down.len) return error.InvalidExpertRead;

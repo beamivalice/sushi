@@ -159,9 +159,10 @@ fn get(v: mlx.mlx_vector_array, i: usize) !mlx.mlx_array {
 }
 
 /// `moeClampedWithShared` with the shared expert `sh` folded in: the routed sum plus the shared expert's bf16 output,
-/// in `x`'s shape. Null where the chain or the shared kernels do not serve the inputs; nothing has run then.
+/// in `x`'s shape. `limit > 0` clamps pre-SiLU (`1..128`); `limit < 0` clamps post-SiLU (`-128..-1`, magnitude `-limit`).
+/// Null where the chain or the shared kernels do not serve the inputs; nothing has run then.
 pub fn moeClampedSharedFolded(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, limit: c_int, sh: Shared) !?mlx.mlx_array {
-    if (!mlx.streamIsGpu(s) or !dec.codebook.servesLaneFastPaths() or limit != 10 or mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_ndim(x) != 3) return null;
+    if (!mlx.streamIsGpu(s) or !dec.codebook.servesLaneFastPaths() or limit == 0 or limit < -128 or limit > 128 or mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_ndim(x) != 3) return null;
     const xs = mlx.getShape(x);
     const ix = mlx.getShape(inds);
     if (mlx.mlx_array_strides(x)[2] != 1 or xs[0] != 1 or xs[1] != 1 or ix.len != 3 or ix[0] != 1 or ix[1] != 1 or ix[2] <= 0 or ix[2] > kernels.REDUCE_MAX_TOPK) return null;
@@ -243,7 +244,12 @@ pub fn moeClampedSharedFolded(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Ba
 /// shared row is the one-token kernels' bytes, which are the rows kernels'. Null where the chain or the shared kernels do
 /// not serve the inputs; nothing has run then.
 pub fn moeLayoutSharedFolded(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Bank, indices: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, sh: Shared) !?mlx.mlx_array {
-    if (!mlx.streamIsGpu(s) or !dec.codebook.servesLaneFastPaths() or mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_ndim(x) != 3) return null;
+    return moeLayoutSharedFoldedWithLimit(s, x, bank, indices, scores, dec, 10, sh);
+}
+
+/// `moeLayoutSharedFolded` with an explicit signed SwiGLU clamp `limit` (`1..128` pre-SiLU, `-128..-1` post-SiLU).
+pub fn moeLayoutSharedFoldedWithLimit(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Bank, indices: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, limit: c_int, sh: Shared) !?mlx.mlx_array {
+    if (!mlx.streamIsGpu(s) or !dec.codebook.servesLaneFastPaths() or limit == 0 or limit < -128 or limit > 128 or mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_ndim(x) != 3) return null;
     const xs = mlx.getShape(x);
     const ix = mlx.getShape(indices);
     if (mlx.mlx_array_strides(x)[2] != 1 or xs[0] != 1 or xs[1] < 2 or xs[1] > 8 or ix.len != 3 or ix[0] != 1 or ix[1] != xs[1] or ix[2] != 8) return null;
@@ -293,7 +299,7 @@ pub fn moeLayoutSharedFolded(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Ban
     const mid = try get(pair_ov, 2);
     defer _ = mlx.mlx_array_free(mid);
 
-    const middle = try kernels.Group2Support.lane_middle(s, ig, iu, bank.gate.svh, bank.up.svh, bank.down.suh, ids, inter, nslots, 10);
+    const middle = try kernels.Group2Support.lane_middle(s, ig, iu, bank.gate.svh, bank.up.svh, bank.down.suh, ids, inter, nslots, limit);
     defer _ = mlx.mlx_array_free(middle);
 
     key.stage = .down;

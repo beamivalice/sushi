@@ -40,8 +40,8 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
     try arch_config.parseDir(&config, allocator, model_dir);
     if (config.supportsExpertStreaming()) {
         const layers: u16 = std.math.cast(u16, config.num_hidden_layers) orelse return error.InvalidQwen4ConfigField;
-        const first_moe: u16 = @intCast(config.first_k_dense_replace);
-        if (expert_quant.layoutOfDirWithFirstMoe(allocator, io, config.model_type, model_dir, layers, first_moe)) |layout| {
+        const geo = config.expertGeometry();
+        if (expert_quant.layoutOfDirRange(allocator, io, config.model_type, model_dir, layers, geo.first_moe_layer, geo.last_moe_layer_excl)) |layout| {
             config.expert_layout = layout;
             if (layout == .mxfp4_individual) {
                 config.quant_mode = .mxfp4;
@@ -438,7 +438,9 @@ pub fn parseConfigFromJsonFor(allocator: std.mem.Allocator, content: []const u8,
     if (cfgField(cfg_obj, "head_dim")) |v| config.head_dim = try cfgInt(u32, v);
     if (cfgField(cfg_obj, "max_position_embeddings")) |v| config.max_position_embeddings = try cfgInt(u32, v);
     if (cfgField(cfg_obj, "rms_norm_eps")) |v| config.rms_norm_eps = try cfgF32(v);
-    if (cfgField(cfg_obj, "rope_theta")) |v| config.rope_theta = try cfgF32(v);
+    if (cfgField(cfg_obj, "rope_theta")) |v| if (v == .integer or v == .float) {
+        config.rope_theta = try cfgF32(v);
+    };
     if (cfgField(cfg_obj, "query_pre_attn_scalar")) |v| config.query_pre_attn_scalar = try cfgInt(u32, v);
 
     // MoE fields (guard against JSON null values)

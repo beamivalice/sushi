@@ -101,15 +101,44 @@ fn moeOutput(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_arra
     return moeOutputClamped(s, x, bank, inds, scores, dec, verify_rows, out_dtype, shared, shared_gate, 0);
 }
 
-/// GLM's gate is upper-clamped and its up branch is symmetrically clamped,
-/// before SwiGLU and the down projection. Packed expert rates remain 2–4 bpw.
+/// SwiGLU clamp placement: pre-SiLU (`silu(min(g, L)) * clamp(u, -L, L)`) or post-SiLU
+/// (`min(silu(g), L) * clamp(u, -L, L)`).
+pub const ClampMode = enum { pre_silu, post_silu };
+
+/// Encodes `(mode, limit)` as the signed `CLAMP_LIMIT` kernel argument: `> 0` pre-SiLU,
+/// `< 0` post-SiLU (magnitude `-limit`), `0` unclamped.
+pub fn signedClampLimit(mode: ClampMode, limit: c_int) !c_int {
+    if (limit <= 0 or limit > 128) return error.InvalidExl3Clamp;
+    return switch (mode) {
+        .pre_silu => limit,
+        .post_silu => -limit,
+    };
+}
+
+/// Gate is upper-clamped before SiLU and up is symmetrically clamped (`silu(min(g, limit)) * clamp(u, -limit, limit)`).
+/// Packed expert rates remain 2–4 bpw.
 pub fn moeClamped(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, limit: c_int) !mlx.mlx_array {
     return moeClampedWithShared(s, x, bank, inds, scores, dec, limit, null);
 }
 
 /// A decode row may fold an already computed shared expert (same dtype and size as the output) into the finish reduce.
 pub fn moeClampedWithShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, limit: c_int, shared: ?mlx.mlx_array) !mlx.mlx_array {
-    if (limit <= 0 or limit > 128) return error.InvalidExl3Clamp;
+    const signed = try signedClampLimit(.pre_silu, limit);
+    return moeClampedValidated(s, x, bank, inds, scores, dec, signed, shared);
+}
+
+/// Gate is upper-clamped AFTER SiLU and up is symmetrically clamped (`min(silu(g), limit) * clamp(u, -limit, limit)`).
+pub fn moePostSiluClamped(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, limit: c_int) !mlx.mlx_array {
+    return moePostSiluClampedWithShared(s, x, bank, inds, scores, dec, limit, null);
+}
+
+/// `moePostSiluClamped` with an optional pre-computed shared expert folded into a decode row's finish reduce.
+pub fn moePostSiluClampedWithShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, limit: c_int, shared: ?mlx.mlx_array) !mlx.mlx_array {
+    const signed = try signedClampLimit(.post_silu, limit);
+    return moeClampedValidated(s, x, bank, inds, scores, dec, signed, shared);
+}
+
+fn moeClampedValidated(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, signed_limit: c_int, shared: ?mlx.mlx_array) !mlx.mlx_array {
     const sh = mlx.getShape(x);
     const ix = mlx.getShape(inds);
     if (sh.len != 3 or ix.len != 3 or sh[0] <= 0 or sh[1] <= 0 or sh[0] != ix[0] or sh[1] != ix[1] or ix[2] <= 0 or ix[2] > kernels.REDUCE_MAX_TOPK) return error.BadExl3Shape;
@@ -128,7 +157,7 @@ pub fn moeClampedWithShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, ind
     try validateClampedProjection(bank.gate, gs[0], sh[2], width);
     try validateClampedProjection(bank.up, gs[0], sh[2], width);
     try validateClampedProjection(bank.down, gs[0], width, sh[2]);
-    return moeOutputClamped(s, x, bank, inds, scores, dec, false, mlx.mlx_array_dtype(x), shared, null, limit);
+    return moeOutputClamped(s, x, bank, inds, scores, dec, false, mlx.mlx_array_dtype(x), shared, null, signed_limit);
 }
 
 pub fn validateClampedProjection(p: Proj, experts: c_int, input: c_int, output: c_int) !void {
@@ -172,7 +201,7 @@ fn moeOutputClamped(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.m
     const g = bank.gate;
     const u = bank.up;
     const d = bank.down;
-    const y = if (limit > 0)
+    const y = if (limit != 0)
         try kernels.moeSwigluClampedWithShared(s, x2, g.trellis, g.suh, g.svh, u.trellis, u.suh, u.svh, d.trellis, d.suh, d.svh, slots_u, sc, K, limit, xd, shared)
     else if (rows <= kernels.DECODE_ROWS_MAX or verify_rows)
         if (mlx.getShape(g.trellis)[3] == mlx.getShape(u.trellis)[3])

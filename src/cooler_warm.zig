@@ -238,7 +238,7 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
     // A repeated span: a model continues it, so its drafts are accepted and the round shapes acceptance unlocks (prompt
     // lookup, a two-chunk round) run in the long request.
     for (ids, 0..) |*t, i| t.* = @intCast((1000 + 7 * (i % 61)) % c.vocab_size);
-    const dspark = if (drafter) |d| d.kind().blockDrafter() else false;
+    const dspark = if (drafter) |d| d.usesDrafterRounds() else false;
     const spec: Spec = .{ .drafter = if (dspark) null else drafter, .drafter_on = dspark, .chunk = chunk };
     // Clamp streamed expert routes on the host to already-cached slots across every warm stage except the
     // billed `longest` request below, eliminating throwaway SSD expert fills while preserving exact GPU graphs.

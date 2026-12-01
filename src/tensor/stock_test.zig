@@ -260,16 +260,20 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
     // attention.zig: SIMD & NAX full attention + vector & 2-pass attention
     for (floats) |t| {
         check.fmt("steel_attention_{s}_bq32_bk32_bd64_bv64_wm4_wn1_mask{s}", .{ t, t });
+        check.fmt("steel_attention_{s}_bq32_bk32_bd96_bv96_wm4_wn1_mask{s}", .{ t, t });
+        check.fmt("steel_attention_{s}_bq32_bk16_bd192_bv192_wm4_wn2_mask{s}", .{ t, t });
         check.fmt("steel_attention_{s}_bq64_bk32_bd64_bv64_wm4_wn1_mask{s}", .{ t, t });
+        check.fmt("steel_attention_{s}_bq64_bk32_bd96_bv96_wm4_wn1_mask{s}", .{ t, t });
+        check.fmt("steel_attention_dsplit_{s}_bq64_bk32_bd192_bv192_wm4_wn2_mask{s}", .{ t, t });
         check.fmt("steel_attention_dsplit_{s}_bq64_bk32_bd256_bv256_wm4_wn2_mask{s}", .{ t, t });
     }
     for (c_floats) |ct| {
-        for ([_]usize{ 64, 96, 128, 256 }) |d| {
+        for ([_]usize{ 64, 96, 128, 192, 256 }) |d| {
             check.fmt("sdpa_vector_{s}_{d}_{d}", .{ ct, d, d });
             check.fmt("sdpa_vector_2pass_1_{s}_{d}_{d}", .{ ct, d, d });
             check.fmt("sdpa_vector_2pass_2_{s}_{d}", .{ ct, d });
         }
-        for ([_][2]usize{ .{ 8, 64 }, .{ 8, 128 }, .{ 12, 128 }, .{ 16, 128 } }) |gd| {
+        for ([_][2]usize{ .{ 8, 64 }, .{ 8, 128 }, .{ 12, 128 }, .{ 16, 128 }, .{ 16, 192 } }) |gd| {
             check.fmt("sdpa_vector_2pass_1_gqa_{d}_{s}_{d}_{d}", .{ gd[0], ct, gd[1], gd[1] });
         }
     }
@@ -3537,6 +3541,10 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
     };
     try testing.expect(catalog.resolve("sushi_exl3_clamped_middle_down", &cmd_ins, &.{.float16}, &cmd_ok, &res));
     try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    var cmd_post = cmd_ok;
+    cmd_post[4] = .{ .name = "CLAMP_LIMIT", .value = .{ .int = 256 + 7 } };
+    try testing.expect(catalog.resolve("sushi_exl3_clamped_middle_down", &cmd_ins, &.{.float16}, &cmd_post, &res));
+    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
     var cmd_bad = cmd_ok;
     cmd_bad[2] = .{ .name = "IDIM", .value = .{ .int = exl3_mod.tg_caps.clamped_mid_prepared + 128 } };
     try testing.expect(!catalog.resolve("sushi_exl3_clamped_middle_down", &cmd_ins, &.{.float16}, &cmd_bad, &res));
@@ -3630,8 +3638,101 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
     try testing.expect(saw_clamp0);
     try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
     try testing.expect(!catalog.resolve("sushi_exl3_rg_mid_clamp-1", &rg_mid_ins, &.{.float16}, &rg_mid_targs, &res));
+    try testing.expect(catalog.resolve("sushi_exl3_rg_mid_pclamp7", &rg_mid_ins, &.{.float16}, &rg_mid_targs, &res));
+    var saw_pclamp7 = false;
+    for (res.ints[0..res.n_ints]) |fc| {
+        if (fc.index == 41 and fc.value == 263) saw_pclamp7 = true;
+    }
+    try testing.expect(saw_pclamp7);
+    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    try testing.expect(!catalog.resolve("sushi_exl3_rg_mid_pclamp0", &rg_mid_ins, &.{.float16}, &rg_mid_targs, &res));
+    try testing.expect(!catalog.resolve("sushi_exl3_rg_mid_pclamp129", &rg_mid_ins, &.{.float16}, &rg_mid_targs, &res));
+    try testing.expect(!catalog.resolve("sushi_exl3_rg_mid_pclamp-7", &rg_mid_ins, &.{.float16}, &rg_mid_targs, &res));
     try testing.expect(!catalog.resolve("sushi_exl3_rg_pair_mul1_w15_32x0_64x0_clamp7_tm", &pg_ins, &.{ .float32, .float32 }, &pg_ok, &res));
+    try testing.expect(!catalog.resolve("sushi_exl3_rg_pair_mul1_w15_32x0_64x0_pclamp7_tm", &pg_ins, &.{ .float32, .float32 }, &pg_ok, &res));
     try testing.expect(!catalog.resolve("sushi_rg_fold_down_mul1_w15_32x0_64x0_logit", &dp_ins, &.{ .float16, .bfloat16 }, &dp_ok, &res));
+    // Post-SiLU `_pclamp7` resolves on rg_down and fz_mid / fz_mid_snax with FC_I41 = 263 (256 + 7).
+    const rg_down_ins = [_]catalog.RuntimeInput{
+        .{ .name = "ig", .dtype = .float32 },
+        .{ .name = "iu", .dtype = .float32 },
+        .{ .name = "trellis", .dtype = .uint16 },
+        .{ .name = "svhg", .dtype = .float16 },
+        .{ .name = "svhu", .dtype = .float16 },
+        .{ .name = "suhd", .dtype = .float16 },
+        .{ .name = "slots", .dtype = .uint32 },
+        .{ .name = "meta", .dtype = .uint32 },
+    };
+    const rg_down_targs = [_]catalog.RuntimeTarg{
+        .{ .name = "IDIM", .value = .{ .int = 256 } },
+        .{ .name = "ODIM", .value = .{ .int = 256 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 2 } },
+        .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+        .{ .name = "OTPT", .value = .{ .int = 2 } },
+    };
+    try testing.expect(catalog.resolve("sushi_exl3_rg_down_pair1_w16_32x0_pclamp7_tm", &rg_down_ins, &.{.float16}, &rg_down_targs, &res));
+    var saw_down_pclamp7 = false;
+    for (res.ints[0..res.n_ints]) |fc| {
+        if (fc.index == 41 and fc.value == 263) saw_down_pclamp7 = true;
+    }
+    try testing.expect(saw_down_pclamp7);
+    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    const fz_mid_p_ins = [_]catalog.RuntimeInput{
+        .{ .name = "ig", .dtype = .float32 },
+        .{ .name = "iu", .dtype = .float32 },
+        .{ .name = "svhg", .dtype = .float16 },
+        .{ .name = "svhu", .dtype = .float16 },
+        .{ .name = "suhd", .dtype = .float16 },
+        .{ .name = "slots", .dtype = .uint32 },
+        .{ .name = "s_ig", .dtype = .float16 },
+        .{ .name = "s_iu", .dtype = .float16 },
+        .{ .name = "s_svhg", .dtype = .float16 },
+        .{ .name = "s_svhu", .dtype = .float16 },
+        .{ .name = "s_suhd", .dtype = .float16 },
+        .{ .name = "s_slots", .dtype = .uint32 },
+    };
+    const fz_mid_p_targs = [_]catalog.RuntimeTarg{
+        .{ .name = "IDIM", .value = .{ .int = 256 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 2 } },
+        .{ .name = "S_ODIM", .value = .{ .int = 256 } },
+        .{ .name = "S_CLAMP_LIMIT", .value = .{ .int = 263 } },
+        .{ .name = "FZ_AX", .value = .{ .int = 2 } },
+        .{ .name = "FZ_AY", .value = .{ .int = 8 } },
+        .{ .name = "FZ_BX", .value = .{ .int = 2 } },
+        .{ .name = "FZ_BY", .value = .{ .int = 1 } },
+        .{ .name = "FZ_NA", .value = .{ .int = 16 } },
+        .{ .name = "FZ_NB", .value = .{ .int = 2 } },
+        .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
+    };
+    try testing.expect(catalog.resolve("sushi_exl3_fz_mid_pair1_w16_sspec1_w15_n80_t37f72431_pclamp7_tm", &fz_mid_p_ins, &.{ .float16, .float16 }, &fz_mid_p_targs, &res));
+    var saw_fz_pclamp7 = false;
+    for (res.ints[0..res.n_ints]) |fc| {
+        if (fc.index == 41 and fc.value == 263) saw_fz_pclamp7 = true;
+    }
+    try testing.expect(saw_fz_pclamp7);
+    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 32);
+    var fz_mid_psnax_ins = fz_mid_p_ins;
+    fz_mid_psnax_ins[6].dtype = .float32;
+    fz_mid_psnax_ins[7].dtype = .float32;
+    const fz_mid_psnax_targs = [_]catalog.RuntimeTarg{
+        .{ .name = "IDIM", .value = .{ .int = 256 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 2 } },
+        .{ .name = "S_IDIM", .value = .{ .int = 256 } },
+        .{ .name = "S_NSPLIT", .value = .{ .int = 2 } },
+        .{ .name = "FZ_AX", .value = .{ .int = 2 } },
+        .{ .name = "FZ_AY", .value = .{ .int = 24 } },
+        .{ .name = "FZ_BX", .value = .{ .int = 2 } },
+        .{ .name = "FZ_BY", .value = .{ .int = 4 } },
+        .{ .name = "FZ_NA", .value = .{ .int = 48 } },
+        .{ .name = "FZ_NB", .value = .{ .int = 8 } },
+        .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
+    };
+    try testing.expect(catalog.resolve("sushi_exl3_fz_mid_pair1_w16_sspec1_w15_n80_t37f72431_pclamp7_snax_tm", &fz_mid_psnax_ins, &.{ .float16, .float16 }, &fz_mid_psnax_targs, &res));
+    var saw_fz_snax_pclamp7 = false;
+    for (res.ints[0..res.n_ints]) |fc| {
+        if (fc.index == 41 and fc.value == 263) saw_fz_snax_pclamp7 = true;
+    }
+    try testing.expect(saw_fz_snax_pclamp7);
+    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 32);
 
     // 9. sushi_exl3_k4_gemm_sorted accepts int32 eids via idxSlot.
     const gs_ins = [_]catalog.RuntimeInput{
@@ -4868,5 +4969,290 @@ test "stock metallib: sushi_rg_fold pair_split, pair_prepared, and down_prepared
             .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
         };
         try testing.expect(!catalog.resolve("sushi_rg_fold_pair_split_spec1_w15_t37f72431_32x32_48x48", &ins_ps, &.{ .float32, .float32, .bfloat16 }, &over_targs, &res));
+    }
+}
+
+fn sdpaF32ToBf16(x: f32) u16 {
+    const bits: u32 = @bitCast(x);
+    const rounding = 0x7FFF + ((bits >> 16) & 1);
+    return @truncate((bits +% rounding) >> 16);
+}
+
+fn sdpaBf16ToF32(b: u16) f32 {
+    return @bitCast(@as(u32, b) << 16);
+}
+
+fn sdpaFillBf16(buf: []u16, seed: u64, scale_amp: f32) void {
+    var s = seed;
+    for (buf) |*v| {
+        s = s *% 6364136223846793005 +% 1442695040888963407;
+        const u: f32 = @as(f32, @floatFromInt((s >> 40) & 0xFFFF)) / 32768.0 - 1.0;
+        v.* = sdpaF32ToBf16(u * scale_amp);
+    }
+}
+
+fn sdpaFillF32(buf: []f32, seed: u64, scale_amp: f32) void {
+    var s = seed;
+    for (buf) |*v| {
+        s = s *% 6364136223846793005 +% 1442695040888963407;
+        const u: f32 = @as(f32, @floatFromInt((s >> 40) & 0xFFFF)) / 32768.0 - 1.0;
+        v.* = u * scale_amp;
+    }
+}
+
+fn sdpaReferenceF64(
+    allocator: std.mem.Allocator,
+    q: []const f32,
+    k: []const f32,
+    v: []const f32,
+    out: []f64,
+    heads: usize,
+    kv_heads: usize,
+    q_len: usize,
+    k_len: usize,
+    dim: usize,
+    scale: f32,
+    causal: bool,
+) !void {
+    const gqa = heads / kv_heads;
+    const scores = try allocator.alloc(f64, k_len);
+    defer allocator.free(scores);
+    const q_off: usize = if (causal) k_len - q_len else 0;
+    const scale64: f64 = scale;
+    for (0..heads) |h| {
+        const kh = h / gqa;
+        for (0..q_len) |qi| {
+            const q_row = q[(h * q_len + qi) * dim ..][0..dim];
+            const k_lim = if (causal) q_off + qi + 1 else k_len;
+            var max_s: f64 = -std.math.inf(f64);
+            for (0..k_lim) |ki| {
+                const k_row = k[(kh * k_len + ki) * dim ..][0..dim];
+                var dot: f64 = 0;
+                for (0..dim) |d| dot += @as(f64, q_row[d]) * @as(f64, k_row[d]);
+                const sc = dot * scale64;
+                scores[ki] = sc;
+                if (sc > max_s) max_s = sc;
+            }
+            var sum_e: f64 = 0;
+            for (0..k_lim) |ki| {
+                scores[ki] = @exp(scores[ki] - max_s);
+                sum_e += scores[ki];
+            }
+            const o_row = out[(h * q_len + qi) * dim ..][0..dim];
+            @memset(o_row, 0);
+            for (0..k_lim) |ki| {
+                const w = scores[ki] / sum_e;
+                const v_row = v[(kh * k_len + ki) * dim ..][0..dim];
+                for (0..dim) |d| o_row[d] += w * @as(f64, v_row[d]);
+            }
+        }
+    }
+}
+
+fn expectSdpaF64ParityBf16(
+    allocator: std.mem.Allocator,
+    heads: usize,
+    kv_heads: usize,
+    q_len: usize,
+    k_len: usize,
+    dim: usize,
+    causal: bool,
+    tol: f64,
+) !void {
+    const attn = @import("attention.zig");
+    const q_n = heads * q_len * dim;
+    const kv_n = kv_heads * k_len * dim;
+    const q_bf = try allocator.alloc(u16, q_n);
+    defer allocator.free(q_bf);
+    const k_bf = try allocator.alloc(u16, kv_n);
+    defer allocator.free(k_bf);
+    const v_bf = try allocator.alloc(u16, kv_n);
+    defer allocator.free(v_bf);
+    sdpaFillBf16(q_bf, 0x101 + dim * 7 + q_len, 0.5);
+    sdpaFillBf16(k_bf, 0x202 + dim * 11 + k_len, 0.5);
+    sdpaFillBf16(v_bf, 0x303 + dim * 13 + heads, 1.0);
+
+    const q_f32 = try allocator.alloc(f32, q_n);
+    defer allocator.free(q_f32);
+    const k_f32 = try allocator.alloc(f32, kv_n);
+    defer allocator.free(k_f32);
+    const v_f32 = try allocator.alloc(f32, kv_n);
+    defer allocator.free(v_f32);
+    for (q_bf, q_f32) |b, *f| f.* = sdpaBf16ToF32(b);
+    for (k_bf, k_f32) |b, *f| f.* = sdpaBf16ToF32(b);
+    for (v_bf, v_f32) |b, *f| f.* = sdpaBf16ToF32(b);
+
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dim)));
+    const want = try allocator.alloc(f64, q_n);
+    defer allocator.free(want);
+    try sdpaReferenceF64(allocator, q_f32, k_f32, v_f32, want, heads, kv_heads, q_len, k_len, dim, scale, causal);
+
+    const qt = try core.fromHost(std.mem.sliceAsBytes(q_bf), .bfloat16, &.{ 1, @intCast(heads), @intCast(q_len), @intCast(dim) });
+    defer core.release(qt);
+    const kt = try core.fromHost(std.mem.sliceAsBytes(k_bf), .bfloat16, &.{ 1, @intCast(kv_heads), @intCast(k_len), @intCast(dim) });
+    defer core.release(kt);
+    const vt = try core.fromHost(std.mem.sliceAsBytes(v_bf), .bfloat16, &.{ 1, @intCast(kv_heads), @intCast(k_len), @intCast(dim) });
+    defer core.release(vt);
+
+    const out = try attn.attention(qt, kt, vt, scale, causal);
+    defer core.release(out);
+    const flat = try ops.contiguous(out);
+    defer core.release(flat);
+    const bytes = try core.hostRead(flat);
+    const got: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, bytes));
+    try std.testing.expectEqual(q_n, got.len);
+
+    var max_err: f64 = 0;
+    for (got, want) |g, w| {
+        const gf: f64 = sdpaBf16ToF32(g);
+        try std.testing.expect(std.math.isFinite(gf));
+        const err = @abs(gf - w);
+        if (err > max_err) max_err = err;
+    }
+    try std.testing.expect(max_err <= tol);
+}
+
+fn expectSdpaF64ParityF32(
+    allocator: std.mem.Allocator,
+    heads: usize,
+    kv_heads: usize,
+    q_len: usize,
+    k_len: usize,
+    dim: usize,
+    causal: bool,
+    tol: f64,
+) !void {
+    const attn = @import("attention.zig");
+    const q_n = heads * q_len * dim;
+    const kv_n = kv_heads * k_len * dim;
+    const q_f32 = try allocator.alloc(f32, q_n);
+    defer allocator.free(q_f32);
+    const k_f32 = try allocator.alloc(f32, kv_n);
+    defer allocator.free(k_f32);
+    const v_f32 = try allocator.alloc(f32, kv_n);
+    defer allocator.free(v_f32);
+    sdpaFillF32(q_f32, 0x401 + dim * 5 + q_len, 0.5);
+    sdpaFillF32(k_f32, 0x502 + dim * 7 + k_len, 0.5);
+    sdpaFillF32(v_f32, 0x603 + dim * 9 + heads, 1.0);
+
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dim)));
+    const want = try allocator.alloc(f64, q_n);
+    defer allocator.free(want);
+    try sdpaReferenceF64(allocator, q_f32, k_f32, v_f32, want, heads, kv_heads, q_len, k_len, dim, scale, causal);
+
+    const qt = try core.fromHost(std.mem.sliceAsBytes(q_f32), .float32, &.{ 1, @intCast(heads), @intCast(q_len), @intCast(dim) });
+    defer core.release(qt);
+    const kt = try core.fromHost(std.mem.sliceAsBytes(k_f32), .float32, &.{ 1, @intCast(kv_heads), @intCast(k_len), @intCast(dim) });
+    defer core.release(kt);
+    const vt = try core.fromHost(std.mem.sliceAsBytes(v_f32), .float32, &.{ 1, @intCast(kv_heads), @intCast(k_len), @intCast(dim) });
+    defer core.release(vt);
+
+    const out = try attn.attention(qt, kt, vt, scale, causal);
+    defer core.release(out);
+    const flat = try ops.contiguous(out);
+    defer core.release(flat);
+    const bytes = try core.hostRead(flat);
+    const got: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, bytes));
+    try std.testing.expectEqual(q_n, got.len);
+
+    var max_err: f64 = 0;
+    for (got, want) |g, w| {
+        const gf: f64 = g;
+        try std.testing.expect(std.math.isFinite(gf));
+        const err = @abs(gf - w);
+        if (err > max_err) max_err = err;
+    }
+    try std.testing.expect(max_err <= tol);
+}
+
+test "attention planOf and canServe cover (192, 192) GQA=16 and (96, 96) on NAX and SIMD" {
+    const attn = @import("attention.zig");
+    const t = std.testing;
+    const nax_ultra: matmul.Gpu = .{ .nax = true, .tf32 = true, .class = .d, .gen = 17 };
+    const simd_max: matmul.Gpu = .{ .nax = false, .tf32 = false, .class = .s, .gen = 16 };
+
+    // Wide GQA=16 decode at head_dim=192 engages the dedicated GQA 2-pass kernel at k_len >= 8192.
+    switch (attn.planOf(nax_ultra, .bfloat16, 1, 8192, 16, 192)) {
+        .two_pass => |tp| try t.expect(tp.wide),
+        else => return error.TestUnexpectedPlan,
+    }
+    switch (attn.planOf(nax_ultra, .bfloat16, 1, 1024, 16, 192)) {
+        .two_pass => |tp| try t.expect(!tp.wide),
+        else => return error.TestUnexpectedPlan,
+    }
+    try t.expectEqual(attn.Plan.one_pass, attn.planOf(nax_ultra, .bfloat16, 1, 512, 16, 192));
+
+    // Full attention tile alignment differs between NAX (bq=64, bk=32) and SIMD (bq=32, bk=16 for d=192, bk=32 for d=96).
+    try t.expectEqual(attn.Plan{ .full = .{ .align_q = true, .align_k = true } }, attn.planOf(nax_ultra, .bfloat16, 64, 32, 16, 192));
+    try t.expectEqual(attn.Plan{ .full = .{ .align_q = true, .align_k = true } }, attn.planOf(simd_max, .bfloat16, 32, 16, 16, 192));
+    try t.expectEqual(attn.Plan{ .full = .{ .align_q = true, .align_k = false } }, attn.planOf(simd_max, .bfloat16, 32, 16, 1, 96));
+
+    // canServe covers (192, 192) causal/decode and (96, 96) non-causal on both NAX and SIMD.
+    const ask192_prefill: attn.Ask = .{ .q_len = 64, .k_len = 128, .heads = 64, .kv_heads = 4, .q_dim = 192, .v_dim = 192, .dtype = .bfloat16, .mask = .causal };
+    const ask192_decode: attn.Ask = .{ .q_len = 1, .k_len = 8192, .heads = 64, .kv_heads = 4, .q_dim = 192, .v_dim = 192, .dtype = .bfloat16, .mask = .none };
+    const ask96_vit: attn.Ask = .{ .q_len = 256, .k_len = 256, .heads = 16, .kv_heads = 16, .q_dim = 96, .v_dim = 96, .dtype = .bfloat16, .mask = .none };
+    try t.expect(attn.canServe(nax_ultra, ask192_prefill));
+    try t.expect(attn.canServe(simd_max, ask192_prefill));
+    try t.expect(attn.canServe(nax_ultra, ask192_decode));
+    try t.expect(attn.canServe(simd_max, ask192_decode));
+    try t.expect(attn.canServe(nax_ultra, ask96_vit));
+    try t.expect(attn.canServe(simd_max, ask96_vit));
+
+    // Array masks and mismatched dims stay declined.
+    var bad = ask192_prefill;
+    bad.mask = .array;
+    try t.expect(!attn.canServe(nax_ultra, bad));
+    bad = ask192_prefill;
+    bad.v_dim = 128;
+    try t.expect(!attn.canServe(nax_ultra, bad));
+}
+
+test "stock SDPA (192, 192) GQA=16 decode (1-pass, 2-pass, wide GQA) and causal prefill match f64 truth on NAX and SIMD" {
+    const mlx = @import("../mlx.zig");
+    try mlx.requireGpu();
+    const a = std.testing.allocator;
+
+    // 1. Decode 1-pass (k_len=64): single query and causal multi-query (q_len=2, gqa=16 -> 32 <= 32).
+    try expectSdpaF64ParityBf16(a, 16, 1, 1, 64, 192, false, 1.5e-2);
+    try expectSdpaF64ParityBf16(a, 16, 1, 2, 64, 192, true, 1.5e-2);
+    try expectSdpaF64ParityF32(a, 16, 1, 1, 64, 192, false, 1e-4);
+
+    // 2. Decode 2-pass standard (k_len=1024) and wide GQA=16 (k_len=8192).
+    try expectSdpaF64ParityBf16(a, 16, 1, 1, 1024, 192, false, 1.5e-2);
+    try expectSdpaF64ParityBf16(a, 16, 1, 1, 8192, 192, false, 1.5e-2);
+    try expectSdpaF64ParityF32(a, 16, 1, 1, 8192, 192, false, 1e-4);
+
+    // 3. Causal prefill (192, 192) on default hardware (NAX on M5) — aligned and unaligned with k_len > q_len.
+    try expectSdpaF64ParityBf16(a, 16, 1, 64, 64, 192, true, 1.5e-2);
+    try expectSdpaF64ParityBf16(a, 16, 1, 70, 100, 192, true, 1.5e-2);
+    try expectSdpaF64ParityF32(a, 16, 1, 35, 50, 192, true, 5e-3);
+
+    // 4. Causal prefill (192, 192) on SIMD tiles (exercises wn=2, bk=16 for bf16 and f32 under 32 KiB TG SRAM).
+    {
+        const simd_scope = device.withProfile(device.simdOnly());
+        defer simd_scope.end();
+        try expectSdpaF64ParityBf16(a, 16, 1, 32, 32, 192, true, 1.5e-2);
+        try expectSdpaF64ParityBf16(a, 16, 1, 37, 53, 192, true, 1.5e-2);
+        try expectSdpaF64ParityF32(a, 16, 1, 35, 50, 192, true, 5e-4);
+    }
+}
+
+test "stock SDPA (96, 96) non-causal ViT prefill matches f64 truth on NAX and SIMD" {
+    const mlx = @import("../mlx.zig");
+    try mlx.requireGpu();
+    const a = std.testing.allocator;
+
+    // Default arm (NAX on M5): aligned (64x64) and unaligned (70x70) ViT shape (16 heads, gqa=1).
+    try expectSdpaF64ParityBf16(a, 16, 16, 64, 64, 96, false, 1.5e-2);
+    try expectSdpaF64ParityBf16(a, 16, 16, 70, 70, 96, false, 1.5e-2);
+    try expectSdpaF64ParityF32(a, 16, 16, 35, 35, 96, false, 5e-3);
+
+    // SIMD arm: aligned (32x32) and unaligned (37x37) in bf16 and f32.
+    {
+        const simd_scope = device.withProfile(device.simdOnly());
+        defer simd_scope.end();
+        try expectSdpaF64ParityBf16(a, 16, 16, 32, 32, 96, false, 1.5e-2);
+        try expectSdpaF64ParityBf16(a, 16, 16, 37, 37, 96, false, 1.5e-2);
+        try expectSdpaF64ParityF32(a, 16, 16, 37, 37, 96, false, 5e-4);
     }
 }

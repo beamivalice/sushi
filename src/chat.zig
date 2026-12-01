@@ -527,6 +527,13 @@ pub const asks = struct {
     pub fn effortWords(f: *const Facts) bool {
         return f.reads("effective_reasoning_effort") and f.emits("[gMASK]<sop>");
     }
+    /// Direct effort-header words (Step-5): reads `reasoning_effort` and emits `"Reasoning: "` without
+    /// `thinking_mode`, `effective_reasoning_effort`, `'xhigh'` or `'no_think'`.
+    pub fn reasoningHeader(f: *const Facts) bool {
+        return f.reads("reasoning_effort") and f.emits("Reasoning: ") and
+            !f.reads("thinking_mode") and !f.reads("effective_reasoning_effort") and
+            !f.hasLiteral("xhigh") and !f.hasLiteral("no_think");
+    }
     /// It reads `enable_thinking`.
     pub fn enableThinking(f: *const Facts) bool {
         return f.reads("enable_thinking");
@@ -2118,6 +2125,9 @@ fn templateSettings(allocator: std.mem.Allocator, chat_config: *const ChatConfig
     else if (asks.noThinkWord(facts))
         // Hy4-Flash's no_think|high|max: the arm's word as the effort table sends it (xhigh and max send max).
         .{ .word = if (enable_thinking) effort orelse "high" else "no_think" }
+    else if (asks.reasoningHeader(facts))
+        // Step-5's low|medium|high header (`Reasoning: <word>`): defaults to high, no thinking-off switch.
+        .{ .word = effort orelse "high" }
     else
         .{ .word = if (enable_thinking) "high" else "no_think" };
     return .{
@@ -5448,6 +5458,74 @@ test "a task on a tool result is refused, not dropped: the encoder reads no task
 test "every role a request may spell reads as a role a template renders" {
     for (request_roles) |role| try testing.expect(isTemplateRole(canonicalRole(role)));
     for ([_][]const u8{ "", "narrator", "User", "ipython", "system\n" }) |role| try testing.expect(!isTemplateRole(canonicalRole(role)));
+}
+
+test "reasoningHeader template facts route reasoning_effort directly without affecting other template dialects" {
+    const a = testing.allocator;
+    for ([_][]const u8{
+        @embedFile("fixtures/qwen38_flash_next_chat_template.jinja"),
+        @embedFile("fixtures/dsv41_chat_template.jinja"),
+        @embedFile("fixtures/glm53_chat_template.jinja"),
+        "{%- if enable_thinking %}<think>{%- endif %}",
+    }) |other| {
+        var cfg = ChatConfig{ .allocator = a, .chat_template = other, .bos_token = null, .eos_token = null, .add_bos_token = false };
+        try cfg.compile();
+        defer cfg.dropCompiled();
+        try testing.expect(!asks.reasoningHeader(cfg.facts()));
+    }
+
+    const header_tpl =
+        \\{%- if reasoning_effort is defined %}<|im_start|>system
+        \\Reasoning: {{ reasoning_effort }}
+        \\
+        \\<|im_end|>
+        \\{%- endif -%}
+        \\{%- for m in messages -%}
+        \\{%- if m.role == 'user' %}<|im_start|>user
+        \\{{ m.content }}<|im_end|>
+        \\{%- elif m.role == 'assistant' %}<|im_start|>assistant
+        \\<think>{{ m.reasoning_content or '' }}</think>{{ m.content or '' }}{% if m.tool_calls %}{% for tc in m.tool_calls %}<tool_call>
+        \\<function={{ tc.function.name }}>
+        \\{% for k, v in (tc.function.arguments | fromjson if tc.function.arguments is string else tc.function.arguments) | items %}<parameter={{ k }}>
+        \\{{ v }}
+        \\</parameter>
+        \\{% endfor %}</function>
+        \\</tool_call>{% endfor %}{% endif %}<|im_end|>
+        \\{%- endif -%}{%- endfor -%}
+        \\{%- if add_generation_prompt %}<|im_start|>assistant
+        \\<think>{%- endif -%}
+    ;
+    var cfg = ChatConfig{ .allocator = a, .chat_template = header_tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false };
+    try cfg.compile();
+    defer cfg.dropCompiled();
+    try testing.expect(asks.reasoningHeader(cfg.facts()));
+    try testing.expect(templateConsumesEffort(&cfg));
+    try testing.expect(templateSupportsThinking(&cfg));
+    try testing.expectEqualStrings("<think>", templateThinkOpener(&cfg).?);
+    try testing.expectEqual(@as(?tool_syntax.Dialect, .function_tag), try callDialect(a, &cfg));
+    const opener = (try callOpener(a, &cfg)) orelse return error.TestExpectedOpener;
+    defer a.free(opener);
+    try testing.expectEqualStrings("<tool_call>", opener);
+    var forced = (try forcedCallText(a, &cfg, "f")) orelse return error.TestExpectedForced;
+    defer forced.deinit(a);
+    try testing.expectEqualStrings("", forced.sep);
+    try testing.expectEqualStrings("<tool_call>\n<function=f>\n", forced.call);
+    const sep = (try answerSeparator(a, &cfg)) orelse return error.TestExpectedSep;
+    defer a.free(sep);
+    try testing.expectEqualStrings("", sep);
+
+    const msgs = [_]Message{.{ .role = "user", .content = "hi" }};
+    for ([_]struct { eff: ?[]const u8, want: []const u8 }{
+        .{ .eff = null, .want = "Reasoning: high\n\n" },
+        .{ .eff = "low", .want = "Reasoning: low\n\n" },
+        .{ .eff = "medium", .want = "Reasoning: medium\n\n" },
+        .{ .eff = "high", .want = "Reasoning: high\n\n" },
+    }) |c| {
+        const rendered = try renderChatTemplate(a, &msgs, &cfg, null, null, true, c.eff, false);
+        defer a.free(rendered);
+        try testing.expect(std.mem.indexOf(u8, rendered, c.want) != null);
+        try testing.expect(std.mem.endsWith(u8, rendered, "<|im_start|>assistant\n<think>"));
+    }
 }
 
 test "renderChatTemplate: the Flash-Next template renders its own efforts and thinking-off (hermetic)" {

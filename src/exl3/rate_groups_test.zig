@@ -348,9 +348,18 @@ fn hostTruthClamped(alloc: std.mem.Allocator, f: *const Fixture, dec: exl3.Decod
                 projBatch(x_buf, self.f.words[g][0][l * tiles * r[0] ..][0 .. tiles * r[0]], self.f.suh[g][0][l * hf ..][0..hf], self.f.svh[g][0][l * idf ..][0..idf], m, hf, idf, r[0], self.dec, sc_buf, gy_buf);
                 projBatch(x_buf, self.f.words[g][1][l * tiles * r[1] ..][0 .. tiles * r[1]], self.f.suh[g][1][l * hf ..][0..hf], self.f.svh[g][1][l * idf ..][0..idf], m, hf, idf, r[1], self.dec, sc_buf, uy_buf);
                 for (gy_buf[0 .. m * idf], uy_buf[0 .. m * idf]) |*gv, u_raw| {
-                    const gc = if (self.limit > 0) @min(gv.*, self.limit) else gv.*;
-                    const u = if (self.limit > 0) std.math.clamp(u_raw, -self.limit, self.limit) else u_raw;
-                    gv.* = (gc / (1.0 + @exp(-gc))) * u;
+                    if (self.limit > 0) {
+                        const gc = @min(gv.*, self.limit);
+                        const u = std.math.clamp(u_raw, -self.limit, self.limit);
+                        gv.* = (gc / (1.0 + @exp(-gc))) * u;
+                    } else if (self.limit < 0) {
+                        const mag = -self.limit;
+                        const silu = @min(gv.* / (1.0 + @exp(-gv.*)), mag);
+                        const u = std.math.clamp(u_raw, -mag, mag);
+                        gv.* = silu * u;
+                    } else {
+                        gv.* = (gv.* / (1.0 + @exp(-gv.*))) * u_raw;
+                    }
                 }
                 projBatch(gy_buf, self.f.words[g][2][l * tiles * r[2] ..][0 .. tiles * r[2]], self.f.suh[g][2][l * idf ..][0..idf], self.f.svh[g][2][l * hf ..][0..hf], m, idf, hf, r[2], self.dec, sc_buf, dy_buf);
                 for (slots, 0..) |si, k| {
@@ -546,6 +555,280 @@ test "exl3 rate groups: a clamped SwiGLU holds the f32-truth bar at decode and p
         const err = relRms(got, want);
         if (err >= bar) std.debug.print("clamped rows {d}: relRms {d} (bar {d})\n", .{ rows, err, bar });
         try t.expect(err < bar);
+    }
+}
+
+test "exl3 rate groups: post-SiLU clamped SwiGLU limit=7 distinguishes gate>7 from pre-SiLU and holds f64 truth across decode, prefill, pair_major, shared-fused, and root" {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+    kernels.setDecodeParams(dec);
+    defer kernels.setDecodeParams(.mul1);
+    defer rg.prepared_force = null;
+
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Part A: Direct kernel proof on g = 10.0 > 7.0.
+    {
+        const dim: usize = 128;
+        const nslots: usize = 2;
+        const sqrt128: f32 = @sqrt(128.0);
+        var ig_h: [nslots * dim]u16 = @splat(0);
+        var iu_h: [nslots * dim]u16 = @splat(0);
+        ig_h[0] = exl3.f32ToF16Bits(10.0 * sqrt128);
+        iu_h[0] = exl3.f32ToF16Bits(1.0);
+        ig_h[dim] = exl3.f32ToF16Bits(10.0 * sqrt128);
+        iu_h[dim] = exl3.f32ToF16Bits(10.0 * sqrt128);
+        var ones: [nslots * dim]u16 = @splat(exl3.f32ToF16Bits(1.0));
+        var suhd_h: [nslots * dim]u16 = @splat(exl3.f32ToF16Bits(1.0));
+        for (suhd_h[dim .. 2 * dim]) |*v| v.* = exl3.f32ToF16Bits(1.0 / 64.0);
+        const slot_ids = [_]u32{ 0, 1 };
+
+        const ig_a = try host_side.made(mlx.mlx_array_new_data(&ig_h, &[_]c_int{ nslots, dim }, 2, .float16));
+        defer _ = mlx.mlx_array_free(ig_a);
+        const iu_a = try host_side.made(mlx.mlx_array_new_data(&iu_h, &[_]c_int{ nslots, dim }, 2, .float16));
+        defer _ = mlx.mlx_array_free(iu_a);
+        const sv_a = try host_side.made(mlx.mlx_array_new_data(&ones, &[_]c_int{ nslots, dim }, 2, .float16));
+        defer _ = mlx.mlx_array_free(sv_a);
+        const suhd_a = try host_side.made(mlx.mlx_array_new_data(&suhd_h, &[_]c_int{ nslots, dim }, 2, .float16));
+        defer _ = mlx.mlx_array_free(suhd_a);
+        const sl_a = try host_side.made(mlx.mlx_array_new_data(&slot_ids, &[_]c_int{nslots}, 1, .uint32));
+        defer _ = mlx.mlx_array_free(sl_a);
+
+        // 1. midSwigluPrepWithLimit (`MID_MULTI_SOURCE`) and downLanePrepare (`DOWN_LANE_MID_SOURCE`).
+        inline for (.{ kernels.midSwigluPrepWithLimit, kernels.downLanePrepare }) |fn_mid| {
+            const post = try fn_mid(s, ig_a, iu_a, sv_a, sv_a, suhd_a, sl_a, dim, nslots, -7);
+            defer _ = mlx.mlx_array_free(post);
+            const pre = try fn_mid(s, ig_a, iu_a, sv_a, sv_a, suhd_a, sl_a, dim, nslots, 7);
+            defer _ = mlx.mlx_array_free(pre);
+            var cp = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cp);
+            var cr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cr);
+            const pv = try toF32(s, post, &cp);
+            const rv = try toF32(s, pre, &cr);
+            try t.expectApproxEqAbs(@as(f32, 7.0), pv[0], 1e-4);
+            try t.expectApproxEqAbs(@as(f32, 6.9921875), rv[0], 1e-4);
+            try t.expect(pv[0] > rv[0] + 0.005);
+            try t.expectApproxEqAbs(@as(f32, 8.6640625), pv[dim], 1e-3);
+            try t.expectApproxEqAbs(@as(f32, 8.65625), rv[dim], 1e-3);
+            try t.expect(pv[dim] > rv[dim] + 0.005);
+        }
+
+        // 2. midMixed (`sushi_exl3_rg_mid_pclamp7` vs `sushi_exl3_rg_mid_clamp7`).
+        const nsplit = kernels.pairSplitCountFor(512);
+        const ig_f = try alloc.alloc(f32, nslots * nsplit * dim);
+        const iu_f = try alloc.alloc(f32, nslots * nsplit * dim);
+        @memset(ig_f, 0);
+        @memset(iu_f, 0);
+        ig_f[0] = 10.0 * sqrt128;
+        iu_f[0] = 1.0;
+        ig_f[nsplit * dim] = 10.0 * sqrt128;
+        iu_f[nsplit * dim] = 10.0 * sqrt128;
+        const ig_fa = try host_side.made(mlx.mlx_array_new_data(ig_f.ptr, &[_]c_int{ @intCast(nslots * nsplit), dim }, 2, .float32));
+        defer _ = mlx.mlx_array_free(ig_fa);
+        const iu_fa = try host_side.made(mlx.mlx_array_new_data(iu_f.ptr, &[_]c_int{ @intCast(nslots * nsplit), dim }, 2, .float32));
+        defer _ = mlx.mlx_array_free(iu_fa);
+        var dummy_rb: rg.Ragged = .{};
+        dummy_rb.hidden = 512;
+        dummy_rb.inter = dim;
+        dummy_rb.svh = .{ sv_a, sv_a, sv_a };
+        dummy_rb.suh = .{ sv_a, sv_a, suhd_a };
+        const rg_post = try rg.midMixed(s, .{ ig_fa, iu_fa }, &dummy_rb, sl_a, -7);
+        defer _ = mlx.mlx_array_free(rg_post);
+        const rg_pre = try rg.midMixed(s, .{ ig_fa, iu_fa }, &dummy_rb, sl_a, 7);
+        defer _ = mlx.mlx_array_free(rg_pre);
+        var cp2 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cp2);
+        var cr2 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cr2);
+        const pv2 = try toF32(s, rg_post, &cp2);
+        const rv2 = try toF32(s, rg_pre, &cr2);
+        try t.expectApproxEqAbs(@as(f32, 7.0), pv2[0], 1e-4);
+        try t.expectApproxEqAbs(@as(f32, 6.9921875), rv2[0], 1e-4);
+        try t.expect(pv2[0] > rv2[0] + 0.005);
+        try t.expectApproxEqAbs(@as(f32, 8.6640625), pv2[dim], 1e-3);
+    }
+
+    // Part B: End-to-end pair_major + pack rate-group decode (rg_mid & rg_down) and prefill (mid_swiglu / i8) at limit=7.
+    const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 32, 32, 40 }, .{ 48, 48, 64 } };
+    const experts = [_]u32{ 5, 3, 4 };
+    for ([_]usize{ 4, 40 }) |rows| {
+        var f = try Fixture.init(alloc, s, .{ .hidden = 512, .inter = 256, .rates = &rates, .experts = &experts, .rows = rows, .topk = 6, .banks = .{ 0.0126, 1.03, 0.0083, 1.009 }, .x_scale = 400 });
+        defer f.deinit();
+        const want_post = try hostTruthClamped(alloc, &f, dec, -7.0);
+        const want_unclamped = try hostTruth(alloc, &f, dec);
+        try t.expect(relRms(want_unclamped, want_post) > 0.1);
+        if (rows <= kernels.DECODE_ROWS_MAX) {
+            var tm = try rg.tileMajorCopy(s, &f.rb);
+            defer tm.deinit();
+            for ([_]bool{ false, true }) |prep_arm| {
+                rg.prepared_force = prep_arm;
+                const y = try rg.moeDecodePostSiluClamped(s, f.x, &tm, f.slots, f.scores, f.topk(), .float32, null, null, 7);
+                defer _ = mlx.mlx_array_free(y);
+                var cy = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(cy);
+                const got = try toF32(s, y, &cy);
+                for (got) |v| try t.expect(std.math.isFinite(v));
+                try t.expect(relRms(got, want_post) < 0.01);
+            }
+            rg.prepared_force = null;
+        } else {
+            const y = try rg.moePrefillPostSiluClamped(s, f.x, &f.rb, f.slots, f.scores, f.topk(), 7);
+            defer _ = mlx.mlx_array_free(y);
+            var cy = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cy);
+            const got = try toF32(s, y, &cy);
+            for (got) |v| try t.expect(std.math.isFinite(v));
+            const bar: f64 = if (rg.rateGroupsInt8Serves(&f.rb, dec)) 0.05 else 0.01;
+            try t.expect(relRms(got, want_post) < bar);
+        }
+    }
+
+    // Part C: Shared-fused decode (`fz_mid` at rows=1 & `fz_mid_snax` at rows=4) and prefill (`fz_prefill_mid`) with post-SiLU -7.
+    {
+        rg.prepared_force = true;
+        defer rg.prepared_force = null;
+        var f = try sharedLayer(alloc, s, 512, 512, &rates, &experts, 6, 0x51a);
+        defer f.deinit();
+        var se = try sharedOf(&f);
+        defer freeBank(&se.bank);
+        for ([_]usize{ 1, 4 }) |rows| {
+            try f.redraw(alloc, rows, 400, null, 0x51a + rows);
+            const xb = try rg.cast(s, f.x, .bfloat16);
+            defer _ = mlx.mlx_array_free(xb);
+            var x3 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x3);
+            try mlx.check(mlx.mlx_reshape(&x3, xb, &[_]c_int{ 1, @intCast(rows), f.rb.hidden }, 3, s));
+            const zeros = try zeroSlots(rows);
+            var z3 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(z3);
+            try mlx.check(mlx.mlx_reshape(&z3, zeros, &[_]c_int{ 1, @intCast(rows), 1 }, 3, s));
+            var o3 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(o3);
+            try mlx.check(mlx.mlx_ones(&o3, &[_]c_int{ 1, @intCast(rows), 1 }, 3, .float32, s));
+            const sy3 = try root.moePostSiluClamped(s, x3, se.bank, z3, o3, se.dec, 7);
+            defer _ = mlx.mlx_array_free(sy3);
+            var sy = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sy);
+            try mlx.check(mlx.mlx_reshape(&sy, sy3, &[_]c_int{ @intCast(rows), f.rb.hidden }, 2, s));
+            kernels.setDecodeParams(dec);
+            const want = try rg.moeDecodePostSiluClamped(s, xb, &f.rb, f.slots, f.scores, f.topk(), .float32, sy, null, 7);
+            defer _ = mlx.mlx_array_free(want);
+            const got = (try rg.moeDecodeClampedSharedFused(s, xb, &f.rb, f.slots, f.scores, f.topk(), .float32, se, -7)) orelse return error.TestUnexpectedResult;
+            defer _ = mlx.mlx_array_free(got);
+            var cw = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cw);
+            var cg = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cg);
+            if (!rg.sharedNaxActive(@intCast(rows), &f.rb, se)) {
+                try t.expectEqualSlices(u8, try bytesOf(s, want, &cw), try bytesOf(s, got, &cg));
+            } else {
+                const wv = try toF32(s, want, &cw);
+                const gv = try toF32(s, got, &cg);
+                var max_diff: f32 = 0;
+                var max_ref: f32 = 0;
+                for (wv, gv) |a, b| {
+                    try t.expect(std.math.isFinite(b));
+                    max_diff = @max(max_diff, @abs(a - b));
+                    max_ref = @max(max_ref, @abs(a));
+                }
+                try t.expect(max_diff <= @max(@as(f32, 2e-2), max_ref * 1e-2));
+            }
+        }
+        try f.redraw(alloc, 32, 400, null, 0x51a + 32);
+        const xb = try rg.cast(s, f.x, .bfloat16);
+        defer _ = mlx.mlx_array_free(xb);
+        kernels.setDecodeParams(dec);
+        const want_pf = try rg.moePrefillClampedSharedSeparate(s, xb, &f.rb, f.slots, f.scores, f.topk(), -7, se);
+        defer _ = mlx.mlx_array_free(want_pf);
+        kernels.setDecodeParams(dec);
+        const got_pf = (try rg.moePrefillClampedSharedFused(s, xb, &f.rb, f.slots, f.scores, f.topk(), -7, se)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(got_pf);
+        var cw2 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cw2);
+        var cg2 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cg2);
+        try t.expectEqualSlices(u8, try bytesOf(s, want_pf, &cw2), try bytesOf(s, got_pf, &cg2));
+    }
+
+    // Part D: `root.moePostSiluClamped` (uniform bank decode lane + prefill sorted GEMM) vs f64 truth + error checks.
+    {
+        const single_rates = [_][3]u32{.{ 32, 32, 32 }};
+        const single_experts = [_]u32{4};
+        for ([_]usize{ 1, 24 }) |rows| {
+            var f = try Fixture.init(alloc, s, .{ .hidden = 256, .inter = 256, .rates = &single_rates, .experts = &single_experts, .rows = rows, .topk = 2, .banks = .{ 0.0126, 1.03, 0.0083, 1.009 }, .x_scale = 400 });
+            defer f.deinit();
+            const xb = try rg.cast(s, f.x, .bfloat16);
+            defer _ = mlx.mlx_array_free(xb);
+            var x3 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x3);
+            try mlx.check(mlx.mlx_reshape(&x3, xb, &[_]c_int{ 1, @intCast(rows), 256 }, 3, s));
+            var ids3 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ids3);
+            try mlx.check(mlx.mlx_reshape(&ids3, f.slots, &[_]c_int{ 1, @intCast(rows), 2 }, 3, s));
+            var sc3 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sc3);
+            try mlx.check(mlx.mlx_reshape(&sc3, f.scores, &[_]c_int{ 1, @intCast(rows), 2 }, 3, s));
+
+            if (rows == 1) {
+                try t.expectError(error.InvalidExl3Clamp, root.moePostSiluClamped(s, x3, f.banks[0], ids3, sc3, dec, 0));
+                try t.expectError(error.InvalidExl3Clamp, root.moePostSiluClamped(s, x3, f.banks[0], ids3, sc3, dec, -7));
+                try t.expectError(error.InvalidExl3Clamp, root.moePostSiluClamped(s, x3, f.banks[0], ids3, sc3, dec, 129));
+            }
+            const want = try hostTruthClamped(alloc, &f, dec, -7.0);
+            const y = try root.moePostSiluClamped(s, x3, f.banks[0], ids3, sc3, dec, 7);
+            defer _ = mlx.mlx_array_free(y);
+            var cy = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cy);
+            const got = try toF32(s, y, &cy);
+            for (got) |v| try t.expect(std.math.isFinite(v));
+            try t.expect(relRms(got, want) < 0.02);
+        }
+    }
+
+    // Part E: Cooler engine stream (precompiled `sushi.metallib` FC_I41 / CLAMP_LIMIT=263) matches MLX stream byte-for-byte
+    // across `rg_mid_pclamp7`, `rg_down_..._pclamp7_tm`, and `mid_swiglu` prefill.
+    {
+        const was = mlx.engine.enabled;
+        mlx.engine.enabled = true;
+        defer mlx.engine.enabled = was;
+        const e = mlx.engine.stream();
+        kernels.setDecodeParams(dec);
+        for ([_]usize{ 4, 40 }) |rows| {
+            var f = try Fixture.init(alloc, s, .{ .hidden = 512, .inter = 256, .rates = &rates, .experts = &experts, .rows = rows, .topk = 6, .banks = .{ 0.0126, 1.03, 0.0083, 1.009 }, .x_scale = 400 });
+            defer f.deinit();
+            if (rows <= kernels.DECODE_ROWS_MAX) {
+                var tm = try rg.tileMajorCopy(s, &f.rb);
+                defer tm.deinit();
+                for ([_]bool{ false, true }) |prep_arm| {
+                    rg.prepared_force = prep_arm;
+                    const y_mlx = try rg.moeDecodePostSiluClamped(s, f.x, &tm, f.slots, f.scores, f.topk(), .float32, null, null, 7);
+                    defer _ = mlx.mlx_array_free(y_mlx);
+                    const y_eng = try rg.moeDecodePostSiluClamped(e, f.x, &tm, f.slots, f.scores, f.topk(), .float32, null, null, 7);
+                    defer _ = mlx.mlx_array_free(y_eng);
+                    var cm = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(cm);
+                    var ce = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(ce);
+                    try t.expectEqualSlices(u8, try bytesOf(s, y_mlx, &cm), try bytesOf(e, y_eng, &ce));
+                }
+                rg.prepared_force = null;
+            } else {
+                const y_mlx = try rg.moePrefillPostSiluClamped(s, f.x, &f.rb, f.slots, f.scores, f.topk(), 7);
+                defer _ = mlx.mlx_array_free(y_mlx);
+                const y_eng = try rg.moePrefillPostSiluClamped(e, f.x, &f.rb, f.slots, f.scores, f.topk(), 7);
+                defer _ = mlx.mlx_array_free(y_eng);
+                var cm = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(cm);
+                var ce = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(ce);
+                try t.expectEqualSlices(u8, try bytesOf(s, y_mlx, &cm), try bytesOf(e, y_eng, &ce));
+            }
+        }
     }
 }
 

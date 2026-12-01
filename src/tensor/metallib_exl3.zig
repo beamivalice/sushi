@@ -313,7 +313,13 @@ fn resolveMixedRg(
         rest = rest[0 .. rest.len - 3];
     }
     var clamp_limit: i32 = 0;
-    if (std.mem.lastIndexOf(u8, rest, "_clamp")) |cidx| {
+    if (std.mem.lastIndexOf(u8, rest, "_pclamp")) |cidx| {
+        if (!std.mem.eql(u8, kind, "down")) return false;
+        const mag = std.fmt.parseInt(i32, rest[cidx + 7 ..], 10) catch return false;
+        if (mag <= 0 or mag > 128) return false;
+        clamp_limit = common.post_silu_clamp_bias + mag;
+        rest = rest[0..cidx];
+    } else if (std.mem.lastIndexOf(u8, rest, "_clamp")) |cidx| {
         if (!std.mem.eql(u8, kind, "down")) return false;
         clamp_limit = std.fmt.parseInt(i32, rest[cidx + 6 ..], 10) catch return false;
         if (clamp_limit < 0) return false;
@@ -361,11 +367,20 @@ fn resolveFusedFz(
         return custom.resolveSpecs(&rg.fz_simd_specs, spec_name, inputs, out_dtypes, targs, out);
     }
     if (std.mem.startsWith(u8, rest, "mid_")) {
-        const cidx = std.mem.lastIndexOf(u8, rest, "_clamp") orelse return false;
-        var lim_end = cidx + 6;
-        while (lim_end < rest.len and std.ascii.isDigit(rest[lim_end])) lim_end += 1;
-        const limit = std.fmt.parseInt(i32, rest[cidx + 6 .. lim_end], 10) catch return false;
-        if (limit < 0) return false;
+        const limit: i32 = if (std.mem.lastIndexOf(u8, rest, "_pclamp")) |cidx| blk: {
+            var lim_end = cidx + 7;
+            while (lim_end < rest.len and std.ascii.isDigit(rest[lim_end])) lim_end += 1;
+            const mag = std.fmt.parseInt(i32, rest[cidx + 7 .. lim_end], 10) catch return false;
+            if (mag <= 0 or mag > 128) return false;
+            break :blk common.post_silu_clamp_bias + mag;
+        } else blk: {
+            const cidx = std.mem.lastIndexOf(u8, rest, "_clamp") orelse return false;
+            var lim_end = cidx + 6;
+            while (lim_end < rest.len and std.ascii.isDigit(rest[lim_end])) lim_end += 1;
+            const val = std.fmt.parseInt(i32, rest[cidx + 6 .. lim_end], 10) catch return false;
+            if (val < 0) return false;
+            break :blk val;
+        };
         const spec_name = if (std.mem.indexOf(u8, rest, "_snax") != null) "sushi_exl3_fz_mid_snax" else "sushi_exl3_fz_mid";
         if (!custom.resolveSpecs(&rg.fz_simd_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
         if (!appendFcInt(out, common.fc_clamp_limit, limit)) return false;
@@ -570,6 +585,21 @@ fn resolveFoldGatedOrRg(
         with_logit = true;
         rest = rest[0 .. rest.len - "_logit".len];
     }
+    var clamp_limit: i32 = 0;
+    if (mixed) {
+        if (std.mem.lastIndexOf(u8, rest, "_pclamp")) |cidx| {
+            if (kind != .down) return false;
+            const mag = std.fmt.parseInt(i32, rest[cidx + 7 ..], 10) catch return false;
+            if (mag <= 0 or mag > 128) return false;
+            clamp_limit = common.post_silu_clamp_bias + mag;
+            rest = rest[0..cidx];
+        } else if (std.mem.lastIndexOf(u8, rest, "_clamp")) |cidx| {
+            if (kind != .down) return false;
+            clamp_limit = std.fmt.parseInt(i32, rest[cidx + 6 ..], 10) catch return false;
+            if (clamp_limit < 0) return false;
+            rest = rest[0..cidx];
+        }
+    }
     var rate_masks: ClassRateMasks = .{ .g = 0, .u = 0 };
     if (mixed) {
         rate_masks = parseClassRateMasks(rest, a_meta) orelse return false;
@@ -649,7 +679,7 @@ fn resolveFoldGatedOrRg(
             if (!appendFcU32(out, common.fc_rate_mask_u, rate_masks.u)) return false;
         }
         if (kind == .down) {
-            if (!appendFcInt(out, common.fc_clamp_limit, 0)) return false;
+            if (!appendFcInt(out, common.fc_clamp_limit, clamp_limit)) return false;
         }
     }
     return sortAndFinalize(out);
@@ -769,12 +799,19 @@ pub fn resolve(
     if (custom.resolveSpecs(&moe.static_simd_specs, name, inputs, out_dtypes, targs, out)) return true;
     if (custom.resolveSpecs(&dense.rows_finish_specs, name, inputs, out_dtypes, targs, out)) return true;
 
-    // 2. Dynamic clamped mid (`sushi_exl3_rg_mid_clamp<L>`)
+    // 2. Dynamic clamped mid (`sushi_exl3_rg_mid_clamp<L>`, `sushi_exl3_rg_mid_pclamp<L>`)
     if (std.mem.startsWith(u8, name, "sushi_exl3_rg_mid_clamp")) {
         const limit = std.fmt.parseInt(i32, name["sushi_exl3_rg_mid_clamp".len..], 10) catch return false;
         if (limit < 0) return false;
         if (!custom.resolveSpecs(&moe.static_simd_specs, "sushi_exl3_rg_mid", inputs, out_dtypes, targs, out)) return false;
         if (!appendFcInt(out, common.fc_clamp_limit, limit)) return false;
+        return sortAndFinalize(out);
+    }
+    if (std.mem.startsWith(u8, name, "sushi_exl3_rg_mid_pclamp")) {
+        const mag = std.fmt.parseInt(i32, name["sushi_exl3_rg_mid_pclamp".len..], 10) catch return false;
+        if (mag <= 0 or mag > 128) return false;
+        if (!custom.resolveSpecs(&moe.static_simd_specs, "sushi_exl3_rg_mid", inputs, out_dtypes, targs, out)) return false;
+        if (!appendFcInt(out, common.fc_clamp_limit, common.post_silu_clamp_bias + mag)) return false;
         return sortAndFinalize(out);
     }
 

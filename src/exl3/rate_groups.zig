@@ -500,7 +500,7 @@ fn mixedKernel(kind: rg_kernels.Kind, classes: []const rg_kernels.RateClass, lim
     if (group > 0) try name.print(alloc, "_g{d}", .{group});
     if (dec.codebook.tabledHashMask()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[dec.table.?].digest});
     for (classes) |c| try name.print(alloc, "_{d}x{d}", .{ c.gate, c.up });
-    if (limit > 0) try name.print(alloc, "_clamp{d}", .{limit});
+    if (limit > 0) try name.print(alloc, "_clamp{d}", .{limit}) else if (limit < 0) try name.print(alloc, "_pclamp{d}", .{@abs(limit)});
     if (tile_major) try name.appendSlice(alloc, "_tm");
     try name.append(alloc, 0);
     const ins: []const [*:0]const u8 = switch (kind) {
@@ -615,11 +615,11 @@ const MidKey = struct { dim: c_int, nslots: c_int, nsplit: c_int };
 
 var mid_cfgs: kernel_src.CfgCache(MidKey, 16) = .{};
 
-var mid_kernels: [4]struct { limit: c_int = -1, kernel: ?mlx.mlx_fast_metal_kernel = null } = @splat(.{});
+var mid_kernels: [8]struct { limit: c_int = 0, kernel: ?mlx.mlx_fast_metal_kernel = null } = @splat(.{});
 
 /// The SwiGLU mid and the down input's Hadamard once per slot, `[nslots, inter]` f16: what the fused-mid down
 /// otherwise re-derives in every threadgroup of the slot.
-fn midMixed(s: mlx.mlx_stream, inner: [2]mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, limit: c_int) !mlx.mlx_array {
+pub fn midMixed(s: mlx.mlx_stream, inner: [2]mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, limit: c_int) !mlx.mlx_array {
     return midMixedSlots(s, inner, rb, slots, @intCast(mlx.mlx_array_size(slots)), limit);
 }
 
@@ -638,18 +638,21 @@ fn midMixedSlots(s: mlx.mlx_stream, inner: [2]mlx.mlx_array, rb: *const Ragged, 
         break :blk c;
     };
     const slot = for (&mid_kernels) |*k| {
-        if (k.limit == limit or k.limit == -1) break k;
+        if (k.kernel == null or k.limit == limit) break k;
     } else return error.Exl3GroupMissing;
     if (slot.kernel == null) {
         const alloc = std.heap.page_allocator;
-        const clamped = if (limit > 0) try rg_kernels.clampSwiglu(alloc, src_fused.DECODE_MID_SOURCE, limit) else null;
+        const clamped = if (limit != 0) try rg_kernels.clampSwiglu(alloc, src_fused.DECODE_MID_SOURCE, limit) else null;
         defer if (clamped) |c| alloc.free(c);
         const text: []const u8 = clamped orelse src_fused.DECODE_MID_SOURCE;
         const src = try alloc.allocSentinel(u8, text.len, 0);
         defer alloc.free(src);
         @memcpy(src, text);
         var name_buf: [64]u8 = undefined;
-        const name = try std.fmt.bufPrint(&name_buf, "sushi_exl3_rg_mid_clamp{d}\x00", .{limit});
+        const name = if (limit < 0)
+            try std.fmt.bufPrint(&name_buf, "sushi_exl3_rg_mid_pclamp{d}\x00", .{@abs(limit)})
+        else
+            try std.fmt.bufPrint(&name_buf, "sushi_exl3_rg_mid_clamp{d}\x00", .{limit});
         slot.limit = limit;
         slot.kernel = try kernels.getNamedKernel(&slot.kernel, @ptrCast(name.ptr), &.{ "ig", "iu", "svhg", "svhu", "suhd", "slots" }, &.{"prepared"}, src, "");
     }
@@ -880,7 +883,7 @@ fn routedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8) !fu
         },
         .mid => {
             const nsplit: c_int = if (k.nsplit > 0) k.nsplit else @intCast(kernels.pairSplitCountFor(k.hidden));
-            const body = if (k.limit > 0) try rg_kernels.clampSwiglu(alloc, src_fused.DECODE_MID_SOURCE, k.limit) else try alloc.dupe(u8, src_fused.DECODE_MID_SOURCE);
+            const body = if (k.limit != 0) try rg_kernels.clampSwiglu(alloc, src_fused.DECODE_MID_SOURCE, k.limit) else try alloc.dupe(u8, src_fused.DECODE_MID_SOURCE);
             return .{
                 .launch = .{ .tgs = .{ @divExact(k.inter, 128), k.nslots, 1 }, .threads = 32, .ints = try intArgs(alloc, .{ .{ "IDIM", k.inter }, .{ "NSPLIT", nsplit } }), .outs = try outs1(alloc, try halfOut(alloc, k.nslots, k.inter)) },
                 .body = body,
@@ -937,7 +940,7 @@ pub fn sharedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8)
             .header = header_text,
         },
         .mid => if (k.shared_nax) {
-            const body = if (k.limit > 0) try rg_kernels.clampSwiglu(alloc, src_fused.DECODE_MID_LINEAR_SOURCE, k.limit) else try alloc.dupe(u8, src_fused.DECODE_MID_LINEAR_SOURCE);
+            const body = if (k.limit != 0) try rg_kernels.clampSwiglu(alloc, src_fused.DECODE_MID_LINEAR_SOURCE, k.limit) else try alloc.dupe(u8, src_fused.DECODE_MID_LINEAR_SOURCE);
             return .{
                 .launch = .{ .tgs = .{ @divExact(k.inter, 128), rows, 1 }, .threads = 32, .ints = try intArgs(alloc, .{ .{ "IDIM", k.inter }, .{ "NSPLIT", nsplit } }), .outs = try outs1(alloc, try halfOut(alloc, rows, k.inter)) },
                 .body = body,
@@ -945,7 +948,7 @@ pub fn sharedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8)
                 .outs = &.{"prepared"},
             };
         } else return .{
-            .launch = .{ .tgs = .{ @divExact(k.inter, 128), rows, 1 }, .threads = 32, .ints = try intArgs(alloc, .{ .{ "ODIM", k.inter }, .{ "CLAMP_LIMIT", k.limit } }), .outs = try outs1(alloc, try halfOut(alloc, rows, k.inter)) },
+            .launch = .{ .tgs = .{ @divExact(k.inter, 128), rows, 1 }, .threads = 32, .ints = try intArgs(alloc, .{ .{ "ODIM", k.inter }, .{ "CLAMP_LIMIT", kernels.encodeClampLimit(k.limit) } }), .outs = try outs1(alloc, try halfOut(alloc, rows, k.inter)) },
             .body = src_fused.DOWN_LANE_MID_SOURCE,
             .ins = &.{ "ig", "iu", "svhg", "svhu", "suhd", "slots" },
             .outs = &.{"yd"},
@@ -992,7 +995,9 @@ pub fn buildStage(gpa: std.mem.Allocator, k: FuseKey) !FusedStage {
         for (k.classes[0..k.class_count]) |c| try name.print(alloc, "_{d}x{d}", .{ c.gate, c.up });
         try name.print(alloc, "_g{d}", .{k.group});
     }
-    if (k.stage == .mid) try name.print(alloc, "_clamp{d}", .{k.limit});
+    if (k.stage == .mid) {
+        if (k.limit < 0) try name.print(alloc, "_pclamp{d}", .{@abs(k.limit)}) else try name.print(alloc, "_clamp{d}", .{k.limit});
+    }
     if (k.coop) try name.appendSlice(alloc, if (k.rows == 1) "_one" else "_shared_rows");
     if (k.shared_nax) try name.appendSlice(alloc, "_snax");
     if (k.tile_major) try name.appendSlice(alloc, "_tm");
@@ -1154,7 +1159,7 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
     const geo = raggedGeometry(rb, topk);
     var ov = raggedOverrides();
     if (opts.shared_nax_off) ov.shared_nax_off = true;
-    if (topk < 1 or !policy.modeAdmitsBank(.ungated_fused, geo, ov) or mlx.mlx_array_dtype(x) != .bfloat16) return null;
+    if (topk < 1 or !policy.modeAdmitsBank(.ungated_fused, geo, ov) or mlx.mlx_array_dtype(x) != .bfloat16 or limit < -128 or limit > 128) return null;
     const rows = mlx.getShape(x)[0];
     const sr = sharedRate(se, rb, @intCast(rows)) orelse return null;
     const nslots: c_int = @intCast(mlx.mlx_array_size(slots));
@@ -1640,8 +1645,10 @@ pub fn moeDecode(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: 
     return moeDecodeClamped(s, x, rb, slots, scores, topk, out_dtype, shared, gate, 0);
 }
 
-/// `moeDecode` with the SwiGLU clamped at `limit` (0: none).
+/// `moeDecode` with the SwiGLU clamped at signed `limit`: `0` unclamped, `1..128` pre-SiLU (`silu(min(g, L)) * clamp(u, -L, L)`),
+/// `-128..-1` post-SiLU (`min(silu(g), -L) * clamp(u, L, -L)`).
 pub fn moeDecodeClamped(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, shared: ?mlx.mlx_array, gate: ?mlx.mlx_array, limit: c_int) !mlx.mlx_array {
+    if (limit < -128 or limit > 128) return error.InvalidExl3Clamp;
     if (rb.prefill_only) return error.Exl3SplitBankIsPrefillOnly;
     const geo = raggedGeometry(rb, topk);
     const ov = raggedOverrides();
@@ -1674,6 +1681,11 @@ pub fn moeDecodeClamped(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, 
     } else try downMixed(s, inner, rb, slots, downs, limit);
     defer _ = mlx.mlx_array_free(down);
     return kernels.downFinishReduceWithShared(s, down, rb.svh[2], slots, scores, rb.hidden, rows, topk, out_dtype, shared, gate, false);
+}
+
+/// `moeDecode` with post-SiLU clamped SwiGLU (`min(silu(g), limit) * clamp(u, -limit, limit)`) for positive `limit` (`1..128`).
+pub fn moeDecodePostSiluClamped(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, shared: ?mlx.mlx_array, gate: ?mlx.mlx_array, limit: c_int) !mlx.mlx_array {
+    return moeDecodeClamped(s, x, rb, slots, scores, topk, out_dtype, shared, gate, try root.signedClampLimit(.post_silu, limit));
 }
 
 /// The most experts the window threadgroup holds, one thread each.
@@ -2142,9 +2154,14 @@ pub fn moePrefill(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots:
     return moePrefillClamped(s, x, rb, slots, scores, topk, 0);
 }
 
-/// `moePrefill` with the SwiGLU clamped at `limit` (0: none).
+/// `moePrefill` with the SwiGLU clamped at signed `limit`: `0` unclamped, `1..128` pre-SiLU, `-128..-1` post-SiLU.
 pub fn moePrefillClamped(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int) !mlx.mlx_array {
     return moePrefillEarly(s, x, rb, slots, scores, topk, limit, null);
+}
+
+/// `moePrefill` with post-SiLU clamped SwiGLU (`min(silu(g), limit) * clamp(u, -limit, limit)`) for positive `limit` (`1..128`).
+pub fn moePrefillPostSiluClamped(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int) !mlx.mlx_array {
+    return moePrefillClamped(s, x, rb, slots, scores, topk, try root.signedClampLimit(.post_silu, limit));
 }
 
 /// `moePrefillClamped`, keeping each pool's gate and up planes in `early`.
@@ -2165,6 +2182,7 @@ pub fn moePrefillStaged(s: mlx.mlx_stream, x: mlx.mlx_array, slots: mlx.mlx_arra
 
 /// `out_dtype` null: the routed sum in x's dtype.
 fn moePrefillFrom(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, out_dtype: ?mlx.mlx_dtype) !mlx.mlx_array {
+    if (limit < -128 or limit > 128) return error.InvalidExl3Clamp;
     const rb = try src.bank();
     const rows = mlx.getShape(x)[0];
     const n = rows * topk;
@@ -2245,15 +2263,16 @@ fn prefillParts(alloc: std.mem.Allocator, stage: PrefillStage, g: PrefillGeo) !s
         },
         .mid => {
             const tgs = @divExact(g.inter, 128);
+            const enc = kernels.encodeClampLimit(g.limit);
             return .{
                 .a = .{
-                    .launch = .{ .tgs = .{ tgs, @divFloor(g.n + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", g.limit } }), .outs = try outs1(alloc, try halfOut(alloc, g.n, g.inter)) },
+                    .launch = .{ .tgs = .{ tgs, @divFloor(g.n + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", enc } }), .outs = try outs1(alloc, try halfOut(alloc, g.n, g.inter)) },
                     .body = rg_kernels.MID_PLANES_MULTI_SOURCE,
                     .ins = &rg_kernels.MID_PLANES_INS,
                     .outs = &.{"yd"},
                 },
                 .b = .{
-                    .launch = .{ .tgs = .{ tgs, @divFloor(g.rows + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", g.limit } }), .outs = try outs1(alloc, try halfOut(alloc, g.rows, g.inter)) },
+                    .launch = .{ .tgs = .{ tgs, @divFloor(g.rows + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", enc } }), .outs = try outs1(alloc, try halfOut(alloc, g.rows, g.inter)) },
                     .body = rg_kernels.SHARED_MID_MULTI_SOURCE,
                     .ins = &.{ "ig", "iu", "svhg", "svhu", "suhd" },
                     .outs = &.{"yd"},
@@ -2279,15 +2298,16 @@ fn prefillParts(alloc: std.mem.Allocator, stage: PrefillStage, g: PrefillGeo) !s
         },
         .mid_i8 => {
             const tgs = @divExact(g.inter, 128);
+            const enc = kernels.encodeClampLimit(g.limit);
             return .{
                 .a = .{
-                    .launch = .{ .tgs = .{ tgs, @divFloor(g.n + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", g.limit } }), .outs = try i8MidOuts(alloc, g.n, g.inter) },
+                    .launch = .{ .tgs = .{ tgs, @divFloor(g.n + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", enc } }), .outs = try i8MidOuts(alloc, g.n, g.inter) },
                     .body = rg_kernels.MID_PLANES_MULTI_I8_SOURCE,
                     .ins = &rg_kernels.MID_PLANES_INS,
                     .outs = &.{ "yd", "yd_s" },
                 },
                 .b = .{
-                    .launch = .{ .tgs = .{ tgs, @divFloor(g.rows + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", g.limit } }), .outs = try i8MidOuts(alloc, g.rows, g.inter) },
+                    .launch = .{ .tgs = .{ tgs, @divFloor(g.rows + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", enc } }), .outs = try i8MidOuts(alloc, g.rows, g.inter) },
                     .body = rg_kernels.SHARED_MID_MULTI_I8_SOURCE,
                     .ins = &.{ "ig", "iu", "svhg", "svhu", "suhd" },
                     .outs = &.{ "yd", "yd_s" },
@@ -2313,15 +2333,16 @@ fn prefillParts(alloc: std.mem.Allocator, stage: PrefillStage, g: PrefillGeo) !s
         },
         .mid_shared_i8 => {
             const tgs = @divExact(g.inter, 128);
+            const enc = kernels.encodeClampLimit(g.limit);
             return .{
                 .a = .{
-                    .launch = .{ .tgs = .{ tgs, @divFloor(g.n + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", g.limit } }), .outs = try outs1(alloc, try halfOut(alloc, g.n, g.inter)) },
+                    .launch = .{ .tgs = .{ tgs, @divFloor(g.n + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", enc } }), .outs = try outs1(alloc, try halfOut(alloc, g.n, g.inter)) },
                     .body = rg_kernels.MID_PLANES_MULTI_SOURCE,
                     .ins = &rg_kernels.MID_PLANES_INS,
                     .outs = &.{"yd"},
                 },
                 .b = .{
-                    .launch = .{ .tgs = .{ tgs, @divFloor(g.rows + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", g.limit } }), .outs = try i8MidOuts(alloc, g.rows, g.inter) },
+                    .launch = .{ .tgs = .{ tgs, @divFloor(g.rows + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", enc } }), .outs = try i8MidOuts(alloc, g.rows, g.inter) },
                     .body = rg_kernels.SHARED_MID_MULTI_I8_SOURCE,
                     .ins = &.{ "ig", "iu", "svhg", "svhu", "suhd" },
                     .outs = &.{ "yd", "yd_s" },
@@ -2433,7 +2454,7 @@ pub fn moePrefillSharedFusedStaged(s: mlx.mlx_stream, x: mlx.mlx_array, slots: m
 }
 
 fn moePrefillSharedFusedFrom(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, se: SharedExpert) !?mlx.mlx_array {
-    if (mlx.mlx_array_dtype(x) != .bfloat16 or topk + 1 > kernels.REDUCE_MAX_TOPK or limit < 0) return null;
+    if (mlx.mlx_array_dtype(x) != .bfloat16 or topk + 1 > kernels.REDUCE_MAX_TOPK or limit < -128 or limit > 128) return null;
     const rb = try src.bank();
     if (@rem(rb.hidden, 128) != 0 or @rem(rb.inter, 128) != 0 or !sharedServed(se, rb) or rb.count > DIRECT_PLANES) return null;
     try se.dec.requireTable();
@@ -2634,13 +2655,14 @@ pub fn sharedPrefillSeparate(s: mlx.mlx_stream, x: mlx.mlx_array, se: SharedExpe
     defer _ = mlx.mlx_array_free(gf);
     const uf = try cast(s, u, .float32);
     defer _ = mlx.mlx_array_free(uf);
-    const lim = try host_side.made(mlx.mlx_array_new_float(@floatFromInt(limit)));
+    const mag: f32 = @floatFromInt(@abs(limit));
+    const lim = try host_side.made(mlx.mlx_array_new_float(mag));
     defer _ = mlx.mlx_array_free(lim);
-    const neg = try host_side.made(mlx.mlx_array_new_float(-@as(f32, @floatFromInt(limit))));
+    const neg = try host_side.made(mlx.mlx_array_new_float(-mag));
     defer _ = mlx.mlx_array_free(neg);
     var gc = gf;
     var uc = uf;
-    var own: [3]mlx.mlx_array = .{ .{ .ctx = null }, .{ .ctx = null }, .{ .ctx = null } };
+    var own: [4]mlx.mlx_array = .{ .{ .ctx = null }, .{ .ctx = null }, .{ .ctx = null }, .{ .ctx = null } };
     defer for (own) |a| {
         if (a.ctx != null) _ = mlx.mlx_array_free(a);
     };
@@ -2650,12 +2672,20 @@ pub fn sharedPrefillSeparate(s: mlx.mlx_stream, x: mlx.mlx_array, se: SharedExpe
         own[1] = try mlxOp2(s, mlx.mlx_maximum, uf, neg);
         own[2] = try mlxOp2(s, mlx.mlx_minimum, own[1], lim);
         uc = own[2];
+    } else if (limit < 0) {
+        own[1] = try mlxOp2(s, mlx.mlx_maximum, uf, neg);
+        own[2] = try mlxOp2(s, mlx.mlx_minimum, own[1], lim);
+        uc = own[2];
     }
     var sig = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(sig);
     try mlx.check(mlx.mlx_sigmoid(&sig, gc, s));
-    const silu = try mlxOp2(s, mlx.mlx_multiply, gc, sig);
-    defer _ = mlx.mlx_array_free(silu);
+    const silu_raw = try mlxOp2(s, mlx.mlx_multiply, gc, sig);
+    defer _ = mlx.mlx_array_free(silu_raw);
+    const silu = if (limit < 0) blk: {
+        own[3] = try mlxOp2(s, mlx.mlx_minimum, silu_raw, lim);
+        break :blk own[3];
+    } else silu_raw;
     const h = try mlxOp2(s, mlx.mlx_multiply, silu, uc);
     defer _ = mlx.mlx_array_free(h);
     const act = try cast(s, h, .bfloat16);

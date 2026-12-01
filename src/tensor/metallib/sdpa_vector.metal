@@ -32,14 +32,17 @@ using namespace metal;
   instantiate_sdpa_vector(type, 64, 64)              \
   instantiate_sdpa_vector(type, 96, 96)              \
   instantiate_sdpa_vector(type, 128, 128)            \
+  instantiate_sdpa_vector(type, 192, 192)            \
   instantiate_sdpa_vector(type, 256, 256)            \
   instantiate_sdpa_vector_gqa(type, 64, 64, 8, 8)    \
   instantiate_sdpa_vector_gqa(type, 128, 128, 8, 4)  \
   instantiate_sdpa_vector_gqa(type, 128, 128, 12, 4) \
   instantiate_sdpa_vector_gqa(type, 128, 128, 16, 2) \
+  instantiate_sdpa_vector_gqa(type, 192, 192, 16, 2) \
   instantiate_sdpa_vector_aggregation(type, 64)      \
   instantiate_sdpa_vector_aggregation(type, 96)      \
   instantiate_sdpa_vector_aggregation(type, 128)     \
+  instantiate_sdpa_vector_aggregation(type, 192)     \
   instantiate_sdpa_vector_aggregation(type, 256)
 
 instantiate_sdpa_vector_heads(float)

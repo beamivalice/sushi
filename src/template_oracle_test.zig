@@ -728,11 +728,12 @@ const BuiltinCase = struct {
     python_error: ?[]const u8,
 };
 
-/// Names Python's sandbox refuses and jinja.cpp serves: every case of one is pinned below.
-const jinja_cpp_names = [_][]const u8{ "filter strip", "method indent", "method append" };
+/// Names Python's sandbox refuses and jinja.cpp/serving stacks serve: every case of one is pinned below.
+const jinja_cpp_names = [_][]const u8{ "filter fromjson", "filter strip", "method indent", "method append" };
 
-/// Each case of `jinja_cpp_names` with jinja.cpp's render of it: the engine gives it.
+/// Each case of `jinja_cpp_names` with its pinned render: the engine gives it.
 const jinja_cpp_only = [_]struct { label: []const u8, want: []const u8 }{
+    .{ .label = "filter fromjson #1", .want = "2 True None" },
     .{ .label = "filter strip #1", .want = "x|a" },
     .{ .label = "method indent #1", .want = "a\n  b\n\n  c\n|  a\n  b|a\n>\n>b" },
     .{ .label = "method append #1", .want = "2 1,2 1,2,3" },

@@ -92,6 +92,8 @@ pub const Dense = struct {
     }
 
     /// The clamped SwiGLU expert on `x` [hidden] in f64: the reference for one routed slot.
+    /// `limit > 0` clamps pre-SiLU (`silu(min(g, L)) * clamp(u, -L, L)`);
+    /// `limit < 0` clamps post-SiLU (`min(silu(g), -L) * clamp(u, L, -L)`).
     pub fn run(self: Dense, alloc: std.mem.Allocator, x: []const f32, hidden: usize, inter: usize, limit: f64, dst: []f64) !void {
         const g = try alloc.alloc(f64, inter);
         const u = try alloc.alloc(f64, inter);
@@ -99,9 +101,18 @@ pub const Dense = struct {
         matvec(self.w[1], x, inter, u);
         const act = try alloc.alloc(f32, inter);
         for (act, g, u) |*a, gv, uv| {
-            const gc = if (limit > 0) @min(gv, limit) else gv;
-            const uc = if (limit > 0) std.math.clamp(uv, -limit, limit) else uv;
-            a.* = @floatCast(gc / (1.0 + @exp(-gc)) * uc);
+            if (limit > 0) {
+                const gc = @min(gv, limit);
+                const uc = std.math.clamp(uv, -limit, limit);
+                a.* = @floatCast(gc / (1.0 + @exp(-gc)) * uc);
+            } else if (limit < 0) {
+                const mag = -limit;
+                const silu = @min(gv / (1.0 + @exp(-gv)), mag);
+                const uc = std.math.clamp(uv, -mag, mag);
+                a.* = @floatCast(silu * uc);
+            } else {
+                a.* = @floatCast(gv / (1.0 + @exp(-gv)) * uv);
+            }
         }
         matvec(self.w[2], act, hidden, dst);
     }
