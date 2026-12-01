@@ -76,7 +76,7 @@ fn checkpointsTakenAndBilled(ld: *Load, dir: []const u8, ids: []const u32, launc
         .mem_bytes = if (launch.ram) 1 << 30 else 0,
         .mem_resolver = null,
         .disk_resolver = null,
-        .ssm_checkpoint_stride = @import("server.zig").effectiveSsmCheckpointStride(server_state.ssm_checkpoint_stride, launch.capacity, launch.ram, launch.disk),
+        .ssm_checkpoint_stride = @import("bills.zig").effectiveSsmCheckpointStride(server_state.ssm_checkpoint_stride, launch.capacity, launch.ram, launch.disk),
         .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
     }, launch.disk, .load);
 

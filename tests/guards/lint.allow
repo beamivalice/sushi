@@ -10,8 +10,7 @@ template-superlinear-std src/template/template.zig:expectLimit a test helper: fi
 template-superlinear-std src/template/template.zig:expectFinderAgrees a test helper: std.mem is the oracle the finder must agree with
 json-unchecked-shape src/completions.zig:completeIds parses the object literal it formats one line above
 json-unchecked-shape src/opencode_persist.zig:merged `generated` is sushi's own provider config, of a fixed shape
-json-unchecked-shape src/server.zig:handleChatCompletions parseReasoningEffort refuses only a string reasoning_effort
-json-unchecked-shape src/server.zig:testWire test helper over a fixture body
+json-unchecked-shape src/chat_completions.zig:handleChatCompletions parseReasoningEffort refuses only a string reasoning_effort
 json-unchecked-shape src/tokenizer.zig:packTokenizerForTests test helper over a fixture file
 json-unchecked-shape src/tokenizer.zig:checkTokenizerRuleFixtures test helper over a fixture file
 json-unchecked-shape src/dsv41/dsv41_config.zig:parseText test helper over the release config
@@ -58,7 +57,7 @@ promise-active src/model_load/warmup.zig:decodeFwdUbench the load's decode profi
 promise-active src/static_bill.zig:now the engine's counts at a load's start, which its `seen` is measured from, no promise
 promise-active src/static_bill.zig:seal measures what the active count holds of the load's own model bill (the ledger's `seen`), no promise
 request-bool-read src/responses_api.zig:appendFunctionToolEcho echoes a tool's `strict` as null for another type; it reads nothing the request acts on
-request-bool-read src/server.zig:handleWebTools refuses a non-bool browse, vision and write by name before reading them
+request-bool-read src/web_tools.zig:handleWebTools refuses a non-bool browse, vision and write by name before reading them
 request-bool-read src/server.zig:handleLoadModelStrict refuses a non-bool default by name before reading it
 ceiling-raw-read src/main.zig:settleDeviceReads asks the device once before any load so a load asks MLX nothing; it reads no ceiling
 ceiling-raw-read src/main.zig:autoResidentMemBytes the registry's resident-model cap at boot, before the GPU floor is measured; no admission reads it

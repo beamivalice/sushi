@@ -271,7 +271,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
   | 96x96, the 1536² cap (2304) | 502 ms | 570 ms | +14% |
 
 - **Bills**: `mimo2_load.sourceResidentBytes(io, allocator, model_dir, vision)` adds the tower as stored (1,457,188,864 bytes) when it loads.
-  The encode's scratch is the media path's fit check (`server.towerFitFault` -> `visionScratchBytes`, which takes
+  The encode's scratch is the media path's fit check (`request_media.towerFitFault` -> `visionScratchBytes`, which takes
   `mimo_vision.encodeScratchBytes` for this tower instead of the N² score-sheet formula): a request whose largest
   image does not fit is a named 400. The stream is evaluated per block so one block's buffers are the peak:
   measured 57 / 1645 / 1686 MB at 196 / 8160 / 9216 patches against bills of 111 / 1905 / 2143 MB. Without the

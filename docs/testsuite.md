@@ -352,8 +352,9 @@ on, and it runs every time, so a new or edited file is always read. A report rea
   `ErrorEnvelope` builds every error answer by the request's API (and a literal or declared-type init of it outside
   `http.zig` is the same hand-built body); tests and `*_test.zig` files exempt, and
   `tests/guards/error_body_probes.txt` holds its 28 probes.
-  `request-bool-read` flags `x == .bool` and `x != .bool` in the files that read a request body (`server`, `anthropic`,
-  `completions`, `responses_api`, `http_conn`, `request_policy`, `generation_stream`): a request's bool is read by
+  `request-bool-read` flags `x == .bool` and `x != .bool` in the files that read a request body (`server`,
+  `chat_completions`, `web_tools`, `anthropic`, `completions`, `responses_api`, `http_conn`, `request_policy`,
+  `generation_stream`): a request's bool is read by
   `request_parse.boolField`, so another type is refused by name and never read as the default.
   `in-place-write` flags `mlx_slice_update` outside `mlx_pages.zig`, `src/mlx.zig` and `src/tensor/` (tests exempt), and
   an `InPlace` built outside `mlx_pages.zig`: a buffer written in place is held as `mlx_pages.InPlace`, which records its
@@ -372,7 +373,8 @@ on, and it runs every time, so a new or edited file is always read. A report rea
   `returned-handle-unguarded`, `closure-compile-seam`, `random-draw-seam`, `disk-read-stream`,
   `host-maker-unchecked`, `array-unowned-across-try`, `conn-read-unbounded`, `ceiling-raw-read`,
   `detached-global-read`, `pack-state-seam`, `usage-hand-built`, `slice-after-clear`, `unchecked-mlx-eval`, and
-  `scheduler-leaf-import` (`src/scheduler/` must not import `scheduler.zig`, `server.zig`, scheduler callers, or architecture modules).
+  `scheduler-leaf-import` (`src/scheduler/` must not import `scheduler.zig`, `server.zig`, scheduler callers, or architecture modules),
+  and `server-ingress-layer` (enforces the strict acyclic layer DAG across the 30 HTTP/ingress/API/server modules and keeps host-tier ingress leaves MLX/engine-free).
 - `tests/guards/lint.allow` holds `<rule> <file>:<fn> <reason>`, one per line, for a hit that is deliberate. An entry
   that matches nothing is stale and fails, so the list only shrinks; an entry without a reason fails naming the line.
 - A new rule ships its red probe in `tests/test_lint.sh`, a green case for the near miss it must leave alone, and its

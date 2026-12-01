@@ -2,7 +2,7 @@
 
 How prompts are rendered and how model output is split into reasoning, content and tool calls: the Jinja render and
 its silent fallback, the tool-call parse chain and its one chokepoint, think-tag handling, loop stops, and the
-replay-pinned invariants. Read this before touching `src/reply_tags.zig`, `src/tool_syntax.zig`, `src/tool_reading.zig`, `src/think_tags.zig`, `src/tool_calls.zig`, `src/tool_schema.zig`, `src/chat.zig`, `src/reply.zig`, `src/reply_stream.zig`, `src/stream_pump.zig`, the tool paths in `src/server.zig`, or
+replay-pinned invariants. Read this before touching `src/reply_tags.zig`, `src/tool_syntax.zig`, `src/tool_reading.zig`, `src/think_tags.zig`, `src/tool_calls.zig`, `src/tool_schema.zig`, `src/chat.zig`, `src/reply.zig`, `src/reply_stream.zig`, `src/stream_pump.zig`, `src/request_arm.zig`, `src/chat_completions.zig`, `src/server.zig`, or
 `src/format_corpus_test.zig`.
 
 Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-http-apis.md),
@@ -353,12 +353,12 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
 - **One parser, every wire shape** (`tool_calls.parseToolChoice`): chat nests the name under `function`, Responses and
   Anthropic carry it flat, Anthropic spells required `any`. A Responses string other than auto, none or required, a Responses object that is not a function and an Anthropic `tool_choice` that is not an object typed auto, any, tool or none (`tool` naming a function) is a 400 by name (`request_parse.responsesToolChoiceShape`, `request_parse.anthropicToolChoiceFault`), never read as `auto`; chat validates `tool_choice` via `request_parse.chatToolChoiceFault`. A Messages `tool_result` flagged `is_error` reaches the prompt as `Error: ` before its text (`markToolError`).
 - **`none` withholds the tools, skips the parser, and on chat, Messages and Responses ends the turn at the call opener**: a model that sees
-  earlier calls in the history writes one anyway, as raw text in the answer. `request_policy.noneEnd` through `server.noneEndFor` (the one place, every surface, both stream modes) appends
+  earlier calls in the history writes one anyway, as raw text in the answer. `request_policy.noneEnd` through `request_policy.noneEndFor` (the one place, every surface, both stream modes) appends
   the template's opener tag (`chat.callOpener`, `<tool_call>` on all three families) to `eos_ids` when it is one token, and leaves
   it unarmed when the tokenizer splits it (its first piece would be a plain `<`). Every probe reads the closer the template RENDERS, plain or Hy4's `</think:opensource>` (`think_tags.lastRenderedCloseBefore`); a server lookup by the plain text (the budget's closer, the continuation bridge) reaches Hy4's one token through the tokenizer's alias. Drafts stay on.
   The chat page and `sushi run` send `tool_choice: "none"` on every request that offers no tools.
 - **`required`/`any` and a named function are enforced at decode** (`decode_constraints.CallForce`, armed by
-  `server.armCallForce`): the markup the template itself writes after a closed thought (`chat.forcedCallText`; Qwen3.8
+  `request_arm.armCallForce`): the markup the template itself writes after a closed thought (`chat.forcedCallText`; Qwen3.8
   `\n\n<tool_call>\n<function=`, MiMo `<tool_call><function=`) is committed as tokens, through the name and its
   delimiter when one is named. For `required` the name is then one of the DECLARED names (each with its delimiter, as
   ids: a lone continuation is committed, a branch is a sample among its ids), since the model wrote `getTime` and
@@ -400,9 +400,9 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   (`pendingCall`, which a stream's keepalive repeats) holds `tool_calls.PartialRead` and writes no `[tool-parse]` note (every site goes through `tool_calls.note`); any other line it raises still writes.
 - Whether a prompt ends inside a think block is a property of the RENDERED BYTES (`promptOpensThink`), never ANDed
   with `enable_thinking`; `ReplyStream.in_think_block` seeds from `prompt_opened_think` ALONE (when unconstrained) across
-  all three surfaces (`generation_stream.zig`, `anthropic.zig`, and `responses_api.zig` with `live_tool_gate = true`); a model can
+  all three surfaces (`chat_completions.zig`, `anthropic.zig`, and `responses_api.zig` with `live_tool_gate = true`); a model can
   open its OWN block (`modelThinkOpener`).
-- **Unified Track B streaming (`src/reply_stream.zig`, `src/stream_pump.zig`)**: Chat (`generation_stream.zig`),
+- **Unified Track B streaming (`src/reply_stream.zig`, `src/stream_pump.zig`)**: Chat (`chat_completions.zig`),
   `/v1/messages` (`anthropic.zig`), and `/v1/responses` (`responses_api.zig`, `live_tool_gate = true`) all instantiate
   `ReplyStream` and run through `stream_pump.run`. Under `has_tools` (and unconstrained, `gated_stream`), `stepGatedLive`
   buffers until `streamShouldBufferForToolsScan` clears; `.hold_thinking` streams reasoning incrementally across all
@@ -523,4 +523,4 @@ Cuts are intentional stops: `finish_reason "stop"`, `finish_details:{"type":"rep
 logged, non-streaming trimmed to the span start. Guard: `tests/test_loop_stop_signal.sh`.
 The decode loop asks every tick through `degenerate.TailGuard`, which counts the window's distinct tokens as tokens arrive and runs the
 full near-repeat judgement only when that vocabulary ratio could convict; `degenerateTail` is its oracle and must give the same verdict.
-- **A loop convicted inside an open thought closes the thought instead of ending the turn** (`closeThoughtOnLoop`): a `stop` with no answer or call reads as a finished agent turn. The reasoning budget's early-stop line and closer are committed once per request (`[loop-recover]`) and the model answers; an answer-side loop, a second loop or no room before `max_tokens` keeps the cut. The line is built when the loop is convicted (`server.loopCloseBound`), never armed at request start: a request carrying a `think_bound` is refused DFlash2 (`glmDflashEligible`). The forced tokens ride `commitThoughtClose` like the budget's, so stream and non-stream see the same bytes.
+- **A loop convicted inside an open thought closes the thought instead of ending the turn** (`closeThoughtOnLoop`): a `stop` with no answer or call reads as a finished agent turn. The reasoning budget's early-stop line and closer are committed once per request (`[loop-recover]`) and the model answers; an answer-side loop, a second loop or no room before `max_tokens` keeps the cut. The line is built when the loop is convicted (`request_arm.loopCloseBound`), never armed at request start: a request carrying a `think_bound` is refused DFlash2 (`glmDflashEligible`). The forced tokens ride `commitThoughtClose` like the budget's, so stream and non-stream see the same bytes.

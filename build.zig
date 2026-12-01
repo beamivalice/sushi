@@ -710,10 +710,10 @@ const test_domains = [_]TestDomain{
         "vision_common",  "repack_stamp_test",
     } },
     .{ .name = "server", .root = "src/tests_server.zig", .compile_gib = 10, .run_gib = 5, .weight = 20, .needs_version = true, .needs_encoder = true, .files = &.{
-        "anthropic",     "bench",          "byte_budget", "cli",           "completions", "downloads",      "generation_stream",
-        "http_conn",     "http_head",      "launch",      "main",          "metrics",     "model_settings", "models_api",
-        "request_media", "request_policy", "responses",   "responses_api", "server",      "server_test",    "settings_api",
-        "sleep_inhibit", "status",         "stream_pump", "version",     "vision_queue",
+        "anthropic",         "bench",          "byte_budget",       "chat_completions", "cli",            "completions",  "downloads",
+        "generation_stream", "http_conn",      "http_head",         "launch",           "main",           "metrics",      "model_settings",
+        "models_api",        "request_admission", "request_media",  "request_policy",   "responses",      "responses_api", "server",
+        "server_test",       "settings_api",   "sleep_inhibit",     "status",           "stream_pump",    "version",      "vision_queue",
     } },
     .{ .name = "prefix-cache", .root = "src/tests_prefix_cache.zig", .run_gib = 2, .weight = 10, .files = &.{
         "disk_placement",          "dsv41/dsv41_prefix_cache_test", "glm5/glm5_prefix_cache_test", "kv_disk_fs",

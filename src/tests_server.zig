@@ -29,6 +29,7 @@ test {
     _ = @import("anthropic.zig");
     _ = @import("bench.zig");
     _ = @import("byte_budget.zig");
+    _ = @import("chat_completions.zig");
     _ = @import("cli.zig");
     _ = @import("completions.zig");
     _ = @import("downloads.zig");
@@ -40,6 +41,7 @@ test {
     _ = @import("metrics.zig");
     _ = @import("model_settings.zig");
     _ = @import("models_api.zig");
+    _ = @import("request_admission.zig");
     _ = @import("request_media.zig");
     _ = @import("request_policy.zig");
     _ = @import("responses.zig");

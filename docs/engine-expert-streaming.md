@@ -96,7 +96,7 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
   shrinks by its weights. A budget that cannot hold it beside two slots per layer is `SsdBudgetBelowVision` (503).
 - **The encode transient is not reserved.** The load proves the largest single image the tower's processor admits
   (`arch_media.largestImageEncodeBytes`) beside the budget: `budget + planned KV + that encode <= wired limit`, else
-  `SsdBudgetExceedsWiredLimit`. Every request is then billed live like a resident one (`towerFitFault`); its vision
+  `SsdBudgetExceedsWiredLimit`. Every request is then billed live like a resident one (`request_media.towerFitFault`); its vision
   tokens ride the prompt's admission bill.
 - The forward splices the rows the same way streamed or resident (the embedding step is shared): greedy bytes match.
 - `/props settings.vision` reports `loaded`, `source` and the streamed tower and encode bytes.

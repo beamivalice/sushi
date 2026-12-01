@@ -318,11 +318,11 @@ fn cacheRoot(allocator: std.mem.Allocator) ![]u8 {
 
 pub fn handleList(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
     const registry = server_state.global_registry orelse {
-        try http.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
     const root = cacheRoot(allocator) catch {
-        try http.sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "No cache directory", 500);
+        try http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "No cache directory", 500);
         return;
     };
     defer allocator.free(root);
@@ -344,7 +344,7 @@ pub fn handleList(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
     defer volume_info.deinit(allocator);
     const body = try renderList(allocator, root, volume_info.space, volume_info.name, volume_info.path, namespaces, loaded, other);
     defer allocator.free(body);
-    try http.sendResponse(stream, "200 OK", "application/json", body);
+    try http_conn.sendResponse(stream, "200 OK", "application/json", body);
 }
 
 const Scope = enum { model, stale, all, namespace };
@@ -368,25 +368,25 @@ pub fn parseScope(name: []const u8) ?Scope {
 
 pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, request_body: []const u8) !void {
     const sch = server_state.global_scheduler orelse {
-        try http.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, request_body, .{}) catch {
-        try http.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Body must be JSON", 400);
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Body must be JSON", 400);
         return;
     };
     defer parsed.deinit();
     const obj = if (parsed.value == .object) parsed.value.object else {
-        try http.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Body must be a JSON object", 400);
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Body must be a JSON object", 400);
         return;
     };
     const scope_name = if (obj.get("scope")) |s| (if (s == .string) s.string else "") else "";
     const scope = parseScope(scope_name) orelse {
-        try http.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "scope must be \"model\", \"namespace\", \"stale\" or \"all\"", 400);
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "scope must be \"model\", \"namespace\", \"stale\" or \"all\"", 400);
         return;
     };
     const root = cacheRoot(allocator) catch {
-        try http.sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "No cache directory", 500);
+        try http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "No cache directory", 500);
         return;
     };
     defer allocator.free(root);
@@ -399,44 +399,44 @@ pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, reques
 
     if (scope == .namespace) {
         const ns = clearNamespaceId(obj) orelse {
-            try http.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "id must be a 16-digit lowercase hex namespace name", 400);
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "id must be a 16-digit lowercase hex namespace name", 400);
             return;
         };
         const loaded = try loadedTiers(allocator, sch.registry);
         defer allocator.free(loaded);
         if (ownerOf(loaded, ns) != null) {
-            try http.sendErrorResponse(allocator, stream, "409 Conflict", "namespace_in_use", "A loaded model uses this namespace; clear it with scope \"model\"", 409);
+            try http_conn.sendErrorResponse(allocator, stream, "409 Conflict", "namespace_in_use", "A loaded model uses this namespace; clear it with scope \"model\"", 409);
             return;
         }
         namespace_result = deleteNamespaces(allocator, stream.io, root, &.{}, ns);
         const r = namespace_result.?;
         if (r.namespaces == 0 and r.skipped_live == 0 and r.refused_links == 0) {
-            try http.sendErrorResponse(allocator, stream, "404 Not Found", "namespace_not_found", "No such namespace in the cache", 404);
+            try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "namespace_not_found", "No such namespace in the cache", 404);
             return;
         }
     }
 
     if (scope == .model) {
         const id = clearModelId(obj) orelse {
-            try http.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "model must be a model id", 400);
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "model must be a model id", 400);
             return;
         };
         const entry = sch.registry.resolveEntry(id) catch |err| {
             const no_default = err == error.NoDefaultModel;
-            try http.sendErrorResponse(allocator, stream, if (no_default) "503 Service Unavailable" else "404 Not Found", if (no_default) "no_model" else "model_not_found", if (no_default) http.no_model_message else "Unknown model id", if (no_default) 503 else 404);
+            try http_conn.sendErrorResponse(allocator, stream, if (no_default) "503 Service Unavailable" else "404 Not Found", if (no_default) "no_model" else "model_not_found", if (no_default) http.no_model_message else "Unknown model id", if (no_default) 503 else 404);
             return;
         };
         const r = sch.prefixAdmin(.{ .entry = entry }) catch {
-            try http.sendErrorResponse(allocator, stream, "503 Service Unavailable", http.shutting_down_type, http.shutting_down_message, 503);
+            try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", http.shutting_down_type, http.shutting_down_message, 503);
             return;
         };
         switch (r.outcome) {
             .not_loaded => {
-                try http.sendErrorResponse(allocator, stream, "409 Conflict", "model_not_loaded", "The model is not loaded or has no SSD prefix cache; use scope \"stale\" to delete the caches of unloaded models", 409);
+                try http_conn.sendErrorResponse(allocator, stream, "409 Conflict", "model_not_loaded", "The model is not loaded or has no SSD prefix cache; use scope \"stale\" to delete the caches of unloaded models", 409);
                 return;
             },
             .busy => {
-                try http.sendErrorResponse(allocator, stream, "409 Conflict", "model_busy", "A request is using the model; retry when it finishes", 409);
+                try http_conn.sendErrorResponse(allocator, stream, "409 Conflict", "model_busy", "A request is using the model; retry when it finishes", 409);
                 return;
             },
             .cleared => {
@@ -490,7 +490,7 @@ pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, reques
     }
     try w.writeAll("]}");
     log.info("[prefix-cache-admin] clear scope={s}: freed {d} MB\n", .{ @tagName(scope), (model_freed +| stale.bytes) >> 20 });
-    try http.sendResponse(stream, "200 OK", "application/json", out.written());
+    try http_conn.sendResponse(stream, "200 OK", "application/json", out.written());
 }
 
 // ── Tests ──

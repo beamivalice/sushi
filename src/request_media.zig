@@ -14,22 +14,280 @@ const vision_queue = @import("vision_queue.zig");
 const model_load = @import("model_load.zig");
 const model_registry_mod = @import("model_registry.zig");
 const model_settings = @import("model_settings.zig");
+const request_parse = @import("request_parse.zig");
+const request_fields = @import("request_fields.zig");
+const json_text = @import("json_text.zig");
+const bills_refusal = @import("bills_refusal.zig");
 const stb = @import("stb");
 const webp = @import("webp");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const LoadedModel = model_registry_mod.LoadedModel;
 const testing = std.testing;
-const server = @import("server.zig");
-const server_state = @import("server_state.zig");
-const generation_stream = @import("generation_stream.zig");
-const MropeData = server.MropeData;
-const WirePos = server.WirePos;
 const prefillHeadroomNow = @import("bills.zig").prefillHeadroomNow;
-const mapGenerationError = generation_stream.mapGenerationError;
-const testWire = server.testWire;
-const test_png_blue = server.test_png_blue;
-const test_png_red = server.test_png_red;
-const towerFitFault = server.towerFitFault;
+
+/// Where a request body keeps the message a media fault belongs to
+/// (`messages[3]`, `input[1]`).
+pub const WirePos = struct { list: []const u8, index: usize };
+
+pub const WireVocab = enum { openai, anthropic };
+
+/// One message's content array read in order.
+pub const ReadContent = struct {
+    text: []const u8 = "",
+    images: ?[]const chat_mod.ImageData = null,
+    videos: ?[]const chat_mod.VideoData = null,
+    audio: ?[]const chat_mod.AudioData = null,
+    media_parts: ?[]const chat_mod.MediaPart = null,
+};
+
+/// An Anthropic image block's source as a URL the decoder reads: base64 as a
+/// data URL, a `url` source as given. Caller frees.
+pub fn anthropicImageUrl(allocator: std.mem.Allocator, block: std.json.Value) !?[]u8 {
+    const src = block.object.get("source") orelse return null;
+    if (src != .object) return null;
+    const stype = if (src.object.get("type")) |t| (if (t == .string) t.string else "") else "";
+    if (std.mem.eql(u8, stype, "base64")) {
+        const media_type = if (src.object.get("media_type")) |v| (if (v == .string) v.string else "image/png") else "image/png";
+        const data = if (src.object.get("data")) |v| (if (v == .string) v.string else "") else "";
+        if (data.len == 0) return null;
+        return try std.fmt.allocPrint(allocator, "data:{s};base64,{s}", .{ media_type, data });
+    }
+    if (std.mem.eql(u8, stype, "url")) {
+        const url = if (src.object.get("url")) |v| (if (v == .string) v.string else "") else "";
+        if (url.len == 0) return null;
+        return try allocator.dupe(u8, url);
+    }
+    return null;
+}
+
+/// Read a content array: text parts join as `joinedTextParts` does, and each
+/// media part is decoded into `media` and placed at the text offset it sat at,
+/// so the template renders its placeholder there.
+pub fn readContentParts(
+    allocator: std.mem.Allocator,
+    media: *RequestMedia,
+    texts: *std.ArrayList([]const u8),
+    parts: []const std.json.Value,
+    vocab: WireVocab,
+    pos: WirePos,
+    vp: chat_mod.VisionPreproc,
+) !ReadContent {
+    const img_slot = try media.openImages();
+    const vid_slot = try media.openVideos();
+    const aud_slot = try media.openAudio();
+    var placed = std.ArrayList(chat_mod.MediaPart).empty;
+    defer placed.deinit(allocator);
+    // The length the joined text has reached: a media part renders there.
+    var joined_len: usize = 0;
+    for (parts) |part| {
+        if (part != .object) continue;
+        const tv = part.object.get("type") orelse continue;
+        if (tv != .string) continue;
+        const ptype = tv.string;
+        if (std.mem.eql(u8, ptype, "text")) {
+            const t = part.object.get("text") orelse continue;
+            if (t != .string or t.string.len == 0) continue;
+            joined_len += t.string.len + @intFromBool(joined_len > 0);
+        } else if (vocab == .openai and std.mem.eql(u8, ptype, "image_url")) {
+            if (media.addImage(img_slot, openAiImageUrl(part), vp, pos))
+                try placed.append(allocator, .{ .at = joined_len, .kind = .image });
+        } else if (vocab == .anthropic and std.mem.eql(u8, ptype, "image")) {
+            const url = try anthropicImageUrl(allocator, part);
+            defer if (url) |u| allocator.free(u);
+            if (media.addImage(img_slot, url, vp, pos))
+                try placed.append(allocator, .{ .at = joined_len, .kind = .image });
+        } else if (vocab == .openai and std.mem.eql(u8, ptype, "video_url")) {
+            // A video is, on the wire, an ordered array of frame image data
+            // URLs: frame extraction is the client's job.
+            var frame_urls = std.ArrayList([]const u8).empty;
+            defer frame_urls.deinit(allocator);
+            var fps: f64 = 24;
+            if (part.object.get("video_url")) |vid_obj| if (vid_obj == .object) {
+                if (vid_obj.object.get("fps")) |v| {
+                    const rate: f64 = request_parse.jsonNumber(v) orelse 0;
+                    if (std.math.isFinite(rate) and rate > 0) fps = rate;
+                }
+                if (vid_obj.object.get("frames")) |frames| if (frames == .array) {
+                    for (frames.array.items) |f| if (f == .string) try frame_urls.append(allocator, f.string);
+                };
+            };
+            if (media.addVideo(vid_slot, frame_urls.items, vp, pos)) {
+                const videos = media.videos(vid_slot);
+                videos.items[videos.items.len - 1].fps = fps;
+                try placed.append(allocator, .{ .at = joined_len, .kind = .video });
+            }
+        } else if (vocab == .openai and std.mem.eql(u8, ptype, "input_audio")) {
+            const data: ?[]const u8 = if (part.object.get("input_audio")) |a| (if (a == .object) (if (a.object.get("data")) |d| (if (d == .string) d.string else null) else null) else null) else null;
+            media.addAudio(aud_slot, data, pos);
+        }
+    }
+    const joined = try request_parse.joinedTextParts(allocator, parts);
+    if (joined.owned) try texts.append(allocator, joined.text);
+    return .{
+        .text = joined.text,
+        .images = media.imagesSlice(img_slot),
+        .videos = media.videosSlice(vid_slot),
+        .audio = media.audioSlice(aud_slot),
+        .media_parts = try media.ownParts(&placed),
+    };
+}
+
+/// A request body's messages and every buffer they borrow, owned in one place.
+pub const WireMessages = struct {
+    allocator: std.mem.Allocator,
+    messages: std.ArrayList(chat_mod.Message) = .empty,
+    media: RequestMedia,
+    tool_call_lists: std.ArrayList([]const chat_mod.ToolCall) = .empty,
+    /// Joined text, serialized tool arguments and other strings messages borrow.
+    texts: std.ArrayList([]const u8) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) WireMessages {
+        return .{ .allocator = allocator, .media = RequestMedia.init(allocator) };
+    }
+
+    /// The one way a reader adds a message: one that carries nothing is dropped (`Message.carriesNothing`).
+    pub fn push(self: *WireMessages, msg: chat_mod.Message) !void {
+        if (msg.carriesNothing()) return;
+        try self.messages.append(self.allocator, msg);
+    }
+
+    pub fn deinit(self: *WireMessages) void {
+        for (self.tool_call_lists.items) |tcs| self.allocator.free(tcs);
+        self.tool_call_lists.deinit(self.allocator);
+        for (self.texts.items) |s| self.allocator.free(s);
+        self.texts.deinit(self.allocator);
+        self.media.deinit();
+        self.messages.deinit(self.allocator);
+    }
+};
+
+/// Every message of a chat-completions body, each with its media decoded and
+/// placed where it sat — user, tool or any other role.
+pub fn readOpenAiMessages(wire: *WireMessages, items: []const std.json.Value, vp: chat_mod.VisionPreproc) !void {
+    const allocator = wire.allocator;
+    for (items, 0..) |msg_val, raw_index| {
+        const message = try request_fields.messageOf(msg_val);
+        const obj = message.obj;
+        const role = chat_mod.canonicalRole(message.role);
+
+        var read: ReadContent = .{};
+        switch (try request_fields.contentOf(obj.get("content"))) {
+            .none => {},
+            .text => |t| read.text = t,
+            .parts => |parts| read = try readContentParts(allocator, &wire.media, &wire.texts, parts, .openai, .{ .list = "messages", .index = raw_index }, vp),
+        }
+
+        var msg_tool_calls: ?[]const chat_mod.ToolCall = null;
+        if (std.mem.eql(u8, role, "assistant")) {
+            if (obj.get("tool_calls")) |tc_val| {
+                if (tc_val == .array) {
+                    var tcs = std.ArrayList(chat_mod.ToolCall).empty;
+                    for (tc_val.array.items) |tc_item| {
+                        if (tc_item != .object) continue;
+                        const tc_id = if (tc_item.object.get("id")) |v| (if (v == .string) v.string else "") else "";
+                        const func = tc_item.object.get("function") orelse continue;
+                        if (func != .object) continue;
+                        const fn_name = if (func.object.get("name")) |v| (if (v == .string) v.string else "") else "";
+                        const args = try json_text.callArguments(allocator, func.object.get("arguments"));
+                        if (args.owned) wire.texts.append(allocator, args.text) catch |e| {
+                            allocator.free(args.text);
+                            return e;
+                        };
+                        try tcs.append(allocator, .{ .id = tc_id, .name = fn_name, .arguments = args.text });
+                    }
+                    if (tcs.items.len > 0) {
+                        const owned = try tcs.toOwnedSlice(allocator);
+                        try wire.tool_call_lists.append(allocator, owned);
+                        msg_tool_calls = owned;
+                    } else {
+                        tcs.deinit(allocator);
+                    }
+                }
+            }
+        }
+
+        const tool_call_id: ?[]const u8 = if (std.mem.eql(u8, role, "tool"))
+            (if (obj.get("tool_call_id")) |v| (if (v == .string) v.string else null) else null)
+        else
+            null;
+
+        // Reasoning the client round-trips on assistant history. Dropping it
+        // starves templates that persist reasoning across turns: every
+        // prior turn renders the empty <think></think> nothink signature and
+        // the model stops thinking from turn 2 of a session.
+        const msg_reasoning: ?[]const u8 = if (std.mem.eql(u8, role, "assistant"))
+            request_parse.messageReasoningFromObj(obj)
+        else
+            null;
+
+        // DeepSeek-V4.1's quick instruction; `request_fields` refused any name outside the six.
+        const msg_task: ?[]const u8 = if (obj.get("task")) |v| (if (v == .string) v.string else null) else null;
+
+        try wire.push(.{
+            .role = role,
+            .content = read.text,
+            .tool_calls = msg_tool_calls,
+            .tool_call_id = tool_call_id,
+            .images = read.images,
+            .videos = read.videos,
+            .audio = read.audio,
+            .media_parts = read.media_parts,
+            .reasoning_content = msg_reasoning,
+            .task = msg_task,
+        });
+    }
+}
+
+/// The encode's fit check, before it runs: `visionEncodeBill` must fit what the
+/// GPU has left.
+pub fn towerFitFault(config: *const model_mod.ModelConfig, images: []const chat_mod.ImageData, videos: []const chat_mod.VideoData, rows: usize, available: u64) ?MediaFault {
+    if (config.qv_heads == 0) return null;
+    const bill = visionEncodeBill(config, images, videos, rows);
+    const worst = bill.largest_group_patches;
+    const needed = bill.bytes;
+    if (needed <= available) return null;
+    const u = bills_refusal.Mem.unitOf(needed, available);
+    return MediaFault.init(false, "This image or video needs {f} of GPU memory to encode, and {f} is available (its largest block is {d} patches).\nTo send it:\n- Send a smaller image or a shorter video, or fewer at once.\n- Quit other apps or unload another model on the Models page, then retry.", .{ bills_refusal.Mem.need(needed, u), bills_refusal.Mem.have(available, u), worst });
+}
+
+/// Qwen3-VL interleaved M-RoPE position-id table for a request. `pos` (owned) is
+/// the flat [3 × total] i32 table threaded to the slot; null for non-Qwen / no
+/// images. Pass-through bundle so sub-handlers thread one value, not three.
+pub const MropeData = struct {
+    pos: ?[]const i32 = null,
+    total: usize = 0,
+    delta: i32 = 0,
+};
+
+// 8x8 solid PNGs: red and blue.
+pub const test_png_red = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR42mP4z8CAFTEMLQkAKP8/wc53yE8AAAAASUVORK5CYII=";
+pub const test_png_blue = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEElEQVR42mNgYPiPAw0pCQCpcD/B/MtF/AAAAABJRU5ErkJggg==";
+
+pub fn testOpenAiWire(body: []const u8) !struct { parsed: std.json.Parsed(std.json.Value), wire: WireMessages } {
+    // The processor is the arch's: a build without it cannot decode these images.
+    if (!arch_media.servesMode(fx.wire_vp.mode)) return error.SkipZigTest;
+    const parsed = try request_parse.parseSpelled(std.testing.allocator, body);
+    errdefer parsed.deinit();
+    var wire = WireMessages.init(std.testing.allocator);
+    errdefer wire.deinit();
+    const root = if (parsed.value == .object) parsed.value.object else return error.InvalidMessages;
+    const msgs = root.get("messages") orelse return error.InvalidMessages;
+    if (msgs != .array) return error.InvalidMessages;
+    try readOpenAiMessages(&wire, msgs.array.items, fx.wire_vp);
+    return .{ .parsed = parsed, .wire = wire };
+}
+
+const Processors = struct { qwen: ?chat_mod.VisionPreproc, mimo: ?chat_mod.VisionPreproc, glm5: ?chat_mod.VisionPreproc, dsv41: ?chat_mod.VisionPreproc };
+
+fn processors() Processors {
+    const cfgs = fx.towerConfigs();
+    return .{
+        .qwen = if (cfgs[0]) |*c| visionPreprocFromConfig(c) else null,
+        .mimo = if (cfgs[1]) |*c| visionPreprocFromConfig(c) else null,
+        .glm5 = if (cfgs[2]) |*c| visionPreprocFromConfig(c) else null,
+        .dsv41 = testVp("deepseek_v41"),
+    };
+}
 
 const test_png_0 = "data:image/png;base64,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";
 const test_png_1 = "data:image/png;base64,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";
@@ -263,22 +521,6 @@ test "a request whose image will not decode is refused naming it when it is keye
     var bad: usize = 0;
     try std.testing.expectError(error.ImageUndecodable, keyMedia(a, &cfg, &placed, &images, &.{}, &bad));
     try std.testing.expectEqual(@as(usize, 1), bad);
-}
-
-test "a media encode refused after the restore reaches the client with the text and status it was given" {
-    const a = std.testing.allocator;
-    var refused = vision_queue.MediaRefusal.init(false, "needs ~9 MB, ~1 MB is available", .{});
-    server_state.slot_media_refusal = refused;
-    const wire = try mapGenerationError(a, error.MediaRefused);
-    defer wire.deinit(a);
-    try std.testing.expectEqual(@as(u32, 400), wire.code);
-    try std.testing.expectEqualStrings("needs ~9 MB, ~1 MB is available", wire.message);
-    try std.testing.expectEqual(@as(?vision_queue.MediaRefusal, null), server_state.slot_media_refusal);
-    refused.server_error = true;
-    server_state.slot_media_refusal = refused;
-    const failed = try mapGenerationError(a, error.MediaRefused);
-    defer failed.deinit(a);
-    try std.testing.expectEqual(@as(u32, 500), failed.code);
 }
 
 /// A request carrying images/video/audio on a model serving WITHOUT its tower
@@ -1351,13 +1593,13 @@ test "RequestMedia frees every decoded buffer it was handed" {
 test "readOpenAiMessages: every message's media decodes and sits at its content offset" {
     // An agent turn: the human's screenshot two turns back, then a tool result
     // carrying a new one. Both reach the prompt, each where it was sent.
-    var t = try testWire("{\"messages\":[" ++
+    var t = try testOpenAiWire("{\"messages\":[" ++
         "{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64," ++ test_png_red ++ "\"}},{\"type\":\"text\",\"text\":\"look\"}]}," ++
         "{\"role\":\"assistant\",\"content\":\"seen\"}," ++
         "{\"role\":\"user\",\"content\":\"take a screenshot\"}," ++
         "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"screenshot\",\"arguments\":\"{}\"}}]}," ++
         "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":[{\"type\":\"text\",\"text\":\"shot:\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64," ++ test_png_blue ++ "\"}}]}" ++
-        "]}", .openai);
+        "]}");
     defer t.parsed.deinit();
     defer t.wire.deinit();
     try std.testing.expect(t.wire.media.refusal() == null);
@@ -1380,7 +1622,7 @@ test "readOpenAiMessages: every message's media decodes and sits at its content 
 
 test "an input_audio part sent to a vision-only model is refused by name" {
     // In the walk, where the part is named...
-    var t = try testWire("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"listen\"},{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"AAAAAA==\",\"format\":\"wav\"}}]}]}", .openai);
+    var t = try testOpenAiWire("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"listen\"},{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"AAAAAA==\",\"format\":\"wav\"}}]}]}");
     defer t.parsed.deinit();
     defer t.wire.deinit();
     try std.testing.expectEqualStrings("messages[1]: input_audio is not supported by this model", t.wire.media.refusal().?.text());
@@ -1859,7 +2101,7 @@ fn pinOfImage(img: chat_mod.ImageData) [5]u64 {
 
 test "an image decodes to the pixels, size and grid each processor has always made of it" {
     const a = std.testing.allocator;
-    const procs = fx.processors();
+    const procs = processors();
     const rows = [_]struct { vp: ?chat_mod.VisionPreproc, url: []const u8, want: [5]u64 }{
         .{ .vp = procs.qwen, .url = test_png_0, .want = .{ 96, 64, 4, 6, 4149077796133081678 } },
         .{ .vp = procs.qwen, .url = test_png_1, .want = .{ 64, 64, 4, 4, 2194103195719558942 } },
@@ -1879,7 +2121,7 @@ test "an image decodes to the pixels, size and grid each processor has always ma
 
 test "a video decodes to the temporal groups its processor has always made, and a tower without video refuses it" {
     const a = std.testing.allocator;
-    const procs = fx.processors();
+    const procs = processors();
     const frames = [_][]const u8{ test_png_0, test_png_0, test_png_0 };
     const rows = [_]struct { vp: ?chat_mod.VisionPreproc, want: ?[4]u64 }{
         .{ .vp = procs.qwen, .want = .{ 2, 4, 6, 9758287172417293698 } },
@@ -1932,6 +2174,50 @@ test "the reserve a streamed load keeps for the largest image is pinned per towe
     const full = arch_media.testConfig("deepseek_v41") orelse return;
     const dsv: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .dsv41 = full.dsv41 };
     try std.testing.expectEqual(@as(u64, 123627520), arch_media.largestImageEncodeBytes(&dsv));
+}
+
+test "a chat history call whose arguments are a JSON object keeps them" {
+    var t = try testOpenAiWire(
+        \\{"messages":[{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":{"path":"a.txt","n":2}}},
+        \\{"id":"c2","type":"function","function":{"name":"g","arguments":"{\"k\":1}"}}]}]}
+    );
+    defer t.parsed.deinit();
+    defer t.wire.deinit();
+    const calls = t.wire.messages.items[0].tool_calls.?;
+    try std.testing.expectEqualStrings("{\"path\":\"a.txt\",\"n\":2}", calls[0].arguments);
+    try std.testing.expectEqualStrings("{\"k\":1}", calls[1].arguments);
+}
+
+test "a body past the image limit is refused with both counts" {
+    var body = std.ArrayList(u8).empty;
+    defer body.deinit(std.testing.allocator);
+    try body.appendSlice(std.testing.allocator, "{\"messages\":[{\"role\":\"user\",\"content\":[");
+    for (0..chat_mod.MAX_REQUEST_IMAGES + 1) |i| {
+        if (i > 0) try body.append(std.testing.allocator, ',');
+        try body.appendSlice(std.testing.allocator, "{\"type\":\"image_url\",\"image_url\":{\"url\":\"http://x/y.png\"}}");
+    }
+    try body.appendSlice(std.testing.allocator, "]}]}");
+    var t = try testOpenAiWire(body.items);
+    defer t.parsed.deinit();
+    defer t.wire.deinit();
+    var want_buf: [96]u8 = undefined;
+    const want = try std.fmt.bufPrint(&want_buf, "the request carries {d} images; at most {d} are accepted", .{ chat_mod.MAX_REQUEST_IMAGES + 1, chat_mod.MAX_REQUEST_IMAGES });
+    try std.testing.expectEqualStrings(want, t.wire.media.refusal().?.text());
+}
+
+test "a long agent session's 65 images pass the image limit" {
+    var body = std.ArrayList(u8).empty;
+    defer body.deinit(std.testing.allocator);
+    try body.appendSlice(std.testing.allocator, "{\"messages\":[{\"role\":\"user\",\"content\":[");
+    for (0..65) |i| {
+        if (i > 0) try body.append(std.testing.allocator, ',');
+        try body.appendSlice(std.testing.allocator, "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACQAAAAUCAIAAABqGAhiAAAALUlEQVR42mM4ISdHBpIjSxvDqGWjlo1aNswsI0/fhw8iZKBRy0YtG7VsmFkGAGi0hC5b6HVfAAAAAElFTkSuQmCC\"}}");
+    }
+    try body.appendSlice(std.testing.allocator, "]}]}");
+    var t = try testOpenAiWire(body.items);
+    defer t.parsed.deinit();
+    defer t.wire.deinit();
+    try std.testing.expect(t.wire.media.refusal() == null);
 }
 
 test {

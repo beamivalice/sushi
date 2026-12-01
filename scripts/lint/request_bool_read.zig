@@ -10,8 +10,9 @@ pub const name = "request-bool-read";
 pub const reason = "a request bool compared with .bool reads a wrong-typed value as absent; read it with request_parse.boolField";
 
 const request_files = [_][]const u8{
-    "src/server.zig",         "src/anthropic.zig",    "src/completions.zig", "src/responses_api.zig",
-    "src/http_conn.zig",      "src/request_policy.zig", "src/generation_stream.zig",
+    "src/server.zig",         "src/chat_completions.zig", "src/web_tools.zig",
+    "src/anthropic.zig",      "src/completions.zig",      "src/responses_api.zig",
+    "src/http_conn.zig",      "src/request_policy.zig",   "src/generation_stream.zig",
 };
 
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {

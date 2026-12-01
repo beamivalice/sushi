@@ -207,17 +207,18 @@ test "hy4 bill: a refusal beside a running request names the max_tokens a re-sen
     try testing.expect(static_bill.check(&config, prompt.len, refused.fitting_max_tokens, null) == .proceed);
     try testing.expect(static_bill.check(&config, prompt.len, refused.fitting_max_tokens + 1, null) == .refused);
     // The connection thread answers with those figures, and lets the re-send through.
-    const server = @import("../server.zig");
+    const request_admission = @import("../request_admission.zig");
+    const http_conn = @import("../http_conn.zig");
     var fds: [2]std.posix.fd_t = undefined;
     try testing.expect(std.c.socketpair(1, 1, 0, &fds) == 0);
     defer _ = std.c.close(fds[1]);
-    var conn: @import("../http_conn.zig").Conn = undefined;
-    @import("../http_conn.zig").Conn.init(&conn, .{ .socket = .{ .handle = fds[0], .address = undefined } }, testing.io);
-    try testing.expect(!try server.checkAttentionMemory(a, &conn, &prompt, asked, &config, null, false, null, false, false, null));
-    try testing.expect(try server.checkAttentionMemory(a, &conn, &prompt, refused.fitting_max_tokens, &config, null, false, null, false, false, null));
+    var conn: http_conn.Conn = undefined;
+    http_conn.Conn.init(&conn, .{ .socket = .{ .handle = fds[0], .address = undefined } }, testing.io);
+    try testing.expect(!try request_admission.checkAttentionMemory(a, &conn, &prompt, asked, &config, null, false, null, false, false, null));
+    try testing.expect(try request_admission.checkAttentionMemory(a, &conn, &prompt, refused.fitting_max_tokens, &config, null, false, null, false, false, null));
     _ = std.c.close(fds[0]);
     var buf: [8192]u8 = undefined;
-    const body = server.readAllFromPair(fds[1], &buf);
+    const body = http_conn.readAllFromPair(fds[1], &buf);
     var named: [64]u8 = undefined;
     const wire = try std.fmt.bufPrint(&named, "max_tokens {d} fits (asked {d})", .{ refused.fitting_max_tokens, asked });
     try testing.expect(std.mem.indexOf(u8, body, wire) != null);
