@@ -12,7 +12,7 @@ const lora = @import("dsv41_lora.zig");
 
 pub const format = "sushi-dsv41-loop-v1";
 /// The depths a process can run: every pass past the first holds a window ring per core layer.
-pub const max_depth = 4;
+pub const max_depth = 8;
 const max_json_bytes = 1 << 20;
 const max_entry_bytes = 1 << 30;
 

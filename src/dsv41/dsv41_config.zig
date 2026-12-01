@@ -6,7 +6,7 @@ const sushi_exl3 = @import("sushi_exl3");
 const pool_class = @import("../tensor/pool_class.zig");
 const engram = @import("../engram.zig");
 
-pub const max_layers = 64;
+pub const max_layers = 128;
 pub const max_engram = engram.max_modules;
 pub const max_ngram = engram.max_ngram;
 pub const max_heads = engram.max_heads;

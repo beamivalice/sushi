@@ -307,7 +307,7 @@ pub const Hold = struct {
 };
 
 /// Cache layers whose own row stores a `Room` reports (`Room.rows`): DeepSeek's backbone layers.
-pub const store_layers_max = 64;
+pub const store_layers_max = 128;
 
 /// What a prefill chunk finds in the cache it grows (`KVCache.roomAt`), which `bills.chunkGrowthBytes` prices the growth
 /// from. The default is a full cache no request has bound: the growth the policy makes from the rows stored.

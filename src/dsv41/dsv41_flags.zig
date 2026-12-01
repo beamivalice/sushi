@@ -19,7 +19,7 @@ pub const help = [_]flags.HelpChunk{
         \\                      core/ and coda/ adapters): its layers run --loop-depth
         \\                      passes. On MLX; route speculation, the expert prefetch
         \\                      and DSpark verifies follow every pass.
-        \\  --loop-depth <T>    Passes of the --loop core, 1..4 (default: the trained
+        \\  --loop-depth <T>    Passes of the --loop core, 1..8 (default: the trained
         \\                      passes; 1 is the stock model unless the export is a
         \\                      control run).
         \\  --loopcd-omega <w>  With --loop past one pass: LoopCD-Hidden, 0..4 (default
