@@ -2572,22 +2572,26 @@ pub fn gatedFullAttnProjected(
     defer if (queries) |a| {
         _ = mlx.mlx_array_free(a);
     };
+    var q_gate_r: ?mlx.mlx_array = null;
+    defer if (q_gate_r) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
     var gate: mlx.mlx_array = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gate);
 
     if (cfg.attn_output_gate) {
         // Reshape the Q-proj output to [B, S, H, D*2]
-        // then `mx.split(_, 2, axis=-1)` into (queries, gate). The single split op
-        // replaces our prior two-slice pattern (2 dispatches → 1 dispatch). Adds up
-        // across all `full_attention_interval` layers.
+        // then `mx.split(_, 2, axis=-1)` into (queries, gate). Keep `q_gate_r`
+        // alive until after QK-norm+RoPE so `fusedQkNormRope256` reads the
+        // row-contiguous packed `[1, S, H, 512]` buffer directly without
+        // materializing a contiguous copy of the strided `queries` split view.
         const q_gate_shape = [_]c_int{ batch, seq_len, h_count, hd * 2 };
-        var q_gate_r = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(q_gate_r);
-        try mlx.check(mlx.mlx_reshape(&q_gate_r, q_proj.?, &q_gate_shape, 4, self.s));
+        q_gate_r = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_reshape(&q_gate_r.?, q_proj.?, &q_gate_shape, 4, self.s));
 
         var split_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(split_vec);
-        try mlx.check(mlx.mlx_split(&split_vec, q_gate_r, 2, -1, self.s));
+        try mlx.check(mlx.mlx_split(&split_vec, q_gate_r.?, 2, -1, self.s));
         if (mlx.mlx_vector_array_size(split_vec) != 2) return error.UnexpectedSplitCount;
 
         try mlx.check(mlx.mlx_vector_array_get(&queries.?, split_vec, 0));
@@ -2708,7 +2712,7 @@ pub fn gatedFullAttnProjected(
         // rotated slice, so folding it into the angle rows scales exactly the
         // rotation and nothing else (the pass-through dims never appear).
         const angles = try self.qkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, eff_off, seq_len, rope_mscale);
-        const pair = (try fusedQkNormRope256(self.s, queries.?, k_r.?, fa.q_norm, fa.k_norm, angles, self.scalars.rms_eps_arr, h_count, kv_h, seq_len, rope_dims)) orelse break :blk;
+        const pair = (try fusedQkNormRope256(self.s, q_gate_r orelse queries.?, k_r.?, fa.q_norm, fa.k_norm, angles, self.scalars.rms_eps_arr, h_count, kv_h, seq_len, rope_dims)) orelse break :blk;
         _ = mlx.mlx_array_free(q_rope);
         _ = mlx.mlx_array_free(k_rope.?);
         q_rope = pair[0];
@@ -2763,6 +2767,10 @@ pub fn gatedFullAttnProjected(
     // Release pre-RoPE Q/K intermediates before KV update and dense/sparse attention.
     _ = mlx.mlx_array_free(queries.?);
     queries = null;
+    if (q_gate_r) |a| {
+        _ = mlx.mlx_array_free(a);
+        q_gate_r = null;
+    }
     if (given == null) {
         if (q_proj) |a| {
             _ = mlx.mlx_array_free(a);
@@ -3930,6 +3938,7 @@ pub const QK_NORM_ROPE_256_SOURCE =
     \\constexpr uint HD = 256;
     \\const uint half_rd = uint(RD) / 2;
     \\uint S = uint(q_shape[1]);
+    \\uint q_stride = uint(q_shape[3]);
     \\uint row = threadgroup_position_in_grid.x;
     \\uint tid = thread_position_in_threadgroup.x;
     \\uint simd_lane = thread_index_in_simdgroup;
@@ -3939,8 +3948,8 @@ pub const QK_NORM_ROPE_256_SOURCE =
     \\uint local_row = is_q ? row : row - q_rows;
     \\uint head = local_row / S;
     \\uint seq = local_row % S;
-    \\// Inputs are row-contiguous [1, S, H, 256]; outputs head-major [1, H, S, 256].
-    \\const device T* src = is_q ? (q + (seq * uint(HQ) + head) * HD)
+    \\// Inputs are row-contiguous [1, S, H, 256] or packed q+gate [1, S, HQ, 512]; outputs head-major [1, H, S, 256].
+    \\const device T* src = is_q ? (q + (seq * uint(HQ) + head) * q_stride)
     \\                           : (k + (seq * uint(HK) + head) * HD);
     \\const device T* w = is_q ? qw : kw;
     \\device T* dst = is_q ? (oq + local_row * HD) : (ok + local_row * HD);
@@ -4023,7 +4032,7 @@ var qk256_fused_cfgs = QsaCfgCache(Qk256CfgKey, 1){};
 /// offset+p). Null → caller keeps the composed chain.
 pub fn fusedQkNormRope256(
     s: mlx.mlx_stream,
-    q_in: mlx.mlx_array, // [1, S, HQ, 256] (view ok — ensure_row_contiguous materializes)
+    q_in: mlx.mlx_array, // [1, S, HQ, 256] or packed q+gate [1, S, HQ, 512]
     k_in: mlx.mlx_array, // [1, S, HK, 256]
     q_norm_w: mlx.mlx_array,
     k_norm_w: mlx.mlx_array,
@@ -4035,6 +4044,8 @@ pub fn fusedQkNormRope256(
     rd: c_int,
 ) !?[2]mlx.mlx_array {
     if (seq < 1) return null;
+    const q_sh = mlx.getShape(q_in);
+    if (q_sh.len != 4 or (q_sh[3] != 256 and q_sh[3] != 512)) return null;
     const dt = mlx.mlx_array_dtype(q_in);
     if (dt != .bfloat16 or mlx.mlx_array_dtype(k_in) != .bfloat16) return null;
     // The shuffle-free staged rotation is exact for any even rd <= 256 whose
@@ -5951,6 +5962,12 @@ test "qk norm rope fused hd-256: bit-identical at qwen 24q/4kv rd=64, S 1..16 in
             const pair = (try fusedQkNormRope256(s, q_view, k, qw, kw, angles, eps_arr, hq, hk, seq, rd)) orelse return error.FusedDeclined;
             defer _ = mlx.mlx_array_free(pair[0]);
             defer _ = mlx.mlx_array_free(pair[1]);
+            // Direct packed q+gate [1, S, HQ, 512] input must produce identical bytes with zero copy.
+            const packed_pair = (try fusedQkNormRope256(s, q_gate, k, qw, kw, angles, eps_arr, hq, hk, seq, rd)) orelse return error.FusedDeclined;
+            defer _ = mlx.mlx_array_free(packed_pair[0]);
+            defer _ = mlx.mlx_array_free(packed_pair[1]);
+            try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(pair[0], packed_pair[0], s));
+            try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(pair[1], packed_pair[1], s));
 
             // Composed reference over the SAME inputs (norm → transpose → rope).
             inline for (.{ .{ q_view, qw, pair[0] }, .{ k, kw, pair[1] } }) |case| {
@@ -6009,8 +6026,15 @@ test "qk norm rope fused hd-256 serves prefill widths: the composed chain's byte
             const offset: c_int = 8191;
             const angles = try ropeAngleRows(s, rd, base, no_freqs, offset, seq, std.testing.allocator, 1.0);
             defer _ = mlx.mlx_array_free(angles);
+            // Materialize a contiguous [1, S, HQ, 256] slice up front so the pipeline-count check below
+            // isolates `sushi_qk_norm_rope_256` (not `ensure_row_contiguous`'s copy kernel for strided `q_view`).
+            var q_contig = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_contig);
+            try mlx.check(mlx.mlx_contiguous(&q_contig, q_view, false, s));
+            try mlx.check(mlx.mlx_array_eval(q_contig));
+
             const before = mlx.engine.pipelinesMade().count;
-            const pair = (try fusedQkNormRope256(s, q_view, k, qw, kw, angles, eps_arr, hq, hk, seq, rd)) orelse return error.FusedDeclined;
+            const pair = (try fusedQkNormRope256(s, q_gate, k, qw, kw, angles, eps_arr, hq, hk, seq, rd)) orelse return error.FusedDeclined;
             defer _ = mlx.mlx_array_free(pair[0]);
             defer _ = mlx.mlx_array_free(pair[1]);
             try mlx.check(mlx.mlx_array_eval(pair[0]));
@@ -6018,6 +6042,14 @@ test "qk norm rope fused hd-256 serves prefill widths: the composed chain's byte
                 if (made != null) try std.testing.expectEqual(before, mlx.engine.pipelinesMade().count);
                 made = mlx.engine.pipelinesMade().count;
             }
+            // Verify a contiguous [1, S, HQ, 256] input shares the exact same single pipeline and bytes.
+            const unpacked_pair = (try fusedQkNormRope256(s, q_contig, k, qw, kw, angles, eps_arr, hq, hk, seq, rd)) orelse return error.FusedDeclined;
+            defer _ = mlx.mlx_array_free(unpacked_pair[0]);
+            defer _ = mlx.mlx_array_free(unpacked_pair[1]);
+            try mlx.check(mlx.mlx_array_eval(unpacked_pair[0]));
+            if (arm == 1) try std.testing.expectEqual(made.?, mlx.engine.pipelinesMade().count);
+            try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(pair[0], unpacked_pair[0], s));
+            try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(pair[1], unpacked_pair[1], s));
             inline for (.{ .{ q_view, qw, pair[0] }, .{ k, kw, pair[1] } }) |case| {
                 var n = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(n);
