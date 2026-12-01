@@ -247,13 +247,13 @@ expect_green "another hash and a local type of the same name"
 
 # rule tag-lead-named
 tree
-printf '%s\n' 'const think_tags = @import("think_tags.zig");' 'pub fn f(t: []const u8) bool {' '    return std.mem.startsWith(u8, t, think_tags.tag_lead);' '}' > "$TMP/t/src/p.zig"
+printf '%s\n' 'const reply_tags = @import("reply_tags.zig");' 'pub fn f(t: []const u8) bool {' '    return std.mem.startsWith(u8, t, reply_tags.tag_lead);' '}' > "$TMP/t/src/p.zig"
 expect_red "a file naming the tag lead" "src/p.zig:3:49 \[tag-lead-named\] -: tag_lead"
 
 tree
-printf '%s\n' 'pub const tag_lead = "x";' 'pub fn f() []const u8 {' '    return tag_lead;' '}' > "$TMP/t/src/think_tags.zig"
-printf '%s\n' 'const think_tags = @import("think_tags.zig");' 'pub fn g(a: []const u8) !?[]u8 {' '    return think_tags.withoutLead(undefined, a);' '}' > "$TMP/t/src/p.zig"
-expect_green "think_tags naming the lead and a file that takes it off through withoutLead"
+printf '%s\n' 'pub const tag_lead = "x";' 'pub fn f() []const u8 {' '    return tag_lead;' '}' > "$TMP/t/src/reply_tags.zig"
+printf '%s\n' 'const reply_tags = @import("reply_tags.zig");' 'pub fn g(a: []const u8) !?[]u8 {' '    return reply_tags.withoutLead(undefined, a);' '}' > "$TMP/t/src/p.zig"
+expect_green "reply_tags naming the lead and a file that takes it off through withoutLead"
 
 # rule folder-bytes-compare
 tree
@@ -1206,6 +1206,62 @@ mkdir -p "$TMP/t/src/scheduler" "$TMP/t/src/other"
 printf '%s\n' 'const services = @import("services.zig");' 'const arch_handle = @import("../arch/handle.zig");' 'pub fn ok() void { _ = services; _ = arch_handle; }' > "$TMP/t/src/scheduler/leaf.zig"
 printf '%s\n' 'const sched = @import("../scheduler.zig");' 'pub fn ok() void { _ = sched; }' > "$TMP/t/src/other/caller.zig"
 expect_green "scheduler leaf sibling/handle import and non-leaf scheduler import"
+
+# rule chat-parse-layer
+tree
+printf '%s\n' 'const chat = @import("chat.zig");' 'pub fn f() void { _ = chat; }' > "$TMP/t/src/think_tags.zig"
+expect_red "think_tags cannot import chat (upward rank 3 -> 5)" 'src/think_tags.zig:1:14 \[chat-parse-layer\] -: layer violation @import("chat.zig")'
+
+tree
+printf '%s\n' 'const tc = @import("tool_calls.zig");' 'pub fn f() void { _ = tc; }' > "$TMP/t/src/think_tags.zig"
+expect_red "think_tags cannot import peer tool_calls (rank 3 -> 3)" 'src/think_tags.zig:1:12 \[chat-parse-layer\] -: layer violation @import("tool_calls.zig")'
+
+tree
+printf '%s\n' 'const tt = @import("./think_tags.zig");' 'pub fn f() void { _ = tt; }' > "$TMP/t/src/tool_calls.zig"
+expect_red "tool_calls cannot import peer think_tags (rank 3 -> 3)" 'src/tool_calls.zig:1:12 \[chat-parse-layer\] -: layer violation @import("./think_tags.zig")'
+
+tree
+printf '%s\n' 'const ts = @import("tool_schema.zig");' 'pub fn f() void { _ = ts; }' > "$TMP/t/src/tool_calls.zig"
+expect_red "tool_calls cannot import tool_schema (upward rank 3 -> 4)" 'src/tool_calls.zig:1:12 \[chat-parse-layer\] -: layer violation @import("tool_schema.zig")'
+
+tree
+printf '%s\n' 'test "root" { _ = @import("tool_reading.zig"); }' > "$TMP/t/src/tests.zig"
+printf '%s\n' 'test "bad" { _ = @import("think_tags.zig"); }' > "$TMP/t/src/tool_reading.zig"
+expect_red "tool_reading test cannot import think_tags (rank 2 -> 3)" 'src/tool_reading.zig:1:18 \[chat-parse-layer\] bad: layer violation @import("think_tags.zig")'
+
+tree
+printf '%s\n' 'const chat = @import("chat.zig");' 'pub fn f() void { _ = chat; }' > "$TMP/t/src/chat_json_test.zig"
+expect_red "chat_json_test cannot import chat (rank 2 -> 5)" 'src/chat_json_test.zig:1:14 \[chat-parse-layer\] -: layer violation @import("chat.zig")'
+
+tree
+printf '%s\n' 'const tr = @import("tool_reading.zig");' 'pub fn f() void { _ = tr; }' > "$TMP/t/src/reply_tags.zig"
+expect_red "reply_tags cannot import tool_reading (rank 0 -> 2)" 'src/reply_tags.zig:1:12 \[chat-parse-layer\] -: layer violation @import("tool_reading.zig")'
+
+tree
+printf '%s\n' 'const rp = @import("request_parse.zig");' 'pub fn f() void { _ = rp; }' > "$TMP/t/src/request_model.zig"
+expect_red "request_model must remain a zero-dependency leaf" 'src/request_model.zig:1:12 \[chat-parse-layer\] -: forbidden leaf @import("request_parse.zig")'
+
+tree
+printf '%s\n' 'const srv = @import("server.zig");' 'pub fn f() void { _ = srv; }' > "$TMP/t/src/chat.zig"
+expect_red "chat cannot import server surface" 'src/chat.zig:1:13 \[chat-parse-layer\] -: forbidden surface @import("server.zig")'
+
+tree
+printf '%s\n' 'const ac = @import("arch/chat.zig");' 'pub fn f() void { _ = ac; }' > "$TMP/t/src/think_tags.zig"
+expect_red "think_tags (rank < 5) cannot import arch/" 'src/think_tags.zig:1:12 \[chat-parse-layer\] -: forbidden arch @import("arch/chat.zig")'
+
+tree
+printf '%s\n' 'const a = @import("myarch/myarch_chat.zig");' 'pub fn f() void { _ = a; }' > "$TMP/t/src/chat.zig"
+expect_red "chat cannot import concrete arch folder" 'src/chat.zig:1:11 \[chat-parse-layer\] -: forbidden arch @import("myarch/myarch_chat.zig")'
+
+tree
+printf '%s\n' 'const std = @import("std");' 'pub fn ok() void { _ = std; }' > "$TMP/t/src/request_model.zig"
+printf '%s\n' 'const rt = @import("reply_tags.zig");' 'pub fn ok() void { _ = rt; }' > "$TMP/t/src/tool_syntax.zig"
+printf '%s\n' 'const rt = @import("reply_tags.zig");' 'const ts = @import("tool_syntax.zig");' 'pub fn ok() void { _ = rt; _ = ts; }' > "$TMP/t/src/tool_reading.zig"
+printf '%s\n' 'const tr = @import("tool_reading.zig");' 'pub fn ok() void { _ = tr; }' > "$TMP/t/src/think_tags.zig"
+printf '%s\n' 'const tr = @import("tool_reading.zig");' 'const jt = @import("json_text.zig");' 'pub fn ok() void { _ = tr; _ = jt; }' > "$TMP/t/src/tool_calls.zig"
+printf '%s\n' 'const tc = @import("tool_calls.zig");' 'const tt = @import("think_tags.zig");' 'pub fn ok() void { _ = tc; _ = tt; }' > "$TMP/t/src/tool_schema.zig"
+printf '%s\n' 'const ts = @import("tool_schema.zig");' 'const ac = @import("arch/chat.zig");' 'pub fn ok() void { _ = ts; _ = ac; }' > "$TMP/t/src/chat.zig"
+expect_green "strictly downward chat-parse-layer DAG imports and rank-5 arch/chat.zig"
 
 # the allowlist
 tree

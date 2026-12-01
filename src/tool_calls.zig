@@ -1,14 +1,36 @@
 const std = @import("std");
-const tokenizer_mod = @import("tokenizer.zig");
 const log = @import("log.zig");
-const think_tags = @import("think_tags.zig");
+const json_text = @import("json_text.zig");
+const reply_tags = @import("reply_tags.zig");
+const tool_syntax = @import("tool_syntax.zig");
 const tool_reading = @import("tool_reading.zig");
-const tagLenAt = think_tags.callTagLenAt;
-const streamShouldBufferForTools = think_tags.streamShouldBufferForTools;
+const tagLenAt = reply_tags.callTagLenAt;
 const testing = std.testing;
-const chat = @import("chat.zig");
-const tool_schema = @import("tool_schema.zig");
-const Message = chat.Message;
+const appendJsonString = json_text.appendJsonString;
+const Dialect = tool_syntax.Dialect;
+const ParsedToolCall = tool_syntax.ParsedToolCall;
+const jsonIsValidObject = tool_syntax.jsonIsValidObject;
+const toolNameIsDeclared = tool_syntax.toolNameIsDeclared;
+const isJsonNumber = tool_syntax.isJsonNumber;
+const DSML_INVOKE_TAG = tool_syntax.DSML_INVOKE_TAG;
+const DSML_INVOKE_CLOSE = tool_syntax.DSML_INVOKE_CLOSE;
+const DSML_PARAM_TAG = tool_syntax.DSML_PARAM_TAG;
+const dsmlFind = tool_syntax.dsmlFind;
+const dsmlParamClose = tool_syntax.dsmlParamClose;
+const dsmlAttr = tool_syntax.dsmlAttr;
+const InvokeDialect = tool_syntax.InvokeDialect;
+const BARE_INVOKE = tool_syntax.BARE_INVOKE;
+const nextInvokeParam = tool_syntax.nextInvokeParam;
+const invokeCloserOutsideValue = tool_syntax.invokeCloserOutsideValue;
+const argValueClose = tool_syntax.argValueClose;
+const hermesValueEnd = tool_syntax.hermesValueEnd;
+const hermesParamSpanEnclosing = tool_syntax.hermesParamSpanEnclosing;
+const jsonBodyStringEnd = tool_syntax.jsonBodyStringEnd;
+const gemmaCloserOutsideValue = tool_syntax.gemmaCloserOutsideValue;
+const miniCpm5CallClose = tool_syntax.miniCpm5CallClose;
+const miniCpm5NextParamValue = tool_syntax.miniCpm5NextParamValue;
+const miniCpm5FindCloseTag = tool_syntax.miniCpm5FindCloseTag;
+const miniCpm5AttrValue = tool_syntax.miniCpm5AttrValue;
 
 /// Set around a read of the text of a generation that is still running (`reply.pendingCall`, which a stream's keepalive
 /// repeats on the growing buffer): the final read writes each `[tool-parse]` note once, so the partial one writes none.
@@ -37,21 +59,11 @@ pub fn note(level: log.Level, comptime fmt: []const u8, args: anytype) void {
     log.atLevel(level, fmt, args);
 }
 
-const ParsedToolCall = tool_schema.ParsedToolCall;
-const ReplayCase = chat.ReplayCase;
-const ToolCall = chat.ToolCall;
-const appendJsonString = chat.appendJsonString;
-const jsonIsValidObject = tool_schema.jsonIsValidObject;
-const loadChatConfig = chat.loadChatConfig;
-const replayTurn = chat.replayTurn;
-const synthesizeToolFallbackMessages = chat.synthesizeToolFallbackMessages;
-const toolNameIsDeclared = tool_schema.toolNameIsDeclared;
-
 /// Hy4's spelling of GLM's calls: `<tool_calls:opensource>` around `<tool_call:opensource>NAME<arg_key:opensource>K
 /// </arg_key:opensource><arg_value:opensource>V</arg_value:opensource></tool_call:opensource>`. The copy in GLM's
 /// plain tags with the wrapper dropped, or null when the text has none. A value (as `argValueClose` ends it) and a call
 /// of another dialect are copied as written: the repair changes call structure, never a value's bytes.
-fn opensourceTagRepair(think_reading: think_tags.Reading, allocator: std.mem.Allocator, text: []const u8) !?[]u8 {
+fn opensourceTagRepair(think_reading: reply_tags.Reading, allocator: std.mem.Allocator, text: []const u8) !?[]u8 {
     if (std.mem.indexOf(u8, text, ":opensource>") == null) return null;
     const pairs = [_][2][]const u8{
         .{ "<tool_calls:opensource>", "" },           .{ "</tool_calls:opensource>", "" },
@@ -132,7 +144,7 @@ fn spliceSpecialOpeners(allocator: std.mem.Allocator, text: []const u8, openers:
 /// `<tool_call>` followed by a special token spelled where `<` belongs
 /// (`<|im_start|>function=x>`): the copy with that token read as `<`, or null when none. Only an opener that starts a
 /// call is read so: one a value spells is the value's own bytes.
-fn hermesSpecialOpenerRepair(think_reading: think_tags.Reading, allocator: std.mem.Allocator, text: []const u8) !?[]u8 {
+fn hermesSpecialOpenerRepair(think_reading: reply_tags.Reading, allocator: std.mem.Allocator, text: []const u8) !?[]u8 {
     const wrapper = "<tool_call>";
     var found: std.ArrayList(SpecialOpener) = .empty;
     defer found.deinit(allocator);
@@ -174,16 +186,6 @@ fn hermesSpecialOpenerRepair(think_reading: think_tags.Reading, allocator: std.m
     return try spliceSpecialOpeners(allocator, text, found.items, starts);
 }
 
-/// A tool-call family a chat template teaches (`chat.callDialect`).
-pub const Dialect = enum {
-    /// `<tool_call><function=NAME><parameter=KEY>V</parameter>` (Qwen, MiMo).
-    function_tag,
-    /// `<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>` (GLM).
-    arg_key,
-    /// `<｜DSML｜ invoke name="NAME"><｜DSML｜ parameter name="K">V</｜DSML｜ parameter>` (DeepSeek).
-    dsml,
-};
-
 /// Parse tool calls from model output of no known dialect, its think tags read as text.
 pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]ParsedToolCall {
     return parseToolCallsAs(.text, allocator, text, null);
@@ -191,7 +193,7 @@ pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]Parsed
 
 /// Parse tool calls from model output. The served dialect is read first and the others only when it finds no call:
 /// a parameter VALUE carrying another family's markup must never decide the call.
-pub fn parseToolCallsAs(reading: think_tags.Reading, allocator: std.mem.Allocator, text: []const u8, dialect: ?Dialect) !?[]ParsedToolCall {
+pub fn parseToolCallsAs(reading: reply_tags.Reading, allocator: std.mem.Allocator, text: []const u8, dialect: ?Dialect) !?[]ParsedToolCall {
     var open: ?[]u8 = null;
     defer if (open) |name| allocator.free(name);
     return parseToolCallsOpen(reading, allocator, text, dialect, &open);
@@ -200,7 +202,7 @@ pub fn parseToolCallsAs(reading: think_tags.Reading, allocator: std.mem.Allocato
 /// `parseToolCallsAs`, and `open_bare`: the tool a bare unmarked JSON call names when the generation left it open (the
 /// name is whole, the object or its array element never closed), owned by the caller. Bare JSON is read only when no
 /// marked call is, so a marked call's text never sets it.
-pub fn parseToolCallsOpen(reading: think_tags.Reading, allocator: std.mem.Allocator, text: []const u8, dialect: ?Dialect, open_bare: *?[]u8) !?[]ParsedToolCall {
+pub fn parseToolCallsOpen(reading: reply_tags.Reading, allocator: std.mem.Allocator, text: []const u8, dialect: ?Dialect, open_bare: *?[]u8) !?[]ParsedToolCall {
     const calls = try parseToolCallsLead(reading, allocator, text, dialect, open_bare);
     errdefer {
         if (calls) |cs| {
@@ -215,7 +217,7 @@ pub fn parseToolCallsOpen(reading: think_tags.Reading, allocator: std.mem.Alloca
             open_bare.* = null;
         }
     }
-    if (open_bare.*) |name| if (try think_tags.withoutLead(allocator, name)) |bare| {
+    if (open_bare.*) |name| if (try reply_tags.withoutLead(allocator, name)) |bare| {
         allocator.free(name);
         open_bare.* = bare;
     };
@@ -224,29 +226,29 @@ pub fn parseToolCallsOpen(reading: think_tags.Reading, allocator: std.mem.Alloca
     return cs;
 }
 
-/// A think tag token a call's value holds is the tag the model wrote: no call carries a tag's lead (`think_tags.withoutLead`).
+/// A think tag token a call's value holds is the tag the model wrote: no call carries a tag's lead (`reply_tags.withoutLead`).
 pub fn dropLeads(allocator: std.mem.Allocator, calls: []ParsedToolCall) !void {
     for (calls) |*tc| {
-        if (try think_tags.withoutLead(allocator, tc.name)) |bare| {
+        if (try reply_tags.withoutLead(allocator, tc.name)) |bare| {
             allocator.free(tc.name);
             tc.name = bare;
         }
-        if (try think_tags.withoutLead(allocator, tc.arguments)) |bare| {
+        if (try reply_tags.withoutLead(allocator, tc.arguments)) |bare| {
             allocator.free(tc.arguments);
             tc.arguments = bare;
         }
     }
 }
 
-fn parseToolCallsLead(reply_reading: think_tags.Reading, allocator: std.mem.Allocator, reply_text: []const u8, dialect: ?Dialect, open_bare: *?[]u8) !?[]ParsedToolCall {
+fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allocator, reply_text: []const u8, dialect: ?Dialect, open_bare: *?[]u8) !?[]ParsedToolCall {
     // The parsers know no lead: a token opener is read bare, and one plain pieces spell is hidden from them.
-    const bare = if (reply_reading == .call_token) try think_tags.tokenOpenersAsText(allocator, reply_text) else null;
+    const bare = if (reply_reading == .call_token) try reply_tags.tokenOpenersAsText(allocator, reply_text) else null;
     defer if (bare) |b| allocator.free(b);
     const text = bare orelse reply_text;
-    const reading: think_tags.Reading = if (reply_reading == .call_token) .token else reply_reading;
+    const reading: reply_tags.Reading = if (reply_reading == .call_token) .token else reply_reading;
     // Strip thinking blocks if present
     var effective_text = text;
-    var tags: think_tags.Tags = .{ .reading = reading };
+    var tags: reply_tags.Tags = .{ .reading = reading };
     if (tool_reading.firstOutsideCalls(text, 0, true, &tags, .channel_close)) |end| {
         effective_text = std.mem.trimStart(u8, text[end.pos + end.len ..], "\n ");
     } else if (tool_reading.firstOutsideCalls(text, 0, true, &tags, .think_close)) |close| {
@@ -749,7 +751,7 @@ fn dropUnnamedCalls(allocator: std.mem.Allocator, calls: *std.ArrayList(ParsedTo
 
 /// DeepSeek's DSML and GLM's arg_key calls, each family's calls kept only under a valid name. A served dialect's family
 /// is read first and the other only when it found no call; with no dialect both are read, DSML first.
-fn parseTaggedFamilies(reading: think_tags.Reading, allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall), dialect: ?Dialect) !void {
+fn parseTaggedFamilies(reading: reply_tags.Reading, allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall), dialect: ?Dialect) !void {
     const dsml_first = dialect != .arg_key;
     for ([_]bool{ dsml_first, !dsml_first }) |dsml| {
         if (dialect != null and calls.items.len > 0) return;
@@ -1116,85 +1118,6 @@ fn trailingNameRun(text: []const u8, end: usize) []const u8 {
     return text[start..end];
 }
 
-// DeepSeek-V4 native DSML markers. `｜` is the FULLWIDTH vertical bar
-// (U+FF5C, 3 bytes) — the dsml_token "｜DSML｜" appears in no other family.
-// V4.1 puts a space before every tag name (`<｜DSML｜ invoke`); both spellings parse.
-const DsmlTag = struct { open: []const u8, name: []const u8 };
-const DSML_INVOKE_TAG: DsmlTag = .{ .open = "<｜DSML｜", .name = "invoke" };
-const DSML_INVOKE_CLOSE: DsmlTag = .{ .open = "</｜DSML｜", .name = "invoke>" };
-const DSML_PARAM_TAG: DsmlTag = .{ .open = "<｜DSML｜", .name = "parameter" };
-const DSML_PARAM_CLOSE: DsmlTag = .{ .open = "</｜DSML｜", .name = "parameter>" };
-const DSML_CALLS_CLOSE: DsmlTag = .{ .open = "</｜DSML｜", .name = "calls>" };
-const DSML_TOOL_CALLS_CLOSE: DsmlTag = .{ .open = "</｜DSML｜", .name = "tool_calls>" };
-const DSML_FUNCTION_CALLS_CLOSE: DsmlTag = .{ .open = "</｜DSML｜", .name = "function_calls>" };
-
-const DsmlHit = struct { at: usize, end: usize };
-
-fn dsmlFind(text: []const u8, from: usize, comptime tag: DsmlTag) ?DsmlHit {
-    var p = from;
-    while (std.mem.indexOfPos(u8, text, p, tag.open)) |at| {
-        if (dsmlAt(text, at, tag)) |end| return .{ .at = at, .end = end };
-        p = at + 1;
-    }
-    return null;
-}
-
-/// The end of `tag` when it starts at `at`.
-fn dsmlAt(text: []const u8, at: usize, comptime tag: DsmlTag) ?usize {
-    if (!std.mem.startsWith(u8, text[at..], tag.open)) return null;
-    var q = at + tag.open.len;
-    if (q < text.len and text[q] == ' ') q += 1;
-    if (!std.mem.startsWith(u8, text[q..], tag.name)) return null;
-    return q + tag.name.len;
-}
-
-/// The parameter close that ends the value starting at `vstart`: the first one the next parameter or the call's close
-/// follows (a value may spell any tag, its own close included); with none, the first close.
-fn dsmlParamClose(text: []const u8, vstart: usize) ?DsmlHit {
-    var from = vstart;
-    while (dsmlFind(text, from, DSML_PARAM_CLOSE)) |hit| : (from = hit.at + 1) {
-        if (dsmlParamEndsAt(text, hit.end)) return hit;
-    }
-    return dsmlFind(text, vstart, DSML_PARAM_CLOSE);
-}
-
-fn dsmlParamEndsAt(text: []const u8, p: usize) bool {
-    var i = skipSpace(text, p);
-    if (i == text.len) return true;
-    if (dsmlAt(text, i, DSML_PARAM_TAG) != null or dsmlAt(text, i, DSML_INVOKE_TAG) != null) return true;
-    var closed = false;
-    while (true) {
-        const end = dsmlAt(text, i, DSML_INVOKE_CLOSE) orelse dsmlAt(text, i, DSML_CALLS_CLOSE) orelse dsmlAt(text, i, DSML_TOOL_CALLS_CLOSE) orelse dsmlAt(text, i, DSML_FUNCTION_CALLS_CLOSE) orelse break;
-        closed = true;
-        i = skipSpace(text, end);
-    }
-    return closed and dsmlAt(text, i, DSML_PARAM_CLOSE) == null;
-}
-
-/// Tolerant quoted-attribute extraction from a tag-attribute segment:
-/// `name="X"` / `name='X'` / mangled unquoted `name=X` (to whitespace/`>`).
-pub fn dsmlAttr(seg: []const u8, comptime key: []const u8) ?[]const u8 {
-    const pat = key ++ "=";
-    var start: usize = 0;
-    while (std.mem.indexOfPos(u8, seg, start, pat)) |at| {
-        if (at > 0 and (std.ascii.isAlphanumeric(seg[at - 1]) or seg[at - 1] == '_')) {
-            start = at + pat.len;
-            continue;
-        }
-        var v = at + pat.len;
-        if (v >= seg.len) return null;
-        const q = seg[v];
-        if (q == '"' or q == '\'') {
-            v += 1;
-            const end = std.mem.indexOfScalarPos(u8, seg, v, q) orelse seg.len;
-            return seg[v..end];
-        }
-        const end = std.mem.indexOfAnyPos(u8, seg, v, " \t\n>") orelse seg.len;
-        return seg[v..end];
-    }
-    return null;
-}
-
 /// DeepSeek-V4 DSML tool calls:
 ///   `<｜DSML｜tool_calls>` wrapping
 ///   `<｜DSML｜invoke name="X">` +
@@ -1315,19 +1238,6 @@ fn dsmlValueIsJson(allocator: std.mem.Allocator, value: []const u8) bool {
 // types it, never its spelling. The parser keys on the
 // INVOKE tag so a dropped wrapper still parses (delimiter-drop class), and
 // truncation salvages NAME + completed parameters — never fragment values.
-const InvokeDialect = struct {
-    invoke: []const u8,
-    param: []const u8,
-    param_close: []const u8,
-    invoke_close: []const u8,
-    /// Not the model's own dialect: kept only when it names a declared tool (`filterInferredBySchema`).
-    inferred: bool,
-};
-/// Claude's spelling of the same grammar (`<function_calls><invoke name="X"><parameter name="k">`),
-/// which models trained on Claude transcripts emit in place of their own.
-pub const BARE_INVOKE: InvokeDialect = .{ .invoke = "<invoke", .param = "<parameter", .param_close = "</parameter>", .invoke_close = "</invoke>", .inferred = true };
-pub const FUNCTION_CALLS_TAG = "<function_calls>";
-
 fn parseInvokeToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall), comptime d: InvokeDialect) !void {
     // An inferred dialect's opener alone is prose ("wrap it in <invoke name=\"bash\">", even naming a declared
     // tool): a call also carries a parameter or its close, as the reading's cut (`tool_reading.markupStart`) demands.
@@ -1385,55 +1295,6 @@ fn parseInvokeToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *
         const arguments = args_json orelse try allocator.dupe(u8, "{}");
         try calls.append(allocator, .{ .name = name, .arguments = arguments, .inferred = d.inferred });
     }
-}
-
-/// One `<parameter name="k">` of an invoke body: where its value starts and where it ends, with no end when the text
-/// stops inside the value.
-const InvokeParam = struct { open: usize, name: []const u8, vstart: usize, vend: ?usize };
-
-/// The next parameter of `body` from `from`, null when none is left or its open tag was cut. A value runs to the first
-/// parameter close, the one rule the parser, the call's end and the open-call finder all read.
-fn nextInvokeParam(body: []const u8, from: usize, d: InvokeDialect) ?InvokeParam {
-    var pos = from;
-    while (std.mem.indexOfPos(u8, body, pos, d.param)) |p| {
-        const after = p + d.param.len;
-        const seg = body[after..];
-        const te = std.mem.indexOfScalar(u8, seg, '>') orelse return null; // truncated open tag
-        const pname = dsmlAttr(seg[0 .. te + 1], "name") orelse {
-            pos = after;
-            continue;
-        };
-        const vstart = after + te + 1;
-        const vend = if (std.mem.indexOf(u8, body[vstart..], d.param_close)) |rel| vstart + rel else null;
-        return .{ .open = p, .name = pname, .vstart = vstart, .vend = vend };
-    }
-    return null;
-}
-
-/// Where the call whose body is `body` ends: its first `invoke_close` outside every parameter value. A value that
-/// spells the closer is the model's text, so the call ends after it; null when the text stops before the closer, inside
-/// a value included.
-fn invokeCloserOutsideValue(body: []const u8, d: InvokeDialect) ?usize {
-    var pos: usize = 0;
-    while (true) {
-        const closer = std.mem.indexOfPos(u8, body, pos, d.invoke_close);
-        const param = nextInvokeParam(body, pos, d) orelse return closer;
-        if (closer) |c| if (c < param.open) return c;
-        const vend = param.vend orelse return null;
-        pos = vend + d.param_close.len;
-    }
-}
-
-/// Where the parameter value of the invoke text from `from` that `at` falls inside ends; null when `at` is in none.
-fn invokeValueEndAt(text: []const u8, from: usize, at: usize) ?usize {
-    var pos = from;
-    while (nextInvokeParam(text, pos, BARE_INVOKE)) |param| {
-        if (param.open >= at) return null;
-        const vend = param.vend orelse return never;
-        if (at < vend) return vend;
-        pos = vend + BARE_INVOKE.param_close.len;
-    }
-    return null;
 }
 
 /// Assemble `<parameter name="k">v</parameter>` runs into a JSON
@@ -1566,29 +1427,6 @@ fn parseArgKeyToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *
             pos = i;
         }
     }
-}
-
-/// The `</arg_value>` that ends the value starting at `val_start`: the first the next key or the call's close
-/// follows (a value may spell any tag, its own close included); with none, the first close.
-fn argValueClose(reading: think_tags.Reading, text: []const u8, val_start: usize) ?usize {
-    var from = val_start;
-    while (std.mem.indexOfPos(u8, text, from, "</arg_value")) |at| : (from = at + 1) {
-        const len = tagLenAt(text[at..], "</arg_value") orelse continue;
-        if (argValueEndsAt(reading, text, at + len)) return at;
-    }
-    return std.mem.indexOfPos(u8, text, val_start, "</arg_value");
-}
-
-fn argValueEndsAt(reading: think_tags.Reading, text: []const u8, p: usize) bool {
-    const i = skipSpace(text, p);
-    if (i == text.len) return true;
-    inline for (.{ "<arg_key", "<|", "</tool_calls:opensource>" }) |opener| {
-        if (std.mem.startsWith(u8, text[i..], opener)) return true;
-    }
-    const lead = think_tags.leadLenAt(text, i);
-    if (if (reading == .call_token) lead > 0 and tagLenAt(text[i + lead ..], "<tool_call") != null else tagLenAt(text[i..], "<tool_call") != null) return true;
-    const close = tagLenAt(text[i..], "</tool_call") orelse return false;
-    return !std.mem.startsWith(u8, text[skipSpace(text, i + close)..], "</arg_");
 }
 
 fn parseXmlElementToolCall(allocator: std.mem.Allocator, body: []const u8) ?ParsedToolCall {
@@ -1868,7 +1706,7 @@ fn appendJsonToolCallArray(
     arr_text: []const u8,
     calls: *std.ArrayList(ParsedToolCall),
 ) !void {
-    const parsed = tool_schema.parseArgs(allocator, arr_text) catch return;
+    const parsed = tool_syntax.parseArgs(allocator, arr_text) catch return;
     defer parsed.deinit();
     if (parsed.value != .array) return;
     const items = parsed.value.array.items;
@@ -2167,7 +2005,7 @@ fn looseEmitString(
 }
 
 fn tryParseJsonToolCall(allocator: std.mem.Allocator, text: []const u8) ?ParsedToolCall {
-    var parsed = tool_schema.parseArgs(allocator, text) catch blk: {
+    var parsed = tool_syntax.parseArgs(allocator, text) catch blk: {
         // Strict parse failed. Try a chain of repairs for known shapes:
         //   1. {"name":"shell", {"command":"ls"}}           — missing `"arguments":` key entirely (Qwen MoE)
         //   2. {"name":"shell", arguments":{"command":..}}   — missing OPENING quote on `arguments` (Qwen MoE)
@@ -2176,7 +2014,7 @@ fn tryParseJsonToolCall(allocator: std.mem.Allocator, text: []const u8) ?ParsedT
         // Repairs are cheap and run only on the parse-failure path.
         if (repairBrokenToolCallJson(allocator, text)) |repaired| {
             defer allocator.free(repaired);
-            if (tool_schema.parseArgs(allocator, repaired)) |reparsed| {
+            if (tool_syntax.parseArgs(allocator, repaired)) |reparsed| {
                 break :blk reparsed;
             } else |_| {}
         }
@@ -2187,14 +2025,14 @@ fn tryParseJsonToolCall(allocator: std.mem.Allocator, text: []const u8) ?ParsedT
         //      mis-recovery that yields invalid JSON is silently discarded.
         if (looseRepairToolCallJson(allocator, text)) |repaired| {
             defer allocator.free(repaired);
-            if (tool_schema.parseArgs(allocator, repaired)) |reparsed| {
+            if (tool_syntax.parseArgs(allocator, repaired)) |reparsed| {
                 note(.info, "  [tool-parse] loose-repair recovered mangled tool-call JSON (raw control bytes / unescaped quotes)\n", .{});
                 break :blk reparsed;
             } else |_| {}
         }
         const completed = completeUnbalancedJsonObject(allocator, text) orelse return null;
         defer allocator.free(completed);
-        const reparsed = tool_schema.parseArgs(allocator, completed) catch return null;
+        const reparsed = tool_syntax.parseArgs(allocator, completed) catch return null;
         break :blk reparsed;
     };
     defer parsed.deinit();
@@ -2754,235 +2592,6 @@ fn convertGemma4Value(
     return pos + first_sep;
 }
 
-/// End of a `<parameter=…>` value: the first `</parameter>` that the next parameter or the call's close follows (a
-/// value may spell any tag, its own close included); with none, the LAST close before the next opener.
-fn hermesValueEnd(reading: think_tags.Reading, body: []const u8, val_start: usize) ?usize {
-    var from = val_start;
-    while (std.mem.indexOfPos(u8, body, from, "</parameter>")) |at| : (from = at + 1) {
-        if (hermesParamEndsAt(reading, body, at + "</parameter>".len)) return at;
-    }
-    const bound = std.mem.indexOfPos(u8, body, val_start, "<parameter=") orelse body.len;
-    var best: ?usize = null;
-    var i = val_start;
-    while (std.mem.indexOfPos(u8, body, i, "</parameter>")) |at| {
-        if (at >= bound) break;
-        best = at;
-        i = at + 1;
-    }
-    return best orelse std.mem.indexOfPos(u8, body, val_start, "</parameter>");
-}
-
-/// Whether a parameter may end at `p`, just past a `</parameter>`: the next parameter, or the call's close that no
-/// further `</parameter>` follows, or the end of the text.
-fn hermesParamEndsAt(reading: think_tags.Reading, body: []const u8, p: usize) bool {
-    var i = skipSpace(body, p);
-    if (i == body.len) return true;
-    inline for (.{ "<parameter=", "<function=" }) |opener| {
-        if (std.mem.startsWith(u8, body[i..], opener)) return true;
-    }
-    const lead = think_tags.leadLenAt(body, i);
-    if (if (reading == .call_token) lead > 0 and std.mem.startsWith(u8, body[i + lead ..], "<tool_call>") else std.mem.startsWith(u8, body[i..], "<tool_call>")) return true;
-    var closed = false;
-    while (true) {
-        const close = inline for (.{ "</function>", "</tool_call>" }) |c| {
-            if (std.mem.startsWith(u8, body[i..], c)) break c;
-        } else break;
-        closed = true;
-        i = skipSpace(body, i + close.len);
-    }
-    return closed and !std.mem.startsWith(u8, body[i..], "</parameter>");
-}
-
-fn skipSpace(text: []const u8, from: usize) usize {
-    var i = from;
-    while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
-    return i;
-}
-
-/// If `at` falls inside a `<parameter=…>` value, the position just past that value's close; else null.
-fn hermesParamSpanEnclosing(body: []const u8, at: usize) ?usize {
-    const open = std.mem.lastIndexOf(u8, body[0..at], "<parameter=") orelse return null;
-    const gt = std.mem.indexOfScalarPos(u8, body, open, '>') orelse return null;
-    if (gt >= at) return null;
-    const end = hermesValueEnd(.text, body, gt + 1) orelse return null;
-    if (end <= at) return null;
-    return end + "</parameter>".len;
-}
-
-/// How a dialect writes a parameter value, so a closer spelled inside one is told from the call's own.
-pub const ValueSpans = enum {
-    /// `<tool_call>`, `<tool …>`, `<tool_request>`: the body is JSON, Hermes' function tags, or GLM's `<arg_value>`.
-    wrapper,
-    gemma,
-    dsml,
-    invoke,
-    /// `<function=…>` (Hermes) or `<function name=…>` (MiniCPM5).
-    function_tag,
-};
-
-/// The end of a value that never ends: the text stops inside it.
-pub const never = std.math.maxInt(usize);
-
-/// Where the value the closer at `at` stands inside ends (`never` when the text stops inside it), or null when the closer
-/// is outside every value. Every closer before that end stands inside the same value, so a reader asks once per value.
-pub fn closerValueEnd(reading: think_tags.Reading, spans: ValueSpans, text: []const u8, from: usize, at: usize) ?usize {
-    return switch (spans) {
-        .wrapper => blk: {
-            const gt = std.mem.indexOfScalarPos(u8, text, from, '>') orelse break :blk null;
-            if (gt >= at) break :blk null;
-            const body = std.mem.trimStart(u8, text[gt + 1 .. at], " \t\r\n");
-            if (std.mem.startsWith(u8, body, "{")) break :blk if (jsonBodyStringEnd(text[gt + 1 ..], at - (gt + 1))) |e| gt + 1 +| e else null;
-            if (std.mem.startsWith(u8, body, "<function=")) break :blk hermesValueEndAt(reading, text, from, at);
-            break :blk argValueEndAt(reading, text, from, at);
-        },
-        .gemma => gemmaStringEnd(text, from, at),
-        .dsml => dsmlValueEndAt(text, from, at),
-        .invoke => invokeValueEndAt(text, from, at),
-        .function_tag => if (std.mem.startsWith(u8, text[from..], "<function=")) hermesValueEndAt(reading, text, from, at) else miniCpm5ValueEndAt(text, from, at),
-    };
-}
-
-/// Where the `<|"|>` string the closer at `at` of the Gemma call that starts at `from` stands in ends (`never` when the text
-/// stops inside it), or null when it stands in none. Judged from the bytes before `at` only. A model that drops one
-/// delimiter flips every string after it, so arguments whose braces close before the closer are a finished call.
-fn gemmaStringEnd(text: []const u8, from: usize, at: usize) ?usize {
-    const before = text[from..at];
-    if (std.mem.count(u8, before, "<|\"|>") % 2 == 0) return null;
-    if (bracesCloseObject(std.mem.trim(u8, before, " \t\r\n"))) return null;
-    return std.mem.indexOfPos(u8, text, at, "<|\"|>") orelse never;
-}
-
-/// Where the Gemma call whose body starts at `from` ends, relative to `from`: its first `<tool_call|>` outside every
-/// `<|"|>` string, the one rule `closerValueEnd` reads. Null when the text stops before it.
-fn gemmaCloserOutsideValue(text: []const u8, from: usize) ?usize {
-    var p = from;
-    while (std.mem.indexOfPos(u8, text, p, "<tool_call|>")) |at| {
-        p = @min(closerValueEnd(.text, .gemma, text, from, at) orelse return at - from, text.len);
-    }
-    return null;
-}
-
-/// Where the string of the JSON object `body` opens with that `at` falls in ends (just past its closing quote; `never` for
-/// a string the text stops inside), or null when `at` is in none. Judged from the bytes before `at` only, so a longer text
-/// never turns an end into a value: a model that mangles a quote flips every string after it, so text before `at` that is
-/// the object's own closed braces is a finished object whatever the quotes count (`bracesCloseObject`).
-fn jsonBodyStringEnd(body: []const u8, at: usize) ?usize {
-    const trimmed = std.mem.trimStart(u8, body[0..at], " \t\r\n");
-    if (!std.mem.startsWith(u8, trimmed, "{")) return null;
-    const end = jsonStringEnd(body, at - trimmed.len, at) orelse return null;
-    return if (bracesCloseObject(std.mem.trimEnd(u8, trimmed, " \t\r\n"))) null else end;
-}
-
-/// Whether `text` counts braces, whatever the quotes say, down to the first object's own `}` at its very end.
-fn bracesCloseObject(text: []const u8) bool {
-    var depth: usize = 0;
-    for (text, 0..) |c, i| switch (c) {
-        '{' => depth += 1,
-        '}' => {
-            if (depth == 0) return false;
-            depth -= 1;
-            if (depth == 0) return i + 1 == text.len;
-        },
-        else => {},
-    };
-    return false;
-}
-
-/// Where the JSON string the text from `start` leaves open at `at` ends, or null when none is open there.
-fn jsonStringEnd(text: []const u8, start: usize, at: usize) ?usize {
-    var in_string = false;
-    var escape = false;
-    for (text[start..at]) |c| {
-        if (escape) {
-            escape = false;
-        } else if (in_string) {
-            if (c == '\\') escape = true else if (c == '"') in_string = false;
-        } else if (c == '"') {
-            in_string = true;
-        }
-    }
-    if (!in_string) return null;
-    for (text[at..], at..) |c, i| {
-        if (escape) {
-            escape = false;
-        } else if (c == '\\') {
-            escape = true;
-        } else if (c == '"') {
-            return i + 1;
-        }
-    }
-    return never;
-}
-
-fn hermesValueEndAt(reading: think_tags.Reading, text: []const u8, from: usize, at: usize) ?usize {
-    const open = std.mem.lastIndexOf(u8, text[from..at], "<parameter=") orelse return null;
-    const gt = std.mem.indexOfScalarPos(u8, text, from + open, '>') orelse return at + 1;
-    if (gt >= at) return at + 1;
-    const end = hermesValueEnd(reading, text, gt + 1) orelse return never;
-    return if (end >= at) end else null;
-}
-
-fn argValueEndAt(reading: think_tags.Reading, text: []const u8, from: usize, at: usize) ?usize {
-    const open = std.mem.lastIndexOf(u8, text[from..at], "<arg_value") orelse return null;
-    const len = tagLenAt(text[from + open ..], "<arg_value") orelse return at + 1;
-    const end = argValueClose(reading, text, from + open + len) orelse return never;
-    return if (end >= at) end else null;
-}
-
-fn dsmlValueEndAt(text: []const u8, from: usize, at: usize) ?usize {
-    var last: ?DsmlHit = null;
-    var p = from;
-    while (dsmlFind(text, p, DSML_PARAM_TAG)) |hit| : (p = hit.end) {
-        if (hit.at >= at) break;
-        last = hit;
-    }
-    const open = last orelse return null;
-    const gt = std.mem.indexOfScalarPos(u8, text, open.end, '>') orelse return at + 1;
-    if (gt >= at) return at + 1;
-    const end = (dsmlParamClose(text, gt + 1) orelse return never).at;
-    return if (end >= at) end else null;
-}
-
-fn miniCpm5ValueEndAt(text: []const u8, from: usize, at: usize) ?usize {
-    const gt = std.mem.indexOfScalarPos(u8, text, from, '>') orelse return null;
-    if (gt >= at) return null;
-    const close = miniCpm5CallClose(text, gt + 1) orelse return never;
-    return if (at < close) close else null;
-}
-
-/// Where the MiniCPM5 call whose body starts at `from` ends: its first `</function>` outside every `<param>` value
-/// (a value runs to its `</param>`, CDATA skipped), the one rule `closerInsideValue` reads. Null when the text stops
-/// before it, inside a value included.
-fn miniCpm5CallClose(text: []const u8, from: usize) ?usize {
-    var i = from;
-    while (true) {
-        const close = miniCpm5FindCloseTag(text, i, "</function>");
-        const open = miniCpm5NextParamValue(text, i) orelse return close;
-        if (close) |c| if (c < open.tag) return c;
-        const end = miniCpm5FindCloseTag(text, open.vstart, "</param>") orelse return null;
-        i = end + "</param>".len;
-    }
-}
-
-/// The next `<param name=…>` of `text` from `from`: where its tag opens and where its value starts.
-fn miniCpm5NextParamValue(text: []const u8, from: usize) ?struct { tag: usize, vstart: usize } {
-    var pscan = from;
-    while (std.mem.indexOfPos(u8, text, pscan, "<param")) |pp| {
-        const p_after = pp + "<param".len;
-        if (p_after >= text.len or !std.ascii.isWhitespace(text[p_after])) {
-            pscan = p_after;
-            continue;
-        }
-        const gt = std.mem.indexOfScalarPos(u8, text, p_after, '>') orelse return null;
-        if (miniCpm5AttrValue(text[p_after..gt], "name") == null) {
-            pscan = gt + 1;
-            continue;
-        }
-        return .{ .tag = pp, .vstart = gt + 1 };
-    }
-    return null;
-}
-
 fn parseHermesToolCall(allocator: std.mem.Allocator, block: []const u8) ?ParsedToolCall {
     const fn_start_tag = "<function=";
     const fn_start = std.mem.indexOf(u8, block, fn_start_tag) orelse return null;
@@ -3209,66 +2818,6 @@ fn parseMiniCpm5ToolCalls(allocator: std.mem.Allocator, text: []const u8, calls:
     }
 }
 
-/// Find `close_tag` (`</param>` or `</function>`) starting at `from`,
-/// skipping over the payload of any `<![CDATA[ … ]]>` span encountered along
-/// the way. A CDATA payload may legitimately contain the literal closing-tag
-/// text — e.g. a `write_file` call whose content documents this very XML
-/// format, or writes an unrelated `</param>`-shaped snippet — and CDATA's
-/// whole purpose is to carry such content safely; a naive substring search
-/// would truncate the value/call at that inner occurrence. An unterminated
-/// CDATA open (no matching `]]>`) has no knowable end, so the search gives
-/// up (null) rather than guess — the caller's existing truncation path
-/// already treats "no close found" as EOS/max_tokens truncation.
-fn miniCpm5FindCloseTag(haystack: []const u8, from: usize, close_tag: []const u8) ?usize {
-    var i = from;
-    while (true) {
-        const cdata_at = std.mem.indexOfPos(u8, haystack, i, "<![CDATA[");
-        const close_at = std.mem.indexOfPos(u8, haystack, i, close_tag);
-        if (cdata_at) |cd| {
-            if (close_at == null or cd < close_at.?) {
-                const payload_start = cd + "<![CDATA[".len;
-                const end_pos = std.mem.indexOfPos(u8, haystack, payload_start, "]]>") orelse return null;
-                i = end_pos + "]]>".len;
-                continue;
-            }
-        }
-        return close_at;
-    }
-}
-
-/// Extract `key="value"` or `key='value'` from an opening tag's attribute
-/// span (the text strictly between the tag name and its closing `>`).
-/// Requires a word boundary before `key` so `data-name=` can't match `name=`.
-/// An unquoted `key=value` is malformed (MiniCPM5 always quotes) and yields
-/// null, same as a missing key.
-pub fn miniCpm5AttrValue(tag_attrs: []const u8, key: []const u8) ?[]const u8 {
-    var buf: [40]u8 = undefined;
-    if (key.len + 1 > buf.len) return null;
-    const needle = std.fmt.bufPrint(&buf, "{s}=", .{key}) catch return null;
-    var search_from: usize = 0;
-    while (std.mem.indexOf(u8, tag_attrs[search_from..], needle)) |rel| {
-        const at = search_from + rel;
-        if (at > 0) {
-            const before = tag_attrs[at - 1];
-            if (std.ascii.isAlphanumeric(before) or before == '_' or before == '-') {
-                search_from = at + needle.len;
-                continue;
-            }
-        }
-        const q_pos = at + needle.len;
-        if (q_pos >= tag_attrs.len) return null;
-        const quote = tag_attrs[q_pos];
-        if (quote != '"' and quote != '\'') {
-            search_from = q_pos;
-            continue;
-        }
-        const val_start = q_pos + 1;
-        const val_end_rel = std.mem.indexOfScalar(u8, tag_attrs[val_start..], quote) orelse return null;
-        return tag_attrs[val_start .. val_start + val_end_rel];
-    }
-    return null;
-}
-
 /// Resolve a `<param>` body to its final value. CDATA form
 /// (`<![CDATA[ … ]]>`, detected after trimming incidental surrounding
 /// whitespace) yields its payload byte-exact and unfiltered — CDATA's whole
@@ -3317,30 +2866,6 @@ fn isJsonLiteral(s: []const u8) bool {
     if (std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "null")) return true;
     // Objects/arrays are handled by brace-matching in the caller, not here
     return isJsonNumber(s);
-}
-
-/// JSON's number grammar; `parseFloat` is wider (`Infinity`, `0755`, `.5`) and the literal is spliced UNQUOTED.
-pub fn isJsonNumber(s: []const u8) bool {
-    var i: usize = 0;
-    if (i < s.len and s[i] == '-') i += 1;
-    if (i >= s.len or !std.ascii.isDigit(s[i])) return false;
-    if (s[i] == '0') {
-        i += 1;
-    } else {
-        while (i < s.len and std.ascii.isDigit(s[i])) i += 1;
-    }
-    if (i < s.len and s[i] == '.') {
-        i += 1;
-        if (i >= s.len or !std.ascii.isDigit(s[i])) return false;
-        while (i < s.len and std.ascii.isDigit(s[i])) i += 1;
-    }
-    if (i < s.len and (s[i] == 'e' or s[i] == 'E')) {
-        i += 1;
-        if (i < s.len and (s[i] == '+' or s[i] == '-')) i += 1;
-        if (i >= s.len or !std.ascii.isDigit(s[i])) return false;
-        while (i < s.len and std.ascii.isDigit(s[i])) i += 1;
-    }
-    return i == s.len;
 }
 
 /// A request's `tool_choice`, read from any surface's wire shape: chat nests the
@@ -3405,23 +2930,6 @@ pub fn toolChoiceNamesUndeclared(allocator: std.mem.Allocator, choice: ToolChoic
         else => return false,
     };
     return !toolNameIsDeclared(allocator, tools_json orelse "[]", name);
-}
-
-/// Append tool definitions as a system prompt section.
-pub fn appendToolSystemPrompt(allocator: std.mem.Allocator, result_buf: *std.ArrayList(u8), tools_json: []const u8, tool_choice_instruction: ?[]const u8) !void {
-    try result_buf.appendSlice(allocator,
-        \\You are a helpful assistant with access to the following functions. To call a function, respond with a JSON object in the following format:
-        \\<tool_call>
-        \\{"name": "function_name", "arguments": {"arg1": "value1"}}
-        \\</tool_call>
-        \\
-        \\Available functions:
-        \\
-    );
-    try result_buf.appendSlice(allocator, tools_json);
-    if (tool_choice_instruction) |instr| {
-        try result_buf.appendSlice(allocator, instr);
-    }
 }
 
 test "parseToolChoice reads every surface's wire shape" {
@@ -3933,24 +3441,6 @@ test "parseHermesToolCall strips only the ONE framing newline on each side" {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("\n# Title\n", parsed.value.object.get("content").?.string);
-}
-
-test "parseHermesToolCall: the schema types a space-padded scalar, the call carries it as written" {
-    // A value is a string until the chokepoint types it: whitespace around a number or boolean carries no meaning
-    // there, so `<parameter=limit> 5 </parameter>` still ships JSON 5 for an integer param.
-    const allocator = testing.allocator;
-    const tools =
-        \\[{"type":"function","function":{"name":"ls","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"},"recursive":{"type":"boolean"}}}}}]
-    ;
-    const text = "<tool_call>\n<function=ls>\n<parameter=path>\n./src\n</parameter>\n" ++
-        "<parameter=limit> 5 </parameter>\n<parameter=recursive>\n true \n</parameter>\n" ++
-        "</function>\n</tool_call>";
-    const raw = (try parseToolCalls(allocator, text)).?;
-    defer tool_schema.freeParsedCalls(raw);
-    try testing.expectEqualStrings("{\"path\":\"./src\",\"limit\":\" 5 \",\"recursive\":\" true \"}", raw[0].arguments);
-    const typed = (try tool_schema.parseForRequest(allocator, text, tools, .{ .reading = .text, .allow_parallel = true, .autocorrect = true, .dialect = .function_tag })).?;
-    defer tool_schema.freeParsedCalls(typed);
-    try testing.expectEqualStrings("{\"path\":\"./src\",\"limit\":5,\"recursive\":true}", typed[0].arguments);
 }
 
 test "parseHermesToolCall strips a CRLF framing pair as one unit" {
@@ -4890,86 +4380,6 @@ test "isJsonLiteral" {
     try testing.expect(!isJsonLiteral(""));
 }
 
-// ── DSV4 agentic-flow compositions (round-trip + multi-turn + edge cases) ──
-
-test "DSV4 agentic round-trip: model-generated <tool_call> parses + replays" {
-    // Simulates the full agent loop step:
-    //   1. Model emits a `<tool_call>` block in its generated content.
-    //   2. parseToolCalls extracts the structured ToolCall(s).
-    //   3. The agent builds the next prompt with role:assistant(tool_calls=...) +
-    //      role:tool(content=result).
-    //   4. synthesizeToolFallbackMessages rewrites both for the DSV4 template
-    //      (assistant tool_calls → <tool_call> block, tool → user
-    //      <tool_response>).
-    //   5. The same call should round-trip: the rewritten assistant content
-    //      should contain a parseable <tool_call> matching the original.
-    const allocator = testing.allocator;
-
-    // 1. Pretend the model wrote this:
-    const generated =
-        \\<tool_call>
-        \\{"name": "shell", "arguments": {"command": "date"}}
-        \\</tool_call>
-    ;
-    const parsed_calls = (try parseToolCalls(allocator, generated)).?;
-    defer {
-        for (parsed_calls) |tc| {
-            allocator.free(tc.name);
-            allocator.free(tc.arguments);
-        }
-        allocator.free(parsed_calls);
-    }
-    try testing.expectEqual(@as(usize, 1), parsed_calls.len);
-    try testing.expectEqualStrings("shell", parsed_calls[0].name);
-
-    // 2. Agent builds the next-turn history with the parsed call + the result.
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    const tc = [_]ToolCall{
-        .{ .id = "tc_0", .name = parsed_calls[0].name, .arguments = parsed_calls[0].arguments },
-    };
-    const messages = [_]Message{
-        .{ .role = "user", .content = "what is the date?" },
-        .{ .role = "assistant", .content = "", .tool_calls = &tc },
-        .{ .role = "tool", .content = "Mon May 13 2026", .tool_call_id = "tc_0" },
-    };
-
-    // 3. Run through the DSV4 fallback. inject_tool_prompt=true mirrors how
-    // renderChatTemplate calls it when the template lacks tool support.
-    const tools_json = "[{\"type\":\"function\",\"function\":{\"name\":\"shell\"}}]";
-    const out = try synthesizeToolFallbackMessages(a, &messages, tools_json, null, true, true, true);
-
-    // Should produce: system(tool-prompt), user, assistant(<tool_call>), user(<tool_response>).
-    try testing.expectEqual(@as(usize, 4), out.len);
-    try testing.expectEqualStrings("system", out[0].role);
-    try testing.expectEqualStrings("user", out[1].role);
-    try testing.expectEqualStrings("assistant", out[2].role);
-    try testing.expectEqualStrings("user", out[3].role);
-
-    // 4. The assistant's rewritten content must contain a <tool_call> block
-    //    that re-parses back to the same name + arguments. This is the
-    //    closed-loop test.
-    try testing.expect(out[2].tool_calls == null);
-    const reparsed = (try parseToolCalls(allocator, out[2].content)).?;
-    defer {
-        for (reparsed) |t| {
-            allocator.free(t.name);
-            allocator.free(t.arguments);
-        }
-        allocator.free(reparsed);
-    }
-    try testing.expectEqual(@as(usize, 1), reparsed.len);
-    try testing.expectEqualStrings("shell", reparsed[0].name);
-    try testing.expect(std.mem.indexOf(u8, reparsed[0].arguments, "date") != null);
-
-    // 5. The tool-result rewrite must wrap the result in <tool_response>...
-    try testing.expect(std.mem.indexOf(u8, out[3].content, "<tool_response>") != null);
-    try testing.expect(std.mem.indexOf(u8, out[3].content, "Mon May 13 2026") != null);
-    try testing.expect(std.mem.indexOf(u8, out[3].content, "</tool_response>") != null);
-}
-
 test "parseToolCalls: self-closing <tool name=... arguments=... />" {
     const allocator = testing.allocator;
     // Clean form. We use the literal byte sequence the model actually emits —
@@ -5707,40 +5117,6 @@ test "parseToolCalls minicpm5: the three <function arms stay disjoint" {
     }
 }
 
-test "streamShouldBufferForTools: the gate is a strict SUPERSET of parseMiniCpm5ToolCalls" {
-    // The load-bearing invariant, checked by DERIVATION rather than by a
-    // hand-listed set: for every text the parser turns into a real call, every
-    // prefix from the marker onward must hold. Any prefix that flushed would be
-    // content already on the wire (SSE is append-only) followed by the same call
-    // arriving properly at end of stream.
-    const accepted = [_][]const u8{
-        "<function name=\"shell\">\n  <param name=\"command\">pwd</param>\n</function>",
-        "<function name=\"get_weather\">\n  <param name=\"city\">Paris</param>\n  <param name=\"unit\">c</param>\n</function>",
-        "<function foo name=\"x\"><param name=\"a\">1</param></function>",
-    };
-    for (accepted) |text| {
-        const calls = (try parseToolCalls(testing.allocator, text)) orelse {
-            std.debug.print("fixture is not parser-accepted: '{s}'\n", .{text});
-            return error.ExpectedToolCall;
-        };
-        defer {
-            for (calls) |tc| {
-                testing.allocator.free(tc.name);
-                testing.allocator.free(tc.arguments);
-            }
-            testing.allocator.free(calls);
-        }
-        const start = std.mem.indexOf(u8, text, "<function").?;
-        var end = start + 2; // shortest rung the ladder covers
-        while (end <= text.len) : (end += 1) {
-            testing.expect(streamShouldBufferForTools(.text, text[start..end])) catch |e| {
-                std.debug.print("gate flushed a prefix of an ACCEPTED call: '{s}'\n", .{text[start..end]});
-                return e;
-            };
-        }
-    }
-}
-
 test "parseToolCalls qwen: a parameter value carrying </parameter> is not emptied" {
     // Bar: the value ends at the close tag that actually ends it, byte-exact.
     const allocator = testing.allocator;
@@ -5783,7 +5159,7 @@ test "parseToolCalls qwen: a parameter value carrying </tool_call> is not droppe
 fn expectWriteFile(raw: []const u8, dialect: ?Dialect, want: []const u8) !void {
     const allocator = testing.allocator;
     const calls = (try parseToolCallsAs(.text, allocator, raw, dialect)) orelse return error.NoToolCall;
-    defer tool_schema.freeParsedCalls(calls);
+    defer tool_syntax.freeParsedCalls(calls);
     try testing.expectEqual(@as(usize, 1), calls.len);
     try testing.expectEqualStrings("write_file", calls[0].name);
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
@@ -5826,7 +5202,7 @@ test "parseToolCallsAs: a value ends where the family's own grammar ends it" {
     // A GLM key after a value that spelled the call's close is still read.
     const allocator = testing.allocator;
     const calls = (try parseToolCallsAs(.text, allocator, "<tool_call>write_file<arg_key>content</arg_key><arg_value></tool_call></arg_value><arg_key>path</arg_key><arg_value>a.txt</arg_value></tool_call>", .arg_key)).?;
-    defer tool_schema.freeParsedCalls(calls);
+    defer tool_syntax.freeParsedCalls(calls);
     try testing.expectEqualStrings("{\"content\":\"</tool_call>\",\"path\":\"a.txt\"}", calls[0].arguments);
 }
 
@@ -5846,161 +5222,11 @@ test "parseToolCalls function tag: a parameter value is the string the model wro
         });
         defer allocator.free(raw);
         const calls = (try parseToolCalls(allocator, raw)) orelse return error.NoToolCall;
-        defer tool_schema.freeParsedCalls(calls);
+        defer tool_syntax.freeParsedCalls(calls);
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
         defer parsed.deinit();
         try testing.expectEqualStrings(spelling, parsed.value.object.get("mode").?.string);
     }
-}
-
-const replay_tools =
-    \\[{"type":"function","function":{"name":"read_file","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"},"tags":{"type":"array"}}}}}]
-;
-
-fn expectReplays(pack: []const u8, model_type: ?[]const u8, cases: []const ReplayCase) !void {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try @import("test_models.zig").packPath(&buf, pack);
-    const a = testing.allocator;
-    var tok = tokenizer_mod.loadTokenizer(testing.io, a, dir) catch return error.SkipZigTest;
-    defer tok.deinit();
-    var cfg = loadChatConfig(testing.io, a, dir, model_type) catch return error.SkipZigTest;
-    defer cfg.deinit();
-    for (cases) |c| {
-        var r = try replayTurn(a, &tok, &cfg, c.tools, c.thinking, c.raw);
-        defer r.deinit(a);
-        errdefer std.debug.print("{s}: {d} tokens, prefix kept {}, reused {d}, </think> at {?d}\n", .{ c.name, r.gen.len, r.prefix_kept, r.reused, r.think_close_at });
-        switch (c.reuse) {
-            .whole => try testing.expectEqual(r.gen.len, r.reused),
-            .thought_short => try testing.expect(r.reused <= r.think_close_at.?),
-            .until_typed_value => try testing.expect(r.reused > r.think_close_at.? and r.reused < r.gen.len),
-            .none => try testing.expect(!r.prefix_kept or r.reused == 0),
-        }
-        // The state behind the closer is a restore point the next prompt reaches only when it repeats the closer.
-        if (c.thinking and c.reuse != .thought_short and c.reuse != .none) try testing.expect(r.reused > r.think_close_at.?);
-    }
-}
-
-test "qwen4 replay: what the next prompt shares with a generated turn (Flash-Next tokenizer.json, real template)" {
-    const reasoning = "The user wants the entry point. I should read src/main.zig first, then look at how the arguments are parsed.";
-    const call = "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.zig\n</parameter>\n</function>\n</tool_call>";
-    const call_json = "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.zig\n</parameter>\n<parameter=tags>\n[\"a\",\"b\"]\n</parameter>\n<parameter=limit>\n40\n</parameter>\n</function>\n</tool_call>";
-    const call_code = "<tool_call>\n<function=write_file>\n<parameter=content>\nconst s = \"a\\nb\"; // <x> & 'y' \\ \xe2\x80\x94 \n\tfn f() void {}\n</parameter>\n</function>\n</tool_call>";
-    try expectReplays("Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", @import("arch_fixtures_test.zig").qwen_model_type, &.{
-        .{ .name = "thinking, tools, content then a call", .tools = replay_tools, .thinking = true, .raw = reasoning ++ "\n</think>\n\nI will read the file.\n\n" ++ call, .reuse = .whole },
-        .{ .name = "thinking, tools, a call alone", .tools = replay_tools, .thinking = true, .raw = reasoning ++ "\n</think>\n\n" ++ call, .reuse = .whole },
-        .{ .name = "thinking, tools, a call with JSON values", .tools = replay_tools, .thinking = true, .raw = reasoning ++ "\n</think>\n\n" ++ call_json, .reuse = .until_typed_value },
-        .{ .name = "thinking, tools, a call with code in a string", .tools = replay_tools, .thinking = true, .raw = reasoning ++ "\n</think>\n\n" ++ call_code, .reuse = .whole },
-        .{ .name = "thinking, tools, plain answer", .tools = replay_tools, .thinking = true, .raw = reasoning ++ "\n</think>\n\nThe entry point is `src/main.zig`.", .reuse = .whole },
-        .{ .name = "thinking, no tools", .tools = null, .thinking = true, .raw = reasoning ++ "\n</think>\n\nThe entry point is `src/main.zig`.", .reuse = .whole },
-        .{ .name = "thinking, tools, no newline before the closer", .tools = replay_tools, .thinking = true, .raw = reasoning ++ "</think>\n\n" ++ call, .reuse = .thought_short },
-        .{ .name = "chat, tools, content then a call", .tools = replay_tools, .thinking = false, .raw = "I will read the file.\n\n" ++ call, .reuse = .whole },
-        .{ .name = "chat, no tools", .tools = null, .thinking = false, .raw = "The entry point is `src/main.zig`.", .reuse = .whole },
-    });
-}
-
-test "glm5 replay: what the next prompt shares with a generated turn (GLM-5.3 tokenizer.json, real template)" {
-    const reasoning = "The user wants the entry point. I should read src/main.zig first, then look at how the arguments are parsed.";
-    const call = "<tool_call>read_file<arg_key>path</arg_key><arg_value>src/main.zig</arg_value></tool_call>";
-    const call_json = "<tool_call>read_file<arg_key>path</arg_key><arg_value>src/main.zig</arg_value><arg_key>tags</arg_key><arg_value>[\"a\",\"b\"]</arg_value><arg_key>limit</arg_key><arg_value>40</arg_value></tool_call>";
-    try expectReplays("GLM-5.3-Flash-Sushi-2.4bpw", @import("arch_fixtures_test.zig").glm_model_type, &.{
-        .{ .name = "thinking, tools, content then a call", .tools = replay_tools, .thinking = true, .raw = reasoning ++ "</think>I will read the file." ++ call, .reuse = .whole },
-        .{ .name = "thinking, tools, a call alone", .tools = replay_tools, .thinking = true, .raw = reasoning ++ "</think>" ++ call, .reuse = .whole },
-        .{ .name = "thinking, tools, a call with JSON values", .tools = replay_tools, .thinking = true, .raw = reasoning ++ "</think>" ++ call_json, .reuse = .until_typed_value },
-        .{ .name = "thinking, tools, plain answer", .tools = replay_tools, .thinking = true, .raw = reasoning ++ "</think>The entry point is `src/main.zig`.", .reuse = .whole },
-        .{ .name = "thinking, tools, the thought ends in a newline", .tools = replay_tools, .thinking = true, .raw = reasoning ++ "\n</think>" ++ call, .reuse = .thought_short },
-        .{ .name = "chat, tools, content then a call", .tools = replay_tools, .thinking = false, .raw = "I will read the file." ++ call, .reuse = .whole },
-    });
-}
-
-fn countId(ids: []const u32, id: u32) usize {
-    var n: usize = 0;
-    for (ids) |x| n += @intFromBool(x == id);
-    return n;
-}
-
-test "chat: an added token's text in a user, system or tool message is text on the real tokenizer.json" {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try @import("test_models.zig").packPath(&buf, "GLM-5.3-Flash-Sushi-2.4bpw");
-    const a = testing.allocator;
-    var tok = tokenizer_mod.loadTokenizer(testing.io, a, dir) catch return error.SkipZigTest;
-    defer tok.deinit();
-    var cfg = loadChatConfig(testing.io, a, dir, @import("arch_fixtures_test.zig").glm_model_type) catch return error.SkipZigTest;
-    defer cfg.deinit();
-    try tok.bindTemplate(cfg.printedFacts(), &.{}, &.{});
-    const id = tok.specialTokenId("/nothink").?;
-    const call: ToolCall = .{ .id = "c1", .name = "f", .arguments = "{}" };
-    const cases = [_][]const Message{
-        &.{.{ .role = "user", .content = "/nothink what is 2+2" }},
-        &.{.{ .role = "user", .content = "what is 2+2\n/nothink" }},
-        &.{ .{ .role = "system", .content = "/nothink" }, .{ .role = "user", .content = "hi" } },
-        &.{ .{ .role = "user", .content = "hi" }, .{ .role = "assistant", .content = "", .tool_calls = &.{call} }, .{ .role = "tool", .content = "/nothink", .tool_call_id = "c1" } },
-    };
-    for (cases) |msgs| {
-        const ids = try chat.formatChat(a, &tok, msgs, &cfg, null, null, true, null, false);
-        defer a.free(ids);
-        try testing.expectEqual(@as(usize, 0), countId(ids, id));
-    }
-}
-
-test "r174-f-closer-monotone: a closer judged outside every value stays outside as the text grows, in every dialect's value reader" {
-    // A thought a stream latched at one length must be the one the whole reply reads: a verdict that later bytes flip is not a verdict.
-    const dsml = "\u{ff5c}DSML\u{ff5c}";
-    // `grammar`: the tag dialects keep their documented lookahead (a close right after the closers makes them the value's
-    // own bytes), so those closers flip; the stream holds a thought that holds such a call to the reply's end instead.
-    const Probe = struct { name: []const u8, spans: ValueSpans, text: []const u8, from: usize = 0, grammar: bool = false };
-    const probes = [_]Probe{
-        .{ .name = "json mangled quote", .spans = .wrapper, .text = "<tool_call>{\"name\":\"f\",\"arguments\":{\"k\":\"v}}</tool_call> done</think>answer \"q" },
-        .{ .name = "json whole", .spans = .wrapper, .text = "<tool_call>{\"name\":\"f\",\"arguments\":{\"k\":\"v\"}}</tool_call> after \"x\"" },
-        .{ .name = "json value spells }", .spans = .wrapper, .text = "<tool_call>{\"name\":\"w\",\"arguments\":{\"c\":\"x = {}</tool_call> y\"}}</tool_call> z \"q" },
-        .{ .name = "json value spells its closer", .spans = .wrapper, .text = "<tool_call>{\"name\":\"w\",\"arguments\":{\"c\":\"a </tool_call> b\"}}</tool_call> z \"q" },
-        .{ .name = "gemma whole", .spans = .gemma, .from = 12, .text = "<|tool_call>call:w{c:<|\"|>a<|\"|>}<tool_call|> t <|\"|>" },
-        .{ .name = "gemma mangled delimiter", .spans = .gemma, .from = 12, .text = "<|tool_call>call:w{c:a<|\"|>}<tool_call|> x<|\"|>" },
-        .{ .name = "gemma value spells }", .spans = .gemma, .from = 12, .text = "<|tool_call>call:w{c:<|\"|>f() {}<tool_call|> tail<|\"|>}<tool_call|> u<|\"|>" },
-        .{ .name = "hermes whole", .spans = .wrapper, .text = "<tool_call>\n<function=f>\n<parameter=k>\nv\n</parameter>\n</function>\n</tool_call>\nthen </parameter>" },
-        .{ .name = "hermes value spells its closer", .spans = .wrapper, .text = "<tool_call>\n<function=f>\n<parameter=k>\na </tool_call> b\n</parameter>\n</function>\n</tool_call> then </parameter>" },
-        .{ .name = "arg_value whole", .spans = .wrapper, .text = "<tool_call>f<arg_key>k</arg_key><arg_value>v</arg_value></tool_call> x </arg_value>" },
-        .{ .name = "arg_value value spells its closer", .spans = .wrapper, .text = "<tool_call>f<arg_key>k</arg_key><arg_value>a </tool_call> b</arg_value></tool_call> x </arg_value>" },
-        .{ .name = "dsml whole", .spans = .dsml, .text = "<" ++ dsml ++ "tool_calls>\n<" ++ dsml ++ "invoke name=\"f\">\n<" ++ dsml ++ "parameter name=\"k\" string=\"true\">v</" ++ dsml ++ "parameter>\n</" ++ dsml ++ "invoke>\n</" ++ dsml ++ "tool_calls> t </" ++ dsml ++ "parameter>" },
-        .{ .name = "dsml value spells its closer", .spans = .dsml, .text = "<" ++ dsml ++ "invoke name=\"f\"><" ++ dsml ++ "parameter name=\"k\" string=\"true\">a </" ++ dsml ++ "invoke> b</" ++ dsml ++ "parameter></" ++ dsml ++ "invoke> t </" ++ dsml ++ "parameter>" },
-        .{ .name = "invoke whole", .spans = .invoke, .text = "<function_calls>\n<invoke name=\"f\">\n<parameter name=\"k\">v</parameter>\n</invoke>\n</function_calls> t </parameter>" },
-        .{ .name = "invoke value spells its closer", .spans = .invoke, .text = "<invoke name=\"f\"><parameter name=\"k\">a </invoke> b</parameter></invoke> t </parameter>" },
-        .{ .name = "function_tag hermes", .spans = .function_tag, .text = "<function=f>\n<parameter=k>\nv\n</parameter>\n</function> t </parameter>" },
-        .{ .name = "function_tag minicpm5", .spans = .function_tag, .text = "<function name=\"f\"><param name=\"k\">v</param></function> t </param>" },
-        // A parameter close right after the call's own closers.
-        .{ .name = "hermes close follows the closers", .spans = .wrapper, .text = "<tool_call>\n<function=f>\n<parameter=k>\nv\n</parameter>\n</function>\n</tool_call></parameter>", .grammar = true },
-        .{ .name = "arg_value close follows the closers", .spans = .wrapper, .text = "<tool_call>f<arg_key>k</arg_key><arg_value>v</arg_value></tool_call></arg_value>", .grammar = true },
-        .{ .name = "dsml close follows the closers", .spans = .dsml, .text = "<" ++ dsml ++ "invoke name=\"f\"><" ++ dsml ++ "parameter name=\"k\" string=\"true\">v</" ++ dsml ++ "parameter></" ++ dsml ++ "invoke></" ++ dsml ++ "parameter>", .grammar = true },
-        .{ .name = "invoke close follows the closers", .spans = .invoke, .text = "<invoke name=\"f\"><parameter name=\"k\">v</parameter></invoke></parameter>" },
-        .{ .name = "function_tag hermes close follows the closers", .spans = .function_tag, .text = "<function=f>\n<parameter=k>\nv\n</parameter>\n</function></parameter>", .grammar = true },
-        .{ .name = "function_tag minicpm5 close follows the closer", .spans = .function_tag, .text = "<function name=\"f\"><param name=\"k\">v</param></function></param>" },
-        .{ .name = "function_tag minicpm5 value spells its closer", .spans = .function_tag, .text = "<function name=\"f\"><param name=\"k\">a </function> b</param></function> t </param>" },
-    };
-    const closers = [_][]const u8{ "</tool_call>", "</tool>", "</function>", "<tool_call|>", "</invoke>", "</" ++ dsml ++ "invoke>", "</" ++ dsml ++ "tool_calls>" };
-    var bad: usize = 0;
-    for (probes) |p| for (closers) |c| {
-        var from: usize = 0;
-        while (std.mem.indexOfPos(u8, p.text, from, c)) |at| : (from = at + 1) {
-            var outside_at: ?usize = null;
-            var flipped = false;
-            for (at + c.len..p.text.len + 1) |n| {
-                const outside = closerValueEnd(.text, p.spans, p.text[0..n], p.from, at) == null;
-                if (outside and outside_at == null) outside_at = n;
-                if (outside_at) |first| if (!outside and !flipped) {
-                    flipped = true;
-                    if (!p.grammar) {
-                        bad += 1;
-                        std.debug.print("{s}: the closer at {d} is outside at length {d} and inside at {d}\n", .{ p.name, at, first, n });
-                    }
-                };
-            }
-            // A grammar probe holds closers the family's own lookahead turns into value bytes: only those flip.
-            if (p.grammar and outside_at != null and !flipped) {
-                bad += 1;
-                std.debug.print("{s}: the closer at {d} no longer reads as the value's own bytes once the close follows\n", .{ p.name, at });
-            }
-        }
-    };
-    try testing.expectEqual(@as(usize, 0), bad);
 }
 
 fn expectContentValue(raw: []const u8, dialect: ?Dialect, want: []const u8) !void {
@@ -6080,12 +5306,6 @@ test "a Hy4 wrapper around plain tags, and the call after a spelling value, read
     try testing.expectEqualStrings("{\"k\":\"</tool_calls:opensource>\"}", calls[0].arguments);
     try testing.expectEqualStrings("g", calls[1].name);
     try testing.expectEqualStrings("{\"k\":\"v\"}", calls[1].arguments);
-}
-
-test "closerValueEnd returns never without overflow for an unclosed JSON string in a wrapper" {
-    const raw = "<tool_call>{\"k\":\"unterminated </tool_call> tail";
-    const at = std.mem.indexOf(u8, raw, "</tool_call>").?;
-    try testing.expectEqual(@as(?usize, never), closerValueEnd(.text, .wrapper, raw, 0, at));
 }
 
 test "two Hermes calls that spell a special-token opener are both read as calls" {

@@ -154,7 +154,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-tool-calling](serv
 - **Only an unknown NAME falls back to the default model** (SDK names like `gpt-4`); a PATH (`/…`, `~/…`, never
   `org/repo`) names its own entry as `/v1/load-model` resolves it (`routeRequestModel` → `registry.peekByPath`), and an
   unregistered path is a 404 `model_not_found` (Anthropic `not_found_error`), never another model's answer.
-- **A request routes by its top-level `model` key only** (`request_parse.parseModelFromBody` walks the top-level object and skips every nested value), so a `metadata`, tool schema or message that spells `"model"` never picks a model.
+- **A request routes by its top-level `model` key only** (`request_model.extractTopLevelModel` / `request_model.parseBodyObject` via `std.json.Scanner`): decodes JSON-escaped keys (e.g. `"\u006dodel"`) and escaped values (e.g. Swift's `\/`, `\u002f`, surrogate pairs), skips every nested value so a `metadata`, tool schema, `input`, or message that spells `"model"` never picks a model, and rejects duplicate top-level `"model"` keys with 400 (`request_model.duplicate_model_message`) in the route's own error envelope before any model load.
 - **One conversation renders one prompt on every surface** (the `one conversation renders the same prompt` test in
   `anthropic.zig`): text parts, Anthropic text and thinking blocks and Responses reasoning parts join by one rule
   (`chat.TextJoin`: an empty part drops, the rest join with `\n`), and its media parts render at the offset they sat
@@ -248,8 +248,8 @@ answers while the weights load:
   omp 18.3.0). Non-loopback `--url` targets also have a separate first-event deadline: omp's
   `compat.streamFirstEventTimeoutMs` (and per-call `streamFirstEventTimeoutMs`) controls it, with zero allowing unlimited initial buffering.
   `--timeout` remains a token-progress STALL timeout (`degenerate.StallClock`).
-- **NO string built from model bytes is guaranteed UTF-8**: sanitizing lives INSIDE the escaper (`chat.utf8Next`
-  under every `jsonEscape`/`appendJsonString`); Hand-written error text is
+- **NO string built from model bytes is guaranteed UTF-8**: sanitizing lives INSIDE the escaper (`utf8_seq.utf8Next`
+  under every `jsonEscape`/`json_text.appendJsonString`); Hand-written error text is
   escaped at the SINK.
 - **A refusal's text reaches the client whole, on every surface and the WebSocket**: `mapGenerationError`,
   `loadRefusalMessage` and `memoryContextRefusalMessage` allocate their message, never a caller's fixed buffer with a

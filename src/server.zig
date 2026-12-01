@@ -17,6 +17,7 @@ const effort_mod = @import("effort.zig");
 const log = @import("log.zig");
 const server_state = @import("server_state.zig");
 const http = @import("http.zig");
+const request_model = @import("request_model.zig");
 const request_parse = @import("request_parse.zig");
 const request_fields = @import("request_fields.zig");
 const arch_flags = @import("arch/flags.zig");
@@ -121,7 +122,6 @@ const countRejected = http.countRejected;
 const sendErrorResponse = http.sendErrorResponse;
 const sendMethodNotAllowed = http.sendMethodNotAllowed;
 pub const jsonEscape = http.jsonEscape;
-const parseModelFromBody = request_parse.parseModelFromBody;
 const queryModel = request_parse.queryModel;
 const messageReasoningFromObj = request_parse.messageReasoningFromObj;
 const MAX_TOKENS_DESC_LEN = request_parse.MAX_TOKENS_DESC_LEN;
@@ -129,7 +129,6 @@ const parseCancelRequestId = request_parse.parseCancelRequestId;
 const joinedTextParts = request_parse.joinedTextParts;
 pub const requestCacheKey = request_parse.requestCacheKey;
 const parseKvQuantOverride = request_parse.parseKvQuantOverride;
-const unescapeJsonSlashes = request_parse.unescapeJsonSlashes;
 /// Number of live per-connection threads. Incremented before each spawn,
 /// decremented when the thread's handler returns. On shutdown, `serve` waits
 /// for this to reach 0 before returning (which runs `scheduler.deinit`) — a
@@ -1589,40 +1588,48 @@ pub fn handleConnection(
         try sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
-    // Strip whatever the client passed in `"model":"..."` — except when the
-    // id or path matches one we've registered (`routeRequestModel`): we honor
-    // it and route. The OpenAI / Anthropic ecosystem commonly sends marketing
-    // names like "gpt-4" or "claude-opus-4-x" expecting the local server to
-    // just respond with whatever it has loaded; the multi-model registry's
-    // strict-id semantics are opt-in by sending an id we registered.
-    // Swift's JSON writers escape '/' as '\\/' (Foundation does this
-    // unconditionally, both JSONSerialization and JSONEncoder). That is legal
-    // JSON, but the id is read out of the RAW body, so an HF-style `org/repo`
-    // id arrived as `Runpod\\/FLUX.2-…`, matched nothing in the registry, and
-    // silently fell through to the default model — a 400 "does not support
-    // this media modality" on the gen endpoints, and a wrong-model answer on
-    // chat (live from the iPhone app, 2026-07-25). Canonicalise once, here,
-    // so every consumer below (peek, ensureLoaded) sees the real id.
-    var model_id_buf: [512]u8 = undefined;
-    var query_model_buf: [512]u8 = undefined;
-    const requested_model_id = (try routeModel(allocator, stream, registry, unescapeJsonSlashes(
-        &model_id_buf,
-        parseModelFromBody(request_body) orelse queryModel(&query_model_buf, raw_path) orelse "",
-    ))) orelse return;
-    // A text-gen route aimed at a KNOWN non-text model is refused before the load it would cost; the post-load
-    // `text_gen_reject` below stays the authoritative crash barrier.
-    if (http_conn.isTextGenRoute(method, path) and try refuseNonTextModel(allocator, stream, registry, requested_model_id)) return;
     // An endpoint that doesn't exist is a 404, and it must cost NOTHING to say
-    // so. Resolution runs ahead of dispatch, so this has to be answered here
-    // rather than inside one of `ensureLoaded`'s error arms: with a resolvable
-    // `model` in the body, resolution SUCCEEDS — cold-loading the checkpoint —
-    // and the unknown path only 404s afterwards. `POST /v1/load` (the route is
-    // /v1/load-model) cost 2m42s and 121 GB resident for a typo, and the same
-    // one-liner pins the box for anyone who sends it. Placed above every load.
+    // so. Placed above model extraction and every load: a typo like
+    // `POST /v1/load` must never parse/route or cold-load a checkpoint.
     if (!http_conn.routeExists(path)) {
         try sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Unknown endpoint", 404);
         return;
     }
+    // Extract and decode the top-level `"model"` key via RFC-8259 JSON scanning
+    // (decodes escaped keys like `"\u006dodel"` and escaped values like Swift's
+    // `org\/repo` or `\u002f`, skips nested `"model"` keys, and rejects duplicate
+    // top-level `"model"` keys with 400 before any model routing or cold-load).
+    var extracted_model = try request_model.extractTopLevelModel(allocator, request_body);
+    defer extracted_model.deinit(allocator);
+    const is_tok_post = std.mem.eql(u8, method, "POST") and (std.mem.eql(u8, path, "/tokenize") or std.mem.eql(u8, path, "/detokenize"));
+    const body_model_id: ?[]const u8 = switch (extracted_model) {
+        .empty => null,
+        .ok => |m| m.value,
+        .duplicate_model => {
+            log.warn("{s} {s} -> 400 (duplicate top-level model key)\n", .{ method, path });
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_model.duplicate_model_message, 400);
+            return;
+        },
+        .not_object => if (http_conn.isTextGenRoute(method, path) or is_tok_post) {
+            log.warn("{s} {s} -> 400 (body is not a JSON object)\n", .{ method, path });
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
+            return;
+        } else null,
+        .malformed_json => if (http_conn.isTextGenRoute(method, path)) {
+            log.warn("{s} {s} -> 400 (invalid JSON)\n", .{ method, path });
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON in request body", 400);
+            return;
+        } else if (is_tok_post) {
+            log.warn("{s} {s} -> 400 (invalid JSON)\n", .{ method, path });
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON", 400);
+            return;
+        } else null,
+    };
+    var query_model_buf: [512]u8 = undefined;
+    const requested_model_id = (try routeModel(allocator, stream, registry, body_model_id orelse queryModel(&query_model_buf, raw_path) orelse "")) orelse return;
+    // A text-gen route aimed at a KNOWN non-text model is refused before the load it would cost; the post-load
+    // `text_gen_reject` below stays the authoritative crash barrier.
+    if (http_conn.isTextGenRoute(method, path) and try refuseNonTextModel(allocator, stream, registry, requested_model_id)) return;
     // `GET /props` is a STATUS read, and falling into `ensureLoaded` makes a
     // poll cold-load the model. With idle eviction on that is a loop: the sweep
     // hands the memory back and the next poll takes it straight again (the app's
@@ -2088,21 +2095,33 @@ fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn, 
     // default-first sort). Explicit opt-in: the app's model SWITCH sends it;
     // media-gen side-loads must never steal the chat default.
     var make_default = false;
-    var parsed_body: ?std.json.Parsed(std.json.Value) = null;
-    defer if (parsed_body) |*p| p.deinit();
-    if (std.json.parseFromSlice(std.json.Value, allocator, request_body, .{})) |parsed| {
-        parsed_body = parsed;
-        if (parsed.value == .object) {
-            if (parsed.value.object.get("model")) |m| {
-                if (m == .string) requested_id = m.string;
-            }
-            if (parsed.value.object.get("default")) |d| {
-                if (d != .bool and d != .null) return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'default' must be true or false", 400);
-                if (d == .bool) make_default = d.bool;
-            }
+    var parsed_body: ?request_model.ParsedObject = null;
+    defer if (parsed_body) |p| p.deinit();
+    if (std.mem.trim(u8, request_body, " \t\r\n").len > 0) {
+        switch (try request_model.parseBodyObject(allocator, request_body)) {
+            .ok => |doc| {
+                parsed_body = doc;
+                if (doc.object.get("model")) |m| {
+                    if (m == .string) requested_id = m.string;
+                }
+                if (doc.object.get("default")) |d| {
+                    if (d != .bool and d != .null) return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'default' must be true or false", 400);
+                    if (d == .bool) make_default = d.bool;
+                }
+            },
+            .duplicate_model => {
+                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_model.duplicate_model_message, 400);
+                return;
+            },
+            .not_object => {
+                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
+                return;
+            },
+            .invalid_json => {
+                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON in request body", 400);
+                return;
+            },
         }
-    } else |_| {
-        requested_id = parseModelFromBody(request_body) orelse "";
     }
     // Register-by-path: an absolute path to a model directory OUTSIDE the
     // --model-dir scan (e.g. a pack in the app's download root).
@@ -2226,21 +2245,33 @@ fn handleUnloadModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn
     // the same way /v1/load-model does), then reduce an absolute path to its
     // basename — the registry keys media + by-path models by dir basename.
     var requested_id: []const u8 = "";
-    var parsed_body: ?std.json.Parsed(std.json.Value) = null;
-    defer if (parsed_body) |*p| p.deinit();
-    if (std.json.parseFromSlice(std.json.Value, allocator, request_body, .{})) |parsed| {
-        parsed_body = parsed;
-        if (parsed.value == .object) {
-            if (unloadBodyNamesNoModel(parsed.value.object)) {
-                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Unload requires the model id as a string under the \"model\" key", 400);
+    var parsed_body: ?request_model.ParsedObject = null;
+    defer if (parsed_body) |p| p.deinit();
+    if (std.mem.trim(u8, request_body, " \t\r\n").len > 0) {
+        switch (try request_model.parseBodyObject(allocator, request_body)) {
+            .ok => |doc| {
+                parsed_body = doc;
+                if (unloadBodyNamesNoModel(doc.object)) {
+                    try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Unload requires the model id as a string under the \"model\" key", 400);
+                    return;
+                }
+                if (doc.object.get("model")) |m| {
+                    if (m == .string) requested_id = m.string;
+                }
+            },
+            .duplicate_model => {
+                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_model.duplicate_model_message, 400);
                 return;
-            }
-            if (parsed.value.object.get("model")) |m| {
-                if (m == .string) requested_id = m.string;
-            }
+            },
+            .not_object => {
+                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
+                return;
+            },
+            .invalid_json => {
+                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON in request body", 400);
+                return;
+            },
         }
-    } else |_| {
-        requested_id = parseModelFromBody(request_body) orelse "";
     }
     if (std.mem.startsWith(u8, requested_id, "/")) {
         // A discovered entry is keyed `org/name`, so the path is the only exact handle; a path no entry is at names none.
@@ -2391,16 +2422,23 @@ fn handleTokenize(
     lm: *LoadedModel,
 ) !void {
     const tok = lm.tokenizer.?;
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON", 400);
-        return;
+    const parsed = switch (try request_model.parseBodyObject(allocator, body)) {
+        .ok => |doc| doc,
+        .duplicate_model => {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_model.duplicate_model_message, 400);
+            return;
+        },
+        .invalid_json => {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON", 400);
+            return;
+        },
+        .not_object => {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
+            return;
+        },
     };
     defer parsed.deinit();
-    if (parsed.value != .object) {
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
-        return;
-    }
-    const root = parsed.value.object;
+    const root = parsed.object;
 
     const content = if (root.get("content")) |v| (if (v == .string) v.string else null) else null;
     if (content == null) {
@@ -2433,16 +2471,23 @@ fn handleDetokenize(
     lm: *LoadedModel,
 ) !void {
     const tok = lm.tokenizer.?;
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON", 400);
-        return;
+    const parsed = switch (try request_model.parseBodyObject(allocator, body)) {
+        .ok => |doc| doc,
+        .duplicate_model => {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_model.duplicate_model_message, 400);
+            return;
+        },
+        .invalid_json => {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON", 400);
+            return;
+        },
+        .not_object => {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
+            return;
+        },
     };
     defer parsed.deinit();
-    if (parsed.value != .object) {
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
-        return;
-    }
-    const root = parsed.value.object;
+    const root = parsed.object;
 
     const tokens_val = root.get("tokens") orelse {
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'tokens' is required", 400);
@@ -2484,7 +2529,7 @@ fn detokenizeResponseJson(allocator: std.mem.Allocator, text: []const u8) ![]u8 
     var result = std.ArrayList(u8).empty;
     errdefer result.deinit(allocator);
     try result.appendSlice(allocator, "{\"content\":");
-    try chat_mod.appendJsonString(allocator, &result, text);
+    try json_text.appendJsonString(allocator, &result, text);
     try result.append(allocator, '}');
     return result.toOwnedSlice(allocator);
 }
@@ -2509,13 +2554,13 @@ pub fn jsonEscapeOrEmpty(allocator: std.mem.Allocator, text: []const u8) Escaped
 /// to ask another local server for this should not have to learn a second name.
 ///
 /// The flag alone is not enough — the conversation has to BE continuable
-/// (`think_tags.continuationRequested`). A flag set on a user-final request is
+/// (`chat_mod.continuationRequested`). A flag set on a user-final request is
 /// ignored rather than 400'd: the request is perfectly answerable as an
 /// ordinary turn, and refusing it would break the obvious client that sets the
 /// field once for the whole session.
 fn continueFinalMessageRequested(req: request_fields.Checked(.chat), messages: []const chat_mod.Message) bool {
     if (!(req.flag("continue_final_message") orelse false)) return false;
-    return think_tags.continuationRequested(messages);
+    return chat_mod.continuationRequested(messages);
 }
 
 
@@ -2533,22 +2578,26 @@ pub fn handleChatCompletions(
     const chat_config = lm.chat_config.?;
     const config = lm.config.?;
     // Parse JSON body
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
-        log.warn("POST /v1/chat/completions -> 400 (invalid JSON)\n", .{});
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON in request body", 400);
-        return;
+    const parsed = switch (try request_model.parseBodyObject(allocator, body)) {
+        .ok => |doc| doc,
+        .duplicate_model => {
+            log.warn("POST /v1/chat/completions -> 400 (duplicate top-level model key)\n", .{});
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_model.duplicate_model_message, 400);
+            return;
+        },
+        .invalid_json => {
+            log.warn("POST /v1/chat/completions -> 400 (invalid JSON)\n", .{});
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON in request body", 400);
+            return;
+        },
+        .not_object => {
+            log.warn("POST /v1/chat/completions -> 400 (body is not a JSON object)\n", .{});
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
+            return;
+        },
     };
     defer parsed.deinit();
-
-    // A valid-JSON body that isn't an object (e.g. `42` or `[1,2]`) would panic
-    // on the `.object` field access below and take the whole server down, so
-    // reject it as a 400 like any other malformed request.
-    if (parsed.value != .object) {
-        log.warn("POST /v1/chat/completions -> 400 (body is not a JSON object)\n", .{});
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
-        return;
-    }
-    const root = parsed.value.object;
+    const root = parsed.object;
 
     var fault_buf: [384]u8 = undefined;
     const req = switch (request_fields.check(.chat, &fault_buf, root)) {
@@ -2643,10 +2692,7 @@ pub fn handleChatCompletions(
     try req.stops(allocator, &stop_sequences);
 
     // Parse model name from request (use for response, fallback to config)
-    const model_name_raw = if (root.get("model")) |v|
-        (if (v == .string) v.string else servedModelId(lm, config))
-    else
-        servedModelId(lm, config);
+    const model_name_raw = req.text("model") orelse servedModelId(lm, config);
     const model_name = try json_text.innerAlloc(allocator, model_name_raw);
     defer allocator.free(model_name);
 
@@ -3305,6 +3351,60 @@ test "an unknown endpoint is a 404 that never reaches model resolution" {
     defer t.allocator.free(response);
     try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 404 Not Found\r\n"));
     try t.expect(std.mem.indexOf(u8, responseBody(response), "Unknown endpoint") != null);
+}
+
+test "top-level model routing: rejects duplicate keys with 400 and decodes escaped keys/values across all API surfaces" {
+    const t = std.testing;
+    var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    const prev_sch = server_state.global_scheduler;
+    defer server_state.global_scheduler = prev_sch;
+    server_state.global_scheduler = &sch;
+
+    const DupCase = struct { path: []const u8, body: []const u8, anthropic: bool };
+    for ([_]DupCase{
+        .{ .path = "/v1/chat/completions", .body = "{\"model\":\"a\",\"model\":\"b\",\"messages\":[]}", .anthropic = false },
+        .{ .path = "/v1/chat/completions", .body = "{\"\\u006dodel\":\"a\",\"model\":\"b\",\"messages\":[]}", .anthropic = false },
+        .{ .path = "/v1/completions", .body = "{\"model\":\"a\",\"model\":\"b\",\"prompt\":\"hi\"}", .anthropic = false },
+        .{ .path = "/v1/messages", .body = "{\"model\":\"a\",\"model\":\"b\",\"messages\":[]}", .anthropic = true },
+        .{ .path = "/v1/messages", .body = "{\"model\":\"a\",\"\\u006dodel\":\"b\",\"messages\":[]}", .anthropic = true },
+        .{ .path = "/v1/messages/count_tokens", .body = "{\"model\":\"a\",\"model\":\"b\",\"messages\":[]}", .anthropic = true },
+        .{ .path = "/v1/responses", .body = "{\"model\":\"a\",\"model\":\"b\",\"input\":\"hi\"}", .anthropic = false },
+        .{ .path = "/v1/responses/compact", .body = "{\"model\":\"a\",\"model\":\"b\",\"input\":\"hi\"}", .anthropic = false },
+        .{ .path = "/v1/load-model", .body = "{\"model\":\"a\",\"model\":\"b\"}", .anthropic = false },
+        .{ .path = "/v1/unload-model", .body = "{\"model\":\"a\",\"model\":\"b\"}", .anthropic = false },
+    }) |c| {
+        const req = try std.fmt.allocPrint(t.allocator, "POST {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ c.path, c.body.len, c.body });
+        defer t.allocator.free(req);
+        const response = try http_conn.serveOneForTest(req);
+        defer t.allocator.free(response);
+        try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 400 Bad Request\r\n"));
+        const body = responseBody(response);
+        try t.expect(std.mem.indexOf(u8, body, request_model.duplicate_model_message) != null);
+        if (c.anthropic) {
+            try t.expect(std.mem.indexOf(u8, body, "\"type\":\"error\"") != null);
+        } else {
+            try t.expect(std.mem.indexOf(u8, body, "\"type\":\"error\"") == null);
+            try t.expect(std.mem.indexOf(u8, body, "\"error\":{") != null);
+        }
+    }
+
+    // Escaped key (`\u006dodel`) and escaped absolute-path value (`\/` and `\u002f`) must decode
+    // and reach `routeModel` (404 model_not_found), while a nested `"model"` inside messages/tools
+    // must NOT be confused with a top-level `"model"` (falls through to default model -> 503 no_model).
+    const RouteCase = struct { path: []const u8, body: []const u8, status: []const u8, needle: []const u8 };
+    for ([_]RouteCase{
+        .{ .path = "/v1/chat/completions", .body = "{\"\\u006dodel\":\"/no/such/model\",\"messages\":[]}", .status = "HTTP/1.1 404 Not Found\r\n", .needle = "No model is registered at that path" },
+        .{ .path = "/v1/messages", .body = "{\"model\":\"\\/no\\u002fsuch\\/model\",\"messages\":[]}", .status = "HTTP/1.1 404 Not Found\r\n", .needle = "No model is registered at that path" },
+        .{ .path = "/v1/responses", .body = "{\"\\u006dodel\":\"\\/no\\u002fsuch\\/model\",\"input\":\"hi\"}", .status = "HTTP/1.1 404 Not Found\r\n", .needle = "No model is registered at that path" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"{\\\"model\\\":\\\"/no/such/model\\\"}\"}],\"metadata\":{\"model\":\"/no/such/model\"}}", .status = "HTTP/1.1 503 Service Unavailable\r\n", .needle = http.no_model_message },
+    }) |c| {
+        const req = try std.fmt.allocPrint(t.allocator, "POST {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ c.path, c.body.len, c.body });
+        defer t.allocator.free(req);
+        const response = try http_conn.serveOneForTest(req);
+        defer t.allocator.free(response);
+        try t.expect(std.mem.startsWith(u8, response, c.status));
+        try t.expect(std.mem.indexOf(u8, responseBody(response), c.needle) != null);
+    }
 }
 
 

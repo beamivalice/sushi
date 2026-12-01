@@ -444,7 +444,7 @@ Prefill saves only the grid and the prompt end, so a tool loop on Qwen (MTP) or 
 reply every turn. A thinking request with tools now takes one more point mid-decode, DeepSeek's
 ([dsv41-arch](dsv41-arch.md#prefix-cache)) on a recurrent state.
 
-- **The closer is what every turn shares** (`replay` tests in `tool_calls.zig`, pack tokenizer and real template): Qwen re-renders
+- **The closer is what every turn shares** (`replay` tests in `chat.zig`, pack tokenizer and real template): Qwen re-renders
   `<think>\n` + trimmed thought + `\n</think>\n\n`, GLM `<think>` + thought + `</think>`, and both repeat the whole reply. A thought
   starting in whitespace or ending in any the template does not write is re-rendered (`mtp_plan.thoughtEdgesSurvive`) and
   its point dropped; a client must send `reasoning_content` back as delivered. A call value the schema types (an array
@@ -466,7 +466,7 @@ reply every turn. A thinking request with tools now takes one more point mid-dec
 ### Decode-end points: the reply's own end
 
 Turn 2 of a conversation is turn 1 + its reply + a follow-up, and the Qwen template renders the reply back token for
-token (`qwen4 replay` in `tool_calls.zig`). The prompt-end point left every reply to be re-prefilled (issue #83:
+token (`qwen4 replay` in `chat.zig`). The prompt-end point left every reply to be re-prefilled (issue #83:
 restores at the previous prompt less 31).
 
 - **Taken at a natural finish of an MTP request** (`scheduler.takeDecodeEndPoint`, armed by `armDecodeEndPoint` for

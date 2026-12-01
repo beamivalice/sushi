@@ -1,5 +1,6 @@
 const std = @import("std");
 const arch_fx = @import("arch_fixtures_test.zig");
+const request_model = @import("request_model.zig");
 const request_parse = @import("request_parse.zig");
 const request_fields = @import("request_fields.zig");
 const http = @import("http.zig");
@@ -77,7 +78,7 @@ const reply_mod = @import("reply.zig");
 const reply_stream = @import("reply_stream.zig");
 const stream_pump = @import("stream_pump.zig");
 const tool_progress = @import("tool_progress.zig");
-const tool_schema = @import("tool_schema.zig");
+const tool_syntax = @import("tool_syntax.zig");
 const server_state = @import("server_state.zig");
 const MAX_TOKENS_DESC_LEN = request_parse.MAX_TOKENS_DESC_LEN;
 const MropeData = server_mod.MropeData;
@@ -491,7 +492,7 @@ pub fn handleAnthropicMessages(
     const config = lm.config.?;
     const parsed = (try parseAnthropicBody(allocator, stream, body, "/v1/messages")) orelse return;
     defer parsed.deinit();
-    const root = parsed.value.object;
+    const root = parsed.object;
     const spelled = try request_parse.parseSpelled(allocator, body);
     defer spelled.deinit();
 
@@ -516,7 +517,7 @@ pub fn handleAnthropicMessages(
     try req.stops(allocator, &stop_sequences);
 
     const is_stream = req.flag("stream") orelse false;
-    const model_name_raw = if (root.get("model")) |v| (if (v == .string) v.string else servedModelId(lm, config)) else servedModelId(lm, config);
+    const model_name_raw = req.text("model") orelse servedModelId(lm, config);
     const model_name = try json_text.innerAlloc(allocator, model_name_raw);
     defer allocator.free(model_name);
 
@@ -706,19 +707,25 @@ fn checkedMessagesBody(allocator: std.mem.Allocator, stream: *Conn, root: std.js
 }
 
 /// A /v1/messages body as a JSON object; null once the 400 is sent.
-fn parseAnthropicBody(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, route: []const u8) !?std.json.Parsed(std.json.Value) {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
-        log.warn("POST {s} -> 400 (invalid JSON)\n", .{route});
-        try sendAnthropicError(allocator, stream, "invalid_request_error", "Invalid JSON in request body", 400);
-        return null;
+fn parseAnthropicBody(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, route: []const u8) !?request_model.ParsedObject {
+    return switch (try request_model.parseBodyObject(allocator, body)) {
+        .ok => |doc| doc,
+        .duplicate_model => {
+            log.warn("POST {s} -> 400 (duplicate top-level model key)\n", .{route});
+            try sendAnthropicError(allocator, stream, "invalid_request_error", request_model.duplicate_model_message, 400);
+            return null;
+        },
+        .invalid_json => {
+            log.warn("POST {s} -> 400 (invalid JSON)\n", .{route});
+            try sendAnthropicError(allocator, stream, "invalid_request_error", "Invalid JSON in request body", 400);
+            return null;
+        },
+        .not_object => {
+            log.warn("POST {s} -> 400 (body is not a JSON object)\n", .{route});
+            try sendAnthropicError(allocator, stream, "invalid_request_error", "Request body must be a JSON object", 400);
+            return null;
+        },
     };
-    if (parsed.value != .object) {
-        parsed.deinit();
-        log.warn("POST {s} -> 400 (body is not a JSON object)\n", .{route});
-        try sendAnthropicError(allocator, stream, "invalid_request_error", "Request body must be a JSON object", 400);
-        return null;
-    }
-    return parsed;
 }
 
 /// What a /v1/messages body renders to, before media placement; /v1/messages and
@@ -901,7 +908,7 @@ fn renderAnthropicPrompt(allocator: std.mem.Allocator, stream: *Conn, lm: *Loade
     // A conversation that is no continuation gets an ordinary turn. One that
     // is, and that its template cannot write (a thought it drops, a thought
     // sent as text), is refused by name as on the chat route.
-    p.continue_final = think_tags.continuationRequested(messages.items);
+    p.continue_final = chat_mod.continuationRequested(messages.items);
     var tokenize_sw = Stopwatch.init(stream.io);
     // The `thinking` budget object carries no effort string, but
     // `output_config.effort` does — templates that read the word (dsv4,
@@ -965,7 +972,7 @@ pub fn handleAnthropicCountTokens(allocator: std.mem.Allocator, stream: *Conn, b
     var prompt: AnthropicPrompt = .{ .wire = WireMessages.init(allocator) };
     defer prompt.deinit();
     defer clearEffortNotice(stream);
-    const req = (try checkedMessagesBody(allocator, stream, parsed.value.object, "/v1/messages/count_tokens")) orelse return;
+    const req = (try checkedMessagesBody(allocator, stream, parsed.object, "/v1/messages/count_tokens")) orelse return;
     if (!try renderAnthropicPrompt(allocator, stream, lm, req, spelled.value.object, .count_tokens, &prompt)) return;
 
     var input_tokens = prompt.ids.len;
@@ -1299,7 +1306,7 @@ fn handleAnthropicStreaming(
     const prompt_opened_think = promptOpensThink(allocator, tok, prompt_ids);
     const reading = generation_stream.replyReading(tok, sampling);
     const constrained_proto = generate_mod.payloadRouted(sampling.constraint);
-    const dialect: ?tool_calls_mod.Dialect = if (has_tools) (if (lm.chat_config) |cc| try chat_mod.callDialect(allocator, cc) else null) else null;
+    const dialect: ?tool_syntax.Dialect = if (has_tools) (if (lm.chat_config) |cc| try chat_mod.callDialect(allocator, cc) else null) else null;
 
     var rs = reply_stream.ReplyStream.init(.{
         .reading = reading,
@@ -1446,7 +1453,7 @@ const AnthropicSink = struct {
 
 /// The reply's calls as `tool_use` blocks from `block_index`: the call the stream opened gets its input whole and its
 /// block ends; any other is a whole block.
-fn sendToolUseBlock(allocator: std.mem.Allocator, stream: *Conn, block_index: *u32, tc: tool_schema.ParsedToolCall, owed: tool_progress.Owed) !void {
+fn sendToolUseBlock(allocator: std.mem.Allocator, stream: *Conn, block_index: *u32, tc: tool_syntax.ParsedToolCall, owed: tool_progress.Owed) !void {
     switch (owed) {
         .arguments => {},
         .whole => {
@@ -1460,7 +1467,7 @@ fn sendToolUseBlock(allocator: std.mem.Allocator, stream: *Conn, block_index: *u
     block_index.* += 1;
 }
 
-fn sendToolUseBlocks(allocator: std.mem.Allocator, stream: *Conn, progress: *const tool_progress.Progress, block_index: *u32, calls: []const tool_schema.ParsedToolCall) !void {
+fn sendToolUseBlocks(allocator: std.mem.Allocator, stream: *Conn, progress: *const tool_progress.Progress, block_index: *u32, calls: []const tool_syntax.ParsedToolCall) !void {
     for (calls, 0..) |tc, i| {
         try sendToolUseBlock(allocator, stream, block_index, tc, progress.owed(i));
     }

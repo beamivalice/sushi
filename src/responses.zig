@@ -9,8 +9,9 @@ const std = @import("std");
 const request_fields = @import("request_fields.zig");
 const request_parse = @import("request_parse.zig");
 const json_text = @import("json_text.zig");
+const utf8_seq = @import("utf8_seq.zig");
+const reply_tags = @import("reply_tags.zig");
 const chat_mod = @import("chat.zig");
-const think_tags = @import("think_tags.zig");
 
 // ─── small json helpers (intentionally duplicated from server.zig to avoid
 // ─── a circular import; identical behavior) ──────────────────────────────
@@ -18,11 +19,11 @@ const think_tags = @import("think_tags.zig");
 /// Escape into a JSON string literal. Every string here is built from model
 /// bytes, and a token is a BPE fragment — see the same chokepoint in server.zig.
 pub fn jsonEscape(allocator: std.mem.Allocator, generated: []const u8) ![]const u8 {
-    const bare = try think_tags.withoutLead(allocator, generated);
+    const bare = try reply_tags.withoutLead(allocator, generated);
     defer if (bare) |b| allocator.free(b);
     const input = bare orelse generated;
     if (!std.unicode.utf8ValidateSlice(input)) {
-        const clean = try chat_mod.utf8Sanitize(allocator, input);
+        const clean = try utf8_seq.utf8Sanitize(allocator, input);
         defer allocator.free(clean);
         return jsonEscapeValid(allocator, clean);
     }

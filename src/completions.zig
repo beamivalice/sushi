@@ -1,4 +1,5 @@
 const std = @import("std");
+const request_model = @import("request_model.zig");
 const request_parse = @import("request_parse.zig");
 const request_fields = @import("request_fields.zig");
 const http = @import("http.zig");
@@ -157,19 +158,26 @@ pub fn handleCompletions(
 ) !void {
     const tok = lm.tokenizer.?;
     const config = lm.config.?;
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
-        log.warn("POST /v1/completions -> 400 (invalid JSON)\n", .{});
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON in request body", 400);
-        return;
+    const parsed = switch (try request_model.parseBodyObject(allocator, body)) {
+        .ok => |doc| doc,
+        .duplicate_model => {
+            log.warn("POST /v1/completions -> 400 (duplicate top-level model key)\n", .{});
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_model.duplicate_model_message, 400);
+            return;
+        },
+        .invalid_json => {
+            log.warn("POST /v1/completions -> 400 (invalid JSON)\n", .{});
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON in request body", 400);
+            return;
+        },
+        .not_object => {
+            log.warn("POST /v1/completions -> 400 (body is not a JSON object)\n", .{});
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
+            return;
+        },
     };
     defer parsed.deinit();
-
-    if (parsed.value != .object) {
-        log.warn("POST /v1/completions -> 400 (body is not a JSON object)\n", .{});
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
-        return;
-    }
-    const root = parsed.value.object;
+    const root = parsed.object;
     const cache_key = requestCacheKey(root);
     const kv_quant_override = parseKvQuantOverride(root);
 
@@ -217,10 +225,7 @@ pub fn handleCompletions(
     defer stop_sequences.deinit(allocator);
     try req.stops(allocator, &stop_sequences);
 
-    const model_name_raw = if (root.get("model")) |v|
-        (if (v == .string) v.string else servedModelId(lm, config))
-    else
-        servedModelId(lm, config);
+    const model_name_raw = req.text("model") orelse servedModelId(lm, config);
     const model_name = try json_text.innerAlloc(allocator, model_name_raw);
     defer allocator.free(model_name);
 

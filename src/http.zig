@@ -1,7 +1,8 @@
 //! The HTTP transport of the server: the bind address, the response writers and their debug log, the error body, and the
 //! JSON string escape every body goes through. No request is interpreted here.
-const chat_mod = @import("chat.zig");
-const think_tags = @import("think_tags.zig");
+const json_text = @import("json_text.zig");
+const utf8_seq = @import("utf8_seq.zig");
+const reply_tags = @import("reply_tags.zig");
 const http_conn = @import("http_conn.zig");
 const instr = @import("metrics.zig");
 const log = @import("log.zig");
@@ -469,11 +470,11 @@ fn statusCode(status: []const u8) u32 {
 /// somewhere and a token is a BPE fragment, so invalid UTF-8 is sanitized INSIDE the
 /// escaper (one U+FFFD per bad sequence); valid input passes through byte for byte.
 pub fn jsonEscape(allocator: std.mem.Allocator, generated: []const u8) ![]const u8 {
-    const bare = try think_tags.withoutLead(allocator, generated);
+    const bare = try reply_tags.withoutLead(allocator, generated);
     defer if (bare) |b| allocator.free(b);
     const input = bare orelse generated;
     if (std.unicode.utf8ValidateSlice(input)) return jsonEscapeValid(allocator, input);
-    const clean = try chat_mod.utf8Sanitize(allocator, input);
+    const clean = try utf8_seq.utf8Sanitize(allocator, input);
     defer allocator.free(clean);
     return jsonEscapeValid(allocator, clean);
 }
@@ -525,7 +526,7 @@ test "EVERY JSON string escaper survives bytes that are not valid UTF-8" {
 
         var buf = std.ArrayList(u8).empty;
         defer buf.deinit(a);
-        try chat_mod.appendJsonString(a, &buf, bad);
+        try json_text.appendJsonString(a, &buf, bad);
         try std.testing.expect(std.unicode.utf8ValidateSlice(buf.items));
     }
     // Valid input is passed through byte for byte.

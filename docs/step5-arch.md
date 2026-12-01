@@ -49,7 +49,7 @@
 - **Vision (`vision_model`, 667 BF16 tensors)**: `47` layers, `width = 1536`, `heads = 16` (`head_dim = 96`), `mlp = 8960`, `patch = 14`, `image_size = 728` (`52x52 = 2704`), `quick_gelu` (`x * sigmoid(1.702 * x)`), LayerScale `0.1`, 2D **interleaved** RoPE (`dim = 48`), no CLS token, no `ln_post`, two Conv2d `3x3 s=2 p=1` downsamplers (`1536 -> 3072 -> 6144`) + `vit_large_projector` (`6144 -> 4096`, no bias). Crops (`504x504` -> `81` tokens) placed before overview (`728x728` -> `169` tokens) at `<im_patch>` (`128001`).
 - **Chat Template & Tokenizer**:
   - EOS: `[1, 2]` + tokenizer EOS `<|im_end|>`; `bos_token_id = 0`.
-  - Tool calling already matches `Dialect.function_tag` (`src/tool_calls.zig:180`); thinking matches `<think>` (`src/think_tags.zig`).
+  - Tool calling already matches `Dialect.function_tag` (`src/tool_syntax.zig`); thinking matches `<think>` (`src/think_tags.zig`).
   - **Required additions**: `| fromjson` filter in `src/template/builtins.zig` (for `chat_template.jinja:70`), verify `{%- generation %}`/`{%- endgeneration %}` handling, and add `step5` `reasoning_effort` routing (`low`/`medium`/`high`, default High) in `src/effort.zig` & `src/chat.zig`.
 
 ---

@@ -17,7 +17,7 @@
 
 const std = @import("std");
 const test_note = @import("test_note.zig");
-const chat = @import("chat.zig");
+const json_text = @import("json_text.zig");
 const effort_mod = @import("effort.zig");
 const model_discovery = @import("model_discovery.zig");
 const log = @import("log.zig");
@@ -1619,17 +1619,17 @@ fn buildChatBody(allocator: std.mem.Allocator, history: []const Turn, think: Thi
     for (history, 0..) |turn, i| {
         if (i > 0) try out.append(allocator, ',');
         try out.appendSlice(allocator, "{\"role\":");
-        try chat.appendJsonString(allocator, &out, turn.role);
+        try json_text.appendJsonString(allocator, &out, turn.role);
         try out.appendSlice(allocator, ",\"content\":");
         if (turn.images.len == 0) {
-            try chat.appendJsonString(allocator, &out, turn.content);
+            try json_text.appendJsonString(allocator, &out, turn.content);
         } else {
             try out.appendSlice(allocator, "[{\"type\":\"text\",\"text\":");
-            try chat.appendJsonString(allocator, &out, turn.content);
+            try json_text.appendJsonString(allocator, &out, turn.content);
             try out.append(allocator, '}');
             for (turn.images) |url| {
                 try out.appendSlice(allocator, ",{\"type\":\"image_url\",\"image_url\":{\"url\":");
-                try chat.appendJsonString(allocator, &out, url);
+                try json_text.appendJsonString(allocator, &out, url);
                 try out.appendSlice(allocator, "}}");
             }
             try out.append(allocator, ']');
@@ -1637,7 +1637,7 @@ fn buildChatBody(allocator: std.mem.Allocator, history: []const Turn, think: Thi
         if (turn.tool_calls_json) |calls| try out.print(allocator, ",\"tool_calls\":{s}", .{calls});
         if (turn.tool_call_id) |id| {
             try out.appendSlice(allocator, ",\"tool_call_id\":");
-            try chat.appendJsonString(allocator, &out, id);
+            try json_text.appendJsonString(allocator, &out, id);
         }
         try out.append(allocator, '}');
     }
@@ -1914,11 +1914,11 @@ fn toolCallsJson(allocator: std.mem.Allocator, calls: []const ToolCall) ![]u8 {
     for (calls, 0..) |c, i| {
         if (i > 0) try out.append(allocator, ',');
         try out.appendSlice(allocator, "{\"id\":");
-        try chat.appendJsonString(allocator, &out, c.id);
+        try json_text.appendJsonString(allocator, &out, c.id);
         try out.appendSlice(allocator, ",\"type\":\"function\",\"function\":{\"name\":");
-        try chat.appendJsonString(allocator, &out, c.name);
+        try json_text.appendJsonString(allocator, &out, c.name);
         try out.appendSlice(allocator, ",\"arguments\":");
-        try chat.appendJsonString(allocator, &out, c.arguments);
+        try json_text.appendJsonString(allocator, &out, c.arguments);
         try out.appendSlice(allocator, "}}");
     }
     try out.append(allocator, ']');
