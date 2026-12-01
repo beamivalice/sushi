@@ -1,7 +1,7 @@
 //! Flash-Next's own terms of the bill: the MTP head's KV, ring and state, the thought-point checkpoint, and
 //! closed-form static-ledger request terms (`ledgerTerms`).
 const std = @import("std");
-const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_common = @import("qwen4_common.zig");
 const model_mod = @import("../model.zig");
 const bills = @import("../bills.zig");
 const trunk_mod = @import("../trunk.zig");
@@ -52,7 +52,7 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     // plus primary and alt raw key rings (`qsa_key_buf` + `qsa_key_alt`).
     const trunk_qsa = config.qsaHistoryBytesPerToken() +| config.qsaScoreBankBytesPerToken();
     const has_mtp = bills.mtpHeadDefaultOn(config);
-    const head_bits: u64 = if (has_mtp and qwen4_forward.mtpHeadKvQuantEnabled()) kv_bits else 16;
+    const head_bits: u64 = if (has_mtp and qwen4_common.mtpHeadKvQuantEnabled()) kv_bits else 16;
     const head_kv = if (has_mtp and attn_layers > 0) bills.kvBytesPerTokenAtBits(config.kvBytesPerToken() / attn_layers, head_bits) else 0;
     const head_qsa = if (has_mtp and attn_layers > 0) trunk_qsa / attn_layers else 0;
 
@@ -145,7 +145,7 @@ pub fn headKvPerToken(config: *const model_mod.ModelConfig) ?u64 {
 
 /// The bits the MTP head's cache stores at (16: dense), which its rows grow on (`bills.cacheStorage`).
 pub fn headKvBits(config: *const model_mod.ModelConfig) ?u64 {
-    const head_cfg = qwen4_forward.qwen4MtpHeadKvConfig(bills.configuredKvQuantFor(config));
+    const head_cfg = qwen4_common.qwen4MtpHeadKvConfig(bills.configuredKvQuantFor(config));
     return if (head_cfg.scheme == .off) 16 else head_cfg.bits;
 }
 

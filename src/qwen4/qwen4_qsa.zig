@@ -10,7 +10,8 @@ const std = @import("std");
 const ssm_cache = @import("../ssm_cache.zig");
 const mlx = @import("../mlx.zig");
 const mlx_pages = @import("../mlx_pages.zig");
-const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_common = @import("qwen4_common.zig");
+const qwen4_attn_kernels = @import("qwen4_attn_kernels.zig");
 const testing = std.testing;
 const test_support = @import("../test_support.zig");
 const testTrunk = test_support.testTrunk;
@@ -35,9 +36,6 @@ const diagEnvValueOn = trunk_mod.diagEnvValueOn;
 const fusedSdpa256Masked = qwen4_qsa_gather.fusedSdpa256Masked;
 const gatherQsa256 = qwen4_qsa_gather.gatherQsa256;
 const gatherQsa256Packed = qwen4_qsa_gather.gatherQsa256Packed;
-const getQsaSelectKernel = qwen4_forward.getQsaSelectKernel;
-const getQsaSelectSplitLocalKernel = qwen4_forward.getQsaSelectSplitLocalKernel;
-const getQsaSelectSplitMergeKernel = qwen4_forward.getQsaSelectSplitMergeKernel;
 const log = trunk_mod.log;
 const QSA_RING_ROWS = trunk_mod.QSA_RING_ROWS;
 const qsaAttnKernelEnabled = qwen4_qsa_attn.qsaAttnKernelEnabled;
@@ -68,9 +66,9 @@ const qsaVerifyGatherEnabled = qwen4_qsa_attn.qsaVerifyGatherEnabled;
 const qsaVerifyGatherMinKvFor = qwen4_qsa_attn.qsaVerifyGatherMinKvFor;
 const qsaWidthBucket = qwen4_qsa_attn.qsaWidthBucket;
 const seedCapBuf = trunk_mod.seedCapBuf;
-const qwen4Standin = qwen4_forward.qwen4Standin;
+const qwen4Standin = qwen4_common.qwen4Standin;
 const sliceAttentionSeq = trunk_mod.sliceAttentionSeq;
-const splitMaskedSdpa256 = qwen4_forward.splitMaskedSdpa256;
+const splitMaskedSdpa256 = qwen4_attn_kernels.splitMaskedSdpa256;
 const verifyQmmNaxAvailable = trunk_mod.verifyQmmNaxAvailable;
 
 pub fn qsaPrefillGatherMinKv() c_int {
@@ -386,6 +384,72 @@ pub fn qsaSelectTgFor(rows: c_int) c_int {
 }
 
 pub var qsa_select_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
+
+pub fn getQsaSelectKernel() !mlx.mlx_fast_metal_kernel {
+    if (qsa_select_kernel_cached) |kk| return kk;
+    const input_names = [_][*:0]const u8{ "scores", "bounds" };
+    const output_names = [_][*:0]const u8{"ids"};
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        "sushi_qsa_select",
+        in_vec,
+        out_vec,
+        QSA_SELECT_KERNEL_SOURCE,
+        QSA_SELECT_KERNEL_HEADER,
+        true, // the row walk indexes linearly; let mlx materialize a view
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    qsa_select_kernel_cached = kernel;
+    return kernel;
+}
+
+pub fn getQsaSelectSplitLocalKernel() !mlx.mlx_fast_metal_kernel {
+    if (qsa_select_split_local_kernel_cached) |kk| return kk;
+    const input_names = [_][*:0]const u8{ "scores", "bounds" };
+    const output_names = [_][*:0]const u8{"ids"};
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        "sushi_qsa_select_split_local",
+        in_vec,
+        out_vec,
+        QSA_SELECT_SPLIT_LOCAL_SOURCE,
+        QSA_SELECT_KERNEL_HEADER,
+        true,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    qsa_select_split_local_kernel_cached = kernel;
+    return kernel;
+}
+
+pub fn getQsaSelectSplitMergeKernel() !mlx.mlx_fast_metal_kernel {
+    if (qsa_select_split_merge_kernel_cached) |kk| return kk;
+    const input_names = [_][*:0]const u8{ "scores", "local_ids" };
+    const output_names = [_][*:0]const u8{"ids"};
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        "sushi_qsa_select_split_merge",
+        in_vec,
+        out_vec,
+        QSA_SELECT_SPLIT_MERGE_SOURCE,
+        QSA_SELECT_KERNEL_HEADER,
+        true,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    qsa_select_split_merge_kernel_cached = kernel;
+    return kernel;
+}
 
 pub var qsa_select_engaged_bits: OneShotBits = .{};
 
@@ -1328,7 +1392,7 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     const kv: c_int = offset + seq_len;
     entry.qsa_ratio = ratio;
     if (!qsaEntrySatisfiesForward(entry, offset)) return error.QsaHistoryGap;
-    if (diagEnvOnCached(&qwen4_forward.qwen4_no_pooled_env, "QWEN4_NO_POOLED")) return error.QsaPooledRequired;
+    if (diagEnvOnCached(&qwen4_common.qwen4_no_pooled_env, "QWEN4_NO_POOLED")) return error.QsaPooledRequired;
     const nb: c_int = @divTrunc(kv, ratio);
     const nb_cached: c_int = if (entry.qsa_pooled.ctx != null) mlx.getShape(entry.qsa_pooled)[1] else 0;
     if (nb > nb_cached) {
@@ -1428,16 +1492,16 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
                     _ = mlx.mlx_array_free(q_rope);
                     q_rope = scaled;
                 } else {
-                    try qwen4_forward.yarnScaleRotated(self, &q_rope, rope_dims);
+                    try qwen4_common.yarnScaleRotated(self, &q_rope, rope_dims);
                 }
             } else {
-                try qwen4_forward.yarnScaleRotated(self, &q_rope, rope_dims);
+                try qwen4_common.yarnScaleRotated(self, &q_rope, rope_dims);
             }
         }
     }
 
     // Pooled block keys: mean of leftover + this chunk, already appended above.
-    if (diagEnvOnCached(&qwen4_forward.qwen4_debug_scores_env, "QWEN4_DEBUG_SCORES")) {
+    if (diagEnvOnCached(&qwen4_common.qwen4_debug_scores_env, "QWEN4_DEBUG_SCORES")) {
         const qs = mlx.getShape(entry.qsa_pooled);
         std.debug.print("[qsa] kv={d} nb={d} cached={d} pooled shape {any} keys {any}\n", .{ kv, nb, nb_cached, qs, mlx.getShape(keys) });
     }
@@ -1462,7 +1526,7 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
         // Prefill: sorted per-row block indices for the gather kernel;
         // the dense [S, kv] mask is never built. Decode (S==1): the same
         // single-row selection for the decode gatherer.
-        const prof = diagEnvOnCached(&qwen4_forward.qwen4_profile_qsa_env, "QWEN4_PROFILE_QSA");
+        const prof = diagEnvOnCached(&qwen4_common.qwen4_profile_qsa_env, "QWEN4_PROFILE_QSA");
         var clk: ProfClock = undefined;
         if (prof) {
             if (k32.ctx != null) try mlx.check(mlx.mlx_array_eval(k32));
@@ -1486,7 +1550,7 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     const scores = try qsaScoreSheet(self.s, q_rope, entry.qsa_pooled, k32, fused);
     defer _ = mlx.mlx_array_free(scores);
 
-    if (diagEnvOnCached(&qwen4_forward.qwen4_debug_scores_env, "QWEN4_DEBUG_SCORES")) {
+    if (diagEnvOnCached(&qwen4_common.qwen4_debug_scores_env, "QWEN4_DEBUG_SCORES")) {
         var f = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(f);
         try mlx.check(mlx.mlx_astype(&f, scores, .float32, self.s));

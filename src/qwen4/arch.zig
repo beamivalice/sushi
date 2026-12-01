@@ -1,6 +1,7 @@
 //! Flash-Next (`qwen4_exp`) as the registry sees it: its one public face.
 const std = @import("std");
 const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_common = @import("qwen4_common.zig");
 const mlx = @import("../mlx.zig");
 const trunk = @import("../trunk.zig");
 const qwen4_state = @import("qwen4_state.zig");
@@ -61,7 +62,7 @@ pub const kernels = struct {
     }
 
     pub inline fn moeStandin() @import("../arch/kernels.zig").MoeStandin {
-        const s = qwen4_forward.qwen4Standin();
+        const s = qwen4_common.qwen4Standin();
         return .{ .moe_shared = s.moe_shared, .moe_router = s.moe_router, .moe_gateup = s.moe_gateup, .moe_down = s.moe_down };
     }
 };

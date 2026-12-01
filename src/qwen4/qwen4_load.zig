@@ -6,7 +6,7 @@ const dflash_mod = @import("../dflash.zig");
 const model_load = @import("../model_load.zig");
 const tokenizer_mod = @import("../tokenizer.zig");
 const qwen4_config = @import("qwen4_config.zig");
-const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_mtp = @import("qwen4_mtp.zig");
 const qwen4_state = @import("qwen4_state.zig");
 const mlx = @import("../mlx.zig");
 const trunk = @import("../trunk.zig");
@@ -247,20 +247,20 @@ fn specWarmGroupSeq(group_cap: usize, rows: usize, width_cap: usize) usize {
 }
 
 fn specWarmHead(self: *Trunk, stream_row: mlx.mlx_array) !void {
-    var st = try qwen4_forward.qwen4MtpStateNew(self);
+    var st = try qwen4_mtp.qwen4MtpStateNew(self);
     defer st.deinit();
     // No request runs the warm: its head state is bound at the two one-row steps it writes.
     st.cache.bound(2);
     st.entry.qsa_end_rows = 2;
     if (self.arch_state.qwen4.plans != null) {
-        var live = qwen4_forward.qwen4MtpLiveState(&st);
+        var live = qwen4_mtp.qwen4MtpLiveState(&st);
         try @import("qwen4_store.zig").reserveMtpLive(self, &live, 2);
     }
     var id_buf: [1]i32 = undefined;
     const id_arr = try specWarmIds(&id_buf);
     defer _ = mlx.mlx_array_free(id_arr);
-    for ([_]qwen4_forward.Qwen4MtpProject{ .mixed_last_row, .none }, 0..) |project, i| {
-        const out = try qwen4_forward.qwen4MtpForwardOn(self, &st, stream_row, id_arr, @intCast(1 + i), null, project);
+    for ([_]qwen4_mtp.Qwen4MtpProject{ .mixed_last_row, .none }, 0..) |project, i| {
+        const out = try qwen4_mtp.qwen4MtpForwardOn(self, &st, stream_row, id_arr, @intCast(1 + i), null, project);
         specWarmEvalFree(&[_]mlx.mlx_array{ out.logits, out.stream, out.mixed });
     }
 }

@@ -5,11 +5,11 @@ const qwen4_mod = @import("qwen4_exp.zig");
 const mlx = @import("../mlx.zig");
 const arm_trial = @import("../arm_trial.zig");
 const kv_quant = @import("../kv_quant.zig");
-const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_common = @import("qwen4_common.zig");
 const qwen4_qsa = @import("qwen4_qsa.zig");
 const qsaBatchedGatherAttn = qwen4_qsa.qsaBatchedGatherAttn;
 const qsaPackedGatherServes = qwen4_qsa.qsaPackedGatherServes;
-const qwen4Standin = qwen4_forward.qwen4Standin;
+const qwen4Standin = qwen4_common.qwen4Standin;
 const KVQuantConfig = kv_quant.KVQuantConfig;
 const log = @import("../log.zig");
 const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
@@ -1844,13 +1844,13 @@ test "qsaBatchedGatherOn matches the arm's switches" {
     try std.testing.expect(qsaBatchedGatherOn(1));
     try std.testing.expect(!qsaBatchedGatherOn(4));
     qwen4_qsa_attn.qsa_verify_gather_override = true;
-    const prev_st = qwen4_forward.qwen4_standin_override;
-    defer qwen4_forward.qwen4_standin_override = prev_st;
-    qwen4_forward.qwen4_standin_override = .{ .attn_qsa = true };
+    const prev_st = qwen4_common.qwen4_standin_override;
+    defer qwen4_common.qwen4_standin_override = prev_st;
+    qwen4_common.qwen4_standin_override = .{ .attn_qsa = true };
     try std.testing.expect(!qsaBatchedGatherOn(1));
-    qwen4_forward.qwen4_standin_override = .{ .attn_sdpa = true };
+    qwen4_common.qwen4_standin_override = .{ .attn_sdpa = true };
     try std.testing.expect(!qsaBatchedGatherOn(1));
-    qwen4_forward.qwen4_standin_override = .{};
+    qwen4_common.qwen4_standin_override = .{};
     try std.testing.expect(qsaBatchedGatherOn(1));
 }
 

@@ -1,5 +1,5 @@
 const pc = @import("../prefix_cache.zig");
-const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_mtp = @import("qwen4_mtp.zig");
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const safetensors = @import("../safetensors.zig");
@@ -44,7 +44,7 @@ fn testFillHeadCache(cache: *KVCache, s: mlx.mlx_stream, layer: u32, tokens: u32
     while (written < tokens) {
         const step: u32 = @min(64, tokens - written);
         try testWriteCacheLayer(cache, s, layer, written, step);
-        qwen4_forward.qwen4MtpAdvance(cache, seq_offset, @intCast(step));
+        qwen4_mtp.qwen4MtpAdvance(cache, seq_offset, @intCast(step));
         written += step;
     }
 }

@@ -1,5 +1,6 @@
 const trunk_mod = @import("../trunk.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_mtp = @import("qwen4_mtp.zig");
 const qwen4_hc = @import("qwen4_hc.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
@@ -58,7 +59,7 @@ pub const Qwen4TestSlot = struct {
     ctx: ForwardCtx = undefined,
     /// The MTP head's per-request stash, so a committed-state bar can assert the trunk
     /// verify left it where the solo round did.
-    head: qwen4_forward.Qwen4MtpState,
+    head: qwen4_mtp.Qwen4MtpState,
 
     pub fn init(alloc: std.mem.Allocator, n_layers: u32) !*Qwen4TestSlot {
         return initWith(alloc, n_layers, KVQuantConfig.dense);

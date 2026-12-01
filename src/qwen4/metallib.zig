@@ -12,7 +12,7 @@ const qsel = @import("qwen4_qsa_select.zig");
 const qgat = @import("qwen4_qsa_gather.zig");
 const qsa = @import("qwen4_qsa.zig");
 const qhc = @import("qwen4_hc.zig");
-const qfwd = @import("qwen4_forward.zig");
+const qattn_k = @import("qwen4_attn_kernels.zig");
 
 const KernelSpec = custom.KernelSpec;
 const ParamSpec = custom.ParamSpec;
@@ -797,10 +797,10 @@ pub const specs: []const KernelSpec = &.{
         .fc_filter = hcReadUFilter,
     },
 
-    // ── qwen4_forward.zig (2 SIMD kernels) ──
+    // ── qwen4_attn_kernels.zig (2 SIMD kernels) ──
     .{
         .name = "sushi_qk_norm_rope",
-        .source = qfwd.QK_NORM_ROPE_SOURCE,
+        .source = qattn_k.QK_NORM_ROPE_SOURCE,
         .inputs = &.{
             .{ .name = "q", .ty = par("T") },
             .{ .name = "k", .ty = par("T") },
@@ -823,7 +823,7 @@ pub const specs: []const KernelSpec = &.{
     },
     .{
         .name = "sushi_qk_norm_rope_256",
-        .source = qfwd.QK_NORM_ROPE_256_SOURCE,
+        .source = qattn_k.QK_NORM_ROPE_256_SOURCE,
         .inputs = &.{
             .{ .name = "q", .ty = par("T") },
             .{ .name = "k", .ty = par("T") },

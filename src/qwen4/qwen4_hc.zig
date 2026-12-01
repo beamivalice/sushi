@@ -11,7 +11,7 @@ const expert_exl3_kernels = sushi_exl3.kernels;
 const chains = @import("../tensor/chains.zig");
 const fixed_ring = @import("../tensor/plan/fixed_ring.zig");
 const mlx = @import("../mlx.zig");
-const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_common = @import("qwen4_common.zig");
 const testing = std.testing;
 const test_support = @import("../test_support.zig");
 const testTrunk = test_support.testTrunk;
@@ -26,7 +26,6 @@ const ModelConfig = trunk.ModelConfig;
 const PleWeights = trunk.PleWeights;
 const SSMCacheEntry = trunk.SSMCacheEntry;
 const bf16Scalar = trunk.bf16Scalar;
-const getHcFusedKernel = qwen4_forward.getHcFusedKernel;
 const MAX_BATCH_ROWS = trunk.MAX_BATCH_ROWS;
 const ProfClock = trunk.ProfClock;
 const diagEnvOnCached = trunk.diagEnvOnCached;
@@ -48,39 +47,63 @@ pub fn claimPleSpecCapture(entry: *SSMCacheEntry, n: usize, ctx_len: usize, capt
     return false;
 }
 
+/// qwen4_exp: compile the four hyper-connection elementwise tails.
+pub fn compileQwen4Hc(self: *Trunk) void {
+    // The KLD loader calls this beside model_load.compileClosures: a Cooler load applies no MLX closure.
+    if (mlx.engine.isStream(self.s)) return;
+    const specs = .{
+        .{ &self.arch_state.qwen4.compiled_hc_silu, &hcSiluCallback, true },
+        .{ &self.arch_state.qwen4.compiled_hc_mix, &hcMixCallback, false },
+        .{ &self.arch_state.qwen4.compiled_hc_inj, &hcInjCallback, true },
+        .{ &self.arch_state.qwen4.compiled_hc_write, &hcWriteCallback, true },
+    };
+    var n: usize = 0;
+    inline for (specs) |sp| {
+        const raw = mlx.mlx_closure_new_func_payload(sp[1], @ptrCast(self), null);
+        var compiled = mlx.mlx_closure{ .ctx = null };
+        const rc = mlx.mlx_compile(&compiled, raw, sp[2]);
+        _ = mlx.mlx_closure_free(raw);
+        if (rc == 0 and compiled.ctx != null) {
+            sp[0].* = compiled;
+            n += 1;
+        }
+    }
+    if (n > 0) log.info("[qwen4] hyper-connection tails compiled ({d}/4 kernels)\n", .{n});
+}
+
 pub fn hcSiluCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
     const self: *Trunk = @ptrCast(@alignCast(payload.?));
-    const x = qwen4_forward.closureIn(input, 0) orelse return -1;
+    const x = qwen4_common.closureIn(input, 0) orelse return -1;
     defer _ = mlx.mlx_array_free(x);
     const y = self.silu(x) catch return -1;
-    return qwen4_forward.closureOut(res, y);
+    return qwen4_common.closureOut(res, y);
 }
 
 pub fn hcMixCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
     const self: *Trunk = @ptrCast(@alignCast(payload.?));
-    const up4 = qwen4_forward.closureIn(input, 0) orelse return -1;
+    const up4 = qwen4_common.closureIn(input, 0) orelse return -1;
     defer _ = mlx.mlx_array_free(up4);
-    const n4 = qwen4_forward.closureIn(input, 1) orelse return -1;
+    const n4 = qwen4_common.closureIn(input, 1) orelse return -1;
     defer _ = mlx.mlx_array_free(n4);
-    return qwen4_forward.closureOut(res, hcMixChain(self, up4, n4) catch return -1);
+    return qwen4_common.closureOut(res, hcMixChain(self, up4, n4) catch return -1);
 }
 
 pub fn hcInjCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
     const self: *Trunk = @ptrCast(@alignCast(payload.?));
-    const x = qwen4_forward.closureIn(input, 0) orelse return -1;
+    const x = qwen4_common.closureIn(input, 0) orelse return -1;
     defer _ = mlx.mlx_array_free(x);
-    return qwen4_forward.closureOut(res, hcInjChain(self, x) catch return -1);
+    return qwen4_common.closureOut(res, hcInjChain(self, x) catch return -1);
 }
 
 pub fn hcWriteCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
     const self: *Trunk = @ptrCast(@alignCast(payload.?));
-    const stream4 = qwen4_forward.closureIn(input, 0) orelse return -1;
+    const stream4 = qwen4_common.closureIn(input, 0) orelse return -1;
     defer _ = mlx.mlx_array_free(stream4);
-    const out4 = qwen4_forward.closureIn(input, 1) orelse return -1;
+    const out4 = qwen4_common.closureIn(input, 1) orelse return -1;
     defer _ = mlx.mlx_array_free(out4);
-    const inj = qwen4_forward.closureIn(input, 2) orelse return -1;
+    const inj = qwen4_common.closureIn(input, 2) orelse return -1;
     defer _ = mlx.mlx_array_free(inj);
-    return qwen4_forward.closureOut(res, hcWriteChain(self, stream4, out4, inj) catch return -1);
+    return qwen4_common.closureOut(res, hcWriteChain(self, stream4, out4, inj) catch return -1);
 }
 
 /// `mean(sigmoid(up4) * n4, axis 2)`: the mix closure's body and the forward's chain where it is not compiled.
@@ -197,9 +220,9 @@ pub fn hcReadFusedFor(self: *Trunk, stream: mlx.mlx_array, w: *const HcWeights, 
     }
     if (trunk.linear_tap != null or batch * seq_len > HC_FUSED_MAX_ROWS or w.down_s.ctx == null or w.up_s.ctx == null or (w.inject != .absent and w.inject_flat.ctx == null)) return null;
     const dqp = fusedQuant(self, w) orelse return null;
-    if (self.verifyFeatureEnabled(.hc_graph, qwen4_forward.mtp_verify_hc_prepared_active, batch, seq_len) and batch == 1 and hc == 4 and hidden == 2560 and dqp.bits == 8 and dqp.group_size == 64) {
+    if (self.verifyFeatureEnabled(.hc_graph, qwen4_common.mtp_verify_hc_prepared_active, batch, seq_len) and batch == 1 and hc == 4 and hidden == 2560 and dqp.bits == 8 and dqp.group_size == 64) {
         if (try hcReadPrepared(self.s, stream, w.*, seq_len, self.config.rms_norm_eps, pend)) |result| {
-            qwen4_forward.mtp_verify_hc_prepared_calls +%= 1;
+            qwen4_common.mtp_verify_hc_prepared_calls +%= 1;
             const Once = struct {
                 var logged = false;
             };
@@ -220,7 +243,7 @@ pub fn addVerifyPle(self: *Trunk, row: anytype, pw: *const PleWeights, layer: us
     var with_ple = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(with_ple);
     if (comptime @import("builtin").is_test) {
-        if (qwen4_forward.verify_fault_after_ple_row == index) mlx.fault.arm(1);
+        if (qwen4_common.verify_fault_after_ple_row == index) mlx.fault.arm(1);
     }
     try mlx.check(mlx.mlx_add(&with_ple, row.h, add, self.s));
     _ = mlx.mlx_array_free(row.h);
@@ -335,7 +358,7 @@ pub fn hcReadNormed(self: *Trunk, n4: mlx.mlx_array, w: *const HcWeights, batch:
     // down/inject carry the reference's `/hc` in their weights (load-time fold).
     const down = try self.qmatmul(n_flat, &w.down);
     defer _ = mlx.mlx_array_free(down);
-    const act = (try qwen4_forward.applyClosure(self.arch_state.qwen4.compiled_hc_silu, &.{down})) orelse try self.silu(down);
+    const act = (try qwen4_common.applyClosure(self.arch_state.qwen4.compiled_hc_silu, &.{down})) orelse try self.silu(down);
     defer _ = mlx.mlx_array_free(act);
     const up = try self.qmatmul(act, &w.up);
     defer _ = mlx.mlx_array_free(up);
@@ -347,7 +370,7 @@ pub fn hcReadNormed(self: *Trunk, n4: mlx.mlx_array, w: *const HcWeights, batch:
     const prefill_mix = if (@import("../hc_prefill.zig").eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, w.inject_flat, mlx.mlx_array_dtype(n4))) try @import("../hc_prefill.zig").mix(self.s, up4, n4, batch, seq_len) else null;
     if (prefill_mix) |m| {
         mixed = m;
-    } else if (try qwen4_forward.applyClosure(self.arch_state.qwen4.compiled_hc_mix, &.{ up4, n4 })) |m| {
+    } else if (try qwen4_common.applyClosure(self.arch_state.qwen4.compiled_hc_mix, &.{ up4, n4 })) |m| {
         mixed = m;
     } else {
         mixed = try hcMixChain(self, up4, n4);
@@ -359,7 +382,7 @@ pub fn hcReadNormed(self: *Trunk, n4: mlx.mlx_array, w: *const HcWeights, batch:
     if (w.inject != .absent) {
         const raw = if (raw_inject) |r| try standinRef(r) else try self.qmatmul(n_flat, &w.inject);
         defer _ = mlx.mlx_array_free(raw);
-        const g = (try qwen4_forward.applyClosure(self.arch_state.qwen4.compiled_hc_inj, &.{raw})) orelse try hcInjChain(self, raw);
+        const g = (try qwen4_common.applyClosure(self.arch_state.qwen4.compiled_hc_inj, &.{raw})) orelse try hcInjChain(self, raw);
         defer _ = mlx.mlx_array_free(g);
         const inj_shape = [_]c_int{ batch, seq_len, hc, 1 };
         try mlx.check(mlx.mlx_reshape(&inj, g, &inj_shape, 4, self.s));
@@ -381,7 +404,7 @@ pub fn hcWrite(self: *Trunk, stream: mlx.mlx_array, out: mlx.mlx_array, inj: mlx
     defer _ = mlx.mlx_array_free(stream4);
     try mlx.check(mlx.mlx_reshape(&stream4, stream, &shape4, 4, self.s));
     var next4: mlx.mlx_array = undefined;
-    if (try qwen4_forward.applyClosure(self.arch_state.qwen4.compiled_hc_write, &.{ stream4, out4, inj })) |n| {
+    if (try qwen4_common.applyClosure(self.arch_state.qwen4.compiled_hc_write, &.{ stream4, out4, inj })) |n| {
         next4 = n;
     } else {
         next4 = try hcWriteChain(self, stream4, out4, inj);
@@ -519,7 +542,7 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
         const value = blk_val: {
             const emb = try pleEmbedding(self, ctx, token_ids, entry, layer, seq_len);
             defer _ = mlx.mlx_array_free(emb);
-            if (qwen4_forward.qwen4_trace) |tr| qwen4_forward.Qwen4Trace.set(&tr.ple_emb, emb);
+            if (qwen4_common.qwen4_trace) |tr| qwen4_common.Qwen4Trace.set(&tr.ple_emb, emb);
 
             const key_raw = try self.qmatmul(emb, &pw.key);
             errdefer _ = mlx.mlx_array_free(key_raw);
@@ -642,7 +665,7 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_add(&out, gv, conv_act, self.s));
-    if (qwen4_forward.qwen4_trace) |tr| qwen4_forward.Qwen4Trace.set(&tr.ple_out, out);
+    if (qwen4_common.qwen4_trace) |tr| qwen4_common.Qwen4Trace.set(&tr.ple_out, out);
     return out;
 }
 
@@ -937,6 +960,50 @@ pub const HC_FUSED_U_SOURCE =
 pub const HcFusedKey = struct { hc: c_int, h: c_int, r: c_int, inj: c_int, wr: c_int, bits: u32, gs: u32, dtype: mlx.mlx_dtype, rows: c_int };
 
 pub var hc_fused_kernels: [3]?mlx.mlx_fast_metal_kernel = .{ null, null, null };
+
+pub fn getHcFusedKernel(which: usize) !mlx.mlx_fast_metal_kernel {
+    if (hc_fused_kernels[which]) |k| return k;
+    const n_inputs = [_][*:0]const u8{ "x_in", "nw", "iw", "eps", "wo_in", "wi_in" };
+    const n_outputs = [_][*:0]const u8{ "xn_out", "ipart_out", "xs_out" };
+    const d_inputs = [_][*:0]const u8{ "xn_in", "dw_q", "dw_s", "dw_b", "ipart_in" };
+    const d_outputs = [_][*:0]const u8{ "act_out", "inj_out" };
+    const u_inputs = [_][*:0]const u8{ "xn_in", "act_in", "uw_q", "uw_s", "uw_b" };
+    const u_outputs = [_][*:0]const u8{"mixed_out"};
+    const inputs: []const [*:0]const u8 = switch (which) {
+        0 => &n_inputs,
+        1 => &d_inputs,
+        else => &u_inputs,
+    };
+    const outputs: []const [*:0]const u8 = switch (which) {
+        0 => &n_outputs,
+        1 => &d_outputs,
+        else => &u_outputs,
+    };
+    const in_vec = mlx.mlx_vector_string_new_data(inputs.ptr, inputs.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(outputs.ptr, outputs.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        switch (which) {
+            0 => "sushi_hc_read_n",
+            1 => "sushi_hc_read_d",
+            else => "sushi_hc_read_u",
+        },
+        in_vec,
+        out_vec,
+        switch (which) {
+            0 => HC_FUSED_N_SOURCE,
+            1 => HC_FUSED_D_SOURCE,
+            else => HC_FUSED_U_SOURCE,
+        },
+        "",
+        true,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    hc_fused_kernels[which] = kernel;
+    return kernel;
+}
 
 /// One config set per row count, inject and pending write: MTP alternates widths every round, a
 /// forward's first read and any read after a flush have no pending write, and the mixer no inject.
@@ -1540,7 +1607,7 @@ pub fn pleFillFromIds(self: *Trunk, ctx: *ForwardCtx, ids_c: mlx.mlx_array, entr
     const need_host = !raw_bf16 and !direct_quant_bf16;
     const host: []f32 = if (need_host) try self.allocator.alloc(f32, n * emb_dim) else &.{};
     defer if (need_host) self.allocator.free(host);
-    var gclk: ProfClock = if (diagEnvOnCached(&qwen4_forward.qwen4_profile_fwd_env, "QWEN4_PROFILE_FWD")) ProfClock.init() else undefined;
+    var gclk: ProfClock = if (diagEnvOnCached(&qwen4_common.qwen4_profile_fwd_env, "QWEN4_PROFILE_FWD")) ProfClock.init() else undefined;
     const kv_len: u64 = @intCast(ctx.moe_seq_offset.*);
     if (raw_bf16) {
         try st.table.gatherBf16Checked(self.allocator, rows, pk, kv_len);
@@ -1549,7 +1616,7 @@ pub fn pleFillFromIds(self: *Trunk, ctx: *ForwardCtx, ids_c: mlx.mlx_array, entr
     } else {
         try st.table.gatherChecked(rows, host, kv_len);
     }
-    if (diagEnvOnCached(&qwen4_forward.qwen4_profile_fwd_env, "QWEN4_PROFILE_FWD")) log.info("[qwen4-prof] ple gather S={d}: {d:.2} ms\n", .{ seq_len, @as(f64, @floatFromInt(gclk.lap())) / 1e6 });
+    if (diagEnvOnCached(&qwen4_common.qwen4_profile_fwd_env, "QWEN4_PROFILE_FWD")) log.info("[qwen4-prof] ple gather S={d}: {d:.2} ms\n", .{ seq_len, @as(f64, @floatFromInt(gclk.lap())) / 1e6 });
     if (need_host) {
         std.debug.assert(pk.len == host.len);
         for (host, 0..) |v, i| {
@@ -2118,8 +2185,8 @@ test "a closure's op chain gives MLX's bytes on the engine's stream with no MLX 
     xfm.s = gpu;
     xfm.config.hc_count = 4;
     xfm.config.hidden_size = 64;
-    qwen4_forward.compileGdnGate(&xfm);
-    qwen4_forward.compileQwen4Hc(&xfm);
+    @import("qwen4_gdn.zig").compileGdnGate(&xfm);
+    compileQwen4Hc(&xfm);
     defer xfm.arch_state.qwen4.clearCompiled();
     const st = &xfm.arch_state.qwen4;
 
@@ -2148,7 +2215,7 @@ test "a closure's op chain gives MLX's bytes on the engine's stream with no MLX 
         defer _ = mlx.mlx_array_free(want);
         try mlx.check(mlx.mlx_array_eval(want));
         if (c.exact) {
-            const fused = (try qwen4_forward.applyClosure(c.closure, args)) orelse return error.ClosureNotCompiled;
+            const fused = (try qwen4_common.applyClosure(c.closure, args)) orelse return error.ClosureNotCompiled;
             defer _ = mlx.mlx_array_free(fused);
             try mlx.check(mlx.mlx_array_eval(fused));
             errdefer std.debug.print("closure {s}: compiled\n", .{c.name});

@@ -4,7 +4,7 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const restore_dump = @import("../restore_dump.zig");
 const trunk_mod = @import("../trunk.zig");
-const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_mtp = @import("qwen4_mtp.zig");
 const pc = @import("../prefix_cache.zig");
 const log = @import("../log.zig");
 const qwen4_exp = @import("qwen4_exp.zig");
@@ -71,7 +71,7 @@ pub fn adoptSpecHead(xfm: *trunk_mod.Trunk, plan: pc.SpecAdopt, snap: *const pc.
         .skip, .kv_only => return null,
     };
     const had_error = mlx.errorPending();
-    qwen4_forward.qwen4MtpAdopt(xfm, &snap.snapshot, &snap.head_aux.?, snap.head_marks.slice(), snap.head_pos_base, want) catch |err| {
+    qwen4_mtp.qwen4MtpAdopt(xfm, &snap.snapshot, &snap.head_aux.?, snap.head_marks.slice(), snap.head_pos_base, want) catch |err| {
         mlx.dropLatchedErrorUnless(had_error);
         log.warn("  [qwen4] MTP head restore declined ({s}) — head starts blind\n", .{@errorName(err)});
         return null;

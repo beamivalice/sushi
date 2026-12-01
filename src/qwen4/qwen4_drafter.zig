@@ -1,7 +1,7 @@
 //! Flash-Next's drafters: the in-checkpoint MTP head (`Head`, `Cache`) behind `arch/drafter.zig`.
 const qwen4_cost_profile = @import("qwen4_cost_profile.zig");
 const std = @import("std");
-const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_mtp = @import("qwen4_mtp.zig");
 const mlx = @import("../mlx.zig");
 const trunk_mod = @import("../trunk.zig");
 const mtp_mod = @import("../mtp.zig");
@@ -33,16 +33,16 @@ pub const buildBatchedChains = @import("qwen4_mtp_batch.zig").build;
 /// The in-checkpoint head plus this request's own half of it.
 pub const Cache = struct {
     t: *Trunk,
-    st: *qwen4_forward.Qwen4MtpState,
+    st: *qwen4_mtp.Qwen4MtpState,
     allocator: std.mem.Allocator,
 
     /// Installs this request's state on the head.
     pub fn activate(self: *const Cache) void {
-        qwen4_forward.qwen4MtpActivate(self.t, self.st);
+        qwen4_mtp.qwen4MtpActivate(self.t, self.st);
     }
 
-    pub fn batchState(self: *const Cache) *qwen4_forward.Qwen4MtpState {
-        qwen4_forward.qwen4MtpRelease(self.t, self.st);
+    pub fn batchState(self: *const Cache) *qwen4_mtp.Qwen4MtpState {
+        qwen4_mtp.qwen4MtpRelease(self.t, self.st);
         return self.st;
     }
 
@@ -69,7 +69,7 @@ pub const Cache = struct {
         self.activate();
         const m = &self.t.arch_state.qwen4.mtp.?;
         if (self.t.arch_state.qwen4.plans != null) {
-            var live = qwen4_forward.qwen4MtpLiveModule(m);
+            var live = qwen4_mtp.qwen4MtpLiveModule(m);
             try @import("qwen4_store.zig").reserveMtpLive(self.t, &live, @intCast(@max(hold.reserve, hold.end)));
             return;
         }
@@ -82,7 +82,7 @@ pub const Cache = struct {
 
     pub fn truncate(self: *const Cache, len: usize, _: mlx.mlx_stream) !void {
         self.activate();
-        try qwen4_forward.qwen4MtpTruncate(self.t, len);
+        try qwen4_mtp.qwen4MtpTruncate(self.t, len);
     }
 
     /// How far the head's position has drifted from where the next round would read it: a serial block advances the
@@ -97,11 +97,11 @@ pub const Cache = struct {
     /// gap, so it starts over.
     pub fn reseedAfterForcedCommit(self: *const Cache) !void {
         self.activate();
-        try qwen4_forward.qwen4MtpReset(self.t);
+        try qwen4_mtp.qwen4MtpReset(self.t);
     }
 
     pub fn deinit(self: *const Cache) void {
-        qwen4_forward.qwen4MtpRelease(self.t, self.st);
+        qwen4_mtp.qwen4MtpRelease(self.t, self.st);
         self.st.deinit();
         self.allocator.destroy(self.st);
     }
@@ -140,10 +140,10 @@ pub fn moduleOwned(_: Head) bool {
 }
 
 pub fn makeCache(t: Head, allocator: std.mem.Allocator) !Cache {
-    const st = try allocator.create(qwen4_forward.Qwen4MtpState);
+    const st = try allocator.create(qwen4_mtp.Qwen4MtpState);
     errdefer allocator.destroy(st);
-    st.* = try qwen4_forward.qwen4MtpStateNew(t);
-    qwen4_forward.qwen4MtpActivate(t, st);
+    st.* = try qwen4_mtp.qwen4MtpStateNew(t);
+    qwen4_mtp.qwen4MtpActivate(t, st);
     return .{ .t = t, .st = st, .allocator = allocator };
 }
 
@@ -157,12 +157,12 @@ pub fn forward(t: Head, _: *Trunk, cache: *Cache, id_arr: mlx.mlx_array, hidden:
 fn step(t: Head, id_arr: mlx.mlx_array, hidden: mlx.mlx_array, rope_offset: c_int, want: mtp_mod.StepWant, mrope_ctx: ?mtp_mod.MropeContext) !mtp_mod.StepOut {
     // `.mixed` is NOT `.none`: a rerank draft still needs the mixer output, which is the vector the lm_head
     // consumes. `hidden_next` is the PRE-mixer stream here and would be a silent shape error there.
-    const project: qwen4_forward.Qwen4MtpProject = switch (want) {
+    const project: qwen4_mtp.Qwen4MtpProject = switch (want) {
         .logits => .last_row,
         .mixed => .mixed_last_row,
         .none => .none,
     };
-    const out = try qwen4_forward.qwen4MtpForward(t, hidden, id_arr, rope_offset + 1, mrope_ctx, project);
+    const out = try qwen4_mtp.qwen4MtpForward(t, hidden, id_arr, rope_offset + 1, mrope_ctx, project);
     return .{ .logits = out.logits, .hidden_next = out.stream, .rerank_x = out.mixed };
 }
 
@@ -172,7 +172,7 @@ pub fn appendHistory(t: Head, _: *Trunk, cache: *Cache, token_ids: []const u32, 
     cache.activate();
     if (t.arch_state.qwen4.plans != null and @import("../tensor/plan/plan_api.zig").session.mode == .off) {
         if (t.arch_state.qwen4.mtp) |*m| {
-            var live = qwen4_forward.qwen4MtpLiveModule(m);
+            var live = qwen4_mtp.qwen4MtpLiveModule(m);
             try store_mod.reserveMtpLive(t, &live, @max(live.cache.end_tokens, live.seq_offset.* + token_ids.len));
         }
     }
@@ -197,16 +197,16 @@ pub fn appendHistory(t: Head, _: *Trunk, cache: *Cache, token_ids: []const u32, 
 /// Built lazily on the first ask: `loadQwen4Mtp` runs while the Trunk is still under construction and its
 /// lm_head, which the coarse head is a copy of, is not assigned yet.
 pub fn canRerankDrafts(t: Head) bool {
-    return qwen4_forward.qwen4DraftRerankReady(t);
+    return qwen4_mtp.qwen4DraftRerankReady(t);
 }
 
 /// `x` is the MIXER output the target's lm_head consumes, never the pre-mixer `[B,S,hc*H]` stream.
 pub fn draftSelect(t: Head, _: *Trunk, x: mlx.mlx_array, suppress_mask: ?mlx.mlx_array) !mlx.mlx_array {
-    return qwen4_forward.qwen4DraftSelect(t, x, suppress_mask);
+    return qwen4_mtp.qwen4DraftSelect(t, x, suppress_mask);
 }
 
 pub fn draftShortlist(t: Head, _: *Trunk, x: mlx.mlx_array, suppress_mask: ?mlx.mlx_array) !?mtp_mod.Shortlist {
-    return qwen4_forward.qwen4DraftShortlist(t, x, suppress_mask);
+    return qwen4_mtp.qwen4DraftShortlist(t, x, suppress_mask);
 }
 
 pub const evCosts = qwen4_cost_profile.evCosts;

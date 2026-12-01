@@ -11,6 +11,9 @@ const arch_state = @import("../arch/arch_state.zig");
 const arch_config = @import("../arch/config.zig");
 const qwen4_mod = @import("qwen4_exp.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_common = @import("qwen4_common.zig");
+const qwen4_gdn = @import("qwen4_gdn.zig");
+const qwen4_mtp = @import("qwen4_mtp.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
 const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
@@ -42,9 +45,9 @@ pub const State = struct {
     /// Test meter: how many times `qsaScoreBank` built or extended the transposed f32 operand.
     qsa_score_bank_builds: usize = 0,
     /// The MTP head, loaded when the pack carries `mtp.*`.
-    mtp: ?qwen4_forward.Qwen4Mtp = null,
+    mtp: ?qwen4_mtp.Qwen4Mtp = null,
     /// Whose per-request state the head currently holds (`qwen4MtpActivate`).
-    mtp_owner: ?*qwen4_forward.Qwen4MtpState = null,
+    mtp_owner: ?*qwen4_mtp.Qwen4MtpState = null,
     /// GatedDeltaNet decode constants, built on first use: ones([dk]) for the parameter-free rms_norm, the bf16
     /// scalars 1/dk and 1/sqrt(dk), and the f32 `rms_norm_eps` of the fused norm-gate kernel.
     gdn_ones_w: ?mlx.mlx_array = null,
@@ -108,14 +111,14 @@ pub const State = struct {
 
     pub fn compile(t: *Trunk, set: arch_state.CompileSet) void {
         if (!isLoaded(t)) return;
-        if (t.config.linear_num_key_heads > 0) qwen4_forward.compileGdnGate(t);
-        if (set == .all) qwen4_forward.compileQwen4Hc(t);
+        if (t.config.linear_num_key_heads > 0) qwen4_gdn.compileGdnGate(t);
+        if (set == .all) qwen4_hc.compileQwen4Hc(t);
     }
 
-    pub const applyHeadKvQuant = qwen4_forward.qwen4MtpApplyKvQuant;
-    pub const buildDraftRerank = qwen4_forward.qwen4BuildDraftRerank;
-    pub const draftShortlists = qwen4_forward.qwen4DraftShortlistsBatched;
-    pub const markHeadCheckpoint = qwen4_forward.qwen4MtpMarkQsaLeftover;
+    pub const applyHeadKvQuant = qwen4_mtp.qwen4MtpApplyKvQuant;
+    pub const buildDraftRerank = qwen4_mtp.qwen4BuildDraftRerank;
+    pub const draftShortlists = qwen4_mtp.qwen4DraftShortlistsBatched;
+    pub const markHeadCheckpoint = qwen4_mtp.qwen4MtpMarkQsaLeftover;
 
     pub fn logHeadCheckpointFailure(e: anyerror) void {
         log.debug("[qwen4] MTP head leftover mark failed: {s}\n", .{@errorName(e)});
@@ -193,11 +196,11 @@ pub fn isLoaded(t: *const Trunk) bool {
 }
 
 /// The loaded MTP head; null without one.
-pub fn mtpOf(t: *Trunk) ?*qwen4_forward.Qwen4Mtp {
+pub fn mtpOf(t: *Trunk) ?*qwen4_mtp.Qwen4Mtp {
     return if (stateOf(t).mtp) |*m| m else null;
 }
 
-pub fn mtpOfConst(t: *const Trunk) ?*const qwen4_forward.Qwen4Mtp {
+pub fn mtpOfConst(t: *const Trunk) ?*const qwen4_mtp.Qwen4Mtp {
     return if (stateOfConst(t).mtp) |*m| m else null;
 }
 
@@ -357,10 +360,10 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
             try eng.startAsyncWarmCache();
         }
     }
-    var mtp = try qwen4_forward.loadQwen4Mtp(allocator, config, weights, name_buf, s);
+    var mtp = try qwen4_mtp.loadQwen4Mtp(allocator, config, weights, name_buf, s);
     errdefer if (mtp) |*m| m.deinit(allocator);
     if (config.expert_streaming) {
-        if (mtp) |*mtp_head| try qwen4_forward.evalQwen4MtpResident(mtp_head);
+        if (mtp) |*mtp_head| try qwen4_mtp.evalQwen4MtpResident(mtp_head);
     }
     // A hyper-connected trunk: ones(hidden_size) for its weight-less RMS norm.
     var ones_hidden: ?mlx.mlx_array = null;
@@ -379,7 +382,7 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
         .model = st,
         .mixer = mixer,
         .mtp = mtp,
-        .decode_async_ladder = qwen4_forward.qwen4DecodeLadderStride(
+        .decode_async_ladder = qwen4_common.qwen4DecodeLadderStride(
             if (std.c.getenv("SUSHI_DECODE_ASYNC_LADDER")) |v| std.mem.span(v) else null,
         ),
         .ones_hidden = ones_hidden,

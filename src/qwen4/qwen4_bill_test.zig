@@ -3039,7 +3039,7 @@ fn qwen4ReservePoolBytes(cfg: *const model_mod.ModelConfig, kv_bits: u64, reach:
 
     total += attn_layers * kvLayerBytes(cfg.num_key_value_heads, cfg.head_dim, kv_rows, kv_bits);
     if (has_mtp) {
-        const head_bits: u64 = if (@import("qwen4_forward.zig").mtpHeadKvQuantEnabled()) kv_bits else 16;
+        const head_bits: u64 = if (@import("qwen4_common.zig").mtpHeadKvQuantEnabled()) kv_bits else 16;
         total += kvLayerBytes(cfg.num_key_value_heads, cfg.head_dim, kv_rows, head_bits);
     }
 
