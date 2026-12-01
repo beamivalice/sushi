@@ -21,6 +21,7 @@ const launch_state = @import("server_state.zig");
 const bills_machine = @import("bills_machine.zig");
 const bills_policy = @import("bills_policy.zig");
 const bills_ledger = @import("bills_ledger.zig");
+const pool_class = @import("tensor/pool_class.zig");
 const testing = std.testing;
 
 pub fn autoContextFor(config: *const model_mod.ModelConfig) u32 {
@@ -767,7 +768,7 @@ pub fn fittedNet16ths(config: *const model_mod.ModelConfig, seq: u64) u64 {
 
 /// The one safety margin a Sushi Cooler bill carries, added once to its exact bytes: allocator granularity and the
 /// small tensors no term names. Fixed, since none of that scales with the context.
-pub const BILL_MARGIN_BYTES: u64 = 256 << 20;
+pub const BILL_MARGIN_BYTES: u64 = bills_machine.DEFAULT_BILL_MARGIN_BYTES;
 
 /// The margin a request's or a chunk's bill adds: Cooler's one named margin; an MLX bill's net is inside its terms.
 pub fn billMargin(config: *const model_mod.ModelConfig) u64 {
@@ -1386,9 +1387,15 @@ pub fn lastRegrowBytes(config: *const model_mod.ModelConfig, start: u64, seq: u6
     return pooledCacheBytes(config, KV.heldRows(0, hold.end, hold, grid) *| row);
 }
 
-/// On a Cooler load each cache buffer is held at its pool size class, at most a sixteenth over its bytes.
+/// On a Cooler load each cache buffer is held at its pool size class: at least a 16 KiB page for small buffers
+/// (`pool_class.poolBytes`) and at most a sixteenth over its bytes for multi-buffer sums or large buffers.
 pub fn pooledCacheBytes(config: *const model_mod.ModelConfig, bytes: u64) u64 {
-    return if (@import("cooler_side.zig").onEngine(config)) bytes +| bytes / 16 else bytes;
+    if (!cooler_side.onEngine(config)) return bytes;
+    const class_bytes: u64 = if (std.math.cast(usize, bytes)) |n|
+        pool_class.poolBytes(n)
+    else
+        bytes;
+    return @max(bytes +| bytes / 16, class_bytes);
 }
 
 /// Rows a speculative round writes past the reply's last row: the drafts of its widest verify, the MTP head's depth or
@@ -2561,4 +2568,50 @@ test "max_kv_tokens is a token pool, never a bill: the same request holds the sa
         cfg.max_kv_tokens = cap;
         try testing.expectEqual(off, requestHeldBytes(&cfg, 1000, 100, 8, 512, .{}));
     }
+}
+
+test "BILL_MARGIN_BYTES stays unified with bills_machine.DEFAULT_BILL_MARGIN_BYTES and pooledCacheBytes covers pool size classes" {
+    try testing.expectEqual(bills_machine.DEFAULT_BILL_MARGIN_BYTES, BILL_MARGIN_BYTES);
+
+    var cooler_cfg = model_mod.ModelConfig{ .model_type = "hy_v4_flash" };
+    cooler_side.forTest(&cooler_cfg, true);
+    var mlx_cfg = model_mod.ModelConfig{ .model_type = "qwen3_moe" };
+    cooler_side.forTest(&mlx_cfg, false);
+
+    try testing.expectEqual(@as(u64, 0), pooledCacheBytes(&cooler_cfg, 0));
+    try testing.expectEqual(@as(u64, 0), pooledCacheBytes(&mlx_cfg, 0));
+
+    // Sub-256 KiB Cooler buffers must never under-bill their actual 16 KiB-paged pool size class, while
+    // large/multi-buffer totals retain their +1/16 headroom and MLX bills remain exact.
+    const samples = [_]u64{
+        1,
+        1024,
+        15_419,
+        15_420,
+        16_383,
+        16_384,
+        16_385,
+        66_560,
+        131_072,
+        131_073,
+        262_143,
+        262_144,
+        262_145,
+        1 << 20,
+        32 << 20,
+    };
+    var prev: u64 = 0;
+    for (samples) |bytes| {
+        const billed = pooledCacheBytes(&cooler_cfg, bytes);
+        const class_bytes: u64 = pool_class.poolBytes(@intCast(bytes));
+        try testing.expect(billed >= class_bytes);
+        try testing.expect(billed >= bytes +| bytes / 16);
+        try testing.expect(billed >= prev);
+        prev = billed;
+        try testing.expectEqual(bytes, pooledCacheBytes(&mlx_cfg, bytes));
+    }
+    try testing.expectEqual(@as(u64, 16_384), pooledCacheBytes(&cooler_cfg, 1));
+    try testing.expectEqual(@as(u64, 81_920), pooledCacheBytes(&cooler_cfg, 66_560));
+    try testing.expectEqual(@as(u64, (32 << 20) + ((32 << 20) / 16)), pooledCacheBytes(&cooler_cfg, 32 << 20));
+    try testing.expectEqual(std.math.maxInt(u64), pooledCacheBytes(&cooler_cfg, std.math.maxInt(u64)));
 }

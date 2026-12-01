@@ -854,17 +854,27 @@ pub const Scheduler = struct {
         open.discard();
         self.clearHazards();
         // The pass never runs, so nothing it bound waits for it: left at this pass, a freed buffer could not leave the pool
-        // until a later pass ran, and a request whose first buffer needs that room would be refused for good.
+        // until a later pass ran, and a request whose first buffer needs that room would be refused for good. Also clear
+        // intra-pass dependency levels recorded at `self.seq`, since `self.seq` is reused by the next pass.
         var binds = self.pass_binds.keyIterator();
-        while (binds.next()) |store| if (store.*.seq == self.seq) {
-            store.*.seq = self.seq -| 1;
-        };
+        while (binds.next()) |store| {
+            if (store.*.seq == self.seq) store.*.seq = self.seq -| 1;
+            if (store.*.lev_seq == self.seq) {
+                store.*.lev_seq = 0;
+                store.*.lev_read = 0;
+                store.*.lev_write = 0;
+                store.*.lev_whole = 0;
+            }
+            if (store.*.level_seq == self.seq) {
+                store.*.level_seq = 0;
+                store.*.level_hi = 0;
+            }
+        }
         self.clearPassBinds();
         self.pass_kernels = .{};
         self.pass_dispatches = 0;
         self.pass_level_hi = 0;
         self.pass_freed = 0;
-        self.rdma.pass_wait_rdma = 0;
         self.rdma.pass_rdma_ops = 0;
     }
 
@@ -1050,9 +1060,35 @@ pub const Scheduler = struct {
         }
     }
 
+    fn drainRetired(self: *Scheduler, env: ExecEnv) void {
+        if (env.retired.items.len == 0) return;
+        var kept: usize = 0;
+        var freed_any = false;
+        const WriterRemover = struct {
+            writers: *std.AutoHashMapUnmanaged(*Store, Flying),
+            pub fn removeWriter(r: @This(), st: *Store) void {
+                _ = r.writers.remove(st);
+            }
+        };
+        const remover: WriterRemover = .{ .writers = &self.writers };
+        for (env.retired.items) |store| {
+            if (store.seq > self.done) {
+                env.retired.items[kept] = store;
+                kept += 1;
+            } else {
+                if (store.rdma_read_seq > 0) if (env.rdma_cfg) |rs| rs.wait_fn(rs.ctx, store.rdma_read_seq) catch {};
+                storage.MappedStorage.freeAlias(env.mapped_counters, env.stats, store, remover);
+                freed_any = true;
+            }
+        }
+        env.retired.shrinkRetainingCapacity(kept);
+        if (freed_any) metal.commitResident();
+    }
+
     pub fn syncState(self: *Scheduler, env: ExecEnv) Error!void {
         try self.waitFor(self.seq, env);
         if (self.rdma.rdma_seq_submitted > 0) if (env.rdma_cfg) |rs| try rs.wait_fn(rs.ctx, self.rdma.rdma_seq_submitted);
+        self.drainRetired(env);
     }
 
     /// Waits until pass `upto` and every pass before it have run; the open pass is submitted first when it is one of
@@ -1071,6 +1107,7 @@ pub const Scheduler = struct {
         }
         const upto = @min(upto_in, self.seq - 1);
         if (upto <= self.done) {
+            self.drainRetired(env);
             if (commit_err) |e| return e;
             return;
         }
@@ -1128,24 +1165,7 @@ pub const Scheduler = struct {
         self.flying.shrinkRetainingCapacity(kept);
         self.readGpuSpans(env.stats, env.profiler, 64);
         if (kept == 0) self.writers.clearRetainingCapacity();
-        kept = 0;
-        const WriterRemover = struct {
-            writers: *std.AutoHashMapUnmanaged(*Store, Flying),
-            pub fn removeWriter(r: @This(), st: *Store) void {
-                _ = r.writers.remove(st);
-            }
-        };
-        const remover: WriterRemover = .{ .writers = &self.writers };
-        for (env.retired.items) |store| {
-            if (store.seq > self.done) {
-                env.retired.items[kept] = store;
-                kept += 1;
-            } else {
-                if (store.rdma_read_seq > 0) if (env.rdma_cfg) |rs| rs.wait_fn(rs.ctx, store.rdma_read_seq) catch {};
-                storage.MappedStorage.freeAlias(env.mapped_counters, env.stats, store, remover);
-            }
-        }
-        env.retired.shrinkRetainingCapacity(kept);
+        self.drainRetired(env);
         metal.commitResident();
         env.take_back_fn();
         if (commit_err) |e| return e;
