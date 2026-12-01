@@ -3949,8 +3949,8 @@ pub const QK_NORM_ROPE_256_SOURCE =
     \\uint head = local_row / S;
     \\uint seq = local_row % S;
     \\// Inputs are row-contiguous [1, S, H, 256] or packed q+gate [1, S, HQ, 512]; outputs head-major [1, H, S, 256].
-    \\const device T* src = is_q ? (q + (seq * uint(HQ) + head) * q_stride)
-    \\                           : (k + (seq * uint(HK) + head) * HD);
+    \\const device T* src = is_q ? (q + (size_t)(seq * uint(HQ) + head) * (size_t)q_stride)
+    \\                           : (k + (size_t)(seq * uint(HK) + head) * (size_t)HD);
     \\const device T* w = is_q ? qw : kw;
     \\device T* dst = is_q ? (oq + local_row * HD) : (ok + local_row * HD);
     \\uint base = tid * 4;
@@ -4045,7 +4045,7 @@ pub fn fusedQkNormRope256(
 ) !?[2]mlx.mlx_array {
     if (seq < 1) return null;
     const q_sh = mlx.getShape(q_in);
-    if (q_sh.len != 4 or (q_sh[3] != 256 and q_sh[3] != 512)) return null;
+    if (q_sh.len != 4 or q_sh[0] != 1 or q_sh[1] != seq or q_sh[2] != hq or (q_sh[3] != 256 and q_sh[3] != 512)) return null;
     const dt = mlx.mlx_array_dtype(q_in);
     if (dt != .bfloat16 or mlx.mlx_array_dtype(k_in) != .bfloat16) return null;
     // The shuffle-free staged rotation is exact for any even rd <= 256 whose

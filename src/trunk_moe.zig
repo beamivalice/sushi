@@ -1611,17 +1611,22 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
             if (!config.kda_vector_gate and !@import("trunk_stq.zig").isStq(la.a_w) and !@import("trunk_stq.zig").isStq(la.b_w)) {
                 const aw_sh = mlx.getShape(la.a_w);
                 const bw_sh = mlx.getShape(la.b_w);
+                const a_dt = mlx.mlx_array_dtype(la.a_w);
                 const same_w = aw_sh.len == 2 and bw_sh.len == 2 and
                     aw_sh[0] == bw_sh[0] and aw_sh[1] == bw_sh[1] and
-                    mlx.mlx_array_dtype(la.a_w) == mlx.mlx_array_dtype(la.b_w);
-                const both_dense = la.a_s.ctx == null and la.b_s.ctx == null and la.a_b.ctx == null and la.b_b.ctx == null;
-                const both_quant = la.a_s.ctx != null and la.b_s.ctx != null and
+                    a_dt == mlx.mlx_array_dtype(la.b_w);
+                const both_dense = la.a_s.ctx == null and la.b_s.ctx == null and la.a_b.ctx == null and la.b_b.ctx == null and
+                    layer_weights.floatDtypeTable(a_dt);
+                const both_quant = a_dt == .uint32 and la.a_s.ctx != null and la.b_s.ctx != null and
                     (la.a_b.ctx != null) == (la.b_b.ctx != null) and
+                    mlx.getShape(la.a_s).len == 2 and mlx.getShape(la.a_s)[0] == aw_sh[0] and
                     std.mem.eql(c_int, mlx.getShape(la.a_s), mlx.getShape(la.b_s)) and
                     mlx.mlx_array_dtype(la.a_s) == mlx.mlx_array_dtype(la.b_s) and
-                    (la.a_b.ctx == null or (std.mem.eql(c_int, mlx.getShape(la.a_b), mlx.getShape(la.b_b)) and
+                    (la.a_b.ctx == null or (mlx.getShape(la.a_b).len == 2 and mlx.getShape(la.a_b)[0] == aw_sh[0] and
+                        std.mem.eql(c_int, mlx.getShape(la.a_b), mlx.getShape(la.b_b)) and
                         mlx.mlx_array_dtype(la.a_b) == mlx.mlx_array_dtype(la.b_b)));
-                if (same_w and (both_dense or both_quant)) {
+                const out_dim_ok = same_w and (if (both_dense) aw_sh[1] else aw_sh[0]) == @as(c_int, @intCast(config.linear_num_value_heads));
+                if (out_dim_ok and (both_dense or both_quant)) {
                     const concatOwned = struct {
                         fn run(a: mlx.mlx_array, b: mlx.mlx_array, ax: c_int, owned: *std.ArrayList(mlx.mlx_array), alloc: std.mem.Allocator, st: mlx.mlx_stream) !mlx.mlx_array {
                             var cat = mlx.mlx_array_new();

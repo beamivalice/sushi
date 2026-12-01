@@ -2955,7 +2955,7 @@ pub fn gatedDeltaNetProjected(
                     const pre_state = ssm.ssm_state;
                     ssm.ssm_state = .{ .ctx = null };
                     try ssm.spec_replay.hold(pre_state, geo, fixed_inputs);
-                } else if ((ssm.spec_a_fixed != null or ssm.spec_ab_fixed != null) and ssm.spec_b_fixed != null) {
+                } else if (!ab_packed and (ssm.spec_a_fixed != null or ssm.spec_ab_fixed != null) and ssm.spec_b_fixed != null) {
                     const a_slot = if (ssm.spec_a_fixed != null) &ssm.spec_a_fixed else &ssm.spec_ab_fixed;
                     const a_view = try ssm_cache.storeFixed(a_slot, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), self.s);
                     defer _ = mlx.mlx_array_free(a_view);
@@ -3033,7 +3033,7 @@ pub fn gatedDeltaNetProjected(
                 const pre_state = ssm.ssm_state;
                 ssm.ssm_state = .{ .ctx = null };
                 try ssm.spec_replay.hold(pre_state, geo, fixed_inputs);
-            } else if ((ssm.spec_a_fixed != null or ssm.spec_ab_fixed != null) and ssm.spec_b_fixed != null) {
+            } else if (!ab_packed and (ssm.spec_a_fixed != null or ssm.spec_ab_fixed != null) and ssm.spec_b_fixed != null) {
                 const a_slot = if (ssm.spec_a_fixed != null) &ssm.spec_a_fixed else &ssm.spec_ab_fixed;
                 const a_view = try ssm_cache.storeFixed(a_slot, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), self.s);
                 defer _ = mlx.mlx_array_free(a_view);
@@ -4563,7 +4563,7 @@ test "gdn verify fold: unsupported threadgroup declines without poisoning later 
     try testing.expect(!mlx.errorPending());
 }
 
-test "gdn verify fold: default serves two rows and timing overrides stay within the kernel envelope" {
+test "gdn verify fold: default uses nocap + replay across verify widths and overrides stay within the kernel envelope" {
     const saved = gdn_verify_fold_override;
     defer gdn_verify_fold_override = saved;
     gdn_verify_fold_override = null;
