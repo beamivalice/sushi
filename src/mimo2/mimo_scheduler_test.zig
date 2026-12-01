@@ -9,7 +9,7 @@ const model_registry_mod = @import("../model_registry.zig");
 const ModelConfig = model_mod.ModelConfig;
 const Generator = generate_mod.Generator;
 const MtpHeadRef = generate_mod.MtpHeadRef;
-const expert_stream_mod = @import("../expert_stream.zig");
+const expert_plan = @import("../expert_plan.zig");
 const testing = std.testing;
 const scheduler_mod = @import("../scheduler.zig");
 const mtp_tick = @import("../mtp_tick.zig");
@@ -59,7 +59,7 @@ test "mimo_v2 expert cache budget excludes the dense prefix" {
         .num_experts = 8,
         .num_experts_per_tok = 2,
     };
-    const fixed = per_expert + 8 * per_expert + 2 * per_expert + expert_stream_mod.BOUNCE_BYTES;
+    const fixed = per_expert + 8 * per_expert + 2 * per_expert + expert_plan.BOUNCE_BYTES;
     const result = try resolveExpertCache(fixed + 9 * per_expert, &config, .{ .trunk = per_expert, .mtp = 0 }, false, per_expert);
     try std.testing.expectEqual(@as(u16, 3), result.ledger.?.slots_per_layer);
     try std.testing.expectEqual(9 * per_expert, result.cache_bytes);

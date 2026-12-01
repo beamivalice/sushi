@@ -104,7 +104,7 @@ pub fn bindRows(xfm: *trunk_mod.Trunk, ctx: *const trunk_mod.ForwardCtx, end: us
 pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, model_dir: []const u8, xfm: *trunk_mod.Trunk) !?[]u8 {
     _ = model_dir;
     const engine = xfm.expert_stream orelse return null;
-    return layoutKey(allocator, config.cacheLayoutNamespace() orelse "", @import("../expert_stream.zig").pick_tolerance, engine.cache_bias);
+    return layoutKey(allocator, config.cacheLayoutNamespace() orelse "", @import("../expert_plan.zig").pick_tolerance, engine.cache_bias);
 }
 
 fn layoutKey(allocator: std.mem.Allocator, tag: []const u8, pick_tolerance: f32, cache_bias: f32) !?[]u8 {

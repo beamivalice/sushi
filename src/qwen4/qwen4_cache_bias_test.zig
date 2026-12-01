@@ -8,6 +8,7 @@ const arch_handle = @import("../arch/handle.zig");
 const arch_sched = @import("../arch/sched.zig");
 const prefix_arch = @import("../arch/prefix.zig");
 const contract = @import("../cooler_contract_test.zig");
+const expert_plan = @import("../expert_plan.zig");
 const expert_stream = @import("../expert_stream.zig");
 const Slot = @import("qwen4_test_support.zig").Qwen4TestSlot;
 const io = std.Io.Threaded.global_single_threaded.io();
@@ -157,8 +158,8 @@ test "qwen4 cache bias: bias 0 routes as no flag, a bias favours cached experts 
 
 test "qwen4 pick tolerance: a lossy pick keeps its states out of the exact namespace, and a tolerance and a bias do not share one (QWEN4_STQ_TINY)" {
     const a = testing.allocator;
-    const saved = expert_stream.pick_tolerance;
-    defer expert_stream.pick_tolerance = saved;
+    const saved = expert_plan.pick_tolerance;
+    defer expert_plan.pick_tolerance = saved;
     var xfm = @import("../test_support.zig").testTrunk("qwen4_exp");
     xfm.arch = .qwen4;
     var engine = expert_stream.Engine{
@@ -174,20 +175,20 @@ test "qwen4 pick tolerance: a lossy pick keeps its states out of the exact names
     xfm.expert_stream = &engine;
     const cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4 };
 
-    expert_stream.pick_tolerance = 0;
+    expert_plan.pick_tolerance = 0;
     try testing.expect((try prefix_arch.diskLayoutKey(a, &cfg, "", &xfm)) == null);
 
-    expert_stream.pick_tolerance = 0.3;
+    expert_plan.pick_tolerance = 0.3;
     const picked = (try prefix_arch.diskLayoutKey(a, &cfg, "", &xfm)) orelse return error.TestUnexpectedResult;
     defer a.free(picked);
     engine.cache_bias = 8;
     const both = (try prefix_arch.diskLayoutKey(a, &cfg, "", &xfm)) orelse return error.TestUnexpectedResult;
     defer a.free(both);
-    expert_stream.pick_tolerance = 0.2;
+    expert_plan.pick_tolerance = 0.2;
     engine.cache_bias = 0;
     const other = (try prefix_arch.diskLayoutKey(a, &cfg, "", &xfm)) orelse return error.TestUnexpectedResult;
     defer a.free(other);
-    expert_stream.pick_tolerance = 0;
+    expert_plan.pick_tolerance = 0;
     engine.cache_bias = 8;
     const biased = (try prefix_arch.diskLayoutKey(a, &cfg, "", &xfm)) orelse return error.TestUnexpectedResult;
     defer a.free(biased);

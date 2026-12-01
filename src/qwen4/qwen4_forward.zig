@@ -29,6 +29,7 @@ pub const KVQuantConfig = kv_quant.KVQuantConfig;
 const qwen4_qsa = @import("qwen4_qsa.zig");
 const qwen4_hc = @import("qwen4_hc.zig");
 const qwen4_mod = @import("qwen4_exp.zig");
+const expert_plan = @import("../expert_plan.zig");
 const expert_stream_mod = @import("../expert_stream.zig");
 const expert_stream_fixtures = @import("../expert_stream_fixtures_test.zig");
 const imatrix_capture = @import("../imatrix.zig");
@@ -6636,8 +6637,8 @@ test "streamed deferred verification preserves outputs states and accounting on 
     try rig.init(&pack);
     defer rig.deinit();
     const x = rig.fx.xfm();
-    const geom = expert_stream_mod.Geometry{ .layers = 4, .experts = 4, .hidden = 64, .intermediate = 64 };
-    const per = try expert_stream_mod.expertBytesFor(a, path, geom, .quantized_split);
+    const geom = expert_plan.Geometry{ .layers = 4, .experts = 4, .hidden = 64, .intermediate = 64 };
+    const per = try expert_plan.expertBytesFor(a, path, geom, .quantized_split);
     const old_sync = expert_defer_sync_env;
     defer expert_defer_sync_env = old_sync;
     const warm = [_]u16{ 0, 1, 2, 3 };

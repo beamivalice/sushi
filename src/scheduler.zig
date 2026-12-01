@@ -70,6 +70,7 @@ const Drafter = @import("arch/drafter.zig").Drafter;
 const SamplingParams = sampler.SamplingParams;
 const dflash_mod = @import("dflash.zig");
 const group_cost_mod = @import("mtp_group_cost.zig");
+const expert_plan = @import("expert_plan.zig");
 const expert_stream_mod = @import("expert_stream.zig");
 const DflashModel = dflash_mod.DflashModel;
 const ModelRegistry = model_registry_mod.ModelRegistry;
@@ -2212,7 +2213,7 @@ pub const Scheduler = struct {
         const streaming_gate_bytes: ?u64 = blk_gate: {
             const gate_scope = if (gate_catalog) |*c| c.enter() else null;
             defer if (gate_scope) |s| s.end();
-            break :blk_gate if (expert_stream_mod.expertStreamingEngaged(
+            break :blk_gate if (expert_plan.expertStreamingEngaged(
                 owned.config.supportsExpertStreaming(),
                 owned.config.expertStreamingRequired(),
                 settings_budget,

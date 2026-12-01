@@ -1,6 +1,6 @@
 const trunk_mod = @import("../trunk.zig");
 const std = @import("std");
-const expert_stream_mod = @import("../expert_stream.zig");
+const expert_plan = @import("../expert_plan.zig");
 const mlx = @import("../mlx.zig");
 const kv_quant = @import("../kv_quant.zig");
 const mimo_forward = @import("mimo_forward.zig");
@@ -484,7 +484,7 @@ test "mimo v2 mixed-precision streamed and resident forwards agree" {
     defer resident_weights.deinit();
     var streamed_weights = try model_mod.loadWeightsStreaming(io, a, path, .mxfp4_split, false, false);
     defer streamed_weights.deinit();
-    const per_expert = try expert_stream_mod.mxfp4ExpertBytes(config.hidden_size, config.moe_intermediate_size);
+    const per_expert = try expert_plan.mxfp4ExpertBytes(config.hidden_size, config.moe_intermediate_size);
     var stream_config = config;
     stream_config.expert_streaming = true;
     stream_config.expert_source_dir = try a.dupe(u8, path);

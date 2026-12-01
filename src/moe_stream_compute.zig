@@ -2,7 +2,7 @@ const mlx_util = @import("mlx_util.zig");
 const trunk = @import("trunk.zig");
 const trunk_helpers_test = @import("trunk_helpers_test.zig");
 const std = @import("std");
-const expert_stream_mod = @import("expert_stream.zig");
+const expert_plan = @import("expert_plan.zig");
 const imatrix_capture = @import("imatrix.zig");
 const mlx = @import("mlx.zig");
 const test_support = @import("test_support.zig");
@@ -78,7 +78,7 @@ pub fn routerSwapLogits(out: *mlx.mlx_array, router_logits: mlx.mlx_array, kind:
     try mlx.check(mlx.mlx_contiguous(out, log_sigmoid, false, s));
 }
 
-/// One-row twin of `expert_stream.substituteMisses` on the GPU, so a lossy pick
+/// One-row twin of `expert_plan.substituteMisses` on the GPU, so a lossy pick
 /// needs no host round trip before the layer's experts are queued: misses in
 /// descending logit order, each takes the highest-logit ready expert not yet
 /// selected within `gap` (lowest index on ties) unless it is starved. Writes the
@@ -173,7 +173,7 @@ pub fn expertPickGpu(ids: mlx.mlx_array, logits: mlx.mlx_array, map: mlx.mlx_arr
         expert_pick_kernel = made;
         break :blk made;
     };
-    const gap_value: f32 = @log(1.0 - @min(tolerance, expert_stream_mod.MAX_PICK_TOLERANCE));
+    const gap_value: f32 = @log(1.0 - @min(tolerance, expert_plan.MAX_PICK_TOLERANCE));
     const gap = try mlx.newData(&gap_value, &[_]c_int{1}, .float32);
     defer _ = mlx.mlx_array_free(gap);
     const config = mlx.mlx_fast_metal_kernel_config_new();
@@ -186,7 +186,7 @@ pub fn expertPickGpu(ids: mlx.mlx_array, logits: mlx.mlx_array, map: mlx.mlx_arr
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, threads, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "K", k));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "E", experts));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "LIMIT", expert_stream_mod.PICK_STARVE_LIMIT));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "LIMIT", expert_plan.PICK_STARVE_LIMIT));
     const inputs = [_]mlx.mlx_array{ ids, logits, map, starved, gap };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
@@ -202,7 +202,7 @@ pub fn expertPickGpu(ids: mlx.mlx_array, logits: mlx.mlx_array, map: mlx.mlx_arr
 }
 
 /// `slabMoeWeights` over a rate-grouped layer's `bank`, which the expert GEMMs index by global slot.
-pub fn raggedMoeWeights(mw: *const MoeMlpWeights, raw: *const [expert_stream_mod.quant.component_count]mlx.mlx_array, bank: *const @import("sushi_exl3").Ragged) MoeMlpWeights {
+pub fn raggedMoeWeights(mw: *const MoeMlpWeights, raw: *const [expert_plan.quant.component_count]mlx.mlx_array, bank: *const @import("sushi_exl3").Ragged) MoeMlpWeights {
     var out = slabMoeWeights(mw, raw);
     const first = bank.views[0];
     out.exl3_ragged = bank.*;
@@ -218,8 +218,8 @@ pub fn raggedMoeWeights(mw: *const MoeMlpWeights, raw: *const [expert_stream_mod
     return out;
 }
 
-pub fn slabMoeWeights(mw: *const MoeMlpWeights, raw: *const [expert_stream_mod.quant.component_count]mlx.mlx_array) MoeMlpWeights {
-    const C = expert_stream_mod.quant.Component;
+pub fn slabMoeWeights(mw: *const MoeMlpWeights, raw: *const [expert_plan.quant.component_count]mlx.mlx_array) MoeMlpWeights {
+    const C = expert_plan.quant.Component;
     var out = mw.*;
     out.switch_gate_w = raw[@backingInt(C.gate_w)];
     out.switch_gate_s = raw[@backingInt(C.gate_s)];
@@ -742,7 +742,7 @@ fn gpuPickMatchesHost(comptime E: usize, comptime K: usize, seed: u64, log_sigmo
             m.* = if (c.*) @intCast(e % 251) else -1;
         }
         var starved: [E]u8 = undefined;
-        for (&starved) |*v| v.* = if (rand.float(f32) < 0.1) expert_stream_mod.PICK_STARVE_LIMIT else 0;
+        for (&starved) |*v| v.* = if (rand.float(f32) < 0.1) expert_plan.PICK_STARVE_LIMIT else 0;
         var ids: [K]u16 = undefined;
         var picked_n: usize = 0;
         while (picked_n < K) {
@@ -756,7 +756,7 @@ fn gpuPickMatchesHost(comptime E: usize, comptime K: usize, seed: u64, log_sigmo
         var taken: [E]bool = undefined;
         var loading: [E]bool = undefined;
         var host_starved = starved;
-        _ = expert_stream_mod.substituteMisses(&host_ids, &logits, &cached, tolerance, K, &taken, &loading, &host_starved);
+        _ = expert_plan.substituteMisses(&host_ids, &logits, &cached, tolerance, K, &taken, &loading, &host_starved);
 
         var ids_i32: [K]i32 = undefined;
         for (&ids_i32, ids) |*d, v| d.* = v;
@@ -827,7 +827,7 @@ test "a sigmoid router's swap logits make the pick test its sigmoid probability 
         var taken: [4]bool = undefined;
         var loading: [4]bool = undefined;
         var starved = [_]u8{ 0, 0, 0, 0 };
-        _ = expert_stream_mod.substituteMisses(&ids, got[0..4], &cached, c[2], 1, &taken, &loading, &starved);
+        _ = expert_plan.substituteMisses(&ids, got[0..4], &cached, c[2], 1, &taken, &loading, &starved);
         const sig = struct {
             fn f(x: f64) f64 {
                 return 1.0 / (1.0 + @exp(-x));

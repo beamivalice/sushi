@@ -24,7 +24,7 @@ const metrics = @import("status.zig");
 const mtp_plan = @import("mtp_plan.zig");
 const prefill_plan = @import("prefill_plan.zig");
 const testing = std.testing;
-const expert_stream_mod = @import("expert_stream.zig");
+const expert_plan = @import("expert_plan.zig");
 const mtp_mod = @import("mtp.zig");
 const gpu_mem = @import("gpu_mem.zig");
 const ledger_mod = @import("ledger.zig");
@@ -7263,7 +7263,7 @@ test "bill pin: the manual context and the KV scheme" {
 
 /// FP8 experts compute from bf16 copies of a layer's routed slots (`glm5_stream.fp8Routed`): at most
 /// every expert, plus the gathered codes when the routed slots of a cache slab are not contiguous.
-pub fn fp8ExpertScratchBytes(layout: expert_stream_mod.quant.Layout, geometry: expert_stream_mod.Geometry) u64 {
+pub fn fp8ExpertScratchBytes(layout: expert_plan.quant.Layout, geometry: expert_plan.Geometry) u64 {
     if (layout != .fp8_individual) return 0;
     const codes = 3 *| @as(u64, geometry.hidden) *| geometry.intermediate;
     return @as(u64, geometry.experts) *| codes *| (2 + 1);
@@ -7571,7 +7571,7 @@ test "bill pin: the preflight's available figures" {
 
 test "bill pin: fp8ExpertScratchBytes" {
     var got = fixtures.PinGot{};
-    const geometry = expert_stream_mod.Geometry{ .layers = 4, .first_moe_layer = 1, .experts = 16, .hidden = 128, .intermediate = 64 };
+    const geometry = expert_plan.Geometry{ .layers = 4, .first_moe_layer = 1, .experts = 16, .hidden = 128, .intermediate = 64 };
     got.add(fp8ExpertScratchBytes(.fp8_individual, geometry));
     got.add(fp8ExpertScratchBytes(.mxfp4_individual, geometry));
     try fixtures.pinEq("fp8ExpertScratchBytes", &.{ 1179648, 0 }, got.slice());

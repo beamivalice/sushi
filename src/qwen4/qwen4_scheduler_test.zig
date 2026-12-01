@@ -10,7 +10,7 @@ const model_registry_mod = @import("../model_registry.zig");
 const Trunk = trunk_mod.Trunk;
 const KVCache = trunk_mod.KVCache;
 const ModelConfig = model_mod.ModelConfig;
-const expert_stream_mod = @import("../expert_stream.zig");
+const expert_plan = @import("../expert_plan.zig");
 const LoadedModel = model_registry_mod.LoadedModel;
 const slot_admission = @import("../slot_admission.zig");
 const MAX_BATCH_GROUP = sched_policy.MAX_BATCH_GROUP;
@@ -86,7 +86,7 @@ test "a non-qwen4 checkpoint never engages streaming: the flag is dropped, the p
     try t.expectEqual(@as(u64, 0), from_flag.bytes);
     try t.expect(!from_flag.setting_ignored);
 
-    try t.expect(!expert_stream_mod.expertStreamingEngaged(
+    try t.expect(!expert_plan.expertStreamingEngaged(
         moe.supportsExpertStreaming(),
         moe.expertStreamingRequired(),
         from_flag.bytes,
@@ -96,7 +96,7 @@ test "a non-qwen4 checkpoint never engages streaming: the flag is dropped, the p
     var q4 = moe;
     q4.model_type = "qwen4_exp";
     try t.expectEqual(60 * GiB, resolveSsdBudget(60 * GiB, 0, q4.supportsExpertStreaming()).bytes);
-    try t.expect(expert_stream_mod.expertStreamingEngaged(
+    try t.expect(expert_plan.expertStreamingEngaged(
         q4.supportsExpertStreaming(),
         q4.expertStreamingRequired(),
         resolveSsdBudget(0, q4.overrides.ssd_budget_gb, q4.supportsExpertStreaming()).bytes,

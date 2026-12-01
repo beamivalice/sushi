@@ -1113,7 +1113,7 @@ test "hy4 stq served: a streamed load's budget and fill peak price no union work
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const model_load = @import("../model_load.zig");
-    const es = @import("../expert_stream.zig");
+    const ep = @import("../expert_plan.zig");
     var config = try model_mod.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
     defer config.deinit(a);
     // A K2.25 PAIR1 pack's store as it reports itself: one union set, its experts 2.0 MB; the K6 trunk 6.28 GB.
@@ -1121,10 +1121,10 @@ test "hy4 stq served: a streamed load's budget and fill peak price no union work
     const per: u64 = 2_009_000;
     const r = try model_load.resolveExpertCache(18 << 30, &config, .{ .trunk = 6_280_000_000, .mtp = 0 }, false, per);
     try testing.expectEqual(@as(u64, 0), r.ledger.?.workspace_bytes);
-    const cache = try es.cachePlanBytesForGeometry(r.cache_bytes, config.expertGeometry(), per);
+    const cache = try ep.cachePlanBytesForGeometry(r.cache_bytes, config.expertGeometry(), per);
     try testing.expectEqual(@as(u64, 0), cache.workspace_bytes);
     const slots = cache.slots_per_layer;
-    try testing.expectEqual(es.fillPeakBytes(per, slots, slots, cache.bounce_bytes), cache.prefill_peak_bytes);
+    try testing.expectEqual(ep.fillPeakBytes(per, slots, slots, cache.bounce_bytes), cache.prefill_peak_bytes);
 }
 
 test "hy4 stq served: a request that omits max_tokens gets the release's served output cap, 65,536" {

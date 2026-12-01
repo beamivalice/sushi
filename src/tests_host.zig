@@ -80,6 +80,7 @@ test {
     _ = @import("io_util.zig");
     _ = @import("folder_identity.zig");
     _ = @import("expert_drop.zig");
+    _ = @import("expert_plan.zig");
     _ = @import("pipeline_manifest.zig");
     _ = @import("expert_usage.zig");
     _ = @import("kv_disk_writer.zig");

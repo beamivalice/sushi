@@ -5,6 +5,7 @@ const verify_qmm = @import("../verify_qmm.zig");
 const kv_cache = @import("../kv_cache.zig");
 const std = @import("std");
 const qwen4_mod = @import("qwen4_exp.zig");
+const expert_plan = @import("../expert_plan.zig");
 const expert_stream_mod = @import("../expert_stream.zig");
 const mlx = @import("../mlx.zig");
 const mrope = @import("../mrope.zig");
@@ -3166,7 +3167,7 @@ test "qwen4 plan: aliasEngineForServing gates tail aliasing to streamed loads un
     try testing.expect(qwen4_plan.aliasEngineForServing(null) == null);
 
     var eng: expert_stream_mod.Engine = undefined;
-    eng.plan = std.mem.zeroes(expert_stream_mod.CachePlan);
+    eng.plan = std.mem.zeroes(expert_plan.CachePlan);
     eng.plan.resident = false;
     try testing.expectEqual(@as(?*expert_stream_mod.Engine, &eng), qwen4_plan.aliasEngineForServing(&eng));
 

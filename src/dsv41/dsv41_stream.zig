@@ -4,6 +4,7 @@ const std = @import("std");
 const arch_config = @import("../arch/config.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const mlx = @import("../mlx.zig");
+const expert_plan = @import("../expert_plan.zig");
 const stream = @import("../expert_stream.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const model = @import("dsv41_model.zig");
@@ -18,7 +19,7 @@ const expert_usage = @import("../expert_usage.zig");
 const PrefetchCredit = @import("../prefetch_plan.zig").PrefetchCredit;
 const plan_api = @import("../tensor/plan/plan_api.zig");
 
-pub fn geometry(cfg: *const Config) stream.Geometry {
+pub fn geometry(cfg: *const Config) expert_plan.Geometry {
     return .{
         .layers = @intCast(cfg.layers),
         .experts = @intCast(cfg.experts),
@@ -30,7 +31,7 @@ pub fn geometry(cfg: *const Config) stream.Geometry {
 
 /// Bytes of one routed expert as the checkpoint stores it.
 pub fn expertBytes(cfg: *const Config) !u64 {
-    return stream.mxfp4ExpertBytes(@intCast(cfg.dim), @intCast(cfg.moe_inter));
+    return expert_plan.mxfp4ExpertBytes(@intCast(cfg.dim), @intCast(cfg.moe_inter));
 }
 
 /// The caller owns the engine, which must be built with `layout = .mxfp4_w123` on the model's GPU stream.
@@ -281,7 +282,7 @@ pub const StqStream = struct {
 
     fn hasPenaltyOpaque(ctx: *anyopaque, layer: usize) bool {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
-        if (!(self.engine.cache_bias > 0) or stream.pick_tolerance > 0 or layer >= self.engine.layers.len) return false;
+        if (!(self.engine.cache_bias > 0) or expert_plan.pick_tolerance > 0 or layer >= self.engine.layers.len) return false;
         const st = &self.engine.layers[layer];
         return st.active and !st.borrowed and st.resident_map.ctx == null and !self.engine.plan.resident;
     }
@@ -303,7 +304,7 @@ pub const StqStream = struct {
 
     fn canQueue(ctx: *anyopaque, layer: usize) bool {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
-        if (stream.pick_tolerance > 0 or layer >= self.engine.layers.len) return false;
+        if (expert_plan.pick_tolerance > 0 or layer >= self.engine.layers.len) return false;
         const state = &self.engine.layers[layer];
         return state.grouped != null and state.active and !state.borrowed and state.resident_map.ctx == null;
     }
@@ -456,7 +457,7 @@ pub const StqStream = struct {
         return self.applyScored(sc, layer, x, idx, wts, .{ .ctx = null }, .{ .ctx = null }, .{ .array = shared });
     }
 
-    /// `apply` with the router's `logits`, which a decode-width route's lossy pick (`stream.pick_tolerance`) reads.
+    /// `apply` with the router's `logits`, which a decode-width route's lossy pick (`expert_plan.pick_tolerance`) reads.
     pub fn applyScored(self: *StqStream, sc: *Scope, layer: usize, x: A, idx: A, wts: A, logits: A, local_in: A, shared: model.SharedOp) !A {
         if (!mlx.streamIsGpu(sc.s)) return error.Dsv41StreamRequiresGpu;
         // A resident layer maps the picks to slots on the GPU: no host read, so the forward is never stalled on one.
@@ -467,7 +468,7 @@ pub const StqStream = struct {
         const gpa = self.engine.allocator;
         var clock = stream.Clock.init();
         const wide = @as(usize, @intCast(mlx.getShape(x)[0])) > exl3.kernels.DECODE_ROWS_MAX;
-        const tolerance = stream.pick_tolerance;
+        const tolerance = expert_plan.pick_tolerance;
         // The pick compares sqrt-softplus scores, the weights' own scale: log of the score is half log softplus.
         const scores: ?A = if (tolerance > 0 and !wide and logits.ctx != null)
             try sc.op1(mlx.mlx_log, try sc.op1(mlx.mlx_sqrt, try sc.op2(mlx.mlx_logaddexp, logits, try sc.f(0))))
@@ -2700,11 +2701,11 @@ test "dsv41 lossy pick: on rate-grouped layers a missed expert takes the best po
     }
 
     // Through the forward the pick engages at decode width; at 0 the counter never moves.
-    const saved = stream.pick_tolerance;
-    defer stream.pick_tolerance = saved;
+    const saved = expert_plan.pick_tolerance;
+    defer expert_plan.pick_tolerance = saved;
     var at: usize = 20;
     for ([_]f32{ 0, 0.6 }) |tol| {
-        stream.pick_tolerance = tol;
+        expert_plan.pick_tolerance = tol;
         const seen = engine.swap_seen_ids;
         for (0..6) |_| {
             const out = try model.extend(served.m, ids[at..][0..1], .last);
@@ -2715,7 +2716,7 @@ test "dsv41 lossy pick: on rate-grouped layers a missed expert takes the best po
     }
 
     // A DSpark verify block (2..16 rows) picks too; a wider span (prefill) stays exact.
-    stream.pick_tolerance = 0.6;
+    expert_plan.pick_tolerance = 0.6;
     for ([_]struct { rows: usize, acts: bool }{ .{ .rows = 4, .acts = true }, .{ .rows = 17, .acts = false } }) |case| {
         const seen = engine.swap_seen_ids;
         // `.all` keeps a wide pass whole: the CED tail of a `.last` pass is a decode-width span on its own.

@@ -10,6 +10,7 @@ const model_mod = @import("../model.zig");
 const engram_mod = @import("../engram.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const mlx_pages = @import("../mlx_pages.zig");
+const expert_plan = @import("../expert_plan.zig");
 const expert_stream = @import("../expert_stream.zig");
 const expert_stream_fixtures = @import("../expert_stream_fixtures_test.zig");
 const kv_quant = @import("../kv_quant.zig");
@@ -5366,12 +5367,12 @@ test "hy4 caller scratch: cachePenalty with cache_bias > 0 reuses StreamScratch.
     defer pack.deinit();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
-    const geom: expert_stream.Geometry = .{ .layers = 1, .experts = 4, .hidden = 64, .intermediate = 64 };
-    const per_expert = try expert_stream.expertBytesFor(std.testing.allocator, path, geom, .quantized_split);
+    const geom: expert_plan.Geometry = .{ .layers = 1, .experts = 4, .hidden = 64, .intermediate = 64 };
+    const per_expert = try expert_plan.expertBytesFor(std.testing.allocator, path, geom, .quantized_split);
 
-    const saved_tol = expert_stream.pick_tolerance;
-    defer expert_stream.pick_tolerance = saved_tol;
-    expert_stream.pick_tolerance = 0;
+    const saved_tol = expert_plan.pick_tolerance;
+    defer expert_plan.pick_tolerance = saved_tol;
+    expert_plan.pick_tolerance = 0;
 
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     const bias: f32 = 0.75;

@@ -1260,15 +1260,15 @@ test "parseConfig releases owned paths when an EXL3 pack is refused" {
 test "MiMo EXL3 streaming CPU accepts budgets and preserves the resident default" {
 
     try test_note.needArchs(&.{"mimo2"});
-    const stream = @import("expert_stream.zig");
+    const plan = @import("expert_plan.zig");
     const c = ModelConfig{ .model_type = "mimo_v2", .num_hidden_layers = 48, .first_k_dense_replace = 1, .num_experts = 256, .num_experts_per_tok = 8, .hidden_size = 4096, .moe_intermediate_size = 2048, .expert_layout = .exl3_k4 };
     try testing.expect(c.supportsExpertStreaming());
     try testing.expectEqual(@as(u32, 47), c.expertLayerCount());
-    try testing.expect(!stream.expertStreamingEngaged(c.supportsExpertStreaming(), c.expertStreamingRequired(), 0));
-    try testing.expect(stream.expertStreamingEngaged(c.supportsExpertStreaming(), c.expertStreamingRequired(), 20 << 30));
-    try testing.expectEqual(stream.MtpUnderStreaming.refuse, stream.mtpUnderStreaming(true, false, false, false));
-    try testing.expectEqual(stream.MtpUnderStreaming.drop_settings, stream.mtpUnderStreaming(true, true, false, false));
-    try testing.expectEqual(stream.MtpUnderStreaming.drop_default, stream.mtpUnderStreaming(true, false, true, false));
+    try testing.expect(!plan.expertStreamingEngaged(c.supportsExpertStreaming(), c.expertStreamingRequired(), 0));
+    try testing.expect(plan.expertStreamingEngaged(c.supportsExpertStreaming(), c.expertStreamingRequired(), 20 << 30));
+    try testing.expectEqual(plan.MtpUnderStreaming.refuse, plan.mtpUnderStreaming(true, false, false, false));
+    try testing.expectEqual(plan.MtpUnderStreaming.drop_settings, plan.mtpUnderStreaming(true, true, false, false));
+    try testing.expectEqual(plan.MtpUnderStreaming.drop_default, plan.mtpUnderStreaming(true, false, true, false));
 }
 
 test "parseConfigFromJson: a wrong-typed or out-of-range field is a named error, never a bare read" {
@@ -2446,6 +2446,7 @@ test "CheckpointCatalog parity: pack_index, weights_where, QuantStore, and Exper
     const pack_index = @import("pack_index.zig");
     const weights_where = @import("weights_where.zig");
     const expert_store = @import("expert_store.zig");
+    const expert_plan = @import("expert_plan.zig");
     const expert_stream = @import("expert_stream.zig");
 
     var tmp = t.tmpDir(.{ .iterate = true });
@@ -2525,7 +2526,7 @@ test "CheckpointCatalog parity: pack_index, weights_where, QuantStore, and Exper
         .intermediate = 2,
         .first_moe_layer = 0,
     };
-    const bill_cat = try expert_stream.expertBillFromCatalog(a, &cat, geom, .bf16_fused);
+    const bill_cat = try expert_plan.expertBillFromCatalog(a, &cat, geom, .bf16_fused);
     var store_cat = try expert_stream.ExpertStore.openFromCatalog(a, &cat, geom);
     defer store_cat.deinit();
     try t.expectEqual(bill_cat.expert_bytes, store_cat.span(0, 0, .gate_up).len + store_cat.span(0, 0, .down).len);

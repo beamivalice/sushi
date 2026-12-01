@@ -44,7 +44,7 @@ const ModelConfig = model_mod.ModelConfig;
 const Tokenizer = tokenizer_mod.Tokenizer;
 const dflash_mod = @import("dflash.zig");
 const round_cost_mod = @import("round_cost.zig");
-const expert_stream_mod = @import("expert_stream.zig");
+const expert_plan = @import("expert_plan.zig");
 const expert_store_mod = @import("expert_store.zig");
 const expert_usage = @import("expert_usage.zig");
 const DflashModel = dflash_mod.DflashModel;
@@ -601,14 +601,14 @@ pub fn mtpChoiceFor(flag: ?bool, config: *const ModelConfig) model_settings.MtpC
     return model_settings.MtpChoice.resolve(flag, config.overrides.mtp, model_settings.default_mtp);
 }
 
-/// The streaming gate's verdict on a load's MTP choice (`expert_stream.mtpUnderStreaming`). The gate
+/// The streaming gate's verdict on a load's MTP choice (`expert_plan.mtpUnderStreaming`). The gate
 /// runs before the load marks its config streamed.
-pub fn mtpStreamingVerdict(choice: model_settings.MtpChoice, head_supported: bool) expert_stream_mod.MtpUnderStreaming {
-    return expert_stream_mod.mtpUnderStreaming(choice.on, choice.source == .model_settings, choice.source == .default, head_supported);
+pub fn mtpStreamingVerdict(choice: model_settings.MtpChoice, head_supported: bool) expert_plan.MtpUnderStreaming {
+    return expert_plan.mtpUnderStreaming(choice.on, choice.source == .model_settings, choice.source == .default, head_supported);
 }
 
 /// The layouts whose experts stream beside a resident drafting head; the pack's own head is read from disk only after this.
-fn headLayoutSupported(config: *const ModelConfig, layout: expert_stream_mod.quant.Layout) bool {
+fn headLayoutSupported(config: *const ModelConfig, layout: expert_plan.quant.Layout) bool {
     return admission.streamedMtpHead(config, layout);
 }
 
@@ -628,7 +628,7 @@ pub fn streamedHeadSupportedAt(io: std.Io, allocator: std.mem.Allocator, config:
     const span = load_clock.beginCatalog();
     defer span.end();
     const geometry = config.expertGeometry();
-    const layout = expert_stream_mod.quant.streamingLayoutOfDir(allocator, io, config.model_type, model_dir, geometry.layers, geometry.first_moe_layer) catch return false;
+    const layout = expert_plan.quant.streamingLayoutOfDir(allocator, io, config.model_type, model_dir, geometry.layers, geometry.first_moe_layer) catch return false;
     if (!headLayoutSupported(config, layout)) return false;
     return arch_load.shipsHead(io, allocator, config, model_dir) orelse true;
 }
@@ -643,7 +643,7 @@ test "a drafting head streams beside the experts only for the layouts its arch r
     for (rows) |r| {
         if (@import("arch/registry.zig").ofModelType(r.model_type) == null) continue;
         const config = ModelConfig{ .model_type = r.model_type };
-        for (std.enums.values(expert_stream_mod.quant.Layout)) |layout| {
+        for (std.enums.values(expert_plan.quant.Layout)) |layout| {
             const want = (layout == .exl3_k4 and r.exl3) or (layout == .mxfp4_w123 and r.mxfp4_w123);
             try testing.expectEqual(want, headLayoutSupported(&config, layout));
         }
@@ -678,7 +678,7 @@ test "a resident load keeps the drafting head the pack ships, drops a default on
     try testing.expect(!off.kept and !off.missing);
 }
 
-/// An engine-default MTP under expert streaming resolves off (`expert_stream.mtpUnderStreaming`):
+/// An engine-default MTP under expert streaming resolves off (`expert_plan.mtpUnderStreaming`):
 /// the head is not loaded and the load log reads `off (streaming; default)`.
 pub fn mtpDefaultOffUnderStreaming(choice: model_settings.MtpChoice, expert_streaming: bool, head_kept: bool) bool {
     return expert_streaming and !head_kept and choice.on and choice.source == .default;
@@ -753,8 +753,8 @@ test "a saved yarn_factor an arch cannot read is ignored with a line naming why;
 
 test "an explicit --mtp keeps the head on a streamed load, or refuses when it cannot" {
     const asked = mtpChoiceFor(true, &ModelConfig{});
-    try testing.expectEqual(expert_stream_mod.MtpUnderStreaming.keep, mtpStreamingVerdict(asked, true));
-    try testing.expectEqual(expert_stream_mod.MtpUnderStreaming.refuse, mtpStreamingVerdict(asked, false));
+    try testing.expectEqual(expert_plan.MtpUnderStreaming.keep, mtpStreamingVerdict(asked, true));
+    try testing.expectEqual(expert_plan.MtpUnderStreaming.refuse, mtpStreamingVerdict(asked, false));
     var streamed = ModelConfig{};
     streamed.expert_streaming = true;
     try testing.expect(mtpChoiceFor(true, &streamed).on);
@@ -1199,11 +1199,11 @@ pub fn preloadCpuState(allocator: std.mem.Allocator, io: std.Io, model_dir: []co
 }
 
 pub const StreamingPlan = struct {
-    layout: expert_stream_mod.quant.Layout,
+    layout: expert_plan.quant.Layout,
     /// `vision` is the tower only when the load keeps it.
     split: model_mod.ResidentSplit,
     resolved: ExpertCacheResolution,
-    cache: expert_stream_mod.CachePlan,
+    cache: expert_plan.CachePlan,
     vision: VisionCost,
 };
 
@@ -1236,9 +1236,9 @@ pub const StreamingPack = struct {
 /// `bills.streamedBudgetThatFits`, and `bills_refusal.smallestBudgetGb` step is pure O(1) in-memory
 /// arithmetic with zero syscalls and zero allocations.
 pub const StreamingGeometry = struct {
-    layout: expert_stream_mod.quant.Layout,
+    layout: expert_plan.quant.Layout,
     raw_split: model_mod.ResidentSplit,
-    bill: expert_stream_mod.ExpertBill,
+    bill: expert_plan.ExpertBill,
 };
 
 /// Computes `StreamingGeometry` once from an already-opened `CheckpointCatalog` (zero shard FDs opened).
@@ -1261,11 +1261,11 @@ pub fn computeStreamingGeometry(
     defer if (drop) |*d| d.deinit();
     if (drop) |*d| geometry.drop = d;
     if (config.stream_mtp_head and !admission.streamedMtpHead(config, streamed.expert_layout)) {
-        log.err("[expert-stream] {s}; drop --mtp\n", .{expert_stream_mod.MTP_UNSUPPORTED});
+        log.err("[expert-stream] {s}; drop --mtp\n", .{expert_plan.MTP_UNSUPPORTED});
         return error.ExpertStreamingMtpUnsupported;
     }
     const raw_split = try model_mod.streamingResidentSplitFromCatalog(io, allocator, catalog, &streamed);
-    const bill = expert_stream_mod.expertBillFromCatalog(allocator, catalog, geometry, streamed.expert_layout) catch |err| {
+    const bill = expert_plan.expertBillFromCatalog(allocator, catalog, geometry, streamed.expert_layout) catch |err| {
         if (err == error.DropEmptiesRateGroup) log.err("--drop-expert {d} would leave a rate group of some layer with no expert; use a smaller n\n", .{config.drop_expert});
         return err;
     };
@@ -1338,7 +1338,7 @@ pub fn planFromPack(pack: *const StreamingPack, budget_bytes: u64, vision: bool)
     if (!picked.cost.on) split.vision = 0;
     // A budget of 0 (a RAM default the GPU memory limit left no room for) holds no expert cache.
     if (budget_bytes == 0) return error.SsdBudgetBelowResident;
-    const cache = try expert_stream_mod.cachePlanBytesForGeometry(picked.resolved.cache_bytes, pack.streamed.expertGeometry(), pack.per_expert);
+    const cache = try expert_plan.cachePlanBytesForGeometry(picked.resolved.cache_bytes, pack.streamed.expertGeometry(), pack.per_expert);
     return .{ .layout = pack.streamed.expert_layout, .split = split, .resolved = picked.resolved, .cache = cache, .vision = picked.cost };
 }
 
@@ -1473,7 +1473,7 @@ pub fn solveMemoryBudgetForPack(
     const top_k: u16 = @intCast(pack.streamed.num_experts_per_tok);
     const per_expert: u64 = pack.per_expert;
     if (layers == 0 or experts == 0 or top_k == 0 or per_expert == 0) return error.InvalidExpertGeometry;
-    const shape = expert_stream_mod.servedShape(pack.streamed.expertGeometry(), pack.streamed.expert_shape);
+    const shape = expert_plan.servedShape(pack.streamed.expertGeometry(), pack.streamed.expert_shape);
     const vision_bytes: u64 = if (vision) pack.split.vision else 0;
     const mtp_bytes: u64 = if (pack.streamed.stream_mtp_head) pack.split.mtp else 0;
     const trunk_bytes: u64 = pack.split.trunk;
@@ -1496,9 +1496,9 @@ pub fn solveMemoryBudgetForPack(
     }
 
     // 2. Streamed slot ladder: W(s) = fixed + s * per_slot for s in [min_slots .. max_slots].
-    const workspace_bytes = try expert_stream_mod.workspaceBytes(experts, per_expert, shape);
+    const workspace_bytes = try expert_plan.workspaceBytes(experts, per_expert, shape);
     const selected_bytes = @as(u64, @min(top_k, experts)) *| per_expert;
-    const fixed = trunk_bytes +| mtp_bytes +| vision_bytes +| workspace_bytes +| selected_bytes +| expert_stream_mod.BOUNCE_BYTES +| shape.pool_bytes +| shape.kept_bytes;
+    const fixed = trunk_bytes +| mtp_bytes +| vision_bytes +| workspace_bytes +| selected_bytes +| expert_plan.BOUNCE_BYTES +| shape.pool_bytes +| shape.kept_bytes;
     const per_slot = @as(u64, layers) *| per_expert;
     const min_slots: u64 = @max(@as(u64, 2), std.math.divCeil(u64, shape.layer_floor_bytes, per_expert) catch unreachable);
     var max_slots: u64 = experts;
@@ -1956,7 +1956,7 @@ pub fn applyStreamingPlan(config: *ModelConfig, plan: StreamingPlan, budget_byte
 
 pub const ExpertCacheResolution = struct {
     cache_bytes: u64,
-    ledger: ?expert_stream_mod.BudgetLedger,
+    ledger: ?expert_plan.BudgetLedger,
 };
 
 /// PURE: the expert-cache byte budget for this load. `--ssd-budget-gb` is the weights budget (KV and prefill beside it) and the cache is what is left of it
@@ -1970,7 +1970,7 @@ pub fn resolveExpertCache(
     per_expert: u64,
 ) !ExpertCacheResolution {
     if (budget_bytes == 0) return .{ .cache_bytes = 0, .ledger = null };
-    const ledger = try expert_stream_mod.budgetLedger(
+    const ledger = try expert_plan.budgetLedger(
         budget_bytes,
         split.trunk,
         if (mtp_resident) split.mtp else 0,
@@ -1979,8 +1979,8 @@ pub fn resolveExpertCache(
         @intCast(config.keptExperts()),
         @intCast(config.num_experts_per_tok),
         per_expert,
-        expert_stream_mod.BOUNCE_BYTES,
-        expert_stream_mod.servedShape(config.expertGeometry(), config.expert_shape),
+        expert_plan.BOUNCE_BYTES,
+        expert_plan.servedShape(config.expertGeometry(), config.expert_shape),
     );
     return .{ .cache_bytes = ledger.cache_bytes, .ledger = ledger };
 }
@@ -2331,7 +2331,7 @@ test "streamed vision: the tower comes out of the ssd budget only when asked, re
     // Off, the plan still prices what --vision would take.
     try t.expectEqual(on.cost.slots_with, off.cost.slots_with);
 
-    const fixed = split.trunk + 522 * fused + expert_stream_mod.BOUNCE_BYTES;
+    const fixed = split.trunk + 522 * fused + expert_plan.BOUNCE_BYTES;
     const tight = fixed + 2 * 48 * fused;
     try t.expectEqual(@as(?u16, null), (try resolveStreamedVision(tight, &cfg, split, fused, false)).cost.slots_with);
     try t.expectError(error.SsdBudgetBelowVision, resolveStreamedVision(tight, &cfg, split, fused, true));
@@ -2693,7 +2693,7 @@ test "EXL3 streaming CPU settings budget engages the EXL3 loader" {
     const budget = resolveSsdBudget(0, q4.overrides.ssd_budget_gb, q4.supportsExpertStreaming());
     try t.expect(!budget.setting_ignored);
     try t.expectEqual(@as(u64, 60 << 30), budget.bytes);
-    try t.expect(expert_stream_mod.expertStreamingEngaged(q4.supportsExpertStreaming(), q4.expertStreamingRequired(), budget.bytes));
+    try t.expect(expert_plan.expertStreamingEngaged(q4.supportsExpertStreaming(), q4.expertStreamingRequired(), budget.bytes));
 }
 
 test "coldLoadVision honors --no-vision, --vision and the per-model vision, resident and streamed" {
@@ -3299,7 +3299,7 @@ pub fn resolveBudgetChecked(
     if (streaming_budget.mode == .weights_only and streaming_budget.origin == .model_settings) {
         log.warnYellow(bills.ssd_budget_setting_deprecated_msg);
     }
-    const streamed = expert_stream_mod.expertStreamingEngaged(
+    const streamed = expert_plan.expertStreamingEngaged(
         config.supportsExpertStreaming(),
         config.expertStreamingRequired(),
         streaming_budget.bytes,
@@ -3350,13 +3350,13 @@ pub fn resolveStreamingBudgetPlan(
 
     if (req.profile == .kld) {
         const mtp = model_settings.MtpChoice.resolve(req.mtp_flag, req.config.overrides.mtp, false);
-        switch (expert_stream_mod.mtpUnderStreaming(mtp.on, mtp.source == .model_settings, mtp.source == .default, false)) {
+        switch (expert_plan.mtpUnderStreaming(mtp.on, mtp.source == .model_settings, mtp.source == .default, false)) {
             .keep, .refuse => {
                 log.err("[expert-stream] KLD scoring under expert streaming runs without the MTP head; drop --mtp\n", .{});
                 return error.ExpertStreamingMtpUnsupported;
             },
             .drop_settings => {
-                log.info("[expert-stream] model-settings mtp=true ignored: {s}\n", .{expert_stream_mod.MTP_UNSUPPORTED});
+                log.info("[expert-stream] model-settings mtp=true ignored: {s}\n", .{expert_plan.MTP_UNSUPPORTED});
                 req.config.overrides.mtp = false;
             },
             .drop_default, .off => {},
@@ -3369,7 +3369,7 @@ pub fn resolveStreamingBudgetPlan(
             streamedHeadSupportedAt(io, allocator, req.config, req.model_dir);
         switch (mtpStreamingVerdict(mtp, head_supported)) {
             .refuse => {
-                log.err("[expert-stream] {s}; MTP is on ({s}), pass --no-mtp\n", .{ expert_stream_mod.MTP_UNSUPPORTED, mtp.sourceName() });
+                log.err("[expert-stream] {s}; MTP is on ({s}), pass --no-mtp\n", .{ expert_plan.MTP_UNSUPPORTED, mtp.sourceName() });
                 return error.ExpertStreamingMtpUnsupported;
             },
             .keep => {
@@ -3377,7 +3377,7 @@ pub fn resolveStreamingBudgetPlan(
                 req.config.stream_mtp_head = true;
             },
             .drop_settings => {
-                log.info("[expert-stream] model-settings mtp=true ignored: {s}\n", .{expert_stream_mod.MTP_UNSUPPORTED});
+                log.info("[expert-stream] model-settings mtp=true ignored: {s}\n", .{expert_plan.MTP_UNSUPPORTED});
                 req.config.overrides.mtp = false;
             },
             .drop_default, .off => {},
@@ -4573,9 +4573,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
 
     if (xfm_ptr.expert_stream) |engine| warm: {
         if (engine.plan.resident) break :warm;
-        const layers = expert_stream_mod.moeLayerCount(engine.geometry);
+        const layers = expert_plan.moeLayerCount(engine.geometry);
         const ranked = engine.warm_usage != null;
-        const slots = expert_stream_mod.warmedSlots(engine.plan.slots_per_layer, ranked);
+        const slots = expert_plan.warmedSlots(engine.plan.slots_per_layer, ranked);
         const bytes = if (ranked) engine.plan.cache_bytes else @as(u64, slots) * layers * engine.plan.expert_bytes;
         log.info("[expert-stream] cache warm: preloading {d:.3} GB ({s})\n", .{ @as(f64, @floatFromInt(bytes)) / 1e9, if (ranked) "every pool, most used experts first" else "80% of cache slots, lowest expert IDs" });
         const start = std.Io.Timestamp.now(sch.io, .awake);
@@ -5218,7 +5218,7 @@ test "every real streamed pack and source on this box plans a streamed load" {
     const t = std.testing;
     // A box with none of the packs proves nothing: the test skips, never passes.
     var planned: usize = 0;
-    const Case = struct { name: []const u8, layout: expert_stream_mod.quant.Layout, tower: u64 };
+    const Case = struct { name: []const u8, layout: expert_plan.quant.Layout, tower: u64 };
     for ([_]Case{
         .{ .name = "Qwen3.8-Flash-Next-Sushi-2.6bpw", .layout = .exl3_k4, .tower = 597_327_776 },
         .{ .name = "Qwen3.8-Flash-Next-Sushi-4bpw", .layout = .exl3_k4, .tower = 597_327_776 },

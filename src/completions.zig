@@ -6,7 +6,7 @@ const json_text = @import("json_text.zig");
 const trunk = @import("trunk.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const stop_seq_mod = @import("stop_sequences.zig");
-const expert_stream_mod = @import("expert_stream.zig");
+const expert_plan = @import("expert_plan.zig");
 const model_mod = @import("model.zig");
 const log = @import("log.zig");
 const scheduler_mod = @import("scheduler.zig");
@@ -230,7 +230,7 @@ pub fn handleCompletions(
 
     // Spec-decode flags (mirror chat-completions). Logprobs requires full exact per-token logits, so disable spec decode.
     const top_logprobs: ?u32 = if (req.whole("logprobs")) |n| @intCast(n) else null;
-    if (expert_stream_mod.mtpRefusal(config.expert_streaming, req.flag("enable_mtp") orelse false, lm.mtp != null)) |why| {
+    if (expert_plan.mtpRefusal(config.expert_streaming, req.flag("enable_mtp") orelse false, lm.mtp != null)) |why| {
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", why, 400);
         return;
     }
