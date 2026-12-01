@@ -652,7 +652,7 @@ test "flags: --prefill-chunk-max and --prefill-chunk-min parse 512, 1024, 2048, 
 
 test "arch flags: uniform MTP depth cap validation across deepseek_v41, hy_v4_flash, and qwen4_exp" {
     // DeepSeek-V4.1: capped by DSpark block, checks --mtp-max-depth before --mtp-min-depth, and orders after arch refusal / before --drafter.
-    if (built("deepseek_v41")) {
+    if (comptime @hasField(registry.Tag, "dsv41")) {
         var ds = model.ModelConfig{ .model_type = "deepseek_v41", .cooler = .{ .for_test = true } };
         ds.dsv41 = .{ .dspark = .{ .block = 5 } };
         try testing.expectEqualStrings("--mtp-max-depth 6 is above deepseek_v41's DSpark block of 5 drafts; use 5 or lower", archFlagRefusal(&ds, .{ .mtp_max_depth = 6 }).?);
@@ -667,7 +667,7 @@ test "arch flags: uniform MTP depth cap validation across deepseek_v41, hy_v4_fl
     }
 
     // Hy4-Flash: capped by DFly2 block and bounded by the verify window; null when no DFly2 draft config.
-    if (built("hy_v4_flash")) {
+    if (comptime @hasField(registry.Tag, "hy4flash")) {
         var hy = model.ModelConfig{ .model_type = "hy_v4_flash" };
         try testing.expect(archFlagRefusal(&hy, .{ .mtp_max_depth = 8 }) == null);
 
@@ -682,7 +682,7 @@ test "arch flags: uniform MTP depth cap validation across deepseek_v41, hy_v4_fl
     }
 
     // Qwen4: capped by MTP head limit (8 drafts).
-    if (built("qwen4_exp")) {
+    if (comptime @hasField(registry.Tag, "qwen4")) {
         var qw = model.ModelConfig{ .model_type = "qwen4_exp", .cooler = .{ .for_test = true } };
         try testing.expect(archFlagRefusal(&qw, .{ .mtp_min_depth = 8, .mtp_max_depth = 8 }) == null);
         try testing.expectEqualStrings("--mtp-max-depth 9 is above qwen4_exp's MTP head of 8 drafts; use 8 or lower", archFlagRefusal(&qw, .{ .mtp_max_depth = 9 }).?);

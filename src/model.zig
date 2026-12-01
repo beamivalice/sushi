@@ -1035,6 +1035,7 @@ pub const ModelConfig = struct {
     }
 
     pub fn tpSlicePlan(self: *const ModelConfig) ?@import("tp/slice_plan.zig").SlicePlan {
+        if (comptime !@hasField(arch_config.Tag, "dsv41")) return null;
         const d = self.dsv41 orelse return null;
         const tp_slice = @import("tp/slice_plan.zig");
         const rs = tp_slice.resolveRankSize(self.tp_rank, self.tp_size, self.ibv_devices);

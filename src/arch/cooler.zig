@@ -265,10 +265,12 @@ pub const LoadScope = struct {
     }
 };
 
-/// True when all joined rows are homogeneous, unseeded, unconstrained, and have no active history penalties,
+/// True when all joined rows are homogeneous, finite, unseeded, unconstrained, and have no active history penalties,
 /// so they can execute inside one batched `sampler.sampleRowsLazy` graph.
 pub fn sampleRowsBatchable(gens: []const *const Generator, params: []const sampler.SamplingParams) bool {
     if (gens.len == 0 or gens.len != params.len) return false;
+    const p0 = params[0];
+    if (!std.math.isFinite(p0.temperature) or !std.math.isFinite(p0.top_p) or !std.math.isFinite(p0.min_p)) return false;
     if (sampler.sampleRowsAnySeed(params) or !sampler.sampleRowsHomogeneous(params)) return false;
     for (gens, params) |gen, sp| {
         if (gen.sampling.constraint != null or sp.constraint != null) return false;
@@ -411,6 +413,40 @@ test "cooler: sampleRowsBatchable checks emptiness, seeds, homogeneity, constrai
         .{ .temperature = 0.7, .constraint = &dummy_constraint },
     };
     try t.expect(!sampleRowsBatchable(&gens, &direct_constrained));
+}
+
+test "cooler: sampleRowsBatchable rejects non-finite temperature, top_p, and min_p at len == 1 and len >= 2" {
+    const t = std.testing;
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+
+    var g0: Generator = undefined;
+    g0.sampling = .{ .temperature = 0.7 };
+    g0.generated_ids = .empty;
+    var g1: Generator = undefined;
+    g1.sampling = .{ .temperature = 0.7 };
+    g1.generated_ids = .empty;
+    const gens1 = [_]*const Generator{&g0};
+    const gens2 = [_]*const Generator{ &g0, &g1 };
+
+    const finite1 = [_]sampler.SamplingParams{.{ .temperature = 0.7 }};
+    try t.expect(sampleRowsBatchable(&gens1, &finite1));
+
+    const bad_params = [_]sampler.SamplingParams{
+        .{ .temperature = nan },
+        .{ .temperature = inf },
+        .{ .temperature = -inf },
+        .{ .temperature = 0.7, .top_p = nan },
+        .{ .temperature = 0.7, .top_p = inf },
+        .{ .temperature = 0.7, .min_p = nan },
+        .{ .temperature = 0.7, .min_p = -inf },
+    };
+    for (bad_params) |bad| {
+        const p1 = [_]sampler.SamplingParams{bad};
+        const p2 = [_]sampler.SamplingParams{ bad, bad };
+        try t.expect(!sampleRowsBatchable(&gens1, &p1));
+        try t.expect(!sampleRowsBatchable(&gens2, &p2));
+    }
 }
 
 test "cooler: sampleJoinedRows returns false when unplanned and true on empty rows" {
