@@ -14,7 +14,7 @@ pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, 
         log.err("deepseek_v41: model.safetensors.index.json does not list every routed expert (layout {s}); the download is incomplete\n", .{@tagName(config.expert_layout)});
         return error.ExpertLayoutUnsupported;
     }
-    return try source.loadResident(io, allocator, model_dir, .{ .dspark = arch.drafterOn(config), .vision = load_vision and config.has_vision });
+    return try source.loadResidentSliced(io, allocator, model_dir, .{ .dspark = arch.drafterOn(config), .vision = load_vision and config.has_vision }, config.tpSlicePlan());
 }
 
 /// Whether the pack ships the DSpark stages its drafter runs on.

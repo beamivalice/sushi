@@ -106,6 +106,7 @@ pub const GuardOutcome = union(enum) {
 pub const Target = struct {
     ctx: *anyopaque,
     push_token: *const fn (ctx: *anyopaque, token: u32) void,
+    push_token_logprob: ?*const fn (ctx: *anyopaque, token: u32, lp: ?generate_mod.TokenLogprob) void = null,
     publish_constraint_span: *const fn (ctx: *anyopaque, token_index: u32, byte_offset: u32) void,
 
     allocator: std.mem.Allocator,
@@ -126,8 +127,21 @@ pub const Target = struct {
 
     /// Emits `t` to the downstream output channel unless it duplicates a pre-streamed MTP handover token.
     pub fn pushToken(self: *Target, t: u32) void {
-        if (takeHandoverEcho(self.handover_token, t)) return;
-        self.push_token(self.ctx, t);
+        self.pushTokenWithLogprob(t, null);
+    }
+
+    /// Emits `t` and optional aligned logprob to the downstream output channel, freeing `lp_opt` if skipped or unhandled.
+    pub fn pushTokenWithLogprob(self: *Target, t: u32, lp_opt: ?generate_mod.TokenLogprob) void {
+        if (takeHandoverEcho(self.handover_token, t)) {
+            if (lp_opt) |lp| lp.deinit(self.allocator);
+            return;
+        }
+        if (self.push_token_logprob) |cb| {
+            cb(self.ctx, t, lp_opt);
+        } else {
+            if (lp_opt) |lp| lp.deinit(self.allocator);
+            self.push_token(self.ctx, t);
+        }
     }
 
     pub fn publishConstraintSpan(self: *Target, span: rp_mod.ConstraintSpan) void {
@@ -256,14 +270,18 @@ pub fn emitSpeculativeResult(target: *Target, gen: *Generator, result: ?Generato
 
 /// Emits the single token produced by `Generator.next()`, or finishes when `tok_opt == null`.
 pub fn emitSerialToken(target: *Target, gen: *Generator, tok_opt: ?u32, planner_force_plain: bool) EmitOutcome {
-    const t = tok_opt orelse return .{ .finish = finishFromGen(target, gen, "") };
+    const t = tok_opt orelse {
+        if (gen.takeLastLogprob()) |lp| lp.deinit(target.allocator);
+        return .{ .finish = finishFromGen(target, gen, "") };
+    };
+    const lp = gen.takeLastLogprob();
     gen.observeSerialTick();
     if (Planner.enabled()) {
         if (planner_force_plain) gen.mtp_planner_plain_ticks += 1;
         plannerOutputClock(target, gen);
     }
     emitConstraintBeforeToken(target, gen);
-    target.pushToken(t);
+    target.pushTokenWithLogprob(t, lp);
     if (t != 0) target.was_pad_only.* = false;
     target.setCompletionTokens(gen.completion_tokens);
     return .continue_gen;

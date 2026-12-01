@@ -228,15 +228,16 @@ pub fn handleCompletions(
     // `return_progress`: prompt processing progress chunks on the stream.
     const return_progress = req.returnProgress();
 
-    // Spec-decode flags (mirror chat-completions).
+    // Spec-decode flags (mirror chat-completions). Logprobs requires full exact per-token logits, so disable spec decode.
+    const top_logprobs: ?u32 = if (req.whole("logprobs")) |n| @intCast(n) else null;
     if (expert_stream_mod.mtpRefusal(config.expert_streaming, req.flag("enable_mtp") orelse false, lm.mtp != null)) |why| {
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", why, 400);
         return;
     }
     const spec_request = requestSpec(config, req, lm.dflash != null, lm.mtp != null, nativeMeasuredMoeHead(lm));
-    const enable_drafter = spec_request.drafter;
+    const enable_drafter = spec_request.drafter and top_logprobs == null;
     const allow_batch_mtp = spec_request.allow_batch_mtp;
-    var enable_mtp = spec_request.mtp;
+    var enable_mtp = spec_request.mtp and top_logprobs == null;
 
     // Log the request
     var max_tokens_desc_buf: [MAX_TOKENS_DESC_LEN]u8 = undefined;
@@ -286,12 +287,12 @@ pub fn handleCompletions(
     const eos_slice = requestEosSlice(config, req);
 
     if (is_stream) {
-        handleStreamingCompletion(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, req.flag("ignore_eos") orelse false, stop_sequences.items, model_name, include_usage, return_progress, enable_drafter, enable_mtp, allow_batch_mtp, cache_key, kv_quant_override, prompt == .ids, req_id) catch |err| {
+        handleStreamingCompletion(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, req.flag("ignore_eos") orelse false, stop_sequences.items, model_name, include_usage, return_progress, enable_drafter, enable_mtp, allow_batch_mtp, cache_key, kv_quant_override, prompt == .ids, req_id, top_logprobs) catch |err| {
             log.err("  -> streaming error: {}\n", .{err});
             sendGenerationError(allocator, stream, err, .completions) catch {};
         };
     } else {
-        handleNonStreamingCompletion(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, req.flag("ignore_eos") orelse false, stop_sequences.items, model_name, enable_drafter, enable_mtp, allow_batch_mtp, cache_key, kv_quant_override, prompt == .ids, req_id) catch |err| {
+        handleNonStreamingCompletion(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, req.flag("ignore_eos") orelse false, stop_sequences.items, model_name, enable_drafter, enable_mtp, allow_batch_mtp, cache_key, kv_quant_override, prompt == .ids, req_id, top_logprobs) catch |err| {
             log.err("  -> {s}\n", .{@errorName(err)});
             sendGenerationError(allocator, stream, err, .completions) catch {};
         };
@@ -374,6 +375,7 @@ fn handleNonStreamingCompletion(
     /// The prompt came as token ids, which are kept as sent (`SubmitParams.keep_ids`).
     prompt_is_ids: bool,
     req_id: u64,
+    top_logprobs: ?u32,
 ) !void {
     var timer = Stopwatch.init(stream.io);
 
@@ -383,7 +385,7 @@ fn handleNonStreamingCompletion(
     const use_drafter = spec.use_drafter;
 
     // Every failure class propagates to the surface's one error arm (`sendGenerationError`), shared with the streaming twin.
-    const result = try nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, false, false, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), null, &.{}, cache_key, .{}, kv_quant_override, stream, .{ .stops = stop_sequences, .completion_skip_special = skip_special, .keep_ids = prompt_is_ids }, null, req_id);
+    const result = try nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, false, false, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), null, &.{}, cache_key, .{}, kv_quant_override, stream, .{ .stops = stop_sequences, .completion_skip_special = skip_special, .keep_ids = prompt_is_ids, .top_logprobs = top_logprobs }, null, req_id);
     defer result.deinit(allocator);
 
     // Text completion is a raw continuation: FIM clients rely on exact
@@ -410,6 +412,13 @@ fn handleNonStreamingCompletion(
     const escaped_text = escaped.slice;
     defer if (escaped.owned) allocator.free(escaped.slice);
 
+    const logprobs_json = if (result.token_logprobs) |tlps| blk: {
+        const filtered = try filterLogprobsForCompletion(allocator, tok, tlps, skip_special, final_text.len, raw_text.len);
+        defer allocator.free(filtered);
+        break :blk try formatLogprobsObject(allocator, tok, filtered, 0);
+    } else try allocator.dupe(u8, "null");
+    defer allocator.free(logprobs_json);
+
     const timings_field = try completionTimingsField(allocator, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns);
     defer allocator.free(timings_field);
 
@@ -418,12 +427,13 @@ fn handleNonStreamingCompletion(
 
     // finish_reason always carries finish_details beside it.
     const response = try std.fmt.allocPrint(allocator,
-        \\{{"id":"cmpl-{d}","object":"text_completion","created":{d},"model":"{s}","system_fingerprint":"sushi","choices":[{{"index":0,"text":{s},"logprobs":null,"finish_reason":"{s}"{s}}}],"usage":{s}{s}}}
+        \\{{"id":"cmpl-{d}","object":"text_completion","created":{d},"model":"{s}","system_fingerprint":"sushi","choices":[{{"index":0,"text":{s},"logprobs":{s},"finish_reason":"{s}"{s}}}],"usage":{s}{s}}}
     , .{
         nextCompletionId(&server_state.completion_id_counter, nowMs(stream.io)),
         nowSecs(stream.io),
         model_name,
         escaped_text,
+        logprobs_json,
         finish_reason,
         finishDetailsField(finish_reason, result.finish_details),
         usage_obj,
@@ -432,6 +442,221 @@ fn handleNonStreamingCompletion(
     defer allocator.free(response);
 
     try sendResponse(stream, "200 OK", "application/json", response);
+}
+
+fn completeUtf8PrefixLen(bytes: []const u8) usize {
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const b0 = bytes[i];
+        if (b0 < 0x80) {
+            i += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(b0) catch {
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > bytes.len) {
+            var j: usize = i + 1;
+            while (j < bytes.len and bytes[j] >= 0x80 and bytes[j] <= 0xBF) : (j += 1) {}
+            if (j == bytes.len) return i;
+            i += 1;
+            continue;
+        }
+        if (std.unicode.utf8ValidateSlice(bytes[i .. i + seq_len])) {
+            i += seq_len;
+        } else {
+            i += 1;
+        }
+    }
+    return bytes.len;
+}
+
+/// Keep non-streaming logprobs synchronized with `completionText(..., skip_special)` and stop-sequence slicing.
+/// Mirrors streaming `completions.zig`: special tokens omitted by `skip_special` are skipped, and when
+/// `stop_sequences` cut `raw_text` to `final_text_len < raw_text_len`, only visible tokens whose decoded prefix
+/// starts strictly before `final_text_len` are retained.
+fn filterLogprobsForCompletion(
+    allocator: std.mem.Allocator,
+    tok: *const Tokenizer,
+    tlps: []const generate_mod.TokenLogprob,
+    skip_special: bool,
+    final_text_len: usize,
+    raw_text_len: usize,
+) ![]generate_mod.TokenLogprob {
+    if (final_text_len == 0 or tlps.len == 0) return allocator.alloc(generate_mod.TokenLogprob, 0);
+
+    var kept = std.ArrayList(generate_mod.TokenLogprob).empty;
+    defer kept.deinit(allocator);
+    var shown_ids = std.ArrayList(u32).empty;
+    defer shown_ids.deinit(allocator);
+
+    for (tlps) |lp| {
+        if (!completionShowsToken(tok, lp.token_id, skip_special)) continue;
+        try kept.append(allocator, lp);
+        try shown_ids.append(allocator, lp.token_id);
+    }
+
+    if (final_text_len < raw_text_len and kept.items.len > 1) {
+        var raw = std.ArrayList(u8).empty;
+        defer raw.deinit(allocator);
+        var cut_idx: usize = 1;
+        try tok.decodeAppend(allocator, shown_ids.items[0], &raw);
+        while (cut_idx < kept.items.len) : (cut_idx += 1) {
+            if (completeUtf8PrefixLen(raw.items) >= final_text_len) break;
+            try tok.decodeAppend(allocator, shown_ids.items[cut_idx], &raw);
+        }
+        kept.shrinkRetainingCapacity(cut_idx);
+    }
+
+    return kept.toOwnedSlice(allocator);
+}
+
+const CompletionStreamBuffer = struct {
+    const PendingLp = struct {
+        lp: generate_mod.TokenLogprob,
+        start: usize,
+    };
+
+    stop_gate: stop_seq_mod.Gate,
+    utf8_carry: std.ArrayList(u8) = .empty,
+    pending_lps: std.ArrayList(PendingLp) = .empty,
+    pending_bytes: usize = 0,
+
+    fn init(stops: []const []const u8) CompletionStreamBuffer {
+        return .{ .stop_gate = .{ .stops = stops } };
+    }
+
+    fn deinit(self: *CompletionStreamBuffer, allocator: std.mem.Allocator) void {
+        self.stop_gate.deinit(allocator);
+        self.utf8_carry.deinit(allocator);
+        for (self.pending_lps.items) |item| item.lp.deinit(allocator);
+        self.pending_lps.deinit(allocator);
+    }
+
+    fn hasHeld(self: *const CompletionStreamBuffer) bool {
+        return self.stop_gate.hasHeld() or self.utf8_carry.items.len > 0;
+    }
+
+    fn matched(self: *const CompletionStreamBuffer) bool {
+        return self.stop_gate.matched != null;
+    }
+
+    fn pushToken(
+        self: *CompletionStreamBuffer,
+        allocator: std.mem.Allocator,
+        tok: *const Tokenizer,
+        token_id: u32,
+        lp_opt: *?generate_mod.TokenLogprob,
+    ) ![]u8 {
+        const start = self.pending_bytes;
+        try tok.decodeAppend(allocator, token_id, &self.utf8_carry);
+        const complete_len = completeUtf8PrefixLen(self.utf8_carry.items);
+        if (lp_opt.*) |lp| {
+            try self.pending_lps.append(allocator, .{ .lp = lp, .start = start });
+            lp_opt.* = null;
+        }
+        self.pending_bytes += complete_len;
+        if (complete_len == 0) return allocator.alloc(u8, 0);
+        const piece = try allocator.dupe(u8, self.utf8_carry.items[0..complete_len]);
+        defer allocator.free(piece);
+        const rem = self.utf8_carry.items.len - complete_len;
+        if (rem > 0) std.mem.copyForwards(u8, self.utf8_carry.items[0..rem], self.utf8_carry.items[complete_len..]);
+        self.utf8_carry.shrinkRetainingCapacity(rem);
+        return self.stop_gate.push(allocator, piece);
+    }
+
+    fn finish(self: *CompletionStreamBuffer, allocator: std.mem.Allocator) ![]u8 {
+        if (self.utf8_carry.items.len == 0) return self.stop_gate.finish(allocator);
+        self.pending_bytes += self.utf8_carry.items.len;
+        const tail_raw = try allocator.dupe(u8, self.utf8_carry.items);
+        defer allocator.free(tail_raw);
+        self.utf8_carry.clearRetainingCapacity();
+        const p1 = try self.stop_gate.push(allocator, tail_raw);
+        defer allocator.free(p1);
+        if (self.stop_gate.matched != null) return allocator.dupe(u8, p1);
+        const p2 = try self.stop_gate.finish(allocator);
+        defer allocator.free(p2);
+        return std.mem.concat(allocator, u8, &.{ p1, p2 });
+    }
+
+    fn takeLogprobsJson(
+        self: *CompletionStreamBuffer,
+        allocator: std.mem.Allocator,
+        tok: *const Tokenizer,
+        emitted_len: usize,
+        text_offset: usize,
+    ) ![]u8 {
+        self.pending_bytes -|= emitted_len;
+        var n_emit: usize = 0;
+        while (n_emit < self.pending_lps.items.len and self.pending_lps.items[n_emit].start < emitted_len) : (n_emit += 1) {}
+        for (self.pending_lps.items[n_emit..]) |*item| item.start -|= emitted_len;
+        if (n_emit == 0) return allocator.dupe(u8, "null");
+
+        const slice = try allocator.alloc(generate_mod.TokenLogprob, n_emit);
+        defer {
+            for (slice) |lp| lp.deinit(allocator);
+            allocator.free(slice);
+        }
+        for (self.pending_lps.items[0..n_emit], 0..) |item, i| slice[i] = item.lp;
+        const rem = self.pending_lps.items.len - n_emit;
+        if (rem > 0) std.mem.copyForwards(PendingLp, self.pending_lps.items[0..rem], self.pending_lps.items[n_emit..]);
+        self.pending_lps.shrinkRetainingCapacity(rem);
+
+        return formatLogprobsObject(allocator, tok, slice, text_offset);
+    }
+};
+
+fn formatLogprobsObject(
+    allocator: std.mem.Allocator,
+    tok: *const Tokenizer,
+    tlps: []const generate_mod.TokenLogprob,
+    start_offset: usize,
+) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "{\"tokens\":[");
+    var offsets = try allocator.alloc(usize, tlps.len);
+    defer allocator.free(offsets);
+    var cur_off = start_offset;
+    for (tlps, 0..) |lp, i| {
+        if (i > 0) try out.append(allocator, ',');
+        const txt = try tok.decodeTokenForLogprobs(allocator, lp.token_id);
+        defer allocator.free(txt);
+        const esc = try jsonEscape(allocator, txt);
+        defer allocator.free(esc);
+        try out.appendSlice(allocator, esc);
+        offsets[i] = cur_off;
+        cur_off += txt.len;
+    }
+    try out.appendSlice(allocator, "],\"token_logprobs\":[");
+    for (tlps, 0..) |lp, i| {
+        if (i > 0) try out.append(allocator, ',');
+        const v: f64 = if (std.math.isFinite(lp.logprob)) (if (lp.logprob == 0.0) 0.0 else lp.logprob) else -1e9;
+        try out.print(allocator, "{d}", .{v});
+    }
+    try out.appendSlice(allocator, "],\"top_logprobs\":[");
+    for (tlps, 0..) |lp, i| {
+        if (i > 0) try out.append(allocator, ',');
+        try out.append(allocator, '{');
+        for (lp.top, 0..) |e, j| {
+            if (j > 0) try out.append(allocator, ',');
+            const key = try tok.decodeTokenForLogprobs(allocator, e.token_id);
+            defer allocator.free(key);
+            const esc = try jsonEscape(allocator, key);
+            defer allocator.free(esc);
+            const v: f64 = if (std.math.isFinite(e.logprob)) (if (e.logprob == 0.0) 0.0 else e.logprob) else -1e9;
+            try out.print(allocator, "{s}:{d}", .{ esc, v });
+        }
+        try out.append(allocator, '}');
+    }
+    try out.appendSlice(allocator, "],\"text_offset\":[");
+    for (offsets, 0..) |off, i| {
+        if (i > 0) try out.append(allocator, ',');
+        try out.print(allocator, "{d}", .{off});
+    }
+    try out.appendSlice(allocator, "]}");
+    return out.toOwnedSlice(allocator);
 }
 
 /// `,"timings":{...}` for a non-streaming completion, empty when nothing was timed. The same object a chat reply carries.
@@ -466,6 +691,7 @@ fn handleStreamingCompletion(
     /// The prompt came as token ids, which are kept as sent (`SubmitParams.keep_ids`).
     prompt_is_ids: bool,
     req_id: u64,
+    top_logprobs: ?u32,
 ) !void {
     const cmpl_id = nextCompletionId(&server_state.completion_id_counter, nowMs(stream.io));
     const created_ts = nowSecs(stream.io);
@@ -503,6 +729,7 @@ fn handleStreamingCompletion(
         .return_progress = return_progress,
         .cache_key = cache_key,
         .kv_quant_config = kv_quant_override,
+        .top_logprobs = top_logprobs,
     });
     var ts = StreamingTokenStream.initFromSlot(slot_handle.?, stream_mode, eos_token_ids);
 
@@ -524,18 +751,24 @@ fn handleStreamingCompletion(
         progress_sent_at = nowMsMonotonic(stream.io);
     }
 
-    var stop_gate = stop_seq_mod.Gate{ .stops = stop_sequences };
-    defer stop_gate.deinit(allocator);
+    var stream_buf = CompletionStreamBuffer.init(stop_sequences);
+    defer stream_buf.deinit(allocator);
     var tail_flush = false; // the generation ended: this turn delivers the gate's held tail
     var stopped = false;
     var client_gone = false;
+    var text_offset: usize = 0;
 
     while (true) {
         // A stop cut resolved on the previous token ends the turn here.
         if (stopped) break;
+        var tok_lp: ?generate_mod.TokenLogprob = null;
+        defer if (tok_lp) |lp| lp.deinit(allocator);
         const token_id: u32 = switch (try ts.nextOrIdle(allocator, Conn.STREAM_KEEPALIVE_MS)) {
-            .token => |t| t,
-            .done => if (stop_gate.hasHeld()) flush: {
+            .token => |t| blk: {
+                if (top_logprobs != null) tok_lp = ts.takeLastLogprob();
+                break :blk t;
+            },
+            .done => if (stream_buf.hasHeld()) flush: {
                 tail_flush = true;
                 break :flush 0;
             } else break,
@@ -601,17 +834,15 @@ fn handleStreamingCompletion(
             client_gone = true;
             break;
         }
-        const token_text = if (tail_flush) try stop_gate.finish(allocator) else blk: {
+        const token_text = if (tail_flush) try stream_buf.finish(allocator) else blk: {
             if (!completionShowsToken(tok, token_id, skip_special)) {
                 continue;
             }
-            const raw_decoded_c = try tok.decode(allocator, &[_]u32{token_id});
-            defer allocator.free(raw_decoded_c);
-            break :blk try stop_gate.push(allocator, raw_decoded_c);
+            break :blk try stream_buf.pushToken(allocator, tok, token_id, &tok_lp);
         };
         defer allocator.free(token_text);
 
-        stopped = stop_gate.matched != null;
+        stopped = stream_buf.matched();
         if (stopped) slot_handle.?.stop_hit.store(true, .release);
         if (token_text.len == 0) {
             if (stopped) break;
@@ -620,10 +851,13 @@ fn handleStreamingCompletion(
 
         const escaped = try jsonEscape(allocator, token_text);
         defer allocator.free(escaped);
-        // OpenAI sends `"logprobs":null` on every chunk, never an absent key.
+        const logprobs_json = try stream_buf.takeLogprobsJson(allocator, tok, token_text.len, text_offset);
+        defer allocator.free(logprobs_json);
+        text_offset += token_text.len;
+        // OpenAI sends `"logprobs":null` on every chunk when logprobs are not requested.
         const chunk = try std.fmt.allocPrint(allocator,
-            \\{{"id":"cmpl-{d}","object":"text_completion.chunk","created":{d},"model":"{s}","system_fingerprint":"sushi","choices":[{{"index":0,"text":{s},"logprobs":null,"finish_reason":null}}]}}
-        , .{ cmpl_id, created_ts, model_name, escaped });
+            \\{{"id":"cmpl-{d}","object":"text_completion.chunk","created":{d},"model":"{s}","system_fingerprint":"sushi","choices":[{{"index":0,"text":{s},"logprobs":{s},"finish_reason":null}}]}}
+        , .{ cmpl_id, created_ts, model_name, escaped, logprobs_json });
         defer allocator.free(chunk);
 
         logHttpSseData(chunk);
@@ -932,7 +1166,7 @@ test "completions return_progress keeps cache <= processed <= total and stays mo
     const t = try std.Thread.spawn(.{}, Driver.run, .{&driver});
     const prompt: [10]u32 = @splat('a');
     const eos = [_]u32{eos_id};
-    handleStreamingCompletion(a, &conn, &lm, &tok, &prompt, 8, .{}, &eos, true, &.{}, "m", false, true, false, false, false, 0, null, false, 9) catch |e| {
+    handleStreamingCompletion(a, &conn, &lm, &tok, &prompt, 8, .{}, &eos, true, &.{}, "m", false, true, false, false, false, 0, null, false, 9, null) catch |e| {
         t.join();
         _ = std.c.close(sv[0]);
         return e;
@@ -974,4 +1208,139 @@ test "completions return_progress keeps cache <= processed <= total and stays mo
     try testing.expect(progress_chunks >= 2);
     try testing.expectEqual(@as(i64, 15), last_total);
     try testing.expectEqual(@as(i64, 15), last_processed);
+}
+
+test "filterLogprobsForCompletion drops hidden special tokens and tokens past stop truncation" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const eos_id = tok.specialTokenId("<|im_end|>").?;
+    tok.flagged_specials = try arena_state.allocator().dupe(tokenizer_mod.FlaggedSpecial, &.{.{ .id = eos_id, .content = "<|im_end|>" }});
+
+    const ids = [_]u32{ 'a', 'b', 'S', 'T', eos_id };
+    var tlps = [_]generate_mod.TokenLogprob{
+        .{ .token_id = 'a', .logprob = -0.1, .top = &.{} },
+        .{ .token_id = 'b', .logprob = -0.2, .top = &.{} },
+        .{ .token_id = 'S', .logprob = -0.3, .top = &.{} },
+        .{ .token_id = 'T', .logprob = -0.4, .top = &.{} },
+        .{ .token_id = eos_id, .logprob = -0.5, .top = &.{} },
+    };
+
+    const raw = try completionText(a, &tok, &ids, true);
+    defer a.free(raw);
+    try testing.expectEqualStrings("abST", raw);
+
+    // Full output with skip_special=true drops the trailing special token.
+    const full_kept = try filterLogprobsForCompletion(a, &tok, &tlps, true, raw.len, raw.len);
+    defer a.free(full_kept);
+    try testing.expectEqual(@as(usize, 4), full_kept.len);
+    try testing.expectEqual(@as(u32, 'a'), full_kept[0].token_id);
+    try testing.expectEqual(@as(u32, 'T'), full_kept[3].token_id);
+
+    // Stop sequence "ST" cuts at index 2 -> keeps only "ab" logprobs.
+    const stop_kept = try filterLogprobsForCompletion(a, &tok, &tlps, true, 2, raw.len);
+    defer a.free(stop_kept);
+    try testing.expectEqual(@as(usize, 2), stop_kept.len);
+    try testing.expectEqual(@as(u32, 'a'), stop_kept[0].token_id);
+    try testing.expectEqual(@as(u32, 'b'), stop_kept[1].token_id);
+
+    const obj = try formatLogprobsObject(a, &tok, stop_kept, 0);
+    defer a.free(obj);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, obj, .{});
+    defer parsed.deinit();
+    const tokens_arr = parsed.value.object.get("tokens").?.array.items;
+    try testing.expectEqual(@as(usize, 2), tokens_arr.len);
+    try testing.expectEqualStrings("a", tokens_arr[0].string);
+    try testing.expectEqualStrings("b", tokens_arr[1].string);
+
+    // Stop match at byte 0 keeps zero logprobs.
+    const empty_kept = try filterLogprobsForCompletion(a, &tok, &tlps, true, 0, raw.len);
+    defer a.free(empty_kept);
+    try testing.expectEqual(@as(usize, 0), empty_kept.len);
+}
+
+test "CompletionStreamBuffer preserves logprobs across stop_gate buffering, EOS tail flush, and split UTF-8" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+
+    // 1. Partial stop prefix "ST" (of "STOP") buffered then flushed by "x" emits all 3 logprobs in order.
+    {
+        var sb = CompletionStreamBuffer.init(&.{"STOP"});
+        defer sb.deinit(a);
+        var lp0: ?generate_mod.TokenLogprob = .{ .token_id = 'S', .logprob = -0.1, .top = &.{} };
+        const t0 = try sb.pushToken(a, &tok, 'S', &lp0);
+        defer a.free(t0);
+        try testing.expectEqual(@as(usize, 0), t0.len);
+        try testing.expect(lp0 == null);
+
+        var lp1: ?generate_mod.TokenLogprob = .{ .token_id = 'T', .logprob = -0.2, .top = &.{} };
+        const t1 = try sb.pushToken(a, &tok, 'T', &lp1);
+        defer a.free(t1);
+        try testing.expectEqual(@as(usize, 0), t1.len);
+
+        var lp2: ?generate_mod.TokenLogprob = .{ .token_id = 'x', .logprob = -0.3, .top = &.{} };
+        const t2 = try sb.pushToken(a, &tok, 'x', &lp2);
+        defer a.free(t2);
+        try testing.expectEqualStrings("STx", t2);
+
+        const json_s = try sb.takeLogprobsJson(a, &tok, t2.len, 5);
+        defer a.free(json_s);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, json_s, .{});
+        defer parsed.deinit();
+        const toks = parsed.value.object.get("tokens").?.array.items;
+        const offs = parsed.value.object.get("text_offset").?.array.items;
+        try testing.expectEqual(@as(usize, 3), toks.len);
+        try testing.expectEqualStrings("S", toks[0].string);
+        try testing.expectEqualStrings("T", toks[1].string);
+        try testing.expectEqualStrings("x", toks[2].string);
+        try testing.expectEqual(@as(i64, 5), offs[0].integer);
+        try testing.expectEqual(@as(i64, 6), offs[1].integer);
+        try testing.expectEqual(@as(i64, 7), offs[2].integer);
+    }
+
+    // 2. Partial stop prefix held until EOS tail_flush preserves held logprobs instead of null.
+    {
+        var sb = CompletionStreamBuffer.init(&.{"STOP"});
+        defer sb.deinit(a);
+        var lp0: ?generate_mod.TokenLogprob = .{ .token_id = 'S', .logprob = -0.4, .top = &.{} };
+        const t0 = try sb.pushToken(a, &tok, 'S', &lp0);
+        defer a.free(t0);
+        try testing.expectEqual(@as(usize, 0), t0.len);
+        try testing.expect(sb.hasHeld());
+
+        const tail = try sb.finish(a);
+        defer a.free(tail);
+        try testing.expectEqualStrings("S", tail);
+        const json_s = try sb.takeLogprobsJson(a, &tok, tail.len, 0);
+        defer a.free(json_s);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, json_s, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(@as(usize, 1), parsed.value.object.get("tokens").?.array.items.len);
+    }
+
+    // 3. Split multi-byte UTF-8 sequence (0xC3, 0xA9 = "é") holds incomplete lead byte then flushes cleanly with both logprobs.
+    {
+        var sb = CompletionStreamBuffer.init(&.{});
+        defer sb.deinit(a);
+        var lp0: ?generate_mod.TokenLogprob = .{ .token_id = 0xC3, .logprob = -0.5, .top = &.{} };
+        const t0 = try sb.pushToken(a, &tok, 0xC3, &lp0);
+        defer a.free(t0);
+        try testing.expectEqual(@as(usize, 0), t0.len);
+        try testing.expect(sb.hasHeld());
+
+        var lp1: ?generate_mod.TokenLogprob = .{ .token_id = 0xA9, .logprob = -0.6, .top = &.{} };
+        const t1 = try sb.pushToken(a, &tok, 0xA9, &lp1);
+        defer a.free(t1);
+        try testing.expectEqualStrings("\xc3\xa9", t1);
+        const json_s = try sb.takeLogprobsJson(a, &tok, t1.len, 0);
+        defer a.free(json_s);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, json_s, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(@as(usize, 2), parsed.value.object.get("tokens").?.array.items.len);
+    }
 }

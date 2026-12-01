@@ -416,26 +416,35 @@ pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig
         }
         log.warn("Warmup failed ({s}: {s}); continuing without it — first request may be slow.\n", .{ @errorName(err), latchedCause(&cause) });
     };
+    const tp = @import("tp.zig");
     const warmup_ns: u64 = @intCast(warmup_start.untilNow(io, .awake).nanoseconds);
     log.info("Warmup complete ({d} ms).\n", .{warmup_ns / std.time.ns_per_ms});
-    if (verify_cap) |cap| arch_load.warmVerify(config, xfm, cap, kv) catch |err| {
-        var cause: [512]u8 = undefined;
-        if (on_engine) {
-            log.err("[spec-warmup] failed ({s}: {s}); a load on Sushi Cooler does not serve without it\n", .{ @errorName(err), latchedCause(&cause) });
-            return err;
+    if (tp.on() and tp.isFollower()) {
+        if (comptime @hasField(@import("arch/registry.zig").Arch, "dsv41")) {
+            if (xfm.arch == .dsv41) try @import("dsv41/dsv41_serving.zig").followUntilWarmDone(xfm);
         }
-        log.warn("[spec-warmup] failed ({s}: {s}); the first round at each width pays its kernel compile inside the round.\n", .{ @errorName(err), latchedCause(&cause) });
-    };
-    arch_load.warmSpec(io, config, xfm, aux_head, kv);
+    } else {
+        if (verify_cap) |cap| arch_load.warmVerify(config, xfm, cap, kv) catch |err| {
+            var cause: [512]u8 = undefined;
+            if (on_engine) {
+                log.err("[spec-warmup] failed ({s}: {s}); a load on Sushi Cooler does not serve without it\n", .{ @errorName(err), latchedCause(&cause) });
+                return err;
+            }
+            log.warn("[spec-warmup] failed ({s}: {s}); the first round at each width pays its kernel compile inside the round.\n", .{ @errorName(err), latchedCause(&cause) });
+        };
+        arch_load.warmSpec(io, config, xfm, aux_head, kv);
+        if (!on_engine) return;
+        // The served warm runs to make pipelines: a manifest that holds the marker of a warm that ran whole under this load's
+        // shape has made every one, and the warm skips its requests (`cooler_warm.warmServed`); a request that compiles one
+        // late writes it in for the next load.
+        @import("cooler_warm.zig").warmServed(io, a, xfm, generate_mod.MtpHeadRef.fromModel(xfm, verify_cap != null, aux_head)) catch |err| {
+            var cause: [512]u8 = undefined;
+            log.err("[warm] a served request failed ({s}: {s}); a load on Sushi Cooler does not serve without it\n", .{ @errorName(err), latchedCause(&cause) });
+            return err;
+        };
+        if (tp.on() and tp.isLead()) try tp.lead(.warm, .{ .arg = 1 }, &.{});
+    }
     if (!on_engine) return;
-    // The served warm runs to make pipelines: a manifest that holds the marker of a warm that ran whole under this load's
-    // shape has made every one, and the warm skips its requests (`cooler_warm.warmServed`); a request that compiles one
-    // late writes it in for the next load.
-    @import("cooler_warm.zig").warmServed(io, a, xfm, generate_mod.MtpHeadRef.fromModel(xfm, verify_cap != null, aux_head)) catch |err| {
-        var cause: [512]u8 = undefined;
-        log.err("[warm] a served request failed ({s}: {s}); a load on Sushi Cooler does not serve without it\n", .{ @errorName(err), latchedCause(&cause) });
-        return err;
-    };
     @import("arch/cooler.zig").planLoad(xfm) catch |err| {
         var cause: [512]u8 = undefined;
         log.err("[plan] the load's plans were not built ({s}: {s}); a load on the static bill does not serve without them\n", .{ @errorName(err), latchedCause(&cause) });
@@ -4589,6 +4598,35 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         if (shortfall > 0) _ = cedeDonorsIdleOnly(sch, params.entry.id, &txn, shortfall);
     }
     try openLedger(params.config, xfm_ptr, txn.engine_before, params.warmup_eager, if (txn.vision_ptr) |v| if (v.tower) |*tw| tw else null else null);
+
+    // Initialize zero-MLX direct Zig JACCL RDMA AFTER openLedger (ledger/plans settled) and BEFORE warmLoadWith.
+    const tp = @import("tp.zig");
+    try tp.setConfig(sch.allocator, .{
+        .rank = params.config.tp_rank,
+        .world_size = params.config.tp_size,
+        .coordinator = params.config.tp_coord,
+        .ibv_devices = params.config.ibv_devices,
+    });
+    try tp.init(sch.allocator);
+    errdefer if (tp.on()) tp.deinit();
+
+    // Synchronize per-rank openLedger static_prefill_chunk before warmLoadWith so all ranks
+    // run identical warmWide/warmAllAt collective sequences with leadSuppressed=true.
+    if (tp.on() and xfm_ptr.config.static_prefill_chunk > 0) {
+        const local_chunk = xfm_ptr.config.static_prefill_chunk;
+        const synced_chunk = try tp.minU32(local_chunk);
+        if (synced_chunk > 0 and synced_chunk != local_chunk) {
+            log.info("[tp] synchronized static_prefill_chunk {d} -> {d} across {d} ranks\n", .{ local_chunk, synced_chunk, tp.size });
+            xfm_ptr.config.static_prefill_chunk = synced_chunk;
+            xfm_ptr.config.pinned_prefill_chunk = synced_chunk;
+            if (params.config.static_ledger) |led| {
+                if (bills.ledgerTermsAt(params.config, bills.defaultKvBits(params.config), synced_chunk)) |terms| {
+                    led.terms = terms;
+                }
+            }
+            try @import("arch/cooler.zig").planLoad(xfm_ptr);
+        }
+    }
 
     // Eager warmup: faults weight pages + compiles the decode-path kernels
     // on this thread's stream. ~600-900 ms at boot but the first user request

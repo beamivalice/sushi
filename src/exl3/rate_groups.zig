@@ -1289,10 +1289,10 @@ const REDUCE_FUSED_TAIL =
     \\  b2 += vals[uint(TOPK) * 128u + lane + 64u] * w1;
     \\  b3 += vals[uint(TOPK) * 128u + lane + 96u] * w1;
     \\  const size_t yb = (size_t)row * (size_t)(ODIM) + base;
-    \\  y[yb + lane] = T(float(T(a0)) + float(ST(b0)));
-    \\  y[yb + lane + 32u] = T(float(T(a1)) + float(ST(b1)));
-    \\  y[yb + lane + 64u] = T(float(T(a2)) + float(ST(b2)));
-    \\  y[yb + lane + 96u] = T(float(T(a3)) + float(ST(b3)));
+    \\  y[yb + lane] = OutT(float(T(a0)) + float(ST(b0)));
+    \\  y[yb + lane + 32u] = OutT(float(T(a1)) + float(ST(b1)));
+    \\  y[yb + lane + 64u] = OutT(float(T(a2)) + float(ST(b2)));
+    \\  y[yb + lane + 96u] = OutT(float(T(a3)) + float(ST(b3)));
     \\}
 ;
 
@@ -1330,7 +1330,7 @@ const REDUCE_EXPAND_STORE: [:0]const u8 =
     \\}
 ;
 
-pub const REDUCE_EXPAND_SOURCE: [:0]const u8 = kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(REDUCE_FUSED_SOURCE, "const float scv = 0.08838834764831845f;", REDUCE_EXPAND_PREFETCH ++ "const float scv = 0.08838834764831845f;"), "y[yb + lane] = T(float(T(a0)) + float(ST(b0)));", REDUCE_EXPAND_STORE), "y[yb + lane + 32u] = T(float(T(a1)) + float(ST(b1)));", ""), "y[yb + lane + 64u] = T(float(T(a2)) + float(ST(b2)));", ""), "y[yb + lane + 96u] = T(float(T(a3)) + float(ST(b3)));", "");
+pub const REDUCE_EXPAND_SOURCE: [:0]const u8 = kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(REDUCE_FUSED_SOURCE, "const float scv = 0.08838834764831845f;", REDUCE_EXPAND_PREFETCH ++ "const float scv = 0.08838834764831845f;"), "y[yb + lane] = OutT(float(T(a0)) + float(ST(b0)));", REDUCE_EXPAND_STORE), "y[yb + lane + 32u] = OutT(float(T(a1)) + float(ST(b1)));", ""), "y[yb + lane + 64u] = OutT(float(T(a2)) + float(ST(b2)));", ""), "y[yb + lane + 96u] = OutT(float(T(a3)) + float(ST(b3)));", "");
 
 /// One for MLX's streams and one for the engine's: an array belongs to the side that made it.
 var unit_score: @import("side_cache.zig").SideCache(void, 1) = .{};
@@ -1359,6 +1359,9 @@ const Redo = struct { part: mlx.mlx_array, at: mlx.mlx_array };
 fn reduceFused(s: mlx.mlx_stream, down: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, sdown: mlx.mlx_array, se: SharedExpert, rows: c_int, topk: c_int, out_dtype: mlx.mlx_dtype, expand: ?StreamExpand, redo: ?Redo, shared_nsplit: c_int) !mlx.mlx_array {
     if (topk < 1 or topk > kernels.REDUCE_MAX_TOPK - 1) return error.BadExl3Shape;
     const xdt = if (expand) |e| mlx.mlx_array_dtype(e.x) else out_dtype;
+    // Accumulate routed sum in f32 before casting to bf16 output so the fused kernel is bit-exact
+    // to emitting f32 and running a separate astype(..., bf16) kernel.
+    const acc_dt: mlx.mlx_dtype = if (expand == null and out_dtype == .bfloat16) .float32 else out_dtype;
     const key: ReduceKey = .{ .hidden = rb.hidden, .rows = rows, .topk = topk, .out_dtype = out_dtype, .shared_nsplit = shared_nsplit, .expand_dt = if (expand != null) xdt else null };
     const cfg = fused_reduce_cfgs.get(key) orelse blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
@@ -1367,9 +1370,13 @@ fn reduceFused(s: mlx.mlx_stream, down: mlx.mlx_array, rb: *const Ragged, slots:
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &sh, if (expand == null and rows == 1) 1 else 2, xdt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * (topk + 1) * @divExact(rb.hidden, 128), rows, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32 * (topk + 1), 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out_dtype));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", acc_dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "ST", .bfloat16));
-        if (expand != null) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "XT", xdt));
+        if (expand != null) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "XT", xdt));
+        } else {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutT", out_dtype));
+        }
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ODIM", rb.hidden));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOPK", topk));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "S_DOWN_NSPLIT", shared_nsplit));
@@ -1474,7 +1481,7 @@ pub fn moeDecodeClampedSharedFusedKeep(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
         .sdec = se.dec,
         .sn = sr.n,
         .coop = false,
-        .b_first = fused_shared_first orelse true,
+        .b_first = fused_shared_first orelse shared_nax,
         .shared_nax = shared_nax,
         .shared_nsplit = shared_pair_nsplit,
     };
@@ -1808,7 +1815,7 @@ fn gatedFold(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.m
 /// otherwise re-derives its slice of the input and of the SwiGLU mid, which the two extra dispatches cost less than.
 fn preparedOn(rb: *const Ragged) bool {
     if (prepared_force) |v| return v;
-    return rb.hidden == 5120 and rb.inter == 2304;
+    return rb.hidden == 5120 and rb.inter >= 512 and @rem(rb.inter, 128) == 0;
 }
 
 /// `preparedOn` for standalone `moeDecodeClamped`: also enables prepared + expert-grouped decode for multi-row
@@ -1816,7 +1823,7 @@ fn preparedOn(rb: *const Ragged) bool {
 /// deduplication across concurrent/speculative rows cut routed expert memory traffic.
 fn preparedOnRows(rb: *const Ragged, rows: c_int) bool {
     if (prepared_force) |v| return v;
-    if (rb.hidden == 5120 and rb.inter == 2304) return true;
+    if (rb.hidden == 5120 and rb.inter >= 512 and @rem(rb.inter, 128) == 0) return true;
     return rows >= 2 and rb.hidden >= 1536 and rb.inter >= 1536 and @rem(rb.hidden, 128) == 0 and @rem(rb.inter, 128) == 0;
 }
 
@@ -2897,7 +2904,7 @@ pub const SHARED_PREPARE_SOURCE: [:0]const u8 = kernels.metalReplaceFound(
 
 /// `REDUCE_FUSED_SOURCE` over a sorted down plane: the routed slot's row is `inverse[slot]`, and the sum is the f32 add
 /// of the routed bf16 sum and the shared bf16 result, stored f32 (the add the forward makes after both).
-const PREFILL_REDUCE_SOURCE: [:0]const u8 = kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(REDUCE_FUSED_PREFILL_BASE, "const size_t xb = (size_t)slot * (size_t)(ODIM) + base;", "const size_t xb = (own ? (size_t)slot : (size_t)inverse[slot]) * (size_t)(ODIM) + base;"), "y[yb + lane] = T(float(T(a0)) + float(ST(b0)));", "y[yb + lane] = float(T(a0)) + float(ST(b0));"), "y[yb + lane + 32u] = T(float(T(a1)) + float(ST(b1)));", "y[yb + lane + 32u] = float(T(a1)) + float(ST(b1));"), "y[yb + lane + 64u] = T(float(T(a2)) + float(ST(b2)));", "y[yb + lane + 64u] = float(T(a2)) + float(ST(b2));"), "y[yb + lane + 96u] = T(float(T(a3)) + float(ST(b3)));", "y[yb + lane + 96u] = float(T(a3)) + float(ST(b3));");
+const PREFILL_REDUCE_SOURCE: [:0]const u8 = kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(REDUCE_FUSED_PREFILL_BASE, "const size_t xb = (size_t)slot * (size_t)(ODIM) + base;", "const size_t xb = (own ? (size_t)slot : (size_t)inverse[slot]) * (size_t)(ODIM) + base;"), "y[yb + lane] = OutT(float(T(a0)) + float(ST(b0)));", "y[yb + lane] = float(T(a0)) + float(ST(b0));"), "y[yb + lane + 32u] = OutT(float(T(a1)) + float(ST(b1)));", "y[yb + lane + 32u] = float(T(a1)) + float(ST(b1));"), "y[yb + lane + 64u] = OutT(float(T(a2)) + float(ST(b2)));", "y[yb + lane + 64u] = float(T(a2)) + float(ST(b2));"), "y[yb + lane + 96u] = OutT(float(T(a3)) + float(ST(b3)));", "y[yb + lane + 96u] = float(T(a3)) + float(ST(b3));");
 
 /// `PREFILL_REDUCE_SOURCE` reading a routed row from the plane of its rate group (`inner0..`),
 /// zeroing sentinel slots (`eid >= svh_shape[0]`) so masked picks never read OOB or fold NaN.
@@ -4077,6 +4084,16 @@ fn sharedFusedCase(t: std.mem.Allocator, s: mlx.mlx_stream, f: *const Fixture, s
                 try std.testing.expectEqualSlices(u8, ref_fused, got_bytes);
             }
         }
+        // OutT=.bfloat16 must match f32 fused reduce followed by bf16 cast bit for bit.
+        const got_bf = (try moeDecodeClampedSharedFused(s, xb, &f.rb, f.slots, f.scores, f.topk(), .bfloat16, v.expert, limit)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(got_bf);
+        const want_bf = try cast(s, got, .bfloat16);
+        defer _ = mlx.mlx_array_free(want_bf);
+        var cgb = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cgb);
+        var cwb = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cwb);
+        try std.testing.expectEqualSlices(u8, try bytesOf(s, want_bf, &cwb), try bytesOf(s, got_bf, &cgb));
     }
     if (opts.with_expand) try expandedReduceCase(t, s, f, se, limit, dec, if (nax_active) ref_fused else want_bytes, hidden, rows, seed);
 }

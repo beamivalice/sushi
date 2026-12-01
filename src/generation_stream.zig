@@ -352,6 +352,8 @@ const StopSpec = struct {
     completion_skip_special: ?bool = null,
     /// The client sent the prompt as token ids (`SubmitParams.keep_ids`).
     keep_ids: bool = false,
+    /// Per-token top-k logprobs requested (`/v1/completions` `logprobs`); null = disabled.
+    top_logprobs: ?u32 = null,
 };
 
 /// Feeds the stream path's `Gate` token by token. The answer is still cut by `stop_sequences.earliest`
@@ -622,6 +624,7 @@ pub fn nonStreamingViaScheduler(
         .mrope_delta = mrope.delta,
         .kv_quant_config = kv_quant_override,
         .may_continue = thought != null and server_state.continueAfterThought(),
+        .top_logprobs = stop.top_logprobs,
     };
     const slot = try sch.submit(params);
     defer sch.complete(slot);
@@ -709,6 +712,29 @@ pub fn nonStreamingViaScheduler(
         }
     }
 
+    var token_logprobs: ?[]generate_mod.TokenLogprob = null;
+    errdefer if (token_logprobs) |tlps| {
+        for (tlps) |lp| lp.deinit(allocator);
+        allocator.free(tlps);
+    };
+    if (stop.top_logprobs != null) {
+        const list = try allocator.alloc(generate_mod.TokenLogprob, emit_ids.len);
+        var filled: usize = 0;
+        errdefer {
+            for (list[0..filled]) |lp| lp.deinit(allocator);
+            allocator.free(list);
+        }
+        for (0..emit_ids.len) |i| {
+            list[i] = (try slot.takeLogprob(i, allocator)) orelse .{
+                .token_id = emit_ids[i],
+                .logprob = 0.0,
+                .top = try allocator.alloc(generate_mod.LogprobEntry, 0),
+            };
+            filled += 1;
+        }
+        token_logprobs = list;
+    }
+
     return .{
         .text = text,
         .token_ids = token_ids,
@@ -724,6 +750,7 @@ pub fn nonStreamingViaScheduler(
         .constraint_payload_byte = constraint_payload_byte,
         .restore_ns = slot.restore_ns,
         .spec_mode = slot.spec_mode,
+        .token_logprobs = token_logprobs,
     };
 }
 
@@ -1050,6 +1077,8 @@ pub const StreamingTokenStream = struct {
     /// The slot's prefill progress wakes this reader (`return_progress`): an idle with nothing to read may be a
     /// chunk's store, so it re-reads the numbers instead of waiting out the keepalive.
     progress_wake: bool = false,
+    /// Last popped token's logprobs (when `slot.top_logprobs != null`).
+    last_logprob: ?generate_mod.TokenLogprob = null,
 
     const ThoughtArm = struct {
         sch: *scheduler_mod.Scheduler,
@@ -1083,6 +1112,10 @@ pub const StreamingTokenStream = struct {
     }
 
     pub fn deinit(self: *StreamingTokenStream, allocator: std.mem.Allocator) void {
+        if (self.last_logprob) |lp| {
+            lp.deinit(allocator);
+            self.last_logprob = null;
+        }
         self.pending_buf.deinit(allocator);
         if (self.thought) |*t| {
             t.ids.deinit(allocator);
@@ -1180,6 +1213,12 @@ pub const StreamingTokenStream = struct {
     /// after `timeout_ms` with no progress so the caller can poll the peer
     /// socket and emit SSE keepalives during long prefills. The local-
     /// generator path computes synchronously and never idles.
+    pub fn takeLastLogprob(self: *StreamingTokenStream) ?generate_mod.TokenLogprob {
+        const lp = self.last_logprob;
+        self.last_logprob = null;
+        return lp;
+    }
+
     pub fn nextOrIdle(self: *StreamingTokenStream, allocator: std.mem.Allocator, timeout_ms: i64) !NextOrIdle {
         while (self.slot) |s| {
             if (self.thought) |*t| if (t.bridge_at < t.bridge.len) {
@@ -1190,6 +1229,10 @@ pub const StreamingTokenStream = struct {
             const nr = (if (self.progress_wake) s.waitNextProgressTimeout(timeout_ms) else s.waitNextTimeout(timeout_ms)) orelse return .idle;
             switch (nr) {
                 .token => |t| {
+                    if (s.top_logprobs != null) {
+                        if (self.last_logprob) |old| old.deinit(allocator);
+                        self.last_logprob = try s.takeLogprob(self.delivered, allocator);
+                    }
                     self.delivered += 1;
                     if (self.thought) |*th| if (th.first == null) try th.ids.append(allocator, t);
                     return .{ .token = t };

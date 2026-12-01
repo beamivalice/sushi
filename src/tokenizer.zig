@@ -162,6 +162,8 @@ pub const Tokenizer = struct {
     /// perfectly legitimate output). Content slices borrow `string_pool` or
     /// `parsed_json`'s arena; the slice itself is owned and freed in deinit.
     flagged_specials: []const FlaggedSpecial = &.{},
+    /// All added_tokens sorted by `id` (raw `content` overrides byte-level BPE string in `decodeTokenForLogprobs`).
+    added_tokens: []const FlaggedSpecial = &.{},
 
     /// The special-token matcher, built once at load (`indexSpecials`). A tokenizer whose specials changed after
     /// (a test that adds one by hand) gets a matcher built for each encode instead.
@@ -214,6 +216,8 @@ pub const Tokenizer = struct {
         // hand (e.g., the test-only constructors).
         if (self.flagged_specials.len > 0) self.allocator.free(self.flagged_specials);
         self.flagged_specials = &.{};
+        if (self.added_tokens.len > 0) self.allocator.free(self.added_tokens);
+        self.added_tokens = &.{};
         self.freeLoadIndexes();
         self.added_ids.deinit(self.allocator);
         if (self.borrowed_strings or self.parsed_json != null) {
@@ -588,6 +592,120 @@ pub const Tokenizer = struct {
             }
             i = end;
         }
+    }
+
+    /// Decode a single token ID for OpenAI `logprobs.top_logprobs` keys, matching Python `api-kld.py`:
+    /// 1. `added_tokens` return their raw `content` verbatim (no byte-level reverse map).
+    /// 2. Regular vocab entries map codepoints through `unicode_to_byte`, then decode UTF-8 with U+FFFD replacement
+    ///    for maximal ill-formed subsequences; if any codepoint is absent from `unicode_to_byte`, returns raw token text.
+    pub fn decodeTokenForLogprobs(self: *const Tokenizer, allocator: std.mem.Allocator, id: u32) ![]u8 {
+        if (findAddedToken(self.added_tokens, id)) |raw| {
+            return allocator.dupe(u8, raw);
+        }
+        const tok_str = self.id_to_token.get(id) orelse return std.fmt.allocPrint(allocator, "<unk:{d}>", .{id});
+
+        var raw_bytes = std.ArrayList(u8).empty;
+        defer raw_bytes.deinit(allocator);
+        var i: usize = 0;
+        var all_mapped = true;
+        while (i < tok_str.len) {
+            const cp_len = std.unicode.utf8ByteSequenceLength(tok_str[i]) catch {
+                all_mapped = false;
+                break;
+            };
+            if (i + cp_len > tok_str.len) {
+                all_mapped = false;
+                break;
+            }
+            const cp = utf8_seq.decode(tok_str[i .. i + cp_len]) orelse {
+                all_mapped = false;
+                break;
+            };
+            if (self.unicode_to_byte.get(cp)) |byte| {
+                try raw_bytes.append(allocator, byte);
+            } else {
+                all_mapped = false;
+                break;
+            }
+            i += cp_len;
+        }
+        if (!all_mapped) return allocator.dupe(u8, tok_str);
+        return utf8ReplaceAlloc(allocator, raw_bytes.items);
+    }
+
+    fn findAddedToken(added: []const FlaggedSpecial, id: u32) ?[]const u8 {
+        var lo: usize = 0;
+        var hi: usize = added.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const cur = added[mid].id;
+            if (cur == id) return added[mid].content;
+            if (cur < id) lo = mid + 1 else hi = mid;
+        }
+        return null;
+    }
+
+    /// Decode arbitrary bytes to valid UTF-8, substituting U+FFFD (`\xef\xbf\xbd`) for each maximal ill-formed subpart
+    /// (matches Python 3 `bytes.decode("utf-8", "replace")`).
+    pub fn utf8ReplaceAlloc(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
+        const fffd = "\xef\xbf\xbd";
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(allocator);
+        var i: usize = 0;
+        while (i < bytes.len) {
+            const b0 = bytes[i];
+            if (b0 < 0x80) {
+                try out.append(allocator, b0);
+                i += 1;
+            } else if (b0 >= 0xC2 and b0 <= 0xDF) {
+                if (i + 1 < bytes.len and bytes[i + 1] >= 0x80 and bytes[i + 1] <= 0xBF) {
+                    try out.appendSlice(allocator, bytes[i .. i + 2]);
+                    i += 2;
+                } else {
+                    try out.appendSlice(allocator, fffd);
+                    i += 1;
+                }
+            } else if (b0 >= 0xE0 and b0 <= 0xEF) {
+                const b1_lo: u8 = if (b0 == 0xE0) 0xA0 else 0x80;
+                const b1_hi: u8 = if (b0 == 0xED) 0x9F else 0xBF;
+                if (i + 1 < bytes.len and bytes[i + 1] >= b1_lo and bytes[i + 1] <= b1_hi) {
+                    if (i + 2 < bytes.len and bytes[i + 2] >= 0x80 and bytes[i + 2] <= 0xBF) {
+                        try out.appendSlice(allocator, bytes[i .. i + 3]);
+                        i += 3;
+                    } else {
+                        try out.appendSlice(allocator, fffd);
+                        i += 2;
+                    }
+                } else {
+                    try out.appendSlice(allocator, fffd);
+                    i += 1;
+                }
+            } else if (b0 >= 0xF0 and b0 <= 0xF4) {
+                const b1_lo: u8 = if (b0 == 0xF0) 0x90 else 0x80;
+                const b1_hi: u8 = if (b0 == 0xF4) 0x8F else 0xBF;
+                if (i + 1 < bytes.len and bytes[i + 1] >= b1_lo and bytes[i + 1] <= b1_hi) {
+                    if (i + 2 < bytes.len and bytes[i + 2] >= 0x80 and bytes[i + 2] <= 0xBF) {
+                        if (i + 3 < bytes.len and bytes[i + 3] >= 0x80 and bytes[i + 3] <= 0xBF) {
+                            try out.appendSlice(allocator, bytes[i .. i + 4]);
+                            i += 4;
+                        } else {
+                            try out.appendSlice(allocator, fffd);
+                            i += 3;
+                        }
+                    } else {
+                        try out.appendSlice(allocator, fffd);
+                        i += 2;
+                    }
+                } else {
+                    try out.appendSlice(allocator, fffd);
+                    i += 1;
+                }
+            } else {
+                try out.appendSlice(allocator, fffd);
+                i += 1;
+            }
+        }
+        return out.toOwnedSlice(allocator);
     }
 
     /// Decode token IDs to text.
@@ -1250,6 +1368,8 @@ fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: []co
 
     var flagged = std.ArrayList(FlaggedSpecial).empty;
     defer flagged.deinit(allocator);
+    var added = std.ArrayList(FlaggedSpecial).empty;
+    defer added.deinit(allocator);
     if (added_items.len > 0) try tok.added_ids.ensureTotalCapacity(allocator, @intCast(added_items.len));
     for (added_items) |token_val| {
         const obj = try objectAt(token_val, "an added_tokens item");
@@ -1261,6 +1381,7 @@ fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: []co
         // so they are tokenized as single atomic units.
         try tok.special_tokens.put(content_str, id);
         try tok.added_ids.put(allocator, id, {});
+        try added.append(allocator, .{ .id = id, .content = content_str });
         // `special: true` entries additionally feed reserved-output suppression (see `reservedOutputIds`).
         if (obj.get("special")) |sv| {
             if (sv == .bool and sv.bool) try flagged.append(allocator, .{ .id = id, .content = content_str });
@@ -1269,6 +1390,23 @@ fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: []co
     }
     std.debug.assert(cursor == pool.len);
     tok.flagged_specials = try flagged.toOwnedSlice(allocator);
+    std.mem.sort(FlaggedSpecial, added.items, {}, struct {
+        fn lessThan(_: void, a: FlaggedSpecial, b: FlaggedSpecial) bool {
+            return a.id < b.id;
+        }
+    }.lessThan);
+    // Deduplicate sorted ids keeping latest entry if any id appeared twice (matches Python dict assignment).
+    var write_idx: usize = 0;
+    for (added.items) |item| {
+        if (write_idx > 0 and added.items[write_idx - 1].id == item.id) {
+            added.items[write_idx - 1] = item;
+        } else {
+            added.items[write_idx] = item;
+            write_idx += 1;
+        }
+    }
+    added.items.len = write_idx;
+    tok.added_tokens = try added.toOwnedSlice(allocator);
     aliasOpensourceTags(&tok) catch return error.OutOfMemory;
 
     // Try to find BOS/EOS from common special token patterns

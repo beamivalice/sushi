@@ -183,13 +183,25 @@ pub fn openFailureLine(buf: []u8, path: [:0]const u8, e: std.posix.E) []const u8
 /// A trellis span's tile grid: the fill lands it in `layout.tileMajor` order instead of the file's.
 pub const TileShape = struct { it: u32, ot: u32, n: u32 };
 
+/// Strided intra-span slice for on-the-fly TP slicing (`outer` strips of `piece` bytes spaced by `stride` bytes).
+pub const Strided = @import("sushi_exl3").pack.Strided;
+
 pub const FillSpan = struct {
     file: u16,
     offset: u64,
     len: u64,
     dst: [*]u8,
     tile: ?TileShape = null,
+    strided: ?Strided = null,
 };
+
+fn spanFileLen(s: FillSpan) u64 {
+    if (s.strided) |st| {
+        if (st.outer == 0) return 0;
+        return (@as(u64, st.outer) - 1) * st.stride + st.piece;
+    }
+    return s.len;
+}
 
 pub const ReadJob = struct {
     file: u16,
@@ -244,7 +256,7 @@ pub fn coalesceSpans(allocator: std.mem.Allocator, spans: []const FillSpan, max_
         const first = i;
         const file = spans[i].file;
         const offset = spans[i].offset;
-        var len = spans[i].len;
+        var len = spanFileLen(spans[i]);
         if (len == 0 or len > max_bytes) return error.InvalidFillSpan;
         i += 1;
         while (i < spans.len) : (i += 1) {
@@ -252,7 +264,7 @@ pub fn coalesceSpans(allocator: std.mem.Allocator, spans: []const FillSpan, max_
             if (next.len == 0) return error.InvalidFillSpan;
             const span_end = std.math.add(u64, offset, len) catch null;
             if (next.file != file or span_end == null or next.offset != span_end.?) break;
-            if (next.tile != null or spans[first].tile != null) break;
+            if (next.tile != null or spans[first].tile != null or next.strided != null or spans[first].strided != null) break;
             // A page-aligned span whose neighbour in the file lands elsewhere reads alone, straight into its slot,
             // instead of inside a bounced run.
             const prev = spans[i - 1];
@@ -270,7 +282,7 @@ fn jobIsDirect(spans: []const FillSpan, job: ReadJob, page: u64) bool {
     var k: usize = 0;
     while (k < job.count) : (k += 1) {
         const s = spans[job.first + k];
-        if (s.tile != null) return false;
+        if (s.tile != null or s.strided != null) return false;
         if (s.dst != expect) return false;
         expect = s.dst + @as(usize, @intCast(s.len));
     }
@@ -654,6 +666,25 @@ pub const FillPool = struct {
             while (k < job.count and written < delivered) : (k += 1) {
                 const s1 = plan.spans[job.first + k];
                 const sl: usize = @intCast(s1.len);
+                const fl: usize = @intCast(spanFileLen(s1));
+                if (s1.strided) |st| {
+                    if (delivered - written >= fl) {
+                        const src_base = target[head + written ..];
+                        const p: usize = @intCast(st.piece);
+                        const stride: usize = @intCast(st.stride);
+                        for (0..st.outer) |o| {
+                            @memcpy(s1.dst[o * p ..][0..p], src_base[o * stride ..][0..p]);
+                        }
+                        if (s1.tile) |tile| {
+                            const bytes = 2 * @as(usize, tile.n);
+                            @memcpy(target[head + written ..][0..sl], s1.dst[0..sl]);
+                            layout.tileMajor(u8, s1.dst[0..sl], target[head + written ..][0..sl], tile.it, tile.ot, bytes);
+                            reshuffled += sl;
+                        }
+                    }
+                    written += fl;
+                    continue;
+                }
                 const take = @min(sl, delivered - written);
                 if (s1.tile) |tile| if (take == sl) {
                     const bytes = 2 * @as(usize, tile.n);
