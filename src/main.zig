@@ -43,6 +43,8 @@ const bills_machine = @import("bills_machine.zig");
 const bills_refusal = @import("bills_refusal.zig");
 const scheduler_mod = @import("scheduler.zig");
 const model_load = @import("model_load.zig");
+const load_settings = @import("model_load/settings.zig");
+const load_weights = @import("model_load/weights.zig");
 const expert_plan = @import("expert_plan.zig");
 const model_settings_mod = @import("model_settings.zig");
 const cli_mod = @import("cli.zig");
@@ -1141,7 +1143,7 @@ fn runCli(init: std.process.Init) !void {
     config.tp_size = tp_size_flag;
     config.tp_coord = tp_coord_flag;
     config.ibv_devices = ibv_devices_flag;
-    model_load.applyModelSettings(config, model_settings_mod.overrideFor(allocator, io, model_dir));
+    load_settings.applyModelSettings(config, model_settings_mod.overrideFor(allocator, io, model_dir));
     if (effort_mod.think_effort_flag) |e| if (effort_mod.servedArms(config.model_type)) |served| {
         var choices: [std.enums.values(effort_mod.Effort).len]effort_mod.Effort = undefined;
         if (effort_mod.resolve(served.slice(), e)) |pick| {
@@ -1342,15 +1344,15 @@ fn runCli(init: std.process.Init) !void {
             return error.ExpertStreamingRequired;
         }
         var launch_buf: [384]u8 = undefined;
-        if (model_load.launchRefusalFor(&launch_buf, config, kv_quant_flag, ctx_size, .offline)) |r| {
+        if (load_settings.launchRefusalFor(&launch_buf, config, kv_quant_flag, ctx_size, trunk.Trunk.mtp_head_kv_quant_flag, .offline)) |r| {
             log.err("{s}\n", .{r.line});
             return r.err;
         }
-        model_load.logIgnoredSettings(config);
+        load_settings.logIgnoredSettings(config);
         log.info("Loading weights...\n", .{});
         var weights: model_mod.Weights = undefined;
         var xfm: trunk.Trunk = undefined;
-        try model_load.loadTrunkCore(io, allocator, .{
+        try load_weights.loadTrunkCore(io, allocator, .{
             .profile = .offline,
             .model_dir = model_dir,
             .config = config,
@@ -1364,16 +1366,16 @@ fn runCli(init: std.process.Init) !void {
         xfm.spec.round_cost.layout = round_cost_mod.layoutFor(config);
 
         // Reserved-token suppression, same derivation as the serve path.
-        try model_load.bindTokenizerRuntime(config, tok, chat_config, &xfm);
+        try load_weights.bindTokenizerRuntime(config, tok, chat_config, &xfm);
 
         // Honor --kv-quant in offline mode too. The serve path threads this
         // through Slot caches via the scheduler; here we swap the
         // Trunk's own legacy cache to match.
         const kv_cache = server_mod.kvCacheForLaunch(config, kv_quant_flag);
         log.info("[kv-cache] {s} ({s})\n", .{ kv_cache.label(), kv_cache.sourceName() });
-        const mtp_choice = model_load.mtpChoiceFor(mtp_flag, config);
+        const mtp_choice = load_settings.mtpChoiceFor(mtp_flag, config);
         log.info("[mtp] {s} ({s})\n", .{ mtp_choice.label(), mtp_choice.sourceName() });
-        try model_load.applyRuntimeSetup(.{
+        try load_weights.applyRuntimeSetup(.{
             .profile = .offline,
             .config = config,
             .xfm = &xfm,

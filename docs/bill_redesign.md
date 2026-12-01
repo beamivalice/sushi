@@ -307,7 +307,7 @@ produce was recorded. Neither is assumed:
 - **A property test replays random shapes in dry mode against the built plan** (host tier, release config, thousands
   of `(phase, rows, keys, position)` draws, milliseconds each): no draw may miss. Today's tests sample tiny fixtures
   on a GPU; this one samples the release's whole shape domain without one.
-- **The warm is the same script on the GPU**: a load whose warm misses does not serve (`model_load.warmLoad`).
+- **The warm is the same script on the GPU**: a load whose warm misses does not serve (`model_load/warmup.warmLoad`).
 - **The release bench's long-context rungs run with the miss counter pinned at zero.**
 - **A miss in a served request** fails that request by name (`PlanMiss`, with `Binder.miss`: kind, frame,
   ordinal, asked, cap), logs `[plan] miss` at warning level and appends the shape to the plan cache; after the

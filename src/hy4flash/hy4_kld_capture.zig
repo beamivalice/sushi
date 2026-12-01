@@ -6,7 +6,7 @@ const model = @import("../model.zig");
 const kld = @import("../kld.zig");
 const kv_quant = @import("../kv_quant.zig");
 const layer_major = @import("hy4_layer_major.zig");
-const model_load = @import("../model_load.zig");
+const model_load_streaming = @import("../model_load/streaming.zig");
 const streaming_budget = @import("../streaming_budget.zig");
 const bills_machine = @import("../bills_machine.zig");
 
@@ -77,7 +77,7 @@ pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out
     const rows: u64 = try longestWindow(a, io, opts);
     const asked = streaming_budget.resolveBudget(opts.memory_budget_tenths, opts.ssd_budget_bytes, cfg.overrides.memory_budget_tenths, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
     var settle: bills_machine.SettleBudget = .{};
-    const budget = (try model_load.withRamDefault(io, a, &cfg, opts.model_dir, asked, streaming_budget.ramDefaultTierFor(&cfg), false, 0, &settle)).bytes;
+    const budget = (try model_load_streaming.withRamDefault(io, a, &cfg, opts.model_dir, asked, streaming_budget.ramDefaultTierFor(&cfg), false, 0, &settle)).bytes;
     var load = opts;
     load.memory_budget_tenths = 0;
     load.memory_budget_bytes = 0;
@@ -233,10 +233,10 @@ test "kld: the hy_v4_flash capture floor is the least budget the streamed load's
     defer cfg.deinit(a);
     layerMajorLoad(&cfg);
     const floor = try captureFloor(io, a, &cfg, dir);
-    const plan = try model_load.planExpertStreaming(io, a, &cfg, dir, floor, false);
+    const plan = try model_load_streaming.planExpertStreaming(io, a, &cfg, dir, floor, false);
     try testing.expectEqual(@as(u64, cfg.num_experts) * plan.resolved.ledger.?.cache_bytes / (2 * cfg.expertLayerCount()), plan.resolved.ledger.?.workspace_bytes);
     try testing.expectEqual(@as(u16, 2), plan.cache.slots_per_layer);
-    try testing.expectError(error.SsdBudgetBelowResident, model_load.planExpertStreaming(io, a, &cfg, dir, floor - 1, false));
+    try testing.expectError(error.SsdBudgetBelowResident, model_load_streaming.planExpertStreaming(io, a, &cfg, dir, floor - 1, false));
 }
 
 /// The tiny's oracle, read on the CPU before any load: its 48 ids and every position's logits [48, vocab].

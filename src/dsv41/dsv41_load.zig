@@ -5,6 +5,7 @@ const log = @import("../log.zig");
 const expert_quant = @import("../expert_quant.zig");
 const source = @import("dsv41_source.zig");
 const arch = @import("arch.zig");
+const trunk = @import("../trunk.zig");
 const ModelConfig = model.ModelConfig;
 
 /// The resident trunk, and the vision tower when asked for; the routed experts stream.
@@ -20,6 +21,11 @@ pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, 
 /// Whether the pack ships the DSpark stages its drafter runs on.
 pub fn shipsHead(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) bool {
     return source.shipsDspark(io, allocator, model_dir);
+}
+
+/// TP follower warm loop driven while the lead rank runs its spec/served warmup.
+pub fn followUntilWarmDone(xfm: *trunk.Trunk) !void {
+    return @import("dsv41_serving.zig").followUntilWarmDone(xfm);
 }
 
 pub const refusals = struct {

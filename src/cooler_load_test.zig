@@ -10,6 +10,8 @@ const registry = @import("arch/registry.zig");
 const arch_handle = @import("arch/handle.zig");
 const test_support = @import("test_support.zig");
 const model_load = @import("model_load.zig");
+const load_settings = @import("model_load/settings.zig");
+const services_mod = @import("scheduler/services.zig");
 const io = std.Io.Threaded.global_single_threaded.io();
 const contract = @import("cooler_contract_test.zig");
 const Load = contract.Load;
@@ -403,7 +405,7 @@ test "cooler contract: a resident load beside buffers already past a declared wi
 /// What a load's preflight saw of MLX's pool when it read the memory (the serving-bill hook runs inside it).
 const PreflightSawMlx = struct {
     var mlx_cache: ?usize = null;
-    fn bill(_: *const model_mod.ModelConfig, _: u64) ?model_load.LoadServingBill {
+    fn bill(_: *const model_mod.ModelConfig, _: u64) ?services_mod.LoadServingBill {
         var c: usize = 0;
         _ = mlx.mlx_get_cache_memory(&c);
         mlx_cache = c;
@@ -438,7 +440,7 @@ fn evictMlxModel(new_on_engine: bool) !usize {
         defer model_mod.cooler_off = off;
         model_mod.cooler_off = .full;
         config.* = try model_mod.parseConfig(io, a, dir);
-        model_load.applyModelSettings(config, .{});
+        load_settings.applyModelSettings(config, .{});
     }
     @import("cooler_side.zig").forTest(config, true);
     try testing.expect(!arch_handle.onEngine(null, config));
@@ -468,7 +470,7 @@ fn evictMlxModel(new_on_engine: bool) !usize {
         defer model_mod.cooler_off = off;
         if (!new_on_engine) model_mod.cooler_off = .full;
         var c = try model_mod.parseConfig(io, a, dir);
-        model_load.applyModelSettings(&c, .{});
+        load_settings.applyModelSettings(&c, .{});
         break :blk c;
     };
     defer other_config.deinit(a);

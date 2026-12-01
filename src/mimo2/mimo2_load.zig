@@ -170,7 +170,7 @@ pub fn warmSpec(io: std.Io, config: *const ModelConfig, xfm: *Trunk, head: ?*any
 }
 
 test "a resident MiMo cold load reserves its load preflight's requirement" {
-    const model_load = @import("../model_load.zig");
+    const model_load_streaming = @import("../model_load/streaming.zig");
     const io = std.testing.io;
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -179,7 +179,7 @@ test "a resident MiMo cold load reserves its load preflight's requirement" {
     defer fixture.deinit();
     fixture.config.expert_layout = .mxfp4_individual;
     const loaded = (try residentLoadBytes(io, a, fixture.path, &fixture.config, false, false)).?;
-    const preflight = model_load.loadRequirementBytes(&fixture.config, loaded, false, 0);
-    try std.testing.expectEqual(preflight, try model_load.residentColdLoadBillBytes(io, a, &fixture.config, fixture.path, false, false, false, "", null));
+    const preflight = bills.loadRequirementBytes(&fixture.config, loaded, false, 0);
+    try std.testing.expectEqual(preflight, try model_load_streaming.residentColdLoadBillBytes(io, a, &fixture.config, fixture.path, false, false, false, "", null));
     try std.testing.expect(loaded > 0);
 }

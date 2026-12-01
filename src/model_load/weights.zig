@@ -1,0 +1,363 @@
+//! Weight, trunk, vision tower, DFlash assistant, round-cost table, and runtime setup loading
+//! primitives shared by serving, offline single-prompt, KLD scoring, and Cooler contract tests.
+const std = @import("std");
+const settings = @import("settings.zig");
+const mlx = @import("../mlx.zig");
+const trunk = @import("../trunk.zig");
+const model_mod = @import("../model.zig");
+const tokenizer_mod = @import("../tokenizer.zig");
+const chat_mod = @import("../chat.zig");
+const vision_mod = @import("../vision.zig");
+const dflash_mod = @import("../dflash.zig");
+const round_cost_mod = @import("../round_cost.zig");
+const chip_mod = @import("../chip.zig");
+const sampler = @import("../sampler.zig");
+const segment_cache_mod = @import("../segment_cache.zig");
+const expert_plan = @import("../expert_plan.zig");
+const catalog_mod = @import("../checkpoint_catalog.zig");
+const load_clock = @import("../load_clock.zig");
+const log = @import("../log.zig");
+const arch_config = @import("../arch/config.zig");
+const arch_state = @import("../arch/arch_state.zig");
+const arch_load = @import("../arch/load.zig");
+const arch_packs = @import("../arch/packs.zig");
+const drafter_mod = @import("../arch/drafter.zig");
+
+const ModelConfig = model_mod.ModelConfig;
+const Weights = model_mod.Weights;
+const Trunk = trunk.Trunk;
+const Tokenizer = tokenizer_mod.Tokenizer;
+const ChatConfig = chat_mod.ChatConfig;
+const VisionEncoder = vision_mod.VisionEncoder;
+const DflashModel = dflash_mod.DflashModel;
+const CheckpointCatalog = catalog_mod.CheckpointCatalog;
+const testing = std.testing;
+
+/// Maps `settings.LoadProfile` to the MLX closure compile set.
+fn compileSetFor(profile: settings.LoadProfile) arch_state.CompileSet {
+    return switch (profile) {
+        .serve, .contract_test => .all,
+        .offline, .kld => .gates,
+    };
+}
+
+/// Points a load's expert engine at the config admission reads: what a prefill may still borrow, and its own share of
+/// the lent decoder pools.
+pub fn publishEngine(xfm: *Trunk, config: *ModelConfig) void {
+    const engine = xfm.expert_stream orelse return;
+    engine.borrow_publish = &config.expert_borrow_bytes;
+    engine.lent_publish = &config.expert_lent_bytes;
+    engine.publishBorrowable();
+}
+
+/// JIT-compiles the activation kernels, bound to this thread's MLX stream. Skipped when there's no GPU backend
+/// (iOS Simulator's CPU-only MLX): mlx_compile is Metal kernel fusion and asks for a GPU stream that doesn't exist;
+/// the runtime falls back to the uncompiled paths when compiled_* stays null. A Cooler load compiles none: an MLX
+/// closure would run its forwards' chains off the engine of our own, which runs each chain op by op instead.
+pub fn compileClosures(xfm: *Trunk, set: arch_state.CompileSet) void {
+    if (mlx.noGpuBackend() or mlx.engine.isStream(xfm.s)) return;
+    if (xfm.config.hidden_act == .gelu_approx) {
+        xfm.compileGelu();
+        xfm.compileGeglu();
+    }
+    if (xfm.moe_layers != null) xfm.compileMoeRouting();
+    arch_state.compile(xfm, set);
+}
+
+/// `Trunk.init` for a caller that bills from its own copy of the config: the copy takes what the load decided.
+pub fn initTrunk(io: std.Io, allocator: std.mem.Allocator, config: *ModelConfig, weights: *Weights) !Trunk {
+    const t = try Trunk.init(io, allocator, config.*, weights);
+    arch_config.adoptLoaded(config, &t.config);
+    config.affine_prefill = t.config.affine_prefill;
+    return t;
+}
+
+/// The MLX message behind a failed load step, for its log line.
+pub fn latchedCause(buf: *[512]u8) []const u8 {
+    return mlx.peekErrorMessage(buf) orelse "no MLX message";
+}
+
+/// An MLX error the load raised and nothing handled is said once and cleared, so it cannot become the first request's
+/// `MlxFailure`. A step whose result matters returns `error.MlxError` through `mlx.check` and stops the load; what is
+/// latched here came from a call nobody checked, after the weights bound and the warmups ran.
+pub fn settleLoadLatch(had_error: bool) void {
+    if (had_error) return; // raised before the load began: it belongs to someone else
+    var buf: [512]u8 = undefined;
+    const msg = mlx.takeError(&buf) orelse return;
+    log.warn("[load] MLX raised an error nothing handled during the load; cleared so the first request does not fail on it: {s}\n", .{msg});
+}
+
+pub fn logWiredPolicy(limit: ?usize) void {
+    if (limit) |bytes| {
+        log.info("[wired] limit={d} MB\n", .{bytes / (1024 * 1024)});
+    } else {
+        log.debug("[wired] MLX's limit left as it is (no GPU, or the load is the engine's)\n", .{});
+    }
+}
+
+pub const TrunkCoreArgs = struct {
+    profile: settings.LoadProfile,
+    model_dir: []const u8,
+    config: *ModelConfig,
+    catalog: ?*const CheckpointCatalog = null,
+    load_vision: bool = false,
+    /// When set, temporarily scopes `config.overrides.mtp` during weight load + `initTrunk` and restores
+    /// the original value on both `config` and `out_xfm.config` (including on early errors).
+    mtp_override: ?bool = null,
+    /// Optional callback invoked after `resolveWeightPrefix` and immediately before `initTrunk`
+    /// (used by serving loads to settle async `cooler_pipelines.Plan` before Metal setup kernels).
+    on_before_trunk: ?*const fn (ctx: *anyopaque) void = null,
+    on_before_trunk_ctx: ?*anyopaque = null,
+    out_weights: *Weights,
+    out_xfm: *Trunk,
+};
+
+/// Unified core trunk load shared by serving, offline single-prompt, KLD scoring, and contract tests:
+/// opens/reuses a single-pass `CheckpointCatalog`, loads weights, resolves weight prefix, runs any
+/// pre-trunk hook, builds `Trunk` (adopting loaded config fields), and publishes the expert engine.
+pub fn loadTrunkCore(io: std.Io, allocator: std.mem.Allocator, args: TrunkCoreArgs) !void {
+    var cat_scope: settings.LoadCatalogScope = .{};
+    cat_scope.enter(io, allocator, args.model_dir, args.config, args.catalog);
+    defer cat_scope.deinit();
+
+    const saved_mtp = args.config.overrides.mtp;
+    const mtp_scope: ?settings.ScopedMtpOverride = if (args.mtp_override) |on| settings.ScopedMtpOverride.enter(args.config, on) else null;
+    defer if (mtp_scope) |s| s.end();
+
+    args.out_weights.* = if (cat_scope.active) |c|
+        try model_mod.loadWeightsForConfigWithCatalog(io, allocator, c, args.config, args.load_vision)
+    else
+        try model_mod.loadWeightsForConfig(io, allocator, args.model_dir, args.config, args.load_vision);
+    errdefer args.out_weights.deinit();
+
+    model_mod.resolveWeightPrefix(args.config, args.out_weights);
+
+    if (args.on_before_trunk) |cb| cb(args.on_before_trunk_ctx.?);
+
+    const build_clock: ?load_clock.Outer = if (args.profile == .serve) load_clock.outer() else null;
+    args.out_xfm.* = try initTrunk(io, allocator, args.config, args.out_weights);
+    errdefer args.out_xfm.deinit();
+    if (args.mtp_override != null) {
+        args.out_xfm.config.overrides.mtp = saved_mtp;
+    }
+    if (build_clock) |bc| load_clock.buildDone(bc);
+    if (args.profile.publishesEngine()) publishEngine(args.out_xfm, args.config);
+}
+
+/// Binds tokenizer stop tokens, chat template facts, segment cache, and reserved-token suppression mask
+/// onto `config`/`tok`/`xfm`. Shared by serve and offline single-prompt loads.
+pub fn bindTokenizerRuntime(config: *ModelConfig, tok: *Tokenizer, chat_config: *const ChatConfig, xfm: *Trunk) !void {
+    config.mergeTokenizerStops(tok);
+    try tok.bindTemplate(chat_config.printedFacts(), config.eosTokenSlice(), &.{ config.image_token_id, config.video_token_id });
+    try tok.enableSegmentCache(segment_cache_mod.default_budget);
+    sampler.installSuppressMask(xfm, tok);
+}
+
+pub const RuntimeSetupArgs = struct {
+    profile: settings.LoadProfile,
+    config: *const ModelConfig,
+    xfm: *Trunk,
+    kv_quant: trunk.KVQuantConfig = .dense,
+    mtp_head_kv_quant: ?bool = null,
+    compile_closures: bool = true,
+};
+
+/// Unified post-`initTrunk` runtime setup shared across all four load profiles: KV cache quantization,
+/// MTP head KV quant, GPU wired-memory policy, and JIT closure compilation.
+pub fn applyRuntimeSetup(args: RuntimeSetupArgs) !void {
+    if (args.kv_quant.scheme != .off or args.xfm.cache.config.scheme != args.kv_quant.scheme) {
+        try args.xfm.cache.reinit(args.config.num_hidden_layers, args.kv_quant);
+    }
+    if (args.mtp_head_kv_quant) |flag| Trunk.mtp_head_kv_quant_flag = flag;
+    if (args.profile.appliesHeadKvQuant()) {
+        try arch_state.applyHeadKvQuant(args.xfm, args.kv_quant);
+    }
+    if (args.profile.appliesWiredPolicy()) {
+        switch (args.profile) {
+            .serve => {
+                const wired_t0 = load_clock.now();
+                logWiredPolicy(mlx.applyWiredPolicy());
+                load_clock.wiredDone(wired_t0);
+            },
+            .offline => {
+                if (mlx.applyWiredPolicy()) |limit| log.debug("[wired] limit={d} MB\n", .{limit / (1024 * 1024)});
+            },
+            .kld => {
+                _ = mlx.applyWiredPolicy();
+            },
+            .contract_test => {},
+        }
+    }
+    if (args.compile_closures) compileClosures(args.xfm, compileSetFor(args.profile));
+}
+
+/// Initializes the checkpoint's vision tower when requested. `error.MissingVisionWeights` degrades cleanly
+/// (clearing `keeps_tower` across both live config copies); any other error aborts the load.
+pub fn loadVisionEncoder(
+    allocator: std.mem.Allocator,
+    config: *ModelConfig,
+    xfm: *Trunk,
+    weights: *Weights,
+    load_vision: bool,
+) !?*VisionEncoder {
+    if (!load_vision) return null;
+    const v = try allocator.create(VisionEncoder);
+    if (VisionEncoder.init(allocator, config.*, weights)) |encoder| {
+        v.* = encoder;
+        return v;
+    } else |err| {
+        allocator.destroy(v);
+        if (err == error.MissingVisionWeights) {
+            log.warn("Vision weights missing — vision disabled (model may have been quantized without vision tower)\n", .{});
+            settings.clearMissingVisionTower(config, &xfm.config);
+            return null;
+        }
+        return err;
+    }
+}
+
+/// Restores the persisted speculative round-cost table keyed per (chip, model, quant, OS build).
+pub fn restoreRoundCostTable(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    config: *const ModelConfig,
+    model_dir: []const u8,
+    xfm: *Trunk,
+) void {
+    var quant_buf: [32]u8 = undefined;
+    const quant = std.fmt.bufPrint(&quant_buf, "q{d}g{d}", .{
+        config.quant_bits,
+        config.quant_group_size,
+    }) catch "q?";
+    var os_buf: [64]u8 = undefined;
+    const os_build = trunk.macosProductVersion(&os_buf) orelse "";
+    const rc_layout: round_cost_mod.Layout = round_cost_mod.layoutFor(config);
+    xfm.spec.round_cost.layout = rc_layout;
+    var rc_key_buf: [64]u8 = undefined;
+    const rc_key = round_cost_mod.cacheKey(&rc_key_buf, chip_mod.chipBrand(), model_dir, quant, os_build, rc_layout, round_cost_mod.engineBuildId());
+    xfm.spec.round_cost_key.set(rc_key);
+    if (round_cost_mod.loadCached(allocator, io, rc_key, rc_layout)) |t| {
+        xfm.spec.round_cost = t;
+        log.info("[spec-cost] round-cost table restored ({d} width cells, {d} serial cells)\n", .{ t.restored, t.restored_serial });
+        if (t.restored_dropped > 0) log.info("[spec-cost] dropped {d} implausible persisted cell(s)\n", .{t.restored_dropped});
+    }
+}
+
+/// Loads and binds an optional DFlash2 assistant sidecar, updating `drafter_block_size` when bound.
+pub fn loadAndBindDflash(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    config: *const ModelConfig,
+    xfm: *Trunk,
+    drafter_dir: []const u8,
+    kv_quant_config: trunk.KVQuantConfig,
+    tok: *Tokenizer,
+    drafter_block_size: *u32,
+) !?*DflashModel {
+    if (drafter_dir.len == 0) return null;
+    if (!dflash_mod.probeIsDflash(io, allocator, drafter_dir)) {
+        log.err("Drafter at {s} is not a DFlash assistant (its config lacks block_size, mask_token_id and target_layer_ids)\n", .{drafter_dir});
+        return error.UnsupportedDrafter;
+    }
+    if (!drafter_mod.supportsDflash(xfm)) {
+        log.err("DFlash assistant at {s} refused: {s} models have no DFlash2 drafter\n", .{ drafter_dir, config.model_type });
+        return error.DrafterUnsupported;
+    }
+    const d = try allocator.create(DflashModel);
+    d.* = arch_load.loadDflash(io, allocator, xfm, drafter_dir) catch |err| {
+        allocator.destroy(d);
+        log.err("Failed to load DFlash assistant at {s}: {s}\n", .{ drafter_dir, @errorName(err) });
+        return err;
+    };
+    errdefer {
+        d.deinit();
+        allocator.destroy(d);
+    }
+    const bound = arch_load.bindDflash(allocator, xfm, d, kv_quant_config, tok) catch |err| {
+        log.err("DFlash assistant at {s} is incompatible with target: {s}\n", .{ drafter_dir, @errorName(err) });
+        return err;
+    };
+    if (!bound) {
+        log.err("--drafter: a DFlash2 assistant serves {s} only\n", .{arch_packs.dflash_targets_and});
+        return error.DflashTargetMismatch;
+    }
+    const wide_lane = dflash_mod.wideVerifyLaneAvailable();
+    const block_cap = dflash_mod.blockCapForMachine(chip_mod.chipBrand());
+    drafter_block_size.* = dflash_mod.resolveBlockSize(d.config.block_size, wide_lane, block_cap.cap);
+    if (try arch_load.dflashRowBounds(config, dflash_mod.drafter_min_depth, dflash_mod.drafter_max_depth, d.config.block_size)) |rows| {
+        drafter_block_size.* = rows;
+    }
+    var cap_note_buf: [96]u8 = undefined;
+    const cap_note: []const u8 = if (!wide_lane and arch_config.fact(config, "chip_capped_drafter_block") and !dflash_mod.drafterDepthExplicit() and d.config.block_size > drafter_block_size.*)
+        std.fmt.bufPrint(&cap_note_buf, ", capped ({s} cap {d})", .{
+            block_cap.label,
+            block_cap.cap,
+        }) catch ", capped"
+    else
+        "";
+    log.info("DFlash drafter ready (block_size={d}{s}, wide_verify_lane={}, targets={any}).\n", .{
+        drafter_block_size.*,
+        cap_note,
+        wide_lane,
+        d.config.target_layer_ids,
+    });
+    arch_load.logDflashReady(config, drafter_block_size.*);
+    return d;
+}
+
+/// Preloads the streamed expert cache before ledger open/warm when `xfm.expert_stream` is non-resident.
+pub fn warmExpertStreamCache(io: std.Io, xfm: *Trunk) !void {
+    const engine = xfm.expert_stream orelse return;
+    if (engine.plan.resident) return;
+    const layers = expert_plan.moeLayerCount(engine.geometry);
+    const ranked = engine.warm_usage != null;
+    const slots = expert_plan.warmedSlots(engine.plan.slots_per_layer, ranked);
+    const bytes = if (ranked) engine.plan.cache_bytes else @as(u64, slots) * layers * engine.plan.expert_bytes;
+    log.info("[expert-stream] cache warm: preloading {d:.3} GB ({s})\n", .{ @as(f64, @floatFromInt(bytes)) / 1e9, if (ranked) "every pool, most used experts first" else "80% of cache slots, lowest expert IDs" });
+    const start = std.Io.Timestamp.now(io, .awake);
+    const cache_t0 = load_clock.now();
+    try engine.warmCache();
+    load_clock.cacheDone(cache_t0);
+    const elapsed_ns: u64 = @intCast(start.untilNow(io, .awake).nanoseconds);
+    log.info("[expert-stream] cache warm complete: slots={d}/{d} per layer, layers={d}, bytes={d}, elapsed_ms={d}\n", .{
+        slots, engine.plan.slots_per_layer, layers, bytes, elapsed_ns / std.time.ns_per_ms,
+    });
+}
+
+fn readLoadLogForTest(path: [*:0]const u8, buf: []u8) []const u8 {
+    const fd = std.c.open(path, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return buf[0..0];
+    defer _ = std.c.close(fd);
+    const n = std.c.read(fd, buf.ptr, buf.len);
+    return buf[0..if (n > 0) @intCast(n) else 0];
+}
+
+test "an MLX error latched during a load is named in the log and does not reach the first request" {
+    const dir = "/tmp/sushi-load-latch";
+    const path = dir ++ "/s.log";
+    _ = std.c.mkdir(dir, @as(std.c.mode_t, 0o755));
+    _ = std.c.unlink(path);
+    try log.openFile(path, 0);
+    defer {
+        log.closeFile();
+        _ = std.c.unlink(path);
+    }
+    mlx.installErrorHandler();
+    var scratch: [512]u8 = undefined;
+    _ = mlx.takeError(&scratch);
+
+    mlx.latchErrorForTest("[array] expected a non-empty mlx_array");
+    try testing.expect(mlx.errorPending());
+    settleLoadLatch(false);
+    try testing.expect(!mlx.errorPending());
+    try mlx.checkError();
+    mlx.latchErrorForTest("[decode] another request's failure");
+    settleLoadLatch(true);
+    try testing.expect(mlx.errorPending());
+    _ = mlx.takeError(&scratch);
+
+    log.closeFile();
+    var buf: [2048]u8 = undefined;
+    const text = readLoadLogForTest(path, &buf);
+    try testing.expect(std.mem.indexOf(u8, text, "expected a non-empty mlx_array") != null);
+}

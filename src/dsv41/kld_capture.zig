@@ -35,7 +35,8 @@ const tokenizer_mod = @import("../tokenizer.zig");
 const expert_plan = @import("../expert_plan.zig");
 const expert_metrics = @import("../expert_stream/metrics.zig");
 const util = @import("../kld_capture_util.zig");
-const model_load = @import("../model_load.zig");
+const model_load_streaming = @import("../model_load/streaming.zig");
+const model_load_weights = @import("../model_load/weights.zig");
 const streaming_budget = @import("../streaming_budget.zig");
 const bills_machine = @import("../bills_machine.zig");
 const log = @import("../log.zig");
@@ -188,7 +189,7 @@ fn sizeBatch(io: std.Io, a: std.mem.Allocator, cfg: *const model.ModelConfig, op
     const dc = cfg.dsv41.?;
     const asked = streaming_budget.resolveBudget(opts.memory_budget_tenths, opts.ssd_budget_bytes, cfg.overrides.memory_budget_tenths, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
     var settle: bills_machine.SettleBudget = .{};
-    const budget = try model_load.withRamDefault(io, a, cfg, opts.model_dir, asked, tier, false, 0, &settle);
+    const budget = try model_load_streaming.withRamDefault(io, a, cfg, opts.model_dir, asked, tier, false, 0, &settle);
     if (opts.batch_windows != 0) return .{ .budget = budget, .batch = opts.batch_windows };
     const batch = batchWindows(&dc, budget.bytes, floor, chunk_rows) catch |e| {
         if (e != error.Dsv41CaptureBudgetTooSmall or budget.origin != .ram_default) return e;
@@ -1851,7 +1852,7 @@ test "deepseek_v41 layer-major capture: with no budget the batch is sized from t
     // A streamed tier: W is what an explicit budget of the default's size buys.
     for ([_]streaming_budget.RamTier{ .gb96, .gb128 }) |tier| {
         var serve_wait: bills_machine.SettleBudget = .{};
-        const serve = model_load.ramDefaultFor(io, a, &cfg, dir, tier, false, 0, &serve_wait);
+        const serve = model_load_streaming.ramDefaultFor(io, a, &cfg, dir, tier, false, 0, &serve_wait);
         const got = try sizeBatch(io, a, &cfg, no_flag, floor, tier);
         try testing.expectEqual(streaming_budget.SsdBudgetOrigin.ram_default, got.budget.origin);
         try testing.expectEqual(serve.bytes, got.budget.bytes);
@@ -1864,7 +1865,7 @@ test "deepseek_v41 layer-major capture: with no budget the batch is sized from t
     // A default that cannot clear the capture's floor buys no window, on a streamed tier and a resident one alike.
     for ([_]streaming_budget.RamTier{ .gb96, .gb192 }) |tier| {
         var granted_wait: bills_machine.SettleBudget = .{};
-        const granted = model_load.ramDefaultFor(io, a, &cfg, dir, tier, false, 0, &granted_wait).bytes;
+        const granted = model_load_streaming.ramDefaultFor(io, a, &cfg, dir, tier, false, 0, &granted_wait).bytes;
         try testing.expectError(error.Dsv41CaptureRamDefaultTooSmall, sizeBatch(io, a, &cfg, no_flag, granted, tier));
         try testing.expectError(error.Dsv41CaptureRamDefaultTooSmall, sizeBatch(io, a, &cfg, no_flag, granted - minBudget(&dc, 0, chunk_rows) + 1, tier));
         try testing.expectEqual(@as(u32, 1), (try sizeBatch(io, a, &cfg, no_flag, granted - minBudget(&dc, 0, chunk_rows), tier)).batch);
@@ -2086,9 +2087,9 @@ test "deepseek_v41 capture: the floor budget is the least the streamed load's pl
     var cfg = try model.parseConfig(io, a, dir);
     defer cfg.deinit(a);
     const floor = try captureFloor(io, a, &cfg, dir);
-    const plan = try model_load.planExpertStreaming(io, a, &cfg, dir, floor, false);
+    const plan = try model_load_streaming.planExpertStreaming(io, a, &cfg, dir, floor, false);
     try testing.expectEqual(@as(u16, 2), plan.cache.slots_per_layer);
-    try testing.expectError(error.SsdBudgetBelowResident, model_load.planExpertStreaming(io, a, &cfg, dir, floor - 1, false));
+    try testing.expectError(error.SsdBudgetBelowResident, model_load_streaming.planExpertStreaming(io, a, &cfg, dir, floor - 1, false));
 }
 
 test "kld: deepseek_v41 refuses by name what its module-owned state cannot honor" {
@@ -2210,7 +2211,7 @@ test "deepseek_v41 layer-major capture runs end to end and resumes on a Sushi Co
     defer loaded.tok.deinit();
     loaded.weights = try model.loadWeightsForConfig(io, a, root, &loaded.config, false);
     defer loaded.weights.deinit();
-    loaded.xfm = try model_load.initTrunk(io, a, &loaded.config, &loaded.weights);
+    loaded.xfm = try model_load_weights.initTrunk(io, a, &loaded.config, &loaded.weights);
     defer loaded.xfm.deinit();
 
     var quiet: kld.Out = .{ .silent = true };

@@ -3101,7 +3101,7 @@ test "qwen4 cooler: where the GPU grants the QSA split pass 384 threads a group,
 test "qwen4 plan: resident planBuild skips wide-arena tail aliasing (QWEN4_STQ_TINY)" {
     const contract = @import("../cooler_contract_test.zig");
     const core = @import("../tensor/core.zig");
-    const model_load = @import("../model_load.zig");
+    const model_load_streaming = @import("../model_load/streaming.zig");
     const streaming_budget = @import("../streaming_budget.zig");
     const qwen4_arch = @import("arch.zig");
     const plan_api = @import("../tensor/plan/plan_api.zig");
@@ -3114,7 +3114,7 @@ test "qwen4 plan: resident planBuild skips wide-arena tail aliasing (QWEN4_STQ_T
                 errdefer ld.config.deinit(a);
                 var budget: u64 = 1 << 30;
                 const sp = while (budget <= 64 << 30) : (budget += 1 << 30) {
-                    break model_load.planExpertStreamingWith(testing.io, a, &ld.config, dir, budget, false, 0) catch continue;
+                    break model_load_streaming.planExpertStreamingWith(testing.io, a, &ld.config, dir, budget, false, 0) catch continue;
                 } else return error.TestUnexpectedResult;
                 streaming_budget.applyStreamingPlan(&ld.config, sp, budget);
                 if (ld.config.expert_source_dir == null) ld.config.expert_source_dir = try a.dupe(u8, dir);

@@ -1850,7 +1850,7 @@ test "bills: Qwen HC (K=10240) and grouped MoE +16 pad boundary billing on M5" {
 test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk propagates profile" {
     const affine_int8 = @import("affine_int8_nax.zig");
     const mlx = @import("mlx.zig");
-    const model_load = @import("model_load.zig");
+    const load_weights = @import("model_load/weights.zig");
     const nax_gate = @import("nax_gate.zig");
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
 
@@ -1897,7 +1897,7 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
             .norm_has_offset = false,
             .tie_word_embeddings = false,
         };
-        var t = try model_load.initTrunk(testing.io, testing.allocator, &cfg, &weights);
+        var t = try load_weights.initTrunk(testing.io, testing.allocator, &cfg, &weights);
         defer t.deinit();
 
         try testing.expect(cfg.affine_prefill.scanned);
@@ -1934,7 +1934,7 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
             .norm_has_offset = false,
             .tie_word_embeddings = false,
         };
-        var t = try model_load.initTrunk(testing.io, testing.allocator, &cfg, &weights);
+        var t = try load_weights.initTrunk(testing.io, testing.allocator, &cfg, &weights);
         defer t.deinit();
 
         try testing.expect(cfg.affine_prefill.scanned);
@@ -1969,7 +1969,7 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
             .norm_has_offset = false,
             .tie_word_embeddings = false,
         };
-        var t = try model_load.initTrunk(testing.io, testing.allocator, &cfg, &weights);
+        var t = try load_weights.initTrunk(testing.io, testing.allocator, &cfg, &weights);
         defer t.deinit();
 
         try testing.expect(cfg.affine_prefill.scanned);

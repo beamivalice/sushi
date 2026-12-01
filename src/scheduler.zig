@@ -86,6 +86,9 @@ pub const slot_mod = @import("scheduler/slot.zig");
 pub const token_sink = @import("scheduler/token_sink.zig");
 const vision_queue = @import("vision_queue.zig");
 const model_load = @import("model_load.zig");
+const load_settings = @import("model_load/settings.zig");
+const load_streaming = @import("model_load/streaming.zig");
+const prefix_attach = @import("model_load/prefix_attach.zig");
 const bills_policy = @import("bills_policy.zig");
 const bills_mlx = @import("bills_mlx.zig");
 const bills_refusal = @import("bills_refusal.zig");
@@ -528,7 +531,7 @@ pub const Scheduler = struct {
     prefix_cache_ram_enabled: bool,
     prefix_cache_mem_bytes: u64,
     prefix_cache_mem_resolver: ?*const fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64,
-    prefix_cache_disk_resolver: ?model_load.DiskResolver,
+    prefix_cache_disk_resolver: ?prefix_attach.DiskResolver,
     memory_budget_tenths: u32 = 0,
     ssd_budget_bytes: u64,
     expert_cache_fit_resolver: ?streaming_budget.FitResolver,
@@ -791,7 +794,7 @@ pub const Scheduler = struct {
 
         if (!params.no_initial_load and try params.registry.claimStartupLoad(
             params.entry,
-            model_load.gateEstimateBytes(params.entry.bytes_on_disk, params.config.num_hidden_layers, params.config.hidden_size),
+            bills_policy.gateEstimateBytes(params.entry.bytes_on_disk, params.config.num_hidden_layers, params.config.hidden_size),
         )) self.startup_pin = params.entry;
         errdefer self.releaseStartupPin();
 
@@ -1377,10 +1380,10 @@ pub const Scheduler = struct {
         var owned = cpu_state;
         var owned_active: bool = true;
         defer if (owned_active) model_load.freeCpuState(self.allocator, &owned);
-        model_load.applyModelSettings(owned.config, settings);
+        load_settings.applyModelSettings(owned.config, settings);
         if (comptime @import("builtin").is_test) if (self.test_on_cooler) |on| @import("cooler_side.zig").forTest(owned.config, on);
         var launch_buf: [384]u8 = undefined;
-        if (model_load.launchRefusal(&launch_buf, owned.config, self.kv_quant, self.ctx_size_flag)) |r| {
+        if (load_settings.launchRefusal(&launch_buf, owned.config, self.kv_quant, self.ctx_size_flag, trunk.Trunk.mtp_head_kv_quant_flag)) |r| {
             log.err("{s}\n", .{r.line});
             rep.record(r.line);
             return r.err;
@@ -1399,7 +1402,7 @@ pub const Scheduler = struct {
         }
         // Single-pass CheckpointCatalog opened ONCE across both the cold-load gate and the
         // inference-thread load (`req.catalog` borrows `&gate_catalog` until `req.done`).
-        var gate_catalog = model_load.openLoadCatalog(self.io, self.allocator, entry.path, owned.config);
+        var gate_catalog = load_settings.openLoadCatalog(self.io, self.allocator, entry.path, owned.config);
         defer if (gate_catalog) |*c| c.deinit();
 
         const settings_choice = streaming_budget.resolveBudget(
@@ -1419,33 +1422,33 @@ pub const Scheduler = struct {
                 settings_budget,
             )) blk: {
                 if (settings_budget == 0 and streaming_budget.ramDefaultTierFor(owned.config) == null) return error.ExpertStreamingRequired;
-                const mtp = model_load.mtpChoiceFor(self.mtp, owned.config);
+                const mtp = load_settings.mtpChoiceFor(self.mtp, owned.config);
                 const head_supported = if (gate_catalog) |*c|
-                    model_load.streamedHeadSupportedFromCatalog(self.io, self.allocator, c, owned.config)
+                    load_streaming.streamedHeadSupportedFromCatalog(self.io, self.allocator, c, owned.config)
                 else
-                    model_load.streamedHeadSupportedAt(self.io, self.allocator, owned.config, entry.path);
-                const verdict = model_load.mtpStreamingVerdict(mtp, head_supported);
+                    load_streaming.streamedHeadSupportedAt(self.io, self.allocator, owned.config, entry.path);
+                const verdict = load_settings.mtpStreamingVerdict(mtp, head_supported);
                 switch (verdict) {
                     .keep => owned.config.stream_mtp_head = true,
                     .refuse => return error.ExpertStreamingMtpUnsupported,
                     .drop_settings => owned.config.overrides.mtp = false,
                     .drop_default, .off => {},
                 }
-                const assistant_bytes = try model_load.streamedAssistantBytes(self.io, self.allocator, owned.config, self.no_drafter, model_load.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path), entry.path);
+                const assistant_bytes = try load_streaming.streamedAssistantBytes(self.io, self.allocator, owned.config, self.no_drafter, load_settings.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path), entry.path);
                 const geom = if (gate_catalog) |*c|
-                    try model_load.computeStreamingGeometry(self.io, self.allocator, c, owned.config)
+                    try load_streaming.computeStreamingGeometry(self.io, self.allocator, c, owned.config)
                 else
-                    try model_load.computeStreamingGeometryForDir(self.io, self.allocator, entry.path, owned.config);
-                const load_vision = model_load.coldLoadVision(owned.config, true);
+                    try load_streaming.computeStreamingGeometryForDir(self.io, self.allocator, entry.path, owned.config);
+                const load_vision = load_settings.coldLoadVision(owned.config, true);
                 const pack = streaming_budget.packFromGeometry(&geom, owned.config, assistant_bytes);
                 const gate_budget: streaming_budget.SsdBudgetChoice = if (settings_choice.mode == .total_memory or settings_budget > 0)
                     settings_choice
                 else
-                    .{ .bytes = model_load.ramDefaultFromGeometry(self.io, owned.config, &geom, streaming_budget.ramDefaultTierFor(owned.config).?, load_vision, assistant_bytes, null).bytes, .origin = .ram_default, .setting_ignored = false };
+                    .{ .bytes = load_streaming.ramDefaultFromGeometry(self.io, owned.config, &geom, streaming_budget.ramDefaultTierFor(owned.config).?, load_vision, assistant_bytes, null).bytes, .origin = .ram_default, .setting_ignored = false };
                 const gate_solved = streaming_budget.resolveStreamedColdLoadGate(&pack, gate_budget.mode, gate_budget.bytes, load_vision, mtp.on, true) catch |e| {
                     if (e == error.SsdBudgetBelowResident) {
                         var text_buf: [512]u8 = undefined;
-                        const text = model_load.ssdBudgetBelowRefusalFromGeometry(&text_buf, owned.config, &geom, entry.path, gate_budget, load_vision, assistant_bytes);
+                        const text = load_streaming.ssdBudgetBelowRefusalFromGeometry(&text_buf, owned.config, &geom, entry.path, gate_budget, load_vision, assistant_bytes);
                         log.err("{s}\n", .{text});
                         rep.record(text);
                     }
@@ -1479,23 +1482,23 @@ pub const Scheduler = struct {
                 .allocator = self.allocator,
                 .config = owned.config,
                 .path = entry.path,
-                .load_vision = model_load.coldLoadVision(owned.config, false),
-                .mtp_on = model_load.mtpChoiceFor(self.mtp, owned.config).on,
+                .load_vision = load_settings.coldLoadVision(owned.config, false),
+                .mtp_on = load_settings.mtpChoiceFor(self.mtp, owned.config).on,
                 .no_drafter = self.no_drafter,
-                .drafter_dir = model_load.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path),
+                .drafter_dir = load_settings.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path),
                 .load_serving_bill = self.services.storage.load_serving_bill,
             })) |bill|
                 bill
             else if (model_mod.usesSushiQuantMemoryBill(owned.config))
-                try model_load.residentColdLoadBillBytes(
+                try load_streaming.residentColdLoadBillBytes(
                     self.io,
                     self.allocator,
                     owned.config,
                     entry.path,
-                    model_load.coldLoadVision(owned.config, false),
-                    model_load.mtpChoiceFor(self.mtp, owned.config).on,
+                    load_settings.coldLoadVision(owned.config, false),
+                    load_settings.mtpChoiceFor(self.mtp, owned.config).on,
                     self.no_drafter,
-                    model_load.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path),
+                    load_settings.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path),
                     self.services.storage.load_serving_bill,
                 )
             else
@@ -1540,7 +1543,7 @@ pub const Scheduler = struct {
             try attempt.claimLocked();
 
             // Estimate post-load bytes (`gateEstimateBytes`).
-            const estimated: u64 = streaming_gate_bytes orelse model_load.gateEstimateBytes(entry.bytes_on_disk, owned.config.num_hidden_layers, owned.config.hidden_size);
+            const estimated: u64 = streaming_gate_bytes orelse bills_policy.gateEstimateBytes(entry.bytes_on_disk, owned.config.num_hidden_layers, owned.config.hidden_size);
 
             // Reserve this load's estimate BEFORE planning eviction, so a
             // concurrent loader sees the pending allocation in its own gate.
@@ -1594,9 +1597,9 @@ pub const Scheduler = struct {
             // Every retained launch setting is re-applied from self.
             // `--no-drafter` / `--drafter` reach cold loads too; the path
             // itself is scoped by `coldLoadDrafterDir`.
-            .drafter_dir = model_load.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path),
+            .drafter_dir = load_settings.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path),
             .no_drafter = self.no_drafter,
-            .load_vision = model_load.coldLoadVision(owned.config, false),
+            .load_vision = load_settings.coldLoadVision(owned.config, false),
             .warmup_eager = true,
             .kv_quant = self.kv_quant,
             // Cold loads get the SAME prefix-cache configuration as the
@@ -1649,7 +1652,7 @@ pub const Scheduler = struct {
 
         // Success — inference thread installed cpu_state onto the entry.
         owned_active = false;
-        model_load.logConcurrency(owned.config);
+        load_settings.logConcurrency(owned.config);
 
         // Already referenced since the claim, so no other load evicted it; only an explicit
         // unload can have claimed it since `markReady`, and that is a 503, not a failed load.
@@ -2059,9 +2062,9 @@ fn rearmCheckDue(sch: *const Scheduler) bool {
 }
 
 /// The settings a cold load runs on, for a tier the load declined to attach later.
-fn cacheAttach(sch: *const Scheduler) model_load.CacheAttach {
+fn cacheAttach(sch: *const Scheduler) prefix_attach.CacheAttach {
     return control_plane.cacheAttach(
-        model_load.CacheAttach,
+        prefix_attach.CacheAttach,
         sch.services.storage,
         sch.prefix_cache_capacity,
         sch.prefix_cache_ram_enabled,
@@ -2078,7 +2081,7 @@ fn cacheAttach(sch: *const Scheduler) model_load.CacheAttach {
 /// only caller, and it runs when no tick is pending.
 fn rearmDeclinedTiers(sch: *Scheduler) void {
     control_plane.rearmDeclinedTiers(
-        model_load.CacheAttach,
+        prefix_attach.CacheAttach,
         sch.allocator,
         &sch.rearm_forced,
         &sch.tiers_declined,
@@ -2086,7 +2089,7 @@ fn rearmDeclinedTiers(sch: *Scheduler) void {
         &sch.rearm_wait_ns,
         cacheAttach(sch),
         sch.budgetReviseTarget(),
-        model_load.rearmDiskTier,
+        prefix_attach.rearmDiskTier,
     );
 }
 

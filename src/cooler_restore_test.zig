@@ -5,7 +5,7 @@ const std = @import("std");
 const testing = std.testing;
 const mlx = @import("mlx.zig");
 const arch_handle = @import("arch/handle.zig");
-const model_load = @import("model_load.zig");
+const load_streaming = @import("model_load/streaming.zig");
 const streaming_budget = @import("streaming_budget.zig");
 const arch_sched = @import("arch/sched.zig");
 const io = std.Io.Threaded.global_single_threaded.io();
@@ -345,7 +345,7 @@ test "cooler contract: a streamed Qwen Cooler load decodes one row per forward, 
                 // The smallest budget the pack plans: its experts read from the SSD, as `--ssd-budget-gb` loads it.
                 var budget: u64 = 1 << 30;
                 const plan = while (budget <= 64 << 30) : (budget += 1 << 30) {
-                    break model_load.planExpertStreamingWith(io, a, &ld.config, dir, budget, false, 0) catch continue;
+                    break load_streaming.planExpertStreamingWith(io, a, &ld.config, dir, budget, false, 0) catch continue;
                 } else return error.TestUnexpectedResult;
                 streaming_budget.applyStreamingPlan(&ld.config, plan, budget);
                 if (ld.config.expert_source_dir == null) ld.config.expert_source_dir = try a.dupe(u8, dir);
@@ -510,7 +510,7 @@ test "cooler contract: a Qwen turn that ends on a padded joined tick, its recurr
                 errdefer ld.config.deinit(a);
                 var budget: u64 = 1 << 30;
                 const plan = while (budget <= 64 << 30) : (budget += 1 << 30) {
-                    break model_load.planExpertStreamingWith(io, a, &ld.config, dir, budget, false, 0) catch continue;
+                    break load_streaming.planExpertStreamingWith(io, a, &ld.config, dir, budget, false, 0) catch continue;
                 } else return error.TestUnexpectedResult;
                 streaming_budget.applyStreamingPlan(&ld.config, plan, budget);
                 if (ld.config.expert_source_dir == null) ld.config.expert_source_dir = try a.dupe(u8, dir);

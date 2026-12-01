@@ -2259,14 +2259,14 @@ test "hy4 bill: a load's preflight prices its explicit context on the room the w
     defer config.deinit(a);
     const Seen = struct {
         var budget: u64 = 0;
-        fn bill(_: *const model_mod.ModelConfig, room: u64) ?@import("../model_load.zig").LoadServingBill {
+        fn bill(_: *const model_mod.ModelConfig, room: u64) ?@import("../scheduler/services.zig").LoadServingBill {
             budget = room;
             return null;
         }
     };
     const weights: u64 = 80 << 30;
     const avail: u64 = 100 << 30;
-    _ = @import("../model_load.zig").preflightServing(&config, weights, false, .{ .bytes = avail, .free = avail }, &Seen.bill);
+    _ = @import("../model_load/settings.zig").preflightServing(&config, weights, false, .{ .bytes = avail, .free = avail }, &Seen.bill);
     try testing.expectEqual(avail - weights, Seen.budget);
 }
 
@@ -2313,11 +2313,11 @@ test "hy4 bill: with no bound named, the max is 4096, and a given min wider than
     // A bound-free Hy4 load takes the 8192 base it always had, for the checkpoint stride and the bills.
     sr.launch = .{};
     try testing.expectEqual(@as(u32, 8192), bills_ledger.checkpointStrideBase(&config));
-    try testing.expectEqual(@as(u32, 8192), @import("../model_load.zig").ssdHoldStride(&config, 256));
+    try testing.expectEqual(@as(u32, 8192), @import("../model_load/settings.zig").ssdHoldStride(&config, 256));
     // A named max moves both, so a 2048-grid point is on the SSD tier's hold grid.
     sr.launch = .{ .prefill_chunk_max = 2048 };
     try testing.expectEqual(@as(u32, 2048), bills_ledger.checkpointStrideBase(&config));
-    try testing.expectEqual(@as(u32, 2048), @import("../model_load.zig").ssdHoldStride(&config, 256));
+    try testing.expectEqual(@as(u32, 2048), @import("../model_load/settings.zig").ssdHoldStride(&config, 256));
     sr.launch = .{ .prefill_chunk_max = 8192 };
     try testing.expectEqual(bills_ledger.ChunkBounds{ .min = 512, .max = 8192, .max_given = true }, try boundsOf(bills_ledger.prefillChunkBounds(&buf, &config)));
 }

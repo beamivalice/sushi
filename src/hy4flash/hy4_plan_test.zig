@@ -726,7 +726,7 @@ test "hy4 plan: prefill ubench honours kv context and rolls back between iterati
     defer @import("../arch/sched.zig").endRequest(&ld.config);
     const kv: usize = 24;
     const rows: usize = 8;
-    const res = try @import("../model_load.zig").runPrefillUbench(testing.allocator, ld.xfm, null, .{
+    const res = try @import("../model_load/warmup.zig").runPrefillUbench(testing.allocator, ld.xfm, null, .{
         .n = 2,
         .rows = rows,
         .kv = kv,

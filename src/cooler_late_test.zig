@@ -39,7 +39,7 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
         const turn = arch_handle.turnFor(cooler.h, &cooler.config);
         defer turn.end();
         const cap: ?u32 = if (verify_cap) |v| @intCast(v) else null;
-        try @import("model_load.zig").warmLoad(io, a, &cooler.config, cooler.xfm, cap, null, cooler.xfm.cache.config);
+        try @import("model_load/warmup.zig").warmLoad(io, a, &cooler.config, cooler.xfm, cap, null, cooler.xfm.cache.config);
     }
 
     const late = mlx.engine.latePipelines();

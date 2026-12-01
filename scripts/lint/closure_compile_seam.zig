@@ -1,5 +1,5 @@
 //! Rule `closure-compile-seam`: a load's MLX closures (`compileGelu`, `compileGeglu`, `compileMoeRouting`,
-//! `arch_state.compile`) compiled anywhere but `model_load.compileClosures`. That seam declines on a Cooler load; a
+//! `arch_state.compile`) compiled anywhere but `model_load/weights.compileClosures`. That seam declines on a Cooler load; a
 //! loader that compiles on its own applies an MLX closure to the engine's arrays (the KLD loader's did, and crashed).
 //! Tests are exempt. Token scan, no Sema.
 const std = @import("std");
@@ -7,9 +7,9 @@ const Ast = std.zig.Ast;
 const rule = @import("rule.zig");
 
 pub const name = "closure-compile-seam";
-pub const reason = "a load's MLX closures compile in model_load.compileClosures only, which declines on a Cooler load";
+pub const reason = "a load's MLX closures compile in model_load/weights.compileClosures only, which declines on a Cooler load";
 
-const seam = "src/model_load.zig";
+const seam = "src/model_load/weights.zig";
 const methods = [_][]const u8{ "compileGelu", "compileGeglu", "compileMoeRouting" };
 
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {
@@ -26,6 +26,6 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
         if (!hit) continue;
         const owner = rule.ownerOf(owners.items, t) orelse continue;
         if (owner.is_test) continue;
-        try report.add(tree, t, owner.key, "'{s}' compiled outside model_load.compileClosures: call that seam", .{callee});
+        try report.add(tree, t, owner.key, "'{s}' compiled outside model_load/weights.compileClosures: call that seam", .{callee});
     }
 }

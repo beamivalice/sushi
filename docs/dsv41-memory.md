@@ -152,7 +152,7 @@ route reads one pool a group and bills `rate_groups` (`Config.spill_pools`: the 
 load sets it from its own engine plan, which the trunk's and the caller's configs take). Decode forwards keep their scores term and `forward_held_bytes`.
 The expand and Engram arms are the priced model's (`Config.wide_arms`): two loads, or a load under
 `SUSHI_DSV41_COMPOSED`, each bill their own, and the load hands its arms to the trunk's and the server's configs.
-A config that bills a load's forwards takes the load's arms through `model_load.initTrunk`; one left at the parse's guess
+A config that bills a load's forwards takes the load's arms through `model_load/weights.initTrunk`; one left at the parse's guess
 under-bills a load whose probe serves the expand chain by 68 B a hidden channel a row (136 MB at 8,192 rows of the tiny).
 
 Measured (`dsv41 engine: a wide forward's in-use peak is its cap's shape sum, a resident load's cap pricing no spill

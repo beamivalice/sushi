@@ -39,7 +39,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
 ## What streams
 
 One engine (`expert_stream.Engine`) streams every served model, keyed by the checkpoint's routed-expert layout, and
-one plan (`model_load.planExpertStreaming`) sizes it for `serve`/`run`, the registry's cold-load gate and `sushi kld`.
+one plan (`model_load/streaming.planExpertStreaming`) sizes it for `serve`/`run`, the registry's cold-load gate and `sushi kld`.
 Each forward runs its own resident expert kernels on slab-local ids, so a streamed forward is bit-identical to the
 resident one; the ledger bills from the stored headers, a slot sized to the widest layer rate. The trunk (and MiMo's
 coarse lm_head) stays resident; with no budget a pack loads resident.
@@ -67,7 +67,7 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
   the FP32 reduction are untouched, and each layer completes before its slabs are reused.
 - The FP8 release's experts stream as stored: e4m3 codes plus f32 block-128 scales. A layer's routed slots
   dequantize to bf16(code x scale) through `fp8_block` and run the BF16 composite; the copies and gathered codes (at
-  most every expert of one layer, about 21.7 GB) are billed beside the trunk (`model_load.fp8ExpertScratchBytes`).
+  most every expert of one layer, about 21.7 GB) are billed beside the trunk (`model_load/streaming.fp8ExpertScratchBytes`).
   Its capture is refused: the release is a block quantization of the BF16 source, which stays the only teacher.
 - The FP8 release is verified by hermetic tests only, with no live boot, KLD or speed number: the checkpoint is no
   longer on the box.
@@ -126,12 +126,12 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
   every pool to its whole layer, reads all of them at load (`[expert-stream] resident:` line; no 80% warm) and maps
   each expert to its slot (`LayerState.resident_map`), so a DeepSeek STQ route takes its slots on the GPU with no
   host read of the picks (`Engine.residentRoute`). Same bytes out as the streamed path (tested on the tiny STQ pack).
-- Precedence: explicit CLI flag (`--memory-budget-gb` or `--ssd-budget-gb`, switching modes cleanly over any saved setting via `streaming_budget.resolveBudget`) > `model-settings.json` (`memory_budget_gb` or `ssd_budget_gb`) > the RAM default (DeepSeek and Hy4-Flash, the archs whose `serveDefaults` set `ram_budget`: `streaming_budget.ramDefaultBudget`) > `ExpertStreamingRequired` 503 naming `--memory-budget-gb` / `memory_budget_gb`. The default is 80 GiB on a 96 GB Mac, 96 on 128 GB (108 with `iogpu.wired_limit_mb` at 120000 or more), the planner's resident need on 48, 64, 192 and 256 GB (a 48 or 64 GB Mac that cannot hold the pack resident streams at the largest budget its limits and its preflight admit, and the load line says which limit stepped it down; a Mac of another size, 32 or 36 GB, has no default), each stepped down to the largest whole GiB that fits the lower of the residency limit and the user-wire cap beside a 1M request and an image encode. Every load path that takes a budget (serve, `kld`) resolves it through `model_load.withRamDefault`, never its own copy; the DeepSeek layer-major capture sizes its window batch from that budget.
+- Precedence: explicit CLI flag (`--memory-budget-gb` or `--ssd-budget-gb`, switching modes cleanly over any saved setting via `streaming_budget.resolveBudget`) > `model-settings.json` (`memory_budget_gb` or `ssd_budget_gb`) > the RAM default (DeepSeek and Hy4-Flash, the archs whose `serveDefaults` set `ram_budget`: `streaming_budget.ramDefaultBudget`) > `ExpertStreamingRequired` 503 naming `--memory-budget-gb` / `memory_budget_gb`. The default is 80 GiB on a 96 GB Mac, 96 on 128 GB (108 with `iogpu.wired_limit_mb` at 120000 or more), the planner's resident need on 48, 64, 192 and 256 GB (a 48 or 64 GB Mac that cannot hold the pack resident streams at the largest budget its limits and its preflight admit, and the load line says which limit stepped it down; a Mac of another size, 32 or 36 GB, has no default), each stepped down to the largest whole GiB that fits the lower of the residency limit and the user-wire cap beside a 1M request and an image encode. Every load path that takes a budget (serve, `kld`) resolves it through `model_load/streaming.withRamDefault`, never its own copy; the DeepSeek layer-major capture sizes its window batch from that budget.
   An explicit launch flag always beats `model-settings.json` ([server-lifecycle](server-lifecycle.md#settings)).
 - The load's fit check prices serving at the per-request ladder's floor rung (512), since a request picks its own
   rung against free memory; a pinned chunk is priced as given; an explicit
   `--prefill-chunk-min` sets the floor the load proves.
-- **A streamed Flash-Next bills no expert fill peak** (`model_load.billedFillPeakBytes`); MiMo and GLM keep theirs. The
+- **A streamed Flash-Next bills no expert fill peak** (`bills.billedFillPeakBytes`); MiMo and GLM keep theirs. The
   fill peak (`fillPeakBytes`: two union workspaces, a cache layer, a batch) rode on top of a budget that already holds
   the union workspace and the bounce. M1 Max, `--ssd-budget-gb 23`, kv8, lean: a cold 8k prompt peaked 1,224 MiB over
   the loaded weights and a 45k 1,683, the resident pack's own peak, against bills of 3,270 and 3,821 that carried it.

@@ -33,6 +33,10 @@ test {
     _ = @import("layer_weights.zig");
     _ = @import("model_discovery.zig");
     _ = @import("model_load.zig");
+    _ = @import("model_load/streaming.zig");
+    _ = @import("model_load/weights.zig");
+    _ = @import("model_load/prefix_attach.zig");
+    _ = @import("model_load/cooler_lifecycle.zig");
     _ = @import("model_registry.zig");
     _ = @import("model_test.zig");
     _ = @import("ngram_store.zig");
