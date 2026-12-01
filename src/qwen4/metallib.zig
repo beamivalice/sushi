@@ -143,6 +143,36 @@ fn hcReadUFilter(targs: []const custom.RuntimeTarg) bool {
     return @rem(r, vpw) == 0 and @rem(r, gs) == 0;
 }
 
+fn int8QuantGsOk(targs: []const custom.RuntimeTarg) bool {
+    const gs = findIntTarg(targs, "GS") orelse return false;
+    const with_qsum = findIntTarg(targs, "WITH_QSUM") orelse return false;
+    return if (with_qsum != 0) (gs == 64 or gs == 128) else (gs == 32 or gs == 128);
+}
+
+fn gdnNormGateInt8FcFilter(targs: []const custom.RuntimeTarg) bool {
+    if (!int8QuantGsOk(targs)) return false;
+    const hv = findIntTarg(targs, "HV") orelse return false;
+    const dv = findIntTarg(targs, "DV") orelse return false;
+    const zs = findIntTarg(targs, "ZSTRIDE") orelse return false;
+    const zo = findIntTarg(targs, "ZOFF") orelse return false;
+    return hv > 0 and dv == 128 and zo >= 0 and zs >= zo + hv * dv;
+}
+
+fn hcMixInt8FcFilter(targs: []const custom.RuntimeTarg) bool {
+    if (!int8QuantGsOk(targs)) return false;
+    const hc = findIntTarg(targs, "HC") orelse return false;
+    const h = findIntTarg(targs, "H") orelse return false;
+    return hc >= 1 and hc <= 8 and h >= 128 and h <= 4096 and @rem(h, 128) == 0;
+}
+
+fn attnGateInt8FcFilter(targs: []const custom.RuntimeTarg) bool {
+    if (!int8QuantGsOk(targs)) return false;
+    const h = findIntTarg(targs, "H") orelse return false;
+    const d = findIntTarg(targs, "D") orelse return false;
+    const gs = findIntTarg(targs, "GS") orelse return false;
+    return h >= 1 and d >= 8 and @rem(d, 8) == 0 and @rem(h * d, gs) == 0;
+}
+
 const gdn_params = [_]ParamSpec{
     .{ .name = "InT", .kind = .ct_dtype, .dtypes = &floats },
     .{ .name = "StT", .kind = .ct_dtype, .dtypes = &bf_f32 },
@@ -567,6 +597,33 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "SWISH", .kind = .fc_int },
         },
     },
+    .{
+        .name = "sushi_gdn_normgate_int8",
+        .source = if (custom.is_codegen) qgdn.GDN_NORMGATE_INT8_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "y", .ty = par("T") },
+            .{ .name = "z", .ty = par("T") },
+            .{ .name = "norm_w", .ty = par("T") },
+            .{ .name = "eps", .ty = fix(.float32), .scalar = true },
+            .{ .name = "sigtab", .ty = par("T") },
+        },
+        .outputs = &.{
+            .{ .name = "xq", .ty = fix(.int8) },
+            .{ .name = "xs", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "HV", .kind = .fc_int },
+            .{ .name = "DV", .kind = .fc_int, .ints = &.{128} },
+            .{ .name = "ZSTRIDE", .kind = .fc_int },
+            .{ .name = "ZOFF", .kind = .fc_int },
+            .{ .name = "TAB", .kind = .fc_int, .ints = &.{ 0, 1 } },
+            .{ .name = "SWISH", .kind = .fc_int, .ints = &.{ 0, 1 } },
+            .{ .name = "GS", .kind = .fc_int, .ints = &.{ 32, 64, 128 } },
+            .{ .name = "WITH_QSUM", .kind = .fc_int, .ints = &.{ 0, 1 } },
+        },
+        .fc_filter = gdnNormGateInt8FcFilter,
+    },
 
     // ── qwen4_qsa_select.zig (1 NAX + 1 SIMD) ──
     .{
@@ -796,6 +853,28 @@ pub const specs: []const KernelSpec = &.{
         .params = &hc_du_params,
         .fc_filter = hcReadUFilter,
     },
+    .{
+        .name = "sushi_qwen4_hc_mix_int8",
+        .header = if (custom.is_codegen) qhc.HC_MIX_INT8_HEADER else "",
+        .source = if (custom.is_codegen) qhc.HC_MIX_INT8_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "up", .ty = par("T") },
+            .{ .name = "normed", .ty = par("T") },
+            .{ .name = "sigtab", .ty = par("T") },
+        },
+        .outputs = &.{
+            .{ .name = "xq", .ty = fix(.int8) },
+            .{ .name = "xs", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "HC", .kind = .fc_int, .ints = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } },
+            .{ .name = "H", .kind = .fc_int },
+            .{ .name = "GS", .kind = .fc_int, .ints = &.{ 32, 64, 128 } },
+            .{ .name = "WITH_QSUM", .kind = .fc_int, .ints = &.{ 0, 1 } },
+        },
+        .fc_filter = hcMixInt8FcFilter,
+    },
 
     // ── qwen4_attn_kernels.zig (2 SIMD kernels) ──
     .{
@@ -842,5 +921,28 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "HK", .kind = .fc_int },
             .{ .name = "RD", .kind = .fc_int },
         },
+    },
+    .{
+        .name = "sushi_qwen4_attn_gate_int8",
+        .header = if (custom.is_codegen) qattn_k.ATTN_GATE_INT8_HEADER else "",
+        .source = if (custom.is_codegen) qattn_k.ATTN_GATE_INT8_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "attn", .ty = par("T") },
+            .{ .name = "gate_in", .ty = par("T") },
+            .{ .name = "sigtab", .ty = par("T") },
+        },
+        .outputs = &.{
+            .{ .name = "xq", .ty = fix(.int8) },
+            .{ .name = "xs", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "H", .kind = .fc_int },
+            .{ .name = "D", .kind = .fc_int },
+            .{ .name = "GATED", .kind = .fc_int, .ints = &.{ 0, 1, 2 } },
+            .{ .name = "GS", .kind = .fc_int, .ints = &.{ 32, 64, 128 } },
+            .{ .name = "WITH_QSUM", .kind = .fc_int, .ints = &.{ 0, 1 } },
+        },
+        .fc_filter = attnGateInt8FcFilter,
     },
 };

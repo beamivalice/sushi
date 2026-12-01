@@ -8,6 +8,7 @@ const trunk_mod = @import("../trunk.zig");
 const linear_mod = @import("../linear.zig");
 const trunk_stq = @import("../trunk_stq.zig");
 const affine_int8 = @import("../affine_int8_nax.zig");
+const fp8_int8 = @import("../fp8_int8_nax.zig");
 const nax_gate = @import("../nax_gate.zig");
 const qwen4_common = @import("qwen4_common.zig");
 const qwen4_attn_kernels = @import("qwen4_attn_kernels.zig");
@@ -18,6 +19,8 @@ const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
 
 const Trunk = trunk_mod.Trunk;
 const Linear = linear_mod.Linear;
+const PreQuantPlan = linear_mod.PreQuantPlan;
+const PreQuantActivation = linear_mod.PreQuantActivation;
 const DenseKVView = trunk_mod.DenseKVView;
 const FUSED256_MIN_Q_LEN = trunk_mod.FUSED256_MIN_Q_LEN;
 const ForwardCtx = trunk_mod.ForwardCtx;
@@ -44,6 +47,7 @@ const qkAngleFor = qwen4_common.qkAngleFor;
 const qwen4Standin = qwen4_common.qwen4Standin;
 const yarnScaleQK = qwen4_common.yarnScaleQK;
 
+const attnGatePreQuant = qwen4_attn_kernels.attnGatePreQuant;
 const fusedQkNormRope = qwen4_attn_kernels.fusedQkNormRope;
 const fusedQkNormRope256 = qwen4_attn_kernels.fusedQkNormRope256;
 const sdpaForceFused = qwen4_attn_kernels.sdpaForceFused;
@@ -91,6 +95,98 @@ pub fn stackedAttnProjections(self: *Trunk, x: mlx.mlx_array, fa: *const FullAtt
     return .{ .q = outs[0], .k = outs[1], .v = outs[2] };
 }
 
+pub var attn_input_prequant_calls: u64 = 0;
+
+/// Shared `PreQuantPlan` covering every input consumer of a full-attention layer (`q`, `k`, `v`,
+/// and `idx_qk` when QSA is active), or `.none` when any consumer requires a BF16 input.
+pub fn attnInputPreQuantPlan(self: *const Trunk, fa: *const FullAttnWeights, batch: c_int, seq_len: c_int, dt: mlx.mlx_dtype) PreQuantPlan {
+    if (trunk_mod.linear_tap != null or batch <= 0 or seq_len <= 0) return .none;
+    const rows: usize = @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len));
+    const hidden: c_int = @intCast(self.config.hidden_size);
+    const lctx = self.linearCtx();
+    const want_qsa = fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa;
+    if (want_qsa) {
+        return Linear.sharedPreQuantPlan(lctx, &.{ &fa.q, &fa.k, &fa.v, &fa.idx_qk }, rows, hidden, dt);
+    }
+    return Linear.sharedPreQuantPlan(lctx, &.{ &fa.q, &fa.k, &fa.v }, rows, hidden, dt);
+}
+
+/// Full-attention layer consuming a pre-quantized INT8 activation (`hc_prefill.mix -> int8`).
+/// Consumes and releases `*qa` immediately after projecting Q/K/V (and `idx_qk` when QSA is active)
+/// so the quantized input buffer never overlaps with QSA, SDPA, or `fa.o`.
+pub fn qwen4AttnPreQuant(
+    self: *Trunk,
+    ctx: *ForwardCtx,
+    qa: *?PreQuantActivation,
+    fa: *const FullAttnWeights,
+    entry: *SSMCacheEntry,
+    layer: u32,
+    cache_len: c_int,
+    pos_base: c_int,
+    batch: c_int,
+    seq_len: c_int,
+    is_prefill: bool,
+) !mlx.mlx_array {
+    defer {
+        if (ctx.arch_ctx.qwen4.qsa_mask.ctx != null) _ = mlx.mlx_array_free(ctx.arch_ctx.qwen4.qsa_mask);
+        ctx.arch_ctx.qwen4.qsa_mask = .{ .ctx = null };
+        if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(ctx.arch_ctx.qwen4.qsa_blocks);
+        ctx.arch_ctx.qwen4.qsa_blocks = .{ .ctx = null };
+        if (ctx.batch_slots) |slots| {
+            for (slots) |sc| {
+                if (sc.arch_ctx.qwen4.qsa_mask.ctx != null) _ = mlx.mlx_array_free(sc.arch_ctx.qwen4.qsa_mask);
+                sc.arch_ctx.qwen4.qsa_mask = .{ .ctx = null };
+                if (sc.arch_ctx.qwen4.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(sc.arch_ctx.qwen4.qsa_blocks);
+                sc.arch_ctx.qwen4.qsa_blocks = .{ .ctx = null };
+            }
+        }
+    }
+    const qa_val = qa.* orelse return error.PreQuantApplyFailed;
+    const xq_arr = switch (qa_val) {
+        .affine => |a| a.xq,
+        .fp8 => |f| f.xq,
+    };
+    const prof = Qwen4AttnProf.begin(xq_arr, seq_len);
+    defer Qwen4AttnProf.active = false;
+    errdefer Qwen4AttnProf.reset();
+
+    const x_shape = [_]c_int{ batch, seq_len, @intCast(self.config.hidden_size) };
+    const lctx = self.linearCtx();
+    const want_qsa = fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa;
+    var proj = AttnVerifyInputs{};
+    errdefer proj.deinit();
+    var idx_qk_proj: ?mlx.mlx_array = null;
+    errdefer if (idx_qk_proj) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    if (want_qsa) {
+        var qkvi: [4]mlx.mlx_array = .{ .{}, .{}, .{}, .{} };
+        if (!(try Linear.applySharedPreQuant(lctx, qa_val, &x_shape, &.{ &fa.q, &fa.k, &fa.v, &fa.idx_qk }, &qkvi))) {
+            return error.PreQuantApplyFailed;
+        }
+        proj = .{ .q = qkvi[0], .k = qkvi[1], .v = qkvi[2] };
+        idx_qk_proj = qkvi[3];
+    } else {
+        var qkv: [3]mlx.mlx_array = .{ .{}, .{}, .{} };
+        if (!(try Linear.applySharedPreQuant(lctx, qa_val, &x_shape, &.{ &fa.q, &fa.k, &fa.v }, &qkv))) {
+            return error.PreQuantApplyFailed;
+        }
+        proj = .{ .q = qkv[0], .k = qkv[1], .v = qkv[2] };
+    }
+    qa_val.deinit();
+    qa.* = null;
+    attn_input_prequant_calls +%= 1;
+
+    // Transfer ownership of `proj` and `idx_qk_proj` into `gatedFullAttnImpl` so they release before SDPA.
+    const owned_proj = proj;
+    proj = .{};
+    const owned_idx = idx_qk_proj;
+    idx_qk_proj = null;
+    const out = try gatedFullAttnImpl(self, ctx, .{}, fa, entry, layer, cache_len, pos_base, batch, seq_len, is_prefill, &owned_proj, true, owned_idx, false, prof);
+    if (prof) Qwen4AttnProf.lap(out, .tail);
+    return out;
+}
+
 /// Full-attention layer with the QSA mask threaded through
 /// `gatedFullAttnProjected` (q-gate, QK norm, partial RoPE, KV cache all shared).
 pub fn qwen4AttnWith(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: *const FullAttnWeights, entry: *SSMCacheEntry, layer: u32, cache_len: c_int, pos_base: c_int, batch: c_int, seq_len: c_int, is_prefill: bool) !mlx.mlx_array {
@@ -116,7 +212,7 @@ pub fn qwen4AttnProjected(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: 
     const prof = Qwen4AttnProf.begin(x, seq_len);
     defer Qwen4AttnProf.active = false;
     errdefer Qwen4AttnProf.reset();
-    const out = try gatedFullAttnProjected(self, ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len, is_prefill, projected, skip_output, prof);
+    const out = try gatedFullAttnImpl(self, ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len, is_prefill, projected, false, null, skip_output, prof);
     if (prof) Qwen4AttnProf.lap(out, .tail);
     return out;
 }
@@ -137,6 +233,31 @@ pub fn gatedFullAttnProjected(
     skip_output: bool,
     attn_prof: bool,
 ) !mlx.mlx_array {
+    return gatedFullAttnImpl(self, ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len, is_prefill, projected, false, null, skip_output, attn_prof);
+}
+
+fn gatedFullAttnImpl(
+    self: *Trunk,
+    ctx: *ForwardCtx,
+    x: mlx.mlx_array,
+    fa: *const FullAttnWeights,
+    entry: *SSMCacheEntry,
+    layer: u32,
+    cache_len: c_int,
+    pos_base: c_int,
+    batch: c_int,
+    seq_len: c_int,
+    is_prefill: bool,
+    projected: ?*const AttnVerifyInputs,
+    owns_projected: bool,
+    pre_idx_qk: ?mlx.mlx_array,
+    skip_output: bool,
+    attn_prof: bool,
+) !mlx.mlx_array {
+    var idx_qk_proj: ?mlx.mlx_array = pre_idx_qk;
+    defer if (idx_qk_proj) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
     const offset = pos_base + cache_len;
     const cache = ctx.cache;
     const cfg = &self.config;
@@ -151,16 +272,23 @@ pub fn gatedFullAttnProjected(
     var stacked = if (projected == null) try stackedAttnProjections(self, x, fa) else null;
     defer if (stacked) |*values| values.deinit();
     const given: ?*const AttnVerifyInputs = if (stacked) |*values| values else projected;
+    const owns_qkv = given == null or (stacked == null and owns_projected);
 
     // Only defer QSA into the Q/K/V qmatmulShared bundle when fa.idx_qk can share the
-    // INT8 activation quantization with affine Q/K/V siblings. Otherwise run qsaMask
+    // INT8 activation quantization with Q/K/V siblings. Otherwise run qsaMask
     // BEFORE allocating q_proj/k_proj/v_proj so EXL3/BF16/non-NAX/short paths never
     // hold Q/K/V live across the indexer peak or fold Q/K/V time into .indexer prof.
     const want_qsa = fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa;
-    const wide_rows = batch > 0 and seq_len > 0 and @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len)) >= affine_int8.MIN_M;
-    const share_idx_qk = want_qsa and given == null and wide_rows and
-        affine_int8.enabled() and nax_gate.verifyQmmNaxAvailable() and
-        fa.idx_qk == .affine and (fa.q == .affine or fa.k == .affine or fa.v == .affine);
+    const total_rows: usize = if (batch > 0 and seq_len > 0) @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len)) else 0;
+    const wide_rows = total_rows >= @min(affine_int8.MIN_M, @min(fp8_int8.block_min_m, fp8_int8.mxfp8_min_m));
+    const fp8_share_plan: PreQuantPlan = if (idx_qk_proj == null and want_qsa and given == null and wide_rows and x.ctx != null and trunk_mod.linear_tap == null) blk_fp: {
+        const p = Linear.sharedPreQuantPlan(self.linearCtx(), &.{ &fa.q, &fa.k, &fa.v, &fa.idx_qk }, total_rows, @intCast(cfg.hidden_size), mlx.mlx_array_dtype(x));
+        break :blk_fp if (p == .fp8_block_g128 or p == .mxfp8_g32) p else .none;
+    } else .none;
+    const share_idx_qk = idx_qk_proj != null or (want_qsa and given == null and wide_rows and
+        nax_gate.verifyQmmNaxAvailable() and
+        ((total_rows >= affine_int8.MIN_M and affine_int8.enabled() and fa.idx_qk == .affine and (fa.q == .affine or fa.k == .affine or fa.v == .affine)) or
+            fp8_share_plan != .none));
     if (want_qsa and !share_idx_qk) {
         ctx.arch_ctx.qwen4.qsa_mask = try qwen4_qsa.qsaMask(self, ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len);
         if (attn_prof) Qwen4AttnProf.lap(if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null) ctx.arch_ctx.qwen4.qsa_blocks else ctx.arch_ctx.qwen4.qsa_mask, .indexer);
@@ -176,19 +304,15 @@ pub fn gatedFullAttnProjected(
     }
 
     var q_proj: ?mlx.mlx_array = null;
-    defer if (given == null) if (q_proj) |a| {
+    defer if (owns_qkv) if (q_proj) |a| {
         _ = mlx.mlx_array_free(a);
     };
     var k_proj: ?mlx.mlx_array = null;
-    defer if (given == null) if (k_proj) |a| {
+    defer if (owns_qkv) if (k_proj) |a| {
         _ = mlx.mlx_array_free(a);
     };
     var v_proj: ?mlx.mlx_array = null;
-    defer if (given == null) if (v_proj) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
-    var idx_qk_proj: ?mlx.mlx_array = null;
-    defer if (idx_qk_proj) |a| {
+    defer if (owns_qkv) if (v_proj) |a| {
         _ = mlx.mlx_array_free(a);
     };
     if (given) |values| {
@@ -197,8 +321,24 @@ pub fn gatedFullAttnProjected(
         v_proj = values.v;
     } else if (wide_rows) {
         if (share_idx_qk) {
-            var qkvi: [4]mlx.mlx_array = undefined;
-            try self.qmatmulShared(x, &.{ &fa.q, &fa.k, &fa.v, &fa.idx_qk }, &qkvi);
+            var qkvi: [4]mlx.mlx_array = .{ .{}, .{}, .{}, .{} };
+            var did_fp8_share = false;
+            if (fp8_share_plan != .none) blk_fp8: {
+                var x2 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(x2);
+                try mlx.check(mlx.mlx_reshape(&x2, x, &[_]c_int{ @intCast(total_rows), @intCast(cfg.hidden_size) }, 2, self.s));
+                const gs: c_int = if (fp8_share_plan == .mxfp8_g32) 32 else 128;
+                const qaf = (try fp8_int8.quantizeRowsGs(self.s, x2, false, gs)) orelse break :blk_fp8;
+                defer qaf.deinit();
+                const qa: PreQuantActivation = .{ .fp8 = qaf };
+                const x_shape = [_]c_int{ batch, seq_len, @intCast(cfg.hidden_size) };
+                if (try Linear.applySharedPreQuant(self.linearCtx(), qa, &x_shape, &.{ &fa.q, &fa.k, &fa.v, &fa.idx_qk }, &qkvi)) {
+                    did_fp8_share = true;
+                }
+            }
+            if (!did_fp8_share) {
+                try self.qmatmulShared(x, &.{ &fa.q, &fa.k, &fa.v, &fa.idx_qk }, &qkvi);
+            }
             q_proj = qkvi[0];
             k_proj = qkvi[1];
             v_proj = qkvi[2];
@@ -242,7 +382,9 @@ pub fn gatedFullAttnProjected(
         _ = mlx.mlx_array_free(a);
     };
     var gate: mlx.mlx_array = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gate);
+    defer if (gate.ctx != null) {
+        _ = mlx.mlx_array_free(gate);
+    };
 
     if (cfg.attn_output_gate) {
         // Reshape the Q-proj output to [B, S, H, D*2]
@@ -278,7 +420,7 @@ pub fn gatedFullAttnProjected(
         Qwen4Trace.set(&tr.v3_raw, v_proj.?);
         Qwen4Trace.set(&tr.gate3, gate);
     };
-    if (given == null and cfg.attn_output_gate) {
+    if (owns_qkv and cfg.attn_output_gate) {
         _ = mlx.mlx_array_free(q_proj.?);
         q_proj = null;
     }
@@ -303,7 +445,7 @@ pub fn gatedFullAttnProjected(
     try mlx.check(mlx.mlx_transpose_axes(&v_t.?, v_r.?, &perm, 4, self.s));
     _ = mlx.mlx_array_free(v_r.?);
     v_r = null;
-    if (given == null) {
+    if (owns_qkv) {
         _ = mlx.mlx_array_free(v_proj.?);
         v_proj = null;
     }
@@ -420,13 +562,15 @@ pub fn gatedFullAttnProjected(
         }
     }
     // Release pre-RoPE Q/K intermediates before KV update and dense/sparse attention.
+    // Keep `q_gate_r` alive alongside `gate` (same backing buffer) so `attnGatePreQuant`
+    // can read the packed `[B, S, H, 2*D]` buffer copy-free and release both before `fa.o`.
     _ = mlx.mlx_array_free(queries.?);
     queries = null;
-    if (q_gate_r) |a| {
+    if (!cfg.attn_output_gate) if (q_gate_r) |a| {
         _ = mlx.mlx_array_free(a);
         q_gate_r = null;
-    }
-    if (given == null) {
+    };
+    if (owns_qkv) {
         if (q_proj) |a| {
             _ = mlx.mlx_array_free(a);
             q_proj = null;
@@ -446,7 +590,9 @@ pub fn gatedFullAttnProjected(
     // o_proj, MLP) is batch-invariant and stays shared.
     if (ctx.batch_slots) |slots| {
         var attn_out_b = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(attn_out_b);
+        defer if (attn_out_b.ctx != null) {
+            _ = mlx.mlx_array_free(attn_out_b);
+        };
         {
             var cache_buf: [MAX_BATCH_ROWS]*KVCache = undefined;
             for (slots, 0..) |slot_ctx, i| cache_buf[i] = slot_ctx.cache;
@@ -508,7 +654,7 @@ pub fn gatedFullAttnProjected(
                 try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out_b, q_rope, stacked_k, stacked_v, attn_scale, "array", stacked_mask, .{ .ctx = null }, false, self.s));
             }
         }
-        return gatedAttnTail(self, attn_out_b, gate, fa, flat_shape, skip_output);
+        return gatedAttnTailWithGatePack(self, &attn_out_b, &gate, &q_gate_r, fa, flat_shape, skip_output, true);
     }
 
     // Each arm that reads the dense pair builds it (`dense`): the packed gathers read only the quant triples.
@@ -530,7 +676,9 @@ pub fn gatedFullAttnProjected(
 
     // Attention
     var attn_out = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(attn_out);
+    defer if (attn_out.ctx != null) {
+        _ = mlx.mlx_array_free(attn_out);
+    };
     const none_mask = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(none_mask);
 
@@ -632,7 +780,7 @@ pub fn gatedFullAttnProjected(
     if (Qwen4AttnProf.active) Qwen4AttnProf.lap(attn_out, .qsa);
 
     if (layer == 3) if (qwen4_common.qwen4_trace) |tr| Qwen4Trace.set(&tr.attn3_pre_tail, attn_out);
-    return gatedAttnTail(self, attn_out, gate, fa, flat_shape, skip_output);
+    return gatedAttnTailWithGatePack(self, &attn_out, &gate, &q_gate_r, fa, flat_shape, skip_output, true);
 }
 
 /// Shared tail of `gatedFullAttnProjected`: transpose the attention output back
@@ -646,18 +794,63 @@ pub fn gatedAttnTail(
     flat_shape: [3]c_int,
     skip_output: bool,
 ) !mlx.mlx_array {
+    var a_ref = attn_out;
+    var g_ref = gate;
+    var qg_none: ?mlx.mlx_array = null;
+    return gatedAttnTailWithGatePack(self, &a_ref, &g_ref, &qg_none, fa, flat_shape, skip_output, false);
+}
+
+fn gatedAttnTailWithGatePack(
+    self: *Trunk,
+    attn_out: *mlx.mlx_array,
+    gate: *mlx.mlx_array,
+    q_gate_r: *?mlx.mlx_array,
+    fa: *const FullAttnWeights,
+    flat_shape: [3]c_int,
+    skip_output: bool,
+    comptime consume_inputs: bool,
+) !mlx.mlx_array {
+    // Fused transpose (+ optional sigmoid output gate) -> int8 -> fa.o: eliminates the
+    // `[B, S, H*D]` BF16 activation buffer, strided copy, and standalone `quantizeRows`,
+    // freeing `attn_out`/`gate`/`q_gate_r` before `fa.o` allocates its output.
+    if (!skip_output and trunk_mod.linear_tap == null and attn_out.ctx != null and
+        flat_shape[0] > 0 and flat_shape[1] > 0 and flat_shape[2] > 0)
+    {
+        const rows: usize = @as(usize, @intCast(flat_shape[0])) * @as(usize, @intCast(flat_shape[1]));
+        const lctx = self.linearCtx();
+        const plan = fa.o.preQuantPlan(lctx, rows, flat_shape[2], mlx.mlx_array_dtype(attn_out.*), false);
+        if (plan != .none) {
+            if (try attnGatePreQuant(self.s, attn_out.*, gate.*, q_gate_r.*, self.config.attn_output_gate, plan)) |qa| {
+                defer qa.deinit();
+                if (consume_inputs) {
+                    _ = mlx.mlx_array_free(attn_out.*);
+                    attn_out.* = .{};
+                    if (gate.ctx != null) {
+                        _ = mlx.mlx_array_free(gate.*);
+                        gate.* = .{};
+                    }
+                    if (q_gate_r.*) |qg| {
+                        _ = mlx.mlx_array_free(qg);
+                        q_gate_r.* = null;
+                    }
+                }
+                return (try fa.o.applyPreQuant(lctx, qa, &flat_shape)) orelse return error.PreQuantApplyFailed;
+            }
+        }
+    }
+
     // Transpose back [B,H,S,D] -> [B,S,H,D] (view)
     const perm_back = [_]c_int{ 0, 2, 1, 3 };
     var attn_t = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(attn_t);
-    try mlx.check(mlx.mlx_transpose_axes(&attn_t, attn_out, &perm_back, 4, self.s));
+    try mlx.check(mlx.mlx_transpose_axes(&attn_t, attn_out.*, &perm_back, 4, self.s));
 
     // Optional output gating: multiply 4-D (strided inputs are copy-free
     // in the elementwise kernel), then flatten the CONTIGUOUS product —
     // a free view. Flattening attn_t/gate first paid two REAL Copy
     // kernels per call (reshape of a transpose/split view).
     if (self.config.attn_output_gate) {
-        if (try mlx.engine.fusedChain(mlx.engine.chains.sigmoid_gate, self.s, &.{ attn_t, gate })) |gated_4d| {
+        if (try mlx.engine.fusedChain(mlx.engine.chains.sigmoid_gate, self.s, &.{ attn_t, gate.* })) |gated_4d| {
             defer _ = mlx.mlx_array_free(gated_4d);
             var gated = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(gated);
@@ -667,7 +860,7 @@ pub fn gatedAttnTail(
         }
         var gate_sig = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(gate_sig);
-        try mlx.check(mlx.mlx_sigmoid(&gate_sig, gate, self.s));
+        try mlx.check(mlx.mlx_sigmoid(&gate_sig, gate.*, self.s));
         var gated_4d = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(gated_4d);
         try mlx.check(mlx.mlx_multiply(&gated_4d, attn_t, gate_sig, self.s));

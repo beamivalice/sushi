@@ -684,8 +684,10 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
         try t.expectEqual(@as(u64, 6_625_612_978), plan_at.needAt(18 * gib).?);
         if (nax_gate.verifyQmmNaxAvailable()) {
             affine_int8.override = true;
-            try t.expectEqual(@as(u64, 6_635_639_986), plan_at.needAt(17 * gib).?);
-            try t.expectEqual(@as(u64, 6_635_639_986), plan_at.needAt(18 * gib).?);
+            // Producer -> int8 fusion reduces dense INT8 scratch on `QWEN4_TEST_MODEL` from 10240-wide
+            // (`+10_027_008` B) to residual 2560-wide (`+2_506_752` B), saving `7_520_256` B.
+            try t.expectEqual(@as(u64, 6_628_119_730), plan_at.needAt(17 * gib).?);
+            try t.expectEqual(@as(u64, 6_628_119_730), plan_at.needAt(18 * gib).?);
             affine_int8.override = false;
         }
         sushi_exl3.kernels.int8_prefill_force = false;
@@ -791,4 +793,102 @@ test "under a declared wired limit the RAM hot-cache budget leaves the unplanned
     errdefer std.debug.print("ceiling {d} MiB: hot cache {d} MiB + active {d} MiB + 262,144-token KV {d} MiB + reserve {d} MiB = {d} MiB\n", .{ floor / MiB, budget / MiB, active / MiB, ctx_kv / MiB, reserve / MiB, (budget + active + ctx_kv + reserve) / MiB });
     try t.expectEqual(@as(u64, 55_296) * MiB, floor);
     try t.expect(budget +| active +| ctx_kv +| reserve <= floor);
+}
+
+test "Flash-Next prefill reserve: producer -> int8 fusion credits NAX+INT8 activation savings, preserves non-NAX verbatim, and keeps prompt monotonicity" {
+    const t = std.testing;
+    const qwen4_bill = @import("qwen4_bill.zig");
+    const affine_int8 = @import("../affine_int8_nax.zig");
+    const fp8_int8 = @import("../fp8_int8_nax.zig");
+    const nax_gate = @import("../nax_gate.zig");
+
+    const saved_affine = affine_int8.override;
+    const saved_fp8 = fp8_int8.block_override;
+    defer {
+        affine_int8.override = saved_affine;
+        fp8_int8.block_override = saved_fp8;
+    }
+
+    var cfg = fixtures.qwen4MeasuredTestConfig();
+    cfg.quant_mode = .affine;
+    cfg.quant_bits = 4;
+    cfg.quant_group_size = 64;
+    cfg.hidden_act = .silu;
+    cfg.hc_count = 4;
+    cfg.hc_lowrank = 320;
+    cfg.overrides.mtp = false;
+    cfg.affine_prefill = .{
+        .scanned = true,
+        .has_int8_dense = true,
+        .has_int8_moe = false,
+        .max_int8_dense_in = 10240,
+        .min_int8_dense_gs = 64,
+        .has_int8_gs64 = true,
+    };
+
+    const kv_bits = bills_policy.defaultKvBits(&cfg);
+
+    // 1. Non-NAX (`forceMatrix(false)`): fusion credit is strictly 0 and reserve is byte-identical.
+    {
+        const no_nax = sushi_exl3.device.forceMatrix(false);
+        defer no_nax.end();
+        affine_int8.override = true;
+        try t.expectEqual(@as(u64, 0), qwen4_bill.qwen4ProducerFusionSavedBytes(&cfg, 1024));
+        try t.expect(qwen4_bill.transientReserve(&cfg, kv_bits, 1024, 4096) == null);
+    }
+
+    // 2. NAX + INT8 active:
+    //    - MTP-on retains `hc * hidden` for unfused `mtp.fc_hid` beside live BF16 `hn` (never under-bills).
+    //    - MTP-off strictly lowers `prefillTransientReserveAtKv` while staying >= the `affine_int8.override = false`
+    //      floor, and stays strictly monotone across the 255 -> 256 `MIN_M` boundary through 4096.
+    if (nax_gate.verifyQmmNaxAvailable()) {
+        const nax = sushi_exl3.device.forceMatrix(true);
+        defer nax.end();
+
+        affine_int8.override = true;
+        var cfg_mtp = cfg;
+        cfg_mtp.overrides.mtp = true;
+        try t.expectEqual(@as(u64, 0), qwen4_bill.qwen4ProducerFusionSavedBytes(&cfg_mtp, 1024));
+        try t.expect(qwen4_bill.transientReserve(&cfg_mtp, kv_bits, 1024, 4096) == null);
+
+        affine_int8.override = false;
+        const off_res = bills_mlx.prefillTransientReserveAtKv(&cfg, kv_bits, 1024, 4096);
+        try t.expectEqual(@as(u64, 0), qwen4_bill.qwen4ProducerFusionSavedBytes(&cfg, 1024));
+
+        affine_int8.override = true;
+        const saved = qwen4_bill.qwen4ProducerFusionSavedBytes(&cfg, 1024);
+        const unfused_i8 = bills_mlx.affineInt8ScratchBytes(&cfg, 1024);
+        try t.expect(saved > 0 and saved < unfused_i8);
+        const on_res = bills_mlx.prefillTransientReserveAtKv(&cfg, kv_bits, 1024, 4096);
+        try t.expect(on_res >= off_res);
+        try t.expectEqual(off_res + (unfused_i8 - saved), on_res);
+
+        // Non-vacuous chunk-width monotonicity across INT8 MIN_M (255 -> 256 -> 4096).
+        try t.expectEqual(@as(u64, 0), qwen4_bill.qwen4ProducerFusionSavedBytes(&cfg, 255));
+        try t.expect(qwen4_bill.qwen4ProducerFusionSavedBytes(&cfg, 256) > 0);
+        const widths = [_]u64{ 1, 64, 128, 129, 255, 256, 257, 512, 1024, 4096 };
+        var prev_res: u64 = 0;
+        var prev_kv: u64 = 0;
+        for (widths) |w| {
+            const cur_res = bills_mlx.prefillTransientReserve(&cfg, kv_bits, w);
+            const cur_kv = bills_mlx.prefillTransientReserveAtKv(&cfg, kv_bits, w, 4096);
+            try t.expect(cur_res >= prev_res);
+            try t.expect(cur_kv >= prev_kv);
+            prev_res = cur_res;
+            prev_kv = cur_kv;
+        }
+        try t.expect(bills_mlx.prefillTransientReserve(&cfg, kv_bits, 4096) > bills_mlx.prefillTransientReserve(&cfg, kv_bits, 256));
+        try t.expect(bills_mlx.prefillTransientReserveAtKv(&cfg, kv_bits, 4096, 4096) > bills_mlx.prefillTransientReserveAtKv(&cfg, kv_bits, 256, 4096));
+
+        // FP8-trunk Qwen4 checkpoint: NAX+INT8 credits fused `gdn_out`/`attn_o`/`down` in `fp8Scratch`.
+        var fp8_cfg = cfg;
+        fp8_cfg.fp8_block128_trunk = true;
+        fp8_cfg.quant_bits = 8;
+        fp8_cfg.affine_prefill = .{};
+        fp8_int8.block_override = false;
+        const fp8_off = qwen4_bill.fp8Scratch(&fp8_cfg, 1024).?;
+        fp8_int8.block_override = true;
+        const fp8_on = qwen4_bill.fp8Scratch(&fp8_cfg, 1024).?;
+        try t.expect(fp8_on > 0 and fp8_on < fp8_off);
+    }
 }

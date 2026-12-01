@@ -54,6 +54,11 @@ hidden 2560, expert intermediate 640. Served STQ packs and the BF16 checkpoint d
   separate norm-gate remains as legacy/fallback. A
   full-attention layer's q/k norm and RoPE are one kernel at every width (`fusedQkNormRope256` reads S from q's shape:
   one pipeline, the composed chain's bytes); only M-RoPE image chunks compose. Details in [engine-kernels](engine-kernels.md).
+- **Prefill producer → `int8` fusion (NAX + INT8)**: at prefill widths where every downstream consumer shares an affine/FP8/MXFP8
+  `PreQuantPlan`, `sushi_qwen4_hc_mix_int8`, `sushi_gdn_normgate_int8`, `sushi_qwen4_attn_gate_int8`, `swigluDownPreQuant`,
+  and MTP `pre_norm_emb -> int8` emit `(xq, xs)` directly without materializing BF16 intermediates (`src/qwen4/metallib.zig`,
+  envelope-keyed by `int8_nax_flags` in `qwen4_plan.zig`, credited in `qwen4_bill.zig`; non-NAX/STQ/EXL3 fallback is untouched).
+  Details in [engine-kernels](engine-kernels.md).
 - **Trunk storage is per tensor** ([pack-format](pack-format.md#qwen4-stq)): a projection is the affine/dense `(w, s, b)`
   triple or a trellis bank carried in the same three slots (`w` the U16 trellis `[1, in/16, out/16, n]`, `s` and `b` the
   F16 scales), and `Trunk.qmatmul` tells them apart by `w`'s dtype, so every call site serves a mixed pack. Tensors

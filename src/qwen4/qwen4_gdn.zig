@@ -10,6 +10,13 @@ const gdn_decode = @import("gdn_decode.zig");
 const mlx = @import("../mlx.zig");
 const log = @import("../log.zig");
 const trunk_stq = @import("../trunk_stq.zig");
+const linear_mod = @import("../linear.zig");
+const Linear = linear_mod.Linear;
+const PreQuantPlan = linear_mod.PreQuantPlan;
+const PreQuantActivation = linear_mod.PreQuantActivation;
+const affine_int8 = @import("../affine_int8_nax.zig");
+const fp8_int8 = @import("../fp8_int8_nax.zig");
+const nax_gate = @import("../nax_gate.zig");
 const bindLinears = @import("../layer_weights.zig").bindLinears;
 const sushi_exl3 = @import("sushi_exl3");
 const testing = std.testing;
@@ -849,6 +856,327 @@ pub fn gdnNormGateFused(
         log.info("[gdn] fused norm-gate engaged: Hv={d} S={d} gate={s}\n", .{ hv, seq, if (swish) "swish" else "sigmoid" });
     }
     return out;
+}
+
+/// Fused GDN norm-gate -> symmetric `int8` (`GS in {32, 64, 128}`, `WITH_QSUM in {0, 1}`).
+/// Mirrors `GDN_NORMGATE_SOURCE`'s exact per-head RMSNorm and gate rounding, then quantizes
+/// directly into `QuantizedActivation` `(xq, xs)` with zero-padded `rpad` tail rows, eliminating
+/// the `[B, S, Hv*128]` BF16 buffer and standalone `quantizeRows` pass before `la.out`.
+pub const GDN_NORMGATE_INT8_SOURCE: [:0]const u8 =
+    \\const uint lane = thread_position_in_threadgroup.x;
+    \\const int row = int(threadgroup_position_in_grid.y);
+    \\const int head = int(threadgroup_position_in_grid.z);
+    \\const int M = y_shape[0] * y_shape[1];
+    \\const int K = HV * DV;
+    \\const int gph = (GS == 128) ? 1 : ((GS == 64) ? 2 : 4);
+    \\const int KG = HV * gph;
+    \\const uint lane_mask = (GS == 128) ? 31u : ((GS == 64) ? 15u : 7u);
+    \\const int g_local = (GS == 128) ? 0 : ((GS == 64) ? int(lane >> 4) : int(lane >> 3));
+    \\const int g = head * gph + g_local;
+    \\const int64_t xq_off = int64_t(row) * K + int64_t(head) * DV + int(lane) * 4;
+    \\if (row >= M) {
+    \\  ((device uint*)xq)[xq_off / 4] = 0u;
+    \\  if ((lane & lane_mask) == 0u) {
+    \\    if (WITH_QSUM != 0) {
+    \\      device float* row_xs = xs + int64_t(row) * (2 * KG);
+    \\      row_xs[g] = 0.0f;
+    \\      row_xs[KG + g] = 0.0f;
+    \\    } else {
+    \\      xs[int64_t(row) * KG + g] = 0.0f;
+    \\    }
+    \\  }
+    \\  return;
+    \\}
+    \\const int64_t ybase = (int64_t(row) * HV + head) * DV + int(lane) * 4;
+    \\float xbuf[4];
+    \\float sumsq = 0.0f;
+    \\#pragma clang loop unroll(full)
+    \\for (int i = 0; i < 4; ++i) {
+    \\  xbuf[i] = float(y[ybase + i]);
+    \\  sumsq += xbuf[i] * xbuf[i];
+    \\}
+    \\sumsq = simd_sum(sumsq);
+    \\const float inv = metal::precise::rsqrt(sumsq / float(DV) + eps);
+    \\const int64_t zbase = int64_t(row) * ZSTRIDE + ZOFF + int64_t(head) * DV + int(lane) * 4;
+    \\T bv[4];
+    \\ushort raw_b[4];
+    \\uint max_ab = 0u;
+    \\int has_nan = 0;
+    \\#pragma clang loop unroll(full)
+    \\for (int i = 0; i < 4; ++i) {
+    \\  const T normed = norm_w[lane * 4 + i] * T(xbuf[i] * inv);
+    \\  const T zv = z[zbase + i];
+    \\  T sig;
+    \\  if (TAB != 0) {
+    \\    sig = sigtab[as_type<ushort>(zv)];
+    \\  } else {
+    \\    const T sy = T(1) / (T(1) + metal::exp(metal::abs(zv)));
+    \\    sig = zv < T(0) ? sy : T(1) - sy;
+    \\  }
+    \\  const T val = (SWISH != 0) ? (zv * sig) * normed : normed * sig;
+    \\  bv[i] = val;
+    \\  const ushort rb = as_type<ushort>(val);
+    \\  raw_b[i] = rb;
+    \\  const uint ab = uint(rb & 0x7FFFu);
+    \\  has_nan |= int(ab > 0x7F80u);
+    \\  max_ab = max(max_ab, ab);
+    \\}
+    \\max_ab = max(max_ab, simd_shuffle_xor(max_ab, ushort(1)));
+    \\has_nan |= simd_shuffle_xor(has_nan, ushort(1));
+    \\max_ab = max(max_ab, simd_shuffle_xor(max_ab, ushort(2)));
+    \\has_nan |= simd_shuffle_xor(has_nan, ushort(2));
+    \\max_ab = max(max_ab, simd_shuffle_xor(max_ab, ushort(4)));
+    \\has_nan |= simd_shuffle_xor(has_nan, ushort(4));
+    \\if (GS >= 64) {
+    \\  max_ab = max(max_ab, simd_shuffle_xor(max_ab, ushort(8)));
+    \\  has_nan |= simd_shuffle_xor(has_nan, ushort(8));
+    \\}
+    \\if (GS == 128) {
+    \\  max_ab = max(max_ab, simd_shuffle_xor(max_ab, ushort(16)));
+    \\  has_nan |= simd_shuffle_xor(has_nan, ushort(16));
+    \\}
+    \\const bool nan_grp = has_nan != 0;
+    \\const bool finite_grp = !nan_grp && (max_ab < 0x7F80u);
+    \\const bool tiny_grp = finite_grp && (max_ab > 0u) && (max_ab < 0x0E00u);
+    \\float amax = 0.0f;
+    \\float fv_arr[4];
+    \\if (tiny_grp) {
+    \\  amax = (max_ab < 0x0080u)
+    \\      ? (as_type<float>(0x1D000000u) * float(max_ab))
+    \\      : as_type<float>((max_ab + 0x2000u) << 16);
+    \\  #pragma clang loop unroll(full)
+    \\  for (int i = 0; i < 4; ++i) {
+    \\    const ushort rb = raw_b[i];
+    \\    const uint ab = uint(rb & 0x7FFFu);
+    \\    const uint sign32 = uint(rb & 0x8000u) << 16;
+    \\    fv_arr[i] = (ab < 0x0080u)
+    \\        ? (as_type<float>(sign32 | 0x1D000000u) * float(ab))
+    \\        : as_type<float>((uint(rb) + 0x2000u) << 16);
+    \\  }
+    \\} else {
+    \\  amax = (max_ab == 0u) ? 0.0f : as_type<float>(max_ab << 16);
+    \\  #pragma clang loop unroll(full)
+    \\  for (int i = 0; i < 4; ++i) {
+    \\    fv_arr[i] = float(bv[i]);
+    \\  }
+    \\}
+    \\const float qinv = (finite_grp && amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    \\char4 q4;
+    \\int qsum = 0;
+    \\if (finite_grp) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (int i = 0; i < 4; ++i) {
+    \\    const int qv = clamp(int(rint(fv_arr[i] * qinv)), -127, 127);
+    \\    q4[i] = static_cast<char>(qv);
+    \\    qsum += qv;
+    \\  }
+    \\} else {
+    \\  #pragma clang loop unroll(full)
+    \\  for (int i = 0; i < 4; ++i) {
+    \\    const float f = fv_arr[i];
+    \\    const int qv = nan_grp ? 0 : (isinf(f) ? (f > 0.0f ? 127 : -127) : 0);
+    \\    q4[i] = static_cast<char>(qv);
+    \\    qsum += qv;
+    \\  }
+    \\}
+    \\if (WITH_QSUM != 0) {
+    \\  qsum += simd_shuffle_xor(qsum, ushort(1));
+    \\  qsum += simd_shuffle_xor(qsum, ushort(2));
+    \\  qsum += simd_shuffle_xor(qsum, ushort(4));
+    \\  if (GS >= 64) qsum += simd_shuffle_xor(qsum, ushort(8));
+    \\  if (GS == 128) qsum += simd_shuffle_xor(qsum, ushort(16));
+    \\}
+    \\((device uint*)xq)[xq_off / 4] = as_type<uint>(q4);
+    \\if ((lane & lane_mask) == 0u) {
+    \\  const float scale = nan_grp ? NAN : (tiny_grp ? -(amax / 127.0f) : (amax / 127.0f));
+    \\  if (WITH_QSUM != 0) {
+    \\    device float* row_xs = xs + int64_t(row) * (2 * KG);
+    \\    row_xs[g] = scale;
+    \\    row_xs[KG + g] = nan_grp ? NAN : float(qsum);
+    \\  } else {
+    \\    xs[int64_t(row) * KG + g] = scale;
+    \\  }
+    \\}
+;
+
+pub var gdn_normgate_int8_calls: u64 = 0;
+pub var gdn_input_prequant_calls: u64 = 0;
+
+var gdn_normgate_int8_kernel: ?mlx.mlx_fast_metal_kernel = null;
+const GdnNormGateInt8CfgKey = struct { hv: c_int, seq: c_int, batch: c_int, zs: c_int, zo: c_int, swish: bool, plan: PreQuantPlan };
+var gdn_normgate_int8_cfgs = QsaCfgCache(GdnNormGateInt8CfgKey, 1){};
+
+fn getGdnNormGateInt8Kernel() !mlx.mlx_fast_metal_kernel {
+    if (gdn_normgate_int8_kernel) |k| return k;
+    const input_names = [_][*:0]const u8{ "y", "z", "norm_w", "eps", "sigtab" };
+    const output_names = [_][*:0]const u8{ "xq", "xs" };
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new("sushi_gdn_normgate_int8", in_vec, out_vec, GDN_NORMGATE_INT8_SOURCE, "", true, false);
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    gdn_normgate_int8_kernel = kernel;
+    return kernel;
+}
+
+/// Fused `rms_norm(y) * gate(z)` -> `PreQuantActivation` `(xq, xs)` for `la.out`, avoiding the
+/// `[B, S, Hv*128]` BF16 buffer and standalone `quantizeRows` dispatch. Returns null when ineligible.
+pub fn gdnNormGatePreQuant(
+    s: mlx.mlx_stream,
+    y: mlx.mlx_array, // [B, S, Hv, Dv] bf16
+    z: mlx.mlx_array, // [B, S, ZSTRIDE] bf16
+    z_off: c_int,
+    z_stride: c_int,
+    norm_w: mlx.mlx_array, // [Dv] bf16
+    eps: mlx.mlx_array, // 0-dim f32
+    swish: bool,
+    hv: c_int,
+    dv: c_int,
+    batch: c_int,
+    seq: c_int,
+    plan: PreQuantPlan,
+) !?PreQuantActivation {
+    if (plan == .none or !mlx.streamIsGpu(s) or !nax_gate.verifyQmmNaxAvailable()) return null;
+    if (dv != 128 or hv <= 0 or batch <= 0 or seq <= 0 or z_off < 0) return null;
+    inline for (.{ y, z, norm_w }) |arr| {
+        if (arr.ctx == null or mlx.mlx_array_dtype(arr) != .bfloat16) return null;
+    }
+    if (eps.ctx == null or mlx.mlx_array_dtype(eps) != .float32) return null;
+    const ysh = mlx.getShape(y);
+    const zsh = mlx.getShape(z);
+    const wsh = mlx.getShape(norm_w);
+    const k = std.math.mul(c_int, hv, dv) catch return null;
+    if (ysh.len != 4 or ysh[0] != batch or ysh[1] != seq or ysh[2] != hv or ysh[3] != dv) return null;
+    if (zsh.len != 3 or zsh[0] != batch or zsh[1] != seq or zsh[2] != z_stride or z_off + k > z_stride) return null;
+    if (wsh.len != 1 or wsh[0] != dv) return null;
+
+    const total_rows = std.math.mul(c_int, batch, seq) catch return null;
+    const rpad: c_int = std.math.cast(c_int, @divTrunc(@as(i64, total_rows) + 63, 64) * 64) orelse return null;
+    const gs: u32 = switch (plan) {
+        .none => return null,
+        .affine_g64 => 64,
+        .affine_g128, .fp8_block_g128 => 128,
+        .mxfp8_g32 => 32,
+    };
+    const with_qsum = plan == .affine_g64 or plan == .affine_g128;
+    const kg: c_int = @divExact(k, @as(c_int, @intCast(gs)));
+    const use_tab = seq >= 17;
+
+    const key = GdnNormGateInt8CfgKey{ .hv = hv, .seq = seq, .batch = batch, .zs = z_stride, .zo = z_off, .swish = swish, .plan = plan };
+    const cfg = blk: {
+        if (gdn_normgate_int8_cfgs.get(key)) |hit| break :blk hit[0];
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        if (with_qsum) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ rpad, k }, 2, .int8));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ rpad, 2 * kg }, 2, .float32));
+        } else {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, rpad, k }, 3, .int8));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, rpad, kg }, 3, .float32));
+        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, rpad, hv));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", .bfloat16));
+        const ints = .{
+            .{ "HV", hv },
+            .{ "DV", dv },
+            .{ "ZSTRIDE", z_stride },
+            .{ "ZOFF", z_off },
+            .{ "TAB", @as(c_int, @intFromBool(use_tab)) },
+            .{ "SWISH", @as(c_int, @intFromBool(swish)) },
+            .{ "GS", @as(c_int, @intCast(gs)) },
+            .{ "WITH_QSUM", @as(c_int, @intFromBool(with_qsum)) },
+        };
+        inline for (ints) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, kv[0], kv[1]));
+        gdn_normgate_int8_cfgs.put(key, .{c});
+        break :blk c;
+    };
+
+    const kernel = try getGdnNormGateInt8Kernel();
+    const inputs_arr = [_]mlx.mlx_array{ y, z, norm_w, eps, if (use_tab) try @import("../hc_prefill.zig").sigmoidTable(s) else y };
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var outputs_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, cfg, s));
+    if (mlx.mlx_vector_array_size(outputs_vec) != 2) return error.MetalKernelBadOutputCount;
+    var xq = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(xq);
+    var xs = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(xs);
+    try mlx.check(mlx.mlx_vector_array_get(&xq, outputs_vec, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&xs, outputs_vec, 1));
+    gdn_normgate_int8_calls +%= 1;
+    return if (with_qsum)
+        .{ .affine = .{ .xq = xq, .xs = xs, .rows = total_rows, .k = k, .rpad = rpad, .dtype = .bfloat16, .group_size = gs } }
+    else
+        .{ .fp8 = .{ .xq = xq, .xs = xs, .batch = 1, .rows = total_rows, .k = k, .rpad = rpad, .dtype = .bfloat16, .group_size = gs } };
+}
+
+/// Shared `PreQuantPlan` covering every input linear of a GDN layer (`qkv`, `z`, and `ab` or `a`+`b`),
+/// or `.none` when any projection requires a BF16 input.
+pub fn gdnInputPreQuantPlan(self: *const Trunk, la: *const LinearAttnWeights, batch: c_int, seq_len: c_int, dt: mlx.mlx_dtype) PreQuantPlan {
+    if (trunk_mod.linear_tap != null or batch <= 0 or seq_len <= 0) return .none;
+    const rows: usize = @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len));
+    const hidden: c_int = @intCast(self.config.hidden_size);
+    const lctx = self.linearCtx();
+    if (la.ab != .absent) {
+        return Linear.sharedPreQuantPlan(lctx, &.{ &la.qkv, &la.z, &la.ab }, rows, hidden, dt);
+    }
+    return Linear.sharedPreQuantPlan(lctx, &.{ &la.qkv, &la.z, &la.a, &la.b }, rows, hidden, dt);
+}
+
+/// GatedDeltaNet consuming a pre-quantized INT8 activation (`hc_prefill.mix -> int8`), projecting
+/// `qkv`, `z`, and `ab`/`a`+`b` directly via `Linear.applySharedPreQuant` and releasing `*qa`
+/// immediately before conv1d and recurrence.
+pub fn gatedDeltaNetPreQuant(
+    self: *Trunk,
+    qa: *?PreQuantActivation,
+    la: *const LinearAttnWeights,
+    ssm: *SSMCacheEntry,
+    layer_idx: usize,
+    batch: c_int,
+    seq_len: c_int,
+    is_prefill: bool,
+) !mlx.mlx_array {
+    const qa_val = qa.* orelse return error.PreQuantApplyFailed;
+    const x_shape = [_]c_int{ batch, seq_len, @intCast(self.config.hidden_size) };
+    const lctx = self.linearCtx();
+    var projected: GdnVerifyInputs = .{};
+    errdefer {
+        if (projected.qkv.ctx != null) _ = mlx.mlx_array_free(projected.qkv);
+        if (projected.z.ctx != null) _ = mlx.mlx_array_free(projected.z);
+        if (projected.a.ctx != null) _ = mlx.mlx_array_free(projected.a);
+        if (projected.b.ctx != null) _ = mlx.mlx_array_free(projected.b);
+    }
+    if (la.ab != .absent) {
+        var outs3: [3]mlx.mlx_array = .{ .{}, .{}, .{} };
+        if (!(try Linear.applySharedPreQuant(lctx, qa_val, &x_shape, &.{ &la.qkv, &la.z, &la.ab }, &outs3))) {
+            return error.PreQuantApplyFailed;
+        }
+        projected.qkv = outs3[0];
+        projected.z = outs3[1];
+        projected.a = outs3[2];
+        projected.b = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&projected.b, projected.a));
+    } else {
+        var outs4: [4]mlx.mlx_array = .{ .{}, .{}, .{}, .{} };
+        if (!(try Linear.applySharedPreQuant(lctx, qa_val, &x_shape, &.{ &la.qkv, &la.z, &la.a, &la.b }, &outs4))) {
+            return error.PreQuantApplyFailed;
+        }
+        projected.qkv = outs4[0];
+        projected.z = outs4[1];
+        projected.a = outs4[2];
+        projected.b = outs4[3];
+    }
+    qa_val.deinit();
+    qa.* = null;
+    gdn_input_prequant_calls +%= 1;
+    // Ownership of `projected` slices transfers into `gatedDeltaNetProjected`.
+    const vals = projected;
+    projected = .{};
+    return gatedDeltaNetProjected(self, .{}, la, ssm, layer_idx, batch, seq_len, is_prefill, vals, false);
 }
 
 /// `arr[:, :, start..stop]` as a lazy view.
@@ -2834,7 +3162,9 @@ pub fn gatedDeltaNetProjected(
     var a_proj: mlx.mlx_array = .{};
     var b_proj: mlx.mlx_array = .{};
     defer _ = mlx.mlx_array_free(qkv);
-    defer _ = mlx.mlx_array_free(z_proj);
+    defer if (z_proj.ctx != null) {
+        _ = mlx.mlx_array_free(z_proj);
+    };
     defer _ = mlx.mlx_array_free(a_proj);
     defer _ = mlx.mlx_array_free(b_proj);
     var ab_packed = false;
@@ -2844,7 +3174,7 @@ pub fn gatedDeltaNetProjected(
         a_proj = values.a;
         b_proj = values.b;
         ab_packed = la.ab != .absent and mlx.getShape(a_proj)[2] == 2 * num_v_heads;
-    } else if (batch > 0 and seq_len > 0 and @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len)) >= @import("../affine_int8_nax.zig").MIN_M) {
+    } else if (batch > 0 and seq_len > 0 and @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len)) >= @min(affine_int8.MIN_M, @min(fp8_int8.block_min_m, fp8_int8.mxfp8_min_m))) {
         if (la.ab != .absent) {
             var outs3: [3]mlx.mlx_array = undefined;
             try self.qmatmulShared(x, &.{ &la.qkv, &la.z, &la.ab }, &outs3);
@@ -3395,7 +3725,9 @@ pub fn gatedDeltaNetProjected(
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &y_shape, 4, .bfloat16));
 
     var y_bthd = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(y_bthd);
+    defer if (y_bthd.ctx != null) {
+        _ = mlx.mlx_array_free(y_bthd);
+    };
 
     if (self.spec_capture_ssm) {
         // Spec verify pass: emit per-position states so partial-accept
@@ -3506,6 +3838,29 @@ pub fn gatedDeltaNetProjected(
                 ssm.ssm_state = try fixed_ring.storeFixedPair(&ssm.ssm_fixed, &ssm.ssm_turn, new_state, @intCast(mlx.mlx_array_size(new_state)), self.s);
             } else {
                 ssm.ssm_state = new_state;
+            }
+        }
+    }
+
+    // Fused epilogue -> int8: rms_norm(y) * gate(z) -> (xq, xs) straight into `la.out`,
+    // eliminating the `[B, S, Hv*128]` BF16 buffer and freeing `y_bthd`/`z_proj` before `la.out`.
+    if (!skip_output and trunk_mod.linear_tap == null and dv == 128 and batch > 0 and seq_len > 0 and
+        mlx.mlx_array_dtype(y_bthd) == .bfloat16 and mlx.mlx_array_dtype(z_proj) == .bfloat16 and
+        mlx.mlx_array_dtype(la.norm_w) == .bfloat16)
+    {
+        const rows: usize = @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len));
+        const lctx = self.linearCtx();
+        const plan = la.out.preQuantPlan(lctx, rows, value_dim, .bfloat16, false);
+        if (plan != .none) {
+            if (self.arch_state.qwen4.gdn_eps == null) self.arch_state.qwen4.gdn_eps = try mlx.newFloat(cfg.rms_norm_eps);
+            if (try gdnNormGatePreQuant(self.s, y_bthd, z_proj, 0, value_dim, la.norm_w, self.arch_state.qwen4.gdn_eps.?, !cfg.kda_sigmoid_out_gate, num_v_heads, dv, batch, seq_len, plan)) |qa| {
+                defer qa.deinit();
+                _ = mlx.mlx_array_free(y_bthd);
+                y_bthd = .{};
+                _ = mlx.mlx_array_free(z_proj);
+                z_proj = .{};
+                const out_flat_shape = [_]c_int{ batch, seq_len, value_dim };
+                return (try la.out.applyPreQuant(lctx, qa, &out_flat_shape)) orelse return error.PreQuantApplyFailed;
             }
         }
     }
@@ -4729,4 +5084,142 @@ test "conv1dWithCache compact conv_state is bit-identical across two chunks" {
     }
     try conv1dExpectBitEqual(off.out, on.out, s);
     try conv1dExpectBitEqual(off.conv_state, on.conv_state, s);
+}
+
+fn expectQuantBitEqual(s: mlx.mlx_stream, want: PreQuantActivation, got: PreQuantActivation) !void {
+    const wq = switch (want) {
+        .affine => |a| a.xq,
+        .fp8 => |f| f.xq,
+    };
+    const ws = switch (want) {
+        .affine => |a| a.xs,
+        .fp8 => |f| f.xs,
+    };
+    const gq = switch (got) {
+        .affine => |a| a.xq,
+        .fp8 => |f| f.xq,
+    };
+    const gs = switch (got) {
+        .affine => |a| a.xs,
+        .fp8 => |f| f.xs,
+    };
+    try testing.expectEqualSlices(c_int, mlx.getShape(wq), mlx.getShape(gq));
+    try testing.expectEqualSlices(c_int, mlx.getShape(ws), mlx.getShape(gs));
+    const vec = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ wq, gq, ws, gs }, 4);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    try mlx.check(mlx.mlx_eval(vec));
+    _ = mlx.mlx_synchronize(s);
+    const nq = mlx.mlx_array_size(wq);
+    try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(wq).?[0..nq], mlx.mlx_array_data_uint8(gq).?[0..nq]);
+    const ns = mlx.mlx_array_size(ws);
+    const wsd = mlx.mlx_array_data_float32(ws).?[0..ns];
+    const gsd = mlx.mlx_array_data_float32(gs).?[0..ns];
+    for (wsd, gsd) |a, b| {
+        if (std.math.isNan(a)) {
+            try testing.expect(std.math.isNan(b));
+        } else {
+            try testing.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
+        }
+    }
+}
+
+test "GDN norm-gate -> int8: bit-exact parity across affine/fp8/mxfp8, swish/sigmoid, batch 1..2, tiny/NaN/Inf, MLX and Cooler" {
+    try mlx.requireGpu();
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+
+    const was_engine = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was_engine);
+
+    const streams = [_]mlx.mlx_stream{ mlx.gpuStream(), mlx.engine.stream() };
+    const plans = [_]PreQuantPlan{ .affine_g64, .affine_g128, .fp8_block_g128, .mxfp8_g32 };
+    var prng = std.Random.DefaultPrng.init(0x6D41_8E01);
+    const rnd = prng.random();
+
+    for (streams) |s| {
+        const eps_arr = try mlx.newFloat(1e-6);
+        defer _ = mlx.mlx_array_free(eps_arr);
+
+        for ([_][3]c_int{ .{ 1, 19, 4 }, .{ 2, 17, 3 } }) |geo| {
+            const batch = geo[0];
+            const seq = geo[1];
+            const hv = geo[2];
+            const dv: c_int = 128;
+            const k = hv * dv;
+            const z_stride = k + 64;
+            const z_off: c_int = 32;
+
+            const ny: usize = @intCast(batch * seq * hv * dv);
+            const nz: usize = @intCast(batch * seq * z_stride);
+            const y_bits = try testing.allocator.alloc(u16, ny);
+            defer testing.allocator.free(y_bits);
+            const z_bits = try testing.allocator.alloc(u16, nz);
+            defer testing.allocator.free(z_bits);
+            for (y_bits) |*v| v.* = @truncate(@as(u32, @bitCast((rnd.float(f32) - 0.5) * 3.0)) >> 16);
+            for (z_bits) |*v| v.* = @truncate(@as(u32, @bitCast((rnd.float(f32) - 0.5) * 6.0)) >> 16);
+            // Row 0 head 0: subnormal/tiny values exercising `tiny_grp` negative-scale quantization.
+            for (0..@as(usize, @intCast(dv))) |i| {
+                y_bits[i] = 0x0001 + @as(u16, @intCast(i % 15));
+                z_bits[@as(usize, @intCast(z_off)) + i] = 0xC180; // -16.0 -> tiny sigmoid
+            }
+            // Row 1 head 0: NaN; Row 2 head 0: +Inf / -Inf.
+            y_bits[@as(usize, @intCast(k)) + 3] = 0x7FC0;
+            y_bits[@as(usize, @intCast(2 * k)) + 5] = 0x7F80;
+            y_bits[@as(usize, @intCast(2 * k)) + 9] = 0xFF80;
+
+            const y_h = try mlx.newData(y_bits.ptr, &[_]c_int{ batch, seq, hv, dv }, .bfloat16);
+            defer _ = mlx.mlx_array_free(y_h);
+            var y = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(y);
+            try mlx.check(mlx.mlx_contiguous(&y, y_h, false, s));
+            const z_h = try mlx.newData(z_bits.ptr, &[_]c_int{ batch, seq, z_stride }, .bfloat16);
+            defer _ = mlx.mlx_array_free(z_h);
+            var z = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(z);
+            try mlx.check(mlx.mlx_contiguous(&z, z_h, false, s));
+            const norm_w = try attn256RandBf16(rnd, &.{dv}, s);
+            defer _ = mlx.mlx_array_free(norm_w);
+            try mlx.check(mlx.mlx_array_eval(y));
+            try mlx.check(mlx.mlx_array_eval(z));
+
+            for ([_]bool{ false, true }) |swish| {
+                const flat_ref = (try gdnNormGateFused(s, y, z, z_off, z_stride, norm_w, eps_arr, swish, hv, dv, batch, seq)) orelse return error.FusedDeclined;
+                defer _ = mlx.mlx_array_free(flat_ref);
+                for (plans) |plan| {
+                    const want: PreQuantActivation = switch (plan) {
+                        .affine_g64 => .{ .affine = (try affine_int8.quantizeRows(s, flat_ref, 64, false)) orelse return error.TestUnexpectedResult },
+                        .affine_g128 => .{ .affine = (try affine_int8.quantizeRows(s, flat_ref, 128, false)) orelse return error.TestUnexpectedResult },
+                        .fp8_block_g128 => blk_ref: {
+                            var flat2 = mlx.mlx_array_new();
+                            defer _ = mlx.mlx_array_free(flat2);
+                            try mlx.check(mlx.mlx_reshape(&flat2, flat_ref, &[_]c_int{ batch * seq, k }, 2, s));
+                            break :blk_ref .{ .fp8 = (try fp8_int8.quantizeRowsGs(s, flat2, false, 128)) orelse return error.TestUnexpectedResult };
+                        },
+                        .mxfp8_g32 => blk_ref: {
+                            var flat2 = mlx.mlx_array_new();
+                            defer _ = mlx.mlx_array_free(flat2);
+                            try mlx.check(mlx.mlx_reshape(&flat2, flat_ref, &[_]c_int{ batch * seq, k }, 2, s));
+                            break :blk_ref .{ .fp8 = (try fp8_int8.quantizeRowsGs(s, flat2, false, 32)) orelse return error.TestUnexpectedResult };
+                        },
+                        .none => unreachable,
+                    };
+                    defer want.deinit();
+
+                    const calls_before = gdn_normgate_int8_calls;
+                    const got = (try gdnNormGatePreQuant(s, y, z, z_off, z_stride, norm_w, eps_arr, swish, hv, dv, batch, seq, plan)) orelse return error.TestUnexpectedResult;
+                    defer got.deinit();
+                    try testing.expectEqual(calls_before + 1, gdn_normgate_int8_calls);
+                    try expectQuantBitEqual(s, want, got);
+                }
+            }
+            // Guard checks: invalid dv, plan=.none, and non-NAX fallback all decline cleanly.
+            try testing.expect((try gdnNormGatePreQuant(s, y, z, z_off, z_stride, norm_w, eps_arr, false, hv, 64, batch, seq, .affine_g64)) == null);
+            try testing.expect((try gdnNormGatePreQuant(s, y, z, z_off, z_stride, norm_w, eps_arr, false, hv, dv, batch, seq, .none)) == null);
+            {
+                const no_nax = sushi_exl3.device.forceMatrix(false);
+                defer no_nax.end();
+                try testing.expect((try gdnNormGatePreQuant(s, y, z, z_off, z_stride, norm_w, eps_arr, false, hv, dv, batch, seq, .affine_g64)) == null);
+            }
+        }
+    }
 }
