@@ -1262,3 +1262,197 @@ pub fn supportsBatchedGdnDecode(self: *const Trunk) bool {
     if (arch_state_mod.runsOwnModel(&self.arch_state)) return false;
     return true;
 }
+
+pub const ProducerInt8WarmPlans = struct {
+    hc_mix: u4 = 0,
+    gdn_normgate: u4 = 0,
+    attn_gate: u4 = 0,
+
+    pub fn bit(plan: linear_mod.PreQuantPlan) u4 {
+        return switch (plan) {
+            .none => 0,
+            .affine_g64 => 1 << 0,
+            .affine_g128 => 1 << 1,
+            .fp8_block_g128 => 1 << 2,
+            .mxfp8_g32 => 1 << 3,
+        };
+    }
+
+    pub fn hasAny(self: @This()) bool {
+        return (self.hc_mix | self.gdn_normgate | self.attn_gate) != 0;
+    }
+};
+
+fn recordLayerProducerInt8Plans(
+    self: *const Trunk,
+    lw: *const trunk_mod.MoeLayerWeights,
+    probe_rows: usize,
+    probe_seq: c_int,
+    hidden: c_int,
+    value_dim: c_int,
+    attn_k: c_int,
+    plans: *ProducerInt8WarmPlans,
+) void {
+    const lctx = self.linearCtx();
+    switch (lw.attn) {
+        .linear => |*la| {
+            plans.hc_mix |= ProducerInt8WarmPlans.bit(qwen4_gdn.gdnInputPreQuantPlan(self, la, 1, probe_seq, .bfloat16));
+            if (self.config.linear_value_head_dim == 128 and value_dim > 0 and la.norm_w.ctx != null and mlx.mlx_array_dtype(la.norm_w) == .bfloat16) {
+                plans.gdn_normgate |= ProducerInt8WarmPlans.bit(la.out.preQuantPlan(lctx, probe_rows, value_dim, .bfloat16, false));
+            }
+        },
+        .full => |*fa| {
+            plans.hc_mix |= ProducerInt8WarmPlans.bit(qwen4_attn.attnInputPreQuantPlan(self, fa, 1, probe_seq, .bfloat16));
+            if (attn_k > 0) {
+                plans.attn_gate |= ProducerInt8WarmPlans.bit(fa.o.preQuantPlan(lctx, probe_rows, attn_k, .bfloat16, false));
+            }
+        },
+    }
+    if (lw.mlp == .dense and hidden > 0) {
+        const dw = &lw.mlp.dense;
+        plans.hc_mix |= ProducerInt8WarmPlans.bit(linear_mod.Linear.sharedPreQuantPlan(lctx, &.{ &dw.gate, &dw.up }, probe_rows, hidden, .bfloat16));
+    }
+}
+
+/// Inspects loaded Qwen4 trunk/MTP weights to find the exact `PreQuantPlan` specializations
+/// active for Qwen4's fused producer -> `int8` kernels (`hc_mix`, `gdn_normgate`, `attn_gate`).
+pub fn collectMlxProducerInt8Plans(self: *const Trunk) ProducerInt8WarmPlans {
+    const affine_int8 = @import("../affine_int8_nax.zig");
+    const fp8_int8 = @import("../fp8_int8_nax.zig");
+    const cfg = &self.config;
+    var plans: ProducerInt8WarmPlans = .{};
+    const probe_rows: usize = @max(affine_int8.MIN_M, @max(fp8_int8.block_min_m, fp8_int8.mxfp8_min_m));
+    const probe_seq: c_int = @intCast(probe_rows);
+    const hidden: c_int = @intCast(cfg.hidden_size);
+    const value_dim: c_int = @intCast(cfg.linear_num_value_heads * cfg.linear_value_head_dim);
+    const attn_k: c_int = @intCast(cfg.num_attention_heads * cfg.head_dim);
+    if (self.moe_layers) |layers| {
+        for (layers) |*lw| {
+            recordLayerProducerInt8Plans(self, lw, probe_rows, probe_seq, hidden, value_dim, attn_k, &plans);
+        }
+    }
+    if (self.arch_state.qwen4.mtp) |*mtp| {
+        recordLayerProducerInt8Plans(self, &mtp.layer, probe_rows, probe_seq, hidden, value_dim, attn_k, &plans);
+    }
+    if (self.head.s.ctx != null and hidden > 0) {
+        plans.hc_mix |= ProducerInt8WarmPlans.bit(self.head.linear.preQuantPlan(self.linearCtx(), probe_rows, hidden, .bfloat16, false));
+    }
+    return plans;
+}
+
+/// Pre-compiles legacy MLX Metal JIT pipelines for active Qwen4 producer -> `int8` kernels
+/// (`sushi_qwen4_hc_mix_int8`, `sushi_gdn_normgate_int8`, `sushi_qwen4_attn_gate_int8`) on tiny
+/// synthetic tensors so cold wide prefills avoid first-touch JIT stalls.
+/// Strictly skipped on Sushi Cooler (`mlx.engine.isStream`), non-GPU streams, and non-NAX hardware.
+pub fn warmMlxProducerInt8Kernels(self: *Trunk) !void {
+    const nax_gate = @import("../nax_gate.zig");
+    const qwen4_attn_kernels = @import("qwen4_attn_kernels.zig");
+    const s = self.s;
+    if (mlx.engine.isStream(s) or !mlx.streamIsGpu(s) or !nax_gate.verifyQmmNaxAvailable()) return;
+    const plans = collectMlxProducerInt8Plans(self);
+    if (!plans.hasAny()) return;
+
+    const saved_hc = qwen4_hc.hc_mix_int8_calls;
+    const saved_gdn = qwen4_gdn.gdn_normgate_int8_calls;
+    const saved_attn = qwen4_attn_kernels.attn_gate_int8_calls;
+    defer {
+        qwen4_hc.hc_mix_int8_calls = saved_hc;
+        qwen4_gdn.gdn_normgate_int8_calls = saved_gdn;
+        qwen4_attn_kernels.attn_gate_int8_calls = saved_attn;
+    }
+
+    const eval_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(eval_vec);
+    var outs_buf: [24]mlx.mlx_array = undefined;
+    var n_outs: usize = 0;
+    defer for (outs_buf[0..n_outs]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+
+    const appendQa = struct {
+        fn push(qa: linear_mod.PreQuantActivation, buf: *[24]mlx.mlx_array, n: *usize, vec: mlx.mlx_vector_array) !void {
+            const xq = switch (qa) {
+                .affine => |a| a.xq,
+                .fp8 => |f| f.xq,
+            };
+            const xs = switch (qa) {
+                .affine => |a| a.xs,
+                .fp8 => |f| f.xs,
+            };
+            buf[n.*] = xq;
+            n.* += 1;
+            buf[n.*] = xs;
+            n.* += 1;
+            try mlx.check(mlx.mlx_vector_array_append_value(vec, xq));
+            try mlx.check(mlx.mlx_vector_array_append_value(vec, xs));
+        }
+    }.push;
+
+    const cfg = &self.config;
+    const all_plans = [_]linear_mod.PreQuantPlan{ .affine_g64, .affine_g128, .fp8_block_g128, .mxfp8_g32 };
+
+    if (plans.hc_mix != 0 and cfg.hc_count >= 1 and cfg.hc_count <= 8 and
+        cfg.hidden_size >= 128 and cfg.hidden_size <= 4096 and cfg.hidden_size % 128 == 0)
+    {
+        var z_hc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(z_hc);
+        try mlx.check(mlx.mlx_zeros(&z_hc, &[_]c_int{ 1, 1, @intCast(cfg.hc_count), @intCast(cfg.hidden_size) }, 4, .bfloat16, s));
+        for (all_plans) |plan| {
+            if ((plans.hc_mix & ProducerInt8WarmPlans.bit(plan)) == 0) continue;
+            if (try qwen4_hc.hcMixPreQuant(s, z_hc, z_hc, 1, 1, plan)) |qa| {
+                try appendQa(qa, &outs_buf, &n_outs, eval_vec);
+            }
+        }
+    }
+
+    if (plans.gdn_normgate != 0 and cfg.linear_num_value_heads > 0 and cfg.linear_value_head_dim == 128) {
+        const hv: c_int = @intCast(cfg.linear_num_value_heads);
+        const dv: c_int = 128;
+        const vdim: c_int = hv * dv;
+        const warm_seq: c_int = 17; // hits TAB=1 wide-prefill specialization
+        var z_y = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(z_y);
+        try mlx.check(mlx.mlx_zeros(&z_y, &[_]c_int{ 1, warm_seq, hv, dv }, 4, .bfloat16, s));
+        var z_z = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(z_z);
+        try mlx.check(mlx.mlx_zeros(&z_z, &[_]c_int{ 1, warm_seq, vdim }, 3, .bfloat16, s));
+        var z_nw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(z_nw);
+        try mlx.check(mlx.mlx_ones(&z_nw, &[_]c_int{dv}, 1, .bfloat16, s));
+        const eps = try mlx.newFloat(cfg.rms_norm_eps);
+        defer _ = mlx.mlx_array_free(eps);
+        for (all_plans) |plan| {
+            if ((plans.gdn_normgate & ProducerInt8WarmPlans.bit(plan)) == 0) continue;
+            if (try qwen4_gdn.gdnNormGatePreQuant(s, z_y, z_z, 0, vdim, z_nw, eps, !cfg.kda_sigmoid_out_gate, hv, dv, 1, warm_seq, plan)) |qa| {
+                try appendQa(qa, &outs_buf, &n_outs, eval_vec);
+            }
+        }
+    }
+
+    if (plans.attn_gate != 0 and cfg.num_attention_heads > 0 and cfg.head_dim >= 8 and cfg.head_dim % 8 == 0) {
+        const heads: c_int = @intCast(cfg.num_attention_heads);
+        const hd: c_int = @intCast(cfg.head_dim);
+        var z_attn = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(z_attn);
+        try mlx.check(mlx.mlx_zeros(&z_attn, &[_]c_int{ 1, heads, 1, hd }, 4, .bfloat16, s));
+        var z_qgate = mlx.mlx_array_new();
+        defer if (z_qgate.ctx != null) {
+            _ = mlx.mlx_array_free(z_qgate);
+        };
+        if (cfg.attn_output_gate) {
+            try mlx.check(mlx.mlx_zeros(&z_qgate, &[_]c_int{ 1, 1, heads, hd * 2 }, 4, .bfloat16, s));
+        }
+        const qg_opt: ?mlx.mlx_array = if (cfg.attn_output_gate) z_qgate else null;
+        for (all_plans) |plan| {
+            if ((plans.attn_gate & ProducerInt8WarmPlans.bit(plan)) == 0) continue;
+            if (try qwen4_attn_kernels.attnGatePreQuant(s, z_attn, .{}, qg_opt, cfg.attn_output_gate, plan)) |qa| {
+                try appendQa(qa, &outs_buf, &n_outs, eval_vec);
+            }
+        }
+    }
+
+    if (n_outs > 0) {
+        try mlx.check(mlx.mlx_eval(eval_vec));
+        _ = mlx.mlx_clear_cache();
+    }
+}

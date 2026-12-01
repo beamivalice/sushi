@@ -3317,6 +3317,44 @@ test "qwen4 prefill producer -> int8 fusion: end-to-end parity across affine, fp
                 try mlx.check(mlx.mlx_array_eval(tr_out));
                 try testing.expect(tr.mixed_attn.ctx != null and tr.mixed_mlp.ctx != null);
             }
+
+            // 6. Legacy MLX producer-int8 warmup compiles active hc_mix/gdn_normgate/attn_gate specs
+            // without mutating telemetry, and skips cleanly on non-NAX and Cooler engine streams.
+            {
+                layers[1].attn.full.idx_qk = saved_idx_lin;
+                const plans = qwen4_forward.collectMlxProducerInt8Plans(xfm);
+                const want_bit = qwen4_forward.ProducerInt8WarmPlans.bit(if (arm.fp8) .fp8_block_g128 else .affine_g64);
+                try testing.expect((plans.hc_mix & want_bit) != 0);
+                try testing.expect((plans.gdn_normgate & want_bit) != 0);
+                try testing.expect((plans.attn_gate & want_bit) != 0);
+
+                const hc_w0 = qwen4_hc.hc_mix_int8_calls;
+                const gdn_w0 = qwen4_gdn.gdn_normgate_int8_calls;
+                const ag_w0 = qwen4_attn_kernels.attn_gate_int8_calls;
+                try qwen4_forward.warmMlxProducerInt8Kernels(xfm);
+                try testing.expectEqual(hc_w0, qwen4_hc.hc_mix_int8_calls);
+                try testing.expectEqual(gdn_w0, qwen4_gdn.gdn_normgate_int8_calls);
+                try testing.expectEqual(ag_w0, qwen4_attn_kernels.attn_gate_int8_calls);
+
+                // Non-NAX hardware: plans are empty and warmup is a no-op.
+                {
+                    const no_nax = sushi_exl3.device.forceMatrix(false);
+                    defer no_nax.end();
+                    try testing.expect(!qwen4_forward.collectMlxProducerInt8Plans(xfm).hasAny());
+                    try qwen4_forward.warmMlxProducerInt8Kernels(xfm);
+                }
+
+                // Cooler engine stream: warmup strictly declines without touching engine state.
+                if (!arm.cooler) {
+                    const saved_s = xfm.s;
+                    xfm.s = mlx.engine.stream();
+                    defer xfm.s = saved_s;
+                    try qwen4_forward.warmMlxProducerInt8Kernels(xfm);
+                    try testing.expectEqual(hc_w0, qwen4_hc.hc_mix_int8_calls);
+                    try testing.expectEqual(gdn_w0, qwen4_gdn.gdn_normgate_int8_calls);
+                    try testing.expectEqual(ag_w0, qwen4_attn_kernels.attn_gate_int8_calls);
+                }
+            }
         }
     }
 }

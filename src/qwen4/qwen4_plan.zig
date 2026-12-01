@@ -1618,21 +1618,177 @@ pub fn recordEncode(p: *Plans, encode: Encode) !void {
     p.encode = try qwen4_encode_plan.need(encode.tower, p.gpa, encode.max_patches, p.alignment, p.guard);
 }
 
-fn warmWideMlpRows(xfm: *Trunk, rows: usize, reach: usize) !void {
-    if (rows == 0 or reach == 0) return;
-    const cfg = &xfm.config;
+fn trunkHasFp8Block(xfm: *const Trunk) bool {
+    if (xfm.config.fp8_block128_trunk or xfm.head.linear == .fp8_block) return true;
+    const layers = xfm.moe_layers orelse return false;
+    for (layers) |*lw| {
+        switch (lw.attn) {
+            .full => |*fa| if (fa.q == .fp8_block or fa.k == .fp8_block or fa.v == .fp8_block or fa.o == .fp8_block or fa.idx_qk == .fp8_block) return true,
+            .linear => |*la| if (la.qkv == .fp8_block or la.z == .fp8_block or la.a == .fp8_block or la.b == .fp8_block or la.ab == .fp8_block or la.out == .fp8_block) return true,
+        }
+        switch (lw.mlp) {
+            .dense => |*dm| if (dm.gate == .fp8_block or dm.up == .fp8_block or dm.down == .fp8_block) return true,
+            .moe => |*mm| if (mm.shared_gate == .fp8_block or mm.shared_up == .fp8_block or mm.shared_down == .fp8_block) return true,
+        }
+    }
+    return false;
+}
+
+fn trunkHasMxfp8(xfm: *const Trunk) bool {
+    return xfm.config.quant_mode == .mxfp8;
+}
+
+fn preThresholdWidths(
+    r_use: usize,
+    nax_avail: bool,
+    affine_on: bool,
+    fp8_block_on: bool,
+    mxfp8_on: bool,
+    buf: *[3]usize,
+) []const usize {
+    const affine_int8 = @import("../affine_int8_nax.zig");
+    const fp8_int8 = @import("../fp8_int8_nax.zig");
+    const raw = [_]usize{
+        if (nax_avail and affine_on and affine_int8.MIN_M > 1 and r_use >= affine_int8.MIN_M)
+            affine_int8.MIN_M - 1
+        else
+            0,
+        if (nax_avail and fp8_block_on and fp8_int8.block_min_m > 1 and r_use >= fp8_int8.block_min_m)
+            fp8_int8.block_min_m - 1
+        else
+            0,
+        if (nax_avail and mxfp8_on and fp8_int8.mxfp8_min_m > 1 and r_use >= fp8_int8.mxfp8_min_m)
+            fp8_int8.mxfp8_min_m - 1
+        else
+            0,
+    };
+    var len: usize = 0;
+    for (raw) |r| {
+        if (r == 0) continue;
+        var dup = false;
+        for (buf[0..len]) |prev| if (prev == r) {
+            dup = true;
+            break;
+        };
+        if (dup) continue;
+        buf[len] = r;
+        len += 1;
+    }
+    return buf[0..len];
+}
+
+/// Deduplicated wide prefill probe widths covering `r_use`, `span_lm`, odd tail `r_use - 1`,
+/// `no_cadence`, plus pre-threshold widths (`MIN_M - 1` / `fp8_min_m - 1`) where NAX INT8
+/// producer fusion or FP8 weight-dequant avoidance drops out and scratch can be non-monotonic.
+pub fn wideProbeWidths(
+    r_use: usize,
+    span_lm: usize,
+    no_cadence: usize,
+    nax_avail: bool,
+    affine_on: bool,
+    fp8_block_on: bool,
+    mxfp8_on: bool,
+    buf: *[7]usize,
+) []const usize {
+    var pre_buf: [3]usize = undefined;
+    const pre = preThresholdWidths(r_use, nax_avail, affine_on, fp8_block_on, mxfp8_on, &pre_buf);
+    const base = [_]usize{ r_use, span_lm, r_use -| 1, no_cadence };
+    var len: usize = 0;
+    for (base) |r| {
+        if (r == 0) continue;
+        var dup = false;
+        for (buf[0..len]) |prev| if (prev == r) {
+            dup = true;
+            break;
+        };
+        if (dup) continue;
+        buf[len] = r;
+        len += 1;
+    }
+    for (pre) |r| {
+        var dup = false;
+        for (buf[0..len]) |prev| if (prev == r) {
+            dup = true;
+            break;
+        };
+        if (dup) continue;
+        buf[len] = r;
+        len += 1;
+    }
+    return buf[0..len];
+}
+
+/// Deduplicated pre-threshold INT8 NAX probe widths for `.mtp_history` that are not already
+/// covered by `{r_use, span_lm}`. Unlike `.wide`, `.mtp_history` does not probe `r_use - 1`
+/// or `no_cadence`, so exact threshold chunks (`r_use == MIN_M`, `block_min_m`, or
+/// `mxfp8_min_m`) must still emit their `threshold - 1` width here.
+pub fn mtpPreThresholdWidths(
+    r_use: usize,
+    span_lm: usize,
+    nax_avail: bool,
+    affine_on: bool,
+    fp8_block_on: bool,
+    mxfp8_on: bool,
+    buf: *[3]usize,
+) []const usize {
+    var pre_buf: [3]usize = undefined;
+    const pre = preThresholdWidths(r_use, nax_avail, affine_on, fp8_block_on, mxfp8_on, &pre_buf);
+    var len: usize = 0;
+    for (pre) |r| {
+        if (r == r_use or r == span_lm) continue;
+        buf[len] = r;
+        len += 1;
+    }
+    return buf[0..len];
+}
+
+const WideProbeContext = struct {
+    r_use: usize,
+    span_lm: usize,
+    no_cadence: usize,
+    nax_avail: bool,
+    affine_on: bool,
+    fp8_block_on: bool,
+    mxfp8_on: bool,
+};
+
+fn wideProbeContext(xfm: *const Trunk, rows: usize, reach: usize) WideProbeContext {
     const r_use = @max(@min(rows, reach), 1);
     const span_lm = @min(@max(
         @as(usize, prefill_plan.final_span_rows),
         @as(usize, @import("../sampler_draw.zig").max_rows) * 2 + 1,
     ), r_use);
     const no_cadence = @min(@as(usize, trunk_mod.Trunk.PREFILL_EVAL_MIN_SEQ - 1), r_use);
-    const widths = [_]usize{ r_use, span_lm, r_use -| 1, no_cadence };
+    const nax_avail = @import("../nax_gate.zig").verifyQmmNaxAvailable();
+    const affine_on = @import("../affine_int8_nax.zig").enabled();
+    const fp8_ref = @import("../fp8_block.zig").reference_route;
+    const fp8_int8 = @import("../fp8_int8_nax.zig");
+    return .{
+        .r_use = r_use,
+        .span_lm = span_lm,
+        .no_cadence = no_cadence,
+        .nax_avail = nax_avail,
+        .affine_on = affine_on,
+        .fp8_block_on = !fp8_ref and fp8_int8.blockEnabled() and trunkHasFp8Block(xfm),
+        .mxfp8_on = !fp8_ref and fp8_int8.mxfp8Enabled() and trunkHasMxfp8(xfm),
+    };
+}
+
+fn wideProbeWidthsFor(xfm: *const Trunk, rows: usize, reach: usize, buf: *[7]usize) []const usize {
+    const ctx = wideProbeContext(xfm, rows, reach);
+    return wideProbeWidths(ctx.r_use, ctx.span_lm, ctx.no_cadence, ctx.nax_avail, ctx.affine_on, ctx.fp8_block_on, ctx.mxfp8_on, buf);
+}
+
+fn warmWideMlpRows(xfm: *Trunk, rows: usize, reach: usize) !void {
+    if (rows == 0 or reach == 0) return;
+    const cfg = &xfm.config;
+    var widths_buf: [7]usize = undefined;
+    const widths = wideProbeWidthsFor(xfm, rows, reach, &widths_buf);
     const wide = core.widePhase();
     defer wide.end();
     const scope = mlx.engine.enter(xfm.s);
     defer scope.end();
-    try warmMlpRows(cfg, &widths);
+    try warmMlpRows(cfg, widths);
 }
 
 /// Measures worst-case wide prefill chunk demand at `rows` width (cached by `rows`).
@@ -1644,23 +1800,15 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
         return cached;
     }
     const cfg = &xfm.config;
-    const r_use = @max(@min(rows, p.reach), 1);
-    const span_lm = @min(@max(
-        @as(usize, prefill_plan.final_span_rows),
-        @as(usize, @import("../sampler_draw.zig").max_rows) * 2 + 1,
-    ), r_use);
-    const no_cadence = @min(@as(usize, trunk_mod.Trunk.PREFILL_EVAL_MIN_SEQ - 1), r_use);
-    const widths = [_]usize{ r_use, span_lm, r_use -| 1, no_cadence };
+    const ctx = wideProbeContext(xfm, rows, p.reach);
+    const r_use = ctx.r_use;
+    const span_lm = ctx.span_lm;
+    const no_cadence = ctx.no_cadence;
+    var widths_buf: [7]usize = undefined;
+    const widths = wideProbeWidths(ctx.r_use, ctx.span_lm, ctx.no_cadence, ctx.nax_avail, ctx.affine_on, ctx.fp8_block_on, ctx.mxfp8_on, &widths_buf);
     try warmWideMlpRows(xfm, rows, p.reach);
     var most: plan.region.Need = .{};
-    for (widths, 0..) |r, idx| {
-        if (r == 0) continue;
-        var dup = false;
-        for (widths[0..idx]) |prev| if (prev == r) {
-            dup = true;
-            break;
-        };
-        if (dup) continue;
+    for (widths) |r| {
         try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = r, .n = p.reach -| r, .skip_lm_head = true, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
         try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = r, .n = 0, .skip_lm_head = true, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
     }
@@ -1677,6 +1825,10 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
         try measureProbe(xfm, p, &most, .{ .kind = .mtp_history, .rows = r_use, .n = 0 });
         if (span_lm != r_use) {
             try measureProbe(xfm, p, &most, .{ .kind = .mtp_history, .rows = span_lm, .n = p.reach -| span_lm });
+        }
+        var mtp_pre_buf: [3]usize = undefined;
+        for (mtpPreThresholdWidths(ctx.r_use, ctx.span_lm, ctx.nax_avail, ctx.affine_on, ctx.fp8_block_on, ctx.mxfp8_on, &mtp_pre_buf)) |r| {
+            try measureProbe(xfm, p, &most, .{ .kind = .mtp_history, .rows = r, .n = p.reach -| r });
         }
     }
     if (cfg.indexer_budget > 0) {
@@ -1893,6 +2045,15 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     return d.final();
 }
 
+/// Bitmask of active INT8 NAX routing flags affecting Qwen4 plan envelopes.
+pub fn int8NaxFlags() u8 {
+    return @as(u8, @intFromBool(@import("../nax_gate.zig").verifyQmmNaxAvailable())) |
+        (@as(u8, @intFromBool(@import("../affine_int8_nax.zig").enabled())) << 1) |
+        (@as(u8, @intFromBool(@import("../fp8_int8_nax.zig").blockEnabled())) << 2) |
+        (@as(u8, @intFromBool(@import("../fp8_int8_nax.zig").mxfp8Enabled())) << 3) |
+        (@as(u8, @intFromBool(@import("../fp8_block.zig").reference_route)) << 4);
+}
+
 pub fn envelopeKeyFor(
     manifest_key: manifest.Key,
     xfm: *const Trunk,
@@ -1967,10 +2128,7 @@ pub fn envelopeKeyFor(
         .qsa_gather_flags = @as(u8, @intFromBool(qwen4_qsa_gather.qsaBatchedGatherOn(1))) |
             (@as(u8, @intFromBool(qwen4_qsa_gather.qsaBatchedGatherOn(2))) << 1),
         .qsa_nax_enabled = qwen4_qsa_gather.qsaNaxEnabled(),
-        .int8_nax_flags = @as(u8, @intFromBool(@import("../nax_gate.zig").verifyQmmNaxAvailable())) |
-            (@as(u8, @intFromBool(@import("../affine_int8_nax.zig").enabled())) << 1) |
-            (@as(u8, @intFromBool(@import("../fp8_int8_nax.zig").blockEnabled())) << 2) |
-            (@as(u8, @intFromBool(@import("../fp8_int8_nax.zig").mxfp8Enabled())) << 3),
+        .int8_nax_flags = int8NaxFlags(),
         .qsa_score_sheet_budget = @import("qwen4_qsa_attn.zig").qsaScoreSheetBudget(),
         .num_experts_per_tok = cfg.num_experts_per_tok,
         .partial_rotary_bits = @bitCast(cfg.partial_rotary_factor),
@@ -2144,4 +2302,76 @@ test "qwen4 plan: envelopeKey invalidates on every key input mutation" {
     var m_topk = base;
     m_topk.num_experts_per_tok = 8;
     try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_topk)));
+}
+
+test "qwen4 plan: wideProbeWidths covers pre-threshold INT8 NAX cliffs and int8NaxFlags tracks reference_route" {
+    const t = std.testing;
+    const affine_int8 = @import("../affine_int8_nax.zig");
+    const fp8_int8 = @import("../fp8_int8_nax.zig");
+    const fp8_block = @import("../fp8_block.zig");
+
+    var buf: [7]usize = undefined;
+    // NAX + affine active at r_use=300: must include pre-threshold width MIN_M-1 (255) where
+    // producer->int8 fusion drops out and BF16 intermediates remain live.
+    const w_aff = wideProbeWidths(300, 17, 31, true, true, false, false, &buf);
+    try t.expect(std.mem.indexOfScalar(usize, w_aff, affine_int8.MIN_M - 1) != null);
+    try t.expect(std.mem.indexOfScalar(usize, w_aff, 300) != null);
+    try t.expect(std.mem.indexOfScalar(usize, w_aff, 299) != null);
+
+    // At r_use == MIN_M (256), r_use - 1 is already 255 — must not duplicate.
+    const w_edge = wideProbeWidths(affine_int8.MIN_M, 17, 31, true, true, false, false, &buf);
+    var count_255: usize = 0;
+    for (w_edge) |r| if (r == affine_int8.MIN_M - 1) {
+        count_255 += 1;
+    };
+    try t.expectEqual(@as(usize, 1), count_255);
+
+    // NAX + fp8_block + mxfp8 active at r_use=512: must include block_min_m-1 (128) and mxfp8_min_m-1 (63).
+    const w_fp8 = wideProbeWidths(512, 17, 31, true, true, true, true, &buf);
+    try t.expect(std.mem.indexOfScalar(usize, w_fp8, affine_int8.MIN_M - 1) != null);
+    try t.expect(std.mem.indexOfScalar(usize, w_fp8, fp8_int8.block_min_m - 1) != null);
+    try t.expect(std.mem.indexOfScalar(usize, w_fp8, fp8_int8.mxfp8_min_m - 1) != null);
+
+    // Non-NAX or r_use below threshold must not emit extra pre-threshold probes.
+    const w_nonax = wideProbeWidths(512, 17, 31, false, true, true, true, &buf);
+    try t.expectEqualSlices(usize, &.{ 512, 17, 511, 31 }, w_nonax);
+    const w_small = wideProbeWidths(60, 17, 31, true, true, true, true, &buf);
+    try t.expectEqualSlices(usize, &.{ 60, 17, 59, 31 }, w_small);
+
+    // Exact-threshold chunk widths (r_use == MIN_M / block_min_m / mxfp8_min_m):
+    // `.mtp_history` does not probe `r_use - 1`, so `mtpPreThresholdWidths` must still emit
+    // `threshold - 1` rather than filtering it out as `r_use - 1`.
+    var mtp_buf: [3]usize = undefined;
+    const mtp_aff = mtpPreThresholdWidths(affine_int8.MIN_M, 17, true, true, false, false, &mtp_buf);
+    try t.expectEqualSlices(usize, &.{affine_int8.MIN_M - 1}, mtp_aff);
+    const mtp_blk = mtpPreThresholdWidths(fp8_int8.block_min_m, 17, true, true, true, false, &mtp_buf);
+    try t.expectEqualSlices(usize, &.{fp8_int8.block_min_m - 1}, mtp_blk);
+    const mtp_mx = mtpPreThresholdWidths(fp8_int8.mxfp8_min_m, 17, true, true, true, true, &mtp_buf);
+    try t.expectEqualSlices(usize, &.{fp8_int8.mxfp8_min_m - 1}, mtp_mx);
+    // All three pre-threshold cliffs emitted for wide chunks; span_lm collision skipped; non-NAX empty.
+    const mtp_all = mtpPreThresholdWidths(512, 17, true, true, true, true, &mtp_buf);
+    try t.expectEqualSlices(usize, &.{ affine_int8.MIN_M - 1, fp8_int8.block_min_m - 1, fp8_int8.mxfp8_min_m - 1 }, mtp_all);
+    const mtp_span_dup = mtpPreThresholdWidths(fp8_int8.mxfp8_min_m, fp8_int8.mxfp8_min_m - 1, true, false, false, true, &mtp_buf);
+    try t.expectEqualSlices(usize, &.{}, mtp_span_dup);
+    const mtp_nonax = mtpPreThresholdWidths(512, 17, false, true, true, true, &mtp_buf);
+    try t.expectEqualSlices(usize, &.{}, mtp_nonax);
+
+    // Toggling fp8_block.reference_route must mutate int8NaxFlags() and invalidate envelopeKey.
+    const saved_ref = fp8_block.reference_route;
+    defer fp8_block.reference_route = saved_ref;
+    fp8_block.reference_route = false;
+    const f_off = int8NaxFlags();
+    fp8_block.reference_route = true;
+    const f_on = int8NaxFlags();
+    try t.expect(f_off != f_on);
+    const base_key: EnvelopeKeyInput = .{
+        .manifest_key = .{ .scope = @splat('r'), .build = @splat('1') },
+        .reach = 4096,
+        .joined = 1,
+        .kv = KVQuantConfig.engine_default,
+        .int8_nax_flags = f_off,
+    };
+    var ref_key = base_key;
+    ref_key.int8_nax_flags = f_on;
+    try t.expect(!std.mem.eql(u8, &envelopeKey(base_key), &envelopeKey(ref_key)));
 }
