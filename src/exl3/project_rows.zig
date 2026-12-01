@@ -4,9 +4,11 @@ const exl3 = @import("expert_exl3.zig");
 const kernel_src = @import("kernel_source.zig");
 const mlx = @import("mlx_host").mlx;
 const host_side = @import("host_side.zig");
+const side_cache = @import("side_cache.zig");
 const std = @import("std");
 const kernels = @import("expert_exl3_kernels.zig");
 const src_f16 = @import("kernels_source_f16.zig");
+const src_i8 = @import("kernels_source_i8.zig");
 
 /// The suh + H128 (or svh + H128) butterfly of one 128-block over a simdgroup, unscaled: lane l holds
 /// elements l, l+32, l+64, l+96, in `PREPARE_SOURCE`'s arithmetic order.
@@ -1877,6 +1879,632 @@ pub fn rowsFinishExpand(s: mlx.mlx_stream, part: mlx.mlx_array, svh: mlx.mlx_arr
 /// Whether `g`'s launch leaves partials a finish sums (`launchRowsParts` serves it).
 pub fn hasFinish(g: RowsGeom) bool {
     return !rowsFolds(g);
+}
+
+/// Row cap for the Stage-1 row-32 INT8/FP16 NAX multi-row entrypoints (kept opt-in while `NAX_ROWS_MAX = 16`).
+pub const ROW32_I8_MAX: c_int = 32;
+
+/// Fused single-pass row-1..32 FP16/BF16 NAX baseline (`8` SGs, `BN=128`, `32x16x16` MMA, 8 KB overlaid TG mem).
+pub const ROWS_NAX_32_SOURCE: [:0]const u8 =
+    \\const uint sg = uint(simdgroup_index_in_threadgroup);
+    \\const uint lane = uint(thread_index_in_simdgroup);
+    \\constexpr uint TILE = 16u;
+    \\constexpr uint N = uint(NHW);
+    \\constexpr uint PACKED_W = N / 2u;
+    \\const uint IT = uint(IDIM) / TILE;
+    \\const uint OT = uint(ODIM) / TILE;
+    \\const uint KB_TOT = uint(IDIM) / 128u;
+    \\const uint ob = uint(threadgroup_position_in_grid.x);
+    \\const uint split = uint(threadgroup_position_in_grid.y);
+    \\const uint grp = uint(threadgroup_position_in_grid.z);
+    \\const uint kb0 = (split * KB_TOT) / uint(NSPLIT);
+    \\const uint kb1 = ((split + 1u) * KB_TOT) / uint(NSPLIT);
+    \\const float psc = 0.08838834764831845f;
+    \\const short2 origin = nax_origin(lane);
+    \\const uint row_base = grp * uint(ROWS);
+    \\const uint last_r = uint(ROWS) - 1u;
+    \\const uint col_off = sg * 16u + uint(origin.x);
+    \\const device uint *trellis_g = (const device uint *)trellis + (size_t)grp * (size_t)IT * (size_t)OT * PACKED_W;
+    \\const device half *suh_g = suh + (size_t)grp * (size_t)IDIM;
+    \\threadgroup union {
+    \\  half prep[32 * 128];
+    \\  float ep[16 * 128];
+    \\} tgm;
+    \\constexpr auto desc = matmul2d_descriptor(32, 16, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    \\matmul2d<desc, execution_simdgroup> op;
+    \\auto left = op.get_left_input_cooperative_tensor<half, half, float>();
+    \\auto right = op.get_right_input_cooperative_tensor<half, half, float>();
+    \\auto dst = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+    \\nax_zero(dst);
+    \\const uint r0 = min(uint(origin.y), last_r);
+    \\const uint r1 = min(uint(origin.y) + 8u, last_r);
+    \\const uint r2 = min(uint(origin.y) + 16u, last_r);
+    \\const uint r3 = min(uint(origin.y) + 24u, last_r);
+    \\const threadgroup half *p0 = tgm.prep + r0 * 128u + uint(origin.x);
+    \\const threadgroup half *p1 = tgm.prep + r1 * 128u + uint(origin.x);
+    \\const threadgroup half *p2 = tgm.prep + r2 * 128u + uint(origin.x);
+    \\const threadgroup half *p3 = tgm.prep + r3 * 128u + uint(origin.x);
+    \\const device uint *wcol = trellis_g + (size_t)(ob * 8u + sg) * PACKED_W;
+    \\for (uint kb = kb0; kb < kb1; kb++) {
+    \\  if (kb > kb0) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  const uint k = kb * 128u;
+    \\  const float4 sh = float4(float(suh_g[k + lane]), float(suh_g[k + lane + 32u]), float(suh_g[k + lane + 64u]), float(suh_g[k + lane + 96u]));
+    \\  for (uint r = sg; r < uint(ROWS); r += 8u) {
+    \\    const auto xr = x + (size_t)(row_base + r) * (size_t)IDIM + k;
+    \\    const float4 v = exl3_h128(float4(float(xr[lane]) * sh.x, float(xr[lane + 32u]) * sh.y, float(xr[lane + 64u]) * sh.z, float(xr[lane + 96u]) * sh.w), lane);
+    \\    threadgroup half *pw = tgm.prep + r * 128u + lane;
+    \\    pw[0] = half(v.x * psc); pw[32] = half(v.y * psc); pw[64] = half(v.z * psc); pw[96] = half(v.w * psc);
+    \\  }
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  for (uint t = 0u; t < 8u; t += 2u) {
+    \\    nfrag wf[2];
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint u = 0u; u < 2u; u++) {
+    \\      wf[u] = nax_wfrag_k<N>(wcol + (size_t)(kb * 8u + t + u) * (size_t)OT * PACKED_W, lane);
+    \\    }
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint u = 0u; u < 2u; u++) {
+    \\      for (short s = 0; s < 8; s++) right[s] = wf[u][s];
+    \\      const half4 v0 = *(const threadgroup half4 *)(p0 + (t + u) * 16u);
+    \\      const half4 v1 = *(const threadgroup half4 *)(p1 + (t + u) * 16u);
+    \\      const half4 v2 = *(const threadgroup half4 *)(p2 + (t + u) * 16u);
+    \\      const half4 v3 = *(const threadgroup half4 *)(p3 + (t + u) * 16u);
+    \\      for (uint c = 0u; c < 4u; c++) { left[c] = v0[c]; left[4u + c] = v1[c]; left[8u + c] = v2[c]; left[12u + c] = v3[c]; }
+    \\      op.run(left, right, dst);
+    \\    }
+    \\  }
+    \\}
+    \\if (FOLD != 0) {
+    \\  const uint ob_col = ob * 128u + lane;
+    \\  const device half *sv_g = svh + (size_t)grp * (size_t)ODIM + ob_col;
+    \\  const float4 sv = float4(float(sv_g[0]), float(sv_g[32]), float(sv_g[64]), float(sv_g[96]));
+    \\  const float out_sc = exl3_out(psc);
+    \\  for (uint pass = 0u; pass < 2u; pass++) {
+    \\    const uint r_base = pass * 16u;
+    \\    if (r_base >= uint(ROWS)) break;
+    \\    const uint pass_rows = min(16u, uint(ROWS) - r_base);
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if (pass == 0u) {
+    \\      if (uint(origin.y) < pass_rows) *(threadgroup float4 *)(tgm.ep + uint(origin.y) * 128u + col_off) = float4(dst[0], dst[1], dst[2], dst[3]);
+    \\      if (uint(origin.y) + 8u < pass_rows) *(threadgroup float4 *)(tgm.ep + (uint(origin.y) + 8u) * 128u + col_off) = float4(dst[4], dst[5], dst[6], dst[7]);
+    \\    } else {
+    \\      if (uint(origin.y) < pass_rows) *(threadgroup float4 *)(tgm.ep + uint(origin.y) * 128u + col_off) = float4(dst[8], dst[9], dst[10], dst[11]);
+    \\      if (uint(origin.y) + 8u < pass_rows) *(threadgroup float4 *)(tgm.ep + (uint(origin.y) + 8u) * 128u + col_off) = float4(dst[12], dst[13], dst[14], dst[15]);
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    for (uint lr = sg; lr < pass_rows; lr += 8u) {
+    \\      const threadgroup float *pr = tgm.ep + lr * 128u + lane;
+    \\      const float4 v = exl3_h128(float4(pr[0], pr[32], pr[64], pr[96]), lane);
+    \\      const size_t yoff = (size_t)(row_base + r_base + lr) * (size_t)ODIM + ob_col;
+    \\      exl3_store(y + yoff, v.x * out_sc * sv.x);
+    \\      exl3_store(y + yoff + 32u, v.y * out_sc * sv.y);
+    \\      exl3_store(y + yoff + 64u, v.z * out_sc * sv.z);
+    \\      exl3_store(y + yoff + 96u, v.w * out_sc * sv.w);
+    \\    }
+    \\  }
+    \\} else {
+    \\  if (uint(origin.y) < uint(ROWS)) {
+    \\    const size_t y0 = (size_t)((row_base + uint(origin.y)) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
+    \\    for (uint c = 0u; c < 4u; c++) exl3_store(y + y0 + c, exl3_out(dst[c]));
+    \\  }
+    \\  if (uint(origin.y) + 8u < uint(ROWS)) {
+    \\    const size_t y1 = (size_t)((row_base + uint(origin.y) + 8u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
+    \\    for (uint c = 0u; c < 4u; c++) exl3_store(y + y1 + c, exl3_out(dst[4u + c]));
+    \\  }
+    \\  if (uint(origin.y) + 16u < uint(ROWS)) {
+    \\    const size_t y2 = (size_t)((row_base + uint(origin.y) + 16u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
+    \\    for (uint c = 0u; c < 4u; c++) exl3_store(y + y2 + c, exl3_out(dst[8u + c]));
+    \\  }
+    \\  if (uint(origin.y) + 24u < uint(ROWS)) {
+    \\    const size_t y3 = (size_t)((row_base + uint(origin.y) + 24u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
+    \\    for (uint c = 0u; c < 4u; c++) exl3_store(y + y3 + c, exl3_out(dst[12u + c]));
+    \\  }
+    \\}
+;
+
+/// Pre-prepared row-1..32 FP16/BF16 NAX baseline (`prepareIndexed` + `8` SGs `32x16x16` MMA + fused epilogue)
+/// so the microbench isolates pure INT8 NAX ALU speedup from L2-resident input preparation.
+pub const ROWS_NAX_32_PREPARED_SOURCE: [:0]const u8 =
+    \\const uint sg = uint(simdgroup_index_in_threadgroup);
+    \\const uint lane = uint(thread_index_in_simdgroup);
+    \\constexpr uint TILE = 16u;
+    \\constexpr uint N = uint(NHW);
+    \\constexpr uint PACKED_W = N / 2u;
+    \\const uint IT = uint(IDIM) / TILE;
+    \\const uint OT = uint(ODIM) / TILE;
+    \\const uint KB_TOT = uint(IDIM) / 128u;
+    \\const uint ob = uint(threadgroup_position_in_grid.x);
+    \\const uint split = uint(threadgroup_position_in_grid.y);
+    \\const uint grp = uint(threadgroup_position_in_grid.z);
+    \\const uint kb0 = (split * KB_TOT) / uint(NSPLIT);
+    \\const uint kb1 = ((split + 1u) * KB_TOT) / uint(NSPLIT);
+    \\const float psc = 0.08838834764831845f;
+    \\const short2 origin = nax_origin(lane);
+    \\const uint row_base = grp * uint(ROWS);
+    \\const uint last_r = uint(ROWS) - 1u;
+    \\const uint col_off = sg * 16u + uint(origin.x);
+    \\const device uint *trellis_g = (const device uint *)trellis + (size_t)grp * (size_t)IT * (size_t)OT * PACKED_W;
+    \\threadgroup float ep[16 * 128];
+    \\constexpr auto desc = matmul2d_descriptor(32, 16, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    \\matmul2d<desc, execution_simdgroup> op;
+    \\auto left = op.get_left_input_cooperative_tensor<half, half, float>();
+    \\auto right = op.get_right_input_cooperative_tensor<half, half, float>();
+    \\auto dst = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+    \\nax_zero(dst);
+    \\const uint r0 = min(uint(origin.y), last_r);
+    \\const uint r1 = min(uint(origin.y) + 8u, last_r);
+    \\const uint r2 = min(uint(origin.y) + 16u, last_r);
+    \\const uint r3 = min(uint(origin.y) + 24u, last_r);
+    \\const device half *p0 = x + (size_t)(row_base + r0) * (size_t)IDIM + uint(origin.x);
+    \\const device half *p1 = x + (size_t)(row_base + r1) * (size_t)IDIM + uint(origin.x);
+    \\const device half *p2 = x + (size_t)(row_base + r2) * (size_t)IDIM + uint(origin.x);
+    \\const device half *p3 = x + (size_t)(row_base + r3) * (size_t)IDIM + uint(origin.x);
+    \\const device uint *wcol = trellis_g + (size_t)(ob * 8u + sg) * PACKED_W;
+    \\const uint t0 = kb0 * 8u;
+    \\const uint t1 = kb1 * 8u;
+    \\for (uint t = t0; t < t1; t += 2u) {
+    \\  nfrag wf[2];
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint u = 0u; u < 2u; u++) {
+    \\    wf[u] = nax_wfrag_k<N>(wcol + (size_t)(t + u) * (size_t)OT * PACKED_W, lane);
+    \\  }
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint u = 0u; u < 2u; u++) {
+    \\    for (short s = 0; s < 8; s++) right[s] = wf[u][s];
+    \\    const half4 v0 = *(const device half4 *)(p0 + (t + u) * 16u);
+    \\    const half4 v1 = *(const device half4 *)(p1 + (t + u) * 16u);
+    \\    const half4 v2 = *(const device half4 *)(p2 + (t + u) * 16u);
+    \\    const half4 v3 = *(const device half4 *)(p3 + (t + u) * 16u);
+    \\    for (uint c = 0u; c < 4u; c++) { left[c] = v0[c]; left[4u + c] = v1[c]; left[8u + c] = v2[c]; left[12u + c] = v3[c]; }
+    \\    op.run(left, right, dst);
+    \\  }
+    \\}
+    \\if (FOLD != 0) {
+    \\  const uint ob_col = ob * 128u + lane;
+    \\  const device half *sv_g = svh + (size_t)grp * (size_t)ODIM + ob_col;
+    \\  const float4 sv = float4(float(sv_g[0]), float(sv_g[32]), float(sv_g[64]), float(sv_g[96]));
+    \\  const float out_sc = exl3_out(psc);
+    \\  for (uint pass = 0u; pass < 2u; pass++) {
+    \\    const uint r_base = pass * 16u;
+    \\    if (r_base >= uint(ROWS)) break;
+    \\    const uint pass_rows = min(16u, uint(ROWS) - r_base);
+    \\    if (pass > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if (pass == 0u) {
+    \\      if (uint(origin.y) < pass_rows) *(threadgroup float4 *)(ep + uint(origin.y) * 128u + col_off) = float4(dst[0], dst[1], dst[2], dst[3]);
+    \\      if (uint(origin.y) + 8u < pass_rows) *(threadgroup float4 *)(ep + (uint(origin.y) + 8u) * 128u + col_off) = float4(dst[4], dst[5], dst[6], dst[7]);
+    \\    } else {
+    \\      if (uint(origin.y) < pass_rows) *(threadgroup float4 *)(ep + uint(origin.y) * 128u + col_off) = float4(dst[8], dst[9], dst[10], dst[11]);
+    \\      if (uint(origin.y) + 8u < pass_rows) *(threadgroup float4 *)(ep + (uint(origin.y) + 8u) * 128u + col_off) = float4(dst[12], dst[13], dst[14], dst[15]);
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    for (uint lr = sg; lr < pass_rows; lr += 8u) {
+    \\      const threadgroup float *pr = ep + lr * 128u + lane;
+    \\      const float4 v = exl3_h128(float4(pr[0], pr[32], pr[64], pr[96]), lane);
+    \\      const size_t yoff = (size_t)(row_base + r_base + lr) * (size_t)ODIM + ob_col;
+    \\      exl3_store(y + yoff, v.x * out_sc * sv.x);
+    \\      exl3_store(y + yoff + 32u, v.y * out_sc * sv.y);
+    \\      exl3_store(y + yoff + 64u, v.z * out_sc * sv.z);
+    \\      exl3_store(y + yoff + 96u, v.w * out_sc * sv.w);
+    \\    }
+    \\  }
+    \\} else {
+    \\  if (uint(origin.y) < uint(ROWS)) {
+    \\    const size_t y0 = (size_t)((row_base + uint(origin.y)) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
+    \\    for (uint c = 0u; c < 4u; c++) exl3_store(y + y0 + c, exl3_out(dst[c]));
+    \\  }
+    \\  if (uint(origin.y) + 8u < uint(ROWS)) {
+    \\    const size_t y1 = (size_t)((row_base + uint(origin.y) + 8u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
+    \\    for (uint c = 0u; c < 4u; c++) exl3_store(y + y1 + c, exl3_out(dst[4u + c]));
+    \\  }
+    \\  if (uint(origin.y) + 16u < uint(ROWS)) {
+    \\    const size_t y2 = (size_t)((row_base + uint(origin.y) + 16u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
+    \\    for (uint c = 0u; c < 4u; c++) exl3_store(y + y2 + c, exl3_out(dst[8u + c]));
+    \\  }
+    \\  if (uint(origin.y) + 24u < uint(ROWS)) {
+    \\    const size_t y3 = (size_t)((row_base + uint(origin.y) + 24u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
+    \\    for (uint c = 0u; c < 4u; c++) exl3_store(y + y3 + c, exl3_out(dst[12u + c]));
+    \\  }
+    \\}
+;
+
+const Row32I8Key = struct {
+    in_dim: c_int,
+    out_dim: c_int,
+    rows: c_int,
+    groups: c_int,
+    nsplit: c_int,
+    n: u32,
+    out_dt: mlx.mlx_dtype,
+    inv_sw_h_bits: u16,
+};
+
+const Row32F16Key = struct {
+    in_dim: c_int,
+    out_dim: c_int,
+    rows: c_int,
+    groups: c_int,
+    nsplit: c_int,
+    n: u32,
+    out_dt: mlx.mlx_dtype,
+};
+
+var dense_row32_i8_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+var rows_nax_i8_single_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+var rows_nax_32_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+var rows_nax_32_prep_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+
+var dense_row32_i8_cfgs: kernel_src.CfgCache(Row32I8Key, 64) = .{};
+var rows_nax_i8_single_cfgs: kernel_src.CfgCache(Row32I8Key, 64) = .{};
+var rows_nax_32_cfgs: kernel_src.CfgCache(Row32F16Key, 64) = .{};
+var rows_nax_32_prep_cfgs: kernel_src.CfgCache(Row32F16Key, 64) = .{};
+
+const Row32SlotsKey = struct { groups: c_int, rows: c_int };
+var row32_slots_cache: side_cache.SideCache(Row32SlotsKey, 16) = .{};
+
+fn buildRow32Slots(groups: c_int, rows: c_int) !mlx.mlx_array {
+    const total: usize = @intCast(groups * rows);
+    const buf = try std.heap.page_allocator.alloc(u32, total);
+    defer std.heap.page_allocator.free(buf);
+    for (0..@as(usize, @intCast(groups))) |g| {
+        const base = g * @as(usize, @intCast(rows));
+        @memset(buf[base .. base + @as(usize, @intCast(rows))], @intCast(g));
+    }
+    return host_side.made(mlx.mlx_array_new_data(buf.ptr, &[_]c_int{@intCast(total)}, 1, .uint32));
+}
+
+fn getRow32Slots(s: mlx.mlx_stream, groups: c_int, rows: c_int) !struct { arr: mlx.mlx_array, owned: bool } {
+    const side = host_side.of(s);
+    const key = Row32SlotsKey{ .groups = groups, .rows = rows };
+    if (row32_slots_cache.get(side, key)) |hit| return .{ .arr = hit, .owned = false };
+    const scope = host_side.enter(s);
+    defer scope.end();
+    const made = try buildRow32Slots(groups, rows);
+    if (host_side.dry()) return .{ .arr = made, .owned = true };
+    const kept = try row32_slots_cache.put(side, key, made);
+    return .{ .arr = kept, .owned = false };
+}
+
+/// Auto K-split heuristic for 8-SG `BN=128` row-32 kernels: targets >= 256 threadgroups across output blocks
+/// and groups, folding (`NSPLIT = 1`) whenever `groups * (out_dim / 128) >= 256`.
+pub fn row32AutoNsplit(in_dim: c_int, out_dim: c_int, groups: c_int) c_int {
+    if (in_dim < 128 or out_dim < 128 or groups <= 0) return 1;
+    const ob_total = @divFloor(out_dim, 128) * groups;
+    const kb_tot = @divFloor(in_dim, 128);
+    if (ob_total <= 0 or ob_total >= 256 or kb_tot <= 1) return 1;
+    const want = @divFloor(256 + ob_total - 1, ob_total);
+    const min_kb: c_int = if (ob_total <= 8) 1 else 2;
+    const cap = @min(@as(c_int, 20), @max(@as(c_int, 1), @divFloor(kb_tot, min_kb)));
+    const clamped = @min(want, cap);
+    // Prefer an exact divisor of `kb_tot` within [clamped, min(cap, clamped + 2)] for balanced splits.
+    var cand = clamped;
+    const hi = @min(cap, clamped + 2);
+    while (cand <= hi) : (cand += 1) {
+        if (@rem(kb_tot, cand) == 0) return cand;
+    }
+    return clamped;
+}
+
+fn buildRow32I8Cfg(key: Row32I8Key) !mlx.mlx_fast_metal_kernel_config {
+    const fold = key.nsplit == 1;
+    const c = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    const out_shape = [_]c_int{ key.groups * if (fold) key.rows else key.rows * key.nsplit, key.out_dim };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_shape, 2, if (fold) key.out_dt else .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @divExact(key.out_dim, 128) * 256, key.nsplit, key.groups));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+    inline for (
+        .{ "IDIM", "ODIM", "ROWS", "GROUPS", "NSPLIT", "FOLD", "NHW", "INV_SW_H" },
+        .{ key.in_dim, key.out_dim, key.rows, key.groups, key.nsplit, @as(c_int, @intFromBool(fold)), @as(c_int, @intCast(key.n)), @as(c_int, @intCast(key.inv_sw_h_bits)) },
+    ) |name, v| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, name, v));
+    return c;
+}
+
+fn buildRow32F16Cfg(key: Row32F16Key) !mlx.mlx_fast_metal_kernel_config {
+    const fold = key.nsplit == 1;
+    const c = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    const out_shape = [_]c_int{ key.groups * if (fold) key.rows else key.rows * key.nsplit, key.out_dim };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_shape, 2, if (fold) key.out_dt else .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @divExact(key.out_dim, 128) * 256, key.nsplit, key.groups));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+    inline for (
+        .{ "IDIM", "ODIM", "ROWS", "GROUPS", "NSPLIT", "FOLD", "NHW" },
+        .{ key.in_dim, key.out_dim, key.rows, key.groups, key.nsplit, @as(c_int, @intFromBool(fold)), @as(c_int, @intCast(key.n)) },
+    ) |name, v| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, name, v));
+    return c;
+}
+
+/// Projects L2-resident pre-quantized `PreparedI8` (`[groups * rows, in_dim]`, `1 <= rows <= 32`) via the
+/// precompiled `sushi_exl3_dense_row32_i8` kernel with fused `H128 * svh` epilogue when `nsplit == 1`, or
+/// `rowsFinish` when `nsplit > 1`.
+pub fn projectRowsI8Prepared(
+    s: mlx.mlx_stream,
+    prepared: kernels.PreparedI8,
+    trellis: mlx.mlx_array,
+    svh: mlx.mlx_array,
+    out_dt: mlx.mlx_dtype,
+    nsplit_opt: ?c_int,
+) !mlx.mlx_array {
+    const xsh = mlx.getShape(prepared.q);
+    const xssh = mlx.getShape(prepared.scales);
+    const ts = mlx.getShape(trellis);
+    if (xsh.len != 2 or xssh.len != 2 or !(ts.len == 3 or ts.len == 4)) return error.BadExl3Shape;
+    if (mlx.mlx_array_dtype(prepared.q) != .int8 or mlx.mlx_array_dtype(prepared.scales) != .float32) return error.BadExl3Shape;
+    if (mlx.mlx_array_dtype(trellis) != .uint16) return error.BadExl3Shape;
+    switch (out_dt) {
+        .float16, .bfloat16, .float32 => {},
+        else => return error.BadExl3Shape,
+    }
+    const groups: c_int = if (ts.len == 4) ts[0] else 1;
+    if (groups < 1 or @rem(xsh[0], groups) != 0) return error.BadExl3Shape;
+    const rows = @divExact(xsh[0], groups);
+    const in_dim = xsh[1];
+    const out_tiles = ts[ts.len - 2];
+    if (rows < 1 or rows > ROW32_I8_MAX or in_dim <= 0 or @rem(in_dim, 128) != 0 or ts[ts.len - 3] * 16 != in_dim or out_tiles <= 0 or @rem(out_tiles, 8) != 0) return error.BadExl3Shape;
+    const out_dim = out_tiles * 16;
+    if (xssh[0] != xsh[0] or xssh[1] * 128 != in_dim) return error.BadExl3Shape;
+    if (mlx.mlx_array_dtype(svh) != .float16 or mlx.mlx_array_size(svh) != @as(usize, @intCast(groups)) * @as(usize, @intCast(out_dim))) return error.BadExl3Shape;
+    const rate = try kernels.packedRate(ts[ts.len - 1]);
+    if (!kernels.int8NaxServes(kernels.active_decode, rate, out_dim)) return error.BadExl3Shape;
+    const ws = exl3.int8WeightScale(kernels.active_decode, rate) orelse return error.BadExl3Shape;
+    const kb_tot = @divExact(in_dim, 128);
+    const nsplit = nsplit_opt orelse row32AutoNsplit(in_dim, out_dim, groups);
+    if (nsplit < 1 or nsplit > kb_tot) return error.BadExl3Shape;
+    const key = Row32I8Key{ .in_dim = in_dim, .out_dim = out_dim, .rows = rows, .groups = groups, .nsplit = nsplit, .n = rate.n, .out_dt = out_dt, .inv_sw_h_bits = ws.inv_sw_h_bits };
+    const cfg = dense_row32_i8_cfgs.get(key) orelse blk: {
+        const c = try buildRow32I8Cfg(key);
+        dense_row32_i8_cfgs.put(key, c);
+        break :blk c;
+    };
+    const kernel = try kernel_src.codebookKernelWith(
+        &dense_row32_i8_kernel,
+        "sushi_exl3_dense_row32_i8",
+        &.{ "x", "xs", "trellis", "svh" },
+        &.{"y"},
+        src_i8.DENSE_ROW32_I8_SOURCE,
+        ROWS_NAX_FRAGS,
+    );
+    const ov = try kernels.applyOuts(s, kernel, &.{ prepared.q, prepared.scales, trellis, svh }, cfg, 1);
+    defer _ = mlx.mlx_vector_array_free(ov);
+    var y = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
+    if (nsplit == 1) {
+        const whole = y;
+        y = mlx.mlx_array_new();
+        return whole;
+    }
+    const l: RowsLaunch = .{ .in_dim = in_dim, .out_dim = out_dim, .rows = rows, .groups = groups, .n = rate.n, .out_dt = out_dt };
+    return rowsFinish(s, y, svh, l, nsplit, @splat(out_dim), null);
+}
+
+/// Row-1..32 INT8 NAX projection (`prepareIndexedI8` -> `sushi_exl3_dense_row32_i8` [-> `rowsFinish` if `nsplit > 1`]).
+/// Opt-in Stage-1 entrypoint; leaves `NAX_ROWS_MAX = 16` and production `projectRows` untouched.
+pub fn projectRowsI8(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    trellis: mlx.mlx_array,
+    suh: mlx.mlx_array,
+    svh: mlx.mlx_array,
+    nsplit_opt: ?c_int,
+) !mlx.mlx_array {
+    const xs = mlx.getShape(x);
+    const ts = mlx.getShape(trellis);
+    if (xs.len != 2 or !(ts.len == 3 or ts.len == 4)) return error.BadExl3Shape;
+    if (mlx.mlx_array_dtype(trellis) != .uint16) return error.BadExl3Shape;
+    const out_dt = mlx.mlx_array_dtype(x);
+    switch (out_dt) {
+        .float16, .bfloat16, .float32 => {},
+        else => return error.BadExl3Shape,
+    }
+    const groups: c_int = if (ts.len == 4) ts[0] else 1;
+    if (groups < 1 or @rem(xs[0], groups) != 0) return error.BadExl3Shape;
+    const rows = @divExact(xs[0], groups);
+    const in_dim = xs[1];
+    const out_tiles = ts[ts.len - 2];
+    if (rows < 1 or rows > ROW32_I8_MAX or in_dim <= 0 or @rem(in_dim, 128) != 0 or ts[ts.len - 3] * 16 != in_dim or out_tiles <= 0 or @rem(out_tiles, 8) != 0) return error.BadExl3Shape;
+    const out_dim = out_tiles * 16;
+    if (mlx.mlx_array_dtype(suh) != .float16 or mlx.mlx_array_size(suh) != @as(usize, @intCast(groups)) * @as(usize, @intCast(in_dim))) return error.BadExl3Shape;
+    if (mlx.mlx_array_dtype(svh) != .float16 or mlx.mlx_array_size(svh) != @as(usize, @intCast(groups)) * @as(usize, @intCast(out_dim))) return error.BadExl3Shape;
+    const rate = try kernels.packedRate(ts[ts.len - 1]);
+    if (!kernels.int8NaxServes(kernels.active_decode, rate, out_dim)) return error.BadExl3Shape;
+    if (exl3.int8WeightScale(kernels.active_decode, rate) == null) return error.BadExl3Shape;
+    const kb_tot = @divExact(in_dim, 128);
+    const nsplit = nsplit_opt orelse row32AutoNsplit(in_dim, out_dim, groups);
+    if (nsplit < 1 or nsplit > kb_tot) return error.BadExl3Shape;
+    const sl = try getRow32Slots(s, groups, rows);
+    defer if (sl.owned) {
+        _ = mlx.mlx_array_free(sl.arr);
+    };
+    var prepared = try kernels.prepareIndexedI8(s, x, suh, sl.arr);
+    defer prepared.deinit();
+    return projectRowsI8Prepared(s, prepared, trellis, svh, out_dt, nsplit);
+}
+
+/// True single-pass fused row-1..32 INT8 NAX projection (in-TG `suh * H128 -> int8` + INT8 NAX + fused epilogue).
+/// Provided alongside `projectRowsI8` for M5 Ultra microbench ablation of per-TG prep vs L2-prequant.
+pub fn projectRowsI8SinglePass(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    trellis: mlx.mlx_array,
+    suh: mlx.mlx_array,
+    svh: mlx.mlx_array,
+    nsplit_opt: ?c_int,
+) !mlx.mlx_array {
+    const xs = mlx.getShape(x);
+    const ts = mlx.getShape(trellis);
+    if (xs.len != 2 or !(ts.len == 3 or ts.len == 4)) return error.BadExl3Shape;
+    if (mlx.mlx_array_dtype(trellis) != .uint16) return error.BadExl3Shape;
+    const out_dt = mlx.mlx_array_dtype(x);
+    switch (out_dt) {
+        .float16, .bfloat16, .float32 => {},
+        else => return error.BadExl3Shape,
+    }
+    const groups: c_int = if (ts.len == 4) ts[0] else 1;
+    if (groups < 1 or @rem(xs[0], groups) != 0) return error.BadExl3Shape;
+    const rows = @divExact(xs[0], groups);
+    const in_dim = xs[1];
+    const out_tiles = ts[ts.len - 2];
+    if (rows < 1 or rows > ROW32_I8_MAX or in_dim <= 0 or @rem(in_dim, 128) != 0 or ts[ts.len - 3] * 16 != in_dim or out_tiles <= 0 or @rem(out_tiles, 8) != 0) return error.BadExl3Shape;
+    const out_dim = out_tiles * 16;
+    if (mlx.mlx_array_dtype(suh) != .float16 or mlx.mlx_array_size(suh) != @as(usize, @intCast(groups)) * @as(usize, @intCast(in_dim))) return error.BadExl3Shape;
+    if (mlx.mlx_array_dtype(svh) != .float16 or mlx.mlx_array_size(svh) != @as(usize, @intCast(groups)) * @as(usize, @intCast(out_dim))) return error.BadExl3Shape;
+    const rate = try kernels.packedRate(ts[ts.len - 1]);
+    if (!kernels.int8NaxServes(kernels.active_decode, rate, out_dim)) return error.BadExl3Shape;
+    const ws = exl3.int8WeightScale(kernels.active_decode, rate) orelse return error.BadExl3Shape;
+    const kb_tot = @divExact(in_dim, 128);
+    const nsplit = nsplit_opt orelse row32AutoNsplit(in_dim, out_dim, groups);
+    if (nsplit < 1 or nsplit > kb_tot) return error.BadExl3Shape;
+    const key = Row32I8Key{ .in_dim = in_dim, .out_dim = out_dim, .rows = rows, .groups = groups, .nsplit = nsplit, .n = rate.n, .out_dt = out_dt, .inv_sw_h_bits = ws.inv_sw_h_bits };
+    const cfg = rows_nax_i8_single_cfgs.get(key) orelse blk: {
+        const c = try buildRow32I8Cfg(key);
+        rows_nax_i8_single_cfgs.put(key, c);
+        break :blk c;
+    };
+    const kernel = try kernel_src.codebookKernelWith(
+        &rows_nax_i8_single_kernel,
+        "sushi_exl3_rows_nax_i8_single",
+        &ROWS_INS,
+        &.{"y"},
+        src_i8.ROWS_NAX_I8_SINGLE_SOURCE,
+        ROWS_NAX_FRAGS,
+    );
+    const ov = try kernels.applyOuts(s, kernel, &.{ x, trellis, suh, svh }, cfg, 1);
+    defer _ = mlx.mlx_vector_array_free(ov);
+    var y = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
+    if (nsplit == 1) {
+        const whole = y;
+        y = mlx.mlx_array_new();
+        return whole;
+    }
+    const l: RowsLaunch = .{ .in_dim = in_dim, .out_dim = out_dim, .rows = rows, .groups = groups, .n = rate.n, .out_dt = out_dt };
+    return rowsFinish(s, y, svh, l, nsplit, @splat(out_dim), null);
+}
+
+/// Fused single-pass row-1..32 FP16/BF16 NAX baseline (`8` SGs `32x16x16`) to separate 2x weight reuse from INT8 NAX.
+pub fn projectRowsNax32(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    trellis: mlx.mlx_array,
+    suh: mlx.mlx_array,
+    svh: mlx.mlx_array,
+    nsplit_opt: ?c_int,
+) !mlx.mlx_array {
+    const xs = mlx.getShape(x);
+    const ts = mlx.getShape(trellis);
+    if (xs.len != 2 or !(ts.len == 3 or ts.len == 4)) return error.BadExl3Shape;
+    if (mlx.mlx_array_dtype(trellis) != .uint16 or !kernels.gemmNaxOn()) return error.BadExl3Shape;
+    const out_dt = mlx.mlx_array_dtype(x);
+    switch (out_dt) {
+        .float16, .bfloat16, .float32 => {},
+        else => return error.BadExl3Shape,
+    }
+    const groups: c_int = if (ts.len == 4) ts[0] else 1;
+    if (groups < 1 or @rem(xs[0], groups) != 0) return error.BadExl3Shape;
+    const rows = @divExact(xs[0], groups);
+    const in_dim = xs[1];
+    const out_tiles = ts[ts.len - 2];
+    if (rows < 1 or rows > ROW32_I8_MAX or in_dim <= 0 or @rem(in_dim, 128) != 0 or ts[ts.len - 3] * 16 != in_dim or out_tiles <= 0 or @rem(out_tiles, 8) != 0) return error.BadExl3Shape;
+    const out_dim = out_tiles * 16;
+    if (mlx.mlx_array_dtype(suh) != .float16 or mlx.mlx_array_size(suh) != @as(usize, @intCast(groups)) * @as(usize, @intCast(in_dim))) return error.BadExl3Shape;
+    if (mlx.mlx_array_dtype(svh) != .float16 or mlx.mlx_array_size(svh) != @as(usize, @intCast(groups)) * @as(usize, @intCast(out_dim))) return error.BadExl3Shape;
+    const rate = try kernels.packedRate(ts[ts.len - 1]);
+    const kb_tot = @divExact(in_dim, 128);
+    const nsplit = nsplit_opt orelse row32AutoNsplit(in_dim, out_dim, groups);
+    if (nsplit < 1 or nsplit > kb_tot) return error.BadExl3Shape;
+    const key = Row32F16Key{ .in_dim = in_dim, .out_dim = out_dim, .rows = rows, .groups = groups, .nsplit = nsplit, .n = rate.n, .out_dt = out_dt };
+    const cfg = rows_nax_32_cfgs.get(key) orelse blk: {
+        const c = try buildRow32F16Cfg(key);
+        rows_nax_32_cfgs.put(key, c);
+        break :blk c;
+    };
+    const kernel = try kernel_src.codebookKernelWith(
+        &rows_nax_32_kernel,
+        "sushi_exl3_rows_nax_32",
+        &ROWS_INS,
+        &.{"y"},
+        ROWS_NAX_32_SOURCE,
+        ROWS_NAX_FRAGS,
+    );
+    const ov = try kernels.applyOuts(s, kernel, &.{ x, trellis, suh, svh }, cfg, 1);
+    defer _ = mlx.mlx_vector_array_free(ov);
+    var y = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
+    if (nsplit == 1) {
+        const whole = y;
+        y = mlx.mlx_array_new();
+        return whole;
+    }
+    const l: RowsLaunch = .{ .in_dim = in_dim, .out_dim = out_dim, .rows = rows, .groups = groups, .n = rate.n, .out_dt = out_dt };
+    return rowsFinish(s, y, svh, l, nsplit, @splat(out_dim), null);
+}
+
+/// Pre-prepared row-1..32 FP16/BF16 NAX baseline (`prepareIndexed` -> `8` SGs `32x16x16` + fused epilogue).
+pub fn projectRowsNax32Prepared(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    trellis: mlx.mlx_array,
+    suh: mlx.mlx_array,
+    svh: mlx.mlx_array,
+    nsplit_opt: ?c_int,
+) !mlx.mlx_array {
+    const xs = mlx.getShape(x);
+    const ts = mlx.getShape(trellis);
+    if (xs.len != 2 or !(ts.len == 3 or ts.len == 4)) return error.BadExl3Shape;
+    if (mlx.mlx_array_dtype(trellis) != .uint16 or !kernels.gemmNaxOn()) return error.BadExl3Shape;
+    const out_dt = mlx.mlx_array_dtype(x);
+    switch (out_dt) {
+        .float16, .bfloat16, .float32 => {},
+        else => return error.BadExl3Shape,
+    }
+    const groups: c_int = if (ts.len == 4) ts[0] else 1;
+    if (groups < 1 or @rem(xs[0], groups) != 0) return error.BadExl3Shape;
+    const rows = @divExact(xs[0], groups);
+    const in_dim = xs[1];
+    const out_tiles = ts[ts.len - 2];
+    if (rows < 1 or rows > ROW32_I8_MAX or in_dim <= 0 or @rem(in_dim, 128) != 0 or ts[ts.len - 3] * 16 != in_dim or out_tiles <= 0 or @rem(out_tiles, 8) != 0) return error.BadExl3Shape;
+    const out_dim = out_tiles * 16;
+    if (mlx.mlx_array_dtype(suh) != .float16 or mlx.mlx_array_size(suh) != @as(usize, @intCast(groups)) * @as(usize, @intCast(in_dim))) return error.BadExl3Shape;
+    if (mlx.mlx_array_dtype(svh) != .float16 or mlx.mlx_array_size(svh) != @as(usize, @intCast(groups)) * @as(usize, @intCast(out_dim))) return error.BadExl3Shape;
+    const rate = try kernels.packedRate(ts[ts.len - 1]);
+    const kb_tot = @divExact(in_dim, 128);
+    const nsplit = nsplit_opt orelse row32AutoNsplit(in_dim, out_dim, groups);
+    if (nsplit < 1 or nsplit > kb_tot) return error.BadExl3Shape;
+    const sl = try getRow32Slots(s, groups, rows);
+    defer if (sl.owned) {
+        _ = mlx.mlx_array_free(sl.arr);
+    };
+    const prep = try kernels.prepareIndexed(s, x, suh, sl.arr);
+    defer _ = mlx.mlx_array_free(prep);
+    const key = Row32F16Key{ .in_dim = in_dim, .out_dim = out_dim, .rows = rows, .groups = groups, .nsplit = nsplit, .n = rate.n, .out_dt = out_dt };
+    const cfg = rows_nax_32_prep_cfgs.get(key) orelse blk: {
+        const c = try buildRow32F16Cfg(key);
+        rows_nax_32_prep_cfgs.put(key, c);
+        break :blk c;
+    };
+    const kernel = try kernel_src.codebookKernelWith(
+        &rows_nax_32_prep_kernel,
+        "sushi_exl3_rows_nax_32_prep",
+        &.{ "x", "trellis", "svh" },
+        &.{"y"},
+        ROWS_NAX_32_PREPARED_SOURCE,
+        ROWS_NAX_FRAGS,
+    );
+    const ov = try kernels.applyOuts(s, kernel, &.{ prep, trellis, svh }, cfg, 1);
+    defer _ = mlx.mlx_vector_array_free(ov);
+    var y = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
+    if (nsplit == 1) {
+        const whole = y;
+        y = mlx.mlx_array_new();
+        return whole;
+    }
+    const l: RowsLaunch = .{ .in_dim = in_dim, .out_dim = out_dim, .rows = rows, .groups = groups, .n = rate.n, .out_dt = out_dt };
+    return rowsFinish(s, y, svh, l, nsplit, @splat(out_dim), null);
 }
 
 fn buildFinishCfg(l: RowsLaunch, nsplit: c_int, bounds: [3]c_int, tmpl_rows: ?c_int) !mlx.mlx_fast_metal_kernel_config {

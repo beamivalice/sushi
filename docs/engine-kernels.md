@@ -366,6 +366,28 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
 - `vqmmLaneFor`: split-K M 2–7 / wide tile N≥100K / NAX m16 M 8–16; parity = fp32-dequant per width, never vs
   stock's worst element (`VerifyQmmParity`); a verify lane is never byte-identical to stock. Sub-4-bit weights fall
   outside it (a 4/5/6-bit specialisation).
+- **STQ row-32 INT8 NAX dense projection (`sushi_exl3_dense_row32_i8`, Stage 1 opt-in)**: `DENSE_ROW32_I8_SOURCE`
+  (`src/exl3/kernels_source_i8.zig`), dispatched by `projectRowsI8` / `projectRowsI8Prepared` (`src/exl3/project_rows.zig`,
+  precompiled in `src/tensor/metallib_exl3_dense.zig` for `SPEC1`/`PAIR1` × `{f16, bf16, f32}`, `NAX_ROWS_MAX = 16`
+  unchanged in Stage 1). Runs 8 simdgroups (256 threads), `BN=128` (16 cols/SG), dual `16x16x32` (`M <= 16`) / `32x16x32`
+  (`M = 17..32`) INT8 NAX `matmul2d` over L2-resident pre-quantized `(x, xs)` from `prepareIndexedI8`
+  (`32 × idim` bytes = 40–256 KiB, zero DRAM round-trip), zero K-loop threadgroup barriers, `8,192 B` TG memory
+  (`maxTotalThreadsPerThreadgroup = 1024`), fused `H128 * svh` epilogue when `NSPLIT == 1` (`FOLD != 0`), and
+  `ROWS_FINISH_SOURCE`-compatible f32 partials when `NSPLIT > 1` (`GROUPS >= 1`).
+  - **Why L2 pre-quant + fused epilogue beats naive single-pass**: repeating `H128` + BF16 subnormal/NaN-safe INT8
+    quantization + 2 TG barriers in every threadgroup (`ROWS_NAX_I8_SINGLE_SOURCE` / `projectRowsI8SinglePass`) is
+    1.20–1.51x slower than `2xM=16` BF16 on M5 Ultra (consistent with the decode-kernel rule above), whereas
+    `prepareIndexedI8` + `sushi_exl3_dense_row32_i8` eliminates both the 2x weight reads of `2xM=16`, the 75% `BM=128`
+    waste, and the 39 MB FP32 `finish` trip of 3-pass `i8_nax`.
+  - **M5 Ultra microbench gate (`sushi-ubench run shared.exl3_row32_i8_bench`, `ReleaseFast`, 5 rounds × 10 steps)**:
+    at `M = 32` across `2.25–4 bpw` (`n24..n64`), `i8_row32` delivers **1.71–2.36x** over `2xM=16` BF16
+    (`lm_head_qwen` 267.7–326.2 us, 76–93 TOPS / up to 682 GB/s; `lm_head_dsv41` 479.3–518.9 us, 82–88 TOPS;
+    `dsv41_wq_b` 74.8–92.0 us; `dsv41_wo_b` 81.1–92.3 us; `qwen_qkv` 71.4–72.7 us; `dsv41_shared` 47.2–48.2 us),
+    **1.24–1.86x** over fused `1xM=32` BF16 (`projectRowsNax32`), **1.05–1.24x** over L2-pre-prepared `1xM=32` BF16
+    (`projectRowsNax32Prepared`), **1.15–1.80x** over 3-pass `i8_nax`, up to **2.79x** at tail `M = 24`, and
+    **1.23–1.39x** even at `M = 16` (up to 876 GB/s). Tiny `<1 MB` narrow shapes (`hy4_ffn [640x2560]`) are MLX
+    launch-bound (~29 us vs 25 us for 2-launch `bf16_1x32`); shared-input projections can amortize `prepareIndexedI8`
+    via `projectRowsI8Prepared`.
 
 ## The device profile
 

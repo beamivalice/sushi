@@ -2927,3 +2927,240 @@ fn runMoeI8Prefill(run: *report.Run) anyerror!void {
         }
     }
 }
+
+pub const exl3_row32_i8_bench: report.Bench = .{
+    .name = "shared.exl3_row32_i8_bench",
+    .scope = .shared,
+    .what = "row-16..32 dense STQ projection: 2xM=16 BF16 vs 1xM=32 BF16 (fused & pre-prep) vs 3-pass i8 vs fused 1-pass i8 vs L2-prequant fused-epilogue row32 i8",
+    .unit = .us,
+    .steps = 10,
+    .axes = &.{
+        .{ .name = "shape", .values = &.{ "dsv41_wo_b", "dsv41_wq_b", "dsv41_shared", "qwen_qkv", "hy4_ffn", "lm_head_qwen", "lm_head_dsv41" }, .numeric = false },
+        .{ .name = "rate", .values = &.{ "n24", "n32", "n36", "n40", "n48", "n56", "n64" }, .numeric = false },
+        .{ .name = "rows", .values = &.{ "16", "20", "24", "32" } },
+    },
+    .arms = &.{ "bf16_2x16", "bf16_1x32", "bf16_pq32", "i8_3pass", "i8_1pass", "i8_row32" },
+    .ref = "bf16_2x16",
+    .run = runRow32I8Bench,
+};
+
+const Row32Shape = struct { name: []const u8, in: c_int, out: c_int };
+const ROW32_SHAPES = [_]Row32Shape{
+    .{ .name = "dsv41_wo_b", .in = 8192, .out = 5120 },
+    .{ .name = "dsv41_wq_b", .in = 1280, .out = 32768 },
+    .{ .name = "dsv41_shared", .in = 5120, .out = 2304 },
+    .{ .name = "qwen_qkv", .in = 2560, .out = 10240 },
+    .{ .name = "hy4_ffn", .in = 2560, .out = 640 },
+    .{ .name = "lm_head_qwen", .in = 2560, .out = 151936 },
+    .{ .name = "lm_head_dsv41", .in = 5120, .out = 129280 },
+};
+
+const Row32Rate = struct { name: []const u8, n: u32 };
+const ROW32_RATES = [_]Row32Rate{
+    .{ .name = "n24", .n = 24 },
+    .{ .name = "n32", .n = 32 },
+    .{ .name = "n36", .n = 36 },
+    .{ .name = "n40", .n = 40 },
+    .{ .name = "n48", .n = 48 },
+    .{ .name = "n56", .n = 56 },
+    .{ .name = "n64", .n = 64 },
+};
+
+const Row32I8Ctx = struct {
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    x0: mlx.mlx_array,
+    x1: ?mlx.mlx_array,
+    trellis: mlx.mlx_array,
+    suh: mlx.mlx_array,
+    svh: mlx.mlx_array,
+    slots: mlx.mlx_array,
+    rows: c_int,
+    calls: usize,
+};
+
+fn row32Call(c: Row32I8Ctx, arm: usize) !mlx.mlx_array {
+    kernels.setDecodeParams(kernels.SPEC1_W15);
+    return switch (arm) {
+        0 => {
+            const mode: project_rows.Mode = .{ .exact = true, .wide = true, .lm_head_nax = true };
+            const y0 = try project_rows.projectRows(c.s, c.x0, c.trellis, c.suh, c.svh, mode);
+            if (c.x1) |x1| {
+                defer _ = mlx.mlx_array_free(y0);
+                const y1 = try project_rows.projectRows(c.s, x1, c.trellis, c.suh, c.svh, mode);
+                defer _ = mlx.mlx_array_free(y1);
+                var parts = [_]mlx.mlx_array{ y0, y1 };
+                const v = mlx.mlx_vector_array_new_data(&parts, parts.len);
+                defer _ = mlx.mlx_vector_array_free(v);
+                var y = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(y);
+                try mlx.check(mlx.mlx_concatenate_axis(&y, v, 0, c.s));
+                return y;
+            }
+            return y0;
+        },
+        1 => project_rows.projectRowsNax32(c.s, c.x, c.trellis, c.suh, c.svh, null),
+        2 => project_rows.projectRowsNax32Prepared(c.s, c.x, c.trellis, c.suh, c.svh, null),
+        3 => {
+            var prep = try kernels.prepareIndexedI8(c.s, c.x, c.suh, c.slots);
+            defer prep.deinit();
+            const inner = try kernels.innerDenseNaxI8(c.s, prep, c.trellis);
+            defer _ = mlx.mlx_array_free(inner);
+            return kernels.finishIndexedAs(c.s, inner, c.svh, c.slots, .bfloat16);
+        },
+        4 => project_rows.projectRowsI8SinglePass(c.s, c.x, c.trellis, c.suh, c.svh, null),
+        5 => project_rows.projectRowsI8(c.s, c.x, c.trellis, c.suh, c.svh, null),
+        else => unreachable,
+    };
+}
+
+fn sampleRow32I8(c: Row32I8Ctx, arm: usize) anyerror!f64 {
+    const cap = c.calls * 2;
+    const outs = try std.heap.page_allocator.alloc(mlx.mlx_array, cap);
+    defer std.heap.page_allocator.free(outs);
+    var made: usize = 0;
+    defer for (outs[0..made]) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    if (arm == 0 and c.x1 != null) {
+        // Time pure 2xM=16 projectRows without concat overhead so the baseline is strictly conservative.
+        kernels.setDecodeParams(kernels.SPEC1_W15);
+        const mode: project_rows.Mode = .{ .exact = true, .wide = true, .lm_head_nax = true };
+        for (0..c.calls) |_| {
+            const y0 = try project_rows.projectRows(c.s, c.x0, c.trellis, c.suh, c.svh, mode);
+            outs[made] = y0;
+            made += 1;
+            _ = mlx.mlx_vector_array_append_value(vec, y0);
+            const y1 = try project_rows.projectRows(c.s, c.x1.?, c.trellis, c.suh, c.svh, mode);
+            outs[made] = y1;
+            made += 1;
+            _ = mlx.mlx_vector_array_append_value(vec, y1);
+        }
+    } else {
+        for (0..c.calls) |_| {
+            const o = try row32Call(c, arm);
+            outs[made] = o;
+            made += 1;
+            _ = mlx.mlx_vector_array_append_value(vec, o);
+        }
+    }
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var sw = io_util.Stopwatch.init(io);
+    try mlx.check(mlx.mlx_eval(vec));
+    return @as(f64, @floatFromInt(sw.read())) / @as(f64, @floatFromInt(c.calls));
+}
+
+fn checkRow32Parity(run: *report.Run, c: Row32I8Ctx) !void {
+    const ref_arr = try row32Call(c, 0);
+    defer _ = mlx.mlx_array_free(ref_arr);
+    var ref_f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ref_f);
+    try mlx.check(mlx.mlx_astype(&ref_f, ref_arr, .float32, c.s));
+    try mlx.check(mlx.mlx_array_eval(ref_f));
+    const n_el = mlx.mlx_array_size(ref_f);
+    const rp = (mlx.mlx_array_data_float32(ref_f) orelse return error.Unreadable)[0..n_el];
+    for (1..exl3_row32_i8_bench.arms.len) |arm| {
+        if (!run.hasArm(exl3_row32_i8_bench.arms[arm])) continue;
+        const got = try row32Call(c, arm);
+        defer _ = mlx.mlx_array_free(got);
+        var gf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gf);
+        try mlx.check(mlx.mlx_astype(&gf, got, .float32, c.s));
+        try mlx.check(mlx.mlx_array_eval(gf));
+        const gp = (mlx.mlx_array_data_float32(gf) orelse return error.Unreadable)[0..n_el];
+        var se: f64 = 0;
+        var sr: f64 = 0;
+        for (rp, gp) |rv, gv| {
+            if (!std.math.isFinite(gv)) {
+                run.invalid("row32 arm produced non-finite output");
+                return;
+            }
+            const d = @as(f64, gv) - @as(f64, rv);
+            se += d * d;
+            sr += @as(f64, rv) * @as(f64, rv);
+        }
+        const tol: f64 = if (arm <= 2) 0.005 else 0.02;
+        if (!(@sqrt(se / @max(sr, 1e-12)) < tol)) run.invalid("row32 arm exceeded parity tolerance");
+    }
+}
+
+fn runRow32I8Bench(run: *report.Run) anyerror!void {
+    const s = mlx.gpuStream();
+    defer kernels.setDecodeParams(.mul1);
+    try kernels.SPEC1_W15.requireTable();
+    var prng = std.Random.DefaultPrng.init(0x3208_7711);
+    const rnd = prng.random();
+    for (ROW32_SHAPES) |sh| {
+        if (!listed(run.axis("shape"), sh.name)) continue;
+        const suh_h = try std.heap.page_allocator.alloc(u16, @intCast(sh.in));
+        defer std.heap.page_allocator.free(suh_h);
+        @memset(suh_h, exl3.f32ToF16Bits(1.0));
+        const svh_h = try std.heap.page_allocator.alloc(u16, @intCast(sh.out));
+        defer std.heap.page_allocator.free(svh_h);
+        @memset(svh_h, exl3.f32ToF16Bits(1.0));
+        const suh = mlx.mlx_array_new_data(suh_h.ptr, &[_]c_int{ 1, sh.in }, 2, .float16);
+        defer _ = mlx.mlx_array_free(suh);
+        const svh = mlx.mlx_array_new_data(svh_h.ptr, &[_]c_int{ 1, sh.out }, 2, .float16);
+        defer _ = mlx.mlx_array_free(svh);
+        for (ROW32_RATES) |rt| {
+            if (!listed(run.axis("rate"), rt.name)) continue;
+            const trellis = try randomTrellis(rnd, 1, sh.in, sh.out, rt.n);
+            defer _ = mlx.mlx_array_free(trellis);
+            for (run.axis("rows")) |rows_text| {
+                const rows = try std.fmt.parseInt(c_int, rows_text, 10);
+                const xs = try std.heap.page_allocator.alloc(u16, @as(usize, @intCast(rows)) * @as(usize, @intCast(sh.in)));
+                defer std.heap.page_allocator.free(xs);
+                for (xs) |*v| v.* = @truncate(@as(u32, @bitCast((rnd.float(f32) - 0.5) * 0.5)) >> 16);
+                const x = mlx.mlx_array_new_data(xs.ptr, &[_]c_int{ rows, sh.in }, 2, .bfloat16);
+                defer _ = mlx.mlx_array_free(x);
+                var x0 = mlx.mlx_array_new();
+                var x0_owned = false;
+                defer if (x0_owned) {
+                    _ = mlx.mlx_array_free(x0);
+                };
+                var x1: ?mlx.mlx_array = null;
+                defer if (x1) |a| {
+                    _ = mlx.mlx_array_free(a);
+                };
+                if (rows > project_rows.NAX_ROWS_MAX) {
+                    try mlx.check(mlx.mlx_slice(&x0, x, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ project_rows.NAX_ROWS_MAX, sh.in }, 2, &[_]c_int{ 1, 1 }, 2, s));
+                    x0_owned = true;
+                    try mlx.check(mlx.mlx_array_eval(x0));
+                    var h1 = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_slice(&h1, x, &[_]c_int{ project_rows.NAX_ROWS_MAX, 0 }, 2, &[_]c_int{ rows, sh.in }, 2, &[_]c_int{ 1, 1 }, 2, s));
+                    x1 = h1;
+                    try mlx.check(mlx.mlx_array_eval(h1));
+                } else {
+                    x0 = x;
+                }
+                const inputs = try root.linear.gemmInputs(1, @intCast(rows), 32);
+                const ctx: Row32I8Ctx = .{
+                    .s = s,
+                    .x = x,
+                    .x0 = x0,
+                    .x1 = x1,
+                    .trellis = trellis,
+                    .suh = suh,
+                    .svh = svh,
+                    .slots = inputs.slots,
+                    .rows = rows,
+                    .calls = run.steps(10),
+                };
+                try checkRow32Parity(run, ctx);
+                const label = try std.fmt.allocPrint(run.a, "{s} [{d}x{d}] {s} M={d}", .{ sh.name, sh.out, sh.in, rt.name, rows });
+                try run.interleave(label, ctx, sampleRow32I8);
+                const ops: f64 = 2.0 * @as(f64, @floatFromInt(rows)) * @as(f64, @floatFromInt(sh.in)) * @as(f64, @floatFromInt(sh.out));
+                const bytes: f64 = @as(f64, @floatFromInt(sh.in)) * @as(f64, @floatFromInt(sh.out)) * @as(f64, @floatFromInt(rt.n)) / 128.0;
+                if (run.hasArm("i8_row32")) {
+                    const ns = run.lastMedianNs("i8_row32");
+                    if (ns > 0) {
+                        try run.metric("i8_row32", "TOPS", "TOPS", ops / (ns * 1e3));
+                        try run.metric("i8_row32", "GB/s", "GB/s", bench.gbps(bytes, ns / 1e3));
+                    }
+                }
+            }
+        }
+    }
+}
