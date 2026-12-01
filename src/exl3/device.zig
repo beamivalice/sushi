@@ -276,6 +276,22 @@ fn systemArchName(buf: []u8) []const u8 {
     return copyInto(buf, std.mem.span(text));
 }
 
+/// The system GPU is a paravirtual device (a macOS VM such as a CI runner): its Metal faults or answers wrongly on the
+/// kernels here, so a test that needs them skips on it.
+pub fn systemGpuVirtual() bool {
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    const gpu = MTLCreateSystemDefaultDevice() orelse return false;
+    defer send(void, gpu, "release");
+    const name = send(id, gpu, "name") orelse return false;
+    const text = send(?[*:0]const u8, name, "UTF8String") orelse return false;
+    return virtualGpuName(std.mem.span(text));
+}
+
+fn virtualGpuName(name: []const u8) bool {
+    return std.mem.indexOf(u8, name, "Paravirtual") != null;
+}
+
 /// The OS product version, whole ("26.4.1"); empty when it cannot be read.
 pub fn osVersion(buf: []u8) []const u8 {
     var len: usize = buf.len;
@@ -311,6 +327,13 @@ test "device: the system chip is the hardware's whatever MLX_METAL_GPU_ARCH name
         _ = setenv("MLX_METAL_GPU_ARCH", name, 1);
         try std.testing.expect(real.eql(systemChip()));
     }
+}
+
+test "device: Apple's paravirtual GPU is virtual, an Apple silicon GPU is not" {
+    try std.testing.expect(virtualGpuName("Apple Paravirtual device"));
+    try std.testing.expect(!virtualGpuName("Apple M5 Max"));
+    try std.testing.expect(!virtualGpuName("Apple M1"));
+    try std.testing.expect(!virtualGpuName(""));
 }
 
 test "device: a name that is no Apple GPU generation has the SIMD arm alone" {
@@ -403,7 +426,7 @@ test "device: a test's profile answers until its scope ends, and scopes nest" {
 test "device: on a box with a GPU the process's profile holds the generation of its name and the OS it runs" {
     var buf: [64]u8 = undefined;
     const name = archName(&buf);
-    if (name.len == 0) return error.SkipZigTest;
+    if (name.len == 0 or systemGpuVirtual()) return error.SkipZigTest;
     const p = current();
     try testing.expectEqual(parseArch(name).generation, p.generation);
     try testing.expect(p.generation >= 13);
