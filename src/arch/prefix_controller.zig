@@ -1,0 +1,2279 @@
+//! Unified restore-point and seat prefix controller shared across whole-state checkpoint architectures.
+//!
+//! Owns the arch-agnostic orchestration of:
+//! - per-seat live-record tables (`Lives`), lookup metadata projection (`liveRecord`), and seat routing (`liveOf`/`liveFor`)
+//! - pure restore-point / cursor / media-boundary invariants (`sharedPrefixLen`, `restoreLimit`, `bestPointAtOrBelow`,
+//!   `pointBelow`, `evictionIndex`, `dropPointsPast`, `dropPointsAtOrPast`, `trimPointsForAppend`, `trimOldestToCap`,
+//!   `hasUnflushedAbove`, `commitPendingTurn`)
+//! - seat lifecycle (`seatViews`, `seatRequest`, `releaseSeats`, `flushSeats`, `flushAll`, `seatsBytes`)
+//! - live-record persistence and rollback (`writeThroughChain`, `flushLive`, `releaseLive`, `handover`, `rollbackLive`)
+//! - RAM entry and direct-into-state SSD restores, whole and stepped (`restoreEntry`, `reserveRequest`,
+//!   `restoreDiskInto`, `planDiskRestore`, `restoreDisk`)
+//!
+//! Parameterized at compile time over an engine bridge `B` (`EngineBridge` in production, host mocks in `test-host`)
+//! and an arch adapter `A`, keeping zero architecture names and zero MLX links in the host tier.
+const std = @import("std");
+const arch_seats = @import("seats.zig");
+const prefix_policy = @import("../prefix_policy.zig");
+const kv_quant = @import("../kv_quant.zig");
+const log = @import("../log.zig");
+const io_util = @import("../io_util.zig");
+
+/// Default live restore points kept in RAM beside a conversation's parked state.
+pub const default_live_point_cap: u32 = 8;
+
+/// Default token span of one append-only row segment (`g<n>`) in the SSD tier.
+pub const default_row_span: u32 = 8192;
+
+/// Default restore-point cap per SSD entry (covers the row-segment grid out to 1M tokens plus turn tips).
+pub const default_disk_checkpoint_cap: u32 = 160;
+
+/// Default stored checkpoints kept per prefill or RAM entry.
+pub const default_checkpoint_cap: u32 = 4;
+
+/// Clamps the launch-configured checkpoint cap to `default_checkpoint_cap` (0 means default).
+pub fn checkpointMax(global: u32) u32 {
+    return checkpointMaxCap(default_checkpoint_cap, global);
+}
+
+/// Clamps `global` to `cap` (0 means `cap`).
+pub fn checkpointMaxCap(cap: u32, global: u32) u32 {
+    return if (global == 0) cap else @min(global, cap);
+}
+
+/// Per-seat live-record table stored in `HotPrefixCache.arch.<arch>`.
+/// A one-row load uses slot 0; a seated multi-request load indexes by seat.
+pub fn Lives(comptime Record: type) type {
+    return struct {
+        recs: [arch_seats.max]Record = @splat(.{}),
+
+        pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+            for (&self.recs) |*r| r.deinit(allocator);
+        }
+
+        pub fn first(self: *@This()) *Record {
+            return &self.recs[0];
+        }
+
+        pub fn forSeat(self: *@This(), seated: bool, seat: ?usize) ?*Record {
+            if (!seated) return &self.recs[0];
+            return &self.recs[seat orelse return null];
+        }
+    };
+}
+
+/// Summary of one seat's status as the seat controller reads it.
+pub const SeatMeta = struct {
+    held: bool = false,
+    parked: bool = false,
+    used: u64 = 0,
+    turn: arch_seats.Turn = .{},
+};
+
+/// Result of matching a prompt against a live record: `point_idx == null` continues the live state
+/// in place at `pos` with no rollback; non-null selects `live.points.items[point_idx]` to roll back to.
+pub const LiveMatch = struct {
+    pos: usize,
+    point_idx: ?usize,
+};
+
+/// Result of an SSD tier match for a restore-point lookup.
+pub const DiskHit = struct {
+    idx: usize,
+    cp: u32,
+};
+
+/// Result of one write-through batch to the SSD tier.
+pub const WrittenResult = struct {
+    bytes: u64 = 0,
+    id: ?u64 = null,
+    elapsed_ns: u64 = 0,
+};
+
+/// Result of one live-record flush to the SSD tier.
+pub const FlushResult = struct {
+    points: usize = 0,
+    top: usize = 0,
+    bytes: u64 = 0,
+    id: ?u64 = null,
+    elapsed_ns: u64 = 0,
+};
+
+/// Length of the longest common prefix of two token sequences.
+pub fn sharedPrefixLen(a: []const u32, b: []const u32) usize {
+    return std.mem.indexOfDiff(u32, a, b) orelse @min(a.len, b.len);
+}
+
+/// Deepest position a live restore may install: within the shared prefix, within `media_cap`,
+/// leaving at least one prompt token to forward (`prompt_len -| 1`), and within `state_pos` when given.
+pub fn restoreLimit(shared: usize, state_pos: ?usize, prompt_len: usize, media_cap: usize) usize {
+    var limit = @min(shared, @min(media_cap, prompt_len -| 1));
+    if (state_pos) |n| limit = @min(limit, n);
+    return limit;
+}
+
+/// Index of the deepest point in `points` with `pos <= limit` (newest wins ties), or null if none fits.
+pub fn bestPointAtOrBelow(points: anytype, limit: usize) ?usize {
+    var best_idx: ?usize = null;
+    var best_pos: usize = 0;
+    for (points, 0..) |*p, i| {
+        if (p.pos <= limit and (best_idx == null or p.pos >= best_pos)) {
+            best_idx = i;
+            best_pos = p.pos;
+        }
+    }
+    return best_idx;
+}
+
+/// Deepest point position strictly between `base` and `end`, or null if none exists.
+/// Used by `arch_seats.Turn.ownFrom` to distinguish a conversation's own prompt point from a shared prefix.
+pub fn pointBelow(points: anytype, base: usize, end: usize) ?usize {
+    var best: ?usize = null;
+    for (points) |*p| {
+        if (p.pos > base and p.pos < end and (best == null or p.pos > best.?)) {
+            best = p.pos;
+        }
+    }
+    return best;
+}
+
+/// Index to evict when appending a new point to a full live point list.
+/// While a rollback is open and index 0 holds the rollback anchor (`base`), evicts index 1 instead
+/// so a cancel/retry or handover never loses the anchor point.
+pub fn evictionIndex(points: anytype, open: bool, base: usize) usize {
+    return if (open and points.len > 1 and points[0].pos == base) 1 else 0;
+}
+
+/// Pops and releases every trailing point in `list` strictly past `pos`.
+pub fn dropPointsPast(
+    comptime P: type,
+    list: *std.ArrayList(P),
+    pos: usize,
+    ctx: anytype,
+    comptime releaseFn: fn (@TypeOf(ctx), *P) void,
+) void {
+    while (list.items.len > 0 and list.items[list.items.len - 1].pos > pos) {
+        var p = list.pop().?;
+        releaseFn(ctx, &p);
+    }
+}
+
+/// Pops and releases every trailing point in `list` at or past `pos`.
+pub fn dropPointsAtOrPast(
+    comptime P: type,
+    list: *std.ArrayList(P),
+    pos: usize,
+    ctx: anytype,
+    comptime releaseFn: fn (@TypeOf(ctx), *P) void,
+) void {
+    while (list.items.len > 0 and list.items[list.items.len - 1].pos >= pos) {
+        var p = list.pop().?;
+        releaseFn(ctx, &p);
+    }
+}
+
+/// Evicts points until `list.items.len < cap`, preserving an open rollback anchor at index 0.
+pub fn trimPointsForAppend(
+    comptime P: type,
+    list: *std.ArrayList(P),
+    cap: usize,
+    open: bool,
+    base: usize,
+    ctx: anytype,
+    comptime releaseFn: fn (@TypeOf(ctx), *P) void,
+) void {
+    while (list.items.len >= cap) {
+        var p = list.orderedRemove(evictionIndex(list.items, open, base));
+        releaseFn(ctx, &p);
+    }
+}
+
+/// Evicts oldest points from index 0 until `list.items.len <= cap`.
+pub fn trimOldestToCap(
+    comptime P: type,
+    list: *std.ArrayList(P),
+    cap: usize,
+    ctx: anytype,
+    comptime releaseFn: fn (@TypeOf(ctx), *P) void,
+) void {
+    while (list.items.len > cap) {
+        var p = list.orderedRemove(0);
+        releaseFn(ctx, &p);
+    }
+}
+
+/// True if any point strictly past `pos` (within `covered` and at or past `min_persist`) is not on `disk`.
+pub fn hasUnflushedAbove(
+    points: anytype,
+    pos: usize,
+    covered: usize,
+    min_persist: usize,
+    disk: anytype,
+    comptime onDiskFn: fn (?u64, usize, @TypeOf(disk)) bool,
+) bool {
+    for (points) |*p| {
+        if (p.pos > pos and p.pos <= covered and p.pos >= min_persist and !onDiskFn(p.disk_id, p.pos, disk)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Records `pending_turn` onto `seat_turn` when a seated request finishes publishing a non-empty record.
+pub fn commitPendingTurn(seat_turn: *arch_seats.Turn, pending_turn: *arch_seats.Turn) void {
+    if (pending_turn.asked > 0) {
+        seat_turn.* = pending_turn.*;
+        pending_turn.* = .{};
+    }
+}
+
+/// Shared runtime bridge binding `Controller` to `HotPrefixCache`, `DiskTier`, `live_points`, `trunk`, and `mlx`.
+/// Instantiated lazily by production arch prefix modules so this file keeps zero MLX imports in the host tier.
+pub fn EngineBridge(comptime deps: struct {
+    pc: type,
+    kv_disk_cache: type,
+    live_points: type,
+    mlx: type,
+    trunk: type,
+}) type {
+    const pc = deps.pc;
+    const kv_disk_cache = deps.kv_disk_cache;
+    const live_points = deps.live_points;
+    const mlx = deps.mlx;
+    const trunk = deps.trunk;
+
+    return struct {
+        pub const Cache = *pc.HotPrefixCache;
+        pub const Disk = *kv_disk_cache.DiskTier;
+        pub const KVCache = *trunk.KVCache;
+        pub const Stream = mlx.mlx_stream;
+        pub const MediaLimits = kv_disk_cache.MediaLimits;
+        pub const RamMatch = pc.RamMatch;
+        pub const LookupResult = pc.LookupResult;
+        pub const RestoredRows = kv_disk_cache.RestoredRows;
+        pub const Checkpoint = trunk.SSMCheckpoint;
+        pub const Stage = live_points.Stage;
+        pub const Entry = *pc.Entry;
+        pub const PointJob = *kv_disk_cache.DiskTier.PointJob;
+        pub const Timer = io_util.Stopwatch;
+        pub const EngineCap = @TypeOf(mlx.engine.uncapped());
+
+        /// Saves whether the MLX error latch was already set before an internal handled step so a local
+        /// failure's latch is cleared instead of failing the next request.
+        pub const Latch = struct {
+            had: bool,
+
+            pub fn begin() Latch {
+                return .{ .had = mlx.errorPending() };
+            }
+
+            pub fn drop(self: Latch) void {
+                mlx.dropLatchedErrorUnless(self.had);
+            }
+        };
+
+        pub const min_persist_tokens: usize = kv_disk_cache.MIN_PERSIST_TOKENS;
+
+        pub fn beginLatch() Latch {
+            return Latch.begin();
+        }
+
+        pub fn dropLatch(latch: Latch) void {
+            latch.drop();
+        }
+
+        pub fn cacheAllocator(hc: Cache) std.mem.Allocator {
+            return hc.allocator;
+        }
+
+        pub fn cacheDisk(hc: Cache) ?Disk {
+            return if (hc.disk) |*d| d else null;
+        }
+
+        pub fn cacheSsdFirst(hc: Cache) bool {
+            return hc.ssd_first;
+        }
+
+        pub fn pointOnDisk(disk_id: ?u64, pos: usize, disk: Disk) bool {
+            return live_points.onDisk(disk_id, pos, disk);
+        }
+
+        pub fn releaseOffGrid(disk: Disk, cps: []Checkpoint, tip: ?usize) bool {
+            return live_points.releaseOffGrid(live_points.gridSpan(disk), cps, tip);
+        }
+
+        pub fn writePoints(
+            hc: Cache,
+            cache: anytype,
+            prompt: []const u32,
+            has_tools: bool,
+            media: prefix_policy.MediaStamp,
+            chain: []const prefix_policy.MediaSpan,
+            restored: ?RestoredRows,
+            cps: []Checkpoint,
+            base: usize,
+            s: Stream,
+        ) WrittenResult {
+            const w = live_points.write(hc, cache.entries, cache.config, prompt, has_tools, media, chain, restored, cps, base, s);
+            return .{ .bytes = w.bytes, .id = w.id };
+        }
+
+        pub fn flushPoints(
+            flush_ctx: anytype,
+            hc: Cache,
+            points: anytype,
+            tokens: []const u32,
+            has_tools: bool,
+            vision_key: u64,
+            media_start: ?u32,
+            media_chain: []const prefix_policy.MediaSpan,
+            restored: ?RestoredRows,
+            base: usize,
+            covered: usize,
+            layers: u32,
+            quant: kv_quant.KVQuantConfig,
+            s: Stream,
+            comptime tag: []const u8,
+        ) FlushResult {
+            const rec: live_points.Record = .{
+                .tokens = tokens,
+                .has_tools = has_tools,
+                .vision_key = vision_key,
+                .media_start = if (media_start) |v| @as(usize, v) else null,
+                .media_chain = media_chain,
+                .restored = restored,
+                .base = base,
+            };
+            const f = live_points.flush(flush_ctx, hc, points, rec, covered, layers, quant, s, tag);
+            return .{ .points = f.points, .top = f.top, .bytes = f.bytes, .id = f.id };
+        }
+
+        pub fn bestStoredMatchPos(
+            hc: Cache,
+            target_cache: KVCache,
+            prompt_ids: []const u32,
+            has_tools: bool,
+            media_limits: MediaLimits,
+            ram_match: ?RamMatch,
+        ) usize {
+            var stored: usize = if (ram_match) |rm| blk: {
+                const cps = hc.entries.items[rm.idx].ssm_checkpoints orelse break :blk 0;
+                break :blk (pc.HotPrefixCache.highestCheckpointAtOrBelow(cps, rm.shared) orelse break :blk 0).pos;
+            } else 0;
+            if (hc.disk) |*d| if (d.bestHybridMatch(prompt_ids, has_tools, target_cache.config, @intCast(prompt_ids.len), media_limits)) |hm| {
+                stored = @max(stored, hm.cp);
+            };
+            return stored;
+        }
+
+        pub fn truncateTargetCache(target_cache: KVCache, s: Stream) !void {
+            try target_cache.truncate(0, s);
+        }
+
+        pub fn setTargetCursor(target_cache: KVCache, target_moe_seq_offset: *usize, hc: Cache, pos: usize) void {
+            target_cache.step = pos;
+            target_moe_seq_offset.* = pos;
+            hc.last_restored_live = true;
+        }
+
+        pub fn liveLookupResult(pos: usize) LookupResult {
+            return .{ .matched = pos, .full_match = false, .slot_owned = true };
+        }
+
+        pub fn pendingLookupResult() LookupResult {
+            return .{ .matched = 0, .full_match = false, .pending = true };
+        }
+
+        pub fn diskLookupResult(entry_id: u64, cp: u32) LookupResult {
+            return .{ .matched = cp, .full_match = false, .slot_owned = true, .disk_restore = .{ .id = entry_id, .rows = cp } };
+        }
+
+        pub fn selectEntryCheckpoint(e: Entry, restore_cap: usize, prompt_len: usize) ?*const Checkpoint {
+            const cps = e.ssm_checkpoints orelse return null;
+            const cp = pc.HotPrefixCache.highestCheckpointAtOrBelow(cps, restore_cap) orelse return null;
+            if (cp.isReleased() or cp.pos > prompt_len) return null;
+            return cp;
+        }
+
+        pub fn requestEndPos(prompt: usize, max_tokens: u64, past_end: u64) usize {
+            return @intCast(trunk.KVCache.requestEnd(prompt, max_tokens, prompt +| max_tokens, past_end));
+        }
+
+        pub fn diskMatch(
+            d: Disk,
+            target_cache: KVCache,
+            ram_eff: usize,
+            prompt_ids: []const u32,
+            has_tools: bool,
+            media_limits: MediaLimits,
+        ) ?DiskHit {
+            const hm = d.bestHybridMatch(prompt_ids, has_tools, target_cache.config, @intCast(prompt_ids.len), media_limits) orelse return null;
+            if (@as(usize, hm.cp) < ram_eff + kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS) return null;
+            return .{ .idx = hm.idx, .cp = hm.cp };
+        }
+
+        pub fn diskEntryId(d: Disk, idx: usize) u64 {
+            return d.entries.items[idx].id;
+        }
+
+        pub fn poisonEntryById(d: Disk, entry_id: u64, err: anyerror, refusals: u64) void {
+            for (d.entries.items, 0..) |*e, idx| if (e.id == entry_id) {
+                pc.HotPrefixCache.poisonUnreadable(d, idx, err, refusals);
+                break;
+            };
+        }
+
+        pub fn beginTimer(d: Disk) Timer {
+            return io_util.Stopwatch.init(d.io);
+        }
+
+        pub fn readTimer(sw: Timer) u64 {
+            return sw.read();
+        }
+
+        pub fn uncapEngine() EngineCap {
+            return mlx.engine.uncapped();
+        }
+
+        pub fn restoreEngineCap(cap: EngineCap) void {
+            mlx.engine.capped(cap);
+        }
+
+        pub fn memoryRefusals() u64 {
+            return mlx.memoryRefusals();
+        }
+
+        pub fn setPendingRestore(
+            hc: Cache,
+            ctx: *anyopaque,
+            step_fn: *const fn (*anyopaque, u64) anyerror!bool,
+            finish_fn: *const fn (*anyopaque, ?anyerror) ?LookupResult,
+        ) void {
+            hc.pending_restore = .{ .ctx = ctx, .step = step_fn, .finish = finish_fn };
+        }
+    };
+}
+
+/// Comptime-parameterized restore-point and seat prefix controller over bridge `B` and arch adapter `A`.
+pub fn Controller(comptime B: type, comptime A: type) type {
+    return struct {
+        fn liveTokens(live: *const A.Record) []const u32 {
+            return if (comptime @hasField(@FieldType(A.Record, "tokens"), "items")) live.tokens.items else live.tokens;
+        }
+
+        fn liveMediaChain(live: *const A.Record) []const prefix_policy.MediaSpan {
+            return if (comptime @hasField(@FieldType(A.Record, "media_chain"), "items")) live.media_chain.items else live.media_chain;
+        }
+
+        fn liveQuant(live: *const A.Record) kv_quant.KVQuantConfig {
+            return if (comptime @hasField(A.Record, "quant")) live.quant else live.kv;
+        }
+
+        fn liveReady(live: *const A.Record) bool {
+            return if (comptime @hasField(A.Record, "ready")) live.ready else live.epoch != null;
+        }
+
+        fn servesSeats(m: A.ConstModel) bool {
+            const M = @typeInfo(A.ConstModel).pointer.child;
+            if (comptime @hasField(M, "serves_rows")) return m.serves_rows;
+            if (comptime @hasField(M, "serves_requests")) return m.serves_requests;
+            return m.serves_seats;
+        }
+
+        fn boundSeat(m: A.ConstModel) ?usize {
+            if (comptime @hasDecl(A, "boundSeat")) return A.boundSeat(m);
+            const r = m.bound orelse return null;
+            return if (r.seat) |s| @as(usize, s) else null;
+        }
+
+        fn seatState(m: A.ConstModel, i: usize) SeatMeta {
+            if (comptime @hasDecl(A, "seatState")) return A.seatState(m, i);
+            const st = &m.seats[i];
+            const Req = @TypeOf(st.req);
+            const opt_state = comptime @hasField(Req, "state") and @typeInfo(@FieldType(Req, "state")) == .optional;
+            const parked = if (opt_state) st.req.state != null else st.req.pos > 0;
+            return .{ .held = st.holder != null, .parked = parked, .used = st.used, .turn = st.turn };
+        }
+
+        fn requestCanSeat(r: A.Request) bool {
+            const Req = @typeInfo(A.Request).pointer.child;
+            const opt_state = comptime @hasField(Req, "state") and @typeInfo(@FieldType(Req, "state")) == .optional;
+            const empty = if (opt_state) r.state == null else r.pos == 0;
+            return r.seat == null and empty;
+        }
+
+        fn modelLayers(m: A.Model) u32 {
+            const M = @typeInfo(A.Model).pointer.child;
+            if (comptime @hasField(M, "cfg")) return m.cfg.layers;
+            if (comptime @hasField(M, "config")) return m.config.layers;
+            return A.modelLayers(m);
+        }
+
+        fn unseatedRowsBase(m: A.Model) usize {
+            if (comptime @hasDecl(A, "unseatedRowsBase")) return A.unseatedRowsBase(m);
+            return if (m.bound) |r| r.rows_base else 0;
+        }
+
+        fn usesDirectDiskRestore(m: A.Model) bool {
+            if (comptime @hasDecl(A, "usesDirectDiskRestore")) return A.usesDirectDiskRestore(m);
+            return true;
+        }
+
+        /// Projects record `i` into an arch-seam `LiveRecord`-shaped struct, or null past the last slot.
+        pub fn liveRecord(comptime Out: type, cs: *const Lives(A.Record), i: usize) ?Out {
+            if (i >= cs.recs.len) return null;
+            const r = &cs.recs[i];
+            return .{
+                .tokens = liveTokens(r),
+                .has_tools = r.has_tools,
+                .quant = liveQuant(r),
+                .vision_key = r.vision_key,
+                .media_start = if (r.media_start) |m| @as(usize, m) else null,
+                .ready = liveReady(r),
+            };
+        }
+
+        /// Slot 0's live record (the sole record on a one-row load, seat 0's on a seated load).
+        pub fn liveOf(hc: B.Cache) *A.Record {
+            return A.livesOf(hc).first();
+        }
+
+        /// Live record for the state `m` currently runs: slot 0 on a one-row load, else the bound request's seat.
+        /// Null for an unseated or unbound request on a seated load.
+        pub fn liveFor(hc: B.Cache, m: A.ConstModel) ?*A.Record {
+            return A.livesOf(hc).forSeat(servesSeats(m), boundSeat(m));
+        }
+
+        /// Builds seat selection views for `prompt` (at KV width `kv`, null meaning each seat's own).
+        pub fn seatViews(
+            hc: B.Cache,
+            m: A.ConstModel,
+            kv: ?kv_quant.KVQuantConfig,
+            prompt: []const u32,
+            has_tools: bool,
+            media_limits: B.MediaLimits,
+            views: *[arch_seats.max]arch_seats.View,
+        ) []const arch_seats.View {
+            const n = m.seats.len;
+            const lives = A.livesOf(hc);
+            for (0..n) |i| {
+                const meta = seatState(m, i);
+                const live = &lives.recs[i];
+                views[i] = .{ .held = meta.held, .parked = meta.parked, .used = meta.used };
+                if (meta.held) continue;
+                if (comptime @hasDecl(A, "cleanSeat")) A.cleanSeat(hc, m, i);
+                if (!meta.parked) continue;
+                const cap = media_limits.ceilingFor(live.vision_key, live.media_start);
+                const pos = A.seatMatch(live, m, i, kv, prompt, has_tools, cap) orelse continue;
+                if (pos >= meta.turn.ownFrom(pointBelow(live.points.items, live.base, meta.turn.asked))) {
+                    views[i].reach = pos;
+                }
+            }
+            return views[0..n];
+        }
+
+        /// Assigns `r` the seat `prompt` continues furthest, else an empty seat, else the LRU parked seat
+        /// (flushing its live record to SSD first). Logs and leaves `r` unseated when every seat is held.
+        pub fn seatRequest(
+            hc: B.Cache,
+            m: A.Model,
+            r: A.Request,
+            kv: ?kv_quant.KVQuantConfig,
+            prompt: []const u32,
+            has_tools: bool,
+            media_limits: B.MediaLimits,
+            request_id: u64,
+        ) void {
+            const n = m.seats.len;
+            if (!servesSeats(m) or n == 0 or !requestCanSeat(r)) return;
+            var views: [arch_seats.max]arch_seats.View = undefined;
+            const all = seatViews(hc, m, kv, prompt, has_tools, media_limits, &views);
+            const i = arch_seats.take(all) orelse
+                return log.info(A.log_tag ++ " every live seat is held ({d}): this request keeps no live record, and its next turn restores from the SSD tier req={d}\n", .{ n, request_id });
+            if (all[i].parked and all[i].reach == 0) {
+                const lent = A.lendSeat(m, i);
+                defer lent.end();
+                flushLive(hc, m, "another conversation takes the seat");
+            }
+            A.takeSeat(m, r, i);
+            r.pending_turn = .{ .asked = prompt.len, .landed = all[i].reach };
+        }
+
+        /// Releases parked seat memory until `want` bytes are freed or no parked seat remains: trims excess reserves
+        /// first when `A.trimSeat` exists and `want != maxInt(u64)`, then drops whole seats LRU-first (sparing the
+        /// conversation `prompt` continues until last), flushing each live record to SSD before dropping.
+        pub fn releaseSeats(
+            hc: B.Cache,
+            m: A.Model,
+            want: u64,
+            prompt: []const u32,
+            has_tools: bool,
+            media_limits: B.MediaLimits,
+            kv: ?kv_quant.KVQuantConfig,
+        ) u64 {
+            const n = m.seats.len;
+            var views: [arch_seats.max]arch_seats.View = undefined;
+            const spare = arch_seats.take(seatViews(hc, m, kv, prompt, has_tools, media_limits, &views));
+            const own: ?usize = if (spare) |i| (if (views[i].reach > 0) i else null) else null;
+            var got: u64 = 0;
+            // An ask for everything (unload, a flush of all) releases whole seats: a cut first would copy rows to free them.
+            if (comptime @hasDecl(A, "trimSeat") and @TypeOf(A.trimSeat) != void) {
+                if (want != std.math.maxInt(u64)) for (0..n) |i| {
+                    if (got >= want) break;
+                    const meta = seatState(m, i);
+                    if (!meta.held and meta.parked) got += A.trimSeat(m, i);
+                };
+            }
+            while (got < want) {
+                for (0..n) |i| {
+                    const meta = seatState(m, i);
+                    views[i] = .{ .held = meta.held, .parked = meta.parked, .used = meta.used };
+                }
+                const i = arch_seats.release(views[0..n], own) orelse break;
+                got += A.seatBytes(hc, m, i);
+                {
+                    const lent = A.lendSeat(m, i);
+                    defer lent.end();
+                    releaseLive(hc, m, "admission");
+                }
+                A.dropSeat(m, i);
+            }
+            return got;
+        }
+
+        /// Flushes every parked seat's live record to SSD (unload, idle, shutdown).
+        pub fn flushSeats(hc: B.Cache, m: A.Model, why: []const u8) void {
+            const n = m.seats.len;
+            for (0..n) |i| {
+                const meta = seatState(m, i);
+                if (!meta.held and meta.parked) {
+                    const lent = A.lendSeat(m, i);
+                    defer lent.end();
+                    flushLive(hc, m, why);
+                }
+            }
+        }
+
+        /// Flushes the one-row record or every parked seat's record depending on whether the load is seated.
+        pub fn flushAll(hc: B.Cache, m: A.Model, why: []const u8) void {
+            if (!servesSeats(m)) return flushLive(hc, m, why);
+            flushSeats(hc, m, why);
+        }
+
+        /// Sum of parked bytes held across all seats.
+        pub fn seatsBytes(hc: B.Cache, m: A.ConstModel) u64 {
+            var bytes: u64 = 0;
+            for (0..m.seats.len) |i| bytes += A.seatBytes(hc, m, i);
+            return bytes;
+        }
+
+        /// Flushes the current live record's unflushed points to SSD while its rows still stand.
+        pub fn flushLive(hc: B.Cache, m: A.Model, why: []const u8) void {
+            const live = liveFor(hc, m) orelse return;
+            const disk = B.cacheDisk(hc) orelse return;
+            if (A.require_ssd_first and !B.cacheSsdFirst(hc)) return;
+            const state_pos = A.flushStatePos(live, m) orelse return;
+            // A pixel key with no boundary proves nothing about where its rows begin.
+            if (live.vision_key != 0 and live.media_start == null) return;
+            const latch = B.beginLatch();
+            defer B.dropLatch(latch);
+            const sw = B.beginTimer(disk);
+            const covered = @min(liveTokens(live).len, state_pos);
+            const f = B.flushPoints(
+                A.makeFlushCtx(disk, m),
+                hc,
+                live.points.items,
+                liveTokens(live),
+                live.has_tools,
+                live.vision_key,
+                live.media_start,
+                liveMediaChain(live),
+                live.restored_disk,
+                live.base,
+                covered,
+                modelLayers(m),
+                A.flushQuant(live, m),
+                A.stateStream(m),
+                A.log_tag,
+            );
+            if (comptime @hasDecl(A, "afterFlush")) A.afterFlush(disk, m, f);
+            if (f.points == 0) return;
+            A.logFlush(why, .{
+                .points = f.points,
+                .top = f.top,
+                .bytes = f.bytes,
+                .id = f.id,
+                .elapsed_ns = B.readTimer(sw),
+            });
+        }
+
+        /// Flushes the live record to SSD, then clears it.
+        pub fn releaseLive(hc: B.Cache, m: A.Model, why: []const u8) void {
+            const live = liveFor(hc, m) orelse return;
+            flushLive(hc, m, why);
+            A.clearLive(live, hc, m);
+        }
+
+        /// Prefix-seam `handover` hook: flushes and clears the live record before state replacement.
+        pub fn handover(hc: B.Cache, m: A.Model) void {
+            releaseLive(hc, m, "handover");
+        }
+
+        fn anyPendingCheckpoint(cps: []B.Checkpoint) bool {
+            for (cps) |*cp| if (!cp.isReleased()) return true;
+            return false;
+        }
+
+        /// Stages grid-aligned (and unseated tip) checkpoints to the SSD tier, updating on-disk point markers
+        /// and releasing checkpoints so the next forward never copies shared row buffers.
+        pub fn writeThroughChain(
+            hc: B.Cache,
+            m: A.Model,
+            cache: A.WriteThroughCache,
+            prompt: []const u32,
+            has_tools: bool,
+            media: prefix_policy.MediaStamp,
+            chain: []const prefix_policy.MediaSpan,
+            restored: ?B.RestoredRows,
+            cps: []B.Checkpoint,
+            stage: B.Stage,
+            s: B.Stream,
+        ) void {
+            if (comptime A.always_release_on_write_through) {
+                const live = liveFor(hc, m);
+                defer for (cps) |*cp| cp.release();
+                defer if (live == null) A.dropUnseatedLive(m);
+                const disk = B.cacheDisk(hc) orelse return;
+                writeThroughDisk(hc, disk, live, m, cache, prompt, has_tools, media, chain, restored, cps, stage, s);
+                return;
+            }
+            const disk = B.cacheDisk(hc) orelse return;
+            const latch = B.beginLatch();
+            defer B.dropLatch(latch);
+            if (!anyPendingCheckpoint(cps)) return;
+            const live = liveFor(hc, m);
+            if (prompt.len < B.min_persist_tokens) {
+                if (live) |l| if (comptime @hasDecl(A, "keepLiveCheckpoints")) A.keepLiveCheckpoints(hc, l, m, cps);
+                return;
+            }
+            defer for (cps) |*cp| cp.release();
+            if (comptime @hasDecl(A, "prepareWriteThrough")) {
+                A.prepareWriteThrough(disk, cache, s) catch return;
+            }
+            if (live) |l| if (comptime @hasDecl(A, "keepLiveCheckpoints")) A.keepLiveCheckpoints(hc, l, m, cps);
+            writeThroughDisk(hc, disk, live, m, cache, prompt, has_tools, media, chain, restored, cps, stage, s);
+        }
+
+        fn writeThroughDisk(
+            hc: B.Cache,
+            disk: B.Disk,
+            live: ?*A.Record,
+            m: A.Model,
+            cache: A.WriteThroughCache,
+            prompt: []const u32,
+            has_tools: bool,
+            media: prefix_policy.MediaStamp,
+            chain: []const prefix_policy.MediaSpan,
+            restored: ?B.RestoredRows,
+            cps: []B.Checkpoint,
+            stage: B.Stage,
+            s: B.Stream,
+        ) void {
+            if (!B.releaseOffGrid(disk, cps, stage.tip(live != null, prompt.len))) return;
+            const base = if (live) |l| l.base else unseatedRowsBase(m);
+            const sw = B.beginTimer(disk);
+            const w = B.writePoints(hc, cache, prompt, has_tools, media, chain, restored, cps, base, s);
+            if (w.id) |id| if (live) |l| A.markWrittenOnDisk(l, m, disk, id);
+            A.logWriteThrough(prompt.len, stage, .{
+                .bytes = w.bytes,
+                .id = w.id,
+                .elapsed_ns = B.readTimer(sw),
+            });
+        }
+
+        /// Rolls the live state back (or continues it in place) when it serves `prompt_ids` at least as far as
+        /// any stored RAM/SSD point. Otherwise flushes and clears the live record ("handover") and returns null.
+        pub fn rollbackLive(
+            hc: B.Cache,
+            m: A.Model,
+            target_cache: B.KVCache,
+            target_moe_seq_offset: *usize,
+            s: B.Stream,
+            prompt_ids: []const u32,
+            has_tools: bool,
+            media_limits: B.MediaLimits,
+            ram_match: ?B.RamMatch,
+        ) ?B.LookupResult {
+            const live = liveFor(hc, m) orelse return null;
+            if (rollbackLiveInPlace(hc, live, m, target_cache, target_moe_seq_offset, s, prompt_ids, has_tools, media_limits, ram_match)) |res| return res;
+            releaseLive(hc, m, "handover");
+            return null;
+        }
+
+        fn rollbackLiveInPlace(
+            hc: B.Cache,
+            live: *A.Record,
+            m: A.Model,
+            target_cache: B.KVCache,
+            target_moe_seq_offset: *usize,
+            s: B.Stream,
+            prompt_ids: []const u32,
+            has_tools: bool,
+            media_limits: B.MediaLimits,
+            ram_match: ?B.RamMatch,
+        ) ?B.LookupResult {
+            const cap = media_limits.ceilingFor(live.vision_key, live.media_start);
+            const match = A.matchLive(live, m, target_cache, prompt_ids, has_tools, cap) orelse return null;
+            const pos = match.pos;
+            const stored = B.bestStoredMatchPos(hc, target_cache, prompt_ids, has_tools, media_limits, ram_match);
+            if (stored > pos) return null;
+            if (comptime @hasDecl(A, "beforeRollbackFlush")) {
+                A.beforeRollbackFlush(live, m, prompt_ids);
+            }
+            // Rolling back strictly below an unflushed tip would discard it permanently: flush while its rows stand.
+            if (B.cacheDisk(hc)) |disk| {
+                if (!A.require_ssd_first or B.cacheSsdFirst(hc)) {
+                    const covered = @min(liveTokens(live).len, A.rollbackCoveredPos(m));
+                    if (hasUnflushedAbove(live.points.items, pos, covered, B.min_persist_tokens, disk, B.pointOnDisk)) {
+                        flushLive(hc, m, "rollback");
+                    }
+                }
+            }
+            const latch = B.beginLatch();
+            A.applyRollback(hc, live, m, match, prompt_ids) catch {
+                B.dropLatch(latch);
+                return null;
+            };
+            B.truncateTargetCache(target_cache, s) catch B.dropLatch(latch);
+            B.setTargetCursor(target_cache, target_moe_seq_offset, hc, pos);
+            return B.liveLookupResult(pos);
+        }
+
+        /// Installs the deepest valid checkpoint of RAM entry `e` at or below `restore_cap`; 0 when none serves.
+        pub fn restoreEntry(hc: B.Cache, m: A.Model, e: B.Entry, restore_cap: usize, prompt_ids: []const u32) !usize {
+            const cp = B.selectEntryCheckpoint(e, restore_cap, prompt_ids.len) orelse return 0;
+            try A.restoreFromCheckpoint(m, cp, prompt_ids);
+            const latch = B.beginLatch();
+            A.onEntryRestored(hc, m, cp, latch);
+            return cp.pos;
+        }
+
+        /// Reserves `m`'s state for a request of `prompt` tokens and `max_tokens` (plus `past_end` spec rows)
+        /// before lookup, or clamps `reach` when a parked state already stands deeper.
+        pub fn reserveRequest(m: A.Model, prompt: usize, max_tokens: u64, past_end: u64) !void {
+            try A.reserveToEnd(m, B.requestEndPos(prompt, max_tokens, past_end));
+        }
+
+        /// Reads SSD entry `idx`'s point at `pos` whole into `m`'s state.
+        pub fn restoreDiskInto(d: B.Disk, m: A.Model, target_cache: B.KVCache, idx: usize, pos: u32, ids: []const u32) !void {
+            var into: A.DiskInto = .{ .m = m };
+            const job = try A.planDiskInto(d, m, target_cache, idx, pos, &into);
+            defer job.deinit();
+            while (try job.step(std.math.maxInt(u64))) {}
+            try A.installDisk(d, m, target_cache, job, &into, ids);
+        }
+
+        fn diskRestoreFailed(d: B.Disk, m: A.Model, target_cache: B.KVCache, entry_id: u64, err: anyerror, refusals: u64, latch: B.Latch) void {
+            if (err != error.Cancelled) {
+                A.logDiskRestoreFailed(err);
+                B.poisonEntryById(d, entry_id, err, refusals);
+            }
+            B.truncateTargetCache(target_cache, A.stateStream(m)) catch {};
+            A.resetModel(m);
+            B.dropLatch(latch);
+        }
+
+        const DiskJob = struct {
+            hc: B.Cache,
+            d: B.Disk,
+            m: A.Model,
+            target_cache: B.KVCache,
+            ids: []const u32,
+            entry_id: u64,
+            ns: u64 = 0,
+            into: A.DiskInto,
+            point: B.PointJob,
+
+            fn step(ctx: *anyopaque, max_bytes: u64) anyerror!bool {
+                const job: *DiskJob = @ptrCast(@alignCast(ctx));
+                const sw = B.beginTimer(job.d);
+                defer job.ns += B.readTimer(sw);
+                return job.point.step(max_bytes);
+            }
+
+            fn finish(ctx: *anyopaque, failed: ?anyerror) ?B.LookupResult {
+                const job: *DiskJob = @ptrCast(@alignCast(ctx));
+                defer B.cacheAllocator(job.hc).destroy(job);
+                defer job.point.deinit();
+                const sw = B.beginTimer(job.d);
+                const cap = B.uncapEngine();
+                defer B.restoreEngineCap(cap);
+                const latch = B.beginLatch();
+                // Counted from here: a read's error is no memory refusal, whatever other requests were refused meanwhile.
+                const refusals = B.memoryRefusals();
+                const err = failed orelse blk: {
+                    A.installDisk(job.d, job.m, job.target_cache, job.point, &job.into, job.ids) catch |e| break :blk e;
+                    return A.onDiskRestored(job.hc, job.m, job.entry_id, job.point.pos, job.ids.len, job.ns + B.readTimer(sw), latch);
+                };
+                diskRestoreFailed(job.d, job.m, job.target_cache, job.entry_id, err, refusals, latch);
+                return null;
+            }
+        };
+
+        /// Plans a stepped direct-into-state SSD restore on `hc`, or falls back to `restoreDisk` when the
+        /// model does not run on the direct-restore engine.
+        pub fn planDiskRestore(
+            hc: B.Cache,
+            d: B.Disk,
+            m: A.Model,
+            target_cache: B.KVCache,
+            ram_eff: usize,
+            prompt_ids: []const u32,
+            has_tools: bool,
+            media_limits: B.MediaLimits,
+        ) ?B.LookupResult {
+            if (!usesDirectDiskRestore(m)) {
+                return restoreDisk(hc, d, m, target_cache, ram_eff, prompt_ids, has_tools, media_limits);
+            }
+            const hm = B.diskMatch(d, target_cache, ram_eff, prompt_ids, has_tools, media_limits) orelse return null;
+            const sw = B.beginTimer(d);
+            const cap = B.uncapEngine();
+            defer B.restoreEngineCap(cap);
+            const latch = B.beginLatch();
+            const refusals = B.memoryRefusals();
+            const entry_id = B.diskEntryId(d, hm.idx);
+            const alloc = B.cacheAllocator(hc);
+            const job = alloc.create(DiskJob) catch |err| {
+                diskRestoreFailed(d, m, target_cache, entry_id, err, refusals, latch);
+                return null;
+            };
+            job.* = .{ .hc = hc, .d = d, .m = m, .target_cache = target_cache, .ids = prompt_ids, .entry_id = entry_id, .into = .{ .m = m }, .point = undefined };
+            job.point = A.planDiskInto(d, m, target_cache, hm.idx, hm.cp, &job.into) catch |err| {
+                alloc.destroy(job);
+                diskRestoreFailed(d, m, target_cache, entry_id, err, refusals, latch);
+                return null;
+            };
+            job.ns = B.readTimer(sw);
+            B.setPendingRestore(hc, job, DiskJob.step, DiskJob.finish);
+            return B.pendingLookupResult();
+        }
+
+        /// Restores the best SSD point beating `ram_eff` whole into `m`'s state (direct or arch fallback).
+        pub fn restoreDisk(
+            hc: B.Cache,
+            d: B.Disk,
+            m: A.Model,
+            target_cache: B.KVCache,
+            ram_eff: usize,
+            prompt_ids: []const u32,
+            has_tools: bool,
+            media_limits: B.MediaLimits,
+        ) ?B.LookupResult {
+            const hm = B.diskMatch(d, target_cache, ram_eff, prompt_ids, has_tools, media_limits) orelse return null;
+            const sw = B.beginTimer(d);
+            const cap = B.uncapEngine();
+            defer B.restoreEngineCap(cap);
+            const latch = B.beginLatch();
+            const refusals = B.memoryRefusals();
+            const entry_id = B.diskEntryId(d, hm.idx);
+            if (usesDirectDiskRestore(m)) {
+                restoreDiskInto(d, m, target_cache, hm.idx, hm.cp, prompt_ids) catch |err| {
+                    diskRestoreFailed(d, m, target_cache, entry_id, err, refusals, latch);
+                    return null;
+                };
+                return A.onDiskRestored(hc, m, entry_id, hm.cp, prompt_ids.len, B.readTimer(sw), latch);
+            }
+            if (comptime @hasDecl(A, "restoreDiskFallback")) {
+                return A.restoreDiskFallback(hc, d, m, target_cache, hm.idx, hm.cp, entry_id, prompt_ids, refusals, latch, sw);
+            }
+            unreachable;
+        }
+    };
+}
+
+// ── Host-tier unit tests ──
+
+const testing = std.testing;
+
+const TestPoint = struct {
+    pos: usize,
+    disk_id: ?u64 = null,
+    tag: u32 = 0,
+};
+
+const TestMediaLimits = struct {
+    cap: usize = std.math.maxInt(usize),
+    vision_key_override: ?u64 = null,
+    override_cap: usize = 0,
+
+    pub fn ceilingFor(self: TestMediaLimits, vision_key: u64, media_start: ?u32) usize {
+        _ = media_start;
+        if (self.vision_key_override) |k| if (vision_key == k) return self.override_cap;
+        return self.cap;
+    }
+};
+
+const TestStage = enum {
+    chunk,
+    prompt_end,
+    decode,
+
+    pub fn tip(self: TestStage, seated: bool, top: usize) ?usize {
+        return if (seated or self == .chunk) null else top;
+    }
+};
+
+const TestCheckpoint = struct {
+    pos: usize,
+    released: bool = false,
+
+    pub fn isReleased(self: *const TestCheckpoint) bool {
+        return self.released;
+    }
+
+    pub fn release(self: *TestCheckpoint) void {
+        self.released = true;
+    }
+};
+
+const TestRestoredRows = struct { id: u64, rows: u32 };
+
+const TestLookupResult = struct {
+    matched: usize = 0,
+    full_match: bool = false,
+    slot_owned: bool = false,
+    disk_restore: ?TestRestoredRows = null,
+    pending: bool = false,
+};
+
+const TestPendingRestore = struct {
+    ctx: *anyopaque,
+    step: *const fn (*anyopaque, u64) anyerror!bool,
+    finish: *const fn (*anyopaque, ?anyerror) ?TestLookupResult,
+};
+
+const TestRamMatch = struct {
+    pos: usize,
+};
+
+const TestEntry = struct {
+    cps: []const TestCheckpoint = &.{},
+};
+
+const TestKVCache = struct {
+    step: usize = 0,
+    config: kv_quant.KVQuantConfig = .dense,
+    truncate_calls: usize = 0,
+    fail_truncate: bool = false,
+};
+
+const TestPointJob = struct {
+    pos: u32,
+    steps_left: usize = 2,
+    fail_step: ?anyerror = null,
+    deinited: *usize,
+
+    pub fn step(self: *TestPointJob, _: u64) anyerror!bool {
+        if (self.fail_step) |e| return e;
+        if (self.steps_left == 0) return false;
+        self.steps_left -= 1;
+        return self.steps_left > 0;
+    }
+
+    pub fn deinit(self: *TestPointJob) void {
+        self.deinited.* += 1;
+    }
+};
+
+const TestDisk = struct {
+    grid_span: usize = 8192,
+    next_id: u64 = 10,
+    held_points: std.ArrayList(struct { id: u64, pos: usize }) = .empty,
+    best_match: ?DiskHit = null,
+    entry_ids: [8]u64 = .{ 100, 101, 102, 103, 104, 105, 106, 107 },
+    writes: usize = 0,
+    last_write_base: usize = 0,
+    last_write_positions: [16]usize = @splat(0),
+    last_write_count: usize = 0,
+    flushes: usize = 0,
+    last_flush_why: []const u8 = "",
+    last_flush_covered: usize = 0,
+    last_flush_count: usize = 0,
+    poisoned_ids: std.ArrayList(u64) = .empty,
+    fail_plan: ?anyerror = null,
+    fail_install: ?anyerror = null,
+    point_job_steps: usize = 2,
+    point_job_fail: ?anyerror = null,
+    point_jobs_deinited: usize = 0,
+    point_job_storage: TestPointJob = undefined,
+
+    fn deinit(self: *TestDisk, allocator: std.mem.Allocator) void {
+        self.held_points.deinit(allocator);
+        self.poisoned_ids.deinit(allocator);
+    }
+
+    fn holds(self: *const TestDisk, id: u64, pos: usize) bool {
+        for (self.held_points.items) |h| if (h.id == id and h.pos == pos) return true;
+        return false;
+    }
+};
+
+const TestLive = struct {
+    points: std.ArrayList(TestPoint) = .empty,
+    tokens: std.ArrayList(u32) = .empty,
+    has_tools: bool = false,
+    quant: kv_quant.KVQuantConfig = .dense,
+    vision_key: u64 = 0,
+    media_start: ?u32 = null,
+    media_chain: std.ArrayList(prefix_policy.MediaSpan) = .empty,
+    restored_disk: ?TestRestoredRows = null,
+    epoch: ?u64 = null,
+    version: ?u64 = null,
+    base: usize = 0,
+    ready: bool = false,
+    open: bool = false,
+
+    pub fn deinit(self: *TestLive, allocator: std.mem.Allocator) void {
+        self.points.deinit(allocator);
+        self.tokens.deinit(allocator);
+        self.media_chain.deinit(allocator);
+    }
+
+    pub fn clear(self: *TestLive) void {
+        self.points.clearRetainingCapacity();
+        self.tokens.clearRetainingCapacity();
+        self.media_chain.clearRetainingCapacity();
+        self.vision_key = 0;
+        self.media_start = null;
+        self.restored_disk = null;
+        self.epoch = null;
+        self.version = null;
+        self.base = 0;
+        self.ready = false;
+        self.open = false;
+    }
+};
+
+const TestRequest = struct {
+    seat: ?usize = null,
+    pos: usize = 0,
+    reach: usize = 0,
+    epoch: u64 = 1,
+    version: u64 = 1,
+    kv: kv_quant.KVQuantConfig = .dense,
+    rows_base: usize = 0,
+    pending_turn: arch_seats.Turn = .{},
+    unseated_live_dropped: usize = 0,
+};
+
+const TestSeat = struct {
+    held: bool = false,
+    used: u64 = 0,
+    turn: arch_seats.Turn = .{},
+    bytes: u64 = 0,
+    trim_bytes: u64 = 0,
+    req: TestRequest = .{},
+};
+
+const TestModel = struct {
+    serves_seats: bool = true,
+    direct_disk: bool = true,
+    seats: []TestSeat = &.{},
+    own: TestRequest = .{},
+    bound: ?*TestRequest = null,
+    bound_seat: ?usize = null,
+    fail_rollback: bool = false,
+    fail_entry_restore: bool = false,
+    rollback_calls: usize = 0,
+    last_rollback_pos: usize = 0,
+    reset_calls: usize = 0,
+    drop_seat_order: [arch_seats.max]usize = @splat(99),
+    drop_seat_count: usize = 0,
+    trim_seat_calls: usize = 0,
+    fallback_restore_calls: usize = 0,
+    reserved_end: usize = 0,
+
+    fn activeReq(self: *TestModel) *TestRequest {
+        if (!self.serves_seats) return &self.own;
+        return self.bound orelse &self.own;
+    }
+
+    fn activeReqConst(self: *const TestModel) *const TestRequest {
+        if (!self.serves_seats) return &self.own;
+        return self.bound orelse &self.own;
+    }
+};
+
+const TestCache = struct {
+    allocator: std.mem.Allocator,
+    lives: Lives(TestLive) = .{},
+    disk: ?*TestDisk = null,
+    ssd_first: bool = true,
+    last_restored_live: bool = false,
+    last_restored_disk_id: u64 = 0,
+    pending_restore: ?TestPendingRestore = null,
+    latch_drops: usize = 0,
+    clean_seat_calls: usize = 0,
+    uncap_depth: i32 = 0,
+    refusals: u64 = 0,
+
+    fn deinit(self: *TestCache) void {
+        self.lives.deinit(self.allocator);
+    }
+};
+
+const TestBridge = struct {
+    pub const Cache = *TestCache;
+    pub const Disk = *TestDisk;
+    pub const KVCache = *TestKVCache;
+    pub const Stream = void;
+    pub const MediaLimits = TestMediaLimits;
+    pub const RamMatch = TestRamMatch;
+    pub const LookupResult = TestLookupResult;
+    pub const RestoredRows = TestRestoredRows;
+    pub const Checkpoint = TestCheckpoint;
+    pub const Stage = TestStage;
+    pub const Entry = *const TestEntry;
+    pub const PointJob = *TestPointJob;
+    pub const Timer = u64;
+    pub const EngineCap = i32;
+    pub const Latch = *TestCache;
+
+    pub const min_persist_tokens: usize = 64;
+
+    var active_cache: ?*TestCache = null;
+
+    pub fn beginLatch() Latch {
+        return active_cache.?;
+    }
+
+    pub fn dropLatch(latch: Latch) void {
+        latch.latch_drops += 1;
+    }
+
+    pub fn cacheAllocator(hc: Cache) std.mem.Allocator {
+        return hc.allocator;
+    }
+
+    pub fn cacheDisk(hc: Cache) ?Disk {
+        return hc.disk;
+    }
+
+    pub fn cacheSsdFirst(hc: Cache) bool {
+        return hc.ssd_first;
+    }
+
+    pub fn pointOnDisk(disk_id: ?u64, pos: usize, disk: Disk) bool {
+        const id = disk_id orelse return false;
+        return disk.holds(id, pos);
+    }
+
+    pub fn releaseOffGrid(disk: Disk, cps: []Checkpoint, tip: ?usize) bool {
+        var pending = false;
+        for (cps) |*cp| {
+            if (!cp.isReleased() and disk.grid_span != 0 and cp.pos % disk.grid_span != 0 and cp.pos != tip) cp.release();
+            pending = pending or !cp.isReleased();
+        }
+        return pending;
+    }
+
+    pub fn writePoints(
+        hc: Cache,
+        _: *TestKVCache,
+        _: []const u32,
+        _: bool,
+        _: prefix_policy.MediaStamp,
+        _: []const prefix_policy.MediaSpan,
+        _: ?RestoredRows,
+        cps: []Checkpoint,
+        base: usize,
+        _: Stream,
+    ) WrittenResult {
+        const d = hc.disk.?;
+        const id = d.next_id;
+        d.next_id += 1;
+        d.writes += 1;
+        d.last_write_base = base;
+        d.last_write_count = 0;
+        for (cps) |cp| if (!cp.isReleased()) {
+            d.held_points.append(hc.allocator, .{ .id = id, .pos = cp.pos }) catch unreachable;
+            if (d.last_write_count < d.last_write_positions.len) {
+                d.last_write_positions[d.last_write_count] = cp.pos;
+                d.last_write_count += 1;
+            }
+        };
+        return .{ .bytes = d.last_write_count * 1024, .id = id };
+    }
+
+    pub fn flushPoints(
+        _: void,
+        hc: Cache,
+        points: []TestPoint,
+        tokens: []const u32,
+        _: bool,
+        _: u64,
+        _: ?u32,
+        _: []const prefix_policy.MediaSpan,
+        _: ?RestoredRows,
+        _: usize,
+        covered: usize,
+        _: u32,
+        _: kv_quant.KVQuantConfig,
+        _: Stream,
+        comptime _: []const u8,
+    ) FlushResult {
+        const d = hc.disk.?;
+        const cap = @min(covered, tokens.len);
+        const id = d.next_id;
+        var count: usize = 0;
+        var top: usize = 0;
+        for (points) |*p| {
+            if (pointOnDisk(p.disk_id, p.pos, d) or p.pos < min_persist_tokens or p.pos > cap) continue;
+            d.held_points.append(hc.allocator, .{ .id = id, .pos = p.pos }) catch unreachable;
+            p.disk_id = id;
+            count += 1;
+            if (p.pos > top) top = p.pos;
+        }
+        if (count == 0) return .{};
+        d.next_id += 1;
+        d.flushes += 1;
+        d.last_flush_covered = cap;
+        d.last_flush_count = count;
+        return .{ .points = count, .top = top, .bytes = count * 512, .id = id };
+    }
+
+    pub fn bestStoredMatchPos(
+        hc: Cache,
+        _: KVCache,
+        _: []const u32,
+        _: bool,
+        _: MediaLimits,
+        ram_match: ?RamMatch,
+    ) usize {
+        var stored: usize = if (ram_match) |rm| rm.pos else 0;
+        if (hc.disk) |d| if (d.best_match) |hm| {
+            stored = @max(stored, hm.cp);
+        };
+        return stored;
+    }
+
+    pub fn truncateTargetCache(target_cache: KVCache, _: Stream) !void {
+        target_cache.truncate_calls += 1;
+        if (target_cache.fail_truncate) return error.TruncateFailed;
+        target_cache.step = 0;
+    }
+
+    pub fn setTargetCursor(target_cache: KVCache, target_moe_seq_offset: *usize, hc: Cache, pos: usize) void {
+        target_cache.step = pos;
+        target_moe_seq_offset.* = pos;
+        hc.last_restored_live = true;
+    }
+
+    pub fn liveLookupResult(pos: usize) LookupResult {
+        return .{ .matched = pos, .full_match = false, .slot_owned = true };
+    }
+
+    pub fn pendingLookupResult() LookupResult {
+        return .{ .matched = 0, .full_match = false, .pending = true };
+    }
+
+    pub fn diskLookupResult(entry_id: u64, cp: u32) LookupResult {
+        return .{ .matched = cp, .full_match = false, .slot_owned = true, .disk_restore = .{ .id = entry_id, .rows = cp } };
+    }
+
+    pub fn selectEntryCheckpoint(e: Entry, restore_cap: usize, prompt_len: usize) ?*const Checkpoint {
+        var best: ?*const Checkpoint = null;
+        for (e.cps) |*cp| {
+            if (cp.pos <= restore_cap and (best == null or cp.pos >= best.?.pos)) best = cp;
+        }
+        const chosen = best orelse return null;
+        if (chosen.isReleased() or chosen.pos > prompt_len) return null;
+        return chosen;
+    }
+
+    pub fn requestEndPos(prompt: usize, max_tokens: u64, past_end: u64) usize {
+        return prompt +| @as(usize, @intCast(max_tokens)) +| @as(usize, @intCast(past_end));
+    }
+
+    pub fn diskMatch(d: Disk, _: KVCache, ram_eff: usize, _: []const u32, _: bool, _: MediaLimits) ?DiskHit {
+        const hm = d.best_match orelse return null;
+        if (@as(usize, hm.cp) < ram_eff + 64) return null;
+        return hm;
+    }
+
+    pub fn diskEntryId(d: Disk, idx: usize) u64 {
+        return d.entry_ids[idx];
+    }
+
+    pub fn poisonEntryById(d: Disk, entry_id: u64, _: anyerror, _: u64) void {
+        d.poisoned_ids.append(active_cache.?.allocator, entry_id) catch unreachable;
+    }
+
+    pub fn beginTimer(_: Disk) Timer {
+        return 100;
+    }
+
+    pub fn readTimer(sw: Timer) u64 {
+        return sw + 7;
+    }
+
+    pub fn uncapEngine() EngineCap {
+        const c = active_cache.?;
+        const prev = c.uncap_depth;
+        c.uncap_depth += 1;
+        return prev;
+    }
+
+    pub fn restoreEngineCap(cap: EngineCap) void {
+        active_cache.?.uncap_depth = cap;
+    }
+
+    pub fn memoryRefusals() u64 {
+        return active_cache.?.refusals;
+    }
+
+    pub fn setPendingRestore(
+        hc: Cache,
+        ctx: *anyopaque,
+        step_fn: *const fn (*anyopaque, u64) anyerror!bool,
+        finish_fn: *const fn (*anyopaque, ?anyerror) ?LookupResult,
+    ) void {
+        hc.pending_restore = .{ .ctx = ctx, .step = step_fn, .finish = finish_fn };
+    }
+};
+
+fn TestAdapter(comptime cfg: struct {
+    require_ssd_first: bool,
+    always_release_wt: bool,
+    support_trim: bool,
+    support_in_place: bool,
+    support_clean: bool,
+}) type {
+    return struct {
+        pub const Model = *TestModel;
+        pub const ConstModel = *const TestModel;
+        pub const Request = *TestRequest;
+        pub const Record = TestLive;
+        pub const WriteThroughCache = *TestKVCache;
+        pub const log_tag = "[test-prefix]";
+        pub const require_ssd_first = cfg.require_ssd_first;
+        pub const always_release_on_write_through = cfg.always_release_wt;
+
+        pub const Lend = struct {
+            m: *TestModel,
+            prev_bound: ?*TestRequest,
+            prev_seat: ?usize,
+            pub fn end(self: Lend) void {
+                self.m.bound = self.prev_bound;
+                self.m.bound_seat = self.prev_seat;
+            }
+        };
+
+        pub const DiskInto = struct { m: *TestModel };
+
+        pub fn livesOf(hc: *TestCache) *Lives(TestLive) {
+            return &hc.lives;
+        }
+
+        pub fn boundSeat(m: *const TestModel) ?usize {
+            return m.bound_seat;
+        }
+
+        pub fn clearLive(live: *TestLive, _: *TestCache, _: *TestModel) void {
+            live.clear();
+        }
+
+        pub fn seatState(m: *const TestModel, i: usize) SeatMeta {
+            const s = &m.seats[i];
+            return .{ .held = s.held, .parked = s.req.pos > 0, .used = s.used, .turn = s.turn };
+        }
+
+        pub fn cleanSeat(hc: *TestCache, m: *const TestModel, i: usize) void {
+            if (comptime !cfg.support_clean) return;
+            hc.clean_seat_calls += 1;
+            const live = &hc.lives.recs[i];
+            if (m.seats[i].req.pos == 0 and (live.ready or live.points.items.len > 0)) live.clear();
+        }
+
+        pub fn seatMatch(live: *const TestLive, m: *const TestModel, i: usize, kv: ?kv_quant.KVQuantConfig, prompt: []const u32, has_tools: bool, cap: usize) ?usize {
+            const r = &m.seats[i].req;
+            const got = matchLiveFor(live, r, kv orelse r.kv, prompt, has_tools, cap) orelse return null;
+            return got.pos;
+        }
+
+        pub fn lendSeat(m: *TestModel, i: usize) Lend {
+            const prev_b = m.bound;
+            const prev_s = m.bound_seat;
+            m.bound = &m.seats[i].req;
+            m.bound_seat = i;
+            return .{ .m = m, .prev_bound = prev_b, .prev_seat = prev_s };
+        }
+
+        pub fn takeSeat(m: *TestModel, r: *TestRequest, i: usize) void {
+            m.seats[i].held = true;
+            r.seat = i;
+            r.pos = m.seats[i].req.pos;
+            r.epoch = m.seats[i].req.epoch;
+            r.version = m.seats[i].req.version;
+            r.kv = m.seats[i].req.kv;
+        }
+
+        pub fn dropSeat(m: *TestModel, i: usize) void {
+            m.seats[i].req.pos = 0;
+            m.seats[i].bytes = 0;
+            m.seats[i].turn = .{};
+            m.drop_seat_order[m.drop_seat_count] = i;
+            m.drop_seat_count += 1;
+        }
+
+        pub fn seatBytes(_: *TestCache, m: *const TestModel, i: usize) u64 {
+            const s = &m.seats[i];
+            return if (s.held or s.req.pos == 0) 0 else s.bytes;
+        }
+
+        pub const trimSeat = if (cfg.support_trim) struct {
+            fn f(m: *TestModel, i: usize) u64 {
+                m.trim_seat_calls += 1;
+                const cut = @min(m.seats[i].trim_bytes, m.seats[i].bytes);
+                m.seats[i].bytes -= cut;
+                m.seats[i].trim_bytes = 0;
+                return cut;
+            }
+        }.f else {};
+
+        pub fn flushStatePos(live: *const TestLive, m: *TestModel) ?usize {
+            const r = m.activeReqConst();
+            if (!live.ready or live.epoch != r.epoch or live.points.items.len == 0) return null;
+            return r.pos;
+        }
+
+        pub fn makeFlushCtx(_: *TestDisk, _: *TestModel) void {}
+
+        pub fn modelLayers(_: *TestModel) u32 {
+            return 2;
+        }
+
+        pub fn flushQuant(live: *const TestLive, _: *TestModel) kv_quant.KVQuantConfig {
+            return live.quant;
+        }
+
+        pub fn stateStream(_: *TestModel) void {}
+
+        pub fn logFlush(why: []const u8, f: FlushResult) void {
+            _ = f;
+            if (TestBridge.active_cache.?.disk) |d| d.last_flush_why = why;
+        }
+
+        pub fn dropUnseatedLive(m: *TestModel) void {
+            m.activeReq().unseated_live_dropped += 1;
+        }
+
+        pub fn keepLiveCheckpoints(hc: *TestCache, live: *TestLive, m: *TestModel, cps: []TestCheckpoint) void {
+            const r = m.activeReqConst();
+            for (cps) |*cp| if (!cp.isReleased()) {
+                dropPointsAtOrPast(TestPoint, &live.points, cp.pos, {}, noopRelease);
+                trimPointsForAppend(TestPoint, &live.points, default_live_point_cap, live.open, live.base, {}, noopRelease);
+                live.points.append(hc.allocator, .{ .pos = cp.pos }) catch unreachable;
+                live.epoch = r.epoch;
+            };
+        }
+
+        pub fn prepareWriteThrough(_: *TestDisk, _: *TestKVCache, _: void) !void {
+            if (cfg.always_release_wt) return;
+            if (TestBridge.active_cache != null and current_fail_prepare_wt) return error.MarkFailed;
+        }
+
+        var current_fail_prepare_wt: bool = false;
+
+        pub fn unseatedRowsBase(m: *TestModel) usize {
+            return m.activeReqConst().rows_base;
+        }
+
+        pub fn markWrittenOnDisk(live: *TestLive, _: *TestModel, disk: *TestDisk, id: u64) void {
+            for (live.points.items) |*p| if (disk.holds(id, p.pos)) {
+                p.disk_id = id;
+            };
+        }
+
+        pub fn logWriteThrough(_: usize, _: TestStage, _: WrittenResult) void {}
+
+        fn matchLiveFor(live: *const TestLive, r: *const TestRequest, want: kv_quant.KVQuantConfig, prompt: []const u32, has_tools: bool, cap: usize) ?LiveMatch {
+            if (!live.ready or live.epoch != r.epoch or live.has_tools != has_tools) return null;
+            if (cfg.support_in_place) {
+                if (live.tokens.items.len == 0 or prompt.len < 2) return null;
+                if (!std.meta.eql(r.kv, want)) return null;
+                const limit = restoreLimit(sharedPrefixLen(live.tokens.items, prompt), null, prompt.len, cap);
+                if (live.version == r.version and r.pos > 0 and r.pos <= limit) return .{ .pos = r.pos, .point_idx = null };
+                const idx = bestPointAtOrBelow(live.points.items, limit) orelse return null;
+                return .{ .pos = live.points.items[idx].pos, .point_idx = idx };
+            }
+            const limit = restoreLimit(sharedPrefixLen(live.tokens.items, prompt), r.pos, prompt.len, cap);
+            const idx = bestPointAtOrBelow(live.points.items, limit) orelse return null;
+            return .{ .pos = live.points.items[idx].pos, .point_idx = idx };
+        }
+
+        pub fn matchLive(live: *TestLive, m: *TestModel, target_cache: *TestKVCache, prompt: []const u32, has_tools: bool, cap: usize) ?LiveMatch {
+            const r = m.activeReqConst();
+            if (live.epoch != r.epoch) {
+                live.clear();
+                return null;
+            }
+            return matchLiveFor(live, r, target_cache.config, prompt, has_tools, cap);
+        }
+
+        pub fn rollbackCoveredPos(m: *TestModel) usize {
+            return m.activeReqConst().pos;
+        }
+
+        pub fn applyRollback(_: *TestCache, live: *TestLive, m: *TestModel, match: LiveMatch, _: []const u32) !void {
+            if (match.point_idx != null) {
+                if (m.fail_rollback) {
+                    live.clear();
+                    m.reset_calls += 1;
+                    return error.RollbackFailed;
+                }
+                m.rollback_calls += 1;
+                m.last_rollback_pos = match.pos;
+                m.activeReq().pos = match.pos;
+            }
+            dropPointsPast(TestPoint, &live.points, match.pos, {}, noopRelease);
+            if (live.tokens.items.len > match.pos) live.tokens.shrinkRetainingCapacity(match.pos);
+            const stamped = prefix_policy.truncatedMediaKey(live.media_chain.items, live.vision_key, if (live.media_start) |v| @as(usize, v) else null, match.pos);
+            live.vision_key = stamped.key;
+            live.media_start = stamped.start;
+            live.base = match.pos;
+            if (!cfg.support_in_place) live.open = true;
+        }
+
+        pub fn restoreFromCheckpoint(m: *TestModel, cp: *const TestCheckpoint, _: []const u32) !void {
+            if (m.fail_entry_restore) return error.EntryRestoreFailed;
+            m.activeReq().pos = cp.pos;
+        }
+
+        pub fn onEntryRestored(hc: *TestCache, m: *TestModel, cp: *const TestCheckpoint, _: *TestCache) void {
+            if (livesOf(hc).forSeat(m.serves_seats, m.bound_seat)) |live| {
+                live.base = cp.pos;
+            } else {
+                m.activeReq().rows_base = cp.pos;
+            }
+        }
+
+        pub fn reserveToEnd(m: *TestModel, end: usize) !void {
+            const r = m.activeReq();
+            if (end >= r.pos) {
+                m.reserved_end = end;
+                r.reach = end;
+            } else {
+                r.reach = end;
+            }
+        }
+
+        pub fn resetModel(m: *TestModel) void {
+            m.reset_calls += 1;
+            m.activeReq().pos = 0;
+        }
+
+        pub fn usesDirectDiskRestore(m: *TestModel) bool {
+            return m.direct_disk;
+        }
+
+        pub fn planDiskInto(d: *TestDisk, _: *TestModel, _: *TestKVCache, _: usize, pos: u32, _: *DiskInto) !*TestPointJob {
+            if (d.fail_plan) |e| return e;
+            d.point_job_storage = .{
+                .pos = pos,
+                .steps_left = d.point_job_steps,
+                .fail_step = d.point_job_fail,
+                .deinited = &d.point_jobs_deinited,
+            };
+            return &d.point_job_storage;
+        }
+
+        pub fn installDisk(d: *TestDisk, m: *TestModel, target_cache: *TestKVCache, job: *TestPointJob, _: *const DiskInto, _: []const u32) !void {
+            if (d.fail_install) |e| return e;
+            m.activeReq().pos = job.pos;
+            target_cache.step = job.pos;
+        }
+
+        pub fn onDiskRestored(hc: *TestCache, m: *TestModel, entry_id: u64, cp: u32, _: usize, _: u64, _: *TestCache) TestLookupResult {
+            hc.last_restored_disk_id = entry_id;
+            if (livesOf(hc).forSeat(m.serves_seats, m.bound_seat)) |live| {
+                live.base = cp;
+                live.restored_disk = .{ .id = entry_id, .rows = cp };
+            } else {
+                m.activeReq().rows_base = cp;
+            }
+            return TestBridge.diskLookupResult(entry_id, cp);
+        }
+
+        pub fn logDiskRestoreFailed(_: anyerror) void {}
+
+        pub fn restoreDiskFallback(hc: *TestCache, _: *TestDisk, m: *TestModel, _: *TestKVCache, _: usize, cp: u32, entry_id: u64, _: []const u32, _: u64, _: *TestCache, _: u64) ?TestLookupResult {
+            m.fallback_restore_calls += 1;
+            hc.last_restored_disk_id = entry_id;
+            return TestBridge.diskLookupResult(entry_id, cp);
+        }
+
+        fn noopRelease(_: void, _: *TestPoint) void {}
+    };
+}
+
+test "prefix controller primitives: checkpointMax, sharedPrefixLen, restoreLimit, bestPointAtOrBelow, pointBelow" {
+    try testing.expectEqual(@as(u32, 4), checkpointMax(0));
+    try testing.expectEqual(@as(u32, 2), checkpointMax(2));
+    try testing.expectEqual(@as(u32, 4), checkpointMax(4));
+    try testing.expectEqual(@as(u32, 4), checkpointMax(16));
+
+    // Table-driven sharedPrefixLen + restoreLimit.
+    const LimitCase = struct { a: []const u32, b: []const u32, state_pos: ?usize, media_cap: usize, want_shared: usize, want_limit: usize };
+    for ([_]LimitCase{
+        .{ .a = &.{}, .b = &.{1}, .state_pos = null, .media_cap = 100, .want_shared = 0, .want_limit = 0 },
+        .{ .a = &.{ 1, 2, 3 }, .b = &.{ 1, 2, 3 }, .state_pos = null, .media_cap = 100, .want_shared = 3, .want_limit = 2 },
+        .{ .a = &.{ 1, 2, 3, 4 }, .b = &.{ 1, 2, 9, 4 }, .state_pos = 10, .media_cap = 100, .want_shared = 2, .want_limit = 2 },
+        .{ .a = &.{ 1, 2, 3, 4, 5 }, .b = &.{ 1, 2, 3, 4, 5, 6 }, .state_pos = 3, .media_cap = 100, .want_shared = 5, .want_limit = 3 },
+        .{ .a = &.{ 1, 2, 3, 4, 5 }, .b = &.{ 1, 2, 3, 4, 5, 6 }, .state_pos = 10, .media_cap = 4, .want_shared = 5, .want_limit = 4 },
+        .{ .a = &.{1}, .b = &.{1}, .state_pos = 1, .media_cap = 100, .want_shared = 1, .want_limit = 0 },
+    }) |c| {
+        const s = sharedPrefixLen(c.a, c.b);
+        try testing.expectEqual(c.want_shared, s);
+        try testing.expectEqual(c.want_limit, restoreLimit(s, c.state_pos, c.b.len, c.media_cap));
+    }
+
+    const pts = [_]TestPoint{ .{ .pos = 100 }, .{ .pos = 300 }, .{ .pos = 300 }, .{ .pos = 700 } };
+    try testing.expectEqual(@as(?usize, null), bestPointAtOrBelow(&pts, 99));
+    try testing.expectEqual(@as(?usize, 0), bestPointAtOrBelow(&pts, 100));
+    try testing.expectEqual(@as(?usize, 2), bestPointAtOrBelow(&pts, 300)); // newest wins tie
+    try testing.expectEqual(@as(?usize, 2), bestPointAtOrBelow(&pts, 699));
+    try testing.expectEqual(@as(?usize, 3), bestPointAtOrBelow(&pts, 900));
+
+    try testing.expectEqual(@as(?usize, null), pointBelow(&pts, 100, 300));
+    try testing.expectEqual(@as(?usize, 300), pointBelow(&pts, 100, 700));
+    try testing.expectEqual(@as(?usize, 700), pointBelow(&pts, 100, 701));
+    try testing.expectEqual(@as(?usize, null), pointBelow(&pts, 700, 900));
+}
+
+test "prefix controller primitives: evictionIndex, anchor preservation, point drops, and commitPendingTurn" {
+    const a = testing.allocator;
+    const ReleaseCounter = struct {
+        released: usize = 0,
+        last_pos: usize = 0,
+        fn release(self: *@This(), p: *TestPoint) void {
+            self.released += 1;
+            self.last_pos = p.pos;
+        }
+    };
+    var rc: ReleaseCounter = .{};
+    var list: std.ArrayList(TestPoint) = .empty;
+    defer list.deinit(a);
+
+    for (0..4) |i| try list.append(a, .{ .pos = 100 + i * 100 });
+    // Open rollback with anchor at index 0 (pos=100) must evict index 1 (pos=200), keeping 100.
+    try testing.expectEqual(@as(usize, 1), evictionIndex(list.items, true, 100));
+    try testing.expectEqual(@as(usize, 0), evictionIndex(list.items, false, 100));
+    try testing.expectEqual(@as(usize, 0), evictionIndex(list.items, true, 50));
+
+    trimPointsForAppend(TestPoint, &list, 4, true, 100, &rc, ReleaseCounter.release);
+    try testing.expectEqual(@as(usize, 1), rc.released);
+    try testing.expectEqual(@as(usize, 200), rc.last_pos);
+    try testing.expectEqual(@as(usize, 100), list.items[0].pos);
+    try testing.expectEqual(@as(usize, 300), list.items[1].pos);
+
+    try list.append(a, .{ .pos = 500 });
+    dropPointsPast(TestPoint, &list, 300, &rc, ReleaseCounter.release);
+    try testing.expectEqual(@as(usize, 2), list.items.len);
+    try testing.expectEqual(@as(usize, 3), rc.released);
+
+    dropPointsAtOrPast(TestPoint, &list, 300, &rc, ReleaseCounter.release);
+    try testing.expectEqual(@as(usize, 1), list.items.len);
+    try testing.expectEqual(@as(usize, 100), list.items[0].pos);
+
+    for (2..6) |i| try list.append(a, .{ .pos = i * 100 });
+    trimOldestToCap(TestPoint, &list, 2, &rc, ReleaseCounter.release);
+    try testing.expectEqual(@as(usize, 2), list.items.len);
+    try testing.expectEqual(@as(usize, 400), list.items[0].pos);
+    try testing.expectEqual(@as(usize, 500), list.items[1].pos);
+
+    // commitPendingTurn: zero asked does nothing; positive asked transfers and clears.
+    var seat_turn: arch_seats.Turn = .{ .asked = 50, .landed = 10 };
+    var empty_pending: arch_seats.Turn = .{};
+    commitPendingTurn(&seat_turn, &empty_pending);
+    try testing.expectEqual(@as(usize, 50), seat_turn.asked);
+    var pending: arch_seats.Turn = .{ .asked = 200, .landed = 150 };
+    commitPendingTurn(&seat_turn, &pending);
+    try testing.expectEqual(arch_seats.Turn{ .asked = 200, .landed = 150 }, seat_turn);
+    try testing.expectEqual(arch_seats.Turn{}, pending);
+}
+
+test "prefix controller seats: seatRequest routing, ownFrom boundary, eviction flush, releaseSeats trim-first and spare-last" {
+    const a = testing.allocator;
+    const Adapter = TestAdapter(.{ .require_ssd_first = false, .always_release_wt = true, .support_trim = true, .support_in_place = true, .support_clean = true });
+    const Ctrl = Controller(TestBridge, Adapter);
+
+    var disk: TestDisk = .{};
+    defer disk.deinit(a);
+    var hc: TestCache = .{ .allocator = a, .disk = &disk };
+    defer hc.deinit();
+    TestBridge.active_cache = &hc;
+    defer TestBridge.active_cache = null;
+
+    var seats = [_]TestSeat{
+        .{ .used = 1, .bytes = 1000, .trim_bytes = 200, .turn = .{ .asked = 200, .landed = 0 }, .req = .{ .pos = 200, .epoch = 1, .version = 1 } },
+        .{ .used = 5, .bytes = 1000, .trim_bytes = 300, .turn = .{ .asked = 200, .landed = 0 }, .req = .{ .pos = 200, .epoch = 2, .version = 1 } },
+        .{ .used = 0, .bytes = 0, .req = .{ .pos = 0 } },
+    };
+    var m: TestModel = .{ .serves_seats = true, .seats = &seats };
+
+    // Populate seat 0 (tokens 1..200, point at 180) and seat 1 (shared prefix 1..100, then differs, point at 180).
+    for (0..200) |k| {
+        try hc.lives.recs[0].tokens.append(a, @intCast(k + 1));
+        try hc.lives.recs[1].tokens.append(a, if (k < 100) @intCast(k + 1) else @intCast(5000 + k));
+    }
+    try hc.lives.recs[0].points.append(a, .{ .pos = 180 });
+    hc.lives.recs[0].ready = true;
+    hc.lives.recs[0].epoch = 1;
+    hc.lives.recs[0].version = 1;
+    try hc.lives.recs[1].points.append(a, .{ .pos = 180 });
+    hc.lives.recs[1].ready = true;
+    hc.lives.recs[1].epoch = 2;
+    hc.lives.recs[1].version = 1;
+    // Plant an orphan live record on empty seat 2 to verify `cleanSeat` drops it.
+    try hc.lives.recs[2].points.append(a, .{ .pos = 99 });
+    hc.lives.recs[2].ready = true;
+
+    // A conversation sharing only the first 100 tokens (< seat 0's ownFrom=180) must take empty seat 2, not steal seat 0.
+    var unrelated: [120]u32 = undefined;
+    for (&unrelated, 0..) |*t, k| t.* = if (k < 100) @intCast(k + 1) else @intCast(9000 + k);
+    var req_u: TestRequest = .{};
+    Ctrl.seatRequest(&hc, &m, &req_u, .dense, &unrelated, false, .{}, 1);
+    try testing.expectEqual(@as(?usize, 2), req_u.seat);
+    try testing.expectEqual(@as(usize, 0), hc.lives.recs[2].points.items.len);
+    try testing.expect(hc.clean_seat_calls >= 1);
+
+    // Seat 2 is now held. A continuation of seat 1 takes seat 1 with landed=200 (in-place version match).
+    var cont1: [210]u32 = undefined;
+    for (&cont1, 0..) |*t, k| t.* = if (k < 100) @intCast(k + 1) else if (k < 200) @intCast(5000 + k) else @intCast(7000 + k);
+    var req_c1: TestRequest = .{};
+    Ctrl.seatRequest(&hc, &m, &req_c1, .dense, &cont1, false, .{}, 2);
+    try testing.expectEqual(@as(?usize, 1), req_c1.seat);
+    try testing.expectEqual(@as(usize, 200), req_c1.pending_turn.landed);
+    try testing.expectEqual(@as(usize, 0), disk.flushes);
+
+    // Now seat 0 is the only free seat (parked). A brand-new conversation displaces seat 0 and MUST flush it first.
+    var fresh: [120]u32 = undefined;
+    for (&fresh, 0..) |*t, k| t.* = @intCast(8000 + k);
+    var req_f: TestRequest = .{};
+    Ctrl.seatRequest(&hc, &m, &req_f, .dense, &fresh, false, .{}, 3);
+    try testing.expectEqual(@as(?usize, 0), req_f.seat);
+    try testing.expectEqual(@as(usize, 1), disk.flushes);
+    try testing.expectEqualStrings("another conversation takes the seat", disk.last_flush_why);
+
+    // Every seat is now held: a 4th request stays unseated without flushing anything further.
+    var req_unseated: TestRequest = .{};
+    Ctrl.seatRequest(&hc, &m, &req_unseated, .dense, &fresh, false, .{}, 4);
+    try testing.expectEqual(@as(?usize, null), req_unseated.seat);
+    try testing.expectEqual(@as(usize, 1), disk.flushes);
+
+    // Park seats 0 and 1 again to test releaseSeats: trimSeat first, then LRU with `own` spared last.
+    seats[0].held = false;
+    seats[0].used = 10; // newer
+    seats[0].bytes = 1000;
+    seats[0].trim_bytes = 250;
+    seats[1].held = false;
+    seats[1].used = 2; // older, and `cont1` continues seat 1 -> must be spared until last!
+    seats[1].bytes = 1000;
+    seats[1].trim_bytes = 250;
+    // Small ask (400): satisfied by trimming both seats' reserves (250 + 250 = 500), dropping zero seats!
+    const trimmed = Ctrl.releaseSeats(&hc, &m, 400, &cont1, false, .{}, .dense);
+    try testing.expectEqual(@as(u64, 500), trimmed);
+    try testing.expectEqual(@as(usize, 0), m.drop_seat_count);
+    try testing.expectEqual(@as(u64, 1500), Ctrl.seatsBytes(&hc, &m));
+
+    // Ask for 600 more: must evict seat 0 first (sparing seat 1 even though seat 1 is older!).
+    const freed1 = Ctrl.releaseSeats(&hc, &m, 600, &cont1, false, .{}, .dense);
+    try testing.expectEqual(@as(u64, 750), freed1);
+    try testing.expectEqual(@as(usize, 1), m.drop_seat_count);
+    try testing.expectEqual(@as(usize, 0), m.drop_seat_order[0]);
+
+    // Ask for maxInt(u64): skips trimSeat and drops remaining seat 1 (flushing its live record with "admission").
+    const trims_before = m.trim_seat_calls;
+    const freed_all = Ctrl.releaseSeats(&hc, &m, std.math.maxInt(u64), &cont1, false, .{}, .dense);
+    try testing.expectEqual(@as(u64, 750), freed_all);
+    try testing.expectEqual(trims_before, m.trim_seat_calls);
+    try testing.expectEqual(@as(usize, 2), m.drop_seat_count);
+    try testing.expectEqual(@as(usize, 1), m.drop_seat_order[1]);
+    try testing.expectEqualStrings("admission", disk.last_flush_why);
+}
+
+test "prefix controller writeThrough: grid filtering, unseated tips, base propagation, and release policies" {
+    const a = testing.allocator;
+    // Mode 1: non-always-release (keeps cps when disk==null or below min_persist_tokens, prepares write-through).
+    {
+        const Adapter = TestAdapter(.{ .require_ssd_first = true, .always_release_wt = false, .support_trim = false, .support_in_place = false, .support_clean = false });
+        const Ctrl = Controller(TestBridge, Adapter);
+        var disk: TestDisk = .{ .grid_span = 128 };
+        defer disk.deinit(a);
+        var hc: TestCache = .{ .allocator = a, .disk = null };
+        defer hc.deinit();
+        TestBridge.active_cache = &hc;
+        defer TestBridge.active_cache = null;
+        var m: TestModel = .{ .serves_seats = false };
+        var kv: TestKVCache = .{};
+        const prompt: [200]u32 = @splat(1);
+
+        // No disk: checkpoints stay unreleased.
+        var cps_no_disk = [_]TestCheckpoint{.{ .pos = 128 }};
+        Ctrl.writeThroughChain(&hc, &m, &kv, &prompt, false, .{}, &.{}, null, &cps_no_disk, .chunk, {});
+        try testing.expect(!cps_no_disk[0].isReleased());
+
+        // Below min_persist_tokens (64): kept live, NOT released, NOT written to disk.
+        hc.disk = &disk;
+        var cps_short = [_]TestCheckpoint{.{ .pos = 32 }};
+        Ctrl.writeThroughChain(&hc, &m, &kv, prompt[0..32], false, .{}, &.{}, null, &cps_short, .chunk, {});
+        try testing.expect(!cps_short[0].isReleased());
+        try testing.expectEqual(@as(usize, 0), disk.writes);
+        try testing.expectEqual(@as(usize, 1), hc.lives.recs[0].points.items.len);
+
+        // Prepare error: releases cps and skips write.
+        Adapter.current_fail_prepare_wt = true;
+        defer Adapter.current_fail_prepare_wt = false;
+        var cps_err = [_]TestCheckpoint{.{ .pos = 128 }};
+        Ctrl.writeThroughChain(&hc, &m, &kv, &prompt, false, .{}, &.{}, null, &cps_err, .chunk, {});
+        try testing.expect(cps_err[0].isReleased());
+        try testing.expectEqual(@as(usize, 0), disk.writes);
+        Adapter.current_fail_prepare_wt = false;
+
+        // Seated (one-row): grid point 128 written, off-grid 192 kept live only; base propagated from live.base.
+        hc.lives.recs[0].base = 64;
+        var cps_mix = [_]TestCheckpoint{ .{ .pos = 128 }, .{ .pos = 192 } };
+        Ctrl.writeThroughChain(&hc, &m, &kv, prompt[0..192], false, .{}, &.{}, null, &cps_mix, .prompt_end, {});
+        try testing.expect(cps_mix[0].isReleased() and cps_mix[1].isReleased());
+        try testing.expectEqual(@as(usize, 1), disk.writes);
+        try testing.expectEqual(@as(usize, 64), disk.last_write_base);
+        try testing.expectEqual(@as(usize, 1), disk.last_write_count);
+        try testing.expectEqual(@as(usize, 128), disk.last_write_positions[0]);
+        // Point 128 marked on disk; point 192 stays in live RAM without disk_id.
+        try testing.expect(hc.lives.recs[0].points.items[1].disk_id != null);
+        try testing.expectEqual(@as(?u64, null), hc.lives.recs[0].points.items[2].disk_id);
+    }
+
+    // Mode 2: always-release + unseated request (off-grid tip written on prompt_end/decode, never on chunk; live dropped).
+    {
+        const Adapter = TestAdapter(.{ .require_ssd_first = false, .always_release_wt = true, .support_trim = false, .support_in_place = true, .support_clean = false });
+        const Ctrl = Controller(TestBridge, Adapter);
+        var disk: TestDisk = .{ .grid_span = 128 };
+        defer disk.deinit(a);
+        var hc: TestCache = .{ .allocator = a, .disk = null };
+        defer hc.deinit();
+        TestBridge.active_cache = &hc;
+        defer TestBridge.active_cache = null;
+        var seats = [_]TestSeat{.{}};
+        var unseated_req: TestRequest = .{ .rows_base = 96 };
+        var m: TestModel = .{ .serves_seats = true, .seats = &seats, .bound = &unseated_req, .bound_seat = null };
+        var kv: TestKVCache = .{};
+        const prompt: [192]u32 = @splat(2);
+
+        // Even with disk == null, cps are released and unseated live points are dropped.
+        var cps0 = [_]TestCheckpoint{.{ .pos = 128 }};
+        Ctrl.writeThroughChain(&hc, &m, &kv, &prompt, false, .{}, &.{}, null, &cps0, .chunk, {});
+        try testing.expect(cps0[0].isReleased());
+        try testing.expectEqual(@as(usize, 1), unseated_req.unseated_live_dropped);
+
+        // With disk: unseated .chunk writes only 128; .prompt_end writes 128 AND tip 192 with base=rows_base(96).
+        hc.disk = &disk;
+        var cps_chunk = [_]TestCheckpoint{ .{ .pos = 128 }, .{ .pos = 192 } };
+        Ctrl.writeThroughChain(&hc, &m, &kv, &prompt, false, .{}, &.{}, null, &cps_chunk, .chunk, {});
+        try testing.expectEqual(@as(usize, 1), disk.last_write_count);
+        try testing.expectEqual(@as(usize, 96), disk.last_write_base);
+
+        var cps_end = [_]TestCheckpoint{ .{ .pos = 128 }, .{ .pos = 192 } };
+        Ctrl.writeThroughChain(&hc, &m, &kv, &prompt, false, .{}, &.{}, null, &cps_end, .prompt_end, {});
+        try testing.expectEqual(@as(usize, 2), disk.last_write_count);
+        try testing.expectEqual(@as(usize, 128), disk.last_write_positions[0]);
+        try testing.expectEqual(@as(usize, 192), disk.last_write_positions[1]);
+    }
+}
+
+test "prefix controller rollbackLive: unflushed-tip flush, cursor invariants, media truncation, stored override, and error fallback" {
+    const a = testing.allocator;
+    const Adapter = TestAdapter(.{ .require_ssd_first = true, .always_release_wt = false, .support_trim = false, .support_in_place = false, .support_clean = false });
+    const Ctrl = Controller(TestBridge, Adapter);
+
+    var disk: TestDisk = .{};
+    defer disk.deinit(a);
+    var hc: TestCache = .{ .allocator = a, .disk = &disk, .ssd_first = true };
+    defer hc.deinit();
+    TestBridge.active_cache = &hc;
+    defer TestBridge.active_cache = null;
+
+    var m: TestModel = .{ .serves_seats = false, .own = .{ .pos = 200, .epoch = 1 } };
+    const live = Ctrl.liveOf(&hc);
+    for (0..200) |k| try live.tokens.append(a, @intCast(k + 1));
+    try live.points.append(a, .{ .pos = 100 });
+    try live.points.append(a, .{ .pos = 180 }); // unflushed tip strictly above rollback target 100
+    try live.media_chain.append(a, .{ .start = 50, .key = 0x1111 });
+    try live.media_chain.append(a, .{ .start = 150, .key = 0x2222 });
+    live.vision_key = 0x2222;
+    live.media_start = 50;
+    live.ready = true;
+    live.epoch = 1;
+
+    // Prompt diverges at 120: rolls back to 100, MUST flush unflushed tip 180 first, truncates media key back to 0x1111.
+    var prompt: [160]u32 = undefined;
+    for (&prompt, 0..) |*t, k| t.* = if (k < 120) @intCast(k + 1) else @intCast(9000 + k);
+    var target: TestKVCache = .{ .step = 999 };
+    var moe_off: usize = 999;
+    const res = Ctrl.rollbackLive(&hc, &m, &target, &moe_off, {}, &prompt, false, .{}, null) orelse return error.TestExpectedRollback;
+    try testing.expectEqual(@as(usize, 100), res.matched);
+    try testing.expect(res.slot_owned and !res.full_match);
+    try testing.expectEqual(@as(usize, 100), target.step);
+    try testing.expectEqual(@as(usize, 100), moe_off);
+    try testing.expectEqual(@as(usize, 1), target.truncate_calls);
+    try testing.expect(hc.last_restored_live);
+    try testing.expectEqual(@as(usize, 1), disk.flushes);
+    try testing.expectEqualStrings("rollback", disk.last_flush_why);
+    try testing.expectEqual(@as(u64, 0x1111), live.vision_key);
+    try testing.expectEqual(@as(usize, 100), live.base);
+    try testing.expect(live.open);
+    try testing.expectEqual(@as(usize, 1), live.points.items.len);
+
+    // Deeper stored match beats live (150 > 100): declines rollback, flushes ("handover"), clears live.
+    live.points.items[0].disk_id = null; // mark unflushed to verify handover flush fires
+    const res_stored = Ctrl.rollbackLive(&hc, &m, &target, &moe_off, {}, &prompt, false, .{}, .{ .pos = 150 });
+    try testing.expectEqual(@as(?TestLookupResult, null), res_stored);
+    try testing.expectEqual(@as(usize, 2), disk.flushes);
+    try testing.expectEqualStrings("handover", disk.last_flush_why);
+    try testing.expect(!live.ready);
+    try testing.expectEqual(@as(usize, 0), live.points.items.len);
+
+    // Rollback failure clears live, drops latch, and returns null.
+    for (0..120) |k| try live.tokens.append(a, @intCast(k + 1));
+    try live.points.append(a, .{ .pos = 100 });
+    live.ready = true;
+    live.epoch = 1;
+    m.own.pos = 120;
+    m.fail_rollback = true;
+    const drops_before = hc.latch_drops;
+    const res_fail = Ctrl.rollbackLive(&hc, &m, &target, &moe_off, {}, &prompt, false, .{}, null);
+    try testing.expectEqual(@as(?TestLookupResult, null), res_fail);
+    try testing.expect(!live.ready);
+    try testing.expect(hc.latch_drops > drops_before);
+
+    // flushLive guard: non-zero vision_key with null media_start must refuse to flush.
+    m.fail_rollback = false;
+    for (0..120) |k| try live.tokens.append(a, @intCast(k + 1));
+    try live.points.append(a, .{ .pos = 100 });
+    live.vision_key = 0xDEAD;
+    live.media_start = null;
+    live.ready = true;
+    live.epoch = 1;
+    const flushes_before = disk.flushes;
+    Ctrl.flushLive(&hc, &m, "guard");
+    try testing.expectEqual(flushes_before, disk.flushes);
+}
+
+test "prefix controller SSD restore: whole, stepped DiskJob, cancel without poison, read error poison, plan error cleanup, and fallback" {
+    const a = testing.allocator;
+    const Adapter = TestAdapter(.{ .require_ssd_first = false, .always_release_wt = true, .support_trim = false, .support_in_place = true, .support_clean = false });
+    const Ctrl = Controller(TestBridge, Adapter);
+
+    var disk: TestDisk = .{};
+    defer disk.deinit(a);
+    var hc: TestCache = .{ .allocator = a, .disk = &disk };
+    defer hc.deinit();
+    TestBridge.active_cache = &hc;
+    defer TestBridge.active_cache = null;
+
+    var m: TestModel = .{ .serves_seats = false, .direct_disk = true };
+    var target: TestKVCache = .{};
+    const prompt: [512]u32 = @splat(7);
+
+    // Advantage check: cp=128 with ram_eff=100 (< 100+64) returns null.
+    disk.best_match = .{ .idx = 2, .cp = 128 };
+    try testing.expectEqual(@as(?TestLookupResult, null), Ctrl.restoreDisk(&hc, &disk, &m, &target, 100, &prompt, false, .{}));
+
+    // Whole direct restore succeeds, restores cap depth to 0, records disk_id and base.
+    const whole = Ctrl.restoreDisk(&hc, &disk, &m, &target, 0, &prompt, false, .{}) orelse return error.TestExpectedRestore;
+    try testing.expectEqual(@as(usize, 128), whole.matched);
+    try testing.expectEqual(@as(u64, 102), whole.disk_restore.?.id);
+    try testing.expectEqual(@as(u64, 102), hc.last_restored_disk_id);
+    try testing.expectEqual(@as(usize, 128), hc.lives.recs[0].base);
+    try testing.expectEqual(@as(i32, 0), hc.uncap_depth);
+    try testing.expectEqual(@as(usize, 1), disk.point_jobs_deinited);
+
+    // Stepped planDiskRestore succeeds across steps and frees DiskJob cleanly.
+    disk.best_match = .{ .idx = 3, .cp = 256 };
+    disk.point_job_steps = 2;
+    const planned = Ctrl.planDiskRestore(&hc, &disk, &m, &target, 0, &prompt, false, .{}) orelse return error.TestExpectedPending;
+    try testing.expect(planned.pending);
+    const pr = hc.pending_restore.?;
+    hc.pending_restore = null;
+    try testing.expect(try pr.step(pr.ctx, 4096));
+    try testing.expect(!try pr.step(pr.ctx, 4096));
+    const finished = pr.finish(pr.ctx, null) orelse return error.TestExpectedFinish;
+    try testing.expectEqual(@as(usize, 256), finished.matched);
+    try testing.expectEqual(@as(u64, 103), finished.disk_restore.?.id);
+    try testing.expectEqual(@as(usize, 2), disk.point_jobs_deinited);
+    try testing.expectEqual(@as(usize, 0), disk.poisoned_ids.items.len);
+
+    // Stepped cancel: blames NO entry, resets model, drops latch, frees DiskJob.
+    const planned_c = Ctrl.planDiskRestore(&hc, &disk, &m, &target, 0, &prompt, false, .{}) orelse return error.TestExpectedPending;
+    try testing.expect(planned_c.pending);
+    const pr_c = hc.pending_restore.?;
+    hc.pending_restore = null;
+    const resets_before = m.reset_calls;
+    try testing.expectEqual(@as(?TestLookupResult, null), pr_c.finish(pr_c.ctx, error.Cancelled));
+    try testing.expectEqual(@as(usize, 0), disk.poisoned_ids.items.len);
+    try testing.expectEqual(resets_before + 1, m.reset_calls);
+    try testing.expectEqual(@as(usize, 3), disk.point_jobs_deinited);
+
+    // Stepped read error: poisons entry 103, resets model, drops latch, frees DiskJob.
+    const planned_e = Ctrl.planDiskRestore(&hc, &disk, &m, &target, 0, &prompt, false, .{}) orelse return error.TestExpectedPending;
+    try testing.expect(planned_e.pending);
+    const pr_e = hc.pending_restore.?;
+    hc.pending_restore = null;
+    try testing.expectEqual(@as(?TestLookupResult, null), pr_e.finish(pr_e.ctx, error.ReadCorrupt));
+    try testing.expectEqual(@as(usize, 1), disk.poisoned_ids.items.len);
+    try testing.expectEqual(@as(u64, 103), disk.poisoned_ids.items[0]);
+
+    // Plan error: destroys DiskJob without leaking, poisons entry 103, resets model.
+    disk.fail_plan = error.CorruptHeader;
+    try testing.expectEqual(@as(?TestLookupResult, null), Ctrl.planDiskRestore(&hc, &disk, &m, &target, 0, &prompt, false, .{}));
+    try testing.expectEqual(@as(usize, 2), disk.poisoned_ids.items.len);
+    disk.fail_plan = null;
+
+    // Non-direct engine delegates planDiskRestore to restoreDiskFallback.
+    m.direct_disk = false;
+    const fb = Ctrl.planDiskRestore(&hc, &disk, &m, &target, 0, &prompt, false, .{}) orelse return error.TestExpectedFallback;
+    try testing.expectEqual(@as(usize, 256), fb.matched);
+    try testing.expectEqual(@as(usize, 1), m.fallback_restore_calls);
+
+    // restoreEntry rejects released checkpoints and positions past prompt length; restores highest valid one.
+    const cps_rel = [_]TestCheckpoint{.{ .pos = 64, .released = true }};
+    const e_rel: TestEntry = .{ .cps = &cps_rel };
+    try testing.expectEqual(@as(usize, 0), try Ctrl.restoreEntry(&hc, &m, &e_rel, 128, prompt[0..128]));
+
+    const cps_ok = [_]TestCheckpoint{ .{ .pos = 64 }, .{ .pos = 200 } };
+    const e_ok: TestEntry = .{ .cps = &cps_ok };
+    try testing.expectEqual(@as(usize, 0), try Ctrl.restoreEntry(&hc, &m, &e_ok, 256, prompt[0..128]));
+    try testing.expectEqual(@as(usize, 64), try Ctrl.restoreEntry(&hc, &m, &e_ok, 128, prompt[0..128]));
+    try testing.expectEqual(@as(usize, 64), hc.lives.recs[0].base);
+
+    // reserveRequest: grows when end >= pos, clamps reach when end < pos.
+    m.own.pos = 200;
+    try Ctrl.reserveRequest(&m, 100, 20, 4);
+    try testing.expectEqual(@as(usize, 124), m.own.reach);
+    try testing.expectEqual(@as(usize, 0), m.reserved_end);
+    try Ctrl.reserveRequest(&m, 250, 20, 4);
+    try testing.expectEqual(@as(usize, 274), m.reserved_end);
+}
+
+test "prefix controller: liveRecord projection, in-place continuation, flushAll seated vs unseated, and ssd_first gating" {
+    const a = testing.allocator;
+    const OutRecord = struct {
+        tokens: []const u32,
+        has_tools: bool,
+        quant: kv_quant.KVQuantConfig,
+        vision_key: u64,
+        media_start: ?usize,
+        ready: bool,
+    };
+
+    // Mode with in-place continuation + KV-width checking + flushSeats / flushAll.
+    {
+        const Adapter = TestAdapter(.{ .require_ssd_first = false, .always_release_wt = true, .support_trim = false, .support_in_place = true, .support_clean = false });
+        const Ctrl = Controller(TestBridge, Adapter);
+        var disk: TestDisk = .{};
+        defer disk.deinit(a);
+        var hc: TestCache = .{ .allocator = a, .disk = &disk };
+        defer hc.deinit();
+        TestBridge.active_cache = &hc;
+        defer TestBridge.active_cache = null;
+
+        var seats = [_]TestSeat{
+            .{ .held = false, .used = 1, .req = .{ .pos = 150, .epoch = 1, .version = 3, .kv = kv_quant.KVQuantConfig.affine(8) } },
+            .{ .held = true, .used = 2, .req = .{ .pos = 150, .epoch = 2, .version = 1, .kv = .dense } },
+        };
+        var m: TestModel = .{ .serves_seats = true, .seats = &seats };
+
+        // Populate seat 0 record and verify liveRecord projection + bounds check.
+        for (0..150) |k| try hc.lives.recs[0].tokens.append(a, @intCast(k + 1));
+        try hc.lives.recs[0].points.append(a, .{ .pos = 100 });
+        hc.lives.recs[0].has_tools = true;
+        hc.lives.recs[0].quant = kv_quant.KVQuantConfig.affine(8);
+        hc.lives.recs[0].vision_key = 0xCAFE;
+        hc.lives.recs[0].media_start = 40;
+        hc.lives.recs[0].epoch = 1;
+        hc.lives.recs[0].version = 3;
+        hc.lives.recs[0].ready = true;
+
+        const rec0 = Ctrl.liveRecord(OutRecord, &hc.lives, 0) orelse return error.TestExpectedRecord;
+        try testing.expectEqual(@as(usize, 150), rec0.tokens.len);
+        try testing.expect(rec0.has_tools and rec0.ready);
+        try testing.expectEqual(kv_quant.KVQuantConfig.affine(8), rec0.quant);
+        try testing.expectEqual(@as(u64, 0xCAFE), rec0.vision_key);
+        try testing.expectEqual(@as(?usize, 40), rec0.media_start);
+        try testing.expectEqual(@as(?OutRecord, null), Ctrl.liveRecord(OutRecord, &hc.lives, arch_seats.max));
+
+        // Populate held seat 1 too: flushAll must flush ONLY non-held parked seat 0!
+        for (0..150) |k| try hc.lives.recs[1].tokens.append(a, @intCast(k + 1));
+        try hc.lives.recs[1].points.append(a, .{ .pos = 120 });
+        hc.lives.recs[1].epoch = 2;
+        hc.lives.recs[1].ready = true;
+        Ctrl.flushAll(&hc, &m, "idle");
+        try testing.expectEqual(@as(usize, 1), disk.flushes);
+        try testing.expectEqualStrings("idle", disk.last_flush_why);
+        try testing.expect(hc.lives.recs[0].points.items[0].disk_id != null);
+        try testing.expectEqual(@as(?u64, null), hc.lives.recs[1].points.items[0].disk_id);
+
+        // In-place continuation on seat 0 (version matches, KV matches): matched=150 with zero rollback_calls!
+        var prompt: [160]u32 = undefined;
+        for (&prompt, 0..) |*t, k| t.* = @intCast(k + 1);
+        var views: [arch_seats.max]arch_seats.View = undefined;
+        // Wrong KV width (dense vs kv8) must reject seat 0 match.
+        const wrong_kv = Ctrl.seatViews(&hc, &m, .dense, &prompt, true, .{}, &views);
+        try testing.expectEqual(@as(usize, 0), wrong_kv[0].reach);
+        // Media cap below ownFrom must reject seat 0 match.
+        const capped = Ctrl.seatViews(&hc, &m, kv_quant.KVQuantConfig.affine(8), &prompt, true, .{ .vision_key_override = 0xCAFE, .override_cap = 10 }, &views);
+        try testing.expectEqual(@as(usize, 0), capped[0].reach);
+
+        const lent = Adapter.lendSeat(&m, 0);
+        defer lent.end();
+        var target: TestKVCache = .{ .config = kv_quant.KVQuantConfig.affine(8) };
+        var moe_off: usize = 0;
+        const res = Ctrl.rollbackLive(&hc, &m, &target, &moe_off, {}, &prompt, true, .{}, null) orelse return error.TestExpectedInPlace;
+        try testing.expectEqual(@as(usize, 150), res.matched);
+        try testing.expectEqual(@as(usize, 0), m.rollback_calls);
+        try testing.expectEqual(@as(usize, 150), target.step);
+        try testing.expectEqual(@as(usize, 150), moe_off);
+    }
+
+    // require_ssd_first = true with ssd_first = false must NOT flush on rollback or handover.
+    {
+        const Adapter = TestAdapter(.{ .require_ssd_first = true, .always_release_wt = false, .support_trim = false, .support_in_place = false, .support_clean = false });
+        const Ctrl = Controller(TestBridge, Adapter);
+        var disk: TestDisk = .{};
+        defer disk.deinit(a);
+        var hc: TestCache = .{ .allocator = a, .disk = &disk, .ssd_first = false };
+        defer hc.deinit();
+        TestBridge.active_cache = &hc;
+        defer TestBridge.active_cache = null;
+
+        var m: TestModel = .{ .serves_seats = false, .own = .{ .pos = 200, .epoch = 1 } };
+        const live = Ctrl.liveOf(&hc);
+        for (0..200) |k| try live.tokens.append(a, @intCast(k + 1));
+        try live.points.append(a, .{ .pos = 100 });
+        try live.points.append(a, .{ .pos = 180 });
+        live.ready = true;
+        live.epoch = 1;
+
+        var prompt: [140]u32 = undefined;
+        for (&prompt, 0..) |*t, k| t.* = if (k < 120) @intCast(k + 1) else @intCast(9000 + k);
+        var target: TestKVCache = .{};
+        var moe_off: usize = 0;
+        const res = Ctrl.rollbackLive(&hc, &m, &target, &moe_off, {}, &prompt, false, .{}, null) orelse return error.TestExpectedRollback;
+        try testing.expectEqual(@as(usize, 100), res.matched);
+        try testing.expectEqual(@as(usize, 0), disk.flushes);
+        Ctrl.handover(&hc, &m);
+        try testing.expectEqual(@as(usize, 0), disk.flushes);
+        try testing.expect(!live.ready);
+    }
+}

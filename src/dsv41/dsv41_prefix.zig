@@ -13,18 +13,26 @@ const testing = std.testing;
 const KVCache = transformer.KVCache;
 const SSMCheckpoint = transformer.SSMCheckpoint;
 const dsv41_model = @import("dsv41_model.zig");
-const io_util = @import("../io_util.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const log = @import("../log.zig");
 const pc = @import("../prefix_cache.zig");
 const kv_quant = @import("../kv_quant.zig");
 const prefix_arch = @import("../arch/prefix.zig");
+const prefix_controller = @import("../arch/prefix_controller.zig");
 const restore_dump = @import("../restore_dump.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const store = @import("dsv41_store.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const live_points = @import("../live_points.zig");
-const arch_seats = @import("../arch/seats.zig");
+
+const Bridge = prefix_controller.EngineBridge(.{
+    .pc = pc,
+    .kv_disk_cache = kv_disk_cache,
+    .live_points = live_points,
+    .mlx = mlx,
+    .trunk = transformer,
+});
+const Ctrl = prefix_controller.Controller(Bridge, Adapter);
 
 /// Tokens a prompt's chunk loop holds back for its last forward: those after the last assistant opener (`opener`
 /// its id), so the prompt-end snapshot sits before that opener. The pinned template renders everything before it the
@@ -49,41 +57,22 @@ pub const CacheState = Lives;
 
 /// A one-row load keeps one record, of the state its model parks; a load that joins rows one per seat
 /// (`dsv41_model.Seat`), by the seat's index.
-pub const Lives = struct {
-    recs: [arch_seats.max]Live = @splat(.{}),
-
-    pub fn deinit(self: *Lives, allocator: std.mem.Allocator) void {
-        for (&self.recs) |*r| r.deinit(allocator);
-    }
-};
+pub const Lives = prefix_controller.Lives(Live);
 
 /// Record `i`'s tokens, null past the last (`prefix_arch.liveRecord`).
 pub fn liveRecord(cs: *const Lives, i: usize) ?prefix_arch.LiveRecord {
-    if (i >= cs.recs.len) return null;
-    const r = &cs.recs[i];
-    return .{
-        .tokens = r.tokens,
-        .has_tools = r.has_tools,
-        .quant = r.quant,
-        .vision_key = r.vision_key,
-        .media_start = if (r.media_start) |m| @as(usize, m) else null,
-        .ready = r.ready,
-    };
+    return Ctrl.liveRecord(prefix_arch.LiveRecord, cs, i);
 }
 
 /// A one-row load's record (seat 0's on a load that joins rows).
 pub fn liveOf(hc: *pc.HotPrefixCache) *Live {
-    if (comptime !prefix_arch.has("dsv41")) unreachable;
-    return &hc.arch.dsv41.recs[0];
+    return Ctrl.liveOf(hc);
 }
 
 /// The record of the state `m` runs: a one-row load's one, else that of the seat the lent request holds. Null for a
 /// joined request with no seat and for the model's own state, which keep none: their points go to the SSD tier.
 pub fn liveFor(hc: *pc.HotPrefixCache, m: *const dsv41_model.Model) ?*Live {
-    if (comptime !prefix_arch.has("dsv41")) unreachable;
-    if (!m.serves_rows) return &hc.arch.dsv41.recs[0];
-    const r = m.bound orelse return null;
-    return &hc.arch.dsv41.recs[r.seat orelse return null];
+    return Ctrl.liveFor(hc, m);
 }
 
 /// Bytes the cache's live record of a one-row load's last request holds.
@@ -119,7 +108,7 @@ pub fn checkpointsRequired(config: *const @import("../model.zig").ModelConfig) b
 }
 
 pub fn handover(self: *pc.HotPrefixCache, m: State, _: mlx.mlx_stream) void {
-    releaseLive(self, m, "handover");
+    Ctrl.handover(self, m);
 }
 
 /// Snapshot layers a restore point holds: each model slot's four arrays ride two layers' conv and ssm fields
@@ -241,7 +230,7 @@ pub fn restore(m: *model.Model, cp: *const transformer.SSMCheckpoint, ids: []con
 }
 
 /// Restore points a finished request keeps in RAM beside its live state: the deepest few, a point's fixed arrays only.
-pub const live_point_cap: u32 = 8;
+pub const live_point_cap: u32 = prefix_controller.default_live_point_cap;
 
 /// One kept restore point: the fixed arrays (`captureState`'s non-row slots) at `pos`.
 /// `disk_id`: the SSD tier entry the point's state was written to or restored from. Whether the tier still holds it
@@ -308,17 +297,8 @@ pub const Live = struct {
 
     fn preparePointSlot(self: *Live, allocator: std.mem.Allocator, n_slots: usize, pos: usize) ![]model.Slot {
         if (self.ready and !self.open) self.clear(allocator);
-        while (self.points.items.len > 0 and self.points.items[self.points.items.len - 1].pos >= pos) {
-            var p = self.points.pop().?;
-            freePoint(allocator, &p);
-        }
-        if (self.points.items.len >= live_point_cap) {
-            // While a rollback is open, keep the rollback anchor at index 0 so a cancel/retry or handover
-            // still has the point we rolled back to; evict the shallowest post-rollback point instead.
-            const evict_idx: usize = if (self.open and self.points.items.len > 1 and self.points.items[0].pos == self.base) 1 else 0;
-            var p = self.points.orderedRemove(evict_idx);
-            freePoint(allocator, &p);
-        }
+        prefix_controller.dropPointsAtOrPast(LivePoint, &self.points, pos, allocator, freePoint);
+        prefix_controller.trimPointsForAppend(LivePoint, &self.points, live_point_cap, self.open, self.base, allocator, freePoint);
         const slots = try allocator.alloc(model.Slot, n_slots);
         @memset(slots, model.nil_slot);
         return slots;
@@ -399,10 +379,7 @@ pub const Live = struct {
     pub fn publishWithChain(self: *Live, allocator: std.mem.Allocator, m: *const model.Model, tokens: []const u32, has_tools: bool, vision_key: u64, media_start: ?u32, media_chain: []const pc.MediaSpan) !void {
         const st = (try model.currentState(m)) orelse return self.clear(allocator);
         const covered = @min(st.n, tokens.len);
-        while (self.points.items.len > 0 and self.points.items[self.points.items.len - 1].pos > covered) {
-            var p = self.points.pop().?;
-            freePoint(allocator, &p);
-        }
+        self.dropPointsPast(allocator, covered);
         allocator.free(self.tokens);
         self.tokens = &.{};
         allocator.free(self.media_chain);
@@ -429,36 +406,19 @@ pub const Live = struct {
     /// `end` (the prompt's length): where a regenerate/edit of that prompt lands, never a shared restored prefix at
     /// `self.base`.
     pub fn pointBelow(self: *const Live, end: usize) ?usize {
-        var i = self.points.items.len;
-        while (i > 0) {
-            i -= 1;
-            const pos = self.points.items[i].pos;
-            if (pos > self.base and pos < end) return pos;
-        }
-        return null;
+        return prefix_controller.pointBelow(self.points.items, self.base, end);
     }
 
     /// Drops any points deeper than `pos` (e.g. unpublished prefill points on a cancelled rolled-back turn).
     pub fn dropPointsPast(self: *Live, allocator: std.mem.Allocator, pos: usize) void {
-        while (self.points.items.len > 0 and self.points.items[self.points.items.len - 1].pos > pos) {
-            var q = self.points.pop().?;
-            freePoint(allocator, &q);
-        }
+        prefix_controller.dropPointsPast(LivePoint, &self.points, pos, allocator, freePoint);
     }
 
     /// `pick` over `st`, the state the record would be rolled back in.
     pub fn pickIn(self: *const Live, st: *const model.State, prompt: []const u32, has_tools: bool, media_cap: usize) ?usize {
         if (!self.ready or self.state_id != st.id or self.has_tools != has_tools) return null;
-        var shared: usize = 0;
-        const max_shared = @min(self.tokens.len, prompt.len);
-        while (shared < max_shared and self.tokens[shared] == prompt[shared]) shared += 1;
-        const limit = @min(@min(shared, st.n), @min(media_cap, prompt.len -| 1));
-        var i = self.points.items.len;
-        while (i > 0) {
-            i -= 1;
-            if (self.points.items[i].pos <= limit) return i;
-        }
-        return null;
+        const limit = prefix_controller.restoreLimit(prefix_controller.sharedPrefixLen(self.tokens, prompt), st.n, prompt.len, media_cap);
+        return prefix_controller.bestPointAtOrBelow(self.points.items, limit);
     }
 
     /// Rolls the live state back to point `idx`; the points past it go, and the record is open until its request publishes.
@@ -469,10 +429,7 @@ pub const Live = struct {
         const kept = try allocator.dupe(u32, self.tokens[0..p.pos]);
         errdefer allocator.free(kept);
         try model.rollbackState(m, p.slots, p.pos, prompt);
-        while (self.points.items.len > idx + 1) {
-            var q = self.points.pop().?;
-            freePoint(allocator, &q);
-        }
+        self.dropPointsPast(allocator, p.pos);
         allocator.free(self.tokens);
         self.tokens = kept;
         const stamped = pc.truncatedMediaKey(self.media_chain, self.vision_key, if (self.media_start) |v| @as(usize, v) else null, p.pos);
@@ -515,11 +472,11 @@ pub fn namespaceTag(dspark: bool) []const u8 {
 }
 
 /// Tokens of compressed rows and index keys one `g<n>` segment of an SSD entry holds.
-pub const row_span: u32 = 8192;
+pub const row_span: u32 = prefix_controller.default_row_span;
 
 /// Restore points one SSD entry keeps: the `row_span` grid out to a million tokens, with room for the prompt-end
 /// and thought points of earlier turns. A point holds only its fixed arrays, so the cap bills a few MB apiece.
-pub const disk_checkpoint_cap: u32 = 160;
+pub const disk_checkpoint_cap: u32 = prefix_controller.default_disk_checkpoint_cap;
 
 pub fn restorePointModel(xfm: *const transformer.Trunk) bool {
     return dsv41_state.modelOf(xfm) != null;
@@ -567,9 +524,7 @@ pub fn setDiskGrownSpec(allocator: std.mem.Allocator, config: *const @import("..
 /// before lookup, so a Cooler restore into it asks the pool for nothing. A deeper parked state keeps `cur.reach`
 /// clamped to `end` so `restoreBegin` never preserves a deeper evicted conversation's reach.
 pub fn reserveRequest(m: State, prompt: usize, max_tokens: u64, past_end: u64) !void {
-    const end: usize = @intCast(transformer.KVCache.requestEnd(prompt, max_tokens, prompt +| max_tokens, past_end));
-    const cur = if ((try model.liveSlot(m)).*) |*st| st else return try model.reserveNew(m, end);
-    if (end >= cur.n) try model.reserveFor(m, end) else cur.reach = end;
+    return Ctrl.reserveRequest(m, prompt, max_tokens, past_end);
 }
 
 /// SSD bytes one cached token adds to an entry: its rows once, and its share of the fixed arrays of the restore
@@ -655,64 +610,7 @@ pub fn rollbackLive(
     media_limits: kv_disk_cache.MediaLimits,
     ram_match: ?pc.RamMatch,
 ) ?pc.LookupResult {
-    // A joined request with no seat keeps no record: its turn restores from the SSD tier.
-    const live = liveFor(self, m) orelse return null;
-    if (rollbackLiveInPlace(self, live, m, target_cache, target_moe_seq_offset, s, prompt_ids, has_tools, media_limits, ram_match)) |res| return res;
-    releaseLive(self, m, "handover");
-    return null;
-}
-
-fn rollbackLiveInPlace(
-    self: *pc.HotPrefixCache,
-    live: *Live,
-    m: State,
-    target_cache: *KVCache,
-    target_moe_seq_offset: *usize,
-    s: mlx.mlx_stream,
-    prompt_ids: []const u32,
-    has_tools: bool,
-    media_limits: kv_disk_cache.MediaLimits,
-    ram_match: ?pc.RamMatch,
-) ?pc.LookupResult {
-    const cap = media_limits.ceilingFor(live.vision_key, live.media_start);
-    const idx = (live.pick(m, prompt_ids, has_tools, cap) catch |e| {
-        log.err("[dsv41-prefix] no rollback: {s}\n", .{@errorName(e)});
-        return null;
-    }) orelse return null;
-    const pos = live.points.items[idx].pos;
-    var stored: usize = if (ram_match) |rm| blk: {
-        const cps = self.entries.items[rm.idx].ssm_checkpoints orelse break :blk 0;
-        break :blk (pc.HotPrefixCache.highestCheckpointAtOrBelow(cps, rm.shared) orelse break :blk 0).pos;
-    } else 0;
-    if (self.disk) |*d| if (d.bestHybridMatch(prompt_ids, has_tools, target_cache.config, @intCast(prompt_ids.len), media_limits)) |hm| {
-        stored = @max(stored, hm.cp);
-    };
-    if (stored > pos) return null;
-    // A prompt that parts from the last turn inside it prefills from an earlier point: the log says where it left.
-    const shared = std.mem.indexOfDiff(u32, live.tokens, prompt_ids) orelse live.tokens.len;
-    if (shared < @min(live.tokens.len, prompt_ids.len)) log.info("[dsv41-prefix] the prompt leaves the last turn's {d} tokens at {d}\n", .{ live.tokens.len, shared });
-    // Rolling back strictly below an unflushed tip would discard it permanently: flush to SSD while its rows stand.
-    if (self.disk) |*d| if (self.ssd_first and idx + 1 < live.points.items.len) {
-        const covered = if (model.currentState(m) catch null) |st| @min(live.tokens.len, st.n) else 0;
-        var has_unflushed_above = false;
-        for (live.points.items[idx + 1 ..]) |*p| if (p.pos <= covered and p.pos >= kv_disk_cache.MIN_PERSIST_TOKENS and !live_points.onDisk(p.disk_id, p.pos, d)) {
-            has_unflushed_above = true;
-            break;
-        };
-        if (has_unflushed_above) flushLiveDsv41(self, m, "rollback");
-    };
-    const handled = Handled.begin();
-    live.rollback(self.allocator, m, idx, prompt_ids) catch |err| {
-        log.warn("  [dsv41-prefix] live state not rolled back: {s}; a stored point serves\n", .{@errorName(err)});
-        live.clear(self.allocator);
-        handled.drop();
-        return null;
-    };
-    target_cache.truncate(0, s) catch handled.drop();
-    target_cache.step = pos;
-    target_moe_seq_offset.* = pos;
-    self.last_restored_live = true;
-    return .{ .matched = pos, .full_match = false, .slot_owned = true };
+    return Ctrl.rollbackLive(self, m, target_cache, target_moe_seq_offset, s, prompt_ids, has_tools, media_limits, ram_match);
 }
 
 /// Where a point's arrays land in the request's state, and the rows each took.
@@ -751,76 +649,8 @@ fn installDisk(d: *kv_disk_cache.DiskTier, m: State, target_cache: *KVCache, job
 
 /// Entry `idx`'s point at `pos` read whole into `m`'s state, which then stands at it.
 pub fn restoreDiskInto(d: *kv_disk_cache.DiskTier, m: State, target_cache: *KVCache, idx: usize, pos: u32, ids: []const u32) !void {
-    var into: Into = .{ .m = m };
-    const job = try planDiskInto(d, m, idx, pos, &into);
-    defer job.deinit();
-    while (try job.step(std.math.maxInt(u64))) {}
-    try installDisk(d, m, target_cache, job, &into, ids);
+    return Ctrl.restoreDiskInto(d, m, target_cache, idx, pos, ids);
 }
-
-/// A restore into the state that would not read or install: the state is left empty for the RAM or cold path, and an
-/// entry whose file is unreadable dies. A request that left its restore (`error.Cancelled`) blames no entry.
-fn stateRestoreFailed(d: *kv_disk_cache.DiskTier, m: State, target_cache: *KVCache, entry_id: u64, err: anyerror, refusals: u64, handled: Handled) void {
-    if (err != error.Cancelled) {
-        log.warn("  [disk-cache] DeepSeek restore failed: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
-        for (d.entries.items, 0..) |*e, idx| if (e.id == entry_id) {
-            pc.HotPrefixCache.poisonUnreadable(d, idx, err, refusals);
-            break;
-        };
-    }
-    target_cache.truncate(0, model.stateStream(m)) catch {};
-    reset(m);
-    handled.drop();
-}
-
-/// The request stands on rows `[0, cp)` of the tier's entry `entry_id`, read into its state where they are on SSD.
-fn stateRestoredFromDisk(self: *pc.HotPrefixCache, m: State, entry_id: u64, cp: u32, prompt_len: usize, ns: u64, handled: Handled) pc.LookupResult {
-    self.last_restored_disk_id = entry_id;
-    restoredAt(m, cp);
-    if (liveFor(self, m)) |live| live.keepRestoredFromState(self.allocator, m, cp, entry_id) catch handled.drop();
-    log.info("  [disk-cache] restored {d}/{d} tokens from SSD in {d}ms (dsv41@{d})\n", .{ cp, prompt_len, ns / std.time.ns_per_ms, cp });
-    return .{ .matched = cp, .full_match = false, .slot_owned = true, .disk_restore = .{ .id = entry_id, .rows = cp } };
-}
-
-/// `restoreDisk` on the engine in parts (`pc.PendingRestore`): the plan here, the reads in steps that touch no
-/// state, the install at `finish`. The model is lent to the request for the plan and the finish, not between.
-const DiskJob = struct {
-    hc: *pc.HotPrefixCache,
-    d: *kv_disk_cache.DiskTier,
-    m: State,
-    target_cache: *KVCache,
-    ids: []const u32,
-    entry_id: u64,
-    /// The restore's own time: what ran between its steps is not in it.
-    ns: u64 = 0,
-    into: Into,
-    point: *kv_disk_cache.DiskTier.PointJob,
-
-    fn step(ctx: *anyopaque, max_bytes: u64) anyerror!bool {
-        const job: *DiskJob = @ptrCast(@alignCast(ctx));
-        const sw = io_util.Stopwatch.init(job.d.io);
-        defer job.ns += sw.read();
-        return job.point.step(max_bytes);
-    }
-
-    fn finish(ctx: *anyopaque, failed: ?anyerror) ?pc.LookupResult {
-        const job: *DiskJob = @ptrCast(@alignCast(ctx));
-        defer job.hc.allocator.destroy(job);
-        defer job.point.deinit();
-        const sw = io_util.Stopwatch.init(job.d.io);
-        const cap = mlx.engine.uncapped();
-        defer mlx.engine.capped(cap);
-        const handled = Handled.begin();
-        // Counted from here: a read's error is no memory refusal, whatever other requests were refused meanwhile.
-        const refusals = mlx.memoryRefusals();
-        const err = failed orelse blk: {
-            installDisk(job.d, job.m, job.target_cache, job.point, &job.into, job.ids) catch |e| break :blk e;
-            return stateRestoredFromDisk(job.hc, job.m, job.entry_id, job.point.pos, job.ids.len, job.ns + sw.read(), handled);
-        };
-        stateRestoreFailed(job.d, job.m, job.target_cache, job.entry_id, err, refusals, handled);
-        return null;
-    }
-};
 
 /// The SSD arm planned and left pending on `self` where the state is read in place (a load on the engine); the MLX
 /// arm restores whole.
@@ -834,28 +664,7 @@ pub fn planDiskRestore(
     has_tools: bool,
     media_limits: kv_disk_cache.MediaLimits,
 ) ?pc.LookupResult {
-    if (!m.onEngine()) return restoreDisk(self, d, m, target_cache, ram_eff, prompt_ids, has_tools, media_limits, null, model.stateStream(m));
-    const hm = d.bestHybridMatch(prompt_ids, has_tools, target_cache.config, @intCast(prompt_ids.len), media_limits) orelse return null;
-    if (@as(usize, hm.cp) < ram_eff + kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS) return null;
-    const sw = io_util.Stopwatch.init(d.io);
-    const cap = mlx.engine.uncapped();
-    defer mlx.engine.capped(cap);
-    const handled = Handled.begin();
-    const refusals = mlx.memoryRefusals();
-    const entry_id = d.entries.items[hm.idx].id;
-    const job = self.allocator.create(DiskJob) catch |err| {
-        stateRestoreFailed(d, m, target_cache, entry_id, err, refusals, handled);
-        return null;
-    };
-    job.* = .{ .hc = self, .d = d, .m = m, .target_cache = target_cache, .ids = prompt_ids, .entry_id = entry_id, .into = .{ .m = m }, .point = undefined };
-    job.point = planDiskInto(d, m, hm.idx, hm.cp, &job.into) catch |err| {
-        self.allocator.destroy(job);
-        stateRestoreFailed(d, m, target_cache, entry_id, err, refusals, handled);
-        return null;
-    };
-    job.ns = sw.read();
-    self.pending_restore = .{ .ctx = job, .step = DiskJob.step, .finish = DiskJob.finish };
-    return .{ .matched = 0, .full_match = false, .pending = true };
+    return Ctrl.planDiskRestore(self, d, m, target_cache, ram_eff, prompt_ids, has_tools, media_limits);
 }
 
 /// DeepSeek's SSD arm: the stored point under the match that beats the RAM match restores into the model.
@@ -872,70 +681,13 @@ pub fn restoreDisk(
     _: mlx.mlx_stream,
 ) ?pc.LookupResult {
     _ = dflash_target;
-    const s = model.stateStream(m);
-    const hm = d.bestHybridMatch(prompt_ids, has_tools, target_cache.config, @intCast(prompt_ids.len), media_limits) orelse return null;
-    if (@as(usize, hm.cp) < ram_eff + kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS) return null;
-    const sw = io_util.Stopwatch.init(d.io);
-    // The arrays read back are state: they take their own room in the engine's pool, whatever cap the last forward left.
-    const cap = mlx.engine.uncapped();
-    defer mlx.engine.capped(cap);
-    const handled = Handled.begin();
-    const refusals = mlx.memoryRefusals();
-    const entry_id = d.entries.items[hm.idx].id;
-    if (m.onEngine()) {
-        restoreDiskInto(d, m, target_cache, hm.idx, hm.cp, prompt_ids) catch |err| {
-            stateRestoreFailed(d, m, target_cache, entry_id, err, refusals, handled);
-            return null;
-        };
-        return stateRestoredFromDisk(self, m, entry_id, hm.cp, prompt_ids.len, sw.read(), handled);
-    } else {
-        var cp = d.restoreCheckpointInto(target_cache, hm.idx, hm.cp, snapshotLayers(m), s) catch |err| {
-            log.warn("  [disk-cache] DeepSeek restore failed: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
-            pc.HotPrefixCache.poisonUnreadable(d, hm.idx, err, refusals);
-            target_cache.truncate(0, s) catch {};
-            handled.drop();
-            return null;
-        };
-        defer cp.deinit(d.allocator);
-        restore(m, &cp, prompt_ids) catch |err| {
-            log.warn("  [disk-cache] DeepSeek state not installed: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
-            target_cache.truncate(0, s) catch {};
-            reset(m);
-            handled.drop();
-            return null;
-        };
-        self.last_restored_disk_id = entry_id;
-        restoredAt(m, cp.pos);
-        if (liveFor(self, m)) |live| live.keepRestored(self.allocator, m, &cp, entry_id) catch handled.drop();
-    }
-    log.info("  [disk-cache] restored {d}/{d} tokens from SSD in {d}ms (dsv41@{d})\n", .{ hm.cp, prompt_ids.len, sw.read() / std.time.ns_per_ms, hm.cp });
-    return .{ .matched = hm.cp, .full_match = false, .slot_owned = true, .disk_restore = .{ .id = entry_id, .rows = hm.cp } };
+    return Ctrl.restoreDisk(self, d, m, target_cache, ram_eff, prompt_ids, has_tools, media_limits);
 }
 
 /// Installs the entry's checkpoint under `restore_cap` into the model; 0 when none serves.
 pub fn restoreEntry(self: *pc.HotPrefixCache, m: State, e: *pc.Entry, restore_cap: usize, prompt_ids: []const u32) !usize {
-    const cps = e.ssm_checkpoints orelse return 0;
-    const cp = pc.HotPrefixCache.highestCheckpointAtOrBelow(cps, restore_cap) orelse return 0;
-    if (cp.isReleased() or cp.pos > prompt_ids.len) return 0;
-    try restore(m, cp, prompt_ids);
-    const handled = Handled.begin();
-    restoredAt(m, cp.pos);
-    if (liveFor(self, m)) |live| live.keepRestored(self.allocator, m, cp, null) catch handled.drop();
-    return cp.pos;
+    return Ctrl.restoreEntry(self, m, e, restore_cap, prompt_ids);
 }
-
-/// A step this file handles itself when it fails (a log line and a fallback): what the failure latched goes with it,
-/// so the next request, whose own first check would read the latch, does not meet it.
-const Handled = struct {
-    had: bool,
-
-    fn begin() Handled {
-        return .{ .had = mlx.errorPending() };
-    }
-    fn drop(self: Handled) void {
-        mlx.dropLatchedErrorUnless(self.had);
-    }
-};
 
 /// DeepSeek's write-through: the request's restore points on the tier's row-segment grid go to the SSD tier and every
 /// point leaves RAM at once, the newest too: the writer has copied each into its own bounded host buffers when the
@@ -944,43 +696,7 @@ const Handled = struct {
 /// and are kept live, so the next turn rolls back to them as above it.
 pub fn writeThroughDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, cache: *transformer.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, cps: []SSMCheckpoint, stage: live_points.Stage) void {
     const meta = self.takeCommitMeta();
-    writeThroughChain(self, m, cache, prompt, has_tools, media, meta.media_chain, meta.restored, cps, stage);
-}
-
-fn writeThroughChain(self: *pc.HotPrefixCache, m: *dsv41_model.Model, cache: *transformer.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, chain: []const pc.MediaSpan, restored: ?kv_disk_cache.RestoredRows, cps: []SSMCheckpoint, stage: live_points.Stage) void {
-    const s = dsv41_model.stateStream(m);
-    if (self.disk == null) return;
-    const handled = Handled.begin();
-    defer handled.drop();
-    var pending = false;
-    for (cps) |*cp| pending = pending or !cp.isReleased();
-    if (!pending) return;
-    const live = liveFor(self, m);
-    if (prompt.len < kv_disk_cache.MIN_PERSIST_TOKENS) return if (live) |l| keepLive(self, l, m, cps);
-    // The points share the request's rows: one that outlived this call would make the next forward copy the store.
-    defer for (cps) |*cp| cp.release();
-    if (!self.disk.?.points_hold_state) {
-        markRows(cache, s) catch |err| {
-            log.warn("  [disk-cache] DeepSeek prefill write-through rows not marked: {s}\n", .{@errorName(err)});
-            return;
-        };
-    }
-    // A point off the row-segment grid stays live, and reaches the tier at the handover. A joined request with no seat
-    // keeps no record: its tip goes to the tier, with the rows past the last segment in its own file.
-    if (live) |l| keepLive(self, l, m, cps);
-    if (!live_points.releaseOffGrid(live_points.gridSpan(&self.disk.?), cps, stage.tip(live != null, prompt.len))) return;
-    var sw = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
-    const w = live_points.write(self, cache.entries, cache.config, prompt, has_tools, media, chain, restored, cps, restoredBase(self, m), s);
-    if (w.id) |id| if (live) |l| live_points.markOnDisk(l.points.items, &self.disk.?, id);
-    // The prefill waits here while the writer's bounded buffer is full: the stall a slow SSD costs.
-    log.info("[dsv41-prefix] restore points to SSD at {d}: {d:.2} GB staged, {s} held {d} ms\n", .{ prompt.len, @as(f64, @floatFromInt(w.bytes)) / 1e9, if (stage == .decode) "decode" else "prefill", sw.read() / std.time.ns_per_ms });
-}
-
-/// Rows below this position are the running request's restore, taken from a stored entry: its live record's, else
-/// (a joined request with no seat) the lent request's own.
-fn restoredBase(self: *pc.HotPrefixCache, m: *const dsv41_model.Model) usize {
-    if (liveFor(self, m)) |live| return live.base;
-    return if (m.bound) |r| r.rows_base else 0;
+    Ctrl.writeThroughChain(self, m, cache, prompt, has_tools, media, meta.media_chain, meta.restored, cps, stage, dsv41_model.stateStream(m));
 }
 
 /// A restore at `pos` from a stored entry: a joined request with no record keeps where its rows stop being the entry's.
@@ -1002,7 +718,7 @@ pub fn writeDecodePointDsv41(self: *pc.HotPrefixCache, cache: *transformer.KVCac
     const meta = self.takeCommitMeta();
     var cps = [1]SSMCheckpoint{try captureShared(self.allocator, m, tokens.len)};
     defer cps[0].deinit(self.allocator);
-    writeThroughChain(self, m, cache, tokens, has_tools, media, meta.media_chain, meta.restored, &cps, .decode);
+    Ctrl.writeThroughChain(self, m, cache, tokens, has_tools, media, meta.media_chain, meta.restored, &cps, .decode, dsv41_model.stateStream(m));
 }
 
 /// A finished request's state stands right behind `pos`, the reply the next prompt repeats: one more point of the
@@ -1013,7 +729,7 @@ pub fn keepEndPointDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, pos: u
     if ((live.ready and !live.open) or live.points.items.len == 0) return false;
     const st = (try model.currentState(m)) orelse return false;
     if (st.n != pos or live.points.items[live.points.items.len - 1].pos >= pos) return false;
-    const handled = Handled.begin();
+    const handled = Bridge.Latch.begin();
     defer handled.drop();
     var cp = captureShared(self.allocator, m, pos) catch |err| {
         log.warn("  [dsv41-prefix] restore point behind the reply at {d} not taken: {s}\n", .{ pos, @errorName(err) });
@@ -1034,18 +750,15 @@ pub fn publishLiveDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, tokens:
     const live = liveFor(self, m) orelse return false;
     try live.publishWithChain(self.allocator, m, tokens, has_tools, media.key, media.start, chain);
     live.quant = quant;
-    if (live.ready and m.serves_rows) if (m.bound) |r| if (r.seat) |seat| if (r.pending_turn.asked > 0) {
-        m.seats[seat].turn = r.pending_turn;
-        r.pending_turn = .{};
+    if (live.ready and m.serves_rows) if (m.bound) |r| if (r.seat) |seat| {
+        prefix_controller.commitPendingTurn(&m.seats[seat].turn, &r.pending_turn);
     };
     return live.unflushed(if (self.disk) |*d| d else null);
 }
 
 /// The state is about to be replaced: its record reaches SSD (`flushLiveDsv41`), then goes.
 pub fn releaseLive(self: *pc.HotPrefixCache, m: *dsv41_model.Model, why: []const u8) void {
-    const live = liveFor(self, m) orelse return;
-    flushLiveDsv41(self, m, why);
-    live.clear(self.allocator);
+    Ctrl.releaseLive(self, m, why);
 }
 
 /// `flushLiveDsv41` for a resident model, if it is a DeepSeek one: its one record, or every parked seat's. Inference
@@ -1054,12 +767,7 @@ pub fn flushResident(entry: *@import("../model_registry.zig").LoadedModel, why: 
     const hc = if (entry.prefix_cache) |*p| p else return;
     const xfm = arch_handle.trunk(entry.handle orelse return);
     const m = xfm.arch_state.dsv41.model orelse return;
-    if (!m.serves_rows) return flushLiveDsv41(hc, m, why);
-    for (m.seats) |*seat| if (seat.holder == null and seat.req.state != null) {
-        const lent = dsv41_model.lend(m, &seat.req);
-        defer lent.end();
-        flushLiveDsv41(hc, m, why);
-    };
+    Ctrl.flushAll(hc, m, why);
 }
 
 /// The seat a joined request over `prompt` runs (`dsv41_model.takeSeat`), chosen before its lookup: the one whose
@@ -1067,67 +775,25 @@ pub fn flushResident(entry: *@import("../model_registry.zig").LoadedModel, why: 
 /// parks another conversation gives it up with its record's points on SSD: the request may roll its state back to a
 /// prefix the two share, or start it over. With every seat held the request runs unseated, by name in the log.
 pub fn seatRequest(self: *pc.HotPrefixCache, m: *dsv41_model.Model, r: *dsv41_model.Request, prompt: []const u32, has_tools: bool, media_limits: kv_disk_cache.MediaLimits, request_id: u64) void {
-    if (!m.serves_rows or m.seats.len == 0 or r.seat != null or r.state != null) return;
-    var views: [arch_seats.max]arch_seats.View = undefined;
-    const all = seatViews(self, m, prompt, has_tools, media_limits, &views);
-    const i = arch_seats.take(all) orelse
-        return log.info("[dsv41-prefix] every live seat is held ({d}): this request keeps no live record, and its next turn restores from the SSD tier req={d}\n", .{ m.seats.len, request_id });
-    if (all[i].parked and all[i].reach == 0) {
-        const lent = dsv41_model.lend(m, &m.seats[i].req);
-        defer lent.end();
-        flushLiveDsv41(self, m, "another conversation takes the seat");
-    }
-    dsv41_model.takeSeat(m, r, i);
-    r.pending_turn = .{ .asked = prompt.len, .landed = all[i].reach };
+    Ctrl.seatRequest(self, m, r, null, prompt, has_tools, media_limits, request_id);
 }
 
 /// Seat `i`'s record goes when the state it describes is gone (`state`: what the seat's conversation holds now): a
 /// tick that failed freed that state, and the record's points still share its point slots' arrays, which no line
 /// bills. Such a record can serve and flush nothing.
 pub fn dropOrphanRecord(self: *pc.HotPrefixCache, i: usize, state: ?*const model.State) void {
-    const live = &self.arch.dsv41.recs[i];
+    const live = &Adapter.livesOf(self).recs[i];
     if (state) |st| {
         if (st.n > 0 and live.ready and live.state_id == st.id) return;
     } else if (live.points.items.len == 0 and live.tokens.len == 0 and !live.ready) return;
     live.clear(self.allocator);
 }
 
-/// The model's seats as `arch_seats` chooses among them for a request over `prompt`.
-fn seatViews(self: *pc.HotPrefixCache, m: *const dsv41_model.Model, prompt: []const u32, has_tools: bool, media_limits: kv_disk_cache.MediaLimits, views: *[arch_seats.max]arch_seats.View) []const arch_seats.View {
-    for (m.seats, views[0..m.seats.len], 0..) |*st, *v, i| {
-        const live = &self.arch.dsv41.recs[i];
-        v.* = .{ .held = st.holder != null, .parked = st.req.state != null, .used = st.used };
-        if (v.held) continue;
-        dropOrphanRecord(self, i, if (st.req.state) |*state| state else null);
-        const state = &(st.req.state orelse continue);
-        const idx = live.pickIn(state, prompt, has_tools, media_limits.ceilingFor(live.vision_key, live.media_start)) orelse continue;
-        const pos = live.points.items[idx].pos;
-        if (pos >= st.turn.ownFrom(live.pointBelow(st.turn.asked))) v.reach = pos;
-    }
-    return views[0..m.seats.len];
-}
-
 /// Admission takes the room of parked conversations: each one's record reaches SSD and its state is released, the least
 /// recently used first and the one `prompt` continues last, until `want` bytes went or none is parked. The bytes
 /// released.
 pub fn releaseSeats(self: *pc.HotPrefixCache, m: *dsv41_model.Model, want: u64, prompt: []const u32, has_tools: bool, media_limits: kv_disk_cache.MediaLimits) u64 {
-    var views: [arch_seats.max]arch_seats.View = undefined;
-    const spare = arch_seats.take(seatViews(self, m, prompt, has_tools, media_limits, &views));
-    const own: ?usize = if (spare) |i| (if (views[i].reach > 0) i else null) else null;
-    var got: u64 = 0;
-    while (got < want) {
-        for (m.seats, views[0..m.seats.len]) |*st, *v| v.* = .{ .held = st.holder != null, .parked = st.req.state != null, .used = st.used };
-        const i = arch_seats.release(views[0..m.seats.len], own) orelse break;
-        const st = &m.seats[i];
-        got += seatBytes(self, m, i);
-        {
-            const lent = dsv41_model.lend(m, &st.req);
-            defer lent.end();
-            releaseLive(self, m, "admission");
-        }
-        dsv41_model.dropSeat(m, i);
-    }
-    return got;
+    return Ctrl.releaseSeats(self, m, want, prompt, has_tools, media_limits, null);
 }
 
 /// What a parked seat holds: its state's buffers and its record's tokens. The record's points are the state's own slots.
@@ -1135,14 +801,12 @@ fn seatBytes(self: *pc.HotPrefixCache, m: *const dsv41_model.Model, i: usize) u6
     const st = &m.seats[i];
     if (st.holder != null) return 0;
     const state = &(st.req.state orelse return 0);
-    return store.heldBytes(state) + @as(u64, self.arch.dsv41.recs[i].tokens.len) * @sizeOf(u32);
+    return store.heldBytes(state) + @as(u64, Adapter.livesOf(self).recs[i].tokens.len) * @sizeOf(u32);
 }
 
 /// Every parked seat's bytes (`seatBytes`): what the model keeps for its conversations' next turns.
 pub fn seatsBytes(self: *pc.HotPrefixCache, m: *const dsv41_model.Model) u64 {
-    var bytes: u64 = 0;
-    for (0..m.seats.len) |i| bytes += seatBytes(self, m, i);
-    return bytes;
+    return Ctrl.seatsBytes(self, m);
 }
 
 /// Writes the live record's points that are not on SSD yet, while the rows they lean on are still the state's own: all
@@ -1151,20 +815,7 @@ pub fn seatsBytes(self: *pc.HotPrefixCache, m: *const dsv41_model.Model) u64 {
 /// appends to it; a point a later prefill overwrote is no longer in the record. A record with images is written under
 /// its vision key, which hashes the pixels, so only a prompt with the same images restores past the first image row.
 pub fn flushLiveDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, why: []const u8) void {
-    // A joined request with no seat keeps no record: each point went to the tier as it was taken.
-    const live = liveFor(self, m) orelse return;
-    const s = dsv41_model.stateStream(m);
-    const st = (model.currentState(m) catch |e| return log.err("[dsv41-prefix] live record not flushed: {s}\n", .{@errorName(e)})) orelse return;
-    if (self.disk == null or !self.ssd_first or !live.ready or live.state_id != st.id) return;
-    // A pixel key with no boundary proves nothing about where its rows begin (`diskTextLen`).
-    if (live.vision_key != 0 and live.media_start == null) return;
-    const handled = Handled.begin();
-    defer handled.drop();
-    var sw = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
-    const rec: live_points.Record = .{ .tokens = live.tokens, .has_tools = live.has_tools, .vision_key = live.vision_key, .media_start = if (live.media_start) |v| @as(usize, v) else null, .media_chain = live.media_chain, .restored = live.restored_disk, .base = live.base };
-    const f = live_points.flush(FlushCtx{ .m = m, .s = s, .points_hold_state = self.disk.?.points_hold_state }, self, live.points.items, rec, @min(live.tokens.len, st.n), m.cfg.layers, live.quant, s, "[dsv41-prefix]");
-    if (f.points == 0) return;
-    log.info("[dsv41-prefix] live points to SSD ({s}): {d} points to {d}, {d:.2} GB staged, held {d} ms\n", .{ why, f.points, f.top, @as(f64, @floatFromInt(f.bytes)) / 1e9, sw.read() / std.time.ns_per_ms });
+    Ctrl.flushLive(self, m, why);
 }
 
 /// How `flushLiveDsv41` captures a kept point and readies the rows marker the tier indexes it by.
@@ -1179,6 +830,184 @@ const FlushCtx = struct {
 
     pub fn prepare(self: FlushCtx, cache: *KVCache) !void {
         if (!self.points_hold_state) try markRows(cache, self.s);
+    }
+};
+
+/// DeepSeek adapter for `prefix_controller.Controller`.
+const Adapter = struct {
+    pub const Model = State;
+    pub const ConstModel = *const dsv41_model.Model;
+    pub const Request = *dsv41_model.Request;
+    pub const Record = Live;
+    pub const WriteThroughCache = *KVCache;
+    pub const DiskInto = Into;
+    pub const log_tag = "[dsv41-prefix]";
+    pub const require_ssd_first = true;
+    pub const always_release_on_write_through = false;
+
+    pub fn livesOf(hc: *pc.HotPrefixCache) *Lives {
+        if (comptime !prefix_arch.has("dsv41")) unreachable;
+        return &hc.arch.dsv41;
+    }
+
+    pub fn clearLive(live: *Live, hc: *pc.HotPrefixCache, _: State) void {
+        live.clear(hc.allocator);
+    }
+
+    pub fn cleanSeat(hc: *pc.HotPrefixCache, m: ConstModel, i: usize) void {
+        const st = &m.seats[i];
+        dropOrphanRecord(hc, i, if (st.req.state) |*state| state else null);
+    }
+
+    pub fn seatMatch(live: *const Live, m: ConstModel, i: usize, _: ?kv_quant.KVQuantConfig, prompt: []const u32, has_tools: bool, cap: usize) ?usize {
+        const state = &(m.seats[i].req.state orelse return null);
+        const idx = live.pickIn(state, prompt, has_tools, cap) orelse return null;
+        return live.points.items[idx].pos;
+    }
+
+    pub fn lendSeat(m: State, i: usize) @TypeOf(dsv41_model.lend(m, &m.seats[i].req)) {
+        return dsv41_model.lend(m, &m.seats[i].req);
+    }
+
+    pub const takeSeat = dsv41_model.takeSeat;
+    pub const dropSeat = dsv41_model.dropSeat;
+    pub const seatBytes = @import("dsv41_prefix.zig").seatBytes;
+    pub const stateStream = dsv41_model.stateStream;
+    pub const keepLiveCheckpoints = keepLive;
+    pub const restoreFromCheckpoint = restore;
+    pub const resetModel = reset;
+
+    pub fn flushStatePos(live: *const Live, m: State) ?usize {
+        const st = (model.currentState(m) catch |e| {
+            log.err("[dsv41-prefix] live record not flushed: {s}\n", .{@errorName(e)});
+            return null;
+        }) orelse return null;
+        if (!live.ready or live.state_id != st.id) return null;
+        return st.n;
+    }
+
+    pub fn makeFlushCtx(disk: *kv_disk_cache.DiskTier, m: State) FlushCtx {
+        return .{ .m = m, .s = dsv41_model.stateStream(m), .points_hold_state = disk.points_hold_state };
+    }
+
+    pub fn flushQuant(live: *const Live, _: State) kv_quant.KVQuantConfig {
+        return live.quant;
+    }
+
+    pub fn logFlush(why: []const u8, f: prefix_controller.FlushResult) void {
+        log.info("[dsv41-prefix] live points to SSD ({s}): {d} points to {d}, {d:.2} GB staged, held {d} ms\n", .{ why, f.points, f.top, @as(f64, @floatFromInt(f.bytes)) / 1e9, f.elapsed_ns / std.time.ns_per_ms });
+    }
+
+    pub fn prepareWriteThrough(disk: *kv_disk_cache.DiskTier, cache: *KVCache, s: mlx.mlx_stream) !void {
+        if (!disk.points_hold_state) {
+            markRows(cache, s) catch |err| {
+                log.warn("  [disk-cache] DeepSeek prefill write-through rows not marked: {s}\n", .{@errorName(err)});
+                return err;
+            };
+        }
+    }
+
+    pub fn markWrittenOnDisk(live: *Live, _: State, disk: *kv_disk_cache.DiskTier, id: u64) void {
+        live_points.markOnDisk(live.points.items, disk, id);
+    }
+
+    pub fn logWriteThrough(prompt_len: usize, stage: live_points.Stage, w: prefix_controller.WrittenResult) void {
+        // The prefill waits here while the writer's bounded buffer is full: the stall a slow SSD costs.
+        log.info("[dsv41-prefix] restore points to SSD at {d}: {d:.2} GB staged, {s} held {d} ms\n", .{ prompt_len, @as(f64, @floatFromInt(w.bytes)) / 1e9, if (stage == .decode) "decode" else "prefill", w.elapsed_ns / std.time.ns_per_ms });
+    }
+
+    pub fn matchLive(live: *Live, m: State, _: *KVCache, prompt: []const u32, has_tools: bool, cap: usize) ?prefix_controller.LiveMatch {
+        const idx = (live.pick(m, prompt, has_tools, cap) catch |e| {
+            log.err("[dsv41-prefix] no rollback: {s}\n", .{@errorName(e)});
+            return null;
+        }) orelse return null;
+        return .{ .pos = live.points.items[idx].pos, .point_idx = idx };
+    }
+
+    pub fn beforeRollbackFlush(live: *const Live, _: State, prompt: []const u32) void {
+        // A prompt that parts from the last turn inside it prefills from an earlier point: the log says where it left.
+        const shared = prefix_controller.sharedPrefixLen(live.tokens, prompt);
+        if (shared < @min(live.tokens.len, prompt.len)) log.info("[dsv41-prefix] the prompt leaves the last turn's {d} tokens at {d}\n", .{ live.tokens.len, shared });
+    }
+
+    pub fn rollbackCoveredPos(m: State) usize {
+        return if (model.currentState(m) catch null) |st| st.n else 0;
+    }
+
+    pub fn applyRollback(hc: *pc.HotPrefixCache, live: *Live, m: State, match: prefix_controller.LiveMatch, prompt: []const u32) !void {
+        live.rollback(hc.allocator, m, match.point_idx.?, prompt) catch |err| {
+            log.warn("  [dsv41-prefix] live state not rolled back: {s}; a stored point serves\n", .{@errorName(err)});
+            live.clear(hc.allocator);
+            return err;
+        };
+    }
+
+    pub fn onEntryRestored(hc: *pc.HotPrefixCache, m: State, cp: *const SSMCheckpoint, latch: Bridge.Latch) void {
+        restoredAt(m, cp.pos);
+        if (liveFor(hc, m)) |live| live.keepRestored(hc.allocator, m, cp, null) catch latch.drop();
+    }
+
+    pub fn reserveToEnd(m: State, end: usize) !void {
+        const cur = if ((try model.liveSlot(m)).*) |*st| st else return try model.reserveNew(m, end);
+        if (end >= cur.n) try model.reserveFor(m, end) else cur.reach = end;
+    }
+
+    pub fn usesDirectDiskRestore(m: State) bool {
+        return m.onEngine();
+    }
+
+    pub fn planDiskInto(d: *kv_disk_cache.DiskTier, m: State, _: *KVCache, idx: usize, pos: u32, into: *Into) !*kv_disk_cache.DiskTier.PointJob {
+        return @import("dsv41_prefix.zig").planDiskInto(d, m, idx, pos, into);
+    }
+
+    pub const installDisk = @import("dsv41_prefix.zig").installDisk;
+
+    pub fn onDiskRestored(hc: *pc.HotPrefixCache, m: State, entry_id: u64, cp: u32, prompt_len: usize, ns: u64, latch: Bridge.Latch) pc.LookupResult {
+        hc.last_restored_disk_id = entry_id;
+        restoredAt(m, cp);
+        if (liveFor(hc, m)) |live| live.keepRestoredFromState(hc.allocator, m, cp, entry_id) catch latch.drop();
+        log.info("  [disk-cache] restored {d}/{d} tokens from SSD in {d}ms (dsv41@{d})\n", .{ cp, prompt_len, ns / std.time.ns_per_ms, cp });
+        return Bridge.diskLookupResult(entry_id, cp);
+    }
+
+    pub fn logDiskRestoreFailed(err: anyerror) void {
+        log.warn("  [disk-cache] DeepSeek restore failed: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
+    }
+
+    pub fn restoreDiskFallback(
+        hc: *pc.HotPrefixCache,
+        d: *kv_disk_cache.DiskTier,
+        m: State,
+        target_cache: *KVCache,
+        idx: usize,
+        cp_pos: u32,
+        entry_id: u64,
+        prompt_ids: []const u32,
+        refusals: u64,
+        latch: Bridge.Latch,
+        sw: Bridge.Timer,
+    ) ?pc.LookupResult {
+        const s = model.stateStream(m);
+        var cp = d.restoreCheckpointInto(target_cache, idx, cp_pos, snapshotLayers(m), s) catch |err| {
+            log.warn("  [disk-cache] DeepSeek restore failed: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
+            pc.HotPrefixCache.poisonUnreadable(d, idx, err, refusals);
+            target_cache.truncate(0, s) catch {};
+            latch.drop();
+            return null;
+        };
+        defer cp.deinit(d.allocator);
+        restore(m, &cp, prompt_ids) catch |err| {
+            log.warn("  [disk-cache] DeepSeek state not installed: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
+            target_cache.truncate(0, s) catch {};
+            reset(m);
+            latch.drop();
+            return null;
+        };
+        hc.last_restored_disk_id = entry_id;
+        restoredAt(m, cp.pos);
+        if (liveFor(hc, m)) |live| live.keepRestored(hc.allocator, m, &cp, entry_id) catch latch.drop();
+        log.info("  [disk-cache] restored {d}/{d} tokens from SSD in {d}ms (dsv41@{d})\n", .{ cp_pos, prompt_ids.len, sw.read() / std.time.ns_per_ms, cp_pos });
+        return Bridge.diskLookupResult(entry_id, cp_pos);
     }
 };
 
@@ -1299,11 +1128,9 @@ test "thoughtEdgesSurviveTrim: a thought the server trims leaves no point" {
 }
 
 /// Checkpoints one RAM entry or one prefill keeps in memory: each is a full copy of the request's state.
-pub const checkpoint_cap: u32 = 4;
+pub const checkpoint_cap: u32 = prefix_controller.default_checkpoint_cap;
 
-pub fn checkpointMax(global: u32) u32 {
-    return if (global == 0) checkpoint_cap else @min(global, checkpoint_cap);
-}
+pub const checkpointMax = prefix_controller.checkpointMax;
 
 test "dsv41 Live.preparePointSlot preserves rollback anchor when open and writeThroughDsv41 consumes commit metadata on early return" {
     const a = testing.allocator;

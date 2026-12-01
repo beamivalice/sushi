@@ -64,6 +64,7 @@ test {
     _ = @import("arch/chat.zig");
     _ = @import("arch/packs.zig");
     _ = @import("arch/seats.zig");
+    _ = @import("arch/prefix_controller.zig");
     _ = @import("arch/flags.zig");
     _ = @import("help.zig");
     _ = @import("flag_value.zig");

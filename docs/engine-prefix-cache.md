@@ -17,6 +17,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-kv-cache](engine-k
 | `src/scheduler/prefix_ops.zig` | Scheduler-level commit, SSD-only/Cooler `shrinkForCommit` guard (`hc.ram_enabled`), `finalizeSlotStateOnce`, and state release orchestration |
 | `src/ssm_cache.zig` | GDN/SSM checkpoint capture, RAM/disk checkpoint retention, and Qwen4 QSA history auxiliary helpers |
 | `src/live_points.zig` | Live restore-point tracking (`onDisk`, `markOnDisk`, `anyUnflushed`, `write`, `releaseOffGrid`, `flush`) shared by DeepSeek-V4.1 and Hy4-Flash |
+| `src/arch/prefix_controller.zig` | Unified arch-agnostic restore-point & seat prefix controller (`Lives`, `Controller`, `EngineBridge`, pure cursor/point invariants, seat lifecycle, write-through, flush, rollback, and whole/stepped SSD restore `DiskJob`), host-tier tested |
 | `src/kv_disk_cache.zig` | SSD tier struct, public types, lifecycle, and method delegations (`--prefix-cache-disk`) |
 | `src/kv_disk_restore.zig`, `src/kv_disk_persist.zig`, `src/kv_disk_index.zig` | SSD tier focused modules: lookup & restore; commit/chunk/sidecar/ring/held persistence & donor linking; manifest/scan, poisoning & budget/GC/cut |
 | `src/safetensors.zig` | Native Zig safetensors header/tensor reader and writer directly to/from Cooler Metal buffers (`arraysOn` primary) or legacy MLX arrays |
