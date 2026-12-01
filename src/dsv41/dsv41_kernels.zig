@@ -1813,16 +1813,23 @@ const ATTN_NAX_HEAD =
 /// Direct-to-register key fragment load for NAX attention (unpacked `keys` + `comp`): each simdgroup loads only its
 /// own `DS`-channel slice directly into `kf`, avoiding threadgroup staging (`kt`) and 2 threadgroup barriers per tile.
 const ATTN_NAX_LOAD_ROWS =
-    \\  const int src0 = source_row(int(nr0)), src1 = source_row(int(nr0) + 8);
+    \\  auto kv_row = [&](int src) {
+    \\    return src >= 0 ? keys + size_t(src) * D : (src < -1 ? comp + size_t(-2 - src) * D : nullptr);
+    \\  };
+    \\  const auto row0 = kv_row(source_row(int(nr0))), row1 = kv_row(source_row(int(nr0) + 8));
+++ "\n" ++ ATTN_NAX_LOAD_FRAGMENT;
+
+const ATTN_NAX_LOAD_FRAGMENT =
     \\  T kf[QS_CAP][16];
     \\  #pragma clang loop unroll(full)
     \\  for (int ks = 0; ks < QS_CAP; ++ks) {
     \\    if (ks >= QS) break;
     \\    const int kd = d0 + ks * 32 + int(nc0);
-    \\    const metal::vec<T, 4> k0 = (src0 >= 0) ? dsv41_ld4(keys + size_t(src0) * D + kd) : ((src0 != -1) ? dsv41_ld4(comp + size_t(-2 - src0) * D + kd) : metal::vec<T, 4>(T(0)));
-    \\    const metal::vec<T, 4> k1 = (src1 >= 0) ? dsv41_ld4(keys + size_t(src1) * D + kd) : ((src1 != -1) ? dsv41_ld4(comp + size_t(-2 - src1) * D + kd) : metal::vec<T, 4>(T(0)));
-    \\    const metal::vec<T, 4> k2 = (src0 >= 0) ? dsv41_ld4(keys + size_t(src0) * D + kd + 16) : ((src0 != -1) ? dsv41_ld4(comp + size_t(-2 - src0) * D + kd + 16) : metal::vec<T, 4>(T(0)));
-    \\    const metal::vec<T, 4> k3 = (src1 >= 0) ? dsv41_ld4(keys + size_t(src1) * D + kd + 16) : ((src1 != -1) ? dsv41_ld4(comp + size_t(-2 - src1) * D + kd + 16) : metal::vec<T, 4>(T(0)));
+    \\    const auto zero = metal::vec<T, 4>(T(0));
+    \\    const auto k0 = row0 ? dsv41_ld4(row0 + kd) : zero;
+    \\    const auto k1 = row1 ? dsv41_ld4(row1 + kd) : zero;
+    \\    const auto k2 = row0 ? dsv41_ld4(row0 + kd + 16) : zero;
+    \\    const auto k3 = row1 ? dsv41_ld4(row1 + kd + 16) : zero;
     \\    kf[ks][0] = k0[0]; kf[ks][1] = k0[1]; kf[ks][2] = k0[2]; kf[ks][3] = k0[3];
     \\    kf[ks][4] = k1[0]; kf[ks][5] = k1[1]; kf[ks][6] = k1[2]; kf[ks][7] = k1[3];
     \\    kf[ks][8] = k2[0]; kf[ks][9] = k2[1]; kf[ks][10] = k2[2]; kf[ks][11] = k2[3];
@@ -2214,13 +2221,11 @@ fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime
         \\  if (sub == 0) cr[hh] = corr;
         \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\  const float cr0 = cr[int(nr0)], cr1 = cr[int(nr0) + 8];
-        \\  if (metal::simd_any(cr0 != 1.0f || cr1 != 1.0f)) {
-        \\    #pragma clang loop unroll(full)
-        \\    for (int f = 0; f < OF_CAP; ++f) {
-        \\      if (f >= OF) break;
-        \\      o[f * 8 + 0] *= cr0; o[f * 8 + 1] *= cr0; o[f * 8 + 2] *= cr0; o[f * 8 + 3] *= cr0;
-        \\      o[f * 8 + 4] *= cr1; o[f * 8 + 5] *= cr1; o[f * 8 + 6] *= cr1; o[f * 8 + 7] *= cr1;
-        \\    }
+        \\  #pragma clang loop unroll(full)
+        \\  for (int f = 0; f < OF_CAP; ++f) {
+        \\    if (f >= OF) break;
+        \\    o[f * 8 + 0] *= cr0; o[f * 8 + 1] *= cr0; o[f * 8 + 2] *= cr0; o[f * 8 + 3] *= cr0;
+        \\    o[f * 8 + 4] *= cr1; o[f * 8 + 5] *= cr1; o[f * 8 + 6] *= cr1; o[f * 8 + 7] *= cr1;
         \\  }
         \\  const metal::vec<T, 4> ah0 = *(const threadgroup metal::vec<T, 4>*)(t_ph + int(nr0) * PH_STRIDE + int(nc0));
         \\  const metal::vec<T, 4> ah1 = *(const threadgroup metal::vec<T, 4>*)(t_ph + (int(nr0) + 8) * PH_STRIDE + int(nc0));
@@ -2363,20 +2368,11 @@ fn attnDsparkNaxSource(comptime ride: bool) [:0]const u8 {
         \\const short nr0 = dsv41_nax_r(lane, 0), nc0 = dsv41_nax_c(lane, 0);
         \\for (int t0 = 0; t0 < total; t0 += KT) {
         \\  const int t_r0 = t0 + int(nr0), t_r1 = t_r0 + 8;
-        \\  T kf[QS_CAP][16];
-        \\  #pragma clang loop unroll(full)
-        \\  for (int ks = 0; ks < QS_CAP; ++ks) {
-        \\    if (ks >= QS) break;
-        \\    const int kd = d0 + ks * 32 + int(nc0);
-        \\    const metal::vec<T, 4> k0 = (t_r0 < total) ? ((t_r0 < nw) ? dsv41_ld4(win + size_t(t_r0) * D + kd) : dsv41_ld4(blk + size_t(t_r0 - nw) * D + kd)) : metal::vec<T, 4>(T(0));
-        \\    const metal::vec<T, 4> k1 = (t_r1 < total) ? ((t_r1 < nw) ? dsv41_ld4(win + size_t(t_r1) * D + kd) : dsv41_ld4(blk + size_t(t_r1 - nw) * D + kd)) : metal::vec<T, 4>(T(0));
-        \\    const metal::vec<T, 4> k2 = (t_r0 < total) ? ((t_r0 < nw) ? dsv41_ld4(win + size_t(t_r0) * D + kd + 16) : dsv41_ld4(blk + size_t(t_r0 - nw) * D + kd + 16)) : metal::vec<T, 4>(T(0));
-        \\    const metal::vec<T, 4> k3 = (t_r1 < total) ? ((t_r1 < nw) ? dsv41_ld4(win + size_t(t_r1) * D + kd + 16) : dsv41_ld4(blk + size_t(t_r1 - nw) * D + kd + 16)) : metal::vec<T, 4>(T(0));
-        \\    kf[ks][0] = k0[0]; kf[ks][1] = k0[1]; kf[ks][2] = k0[2]; kf[ks][3] = k0[3];
-        \\    kf[ks][4] = k1[0]; kf[ks][5] = k1[1]; kf[ks][6] = k1[2]; kf[ks][7] = k1[3];
-        \\    kf[ks][8] = k2[0]; kf[ks][9] = k2[1]; kf[ks][10] = k2[2]; kf[ks][11] = k2[3];
-        \\    kf[ks][12] = k3[0]; kf[ks][13] = k3[1]; kf[ks][14] = k3[2]; kf[ks][15] = k3[3];
-        \\  }
+        \\  auto kv_row = [&](int t) {
+        \\    return t < nw ? win + size_t(t) * D : (t < total ? blk + size_t(t - nw) * D : nullptr);
+        \\  };
+        \\  const auto row0 = kv_row(t_r0), row1 = kv_row(t_r1);
+    ++ "\n" ++ ATTN_NAX_LOAD_FRAGMENT ++ "\n" ++
         \\  float s[8];
         \\  #pragma clang loop unroll(full)
         \\  for (int i = 0; i < 8; ++i) s[i] = 0.0f;
@@ -2407,13 +2403,11 @@ fn attnDsparkNaxSource(comptime ride: bool) [:0]const u8 {
         \\  if (sub == 0) cr[hh] = corr;
         \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\  const float cr0 = cr[int(nr0)], cr1 = cr[int(nr0) + 8];
-        \\  if (metal::simd_any(cr0 != 1.0f || cr1 != 1.0f)) {
-        \\    #pragma clang loop unroll(full)
-        \\    for (int f = 0; f < OF_CAP; ++f) {
-        \\      if (f >= OF) break;
-        \\      o[f * 8 + 0] *= cr0; o[f * 8 + 1] *= cr0; o[f * 8 + 2] *= cr0; o[f * 8 + 3] *= cr0;
-        \\      o[f * 8 + 4] *= cr1; o[f * 8 + 5] *= cr1; o[f * 8 + 6] *= cr1; o[f * 8 + 7] *= cr1;
-        \\    }
+        \\  #pragma clang loop unroll(full)
+        \\  for (int f = 0; f < OF_CAP; ++f) {
+        \\    if (f >= OF) break;
+        \\    o[f * 8 + 0] *= cr0; o[f * 8 + 1] *= cr0; o[f * 8 + 2] *= cr0; o[f * 8 + 3] *= cr0;
+        \\    o[f * 8 + 4] *= cr1; o[f * 8 + 5] *= cr1; o[f * 8 + 6] *= cr1; o[f * 8 + 7] *= cr1;
         \\  }
         \\  const metal::vec<T, 4> ah0 = *(const threadgroup metal::vec<T, 4>*)(t_ph + int(nr0) * PH_STRIDE + int(nc0));
         \\  const metal::vec<T, 4> ah1 = *(const threadgroup metal::vec<T, 4>*)(t_ph + (int(nr0) + 8) * PH_STRIDE + int(nc0));
