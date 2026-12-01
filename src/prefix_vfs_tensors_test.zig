@@ -338,25 +338,25 @@ const other_kinds = [_]KindSpec{
 
 test "tensor files on the vfs: every chunk kind equals what the tier's safetensors path writes and loads" {
     for (chunk_kinds) |spec| expectKindMatchesTier(spec, false) catch |e| {
-        std.debug.print("kind: {s}: {s}\n", .{ spec.name, @errorName(e) });
+        if (e != error.SkipZigTest) std.debug.print("kind: {s}: {s}\n", .{ spec.name, @errorName(e) });
         return e;
     };
 }
 
 test "tensor files on the vfs: points, segments, rings, histories and sidecars equal what the tier writes and loads" {
     for (other_kinds) |spec| expectKindMatchesTier(spec, false) catch |e| {
-        std.debug.print("kind: {s}: {s}\n", .{ spec.name, @errorName(e) });
+        if (e != error.SkipZigTest) std.debug.print("kind: {s}: {s}\n", .{ spec.name, @errorName(e) });
         return e;
     };
 }
 
 test "tensor files on the vfs: lazy strided slices, as the tier stages them, equal what the tier writes" {
     for (chunk_kinds[0..6]) |spec| expectKindMatchesTier(spec, true) catch |e| {
-        std.debug.print("kind: {s}: {s}\n", .{ spec.name, @errorName(e) });
+        if (e != error.SkipZigTest) std.debug.print("kind: {s}: {s}\n", .{ spec.name, @errorName(e) });
         return e;
     };
     for ([_]usize{ 3, 5 }) |i| expectKindMatchesTier(other_kinds[i], true) catch |e| {
-        std.debug.print("kind: {s}: {s}\n", .{ other_kinds[i].name, @errorName(e) });
+        if (e != error.SkipZigTest) std.debug.print("kind: {s}: {s}\n", .{ other_kinds[i].name, @errorName(e) });
         return e;
     };
 }
@@ -512,7 +512,7 @@ test "tensor files on the vfs: every row-mapped kind rewritten with more rows st
         } else false;
         if (!mapped) continue;
         for ([_]u64{ 1, 200, 256, 300 }) |drop| expectKindGrowth(spec, drop) catch |e| {
-            std.debug.print("kind: {s}, drop {d}: {s}\n", .{ spec.name, drop, @errorName(e) });
+            if (e != error.SkipZigTest) std.debug.print("kind: {s}, drop {d}: {s}\n", .{ spec.name, drop, @errorName(e) });
             return e;
         };
     }
