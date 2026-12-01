@@ -5,6 +5,8 @@
 const std = @import("std");
 const mlx = @import("mlx_host").mlx;
 const host_side = @import("host_side.zig");
+const device = @import("device.zig");
+const policy = @import("policy.zig");
 const log = @import("mlx_host").log;
 const exl3 = @import("expert_exl3.zig");
 const codebook_tables = @import("codebook_tables.zig");
@@ -985,16 +987,8 @@ fn typedOut(alloc: std.mem.Allocator, rows: c_int, dim: c_int, dtype: mlx.mlx_dt
     return .{ .shape = try alloc.dupe(c_int, &.{ rows, dim }), .dtype = dtype };
 }
 
-fn sharedPairNsplit(in_dim: c_int) c_int {
-    if (@rem(in_dim, 4 * 128) == 0) return 4;
-    if (@rem(in_dim, 2 * 128) == 0) return 2;
-    return 1;
-}
-
 pub fn sharedDownNsplit(in_dim: c_int) c_int {
-    if (@rem(in_dim, 4 * 16) == 0) return 4;
-    if (@rem(in_dim, 2 * 16) == 0) return 2;
-    return 1;
+    return policy.sharedDownNsplit(in_dim);
 }
 
 fn sharedNaxInts(alloc: std.mem.Allocator, in_dim: c_int, out_dim: c_int, rows: c_int, nsplit: c_int, n: c_int) ![]const fuse.IntArg {
@@ -1028,12 +1022,30 @@ fn sharedNaxDownBody(alloc: std.mem.Allocator) ![]const u8 {
     return std.mem.concat(alloc, u8, &.{ "typedef bfloat16_t OutT;\n", s0 });
 }
 
+fn sharedHasScales(se: SharedExpert) bool {
+    return se.bank.gate.suh.ctx != null and se.bank.up.suh.ctx != null and se.bank.down.suh.ctx != null;
+}
+
+fn raggedGeometry(rb: *const Ragged, topk: c_int) policy.Geometry {
+    return .{ .hidden = rb.hidden, .inter = rb.inter, .topk = topk, .tile_major = rb.tile_major, .prefill_only = rb.prefill_only };
+}
+
+fn raggedOverrides() policy.Overrides {
+    return .{
+        .prepared = prepared_force,
+        .group = group_force,
+        .gated_fold = gated_fold_mode_override,
+        .funnel_off = kernels.funnelOff(),
+        .shared_nax_off = shared_nax_off,
+        .gemm_nax_failed = kernels.gemm_nax_failed,
+        .shared_first = fused_shared_first,
+    };
+}
+
 /// Multi-row NAX shared expert: matmul2d(16, 32, 16) computes 3..16 rows in one weight pass, avoiding
 /// redundant shared-expert weight walks on DSpark verify and prompt-lookup copy-draft rounds.
 fn sharedNaxActive(rows: c_int, rb: *const Ragged, se: SharedExpert) bool {
-    return kernels.gemmNaxOn() and !shared_nax_off and rows >= 3 and rows <= project_rows.NAX_ROWS_MAX and
-        rb.inter >= 512 and @rem(rb.inter, 128) == 0 and @rem(rb.hidden, 128) == 0 and
-        se.bank.gate.suh.ctx != null and se.bank.up.suh.ctx != null and se.bank.down.suh.ctx != null;
+    return policy.sharedNaxActive(raggedGeometry(rb, 0), rows, device.current(), sharedHasScales(se), raggedOverrides());
 }
 
 fn outs1(alloc: std.mem.Allocator, a: fuse.Out) ![]const fuse.Out {
@@ -1088,10 +1100,7 @@ fn sharedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8) !fu
     const tile_pairs = k.coop and rows == 1;
     // Rows a shared-expert weight walk serves at once: threes fit the narrow verify widths, pairs the wide copies
     // (fours slowed an eight-row forward); every row keeps its one-row bytes.
-    const span: c_int = switch (rows) {
-        3, 5, 6 => 3,
-        else => 2,
-    };
+    const span: c_int = policy.sharedRowsSpan(rows);
     const groups = if (grouped_rows) @divTrunc(rows + span - 1, span) else rows;
     const pair_tiles = @divExact(k.inter, 16);
     const down_tiles = @divExact(k.hidden, 16);
@@ -1470,23 +1479,25 @@ pub fn moeDecodeClampedSharedFusedExpand(s: mlx.mlx_stream, x: mlx.mlx_array, rb
 
 /// `moeDecodeClampedSharedFusedExpand` that also keeps the chain's down planes in `keep`.
 pub fn moeDecodeClampedSharedFusedKeep(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, se: SharedExpert, limit: c_int, expand: ?StreamExpand, keep: ?*Kept) !?mlx.mlx_array {
-    if (rb.prefill_only or !preparedOn(rb) or mlx.mlx_array_dtype(x) != .bfloat16 or topk < 1 or topk > kernels.REDUCE_MAX_TOPK - 1) return null;
-    if (rb.tile_major and !kernels.gemvLayout(1).funnel) return null;
+    const geo = raggedGeometry(rb, topk);
+    const ov = raggedOverrides();
+    if (topk < 1 or !policy.modeAdmitsBank(.ungated_fused, geo, ov) or mlx.mlx_array_dtype(x) != .bfloat16) return null;
     const rows = mlx.getShape(x)[0];
     const sr = sharedRate(se, rb, @intCast(rows)) orelse return null;
     const nslots: c_int = @intCast(mlx.mlx_array_size(slots));
+    const dp = policy.decodePolicy(.ungated_fused, geo, rows, nslots, device.current(), sharedHasScales(se), ov);
+    if (!dp.eligible) return null;
     var pc: [max_groups]RateClass = undefined;
     var dc: [max_groups]RateClass = undefined;
     const pair = classesOf(rb, false, &pc);
     const downs = classesOf(rb, true, &dc);
     logEngaged(.decode, rb, pair.len, downs.len);
-    const group = groupFor(@intCast(rows), @intCast(nslots));
+    const group = dp.group;
     if (group > 0) kernels.logGroupedEngaged(group);
-    const layout = kernels.gemvLayout(@divExact(rb.inter, 16));
-    const down_layout = kernels.gemvLayout(@divExact(rb.hidden, 16));
-    const shared_nax = sharedNaxActive(rows, rb, se);
-    const shared_pair_nsplit: c_int = if (shared_nax) sharedPairNsplit(rb.hidden) else 1;
-    const shared_down_nsplit: c_int = if (shared_nax) sharedDownNsplit(rb.inter) else 1;
+    const layout = dp.pair_base_layout;
+    const shared_nax = dp.shared_nax;
+    const shared_pair_nsplit = dp.shared_pair_nsplit;
+    const shared_down_nsplit = dp.shared_down_nsplit;
     var key: FuseKey = .{
         .stage = .prep,
         .nslots = nslots,
@@ -1505,7 +1516,7 @@ pub fn moeDecodeClampedSharedFusedKeep(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
         .sdec = se.dec,
         .sn = sr.n,
         .coop = false,
-        .b_first = fused_shared_first orelse true,
+        .b_first = dp.shared_first,
         .shared_nax = shared_nax,
         .shared_nsplit = shared_pair_nsplit,
     };
@@ -1519,7 +1530,7 @@ pub fn moeDecodeClampedSharedFusedKeep(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
     const sxu = try getOut(prep_ov, 2);
     defer _ = mlx.mlx_array_free(sxu);
 
-    const pair_layout = kernels.groupedLayout(layout, group);
+    const pair_layout = dp.pair_layout;
     key.stage = .pair;
     key.group = group;
     key.tiles = pair_layout.tiles;
@@ -1555,7 +1566,7 @@ pub fn moeDecodeClampedSharedFusedKeep(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
     const smid = try getOut(mid_ov, 1);
     defer _ = mlx.mlx_array_free(smid);
 
-    const dn_layout = kernels.groupedLayout(down_layout, group);
+    const dn_layout = dp.down_layout;
     key.stage = .down;
     key.group = group;
     key.tiles = dn_layout.tiles;
@@ -1584,12 +1595,15 @@ pub fn moeDecodeClampedSharedFusedKeep(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
 /// the bytes of the whole chain over `slots`, as a pick's plane depends on its expert and its row's input only.
 /// Null where the whole chain would not have been this one.
 pub fn moeDecodeClampedSharedRedo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, host_slots: []const u16, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, se: SharedExpert, limit: c_int, kept: Kept, bad: []const u32) !?mlx.mlx_array {
-    if (kept.down.ctx == null or bad.len == 0 or rb.prefill_only or !preparedOn(rb) or mlx.mlx_array_dtype(x) != .bfloat16 or topk < 1 or topk > kernels.REDUCE_MAX_TOPK - 1) return null;
-    if (rb.tile_major and !kernels.gemvLayout(1).funnel) return null;
+    const geo = raggedGeometry(rb, topk);
+    const ov = raggedOverrides();
+    if (kept.down.ctx == null or bad.len == 0 or topk < 1 or !policy.modeAdmitsBank(.ungated_fused, geo, ov) or mlx.mlx_array_dtype(x) != .bfloat16) return null;
     const rows = mlx.getShape(x)[0];
     const n = host_slots.len;
     const max_slots = kernels.DECODE_ROWS_MAX * @as(usize, @intCast(kernels.REDUCE_MAX_TOPK));
     if (n != @as(usize, @intCast(rows * topk)) or n > max_slots or bad.len > n or mlx.mlx_array_size(kept.down) != n * @as(usize, @intCast(rb.hidden))) return null;
+    const dp = policy.decodePolicy(.ungated_fused, geo, rows, @intCast(n), device.current(), sharedHasScales(se), ov);
+    if (!dp.eligible) return null;
     var pc: [max_groups]RateClass = undefined;
     var dc: [max_groups]RateClass = undefined;
     const pair = classesOf(rb, false, &pc);
@@ -1627,15 +1641,11 @@ pub fn moeDecodeClampedSharedRedo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *cons
 
 // ---- Qwen's shared expert inside the decode chain ----
 
-pub const GatedFoldMode = enum { fused, down_prep, both_prep, split_down_prep };
+pub const GatedFoldMode = policy.GatedFoldMode;
 pub var gated_fold_mode_override: ?GatedFoldMode = null;
 
 fn gatedFoldModeFor(rb: *const Ragged, rows: c_int) GatedFoldMode {
-    if (@rem(rb.hidden, 128) != 0 or @rem(rb.inter, 128) != 0) return .fused;
-    if (gated_fold_mode_override) |m| return m;
-    // At rows == 1, splitting gate/up onto grid.z inside the pair kernel saves the extra pair_prepare barrier;
-    // at rows >= 2, preparing once per slot in pair_prepare beats self-prep on every verify width.
-    return if (rows == 1) .split_down_prep else .both_prep;
+    return policy.gatedFoldMode(raggedGeometry(rb, 0), rows, raggedOverrides());
 }
 
 const GatedFoldKey = struct {
@@ -1744,31 +1754,35 @@ fn gatedStage(k_in: GatedFoldKey) !*const FusedStage {
     return gated_stages.getPtr(k).?;
 }
 
-/// `moeRagged`'s decode chain with the gated shared expert `sh` riding its pair and down launches, for one to eight rows
+/// `moeRagged`'s decode chain with the gated shared expert `sh` riding its pair and down launches, for one to sixteen rows
 /// of `x` [1, rows, hidden]: the routed sum plus `sigmoid(gate) * shared`, bf16, in `x`'s shape. `gate` [rows] is the
 /// shared-expert gate's bf16 logit unless `sh.logit` names its bank. Null where the chain or the riders do not serve the
 /// inputs (the prepared chain, a prefill-only bank); nothing has run then.
 pub fn moeGatedSharedFolded(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, sh: riders.Shared, gate: ?mlx.mlx_array) !?mlx.mlx_array {
-    if (!mlx.streamIsGpu(s) or rb.prefill_only or preparedOn(rb)) return null;
-    if (rb.tile_major and !kernels.gemvLayout(1).funnel) return null;
+    const ov = raggedOverrides();
+    if (!mlx.streamIsGpu(s) or !policy.modeAdmitsBank(.gated_rider, raggedGeometry(rb, 0), ov)) return null;
     const route = riders.Routing.of(x, inds, scores) orelse return null;
+    const dp = policy.decodePolicy(.gated_rider, raggedGeometry(rb, route.topk), route.rows, route.rows * route.topk, device.current(), false, ov);
+    if (!dp.eligible) return null;
     const hidden = mlx.getShape(x)[2];
     if (hidden != rb.hidden) return null;
     const geo = riders.geometry(sh, hidden, route.rows) orelse return null;
-    return gatedFold(s, x, rb, inds, scores, dec, sh, gate, route, geo);
+    return gatedFold(s, x, rb, inds, scores, dec, sh, gate, route, geo, dp);
 }
 
 /// `moeGatedSharedFolded` with the shared expert's geometry given: `geo` is `riders_gated.geometry(sh, hidden, rows)`
 /// for this `sh`, hidden width and row count, read once at load. One that does not fit `x` or `sh` gives null.
 pub fn moeGatedSharedFoldedGeo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, sh: riders.Shared, gate: ?mlx.mlx_array, geo: *const riders.Geometry) !?mlx.mlx_array {
-    if (!mlx.streamIsGpu(s) or rb.prefill_only or preparedOn(rb)) return null;
-    if (rb.tile_major and !kernels.gemvLayout(1).funnel) return null;
+    const ov = raggedOverrides();
+    if (!mlx.streamIsGpu(s) or !policy.modeAdmitsBank(.gated_rider, raggedGeometry(rb, 0), ov)) return null;
     const route = riders.Routing.of(x, inds, scores) orelse return null;
+    const dp = policy.decodePolicy(.gated_rider, raggedGeometry(rb, route.topk), route.rows, route.rows * route.topk, device.current(), false, ov);
+    if (!dp.eligible) return null;
     if (geo.hidden != rb.hidden or mlx.getShape(x)[2] != rb.hidden or !riders.geometryFits(geo.*, sh)) return null;
-    return gatedFold(s, x, rb, inds, scores, dec, sh, gate, route, geo.*);
+    return gatedFold(s, x, rb, inds, scores, dec, sh, gate, route, geo.*, dp);
 }
 
-fn gatedFold(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, sh: riders.Shared, gate: ?mlx.mlx_array, route: riders.Routing, geo: riders.Geometry) !?mlx.mlx_array {
+fn gatedFold(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, sh: riders.Shared, gate: ?mlx.mlx_array, route: riders.Routing, geo: riders.Geometry, dp: policy.DecodePolicy) !?mlx.mlx_array {
     const rows = route.rows;
     const topk = route.topk;
     const hidden = rb.hidden;
@@ -1799,19 +1813,18 @@ fn gatedFold(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.m
     defer _ = mlx.mlx_array_free(sc);
     try mlx.check(mlx.mlx_reshape(&sc, scores, &[_]c_int{nslots}, 1, s));
 
-    const mode = gatedFoldModeFor(rb, rows);
-    const pair_kind: Kind = switch (mode) {
-        .fused, .down_prep => .pair,
-        .both_prep => .pair_prepared,
-        .split_down_prep => .pair_split,
+    const pair_kind: Kind = switch (dp.pair_kind) {
+        .fused => .pair,
+        .prepared => .pair_prepared,
+        .split => .pair_split,
     };
-    const down_kind: Kind = switch (mode) {
+    const down_kind: Kind = switch (dp.down_kind) {
         .fused => .down,
-        .down_prep, .both_prep, .split_down_prep => .down_prepared,
+        .prepared => .down_prepared,
     };
     var launches: usize = 3;
 
-    const pair_layout = kernels.gemvLayout(@divExact(rb.inter, 16));
+    const pair_layout = dp.pair_base_layout;
     var key: GatedFoldKey = .{
         .kind = pair_kind,
         .rows = rows,
@@ -1829,7 +1842,7 @@ fn gatedFold(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.m
         .classes = std.mem.zeroes([max_groups]RateClass),
         .class_count = pair_classes.len,
         .dec = kernels.activeDecode(),
-        .b_first = fused_shared_first orelse false,
+        .b_first = dp.shared_first,
     };
     @memcpy(key.classes[0..pair_classes.len], pair_classes);
     const pair_stage = try gatedStage(key);
@@ -1863,7 +1876,7 @@ fn gatedFold(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.m
         _ = mlx.mlx_array_free(l);
     };
 
-    const down_layout = kernels.gemvLayout(@divExact(rb.hidden, 16));
+    const down_layout = dp.down_base_layout;
     key.kind = down_kind;
     key.logit = false;
     key.funnel = down_layout.funnel;
@@ -1907,29 +1920,16 @@ fn gatedFold(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.m
     return out;
 }
 
-/// Whether a decode chain prepares its inputs once per slot, at DeepSeek's geometry: a threadgroup of the fused chain
-/// otherwise re-derives its slice of the input and of the SwiGLU mid, which the two extra dispatches cost less than.
-/// Kept false for Flash-Next (2560, 640) so Qwen's `moeGatedSharedFolded` stays engaged and runs its prepared chain
-/// inside `gatedFold` with the shared expert riding.
 fn preparedOn(rb: *const Ragged) bool {
-    if (prepared_force) |v| return v;
-    return rb.hidden == 5120 and rb.inter >= 512 and @rem(rb.inter, 128) == 0;
+    return policy.ungatedFusedPrepared(raggedGeometry(rb, 0), raggedOverrides());
 }
 
-/// `preparedOn` for standalone `moeDecodeClamped`: enables prepared decode for DeepSeek (including TP2-sharded
-/// `inter >= 512`), Flash-Next (2560x640, where preparing `pair` + `mid` once per slot eliminates 80x redundant mid
-/// work and splits gate/up onto `grid.z`), and multi-row Hy4-scale MoEs (`hidden >= 1536, inter >= 1536`, multiples of 128).
 fn preparedOnRows(rb: *const Ragged, rows: c_int) bool {
-    if (prepared_force) |v| return v;
-    if (rb.hidden == 5120 and rb.inter >= 512 and @rem(rb.inter, 128) == 0) return true;
-    if (rb.hidden == 2560 and rb.inter == 640) return true;
-    return rows >= 2 and rb.hidden >= 1536 and rb.inter >= 1536 and @rem(rb.hidden, 128) == 0 and @rem(rb.inter, 128) == 0;
+    return policy.standalonePrepared(raggedGeometry(rb, 0), rows, raggedOverrides());
 }
 
-/// Whether a prepared multi-row decode chain engages `group = 2` expert deduplication.
-/// Flash-Next's 512-expert pool has too little overlap across rows for grouping to pay.
 fn groupedOn(rb: *const Ragged) bool {
-    return !(rb.hidden == 2560 and rb.inter == 640);
+    return policy.groupedEligible(raggedGeometry(rb, 0));
 }
 
 var engaged: [2]bool = @splat(false);
@@ -1952,15 +1952,6 @@ pub var prepared_force: ?bool = null;
 /// Test arm of the expert grouping: null follows the policy, 0 forces one threadgroup per slot, a bucket forces it.
 pub var group_force: ?c_int = null;
 
-/// Member bucket of a verify chain whose slots share experts: pairs, so one threadgroup decodes an expert once for two
-/// rows and still carries two output tiles; wider buckets halve the tiles per threadgroup and lost at 5 rows and up.
-/// 0 keeps one threadgroup per slot.
-fn groupFor(rows: usize, nslots: usize) c_int {
-    if (rows < 2 or nslots > @as(usize, @intCast(kernels.DECODE_GROUP_MAX_SLOTS)) or !kernels.gemvLayout(1).funnel) return 0;
-    if (group_force) |g| return g;
-    return kernels.GROUP_BUCKETS[0];
-}
-
 var prepared_engaged: bool = false;
 
 /// Routed SwiGLU over decode or verify rows `x` [rows, hidden] for flat u32 `slots` and `scores`
@@ -1974,18 +1965,23 @@ pub fn moeDecode(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: 
 /// `moeDecode` with the SwiGLU clamped at `limit` (0: none).
 pub fn moeDecodeClamped(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, shared: ?mlx.mlx_array, gate: ?mlx.mlx_array, limit: c_int) !mlx.mlx_array {
     if (rb.prefill_only) return error.Exl3SplitBankIsPrefillOnly;
-    if (rb.tile_major and !kernels.gemvLayout(1).funnel) return error.Exl3TileMajorNeedsFunnel;
+    const geo = raggedGeometry(rb, topk);
+    const ov = raggedOverrides();
+    if (!policy.tileMajorAdmitted(geo, ov.funnel_off)) return error.Exl3TileMajorNeedsFunnel;
     const rows = mlx.getShape(x)[0];
     var pc: [max_groups]RateClass = undefined;
     var dc: [max_groups]RateClass = undefined;
     const pair = classesOf(rb, false, &pc);
     const downs = classesOf(rb, true, &dc);
     logEngaged(.decode, rb, pair.len, downs.len);
-    const prepared = preparedOnRows(rb, rows);
-    const group = if (prepared and (groupedOn(rb) or group_force != null)) groupFor(@intCast(rows), @intCast(mlx.mlx_array_size(slots))) else 0;
+    const need_slots = policy.standalonePrepared(geo, rows, ov);
+    const nslots: c_int = if (need_slots) @intCast(mlx.mlx_array_size(slots)) else 0;
+    const dp = policy.decodePolicy(.none, geo, rows, nslots, device.current(), false, ov);
+    const prepared = dp.prepared;
+    const group = dp.group;
     if (group > 0) kernels.logGroupedEngaged(group);
     const inner = if (prepared) blk: {
-        const prep = try kernels.pairPrepare(s, x, rb.suh[0], rb.suh[1], slots, rb.hidden, @intCast(mlx.mlx_array_size(slots)), topk);
+        const prep = try kernels.pairPrepare(s, x, rb.suh[0], rb.suh[1], slots, rb.hidden, nslots, topk);
         defer _ = mlx.mlx_array_free(prep);
         break :blk try pairPreparedMixed(s, prep, rb, slots, topk, pair, group);
     } else try pairMixed(s, x, rb, slots, topk, pair);
@@ -5824,4 +5820,46 @@ test "exl3 rate groups: Flash-Next standalone prepared policy keeps gatedFold ac
     try t.expect(!preparedOnRows(&hy4, 1));
     try t.expect(preparedOnRows(&hy4, 2));
     try t.expect(groupedOn(&hy4));
+}
+
+test "exl3 rate groups: 2560x640 ungated fused decode skips group=2 just like standalone decode" {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    defer kernels.setDecodeParams(.mul1);
+    defer {
+        prepared_force = null;
+        group_force = null;
+        fused_shared_first = null;
+        shared_nax_off = false;
+        kernels.grouped_widest = 0;
+    }
+    prepared_force = true;
+    shared_nax_off = true;
+    const rates = [_][3]u32{.{ 32, 32, 32 }};
+    const experts = [_]u32{4};
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var f = try sharedLayer(arena.allocator(), s, 2560, 640, &rates, &experts, 2, 0x2560);
+    defer f.deinit();
+    var se = try sharedOf(&f);
+    defer freeBank(&se.bank);
+    try f.redraw(arena.allocator(), 4, 400, null, 0x2561);
+    const xb = try cast(s, f.x, .bfloat16);
+    defer _ = mlx.mlx_array_free(xb);
+
+    // Standalone decode skips default group=2 on 2560x640 even when prepared.
+    kernels.setDecodeParams(.{ .codebook = .pair1, .window = .w16 });
+    kernels.grouped_widest = 0;
+    const y_none = try moeDecodeClamped(s, xb, &f.rb, f.slots, f.scores, f.topk(), .bfloat16, null, null, 10);
+    defer _ = mlx.mlx_array_free(y_none);
+    try mlx.check(mlx.mlx_array_eval(y_none));
+    try t.expectEqual(@as(c_int, 0), kernels.grouped_widest);
+
+    // Ungated fused decode must agree: default group=0 on 2560x640 unless group_force overrides it.
+    kernels.grouped_widest = 0;
+    const y_fused = (try moeDecodeClampedSharedFused(s, xb, &f.rb, f.slots, f.scores, f.topk(), .bfloat16, se, 10)) orelse return error.TestUnexpectedResult;
+    defer _ = mlx.mlx_array_free(y_fused);
+    try mlx.check(mlx.mlx_array_eval(y_fused));
+    try t.expectEqual(@as(c_int, 0), kernels.grouped_widest);
 }

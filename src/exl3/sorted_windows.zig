@@ -4,6 +4,7 @@ const mlx = @import("mlx_host").mlx;
 const host_side = @import("host_side.zig");
 const std = @import("std");
 const kernels = @import("expert_exl3_kernels.zig");
+const policy = @import("policy.zig");
 
 pub const GpuWindowTable = struct { table: kernels.WindowTable, inverse: mlx.mlx_array };
 
@@ -39,7 +40,7 @@ var gpu_window_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gpu_window_engaged: bool = false;
 
 /// One thread per expert, in one threadgroup.
-pub const GPU_WINDOW_MAX_EXPERTS: c_int = 512;
+pub const GPU_WINDOW_MAX_EXPERTS: c_int = policy.GPU_WINDOW_MAX_EXPERTS;
 
 pub fn buildGpuWindowTable(s: mlx.mlx_stream, eids: mlx.mlx_array, order: mlx.mlx_array, n: c_int, win: c_int, experts: c_int) !GpuWindowTable {
     if (experts < 1 or experts > GPU_WINDOW_MAX_EXPERTS or win < 1 or n < 1) return error.BadExl3Shape;
@@ -183,9 +184,7 @@ pub fn finishSortedInverse(s: mlx.mlx_stream, inner: mlx.mlx_array, inverse: mlx
 
 /// The GPU window metadata and the inverse-indexed finish, at the two served geometries (MiMo, Flash-Next).
 pub fn gpuWindowPrefillOn(hidden: c_int, inter: c_int, experts: c_int, topk: c_int) bool {
-    if (experts < 1) return false;
-    return (hidden == 4096 and inter == 2048 and experts <= 256 and topk == 8) or
-        (hidden == 2560 and inter == 640 and experts <= GPU_WINDOW_MAX_EXPERTS and topk == 10);
+    return policy.gpuWindowPrefillOn(.{ .hidden = hidden, .inter = inter, .experts = experts, .topk = topk });
 }
 
 test "exl3 GPU window metadata has a routing-independent capacity" {

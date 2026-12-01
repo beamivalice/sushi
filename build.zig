@@ -219,6 +219,32 @@ pub fn build(b: *std.Build) void {
             }
         }
     }
+    // Pure, MLX-free host-tier coverage of `src/exl3/policy.zig` under `zig build test-host`
+    // (on `zig build test`, `test-exl3-format` already runs it, so it stays off `test_step` and `runs.plan`).
+    if (runs.isSelected("test-host", .{ null, null, null })) if (exl3PolicyHostFilters(b, test_filter)) |policy_filters| {
+        const policy_host_mod = b.createModule(.{
+            .root_source_file = b.path("src/exl3/policy.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        linkApple(policy_host_mod, macos_sdk_frameworks);
+        const policy_host_tests = b.addTest(.{
+            .name = "test-exl3-policy-host",
+            .root_module = policy_host_mod,
+            .filters = policy_filters,
+            .test_runner = testRunner(b),
+            .max_rss = 1 * gib,
+        });
+        const run_policy_host = b.addRunArtifact(policy_host_tests);
+        runEveryTime(run_policy_host);
+        run_policy_host.setName("run test-exl3-policy-host");
+        run_policy_host.addArg("--env=SUSHI_TEST_STEP=test-exl3-policy-host");
+        if (test_log) |path| run_policy_host.addArg(b.fmt("--env=SUSHI_TEST_LOG={s}", .{path}));
+        run_policy_host.step.max_rss = host_run_gib * gib;
+        test_host_step.dependOn(&run_policy_host.step);
+        if (test_filter == null) test_host_step.dependOn(countGuard(b, count_guard, policy_host_tests));
+    };
     const ScheduledRun = struct { run: *std.Build.Step.Run, weight: u16 };
     var scheduled_runs: std.ArrayList(ScheduledRun) = .empty;
     var count_guards: std.ArrayList(*std.Build.Step) = .empty;
@@ -397,6 +423,19 @@ fn sushibarFilters(b: *std.Build, user: ?[]const []const u8) ?[]const []const u8
     var names: std.ArrayList([]const u8) = .empty;
     appendTestNames(b, &names, "sushibar_main", source);
     const filters = user orelse return &.{"sushibar_main.test."};
+    var out: std.ArrayList([]const u8) = .empty;
+    for (names.items) |name| if (selectedByUser(filters, name)) out.append(b.allocator, nameFilter(name, names.items, filters)) catch @panic("OOM");
+    return if (out.items.len == 0) null else out.items;
+}
+
+/// Filters for the MLX-free `src/exl3/policy.zig` host-tier test binary; null when the user's filter selects none.
+fn exl3PolicyHostFilters(b: *std.Build, user: ?[]const []const u8) ?[]const []const u8 {
+    const path = "src/exl3/policy.zig";
+    const source = buildRootHandle(b).readFileAlloc(b.graph.io, path, b.allocator, .limited(16 << 20)) catch |e| std.debug.panic("{s}: {t}", .{ path, e });
+    b.dependOnFileContents(b.path(path));
+    var names: std.ArrayList([]const u8) = .empty;
+    appendTestNames(b, &names, "policy", source);
+    const filters = user orelse return &.{"policy.test."};
     var out: std.ArrayList([]const u8) = .empty;
     for (names.items) |name| if (selectedByUser(filters, name)) out.append(b.allocator, nameFilter(name, names.items, filters)) catch @panic("OOM");
     return if (out.items.len == 0) null else out.items;
@@ -1414,7 +1453,7 @@ const exl3_test_bins = [_]Exl3Bin{
         },
     },
     .{ .area = "trunk", .compile_gib = 2, .run_gib = 8, .cut = true, .weight = 35, .files = &.{ "linear", "trunk", "trunk_gemm" } },
-    .{ .area = "format", .compile_gib = 2, .run_gib = 2, .metallib = false, .weight = 5, .files = &.{ "root", "device", "kernel_source", "codebook_tables", "side_cache", "layout", "pack" } },
+    .{ .area = "format", .compile_gib = 2, .run_gib = 2, .metallib = false, .weight = 5, .files = &.{ "root", "device", "policy", "kernel_source", "codebook_tables", "side_cache", "layout", "pack" } },
 };
 
 const Exl3Bin = struct {
@@ -1706,6 +1745,15 @@ const TestRuns = struct {
         return false;
     }
 
+    fn isSelected(self: *const TestRuns, name: []const u8, groups: [3]?[]const u8) bool {
+        for (self.skip) |s| if (std.mem.eql(u8, s, name)) return false;
+        if (self.only.len > 0) {
+            for (self.only) |s| if (matchesStep(name, groups, s)) return true;
+            return false;
+        }
+        return true;
+    }
+
     /// The run step `name` of `compile` with `env` set, or null when `-Dtest-skip-step` names it. Its RSS bound for
     /// `--maxrss` is `run_gib` (Metal is not in RSS, so it is generous); a step that can load the Qwen cut holds
     /// `cut_run_gib` under `-Dfixture-cut=true`, and without it its runner refuses QWEN4_TEST_MODEL.
@@ -1726,10 +1774,7 @@ const TestRuns = struct {
         if (holds_cut) all.append(b.allocator, .{ "SUSHI_TEST_FIXTURE_CUT", if (self.fixture_cut) "1" else "0" }) catch @panic("OOM");
         self.plan.append(b.allocator, .{ .step = name, .binary = b.fmt("tests/{s}", .{compile.name}), .metallib = uses_metallib, .env = all.items }) catch @panic("OOM");
         self.plan_groups.append(b.allocator, groups) catch @panic("OOM");
-        for (self.skip) |s| if (std.mem.eql(u8, s, name)) return null;
-        if (self.only.len > 0) for (self.only) |s| {
-            if (matchesStep(name, groups, s)) break;
-        } else return null;
+        if (!self.isSelected(name, groups)) return null;
         const run = b.addRunArtifact(compile);
         runEveryTime(run);
         run.setName(b.fmt("run {s}", .{name}));
@@ -2204,6 +2249,16 @@ test "split steps claim listed files while .rest claims the rest, and -Dtest-ste
     try std.testing.expect(TestRuns.matchesStep("cooler-requests-fault-spec", .{ "cooler-requests-fault", "test-cooler-requests", "test-cooler" }, "test-cooler-requests"));
     try std.testing.expect(TestRuns.matchesStep("cooler-requests-fault-spec", .{ "cooler-requests-fault", "test-cooler-requests", "test-cooler" }, "test-cooler"));
     try std.testing.expect(!TestRuns.matchesStep("cooler-requests-fault-spec", .{ "cooler-requests-fault", "test-cooler-requests", "test-cooler" }, "cooler-load"));
+
+    const none = [3]?[]const u8{ null, null, null };
+    const default_runs: TestRuns = .{ .b = undefined, .log = null, .fixture_cut = false, .skip = &.{}, .only = &.{} };
+    try std.testing.expect(default_runs.isSelected("test-host", none));
+    const skipped_host: TestRuns = .{ .b = undefined, .log = null, .fixture_cut = false, .skip = &.{"test-host"}, .only = &.{} };
+    try std.testing.expect(!skipped_host.isSelected("test-host", none));
+    try std.testing.expect(skipped_host.isSelected("test-qwen", none));
+    const only_qwen: TestRuns = .{ .b = undefined, .log = null, .fixture_cut = false, .skip = &.{}, .only = &.{"test-qwen"} };
+    try std.testing.expect(!only_qwen.isSelected("test-host", none));
+    try std.testing.expect(only_qwen.isSelected("test-qwen", none));
 }
 
 test "wave-1 long-pole steps fit within the 72 GiB M5 Max budget with -Dfixture-cut=true" {

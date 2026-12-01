@@ -41,6 +41,18 @@ else
   fi
 fi
 
+if ! "$ZIG" build test-host -Doptimize=ReleaseFast -Dtest-skip-step=test-host -Dtest-log="$TMP/skip-host.log" --summary all >"$TMP/out" 2>&1; then
+  echo "  FAIL: zig build test-host -Dtest-skip-step=test-host"; tail -5 "$TMP/out" | sed 's/^/    /'; FAIL=$((FAIL + 1))
+else
+  if [ -s "$TMP/skip-host.log" ]; then
+    ran=$(cut -f2 "$TMP/skip-host.log" | sort -u | tr '\n' ' ')
+    echo "  FAIL: test-host -Dtest-skip-step=test-host still ran: $ran"; FAIL=$((FAIL + 1))
+  fi
+  if grep -q "compile test test-exl3-policy-host" "$TMP/out"; then
+    echo "  FAIL: test-host -Dtest-skip-step=test-host compiled test-exl3-policy-host"; FAIL=$((FAIL + 1))
+  fi
+fi
+
 # Split domain and fault-sweep group aliases still resolve cleanly via -Dtest-step=<group>, and test-plan.json records
 # the split steps plus exact metallib dependency flags.
 "$ZIG" build test-plan -Doptimize=ReleaseFast -Dfixture-cut=true >"$TMP/out" 2>&1 || { echo "  FAIL: full test-plan"; tail -3 "$TMP/out"; exit 1; }

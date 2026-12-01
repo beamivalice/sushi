@@ -2,6 +2,7 @@ const std = @import("std");
 const mlx = @import("mlx_host").mlx;
 const host_side = @import("host_side.zig");
 const device = @import("device.zig");
+const policy = @import("policy.zig");
 const log = @import("mlx_host").log;
 const io_util = @import("mlx_host").io_util;
 const exl3 = @import("expert_exl3.zig");
@@ -20,32 +21,15 @@ fn diagEnvValueOn(raw: ?[*:0]const u8) bool {
     return v[0] != 0 and v[0] != '0';
 }
 
-fn pairSplitCount() u32 {
-    if (pair_splits_force) |v| return v;
-    return 2;
-}
-
 /// Maximum `2 * (IDIM / NSPLIT)` half-elements held by `PAIR_GEMV_SOURCE`'s FC-folded
 /// `threadgroup half prepared[7680]` buffer (`metallib_exl3.tg_caps.pair_prepared`).
-pub const PAIR_PREPARED_CAP: u32 = 7680;
+pub const PAIR_PREPARED_CAP: u32 = policy.PAIR_PREPARED_CAP;
 
 /// A pair-GEMV threadgroup prepares its own slice of x, so the split must cut
 /// the hidden dim on a 128-wide Hadamard block boundary (`in_dim % (s * 128) == 0`)
 /// and fit inside `PAIR_PREPARED_CAP` (`2 * (in_dim / s) <= 7680`).
 pub fn pairSplitCountFor(in_dim: c_int) u32 {
-    const n = pairSplitCount();
-    if (in_dim <= 0 or @rem(in_dim, 128) != 0) return 1;
-    const dim: u32 = @intCast(in_dim);
-    const blocks: u32 = dim / 128;
-    const base: u32 = if (n > 0 and blocks % n == 0) n else 1;
-    if (2 * @as(u64, dim / base) <= PAIR_PREPARED_CAP) return base;
-    // Pick the smallest valid H128-aligned split count that fits `prepared[7680]`.
-    const min_s: u32 = @intCast((2 * @as(u64, dim) + PAIR_PREPARED_CAP - 1) / PAIR_PREPARED_CAP);
-    var s: u32 = @max(base, min_s);
-    while (s <= blocks) : (s += 1) {
-        if (blocks % s == 0 and 2 * @as(u64, dim / s) <= PAIR_PREPARED_CAP) return s;
-    }
-    return base;
+    return policy.pairSplitCount(in_dim, pair_splits_force);
 }
 
 pub fn setPairSplitsForTest(n: ?u32) void {
@@ -56,6 +40,10 @@ pub fn setPairSplitsForTest(n: ?u32) void {
 /// threadgroup: the byte reference the lane funnel's layout is held to.
 var funnel_off_for_test: bool = false;
 
+pub fn funnelOff() bool {
+    return funnel_off_for_test;
+}
+
 /// Every prefill reader below K4 reads its weights through funnels whose shifts follow
 /// from n; K4 keeps its own packed prefill branch, the same reads at a word-aligned rate.
 fn funnelReads(n: u32) bool {
@@ -65,11 +53,10 @@ fn funnelReads(n: u32) bool {
 /// How a decode GEMV threadgroup (`FUNNEL`, `OTPT`) reads the bank. The lane
 /// funnel carries two output tiles per threadgroup, sharing index math, inputs
 /// and the prepare; the other readers carry one.
-pub const GemvLayout = struct { funnel: bool, tiles: c_int };
+pub const GemvLayout = policy.GemvLayout;
 
 pub fn gemvLayout(out_tiles: c_int) GemvLayout {
-    const funnel = !funnel_off_for_test;
-    return .{ .funnel = funnel, .tiles = if (funnel and @rem(out_tiles, 2) == 0) 2 else 1 };
+    return policy.gemvLayout(out_tiles, funnel_off_for_test);
 }
 
 pub fn addGemvLayout(cfg: mlx.mlx_fast_metal_kernel_config, layout: GemvLayout) !void {
@@ -79,11 +66,11 @@ pub fn addGemvLayout(cfg: mlx.mlx_fast_metal_kernel_config, layout: GemvLayout) 
 }
 
 /// Slots one expert-grouped threadgroup leads on the served MiMo chain.
-const DECODE_GROUP_MEMBERS: c_int = 2;
+const DECODE_GROUP_MEMBERS: c_int = policy.DECODE_GROUP_MEMBERS;
 /// The grouped kernels find an expert's slots with one ballot per 32 slots.
-pub const DECODE_GROUP_MAX_SLOTS: c_int = 512;
+pub const DECODE_GROUP_MAX_SLOTS: c_int = policy.DECODE_GROUP_MAX_SLOTS;
 /// Member capacities a grouped kernel is built for; a wider one also runs one output tile per threadgroup.
-pub const GROUP_BUCKETS = [_]c_int{ 2, 4, 8, 16 };
+pub const GROUP_BUCKETS = policy.GROUP_BUCKETS;
 /// Routes a multi-row block through the single-slot kernels: the grouped kernels' byte reference.
 var grouped_off_for_test: bool = false;
 /// Overrides the grouping a multi-row block asks for (0 = ungrouped): the tests' and the grouping ubench's arm switch.
@@ -111,7 +98,7 @@ const GroupedSlots = [GROUP_BUCKETS.len]kernel_src.KernelSlots;
 
 /// A bucket wider than a pair keeps its members' accumulators in registers: one output tile per threadgroup.
 pub fn groupedLayout(layout: GemvLayout, group: c_int) GemvLayout {
-    return if (group > DECODE_GROUP_MEMBERS) .{ .funnel = layout.funnel, .tiles = 1 } else layout;
+    return policy.groupedLayout(layout, group);
 }
 
 fn groupedKernel(slots: *GroupedSlots, comptime base: [:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, comptime source: fn (comptime u32) [:0]const u8, group: c_int) !mlx.mlx_fast_metal_kernel {
@@ -163,7 +150,7 @@ fn dumpAbsMax(s: mlx.mlx_stream, a: mlx.mlx_array, name: []const u8) !void {
     log.info("[exl3-maxabs] {s} {d:.6}\n", .{ name, v });
 }
 
-pub const DECODE_ROWS_MAX: usize = 16;
+pub const DECODE_ROWS_MAX: usize = policy.DECODE_ROWS_MAX;
 
 /// The trellis rate a packed last dim carries: n halfwords per 256-weight tile,
 /// K = n/16. Every kernel keys on n, never on an integer K.
@@ -173,7 +160,7 @@ pub fn packedRate(last: c_int) !exl3.Rate {
 }
 
 pub fn usesPrefillArm(rows: usize) bool {
-    return rows > DECODE_ROWS_MAX;
+    return policy.usesPrefillArm(rows);
 }
 
 pub const UNION_EXPERTS: usize = 512;
@@ -1384,7 +1371,7 @@ pub fn fusedDispatchCount() u32 {
 }
 
 pub fn gemmNaxOn() bool {
-    return !gemm_nax_failed and gemmNaxAvailable();
+    return policy.naxAvailable(device.current(), .{ .gemm_nax_failed = gemm_nax_failed });
 }
 
 /// Builds and proves the NAX GEMM kernel of `dec` and `order` now, on `s`, the stream the forwards run on: the proof
@@ -3132,7 +3119,7 @@ pub fn midSwigluPrepWithLimit(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_
 
 /// One simdgroup per (row, k) slot, so the threadgroup cannot hold more slots
 /// than Metal allows threads.
-pub const REDUCE_MAX_TOPK: c_int = 32;
+pub const REDUCE_MAX_TOPK: c_int = policy.REDUCE_MAX_TOPK;
 
 pub fn downFinishReduce(s: mlx.mlx_stream, inner: mlx.mlx_array, svh: mlx.mlx_array, slots: mlx.mlx_array, scores: mlx.mlx_array, out_dim: c_int, rows: c_int, topk: c_int, out_dtype: mlx.mlx_dtype) !mlx.mlx_array {
     return downFinishReduceWithShared(s, inner, svh, slots, scores, out_dim, rows, topk, out_dtype, null, null, false);
@@ -3272,12 +3259,21 @@ pub fn moeSwigluFused(
     return moeSwigluFusedWithShared(s, x, gate_t, gate_suh, gate_svh, up_t, up_suh, up_svh, down_t, down_suh, down_svh, slots, scores, out_dtype, null, null);
 }
 
-/// Only MiMo's verify rows share enough experts for grouping to pay; Flash-Next's 512-expert pool does not.
 fn decodeGroupFor(prepared: bool, hidden: c_int, inter: c_int, rows: c_int, nslots: c_int) c_int {
-    if (rows < 2 or nslots > DECODE_GROUP_MAX_SLOTS or grouped_off_for_test) return 0;
-    if (group_force) |g| return g;
-    if (hidden == 2560 and inter == 640) return 0;
-    return if (prepared) DECODE_GROUP_MEMBERS else 0;
+    return policy.uniformDecodeGroup(.{ .hidden = hidden, .inter = inter }, rows, nslots, prepared, uniformOverrides());
+}
+
+fn uniformOverrides() policy.Overrides {
+    return .{
+        .group = group_force,
+        .prepared_mid = prepared_mid_force,
+        .funnel_off = funnel_off_for_test,
+        .grouped_off = grouped_off_for_test,
+        .pair_selfprep = pair_selfprep_for_test,
+        .gemm_nax_failed = gemm_nax_failed,
+        .pair_splits = pair_splits_force,
+        .one_row_coop_off = one_row_coop_off,
+    };
 }
 
 pub fn moeSwigluFusedWithShared(
@@ -3306,10 +3302,15 @@ pub fn moeSwigluFusedWithShared(
     const rows: c_int = if (xsh.len == 1) 1 else xsh[0];
     const topk = @divExact(nslots, rows);
     const inter = tsh[2] * 16;
-    const prepared = preparedMidOn(hidden, inter, tsh[0], topk, rows, out_dtype) and mlx.mlx_array_dtype(x) == .bfloat16;
-    const group = decodeGroupFor(prepared, hidden, inter, rows, nslots);
+    const geo: policy.Geometry = .{ .hidden = hidden, .inter = inter, .experts = tsh[0], .topk = topk };
+    const ov = uniformOverrides();
+    const out_bf16 = out_dtype == .bfloat16;
+    const x_bf16 = policy.uniformPreparedMid(geo, rows, out_bf16, ov) and mlx.mlx_array_dtype(x) == .bfloat16;
+    const up = policy.uniformDecodePolicy(geo, rows, nslots, x_bf16, out_bf16, ov);
+    const prepared = up.prepared_mid;
+    const group = up.group_ask;
     // A one-row pair keeps preparing its own K span: the extra prepare dispatch costs it more than it saves.
-    const inners = if (prepared and rows >= 2 and !pair_selfprep_for_test) blk: {
+    const inners = if (up.pair_prepared) blk: {
         const prep = try pairPrepare(s, x, gate_suh, up_suh, slots, hidden, nslots, topk);
         defer _ = mlx.mlx_array_free(prep);
         break :blk try pairGemvPrepared(s, prep, gate_t, up_t, slots, hidden, inter, nslots, topk, group);
@@ -7238,11 +7239,7 @@ fn downGemvPreparedMid(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, 
 }
 
 fn preparedMidOn(hidden: c_int, inter: c_int, experts: c_int, topk: c_int, rows: c_int, dtype: mlx.mlx_dtype) bool {
-    if (prepared_mid_force) |v| return v;
-    if (dtype != .bfloat16) return false;
-    const mimo = hidden == 4096 and inter == 2048 and experts > 0 and experts <= 256 and topk == 8 and rows >= 1 and rows <= 8;
-    const flash = hidden == 2560 and inter == 640 and experts > 0 and experts <= 512 and topk == 10 and rows >= 2 and rows <= 9;
-    return mimo or flash;
+    return policy.uniformPreparedMid(.{ .hidden = hidden, .inter = inter, .experts = experts, .topk = topk }, rows, dtype == .bfloat16, uniformOverrides());
 }
 
 test "exl3 prepared mid keys on MiMo and multi-row Flash-Next geometry, never on the rate" {
@@ -7255,6 +7252,36 @@ test "exl3 prepared mid keys on MiMo and multi-row Flash-Next geometry, never on
     try std.testing.expect(preparedMidOn(2560, 640, 512, 10, 9, .bfloat16));
     try std.testing.expect(!preparedMidOn(2560, 640, 512, 10, 10, .bfloat16));
     try std.testing.expect(!preparedMidOn(2560, 640, 512, 10, 4, .float16));
+}
+
+test "exl3 uniform decode short-circuits x dtype query when prepared-mid is off" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var f = try moeFixture(alloc, .{ .e = 4, .hidden = 256, .inter = 128, .topk = 2, .rows = 1, .rate = .{ .n = 64 }, .dec = .mul1, .seed = 99 });
+    defer f.deinit();
+    const xb = try alloc.alloc(u16, f.xf.len);
+    for (f.xf, xb) |v, *b| b.* = @truncate(@as(u32, @bitCast(v)) >> 16);
+    const x_bf16 = try host_side.made(mlx.mlx_array_new_data(xb.ptr, &.{ 1, 256 }, 2, .bfloat16));
+    defer _ = mlx.mlx_array_free(x_bf16);
+    const a = f.arrays;
+    for ([_]struct { x: mlx.mlx_array, dt: mlx.mlx_dtype }{
+        .{ .x = a[8], .dt = .float16 },
+        .{ .x = x_bf16, .dt = .bfloat16 },
+    }) |case| {
+        var queries: u64 = 0;
+        for (0..2) |_| {
+            const before = mlx.query_count;
+            const out = try moeSwigluFused(s, case.x, a[0], a[3], a[4], a[1], a[3], a[4], a[2], a[5], a[6], a[7], a[9], case.dt);
+            queries = mlx.query_count - before;
+            defer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_array_eval(out));
+        }
+        // 6 shape queries in moeSwigluFusedWithShared (no eager mlx_array_dtype(x)) + 5 in pairGemv + 3 in downGemvFusedMid = 14.
+        try std.testing.expectEqual(@as(u64, 14), queries);
+    }
 }
 
 fn n48FunnelCase(cb: exl3.Codebook, rows: usize, seed: u64, decode: bool, prepared: ?bool) !void {
@@ -9016,7 +9043,7 @@ fn countOneRow(n: u32) void {
 }
 /// Whole H128 blocks give 8k-tile iterations; an even tile count gives the tile pairs.
 pub fn oneRowCoopServes(in_tiles: c_int, out_tiles: c_int) bool {
-    return !one_row_coop_off and in_tiles > 0 and out_tiles > 0 and @mod(in_tiles, 8) == 0 and @mod(out_tiles, 2) == 0;
+    return policy.oneRowCoopServes(in_tiles, out_tiles, one_row_coop_off);
 }
 fn downLaneCoop(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, slots: mlx.mlx_array) !mlx.mlx_array {
     return downLaneCoopWith(s, x, trellis, slots, false);

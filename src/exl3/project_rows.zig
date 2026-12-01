@@ -1,4 +1,5 @@
 const device = @import("device.zig");
+const policy = @import("policy.zig");
 const exl3 = @import("expert_exl3.zig");
 const kernel_src = @import("kernel_source.zig");
 const mlx = @import("mlx_host").mlx;
@@ -779,41 +780,25 @@ pub const ROWS_FINISH_RMS_THRU_SOURCE: [:0]const u8 = blk: {
     break :blk kernels.metalReplaceFound(t, "#pragma clang fp contract(off)\n", "#pragma clang fp contract(off)\n#define THRU_BF16(v) float(bfloat16_t(v))\n");
 };
 
-pub const PROJECT_ROWS_MAX: c_int = 8;
+pub const PROJECT_ROWS_MAX: c_int = policy.PROJECT_ROWS_MAX;
 
 /// The NAX arm runs one 16-row MMA tile whatever the row count, so it serves up to 16 rows on the same sums.
-pub const NAX_ROWS_MAX: c_int = 16;
+pub const NAX_ROWS_MAX: c_int = policy.NAX_ROWS_MAX;
 
 /// How a multi-row launch is built, per call.
-pub const Mode = struct {
-    /// A row has the same bytes at every width: the NAX arm at one row too, and for the lm_head, where the SIMD rows
-    /// arm is the faster one up to 5 rows and equals its one-row launch bit for bit, the SIMD arm at every width.
-    exact: bool = false,
-    /// A spec verify's trunk launches: with `exact` on a NAX machine, rows past `PROJECT_ROWS_MAX` stay on the NAX arm
-    /// instead of the sorted GEMM, so each still has its decode tick's bytes. Prefill chunks keep the GEMM.
-    wide: bool = false,
-    /// `x` arrives f32 and each element is rounded to bf16 where the launch reads it; each output is stored f32 as its
-    /// bf16 rounding: the bytes of casting the rows to bf16, the bf16 launch and casting its rows back, two dispatches fewer.
-    thru_bf16: bool = false,
-    /// When `exact` is on and `rows > PROJECT_ROWS_MAX`, allow `lm_head` (`5120 -> 129280` or `3072 -> 120832`) to
-    /// take one NAX launch (`<= 16` rows) instead of two 8-row SIMD launches + concat. Preserves bit-identity at
-    /// `rows <= PROJECT_ROWS_MAX` (SIMD) while avoiding double-reading the `lm_head` bank on wider non-bit-exact paths.
-    lm_head_nax: bool = false,
-};
+pub const Mode = policy.RowsMode;
 
 /// The most rows a multi-row launch serves in `mode`.
 pub fn rowsMax(mode: Mode) c_int {
-    return if (mode.wide and mode.exact and kernels.gemmNaxOn()) NAX_ROWS_MAX else PROJECT_ROWS_MAX;
+    return policy.rowsMax(mode, device.current(), .{ .gemm_nax_failed = kernels.gemm_nax_failed });
 }
-
-/// Threadgroup memory a launch stages its prepared rows in: an occupancy bound.
-const ROWS_TG_BYTES: c_int = 8192;
 
 /// One multi-row launch: `tgrp` output tile pairs per threadgroup, `kph` simdgroups per pair over its k
 /// range, `nsplit` threadgroups over the k dim, `chunk` halves per row staged at a time. `nax` launches
 /// `ROWS_NAX_SOURCE`, whose threadgroup is always tgrp 4, kph 1; its `unr` (kph 1 only), `r32` and `sw` (n96: the four
 /// words a lane's windows span, loaded once) change how the fragments are read, never a byte.
-pub const RowsGeom = struct { tgrp: c_int, kph: c_int, nsplit: c_int, chunk: c_int, nax: bool = false, unr: c_int = 1, r32: bool = false, sw: bool = false };
+pub const RowsGeom = policy.RowsGeom;
+const NaxSplit = policy.NaxSplit;
 
 /// What a launch reads in place of finished input rows: the partials of the launch before it, `xsplit` k-split parts a
 /// row of `xodim` columns a bank, finished to `xdt`. `xsplit` 0: plain rows.
@@ -1378,11 +1363,11 @@ pub fn rowsKernel(g: RowsGeom) !mlx.mlx_fast_metal_kernel {
 }
 
 fn rowsFolds(g: RowsGeom) bool {
-    return g.tgrp == 4 and g.nsplit == 1;
+    return policy.rowsFolds(g);
 }
 
 fn rowsChunk(in_dim: c_int, rows: c_int, nsplit: c_int) c_int {
-    return @min(@divExact(in_dim, nsplit), @max(128, @divFloor(@divFloor(ROWS_TG_BYTES / 2, rows), 128) * 128));
+    return policy.rowsChunk(in_dim, rows, nsplit);
 }
 
 /// Picked on dependent chains of calls: a threadgroup walking a whole k range is
@@ -1391,96 +1376,15 @@ fn rowsChunk(in_dim: c_int, rows: c_int, nsplit: c_int) c_int {
 /// A bench arm: null follows the mode, a value forces the NAX arm on or off at every width.
 pub var nax_force: ?bool = null;
 
-pub fn rowsGeometry(in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: c_int, mode: Mode) RowsGeom {
-    const nax = nax_force orelse if (mode.exact) (!isLmHead(in_dim, out_dim, groups) or (mode.lm_head_nax and rows > PROJECT_ROWS_MAX)) else rows >= 2;
-    return rowsGeometryFor(in_dim, out_dim, rows, groups, n, nax and kernels.gemmNaxOn());
-}
-
-fn isLmHead(in_dim: c_int, out_dim: c_int, groups: c_int) bool {
-    return groups == 1 and ((in_dim == 5120 and out_dim == 129280) or (in_dim == 3072 and out_dim == 120832));
-}
-
-/// DeepSeek and Flash-Next trunk linears on the NAX arm: `kph` simdgroups split a threadgroup's k range and sum in
-/// threadgroup memory, so a launch needs fewer k-split partials (none, and no finish dispatch, at `nsplit` 1). The
-/// geometry never depends on the row count, which keeps a row's bytes equal at every width.
-const NaxSplit = struct { kph: c_int, nsplit: c_int };
-/// `ultra_k5` / `ultra_k6`: the split a K5 (`n == 80`) or K6 (`n == 96`) bank takes on the widest desktop class (an M5
-/// Ultra); every other box and rate keeps `kph`/`nsplit`. A different split sums in another order, so the bytes differ by GPU class.
-/// `skip_ultra`: leave the shape on the fallback heuristic on `Class.d` until measured on Ultra.
-const NaxTuned = struct { in_dim: c_int, out_dim: c_int, groups: c_int, kph: c_int, nsplit: c_int, ultra_k5: ?NaxSplit = null, ultra_k6: ?NaxSplit = null, skip_ultra: bool = false };
-
-const NAX_TUNED = [_]NaxTuned{
-    .{ .in_dim = 5120, .out_dim = 1792, .groups = 1, .kph = 4, .nsplit = 5, .ultra_k5 = .{ .kph = 1, .nsplit = 20 } },
-    .{ .in_dim = 1280, .out_dim = 32768, .groups = 1, .kph = 4, .nsplit = 1, .ultra_k5 = .{ .kph = 2, .nsplit = 1 } },
-    .{ .in_dim = 4096, .out_dim = 1024, .groups = 8, .kph = 4, .nsplit = 8, .ultra_k5 = .{ .kph = 4, .nsplit = 2 } },
-    .{ .in_dim = 8192, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4, .ultra_k5 = .{ .kph = 1, .nsplit = 8 } },
-    .{ .in_dim = 6144, .out_dim = 25600, .groups = 1, .kph = 2, .nsplit = 4, .ultra_k5 = .{ .kph = 2, .nsplit = 1 } },
-    .{ .in_dim = 5120, .out_dim = 129280, .groups = 1, .kph = 1, .nsplit = 2, .ultra_k6 = .{ .kph = 1, .nsplit = 1 } },
-    .{ .in_dim = 3072, .out_dim = 120832, .groups = 1, .kph = 1, .nsplit = 2, .ultra_k6 = .{ .kph = 1, .nsplit = 1 } },
-    // Flash-Next trunk projections: gdn_out / attn_o, gdn_qkvz, attn_qkv, and lm_head (skipped on Class.d until measured on Ultra).
-    // Shared-expert shapes (2560 -> 1280, 640 -> 2560) stay off this table: `shared_trellis.geometry` requires kph == 1 and nsplit >= 2.
-    .{ .in_dim = 6144, .out_dim = 2560, .groups = 1, .kph = 4, .nsplit = 6, .skip_ultra = true },
-    .{ .in_dim = 2560, .out_dim = 16384, .groups = 1, .kph = 4, .nsplit = 5, .skip_ultra = true },
-    .{ .in_dim = 2560, .out_dim = 13312, .groups = 1, .kph = 4, .nsplit = 5, .skip_ultra = true },
-    .{ .in_dim = 2560, .out_dim = 248320, .groups = 1, .kph = 2, .nsplit = 1, .skip_ultra = true },
-};
-
-/// Hy4-Flash K6 (`n == 96`) trunk projections on M5 Ultra (`class == .d`): folds `sliding q_b` (`1024 -> 16384`)
-/// to eliminate k-split partials/finish/counted barriers, and raises `kph = 4` (with `UNR = 2`) on the wide
-/// attention/FFN projections while keeping `nsplit > 1` on `applyParts`/`applyFinished` and counted sites.
-const NAX_ULTRA_K6 = [_]NaxTuned{
-    .{ .in_dim = 16384, .out_dim = 3072, .groups = 1, .kph = 4, .nsplit = 8 },
-    .{ .in_dim = 8192, .out_dim = 3072, .groups = 1, .kph = 4, .nsplit = 8 },
-    .{ .in_dim = 1024, .out_dim = 16384, .groups = 1, .kph = 4, .nsplit = 1 },
-    .{ .in_dim = 3072, .out_dim = 16384, .groups = 1, .kph = 4, .nsplit = 2 },
-    .{ .in_dim = 3072, .out_dim = 8192, .groups = 1, .kph = 4, .nsplit = 2 },
-    .{ .in_dim = 3072, .out_dim = 13824, .groups = 1, .kph = 4, .nsplit = 2 },
-    .{ .in_dim = 13824, .out_dim = 3072, .groups = 1, .kph = 4, .nsplit = 9 },
-};
-
-/// The NAX arm walks two k-tiles' fragments ahead of their MMAs on 32-bit funnels whenever the slice and
-/// chunk lengths divide `2 * KPH` tiles: a trunk decode launch is bound by fragment reads and decode, not MMA.
-fn rowsGeometryFor(in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: c_int, nax: bool) RowsGeom {
-    var g = rowsLaunch(in_dim, out_dim, rows, groups, n, nax);
-    if (g.nax) {
-        g.r32 = true;
-        g.sw = true;
-        const k_slice = @divExact(in_dim, g.nsplit);
-        if (@rem(k_slice, g.kph * 32) == 0 and @rem(g.chunk, g.kph * 32) == 0) g.unr = 2;
-    }
-    return g;
-}
-
 /// A bench arm: forces the NAX arm's `kph` and `nsplit` at every shape.
-pub var nax_geom_force: ?struct { kph: c_int, nsplit: c_int } = null;
+pub var nax_geom_force: ?NaxSplit = null;
 
-fn rowsLaunch(in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: c_int, nax: bool) RowsGeom {
-    if (nax) if (nax_geom_force) |f| return .{ .tgrp = 4, .kph = f.kph, .nsplit = f.nsplit, .chunk = rowsChunk(in_dim, rows, f.nsplit), .nax = true };
-    if (nax) for (NAX_TUNED) |t| {
-        if (t.in_dim == in_dim and t.out_dim == out_dim and t.groups == groups) {
-            if (t.skip_ultra and device.current().class == .d) break;
-            const base: NaxSplit = .{ .kph = t.kph, .nsplit = t.nsplit };
-            const g = if (device.current().class == .d)
-                (if (n == 80) t.ultra_k5 else if (n == 96) t.ultra_k6 else null) orelse base
-            else
-                base;
-            return .{ .tgrp = 4, .kph = g.kph, .nsplit = g.nsplit, .chunk = rowsChunk(in_dim, rows, g.nsplit), .nax = true };
-        }
-    };
-    if (nax and n == 96 and device.current().class == .d) for (NAX_ULTRA_K6) |t| {
-        if (t.in_dim == in_dim and t.out_dim == out_dim and t.groups == groups) {
-            return .{ .tgrp = 4, .kph = t.kph, .nsplit = t.nsplit, .chunk = rowsChunk(in_dim, rows, t.nsplit), .nax = true };
-        }
-    };
-    if (@divExact(out_dim, 128) * groups >= 1024) return .{ .tgrp = 4, .kph = if (nax) 1 else 2, .nsplit = 1, .chunk = rowsChunk(in_dim, rows, 1), .nax = nax };
-    const blocks = @divExact(in_dim, 128);
-    const tgs = groups * @divExact(out_dim, @as(c_int, if (nax) 128 else 32));
-    var nsplit: c_int = 1;
-    while (nsplit < blocks and (@rem(blocks, nsplit) != 0 or @divExact(in_dim, nsplit) > 512 or tgs * nsplit < 320)) nsplit += 1;
-    if (nax) return .{ .tgrp = 4, .kph = 1, .nsplit = nsplit, .chunk = rowsChunk(in_dim, rows, nsplit), .nax = true };
-    // From two rows a threadgroup spans two output tile pairs, which prepare each row's k range once for both; the sums are
-    // unchanged, and 256 threads stay inside what M1 and M2 grant a kernel at full register use (384).
-    return .{ .tgrp = if (rows >= 2) 2 else 1, .kph = 4, .nsplit = nsplit, .chunk = rowsChunk(in_dim, rows, nsplit) };
+pub fn rowsGeometry(in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: c_int, mode: Mode) RowsGeom {
+    return policy.rowsGeometry(in_dim, out_dim, rows, groups, n, mode, device.current(), nax_force, nax_geom_force, .{ .gemm_nax_failed = kernels.gemm_nax_failed });
+}
+
+fn rowsGeometryFor(in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: c_int, nax: bool) RowsGeom {
+    return policy.rowsGeometryFor(in_dim, out_dim, rows, groups, n, nax, device.current(), nax_geom_force);
 }
 
 /// `y[r] = svh * H128(W . H128(suh * x[r]))` for every row of `x` (`[rows, in]` f16, bf16 or f32, rows 1 to `rowsMax(mode)`), over one

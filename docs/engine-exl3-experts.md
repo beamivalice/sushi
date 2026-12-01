@@ -17,6 +17,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [pack-format](pack-format.
 | `src/exl3/root.zig` | The `sushi_exl3` module's public names ([mlx-serve-integration](mlx-serve-integration.md) lists them): `expert_quant` parse (`parseExpertQuant`), `admitTopK`, `trellisAdmitted`, `moe` (the one dispatch), `moeRagged` (a rate-grouped layer), `version` |
 | `src/exl3/host_min.zig`, `src/exl3/host_side.zig` | The minimal host root `zig build exl3-host-check` compiles the module against (`mlx`, `log`, `io_util`) and the module-side host bridge |
 | `src/exl3/device.zig` | GPU family/generation detection and compute-unit dispatch policy (`Unit`, `unit_rows`) |
+| `src/exl3/policy.zig` | Pure, MLX-free, host-testable policy core (`SharedMode`, `Geometry`, `Overrides`, `DecodePolicy`, `UniformDecodePolicy`, `NAX_TUNED` / `NAX_ULTRA_K6`) unifying ragged/uniform decode, shared-expert NAX/splits, grouping, prefill routing, and dense-rows launch selection |
 | `src/exl3/layout.zig` | Rate-group constants (`max_groups = 32`), `pad_prefix = "__pad__."`, `page = 16384`, and `tileMajor` layout helpers |
 | `src/exl3/codebook_tables.zig` | STQ's named codebook tables: rows, pinned digests, per-table rate range, `resolve` and its refusals |
 | `src/exl3/rate_groups.zig` | Rate-grouped layers: the ragged bank (`Ragged`), the one-dispatch mixed-rate decode kernels, the per-group prefill GEMMs |
@@ -52,6 +53,18 @@ The NAX compile-probe regression test checks hardware capability independently
 of the runtime failure latch. It deliberately latches dispatch off before
 probing the real kernel, so an earlier SIMD fallback cannot hide a broken NAX
 kernel on supported hardware.
+
+## Unified policy core (`src/exl3/policy.zig`)
+
+Every EXL3 MoE, shared-expert, and dense-rows dispatch decision lives in the pure, MLX-free `src/exl3/policy.zig`
+module (re-exported as `sushi_exl3.policy`, exercised on the host tier by both `zig build test-host` and
+`test-exl3-format`, and verified against `src/exl3/host_min.zig` by `zig build exl3-host-check`). Callers in
+`rate_groups.zig`, `expert_exl3_kernels.zig`, `sorted_windows.zig`, `project_rows.zig`, and `riders_gated.zig`
+resolve their arm purely from tensor `Geometry`, `SharedMode` (`.none`, `.ungated_fused`, `.gated_rider`), row/slot
+counts, `device.Profile`, and explicit `Overrides` — never by architecture name. Unifying `.none`, `.ungated_fused`,
+`.gated_rider`, and uniform decode under `decodePolicy` / `uniformDecodePolicy` keeps prepared-chain selection,
+`group = 2` deduplication (skipped across all modes on `2560x640`), TP1/TP2/TP4 `inter >= 512` + 128-multiple NAX
+guards, funnel/tile-major admission, and `NAX_TUNED` / `NAX_ULTRA_K6` dense-rows tuning on one single source of truth.
 
 ## Format as the engine sees it
 
