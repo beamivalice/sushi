@@ -138,6 +138,63 @@ pub fn bufferSizeFromMessage(msg_bytes: usize) struct { sz: usize, bytes: usize 
     return .{ .sz = 0, .bytes = FRAME_SIZE };
 }
 
+const WindowChunkPlan = struct {
+    chunk_bytes: usize,
+    elems_per_chunk: usize,
+    total_chunks: usize,
+};
+
+fn windowChunkPlan(count: usize, elem_b: usize) WindowChunkPlan {
+    const chunk_bytes = (bufferSizeFromMessage(count * elem_b).bytes / elem_b) * elem_b;
+    const elems_per_chunk = chunk_bytes / elem_b;
+    const total_chunks = if (count == 0) 0 else (count + elems_per_chunk - 1) / elems_per_chunk;
+    return .{
+        .chunk_bytes = chunk_bytes,
+        .elems_per_chunk = elems_per_chunk,
+        .total_chunks = total_chunks,
+    };
+}
+
+fn twoRankWireBytes(byte_len: usize) usize {
+    return std.mem.alignForward(usize, byte_len, 64);
+}
+
+fn messageWindowSlots(remaining_bytes: usize, chunk_bytes: usize) usize {
+    return @min(PIPELINE, std.math.divCeil(usize, remaining_bytes, chunk_bytes) catch unreachable);
+}
+
+fn ringWireBytes(payload_bytes: usize) usize {
+    return if (payload_bytes > 0) @max(FRAME_SIZE, std.mem.alignForward(usize, payload_bytes, FRAME_SIZE)) else 0;
+}
+
+const RingStepTransfer = struct {
+    s_len: usize,
+    r_len: usize,
+    s_xfer: usize,
+    r_xfer: usize,
+};
+
+fn ringStepTransfer(
+    send_off_elems: usize,
+    recv_off_elems: usize,
+    chunk_elems: usize,
+    total_elems: usize,
+    elem_b: usize,
+    off_b: usize,
+    step_bytes: usize,
+) RingStepTransfer {
+    const s_elems = if (send_off_elems < total_elems) @min(chunk_elems, total_elems - send_off_elems) else 0;
+    const r_elems = if (recv_off_elems < total_elems) @min(chunk_elems, total_elems - recv_off_elems) else 0;
+    const s_len = if (off_b < s_elems * elem_b) @min(step_bytes, s_elems * elem_b - off_b) else 0;
+    const r_len = if (off_b < r_elems * elem_b) @min(step_bytes, r_elems * elem_b - off_b) else 0;
+    return .{
+        .s_len = s_len,
+        .r_len = r_len,
+        .s_xfer = ringWireBytes(s_len),
+        .r_xfer = ringWireBytes(r_len),
+    };
+}
+
 // ── Device Matrix JSON Parsing ─────────────────────────────────────────────
 
 pub const DeviceMatrix = struct {
@@ -604,6 +661,8 @@ pub const ArrivedRecv = struct {
 };
 
 pub const Connection = struct {
+    ready_received: usize = 0,
+    next_ready_offset: usize = 0,
     ctx: ?*c.ibv_shim_context = null,
     pd: ?*c.ibv_shim_pd = null,
     cq: ?*c.ibv_shim_cq = null,
@@ -685,10 +744,6 @@ pub const Connection = struct {
         }
     }
 
-    pub fn postRecvSlot(self: *Connection, slot: usize) !void {
-        return self.postRecvBytes(slot, self.recv_pool[slot].num_bytes);
-    }
-
     pub fn openReady(name: []const u8) !Connection {
         var cn = try Connection.openDeviceByName(name);
         errdefer cn.deinit();
@@ -698,10 +753,81 @@ pub const Connection = struct {
         return cn;
     }
 
-    pub fn postInitialRecvs(self: *Connection) !void {
-        if (self.qp == null) return;
-        for (0..self.recv_pool_len) |slot| {
-            try self.postRecvSlot(slot);
+    comptime {
+        std.debug.assert(PIPELINE + 2 <= RECV_POOL and RECV_POOL <= 4);
+    }
+
+    const ready_bytes = 64;
+    const ready_recv_wr = 3;
+    const ready_send_wr = 4;
+
+    fn nextReadyRecvOffset(offset: usize) usize {
+        return offset ^ ready_bytes;
+    }
+
+    // FIFO on the UC queue: credit, up to PIPELINE payloads, next credit. The two credit receives and
+    // the immutable credit send have disjoint regions in the last registered buffer.
+    fn postReadyRecv(self: *Connection) !void {
+        if (self.failure) |f| if (f.failed.load(.acquire)) return error.JacclPeerFailed;
+        const buf = &self.recv_pool[RECV_POOL - 1];
+        if (c.ibv_shim_post_recv(self.qp.?, ready_recv_wr << 16, @intFromPtr(buf.data + self.next_ready_offset), ready_bytes, buf.lkeyFor(self.pd.?)) != 0) {
+            if (self.failure) |f| f.failed.store(true, .release);
+            return error.JacclPostRecvFailed;
+        }
+        self.next_ready_offset = nextReadyRecvOffset(self.next_ready_offset);
+    }
+
+    fn announceReady(self: *Connection) !void {
+        if (self.failure) |f| if (f.failed.load(.acquire)) return error.JacclPeerFailed;
+        try self.postReadyRecv();
+        if (self.failure) |f| if (f.failed.load(.acquire)) return error.JacclPeerFailed;
+        const buf = &self.recv_pool[RECV_POOL - 1];
+        if (c.ibv_shim_post_send(self.qp.?, ready_send_wr << 16, @intFromPtr(buf.data + 2 * ready_bytes), ready_bytes, buf.lkeyFor(self.pd.?)) != 0) {
+            if (self.failure) |f| f.failed.store(true, .release);
+            return error.JacclPostSendFailed;
+        }
+    }
+
+    fn awaitReady(self: *Connection, done: ?*[PIPELINE]usize) !void {
+        while (self.ready_received == 0) _ = try self.pollEvents(done);
+        self.ready_received -= 1;
+    }
+
+    fn exchangeReady(self: *Connection) !void {
+        try self.announceReady();
+        try self.awaitReady(null);
+    }
+
+    fn sendMessage(self: *Connection, buf: *SharedBuffer, input: []const u8) !void {
+        const bytes = bufferSizeFromMessage(input.len).bytes;
+        var off: usize = 0;
+        while (off < input.len) {
+            const slots = messageWindowSlots(input.len - off, bytes);
+            try self.exchangeReady();
+            for (0..slots) |_| {
+                const len = @min(bytes, input.len - off);
+                @memcpy(buf.data[0..len], input[off..][0..len]);
+                try self.postSendBytes(buf, bytes, SEND_WR << 16);
+                while (self.pending_sends > 0) _ = try self.pollEvents(null);
+                off += len;
+            }
+        }
+    }
+
+    fn recvMessage(self: *Connection, output: []u8) !void {
+        const bytes = bufferSizeFromMessage(output.len).bytes;
+        var off: usize = 0;
+        while (off < output.len) {
+            const slots = messageWindowSlots(output.len - off, bytes);
+            for (0..slots) |slot| try self.postRecvBytes(slot, bytes);
+            try self.exchangeReady();
+            for (0..slots) |_| {
+                while (self.arrived_len == 0) _ = try self.pollEvents(null);
+                const arr = self.popArrived().?;
+                const len = @min(bytes, output.len - off);
+                @memcpy(output[off..][0..len], self.recv_pool[arr.slot].data[0..len]);
+                off += len;
+            }
         }
     }
 
@@ -743,6 +869,35 @@ pub const Connection = struct {
         return @as(i64, @intCast(ts.sec)) * std.time.ns_per_s + @as(i64, @intCast(ts.nsec));
     }
 
+    fn applyWc(self: *Connection, wc: c.ibv_shim_wc, send_buf_done: ?*[PIPELINE]usize) !void {
+        if (wc.status != 0) {
+            log.warn("[jaccl] wc error status={d} opcode={d} wr_id=0x{x} byte_len={d} qp_num={d} pending_sends={d} arrived_len={d}\n", .{
+                wc.status, wc.opcode, wc.wr_id, wc.byte_len, wc.qp_num, self.pending_sends, self.arrived_len,
+            });
+            if (self.failure) |f| f.failed.store(true, .release);
+            return error.JacclWcError;
+        }
+        const work_type = wc.wr_id >> 16;
+        if (work_type == ready_recv_wr) {
+            self.ready_received += 1;
+        } else if (work_type == ready_send_wr) {} else if (work_type == SEND_WR) {
+            if (self.pending_sends == 0) return error.JacclUnexpectedSendWc;
+            self.pending_sends -= 1;
+            if (send_buf_done) |done| {
+                const b: usize = @intCast((wc.wr_id >> 8) & 0xff);
+                done[b] += 1;
+            }
+        } else if (work_type == RECV_WR) {
+            if (self.arrived_len >= RECV_POOL) return error.JacclRecvQueueOverflow;
+            const tail = (self.arrived_head + self.arrived_len) % RECV_POOL;
+            self.arrived[tail] = .{
+                .slot = @intCast(wc.wr_id & 0xff),
+                .byte_len = wc.byte_len,
+            };
+            self.arrived_len += 1;
+        }
+    }
+
     pub fn pollEvents(self: *Connection, send_buf_done: ?*[PIPELINE]usize) !usize {
         if (self.failure) |f| if (f.failed.load(.acquire)) return error.JacclPeerFailed;
         const cq = self.cq orelse return 0;
@@ -750,32 +905,7 @@ pub const Connection = struct {
         const n_raw = c.ibv_shim_poll_cq(cq, @intCast(wcs.len), &wcs);
         if (n_raw > 0) {
             const n: usize = @intCast(n_raw);
-            for (wcs[0..n]) |wc| {
-                if (wc.status != 0) {
-                    log.warn("[jaccl] wc error status={d} opcode={d} wr_id=0x{x} byte_len={d} qp_num={d} pending_sends={d} arrived_len={d}\n", .{
-                        wc.status, wc.opcode, wc.wr_id, wc.byte_len, wc.qp_num, self.pending_sends, self.arrived_len,
-                    });
-                    if (self.failure) |f| f.failed.store(true, .release);
-                    return error.JacclWcError;
-                }
-                const work_type = wc.wr_id >> 16;
-                if (work_type == SEND_WR) {
-                    if (self.pending_sends == 0) return error.JacclUnexpectedSendWc;
-                    self.pending_sends -= 1;
-                    if (send_buf_done) |done| {
-                        const b: usize = @intCast((wc.wr_id >> 8) & 0xff);
-                        done[b] += 1;
-                    }
-                } else if (work_type == RECV_WR) {
-                    if (self.arrived_len >= RECV_POOL) return error.JacclRecvQueueOverflow;
-                    const tail = (self.arrived_head + self.arrived_len) % RECV_POOL;
-                    self.arrived[tail] = .{
-                        .slot = @intCast(wc.wr_id & 0xff),
-                        .byte_len = wc.byte_len,
-                    };
-                    self.arrived_len += 1;
-                }
-            }
+            for (wcs[0..n]) |wc| try self.applyWc(wc, send_buf_done);
             self.empty_polls = 0;
             return n;
         } else if (n_raw < 0) {
@@ -877,34 +1007,28 @@ pub const MeshGroup = struct {
 
         for (0..n_wires) |w| {
             const wire = try allocator.alloc(Connection, size);
-            var peers_made: usize = 0;
-            errdefer {
-                for (wire[0..peers_made]) |*cn| cn.deinit();
-                allocator.free(wire);
-            }
-            for (0..size) |p| {
-                if (p == rank) {
-                    wire[p] = .{};
-                } else {
-                    wire[p] = try Connection.openReady(matrix.at(rank, p)[w]);
-                }
-                peers_made += 1;
-            }
+            @memset(wire, .{});
             conns[w] = wire;
             conns_made += 1;
+            for (0..size) |p| {
+                if (p == rank) continue;
+                wire[p] = try Connection.openReady(matrix.at(rank, p)[w]);
+            }
 
-            const mbufs = try allocator.alloc(SharedBuffer, PIPELINE);
-            var mb_made: usize = 0;
-            errdefer {
-                for (mbufs[0..mb_made]) |*b| b.deinit();
-                allocator.free(mbufs);
-            }
-            for (0..PIPELINE) |b| {
-                mbufs[b] = try SharedBuffer.init(MAX_BUFFER_SIZE);
-                mb_made += 1;
-                for (wire) |*cn| if (cn.pd) |pd| try mbufs[b].registerPd(pd);
-            }
-            send_buffers[w] = mbufs;
+            send_buffers[w] = blk: {
+                const mbufs = try allocator.alloc(SharedBuffer, PIPELINE);
+                var mb_made: usize = 0;
+                errdefer {
+                    for (mbufs[0..mb_made]) |*b| b.deinit();
+                    allocator.free(mbufs);
+                }
+                for (mbufs) |*buf| {
+                    buf.* = try SharedBuffer.init(MAX_BUFFER_SIZE);
+                    mb_made += 1;
+                    for (wire) |*cn| if (cn.pd) |pd| try buf.registerPd(pd);
+                }
+                break :blk mbufs;
+            };
             bufs_made += 1;
 
             if (size > 2) {
@@ -953,7 +1077,7 @@ pub const MeshGroup = struct {
                 if (p == rank) continue;
                 const peer_dest = &all_dests[p * dest_count + w * size + rank];
                 try conns[w][p].qpRtrRts(peer_dest);
-                try conns[w][p].postInitialRecvs();
+                try conns[w][p].postReadyRecv();
             }
         }
 
@@ -1072,7 +1196,6 @@ pub const MeshGroup = struct {
         var threads: [RING_MAX_CONNS]std.Thread = undefined;
         var errs: [RING_MAX_CONNS]?anyerror = @splat(null);
         var launched: usize = 0;
-        errdefer for (0..launched) |i| threads[i].join();
 
         for (1..self.n_wires) |w| {
             const start = w * per_wire;
@@ -1088,23 +1211,29 @@ pub const MeshGroup = struct {
                 fn run(ctx: @This()) void {
                     ctx.grp.allSumWire(dt, ctx.wire, ctx.ip, ctx.op, ctx.cnt) catch |e| {
                         ctx.err_out.* = e;
+                        ctx.grp.failure.failed.store(true, .release);
                     };
                 }
             };
-            threads[launched] = try std.Thread.spawn(.{}, Ctx.run, .{Ctx{
+            threads[launched] = std.Thread.spawn(.{}, Ctx.run, .{Ctx{
                 .grp = self,
                 .wire = w,
                 .ip = in_ptr + start * elem_b,
                 .op = out_ptr + start * elem_b,
                 .cnt = c_w,
                 .err_out = &errs[launched],
-            }});
+            }}) catch |err| {
+                self.failure.failed.store(true, .release);
+                for (threads[0..launched]) |thread| thread.join();
+                return err;
+            };
             launched += 1;
         }
         const c0 = @min(per_wire, count);
         var main_err: ?anyerror = null;
         self.allSumWire(dt, 0, in_ptr, out_ptr, c0) catch |e| {
             main_err = e;
+            self.failure.failed.store(true, .release);
         };
         for (0..launched) |i| threads[i].join();
         if (main_err) |e| return e;
@@ -1114,12 +1243,15 @@ pub const MeshGroup = struct {
     fn allSumWire(self: *MeshGroup, comptime dt: DType, w: usize, in_ptr: [*]const u8, out_ptr: [*]u8, count: usize) !void {
         const elem_b = dt.elemBytes();
         const n_bytes = count * elem_b;
-        if (self.size == 2 and n_bytes <= MAX_BUFFER_SIZE) {
-            try self.allReduceTwoRankSingleChunk(dt, w, in_ptr, out_ptr, count);
-        } else if (self.size > 2 and n_bytes > MESH_RS_MIN_BYTES) {
-            try self.allReduceScatterGather(dt, w, in_ptr, out_ptr, count);
-        } else {
-            try self.allReduceDirect(dt, w, in_ptr, out_ptr, count);
+        if (self.size == 2 and n_bytes <= MAX_BUFFER_SIZE) return self.allReduceTwoRankSingleChunk(dt, w, in_ptr, out_ptr, count);
+        const scatter = self.size > 2 and n_bytes > MESH_RS_MIN_BYTES;
+        const window = PIPELINE * MAX_BUFFER_SIZE / elem_b;
+        var off: usize = 0;
+        while (off < count) : (off += window) {
+            const len = @min(window, count - off);
+            const src = in_ptr + off * elem_b;
+            const dst = out_ptr + off * elem_b;
+            if (scatter) try self.allReduceScatterGather(dt, w, src, dst, len) else try self.allReduceDirect(dt, w, src, dst, len);
         }
     }
 
@@ -1127,7 +1259,7 @@ pub const MeshGroup = struct {
         if (count == 0) return;
         const elem_b = dt.elemBytes();
         const byte_len = count * elem_b;
-        const xfer_bytes = std.mem.alignForward(usize, byte_len, 64);
+        const xfer_bytes = twoRankWireBytes(byte_len);
         const peer: usize = 1 - self.rank;
         const conn = &self.conns[w][peer];
 
@@ -1140,6 +1272,13 @@ pub const MeshGroup = struct {
             }
         }
 
+        try conn.postRecvBytes(0, xfer_bytes);
+        try conn.announceReady();
+        var completed: [PIPELINE]usize = @splat(0);
+        try conn.awaitReady(&completed);
+        for (completed, 0..) |n, i| if (n != 0) {
+            self.two_rank_slot_busy[w][i] = false;
+        };
         const send_buf = self.sendBuf(w, b);
         @memcpy(send_buf.data[0..byte_len], in_ptr[0..byte_len]);
         try conn.postSendBytes(send_buf, xfer_bytes, (SEND_WR << 16) | (@as(u64, b) << 8) | peer);
@@ -1163,70 +1302,60 @@ pub const MeshGroup = struct {
                 } else {
                     reduceAddTwoSlice(dt, recv_slice, send_slice, dst_slice);
                 }
-                try conn.postRecvSlot(arr.slot);
             }
+        }
+    }
+
+    fn prepareReceives(self: *MeshGroup, w: usize, chunks: usize, bytes: usize) !void {
+        std.debug.assert(chunks <= PIPELINE);
+        for (self.conns[w], 0..) |*conn, peer| {
+            if (peer == self.rank) continue;
+            for (0..chunks) |slot| try conn.postRecvBytes(slot, bytes);
+            try conn.announceReady();
+        }
+        for (self.conns[w], 0..) |*conn, peer| {
+            if (peer != self.rank) try conn.awaitReady(null);
         }
     }
 
     fn allReduceDirect(self: *MeshGroup, comptime dt: DType, w: usize, in_ptr: [*]const u8, out_ptr: [*]u8, count: usize) !void {
         try self.drainWireSends(w);
         const elem_b = dt.elemBytes();
-        const chunk_bytes = (bufferSizeFromMessage(count * elem_b).bytes / elem_b) * elem_b;
-        const n_per_chunk = chunk_bytes / elem_b;
-        const total_chunks = (count + n_per_chunk - 1) / n_per_chunk;
-        const num_peers = self.size - 1;
+        const plan = windowChunkPlan(count, elem_b);
+        const chunk_bytes = plan.chunk_bytes;
+        const n_per_chunk = plan.elems_per_chunk;
+        const total_chunks = plan.total_chunks;
 
-        var completed_send: [PIPELINE]usize = @splat(0);
-        var send_busy: [PIPELINE]bool = @splat(false);
-        var consumed: [MAX_PEERS]usize = @splat(0);
-        var sent_chunks: usize = 0;
         var reduce_chunk: usize = 0;
         var reduce_rank: usize = 0;
 
-        var buff: usize = 0;
-        while (sent_chunks < total_chunks and buff < PIPELINE) : (buff += 1) {
-            const off = sent_chunks * n_per_chunk;
+        try self.prepareReceives(w, total_chunks, chunk_bytes);
+
+        for (0..total_chunks) |buff| {
+            const off = buff * n_per_chunk;
             const elems = @min(n_per_chunk, count - off);
             const byte_len = elems * elem_b;
             const src_slice = in_ptr[off * elem_b ..][0..byte_len];
             @memcpy(self.staging_mem[w][buff * MAX_BUFFER_SIZE ..][0..byte_len], src_slice);
             @memcpy(self.sendBuf(w, buff).data[0..byte_len], src_slice);
             try self.postSendAllBytes(w, buff, chunk_bytes);
-            send_busy[buff] = true;
-            sent_chunks += 1;
         }
 
         while (reduce_chunk < total_chunks or self.anyPendingSends(w)) {
-            try self.pollAll(w, &completed_send);
-            for (0..PIPELINE) |b| {
-                if (send_busy[b] and completed_send[b] == num_peers) {
-                    send_busy[b] = false;
-                    completed_send[b] = 0;
-                }
-            }
+            try self.pollAll(w, null);
 
             while (reduce_chunk < total_chunks) {
                 const write_elem = reduce_chunk * n_per_chunk;
                 const elems = @min(n_per_chunk, count - write_elem);
                 const byte_len = elems * elem_b;
                 const dst_slice = out_ptr[write_elem * elem_b ..][0..byte_len];
-                const b = reduce_chunk % PIPELINE;
 
                 if (reduce_rank == self.rank) {
-                    const src_slice = self.staging_mem[w][b * MAX_BUFFER_SIZE ..][0..byte_len];
+                    const src_slice = self.staging_mem[w][reduce_chunk * MAX_BUFFER_SIZE ..][0..byte_len];
                     if (reduce_rank == 0) {
                         reduceCopySlice(dt, src_slice, dst_slice);
                     } else {
                         reduceAddSlice(dt, src_slice, dst_slice);
-                    }
-                    const next_chunk = reduce_chunk + PIPELINE;
-                    if (next_chunk < total_chunks) {
-                        const off = next_chunk * n_per_chunk;
-                        const next_elems = @min(n_per_chunk, count - off);
-                        @memcpy(
-                            self.staging_mem[w][b * MAX_BUFFER_SIZE ..][0 .. next_elems * elem_b],
-                            in_ptr[off * elem_b ..][0 .. next_elems * elem_b],
-                        );
                     }
                 } else {
                     const arr = self.conns[w][reduce_rank].popArrived() orelse break;
@@ -1236,8 +1365,6 @@ pub const MeshGroup = struct {
                     } else {
                         reduceAddSlice(dt, src_slice, dst_slice);
                     }
-                    consumed[reduce_rank] += 1;
-                    try self.conns[w][reduce_rank].postRecvSlot(arr.slot);
                 }
 
                 reduce_rank += 1;
@@ -1245,27 +1372,6 @@ pub const MeshGroup = struct {
                     reduce_rank = 0;
                     reduce_chunk += 1;
                 }
-            }
-
-            while (sent_chunks < total_chunks) {
-                const b = sent_chunks % PIPELINE;
-                if (send_busy[b]) break;
-                var peers_ready = true;
-                for (0..self.size) |p| {
-                    if (p == self.rank) continue;
-                    if (sent_chunks >= consumed[p] + PIPELINE) {
-                        peers_ready = false;
-                        break;
-                    }
-                }
-                if (!peers_ready) break;
-                const off = sent_chunks * n_per_chunk;
-                const elems = @min(n_per_chunk, count - off);
-                const byte_len = elems * elem_b;
-                @memcpy(self.sendBuf(w, b).data[0..byte_len], in_ptr[off * elem_b ..][0..byte_len]);
-                try self.postSendAllBytes(w, b, chunk_bytes);
-                send_busy[b] = true;
-                sent_chunks += 1;
             }
         }
     }
@@ -1281,21 +1387,18 @@ pub const MeshGroup = struct {
     fn sumScatterOrdered(self: *MeshGroup, comptime dt: DType, w: usize, in_ptr: [*]const u8, out_ptr: [*]u8, count: usize, stride_elems: usize) !void {
         const elem_b = dt.elemBytes();
         const our_chunk = in_ptr + self.rank * stride_elems * elem_b;
-        const chunk_bytes = (bufferSizeFromMessage(count * elem_b).bytes / elem_b) * elem_b;
-        const n_per_chunk = chunk_bytes / elem_b;
-        const total_chunks = (count + n_per_chunk - 1) / n_per_chunk;
-        const num_peers = self.size - 1;
+        const plan = windowChunkPlan(count, elem_b);
+        const chunk_bytes = plan.chunk_bytes;
+        const n_per_chunk = plan.elems_per_chunk;
+        const total_chunks = plan.total_chunks;
 
-        var completed_send: [PIPELINE]usize = @splat(0);
-        var send_busy: [PIPELINE]bool = @splat(false);
-        var consumed: [MAX_PEERS]usize = @splat(0);
-        var sent_chunks: usize = 0;
         var reduce_chunk: usize = 0;
         var reduce_rank: usize = 0;
 
-        var buff: usize = 0;
-        while (sent_chunks < total_chunks and buff < PIPELINE) : (buff += 1) {
-            const off = sent_chunks * n_per_chunk;
+        try self.prepareReceives(w, total_chunks, chunk_bytes);
+
+        for (0..total_chunks) |buff| {
+            const off = buff * n_per_chunk;
             const elems = @min(n_per_chunk, count - off);
             const byte_len = elems * elem_b;
             for (0..self.size) |p| {
@@ -1305,41 +1408,23 @@ pub const MeshGroup = struct {
             }
             @memcpy(self.staging_mem[w][buff * MAX_BUFFER_SIZE ..][0..byte_len], our_chunk[off * elem_b ..][0..byte_len]);
             try self.scatterPostSendAllBytes(w, buff, chunk_bytes);
-            send_busy[buff] = true;
-            sent_chunks += 1;
         }
 
         while (reduce_chunk < total_chunks or self.anyPendingSends(w)) {
-            try self.pollAll(w, &completed_send);
-            for (0..PIPELINE) |b| {
-                if (send_busy[b] and completed_send[b] == num_peers) {
-                    send_busy[b] = false;
-                    completed_send[b] = 0;
-                }
-            }
+            try self.pollAll(w, null);
 
             while (reduce_chunk < total_chunks) {
-                const b = reduce_chunk % PIPELINE;
                 const write_elem = reduce_chunk * n_per_chunk;
                 const elems = @min(n_per_chunk, count - write_elem);
                 const byte_len = elems * elem_b;
                 const dst_slice = out_ptr[write_elem * elem_b ..][0..byte_len];
 
                 if (reduce_rank == self.rank) {
-                    const src_slice = self.staging_mem[w][b * MAX_BUFFER_SIZE ..][0..byte_len];
+                    const src_slice = self.staging_mem[w][reduce_chunk * MAX_BUFFER_SIZE ..][0..byte_len];
                     if (reduce_rank == 0) {
                         reduceCopySlice(dt, src_slice, dst_slice);
                     } else {
                         reduceAddSlice(dt, src_slice, dst_slice);
-                    }
-                    const next_chunk = reduce_chunk + PIPELINE;
-                    if (next_chunk < total_chunks) {
-                        const off = next_chunk * n_per_chunk;
-                        const next_elems = @min(n_per_chunk, count - off);
-                        @memcpy(
-                            self.staging_mem[w][b * MAX_BUFFER_SIZE ..][0 .. next_elems * elem_b],
-                            our_chunk[off * elem_b ..][0 .. next_elems * elem_b],
-                        );
                     }
                 } else {
                     const arr = self.conns[w][reduce_rank].popArrived() orelse break;
@@ -1349,8 +1434,6 @@ pub const MeshGroup = struct {
                     } else {
                         reduceAddSlice(dt, src_slice, dst_slice);
                     }
-                    consumed[reduce_rank] += 1;
-                    try self.conns[w][reduce_rank].postRecvSlot(arr.slot);
                 }
 
                 reduce_rank += 1;
@@ -1359,51 +1442,23 @@ pub const MeshGroup = struct {
                     reduce_chunk += 1;
                 }
             }
-
-            while (sent_chunks < total_chunks) {
-                const b = sent_chunks % PIPELINE;
-                if (send_busy[b]) break;
-                var peers_ready = true;
-                for (0..self.size) |p| {
-                    if (p == self.rank) continue;
-                    if (sent_chunks >= consumed[p] + PIPELINE) {
-                        peers_ready = false;
-                        break;
-                    }
-                }
-                if (!peers_ready) break;
-                const off = sent_chunks * n_per_chunk;
-                const elems = @min(n_per_chunk, count - off);
-                const byte_len = elems * elem_b;
-                for (0..self.size) |p| {
-                    if (p == self.rank) continue;
-                    const src = in_ptr + (p * stride_elems + off) * elem_b;
-                    @memcpy(self.scatterSendBuf(w, b, p).data[0..byte_len], src[0..byte_len]);
-                }
-                try self.scatterPostSendAllBytes(w, b, chunk_bytes);
-                send_busy[b] = true;
-                sent_chunks += 1;
-            }
         }
     }
 
     fn sumScatterUnordered(self: *MeshGroup, comptime dt: DType, w: usize, in_ptr: [*]const u8, out_ptr: [*]u8, count: usize, stride_elems: usize) !void {
         const elem_b = dt.elemBytes();
         const our_chunk = in_ptr + self.rank * stride_elems * elem_b;
-        const chunk_bytes = (bufferSizeFromMessage(count * elem_b).bytes / elem_b) * elem_b;
-        const n_per_chunk = chunk_bytes / elem_b;
-        const total_chunks = (count + n_per_chunk - 1) / n_per_chunk;
-        const num_peers = self.size - 1;
+        const plan = windowChunkPlan(count, elem_b);
+        const chunk_bytes = plan.chunk_bytes;
+        const n_per_chunk = plan.elems_per_chunk;
+        const total_chunks = plan.total_chunks;
 
-        var completed_send: [PIPELINE]usize = @splat(0);
-        var send_busy: [PIPELINE]bool = @splat(false);
-        var consumed: [MAX_PEERS]usize = @splat(0);
-        var sent_chunks: usize = 0;
         var write_off: [MAX_PEERS]usize = @splat(0);
 
-        var buff: usize = 0;
-        while (sent_chunks < total_chunks and buff < PIPELINE) : (buff += 1) {
-            const off = sent_chunks * n_per_chunk;
+        try self.prepareReceives(w, total_chunks, chunk_bytes);
+
+        for (0..total_chunks) |buff| {
+            const off = buff * n_per_chunk;
             const elems = @min(n_per_chunk, count - off);
             const byte_len = elems * elem_b;
             for (0..self.size) |p| {
@@ -1412,11 +1467,11 @@ pub const MeshGroup = struct {
                 @memcpy(self.scatterSendBuf(w, buff, p).data[0..byte_len], src[0..byte_len]);
             }
             try self.scatterPostSendAllBytes(w, buff, chunk_bytes);
-            send_busy[buff] = true;
-            sent_chunks += 1;
         }
 
-        @memcpy(out_ptr[0 .. count * elem_b], our_chunk[0 .. count * elem_b]);
+        if (out_ptr != our_chunk) {
+            @memcpy(out_ptr[0 .. count * elem_b], our_chunk[0 .. count * elem_b]);
+        }
 
         while (true) {
             var all_recvs_done = true;
@@ -1429,13 +1484,7 @@ pub const MeshGroup = struct {
             }
             if (all_recvs_done and !self.anyPendingSends(w)) break;
 
-            try self.pollAll(w, &completed_send);
-            for (0..PIPELINE) |b| {
-                if (send_busy[b] and completed_send[b] == num_peers) {
-                    send_busy[b] = false;
-                    completed_send[b] = 0;
-                }
-            }
+            try self.pollAll(w, null);
 
             for (0..self.size) |p| {
                 if (p == self.rank) continue;
@@ -1445,34 +1494,7 @@ pub const MeshGroup = struct {
                     const byte_len = elems * elem_b;
                     reduceAddSlice(dt, self.conns[w][p].recv_pool[arr.slot].data[0..byte_len], out_ptr[write_off[p] * elem_b ..][0..byte_len]);
                     write_off[p] += elems;
-                    consumed[p] += 1;
-                    try self.conns[w][p].postRecvSlot(arr.slot);
                 }
-            }
-
-            while (sent_chunks < total_chunks) {
-                const b = sent_chunks % PIPELINE;
-                if (send_busy[b]) break;
-                var peers_ready = true;
-                for (0..self.size) |p| {
-                    if (p == self.rank) continue;
-                    if (sent_chunks >= consumed[p] + PIPELINE) {
-                        peers_ready = false;
-                        break;
-                    }
-                }
-                if (!peers_ready) break;
-                const off = sent_chunks * n_per_chunk;
-                const elems = @min(n_per_chunk, count - off);
-                const byte_len = elems * elem_b;
-                for (0..self.size) |p| {
-                    if (p == self.rank) continue;
-                    const src = in_ptr + (p * stride_elems + off) * elem_b;
-                    @memcpy(self.scatterSendBuf(w, b, p).data[0..byte_len], src[0..byte_len]);
-                }
-                try self.scatterPostSendAllBytes(w, b, chunk_bytes);
-                send_busy[b] = true;
-                sent_chunks += 1;
             }
         }
     }
@@ -1493,7 +1515,11 @@ pub const MeshGroup = struct {
 
     pub fn allGather(self: *MeshGroup, in_ptr: [*]const u8, out_ptr: [*]u8, n_bytes: usize) !void {
         if (n_bytes == 0) return;
-        try self.allGatherWire(0, in_ptr, out_ptr, n_bytes, n_bytes);
+        const window = PIPELINE * MAX_BUFFER_SIZE;
+        var off: usize = 0;
+        while (off < n_bytes) : (off += window) {
+            try self.allGatherWire(0, in_ptr + off, out_ptr + off, @min(window, n_bytes - off), n_bytes);
+        }
     }
 
     fn allGatherWire(self: *MeshGroup, w: usize, in_ptr: [*]const u8, out_ptr: [*]u8, n_bytes: usize, stride: usize) !void {
@@ -1503,24 +1529,19 @@ pub const MeshGroup = struct {
             @memcpy(our_data[0..n_bytes], in_ptr[0..n_bytes]);
         }
 
-        const n_chunk = bufferSizeFromMessage(n_bytes).bytes;
-        const total_chunks = (n_bytes + n_chunk - 1) / n_chunk;
-        const num_peers = self.size - 1;
+        const plan = windowChunkPlan(n_bytes, 1);
+        const n_chunk = plan.chunk_bytes;
+        const total_chunks = plan.total_chunks;
 
-        var completed_send: [PIPELINE]usize = @splat(0);
-        var send_busy: [PIPELINE]bool = @splat(false);
-        var consumed: [MAX_PEERS]usize = @splat(0);
-        var sent_chunks: usize = 0;
         var write_off: [MAX_PEERS]usize = @splat(0);
 
-        var buff: usize = 0;
-        while (sent_chunks < total_chunks and buff < PIPELINE) : (buff += 1) {
-            const off = sent_chunks * n_chunk;
+        try self.prepareReceives(w, total_chunks, n_chunk);
+
+        for (0..total_chunks) |buff| {
+            const off = buff * n_chunk;
             const len = @min(n_chunk, n_bytes - off);
             @memcpy(self.sendBuf(w, buff).data[0..len], our_data[off..][0..len]);
             try self.postSendAllBytes(w, buff, n_chunk);
-            send_busy[buff] = true;
-            sent_chunks += 1;
         }
 
         while (true) {
@@ -1534,13 +1555,7 @@ pub const MeshGroup = struct {
             }
             if (all_recvs_done and !self.anyPendingSends(w)) break;
 
-            try self.pollAll(w, &completed_send);
-            for (0..PIPELINE) |b| {
-                if (send_busy[b] and completed_send[b] == num_peers) {
-                    send_busy[b] = false;
-                    completed_send[b] = 0;
-                }
-            }
+            try self.pollAll(w, null);
 
             for (0..self.size) |p| {
                 if (p == self.rank) continue;
@@ -1549,29 +1564,7 @@ pub const MeshGroup = struct {
                     const len = @min(n_chunk, n_bytes - write_off[p]);
                     @memcpy(out_ptr[p * stride + write_off[p] ..][0..len], self.conns[w][p].recv_pool[arr.slot].data[0..len]);
                     write_off[p] += len;
-                    consumed[p] += 1;
-                    try self.conns[w][p].postRecvSlot(arr.slot);
                 }
-            }
-
-            while (sent_chunks < total_chunks) {
-                const b = sent_chunks % PIPELINE;
-                if (send_busy[b]) break;
-                var peers_ready = true;
-                for (0..self.size) |p| {
-                    if (p == self.rank) continue;
-                    if (sent_chunks >= consumed[p] + PIPELINE) {
-                        peers_ready = false;
-                        break;
-                    }
-                }
-                if (!peers_ready) break;
-                const off = sent_chunks * n_chunk;
-                const len = @min(n_chunk, n_bytes - off);
-                @memcpy(self.sendBuf(w, b).data[0..len], our_data[off..][0..len]);
-                try self.postSendAllBytes(w, b, n_chunk);
-                send_busy[b] = true;
-                sent_chunks += 1;
             }
         }
     }
@@ -1579,61 +1572,13 @@ pub const MeshGroup = struct {
     pub fn sendTo(self: *MeshGroup, in_ptr: [*]const u8, n_bytes: usize, dst: usize) !void {
         if (n_bytes == 0 or dst == self.rank) return;
         try self.drainWireSends(0);
-        const n_chunk = bufferSizeFromMessage(n_bytes).bytes;
-        var completed: [PIPELINE]usize = @splat(0);
-        var off: usize = 0;
-        var chunk_idx: usize = 0;
-
-        while (off < n_bytes) : (chunk_idx += 1) {
-            if (chunk_idx > 0 and chunk_idx % PIPELINE == 0) {
-                while (self.conns[0][dst].arrived_len == 0) {
-                    _ = try self.conns[0][dst].pollEvents(&completed);
-                }
-                const ack = self.conns[0][dst].popArrived().?;
-                try self.conns[0][dst].postRecvSlot(ack.slot);
-            }
-            const len = @min(n_chunk, n_bytes - off);
-            const b = chunk_idx % PIPELINE;
-            while (self.conns[0][dst].pending_sends >= PIPELINE) {
-                _ = try self.conns[0][dst].pollEvents(&completed);
-            }
-            @memcpy(self.sendBuf(0, b).data[0..len], in_ptr[off..][0..len]);
-            try self.conns[0][dst].postSendBytes(self.sendBuf(0, b), n_chunk, (SEND_WR << 16) | (@as(u64, b) << 8) | dst);
-            off += len;
-        }
-        while (self.conns[0][dst].pending_sends > 0) {
-            _ = try self.conns[0][dst].pollEvents(&completed);
-        }
+        try self.conns[0][dst].sendMessage(self.sendBuf(0, 0), in_ptr[0..n_bytes]);
     }
 
     pub fn recvFrom(self: *MeshGroup, out_ptr: [*]u8, n_bytes: usize, src: usize) !void {
         if (n_bytes == 0 or src == self.rank) return;
         try self.drainWireSends(0);
-        const n_chunk = bufferSizeFromMessage(n_bytes).bytes;
-        var completed: [PIPELINE]usize = @splat(0);
-        var off: usize = 0;
-        var chunk_idx: usize = 0;
-
-        while (off < n_bytes) : (chunk_idx += 1) {
-            while (self.conns[0][src].arrived_len == 0) {
-                _ = try self.conns[0][src].pollEvents(&completed);
-            }
-            const arr = self.conns[0][src].popArrived().?;
-            const len = @min(n_chunk, n_bytes - off);
-            @memcpy(out_ptr[off..][0..len], self.conns[0][src].recv_pool[arr.slot].data[0..len]);
-            try self.conns[0][src].postRecvSlot(arr.slot);
-            off += len;
-            if ((chunk_idx + 1) % PIPELINE == 0 and off < n_bytes) {
-                while (self.conns[0][src].pending_sends > 0) {
-                    _ = try self.conns[0][src].pollEvents(&completed);
-                }
-                self.sendBuf(0, 0).data[0] = 1;
-                try self.conns[0][src].postSendBytes(self.sendBuf(0, 0), FRAME_SIZE, (SEND_WR << 16) | src);
-            }
-        }
-        while (self.conns[0][src].pending_sends > 0) {
-            _ = try self.conns[0][src].pollEvents(&completed);
-        }
+        try self.conns[0][src].recvMessage(out_ptr[0..n_bytes]);
     }
 };
 
@@ -1716,8 +1661,8 @@ pub const RingGroup = struct {
             const peer_left_for_our_right = &all_dests[right_rank * 2 * n_conns + w];
             try left[w].qpRtrRts(peer_right_for_our_left);
             try right[w].qpRtrRts(peer_left_for_our_right);
-            try left[w].postInitialRecvs();
-            try right[w].postInitialRecvs();
+            try left[w].postReadyRecv();
+            try right[w].postReadyRecv();
         }
         try sc.barrier();
 
@@ -1797,17 +1742,24 @@ pub const RingGroup = struct {
         comptime dt: DType,
         comptime reduce: bool,
     ) !void {
-        const s_elems = if (send_off_elems < total_elems) @min(chunk_elems, total_elems - send_off_elems) else 0;
-        const r_elems = if (recv_off_elems < total_elems) @min(chunk_elems, total_elems - recv_off_elems) else 0;
-        const max_bytes = @max(s_elems, r_elems) * elem_b;
+        const max_bytes = chunk_elems * elem_b;
         if (max_bytes == 0) return;
 
         const step_bytes = (bufferSizeFromMessage(chunk_elems * elem_b).bytes / elem_b) * elem_b;
         var off_b: usize = 0;
         while (off_b < max_bytes) : (off_b += step_bytes) {
-            const s_len = if (off_b < s_elems * elem_b) @min(step_bytes, s_elems * elem_b - off_b) else 0;
-            const r_len = if (off_b < r_elems * elem_b) @min(step_bytes, r_elems * elem_b - off_b) else 0;
-            const s_xfer = if (s_len > 0) @max(FRAME_SIZE, std.mem.alignForward(usize, s_len, FRAME_SIZE)) else 0;
+            const xfer = ringStepTransfer(send_off_elems, recv_off_elems, chunk_elems, total_elems, elem_b, off_b, step_bytes);
+            const s_len = xfer.s_len;
+            const r_len = xfer.r_len;
+            const s_xfer = xfer.s_xfer;
+            const r_xfer = xfer.r_xfer;
+            if (r_len > 0) {
+                try self.left[0].postRecvBytes(0, r_xfer);
+            }
+            try self.left[0].announceReady();
+            try self.right[0].announceReady();
+            try self.left[0].awaitReady(null);
+            try self.right[0].awaitReady(null);
             if (s_len > 0) {
                 @memcpy(self.sBuf(0, 0, 0).data[0..s_len], src_ptr[send_off_elems * elem_b + off_b ..][0..s_len]);
                 try self.right[0].postSendBytes(self.sBuf(0, 0, 0), s_xfer, (SEND_WR << 16) | 2);
@@ -1820,7 +1772,6 @@ pub const RingGroup = struct {
                         const dst_slice = dst_ptr[recv_off_elems * elem_b + off_b ..][0..r_len];
                         const rec_slice = self.left[0].recv_pool[arr.slot].data[0..r_len];
                         if (reduce) reduceAddSlice(dt, rec_slice, dst_slice) else @memcpy(dst_slice, rec_slice);
-                        try self.left[0].postRecvSlot(arr.slot);
                         recv_done = true;
                     }
                 }
@@ -1846,43 +1797,12 @@ pub const RingGroup = struct {
 
     pub fn sendBytes(self: *RingGroup, in_ptr: [*]const u8, n_bytes: usize, dst: usize) !void {
         _ = dst;
-        if (n_bytes == 0) return;
-        const n_chunk = bufferSizeFromMessage(n_bytes).bytes;
-        var off: usize = 0;
-        var chunk_idx: usize = 0;
-        while (off < n_bytes) : (chunk_idx += 1) {
-            if (chunk_idx > 0 and chunk_idx % PIPELINE == 0) {
-                while (self.right[0].arrived_len == 0) _ = try self.right[0].pollEvents(null);
-                const ack = self.right[0].popArrived().?;
-                try self.right[0].postRecvSlot(ack.slot);
-            }
-            const len = @min(n_chunk, n_bytes - off);
-            @memcpy(self.sBuf(0, 0, 0).data[0..len], in_ptr[off..][0..len]);
-            try self.right[0].postSendBytes(self.sBuf(0, 0, 0), n_chunk, (SEND_WR << 16) | 1);
-            while (self.right[0].pending_sends > 0) _ = try self.right[0].pollEvents(null);
-            off += len;
-        }
+        try self.right[0].sendMessage(self.sBuf(0, 0, 0), in_ptr[0..n_bytes]);
     }
 
     pub fn recvBytes(self: *RingGroup, out_ptr: [*]u8, n_bytes: usize, src: usize) !void {
         _ = src;
-        if (n_bytes == 0) return;
-        const n_chunk = bufferSizeFromMessage(n_bytes).bytes;
-        var off: usize = 0;
-        var chunk_idx: usize = 0;
-        while (off < n_bytes) : (chunk_idx += 1) {
-            while (self.left[0].arrived_len == 0) _ = try self.left[0].pollEvents(null);
-            const arr = self.left[0].popArrived().?;
-            const len = @min(n_chunk, n_bytes - off);
-            @memcpy(out_ptr[off..][0..len], self.left[0].recv_pool[arr.slot].data[0..len]);
-            try self.left[0].postRecvSlot(arr.slot);
-            off += len;
-            if ((chunk_idx + 1) % PIPELINE == 0 and off < n_bytes) {
-                self.sBuf(0, 1, 0).data[0] = 1;
-                try self.left[0].postSendBytes(self.sBuf(0, 1, 0), FRAME_SIZE, (SEND_WR << 16) | 2);
-                while (self.left[0].pending_sends > 0) _ = try self.left[0].pollEvents(null);
-            }
-        }
+        try self.left[0].recvMessage(out_ptr[0..n_bytes]);
     }
 };
 
@@ -2038,6 +1958,59 @@ pub const JacclGroup = struct {
 };
 
 // ── Tests ──────────────────────────────────────────────────────────────────
+
+test "jaccl: two TB5 ranks reduce short and pipelined messages" {
+    const world = std.c.getenv("MLX_WORLD_SIZE") orelse return error.SkipZigTest;
+    if (!std.mem.eql(u8, std.mem.span(world), "2")) return error.SkipZigTest;
+    const rank = try std.fmt.parseInt(u32, std.mem.span(std.c.getenv("MLX_RANK") orelse return error.SkipZigTest), 10);
+    const devices = std.mem.span(std.c.getenv("MLX_IBV_DEVICES") orelse return error.SkipZigTest);
+    const coord = std.mem.span(std.c.getenv("MLX_JACCL_COORDINATOR") orelse return error.SkipZigTest);
+    const a = std.testing.allocator;
+    var group = try JacclGroup.init(a, rank, 2, devices, coord, true);
+    defer group.deinit();
+
+    for ([_]usize{ 2, 5120, MAX_BUFFER_SIZE + 1 }) |count| {
+        const data = try a.alloc(u16, count);
+        defer a.free(data);
+        for (data, 0..) |*value, i| value.* = f32ToBf16(@floatFromInt(i % 17 + rank));
+        try group.allSumBF16(data.ptr, data.ptr, count);
+        for (data, 0..) |value, i| try std.testing.expectEqual(f32ToBf16(@floatFromInt(2 * (i % 17) + 1)), value);
+    }
+
+    for ([_]usize{ 16, 5120, MAX_BUFFER_SIZE + 17, PIPELINE * MAX_BUFFER_SIZE + 17 }) |n_bytes| {
+        const send_buf = try a.alloc(u8, n_bytes);
+        defer a.free(send_buf);
+        const gathered = try a.alloc(u8, 2 * n_bytes);
+        defer a.free(gathered);
+        @memset(gathered, 0);
+        for (send_buf, 0..) |*b, i| b.* = @truncate((i * 31 + rank * 97 + 1) & 0xff);
+        try group.allGather(send_buf.ptr, gathered.ptr, n_bytes);
+        for (0..2) |r| {
+            for (0..n_bytes) |i| {
+                const want: u8 = @truncate((i * 31 + r * 97 + 1) & 0xff);
+                try std.testing.expectEqual(want, gathered[r * n_bytes + i]);
+            }
+        }
+    }
+
+    for ([_]u32{ 0, 1 }) |root| {
+        for ([_]usize{ 13, 16, 5123, MAX_BUFFER_SIZE + 16 }) |n_bytes| {
+            const buf = try a.alignedAlloc(u8, .@"4", n_bytes);
+            defer a.free(buf);
+            for (buf, 0..) |*b, i| {
+                b.* = if (rank == root)
+                    @truncate((i * 17 + root * 53 + 7) & 0xff)
+                else
+                    0xaa;
+            }
+            try group.broadcast(buf.ptr, n_bytes, root);
+            for (buf, 0..) |b, i| {
+                const want: u8 = @truncate((i * 17 + root * 53 + 7) & 0xff);
+                try std.testing.expectEqual(want, b);
+            }
+        }
+    }
+}
 
 test "jaccl: parses TP2, TP4, multi-wire mesh and ring-only JSON topologies" {
     const t = std.testing;
@@ -2277,4 +2250,257 @@ test "jaccl: Connection arrived FIFO wraps across RECV_POOL and ibv_shim_dest ex
         try t.expectEqual(@as(u32, @intCast(128 + i)), item.byte_len);
     }
     try t.expect(cn.popArrived() == null);
+}
+
+test "jaccl: Connection postReadyRecv and announceReady fail fast when peer failure is set" {
+    var fail: FailureState = .{};
+    fail.failed.store(true, .release);
+    var cn: Connection = .{ .failure = &fail };
+    try std.testing.expectError(error.JacclPeerFailed, cn.postReadyRecv());
+    try std.testing.expectEqual(@as(usize, 0), cn.next_ready_offset);
+    try std.testing.expectError(error.JacclPeerFailed, cn.announceReady());
+    try std.testing.expectEqual(@as(usize, 0), cn.next_ready_offset);
+}
+
+test "jaccl: window sizing keeps total_chunks <= PIPELINE and send/recv wire lengths matched" {
+    const t = std.testing;
+    const boundary_bytes = [_]usize{
+        1,
+        4095,
+        4096,
+        4097,
+        8191,
+        8192,
+        524287,
+        524288,
+        524289,
+        1048576,
+    };
+
+    for (boundary_bytes) |n_bytes| {
+        const byte_plan = windowChunkPlan(n_bytes, 1);
+        try t.expect(byte_plan.total_chunks >= 1 and byte_plan.total_chunks <= PIPELINE);
+        try t.expect(byte_plan.chunk_bytes >= FRAME_SIZE and byte_plan.chunk_bytes <= MAX_BUFFER_SIZE);
+        try t.expect(byte_plan.total_chunks * byte_plan.chunk_bytes >= n_bytes);
+        try t.expect((byte_plan.total_chunks - 1) * byte_plan.chunk_bytes < n_bytes);
+
+        if (n_bytes <= MAX_BUFFER_SIZE) {
+            const xfer = twoRankWireBytes(n_bytes);
+            try t.expect(xfer >= n_bytes and xfer <= MAX_BUFFER_SIZE);
+            try t.expectEqual(@as(usize, 0), xfer % 64);
+        }
+
+        for ([_]DType{ .u8, .bf16, .f16, .f32, .u32 }) |dt| {
+            const elem_b = dt.elemBytes();
+            const counts = [_]usize{
+                @max(@as(usize, 1), n_bytes / elem_b),
+                @min(PIPELINE * MAX_BUFFER_SIZE / elem_b, (n_bytes + elem_b - 1) / elem_b),
+            };
+            for (counts) |count| {
+                const plan = windowChunkPlan(count, elem_b);
+                try t.expect(plan.total_chunks >= 1 and plan.total_chunks <= PIPELINE);
+                try t.expect(plan.chunk_bytes >= FRAME_SIZE and plan.chunk_bytes <= MAX_BUFFER_SIZE);
+                try t.expectEqual(@as(usize, 0), plan.chunk_bytes % elem_b);
+                try t.expectEqual(plan.chunk_bytes, plan.elems_per_chunk * elem_b);
+                try t.expect(plan.total_chunks * plan.elems_per_chunk >= count);
+                try t.expect((plan.total_chunks - 1) * plan.elems_per_chunk < count);
+
+                // Both prepareReceives and postSendAllBytes post `plan.chunk_bytes` for every chunk in `0..plan.total_chunks`.
+                var covered_elems: usize = 0;
+                for (0..plan.total_chunks) |chunk_idx| {
+                    const off = chunk_idx * plan.elems_per_chunk;
+                    const elems = @min(plan.elems_per_chunk, count - off);
+                    try t.expect(elems > 0);
+                    try t.expect(elems * elem_b <= plan.chunk_bytes);
+                    covered_elems += elems;
+                }
+                try t.expectEqual(count, covered_elems);
+            }
+        }
+    }
+
+    // Verify sendMessage/recvMessage window count, slot count, and wire length parity across single- and multi-window sizes.
+    const message_sizes = boundary_bytes ++ [_]usize{ 1048577, 2 * PIPELINE * MAX_BUFFER_SIZE + 17 };
+    for (message_sizes) |msg_len| {
+        const wire_bytes = bufferSizeFromMessage(msg_len).bytes;
+        try t.expect(wire_bytes >= FRAME_SIZE and wire_bytes <= MAX_BUFFER_SIZE);
+        var send_off: usize = 0;
+        var recv_off: usize = 0;
+        var windows: usize = 0;
+        while (send_off < msg_len or recv_off < msg_len) {
+            const send_slots = messageWindowSlots(msg_len - send_off, wire_bytes);
+            const recv_slots = messageWindowSlots(msg_len - recv_off, wire_bytes);
+            try t.expectEqual(recv_slots, send_slots);
+            try t.expect(send_slots >= 1 and send_slots <= PIPELINE);
+            for (0..send_slots) |_| {
+                const s_len = @min(wire_bytes, msg_len - send_off);
+                const r_len = @min(wire_bytes, msg_len - recv_off);
+                try t.expectEqual(r_len, s_len);
+                try t.expect(s_len > 0 and s_len <= wire_bytes);
+                send_off += s_len;
+                recv_off += r_len;
+            }
+            windows += 1;
+        }
+        try t.expectEqual(msg_len, send_off);
+        try t.expectEqual(msg_len, recv_off);
+        if (msg_len <= PIPELINE * MAX_BUFFER_SIZE) try t.expectEqual(@as(usize, 1), windows);
+    }
+}
+
+test "jaccl: RingGroup transfer sizing matches s_xfer and r_xfer across uneven counts" {
+    const t = std.testing;
+    var saw_zero_tail = false;
+    var saw_partial_chunk = false;
+
+    for ([_]usize{ 2, 3, 4, 8 }) |size| {
+        for ([_]DType{ .u8, .bf16, .f32 }) |dt| {
+            const elem_b = dt.elemBytes();
+            for ([_]usize{ 1, 3, 5, 7, 13, 2049, 4097, 524289 }) |count| {
+                const chunk_elems = (count + size - 1) / size;
+                const max_bytes = chunk_elems * elem_b;
+                const step_bytes = (bufferSizeFromMessage(chunk_elems * elem_b).bytes / elem_b) * elem_b;
+
+                var send_chunk: [MAX_PEERS]usize = undefined;
+                var recv_chunk: [MAX_PEERS]usize = undefined;
+                for (0..size) |r| {
+                    send_chunk[r] = r;
+                    recv_chunk[r] = (r + size - 1) % size;
+                }
+
+                // Both reduce-scatter (size - 1 steps) and all-gather (size - 1 steps).
+                for (0..2 * (size - 1)) |_| {
+                    var off_b: usize = 0;
+                    while (off_b < max_bytes) : (off_b += step_bytes) {
+                        for (0..size) |r| {
+                            const right = (r + 1) % size;
+                            const tx = ringStepTransfer(
+                                send_chunk[r] * chunk_elems,
+                                recv_chunk[r] * chunk_elems,
+                                chunk_elems,
+                                count,
+                                elem_b,
+                                off_b,
+                                step_bytes,
+                            );
+                            const rx = ringStepTransfer(
+                                send_chunk[right] * chunk_elems,
+                                recv_chunk[right] * chunk_elems,
+                                chunk_elems,
+                                count,
+                                elem_b,
+                                off_b,
+                                step_bytes,
+                            );
+                            try t.expectEqual(tx.s_len, rx.r_len);
+                            try t.expectEqual(tx.s_xfer, rx.r_xfer);
+                            try t.expect(tx.s_xfer <= MAX_BUFFER_SIZE);
+                            if (tx.s_len == 0) {
+                                try t.expectEqual(@as(usize, 0), tx.s_xfer);
+                                saw_zero_tail = true;
+                            } else {
+                                try t.expect(tx.s_xfer >= FRAME_SIZE);
+                                try t.expectEqual(@as(usize, 0), tx.s_xfer % FRAME_SIZE);
+                                try t.expect(tx.s_xfer >= tx.s_len);
+                                if (tx.s_len < step_bytes) saw_partial_chunk = true;
+                            }
+                        }
+                    }
+                    for (0..size) |r| {
+                        send_chunk[r] = recv_chunk[r];
+                        recv_chunk[r] = (recv_chunk[r] + size - 1) % size;
+                    }
+                }
+            }
+        }
+    }
+    try t.expect(saw_zero_tail);
+    try t.expect(saw_partial_chunk);
+}
+
+test "jaccl: Connection ready credit offset alternation and CQE accounting" {
+    const t = std.testing;
+
+    // Credit buffer regions in recv_pool[RECV_POOL - 1] are disjoint and alternate 0 <-> 64.
+    var off: usize = 0;
+    try t.expectEqual(@as(usize, 0), off);
+    off = Connection.nextReadyRecvOffset(off);
+    try t.expectEqual(@as(usize, 64), off);
+    off = Connection.nextReadyRecvOffset(off);
+    try t.expectEqual(@as(usize, 0), off);
+    off = Connection.nextReadyRecvOffset(off);
+    try t.expectEqual(@as(usize, 64), off);
+    try t.expectEqual(@as(usize, 64), Connection.ready_bytes);
+    try t.expect(3 * Connection.ready_bytes <= MAX_BUFFER_SIZE);
+
+    var cn: Connection = .{};
+    var done: [PIPELINE]usize = @splat(0);
+
+    // Ready receive completions accumulate credit; awaitReady consumes one at a time without polling CQ.
+    const ready_recv_wc: c.ibv_shim_wc = .{
+        .wr_id = Connection.ready_recv_wr << 16,
+        .status = 0,
+        .opcode = 0,
+        .byte_len = Connection.ready_bytes,
+        .qp_num = 1,
+    };
+    try cn.applyWc(ready_recv_wc, &done);
+    try cn.applyWc(ready_recv_wc, &done);
+    try t.expectEqual(@as(usize, 2), cn.ready_received);
+    try cn.awaitReady(&done);
+    try t.expectEqual(@as(usize, 1), cn.ready_received);
+    try cn.awaitReady(&done);
+    try t.expectEqual(@as(usize, 0), cn.ready_received);
+
+    // Ready send completion is explicitly handled without altering data send/recv accounting.
+    cn.pending_sends = 1;
+    const ready_send_wc: c.ibv_shim_wc = .{
+        .wr_id = Connection.ready_send_wr << 16,
+        .status = 0,
+        .opcode = 0,
+        .byte_len = Connection.ready_bytes,
+        .qp_num = 1,
+    };
+    try cn.applyWc(ready_send_wc, &done);
+    try t.expectEqual(@as(usize, 0), cn.ready_received);
+    try t.expectEqual(@as(usize, 1), cn.pending_sends);
+    try t.expectEqual(@as(usize, 0), cn.arrived_len);
+    try t.expectEqual(@as(usize, 0), done[0]);
+    try t.expectEqual(@as(usize, 0), done[1]);
+
+    // Data send completion decrements pending_sends and updates send_buf_done slot.
+    const data_send_wc: c.ibv_shim_wc = .{
+        .wr_id = (SEND_WR << 16) | (1 << 8) | 0,
+        .status = 0,
+        .opcode = 0,
+        .byte_len = FRAME_SIZE,
+        .qp_num = 1,
+    };
+    try cn.applyWc(data_send_wc, &done);
+    try t.expectEqual(@as(usize, 0), cn.pending_sends);
+    try t.expectEqual(@as(usize, 0), done[0]);
+    try t.expectEqual(@as(usize, 1), done[1]);
+    try t.expectError(error.JacclUnexpectedSendWc, cn.applyWc(data_send_wc, &done));
+
+    // Data recv completions enqueue into arrived FIFO and guard against overflow.
+    for (0..RECV_POOL) |slot| {
+        try cn.applyWc(.{
+            .wr_id = (RECV_WR << 16) | slot,
+            .status = 0,
+            .opcode = 0,
+            .byte_len = @intCast(FRAME_SIZE + slot),
+            .qp_num = 1,
+        }, &done);
+    }
+    try t.expectEqual(RECV_POOL, cn.arrived_len);
+    try t.expectError(error.JacclRecvQueueOverflow, cn.applyWc(.{
+        .wr_id = RECV_WR << 16,
+        .status = 0,
+        .opcode = 0,
+        .byte_len = FRAME_SIZE,
+        .qp_num = 1,
+    }, &done));
+    const first = cn.popArrived().?;
+    try t.expectEqual(@as(u8, 0), first.slot);
+    try t.expectEqual(@as(u32, FRAME_SIZE), first.byte_len);
 }

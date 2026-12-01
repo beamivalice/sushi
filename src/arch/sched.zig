@@ -652,11 +652,23 @@ fn isHook(comptime name: []const u8) bool {
     return false;
 }
 
-test "every enabled arch publishes a sched module, and each of its declarations is a hook the dispatch calls" {
+/// Arch-internal grouped-scheduler exports read by an arch's own state/tests (not dispatch hooks).
+const internal_exports = [_][]const u8{
+    "GroupSched",
+    "evalGroupVerdicts",
+};
+
+fn isInternalExport(comptime name: []const u8) bool {
+    @setEvalBranchQuota(100_000);
+    inline for (internal_exports) |h| if (std.mem.eql(u8, h, name)) return true;
+    return false;
+}
+
+test "every enabled arch publishes a sched module, with only its known public declarations" {
     inline for (comptime std.meta.tags(Tag)) |t| {
         const M = S(t);
         inline for (comptime std.meta.declarations(M)) |d| {
-            if (comptime !isHook(d)) @compileError(@tagName(t) ++ " sched module declares " ++ d ++ ", which no dispatch function reads");
+            if (comptime !isHook(d) and !isInternalExport(d)) @compileError(@tagName(t) ++ " sched module declares " ++ d ++ ", which no dispatch function reads");
         }
     }
 }

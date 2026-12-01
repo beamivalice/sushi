@@ -31,6 +31,27 @@ const selection = contract.selection;
 const servedOn = contract.servedOn;
 const servedRows = contract.servedRows;
 
+fn leasedPrefillRows(config: *const model_mod.ModelConfig, prompt: []const u32) usize {
+    if (prompt.len <= 1) return 0;
+    var tok = Tokenizer.initEmpty(testing.allocator);
+    defer tok.deinit();
+    const prefix_len = prompt.len - 1;
+    const raw = @import("arch/config.zig").snapshotBackoff(config, &tok, prompt) orelse prefill_plan.SSM_SNAPSHOT_BACKOFF;
+    return prefix_len - prefill_plan.snapshotBackoffOf(true, prefix_len, false, raw);
+}
+
+test "cooler pool: leasedPrefillRows matches snapshotBackoffOf without underflow on short prompts" {
+    const cfg: model_mod.ModelConfig = .{};
+    try testing.expectEqual(@as(usize, 0), leasedPrefillRows(&cfg, &.{}));
+    try testing.expectEqual(@as(usize, 0), leasedPrefillRows(&cfg, &.{1}));
+    var short: [prefill_plan.SSM_SNAPSHOT_BACKOFF]u32 = @splat(1);
+    try testing.expectEqual(@as(usize, short.len - 1), leasedPrefillRows(&cfg, &short));
+    var at_bound: [prefill_plan.SSM_SNAPSHOT_BACKOFF + 1]u32 = @splat(1);
+    try testing.expectEqual(@as(usize, at_bound.len - 1), leasedPrefillRows(&cfg, &at_bound));
+    var past_bound: [prefill_plan.SSM_SNAPSHOT_BACKOFF + 2]u32 = @splat(1);
+    try testing.expectEqual(@as(usize, 1), leasedPrefillRows(&cfg, &past_bound));
+}
+
 fn requirePoolCapDir(comptime C: type, dir: []const u8) !void {
     var cfg = try contract.prepareConfig(C, dir, true);
     defer cfg.deinit(testing.allocator);
@@ -862,7 +883,7 @@ test "cooler contract: a DeepSeek decode whose read-back of a released pool is r
     ld.config.pinned_prefill_chunk = 2048;
     var long: [2048]u32 = undefined;
     for (&long, 0..) |*t, i| t.* = ids[(i * 7 + i / ids.len) % ids.len];
-    const wide = long.len - (@import("dsv41/arch.zig").completion_backoff + 1);
+    const wide = leasedPrefillRows(&ld.config, &long);
     const need = borrow.prefillNeed(&m.cfg, @import("cooler_side.zig").onEngine(&ld.config), wide, wide);
     LeaseProbe.engine = engine;
     defer LeaseProbe.engine = null;
@@ -1058,7 +1079,7 @@ test "cooler contract: a DeepSeek decode forward reads back every pool its prefi
     ld.config.pinned_prefill_chunk = 2048;
     var long: [2048]u32 = undefined;
     for (&long, 0..) |*t, i| t.* = ids[(i * 7 + i / ids.len) % ids.len];
-    const wide = long.len - (@import("dsv41/arch.zig").completion_backoff + 1);
+    const wide = leasedPrefillRows(&ld.config, &long);
     const need = borrow.prefillNeed(&m.cfg, @import("cooler_side.zig").onEngine(&ld.config), wide, wide);
     LeaseProbe.engine = engine;
     defer LeaseProbe.engine = null;

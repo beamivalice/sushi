@@ -315,6 +315,13 @@ route and the MLX arm still build the bank at prepare time.
   The last unload of a model on MLX gives back MLX's side the same way (`arch_handle.adopt` counts them, `destroy`
   drops at zero), pinned from zero by `the last model on MLX's side gives back the arrays the EXL3 module cached`.
 
+### Tensor parallelism over Thunderbolt 5
+
+The direct JACCL transport posts each receive for the peer's padded wire length. A peer sends data after the receiver
+announces its posted window. Each queue pair reserves a fixed-size readiness receive after each window of up to two payloads.
+To check both physical ranks, run `zig build test-host -Doptimize=ReleaseFast -Dtest-filter="two TB5 ranks"` on each,
+with its serving values for `MLX_RANK`, `MLX_WORLD_SIZE=2`, `MLX_IBV_DEVICES` and `MLX_JACCL_COORDINATOR`.
+
 ## Crossing between the two
 
 - **MLX reads ours (lend).** A tensor of ours goes to an MLX op as an MLX array over the same bytes; our queue is
