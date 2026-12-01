@@ -6,7 +6,7 @@ const mlx = @import("../mlx.zig");
 const core = @import("../tensor/core.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
-const mlx_pages = @import("../mlx_pages.zig");
+const fixed_ring = plan.fixed_ring;
 const kv_cache = @import("../kv_cache.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const kv_quant = @import("../kv_quant.zig");
@@ -77,7 +77,7 @@ pub const Plans = struct {
     encode: plan.region.Need = .{},
     region: plan.region.Need = .{},
     region_rows: usize = 0,
-    wide_cache: std.AutoHashMapUnmanaged(usize, plan.region.Need) = .empty,
+    wide_cache: plan.probe.WideCache = .empty,
     sample: SampleState = .{},
     host: ArenaHost = .{},
     glue_guard: ArenaHost.NarrowGuard = .{},
@@ -141,39 +141,30 @@ pub const Plans = struct {
     }
 
     fn freeFixedBlocks(p: *Plans) void {
-        if (p.wide_final_fixed) |a| {
-            _ = mlx.mlx_array_free(a);
-            p.wide_final_fixed = null;
-        }
-        if (p.final_span_logits_fixed) |a| {
-            _ = mlx.mlx_array_free(a);
-            p.final_span_logits_fixed = null;
-        }
-        freeArrSlice(&p.decode_logits_fixed);
-        freeArrSlice(&p.verify_logits_fixed);
-        freeArrSlice(&p.hidden_fixed);
-        freeArrSlice(&p.hidden_all_fixed);
-        if (p.wide_hidden_all_fixed) |a| {
-            _ = mlx.mlx_array_free(a);
-            p.wide_hidden_all_fixed = null;
-        }
-        freeArrSlice(&p.stream_fixed);
-        freeArrSlice(&p.verify_joined_fixed);
-        freeArrSlice(&p.ids_fixed);
-        for (&p.mtp_logits_fixed) |*row| freeArrSlice(row);
-        for (&p.mtp_stream_fixed) |*row| freeArrSlice(row);
-        for (&p.mtp_mixed_fixed) |*row| freeArrSlice(row);
-        freeArrSlice(&p.draft_tok_fixed);
-        freeArrSlice(&p.shortlist_idx_fixed);
-        freeArrSlice(&p.shortlist_lp_fixed);
-        freeArrSlice(&p.glue_i32);
-        freeArrSlice(&p.glue_i64);
-        freeArrSlice(&p.glue_u32);
-        freeArrSlice(&p.glue_f32_small);
-        freeArrSlice(&p.glue_f32_vocab);
-        freeArrSlice(&p.glue_f32_verify);
-        freeArrSlice(&p.glue_bf16_small);
-        freeArrSlice(&p.glue_bf16);
+        fixed_ring.freeOne(&p.wide_final_fixed);
+        fixed_ring.freeOne(&p.final_span_logits_fixed);
+        fixed_ring.freeSlice(&p.decode_logits_fixed);
+        fixed_ring.freeSlice(&p.verify_logits_fixed);
+        fixed_ring.freeSlice(&p.hidden_fixed);
+        fixed_ring.freeSlice(&p.hidden_all_fixed);
+        fixed_ring.freeOne(&p.wide_hidden_all_fixed);
+        fixed_ring.freeSlice(&p.stream_fixed);
+        fixed_ring.freeSlice(&p.verify_joined_fixed);
+        fixed_ring.freeSlice(&p.ids_fixed);
+        for (&p.mtp_logits_fixed) |*row| fixed_ring.freeSlice(row);
+        for (&p.mtp_stream_fixed) |*row| fixed_ring.freeSlice(row);
+        for (&p.mtp_mixed_fixed) |*row| fixed_ring.freeSlice(row);
+        fixed_ring.freeSlice(&p.draft_tok_fixed);
+        fixed_ring.freeSlice(&p.shortlist_idx_fixed);
+        fixed_ring.freeSlice(&p.shortlist_lp_fixed);
+        fixed_ring.freeSlice(&p.glue_i32);
+        fixed_ring.freeSlice(&p.glue_i64);
+        fixed_ring.freeSlice(&p.glue_u32);
+        fixed_ring.freeSlice(&p.glue_f32_small);
+        fixed_ring.freeSlice(&p.glue_f32_vocab);
+        fixed_ring.freeSlice(&p.glue_f32_verify);
+        fixed_ring.freeSlice(&p.glue_bf16_small);
+        fixed_ring.freeSlice(&p.glue_bf16);
     }
 
     const FixedSnapshot = struct {
@@ -390,17 +381,6 @@ pub const Plans = struct {
         try p.host.releaseAliasLease();
     }
 
-    fn ensureRingCap(slot: *?Arr, cap: c_int, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !void {
-        if (cap <= 0) return;
-        if (slot.*) |b| {
-            const sh = mlx.getShape(b);
-            if (mlx.mlx_array_dtype(b) == dtype and sh.len == 2 and sh[1] == 1 and sh[0] >= cap) return;
-            _ = mlx.mlx_array_free(b);
-            slot.* = null;
-        }
-        slot.* = (try mlx_pages.ringBuffer(&.{ cap, 1 }, dtype, s)).array;
-    }
-
     pub fn makeLogitsBlocks(p: *Plans, xfm: *Trunk) !void {
         const wide = core.widePhase();
         defer wide.end();
@@ -408,11 +388,11 @@ pub const Plans = struct {
         const hidden: c_int = @intCast(xfm.config.hidden_size);
         const verify_max: c_int = @intCast(@min(mtp_mod.MAX_DEPTH + 1, 17));
         const wide_rows: c_int = @max(p.wide_rows_cap, @as(c_int, @intCast(p.region_rows)));
-        try ensureRingCap(&p.wide_final_fixed, wide_rows * hidden, .bfloat16, xfm.s);
+        try fixed_ring.ensureCap(&p.wide_final_fixed, wide_rows * hidden, .bfloat16, xfm.s);
         const d_slots: usize = @min(p.decode_logits_fixed.len, @max(@max(p.joined, @as(usize, xfm.config.max_concurrent)) * 2, 16));
-        for (p.decode_logits_fixed[0..d_slots]) |*b| try ensureRingCap(b, vocab, .bfloat16, xfm.s);
+        try fixed_ring.ensureSlice(p.decode_logits_fixed[0..d_slots], vocab, .bfloat16, xfm.s);
         if (p.logits_rows > verify_max) {
-            try ensureRingCap(&p.final_span_logits_fixed, p.logits_rows * vocab, .bfloat16, xfm.s);
+            try fixed_ring.ensureCap(&p.final_span_logits_fixed, p.logits_rows * vocab, .bfloat16, xfm.s);
         }
         // Ungrouped multi-slot verify (`forwardRowAxisVerify` when `verifyRowsGrouped == false`, e.g. streamed
         // BF16/STQ during `warmupSpecVerify` or live planner ticks) and grouped fallback both hold up to N verify
@@ -423,13 +403,13 @@ pub const Plans = struct {
             @min(verify_logits_slots, p.joined + 2)
         else
             2;
-        for (p.verify_logits_fixed[0..v_slots]) |*b| try ensureRingCap(b, verify_max * vocab, .bfloat16, xfm.s);
+        try fixed_ring.ensureSlice(p.verify_logits_fixed[0..v_slots], verify_max * vocab, .bfloat16, xfm.s);
     }
 
     pub fn makeIdsBlock(p: *Plans, xfm: *Trunk) !void {
         const wide = core.widePhase();
         defer wide.end();
-        for (&p.ids_fixed) |*b| try ensureRingCap(b, p.ids_cap, .int32, xfm.s);
+        try fixed_ring.ensureSlice(&p.ids_fixed, p.ids_cap, .int32, xfm.s);
     }
 
     pub fn makePassFixed(p: *Plans, xfm: *Trunk) !void {
@@ -444,55 +424,48 @@ pub const Plans = struct {
         const wide_cap: c_int = @max(p.wide_rows_cap, @max(@as(c_int, @intCast(p.region_rows)), @as(c_int, 64)));
 
         const h_slots: usize = @min(hidden_slots, @max(@as(usize, cfg.max_concurrent) + @max(p.joined, 1) + 4, 16));
-        for (p.hidden_fixed[0..h_slots]) |*b| try ensureRingCap(b, hc_hidden, .bfloat16, s);
+        try fixed_ring.ensureSlice(p.hidden_fixed[0..h_slots], hc_hidden, .bfloat16, s);
         const ha_slots: usize = if (p.has_mtp)
             @min(hidden_all_slots, @max(@as(usize, cfg.max_concurrent) + @max(p.joined, 1) + 4, 16))
         else
             4;
-        for (p.hidden_all_fixed[0..ha_slots]) |*b| try ensureRingCap(b, verify_max * hc_hidden, .bfloat16, s);
-        for (&p.stream_fixed) |*b| try ensureRingCap(b, stream_rows * hc_hidden, .bfloat16, s);
+        try fixed_ring.ensureSlice(p.hidden_all_fixed[0..ha_slots], verify_max * hc_hidden, .bfloat16, s);
+        try fixed_ring.ensureSlice(&p.stream_fixed, stream_rows * hc_hidden, .bfloat16, s);
         if (p.has_mtp) {
-            try ensureRingCap(&p.wide_hidden_all_fixed, wide_cap * hc_hidden, .bfloat16, s);
+            try fixed_ring.ensureCap(&p.wide_hidden_all_fixed, wide_cap * hc_hidden, .bfloat16, s);
         }
         if (p.joined > 1) {
             const joined_verify_rows: c_int = @max(qwen4_forward.JOIN_LMHEAD_MAX_ROWS, verify_max);
-            for (&p.verify_joined_fixed) |*b| try ensureRingCap(b, joined_verify_rows * vocab, .bfloat16, s);
+            try fixed_ring.ensureSlice(&p.verify_joined_fixed, joined_verify_rows * vocab, .bfloat16, s);
         }
         const small_cap: c_int = @intCast(@max(MAX_BATCH_ROWS * 16, 128));
-        for (&p.glue_u32) |*b| try ensureRingCap(b, small_cap, .uint32, s);
+        try fixed_ring.ensureSlice(&p.glue_u32, small_cap, .uint32, s);
         if (p.has_mtp) {
             const mtp_head_max: c_int = @intCast(@min(mtp_mod.MAX_DEPTH + 2, 18));
             const mtp_rows: usize = @max(@min(@max(p.joined, @as(usize, cfg.max_concurrent)), MAX_BATCH_ROWS), 8);
             for (0..mtp_rows) |ri| {
-                for (&p.mtp_logits_fixed[ri]) |*b| try ensureRingCap(b, vocab, .bfloat16, s);
-                for (&p.mtp_stream_fixed[ri]) |*b| try ensureRingCap(b, mtp_head_max * hc_hidden, .bfloat16, s);
-                for (&p.mtp_mixed_fixed[ri]) |*b| try ensureRingCap(b, @intCast(cfg.hidden_size), .bfloat16, s);
+                try fixed_ring.ensureSlice(&p.mtp_logits_fixed[ri], vocab, .bfloat16, s);
+                try fixed_ring.ensureSlice(&p.mtp_stream_fixed[ri], mtp_head_max * hc_hidden, .bfloat16, s);
+                try fixed_ring.ensureSlice(&p.mtp_mixed_fixed[ri], @intCast(cfg.hidden_size), .bfloat16, s);
             }
-            for (&p.draft_tok_fixed) |*b| try ensureRingCap(b, @intCast(MAX_BATCH_ROWS), .int32, s);
+            try fixed_ring.ensureSlice(&p.draft_tok_fixed, @intCast(MAX_BATCH_ROWS), .int32, s);
             const sl_k: c_int = 32;
-            for (&p.shortlist_idx_fixed) |*b| try ensureRingCap(b, sl_k, .uint32, s);
-            for (&p.shortlist_lp_fixed) |*b| try ensureRingCap(b, sl_k, .bfloat16, s);
-            for (&p.glue_i32) |*b| try ensureRingCap(b, small_cap, .int32, s);
-            for (&p.glue_i64) |*b| try ensureRingCap(b, small_cap, .int64, s);
-            for (&p.glue_f32_small) |*b| try ensureRingCap(b, small_cap, .float32, s);
+            try fixed_ring.ensureSlice(&p.shortlist_idx_fixed, sl_k, .uint32, s);
+            try fixed_ring.ensureSlice(&p.shortlist_lp_fixed, sl_k, .bfloat16, s);
+            try fixed_ring.ensureSlice(&p.glue_i32, small_cap, .int32, s);
+            try fixed_ring.ensureSlice(&p.glue_i64, small_cap, .int64, s);
+            try fixed_ring.ensureSlice(&p.glue_f32_small, small_cap, .float32, s);
             const f32_rows: usize = @max(@max(p.joined, @as(usize, cfg.max_concurrent)), 1);
             const f32_vocab_slots: usize = @min(glue_f32_vocab_slots, f32_rows * mtp_mod.MAX_DEPTH);
-            for (p.glue_f32_vocab[0..f32_vocab_slots]) |*b| try ensureRingCap(b, vocab, .float32, s);
+            try fixed_ring.ensureSlice(p.glue_f32_vocab[0..f32_vocab_slots], vocab, .float32, s);
             const f32_v_slots: usize = @min(glue_f32_verify_slots, @max(f32_rows, 2));
-            for (p.glue_f32_verify[0..f32_v_slots]) |*b| try ensureRingCap(b, verify_max * vocab, .float32, s);
-            for (&p.glue_bf16_small) |*b| try ensureRingCap(b, small_cap, .bfloat16, s);
+            try fixed_ring.ensureSlice(p.glue_f32_verify[0..f32_v_slots], verify_max * vocab, .float32, s);
+            try fixed_ring.ensureSlice(&p.glue_bf16_small, small_cap, .bfloat16, s);
             const bf16_slots: usize = @min(glue_bf16_slots, @max(@max(p.joined, @as(usize, cfg.max_concurrent)) + 4, 12));
-            for (p.glue_bf16[0..bf16_slots]) |*b| try ensureRingCap(b, mtp_head_max * hc_hidden, .bfloat16, s);
+            try fixed_ring.ensureSlice(p.glue_bf16[0..bf16_slots], mtp_head_max * hc_hidden, .bfloat16, s);
         }
     }
 };
-
-fn freeArrSlice(slice: []?Arr) void {
-    for (slice) |*b| if (b.*) |a| {
-        _ = mlx.mlx_array_free(a);
-        b.* = null;
-    };
-}
 
 /// Active Cooler execution guard on `qwen4`: opens `ArenaHost.beginWide`/`beginNarrow` when not already
 /// inside a plan/recording session, automatically unwinding the tail alias lease on abort or `endWide` error.
@@ -577,62 +550,31 @@ pub fn idsInput(xfm: *Trunk, ids: []const i32) !?Arr {
 }
 
 fn pickSoleSlice(blocks: []?Arr, turn_ptr: *usize, s: mlx.mlx_stream) !usize {
-    const n = blocks.len;
-    const first = turn_ptr.* % n;
-    if (mlx.engine.isStream(s)) {
-        for (0..n) |off| {
-            const idx = (first + off) % n;
-            const b = blocks[idx] orelse continue;
-            if (!mlx.engine.isOurs(b) or try mlx.engine.sole(b)) {
-                turn_ptr.* = (idx + 1) % n;
-                return idx;
-            }
-        }
-        if (core.poolGate() == .open) {
-            for (0..n) |off| {
-                const idx = (first + off) % n;
-                if (blocks[idx] == null) {
-                    turn_ptr.* = (idx + 1) % n;
-                    return idx;
-                }
-            }
-        }
-        return error.Qwen4FixedBlocksHeld;
-    }
-    turn_ptr.* = (first + 1) % n;
-    return first;
+    return fixed_ring.pickSoleSlice(blocks, turn_ptr, s) catch |e| switch (e) {
+        error.FixedBlocksHeld => error.Qwen4FixedBlocksHeld,
+        else => e,
+    };
 }
 
 /// Copies a live transient tensor into a sole slot of a multi-slot fixed ring bank.
 pub fn keepInFixedSlice(blocks: []?Arr, turn_ptr: *usize, arr: *Arr, min_cap: c_int, s: mlx.mlx_stream) !void {
-    if (arr.ctx == null) return;
-    if (!mlx.engine.isStream(s) or !mlx.engine.isOurs(arr.*)) return;
-    const n: c_int = @intCast(mlx.mlx_array_size(arr.*));
-    const idx = try pickSoleSlice(blocks, turn_ptr, s);
-    const cur_cap = if (blocks[idx]) |b| mlx.getShape(b)[0] else @max(min_cap, n);
-    const fixed = try qwen4_store.storeFixed(&blocks[idx], arr.*, @max(cur_cap, @max(min_cap, n)), s);
-    _ = mlx.mlx_array_free(arr.*);
-    arr.* = fixed;
+    return fixed_ring.keepSlice(blocks, turn_ptr, arr, min_cap, s) catch |e| switch (e) {
+        error.FixedBlocksHeld => error.Qwen4FixedBlocksHeld,
+        else => e,
+    };
 }
 
 /// Copies a live transient tensor into the matching pre-allocated fixed ring owner so it outlives `endNarrow`/`endWide`.
 pub fn keepInFixed(blocks: *[2]?Arr, turn_ptr: *u1, arr: *Arr, min_cap: c_int, s: mlx.mlx_stream) !void {
-    if (arr.ctx == null) return;
-    if (!mlx.engine.isStream(s) or !mlx.engine.isOurs(arr.*)) return;
-    const cap: c_int = @max(min_cap, @as(c_int, @intCast(mlx.mlx_array_size(arr.*))));
-    const fixed = try qwen4_store.storeFixedPair(blocks, turn_ptr, arr.*, cap, s);
-    _ = mlx.mlx_array_free(arr.*);
-    arr.* = fixed;
+    return fixed_ring.keepPair(blocks, turn_ptr, arr, min_cap, s) catch |e| switch (e) {
+        error.FixedBlocksHeld => error.Qwen4FixedBlocksHeld,
+        else => e,
+    };
 }
 
 /// Copies a live transient tensor into a single pre-allocated fixed ring slot so it outlives `endWide`.
 pub fn keepInFixedOne(slot: *?Arr, arr: *Arr, min_cap: c_int, s: mlx.mlx_stream) !void {
-    if (arr.ctx == null) return;
-    if (!mlx.engine.isStream(s) or !mlx.engine.isOurs(arr.*)) return;
-    const cap: c_int = @max(min_cap, @as(c_int, @intCast(mlx.mlx_array_size(arr.*))));
-    const fixed = try qwen4_store.storeFixed(slot, arr.*, cap, s);
-    _ = mlx.mlx_array_free(arr.*);
-    arr.* = fixed;
+    return fixed_ring.keepOne(slot, arr, min_cap, s);
 }
 
 /// Keeps a generic glue result from `mtp_round.zig` / `qwen4_mtp_batch.zig` inside `Plans` fixed ring banks.
@@ -686,15 +628,11 @@ pub fn keepShortlist(xfm: *Trunk, sl: *mtp_mod.Shortlist) !void {
     p.shortlist_turn = (idx_slot + 1) % n;
     if (sl.cands.ctx != null and mlx.engine.isOurs(sl.cands)) {
         const cap = if (p.shortlist_idx_fixed[idx_slot]) |b| mlx.getShape(b)[0] else @as(c_int, @intCast(mlx.mlx_array_size(sl.cands)));
-        const fixed = try qwen4_store.storeFixed(&p.shortlist_idx_fixed[idx_slot], sl.cands, cap, s);
-        _ = mlx.mlx_array_free(sl.cands);
-        sl.cands = fixed;
+        try fixed_ring.keepOne(&p.shortlist_idx_fixed[idx_slot], &sl.cands, cap, s);
     }
     if (sl.exact.ctx != null and mlx.engine.isOurs(sl.exact)) {
         const cap = if (p.shortlist_lp_fixed[idx_slot]) |b| mlx.getShape(b)[0] else @as(c_int, @intCast(mlx.mlx_array_size(sl.exact)));
-        const fixed = try qwen4_store.storeFixed(&p.shortlist_lp_fixed[idx_slot], sl.exact, cap, s);
-        _ = mlx.mlx_array_free(sl.exact);
-        sl.exact = fixed;
+        try fixed_ring.keepOne(&p.shortlist_lp_fixed[idx_slot], &sl.exact, cap, s);
     }
 }
 
@@ -904,14 +842,7 @@ const Probe = struct {
     mtp_project: qwen4_forward.Qwen4MtpProject = .last_row,
 };
 
-pub const Passes = struct {
-    gpa: std.mem.Allocator,
-    traces: []plan_trace.Trace,
-    pub fn deinit(self: *Passes) void {
-        for (self.traces) |*tr| tr.deinit();
-        self.gpa.free(self.traces);
-    }
-};
+pub const Passes = plan.probe.Passes;
 
 fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, fill: core.Fill, driver: *plan.Driver) !plan_trace.Trace {
     const s = xfm.s;
@@ -1248,44 +1179,28 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
 }
 
 pub fn recordChecked(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe) !Passes {
-    var zeros_list: std.ArrayList(plan_trace.Trace) = .empty;
-    errdefer {
-        for (zeros_list.items) |*t| t.deinit();
-        zeros_list.deinit(gpa);
-    }
-    var driver_z: plan.Driver = .{ .gpa = gpa };
-    defer driver_z.deinit();
-    while (true) {
-        const tr = try runOneDryProbe(xfm, p, gpa, probe, .zeros, &driver_z);
-        try zeros_list.append(gpa, tr);
-        if (!try driver_z.next()) break;
-    }
-
-    var driver_r: plan.Driver = .{ .gpa = gpa };
-    defer driver_r.deinit();
-    var r_idx: usize = 0;
-    while (true) {
-        var r_tr = try runOneDryProbe(xfm, p, gpa, probe, .ramp, &driver_r);
-        defer r_tr.deinit();
-        if (r_idx >= zeros_list.items.len) return error.Qwen4PlanDataSteers;
-        if (plan_trace.firstDifference(zeros_list.items[r_idx].view(), r_tr.view())) |d| {
-            log.err("[qwen4-plan] probe {t} rows={d} n={d} differs between zeros and ramp ({t} at {d})\n", .{ probe.kind, probe.rows, probe.n, d.what, d.at });
-            return error.Qwen4PlanDataSteers;
+    const Ctx = struct { xfm: *Trunk, p: *Plans, probe: Probe };
+    const runOne = struct {
+        fn f(c: Ctx, alloc: std.mem.Allocator, fill: core.Fill, driver: *plan.Driver) !plan_trace.Trace {
+            return runOneDryProbe(c.xfm, c.p, alloc, c.probe, fill, driver);
         }
-        r_idx += 1;
-        if (!try driver_r.next()) break;
-    }
-    if (r_idx != zeros_list.items.len) return error.Qwen4PlanDataSteers;
-    return .{ .gpa = gpa, .traces = try zeros_list.toOwnedSlice(gpa) };
+    }.f;
+    var mm: plan.probe.Mismatch = undefined;
+    return plan.probe.recordChecked(gpa, core.Fill.zeros, core.Fill.ramp, &mm, Ctx{ .xfm = xfm, .p = p, .probe = probe }, runOne) catch |e| switch (e) {
+        error.ProbeDataSteers => {
+            if (mm == .trace) {
+                log.err("[qwen4-plan] probe {t} rows={d} n={d} differs between zeros and ramp ({t} at {d})\n", .{ probe.kind, probe.rows, probe.n, mm.trace.diff.what, mm.trace.diff.at });
+            }
+            return error.Qwen4PlanDataSteers;
+        },
+        else => return e,
+    };
 }
 
 fn measureProbe(xfm: *Trunk, p: *Plans, target: *plan.region.Need, probe: Probe) !void {
     var passes = try recordChecked(xfm, p, p.gpa, probe);
     defer passes.deinit();
-    for (passes.traces) |*tr| {
-        const need = try plan.region.needWithGuard(p.gpa, tr, p.alignment, p.guard);
-        target.* = target.*.max(need);
-    }
+    try plan.probe.foldNeed(p.gpa, target, &passes, p.alignment, p.guard);
 }
 
 fn prepareSharedCaches(xfm: *Trunk, joined: usize) !void {
@@ -2120,17 +2035,7 @@ pub fn restoreFromEnvelope(
 
 /// Persists `p`'s narrow, encode, and wide_cache envelopes beside the active manifest.
 pub fn saveEnvelope(p: *Plans) void {
-    const key = p.envelope_key orelse return;
-    const wide = cooler_pipelines.collectWideEntries(p.gpa, &p.wide_cache) catch return;
-    defer p.gpa.free(wide);
-    cooler_pipelines.savePlanEnvelope(p.gpa, .{
-        .arch = envelope_arch,
-        .key = key,
-        .narrow = .{ .scratch = p.narrow.scratch, .host = p.narrow.host },
-        .encode = .{ .scratch = p.encode.scratch, .host = p.encode.host },
-        .wide = wide,
-    });
-    p.envelope_dirty = false;
+    cooler_pipelines.saveCachedEnvelope(p.gpa, envelope_arch, p.envelope_key, p.narrow, p.encode, &p.wide_cache, &.{}, &p.envelope_dirty);
 }
 
 test "qwen4 plan: envelopeKey invalidates on every key input mutation" {

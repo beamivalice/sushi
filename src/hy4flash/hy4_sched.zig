@@ -88,19 +88,8 @@ pub fn allowsHostedNarrow(slot: *const Slot) bool {
     return true;
 }
 
-fn sampleRowsBatchable(gens: []const *const Generator, params: []const @import("../sampler.zig").SamplingParams) bool {
-    const sampler = @import("../sampler.zig");
-    if (gens.len == 0 or sampler.sampleRowsAnySeed(params) or !sampler.sampleRowsHomogeneous(params)) return false;
-    for (gens, params) |gen, sp| {
-        if (gen.sampling.constraint != null) return false;
-        if (sampler.penaltyActive(sp) and gen.generated_ids.items.len > 0) return false;
-    }
-    return true;
-}
-
-/// A joined tick's draws on the planned narrow sample arena: batched homogeneous unseeded rows share one
-/// `sampleRowsLazy` graph and one GPU eval; heterogeneous or penalized chunks still share one `beginSample` scope
-/// and one GPU eval per chunk, avoiding per-slot replica-ring waits. False where the load plans no samples.
+/// A joined tick's draws on the planned narrow sample arena: delegates to `arch/cooler.sampleJoinedRows`
+/// with Hy4's batched `sampleRowsLazy` fast path cap. False where the load plans no samples.
 pub fn sampleJoinedRows(
     xfm: *Trunk,
     gens: []const *@import("../generate.zig").Generator,
@@ -108,78 +97,10 @@ pub fn sampleJoinedRows(
     params: []@import("../sampler.zig").SamplingParams,
     out: []i32,
 ) !bool {
-    const sampler = @import("../sampler.zig");
-    const cooler = @import("../arch/cooler.zig");
     const m = xfm.arch_state.hy4flash.model orelse return false;
     const p = m.plans orelse return false;
-    if (!p.sample.planned) return false;
-    std.debug.assert(gens.len == rows.len and rows.len == params.len and out.len == rows.len);
-    if (rows.len == 0) return true;
-
-    const s = xfm.outStream();
     const batch_cap: usize = if (p.sample.rows_max >= 2) p.sample.rows_max else if (m.logits_rows >= 2) p.joined else 0;
-    if (rows.len <= @import("../sampler_draw.zig").max_rows and rows.len <= batch_cap and sampleRowsBatchable(gens, params)) {
-        const use_verdict_root = p.sample.rows_max >= rows.len;
-        const run = try cooler.beginSample(xfm, .{
-            .entry = if (use_verdict_root) .verdict else .step,
-            .rows = if (use_verdict_root) @intCast(rows.len) else 1,
-            .suppress = params[0].suppress_mask != null,
-            .greedy = sampler.isGreedyTemperature(params[0].temperature),
-        });
-        var run_done = !run.on;
-        errdefer if (!run_done) run.fail();
-        {
-            const lazy = try sampler.sampleRowsLazy(rows, params, s);
-            defer _ = mlx.mlx_array_free(lazy);
-            for (params) |*sp| sp.draw +%= 1;
-            try mlx.check(mlx.mlx_array_eval(lazy));
-            if (rows.len == 1) {
-                try mlx.check(mlx.mlx_array_item_int32(&out[0], lazy));
-            } else {
-                const data = mlx.mlx_array_data_uint32(lazy) orelse return error.MlxError;
-                for (out, data[0..rows.len]) |*dst, v| dst.* = @intCast(v);
-            }
-        }
-        if (!run_done) {
-            run_done = true;
-            try run.end();
-        }
-        return true;
-    }
-
-    const chunk_max = @import("hy4_sample_plan.zig").token_slots / 2;
-    var base: usize = 0;
-    while (base < rows.len) {
-        const count = @min(chunk_max, rows.len - base);
-        var kept: [chunk_max]mlx.mlx_array = undefined;
-        var made: usize = 0;
-        defer for (kept[0..made]) |k| {
-            _ = mlx.mlx_array_free(k);
-        };
-        for (0..count) |j| {
-            const i = base + j;
-            const step = gens[i].stepFor(rows[i]);
-            const run = try cooler.beginSample(xfm, step.mix());
-            const lazy = sampler.sampleStep(std.heap.page_allocator, step, s) catch |e| {
-                run.fail();
-                return e;
-            };
-            kept[j] = try run.token(lazy);
-            made = j + 1;
-        }
-        for (0..count) |j| params[base + j].draw +%= 1;
-        const vec = mlx.mlx_vector_array_new_data(&kept, made);
-        defer _ = mlx.mlx_vector_array_free(vec);
-        try mlx.check(mlx.mlx_eval(vec));
-        for (0..count) |j| {
-            const i = base + j;
-            var token: i32 = 0;
-            try mlx.check(mlx.mlx_array_item_int32(&token, kept[j]));
-            out[i] = token;
-        }
-        base += count;
-    }
-    return true;
+    return @import("../arch/cooler.zig").sampleJoinedRows(xfm, &p.sample, batch_cap, gens, rows, params, out);
 }
 
 /// A resident Hy4-Flash Cooler load joins requests up to `hwJoinedRowsMax`; a streamed Cooler load joins up to
@@ -1538,24 +1459,9 @@ fn rowsIntoRequests(allocator: std.mem.Allocator, joined: mlx.mlx_array, segs: [
         for (out[0..made]) |o| _ = mlx.mlx_array_free(o);
         allocator.free(out);
     }
-    const vocab: c_int = mlx.getShape(joined)[1];
     for (segs, 0..) |sg, i| {
-        const start = [2]c_int{ @intCast(i), 0 };
-        const stop = [2]c_int{ @intCast(i + 1), vocab };
-        const step = [2]c_int{ 1, 1 };
-        var row = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(row);
-        try mlx.check(mlx.mlx_slice(&row, joined, &start, 2, &stop, 2, &step, 2, s));
-        const turn = try hy4_model.pickSolePair(&sg.request.logits_fixed, &sg.request.logits_turn, s);
-        const block = &sg.request.logits_fixed[turn];
-        try hy4_model.writeFixed(block, row, &.{ block_rows, vocab }, s);
-        var view = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(view);
-        try mlx.check(mlx.mlx_slice(&view, block.*.?, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 1, vocab }, 2, &[_]c_int{ 1, 1 }, 2, s));
-        out[i] = mlx.mlx_array_new();
+        out[i] = try hy4_model.writeGroupBlock(sg.request, joined, @intCast(i), @intCast(i + 1), block_rows, s);
         made = i + 1;
-        const shape = [3]c_int{ 1, 1, vocab };
-        try mlx.check(mlx.mlx_reshape(&out[i], view, &shape, 3, s));
     }
     return out;
 }
@@ -2453,6 +2359,7 @@ test "hy4 evalGroupVerdicts batches multi-slot verdicts with greedy and seeded p
     const testing = std.testing;
     const hy4_drafter = @import("hy4_drafter.zig");
     try mlx.requireGpu();
+    mlx.engine.allowLatePipelines("synthetic vocab=16 verdict test compiles shapes outside earlier fixture warms");
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
@@ -2718,6 +2625,7 @@ test "hy4_sched: groupForward clamps draft_w before draftBatch for max depth, dr
     const Range = @import("../drafter_rows.zig").Range;
 
     try mlx.requireGpu();
+    mlx.engine.allowLatePipelines("synthetic dim=16/vocab=16 groupForward test compiles shapes outside earlier fixture warms");
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);

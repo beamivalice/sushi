@@ -5,6 +5,7 @@
 //! made with, so the same model runs on Sushi Cooler's stream and on the CPU stream the oracle tests use.
 const std = @import("std");
 const plan = @import("../tensor/plan/plan_api.zig");
+const fixed_ring = plan.fixed_ring;
 const mlx = @import("../mlx.zig");
 const model_mod = @import("../model.zig");
 const engram_mod = @import("../engram.zig");
@@ -893,8 +894,8 @@ pub const Model = struct {
         const t = mlx.getShape(rows)[0];
         const width = mlx.getShape(rows)[1];
         if (journal) {
-            try writeFixed(&req_.picks_rows[l][0], rows, &.{ fwd.verify_rows_max, width }, self.s);
-            try writeFixed(&req_.picks_rows[l][1], keep, &.{ fwd.verify_rows_max, width }, self.s);
+            try fixed_ring.writeFixed(&req_.picks_rows[l][0], rows, &.{ fwd.verify_rows_max, width }, self.s);
+            try fixed_ring.writeFixed(&req_.picks_rows[l][1], keep, &.{ fwd.verify_rows_max, width }, self.s);
             req_.picks_cut[l] = @intCast(cut);
             req_.picks_held[l] = @intCast(t);
         }
@@ -912,8 +913,8 @@ pub const Model = struct {
         }
         req_.last_picks[l] = null;
         const pf = &req_.picks_fixed[l];
-        try writeFixed(&pf[0], r, mlx.getShape(r), self.s);
-        try writeFixed(&pf[1], k, mlx.getShape(k), self.s);
+        try fixed_ring.writeFixed(&pf[0], r, mlx.getShape(r), self.s);
+        try fixed_ring.writeFixed(&pf[1], k, mlx.getShape(k), self.s);
         var kept: [2]?Arr = .{ null, null };
         errdefer for (kept) |h| if (h) |a| {
             _ = mlx.mlx_array_free(a);
@@ -930,7 +931,7 @@ pub const Model = struct {
         defer o.deinit();
         const t = mlx.getShape(hs)[0];
         if (self.journals(t)) {
-            try writeFixed(&req_.rows_streams, hs, &.{ fwd.verify_rows_max, @intCast(c.hc_mult), @intCast(c.dim) }, self.s);
+            try fixed_ring.writeFixed(&req_.rows_streams, hs, &.{ fwd.verify_rows_max, @intCast(c.hc_mult), @intCast(c.dim) }, self.s);
             req_.journal_pos = req_.pos;
             req_.journal_rows = @intCast(t);
         }
@@ -943,7 +944,7 @@ pub const Model = struct {
         const h = try o.contiguous(try fwd.head(o, row, self.head_mix, @intCast(c.hc_mult), c.hc_eps, c.eps));
         if (req_.last_hidden) |old| _ = mlx.mlx_array_free(old);
         req_.last_hidden = null;
-        try writeFixed(&req_.hidden_fixed, h, mlx.getShape(h), self.s);
+        try fixed_ring.writeFixed(&req_.hidden_fixed, h, mlx.getShape(h), self.s);
         try shareInto(&req_.last_hidden, req_.hidden_fixed);
     }
 
@@ -1162,7 +1163,7 @@ pub const Model = struct {
         const turn_ptr: *u1 = if (self.bound) |r| &r.logits_turn else &self.logits_turn;
         const turn = try pickSolePair(blocks, turn_ptr, self.s);
         const block = &blocks[turn];
-        try writeFixed(block, logits, &.{ self.logits_rows, @intCast(self.config.vocab) }, self.s);
+        try fixed_ring.writeFixed(block, logits, &.{ self.logits_rows, @intCast(self.config.vocab) }, self.s);
         var view = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(view);
         try mlx.check(mlx.mlx_slice(&view, block.*.?, &[_]c_int{ 0, 0 }, 2, mlx.getShape(logits).ptr, 2, &[_]c_int{ 1, 1 }, 2, self.s));
@@ -1172,15 +1173,12 @@ pub const Model = struct {
     /// The logits blocks (D19), made anew.
     pub fn makeLogitsBlocks(self: *Model) !void {
         self.freeLogitsBlocks();
-        for (&self.logits_fixed) |*b| b.* = (try mlx_pages.ringBuffer(&.{ self.logits_rows, @intCast(self.config.vocab) }, .float32, self.s)).array;
+        try fixed_ring.ensureShapeSlice(&self.logits_fixed, &.{ self.logits_rows, @intCast(self.config.vocab) }, .float32, self.s);
         self.logits_turn = 0;
     }
 
     pub fn freeLogitsBlocks(self: *Model) void {
-        for (&self.logits_fixed) |*b| if (b.*) |a| {
-            _ = mlx.mlx_array_free(a);
-            b.* = null;
-        };
+        fixed_ring.freeSlice(&self.logits_fixed);
     }
 
     /// The request's logits pair, made where it has none: every block is `logits_rows` x vocab, whichever path writes it.
@@ -1188,14 +1186,12 @@ pub const Model = struct {
         if (r.logits_fixed[0] != null and r.logits_fixed[1] != null) return;
         const owned = mlx.engine.widePhase();
         defer owned.end();
-        for (&r.logits_fixed) |*b| if (b.* == null) {
-            b.* = (try mlx_pages.ringBuffer(&.{ self.logits_rows, @intCast(self.config.vocab) }, .float32, self.s)).array;
-        };
+        try fixed_ring.ensureShapeSlice(&r.logits_fixed, &.{ self.logits_rows, @intCast(self.config.vocab) }, .float32, self.s);
     }
 
     /// The forward input's block (`ids_fixed`), made with the plans.
     pub fn makeIdsBlock(self: *Model) !void {
-        if (self.ids_fixed == null) self.ids_fixed = (try mlx_pages.ringBuffer(&.{ 1, ids_rows }, .uint32, self.s)).array;
+        try fixed_ring.ensureShape(&self.ids_fixed, &.{ 1, ids_rows }, .uint32, self.s);
     }
 
     /// The rows a planned load's forward input holds (`ids_fixed`): the widest prefill chunk a load runs.
@@ -1732,7 +1728,7 @@ pub const Model = struct {
             try self.appendLatent(&row, st, c_g, kpe_g);
             const ig = self.indexerGeometry();
             const keys_g = try row.slice(keys_joined.?, 0, r0, r1);
-            if (self.journals(t)) try writeFixed(&req_.key_journal[l], keys_g, &.{ fwd.verify_rows_max, mlx.getShape(keys_g)[1] }, self.s);
+            if (self.journals(t)) try fixed_ring.writeFixed(&req_.key_journal[l], keys_g, &.{ fwd.verify_rows_max, mlx.getShape(keys_g)[1] }, self.s);
             try poolClosed(&row, st, keys_g, iw, ig);
             var keys = self.sparseKeys(st);
             const thr = ig.group_topk * ig.ratio;
@@ -2610,7 +2606,7 @@ pub const Model = struct {
             // A closed group's block holds no row of the state.
             const src = if (i == 5) (if (st.open != null) st.open_buf else null) else @field(st, f);
             if (src) |b| {
-                try writeFixed(&slots[i], b, mlx.getShape(b), self.s);
+                try fixed_ring.writeFixed(&slots[i], b, mlx.getShape(b), self.s);
                 held[l] |= 1 << i;
             }
             if (i == 5) if (st.open) |o| {
@@ -2618,7 +2614,7 @@ pub const Model = struct {
             };
         };
         const h = req_.last_hidden orelse return false;
-        try writeFixed(hidden_block, h, mlx.getShape(h), self.s);
+        try fixed_ring.writeFixed(hidden_block, h, mlx.getShape(h), self.s);
         return true;
     }
 
@@ -2633,7 +2629,7 @@ pub const Model = struct {
             if (self.layers[l].indexer != null) {
                 if (st.open != null) {
                     if (st.open_buf) |b| {
-                        try writeFixed(&slots[5], b, mlx.getShape(b), self.s);
+                        try fixed_ring.writeFixed(&slots[5], b, mlx.getShape(b), self.s);
                         held[l] |= 1 << 5;
                     }
                     open[l] = @intCast(mlx.getShape(st.open.?)[0]);
@@ -2671,7 +2667,7 @@ pub const Model = struct {
             };
         }
         const h = req_.last_hidden orelse return false;
-        try writeFixed(hidden_block, h, mlx.getShape(h), self.s);
+        try fixed_ring.writeFixed(hidden_block, h, mlx.getShape(h), self.s);
         return true;
     }
 
@@ -2738,7 +2734,7 @@ pub const Model = struct {
                 try self.restoreRing(st, row, p.pos);
             } else {
                 // The point's rings written back over the state's own, in place: the point keeps its copy.
-                inline for (.{ "c", "k_pe", "c_scales", "c_biases" }, 0..) |f, i| if (row[i]) |src| try writeFixed(&@field(st, f), src, mlx.getShape(src), self.s);
+                inline for (.{ "c", "k_pe", "c_scales", "c_biases" }, 0..) |f, i| if (row[i]) |src| try fixed_ring.writeFixed(&@field(st, f), src, mlx.getShape(src), self.s);
                 st.ring = @intCast(p.pos);
             }
         }
@@ -2748,7 +2744,7 @@ pub const Model = struct {
         if (req_.last_hidden) |h| _ = mlx.mlx_array_free(h);
         req_.last_hidden = null;
         if (p.hidden) |h| {
-            try writeFixed(&req_.hidden_fixed, h, mlx.getShape(h), self.s);
+            try fixed_ring.writeFixed(&req_.hidden_fixed, h, mlx.getShape(h), self.s);
             try shareInto(&req_.last_hidden, req_.hidden_fixed);
         }
         var i: usize = 0;
@@ -2822,7 +2818,7 @@ pub const Model = struct {
         const sh = mlx.getShape(rows);
         const g: c_int = @intCast(self.config.indexer.group);
         if (sh.len != 2 or g <= 1 or sh[0] < 0 or sh[0] > g - 1 or sh[1] < 0) return error.Hy4PointMismatch;
-        try writeFixed(&st.open_buf, rows, &.{ g - 1, sh[1] }, self.s);
+        try fixed_ring.writeFixed(&st.open_buf, rows, &.{ g - 1, sh[1] }, self.s);
         if (sh[0] > 0) st.open = try headRows(st.open_buf.?, @intCast(sh[0]), self.s);
     }
 
@@ -2834,7 +2830,7 @@ pub const Model = struct {
         if (block.ctx == null) return error.Hy4PointMismatch;
         const sh = mlx.getShape(block);
         if (sh.len != 2 or sh[0] < 0 or sh[1] < 0 or rows > @as(usize, @intCast(sh[0]))) return error.Hy4PointMismatch;
-        try writeFixed(&st.open_buf, block, sh, self.s);
+        try fixed_ring.writeFixed(&st.open_buf, block, sh, self.s);
         if (rows > 0) st.open = try headRows(st.open_buf.?, rows, self.s);
     }
 
@@ -3087,7 +3083,7 @@ pub const Model = struct {
             parts[np] = try o.slice(req_.key_journal[l].?, 0, @intCast(if (first > open0) first - open0 else 0), @intCast(keep));
             np += 1;
             const value = if (np == 1) parts[0] else try o.concat(parts[0..np], 0);
-            try writeFixed(&st.open_buf, value, &.{ @as(c_int, @intCast(g)) - 1, mlx.getShape(value)[1] }, self.s);
+            try fixed_ring.writeFixed(&st.open_buf, value, &.{ @as(c_int, @intCast(g)) - 1, mlx.getShape(value)[1] }, self.s);
         }
         st.open = try headRows(st.open_buf.?, rows, self.s);
     }
@@ -3129,7 +3125,7 @@ pub const Model = struct {
         req_.last_hidden = null;
         const c = self.config;
         const h = try o.contiguous(try fwd.head(&o, try o.slice(req_.rows_streams.?, 0, @intCast(keep - 1), @intCast(keep)), self.head_mix, @intCast(c.hc_mult), c.hc_eps, c.eps));
-        try writeFixed(&req_.hidden_fixed, h, mlx.getShape(h), self.s);
+        try fixed_ring.writeFixed(&req_.hidden_fixed, h, mlx.getShape(h), self.s);
         try shareInto(&req_.last_hidden, req_.hidden_fixed);
         for (0..self.config.layers) |l| {
             if (self.layers[l].indexer == null) continue;
@@ -3175,7 +3171,7 @@ pub const Model = struct {
                 continue;
             }
             inline for (point_fields, 0..) |f, i| if (comptime i < 4) if (row[i]) |src| {
-                try writeFixed(&@field(st, f), src, mlx.getShape(src), self.s);
+                try fixed_ring.writeFixed(&@field(st, f), src, mlx.getShape(src), self.s);
             };
             st.ring = @intCast(pos);
         }
@@ -4139,7 +4135,7 @@ pub const Model = struct {
             if (L.indexer) |iw| {
                 const ig = self.indexerGeometry();
                 const keys = keys_row orelse try fwd.tokenKeys(&o, xx, iw, ig);
-                if (self.journals(t)) try writeFixed(&req_.key_journal[l], keys, &.{ fwd.verify_rows_max, mlx.getShape(keys)[1] }, self.s);
+                if (self.journals(t)) try fixed_ring.writeFixed(&req_.key_journal[l], keys, &.{ fwd.verify_rows_max, mlx.getShape(keys)[1] }, self.s);
                 try poolClosed(&o, st, keys, iw, ig);
                 if (n > ig.group_topk * ig.ratio) pooled = try attn_held.slice(st.pooled.?.buf(0), 0, 0, @intCast(st.pooled.?.used));
             }
@@ -4987,80 +4983,26 @@ fn poolClosed(o: *Ops, st: *LayerState, keys: Arr, w: fwd.Indexer, g: fwd.Indexe
     st.open = null;
     if (closed == n) return;
     const cols = mlx.getShape(all)[1];
-    try writeFixed(&st.open_buf, try o.slice(all, 0, closed, n), &.{ g.ratio - 1, cols }, o.s);
+    try fixed_ring.writeFixed(&st.open_buf, try o.slice(all, 0, closed, n), &.{ g.ratio - 1, cols }, o.s);
     st.open = try headRows(st.open_buf.?, @intCast(n - closed), o.s);
-}
-
-/// `value` written over the fixed block `buf` from its first element, in place; the block made zeros of `full` (and
-/// `value`'s dtype) when it has none or another: it is the state's own, so the forward that writes it leaves nothing of
-/// its own behind (docs/bill_redesign.md part 8). No other handle on the block may stand, or the write copies it.
-pub fn writeFixed(buf: *?Arr, value: Arr, full: []const c_int, s: mlx.mlx_stream) !void {
-    if (value.ctx == null) return error.TensorShape;
-    const sh = mlx.getShape(value);
-    const start: [4]c_int = @splat(0);
-    if (sh.len != full.len or sh.len > start.len) return error.TensorShape;
-    for (sh, full) |d, f| {
-        if (d < 0 or f < 0 or d > f) return error.TensorShape;
-    }
-    const dt = mlx.mlx_array_dtype(value);
-    if (buf.*) |b| if (mlx.mlx_array_dtype(b) != dt or !std.mem.eql(c_int, mlx.getShape(b), full)) {
-        _ = mlx.mlx_array_free(b);
-        buf.* = null;
-    };
-    if (buf.* == null) buf.* = (try mlx_pages.ringBuffer(full, dt, s)).array;
-    if (mlx.mlx_array_size(value) == 0) return;
-    const next = blk: {
-        var up = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(up);
-        break :blk try mlx_pages.InPlace.adopt(buf.*.?, .ring).write(&up, value, start[0..sh.len], sh, s);
-    };
-    _ = mlx.mlx_array_free(buf.*.?);
-    buf.* = next.array;
-    // The block holds the write from here: one that fails to land is still the block's to release.
-    try next.landed(s);
 }
 
 /// Picks a sole slot from a 2-slot logits ring (`blocks`), preferring `turn_ptr.*` and falling back to `turn_ptr.* ^ 1`
 /// when `turn_ptr.*` is still referenced by a caller view. Advances `turn_ptr.*` past the chosen slot.
 pub fn pickSolePair(blocks: *[2]?Arr, turn_ptr: *u1, s: mlx.mlx_stream) !u1 {
-    const first = turn_ptr.*;
-    if (mlx.engine.isStream(s)) {
-        for ([2]u1{ first, first ^ 1 }) |idx| {
-            const b = blocks[idx] orelse {
-                turn_ptr.* = idx ^ 1;
-                return idx;
-            };
-            if (!mlx.engine.isOurs(b) or try mlx.engine.sole(b)) {
-                turn_ptr.* = idx ^ 1;
-                return idx;
-            }
-        }
-        if (plan.planned()) {
-            return error.Hy4LogitsBlocksHeld;
-        }
-    }
-    turn_ptr.* = first ^ 1;
-    return first;
+    return fixed_ring.pickSolePair(blocks, turn_ptr, s, plan.planned()) catch |e| switch (e) {
+        error.FixedBlocksHeld => error.Hy4LogitsBlocksHeld,
+        else => e,
+    };
 }
 
 /// The request's next logits block (`forwardServed`'s turn) takes rows `start..stop` of `joined`; `rows` is the load's
 /// `logits_rows`, the one shape every path writes, as another is remade, an ask no plan recorded.
 pub fn writeGroupBlock(req: *Request, joined: Arr, start: c_int, stop: c_int, rows: c_int, s: mlx.mlx_stream) !Arr {
-    const vocab: c_int = mlx.getShape(joined)[1];
-    var row = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(row);
-    try mlx.check(mlx.mlx_slice(&row, joined, &[_]c_int{ start, 0 }, 2, &[_]c_int{ stop, vocab }, 2, &[_]c_int{ 1, 1 }, 2, s));
-    const turn = try pickSolePair(&req.logits_fixed, &req.logits_turn, s);
-    const block = &req.logits_fixed[turn];
-    try writeFixed(block, row, &.{ rows, vocab }, s);
-    var view = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(view);
-    try mlx.check(mlx.mlx_slice(&view, block.*.?, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ stop - start, vocab }, 2, &[_]c_int{ 1, 1 }, 2, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    const shape = [3]c_int{ 1, stop - start, vocab };
-    try mlx.check(mlx.mlx_reshape(&out, view, &shape, 3, s));
-    return out;
+    return fixed_ring.writeGroupBlock(&req.logits_fixed, &req.logits_turn, joined, start, stop, rows, s) catch |e| switch (e) {
+        error.FixedBlocksHeld => error.Hy4LogitsBlocksHeld,
+        else => e,
+    };
 }
 
 /// A copy of `src` in a buffer of its own, or null: what a point keeps, so the state it was taken from is still the
@@ -5501,27 +5443,27 @@ test "hy4 writeFixed and openFrom reject null, rank-mismatched, rank>4, and out-
     };
 
     // Null array must be refused before any MLX dtype/shape access.
-    try std.testing.expectError(error.TensorShape, writeFixed(&buf, .{ .ctx = null }, &.{ 2, 4 }, cpu));
+    try std.testing.expectError(error.TensorShape, fixed_ring.writeFixed(&buf, .{ .ctx = null }, &.{ 2, 4 }, cpu));
 
     // Rank > 4 must be refused rather than slicing past `start: [4]c_int`.
     const v5_data = [_]f32{1.0};
     const v5 = mlx.mlx_array_new_data(&v5_data, &[_]c_int{ 1, 1, 1, 1, 1 }, 5, .float32);
     defer _ = mlx.mlx_array_free(v5);
-    try std.testing.expectError(error.TensorShape, writeFixed(&buf, v5, &.{ 1, 1, 1, 1, 1 }, cpu));
+    try std.testing.expectError(error.TensorShape, fixed_ring.writeFixed(&buf, v5, &.{ 1, 1, 1, 1, 1 }, cpu));
 
     // Rank mismatch (`sh.len != full.len`) and extent overflow (`d > f`) must be refused.
     const v2_data = [_]f32{ 1, 2, 3, 4, 5, 6 };
     const v2 = mlx.mlx_array_new_data(&v2_data, &[_]c_int{ 3, 2 }, 2, .float32);
     defer _ = mlx.mlx_array_free(v2);
-    try std.testing.expectError(error.TensorShape, writeFixed(&buf, v2, &.{ 3, 2, 1 }, cpu));
-    try std.testing.expectError(error.TensorShape, writeFixed(&buf, v2, &.{ 2, 2 }, cpu));
-    try std.testing.expectError(error.TensorShape, writeFixed(&buf, v2, &.{ -1, 2 }, cpu));
+    try std.testing.expectError(error.TensorShape, fixed_ring.writeFixed(&buf, v2, &.{ 3, 2, 1 }, cpu));
+    try std.testing.expectError(error.TensorShape, fixed_ring.writeFixed(&buf, v2, &.{ 2, 2 }, cpu));
+    try std.testing.expectError(error.TensorShape, fixed_ring.writeFixed(&buf, v2, &.{ -1, 2 }, cpu));
 
     // Zero-size tensor allocates/matches the fixed buffer cleanly without issuing a zero-extent write.
     var z = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(z);
     try mlx.check(mlx.mlx_zeros(&z, &[_]c_int{ 0, 2 }, 2, .float32, cpu));
-    try writeFixed(&buf, z, &.{ 3, 2 }, cpu);
+    try fixed_ring.writeFixed(&buf, z, &.{ 3, 2 }, cpu);
     try std.testing.expect(buf != null);
 
     // `openFrom` and `openBlockFrom` reject null, rank-1, rank-3, and oversized open groups cleanly.

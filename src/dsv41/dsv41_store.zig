@@ -4,6 +4,8 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const mlx_pages = @import("../mlx_pages.zig");
+const plan_api = @import("../tensor/plan/plan_api.zig");
+const fixed_ring = plan_api.fixed_ring;
 const cfg_mod = @import("dsv41_config.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
@@ -343,14 +345,8 @@ pub const Points = struct {
         ds: [cfg_mod.max_targets]?A = @splat(null),
 
         fn deinit(self: *PointSlot, n_layers: usize, n_ds: usize) void {
-            for (self.layers[0..n_layers]) |*row| for (row) |*x| if (x.*) |a| {
-                _ = mlx.mlx_array_free(a);
-                x.* = null;
-            };
-            for (self.ds[0..n_ds]) |*x| if (x.*) |a| {
-                _ = mlx.mlx_array_free(a);
-                x.* = null;
-            };
+            for (self.layers[0..n_layers]) |*row| fixed_ring.freeSlice(row);
+            fixed_ring.freeSlice(self.ds[0..n_ds]);
         }
 
         fn isFree(self: *const PointSlot, n_layers: usize, n_ds: usize) !bool {
@@ -386,12 +382,10 @@ pub const SpecUndo = struct {
 
     pub fn deinit(self: *SpecUndo) void {
         self.win.deinit();
-        for (&[_]*?A{ &self.pend_kv_buf, &self.pend_gate_buf, &self.verify_kv_buf, &self.verify_gate_buf }) |slot| {
-            if (slot.*) |a| {
-                _ = mlx.mlx_array_free(a);
-                slot.* = null;
-            }
-        }
+        fixed_ring.freeOne(&self.pend_kv_buf);
+        fixed_ring.freeOne(&self.pend_gate_buf);
+        fixed_ring.freeOne(&self.verify_kv_buf);
+        fixed_ring.freeOne(&self.verify_gate_buf);
         self.max_ratio = 0;
     }
 };
@@ -436,18 +430,9 @@ pub const State = struct {
             self.gpa.destroy(pts);
             self.points = null;
         }
-        for (self.verify_pend_kv[0..nl]) |*x| if (x.*) |a| {
-            _ = mlx.mlx_array_free(a);
-            x.* = null;
-        };
-        for (self.verify_pend_gate[0..nl]) |*x| if (x.*) |a| {
-            _ = mlx.mlx_array_free(a);
-            x.* = null;
-        };
-        if (self.verify_mh) |a| {
-            _ = mlx.mlx_array_free(a);
-            self.verify_mh = null;
-        }
+        fixed_ring.freeSlice(self.verify_pend_kv[0..nl]);
+        fixed_ring.freeSlice(self.verify_pend_gate[0..nl]);
+        fixed_ring.freeOne(&self.verify_mh);
         self.spec_undo.deinit();
         for (self.layers) |*l| l.deinit();
         self.gpa.free(self.layers);
@@ -605,28 +590,10 @@ pub fn copyOf(src: ?A, s: S) !?A {
 /// its own behind (docs/bill_redesign.md part 8).
 pub fn writeFixed(buf: *?A, value: A, full: []const c_int, s: S) !void {
     if (value.ctx == null) return error.Dsv41CheckpointMismatch;
-    const sh = mlx.getShape(value);
-    const start: [4]c_int = @splat(0);
-    if (sh.len != full.len or sh.len > start.len) return error.Dsv41FixedOverflow;
-    for (sh, full) |d, f| {
-        if (d < 0 or f < 0 or d > f) return error.Dsv41FixedOverflow;
-    }
-    const dt = mlx.mlx_array_dtype(value);
-    if (buf.*) |b| if (mlx.mlx_array_dtype(b) != dt or !std.mem.eql(c_int, mlx.getShape(b), full)) {
-        _ = mlx.mlx_array_free(b);
-        buf.* = null;
+    return fixed_ring.writeFixed(buf, value, full, s) catch |e| switch (e) {
+        error.TensorShape => error.Dsv41FixedOverflow,
+        else => e,
     };
-    if (buf.* == null) buf.* = (try mlx_pages.ringBuffer(full, dt, s)).array;
-    if (mlx.mlx_array_size(value) == 0) return;
-    const next = blk: {
-        var up = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(up);
-        break :blk try mlx_pages.InPlace.adopt(buf.*.?, .ring).write(&up, value, start[0..sh.len], sh, s);
-    };
-    _ = mlx.mlx_array_free(buf.*.?);
-    buf.* = next.array;
-    // The block holds the write from here: one that fails to land is still the block's to release.
-    try next.landed(s);
 }
 
 /// Copies `value` into the first `size(value)` elements of fixed 2-D owner `buf` (`[cap_elems, 1]` of `value`'s
@@ -634,89 +601,31 @@ pub fn writeFixed(buf: *?A, value: A, full: []const c_int, s: S) !void {
 /// `buf.*` before calling so the owner stays sole.
 pub fn storeFixed(buf: *?A, value: A, cap_elems: c_int, s: S) !A {
     if (value.ctx == null) return error.Dsv41CheckpointMismatch;
-    const sh = mlx.getShape(value);
-    const n_usize = mlx.mlx_array_size(value);
-    if (cap_elems < 0 or n_usize > @as(usize, @intCast(cap_elems))) return error.Dsv41FixedOverflow;
-    const n: c_int = @intCast(n_usize);
-    if (n == 0) {
-        const dt = mlx.mlx_array_dtype(value);
-        if (buf.*) |b| if (mlx.mlx_array_dtype(b) != dt or !std.mem.eql(c_int, mlx.getShape(b), &.{ cap_elems, 1 })) {
-            _ = mlx.mlx_array_free(b);
-            buf.* = null;
-        };
-        if (buf.* == null) buf.* = (try mlx_pages.ringBuffer(&.{ cap_elems, 1 }, dt, s)).array;
-        var head = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(head);
-        try mlx.check(mlx.mlx_slice(&head, buf.*.?, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 0, 1 }, 2, &[_]c_int{ 1, 1 }, 2, s));
-        if (sh.len == 2 and sh[1] == 1) {
-            var out0 = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(out0);
-            try mlx.check(mlx.mlx_array_set(&out0, head));
-            return out0;
-        }
-        var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_reshape(&out, head, sh.ptr, sh.len, s));
-        return out;
-    }
-    var cont = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(cont);
-    try mlx.check(mlx.mlx_contiguous(&cont, value, false, s));
-    var flat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(flat);
-    try mlx.check(mlx.mlx_reshape(&flat, cont, &[_]c_int{ n, 1 }, 2, s));
-    try writeFixed(buf, flat, &.{ cap_elems, 1 }, s);
-    const head = try headRows(buf.*.?, @intCast(n), s);
-    if (sh.len == 2 and sh[1] == 1) return head;
-    defer _ = mlx.mlx_array_free(head);
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_reshape(&out, head, sh.ptr, sh.len, s));
-    return out;
+    if (cap_elems < 0 or mlx.mlx_array_size(value) > @as(usize, @intCast(cap_elems))) return error.Dsv41FixedOverflow;
+    return fixed_ring.storeFixed(buf, value, cap_elems, s) catch |e| switch (e) {
+        error.TensorShape => error.Dsv41FixedOverflow,
+        else => e,
+    };
 }
 
 /// Picks a sole slot from a 2-slot logits ring (`blocks`), preferring `turn_ptr.*` and falling back to `turn_ptr.* ^ 1`
 /// when `turn_ptr.*` is still referenced by a caller view (e.g. after `queuedHead` is discarded on a last-layer
 /// speculative rollback). Advances `turn_ptr.*` past the chosen slot.
 pub fn pickSolePair(blocks: *[2]?A, turn_ptr: *u1, s: S) !u1 {
-    const first = turn_ptr.*;
-    if (mlx.engine.isStream(s)) {
-        for ([2]u1{ first, first ^ 1 }) |idx| {
-            const b = blocks[idx] orelse {
-                turn_ptr.* = idx ^ 1;
-                return idx;
-            };
-            if (!mlx.engine.isOurs(b) or try mlx.engine.sole(b)) {
-                turn_ptr.* = idx ^ 1;
-                return idx;
-            }
-        }
-        if (@import("../tensor/plan/plan_api.zig").planned()) {
-            return error.Dsv41LogitsBlocksHeld;
-        }
-    }
-    turn_ptr.* = first ^ 1;
-    return first;
+    return fixed_ring.pickSolePair(blocks, turn_ptr, s, plan_api.planned()) catch |e| switch (e) {
+        error.FixedBlocksHeld => error.Dsv41LogitsBlocksHeld,
+        else => e,
+    };
 }
 
 /// One request's logits block (`blocks[turn]`) written with rows `[start, stop)` of `joined` (`[rows, vocab]`) and
 /// handed back as `[1, stop - start, vocab]` view.
 pub fn writeGroupBlock(blocks: *[2]?A, turn_ptr: *u1, joined: A, start: c_int, stop: c_int, rows: c_int, s: S) !A {
-    const vocab: c_int = mlx.getShape(joined)[1];
-    var row = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(row);
-    try mlx.check(mlx.mlx_slice(&row, joined, &[_]c_int{ start, 0 }, 2, &[_]c_int{ stop, vocab }, 2, &[_]c_int{ 1, 1 }, 2, s));
-    const turn = try pickSolePair(blocks, turn_ptr, s);
-    const block = &blocks[turn];
-    try writeFixed(block, row, &.{ rows, vocab }, s);
-    var view = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(view);
-    try mlx.check(mlx.mlx_slice(&view, block.*.?, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ stop - start, vocab }, 2, &[_]c_int{ 1, 1 }, 2, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    const shape = [3]c_int{ 1, stop - start, vocab };
-    try mlx.check(mlx.mlx_reshape(&out, view, &shape, 3, s));
-    return out;
+    return fixed_ring.writeGroupBlock(blocks, turn_ptr, joined, start, stop, rows, s) catch |e| switch (e) {
+        error.FixedBlocksHeld => error.Dsv41LogitsBlocksHeld,
+        error.TensorShape => error.Dsv41FixedOverflow,
+        else => e,
+    };
 }
 
 /// A slot array the checkpoint holds; every real one is 2-D, and an absent one is stored as a one-byte placeholder.
@@ -1071,13 +980,6 @@ pub fn restoreEnd(st: *State, c: *const cfg_mod.Config, has_hash: bool, compress
     st.n = pos;
 }
 
-fn freeOpt(buf: *?A) void {
-    if (buf.*) |a| {
-        _ = mlx.mlx_array_free(a);
-        buf.* = null;
-    }
-}
-
 fn optBytes(buf: ?A) u64 {
     return if (buf) |a| arrayBytes(a) else 0;
 }
@@ -1098,7 +1000,7 @@ pub const UnresFixed = struct {
 
     pub fn deinit(self: *UnresFixed) void {
         inline for (.{ "h", "idx", "wts", "x1", "post", "comb", "pre", "pred", "kept_down", "kept_shared", "kept_shared_f32" }) |f| {
-            freeOpt(&@field(self, f));
+            fixed_ring.freeOne(&@field(self, f));
         }
     }
 
@@ -1153,20 +1055,16 @@ pub const PassFixed = struct {
 
         self.x_cap = ci(narrow_cap * c.hc_mult * c.dim);
         self.cpre_cap = ci(narrow_cap * c.hc_mult);
-        for (&self.x) |*b| b.* = (try mlx_pages.ringBuffer(&.{ self.x_cap, 1 }, act, s)).array;
-        for (&self.cpre) |*b| b.* = (try mlx_pages.ringBuffer(&.{ self.cpre_cap, 1 }, .float32, s)).array;
+        try fixed_ring.ensureSlice(&self.x, self.x_cap, act, s);
+        try fixed_ring.ensureSlice(&self.cpre, self.cpre_cap, .float32, s);
 
         if (has_dspark) {
             self.target_cap = ci(narrow_cap * c.dim);
-            for (0..c.dspark.n_targets) |t| {
-                self.targets[t] = (try mlx_pages.ringBuffer(&.{ self.target_cap, 1 }, act, s)).array;
-            }
+            try fixed_ring.ensureSlice(self.targets[0..c.dspark.n_targets], self.target_cap, act, s);
         }
         if (has_engram and engram_cols > 0) {
             self.engram_cap = ci(narrow_cap * engram_cols * c.engram.head_dim);
-            for (0..c.engram.n) |ei| {
-                self.engram_rows[ei] = (try mlx_pages.ringBuffer(&.{ self.engram_cap, 1 }, act, s)).array;
-            }
+            try fixed_ring.ensureSlice(self.engram_rows[0..c.engram.n], self.engram_cap, act, s);
         }
         if (has_spec) {
             self.unres_h_cap = ci(narrow_cap * c.dim);
@@ -1183,19 +1081,19 @@ pub const PassFixed = struct {
             const shared_nsplit: usize = @intCast(exl3.rate_groups.sharedDownNsplit(ci(c.moe_inter)));
             self.unres_kept_shared_f32_cap = ci(nax_rows * shared_nsplit * c.dim);
             for (&self.unres) |*u| {
-                u.h = (try mlx_pages.ringBuffer(&.{ self.unres_h_cap, 1 }, act, s)).array;
-                u.idx = (try mlx_pages.ringBuffer(&.{ self.unres_idx_cap, 1 }, .int32, s)).array;
-                u.wts = (try mlx_pages.ringBuffer(&.{ self.unres_wts_cap, 1 }, .float32, s)).array;
-                u.x1 = (try mlx_pages.ringBuffer(&.{ self.unres_x1_cap, 1 }, act, s)).array;
-                u.post = (try mlx_pages.ringBuffer(&.{ self.unres_post_cap, 1 }, .float32, s)).array;
-                u.comb = (try mlx_pages.ringBuffer(&.{ self.unres_comb_cap, 1 }, .float32, s)).array;
-                u.pre = (try mlx_pages.ringBuffer(&.{ self.unres_pre_cap, 1 }, .float32, s)).array;
-                u.pred = (try mlx_pages.ringBuffer(&.{ self.unres_pred_cap, 1 }, .float32, s)).array;
+                try fixed_ring.ensureCap(&u.h, self.unres_h_cap, act, s);
+                try fixed_ring.ensureCap(&u.idx, self.unres_idx_cap, .int32, s);
+                try fixed_ring.ensureCap(&u.wts, self.unres_wts_cap, .float32, s);
+                try fixed_ring.ensureCap(&u.x1, self.unres_x1_cap, act, s);
+                try fixed_ring.ensureCap(&u.post, self.unres_post_cap, .float32, s);
+                try fixed_ring.ensureCap(&u.comb, self.unres_comb_cap, .float32, s);
+                try fixed_ring.ensureCap(&u.pre, self.unres_pre_cap, .float32, s);
+                try fixed_ring.ensureCap(&u.pred, self.unres_pred_cap, .float32, s);
                 if (c.expert_dec != null) {
-                    u.kept_down = (try mlx_pages.ringBuffer(&.{ self.unres_kept_down_cap, 1 }, .float16, s)).array;
-                    u.kept_shared = (try mlx_pages.ringBuffer(&.{ self.unres_kept_shared_cap, 1 }, .float16, s)).array;
+                    try fixed_ring.ensureCap(&u.kept_down, self.unres_kept_down_cap, .float16, s);
+                    try fixed_ring.ensureCap(&u.kept_shared, self.unres_kept_shared_cap, .float16, s);
                     if (exl3.kernels.gemmNaxOn()) {
-                        u.kept_shared_f32 = (try mlx_pages.ringBuffer(&.{ self.unres_kept_shared_f32_cap, 1 }, .float32, s)).array;
+                        try fixed_ring.ensureCap(&u.kept_shared_f32, self.unres_kept_shared_f32_cap, .float32, s);
                     }
                 }
             }
@@ -1208,9 +1106,9 @@ pub const PassFixed = struct {
                 const row_mul: usize = if (slot == 0) narrow_cap else 1;
                 const ur_cap = ci(row_mul * c.index_topk * c.head_dim);
                 self.urows_cap[slot] = ur_cap;
-                self.topk[slot] = (try mlx_pages.ringBuffer(&.{ self.topk_cap, 1 }, .int32, s)).array;
-                self.uids[slot] = (try mlx_pages.ringBuffer(&.{ self.topk_cap, 1 }, .int32, s)).array;
-                self.urows[slot] = (try mlx_pages.ringBuffer(&.{ ur_cap, 1 }, act, s)).array;
+                try fixed_ring.ensureCap(&self.topk[slot], self.topk_cap, .int32, s);
+                try fixed_ring.ensureCap(&self.uids[slot], self.topk_cap, .int32, s);
+                try fixed_ring.ensureCap(&self.urows[slot], ur_cap, act, s);
             }
         }
         if (c.cand_source >= 0 and c.cand_blocks > 0 and c.cand_block_size > 0) {
@@ -1219,25 +1117,23 @@ pub const PassFixed = struct {
             const r_cs = @max(@as(usize, c.ratios[cs]), 1);
             const max_cand_blocks = @max((reach / r_cs + c.cand_block_size - 1) / c.cand_block_size, 1);
             self.cand_bool_cap = ci(narrow_cap * max_cand_blocks);
-            for (0..n_slots) |slot| {
-                self.cand_i32[slot] = (try mlx_pages.ringBuffer(&.{ self.cand_i32_cap, 1 }, .int32, s)).array;
-                self.cand_bool[slot] = (try mlx_pages.ringBuffer(&.{ self.cand_bool_cap, 1 }, .bool_, s)).array;
-            }
+            try fixed_ring.ensureSlice(self.cand_i32[0..n_slots], self.cand_i32_cap, .int32, s);
+            try fixed_ring.ensureSlice(self.cand_bool[0..n_slots], self.cand_bool_cap, .bool_, s);
         }
         return self;
     }
 
     pub fn deinit(self: *PassFixed) void {
-        for (&self.x) |*b| freeOpt(b);
-        for (&self.cpre) |*b| freeOpt(b);
-        for (&self.targets) |*b| freeOpt(b);
-        for (&self.engram_rows) |*b| freeOpt(b);
+        fixed_ring.freeSlice(&self.x);
+        fixed_ring.freeSlice(&self.cpre);
+        fixed_ring.freeSlice(&self.targets);
+        fixed_ring.freeSlice(&self.engram_rows);
         for (&self.unres) |*u| u.deinit();
-        for (&self.topk) |*b| freeOpt(b);
-        for (&self.uids) |*b| freeOpt(b);
-        for (&self.urows) |*b| freeOpt(b);
-        for (&self.cand_i32) |*b| freeOpt(b);
-        for (&self.cand_bool) |*b| freeOpt(b);
+        fixed_ring.freeSlice(&self.topk);
+        fixed_ring.freeSlice(&self.uids);
+        fixed_ring.freeSlice(&self.urows);
+        fixed_ring.freeSlice(&self.cand_i32);
+        fixed_ring.freeSlice(&self.cand_bool);
     }
 
     pub fn bytes(self: *const PassFixed) u64 {
@@ -1371,7 +1267,7 @@ test "dsv41 store: writeFixed and storeFixed reject overflowing shapes and handl
     defer wide.end();
 
     var buf: ?A = null;
-    defer freeOpt(&buf);
+    defer fixed_ring.freeOne(&buf);
 
     var big = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(big);

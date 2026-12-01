@@ -89,42 +89,7 @@ pub fn sampleJoinedRows(
 ) !bool {
     const m = xfm.arch_state.dsv41.model orelse return false;
     const p = m.plans orelse return false;
-    if (!p.sample.planned) return false;
-    std.debug.assert(gens.len == rows.len and rows.len == params.len and out.len == rows.len);
-    const chunk_max = @import("dsv41_sample_plan.zig").token_slots / 2;
-    var base: usize = 0;
-    while (base < rows.len) {
-        const count = @min(chunk_max, rows.len - base);
-        var kept: [chunk_max]mlx.mlx_array = undefined;
-        var made: usize = 0;
-        defer for (kept[0..made]) |k| {
-            _ = mlx.mlx_array_free(k);
-        };
-        for (0..count) |j| {
-            const i = base + j;
-            const gen = gens[i];
-            const step = gen.stepFor(rows[i]);
-            const run = try @import("../arch/cooler.zig").beginSample(xfm, step.mix());
-            const lazy = @import("../sampler.zig").sampleStep(std.heap.page_allocator, step, xfm.outStream()) catch |e| {
-                run.fail();
-                return e;
-            };
-            kept[j] = try run.token(lazy);
-            made = j + 1;
-        }
-        const vec = mlx.mlx_vector_array_new_data(&kept, made);
-        defer _ = mlx.mlx_vector_array_free(vec);
-        try mlx.check(mlx.mlx_eval(vec));
-        for (0..count) |j| {
-            const i = base + j;
-            var token: i32 = 0;
-            try mlx.check(mlx.mlx_array_item_int32(&token, kept[j]));
-            out[i] = token;
-            params[i].draw +%= 1;
-        }
-        base += count;
-    }
-    return true;
+    return @import("../arch/cooler.zig").sampleJoinedRows(xfm, &p.sample, 0, gens, rows, params, out);
 }
 
 pub fn rowCap(config: *const ModelConfig) ?usize {

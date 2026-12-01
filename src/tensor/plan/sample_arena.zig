@@ -7,7 +7,7 @@
 const std = @import("std");
 const mlx = @import("../../mlx.zig");
 const core = @import("../core.zig");
-const mlx_pages = @import("../../mlx_pages.zig");
+const fixed_ring = @import("fixed_ring.zig");
 const log = @import("../../log.zig");
 const sampler = @import("../../sampler.zig");
 const sampler_draw = @import("../../sampler_draw.zig");
@@ -58,10 +58,7 @@ pub const State = struct {
 };
 
 pub fn freeTokens(tokens: *[token_slots]?Arr) void {
-    for (tokens) |*b| if (b.*) |a| {
-        _ = mlx.mlx_array_free(a);
-        b.* = null;
-    };
+    fixed_ring.freeSlice(tokens);
 }
 
 /// Begins a planned sample execution on the narrow arena (releasing any held wide-arena tail lease via `host`),
@@ -151,30 +148,12 @@ pub fn kept(st: *State, s: mlx.mlx_stream, lazy: Arr) !Arr {
     var flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(flat);
     try mlx.check(mlx.mlx_reshape(&flat, lazy, &[_]c_int{1}, 1, s));
-    try writeTokenSlot(&st.tokens[turn], flat, s);
+    try fixed_ring.writeFixed(&st.tokens[turn], flat, &.{1}, s);
     var view = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(view);
     const sh = mlx.getShape(lazy);
     try mlx.check(mlx.mlx_reshape(&view, st.tokens[turn].?, sh.ptr, sh.len, s));
     return view;
-}
-
-fn writeTokenSlot(buf: *?Arr, value: Arr, s: mlx.mlx_stream) !void {
-    const dt = mlx.mlx_array_dtype(value);
-    const full = [_]c_int{1};
-    if (buf.*) |b| if (mlx.mlx_array_dtype(b) != dt or !std.mem.eql(c_int, mlx.getShape(b), &full)) {
-        _ = mlx.mlx_array_free(b);
-        buf.* = null;
-    };
-    if (buf.* == null) buf.* = (try mlx_pages.ringBuffer(&full, dt, s)).array;
-    const next = blk: {
-        var up = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(up);
-        break :blk try mlx_pages.InPlace.adopt(buf.*.?, .ring).write(&up, value, &.{0}, &.{1}, s);
-    };
-    _ = mlx.mlx_array_free(buf.*.?);
-    buf.* = next.array;
-    try next.landed(s);
 }
 
 pub fn makeTokens(st: *State, s: mlx.mlx_stream) !void {
@@ -186,9 +165,7 @@ pub fn makeTokens(st: *State, s: mlx.mlx_stream) !void {
 }
 
 fn fillTokens(st: *State, s: mlx.mlx_stream) !void {
-    for (&st.tokens) |*b| if (b.* == null) {
-        b.* = (try mlx_pages.ringBuffer(&.{1}, .uint32, s)).array;
-    };
+    try fixed_ring.ensureShapeSlice(&st.tokens, &.{1}, .uint32, s);
 }
 
 fn remakeTokens(st: *State, s: mlx.mlx_stream) !void {
@@ -500,4 +477,239 @@ pub fn recordEnvelopes(
         sample_need.host >> 10,
         ms,
     });
+}
+
+/// Draw output union for architectures with speculative round verdicts (`dsv41`, `hy4flash`).
+pub fn DrawnWith(comptime Verdict: type) type {
+    return union(enum) {
+        step: Arr,
+        sync: sampler.SampleResult,
+        verdict: Verdict,
+
+        pub fn deinit(d: @This()) void {
+            switch (d) {
+                .step => |a| _ = mlx.mlx_array_free(a),
+                .sync, .verdict => {},
+            }
+        }
+    };
+}
+
+/// Shared sample/sync/verdict draw probe executor over a `drafter_round` module (`Rounds`).
+pub fn drawWith(
+    comptime max_verdict_rows: usize,
+    comptime Rounds: type,
+    comptime mix_err: anyerror,
+    s: mlx.mlx_stream,
+    st: *State,
+    in: *const Inputs(max_verdict_rows),
+    mix: Mix,
+) !DrawnWith(Rounds.Verdict) {
+    switch (mix.entry) {
+        .step => {
+            const step: sampler.Step = .{
+                .logits = in.logits,
+                .sampling = in.sampling,
+                .generated = in.generated,
+                .grammar = if (in.masks) |b| b else null,
+            };
+            if (!std.meta.eql(step.mix(), mix)) return mix_err;
+            return .{ .step = try kept(st, s, try sampler.sampleStep(std.heap.page_allocator, step, s)) };
+        },
+        .sync => {
+            if (!std.meta.eql(sampler.syncMix(in.sampling, in.generated), mix)) return mix_err;
+            return .{ .sync = try sampler.sampleToken(in.logits, in.sampling, in.generated, s) };
+        },
+        .verdict => {
+            const v: Rounds.VerdictIn = .{
+                .logits = in.logits,
+                .ids = in.ids[0..mix.rows],
+                .sampling = in.sampling,
+                .committed = if (mix.repeat or mix.additive) in.generated else null,
+                .masks = if (in.masks) |b| b else null,
+                .streams = .{ .ops = s, .greedy = s, .draws = s },
+            };
+            if (!std.meta.eql(v.mix(), mix)) return mix_err;
+            return .{ .verdict = try Rounds.verdictOf(v) };
+        },
+    }
+}
+
+/// Fills `out` with strictly ascending verify cut widths `[2, 3, 4, ...]` up to `v_max` whose sum fits `cap`.
+pub fn fillAscendingCuts(cap: usize, v_max: usize, out: []usize) usize {
+    var n: usize = 0;
+    var rem = cap;
+    var w: usize = 2;
+    while (w <= v_max and w <= rem and n < out.len) : (w += 1) {
+        out[n] = w;
+        n += 1;
+        rem -= w;
+    }
+    return n;
+}
+
+const GroupVerdictMode = enum { sampled, greedy, mixed };
+
+fn recordGroupedVerdictPass(
+    comptime max_verdict_rows: usize,
+    comptime cfg: TokenConfig,
+    comptime Rounds: type,
+    logits_block: Arr,
+    vocab_size: usize,
+    s: mlx.mlx_stream,
+    cuts: []const usize,
+    masks: Masks,
+    gpa: std.mem.Allocator,
+    fill: core.Fill,
+    mode: GroupVerdictMode,
+) !plan_trace.Trace {
+    const vocab: c_int = @intCast(vocab_size);
+    const n_slots = cuts.len;
+    var logits_views: [max_verdict_rows]Arr = @splat(mlx.mlx_array_new());
+    defer for (logits_views[0..n_slots]) |a| if (a.ctx != null) {
+        _ = mlx.mlx_array_free(a);
+    };
+    for (cuts, 0..) |cut, vi| {
+        var head = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(head);
+        try mlx.check(mlx.mlx_slice(&head, logits_block, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ @intCast(cut), vocab }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        try mlx.check(mlx.mlx_reshape(&logits_views[vi], head, &[_]c_int{ 1, @intCast(cut), vocab }, 3, s));
+    }
+    var ids_buf: [max_verdict_rows]u32 = undefined;
+    for (&ids_buf, 0..) |*id, i| id.* = @intCast(i + 1);
+
+    var driver: plan.Driver = .{ .gpa = gpa };
+    defer driver.deinit();
+    var rec = plan.Recorder.begin(gpa);
+    defer rec.deinit();
+    {
+        try core.beginRecording(.{ .dry = .{ .driver = &driver, .fill = fill } }, &rec);
+        defer core.endRecording() catch {};
+        var lvs: [max_verdict_rows]Rounds.LazyVerdict = @splat(.{});
+        var lv_made: usize = 0;
+        defer for (lvs[0..lv_made]) |*lv| lv.deinit();
+        var lazy_arrs: [max_verdict_rows]Arr = undefined;
+        for (cuts, 0..) |cut, vi| {
+            const greedy = switch (mode) {
+                .sampled => false,
+                .greedy => true,
+                .mixed => (vi % 2 == 0),
+            };
+            var sp: sampler.SamplingParams = .{
+                .draw_root = 1 + @as(u64, vi),
+                .suppress_mask = masks.suppress,
+                .temperature = if (greedy) 0.0 else 1.3,
+            };
+            if (!greedy) {
+                sp.top_k = 40;
+                sp.top_p = 0.9;
+                sp.min_p = 0.05;
+                sp.seed = 7;
+            }
+            lvs[vi] = try Rounds.verdictBegin(.{
+                .logits = logits_views[vi],
+                .ids = ids_buf[0..cut],
+                .sampling = sp,
+                .committed = null,
+                .masks = null,
+                .streams = .{ .ops = s, .greedy = s, .draws = s },
+            });
+            lv_made = vi + 1;
+            lazy_arrs[vi] = lvs[vi].lazy();
+        }
+        const eval_vec = mlx.mlx_vector_array_new_data(&lazy_arrs, n_slots);
+        defer _ = mlx.mlx_vector_array_free(eval_vec);
+        try mlx.check(mlx.mlx_eval(eval_vec));
+        for (cuts, 0..) |cut, vi| {
+            _ = try lvs[vi].read(ids_buf[1..cut]);
+        }
+    }
+    return rec.end() catch |e| {
+        if (e == error.PlanEscape) {
+            const at = rec.escape.?;
+            log.err("{s} PlanEscape in grouped verdict slots={d} at ordinal {d} ({d} B)\n", .{
+                cfg.log_tag,
+                n_slots,
+                at,
+                rec.asks.items[at].bytes,
+            });
+        }
+        return e;
+    };
+}
+
+fn recordGroupedVerdictChecked(
+    comptime max_verdict_rows: usize,
+    comptime cfg: TokenConfig,
+    comptime Rounds: type,
+    logits_block: Arr,
+    vocab_size: usize,
+    s: mlx.mlx_stream,
+    gpa: std.mem.Allocator,
+    narrow_need: *plan.region.Need,
+    alignment: u64,
+    guard: u64,
+    cuts: []const usize,
+    masks: Masks,
+    mode: GroupVerdictMode,
+) !void {
+    var zeros = try recordGroupedVerdictPass(max_verdict_rows, cfg, Rounds, logits_block, vocab_size, s, cuts, masks, gpa, .zeros, mode);
+    defer zeros.deinit();
+    var ramp = try recordGroupedVerdictPass(max_verdict_rows, cfg, Rounds, logits_block, vocab_size, s, cuts, masks, gpa, .ramp, mode);
+    defer ramp.deinit();
+    if (plan_trace.firstDifference(zeros.view(), ramp.view())) |d| {
+        log.err("{s} grouped verdict ({d} slots) records two shapes under two fills ({t} at {d})\n", .{
+            cfg.log_tag,
+            cuts.len,
+            d.what,
+            d.at,
+        });
+        return error.PlanReadbackSteers;
+    }
+    narrow_need.* = narrow_need.max(try plan.region.needWithGuard(gpa, &zeros, alignment, guard));
+}
+
+/// Measures worst-case grouped speculative verdict demand across max-slot (`cap / 2` x 2), ascending-cut
+/// (`[2, 3, 4, ...]`), and `[2, v_max]` envelopes under `.sampled`, `.greedy`, and `.mixed` modes, folding into
+/// `narrow_need`.
+pub fn recordGroupedVerdicts(
+    comptime max_verdict_rows: usize,
+    comptime cfg: TokenConfig,
+    comptime Rounds: type,
+    logits_block: Arr,
+    vocab_size: usize,
+    s: mlx.mlx_stream,
+    gpa: std.mem.Allocator,
+    narrow_need: *plan.region.Need,
+    alignment: u64,
+    guard: u64,
+    cap: usize,
+    v_max: usize,
+    masks: Masks,
+) !void {
+    if (cap < 4 or v_max < 2) return;
+    std.debug.assert(cap <= max_verdict_rows and v_max <= max_verdict_rows);
+
+    // 1. Max verifying slots (`cap / 2` x 2 rows): worst-case host ring asks and simultaneous `LazyVerdict` count.
+    var max_slots_cuts: [max_verdict_rows]usize = undefined;
+    const n_max = cap / 2;
+    @memset(max_slots_cuts[0..n_max], 2);
+    for ([_]GroupVerdictMode{ .sampled, .greedy, .mixed }) |mode| {
+        try recordGroupedVerdictChecked(max_verdict_rows, cfg, Rounds, logits_block, vocab_size, s, gpa, narrow_need, alignment, guard, max_slots_cuts[0..n_max], masks, mode);
+    }
+
+    // 2. Strictly ascending cuts `[2, 3, 4, ...]` up to `v_max`: each slot misses earlier scratch gaps.
+    var asc_cuts: [max_verdict_rows]usize = undefined;
+    const n_asc = fillAscendingCuts(cap, v_max, &asc_cuts);
+    if (n_asc >= 2) {
+        for ([_]GroupVerdictMode{ .sampled, .greedy, .mixed }) |mode| {
+            try recordGroupedVerdictChecked(max_verdict_rows, cfg, Rounds, logits_block, vocab_size, s, gpa, narrow_need, alignment, guard, asc_cuts[0..n_asc], masks, mode);
+        }
+    }
+    if (n_asc == 0 or (asc_cuts[n_asc - 1] < v_max and 2 + v_max <= cap)) {
+        const pair = [2]usize{ 2, v_max };
+        for ([_]GroupVerdictMode{ .sampled, .greedy, .mixed }) |mode| {
+            try recordGroupedVerdictChecked(max_verdict_rows, cfg, Rounds, logits_block, vocab_size, s, gpa, narrow_need, alignment, guard, &pair, masks, mode);
+        }
+    }
 }

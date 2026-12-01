@@ -26,6 +26,7 @@ const expert_usage = @import("../expert_usage.zig");
 const transient_peak = @import("../transient_peak.zig");
 const store_mod = @import("dsv41_store.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
+const fixed_ring = plan_api.fixed_ring;
 const tp = @import("../tp.zig");
 
 const A = sc_mod.A;
@@ -376,8 +377,6 @@ pub const State = store_mod.State;
 pub const Points = store_mod.Points;
 pub const arrayBytes = store_mod.arrayBytes;
 pub const stateBytes = store_mod.stateBytes;
-pub const writeFixed = store_mod.writeFixed;
-pub const writeGroupBlock = store_mod.writeGroupBlock;
 
 // ── the model ────────────────────────────────────────────────────────────
 
@@ -994,36 +993,22 @@ pub const Model = struct {
         self.freeLogitsBlocks();
         const owned = mlx.engine.widePhase();
         defer owned.end();
-        for (&self.logits_fixed) |*b| if (b.* == null) {
-            b.* = (try mlx_pages.ringBuffer(&.{ self.logits_rows, @intCast(self.cfg.vocab) }, .float32, stateStream(self))).array;
-        };
-        for (&self.pick_fixed) |*b| if (b.* == null) {
-            b.* = (try mlx_pages.ringBuffer(&.{1}, .uint32, stateStream(self))).array;
-        };
+        try fixed_ring.ensureShapeSlice(&self.logits_fixed, &.{ self.logits_rows, @intCast(self.cfg.vocab) }, .float32, stateStream(self));
+        try fixed_ring.ensureShapeSlice(&self.pick_fixed, &.{1}, .uint32, stateStream(self));
         self.logits_turn = 0;
         self.pick_turn = 0;
     }
 
     pub fn freeLogitsBlocks(self: *Model) void {
-        for (&self.logits_fixed) |*b| if (b.*) |a| {
-            _ = mlx.mlx_array_free(a);
-            b.* = null;
-        };
-        for (&self.pick_fixed) |*b| if (b.*) |a| {
-            _ = mlx.mlx_array_free(a);
-            b.* = null;
-        };
+        fixed_ring.freeSlice(&self.logits_fixed);
+        fixed_ring.freeSlice(&self.pick_fixed);
     }
 
     pub fn makeRequestLogits(self: *Model, r: *Request) !void {
         const owned = mlx.engine.widePhase();
         defer owned.end();
-        for (&r.logits_fixed) |*b| if (b.* == null) {
-            b.* = (try mlx_pages.ringBuffer(&.{ self.logits_rows, @intCast(self.cfg.vocab) }, .float32, stateStream(self))).array;
-        };
-        for (&r.pick_fixed) |*b| if (b.* == null) {
-            b.* = (try mlx_pages.ringBuffer(&.{1}, .uint32, stateStream(self))).array;
-        };
+        try fixed_ring.ensureShapeSlice(&r.logits_fixed, &.{ self.logits_rows, @intCast(self.cfg.vocab) }, .float32, stateStream(self));
+        try fixed_ring.ensureShapeSlice(&r.pick_fixed, &.{1}, .uint32, stateStream(self));
     }
 
     pub fn prepareSuppressSlice(self: *Model, suppress_mask: A) !bool {
@@ -1064,7 +1049,7 @@ pub const Model = struct {
         if (self.ids_fixed == null) {
             const owned = mlx.engine.widePhase();
             defer owned.end();
-            self.ids_fixed = (try mlx_pages.ringBuffer(&.{ 1, ids_rows }, .uint32, stateStream(self))).array;
+            try fixed_ring.ensureShape(&self.ids_fixed, &.{ 1, ids_rows }, .uint32, stateStream(self));
         }
     }
 

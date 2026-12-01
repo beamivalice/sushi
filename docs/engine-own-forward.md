@@ -572,7 +572,12 @@ Each one cost a wrong result or a large slowdown before it was a rule.
   architecture (`hy4flash`, `dsv41`, `qwen4`) implements `ledgerTerms` (`hy4_ledger.zig`, `dsv41_bill.zig`,
   `qwen4_bill.zig`) and serves on the static bill with planned narrow/wide arenas (`hy4_plan.zig`, `dsv41_plan.zig`,
   `qwen4_plan.zig`; `planLoad` / `planRecord` / `planArena`), so `arch/cooler.zig` `restCap` returns `0` for every
-  Cooler arch (no `cooler_own_caps` / `coolerRestCap` hooks remain). A request's end closes its pass and leaves `0` free
+  Cooler arch (no `cooler_own_caps` / `coolerRestCap` hooks remain). Shared Cooler plan primitives live in
+  `src/tensor/plan/fixed_ring.zig` (fixed-ring allocation, sole-slot selection, and in-place retention across
+  `qwen4`, `dsv41`, `hy4flash`, `ssm_cache`, and `sample_arena`), `src/tensor/plan/probe_driver.zig` (two-fill
+  dry-probe runner, mismatch checking, and guarded need folding), `src/tensor/plan/sample_arena.zig` (token ring,
+  single and grouped speculative verdict probes), `src/arch/cooler_pipelines.zig` (`saveCachedEnvelope`), and
+  `src/arch/cooler.zig` (`sampleJoinedRows` and `sampleRowsBatchable`). A request's end closes its pass and leaves `0` free
   buffers in the pool, and an unload (or the last Cooler hold's end) leaves the pool empty. *(Historical pre-ledger note:
   before static plan arenas landed across all three archs, shared trim-only limits refused a Qwen verify after a 10k
   prefill at 762 MB in use vs a 1290 MB limit while DeepSeek used `dsv41_borrow` hard forward caps; today

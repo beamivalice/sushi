@@ -8,7 +8,9 @@ pub const Recorder = trace.Recorder;
 pub const Ref = trace.Ref;
 pub const trace_mod = trace;
 pub const region = @import("plan_region.zig");
+pub const probe = @import("probe_driver.zig");
 pub const arena_host = @import("arena_host.zig");
+pub const fixed_ring = @import("fixed_ring.zig");
 pub const sample_arena = @import("sample_arena.zig");
 pub const encode_media = @import("encode_media.zig");
 

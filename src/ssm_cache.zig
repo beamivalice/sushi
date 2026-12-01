@@ -5,6 +5,7 @@ const std = @import("std");
 const test_note = @import("test_note.zig");
 const mlx = @import("mlx.zig");
 const mlx_pages = @import("mlx_pages.zig");
+const fixed_ring = @import("tensor/plan/fixed_ring.zig");
 const testing = std.testing;
 const kv_cache = @import("kv_cache.zig");
 const disk_format = @import("disk_format.zig");
@@ -584,137 +585,16 @@ pub fn ssmZeroFixed(entry: *SSMCacheEntry) void {
 /// Release and null all Cooler fixed buffers held on `entry`.
 pub fn ssmFreeFixed(entry: *SSMCacheEntry) void {
     inline for (.{ &entry.conv_fixed, &entry.ssm_fixed, &entry.ple_fixed }) |pair| {
-        for (pair) |*slot| {
-            if (slot.*) |arr| {
-                _ = mlx.mlx_array_free(arr);
-                slot.* = null;
-            }
-        }
+        fixed_ring.freeSlice(pair);
     }
     inline for (.{ &entry.spec_state_fixed, &entry.spec_conv_fixed, &entry.spec_ple_fixed, &entry.spec_a_fixed, &entry.spec_b_fixed, &entry.spec_ab_fixed }) |slot| {
-        if (slot.*) |arr| {
-            _ = mlx.mlx_array_free(arr);
-            slot.* = null;
-        }
+        fixed_ring.freeOne(slot);
     }
     entry.qsa_key_alt.deinit();
     entry.qsa_pooled_alt.deinit();
     entry.conv_turn = 0;
     entry.ssm_turn = 0;
     entry.ple_turn = 0;
-}
-
-fn ciFixed(v: anytype) c_int {
-    return @intCast(v);
-}
-
-fn headRowsFixed(buf: mlx.mlx_array, rows: usize, s: mlx.mlx_stream) !mlx.mlx_array {
-    const sh = mlx.getShape(buf);
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_slice(&out, buf, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ciFixed(rows), sh[1] }, 2, &[_]c_int{ 1, 1 }, 2, s));
-    return out;
-}
-
-/// `value` written over the fixed ring block `buf` from element 0 in place. Reallocates only on
-/// shape/dtype mismatch or when null.
-pub fn writeFixed(buf: *?mlx.mlx_array, value: mlx.mlx_array, full: []const c_int, s: mlx.mlx_stream) !void {
-    if (value.ctx == null) return error.TensorShape;
-    const sh = mlx.getShape(value);
-    const start: [4]c_int = @splat(0);
-    if (sh.len != full.len or sh.len > start.len) return error.TensorShape;
-    for (sh, full) |d, f| {
-        if (d < 0 or f < 0 or d > f) return error.TensorShape;
-    }
-    const dt = mlx.mlx_array_dtype(value);
-    if (buf.*) |b| if (mlx.mlx_array_dtype(b) != dt or !std.mem.eql(c_int, mlx.getShape(b), full)) {
-        _ = mlx.mlx_array_free(b);
-        buf.* = null;
-    };
-    if (buf.* == null) {
-        buf.* = (try mlx_pages.ringBuffer(full, dt, s)).array;
-    }
-    if (mlx.mlx_array_size(value) == 0) return;
-    const next = blk: {
-        var up = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(up);
-        break :blk try mlx_pages.InPlace.adopt(buf.*.?, .ring).write(&up, value, start[0..sh.len], sh, s);
-    };
-    _ = mlx.mlx_array_free(buf.*.?);
-    buf.* = next.array;
-    try next.landed(s);
-}
-
-/// Copies `value` into the first `size(value)` elements of `[>= cap_elems, 1]` ring owner `buf`
-/// and returns a zero-copy view reshaped to `value`'s exact shape.
-pub fn storeFixed(buf: *?mlx.mlx_array, value: mlx.mlx_array, cap_elems: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
-    if (value.ctx == null) return error.TensorShape;
-    if (cap_elems < 0) return error.TensorShape;
-    const sh = mlx.getShape(value);
-    const n_usize = mlx.mlx_array_size(value);
-    if (n_usize > std.math.maxInt(c_int)) return error.TensorShape;
-    const n: c_int = @intCast(n_usize);
-    const target_cap = @max(cap_elems, n);
-    const dt = mlx.mlx_array_dtype(value);
-    if (buf.*) |b| {
-        const bsh = mlx.getShape(b);
-        if (mlx.mlx_array_dtype(b) != dt or bsh.len != 2 or bsh[1] != 1 or bsh[0] < target_cap) {
-            _ = mlx.mlx_array_free(b);
-            buf.* = null;
-        }
-    }
-    const actual_cap = if (buf.*) |b| mlx.getShape(b)[0] else target_cap;
-    if (n == 0) {
-        if (buf.* == null) buf.* = (try mlx_pages.ringBuffer(&.{ actual_cap, 1 }, dt, s)).array;
-        const head = try headRowsFixed(buf.*.?, 0, s);
-        if (sh.len == 2 and sh[1] == 1) return head;
-        defer _ = mlx.mlx_array_free(head);
-        var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_reshape(&out, head, sh.ptr, sh.len, s));
-        return out;
-    }
-    var cont = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(cont);
-    try mlx.check(mlx.mlx_contiguous(&cont, value, false, s));
-    var flat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(flat);
-    try mlx.check(mlx.mlx_reshape(&flat, cont, &[_]c_int{ n, 1 }, 2, s));
-    try writeFixed(buf, flat, &.{ actual_cap, 1 }, s);
-    const head = try headRowsFixed(buf.*.?, @intCast(n), s);
-    if (sh.len == 2 and sh[1] == 1) return head;
-    defer _ = mlx.mlx_array_free(head);
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_reshape(&out, head, sh.ptr, sh.len, s));
-    return out;
-}
-
-/// Picks a sole slot from a rotating 2-slot pair, preferring `turn_ptr.*` and falling back
-/// to `turn_ptr.* ^ 1` when another view retains the preferred slot.
-pub fn pickSolePair(blocks: *[2]?mlx.mlx_array, turn_ptr: *u1, s: mlx.mlx_stream) !u1 {
-    const first = turn_ptr.*;
-    if (mlx.engine.isStream(s)) {
-        for ([2]u1{ first, first ^ 1 }) |idx| {
-            const b = blocks[idx] orelse {
-                turn_ptr.* = idx ^ 1;
-                return idx;
-            };
-            if (!mlx.engine.isOurs(b) or try mlx.engine.sole(b)) {
-                turn_ptr.* = idx ^ 1;
-                return idx;
-            }
-        }
-        return error.Qwen4FixedBlocksHeld;
-    }
-    turn_ptr.* = first ^ 1;
-    return first;
-}
-
-/// Writes `value` into whichever slot of `blocks` is sole, returning a view reshaped to `value`'s shape.
-pub fn storeFixedPair(blocks: *[2]?mlx.mlx_array, turn_ptr: *u1, value: mlx.mlx_array, cap_elems: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
-    const turn = try pickSolePair(blocks, turn_ptr, s);
-    return storeFixed(&blocks[turn], value, cap_elems, s);
 }
 
 fn ssmAxisView(s: mlx.mlx_stream, arr: mlx.mlx_array, axis: usize, i: usize) !mlx.mlx_array {
@@ -799,7 +679,7 @@ pub fn ssmRollbackFromCapture(entry: *SSMCacheEntry, accepted: u32, verify_len: 
         if (entry.ple_fixed[0] != null) {
             if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
             entry.aux_state = .{ .ctx = null };
-            entry.aux_state = try storeFixedPair(&entry.ple_fixed, &entry.ple_turn, view, @intCast(mlx.mlx_array_size(view)), s);
+            entry.aux_state = try fixed_ring.storeFixedPair(&entry.ple_fixed, &entry.ple_turn, view, @intCast(mlx.mlx_array_size(view)), s);
         } else {
             const owned = try materializedOwnedCopy(s, view);
             ssmFreeQsaState(entry);
@@ -848,7 +728,7 @@ pub fn ssmRollbackFromCapture(entry: *SSMCacheEntry, accepted: u32, verify_len: 
         entry.ssm_state = .{ .ctx = null };
         if (entry.ssm_fixed[0] != null) {
             defer _ = mlx.mlx_array_free(replayed);
-            entry.ssm_state = try storeFixedPair(&entry.ssm_fixed, &entry.ssm_turn, replayed, @intCast(mlx.mlx_array_size(replayed)), s);
+            entry.ssm_state = try fixed_ring.storeFixedPair(&entry.ssm_fixed, &entry.ssm_turn, replayed, @intCast(mlx.mlx_array_size(replayed)), s);
         } else {
             entry.ssm_state = replayed;
         }
@@ -871,7 +751,7 @@ pub fn ssmRollbackFromCapture(entry: *SSMCacheEntry, accepted: u32, verify_len: 
             entry.ssm_state = .{ .ctx = null };
             if (entry.ssm_fixed[0] != null) {
                 defer _ = mlx.mlx_array_free(reshaped);
-                entry.ssm_state = try storeFixedPair(&entry.ssm_fixed, &entry.ssm_turn, reshaped, @intCast(mlx.mlx_array_size(reshaped)), s);
+                entry.ssm_state = try fixed_ring.storeFixedPair(&entry.ssm_fixed, &entry.ssm_turn, reshaped, @intCast(mlx.mlx_array_size(reshaped)), s);
             } else {
                 entry.ssm_state = reshaped;
             }
@@ -894,7 +774,7 @@ pub fn ssmRollbackFromCapture(entry: *SSMCacheEntry, accepted: u32, verify_len: 
         entry.conv_state = .{ .ctx = null };
         if (entry.conv_fixed[0] != null) {
             defer _ = mlx.mlx_array_free(new_conv);
-            entry.conv_state = try storeFixedPair(&entry.conv_fixed, &entry.conv_turn, new_conv, @intCast(mlx.mlx_array_size(new_conv)), s);
+            entry.conv_state = try fixed_ring.storeFixedPair(&entry.conv_fixed, &entry.conv_turn, new_conv, @intCast(mlx.mlx_array_size(new_conv)), s);
         } else {
             entry.conv_state = new_conv;
         }
@@ -1941,68 +1821,6 @@ test "SSMCheckpoint.release marks 0-byte checkpoints as released and shareSsmChe
     var shared = try shareSsmCheckpoint(testing.allocator, &cp);
     defer shared.deinit(testing.allocator);
     try testing.expect(shared.isReleased());
-}
-
-test "ssm_cache writeFixed and storeFixed reject null, bad rank/extents, negative cap, and handle zero-size tensors" {
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
-    var buf: ?mlx.mlx_array = null;
-    defer if (buf) |b| {
-        _ = mlx.mlx_array_free(b);
-    };
-
-    // Null arrays must be refused before any MLX dtype/shape access.
-    try testing.expectError(error.TensorShape, writeFixed(&buf, .{ .ctx = null }, &.{ 2, 4 }, cpu));
-    try testing.expectError(error.TensorShape, storeFixed(&buf, .{ .ctx = null }, 8, cpu));
-
-    // Rank > 4 must be refused rather than slicing past `start: [4]c_int`.
-    const v5_data = [_]f32{1.0};
-    const v5 = mlx.mlx_array_new_data(&v5_data, &[_]c_int{ 1, 1, 1, 1, 1 }, 5, .float32);
-    defer _ = mlx.mlx_array_free(v5);
-    try testing.expectError(error.TensorShape, writeFixed(&buf, v5, &.{ 1, 1, 1, 1, 1 }, cpu));
-
-    // Rank mismatch (`sh.len != full.len`), extent overflow (`d > f`), and negative extents must be refused.
-    const v2_data = [_]f32{ 1, 2, 3, 4, 5, 6 };
-    const v2 = mlx.mlx_array_new_data(&v2_data, &[_]c_int{ 3, 2 }, 2, .float32);
-    defer _ = mlx.mlx_array_free(v2);
-    try testing.expectError(error.TensorShape, writeFixed(&buf, v2, &.{ 3, 2, 1 }, cpu));
-    try testing.expectError(error.TensorShape, writeFixed(&buf, v2, &.{ 2, 2 }, cpu));
-    try testing.expectError(error.TensorShape, writeFixed(&buf, v2, &.{ -1, 2 }, cpu));
-    try testing.expectError(error.TensorShape, storeFixed(&buf, v2, -1, cpu));
-
-    // Zero-size tensor allocates/matches the fixed buffer cleanly without issuing a zero-extent write.
-    var z = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(z);
-    try mlx.check(mlx.mlx_zeros(&z, &[_]c_int{ 0, 2 }, 2, .float32, cpu));
-    try writeFixed(&buf, z, &.{ 3, 2 }, cpu);
-    try testing.expect(buf != null);
-
-    var sbuf: ?mlx.mlx_array = null;
-    defer if (sbuf) |b| {
-        _ = mlx.mlx_array_free(b);
-    };
-    const view = try storeFixed(&sbuf, z, 8, cpu);
-    defer _ = mlx.mlx_array_free(view);
-    try testing.expect(sbuf != null);
-    try testing.expectEqualSlices(c_int, &.{ 8, 1 }, mlx.getShape(sbuf.?));
-    try testing.expectEqualSlices(c_int, &.{ 0, 2 }, mlx.getShape(view));
-
-    var sbuf0: ?mlx.mlx_array = null;
-    defer if (sbuf0) |b| {
-        _ = mlx.mlx_array_free(b);
-    };
-    const view0 = try storeFixed(&sbuf0, z, 0, cpu);
-    defer _ = mlx.mlx_array_free(view0);
-    try testing.expect(sbuf0 != null);
-    try testing.expectEqualSlices(c_int, &.{ 0, 1 }, mlx.getShape(sbuf0.?));
-    try testing.expectEqualSlices(c_int, &.{ 0, 2 }, mlx.getShape(view0));
-
-    var z1 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(z1);
-    try mlx.check(mlx.mlx_zeros(&z1, &[_]c_int{ 0, 1 }, 2, .float32, cpu));
-    const view1 = try storeFixed(&sbuf, z1, 8, cpu);
-    defer _ = mlx.mlx_array_free(view1);
-    try testing.expectEqualSlices(c_int, &.{ 0, 1 }, mlx.getShape(view1));
 }
 
 test "ssmEvalHandles returns an error on faulted mlx_eval and ssmSnapshot falls back cleanly" {
