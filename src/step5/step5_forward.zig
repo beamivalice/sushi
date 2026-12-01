@@ -33,6 +33,15 @@ pub fn joinedRowsMax() c_int {
     return exl3.project_rows.rowsMax(.{ .exact = true, .wide = true });
 }
 
+/// Widest solo speculative verify window (pending `t1` + up to 3 MTP drafts).
+pub const verify_rows_max: c_int = 4;
+
+/// Fair per-slot verify width budget for `slots` concurrent requests under `cap` joined rows and `drafts` MTP layers.
+pub fn groupRows(drafts: usize, cap: usize, slots: usize) usize {
+    if (drafts == 0 or slots < 2 or cap < slots) return 1;
+    return @min(@min(drafts + 1, @as(usize, @intCast(verify_rows_max))), cap / slots);
+}
+
 fn useGpuKernels(o: *const Ops) bool {
     return kernels_on and mlx.streamIsGpu(o.s);
 }
@@ -752,9 +761,7 @@ pub fn forwardAttn(
     return linearBf16(o, o_in, attn.o);
 }
 
-/// Joined single-token decode attention for `N` concurrent requests (`1 <= N <= joinedRowsMax()`):
-/// batches QKV, per-row RoPE, indexer projections, head gate, and `o_proj` across all `N` rows while
-/// running each request's independent KV append and attention core.
+/// Joined single-token decode attention for `N` concurrent requests (`1 <= N <= joinedRowsMax()`).
 pub fn forwardAttnJoined(
     o: *Ops,
     gpa: std.mem.Allocator,
@@ -764,8 +771,26 @@ pub fn forwardAttnJoined(
     states: []*step5_store.LayerState,
     positions: []const c_int,
 ) !Arr {
+    var lens: [16]u16 = @splat(1);
+    return forwardAttnJoinedGroups(o, gpa, cfg, layer, normed, states, lens[0..states.len], positions);
+}
+
+/// Joined variable-width attention across `states.len` concurrent requests with per-request widths `row_lens[i]`
+/// (`sum(row_lens) == positions.len <= joinedRowsMax()`): batches QKV, per-row RoPE, indexer projections, head gate,
+/// and `o_proj` once across all `total_rows` while running each request's independent causal/sliding/DSA attention.
+pub fn forwardAttnJoinedGroups(
+    o: *Ops,
+    gpa: std.mem.Allocator,
+    cfg: *const step5_config.Config,
+    layer: *const Layer,
+    normed: Arr,
+    states: []*step5_store.LayerState,
+    row_lens: []const u16,
+    positions: []const c_int,
+) !Arr {
     const use_gpu = useGpuKernels(o);
-    const n = states.len;
+    const n_reqs = states.len;
+    const total_rows = positions.len;
     const hq: usize = cfg.num_attention_heads;
     const g: usize = cfg.num_attention_groups;
     const d: usize = cfg.head_dim;
@@ -773,9 +798,10 @@ pub fn forwardAttnJoined(
     const half: usize = rot_span / 2;
     const eps = cfg.rms_norm_eps;
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
+    const window: usize = cfg.sliding_window;
     const attn = layer.attn;
 
-    // 1. Batched QKV projection + QK-Norm + per-row NeoX RoPE across all `N` decode rows.
+    // 1. Batched QKV projection + QK-Norm + per-row NeoX RoPE across all `total_rows` rows.
     var q: Arr = undefined;
     var k: Arr = undefined;
     var v: Arr = undefined;
@@ -813,7 +839,7 @@ pub fn forwardAttnJoined(
             }
             q = try o.own(try step5_rope.headNormRope(o.s, try o.contiguous(q_raw), attn.q_norm, layer.attn_inv_freq, positions, true, ci(hq), ci(d), ci(half), eps));
             k = try o.own(try step5_rope.headNormRope(o.s, try o.contiguous(k_raw), attn.k_norm, layer.attn_inv_freq, positions, true, ci(g), ci(d), ci(half), eps));
-            v = try o.reshape(v_raw, &.{ ci(n), ci(g), ci(d) });
+            v = try o.reshape(v_raw, &.{ ci(total_rows), ci(g), ci(d) });
         }
     } else {
         var q_2d: Arr = undefined;
@@ -837,24 +863,24 @@ pub fn forwardAttnJoined(
             k_2d = try linearBf16(o, normed, attn.k);
             v_2d = try linearBf16(o, normed, attn.v);
         }
-        const q_raw = try o.reshape(q_2d, &.{ ci(n), ci(hq), ci(d) });
-        const k_raw = try o.reshape(k_2d, &.{ ci(n), ci(g), ci(d) });
-        const v_raw = try o.reshape(v_2d, &.{ ci(n), ci(g), ci(d) });
+        const q_raw = try o.reshape(q_2d, &.{ ci(total_rows), ci(hq), ci(d) });
+        const k_raw = try o.reshape(k_2d, &.{ ci(total_rows), ci(g), ci(d) });
+        const v_raw = try o.reshape(v_2d, &.{ ci(total_rows), ci(g), ci(d) });
         const qn = try rmsNorm3dRef(o, q_raw, attn.q_norm, eps);
         const kn = try rmsNorm3dRef(o, k_raw, attn.k_norm, eps);
         var q_parts: [16]Arr = undefined;
         var k_parts: [16]Arr = undefined;
-        for (0..n) |i| {
+        for (0..total_rows) |i| {
             const ri: c_int = @intCast(i);
             q_parts[i] = try neoxRopeRef(o, gpa, try o.slice(qn, 0, ri, ri + 1), layer.attn_inv_freq, @intCast(positions[i]), rot_span);
             k_parts[i] = try neoxRopeRef(o, gpa, try o.slice(kn, 0, ri, ri + 1), layer.attn_inv_freq, @intCast(positions[i]), rot_span);
         }
-        q = if (n == 1) q_parts[0] else try o.concat(q_parts[0..n], 0);
-        k = if (n == 1) k_parts[0] else try o.concat(k_parts[0..n], 0);
+        q = if (total_rows == 1) q_parts[0] else try o.concat(q_parts[0..total_rows], 0);
+        k = if (total_rows == 1) k_parts[0] else try o.concat(k_parts[0..total_rows], 0);
         v = v_raw;
     }
 
-    // Hoist batched sparse indexer projections across all `N` rows when this is a sparse layer.
+    // Hoist batched sparse indexer projections across all `total_rows` when this is a sparse layer.
     var iq_all: ?Arr = null;
     var ik_all: ?Arr = null;
     var iz_all: ?Arr = null;
@@ -877,13 +903,13 @@ pub fn forwardAttnJoined(
         } else {
             var iq_p: [16]Arr = undefined;
             var ik_p: [16]Arr = undefined;
-            for (0..n) |i| {
+            for (0..total_rows) |i| {
                 const ri: c_int = @intCast(i);
                 iq_p[i] = try idxNormRopeRef(o, gpa, try o.slice(iq_raw, 0, ri, ri + 1), idx.q_norm, null, idx_inv, @intCast(positions[i]), h_idx, dp, idx_half, eps, 1.0, false);
                 ik_p[i] = try idxNormRopeRef(o, gpa, try o.slice(ik_raw, 0, ri, ri + 1), idx.k_norm_w, idx.k_norm_b, idx_inv, @intCast(positions[i]), 1, dp, idx_half, eps, 0.0, true);
             }
-            iq_all = if (n == 1) iq_p[0] else try o.concat(iq_p[0..n], 0);
-            ik_all = if (n == 1) ik_p[0] else try o.concat(ik_p[0..n], 0);
+            iq_all = if (total_rows == 1) iq_p[0] else try o.concat(iq_p[0..total_rows], 0);
+            ik_all = if (total_rows == 1) ik_p[0] else try o.concat(ik_p[0..total_rows], 0);
         }
         const iw_bf = idx.w_bf16 orelse try o.cast(idx.w, .bfloat16);
         const w_lin = try o.cast(try o.binary(.mm, normed, try o.transpose(iw_bf, &.{ 1, 0 })), .float32);
@@ -891,27 +917,59 @@ pub fn forwardAttnJoined(
         iw_all = try o.contiguous(try o.binary(.mul, w_lin, w_scale));
     }
 
-    // 2. Per-request KV append and attention core (`T = 1` per request).
+    // 2. Per-request KV append and attention core (`t_i = row_lens[i]` rows per request).
     var row_outs: [16]Arr = undefined;
-    for (states, positions, 0..) |st, pos_i, i| {
-        const ri: c_int = @intCast(i);
+    var r0: usize = 0;
+    for (states, row_lens, 0..) |st, len_u16, i| {
+        const t_i: usize = len_u16;
+        const r1: usize = r0 + t_i;
+        const pos_i: c_int = positions[r0];
         var ro: Ops = .{ .s = o.s };
         defer ro.deinit();
-        const qi = try ro.slice(q, 0, ri, ri + 1);
-        const ki = try ro.slice(k, 0, ri, ri + 1);
-        const vi = try ro.slice(v, 0, ri, ri + 1);
+        const qi = try ro.slice(q, 0, ci(r0), ci(r1));
+        const ki = try ro.slice(k, 0, ci(r0), ci(r1));
+        const vi = try ro.slice(v, 0, ci(r0), ci(r1));
         const out_i: Arr = switch (st.*) {
             .sliding => |*sl| blk: {
-                try sl.append(ki, vi, ro.s);
-                if (use_gpu) {
-                    if (sl.rawQuantKv()) |qkv_q| {
-                        if (step5_attn.appliesQuant(ro.s, qi, qkv_q)) {
-                            break :blk try ro.own(try step5_attn.slidingRangeQuant(ro.s, try ro.contiguous(qi), qkv_q, 0, -1, 0, 0, scale));
+                if (t_i == 1) {
+                    try sl.append(ki, vi, ro.s);
+                    if (use_gpu) {
+                        if (sl.rawQuantKv()) |qkv_q| {
+                            if (step5_attn.appliesQuant(ro.s, qi, qkv_q)) {
+                                break :blk try ro.own(try step5_attn.slidingRangeQuant(ro.s, try ro.contiguous(qi), qkv_q, 0, -1, 0, 0, scale));
+                            }
                         }
                     }
+                    const kv = try sl.readBf16(&ro, false);
+                    break :blk try runSlidingAttn(&ro, gpa, qi, kv.k, kv.v, 0, -1, scale, use_gpu);
+                } else if (sl.pos > 0 and sl.pos + t_i <= window and use_gpu and sl.kv_cfg.isQuant() and
+                    step5_attn.quantParamsSupported(ro.s, qi, sl.hkv, sl.head_dim, sl.kv_cfg.bits, sl.kv_cfg.group_size))
+                {
+                    const prev_pos = sl.pos;
+                    try sl.append(ki, vi, ro.s);
+                    const qkv_q = sl.rawQuantKv().?;
+                    break :blk try ro.own(try step5_attn.slidingRangeQuant(ro.s, try ro.contiguous(qi), qkv_q, ci(prev_pos), ci(window), 0, 0, scale));
+                } else {
+                    var k_all = ki;
+                    var v_all = vi;
+                    var p0: usize = 0;
+                    if (sl.pos > 0) {
+                        var po: Ops = .{ .s = ro.s };
+                        defer po.deinit();
+                        const prior = try sl.readBf16(&po, true);
+                        const live = sl.liveLen();
+                        const keep = @min(live, window - 1);
+                        const drop = live - keep;
+                        const pk = if (drop > 0) try po.slice(prior.k, 0, ci(drop), ci(live)) else prior.k;
+                        const pv = if (drop > 0) try po.slice(prior.v, 0, ci(drop), ci(live)) else prior.v;
+                        k_all = try ro.own(try po.result(try po.concat(&.{ pk, ki }, 0)));
+                        v_all = try ro.own(try po.result(try po.concat(&.{ pv, vi }, 0)));
+                        p0 = keep;
+                    }
+                    const attn_r = try runSlidingAttn(&ro, gpa, qi, k_all, v_all, ci(p0), ci(window), scale, use_gpu);
+                    try sl.append(ki, vi, ro.s);
+                    break :blk attn_r;
                 }
-                const kv = try sl.readBf16(&ro, false);
-                break :blk try runSlidingAttn(&ro, gpa, qi, kv.k, kv.v, 0, -1, scale, use_gpu);
             },
             .dsa => |*dsa| blk: {
                 try dsa.appendKv(ki, vi, ro.s);
@@ -924,10 +982,10 @@ pub fn forwardAttnJoined(
                     const hpg_idx: usize = sc.headsPerGroup();
                     const rsize: usize = sc.region_block_size;
                     const topk: usize = sc.topk;
-                    const iq_i = try ro.slice(iq_all.?, 0, ri, ri + 1);
-                    const ik_i = try ro.slice(ik_all.?, 0, ri, ri + 1);
-                    const iz_i = try ro.slice(iz_all.?, 0, ri, ri + 1);
-                    const iw_i = try ro.slice(iw_all.?, 0, ri, ri + 1);
+                    const iq_i = try ro.slice(iq_all.?, 0, ci(r0), ci(r1));
+                    const ik_i = try ro.slice(ik_all.?, 0, ci(r0), ci(r1));
+                    const iz_i = try ro.slice(iz_all.?, 0, ci(r0), ci(r1));
+                    const iw_i = try ro.slice(iw_all.?, 0, ci(r0), ci(r1));
                     try dsa.appendIndex(ik_i, iz_i, ro.s, use_gpu);
                     const n_comp = dsa.completeRegions();
                     var packed_regions: Arr = undefined;
@@ -948,13 +1006,13 @@ pub fn forwardAttnJoined(
                                 ci(dp),
                                 ci(rsize),
                             ));
-                        } else try ro.zeros(&.{ ci(g), 1 }, .float32);
+                        } else try ro.zeros(&.{ ci(g * t_i), 1 }, .float32);
                         const sel = try step5_index.selectRegions(
                             ro.s,
                             scores,
                             &pv,
                             false,
-                            1,
+                            ci(t_i),
                             ci(g),
                             ci(rsize),
                             ci(n_comp),
@@ -963,7 +1021,7 @@ pub fn forwardAttnJoined(
                         packed_regions = try ro.own(sel.packed_regions);
                         counts = try ro.own(sel.counts);
                     } else {
-                        const sel = try dsaSelectRef(&ro, gpa, iq_i, if (n_comp > 0) try dsa.readSummariesFp8(&ro) else null, iw_i, @intCast(pos_i), 1, g, hpg_idx, dp, rsize, n_comp, topk);
+                        const sel = try dsaSelectRef(&ro, gpa, iq_i, if (n_comp > 0) try dsa.readSummariesFp8(&ro) else null, iw_i, @intCast(pos_i), t_i, g, hpg_idx, dp, rsize, n_comp, topk);
                         packed_regions = sel.packed_regions;
                         counts = sel.counts;
                     }
@@ -988,8 +1046,9 @@ pub fn forwardAttnJoined(
             },
         };
         row_outs[i] = try o.own(try ro.result(out_i));
+        r0 = r1;
     }
-    const attn_out_3d = if (n == 1) row_outs[0] else try o.concat(row_outs[0..n], 0);
+    const attn_out_3d = if (n_reqs == 1) row_outs[0] else try o.concat(row_outs[0..n_reqs], 0);
 
     // 3. Batched pre-`o_proj` per-head sigmoid gate + `o_proj`.
     var o_in: Arr = undefined;
@@ -999,11 +1058,11 @@ pub fn forwardAttnJoined(
         if (use_gpu and step5_norm.headGateApplies(o.s, attn_out_3d, g_logits)) {
             o_in = try o.own(try step5_norm.headGate(o.s, try o.contiguous(attn_out_3d), try o.contiguous(g_logits)));
         } else {
-            const gate = try o.reshape(try o.cast(try o.unary(.sigmoid, try o.cast(g_logits, .float32)), .bfloat16), &.{ ci(n), ci(hq), 1 });
-            o_in = try o.reshape(try o.binary(.mul, attn_out_3d, gate), &.{ ci(n), ci(hq * d) });
+            const gate = try o.reshape(try o.cast(try o.unary(.sigmoid, try o.cast(g_logits, .float32)), .bfloat16), &.{ ci(total_rows), ci(hq), 1 });
+            o_in = try o.reshape(try o.binary(.mul, attn_out_3d, gate), &.{ ci(total_rows), ci(hq * d) });
         }
     } else {
-        o_in = try o.reshape(attn_out_3d, &.{ ci(n), ci(hq * d) });
+        o_in = try o.reshape(attn_out_3d, &.{ ci(total_rows), ci(hq * d) });
     }
     return linearBf16(o, o_in, attn.o);
 }

@@ -19,9 +19,10 @@ pub const reads_out_last_row_only = true;
 /// Prompt lengths spanning 1 row, region boundaries (`region_block_size = 8`), sliding window (`16`), and full oracle prompt.
 pub const prompt_lengths = [_]usize{ 1, 2, 7, 8, 9, 16, 17, 32 };
 
-/// A test load streams routed experts through the `bf16_split` expert stream engine.
+/// A test load streams routed experts through the `bf16_split` expert stream engine and keeps MTP-3 where shipped.
 pub fn prepare(a: std.mem.Allocator, config: *model_mod.ModelConfig, dir: []const u8) !void {
     config.expert_streaming = true;
+    config.stream_mtp_head = @import("step5_load.zig").shipsHead(std.Io.Threaded.global_single_threaded.io(), a, dir);
     config.expert_cache_bytes = 4 << 20;
     config.expert_source_dir = try a.dupe(u8, dir);
     if (config.max_position_embeddings < 73728) config.max_position_embeddings = 73728;
@@ -107,7 +108,7 @@ fn specRounds(
     var tok = @import("../tokenizer.zig").Tokenizer.initEmpty(a);
     defer tok.deinit();
     try xfm.resetCache();
-    var gen = try @import("../generate.zig").Generator.initWithOptions(
+    var gen = try @import("../prefill_job.zig").initWithOptions(
         std.Io.Threaded.global_single_threaded.io(),
         a,
         xfm,

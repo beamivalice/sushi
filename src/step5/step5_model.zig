@@ -92,6 +92,16 @@ pub const Request = struct {
     logits_fixed: [2]?Arr = .{ null, null },
     logits_turn: u1 = 0,
     seat: ?u8 = null,
+    /// Open speculative verify round's pre-verify mark and verified token block (`step5_drafter`).
+    verify: ?@import("step5_state.zig").Verify = null,
+    /// Per-request MTP-3 sliding-window KV & tail hidden state (`num_layers == 0` when MTP is off).
+    mtp_state: @import("step5_mtp.zig").MtpRequestState = .{},
+    /// Un-normed FP32 target hidden handover (`[1, H]` F32, before `model.norm`), backed by `hidden_fixed`.
+    last_hidden: ?Arr = null,
+    hidden_fixed: ?Arr = null,
+    /// Multi-row un-normed FP32 target hidden ring (`[verify_rows_max, H]` F32) for `takeVerifyHiddens`.
+    verify_hiddens_fixed: ?Arr = null,
+    verify_hiddens_len: usize = 0,
 
     /// Slot-request constructor matching `arch/arch_state.zig` (`RequestType(t).init(allocator, n)`).
     pub fn init(gpa: std.mem.Allocator, _: usize) !Request {
@@ -148,11 +158,15 @@ pub const Request = struct {
     }
 
     pub fn freeLogits(self: *Request) void {
-        for (&self.logits_fixed) |*b| if (b.*) |a| {
-            _ = mlx.mlx_array_free(a);
-            b.* = null;
-        };
+        fixed_ring.freeSlice(&self.logits_fixed);
         self.logits_turn = 0;
+    }
+
+    pub fn freeHidden(self: *Request) void {
+        fixed_ring.freeOne(&self.last_hidden);
+        fixed_ring.freeOne(&self.hidden_fixed);
+        fixed_ring.freeOne(&self.verify_hiddens_fixed);
+        self.verify_hiddens_len = 0;
     }
 
     pub fn reset(self: *Request) void {
@@ -164,6 +178,9 @@ pub const Request = struct {
         Model.freeArrays(self.mark_fixed[0..self.num_layers]);
         self.marked = false;
         self.freeLogits();
+        self.freeHidden();
+        self.verify = null;
+        self.mtp_state.reset();
         for (0..self.num_layers) |l| self.state[l].deinit();
         self.pos = 0;
         self.reach = 0;
@@ -177,6 +194,10 @@ pub const Request = struct {
         self.dropLive();
         self.point_take = @splat(0);
         self.marked = false;
+        fixed_ring.freeOne(&self.last_hidden);
+        self.verify_hiddens_len = 0;
+        self.verify = null;
+        self.mtp_state.empty();
         for (0..self.num_layers) |l| self.state[l].empty();
         self.pos = 0;
     }
@@ -187,6 +208,9 @@ pub const Request = struct {
         for (&self.point_fixed) |*slot| Model.freeArrays(slot[0..self.num_layers]);
         Model.freeArrays(self.mark_fixed[0..self.num_layers]);
         self.freeLogits();
+        self.freeHidden();
+        self.verify = null;
+        self.mtp_state.deinit();
         for (0..self.num_layers) |l| self.state[l].deinit();
         self.num_layers = 0;
         self.pos = 0;
@@ -238,6 +262,12 @@ pub const Request = struct {
                         if (d.region_size > 1 and (d.pending_k_buf == null or d.pending_z_buf == null)) return true;
                     }
                 },
+            }
+        }
+        if (self.model) |m| {
+            if (m.keep_hidden or m.mtp_layers > 0) {
+                if (self.hidden_fixed == null or self.verify_hiddens_fixed == null) return true;
+                if (m.mtp_layers > 0 and (self.mtp_state.num_layers != m.mtp_layers or !std.meta.eql(self.mtp_state.kv_cfg, self.kv) or self.mtp_state.tail_h[0] == null)) return true;
             }
         }
         return false;
@@ -318,6 +348,10 @@ pub const Model = struct {
     prefetch_n: u8 = 12,
     prefetch_m: u8 = 1,
     router_bias_host: [max_layers]?[]f32 = @splat(null),
+    /// When true, capture un-normed FP32 residual before `model.norm` into `Request.{hidden_fixed,verify_hiddens_fixed}`.
+    keep_hidden: bool = false,
+    /// Number of loaded MTP layers (`0..=3`) for pre-allocating `Request.mtp_state` in `reserveFor`.
+    mtp_layers: usize = 0,
 
     pub const Sources = struct {
         experts: ?*expert_stream.Engine = null,
@@ -341,6 +375,11 @@ pub const Model = struct {
     pub const Seg = struct {
         request: *Request,
         id: u32,
+    };
+
+    pub const Group = struct {
+        request: *Request,
+        ids: []const u32,
     };
 
     pub const Point = struct {
@@ -982,10 +1021,80 @@ pub const Model = struct {
     }
 
     pub fn makeRequestLogits(self: *Model, r: *Request) !void {
+        if (self.keep_hidden or self.mtp_layers > 0) try self.makeHiddenBlocks(r);
         if (r.logits_fixed[0] != null and r.logits_fixed[1] != null) return;
         const owned = mlx.engine.widePhase();
         defer owned.end();
         try fixed_ring.ensureShapeSlice(&r.logits_fixed, &.{ self.logits_rows, ci(self.config.vocab_size) }, .float32, self.s);
+    }
+
+    pub fn makeHiddenBlocks(self: *Model, r: *Request) !void {
+        if (r.hidden_fixed != null and r.verify_hiddens_fixed != null) return;
+        const owned = mlx.engine.widePhase();
+        defer owned.end();
+        try fixed_ring.ensureShape(&r.hidden_fixed, &.{ 1, ci(self.config.hidden_size) }, .float32, self.s);
+        try fixed_ring.ensureShape(&r.verify_hiddens_fixed, &.{ fwd.verify_rows_max, ci(self.config.hidden_size) }, .float32, self.s);
+    }
+
+    pub fn ensureMtpState(self: *Model, r: *Request, num_layers: usize) !*@import("step5_mtp.zig").MtpRequestState {
+        const mtp = @import("step5_mtp.zig");
+        const want = @min(num_layers, mtp.max_layers);
+        if (r.mtp_state.num_layers != want or !std.meta.eql(r.mtp_state.kv_cfg, r.kv)) {
+            r.mtp_state.deinit();
+            r.mtp_state = mtp.MtpRequestState.init(self.config, want, r.kv);
+        }
+        if (want > 0 and r.mtp_state.tail_h[0] == null) {
+            try r.mtp_state.reserve(self.s);
+        }
+        return &r.mtp_state;
+    }
+
+    fn saveLastHidden(self: *Model, r: *Request, hs: Arr) !void {
+        const h_dim = ci(self.config.hidden_size);
+        const rows = mlx.getShape(hs)[0];
+        var last = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(last);
+        if (rows == 1) {
+            try mlx.check(mlx.mlx_array_set(&last, hs));
+        } else {
+            try mlx.check(mlx.mlx_slice(&last, hs, &[_]c_int{ rows - 1, 0 }, 2, &[_]c_int{ rows, h_dim }, 2, &[_]c_int{ 1, 1 }, 2, self.s));
+        }
+        // Release prior share BEFORE in-place write so `r.hidden_fixed` is sole on Cooler's closed pool.
+        fixed_ring.freeOne(&r.last_hidden);
+        try writeFixed(&r.hidden_fixed, last, &.{ 1, h_dim }, self.s);
+        var share = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(share);
+        try mlx.check(mlx.mlx_array_set(&share, r.hidden_fixed.?));
+        r.last_hidden = share;
+    }
+
+    fn saveVerifyHiddens(self: *Model, r: *Request, hs: Arr, rows: usize) !void {
+        const h_dim = ci(self.config.hidden_size);
+        try writeFixed(&r.verify_hiddens_fixed, hs, &.{ fwd.verify_rows_max, h_dim }, self.s);
+        r.verify_hiddens_len = rows;
+    }
+
+    pub fn dropHidden(self: *Model) void {
+        const r = self.req();
+        fixed_ring.freeOne(&r.last_hidden);
+        r.verify_hiddens_len = 0;
+    }
+
+    pub fn hasHandover(self: *const Model, r: *const Request) bool {
+        return self.keep_hidden and r.last_hidden != null;
+    }
+
+    pub fn takeVerifyHiddens(self: *const Model, r: *Request, keep: usize) ?Arr {
+        const len = r.verify_hiddens_len;
+        r.verify_hiddens_len = 0;
+        const buf = r.verify_hiddens_fixed orelse return null;
+        if (keep == 0 or keep > len) return null;
+        var view = mlx.mlx_array_new();
+        mlx.check(mlx.mlx_slice(&view, buf, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(keep), ci(self.config.hidden_size) }, 2, &[_]c_int{ 1, 1 }, 2, self.s)) catch {
+            _ = mlx.mlx_array_free(view);
+            return null;
+        };
+        return view;
     }
 
     pub const ids_rows: c_int = @import("../bills.zig").PREFILL_CHUNK_LADDER[0];
@@ -1512,6 +1621,17 @@ pub const Model = struct {
             hs = next;
         }
         self.dropLastMoeAcc();
+        if (self.keep_hidden) {
+            try self.saveLastHidden(req_, hs);
+            if (ids.len <= @as(usize, @intCast(fwd.verify_rows_max))) {
+                try self.saveVerifyHiddens(req_, hs, ids.len);
+            } else {
+                req_.verify_hiddens_len = 0;
+            }
+            if (mode != .all and !req_.marked and req_.verify == null and req_.mtp_state.committed_pos > 0) {
+                req_.mtp_state.empty();
+            }
+        }
         if (mode == .none and !mlx.engine.dryOn()) if (self.experts) |eng| if (eng.pendingReaders() > 0) {
             try mlx.check(mlx.mlx_array_eval(hs));
             eng.drainPendingReaders();
@@ -1566,12 +1686,92 @@ pub const Model = struct {
             hs = next;
         }
         self.dropLastMoeAcc();
+        if (self.keep_hidden) {
+            const h_dim = ci(self.config.hidden_size);
+            for (segs, 0..) |sg, i| {
+                var row = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(row);
+                try mlx.check(mlx.mlx_slice(&row, hs, &[_]c_int{ ci(i), 0 }, 2, &[_]c_int{ ci(i + 1), h_dim }, 2, &[_]c_int{ 1, 1 }, 2, self.s));
+                try self.saveLastHidden(sg.request, row);
+                sg.request.verify_hiddens_len = 0;
+                if (sg.request.mtp_state.committed_pos > 0) sg.request.mtp_state.empty();
+            }
+        }
         const logits = try self.readout(hs, .all);
         errdefer _ = mlx.mlx_array_free(logits);
         _ = mlx.mlx_array_free(hs);
         hs = none;
         try self.submitStates(segs, logits);
         for (segs) |sg| sg.request.pos += 1;
+        return logits;
+    }
+
+    /// Joined variable-width decode/verify across `groups[0..N]` concurrent requests (`sum(ids.len) <= joinedRowsMax()`).
+    pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
+        const max_rows: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
+        const n = groups.len;
+        if (n == 0 or n > max_rows) return error.Step5RowsWidth;
+        var total_rows: usize = 0;
+        var ids_buf: [max_rows]u32 = undefined;
+        var pos_buf: [max_rows]c_int = undefined;
+        var row_lens: [max_rows]u16 = undefined;
+        for (groups, 0..) |g, i| {
+            if (g.ids.len == 0 or g.ids.len > @as(usize, @intCast(fwd.verify_rows_max))) return error.Step5RowsWidth;
+            if (total_rows + g.ids.len > @as(usize, @intCast(fwd.joinedRowsMax()))) return error.Step5RowsWidth;
+            for (groups[0..i]) |other| {
+                if (other.request == g.request) return error.Step5RowsSameRequest;
+            }
+            row_lens[i] = @intCast(g.ids.len);
+            for (g.ids, 0..) |id, j| {
+                ids_buf[total_rows + j] = id;
+                pos_buf[total_rows + j] = @intCast(g.request.pos + j);
+            }
+            total_rows += g.ids.len;
+        }
+        errdefer for (groups) |g| g.request.reset();
+        for (groups) |g| g.request.version += 1;
+
+        var hs = try self.embedRows(ids_buf[0..total_rows]);
+        errdefer if (hs.ctx != null) {
+            _ = mlx.mlx_array_free(hs);
+        };
+        defer self.dropLastMoeAcc();
+
+        var state_ptrs: [max_rows]*step5_store.LayerState = undefined;
+        for (0..self.config.num_hidden_layers) |l| {
+            var lo: Ops = .{ .s = self.s };
+            defer lo.deinit();
+            for (groups, 0..) |g, i| state_ptrs[i] = &g.request.state[l];
+            const layer = &self.layers[l];
+            const attn_in = try fwd.preAttn(&lo, &self.config, layer, hs, null);
+            const attn_out = try fwd.forwardAttnJoinedGroups(&lo, self.gpa, &self.config, layer, attn_in, state_ptrs[0..n], row_lens[0..n], pos_buf[0..total_rows]);
+            const mid = try fwd.postAttn(&lo, &self.config, layer, hs, attn_out, null);
+            const ffn_out = try self.runFfn(&lo, l, mid.ffn_in, null);
+            const next = try lo.result(try lo.binary(.add, mid.residual_mid, ffn_out));
+            _ = mlx.mlx_array_free(hs);
+            hs = next;
+        }
+        self.dropLastMoeAcc();
+        if (self.keep_hidden) {
+            const h_dim = ci(self.config.hidden_size);
+            var r0: usize = 0;
+            for (groups) |g| {
+                const w = g.ids.len;
+                var span = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(span);
+                try mlx.check(mlx.mlx_slice(&span, hs, &[_]c_int{ ci(r0), 0 }, 2, &[_]c_int{ ci(r0 + w), h_dim }, 2, &[_]c_int{ 1, 1 }, 2, self.s));
+                try self.saveLastHidden(g.request, span);
+                try self.saveVerifyHiddens(g.request, span, w);
+                if (g.request.verify == null and g.request.mtp_state.committed_pos > 0) g.request.mtp_state.empty();
+                r0 += w;
+            }
+        }
+        const logits = try self.readout(hs, .all);
+        errdefer _ = mlx.mlx_array_free(logits);
+        _ = mlx.mlx_array_free(hs);
+        hs = none;
+        try self.submitGroupStates(groups, logits);
+        for (groups) |g| g.request.pos += g.ids.len;
         return logits;
     }
 
@@ -1709,6 +1909,11 @@ pub const Model = struct {
         defer owned.end();
         for (req_.state[0..self.config.num_hidden_layers]) |*st| try st.reserveFor(reach, self.s);
         for (&req_.point_fixed) |*slot| try self.smallBlocks(slot);
+        if (self.keep_hidden or self.mtp_layers > 0) {
+            try self.smallBlocks(&req_.mark_fixed);
+            try self.makeHiddenBlocks(req_);
+            if (self.mtp_layers > 0) _ = try self.ensureMtpState(req_, self.mtp_layers);
+        }
         if (self.bound != null and !self.isParkedSeat(req_) and (self.plans != null or self.logits_fixed[0] != null)) {
             try self.makeRequestLogits(req_);
         }
@@ -1737,6 +1942,17 @@ pub const Model = struct {
             }
         }
         req_.pos = n;
+    }
+
+    pub fn dryHandover(self: *Model) !void {
+        if (!mlx.engine.dryOn()) return error.Step5DryStateNotDry;
+        const r = self.req();
+        try self.makeHiddenBlocks(r);
+        fixed_ring.freeOne(&r.last_hidden);
+        var share = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(share);
+        try mlx.check(mlx.mlx_array_set(&share, r.hidden_fixed.?));
+        r.last_hidden = share;
     }
 
     pub fn storesExceed(self: *const Model, reach: usize) bool {
@@ -1879,7 +2095,9 @@ pub const Model = struct {
         if (!req_.holdsPoint(p)) return error.Step5PointMismatch;
         const n = self.config.num_hidden_layers;
         const arrays = self.heldBlocks(&req_.point_fixed[p.slot], &p.held);
-        return self.rollbackFrom(p.pos, arrays[0..n], p.pending[0..n], for_rows);
+        try self.rollbackFrom(p.pos, arrays[0..n], p.pending[0..n], for_rows);
+        self.dropHidden();
+        req_.mtp_state.empty();
     }
 
     fn rollbackFrom(self: *Model, pos: usize, arrays: []const [point_arrays]?Arr, pending_rows: []const u8, for_rows: usize) !void {
@@ -2187,7 +2405,7 @@ pub const Model = struct {
         req_.pos = pos;
     }
 
-    // ── Mark / Rollback (ubenchMark) ─────────────────────────────────────────────────────────────
+    // ── Mark / Rollback (ubenchMark & speculative verify) ────────────────────────────────────────
 
     pub fn mark(self: *Model) !Mark {
         const req_ = self.req();
@@ -2198,9 +2416,23 @@ pub const Model = struct {
         return mk;
     }
 
+    pub fn markSpan(self: *Model, span: usize) !Mark {
+        _ = span;
+        return self.mark();
+    }
+
     pub fn dropMark(self: *Model, mk: *Mark) void {
         const req_ = self.req();
         if (mk.epoch == req_.epoch) req_.marked = false;
+    }
+
+    /// Step-5 sliding rings and 8-token DSA regions roll back bit-for-bit via `rollbackTo` replay.
+    pub fn keepRowsApplies(_: *const Model, _: *const Mark, _: usize) bool {
+        return false;
+    }
+
+    pub fn keepRows(_: *Model, _: *const Mark, _: usize) !void {
+        return error.SpecDecodeUnsupported;
     }
 
     pub fn rollbackTo(self: *Model, mk: *const Mark, replay: []const u32) !void {
@@ -2209,7 +2441,50 @@ pub const Model = struct {
         const n = self.config.num_hidden_layers;
         const arrays = self.heldBlocks(&req_.mark_fixed, &mk.held);
         try self.rollbackFrom(mk.pos, arrays[0..n], mk.pending[0..n], req_.pos);
-        if (replay.len > 0) _ = mlx.mlx_array_free(try @import("step5_plan.zig").run(self, replay, null, .none));
+        if (replay.len > 0) {
+            _ = mlx.mlx_array_free(try @import("step5_plan.zig").run(self, replay, null, .none));
+        } else {
+            self.dropHidden();
+            req_.mtp_state.empty();
+        }
+    }
+
+    pub fn warmJoinedGroups(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig) !void {
+        const cap = @min(rows, @as(usize, @intCast(fwd.joinedRowsMax())));
+        if (cap < 4) return;
+        const max_rows: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
+        const n_slots: usize = @min(@as(usize, 4), cap / 2);
+        var reqs: [max_rows]Request = undefined;
+        var made: usize = 0;
+        defer for (reqs[0..made]) |*r| r.deinit();
+        for (0..n_slots) |i| {
+            reqs[i] = Request.initServed(self.gpa, self.config, kv);
+            made = i + 1;
+            const lent = self.lend(&reqs[i]);
+            defer lent.end();
+            if (self.experts) |e| e.beginForward();
+            defer if (self.experts) |e| e.finishForward(1);
+            const logits = try self.forwardReadout(&.{0}, .last);
+            _ = mlx.mlx_array_free(logits);
+        }
+        const ids_pool = [_]u32{ 0, 0, 0, 0 };
+        var groups: [max_rows]Group = undefined;
+        for ([_]usize{ 2, 3, 4 }) |w| {
+            const ns = @min(n_slots, cap / w);
+            if (ns < 2) continue;
+            for (0..ns) |i| groups[i] = .{ .request = &reqs[i], .ids = ids_pool[0..w] };
+            const total_w = ns * w;
+            for ([_]bool{ false, true }) |nax| {
+                if (nax and (total_w <= @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) or !exl3.kernels.gemmNaxOn())) continue;
+                const push = self.pushRowsLmHeadNax(if (nax) true else null);
+                defer push.end();
+                if (self.experts) |e| e.beginForward();
+                defer if (self.experts) |e| e.finishForward(total_w);
+                const out = try self.extendGroups(groups[0..ns]);
+                defer _ = mlx.mlx_array_free(out);
+                try mlx.check(mlx.mlx_array_eval(out));
+            }
+        }
     }
 
     // ── Kernel & Joined-Row Warmup ───────────────────────────────────────────────────────────────
@@ -2332,6 +2607,28 @@ pub const Model = struct {
         }
         if (count > 0) try mlx.check(mlx.mlx_async_eval(vec));
     }
+
+    fn submitGroupStates(self: *Model, groups: []const Group, logits: ?Arr) !void {
+        const vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var count: usize = 0;
+        if (logits) |l| {
+            try mlx.check(mlx.mlx_vector_array_append_value(vec, l));
+            count += 1;
+        }
+        var arrays: [max_state_arrays]Arr = undefined;
+        for (groups) |g| {
+            for (g.request.state[0..self.config.num_hidden_layers]) |*st| for (stateArrays(st, &arrays)) |arr| {
+                var ready = false;
+                try mlx.check(mlx._mlx_array_is_available(&ready, arr));
+                if (!ready) {
+                    try mlx.check(mlx.mlx_vector_array_append_value(vec, arr));
+                    count += 1;
+                }
+            };
+        }
+        if (count > 0) try mlx.check(mlx.mlx_async_eval(vec));
+    }
 };
 
 // ── Shared Static Helpers ────────────────────────────────────────────────────────────────────────
@@ -2433,7 +2730,8 @@ fn copyOf(src: ?Arr, s: mlx.mlx_stream) !?Arr {
     if (a.ctx == null) return null;
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_copy(&out, a, s));
+    // Cooler's `mlx_copy` is a zero-copy share; `copyOwned` makes an independent buffer copy.
+    try mlx.check(if (mlx.engine.isOurs(a)) mlx.engine.copyOwned(&out, a) else mlx.mlx_copy(&out, a, s));
     return out;
 }
 

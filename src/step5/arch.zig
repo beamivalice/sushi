@@ -1,6 +1,6 @@
-//! Step-5-Preview (`step5_vl` / `step5`) public arch face (`arch/registry.zig`).
+//! Step-5 (`step5_vl` / `step5`) public arch face (`arch/registry.zig`).
 //! Cooler-only (`cooler = .{ .opt_out = null }`), `pair_major`-only STQ + `bf16_split` streaming,
-//! D97 Static-Bill-only (`step5_bill.zig`), and no MTP/drafter head in Phase 1.
+//! D97 Static-Bill-only (`step5_bill.zig`), and native MTP-3 speculative decoding (`step5_drafter.zig`).
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const trunk = @import("../trunk.zig");
@@ -10,6 +10,7 @@ const registry = @import("../arch/registry.zig");
 const config_file = @import("step5_config.zig");
 const step5_fixtures = @import("step5_fixtures.zig");
 const step5_model = @import("step5_model.zig");
+const step5_mtp = @import("step5_mtp.zig");
 const step5_plan = @import("step5_plan.zig");
 const step5_state = @import("step5_state.zig");
 const step5_stq = @import("step5_stq.zig");
@@ -38,9 +39,7 @@ pub const packs = struct { // slot:packs
 };
 
 pub const flags = @import("step5_flags.zig");
-pub const drafter = struct {
-    pub const kinds = [_]@import("../spec_types.zig").Kind{};
-};
+pub const drafter = @import("step5_drafter.zig");
 pub const sched = @import("step5_sched.zig");
 pub const chat = @import("step5_chat.zig");
 pub const prefix = @import("step5_prefix.zig");
@@ -55,7 +54,7 @@ pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir
     return try load.streamedSplit(io, allocator, model_dir, config);
 }
 
-/// Every Step-5-Preview load runs on Sushi Cooler: no MLX opt-out arm exists.
+/// Every Step-5 load runs on Sushi Cooler: no MLX opt-out arm exists.
 pub const cooler: arch_config.Cooler = .{ .opt_out = null };
 pub const cooler_contract = @import("step5_contract.zig");
 
@@ -76,7 +75,6 @@ pub const config_facts: arch_config.Facts = .{
     .streams_rate_groups = true,
     .reads_pair_major = true,
     .reads_pack_order = false,
-    .no_mtp_head = true,
     .skips_mtp_weights_when_off = true,
     .exclusive_decode_of = joinsNoRows,
     .state_beside_kv = true,
@@ -85,6 +83,20 @@ pub const config_facts: arch_config.Facts = .{
 
 fn joinsNoRows(config: *const @import("../model.zig").ModelConfig) bool {
     return step5_plan.joinedRows(config) <= 1;
+}
+
+/// Step-5 MTP-3 stays resident beside streamed experts in both `bf16_split` and STQ (`exl3_k4`) packs.
+pub const streamed_mtp_head = struct {
+    pub const phrase = "a Step-5 pack that ships MTP";
+    pub fn supported(layout: @import("../expert_quant.zig").Layout) bool {
+        return layout == .bf16_split or layout == .exl3_k4;
+    }
+};
+
+/// Whether this load enables MTP-3: MTP was resolved on (`stream_mtp_head`) and the config declares MTP layers.
+pub fn drafterOn(config: *const Config) bool {
+    const c = config.step5 orelse return false;
+    return config.stream_mtp_head and c.num_nextn_predict_layers > 0;
 }
 
 pub const OwnConfig = config_file.Config;
@@ -149,6 +161,15 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
     st.model.?.own.reset();
     try st.model.?.setSeats(config.max_concurrent);
 
+    // Load MTP-3 drafter when enabled and present in checkpoint weights (gracefully null on packs without MTP).
+    if (drafterOn(&config)) {
+        st.drafter = try step5_mtp.Drafter.init(allocator, &own, st.weights.?, quant, model_stream);
+        if (st.drafter) |*d| {
+            st.model.?.keep_hidden = true;
+            st.model.?.mtp_layers = d.num_layers;
+        }
+    }
+
     if (shell.expert_stream) |eng| {
         try eng.awaitAsyncResidentLoad();
         try eng.awaitAsyncWarmCache();
@@ -206,6 +227,7 @@ pub fn deinit(xfm: Model) void {
 }
 
 pub fn resetCache(xfm: Model) !void {
+    step5_state.dropVerify(&xfm.arch_state.step5, false);
     if (xfm.arch_state.step5.model) |m| {
         const own: ?step5_model.Model.Lent = if (m.serves_requests and m.bound == null) m.lendOwn() else null;
         defer if (own) |l| l.end();
@@ -244,6 +266,8 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "streamed", @intFromBool(config.expert_streaming) },
         .{ "expert resident", @intFromBool(config.expert_resident) },
         .{ "drop expert", config.drop_expert },
+        .{ "mtp", @intFromBool(drafterOn(config)) },
+        .{ "mtp layers", if (drafterOn(config)) @min(c.num_nextn_predict_layers, step5_mtp.max_layers) else 0 },
         .{ "trunk quant rate", if (config.trunk_quant_rate) |r| r.n else 0 },
         .{ "expert quant rate", config.expert_quant_rate.n },
         .{ "expert quant rates lo", @truncate(exp_rates) },
@@ -275,6 +299,8 @@ pub fn archWarmMarker(scope: [16]u8, config: *const Config, joined: usize, kv: @
     d.addInt("kv scheme", @intFromEnum(kv.scheme));
     d.addInt("kv bits", kv.bits);
     d.addInt("kv group", kv.group_size);
+    d.addInt("mtp", @intFromBool(drafterOn(config)));
+    d.addInt("mtp layers", if (c) |sc| (if (drafterOn(config)) @min(sc.num_nextn_predict_layers, step5_mtp.max_layers) else 0) else 0);
     d.addInt("vision", @intFromBool(config.keeps_tower));
     d.addInt("trunk quant rate", if (config.trunk_quant_rate) |r| r.n else 0);
     d.addInt("expert quant rate", config.expert_quant_rate.n);
@@ -338,6 +364,10 @@ pub fn warmup(xfm: Model) !void {
     if (xfm.arch_state.step5.model) |m| {
         try m.warmKernels();
         try m.warmJoined(joined, kv);
+        if (xfm.arch_state.step5.drafter) |*d| {
+            try d.warmKernels(m, kv);
+            try m.warmJoinedGroups(joined, kv);
+        }
     }
     try xfm.warmupTrunk();
     if (marker) |mk| mlx.engine.pipeline_registry.recordMarker("step5 arch warm", &mk);
@@ -347,6 +377,7 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     const m = xfm.arch_state.step5.model orelse return error.Step5ModelMissing;
     if (m.plans != null or m.recorded != null) return;
     const bills = @import("../bills.zig");
+    const drafter_ptr: ?*const step5_mtp.Drafter = if (xfm.arch_state.step5.drafter) |*d| d else null;
     const v = m.config.vision_config;
     const tower_ptr: ?*const @import("step5_vision.zig").Tower = if (loaded_tower) |lt|
         (if (std.meta.activeTag(lt.arch) == .step5) &lt.arch.step5.tower else null)
@@ -364,14 +395,14 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
 
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const env_key: ?[32]u8 = if (cooler_pipelines.activeManifestKey()) |mk|
-        step5_plan.envelopeKeyFor(mk, m, reach, kv, has_tower_weight, max_patches, joined, masks.suppress != null)
+        step5_plan.envelopeKeyFor(mk, m, reach, drafter_ptr, kv, has_tower_weight, max_patches, joined, masks.suppress != null)
     else
         null;
     if (env_key) |ek| {
         if (cooler_pipelines.loadPlanEnvelope(xfm.allocator, step5_plan.envelope_arch, ek)) |loaded_in| {
             var loaded = loaded_in;
             defer loaded.deinit(xfm.allocator);
-            if (try step5_plan.restoreFromEnvelope(m, xfm.allocator, reach, kv, joined, masks, &loaded)) |restored| {
+            if (try step5_plan.restoreFromEnvelope(m, xfm.allocator, reach, drafter_ptr, kv, joined, masks, &loaded)) |restored| {
                 m.recorded = restored;
                 return;
             }
@@ -385,7 +416,7 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
         break :blk &temp_tower.?;
     } else null;
     const encode: ?step5_plan.Encode = if (encode_tower) |t| .{ .tower = t, .max_patches = max_patches } else null;
-    const p = try step5_plan.record(m, xfm.allocator, reach, kv, encode, joined);
+    const p = try step5_plan.record(m, xfm.allocator, reach, drafter_ptr, kv, encode, joined);
     errdefer p.destroy(xfm.allocator);
     try @import("step5_sample_plan.zig").record(m, p, masks);
     p.envelope_key = env_key;
@@ -449,6 +480,7 @@ pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_
     defer scope.endForward();
     const r = m.req();
     if (ctx.cache.step == 0) {
+        step5_state.dropVerifyReq(m, r, false);
         r.kv = try kvWidth(ctx.cache.config);
         m.reset();
         m.dropLive();

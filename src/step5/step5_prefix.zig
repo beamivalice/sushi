@@ -224,6 +224,15 @@ pub const Held = struct {
     pub fn addRequest(self: *Held, r: *const step5_model.Request, layers: usize) !void {
         var arrays: [step5_model.max_state_arrays]mlx.mlx_array = undefined;
         for (r.state[0..layers]) |*st| for (step5_model.stateArrays(st, &arrays)) |a| try self.take(a, true);
+        if (r.last_hidden) |h| try self.take(h, true);
+        if (r.hidden_fixed) |h| try self.take(h, true);
+        if (r.verify_hiddens_fixed) |h| try self.take(h, true);
+        for (0..r.mtp_state.num_layers) |k| {
+            for (step5_model.stateArrays(&r.mtp_state.layers[k], &arrays)) |a| try self.take(a, true);
+            for (r.mtp_state.mark_kv[k]) |opt| if (opt) |a| try self.take(a, true);
+            if (r.mtp_state.tail_h[k]) |a| try self.take(a, true);
+            if (r.mtp_state.mark_tail_h[k]) |a| try self.take(a, true);
+        }
         try self.addPoint(r.mark_fixed[0..layers]);
         for (r.logits_fixed) |b| if (b) |a| try self.take(a, true);
         try self.addPoints(r, layers);

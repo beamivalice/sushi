@@ -1,7 +1,8 @@
-//! Step-5-Preview on the static bill (D97 Everywhere): dry-probes worst-case narrow (decode + joined + sample)
-//! and wide (prefill chunk + image encode) envelopes via `plan.region.needWithGuard` to size one shared Metal
-//! arena `[host ring x 2 | scratch]`, supports envelope caching (`loadPlanEnvelope` / `saveEnvelope`), and
-//! discovers all served Metal pipelines dry (`makeWarmPipelines`) before seal.
+//! Step-5 on the static bill (D97 Everywhere): dry-probes worst-case narrow (decode, verify, replay,
+//! MTP-3 draft/sync, joined, grouped verify, samples) and wide (prefill chunk + image encode) envelopes
+//! via `plan.region.needWithGuard` to size one shared Metal arena `[host ring x 2 | scratch]`, supports
+//! envelope caching (`loadPlanEnvelope` / `saveEnvelope`), and discovers all served Metal pipelines dry
+//! (`makeWarmPipelines`) before seal.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const core = @import("../tensor/core.zig");
@@ -15,12 +16,15 @@ const exl3 = @import("sushi_exl3");
 const GemmScope = exl3.linear.GemmScope;
 const step5_config = @import("step5_config.zig");
 const step5_model = @import("step5_model.zig");
+const step5_mtp = @import("step5_mtp.zig");
 const step5_vision = @import("step5_vision.zig");
 const fwd = @import("step5_forward.zig");
 const Model = step5_model.Model;
 const Readout = Model.Readout;
+const Drafter = step5_mtp.Drafter;
 
 const joined_rows_max: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
+pub const max_group_templates: usize = 32;
 
 /// Maximum joined rows for a streamed Cooler load whose expert cache holds `slots` experts per layer:
 /// delegates to shared `arch/sched.streamedRowsCap`.
@@ -34,6 +38,8 @@ pub fn joinedRows(config: *const @import("../model.zig").ModelConfig) usize {
 
 pub const Phase = enum {
     forward,
+    draft,
+    sync_mtp,
     wide,
     joined,
 };
@@ -45,9 +51,14 @@ pub const Probe = struct {
     kv: KVQuantConfig,
     n: usize = 0,
     phase: Phase = .forward,
+    keep_hidden: bool = false,
     image_rows: u32 = 0,
     joined: u8 = 0,
+    drafter: ?*const Drafter = null,
+    groups: []const u16 = &.{},
+    ns: []const usize = &.{},
     lm_head_nax: bool = false,
+    mtp_pos: usize = 0,
 };
 
 pub const Key = Probe;
@@ -61,6 +72,7 @@ pub const Plans = struct {
     reach: usize,
     joined: usize = 0,
     kv: KVQuantConfig,
+    drafter: ?*const Drafter = null,
     sample: @import("step5_sample_plan.zig").State = .{},
     narrow: plan.region.Need = .{},
     encode: plan.region.Need = .{},
@@ -92,9 +104,7 @@ pub const Plans = struct {
 };
 
 pub const Set = Plans;
-
 pub const Passes = plan.probe.Passes;
-
 pub const Ids = enum { zeros, spread };
 
 fn recordPasses(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids: Ids) !Passes {
@@ -108,9 +118,24 @@ fn recordPasses(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, f
 }
 
 fn recordPass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver) !plan_trace.Trace {
-    if (probe.phase == .joined) return recordJoined(m, gpa, probe, reach, fill, ids_kind, driver);
+    if (probe.phase == .draft) {
+        return if (probe.groups.len > 0)
+            recordDraftBatch(m, gpa, probe, reach, fill, ids_kind, driver)
+        else
+            recordDraft(m, gpa, probe, reach, fill, ids_kind, driver);
+    }
+    if (probe.phase == .sync_mtp) return recordSyncMtp(m, gpa, probe, reach, fill, ids_kind, driver);
+    if (probe.phase == .joined) {
+        return if (probe.groups.len > 0)
+            recordJoinedGroups(m, gpa, probe, reach, fill, ids_kind, driver)
+        else
+            recordJoined(m, gpa, probe, reach, fill, ids_kind, driver);
+    }
     const own = m.lendOwn();
     defer own.end();
+    const keep_was = m.keep_hidden;
+    defer m.keep_hidden = keep_was;
+    m.keep_hidden = probe.keep_hidden;
     const kv_was = m.own.kv;
     defer m.own.kv = kv_was;
     m.own.kv = probe.kv;
@@ -153,7 +178,7 @@ fn recordPass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fil
         @memset(ids[0..splice_count], m.config.image_token_id);
     }
     const vision: ?Model.VisionRows = if (img_rows_arr) |a| .{ .rows = a, .offset = 1 } else null;
-    const wide_ok = probe.phase == .wide or probe.rows > 1 or splice_count > 0;
+    const wide_ok = probe.phase == .wide or probe.rows > @as(usize, @intCast(fwd.verify_rows_max)) or splice_count > 0;
     var rec = plan.Recorder.begin(gpa);
     defer rec.deinit();
     {
@@ -179,6 +204,9 @@ fn recordJoined(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, f
     if (n == 0 or n > max_rows) return error.Step5RowsWidth;
     const own = m.lendOwn();
     defer own.end();
+    const keep_was = m.keep_hidden;
+    defer m.keep_hidden = keep_was;
+    m.keep_hidden = probe.keep_hidden;
     var reqs: [max_rows]step5_model.Request = undefined;
     var made: usize = 0;
     defer for (reqs[0..made]) |*r| r.deinit();
@@ -198,7 +226,8 @@ fn recordJoined(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, f
             made = i + 1;
             const lent = m.lend(&reqs[i]);
             defer lent.end();
-            try m.dryState(probe.n, reach);
+            const ni = if (probe.ns.len > 0) probe.ns[i] else probe.n;
+            try m.dryState(ni, reach);
         }
     }
     var rec = plan.Recorder.begin(gpa);
@@ -219,6 +248,247 @@ fn recordJoined(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, f
         if (e == error.PlanEscape) {
             const at = rec.escape.?;
             log.err("[step5-plan] an ask of {d} B outlives a joined tick of {d} rows at {d} (ordinal {d})\n", .{ rec.asks.items[at].bytes, n, probe.n, at });
+        }
+        return e;
+    };
+}
+
+fn recordJoinedGroups(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver) !plan_trace.Trace {
+    const max_rows = joined_rows_max;
+    const n = probe.groups.len;
+    if (n == 0 or n > max_rows) return error.Step5RowsWidth;
+    const own = m.lendOwn();
+    defer own.end();
+    const keep_was = m.keep_hidden;
+    defer m.keep_hidden = keep_was;
+    m.keep_hidden = probe.keep_hidden;
+    const held = m.logits_fixed;
+    const turn = m.logits_turn;
+    m.logits_fixed = .{ null, null };
+    defer {
+        m.freeLogitsBlocks();
+        m.logits_fixed = held;
+        m.logits_turn = turn;
+    }
+    var reqs: [max_rows]step5_model.Request = undefined;
+    var made: usize = 0;
+    defer for (reqs[0..made]) |*r| r.deinit();
+    var ids: [max_rows][max_rows]u32 = undefined;
+    var groups: [max_rows]Model.Group = undefined;
+    m.reset();
+    defer m.reset();
+    {
+        var rec = plan.Recorder.begin(gpa);
+        defer rec.deinit();
+        var state_driver: plan.Driver = .{ .gpa = gpa };
+        defer state_driver.deinit();
+        try core.beginRecording(.{ .dry = .{ .driver = &state_driver } }, &rec);
+        defer core.endRecording() catch {};
+        for (0..n) |i| {
+            reqs[i] = step5_model.Request.initServed(gpa, m.config, probe.kv);
+            made = i + 1;
+            const lent = m.lend(&reqs[i]);
+            defer lent.end();
+            const ni = if (probe.ns.len > 0) probe.ns[i] else probe.n;
+            try m.dryState(ni, reach);
+            try m.makeRequestLogits(&reqs[i]);
+        }
+        if (held[0] != null) try m.makeLogitsBlocks();
+    }
+    var rec = plan.Recorder.begin(gpa);
+    defer rec.deinit();
+    {
+        try core.beginRecording(.{ .dry = .{ .driver = driver, .fill = fill } }, &rec);
+        defer core.endRecording() catch {};
+        const push = m.pushRowsLmHeadNax(if (probe.lm_head_nax) true else null);
+        defer push.end();
+        const scope = try GemmScope.begin();
+        defer scope.end();
+        for (0..n) |i| {
+            const w: usize = probe.groups[i];
+            spreadIds(&m.config, ids[i][0..w], ids_kind);
+            groups[i] = .{ .request = &reqs[i], .ids = ids[i][0..w] };
+        }
+        const joined = try m.extendGroups(groups[0..n]);
+        var start: usize = 0;
+        for (groups[0..n], 0..) |g, i| {
+            const v = try step5_model.writeGroupBlock(g.request, joined, @intCast(start), @intCast(start + probe.groups[i]), m.logits_rows, m.s);
+            _ = mlx.mlx_array_free(v);
+            start += probe.groups[i];
+        }
+        _ = mlx.mlx_array_free(joined);
+    }
+    return rec.end() catch |e| {
+        if (e == error.PlanEscape) {
+            const at = rec.escape.?;
+            log.err("[step5-plan] an ask of {d} B outlives a joined groups tick of {d} rows at {d} (ordinal {d})\n", .{ rec.asks.items[at].bytes, probe.rows, probe.n, at });
+        }
+        return e;
+    };
+}
+
+fn recordDraft(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver) !plan_trace.Trace {
+    const d = probe.drafter orelse return error.Step5MtpMissing;
+    const own = m.lendOwn();
+    defer own.end();
+    const keep_was = m.keep_hidden;
+    const mtp_was = m.mtp_layers;
+    const kv_was = m.own.kv;
+    defer {
+        m.keep_hidden = keep_was;
+        m.mtp_layers = mtp_was;
+        m.own.kv = kv_was;
+    }
+    m.keep_hidden = true;
+    m.mtp_layers = d.num_layers;
+    m.own.kv = probe.kv;
+    m.reset();
+    defer m.reset();
+    {
+        var rec = plan.Recorder.begin(gpa);
+        defer rec.deinit();
+        var state_driver: plan.Driver = .{ .gpa = gpa };
+        defer state_driver.deinit();
+        try core.beginRecording(.{ .dry = .{ .driver = &state_driver } }, &rec);
+        defer core.endRecording() catch {};
+        try m.dryState(probe.n, reach);
+        try m.dryHandover();
+        const mtp_st = try m.ensureMtpState(&m.own, d.num_layers);
+        try mtp_st.dryState(probe.mtp_pos, m.s);
+    }
+    var id_buf: [1]u32 = undefined;
+    spreadIds(&m.config, &id_buf, ids_kind);
+    var rec = plan.Recorder.begin(gpa);
+    defer rec.deinit();
+    {
+        try core.beginRecording(.{ .dry = .{ .driver = driver, .fill = fill } }, &rec);
+        defer core.endRecording() catch {};
+        var drafted = try d.draftBlock(m, &m.own.mtp_state, id_buf[0], m.own.last_hidden, probe.rows);
+        drafted.deinit();
+    }
+    return rec.end() catch |e| {
+        if (e == error.PlanEscape) {
+            const at = rec.escape.?;
+            log.err("[step5-plan] an ask of {d} B outlives a draft of {d} steps at mtp_pos={d} (ordinal {d})\n", .{ rec.asks.items[at].bytes, probe.rows, probe.mtp_pos, at });
+        }
+        return e;
+    };
+}
+
+fn recordSyncMtp(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver) !plan_trace.Trace {
+    const d = probe.drafter orelse return error.Step5MtpMissing;
+    if (probe.rows == 0 or probe.rows > @as(usize, @intCast(fwd.verify_rows_max))) return error.Step5RowsWidth;
+    const own = m.lendOwn();
+    defer own.end();
+    const keep_was = m.keep_hidden;
+    const mtp_was = m.mtp_layers;
+    const kv_was = m.own.kv;
+    defer {
+        m.keep_hidden = keep_was;
+        m.mtp_layers = mtp_was;
+        m.own.kv = kv_was;
+    }
+    m.keep_hidden = true;
+    m.mtp_layers = d.num_layers;
+    m.own.kv = probe.kv;
+    m.reset();
+    defer m.reset();
+    var h_target = mlx.mlx_array_new();
+    defer if (h_target.ctx != null) {
+        _ = mlx.mlx_array_free(h_target);
+    };
+    {
+        var rec = plan.Recorder.begin(gpa);
+        defer rec.deinit();
+        var state_driver: plan.Driver = .{ .gpa = gpa };
+        defer state_driver.deinit();
+        try core.beginRecording(.{ .dry = .{ .driver = &state_driver } }, &rec);
+        defer core.endRecording() catch {};
+        try m.dryState(probe.n, reach);
+        const mtp_st = try m.ensureMtpState(&m.own, d.num_layers);
+        try mtp_st.dryState(probe.mtp_pos, m.s);
+        const hsh = [_]c_int{ @intCast(probe.rows), @intCast(m.config.hidden_size) };
+        try mlx.check(mlx.mlx_zeros(&h_target, &hsh, 2, .float32, m.s));
+    }
+    var ids_buf: [4]u32 = undefined;
+    spreadIds(&m.config, ids_buf[0..probe.rows], ids_kind);
+    var rec = plan.Recorder.begin(gpa);
+    defer rec.deinit();
+    {
+        try core.beginRecording(.{ .dry = .{ .driver = driver, .fill = fill } }, &rec);
+        defer core.endRecording() catch {};
+        try m.own.mtp_state.syncCommitted(d, m, ids_buf[0..probe.rows], h_target);
+    }
+    return rec.end() catch |e| {
+        if (e == error.PlanEscape) {
+            const at = rec.escape.?;
+            log.err("[step5-plan] an ask of {d} B outlives syncCommitted of {d} rows at mtp_pos={d} (ordinal {d})\n", .{ rec.asks.items[at].bytes, probe.rows, probe.mtp_pos, at });
+        }
+        return e;
+    };
+}
+
+fn recordDraftBatch(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver) !plan_trace.Trace {
+    const d = probe.drafter orelse return error.Step5MtpMissing;
+    const n = probe.groups.len;
+    if (n < 2 or n > step5_mtp.max_batch_slots) return error.Step5RowsWidth;
+    const own = m.lendOwn();
+    defer own.end();
+    const keep_was = m.keep_hidden;
+    const mtp_was = m.mtp_layers;
+    defer {
+        m.keep_hidden = keep_was;
+        m.mtp_layers = mtp_was;
+    }
+    m.keep_hidden = true;
+    m.mtp_layers = d.num_layers;
+    var reqs: [step5_mtp.max_batch_slots]step5_model.Request = undefined;
+    var made: usize = 0;
+    defer for (reqs[0..made]) |*r| r.deinit();
+    m.reset();
+    defer m.reset();
+    {
+        var rec = plan.Recorder.begin(gpa);
+        defer rec.deinit();
+        var state_driver: plan.Driver = .{ .gpa = gpa };
+        defer state_driver.deinit();
+        try core.beginRecording(.{ .dry = .{ .driver = &state_driver } }, &rec);
+        defer core.endRecording() catch {};
+        for (0..n) |i| {
+            const ni = if (probe.ns.len > 0) probe.ns[i] else probe.n;
+            reqs[i] = step5_model.Request.initServed(gpa, m.config, probe.kv);
+            made = i + 1;
+            const lent = m.lend(&reqs[i]);
+            defer lent.end();
+            try m.dryState(ni, reach);
+            try m.dryHandover();
+            const mtp_st = try m.ensureMtpState(&reqs[i], d.num_layers);
+            try mtp_st.dryState(probe.mtp_pos, m.s);
+        }
+    }
+    var rec = plan.Recorder.begin(gpa);
+    defer rec.deinit();
+    {
+        try core.beginRecording(.{ .dry = .{ .driver = driver, .fill = fill } }, &rec);
+        defer core.endRecording() catch {};
+        const scope = try GemmScope.begin();
+        defer scope.end();
+        var mtp_ptrs: [step5_mtp.max_batch_slots]*step5_mtp.MtpRequestState = undefined;
+        var h_targets: [step5_mtp.max_batch_slots]mlx.mlx_array = undefined;
+        for (0..n) |i| {
+            mtp_ptrs[i] = &reqs[i].mtp_state;
+            h_targets[i] = reqs[i].last_hidden.?;
+        }
+        var t1s: [step5_mtp.max_batch_slots]u32 = undefined;
+        spreadIds(&m.config, t1s[0..n], ids_kind);
+        var out: [step5_mtp.max_batch_slots]step5_mtp.Draft = undefined;
+        try d.draftBatch(m, mtp_ptrs[0..n], t1s[0..n], h_targets[0..n], probe.rows, out[0..n]);
+        for (out[0..n]) |*dr| dr.deinit();
+    }
+    return rec.end() catch |e| {
+        if (e == error.PlanEscape) {
+            const at = rec.escape.?;
+            log.err("[step5-plan] an ask of {d} B outlives draftBatch ({d} slots x {d} steps) (ordinal {d})\n", .{ rec.asks.items[at].bytes, n, probe.rows, at });
         }
         return e;
     };
@@ -270,8 +540,34 @@ fn measureProbe(m: *Model, p: *Plans, probe: Probe) !void {
     try plan.probe.foldNeed(p.gpa, &p.narrow, &passes, p.alignment, p.guard);
 }
 
+fn measureJoinedGroupProbe(
+    m: *Model,
+    p: *Plans,
+    kv: KVQuantConfig,
+    groups: []const u16,
+    sum_ti: usize,
+    depth: usize,
+    probes: *usize,
+) !void {
+    try measureProbe(m, p, .{ .rows = sum_ti, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = depth, .phase = .joined, .groups = groups });
+    probes.* += 1;
+    if (sum_ti > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) and exl3.kernels.gemmNaxOn()) {
+        try measureProbe(m, p, .{ .rows = sum_ti, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = depth, .phase = .joined, .groups = groups, .lm_head_nax = true });
+        probes.* += 1;
+    }
+}
+
 /// Sizes Step-5's D97 narrow arena envelopes from worst-case dry probes.
-pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConfig, encode: ?Encode, joined: usize) !*Plans {
+pub fn record(
+    m: *Model,
+    gpa: std.mem.Allocator,
+    reach: usize,
+    drafter: ?*const Drafter,
+    kv: KVQuantConfig,
+    encode: ?Encode,
+    joined: usize,
+) !*Plans {
+    const drafts = drafter != null;
     const t0 = @import("../load_clock.zig").now();
     try m.probeWide();
     const p = try gpa.create(Plans);
@@ -280,10 +576,12 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConfig
         .reach = reach,
         .joined = if (joined > 1) @min(joined, joined_rows_max) else 0,
         .kv = kv,
+        .drafter = drafter,
     };
     errdefer p.destroy(gpa);
 
-    m.logits_rows = @intCast(@max(@as(usize, 1), p.joined));
+    const min_logits: usize = if (drafts) @intCast(fwd.verify_rows_max) else 1;
+    m.logits_rows = @intCast(@max(min_logits, p.joined));
     try m.makeLogitsBlocks();
     try m.makeIdsBlock();
 
@@ -292,12 +590,7 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConfig
     const w: usize = c.sliding_window;
     var probes: usize = 0;
 
-    // 1. Serial 1-row decode at key region/window/deep boundaries:
-    //    - 0 (empty)
-    //    - rsize - 1 (closes first region -> triggers compressRegions + summary append!)
-    //    - rsize + 1 (non-zero complete regions + non-zero pending tail)
-    //    - deep region-closing position near `reach - 1` (past window + past DSA topk + closes a region)
-    //    - deep non-closing position near `reach - 1` (past window + past DSA topk + writes pending tail)
+    // 1. Serial 1-row decode at key region/window/deep boundaries.
     const deep = reach -| 1;
     const deep_close = if (rsize > 1 and deep >= rsize - 1) (deep / rsize) * rsize + (rsize - 1) else deep;
     const deep_close_clamped = if (deep_close < reach) deep_close else deep_close -| rsize;
@@ -316,25 +609,130 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConfig
             break;
         };
         if (dup) continue;
-        try measureProbe(m, p, .{ .rows = 1, .readout = .last, .kv = kv, .n = n });
+        try measureProbe(m, p, .{ .rows = 1, .readout = .last, .keep_hidden = drafts or m.keep_hidden, .kv = kv, .n = n });
         probes += 1;
+        if (drafts) {
+            try measureProbe(m, p, .{ .rows = 1, .readout = .all, .keep_hidden = true, .kv = kv, .n = n });
+            probes += 1;
+        }
     }
 
-    // 2. Joined decode envelopes at `p.joined` rows (both region-closing and mid-region deep positions).
-    if (p.joined > 1) {
-        const j_depths = [_]usize{ deep_close_clamped, deep };
-        for (j_depths, 0..) |jd, ji| {
-            if (ji > 0 and jd == j_depths[0]) continue;
-            try measureProbe(m, p, .{ .rows = p.joined, .readout = .all, .kv = kv, .n = jd, .phase = .joined, .joined = @intCast(p.joined) });
-            probes += 1;
-            if (p.joined > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) and exl3.kernels.gemmNaxOn()) {
-                try measureProbe(m, p, .{ .rows = p.joined, .readout = .all, .kv = kv, .n = jd, .phase = .joined, .joined = @intCast(p.joined), .lm_head_nax = true });
+    // 2. MTP-3 verify blocks, rollback replay, solo draft, committed sync, and batched draft.
+    const verify_max: usize = @min(@as(usize, @intCast(fwd.verify_rows_max)), reach);
+    if (drafter) |d| {
+        const mtp_d = d.num_layers;
+        if (verify_max >= 2) {
+            for ([_]usize{ 2, verify_max }) |vr| {
+                const n_deep = reach -| vr;
+                try measureProbe(m, p, .{ .rows = vr, .readout = .all, .keep_hidden = true, .kv = kv, .n = n_deep });
                 probes += 1;
+                if (rsize > 1 and n_deep > 0) {
+                    const n_close = (n_deep / rsize) * rsize + (rsize - 1);
+                    const nc = if (n_close + vr <= reach) n_close else n_close -| rsize;
+                    if (nc != n_deep and nc + vr <= reach) {
+                        try measureProbe(m, p, .{ .rows = vr, .readout = .all, .keep_hidden = true, .kv = kv, .n = nc });
+                        probes += 1;
+                    }
+                }
+                if (vr == verify_max) break;
+            }
+        }
+        const replay_max = @min(verify_max -| 1, reach -| 1);
+        if (replay_max >= 1) {
+            try measureProbe(m, p, .{ .rows = replay_max, .readout = .none, .keep_hidden = true, .kv = kv, .n = reach -| replay_max });
+            probes += 1;
+        }
+
+        // Wrapped straddle depth for MTP sliding rings: `layers[2].pos = 2*w - 1` triggers both `part1` and `part2` in `RingTailSave`.
+        const mtp_wrap_pos: usize = 2 * w + 2;
+        try measureProbe(m, p, .{ .rows = mtp_d, .readout = .all, .keep_hidden = true, .kv = kv, .n = @min(1, deep), .phase = .draft, .drafter = d, .mtp_pos = 0 });
+        probes += 1;
+        try measureProbe(m, p, .{ .rows = mtp_d, .readout = .all, .keep_hidden = true, .kv = kv, .n = @min(1, deep), .phase = .draft, .drafter = d, .mtp_pos = mtp_wrap_pos });
+        probes += 1;
+
+        try measureProbe(m, p, .{ .rows = verify_max, .readout = .none, .keep_hidden = true, .kv = kv, .n = @min(1, deep), .phase = .sync_mtp, .drafter = d, .mtp_pos = 0 });
+        probes += 1;
+        try measureProbe(m, p, .{ .rows = verify_max, .readout = .none, .keep_hidden = true, .kv = kv, .n = @min(1, deep), .phase = .sync_mtp, .drafter = d, .mtp_pos = mtp_wrap_pos });
+        probes += 1;
+
+        if (p.joined >= 4) {
+            var probe_slots: [joined_rows_max]usize = undefined;
+            const valid_slots = joinedGroupProbeSlots(p.joined, &probe_slots);
+            for (valid_slots, 0..) |slots, si| {
+                const n_use = groupDraftWidth(mtp_d, p.joined, slots);
+                if (n_use == 0 or slots * (n_use + 1) > 64) continue;
+                var widths: [step5_mtp.max_batch_slots]u16 = @splat(@intCast(n_use));
+                try measureProbe(m, p, .{ .rows = n_use, .readout = .all, .keep_hidden = true, .kv = kv, .n = @min(1, deep), .phase = .draft, .drafter = d, .groups = widths[0..slots], .mtp_pos = mtp_wrap_pos });
+                probes += 1;
+                if (si + 1 == valid_slots.len) {
+                    try measureProbe(m, p, .{ .rows = n_use, .readout = .all, .keep_hidden = true, .kv = kv, .n = @min(1, deep), .phase = .draft, .drafter = d, .groups = widths[0..slots], .mtp_pos = 0 });
+                    probes += 1;
+                }
             }
         }
     }
 
-    // 3. Image encode envelope.
+    // 3. Joined decode and joined-groups verify envelopes.
+    if (p.joined > 1) {
+        const j_depths = [_]usize{ deep_close_clamped, deep };
+        for (j_depths, 0..) |jd, ji| {
+            if (ji > 0 and jd == j_depths[0]) continue;
+            try measureProbe(m, p, .{ .rows = p.joined, .readout = .all, .keep_hidden = drafts or m.keep_hidden, .kv = kv, .n = jd, .phase = .joined, .joined = @intCast(p.joined) });
+            probes += 1;
+            if (p.joined > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) and exl3.kernels.gemmNaxOn()) {
+                try measureProbe(m, p, .{ .rows = p.joined, .readout = .all, .keep_hidden = drafts or m.keep_hidden, .kv = kv, .n = jd, .phase = .joined, .joined = @intCast(p.joined), .lm_head_nax = true });
+                probes += 1;
+            }
+        }
+        if (drafter) |d| if (p.joined >= 4) {
+            var probe_slots: [joined_rows_max]usize = undefined;
+            const valid_slots = joinedGroupProbeSlots(p.joined, &probe_slots);
+            for (valid_slots, 0..) |slots, si| {
+                var templates: [max_group_templates][joined_rows_max]u16 = undefined;
+                const n_tpl = groupWidthTemplates(d.num_layers, p.joined, slots, &templates);
+                if (n_tpl > 0) {
+                    var best_sum: usize = 0;
+                    var best_ti: usize = 0;
+                    var widest_w: u16 = 0;
+                    var widest_sum: usize = 0;
+                    var widest_ti: usize = 0;
+                    for (0..n_tpl) |ti| {
+                        var sum: usize = 0;
+                        for (templates[ti][0..slots]) |tw| sum += tw;
+                        if (sum > best_sum or (sum == best_sum and templates[ti][0] > templates[best_ti][0])) {
+                            best_sum = sum;
+                            best_ti = ti;
+                        }
+                        if (templates[ti][0] > widest_w or (templates[ti][0] == widest_w and sum > widest_sum)) {
+                            widest_w = templates[ti][0];
+                            widest_sum = sum;
+                            widest_ti = ti;
+                        }
+                    }
+                    const probe_tis = [_]usize{ best_ti, widest_ti };
+                    const probe_sums = [_]usize{ best_sum, widest_sum };
+                    const n_probes: usize = if (templates[widest_ti][0] > templates[best_ti][0]) 2 else 1;
+                    for (probe_tis[0..n_probes], probe_sums[0..n_probes]) |ti, sum_ti| {
+                        const max_w = templates[ti][0];
+                        const n_deep = reach -| max_w;
+                        try measureJoinedGroupProbe(m, p, kv, templates[ti][0..slots], sum_ti, n_deep, &probes);
+                        if (rsize > 1 and n_deep > 0) {
+                            const n_close = (n_deep / rsize) * rsize + (rsize - 1);
+                            const nc = if (n_close + max_w <= reach) n_close else n_close -| rsize;
+                            if (nc != n_deep and nc + max_w <= reach) {
+                                try measureJoinedGroupProbe(m, p, kv, templates[ti][0..slots], sum_ti, nc, &probes);
+                            }
+                        }
+                        if (si + 1 == valid_slots.len and reach > max_w and 1 != n_deep) {
+                            try measureJoinedGroupProbe(m, p, kv, templates[ti][0..slots], sum_ti, 1, &probes);
+                        }
+                    }
+                }
+            }
+        };
+    }
+
+    // 4. Image encode envelope.
     if (encode) |e| {
         p.encode = try @import("step5_encode_plan.zig").need(e.tower, gpa, e.max_patches, p.alignment, p.guard);
     }
@@ -348,7 +746,11 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConfig
 }
 
 pub fn build(m: *Model, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConfig, wide_rows: usize) !*Plans {
-    const p = try record(m, gpa, reach, kv, null, 0);
+    return buildWith(m, gpa, reach, null, kv, wide_rows);
+}
+
+pub fn buildWith(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const Drafter, kv: KVQuantConfig, wide_rows: usize) !*Plans {
+    const p = try record(m, gpa, reach, drafter, kv, null, 0);
     errdefer p.destroy(gpa);
     try makeArena(m, p, wide_rows);
     return p;
@@ -359,6 +761,7 @@ fn measureWide(m: *Model, p: *const Plans, most: *plan.region.Need, rows: usize,
     var passes = try recordChecked(m, p.gpa, .{
         .rows = rows,
         .readout = readout,
+        .keep_hidden = p.drafter != null or m.keep_hidden,
         .kv = p.kv,
         .n = n,
         .phase = .wide,
@@ -378,14 +781,12 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
     var most: plan.region.Need = .{};
     const rsize: usize = if (m.config.sparse_config.enabled) m.config.sparse_config.region_block_size else 8;
     for (widths[0..n_widths]) |r| {
-        // Deep position with non-zero pending tail + wrapped sliding window (worst-case concat + DSA + compression).
         const deep_raw = p.reach -| r;
         const deep_unaligned = if (deep_raw > 0 and rsize > 1 and (deep_raw % rsize) == 0) deep_raw - 1 else deep_raw;
         try measureWide(m, p, &most, r, deep_unaligned, .last, 0);
         if (deep_unaligned != deep_raw) try measureWide(m, p, &most, r, deep_raw, .last, 0);
         try measureWide(m, p, &most, r, 0, .none, 0);
         if (m.config.vision_config != null and r > 0) {
-            // Probe spliced image rows at worst-case wide width so the wide arena covers the BF16 slice+concat+take gather.
             try measureWide(m, p, &most, r, deep_unaligned, .last, @intCast(r));
         }
     }
@@ -414,21 +815,32 @@ pub const WarmSpec = struct {
     n: usize,
     readout: Readout,
     phase: Phase = .forward,
+    keep_hidden: bool = false,
     image_rows: u32 = 0,
 };
 
 fn appendUniqueWarmSpec(list: *std.ArrayList(WarmSpec), gpa: std.mem.Allocator, reach: usize, spec: WarmSpec) !void {
     if (spec.rows == 0 or spec.rows > reach or spec.n + spec.rows > reach) return;
+    if (spec.readout == .all and spec.rows > @as(usize, @intCast(fwd.verify_rows_max))) return;
     for (list.items) |existing| if (std.meta.eql(existing, spec)) return;
     try list.append(gpa, spec);
 }
 
-pub fn coveringProbes(gpa: std.mem.Allocator, c: *const step5_config.Config, reach: usize, chunk: usize, beside: usize) ![]WarmSpec {
+pub fn coveringProbes(
+    gpa: std.mem.Allocator,
+    c: *const step5_config.Config,
+    reach: usize,
+    chunk: usize,
+    beside: usize,
+    keep_hidden: bool,
+    drafts: bool,
+) ![]WarmSpec {
     if (reach == 0) return gpa.alloc(WarmSpec, 0);
     var list: std.ArrayList(WarmSpec) = .empty;
     errdefer list.deinit(gpa);
 
     const narrow_cap: usize = @min(@import("../sampler_draw.zig").max_rows * 2 + 1, reach);
+    const verify_max: usize = @min(@as(usize, @intCast(fwd.verify_rows_max)), reach);
     const decode_max: usize = @min(@as(usize, exl3.kernels.DECODE_ROWS_MAX), reach);
     const rsize: usize = if (c.sparse_config.enabled) c.sparse_config.region_block_size else 8;
     const thr: usize = if (c.sparse_config.enabled) @as(usize, c.sparse_config.topk) * rsize else 0;
@@ -436,46 +848,74 @@ pub fn coveringProbes(gpa: std.mem.Allocator, c: *const step5_config.Config, rea
     const wide_chunk: usize = @min(@max(chunk, 1), reach);
 
     // 1. Shallow depths (n = 0, 1) and narrow widths 1..narrow_cap.
-    try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = 0, .readout = .last });
-    try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = 1, .readout = .last });
+    try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = 0, .readout = .last, .keep_hidden = keep_hidden });
+    if (drafts) try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = 0, .readout = .all, .keep_hidden = true });
+    if (keep_hidden) try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = 0, .readout = .last, .keep_hidden = false });
+    try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = 1, .readout = .last, .keep_hidden = keep_hidden });
     for (2..narrow_cap + 1) |r| {
-        const ph: Phase = if (r <= 1) .forward else .wide;
-        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = r, .n = 0, .readout = .last, .phase = ph });
+        const ph: Phase = if (drafts and r <= verify_max) .forward else .wide;
+        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = r, .n = 0, .readout = .last, .phase = ph, .keep_hidden = keep_hidden });
+        if (drafts and r <= verify_max) {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = r, .n = 0, .readout = .all, .phase = .forward, .keep_hidden = true });
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = r, .n = 1, .readout = .all, .phase = .forward, .keep_hidden = true });
+        }
+    }
+    if (drafts and verify_max >= 2) {
+        for (1..verify_max) |rr| {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rr, .n = 1, .readout = .none, .phase = .forward, .keep_hidden = true });
+        }
     }
     if (decode_max + 1 <= reach) {
-        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = decode_max + 1, .n = 0, .readout = .last, .phase = .wide });
+        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = decode_max + 1, .n = 0, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
     }
 
     // 2. Region-close, sliding window, and DSA sparse threshold boundaries.
     if (rsize > 1) {
         for ([_]usize{ rsize - 1, rsize, rsize + 1 }) |d| {
-            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = d, .readout = .last });
-            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 2, .n = d, .readout = .last, .phase = .wide });
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = d, .readout = .last, .keep_hidden = keep_hidden });
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 2, .n = d, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
+            if (drafts) for (2..verify_max + 1) |vr| {
+                try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = vr, .n = d, .readout = .all, .phase = .forward, .keep_hidden = true });
+            };
         }
     }
     if (w > 1) {
         for ([_]usize{ w - 1, w, w + 1 }) |d| {
-            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = d, .readout = .last });
-            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 2, .n = d, .readout = .last, .phase = .wide });
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = d, .readout = .last, .keep_hidden = keep_hidden });
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 2, .n = d, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
+            if (drafts) for (2..verify_max + 1) |vr| {
+                try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = vr, .n = d, .readout = .all, .phase = .forward, .keep_hidden = true });
+            };
         }
     }
     if (thr > 1) {
         for ([_]usize{ thr - 1, thr, thr + 1 }) |d| {
-            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = d, .readout = .last });
-            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 2, .n = d, .readout = .last, .phase = .wide });
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = d, .readout = .last, .keep_hidden = keep_hidden });
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 2, .n = d, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
+            if (drafts) for (2..verify_max + 1) |vr| {
+                try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = vr, .n = d, .readout = .all, .phase = .forward, .keep_hidden = true });
+            };
         }
     }
 
     // 3. Narrow widths at deep context past sliding window and DSA budget.
     for (1..narrow_cap + 1) |r| {
         const n_deep = reach - r;
-        const ph: Phase = if (r == 1) .forward else .wide;
-        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = r, .n = n_deep, .readout = .last, .phase = ph });
-        if (r == 1 and n_deep > 0) {
-            // Ensure both region-closing and non-closing deep decode paths are warmed.
-            const alt = if (rsize > 1) (n_deep / rsize) * rsize + (rsize - 1) else n_deep;
-            if (alt < reach and alt != n_deep) try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = alt, .readout = .last });
+        const ph: Phase = if (r == 1 or (drafts and r <= verify_max)) .forward else .wide;
+        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = r, .n = n_deep, .readout = .last, .phase = ph, .keep_hidden = keep_hidden });
+        if (drafts and r <= verify_max) {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = r, .n = n_deep, .readout = .all, .phase = .forward, .keep_hidden = true });
         }
+        if (drafts and r < verify_max) {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = r, .n = n_deep, .readout = .none, .phase = .forward, .keep_hidden = true });
+        }
+        if (r == 1 and n_deep > 0) {
+            const alt = if (rsize > 1) (n_deep / rsize) * rsize + (rsize - 1) else n_deep;
+            if (alt < reach and alt != n_deep) try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = alt, .readout = .last, .keep_hidden = keep_hidden });
+        }
+    }
+    if (keep_hidden) {
+        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = reach - 1, .readout = .last, .keep_hidden = false });
     }
 
     // 4. Wide prefill widths (unaligned tails, DECODED_MIN_ROWS, beside, chunk).
@@ -498,20 +938,20 @@ pub fn coveringProbes(gpa: std.mem.Allocator, c: *const step5_config.Config, rea
     };
     for (wide_cands) |rw| {
         if (rw <= narrow_cap or rw > wide_chunk) continue;
-        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rw, .n = 0, .readout = .last, .phase = .wide });
+        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rw, .n = 0, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
         if (rw == wide_chunk) {
-            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rw, .n = 0, .readout = .none, .phase = .wide });
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rw, .n = 0, .readout = .none, .phase = .wide, .keep_hidden = keep_hidden });
         }
         const deep_n = reach - rw;
-        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rw, .n = deep_n, .readout = .last, .phase = .wide });
+        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rw, .n = deep_n, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
         if (deep_n > 0 and rsize > 1 and (deep_n % rsize) == 0) {
-            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rw, .n = deep_n - 1, .readout = .last, .phase = .wide });
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rw, .n = deep_n - 1, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
         }
     }
     // 5. Image splice gather pipelines (BF16 non-zero offset slice + concat + take).
     if (c.vision_config != null) {
-        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = @min(@as(usize, 2), reach), .n = 0, .readout = .last, .phase = .wide, .image_rows = 1 });
-        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = wide_chunk, .n = 0, .readout = .last, .phase = .wide, .image_rows = @intCast(@min(wide_chunk, 4)) });
+        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = @min(@as(usize, 2), reach), .n = 0, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden, .image_rows = 1 });
+        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = wide_chunk, .n = 0, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden, .image_rows = @intCast(@min(wide_chunk, 4)) });
     }
     return list.toOwnedSlice(gpa);
 }
@@ -520,7 +960,9 @@ pub fn coveringProbes(gpa: std.mem.Allocator, c: *const step5_config.Config, rea
 pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside: usize) !bool {
     const p = m.plans orelse m.recorded orelse return false;
     if (core.sealed) return false;
-    const specs = try coveringProbes(gpa, &m.config, p.reach, chunk, beside);
+    const drafts = p.drafter != null;
+    const keep_h = drafts or m.keep_hidden;
+    const specs = try coveringProbes(gpa, &m.config, p.reach, chunk, beside, keep_h, drafts);
     defer gpa.free(specs);
 
     const was_dry = core.dry_makes;
@@ -534,6 +976,7 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
         var passes = try recordPasses(m, gpa, .{
             .rows = sp.rows,
             .readout = sp.readout,
+            .keep_hidden = sp.keep_hidden,
             .kv = p.kv,
             .n = sp.n,
             .phase = sp.phase,
@@ -541,6 +984,38 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
         }, p.reach, .zeros, .spread);
         passes_ran += passes.traces.len;
         passes.deinit();
+    }
+    if (p.drafter) |d| {
+        const w = m.config.sliding_window;
+        const mtp_positions = [_]usize{ 0, 1, 2 * w + 2 };
+        for (mtp_positions) |mp| {
+            var dp = try recordPasses(m, gpa, .{
+                .rows = d.num_layers,
+                .readout = .all,
+                .keep_hidden = true,
+                .kv = p.kv,
+                .n = @min(1, p.reach -| 1),
+                .phase = .draft,
+                .drafter = d,
+                .mtp_pos = mp,
+            }, p.reach, .zeros, .spread);
+            passes_ran += dp.traces.len;
+            dp.deinit();
+            for (1..@as(usize, @intCast(fwd.verify_rows_max)) + 1) |sr| {
+                var sp = try recordPasses(m, gpa, .{
+                    .rows = sr,
+                    .readout = .none,
+                    .keep_hidden = true,
+                    .kv = p.kv,
+                    .n = @min(1, p.reach -| 1),
+                    .phase = .sync_mtp,
+                    .drafter = d,
+                    .mtp_pos = mp,
+                }, p.reach, .zeros, .spread);
+                passes_ran += sp.traces.len;
+                sp.deinit();
+            }
+        }
     }
     const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
     log.info("[step5-plan] dry warm: {d} pipelines from {d} probes ({d} passes) in {d} ms\n", .{ core.pipelines - made0, specs.len, passes_ran, ms });
@@ -551,7 +1026,8 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
 
 fn isNarrowForward(m: *const Model, p: *const Plans, ids: []const u32, vision: ?Model.VisionRows, req_: *const step5_model.Request) bool {
     if (m.splicesImage(ids, vision) or !std.meta.eql(req_.kv, p.kv)) return false;
-    return ids.len == 1;
+    const verify_max: usize = if (p.drafter != null) @intCast(fwd.verify_rows_max) else 1;
+    return ids.len >= 1 and ids.len <= verify_max;
 }
 
 pub fn run(m: *Model, ids: []const u32, vision: ?Model.VisionRows, readout: Readout) !mlx.mlx_array {
@@ -590,6 +1066,95 @@ fn wide(m: *Model, p: *const Plans, ids: []const u32, vision: ?Model.VisionRows,
     return logits;
 }
 
+pub fn runDraftLimit(m: *Model, d: *const Drafter, t1: u32, max_drafts: ?usize) !step5_mtp.Draft {
+    const n_draft: usize = @min(max_drafts orelse d.num_layers, d.num_layers);
+    if (n_draft == 0) return error.Step5MtpNoLayers;
+    const r = m.req();
+    const mtp_st = try m.ensureMtpState(r, d.num_layers);
+    const p = m.plans orelse return d.draftBlock(m, mtp_st, t1, r.last_hidden, n_draft);
+    if (!std.meta.eql(r.kv, p.kv)) return d.draftBlock(m, mtp_st, t1, r.last_hidden, n_draft);
+    var narrow = try p.host.beginNarrow();
+    defer narrow.deinit();
+    var drafted = try d.draftBlock(m, mtp_st, t1, r.last_hidden, n_draft);
+    errdefer drafted.deinit();
+    try narrow.finish();
+    return drafted;
+}
+
+pub fn runDraftBatch(
+    m: *Model,
+    d: *const Drafter,
+    reqs: []const *step5_model.Request,
+    t1s: []const u32,
+    max_drafts: usize,
+    out_drafts: []step5_mtp.Draft,
+) !void {
+    const n = reqs.len;
+    if (n == 0 or n > step5_mtp.max_batch_slots or t1s.len != n or out_drafts.len != n) return error.Step5RowsWidth;
+    const n_use = @min(max_drafts, d.num_layers);
+    if (n_use == 0) return error.Step5MtpNoLayers;
+    if (n == 1 or n * (n_use + 1) > 64) {
+        var made: usize = 0;
+        errdefer for (out_drafts[0..made]) |*b| b.deinit();
+        for (reqs, t1s, out_drafts) |r, t1, *dst| {
+            const lent = m.lend(r);
+            defer lent.end();
+            dst.* = try runDraftLimit(m, d, t1, n_use);
+            made += 1;
+        }
+        return;
+    }
+    var mtp_states: [step5_mtp.max_batch_slots]*step5_mtp.MtpRequestState = undefined;
+    var h_targets: [step5_mtp.max_batch_slots]mlx.mlx_array = undefined;
+    for (reqs, 0..) |r, i| {
+        mtp_states[i] = try m.ensureMtpState(r, d.num_layers);
+        h_targets[i] = r.last_hidden orelse (if (mtp_states[i].has_tail[0]) mtp_states[i].tail_h[0] else null) orelse return error.Step5MtpNoHandover;
+    }
+    const p = m.plans orelse {
+        const scope = try GemmScope.begin();
+        defer scope.end();
+        return d.draftBatch(m, mtp_states[0..n], t1s, h_targets[0..n], n_use, out_drafts);
+    };
+    for (reqs) |r| if (!std.meta.eql(r.kv, p.kv)) {
+        var made: usize = 0;
+        errdefer for (out_drafts[0..made]) |*b| b.deinit();
+        for (reqs, t1s, out_drafts) |rq, t1, *dst| {
+            const lent = m.lend(rq);
+            defer lent.end();
+            dst.* = try runDraftLimit(m, d, t1, n_use);
+            made += 1;
+        }
+        return;
+    };
+    var narrow = try p.host.beginNarrow();
+    defer narrow.deinit();
+    {
+        const scope = try GemmScope.begin();
+        defer scope.end();
+        try d.draftBatch(m, mtp_states[0..n], t1s, h_targets[0..n], n_use, out_drafts);
+    }
+    errdefer for (out_drafts) |*b| b.deinit();
+    try narrow.finish();
+}
+
+pub fn runSyncCommitted(
+    m: *Model,
+    d: *const Drafter,
+    mtp_st: *step5_mtp.MtpRequestState,
+    ids: []const u32,
+    h_target: mlx.mlx_array,
+) !void {
+    if (ids.len == 0 or mtp_st.num_layers == 0) return;
+    const p = m.plans orelse return mtp_st.syncCommitted(d, m, ids, h_target);
+    if (!std.meta.eql(mtp_st.kv_cfg, p.kv) or ids.len > @as(usize, @intCast(fwd.verify_rows_max))) {
+        return mtp_st.syncCommitted(d, m, ids, h_target);
+    }
+    var narrow = try p.host.beginNarrow();
+    defer narrow.deinit();
+    try mtp_st.syncCommitted(d, m, ids, h_target);
+    try narrow.finish();
+}
+
 pub fn beginJoined(m: *Model, segs: []const Model.Seg) !ArenaHost.NarrowGuard {
     const p = m.plans orelse return error.Step5ModelMissing;
     for (segs) |sg| if (!std.meta.eql(sg.request.kv, p.kv)) {
@@ -616,6 +1181,137 @@ pub fn endJoined(guard: *ArenaHost.NarrowGuard, segs: []const Model.Seg) !void {
     };
 }
 
+pub fn groupWidthTemplates(drafts: usize, joined: usize, slots: usize, out: *[max_group_templates][joined_rows_max]u16) usize {
+    const max_g = joined_rows_max;
+    if (drafts == 0 or slots < 2 or slots > max_g or slots >= joined) return 0;
+    const uniform_max = fwd.groupRows(drafts, joined, slots);
+    if (uniform_max < 2) return 0;
+    const block_max = @min(drafts + 1, @as(usize, @intCast(fwd.verify_rows_max)));
+    const max_w = @min(block_max, (joined - slots) + 1);
+    if (max_w < 2) return 0;
+    var count: usize = 0;
+    const Helper = struct {
+        fn add(dst: *[max_group_templates][max_g]u16, cnt: *usize, sl: usize, lim: usize, cap_w: usize, vals: []const u16) void {
+            if (cnt.* >= dst.len or vals.len != sl) return;
+            var sum: usize = 0;
+            var any_multi = false;
+            for (vals, 0..) |v, i| {
+                if (v == 0 or v > cap_w) return;
+                if (i > 0 and v > vals[i - 1]) return;
+                if (v >= 2) any_multi = true;
+                sum += v;
+            }
+            if (!any_multi or sum > lim) return;
+            for (0..cnt.*) |j| if (std.mem.eql(u16, dst[j][0..sl], vals)) return;
+            @memcpy(dst[cnt.*][0..sl], vals);
+            cnt.* += 1;
+        }
+        fn addFill(dst: *[max_group_templates][max_g]u16, cnt: *usize, sl: usize, lim: usize, cap_w: usize, k: usize, hi: u16) void {
+            if (k == 0 or k > sl) return;
+            var row: [max_g]u16 = @splat(1);
+            @memset(row[0..k], hi);
+            add(dst, cnt, sl, lim, cap_w, row[0..sl]);
+        }
+    };
+    for (2..uniform_max + 1) |w| {
+        var row: [max_g]u16 = @splat(@intCast(w));
+        Helper.add(out, &count, slots, joined, max_w, row[0..slots]);
+    }
+    switch (slots) {
+        2 => {
+            for ([_]u16{ 2, 3, 4 }) |w0| Helper.add(out, &count, 2, joined, max_w, &.{ w0, 1 });
+            Helper.add(out, &count, 2, joined, max_w, &.{ 4, 2 });
+            Helper.add(out, &count, 2, joined, max_w, &.{ 4, 3 });
+            Helper.add(out, &count, 2, joined, max_w, &.{ 3, 2 });
+        },
+        3 => {
+            for ([_]u16{ 2, 3, 4 }) |w| Helper.add(out, &count, 3, joined, max_w, &.{ w, w, 1 });
+            for ([_]u16{ 2, 3, 4 }) |w| Helper.add(out, &count, 3, joined, max_w, &.{ w, 1, 1 });
+            Helper.add(out, &count, 3, joined, max_w, &.{ 4, 3, 1 });
+            Helper.add(out, &count, 3, joined, max_w, &.{ 4, 2, 2 });
+        },
+        4 => {
+            for ([_]u16{ 2, 3, 4 }) |w| Helper.add(out, &count, 4, joined, max_w, &.{ w, w, 1, 1 });
+            for ([_]u16{ 4, 3, 2 }) |w| Helper.add(out, &count, 4, joined, max_w, &.{ w, w, w, 1 });
+            for ([_]u16{ 2, 3, 4 }) |w| Helper.add(out, &count, 4, joined, max_w, &.{ w, 1, 1, 1 });
+            Helper.add(out, &count, 4, joined, max_w, &.{ 4, 4, 2, 2 });
+            Helper.add(out, &count, 4, joined, max_w, &.{ 4, 3, 3, 2 });
+        },
+        else => {
+            for ([_]usize{ 1, 2, 3 }) |k| if (k < slots) Helper.addFill(out, &count, slots, joined, max_w, k, 4);
+            for ([_]usize{ 1, 2, 3, 4 }) |k| if (k < slots) Helper.addFill(out, &count, slots, joined, max_w, k, 3);
+            for (1..slots) |k| Helper.addFill(out, &count, slots, joined, max_w, k, 2);
+            const two_tier = [_][4]u16{
+                .{ 4, 4, 3, 1 },
+                .{ 4, 3, 3, 2 },
+                .{ 4, 4, 2, 2 },
+                .{ 4, 3, 1, 1 },
+            };
+            for (two_tier) |prefix| {
+                var row: [max_g]u16 = @splat(1);
+                @memcpy(row[0..4], &prefix);
+                Helper.add(out, &count, slots, joined, max_w, row[0..slots]);
+            }
+        },
+    }
+    return count;
+}
+
+pub fn groupDraftWidth(drafts: usize, joined: usize, slots: usize) usize {
+    if (drafts == 0 or slots < 2 or slots > step5_mtp.max_batch_slots or slots >= joined) return 0;
+    var templates: [max_group_templates][joined_rows_max]u16 = undefined;
+    const n_tpl = groupWidthTemplates(drafts, joined, slots, &templates);
+    var max_w: usize = 0;
+    for (templates[0..n_tpl]) |tpl| {
+        if (tpl[0] > max_w) max_w = tpl[0];
+    }
+    if (n_tpl == 0 or max_w < 2) return 0;
+    const share = fwd.groupRows(drafts, joined, slots) -| 1;
+    const by_batch = (64 / slots) -| 1;
+    return @min(share, @min(max_w -| 1, by_batch));
+}
+
+pub fn joinedGroupProbeSlots(joined: usize, out: *[joined_rows_max]usize) []usize {
+    if (joined < 4) return out[0..0];
+    const max_sl = @min(joined / 2, step5_mtp.max_batch_slots);
+    var n: usize = 0;
+    for (2..max_sl + 1) |sl| {
+        out[n] = sl;
+        n += 1;
+    }
+    return out[0..n];
+}
+
+pub fn beginJoinedGroups(m: *Model, groups: []const Model.Group) !ArenaHost.NarrowGuard {
+    const p = m.plans orelse return error.Step5ModelMissing;
+    var total_rows: usize = 0;
+    for (groups) |g| {
+        if (!std.meta.eql(g.request.kv, p.kv)) {
+            log.err("[step5-plan] a joined group tick's request holds a kv the load's plans do not\n", .{});
+            return error.Step5JoinedKvUnplanned;
+        }
+        total_rows += g.ids.len;
+    }
+    if (total_rows > p.joined) {
+        log.err("[step5-plan] a joined group tick of {d} rows: the load plans joined ticks up to {d}\n", .{ total_rows, p.joined });
+        return error.Step5RowsWidth;
+    }
+    for (groups) |g| if (g.request.needsReserve(g.request.pos + g.ids.len)) {
+        const lent = m.lend(g.request);
+        defer lent.end();
+        try m.reserveFor(@max(g.request.reach, g.request.pos + g.ids.len));
+    };
+    if (m.logits_fixed[0] != null) for (groups) |g| try m.makeRequestLogits(g.request);
+    return p.host.beginNarrow();
+}
+
+pub fn endJoinedGroups(guard: *ArenaHost.NarrowGuard, groups: []const Model.Group) !void {
+    guard.finish() catch |e| {
+        for (groups) |g| g.request.reset();
+        return e;
+    };
+}
+
 // ── Plan Envelope Caching ────────────────────────────────────────────────────────────────────────
 
 pub const envelope_arch = "step5";
@@ -625,6 +1321,9 @@ pub const EnvelopeKeyInput = struct {
     reach: usize,
     joined: usize,
     kv: KVQuantConfig,
+    has_drafter: bool = false,
+    mtp_layers: u8 = 0,
+    keep_hidden: bool = false,
     serves_requests: bool = true,
     has_encode: bool = false,
     max_patches: u64 = 0,
@@ -732,6 +1431,9 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     d.addInt("kv scheme", @intFromEnum(in.kv.scheme));
     d.addInt("kv bits", in.kv.bits);
     d.addInt("kv group", in.kv.group_size);
+    d.addInt("has drafter", @intFromBool(in.has_drafter));
+    d.addInt("mtp layers", in.mtp_layers);
+    d.addInt("keep hidden", @intFromBool(in.keep_hidden));
     d.addInt("serves requests", @intFromBool(in.serves_requests));
     d.addInt("has encode", @intFromBool(in.has_encode));
     d.addInt("max patches", in.max_patches);
@@ -770,6 +1472,7 @@ pub fn envelopeKeyFor(
     manifest_key: manifest.Key,
     m: *const Model,
     reach: usize,
+    drafter: ?*const Drafter,
     kv: KVQuantConfig,
     has_encode: bool,
     max_patches: u64,
@@ -782,6 +1485,9 @@ pub fn envelopeKeyFor(
         .reach = reach,
         .joined = joined,
         .kv = kv,
+        .has_drafter = drafter != null,
+        .mtp_layers = if (drafter) |d| @intCast(d.num_layers) else 0,
+        .keep_hidden = m.keep_hidden,
         .serves_requests = m.serves_requests,
         .has_encode = has_encode,
         .max_patches = max_patches,
@@ -810,6 +1516,7 @@ pub fn restoreFromEnvelope(
     m: *Model,
     gpa: std.mem.Allocator,
     reach: usize,
+    drafter: ?*const Drafter,
     kv: KVQuantConfig,
     joined: usize,
     masks: @import("step5_sample_plan.zig").Masks,
@@ -822,6 +1529,7 @@ pub fn restoreFromEnvelope(
         .reach = reach,
         .joined = if (joined > 1) @min(joined, joined_rows_max) else 0,
         .kv = kv,
+        .drafter = drafter,
         .narrow = .{ .scratch = env.narrow.scratch, .host = env.narrow.host },
         .encode = .{ .scratch = env.encode.scratch, .host = env.encode.host },
         .envelope_key = env.key,
@@ -830,7 +1538,8 @@ pub fn restoreFromEnvelope(
     errdefer p.destroy(gpa);
     try cooler_pipelines.restoreWideEntries(gpa, &p.wide_cache, env.wide);
 
-    m.logits_rows = @intCast(@max(@as(usize, 1), p.joined));
+    const min_logits: usize = if (drafter != null) @intCast(fwd.verify_rows_max) else 1;
+    m.logits_rows = @intCast(@max(min_logits, p.joined));
     try m.makeLogitsBlocks();
     try m.makeIdsBlock();
     try @import("step5_sample_plan.zig").initCached(m, p, masks);
@@ -867,4 +1576,30 @@ test "step5 plan: streamedRowsCap requires at least 2 * top_k slots per layer" {
     try t.expectEqual(@as(usize, 16), streamedRowsCap(352, 8, 128, 16));
     try t.expectEqual(@as(usize, 16), streamedRowsCap(352, 8, 256, 16));
     try t.expectEqual(@as(usize, 8), streamedRowsCap(352, 8, 256, 8));
+}
+
+test "step5 plan: joined-groups verify templates and batched draft widths stay bounded for MTP-3" {
+    const t = std.testing;
+    const drafts: usize = 3;
+    var probe_slots_buf: [joined_rows_max]usize = undefined;
+    for (4..joined_rows_max + 1) |joined| {
+        const valid = joinedGroupProbeSlots(joined, &probe_slots_buf);
+        const max_sl = @min(joined / 2, step5_mtp.max_batch_slots);
+        try t.expectEqual(max_sl - 1, valid.len);
+        for (valid) |sl| {
+            var templates: [max_group_templates][joined_rows_max]u16 = undefined;
+            const cnt = groupWidthTemplates(drafts, joined, sl, &templates);
+            try t.expect(cnt > 0 and cnt < max_group_templates);
+            try t.expect(groupDraftWidth(drafts, joined, sl) > 0);
+            try t.expect(groupDraftWidth(drafts, joined, sl) <= drafts);
+            for (templates[0..cnt]) |row| {
+                var sum: usize = 0;
+                for (row[0..sl]) |w| {
+                    try t.expect(w >= 1 and w <= 4);
+                    sum += w;
+                }
+                try t.expect(sum <= joined);
+            }
+        }
+    }
 }

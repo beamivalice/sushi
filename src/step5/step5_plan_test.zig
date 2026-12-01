@@ -192,12 +192,18 @@ test "step5 plan: coolerPipelineScope, archWarmMarker, and envelopeKey distingui
         var e6 = env_base;
         e6.image_id += 1;
         try testing.expect(!std.mem.eql(u8, &k0, &step5_plan.envelopeKey(e6)));
+
+        var e7 = env_base;
+        e7.has_drafter = true;
+        e7.mtp_layers = 3;
+        e7.keep_hidden = true;
+        try testing.expect(!std.mem.eql(u8, &k0, &step5_plan.envelopeKey(e7)));
     }
 }
 
-test "step5 plan: coveringProbes includes image_rows probes only when vision_config is present" {
+test "step5 plan: coveringProbes includes image_rows probes only when vision_config is present and verify probes when drafts=true" {
     const vl = try step5_config.parseText(step5_fixtures.config);
-    const vl_probes = try step5_plan.coveringProbes(testing.allocator, &vl, 256, 64, 16);
+    const vl_probes = try step5_plan.coveringProbes(testing.allocator, &vl, 256, 64, 16, false, false);
     defer testing.allocator.free(vl_probes);
     var vl_img_probes: usize = 0;
     for (vl_probes) |sp| if (sp.image_rows > 0) {
@@ -207,9 +213,20 @@ test "step5 plan: coveringProbes includes image_rows probes only when vision_con
 
     var text_only = vl;
     text_only.vision_config = null;
-    const tx_probes = try step5_plan.coveringProbes(testing.allocator, &text_only, 256, 64, 16);
+    const tx_probes = try step5_plan.coveringProbes(testing.allocator, &text_only, 256, 64, 16, false, false);
     defer testing.allocator.free(tx_probes);
     for (tx_probes) |sp| try testing.expectEqual(@as(u32, 0), sp.image_rows);
+
+    const mtp_probes = try step5_plan.coveringProbes(testing.allocator, &vl, 256, 64, 16, true, true);
+    defer testing.allocator.free(mtp_probes);
+    var has_verify_all = false;
+    var has_replay_none = false;
+    for (mtp_probes) |sp| {
+        if (sp.phase == .forward and sp.rows == 4 and sp.readout == .all and sp.keep_hidden) has_verify_all = true;
+        if (sp.phase == .forward and sp.rows == 3 and sp.readout == .none and sp.keep_hidden) has_replay_none = true;
+    }
+    try testing.expect(has_verify_all);
+    try testing.expect(has_replay_none);
 }
 
 test "step5 plan: dry recording is fill-invariant and arena execution matches pool with zero closed-pool asks (STEP5_BF16_TINY)" {

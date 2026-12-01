@@ -316,7 +316,7 @@ pub fn Rounds(comptime A: type) type {
             const policy_rows: ?usize = if (copied > 0) copied + 1 else if (self.spec_disabled_runtime and self.spec_disable_reason == .max_ctx) 1 else switch (diag) {
                 .off, .log => if (policy.range.max_rows <= 1 or (rem_budget != null and rem_budget.? <= 1)) 1 else fixed_rows orelse if (policy.next() == .plain) 1 else null,
                 .rows => |n| n,
-                .sweep => drafter_sweep_rows[self.drafter_stats.rounds % drafter_sweep_rows.len],
+                .sweep => @min(drafter_sweep_rows[self.drafter_stats.rounds % drafter_sweep_rows.len], max_verify_rows),
             };
             const wants_draft = copied == 0 and (policy_rows == null or policy_rows.? > 1) and (think_room == null or think_room.? > 1);
             const need_handover = wants_draft and if (comptime @hasDecl(A, "hasHandover")) !A.hasHandover(xfm, &self.ctx) else false;

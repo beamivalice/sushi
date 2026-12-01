@@ -1,23 +1,26 @@
-//! Step-5-Preview MTP-3 parity, multi-round rollback, batched drafting, missing-weights, billing, and drafter-slot tests.
-//!
-//! Invoked via `step5_state.zig`'s test blocks (so `arch_tests.zig` stays untouched during Wave 4 while every test
-//! executes under `STEP5_BF16_TINY_MTP=... zig build test -Doptimize=ReleaseFast -Dmodel=step5 -Dtest-step=test-step5`).
-//! Fixture-backed tests skip cleanly (`error.SkipZigTest`) when `STEP5_BF16_TINY_MTP` is unset.
+//! Step-5 MTP-3 parity, multi-round rollback, batched drafting, missing-weights, billing, drafter-slot,
+//! and end-to-end Cooler speculative + grouped decode tests (`STEP5_BF16_TINY_MTP` + `STEP5_BF16_TINY`).
+//! Fixture-backed tests skip cleanly (`error.SkipZigTest`) when the env var is unset.
 const std = @import("std");
 const testing = std.testing;
 const mlx = @import("../mlx.zig");
+const core = @import("../tensor/core.zig");
 const model_mod = @import("../model.zig");
 const kv_quant = @import("../kv_quant.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const trunk_mod = @import("../trunk.zig");
 const KVCache = @import("../kv_cache.zig").KVCache;
 const test_support = @import("../test_support.zig");
+const arch_handle = @import("../arch/handle.zig");
+const arch_sched = @import("../arch/sched.zig");
+const contract = @import("../cooler_contract_test.zig");
 const step5_config = @import("step5_config.zig");
 const step5_model = @import("step5_model.zig");
 const step5_mtp = @import("step5_mtp.zig");
 const step5_drafter = @import("step5_drafter.zig");
 const step5_state = @import("step5_state.zig");
 const step5_contract = @import("step5_contract.zig");
+const step5_held = @import("step5_held.zig");
 const step5_fixtures = @import("step5_fixtures.zig");
 const fwd = @import("step5_forward.zig");
 const Arr = mlx.mlx_array;
@@ -209,8 +212,9 @@ fn checkDraftParity(
 
 // ── 1. PyTorch CPU Oracle Parity (Solo, Full Prefill, Chunked Sync, Round 2) ─────────────────────
 
-pub fn testOracleParity() !void {
+test "step5 mtp: PyTorch CPU oracle parity (solo, full prefill, chunked sync, round 2)" {
     try mlx.requireGpu();
+    step5_held.releaseHeld();
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
 
@@ -382,8 +386,9 @@ pub fn testOracleParity() !void {
 
 // ── 2. Multi-Round Draft -> Partial Accept -> Rollback -> Re-Draft Zero-Drift (BF16 & kv8) ──────
 
-pub fn testMultiRoundRollbackZeroDrift() !void {
+test "step5 mtp: multi-round partial accept, ring wrap, rollback, and re-draft zero drift (BF16 and kv8)" {
     try mlx.requireGpu();
+    step5_held.releaseHeld();
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
 
@@ -502,8 +507,9 @@ pub fn testMultiRoundRollbackZeroDrift() !void {
 
 // ── 3. Batched `draftBatch` Parity vs Solo `draftBlock` Across Heterogeneous Contexts ────────────
 
-pub fn testDraftBatchParity() !void {
+test "step5 mtp: draftBatch matches solo draftBlock across heterogeneous requests" {
     try mlx.requireGpu();
+    step5_held.releaseHeld();
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
 
@@ -594,7 +600,7 @@ pub fn testDraftBatchParity() !void {
 
 // ── 4. Missing MTP Weights Returns null Cleanly + Exact Billing Helpers ──────────────────────────
 
-pub fn testMissingMtpWeightsAndBilling() !void {
+test "step5 mtp: missing MTP weights returns null cleanly and billing helpers match geometry" {
     const a = testing.allocator;
     const cpu = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(cpu);
@@ -659,7 +665,7 @@ pub fn testMissingMtpWeightsAndBilling() !void {
 
 // ── 5. `step5_drafter.zig` Slot Contract, `drafter_round.Rounds`, & Abort Semantics ──────────────
 
-pub fn testDrafterContractAndAbort() !void {
+test "step5 mtp: step5_drafter slot contract, Rounds instantiation, and rollback abort semantics" {
     try testing.expectEqual(@as(usize, 1), step5_drafter.kinds.len);
     try testing.expectEqual(@import("../spec_types.zig").Kind.mtp, step5_drafter.kinds[0]);
     try testing.expectEqual(@import("../spec_types.zig").Kind.mtp, step5_drafter.head_kind);
@@ -718,7 +724,7 @@ pub fn testDrafterContractAndAbort() !void {
     };
     verify.ids[0] = 1;
     verify.ids[1] = 2;
-    xfm.arch_state.step5.verify = verify;
+    req.verify = verify;
 
     var kv = try KVCache.init(testing.allocator, 0);
     defer kv.deinit();
@@ -734,12 +740,226 @@ pub fn testDrafterContractAndAbort() !void {
     ctx.arch_ctx.step5.request = &req;
 
     try testing.expectError(error.Step5PointMismatch, step5_drafter.finishGroupVerify(&xfm, &ctx, 0));
-    try testing.expect(xfm.arch_state.step5.verify != null);
+    try testing.expect(req.verify != null);
     try testing.expectEqual(@as(usize, 4), req.pos);
 
     step5_drafter.Hooks.abort(&xfm, &ctx);
-    try testing.expect(xfm.arch_state.step5.verify == null);
+    try testing.expect(req.verify == null);
     try testing.expectEqual(@as(usize, 0), req.pos);
     try testing.expectEqual(@as(usize, 0), kv.step);
     try testing.expect(!req.marked);
+}
+
+// ── 6. End-to-End Speculative Rounds & Grouped Speculative Decode on Cooler (STEP5_BF16_TINY_MTP) ─
+
+const ResidentStep5Mtp = struct {
+    pub fn prepare(a: std.mem.Allocator, config: *model_mod.ModelConfig, dir: []const u8) !void {
+        try step5_contract.prepare(a, config, dir);
+        config.expert_resident = true;
+        config.expert_cache_bytes = std.math.maxInt(u64) / 2;
+    }
+};
+
+fn endSlot(sv: *contract.Served, slot: *contract.Served.scheduler.Slot) void {
+    sv.sch.complete(slot);
+    sv.sch.drainCleanupQueue();
+}
+
+fn submitSlot(sv: *contract.Served, prompt: []const u32, n: u32, enable_mtp: bool) !*contract.Served.scheduler.Slot {
+    const head = if (enable_mtp) @import("../generate.zig").MtpHeadRef.fromModel(arch_handle.trunk(sv.entry.handle.?), true, null) else null;
+    const slot = try sv.sch.submit(.{
+        .model = sv.entry,
+        .prompt_ids = prompt,
+        .sampling = .{ .temperature = 0.0 },
+        .eos_token_ids = &.{},
+        .max_tokens = n,
+        .enable_mtp = enable_mtp,
+        .mtp = head,
+    });
+    _ = sv.sch.pending.orderedRemove(0);
+    return slot;
+}
+
+test "step5 mtp: end-to-end Cooler speculative rounds and grouped MTP-3 match serial decode with zero late kernels (STEP5_BF16_TINY_MTP)" {
+    try mlx.requireGpu();
+    step5_held.releaseHeld();
+    const a = testing.allocator;
+    const dir = std.mem.span(std.c.getenv("STEP5_BF16_TINY_MTP") orelse return error.SkipZigTest);
+    var stage: []const u8 = "open";
+    errdefer {
+        var eb: [512]u8 = undefined;
+        std.debug.print("step5 mtp e2e failed at stage={s}: {s}\n", .{ stage, mlx.takeError(&eb) orelse "none" });
+    }
+
+    var cooler: contract.Load = undefined;
+    try cooler.open(ResidentStep5Mtp, dir, true);
+    defer _ = cooler.close();
+    stage = "checks";
+
+    // Verify full MTP-3 wiring on the Cooler load.
+    try testing.expect(step5_contract.headLoaded(cooler.xfm));
+    try testing.expect(cooler.xfm.arch_state.step5.specRollsBack());
+    const m = cooler.xfm.arch_state.step5.model.?;
+    try testing.expect(m.keep_hidden);
+    try testing.expectEqual(@as(usize, 3), m.mtp_layers);
+    try testing.expect(m.plans != null and m.plans.?.drafter != null);
+
+    const prompt_ids = try step5_contract.prompt(a, dir);
+    defer a.free(prompt_ids);
+    const p1 = prompt_ids[0..@min(prompt_ids.len, 24)];
+    const p2 = prompt_ids[2..@min(prompt_ids.len, 22)];
+
+    const late0 = mlx.engine.latePipelines();
+    mlx.engine.late_names.clear();
+    const asks0 = core.stats().closed_asks;
+
+    // 1. Greedy serial vs MTP-3 speculative rounds (`.sweep` exercises widths 2..4 + partial accept + rollback).
+    stage = "serial_greedy";
+    const n_gen: u32 = 12;
+    var serial_greedy = try contract.greedy(&cooler, p1, n_gen);
+    defer serial_greedy.deinit(a);
+    try testing.expectEqual(@as(usize, n_gen), serial_greedy.items.len);
+
+    {
+        stage = "spec_greedy";
+        const turn = arch_handle.turnFor(cooler.h, &cooler.config);
+        defer turn.end();
+        defer arch_sched.endRequest(&cooler.config);
+        var spec_greedy = try step5_contract.specTokens(a, cooler.xfm, p1, n_gen);
+        defer spec_greedy.deinit(a);
+        try testing.expectEqualSlices(u32, serial_greedy.items, spec_greedy.items);
+
+        stage = "spec_full";
+        var spec_full = try step5_contract.specTokensAt(a, cooler.xfm, p1, n_gen, .{ .temperature = 0.0 }, 3);
+        defer spec_full.deinit(a);
+        try testing.expectEqualSlices(u32, serial_greedy.items, spec_full.items);
+    }
+
+    // 2. Seeded sampling (`temperature = 0.7, top_p = 0.9, seed = 7`):
+    //    - Width-1 drafter rounds (`drafter_diag = .{ .rows = 1 }`) match serial seeded decode 12/12 byte-for-byte
+    //      (proving `draw_root`, `draw`, `advanceStep`, and `Hooks.sampledDraws` align identically with serial decode).
+    //    - Multi-width `.sweep` and fixed-width `.off` (`drafterFixedRows` on BF16 where `widthExact == false`)
+    //      are 100% deterministic across repeated runs (zero state leak across requests/rollbacks).
+    stage = "serial_seeded";
+    const seeded_sp: @import("../sampler.zig").SamplingParams = .{ .temperature = 0.7, .top_p = 0.9, .seed = 7 };
+    var serial_seeded = try contract.serial(&cooler, p1, n_gen, seeded_sp);
+    defer serial_seeded.deinit(a);
+    {
+        stage = "spec_seeded_r1";
+        const turn = arch_handle.turnFor(cooler.h, &cooler.config);
+        defer turn.end();
+        defer arch_sched.endRequest(&cooler.config);
+        {
+            var tok = @import("../tokenizer.zig").Tokenizer.initEmpty(a);
+            defer tok.deinit();
+            try cooler.xfm.resetCache();
+            var gen = try @import("../prefill_job.zig").initWithOptions(
+                std.Io.Threaded.global_single_threaded.io(),
+                a,
+                cooler.xfm,
+                &tok,
+                p1,
+                n_gen,
+                seeded_sp,
+                &.{},
+                .{ .drafter_enabled = true },
+            );
+            defer gen.deinit(a);
+            gen.drafter_diag = .{ .rows = 1 };
+            var r1: std.ArrayList(u32) = .empty;
+            defer r1.deinit(a);
+            while (try gen.nextDrafterRound(a)) |r| {
+                defer a.free(r.tokens);
+                try r1.appendSlice(a, r.tokens);
+            }
+            try testing.expectEqualSlices(u32, serial_seeded.items, r1.items);
+        }
+
+        stage = "spec_seeded_sweep";
+        var spec_seeded_1 = try step5_contract.specTokensWith(a, cooler.xfm, p1, n_gen, seeded_sp);
+        defer spec_seeded_1.deinit(a);
+        try testing.expectEqual(@as(usize, n_gen), spec_seeded_1.items.len);
+        var spec_seeded_2 = try step5_contract.specTokensWith(a, cooler.xfm, p1, n_gen, seeded_sp);
+        defer spec_seeded_2.deinit(a);
+        try testing.expectEqualSlices(u32, spec_seeded_1.items, spec_seeded_2.items);
+
+        stage = "spec_seeded_adaptive";
+        var spec_adapt_1 = try step5_contract.specTokensAt(a, cooler.xfm, p1, n_gen, seeded_sp, 0);
+        defer spec_adapt_1.deinit(a);
+        var spec_adapt_2 = try step5_contract.specTokensAt(a, cooler.xfm, p1, n_gen, seeded_sp, 0);
+        defer spec_adapt_2.deinit(a);
+        try testing.expectEqualSlices(u32, spec_adapt_1.items, spec_adapt_2.items);
+    }
+
+    // 3. Grouped speculative decode: 2 concurrent MTP-3 slots via Scheduler match solo serial decode byte-for-byte.
+    stage = "grouped";
+    var serial_p2 = try contract.greedy(&cooler, p2, n_gen);
+    defer serial_p2.deinit(a);
+    {
+        var sv: contract.Served = undefined;
+        try sv.init(&cooler, dir);
+        defer sv.deinit();
+        sv.sch.queue_cap = 2;
+
+        const group_ticks0 = step5_state.group_ticks_for_test;
+        var slots: [2]*contract.Served.scheduler.Slot = undefined;
+        var made: usize = 0;
+        defer for (0..made) |i| endSlot(&sv, slots[i]);
+
+        const prompts = [_][]const u32{ p1, p2 };
+        for (prompts, 0..) |pr, i| {
+            slots[i] = try submitSlot(&sv, pr, n_gen, true);
+            made = i + 1;
+            try contract.Served.scheduler.runPrefill(&sv.sch, slots[i]);
+            try sv.sch.decoding.append(a, slots[i]);
+        }
+
+        var ticks: usize = 0;
+        while (ticks < 64) : (ticks += 1) {
+            var act: [2]*contract.Served.scheduler.Slot = undefined;
+            var k: usize = 0;
+            for (slots[0..made]) |s| if (s.joinsTick()) {
+                act[k] = s;
+                k += 1;
+            };
+            if (k == 0) break;
+            try contract.Served.scheduler.runDecodeTick(&sv.sch, act[0..k]);
+            contract.Served.scheduler.cullDecoding(&sv.sch);
+        }
+        try testing.expect(step5_state.group_ticks_for_test > group_ticks0);
+        for (slots[0..made], [_][]const u32{ serial_greedy.items, serial_p2.items }) |s, want| {
+            try testing.expect(s.error_code == null);
+            const g = &s.legacy_gen.?;
+            try testing.expectEqualSlices(u32, want, g.generated_ids.items);
+        }
+    }
+
+    errdefer std.debug.print("step5 mtp e2e: late pipelines compiled:\n{f}", .{mlx.engine.late_names.snapshot()});
+    try testing.expectEqual(late0, mlx.engine.latePipelines());
+    try testing.expectEqual(asks0, core.stats().closed_asks);
+}
+
+test "step5 mtp: checkpoint without MTP weights loads cleanly with drafter == null (STEP5_BF16_TINY)" {
+    try mlx.requireGpu();
+    var stage: []const u8 = "acquire";
+    errdefer {
+        var eb: [512]u8 = undefined;
+        std.debug.print("step5 no-mtp failed at stage={s}: {s}\n", .{ stage, mlx.takeError(&eb) orelse "none" });
+    }
+    const held = try step5_held.acquire(.bf16_openLight);
+    const ld = held.ld;
+    stage = "checks";
+    try testing.expect(!step5_contract.headLoaded(ld.xfm));
+    try testing.expect(!ld.xfm.arch_state.step5.specRollsBack());
+    const m = ld.xfm.arch_state.step5.model.?;
+    try testing.expect(!m.keep_hidden);
+    try testing.expectEqual(@as(usize, 0), m.mtp_layers);
+    try testing.expect(m.plans != null and m.plans.?.drafter == null);
+
+    stage = "greedy";
+    const prompt_ids = try step5_contract.prompt(testing.allocator, held.dir);
+    defer testing.allocator.free(prompt_ids);
+    var got = try contract.greedy(ld, prompt_ids[0..@min(prompt_ids.len, 16)], 4);
+    defer got.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 4), got.items.len);
 }

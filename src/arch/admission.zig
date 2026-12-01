@@ -70,10 +70,16 @@ test "a streamed MTP head is an arch's own declaration, and the refusal names th
         try std.testing.expect(streamedMtpHead(&d, .exl3_k4));
         try std.testing.expect(!streamedMtpHead(&d, .mxfp4_individual));
     }
+    if (registry.ofModelType("step5_vl") != null) {
+        const s5 = model.ModelConfig{ .model_type = "step5_vl" };
+        try std.testing.expect(streamedMtpHead(&s5, .bf16_split));
+        try std.testing.expect(streamedMtpHead(&s5, .exl3_k4));
+        try std.testing.expect(!streamedMtpHead(&s5, .mxfp4_w123));
+    }
     const m = model.ModelConfig{ .model_type = "mimo_v2" };
     try std.testing.expect(!streamedMtpHead(&m, .exl3_k4));
-    if (registry.ofModelType("qwen4_exp") != null and registry.ofModelType("deepseek_v41") != null and registry.ofModelType("hy_v4_flash") != null)
-        try std.testing.expectEqualStrings("MTP under expert streaming needs --mtp on a Sushi EXL3 Qwen3.8-Flash-Next pack or DeepSeek-V4.1-Flash or a Hy4-Flash pack that ships DFly2", mtp_unsupported);
+    if (registry.ofModelType("qwen4_exp") != null and registry.ofModelType("deepseek_v41") != null and registry.ofModelType("hy_v4_flash") != null and registry.ofModelType("step5_vl") != null)
+        try std.testing.expectEqualStrings("MTP under expert streaming needs --mtp on a Sushi EXL3 Qwen3.8-Flash-Next pack or DeepSeek-V4.1-Flash or a Hy4-Flash pack that ships DFly2 or a Step-5 pack that ships MTP", mtp_unsupported);
 }
 
 test "expert-stream traits per model type and layout" {
@@ -83,8 +89,8 @@ test "expert-stream traits per model type and layout" {
         .{ .model_type = "deepseek_v41", .layout = .mxfp4_w123, .want = .{ .drop_expert = true, .prefetch = true, .tile_major = false, .cache_bias = true } },
         .{ .model_type = "hy_v4_flash", .layout = .exl3_k4, .want = .{ .prefetch = true, .stq_experts = true, .tile_major = true, .cache_bias = true } },
         .{ .model_type = "hy_v4_flash", .layout = .bf16_fused, .want = .{ .prefetch = true, .cache_bias = true } },
-        .{ .model_type = "step5_vl", .layout = .exl3_k4, .want = .{ .stq_experts = true, .tile_major = true, .cache_bias = true } },
-        .{ .model_type = "step5_vl", .layout = .bf16_split, .want = .{ .cache_bias = true } },
+        .{ .model_type = "step5_vl", .layout = .exl3_k4, .want = .{ .prefetch = true, .stq_experts = true, .tile_major = true, .cache_bias = true } },
+        .{ .model_type = "step5_vl", .layout = .bf16_split, .want = .{ .prefetch = true, .cache_bias = true } },
         .{ .model_type = "glm5_next", .layout = .exl3_k4, .want = .{} },
         .{ .model_type = "qwen4_exp", .layout = .exl3_k4, .want = .{ .drop_expert = true, .stq_experts = true, .cache_bias = true } },
         .{ .model_type = "qwen4_exp", .layout = .bf16_fused, .want = .{} },

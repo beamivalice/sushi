@@ -1,4 +1,4 @@
-//! Step-5-Preview samples on the D97 narrow arena, backed by shared `plan.sample_arena`.
+//! Step-5 samples on the D97 narrow arena, backed by shared `plan.sample_arena`.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const core = @import("../tensor/core.zig");
@@ -8,6 +8,7 @@ const sample_arena = plan.sample_arena;
 const sampler = @import("../sampler.zig");
 const log = @import("../log.zig");
 const step5_model = @import("step5_model.zig");
+const fwd = @import("step5_forward.zig");
 const Plans = @import("step5_plan.zig").Plans;
 const Model = step5_model.Model;
 const Mix = sampler.Mix;
@@ -52,32 +53,64 @@ pub fn mixes(gpa: std.mem.Allocator, st: *const State) ![]Mix {
     return sample_arena.mixes(gpa, st);
 }
 
-pub const Drawn = union(enum) {
-    step: Arr,
-    sync: sampler.SampleResult,
+pub fn makeInputs(m: *Model, st: *const State, gpa: std.mem.Allocator, probe: Probe) !Inputs {
+    return sample_arena.makeInputs(
+        max_verdict_rows,
+        token_cfg.flat_logits,
+        m.logits_fixed[0].?,
+        m.config.vocab_size,
+        m.s,
+        st,
+        gpa,
+        probe,
+    );
+}
 
-    pub fn deinit(d: Drawn) void {
-        switch (d) {
-            .step => |a| _ = mlx.mlx_array_free(a),
-            .sync => {},
-        }
-    }
-};
+pub const Drawn = sample_arena.DrawnWith(@import("step5_drafter.zig").rounds.Verdict);
 
 pub fn draw(m: *Model, st: *State, in: *const Inputs, mix: Mix) !Drawn {
-    const s = m.s;
-    switch (mix.entry) {
-        .step => {
-            const step: sampler.Step = .{ .logits = in.logits, .sampling = in.sampling, .generated = in.generated, .grammar = if (in.masks) |b| b else null };
-            if (!std.meta.eql(step.mix(), mix)) return error.Step5SampleProbeMix;
-            return .{ .step = try sample_arena.kept(st, s, try sampler.sampleStep(std.heap.page_allocator, step, s)) };
-        },
-        .sync => {
-            if (!std.meta.eql(sampler.syncMix(in.sampling, in.generated), mix)) return error.Step5SampleProbeMix;
-            return .{ .sync = try sampler.sampleToken(in.logits, in.sampling, in.generated, s) };
-        },
-        .verdict => return error.Step5SampleProbeMix,
-    }
+    return sample_arena.drawWith(
+        max_verdict_rows,
+        @import("step5_drafter.zig").rounds,
+        error.Step5SampleProbeMix,
+        m.s,
+        st,
+        in,
+        mix,
+    );
+}
+
+/// Maximum verdict rows sized into the narrow sample arena (`verify_rows_max` solo, `p.joined` grouped).
+pub fn sampleRowsMax(m: *const Model, p: *const Plans) u8 {
+    if (p.drafter == null) return 0;
+    const single: usize = @min(@as(usize, @intCast(fwd.verify_rows_max)), max_verdict_rows);
+    const group: usize = if (p.joined > 1 and m.logits_rows >= 2) @min(p.joined, max_verdict_rows) else 0;
+    return @intCast(@max(single, group));
+}
+
+fn recordGroupedVerdicts(m: *Model, p: *Plans, masks: Masks) !void {
+    const d = p.drafter orelse return;
+    if (p.joined < 4 or d.num_layers == 0) return;
+    const cap = @min(p.joined, max_verdict_rows);
+    const v_max = @min(
+        @min(d.num_layers + 1, @as(usize, @intCast(fwd.verify_rows_max))),
+        @min(cap, @as(usize, @intCast(@max(m.logits_rows, 0)))),
+    );
+    try sample_arena.recordGroupedVerdicts(
+        max_verdict_rows,
+        token_cfg,
+        @import("step5_drafter.zig").rounds,
+        m.logits_fixed[0].?,
+        m.config.vocab_size,
+        m.s,
+        p.gpa,
+        &p.narrow,
+        p.alignment,
+        p.guard,
+        cap,
+        v_max,
+        masks,
+    );
 }
 
 fn recordJoinedSamplesPass(
@@ -174,7 +207,8 @@ fn recordJoinedSamplesChecked(m: *Model, p: *Plans, n_rows: usize, masks: Masks,
 
 fn recordJoinedSamples(m: *Model, p: *Plans, masks: Masks) !void {
     if (p.joined < 2 or m.logits_rows < 2) return;
-    const n_rows = @min(@min(p.joined, max_verdict_rows), @as(usize, @intCast(m.logits_rows)));
+    const row_cap: usize = if (p.sample.rows_max >= 2) @as(usize, p.sample.rows_max) else @as(usize, @intCast(m.logits_rows));
+    const n_rows = @min(@min(p.joined, max_verdict_rows), row_cap);
     if (n_rows < 2) return;
     try recordJoinedSamplesChecked(m, p, n_rows, masks, true, false);
     try recordJoinedSamplesChecked(m, p, n_rows, masks, true, true);
@@ -184,11 +218,13 @@ fn recordJoinedSamples(m: *Model, p: *Plans, masks: Masks) !void {
 
 pub fn initCached(m: *Model, p: *Plans, masks: Masks) !void {
     if (m.logits_fixed[0] == null) try m.makeLogitsBlocks();
-    try sample_arena.initState(token_cfg, &p.sample, m.config.vocab_size, m.s, masks, 0);
+    const rows_max = sampleRowsMax(m, p);
+    try sample_arena.initState(token_cfg, &p.sample, m.config.vocab_size, m.s, masks, rows_max);
 }
 
 pub fn record(m: *Model, p: *Plans, masks: Masks) !void {
     if (m.logits_fixed[0] == null) try m.makeLogitsBlocks();
+    const rows_max = sampleRowsMax(m, p);
     try sample_arena.recordEnvelopes(
         max_verdict_rows,
         token_cfg,
@@ -201,9 +237,38 @@ pub fn record(m: *Model, p: *Plans, masks: Masks) !void {
         m.s,
         p.gpa,
         masks,
-        0,
+        rows_max,
         m,
         draw,
     );
+    try recordGroupedVerdicts(m, p, masks);
     try recordJoinedSamples(m, p, masks);
+}
+
+test "step5 sample plan: sampleRowsMax covers solo verify_rows_max and grouped joined rows" {
+    const testing = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var m = step5_model.Model{
+        .gpa = testing.allocator,
+        .config = .{ .num_hidden_layers = 0, .sliding_window = 8, .vocab_size = 256, .hidden_size = 128 },
+        .s = s,
+        .logits_rows = 16,
+    };
+    var p = Plans{
+        .gpa = testing.allocator,
+        .reach = 64,
+        .joined = 16,
+        .kv = .engine_default,
+        .drafter = null,
+    };
+    try testing.expectEqual(@as(u8, 0), sampleRowsMax(&m, &p));
+
+    const dummy_drafter: @import("step5_mtp.zig").Drafter = .{ .gpa = testing.allocator, .num_layers = 3 };
+    p.drafter = &dummy_drafter;
+    try testing.expectEqual(@as(u8, 16), sampleRowsMax(&m, &p));
+
+    p.joined = 0;
+    m.logits_rows = fwd.verify_rows_max;
+    try testing.expectEqual(@as(u8, @intCast(fwd.verify_rows_max)), sampleRowsMax(&m, &p));
 }

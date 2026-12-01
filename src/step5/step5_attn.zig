@@ -1309,6 +1309,7 @@ pub fn slidingRangeQuant(
 /// Sparse DSA GQA attention over per-group packed regions:
 /// `q [T, H_q, D]`, `k, v [N_kv, G, D]` BF16, `packed [G * T, topk + 1]` I32, `counts [G * T]` I32 -> `[T, H_q, D]` BF16.
 pub fn sparseRegions(s: mlx.mlx_stream, q: Arr, k: Arr, v: Arr, packed_regions: Arr, counts: Arr, rsize: c_int, scale: f32) !Arr {
+    if (rsize < 1 or rsize > 16 or @rem(16, rsize) != 0) return error.Step5UnsupportedRegionSize;
     const qs = mlx.getShape(q);
     const ks = mlx.getShape(k);
     const ps = mlx.getShape(packed_regions);
@@ -1337,6 +1338,7 @@ pub fn sparseRegions(s: mlx.mlx_stream, q: Arr, k: Arr, v: Arr, packed_regions: 
 /// In-kernel quantized (`kv8`/`kv6`/`kv4` g64) sparse DSA GQA attention over per-group packed regions.
 /// Reads ONLY the selected region tokens directly from `kv`'s backing buffers (zero full-cache dequantization).
 pub fn sparseRegionsQuant(s: mlx.mlx_stream, q: Arr, kv: QuantKv, packed_regions: Arr, counts: Arr, rsize: c_int, scale: f32) !Arr {
+    if (rsize < 1 or rsize > 16 or @rem(16, rsize) != 0) return error.Step5UnsupportedRegionSize;
     const qs = mlx.getShape(q);
     const ps = mlx.getShape(packed_regions);
     const t = qs[0];

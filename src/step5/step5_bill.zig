@@ -195,9 +195,53 @@ pub fn checkpointCap(config: *const model_mod.ModelConfig, chunk: u64) u64 {
     return bills.launch_state.disk_writer_permit_bytes;
 }
 
+/// Widest verify block for MTP-3: pending token `t1` plus up to 3 drafted tokens.
+pub const max_verify_rows: u64 = 4;
+
+/// Maximum MTP layers supported per request (`step5_mtp.max_layers`).
+pub const max_mtp_layers: u64 = 3;
+
+/// Exact pool-classed bytes of one `MtpRequestState` after `reserve()` (active sliding rings + rollback mark rings +
+/// pending tail `[1, H]` FP32 slots for all `min(num_nextn_predict_layers, max_mtp_layers)` MTP layers).
+/// Returns 0 when `c.num_nextn_predict_layers == 0`.
+pub fn drafterStateBytes(c: *const step5_config.Config, kv_bits: u64) u64 {
+    const n_mtp: u64 = @min(@as(u64, c.num_nextn_predict_layers), max_mtp_layers);
+    if (n_mtp == 0 or c.sliding_window == 0) return 0;
+    const heads: u64 = c.num_attention_groups;
+    const hdim: u64 = c.head_dim;
+    const window: u64 = c.sliding_window;
+    var per_layer_ring: u64 = 0;
+    if (kv_bits >= 16) {
+        per_layer_ring = 2 *| pool_class.poolBytes(@intCast(window * heads * hdim * bf16b));
+    } else {
+        const groups = hdim / kv_group_size;
+        const codes_b = pool_class.poolBytes(@intCast(window * heads * hdim * kv_bits / 8));
+        const sb_b = pool_class.poolBytes(@intCast(window * heads * groups * bf16b));
+        per_layer_ring = 2 *| codes_b +| 4 *| sb_b;
+    }
+    const tail_b = pool_class.poolBytes(@intCast(@as(u64, c.hidden_size) * f32b));
+    // Active ring + mark ring + tail_h + mark_tail_h per MTP layer.
+    return n_mtp *| (2 *| per_layer_ring +| 2 *| tail_b);
+}
+
+/// Pool-classed fixed handover buffers per request when MTP-3 is active (`hidden_fixed [1, H]`,
+/// `verify_hiddens_fixed [4, H]`, and backbone pre-verify `mark_fixed` snapshot).
+pub fn drafterHandoverBytes(c: *const step5_config.Config, kv_bits: u64) u64 {
+    if (c.num_nextn_predict_layers == 0) return 0;
+    const h_one = pool_class.poolBytes(@intCast(@as(u64, c.hidden_size) * f32b));
+    const h_verify = pool_class.poolBytes(@intCast(max_verify_rows * @as(u64, c.hidden_size) * f32b));
+    return h_one +| h_verify +| stateBytes(c, kv_bits, 0);
+}
+
 /// Closed-form static-ledger request terms from `step5_config.Config` alone (zero MLX dependency).
 /// `joined` is the load's joined-row cap (at least 1); `copy_cap` is the SSD write-through permit (0 when off).
 pub fn ledgerTermsFor(c: *const step5_config.Config, kv_bits: u64, joined: u64, copy_cap: u64) Terms {
+    return ledgerTermsForWithMtp(c, kv_bits, joined, copy_cap, false);
+}
+
+/// Closed-form static-ledger request terms, including MTP-3 per-request sliding rings, handover buffers,
+/// verify rollback mark, and verify-width logits when `mtp_on` is true.
+pub fn ledgerTermsForWithMtp(c: *const step5_config.Config, kv_bits: u64, joined: u64, copy_cap: u64, mtp_on: bool) Terms {
     const full: u64 = c.fullLayerCount();
     const sparse: u64 = c.sparseLayerCount();
     const raw_rate = stateBytesPerToken(c, kv_bits);
@@ -211,10 +255,16 @@ pub fn ledgerTermsFor(c: *const step5_config.Config, kv_bits: u64, joined: u64, 
         0;
     const store_bufs = full *| kvBufsPerLayer(kv_bits) +| sparse;
     const floors = heldRate(kv_floor_raw) +| heldRate(summary_floor_raw) +| store_bufs *| pool_class.page_bytes;
+    const mtp_active = mtp_on and c.num_nextn_predict_layers > 0;
+    const logits_rows = if (mtp_active) @max(joined, max_verify_rows) else joined;
+    const mtp_fixed = if (mtp_active)
+        drafterStateBytes(c, kv_bits) +| drafterHandoverBytes(c, kv_bits) +| rate *| max_verify_rows
+    else
+        0;
 
     return .{
         .per_token = rate,
-        .fixed = stateBytes(c, kv_bits, 0) +| floors +| logitsBytes(c, joined),
+        .fixed = stateBytes(c, kv_bits, 0) +| floors +| logitsBytes(c, logits_rows) +| mtp_fixed,
         .points = pointsBytes(c, kv_bits),
         .copy_cap = copy_cap,
     };
@@ -223,7 +273,8 @@ pub fn ledgerTermsFor(c: *const step5_config.Config, kv_bits: u64, joined: u64, 
 /// `arch.bill` hook called by `bills.ledgerTermsAt`: closed-form static-ledger terms for Step-5.
 pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) ?Terms {
     const c = config.step5 orelse return null;
-    return ledgerTermsFor(&c, kv_bits, joinedRowsCap(config), checkpointCap(config, chunk));
+    const mtp_on = config.stream_mtp_head and c.num_nextn_predict_layers > 0;
+    return ledgerTermsForWithMtp(&c, kv_bits, joinedRowsCap(config), checkpointCap(config, chunk), mtp_on);
 }
 
 const testing = std.testing;

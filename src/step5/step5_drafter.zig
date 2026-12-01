@@ -1,16 +1,9 @@
-//! Step-5-Preview MTP-3 drafter slot (`arch/drafter.zig` + `drafter_round.Rounds(Hooks)`).
+//! Step-5 MTP-3 drafter slot (`arch/drafter.zig` + `drafter_round.Rounds(Hooks)`).
 //!
 //! A round drafts `1..=3` tokens sequentially through `step5_mtp.Drafter` (layers `92..94` on release),
-//! verifies `[t1, drafts...]` through the backbone with a pre-verify mark (`Model.mark` / `Model.markSpan`),
-//! and keeps the first `1 + accepted` rows by rolling back to the mark and replaying the kept rows (`Model.rollbackTo`).
-//!
-//! Integration hooks (picked up automatically via comptime `@hasField` / `@hasDecl` once wired into `step5_model.zig`
-//! and `step5_plan.zig`, while compiling standalone right now against Phase 1 `step5_model.zig`):
-//! - `step5_model.Request.verify: ?step5_state.Verify`
-//! - `step5_model.Request.mtp_state: step5_mtp.MtpRequestState`
-//! - `step5_model.Request.last_hidden: ?mlx.mlx_array` (un-normed FP32 residual before `model.norm`)
-//! - `step5_model.Model.{keep_hidden, dropHidden, hasHandover, takeVerifyHiddens, markSpan, keepRowsApplies, keepRows}`
-//! - `step5_plan.{runDraftLimit, runDraftBatch}`
+//! verifies `[t1, drafts...]` through the backbone with a pre-verify mark (`Model.markSpan`),
+//! keeps the first `1 + accepted` rows via `Model.rollbackTo` replay when `keep < v.n`,
+//! and advances per-request `MtpRequestState` on the verified target residuals via `step5_plan.runSyncCommitted`.
 const mlx = @import("../mlx.zig");
 const trunk_mod = @import("../trunk.zig");
 const spec_types = @import("../spec_types.zig");
@@ -61,26 +54,15 @@ pub fn draftBatch(
     const d = &(st.drafter orelse return error.Step5MtpMissing);
     const n = ctxs.len;
     if (n == 0 or n > step5_mtp.max_batch_slots or t1s.len != n or out.len != n) return error.Step5RowsWidth;
+    const cap = @min(max_drafts, d.num_layers);
 
-    if (comptime @hasDecl(step5_plan, "runDraftBatch")) {
-        var reqs: [step5_mtp.max_batch_slots]*step5_model.Request = undefined;
-        for (ctxs, 0..) |ctx, i| {
-            const req = step5_state.requestOf(ctx) orelse return error.Step5NoRequest;
-            if (req.pos != ctx.cache.step) return error.Step5CachePositionMismatch;
-            reqs[i] = req;
-        }
-        return step5_plan.runDraftBatch(m, d, reqs[0..n], t1s, max_drafts, out);
-    }
-
-    var mtp_states: [step5_mtp.max_batch_slots]*step5_mtp.MtpRequestState = undefined;
-    var h_targets: [step5_mtp.max_batch_slots]mlx.mlx_array = undefined;
+    var reqs: [step5_mtp.max_batch_slots]*step5_model.Request = undefined;
     for (ctxs, 0..) |ctx, i| {
-        const req = step5_state.requestOf(ctx) orelse &m.own;
+        const req = step5_state.requestOf(ctx) orelse return error.Step5NoRequest;
         if (req.pos != ctx.cache.step) return error.Step5CachePositionMismatch;
-        mtp_states[i] = try ensureMtpState(st, m, ctx, req);
-        h_targets[i] = handoverHidden(st, req) orelse return error.Step5MtpNoHandover;
+        reqs[i] = req;
     }
-    return d.draftBatch(m, mtp_states[0..n], t1s, h_targets[0..n], max_drafts, out);
+    return step5_plan.runDraftBatch(m, d, reqs[0..n], t1s, cap, out);
 }
 
 pub fn beginGroupVerify(xfm: *Trunk, ctx: *ForwardCtx, ids: []const u32) !void {
@@ -91,15 +73,17 @@ pub fn beginGroupVerify(xfm: *Trunk, ctx: *ForwardCtx, ids: []const u32) !void {
     const r = m.req();
     if (r.pos != ctx.cache.step) return error.Step5CachePositionMismatch;
     if (ids.len == 0 or ids.len > max_rows) return error.SpecDecodeUnsupported;
-    const v_slot = verifySlot(st, r);
-    if (v_slot.* != null) return error.Step5VerifyOpen;
+    if (r.verify != null) return error.Step5VerifyOpen;
+    if (r.needsReserve(r.pos + ids.len)) {
+        try m.reserveFor(@max(ctx.cache.end_tokens, @max(r.reach, r.pos + ids.len)));
+    }
     var v: step5_state.Verify = .{
-        .mark = if (ids.len > 1) try markForSpan(m, ids.len) else null,
+        .mark = if (ids.len > 1) try m.markSpan(ids.len) else null,
         .ids = @splat(0),
         .n = ids.len,
     };
     @memcpy(v.ids[0..ids.len], ids);
-    v_slot.* = v;
+    r.verify = v;
 }
 
 pub fn finishGroupVerify(xfm: *Trunk, ctx: *ForwardCtx, accepted: usize) !void {
@@ -134,12 +118,7 @@ pub const Hooks = struct {
         const r = m.req();
         if (r.pos != ctx.cache.step) return error.Step5CachePositionMismatch;
         const max_d: usize = if (limit) |l| @min(@as(usize, l), d.num_layers) else d.num_layers;
-        if (comptime @hasDecl(step5_plan, "runDraftLimit")) {
-            return step5_plan.runDraftLimit(m, d, t1, max_d);
-        }
-        const mtp_st = try ensureMtpState(st, m, ctx, r);
-        const h_target = handoverHidden(st, r);
-        return d.draftBlock(m, mtp_st, t1, h_target, max_d);
+        return step5_plan.runDraftLimit(m, d, t1, max_d);
     }
 
     /// Advances the request by `ids` (`[t1, drafts...]`) with a mark before them, which `finish` returns to;
@@ -152,15 +131,19 @@ pub const Hooks = struct {
         const r = m.req();
         if (r.pos != ctx.cache.step) return error.Step5CachePositionMismatch;
         if (ids.len == 0 or ids.len > max_rows) return error.SpecDecodeUnsupported;
-        const v_slot = verifySlot(st, r);
-        if (v_slot.* != null) return error.Step5VerifyOpen;
+        if (r.verify != null) return error.Step5VerifyOpen;
+        if (r.needsReserve(r.pos + ids.len)) {
+            try m.reserveFor(@max(ctx.cache.end_tokens, @max(r.reach, r.pos + ids.len)));
+        }
         var v: step5_state.Verify = .{
-            .mark = if (ids.len > 1) try markForSpan(m, ids.len) else null,
+            .mark = if (ids.len > 1) try m.markSpan(ids.len) else null,
             .ids = @splat(0),
             .n = ids.len,
         };
-        errdefer if (v.mark) |*mk| m.dropMark(mk);
         @memcpy(v.ids[0..ids.len], ids);
+        // Set `r.verify` BEFORE running `forwardSplicedServed` so `r.mtp_state` is preserved during verify.
+        r.verify = v;
+        errdefer step5_state.dropVerifyReq(m, r, false);
         if (xfm.expert_stream) |engine| engine.beginForward();
         defer if (xfm.expert_stream) |engine| engine.finishForward(ids.len);
         const logits = try step5_plan.run(m, ids, null, .all);
@@ -168,53 +151,15 @@ pub const Hooks = struct {
         var out = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(out);
         try mlx.check(mlx.mlx_reshape(&out, logits, &[_]c_int{ 1, @intCast(ids.len), mlx.getShape(logits)[1] }, 3, xfm.s));
-        v_slot.* = v;
         ctx.cache.step = r.pos;
         return out;
-    }
-
-    pub fn verifyPlain(xfm: *Trunk, ctx: *ForwardCtx, id: u32) !mlx.mlx_array {
-        const st = &xfm.arch_state.step5;
-        const m = st.model orelse return error.Step5ModelMissing;
-        const scope = m.enterForward(step5_state.requestOf(ctx));
-        defer scope.endForward();
-        const r = m.req();
-        if (r.pos != ctx.cache.step) return error.Step5CachePositionMismatch;
-        const v_slot = verifySlot(st, r);
-        if (v_slot.* != null) return error.Step5VerifyOpen;
-        var v: step5_state.Verify = .{ .mark = null, .ids = @splat(0), .n = 1 };
-        v.ids[0] = id;
-        const was_keep = setModelKeepHidden(m, false);
-        defer _ = setModelKeepHidden(m, was_keep);
-        dropModelHidden(st, m);
-        if (xfm.expert_stream) |engine| engine.beginForward();
-        defer if (xfm.expert_stream) |engine| engine.finishForward(1);
-        const logits = try step5_plan.run(m, &.{id}, null, .last);
-        defer _ = mlx.mlx_array_free(logits);
-        var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_reshape(&out, logits, &[_]c_int{ 1, 1, mlx.getShape(logits)[1] }, 3, xfm.s));
-        v_slot.* = v;
-        ctx.cache.step = r.pos;
-        return out;
-    }
-
-    pub fn setPlainKeepHidden(xfm: *Trunk, keep: bool) bool {
-        const st = &xfm.arch_state.step5;
-        const m = st.model orelse return false;
-        const was = setModelKeepHidden(m, keep);
-        if (!keep and (!m.serves_requests or m.bound != null)) dropModelHidden(st, m);
-        return was;
     }
 
     pub fn hasHandover(xfm: *Trunk, ctx: *ForwardCtx) bool {
         const st = &xfm.arch_state.step5;
         const m = st.model orelse return false;
         const r = step5_state.requestOf(ctx) orelse &m.own;
-        if (comptime @hasDecl(step5_model.Model, "hasHandover")) return m.hasHandover(r);
-        if (handoverHidden(st, r) != null) return true;
-        if (step5_state.mtpStateOf(st, ctx)) |ms| return ms.has_tail[0];
-        return false;
+        return m.hasHandover(r);
     }
 
     /// The round failed between `verify` and `finish`: drops the open verify mark and resets the request + MTP state.
@@ -223,49 +168,35 @@ pub const Hooks = struct {
         const m = st.model orelse return;
         const scope = m.enterForward(step5_state.requestOf(ctx));
         defer scope.endForward();
-        step5_state.dropVerifyReq(m, st, m.req(), true);
-        if (step5_state.mtpStateOf(st, ctx)) |ms| ms.reset();
+        step5_state.dropVerifyReq(m, m.req(), true);
         ctx.cache.step = 0;
     }
 
     /// Keeps the first `accepted + 1` rows of the open verify: rolls back past rejected drafts, replays kept rows,
-    /// and catches up `MtpRequestState` when target verify hiddens are available.
+    /// and catches up `MtpRequestState` on the verified target hiddens.
     pub fn finish(xfm: *Trunk, ctx: *ForwardCtx, accepted: usize) !void {
         const st = &xfm.arch_state.step5;
         const m = st.model orelse return error.Step5ModelMissing;
         const scope = m.enterForward(step5_state.requestOf(ctx));
         defer scope.endForward();
         const r = m.req();
-        const v_slot = verifySlot(st, r);
-        const v = if (v_slot.*) |*vp| vp else return error.Step5VerifyNotOpen;
+        const v = if (r.verify) |*vp| vp else return error.Step5VerifyNotOpen;
         const keep = 1 + accepted;
         if (keep > v.n) return error.SpecDecodeUnsupported;
         if (keep < v.n) {
-            if (comptime @hasDecl(step5_model.Model, "keepRowsApplies") and @hasDecl(step5_model.Model, "keepRows")) {
-                if (Hooks.widthExact(xfm) and m.keepRowsApplies(&v.mark.?, keep)) {
-                    try m.keepRows(&v.mark.?, keep);
-                } else {
-                    if (xfm.expert_stream) |engine| engine.beginForward();
-                    defer if (xfm.expert_stream) |engine| engine.finishForward(keep);
-                    try m.rollbackTo(&v.mark.?, v.ids[0..keep]);
-                }
-            } else {
-                if (xfm.expert_stream) |engine| engine.beginForward();
-                defer if (xfm.expert_stream) |engine| engine.finishForward(keep);
-                try m.rollbackTo(&v.mark.?, v.ids[0..keep]);
-            }
+            if (xfm.expert_stream) |engine| engine.beginForward();
+            defer if (xfm.expert_stream) |engine| engine.finishForward(keep);
+            try m.rollbackTo(&v.mark.?, v.ids[0..keep]);
         }
-        var done = v_slot.*.?;
-        v_slot.* = null;
+        var done = r.verify.?;
+        r.verify = null;
         if (done.mark) |*mk| m.dropMark(mk);
 
-        if (comptime @hasDecl(step5_model.Model, "takeVerifyHiddens")) {
-            if (st.drafter) |*d| if (m.takeVerifyHiddens(r, keep)) |vh| {
-                defer _ = mlx.mlx_array_free(vh);
-                const mtp_st = try ensureMtpState(st, m, ctx, r);
-                try mtp_st.syncCommitted(d, m, done.ids[0..keep], vh);
-            };
-        }
+        if (st.drafter) |*d| if (m.takeVerifyHiddens(r, keep)) |vh| {
+            defer _ = mlx.mlx_array_free(vh);
+            const mtp_st = try m.ensureMtpState(r, d.num_layers);
+            try step5_plan.runSyncCommitted(m, d, mtp_st, done.ids[0..keep], vh);
+        };
         ctx.cache.step = r.pos;
     }
 
@@ -285,7 +216,8 @@ pub const Hooks = struct {
     pub fn sampledDraws(sampling: sampler.SamplingParams, logits: mlx.mlx_array, rows: usize, s: mlx.mlx_stream) !mlx.mlx_array {
         const host = mlx.engine.enter(s);
         defer host.end();
-        if (rows > max_rows or !host.own) return error.SpecDecodeUnsupported;
+        const max_v = @import("step5_sample_plan.zig").max_verdict_rows;
+        if (rows == 0 or rows > max_v or !host.own) return error.SpecDecodeUnsupported;
         var masked = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(masked);
         if (sampling.suppress_mask) |mk| try sampler.applySuppressMask(&masked, logits, mk, s);
@@ -323,55 +255,3 @@ pub const Hooks = struct {
 pub const rounds = drafter_round.Rounds(Hooks);
 pub const drafter_rounds = rounds;
 pub const nextDrafterRound = rounds.nextDrafterRound;
-
-// ── Integration Hook Bridges ─────────────────────────────────────────────────────────────────────
-
-fn verifySlot(st: *step5_state.State, r: *step5_model.Request) *?step5_state.Verify {
-    if (comptime @hasField(step5_model.Request, "verify")) return &r.verify;
-    return &st.verify;
-}
-
-fn handoverHidden(st: *const step5_state.State, r: *const step5_model.Request) ?mlx.mlx_array {
-    if (comptime @hasField(step5_model.Request, "last_hidden")) return r.last_hidden;
-    return st.last_hidden;
-}
-
-fn ensureMtpState(
-    st: *step5_state.State,
-    m: *step5_model.Model,
-    ctx: *const ForwardCtx,
-    r: *step5_model.Request,
-) !*step5_mtp.MtpRequestState {
-    if (comptime @hasField(step5_model.Request, "mtp_state")) return &r.mtp_state;
-    if (step5_state.mtpOf(ctx)) |ms| return ms;
-    const d = &(st.drafter orelse return error.Step5MtpMissing);
-    if (st.mtp_own == null) {
-        st.mtp_own = d.newState(m.config, r.kv);
-    }
-    return &st.mtp_own.?;
-}
-
-fn markForSpan(m: *step5_model.Model, span: usize) !step5_model.Model.Mark {
-    if (comptime @hasDecl(step5_model.Model, "markSpan")) return m.markSpan(span);
-    return m.mark();
-}
-
-fn setModelKeepHidden(m: *step5_model.Model, keep: bool) bool {
-    if (comptime @hasField(step5_model.Model, "keep_hidden")) {
-        const was = m.keep_hidden;
-        m.keep_hidden = keep;
-        return was;
-    }
-    return false;
-}
-
-fn dropModelHidden(st: *step5_state.State, m: *step5_model.Model) void {
-    if (comptime @hasDecl(step5_model.Model, "dropHidden")) {
-        m.dropHidden();
-        return;
-    }
-    if (st.last_hidden) |h| {
-        _ = mlx.mlx_array_free(h);
-        st.last_hidden = null;
-    }
-}

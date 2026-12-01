@@ -198,6 +198,19 @@ pub const MtpRequestState = struct {
         }
     }
 
+    /// Dry-mode state setup for D97 `step5_plan` probes: reserves rings/tails and positions every layer at `pos -| (k + 1)`.
+    pub fn dryState(self: *MtpRequestState, pos: usize, s: mlx.mlx_stream) !void {
+        if (!mlx.engine.dryOn()) return error.Step5DryStateNotDry;
+        self.reset();
+        errdefer self.reset();
+        try self.reserve(s);
+        self.committed_pos = pos;
+        for (0..self.num_layers) |k| {
+            self.layers[k].sliding.pos = pos -| (k + 1);
+            self.has_tail[k] = pos > k;
+        }
+    }
+
     /// Exact pool-classed bytes currently held across all active rings, mark rings, and tail hidden slots.
     pub fn residentBytes(self: *const MtpRequestState) u64 {
         var total: u64 = 0;
@@ -298,32 +311,58 @@ pub const MtpRequestState = struct {
         }
 
         for (0..n_use) |k| {
-            var ok: Ops = .{ .s = m.s };
-            defer ok.deinit();
-
-            const stream_h: Arr = if (self.has_tail[k])
-                try ok.concat(&.{ self.tail_h[k].?, cur_h }, 0)
-            else
-                cur_h;
-            const stream_len: usize = @intCast(mlx.getShape(stream_h)[0]);
-            if (stream_len == 0) break;
-
-            // Last row awaits future token t_{p_new}; save into `tail_h[k]` in place.
-            const new_tail = try ok.slice(stream_h, 0, ci(stream_len - 1), ci(stream_len));
-            try step5_store.writeFixed(&self.tail_h[k], new_tail, &h_shape, m.s);
-            self.has_tail[k] = true;
-
+            const cur_len: usize = @intCast(mlx.getShape(cur_h)[0]);
+            if (cur_len == 0) break;
+            const stream_len: usize = cur_len + @as(usize, @intFromBool(self.has_tail[k]));
             const run_len = stream_len - 1;
-            if (run_len == 0) break;
 
-            const s0 = self.layers[k].sliding.pos;
-            const tok_start = (s0 + k + 1) - p_old;
-            if (tok_start + run_len != n) return error.Step5MtpPositionMismatch;
-            const step_ids = ids[tok_start .. tok_start + run_len];
-            const step_h = try ok.slice(stream_h, 0, 0, ci(run_len));
+            var next_h: Arr = none;
+            errdefer if (next_h.ctx != null) {
+                _ = mlx.mlx_array_free(next_h);
+            };
+            if (run_len > 0) {
+                var ok: Ops = .{ .s = m.s };
+                defer ok.deinit();
+                const step_h: Arr = if (self.has_tail[k]) blk: {
+                    if (cur_len == 1) break :blk self.tail_h[k].?;
+                    const prefix = try ok.slice(cur_h, 0, 0, ci(cur_len - 1));
+                    break :blk try ok.concat(&.{ self.tail_h[k].?, prefix }, 0);
+                } else try ok.slice(cur_h, 0, 0, ci(cur_len - 1));
 
-            const out_h = try drafter.forwardLayerStep(&ok, m, k, step_ids, step_h, &self.layers[k], s0);
-            const next_h = try ok.result(out_h);
+                const s0 = self.layers[k].sliding.pos;
+                const tok_start = (s0 + k + 1) - p_old;
+                if (tok_start + run_len != n) return error.Step5MtpPositionMismatch;
+                const step_ids = ids[tok_start .. tok_start + run_len];
+
+                const out_h = try drafter.forwardLayerStep(&ok, m, k, step_ids, step_h, &self.layers[k], s0);
+                if (k + 1 < n_use) {
+                    try mlx.check(mlx.mlx_array_eval(out_h));
+                    next_h = try ok.result(out_h);
+                } else if (!mlx.engine.isStream(m.s)) {
+                    var eval_buf: [6]Arr = undefined;
+                    var en: usize = 0;
+                    for (slidingBlocks(&self.layers[k].sliding)) |opt| if (opt) |b| {
+                        eval_buf[en] = b;
+                        en += 1;
+                    };
+                    if (en > 0) {
+                        const vec = mlx.mlx_vector_array_new_data(&eval_buf, en);
+                        defer _ = mlx.mlx_vector_array_free(vec);
+                        try mlx.check(mlx.mlx_eval(vec));
+                    }
+                }
+            }
+
+            // `ok` has dropped every reference to old `tail_h[k]`: overwrite `tail_h[k]` in place with last row of `cur_h`.
+            {
+                var ot: Ops = .{ .s = m.s };
+                defer ot.deinit();
+                const new_tail = if (cur_len == 1) cur_h else try ot.slice(cur_h, 0, ci(cur_len - 1), ci(cur_len));
+                try step5_store.writeFixed(&self.tail_h[k], new_tail, &h_shape, m.s);
+                self.has_tail[k] = true;
+            }
+
+            if (run_len == 0 or k + 1 == n_use) break;
             _ = mlx.mlx_array_free(cur_h);
             cur_h = next_h;
         }
@@ -479,7 +518,7 @@ pub const Drafter = struct {
         return MtpRequestState.init(cfg, self.num_layers, kv_cfg);
     }
 
-    /// Warms every MTP kernel path (syncCommitted + draftBlock across all layers) on a throwaway state.
+    /// Warms every MTP kernel path (syncCommitted + draftBlock + draftBatch across all layers) on throwaway states.
     pub fn warmKernels(self: *const Drafter, m: *step5_model.Model, kv_cfg: kv_quant.KVQuantConfig) !void {
         var st = self.newState(m.config, kv_cfg);
         defer st.deinit();
@@ -495,6 +534,18 @@ pub const Drafter = struct {
         const h_last = try o.zeros(&.{ 1, ci(m.config.hidden_size) }, .float32);
         var draft = try self.draftBlock(m, &st, 0, h_last, self.num_layers);
         draft.deinit();
+
+        // Warm batched draft (`draftBatch`) for 2 concurrent slots so grouped speculative rounds compile zero late kernels.
+        var st2 = self.newState(m.config, kv_cfg);
+        defer st2.deinit();
+        try st2.reserve(m.s);
+        try st2.syncCommitted(self, m, &ids, h_hist);
+        var states = [_]*MtpRequestState{ &st, &st2 };
+        const t1s = [_]u32{ 0, 1 % m.config.vocab_size };
+        const h_targets = [_]Arr{ h_last, h_last };
+        var batch_out: [2]Draft = undefined;
+        try self.draftBatch(m, &states, &t1s, &h_targets, self.num_layers, &batch_out);
+        for (&batch_out) |*b| b.deinit();
     }
 
     fn loadLin(
@@ -628,38 +679,42 @@ pub const Drafter = struct {
         };
 
         for (0..n_draft) |k| {
-            var ok: Ops = .{ .s = m.s };
-            defer ok.deinit();
-
-            const step_h: Arr = if (k > 0 and state.has_tail[k])
-                try ok.concat(&.{ state.tail_h[k].?, prev_rows }, 0)
-            else
-                prev_rows;
-            const r: usize = @intCast(mlx.getShape(step_h)[0]);
-            const step_ids = ids_out[k + 1 - r .. k + 1];
-
+            const prev_len: usize = @intCast(mlx.getShape(prev_rows)[0]);
+            const r: usize = prev_len + @as(usize, @intFromBool(k > 0 and state.has_tail[k]));
             const sl = &state.layers[k].sliding;
             const pos0 = sl.pos;
+            // Capture BEFORE `ok` so `defer ok.deinit()` releases every ref to `sl` BEFORE `save.restore` writes in place!
             var save = try RingTailSave.capture(sl, r, m.s);
             defer save.restore(sl, m.s);
+            {
+                var ok: Ops = .{ .s = m.s };
+                defer ok.deinit();
 
-            const h_k = try self.forwardLayerStep(&ok, m, k, step_ids, step_h, &state.layers[k], pos0);
-            const h_last = if (r > 1) try ok.slice(h_k, 0, ci(r - 1), ci(r)) else h_k;
-            const logits = try self.computeLogits(&ok, m, k, h_last);
+                const step_h: Arr = if (k > 0 and state.has_tail[k])
+                    try ok.concat(&.{ state.tail_h[k].?, prev_rows }, 0)
+                else
+                    prev_rows;
+                const step_ids = ids_out[k + 1 - r .. k + 1];
 
-            const pick = try argmaxAndConf(&ok, logits, m.config.vocab_size);
-            ids_out[k + 1] = pick.id;
-            conf_out[k] = pick.conf;
+                const h_k = try self.forwardLayerStep(&ok, m, k, step_ids, step_h, &state.layers[k], pos0);
+                const h_last = if (r > 1) try ok.slice(h_k, 0, ci(r - 1), ci(r)) else h_k;
+                const logits = try self.computeLogits(&ok, m, k, h_last);
 
-            if (captures) |caps| if (k < caps.len) {
-                caps[k].hidden = try ok.result(h_last);
-                caps[k].logits = try ok.result(logits);
-            };
+                const pick = try argmaxAndConf(&ok, logits, m.config.vocab_size);
+                ids_out[k + 1] = pick.id;
+                conf_out[k] = pick.conf;
 
-            if (k + 1 < n_draft) {
-                const next_prev = try ok.result(h_k);
-                _ = mlx.mlx_array_free(prev_rows);
-                prev_rows = next_prev;
+                if (captures) |caps| if (k < caps.len) {
+                    caps[k].hidden = try ok.result(h_last);
+                    caps[k].logits = try ok.result(logits);
+                };
+
+                if (k + 1 < n_draft) {
+                    try mlx.check(mlx.mlx_array_eval(h_k));
+                    const next_prev = try ok.result(h_k);
+                    _ = mlx.mlx_array_free(prev_rows);
+                    prev_rows = next_prev;
+                }
             }
         }
 
@@ -944,27 +999,9 @@ pub const Drafter = struct {
 
 // ── Exact Billing Helpers (step5_bill.zig / step5_load.zig) ──────────────────────────────────────
 
-/// Exact pool-classed bytes of one `MtpRequestState` after `reserve()` (active sliding rings + rollback mark rings +
-/// pending tail `[1, H]` FP32 slots for all `min(num_nextn_predict_layers, max_layers)` MTP layers).
-/// Returns 0 when `c.num_nextn_predict_layers == 0`.
+/// Exact pool-classed bytes of one `MtpRequestState` after `reserve()` (delegates to MLX-free `step5_bill`).
 pub fn drafterStateBytes(c: *const step5_config.Config, kv_bits: u64) u64 {
-    const n_mtp: u64 = @min(@as(u64, c.num_nextn_predict_layers), max_layers);
-    if (n_mtp == 0 or c.sliding_window == 0) return 0;
-    const heads: u64 = c.num_attention_groups;
-    const hdim: u64 = c.head_dim;
-    const window: u64 = c.sliding_window;
-    var per_layer_ring: u64 = 0;
-    if (kv_bits >= 16) {
-        per_layer_ring = 2 *| pool_class.poolBytes(@intCast(window * heads * hdim * bf16b));
-    } else {
-        const groups = hdim / kv_group_size;
-        const codes_b = pool_class.poolBytes(@intCast(window * heads * hdim * kv_bits / 8));
-        const sb_b = pool_class.poolBytes(@intCast(window * heads * groups * bf16b));
-        per_layer_ring = 2 *| codes_b +| 4 *| sb_b;
-    }
-    const tail_b = pool_class.poolBytes(@intCast(@as(u64, c.hidden_size) * f32b));
-    // Active ring + mark ring + tail_h + mark_tail_h per MTP layer.
-    return n_mtp *| (2 *| per_layer_ring +| 2 *| tail_b);
+    return @import("step5_bill.zig").drafterStateBytes(c, kv_bits);
 }
 
 /// Exact stored weight bytes of all MTP layers present in `w` (detects MTP layer indices via `eh_proj.{weight,trellis}`,
@@ -1045,6 +1082,24 @@ const RingTailSave = struct {
             out.part1[i] = try copyRows(b, start_slot, start_slot + first, cols, s);
             if (rem > 0) out.part2[i] = try copyRows(b, 0, rem, cols, s);
         }
+        // Materialize saved slices before `forwardLayerStep` overwrites `sl` in place so `sl` remains sole.
+        var eval_buf: [12]Arr = undefined;
+        var en: usize = 0;
+        for (0..6) |i| {
+            if (out.part1[i]) |a| {
+                eval_buf[en] = a;
+                en += 1;
+            }
+            if (out.part2[i]) |a| {
+                eval_buf[en] = a;
+                en += 1;
+            }
+        }
+        if (en > 0) {
+            const vec = mlx.mlx_vector_array_new_data(&eval_buf, en);
+            defer _ = mlx.mlx_vector_array_free(vec);
+            try mlx.check(mlx.mlx_eval(vec));
+        }
         return out;
     }
 
@@ -1055,12 +1110,13 @@ const RingTailSave = struct {
             for (0..6) |i| {
                 const dst_slot = dsts[i];
                 const full = dst_slot.* orelse continue;
-                const sh = mlx.getShape(full);
+                const sh_ref = mlx.getShape(full);
+                const sh = [2]c_int{ sh_ref[0], sh_ref[1] };
                 if (self.part1[i]) |p1| {
-                    step5_store.writeFixedAt(dst_slot, p1, self.start_slot, sh, s) catch {};
+                    step5_store.writeFixedAt(dst_slot, p1, self.start_slot, &sh, s) catch {};
                 }
                 if (self.part2[i]) |p2| {
-                    step5_store.writeFixedAt(dst_slot, p2, 0, sh, s) catch {};
+                    step5_store.writeFixedAt(dst_slot, p2, 0, &sh, s) catch {};
                 }
             }
         }
@@ -1080,7 +1136,8 @@ fn copyRows(b: Arr, row0: usize, row1: usize, cols: c_int, s: mlx.mlx_stream) !A
     try mlx.check(mlx.mlx_slice(&view, b, &[_]c_int{ ci(row0), 0 }, 2, &[_]c_int{ ci(row1), cols }, 2, &[_]c_int{ 1, 1 }, 2, s));
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_copy(&out, view, s));
+    // Cooler's `mlx_copy` is a zero-copy share; `copyOwned` makes an independent copy so `b` stays sole and uncorrupted.
+    try mlx.check(if (mlx.engine.isOurs(view)) mlx.engine.copyOwned(&out, view) else mlx.mlx_copy(&out, view, s));
     return out;
 }
 

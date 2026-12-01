@@ -13,7 +13,7 @@ const ModelConfig = model.ModelConfig;
 
 const pad_prefix = @import("sushi_exl3").group_layout.pad_prefix;
 
-const Keep = struct { config: *const ModelConfig, vision: bool, unknown: usize = 0 };
+const Keep = struct { config: *const ModelConfig, vision: bool, mtp: bool, unknown: usize = 0 };
 
 fn isTransientEntry(entry: *const catalog_mod.TensorEntry, k: *Keep) bool {
     if (!k.config.expert_streaming and std.mem.indexOf(u8, entry.name, ".mlp.switch_mlp.") != null) return true;
@@ -40,7 +40,7 @@ pub fn entryHeldBytes(entry: *const catalog_mod.TensorEntry) u64 {
 }
 
 pub fn weightsFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool) !model.Weights {
-    var k: Keep = .{ .config = config, .vision = load_vision and config.has_vision };
+    var k: Keep = .{ .config = config, .vision = load_vision and config.has_vision, .mtp = @import("arch.zig").drafterOn(config) };
     var w = try weights_where.loadWhereFromCatalogWithTransient("step5", allocator, catalog, &k, keeps, isTransientEntry);
     errdefer w.deinit();
     if (k.unknown > 0) return error.Step5TensorUnknown;
@@ -58,8 +58,8 @@ pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, 
 
 /// The stored bytes `weights` holds, computed purely in memory from `catalog` (zero syscalls).
 pub fn residentLoadBytesFromCatalog(catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !u64 {
-    _ = mtp_on;
-    var k: Keep = .{ .config = config, .vision = load_vision and config.has_vision };
+    const c = config.step5 orelse return error.Step5ConfigMissing;
+    var k: Keep = .{ .config = config, .vision = load_vision and config.has_vision, .mtp = mtp_on and c.num_nextn_predict_layers > 0 };
     var total: u64 = 0;
     var embed_bank = false;
     var matched_shards: usize = 0;
@@ -94,18 +94,44 @@ fn embedCacheBytes(config: *const ModelConfig, embed_bank: bool) u64 {
 }
 
 fn keeps(key: []const u8, k: *Keep) bool {
-    return kept(&k.config.step5.?, k.config.expert_streaming, k.vision, key) catch {
+    return keptWith(&k.config.step5.?, k.config.expert_streaming, k.vision, k.mtp, key) catch {
         log.err("step5_vl: the pack holds {s}, a tensor the release does not ship\n", .{key});
         k.unknown += 1;
         return false;
     };
 }
 
+/// Whether `catalog` ships Step-5 MTP layers (`eh_proj.{weight,trellis}` exists only on MTP layers).
+pub fn shipsHeadFromCatalog(catalog: *const CheckpointCatalog) bool {
+    for (catalog.tensors) |*entry| {
+        if (std.mem.endsWith(u8, entry.name, ".eh_proj.weight") or std.mem.endsWith(u8, entry.name, ".eh_proj.trellis")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether the pack in `model_dir` ships Step-5 MTP weights (handles both indexed multi-shard packs and single-file fixtures).
+pub fn shipsHead(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) bool {
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| return shipsHeadFromCatalog(cat);
+    var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return false;
+    defer dir.close(io);
+    if (dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 << 20))) |raw| {
+        defer allocator.free(raw);
+        return std.mem.indexOf(u8, raw, ".eh_proj.weight\"") != null or std.mem.indexOf(u8, raw, ".eh_proj.trellis\"") != null;
+    } else |_| {}
+    var cat = CheckpointCatalog.open(allocator, io, model_dir) catch return false;
+    defer cat.deinit();
+    return shipsHeadFromCatalog(&cat);
+}
+
 /// Pure in-memory streamed resident split over `catalog` (zero syscalls).
 pub fn streamedSplitFromCatalog(catalog: *const CheckpointCatalog, config: *const ModelConfig) !model.ResidentSplit {
     const c = &config.step5.?;
     const want_vision = config.has_vision;
+    const want_mtp = c.num_nextn_predict_layers > 0;
     var trunk: u64 = 0;
+    var mtp: u64 = 0;
     var vision_bytes: u64 = 0;
     var embed_bank = false;
     var unknown: usize = 0;
@@ -123,8 +149,9 @@ pub fn streamedSplitFromCatalog(catalog: *const CheckpointCatalog, config: *cons
                 continue;
             }).role;
             const bucket: ?*u64 = switch (role) {
-                .routed_expert, .mtp, .ssmax_unused => null,
+                .routed_expert, .ssmax_unused => null,
                 .vision, .projector => if (want_vision) &vision_bytes else null,
+                .mtp => if (want_mtp) &mtp else null,
                 else => &trunk,
             };
             const dst = bucket orelse continue;
@@ -134,7 +161,7 @@ pub fn streamedSplitFromCatalog(catalog: *const CheckpointCatalog, config: *cons
     }
     if (matched_shards == 0) return error.NoWeightFiles;
     if (unknown > 0) return error.Step5TensorUnknown;
-    return .{ .trunk = trunk + embedCacheBytes(config, embed_bank), .mtp = 0, .vision = vision_bytes };
+    return .{ .trunk = trunk + embedCacheBytes(config, embed_bank), .mtp = mtp, .vision = vision_bytes };
 }
 
 /// What a streamed load of `config` keeps resident, for preflight sizing.
@@ -147,14 +174,20 @@ pub fn streamedSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []cons
     return streamedSplitFromCatalog(&cat, config);
 }
 
-/// Whether a load keeps `key` resident: routed experts stream when `streamed`, vision + projector follow `vision`,
-/// MTP layers `92..94` and unused `ssmax_s` are always excluded in Phase 1.
+/// Whether a load keeps `key` resident without MTP (`keptWith(..., false, key)`).
 pub fn kept(c: *const step5_config.Config, streamed: bool, vision: bool, key: []const u8) !bool {
+    return keptWith(c, streamed, vision, false, key);
+}
+
+/// Whether a load keeps `key` resident: routed experts stream when `streamed`, vision + projector follow `vision`,
+/// MTP layers `num_hidden_layers..total` follow `mtp`, and unused `ssmax_s` is always excluded.
+pub fn keptWith(c: *const step5_config.Config, streamed: bool, vision: bool, mtp: bool, key: []const u8) !bool {
     if (std.mem.startsWith(u8, key, pad_prefix)) return false;
     return switch ((try census.roleOf(c, key)).role) {
         .routed_expert => !streamed,
         .vision, .projector => vision,
-        .mtp, .ssmax_unused => false,
+        .mtp => mtp,
+        .ssmax_unused => false,
         else => true,
     };
 }
@@ -217,14 +250,15 @@ test "step5 load: release resident bytes across all 2,449 tensors match census (
     try std.testing.expect(tower > 3_900_000_000 and tower < 4_000_000_000);
 }
 
-test "step5 load: streamed load keeps vision on by default and has no MTP drafter in Phase 1" {
+test "step5 load: streamed load keeps vision on by default and supports streamed MTP-3 on bf16_split and exl3_k4" {
     const model_load = @import("../model_load.zig");
     const admission = @import("../arch/admission.zig");
     const config = ModelConfig{ .model_type = "step5_vl", .has_vision = true };
     try std.testing.expect(model_load.visionDefaultOn(&config, true));
     try std.testing.expect(model_load.coldLoadVision(&config, true));
-    try std.testing.expect(config.fact("no_mtp_head"));
+    try std.testing.expect(!config.fact("no_mtp_head"));
     try std.testing.expect(config.fact("skips_mtp_weights_when_off"));
-    try std.testing.expect(!admission.streamedMtpHead(&config, .exl3_k4));
-    try std.testing.expect(!admission.streamedMtpHead(&config, .bf16_split));
+    try std.testing.expect(admission.streamedMtpHead(&config, .exl3_k4));
+    try std.testing.expect(admission.streamedMtpHead(&config, .bf16_split));
+    try std.testing.expect(!admission.streamedMtpHead(&config, .mxfp4_individual));
 }
