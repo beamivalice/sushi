@@ -1187,10 +1187,25 @@ printf '%s\n' 'test "bad" {' '    _ = @import("../server.zig");' '}' > "$TMP/t/s
 expect_red "scheduler leaf test import of ../server.zig" 'src/scheduler/test_leaf.zig:2:9 \[scheduler-leaf-import\] bad: forbidden leaf @import("../server.zig")'
 
 tree
+mkdir -p "$TMP/t/src/scheduler"
+printf '%s\n' 'const sched = @import("../arch/sched.zig");' 'pub fn f() void { _ = sched; }' > "$TMP/t/src/scheduler/arch_seam.zig"
+expect_red "scheduler leaf import of ../arch/sched.zig" 'src/scheduler/arch_seam.zig:1:15 \[scheduler-leaf-import\] -: forbidden leaf @import("../arch/sched.zig")'
+
+tree
+mkdir -p "$TMP/t/src/scheduler"
+printf '%s\n' 'const m = @import("../myarch/myarch_sched.zig");' 'pub fn f() void { _ = m; }' > "$TMP/t/src/scheduler/arch_folder.zig"
+expect_red "scheduler leaf import of concrete arch folder" 'src/scheduler/arch_folder.zig:1:11 \[scheduler-leaf-import\] -: forbidden leaf @import("../myarch/myarch_sched.zig")'
+
+tree
+mkdir -p "$TMP/t/src/scheduler"
+printf '%s\n' 'const so = @import("../slot_outcome.zig");' 'pub fn f() void { _ = so; }' > "$TMP/t/src/scheduler/cycle_caller.zig"
+expect_red "scheduler leaf import of ../slot_outcome.zig" 'src/scheduler/cycle_caller.zig:1:12 \[scheduler-leaf-import\] -: forbidden leaf @import("../slot_outcome.zig")'
+
+tree
 mkdir -p "$TMP/t/src/scheduler" "$TMP/t/src/other"
-printf '%s\n' 'const services = @import("services.zig");' 'pub fn ok() void { _ = services; }' > "$TMP/t/src/scheduler/leaf.zig"
+printf '%s\n' 'const services = @import("services.zig");' 'const arch_handle = @import("../arch/handle.zig");' 'pub fn ok() void { _ = services; _ = arch_handle; }' > "$TMP/t/src/scheduler/leaf.zig"
 printf '%s\n' 'const sched = @import("../scheduler.zig");' 'pub fn ok() void { _ = sched; }' > "$TMP/t/src/other/caller.zig"
-expect_green "scheduler leaf sibling import and non-leaf scheduler import"
+expect_green "scheduler leaf sibling/handle import and non-leaf scheduler import"
 
 # the allowlist
 tree

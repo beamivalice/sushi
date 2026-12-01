@@ -520,8 +520,9 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
             const gen = &slot.legacy_gen.?;
             if (gen.mtp != null) try gen.mtpDetachHead(slot.allocator, true);
             if (row.cap > 0) gen.mtp_planner_owned = true;
-            slot.planner_plain_transition = true;
-            slot.mtp_plain_tick = row.cap > 0;
+            const dec = slot.ensureDecoding();
+            dec.planner_plain_transition = true;
+            dec.mtp_plain_tick = row.cap > 0;
         }
         log.info("[mtp-planner] rows={d} action=drain\n", .{active.len});
         try runBatchedDecodeTick(sch, active);
@@ -574,18 +575,20 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
     var changed = false;
     var choice_changed = false;
     for (active, decision.widths[0..active.len]) |slot, width| {
-        const row_changed = slot.planner_last_width != width;
+        const dec = slot.ensureDecoding();
+        const row_changed = dec.planner_last_width != width;
         changed = changed or row_changed;
-        choice_changed = choice_changed or slot.planner_logged_width != width;
-        slot.planner_price_transition = plannerPriceTransition(slot.planner_last_width, width, slot.planner_price_transition);
-        slot.planner_last_width = width;
+        choice_changed = choice_changed or dec.planner_logged_width != width;
+        dec.planner_price_transition = plannerPriceTransition(dec.planner_last_width, width, dec.planner_price_transition);
+        dec.planner_last_width = width;
     }
     for (execution.plain[0..zn], 0..) |row, i| {
         const slot = active[row];
         const gen = &slot.legacy_gen.?;
-        slot.planner_plain_transition = gen.mtp_hist_stash != null or gen.mtp_pre_draft != null or prime;
+        const dec = slot.ensureDecoding();
+        dec.planner_plain_transition = gen.mtp_hist_stash != null or gen.mtp_pre_draft != null or prime;
         if (gen.mtp != null) try gen.mtpDetachHead(slot.allocator, true);
-        slot.mtp_plain_tick = execution.capture[row];
+        dec.mtp_plain_tick = execution.capture[row];
         plains[i] = slot;
     }
     for (execution.speculative[0..pn], 0..) |row, i| {
@@ -602,7 +605,7 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
     }
     if (plannerLineLevel(prime, probe, choice_changed, changed)) |level| {
         if (level == .info) for (active, decision.widths[0..active.len]) |slot, width| {
-            slot.planner_logged_width = width;
+            slot.ensureDecoding().planner_logged_width = width;
         };
         log.atLevel(level, "[mtp-planner] rows={d} widths={any} action={s} predicted_ms={d:.2} rate={d:.1} plain={d:.1}\n", .{ active.len, decision.widths[0..active.len], if (prime) "prime" else if (recovering) "recover" else if (probe) "calibrate" else "choose", decision.upper_ms, decision.rate, decision.plain_rate });
     }
@@ -777,11 +780,12 @@ fn observeGroupRound(live: []*Slot, states: []const mtp_round.MtpRoundState, exp
     var price_transition = false;
     for (live) |slot| {
         const epoch_moved = if (slot.legacy_gen) |*g| g.epoch_moved else false;
-        price_transition = price_transition or slot.planner_price_transition or epoch_moved;
+        const price_tr = if (slot.decodingPhase()) |d| d.planner_price_transition else false;
+        price_transition = price_transition or price_tr or epoch_moved;
     }
     defer {
         for (live) |slot| {
-            slot.planner_price_transition = false;
+            if (slot.exec_phase == .decoding) slot.exec_phase.decoding.planner_price_transition = false;
             if (slot.legacy_gen) |*g| g.epoch_moved = false;
         }
     }
@@ -1537,7 +1541,7 @@ test "observeGroupRound skips mtp_group_cost on the first tick after an epoch mo
     slot.bindCtxForTest();
     slot.model = &model;
     slot.state = .decoding;
-    slot.planner_price_transition = false;
+    slot.ensureDecoding().planner_price_transition = false;
 
     var gen: Generator = undefined;
     gen.work_epoch = 1;

@@ -333,11 +333,17 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
 
 ## Scheduler and batching
 
-- `src/scheduler.zig`: thin coordinator owning the inference thread (executes **Sushi Cooler** and, until MLX is cut off in Sushi 2.0, remains the sole legacy MLX caller), `Slot`, queues (`pending`,
-  `decoding`, `prefilling`, `admin_queue`, `cleanup_head`/`cleanup_tail`), tick orchestration, and `CancelReason` /
-  `Slot.detached` lifecycle, delegating acyclic logic to the four leaf modules under `src/scheduler/`:
+- `src/scheduler.zig`: thin coordinator owning the inference thread (executes **Sushi Cooler** and, until MLX is cut off in Sushi 2.0, remains the sole legacy MLX caller), queues (`pending`,
+  `decoding`, `prefilling`, `admin_queue`, `cleanup_head`/`cleanup_tail`), tick orchestration, and `Slot`/`SlotPrefill`
+  dependency wiring, delegating acyclic logic to the six leaf modules under `src/scheduler/`:
   - `src/scheduler/services.zig`: dependency-injection hook interfaces (`Services`, `StorageHooks`, `ThinkingHooks`,
     `AdmissionFitsFn`, `AdmissionNumbersFn`, `DiskAsk`, `MediaFault`).
+  - `src/scheduler/slot.zig` (host tier, MLX-free): `SlotFor(Deps)`, `SubmitParamsFor(Deps)`, `CancelReason` /
+    `Slot.detached` lifecycle, tagged `ExecPhaseFor` union (`.pending`, `.prefilling`, `.decoding`, `.terminated`)
+    making cross-phase states unrepresentable at compile time, and the idempotent `runFinalizeOnce` core.
+  - `src/scheduler/prefill_driver.zig`: `SlotPrefillFor(RestoreTarget, MediaEncode)`, prefill phase state machine
+    (`restore -> encode -> plan -> chunks`), chunk-width pricing callbacks, `SUSHI_PREFILL_INTERLEAVE` kill switch,
+    checkpoint/thought-point helpers, and prefill failure / `QsaHistoryGap` retry teardown.
   - `src/scheduler/control_plane.zig`: unified `AdminCmdFor` queue (`load_model`, `unload_model`, `prefix_admin`), `post`,
     `popSettledLocked`, `failQueuedWaiters`, `runCommand`, `coldLoadDisk` (reading `services.storage.currentDiskAsk()`),
     hot-cache budget revision/residency publishing (`reviseHotCacheBudgets`, `publishHotCacheResidency`),
@@ -347,10 +353,14 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
     `checkDispatchStop`, `emitBatchedRow`, `loopRecoveryAction`, `runLoopGuards`) returning `EmitOutcome` / `GuardOutcome`
     (`FinishDecision`).
   - `src/scheduler/prefix_ops.zig`: prefix-cache commit, write-through, restore bookkeeping, cull/cleanup
-    orchestration, and idempotent slot finalization (`finalizeSlotStateOnce` latching `prefix_committed`/`state_released`,
-    `commitsAtCull`, `postPrefillTerminalWith`, `cullDecodingWith`, `commitCancelledAtCleanup`, `cleanupSlot`).
+    orchestration, and unified idempotent slot finalization (`finalizeSlotOnce` / `finalizeSlotWithoutCommitOnce`
+    delegating to `slot.runFinalizeOnce` to enforce `closePrefill -> commit -> release -> enterTerminated` while latching
+    `prefix_committed`/`state_released`, `commitsAtCull`, `postPrefillTerminalWith`, `cullDecodingWith`,
+    `commitCancelledAtCleanup`, `cleanupSlot`).
   - AST lint rule `scheduler-leaf-import` (`scripts/lint/scheduler_leaf_import.zig`): enforces that no module under
-    `src/scheduler/` ever `@import`s `src/scheduler.zig` or `src/server.zig` (directly, via relative paths, or in tests).
+    `src/scheduler/` ever `@import`s `src/scheduler.zig`, `src/server.zig`, scheduler-coupled callers
+    (`slot_outcome.zig`, `slot_admission.zig`, `static_bill.zig`, `vision_queue.zig`, `mtp_tick.zig`), arch-dispatch
+    seams (`arch/{sched,arch_state,registry,prefix,serve,load,cooler}.zig`), or any concrete architecture folder.
 <a id="scheduler-policy"></a>
 - `src/sched_policy.zig` (host tier, MLX-free, names no arch): the scheduler's decisions over flags, counts and lengths.
   Each has a host test; `scheduler.zig` and `slot_admission.zig` gather the facts from the slot and act on the answer.
@@ -515,7 +525,7 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   work stops promptly before `waitPassesOut` drains `Slot.in_pass`, preserving `may_continue` / `record_held` accounting in
   `slot_outcome.cleanupOutcome`.
 - **A cancelled slot commits at the cull when its state is not the slot's own** (`commitsAtCull`: GLM's native request,
-  DeepSeek's live record, or a `static_ledger` load), and `prefix_ops.finalizeSlotStateOnce` latches `Slot.prefix_committed`
+  DeepSeek's live record, or a `static_ledger` load), and `prefix_ops.finalizeSlotOnce` latches `Slot.prefix_committed`
   so its cleanup drain skips committing again (`commitCancelledAtCleanup`). Non-shared slots leave `prefix_committed == false`
   through the cull (`state_released` latches independently) and commit once at `cleanupSlot` before pending-disk flush and
   `static_bill.syncParked`. The cull drops the slot from `decoding` before `complete()` queues it, so the next exclusive
@@ -527,11 +537,12 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   (budget/EOS only), never the stateful pad-run check. Batch sampling does not count the next token; batch entry
   does, including a new token sampled while draining a pipeline. `tests/test_pad_run_replay.py` replays a local
   `SUSHI_PAD_REPLAY_REQUEST` fixture in warm concurrent waves; private captures are never committed.
-- **A slot the inference thread drops finalizes state once there** (`finalizeSlotStateOnce` / `releaseNativeState`: finish,
-  error, cancel — also one landing after prefill, `postPrefillTerminal` — or failed prefill), committing before
-  `releaseRequestState` (`sched.releaseState` + `static_bill.requestEnded` / `syncParked`) and latching `Slot.state_released`
-  so `cleanupSlot` never double-releases, rather than waiting for its connection thread to call `complete()`: an errored
-  request's reserve once held 11 GB.
+- **A slot the inference thread drops finalizes state once there** (`finalizeSlotOnce` / `releaseNativeState`: finish,
+  error, cancel — also one landing after prefill, `postPrefillTerminal` — or failed prefill), closing any active
+  `SlotPrefill`, committing before `releaseRequestState` (`sched.releaseState` + `static_bill.requestEnded` /
+  `syncParked`), latching `Slot.state_released`, and entering `ExecPhase.terminated` so `cleanupSlot` never
+  double-releases, rather than waiting for its connection thread to call `complete()`: an errored request's reserve once
+  held 11 GB.
 - `src/generate.zig`: generation, `commitForcedTokens`; `src/mtp_policy.zig` / `src/mtp_round.zig`: MTP policy and rounds; `src/sampler.zig`: sampling;
   `src/prefill_plan.zig`: prefill chunking; `src/degenerate.zig`: `StallClock`, loop-stop tiers. `src/tokenize_cache.zig`: per-LoadedModel LRU of rendered+encoded prompts, a hit matched by the key's bytes, never its hash alone; `src/segment_cache.zig`: per-model token ids of prompt segments.
 

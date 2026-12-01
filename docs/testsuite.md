@@ -372,7 +372,7 @@ on, and it runs every time, so a new or edited file is always read. A report rea
   `returned-handle-unguarded`, `closure-compile-seam`, `random-draw-seam`, `disk-read-stream`,
   `host-maker-unchecked`, `array-unowned-across-try`, `conn-read-unbounded`, `ceiling-raw-read`,
   `detached-global-read`, `pack-state-seam`, `usage-hand-built`, `slice-after-clear`, `unchecked-mlx-eval`, and
-  `scheduler-leaf-import` (`src/scheduler/` must not import `scheduler.zig` or `server.zig`).
+  `scheduler-leaf-import` (`src/scheduler/` must not import `scheduler.zig`, `server.zig`, scheduler callers, or architecture modules).
 - `tests/guards/lint.allow` holds `<rule> <file>:<fn> <reason>`, one per line, for a hit that is deliberate. An entry
   that matches nothing is stale and fails, so the list only shrinks; an entry without a reason fails naming the line.
 - A new rule ships its red probe in `tests/test_lint.sh`, a green case for the near miss it must leave alone, and its

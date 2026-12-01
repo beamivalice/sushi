@@ -93,8 +93,8 @@ pub fn batchGroupCap(cfg: *const model_mod.ModelConfig) usize {
 /// the counter moves every tick so the rate is visible under `--metrics`.
 pub fn noteSerial(sch: *Scheduler, slot: *Slot, why: sched_policy.BatchVerdict) void {
     if (sch.metrics) |m| m.decode_serial_total[@backingInt(why)].inc();
-    if (slot.serial_reason_logged) return;
-    slot.serial_reason_logged = true;
+    if (slot.isSerialReasonLogged()) return;
+    slot.markSerialReasonLogged();
     log.info("[batched] slot serial: {s} (model={s}) req={d}\n", .{ @tagName(why), slot.model.id, slot.request_id });
 }
 
@@ -518,10 +518,10 @@ pub fn admitWithinCaps(sch: *Scheduler, to_prefill: []*Slot, refused: []*Slot) A
                 }
             },
             .wait, .reclaim => {
-                if (s.queue_logged) continue;
+                if (s.isQueueLogged()) continue;
                 var buf: [192]u8 = undefined;
                 const line = capWaitLine(&buf, cand_buf[i], cand_buf[0..n_cands], verdicts[0..n_cands]) orelse continue;
-                s.queue_logged = true;
+                s.setQueueLogged(true);
                 log.info("{s} req={d}\n", .{ line, s.request_id });
             },
         }
@@ -627,15 +627,15 @@ pub fn queueWaitText(buf: []u8, w: QueueWait, comptime log_line: bool) []const u
 
 /// Inference thread, `queue_mu` held: the one `[queue]` line a pending slot gets; null after it.
 pub fn queueLogLine(sch: *Scheduler, buf: []u8, slot: *Slot) ?[]const u8 {
-    if (slot.queue_logged) return null;
+    if (slot.isQueueLogged()) return null;
     const w = queueWaitLocked(sch, slot) orelse return null;
-    slot.queue_logged = true;
+    slot.setQueueLogged(true);
     return queueWaitText(buf, w, true);
 }
 
 /// The line for a slot that was logged as waiting and now starts; null when it never waited.
 pub fn queueStartLine(buf: []u8, slot: *const Slot, waited_ns: u64) ?[]const u8 {
-    if (!slot.queue_logged) return null;
+    if (!slot.isQueueLogged()) return null;
     const secs = @as(f64, @floatFromInt(waited_ns)) / std.time.ns_per_s;
     return std.fmt.bufPrint(buf, "[queue] started after {d:.1} s", .{secs}) catch null;
 }
@@ -691,7 +691,7 @@ fn outstandingForLedger(sch: *const Scheduler, cand_ledger: ?*const @import("led
     // hold, less what it holds now (already subtracted from `cand_ledger` when `s.ledger != null` on the same ledger).
     for (sch.prefilling.items) |s| {
         if (slotReservedOnLedger(s, cand_ledger)) continue;
-        outstanding +|= outstandingGrowth(@max(s.admitted_held, s.growth_commit), s.cache.residentBytes() +| sched.requestBytes(s));
+        outstanding +|= outstandingGrowth(@max(s.admission.admitted_held, s.admission.growth_commit), s.cache.residentBytes() +| sched.requestBytes(s));
     }
     return outstanding;
 }
@@ -706,11 +706,11 @@ fn slotOutstandingGrowth(s: *const Slot) u64 {
     var resident = s.cache.residentBytes();
     // A running request's own state (DeepSeek's decode state too) exists and `requestBytes` bills it.
     resident +|= sched.requestBytes(s);
-    return outstandingGrowth(s.growth_commit, resident);
+    return outstandingGrowth(s.admission.growth_commit, resident);
 }
 
 /// The requests admitted and not yet freed, and the bytes their bills priced them to hold
-/// (`Slot.admitted_held`): what comes back once every one of them has finished.
+/// (`Slot.admission.admitted_held`): what comes back once every one of them has finished.
 pub const LiveHold = struct { requests: u32 = 0, bytes: u64 = 0 };
 
 /// Connection thread: `Scheduler.live_hold`, under `queue_mu`.
@@ -722,17 +722,17 @@ pub fn liveHold(sch: *Scheduler) LiveHold {
 
 /// `queue_mu` held: `slot` is admitted, and holds what its bill priced until `releaseHoldLocked` after its free.
 pub fn countHoldLocked(sch: *Scheduler, slot: *Slot) void {
-    slot.hold_counted = true;
+    slot.admission.hold_counted = true;
     sch.live_hold.requests += 1;
-    sch.live_hold.bytes +|= slot.admitted_held;
+    sch.live_hold.bytes +|= slot.admission.admitted_held;
 }
 
 /// What `slots` were counted holding; read before they are freed.
 pub fn heldBy(slots: []const *Slot) LiveHold {
     var hold: LiveHold = .{};
-    for (slots) |s| if (s.hold_counted) {
+    for (slots) |s| if (s.admission.hold_counted) {
         hold.requests += 1;
-        hold.bytes +|= s.admitted_held;
+        hold.bytes +|= s.admission.admitted_held;
     };
     return hold;
 }
@@ -773,13 +773,13 @@ pub fn memoryAdmitCount(sch: *Scheduler, admit_idx: []const usize) usize {
     const admitted = admitsWithinMemoryPerBill(bills[0..n], live, outstanding[0..n]);
     for (admit_idx[0..admitted], bills[0..admitted]) |idx, bill| {
         const s = sch.pending.items[idx];
-        s.growth_commit = if (bill) |b| b.commit else 0;
-        s.admitted_held = if (bill) |b| b.held else 0;
+        s.admission.growth_commit = if (bill) |b| b.commit else 0;
+        s.admission.admitted_held = if (bill) |b| b.held else 0;
     }
     if (admitted < n) {
         const held = sch.pending.items[admit_idx[admitted]];
-        if (!held.memory_hold_logged) {
-            held.memory_hold_logged = true;
+        if (!held.isMemoryHoldLogged()) {
+            held.setMemoryHoldLogged(true);
             var siblings: u64 = 0;
             var promised: u64 = 0;
             for (bills[0..admitted]) |bill| if (bill) |b| {
@@ -1017,11 +1017,11 @@ test "a staggered admission waits for the growth an earlier request was admitted
     a.request = null;
     a.vision_embeddings = null;
     a.enable_mtp = false;
-    a.memory_hold_logged = true;
+    a.setMemoryHoldLogged(true);
     a.cancelled = std.atomic.Value(bool).init(false);
     a.finished = false;
     a.error_code = null;
-    a.growth_commit = 0;
+    a.admission.growth_commit = 0;
     var b = a;
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
     sch.services.admission.numbers = Probe.numbers;
@@ -1033,26 +1033,26 @@ test "a staggered admission waits for the growth an earlier request was admitted
 
     try sch.pending.append(testing.allocator, &a);
     try testing.expectEqual(@as(usize, 1), memoryAdmitCount(&sch, &.{0}));
-    try testing.expectEqual(6 * gb, a.growth_commit);
+    try testing.expectEqual(6 * gb, a.admission.growth_commit);
 
     // A decodes with nothing of its growth resident yet; B arrives a tick later.
     _ = sch.pending.orderedRemove(0);
     try sch.decoding.append(testing.allocator, &a);
     try sch.pending.append(testing.allocator, &b);
     try testing.expectEqual(@as(usize, 0), memoryAdmitCount(&sch, &.{0}));
-    try testing.expectEqual(@as(u64, 0), b.growth_commit);
+    try testing.expectEqual(@as(u64, 0), b.admission.growth_commit);
 
     // A is still prefilling: the whole of what its bill holds is to come, its prefill's peak too.
     _ = sch.decoding.orderedRemove(0);
     sch.prefilling = .empty;
     defer sch.prefilling.deinit(testing.allocator);
     try sch.prefilling.append(testing.allocator, &a);
-    a.admitted_held = 9 * gb;
+    a.admission.admitted_held = 9 * gb;
     Probe.available = 17 * gb;
     try testing.expectEqual(@as(usize, 0), memoryAdmitCount(&sch, &.{0}));
     Probe.available = 18 * gb;
     try testing.expectEqual(@as(usize, 1), memoryAdmitCount(&sch, &.{0}));
-    b.growth_commit = 0;
+    b.admission.growth_commit = 0;
     Probe.available = 10 * gb;
     _ = sch.prefilling.orderedRemove(0);
     try sch.decoding.append(testing.allocator, &a);
@@ -1098,11 +1098,11 @@ test "a request held beside the siblings admitted in its tick says what they wer
     a.request = null;
     a.vision_embeddings = null;
     a.enable_mtp = false;
-    a.memory_hold_logged = false;
+    a.setMemoryHoldLogged(false);
     a.cancelled = std.atomic.Value(bool).init(false);
     a.finished = false;
     a.error_code = null;
-    a.growth_commit = 0;
+    a.admission.growth_commit = 0;
     var b = a;
     var c = a;
     c.request_id = 42;
@@ -1147,7 +1147,7 @@ fn queueTestSlot(prompt_len: usize, generated: u32, max: u32, decode_s: u64) Slo
     s.finished = false;
     s.error_code = null;
     s.cancelled = .init(false);
-    s.queue_logged = false;
+    s.setQueueLogged(false);
     return s;
 }
 
@@ -1202,7 +1202,7 @@ test "the queue report leaves out a decode rate nobody has measured, and a slot 
 test "a request that waited reports how long once it starts, and one that did not stays silent" {
     var buf: [64]u8 = undefined;
     var waited = queueTestSlot(10, 0, 100, 0);
-    waited.queue_logged = true;
+    waited.setQueueLogged(true);
     try testing.expectEqualStrings("[queue] started after 12.3 s", queueStartLine(&buf, &waited, 12_340_000_000).?);
     var direct = queueTestSlot(10, 0, 100, 0);
     try testing.expect(queueStartLine(&buf, &direct, 12_340_000_000) == null);
@@ -1353,10 +1353,10 @@ test "the caps pick the candidates and memory admits from them: two that fit alo
         s.full_prompt = prompt[0..];
         s.max_tokens = 1;
         s.cache = .{ .entries = &.{}, .step = 0, .allocator = a, .config = trunk.KVQuantConfig.dense };
-        s.memory_hold_logged = true;
-        s.queue_logged = true;
-        s.growth_commit = 0;
-        s.admitted_held = 0;
+        s.setMemoryHoldLogged(true);
+        s.setQueueLogged(true);
+        s.admission.growth_commit = 0;
+        s.admission.admitted_held = 0;
         s.restored_entry = 0;
         if (i == 1) prompt[0] = 2;
     }
@@ -1372,9 +1372,9 @@ test "the caps pick the candidates and memory admits from them: two that fit alo
     const tick = admitWithinCaps(&sch, &planned, &refused);
     try testing.expectEqual(@as(usize, 1), tick.admits);
     try testing.expect(planned[0] == &slots[0]);
-    try testing.expectEqual(@as(u64, 5), slots[0].admitted_held);
-    try testing.expectEqual(@as(u64, 6), slots[0].growth_commit);
-    try testing.expectEqual(@as(u64, 0), slots[1].admitted_held);
+    try testing.expectEqual(@as(u64, 5), slots[0].admission.admitted_held);
+    try testing.expectEqual(@as(u64, 6), slots[0].admission.growth_commit);
+    try testing.expectEqual(@as(u64, 0), slots[1].admission.admitted_held);
 }
 
 fn kvCapSlot(model: *model_registry_mod.LoadedModel, prompt: []u32, max_tokens: u32, restored_entry: u64) Slot {
@@ -1390,13 +1390,13 @@ fn kvCapSlot(model: *model_registry_mod.LoadedModel, prompt: []u32, max_tokens: 
     s.enable_drafter = false;
     s.dflash = null;
     s.legacy_gen = null;
-    s.memory_hold_logged = true;
-    s.queue_logged = true;
+    s.setMemoryHoldLogged(true);
+    s.setQueueLogged(true);
     s.cancelled = std.atomic.Value(bool).init(false);
     s.finished = false;
     s.error_code = null;
-    s.growth_commit = 0;
-    s.admitted_held = 0;
+    s.admission.growth_commit = 0;
+    s.admission.admitted_held = 0;
     s.restored_entry = restored_entry;
     s.restored_whole = restored_entry != 0;
     return s;
@@ -1651,7 +1651,7 @@ test "memoryAdmitCount omits ledger-reserved prefilling slots for same-ledger ca
     var prompt = [_]u32{1};
     var slot_a = kvCapSlot(&model_ledger, &prompt, 0, 0);
     slot_a.ledger = .{ .reach = 4 * gb };
-    slot_a.admitted_held = 4 * gb;
+    slot_a.admission.admitted_held = 4 * gb;
 
     var cand_same = kvCapSlot(&model_ledger, &prompt, 0, 0);
     var cand_other = kvCapSlot(&model_other, &prompt, 0, 0);

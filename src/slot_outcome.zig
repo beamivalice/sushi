@@ -134,7 +134,7 @@ fn logStop(slot: *Slot, reason: []const u8) void {
     const tok = slot.model.tokenizer;
     const token_text: []const u8 = if (tok) |t| (t.decode(fba.allocator(), &.{token}) catch "") else "";
     const after_text: []const u8 = if (tok != null and after != null) (tok.?.decode(fba.allocator(), &.{after.?}) catch "") else "";
-    var path = slot.stop_path;
+    var path = slot.stopPath();
     if (path.len == 0) {
         path = if (gen) |g| (if (specTickMode(slot.enable_mtp, g.mtp != null or g.drafter_on, slot.enable_drafter, g.dflash != null) == .regular) "serial" else "spec") else "serial";
     }
@@ -364,8 +364,7 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
     if (sch.in_hosted_tick) {
         // Peek only — never clear the global MLX error latch here, so sibling slots in the same hosted tick
         // still see the error via `runHostedNarrowTick`'s `mlx.checkLatch()` / `mlx.dropLatchedErrorUnless`.
-        slot.deferred_finish_reason = reason;
-        slot.deferred_finish_error = mlx.peekErrorName();
+        slot.deferFinish(reason, mlx.peekErrorName());
         return;
     }
     if (restore_dump.tapeOn()) restore_dump.tapeGen(slot.request_id, if (slot.legacy_gen) |*g| g.generated_ids.items else &.{}, reason);
@@ -386,7 +385,7 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
     }
     if (slot.completion_tokens <= 2) logShortGen(slot, reason);
     if (latched == null) logStop(slot, reason);
-    scheduler_mod.finalizeSlotStateOnce(sch, slot, .{ .commit = true, .release = true, .release_reason = reason });
+    scheduler_mod.finalizeSlotOnce(sch, slot, .{ .commit = true, .release = true, .release_reason = reason });
     // SSD flush runs AFTER markFinished so the client never waits on the
     // chunk-append — but everything it needs must be captured BEFORE the
     // broadcast: the conn thread may complete()+free the slot immediately.

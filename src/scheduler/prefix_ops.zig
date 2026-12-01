@@ -1,9 +1,9 @@
 //! Scheduler prefix-cache commit, write-through, restore bookkeeping, cull/cleanup
-//! orchestration, and idempotent slot/request finalization (`finalizeSlotStateOnce`).
+//! orchestration, and unified idempotent slot finalization (`finalizeSlotOnce`).
 //!
-//! Kept strictly acyclic under `src/scheduler/`: never imports `../scheduler.zig`
-//! or `../server.zig`; accepts typed scheduler/slot values and arch/bill hook bundles
-//! through `anytype` / comptime parameters.
+//! Kept strictly acyclic under `src/scheduler/`: never imports `../scheduler.zig`,
+//! `../server.zig`, or architecture modules; accepts typed scheduler/slot values and
+//! arch/bill hook bundles through `anytype` / comptime parameters.
 const std = @import("std");
 const testing = std.testing;
 const arch_handle = @import("../arch/handle.zig");
@@ -16,6 +16,7 @@ const model_mod = @import("../model.zig");
 const mtp_plan = @import("../mtp_plan.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const sched_policy = @import("../sched_policy.zig");
+const slot_mod = @import("slot.zig");
 const trunk = @import("../trunk.zig");
 
 /// The write-through hook's per-call flush bound: one byte, so the chunk loop stops after the first chunk it writes.
@@ -30,11 +31,15 @@ pub fn WriteThroughCtx(comptime SlotType: type) type {
     };
 }
 
-pub const FinalizeMode = struct {
-    commit: bool = false,
-    release: bool = true,
-    release_reason: []const u8 = "slot release",
+/// Type-erased write-through context stored inside `SlotPrefill` so `prefill_driver.zig`
+/// remains independent of the concrete `Slot` type.
+pub const OpaqueWriteThroughCtx = struct {
+    slot: *anyopaque,
+    chunks: u32 = 0,
+    entry_id: ?u64 = null,
 };
+
+pub const FinalizeMode = slot_mod.FinalizeMode;
 
 fn slotIsCancelled(slot: anytype) bool {
     const Child = std.meta.Child(@TypeOf(slot));
@@ -115,17 +120,41 @@ pub fn prefillWriteThroughCb(
     prompt_end: bool,
 ) void {
     const wc: *WriteThroughCtx(SlotType) = @ptrCast(@alignCast(opaque_ctx));
-    const slot = wc.slot;
+    prefillWriteThroughImpl(ops, wc.slot, &wc.chunks, &wc.entry_id, abs_kv_pos, cps, prompt_end);
+}
+
+pub fn prefillWriteThroughOpaqueCb(
+    comptime SlotType: type,
+    comptime ops: anytype,
+    opaque_ctx: *anyopaque,
+    abs_kv_pos: usize,
+    cps: []trunk.SSMCheckpoint,
+    prompt_end: bool,
+) void {
+    const wc: *OpaqueWriteThroughCtx = @ptrCast(@alignCast(opaque_ctx));
+    const slot: *SlotType = @ptrCast(@alignCast(wc.slot));
+    prefillWriteThroughImpl(ops, slot, &wc.chunks, &wc.entry_id, abs_kv_pos, cps, prompt_end);
+}
+
+fn prefillWriteThroughImpl(
+    comptime ops: anytype,
+    slot: anytype,
+    chunks: *u32,
+    entry_id: *?u64,
+    abs_kv_pos: usize,
+    cps: []trunk.SSMCheckpoint,
+    prompt_end: bool,
+) void {
     const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return;
     if (!hc.ssd_first) return;
     const d = if (hc.disk) |*dd| dd else return;
     if (d.writer == null) return;
     if (abs_kv_pos == 0 or abs_kv_pos > slot.full_prompt.len) return;
     const s = if (slot.model.handle) |h| arch_handle.stream(h) else return;
-    wc.chunks += 1;
+    chunks.* += 1;
     // A chunk record covers a prefix, so it may claim only the media blocks inside it.
     const media = prefix_cache_mod.truncatedMediaKey(slot.media_chain, slot.vision_key, slot.media_start, abs_kv_pos);
-    if (ops.writeThrough(hc, slot, &wc.entry_id, slot.full_prompt[0..abs_kv_pos], media, cps, prompt_end, s)) return;
+    if (ops.writeThrough(hc, slot, entry_id, slot.full_prompt[0..abs_kv_pos], media, cps, prompt_end, s)) return;
     hc.commit_media_chain = slot.media_chain;
     // RAM-backed mode banks one chunk as crash salvage. SSD-only mode must keep pace with
     // prefill or the first completed turn can leave most of its prefix unavailable after restart.
@@ -146,28 +175,44 @@ pub fn prefillWriteThroughCb(
 /// A restore that landed `matched` tokens from `source`: on the slot at once, so a live row shows it through the
 /// prefill. `discardRestore` takes it back.
 pub fn noteRestore(slot: anytype, matched: u32, source: cache_stats.Source) void {
+    const Child = std.meta.Child(@TypeOf(slot));
     slot.cached_tokens = matched;
-    slot.restore_tier = source;
+    if (@hasDecl(Child, "setRestoreTier")) {
+        slot.setRestoreTier(source);
+    } else {
+        slot.restore_tier = source;
+    }
 }
 
 /// Counts the tier hit of the restore a request keeps, once its prefill completes: a restore a retry or an abort throws
 /// away is no hit, so hits never exceed the requests that logged `cached_tokens`.
 pub fn recordKeptRestore(slot: anytype) void {
-    const tier = slot.restore_tier orelse return;
-    slot.restore_tier = null;
+    const Child = std.meta.Child(@TypeOf(slot));
+    const tier = if (@hasDecl(Child, "takeRestoreTier"))
+        slot.takeRestoreTier() orelse return
+    else blk: {
+        const t = slot.restore_tier orelse return;
+        slot.restore_tier = null;
+        break :blk t;
+    };
     cache_stats.process.recordHit(tier);
 }
 
 /// The cold re-prefill of a request whose restore failed its check: nothing it restored stays.
 pub fn discardRestore(slot: anytype) void {
-    slot.restore_tier = null;
+    const Child = std.meta.Child(@TypeOf(slot));
+    if (@hasDecl(Child, "setRestoreTier")) {
+        slot.setRestoreTier(null);
+    } else {
+        slot.restore_tier = null;
+    }
     slot.cached_tokens = 0;
-    if (@hasField(@TypeOf(slot.*), "restored_entry")) slot.restored_entry = 0;
-    if (@hasField(@TypeOf(slot.*), "restored_whole")) slot.restored_whole = false;
-    if (@hasField(@TypeOf(slot.*), "restored_disk")) slot.restored_disk = null;
-    if (@hasField(@TypeOf(slot.*), "cache")) slot.cache.ring_marks = &.{};
-    if (@hasField(@TypeOf(slot.*), "ring_cps")) slot.ring_cps.deinit();
-    if (@hasField(@TypeOf(slot.*), "prefill_progress")) {
+    if (@hasField(Child, "restored_entry")) slot.restored_entry = 0;
+    if (@hasField(Child, "restored_whole")) slot.restored_whole = false;
+    if (@hasField(Child, "restored_disk")) slot.restored_disk = null;
+    if (@hasField(Child, "cache")) slot.cache.ring_marks = &.{};
+    if (@hasField(Child, "ring_cps")) slot.ring_cps.deinit();
+    if (@hasField(Child, "prefill_progress")) {
         slot.prefill_progress.processed.store(0, .monotonic);
         slot.prefill_progress.cache.store(0, .monotonic);
     }
@@ -232,7 +277,11 @@ pub fn settleThoughtPoint(slot: anytype, gen: anytype) void {
 /// that ran was a real forward — so the next request sharing this prefix
 /// skips exactly those chunks.
 pub fn commitCancelledPrefillSlot(slot: anytype, hc: *prefix_cache_mod.HotPrefixCache, comptime ops: anytype) void {
-    const salvage = &slot.cancelled_prefill;
+    const Child = std.meta.Child(@TypeOf(slot));
+    const salvage = if (@hasDecl(Child, "cancelledPrefillSalvage"))
+        (slot.cancelledPrefillSalvage() orelse return)
+    else
+        &slot.cancelled_prefill;
     if (slot.ssm_entries != null and salvage.checkpoints.len == 0) {
         log.debug("[hot-cache] cancelled prefill carried no stride checkpoints — a hybrid entry would restore as a miss; not committed\n", .{});
         return;
@@ -253,7 +302,11 @@ pub fn commitCancelledPrefillSlot(slot: anytype, hc: *prefix_cache_mod.HotPrefix
     };
     const media = prefix_cache_mod.truncatedMediaKey(slot.media_chain, slot.vision_key, slot.media_start, len);
     const media_start: ?usize = if (media.start) |v| @as(usize, v) else null;
-    slot.cancelled_prefill = .{};
+    if (@hasDecl(Child, "clearCancelledPrefill")) {
+        slot.clearCancelledPrefill();
+    } else {
+        slot.cancelled_prefill = .{};
+    }
     defer _ = hc.takeCommitMeta();
     if (ops.commitOwn(hc, slot, null, slot.full_prompt[0..len], cps, len)) return;
     hc.commit_restored = slot.restored_disk;
@@ -275,6 +328,7 @@ pub fn commitCancelledPrefillSlot(slot: anytype, hc: *prefix_cache_mod.HotPrefix
 /// Called from the inference thread BEFORE `markFinished` broadcasts, or at cull/cleanup on cancelled paths.
 /// Skipped for pad-only generations, errored slots, and unreadable Metal error latches.
 pub fn commitSlotIfApplicable(sch: anytype, slot: anytype, comptime ops: anytype) void {
+    const Child = std.meta.Child(@TypeOf(slot));
     const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return;
     if (slot.error_code != null) return;
     if (mlx.errorPending()) return;
@@ -286,7 +340,8 @@ pub fn commitSlotIfApplicable(sch: anytype, slot: anytype, comptime ops: anytype
         return;
     };
     const n_gen = gen_ptr.generated_ids.items.len;
-    if (commitDeclinesPadOnly(n_gen, slot.was_pad_only)) return;
+    const pad_only = if (@hasDecl(Child, "wasPadOnly")) slot.wasPadOnly() else slot.was_pad_only;
+    if (commitDeclinesPadOnly(n_gen, pad_only)) return;
 
     const total_len = slot.full_prompt.len + gen_ptr.generated_ids.items.len;
     ops.prepareCommit(slot) catch |err| {
@@ -406,29 +461,73 @@ pub fn releaseStateOnce(slot: anytype, reason: []const u8, comptime ops: anytype
     releaseRequestState(slot, reason, ops);
 }
 
-/// Idempotent unified finalizer for every slot termination path (`finishSlot`, `postPrefillTerminalWith`,
-/// `cullDecodingWith`, `commitCancelledAtCleanup`, `cleanupSlot`). Enforces commit-before-release ordering,
-/// guarantees at most one prefix commit (`slot.prefix_committed`) and one state release (`slot.state_released`),
-/// and acquires the model's engine turn around both.
-pub fn finalizeSlotStateOnce(
+/// Unified idempotent slot finalizer for paths without a `Scheduler` handle (e.g. `failPrefill`,
+/// `releaseNativeState`): closes any active `SlotPrefill`, releases request/checkout/ledger state
+/// once, and transitions `exec_phase` to `.terminated`. Never commits prefix state.
+pub fn finalizeSlotWithoutCommitOnce(slot: anytype, reason: []const u8, comptime ops: anytype) void {
+    const Bridge = struct {
+        pub fn beginTurn(s: anytype) mlx.engine.Turn {
+            return arch_handle.turnFor(s.model.handle, s.model.config);
+        }
+        pub fn closePrefill(s: anytype) void {
+            if (@hasDecl(ops, "closePrefill")) ops.closePrefill(s);
+        }
+        pub fn commit(_: void, _: anytype) void {}
+        pub fn release(s: anytype, why: []const u8) void {
+            releaseRequestState(s, why, ops);
+        }
+    };
+    slot_mod.runFinalizeOnce({}, slot, .{
+        .close_prefill = true,
+        .commit = false,
+        .release = true,
+        .release_reason = reason,
+        .terminate_phase = true,
+    }, Bridge, null);
+}
+
+/// Unified idempotent finalizer for every slot termination path (`finishSlot`, `postPrefillTerminalWith`,
+/// `cullDecodingWith`, `commitCancelledAtCleanup`, `cleanupSlot`). Delegates to `slot.runFinalizeOnce`,
+/// enforcing `closePrefill -> commit -> release -> enterTerminated` ordering under the model's engine
+/// turn and latching `prefix_committed` and `state_released` independently so each runs at most once.
+pub fn finalizeSlotOnce(
     sch: anytype,
     slot: anytype,
     mode: FinalizeMode,
     comptime ops: anytype,
     custom_commit: ?*const fn (@TypeOf(sch), @TypeOf(slot)) void,
 ) void {
-    const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
-    defer turn.end();
-
-    if (mode.commit and !slot.prefix_committed) {
-        slot.prefix_committed = true;
-        if (custom_commit) |cb| {
-            cb(sch, slot);
-        } else {
-            commitSlotIfApplicable(sch, slot, ops);
+    const Bridge = struct {
+        pub fn beginTurn(s: anytype) mlx.engine.Turn {
+            return arch_handle.turnFor(s.model.handle, s.model.config);
         }
-    }
-    if (mode.release) releaseStateOnce(slot, mode.release_reason, ops);
+        pub fn closePrefill(s: anytype) void {
+            if (@hasDecl(ops, "closePrefill")) ops.closePrefill(s);
+        }
+        pub fn commit(sc: anytype, s: anytype) void {
+            commitSlotIfApplicable(sc, s, ops);
+        }
+        pub fn release(s: anytype, why: []const u8) void {
+            releaseRequestState(s, why, ops);
+        }
+    };
+    slot_mod.runFinalizeOnce(sch, slot, mode, Bridge, custom_commit);
+}
+
+fn takeDeferredFinish(slot: anytype) ?slot_mod.DeferredFinish {
+    const Child = std.meta.Child(@TypeOf(slot));
+    if (@hasDecl(Child, "takeDeferredFinish")) return slot.takeDeferredFinish();
+    const reason = slot.deferred_finish_reason orelse {
+        if (slot.deferred_finish_error) |err_name| {
+            slot.deferred_finish_error = null;
+            return .{ .reason = "", .error_name = err_name };
+        }
+        return null;
+    };
+    const err_name = slot.deferred_finish_error;
+    slot.deferred_finish_reason = null;
+    slot.deferred_finish_error = null;
+    return .{ .reason = reason, .error_name = err_name };
 }
 
 /// A cancelled decode-phase slot commits at the cull when its state is not the slot's own, or is reset right after
@@ -451,7 +550,7 @@ pub fn postPrefillTerminalWith(
 ) bool {
     if (slot.state == .errored) return true;
     if (!slotIsCancelled(slot)) return false;
-    finalizeSlotStateOnce(
+    finalizeSlotOnce(
         sch,
         slot,
         .{
@@ -494,23 +593,20 @@ pub fn cullDecodingWith(
     for (dropped.items) |s| {
         const turn = arch_handle.turnFor(s.model.handle, s.model.config);
         defer turn.end();
-        if (s.deferred_finish_reason) |reason| {
-            s.deferred_finish_reason = null;
-            const deferred_err = s.deferred_finish_error;
-            s.deferred_finish_error = null;
-            if (deferred_err) |name| {
+        if (takeDeferredFinish(s)) |df| {
+            if (df.error_name) |name| {
                 s.markError(name);
-                finalizeSlotStateOnce(sch, s, .{ .commit = false, .release = true, .release_reason = "slot release" }, ops, null);
+                finalizeSlotOnce(sch, s, .{ .commit = false, .release = true, .release_reason = "slot release" }, ops, null);
             } else if (s.error_code != null) {
-                finalizeSlotStateOnce(sch, s, .{ .commit = false, .release = true, .release_reason = "slot release" }, ops, null);
+                finalizeSlotOnce(sch, s, .{ .commit = false, .release = true, .release_reason = "slot release" }, ops, null);
             } else if (slotIsCancelled(s)) {
-                finalizeSlotStateOnce(sch, s, .{ .commit = commitsAtCull(s, ops), .release = true, .release_reason = "slot release" }, ops, commit);
+                finalizeSlotOnce(sch, s, .{ .commit = commitsAtCull(s, ops), .release = true, .release_reason = "slot release" }, ops, commit);
             } else {
-                ops.finishSlot(sch, s, reason);
+                ops.finishSlot(sch, s, df.reason);
             }
             continue;
         }
-        finalizeSlotStateOnce(sch, s, .{ .commit = commitsAtCull(s, ops), .release = true, .release_reason = "slot release" }, ops, commit);
+        finalizeSlotOnce(sch, s, .{ .commit = commitsAtCull(s, ops), .release = true, .release_reason = "slot release" }, ops, commit);
     }
     if (dropped.items.len > 0) {
         sch.queue_mu.lockUncancelable(sch.io);
@@ -526,7 +622,7 @@ pub fn commitCancelledAtCleanup(
     comptime ops: anytype,
     commit: *const fn (@TypeOf(sch), @TypeOf(s)) void,
 ) void {
-    finalizeSlotStateOnce(sch, s, .{ .commit = true, .release = false }, ops, commit);
+    finalizeSlotOnce(sch, s, .{ .commit = true, .release = false }, ops, commit);
 }
 
 /// Inference-thread cleanup step for one completed slot before `deinit`.
@@ -536,16 +632,15 @@ pub fn commitCancelledAtCleanup(
 pub fn cleanupSlot(sch: anytype, s: anytype, comptime ops: anytype) void {
     const turn = arch_handle.turnFor(s.model.handle, s.model.config);
     defer turn.end();
-    const deferred_err = s.deferred_finish_error;
-    s.deferred_finish_reason = null;
-    s.deferred_finish_error = null;
-    if (deferred_err) |name| s.markError(name);
+    if (takeDeferredFinish(s)) |df| {
+        if (df.error_name) |name| s.markError(name);
+    }
     if (slotIsCancelled(s) and !s.finished and s.error_code == null) {
         if (s.legacy_gen) |*g| {
             ops.finishSpec(s, g);
             g.logArchMeters();
         }
-        finalizeSlotStateOnce(sch, s, .{ .commit = true, .release = false }, ops, null);
+        finalizeSlotOnce(sch, s, .{ .commit = true, .release = false }, ops, null);
         if (s.model.prefix_cache) |*hc| {
             if (s.model.handle) |h| {
                 const flushed = hc.disk_dirty;
@@ -557,7 +652,7 @@ pub fn cleanupSlot(sch: anytype, s: anytype, comptime ops: anytype) void {
     }
     ops.finishSpecAtCleanup(s);
     if (s.model.handle) |h| ops.resetTables(arch_handle.trunk(h));
-    finalizeSlotStateOnce(sch, s, .{ .commit = false, .release = true, .release_reason = "slot cleanup" }, ops, null);
+    finalizeSlotOnce(sch, s, .{ .commit = false, .release = true, .release_reason = "slot cleanup" }, ops, null);
     if (s.model.config) |c| ops.closeRequest(c);
     ops.publishModelReserved(sch, s.model);
 }
@@ -898,7 +993,7 @@ test "prefix_ops: noteRestore, discardRestore, and recordKeptRestore track kept 
     try testing.expectEqual(before.hits[1] + 1, after.hits[1]);
 }
 
-test "prefix_ops: finalizeSlotStateOnce commits before releasing and is strictly idempotent" {
+test "prefix_ops: finalizeSlotOnce commits before releasing and is strictly idempotent" {
     StubOpsState.reset();
     var sch = StubSch{};
     var model = StubModel{};
@@ -909,7 +1004,7 @@ test "prefix_ops: finalizeSlotStateOnce commits before releasing and is strictly
         .legacy_gen = .{},
     };
 
-    finalizeSlotStateOnce(&sch, &slot, .{ .commit = true, .release = true, .release_reason = "finish" }, StubOps, stubCustomCommit);
+    finalizeSlotOnce(&sch, &slot, .{ .commit = true, .release = true, .release_reason = "finish" }, StubOps, stubCustomCommit);
     try testing.expect(slot.prefix_committed);
     try testing.expect(slot.state_released);
     try testing.expectEqual(@as(usize, 1), StubOpsState.commits);
@@ -920,7 +1015,7 @@ test "prefix_ops: finalizeSlotStateOnce commits before releasing and is strictly
     try testing.expectEqualStrings("CRES", StubOpsState.events[0..StubOpsState.events_len]);
 
     // Second call (e.g. cleanup after finish/cull) must skip both commit and release.
-    finalizeSlotStateOnce(&sch, &slot, .{ .commit = true, .release = true, .release_reason = "slot cleanup" }, StubOps, stubCustomCommit);
+    finalizeSlotOnce(&sch, &slot, .{ .commit = true, .release = true, .release_reason = "slot cleanup" }, StubOps, stubCustomCommit);
     try testing.expectEqual(@as(usize, 1), StubOpsState.commits);
     try testing.expectEqual(@as(usize, 1), StubOpsState.release_state_calls);
     try testing.expectEqual(@as(usize, 1), StubOpsState.request_ended_calls);
@@ -954,7 +1049,7 @@ test "prefix_ops: release at cull leaves deferred cleanup commit able to run onc
     // Deferred cleanup commit runs once via commitCancelledAtCleanup and skips redundant release.
     commitCancelledAtCleanup(&sch, &slot, StubOps, stubCustomCommit);
     commitCancelledAtCleanup(&sch, &slot, StubOps, stubCustomCommit);
-    finalizeSlotStateOnce(&sch, &slot, .{ .commit = false, .release = true, .release_reason = "slot cleanup" }, StubOps, null);
+    finalizeSlotOnce(&sch, &slot, .{ .commit = false, .release = true, .release_reason = "slot cleanup" }, StubOps, null);
     try testing.expect(slot.prefix_committed);
     try testing.expectEqual(@as(usize, 1), StubOpsState.commits);
     try testing.expectEqual(@as(usize, 1), StubOpsState.release_state_calls);
@@ -1057,7 +1152,7 @@ test "prefix_ops: postPrefillTerminalWith, deferred_finish_error cleanup, and ca
     };
     defer pslot.cache.deinit();
     try prefix_cache_mod.testFillCache(&pslot.cache, s, 2, 512);
-    finalizeSlotStateOnce(&sch, &pslot, .{ .commit = true, .release = true, .release_reason = "cancelled" }, StubOps, null);
+    finalizeSlotOnce(&sch, &pslot, .{ .commit = true, .release = true, .release_reason = "cancelled" }, StubOps, null);
     try testing.expect(pslot.prefix_committed);
     try testing.expect(pslot.state_released);
     try testing.expectEqual(@as(usize, 1), m_gpu.prefix_cache.?.entries.items.len);

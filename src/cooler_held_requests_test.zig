@@ -970,7 +970,7 @@ test "cooler contract: requests that arrive while a long one prefills are admitt
             var passes: usize = 0;
             errdefer std.debug.print("cooler contract: after {d} passes the long request has {d} of {d} rows in ({s}prefilling, {s}), the second is {s}; {d} prefilling, {d} decoding\n", .{
                 passes,                                                                   slots[0].?.prefill_computed, long.len,
-                if (slots[0].?.prefill != null) "" else "not ",                           @tagName(slots[0].?.state),  if (slots[1]) |x| @tagName(x.state) else "not submitted",
+                if (slots[0].?.prefillDriver() != null) "" else "not ",                   @tagName(slots[0].?.state),  if (slots[1]) |x| @tagName(x.state) else "not submitted",
                 sch.prefilling.items.len,                                                 sch.decoding.items.len,
             });
             try testing.expectEqual(@as(usize, 1), scheduler.admitPending(sch));
@@ -978,7 +978,7 @@ test "cooler contract: requests that arrive while a long one prefills are admitt
             const epoch = sch.work_epoch;
             try testing.expect(scheduler.loopUnit(sch, &loop));
             try testing.expect(sch.work_epoch != epoch);
-            try testing.expect(first.prefill != null);
+            try testing.expect(first.prefillDriver() != null);
             try testing.expectEqual(@as(u32, @intCast(width)), first.prefill_computed);
 
             const second = try sch.submit(.{ .model = sv.entry, .prompt_ids = &short, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = replies[1] });
@@ -999,12 +999,12 @@ test "cooler contract: requests that arrive while a long one prefills are admitt
             try testing.expectEqual(@as(usize, 0), scheduler.admitPending(sch));
             // A request not started yet runs next: the short one decodes while the long one still prefills.
             try testing.expect(scheduler.loopUnit(sch, &loop));
-            try testing.expect(second.state == .decoding and first.prefill != null);
+            try testing.expect(second.state == .decoding and first.prefillDriver() != null);
             try testing.expectEqual(@as(usize, 1), scheduler.admitPending(sch));
             // The streams tick between the long prefill's chunks; a pass that only ticks leaves the epoch where it
             // was; and the pass in which a stream ends takes it out of `decoding`.
             const rows_then = first.prefill_computed;
-            while ((second.joinsTick() or last.joinsTick() or last.prefill != null or last.state == .pending_prefill) and passes < 4096) : (passes += 1) {
+            while ((second.joinsTick() or last.joinsTick() or last.prefillDriver() != null or last.state == .pending_prefill) and passes < 4096) : (passes += 1) {
                 const before = .{ sch.work_epoch, second.completion_tokens + last.completion_tokens, second.joinsTick(), last.joinsTick() };
                 _ = scheduler.loopUnit(sch, &loop);
                 const ticked = second.completion_tokens + last.completion_tokens != before[1];
@@ -1015,8 +1015,8 @@ test "cooler contract: requests that arrive while a long one prefills are admitt
             }
             try testing.expect(!second.joinsTick() and second.error_code == null and !last.joinsTick() and last.error_code == null);
             try testing.expectEqual(@as(usize, 0), sch.decoding.items.len);
-            try testing.expect(first.prefill != null and first.prefill_computed > rows_then and first.prefill_computed < long.len);
-            while (first.error_code == null and (first.prefill != null or first.joinsTick()) and passes < 8192) : (passes += 1) _ = scheduler.loopUnit(sch, &loop);
+            try testing.expect(first.prefillDriver() != null and first.prefill_computed > rows_then and first.prefill_computed < long.len);
+            while (first.error_code == null and (first.prefillDriver() != null or first.joinsTick()) and passes < 8192) : (passes += 1) _ = scheduler.loopUnit(sch, &loop);
             try testing.expect(first.error_code == null and !first.joinsTick());
             for (slots, alone) |slot, want| try testing.expectEqualSlices(u32, want.items, slot.?.legacy_gen.?.generated_ids.items);
         }
@@ -1136,7 +1136,7 @@ test "cooler contract: a turn restored from the SSD tier beside a decoding reque
                 var cancelled = false;
                 var rotted = false;
                 var rot_id: ?u64 = null;
-                while ((turn.prefill != null or turn.state == .pending_prefill) and turn.error_code == null and passes < 8192) : (passes += 1) {
+                while ((turn.prefillDriver() != null or turn.state == .pending_prefill) and turn.error_code == null and passes < 8192) : (passes += 1) {
                     const pending = hc.pending_restore != null;
                     const said = beside.completion_tokens;
                     // The byte budget falls under what the tier holds while the restore reads: its entry stays.
@@ -1273,7 +1273,7 @@ test "cooler contract: a prefill chunk runs the load's interleave width beside a
             // The stream ends: back to its own width, once a chunk has ended on a restore point's row again.
             while (second.joinsTick() and passes < 64) : (passes += 1) _ = scheduler.loopUnit(sch, &loop);
             var widest: u32 = 0;
-            while (first.prefill != null and passes < 96) : (passes += 1) {
+            while (first.prefillDriver() != null and passes < 96) : (passes += 1) {
                 rows = first.prefill_computed;
                 _ = scheduler.loopUnit(sch, &loop);
                 widest = @max(widest, first.prefill_computed - rows);
@@ -1295,11 +1295,11 @@ test "cooler contract: a prefill chunk runs the load's interleave width beside a
             slots[3] = leaver;
             try testing.expectEqual(@as(usize, 1), scheduler.admitPending(sch));
             while (leaver.prefill_computed == 0 and passes < 160) : (passes += 1) _ = scheduler.loopUnit(sch, &loop);
-            try testing.expect(leaver.prefill != null and stream.joinsTick() and loop.share.owed(0));
+            try testing.expect(leaver.prefillDriver() != null and stream.joinsTick() and loop.share.owed(0));
             const said = stream.completion_tokens;
             leaver.cancelled.store(true, .release);
             try testing.expect(scheduler.loopUnit(sch, &loop));
-            try testing.expect(leaver.prefill == null and !leaver.joinsTick());
+            try testing.expect(leaver.prefillDriver() == null and !leaver.joinsTick());
             try testing.expectEqual(said, stream.completion_tokens);
         }
     }.run);
@@ -1327,13 +1327,13 @@ test "cooler contract: a prefill unit that fails leaves the request before its f
             }
             _ = sch.pending.orderedRemove(0);
             try testing.expectEqual(scheduler.PrefillStep.more, try scheduler.prefillUnit(sch, slot));
-            try testing.expect(slot.prefill.?.job != null and slot.prefill.?.phase == .chunks);
+            try testing.expect(slot.prefillDriver().?.job != null and slot.prefillDriver().?.phase == .chunks);
             // The client leaves between two chunks: the next unit fails, and nothing of the job is left for a retry
             // to resume over a cache it no longer matches.
             slot.cancelled.store(true, .release);
             try testing.expectError(error.Cancelled, scheduler.prefillUnit(sch, slot));
-            try testing.expect(slot.prefill.?.job == null and slot.prefill.?.phase == .restore);
-            try testing.expectEqual(@as(u32, 0), slot.prefill.?.hot_matched);
+            try testing.expect(slot.prefillDriver().?.job == null and slot.prefillDriver().?.phase == .restore);
+            try testing.expectEqual(@as(u32, 0), slot.prefillDriver().?.hot_matched);
         }
     }.run);
 }

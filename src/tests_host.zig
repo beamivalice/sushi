@@ -107,6 +107,7 @@ test {
     _ = @import("dflash_policy.zig");
     _ = @import("prefix_policy.zig");
     _ = @import("sched_policy.zig");
+    _ = @import("scheduler/slot.zig");
     _ = @import("disk_format.zig");
     _ = @import("opencode_persist.zig");
     _ = @import("parent_watch.zig");

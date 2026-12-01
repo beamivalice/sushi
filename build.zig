@@ -621,7 +621,7 @@ const test_domains = [_]TestDomain{
             .{ .name = "test-deepseek-stream", .files = &.{"dsv41/dsv41_stream"}, .run_gib = 3, .weight = 15 },
         },
     },
-    .{ .name = "qwen", .root = "src/tests_qwen.zig", .folders = &.{"qwen4"}, .cut = true, .run_gib = 6, .weight = 35 },
+    .{ .name = "qwen", .root = "src/tests_qwen.zig", .folders = &.{"qwen4"}, .cut = true, .compile_gib = 7, .run_gib = 6, .weight = 35 },
     .{ .name = "glm", .root = "src/tests_glm.zig", .folders = &.{"glm5"}, .compile_gib = 7, .run_gib = 3, .metallib = false, .weight = 10 },
     .{ .name = "mimo", .root = "src/tests_mimo.zig", .folders = &.{"mimo2"}, .run_gib = 3, .metallib = false, .weight = 10 },
     // Cold compile peaks at 8.85 GB: 9 GiB leaves 9% over it.

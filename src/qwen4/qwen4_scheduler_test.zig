@@ -400,7 +400,7 @@ test "admission combines Qwen and MiMo reservations in either order" {
     a.cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense };
     a.vision_embeddings = null;
     a.enable_mtp = false;
-    a.memory_hold_logged = true;
+    a.setMemoryHoldLogged(true);
     var b = a;
     b.model = &mimo;
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
