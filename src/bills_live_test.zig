@@ -1,8 +1,9 @@
-//! The bill tests that read the live GPU or need MLX. They run in the MLX tier; the rest of bills.zig runs in test-host.
+//! The bill tests that read the live GPU or need MLX. They run in the MLX tier; the rest of bills.zig and bills_machine.zig run in test-host.
 const fixtures = @import("bills_fixtures_test.zig");
 const arch_prefix = @import("arch/prefix.zig");
 const arch_media = @import("arch/media.zig");
 const bills = @import("bills.zig");
+const bills_machine = @import("bills_machine.zig");
 const chat_mod = @import("chat.zig");
 const launch_state = @import("server_state.zig");
 const model_mod = @import("model.zig");
@@ -591,12 +592,12 @@ const Machine = struct {
 
     fn pin(m: Machine) Machine {
         const status = @import("status.zig");
-        const was: Machine = .{ .total = status.total_mem_override, .wired_mb = bills.wired_limit_mb_override, .margin = launch_state.wired_margin_flag_bytes, .avail = status.available_mem_override, .gpu_floor = bills.gpu_floor_bytes.load(.monotonic), .cache = live_gpu.cache_bytes_override };
+        const was: Machine = .{ .total = status.total_mem_override, .wired_mb = bills_machine.wired_limit_mb_override, .margin = launch_state.wired_margin_flag_bytes, .avail = status.available_mem_override, .gpu_floor = bills_machine.gpu_floor_bytes.load(.monotonic), .cache = live_gpu.cache_bytes_override };
         status.total_mem_override = m.total;
-        bills.wired_limit_mb_override = m.wired_mb;
+        bills_machine.wired_limit_mb_override = m.wired_mb;
         launch_state.wired_margin_flag_bytes = m.margin;
         status.available_mem_override = m.avail;
-        bills.gpu_floor_bytes.store(m.gpu_floor, .monotonic);
+        bills_machine.gpu_floor_bytes.store(m.gpu_floor, .monotonic);
         live_gpu.cache_bytes_override = m.cache;
         return was;
     }
@@ -616,9 +617,9 @@ test "a pinned machine's room is the one it names, whatever pool MLX holds besid
     var spins: usize = 0;
     while (live_gpu.cacheBytes() < 2 << 30 and spins < 10_000_000) : (spins += 1) std.Thread.yield() catch {};
     try testing.expect(live_gpu.cacheBytes() >= 2 << 30);
-    const saved_static = bills.static_ceiling_override;
-    defer bills.static_ceiling_override = saved_static;
-    bills.static_ceiling_override = 48 << 30;
+    const saved_static = bills_machine.static_ceiling_override;
+    defer bills_machine.static_ceiling_override = saved_static;
+    bills_machine.static_ceiling_override = 48 << 30;
     const was = (Machine{ .total = 64 << 30, .wired_mb = 0, .margin = 1 << 30, .avail = 4 << 30, .gpu_floor = 0 }).pin();
     defer _ = was.pin();
     try testing.expectEqual(@as(u64, 4 << 30), bills.admissionAvailableNow(&cfg));
@@ -628,7 +629,7 @@ test "a declared wired limit is the ceiling a request is admitted under on MiMo 
     const MiB: u64 = 1 << 20;
     const was = (Machine{ .total = 128 << 30, .wired_mb = 120_000, .margin = 1 << 30, .avail = 2 << 30, .gpu_floor = 0 }).pin();
     defer _ = was.pin();
-    const floor = bills.wiredLimitFloor(120_000 * MiB, 128 << 30, 1 << 30).?;
+    const floor = bills_machine.wiredLimitFloor(120_000 * MiB, 128 << 30, 1 << 30).?;
     const active: u64 = live_gpu.activeBytes();
     var mimo = model_mod.ModelConfig{ .model_type = "mimo_v2", .expert_streaming = true };
     var glm = model_mod.ModelConfig{ .model_type = "glm5_next", .fp8_block128_trunk = true };
@@ -639,9 +640,9 @@ test "a declared wired limit is the ceiling a request is admitted under on MiMo 
     mimo.expert_streaming = false;
     try testing.expectEqual(floor -| active, bills.admissionAvailableNow(&mimo));
     // Any declared limit is the ceiling, whatever its size against the RAM.
-    bills.wired_limit_mb_override = 98_304;
+    bills_machine.wired_limit_mb_override = 98_304;
     glm.expert_streaming = false;
-    try testing.expectEqual(bills.wiredLimitFloor(98_304 * MiB, 128 << 30, 1 << 30).? -| active, bills.admissionAvailableNow(&glm));
+    try testing.expectEqual(bills_machine.wiredLimitFloor(98_304 * MiB, 128 << 30, 1 << 30).? -| active, bills.admissionAvailableNow(&glm));
 }
 
 test "#110: under a declared wired limit a Flash-Next request on MLX is admitted up to the limit, however little free RAM other apps leave" {
@@ -837,7 +838,7 @@ fn readsDeclaredFloor(cfg: *const model_mod.ModelConfig, machine: Machine, floor
     errdefer std.debug.print("{s} at iogpu.wired_limit_mb={?d}: headroom {d} MB, the floor less active {d} MB\n", .{ cfg.model_type, machine.wired_mb, bills.headroomNow(cfg, 0).live >> 20, (floor -| active) >> 20 });
     try testing.expectEqual(bills.liveHeadroomFrom(cfg, floor, active, 0, live_gpu.engineFree()), bills.headroomNow(cfg, 0).live);
     // The load preflight reads the same Ceiling, whichever engine loads the model.
-    try testing.expect(bills.FitReadings.now().preflightAvailable().bytes.? <= floor -| active);
+    try testing.expect(bills_machine.FitReadings.now().preflightAvailable().bytes.? <= floor -| active);
 }
 
 test "owner ruling: a declared iogpu.wired_limit_mb is the ceiling of every load, GLM and MiMo resident on MLX and DeepSeek resident included, at any size" {
@@ -857,7 +858,7 @@ test "owner ruling: a declared iogpu.wired_limit_mb is the ceiling of every load
     for ([_]*const model_mod.ModelConfig{ &glm, &mimo, &dsv }) |cfg| try readsDeclaredFloor(cfg, machine, 88_976 * MiB);
 }
 
-// engine-memory-admission "One bills.Ceiling per reading, the same for every load and arch" + "Under a declared
+// engine-memory-admission "One bills_machine.Ceiling per reading, the same for every load and arch" + "Under a declared
 // iogpu.wired_limit_mb the ceiling IS the limit less --wired-margin-gib, however much RAM is free": a load's preflight
 // is a reader of that Ceiling, so on a quiet box it reads no more than the floor, whichever engine loads the model.
 test "under a declared wired limit every load's preflight reads at most the Ceiling's floor, an MLX load's included" {
@@ -867,7 +868,7 @@ test "under a declared wired limit every load's preflight reads at most the Ceil
     const ws = live_gpu.getGpuWorkingSetLimit();
     const was = (Machine{ .total = 64 << 30, .wired_mb = ws / MiB, .margin = 1 << 30, .avail = 40 << 30, .gpu_floor = 0 }).pin();
     defer _ = was.pin();
-    const r = bills.FitReadings.now();
+    const r = bills_machine.FitReadings.now();
     const floor = r.ceiling.floor().?;
     const got = r.preflightAvailable().bytes.?;
     errdefer std.debug.print("preflight: limit {d} MiB, floor {d} MiB, active {d} MiB; preflight {d} MiB\n", .{ ws / MiB, floor / MiB, r.active / MiB, got / MiB });
@@ -896,9 +897,9 @@ test "a default ssd budget's limits plan against the Ceiling's floor: the GPU fl
     for (cases) |m| {
         const was = m.pin();
         defer _ = was.pin();
-        const c = bills.ceilingNow();
+        const c = bills_machine.ceilingNow();
         const floor = c.floor().?;
-        const limits = bills.defaultBudgetLimits();
+        const limits = bills_machine.defaultBudgetLimits();
         const d = model_load.ramDefaultBudget(.gb96, 0, 0, limits, NoPreflight{});
         const by_ceiling = limits.ceiling -| limits.margin;
         if (by_ceiling > floor or d.bytes > floor) {
@@ -927,10 +928,10 @@ test "a Ceiling the unplanned margin leaves no floor is refused at boot, whateve
     for (cases) |m| {
         const was = m.pin();
         defer _ = was.pin();
-        const c = bills.ceilingNow();
-        var buf: [bills.WIRED_MARGIN_REFUSAL_MAX]u8 = undefined;
+        const c = bills_machine.ceilingNow();
+        var buf: [bills_machine.WIRED_MARGIN_REFUSAL_MAX]u8 = undefined;
         // As main.zig and `sushi kld` call it.
-        const refused = bills.wiredMarginRefusal(&buf, c) != null;
+        const refused = bills_machine.wiredMarginRefusal(&buf, c) != null;
         const runtime = c.runtime(0, 20 * GiB);
         if ((c.floor().? == 0) != refused) {
             bad += 1;
@@ -962,9 +963,9 @@ test "a margin written while a load reads takes one margin per reading" {
     var torn: usize = 0;
     var i: usize = 0;
     while (i < 200_000) : (i += 1) {
-        const r = bills.FitReadings.now();
+        const r = bills_machine.FitReadings.now();
         const c = r.ceiling;
-        if (c.unplanned != bills.wiredUnplannedBytes(c.margin, c.gpu_floor) or c.floor().? != bills.wiredLimitFloor(c.declared, c.total_ram, bills.wiredUnplannedBytes(c.margin, c.gpu_floor)).?) torn += 1;
+        if (c.unplanned != bills_machine.wiredUnplannedBytes(c.margin, c.gpu_floor) or c.floor().? != bills_machine.wiredLimitFloor(c.declared, c.total_ram, bills_machine.wiredUnplannedBytes(c.margin, c.gpu_floor)).?) torn += 1;
     }
     stop.store(true, .monotonic);
     th.join();
@@ -979,8 +980,8 @@ test "beside a loaded model an MLX load's preflight reads at most the declared f
     const MiB: u64 = 1 << 20;
     const GiB: u64 = 1 << 30;
     const limit: u64 = 120_000 * MiB;
-    const floor = bills.wiredLimitFloor(limit, 128 * GiB, GiB).?;
-    const r = bills.FitReadings{ .ceiling = .{ .declared = limit, .working_set = limit, .total_ram = 128 * GiB, .margin = GiB, .unplanned = GiB }, .active = 60 * GiB, .free = 60 * GiB };
+    const floor = bills_machine.wiredLimitFloor(limit, 128 * GiB, GiB).?;
+    const r = bills_machine.FitReadings{ .ceiling = .{ .declared = limit, .working_set = limit, .total_ram = 128 * GiB, .margin = GiB, .unplanned = GiB }, .active = 60 * GiB, .free = 60 * GiB };
     const got = r.preflightAvailable().bytes.?;
     errdefer std.debug.print("beside: floor {d} MiB less active {d} MiB = {d} MiB; preflight {d} MiB\n", .{ floor / MiB, r.active / MiB, (floor - r.active) / MiB, got / MiB });
     try testing.expect(got <= floor - r.active);
@@ -993,9 +994,9 @@ test "a Qwen request's growth commit covers the cache it reserves at the width t
     try test_note.needArchs(&.{"qwen4"});
     const cfg = fixtures.qwen4ExpOomConfig();
     const MiB: u64 = 1 << 20;
-    const saved_static = bills.static_ceiling_override;
-    defer bills.static_ceiling_override = saved_static;
-    bills.static_ceiling_override = 48 << 30;
+    const saved_static = bills_machine.static_ceiling_override;
+    defer bills_machine.static_ceiling_override = saved_static;
+    bills_machine.static_ceiling_override = 48 << 30;
     const kv8 = trunk.KVQuantConfig.affine(8);
     const seq: usize = 40_000;
     var widened: usize = 0;
@@ -1032,14 +1033,14 @@ test "static bill defaults wired margin to 0 GiB unless overridden across budget
     launch_state.setWiredMarginFile(null);
 
     const before = static_bill.Before.now();
-    const st_default = bills.FitReadings.nowFor(true);
-    const dyn_default = bills.FitReadings.nowFor(false);
+    const st_default = bills_machine.FitReadings.nowFor(true);
+    const dyn_default = bills_machine.FitReadings.nowFor(false);
     try testing.expectEqual(@as(u64, 0), st_default.ceiling.margin);
     try testing.expectEqual(GiB, dyn_default.ceiling.margin);
     try testing.expectEqual(@as(u64, 512 * MiB), st_default.ceiling.planning() - dyn_default.ceiling.planning());
 
-    const st_limits = bills.defaultBudgetLimitsFor(true);
-    const dyn_limits = bills.defaultBudgetLimitsFor(false);
+    const st_limits = bills_machine.defaultBudgetLimitsFor(true);
+    const dyn_limits = bills_machine.defaultBudgetLimitsFor(false);
     try testing.expectEqual(@as(u64, 512 * MiB), st_limits.margin);
     try testing.expectEqual(GiB, dyn_limits.margin);
 
@@ -1069,22 +1070,22 @@ test "a served load whose memory sizes its prefill width below a given min refus
     try t.expectEqual(@as(u32, 8192), b.min);
     // A small box: a declared 2048 MB ceiling less the 1 GiB margin, with 900 MB already held. Every live reading is
     // a seam, so the host tier never reads the GPU.
-    const wired_was = bills.wired_limit_mb_override;
+    const wired_was = bills_machine.wired_limit_mb_override;
     const active_was = gpu_mem.active_bytes_override;
     const cache_was = gpu_mem.cache_bytes_override;
-    const static_was = bills.static_ceiling_override;
+    const static_was = bills_machine.static_ceiling_override;
     const margin_was = launch_state.wired_margin_flag_bytes;
     defer {
-        bills.wired_limit_mb_override = wired_was;
+        bills_machine.wired_limit_mb_override = wired_was;
         gpu_mem.active_bytes_override = active_was;
         gpu_mem.cache_bytes_override = cache_was;
-        bills.static_ceiling_override = static_was;
+        bills_machine.static_ceiling_override = static_was;
         launch_state.wired_margin_flag_bytes = margin_was;
     }
-    bills.wired_limit_mb_override = 2048;
+    bills_machine.wired_limit_mb_override = 2048;
     gpu_mem.active_bytes_override = 900 << 20;
     gpu_mem.cache_bytes_override = 0;
-    bills.static_ceiling_override = 4 << 30;
+    bills_machine.static_ceiling_override = 4 << 30;
     launch_state.wired_margin_flag_bytes = 1 << 30;
     const sized = bills.sizerPrefillChunkNow(&cfg);
     try t.expect(sized < b.min);

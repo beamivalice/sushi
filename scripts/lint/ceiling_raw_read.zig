@@ -1,4 +1,4 @@
-//! Rule `ceiling-raw-read`: a raw read of the GPU limit, the margin or the working set outside `bills.Ceiling`
+//! Rule `ceiling-raw-read`: a raw read of the GPU limit, the margin or the working set outside `bills_machine.Ceiling`
 //! (`ceilingNow`). Two raw reads in one decision can take two values (a margin saved between them, a test's working-set
 //! stand-in), and a figure read raw misses the RAM cap and the GPU floor the Ceiling folds in. A margin flag write and a test
 //! are not reads; a device read that is no ceiling is an allowlist entry with its reason. Token scan, no Sema.
@@ -7,7 +7,7 @@ const Ast = std.zig.Ast;
 const rule = @import("rule.zig");
 
 pub const name = "ceiling-raw-read";
-pub const reason = "two raw reads of the GPU limit in one decision can take two values; read one bills.ceilingNow()";
+pub const reason = "two raw reads of the GPU limit in one decision can take two values; read one bills_machine.ceilingNow()";
 
 const raw = [_][]const u8{ "wiredLimitBytes", "declaredWiredLimit", "staticGpuMemoryCeiling", "getGpuWorkingSetLimit", "maxRecommendedWorkingSet", "wiredMarginBytes" };
 /// The Ceiling's own readers, and the files that hold the device reads it is made of.
@@ -36,12 +36,12 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
         if (owners == null) owners = try rule.owners(arena, tree);
         if (rule.inTest(owners.?.items, t)) continue;
         const owner = rule.ownerOf(owners.?.items, t) orelse continue;
-        if (std.mem.eql(u8, report.file, "src/bills.zig")) {
+        if (std.mem.eql(u8, report.file, "src/bills_machine.zig")) {
             const own = for (owner_fns) |f| {
                 if (std.mem.eql(u8, owner.key, f)) break true;
             } else false;
             if (own) continue;
         }
-        try report.add(tree, t, owner.key, "{s} read raw: read the GPU limit, margin and working set through one bills.ceilingNow()", .{word});
+        try report.add(tree, t, owner.key, "{s} read raw: read the GPU limit, margin and working set through one bills_machine.ceilingNow()", .{word});
     }
 }

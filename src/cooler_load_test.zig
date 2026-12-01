@@ -339,6 +339,7 @@ test "cooler contract: a resident load beside buffers already past a declared wi
     const dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
     const a = testing.allocator;
     const bills = @import("bills.zig");
+    const bills_machine = @import("bills_machine.zig");
     const status = @import("status.zig");
     const registry_mod = @import("model_registry.zig");
     const scheduler_mod = @import("scheduler.zig");
@@ -349,19 +350,19 @@ test "cooler contract: a resident load beside buffers already past a declared wi
 
     // A declared iogpu.wired_limit_mb (above 75% of RAM) whose floor, less the unplanned margin, is 1 GiB.
     const total = status.getTotalMemBytes();
-    const mb_was = bills.wired_limit_mb_override;
-    defer bills.wired_limit_mb_override = mb_was;
-    bills.wired_limit_mb_override = (total - (1 << 30)) >> 20;
+    const mb_was = bills_machine.wired_limit_mb_override;
+    defer bills_machine.wired_limit_mb_override = mb_was;
+    bills_machine.wired_limit_mb_override = (total - (1 << 30)) >> 20;
     const margin_was = bills.launch_state.wired_margin_flag_bytes;
     defer bills.launch_state.wired_margin_flag_bytes = margin_was;
     bills.launch_state.wired_margin_flag_bytes = total - (2 << 30);
-    const floor_was = bills.gpu_floor_bytes.load(.monotonic);
-    defer bills.gpu_floor_bytes.store(floor_was, .monotonic);
+    const floor_was = bills_machine.gpu_floor_bytes.load(.monotonic);
+    defer bills_machine.gpu_floor_bytes.store(floor_was, .monotonic);
 
     var config = try model_mod.parseConfig(io, a, dir);
     defer config.deinit(a);
     @import("cooler_side.zig").forTest(&config, true);
-    const floor = bills.ceilingNow().floor().?;
+    const floor = bills_machine.ceilingNow().floor().?;
     try testing.expect(floor > 0 and floor <= 1 << 30);
 
     // 1.5 GiB already in use: past the declared floor, well under Metal's working set.

@@ -5,6 +5,7 @@ const std = @import("std");
 const testing = std.testing;
 const mlx = @import("../mlx.zig");
 const bills = @import("../bills.zig");
+const bills_machine = @import("../bills_machine.zig");
 const ledger = @import("../ledger.zig");
 const static_bill = @import("../static_bill.zig");
 const sched = @import("../arch/sched.zig");
@@ -404,11 +405,11 @@ test "hy4 ledger: a reading outside a load on the ledger counts its whole budget
             const l = ld.config.static_ledger.?;
             mlx.engine.close();
             // What the seal saw of the model bill in the engine's count (`Ledger.holdWhole`) leaves the rest to the reading.
-            try testing.expectEqual(l.budget(), bills.promisedActive(gpu_mem.activeBytes(), null) - active0);
-            try testing.expectEqual(gpu_mem.activeBytes(), bills.promisedActive(gpu_mem.activeBytes(), &ld.config));
+            try testing.expectEqual(l.budget(), bills_machine.promisedActive(gpu_mem.activeBytes(), null) - active0);
+            try testing.expectEqual(gpu_mem.activeBytes(), bills_machine.promisedActive(gpu_mem.activeBytes(), &ld.config));
             // A load beside it plans in what the budget leaves, and less the cache MLX holds, which no engine load reuses.
             const next = static_bill.Before.now();
-            const planning = bills.ceilingNowStatic().planning();
+            const planning = bills_machine.ceilingNowStatic().planning();
             try testing.expect(static_bill.budgetFor(next) <= planning -| l.budget());
             defer gpu_mem.cache_bytes_override = null;
             gpu_mem.cache_bytes_override = gpu_mem.engineFree();

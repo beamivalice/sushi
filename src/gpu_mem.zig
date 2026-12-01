@@ -4,7 +4,7 @@ const arch_serve = @import("arch/serve.zig");
 const log = @import("log.zig");
 const metrics = @import("status.zig");
 const mlx = @import("mlx.zig");
-const bills = @import("bills.zig");
+const bills_machine = @import("bills_machine.zig");
 const device = @import("sushi_exl3").device;
 
 // The host test root links no MLX: a read of the live GPU there is a bug in the test, not a number.
@@ -136,7 +136,7 @@ pub fn getGpuWorkingSetLimit() u64 {
     if (host_tier) return liveRead();
     const max_rec = mlx.maxRecommendedWorkingSet();
     if (max_rec > 0) return @as(u64, max_rec);
-    return bills.getMetalBufferLimit();
+    return bills_machine.getMetalBufferLimit();
 }
 
 /// Read the floor once, at startup, before MLX holds a model: the only moment the counter is
@@ -146,8 +146,8 @@ pub fn measureGpuFloor() void {
     const active = activeBytes();
     const cache = cacheBytes();
     const in_use = metrics.getGpuInUseSystemMemBytes();
-    const floor = bills.gpuFloorFrom(in_use, active, cache);
-    bills.gpu_floor_bytes.store(floor, .monotonic);
+    const floor = bills_machine.gpuFloorFrom(in_use, active, cache);
+    bills_machine.gpu_floor_bytes.store(floor, .monotonic);
     log.info("[mem] GPU floor {d} MB (system GPU in use {d} MB, MLX active {d} MB + cache {d} MB)\n", .{
         floor >> 20,
         in_use >> 20,
@@ -157,16 +157,16 @@ pub fn measureGpuFloor() void {
 }
 
 /// Inference thread, no model resident: other processes may have released GPU memory since
-/// startup. Lowers the floor, never raises it (`bills.idleGpuFloor`).
+/// startup. Lowers the floor, never raises it (`bills_machine.idleGpuFloor`).
 pub fn refreshIdleGpuFloor() void {
     const active = activeBytes();
     const cache = cacheBytes();
     const in_use = metrics.getGpuInUseSystemMemBytes();
-    const was = bills.gpu_floor_bytes.load(.monotonic);
-    const floor = bills.idleGpuFloor(was, in_use, active, cache);
+    const was = bills_machine.gpu_floor_bytes.load(.monotonic);
+    const floor = bills_machine.idleGpuFloor(was, in_use, active, cache);
     if (floor == was) return;
-    bills.gpu_floor_bytes.store(floor, .monotonic);
-    bills.wired_floor_logged.store(false, .monotonic);
+    bills_machine.gpu_floor_bytes.store(floor, .monotonic);
+    bills_machine.wired_floor_logged.store(false, .monotonic);
     log.info("[mem] GPU floor {d} MB (was {d} MB): system GPU in use {d} MB, MLX active {d} MB + cache {d} MB\n", .{
         floor >> 20,
         was >> 20,
@@ -184,14 +184,14 @@ pub fn resolveMlxCadence() void {
     const arch = device.archName(&arch_buf);
     const env_mb: ?[]const u8 = if (std.c.getenv("MLX_MAX_MB_PER_BUFFER")) |v| std.mem.span(v) else null;
     const env_ops: ?[]const u8 = if (std.c.getenv("MLX_MAX_OPS_PER_BUFFER")) |v| std.mem.span(v) else null;
-    bills.mlx_mb_per_buffer = bills.mlxPerBufferFromEnv(env_mb, bills.mlxDefaultMbPerBuffer(class));
-    const ops = bills.mlxPerBufferFromEnv(env_ops, bills.mlxDefaultOpsPerBuffer(class));
+    bills_machine.mlx_mb_per_buffer = bills_machine.mlxPerBufferFromEnv(env_mb, bills_machine.mlxDefaultMbPerBuffer(class));
+    const ops = bills_machine.mlxPerBufferFromEnv(env_ops, bills_machine.mlxDefaultOpsPerBuffer(class));
     log.info("[mem] MLX command buffers: {d} ops / {d} MB ({s}, {s}); prefill bill +{d} MB in flight\n", .{
         ops,
-        bills.mlx_mb_per_buffer,
+        bills_machine.mlx_mb_per_buffer,
         if (env_mb != null or env_ops != null) "env" else "default",
         if (arch.len > 0) arch else "unknown arch",
-        bills.cadenceInflightBytes(bills.mlx_mb_per_buffer) >> 20,
+        bills_machine.cadenceInflightBytes(bills_machine.mlx_mb_per_buffer) >> 20,
     });
     measureGpuFloor();
     working_set_at_start.store(getGpuWorkingSetLimit(), .monotonic);
@@ -204,7 +204,7 @@ pub fn resolveMlxCadence() void {
 ///
 /// Never RAISES a tighter existing cap.
 pub fn applyMlxCacheLimit() void {
-    const cap = bills.mlxCacheLimitBytes(metrics.getTotalMemBytes());
+    const cap = bills_machine.mlxCacheLimitBytes(metrics.getTotalMemBytes());
     if (cap == 0) return;
     var prev: usize = 0;
     _ = mlx.mlx_set_cache_limit(&prev, @intCast(cap));

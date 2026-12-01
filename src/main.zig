@@ -38,6 +38,7 @@ const chat_mod = @import("chat.zig");
 const server_mod = @import("server.zig");
 const server_state = @import("server_state.zig");
 const bills_mod = @import("bills.zig");
+const bills_machine = @import("bills_machine.zig");
 const scheduler_mod = @import("scheduler.zig");
 const model_load = @import("model_load.zig");
 const expert_stream_mod = @import("expert_stream.zig");
@@ -812,8 +813,8 @@ fn runCli(init: std.process.Init) !void {
         log.err("--mtp-min-depth {d} is above --mtp-max-depth {d}\n", .{ depth_bounds.active.min, depth_bounds.active.max });
         std.process.exit(1);
     };
-    var margin_buf: [bills_mod.WIRED_MARGIN_REFUSAL_MAX]u8 = undefined;
-    if (bills_mod.wiredMarginRefusal(&margin_buf, bills_mod.ceilingNow())) |why| {
+    var margin_buf: [bills_machine.WIRED_MARGIN_REFUSAL_MAX]u8 = undefined;
+    if (bills_machine.wiredMarginRefusal(&margin_buf, bills_machine.ceilingNow())) |why| {
         log.err("{s}\n", .{why});
         std.process.exit(1);
     }
@@ -1266,7 +1267,7 @@ fn runCli(init: std.process.Init) !void {
         );
         defer registry.deinit();
         registry.mem_cap_binds_alone = max_resident_mem_flag != null;
-        registry.static_ceiling_bytes = bills_mod.ceilingNowStatic().planning();
+        registry.static_ceiling_bytes = bills_machine.ceilingNowStatic().planning();
 
         // Register the loaded model. Use the pre-registered discovery entry
         // when available (so id/path/bytes_on_disk are consistent across
@@ -1510,7 +1511,7 @@ fn runHeadlessServe(
     const registry = try model_registry_mod.ModelRegistry.init(allocator, io, discovery, max_resident_models, effective_max_resident_mem, idle_evict_secs);
     defer registry.deinit();
     registry.mem_cap_binds_alone = max_resident_mem_flag != null;
-    registry.static_ceiling_bytes = bills_mod.ceilingNowStatic().planning();
+    registry.static_ceiling_bytes = bills_machine.ceilingNowStatic().planning();
 
     // Carrier entry for LoadParams (required field), never loaded here
     // (`no_initial_load`). Prefer a discovered stub (so it's listed in

@@ -114,7 +114,7 @@ const PackCtx = struct {
         self.job = load.JobTurn.begin(null, &self.cfg);
         errdefer self.job.end();
         const tier = load.ramDefaultTierFor(&self.cfg) orelse return error.Hy4RowsStreamed;
-        var settle: @import("../bills.zig").SettleBudget = .{};
+        var settle: @import("../bills_machine.zig").SettleBudget = .{};
         const budget = load.ramDefaultFor(io, a, &self.cfg, dir, tier, false, 0, &settle);
         if (!budget.resident) return error.Hy4RowsStreamed;
         const plan = try load.planExpertStreaming(io, a, &self.cfg, dir, budget.bytes, false);

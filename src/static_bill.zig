@@ -5,6 +5,7 @@
 const std = @import("std");
 const ledger = @import("ledger.zig");
 const bills = @import("bills.zig");
+const bills_machine = @import("bills_machine.zig");
 const gpu_mem = @import("gpu_mem.zig");
 const model_mod = @import("model.zig");
 const expert_io = @import("expert_io.zig");
@@ -120,22 +121,22 @@ pub fn onLedger(config: *const ModelConfig, warms: bool) bool {
     return warms and bills.ledgerArch(config);
 }
 
-/// B (part 9): the static-bill planning ceiling (`bills.ceilingNowStatic`, 0 GiB default wired margin unless
+/// B (part 9): the static-bill planning ceiling (`bills_machine.ceilingNowStatic`, 0 GiB default wired margin unless
 /// overridden) less what the process held before this load: what MLX holds, its cache too, and the other resident
 /// models (the engine's free buffers among them, each load on the ledger at its whole budget), and the decoder pools
 /// lent out of it.
 pub fn budgetFor(b: Before) u64 {
     const mlx_cache = gpu_mem.cacheBytes() -| gpu_mem.engineFree();
-    const others = (bills.promisedActive(gpu_mem.activeBytes(), null) -| b.activeSince()) +| mlx_cache +| b.held.free;
-    return bills.ceilingNowStatic().planning() -| others;
+    const others = (bills_machine.promisedActive(gpu_mem.activeBytes(), null) -| b.activeSince()) +| mlx_cache +| b.held.free;
+    return bills_machine.ceilingNowStatic().planning() -| others;
 }
 
 /// Exact unsigned bytes donors must cede so `budgetFor(b) >= target`, preserving any saturation deficit
 /// when `others > ceilingNowStatic().planning()`.
 pub fn budgetShortfall(b: Before, target: u64) u64 {
     const mlx_cache = gpu_mem.cacheBytes() -| gpu_mem.engineFree();
-    const others = (bills.promisedActive(gpu_mem.activeBytes(), null) -| b.activeSince()) +| mlx_cache +| b.held.free;
-    return (others +| target) -| bills.ceilingNowStatic().planning();
+    const others = (bills_machine.promisedActive(gpu_mem.activeBytes(), null) -| b.activeSince()) +| mlx_cache +| b.held.free;
+    return (others +| target) -| bills_machine.ceilingNowStatic().planning();
 }
 
 /// The budget of a load's ledger inside `room` (`budgetFor`): `--memory-budget-gb`, the whole of what the user gave this

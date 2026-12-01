@@ -822,7 +822,7 @@ pub const ModelRegistry = struct {
     /// co-residence (with total resident + ledger post-cede floor bounded by `static_ceiling_bytes`), and a sole model
     /// is the load preflight's call.
     mem_cap_binds_alone: bool = true,
-    /// Planning static-bill ceiling (`bills.ceilingNowStatic().planning()`), populated in `main.zig` and settable in
+    /// Planning static-bill ceiling (`bills_machine.ceilingNowStatic().planning()`), populated in `main.zig` and settable in
     /// unit tests. When `mem_cap_binds_alone == false`, total projected memory (all ledger + off-ledger models) is
     /// bounded by `@max(max_resident_mem, static_ceiling_bytes)` so overflowing ledger or mixed pairs evict LRU cleanly.
     static_ceiling_bytes: u64 = 0,

@@ -26,7 +26,7 @@ const kv_quant_mod = @import("kv_quant.zig");
 const update_mod = @import("update.zig");
 const pack_update = @import("pack_update.zig");
 const effort_mod = @import("effort.zig");
-const bills = @import("bills.zig");
+const bills_machine = @import("bills_machine.zig");
 const settings_resolve = @import("settings_resolve.zig");
 const status_mod = @import("status.zig");
 
@@ -65,7 +65,7 @@ pub const ServerView = struct {
     /// This Mac's RAM and the `iogpu.wired_limit_mb` this process read at start, in bytes (0 = unknown / undeclared).
     total_ram: u64 = 0,
     wired_in_use: u64 = 0,
-    wire_now: bills.WireLimits = .{},
+    wire_now: bills_machine.WireLimits = .{},
 };
 
 /// The file value of one key as a JSON value, or null when the file had none.
@@ -251,16 +251,16 @@ fn writeRow(w: *std.Io.Writer, r: effort_mod.Row) !void {
 }
 
 /// The three wire limits now, the GPU limit this process uses, and the one command that sets the standard one
-/// (all three limits, `bills.wireLimitsCommand`).
+/// (all three limits, `bills_machine.wireLimitsCommand`).
 fn writeGpuLimit(w: *std.Io.Writer, view: ServerView) !void {
-    const standard = bills.standardWiredLimitMb(view.total_ram);
+    const standard = bills_machine.standardWiredLimitMb(view.total_ram);
     if (standard == 0) return w.writeAll(",\"gpu_limit\":null");
     var cmd: [192]u8 = undefined;
     const now = view.wire_now;
     try w.print(",\"gpu_limit\":{{\"total_ram_bytes\":{d},\"iogpu_mb\":{d},\"global_user_wire_bytes\":{d},\"user_wire_bytes\":{d},\"in_use_mb\":{d},\"standard_mb\":{d},\"command\":", .{
         view.total_ram, now.iogpu_mb, now.global_user_bytes, now.user_bytes, view.wired_in_use >> 20, standard,
     });
-    try writeJson(w, bills.wireLimitsCommand(&cmd, standard));
+    try writeJson(w, bills_machine.wireLimitsCommand(&cmd, standard));
     try w.writeAll(",\"applies\":\"run it in Terminal, then restart sushi: the limit is read at start, and macOS resets it at reboot\"}");
 }
 
@@ -743,8 +743,8 @@ pub fn handleGet(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
         .ask_bytes = server.diskAsk().bytes,
         .think = effort_mod.think_effort_flag,
         .total_ram = status_mod.getTotalMemBytes(),
-        .wired_in_use = bills.ceilingNow().declared orelse 0,
-        .wire_now = bills.wireLimitsNow(),
+        .wired_in_use = bills_machine.ceilingNow().declared orelse 0,
+        .wire_now = bills_machine.wireLimitsNow(),
     });
     defer allocator.free(body);
     try http.sendResponse(stream, "200 OK", "application/json", body);
@@ -1112,7 +1112,7 @@ const wired_margin_flag_applies = "set by --wired-margin-gib until a start witho
 /// The launch flag outranks the saved value inside `wiredMarginBytes`, so a save under it is kept and not applied.
 fn applyWiredMargin(locks: *const model_settings.LaunchLocks, value: ?std.json.Value, moved: bool) []const u8 {
     server_state.setWiredMarginFile(if (value) |v| std.math.cast(u32, v.integer) else null);
-    if (moved) bills.relogCeiling();
+    if (moved) bills_machine.relogCeiling();
     return if (locks.wired_margin_gib.set) "saved; --wired-margin-gib still sets the margin until a start without it" else wired_margin_applies;
 }
 
@@ -2362,7 +2362,7 @@ const TestHost = struct {
     }
 
     fn sawServer(self: *TestHost) void {
-        self.margin_at_forget = bills.ceilingNow().margin;
+        self.margin_at_forget = bills_machine.ceilingNow().margin;
         self.skip_at_forget = scheduler.skipMemPreflight();
         self.max_request_at_forget = server_state.max_request_bytes.load(.monotonic);
     }
@@ -2531,17 +2531,17 @@ test "settings api: a save forgets the stored load failures only for a key whose
 test "settings api: a save that moves the margin logs one new ceiling line, and one that moves nothing logs none" {
     const globals = SavedGlobals.take();
     defer globals.restore();
-    const limit_was = bills.wired_limit_mb_override;
-    const floor_was = bills.gpu_floor_bytes.load(.monotonic);
-    const logged_was = bills.wired_floor_logged.load(.monotonic);
+    const limit_was = bills_machine.wired_limit_mb_override;
+    const floor_was = bills_machine.gpu_floor_bytes.load(.monotonic);
+    const logged_was = bills_machine.wired_floor_logged.load(.monotonic);
     defer {
-        bills.wired_limit_mb_override = limit_was;
-        bills.gpu_floor_bytes.store(floor_was, .monotonic);
-        bills.wired_floor_logged.store(logged_was, .monotonic);
+        bills_machine.wired_limit_mb_override = limit_was;
+        bills_machine.gpu_floor_bytes.store(floor_was, .monotonic);
+        bills_machine.wired_floor_logged.store(logged_was, .monotonic);
         log.closeFile();
     }
-    bills.wired_limit_mb_override = 120_000;
-    bills.gpu_floor_bytes.store(0, .monotonic);
+    bills_machine.wired_limit_mb_override = 120_000;
+    bills_machine.gpu_floor_bytes.store(0, .monotonic);
     server_state.wired_margin_flag_bytes = null;
     model_settings.launch_locks = .{};
     var tmp = testing.tmpDir(.{});
@@ -2556,27 +2556,27 @@ test "settings api: a save that moves the margin logs one new ceiling line, and 
     const a = arena_state.allocator();
     const status = @import("status.zig");
     const total_was = status.total_mem_override;
-    const static_was = bills.static_ceiling_override;
+    const static_was = bills_machine.static_ceiling_override;
     defer {
         status.total_mem_override = total_was;
-        bills.static_ceiling_override = static_was;
+        bills_machine.static_ceiling_override = static_was;
     }
     status.total_mem_override = 128 << 30;
-    bills.static_ceiling_override = 100 << 30;
+    bills_machine.static_ceiling_override = 100 << 30;
     var host: TestHost = .{ .io = testing.io, .path = path };
     const bodies = [_][]const u8{
         "{\"server\":{\"wired_margin_gib\":2}}", // unchanged
         "{\"server\":{\"wired_margin_gib\":8}}", // moved
         "{\"server\":{\"wired_margin_gib\":8}}", // unchanged again
     };
-    bills.wired_floor_logged.store(false, .monotonic);
-    _ = bills.ceilingNow();
+    bills_machine.wired_floor_logged.store(false, .monotonic);
+    _ = bills_machine.ceilingNow();
     var seen: usize = 1;
     const expect_new = [_]usize{ 0, 1, 0 };
     for (bodies, expect_new) |body, new| {
         try testing.expect(try save(&host, a, testing.io, path, parseRequest(a, body).ok, "", null) == .saved);
-        _ = bills.ceilingNow();
-        _ = bills.ceilingNow();
+        _ = bills_machine.ceilingNow();
+        _ = bills_machine.ceilingNow();
         const text = try tmp.dir.readFileAlloc(testing.io, "model-settings.json.log", a, .limited(1 << 16));
         const lines = std.mem.count(u8, text, "[mem] ceiling");
         try testing.expectEqual(seen + new, lines);
