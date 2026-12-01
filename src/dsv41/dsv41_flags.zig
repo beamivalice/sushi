@@ -1,6 +1,5 @@
 //! DeepSeek-V4.1's launch face (the `flags` slot of `arch.zig`): the launch flags it cannot act on and the borrow
 //! hooks the server installs.
-const std = @import("std");
 const model = @import("../model.zig");
 const flags = @import("../arch/flags.zig");
 const borrow = @import("dsv41_borrow.zig");
@@ -68,20 +67,16 @@ pub const serve = struct {
 };
 
 /// A launch flag with nothing to act on here; null when every flag given applies.
-pub fn refusal(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]const u8 {
+pub fn refusal(_: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]const u8 {
     if (use.kv_quant) return "--kv-quant has no effect on deepseek_v41: its compressed state is stored as the QAT round trips left it, so there is no KV cache to quantize; drop the flag";
     if (use.qwen_gdn_16) return "--qwen-gdn has no effect on deepseek_v41: it has no GatedDeltaNet layers; drop the flag";
     if (use.mtp_head_kv_quant) return "--mtp-head-kv-quant has no effect on deepseek_v41: its DSpark stages keep their own windows; drop the flag";
-    const block = if (config.dsv41) |c| c.dspark.block else 0;
-    if (block > 0) {
-        if (use.mtp_max_depth > block) return depthAboveBlock("--mtp-max-depth", use.mtp_max_depth, block);
-        if (use.mtp_min_depth > block) return depthAboveBlock("--mtp-min-depth", use.mtp_min_depth, block);
-    }
     return null;
 }
 
-var depth_refusal_buf: [160]u8 = undefined;
-
-fn depthAboveBlock(flag: []const u8, given: u32, block: u32) []const u8 {
-    return std.fmt.bufPrint(&depth_refusal_buf, "{s} {d} is above deepseek_v41's DSpark block of {d} drafts; use {d} or lower", .{ flag, given, block, block }) catch "an MTP depth flag is above deepseek_v41's DSpark block";
+/// Maximum DSpark draft count supported on this checkpoint; null when DSpark is absent.
+pub fn mtpDepthCap(config: *const model.ModelConfig) ?flags.MtpDepthCap {
+    const c = config.dsv41 orelse return null;
+    if (c.dspark.block == 0) return null;
+    return .{ .max_depth = c.dspark.block, .label = "deepseek_v41's DSpark block" };
 }

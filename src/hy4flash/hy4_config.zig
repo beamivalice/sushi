@@ -15,6 +15,9 @@ pub const widest_chunk: u32 = 8192;
 /// The widest chunk a load fixes when no bound names one: on an M5 Max the 2.25bpw pack prefills a 4k prompt within 2%
 /// of 8192's rate, and the narrower arena leaves the context more memory.
 pub const default_chunk: u32 = 4096;
+/// Widest speculative verify block whose rows match one-row decode (`@min(hy4_row.max_rows, hy4_absorb.max_rows)`),
+/// mirrored here MLX-free so `hy4_flags` and host tests share the verify cap.
+pub const verify_rows_max: u32 = 8;
 
 pub const LayerKind = enum(u1) { sliding, sparse };
 

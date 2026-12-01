@@ -584,8 +584,10 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
 - **Grouped DFly2** (`hy4_sched.groupForward`, `hy4_dfly.draftBatch`, `hy4_plan.groupWidthTemplates`, `hy4_model.extendGroups`):
   when two or more slots decode together on a resident or `>= 2 * top_k`-slot streamed Cooler load (`hy4_plan.streamedRowsCap`,
   `hy4_sched.joined_rows_min = 2`), eligible handover-ready slots (`Model.hasHandover`) draft in one batched 5-layer DFly2
-  pass running `n_use + 1` causal rows/slot on the static arena (`hy4_plan.runDraftBatch`, capping `total <= 64` rows, with
-  `hy4_plan.groupDraftWidth` bounding per-slot drafts by `by_batch = (64 / slots) -| 1` and uniform `share = groupRows -| 1`).
+  pass running `draft_w + 1` causal rows/slot on the static arena (`hy4_plan.runDraftBatch`, capping `total <= 64` rows, with
+  `hy4_plan.groupDraftWidth` bounding per-slot drafts by `by_batch = (64 / slots) -| 1` and uniform `share = groupRows -| 1`,
+  clamped pre-`draftBatch` by `slotMaxDrafts` to `--mtp-max-depth`, `drafter_diag`, `draftLimit()`, and `max_tokens` remaining;
+  `warmDrafter` and `warmJoinedGroups` warm all `1..max_n_use` widths so clamped runs compile 0 late Metal pipelines).
   Verify widths are allocated by calibrated marginal-gain confidence knapsack (`allocateGroupWidths` + `pickPlannedTemplate`,
   treating non-finite probabilities as 0 and disarming finished verify slots from error rollback) and ordered descending to
   match recorded `groupWidthTemplates` (`joinedGroupProbeSlots`), online cost/gating runs via `GroupCost` (`GroupCost.forLoad`:

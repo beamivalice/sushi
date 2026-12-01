@@ -33,7 +33,7 @@ const Trunk = transformer_mod.Trunk;
 /// Users can cap rounds with `--mtp-max-depth`; the Generator's adaptive
 /// controller demotes/promotes within [1, configured].
 pub const DEFAULT_DEPTH: u32 = 3;
-pub const MAX_DEPTH: u32 = 8;
+pub const MAX_DEPTH: u32 = @import("mtp_depth_bounds.zig").default_max_depth;
 
 /// `--max-mtp-ctx`: MTP stays off past this many prompt tokens (inclusive; 0 = unlimited).
 /// A machine limit: `enable_mtp:true` in the body does not lift it. MTP only.

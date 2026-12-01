@@ -302,8 +302,9 @@ pub fn Rounds(comptime A: type) type {
                 try drafterCopyDrafts(self, allocator, t1, ids_buf[1..])
             else
                 0;
+            const rem_budget: ?u32 = if (self.max_tokens > 0) self.max_tokens -| self.completion_tokens else null;
             const policy_rows: ?usize = if (copied > 0) copied + 1 else if (self.spec_disabled_runtime and self.spec_disable_reason == .max_ctx) 1 else switch (diag) {
-                .off, .log => fixed_rows orelse if (policy.next() == .plain) 1 else null,
+                .off, .log => if (policy.range.max_rows <= 1 or (rem_budget != null and rem_budget.? <= 1)) 1 else fixed_rows orelse if (policy.next() == .plain) 1 else null,
                 .rows => |n| n,
                 .sweep => drafter_sweep_rows[self.drafter_stats.rounds % drafter_sweep_rows.len],
             };
@@ -317,11 +318,12 @@ pub fn Rounds(comptime A: type) type {
             var block_len: usize = 1 + copied;
             if (meter) |m| m.mark(.entry);
             if (copied == 0 and (forced == null or forced.? > 1)) {
-                // An arch that drafts to a limit takes the policy's shorter block after misses.
-                block = if (comptime @hasDecl(A, "draftMeasured"))
-                    try A.draftMeasured(xfm, &self.ctx, t1, if (adaptive and forced == null) policy.draftLimit() else null, meter)
-                else
-                    try A.draft(xfm, &self.ctx, t1);
+                // An arch that drafts to a limit honors `--mtp-max-depth`, remaining token budget, and the policy's shorter block after misses.
+                block = if (comptime @hasDecl(A, "draftMeasured")) blk: {
+                    const lim = policy.draftCap(diag, forced, A.stageBlock(xfm), rem_budget);
+                    if (lim) |l| std.debug.assert(l > 0);
+                    break :blk try A.draftMeasured(xfm, &self.ctx, t1, lim, meter);
+                } else try A.draft(xfm, &self.ctx, t1);
                 block_len = block.?.ids.len;
                 @memcpy(ids_buf[0..block_len], block.?.ids);
                 @memcpy(conf_buf[0 .. block_len - 1], block.?.conf);
@@ -1049,4 +1051,158 @@ test "drafter_round: clamps copy and extendStage verify width to narrowVerifyMax
     }
     w_open = false;
     try core.endWide();
+}
+
+test "drafter_round: measuredRound clamps draftMeasured pre-draft to --mtp-max-depth while leaving .rows/.sweep unclamped" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const State = struct {
+        var calls: u64 = 0;
+        var last_limit: ?u32 = null;
+    };
+    const StubAdapter = struct {
+        pub const max_verify_rows: u8 = 8;
+        pub const copy_narrow: usize = 5;
+        pub const diag_env = "SUSHI_TEST_DRAFTER_DIAG";
+        pub const row_grammar = @import("row_grammar.zig");
+        pub const Draft = struct {
+            ids: []const u32,
+            conf: []const f32,
+            pub fn deinit(_: *Draft) void {}
+        };
+        const full_ids = [_]u32{ 5, 6, 7, 8, 9, 10 };
+        const full_conf = [_]f32{ 2.0, 2.0, 2.0, 2.0, 2.0 };
+        pub fn draftMeasured(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32, limit: ?u32, _: ?*RoundMeter) !Draft {
+            State.calls += 1;
+            State.last_limit = limit;
+            const n_d: usize = @min(limit orelse 5, 5);
+            return .{ .ids = full_ids[0 .. n_d + 1], .conf = full_conf[0..n_d] };
+        }
+        pub fn verify(xfm: *Trunk, _: *@import("trunk.zig").ForwardCtx, ids: []const u32) !mlx.mlx_array {
+            const rows: usize = ids.len;
+            const n_vocab: usize = 16;
+            var data: [8 * 16]f32 = @splat(0);
+            for (0..rows) |r| {
+                const target: usize = if (r + 1 < rows) ids[r + 1] else 11;
+                data[r * n_vocab + target] = 10.0;
+            }
+            const shape = [_]c_int{ 1, @intCast(rows), @intCast(n_vocab) };
+            const raw = mlx.mlx_array_new_data(&data, &shape, 3, .float32);
+            defer _ = mlx.mlx_array_free(raw);
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_astype(&out, raw, .float32, xfm.s));
+            return out;
+        }
+        pub fn finish(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !void {}
+        pub fn verdictStream(_: *const Trunk, st: mlx.mlx_stream) mlx.mlx_stream {
+            return st;
+        }
+        pub fn sampledDraws(_: sampler.SamplingParams, _: mlx.mlx_array, _: usize, _: mlx.mlx_stream) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn vocab(_: *const Trunk) usize {
+            return 16;
+        }
+        pub fn stageBlock(_: *const Trunk) u32 {
+            return 5;
+        }
+        pub fn copyArm(_: *const Trunk) ?CopyArm {
+            return null;
+        }
+        pub fn widthExact(_: *const Trunk) bool {
+            return true;
+        }
+    };
+    const R = Rounds(StubAdapter);
+
+    var xfm = @import("test_support.zig").testTrunk("");
+    xfm.s = s;
+    _ = @import("arch/handle.zig").fixtureHandle(&xfm);
+    var cache = try @import("trunk.zig").KVCache.init(testing.allocator, 0);
+    defer cache.deinit();
+    var moe_off: usize = 0;
+
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.ctx = .{ .cache = &cache, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    gen.timer = io_util.Stopwatch.init(testing.io);
+    gen.done = false;
+    gen.drafter_on = true;
+    gen.drafter_diag = .off;
+    gen.drafter_copy = false;
+    gen.drafter_pending = false;
+    gen.drafter_round_ends_at = null;
+    gen.drafter_stats = .{};
+    gen.drafter_policy = drafter_rows.Policy.init(.{ .max = 2 }, 5);
+    gen.drafter_copy_backoff = .{};
+    gen.drafter_timing = .{ .draft_ms = 2.0, .plain_ms = 10.0, .step_ms = 3.0 };
+    gen.spec_disabled_runtime = false;
+    gen.spec_disable_reason = .none;
+    gen.opts = .{};
+    gen.sampling = .{ .temperature = 0.0 };
+    gen.eos_token_ids = &.{};
+    gen.prompt_ids_owned = &.{};
+    gen.drafter_masks = .empty;
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    gen.completion_tokens = 0;
+    gen.max_tokens = 128;
+    gen.step = 0;
+    gen.last_cache_clear_step = 0;
+    gen.consecutive_pad = 0;
+    gen.timeout_ns = 0;
+    gen.stall = .{};
+    gen.finish_reason = "length";
+    gen.stop_token = null;
+    gen.next_token_id = 5;
+    gen.pending = null;
+    gen.work_epoch = 1;
+    gen.epoch_moved = false;
+    gen.mtp_regime_clock = .{};
+    gen.mtp_serial_clock = .{};
+    gen.mtp_serial_warm = 0;
+    gen.spec_round_prev_width = null;
+    gen.spec_round_prev_width2 = null;
+
+    State.calls = 0;
+    State.last_limit = null;
+
+    // 1. --mtp-max-depth 2 clamps draftMeasured pre-draft to limit = 2.
+    if (try R.measuredRound(&gen, testing.allocator, null)) |r| testing.allocator.free(r.tokens);
+    try testing.expectEqual(@as(u64, 1), State.calls);
+    try testing.expectEqual(@as(?u32, 2), State.last_limit);
+
+    // 2. .rows diagnostic leaves draftMeasured unclamped (limit = null) even when policy.range.max_rows is 3.
+    gen.drafter_diag = .{ .rows = 6 };
+    if (try R.measuredRound(&gen, testing.allocator, null)) |r| testing.allocator.free(r.tokens);
+    try testing.expectEqual(@as(u64, 2), State.calls);
+    try testing.expectEqual(@as(?u32, null), State.last_limit);
+
+    // 3. range.max_rows == 1 skips draftMeasured cleanly instead of passing limit = 0.
+    gen.drafter_diag = .off;
+    gen.drafter_policy.range.max_rows = 1;
+    if (try R.measuredRound(&gen, testing.allocator, null)) |r| testing.allocator.free(r.tokens);
+    try testing.expectEqual(@as(u64, 2), State.calls);
+
+    // 4. Remaining token budget clamps draftMeasured pre-draft (`rem = 2` -> `limit = 1`) and skips drafting at `rem = 1`.
+    gen.drafter_policy = drafter_rows.Policy.init(.{}, 5);
+    gen.max_tokens = gen.completion_tokens + 2;
+    if (try R.measuredRound(&gen, testing.allocator, null)) |r| {
+        defer testing.allocator.free(r.tokens);
+        try testing.expectEqual(@as(usize, 2), r.tokens.len);
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 3), State.calls);
+    try testing.expectEqual(@as(?u32, 1), State.last_limit);
+    try testing.expect(gen.done);
+
+    gen.done = false;
+    gen.max_tokens = gen.completion_tokens + 1;
+    if (try R.measuredRound(&gen, testing.allocator, null)) |r| {
+        defer testing.allocator.free(r.tokens);
+        try testing.expectEqual(@as(usize, 1), r.tokens.len);
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 3), State.calls);
+    try testing.expect(gen.done);
 }

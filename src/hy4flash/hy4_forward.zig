@@ -346,6 +346,12 @@ fn mmAs(o: *Ops, a: Arr, b: Arr, rows_as: ?c_int) !Arr {
 /// The widest block whose rows take their one-row step's shapes (a speculative verify).
 pub const verify_rows_max: c_int = @min(hy4_row.max_rows, hy4_absorb.max_rows);
 
+comptime {
+    if (@as(u32, @intCast(verify_rows_max)) != @import("hy4_config.zig").verify_rows_max) {
+        @compileError("hy4_config.verify_rows_max must match hy4_forward.verify_rows_max");
+    }
+}
+
 pub fn groupRows(drafts: usize, cap: usize, slots: usize) usize {
     if (slots == 0) return 0;
     const block = @min(drafts + 1, @as(usize, @intCast(verify_rows_max)));

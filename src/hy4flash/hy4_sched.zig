@@ -549,30 +549,41 @@ fn groupForward(
     var draft_t1s: [max_rows]u32 = undefined;
     var draft_slot_idx: [max_rows]usize = undefined;
     var slot_draft_idx: [max_rows]?usize = @splat(null);
+    var slot_max_d: [max_rows]usize = @splat(0);
     var any_forced = false;
+    var max_needed_d: usize = 0;
     var nd: usize = 0;
     for (batch.*, ctxs, 0..) |slot, ctx, i| {
         const req = hy4_state.requestOf(ctx) orelse return error.Hy4NoRequest;
         reqs[i] = req;
         const gen = if (slot.legacy_gen) |*g| g else continue;
         if (!slotWantsGroupDraft(gen) or !m.hasHandover(req)) continue;
+        const max_d = slotMaxDrafts(gen, m.config.dfly.draft, cap, n);
+        if (max_d == 0) continue;
         if (gen.drafter_policy.range.min_rows > 1 or gen.drafter_diag == .rows or gen.drafter_diag == .sweep) any_forced = true;
         slot_draft_idx[i] = nd;
+        slot_max_d[i] = max_d;
         draft_ctxs[nd] = ctx;
         draft_t1s[nd] = gen.next_token_id;
         draft_slot_idx[nd] = i;
+        max_needed_d = @max(max_needed_d, max_d);
         nd += 1;
     }
-    if (nd == 0) return plainBatchedForward(sch, allocator, xfm, batch.*, next_tokens, ctxs, false, null, epoch_moved, .ineligible);
+    if (nd == 0 or max_needed_d == 0) return plainBatchedForward(sch, allocator, xfm, batch.*, next_tokens, ctxs, false, null, epoch_moved, .ineligible);
 
-    // Match the exact `n_use` recorded in `hy4_plan.record` for `nd` drafting slots (`groupDraftWidth`).
-    const draft_w: usize = if (nd >= 2) hy4_plan.groupDraftWidth(@as(usize, m.config.dfly.draft), cap, nd) else @as(usize, m.config.dfly.draft);
+    // Match the exact `n_use` recorded in `hy4_plan.record` for `nd` drafting slots (`groupDraftWidth`),
+    // clamped before `draftBatch` so `--mtp-max-depth`, `drafter_diag`, `draftLimit()`, and `max_tokens` never run unverified DFly2 steps.
+    const draft_w: usize = groupDraftPlanWidth(m.config.dfly.draft, cap, nd, max_needed_d);
     if (draft_w == 0) return plainBatchedForward(sch, allocator, xfm, batch.*, next_tokens, ctxs, false, null, epoch_moved, if (m.config.dfly.draft == 0) .ineligible else .cap);
 
     var draft_out: [max_rows]hy4_dfly.Drafter.Draft = undefined;
     var draft_made: usize = 0;
     defer for (draft_out[0..draft_made]) |*b| b.deinit();
     var draft_timer = @import("../io_util.zig").Stopwatch.init(sch.io);
+    if (comptime @import("builtin").is_test) {
+        knobs.last_draft_w_for_test = draft_w;
+        knobs.draft_batch_calls_for_test += 1;
+    }
     try hy4_drafter.draftBatch(xfm, draft_ctxs[0..nd], draft_t1s[0..nd], draft_w, draft_out[0..nd]);
     draft_made = nd;
     const batch_draft_ns = draft_timer.read();
@@ -613,7 +624,7 @@ fn groupForward(
         const gen = &slot.legacy_gen.?;
         const b = &draft_out[di];
         if (comptime @import("builtin").is_test) {
-            const w = @min(b.ids.len, budget);
+            const w = @min(b.ids.len, @min(budget, slot_max_d[i] + 1));
             min_rows_slot[i] = w;
             max_rows_slot[i] = w;
             desired_rows[i] = w;
@@ -624,6 +635,7 @@ fn groupForward(
                 .off, .log => @min(cut, @max(@as(usize, 1), gen.drafter_policy.range.max_rows)),
                 .sweep => cut,
             };
+            max_w = @min(max_w, slot_max_d[i] + 1);
             if (use_narrow) max_w = @min(max_w, cap_w);
             max_rows_slot[i] = @max(@as(usize, 1), max_w);
             min_rows_slot[i] = switch (gen.drafter_diag) {
@@ -1011,6 +1023,28 @@ pub fn evalGroupVerdicts(
 fn classifyGroupPlain(draft_idx: ?usize, slot_max_rows: usize, cap_blocked: bool) PlainReason {
     if (draft_idx == null or slot_max_rows <= 1) return .ineligible;
     return if (cap_blocked) .cap else .gain;
+}
+
+fn slotMaxDrafts(gen: *const Generator, block_drafts: u32, cap: usize, n: usize) usize {
+    const verify_drafts_max: usize = @as(usize, @intCast(@import("hy4_forward.zig").verify_rows_max)) - 1;
+    const rem = gen.max_tokens -| gen.completion_tokens;
+    var max_d: usize = @min(@min(@as(usize, block_drafts), verify_drafts_max), @min(cap -| n, rem -| 1));
+    switch (gen.drafter_diag) {
+        .rows => |r| max_d = @min(max_d, r -| 1),
+        .off, .log => {
+            max_d = @min(max_d, gen.drafter_policy.range.max_rows -| 1);
+            if (gen.drafter_policy.draftLimit()) |lim| max_d = @min(max_d, lim);
+        },
+        .sweep => {},
+    }
+    return max_d;
+}
+
+fn groupDraftPlanWidth(block_drafts: u32, cap: usize, nd: usize, max_needed_d: usize) usize {
+    const hy4_plan = @import("hy4_plan.zig");
+    const block: usize = @intCast(block_drafts);
+    const plan_w: usize = if (nd >= 2) hy4_plan.groupDraftWidth(block, cap, nd) else block;
+    return @min(plan_w, max_needed_d);
 }
 
 fn slotWantsGroupDraft(gen: *const Generator) bool {
@@ -2600,4 +2634,326 @@ test "hy4 grouped .rows pushRowsLmHeadNax eligibility predicate requires STQ hea
 
     m.lm_head_stq = null;
     try testing.expect(!batchAllowsLmHeadNax(&m, &all_unseeded, 16));
+}
+
+test "hy4_sched: slotMaxDrafts and groupDraftPlanWidth clamp pre-draftBatch widths" {
+    const testing = std.testing;
+    const depth_bounds = @import("../mtp_depth_bounds.zig");
+    const Policy = @import("../drafter_rows.zig").Policy;
+    const Range = @import("../drafter_rows.zig").Range;
+
+    var gen: Generator = undefined;
+    gen.drafter_on = true;
+    gen.done = false;
+    gen.spec_disabled_runtime = false;
+    gen.max_tokens = 100;
+    gen.completion_tokens = 0;
+    gen.drafter_diag = .off;
+    gen.drafter_policy = Policy.init(.{}, 5);
+
+    // Default unbounded: capped at dfly.draft (5), verify_rows_max - 1 (7), and cap - n.
+    try testing.expectEqual(@as(usize, 5), slotMaxDrafts(&gen, 5, 16, 2));
+    try testing.expectEqual(@as(usize, 2), slotMaxDrafts(&gen, 5, 4, 2));
+    try testing.expectEqual(@as(usize, 0), slotMaxDrafts(&gen, 5, 2, 2));
+    gen.drafter_policy.range = Range.of(.{}, 10);
+    try testing.expectEqual(@as(usize, 7), slotMaxDrafts(&gen, 10, 16, 2));
+    gen.drafter_policy.range = Range.of(.{}, 5);
+
+    // --mtp-max-depth 2 clamps via drafter_policy.range.max_rows (= 3 => 2 drafts).
+    gen.drafter_policy.range = Range.of(depth_bounds.Bounds{ .max = 2 }, 5);
+    try testing.expectEqual(@as(usize, 2), slotMaxDrafts(&gen, 5, 16, 2));
+
+    // Range pinned to max_rows = 1 leaves 0 drafts.
+    gen.drafter_policy.range.max_rows = 1;
+    try testing.expectEqual(@as(usize, 0), slotMaxDrafts(&gen, 5, 16, 2));
+
+    // Policy.draftLimit() (= 2 when low_stages == 3 and min_rows == 1) clamps pre-draftBatch too.
+    gen.drafter_policy.range = Range.of(.{}, 5);
+    gen.drafter_policy.low_stages = 3;
+    try testing.expectEqual(@as(usize, 2), slotMaxDrafts(&gen, 5, 16, 2));
+    gen.drafter_policy.low_stages = 0;
+
+    // drafter_diag = .rows overrides policy and clamps to r -| 1.
+    gen.drafter_diag = .{ .rows = 3 };
+    try testing.expectEqual(@as(usize, 2), slotMaxDrafts(&gen, 5, 16, 2));
+    gen.drafter_diag = .{ .rows = 1 };
+    try testing.expectEqual(@as(usize, 0), slotMaxDrafts(&gen, 5, 16, 2));
+    gen.drafter_diag = .off;
+
+    // Remaining tokens (`max_tokens - completion_tokens`) clamps pre-draftBatch; rem <= 1 yields 0.
+    gen.max_tokens = 10;
+    gen.completion_tokens = 7;
+    try testing.expectEqual(@as(usize, 2), slotMaxDrafts(&gen, 5, 16, 2));
+    gen.completion_tokens = 8;
+    try testing.expectEqual(@as(usize, 1), slotMaxDrafts(&gen, 5, 16, 2));
+    gen.completion_tokens = 9;
+    try testing.expectEqual(@as(usize, 0), slotMaxDrafts(&gen, 5, 16, 2));
+    gen.completion_tokens = 10;
+    try testing.expectEqual(@as(usize, 0), slotMaxDrafts(&gen, 5, 16, 2));
+
+    // groupDraftPlanWidth respects `groupDraftWidth` for nd >= 2 and `block` for nd == 1, clamped by max_needed_d.
+    try testing.expectEqual(@as(usize, 5), groupDraftPlanWidth(5, 16, 2, 5));
+    try testing.expectEqual(@as(usize, 2), groupDraftPlanWidth(5, 16, 2, 2));
+    try testing.expectEqual(@as(usize, 3), groupDraftPlanWidth(5, 16, 4, 5));
+    try testing.expectEqual(@as(usize, 2), groupDraftPlanWidth(5, 16, 4, 2));
+    try testing.expectEqual(@as(usize, 2), groupDraftPlanWidth(5, 16, 1, 2));
+    try testing.expectEqual(@as(usize, 0), groupDraftPlanWidth(5, 16, 2, 0));
+}
+
+test "hy4_sched: groupForward clamps draft_w before draftBatch for max depth, drafter_diag, max_tokens, and skips rem <= 1" {
+    const testing = std.testing;
+    const KVCache = @import("../kv_cache.zig").KVCache;
+    const hy4_dfly = @import("hy4_dfly.zig");
+    const hy4_drafter = @import("hy4_drafter.zig");
+    const depth_bounds = @import("../mtp_depth_bounds.zig");
+    const Policy = @import("../drafter_rows.zig").Policy;
+    const Range = @import("../drafter_rows.zig").Range;
+
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const prev_calls = knobs.draft_batch_calls_for_test;
+    const prev_w = knobs.last_draft_w_for_test;
+    defer {
+        knobs.draft_batch_calls_for_test = prev_calls;
+        knobs.last_draft_w_for_test = prev_w;
+    }
+
+    const Ops = @import("../mlx_ops.zig").Ops;
+    var o: Ops = .{ .s = s };
+    defer o.deinit();
+    const dim: c_int = 16;
+    const hc_mult: c_int = 4;
+    const vocab: c_int = 16;
+    const ones_vd = try o.ones(&.{ vocab, dim }, .bfloat16);
+    var lm_host: [16 * 16]f32 = @splat(0);
+    @memset(lm_host[3 * 16 .. 4 * 16], 1.0);
+    const lm_raw = try mlx.newData(&lm_host, &[_]c_int{ vocab, dim }, .float32);
+    defer _ = mlx.mlx_array_free(lm_raw);
+    const lm_vd = try o.cast(lm_raw, .bfloat16);
+    const ones_d = try o.ones(&.{dim}, .float32);
+    const zeros_1d = try o.zeros(&.{ 1, dim }, .float32);
+    const zeros_hc_fn = try o.zeros(&.{ hc_mult, hc_mult * dim }, .float32);
+    const zeros_hc_base = try o.zeros(&.{hc_mult}, .float32);
+    const zeros_1 = try o.zeros(&.{1}, .float32);
+    const zeros_d2d = try o.zeros(&.{ dim, 2 * dim }, .bfloat16);
+    const zeros_dd = try o.zeros(&.{ dim, dim }, .bfloat16);
+    const zeros_1d_proj = try o.zeros(&.{ 1, dim }, .bfloat16);
+
+    var m = hy4_model.Model{
+        .gpa = testing.allocator,
+        .config = .{
+            .vocab = @intCast(vocab),
+            .dim = @intCast(dim),
+            .layers = 0,
+            .hc_mult = @intCast(hc_mult),
+            .hc_eps = 1e-4,
+            .hc_magnitude = 1.0,
+            .eps = 1e-5,
+            .window = 4,
+            .dfly = .{ .draft = 5, .mask_id = 1 },
+        },
+        .s = s,
+        .embed = ones_vd,
+        .lm_head = lm_vd,
+        .final_norm = ones_d,
+        .head_mix = .{ .fn_ = zeros_hc_fn, .base = zeros_hc_base, .scale = zeros_1 },
+        .keep_hidden = true,
+        .serves_requests = true,
+    };
+    const drafter = hy4_dfly.Drafter{
+        .gpa = testing.allocator,
+        .layers = &.{},
+        .enorm = ones_d,
+        .hnorm = ones_d,
+        .eh_proj = .{ .w = zeros_d2d },
+        .fusion_gate = zeros_1d,
+        .embed_norm = ones_d,
+        .hidden_norm = ones_d,
+        .correction = .{
+            .gate = .{ .w = zeros_d2d },
+            .up = .{ .w = zeros_d2d },
+            .down = .{ .w = zeros_dd },
+        },
+        .conf_w = zeros_1d_proj,
+        .conf_b = zeros_1,
+        .final_norm = ones_d,
+    };
+
+    var xfm = @import("../test_support.zig").testTrunk("hy_v4_flash");
+    xfm.s = s;
+    xfm.expert_stream = null;
+    xfm.config.vocab_size = @intCast(vocab);
+    xfm.arch_state.hy4flash.model = &m;
+    xfm.arch_state.hy4flash.drafter = drafter;
+    defer {
+        xfm.arch_state.hy4flash.model = null;
+        xfm.arch_state.hy4flash.drafter = null;
+    }
+
+    var req0: hy4_model.Request = .{ .gpa = testing.allocator, .model = &m, .pos = 1 };
+    defer req0.deinit();
+    var req1: hy4_model.Request = .{ .gpa = testing.allocator, .model = &m, .pos = 1 };
+    defer req1.deinit();
+    var kv0 = try KVCache.init(testing.allocator, 0);
+    defer kv0.deinit();
+    kv0.step = 1;
+    var kv1 = try KVCache.init(testing.allocator, 0);
+    defer kv1.deinit();
+    kv1.step = 1;
+    var off0: usize = 0;
+    var off1: usize = 0;
+
+    var empty_tok = @import("../tokenizer.zig").Tokenizer.initEmpty(testing.allocator);
+    defer empty_tok.deinit();
+
+    var sch = Scheduler.initForTest(testing.io, testing.allocator);
+    defer sch.deinitCleanupQueueForTest();
+
+    const slot0 = try testing.allocator.create(Slot);
+    slot0.* = Slot.initForTest(testing.io, testing.allocator, @import("../scheduler.zig").testSlotModel());
+    defer if (slot0.cleanup_next == null and sch.cleanup_tail != slot0) slot0.deinit();
+    slot0.max_tokens = 64;
+    const slot1 = try testing.allocator.create(Slot);
+    slot1.* = Slot.initForTest(testing.io, testing.allocator, @import("../scheduler.zig").testSlotModel());
+    defer if (slot1.cleanup_next == null and sch.cleanup_tail != slot1) slot1.deinit();
+    slot1.max_tokens = 64;
+
+    var prompt_buf = [_]u32{2};
+    const g_base: Generator = .{
+        .xfm = &xfm,
+        .ctx = .{ .cache = &kv0, .moe_seq_offset = &off0, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null, .arch_ctx = .{} },
+        .tok = &empty_tok,
+        .next_token_id = 3,
+        .step = 0,
+        .max_tokens = 64,
+        .sampling = .{ .temperature = 0 },
+        .prompt_tokens = 1,
+        .completion_tokens = 0,
+        .finish_reason = "length",
+        .done = false,
+        .eos_token_ids = &.{},
+        .generated_ids = .empty,
+        .timeout_ns = 0,
+        .timer = @import("../io_util.zig").Stopwatch.init(testing.io),
+        .opts = .{ .max_mtp_ctx = 4096 },
+        .prompt_ids_owned = &prompt_buf,
+        .drafter_on = true,
+        .drafter_copy = false,
+        .drafter_policy = Policy.init(.{}, 5),
+    };
+
+    slot0.legacy_gen = g_base;
+    slot0.legacy_gen.?.ctx.arch_ctx.hy4flash.request = &req0;
+    slot1.legacy_gen = g_base;
+    slot1.legacy_gen.?.ctx.cache = &kv1;
+    slot1.legacy_gen.?.ctx.moe_seq_offset = &off1;
+    slot1.legacy_gen.?.ctx.arch_ctx.hy4flash.request = &req1;
+
+    const h0 = try o.result(try o.ones(&.{ 1, dim }, .float32));
+    req0.last_hidden = h0;
+    const h1 = try o.result(try o.ones(&.{ 1, dim }, .float32));
+    req1.last_hidden = h1;
+    try testing.expect(hy4_drafter.groupEligible(&slot0.legacy_gen.?));
+
+    // 1. --mtp-max-depth 2 (`range.max_rows = 3`): draft_w clamped to 2 before draftBatch.
+    slot0.legacy_gen.?.drafter_policy.range = Range.of(depth_bounds.Bounds{ .max = 2 }, 5);
+    slot1.legacy_gen.?.drafter_policy.range = Range.of(depth_bounds.Bounds{ .max = 2 }, 5);
+    knobs.draft_batch_calls_for_test = 0;
+    knobs.last_draft_w_for_test = 0;
+    {
+        var batch_buf = [_]*Slot{ slot0, slot1 };
+        var batch: []*Slot = &batch_buf;
+        const next_toks = [_]u32{ 3, 3 };
+        const ctxs = [_]*ForwardCtx{ &slot0.legacy_gen.?.ctx, &slot1.legacy_gen.?.ctx };
+        const out = try groupForward(&sch, testing.allocator, &xfm, &batch, &next_toks, &ctxs);
+        defer {
+            for (out) |a| _ = mlx.mlx_array_free(a);
+            testing.allocator.free(out);
+        }
+        try testing.expectEqual(@as(u64, 1), knobs.draft_batch_calls_for_test);
+        try testing.expectEqual(@as(usize, 2), knobs.last_draft_w_for_test);
+    }
+
+    // 2. Policy.draftLimit() (`low_stages == 3`, short_drafts = 2): draft_w clamped to 2 before draftBatch.
+    slot0.legacy_gen.?.drafter_policy.range = Range.of(.{}, 5);
+    slot1.legacy_gen.?.drafter_policy.range = Range.of(.{}, 5);
+    slot0.legacy_gen.?.drafter_policy.low_stages = 3;
+    slot1.legacy_gen.?.drafter_policy.low_stages = 3;
+    {
+        var batch_buf = [_]*Slot{ slot0, slot1 };
+        var batch: []*Slot = &batch_buf;
+        const next_toks = [_]u32{ 3, 3 };
+        const ctxs = [_]*ForwardCtx{ &slot0.legacy_gen.?.ctx, &slot1.legacy_gen.?.ctx };
+        const out = try groupForward(&sch, testing.allocator, &xfm, &batch, &next_toks, &ctxs);
+        defer {
+            for (out) |a| _ = mlx.mlx_array_free(a);
+            testing.allocator.free(out);
+        }
+        try testing.expectEqual(@as(u64, 2), knobs.draft_batch_calls_for_test);
+        try testing.expectEqual(@as(usize, Policy.short_drafts), knobs.last_draft_w_for_test);
+    }
+
+    // 3. drafter_diag = .rows(2): draft_w clamped to 1 before draftBatch.
+    slot0.legacy_gen.?.drafter_policy.low_stages = 0;
+    slot1.legacy_gen.?.drafter_policy.low_stages = 0;
+    slot0.legacy_gen.?.drafter_diag = .{ .rows = 2 };
+    slot1.legacy_gen.?.drafter_diag = .{ .rows = 2 };
+    {
+        var batch_buf = [_]*Slot{ slot0, slot1 };
+        var batch: []*Slot = &batch_buf;
+        const next_toks = [_]u32{ 3, 3 };
+        const ctxs = [_]*ForwardCtx{ &slot0.legacy_gen.?.ctx, &slot1.legacy_gen.?.ctx };
+        const out = try groupForward(&sch, testing.allocator, &xfm, &batch, &next_toks, &ctxs);
+        defer {
+            for (out) |a| _ = mlx.mlx_array_free(a);
+            testing.allocator.free(out);
+        }
+        try testing.expectEqual(@as(u64, 3), knobs.draft_batch_calls_for_test);
+        try testing.expectEqual(@as(usize, 1), knobs.last_draft_w_for_test);
+    }
+
+    // 4. Both slots with rem <= 1: skips draftBatch completely and falls back to plainBatchedForward.
+    slot0.legacy_gen.?.drafter_diag = .off;
+    slot1.legacy_gen.?.drafter_diag = .off;
+    slot0.legacy_gen.?.max_tokens = slot0.legacy_gen.?.completion_tokens + 1;
+    slot1.legacy_gen.?.max_tokens = slot1.legacy_gen.?.completion_tokens + 1;
+    {
+        var batch_buf = [_]*Slot{ slot0, slot1 };
+        var batch: []*Slot = &batch_buf;
+        const next_toks = [_]u32{ 3, 3 };
+        const ctxs = [_]*ForwardCtx{ &slot0.legacy_gen.?.ctx, &slot1.legacy_gen.?.ctx };
+        const out = try groupForward(&sch, testing.allocator, &xfm, &batch, &next_toks, &ctxs);
+        defer {
+            for (out) |a| _ = mlx.mlx_array_free(a);
+            testing.allocator.free(out);
+        }
+        try testing.expectEqual(@as(u64, 3), knobs.draft_batch_calls_for_test);
+        try testing.expectEqual(@as(usize, 2), out.len);
+    }
+
+    // 5. max_tokens remaining: slot0 has rem = 2 (1 draft), slot1 has rem = 1 (excluded => nd = 1, draft_w = 1).
+    slot0.legacy_gen.?.max_tokens = slot0.legacy_gen.?.completion_tokens + 2;
+    slot1.legacy_gen.?.max_tokens = slot1.legacy_gen.?.completion_tokens + 1;
+    {
+        var batch_buf = [_]*Slot{ slot0, slot1 };
+        var batch: []*Slot = &batch_buf;
+        const next_toks = [_]u32{ 3, 3 };
+        const ctxs = [_]*ForwardCtx{ &slot0.legacy_gen.?.ctx, &slot1.legacy_gen.?.ctx };
+        const out = try groupForward(&sch, testing.allocator, &xfm, &batch, &next_toks, &ctxs);
+        defer {
+            for (out) |a| _ = mlx.mlx_array_free(a);
+            testing.allocator.free(out);
+        }
+        try testing.expectEqual(@as(u64, 4), knobs.draft_batch_calls_for_test);
+        try testing.expectEqual(@as(usize, 1), knobs.last_draft_w_for_test);
+        // slot1 was excluded from drafting and returned as a plain logit row.
+        try testing.expectEqual(@as(usize, 1), out.len);
+        try testing.expectEqual(@as(usize, 1), batch.len);
+    }
 }

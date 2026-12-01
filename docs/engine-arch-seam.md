@@ -25,7 +25,8 @@ without it. An arch added later joins the list in the landing that adds it.
   order `sushi list` shows) and the load refusals' arch lists. `src/arch/flags.zig` reads each `flags` module, every
   part optional: `options` (the flags only that arch takes, parsed by `main.zig` through `parseOption`), `help` (their
   `--help` lines, placed before the shared flag they name), `think_help` and `think_refusal` (its `--think` words),
-  `command` (an arch's own subcommand; `repack` is the shared one), `refusal` (launch flags it cannot act on), the settings-ignored
+  `command` (an arch's own subcommand; `repack` is the shared one), `refusal` (launch flags it cannot act on),
+  `mtpDepthCap` (optional draft ceiling for `--mtp-min-depth`/`--mtp-max-depth` load refusals), the settings-ignored
   and boot lines, and `serve` / `warm` (the MLX-side hooks `arch/serve.zig` calls). `src/help.zig` assembles `--help`
   from the shared text and those parts; with every arch built the text is byte for byte the committed
   `src/fixtures/help.txt`. A flag, subcommand or refusal text is the owner's decision: moving one never changes it.
