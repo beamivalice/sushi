@@ -8,6 +8,7 @@ pub const tests = .{
     @import("qwen4_gdn.zig"),
     @import("qwen4_config.zig"),
     @import("qwen4_forward.zig"),
+    @import("qwen4_forward_test.zig"),
     @import("qwen4_fixture_test.zig"),
     @import("qwen4_trunk_stq_test.zig"),
     @import("qwen4_query_count_test.zig"),

@@ -2,10 +2,10 @@ const trunk_mod = @import("../trunk.zig");
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const mlx_pages = @import("../mlx_pages.zig");
-const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_mtp = @import("qwen4_mtp.zig");
 const qwen4_qsa = @import("qwen4_qsa.zig");
 const QsaHeadMarkSet = qwen4_qsa.QsaHeadMarkSet;
-const Qwen4Mtp = qwen4_forward.Qwen4Mtp;
+const Qwen4Mtp = qwen4_mtp.Qwen4Mtp;
 const round_cost_mod = @import("../round_cost.zig");
 const testing = std.testing;
 const qwen4_test_support = @import("qwen4_test_support.zig");
@@ -1365,7 +1365,7 @@ test "qwen4 MTP head: a clamp below the raw ring is named, not an emptied histor
     try ssmRestore(&m.entry, &head_aux, s);
     m.seq_offset = @intCast(L);
     m.cache.step = @intCast(L);
-    try t.expectError(error.MtpHeadQsaRingGap, qwen4_forward.qwen4MtpTruncate(&xfm, @intCast(want)));
+    try t.expectError(error.MtpHeadQsaRingGap, qwen4_mtp.qwen4MtpTruncate(&xfm, @intCast(want)));
 
     // The guard is not the ring: a clamp the ring CAN serve still trims, and the append after
     // it re-pools from that leftover exactly as a full bank would.
@@ -1374,7 +1374,7 @@ test "qwen4 MTP head: a clamp below the raw ring is named, not an emptied histor
     try ssmRestore(&m.entry, &head_aux, s);
     m.seq_offset = @intCast(L);
     m.cache.step = @intCast(L);
-    try qwen4_forward.qwen4MtpTruncate(&xfm, @intCast(near));
+    try qwen4_mtp.qwen4MtpTruncate(&xfm, @intCast(near));
     try t.expectEqual(near, m.entry.qsa_hist_rows);
     {
         var again = mlx.mlx_array_new();
@@ -1438,14 +1438,14 @@ test "qwen4 MTP head: a warm clamp restores exactly from the leftover marked at 
         try mlx.check(mlx.mlx_slice(&chunk, keys, &[_]c_int{ 0, from, 0 }, 3, &[_]c_int{ 1, to, hd }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
         try qsaTestAppendPool(&xfm, &m.entry, chunk, from, s);
         m.seq_offset = @intCast(to);
-        if (to != L) try qwen4_forward.qwen4MtpMarkQsaLeftover(&xfm, @intCast(to));
+        if (to != L) try qwen4_mtp.qwen4MtpMarkQsaLeftover(&xfm, @intCast(to));
         from = to;
     }
 
     // What `commitWithState` stores for the head, and what `qwen4MtpAdopt` seeds it back from.
     var head_aux = ssmSnapshot(&m.entry, s);
     defer ssmSnapshotDeinit(&head_aux);
-    var committed_marks = QsaHeadMarkSet.share(qwen4_forward.qwen4MtpMarks(&xfm));
+    var committed_marks = QsaHeadMarkSet.share(qwen4_mtp.qwen4MtpMarks(&xfm));
     defer committed_marks.deinit();
     try t.expectEqual(@as(usize, 2), committed_marks.len);
 
@@ -1465,7 +1465,7 @@ test "qwen4 MTP head: a warm clamp restores exactly from the leftover marked at 
         m.qsa_marks = QsaHeadMarkSet.share(committed_marks.slice());
         m.seq_offset = @intCast(L);
         m.cache.step = @intCast(L);
-        try qwen4_forward.qwen4MtpTruncate(&xfm, @intCast(want));
+        try qwen4_mtp.qwen4MtpTruncate(&xfm, @intCast(want));
 
         try t.expectEqual(@as(usize, @intCast(want)), m.seq_offset);
         try t.expectEqual(want, m.entry.qsa_hist_rows);
@@ -1545,7 +1545,7 @@ test "qwen4 MTP head: a clamp whose retained ring is shorter than the kept lefto
                 try mlx.check(mlx.mlx_slice(&chunk, keys, &[_]c_int{ 0, from, 0 }, 3, &[_]c_int{ 1, to, hd }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
                 try qsaTestAppendPool(&xfm, &m.entry, chunk, from, s);
                 m.seq_offset = @intCast(to);
-                if (to == keep and with_mark) try qwen4_forward.qwen4MtpMarkQsaLeftover(&xfm, @intCast(keep));
+                if (to == keep and with_mark) try qwen4_mtp.qwen4MtpMarkQsaLeftover(&xfm, @intCast(keep));
                 from = to;
             }
             m.cache.step = @intCast(L);
@@ -1553,10 +1553,10 @@ test "qwen4 MTP head: a clamp whose retained ring is shorter than the kept lefto
 
             const ring_serves = QSA_RING_ROWS - drop_tail >= @mod(keep, ratio);
             if (!with_mark and !ring_serves) {
-                try t.expectError(error.MtpHeadQsaRingGap, qwen4_forward.qwen4MtpTruncate(&xfm, @intCast(keep)));
+                try t.expectError(error.MtpHeadQsaRingGap, qwen4_mtp.qwen4MtpTruncate(&xfm, @intCast(keep)));
                 continue;
             }
-            try qwen4_forward.qwen4MtpTruncate(&xfm, @intCast(keep));
+            try qwen4_mtp.qwen4MtpTruncate(&xfm, @intCast(keep));
             try t.expectEqual(keep, m.entry.qsa_hist_rows);
             try t.expect(mlx.getShape(m.entry.aux_state)[1] >= @mod(keep, ratio));
             const got_lv = try qsaLeftoverAt(m.entry.aux_state, qsaHistoryRows(&m.entry), keep, ratio, s);

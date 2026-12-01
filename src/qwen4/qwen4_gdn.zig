@@ -1,6 +1,6 @@
 const trunk_mod = @import("../trunk.zig");
 const QsaCfgCache = trunk_mod.QsaCfgCache;
-const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_common = @import("qwen4_common.zig");
 const qwen4_state = @import("qwen4_state.zig");
 const trunk_helpers_test = @import("../trunk_helpers_test.zig");
 const ssm_cache = @import("../ssm_cache.zig");
@@ -35,7 +35,7 @@ const diagEnvOnCached = trunk_mod.diagEnvOnCached;
 const getGdnKernel = trunk_mod.getGdnKernel;
 const getGdnKernelFor = trunk_mod.getGdnKernelFor;
 const materializedOwnedCopy = trunk_mod.materializedOwnedCopy;
-const qwen4Standin = qwen4_forward.qwen4Standin;
+const qwen4Standin = qwen4_common.qwen4Standin;
 const ssmFreeSpecCapture = trunk_mod.ssmFreeSpecCapture;
 const ssmRollbackFromCapture = trunk_mod.ssmRollbackFromCapture;
 const standinRef = trunk_mod.standinRef;
@@ -332,6 +332,44 @@ pub var gdn_batched_verify_logged: bool = false;
 /// GatedDeltaNet gating chain: g = exp(-exp(A_log) * softplus(a + dt_bias)),
 /// computed in float32 for stability and returned as `gate_dtype` (an f32 gate also adds
 /// a + dt_bias in f32, as the HF reference does). Mirrors mlx-lm's `compute_g` (which is
+/// Compile the GatedDeltaNet gating chain (astype→exp→add→astype→exp→log1p→
+/// multiply→negative→exp→astype, ~10 dispatches) into one fused kernel, at the dtype
+/// `config.gdnGateDtype()` holds when the first call traces it.
+/// shapeless=true: pure elementwise chain, same trace for any [B,S,Hv].
+pub fn compileGdnGate(self: *Trunk) void {
+    const raw_closure = mlx.mlx_closure_new_func_payload(
+        &gdnGateClosureCallback,
+        @ptrCast(self),
+        null,
+    );
+    var compiled = mlx.mlx_closure{ .ctx = null };
+    const rc = mlx.mlx_compile(&compiled, raw_closure, true);
+    _ = mlx.mlx_closure_free(raw_closure);
+    if (rc == 0 and compiled.ctx != null) {
+        self.arch_state.qwen4.compiled_gdn_gate = compiled;
+        log.info("GDN gate compiled (kernel fusion enabled), g {s}\n", .{@tagName(self.config.gdnGateDtype())});
+    }
+}
+
+pub fn gdnGateClosureCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+    const self: *Trunk = @ptrCast(@alignCast(payload.?));
+    var A_log = mlx.mlx_array_new();
+    if (mlx.mlx_vector_array_get(&A_log, input, 0) != 0) return -1;
+    defer _ = mlx.mlx_array_free(A_log);
+    var a = mlx.mlx_array_new();
+    if (mlx.mlx_vector_array_get(&a, input, 1) != 0) return -1;
+    defer _ = mlx.mlx_array_free(a);
+    var dt_bias = mlx.mlx_array_new();
+    if (mlx.mlx_vector_array_get(&dt_bias, input, 2) != 0) return -1;
+    defer _ = mlx.mlx_array_free(dt_bias);
+
+    const g = gdnGateChain(A_log, a, dt_bias, self.config.gdnGateDtype(), self.s) catch return -1;
+    const out_arr = [_]mlx.mlx_array{g};
+    res.* = mlx.mlx_vector_array_new_data(&out_arr, 1);
+    _ = mlx.mlx_array_free(g);
+    return 0;
+}
+
 /// `@mx.compile`d). Pure — serves as both the compiled-closure body and the uncompiled
 /// fallback. Returns owned array.
 pub fn gdnGateChain(A_log: mlx.mlx_array, a: mlx.mlx_array, dt_bias: mlx.mlx_array, gate_dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
@@ -1356,7 +1394,7 @@ fn gdnPreworkCase(gate_dt: mlx.mlx_dtype) !void {
     var cache = try KVCache.init(testing.allocator, 0);
     defer cache.deinit();
     var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator, .cache = cache });
-    qwen4_forward.compileGdnGate(&xfm);
+    compileGdnGate(&xfm);
     defer if (xfm.arch_state.qwen4.compiled_gdn_gate) |closure| {
         _ = mlx.mlx_closure_free(closure);
     };
@@ -4493,7 +4531,7 @@ test "gdn gate at f32: compiled closure, graph chain and prework kernel agree fa
     var cache = try KVCache.init(testing.allocator, 0);
     defer cache.deinit();
     var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator, .cache = cache });
-    qwen4_forward.compileGdnGate(&xfm);
+    compileGdnGate(&xfm);
     defer if (xfm.arch_state.qwen4.compiled_gdn_gate) |closure| {
         _ = mlx.mlx_closure_free(closure);
     };

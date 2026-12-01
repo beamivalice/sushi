@@ -6,6 +6,8 @@ const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const trunk = @import("../trunk.zig");
 const kv_cache = @import("../kv_cache.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_common = @import("qwen4_common.zig");
+const qwen4_mtp = @import("qwen4_mtp.zig");
 const tokenizer_mod = @import("../tokenizer.zig");
 const model_mod = @import("../model.zig");
 const io_util = @import("../io_util.zig");
@@ -76,7 +78,7 @@ test "MTP EV seed round-trips on the qwen4 head; a fresh or absent head reads nu
     ref.setEvSeed(zeros, 4);
     try testing.expect(ref.evSeed() == null);
 
-    var head: qwen4_forward.Qwen4Mtp = undefined;
+    var head: qwen4_mtp.Qwen4Mtp = undefined;
     head.ev_seed_accept = null;
     head.ev_seed_m_lo = 1;
     t.arch_state.qwen4.mtp = head;
@@ -154,7 +156,7 @@ test "qwen4: the coarse rerank head is READY before any draft has run" {
     defer fx.deinit();
     // Only the rerank fields are read by the build; the rest of the head is
     // the trunk's business.
-    var head: qwen4_forward.Qwen4Mtp = undefined;
+    var head: qwen4_mtp.Qwen4Mtp = undefined;
     head.rerank = null;
     head.rerank_logged = false;
     head.rerank_tried = false;
@@ -166,7 +168,7 @@ test "qwen4: the coarse rerank head is READY before any draft has run" {
     // Nothing is built by construction...
     try testing.expect(fx.xfm.arch_state.qwen4.mtp.?.rerank == null);
     // ...the eager build stands on its own...
-    try testing.expect(try qwen4_forward.qwen4BuildDraftRerank(&fx.xfm));
+    try testing.expect(try qwen4_mtp.qwen4BuildDraftRerank(&fx.xfm));
     const built = fx.xfm.arch_state.qwen4.mtp.?.rerank orelse return error.NoCoarseHead;
     try testing.expectEqual(fx.vocab, built.rows);
     try testing.expect(built.bits > 0 and built.bits < 8);
@@ -180,7 +182,7 @@ test "qwen4: the coarse rerank head is READY before any draft has run" {
 
     // One-shot: a second eager build (both load paths firing, a re-probe)
     // keeps the head it already has.
-    try testing.expect(try qwen4_forward.qwen4BuildDraftRerank(&fx.xfm));
+    try testing.expect(try qwen4_mtp.qwen4BuildDraftRerank(&fx.xfm));
     try testing.expectEqual(head_ctx, fx.xfm.arch_state.qwen4.mtp.?.rerank.?.q.w.ctx);
 }
 
@@ -374,7 +376,7 @@ test "Generator rounds preserve acceptance and next-round stashes at N=4" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const coarse_before = trunk.mtp_coarse_pair_dispatches;
-    const hc_prepared_before = qwen4_forward.mtp_verify_hc_prepared_calls;
+    const hc_prepared_before = qwen4_common.mtp_verify_hc_prepared_calls;
     const verify_kernel_before = trunk.mtp_verify_kernel_calls;
     const xfm = try sharedQwen4TestModel(std.mem.span(model_dir));
     const config = xfm.config;
@@ -491,7 +493,7 @@ test "Generator rounds preserve acceptance and next-round stashes at N=4" {
         const affine_trunk = config.trunk_quant == null;
         const affine_experts = config.expert_layout == .quantized_split;
         try testing.expectEqual(affine_head, trunk.mtp_coarse_pair_dispatches > coarse_before);
-        try testing.expect(qwen4_forward.mtp_verify_hc_prepared_calls > hc_prepared_before);
+        try testing.expect(qwen4_common.mtp_verify_hc_prepared_calls > hc_prepared_before);
         try testing.expectEqual(affine_trunk, trunk.mtp_verify_kernel_calls[0] > verify_kernel_before[0]);
         try testing.expect(trunk.mtp_verify_kernel_calls[1] > verify_kernel_before[1]);
         try testing.expectEqual(affine_experts, trunk.mtp_verify_kernel_calls[2] > verify_kernel_before[2]);
@@ -870,7 +872,7 @@ test "cold grouped MTP rounds detach and resume exactly like solo heads" {
             const gen = &slot.gen.?;
             try testing.expect(gen.mtp_hist_stash == null and gen.mtp_pre_draft == null);
             gen.mtp_cache.?.activate();
-            try qwen4_forward.qwen4MtpReset(xfm);
+            try qwen4_mtp.qwen4MtpReset(xfm);
             gen.mtp_planner_owned = true;
             gen.mtp_planner_width = 1;
             gen.mtp_batch_head = true;
@@ -1230,8 +1232,8 @@ test "batched MTP state includes the last row activated by round begin" {
     var xfm: Trunk = undefined;
     xfm.arch_state = .{};
     const q4 = qwen4_state.stateOf(&xfm);
-    const q4f = @import("qwen4_forward.zig");
-    var head: qwen4_forward.Qwen4Mtp = undefined;
+    const q4f = @import("qwen4_mtp.zig");
+    var head: qwen4_mtp.Qwen4Mtp = undefined;
     head.cache = try KVCache.init(allocator, 1);
     head.entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
     head.qsa_marks = .{};
@@ -1273,7 +1275,7 @@ test "MTP continuation releases its owned chain when drafting fails" {
     defer _ = mlx.mlx_stream_free(s);
     var xfm = testTrunk("qwen4_exp");
     xfm.s = s;
-    var state: @import("qwen4_forward.zig").Qwen4MtpState = undefined;
+    var state: @import("qwen4_mtp.zig").Qwen4MtpState = undefined;
     var gen: Generator = undefined;
     gen.xfm = &xfm;
     gen.mtp = MtpHeadRef.of("qwen4", &xfm);
@@ -1321,7 +1323,7 @@ test "PrefillJob.init frees unadopted restored MTP cache on early error or disab
     xfm.allocator = a;
     xfm.suppress_mask = null;
     const q4 = qwen4_state.stateOf(&xfm);
-    var head: qwen4_forward.Qwen4Mtp = undefined;
+    var head: qwen4_mtp.Qwen4Mtp = undefined;
     head.cache = try KVCache.init(a, 2);
     head.entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
     head.qsa_marks = .{};
@@ -1467,7 +1469,7 @@ test "PrefillJob.init reserves Qwen4 MTP head QSA only for its own MTP cache and
     xfm.allocator = a;
     xfm.suppress_mask = null;
     const q4 = qwen4_state.stateOf(&xfm);
-    var head: qwen4_forward.Qwen4Mtp = undefined;
+    var head: qwen4_mtp.Qwen4Mtp = undefined;
     head.cache = try KVCache.init(a, 2);
     head.entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
     head.qsa_marks = .{};
@@ -1663,7 +1665,7 @@ test "qwen4MtpStateNew starts with clean QSA reservation metadata instead of inh
     xfm.allocator = a;
     xfm.suppress_mask = null;
     const q4 = qwen4_state.stateOf(&xfm);
-    var head: qwen4_forward.Qwen4Mtp = undefined;
+    var head: qwen4_mtp.Qwen4Mtp = undefined;
     head.cache = try KVCache.init(a, 2);
     head.entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .qsa_ratio = 8 };
     head.qsa_marks = .{};
@@ -1697,7 +1699,7 @@ test "qwen4MtpStateNew starts with clean QSA reservation metadata instead of inh
     try testing.expectEqual(slot_a.cache.end_tokens, q4.mtp.?.entry.qsa_end_rows);
 
     // Direct qwen4MtpStateNew while Slot A is active must preserve qsa_ratio only and zero QSA holds.
-    var fresh = try qwen4_forward.qwen4MtpStateNew(&xfm);
+    var fresh = try qwen4_mtp.qwen4MtpStateNew(&xfm);
     defer fresh.deinit();
     try testing.expectEqual(@as(c_int, 8), fresh.entry.qsa_ratio);
     try testing.expectEqual(@as(usize, 0), fresh.entry.qsa_reserve_rows);
@@ -1925,7 +1927,7 @@ test "qwen4: qwen4MtpShrinkToRows settles and evicts oversized stores under a ti
     const s = mlx.engine.stream();
     var t = testTrunk("qwen4_exp");
     t.s = s;
-    var head: qwen4_forward.Qwen4Mtp = undefined;
+    var head: qwen4_mtp.Qwen4Mtp = undefined;
     head.cache = try KVCache.init(testing.allocator, 1);
     head.entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
     head.qsa_marks = .{};
@@ -1972,7 +1974,7 @@ test "qwen4: qwen4MtpShrinkToRows settles and evicts oversized stores under a ti
         const before_total = mlx.engine.poolTotal();
 
         try mlx.engine.budget(0);
-        try qwen4_forward.qwen4MtpShrinkToRows(&t);
+        try qwen4_mtp.qwen4MtpShrinkToRows(&t);
         try mlx.engine.budget(std.math.maxInt(u64));
 
         // Still NO `mlx.engine.close()` before `trim()`: the old 512 KiB store must already be settled and evicted.
@@ -1985,7 +1987,7 @@ test "qwen4: qwen4MtpShrinkToRows settles and evicts oversized stores under a ti
 
         // Idempotent when there is no slack left.
         const shrunk_ctx = live_entry.qsa_pooled.ctx;
-        try qwen4_forward.qwen4MtpShrinkToRows(&t);
+        try qwen4_mtp.qwen4MtpShrinkToRows(&t);
         try testing.expectEqual(shrunk_ctx, live_entry.qsa_pooled.ctx);
         qwen4_qsa_state.ssmFreeQsaState(live_entry);
         mlx.engine.close();
@@ -2021,7 +2023,7 @@ test "qwen4: qwen4MtpShrinkToRows settles and evicts oversized stores under a ti
 
         // Truncate 35 -> 34 stays in block 8 (`34 / 4 == 8 == used_blocks`): `qsa_pooled_buf` is cleared
         // to `.none` and `truncatePooled` returns early, leaving `qsa_pooled` as a detached view over 512 KiB.
-        try qwen4_forward.qwen4MtpTruncate(&t, 34);
+        try qwen4_mtp.qwen4MtpTruncate(&t, 34);
         mlx.engine.close();
         mlx.engine.trim();
         try testing.expect(live_entry.qsa_pooled_buf.array.ctx == null);
@@ -2030,7 +2032,7 @@ test "qwen4: qwen4MtpShrinkToRows settles and evicts oversized stores under a ti
         try testing.expect(core.of(live_entry.qsa_pooled).store.len > small_len);
         const before_total = mlx.engine.poolTotal();
 
-        try qwen4_forward.qwen4MtpShrinkToRows(&t);
+        try qwen4_mtp.qwen4MtpShrinkToRows(&t);
         mlx.engine.trim();
         const after_total = mlx.engine.poolTotal();
         try testing.expectEqual(small_len, core.of(live_entry.qsa_pooled).store.len);
@@ -2048,7 +2050,7 @@ test "qwen4: qwen4MtpShrinkToRows settles and evicts oversized stores under a ti
         live_entry.qsa_pooled = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_zeros(&live_entry.qsa_pooled, &[_]c_int{4}, 1, .bfloat16, s));
         live_entry.qsa_pooled_blocks = 1;
-        try qwen4_forward.qwen4MtpShrinkToRows(&t);
+        try qwen4_mtp.qwen4MtpShrinkToRows(&t);
         try testing.expect(live_entry.qsa_pooled.ctx == null);
         try testing.expect(live_entry.qsa_pooled_buf.array.ctx == null);
         try testing.expectEqual(@as(c_int, 0), live_entry.qsa_pooled_blocks);
@@ -2057,7 +2059,7 @@ test "qwen4: qwen4MtpShrinkToRows settles and evicts oversized stores under a ti
         live_entry.qsa_pooled = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_zeros(&live_entry.qsa_pooled, &[_]c_int{ 1, 0, hd }, 3, .bfloat16, s));
         live_entry.qsa_pooled_blocks = 1;
-        try qwen4_forward.qwen4MtpShrinkToRows(&t);
+        try qwen4_mtp.qwen4MtpShrinkToRows(&t);
         try testing.expect(live_entry.qsa_pooled.ctx == null);
         try testing.expect(live_entry.qsa_pooled_buf.array.ctx == null);
         try testing.expectEqual(@as(c_int, 0), live_entry.qsa_pooled_blocks);
@@ -2067,7 +2069,7 @@ test "qwen4: qwen4MtpShrinkToRows settles and evicts oversized stores under a ti
 test "thoughtPointTake activates the owning slot MTP state before marking head checkpoints" {
     if (comptime !@import("../arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
     const allocator = testing.allocator;
-    const q4f = @import("qwen4_forward.zig");
+    const q4f = @import("qwen4_mtp.zig");
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
 

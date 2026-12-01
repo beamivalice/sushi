@@ -4,6 +4,7 @@ const qwen4_config = @import("qwen4_config.zig");
 const arch_handle = @import("../arch/handle.zig");
 const sched_policy = @import("../sched_policy.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_mtp = @import("qwen4_mtp.zig");
 const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
 const log = @import("../log.zig");
@@ -184,13 +185,13 @@ pub fn mtpHeadCommit(head: *Trunk, own_rows: bool) ?sched.HeadParts {
         log.warn("[hot-cache] mtp head step gap (cache.step={d}, history={d} rows) — head history not committed\n", .{ hm.cache.step, hm.seq_offset });
         return null;
     }
-    if (own_rows) qwen4_forward.qwen4MtpShrinkToRows(head) catch |err| {
+    if (own_rows) qwen4_mtp.qwen4MtpShrinkToRows(head) catch |err| {
         log.warn("[hot-cache] cutting the mtp head's QSA history to its rows failed: {s} — not committed\n", .{mlx.settledErrorName(err)});
         return null;
     };
-    return .{ .entry = &hm.entry, .pos_base = hm.pos_base, .marks = qwen4_forward.qwen4MtpMarks(head) };
+    return .{ .entry = &hm.entry, .pos_base = hm.pos_base, .marks = qwen4_mtp.qwen4MtpMarks(head) };
 }
 
 pub fn resetForRetry(slot: *const Slot, xfm: *Trunk) void {
-    qwen4_forward.qwen4MtpResetOwned(xfm, slot.enable_mtp);
+    qwen4_mtp.qwen4MtpResetOwned(xfm, slot.enable_mtp);
 }

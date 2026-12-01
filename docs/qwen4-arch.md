@@ -21,13 +21,13 @@ hidden 2560, expert intermediate 640. Served STQ packs and the BF16 checkpoint d
 
 | File | Role |
 |---|---|
-| `src/qwen4/qwen4_forward.zig` / `src/qwen4/qwen4_hc.zig` / `src/qwen4/qwen4_qsa.zig` | Flash Next trunk = `forwardQwen4With` (attention, GDN, native MTP, decode/verify rows) / hyper-connections + PLE / QSA mask and block selection |
+| `src/qwen4/qwen4_forward.zig` / `qwen4_common.zig` / `qwen4_attn_kernels.zig` / `qwen4_attn.zig` / `qwen4_moe.zig` / `qwen4_mtp.zig` / `qwen4_hc.zig` / `qwen4_qsa.zig` | Flash-Next trunk coordinator (`forwardQwen4With`, decode/verify/batched rows) over strict acyclic leaves (enforced by `qwen4-forward-leaf-import` lint): diagnostics/standins/trace/closures/YaRN (`qwen4_common.zig`), QK-norm+RoPE Metal kernels & SDPA splits (`qwen4_attn_kernels.zig`), gated full attention & joined projections (`qwen4_attn.zig`), MTP/dense MoE & deferred streamed rollback (`qwen4_moe.zig`), native MTP head & draft rerank (`qwen4_mtp.zig`), hyper-connections + PLE (`qwen4_hc.zig`), and QSA mask & block selection (`qwen4_qsa.zig`) |
 | `src/trunk.zig` / `src/trunk_ops.zig` / `src/trunk_moe.zig` / `src/trunk_kernels.zig` / `src/model_handle.zig` | shared `Trunk`, `ForwardCtx`, arch dispatch; EXL3 MoE = `moeExl3`; `KVCache` is in `src/kv_cache.zig`, the SSM cache in `src/ssm_cache.zig` |
 | `src/qwen4/qwen4_state.zig` | What Flash-Next keeps beside the trunk: `State` in `Trunk.arch_state.qwen4` (n-gram model, mixer, MTP head, QSA consts and pooled rope, GDN constants, compiled closures, persistent SSM group; loaded by `State.init`) and `Ctx` in `ForwardCtx.arch_ctx.qwen4` (M-RoPE table, QSA mask/blocks/arms, head entry, pending PLE rows, stream capture); the trunk ops shared code calls are `State` functions (`arch/arch_state.zig`) |
 | `src/qwen4/qwen4_exp.zig` | Host side: n-gram hash (splitmix multipliers, per-head primes, eos-segment shifts) + the mmapped `ngram_table.bin` row gather (2/3/4/5/6/8-bit or raw bf16) + `PrefetchPool`/`startWarm` |
 | `src/hc_prefill.zig` | Fused hyper-connection norm/mix prefill kernels (chunk width as a scalar INPUT, never a template) |
 | `src/trunk_stq.zig`, `src/exl3/trunk.zig` | Trunk projections stored as trellis banks: the loader (`load`, `trunk_stq`), the one-launch stacking (`fuse`, `sharedProject`) and the matmul (`exl3/trunk.zig`, re-exported by `trunk_stq`) |
-| `src/mtp.zig` | Shared MTP machinery (depth caps, cost profiles, draft rerank); the head itself is `Qwen4Mtp` in `qwen4_forward.zig`, its G17 cost profiles and pack fingerprint in `qwen4_cost_profile.zig`, see [engine-mtp](engine-mtp.md) |
+| `src/mtp.zig` | Shared MTP machinery (depth caps, cost profiles, draft rerank); the head itself is `Qwen4Mtp` in `qwen4_mtp.zig`, its G17 cost profiles and pack fingerprint in `qwen4_cost_profile.zig`, see [engine-mtp](engine-mtp.md) |
 | `src/qwen4/qwen4_load.zig` | The load hooks (`arch/load.zig`): the PLE placement check, the verify warm-up at every draft width, the native fused BF16 checkpoint's key map and delta-norm list for the streamed loader |
 | `src/qwen4/arch.zig` `kernels` | The kernel arms shared code sizes by (`arch/kernels.zig`): the batched QSA gather and its KV floor, the fused score bank, the env warm-up, the `QWEN4_STANDIN` MoE stand-ins |
 | `src/qwen4/qwen4_bill_test.zig` / `qwen4_bill_live_test.zig` | The Flash-Next bill tests: host tier (QSA mask, sheet and history, MTP head, long-context admission) and the live-memory ones |
@@ -68,7 +68,7 @@ hidden 2560, expert intermediate 640. Served STQ packs and the BF16 checkpoint d
     (`stackProjs`), up to eight rows one launch, the parts views of it for a wider chunk. `Trunk.initTrunk` consumes the
     stored banks of a stack from the weight map (held once), so a second `initTrunk` on the same map needs a fresh load. A
     stacked row is not bitwise a separate launch's, but it is the same row at every width.
-  - **Joined trellis slot rows**: joined attention, GDN (`qwen4_forward.verifyRowsJoined` backing `attnDecodeRows`,
+  - **Joined trellis slot rows**: joined attention, GDN (`qwen4_attn.verifyRowsJoined` backing `attnDecodeRows`,
     `attnVerifyRows`, `gdnDecodeRows`, `gdnVerifyRows`), and `.verify_rows` shared-expert projections (`trunk_moe.moeSharedDown`)
     execute `.trellis` batches together (setting `joinedRows` where needed, [qwen4-perf](qwen4-perf.md#cooler-joined-trellis);
     shared-expert fold runs on NAX, elsewhere separate chain), falling back per slot only if `gemmRows` or stack limits apply.

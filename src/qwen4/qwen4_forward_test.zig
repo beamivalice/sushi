@@ -1,0 +1,2584 @@
+//! Unit tests for Flash-Next (`qwen4_exp`) forward, attention kernels, MoE, and native MTP head.
+
+const std = @import("std");
+const testing = std.testing;
+const sushi_exl3 = @import("sushi_exl3");
+const expert_exl3 = sushi_exl3.format;
+const expert_exl3_kernels = sushi_exl3.kernels;
+const mlx = @import("../mlx.zig");
+const kv_quant = @import("../kv_quant.zig");
+const trunk_mod = @import("../trunk.zig");
+const layer_weights = @import("../layer_weights.zig");
+const moe_gqmv = @import("../moe_gqmv.zig");
+const expert_plan = @import("../expert_plan.zig");
+const expert_stream_mod = @import("../expert_stream.zig");
+const expert_stream_fixtures = @import("../expert_stream_fixtures_test.zig");
+const expert_quant_mod = @import("../expert_quant.zig");
+const imatrix_capture = @import("../imatrix.zig");
+const model_mod = @import("../model.zig");
+const arch_registry = @import("../arch/registry.zig");
+const test_support = @import("../test_support.zig");
+
+const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_common = @import("qwen4_common.zig");
+const qwen4_attn_kernels = @import("qwen4_attn_kernels.zig");
+const qwen4_attn = @import("qwen4_attn.zig");
+const qwen4_moe = @import("qwen4_moe.zig");
+const qwen4_mtp = @import("qwen4_mtp.zig");
+const qwen4_hc = @import("qwen4_hc.zig");
+const qwen4_mod = @import("qwen4_exp.zig");
+const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
+const qwen4_test_support = @import("qwen4_test_support.zig");
+
+const Trunk = trunk_mod.Trunk;
+const ForwardCtx = trunk_mod.ForwardCtx;
+const FullAttnWeights = trunk_mod.FullAttnWeights;
+const HcWeights = trunk_mod.HcWeights;
+const KVCache = trunk_mod.KVCache;
+const KVQuantConfig = kv_quant.KVQuantConfig;
+const LinearAttnWeights = trunk_mod.LinearAttnWeights;
+const ModelConfig = trunk_mod.ModelConfig;
+const MoeDecodeDispatchArm = trunk_mod.MoeDecodeDispatchArm;
+const MoeLayerWeights = trunk_mod.MoeLayerWeights;
+const MoeMlpWeights = trunk_mod.MoeMlpWeights;
+const DenseMlpWeights = trunk_mod.DenseMlpWeights;
+const PleWeights = trunk_mod.PleWeights;
+const SSMCacheEntry = trunk_mod.SSMCacheEntry;
+const SSMCacheEntrySnapshot = trunk_mod.SSMCacheEntrySnapshot;
+const SingleVerifyFeature = trunk_mod.SingleVerifyFeature;
+const bindLinears = layer_weights.bindLinears;
+const moeDecodeDispatchArm = trunk_mod.moeDecodeDispatchArm;
+const ropeAngleRows = trunk_mod.ropeAngleRows;
+const sliceAttentionSeq = trunk_mod.sliceAttentionSeq;
+const ssmFreeQsaState = qwen4_qsa_state.ssmFreeQsaState;
+const ssmSnapshotDeinit = trunk_mod.ssmSnapshotDeinit;
+
+const Qwen4TestSlot = qwen4_test_support.Qwen4TestSlot;
+const attn256QsaMask = qwen4_test_support.attn256QsaMask;
+const expectRowsByteEqual = qwen4_test_support.expectRowsByteEqual;
+const expectSlotStateEqual = qwen4_test_support.expectSlotStateEqual;
+const qwen4BatchedPleForward = qwen4_test_support.qwen4BatchedPleForward;
+const qwen4ExpectMoeBitsEqual = qwen4_test_support.qwen4ExpectMoeBitsEqual;
+
+const testTrunk = test_support.testTrunk;
+const Exl3MoeHarness = test_support.Exl3MoeHarness;
+const attn256MaxDiff = test_support.attn256MaxDiff;
+const attn256RandBf16 = test_support.attn256RandBf16;
+const attn256RandBf16Scaled = test_support.attn256RandBf16Scaled;
+const attn256Reference = test_support.attn256Reference;
+const qkvExpectBitsEqual = test_support.qkvExpectBitsEqual;
+const qkvIdentityArray = test_support.qkvIdentityArray;
+const qwen4ReadF32 = test_support.qwen4ReadF32;
+
+const forwardQwen4With = qwen4_forward.forwardQwen4With;
+const forwardMoeBatchedRows = qwen4_forward.forwardMoeBatchedRows;
+const qwen4DecodeLadderStride = qwen4_common.qwen4DecodeLadderStride;
+const Qwen4AttnProf = qwen4_common.Qwen4AttnProf;
+const ropeAngleRow = qwen4_common.ropeAngleRow;
+const yarnScaleRotated = qwen4_common.yarnScaleRotated;
+const fusedQkNormRope = qwen4_attn_kernels.fusedQkNormRope;
+const fusedQkNormRope256 = qwen4_attn_kernels.fusedQkNormRope256;
+const sdpaForceFusedFor = qwen4_attn_kernels.sdpaForceFusedFor;
+const splitCausalSdpa = qwen4_attn_kernels.splitCausalSdpa;
+const splitMaskedSdpa256 = qwen4_attn_kernels.splitMaskedSdpa256;
+const gatedAttnTail = qwen4_attn.gatedAttnTail;
+const qwen4AttnProjected = qwen4_attn.qwen4AttnProjected;
+const mtpMoeRows = qwen4_moe.mtpMoeRows;
+const restoreStreamH = qwen4_moe.restoreStreamH;
+const streamedSuccessorSafe = qwen4_moe.streamedSuccessorSafe;
+const Qwen4Mtp = qwen4_mtp.Qwen4Mtp;
+const Qwen4MtpState = qwen4_mtp.Qwen4MtpState;
+const qwen4MtpLiveState = qwen4_mtp.qwen4MtpLiveState;
+const qwen4MtpActivate = qwen4_mtp.qwen4MtpActivate;
+const qwen4MtpRelease = qwen4_mtp.qwen4MtpRelease;
+const qwen4MtpAdopt = qwen4_mtp.qwen4MtpAdopt;
+const qwen4MtpApplyKvQuant = qwen4_mtp.qwen4MtpApplyKvQuant;
+const qwen4MtpResetOwned = qwen4_mtp.qwen4MtpResetOwned;
+const mtpHeadRowsFit = qwen4_mtp.mtpHeadRowsFit;
+
+/// Like attn256MaxDiff but errors on any non-finite element on either side —
+/// NaN > max_err is false, so an all-NaN pair would otherwise diff to 0.
+fn attn256FiniteMaxDiff(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !f32 {
+    var a32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a32);
+    var b32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b32);
+    try mlx.check(mlx.mlx_astype(&a32, a, .float32, s));
+    try mlx.check(mlx.mlx_astype(&b32, b, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(a32));
+    try mlx.check(mlx.mlx_array_eval(b32));
+    const ad = mlx.mlx_array_data_float32(a32) orelse return error.InvalidDtype;
+    const bd = mlx.mlx_array_data_float32(b32) orelse return error.InvalidDtype;
+    const n = mlx.mlx_array_size(a32);
+    if (n != mlx.mlx_array_size(b32)) return error.ShapeMismatch;
+    var max_diff: f32 = 0;
+    for (0..n) |i| {
+        if (!std.math.isFinite(ad[i]) or !std.math.isFinite(bd[i])) return error.NonFinite;
+        max_diff = @max(max_diff, @abs(ad[i] - bd[i]));
+    }
+    return max_diff;
+}
+
+/// Composed reference for the fused QK-norm+RoPE tests: the EXACT shipped
+/// chain (reshape → fast_rms_norm → transpose → fast_rope → optional bf16
+/// mscale multiply), returning [1, H, 1, 128].
+fn qkComposedRef(
+    s: mlx.mlx_stream,
+    flat: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    ms: ?mlx.mlx_array,
+    h: c_int,
+    rd: c_int,
+    base: mlx.mlx_optional_float,
+    freqs: mlx.mlx_array,
+    offset: c_int,
+    eps: f32,
+) !mlx.mlx_array {
+    const shape4 = [_]c_int{ 1, 1, h, 128 };
+    var r = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(r);
+    try mlx.check(mlx.mlx_reshape(&r, flat, &shape4, 4, s));
+    var normed = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(normed);
+    try mlx.check(mlx.mlx_fast_rms_norm(&normed, r, norm_w, eps, s));
+    const perm = [_]c_int{ 0, 2, 1, 3 };
+    var t = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(t);
+    try mlx.check(mlx.mlx_transpose_axes(&t, normed, &perm, 4, s));
+    var roped = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(roped);
+    try mlx.check(mlx.mlx_fast_rope(&roped, t, rd, false, base, 1.0, offset, freqs, s));
+    if (ms) |m| {
+        var scaled = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(scaled);
+        try mlx.check(mlx.mlx_multiply(&scaled, roped, m, s));
+        _ = mlx.mlx_array_free(roped);
+        return scaled;
+    }
+    return roped;
+}
+
+const Qwen4LadderHostFixture = struct {
+    bytes: []align(std.heap.page_size_min) u8,
+    st: qwen4_mod.Qwen4State,
+    xfm_bytes: [@sizeOf(Trunk)]u8 align(@alignOf(Trunk)),
+    cache_bytes: [@sizeOf(KVCache)]u8 align(@alignOf(KVCache)),
+
+    pub fn init(self: *Qwen4LadderHostFixture) !void {
+        const tag = arch_registry.ofModelType("qwen4_exp") orelse return error.SkipZigTest;
+        const hash = try qwen4_mod.NgramHash.init(1000, 3, 8, 500, 1, 1234, 0, 999);
+        const dim = 64;
+        self.bytes = try testing.allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), @intCast(hash.total_rows * dim * 2));
+        var prng = std.Random.DefaultPrng.init(21);
+        for (0..self.bytes.len / 2) |i| {
+            const v = (prng.random().float(f32) - 0.5) * 2;
+            std.mem.writeInt(u16, self.bytes[i * 2 ..][0..2], @truncate(@as(u32, @bitCast(v)) >> 16), .little);
+        }
+        self.st = .{ .hash = hash, .table = .{ .map = self.bytes, .rows = hash.total_rows, .dim = dim, .bits = 16, .group_size = 0, .w_off = 0, .s_off = 0, .b_off = 0, .wcols = dim, .scols = 0 } };
+        self.xfm_bytes = @splat(0);
+        self.cache_bytes = @splat(0);
+        const x = self.xfm();
+        x.allocator = testing.allocator;
+        x.s = mlx.gpuStream();
+        x.arch_state.qwen4.model = &self.st;
+        x.arch = tag;
+    }
+
+    fn xfm(self: *Qwen4LadderHostFixture) *Trunk {
+        return @ptrCast(&self.xfm_bytes);
+    }
+
+    pub fn deinit(self: *Qwen4LadderHostFixture) void {
+        testing.allocator.free(self.bytes);
+    }
+};
+fn ladderPleEntry() SSMCacheEntry {
+    return .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
+}
+
+fn ladderPleIds(ids: []const u32, batch: c_int) mlx.HostArrayRefused!mlx.mlx_array {
+    var buf: [64]i32 = undefined;
+    for (ids, 0..) |v, i| buf[i] = @intCast(v);
+    const shape = [_]c_int{ batch, @divExact(@as(c_int, @intCast(ids.len)), batch) };
+    return try mlx.newData(&buf, &shape, .int32);
+}
+
+fn expectLadderPleHistoryEqual(want: *const SSMCacheEntry, got: *const SSMCacheEntry) !void {
+    try testing.expectEqual(want.ple_prev_valid, got.ple_prev_valid);
+    try testing.expectEqualSlices(u32, &want.ple_prev, &got.ple_prev);
+    try testing.expectEqual(want.spec_ple_len, got.spec_ple_len);
+    try testing.expectEqualSlices(u32, want.spec_ple_tokens[0..want.spec_ple_len], got.spec_ple_tokens[0..got.spec_ple_len]);
+}
+
+const Qwen4LadderRig = struct {
+    fx: Qwen4LadderHostFixture,
+    layer_bytes: [LAYERS * @sizeOf(MoeLayerWeights)]u8 align(@alignOf(MoeLayerWeights)),
+    arrs: [40]mlx.mlx_array,
+    n: usize,
+
+    const LAYERS = 4;
+    const HIDDEN = 128;
+    const HC = 2;
+    const RANK = 16;
+    const VOCAB = 64;
+
+    const Slot = struct {
+        entries: [LAYERS]SSMCacheEntry,
+        off: usize,
+
+        pub fn init() Slot {
+            var s: Slot = .{ .entries = undefined, .off = 0 };
+            for (&s.entries) |*e| e.* = ladderPleEntry();
+            return s;
+        }
+
+        pub fn deinit(self: *Slot) void {
+            for (&self.entries) |*e| ssmFreeQsaState(e);
+        }
+    };
+
+    const Step = struct { logits: []f32, pending: bool };
+
+    pub fn init(self: *Qwen4LadderRig) !void {
+        try self.fx.init();
+        self.n = 0;
+        const x = self.fx.xfm();
+        const st = x.arch_state.qwen4.model.?;
+        const emb_dim: c_int = @intCast(st.table.dim * st.hash.n_heads);
+        x.config = .{ .model_type = "qwen4_exp", .hidden_size = HIDDEN, .hc_count = HC, .num_hidden_layers = LAYERS, .vocab_size = VOCAB };
+        var prng = std.Random.DefaultPrng.init(59);
+        const r = prng.random();
+        x.emb.w = try self.weight(r, &.{ VOCAB, HIDDEN });
+        x.head.w = try self.weight(r, &.{ VOCAB, HIDDEN });
+        var ones = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_ones(&ones, &[_]c_int{HIDDEN}, 1, .bfloat16, x.s));
+        self.keep(ones);
+        x.arch_state.qwen4.ones_hidden = ones;
+        const none: mlx.mlx_array = .{ .ctx = null };
+        x.arch_state.qwen4.mixer = .{
+            .norm_w = try self.weight(r, &.{ HC, HIDDEN }),
+            .down_w = try self.weight(r, &.{ HC * HIDDEN, RANK }),
+            .down_s = none,
+            .down_b = none,
+            .up_w = try self.weight(r, &.{ RANK, HC * HIDDEN }),
+            .up_s = none,
+            .up_b = none,
+        };
+        self.layer_bytes = @splat(0);
+        const layers: [*]MoeLayerWeights = @ptrCast(&self.layer_bytes);
+        for (layers[0..LAYERS]) |*lw| {
+            lw.hc_attn = null;
+            lw.hc_mlp = null;
+            lw.ple = null;
+        }
+        layers[0].ple = .{
+            .key_w = try self.weight(r, &.{ emb_dim, HC * HIDDEN }),
+            .key_s = none,
+            .key_b = none,
+            .value_w = try self.weight(r, &.{ emb_dim, HIDDEN }),
+            .value_s = none,
+            .value_b = none,
+            .norm_key = try self.weight(r, &.{ HC, HIDDEN }),
+            .norm_query = try self.weight(r, &.{ HC, HIDDEN }),
+            .norm_conv = try self.weight(r, &.{ HC, HIDDEN }),
+            .conv_w = try self.weight(r, &.{ HC * HIDDEN, @intCast(x.config.ple_conv_kernel), 1 }),
+        };
+        try bindLinears(&x.arch_state.qwen4.mixer.?, &x.config);
+        try bindLinears(&layers[0].ple.?, &x.config);
+        x.moe_layers = layers[0..LAYERS];
+        x.decode_async_ladder = 0;
+        x.arch_state.qwen4.decode_async_ladder = qwen4DecodeLadderStride(null);
+    }
+
+    pub fn deinit(self: *Qwen4LadderRig) void {
+        for (self.arrs[0..self.n]) |a| _ = mlx.mlx_array_free(a);
+        self.fx.deinit();
+    }
+
+    fn keep(self: *Qwen4LadderRig, a: mlx.mlx_array) void {
+        self.arrs[self.n] = a;
+        self.n += 1;
+    }
+
+    fn weight(self: *Qwen4LadderRig, r: std.Random, shape: []const c_int) !mlx.mlx_array {
+        const a = try attn256RandBf16(r, shape, self.fx.xfm().s);
+        self.keep(a);
+        return a;
+    }
+
+    /// One serial decode step on a deferred PLE leaf at serial ladder stride `ladder`; reports whether the leaf was
+    /// still pending when the build returned, then fills it and reads the logits.
+    fn step(self: *Qwen4LadderRig, slot: *Slot, ids: mlx.mlx_array, ladder: u32) !Step {
+        const x = self.fx.xfm();
+        x.decode_async_ladder = ladder;
+        defer x.decode_async_ladder = 0;
+        var ctx: ForwardCtx = .{ .cache = @ptrCast(&self.fx.cache_bytes), .moe_seq_offset = &slot.off, .ssm_entries = &slot.entries, .capture_hidden = null, .vision_embeddings = null, .lazy_ids = true };
+        const logits = try forwardQwen4With(x, &ctx, ids);
+        defer _ = mlx.mlx_array_free(logits);
+        const pending = ctx.arch_ctx.qwen4.ple_pending != null;
+        try qwen4_hc.flushDeferredPle(x, &ctx);
+        return .{ .logits = try qwen4ReadF32(testing.allocator, logits, x.s), .pending = pending };
+    }
+
+    fn prefill(self: *Qwen4LadderRig, sl: *Qwen4TestSlot, ids: []const i32) !void {
+        sl.bindPass(ids.len);
+        const shape = [_]c_int{ 1, @intCast(ids.len) };
+        const arr = try mlx.newData(@ptrCast(ids.ptr), &shape, .int32);
+        defer _ = mlx.mlx_array_free(arr);
+        const logits = try forwardQwen4With(self.fx.xfm(), &sl.ctx, arr);
+        defer _ = mlx.mlx_array_free(logits);
+        try mlx.check(mlx.mlx_array_eval(logits));
+    }
+
+    /// One batched decode step over `slots` at batched ladder stride `ladder`, filling (or discarding) the leaf.
+    fn batchedStep(self: *Qwen4LadderRig, slots: []const *Qwen4TestSlot, ids: []const i32, ladder: u32, fill: bool) !Step {
+        const x = self.fx.xfm();
+        x.arch_state.qwen4.decode_async_ladder = ladder;
+        defer x.arch_state.qwen4.decode_async_ladder = qwen4DecodeLadderStride(null);
+        for (slots) |sl| sl.bindPass(1);
+        const run = try qwen4BatchedPleForward(x, slots, ids, 1, false, true, fill);
+        defer _ = mlx.mlx_array_free(run.logits);
+        return .{ .logits = try qwen4ReadF32(testing.allocator, run.logits, x.s), .pending = run.pending };
+    }
+};
+
+fn expectLogitBitsEqual(want: []const f32, got: []const f32) !void {
+    try testing.expectEqual(want.len, got.len);
+    if (std.mem.eql(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got))) return;
+    var n: usize = 0;
+    var max: f32 = 0;
+    for (want, got) |a, b| {
+        if (@as(u32, @bitCast(a)) == @as(u32, @bitCast(b))) continue;
+        n += 1;
+        max = @max(max, @abs(a - b));
+    }
+    std.debug.print("logits differ in {d}/{d} entries, max |diff| {d}\n", .{ n, want.len, max });
+    return error.TestExpectedEqual;
+}
+
+const StreamDeferredRig = struct {
+    fx: Qwen4LadderHostFixture,
+    layers: [4]MoeLayerWeights,
+    arrays: [96]mlx.mlx_array = undefined,
+    count: usize = 0,
+
+    fn weight(self: *StreamDeferredRig, r: std.Random, shape: []const c_int) !mlx.mlx_array {
+        const a = try attn256RandBf16(r, shape, self.fx.xfm().s);
+        self.arrays[self.count] = a;
+        self.count += 1;
+        return a;
+    }
+
+    pub fn init(self: *StreamDeferredRig, pack: *const expert_stream_fixtures.TinyQuantPack) !void {
+        try self.fx.init();
+        const x = self.fx.xfm();
+        x.config = .{
+            .model_type = "qwen4_exp",
+            .hidden_size = 64,
+            .hc_count = 4,
+            .num_hidden_layers = 4,
+            .vocab_size = 16,
+            .num_experts = 4,
+            .num_experts_per_tok = 2,
+            .moe_intermediate_size = 64,
+            .hidden_act = .silu,
+            .linear_num_key_heads = 1,
+            .linear_num_value_heads = 1,
+            .linear_key_head_dim = 32,
+            .linear_value_head_dim = 32,
+            .linear_conv_kernel_dim = 4,
+            .quant_group_size = 32,
+            .quant_bits = 4,
+        };
+        var prng = std.Random.DefaultPrng.init(183);
+        const r = prng.random();
+        const none: mlx.mlx_array = .{ .ctx = null };
+        x.emb.w = try self.weight(r, &.{ 16, 64 });
+        x.head.w = try self.weight(r, &.{ 16, 64 });
+        x.scalars = .{ .one = try mlx.newFloat(1) };
+        x.arch_state.qwen4.ones_hidden = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_ones(&x.arch_state.qwen4.ones_hidden.?, &[_]c_int{64}, 1, .bfloat16, x.s));
+        var hc_weights = HcWeights{
+            .norm_w = try self.weight(r, &.{ 4, 64 }),
+            .down_w = try self.weight(r, &.{ 256, 8 }),
+            .down_s = none,
+            .down_b = none,
+            .up_w = try self.weight(r, &.{ 8, 256 }),
+            .up_s = none,
+            .up_b = none,
+            .inject = .{ .dense = try self.weight(r, &.{ 256, 4 }) },
+        };
+        try bindLinears(&hc_weights, &x.config);
+        x.arch_state.qwen4.mixer = hc_weights;
+        var mw: MoeMlpWeights = std.mem.zeroInit(MoeMlpWeights, .{});
+        mw.router = .{ .dense = try self.weight(r, &.{ 64, 4 }) };
+        mw.switch_gate_w = try pack.residentBank(4, 0);
+        mw.switch_gate_s = try pack.residentBank(4, 1);
+        mw.switch_gate_b = try pack.residentBank(4, 2);
+        mw.switch_up_w = try pack.residentBank(4, 3);
+        mw.switch_up_s = try pack.residentBank(4, 4);
+        mw.switch_up_b = try pack.residentBank(4, 5);
+        mw.switch_down_w = try pack.residentBank(4, 6);
+        mw.switch_down_s = try pack.residentBank(4, 7);
+        mw.switch_down_b = try pack.residentBank(4, 8);
+        for ([_]mlx.mlx_array{ mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b }) |a| {
+            self.arrays[self.count] = a;
+            self.count += 1;
+        }
+        var la = LinearAttnWeights{
+            .qkv_w = try self.weight(r, &.{ 64, 96 }),
+            .qkv_s = none,
+            .qkv_b = none,
+            .z_w = try self.weight(r, &.{ 64, 32 }),
+            .z_s = none,
+            .z_b = none,
+            .a_w = try self.weight(r, &.{ 64, 1 }),
+            .a_s = none,
+            .a_b = none,
+            .b_w = try self.weight(r, &.{ 64, 1 }),
+            .b_s = none,
+            .b_b = none,
+            .out_w = try self.weight(r, &.{ 32, 64 }),
+            .out_s = none,
+            .out_b = none,
+            .conv1d_w = try self.weight(r, &.{ 96, 4, 1 }),
+            .norm_w = try self.weight(r, &.{32}),
+            .A_log = try self.weight(r, &.{1}),
+            .dt_bias = try self.weight(r, &.{1}),
+        };
+        try bindLinears(&la, &x.config);
+        try bindLinears(&mw, &x.config);
+        for (&self.layers) |*layer| layer.* = .{
+            .input_norm = none,
+            .post_attn_norm = none,
+            .is_linear = true,
+            .attn = .{ .linear = la },
+            .mlp = .{ .moe = mw },
+            .hc_attn = hc_weights,
+            .hc_mlp = hc_weights,
+        };
+        x.moe_layers = &self.layers;
+    }
+
+    pub fn deinit(self: *StreamDeferredRig) void {
+        const x = self.fx.xfm();
+        for (self.arrays[0..self.count]) |a| _ = mlx.mlx_array_free(a);
+        inline for (.{ "gdn_q_scale", "gdn_k_scale", "gdn_eps", "gdn_ones_w" }) |name|
+            if (@field(x.arch_state.qwen4, name)) |a| {
+                _ = mlx.mlx_array_free(a);
+            };
+        if (x.arch_state.qwen4.ones_hidden) |a| _ = mlx.mlx_array_free(a);
+        _ = mlx.mlx_array_free(x.scalars.one);
+        self.fx.deinit();
+    }
+};
+
+fn streamDeferredCheckpoint(dir: std.Io.Dir, pack: *const expert_stream_fixtures.TinyQuantPack) !void {
+    const a = testing.allocator;
+    var index: std.ArrayList(u8) = .empty;
+    defer index.deinit(a);
+    try index.appendSlice(a, "{\"weight_map\":{");
+    const header_len: usize = @intCast(std.mem.readInt(u64, pack.file[0..8], .little));
+    for (0..4) |layer| {
+        const copy = try a.dupe(u8, pack.file);
+        defer a.free(copy);
+        var pos: usize = 8;
+        while (std.mem.indexOfPos(u8, copy[0 .. 8 + header_len], pos, "layers.0")) |found| {
+            copy[found + 7] = @intCast('0' + layer);
+            pos = found + 8;
+        }
+        var buf: [32]u8 = undefined;
+        const file = try std.fmt.bufPrint(&buf, "layer-{d}.safetensors", .{layer});
+        try dir.writeFile(testing.io, .{ .sub_path = file, .data = copy });
+        for (0..expert_quant_mod.component_count) |ci| {
+            var key_buf: [192]u8 = undefined;
+            const key = try expert_quant_mod.tensorKey(&key_buf, @intCast(layer), @fromBackingInt(@intCast(ci)));
+            const item = try std.fmt.allocPrint(a, "{s}\"{s}\":\"{s}\"", .{ if (layer == 0 and ci == 0) "" else ",", key, file });
+            defer a.free(item);
+            try index.appendSlice(a, item);
+        }
+    }
+    try index.appendSlice(a, "}}");
+    try dir.writeFile(testing.io, .{ .sub_path = "model.safetensors.index.json", .data = index.items });
+}
+
+test "qwen4 MTP head: two explicit states with different origins and stash lengths round-trip" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    var xfm = testTrunk("qwen4_exp");
+    xfm.s = mlx.gpuStream();
+    xfm.allocator = t.allocator;
+    xfm.arch_state.qwen4.mtp_owner = null;
+    const head_cache = try KVCache.init(t.allocator, 1);
+    var head: Qwen4Mtp = undefined;
+    head.cache = head_cache;
+    head.entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+    head.qsa_marks = .{};
+    head.seq_offset = 0;
+    head.pos_base = 0;
+    xfm.arch_state.qwen4.mtp = head;
+    const m = &xfm.arch_state.qwen4.mtp.?;
+    defer m.cache.deinit();
+
+    const ca = try KVCache.init(t.allocator, 1);
+    var a: Qwen4MtpState = .{ .cache = ca, .entry = m.entry, .seq_offset = 7, .pos_base = 3 };
+    a.cache.step = 7;
+    defer a.deinit();
+    const cb = try KVCache.init(t.allocator, 1);
+    var b: Qwen4MtpState = .{ .cache = cb, .entry = m.entry, .seq_offset = 2, .pos_base = 11 };
+    b.cache.step = 2;
+    defer b.deinit();
+
+    const live_a = qwen4MtpLiveState(&a);
+    const live_b = qwen4MtpLiveState(&b);
+    try t.expect(live_a.cache == &a.cache);
+    try t.expect(live_b.cache == &b.cache);
+    try t.expect(xfm.arch_state.qwen4.mtp_owner == null);
+    try t.expectEqual(@as(usize, 0), m.seq_offset);
+
+    const sa = a.meta();
+    const sb = b.meta();
+    try t.expectEqual(@as(usize, 7), sa.stash_len);
+    try t.expectEqual(@as(c_int, 3), sa.origin);
+    try t.expectEqual(@as(usize, 2), sb.stash_len);
+    try t.expectEqual(@as(c_int, 11), sb.origin);
+
+    live_a.seq_offset.* = 99;
+    live_b.pos_base.* = -1;
+    try t.expectEqual(@as(usize, 0), m.seq_offset);
+    try t.expectEqual(@as(c_int, 0), m.pos_base);
+
+    a.restoreMeta(sa);
+    b.restoreMeta(sb);
+    try t.expectEqual(sa, a.meta());
+    try t.expectEqual(sb, b.meta());
+    try t.expect(xfm.arch_state.qwen4.mtp_owner == null);
+}
+
+test "qwen4 MTP head: two requests keep their own state through activate/release" {
+    // Bar: after A appends and B activates, A's rows are not on the module; A re-activating
+    // sees them again; releasing hands the module its own copy back.
+    try mlx.requireGpu();
+    const t = std.testing;
+    var xfm = testTrunk("qwen4_exp");
+    xfm.s = mlx.gpuStream();
+    xfm.allocator = t.allocator;
+    xfm.arch_state.qwen4.mtp_owner = null;
+    const head_cache = try KVCache.init(t.allocator, 1);
+    var head: Qwen4Mtp = undefined;
+    head.cache = head_cache;
+    head.entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+    head.qsa_marks = .{};
+    head.seq_offset = 0;
+    head.pos_base = 0;
+    xfm.arch_state.qwen4.mtp = head;
+    const m = &xfm.arch_state.qwen4.mtp.?;
+    defer m.cache.deinit();
+
+    const ca = try KVCache.init(t.allocator, 1);
+    var a: Qwen4MtpState = .{ .cache = ca, .entry = m.entry };
+    defer a.deinit();
+    const cb = try KVCache.init(t.allocator, 1);
+    var b: Qwen4MtpState = .{ .cache = cb, .entry = m.entry };
+    defer b.deinit();
+
+    qwen4MtpActivate(&xfm, &a);
+    m.seq_offset = 7;
+    m.pos_base = 3;
+    qwen4MtpActivate(&xfm, &a); // idempotent
+    try t.expectEqual(@as(usize, 7), m.seq_offset);
+    qwen4MtpActivate(&xfm, &b);
+    try t.expectEqual(@as(usize, 0), m.seq_offset);
+    try t.expectEqual(@as(c_int, -1), m.pos_base);
+    m.seq_offset = 2;
+    qwen4MtpActivate(&xfm, &a);
+    try t.expectEqual(@as(usize, 7), m.seq_offset);
+    try t.expectEqual(@as(c_int, 3), m.pos_base);
+    try t.expectEqual(@as(usize, 2), b.seq_offset);
+    qwen4MtpRelease(&xfm, &a);
+    try t.expectEqual(@as(usize, 0), m.seq_offset);
+    try t.expectEqual(@as(usize, 7), a.seq_offset);
+    try t.expect(xfm.arch_state.qwen4.mtp_owner == null);
+}
+
+test "exl3 MTP rows wider than the decode arm refuse by Exl3MtpRowsExceedDecode" {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    var xfm: Trunk = undefined;
+    xfm.s = s;
+    xfm.config = .{
+        .expert_layout = .exl3_k4,
+        .num_experts = 4,
+        .num_experts_per_tok = 4,
+        .hidden_size = 8,
+        .moe_intermediate_size = 8,
+        .quant_bits = 0,
+        .quant_group_size = 64,
+        .quant_mode = .affine,
+    };
+    xfm.scalars = .{ .one = mlx.mlx_array_new_float(1.0) };
+    defer _ = mlx.mlx_array_free(xfm.scalars.one);
+    xfm.arch_state = .{};
+    xfm.cells = .{};
+    xfm.closures = .{};
+    xfm.spec = .{};
+    xfm.spec_capture_ssm = false;
+    var mw: MoeMlpWeights = .{
+        .switch_gate_w = mlx.mlx_array_new(),
+        .switch_gate_s = mlx.mlx_array_new(),
+        .switch_gate_b = mlx.mlx_array_new(),
+        .switch_up_w = mlx.mlx_array_new(),
+        .switch_up_s = mlx.mlx_array_new(),
+        .switch_up_b = mlx.mlx_array_new(),
+        .switch_down_w = mlx.mlx_array_new(),
+        .switch_down_s = mlx.mlx_array_new(),
+        .switch_down_b = mlx.mlx_array_new(),
+        .shared_gate_w = mlx.mlx_array_new(),
+        .shared_gate_s = mlx.mlx_array_new(),
+        .shared_gate_b = mlx.mlx_array_new(),
+        .shared_up_w = mlx.mlx_array_new(),
+        .shared_up_s = mlx.mlx_array_new(),
+        .shared_up_b = mlx.mlx_array_new(),
+        .shared_down_w = mlx.mlx_array_new(),
+        .shared_down_s = mlx.mlx_array_new(),
+        .shared_down_b = mlx.mlx_array_new(),
+    };
+    try bindLinears(&mw, &xfm.config);
+    defer {
+        const arrs = [_]mlx.mlx_array{
+            mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b,
+            mw.switch_up_w,   mw.switch_up_s,   mw.switch_up_b,
+            mw.switch_down_w, mw.switch_down_s, mw.switch_down_b,
+            mw.shared_gate_w, mw.shared_gate_s, mw.shared_gate_b,
+            mw.shared_up_w,   mw.shared_up_s,   mw.shared_up_b,
+            mw.shared_down_w, mw.shared_down_s, mw.shared_down_b,
+        };
+        for (arrs) |a| _ = mlx.mlx_array_free(a);
+    }
+    const shape = [_]c_int{ 17, 1, 8 };
+    var x = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x);
+    try mlx.check(mlx.mlx_zeros(&x, &shape, 3, .float16, s));
+    try t.expectError(error.Exl3MtpRowsExceedDecode, mtpMoeRows(&xfm, x, &mw));
+}
+
+test "exl3 MTP fused rows match N solo calls on the same kernel" {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    const exl3 = expert_exl3;
+    const fixture = exl3.fixtures.k4;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const header_len = std.mem.readInt(u64, fixture[0..8], .little);
+    const header = fixture[8 .. 8 + header_len];
+    const data = fixture[8 + header_len ..];
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, header, .{});
+    defer parsed.deinit();
+    const trellis_meta = parsed.value.object.get("trellis").?.object;
+    const suh_meta = parsed.value.object.get("suh").?.object;
+    const svh_meta = parsed.value.object.get("svh").?.object;
+    const t0: usize = @intCast(trellis_meta.get("data_offsets").?.array.items[0].integer);
+    const t1: usize = @intCast(trellis_meta.get("data_offsets").?.array.items[1].integer);
+    const s0: usize = @intCast(suh_meta.get("data_offsets").?.array.items[0].integer);
+    const s1: usize = @intCast(suh_meta.get("data_offsets").?.array.items[1].integer);
+    const v0: usize = @intCast(svh_meta.get("data_offsets").?.array.items[0].integer);
+    const v1: usize = @intCast(svh_meta.get("data_offsets").?.array.items[1].integer);
+    const trellis_bits = std.mem.bytesAsSlice(u16, data[t0..t1]);
+    const suh_bits = std.mem.bytesAsSlice(u16, data[s0..s1]);
+    const svh_bits = std.mem.bytesAsSlice(u16, data[v0..v1]);
+    const E: usize = 4;
+    const dim: usize = 128;
+    const rows: usize = 8;
+    const tile_n = 8 * 8 * 64;
+    const stacked_t = try alloc.alloc(u16, E * tile_n);
+    const stacked_suh = try alloc.alloc(u16, E * dim);
+    const stacked_svh = try alloc.alloc(u16, E * dim);
+    for (0..E) |e| {
+        @memcpy(stacked_t[e * tile_n ..][0..tile_n], trellis_bits);
+        @memcpy(stacked_suh[e * dim ..][0..dim], suh_bits);
+        @memcpy(stacked_svh[e * dim ..][0..dim], svh_bits);
+    }
+    var prng = std.Random.DefaultPrng.init(47);
+    const rnd = prng.random();
+    const xh = try alloc.alloc(u16, rows * dim);
+    for (xh) |*v| v.* = exl3.f32ToF16Bits(rnd.float(f32) * 2 - 1);
+    const rw = try alloc.alloc(u16, dim * E);
+    for (rw) |*v| v.* = exl3.f32ToF16Bits(rnd.float(f32) * 0.05);
+    var xfm: Trunk = undefined;
+    xfm.s = s;
+    xfm.config = .{
+        .expert_layout = .exl3_k4,
+        .num_experts = @intCast(E),
+        .num_experts_per_tok = @intCast(E),
+        .hidden_size = @intCast(dim),
+        .moe_intermediate_size = @intCast(dim),
+        .quant_bits = 0,
+        .quant_group_size = 64,
+        .quant_mode = .affine,
+        .hidden_act = .silu,
+    };
+    xfm.scalars = .{ .one = mlx.mlx_array_new_float(1.0) };
+    defer _ = mlx.mlx_array_free(xfm.scalars.one);
+    xfm.arch_state = .{};
+    xfm.cells = .{};
+    xfm.closures = .{};
+    xfm.spec = .{};
+    xfm.spec_capture_ssm = false;
+    const prev_st = qwen4_common.qwen4_standin_override;
+    qwen4_common.qwen4_standin_override = .{ .moe_shared = true };
+    defer qwen4_common.qwen4_standin_override = prev_st;
+    const tr = mlx.mlx_array_new_data(stacked_t.ptr, &[_]c_int{ @intCast(E), 8, 8, 64 }, 4, .uint16);
+    defer _ = mlx.mlx_array_free(tr);
+    const suh = mlx.mlx_array_new_data(stacked_suh.ptr, &[_]c_int{ @intCast(E), @intCast(dim) }, 2, .float16);
+    defer _ = mlx.mlx_array_free(suh);
+    const svh = mlx.mlx_array_new_data(stacked_svh.ptr, &[_]c_int{ @intCast(E), @intCast(dim) }, 2, .float16);
+    defer _ = mlx.mlx_array_free(svh);
+    const router = mlx.mlx_array_new_data(rw.ptr, &[_]c_int{ @intCast(dim), @intCast(E) }, 2, .float16);
+    defer _ = mlx.mlx_array_free(router);
+    const none = mlx.mlx_array{ .ctx = null };
+    const ident = try alloc.alloc(u16, dim * dim);
+    @memset(ident, 0);
+    for (0..dim) |i| ident[i * dim + i] = exl3.f32ToF16Bits(1.0);
+    const sh_gate = mlx.mlx_array_new_data(ident.ptr, &[_]c_int{ @intCast(dim), @intCast(dim) }, 2, .float16);
+    defer _ = mlx.mlx_array_free(sh_gate);
+    const sh_up = mlx.mlx_array_new_data(ident.ptr, &[_]c_int{ @intCast(dim), @intCast(dim) }, 2, .float16);
+    defer _ = mlx.mlx_array_free(sh_up);
+    const sh_down = mlx.mlx_array_new_data(ident.ptr, &[_]c_int{ @intCast(dim), @intCast(dim) }, 2, .float16);
+    defer _ = mlx.mlx_array_free(sh_down);
+    const gbits = try alloc.alloc(u16, dim);
+    @memset(gbits, 0);
+    const sh_eg = mlx.mlx_array_new_data(gbits.ptr, &[_]c_int{ @intCast(dim), 1 }, 2, .float16);
+    defer _ = mlx.mlx_array_free(sh_eg);
+    var mw: MoeMlpWeights = .{
+        .router = .{ .dense = router },
+        .switch_gate_w = tr,
+        .switch_gate_s = suh,
+        .switch_gate_b = svh,
+        .switch_up_w = tr,
+        .switch_up_s = suh,
+        .switch_up_b = svh,
+        .switch_down_w = tr,
+        .switch_down_s = suh,
+        .switch_down_b = svh,
+        .shared_gate_w = sh_gate,
+        .shared_gate_s = none,
+        .shared_gate_b = none,
+        .shared_up_w = sh_up,
+        .shared_up_s = none,
+        .shared_up_b = none,
+        .shared_down_w = sh_down,
+        .shared_down_s = none,
+        .shared_down_b = none,
+        .shared_expert_gate = .{ .dense = sh_eg },
+    };
+    try bindLinears(&mw, &xfm.config);
+    const x_arr = mlx.mlx_array_new_data(xh.ptr, &[_]c_int{ @intCast(rows), 1, @intCast(dim) }, 3, .float16);
+    defer _ = mlx.mlx_array_free(x_arr);
+    try mlx.check(mlx.mlx_array_eval(tr));
+    try mlx.check(mlx.mlx_array_eval(suh));
+    try mlx.check(mlx.mlx_array_eval(svh));
+    try mlx.check(mlx.mlx_array_eval(router));
+    try mlx.check(mlx.mlx_array_eval(sh_gate));
+    try mlx.check(mlx.mlx_array_eval(sh_up));
+    try mlx.check(mlx.mlx_array_eval(sh_down));
+    try mlx.check(mlx.mlx_array_eval(sh_eg));
+    try mlx.check(mlx.mlx_array_eval(x_arr));
+    expert_exl3_kernels.resetFusedDispatchCount();
+    expert_exl3_kernels.setPairSplitsForTest(1);
+    defer expert_exl3_kernels.setPairSplitsForTest(null);
+    const fused = try mtpMoeRows(&xfm, x_arr, &mw);
+    defer _ = mlx.mlx_array_free(fused);
+    const n_disp = expert_exl3_kernels.fusedDispatchCount();
+    var c_f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(c_f);
+    try mlx.check(mlx.mlx_contiguous(&c_f, fused, false, s));
+    try mlx.check(mlx.mlx_array_eval(c_f));
+    const sf = mlx.mlx_array_data_float16(c_f) orelse return error.F16Unreadable;
+    var r: usize = 0;
+    while (r < rows) : (r += 1) {
+        const x1 = mlx.mlx_array_new_data(xh[r * dim ..][0..dim].ptr, &[_]c_int{ 1, 1, @intCast(dim) }, 3, .float16);
+        defer _ = mlx.mlx_array_free(x1);
+        const solo = try mtpMoeRows(&xfm, x1, &mw);
+        defer _ = mlx.mlx_array_free(solo);
+        var c_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(c_s);
+        try mlx.check(mlx.mlx_contiguous(&c_s, solo, false, s));
+        try mlx.check(mlx.mlx_array_eval(c_s));
+        const ss = mlx.mlx_array_data_float16(c_s) orelse return error.F16Unreadable;
+        for (0..dim) |i| {
+            const a: u16 = @bitCast(sf[r * dim + i]);
+            const b: u16 = @bitCast(ss[i]);
+            try t.expectEqual(b, a);
+        }
+    }
+    try t.expectEqual(@as(u32, 3), n_disp);
+}
+
+test "exl3 MoE prefill chunks return live mlx bytes to baseline" {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var h = try Exl3MoeHarness.init(arena.allocator(), s, expert_exl3_kernels.DECODE_ROWS_MAX * 2, 53);
+    defer h.deinit();
+    const prev_st = qwen4_common.qwen4_standin_override;
+    qwen4_common.qwen4_standin_override = .{};
+    defer qwen4_common.qwen4_standin_override = prev_st;
+    const chunk = struct {
+        fn run(hh: *Exl3MoeHarness) !void {
+            const y = try hh.xfm.moeMLP(hh.x, &hh.mw);
+            defer _ = mlx.mlx_array_free(y);
+            try mlx.check(mlx.mlx_array_eval(y));
+        }
+    };
+    try chunk.run(&h);
+    try chunk.run(&h);
+    try mlx.check(mlx.mlx_synchronize(s));
+    _ = mlx.mlx_clear_cache();
+    var base: usize = 0;
+    try mlx.check(mlx.mlx_get_active_memory(&base));
+    try chunk.run(&h);
+    try chunk.run(&h);
+    try chunk.run(&h);
+    try mlx.check(mlx.mlx_synchronize(s));
+    _ = mlx.mlx_clear_cache();
+    var after: usize = 0;
+    try mlx.check(mlx.mlx_get_active_memory(&after));
+    try t.expectEqual(base, after);
+}
+
+test "exl3 MoE taps the layer's input rows and routing for a calibration capture" {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const rows: usize = 6;
+    var h = try Exl3MoeHarness.init(arena.allocator(), s, rows, 61);
+    defer h.deinit();
+    const prev_st = qwen4_common.qwen4_standin_override;
+    defer qwen4_common.qwen4_standin_override = prev_st;
+    qwen4_common.qwen4_standin_override = .{};
+    const col = try imatrix_capture.Collector.init(t.allocator, s, "/dev/null", 1, Exl3MoeHarness.E, @import("qwen4_kld.zig").imatrix_naming);
+    defer col.deinit();
+    col.armRows(0);
+
+    var ids_host: [rows * Exl3MoeHarness.E]i32 = undefined;
+    var w_host: [rows * Exl3MoeHarness.E]u16 = undefined;
+    for (0..rows) |r| for (0..Exl3MoeHarness.E) |k| {
+        ids_host[r * Exl3MoeHarness.E + k] = @intCast((r + k) % Exl3MoeHarness.E);
+        w_host[r * Exl3MoeHarness.E + k] = expert_exl3.f32ToF16Bits(0.25);
+    };
+    const shape3 = [_]c_int{ 1, rows, Exl3MoeHarness.E };
+    const inds = mlx.mlx_array_new_data(&ids_host, &shape3, 3, .int32);
+    defer _ = mlx.mlx_array_free(inds);
+    const globals = mlx.mlx_array_new_data(&ids_host, &[_]c_int{ rows, Exl3MoeHarness.E }, 2, .int32);
+    defer _ = mlx.mlx_array_free(globals);
+    const scores = mlx.mlx_array_new_data(&w_host, &shape3, 3, .float16);
+    defer _ = mlx.mlx_array_free(scores);
+    const y = try h.xfm.moeMLP2WithRouter(h.x, h.x, &h.mw, null, true, null, .{
+        .inds = inds,
+        .norm_scores = scores,
+        .imatrix = .{ .collector = col, .layer = 0, .global_ids = globals },
+    });
+    defer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_array_eval(y));
+
+    const taken = try col.takeRows();
+    defer _ = mlx.mlx_array_free(taken.x);
+    defer t.allocator.free(taken.ids);
+    try t.expectEqualSlices(c_int, &[_]c_int{ rows, Exl3MoeHarness.dim }, mlx.getShape(taken.x));
+    try t.expectEqual(@as(usize, Exl3MoeHarness.E), taken.topk);
+    try t.expectEqualSlices(i32, &ids_host, taken.ids);
+}
+
+test "exl3 MoE answers the shared-expert standin with the routed sum" {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var h = try Exl3MoeHarness.init(arena.allocator(), s, expert_exl3_kernels.DECODE_ROWS_MAX * 2, 59);
+    defer h.deinit();
+    const prev_st = qwen4_common.qwen4_standin_override;
+    defer qwen4_common.qwen4_standin_override = prev_st;
+    qwen4_common.qwen4_standin_override = .{};
+    const routed = try h.xfm.moeMLP2WithRouter(h.x, h.x, &h.mw, null, true, null, null);
+    defer _ = mlx.mlx_array_free(routed);
+    qwen4_common.qwen4_standin_override = .{ .moe_shared = true };
+    const got = try h.xfm.moeMLP(h.x, &h.mw);
+    defer _ = mlx.mlx_array_free(got);
+    var c_r = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(c_r);
+    var c_g = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(c_g);
+    try mlx.check(mlx.mlx_contiguous(&c_r, routed, false, s));
+    try mlx.check(mlx.mlx_contiguous(&c_g, got, false, s));
+    try mlx.check(mlx.mlx_array_eval(c_r));
+    try mlx.check(mlx.mlx_array_eval(c_g));
+    const pr = mlx.mlx_array_data_float16(c_r) orelse return error.F16Unreadable;
+    const pg = mlx.mlx_array_data_float16(c_g) orelse return error.F16Unreadable;
+    const n = Exl3MoeHarness.dim * expert_exl3_kernels.DECODE_ROWS_MAX * 2;
+    for (0..n) |i| {
+        const a: u16 = @bitCast(pr[i]);
+        const b: u16 = @bitCast(pg[i]);
+        try t.expectEqual(a, b);
+    }
+}
+
+test "exl3 resident decode folds the shared-expert gate tail into the finish reduce" {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    const prev_st = qwen4_common.qwen4_standin_override;
+    defer qwen4_common.qwen4_standin_override = prev_st;
+    qwen4_common.qwen4_standin_override = .{};
+    for ([_]u64{ 71, 72, 73 }) |seed| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        var h = try Exl3MoeHarness.initDtype(arena.allocator(), s, 1, seed, .bfloat16);
+        defer h.deinit();
+        var rng = std.Random.DefaultPrng.init(seed);
+        const seg = try attn256RandBf16Scaled(rng.random(), &.{ Exl3MoeHarness.dim, 1 }, 8.0, s);
+        defer _ = mlx.mlx_array_free(seg);
+        h.mw.shared_expert_gate = .{ .dense = seg };
+
+        for ([_]bool{ true, false }) |skip| _ = mlx.mlx_array_free(try h.xfm.moeMLP2WithRouter(h.x, h.x, &h.mw, null, skip, null, null));
+        const ops0 = mlx.op_count.load(.monotonic);
+        const routed = try h.xfm.moeMLP2WithRouter(h.x, h.x, &h.mw, null, true, null, null);
+        defer _ = mlx.mlx_array_free(routed);
+        const down = (try h.xfm.moeSharedDown(.qmatmul, h.x, &h.mw, &.{})).?;
+        defer _ = mlx.mlx_array_free(down);
+        const logit = try h.xfm.moeSharedGateLogit(h.x, &h.mw);
+        defer _ = mlx.mlx_array_free(logit);
+        const ops2 = mlx.op_count.load(.monotonic);
+        const want = try h.xfm.moeSharedGateTail(routed, logit, down);
+        defer _ = mlx.mlx_array_free(want);
+
+        const ops3 = mlx.op_count.load(.monotonic);
+        const got = try h.xfm.moeMLP(h.x, &h.mw);
+        defer _ = mlx.mlx_array_free(got);
+        // The routed sum plus the shared projections, and nothing for sigmoid, multiply or add.
+        try t.expectEqual(ops2 - ops0, mlx.op_count.load(.monotonic) - ops3);
+        try qwen4ExpectMoeBitsEqual(want, got);
+    }
+}
+
+test "exl3 MoE given its route folds the shared-expert gate tail as when it routes itself" {
+    // A resident streamed layer hands its route in: the gate tail rides the routed launches all the same.
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    const prev_st = qwen4_common.qwen4_standin_override;
+    defer qwen4_common.qwen4_standin_override = prev_st;
+    qwen4_common.qwen4_standin_override = .{};
+    for ([_]usize{ 1, 7 }) |rows| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        var h = try Exl3MoeHarness.initDtype(arena.allocator(), s, rows, 80 + rows, .bfloat16);
+        defer h.deinit();
+        var rng = std.Random.DefaultPrng.init(rows);
+        const seg = try attn256RandBf16Scaled(rng.random(), &.{ Exl3MoeHarness.dim, 1 }, 8.0, s);
+        defer _ = mlx.mlx_array_free(seg);
+        h.mw.shared_expert_gate = .{ .dense = seg };
+        const k: usize = @intCast(h.xfm.config.num_experts_per_tok);
+        const ids = try arena.allocator().alloc(u32, rows * k);
+        const probs = try arena.allocator().alloc(u16, rows * k);
+        for (0..rows) |r| for (0..k) |j| {
+            ids[r * k + j] = @intCast((r + j) % Exl3MoeHarness.E);
+            probs[r * k + j] = 0x3e80 + @as(u16, @intCast(j)) * 0x40;
+        };
+        const inds = try mlx.newData(ids.ptr, &.{ 1, @intCast(rows), @intCast(k) }, .uint32);
+        defer _ = mlx.mlx_array_free(inds);
+        const scores = try mlx.newData(probs.ptr, &.{ 1, @intCast(rows), @intCast(k) }, .bfloat16);
+        defer _ = mlx.mlx_array_free(scores);
+
+        for ([_]bool{ true, false }) |skip| _ = mlx.mlx_array_free(try h.xfm.moeMLP2WithRouter(h.x, h.x, &h.mw, null, skip, null, .{ .inds = inds, .norm_scores = scores }));
+        const ops0 = mlx.op_count.load(.monotonic);
+        const routed = try h.xfm.moeMLP2WithRouter(h.x, h.x, &h.mw, null, true, null, .{ .inds = inds, .norm_scores = scores });
+        defer _ = mlx.mlx_array_free(routed);
+        const down = (try h.xfm.moeSharedDown(.qmatmul, h.x, &h.mw, &.{})).?;
+        defer _ = mlx.mlx_array_free(down);
+        const logit = try h.xfm.moeSharedGateLogit(h.x, &h.mw);
+        defer _ = mlx.mlx_array_free(logit);
+        const ops2 = mlx.op_count.load(.monotonic);
+        const want = try h.xfm.moeSharedGateTail(routed, logit, down);
+        defer _ = mlx.mlx_array_free(want);
+
+        const ops3 = mlx.op_count.load(.monotonic);
+        const got = try h.xfm.moeMLP2WithRouter(h.x, h.x, &h.mw, null, false, null, .{ .inds = inds, .norm_scores = scores });
+        defer _ = mlx.mlx_array_free(got);
+        // The finish reduce takes the tail at one row; wider, both chains compose it.
+        if (rows == 1) try t.expectEqual(ops2 - ops0, mlx.op_count.load(.monotonic) - ops3);
+        try qwen4ExpectMoeBitsEqual(want, got);
+    }
+}
+
+test "qwen4 elementwise tails run as one engine kernel each and give MLX's bytes, at decode and prefill widths" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    var xfm = test_support.testTrunk("qwen4_exp");
+    const sides = [_]mlx.mlx_stream{ mlx.gpuStream(), mlx.engine.stream() };
+    const hidden = 2560;
+    const hc = 4;
+    const Tail = enum { gated_add, inject, write, silu, attn_gate };
+    xfm.config.attn_output_gate = true;
+    const heads = 8;
+    var rng = std.Random.DefaultPrng.init(0x5eed);
+    for ([_]c_int{ 1, 7, 512 }) |rows| inline for (comptime std.enums.values(Tail)) |tail| {
+        const shapes: []const []const c_int = switch (tail) {
+            .gated_add => &.{ &.{ 1, rows, hidden }, &.{ 1, rows, 1 }, &.{ 1, rows, hidden } },
+            .inject => &.{&.{ 1, rows, hc }},
+            .write => &.{ &.{ 1, rows, hc, hidden }, &.{ 1, rows, 1, hidden }, &.{ 1, rows, hc, 1 } },
+            .silu => &.{&.{ 1, rows, hidden }},
+            .attn_gate => &.{ &.{ 1, heads, rows, 256 }, &.{ 1, rows, heads, 512 } },
+        };
+        var host: [3][]u16 = undefined;
+        for (shapes, 0..) |sh, i| {
+            var n: usize = 1;
+            for (sh) |d| n *= @intCast(d);
+            host[i] = try t.allocator.alloc(u16, n);
+            rng.random().bytes(std.mem.sliceAsBytes(host[i]));
+            for (host[i]) |*v| v.* = (v.* & 0x807F) | 0x3E80;
+        }
+        defer for (host[0..shapes.len]) |h| t.allocator.free(h);
+        var bytes: [2][]u8 = undefined;
+        var made: usize = 0;
+        defer for (bytes[0..made]) |b| t.allocator.free(b);
+        for (sides, 0..) |s, side| {
+            xfm.s = s;
+            var in: [3]mlx.mlx_array = undefined;
+            for (shapes, 0..) |sh, i| {
+                const h = try mlx.newData(host[i].ptr, sh, .bfloat16);
+                defer _ = mlx.mlx_array_free(h);
+                in[i] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_contiguous(&in[i], h, false, s));
+                try mlx.check(mlx.mlx_array_eval(in[i]));
+            }
+            defer for (in[0..shapes.len]) |a| {
+                _ = mlx.mlx_array_free(a);
+            };
+            const d0 = mlx.engine.stats().dispatches;
+            const out = switch (tail) {
+                .gated_add => try xfm.moeSharedGateTail(in[0], in[1], in[2]),
+                .inject => try qwen4_hc.hcInjChain(&xfm, in[0]),
+                .write => try qwen4_hc.hcWriteChain(&xfm, in[0], in[1], in[2]),
+                .silu => try xfm.silu(in[0]),
+                .attn_gate => blk: {
+                    // The gate is the query projection's second half: a strided view, as the forward splits it.
+                    var gate = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(gate);
+                    try mlx.check(mlx.mlx_slice(&gate, in[1], &[_]c_int{ 0, 0, 0, 256 }, 4, &[_]c_int{ 1, rows, heads, 512 }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+                    break :blk try gatedAttnTail(&xfm, in[0], gate, undefined, .{ 1, rows, heads * 256 }, true);
+                },
+            };
+            defer _ = mlx.mlx_array_free(out);
+            if (side == 1) try t.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - d0);
+            var c = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(c);
+            try mlx.check(mlx.mlx_contiguous(&c, out, false, s));
+            try mlx.check(mlx.mlx_array_eval(c));
+            const n = mlx.mlx_array_size(c) * mlx.mlx_array_itemsize(c);
+            bytes[side] = try t.allocator.dupe(u8, mlx.mlx_array_data_uint8(c).?[0..n]);
+            made += 1;
+        }
+        try t.expectEqualSlices(u8, bytes[0], bytes[1]);
+    };
+}
+
+test "exl3 MoE on the engine past one row adds the shared expert's gated tail as one kernel, with MLX's bytes" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const prev_st = qwen4_common.qwen4_standin_override;
+    defer qwen4_common.qwen4_standin_override = prev_st;
+    qwen4_common.qwen4_standin_override = .{};
+    const gpu = mlx.gpuStream();
+    for ([_]usize{ 7, 64 }) |rows| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        var h = try Exl3MoeHarness.initDtype(arena.allocator(), gpu, rows, 90 + rows, .bfloat16);
+        defer h.deinit();
+        var rng = std.Random.DefaultPrng.init(rows);
+        const seg = try attn256RandBf16Scaled(rng.random(), &.{ Exl3MoeHarness.dim, 1 }, 8.0, gpu);
+        defer _ = mlx.mlx_array_free(seg);
+        h.mw.shared_expert_gate = .{ .dense = seg };
+        const k: usize = @intCast(h.xfm.config.num_experts_per_tok);
+        const ids = try arena.allocator().alloc(u32, rows * k);
+        const probs = try arena.allocator().alloc(u16, rows * k);
+        for (0..rows) |r| for (0..k) |j| {
+            ids[r * k + j] = @intCast((r + j) % Exl3MoeHarness.E);
+            probs[r * k + j] = 0x3e80 + @as(u16, @intCast(j)) * 0x40;
+        };
+        const inds = try mlx.newData(ids.ptr, &.{ 1, @intCast(rows), @intCast(k) }, .uint32);
+        defer _ = mlx.mlx_array_free(inds);
+        const scores = try mlx.newData(probs.ptr, &.{ 1, @intCast(rows), @intCast(k) }, .bfloat16);
+        defer _ = mlx.mlx_array_free(scores);
+        const want = try h.xfm.moeMLP2WithRouter(h.x, h.x, &h.mw, null, false, null, .{ .inds = inds, .norm_scores = scores });
+        defer _ = mlx.mlx_array_free(want);
+        try mlx.check(mlx.mlx_array_eval(want));
+
+        h.xfm.s = mlx.engine.stream();
+        for ([_]bool{ true, false }) |skip| _ = mlx.mlx_array_free(try h.xfm.moeMLP2WithRouter(h.x, h.x, &h.mw, null, skip, null, .{ .inds = inds, .norm_scores = scores }));
+        const d0 = mlx.engine.stats().dispatches;
+        _ = mlx.mlx_array_free(try h.xfm.moeMLP2WithRouter(h.x, h.x, &h.mw, null, true, null, .{ .inds = inds, .norm_scores = scores }));
+        const down = (try h.xfm.moeSharedDown(.qmatmul, h.x, &h.mw, &.{})).?;
+        _ = mlx.mlx_array_free(down);
+        const logit = try h.xfm.moeSharedGateLogit(h.x, &h.mw);
+        _ = mlx.mlx_array_free(logit);
+        const parts = mlx.engine.stats().dispatches - d0;
+        const d1 = mlx.engine.stats().dispatches;
+        const got = try h.xfm.moeMLP2WithRouter(h.x, h.x, &h.mw, null, false, null, .{ .inds = inds, .norm_scores = scores });
+        defer _ = mlx.mlx_array_free(got);
+        try t.expectEqual(parts + 1, mlx.engine.stats().dispatches - d1);
+        try qwen4ExpectMoeBitsEqual(want, got);
+        h.xfm.s = gpu;
+    }
+}
+
+test "qwen4 PLE spec capture follows the verify flag, streamed or not" {
+    var state: qwen4_mod.Qwen4State = undefined;
+    state.hash.ngram_size = 3;
+    var xfm = testTrunk("qwen4_exp");
+    xfm.arch_state.qwen4.model = &state;
+    xfm.expert_stream = null;
+    xfm.spec_capture_ssm = false;
+    var entry = SSMCacheEntry{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
+    entry.spec_ple_len = 17;
+    try testing.expect(!qwen4_hc.pleClaimSpecCapture(&xfm, &entry, 4));
+    try testing.expectEqual(@as(u32, 0), entry.spec_ple_len);
+    xfm.spec_capture_ssm = true;
+    try testing.expect(qwen4_hc.pleClaimSpecCapture(&xfm, &entry, 4));
+    try testing.expectEqual(@as(u32, 6), entry.spec_ple_len);
+    var engine: expert_stream_mod.Engine = undefined;
+    xfm.expert_stream = &engine;
+    entry.spec_ple_len = 17;
+    try testing.expect(qwen4_hc.pleClaimSpecCapture(&xfm, &entry, 4));
+    try testing.expectEqual(@as(u32, 6), entry.spec_ple_len);
+    xfm.spec_capture_ssm = false;
+    try testing.expect(!qwen4_hc.pleClaimSpecCapture(&xfm, &entry, 4));
+    try testing.expectEqual(@as(u32, 0), entry.spec_ple_len);
+}
+
+test "moe decode dispatch: rows vs sorted vs gatherQmv" {
+    moe_gqmv.moe_rows_fused_override = true;
+    defer moe_gqmv.moe_rows_fused_override = null;
+    qwen4_common.qwen4_standin_override = .{};
+    defer qwen4_common.qwen4_standin_override = null;
+    const K: c_int = 10;
+    var b: c_int = 2;
+    while (b <= 8) : (b += 1) {
+        try std.testing.expectEqual(MoeDecodeDispatchArm.rows, moeDecodeDispatchArm(b, 1, K));
+    }
+    try std.testing.expectEqual(MoeDecodeDispatchArm.sorted, moeDecodeDispatchArm(9, 1, K));
+    try std.testing.expectEqual(MoeDecodeDispatchArm.rows, moeDecodeDispatchArm(2, 2, K));
+    for (2..17) |width| try std.testing.expectEqual(MoeDecodeDispatchArm.rows, moeDecodeDispatchArm(1, @intCast(width), K));
+    try std.testing.expectEqual(MoeDecodeDispatchArm.rows, moeDecodeDispatchArm(8, 2, K));
+    try std.testing.expectEqual(MoeDecodeDispatchArm.sorted, moeDecodeDispatchArm(8, 3, K));
+    try std.testing.expectEqual(MoeDecodeDispatchArm.sorted, moeDecodeDispatchArm(1, 17, K));
+    try std.testing.expectEqual(MoeDecodeDispatchArm.gather_qmv, moeDecodeDispatchArm(1, 1, K));
+    qwen4_common.qwen4_standin_override = .{ .moe_gateup = true };
+    try std.testing.expectEqual(MoeDecodeDispatchArm.sorted, moeDecodeDispatchArm(2, 1, K));
+    qwen4_common.qwen4_standin_override = .{ .moe_down = true };
+    try std.testing.expectEqual(MoeDecodeDispatchArm.sorted, moeDecodeDispatchArm(2, 1, K));
+    qwen4_common.qwen4_standin_override = .{};
+}
+
+test "ropeAtPositions YaRN: cos/sin carry mscale on the rotated slice" {
+    // Power-of-two mscale so the rotated slice is an exact doubling of the
+    // mscale-1.0 arm (same yarn_inv_freq, yarnActive stays on). The pass-through
+    // tail must not move: those dims never enter the rotation.
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+
+    var c = ModelConfig{};
+    c.model_type = "qwen4_exp";
+    c.head_dim = 256;
+    c.partial_rotary_factor = 0.25;
+    c.rope_theta = 10_000_000.0;
+    c.rope_yarn = true;
+    c.yarn_factor = 4.0;
+    c.yarn_orig_max_pos = 262_144;
+    c.yarn_attention_factor = 2.0;
+    c.yarn_beta_fast = 32.0;
+    c.yarn_beta_slow = 1.0;
+
+    const rotary: c_int = 64;
+    const half: usize = 32;
+    const inv = try testing.allocator.alloc(f64, half);
+    defer testing.allocator.free(inv);
+    trunk_mod.yarnSpec(&c).invFreq(inv);
+
+    var den_f32: [half]f32 = undefined;
+    for (inv, 0..) |v, i| den_f32[i] = @floatCast(1.0 / v);
+    const fshape = [_]c_int{@intCast(half)};
+    const freqs = mlx.mlx_array_new_data(&den_f32, &fshape, 1, .float32);
+    defer _ = mlx.mlx_array_free(freqs);
+
+    var t: Trunk = undefined;
+    t.s = s;
+    t.allocator = testing.allocator;
+    t.config = c;
+    t.yarn = .{ .freqs = freqs, .inv_freq = inv };
+    try testing.expect(t.yarnActive());
+
+    var ones: [256]f32 = @splat(1.0);
+    const xshape = [_]c_int{ 1, 1, 1, 256 };
+    const x = mlx.mlx_array_new_data(&ones, &xshape, 4, .float32);
+    defer _ = mlx.mlx_array_free(x);
+
+    const scaled = try t.ropeAtPositions(x, rotary, c.rope_theta, 1234.0, 1.0, 1);
+    defer _ = mlx.mlx_array_free(scaled);
+
+    t.config.yarn_attention_factor = 1.0;
+    try testing.expect(t.yarnActive());
+    const unscaled = try t.ropeAtPositions(x, rotary, c.rope_theta, 1234.0, 1.0, 1);
+    defer _ = mlx.mlx_array_free(unscaled);
+
+    var sf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sf);
+    var uf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(uf);
+    try mlx.check(mlx.mlx_astype(&sf, scaled, .float32, s));
+    try mlx.check(mlx.mlx_astype(&uf, unscaled, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(sf));
+    try mlx.check(mlx.mlx_array_eval(uf));
+    const sv = mlx.mlx_array_data_float32(sf).?;
+    const uv = mlx.mlx_array_data_float32(uf).?;
+    for (0..64) |i| try testing.expectEqual(uv[i] * 2.0, sv[i]);
+    for (64..256) |i| try testing.expectEqual(uv[i], sv[i]);
+}
+
+test "qwen4_exp yarn: the device denominator and the host spectrum are one spectrum" {
+    // The engine spells the SAME YaRN spectrum twice: mlx_fast_rope and the
+    // fused-angle probe take a DENOMINATOR array (angle = position / freqs),
+    // while the host cos/sin tables (`fillCosSin`, `ropeAtPositions`) take
+    // inv_freq (angle = position × inv_freq). If the two ever drift, prefill and
+    // decode rotate differently — the model would hold one position for the
+    // prompt and another for everything generated after it, and nothing errors.
+    var c = ModelConfig{};
+    c.model_type = "qwen4_exp";
+    c.head_dim = 256;
+    c.partial_rotary_factor = 0.25;
+    c.rope_theta = 10_000_000.0;
+    c.rope_yarn = true;
+    c.yarn_factor = 4.0;
+    c.yarn_orig_max_pos = 262_144;
+    c.yarn_attention_factor = 1.138629436111989;
+    c.yarn_beta_fast = 32.0;
+    c.yarn_beta_slow = 1.0;
+    c.max_position_embeddings = 1_048_576;
+
+    // qwen4's ONE trunk rope: 64 of 256 dims, 32 frequencies — which is also
+    // the width the QSA indexer rotates (it takes rope_dims from head_dim, not
+    // from indexer_head_dim), so a single table serves every consumer.
+    try testing.expectEqual(@as(u32, 64), c.yarnRotaryDim());
+    try testing.expectApproxEqAbs(@as(f32, 0.25), c.yarnPartial(), 1e-9);
+    try testing.expectEqual(@as(u32, 1_048_576), c.contextCap());
+
+    var inv: [32]f64 = undefined;
+    trunk_mod.yarnSpec(&c).invFreq(&inv);
+    var den: [32]f64 = undefined;
+    trunk_mod.computeYarnFreqs(
+        &den,
+        c.head_dim,
+        c.yarnPartial(),
+        c.rope_theta,
+        c.yarn_factor,
+        c.yarn_beta_fast,
+        c.yarn_beta_slow,
+        c.yarn_orig_max_pos,
+        c.yarn_truncate,
+    );
+    for (inv, den) |a, b| try testing.expectApproxEqRel(@as(f64, 1.0), a * b, 1e-12);
+    // Wavelengths run from one token (the fastest rotary dim) to the whole
+    // stretched window (the slowest), strictly increasing — the shape every
+    // consumer assumes when it indexes the table by dim.
+    try testing.expectApproxEqRel(@as(f64, 1.0), den[0], 1e-12);
+    for (den[1..], 1..) |b, i| try testing.expect(b > den[i - 1]);
+    // The table's width is what the composed path multiplies: attention_factor
+    // across exactly the first `yarnRotaryDim` dims of the head, 1.0 across the
+    // 192 pass-through dims (scaling those would change values RoPE never wrote).
+    const rotary = c.yarnRotaryDim();
+    try testing.expectEqual(@as(usize, rotary), inv.len * 2);
+    try testing.expect(rotary < c.head_dim); // partial rotary ⇒ a real pass-through tail
+    try testing.expect(c.yarn_attention_factor > 1.0); // factor 4 ⇒ mscale 1.1386…
+}
+
+test "splitMaskedSdpa256: verify-width array-mask rows split through the vector kernel match one dispatch" {
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x5b5b);
+    const rnd = prng.random();
+    // gqa 12 like qwen4_exp (24/2): qL 4 is the unfused fallback in stock MLX.
+    const q_shape = [_]c_int{ 1, 24, 4, 256 };
+    const kv_shape = [_]c_int{ 1, 2, 300, 256 };
+    const q = try attn256RandBf16(rnd, &q_shape, s);
+    defer _ = mlx.mlx_array_free(q);
+    const k = try attn256RandBf16(rnd, &kv_shape, s);
+    defer _ = mlx.mlx_array_free(k);
+    const v = try attn256RandBf16(rnd, &kv_shape, s);
+    defer _ = mlx.mlx_array_free(v);
+    const mask = try attn256QsaMask(rnd, 4, 300);
+    defer _ = mlx.mlx_array_free(mask);
+    const scale: f32 = 1.0 / 16.0;
+    const split = (try splitMaskedSdpa256(s, q, k, v, scale, mask)) orelse return error.SplitDeclined;
+    defer _ = mlx.mlx_array_free(split);
+    const ref = try attn256Reference(q, k, v, scale, "array", mask, s);
+    defer _ = mlx.mlx_array_free(ref);
+    try std.testing.expect(try attn256MaxDiff(split, ref, s) < 0.005);
+    // qL 2 already fits the vector kernel: declined.
+    const q2_shape = [_]c_int{ 1, 24, 2, 256 };
+    const q2 = try attn256RandBf16(rnd, &q2_shape, s);
+    defer _ = mlx.mlx_array_free(q2);
+    const m2 = try attn256QsaMask(rnd, 2, 300);
+    defer _ = mlx.mlx_array_free(m2);
+    try std.testing.expect((try splitMaskedSdpa256(s, q2, k, v, scale, m2)) == null);
+}
+
+test "causal verify attention rows are bit-identical to decode at Qwen3.8 geometry" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    for ([_]KVQuantConfig{ KVQuantConfig.dense, KVQuantConfig.affine(8) }) |config| {
+        for ([_]c_int{ 37, 1022, 8190 }) |prefix| {
+            for ([_]usize{ 2, 5, 8 }) |wi| {
+                const width: c_int = @intCast(wi);
+                var cache = try KVCache.initWithConfig(testing.allocator, 1, config);
+                defer cache.deinit();
+                cache.bound(test_request_end);
+                const k = try qkvIdentityArray(s, 2, prefix + width, 256, 0.17, .bfloat16);
+                defer _ = mlx.mlx_array_free(k);
+                const v = try qkvIdentityArray(s, 2, prefix + width, 256, 3.37, .bfloat16);
+                defer _ = mlx.mlx_array_free(v);
+                var view = try cache.update(0, k, v, s, 0);
+                defer view.deinit();
+                const q = try qkvIdentityArray(s, 24, width, 256, 9.13, .bfloat16);
+                defer _ = mlx.mlx_array_free(q);
+                var verify = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(verify);
+                if (try splitCausalSdpa(s, q, view.k, view.v, 1.0 / 16.0)) |out| {
+                    _ = mlx.mlx_array_free(verify);
+                    verify = out;
+                } else {
+                    try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&verify, q, view.k, view.v, 1.0 / 16.0, "causal", .{ .ctx = null }, .{ .ctx = null }, false, s));
+                }
+                for (0..wi) |ri| {
+                    const row: c_int = @intCast(ri);
+                    const qr = try sliceAttentionSeq(s, q, row, row + 1);
+                    defer _ = mlx.mlx_array_free(qr);
+                    const kr = try sliceAttentionSeq(s, view.k, 0, prefix + row + 1);
+                    defer _ = mlx.mlx_array_free(kr);
+                    const vr = try sliceAttentionSeq(s, view.v, 0, prefix + row + 1);
+                    defer _ = mlx.mlx_array_free(vr);
+                    var tick = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(tick);
+                    try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&tick, qr, kr, vr, 1.0 / 16.0, "", .{ .ctx = null }, .{ .ctx = null }, false, s));
+                    const got = try sliceAttentionSeq(s, verify, row, row + 1);
+                    defer _ = mlx.mlx_array_free(got);
+                    qkvExpectBitsEqual(s, tick, got) catch |err| {
+                        std.debug.print("causal Qwen3.8 kv bits={d} prefix={d} width={d} row={d}\n", .{ config.bits, prefix, width, row });
+                        return err;
+                    };
+                }
+            }
+        }
+    }
+}
+
+test "splitCausalSdpa: parity vs single causal sdpa at every verify width (q 6..9)" {
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x5D9A);
+    const rnd = prng.random();
+
+    // Qwen3.6-27B verify geometry: gqa 6 (24/4 scaled to 6/2 hd 256), long-ish
+    // KV so the chunk-A window (kL - (qL-5)) differs measurably from full kL.
+    const kL: c_int = 193;
+    var qL: c_int = 6;
+    while (qL <= 9) : (qL += 1) {
+        const q_shape = [_]c_int{ 1, 6, qL, 256 };
+        const kv_shape = [_]c_int{ 1, 2, kL, 256 };
+        const q = try attn256RandBf16(rnd, &q_shape, s);
+        defer _ = mlx.mlx_array_free(q);
+        const k = try attn256RandBf16(rnd, &kv_shape, s);
+        defer _ = mlx.mlx_array_free(k);
+        const v = try attn256RandBf16(rnd, &kv_shape, s);
+        defer _ = mlx.mlx_array_free(v);
+        const scale: f32 = 1.0 / 16.0;
+
+        const split = (try splitCausalSdpa(s, q, k, v, scale)) orelse return error.SplitDeclined;
+        defer _ = mlx.mlx_array_free(split);
+        const ref = try attn256Reference(q, k, v, scale, "causal", .{ .ctx = null }, s);
+        defer _ = mlx.mlx_array_free(ref);
+
+        // Tolerance, not byte-identity: the split changes which sdpa kernel
+        // runs and therefore the reduction order (the verify-lane rule).
+        const max_diff = try attn256FiniteMaxDiff(split, ref, s);
+        try std.testing.expect(max_diff < 0.005);
+    }
+}
+
+test "splitCausalSdpa: declines outside its envelope" {
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x5DEC);
+    const rnd = prng.random();
+
+    const kv_shape = [_]c_int{ 1, 2, 64, 256 };
+    const k = try attn256RandBf16(rnd, &kv_shape, s);
+    defer _ = mlx.mlx_array_free(k);
+
+    // q_len 5 (vector path already serves it) and 10 (above the split window).
+    const q5_shape = [_]c_int{ 1, 6, 5, 256 };
+    const q5 = try attn256RandBf16(rnd, &q5_shape, s);
+    defer _ = mlx.mlx_array_free(q5);
+    try std.testing.expect((try splitCausalSdpa(s, q5, k, k, 1.0)) == null);
+    const q10_shape = [_]c_int{ 1, 6, 10, 256 };
+    const q10 = try attn256RandBf16(rnd, &q10_shape, s);
+    defer _ = mlx.mlx_array_free(q10);
+    try std.testing.expect((try splitCausalSdpa(s, q10, k, k, 1.0)) == null);
+
+    // Batch 2 -> null (their gate; the exactness argument is B==1 only).
+    const qb_shape = [_]c_int{ 2, 6, 7, 256 };
+    const qb = try attn256RandBf16(rnd, &qb_shape, s);
+    defer _ = mlx.mlx_array_free(qb);
+    const kb_shape = [_]c_int{ 2, 2, 64, 256 };
+    const kb = try attn256RandBf16(rnd, &kb_shape, s);
+    defer _ = mlx.mlx_array_free(kb);
+    try std.testing.expect((try splitCausalSdpa(s, qb, kb, kb, 1.0)) == null);
+
+    // head_dim 128 -> null (MLX's own full kernel already covers it).
+    const q128_shape = [_]c_int{ 1, 6, 7, 128 };
+    const q128 = try attn256RandBf16(rnd, &q128_shape, s);
+    defer _ = mlx.mlx_array_free(q128);
+    const k128_shape = [_]c_int{ 1, 2, 64, 128 };
+    const k128 = try attn256RandBf16(rnd, &k128_shape, s);
+    defer _ = mlx.mlx_array_free(k128);
+    try std.testing.expect((try splitCausalSdpa(s, q128, k128, k128, 1.0)) == null);
+
+    // KV shorter than q -> null (no window to split).
+    const kshort_shape = [_]c_int{ 1, 2, 5, 256 };
+    const kshort = try attn256RandBf16(rnd, &kshort_shape, s);
+    defer _ = mlx.mlx_array_free(kshort);
+    const q7_shape = [_]c_int{ 1, 6, 7, 256 };
+    const q7 = try attn256RandBf16(rnd, &q7_shape, s);
+    defer _ = mlx.mlx_array_free(q7);
+    try std.testing.expect((try splitCausalSdpa(s, q7, kshort, kshort, 1.0)) == null);
+}
+
+test "qk norm rope fused: bit-identical at the qwen geometry (rd=32, strided post-split q)" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x40FD);
+    const rnd = prng.random();
+
+    const hq: c_int = 8;
+    const hk: c_int = 2;
+    const eps: f32 = 1.0e-6;
+    const eps_arr = mlx.mlx_array_new_float(eps);
+    defer _ = mlx.mlx_array_free(eps_arr);
+    const base = mlx.mlx_optional_float{ .value = 5000000.0, .has_value = true };
+    const no_freqs = mlx.mlx_array{ .ctx = null };
+
+    for ([_]c_int{ 0, 4093 }) |offset| {
+        // q arrives as the attn_output_gate SPLIT view: [1,1,hq,256] with the
+        // first 128 of each 256 being the query half — a strided view, which
+        // ensure_row_contiguous must materialize without changing values.
+        const qg_shape = [_]c_int{ 1, 1, hq, 256 };
+        const q_gate = try attn256RandBf16(rnd, &qg_shape, s);
+        defer _ = mlx.mlx_array_free(q_gate);
+        var split_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(split_vec);
+        try mlx.check(mlx.mlx_split(&split_vec, q_gate, 2, -1, s));
+        var q_view = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_view);
+        try mlx.check(mlx.mlx_vector_array_get(&q_view, split_vec, 0)); // [1,1,hq,128] strided
+
+        const k_shape = [_]c_int{ 1, 1, hk * 128 };
+        const k = try attn256RandBf16(rnd, &k_shape, s);
+        defer _ = mlx.mlx_array_free(k);
+        const w_shape = [_]c_int{128};
+        const qw = try attn256RandBf16(rnd, &w_shape, s);
+        defer _ = mlx.mlx_array_free(qw);
+        const kw = try attn256RandBf16(rnd, &w_shape, s);
+        defer _ = mlx.mlx_array_free(kw);
+
+        const angles = try ropeAngleRow(s, 32, base, no_freqs, offset, std.testing.allocator);
+        defer _ = mlx.mlx_array_free(angles);
+        const pair = (try fusedQkNormRope(s, q_view, k, qw, kw, angles, null, eps_arr, hq, hk, 32)) orelse return error.FusedDeclined;
+        defer _ = mlx.mlx_array_free(pair[0]);
+        defer _ = mlx.mlx_array_free(pair[1]);
+
+        // Composed reference over the SAME strided view (the shipped chain
+        // norms the view directly).
+        var qn = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qn);
+        try mlx.check(mlx.mlx_fast_rms_norm(&qn, q_view, qw, eps, s));
+        const perm = [_]c_int{ 0, 2, 1, 3 };
+        var qt = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qt);
+        try mlx.check(mlx.mlx_transpose_axes(&qt, qn, &perm, 4, s));
+        var rq = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(rq);
+        try mlx.check(mlx.mlx_fast_rope(&rq, qt, 32, false, base, 1.0, offset, no_freqs, s));
+
+        const rk = try qkComposedRef(s, k, kw, null, hk, 32, base, no_freqs, offset, eps);
+        defer _ = mlx.mlx_array_free(rk);
+
+        try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(pair[0], rq, s));
+        try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(pair[1], rk, s));
+    }
+}
+
+test "qk norm rope fused hd-256: bit-identical at qwen 24q/4kv rd=64, S 1..16 incl. strided q" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x256A);
+    const rnd = prng.random();
+
+    const hq: c_int = 24;
+    const hk: c_int = 4;
+    const rd: c_int = 64;
+    const eps: f32 = 1.0e-6;
+    const eps_arr = mlx.mlx_array_new_float(eps);
+    defer _ = mlx.mlx_array_free(eps_arr);
+    const base = mlx.mlx_optional_float{ .value = 10000000.0, .has_value = true };
+    const no_freqs = mlx.mlx_array{ .ctx = null };
+    const perm = [_]c_int{ 0, 2, 1, 3 };
+
+    for ([_]c_int{ 1, 3, 9, 16, 32 }) |seq| {
+        for ([_]c_int{ 0, 8191 }) |offset| {
+            // q arrives as the attn_output_gate SPLIT view: [1,S,hq,512] with
+            // the first 256 of each 512 being the query half.
+            const qg_shape = [_]c_int{ 1, seq, hq, 512 };
+            const q_gate = try attn256RandBf16(rnd, &qg_shape, s);
+            defer _ = mlx.mlx_array_free(q_gate);
+            var split_vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(split_vec);
+            try mlx.check(mlx.mlx_split(&split_vec, q_gate, 2, -1, s));
+            var q_view = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_view);
+            try mlx.check(mlx.mlx_vector_array_get(&q_view, split_vec, 0)); // [1,S,hq,256] strided
+
+            const k_shape = [_]c_int{ 1, seq, hk, 256 };
+            const k = try attn256RandBf16(rnd, &k_shape, s);
+            defer _ = mlx.mlx_array_free(k);
+            const w_shape = [_]c_int{256};
+            const qw = try attn256RandBf16(rnd, &w_shape, s);
+            defer _ = mlx.mlx_array_free(qw);
+            const kw = try attn256RandBf16(rnd, &w_shape, s);
+            defer _ = mlx.mlx_array_free(kw);
+
+            const angles = try ropeAngleRows(s, rd, base, no_freqs, offset, seq, std.testing.allocator, 1.0);
+            defer _ = mlx.mlx_array_free(angles);
+            const pair = (try fusedQkNormRope256(s, q_view, k, qw, kw, angles, eps_arr, hq, hk, seq, rd)) orelse return error.FusedDeclined;
+            defer _ = mlx.mlx_array_free(pair[0]);
+            defer _ = mlx.mlx_array_free(pair[1]);
+            // Direct packed q+gate [1, S, HQ, 512] input must produce identical bytes with zero copy.
+            const packed_pair = (try fusedQkNormRope256(s, q_gate, k, qw, kw, angles, eps_arr, hq, hk, seq, rd)) orelse return error.FusedDeclined;
+            defer _ = mlx.mlx_array_free(packed_pair[0]);
+            defer _ = mlx.mlx_array_free(packed_pair[1]);
+            try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(pair[0], packed_pair[0], s));
+            try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(pair[1], packed_pair[1], s));
+
+            // Composed reference over the SAME inputs (norm → transpose → rope).
+            inline for (.{ .{ q_view, qw, pair[0] }, .{ k, kw, pair[1] } }) |case| {
+                var n = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(n);
+                try mlx.check(mlx.mlx_fast_rms_norm(&n, case[0], case[1], eps, s));
+                var t = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(t);
+                try mlx.check(mlx.mlx_transpose_axes(&t, n, &perm, 4, s));
+                var r = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(r);
+                try mlx.check(mlx.mlx_fast_rope(&r, t, rd, false, base, 1.0, offset, no_freqs, s));
+                try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(case[2], r, s));
+            }
+        }
+    }
+}
+
+test "qk norm rope fused hd-256 serves prefill widths: the composed chain's bytes past 32 rows, one engine pipeline for every width" {
+    try mlx.requireGpu();
+    var prng = std.Random.DefaultPrng.init(0x256B);
+    const rnd = prng.random();
+    const hq: c_int = 24;
+    const hk: c_int = 2;
+    const rd: c_int = 64;
+    const eps: f32 = 1.0e-6;
+    const base = mlx.mlx_optional_float{ .value = 10000000.0, .has_value = true };
+    const no_freqs = mlx.mlx_array{ .ctx = null };
+    const perm = [_]c_int{ 0, 2, 1, 3 };
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const gpu = mlx.gpuStream();
+    var made: ?u64 = null;
+    for ([_]c_int{ 33, 512, 4097 }) |seq| {
+        for ([_]mlx.mlx_stream{ gpu, mlx.engine.stream() }, 0..) |s, arm| {
+            const eps_arr = mlx.mlx_array_new_float(eps);
+            defer _ = mlx.mlx_array_free(eps_arr);
+            const qg_shape = [_]c_int{ 1, seq, hq, 512 };
+            const q_gate = try attn256RandBf16(rnd, &qg_shape, s);
+            defer _ = mlx.mlx_array_free(q_gate);
+            var split_vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(split_vec);
+            try mlx.check(mlx.mlx_split(&split_vec, q_gate, 2, -1, s));
+            var q_view = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_view);
+            try mlx.check(mlx.mlx_vector_array_get(&q_view, split_vec, 0));
+            const k_shape = [_]c_int{ 1, seq, hk, 256 };
+            const k = try attn256RandBf16(rnd, &k_shape, s);
+            defer _ = mlx.mlx_array_free(k);
+            const w_shape = [_]c_int{256};
+            const qw = try attn256RandBf16(rnd, &w_shape, s);
+            defer _ = mlx.mlx_array_free(qw);
+            const kw = try attn256RandBf16(rnd, &w_shape, s);
+            defer _ = mlx.mlx_array_free(kw);
+            const offset: c_int = 8191;
+            const angles = try ropeAngleRows(s, rd, base, no_freqs, offset, seq, std.testing.allocator, 1.0);
+            defer _ = mlx.mlx_array_free(angles);
+            // Materialize a contiguous [1, S, HQ, 256] slice up front so the pipeline-count check below
+            // isolates `sushi_qk_norm_rope_256` (not `ensure_row_contiguous`'s copy kernel for strided `q_view`).
+            var q_contig = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_contig);
+            try mlx.check(mlx.mlx_contiguous(&q_contig, q_view, false, s));
+            try mlx.check(mlx.mlx_array_eval(q_contig));
+
+            const before = mlx.engine.pipelinesMade().count;
+            const pair = (try fusedQkNormRope256(s, q_gate, k, qw, kw, angles, eps_arr, hq, hk, seq, rd)) orelse return error.FusedDeclined;
+            defer _ = mlx.mlx_array_free(pair[0]);
+            defer _ = mlx.mlx_array_free(pair[1]);
+            try mlx.check(mlx.mlx_array_eval(pair[0]));
+            if (arm == 1) {
+                if (made != null) try std.testing.expectEqual(before, mlx.engine.pipelinesMade().count);
+                made = mlx.engine.pipelinesMade().count;
+            }
+            // Verify a contiguous [1, S, HQ, 256] input shares the exact same single pipeline and bytes.
+            const unpacked_pair = (try fusedQkNormRope256(s, q_contig, k, qw, kw, angles, eps_arr, hq, hk, seq, rd)) orelse return error.FusedDeclined;
+            defer _ = mlx.mlx_array_free(unpacked_pair[0]);
+            defer _ = mlx.mlx_array_free(unpacked_pair[1]);
+            try mlx.check(mlx.mlx_array_eval(unpacked_pair[0]));
+            if (arm == 1) try std.testing.expectEqual(made.?, mlx.engine.pipelinesMade().count);
+            try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(pair[0], unpacked_pair[0], s));
+            try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(pair[1], unpacked_pair[1], s));
+            inline for (.{ .{ q_view, qw, pair[0] }, .{ k, kw, pair[1] } }) |case| {
+                var n = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(n);
+                try mlx.check(mlx.mlx_fast_rms_norm(&n, case[0], case[1], eps, s));
+                var t = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(t);
+                try mlx.check(mlx.mlx_transpose_axes(&t, n, &perm, 4, s));
+                var r = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(r);
+                try mlx.check(mlx.mlx_fast_rope(&r, t, rd, false, base, 1.0, offset, no_freqs, s));
+                try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(case[2], r, s));
+            }
+        }
+    }
+}
+
+test "qk norm rope fused: bit-identical to the composed chain (sliding, rd=128)" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x40FE);
+    const rnd = prng.random();
+
+    const hq: c_int = 8;
+    const hk: c_int = 2;
+    const eps: f32 = 1.0e-6;
+    const eps_arr = mlx.mlx_array_new_float(eps);
+    defer _ = mlx.mlx_array_free(eps_arr);
+    const base = mlx.mlx_optional_float{ .value = 10000.0, .has_value = true };
+    const no_freqs = mlx.mlx_array{ .ctx = null };
+
+    for ([_]c_int{ 0, 977, 65533 }) |offset| {
+        const q_shape = [_]c_int{ 1, 1, hq * 128 };
+        const k_shape = [_]c_int{ 1, 1, hk * 128 };
+        const w_shape = [_]c_int{128};
+        const q = try attn256RandBf16(rnd, &q_shape, s);
+        defer _ = mlx.mlx_array_free(q);
+        const k = try attn256RandBf16(rnd, &k_shape, s);
+        defer _ = mlx.mlx_array_free(k);
+        const qw = try attn256RandBf16(rnd, &w_shape, s);
+        defer _ = mlx.mlx_array_free(qw);
+        const kw = try attn256RandBf16(rnd, &w_shape, s);
+        defer _ = mlx.mlx_array_free(kw);
+
+        const angles = try ropeAngleRow(s, 128, base, no_freqs, offset, std.testing.allocator);
+        defer _ = mlx.mlx_array_free(angles);
+        const pair = (try fusedQkNormRope(s, q, k, qw, kw, angles, null, eps_arr, hq, hk, 128)) orelse return error.FusedDeclined;
+        defer _ = mlx.mlx_array_free(pair[0]);
+        defer _ = mlx.mlx_array_free(pair[1]);
+
+        const rq = try qkComposedRef(s, q, qw, null, hq, 128, base, no_freqs, offset, eps);
+        defer _ = mlx.mlx_array_free(rq);
+        const rk = try qkComposedRef(s, k, kw, null, hk, 128, base, no_freqs, offset, eps);
+        defer _ = mlx.mlx_array_free(rk);
+
+        try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(pair[0], rq, s));
+        try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(pair[1], rk, s));
+    }
+}
+
+test "qk norm rope fused: bit-identical incl. YaRN freqs + mscale (rd=64)" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x40FF);
+    const rnd = prng.random();
+
+    const hq: c_int = 48;
+    const hk: c_int = 8;
+    const eps: f32 = 1.0e-6;
+    const eps_arr = mlx.mlx_array_new_float(eps);
+    defer _ = mlx.mlx_array_free(eps_arr);
+
+    // YaRN-shaped freqs vector [rd/2] f32 and a YaRN mscale table:
+    // the YaRN factor on the rotated 64, exactly 1.0 on the pass-through tail.
+    var freq_buf: [32]f32 = undefined;
+    for (&freq_buf, 0..) |*f, i| f.* = std.math.pow(f32, 500000.0, @as(f32, @floatFromInt(i)) / 32.0);
+    const f_shape = [_]c_int{32};
+    const freqs = mlx.mlx_array_new_data(&freq_buf, &f_shape, 1, .float32);
+    defer _ = mlx.mlx_array_free(freqs);
+    const no_base = mlx.mlx_optional_float{ .value = 0, .has_value = false };
+
+    var ms_buf: [128]f32 = undefined;
+    for (&ms_buf, 0..) |*m, i| m.* = if (i < 64) 1.3465735912322998 else 1.0;
+    const ms_shape = [_]c_int{128};
+    const ms_f32 = mlx.mlx_array_new_data(&ms_buf, &ms_shape, 1, .float32);
+    defer _ = mlx.mlx_array_free(ms_f32);
+    var ms_bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ms_bf);
+    try mlx.check(mlx.mlx_astype(&ms_bf, ms_f32, .bfloat16, s));
+    try mlx.check(mlx.mlx_array_eval(ms_bf));
+
+    for ([_]c_int{ 0, 12345 }) |offset| {
+        const q_shape = [_]c_int{ 1, 1, hq * 128 };
+        const k_shape = [_]c_int{ 1, 1, hk * 128 };
+        const w_shape = [_]c_int{128};
+        const q = try attn256RandBf16(rnd, &q_shape, s);
+        defer _ = mlx.mlx_array_free(q);
+        const k = try attn256RandBf16(rnd, &k_shape, s);
+        defer _ = mlx.mlx_array_free(k);
+        const qw = try attn256RandBf16(rnd, &w_shape, s);
+        defer _ = mlx.mlx_array_free(qw);
+        const kw = try attn256RandBf16(rnd, &w_shape, s);
+        defer _ = mlx.mlx_array_free(kw);
+
+        const angles = try ropeAngleRow(s, 64, no_base, freqs, offset, std.testing.allocator);
+        defer _ = mlx.mlx_array_free(angles);
+        const pair = (try fusedQkNormRope(s, q, k, qw, kw, angles, ms_bf, eps_arr, hq, hk, 64)) orelse return error.FusedDeclined;
+        defer _ = mlx.mlx_array_free(pair[0]);
+        defer _ = mlx.mlx_array_free(pair[1]);
+
+        const rq = try qkComposedRef(s, q, qw, ms_bf, hq, 64, no_base, freqs, offset, eps);
+        defer _ = mlx.mlx_array_free(rq);
+        const rk = try qkComposedRef(s, k, kw, ms_bf, hk, 64, no_base, freqs, offset, eps);
+        defer _ = mlx.mlx_array_free(rk);
+
+        try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(pair[0], rq, s));
+        try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(pair[1], rk, s));
+    }
+}
+
+test "sdpaForceFusedFor: only shapes MLX has a fused kernel for (hd 256, > 8 rows, q <= k)" {
+    try testing.expect(sdpaForceFusedFor(true, 16, 4096, 256));
+    try testing.expect(sdpaForceFusedFor(true, 9, 9, 256));
+    // <= 8 rows is the vector kernel; its q*gqa <= 32 wall makes force_fused THROW.
+    try testing.expect(!sdpaForceFusedFor(true, 8, 4096, 256));
+    // hd <= 128 already fuses on its own; hd 192/exotic dims are not ours to force.
+    try testing.expect(!sdpaForceFusedFor(true, 16, 4096, 128));
+    try testing.expect(!sdpaForceFusedFor(true, 16, 4096, 192));
+    try testing.expect(!sdpaForceFusedFor(true, 16, 8, 256));
+    try testing.expect(!sdpaForceFusedFor(false, 16, 4096, 256));
+}
+
+test "sdpa force_fused: hd-256 causal blocks the gate admits match the unforced call (plumbing + shape gate)" {
+    // The shapes sdpaForceFusedFor admits (hd 256, > 8 rows, q <= k): the
+    // forced kernel (steel on M1-M4, the NAX variant on M5) must agree with
+    // the unforced dispatch (unfused at hd 256 on non-NAX) and never throw.
+    // <= 8 rows is NOT covered on purpose: that is the vector kernel, and
+    // force_fused on a gqa-8 block there throws (the gate's whole point).
+    const s = mlx.mlx_default_gpu_stream_new();
+    var prng = std.Random.DefaultPrng.init(7);
+    const rnd = prng.random();
+    const none = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(none);
+    const cases = [_][3]c_int{ .{ 16, 4096, 8 }, .{ 9, 512, 8 }, .{ 64, 64, 2 } }; // q, k, gqa
+    for (cases) |c| {
+        const q_shape = [_]c_int{ 1, 2 * c[2], c[0], 256 };
+        const k_shape = [_]c_int{ 1, 2, c[1], 256 };
+        try std.testing.expect(sdpaForceFusedFor(true, c[0], c[1], 256));
+        const q = try attn256RandBf16(rnd, &q_shape, s);
+        defer _ = mlx.mlx_array_free(q);
+        const k = try attn256RandBf16(rnd, &k_shape, s);
+        defer _ = mlx.mlx_array_free(k);
+        const v = try attn256RandBf16(rnd, &k_shape, s);
+        defer _ = mlx.mlx_array_free(v);
+        var plain = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(plain);
+        var forced = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(forced);
+        try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&plain, q, k, v, 0.0625, "causal", none, .{ .ctx = null }, false, s));
+        try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&forced, q, k, v, 0.0625, "causal", none, .{ .ctx = null }, true, s));
+        const diff = try attn256MaxDiff(plain, forced, s);
+        try std.testing.expect(diff < 5e-3);
+    }
+}
+
+test "qwen4 MTP head KV stays dense under the engine-default trunk scheme unless opted in" {
+    const t = std.testing;
+    const saved = Trunk.mtp_head_kv_quant_override;
+    defer Trunk.mtp_head_kv_quant_override = saved;
+    Trunk.mtp_head_kv_quant_override = false;
+    var xfm = testTrunk("qwen4_exp");
+    xfm.config.num_hidden_layers = 4;
+    xfm.config.head_dim = 64;
+    xfm.allocator = t.allocator;
+    var head: Qwen4Mtp = undefined;
+    const head_cache = try KVCache.init(t.allocator, xfm.config.num_hidden_layers + 1);
+    head.cache = head_cache;
+    xfm.arch_state.qwen4.mtp = head;
+    defer xfm.arch_state.qwen4.mtp.?.cache.deinit();
+    try t.expectEqual(kv_quant.Scheme.off, xfm.arch_state.qwen4.mtp.?.cache.config.scheme);
+    const trunk = kv_quant.KVQuantConfig.engine_default;
+    try t.expect(trunk.isQuant());
+    try qwen4MtpApplyKvQuant(&xfm, trunk);
+    try t.expectEqual(kv_quant.Scheme.off, xfm.arch_state.qwen4.mtp.?.cache.config.scheme);
+    Trunk.mtp_head_kv_quant_override = true;
+    try qwen4MtpApplyKvQuant(&xfm, trunk);
+    try t.expectEqual(trunk.scheme, xfm.arch_state.qwen4.mtp.?.cache.config.scheme);
+    try t.expectEqual(trunk.bits, xfm.arch_state.qwen4.mtp.?.cache.config.bits);
+}
+
+test "head row coverage declines virtual widths before any stacked dispatch" {
+    try testing.expect(mtpHeadRowsFit(&.{1}, 4));
+    try testing.expect(mtpHeadRowsFit(&.{ 1, 1 }, 4));
+    try testing.expect(mtpHeadRowsFit(&.{ 1, 1, 1, 1 }, 4));
+    try testing.expect(mtpHeadRowsFit(&.{ 1, 1, 1, 1, 1 }, 4));
+    try testing.expect(mtpHeadRowsFit(&.{ 1, 1, 1, 1, 1, 1, 1, 1 }, 4));
+    try testing.expect(mtpHeadRowsFit(&.{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 }, 4));
+    try testing.expect(!mtpHeadRowsFit(&.{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 }, 4));
+    try testing.expect(!mtpHeadRowsFit(&.{ 2, 3 }, 4));
+    try testing.expect(!mtpHeadRowsFit(&.{ 2, 2 }, 4));
+    try testing.expect(!mtpHeadRowsFit(&.{}, 4));
+    try testing.expect(!mtpHeadRowsFit(&.{1}, 0));
+}
+
+test "verify MoE rows preserve every value with fewer graph operations" {
+    const path = std.c.getenv("MTP_TEST_MODEL") orelse return error.SkipZigTest;
+    try mlx.requireGpu();
+    const allocator = testing.allocator;
+    const stream = mlx.gpuStream();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var config = try model_mod.parseConfig(io, allocator, std.mem.span(path));
+    defer if (config.ngram_table_path) |name| allocator.free(name);
+    var weights = try model_mod.loadWeights(io, allocator, std.mem.span(path));
+    defer weights.deinit();
+    model_mod.resolveWeightPrefix(&config, &weights);
+    var xfm = try Trunk.init(io, allocator, config, &weights);
+    defer xfm.deinit();
+    try testing.expect(xfm.arch_state.qwen4.model != null);
+    xfm.compileMoeRouting();
+    var prng = std.Random.DefaultPrng.init(924);
+    for ([_]usize{ 0, config.num_hidden_layers / 2, config.num_hidden_layers - 1 }) |layer| {
+        const mw = &xfm.moe_layers.?[layer].mlp.moe;
+        for ([_]usize{ 2, 4 }) |n| for ([_][4]c_int{ .{ 2, 2, 2, 2 }, .{ 5, 5, 5, 5 }, .{ 5, 3, 2, 4 } }) |lengths| {
+            var inputs: [4]mlx.mlx_array = undefined;
+            defer for (inputs[0..n]) |input| {
+                _ = mlx.mlx_array_free(input);
+            };
+            for (0..n) |row| {
+                inputs[row] = try attn256RandBf16(prng.random(), &.{ 1, lengths[row], @intCast(config.hidden_size) }, stream);
+                const warm = try xfm.moeMLP(inputs[row], mw);
+                try mlx.check(mlx.mlx_array_eval(warm));
+                _ = mlx.mlx_array_free(warm);
+            }
+            var solo: [4]mlx.mlx_array = undefined;
+            defer for (solo[0..n]) |value| {
+                _ = mlx.mlx_array_free(value);
+            };
+            const start_solo = mlx.op_count.load(.monotonic);
+            for (0..n) |row| solo[row] = try xfm.moeMLP(inputs[row], mw);
+            const solo_ops = mlx.op_count.load(.monotonic) - start_solo;
+            const shared_before = trunk_mod.mtp_verify_shared_rows_calls;
+            const start_group = mlx.op_count.load(.monotonic);
+            const group = try xfm.moeVerifyRows(inputs[0..n], mw);
+            const group_ops = mlx.op_count.load(.monotonic) - start_group;
+            try testing.expectEqual(shared_before + 1, trunk_mod.mtp_verify_shared_rows_calls);
+            defer {
+                for (group) |value| _ = mlx.mlx_array_free(value);
+                allocator.free(group);
+            }
+            for (0..n) |row| try expectRowsByteEqual(allocator, stream, solo[row], group[row], "verify MoE rows");
+            errdefer std.debug.print("[verify-moe] layer={d} N={d} widths={any} ops solo={d} grouped={d}\n", .{ layer, n, lengths[0..n], solo_ops, group_ops });
+            if (group_ops >= solo_ops) {
+                const reused_start = mlx.op_count.load(.monotonic);
+                const reused = try xfm.moeVerifyRows(inputs[0..n], mw);
+                const reused_ops = mlx.op_count.load(.monotonic) - reused_start;
+                for (reused) |value| _ = mlx.mlx_array_free(value);
+                allocator.free(reused);
+                std.debug.print("[verify-moe] reused configurations: grouped={d} solo={d}\n", .{ reused_ops, solo_ops });
+            }
+            try testing.expect(group_ops < solo_ops);
+        };
+    }
+}
+
+test "qwen4 MTP adopt rejects a negative origin before mutating nonempty state" {
+    const allocator = testing.allocator;
+    var source = try KVCache.init(allocator, 1);
+    defer source.deinit();
+    var snapshot = try source.snapshot();
+    defer snapshot.deinit();
+    snapshot.step = 1;
+
+    const pooled_data = [_]f32{0};
+    const pooled = mlx.mlx_array_new_data(&pooled_data, &.{ 1, 1, 1 }, 3, .float32);
+    var aux = SSMCacheEntrySnapshot{
+        .conv_state = mlx.mlx_array_new(),
+        .ssm_state = mlx.mlx_array_new(),
+        .initialized = false,
+        .qsa_pooled = pooled,
+        .qsa_rows = 1,
+    };
+    defer ssmSnapshotDeinit(&aux);
+
+    var xfm = testTrunk("qwen4_exp");
+    xfm.allocator = allocator;
+    xfm.s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(xfm.s);
+    const head_cache = try KVCache.init(allocator, 1);
+    var head: Qwen4Mtp = undefined;
+    head.cache = head_cache;
+    head.entry = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
+    head.seq_offset = 0;
+    head.pos_base = 7;
+    head.qsa_marks = .{};
+    xfm.arch_state.qwen4.mtp = head;
+    defer {
+        const live = &xfm.arch_state.qwen4.mtp.?;
+        live.cache.deinit();
+        _ = mlx.mlx_array_free(live.entry.conv_state);
+        _ = mlx.mlx_array_free(live.entry.ssm_state);
+        ssmFreeQsaState(&live.entry);
+        live.qsa_marks.deinit();
+    }
+
+    try testing.expectError(error.MtpHeadInvalidOrigin, qwen4MtpAdopt(&xfm, &snapshot, &aux, &.{}, -1, 1));
+    try testing.expectEqual(@as(usize, 0), xfm.arch_state.qwen4.mtp.?.cache.step);
+    try testing.expectEqual(@as(usize, 0), xfm.arch_state.qwen4.mtp.?.seq_offset);
+    try testing.expectEqual(@as(c_int, 7), xfm.arch_state.qwen4.mtp.?.pos_base);
+    try qwen4MtpAdopt(&xfm, &snapshot, &aux, &.{}, 8, 1);
+    try testing.expectEqual(@as(usize, 1), xfm.arch_state.qwen4.mtp.?.cache.step);
+    try testing.expectEqual(@as(usize, 1), xfm.arch_state.qwen4.mtp.?.seq_offset);
+    try testing.expectEqual(@as(c_int, 8), xfm.arch_state.qwen4.mtp.?.pos_base);
+}
+
+test "single-stream verify feature selection excludes prefill and ordinary decoding" {
+    var xfm = testTrunk("qwen4_exp");
+    var qwen4: qwen4_mod.Qwen4State = undefined;
+    const old_features = trunk_mod.single_verify_test_features;
+    defer trunk_mod.single_verify_test_features = old_features;
+    trunk_mod.single_verify_test_features = @splat(true);
+    inline for (.{ SingleVerifyFeature.routing, SingleVerifyFeature.down_reduce, SingleVerifyFeature.hc_graph }) |feature| {
+        for ([_]bool{ false, true }) |is_qwen4| {
+            xfm.arch_state.qwen4.model = if (is_qwen4) &qwen4 else null;
+            for ([_]bool{ false, true }) |capture| {
+                xfm.spec_capture_ssm = capture;
+                for ([_]c_int{ 1, 2, 4 }) |batch| {
+                    for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 4096 }) |width| {
+                        try testing.expectEqual(is_qwen4 and capture and batch == 1 and width >= 2 and width <= 9, xfm.verifyFeatureEnabled(feature, false, batch, width));
+                        try testing.expectEqual(is_qwen4, xfm.verifyFeatureEnabled(feature, true, batch, width));
+                    }
+                }
+            }
+        }
+        xfm.arch_state.qwen4.model = &qwen4;
+        xfm.spec_capture_ssm = true;
+        trunk_mod.single_verify_test_features[@backingInt(feature)] = false;
+        try testing.expect(!xfm.verifyFeatureEnabled(feature, false, 1, 5));
+        try testing.expect(xfm.verifyFeatureEnabled(feature, true, 1, 5));
+        trunk_mod.single_verify_test_features[@backingInt(feature)] = true;
+    }
+}
+
+/// A random `[rows, cols]` bf16 weight stored as a 4-bit affine triple, kept by the rig.
+fn ladderAffine(rig: *Qwen4LadderRig, r: std.Random, rows: c_int, cols: c_int) ![3]mlx.mlx_array {
+    const s = rig.fx.xfm().s;
+    const dense = try rig.weight(r, &.{ rows, cols });
+    var parts = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(parts);
+    try mlx.check(mlx.mlx_quantize(&parts, dense, .{ .value = 64, .has_value = true }, .{ .value = 4, .has_value = true }, "affine", .{ .ctx = null }, s));
+    var q: [3]mlx.mlx_array = undefined;
+    for (&q, 0..) |*a, i| {
+        a.* = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(a, parts, i));
+        rig.keep(a.*);
+    }
+    return q;
+}
+
+test "qwen4 forward: the layer dispatch resolves an affine projection once, in the weights it stores" {
+    try mlx.requireGpu();
+    qwen4_common.qwen4_standin_override = .{ .gdn = true, .mlp = true, .hc = true };
+    defer qwen4_common.qwen4_standin_override = null;
+    var rig: Qwen4LadderRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const x = rig.fx.xfm();
+    x.config.num_attention_heads = 2;
+    x.config.num_key_value_heads = 1;
+    x.config.head_dim = 128;
+    x.config.query_pre_attn_scalar = 128;
+    x.config.partial_rotary_factor = 0.25;
+    x.config.attn_output_gate = true;
+    x.config.rms_norm_eps = 1e-6;
+    x.config.quant_bits = 4;
+    x.config.quant_group_size = 64;
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const r = prng.random();
+    const dims = [4][2]c_int{ .{ 512, 128 }, .{ 128, 128 }, .{ 128, 128 }, .{ 128, 256 } };
+    var t: [4][3]mlx.mlx_array = undefined;
+    for (&t, dims) |*triple, d| triple.* = try ladderAffine(&rig, r, d[0], d[1]);
+    var fa = std.mem.zeroInit(FullAttnWeights, .{
+        .q_w = t[0][0],
+        .q_s = t[0][1],
+        .q_b = t[0][2],
+        .k_w = t[1][0],
+        .k_s = t[1][1],
+        .k_b = t[1][2],
+        .v_w = t[2][0],
+        .v_s = t[2][1],
+        .v_b = t[2][2],
+        .o_w = t[3][0],
+        .o_s = t[3][1],
+        .o_b = t[3][2],
+        .q_norm = try rig.weight(r, &.{128}),
+        .k_norm = try rig.weight(r, &.{128}),
+    });
+    try bindLinears(&fa, &x.config);
+    for (x.moe_layers.?) |*lw| lw.attn = .{ .full = fa };
+
+    var sl = try Qwen4TestSlot.init(testing.allocator, Qwen4LadderRig.LAYERS);
+    defer sl.deinit(testing.allocator);
+    // A prefill chunk, then a decode tick: both reach the dispatch.
+    try rig.prefill(sl, &.{ 5, 17, 42, 9 });
+    sl.off += 4;
+    try rig.prefill(sl, &.{13});
+    for (x.moe_layers.?) |lw| {
+        const bound = lw.attn.full;
+        inline for (.{ "q", "k", "v", "o" }) |name| try testing.expect(@field(bound, name).affine.solved.bits != 0);
+    }
+}
+
+test "qwen4 decode ladder: stride resolution keeps an explicit off and leaves other arches off" {
+    try testing.expectEqual(@as(u32, 4), qwen4DecodeLadderStride(null));
+    try testing.expectEqual(@as(u32, 0), qwen4DecodeLadderStride("0"));
+    try testing.expectEqual(@as(u32, 0), qwen4DecodeLadderStride("off"));
+    try testing.expectEqual(@as(u32, 0), qwen4DecodeLadderStride(""));
+    try testing.expectEqual(@as(u32, 2), qwen4DecodeLadderStride("2"));
+    try testing.expectEqual(@as(u32, 8), qwen4DecodeLadderStride("auto"));
+    try testing.expectEqual(@as(u32, 0), Trunk.decodeAsyncLadderStride(null));
+}
+
+test "qwen4 decode ladder: serial decode keeps the default off; an explicit stride fills host ids first, skips lazy ones" {
+    try mlx.requireGpu();
+    qwen4_common.qwen4_standin_override = .{ .gdn = true, .attn = true, .mlp = true, .hc = true };
+    defer qwen4_common.qwen4_standin_override = null;
+    var rig: Qwen4LadderRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const s = rig.fx.xfm().s;
+    const strides = [_]u32{ 1, 4 };
+
+    var off = Qwen4LadderRig.Slot.init();
+    defer off.deinit();
+    var on: [strides.len]Qwen4LadderRig.Slot = .{ Qwen4LadderRig.Slot.init(), Qwen4LadderRig.Slot.init() };
+    defer for (&on) |*sl| sl.deinit();
+    var lazy = Qwen4LadderRig.Slot.init();
+    defer lazy.deinit();
+    const zero = mlx.mlx_array_new_int(0);
+    defer _ = mlx.mlx_array_free(zero);
+    for ([_]u32{ 11, 42, 7 }) |tok| {
+        const ids = try ladderPleIds(&[_]u32{tok}, 1);
+        defer _ = mlx.mlx_array_free(ids);
+        // The batched default does not reach a serial forward.
+        moe_gqmv.decode_ladder_engaged = false;
+        const want = try rig.step(&off, ids, 0);
+        defer testing.allocator.free(want.logits);
+        try testing.expect(want.pending);
+        try testing.expect(!moe_gqmv.decode_ladder_engaged);
+
+        // Host-readable ids: the guard fills the leaf mid-build and the ladder fires.
+        for (strides, &on) |stride, *sl| {
+            moe_gqmv.decode_ladder_engaged = false;
+            const got = try rig.step(sl, ids, stride);
+            defer testing.allocator.free(got.logits);
+            try expectLogitBitsEqual(want.logits, got.logits);
+            try testing.expect(!got.pending);
+            try testing.expect(moe_gqmv.decode_ladder_engaged);
+        }
+
+        // Ids still a lazy sample (pipelined decode): the ladder stands down instead of syncing on them.
+        var lazy_ids = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(lazy_ids);
+        try mlx.check(mlx.mlx_add(&lazy_ids, ids, zero, s));
+        moe_gqmv.decode_ladder_engaged = false;
+        const got = try rig.step(&lazy, lazy_ids, 1);
+        defer testing.allocator.free(got.logits);
+        try expectLogitBitsEqual(want.logits, got.logits);
+        try testing.expect(got.pending);
+        try testing.expect(!moe_gqmv.decode_ladder_engaged);
+    }
+}
+
+test "qwen4 decode ladder: batched N=2 decode fills the PLE leaf first, logits and per-slot history bit-identical to off" {
+    try mlx.requireGpu();
+    qwen4_common.qwen4_standin_override = .{ .gdn = true, .attn = true, .mlp = true, .hc = true };
+    defer qwen4_common.qwen4_standin_override = null;
+    var rig: Qwen4LadderRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const alloc = testing.allocator;
+    // Arms: off, on at stride 1, on at the shipped stride, and an unfilled leaf.
+    const strides = [_]u32{ 0, 1, qwen4DecodeLadderStride(null) };
+    const prompts = [2][]const i32{ &.{ 5, 17, 42, 9 }, &.{ 11, 4, 19 } };
+    var slots: [strides.len + 1][2]*Qwen4TestSlot = undefined;
+    var made: usize = 0;
+    defer for (0..made) |k| slots[k / 2][k % 2].deinit(alloc);
+    for (&slots) |*arm| for (arm, prompts) |*sl, p| {
+        sl.* = try Qwen4TestSlot.init(alloc, Qwen4LadderRig.LAYERS);
+        made += 1;
+        try rig.prefill(sl.*, p);
+    };
+
+    const steps = [_][2]i32{ .{ 13, 6 }, .{ 27, 3 }, .{ 40, 12 } };
+    for (steps, 0..) |ids, k| {
+        const want = try rig.batchedStep(&slots[0], &ids, strides[0], true);
+        defer alloc.free(want.logits);
+        try testing.expect(want.pending);
+        if (k == 0) {
+            // The harness has teeth: a leaf left unfilled changes the logits.
+            const zeroed = try rig.batchedStep(&slots[strides.len], &ids, strides[0], false);
+            defer alloc.free(zeroed.logits);
+            try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(want.logits), std.mem.sliceAsBytes(zeroed.logits)));
+        }
+        for (strides[1..], slots[1..strides.len]) |stride, *arm| {
+            moe_gqmv.decode_ladder_engaged = false;
+            const got = try rig.batchedStep(arm, &ids, stride, true);
+            defer alloc.free(got.logits);
+            try expectLogitBitsEqual(want.logits, got.logits);
+            try testing.expect(!got.pending);
+            try testing.expect(moe_gqmv.decode_ladder_engaged);
+            for (slots[0], arm.*) |a, b| {
+                for (a.entries, b.entries) |*ea, *eb| {
+                    try expectLadderPleHistoryEqual(ea, eb);
+                    if (ea.aux_state.ctx != null or eb.aux_state.ctx != null) {
+                        try testing.expect(ea.aux_state.ctx != null and eb.aux_state.ctx != null);
+                        try qkvExpectBitsEqual(rig.fx.xfm().s, ea.aux_state, eb.aux_state);
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "qwen4 attention profiler: off and narrow widths stay idle, reset clears forward totals" {
+    const saved_on = Qwen4AttnProf.on;
+    defer Qwen4AttnProf.on = saved_on;
+    defer Qwen4AttnProf.reset();
+    Qwen4AttnProf.reset();
+    Qwen4AttnProf.on = false;
+    try std.testing.expect(!Qwen4AttnProf.begin(.{ .ctx = null }, 8192));
+    Qwen4AttnProf.on = true;
+    for ([_]c_int{ 1, 2, 15, 16 }) |width| {
+        try std.testing.expect(!Qwen4AttnProf.begin(.{ .ctx = null }, width));
+    }
+    try std.testing.expectEqual(@as(u32, 0), Qwen4AttnProf.layers);
+    try std.testing.expect(Qwen4AttnProf.begin(.{ .ctx = null }, 17));
+    try std.testing.expect(Qwen4AttnProf.active);
+    try std.testing.expectEqual(@as(u32, 1), Qwen4AttnProf.layers);
+    Qwen4AttnProf.ns = .{ 1, 2, 3, 4 };
+    Qwen4AttnProf.reset();
+    try std.testing.expect(!Qwen4AttnProf.active);
+    try std.testing.expectEqual(@as(u32, 0), Qwen4AttnProf.layers);
+    try std.testing.expectEqual([_]u64{ 0, 0, 0, 0 }, Qwen4AttnProf.ns);
+}
+
+test "streamed deferred verification crosses only GDN MoE layers without PLE" {
+    var layer: MoeLayerWeights = undefined;
+    layer.attn = .{ .linear = std.mem.zeroInit(LinearAttnWeights, .{}) };
+    layer.mlp = .{ .moe = std.mem.zeroInit(MoeMlpWeights, .{}) };
+    layer.ple = null;
+    try testing.expect(streamedSuccessorSafe(&layer));
+    layer.ple = std.mem.zeroInit(PleWeights, .{});
+    try testing.expect(!streamedSuccessorSafe(&layer));
+    layer.ple = null;
+    layer.attn = .{ .full = std.mem.zeroInit(FullAttnWeights, .{}) };
+    try testing.expect(!streamedSuccessorSafe(&layer));
+    layer.attn = .{ .linear = std.mem.zeroInit(LinearAttnWeights, .{}) };
+    layer.mlp = .{ .dense = std.mem.zeroInit(DenseMlpWeights, .{}) };
+    try testing.expect(!streamedSuccessorSafe(&layer));
+}
+
+test "streamed deferred verification preserves outputs states and accounting on hits misses and workspace" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pack = try expert_stream_fixtures.writeTinyQuantCheckpoint(a, tmp.dir, 32, 4, 64, 64, 32, .{ 4, 4, 4 });
+    defer pack.deinit();
+    try streamDeferredCheckpoint(tmp.dir, &pack);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(testing.io, &path_buf);
+    const path = path_buf[0..path_len];
+    var rig: StreamDeferredRig = .{ .fx = undefined, .layers = undefined };
+    try rig.init(&pack);
+    defer rig.deinit();
+    const x = rig.fx.xfm();
+    const geom = expert_plan.Geometry{ .layers = 4, .experts = 4, .hidden = 64, .intermediate = 64 };
+    const per = try expert_plan.expertBytesFor(a, path, geom, .quantized_split);
+    const old_sync = qwen4_common.expert_defer_sync_env;
+    defer qwen4_common.expert_defer_sync_env = old_sync;
+    const warm = [_]u16{ 0, 1, 2, 3 };
+    for ([_]u16{ 4, 2, 1 }) |slots| {
+        var baseline = try expert_stream_mod.Engine.initWithOptions(a, path, geom, per * 4 * slots, x.s, .{ .layout = .quantized_split, .bounce_size = 1 << 20 });
+        defer baseline.deinit();
+        var candidate = try expert_stream_mod.Engine.initWithOptions(a, path, geom, per * 4 * slots, x.s, .{ .layout = .quantized_split, .bounce_size = 1 << 20 });
+        defer candidate.deinit();
+        if (slots == 4) for (0..4) |layer| {
+            var b = try baseline.prepareHost(@intCast(layer), &warm);
+            b.deinit();
+            var c = try candidate.prepareHost(@intCast(layer), &warm);
+            c.deinit();
+        };
+        const bs = try Qwen4TestSlot.init(a, 4);
+        defer bs.deinit(a);
+        const cs = try Qwen4TestSlot.init(a, 4);
+        defer cs.deinit(a);
+        const verified = qwen4_moe.expert_deferred_layers;
+        const rolled_back = qwen4_moe.expert_deferred_rollbacks;
+        for ([_]i32{ 1, 2, 3, 6, 9, 12, 4, 1 }) |token| {
+            x.expert_stream = &baseline;
+            qwen4_common.expert_defer_sync_env = true;
+            const expected = try bs.forward(x, &.{token});
+            defer _ = mlx.mlx_array_free(expected);
+            const ev = try qwen4ReadF32(a, expected, x.s);
+            defer a.free(ev);
+            x.expert_stream = &candidate;
+            qwen4_common.expert_defer_sync_env = false;
+            const got = try cs.forward(x, &.{token});
+            defer _ = mlx.mlx_array_free(got);
+            const gv = try qwen4ReadF32(a, got, x.s);
+            defer a.free(gv);
+            try testing.expectEqualSlices(f32, ev, gv);
+            try expectSlotStateEqual(a, x.s, bs, cs, 0);
+            try testing.expectEqual(baseline.fill_experts_total, candidate.fill_experts_total);
+            try testing.expectEqual(baseline.breakdown().hits, candidate.breakdown().hits);
+            try testing.expectEqual(baseline.breakdown().union_members, candidate.breakdown().union_members);
+        }
+        try testing.expect(qwen4_moe.expert_deferred_layers > verified);
+        if (slots == 4) try testing.expectEqual(rolled_back, qwen4_moe.expert_deferred_rollbacks);
+        if (slots == 1) try testing.expect(qwen4_moe.expert_deferred_rollbacks > rolled_back);
+        x.expert_stream = null;
+    }
+}
+
+test "streamed rollback owns HC handle after injected MLX failure" {
+    const current_data = [_]f32{3};
+    const saved_data = [_]f32{7};
+    var h = mlx.mlx_array_new_data(&current_data, &[_]c_int{1}, 1, .float32);
+    var saved = mlx.mlx_array_new_data(&saved_data, &[_]c_int{1}, 1, .float32);
+    const saved_ctx = saved.ctx;
+    // Check ownership before reading h; the source owns cleanup until
+    // transfer succeeds, including an injected reference failure.
+    defer if (saved.ctx != null) {
+        _ = mlx.mlx_array_free(saved);
+    } else {
+        _ = mlx.mlx_array_free(h);
+    };
+    const Rollback = struct {
+        fn run(dst: *mlx.mlx_array, src: *mlx.mlx_array) !void {
+            restoreStreamH(dst, src);
+            try mlx.check(mlx.mlx_array_eval(dst.*));
+        }
+    };
+    mlx.fault.arm(1);
+    const result = Rollback.run(&h, &saved);
+    const fired = mlx.fault.didFire();
+    mlx.fault.disarm();
+    try testing.expectError(error.MlxError, result);
+    try testing.expect(fired);
+    try testing.expectEqual(saved_ctx, h.ctx);
+    try testing.expect(saved.ctx == null);
+    try mlx.check(mlx.mlx_array_eval(h));
+    try testing.expectEqual(@as(f32, 7), mlx.mlx_array_data_float32(h).?[0]);
+}
+
+test "qsa indexer scalar rope applies yarn mscale to first rope_dims only" {
+    // The QSA indexer is 128-wide with 64 rotary dims. mlx_fast_rope scale
+    // stays 1.0 (never the mscale); yarnScaleRotated then scales the rotated
+    // slice only. NOT applyMrope — that path already carries mscale via
+    // fillCosSin. A 256-wide yarnScaleQK table would silently scale the
+    // pass-through tail (or crash on a shape mismatch).
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+
+    var t: Trunk = undefined;
+    t.s = s;
+    t.config = .{};
+    t.config.yarn_attention_factor = 2.0;
+    t.config.rope_yarn = true;
+    t.config.rope_theta = 10_000_000.0;
+
+    var data: [128]f32 = undefined;
+    for (&data, 0..) |*d, i| d.* = @floatFromInt(i + 1);
+    const shape = [_]c_int{ 1, 1, 1, 128 };
+    const x = mlx.mlx_array_new_data(&data, &shape, 4, .float32);
+    defer _ = mlx.mlx_array_free(x);
+
+    var roped = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(roped);
+    try mlx.check(mlx.mlx_fast_rope(&roped, x, 64, false, mlx.mlx_optional_float{
+        .value = t.config.rope_theta,
+        .has_value = true,
+    }, 1.0, 0, .{ .ctx = null }, s));
+
+    var unscaled = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(unscaled);
+    try mlx.check(mlx.mlx_array_set(&unscaled, roped));
+
+    try yarnScaleRotated(&t, &roped, 64);
+
+    var a = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a);
+    var b = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b);
+    try mlx.check(mlx.mlx_astype(&a, roped, .float32, s));
+    try mlx.check(mlx.mlx_astype(&b, unscaled, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(a));
+    try mlx.check(mlx.mlx_array_eval(b));
+    const av = mlx.mlx_array_data_float32(a).?;
+    const bv = mlx.mlx_array_data_float32(b).?;
+    for (0..64) |i| try testing.expectEqual(bv[i] * 2.0, av[i]);
+    for (64..128) |i| try testing.expectEqual(bv[i], av[i]);
+}
+
+test "qwen4MtpResetOwned: a non-MTP request leaves the head untouched" {
+    var xfm: Trunk = undefined;
+    xfm.s = mlx.gpuStream();
+    xfm.allocator = testing.allocator;
+    xfm.arch_state = .{};
+    const head_cache = try KVCache.init(testing.allocator, 1);
+    var head: Qwen4Mtp = undefined;
+    head.cache = head_cache;
+    head.entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+    head.qsa_marks = .{};
+    head.seq_offset = 7;
+    head.pos_base = 3;
+    xfm.arch_state.qwen4.mtp = head;
+    const m = &xfm.arch_state.qwen4.mtp.?;
+    defer {
+        ssmFreeQsaState(&m.entry);
+        m.qsa_marks.deinit();
+        m.cache.deinit();
+    }
+    qwen4MtpResetOwned(&xfm, false);
+    try testing.expectEqual(@as(usize, 7), m.seq_offset);
+    try testing.expectEqual(@as(i32, 3), m.pos_base);
+}
+
+test "qwen4MtpResetOwned: leaves a sibling active mtp_owner untouched during concurrent QSA-gap retry" {
+    var xfm: Trunk = undefined;
+    xfm.s = mlx.gpuStream();
+    xfm.allocator = testing.allocator;
+    xfm.config = .{ .num_hidden_layers = 0 };
+    xfm.arch_state = .{};
+    const head_cache = try KVCache.init(testing.allocator, 1);
+    var head: Qwen4Mtp = undefined;
+    head.cache = head_cache;
+    head.entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+    head.qsa_marks = .{};
+    head.seq_offset = 0;
+    head.pos_base = -1;
+    xfm.arch_state.qwen4.mtp = head;
+    const m = &xfm.arch_state.qwen4.mtp.?;
+    defer {
+        ssmFreeQsaState(&m.entry);
+        m.qsa_marks.deinit();
+        m.cache.deinit();
+    }
+
+    var sibling: Qwen4MtpState = .{
+        .cache = try KVCache.init(testing.allocator, 1),
+        .entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true },
+        .seq_offset = 19,
+        .pos_base = 5,
+    };
+    defer {
+        qwen4MtpRelease(&xfm, &sibling);
+        sibling.deinit();
+    }
+
+    // Sibling slot currently owns the shared MTP module (interleaved decode/prefill).
+    qwen4MtpActivate(&xfm, &sibling);
+    try testing.expectEqual(@as(usize, 19), m.seq_offset);
+    try testing.expectEqual(@as(c_int, 5), m.pos_base);
+
+    // Retrying slot with enable_mtp=true must NOT wipe sibling's live MTP state!
+    qwen4MtpResetOwned(&xfm, true);
+    try testing.expectEqual(@intFromPtr(&sibling), @intFromPtr(xfm.arch_state.qwen4.mtp_owner.?));
+    try testing.expectEqual(@as(usize, 19), m.seq_offset);
+    try testing.expectEqual(@as(c_int, 5), m.pos_base);
+
+    // Once unowned, qwen4MtpResetOwned still clears module-resident leftover state.
+    qwen4MtpRelease(&xfm, &sibling);
+    try testing.expectEqual(@as(usize, 19), sibling.seq_offset);
+    try testing.expectEqual(@as(c_int, 5), sibling.pos_base);
+    m.seq_offset = 9;
+    m.pos_base = 2;
+    qwen4MtpResetOwned(&xfm, true);
+    try testing.expectEqual(@as(usize, 0), m.seq_offset);
+    try testing.expectEqual(@as(c_int, -1), m.pos_base);
+}
+
+test "batched rows refuse a trunk that holds no Flash-Next state" {
+    var xfm: Trunk = undefined;
+    xfm.arch_state = .{};
+    xfm.moe_layers = &.{};
+    xfm.fwd_gen = 0;
+    var ctx: ForwardCtx = undefined;
+    const ctxs = [_]*ForwardCtx{&ctx};
+    try testing.expectError(error.BatchedRowsNeedQwen4State, forwardMoeBatchedRows(&xfm, .{ .ctx = null }, &ctxs, &.{0}, false, null, null));
+}
+
+test "qwen4AttnProjected: shares INT8 activation across Q/K/V/idx_qk and gates on batch * seq_len >= MIN_M" {
+    try mlx.requireGpu();
+    const affine_int8 = @import("../affine_int8_nax.zig");
+    const nax_gate = @import("../nax_gate.zig");
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+
+    const saved_override = affine_int8.override;
+    affine_int8.override = true;
+    defer affine_int8.override = saved_override;
+
+    var rig: Qwen4LadderRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const xfm = rig.fx.xfm();
+    xfm.config.num_attention_heads = 2;
+    xfm.config.num_key_value_heads = 1;
+    xfm.config.head_dim = 128;
+    xfm.config.query_pre_attn_scalar = 128;
+    xfm.config.partial_rotary_factor = 0.25;
+    xfm.config.attn_output_gate = true;
+    xfm.config.rms_norm_eps = 1e-6;
+    xfm.config.quant_bits = 4;
+    xfm.config.quant_group_size = 64;
+    xfm.config.quant_mode = .affine;
+    xfm.config.indexer_n_heads = 2;
+    xfm.config.indexer_head_dim = 128;
+    xfm.config.indexer_budget = 64;
+    xfm.config.indexer_compress_ratio = 4;
+
+    var prng = std.Random.DefaultPrng.init(0x94A1);
+    const r = prng.random();
+    const q_t = try ladderAffine(&rig, r, 512, 128);
+    const k_t = try ladderAffine(&rig, r, 128, 128);
+    const v_t = try ladderAffine(&rig, r, 128, 128);
+    const o_t = try ladderAffine(&rig, r, 128, 256);
+    const idx_t = try ladderAffine(&rig, r, 384, 128); // (n_idx + 1) * idx_hd = 3 * 128
+    var fa = std.mem.zeroInit(FullAttnWeights, .{
+        .q_w = q_t[0],
+        .q_s = q_t[1],
+        .q_b = q_t[2],
+        .k_w = k_t[0],
+        .k_s = k_t[1],
+        .k_b = k_t[2],
+        .v_w = v_t[0],
+        .v_s = v_t[1],
+        .v_b = v_t[2],
+        .o_w = o_t[0],
+        .o_s = o_t[1],
+        .o_b = o_t[2],
+        .idx_qk_w = idx_t[0],
+        .idx_qk_s = idx_t[1],
+        .idx_qk_b = idx_t[2],
+        .q_norm = try rig.weight(r, &.{128}),
+        .k_norm = try rig.weight(r, &.{128}),
+        .idx_q_norm = try rig.weight(r, &.{128}),
+        .idx_k_norm = try rig.weight(r, &.{128}),
+    });
+    try bindLinears(&fa, &xfm.config);
+
+    // 1. batch=1, seq_len=256 with QSA active: q, k, v, idx_qk share ONE INT8 activation quantization (4 GEMMs, 1 quant call).
+    {
+        var kv = try KVCache.init(testing.allocator, 1);
+        defer kv.deinit();
+        kv.bound(test_request_end);
+        var seq_off: usize = 0;
+        var ctx: ForwardCtx = .{ .cache = &kv, .moe_seq_offset = &seq_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+        var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .qsa_end_rows = test_request_end };
+        defer ssmFreeQsaState(&entry);
+        const x_in = try rig.weight(r, &.{ 1, @intCast(affine_int8.MIN_M), 128 });
+        const eng_before = affine_int8.engaged;
+        const q_before = affine_int8.quant_calls;
+        const out = try qwen4AttnProjected(xfm, &ctx, x_in, &fa, &entry, 0, 0, 0, 1, @intCast(affine_int8.MIN_M), true, null, false);
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_eval(out));
+        try testing.expectEqual(eng_before + 4, affine_int8.engaged);
+        try testing.expectEqual(q_before + 1, affine_int8.quant_calls);
+    }
+
+    // 2. batch=2, seq_len=128 (seq_len < MIN_M, batch * seq_len == MIN_M): qmatmulShared still engages via batch * seq_len >= MIN_M.
+    {
+        var fa_no_qsa = fa;
+        fa_no_qsa.idx_qk_w = .{ .ctx = null };
+        fa_no_qsa.idx_qk = .absent;
+        var kv = try KVCache.init(testing.allocator, 1);
+        defer kv.deinit();
+        kv.bound(test_request_end);
+        var seq_off: usize = 0;
+        var ctx: ForwardCtx = .{ .cache = &kv, .moe_seq_offset = &seq_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+        var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+        const x_in = try rig.weight(r, &.{ 2, @intCast(affine_int8.MIN_M / 2), 128 });
+        const eng_before = affine_int8.engaged;
+        const q_before = affine_int8.quant_calls;
+        const out = try qwen4AttnProjected(xfm, &ctx, x_in, &fa_no_qsa, &entry, 0, 0, 0, 2, @intCast(affine_int8.MIN_M / 2), true, null, false);
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_eval(out));
+        try testing.expectEqual(eng_before + 3, affine_int8.engaged);
+        try testing.expectEqual(q_before + 1, affine_int8.quant_calls);
+    }
+
+    // 3. When INT8 NAX is disabled (or non-affine), QSA runs on the pre-QKV path without engaging INT8 NAX.
+    {
+        affine_int8.override = false;
+        defer affine_int8.override = true;
+        var kv = try KVCache.init(testing.allocator, 1);
+        defer kv.deinit();
+        kv.bound(test_request_end);
+        var seq_off: usize = 0;
+        var ctx: ForwardCtx = .{ .cache = &kv, .moe_seq_offset = &seq_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+        var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .qsa_end_rows = test_request_end };
+        defer ssmFreeQsaState(&entry);
+        const x_in = try rig.weight(r, &.{ 1, @intCast(affine_int8.MIN_M), 128 });
+        const eng_before = affine_int8.engaged;
+        const q_before = affine_int8.quant_calls;
+        const out = try qwen4AttnProjected(xfm, &ctx, x_in, &fa, &entry, 0, 0, 0, 1, @intCast(affine_int8.MIN_M), true, null, false);
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_eval(out));
+        try testing.expectEqual(eng_before, affine_int8.engaged);
+        try testing.expectEqual(q_before, affine_int8.quant_calls);
+    }
+}
+
+/// A unit test's cache stands for one request whose end lies past every row the test writes: the +25% policy alone
+/// sizes its grows (`KVCache.heldRows`).
+const test_request_end: usize = 1 << 20;

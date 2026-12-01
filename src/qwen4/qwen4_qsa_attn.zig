@@ -1,5 +1,5 @@
 const trunk_mod = @import("../trunk.zig");
-const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_attn_kernels = @import("qwen4_attn_kernels.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const trunk_helpers_test = @import("../trunk_helpers_test.zig");
 const attn_kernels = @import("../attn_kernels.zig");
@@ -50,7 +50,7 @@ const qsaScoreSheetComposed = qwen4_qsa_select.qsaScoreSheetComposed;
 const qsaSelectKernelEnabled = qwen4_qsa_select.qsaSelectKernelEnabled;
 const sliceAttentionSeq = trunk_mod.sliceAttentionSeq;
 const splitKAttnDispatch = trunk_mod.splitKAttnDispatch;
-const splitMaskedSdpa256 = qwen4_forward.splitMaskedSdpa256;
+const splitMaskedSdpa256 = qwen4_attn_kernels.splitMaskedSdpa256;
 const ssmFreeQsaState = qwen4_qsa_state.ssmFreeQsaState;
 
 /// Measured split count (M5 Max, qwen4_exp, kv 62k, 8-bit KV, 12 counterbalanced boots):

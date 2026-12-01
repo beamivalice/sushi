@@ -18,6 +18,8 @@ const sampler = @import("../sampler.zig");
 const spec_types = @import("../spec_types.zig");
 const trunk_mod = @import("../trunk.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_common = @import("qwen4_common.zig");
+const qwen4_mtp = @import("qwen4_mtp.zig");
 const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
 const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
 const qwen4_store = @import("qwen4_store.zig");
@@ -435,7 +437,7 @@ pub const Plans = struct {
             try fixed_ring.ensureCap(&p.wide_hidden_all_fixed, wide_cap * hc_hidden, .bfloat16, s);
         }
         if (p.joined > 1) {
-            const joined_verify_rows: c_int = @max(qwen4_forward.JOIN_LMHEAD_MAX_ROWS, verify_max);
+            const joined_verify_rows: c_int = @max(qwen4_common.JOIN_LMHEAD_MAX_ROWS, verify_max);
             try fixed_ring.ensureSlice(&p.verify_joined_fixed, joined_verify_rows * vocab, .bfloat16, s);
         }
         const small_cap: c_int = @intCast(@max(MAX_BATCH_ROWS * 16, 128));
@@ -644,8 +646,8 @@ const DrySlot = struct {
     off: usize = 0,
     entries: []SSMCacheEntry,
     ctx: ForwardCtx = undefined,
-    head: ?*qwen4_forward.Qwen4MtpState = null,
-    head_live: qwen4_forward.Qwen4MtpLive = undefined,
+    head: ?*qwen4_mtp.Qwen4MtpState = null,
+    head_live: qwen4_common.Qwen4MtpLive = undefined,
 
     fn init(xfm: *Trunk, gpa: std.mem.Allocator, kv: KVQuantConfig, has_mtp: bool) !*DrySlot {
         const n_layers: u32 = xfm.config.num_hidden_layers;
@@ -656,11 +658,11 @@ const DrySlot = struct {
         const entries = try gpa.alloc(SSMCacheEntry, n_layers);
         errdefer gpa.free(entries);
         for (entries) |*e| e.* = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
-        var head: ?*qwen4_forward.Qwen4MtpState = null;
+        var head: ?*qwen4_mtp.Qwen4MtpState = null;
         if (has_mtp) {
-            const hst = try gpa.create(qwen4_forward.Qwen4MtpState);
+            const hst = try gpa.create(qwen4_mtp.Qwen4MtpState);
             errdefer gpa.destroy(hst);
-            hst.* = try qwen4_forward.qwen4MtpStateNew(xfm);
+            hst.* = try qwen4_mtp.qwen4MtpStateNew(xfm);
             head = hst;
         }
         sl.* = .{
@@ -676,7 +678,7 @@ const DrySlot = struct {
             .capture_hidden = null,
             .vision_embeddings = null,
         };
-        if (sl.head) |h| sl.head_live = qwen4_forward.qwen4MtpLiveState(h);
+        if (sl.head) |h| sl.head_live = qwen4_mtp.qwen4MtpLiveState(h);
         return sl;
     }
 
@@ -839,7 +841,7 @@ const Probe = struct {
     capture_stream: bool = false,
     accepted: u32 = 0,
     has_img: bool = false,
-    mtp_project: qwen4_forward.Qwen4MtpProject = .last_row,
+    mtp_project: qwen4_mtp.Qwen4MtpProject = .last_row,
 };
 
 pub const Passes = plan.probe.Passes;
@@ -1007,13 +1009,13 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
                 }
             },
             .mtp_head => {
-                const out = try qwen4_forward.qwen4MtpForwardOn(xfm, slots[0].head.?, mtp_stream_in, tok_ids_arr, @intCast(slots[0].head.?.pos_base + @as(c_int, @intCast(slots[0].head.?.seq_offset))), null, probe.mtp_project);
+                const out = try qwen4_mtp.qwen4MtpForwardOn(xfm, slots[0].head.?, mtp_stream_in, tok_ids_arr, @intCast(slots[0].head.?.pos_base + @as(c_int, @intCast(slots[0].head.?.seq_offset))), null, probe.mtp_project);
                 if (out.logits.ctx != null) _ = mlx.mlx_array_free(out.logits);
                 if (out.stream.ctx != null) _ = mlx.mlx_array_free(out.stream);
                 if (out.mixed.ctx != null) _ = mlx.mlx_array_free(out.mixed);
             },
             .mtp_history => {
-                const out = try qwen4_forward.qwen4MtpForwardOn(xfm, slots[0].head.?, mtp_stream_in, tok_ids_arr, @intCast(slots[0].head.?.pos_base + @as(c_int, @intCast(slots[0].head.?.seq_offset))), null, .none);
+                const out = try qwen4_mtp.qwen4MtpForwardOn(xfm, slots[0].head.?, mtp_stream_in, tok_ids_arr, @intCast(slots[0].head.?.pos_base + @as(c_int, @intCast(slots[0].head.?.seq_offset))), null, .none);
                 if (out.logits.ctx != null) _ = mlx.mlx_array_free(out.logits);
                 if (out.stream.ctx != null) _ = mlx.mlx_array_free(out.stream);
                 if (out.mixed.ctx != null) _ = mlx.mlx_array_free(out.mixed);
@@ -1022,9 +1024,9 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
                 var mixed_one = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(mixed_one);
                 try mlx.check(mlx.engine.freshArray(&mixed_one, &[_]c_int{ 1, 1, @intCast(cfg.hidden_size) }, .bfloat16));
-                const ds = try qwen4_forward.qwen4DraftSelect(xfm, mixed_one, xfm.suppress_mask);
+                const ds = try qwen4_mtp.qwen4DraftSelect(xfm, mixed_one, xfm.suppress_mask);
                 _ = mlx.mlx_array_free(ds);
-                if (try qwen4_forward.qwen4DraftShortlist(xfm, mixed_one, xfm.suppress_mask)) |sl_c| {
+                if (try qwen4_mtp.qwen4DraftShortlist(xfm, mixed_one, xfm.suppress_mask)) |sl_c| {
                     var sl = sl_c;
                     sl.deinit();
                 }
@@ -1075,7 +1077,7 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
                 }
             },
             .mtp_batch => {
-                var brows: [MAX_BATCH_ROWS]qwen4_forward.Qwen4MtpBatchRow = undefined;
+                var brows: [MAX_BATCH_ROWS]qwen4_mtp.Qwen4MtpBatchRow = undefined;
                 for (0..n_slots) |i| {
                     brows[i] = .{
                         .st = slots[i].head.?,
@@ -1084,8 +1086,8 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
                         .pos_offset = @intCast(slots[i].head.?.pos_base + @as(c_int, @intCast(slots[i].head.?.seq_offset))),
                     };
                 }
-                const proj = if (probe.mtp_project == .none) qwen4_forward.Qwen4MtpProject.mixed_last_row else probe.mtp_project;
-                const outs = try qwen4_forward.qwen4MtpForwardBatched(xfm, brows[0..n_slots], proj, 1);
+                const proj = if (probe.mtp_project == .none) qwen4_mtp.Qwen4MtpProject.mixed_last_row else probe.mtp_project;
+                const outs = try qwen4_mtp.qwen4MtpForwardBatched(xfm, brows[0..n_slots], proj, 1);
                 for (outs) |out| {
                     if (out.logits.ctx != null) _ = mlx.mlx_array_free(out.logits);
                     if (out.stream.ctx != null) _ = mlx.mlx_array_free(out.stream);
@@ -1095,10 +1097,10 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
                 var stacked_x = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(stacked_x);
                 try mlx.check(mlx.engine.freshArray(&stacked_x, &[_]c_int{ @intCast(n_slots), 1, @intCast(cfg.hidden_size) }, .bfloat16));
-                const ids_b = try qwen4_forward.qwen4DraftSelectBatched(xfm, stacked_x, xfm.suppress_mask);
+                const ids_b = try qwen4_mtp.qwen4DraftSelectBatched(xfm, stacked_x, xfm.suppress_mask);
                 _ = mlx.mlx_array_free(ids_b);
                 var s_out: [MAX_BATCH_ROWS]mtp_mod.Shortlist = undefined;
-                if (try qwen4_forward.qwen4DraftShortlistsBatched(xfm, stacked_x, xfm.suppress_mask, s_out[0..n_slots])) {
+                if (try qwen4_mtp.qwen4DraftShortlistsBatched(xfm, stacked_x, xfm.suppress_mask, s_out[0..n_slots])) {
                     for (s_out[0..n_slots]) |*sl| sl.deinit();
                 }
             },
@@ -1466,7 +1468,7 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
         const scope = mlx.engine.enter(xfm.s);
         defer scope.end();
         try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, kv);
-        if (xfm.arch_state.qwen4.mtp != null) try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, qwen4_forward.qwen4MtpHeadKvConfig(kv));
+        if (xfm.arch_state.qwen4.mtp != null) try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, qwen4_common.qwen4MtpHeadKvConfig(kv));
     }
     const p = try gpa.create(Plans);
     errdefer gpa.destroy(p);
@@ -1541,7 +1543,7 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
             if (v_max > 2) try measureProbe(xfm, p, &p.narrow, .{ .kind = .rollback, .rows = v_max, .n = deep -| v_max, .accepted = @intCast(v_max - 2) });
             probes += 2;
         }
-        for ([3]qwen4_forward.Qwen4MtpProject{ .last_row, .mixed_last_row, .none }) |proj| {
+        for ([3]qwen4_mtp.Qwen4MtpProject{ .last_row, .mixed_last_row, .none }) |proj| {
             const mtp_rows = @min(mtp_mod.MAX_DEPTH + 2, reach);
             try measureProbe(xfm, p, &p.narrow, .{ .kind = .mtp_head, .rows = 1, .n = deep, .mtp_project = proj });
             try measureProbe(xfm, p, &p.narrow, .{ .kind = .mtp_head, .rows = mtp_rows, .n = deep -| mtp_rows, .mtp_project = proj });
@@ -1910,7 +1912,7 @@ pub fn envelopeKeyFor(
         .reach = reach,
         .joined = joined,
         .kv = kv,
-        .mtp_head_kv = if (has_mtp) qwen4_forward.qwen4MtpHeadKvConfig(kv) else KVQuantConfig.dense,
+        .mtp_head_kv = if (has_mtp) qwen4_common.qwen4MtpHeadKvConfig(kv) else KVQuantConfig.dense,
         .has_mtp = has_mtp,
         .max_concurrent = cfg.max_concurrent,
         .sched_batches = @import("qwen4_sched.zig").batches(cfg),
@@ -1989,7 +1991,7 @@ pub fn restoreFromEnvelope(
         const scope = mlx.engine.enter(xfm.s);
         defer scope.end();
         try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, kv);
-        if (xfm.arch_state.qwen4.mtp != null) try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, qwen4_forward.qwen4MtpHeadKvConfig(kv));
+        if (xfm.arch_state.qwen4.mtp != null) try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, qwen4_common.qwen4MtpHeadKvConfig(kv));
     }
     const p = try gpa.create(Plans);
     errdefer gpa.destroy(p);

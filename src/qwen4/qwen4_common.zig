@@ -1,0 +1,438 @@
+//! Shared Tier 0 leaf for Flash-Next (`qwen4_exp`) forward modules: diagnostics, standins, trace,
+//! verify/row counters, MLX closure helpers, M-RoPE/YaRN helpers, and host-safe MTP KV quant policy.
+//! Imports only shared `src/` modules — never any sibling `src/qwen4/*.zig`.
+
+const std = @import("std");
+const mlx = @import("../mlx.zig");
+const trunk_mod = @import("../trunk.zig");
+const kv_quant = @import("../kv_quant.zig");
+const moe_gqmv = @import("../moe_gqmv.zig");
+const ssm_cache = @import("../ssm_cache.zig");
+
+const Trunk = trunk_mod.Trunk;
+const ForwardCtx = trunk_mod.ForwardCtx;
+const KVCache = trunk_mod.KVCache;
+const SSMCacheEntry = trunk_mod.SSMCacheEntry;
+const KVQuantConfig = kv_quant.KVQuantConfig;
+const QsaHeadMarkSet = ssm_cache.QsaHeadMarkSet;
+const ProfClock = trunk_mod.ProfClock;
+const constTableAs = trunk_mod.constTableAs;
+const diagEnvOn = trunk_mod.diagEnvOn;
+const diagEnvOnCached = trunk_mod.diagEnvOnCached;
+const log = trunk_mod.log;
+const ropeAngleRows = trunk_mod.ropeAngleRows;
+const scalarOf = trunk_mod.scalarOf;
+const verifyJoinedProjection = trunk_mod.verifyJoinedProjection;
+
+/// Maximum summed verify tokens eligible for joined projections and a single joined lm_head projection.
+pub const JOIN_LMHEAD_MAX_ROWS: c_int = 16;
+
+// ── Shared instrumentation counters & test seams ──
+
+pub var qwen4_mtp_head_graphs: usize = 0;
+pub var mtp_verify_moe_group_graphs: u64 = 0;
+pub var mtp_verify_moe_group_last_ops: u64 = 0;
+pub var mtp_head_force_batched_override: ?bool = null;
+pub var mtp_verify_gdn_rows_calls: u64 = 0;
+pub var mtp_verify_gdn_output_calls: u64 = 0;
+pub var mtp_verify_attn_rows_calls: u64 = 0;
+pub var mtp_verify_attn_output_calls: u64 = 0;
+pub var mtp_verify_lmhead_rows_calls: u64 = 0;
+/// Joined row groups whose trellis projections ran as one launch over every row.
+pub var trellis_rows_joined: u64 = 0;
+pub var mtp_verify_hc_prepared_active = false;
+pub var mtp_verify_hc_prepared_calls: u64 = 0;
+pub var qwen4_rows_logged: bool = false;
+pub var verify_fault_after_ple_row: ?usize = null;
+pub var qwen4_batched_ladder_engaged = false;
+
+// ── Pointers to one MTP head's live runtime (shared with qwen4_store) ──
+
+/// Pointers to one head's live runtime. The tick holds N of these without a module swap.
+pub const Qwen4MtpLive = struct {
+    cache: *KVCache,
+    entry: *SSMCacheEntry,
+    seq_offset: *usize,
+    pos_base: *c_int,
+    qsa_marks: *QsaHeadMarkSet,
+};
+
+// ── Host-safe policy helpers ──
+
+/// Batched Qwen4 overlaps graph construction with execution; an explicit setting still wins.
+pub fn qwen4DecodeLadderStride(raw: ?[]const u8) u32 {
+    return if (raw == null) 4 else Trunk.decodeAsyncLadderStride(raw);
+}
+
+pub fn mtpHeadKvQuantEnabled() bool {
+    if (Trunk.mtp_head_kv_quant_override) |v| return v;
+    return Trunk.mtp_head_kv_quant_flag;
+}
+
+/// The head's KV scheme: dense unless `--mtp-head-kv-quant` is set, then the trunk's.
+/// Fixed at load at both construction sites, so a session never mixes schemes and the
+/// bill prices the head at THIS scheme, never at a request's kv_quant override.
+pub fn qwen4MtpHeadKvConfig(trunk: KVQuantConfig) KVQuantConfig {
+    if (mtpHeadKvQuantEnabled()) return trunk;
+    return KVQuantConfig.dense;
+}
+
+// ── MLX closure helpers ──
+
+pub fn closureIn(input: mlx.mlx_vector_array, i: usize) ?mlx.mlx_array {
+    var a = mlx.mlx_array_new();
+    if (mlx.mlx_vector_array_get(&a, input, i) != 0) return null;
+    return a;
+}
+
+pub fn closureOut(res: *mlx.mlx_vector_array, a: mlx.mlx_array) c_int {
+    const arr = [_]mlx.mlx_array{a};
+    res.* = mlx.mlx_vector_array_new_data(&arr, 1);
+    _ = mlx.mlx_array_free(a);
+    return 0;
+}
+
+pub fn applyClosure(compiled: ?mlx.mlx_closure, inputs: []const mlx.mlx_array) !?mlx.mlx_array {
+    const c = compiled orelse return null;
+    const in_vec = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+    var out_vec = mlx.mlx_vector_array{ .ctx = null };
+    defer if (out_vec.ctx != null) {
+        _ = mlx.mlx_vector_array_free(out_vec);
+    };
+    try mlx.check(mlx.mlx_closure_apply(&out_vec, c, in_vec));
+    if (mlx.mlx_vector_array_size(out_vec) != 1) return null;
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, out_vec, 0));
+    return out;
+}
+
+// ── M-RoPE / YaRN / RoPE & stream helpers ──
+
+/// Per-prefill-chunk M-RoPE cos/sin on the ctx, built once per forward (freed by `endMropeChunk`). Forwards past
+/// the explicit position table (decode, multi-token spec verify) leave them null and take the scalar
+/// `offset + delta` path.
+pub fn beginMropeChunk(self: *Trunk, ctx: *ForwardCtx, offset: usize, seq_len: usize, dtype: mlx.mlx_dtype) !void {
+    const q = &ctx.arch_ctx.qwen4;
+    const positions = q.mrope() orelse return;
+    if (seq_len <= 1 or offset + seq_len > positions.total) return;
+    const cs = try self.mropeCosSinAt(positions, offset, 1, seq_len, dtype);
+    q.mrope_cos_cur = cs.cos;
+    q.mrope_sin_cur = cs.sin;
+}
+
+pub fn endMropeChunk(ctx: *ForwardCtx) void {
+    const q = &ctx.arch_ctx.qwen4;
+    if (q.mrope_cos_cur) |c| _ = mlx.mlx_array_free(c);
+    if (q.mrope_sin_cur) |sn| _ = mlx.mlx_array_free(sn);
+    q.mrope_cos_cur = null;
+    q.mrope_sin_cur = null;
+}
+
+/// Average `[B, L, hc*H]` over its `hc` streams into a bf16 `[B, L, H]` tap.
+pub fn hcStreamMean(s: mlx.mlx_stream, h: mlx.mlx_array, hc: u32) !mlx.mlx_array {
+    const shape = mlx.getShape(h);
+    const split = [_]c_int{ shape[0], shape[1], @intCast(hc), @divExact(shape[2], @as(c_int, @intCast(hc))) };
+    var streams = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(streams);
+    try mlx.check(mlx.mlx_reshape(&streams, h, &split, 4, s));
+    var mean = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mean);
+    try mlx.check(mlx.mlx_mean_axis(&mean, streams, 2, false, s));
+    var tap = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(tap);
+    try mlx.check(mlx.mlx_astype(&tap, mean, .bfloat16, s));
+    return tap;
+}
+
+pub fn verifyLmHeadProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, widths: []const c_int) !?mlx.mlx_array {
+    return verifyJoinedProjection(s, x, w, sc, bi, widths, .lm_head);
+}
+
+/// Extract the exact cos|sin row the stock RoPE kernel computes at `offset`:
+/// a [1,1,1,rd] f32 probe with ones in the first half rotates to
+/// [cos(theta_p) | sin(theta_p)] — the same floats, not a re-derivation (the
+/// angle math inside `mlx_fast_rope` is float regardless of the tensor
+/// dtype, so the f32 probe reads it out exactly).
+pub fn ropeAngleRow(
+    s: mlx.mlx_stream,
+    rd: c_int,
+    base: mlx.mlx_optional_float,
+    freqs: mlx.mlx_array,
+    offset: c_int,
+    allocator: std.mem.Allocator,
+) !mlx.mlx_array {
+    return ropeAngleRows(s, rd, base, freqs, offset, 1, allocator, 1.0);
+}
+
+/// YaRN mscale on rope'd q and k: multiply by the [head_dim] table
+/// (attention_factor on the rotated slice, 1.0 on the pass-through tail).
+/// That is the reference's `cos, sin = cos*af, sin*af` — every rotary pair
+/// shares one frequency and both of its dims carry it, so scaling the
+/// rotation and scaling q/k are the same product. The table MUST be read in
+/// the tensors' dtype: an f32 operand promotes the result, and the f32 then
+/// rides SDPA → o_proj → residual, upcasting every weight read downstream.
+pub fn yarnScaleQK(self: *Trunk, q: *mlx.mlx_array, k: *mlx.mlx_array) !void {
+    const ms = try constTableAs(self.yarn.mscale.?, mlx.mlx_array_dtype(q.*), &self.yarn.mscale_cast, self.s);
+    var qs = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_multiply(&qs, q.*, ms, self.s));
+    _ = mlx.mlx_array_free(q.*);
+    q.* = qs;
+    var ks = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_multiply(&ks, k.*, ms, self.s));
+    _ = mlx.mlx_array_free(k.*);
+    k.* = ks;
+}
+
+/// YaRN mscale on a rope'd array whose last dim may not be `head_dim`
+/// (the QSA indexer is 128-wide / 64 rotated). Slice the first `rope_dims`,
+/// multiply by a same-dtype scalar, concat the pass-through tail. NEVER
+/// `yarnScaleQK` here: that table is `[head_dim]` (256 on qwen4).
+pub fn yarnScaleRotated(self: *Trunk, q: *mlx.mlx_array, rope_dims: c_int) !void {
+    const sh = mlx.getShape(q.*);
+    const dt = mlx.mlx_array_dtype(q.*);
+    const st = [_]c_int{ 1, 1, 1, 1 };
+    var rot = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(rot);
+    try mlx.check(mlx.mlx_slice(&rot, q.*, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ sh[0], sh[1], sh[2], rope_dims }, 4, &st, 4, self.s));
+    var pass = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pass);
+    try mlx.check(mlx.mlx_slice(&pass, q.*, &[_]c_int{ 0, 0, 0, rope_dims }, 4, &[_]c_int{ sh[0], sh[1], sh[2], sh[3] }, 4, &st, 4, self.s));
+    const ms = try scalarOf(self.config.yarn_attention_factor, dt, self.s);
+    defer _ = mlx.mlx_array_free(ms);
+    var scaled = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(scaled);
+    try mlx.check(mlx.mlx_multiply(&scaled, rot, ms, self.s));
+    const parts = [_]mlx.mlx_array{ scaled, pass };
+    const vec = mlx.mlx_vector_array_new_data(&parts, 2);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_concatenate_axis(&out, vec, -1, self.s));
+    _ = mlx.mlx_array_free(q.*);
+    q.* = out;
+}
+
+/// The angle row for `offset` in the given rope family, rebuilt when the
+/// offset moves (per decode token: 38-of-40 layers hit the cache).
+pub fn qkAngleFor(self: *Trunk, family: usize, rd: c_int, base: mlx.mlx_optional_float, freqs: mlx.mlx_array, offset: c_int, mscale: f32) !mlx.mlx_array {
+    return self.qkAngleRowsFor(family, rd, base, freqs, offset, 1, mscale);
+}
+
+// ── Trace, standins & profiling diagnostics ──
+
+/// Test hook: layer-0 intermediates of the qwen4 forward (fixture bisect).
+/// The oracle test's per-layer tap of the forward's intermediates; null outside it.
+pub var qwen4_trace: ?*Qwen4Trace = null;
+
+pub const Qwen4Trace = struct {
+    mixed_attn: mlx.mlx_array = .{ .ctx = null },
+    inj_attn: mlx.mlx_array = .{ .ctx = null },
+    attn_out: mlx.mlx_array = .{ .ctx = null },
+    mixed_mlp: mlx.mlx_array = .{ .ctx = null },
+    inj_mlp: mlx.mlx_array = .{ .ctx = null },
+    mlp_out: mlx.mlx_array = .{ .ctx = null },
+    ple_emb: mlx.mlx_array = .{ .ctx = null },
+    ple_out: mlx.mlx_array = .{ .ctx = null },
+    qsa_mask: mlx.mlx_array = .{ .ctx = null },
+    attn3_out: mlx.mlx_array = .{ .ctx = null },
+    attn3_input: mlx.mlx_array = .{ .ctx = null },
+    q3_raw: mlx.mlx_array = .{ .ctx = null },
+    k3_raw: mlx.mlx_array = .{ .ctx = null },
+    v3_raw: mlx.mlx_array = .{ .ctx = null },
+    q3_rope: mlx.mlx_array = .{ .ctx = null },
+    k3_rope: mlx.mlx_array = .{ .ctx = null },
+    v3_t: mlx.mlx_array = .{ .ctx = null },
+    kv3_k: mlx.mlx_array = .{ .ctx = null },
+    kv3_v: mlx.mlx_array = .{ .ctx = null },
+    attn3_pre_tail: mlx.mlx_array = .{ .ctx = null },
+    gate3: mlx.mlx_array = .{ .ctx = null },
+    pub fn set(dst: *mlx.mlx_array, src: mlx.mlx_array) void {
+        if (dst.ctx != null) _ = mlx.mlx_array_free(dst.*);
+        dst.* = mlx.mlx_array_new();
+        _ = mlx.mlx_array_set(dst, src);
+    }
+    pub fn deinit(self: *Qwen4Trace) void {
+        inline for (.{ &self.mixed_attn, &self.inj_attn, &self.attn_out, &self.mixed_mlp, &self.inj_mlp, &self.mlp_out, &self.ple_emb, &self.ple_out, &self.qsa_mask, &self.attn3_out, &self.attn3_input, &self.q3_raw, &self.k3_raw, &self.v3_raw, &self.q3_rope, &self.k3_rope, &self.v3_t, &self.kv3_k, &self.kv3_v, &self.attn3_pre_tail, &self.gate3 }) |f| {
+            if (f.ctx != null) _ = mlx.mlx_array_free(f.*);
+        }
+    }
+};
+
+/// QWEN4_STANDIN=gdn,attn,mlp,gdn_recur,gdn_proj,attn_qsa,attn_sdpa,hc,moe_shared,moe_router,moe_gateup,moe_down — replace a block
+/// with a free stand-in (a +1 ref of its input / a cached ones array) so the
+/// in-situ fwd-ubench reports what that block costs. Diagnostic only.
+pub const Standin = packed struct(u16) { gdn: bool = false, attn: bool = false, mlp: bool = false, gdn_recur: bool = false, gdn_proj: bool = false, attn_qsa: bool = false, attn_sdpa: bool = false, hc: bool = false, moe_shared: bool = false, moe_router: bool = false, moe_gateup: bool = false, moe_down: bool = false, _pad: u4 = 0 };
+
+pub var standin_cached: ?Standin = null;
+pub var qwen4_standin_override: ?Standin = null;
+
+pub fn qwen4Standin() Standin {
+    if (qwen4_standin_override) |v| return v;
+    if (standin_cached) |v| return v;
+    var v = Standin{};
+    if (std.c.getenv("QWEN4_STANDIN")) |raw| {
+        var it = std.mem.splitScalar(u8, std.mem.sliceTo(raw, 0), ',');
+        while (it.next()) |tok| {
+            if (std.mem.eql(u8, tok, "gdn")) v.gdn = true;
+            if (std.mem.eql(u8, tok, "attn")) v.attn = true;
+            if (std.mem.eql(u8, tok, "mlp")) v.mlp = true;
+            if (std.mem.eql(u8, tok, "gdn_recur")) v.gdn_recur = true;
+            if (std.mem.eql(u8, tok, "gdn_proj")) v.gdn_proj = true;
+            if (std.mem.eql(u8, tok, "attn_qsa")) v.attn_qsa = true;
+            if (std.mem.eql(u8, tok, "attn_sdpa")) v.attn_sdpa = true;
+            if (std.mem.eql(u8, tok, "hc")) v.hc = true;
+            if (std.mem.eql(u8, tok, "moe_shared")) v.moe_shared = true;
+            if (std.mem.eql(u8, tok, "moe_router")) v.moe_router = true;
+            if (std.mem.eql(u8, tok, "moe_gateup")) v.moe_gateup = true;
+            if (std.mem.eql(u8, tok, "moe_down")) v.moe_down = true;
+        }
+    }
+    standin_cached = v;
+    return v;
+}
+
+/// Forward-pass diagnostics for qwen4_exp. QWEN4_PROFILE_FWD=1 (S 2..16) or
+/// =all: per-block GPU ms with a sync per block, never on by default;
+/// QWEN4_OPCOUNT=1: FFI op attribution per block, no syncs.
+pub var qwen4_stream_f32_env: ?bool = null;
+
+/// Caches for the qwen4 per-layer diagnostic switches: a `getenv` per layer per forward is a libc scan of the environ block.
+pub var qwen4_no_pooled_env: ?bool = null;
+pub var qwen4_debug_scores_env: ?bool = null;
+pub var qwen4_profile_fwd_env: ?bool = null;
+pub var qwen4_profile_qsa_env: ?bool = null;
+pub var expert_defer_sync_env: ?bool = null;
+var qwen4_opcount_env: ?bool = null;
+
+pub const Qwen4FwdProf = struct {
+    const Block = enum(u8) { ple, hc_read, gdn, attn, hc_write, mlp };
+    timing: bool,
+    ops: bool,
+    clock: ProfClock,
+    ns: [6]u64 = @splat(0),
+    layer_ns: u64 = 0,
+    kind_ns: [3]u64 = @splat(0), // ple layer, gdn layers, attn layers
+    op_mark: u64 = 0,
+    op_ns: [6]u64 = @splat(0),
+
+    pub fn init(seq_len: c_int, h: mlx.mlx_array) !Qwen4FwdProf {
+        const env = if (diagEnvOnCached(&qwen4_profile_fwd_env, "QWEN4_PROFILE_FWD")) std.c.getenv("QWEN4_PROFILE_FWD") else null;
+        // `=1`: S 2..16 (verify). `=all`: any S, including decode S=1 and prefill.
+        const all = env != null and env.?[0] == 'a';
+        const timing = env != null and (all or (seq_len >= 2 and seq_len <= 16));
+        var p: Qwen4FwdProf = .{ .timing = timing, .ops = diagEnvOnCached(&qwen4_opcount_env, "QWEN4_OPCOUNT"), .clock = ProfClock.init() };
+        if (p.ops) {
+            moe_gqmv.moe_rows_fused_layers = 0;
+            moe_gqmv.moe_sorted_layers = 0;
+        }
+        if (timing) {
+            try mlx.check(mlx.mlx_array_eval(h));
+            _ = p.clock.lap();
+        }
+        if (p.ops) p.op_mark = mlx.op_count.load(.monotonic);
+        return p;
+    }
+
+    pub fn lap(self: *Qwen4FwdProf, arr: mlx.mlx_array, block: Block) !void {
+        if (self.ops) {
+            const now = mlx.op_count.load(.monotonic);
+            self.op_ns[@backingInt(block)] += now - self.op_mark;
+            self.op_mark = now;
+        }
+        if (!self.timing) return;
+        try mlx.check(mlx.mlx_array_eval(arr));
+        const ns = self.clock.lap();
+        self.ns[@backingInt(block)] += ns;
+        self.layer_ns += ns;
+    }
+
+    pub fn endLayer(self: *Qwen4FwdProf, kind: Block) void {
+        const slot: usize = switch (kind) {
+            .ple => 0,
+            .gdn => 1,
+            else => 2,
+        };
+        self.kind_ns[slot] += self.layer_ns;
+        self.layer_ns = 0;
+    }
+
+    pub fn report(self: *const Qwen4FwdProf, seq_len: c_int, kv: usize, capture: bool, gdn_layers: u32, attn_layers: u32) void {
+        if (self.ops) log.info("[qwen4-ops] S={d} ple {d} hcRead {d} gdn {d} attn {d} hcWrite {d} mlp {d} moeFused {d} moeSorted {d}\n", .{ seq_len, self.op_ns[0], self.op_ns[1], self.op_ns[2], self.op_ns[3], self.op_ns[4], self.op_ns[5], moe_gqmv.moe_rows_fused_layers, moe_gqmv.moe_sorted_layers });
+        if (!self.timing) return;
+        const ms = struct {
+            fn f(n: u64) f64 {
+                return @as(f64, @floatFromInt(n)) / 1e6;
+            }
+        }.f;
+        log.info("[qwen4-prof] S={d} kv={d} capture={} gdn {d:.3} ms ({d} us, {d} layers, {d:.3}/layer) attn {d:.3} ms ({d} us, {d} layers, {d:.3}/layer) ple-layer {d:.3} ms ({d} us)\n", .{
+            seq_len,
+            kv,
+            capture,
+            ms(self.kind_ns[1]),
+            self.kind_ns[1] / 1000,
+            gdn_layers,
+            ms(self.kind_ns[1]) / @as(f64, @floatFromInt(@max(gdn_layers, 1))),
+            ms(self.kind_ns[2]),
+            self.kind_ns[2] / 1000,
+            attn_layers,
+            ms(self.kind_ns[2]) / @as(f64, @floatFromInt(@max(attn_layers, 1))),
+            ms(self.kind_ns[0]),
+            self.kind_ns[0] / 1000,
+        });
+        log.info("[qwen4-prof] blocks (whole forward): ple {d:.3} ms / {d} us  hcRead {d:.3} ms / {d} us  gdn {d:.3} ms / {d} us  attn {d:.3} ms / {d} us  hcWrite {d:.3} ms / {d} us  mlp {d:.3} ms / {d} us\n", .{
+            ms(self.ns[0]), self.ns[0] / 1000,
+            ms(self.ns[1]), self.ns[1] / 1000,
+            ms(self.ns[2]), self.ns[2] / 1000,
+            ms(self.ns[3]), self.ns[3] / 1000,
+            ms(self.ns[4]), self.ns[4] / 1000,
+            ms(self.ns[5]), self.ns[5] / 1000,
+        });
+    }
+};
+
+pub const Qwen4AttnProf = struct {
+    pub const Stage = enum(u2) { indexer, proj, qsa, tail };
+    pub var on: ?bool = null;
+    pub var active = false;
+    pub var clock: ProfClock = undefined;
+    pub var ns: [4]u64 = @splat(0);
+    pub var layers: u32 = 0;
+
+    pub fn sync(arr: mlx.mlx_array) void {
+        if (arr.ctx == null) return;
+        mlx.check(mlx.mlx_array_eval(arr)) catch {};
+    }
+
+    pub fn begin(x: mlx.mlx_array, seq_len: c_int) bool {
+        if (on == null) on = diagEnvOn("SUSHI_PROFILE_ATTN");
+        if (!on.? or seq_len <= 16) return false;
+        sync(x);
+        clock = ProfClock.init();
+        active = true;
+        layers += 1;
+        return true;
+    }
+
+    pub fn lap(arr: mlx.mlx_array, stage: Stage) void {
+        sync(arr);
+        ns[@backingInt(stage)] += clock.lap();
+    }
+
+    pub fn flush(seq_len: c_int, kv: usize) void {
+        if (layers == 0) return;
+        const ms = struct {
+            fn f(n: u64) f64 {
+                return @as(f64, @floatFromInt(n)) / 1e6;
+            }
+        }.f;
+        log.info("[qwen4-attn] S={d} kv={d} layers={d} indexer {d:.3} ms  proj+rope+kv {d:.3} ms  qsa {d:.3} ms  gate+o_proj {d:.3} ms\n", .{ seq_len, kv, layers, ms(ns[0]), ms(ns[1]), ms(ns[2]), ms(ns[3]) });
+        reset();
+    }
+
+    pub fn reset() void {
+        active = false;
+        ns = @splat(0);
+        layers = 0;
+    }
+};

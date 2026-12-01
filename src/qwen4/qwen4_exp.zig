@@ -13,7 +13,7 @@ const std = @import("std");
 const io_util = @import("../io_util.zig");
 const ngram_store = @import("../ngram_store.zig");
 const log = @import("../log.zig");
-const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_common = @import("qwen4_common.zig");
 const trunk_mod = @import("../trunk.zig");
 
 const MASK64: u64 = 0xFFFF_FFFF_FFFF_FFFF;
@@ -993,7 +993,7 @@ const PrefetchPool = struct {
         std.mem.sort(RowRead, refs, {}, RowRead.less);
         const before = self.wide_preads.load(.monotonic);
         const ok = self.dispatch(table, rows, out, refs);
-        if (trunk_mod.diagEnvOnCached(&qwen4_forward.qwen4_profile_fwd_env, "QWEN4_PROFILE_FWD")) {
+        if (trunk_mod.diagEnvOnCached(&qwen4_common.qwen4_profile_fwd_env, "QWEN4_PROFILE_FWD")) {
             log.info("[qwen4-prof] ple reads rows={d} preads={d} rounds=1\n", .{ rows.len, self.wide_preads.load(.monotonic) - before });
         }
         return ok;

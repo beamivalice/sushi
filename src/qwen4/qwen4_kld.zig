@@ -1,7 +1,8 @@
 //! Flash-Next on the offline tools: the names its source checkpoint gives the imatrix, the width of a hidden-capture
 //! row, and the state it sets up once a KLD model is loaded.
 const std = @import("std");
-const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_mtp = @import("qwen4_mtp.zig");
+const qwen4_hc = @import("qwen4_hc.zig");
 const model = @import("../model.zig");
 const imatrix = @import("../imatrix.zig");
 const trunk_mod = @import("../trunk.zig");
@@ -15,8 +16,8 @@ pub fn hiddenCaptureWidth(config: *const model.ModelConfig) usize {
 
 pub fn afterLoad(xfm: *trunk_mod.Trunk, config: model.ModelConfig, kv: trunk_mod.KVQuantConfig) !void {
     _ = config;
-    try qwen4_forward.qwen4MtpApplyKvQuant(xfm, kv);
-    qwen4_forward.compileQwen4Hc(xfm);
+    try qwen4_mtp.qwen4MtpApplyKvQuant(xfm, kv);
+    qwen4_hc.compileQwen4Hc(xfm);
 }
 
 test "a hidden-capture row is the hidden size times every hyper-connection stream" {

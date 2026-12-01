@@ -8,7 +8,7 @@ const trunk_stq = @import("../trunk_stq.zig");
 const mtp_mod = @import("../mtp.zig");
 const model_mod = @import("../model.zig");
 const sushi_exl3 = @import("sushi_exl3");
-const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_attn = @import("qwen4_attn.zig");
 const test_support = @import("../test_support.zig");
 const qwen4_test_support = @import("qwen4_test_support.zig");
 const testing = std.testing;
@@ -390,7 +390,7 @@ test "trunk STQ: a layer stacks the projections that share an input and drops th
     xfm.config.trunk_quant = dec;
     const x = try rand(rnd, &.{ 1, 3, 128 }, 4.0, s);
     defer _ = mlx.mlx_array_free(x);
-    var qkv = (try qwen4_forward.stackedAttnProjections(&xfm, x, &fa)).?;
+    var qkv = (try qwen4_attn.stackedAttnProjections(&xfm, x, &fa)).?;
     defer qkv.deinit();
     const pair = (try xfm.stackedPair(x, dense.gate_up_stack)).?;
     defer for (pair) |a| {
@@ -411,7 +411,7 @@ test "trunk STQ: a layer stacks the projections that share an input and drops th
     // Wider than a stacked launch: nothing is made, and the caller projects each alone.
     const wide = try rand(rnd, &.{ 1, 20, 128 }, 4.0, s);
     defer _ = mlx.mlx_array_free(wide);
-    try testing.expect((try qwen4_forward.stackedAttnProjections(&xfm, wide, &fa)) == null);
+    try testing.expect((try qwen4_attn.stackedAttnProjections(&xfm, wide, &fa)) == null);
 }
 
 test "trunk STQ: a full-attention layer on trellis projections tracks its dense twin at prefill, decode and verify widths" {
@@ -490,7 +490,7 @@ fn attnTwinCase(stacked: bool) !void {
         var outs: [2]mlx.mlx_array = undefined;
         for (slots) |sl| sl.bindPass(@intCast(seq));
         for ([_]*const FullAttnWeights{ &fa_stq, &fa_twin }, slots, &outs) |fa, sl, *o| {
-            o.* = try qwen4_forward.qwen4AttnWith(&xfm, &sl.ctx, x, fa, &sl.entries[0], 0, offset, 0, 1, seq, seq > 1);
+            o.* = try qwen4_attn.qwen4AttnWith(&xfm, &sl.ctx, x, fa, &sl.entries[0], 0, offset, 0, 1, seq, seq > 1);
         }
         defer for (outs) |o| {
             _ = mlx.mlx_array_free(o);

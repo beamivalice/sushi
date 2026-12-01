@@ -9,7 +9,7 @@ const ssm_cache = @import("../ssm_cache.zig");
 const trunk_mod = @import("../trunk.zig");
 const model_mod = @import("../model.zig");
 const mtp_mod = @import("../mtp.zig");
-const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_common = @import("qwen4_common.zig");
 const qwen4_gdn = @import("qwen4_gdn.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
@@ -198,7 +198,7 @@ pub fn reserveFor(
     cache: *KVCache,
     entries: ?[]SSMCacheEntry,
     reach: usize,
-    mtp_live: ?*qwen4_forward.Qwen4MtpLive,
+    mtp_live: ?*qwen4_common.Qwen4MtpLive,
 ) !void {
     const owned = mlx.engine.widePhase();
     defer owned.end();
@@ -336,7 +336,7 @@ pub fn reserveGroupFor(xfm: *Trunk, merged: []SSMCacheEntry, batch_n: usize) !vo
 }
 
 /// Pre-allocates the MTP head's KV layer (`num_hidden_layers`) and QSA capacity buffers up to `reach`.
-pub fn reserveMtpLive(xfm: *Trunk, live: *qwen4_forward.Qwen4MtpLive, reach: usize) !void {
+pub fn reserveMtpLive(xfm: *Trunk, live: *qwen4_common.Qwen4MtpLive, reach: usize) !void {
     const owned = mlx.engine.widePhase();
     defer owned.end();
 

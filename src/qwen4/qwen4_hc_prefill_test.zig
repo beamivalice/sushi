@@ -29,7 +29,7 @@ test "hc prefill: pending write, normalized streams, native inject reduction and
     defer cache.deinit();
     var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator, .cache = cache });
     const q4 = qwen4_state.stateOf(&xfm);
-    @import("qwen4_forward.zig").compileQwen4Hc(&xfm);
+    @import("qwen4_hc.zig").compileQwen4Hc(&xfm);
     defer q4.clearCompiled();
     try testing.expect(q4.compiled_hc_write != null and q4.compiled_hc_mix != null);
     var prng = std.Random.DefaultPrng.init(0x91831);
@@ -64,7 +64,7 @@ test "hc prefill: pending write, normalized streams, native inject reduction and
         try mlx.check(mlx.mlx_astype(&f32_w, w, .float32, s));
         try testing.expect((try hp.norm(s, x, f32_w, iw, eps, b, seq, null)) == null);
         try testing.expect((try hp.mix(s, x, x, b, seq + 1)) == null);
-        const written = (try @import("qwen4_forward.zig").applyClosure(q4.compiled_hc_write, &.{ x, wo, wi })) orelse return error.MissingCompiledHc;
+        const written = (try @import("qwen4_common.zig").applyClosure(q4.compiled_hc_write, &.{ x, wo, wi })) orelse return error.MissingCompiledHc;
         defer _ = mlx.mlx_array_free(written);
         for ([_]bool{ false, true }) |pending| {
             const stream = if (pending) written else x;
@@ -88,7 +88,7 @@ test "hc prefill: pending write, normalized streams, native inject reduction and
             defer _ = mlx.mlx_array_free(raw);
             try mlx.check(mlx.mlx_matmul(&raw, flat, iw, s));
             try testing.expectEqual(@as(f32, 0), try attn256MaxDiff(n.raw_inject, raw, s));
-            const expected = (try @import("qwen4_forward.zig").applyClosure(q4.compiled_hc_mix, &.{ x, normed })) orelse return error.MissingCompiledHc;
+            const expected = (try @import("qwen4_common.zig").applyClosure(q4.compiled_hc_mix, &.{ x, normed })) orelse return error.MissingCompiledHc;
             defer _ = mlx.mlx_array_free(expected);
             const mixed = (try hp.mix(s, x, normed, b, seq)) orelse return error.HcFusedDeclined;
             defer _ = mlx.mlx_array_free(mixed);
