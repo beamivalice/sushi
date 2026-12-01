@@ -177,6 +177,18 @@ pub fn unpackHeader(pkt: *const [packet_words]u32) Header {
     return std.mem.bytesToValue(Header, std.mem.asBytes(pkt[0..Header.words]));
 }
 
+/// Opens the leader's local grouped-verify snapshot before broadcasting `.begin_group` to followers.
+/// `beginVerifyReq` executes no TP collectives, so validating and opening it locally first guarantees
+/// followers never receive `.begin_group` when the leader fails (preventing leaked/desynced follower
+/// verify state or follower loop errors). If broadcasting fails after local open succeeds, `dropLocal`
+/// rolls back the freshly opened leader snapshot without touching any previously open snapshot on
+/// `beginLocal` errors such as `Dsv41VerifyOpen`.
+pub fn beginGroupVerify(ctx: anytype, rows: usize) !void {
+    try ctx.beginLocal(rows);
+    errdefer ctx.dropLocal();
+    try ctx.leadBeginGroup(rows);
+}
+
 test "rpc: packed bcast sends Header+body in 1 round-trip up to inline_words and splits wider overflow" {
     const t = std.testing;
     const Wire = struct {
@@ -250,4 +262,102 @@ test "rpc: packed bcast sends Header+body in 1 round-trip up to inline_words and
     try st.leadWith(.{ .op = @intFromEnum(Op.end) }, &.{}, Wire.send);
     st.seq = 9;
     try t.expectError(error.SushiTpSequence, st.followWith(Wire.recv));
+}
+
+test "rpc: beginGroupVerify suppresses follower broadcast on local error and rolls back on lead error" {
+    const t = std.testing;
+    const Wire = struct {
+        var pkts: [4][packet_words]u32 = undefined;
+        var send_n: usize = 0;
+        var recv_n: usize = 0;
+        var fail_send: bool = false;
+
+        fn reset() void {
+            send_n = 0;
+            recv_n = 0;
+            fail_send = false;
+        }
+        fn send(words: []u32) !void {
+            if (fail_send) return error.TpLost;
+            @memcpy(pkts[send_n][0..words.len], words);
+            send_n += 1;
+        }
+        fn recv(words: []u32) !void {
+            @memcpy(words, pkts[recv_n][0..words.len]);
+            recv_n += 1;
+        }
+    };
+    const Harness = struct {
+        leader_rpc: *StreamState,
+        rid: u64,
+        leader_verify: ?usize = null,
+        max_rows: usize = 8,
+
+        pub fn beginLocal(self: *@This(), rows: usize) !void {
+            if (self.leader_verify != null) return error.Dsv41VerifyOpen;
+            if (rows <= 1) return;
+            if (rows > self.max_rows) return error.Dsv41VerifyTooWide;
+            self.leader_verify = rows;
+        }
+        pub fn dropLocal(self: *@This()) void {
+            self.leader_verify = null;
+        }
+        pub fn leadBeginGroup(self: *@This(), rows: usize) !void {
+            try self.leader_rpc.leadWith(.{
+                .op = @intFromEnum(Op.begin_group),
+                .pos = @truncate(self.rid),
+                .arg = @truncate(self.rid >> 32),
+                .rows = @intCast(rows),
+            }, &.{}, Wire.send);
+        }
+    };
+
+    var leader_rpc: StreamState = .{};
+    var follower_rpc: StreamState = .{};
+    defer {
+        leader_rpc.book.deinit(std.heap.c_allocator);
+        follower_rpc.book.deinit(std.heap.c_allocator);
+    }
+    var h: Harness = .{ .leader_rpc = &leader_rpc, .rid = 0x1234_5678_9abc_def0 };
+    var follower_verify: ?usize = null;
+
+    // 1. Local beginVerifyReq fails (too wide): zero packets sent, follower stays clean.
+    Wire.reset();
+    try t.expectError(error.Dsv41VerifyTooWide, beginGroupVerify(&h, 9));
+    try t.expectEqual(@as(usize, 0), Wire.send_n);
+    try t.expectEqual(@as(?usize, null), h.leader_verify);
+    try t.expectEqual(@as(?usize, null), follower_verify);
+    try t.expectEqual(@as(u32, 0), leader_rpc.seq);
+
+    // 2. Local beginVerifyReq succeeds, then RPC send fails: leader rolls back fresh snapshot,
+    //    and followers receive no .begin_group packet.
+    Wire.reset();
+    Wire.fail_send = true;
+    try t.expectError(error.TpLost, beginGroupVerify(&h, 4));
+    try t.expectEqual(@as(usize, 0), Wire.send_n);
+    try t.expectEqual(@as(?usize, null), h.leader_verify);
+    try t.expectEqual(@as(?usize, null), follower_verify);
+
+    // 3. Normal success: leader opens snapshot first, then broadcasts .begin_group to follower.
+    Wire.reset();
+    leader_rpc.seq = 0;
+    follower_rpc.seq = 0;
+    try beginGroupVerify(&h, 4);
+    try t.expectEqual(@as(?usize, 4), h.leader_verify);
+    try t.expectEqual(@as(usize, 1), Wire.send_n);
+    const call = try follower_rpc.followWith(Wire.recv);
+    defer std.heap.c_allocator.free(call.body);
+    try t.expectEqual(@intFromEnum(Op.begin_group), call.h.op);
+    try t.expectEqual(@as(u32, 4), call.h.rows);
+    const got_rid: u64 = @as(u64, call.h.pos) | (@as(u64, call.h.arg) << 32);
+    try t.expectEqual(h.rid, got_rid);
+    follower_verify = call.h.rows;
+
+    // 4. Local beginVerifyReq fails with Dsv41VerifyOpen: zero packets sent, and the already-open
+    //    leader and follower snapshots remain intact (errdefer must not drop an existing snapshot).
+    Wire.reset();
+    try t.expectError(error.Dsv41VerifyOpen, beginGroupVerify(&h, 2));
+    try t.expectEqual(@as(usize, 0), Wire.send_n);
+    try t.expectEqual(@as(?usize, 4), h.leader_verify);
+    try t.expectEqual(@as(?usize, 4), follower_verify);
 }
