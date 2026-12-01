@@ -293,7 +293,7 @@ fn joinedEngram(sc: *Scope, m: *Model, ps: []const Pass, rows: *JoinedRows, li: 
             if (mlx.engine.isStream(m.s)) try mlx.engine.submit();
             break :blk try e.table.gatherAs(sc.a, ids, m.act, m.s);
         };
-        if (m.pass_fixed) |pf| if (total_tokens <= NARROW_ROWS and pf.engram_rows[ei] != null) {
+        if (m.activePassFixed()) |pf| if (total_tokens <= NARROW_ROWS and pf.engram_rows[ei] != null) {
             defer _ = mlx.mlx_array_free(raw_eng);
             rows.engram_rows[ei] = try store_mod.storeFixed(&pf.engram_rows[ei], raw_eng, pf.engram_cap, m.s);
         } else {
@@ -325,7 +325,7 @@ fn settleLastRows(m: *Model, rows: *JoinedRows) !bool {
     w_mod.settle_site = .settle_last;
     defer w_mod.settle_site = .settle;
     const exact = try moe_mod.settleRecord(m.moeCtx(), &u) orelse return false;
-    if (m.pass_fixed) |pf| {
+    if (m.activePassFixed()) |pf| {
         defer _ = mlx.mlx_array_free(exact);
         const nxt = rows.x_turn ^ 1;
         const fx = try store_mod.storeFixed(&pf.x[nxt], exact, pf.x_cap, dsv41_model.stateStream(m));
@@ -369,10 +369,10 @@ fn passLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Joine
     for (undos[0..n_undo]) |*un| try un.restore();
     for (ps) |*p| p.sh.clearUnpackedAll();
     rows.deinitArrays();
-    if (m.pass_fixed != null and total_rows <= NARROW_ROWS) {
+    if (if (total_rows <= NARROW_ROWS) m.activePassFixed() else null) |pf| {
         const ex_take = exact;
         exact = none;
-        try w_mod.adoptFixedStream(m.pass_fixed.?, &rows.x_turn, &rows.cpre_turn, &rows.x, &rows.pre, ex_take, w_mod.handle(u.pre), dsv41_model.stateStream(m));
+        try w_mod.adoptFixedStream(pf, &rows.x_turn, &rows.cpre_turn, &rows.x, &rows.pre, ex_take, w_mod.handle(u.pre), dsv41_model.stateStream(m));
     } else {
         rows.x = exact;
         exact = none;
@@ -430,11 +430,11 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
         try captureJoinedTargets(&sc, m, ps, segs, li, x, &ev);
     }
     const out = try dsv41_model.block(&sc, m, ps[0].st, li, x, pre, 0, joined, SPAN, null, segs);
-    if (m.pass_fixed != null and dim(out.x, 0) <= NARROW_ROWS) {
-        try w_mod.adoptFixedStream(m.pass_fixed.?, &rows.x_turn, &rows.cpre_turn, &rows.x, &rows.pre, out.x, out.pre, sc.s);
+    if (if (dim(out.x, 0) <= NARROW_ROWS) m.activePassFixed() else null) |pf| {
+        try w_mod.adoptFixedStream(pf, &rows.x_turn, &rows.cpre_turn, &rows.x, &rows.pre, out.x, out.pre, sc.s);
         rows.unresolved = joined.spec;
         joined.spec = null;
-        if (rows.unresolved) |*u| try w_mod.adoptFixedUnresolved(m.pass_fixed, &rows.unres_turn, u, sc.s);
+        if (rows.unresolved) |*u| try w_mod.adoptFixedUnresolved(pf, &rows.unres_turn, u, sc.s);
     } else {
         rows.deinitArrays();
         rows.x = out.x;
@@ -787,6 +787,7 @@ pub fn draftBatch(
 
     if (m.skip_head and !m.vocabSharded()) {
         try evalAll(&.{ x, pre });
+        for (out_drafts[0..n_reqs]) |*d| d.* = .{ .gpa = gpa, .ids = &.{}, .logits = &.{}, .conf = &.{} };
         return;
     }
     const hout = try w_mod.hcCollapse(&sc, x, pre); // [total_b, dim]

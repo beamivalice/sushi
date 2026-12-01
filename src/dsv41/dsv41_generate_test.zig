@@ -1051,7 +1051,10 @@ fn expectAnswer(a: std.mem.Allocator, out: GrammarOutcome) !void {
     const parsed = try std.json.parseFromSlice(std.json.Value, a, out.payload, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
-    try testing.expect(obj.get("a").? == .bool and obj.get("b").? == .integer and obj.count() == 2);
+    const b = obj.get("b").?;
+    // RFC 8259 / JSON Schema "integer" permits `-0`, which `std.json` parses as `.float = -0.0`.
+    const b_int = b == .integer or (b == .float and b.float == 0 and std.math.signbit(b.float));
+    try testing.expect(obj.get("a").? == .bool and b_int and obj.count() == 2);
 }
 const WidthProbe = struct {
     const dsv41_model = @import("dsv41_model.zig");
@@ -4911,6 +4914,7 @@ test "dsv41 engine: each row of a verify, at every width the model accepts, is t
     const ids = fx.prompt(&buf);
     const lead = 20;
     const own_image_id = fx.model().cfg.image_token_id;
+    defer fx.model().cfg.image_token_id = own_image_id;
     for ([_]bool{ false, true }) |emits_image_id| {
         errdefer std.debug.print("an image id emitted: {}\n", .{emits_image_id});
         // No image rows stand behind an id the model emits: it is a plain token to the step and to the verify.
@@ -4947,6 +4951,8 @@ test "dsv41 engine: a prompt's tokens and the logits after them do not depend on
     const fx = try heldStq();
     const m = fx.model();
     // Wider than a decode-width pass, as the release's window is.
+    const own_window = m.cfg.window;
+    defer m.cfg.window = own_window;
     m.cfg.window = 20;
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
@@ -4959,11 +4965,20 @@ test "dsv41 engine: a prompt's tokens and the logits after them do not depend on
     // the one-pass attention kernel does not take, so its attention is the op chain, whose own dense products change
     // kernel with the keys a narrow span holds. The release's kernel is proven cut by cut (`dsv41 fused attention: a
     // row's heads are the same bits in one span and in any two`).
-    const cases = [_]struct { prompt: []const u32, widths: []const usize }{
-        .{ .prompt = long, .widths = &.{ 16384, 8192, 4096, 2048, 1024, 512 } },
-        .{ .prompt = long[0..600], .widths = &.{ 1024, 129, 128, 127, 33 } },
+    // Under INT8 NAX prefill, the served ladder (`16384..512`, all multiples of `SPAN = 256`) preserves every span's
+    // key-window alignment on this 2-head op-chain fixture and matches bit-for-bit; narrower cuts (`33`) shift `w0`
+    // across `p @ kw` K-tiles (1 f32 ULP in the 2-head op chain, which can cross an INT8 rounding midpoint), so the
+    // short `{1024, 129, 128, 127, 33}` ladder is pinned to `int8_prefill_force = false` (matching `dsv41_stream.zig`).
+    const exl3 = @import("sushi_exl3");
+    const Case = struct { prompt: []const u32, widths: []const usize, force_f16: bool };
+    const cases = [_]Case{
+        .{ .prompt = long, .widths = &.{ 16384, 8192, 4096, 2048, 1024, 512 }, .force_f16 = false },
+        .{ .prompt = long[0..600], .widths = &.{ 1024, 129, 128, 127, 33 }, .force_f16 = true },
     };
+    const was_i8 = exl3.kernels.int8_prefill_force;
+    defer exl3.kernels.int8_prefill_force = was_i8;
     for (cases) |case| {
+        exl3.kernels.int8_prefill_force = if (case.force_f16) false else was_i8;
         var want_tokens: std.ArrayList(u32) = .empty;
         defer want_tokens.deinit(a);
         var want_logits: std.ArrayList(f32) = .empty;
@@ -4992,7 +5007,7 @@ test "dsv41 engine: a prompt's tokens and the logits after them do not depend on
             }
             // The bytes were proven on the matrix-unit class (natively and rehearsing an M1 to M4); a real M1 sums this
             // fixture's two-head op chain otherwise at some cuts, which is hardware divergence.
-            if (!@import("sushi_exl3").device.systemChip().contains(.matrix_g17)) continue;
+            if (!exl3.device.systemChip().contains(.matrix_g17)) continue;
             errdefer std.debug.print("a {d}-token prefill cut at {d} rows gives other bytes than one chunk\n", .{ case.prompt.len, width });
             try testing.expectEqualSlices(u32, want_tokens.items, tokens.items);
             try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_logits.items), std.mem.sliceAsBytes(logits));

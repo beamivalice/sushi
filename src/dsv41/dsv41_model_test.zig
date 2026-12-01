@@ -3525,3 +3525,227 @@ test "dsv41 Request.dropState clears pipeDrain error latch on drain_fault and fa
     try testing.expect(req1.state == null);
     try testing.expect(!mlx.errorPending());
 }
+
+test "dsv41 draftBatch with skip_head initializes all out_drafts safely for deinit" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const emb_vals: [8 * 4]f32 = @splat(0);
+    const emb_w = try mlx.newData(&emb_vals, &[_]c_int{ 8, 4 }, .float32);
+    defer _ = mlx.mlx_array_free(emb_w);
+    const m = try testing.allocator.create(Model);
+    m.* = .{
+        .gpa = testing.allocator,
+        .s = s,
+        .cfg = .{
+            .layers = 0,
+            .window = 4,
+            .n_mtp = 0,
+            .dim = 4,
+            .hc_mult = 2,
+            .vocab = 8,
+            .eps = 1e-6,
+            .dspark = .{ .block = 4, .noise_id = 1 },
+        },
+        .on_engine = false,
+        .serves_rows = true,
+        .skip_head = true,
+        .act = .float32,
+        .qat_on = false,
+        .embed = .{ .w = emb_w },
+        .head = .{ .w = none },
+        .norm = none,
+        .layers = &.{},
+        .rope_plain = .{ .freqs = none },
+        .rope_yarn = .{ .freqs = none },
+        .dspark = .{
+            .main_proj = .{ .w = none },
+            .main_norm = none,
+            .norm = none,
+            .markov_embed = none,
+            .markov_head = none,
+            .conf = none,
+            .banks = &.{},
+        },
+    };
+    defer m.deinit();
+
+    var req0: Request = .{ .model = m };
+    defer req0.deinit();
+    req0.state = .{ .gpa = testing.allocator, .n = 2, .layers = try testing.allocator.alloc(LState, 0) };
+    var req1: Request = .{ .model = m };
+    defer req1.deinit();
+    req1.state = .{ .gpa = testing.allocator, .n = 3, .layers = try testing.allocator.alloc(LState, 0) };
+
+    var sentinel = [_]u32{ 42, 43 };
+    var drafts = [2]dsv41_forward.Draft{
+        .{ .gpa = testing.allocator, .ids = &sentinel, .logits = &.{}, .conf = &.{} },
+        .{ .gpa = testing.allocator, .ids = &sentinel, .logits = &.{}, .conf = &.{} },
+    };
+    try dsv41_forward.draftBatch(m, &.{ &req0, &req1 }, &.{ 0, 2 }, &.{ 2, 2 }, .none, &drafts);
+    for (&drafts) |*d| {
+        try testing.expectEqual(@as(usize, 0), d.ids.len);
+        try testing.expectEqual(@as(usize, 0), d.logits.len);
+        try testing.expectEqual(@as(usize, 0), d.conf.len);
+        d.deinit();
+    }
+}
+
+test "dsv41 sharedApply frees trailing output handles when Scope.keep hits OOM" {
+    try mlx.requireGpu();
+    const was_eng = mlx.engine.enabled;
+    defer @import("../test_support.zig").restoreEngine(was_eng);
+    mlx.engine.enabled = true;
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const dec = exl3.format.Decode.tabled(.spec1, .w15);
+    const in_dim: usize = 128;
+    const w0: usize = 128;
+    const w1: usize = 128;
+    const total_out = w0 + w1;
+    const rate_n: usize = 16;
+
+    const words = try testing.allocator.alloc(u16, (in_dim / 16) * (total_out / 16) * rate_n);
+    defer testing.allocator.free(words);
+    @memset(words, 0);
+    const suh_h = try testing.allocator.alloc(u16, 2 * in_dim);
+    defer testing.allocator.free(suh_h);
+    @memset(suh_h, 0);
+    const svh_h = try testing.allocator.alloc(u16, total_out);
+    defer testing.allocator.free(svh_h);
+    @memset(svh_h, 0);
+    const x_h = try testing.allocator.alloc(u16, in_dim);
+    defer testing.allocator.free(x_h);
+    @memset(x_h, 0);
+
+    const tr = try mlx.newData(words.ptr, &[_]c_int{ 1, @intCast(in_dim / 16), @intCast(total_out / 16), @intCast(rate_n) }, .uint16);
+    defer _ = mlx.mlx_array_free(tr);
+    const suh = try mlx.newData(suh_h.ptr, &[_]c_int{ 2, @intCast(in_dim) }, .float16);
+    defer _ = mlx.mlx_array_free(suh);
+    const svh = try mlx.newData(svh_h.ptr, &[_]c_int{ 1, @intCast(total_out) }, .float16);
+    defer _ = mlx.mlx_array_free(svh);
+    const x = try mlx.newData(x_h.ptr, &[_]c_int{ 1, @intCast(in_dim) }, .bfloat16);
+    defer _ = mlx.mlx_array_free(x);
+
+    const sh: exl3.linear.Shared = .{
+        .p = .{ .trellis = tr, .suh = suh, .svh = svh },
+        .cols = .{ 0, @intCast(w0), @intCast(total_out), 0, 0 },
+        .count = 2,
+    };
+
+    try mlx.engine.sync();
+    const used_before = mlx.engine.poolTotal() - mlx.engine.poolFree();
+
+    // FailingAllocator fails on the very first ArrayList growth inside sc.keep(outs[0]), leaving outs[1] to the catch path.
+    var fail = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var sc = Scope.plain(fail.allocator(), es);
+    defer sc.deinit();
+    var outs: [2]A = undefined;
+    try testing.expectError(error.OutOfMemory, w_mod.sharedApply(&sc, sh, dec, x, &outs));
+    try mlx.engine.sync();
+    const used_after = mlx.engine.poolTotal() - mlx.engine.poolFree();
+    try testing.expectEqual(used_before, used_after);
+}
+
+test "dsv41 warmKernelsFor unwinds ownBegin on error and joined forward ignores pass_fixed in wide session mode" {
+    const core = @import("../tensor/core.zig");
+    const dsv41_warm = @import("dsv41_warm.zig");
+    try mlx.requireGpu();
+    const was_eng = mlx.engine.enabled;
+    defer @import("../test_support.zig").restoreEngine(was_eng);
+    mlx.engine.enabled = true;
+    const cpu_s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu_s);
+
+    // 1. warmKernelsFor on_engine error path: own_depth and m.s must unwind cleanly via defer.
+    const es_w = mlx.engine.stream();
+    var emb_w: A = none;
+    defer _ = mlx.mlx_array_free(emb_w);
+    var norm_w: A = none;
+    defer _ = mlx.mlx_array_free(norm_w);
+    {
+        const wscope = mlx.engine.enter(es_w);
+        defer wscope.end();
+        const ev: [8 * 4]f32 = @splat(0);
+        const nv: [4]f32 = @splat(1);
+        emb_w = try mlx.newData(&ev, &[_]c_int{ 8, 4 }, .float32);
+        norm_w = try mlx.newData(&nv, &[_]c_int{4}, .float32);
+    }
+    var fail = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    const m = try testing.allocator.create(Model);
+    m.* = .{
+        .gpa = fail.allocator(),
+        .s = cpu_s,
+        .cfg = .{ .layers = 0, .window = 4, .n_mtp = 0, .dim = 4, .hc_mult = 2, .vocab = 8, .max_pos = 64, .eps = 1e-6 },
+        .on_engine = true,
+        .serves_rows = false,
+        .act = .float32,
+        .qat_on = false,
+        .embed = .{ .w = emb_w },
+        .head = .{ .w = emb_w },
+        .norm = norm_w,
+        .layers = &.{},
+        .rope_plain = .{ .freqs = none },
+        .rope_yarn = .{ .freqs = none },
+    };
+    defer {
+        m.gpa = testing.allocator;
+        m.deinit();
+    }
+    try testing.expectError(error.OutOfMemory, dsv41_warm.warmKernelsFor(m, .all));
+    try testing.expectEqual(@as(u32, 0), m.own_depth);
+    try testing.expectEqual(cpu_s.ctx, m.s.ctx);
+
+    // 2. Joined forward (buildLayerRows) respects activePassFixed() when plan_api.session.mode == .wide:
+    // with DSV41_TINY loaded and m.pass_fixed installed, a joined step under .wide mode must leave pf.x untouched.
+    if (std.c.getenv("DSV41_TINY")) |env_dir| {
+        const dir = std.mem.span(env_dir);
+        const es = mlx.engine.stream();
+        const scope = mlx.engine.enter(es);
+        defer scope.end();
+        const tm = try tinyModel(dir, .{ .on_engine = true }, es);
+        defer tm.deinit();
+        tm.serves_rows = true;
+        var r0: Request = .{ .model = tm };
+        defer r0.deinit();
+        var r1: Request = .{ .model = tm };
+        defer r1.deinit();
+        // Seed both requests with 1 token so they have live KV states before joined extendRows.
+        for ([_]*Request{ &r0, &r1 }, [_]u32{ 1, 2 }) |req, tok| {
+            const fscope = try dsv41_model.enterForward(tm, req);
+            defer fscope.endForward();
+            const seed = try dsv41_model.extend(tm, &.{tok}, .last);
+            defer _ = mlx.mlx_array_free(seed);
+            try mlx.check(mlx.mlx_array_eval(seed));
+        }
+        try tm.makePassFixed(64);
+        const pf = tm.pass_fixed orelse return error.TestUnexpectedResult;
+        const px0 = try mlx.engine.hostWritable(pf.x[0].?);
+        const px1 = try mlx.engine.hostWritable(pf.x[1].?);
+        @memset(px0, 0xA5);
+        @memset(px1, 0xA5);
+        try core.arenaFor(.{ .g = 64 << 20, .h = 4 << 20, .guard = 256 });
+        defer core.arenaRelease() catch {};
+        try core.beginWide();
+        var wide_open = true;
+        errdefer if (wide_open) core.abortWide();
+        {
+            const gs = try exl3.linear.GemmScope.begin();
+            defer gs.end();
+            const out = try dsv41_forward.extendRows(tm, &.{
+                .{ .request = &r0, .ids = &.{3} },
+                .{ .request = &r1, .ids = &.{4} },
+            });
+            defer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_array_eval(out));
+            r0.dropState();
+            r1.dropState();
+        }
+        wide_open = false;
+        try core.endWide();
+        // Neither fixed stream slot may be written during a .wide session.
+        for (px0) |b| try testing.expectEqual(@as(u8, 0xA5), b);
+        for (px1) |b| try testing.expectEqual(@as(u8, 0xA5), b);
+    }
+}

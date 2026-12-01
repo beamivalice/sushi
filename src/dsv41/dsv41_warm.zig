@@ -81,10 +81,12 @@ pub fn warmKernelsFor(m: *Model, scope: WarmScope) !void {
             }
             if (dup) continue;
             const was = if (m.onEngine()) dsv41_model.ownBegin(m) else m.s;
-            try warmBudget(m, w);
-            const chunk = dsv41_model.extend(m, wide[0..w], .last);
-            if (m.onEngine()) dsv41_model.ownEnd(m, was);
-            try warmRun(try chunk);
+            const chunk = blk: {
+                defer if (m.onEngine()) dsv41_model.ownEnd(m, was);
+                try warmBudget(m, w);
+                break :blk try dsv41_model.extend(m, wide[0..w], .last);
+            };
+            try warmRun(chunk);
         }
     }
     if (!m.onEngine() and m.cfg.trunk_dec == null) {
@@ -299,10 +301,12 @@ fn warmOwnBlocks(m: *Model, t1: u32) !void {
     for (ctx, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % c.vocab);
     // The context is a prefill chunk: the engine's where prefill is, as in a request.
     const was = if (m.onEngine()) dsv41_model.ownBegin(m) else m.s;
-    try warmBudget(m, rows);
-    const chunk = dsv41_model.extend(m, ctx, .last);
-    if (m.onEngine()) dsv41_model.ownEnd(m, was);
-    try warmRun(try chunk);
+    const chunk = blk: {
+        defer if (m.onEngine()) dsv41_model.ownEnd(m, was);
+        try warmBudget(m, rows);
+        break :blk try dsv41_model.extend(m, ctx, .last);
+    };
+    try warmRun(chunk);
     // The indexer's kernels are the same under either schedule of the routed chains.
     try warmOwn(m, t1, .queued);
 }

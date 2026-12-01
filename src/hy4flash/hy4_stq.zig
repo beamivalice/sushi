@@ -280,13 +280,15 @@ pub fn load(w: *const model_mod.Weights, base: []const u8, dec: ?exl3.format.Dec
 
 /// Builds an evaluated `[in, in]` BF16 identity matrix once so `decodeDenseWithEye` can reuse it across all layers.
 pub fn makeIdentityBf16(gpa: std.mem.Allocator, s: mlx.mlx_stream, in: usize) !Arr {
+    const host = mlx.engine.enter(s);
+    defer host.end();
     const eye = try gpa.alloc(f32, in * in);
     defer gpa.free(eye);
     @memset(eye, 0);
     for (0..in) |i| eye[i * in + i] = 1;
     var o: Ops = .{ .s = s };
     defer o.deinit();
-    const x = try o.own(mlx.mlx_array_new_data(eye.ptr, &[_]c_int{ @intCast(in), @intCast(in) }, 2, .float32));
+    const x = try o.own(try mlx.newData(eye.ptr, &[_]c_int{ @intCast(in), @intCast(in) }, .float32));
     const out = try o.result(try o.cast(x, .bfloat16));
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_array_eval(out));

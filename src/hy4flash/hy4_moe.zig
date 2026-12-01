@@ -491,7 +491,7 @@ fn moeStqStreamed(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Moe
         for (prepared.remapped, slots) |v, *d| d.* = v;
         var ko: Ops = .{ .s = o.s };
         defer ko.deinit();
-        const pk = try ko.own(mlx.mlx_array_new_data(slots.ptr, &[_]c_int{ shape[0], shape[1] }, 2, .uint32));
+        const pk = try ko.own(try mlx.newData(slots.ptr, &[_]c_int{ shape[0], shape[1] }, .uint32));
         const acc = try o.own(try hy4_stq.routed(ko.s, dec, g.swiglu_limit, rb, lat, pk, r.weights));
         if (pre_async and l + 1 < ctx.config.layers) {
             var keep_acc = mlx.mlx_array_new();
@@ -527,7 +527,7 @@ fn moeStqStreamed(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Moe
         for (prepared.remapped, slots) |v, *d| d.* = v;
         var go: Ops = .{ .s = o.s };
         defer go.deinit();
-        const pk = try go.own(mlx.mlx_array_new_data(slots.ptr, &[_]c_int{ shape[0], shape[1] }, 2, .uint32));
+        const pk = try go.own(try mlx.newData(slots.ptr, &[_]c_int{ shape[0], shape[1] }, .uint32));
         const acc = try o.own(try hy4_stq.routed(o.s, dec, g.swiglu_limit, rb, lat, pk, r.weights));
         const fin = try o.contiguous(try fwd.moeFinishWithShared(o, x, m, g, acc, shared_opt.?, null));
         if (pred_logits) |pl_arr| {
@@ -570,8 +570,8 @@ fn moeStqStreamed(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Moe
         {
             var go: Ops = .{ .s = o.s };
             defer go.deinit();
-            const pk = try go.own(mlx.mlx_array_new_data(slots.ptr, &[_]c_int{ shape[0], shape[1] }, 2, .uint32));
-            const mask = try go.own(mlx.mlx_array_new_data(mask_v.ptr, &[_]c_int{ shape[0], shape[1] }, 2, .float32));
+            const pk = try go.own(try mlx.newData(slots.ptr, &[_]c_int{ shape[0], shape[1] }, .uint32));
+            const mask = try go.own(try mlx.newData(mask_v.ptr, &[_]c_int{ shape[0], shape[1] }, .float32));
             const w = try go.binary(.mul, r.weights, mask);
             var ko: Ops = .{ .s = o.s };
             defer ko.deinit();

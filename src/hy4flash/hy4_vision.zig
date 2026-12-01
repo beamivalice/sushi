@@ -278,6 +278,8 @@ pub const Tower = struct {
     /// The image's prompt rows [rowsOf, out_hidden] f32 from its patches [N, 3·P·P] (the processor's row-major
     /// patches, each one's values in (C, P, P) order), `grid_h` x `grid_w` of them.
     pub fn forward(self: *const Tower, o: *Ops, patches: Arr, grid_h: u32, grid_w: u32, stages: ?*Stages) !Arr {
+        const host = mlx.engine.enter(o.s);
+        defer host.end();
         const v = self.v;
         const n: c_int = @intCast(grid_h * grid_w);
         if (grid_h == 0 or grid_w == 0 or grid_h % v.merge != 0 or grid_w % v.merge != 0) return error.Hy4VisionGrid;
@@ -472,8 +474,8 @@ pub const Tower = struct {
             }
         };
         const ni: c_int = @intCast(n);
-        const ids = try o.own(mlx.mlx_array_new_data(idx.ptr, &[_]c_int{4 * ni}, 1, .uint32));
-        const ws = try o.own(mlx.mlx_array_new_data(wts.ptr, &[_]c_int{ 4, ni, 1 }, 3, .float32));
+        const ids = try o.own(try mlx.newData(idx.ptr, &[_]c_int{4 * ni}, .uint32));
+        const ws = try o.own(try mlx.newData(wts.ptr, &[_]c_int{ 4, ni, 1 }, .float32));
         const rows = try o.reshape(try o.cast(try o.take(self.pos, ids, 0), .float32), &.{ 4, ni, @intCast(self.v.hidden) });
         return o.reduce(try o.binary(.mul, rows, ws), 0, false, false);
     }
