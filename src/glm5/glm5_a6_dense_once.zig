@@ -119,6 +119,10 @@ test "GLM A6 dense once transient bill covers pending four projection layers" {
 test "GLM A6 dense once Linear keeps native bits and declines decode rows" {
     try mlx.requireGpu();
     if (!@import("glm5_model.zig").naxArms()) return error.SkipZigTest;
+    const affine_int8_nax = @import("../affine_int8_nax.zig");
+    const saved_int8 = affine_int8_nax.override;
+    affine_int8_nax.override = false;
+    defer affine_int8_nax.override = saved_int8;
     const s = mlx.gpuStream();
     for (shapes, 0..) |kn, shape| {
         var ops = Ops{ .s = s };

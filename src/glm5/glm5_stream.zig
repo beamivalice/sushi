@@ -93,7 +93,7 @@ pub fn armsReserve(cfg: *const model.ModelConfig, chunk: usize) !u64 {
     const layers = cfg.num_hidden_layers;
     const mla_layers = layers / cfg.full_attention_interval;
     const resident = if (cluster.enabled()) (layers - mla_layers) * cluster.weight_bytes else 0;
-    const scratch = (try @import("glm5_a6_dense_once.zig").transientBudget(chunk, 1)) +
+    const scratch = (try @import("glm5_bill.zig").glm5AffinePrefillTransientBytes(cfg, chunk, 1)) +
         (try @import("glm5_mla_prefill_batch.zig").transientBudget(chunk, 1)) +
         (try @import("glm5_attention_nax_packed.zig").transientBudget(chunk, 1)) +
         (try attention.packedCadenceTransientBudget(chunk, 1)) +

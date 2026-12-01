@@ -121,7 +121,12 @@ pub fn logDflashReady(block_size: u32) void {
 pub fn logLoad(config: *const ModelConfig, kv: trunk_mod.KVQuantConfig, mtp_on: bool, params: anytype) void {
     const latent_bits: u64 = if (kv.isQuant()) kv.bits else 16;
     log.info("[glm] native {s} MLA: {d} latent + {d} pooled-index bytes/token; serial decode\n", .{ if (!kv.isQuant()) "BF16" else if (kv.bits == 6) "kv6" else "kv8", bills.kvBytesPerTokenAtBits(config.kvBytesPerToken(), latent_bits), config.qsaHistoryBytesPerToken() });
-    log.info("[glm] NAX arms {s}\n", .{if (glm5_model.naxArms()) "on: packed sparse and B1/B3 attention, NAX index scores, KDA cluster, A6 dense-once, MLA head batches" else "off: FP32 composite sparse and B1/B3 attention, scalar index scores, staged KDA cluster, affine QMM trunk"});
+    log.info("[glm] NAX arms {s}\n", .{if (!glm5_model.naxArms())
+        "off: FP32 composite sparse and B1/B3 attention, scalar index scores, staged KDA cluster, affine QMM trunk"
+    else if (glm5_model.int8NaxEnabled())
+        "on: packed sparse and B1/B3 attention, NAX index scores, KDA cluster, affine INT8 NAX, MLA head batches"
+    else
+        "on: packed sparse and B1/B3 attention, NAX index scores, KDA cluster, A6 dense-once, MLA head batches"});
     if (mtp_on) log.warn("[glm] MTP head is not integrated with serving; MTP off\n", .{});
     if (params.prefix_cache_capacity > 0 and params.ssm_checkpoint_stride > 0) log.info("[glm] prefix cache: KDA checkpoints every 8192 tokens and at the prompt end (<= {d} held in memory, {d} MiB each)\n", .{ glm5_prefix.checkpointMax(params.ssm_checkpoint_max), config.ssmCheckpointBytes() >> 20 });
 }

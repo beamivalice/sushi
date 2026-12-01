@@ -7,6 +7,8 @@ const bills = @import("../bills.zig");
 const bills_machine = @import("../bills_machine.zig");
 const PinCfg = fixtures.PinCfg;
 const fp8_block = @import("../fp8_block.zig");
+const affine_int8_nax = @import("../affine_int8_nax.zig");
+const glm5_model = @import("glm5_model.zig");
 const glm5_generate = @import("glm5_generate.zig");
 const glm5_prefix = @import("glm5_prefix.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
@@ -24,6 +26,30 @@ fn glmMlaLayersPending(config: *const model_mod.ModelConfig, pending: u32) u32 {
     return most;
 }
 
+/// Transient prefill scratch for GLM's affine trunk projections across `pending` in-flight layers:
+/// zero-copy INT8 quantized-activation scratch when INT8 NAX is active, otherwise the A6 dense-once
+/// BF16 weight expansion budget.
+pub fn glm5AffinePrefillTransientBytes(config: *const model_mod.ModelConfig, rows: usize, pending: usize) !u64 {
+    if (glm5_model.int8NaxEnabled()) {
+        if (config.fp8_block128_trunk or rows < affine_int8_nax.MIN_M or pending == 0) return 0;
+        const r: u64 = rows;
+        const hidden: u64 = config.hidden_size;
+        const q_lora: u64 = config.mla_q_lora_rank;
+        const kda_width: u64 = @as(u64, config.linear_num_value_heads) * config.linear_value_head_dim;
+        const mla_v_width: u64 = @as(u64, config.num_attention_heads) * config.mla_v_head_dim;
+        const attn_out_k = @max(kda_width, mla_v_width);
+        const ffn_down_k = @max(@as(u64, config.intermediate_size), @as(u64, config.moe_intermediate_size));
+        // Per pending layer: shared attn input (x), MLA qr, attn out, shared FFN input (x), FFN down.
+        const per_layer = affine_int8_nax.scratchBytes(r, hidden) +|
+            affine_int8_nax.scratchBytes(r, q_lora) +|
+            affine_int8_nax.scratchBytes(r, attn_out_k) +|
+            affine_int8_nax.scratchBytes(r, hidden) +|
+            affine_int8_nax.scratchBytes(r, ffn_down_k);
+        return std.math.mul(u64, per_layer, pending);
+    }
+    return try @import("glm5_a6_dense_once.zig").transientBudget(rows, pending);
+}
+
 /// Native MLA fuses attention and bounds index scores internally. It stores no
 /// per-head K/V, affine rebuild, QSA score bank or generic SSM checkpoints.
 pub fn glm5TransientBytes(config: *const model_mod.ModelConfig, seq: u64, chunk: u64, kv_bits: u64) u64 {
@@ -38,7 +64,7 @@ pub fn glm5TransientBytes(config: *const model_mod.ModelConfig, seq: u64, chunk:
     const mla_pending = glmMlaLayersPending(config, pending);
     const n = std.math.cast(usize, rows) orelse return std.math.maxInt(u64);
     const quant_scratch: u64 = if (kv_bits < 16) @import("glm5_latent.zig").scratchBytes(config.mla_kv_lora_rank, n, mla_pending, @intCast(kv_bits)) else 0;
-    const native = (@import("glm5_a6_dense_once.zig").transientBudget(n, pending) catch return std.math.maxInt(u64)) +|
+    const native = (glm5AffinePrefillTransientBytes(config, n, pending) catch return std.math.maxInt(u64)) +|
         (@import("glm5_mla_prefill_batch.zig").transientBudget(n, mla_pending) catch return std.math.maxInt(u64)) +|
         (@import("glm5_attention_nax_packed.zig").transientBudget(n, mla_pending) catch return std.math.maxInt(u64)) +|
         (@import("glm5_attention.zig").packedCadenceTransientBudget(n, mla_pending) catch return std.math.maxInt(u64)) +|

@@ -315,3 +315,53 @@ test "a native GLM decode step's regrow, one buffer's old copy and tail, fits wh
     }
     try std.testing.expectEqual(@as(usize, 0), short);
 }
+
+test "GLM affine INT8 NAX transient bill replaces A6 dense-once at 2048 and covers 512" {
+    const t = std.testing;
+    const affine_int8_nax = @import("../affine_int8_nax.zig");
+    const glm5_model = @import("glm5_model.zig");
+    var cfg = try model_mod.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
+    defer cfg.deinit(t.allocator);
+
+    const saved_override = affine_int8_nax.override;
+    const saved_ref = glm5_model.reference_numerics;
+    const saved_teacher = glm5_model.teacher;
+    defer {
+        affine_int8_nax.override = saved_override;
+        glm5_model.reference_numerics = saved_ref;
+        glm5_model.teacher = saved_teacher;
+    }
+    glm5_model.reference_numerics = false;
+    glm5_model.teacher = false;
+
+    const matrix_on = @import("sushi_exl3").device.forceMatrix(true);
+    defer matrix_on.end();
+
+    affine_int8_nax.override = true;
+    const int8_2048 = try glm_bill.glm5AffinePrefillTransientBytes(&cfg, 2048, 2);
+    const int8_512 = try glm_bill.glm5AffinePrefillTransientBytes(&cfg, 512, 2);
+    const int8_128 = try glm_bill.glm5AffinePrefillTransientBytes(&cfg, 128, 2);
+    const total_on_2048 = glm_bill.glm5TransientBytes(&cfg, 5000, 2048, 8);
+
+    affine_int8_nax.override = false;
+    const a6_2048 = try glm_bill.glm5AffinePrefillTransientBytes(&cfg, 2048, 2);
+    const a6_512 = try glm_bill.glm5AffinePrefillTransientBytes(&cfg, 512, 2);
+    const total_off_2048 = glm_bill.glm5TransientBytes(&cfg, 5000, 2048, 8);
+
+    try t.expectEqual(@as(u64, 536_870_912), a6_2048);
+    try t.expectEqual(@as(u64, 0), a6_512);
+    try t.expect(int8_2048 > 0 and int8_2048 < a6_2048);
+    try t.expect(int8_512 > 0 and int8_512 < int8_2048);
+    try t.expectEqual(@as(u64, 0), int8_128);
+    try t.expectEqual(a6_2048 - int8_2048, total_off_2048 - total_on_2048);
+
+    // FP8 trunk skips affine INT8 scratch; non-NAX GPU bills 0 for both arms.
+    affine_int8_nax.override = true;
+    var fp8_cfg = cfg;
+    fp8_cfg.fp8_block128_trunk = true;
+    try t.expectEqual(@as(u64, 0), try glm_bill.glm5AffinePrefillTransientBytes(&fp8_cfg, 2048, 2));
+
+    const matrix_off = @import("sushi_exl3").device.forceMatrix(false);
+    defer matrix_off.end();
+    try t.expectEqual(@as(u64, 0), try glm_bill.glm5AffinePrefillTransientBytes(&cfg, 2048, 2));
+}
