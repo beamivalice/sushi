@@ -900,12 +900,24 @@ pub const KVCache = struct {
                 view.* = mlx.mlx_array_new();
             }
             const bufs = [_]*mlx_pages.InPlace{ &entry.keys, &entry.values, &entry.keys_scales, &entry.keys_biases, &entry.values_scales, &entry.values_biases };
-            // A buffer at a time, each evaluated and its old copy released before the next: kept as free buffers the
-            // old copies held the cache twice until a trim.
-            for (bufs[0..n]) |buf| {
+            // Grow payload buffers one at a time (each evaluated and its old copy released before the next)
+            // so transient peak stays bounded by one payload buffer; batch the 4 tiny scale/bias buffers
+            // (combined <= 1/4 of a single payload buffer) into one eval to halve GPU drains per layer.
+            for (bufs[0..2]) |buf| {
                 const sh = mlx.getShape(buf.array);
                 try growQuantBuf(s, buf, true, false, entry.offset, new_cap, sh[0], sh[1], sh[3], mlx.mlx_array_dtype(buf.array));
                 try mlx.check(mlx.mlx_array_eval(buf.array));
+                try mlx_pages.settleGrown(s);
+            }
+            if (n > 2) {
+                const vec = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(vec);
+                for (bufs[2..n]) |buf| {
+                    const sh = mlx.getShape(buf.array);
+                    try growQuantBuf(s, buf, true, false, entry.offset, new_cap, sh[0], sh[1], sh[3], mlx.mlx_array_dtype(buf.array));
+                    _ = mlx.mlx_vector_array_append_value(vec, buf.array);
+                }
+                try mlx.check(mlx.mlx_eval(vec));
                 try mlx_pages.settleGrown(s);
             }
             kv_cap_buf_grows += 1;
@@ -1049,6 +1061,10 @@ pub const KVCache = struct {
         const group_size: u32 = cfg.group_size;
         const bits: u8 = cfg.bits;
 
+        if (kv_quant.appendAffineApplies(s, new_k, new_v, group_size, bits)) {
+            return self.updateAffineFused(layer, new_k, new_v, s, max_seq, deferred);
+        }
+
         // 1. Free stale views (6 of them — dense + 4 quant scale/bias views).
         // 2. Quantize incoming K/V.
         var new_kq = try kv_quant.quantizeAffine(s, new_k, group_size, bits);
@@ -1065,6 +1081,115 @@ pub const KVCache = struct {
         return self.appendQuantizedMode(layer, new_kq, new_vq, s, max_seq, deferred);
     }
 
+    /// Single-dispatch Cooler fast path for `updateAffine`: quantizes strided `new_k`/`new_v`
+    /// directly into the entry's 6 cache buffers at `entry.offset` (zero contiguous copies,
+    /// zero temporary quantized triples, zero slice_updates).
+    fn updateAffineFused(self: *KVCache, layer: u32, new_k: mlx.mlx_array, new_v: mlx.mlx_array, s: mlx.mlx_stream, max_seq: u32, deferred: bool) !DenseKVView {
+        const entry = &self.entries[layer];
+        const group_size: u32 = self.config.group_size;
+        const bits: u8 = self.config.bits;
+        if (self.swa_ring_window > 0 and max_seq > 0) entry.ringed = true;
+        _ = mlx.mlx_array_free(entry.key_view);
+        _ = mlx.mlx_array_free(entry.value_view);
+        _ = mlx.mlx_array_free(entry.key_scales_view);
+        _ = mlx.mlx_array_free(entry.key_biases_view);
+        _ = mlx.mlx_array_free(entry.value_scales_view);
+        _ = mlx.mlx_array_free(entry.value_biases_view);
+        entry.key_view = mlx.mlx_array_new();
+        entry.value_view = mlx.mlx_array_new();
+        entry.key_scales_view = mlx.mlx_array_new();
+        entry.key_biases_view = mlx.mlx_array_new();
+        entry.value_scales_view = mlx.mlx_array_new();
+        entry.value_biases_view = mlx.mlx_array_new();
+
+        const k_shape = mlx.getShape(new_k);
+        const v_shape = mlx.getShape(new_v);
+        const new_len: usize = @intCast(k_shape[2]);
+        const B = k_shape[0];
+        const heads = k_shape[1];
+        const dt = mlx.mlx_array_dtype(new_k);
+        const gs: c_int = @intCast(group_size);
+        const q_last = kv_quant.packedWords(k_shape[3], bits);
+        const vq_last = kv_quant.packedWords(v_shape[3], bits);
+        const sc_last = @divExact(k_shape[3], gs);
+        const vsc_last = @divExact(v_shape[3], gs);
+
+        const shared = self.copiesSharedRestore(entry, entry.offset + new_len);
+        const will_grow = !entry.initialized or shared or entry.offset + new_len > inPlaceCapacity(entry);
+        if (entry.initialized and entry.shared_view and !will_grow) try cowAffineBuffers(s, entry);
+
+        if (will_grow) {
+            const needed = entry.offset + new_len;
+            const cur_cap = if (entry.initialized and !shared) bufferCapacity(entry.keys.array) else 0;
+            const parts = [_]u64{
+                rowBytes(B, heads, q_last, .uint32), rowBytes(B, heads, vq_last, .uint32),
+                rowBytes(B, heads, sc_last, dt),     rowBytes(B, heads, vsc_last, dt),
+            };
+            const new_cap: c_int = @intCast(try self.grownCapacity(entry, cur_cap, needed, &parts, s));
+            kv_cap_buf_grows += 1;
+            try growQuantBuf(s, &entry.keys, entry.initialized, entry.ringed, entry.offset, new_cap, B, heads, q_last, .uint32);
+            try growQuantBuf(s, &entry.values, entry.initialized, entry.ringed, entry.offset, new_cap, B, heads, vq_last, .uint32);
+            try growQuantBuf(s, &entry.keys_scales, entry.initialized, entry.ringed, entry.offset, new_cap, B, heads, sc_last, dt);
+            try growQuantBuf(s, &entry.keys_biases, entry.initialized, entry.ringed, entry.offset, new_cap, B, heads, sc_last, dt);
+            try growQuantBuf(s, &entry.values_scales, entry.initialized, entry.ringed, entry.offset, new_cap, B, heads, vsc_last, dt);
+            try growQuantBuf(s, &entry.values_biases, entry.initialized, entry.ringed, entry.offset, new_cap, B, heads, vsc_last, dt);
+            entry.initialized = true;
+        }
+        entry.shared_view = false;
+
+        const dsts = [6]mlx.mlx_array{
+            entry.keys.array,
+            entry.keys_scales.array,
+            entry.keys_biases.array,
+            entry.values.array,
+            entry.values_scales.array,
+            entry.values_biases.array,
+        };
+        const exp_last = [6]c_int{ q_last, sc_last, sc_last, vq_last, vsc_last, vsc_last };
+        const exp_dt = [6]mlx.mlx_dtype{ .uint32, dt, dt, .uint32, dt, dt };
+        const dst_cap = bufferCapacity(entry.keys.array);
+        const can_in_place = blk: {
+            if (dst_cap > std.math.maxInt(i32) or entry.offset > dst_cap or new_len > dst_cap - entry.offset) break :blk false;
+            const cap_c: c_int = @intCast(dst_cap);
+            for (dsts, 0..) |d, i| {
+                if (!mlx.engine.isOurs(d) or mlx.mlx_array_ndim(d) != 4 or mlx.mlx_array_dtype(d) != exp_dt[i]) break :blk false;
+                const sh = mlx.getShape(d);
+                if (sh[0] != B or sh[1] != heads or sh[2] != cap_c or sh[3] != exp_last[i]) break :blk false;
+            }
+            break :blk true;
+        };
+        if (can_in_place) {
+            try kv_quant.appendAffineInPlace(s, new_k, new_v, &dsts, entry.offset, dst_cap, group_size, bits);
+        } else {
+            var new_kq = try kv_quant.quantizeAffine(s, new_k, group_size, bits);
+            defer new_kq.deinit();
+            var new_vq = try kv_quant.quantizeAffine(s, new_v, group_size, bits);
+            defer new_vq.deinit();
+            try writeAtOffset(s, &entry.keys, entry.offset, new_kq.q);
+            try writeAtOffset(s, &entry.values, entry.offset, new_vq.q);
+            try writeAtOffset(s, &entry.keys_scales, entry.offset, new_kq.scales);
+            try writeAtOffset(s, &entry.keys_biases, entry.offset, new_kq.biases);
+            try writeAtOffset(s, &entry.values_scales, entry.offset, new_vq.scales);
+            try writeAtOffset(s, &entry.values_biases, entry.offset, new_vq.biases);
+        }
+
+        entry.offset += new_len;
+        if (layer == 0) self.step += new_len;
+        const total: c_int = @intCast(entry.offset);
+        const view_start: c_int = if (max_seq > 0 and entry.offset > max_seq)
+            total - @as(c_int, @intCast(max_seq))
+        else
+            0;
+        try buildSliceView(s, &entry.key_view, entry.keys.array, total, view_start);
+        try buildSliceView(s, &entry.value_view, entry.values.array, total, view_start);
+        try buildSliceView(s, &entry.key_scales_view, entry.keys_scales.array, total, view_start);
+        try buildSliceView(s, &entry.key_biases_view, entry.keys_biases.array, total, view_start);
+        try buildSliceView(s, &entry.value_scales_view, entry.values_scales.array, total, view_start);
+        try buildSliceView(s, &entry.value_biases_view, entry.values_biases.array, total, view_start);
+        const compacted = try self.ringCompact(layer, s);
+        return self.finishAffineMode(entry, compacted, s, deferred);
+    }
+
     /// `update` for rows the caller already quantized with this cache's scheme.
     pub fn appendQuantized(self: *KVCache, layer: u32, new_kq: kv_quant.QuantizedKV, new_vq: kv_quant.QuantizedKV, s: mlx.mlx_stream, max_seq: u32) !DenseKVView {
         return self.appendQuantizedMode(layer, new_kq, new_vq, s, max_seq, false);
@@ -1072,9 +1197,13 @@ pub const KVCache = struct {
 
     fn appendQuantizedMode(self: *KVCache, layer: u32, new_kq: kv_quant.QuantizedKV, new_vq: kv_quant.QuantizedKV, s: mlx.mlx_stream, max_seq: u32, deferred: bool) !DenseKVView {
         const entry = &self.entries[layer];
+        const compacted = try self.writeAffineChunk(layer, new_kq, new_vq, s, max_seq);
+        return self.finishAffineMode(entry, compacted, s, deferred);
+    }
+
+    fn finishAffineMode(self: *KVCache, entry: *KVCacheEntry, compacted: bool, s: mlx.mlx_stream, deferred: bool) !DenseKVView {
         const group_size: u32 = self.config.group_size;
         const bits: u8 = self.config.bits;
-        const compacted = try self.writeAffineChunk(layer, new_kq, new_vq, s, max_seq);
         var trip = [6]mlx.mlx_array{ entry.key_view, entry.key_scales_view, entry.key_biases_view, entry.value_view, entry.value_scales_view, entry.value_biases_view };
         if (compacted) trip = try handOffRingViews(entry, s, 6);
         errdefer if (compacted) for (trip) |a| {
@@ -4308,4 +4437,114 @@ test "the compaction of a ringed arch's sliding layers in a decode step on MLX h
     }
     try testing.expect(compactions > 0);
     try testing.expectEqual(@as(usize, 0), over);
+}
+
+test "KVCache.updateAffineFused: preserves snapshot COW isolation and works on Cooler stream outside enter(s)" {
+    try mlx.requireGpu();
+    const core = @import("tensor/core.zig");
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const ta = testing.allocator;
+
+    const H: c_int = 2;
+    const D: c_int = 128;
+    const cfg = KVQuantConfig.affine(8);
+
+    // Build engine tensors inside an enter scope, then drop the scope before calling KVCache.update
+    // so `updateAffineFused` -> `appendAffineInPlace` must enter `s` itself.
+    const makePair = struct {
+        fn run(st: mlx.mlx_stream, seq: c_int, base: f32) ![2]mlx.mlx_array {
+            const sc = mlx.engine.enter(st);
+            defer sc.end();
+            const n: usize = @intCast(H * seq * D);
+            const kb = try testing.allocator.alloc(f32, n);
+            defer testing.allocator.free(kb);
+            const vb = try testing.allocator.alloc(f32, n);
+            defer testing.allocator.free(vb);
+            for (0..n) |i| {
+                kb[i] = base + @as(f32, @floatFromInt(@as(i32, @intCast(i % 41)) - 20)) * 0.05;
+                vb[i] = -base + @as(f32, @floatFromInt(@as(i32, @intCast((i * 3) % 37)) - 18)) * 0.05;
+            }
+            const k32 = try mlx.newData(kb.ptr, &.{ 1, seq, H, D }, .float32);
+            defer _ = mlx.mlx_array_free(k32);
+            const v32 = try mlx.newData(vb.ptr, &.{ 1, seq, H, D }, .float32);
+            defer _ = mlx.mlx_array_free(v32);
+            var kbf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(kbf);
+            var vbf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(vbf);
+            try mlx.check(mlx.mlx_astype(&kbf, k32, .bfloat16, st));
+            try mlx.check(mlx.mlx_astype(&vbf, v32, .bfloat16, st));
+            const perm = [_]c_int{ 0, 2, 1, 3 };
+            var kt = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(kt);
+            var vt = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(vt);
+            try mlx.check(mlx.mlx_transpose_axes(&kt, kbf, &perm, 4, st));
+            try mlx.check(mlx.mlx_transpose_axes(&vt, vbf, &perm, 4, st));
+            return .{ kt, vt };
+        }
+    }.run;
+
+    const readBytes = struct {
+        fn run(st: mlx.mlx_stream, arr: mlx.mlx_array) ![]u8 {
+            const sc = mlx.engine.enter(st);
+            defer sc.end();
+            var c = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(c);
+            try mlx.check(mlx.mlx_contiguous(&c, arr, false, st));
+            try mlx.check(mlx.mlx_array_eval(c));
+            const nb = mlx.mlx_array_size(c) * mlx.mlx_array_itemsize(c);
+            const ptr: [*]const u8 = @ptrCast(mlx.mlx_array_data_uint8(c) orelse return error.NullData);
+            return testing.allocator.dupe(u8, ptr[0..nb]);
+        }
+    }.run;
+
+    var cache = try KVCache.initWithConfig(ta, 1, cfg);
+    defer cache.deinit();
+    cache.bound(256);
+
+    // 1. Append initial 3 rows OUTSIDE `mlx.engine.enter(s)`.
+    const p1 = try makePair(s, 3, 1.0);
+    defer _ = mlx.mlx_array_free(p1[0]);
+    defer _ = mlx.mlx_array_free(p1[1]);
+    var v1 = try cache.updatePacked(0, p1[0], p1[1], s, 0);
+    v1.deinit();
+
+    // Capture snapshot (refcount-shares the 6 underlying buffers) and record its initial bytes.
+    var snap = try cache.snapshot();
+    defer snap.deinit();
+    const snap_kq_before = try readBytes(s, snap.entries[0].keys.array);
+    defer ta.free(snap_kq_before);
+    const snap_vq_before = try readBytes(s, snap.entries[0].values.array);
+    defer ta.free(snap_vq_before);
+
+    // 2. Append 2 more rows into the same capacity while snapshot holds a ref (must COW via launchInPlace!).
+    const copied0 = core.stats().updates_copied;
+    const p2 = try makePair(s, 2, -2.5);
+    defer _ = mlx.mlx_array_free(p2[0]);
+    defer _ = mlx.mlx_array_free(p2[1]);
+    var v2 = try cache.updatePacked(0, p2[0], p2[1], s, 0);
+    defer v2.deinit();
+    try testing.expect(core.stats().updates_copied > copied0);
+
+    // Snapshot buffers must remain completely unmodified.
+    const snap_kq_after = try readBytes(s, snap.entries[0].keys.array);
+    defer ta.free(snap_kq_after);
+    const snap_vq_after = try readBytes(s, snap.entries[0].values.array);
+    defer ta.free(snap_vq_after);
+    try testing.expectEqualSlices(u8, snap_kq_before, snap_kq_after);
+    try testing.expectEqualSlices(u8, snap_vq_before, snap_vq_after);
+
+    // Live cache now owns private buffers; verify subsequent append runs in-place with 0 copies.
+    const copied1 = core.stats().updates_copied;
+    const p3 = try makePair(s, 1, 0.75);
+    defer _ = mlx.mlx_array_free(p3[0]);
+    defer _ = mlx.mlx_array_free(p3[1]);
+    var v3 = try cache.updatePacked(0, p3[0], p3[1], s, 0);
+    defer v3.deinit();
+    try testing.expectEqual(copied1, core.stats().updates_copied);
+    try testing.expectEqual(@as(usize, 6), cache.seqLen(0));
 }
