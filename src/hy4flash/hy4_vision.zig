@@ -14,7 +14,7 @@ const io_util = @import("../io_util.zig");
 const Arr = mlx.mlx_array;
 
 const eps: f32 = 1e-5;
-pub const attn_query_rows: u32 = 512;
+pub const attn_query_rows: u32 = hy4_config.vision_attn_query_rows;
 
 /// The engine pool's bytes an encode of a `grid_h` x `grid_w` image holds beyond the resident tower, attention by
 /// `attn_rows` query rows; the request's bill adds `bills.BILL_MARGIN_BYTES`. The pool keeps every buffer it made and

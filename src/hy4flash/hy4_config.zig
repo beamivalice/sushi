@@ -18,6 +18,11 @@ pub const default_chunk: u32 = 4096;
 /// Widest speculative verify block whose rows match one-row decode (`@min(hy4_row.max_rows, hy4_absorb.max_rows)`),
 /// mirrored here MLX-free so `hy4_flags` and host tests share the verify cap.
 pub const verify_rows_max: u32 = 8;
+/// Image pixel bounds from the release's processor_config.json and attention chunk width, mirrored here MLX-free so
+/// `hy4_media`, `hy4_vision`, and `hy4_ledger` share one source of truth.
+pub const vision_min_pixels: u32 = 4096;
+pub const vision_max_pixels: u32 = 4194304;
+pub const vision_attn_query_rows: u32 = 512;
 
 pub const LayerKind = enum(u1) { sliding, sparse };
 

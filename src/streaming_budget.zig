@@ -1036,6 +1036,7 @@ pub fn applyStreamingPlan(config: *ModelConfig, plan: StreamingPlan, budget_byte
     config.expert_borrow_bytes = arch_serve.plannedBorrowBytes(config, plan.layout == .exl3_k4, plan.cache.cache_bytes);
     config.expert_vision_tower_bytes = plan.split.vision;
     config.expert_vision_encode_bytes = if (plan.vision.on) plan.vision.encode_bytes else 0;
+    config.keeps_tower = plan.vision.on and config.has_vision;
 }
 
 pub const ExpertCacheResolution = struct {
@@ -1910,6 +1911,140 @@ test "solveMemoryBudgetForPack: unpinned resident arm prices heldPointsBill and 
     const open_room_2048 = ev_2048.breakdown.total_need_bytes -| ev_2048.breakdown.weights_budget_bytes -| margin -| held_pts;
     try testing.expect(open_room_2048 >= warm_2048 +| terms_2048.at(2048));
     try testing.expect(ev_2048.breakdown.total_need_bytes > ev_512.breakdown.total_need_bytes);
+}
+
+test "solveMemoryBudgetForPack: streamed Hy4 fills slabs in place with zero fill peak, matching resident warm floor, and billing capture workspace" {
+    try test_note.needArchs(&.{"hy4flash"});
+    const own = try arch_config.releaseOwn("hy4flash") orelse return error.SkipZigTest;
+    const GiB: u64 = 1 << 30;
+
+    var cfg: ModelConfig = .{
+        .model_type = "hy_v4_flash",
+        .num_hidden_layers = own.layers,
+        .first_k_dense_replace = own.dense_layers,
+        .num_experts = own.experts,
+        .num_experts_per_tok = own.top_k,
+        .hidden_size = own.dim,
+        .intermediate_size = own.dense_inter,
+        .moe_intermediate_size = own.moe_inter,
+        .expert_hidden = own.moe_inter,
+        .num_attention_heads = own.sparse_heads,
+        .num_key_value_heads = own.sparse_heads,
+        .head_dim = own.qkDim(),
+        .max_position_embeddings = own.max_pos,
+        .expert_layout = .exl3_k4,
+        .expert_union_within_cache = true,
+        .stream_mtp_head = true,
+        .has_vision = true,
+        .hy4flash = own,
+        .serve_defaults = arch_config.releaseServeDefaults("hy4flash"),
+    };
+    @import("cooler_side.zig").forTest(&cfg, true);
+
+    // 2.25bpw release pack geometry: ~2.009 MB/expert, 41 MoE layers x 512 experts, 671 KiB union_meta_bytes.
+    const per_expert: u64 = 2_009_000;
+    const layers: u64 = cfg.expertLayerCount();
+    const experts: u64 = cfg.keptExperts();
+    const union_meta: u64 = layers * experts * 32;
+    cfg.expert_shape = .{
+        .union_sets = 1,
+        .union_meta_bytes = union_meta,
+        .all_bytes = layers * experts * per_expert,
+        .pool_bytes = cfg.expertPoolBytes(),
+    };
+    const pack: StreamingPack = .{
+        .streamed = cfg,
+        .split = .{ .trunk = 6_280_000_000, .mtp = 492_000_000, .vision = 933_000_000 },
+        .per_expert = per_expert,
+    };
+
+    const saved_kv = bills_server_state.configured_kv_quant;
+    const saved_ctx = bills_server_state.server_config.max_context_size;
+    const saved_min_chunk = settings_resolve.launch.prefill_chunk_min;
+    defer {
+        bills_server_state.configured_kv_quant = saved_kv;
+        bills_server_state.server_config.max_context_size = saved_ctx;
+        settings_resolve.launch.prefill_chunk_min = saved_min_chunk;
+    }
+    bills_server_state.configured_kv_quant = @import("trunk.zig").KVQuantConfig.engine_default;
+    bills_server_state.server_config.max_context_size = 500_000;
+    settings_resolve.launch.prefill_chunk_min = null;
+
+    // 1. Legacy --ssd-budget-gb 41 plan: raw prefill_peak_bytes is > 3 GB, yet billed expert_fill_peak_bytes is 0,
+    //    loadStagingBytes equals workspace_bytes (union_meta_bytes only), and warmFloorChunkBytes matches resident.
+    const plan_41 = try planFromPack(&pack, 41 * GiB, true);
+    try testing.expect(!plan_41.cache.resident);
+    try testing.expect(plan_41.cache.prefill_peak_bytes > 3_000_000_000);
+    var planned = pack.streamed;
+    applyStreamingPlan(&planned, plan_41, 41 * GiB);
+    try testing.expectEqual(@as(u64, 0), planned.expert_fill_peak_bytes);
+    try testing.expectEqual(union_meta, planned.expert_workspace_bytes);
+    const staging = bills_policy.loadStagingBytes(&planned, planned.expert_fill_peak_bytes, planned.expert_workspace_bytes);
+    try testing.expectEqual(union_meta, staging);
+
+    const resident_weights = plan_41.split.trunk + plan_41.split.mtp + plan_41.split.vision;
+    const req_bytes = bills_mlx.loadRequirementBytes(&planned, resident_weights, true, 0);
+    const warmup_and_ctx = req_bytes -| resident_weights -| planned.expert_cache_bytes;
+    try testing.expectEqual(staging +| planned.expert_bounce_bytes +| bills_mlx.warmNeedBytes(&planned), warmup_and_ctx);
+    // Warmup + bounce + union_meta stays well under 1 GiB (was ~4+ GiB with phantom fill_peak).
+    try testing.expect(warmup_and_ctx < GiB);
+
+    var res_cfg = planned;
+    res_cfg.expert_streaming = false;
+    res_cfg.expert_resident = true;
+    try testing.expectEqual(bills_mlx.warmFloorChunkBytes(&res_cfg), bills_mlx.warmFloorChunkBytes(&planned));
+
+    // 2. Canonical --memory-budget-gb 48 solver:
+    //    - vision=on: keeps_tower is propagated, warmFloorChunkBytes honestly covers the D97 vision encode
+    //      wide+narrow arena (~2.74 GiB measured on release at 9,216 patches, bounded tightly < 3.1 GiB),
+    //      preventing PrefillChunkDoesNotFit at openLedger while still saving the ~3.4 GiB phantom fill_peak.
+    //    - vision=off: keeps_tower is false and warmFloorChunkBytes drops to the text-only chunk-512 floor
+    //      (~1.57 GiB), matching resident text-only and freeing > 1 GiB for additional cached expert slots.
+    const solved_48 = try solveMemoryBudgetForPack(&pack, 48 * GiB, true, 0, true);
+    const ev = switch (solved_48) {
+        .fits => |e| e,
+        .too_small => return error.TestUnexpectedResult,
+    };
+    try testing.expect(!ev.breakdown.resident);
+    try testing.expect(ev.config.keeps_tower);
+    try testing.expectEqual(@as(u64, 0), ev.config.expert_fill_peak_bytes);
+    const warm_vis = bills_mlx.warmFloorChunkBytes(&ev.config);
+    try testing.expect(warm_vis >= 2_792 * (1 << 20));
+    try testing.expect(warm_vis < 3_100 * (1 << 20));
+    try testing.expectEqual(
+        bills_machine.billMarginBytes() +| bills_policy.heldPointsBill(&ev.config) +| warm_vis,
+        ev.breakdown.cooler_bytes,
+    );
+    try testing.expect(ev.breakdown.slots_per_layer >= 380);
+
+    const solved_48_novis = try solveMemoryBudgetForPack(&pack, 48 * GiB, false, 0, true);
+    const ev_novis = switch (solved_48_novis) {
+        .fits => |e| e,
+        .too_small => return error.TestUnexpectedResult,
+    };
+    try testing.expect(!ev_novis.config.keeps_tower);
+    var res_novis = ev_novis.config;
+    res_novis.expert_streaming = false;
+    res_novis.expert_resident = true;
+    const warm_novis = bills_mlx.warmFloorChunkBytes(&ev_novis.config);
+    try testing.expectEqual(bills_mlx.warmFloorChunkBytes(&res_novis), warm_novis);
+    try testing.expect(warm_novis < 1_700 * (1 << 20));
+    try testing.expect(ev.breakdown.cooler_bytes >= ev_novis.breakdown.cooler_bytes + GiB);
+    try testing.expect(ev_novis.breakdown.slots_per_layer > ev.breakdown.slots_per_layer);
+
+    // 3. Offline layer-major capture disables union_within_cache: loadStagingBytes honestly bills the full union workspace.
+    var cap_pack = pack;
+    cap_pack.streamed.expert_union_within_cache = false;
+    const cap_plan = try planFromPack(&cap_pack, 20 * GiB, false);
+    var cap_cfg = cap_pack.streamed;
+    applyStreamingPlan(&cap_cfg, cap_plan, 20 * GiB);
+    try testing.expectEqual(@as(u64, 0), cap_cfg.expert_fill_peak_bytes);
+    const expected_union: u64 = experts * per_expert + union_meta;
+    try testing.expectEqual(expected_union, cap_cfg.expert_workspace_bytes);
+    try testing.expectEqual(
+        expected_union,
+        bills_policy.loadStagingBytes(&cap_cfg, cap_cfg.expert_fill_peak_bytes, cap_cfg.expert_workspace_bytes),
+    );
 }
 
 test "bill pin: the machine-limit arithmetic" {

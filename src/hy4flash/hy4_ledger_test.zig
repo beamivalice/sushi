@@ -941,3 +941,93 @@ test "hy4 ledger: restoreEnd resets a taken deep seat on lookup miss before drop
     try testing.expectEqual(@as(u64, 0), m.seats[0].req.residentBytes());
     try testing.expect(l.committed() <= l.budget());
 }
+
+test "hy4 ledger: streamed STQ fills slabs in place with zero expert_fill_peak_bytes and engine held bytes match the ledger after load and requests (HY4_STQ_TINY)" {
+    hy4_held.releaseHeld();
+    try contract.servedOn("hy4flash", &.{"HY4_STQ_TINY"}, struct {
+        fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            const io = std.Io.Threaded.global_single_threaded.io();
+            const streaming_budget = @import("../streaming_budget.zig");
+            const expert_plan = @import("../expert_plan.zig");
+
+            var ld: Load = undefined;
+            try ld.prepare(C, dir, true);
+            var pre_load_cfg = true;
+            defer if (pre_load_cfg) ld.config.deinit(a);
+            const split = try @import("hy4_load.zig").streamedSplit(io, a, dir, &ld.config);
+            const layout = try expert_plan.quant.streamingLayoutOfDir(a, io, ld.config.model_type, dir, @intCast(ld.config.num_hidden_layers), ld.config.expertGeometry().first_moe_layer);
+            const bill = try expert_plan.expertBillFor(a, dir, ld.config.expertGeometry(), layout);
+            // Force a genuinely streamed cache (< all 8 experts: 5 slots/layer) so the engine allocates
+            // zero union workspace and fills preallocated rate-group slabs in place across multi-group routes.
+            var streamed_shape = bill.shape;
+            streamed_shape.all_bytes = 0;
+            ld.config.expert_shape = streamed_shape;
+            const cache = try expert_plan.cachePlanBytesForGeometry(750_000, ld.config.expertGeometry(), bill.expert_bytes);
+            try testing.expect(!cache.resident);
+            try testing.expect(cache.slots_per_layer >= 2 and cache.slots_per_layer < ld.config.keptExperts());
+            try testing.expect(cache.prefill_peak_bytes > 0);
+            const plan: streaming_budget.StreamingPlan = .{
+                .layout = layout,
+                .split = split,
+                .resolved = .{ .cache_bytes = cache.cache_bytes, .ledger = null },
+                .cache = cache,
+                .vision = .{},
+            };
+            streaming_budget.applyStreamingPlan(&ld.config, plan, 0);
+            try testing.expectEqual(@as(u64, 0), ld.config.expert_fill_peak_bytes);
+            try testing.expectEqual(
+                ld.config.expert_workspace_bytes,
+                bills_policy.loadStagingBytes(&ld.config, ld.config.expert_fill_peak_bytes, ld.config.expert_workspace_bytes),
+            );
+            var res_probe = ld.config;
+            res_probe.expert_streaming = false;
+            res_probe.expert_resident = true;
+            try testing.expectEqual(bills_mlx.warmFloorChunkBytes(&res_probe), bills_mlx.warmFloorChunkBytes(&ld.config));
+
+            pre_load_cfg = false;
+            try ld.loadServed(dir);
+            defer _ = ld.close();
+            const engine = ld.xfm.arch_state.hy4flash.model.?.experts orelse return error.TestUnexpectedResult;
+            try testing.expect(engine.slotsPerLayer() < ld.config.keptExperts());
+            try testing.expectEqual(@as(usize, 0), engine.grouped_union.len);
+            const l = ld.config.static_ledger orelse return error.TestUnexpectedResult;
+            try testing.expect(l.of(.slots) > 0);
+            try testing.expect(l.committed() <= l.budget());
+            try expectLinesHeld(l, ld.before, "after streamed STQ load");
+
+            var sv: Served = undefined;
+            try sv.init(&ld, dir);
+            defer sv.deinit();
+            const prompt = ids[0..@min(ids.len, 40)];
+            for (0..2) |i| {
+                _ = try sv.requestToCleanup(prompt[0 .. prompt.len - i * 7], 8, false);
+                try testing.expectEqual(@as(u64, 0), l.of(.state));
+                try testing.expect(l.committed() <= l.budget());
+                try expectLinesHeld(l, ld.before, "after streamed STQ request");
+            }
+        }
+    }.run);
+}
+
+test "hy4 ledger: visionEncodeArenaFloor and warmFloorChunkBytes bound the live measured D97 encode arena (HY4_BF16_TINY)" {
+    try mlx.requireGpu();
+    const s = try hy4_held.acquire(.bf16_vision);
+    const m = s.ld.xfm.arch_state.hy4flash.model.?;
+    const p = m.plans.?;
+    try testing.expect(s.ld.config.keeps_tower);
+    try testing.expect(p.encode.scratch > 0);
+    const hy4_ledger = @import("hy4_ledger.zig");
+    const hy4_plan = @import("hy4_plan.zig");
+    const encode_arena = p.billedArenaBytesWith(p.encode);
+    const chunk512_arena = p.billedArenaBytesWith(try hy4_plan.regionAt(m, p, 512));
+    const floor = hy4_ledger.visionEncodeArenaFloor(&s.ld.config);
+    const warm_floor = bills_mlx.warmFloorChunkBytes(&s.ld.config);
+    errdefer std.debug.print("tiny vision arena: encode_arena={d} B (p.encode scratch={d} host={d}, narrow={d}), chunk512_arena={d} B, floor={d} B, warm_floor={d} B\n", .{ encode_arena, p.encode.scratch, p.encode.host, p.host.narrowBytes(), chunk512_arena, floor, warm_floor });
+    try testing.expect(floor >= encode_arena);
+    try testing.expect(warm_floor >= chunk512_arena);
+    // Turning vision off drops the vision encode floor cleanly to zero.
+    var no_vis = s.ld.config;
+    no_vis.keeps_tower = false;
+    try testing.expectEqual(@as(u64, 0), hy4_ledger.visionEncodeArenaFloor(&no_vis));
+}

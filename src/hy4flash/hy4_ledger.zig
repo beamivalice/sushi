@@ -12,6 +12,8 @@ const bills_server_state = @import("../server_state.zig");
 const hy4_config = @import("hy4_config.zig");
 const hy4_kv = @import("hy4_kv.zig");
 const pool_class = @import("../tensor/pool_class.zig");
+const plan_region = @import("../tensor/plan/plan_region.zig");
+const vision_common = @import("../vision_common.zig");
 
 pub const Terms = ledger.RequestTerms;
 
@@ -175,6 +177,84 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
         .points = pointsBytes(&c, kv_bits, holds),
         .copy_cap = checkpointCap(config, chunk),
     };
+}
+
+fn affineLinearBytes(v: hy4_config.Vision, rows: u64, in_w: u64, out_w: u64) u64 {
+    const partials: u64 = if (v.quant) |q|
+        if (in_w % q.group == 0)
+            @import("../tensor/quantized.zig").partialsBytesMost(@intCast(rows), @intCast(out_w), @intCast(in_w), q.group, bf16b)
+        else
+            0
+    else
+        0;
+    return 2 *| rows *| in_w +| 10 *| rows *| out_w +| 4 *| out_w +| partials;
+}
+
+/// Pre-load closed-form D97 arena bound (wide scratch + host ring x 2 + narrow floor) for Hy4's vision tower
+/// (`hy4_vision.Tower.forward`) over `n` patches. Unlike `hy4_vision.encodeHeldBytes` (which sums non-overlapping
+/// size-class peaks on a pool), D97 first-fit regions coalesce freed stage/chunk buffers (`eo`, `co`, `bo`) so the
+/// peak is the largest single live stage plus D97 wide headroom (`plan_region.withWideHeadroom`) and host upload ring.
+pub fn encodeArenaBytes(c: *const hy4_config.Config, v: hy4_config.Vision, n: u64) u64 {
+    if (n == 0) return 0;
+    const d: u64 = v.hidden;
+    const inter: u64 = v.inter;
+    const h: u64 = v.heads;
+    const feat: u64 = 3 *| @as(u64, v.patch) *| v.patch;
+    const m: u64 = @max(v.merge, 1);
+    const cells: u64 = n / (m *| m);
+    const dm: u64 = d *| m *| m;
+    const out: u64 = v.out_hidden;
+    // Host ring upload: f32 patches [n, 3*P*P] + bilinear position taps (idx + weights, 32 B/patch).
+    const host_raw = 4 *| n *| feat +| 32 *| n;
+    // Stage 1: patch embedding + bilinear position table (`eo`).
+    const s_embed = affineLinearBytes(v, n, feat, d) +| 48 *| n *| d;
+    // Stage 2: transformer block (`bo`, while `x` stays live outside `bo` and `patches` stays live in `encodeHost`).
+    const rows = @min(@as(u64, hy4_config.vision_attn_query_rows), n);
+    const s_attn_prefix = 4 *| n *| d +| (4 *| n *| d +| 8 *| d) +| 3 *| affineLinearBytes(v, n, d, d) +| 4 *| n *| d;
+    const s_block_attn = s_attn_prefix +| 12 *| h *| rows *| n;
+    const s_block_mlp = s_attn_prefix +|
+        (if (n > rows) 4 *| n *| d else 0) +|
+        4 *| n *| d +|
+        affineLinearBytes(v, n, d, d) +| 4 *| n *| d +|
+        4 *| n *| d +| 8 *| d +|
+        affineLinearBytes(v, n, d, inter) +| 28 *| n *| inter +|
+        affineLinearBytes(v, n, inter, d) +| 4 *| n *| d;
+    // Stage 3: RMSNorm + 2x2 merger MLP + newline column.
+    const rows_max = 2 *| cells;
+    const s_merger = 12 *| n *| d +|
+        affineLinearBytes(v, cells, 4 *| d, dm) +| 28 *| cells *| dm +|
+        affineLinearBytes(v, cells, dm, out) +| 8 *| rows_max *| out;
+
+    const raw_scratch = @max(@max(s_embed, s_block_attn), @max(s_block_mlp, s_merger)) +| 4 *| n *| feat;
+    // First-fit placement slack (+1/16) before D97 wide headroom (`plan_region.withWideHeadroom`).
+    const padded_scratch = raw_scratch +| (raw_scratch +| 15) / 16;
+    const wide = plan_region.withWideHeadroom(.{ .scratch = padded_scratch, .host = host_raw }, plan_region.default_alignment);
+    const wide_bytes = wide.scratch +| 2 *| wide.host;
+    // Own per-model narrow arena alongside the shared wide arena (vocab-dominated logits/sample buffers:
+    // ~91 MiB on HY4_BF16_TINY and ~106 MiB on release at vocab=120,832, bounded at 128 MiB).
+    const narrow_floor: u64 = @min(@as(u64, 128 << 20), @as(u64, c.vocab) *| 1152);
+    return wide_bytes +| narrow_floor;
+}
+
+/// Pre-load D97 arena floor contributed by Hy4's vision tower when `config.keeps_tower` is set; 0 when vision is off.
+/// Hy4's D97 arena is sized to `wide_need.max(p.encode)` (`hy4_plan.zig`) while per-request `hy4_media.mediaBill`
+/// prices only the output `Media` + host pixel upload; without this floor, `warmFloorChunkBytes` (text chunk 512)
+/// under-bills a vision-enabled load's arena and causes `--memory-budget-gb` to over-allocate expert slots.
+pub fn visionEncodeArenaFloor(config: *const model_mod.ModelConfig) u64 {
+    if (!config.keeps_tower) return 0;
+    const c = config.hy4flash orelse return 0;
+    const v = c.vision orelse return 0;
+    const max_px = vision_common.effectivePixelBounds(hy4_config.vision_min_pixels, hy4_config.vision_max_pixels).max;
+    const patches: u64 = max_px / @max(@as(u64, v.patch) *| v.patch, 1);
+    return encodeArenaBytes(&c, v, patches);
+}
+
+/// Pre-load chunk transient hook (`bills_mlx.chunkCostLending` -> `warmChunkPeakBytes` / `warmFloorChunkBytes`):
+/// combines the text prefill transient with `visionEncodeArenaFloor` when the vision tower is kept (`keeps_tower`).
+pub fn chunkTransientAt(config: *const model_mod.ModelConfig, kv_bits: u64, width: u64, kv_len: u64) ?u64 {
+    if (config.hy4flash == null) return null;
+    const text = bills_mlx.prefillTransientReserveAtKv(config, kv_bits, width, kv_len);
+    return @max(text, visionEncodeArenaFloor(config));
 }
 
 const testing = std.testing;
@@ -425,4 +505,35 @@ test "hy4 bill: a joining load's logits pair is billed at the joined cap, a one-
     const row: usize = @intCast(@as(u64, c.vocab) * f32b);
     const want = 2 * (pool_class.poolBytes(@as(usize, @intCast(joined)) * row) - pool_class.poolBytes(@as(usize, @intCast(verify)) * row));
     try testing.expectEqual(@as(u64, want), v.fixed - one.fixed);
+}
+
+test "hy4 bill: visionEncodeArenaFloor and chunkTransientAt price the D97 encode arena only when keeps_tower is set" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var config = try model_mod.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
+    defer config.deinit(a);
+    config.cooler.for_test = true;
+    const MiB: u64 = 1 << 20;
+
+    // Off when keeps_tower is false: chunkTransientAt matches prefillTransientReserveAtKv directly.
+    config.keeps_tower = false;
+    try testing.expectEqual(@as(u64, 0), visionEncodeArenaFloor(&config));
+    try testing.expectEqual(
+        bills_mlx.prefillTransientReserveAtKv(&config, 8, 512, 0),
+        chunkTransientAt(&config, 8, 512, 0).?,
+    );
+
+    // On when keeps_tower is true: bounds the measured release D97 encode arena (~2,789-2,805 MiB) tightly (< 3.1 GiB),
+    // identically for BF16 and affine q8 vision towers, and dominates chunk-512 text while yielding to wider chunks.
+    config.keeps_tower = true;
+    const floor_bf16 = visionEncodeArenaFloor(&config);
+    try testing.expect(floor_bf16 >= 2_792 * MiB);
+    try testing.expect(floor_bf16 < 3_100 * MiB);
+    try testing.expectEqual(floor_bf16, chunkTransientAt(&config, 8, 512, 0).?);
+    try testing.expect(chunkTransientAt(&config, 8, 4096, 0).? > floor_bf16);
+
+    var q8_cfg = config;
+    q8_cfg.hy4flash.?.vision.?.quant = .{ .bits = 8, .group = 128 };
+    try testing.expectEqual(floor_bf16, visionEncodeArenaFloor(&q8_cfg));
+    try testing.expectEqual(@as(u64, 0), encodeArenaBytes(&config.hy4flash.?, config.hy4flash.?.vision.?, 0));
 }
