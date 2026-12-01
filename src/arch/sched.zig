@@ -141,6 +141,70 @@ pub const CoolerRows = struct {
     note: ?[]const u8 = null,
 };
 
+/// An arch-explicit decode row cap below the hardware joined-row ceiling (`hwJoinedRowsMax`), with the reason.
+pub const RowCapOverride = struct {
+    rows: usize,
+    why: []const u8,
+};
+
+/// Hardware ceiling on joined decode rows where each row keeps its one-row step's bytes:
+/// 16 with matrix units (NAX), 8 without (SIMD).
+pub fn hwJoinedRowsMax() usize {
+    return @intCast(@import("sushi_exl3").project_rows.rowsMax(.{ .exact = true, .wide = true }));
+}
+
+/// Maximum joined decode rows for a streamed Cooler load whose expert cache holds `slots` experts per layer:
+/// requires at least `2 * top_k` slots so >= 2 concurrent rows fit in one cache working set without intra-tick
+/// eviction, capped at `min(hw_max, slots / top_k)`. Tighter caches (`slots < 2 * top_k` or unset) stay exclusive (1 row).
+pub fn streamedRowsCap(experts: usize, top_k: usize, slots: usize, hw_max: usize) usize {
+    if (experts == 0 or top_k == 0 or hw_max <= 1) return 1;
+    const by_slots = slots / top_k;
+    if (by_slots < 2) return 1;
+    return @min(hw_max, by_slots);
+}
+
+/// Inputs to `joinedCoolerRows`: the single row-width & streamed-cap policy for Cooler loads that join decode rows.
+pub const JoinedRowsSpec = struct {
+    expert_resident: bool,
+    experts: usize,
+    top_k: usize,
+    cache_slots: usize,
+    on_engine: bool,
+    width_exact: bool = true,
+    width_exact_why: []const u8 = "",
+    override: ?RowCapOverride = null,
+    resident_note: ?[]const u8 = null,
+    streamed_note: ?[]const u8 = null,
+    streamed_why: []const u8,
+    mlx_why: []const u8,
+};
+
+/// Shared row-width & streamed-cap policy for Cooler loads that join concurrent decode rows.
+pub fn joinedCoolerRows(spec: JoinedRowsSpec) CoolerRows {
+    const hw_max = hwJoinedRowsMax();
+    const hw = if (spec.override) |ov| @min(hw_max, ov.rows) else hw_max;
+    const stream_cap = if (!spec.expert_resident)
+        streamedRowsCap(spec.experts, spec.top_k, spec.cache_slots, hw_max)
+    else
+        hw_max;
+    if (!spec.expert_resident and stream_cap <= 1) return .{ .rows = 1, .why = spec.streamed_why };
+    if (!spec.on_engine) return .{ .rows = 1, .why = spec.mlx_why };
+    if (!spec.width_exact) return .{ .rows = 1, .why = spec.width_exact_why };
+    if (hw <= 1) return .{ .rows = 1, .why = if (spec.override) |ov| ov.why else spec.mlx_why };
+    return .{
+        .rows = if (!spec.expert_resident) @min(stream_cap, hw) else hw,
+        .note = if (!spec.expert_resident) spec.streamed_note else spec.resident_note,
+    };
+}
+
+/// An arch's explicit decode row-cap override below `hwJoinedRowsMax()`, if it declares one.
+pub fn rowCapOverride(config: *const ModelConfig) ?RowCapOverride {
+    const tag = tagOfConfig(config) orelse return null;
+    return switch (tag) {
+        inline else => |t| if (comptime has(t, "row_cap_override")) S(t).row_cap_override else null,
+    };
+}
+
 const no_cooler_rows = "its arch declares no Cooler rows";
 
 /// The rows of a Cooler load of `config`. An arch with Sushi Cooler declares them (a compile error otherwise,
@@ -636,7 +700,7 @@ pub fn flushResident(entry: *model_registry.LoadedModel, why: []const u8) void {
 }
 
 const known_hooks = [_][]const u8{
-    "facts",                     "batches",            "rowCap",               "modelBatches",          "padsBatch",        "batchArm",
+    "facts",                     "batches",            "rowCap",               "row_cap_override",      "modelBatches",     "padsBatch",        "batchArm",
     "readyToBatch",              "coolerRows",         "sampleJoinedRows",     "observeBatchedTick",    "batchedForward",   "rowsForward",      "plannerObservesPlainRows",
     "tickClass",                 "mtpGroupable",       "initRequest",          "checkKvQuant",          "coldLoadBill",     "modelStateBytes",
     "parkedStateBytes",          "releaseParked",      "commitsAtCull",        "prepareCommit",         "publishLive",      "commitOwn",
@@ -682,7 +746,7 @@ test "an unclaimed config has no facts, batches nothing and caps no rows" {
 
 test "batching per model type: what batches, and the rows one forward carries" {
     const Row = struct { model_type: []const u8, batches: bool, cap: ?usize };
-    const qwen4_cap: ?usize = @intCast(@import("sushi_exl3").project_rows.rowsMax(.{ .exact = true, .wide = true }));
+    const qwen4_cap: ?usize = hwJoinedRowsMax();
     const rows = [_]Row{
         .{ .model_type = "qwen4_exp", .batches = true, .cap = qwen4_cap },
         .{ .model_type = "mimo_v2", .batches = true, .cap = 4 },
@@ -818,4 +882,180 @@ test "a slot's own request state is billed, released and culled with no config t
     try std.testing.expect(commitsAtCull(&slot));
     releaseState(&slot);
     try std.testing.expectEqual(@as(usize, 0), slot.request.?.as(.glm5).?.offset);
+}
+
+test "row-width policy: hwJoinedRowsMax matches matrix-unit capability" {
+    const exl3 = @import("sushi_exl3");
+    try std.testing.expectEqual(@as(usize, @intCast(exl3.project_rows.rowsMax(.{ .exact = true, .wide = true }))), hwJoinedRowsMax());
+    {
+        const scope = exl3.device.forceMatrix(false);
+        defer scope.end();
+        try std.testing.expectEqual(@as(usize, 8), hwJoinedRowsMax());
+    }
+    const scope = exl3.device.forceMatrix(true);
+    defer scope.end();
+    try std.testing.expectEqual(@as(usize, 16), hwJoinedRowsMax());
+}
+
+test "row-width policy: streamedRowsCap bounds streamed caches across edge cases" {
+    // Zero experts, zero top_k, or hw_max <= 1 always stay exclusive (1 row).
+    try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(0, 8, 128, 16));
+    try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(384, 0, 128, 16));
+    try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(384, 8, 128, 0));
+    try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(384, 8, 128, 1));
+    // Unset or tighter than 2 * top_k stays exclusive (1 row).
+    try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(384, 8, 0, 16));
+    try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(384, 8, 15, 16));
+    try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(8, 2, 3, 16));
+    try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(512, 16, 31, 16));
+    // At 2 * top_k and above, scales as floor(slots / top_k) up to hw_max.
+    try std.testing.expectEqual(@as(usize, 2), streamedRowsCap(384, 8, 16, 16));
+    try std.testing.expectEqual(@as(usize, 2), streamedRowsCap(8, 2, 4, 16));
+    try std.testing.expectEqual(@as(usize, 3), streamedRowsCap(8, 2, 6, 16));
+    try std.testing.expectEqual(@as(usize, 2), streamedRowsCap(512, 16, 32, 16));
+    try std.testing.expectEqual(@as(usize, 8), streamedRowsCap(384, 8, 64, 16));
+    try std.testing.expectEqual(@as(usize, 16), streamedRowsCap(384, 8, 128, 16));
+    // Past hw_max * top_k, clamps to hw_max.
+    try std.testing.expectEqual(@as(usize, 16), streamedRowsCap(384, 8, 262, 16));
+    try std.testing.expectEqual(@as(usize, 8), streamedRowsCap(384, 8, 262, 8));
+    try std.testing.expectEqual(@as(usize, 4), streamedRowsCap(384, 8, 128, 4));
+}
+
+test "row-width policy: joinedCoolerRows handles residency, cache cap, side, exactness, and overrides" {
+    const hw = hwJoinedRowsMax();
+    const base: JoinedRowsSpec = .{
+        .expert_resident = true,
+        .experts = 384,
+        .top_k = 6,
+        .cache_slots = 0,
+        .on_engine = true,
+        .width_exact = true,
+        .width_exact_why = "non-exact layout",
+        .resident_note = "resident note",
+        .streamed_note = "streamed note",
+        .streamed_why = "streamed tight",
+        .mlx_why = "runs on MLX",
+    };
+
+    // Resident on engine, width-exact -> full hardware ceiling with resident note.
+    const resident = joinedCoolerRows(base);
+    try std.testing.expectEqual(hw, resident.rows);
+    try std.testing.expect(resident.why == null);
+    try std.testing.expectEqualStrings("resident note", resident.note.?);
+
+    // Non-engine load -> 1 row with mlx_why.
+    var off_engine = base;
+    off_engine.on_engine = false;
+    const mlx_res = joinedCoolerRows(off_engine);
+    try std.testing.expectEqual(@as(usize, 1), mlx_res.rows);
+    try std.testing.expectEqualStrings("runs on MLX", mlx_res.why.?);
+    try std.testing.expect(mlx_res.note == null);
+
+    // Non-width-exact load -> 1 row with width_exact_why.
+    var non_exact = base;
+    non_exact.width_exact = false;
+    const ne_res = joinedCoolerRows(non_exact);
+    try std.testing.expectEqual(@as(usize, 1), ne_res.rows);
+    try std.testing.expectEqualStrings("non-exact layout", ne_res.why.?);
+    try std.testing.expect(ne_res.note == null);
+
+    // Streamed tight (< 2 * top_k) -> 1 row with streamed_why even when off-engine.
+    var tight = base;
+    tight.expert_resident = false;
+    tight.cache_slots = 11;
+    tight.on_engine = false;
+    const tight_res = joinedCoolerRows(tight);
+    try std.testing.expectEqual(@as(usize, 1), tight_res.rows);
+    try std.testing.expectEqualStrings("streamed tight", tight_res.why.?);
+
+    // Streamed roomy on engine -> min(hw, slots / top_k) with streamed_note.
+    var roomy = base;
+    roomy.expert_resident = false;
+    roomy.cache_slots = 48;
+    const roomy_res = joinedCoolerRows(roomy);
+    try std.testing.expectEqual(@min(hw, @as(usize, 8)), roomy_res.rows);
+    try std.testing.expect(roomy_res.why == null);
+    try std.testing.expectEqualStrings("streamed note", roomy_res.note.?);
+
+    // Streamed roomy off engine -> 1 row with mlx_why.
+    var roomy_mlx = roomy;
+    roomy_mlx.on_engine = false;
+    try std.testing.expectEqualStrings("runs on MLX", joinedCoolerRows(roomy_mlx).why.?);
+
+    // Streamed roomy non-exact -> 1 row with width_exact_why.
+    var roomy_ne = roomy;
+    roomy_ne.width_exact = false;
+    try std.testing.expectEqualStrings("non-exact layout", joinedCoolerRows(roomy_ne).why.?);
+
+    // Explicit RowCapOverride below hwJoinedRowsMax caps both resident and streamed roomy loads.
+    var capped = base;
+    capped.override = .{ .rows = 4, .why = "4-row tile cap" };
+    const capped_res = joinedCoolerRows(capped);
+    try std.testing.expectEqual(@as(usize, 4), capped_res.rows);
+    try std.testing.expect(capped_res.why == null);
+    try std.testing.expectEqualStrings("resident note", capped_res.note.?);
+
+    var capped_streamed = roomy;
+    capped_streamed.override = .{ .rows = 4, .why = "4-row tile cap" };
+    try std.testing.expectEqual(@as(usize, 4), joinedCoolerRows(capped_streamed).rows);
+    capped_streamed.cache_slots = 18;
+    try std.testing.expectEqual(@as(usize, 3), joinedCoolerRows(capped_streamed).rows);
+
+    // Explicit RowCapOverride <= 1 forces 1 row and surfaces override.why on engine/exact loads,
+    // while keeping on_engine/width_exact precedence symmetric across resident and streamed roomy loads.
+    for ([_]usize{ 0, 1 }) |ov_rows| {
+        for ([_]bool{ true, false }) |resident_flag| {
+            var cap_one = base;
+            cap_one.expert_resident = resident_flag;
+            cap_one.cache_slots = if (resident_flag) 0 else 96;
+            cap_one.override = .{ .rows = ov_rows, .why = "serial only" };
+            const cap_one_res = joinedCoolerRows(cap_one);
+            try std.testing.expectEqual(@as(usize, 1), cap_one_res.rows);
+            try std.testing.expectEqualStrings("serial only", cap_one_res.why.?);
+            try std.testing.expect(cap_one_res.note == null);
+
+            var cap_one_mlx = cap_one;
+            cap_one_mlx.on_engine = false;
+            const cap_one_mlx_res = joinedCoolerRows(cap_one_mlx);
+            try std.testing.expectEqual(@as(usize, 1), cap_one_mlx_res.rows);
+            try std.testing.expectEqualStrings("runs on MLX", cap_one_mlx_res.why.?);
+
+            var cap_one_ne = cap_one;
+            cap_one_ne.width_exact = false;
+            const cap_one_ne_res = joinedCoolerRows(cap_one_ne);
+            try std.testing.expectEqual(@as(usize, 1), cap_one_ne_res.rows);
+            try std.testing.expectEqualStrings("non-exact layout", cap_one_ne_res.why.?);
+        }
+    }
+}
+
+test "row-width policy: every arch row_cap_override names a positive cap and non-empty reason" {
+    inline for (comptime std.meta.tags(Tag)) |t| {
+        if (comptime has(t, "row_cap_override")) {
+            const ov: RowCapOverride = S(t).row_cap_override;
+            try std.testing.expect(ov.rows >= 1);
+            try std.testing.expect(ov.why.len > 0);
+        }
+    }
+    const Case = struct { model_type: []const u8, override_rows: ?usize };
+    const cases = [_]Case{
+        .{ .model_type = "glm5_next", .override_rows = 4 },
+        .{ .model_type = "mimo_v2", .override_rows = 4 },
+        .{ .model_type = "qwen4_exp", .override_rows = null },
+        .{ .model_type = "deepseek_v41", .override_rows = null },
+        .{ .model_type = "hy_v4_flash", .override_rows = null },
+        .{ .model_type = "mistral", .override_rows = null },
+    };
+    for (cases) |c| {
+        if (registry.ofModelType(c.model_type) == null and model.isServedArch(c.model_type)) continue;
+        const cfg = ModelConfig{ .model_type = c.model_type };
+        const ov = rowCapOverride(&cfg);
+        if (c.override_rows) |want| {
+            try std.testing.expect(ov != null);
+            try std.testing.expectEqual(want, ov.?.rows);
+            try std.testing.expect(ov.?.why.len > 0);
+        } else {
+            try std.testing.expect(ov == null);
+        }
+    }
 }

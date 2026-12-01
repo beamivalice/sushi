@@ -37,23 +37,20 @@ pub fn facts(config: *const ModelConfig) sched.Facts {
 }
 
 pub fn coolerRows(config: *const ModelConfig) sched.CoolerRows {
-    if (!config.expert_resident) {
-        const cap = if (config.dsv41) |c| dsv41_config.streamedRowsCap(c.experts, c.top_k, config.expert_cache_slots, joinedRowsMax()) else 1;
-        if (cap <= 1) return .{ .rows = 1, .why = "its routed experts stream from SSD (the expert cache is one request's working set)" };
-        if (!@import("../cooler_side.zig").onEngine(config)) return .{ .rows = 1, .why = "its decode runs on MLX" };
-        if (config.dsv41) |c| if (!c.widthExactLayout()) return .{ .rows = 1, .why = "its FP8 trunk or FP4 experts give a row other bytes beside other rows" };
-        return .{ .rows = cap, .note = "streamed expert cache holds >= 2 * top_k slots/layer; joined rows amortize dense trunk and coalesce SSD fills" };
-    }
-    // Rows are Sushi Cooler's: the user's opt-out to MLX keeps the one-request decode it had.
-    if (!@import("../cooler_side.zig").onEngine(config)) return .{ .rows = 1, .why = "its decode runs on MLX" };
-    if (config.dsv41) |c| if (!c.widthExactLayout()) return .{ .rows = 1, .why = "its FP8 trunk or FP4 experts give a row other bytes beside other rows" };
-    return .{ .rows = joinedRowsMax(), .note = "steps run the exact arm (+~0.6 ms a step on NAX); a conversation's state stays live for its next turn" };
-}
-
-/// The rows a joined forward carries with each row its one-row step's bytes (`Model.maxJoinedRows`): 16 with matrix
-/// units, 8 without.
-fn joinedRowsMax() usize {
-    return @intCast(@import("sushi_exl3").project_rows.rowsMax(.{ .exact = true, .wide = true }));
+    const c = config.dsv41;
+    return sched.joinedCoolerRows(.{
+        .expert_resident = config.expert_resident,
+        .experts = if (c) |d| d.experts else 0,
+        .top_k = if (c) |d| d.top_k else 0,
+        .cache_slots = config.expert_cache_slots,
+        .on_engine = @import("../cooler_side.zig").onEngine(config),
+        .width_exact = if (c) |d| d.widthExactLayout() else true,
+        .width_exact_why = "its FP8 trunk or FP4 experts give a row other bytes beside other rows",
+        .resident_note = "steps run the exact arm (+~0.6 ms a step on NAX); a conversation's state stays live for its next turn",
+        .streamed_note = "streamed expert cache holds >= 2 * top_k slots/layer; joined rows amortize dense trunk and coalesce SSD fills",
+        .streamed_why = "its routed experts stream from SSD (the expert cache is one request's working set)",
+        .mlx_why = "its decode runs on MLX",
+    });
 }
 
 /// The rows the load joins; 1 for a streamed load.
@@ -1491,26 +1488,26 @@ test "a DeepSeek slot with no DSpark round ticks alone or joins as plain, and tw
 }
 
 test "streamed DeepSeek coolerRows joins rows when the expert cache holds at least 2 * top_k slots per layer" {
-    try std.testing.expectEqual(@as(usize, 1), dsv41_config.streamedRowsCap(384, 8, 0, 16));
-    try std.testing.expectEqual(@as(usize, 1), dsv41_config.streamedRowsCap(384, 8, 15, 16));
-    try std.testing.expectEqual(@as(usize, 2), dsv41_config.streamedRowsCap(384, 8, 16, 16));
-    try std.testing.expectEqual(@as(usize, 8), dsv41_config.streamedRowsCap(384, 8, 64, 16));
-    try std.testing.expectEqual(@as(usize, 16), dsv41_config.streamedRowsCap(384, 8, 128, 16));
-    try std.testing.expectEqual(@as(usize, 16), dsv41_config.streamedRowsCap(384, 8, 262, 16));
-    try std.testing.expectEqual(@as(usize, 2), dsv41_config.streamedRowsCap(8, 2, 4, 16));
-    try std.testing.expectEqual(@as(usize, 3), dsv41_config.streamedRowsCap(8, 2, 6, 16));
-    try std.testing.expectEqual(@as(usize, 1), dsv41_config.streamedRowsCap(8, 2, 3, 16));
+    try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(384, 8, 0, 16));
+    try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(384, 8, 15, 16));
+    try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(384, 8, 16, 16));
+    try std.testing.expectEqual(@as(usize, 8), sched.streamedRowsCap(384, 8, 64, 16));
+    try std.testing.expectEqual(@as(usize, 16), sched.streamedRowsCap(384, 8, 128, 16));
+    try std.testing.expectEqual(@as(usize, 16), sched.streamedRowsCap(384, 8, 262, 16));
+    try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(8, 2, 4, 16));
+    try std.testing.expectEqual(@as(usize, 3), sched.streamedRowsCap(8, 2, 6, 16));
+    try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(8, 2, 3, 16));
     var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .cooler = .{ .for_test = true }};
     cfg.dsv41 = try dsv41_config.releaseStqForTest();
     // Unset or tight streamed cache (< 2 * top_k; release top_k == 6) stays exclusive (1 row).
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&cfg).rows);
     cfg.expert_cache_slots = 11;
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&cfg).rows);
-    // >= 2 * top_k slots unlocks joined rows capped at min(joinedRowsMax, slots / top_k) on Cooler, still refused on MLX.
+    // >= 2 * top_k slots unlocks joined rows capped at min(hwJoinedRowsMax, slots / top_k) on Cooler, still refused on MLX.
     cfg.expert_cache_slots = 48;
-    try std.testing.expectEqual(@min(joinedRowsMax(), @as(usize, 8)), coolerRows(&cfg).rows);
+    try std.testing.expectEqual(@min(sched.hwJoinedRowsMax(), @as(usize, 8)), coolerRows(&cfg).rows);
     cfg.expert_cache_slots = 96;
-    try std.testing.expectEqual(joinedRowsMax(), coolerRows(&cfg).rows);
+    try std.testing.expectEqual(sched.hwJoinedRowsMax(), coolerRows(&cfg).rows);
     try std.testing.expect(batches(&cfg));
     cfg.cooler.for_test = false;
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&cfg).rows);

@@ -23,8 +23,13 @@ pub fn batches(config: *const ModelConfig) bool {
     return mimo_config.supportsBatchedDecode(config);
 }
 
+pub const row_cap_override: sched.RowCapOverride = .{
+    .rows = 4,
+    .why = "MiMo MLX batched decode uses 1..4-row direct GEMV and affine-rows kernels",
+};
+
 pub fn rowCap(config: *const ModelConfig) ?usize {
-    return if (mimo_config.supportsBatchedDecode(config)) 4 else null;
+    return if (mimo_config.supportsBatchedDecode(config)) row_cap_override.rows else null;
 }
 
 pub fn modelBatches(xfm: *const Trunk) bool {

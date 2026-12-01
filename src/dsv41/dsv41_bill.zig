@@ -9,6 +9,7 @@ const kv_disk_cache = @import("../kv_disk_cache.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const ledger = @import("../ledger.zig");
 const pool_class = @import("../tensor/pool_class.zig");
+const sched = @import("../arch/sched.zig");
 const Room = @import("../kv_cache.zig").Room;
 
 pub const Terms = ledger.RequestTerms;
@@ -67,7 +68,7 @@ pub fn commitBytes(config: *const model_mod.ModelConfig, prompt_len: usize, max_
     // Every Cooler load that joins rows (resident or cache-generous streamed, exact layout only) gives each concurrent
     // request its own decode state, which admission must bill. Matches `dsv41_sched.coolerRows`.
     if (!@import("../cooler_side.zig").onEngine(config) or !c.widthExactLayout()) return null;
-    const joins = config.expert_resident or dsv41_config.streamedRowsCap(c.experts, c.top_k, config.expert_cache_slots, 2) > 1;
+    const joins = config.expert_resident or sched.streamedRowsCap(c.experts, c.top_k, config.expert_cache_slots, 2) > 1;
     if (!joins) return null;
     return c.stateReservedBytes(true, @as(u64, prompt_len) +| max_tokens) +| c.stateFixedBytes(config.drafterOn());
 }
@@ -183,9 +184,9 @@ pub fn parkedBytes(config: *const model_mod.ModelConfig, engine_free: u64) u64 {
 fn coolerJoinedMax(config: *const model_mod.ModelConfig) u64 {
     const c = config.dsv41 orelse return 1;
     if (!@import("../cooler_side.zig").onEngine(config) or !c.widthExactLayout()) return 1;
-    const hw_max: usize = @intCast(@import("sushi_exl3").project_rows.rowsMax(.{ .exact = true, .wide = true }));
+    const hw_max = sched.hwJoinedRowsMax();
     if (config.expert_resident) return hw_max;
-    return dsv41_config.streamedRowsCap(c.experts, c.top_k, config.expert_cache_slots, hw_max);
+    return sched.streamedRowsCap(c.experts, c.top_k, config.expert_cache_slots, hw_max);
 }
 
 /// Request terms on the static ledger for DeepSeek-V4.1 (`bills.ledgerArch`).

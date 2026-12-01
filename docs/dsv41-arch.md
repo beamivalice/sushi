@@ -12,7 +12,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-expert-streaming](
 - It serves `deepseek_v41` from the ORIGINAL checkpoint (`config.json`, `model-*.safetensors`, the index). Text in,
   text out; a fully resident Cooler load joins up to `maxJoinedRows` (16 on NAX, 8 on SIMD) requests as rows of one
   decode forward, and a streamed Cooler load whose expert cache holds at least `2 * top_k` slots per layer
-  (`dsv41_config.streamedRowsCap`) joins up to `min(maxJoinedRows, slots / top_k)` requests so one tick fits in the
+  (`arch/sched.streamedRowsCap`) joins up to `min(maxJoinedRows, slots / top_k)` requests so one tick fits in the
   cache without intra-tick eviction; tighter streamed budgets and MLX opt-out loads serve one request at a time
   (`ownsModuleDecodeState`, [below](#prefix-cache)). Joined decode shares batched hyper-connections, projections,
   Engram gathers (inline `RowCache.tryReadCached` fast path when hot), fused per-row RoPE + KV-ring updates
@@ -1251,7 +1251,7 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
   the rows for everything but the attention, which runs per request over its own state, the hc split's ride on its
   slice. A row is its request's one-row step bit for bit: the `.rows` arm is exact and wide, a load that joins rows
   steps one row on the exact arm too (`serves_rows`), and a forward joins at most `joinedRows` (`maxJoinedRows` on resident
-  loads, or `dsv41_config.streamedRowsCap` on streamed Cooler loads with `>= 2 * top_k` cached slots per layer). Both
+  loads, or `arch/sched.streamedRowsCap` on streamed Cooler loads with `>= 2 * top_k` cached slots per layer). Both
   resident and qualifying streamed Cooler loads must be width-exact (`Config.widthExactLayout`, `Model.widthExact`): the
   release's FP8/FP4 layout and tighter streamed caches serve one row.
   The warm runs one `.rows` forward at every width the load joins (`warmOwnRows`, 2 to `maxJoinedRows`): past 8 rows
@@ -1308,7 +1308,7 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
 - **A resident or qualifying streamed Cooler load joins rows** (`dsv41_sched.coolerRows`, on Sushi Cooler only, so the
   legacy MLX opt-out — cut in 2.0 — keeps one request at a time): when the expert plan holds every routed expert
   (`ModelConfig.expert_resident`, from `CachePlan.resident`; only an STQ pack's rate-grouped store can), or when a
-  streamed STQ load holds at least `2 * top_k` slots per layer (`dsv41_config.streamedRowsCap > 1`, fitting a joined
+  streamed STQ load holds at least `2 * top_k` slots per layer (`arch/sched.streamedRowsCap > 1`, fitting a joined
   tick in one cache working set without intra-tick eviction), one forward carries up to `joinedRows` requests
   (up to `maxJoinedRows`: 16 with matrix units, 8 without; or `min(maxJoinedRows, slots / top_k)` streamed), each its
   solo step's bytes, and every one-row step takes the exact arm; tighter streamed caches stay at 1. The load
