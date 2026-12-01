@@ -444,7 +444,7 @@ test "a request a non-Sushi bill refuses for its max_tokens names the max_tokens
     server_state.server_config.max_context_size = 1_048_576;
     server_state.configured_mtp = null;
     var cfg = fixtures.qwen4RequestTestConfig();
-    cfg.num_key_value_heads = 64;
+    cfg.num_key_value_heads = 256;
     try t.expect(!model_mod.usesSushiQuantMemoryBill(&cfg));
     var prompt: [64]u32 = undefined;
     for (&prompt, 0..) |*p, i| p.* = @intCast(i + 10);
@@ -482,7 +482,7 @@ test "a request whose max_tokens alone does not fit is refused on the connection
     var cfg = fixtures.qwen4RequestTestConfig();
     cfg.expert_layout = .exl3_k4;
     cfg.cooler.for_test = true;
-    cfg.num_key_value_heads = 64;
+    cfg.num_key_value_heads = 256;
     var prompt: [64]u32 = undefined;
     for (&prompt, 0..) |*p, i| p.* = @intCast(i + 10);
     const asked: u32 = 1_000_000;
@@ -512,7 +512,7 @@ test "admission: a prompt that fits once the running requests finish waits in th
     var cfg = fixtures.qwen4RequestTestConfig();
     cfg.expert_layout = .exl3_k4;
     cfg.cooler.for_test = true;
-    cfg.num_key_value_heads = 64;
+    cfg.num_key_value_heads = 256;
     var prompt: [64]u32 = undefined;
     for (&prompt, 0..) |*p, i| p.* = @intCast(i + 10);
 

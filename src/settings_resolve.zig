@@ -8,6 +8,7 @@ const arch_sched = @import("arch/sched.zig");
 const cooler_side = @import("cooler_side.zig");
 const sched_policy = @import("sched_policy.zig");
 const prefill_plan = @import("prefill_plan.zig");
+const status = @import("status.zig");
 
 /// Where a load's value for one key came from. A request's own field outranks all of them.
 pub const Source = enum { flag, model_settings, default };
@@ -66,16 +67,35 @@ pub const ChunkBounds = struct {
     min_from_file: bool = false,
 };
 
-/// The widest chunk a model's prefill runs when no bound names its max: the static bill's own default (Hy4's 4096),
-/// else the widest ladder rung at or below the width the arch starts its prefill at.
-pub fn defaultChunkMax(config: *const model_mod.ModelConfig) u32 {
+/// Physical RAM at or above which static-bill Cooler loads widen their default chunk toward the arch's start width.
+pub const wide_default_chunk_min_ram_bytes: u64 = 384 * (@as(u64, 1) << 30);
+
+fn snapStaticChunkRung(width: u32) u32 {
+    for (static_chunk_rungs) |r| if (r <= width) return r;
+    return static_chunk_rungs[static_chunk_rungs.len - 1];
+}
+
+/// The widest chunk a model's prefill runs when no bound names its max, for a host with `total_mem_bytes` of RAM:
+/// on static-bill Cooler loads, the arch's static default (widened up to `min(staticChunkMax, prefillStartWidth)` on
+/// `>= 384 GiB` hosts); otherwise the widest ladder rung at or below `prefillStartWidth`.
+pub fn defaultChunkMaxForMem(config: *const model_mod.ModelConfig, total_mem_bytes: u64) u32 {
     if (arch_config.hasLedgerTerms(config) and cooler_side.onEngine(config)) {
         const widest = arch_config.staticChunkMax(config);
-        if (widest != 0) return arch_config.staticChunkDefault(config);
+        if (widest != 0) {
+            const base = arch_config.staticChunkDefault(config);
+            const target = if (total_mem_bytes >= wide_default_chunk_min_ram_bytes)
+                @min(widest, @max(base, config.prefillStartWidth()))
+            else
+                base;
+            return snapStaticChunkRung(target);
+        }
     }
-    const start = config.prefillStartWidth();
-    for (static_chunk_rungs) |r| if (r <= start) return r;
-    return static_chunk_rungs[static_chunk_rungs.len - 1];
+    return snapStaticChunkRung(config.prefillStartWidth());
+}
+
+/// `defaultChunkMaxForMem` for this host's physical RAM.
+pub fn defaultChunkMax(config: *const model_mod.ModelConfig) u32 {
+    return defaultChunkMaxForMem(config, status.getTotalMemBytes());
 }
 
 /// An omitted `--prefill-chunk-min`: the narrowest rung, never above the max.
@@ -308,4 +328,71 @@ test "settings precedence: the chunk bounds are flag > file > the model's defaul
     try testing.expectEqual(@as(u32, 4096), picked.max);
     try testing.expectEqual(@as(u32, 1024), picked.min);
     try testing.expect(picked.max_given and picked.min_given);
+}
+
+test "defaultChunkMaxForMem widens static-bill Cooler defaults on >= 384 GiB hosts and leaves <= 256 GiB unchanged" {
+    const GiB: u64 = 1 << 30;
+    if (arch_config.ofConfigType("deepseek_v41") != null) {
+        var dsv41 = model_mod.ModelConfig{ .model_type = "deepseek_v41" };
+        cooler_side.forTest(&dsv41, true);
+        try testing.expect(cooler_side.onEngine(&dsv41));
+        try testing.expectEqual(@as(u32, 2048), defaultChunkMaxForMem(&dsv41, 0));
+        try testing.expectEqual(@as(u32, 2048), defaultChunkMaxForMem(&dsv41, 128 * GiB));
+        try testing.expectEqual(@as(u32, 2048), defaultChunkMaxForMem(&dsv41, 256 * GiB));
+        try testing.expectEqual(@as(u32, 2048), defaultChunkMaxForMem(&dsv41, 384 * GiB - 1));
+        try testing.expectEqual(@as(u32, 8192), defaultChunkMaxForMem(&dsv41, 384 * GiB));
+        try testing.expectEqual(@as(u32, 8192), defaultChunkMaxForMem(&dsv41, 512 * GiB));
+        const saved_mem = status.total_mem_override;
+        defer status.total_mem_override = saved_mem;
+        status.total_mem_override = 256 * GiB;
+        try testing.expectEqual(@as(u32, 2048), defaultChunkMax(&dsv41));
+        status.total_mem_override = 512 * GiB;
+        try testing.expectEqual(@as(u32, 8192), defaultChunkMax(&dsv41));
+        // Off-Cooler legacy MLX keeps the arch's start width regardless of RAM.
+        cooler_side.forTest(&dsv41, false);
+        try testing.expect(!cooler_side.onEngine(&dsv41));
+        try testing.expectEqual(@as(u32, 8192), defaultChunkMaxForMem(&dsv41, 256 * GiB));
+        try testing.expectEqual(@as(u32, 8192), defaultChunkMaxForMem(&dsv41, 512 * GiB));
+    }
+    if (arch_config.ofConfigType("hy_v4_flash") != null) {
+        const hy4 = model_mod.ModelConfig{ .model_type = "hy_v4_flash" };
+        try testing.expect(cooler_side.onEngine(&hy4));
+        try testing.expectEqual(@as(u32, 4096), defaultChunkMaxForMem(&hy4, 128 * GiB));
+        try testing.expectEqual(@as(u32, 4096), defaultChunkMaxForMem(&hy4, 256 * GiB));
+        try testing.expectEqual(@as(u32, 4096), defaultChunkMaxForMem(&hy4, 384 * GiB));
+        try testing.expectEqual(@as(u32, 4096), defaultChunkMaxForMem(&hy4, 512 * GiB));
+    }
+    if (arch_config.ofConfigType("qwen4_exp") != null) {
+        var qwen4 = model_mod.ModelConfig{
+            .model_type = "qwen4_exp",
+            .expert_layout = .exl3_k4,
+            .expert_quant_codebook = .spec1,
+        };
+        cooler_side.forTest(&qwen4, true);
+        try testing.expect(cooler_side.onEngine(&qwen4));
+        try testing.expectEqual(@as(u32, 4096), defaultChunkMaxForMem(&qwen4, 128 * GiB));
+        try testing.expectEqual(@as(u32, 4096), defaultChunkMaxForMem(&qwen4, 256 * GiB));
+        try testing.expectEqual(@as(u32, 4096), defaultChunkMaxForMem(&qwen4, 384 * GiB));
+        try testing.expectEqual(@as(u32, 4096), defaultChunkMaxForMem(&qwen4, 512 * GiB));
+    }
+}
+
+test "snapStaticChunkRung snaps every width down to a valid static_chunk_rungs entry" {
+    const cases = [_]struct { width: u32, want: u32 }{
+        .{ .width = 0, .want = 512 },
+        .{ .width = 511, .want = 512 },
+        .{ .width = 512, .want = 512 },
+        .{ .width = 1023, .want = 512 },
+        .{ .width = 1024, .want = 1024 },
+        .{ .width = 3000, .want = 2048 },
+        .{ .width = 6000, .want = 4096 },
+        .{ .width = 8192, .want = 8192 },
+        .{ .width = 16384, .want = 8192 },
+        .{ .width = std.math.maxInt(u32), .want = 8192 },
+    };
+    for (cases) |c| {
+        const got = snapStaticChunkRung(c.width);
+        try testing.expectEqual(c.want, got);
+        try testing.expect(isStaticChunkRung(got));
+    }
 }
