@@ -763,23 +763,24 @@ Every Sushi Cooler kernel — stock MLX ops, generated elementwise/gather/cast `
 and per-arch kernel — ships precompiled in `zig-out/lib/sushi.metallib` (`build.zig:addSushiMetallib`). Cooler never
 calls `newLibraryWithSource` at runtime and never falls back to `mlx.metallib`:
 
-- **Single source of truth.** `build.zig:addSushiMetallib` compiles **53 units** (`488b7573`; **51,669,897 B /
-  ~49.28 MiB**, **2,831** kernel functions): **24** lean stock MLX units in `src/tensor/metallib/*.metal` (compiled
-  with `-fno-fast-math` to match MLX), **4** whole-file MLX kernels (`dot`, `gather_mm_offsets`, `logsumexp`,
-  `softmax`) in `lib/mlx-src`, and **25** generated Cooler units emitted at build time by `src/metallib_gen_main.zig`
-  (22 shared/EXL3/NAX/`ops` shards plus 3 per-arch `arch_{dsv41,hy4flash,qwen4}_simd` units) from
-  `src/tensor/metallib_spec.zig` (`ops` / chains) and `src/metallib_catalog.zig` (`src/tensor/metallib_shared.zig`,
-  `src/tensor/metallib_exl3.zig`, and each enabled arch's `src/<arch>/metallib.zig` registered in
-  `src/arch/registry.zig`), compiled with `-fmetal-math-mode=safe` so FP32 transcendentals match
-  `MTLCompileOptions.mathMode = Safe` bit-for-bit.
+- **Single source of truth.** `build.zig:addSushiMetallib` compiles **39 units** (**50,197,936 B /
+  47.87 MiB**, **2,855** kernel functions): **17** lean stock MLX units in `src/tensor/metallib/*.metal` (compiled
+  with `-fno-fast-math` to match MLX, with small ops consolidated into `stock_small_{a,b}.metal`), **1** whole-file
+  MLX kernel (`fence`, which uses `#pragma METAL internals : enable`) in `lib/mlx-src`, and **21** generated Cooler
+  units emitted at build time by `src/metallib_gen_main.zig` (18 shared/EXL3/NAX/`ops` shards plus 3 per-arch
+  `arch_{dsv41,hy4flash,qwen4}_simd` units) from `src/tensor/metallib_spec.zig` (`ops` / chains) and
+  `src/metallib_catalog.zig` (`src/tensor/metallib_shared.zig`, `src/tensor/metallib_exl3.zig`, and each enabled arch's
+  `src/<arch>/metallib.zig` registered in `src/arch/registry.zig`), compiled with `-fmetal-math-mode=safe` so FP32
+  transcendentals match `MTLCompileOptions.mathMode = Safe` bit-for-bit.
 - **Function-constant-first `KernelSpec` design.** Register every new or changed Cooler custom kernel in
   `metallib_shared.zig`, `metallib_exl3.zig`, or `src/<arch>/metallib.zig`. **Default to Metal function constants
-  (`fc_int` / `fc_bool`, `[[function_constant]]`) for most parameters** — rates (`FC_NHW`), dimensions, row/tile counts
-  (`R`, `RT`, `TL`), threadgroup sizes (`TG`), partition counts (`NPART`), mode flags, and direct per-rate codec
-  constants — instead of `.ct_int` / `.ct_bool` compile-time sweeps. Metal specializes, constant-folds, and
-  dead-code-eliminates branches at PSO creation time and persists the specialized machine code in `archive.bin`
-  (`compiled=0` on warm loads), keeping `sushi.metallib` compact, fast to build, and fast to load. Reserve `.ct_int` /
-  `.ct_bool` strictly for:
+  (`fc_int` / `fc_bool` / `fc_dtype` / `fc_io_dtype`, `[[function_constant]]`) for most parameters** — rates (`FC_NHW`),
+  dimensions, row/tile counts (`R`, `RT`, `TL`), threadgroup sizes (`TG`), partition counts (`NPART`), mode flags,
+  direct per-rate codec constants, and (when a kernel has a high-arity dtype cross-product like `sushi_hy4_rms`) raw-byte
+  (`uint8_t*`) buffer-erased `.fc_dtype` / `.fc_io_dtype` selectors with hoisted typed row pointers — instead of
+  `.ct_int` / `.ct_bool` compile-time sweeps. Metal specializes, constant-folds, and dead-code-eliminates branches at
+  PSO creation time and persists the specialized machine code in `archive.bin` (`compiled=0` on warm loads), keeping
+  `sushi.metallib` compact, fast to build, and fast to load. Reserve `.ct_int` / `.ct_bool` strictly for:
   1. Buffer element types (`T` / `OUT_T`) or distinct buffer argument signatures (e.g., `_wide` extra output buffers).
   2. MSL/MPP template literals that strictly require `constexpr` (`matmul2d_descriptor(M, N, K)`, `simdgroup_matrix`
      tile dimensions).

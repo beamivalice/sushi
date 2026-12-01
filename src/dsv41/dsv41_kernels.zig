@@ -7725,6 +7725,103 @@ test "dsv41 metallib: FC specs resolve valid parameters, reject OOB, and hold PS
         const targs = [_]catalog.RuntimeTarg{.{ .name = "T", .value = .{ .dtype = .float16 } }};
         try testing.expect(!catalog.resolve("dsv41_hc_expand_v4", &exp_f16, &.{.float16}, &targs, &res));
     }
+
+    // 7. Relocated DSv41-only HC and index_tile kernels: valid shapes/FC + OOB rejection + PSO occupancy.
+    const hc_st_ins = [_]catalog.RuntimeInput{
+        .{ .name = "x", .dtype = .bfloat16 },
+        .{ .name = "cpre", .dtype = .float32 },
+        .{ .name = "w", .dtype = .bfloat16 },
+        .{ .name = "fn", .dtype = .float32 },
+        .{ .name = "scale", .dtype = .float32 },
+        .{ .name = "base", .dtype = .float32 },
+        .{ .name = "eps", .dtype = .float32 },
+    };
+    const hc_st_ok = [_]catalog.RuntimeTarg{
+        .{ .name = "TG", .value = .{ .int = 1024 } },
+        .{ .name = "HC", .value = .{ .int = 4 } },
+        .{ .name = "ND", .value = .{ .int = 5 } },
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+    };
+    try testing.expect(catalog.resolve("dsv41_hc_stage", &hc_st_ins, &.{ .bfloat16, .float32 }, &hc_st_ok, &res));
+    try checkPso(dev, lib, &res, min_threads);
+    const hc_stz_ins = [_]catalog.RuntimeInput{
+        .{ .name = "x", .dtype = .bfloat16 },
+        .{ .name = "y", .dtype = .bfloat16 },
+        .{ .name = "za", .dtype = .float32 },
+        .{ .name = "w", .dtype = .bfloat16 },
+        .{ .name = "fn", .dtype = .float32 },
+        .{ .name = "scale", .dtype = .float32 },
+        .{ .name = "base", .dtype = .float32 },
+        .{ .name = "eps", .dtype = .float32 },
+    };
+    const hc_stz_ok = hc_st_ok ++ [_]catalog.RuntimeTarg{.{ .name = "ITERS", .value = .{ .int = 20 } }};
+    try testing.expect(catalog.resolve("dsv41_hc_stage_z", &hc_stz_ins, &.{ .bfloat16, .float32, .bfloat16 }, &hc_stz_ok, &res));
+    try checkPso(dev, lib, &res, min_threads);
+    var hc_stz_bad = hc_stz_ok;
+    hc_stz_bad[4] = .{ .name = "ITERS", .value = .{ .int = 0 } };
+    try testing.expect(!catalog.resolve("dsv41_hc_stage_z", &hc_stz_ins, &.{ .bfloat16, .float32, .bfloat16 }, &hc_stz_bad, &res));
+    const hc_st_narrow = [_]catalog.RuntimeTarg{
+        .{ .name = "TG", .value = .{ .int = 256 } },
+        .{ .name = "HC", .value = .{ .int = 4 } },
+        .{ .name = "ND", .value = .{ .int = 20 } },
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+    };
+    try testing.expect(catalog.resolve("dsv41_hc_stage", &hc_st_ins, &.{ .bfloat16, .float32 }, &hc_st_narrow, &res));
+    try checkPso(dev, lib, &res, 256);
+    for ([_][3]i32{ .{ 1024, 8, 5 }, .{ 1024, 4, 33 }, .{ 2048, 4, 5 }, .{ 1024, 4, 0 } }) |bad| {
+        const targs = [_]catalog.RuntimeTarg{
+            .{ .name = "TG", .value = .{ .int = bad[0] } },
+            .{ .name = "HC", .value = .{ .int = bad[1] } },
+            .{ .name = "ND", .value = .{ .int = bad[2] } },
+            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        };
+        try testing.expect(!catalog.resolve("dsv41_hc_stage", &hc_st_ins, &.{ .bfloat16, .float32 }, &targs, &res));
+    }
+    const tile_ins = [_]catalog.RuntimeInput{
+        .{ .name = "q", .dtype = .bfloat16 },
+        .{ .name = "keys", .dtype = .bfloat16 },
+        .{ .name = "w", .dtype = .float32 },
+        .{ .name = "meta", .dtype = .int32 },
+        .{ .name = "wsc", .dtype = .float32 },
+    };
+    const tile_ok = [_]catalog.RuntimeTarg{
+        .{ .name = "IH", .value = .{ .int = 32 } },
+        .{ .name = "IHD", .value = .{ .int = 128 } },
+        .{ .name = "KT", .value = .{ .int = 64 } },
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+    };
+    try testing.expect(catalog.resolve("dsv41_index_tile", &tile_ins, &.{.float32}, &tile_ok, &res));
+    try checkPso(dev, lib, &res, min_threads);
+    for ([_][2]i32{ .{ 72, 128 }, .{ 12, 128 }, .{ 32, 136 } }) |bad| {
+        const targs = [_]catalog.RuntimeTarg{
+            .{ .name = "IH", .value = .{ .int = bad[0] } },
+            .{ .name = "IHD", .value = .{ .int = bad[1] } },
+            .{ .name = "KT", .value = .{ .int = 64 } },
+            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        };
+        try testing.expect(!catalog.resolve("dsv41_index_tile", &tile_ins, &.{.float32}, &targs, &res));
+    }
+    if (nax_gate.verifyQmmNaxAvailable()) {
+        const mix_nax_ins = [_]catalog.RuntimeInput{
+            .{ .name = "x", .dtype = .bfloat16 },
+            .{ .name = "fn", .dtype = .float32 },
+            .{ .name = "scale", .dtype = .float32 },
+            .{ .name = "base", .dtype = .float32 },
+            .{ .name = "eps", .dtype = .float32 },
+        };
+        const mix_nax_ok = [_]catalog.RuntimeTarg{
+            .{ .name = "NK", .value = .{ .int = 5120 } },
+            .{ .name = "NSG", .value = .{ .int = 16 } },
+            .{ .name = "MIXN", .value = .{ .int = 24 } },
+            .{ .name = "HC", .value = .{ .int = 4 } },
+            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        };
+        try testing.expect(catalog.resolve("dsv41_hc_mix_nax", &mix_nax_ins, &.{.float32}, &mix_nax_ok, &res));
+        try checkPso(dev, lib, &res, 512);
+        const tile_nax_ok = [_]catalog.RuntimeTarg{.{ .name = "IT", .value = .{ .int = 4 } }};
+        try testing.expect(catalog.resolve("dsv41_index_tile_nax", &tile_ins, &.{.float32}, &tile_nax_ok, &res));
+        try checkPso(dev, lib, &res, 256);
+    }
 }
 
 test "dsv41 branchless FP4 decode helpers match reference bit-for-bit across all nibbles, E4M3 scales, and 65536 u16 patterns" {

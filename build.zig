@@ -660,7 +660,7 @@ const test_domains = [_]TestDomain{
             .{ .name = "test-deepseek-stream", .files = &.{"dsv41/dsv41_stream"}, .run_gib = 3, .weight = 15 },
         },
     },
-    .{ .name = "qwen", .root = "src/tests_qwen.zig", .folders = &.{"qwen4"}, .cut = true, .run_gib = 6, .weight = 35 },
+    .{ .name = "qwen", .root = "src/tests_qwen.zig", .folders = &.{"qwen4"}, .cut = true, .compile_gib = 7, .run_gib = 6, .weight = 35 },
     .{ .name = "glm", .root = "src/tests_glm.zig", .folders = &.{"glm5"}, .compile_gib = 7, .run_gib = 3, .metallib = false, .weight = 10 },
     .{ .name = "mimo", .root = "src/tests_mimo.zig", .folders = &.{"mimo2"}, .run_gib = 3, .metallib = false, .weight = 10 },
     // Cold compile peaks at 8.85 GB: 9 GiB leaves 9% over it.
@@ -1939,12 +1939,9 @@ fn addSushiMetallib(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.L
         "-Wmetal-addr-spaces",
         "-mmacosx-version-min=26.2",
     };
+    // fence.metal uses `#pragma METAL internals : enable`, so it stays standalone.
     const mlx_whole_files = [_][]const u8{
-        "dot",
         "fence",
-        "gather_mm_offsets",
-        "logsumexp",
-        "softmax",
     };
     // Heaviest static stock units first so `quantized` and `quantized_nax` start immediately at t=0
     // in parallel with compiling `gen-metallib`, avoiding tail stragglers on 3–4 core CI runners.
@@ -1960,29 +1957,22 @@ fn addSushiMetallib(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.L
         "sort",
         "gemv",
         "steel_attention_nax",
-        "scan",
+        "stock_small_a",
         "binary",
         "sdpa_vector",
         "reduce",
         "unary",
-        "arg_reduce",
-        "rope",
-        "layer_norm",
-        "rms_norm",
-        "steel_attention",
-        "steel_conv",
-        "conv",
-        "random",
+        "stock_small_b",
     };
     // Post-FC rebalanced unit layout: heaviest generated shards FIRST so Zig schedules them on P-cores immediately
-    // after `gen-metallib`, while collapsing shrunk post-FC units (`exl3_fz_simd` 5->3, `exl3_simd` 3->1,
-    // `exl3_rows_simd` 3->1) to drop redundant `metal` + `air-lld` launches. Each `.metal` unit compiles directly
-    // to its own `.metallib` in parallel, then `xcrun metallib --split-module-without-linking` stitches all parts.
+    // after `gen-metallib`, while keeping shrunk units collapsed (`exl3_fz_simd` 3, `exl3_rg_simd` 2,
+    // `exl3_simd` 1, `exl3_rows_simd` 1) to avoid redundant `metal` + `air-lld` launches. Each `.metal` unit
+    // compiles directly to its own `.metallib` in parallel, then `xcrun metallib --split-module-without-linking` stitches all parts.
     const gen_unit_specs = [_]struct { base: []const u8, shards: usize }{
-        .{ .base = "exl3_rg_simd", .shards = 6 },
         .{ .base = "exl3_fz_nax", .shards = 5 },
         .{ .base = "exl3_rows_nax", .shards = 3 },
         .{ .base = "exl3_fz_simd", .shards = 3 },
+        .{ .base = "exl3_rg_simd", .shards = 2 },
         .{ .base = "nax_small", .shards = 1 },
         .{ .base = "shared_simd", .shards = 1 },
         .{ .base = "ops_all", .shards = 1 },

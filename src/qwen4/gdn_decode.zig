@@ -1702,6 +1702,60 @@ test "gdn recur FC: TL > 9 resolves via sushi.metallib and matches serial decode
         const p = try stock.kernelConstants(res.fnName(), res.hashKey(), &.{}, ints_fc[0..res.n_ints]);
         try testing.expect(p.max_threads >= @as(usize, @intCast(nsg_v)) * 32);
     }
+
+    // Relocated trunk GDN step kernels: valid Dk + KDA (InT=f32, BT=bf16) + OOB rejection + PSO occupancy.
+    const gdn_ins = [_]catalog.RuntimeInput{
+        .{ .name = "q", .dtype = .float32 },
+        .{ .name = "k", .dtype = .float32 },
+        .{ .name = "v", .dtype = .float32 },
+        .{ .name = "g", .dtype = .float32 },
+        .{ .name = "beta", .dtype = .bfloat16 },
+        .{ .name = "state_in", .dtype = .float32 },
+        .{ .name = "T", .dtype = .int32, .scalar = true },
+    };
+    const gdn_ok = [_]catalog.RuntimeTarg{
+        .{ .name = "InT", .value = .{ .dtype = .float32 } },
+        .{ .name = "StT", .value = .{ .dtype = .float32 } },
+        .{ .name = "OutT", .value = .{ .dtype = .float32 } },
+        .{ .name = "Dk", .value = .{ .int = 128 } },
+        .{ .name = "Dv", .value = .{ .int = 128 } },
+        .{ .name = "Hk", .value = .{ .int = 16 } },
+        .{ .name = "Hv", .value = .{ .int = 48 } },
+    };
+    {
+        var res: catalog.Resolved = .{};
+        try testing.expect(catalog.resolve("gated_delta_step_vec", &gdn_ins, &.{ .float32, .float32 }, &gdn_ok, &res));
+        var ints_fc: [catalog.max_fc_ints]metal_mod.IntConstant = undefined;
+        for (res.intSlice(), 0..) |ci, i| ints_fc[i] = .{ .index = ci.index, .value = ci.value };
+        const p = try stock.kernelConstants(res.fnName(), res.hashKey(), &.{}, ints_fc[0..res.n_ints]);
+        try testing.expect(p.max_threads >= 640);
+    }
+    const gdn_seq_ins = gdn_ins ++ [_]catalog.RuntimeInput{
+        .{ .name = "seq_stride", .dtype = .int32, .scalar = true },
+    };
+    var gdn_seq_ok = gdn_ok;
+    gdn_seq_ok[2] = .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } };
+    {
+        var res: catalog.Resolved = .{};
+        try testing.expect(catalog.resolve("gated_delta_step_seq_vec", &gdn_seq_ins, &.{ .bfloat16, .float32, .float32 }, &gdn_seq_ok, &res));
+        var ints_fc: [catalog.max_fc_ints]metal_mod.IntConstant = undefined;
+        for (res.intSlice(), 0..) |ci, i| ints_fc[i] = .{ .index = ci.index, .value = ci.value };
+        const p = try stock.kernelConstants(res.fnName(), res.hashKey(), &.{}, ints_fc[0..res.n_ints]);
+        try testing.expect(p.max_threads >= 640);
+    }
+    for ([_][3]i32{ .{ 288, 16, 48 }, .{ 48, 16, 48 }, .{ 128, 16, 50 } }) |bad| {
+        var res: catalog.Resolved = .{};
+        const targs = [_]catalog.RuntimeTarg{
+            .{ .name = "InT", .value = .{ .dtype = .float32 } },
+            .{ .name = "StT", .value = .{ .dtype = .float32 } },
+            .{ .name = "OutT", .value = .{ .dtype = .float32 } },
+            .{ .name = "Dk", .value = .{ .int = bad[0] } },
+            .{ .name = "Dv", .value = .{ .int = 128 } },
+            .{ .name = "Hk", .value = .{ .int = bad[1] } },
+            .{ .name = "Hv", .value = .{ .int = bad[2] } },
+        };
+        try testing.expect(!catalog.resolve("gated_delta_step_vec", &gdn_ins, &.{ .float32, .float32 }, &targs, &res));
+    }
 }
 
 test "gdn decode fold and verify nocap fold match unfolded recur + normgate + conv_in bit-for-bit" {
