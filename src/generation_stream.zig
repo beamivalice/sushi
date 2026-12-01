@@ -9,7 +9,7 @@ const chat_mod = @import("chat.zig");
 const think_tags = @import("think_tags.zig");
 const stop_seq_mod = @import("stop_sequences.zig");
 const rp_mod = @import("reasoning_protocol.zig");
-const expert_stream_mod = @import("expert_stream.zig");
+const expert_plan = @import("expert_plan.zig");
 const log = @import("log.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
 const scheduler_mod = @import("scheduler.zig");
@@ -2068,7 +2068,7 @@ pub fn loadRefusalFor(err: anyerror) ?LoadRefusal {
         error.ArchitectureUnsupported => .{ .type = "architecture_unsupported", .message = "This checkpoint's model_type is not served by this build, which loads " ++ arch_packs.served_list ++ "." },
         error.ModelFormatUnsupported => .{ .type = "model_format_unsupported", .message = "This checkpoint's file format is not supported. Serve an MLX safetensors checkpoint (" ++ arch_packs.served_types_or ++ ")." },
         error.ExpertCacheDoesNotFit => .{ .type = "expert_cache_does_not_fit", .message = "Not enough memory to load this model: its SSD streaming memory and what serving needs beside it do not fit under the GPU memory limit. Lower Memory budget (GiB) in its settings (--memory-budget-gb), or quit other apps or unload another model." },
-        error.ExpertStreamingMtpUnsupported => .{ .type = "expert_streaming_mtp_unsupported", .message = expert_stream_mod.MTP_UNSUPPORTED },
+        error.ExpertStreamingMtpUnsupported => .{ .type = "expert_streaming_mtp_unsupported", .message = expert_plan.MTP_UNSUPPORTED },
         error.MtpHeadMissing => .{ .type = "mtp_head_missing", .message = "--mtp, or this model's saved mtp, asks for a drafting head this pack does not ship. Restart with --no-mtp." },
         error.ExpertStreamingRequired => .{ .type = "expert_streaming_required", .message = model_load_mod.budget_required_message },
         error.ExpertStreamingUnsupportedLayout => .{ .type = "expert_streaming_unsupported_layout", .message = arch_load.refusalText("ExpertStreamingUnsupportedLayout") orelse "This checkpoint has no complete expert-bank layout this build can stream. Check the pack and all indexed shards." },

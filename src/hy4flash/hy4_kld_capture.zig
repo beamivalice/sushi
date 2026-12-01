@@ -106,9 +106,9 @@ fn longestWindow(a: std.mem.Allocator, io: std.Io, opts: kld.Options) !u64 {
 pub fn captureFloor(io: std.Io, a: std.mem.Allocator, cfg: *const model.ModelConfig, model_dir: []const u8) !u64 {
     const c = cfg.hy4flash orelse return error.Hy4ConfigMissing;
     const split = try @import("hy4_load.zig").streamedSplit(io, a, model_dir, cfg);
-    const stream = @import("../expert_stream.zig");
-    const layout = try stream.quant.streamingLayoutOfDir(a, io, cfg.model_type, model_dir, @intCast(cfg.num_hidden_layers), cfg.expertGeometry().first_moe_layer);
-    const per_expert = (try stream.expertBillFor(a, model_dir, cfg.expertGeometry(), layout)).expert_bytes;
+    const expert_plan = @import("../expert_plan.zig");
+    const layout = try expert_plan.quant.streamingLayoutOfDir(a, io, cfg.model_type, model_dir, @intCast(cfg.num_hidden_layers), cfg.expertGeometry().first_moe_layer);
+    const per_expert = (try expert_plan.expertBillFor(a, model_dir, cfg.expertGeometry(), layout)).expert_bytes;
     return layer_major.floorBudget(&c, split.trunk + cfg.expertPoolBytes(), per_expert);
 }
 

@@ -1,8 +1,8 @@
 # Engine: expert streaming (`--memory-budget-gb` / `memory_budget_gb`; legacy `--ssd-budget-gb` / `ssd_budget_gb`)
 
 How a checkpoint whose routed experts do not fit in memory is served from SSD: the budget ledger, the per-layer LRU,
-the zero-copy slab I/O and the correctness bars. Read this before touching `src/expert_stream.zig`,
-`src/expert_io.zig` or `src/glm5/glm5_stream.zig`.
+the zero-copy slab I/O and the correctness bars. Read this before touching `src/expert_plan.zig`,
+`src/expert_stream.zig`, `src/expert_io.zig` or `src/glm5/glm5_stream.zig`.
 
 Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engine-exl3-experts.md),
 [engine-memory-admission](engine-memory-admission.md), [qwen4-arch](qwen4-arch.md),
@@ -12,7 +12,8 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
 
 | File | Role |
 |---|---|
-| `src/expert_stream.zig` | `ExpertStore` spans, per-layer group-exact LRU + union bridge, zero-copy slabs, `GroupedLayer` (a rate-grouped layer's pools), `BudgetLedger` (`--memory-budget-gb` / legacy `--ssd-budget-gb`), `prepareDrySplit`, `startPrefillSplit`/`finishPrefillSplit`, MTP refusal |
+| `src/expert_plan.zig` | Host-tier MLX-free cache plan (`Span`, `TensorLayout`, `CachePlan`), byte/bill math (`expertBytes`, `mxfp4ExpertBytes`, `exl3ExpertBytes`, `expertBillFor`/`expertBillFromCatalog`, `servedShape`, `makesGroupedUnion`), `BudgetLedger` (`--memory-budget-gb` / legacy `--ssd-budget-gb`), MTP-under-streaming policy/refusal, `CacheProfile` / `profileAllot`, warm ranking (`rankedWarm`/`unrankedGroupedWarm`), and pick-tolerance / cache-bias helpers (`substituteMisses`, `biasPenalty`) |
+| `src/expert_stream.zig` | `ExpertStore` spans, per-layer group-exact LRU + union bridge (`GroupCache`, `RouteScratch`), zero-copy slabs, `GroupedLayer` (a rate-grouped layer's pools), `Engine`, `prepareDrySplit`, `startPrefillSplit`/`finishPrefillSplit` |
 | `src/expert_stream_fixtures_test.zig` | Test-only tiny safetensors expert and quantized pack checkpoint writers (`writeTinyExpertCheckpoint`, `TinyQuantPack`, `writeTinyQuantCheckpoint`, `writeTinyMxfp4Checkpoint`) |
 | `src/ngram_store.zig` | `Bf16NgramStore`: BF16 safetensors n-gram embedding table reader used by Flash-Next PLE and model discovery |
 | `src/expert_store.zig` | `QuantStore`: every routed bank of every layout as per-expert byte spans in the source shards, opened once per load from the safetensors index; `src/expert_quant.zig` re-exports it. EXL3/STQ key and span reading is `src/exl3/pack.zig`; the `--drop-expert` set it bills against is `src/expert_drop.zig` |
@@ -105,14 +106,14 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
 ## Budget
 
 - **`--memory-budget-gb <n[.d]>` (canonical, total RAM budget)** (`model_load.solveMemoryBudgetForPack`, `memory_budget_gb` in `model-settings.json`): accepts positive integers or 1-decimal-digit GiB values (`0.1..512.0`, stored as exact tenths `1..5120`, exact bytes `(tenths * GiB) / 10`). Given total RAM budget `B`, the solver deducts the exact non-weight load/serving overhead (planned KV/arena/static terms, vision encode, and warmup) and finds the largest whole-slot weights budget `W <= B` such that `planFromPack(W)` succeeds and all three checks (`W + expertStreamingBesideBudgetBytes`, `expertStreamingFitNeed` without `active`, and `loadRequirementBytes`) are `<= B` — eliminating the planner-vs-preflight gap. If the full resident pack + serving fits inside `B`, it stops at the exact resident weights need (`W_resident`, zero workspace/bounce) and leaves leftover room for context. If even the minimum viable plan exceeds `B`, it refuses naming the exact minimum `--memory-budget-gb <X.Y>` (rounded up to 0.1 GiB) with weights/scratch, expert cache floor, and serving/KV/arena breakdown.
-- **A union workspace exists only where the served shape bills one** (`expert_stream.makesGroupedUnion`,
+- **A union workspace exists only where the served shape bills one** (`expert_plan.makesGroupedUnion`,
   `servedShape`): an arch that routes within its cache (Hy4, `union_within_cache`) makes none at the load, uniform or
   rate-grouped, and a route wider than a pool is `RouteWiderThanCache`. A streamed Hy4 STQ load once made the
   rate-grouped workspace of every kept expert on no bill; its prefill and decode now partition picks against each rate
   group's actual per-layer pool capacity (`Engine.layerPools`), so every batch fits inside every rate-group pool
   without a union workspace (including multi-rate packs, profiled cold layers, and page-padded pools). A resident pack
   still makes it for the layers it releases (`unionPending`).
-- **`--ssd-budget-gb <n>` (deprecated in 1.x; removed in Sushi 2.0)**: preserves weights-only 1.x semantics bit-for-bit (`expert_stream.budgetLedger`: N GiB = trunk + MTP + vision tower + all-experts union workspace + selected slab + bounce + MLX pool + kept scales + expert LRU cache; KV cache, prefill, and static-bill arena sit beside it). Emits a yellow deprecation warning on TTY stderr (plain text on non-TTY and in the log file sink). Passing both `--memory-budget-gb` and `--ssd-budget-gb` (or setting both `memory_budget_gb` and `ssd_budget_gb` in `model-settings.json`) is rejected immediately.
+- **`--ssd-budget-gb <n>` (deprecated in 1.x; removed in Sushi 2.0)**: preserves weights-only 1.x semantics bit-for-bit (`expert_plan.budgetLedger`: N GiB = trunk + MTP + vision tower + all-experts union workspace + selected slab + bounce + MLX pool + kept scales + expert LRU cache; KV cache, prefill, and static-bill arena sit beside it). Emits a yellow deprecation warning on TTY stderr (plain text on non-TTY and in the log file sink). Passing both `--memory-budget-gb` and `--ssd-budget-gb` (or setting both `memory_budget_gb` and `ssd_budget_gb` in `model-settings.json`) is rejected immediately.
 - **Resident**: a budget that holds every routed expert (`StoreShape.all_bytes`, set when every routed layer is
   rate-grouped) beside the trunk, MTP and tower bills no union workspace, selected slab or bounce. The engine sizes
   every pool to its whole layer, reads all of them at load (`[expert-stream] resident:` line; no 80% warm) and maps
@@ -294,7 +295,7 @@ has no single slot size, so it keeps one slot pool per rate group instead of one
 
 - On a cache miss at decode widths, a routed expert may be replaced by the best cached expert outside the row's top-k
   when its router probability is at least `(1-n)` times the missed one's (`ln(1-n)` on the logit difference). The substitute keeps the
-  missed expert's routing weight. `expert_stream.substituteMisses`; skipped under imatrix capture.
+  missed expert's routing weight. `expert_plan.substituteMisses`; skipped under imatrix capture.
 - A sigmoid router (MiMo) feeds the pick log sigmoid(logit), unbiased (its correction bias only selects), so the
   same gap test reads sigma_sub >= (1-n) sigma_miss (`routerSwapLogits`; -logaddexp(0, -x), finite where sigmoid
   underflows). A raw sigmoid logit gap is not a probability ratio.

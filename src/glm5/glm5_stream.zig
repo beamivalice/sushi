@@ -3,6 +3,7 @@ const std = @import("std");
 const arch_config = @import("../arch/config.zig");
 const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
+const expert_plan = @import("../expert_plan.zig");
 const stream = @import("../expert_stream.zig");
 const imatrix_capture = @import("../imatrix.zig");
 const exl3 = @import("sushi_exl3");
@@ -11,8 +12,8 @@ const Ops = @import("glm5_model.zig").Ops;
 const Arr = mlx.mlx_array;
 
 pub const Budget = struct { total: u64, trunk: u64, reserve: u64, cache: u64, fixed: u64, carried: u64 = 0 };
-fn bytesPerExpert(g: stream.Geometry) !u64 {
-    return stream.expertBytes(try std.math.mul(u32, 2, g.intermediate), g.hidden, g.intermediate);
+fn bytesPerExpert(g: expert_plan.Geometry) !u64 {
+    return expert_plan.expertBytes(try std.math.mul(u32, 2, g.intermediate), g.hidden, g.intermediate);
 }
 
 /// Retained lazy trunk metadata must fit this bound before tensor evaluation.
@@ -24,14 +25,14 @@ pub fn trunkLimit(cfg: *const model.ModelConfig, total: u64, reserve: u64) !u64 
     return total - base.fixed - minimum_cache;
 }
 
-pub fn plan(total: u64, trunk: u64, reserve: u64, geometry: stream.Geometry, expert_bytes: u64) !Budget {
+pub fn plan(total: u64, trunk: u64, reserve: u64, geometry: expert_plan.Geometry, expert_bytes: u64) !Budget {
     if (geometry.layers <= geometry.first_moe_layer or geometry.experts == 0 or expert_bytes == 0 or reserve == 0) return error.InvalidGlmStreamBudget;
     const layers: u64 = geometry.layers - geometry.first_moe_layer;
     const workspace = std.math.mul(u64, geometry.experts, expert_bytes) catch return error.InvalidGlmStreamBudget;
     // Covers page rounding, imported-array metadata and prepared trunk copies.
     const overhead = 64 * 1024 * 1024;
     var fixed = std.math.add(u64, trunk, reserve) catch return error.InvalidGlmStreamBudget;
-    for ([_]u64{ workspace, stream.BOUNCE_BYTES, overhead }) |n| fixed = std.math.add(u64, fixed, n) catch return error.InvalidGlmStreamBudget;
+    for ([_]u64{ workspace, expert_plan.BOUNCE_BYTES, overhead }) |n| fixed = std.math.add(u64, fixed, n) catch return error.InvalidGlmStreamBudget;
     if (fixed >= total) return error.SsdBudgetBelowResident;
     const per_slot = std.math.mul(u64, layers, expert_bytes) catch return error.InvalidGlmStreamBudget;
     const slots = @min((total - fixed) / per_slot, geometry.experts);
@@ -41,10 +42,10 @@ pub fn plan(total: u64, trunk: u64, reserve: u64, geometry: stream.Geometry, exp
 
 test "GLM stream CPU budget refuses underfunding and includes every resident slab" {
     const t = std.testing;
-    const g = stream.Geometry{ .layers = 4, .first_moe_layer = 3, .experts = 4, .hidden = 32, .intermediate = 16 };
+    const g = expert_plan.Geometry{ .layers = 4, .first_moe_layer = 3, .experts = 4, .hidden = 32, .intermediate = 16 };
     const b = try plan(1024 * 1024 * 1024, 100, 200, g, 3072);
     try t.expectEqual(@as(u64, 4 * 3072), b.cache);
-    try t.expect(b.fixed >= 100 + 200 + stream.BOUNCE_BYTES + 4 * 3072);
+    try t.expect(b.fixed >= 100 + 200 + expert_plan.BOUNCE_BYTES + 4 * 3072);
     try t.expect(b.fixed + b.cache <= b.total);
     try t.expectError(error.SsdBudgetBelowResident, plan(100, 100, 200, g, 3072));
     try t.expectError(error.InvalidGlmStreamBudget, plan(std.math.maxInt(u64), std.math.maxInt(u64), 1, g, 3072));
@@ -55,7 +56,7 @@ test "GLM stream CPU trunk bound admits one slot before trunk materialization" {
     const total = 1024 * 1024 * 1024;
     const reserve = 128 * 1024 * 1024;
     const max_trunk = try trunkLimit(&cfg, total, reserve);
-    const g = stream.Geometry{ .layers = 4, .first_moe_layer = 3, .experts = 4, .hidden = 32, .intermediate = 16 };
+    const g = expert_plan.Geometry{ .layers = 4, .first_moe_layer = 3, .experts = 4, .hidden = 32, .intermediate = 16 };
     const b = try plan(total, max_trunk, reserve, g, 3072);
     try std.testing.expectEqual(@as(u64, 3072), b.cache);
     try std.testing.expectEqual(total, b.fixed + b.cache);
@@ -177,7 +178,7 @@ test "GLM layer-major CPU budget bills every batch window's HC residual and refu
     try t.expectEqual(@as(u64, 501 * 4 * 4096 * 2), one.carried);
     try t.expectEqual(128 * one.carried, many.carried);
     try t.expectEqual(@as(u64, 42) * expert, many.cache);
-    try t.expect(many.fixed >= trunk + reserve + many.carried + 288 * expert + @import("../expert_stream.zig").BOUNCE_BYTES);
+    try t.expect(many.fixed >= trunk + reserve + many.carried + 288 * expert + expert_plan.BOUNCE_BYTES);
     try t.expect(many.fixed + many.cache <= many.total);
     try t.expectError(error.GlmLayerMajorBudgetExceeded, layerMajorBudget(&cfg, 40 * GiB, trunk, reserve, 501, 501, 1));
     try t.expectError(error.GlmLayerMajorBudgetExceeded, layerMajorBudget(&cfg, 100 * GiB, trunk, reserve, 501, 501, 10_000));
@@ -382,7 +383,7 @@ test "GLM stream GPU BF16 routed output matches resident through eviction union 
     var path: [std.fs.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(t.io, &path);
     const cpu = mlx.gpuStream();
-    const geometry = stream.Geometry{ .layers = 4, .experts = 4, .hidden = 32, .intermediate = 16, .first_moe_layer = 3 };
+    const geometry = expert_plan.Geometry{ .layers = 4, .experts = 4, .hidden = 32, .intermediate = 16, .first_moe_layer = 3 };
     var engine = try stream.Engine.initWithOptions(t.allocator, path[0..n], geometry, 2 * 3072, cpu, .{ .layout = .bf16_individual, .bounce_size = 4096, .io_workers = 1 });
     defer engine.deinit();
     var store = Stream{ .engine = &engine, .max_tokens = 16, .max_chunk = 3 };
@@ -446,7 +447,7 @@ test "GLM stream imatrix tap keys the MLP input and the SwiGLU activation on the
     try fixture.write(t.allocator, tmp.dir, .none);
     var path: [std.fs.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(t.io, &path);
-    const geometry = stream.Geometry{ .layers = 4, .experts = 4, .hidden = 32, .intermediate = 16, .first_moe_layer = 3 };
+    const geometry = expert_plan.Geometry{ .layers = 4, .experts = 4, .hidden = 32, .intermediate = 16, .first_moe_layer = 3 };
     var engine = try stream.Engine.initWithOptions(t.allocator, path[0..n], geometry, 2 * 3072, s, .{ .layout = .bf16_individual, .bounce_size = 4096, .io_workers = 1 });
     defer engine.deinit();
     const col = try imatrix_capture.Collector.init(t.allocator, s, "/dev/null", 4, 4, @import("glm5_kld_capture.zig").imatrix_naming);
@@ -524,8 +525,8 @@ test "GLM stream GPU FP8 routed output matches the resident FP8 bank through evi
     try @import("glm_stream_fixture.zig").writeStorage(t.allocator, tmp.dir, .none, 128, 128, .fp8);
     var path: [std.fs.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(t.io, &path);
-    const geometry = stream.Geometry{ .layers = 4, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 3 };
-    const per_expert = try stream.expertBytesFor(t.allocator, path[0..n], geometry, .fp8_individual);
+    const geometry = expert_plan.Geometry{ .layers = 4, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 3 };
+    const per_expert = try expert_plan.expertBytesFor(t.allocator, path[0..n], geometry, .fp8_individual);
     var engine = try stream.Engine.initWithOptions(t.allocator, path[0..n], geometry, 2 * per_expert, s, .{ .layout = .fp8_individual, .bounce_size = 1 << 20, .io_workers = 1 });
     defer engine.deinit();
     var store = Stream{ .engine = &engine, .max_tokens = 16, .max_chunk = 3 };

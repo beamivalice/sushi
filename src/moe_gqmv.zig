@@ -2,6 +2,7 @@ const trunk_helpers_test = @import("trunk_helpers_test.zig");
 const trunk = @import("trunk.zig");
 const arch_kernels = @import("arch/kernels.zig");
 const std = @import("std");
+const expert_plan = @import("expert_plan.zig");
 const expert_stream_mod = @import("expert_stream.zig");
 const expert_stream_fixtures = @import("expert_stream_fixtures_test.zig");
 const mlx = @import("mlx.zig");
@@ -2101,8 +2102,8 @@ test "a streamed quantized slab matches the resident bank through the same kerne
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
         const path = path_buf[0..path_len];
-        const geom = expert_stream_mod.Geometry{ .layers = 1, .experts = experts, .hidden = hidden, .intermediate = inter };
-        const per_expert = try expert_stream_mod.expertBytesFor(alloc, path, geom, .quantized_split);
+        const geom = expert_plan.Geometry{ .layers = 1, .experts = experts, .hidden = hidden, .intermediate = inter };
+        const per_expert = try expert_plan.expertBytesFor(alloc, path, geom, .quantized_split);
 
         var bank: [expert_stream_mod.quant.component_count]mlx.mlx_array = undefined;
         for (&bank, 0..) |*value, ci| value.* = try pack.residentBank(experts, ci);

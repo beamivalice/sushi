@@ -1,6 +1,7 @@
 // Sparse MoE routing, shared/streamed/verify execution, and layer weight init extracted from trunk.zig.
 
 const std = @import("std");
+const expert_plan = @import("expert_plan.zig");
 const expert_stream_mod = @import("expert_stream.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const chains = @import("tensor/chains.zig");
@@ -508,7 +509,7 @@ fn swapMissedExperts(self: *Trunk, engine: *expert_stream_mod.Engine, layer: u16
     const flags = try self.allocator.alloc(bool, experts * 3);
     defer self.allocator.free(flags);
     const starved = engine.pickState(layer, flags[0..experts]) orelse return;
-    const swapped = expert_stream_mod.substituteMisses(occurrences, logits_ptr[0 .. rows * experts], flags[0..experts], tolerance, k, flags[experts .. experts * 2], flags[experts * 2 ..], starved);
+    const swapped = expert_plan.substituteMisses(occurrences, logits_ptr[0 .. rows * experts], flags[0..experts], tolerance, k, flags[experts .. experts * 2], flags[experts * 2 ..], starved);
     const first_swap = swapped > 0 and moe_stream_compute.expert_swap_total_swapped == 0;
     moe_stream_compute.expert_swap_total_swapped +%= swapped;
     moe_stream_compute.expert_swap_total_ids +%= occurrences.len;
@@ -538,7 +539,7 @@ fn streamedMoeResult(self: *Trunk, stream_ctx: MoeStreamCtx, expert_x: mlx.mlx_a
         _ = mlx.mlx_array_free(value);
     };
     const shared_eligible = streamSharedEarlyApplies(self.config.expert_layout == .exl3_k4 and mw.shared_expert_gate != .absent and !arch_kernels.moeStandin().moe_shared, mlx.getShape(inds));
-    const swap_tolerance = expert_stream_mod.pick_tolerance;
+    const swap_tolerance = expert_plan.pick_tolerance;
     var swap_logits = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(swap_logits);
     if (expertSwapKind(swap_tolerance, mw.expert_bias != null, self.config.moe_sigmoid_router, self.imatrix != null, mlx.getShape(inds))) |kind| if (router_logits.ctx != null) {
@@ -677,7 +678,7 @@ pub fn finishStreamedMoe(self: *Trunk, work: *const StreamMoe, mw: *const MoeMlp
     }
     const routed_ids = if (!dry and spec_host != null) try self.allocator.dupe(u16, occurrences) else &[_]u16{};
     defer if (routed_ids.len > 0) self.allocator.free(routed_ids);
-    if (!dry and swap_logits.ctx != null) try swapMissedExperts(self, engine, stream_ctx.layer, occurrences, swap_logits, expert_stream_mod.pick_tolerance);
+    if (!dry and swap_logits.ctx != null) try swapMissedExperts(self, engine, stream_ctx.layer, occurrences, swap_logits, expert_plan.pick_tolerance);
     detail.read_ns = sync_clock.lap();
     if (!dry) engine.noteRoute(stream_ctx.layer, self.moe_layers.?[stream_ctx.layer].attn == .full, detail);
     var prepared = if (dry) blk: {

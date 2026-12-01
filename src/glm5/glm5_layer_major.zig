@@ -184,7 +184,8 @@ test "GLM layer-major prefill writes window-major's logits and every boundary by
     var weights = try @import("glm5_diagnostic.zig").loadWeightsBounded(testing.io, a, path, s, true, std.math.maxInt(u64));
     defer weights.deinit();
     const stream = @import("../expert_stream.zig");
-    var engine = try stream.Engine.initWithOptions(a, path, cfg.expertGeometry(), 2 * (cfg.num_hidden_layers - cfg.first_k_dense_replace) * try stream.expertBytesFor(a, path, cfg.expertGeometry(), .bf16_individual), s, .{ .layout = .bf16_individual });
+    const expert_plan = @import("../expert_plan.zig");
+    var engine = try stream.Engine.initWithOptions(a, path, cfg.expertGeometry(), 2 * (cfg.num_hidden_layers - cfg.first_k_dense_replace) * try expert_plan.expertBytesFor(a, path, cfg.expertGeometry(), .bf16_individual), s, .{ .layout = .bf16_individual });
     defer engine.deinit();
     var net = try forward.Model.loadStreamed(a, cfg, &weights, s, .{ .engine = &engine, .max_tokens = 64, .max_chunk = 12 });
     defer net.deinit();

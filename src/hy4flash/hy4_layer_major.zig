@@ -20,6 +20,7 @@ const kld = @import("../kld.zig");
 const fixture_mod = @import("../kld_fixture.zig");
 const util = @import("../kld_capture_util.zig");
 const calib = @import("../kld_calib.zig");
+const expert_plan = @import("../expert_plan.zig");
 const expert_stream = @import("../expert_stream.zig");
 const hy4_config = @import("hy4_config.zig");
 const hy4_model = @import("hy4_model.zig");
@@ -150,7 +151,7 @@ pub fn floorBudget(c: *const hy4_config.Config, resident: u64, per_expert: u64) 
     const workspace = try std.math.mul(u64, c.experts, per_expert);
     const selected = try std.math.mul(u64, c.top_k, per_expert);
     const cache = try std.math.mul(u64, 2 * moe_layers, per_expert);
-    return resident + workspace + selected + cache + expert_stream.BOUNCE_BYTES;
+    return resident + workspace + selected + cache + expert_plan.BOUNCE_BYTES;
 }
 
 /// The largest batch, at most `batch_cap` windows of `rows` tokens, that fits `budget` beside the floor.

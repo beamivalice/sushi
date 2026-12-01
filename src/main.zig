@@ -42,7 +42,7 @@ const bills_machine = @import("bills_machine.zig");
 const bills_refusal = @import("bills_refusal.zig");
 const scheduler_mod = @import("scheduler.zig");
 const model_load = @import("model_load.zig");
-const expert_stream_mod = @import("expert_stream.zig");
+const expert_plan = @import("expert_plan.zig");
 const model_settings_mod = @import("model_settings.zig");
 const cli_mod = @import("cli.zig");
 const kld_mod = @import("kld.zig");
@@ -631,14 +631,14 @@ fn runCli(init: std.process.Init) !void {
             };
         } else if (std.mem.eql(u8, args[i], "--expert-pick-tolerance") and flag_value.follows(args, i)) {
             i += 1;
-            expert_stream_mod.pick_tolerance = expert_stream_mod.parsePickTolerance(args[i]) catch {
+            expert_plan.pick_tolerance = expert_plan.parsePickTolerance(args[i]) catch {
                 log.err("--expert-pick-tolerance: expected a number from 0 to 0.6, got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
         } else if (std.mem.eql(u8, args[i], "--expert-cache-bias") and flag_value.follows(args, i)) {
             i += 1;
-            model_settings_mod.expert_cache_bias_flag = expert_stream_mod.parseCacheBias(args[i]) catch {
-                log.err("--expert-cache-bias: expected a number from 0 to {d}, got '{s}'\n", .{ expert_stream_mod.MAX_CACHE_BIAS, args[i] });
+            model_settings_mod.expert_cache_bias_flag = expert_plan.parseCacheBias(args[i]) catch {
+                log.err("--expert-cache-bias: expected a number from 0 to {d}, got '{s}'\n", .{ expert_plan.MAX_CACHE_BIAS, args[i] });
                 std.process.exit(1);
             };
         } else if (std.mem.eql(u8, args[i], "--prefill-decode-share") and flag_value.follows(args, i)) {

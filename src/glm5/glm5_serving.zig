@@ -3,6 +3,7 @@ const std = @import("std");
 const glm5_mod = @import("glm5_forward.zig");
 const glm5_state = @import("glm5_state.zig");
 const glm5_flags = @import("glm5_flags.zig");
+const expert_plan = @import("../expert_plan.zig");
 const expert_stream_mod = @import("../expert_stream.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const expert_exl3 = sushi_exl3.format;
@@ -130,7 +131,7 @@ fn glmStreamedExl3MatchesResident(dec: expert_exl3.Decode) !void {
     streamed_cfg.expert_streaming = true;
     streamed_cfg.expert_layout = .exl3_k4;
     streamed_cfg.expert_source_dir = path;
-    streamed_cfg.expert_cache_bytes = 2 * try expert_stream_mod.expertBytesFor(a, path, cfg.expertGeometry(), .exl3_k4);
+    streamed_cfg.expert_cache_bytes = 2 * try expert_plan.expertBytesFor(a, path, cfg.expertGeometry(), .exl3_k4);
     var resident = try Trunk.init(testing.io, a, cfg, &weights);
     defer resident.deinit();
     var streamed = try Trunk.init(testing.io, a, streamed_cfg, &trunk);
@@ -405,7 +406,7 @@ test "GLM serving streams BF16 source experts through the engine the native capt
     streamed_cfg.expert_streaming = true;
     streamed_cfg.expert_layout = .bf16_individual;
     streamed_cfg.expert_source_dir = path;
-    streamed_cfg.expert_cache_bytes = 2 * try expert_stream_mod.expertBytesFor(a, path, cfg.expertGeometry(), .bf16_individual);
+    streamed_cfg.expert_cache_bytes = 2 * try expert_plan.expertBytesFor(a, path, cfg.expertGeometry(), .bf16_individual);
     var streamed = try Trunk.init(testing.io, a, streamed_cfg, &trunk);
     defer streamed.deinit();
     var engine = try expert_stream_mod.Engine.initWithOptions(a, path, cfg.expertGeometry(), streamed_cfg.expert_cache_bytes, streamed.s, .{ .layout = .bf16_individual });
@@ -439,7 +440,7 @@ test "GLM serving streams FP8 source experts through eviction and the union, the
     try @import("glm_stream_fixture.zig").writeStorage(a, tmp.dir, .none, 128, 128, .fp8);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
-    const per_expert = try expert_stream_mod.expertBytesFor(a, path, cfg.expertGeometry(), .fp8_individual);
+    const per_expert = try expert_plan.expertBytesFor(a, path, cfg.expertGeometry(), .fp8_individual);
     var streamed: [2]Trunk = undefined;
     for (&streamed, [_]u64{ 2, 4 }) |*xfm, slots| {
         var c = cfg;

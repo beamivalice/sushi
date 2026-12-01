@@ -8,7 +8,7 @@ const chat_mod = @import("chat.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const model_handle = @import("model_handle.zig");
 const trunk = @import("trunk.zig");
-const expert_stream_mod = @import("expert_stream.zig");
+const expert_plan = @import("expert_plan.zig");
 const model_load = @import("model_load.zig");
 const bills = @import("bills.zig");
 const bills_machine = @import("bills_machine.zig");
@@ -201,8 +201,8 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
                 },
                 .ssd_budget_gb => o.ssd_budget_bytes = server_mod.parseSsdBudgetGb(v) catch return error.BadFlagValue,
                 .ssd_prefetch => o.ssd_prefetch = model_mod.parseSsdPrefetch(v) orelse return error.BadFlagValue,
-                .expert_pick_tolerance => o.pick_tolerance = expert_stream_mod.parsePickTolerance(v) catch return error.BadFlagValue,
-                .expert_cache_bias => o.cache_bias = expert_stream_mod.parseCacheBias(v) catch return error.BadFlagValue,
+                .expert_pick_tolerance => o.pick_tolerance = expert_plan.parsePickTolerance(v) catch return error.BadFlagValue,
+                .expert_cache_bias => o.cache_bias = expert_plan.parseCacheBias(v) catch return error.BadFlagValue,
                 .wired_margin_gib => o.wired_margin_bytes = server_mod.parseWiredMarginGib(v) catch return error.BadFlagValue,
                 .batch_windows => o.batch_windows = std.fmt.parseInt(u32, v, 10) catch return error.BadFlagValue,
                 .imatrix_windows => o.imatrix_windows = std.fmt.parseInt(u32, v, 10) catch return error.BadFlagValue,
@@ -1014,7 +1014,7 @@ pub fn cmdKld(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     }
     if (try offline.tryRun(allocator, io, opts, &out)) return;
     if (opts.layer_major) return error.LayerMajorNeedsNativeGlmTeacher;
-    expert_stream_mod.pick_tolerance = opts.pick_tolerance;
+    expert_plan.pick_tolerance = opts.pick_tolerance;
     if (opts.cache_bias > 0) @import("model_settings.zig").expert_cache_bias_flag = opts.cache_bias;
     if (opts.wired_margin_bytes) |b| server_state.wired_margin_flag_bytes = b;
     var margin_buf: [@import("bills_machine.zig").WIRED_MARGIN_REFUSAL_MAX]u8 = undefined;

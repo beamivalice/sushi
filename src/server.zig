@@ -11,7 +11,7 @@ const chat_mod = @import("chat.zig");
 const think_tags = @import("think_tags.zig");
 const tool_calls_mod = @import("tool_calls.zig");
 const rp_mod = @import("reasoning_protocol.zig");
-const expert_stream_mod = @import("expert_stream.zig");
+const expert_plan = @import("expert_plan.zig");
 const model_mod = @import("model.zig");
 const effort_mod = @import("effort.zig");
 const log = @import("log.zig");
@@ -2762,7 +2762,7 @@ pub fn handleChatCompletions(
     // dispatch (`requestSpecModes`). The trained head holds ~73%
     // per-draft acceptance even on fully novel content.
     const allow_batch_mtp = req.flag("enable_batch_mtp") orelse true;
-    if (expert_stream_mod.mtpRefusal(config.expert_streaming, req.flag("enable_mtp") orelse false, lm.mtp != null)) |why| {
+    if (expert_plan.mtpRefusal(config.expert_streaming, req.flag("enable_mtp") orelse false, lm.mtp != null)) |why| {
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", why, 400);
         return;
     }

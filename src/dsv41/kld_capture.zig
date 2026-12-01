@@ -32,6 +32,7 @@ const sc_mod = @import("dsv41_scope.zig");
 const imatrix_capture = @import("../imatrix.zig");
 const trunk_mod = @import("../trunk.zig");
 const tokenizer_mod = @import("../tokenizer.zig");
+const expert_plan = @import("../expert_plan.zig");
 const expert_stream = @import("../expert_stream.zig");
 const util = @import("../kld_capture_util.zig");
 const model_load = @import("../model_load.zig");
@@ -138,7 +139,7 @@ fn floorBudget(dc: *const dsv_cfg.Config, resident: u64, per_expert: u64) !u64 {
     const workspace = try std.math.mul(u64, dc.experts, per_expert);
     const selected = try std.math.mul(u64, dc.top_k, per_expert);
     const cache = try std.math.mul(u64, 2 * @as(u64, dc.layers), per_expert);
-    return resident + workspace + selected + cache + expert_stream.BOUNCE_BYTES;
+    return resident + workspace + selected + cache + expert_plan.BOUNCE_BYTES;
 }
 
 /// Bytes of the trunk sums one layer holds on the GPU while a batch runs (a window's term and the running total).

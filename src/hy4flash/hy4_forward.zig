@@ -2896,7 +2896,7 @@ test "hy4 cache-biased route: a decode row's picks move only from experts the ca
             m.* = if (r.random().boolean()) @intCast(i) else -1;
             eye[i * c.e + i] = 1;
         }
-        @import("../expert_stream.zig").biasPenalty(map, c.n, pen);
+        @import("../expert_plan.zig").biasPenalty(map, c.n, pen);
         const ei: c_int = @intCast(c.e);
         // The router's product over the identity is the logits as given.
         const x = try o.own(mlx.mlx_array_new_data(lg.ptr, &[_]c_int{ 1, ei }, 2, .float32));

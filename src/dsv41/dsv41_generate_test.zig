@@ -3353,7 +3353,7 @@ test "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) on Sushi Coo
 
     // Streamed DSpark on the release layout asks MLX nothing and compiles nothing after warm.
     {
-        const small = 3 * 8 * try @import("../expert_stream.zig").mxfp4ExpertBytes(128, 128);
+        const small = 3 * 8 * try @import("../expert_plan.zig").mxfp4ExpertBytes(128, 128);
         const modes = [_]?DrafterDiag{ .{ .rows = 1 }, .{ .rows = 3 }, .sweep };
         var buf: [48]u32 = undefined;
         var fx: EngineFixture = undefined;
@@ -4261,7 +4261,7 @@ test "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) on Sushi Coo
     try mlx.requireGpu();
     const dir = std.mem.span(std.c.getenv("DSV41_TINY") orelse return error.SkipZigTest);
     const a = testing.allocator;
-    const small = 3 * 8 * try @import("../expert_stream.zig").mxfp4ExpertBytes(128, 128);
+    const small = 3 * 8 * try @import("../expert_plan.zig").mxfp4ExpertBytes(128, 128);
     const modes = [_]?DrafterDiag{ .{ .rows = 1 }, .{ .rows = 3 }, .sweep };
     var buf: [48]u32 = undefined;
     var want_logits: std.ArrayList(u8) = .empty;

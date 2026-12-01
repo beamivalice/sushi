@@ -399,6 +399,7 @@ test "dsv41 plan: held logits view with rotated logits_turn stays in-place witho
 }
 
 test "dsv41 plan: aliasEngineForServing gates tail aliasing to streamed loads unless force_alias_for_test is set" {
+    const expert_plan = @import("../expert_plan.zig");
     const expert_stream = @import("../expert_stream.zig");
     const was_force = dsv41_plan.force_alias_for_test;
     defer dsv41_plan.force_alias_for_test = was_force;
@@ -407,7 +408,7 @@ test "dsv41 plan: aliasEngineForServing gates tail aliasing to streamed loads un
     try testing.expect(dsv41_plan.aliasEngineForServing(null) == null);
 
     var eng: expert_stream.Engine = undefined;
-    eng.plan = std.mem.zeroes(expert_stream.CachePlan);
+    eng.plan = std.mem.zeroes(expert_plan.CachePlan);
     eng.plan.resident = false;
     try testing.expectEqual(@as(?*expert_stream.Engine, &eng), dsv41_plan.aliasEngineForServing(&eng));
 
