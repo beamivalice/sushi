@@ -71,9 +71,6 @@ pub const loadRequirementBytes = bills.loadRequirementBytes;
 pub const loadStagingBytes = bills.loadStagingBytes;
 pub const coarseHeadBytes = bills.coarseHeadBytes;
 const residentWeightBytes = bills.residentWeightBytes;
-pub const streamedLoadRequirementBytes = bills.streamedLoadRequirementBytes;
-pub const warmFloorChunkBytes = bills.warmFloorChunkBytes;
-pub const warmNeedBytes = bills.warmNeedBytes;
 const scheduler_mod = @import("scheduler.zig");
 const services_mod = @import("scheduler/services.zig");
 const BudgetRevise = scheduler_mod.BudgetRevise;
@@ -711,6 +708,7 @@ test "a model-settings kv_quant the MLA latent cannot store is dropped at stampi
 }
 
 test "a saved yarn_factor an arch cannot read is ignored with a line naming why; one the parse applied says nothing" {
+    try test_note.needArchs(&.{"glm5"});
     var glm = ModelConfig{ .model_type = "glm5_next" };
     try testing.expect(std.mem.indexOf(u8, yarnFactorIgnoredLine(&glm, 4).?, "YaRN") != null);
     try testing.expect(yarnFactorIgnoredLine(&glm, null) == null);
@@ -1054,28 +1052,6 @@ pub fn ssdBudgetBelowRefusal(buf: []u8, io: std.Io, allocator: std.mem.Allocator
     const geom_opt: ?streaming_budget_mod.StreamingGeometry = computeStreamingGeometryForDir(io, allocator, model_dir, config) catch null;
     return ssdBudgetBelowRefusalFromGeometry(buf, config, if (geom_opt) |*g| g else null, model_dir, budget, vision, assistant);
 }
-
-const PlanFloor = struct {
-    io: std.Io,
-    allocator: std.mem.Allocator,
-    config: *const ModelConfig,
-    model_dir: []const u8,
-    vision: bool,
-    assistant: u64,
-    geom: ?*const streaming_budget_mod.StreamingGeometry = null,
-
-    pub fn prepared(p: PlanFloor) streaming_budget_mod.PreparedPlanFloor {
-        const g: ?streaming_budget_mod.StreamingGeometry = if (p.geom) |ptr|
-            ptr.*
-        else
-            computeStreamingGeometryForDir(p.io, p.allocator, p.model_dir, p.config) catch null;
-        return .{ .config = p.config, .geom = g, .vision = p.vision, .assistant = p.assistant };
-    }
-
-    pub fn heldAt(p: PlanFloor, budget_bytes: u64) ?u64 {
-        return p.prepared().heldAt(budget_bytes);
-    }
-};
 
 pub const BudgetPlanner = struct {
     io: std.Io,
@@ -4438,6 +4414,7 @@ test "a model of no served arch is refused as such before any launch flag it can
 }
 
 test "model settings: Hy4-Flash answers max_concurrent by its load, held to its joined rows where it joins and fixed at 1 where it cannot" {
+    try test_note.needArchs(&.{"hy4flash"});
     const saved = server_state.max_concurrent_flag;
     defer server_state.max_concurrent_flag = saved;
     defer server_state.setMaxConcurrentFile(server_state.maxConcurrentFile());
@@ -4477,6 +4454,7 @@ test "model settings: Hy4-Flash answers max_concurrent by its load, held to its 
 }
 
 test "model settings: max_concurrent is the launch flag, else the model key, else the saved server key, else 1; a value is held to the batch width, and a never-batching arch is fixed at 1" {
+    try test_note.needArchs(&.{ "qwen4", "hy4flash" });
     const saved = server_state.max_concurrent_flag;
     defer server_state.max_concurrent_flag = saved;
     defer server_state.setMaxConcurrentFile(server_state.maxConcurrentFile());
@@ -5457,6 +5435,7 @@ fn syntheticQwenPackForSolverTest(io: std.Io, allocator: std.mem.Allocator, on_c
 // Stays in the MLX/load tier because the legacy MLX arm (`on_cooler = false`) exercises
 // unpinned `bills.expertStreamingServingBytes` -> `computeMemoryContext` live GPU readings.
 test "solveMemoryBudgetForPack: zero gap between planner and all three checks across Cooler and legacy MLX, ctx-size, resident cap, and minimum floor" {
+    try test_note.needArchs(&.{"qwen4"});
     const GiB: u64 = 1 << 30;
     const io = std.Io.Threaded.global_single_threaded.io();
     const a = testing.allocator;
@@ -5576,6 +5555,7 @@ test "solveMemoryBudgetForPack: zero gap between planner and all three checks ac
 }
 
 test "solveMemoryBudgetForPack: unpinned resident pack stays resident inside tight total budget while pinned ctx_size keeps full-context pricing" {
+    try test_note.needArchs(&.{"qwen4"});
     const MiB: u64 = 1 << 20;
     const GiB: u64 = 1 << 30;
     const io = std.Io.Threaded.global_single_threaded.io();

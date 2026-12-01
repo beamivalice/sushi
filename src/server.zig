@@ -4229,7 +4229,7 @@ test "a streamed --vision load proves its largest image encode beside the budget
     cfg.expert_streaming = true;
     const kv = bills.expertStreamingPlannedKvBytes(&cfg);
     try std.testing.expectEqual(kv, streaming_budget.expertStreamingBesideBudgetBytes(&cfg));
-    cfg.expert_vision_encode_bytes = request_media.largestImageEncodeBytes(&cfg);
+    cfg.expert_vision_encode_bytes = arch_media.largestImageEncodeBytes(&cfg);
     try std.testing.expect(cfg.expert_vision_encode_bytes > 1 << 30);
     try std.testing.expectEqual(kv + cfg.expert_vision_encode_bytes, streaming_budget.expertStreamingBesideBudgetBytes(&cfg));
     try std.testing.expect(!streaming_budget.ssdBudgetAdmits(32 << 30, streaming_budget.expertStreamingBesideBudgetBytes(&cfg), (32 << 30) + kv));

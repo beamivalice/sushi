@@ -171,7 +171,6 @@ pub fn resolveConcurrency(config: *model_mod.ModelConfig) void {
 }
 
 const testing = std.testing;
-const model_load = @import("model_load.zig");
 const kv_quant = @import("kv_quant.zig");
 const bills = @import("bills.zig");
 const http = @import("http.zig");
@@ -205,8 +204,7 @@ test "settings precedence: mtp is flag > file > on" {
         .{ .flag = false, .file = true, .on = false, .source = .flag },
     };
     for (rows) |r| {
-        const config = model_mod.ModelConfig{ .overrides = .{ .mtp = r.file }};
-        const got = model_load.mtpChoiceFor(r.flag, &config);
+        const got = model_settings.MtpChoice.resolve(r.flag, r.file, model_settings.default_mtp);
         try testing.expectEqual(r.on, got.on);
         try testing.expectEqual(r.source, got.source);
     }

@@ -73,13 +73,6 @@ pub fn bytesToMemoryBudgetTenthsCeil(bytes: u64) u32 {
     return @intCast(@min(t, std.math.maxInt(u32)));
 }
 
-/// Exact largest tenths of GiB `t` such that `memoryBudgetTenthsToBytes(t) <= bytes`.
-pub fn bytesToMemoryBudgetTenthsFloor(bytes: u64) u32 {
-    const num: u128 = (@as(u128, bytes) + 1) * 10 - 1;
-    const t = num / (1 << 30);
-    return @intCast(@min(t, std.math.maxInt(u32)));
-}
-
 pub const budget_flags_conflict_msg = "cannot pass both --memory-budget-gb and --ssd-budget-gb; use --memory-budget-gb <n[.d]> (--ssd-budget-gb is deprecated)";
 pub const budget_settings_conflict_msg = "cannot set both memory_budget_gb and ssd_budget_gb in model-settings.json; remove ssd_budget_gb and use memory_budget_gb (--memory-budget-gb)";
 pub const ssd_budget_flag_deprecated_msg = "warning: --ssd-budget-gb is deprecated and will be removed in Sushi 2.0 (it budgets weights only); switch to --memory-budget-gb <n[.d]> for total RAM budgeting";
@@ -200,7 +193,8 @@ pub fn rowSsdBudgetGb(effective_bytes: u64, setting_gb: u32) u32 {
 pub fn streamedBudgetThatFits(budget: u64, avail: u64, planner: anytype) u64 {
     const active = if (comptime @hasDecl(@TypeOf(planner), "prepared")) planner.prepared() else planner;
     var lo: u64 = 0;
-    var hi: u64 = budget >> 30;
+    const whole: u64 = budget >> 30;
+    var hi: u64 = if ((budget & ((1 << 30) - 1)) != 0) whole +| 1 else whole;
     while (hi - lo > 1) {
         const mid = lo + (hi - lo) / 2;
         const need = active.needAt(mid << 30);
@@ -1137,6 +1131,23 @@ test "the ssd budget a refused streamed load names is the largest the planner it
     }
 }
 
+test "streamedBudgetThatFits: fractional-GiB budget includes the integer GiB below it" {
+    const gib: u64 = 1 << 30;
+    const Planner = struct {
+        pub fn needAt(_: @This(), budget: u64) ?u64 {
+            if (budget < 10 * gib) return null;
+            return budget;
+        }
+    };
+    const planner = Planner{};
+    try testing.expectEqual(@as(u64, 46), streamedBudgetThatFits(47 * gib, 47 * gib, planner));
+    const fractional = 47 * gib + (gib / 5);
+    try testing.expectEqual(@as(u64, 47), streamedBudgetThatFits(fractional, 47 * gib, planner));
+    try testing.expectEqual(@as(u64, 46), streamedBudgetThatFits(fractional, 46 * gib + (gib / 2), planner));
+    try testing.expectEqual(@as(u64, 0), streamedBudgetThatFits(0, 47 * gib, planner));
+    try testing.expectEqual(@as(u64, 0), streamedBudgetThatFits(gib / 2, 47 * gib, planner));
+}
+
 test "a streamed load whose ssd budget passes the GPU limit is refused in the load refusal's one text, its GPU limit capped by RAM" {
     const gib: u64 = 1 << 30;
     var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true };
@@ -1812,6 +1823,7 @@ fn syntheticQwenPack(io: std.Io, allocator: std.mem.Allocator, on_cooler: bool, 
 }
 
 test "solveMemoryBudgetForPack: unpinned resident arm prices heldPointsBill and --prefill-chunk-min with zero gap and no double-count" {
+    try test_note.needArchs(&.{"qwen4"});
     const GiB: u64 = 1 << 30;
     const io = std.Io.Threaded.global_single_threaded.io();
     const a = testing.allocator;
