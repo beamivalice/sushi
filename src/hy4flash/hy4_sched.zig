@@ -88,9 +88,19 @@ pub fn allowsHostedNarrow(slot: *const Slot) bool {
     return true;
 }
 
-/// A joined tick's draws: each row's logits through its own request's planned one-row sample root (D24), the mix
-/// keyed by the row's own step, greedy and filtered rows alike. All rows are encoded before a single GPU sync.
-/// False where the load plans no samples.
+fn sampleRowsBatchable(gens: []const *const Generator, params: []const @import("../sampler.zig").SamplingParams) bool {
+    const sampler = @import("../sampler.zig");
+    if (gens.len == 0 or sampler.sampleRowsAnySeed(params) or !sampler.sampleRowsHomogeneous(params)) return false;
+    for (gens, params) |gen, sp| {
+        if (gen.sampling.constraint != null) return false;
+        if (sampler.penaltyActive(sp) and gen.generated_ids.items.len > 0) return false;
+    }
+    return true;
+}
+
+/// A joined tick's draws on the planned narrow sample arena: batched homogeneous unseeded rows share one
+/// `sampleRowsLazy` graph and one GPU eval; heterogeneous or penalized chunks still share one `beginSample` scope
+/// and one GPU eval per chunk, avoiding per-slot replica-ring waits. False where the load plans no samples.
 pub fn sampleJoinedRows(
     xfm: *Trunk,
     gens: []const *@import("../generate.zig").Generator,
@@ -98,10 +108,45 @@ pub fn sampleJoinedRows(
     params: []@import("../sampler.zig").SamplingParams,
     out: []i32,
 ) !bool {
+    const sampler = @import("../sampler.zig");
+    const cooler = @import("../arch/cooler.zig");
     const m = xfm.arch_state.hy4flash.model orelse return false;
     const p = m.plans orelse return false;
     if (!p.sample.planned) return false;
     std.debug.assert(gens.len == rows.len and rows.len == params.len and out.len == rows.len);
+    if (rows.len == 0) return true;
+
+    const s = xfm.outStream();
+    const batch_cap: usize = if (p.sample.rows_max >= 2) p.sample.rows_max else if (m.logits_rows >= 2) p.joined else 0;
+    if (rows.len <= @import("../sampler_draw.zig").max_rows and rows.len <= batch_cap and sampleRowsBatchable(gens, params)) {
+        const use_verdict_root = p.sample.rows_max >= rows.len;
+        const run = try cooler.beginSample(xfm, .{
+            .entry = if (use_verdict_root) .verdict else .step,
+            .rows = if (use_verdict_root) @intCast(rows.len) else 1,
+            .suppress = params[0].suppress_mask != null,
+            .greedy = sampler.isGreedyTemperature(params[0].temperature),
+        });
+        var run_done = !run.on;
+        errdefer if (!run_done) run.fail();
+        {
+            const lazy = try sampler.sampleRowsLazy(rows, params, s);
+            defer _ = mlx.mlx_array_free(lazy);
+            for (params) |*sp| sp.draw +%= 1;
+            try mlx.check(mlx.mlx_array_eval(lazy));
+            if (rows.len == 1) {
+                try mlx.check(mlx.mlx_array_item_int32(&out[0], lazy));
+            } else {
+                const data = mlx.mlx_array_data_uint32(lazy) orelse return error.MlxError;
+                for (out, data[0..rows.len]) |*dst, v| dst.* = @intCast(v);
+            }
+        }
+        if (!run_done) {
+            run_done = true;
+            try run.end();
+        }
+        return true;
+    }
+
     const chunk_max = @import("hy4_sample_plan.zig").token_slots / 2;
     var base: usize = 0;
     while (base < rows.len) {
@@ -113,16 +158,16 @@ pub fn sampleJoinedRows(
         };
         for (0..count) |j| {
             const i = base + j;
-            const gen = gens[i];
-            const step = gen.stepFor(rows[i]);
-            const run = try @import("../arch/cooler.zig").beginSample(xfm, step.mix());
-            const lazy = @import("../sampler.zig").sampleStep(std.heap.page_allocator, step, xfm.outStream()) catch |e| {
+            const step = gens[i].stepFor(rows[i]);
+            const run = try cooler.beginSample(xfm, step.mix());
+            const lazy = sampler.sampleStep(std.heap.page_allocator, step, s) catch |e| {
                 run.fail();
                 return e;
             };
             kept[j] = try run.token(lazy);
             made = j + 1;
         }
+        for (0..count) |j| params[base + j].draw +%= 1;
         const vec = mlx.mlx_vector_array_new_data(&kept, made);
         defer _ = mlx.mlx_vector_array_free(vec);
         try mlx.check(mlx.mlx_eval(vec));
@@ -131,7 +176,6 @@ pub fn sampleJoinedRows(
             var token: i32 = 0;
             try mlx.check(mlx.mlx_array_item_int32(&token, kept[j]));
             out[i] = token;
-            params[i].draw +%= 1;
         }
         base += count;
     }
@@ -218,18 +262,23 @@ fn groupBudget(drafts: usize, cap: usize, slots: usize) usize {
 const GroupCost = struct {
     base_ms: f64 = 12.4,
     row_ms: f64 = 2.5,
+    prior_row_ms: f64 = 2.5,
     draft_ms: f64 = 4.5,
     finish_ms: f64 = 0,
     row_samples: u32 = 0,
     plain_ms: [max_rows + 1]f64 = @splat(0),
 
     fn forLoad(resident: bool) GroupCost {
-        return if (resident) .{} else .{ .base_ms = 35.0, .row_ms = 14.0, .draft_ms = 5.0 };
+        return if (resident) .{} else .{ .base_ms = 35.0, .row_ms = 14.0, .prior_row_ms = 14.0, .draft_ms = 5.0 };
     }
 
     fn observePlain(self: *GroupCost, n: usize, ms: f64) void {
         if (!std.math.isFinite(ms) or ms <= 0 or n == 0 or n > max_rows) return;
         self.plain_ms[n] = if (self.plain_ms[n] > 0) 0.8 * self.plain_ms[n] + 0.2 * ms else ms;
+        // Gently drift `row_ms` toward its load prior during plain stretches so outlier verify batches never lock out
+        // future speculative rounds indefinitely (mirroring `drafter_rows.Cost.tick`).
+        const drift: f64 = 0.02;
+        self.row_ms += drift * (self.prior_row_ms - self.row_ms);
     }
 
     fn observeVerify(
@@ -245,12 +294,16 @@ const GroupCost = struct {
             self.finish_ms = if (self.finish_ms > 0) 0.8 * self.finish_ms + 0.2 * finish_overhead_ms else finish_overhead_ms;
         }
         if (!std.math.isFinite(verify_only_ms) or verify_only_ms <= 0 or total_rows <= n) return;
+        // Never fit `row_ms` against the synthetic fallback `plainAt(n)` before `plain_ms[n]` is measured, nor from
+        // sparse verify rounds (`extra_rows < 0.75 * n`) whose fixed verify overhead overstates marginal `row_ms`.
+        if (n <= max_rows and self.plain_ms[n] == 0) return;
+        const extra_rows = total_rows - n;
+        if (extra_rows < @max(@as(usize, 2), (n * 3) / 4)) return;
         const base_n = self.plainAt(n);
-        const extra: f64 = @floatFromInt(total_rows - n);
+        const extra: f64 = @floatFromInt(extra_rows);
         const sample = std.math.clamp((verify_only_ms - base_n) / extra, 0.05, 80.0);
-        // Converge rapidly on the first few samples (especially streamed loads where SSD cost varies by cache size).
         self.row_samples +|= 1;
-        const alpha: f64 = if (self.row_samples <= 4) 1.0 / @as(f64, @floatFromInt(self.row_samples)) else 0.15;
+        const alpha: f64 = 1.0 / @as(f64, @floatFromInt(@min(self.row_samples + 3, 24)));
         self.row_ms = (1.0 - alpha) * self.row_ms + alpha * sample;
     }
 
@@ -482,7 +535,8 @@ fn groupForward(
     const hy4_dfly = @import("hy4_dfly.zig");
     const hy4_plan = @import("hy4_plan.zig");
     const m = xfm.arch_state.hy4flash.model orelse return error.Hy4ModelMissing;
-    syncModelState(m, xfm.config.expert_resident);
+    const gs = &xfm.arch_state.hy4flash.group_sched;
+    gs.ensure(xfm.config.expert_resident);
     const n = ctxs.len;
     if (n == 0 or n > max_rows) return error.Hy4RowsWidth;
     const epoch_moved = anyEpochMoved(batch.*);
@@ -580,21 +634,21 @@ fn groupForward(
             const n_conf = @min(max_rows_slot[i] -| 1, b.conf.len);
             for (0..n_conf) |j| {
                 // Hy4 DFly2 `b.conf` is already sigmoid probability in (0, 1); calibrate directly without double sigmoid.
-                prob_buf[i][j] = group_calib.probability(unitProbF32(b.conf[j]));
+                prob_buf[i][j] = gs.calib.probability(unitProbF32(b.conf[j]));
             }
             prob_slices[i] = prob_buf[i][0..n_conf];
         }
     }
     // Price marginal verify rows against true plain tick latency (`plainAt(n)`, excluding sunk `draft_ms`) so we only
     // spend extra verify rows whose marginal tokens/ms beat plain joined decode.
-    const base_ms = group_cost.plainAt(n);
+    const base_ms = gs.cost.plainAt(n);
     var alloc_census: AllocCensus = .{};
     if (comptime !@import("builtin").is_test) {
         allocateGroupWidthsWithCensus(
             n,
             cap,
             base_ms,
-            group_cost.row_ms,
+            gs.cost.row_ms,
             min_rows_slot[0..n],
             max_rows_slot[0..n],
             prob_slices[0..n],
@@ -650,7 +704,7 @@ fn groupForward(
             max_rows_slot[0..n],
             prob_slices[0..n],
             base_ms,
-            group_cost.row_ms,
+            gs.cost.row_ms,
             allow_plain,
         )) |best_ti| {
             @memcpy(final_w[0..n], narrow_templates[best_ti][0..n]);
@@ -665,7 +719,7 @@ fn groupForward(
                 max_rows_slot[0..n],
                 prob_slices[0..n],
                 base_ms,
-                group_cost.row_ms,
+                gs.cost.row_ms,
                 false,
             ) == null;
             const res = try plainBatchedForwardTimed(sch, allocator, xfm, batch.*, next_tokens, ctxs, allow_plain, draft_ms, epoch_moved or anyEpochMoved(batch.*));
@@ -678,8 +732,8 @@ fn groupForward(
         hy4_state.joined_ticks_for_test += 1;
         knobs.group_ticks_for_test += 1;
     }
-    if (!@import("builtin").is_test and !group_dfly_logged) {
-        group_dfly_logged = true;
+    if (!@import("builtin").is_test and !gs.dfly_logged) {
+        gs.dfly_logged = true;
         @import("../log.zig").info("[hy4-groups] grouped DFly2 engaged: {d} slots (widths {any})\n", .{ n, final_w[0..n] });
     }
 
@@ -856,7 +910,7 @@ fn groupForward(
             const conf_slice = committed_confs[vi_cur];
             vi_cur += 1;
             if (comptime !@import("builtin").is_test) if (conf_slice.len > 0) {
-                group_calib.observeRound(conf_slice, @intCast(conf_slice.len), @intCast(result.accepted_tokens));
+                gs.calib.observeRound(conf_slice, @intCast(conf_slice.len), @intCast(result.accepted_tokens));
             };
             total_tokens += @intCast(result.tokens.len);
             @import("../scheduler.zig").publishSpeculativeBlock(sch, slot, gen, result.tokens);
@@ -868,7 +922,21 @@ fn groupForward(
     if (comptime !@import("builtin").is_test) {
         const verify_only_ms: f64 = @as(f64, @floatFromInt(verify_ns)) / 1e6;
         const finish_overhead_ms: f64 = @max(0.0, @as(f64, @floatFromInt(finish_ns -| verify_ns)) / 1e6);
-        observeGroupVerify(&group_cost, &group_gates[n], n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, total_tokens, any_forced, post_epoch_moved);
+        if (kept == 0) {
+            observeGroupVerify(&gs.cost, &gs.gates[n], n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, total_tokens, any_forced, post_epoch_moved);
+        } else {
+            gs.pending_tick_obs = .{ .verify = .{
+                .n = n,
+                .total_rows = total_rows,
+                .draft_ms = draft_ms,
+                .verify_only_ms = verify_only_ms,
+                .finish_overhead_ms = finish_overhead_ms,
+                .pre_ns = batch_draft_ns + finish_ns,
+                .total_tokens = total_tokens,
+                .any_forced = any_forced,
+                .epoch_moved = post_epoch_moved,
+            } };
+        }
     }
     batch.* = batch.*[0..kept];
     return out;
@@ -1048,8 +1116,8 @@ fn recordGroupPlainPostDraft(
     }
 }
 
-fn estimatedPlainNs(n: usize) u64 {
-    const ms = group_cost.plainAt(n);
+fn estimatedPlainNs(gs: *const GroupSched, n: usize) u64 {
+    const ms = gs.cost.plainAt(n);
     return if (std.math.isFinite(ms) and ms > 0) @intFromFloat(ms * 1e6) else 0;
 }
 
@@ -1100,6 +1168,7 @@ fn observeGroupVerify(
 fn observeGroupPlain(
     cost: *GroupCost,
     gate: *@import("../spec_cost_gate.zig").Gate,
+    first_fresh: *f64,
     n: usize,
     ms: f64,
     round_draft_ms: ?f64,
@@ -1108,18 +1177,89 @@ fn observeGroupPlain(
     if (epoch_moved) return;
     cost.observePlain(n, ms);
     if (round_draft_ms) |draft_ms| {
+        first_fresh.* = 0;
         gate.observeRound(draft_ms + ms, @intCast(n));
     } else {
-        gate.observePlain(ms / @as(f64, @floatFromInt(n)));
+        const was_plain = gate.mode == .plain;
+        if (!was_plain) first_fresh.* = 0;
+        const per_tok = ms / @as(f64, @floatFromInt(n));
+        gate.observePlainBatch(per_tok, @intCast(n));
+        // Mirror `drafter_rows.Policy.reprice`: skip tick 1 (follows a round), capture ticks 2 and 3, and cleanly
+        // replace stale empty-KV `serial_ms` once per `.plain` episode instead of leaving an 0.8/0.2 stale EMA.
+        if (was_plain and gate.mode == .plain and n > 0) {
+            if (gate.plain_tokens == 2 * n) {
+                first_fresh.* = per_tok;
+            } else if (gate.plain_tokens == 3 * n and first_fresh.* > 0) {
+                gate.reprice((first_fresh.* + per_tok) / 2.0);
+                first_fresh.* = 0;
+            }
+        } else {
+            first_fresh.* = 0;
+        }
     }
 }
 
-var last_model_ptr: usize = 0;
-var group_gates: [max_rows + 1]@import("../spec_cost_gate.zig").Gate = initGroupGates();
-var group_gate_sig: [max_rows + 1]u64 = @splat(0);
-var group_cost: GroupCost = .{};
-var group_calib: @import("../dflash_policy.zig").Calibration = .{ .identity_prior = true, .seen = @splat(10) };
-var group_dfly_logged = false;
+const PendingTickObs = union(enum) {
+    plain: struct {
+        n: usize,
+        round_draft_ms: ?f64,
+        epoch_moved: bool,
+    },
+    verify: struct {
+        n: usize,
+        total_rows: usize,
+        draft_ms: f64,
+        verify_only_ms: f64,
+        finish_overhead_ms: f64,
+        pre_ns: u64,
+        total_tokens: u32,
+        any_forced: bool,
+        epoch_moved: bool,
+    },
+};
+
+pub const GroupSched = struct {
+    inited: bool = false,
+    gates: [max_rows + 1]@import("../spec_cost_gate.zig").Gate = initGroupGates(),
+    gate_sig: [max_rows + 1]u64 = @splat(0),
+    cost: GroupCost = .{},
+    // Match `drafter_rows.identityCalibration`: 30 pseudo-counts per bin prevent 1-2 prose misses from pushing
+    // calibrated confidence below the gain cutoff and starving a bin from recovering.
+    calib: @import("../dflash_policy.zig").Calibration = .{ .identity_prior = true, .seen = @splat(30) },
+    reprice_first: [max_rows + 1]f64 = @splat(0),
+    dfly_logged: bool = false,
+    pending_tick_obs: ?PendingTickObs = null,
+
+    pub fn ensure(self: *GroupSched, resident: bool) void {
+        if (self.inited) return;
+        self.inited = true;
+        self.gates = initGroupGates();
+        self.gate_sig = @splat(0);
+        self.cost = GroupCost.forLoad(resident);
+        self.calib = .{ .identity_prior = true, .seen = @splat(30) };
+        self.reprice_first = @splat(0);
+        self.dfly_logged = false;
+        self.pending_tick_obs = null;
+    }
+};
+
+pub fn observeBatchedTick(xfm: *Trunk, tick_ns: u64) void {
+    const gs = &xfm.arch_state.hy4flash.group_sched;
+    const obs = gs.pending_tick_obs orelse return;
+    gs.pending_tick_obs = null;
+    if (comptime @import("builtin").is_test) return;
+    switch (obs) {
+        .plain => |p| {
+            const ms_total: f64 = @as(f64, @floatFromInt(tick_ns)) / 1e6;
+            const plain_only_ms: f64 = if (p.round_draft_ms) |d| @max(0.1, ms_total - d) else ms_total;
+            observeGroupPlain(&gs.cost, &gs.gates[p.n], &gs.reprice_first[p.n], p.n, plain_only_ms, p.round_draft_ms, p.epoch_moved);
+        },
+        .verify => |v| {
+            const post_ms: f64 = @max(0.0, @as(f64, @floatFromInt(tick_ns -| v.pre_ns)) / 1e6);
+            observeGroupVerify(&gs.cost, &gs.gates[v.n], v.n, v.total_rows, v.draft_ms, v.verify_only_ms, v.finish_overhead_ms + post_ms, v.total_tokens, v.any_forced, v.epoch_moved);
+        },
+    }
+}
 
 fn initGroupGates() [max_rows + 1]@import("../spec_cost_gate.zig").Gate {
     var gates: [max_rows + 1]@import("../spec_cost_gate.zig").Gate = @splat(.{});
@@ -1127,17 +1267,6 @@ fn initGroupGates() [max_rows + 1]@import("../spec_cost_gate.zig").Gate {
         g.reprobe_scale = @max(@as(u32, 1), @as(u32, @intCast(n)));
     }
     return gates;
-}
-
-fn syncModelState(m: *const hy4_model.Model, resident: bool) void {
-    const ptr = @intFromPtr(m);
-    if (ptr == last_model_ptr) return;
-    last_model_ptr = ptr;
-    group_gates = initGroupGates();
-    group_gate_sig = @splat(0);
-    group_cost = GroupCost.forLoad(resident);
-    group_calib = .{ .identity_prior = true, .seen = @splat(10) };
-    group_dfly_logged = false;
 }
 
 fn dropVerify(xfm: *Trunk, ctx: *ForwardCtx, reset: bool) void {
@@ -1197,6 +1326,7 @@ fn plainBatchedForwardTimed(
     round_draft_ms: ?f64,
     epoch_moved: bool,
 ) !PlainForwardResult {
+    _ = sch;
     const m = xfm.arch_state.hy4flash.model orelse return error.Hy4ModelMissing;
     var segs: [max_rows]hy4_model.Model.Seg = undefined;
     if (ctxs.len > @as(usize, @intCast(@import("hy4_forward.zig").joinedRowsMax()))) return error.Hy4RowsWidth;
@@ -1205,7 +1335,6 @@ fn plainBatchedForwardTimed(
     }
     if (@import("builtin").is_test) hy4_state.joined_ticks_for_test += 1;
     const observe = observe_plain_gate and !epoch_moved;
-    var plain_timer = if (observe) @import("../io_util.zig").Stopwatch.init(sch.io) else undefined;
     if (m.plans != null) {
         const hy4_plan = @import("hy4_plan.zig");
         const GemmScope = @import("sushi_exl3").linear.GemmScope;
@@ -1232,16 +1361,16 @@ fn plainBatchedForwardTimed(
             allocator.free(out);
         }
         try hy4_plan.endJoined(&narrow, segs[0..ctxs.len]);
-        var plain_ns: u64 = 0;
+        const gs = &xfm.arch_state.hy4flash.group_sched;
+        const plain_ns = estimatedPlainNs(gs, ctxs.len);
         if (observe) {
-            try mlx.check(mlx.mlx_array_eval(out[out.len - 1]));
-            plain_ns = plain_timer.read();
             if (comptime !@import("builtin").is_test) {
-                const ms: f64 = @as(f64, @floatFromInt(plain_ns)) / 1e6;
-                observeGroupPlain(&group_cost, &group_gates[ctxs.len], ctxs.len, ms, round_draft_ms, epoch_moved or anyEpochMoved(batch));
+                gs.pending_tick_obs = .{ .plain = .{
+                    .n = ctxs.len,
+                    .round_draft_ms = round_draft_ms,
+                    .epoch_moved = epoch_moved or anyEpochMoved(batch),
+                } };
             }
-        } else {
-            plain_ns = estimatedPlainNs(ctxs.len);
         }
         for (ctxs, segs[0..ctxs.len]) |ctx, sg| ctx.cache.step = sg.request.pos;
         return .{ .out = out, .plain_ns = plain_ns };
@@ -1257,16 +1386,16 @@ fn plainBatchedForwardTimed(
         break :blk_j try m.extendRows(segs[0..ctxs.len]);
     };
     defer _ = mlx.mlx_array_free(joined);
-    var plain_ns: u64 = 0;
+    const gs = &xfm.arch_state.hy4flash.group_sched;
+    const plain_ns = estimatedPlainNs(gs, ctxs.len);
     if (observe) {
-        try mlx.check(mlx.mlx_array_eval(joined));
-        plain_ns = plain_timer.read();
         if (comptime !@import("builtin").is_test) {
-            const ms: f64 = @as(f64, @floatFromInt(plain_ns)) / 1e6;
-            observeGroupPlain(&group_cost, &group_gates[ctxs.len], ctxs.len, ms, round_draft_ms, epoch_moved or anyEpochMoved(batch));
+            gs.pending_tick_obs = .{ .plain = .{
+                .n = ctxs.len,
+                .round_draft_ms = round_draft_ms,
+                .epoch_moved = epoch_moved or anyEpochMoved(batch),
+            } };
         }
-    } else {
-        plain_ns = estimatedPlainNs(ctxs.len);
     }
     const out = try rowsOf(allocator, joined, ctxs.len, xfm.s);
     for (ctxs, segs[0..ctxs.len]) |ctx, sg| ctx.cache.step = sg.request.pos;
@@ -1306,7 +1435,9 @@ pub fn batchedForward(
 ) ![]mlx.mlx_array {
     _ = .{ rope_offsets, arm, hidden_rows };
     const m = xfm.arch_state.hy4flash.model orelse return error.Hy4ModelMissing;
-    syncModelState(m, xfm.config.expert_resident);
+    const gs = &xfm.arch_state.hy4flash.group_sched;
+    gs.ensure(xfm.config.expert_resident);
+    gs.pending_tick_obs = null;
     const n = ctxs.len;
     if (n < joined_rows_min or n > max_rows) return error.Hy4RowsWidth;
     const epoch_moved = anyEpochMoved(batch.*);
@@ -1317,16 +1448,17 @@ pub fn batchedForward(
         if (budget >= 2) {
             if (comptime !@import("builtin").is_test) {
                 const sig = batchSignature(ctxs);
-                if (sig != group_gate_sig[n]) {
-                    group_gate_sig[n] = sig;
-                    if (group_gates[n].mode == .plain) {
-                        group_gates[n].mode = .rounds;
-                        group_gates[n].window = 0;
-                        group_gates[n].ms = 0;
-                        group_gates[n].tokens = 0;
-                        group_gates[n].strike = false;
-                        group_gates[n].trial = false;
-                        group_gates[n].plain_tokens = 0;
+                if (sig != gs.gate_sig[n]) {
+                    gs.gate_sig[n] = sig;
+                    if (gs.gates[n].mode == .plain) {
+                        gs.gates[n].mode = .rounds;
+                        gs.gates[n].window = 0;
+                        gs.gates[n].ms = 0;
+                        gs.gates[n].tokens = 0;
+                        gs.gates[n].strike = false;
+                        gs.gates[n].trial = false;
+                        gs.gates[n].plain_tokens = 0;
+                        gs.reprice_first[n] = 0;
                     }
                 }
             }
@@ -1341,7 +1473,7 @@ pub fn batchedForward(
                     break;
                 }
             }
-            if (!@import("builtin").is_test and !any_forced and group_gates[n].next() == .plain) {
+            if (!@import("builtin").is_test and !any_forced and gs.gates[n].next() == .plain) {
                 return plainBatchedForward(sch, allocator, xfm, batch.*, next_tokens, ctxs, true, null, epoch_moved, .gate);
             }
             return groupForward(sch, allocator, xfm, batch, next_tokens, ctxs);
@@ -2007,7 +2139,9 @@ test "epoch-move suppression: hy4 grouped cost and gate skip samples when any ba
     try testing.expect(!anyEpochMoved(&batch));
 
     var cost = GroupCost.forLoad(true);
+    cost.observePlain(2, 18.0);
     var gate = Gate{ .serial_ms = 10.0 };
+    var first_fresh: f64 = 0;
     observeGroupVerify(&cost, &gate, 2, 6, 4.0, 20.0, 2.0, 5, false, anyEpochMoved(&batch));
     try testing.expectEqual(@as(u32, 1), cost.row_samples);
     try testing.expectEqual(@as(u32, 1), gate.window);
@@ -2023,12 +2157,13 @@ test "epoch-move suppression: hy4 grouped cost and gate skip samples when any ba
     try testing.expectEqual(@as(u32, 1), gate.window);
     try testing.expectEqual(gate_ms_before, gate.ms);
 
-    observeGroupPlain(&cost, &gate, 2, 500.0, null, anyEpochMoved(&batch));
-    try testing.expectEqual(@as(f64, 0), cost.plain_ms[2]);
+    const plain_2_before = cost.plain_ms[2];
+    observeGroupPlain(&cost, &gate, &first_fresh, 2, 500.0, null, anyEpochMoved(&batch));
+    try testing.expectEqual(plain_2_before, cost.plain_ms[2]);
     try testing.expectEqual(@as(u32, 0), gate.plain_tokens);
 
-    observeGroupPlain(&cost, &gate, 2, 500.0, 10.0, anyEpochMoved(&batch));
-    try testing.expectEqual(@as(f64, 0), cost.plain_ms[2]);
+    observeGroupPlain(&cost, &gate, &first_fresh, 2, 500.0, 10.0, anyEpochMoved(&batch));
+    try testing.expectEqual(plain_2_before, cost.plain_ms[2]);
     try testing.expectEqual(@as(u32, 1), gate.window);
 }
 
@@ -2132,6 +2267,8 @@ test "hy4 GroupCost.observeVerify isolates finish_overhead_ms from row_ms while 
     const Gate = @import("../spec_cost_gate.zig").Gate;
     var cost_no_overhead = GroupCost.forLoad(true);
     var cost_with_overhead = GroupCost.forLoad(true);
+    cost_no_overhead.observePlain(2, 18.0);
+    cost_with_overhead.observePlain(2, 18.0);
     var gate_with_overhead = Gate{ .serial_ms = 10.0 };
 
     cost_no_overhead.observeVerify(2, 6, 28.0, 0.0, 4.0);
@@ -2144,35 +2281,27 @@ test "hy4 GroupCost.observeVerify isolates finish_overhead_ms from row_ms while 
     try std.testing.expectEqual(@as(u32, 5), gate_with_overhead.since_probe);
 }
 
-test "hy4 initGroupGates and syncModelState set group_gates[n].reprobe_scale to n" {
+test "hy4 GroupSched isolates per-model gates, cost, calibration, and sets reprobe_scale to n" {
     const gates = initGroupGates();
     try std.testing.expectEqual(@as(u32, 1), gates[0].reprobe_scale);
     for (1..max_rows + 1) |n| {
         try std.testing.expectEqual(@as(u32, @intCast(n)), gates[n].reprobe_scale);
     }
 
-    const saved_ptr = last_model_ptr;
-    const saved_gates = group_gates;
-    const saved_sig = group_gate_sig;
-    const saved_cost = group_cost;
-    const saved_calib = group_calib;
-    const saved_logged = group_dfly_logged;
-    defer {
-        last_model_ptr = saved_ptr;
-        group_gates = saved_gates;
-        group_gate_sig = saved_sig;
-        group_cost = saved_cost;
-        group_calib = saved_calib;
-        group_dfly_logged = saved_logged;
-    }
-
-    last_model_ptr = 0;
-    var dummy: hy4_model.Model = undefined;
-    syncModelState(&dummy, true);
-    try std.testing.expectEqual(@as(u32, 1), group_gates[0].reprobe_scale);
+    var gs_resident: GroupSched = .{};
+    var gs_streamed: GroupSched = .{};
+    gs_resident.ensure(true);
+    gs_streamed.ensure(false);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.5), gs_resident.cost.row_ms, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 14.0), gs_streamed.cost.row_ms, 1e-9);
     for (1..max_rows + 1) |n| {
-        try std.testing.expectEqual(@as(u32, @intCast(n)), group_gates[n].reprobe_scale);
+        try std.testing.expectEqual(@as(u32, @intCast(n)), gs_resident.gates[n].reprobe_scale);
+        try std.testing.expectEqual(@as(u32, @intCast(n)), gs_streamed.gates[n].reprobe_scale);
     }
+    gs_resident.cost.observePlain(8, 40.0);
+    gs_resident.gates[8].mode = .plain;
+    try std.testing.expectEqual(@as(f64, 0), gs_streamed.cost.plain_ms[8]);
+    try std.testing.expectEqual(@TypeOf(gs_streamed.gates[8].mode).rounds, gs_streamed.gates[8].mode);
 }
 
 test "hy4 grouped plain census leaves rows_hist scoped to rounds and classifies max_rows <= 1 as ineligible" {
@@ -2361,10 +2490,51 @@ test "hy4 GroupCost.forLoad(true) admits healthy 65-79% coding drafts at N=8 whi
     for (0..4) |i| try std.testing.expect(out[i] >= 2);
     for (4..8) |i| try std.testing.expectEqual(@as(usize, 1), out[i]);
 
-    // First verify sample on a slower GPU (plain=50ms, verify=78ms across 4 extra rows -> 7.0ms/row) adapts immediately.
+    // Verify samples on a slower GPU (plain=50ms, verify=90ms across 8 extra rows -> 5.0ms/row) adapt boundedly
+    // (`alpha <= 0.25`) while plain ticks drift `row_ms` gently back toward the load prior.
     cost.observePlain(8, 50.0);
-    cost.observeVerify(8, 12, 78.0, 0.0, 5.0);
-    try std.testing.expectApproxEqAbs(@as(f64, 7.0), cost.row_ms, 1e-9);
+    cost.observeVerify(8, 16, 90.0, 0.0, 5.0);
+    try std.testing.expectEqual(@as(u32, 1), cost.row_samples);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.75 * 2.5 + 0.25 * 5.0), cost.row_ms, 1e-9);
+    const high_row_ms = cost.row_ms;
+    cost.observePlain(8, 50.0);
+    try std.testing.expect(cost.row_ms < high_row_ms);
+    try std.testing.expectApproxEqAbs(high_row_ms + 0.02 * (2.5 - high_row_ms), cost.row_ms, 1e-9);
+}
+
+test "hy4 GroupCost.observeVerify requires measured plain_ms[n] even at row_samples == 0, skips sparse rounds, and reprice replaces stale serial_ms" {
+    var cost = GroupCost.forLoad(true);
+    // Even at `row_samples == 0`, `plain_ms[8] == 0` must be a no-op for `row_ms` and `row_samples`.
+    cost.observeVerify(8, 16, 80.0, 0.5, 4.0);
+    try std.testing.expectEqual(@as(u32, 0), cost.row_samples);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.5), cost.row_ms, 1e-9);
+
+    // Once `plain_ms[8]` is measured, sparse (`rows=12`, `extra=4 < 6`) skips, while dense (`rows=16`) updates with `alpha = 0.25`.
+    cost.observePlain(8, 40.0);
+    cost.observeVerify(8, 12, 52.0, 0.5, 4.0);
+    try std.testing.expectEqual(@as(u32, 0), cost.row_samples);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.5), cost.row_ms, 1e-9);
+
+    cost.observeVerify(8, 16, 56.0, 0.5, 4.0);
+    try std.testing.expectEqual(@as(u32, 1), cost.row_samples);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.75 * 2.5 + 0.25 * 2.0), cost.row_ms, 1e-9);
+
+    // `observeGroupPlain` reprices `.plain` with full replacement `(first_fresh + ms) / 2` across ticks 2 and 3.
+    // With `ms/tok = 392/80 = 4.90`, `stale = 2.0`, and `fresh = 5.30`: EMA after 3 ticks would only reach `3.61`
+    // (`roundLoses = true`), whereas clean replacement sets `serial_ms = 5.30` and ends `.plain`.
+    const Gate = @import("../spec_cost_gate.zig").Gate;
+    var gate = Gate{ .mode = .plain, .ms = 392.0, .tokens = 80.0, .serial_ms = 2.0, .retrial = 64, .reprobe_scale = 8 };
+    var first_fresh: f64 = 0;
+    observeGroupPlain(&cost, &gate, &first_fresh, 8, 42.4, null, false);
+    try std.testing.expectEqual(@as(u32, 8), gate.plain_tokens);
+    try std.testing.expect(gate.serial_ms.? < 3.0);
+    observeGroupPlain(&cost, &gate, &first_fresh, 8, 42.4, null, false);
+    try std.testing.expectEqual(@as(u32, 16), gate.plain_tokens);
+    try std.testing.expect(gate.serial_ms.? < 3.5);
+    observeGroupPlain(&cost, &gate, &first_fresh, 8, 42.4, null, false);
+    try std.testing.expectApproxEqAbs(@as(f64, 5.30), gate.serial_ms.?, 1e-9);
+    try std.testing.expectEqual(gate.retrial, gate.plain_tokens);
+    try std.testing.expectEqual(@import("../spec_cost_gate.zig").Action.round, gate.next());
 }
 
 test "hy4 grouped .rows pushRowsLmHeadNax eligibility predicate requires STQ head, unseeded non-greedy slots, and > 8 rows" {

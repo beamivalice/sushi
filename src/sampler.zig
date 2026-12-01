@@ -1014,7 +1014,7 @@ pub fn sampleRowsAnySeed(params: []const SamplingParams) bool {
     return false;
 }
 
-fn sampleRowsLazy(row_logits: []const mlx.mlx_array, params: []const SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
+pub fn sampleRowsLazy(row_logits: []const mlx.mlx_array, params: []const SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
     const n: c_int = @intCast(row_logits.len);
     const past_engine_draw = mlx.engine.isStream(s) and row_logits.len > sampler_draw.max_rows;
     if (row_logits.len == 1 or !sampleRowsHomogeneous(params) or sampleRowsAnySeed(params) or past_engine_draw) {

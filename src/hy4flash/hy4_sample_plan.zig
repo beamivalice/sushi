@@ -275,6 +275,117 @@ fn recordGroupedVerdicts(m: *Model, p: *Plans, masks: Masks) !void {
     }
 }
 
+fn recordJoinedSamplesPass(
+    m: *Model,
+    n_rows: usize,
+    masks: Masks,
+    gpa: std.mem.Allocator,
+    fill: core.Fill,
+    batched: bool,
+    greedy: bool,
+) !plan_trace.Trace {
+    const s = m.s;
+    const vocab: c_int = @intCast(m.config.vocab);
+    const logits_block = m.logits_fixed[0].?;
+    var logits_views: [max_verdict_rows]Arr = @splat(mlx.mlx_array_new());
+    defer for (logits_views[0..n_rows]) |a| if (a.ctx != null) {
+        _ = mlx.mlx_array_free(a);
+    };
+    for (0..n_rows) |i| {
+        var row = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(row);
+        try mlx.check(mlx.mlx_slice(&row, logits_block, &[_]c_int{ @intCast(i), 0 }, 2, &[_]c_int{ @intCast(i + 1), vocab }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        try mlx.check(mlx.mlx_reshape(&logits_views[i], row, &[_]c_int{ 1, 1, vocab }, 3, s));
+    }
+    var params: [max_verdict_rows]sampler.SamplingParams = undefined;
+    for (params[0..n_rows], 0..) |*sp, i| {
+        sp.* = .{
+            .draw_root = 1 + @as(u64, i),
+            .suppress_mask = masks.suppress,
+            .temperature = if (greedy) 0.0 else 1.0,
+        };
+        if (!batched and !greedy) {
+            sp.top_k = 40;
+            sp.top_p = 0.9;
+            sp.min_p = 0.05;
+            sp.seed = 7;
+            sp.repeat_penalty = 1.1;
+            sp.presence_penalty = 0.5;
+        }
+    }
+    const few_ids = [_]u32{ 1, 2, 3 };
+
+    var driver: plan.Driver = .{ .gpa = gpa };
+    defer driver.deinit();
+    var rec = plan.Recorder.begin(gpa);
+    defer rec.deinit();
+    {
+        try core.beginRecording(.{ .dry = .{ .driver = &driver, .fill = fill } }, &rec);
+        defer core.endRecording() catch {};
+        if (batched) {
+            const lazy = try sampler.sampleRowsLazy(logits_views[0..n_rows], params[0..n_rows], s);
+            defer _ = mlx.mlx_array_free(lazy);
+            try mlx.check(mlx.mlx_array_eval(lazy));
+        } else {
+            var lazies: [max_verdict_rows]Arr = @splat(mlx.mlx_array_new());
+            var made: usize = 0;
+            defer for (lazies[0..made]) |a| if (a.ctx != null) {
+                _ = mlx.mlx_array_free(a);
+            };
+            for (0..n_rows) |i| {
+                const step: sampler.Step = .{ .logits = logits_views[i], .sampling = params[i], .generated = &few_ids };
+                lazies[i] = try sampler.sampleStep(std.heap.page_allocator, step, s);
+                made = i + 1;
+            }
+            const eval_vec = mlx.mlx_vector_array_new_data(&lazies, made);
+            defer _ = mlx.mlx_vector_array_free(eval_vec);
+            try mlx.check(mlx.mlx_eval(eval_vec));
+        }
+    }
+    return rec.end() catch |e| {
+        if (e == error.PlanEscape) {
+            const at = rec.escape.?;
+            log.err("{s} PlanEscape in joined sample rows={d} batched={any} at ordinal {d} ({d} B)\n", .{
+                token_cfg.log_tag,
+                n_rows,
+                batched,
+                at,
+                rec.asks.items[at].bytes,
+            });
+        }
+        return e;
+    };
+}
+
+fn recordJoinedSamplesChecked(m: *Model, p: *Plans, n_rows: usize, masks: Masks, batched: bool, greedy: bool) !void {
+    var zeros = try recordJoinedSamplesPass(m, n_rows, masks, p.gpa, .zeros, batched, greedy);
+    defer zeros.deinit();
+    var ramp = try recordJoinedSamplesPass(m, n_rows, masks, p.gpa, .ramp, batched, greedy);
+    defer ramp.deinit();
+    if (plan_trace.firstDifference(zeros.view(), ramp.view())) |d| {
+        log.err("{s} joined sample ({d} rows, batched={any}) records two shapes under two fills ({t} at {d})\n", .{
+            token_cfg.log_tag,
+            n_rows,
+            batched,
+            d.what,
+            d.at,
+        });
+        return error.PlanReadbackSteers;
+    }
+    p.narrow = p.narrow.max(try plan.region.needWithGuard(p.gpa, &zeros, p.alignment, p.guard));
+}
+
+fn recordJoinedSamples(m: *Model, p: *Plans, masks: Masks) !void {
+    if (p.joined < 2 or m.logits_rows < 2) return;
+    const row_cap: usize = if (p.sample.rows_max >= 2) @as(usize, p.sample.rows_max) else @as(usize, @intCast(m.logits_rows));
+    const n_rows = @min(@min(p.joined, max_verdict_rows), row_cap);
+    if (n_rows < 2) return;
+    try recordJoinedSamplesChecked(m, p, n_rows, masks, true, false);
+    try recordJoinedSamplesChecked(m, p, n_rows, masks, true, true);
+    const n_hetero = @min(n_rows, token_slots / 2);
+    try recordJoinedSamplesChecked(m, p, n_hetero, masks, false, false);
+}
+
 /// Initializes sample state (settling sampler draw kernels and allocating the fixed token ring) without dry probes
 /// when a verified cached plan envelope supplies `p.narrow`.
 pub fn initCached(m: *Model, p: *Plans, masks: Masks) !void {
@@ -304,6 +415,7 @@ pub fn record(m: *Model, p: *Plans, masks: Masks) !void {
         draw,
     );
     try recordGroupedVerdicts(m, p, masks);
+    try recordJoinedSamples(m, p, masks);
 }
 
 test "hy4 sample plan: sampleRowsMax covers grouped joined rows without clamping to verify_rows_max and fillAscendingCuts fits cap" {
