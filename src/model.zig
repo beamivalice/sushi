@@ -535,6 +535,12 @@ pub const ModelConfig = struct {
 
     attn_fused_qkv: bool = false, // checkpoint ships self_attn.q_k_v_proj = [q | k | v] rows
     has_final_norm: bool = true, // false when a hyper-connection mixer replaces model.norm
+
+    // Tensor parallel CLI/env overrides (Cooler JACCL)
+    tp_rank: ?u32 = null,
+    tp_size: ?u32 = null,
+    tp_coord: ?[]const u8 = null,
+    ibv_devices: ?[]const u8 = null,
     /// How many keys ONE query reads during prefill at this prompt length: every
     /// served arch attends the whole prompt (dense causal).
     pub fn prefillAttnKeys(self: *const ModelConfig, seq: u64) u64 {
@@ -966,21 +972,38 @@ pub const ModelConfig = struct {
             self.num_experts_per_tok > 0 and self.hidden_size > 0 and self.moe_intermediate_size > 0;
     }
 
+    pub fn tpSlicePlan(self: *const ModelConfig) ?@import("tp/slice_plan.zig").SlicePlan {
+        const d = self.dsv41 orelse return null;
+        const tp_slice = @import("tp/slice_plan.zig");
+        const rs = tp_slice.resolveRankSize(self.tp_rank, self.tp_size, self.ibv_devices);
+        if (rs.size <= 1) return null;
+        return tp_slice.SlicePlan.initWithVocab(rs.rank, rs.size, d.o_groups, d.moe_inter, d.vocab) catch null;
+    }
+
     /// The routed-expert geometry every streamed store, cache and bill reads.
     pub fn expertGeometry(self: *const ModelConfig) expert_quant.Geometry {
+        var inter = self.moe_intermediate_size;
+        var tp_moe: ?expert_quant.TpMoeSlice = null;
+        if (self.tpSlicePlan()) |pl| {
+            if (pl.moeRange()) |mr| {
+                inter = (mr.hi - mr.lo) * 128;
+                tp_moe = .{ .lo = mr.lo, .hi = mr.hi, .grains = pl.moe_grains };
+            } else |_| {}
+        }
         return .{
             .layers = @intCast(self.num_hidden_layers),
             .experts = @intCast(self.num_experts),
             .hidden = if (self.expert_hidden != 0) self.expert_hidden else self.hidden_size,
             .fused_prefix = self.expert_key_prefix orelse "model.language_model.layers.",
             .union_within_cache = self.expert_union_within_cache,
-            .intermediate = self.moe_intermediate_size,
+            .intermediate = inter,
             .first_moe_layer = @intCast(self.first_k_dense_replace),
             .exl3_n = self.expert_quant_rate.n,
             .exl3_rates = self.expert_quant_rates,
             .tile_order = self.expert_tile_order,
             .shape = self.expert_shape,
             .drop_n = self.drop_expert,
+            .tp_moe_slice = tp_moe,
         };
     }
 
@@ -1366,3 +1389,7 @@ pub const wrapFilledRegion = model_weights.wrapFilledRegion;
 pub const wrapSmallHostBytes = model_weights.wrapSmallHostBytes;
 pub const loadedKey = model_weights.loadedKey;
 pub const shouldKeepWeightKey = model_weights.shouldKeepWeightKey;
+
+const weights_where = @import("weights_where.zig");
+pub const TensorSlice = weights_where.TensorSlice;
+pub const SlicedSpan = weights_where.SlicedSpan;

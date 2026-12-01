@@ -97,6 +97,7 @@ var test_log: ?TestLog = null;
 /// `SUSHI_TEST_SELECT`: one test-name prefix a line, and `!<prefix>` lines that drop what they match; the process runs
 /// only the tests it selects, so several run steps of one binary each run their own. Unset, every test runs.
 var select: ?[]const u8 = null;
+var shard: ?[]const u8 = null;
 /// The selected tests' indexes in `builtin.test_functions`, in the order the build runner was told them.
 var selected_tests: []u32 = &.{};
 
@@ -178,6 +179,18 @@ fn selectTests(gpa: std.mem.Allocator, step: ?[]const u8) void {
     if (select != null and kept.items.len == 0) {
         std.debug.print("step '{s}': SUSHI_TEST_SELECT selects no test of this binary\n", .{step orelse "(no SUSHI_TEST_STEP)"});
         std.process.exit(1);
+    }
+    if (shard) |raw| {
+        const slash = std.mem.indexOfScalar(u8, raw, '/') orelse panic("SUSHI_TEST_SHARD={s}: expected idx/total", .{raw});
+        const idx = std.fmt.parseUnsigned(usize, raw[0..slash], 10) catch panic("SUSHI_TEST_SHARD={s}: bad index", .{raw});
+        const total = std.fmt.parseUnsigned(usize, raw[slash + 1 ..], 10) catch panic("SUSHI_TEST_SHARD={s}: bad total", .{raw});
+        if (total == 0 or idx >= total) panic("SUSHI_TEST_SHARD={s}: require 0 <= idx < total", .{raw});
+        var write: usize = 0;
+        for (kept.items, 0..) |fn_idx, k| if (k % total == idx) {
+            kept.items[write] = fn_idx;
+            write += 1;
+        };
+        kept.items.len = write;
     }
     selected_tests = kept.items;
 }
@@ -278,6 +291,7 @@ pub fn main(start: std.process.Init.Minimal) void {
         test_log = .{ .path = path, .step = step };
     }
     select = init.environ.getPosix("SUSHI_TEST_SELECT");
+    shard = init.environ.getPosix("SUSHI_TEST_SHARD");
     selectTests(std.heap.page_allocator, init.environ.getPosix("SUSHI_TEST_STEP"));
 
     if (builtin.fuzz) {

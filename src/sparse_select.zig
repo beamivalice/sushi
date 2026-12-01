@@ -529,8 +529,17 @@ fn probeTopkOnce(s: mlx.mlx_stream) !void {
 /// Chunks a row of `n` scores splits into for its top-k. Past these sizes one threadgroup a row leaves the GPU idle;
 /// below them, or at a wide k, the merge costs what the split saves (`sushi-ubench run dsv41.topk`).
 pub fn topkSplits(rows: usize, n: usize, k: usize) usize {
-    if (rows > topk_split_rows or k > topk_split_max_k) return 1;
-    return if (n >= (if (rows == 1) topk_split_min_n_one_row else topk_split_min_n)) topk_splits else 1;
+    if (rows > topk_split_rows) return 1;
+    if (k <= topk_split_max_k) {
+        if (n >= (if (rows == 1) topk_split_min_n_one_row else topk_split_min_n)) return topk_splits;
+        if (rows == 1 and n >= 32768) return @max(@as(usize, 2), @min(@as(usize, 8), n / 4096));
+        return 1;
+    }
+    if (rows == 1 and k <= 2048 and n >= 16384) {
+        const s = @min(@as(usize, 4), n / k);
+        return if (s >= 2) s else 1;
+    }
+    return 1;
 }
 
 const topk_split_rows = 16;

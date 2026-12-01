@@ -61,10 +61,14 @@ pub fn biasesOf(p: Projection) Component {
     };
 }
 
+/// On-the-fly TP strided read inside one expert component: `outer` strips of `piece` bytes spaced by `stride` bytes.
+pub const Strided = struct { outer: u32, stride: u64, piece: u64 };
+
 pub const SourceSpan = struct {
     file: u16,
     offset: u64,
     len: u64,
+    strided: ?Strided = null,
 };
 
 /// `language_model.model.layers.` is the qwen4 pack's nesting, `model.layers.`
@@ -265,8 +269,9 @@ pub const LayerGroups = struct {
     }
 };
 
-/// Where one tensor of a group sits: its shard, first byte, bytes per expert and expert count.
-pub const GroupPiece = struct { file: u16 = 0, base: u64 = 0, per_expert: u64 = 0, experts: u32 = 0 };
+/// Where one tensor of a group sits: its shard, first byte, sliced bytes per expert, full bytes per
+/// expert (`per_expert_file`, 0 = `per_expert`), optional intra-expert strided slice (`strided`), and expert count.
+pub const GroupPiece = struct { file: u16 = 0, base: u64 = 0, per_expert: u64 = 0, per_expert_file: u64 = 0, strided: ?Strided = null, experts: u32 = 0 };
 
 /// A layer's pieces by group, then by component (weight, scales, biases per projection, as trellis, suh, svh).
 pub const GroupPieces = [rate_group_limit][component_count]GroupPiece;
@@ -309,11 +314,13 @@ pub fn groupedLayerSpans(
         for (0..component_count) |ci| {
             const piece = pieces[g][ci];
             if (piece.experts != plan.groups[g].experts) return error.Exl3GroupGeometry;
+            const step = if (piece.per_expert_file != 0) piece.per_expert_file else piece.per_expert;
             for (0..piece.experts) |local| {
                 spans[(at + local) * component_count + ci] = .{
                     .file = piece.file,
-                    .offset = std.math.add(u64, piece.base, @as(u64, @intCast(local)) * piece.per_expert) catch return error.InvalidExpertTensor,
+                    .offset = std.math.add(u64, piece.base, @as(u64, @intCast(local)) * step) catch return error.InvalidExpertTensor,
                     .len = piece.per_expert,
+                    .strided = piece.strided,
                 };
             }
         }

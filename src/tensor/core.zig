@@ -118,6 +118,9 @@ pub const Store = struct {
     escaped: bool = false,
     /// Every byte is zero: the buffer is new from the device and nothing has written it (`takeZero`).
     known_zero: bool = false,
+    /// Highest RDMA sequence reading from or writing into this store.
+    rdma_write_seq: u64 = 0,
+    rdma_read_seq: u64 = 0,
 
     const Origin = union(enum) {
         /// An ask of a dry recording: no buffer. A host ask keeps a host scratch of its bytes, which its filler writes
@@ -324,7 +327,50 @@ const State = struct {
     pass_level_hi: u32 = 0,
     /// The counter page (`counterPage`), made at its first ask.
     counters: ?*Tensor = null,
+    /// Zero-host-drain RDMA overlap watermarks.
+    gpu_waited_rdma: u64 = 0,
+    rdma_seq_submitted: u64 = 0,
+    pass_wait_rdma: u64 = 0,
+    pass_rdma_ops: u32 = 0,
+    rdma_pending_src_seq: u64 = 0,
+    rdma_pending_src_rdma_seq: u64 = 0,
 };
+
+pub var rdma_cb_stride: u32 = 1;
+pub var use_input_coherent: bool = false;
+
+pub const RdmaSync = struct {
+    gpu_done_buf: metal.Buffer,
+    rdma_done_buf: metal.Buffer,
+    gpu_done_ptr: *std.atomic.Value(u32),
+    rdma_done_ptr: *std.atomic.Value(u32),
+    fence_wait: metal.Pipeline,
+    input_coherent: metal.Pipeline,
+    fence_update: metal.Pipeline,
+    wait_fn: *const fn (ctx: *anyopaque, seq: u64) Error!void,
+    ctx: *anyopaque,
+};
+
+var rdma_sync: ?RdmaSync = null;
+
+pub fn setRdmaSync(cfg: ?RdmaSync) void {
+    rdma_sync = cfg;
+    if (state) |*s| {
+        s.gpu_waited_rdma = 0;
+        s.rdma_seq_submitted = 0;
+        s.pass_wait_rdma = 0;
+        s.rdma_pending_src_seq = 0;
+        s.rdma_pending_src_rdma_seq = 0;
+    }
+    if (arena) |*ar| {
+        ar.ring_rdma_seq = @splat(0);
+        ar.scratch_rdma_seq = 0;
+    }
+}
+
+fn rdmaDoneCached() u64 {
+    return if (rdma_sync) |rs| @as(u64, rs.rdma_done_ptr.load(.acquire)) else std.math.maxInt(u64);
+}
 
 pub const Stats = struct {
     dispatches: u64 = 0,
@@ -821,6 +867,8 @@ pub const poison = struct {
     fn handOut(s: *State, store: *Store, bytes: usize) Error!void {
         const b = byte orelse return;
         if (store.seq > s.done and store.seq < s.seq) try waitFor(s, store.seq);
+        const rseq = @max(store.rdma_read_seq, store.rdma_write_seq);
+        if (rseq > 0) if (rdma_sync) |rs| try rs.wait_fn(rs.ctx, rseq);
         if (store.seq <= s.done) @memset(store.ptr[0..bytes], b) else skipped += 1;
     }
 };
@@ -910,14 +958,21 @@ fn poolStore(len: usize, for_host: bool) Error!*Store {
     while (at > 0) {
         at -= 1;
         const store = list.items[at];
+        const rseq = @max(store.rdma_read_seq, store.rdma_write_seq);
         if (for_host and store.seq > s.done) continue;
+        if (for_host and rseq > 0 and rseq > rdmaDoneCached()) continue;
         // A buffer the open pass already binds would make its next dispatch wait for the ones before it.
         if (store.seq == s.seq and s.pass != null) continue;
         if (comptime builtin.is_test) try poison.handOut(s, store, bytes);
         _ = list.swapRemove(at);
+        if (!for_host and rseq > s.gpu_waited_rdma and rseq > rdmaDoneCached()) {
+            s.pass_wait_rdma = @max(s.pass_wait_rdma, rseq);
+        }
         store.refs = 1;
         store.len = len;
         store.known_zero = false;
+        store.rdma_read_seq = 0;
+        store.rdma_write_seq = 0;
         s.stats.pool_free -= bytes;
         s.stats.pool_asked += len;
         if (peakTraceOn()) tracePoolAsk(store, s.stats.pool_bytes - s.stats.pool_free);
@@ -998,6 +1053,8 @@ fn evict(s: *State, bytes: u64) bool {
             at -= 1;
             const store = list.items[at];
             if (store.seq > s.done) continue;
+            const rseq = @max(store.rdma_read_seq, store.rdma_write_seq);
+            if (rseq > 0 and rseq > rdmaDoneCached()) continue;
             _ = list.swapRemove(at);
             _ = s.writers.remove(store);
             store.buffer.release();
@@ -1143,6 +1200,8 @@ fn dropStore(store: *Store) void {
             } else |_| {
                 // No room to keep it: it goes once the passes that bind it have run.
                 if (store.seq > s.done) waitFor(s, store.seq) catch {};
+                const rseq = @max(store.rdma_read_seq, store.rdma_write_seq);
+                if (rseq > 0) if (rdma_sync) |rs| rs.wait_fn(rs.ctx, rseq) catch {};
                 _ = s.writers.remove(store);
                 store.buffer.release();
                 s.stats.pool_bytes -= classBytes(class);
@@ -1153,9 +1212,10 @@ fn dropStore(store: *Store) void {
         .held => {},
         .arena => |a| dropArenaStore(store, a.owner, a.at, a.len, a.host),
         // The buffer aliases pages someone else keeps: the last pass that binds it runs before they may go.
-        .mlx, .mapped => if (store.seq > s.done) {
+        .mlx, .mapped => if (store.seq > s.done or (store.rdma_read_seq > 0 and rdma_sync != null and store.rdma_read_seq > rdmaDoneCached())) {
             s.retired.append(gpa, store) catch {
                 waitFor(s, store.seq) catch {};
+                if (store.rdma_read_seq > 0) if (rdma_sync) |rs| rs.wait_fn(rs.ctx, store.rdma_read_seq) catch {};
                 freeAlias(s, store);
             };
         } else freeAlias(s, store),
@@ -1604,6 +1664,10 @@ const Arena = struct {
     layout: plan.region.Layout,
     /// Per replica of the host ring, the last pass of the execution that filled it last.
     ring_seq: [ring_replicas]u64 = @splat(0),
+    /// Per replica of the host ring, the highest RDMA sequence submitted during the execution that filled it last.
+    ring_rdma_seq: [ring_replicas]u64 = @splat(0),
+    /// Highest unwaited RDMA source sequence from a previous execution's scratch before `region.fit` reset.
+    scratch_rdma_seq: u64 = 0,
     /// Completed or started arena executions (cycles host-ring replicas).
     executions: u64 = 0,
     /// The arena stores alive now, each at its `live_at`: one alive when its execution ends escaped.
@@ -2101,6 +2165,12 @@ fn beginRegion(mode: plan.Mode, target: ?*NarrowArena) Error!void {
     region.replica = @intCast(ar.executions % ar.layout.replicas);
     ar.executions += 1;
     region.ring_ready = false;
+    if (ar.scratch_rdma_seq > s.gpu_waited_rdma) {
+        s.pass_wait_rdma = @max(s.pass_wait_rdma, ar.scratch_rdma_seq);
+    }
+    if (s.rdma_pending_src_rdma_seq > s.gpu_waited_rdma) {
+        s.pass_wait_rdma = @max(s.pass_wait_rdma, s.rdma_pending_src_rdma_seq);
+    }
     refused_wide = null;
     active_arena = ar;
     plan.session = .{ .mode = mode };
@@ -2129,6 +2199,10 @@ fn leaveRegion(ar: *Arena) void {
         s.stats.wide_last_high = high;
     }
     ar.ring_seq[region.replica] = if (s.pass != null) s.seq else s.seq - 1;
+    ar.ring_rdma_seq[region.replica] = s.rdma_seq_submitted;
+    if (s.rdma_pending_src_rdma_seq > s.gpu_waited_rdma) {
+        ar.scratch_rdma_seq = @max(ar.scratch_rdma_seq, s.rdma_pending_src_rdma_seq);
+    }
     for (ar.live.items) |store| store.escaped = true;
     ar.escaped += @intCast(ar.live.items.len);
     ar.live.clearRetainingCapacity();
@@ -2145,10 +2219,13 @@ fn arenaStore(len: usize, for_host: bool) Error!*Store {
     const place_len = if (for_host) aligned else aligned + (if (comptime builtin.is_test) ar.layout.guard else 0);
     var at: u64 = undefined;
     var after: u64 = region.begin;
+    var gap_mark: u64 = 0;
     if (for_host) {
         if (!region.ring_ready) {
             const seq = ar.ring_seq[region.replica];
             if (seq > s.done) try waitFor(s, seq);
+            const rseq = ar.ring_rdma_seq[region.replica];
+            if (rseq > 0) if (rdma_sync) |rs| try rs.wait_fn(rs.ctx, rseq);
             region.ring_ready = true;
         }
         if (region.host_top + place_len > ar.layout.h) {
@@ -2187,6 +2264,7 @@ fn arenaStore(len: usize, for_host: bool) Error!*Store {
             return refusing("an execution's scratch past the region the load holds", error.WideFull);
         }
         at = ar.layout.h * ar.layout.replicas + got.at;
+        gap_mark = got.mark;
         after = @max(after, got.mark);
     }
     errdefer if (for_host) {
@@ -2205,6 +2283,14 @@ fn arenaStore(len: usize, for_host: bool) Error!*Store {
         store.lev_write = floor;
         store.lev_whole = floor;
         s.stats.arena_floors += 1;
+    }
+    if (!for_host) {
+        if (ar.scratch_rdma_seq > s.gpu_waited_rdma) {
+            s.pass_wait_rdma = @max(s.pass_wait_rdma, ar.scratch_rdma_seq);
+        }
+        if (gap_mark > 0 and (gap_mark >> 32) <= s.rdma_pending_src_seq and s.rdma_pending_src_rdma_seq > s.gpu_waited_rdma) {
+            s.pass_wait_rdma = @max(s.pass_wait_rdma, s.rdma_pending_src_rdma_seq);
+        }
     }
     if (comptime builtin.is_test) if (!for_host) try arena_check.handOut(s, ar, store, place_len, after);
     store.live_at = @intCast(ar.live.items.len);
@@ -2234,6 +2320,8 @@ pub const arena_check = struct {
         // so a place whose last tenant ran in the open pass goes unpoisoned. A mark at level 0 names no dispatch at all.
         const ran = after >> 32 < s.seq or @as(u32, @truncate(after)) == 0;
         if (ran and s.flying.items.len > 0) try waitFor(s, s.seq - 1);
+        const pending_rdma = @max(s.rdma_pending_src_rdma_seq, ar.scratch_rdma_seq);
+        if (ran and pending_rdma > 0) if (rdma_sync) |rs| try rs.wait_fn(rs.ctx, pending_rdma);
         var i: usize = 0;
         while (i < guards.items.len) {
             const g = guards.items[i];
@@ -2732,6 +2820,9 @@ pub fn pass() Error!metal.Pass {
         }
     }
     if (s.pass == null) {
+        if (s.flying.items.len >= 254) {
+            try waitFor(s, s.flying.items[s.flying.items.len - 254].seq);
+        }
         s.pass = s.dev.beginConcurrent(&s.rec);
     }
     return s.pass.?;
@@ -2761,6 +2852,9 @@ fn appendPassMapped(s: *State, ptr: usize, len: usize) void {
 fn bindBuffer(s: *State, p: metal.Pass, t: *const Tensor, index: usize) void {
     if (t.store.origin == .dry or t.store.dry_written) @panic("engine: a real dispatch binds a store a dry recording made or wrote: reset the state it ran on");
     if (t.store.escaped) @panic("engine: a dispatch binds an arena store its execution left alive: its bytes are another execution's");
+    if (t.store.rdma_write_seq > s.gpu_waited_rdma) {
+        s.pass_wait_rdma = @max(s.pass_wait_rdma, t.store.rdma_write_seq);
+    }
     t.store.seq = s.seq;
     s.pass_binds.put(gpa, t.store, {}) catch @panic("engine: out of memory tracking a pass");
     if (t.store.origin == .mapped) {
@@ -3149,21 +3243,101 @@ fn discardOpenPass(s: *State, open: metal.Pass) void {
     s.pass_dispatches = 0;
     s.pass_level_hi = 0;
     s.pass_freed = 0;
+    s.pass_wait_rdma = 0;
+    s.pass_rdma_ops = 0;
 }
 
 /// Ends the open pass's encoding rules and hands it to the GPU: it waits for the passes that wrote what it binds
 /// and marks what it writes.
 fn commitPass(s: *State, open: metal.Pass) Error!void {
-    if (fill_marks.live.load(.acquire) != 0) try refuseFillingReads(s, open);
+    return commitPassWithSignal(s, open, null, 0);
+}
+
+fn flushRdmaWait(s: *State, open_pass: *metal.Pass) bool {
+    var waited_rdma = false;
+    if (s.pass_wait_rdma > s.gpu_waited_rdma) {
+        if (rdma_sync) |rs| {
+            open_pass.ensureEncoder();
+            const saved_rec = open_pass.rec;
+            open_pass.rec = null;
+            open_pass.pipeline(rs.fence_wait);
+            open_pass.buffer(rs.rdma_done_buf, 0, 0);
+            open_pass.constant(@as(u32, @truncate(s.pass_wait_rdma)), 1);
+            open_pass.dispatch(.{ .x = 1 }, .{ .x = 1 });
+            open_pass.memoryBarrier();
+            open_pass.rec = saved_rec;
+            waited_rdma = true;
+        }
+        s.gpu_waited_rdma = s.pass_wait_rdma;
+        if (s.gpu_waited_rdma >= s.rdma_pending_src_rdma_seq) s.rdma_pending_src_rdma_seq = 0;
+    }
+    s.pass_wait_rdma = 0;
+    return waited_rdma;
+}
+
+fn encodeRdmaSignal(open_pass: *metal.Pass, rdma_src: ?*const Tensor, rdma_sig: u64, need_barrier: bool) void {
+    const rs = rdma_sync orelse return;
+    if (rdma_sig == 0) return;
+    open_pass.ensureEncoder();
+    if (need_barrier) open_pass.memoryBarrier();
+    if (use_input_coherent) {
+        if (rdma_src) |src| {
+            const byte_start = src.store.at + src.offset;
+            const word_start = byte_start & ~@as(usize, 3);
+            const byte_end = byte_start + src.nbytes();
+            const words: u32 = if (byte_end > word_start) @intCast((byte_end - word_start + 3) / 4) else 0;
+            if (words > 0) {
+                open_pass.pipeline(rs.input_coherent);
+                open_pass.buffer(src.store.buffer, word_start, 0);
+                open_pass.constant(words, 1);
+                open_pass.dispatch(.{ .x = words }, .{ .x = @min(@as(usize, words), 1024) });
+                open_pass.memoryBarrier();
+            }
+        }
+    }
+    open_pass.pipeline(rs.fence_update);
+    open_pass.buffer(rs.gpu_done_buf, 0, 0);
+    open_pass.constant(@as(u32, @truncate(rdma_sig)), 1);
+    open_pass.dispatch(.{ .x = 1 }, .{ .x = 1 });
+}
+
+fn flushPassForRdma(s: *State, open: metal.Pass, rdma_src: *const Tensor, rdma_sig: u64) Error!metal.Pass {
+    if (s.pass_rdma_ops == 0 and fill_marks.live.load(.acquire) != 0) try refuseFillingReads(s, open);
+    var open_pass = open;
+    const waited_rdma = flushRdmaWait(s, &open_pass);
+    const had_work = s.rec.cmds.items.len > 0 or waited_rdma;
+    s.stats.barriers += open_pass.replay();
+    const saved_rec = open_pass.rec;
+    open_pass.rec = null;
+    encodeRdmaSignal(&open_pass, rdma_src, rdma_sig, had_work);
+    open_pass.memoryBarrier();
+    open_pass.rec = saved_rec;
+    s.pass_rdma_ops += 1;
+    return open_pass;
+}
+
+fn commitPassWithSignal(s: *State, open: metal.Pass, rdma_src: ?*const Tensor, rdma_sig: u64) Error!void {
+    if (s.pass_rdma_ops == 0 and fill_marks.live.load(.acquire) != 0) try refuseFillingReads(s, open);
     errdefer discardOpenPass(s, open);
     // At most `passes` committed and unfinished once this one is: the open pass is not one of them, so no wait commits it.
-    if (plan.session.mode == .narrow and s.flying.items.len >= execution_pass_bounds.passes)
-        try waitFor(s, s.flying.items[s.flying.items.len - execution_pass_bounds.passes].seq);
+    // Keep flying command buffers strictly below `newCommandQueueWithMaxCommandBufferCount: 256` across all modes.
+    const max_flying_cb: usize = 254;
+    const pass_cap = @min(if (rdma_sync != null) @max(execution_pass_bounds.passes, max_flying_cb) else execution_pass_bounds.passes, max_flying_cb);
+    if (s.flying.items.len >= max_flying_cb) {
+        try waitFor(s, s.flying.items[s.flying.items.len - max_flying_cb].seq);
+    } else if (plan.session.mode == .narrow and s.flying.items.len >= pass_cap) {
+        try waitFor(s, s.flying.items[s.flying.items.len - pass_cap].seq);
+    }
     const fence = try s.dev.fence();
     errdefer fence.release();
     s.writers.ensureUnusedCapacity(gpa, s.pass_writes.count()) catch return error.OutOfMemory;
     s.flying.ensureUnusedCapacity(gpa, 1) catch return error.OutOfMemory;
-    s.stats.barriers += open.replay();
+    var open_pass = open;
+    const waited_rdma = flushRdmaWait(s, &open_pass);
+    const had_work = s.rec.cmds.items.len > 0 or waited_rdma;
+    s.stats.barriers += open_pass.replay();
+    open_pass.rec = null;
+    encodeRdmaSignal(&open_pass, rdma_src, rdma_sig, had_work);
     clearHazards(s);
     // Each pass also waits for the one before it, so passes finish in the order of their numbers and the event's
     // value says that every pass up to it has run.
@@ -3171,7 +3345,7 @@ fn commitPass(s: *State, open: metal.Pass) Error!void {
     var n_waited: usize = 0;
     if (s.flying.items.len > 0) {
         waited[0] = s.flying.items[s.flying.items.len - 1].fence;
-        open.waitFence(waited[0]);
+        open_pass.waitFence(waited[0]);
         n_waited = 1;
     }
     var binds = s.pass_binds.keyIterator();
@@ -3181,7 +3355,7 @@ fn commitPass(s: *State, open: metal.Pass) Error!void {
         var seen = false;
         for (waited[0..n_waited]) |w| seen = seen or w.raw == writer.fence.raw;
         if (seen) continue;
-        open.waitFence(writer.fence);
+        open_pass.waitFence(writer.fence);
         if (n_waited < waited.len) {
             waited[n_waited] = writer.fence;
             n_waited += 1;
@@ -3193,15 +3367,16 @@ fn commitPass(s: *State, open: metal.Pass) Error!void {
     s.pass_kernels = .{};
     var writes = s.pass_writes.keyIterator();
     while (writes.next()) |store| s.writers.putAssumeCapacity(store.*, flying);
-    open.updateFence(fence);
+    open_pass.updateFence(fence);
     clearPassBinds(s);
-    s.flying.appendAssumeCapacity(.{ .cmd = open.commit(), .fence = fence, .seq = s.seq, .phase = phase, .kernels = kernels });
+    s.flying.appendAssumeCapacity(.{ .cmd = open_pass.commit(), .fence = fence, .seq = s.seq, .phase = phase, .kernels = kernels });
     s.stats.commit_ns += nowNs() - t0;
     s.stats.longest_pass = @max(s.stats.longest_pass, s.pass_dispatches);
     s.seq += 1;
     s.pass_dispatches = 0;
     s.pass_level_hi = 0;
     s.pass_freed = 0;
+    s.pass_rdma_ops = 0;
     s.stats.submits += 1;
     s.stats.most_flying = @max(s.stats.most_flying, s.flying.items.len);
 }
@@ -3251,6 +3426,29 @@ pub fn submit() Error!void {
     const open = s.pass orelse return;
     s.pass = null;
     try commitPass(s, open);
+    s.stats.handovers += 1;
+}
+
+/// Hands the open pass to the GPU signaling `gpu_done_buf` at `rdma_seq` after making `src` coherent,
+/// and records RDMA read/write watermarks so subsequent GPU passes and host reads synchronize without draining the host thread.
+pub fn submitForRdma(src: *const Tensor, dst: *Tensor, rdma_seq: u64) Error!void {
+    const s = try st();
+    const rs = rdma_sync orelse return submit();
+    _ = rs;
+    if (s.pass == null) _ = try pass();
+    const open = s.pass.?;
+    s.pass = null;
+    const src_gpu_seq = if (src.store.seq == s.seq or s.pass_binds.contains(src.store)) s.seq else src.store.seq;
+    if (rdma_cb_stride > 1 and s.pass_rdma_ops + 1 < rdma_cb_stride and s.pass_dispatches < execution_pass_bounds.dispatches and s.pass_freed < pass_freed_cap) {
+        s.pass = try flushPassForRdma(s, open, src, rdma_seq);
+    } else {
+        try commitPassWithSignal(s, open, src, rdma_seq);
+    }
+    src.store.rdma_read_seq = @max(src.store.rdma_read_seq, rdma_seq);
+    dst.store.rdma_write_seq = @max(dst.store.rdma_write_seq, rdma_seq);
+    s.rdma_seq_submitted = @max(s.rdma_seq_submitted, rdma_seq);
+    s.rdma_pending_src_seq = @max(s.rdma_pending_src_seq, src_gpu_seq);
+    s.rdma_pending_src_rdma_seq = @max(s.rdma_pending_src_rdma_seq, rdma_seq);
     s.stats.handovers += 1;
 }
 
@@ -3348,7 +3546,8 @@ fn noteGpuSpan(s: *State, span: [2]f64, before: u8) void {
 }
 
 fn syncState(s: *State) Error!void {
-    return waitFor(s, s.seq);
+    try waitFor(s, s.seq);
+    if (s.rdma_seq_submitted > 0) if (rdma_sync) |rs| try rs.wait_fn(rs.ctx, s.rdma_seq_submitted);
 }
 
 /// Waits until pass `upto` and every pass before it have run; the open pass is submitted first when it is one of
@@ -3386,7 +3585,16 @@ fn waitFor(s: *State, upto_in: u64) Error!void {
     }
     // A failed pass ends the rest for the caller, not for the GPU: the passes behind it run on, and each still binds
     // its buffers until it ends.
-    if (failed != null) for (s.flying.items) |f| f.cmd.waitDone();
+    if (failed != null) {
+        if (rdma_sync) |rs| if (s.rdma_seq_submitted > 0) {
+            rs.gpu_done_ptr.store(@truncate(s.rdma_seq_submitted), .release);
+            rs.rdma_done_ptr.store(@truncate(s.rdma_seq_submitted), .release);
+        };
+        for (s.flying.items) |f| f.cmd.waitDone();
+        if (rdma_sync) |rs| if (s.rdma_seq_submitted > 0) {
+            rs.wait_fn(rs.ctx, s.rdma_seq_submitted) catch {};
+        };
+    }
     // A pass that failed may have stopped a counted launch part way: its counters start again from zero.
     if (failed != null) if (s.counters) |c| @memset(c.store.ptr[0 .. counter_words * 4], 0);
     s.stats.wait_ns += nowNs() - t0;
@@ -3420,7 +3628,10 @@ fn waitFor(s: *State, upto_in: u64) Error!void {
         if (store.seq > s.done) {
             s.retired.items[kept] = store;
             kept += 1;
-        } else freeAlias(s, store);
+        } else {
+            if (store.rdma_read_seq > 0) if (rdma_sync) |rs| rs.wait_fn(rs.ctx, store.rdma_read_seq) catch {};
+            freeAlias(s, store);
+        }
     }
     s.retired.shrinkRetainingCapacity(kept);
     metal.commitResident();
@@ -3439,6 +3650,20 @@ pub fn freshForHost(dtype: Dtype, shape: []const c_int) Error!*Tensor {
     return freshFor(dtype, shape, true);
 }
 
+fn waitRdmaForStore(s: *State, store: *const Store) Error!void {
+    const rseq = @max(store.rdma_write_seq, store.rdma_read_seq);
+    if (rseq == 0) return;
+    const rs = rdma_sync orelse return;
+    // When rdma_cb_stride > 1, flushPassForRdma may hold an uncommitted GPU->RDMA fence update in s.pass.
+    // Hand it over before blocking on the RDMA worker so wait_fn can observe completion.
+    if (s.pass) |open| {
+        s.pass = null;
+        try commitPass(s, open);
+        s.stats.handovers += 1;
+    }
+    try rs.wait_fn(rs.ctx, rseq);
+}
+
 /// `t`'s bytes for the host to read once the pass that last wrote them has run: a queued pass that only reads them
 /// may still be running. Row-contiguous tensors only. A host write takes `hostBytes`.
 pub fn hostRead(t: *const Tensor) Error![]u8 {
@@ -3454,6 +3679,7 @@ pub fn hostRead(t: *const Tensor) Error![]u8 {
             if (w.seq > s.done) try waitFor(s, w.seq);
         }
     }
+    try waitRdmaForStore(s, t.store);
     return (t.store.ptr + t.offset)[0..t.nbytes()];
 }
 
@@ -3468,6 +3694,7 @@ pub fn waitWritten(t: *const Tensor) Error!void {
             if (w.seq > s.done) try waitFor(s, w.seq);
         }
     }
+    try waitRdmaForStore(s, t.store);
 }
 
 /// `t`'s bytes on the host once every pass that binds them has run, for the host to write. Row-contiguous tensors only.
@@ -3483,6 +3710,7 @@ pub fn hostBytes(t: *const Tensor) Error![]u8 {
     const s = try st();
     if (t.store.seq > s.done) try waitFor(s, t.store.seq);
     t.store.known_zero = false;
+    try waitRdmaForStore(s, t.store);
     return (t.store.ptr + t.offset)[0..t.nbytes()];
 }
 
@@ -5476,4 +5704,392 @@ test "arena_check: guards are purged on ended with byte==null and on narrowArena
     try narrowArenaDestroy(na);
     na_live = false;
     for (arena_check.guards.items) |g| try t.expect(g.ar != na);
+}
+
+test "submitForRdma protects D97 arena scratch reuse, hostRead, and host-ring wraparound without host drains" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const stock = @import("stock.zig");
+    const dev = try metal.device();
+    const gbuf = try dev.alloc(64);
+    defer gbuf.release();
+    @memset(gbuf.bytes(), 0);
+    const rbuf = try dev.alloc(64);
+    defer rbuf.release();
+    @memset(rbuf.bytes(), 0);
+    const gpu_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(gbuf.bytes().ptr));
+    const rdma_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(rbuf.bytes().ptr));
+
+    const Ctx = struct {
+        gpu_ptr: *std.atomic.Value(u32),
+        rdma_ptr: *std.atomic.Value(u32),
+        done: std.atomic.Value(u64) = .init(0),
+        src: [*]const u8 = undefined,
+        dst: [*]u8 = undefined,
+        len: usize = 0,
+        fn wait(ptr: *anyopaque, seq: u64) Error!void {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            while (c.done.load(.acquire) < seq) std.atomic.spinLoopHint();
+        }
+    };
+    var ctx: Ctx = .{ .gpu_ptr = gpu_ptr, .rdma_ptr = rdma_ptr };
+    setRdmaSync(.{
+        .gpu_done_buf = gbuf,
+        .rdma_done_buf = rbuf,
+        .gpu_done_ptr = gpu_ptr,
+        .rdma_done_ptr = rdma_ptr,
+        .fence_wait = try stock.kernel("fence_wait"),
+        .input_coherent = try stock.kernel("input_coherent"),
+        .fence_update = try stock.kernel("fence_update"),
+        .wait_fn = Ctx.wait,
+        .ctx = &ctx,
+    });
+    defer {
+        sync() catch {};
+        setRdmaSync(null);
+    }
+
+    try arenaFor(.{ .g = 64 * 1024, .h = 64 * 1024, .guard = 0 });
+    defer arenaRelease() catch {};
+
+    try beginNarrow();
+    var narrow_open = true;
+    defer if (narrow_open) abortNarrow();
+
+    const ops = @import("ops.zig");
+    const a = try fromHost(std.mem.sliceAsBytes(&[_]f32{ 1, 2, 3, 4 }), .float32, &.{4});
+    const xc = try ops.binary(.add, a, a);
+    release(a);
+    const y = try freshHost(.float32, &.{4});
+
+    ctx.src = xc.store.ptr + xc.offset;
+    ctx.dst = y.store.ptr + y.offset;
+    ctx.len = 16;
+    const s = try st();
+    const seq_before_submit = s.seq;
+    try submitForRdma(xc, y, 1);
+    // Dropping xc returns its scratch to region.fit.gaps with mark = seq_before_submit.
+    release(xc);
+
+    // Reusing xc's gap in the next pass arms pass_wait_rdma and binds y without a host wait.
+    const next_scratch = try fresh(.float32, &.{4});
+    const y2 = try ops.binary(.add, y, y);
+    try t.expect(s.pass_wait_rdma >= 1);
+    try t.expect(s.rdma_pending_src_seq >= seq_before_submit);
+
+    // Simulate RDMA worker after GPU signals gpu_done_buf = 1.
+    const Worker = struct {
+        fn run(c: *Ctx) void {
+            while (c.gpu_ptr.load(.acquire) < 1) std.atomic.spinLoopHint();
+            const src_f: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, c.src[0..c.len]));
+            const dst_f: []f32 = @alignCast(std.mem.bytesAsSlice(f32, c.dst[0..c.len]));
+            for (src_f, dst_f) |sv, *dv| dv.* = sv * 10.0;
+            c.rdma_ptr.store(1, .release);
+            c.done.store(1, .release);
+        }
+    };
+    const thr = try std.Thread.spawn(.{}, Worker.run, .{&ctx});
+    defer thr.join();
+
+    // hostRead waits on Ctx.wait + GPU pass writing y2 without hanging.
+    const got = std.mem.bytesAsSlice(f32, try hostRead(y2));
+    try t.expectEqual(@as(f32, 40.0), got[0]);
+    try t.expectEqual(@as(f32, 160.0), got[3]);
+
+    release(next_scratch);
+    release(y);
+    release(y2);
+    try endNarrow();
+    narrow_open = false;
+}
+
+test "evict and poolStore(for_host) wait for rdma_done_buf even when gpu_waited_rdma advanced at encode time" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const stock = @import("stock.zig");
+    const s = try st();
+    const was_stride = rdma_cb_stride;
+    rdma_cb_stride = 1;
+    defer rdma_cb_stride = was_stride;
+    const was_free_cap = free_cap;
+    free_cap = null;
+    defer free_cap = was_free_cap;
+    const was_limit = s.pool_limit;
+    s.pool_limit = null;
+    defer s.pool_limit = was_limit;
+
+    try sync();
+    trim();
+    const base_pool_bytes = s.stats.pool_bytes;
+
+    const dev = try metal.device();
+    const gbuf = try dev.alloc(64);
+    defer gbuf.release();
+    @memset(gbuf.bytes(), 0);
+    const rbuf = try dev.alloc(64);
+    defer rbuf.release();
+    @memset(rbuf.bytes(), 0);
+    const gpu_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(gbuf.bytes().ptr));
+    const rdma_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(rbuf.bytes().ptr));
+
+    const Ctx = struct {
+        done: std.atomic.Value(u64) = .init(0),
+        fn wait(ptr: *anyopaque, seq: u64) Error!void {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            while (c.done.load(.acquire) < seq) std.atomic.spinLoopHint();
+        }
+    };
+    var ctx: Ctx = .{};
+    setRdmaSync(.{
+        .gpu_done_buf = gbuf,
+        .rdma_done_buf = rbuf,
+        .gpu_done_ptr = gpu_ptr,
+        .rdma_done_ptr = rdma_ptr,
+        .fence_wait = try stock.kernel("fence_wait"),
+        .input_coherent = try stock.kernel("input_coherent"),
+        .fence_update = try stock.kernel("fence_update"),
+        .wait_fn = Ctx.wait,
+        .ctx = &ctx,
+    });
+    defer {
+        sync() catch {};
+        setRdmaSync(null);
+    }
+    defer {
+        rdma_ptr.store(10, .release);
+        ctx.done.store(10, .release);
+    }
+
+    const ops = @import("ops.zig");
+    const a = try fresh(.float32, &.{ 256 * 1024 });
+    @memset(try hostBytes(a), 0);
+    const src = try ops.unary(.negative, a);
+    release(a);
+    const dst = try freshHost(.float32, &.{ 256 * 1024 });
+    var dst_released = false;
+    defer if (!dst_released) release(dst);
+
+    const src_store = src.store;
+    const src_class = classOf(src_store.len);
+    const pass10_seq = s.seq;
+    try submitForRdma(src, dst, 1);
+
+    // Pass 11 binds dst and encodes fence_wait(rdma_done_buf, 1), advancing gpu_waited_rdma = 1
+    // while rdma_done_buf is still 0. Release src after y's allocation so y cannot pop src_store.
+    const y = try ops.unary(.negative, dst);
+    var y_released = false;
+    defer if (!y_released) release(y);
+    release(src);
+    try submit();
+    try t.expectEqual(@as(u64, 1), s.gpu_waited_rdma);
+
+    // Wait only for Pass 10 so src_store.seq <= s.done while RDMA worker is still reading src_store.
+    try waitFor(s, pass10_seq);
+    try t.expect(src_store.seq <= s.done);
+    try t.expectEqual(@as(u32, 0), rdma_ptr.load(.acquire));
+
+    // Neither evict() nor poolStore(for_host=true) may touch src_store before rdma_done_buf reaches 1.
+    try t.expect(!evict(s, base_pool_bytes));
+    try t.expect(std.mem.indexOfScalar(*Store, s.free[src_class].items, src_store) != null);
+    const host_reuse = try freshHost(.float32, &.{ 256 * 1024 });
+    try t.expect(host_reuse.store != src_store);
+    release(host_reuse);
+
+    // Complete RDMA 1; now Pass 11 finishes and evict() can release src_store.
+    rdma_ptr.store(1, .release);
+    ctx.done.store(1, .release);
+    release(y);
+    y_released = true;
+    release(dst);
+    dst_released = true;
+    try sync();
+    try t.expect(evict(s, base_pool_bytes));
+    try t.expectEqual(@as(?usize, null), std.mem.indexOfScalar(*Store, s.free[src_class].items, src_store));
+}
+
+test "cross-region beginNarrow -> leaveNarrow -> beginNarrow protects rdma_pending_src_rdma_seq after region.fit reset" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const stock = @import("stock.zig");
+    try sync();
+    trim();
+
+    const dev = try metal.device();
+    const gbuf = try dev.alloc(64);
+    defer gbuf.release();
+    @memset(gbuf.bytes(), 0);
+    const rbuf = try dev.alloc(64);
+    defer rbuf.release();
+    @memset(rbuf.bytes(), 0);
+    const gpu_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(gbuf.bytes().ptr));
+    const rdma_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(rbuf.bytes().ptr));
+
+    const Ctx = struct {
+        done: std.atomic.Value(u64) = .init(0),
+        fn wait(ptr: *anyopaque, seq: u64) Error!void {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            while (c.done.load(.acquire) < seq) std.atomic.spinLoopHint();
+        }
+    };
+    var ctx: Ctx = .{};
+    setRdmaSync(.{
+        .gpu_done_buf = gbuf,
+        .rdma_done_buf = rbuf,
+        .gpu_done_ptr = gpu_ptr,
+        .rdma_done_ptr = rdma_ptr,
+        .fence_wait = try stock.kernel("fence_wait"),
+        .input_coherent = try stock.kernel("input_coherent"),
+        .fence_update = try stock.kernel("fence_update"),
+        .wait_fn = Ctx.wait,
+        .ctx = &ctx,
+    });
+    defer {
+        sync() catch {};
+        setRdmaSync(null);
+    }
+    defer {
+        rdma_ptr.store(10, .release);
+        ctx.done.store(10, .release);
+    }
+
+    try arenaFor(.{ .g = 64 * 1024, .h = 64 * 1024, .guard = 0 });
+    defer arenaRelease() catch {};
+
+    const ops = @import("ops.zig");
+    const s = try st();
+    const ar = &arena.?;
+
+    // Execution 1: submitForRdma on scratch xc, endNarrow without any GPU op binding y (gpu_waited_rdma stays 0).
+    try beginNarrow();
+    var narrow_open = true;
+    defer if (narrow_open) abortNarrow();
+
+    const a = try fromHost(std.mem.sliceAsBytes(&[_]f32{ 1, 2, 3, 4 }), .float32, &.{4});
+    const xc = try ops.binary(.add, a, a);
+    release(a);
+    const xc_at = xc.store.at;
+    const y = try freshHost(.float32, &.{4});
+    try submitForRdma(xc, y, 1);
+    release(xc);
+    release(y);
+    try t.expectEqual(@as(u64, 0), s.gpu_waited_rdma);
+    try t.expectEqual(@as(u64, 1), s.rdma_pending_src_rdma_seq);
+    try endNarrow();
+    narrow_open = false;
+    try t.expectEqual(@as(u64, 1), ar.scratch_rdma_seq);
+
+    // Execution 2: region.fit resets to offset 0 (gap_mark == 0), yet pass_wait_rdma must still arm for RDMA 1.
+    try beginNarrow();
+    narrow_open = true;
+    try t.expect(s.pass_wait_rdma >= 1);
+    const next_scratch = try fresh(.float32, &.{4});
+    try t.expectEqual(xc_at, next_scratch.store.at);
+    try t.expect(s.pass_wait_rdma >= 1);
+    const z = try ops.unary(.negative, next_scratch);
+    try submit();
+    try t.expect(s.gpu_waited_rdma >= 1);
+    release(z);
+    release(next_scratch);
+    rdma_ptr.store(1, .release);
+    ctx.done.store(1, .release);
+    try endNarrow();
+    narrow_open = false;
+
+    // Execution 3: once gpu_waited_rdma >= ar.scratch_rdma_seq, no redundant wait is armed.
+    try beginNarrow();
+    narrow_open = true;
+    try t.expectEqual(@as(u64, 0), s.pass_wait_rdma);
+    try endNarrow();
+    narrow_open = false;
+}
+
+test "hostRead and waitWritten flush an open signal pass held by rdma_cb_stride > 1" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const stock = @import("stock.zig");
+    const ops = @import("ops.zig");
+    try sync();
+    trim();
+
+    const prev_sync = rdma_sync;
+    const prev_stride = rdma_cb_stride;
+    defer {
+        sync() catch {};
+        setRdmaSync(prev_sync);
+        rdma_cb_stride = prev_stride;
+    }
+
+    const dev = try metal.device();
+    const gbuf = try dev.alloc(64);
+    defer gbuf.release();
+    @memset(gbuf.bytes(), 0);
+    const rbuf = try dev.alloc(64);
+    defer rbuf.release();
+    @memset(rbuf.bytes(), 0);
+    const gpu_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(gbuf.bytes().ptr));
+    const rdma_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(rbuf.bytes().ptr));
+
+    const Ctx = struct {
+        waited: u64 = 0,
+        pass_closed_when_waited: bool = false,
+        fn waitFn(ctx_p: *anyopaque, seq: u64) Error!void {
+            const c: *@This() = @ptrCast(@alignCast(ctx_p));
+            c.pass_closed_when_waited = (try st()).pass == null;
+            c.waited = seq;
+        }
+    };
+    var ctx = Ctx{};
+    setRdmaSync(.{
+        .gpu_done_buf = gbuf,
+        .rdma_done_buf = rbuf,
+        .gpu_done_ptr = gpu_ptr,
+        .rdma_done_ptr = rdma_ptr,
+        .fence_wait = try stock.kernel("fence_wait"),
+        .input_coherent = try stock.kernel("input_coherent"),
+        .fence_update = try stock.kernel("fence_update"),
+        .wait_fn = Ctx.waitFn,
+        .ctx = &ctx,
+    });
+    rdma_cb_stride = 4;
+
+    const a = try fromHost(std.mem.sliceAsBytes(&[_]f32{ 1, 2, 3, 4 }), .float32, &.{4});
+    defer release(a);
+    const x = try ops.binary(.add, a, a);
+    defer release(x);
+    const y = try freshHost(.float32, &.{4});
+    defer release(y);
+
+    // flushPassForRdma leaves the GPU->RDMA fence update in s.pass because rdma_cb_stride == 4 > 1.
+    try submitForRdma(x, y, 7);
+    const s = try st();
+    try t.expect(s.pass != null);
+
+    // Reading or waiting on y must hand over s.pass before calling rdma_sync.wait_fn.
+    _ = try hostRead(y);
+    try t.expect(ctx.pass_closed_when_waited);
+    try t.expectEqual(@as(u64, 7), ctx.waited);
+    try sync();
+}
+
+test "commitPass and pass cap flying command buffers below Metal 256 limit across wide and narrow" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    try sync();
+    trim();
+
+    const a = try fromHost(std.mem.sliceAsBytes(&[_]f32{ 1, 2, 3, 4 }), .float32, &.{4});
+    defer release(a);
+    const s = try st();
+    try t.expectEqual(@as(usize, 0), s.flying.items.len);
+
+    // Wide/off mode: submit > 256 consecutive passes without caller sync; flying must stay <= 254.
+    var max_seen: usize = 0;
+    for (0..265) |_| {
+        _ = try pass();
+        try submit();
+        max_seen = @max(max_seen, s.flying.items.len);
+        try t.expect(s.flying.items.len <= 254);
+    }
+    try t.expect(max_seen > 0);
+    try sync();
 }

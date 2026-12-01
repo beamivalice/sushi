@@ -135,4 +135,7 @@ test {
     _ = @import("tensor/plan/plan_trace.zig");
     _ = @import("tensor/plan/plan_region.zig");
     _ = @import("tensor/plan/plan_api.zig");
+    _ = @import("tp/jaccl.zig");
+    _ = @import("tp/slice_plan.zig");
+    _ = @import("tp/rpc.zig");
 }

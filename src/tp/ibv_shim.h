@@ -1,0 +1,84 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct ibv_device ibv_shim_device;
+typedef struct ibv_context ibv_shim_context;
+typedef struct ibv_pd ibv_shim_pd;
+typedef struct ibv_cq ibv_shim_cq;
+typedef struct ibv_qp ibv_shim_qp;
+typedef struct ibv_mr ibv_shim_mr;
+
+typedef struct {
+    uint8_t raw[16];
+} ibv_shim_gid;
+
+typedef struct {
+    int32_t lid;
+    uint32_t qpn;
+    uint32_t psn;
+    ibv_shim_gid gid;
+    uint8_t sgid_index;
+    uint8_t _pad[3];
+} ibv_shim_dest;
+
+typedef struct {
+    uint64_t wr_id;
+    int32_t status;
+    uint32_t opcode;
+    uint32_t byte_len;
+    uint32_t qp_num;
+} ibv_shim_wc;
+
+typedef struct {
+    void* addr;
+    size_t len;
+    uint32_t lkey;
+    uint32_t rkey;
+} ibv_shim_mr_info;
+
+// Init / availability (loads "librdma.dylib" + 17 symbols once via pthread_once).
+int ibv_shim_init(void);
+int ibv_shim_available(void);
+
+// Device discovery & lifecycle.
+ibv_shim_device** ibv_shim_get_device_list(int* num_devices);
+void ibv_shim_free_device_list(ibv_shim_device** list);
+const char* ibv_shim_get_device_name(ibv_shim_device* dev);
+ibv_shim_context* ibv_shim_open_device(ibv_shim_device* dev);
+int ibv_shim_close_device(ibv_shim_context* ctx);
+
+// PD / CQ / QP / MR.
+ibv_shim_pd* ibv_shim_alloc_pd(ibv_shim_context* ctx);
+int ibv_shim_dealloc_pd(ibv_shim_pd* pd);
+ibv_shim_cq* ibv_shim_create_cq(ibv_shim_context* ctx, int cqe);
+int ibv_shim_destroy_cq(ibv_shim_cq* cq);
+ibv_shim_qp* ibv_shim_create_qp(ibv_shim_context* ctx, ibv_shim_pd* pd, ibv_shim_cq* cq, uint32_t max_send_wr, uint32_t max_recv_wr);
+int ibv_shim_destroy_qp(ibv_shim_qp* qp);
+
+ibv_shim_mr* ibv_shim_reg_mr(ibv_shim_pd* pd, void* addr, size_t len, ibv_shim_mr_info* out_info);
+int ibv_shim_dereg_mr(ibv_shim_mr* mr);
+
+// Port/GID query + QP state transitions (INIT -> RTR -> RTS) + error check.
+int ibv_shim_query_dest(ibv_shim_context* ctx, ibv_shim_qp* qp, uint8_t port_num, uint32_t psn, ibv_shim_dest* out);
+int ibv_shim_qp_init(ibv_shim_qp* qp, uint8_t port_num);
+int ibv_shim_qp_rtr(ibv_shim_qp* qp, const ibv_shim_dest* dst, uint8_t port_num, uint8_t sgid_index);
+int ibv_shim_qp_rts(ibv_shim_qp* qp, uint32_t sq_psn);
+int ibv_shim_qp_in_error(ibv_shim_qp* qp);
+
+// Non-inline wrappers around verbs inline ops (ibv_post_send, ibv_post_recv, ibv_poll_cq).
+int ibv_shim_post_send(ibv_shim_qp* qp, uint64_t wr_id, uint64_t addr, uint32_t length, uint32_t lkey);
+int ibv_shim_post_recv(ibv_shim_qp* qp, uint64_t wr_id, uint64_t addr, uint32_t length, uint32_t lkey);
+int ibv_shim_poll_cq(ibv_shim_cq* cq, int num_entries, ibv_shim_wc* out_wcs);
+
+// ARMv8.6-a native bfloat16 reductions (0.31 us vs 0.94 us for 5120 elems).
+void ibv_shim_bf16_sum_inplace(const uint16_t* __restrict src, uint16_t* __restrict dst, size_t n);
+void ibv_shim_bf16_sum2(const uint16_t* __restrict a, const uint16_t* __restrict b, uint16_t* __restrict out, size_t n);
+
+#ifdef __cplusplus
+}
+#endif

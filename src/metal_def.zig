@@ -96,6 +96,33 @@ pub fn launchInPlace(s: mlx.mlx_stream, def: *Def, inputs: []const A, outs: []co
     return true;
 }
 
+/// Launches `def` on `s` whose last output is the engine's counter page (`mlx.kernelApplyCounted`, engine stream only).
+pub fn launchCounted(s: mlx.mlx_stream, def: *Def, inputs: []const A, outs: []const OutSpec, grid: Grid, tg: Grid, ints: []const Tmpl, dts: []const TDtype, result: []A) !void {
+    if (!mlx.engine.isStream(s)) return error.TensorUnsupported;
+    const k = try kernelNew(&def.built, def.name, def.ins, def.outs, def.source, def.header);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    for (outs) |o| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, o.shape.ptr, o.shape.len, o.dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(grid[0]), ci(grid[1]), ci(grid[2])));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(tg[0]), ci(tg[1]), ci(tg[2])));
+    for (ints) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t.name, t.v));
+    for (dts) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, t.name, t.dt));
+    const iv = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.kernelApplyCounted(&ov, k, iv, cfg, s) orelse return error.TensorUnsupported);
+    for (result, 0..) |*o, i| {
+        var made = mlx.mlx_array_new();
+        mlx.check(mlx.mlx_vector_array_get(&made, ov, i)) catch |e| {
+            _ = mlx.mlx_array_free(made);
+            for (result[0..i]) |prev| _ = mlx.mlx_array_free(prev);
+            return e;
+        };
+        o.* = made;
+    }
+}
+
 /// The fragment layout and the 16-row matrix-unit product the NAX kernels share.
 pub const NAX_HEADER =
     \\#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
