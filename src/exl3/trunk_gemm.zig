@@ -445,6 +445,10 @@ test "trunk gemm: default int8 prefill bypasses decodeDense on linearWith at M >
     try mlx.requireGpu();
     const t = std.testing;
     if (!kernels.gemmNaxOn()) return error.SkipZigTest;
+    const was_i8 = kernels.int8_prefill_force;
+    defer kernels.int8_prefill_force = was_i8;
+    kernels.int8_prefill_force = true;
+    if (!kernels.int8PrefillActive()) return error.SkipZigTest;
     const linear = @import("linear.zig");
     const fmt = @import("expert_exl3.zig");
     const s = mlx.gpuStream();
@@ -479,8 +483,13 @@ test "trunk gemm: default int8 prefill bypasses decodeDense on linearWith at M >
     const x = mlx.mlx_array_new_data(xs.ptr, &[_]c_int{ rows, @intCast(in) }, 2, .bfloat16);
     defer _ = mlx.mlx_array_free(x);
     const before = decoded_calls;
-    const y = try linear.linearWith(s, x, p, kernels.SPEC1_W15, .{ .decoded_billed = true });
-    defer _ = mlx.mlx_array_free(y);
-    try mlx.check(mlx.mlx_array_eval(y));
+    const y_i8 = try linear.linearWith(s, x, p, kernels.SPEC1_W15, .{ .decoded_billed = true });
+    defer _ = mlx.mlx_array_free(y_i8);
+    try mlx.check(mlx.mlx_array_eval(y_i8));
     try t.expectEqual(before, decoded_calls);
+    kernels.int8_prefill_force = false;
+    const y_f16 = try linear.linearWith(s, x, p, kernels.SPEC1_W15, .{ .decoded_billed = true });
+    defer _ = mlx.mlx_array_free(y_f16);
+    try mlx.check(mlx.mlx_array_eval(y_f16));
+    try t.expectEqual(before + 1, decoded_calls);
 }
