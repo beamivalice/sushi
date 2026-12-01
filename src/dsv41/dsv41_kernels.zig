@@ -1179,10 +1179,16 @@ pub const ATTN_MERGE_SOURCE =
     \\  const float wj = (int(lane) < S && lj > 0.0f) ? metal::precise::exp(pj - M) : 0.0f;
     \\  const float ljwj = (int(lane) < S) ? (lj * wj) : 0.0f;
     \\  total = metal::precise::exp(sk - M);
-    \\  for (int j = 0; j < S; ++j) {
+    \\  auto add_split = [&](int j) {
     \\    const float w = metal::simd_shuffle(wj, ushort(j));
     \\    total += metal::simd_shuffle(ljwj, ushort(j));
     \\    if ((D >= 64 && (D & 63) == 0) || c0 < D) o2 += dsv41_ld2(pacc + (base + j) * D + c0) * w;
+    \\  };
+    \\  if (S == 16) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (int j = 0; j < 16; ++j) add_split(j);
+    \\  } else {
+    \\    for (int j = 0; j < S; ++j) add_split(j);
     \\  }
     \\} else {
     \\  float M = sk;
