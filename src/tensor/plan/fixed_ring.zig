@@ -201,7 +201,7 @@ pub fn storeFixedPair(blocks: *[2]?Arr, turn_ptr: *u1, value: Arr, cap_elems: c_
 pub fn keepSlice(blocks: []?Arr, turn_ptr: *usize, arr: *Arr, min_cap: c_int, s: mlx.mlx_stream) !void {
     if (arr.ctx == null) return;
     if (!mlx.engine.isStream(s) or !mlx.engine.isOurs(arr.*)) return;
-    const n: c_int = @intCast(mlx.mlx_array_size(arr.*));
+    const n = std.math.cast(c_int, mlx.mlx_array_size(arr.*)) orelse return error.TensorShape;
     const idx = try pickSoleSlice(blocks, turn_ptr, s);
     const cur_cap = if (blocks[idx]) |b| mlx.getShape(b)[0] else @max(min_cap, n);
     const fixed = try storeFixed(&blocks[idx], arr.*, @max(cur_cap, @max(min_cap, n)), s);
@@ -214,7 +214,8 @@ pub fn keepSlice(blocks: []?Arr, turn_ptr: *usize, arr: *Arr, min_cap: c_int, s:
 pub fn keepPair(blocks: *[2]?Arr, turn_ptr: *u1, arr: *Arr, min_cap: c_int, s: mlx.mlx_stream) !void {
     if (arr.ctx == null) return;
     if (!mlx.engine.isStream(s) or !mlx.engine.isOurs(arr.*)) return;
-    const cap: c_int = @max(min_cap, @as(c_int, @intCast(mlx.mlx_array_size(arr.*))));
+    const n = std.math.cast(c_int, mlx.mlx_array_size(arr.*)) orelse return error.TensorShape;
+    const cap: c_int = @max(min_cap, n);
     const fixed = try storeFixedPair(blocks, turn_ptr, arr.*, cap, s);
     _ = mlx.mlx_array_free(arr.*);
     arr.* = fixed;
@@ -225,7 +226,8 @@ pub fn keepPair(blocks: *[2]?Arr, turn_ptr: *u1, arr: *Arr, min_cap: c_int, s: m
 pub fn keepOne(slot: *?Arr, arr: *Arr, min_cap: c_int, s: mlx.mlx_stream) !void {
     if (arr.ctx == null) return;
     if (!mlx.engine.isStream(s) or !mlx.engine.isOurs(arr.*)) return;
-    const cap: c_int = @max(min_cap, @as(c_int, @intCast(mlx.mlx_array_size(arr.*))));
+    const n = std.math.cast(c_int, mlx.mlx_array_size(arr.*)) orelse return error.TensorShape;
+    const cap: c_int = @max(min_cap, n);
     const fixed = try storeFixed(slot, arr.*, cap, s);
     _ = mlx.mlx_array_free(arr.*);
     arr.* = fixed;

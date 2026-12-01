@@ -361,7 +361,8 @@ pub const GroupSchedState = struct {
     }
 
     /// Feeds one verified grouped tick into `cost` and `gates[n]`. Skips both when `epoch_moved`, and guards
-    /// `gates[n].observeRound` on `!any_forced and total_tokens > 0` so zero-token rounds never corrupt the gate.
+    /// `gates[n].observeRound` on `!any_forced`, `total_tokens > 0`, and finite non-negative timings with positive total
+    /// so zero-token or non-finite rounds never corrupt the gate.
     pub fn observeVerify(
         self: *GroupSchedState,
         n: usize,
@@ -376,7 +377,14 @@ pub const GroupSchedState = struct {
         if (epoch_moved or n == 0 or n > max_rows) return;
         self.cost.observeVerify(n, total_rows, verify_only_ms, finish_overhead_ms, draft_ms);
         if (!any_forced and total_tokens > 0) {
-            self.gates[n].observeRound(draft_ms + verify_only_ms + finish_overhead_ms, total_tokens);
+            const round_ms = draft_ms + verify_only_ms + finish_overhead_ms;
+            if (std.math.isFinite(draft_ms) and draft_ms >= 0 and
+                std.math.isFinite(verify_only_ms) and verify_only_ms >= 0 and
+                std.math.isFinite(finish_overhead_ms) and finish_overhead_ms >= 0 and
+                std.math.isFinite(round_ms) and round_ms > 0)
+            {
+                self.gates[n].observeRound(round_ms, total_tokens);
+            }
         }
     }
 
@@ -390,12 +398,16 @@ pub const GroupSchedState = struct {
         epoch_moved: bool,
     ) void {
         if (epoch_moved or n == 0 or n > max_rows) return;
+        if (!std.math.isFinite(ms) or ms <= 0) return;
         self.cost.observePlain(n, ms);
         const gate = &self.gates[n];
         const first = &self.first_fresh[n];
         if (round_draft_ms) |draft_ms| {
             first.* = 0;
-            gate.observeRound(draft_ms + ms, @intCast(n));
+            const round_ms = draft_ms + ms;
+            if (std.math.isFinite(draft_ms) and draft_ms >= 0 and std.math.isFinite(round_ms) and round_ms > 0) {
+                gate.observeRound(round_ms, @intCast(n));
+            }
         } else {
             const was_plain = gate.mode == .plain;
             if (!was_plain) first.* = 0;
@@ -422,6 +434,10 @@ pub const GroupSchedState = struct {
         self.pending_tick_obs = null;
         switch (obs) {
             .plain => |p| {
+                if (tick_ns == 0) return;
+                if (p.round_draft_ms) |d| {
+                    if (!std.math.isFinite(d) or d < 0) return;
+                }
                 const ms_total: f64 = @as(f64, @floatFromInt(tick_ns)) / 1e6;
                 const plain_only_ms: f64 = if (p.round_draft_ms) |d| @max(0.1, ms_total - d) else ms_total;
                 self.observePlain(p.n, plain_only_ms, p.round_draft_ms, p.epoch_moved);
@@ -798,4 +814,110 @@ test "group spec policy: classifyGroupPlain, slotWantsGroupDraft, and estimatedP
     cost.plain_ms[2] = std.math.nan(f64);
     cost.base_ms = std.math.nan(f64);
     try std.testing.expectEqual(@as(u64, 0), cost.estimatedPlainNs(2));
+}
+
+test "group spec policy: observeVerify, observePlain, and completePendingTick guard gate against non-finite and non-positive timings" {
+    const nan = std.math.nan(f64);
+    const pos_inf = std.math.inf(f64);
+    const neg_inf = -std.math.inf(f64);
+    const bad_timings = [_]f64{ nan, pos_inf, neg_inf, -1.0 };
+
+    // observeVerify rejects NaN/Inf/negative components, all-zero total, and overflowing total before gate.observeRound.
+    {
+        var gs: GroupSchedState = .{};
+        gs.ensure(fast_test_policy, true);
+        gs.gates[2].serial_ms = 10.0;
+
+        for (bad_timings) |bad| {
+            gs.observeVerify(2, 6, bad, 28.0, 1.0, 5, false, false);
+            gs.observeVerify(2, 6, 4.0, bad, 1.0, 5, false, false);
+            gs.observeVerify(2, 6, 4.0, 28.0, bad, 5, false, false);
+        }
+        gs.observeVerify(2, 6, 0.0, 0.0, 0.0, 5, false, false);
+        gs.observeVerify(2, 6, 1e308, 1e308, 0.0, 5, false, false);
+
+        try std.testing.expectEqual(@as(u32, 0), gs.gates[2].window);
+        try std.testing.expectEqual(@as(f64, 0.0), gs.gates[2].ms);
+        try std.testing.expectEqual(@as(f64, 0.0), gs.gates[2].tokens);
+        try std.testing.expectEqual(@as(u32, 0), gs.gates[2].since_probe);
+    }
+
+    // observePlain ignores NaN/Inf/0/negative ms in both .probe and .plain modes, and guards bad round_draft_ms.
+    {
+        var gs: GroupSchedState = .{};
+        gs.ensure(fast_test_policy, true);
+        for ([_]f64{ nan, pos_inf, neg_inf, 0.0, -2.5 }) |bad| {
+            gs.observePlain(2, bad, null, false);
+            gs.observePlain(2, bad, 4.0, false);
+        }
+        try std.testing.expectEqual(@as(f64, 0.0), gs.cost.plain_ms[2]);
+        try std.testing.expectEqual(@as(u32, 0), gs.gates[2].probe_seen);
+        try std.testing.expectEqual(@as(u32, 0), gs.gates[2].plain_tokens);
+        try std.testing.expectEqual(@as(u32, 0), gs.gates[2].window);
+        try std.testing.expect(gs.gates[2].serial_ms == null);
+
+        // In .plain mode, non-finite/non-positive ms must not corrupt serial_ms or plain_tokens.
+        gs.gates[2] = .{
+            .mode = .plain,
+            .serial_ms = 5.0,
+            .plain_tokens = 2,
+            .retrial = 16,
+            .reprobe_scale = 2,
+        };
+        for ([_]f64{ nan, pos_inf, neg_inf, 0.0, -2.5 }) |bad| {
+            gs.observePlain(2, bad, null, false);
+        }
+        try std.testing.expectApproxEqAbs(@as(f64, 5.0), gs.gates[2].serial_ms.?, 1e-12);
+        try std.testing.expectEqual(@as(u32, 2), gs.gates[2].plain_tokens);
+
+        // Non-finite or negative round_draft_ms skips gate.observeRound even with finite positive ms.
+        for (bad_timings) |bad| {
+            gs.observePlain(2, 20.0, bad, false);
+        }
+        gs.observePlain(2, 1e308, 1e308, false);
+        try std.testing.expectEqual(@as(u32, 0), gs.gates[2].window);
+        try std.testing.expectEqual(@as(f64, 0.0), gs.gates[2].ms);
+        try std.testing.expectEqual(@as(f64, 0.0), gs.gates[2].tokens);
+    }
+
+    // completePendingTick(0) leaves .probe/.plain gates and cost untouched, and non-finite/negative round_draft_ms is ignored.
+    {
+        var gs: GroupSchedState = .{};
+        gs.ensure(fast_test_policy, true);
+
+        gs.pending_tick_obs = .{ .plain = .{ .n = 2, .round_draft_ms = null, .epoch_moved = false } };
+        gs.completePendingTick(0);
+        try std.testing.expect(gs.pending_tick_obs == null);
+        try std.testing.expectEqual(@as(f64, 0.0), gs.cost.plain_ms[2]);
+        try std.testing.expectEqual(@as(u32, 0), gs.gates[2].probe_seen);
+        try std.testing.expectEqual(@as(u32, 0), gs.gates[2].plain_tokens);
+        try std.testing.expect(gs.gates[2].serial_ms == null);
+
+        gs.pending_tick_obs = .{ .plain = .{ .n = 2, .round_draft_ms = 4.0, .epoch_moved = false } };
+        gs.completePendingTick(0);
+        try std.testing.expect(gs.pending_tick_obs == null);
+        try std.testing.expectEqual(@as(f64, 0.0), gs.cost.plain_ms[2]);
+        try std.testing.expectEqual(@as(u32, 0), gs.gates[2].window);
+
+        gs.gates[2] = .{
+            .mode = .plain,
+            .serial_ms = 6.0,
+            .plain_tokens = 4,
+            .retrial = 16,
+            .reprobe_scale = 2,
+        };
+        gs.pending_tick_obs = .{ .plain = .{ .n = 2, .round_draft_ms = null, .epoch_moved = false } };
+        gs.completePendingTick(0);
+        try std.testing.expectApproxEqAbs(@as(f64, 6.0), gs.gates[2].serial_ms.?, 1e-12);
+        try std.testing.expectEqual(@as(u32, 4), gs.gates[2].plain_tokens);
+
+        for (bad_timings) |bad| {
+            gs.pending_tick_obs = .{ .plain = .{ .n = 2, .round_draft_ms = bad, .epoch_moved = false } };
+            gs.completePendingTick(24_000_000);
+            try std.testing.expect(gs.pending_tick_obs == null);
+        }
+        try std.testing.expectEqual(@as(f64, 0.0), gs.cost.plain_ms[2]);
+        try std.testing.expectEqual(@as(u32, 0), gs.gates[2].window);
+        try std.testing.expectEqual(@as(f64, 0.0), gs.gates[2].ms);
+    }
 }
