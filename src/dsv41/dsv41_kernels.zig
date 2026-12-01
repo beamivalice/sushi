@@ -4202,9 +4202,14 @@ const SEG_FFN_IN_BODY: [:0]const u8 =
     \\const int NCH = D / 8;
     \\const int NC = D / 512;
     \\const int W = D / P;
-    \\const int NRT = G * ((R + RG - 1) / RG);
-    \\const int TH = RG * NCH * 4;
     \\const int tg = int(threadgroup_position_in_grid.x);
+    \\#ifdef SEG_RG_CAP
+    \\const int NRT = (E + 7) / 8;
+    \\if (tg >= P + NRT) return;
+    \\#else
+    \\const int NRT = G * ((R + RG - 1) / RG);
+    \\#endif
+    \\const int TH = RG * NCH * 4;
     \\const int tid = int(thread_index_in_threadgroup);
     \\const uint lane = thread_index_in_simdgroup;
     \\const int sg = int(simdgroup_index_in_threadgroup);
@@ -4367,11 +4372,9 @@ const SEG_FFN_IN_BODY: [:0]const u8 =
     \\  threadgroup uint4* h2s = (threadgroup uint4*)tgm4;
     \\  threadgroup float* red = tgm + TH;
     \\  const int rt = tg - P;
-    \\  const int gi = rt % G;
-    \\  const int r0 = (rt / G) * RG;
-    \\  const int e = gi * 4 + sg / 2;
-    \\  const int half_c = (sg & 1) * NC;
     \\#if SEG_EXPAND && defined(SEG_RG_CAP)
+    \\  const int gi = rt;
+    \\  const int e = gi * 8 + sg;
     \\  float ss0 = 0.0f;
     \\  const float4 pr = *(const device float4*)spre;
     \\  const float4 po = *(const device float4*)spost;
@@ -4446,33 +4449,37 @@ const SEG_FFN_IN_BODY: [:0]const u8 =
     \\      }
     \\      const uint4 ov = uint4(o[0], o[1], o[2], o[3]);
     \\      h2s[q] = ov;
-    \\      if (q % G == gi) ((device uint4*)h2)[q] = ov;
+    \\      if (q % NRT == gi) ((device uint4*)h2)[q] = ov;
     \\    }
     \\  }
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  float acc0 = 0.0f;
+    \\  float acc[2] = {};
     \\  for (int c = 0; c < NC; ++c) {
-    \\    const uint4 gwc = e < E ? ((const device uint4*)(gate_w + (size_t)e * D))[(half_c + c) * 32 + lane] : uint4(0u);
-    \\    const uint4 hx = h2s[(half_c + c) * 32 + lane];
-    \\    const uint gv[4] = {gwc.x, gwc.y, gwc.z, gwc.w};
-    \\    const uint hw[4] = {hx.x, hx.y, hx.z, hx.w};
-    \\    for (int i = 0; i < 4; ++i) {
-    \\      acc0 = metal::fma(as_type<float>(hw[i] << 16), as_type<float>(gv[i] << 16), acc0);
-    \\      acc0 = metal::fma(as_type<float>(hw[i] & 0xffff0000u), as_type<float>(gv[i] & 0xffff0000u), acc0);
+    \\    #pragma clang loop unroll(full)
+    \\    for (int side = 0; side < 2; ++side) {
+    \\      const int q = (side * NC + c) * 32 + lane;
+    \\      const uint4 gwc = e < E ? ((const device uint4*)(gate_w + (size_t)e * D))[q] : uint4(0u);
+    \\      const uint4 hx = h2s[q];
+    \\      const uint gv[4] = {gwc.x, gwc.y, gwc.z, gwc.w};
+    \\      const uint hw[4] = {hx.x, hx.y, hx.z, hx.w};
+    \\      for (int i = 0; i < 4; ++i) {
+    \\        acc[side] = metal::fma(as_type<float>(hw[i] << 16), as_type<float>(gv[i] << 16), acc[side]);
+    \\        acc[side] = metal::fma(as_type<float>(hw[i] & 0xffff0000u), as_type<float>(gv[i] & 0xffff0000u), acc[side]);
+    \\      }
     \\    }
     \\  }
-    \\  {
-    \\    const float t = metal::simd_sum(acc0);
-    \\    if (lane == 0) red[8 + sg] = t;
-    \\  }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  if (lane == 0 && (sg & 1) == 0 && e < E) {
-    \\    const float z = red[8 + sg] + red[8 + sg + 1];
+    \\  const float low = metal::simd_sum(acc[0]), high = metal::simd_sum(acc[1]);
+    \\  if (lane == 0 && e < E) {
+    \\    const float z = low + high;
     \\    const float ey = metal::exp(-metal::abs(z)), yp = 1.0f + ey;
     \\    const float lp = yp == 1.0f ? ey : ey * (metal::log(yp) / (yp - 1.0f));
     \\    dsv41_seg_write_f32(scores, uint(e), metal::sqrt(metal::max(z, 0.0f) + lp));
     \\  }
     \\#else
+    \\  const int gi = rt % G;
+    \\  const int r0 = (rt / G) * RG;
+    \\  const int e = gi * 4 + sg / 2;
+    \\  const int half_c = (sg & 1) * NC;
     \\#ifdef SUSHI_METALLIB
     \\  uint4 gw[12];
     \\  float ss[3];

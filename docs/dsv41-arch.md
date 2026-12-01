@@ -614,6 +614,8 @@ Serving is bf16, where neither matters.
 <a id="fused"></a>
 ## Fused kernels
 
+At one-row FFN entry, eight SIMD groups share one expanded and normalized activation. Each SIMD group scores one expert, reduces the two halves of its dot product independently in FP32, then adds them in order. The 384-expert gate expands the activation in 48 router threadgroups per layer.
+
 `src/dsv41/dsv41_kernels.zig` holds Metal kernels, each replacing a chain of MLX ops of `dsv41_model.zig`; the chain stays as
 the reference of its test and as the arm for a scope off the GPU stream or `Model.fused = false`. They are ported from
 mlx-serve's `deepseek_v41.zig` (49bb6be0) and adapted to the original layout: experts are separate `mxfp4` gate, up and
