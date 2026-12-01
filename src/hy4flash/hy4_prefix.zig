@@ -15,8 +15,18 @@ const hy4_model = @import("hy4_model.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const log = @import("../log.zig");
 const live_points = @import("../live_points.zig");
-const arch_seats = @import("../arch/seats.zig");
+const prefix_arch = @import("../arch/prefix.zig");
+const prefix_controller = @import("../arch/prefix_controller.zig");
 const kv_quant = @import("../kv_quant.zig");
+
+const Bridge = prefix_controller.EngineBridge(.{
+    .pc = pc,
+    .kv_disk_cache = kv_disk_cache,
+    .live_points = live_points,
+    .mlx = mlx,
+    .trunk = trunk,
+});
+const Ctrl = prefix_controller.Controller(Bridge, Adapter);
 
 pub const State = *hy4_model.Model;
 
@@ -29,11 +39,11 @@ const snap_slots = [per_layer][2]?usize{ .{ 0, 1 }, .{ 2, 3 }, .{ 4, null }, .{ 
 
 /// Tokens of rows one `g<n>` segment of an SSD entry holds: a point on this grid stores its small state alone, and a
 /// conversation's rows go to its segments once.
-pub const row_span: u32 = 8192;
+pub const row_span: u32 = prefix_controller.default_row_span;
 
 /// Restore points one SSD entry keeps: the `row_span` grid out to a million tokens, with room for prompt-end
 /// and reply-end points of earlier turns. A point holds only its small fixed arrays on disk.
-pub const disk_checkpoint_cap: u32 = 160;
+pub const disk_checkpoint_cap: u32 = prefix_controller.default_disk_checkpoint_cap;
 
 /// What the hot cache keeps beside its entries: for each conversation whose state stays live between its turns, the
 /// last finished request's tokens and the restore points its prefill took, which the next turn may roll the state back
@@ -41,30 +51,15 @@ pub const disk_checkpoint_cap: u32 = 160;
 pub const CacheState = Lives;
 
 /// A load's own state keeps one record; a served load one per seat (`hy4_model.Model.Seat`), by the seat's index.
-pub const Lives = struct {
-    recs: [arch_seats.max]Live = @splat(.{}),
-
-    pub fn deinit(self: *Lives, allocator: std.mem.Allocator) void {
-        for (&self.recs) |*r| r.deinit(allocator);
-    }
-};
+pub const Lives = prefix_controller.Lives(Live);
 
 /// Record `i`'s tokens, null past the last (`prefix_arch.liveRecord`).
-pub fn liveRecord(cs: *const CacheState, i: usize) ?@import("../arch/prefix.zig").LiveRecord {
-    if (i >= cs.recs.len) return null;
-    const r = &cs.recs[i];
-    return .{
-        .tokens = r.tokens.items,
-        .has_tools = r.has_tools,
-        .quant = r.kv,
-        .vision_key = r.vision_key,
-        .media_start = if (r.media_start) |m| @as(usize, m) else null,
-        .ready = r.epoch != null,
-    };
+pub fn liveRecord(cs: *const CacheState, i: usize) ?prefix_arch.LiveRecord {
+    return Ctrl.liveRecord(prefix_arch.LiveRecord, cs, i);
 }
 
 /// Points the live record keeps: the conversation's newest, beside the running request's own (`Model.live_point_cap`).
-pub const record_point_cap = 8;
+pub const record_point_cap = prefix_controller.default_live_point_cap;
 
 /// The most the points a model holds in RAM take, whatever the context (`hy4_ledger.pointsBytes`): the record's and the
 /// running request's.
@@ -118,12 +113,13 @@ pub const Live = struct {
         return live_points.anyUnflushed(self.points.items, disk);
     }
 
+    fn releasePoint(m: State, p: *hy4_model.Model.Point) void {
+        m.releasePoint(p);
+    }
+
     /// Lets go of the points deeper than `pos`: a rollback to `pos` writes over their rows.
     fn dropPointsPast(self: *Live, pos: usize, m: State) void {
-        while (self.points.items.len > 0 and self.points.items[self.points.items.len - 1].pos > pos) {
-            const p = self.points.pop().?;
-            m.releasePoint(&p);
-        }
+        prefix_controller.dropPointsPast(hy4_model.Model.Point, &self.points, pos, m, releasePoint);
     }
 
     /// The request over `m` finished with `tokens`, run under `has_tools` and the media stamp: its points join the
@@ -145,10 +141,7 @@ pub const Live = struct {
             return m.dropLive();
         };
         r.live_points.clearRetainingCapacity();
-        while (self.points.items.len > record_point_cap) {
-            const p = self.points.orderedRemove(0);
-            m.releasePoint(&p);
-        }
+        prefix_controller.trimOldestToCap(hy4_model.Model.Point, &self.points, record_point_cap, m, releasePoint);
         self.tokens.clearRetainingCapacity();
         self.tokens.appendSlice(gpa, tokens) catch return self.clear(m);
         self.media_chain.clearRetainingCapacity();
@@ -166,33 +159,39 @@ pub const Live = struct {
     /// `end` (the prompt's length): where a regenerate/edit of that prompt lands, never a shared restored prefix at
     /// `self.base`.
     pub fn pointBelow(self: *const Live, end: usize) ?usize {
-        var best: ?usize = null;
-        for (self.points.items) |*p| if (p.pos > self.base and p.pos < end and (best == null or p.pos > best.?)) {
-            best = p.pos;
-        };
-        return best;
+        return prefix_controller.pointBelow(self.points.items, self.base, end);
     }
 
     /// What of the record's state serves a request with no read: its position, and the point to roll back to (null:
     /// the state continues as it stands).
     pub const Serve = struct { pos: usize, point: ?*const hy4_model.Model.Point };
 
+    fn servesIdx(self: *const Live, r: *const hy4_model.Request, want: kv_quant.KVQuantConfig, prompt: []const u32, has_tools: bool, media_cap: usize) ?prefix_controller.LiveMatch {
+        const tokens = self.tokens.items;
+        if (self.epoch != r.epoch or tokens.len == 0 or prompt.len < 2 or self.has_tools != has_tools) return null;
+        if (r.kv.scheme != want.scheme or r.kv.bits != want.bits or r.kv.group_size != want.group_size) return null;
+        const limit = prefix_controller.restoreLimit(prefix_controller.sharedPrefixLen(tokens, prompt), null, prompt.len, media_cap);
+        if (self.version == r.version and r.pos > 0 and r.pos <= limit) return .{ .pos = r.pos, .point_idx = null };
+        const idx = prefix_controller.bestPointAtOrBelow(self.points.items, limit) orelse return null;
+        return .{ .pos = self.points.items[idx].pos, .point_idx = idx };
+    }
+
     /// Where the state `r`, the record's, serves a request over `prompt` at KV width `want`: where the last request's
     /// tokens and the prompt part (one short of the prompt, which must forward its last token, and within `media_cap`),
     /// the state as it stands when it is still the record's and stands within that, else the deepest point within it.
     /// A turn under other tools, or a state at another width, takes neither.
     pub fn serves(self: *const Live, r: *const hy4_model.Request, want: kv_quant.KVQuantConfig, prompt: []const u32, has_tools: bool, media_cap: usize) ?Serve {
-        const tokens = self.tokens.items;
-        if (self.epoch != r.epoch or tokens.len == 0 or prompt.len < 2 or self.has_tools != has_tools) return null;
-        if (r.kv.scheme != want.scheme or r.kv.bits != want.bits or r.kv.group_size != want.group_size) return null;
-        const shared = std.mem.indexOfDiff(u32, tokens, prompt) orelse @min(tokens.len, prompt.len);
-        const limit = @min(@min(shared, prompt.len - 1), media_cap);
-        if (self.version == r.version and r.pos > 0 and r.pos <= limit) return .{ .pos = r.pos, .point = null };
-        var best: ?*const hy4_model.Model.Point = null;
-        for (self.points.items) |*p| if (p.pos <= limit and (best == null or p.pos > best.?.pos)) {
-            best = p;
-        };
-        return .{ .pos = (best orelse return null).pos, .point = best };
+        const match = self.servesIdx(r, want, prompt, has_tools, media_cap) orelse return null;
+        return .{ .pos = match.pos, .point = if (match.point_idx) |idx| &self.points.items[idx] else null };
+    }
+
+    fn truncateAfterRollback(self: *Live, m: State, pos: usize) void {
+        self.dropPointsPast(pos, m);
+        if (self.tokens.items.len > pos) self.tokens.shrinkRetainingCapacity(pos);
+        const stamped = pc.truncatedMediaKey(self.media_chain.items, self.vision_key, if (self.media_start) |v| @as(usize, v) else null, pos);
+        self.vision_key = stamped.key;
+        self.media_start = stamped.start;
+        self.base = pos;
     }
 };
 
@@ -208,23 +207,20 @@ pub fn publishLive(hc: *pc.HotPrefixCache, m: State, tokens: []const u32, has_to
     };
     const live = liveFor(hc, m) orelse return;
     live.publishWithChain(m, tokens, has_tools, media, chain);
-    if (live.tokens.items.len > 0 and m.serves_requests) if (r.seat) |seat| if (r.pending_turn.asked > 0) {
-        m.seats[seat].turn = r.pending_turn;
-        r.pending_turn = .{};
+    if (live.tokens.items.len > 0 and m.serves_requests) if (r.seat) |seat| {
+        prefix_controller.commitPendingTurn(&m.seats[seat].turn, &r.pending_turn);
     };
 }
 
 /// The record of a load's own state (seat 0's on a served load).
 pub fn liveOf(hc: *pc.HotPrefixCache) *Live {
-    return &hc.arch.hy4flash.recs[0];
+    return Ctrl.liveOf(hc);
 }
 
 /// The record of the state `m` runs: its own state's one, else that of the seat the lent request holds. Null for a
 /// served request with no seat, which keeps none: its points go to the SSD tier.
 pub fn liveFor(hc: *pc.HotPrefixCache, m: *const hy4_model.Model) ?*Live {
-    if (!m.serves_requests) return &hc.arch.hy4flash.recs[0];
-    const r = m.bound orelse return null;
-    return &hc.arch.hy4flash.recs[r.seat orelse return null];
+    return Ctrl.liveFor(hc, m);
 }
 
 /// The buffers the model holds, each billed to one owner. A stored point shares its rows' buffers with the state while
@@ -349,31 +345,7 @@ fn seatBytes(m: *const hy4_model.Model, i: usize) u64 {
 /// parks another conversation gives it up with its record's points on SSD: the request may roll its state back to a
 /// prefix the two share, or start it over. With every seat held the request runs unseated, by name in the log.
 pub fn seatRequest(hc: *pc.HotPrefixCache, m: State, r: *hy4_model.Request, kv: kv_quant.KVQuantConfig, prompt: []const u32, has_tools: bool, media_limits: kv_disk_cache.MediaLimits, request_id: u64) void {
-    if (!m.serves_requests or m.seats.len == 0 or r.seat != null or r.pos != 0) return;
-    var views: [arch_seats.max]arch_seats.View = undefined;
-    const all = seatViews(hc, m, kv, prompt, has_tools, media_limits, &views);
-    const i = arch_seats.take(all) orelse
-        return log.info("[hy4-prefix] every live seat is held ({d}): this request keeps no live record, and its next turn restores from the SSD tier req={d}\n", .{ m.seats.len, request_id });
-    if (all[i].parked and all[i].reach == 0) {
-        const lent = m.lend(&m.seats[i].req);
-        defer lent.end();
-        flushLive(hc, m, "another conversation takes the seat");
-    }
-    m.takeSeat(r, i);
-    r.pending_turn = .{ .asked = prompt.len, .landed = all[i].reach };
-}
-
-/// The model's seats as `arch_seats` chooses among them for a request over `prompt` at KV width `kv` (null: each
-/// seat's own).
-fn seatViews(hc: *pc.HotPrefixCache, m: *const hy4_model.Model, kv: ?kv_quant.KVQuantConfig, prompt: []const u32, has_tools: bool, media_limits: kv_disk_cache.MediaLimits, views: *[arch_seats.max]arch_seats.View) []const arch_seats.View {
-    for (m.seats, views[0..m.seats.len], 0..) |*seat, *v, i| {
-        const live = &hc.arch.hy4flash.recs[i];
-        v.* = .{ .held = seat.holder != null, .parked = seat.req.pos > 0, .used = seat.used };
-        if (v.held or !v.parked) continue;
-        const got = live.serves(&seat.req, kv orelse seat.req.kv, prompt, has_tools, media_limits.ceilingFor(live.vision_key, live.media_start)) orelse continue;
-        if (got.pos >= seat.turn.ownFrom(live.pointBelow(seat.turn.asked))) v.reach = got.pos;
-    }
-    return views[0..m.seats.len];
+    Ctrl.seatRequest(hc, m, r, kv, prompt, has_tools, media_limits, request_id);
 }
 
 /// Cuts parked seat `i`'s stores back to the rows they hold: the reserve its last request left past them goes. The
@@ -382,8 +354,8 @@ fn trimSeat(m: State, i: usize) u64 {
     const seat = &m.seats[i];
     const before = seatBytes(m, i);
     {
-        const had = mlx.errorPending();
-        defer mlx.dropLatchedErrorUnless(had);
+        const latch = Bridge.Latch.begin();
+        defer latch.drop();
         const lent = m.lend(&seat.req);
         defer lent.end();
         const cap = mlx.engine.uncapped();
@@ -400,35 +372,12 @@ fn trimSeat(m: State, i: usize) u64 {
 /// one's record reaching SSD before its state is released, the least recently used first and the one `prompt`
 /// continues last. The bytes released.
 pub fn releaseSeats(hc: *pc.HotPrefixCache, m: State, want: u64, prompt: []const u32, has_tools: bool, media_limits: kv_disk_cache.MediaLimits, kv: ?kv_quant.KVQuantConfig) u64 {
-    var views: [arch_seats.max]arch_seats.View = undefined;
-    const own: ?usize = if (arch_seats.take(seatViews(hc, m, kv, prompt, has_tools, media_limits, &views))) |i| (if (views[i].reach > 0) i else null) else null;
-    var got: u64 = 0;
-    // An ask for everything (unload, a flush of all) releases whole seats: a cut first would copy rows to free them.
-    if (want != std.math.maxInt(u64)) for (m.seats, 0..) |*seat, i| {
-        if (got >= want) break;
-        if (seat.holder == null and seat.req.pos > 0) got += trimSeat(m, i);
-    };
-    while (got < want) {
-        for (m.seats, views[0..m.seats.len]) |*seat, *v| v.* = .{ .held = seat.holder != null, .parked = seat.req.pos > 0, .used = seat.used };
-        const i = arch_seats.release(views[0..m.seats.len], own) orelse break;
-        got += seatBytes(m, i);
-        {
-            const lent = m.lend(&m.seats[i].req);
-            defer lent.end();
-            releaseLive(hc, m, "admission");
-        }
-        m.dropSeat(i);
-    }
-    return got;
+    return Ctrl.releaseSeats(hc, m, want, prompt, has_tools, media_limits, kv);
 }
 
 /// `flushLive` for every parked seat of a served load (unload, idle, shutdown).
 pub fn flushSeats(hc: *pc.HotPrefixCache, m: State, why: []const u8) void {
-    for (m.seats) |*seat| if (seat.holder == null and seat.req.pos > 0) {
-        const lent = m.lend(&seat.req);
-        defer lent.end();
-        flushLive(hc, m, why);
-    };
+    Ctrl.flushSeats(hc, m, why);
 }
 
 pub fn reset(m: State) void {
@@ -466,11 +415,9 @@ pub fn ramHoldsNoState(xfm: *trunk.Trunk) bool {
 
 /// Restore points one prefill or one RAM entry lists: positions, their state released once a write-through has taken
 /// it or at once (`captureCheckpoint`), their small state the live points' (`Live`).
-pub const checkpoint_cap: u32 = 4;
+pub const checkpoint_cap: u32 = prefix_controller.default_checkpoint_cap;
 
-pub fn checkpointMax(global: u32) u32 {
-    return if (global == 0) checkpoint_cap else @min(global, checkpoint_cap);
-}
+pub const checkpointMax = prefix_controller.checkpointMax;
 
 /// A restore point of the request at `pos`, where it must stand: a live point, and a stored point whose rows are views
 /// of the state's. Only a write-through (`to_ssd`) takes it before the next forward appends (`writeThrough`); any other
@@ -491,20 +438,7 @@ pub fn captureCheckpoint(allocator: std.mem.Allocator, xfm: *trunk.Trunk, ctx: *
 /// grid is its live point only, and reaches the tier at the handover (`flushLive`); a request with no seat keeps no
 /// record, so its tip goes to the tier as it is taken (`live_points.Stage.tip`).
 pub fn writeThrough(hc: *pc.HotPrefixCache, m: State, cache: *const trunk.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, restored: ?kv_disk_cache.RestoredRows, cps: []ssm_cache.SSMCheckpoint, stage: live_points.Stage, s: mlx.mlx_stream) void {
-    writeThroughChain(hc, m, cache, prompt, has_tools, media, hc.takeCommitMeta().media_chain, restored, cps, stage, s);
-}
-
-fn writeThroughChain(hc: *pc.HotPrefixCache, m: State, cache: *const trunk.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, chain: []const pc.MediaSpan, restored: ?kv_disk_cache.RestoredRows, cps: []ssm_cache.SSMCheckpoint, stage: live_points.Stage, s: mlx.mlx_stream) void {
-    defer for (cps) |*cp| cp.release();
-    // A served request with no seat keeps no record: its live points go once the tier has what it takes of them.
-    const live = liveFor(hc, m);
-    defer if (live == null) m.dropLive();
-    const d = if (hc.disk) |*dd| dd else return;
-    if (!live_points.releaseOffGrid(live_points.gridSpan(d), cps, stage.tip(live != null, prompt.len))) return;
-    const base = if (live) |l| l.base else m.reqConst().rows_base;
-    const w = live_points.write(hc, cache.entries, cache.config, prompt, has_tools, media, chain, restored, cps, base, s);
-    if (live) |l| if (w.id) |id| for ([_][]hy4_model.Model.Point{ l.points.items, m.req().live_points.items }) |list| live_points.markOnDisk(list, d, id);
-    log.info("[hy4-prefix] restore points to SSD at {d}: {d:.2} MB staged\n", .{ prompt.len, @as(f64, @floatFromInt(w.bytes)) / 1e6 });
+    Ctrl.writeThroughChain(hc, m, cache, prompt, has_tools, media, hc.takeCommitMeta().media_chain, restored, cps, stage, s);
 }
 
 pub fn writeEndPoint(hc: *pc.HotPrefixCache, m: State, cache: *const trunk.KVCache, tokens: []const u32, has_tools: bool, media: pc.MediaStamp, restored: ?kv_disk_cache.RestoredRows) void {
@@ -515,32 +449,21 @@ pub fn writeEndPoint(hc: *pc.HotPrefixCache, m: State, cache: *const trunk.KVCac
         return;
     };
     if (r.pos != tokens.len) return;
-    const had = mlx.errorPending();
-    defer mlx.dropLatchedErrorUnless(had);
+    const latch = Bridge.Latch.begin();
+    defer latch.drop();
     var cps = [1]ssm_cache.SSMCheckpoint{captureKept(hc.allocator, m, tokens.len) catch |e| {
         log.warn("[hy4-prefix] no restore point behind the reply at {d}: {s}\n", .{ tokens.len, @errorName(e) });
         return;
     }};
     defer cps[0].deinit(hc.allocator);
-    writeThroughChain(hc, m, cache, tokens, has_tools, media, chain, restored, &cps, .decode, m.s);
+    Ctrl.writeThroughChain(hc, m, cache, tokens, has_tools, media, chain, restored, &cps, .decode, m.s);
 }
 
 /// Writes the live record's points that are not on SSD yet, while the rows they stand on are still the state's own:
 /// run where the state is about to be lost (another conversation takes it, unload, shutdown, idle). A record with
 /// images is written under its vision key (`live_points.flush`).
 pub fn flushLive(hc: *pc.HotPrefixCache, m: State, why: []const u8) void {
-    const live = liveFor(hc, m) orelse return;
-    const r = m.req();
-    if (hc.disk == null or live.epoch != r.epoch or live.points.items.len == 0) return;
-    // A pixel key with no boundary proves nothing about where its rows begin.
-    if (live.vision_key != 0 and live.media_start == null) return;
-    const had = mlx.errorPending();
-    defer mlx.dropLatchedErrorUnless(had);
-    const rec: live_points.Record = .{ .tokens = live.tokens.items, .has_tools = live.has_tools, .vision_key = live.vision_key, .media_start = if (live.media_start) |v| @as(usize, v) else null, .media_chain = live.media_chain.items, .restored = live.restored_disk, .base = live.base };
-    const f = live_points.flush(FlushCtx{ .m = m }, hc, live.points.items, rec, @min(live.tokens.items.len, r.pos), m.config.layers, r.kv, m.s, "[hy4-prefix]");
-    if (f.id) |id| live_points.markOnDisk(r.live_points.items, &hc.disk.?, id);
-    if (f.points == 0) return;
-    log.info("[hy4-prefix] live points to SSD ({s}): {d} points to {d}, {d:.2} MB staged\n", .{ why, f.points, f.top, @as(f64, @floatFromInt(f.bytes)) / 1e6 });
+    Ctrl.flushLive(hc, m, why);
 }
 
 /// How `flushLive` captures a live point; its records need no rows marker (`DiskTier.points_hold_state`).
@@ -556,13 +479,11 @@ const FlushCtx = struct {
 
 /// The state is about to be replaced: its record reaches SSD (`flushLive`), then goes.
 pub fn releaseLive(hc: *pc.HotPrefixCache, m: State, why: []const u8) void {
-    const live = liveFor(hc, m) orelse return;
-    flushLive(hc, m, why);
-    live.clear(m);
+    Ctrl.releaseLive(hc, m, why);
 }
 
 pub fn handover(hc: *pc.HotPrefixCache, m: State, _: mlx.mlx_stream) void {
-    releaseLive(hc, m, "handover");
+    Ctrl.handover(hc, m);
 }
 
 /// The live state serves the prompt in place: where the last request's tokens and the prompt part (one short of the
@@ -580,78 +501,7 @@ pub fn rollbackLive(
     media_limits: kv_disk_cache.MediaLimits,
     ram_match: ?pc.RamMatch,
 ) ?pc.LookupResult {
-    const live = liveFor(hc, m) orelse return null;
-    if (rollbackLiveInPlace(hc, live, m, target_cache, target_moe_seq_offset, s, prompt_ids, has_tools, media_limits, ram_match)) |res| return res;
-    // The request starts the state over or restores a stored point: the record's points reach SSD first.
-    releaseLive(hc, m, "handover");
-    return null;
-}
-
-fn rollbackLiveInPlace(
-    hc: *pc.HotPrefixCache,
-    live: *Live,
-    m: State,
-    target_cache: *trunk.KVCache,
-    target_moe_seq_offset: *usize,
-    s: mlx.mlx_stream,
-    prompt_ids: []const u32,
-    has_tools: bool,
-    media_limits: kv_disk_cache.MediaLimits,
-    ram_match: ?pc.RamMatch,
-) ?pc.LookupResult {
-    const r = m.req();
-    // A record of another state: its points' rows are gone.
-    if (live.epoch != r.epoch) {
-        live.clear(m);
-        return null;
-    }
-    // The state and its points hold rows at the width they were made at; a request at another starts over.
-    const got = live.serves(r, target_cache.config, prompt_ids, has_tools, media_limits.ceilingFor(live.vision_key, live.media_start)) orelse return null;
-    const in_place = got.point == null;
-    const best = got.point;
-    const pos = got.pos;
-    // A stored point deeper than the live one serves instead: the RAM entry's, or the SSD tier's.
-    var stored: usize = if (ram_match) |rm| blk: {
-        const cps = hc.entries.items[rm.idx].ssm_checkpoints orelse break :blk 0;
-        break :blk (pc.HotPrefixCache.highestCheckpointAtOrBelow(cps, rm.shared) orelse break :blk 0).pos;
-    } else 0;
-    if (hc.disk) |*d| if (d.bestHybridMatch(prompt_ids, has_tools, target_cache.config, @intCast(prompt_ids.len), media_limits)) |hm| {
-        stored = @max(stored, hm.cp);
-    };
-    if (stored > pos) return null;
-    // The points a request kept and never published are past the record's: not this request's.
-    m.dropLive();
-    // Rolling back strictly below an unflushed tip would discard it permanently: flush to SSD while its rows stand.
-    if (hc.disk) |*d| {
-        const covered = @min(live.tokens.items.len, r.pos);
-        var has_unflushed_above = false;
-        for (live.points.items) |*p| if (p.pos > pos and p.pos <= covered and p.pos >= kv_disk_cache.MIN_PERSIST_TOKENS and !live_points.onDisk(p.disk_id, p.pos, d)) {
-            has_unflushed_above = true;
-            break;
-        };
-        if (has_unflushed_above) flushLive(hc, m, "rollback");
-    }
-    if (!in_place) {
-        const had = mlx.errorPending();
-        m.rollbackPoint(best.?, prompt_ids.len) catch |err| {
-            log.warn("  [hy4-prefix] live state not rolled back: {s}\n", .{@errorName(err)});
-            live.clear(m);
-            m.reset();
-            mlx.dropLatchedErrorUnless(had);
-            return null;
-        };
-    }
-    live.dropPointsPast(pos, m);
-    if (live.tokens.items.len > pos) live.tokens.shrinkRetainingCapacity(pos);
-    const stamped = pc.truncatedMediaKey(live.media_chain.items, live.vision_key, if (live.media_start) |v| @as(usize, v) else null, pos);
-    live.vision_key = stamped.key;
-    live.media_start = stamped.start;
-    live.base = pos;
-    target_cache.truncate(0, s) catch {};
-    target_cache.step = pos;
-    target_moe_seq_offset.* = pos;
-    hc.last_restored_live = true;
-    return .{ .matched = pos, .full_match = false, .slot_owned = true };
+    return Ctrl.rollbackLive(hc, m, target_cache, target_moe_seq_offset, s, prompt_ids, has_tools, media_limits, ram_match);
 }
 
 /// The state at `pos` kept as a live point, for the next turn to roll back to without a stored restore, and as a stored
@@ -742,9 +592,7 @@ fn isPlaceholder(a: mlx.mlx_array) bool {
 /// state deeper than that end is left to the lookup, which rolls it back or starts it over, with `r.reach` clamped to
 /// `end` so `restoreBegin` never preserves a deeper evicted conversation's reach.
 pub fn reserveRequest(m: State, prompt: usize, max_tokens: u64, past_end: u64) !void {
-    const end: usize = @intCast(trunk.KVCache.requestEnd(prompt, max_tokens, prompt +| max_tokens, past_end));
-    const r = try m.liveReq();
-    if (end >= r.pos) try m.reserveFor(end) else r.reach = end;
+    return Ctrl.reserveRequest(m, prompt, max_tokens, past_end);
 }
 
 /// Makes the request's state the point `cp` over the first `cp.pos` of `ids`; the point's arrays are shared.
@@ -768,12 +616,7 @@ pub fn restore(m: State, cp: *const ssm_cache.SSMCheckpoint, ids: []const u32) !
 
 /// Installs the deepest point of `e` at or below `restore_cap`; the position it stands at, 0 when none serves.
 pub fn restoreEntry(hc: *pc.HotPrefixCache, m: State, e: *pc.Entry, restore_cap: usize, prompt_ids: []const u32) !usize {
-    const cps = e.ssm_checkpoints orelse return 0;
-    const cp = pc.HotPrefixCache.highestCheckpointAtOrBelow(cps, restore_cap) orelse return 0;
-    if (cp.isReleased() or cp.pos > prompt_ids.len) return 0;
-    try restore(m, cp, prompt_ids);
-    if (liveFor(hc, m)) |live| live.base = cp.pos else m.req().rows_base = cp.pos;
-    return cp.pos;
+    return Ctrl.restoreEntry(hc, m, e, restore_cap, prompt_ids);
 }
 
 /// The SSD namespace of a cache-biased load (`--expert-cache-bias`): its states come from picks the expert cache steered,
@@ -859,39 +702,7 @@ fn installDisk(d: *kv_disk_cache.DiskTier, m: State, target_cache: *trunk.KVCach
 
 /// The point at `pos` of the tier's entry `idx` read whole into the request's state, which then stands at it.
 pub fn restoreDiskInto(d: *kv_disk_cache.DiskTier, m: State, target_cache: *trunk.KVCache, idx: usize, pos: u32, ids: []const u32) !void {
-    var into: Into = .{ .m = m };
-    const job = try planDiskInto(d, m, target_cache, idx, pos, &into);
-    defer job.deinit();
-    while (try job.step(std.math.maxInt(u64))) {}
-    try installDisk(d, m, target_cache, job, &into, ids);
-}
-
-/// A restore that would not read or install: the state is left empty for the RAM or cold path, and an entry whose
-/// file is unreadable dies. A request that left its restore (`error.Cancelled`) blames no entry.
-fn restoreFailed(d: *kv_disk_cache.DiskTier, m: State, target_cache: *trunk.KVCache, entry_id: u64, err: anyerror, refusals: u64, had: bool) void {
-    if (err != error.Cancelled) {
-        log.warn("  [disk-cache] Hy4 restore failed: {s}; RAM or cold path\n", .{@errorName(err)});
-        for (d.entries.items, 0..) |*e, idx| if (e.id == entry_id) {
-            pc.HotPrefixCache.poisonUnreadable(d, idx, err, refusals);
-            break;
-        };
-    }
-    target_cache.truncate(0, m.s) catch {};
-    m.reset();
-    mlx.dropLatchedErrorUnless(had);
-}
-
-/// The request stands on rows `[0, cp)` of the tier's entry `entry_id`, read where they are on SSD.
-fn restoredFromDisk(hc: *pc.HotPrefixCache, m: State, entry_id: u64, cp: u32) pc.LookupResult {
-    hc.last_restored_disk_id = entry_id;
-    const r = m.req();
-    if (liveFor(hc, m)) |live| {
-        live.base = cp;
-        live.restored_disk = .{ .id = entry_id, .rows = cp };
-    } else r.rows_base = cp;
-    // The point the request restored is on SSD where it was read.
-    if (r.live_points.items.len > 0) r.live_points.items[r.live_points.items.len - 1].disk_id = entry_id;
-    return .{ .matched = cp, .full_match = false, .slot_owned = true, .disk_restore = .{ .id = entry_id, .rows = cp } };
+    return Ctrl.restoreDiskInto(d, m, target_cache, idx, pos, ids);
 }
 
 /// The deepest point the SSD tier holds for the prompt, when it beats the RAM match: its bytes are read into the
@@ -908,57 +719,9 @@ pub fn restoreDisk(
     dflash_target: ?pc.DflashTarget,
     s: mlx.mlx_stream,
 ) ?pc.LookupResult {
-    _ = dflash_target;
-    _ = s;
-    const hm = d.bestHybridMatch(prompt_ids, has_tools, target_cache.config, @intCast(prompt_ids.len), media_limits) orelse return null;
-    if (@as(usize, hm.cp) < ram_eff + kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS) return null;
-    // A reservation past the state's grows it: the state's own room, whatever cap the last forward left.
-    const cap = mlx.engine.uncapped();
-    defer mlx.engine.capped(cap);
-    const had = mlx.errorPending();
-    const refusals = mlx.memoryRefusals();
-    const entry_id = d.entries.items[hm.idx].id;
-    restoreDiskInto(d, m, target_cache, hm.idx, hm.cp, prompt_ids) catch |err| {
-        restoreFailed(d, m, target_cache, entry_id, err, refusals, had);
-        return null;
-    };
-    return restoredFromDisk(hc, m, entry_id, hm.cp);
+    _ = .{ dflash_target, s };
+    return Ctrl.restoreDisk(hc, d, m, target_cache, ram_eff, prompt_ids, has_tools, media_limits);
 }
-
-/// `restoreDisk` in parts (`pc.PendingRestore`): the plan here, the reads in steps that touch no state, the install
-/// at `finish`. The model is lent to the request for the plan and for the finish, not for the steps between.
-const DiskJob = struct {
-    hc: *pc.HotPrefixCache,
-    d: *kv_disk_cache.DiskTier,
-    m: State,
-    target_cache: *trunk.KVCache,
-    ids: []const u32,
-    entry_id: u64,
-    into: Into,
-    point: *kv_disk_cache.DiskTier.PointJob,
-
-    fn step(ctx: *anyopaque, max_bytes: u64) anyerror!bool {
-        const job: *DiskJob = @ptrCast(@alignCast(ctx));
-        return job.point.step(max_bytes);
-    }
-
-    fn finish(ctx: *anyopaque, failed: ?anyerror) ?pc.LookupResult {
-        const job: *DiskJob = @ptrCast(@alignCast(ctx));
-        defer job.hc.allocator.destroy(job);
-        defer job.point.deinit();
-        const cap = mlx.engine.uncapped();
-        defer mlx.engine.capped(cap);
-        const had = mlx.errorPending();
-        // Counted from here: a read's error is no memory refusal, whatever other requests were refused meanwhile.
-        const refusals = mlx.memoryRefusals();
-        const err = failed orelse blk: {
-            installDisk(job.d, job.m, job.target_cache, job.point, &job.into, job.ids) catch |e| break :blk e;
-            return restoredFromDisk(job.hc, job.m, job.entry_id, job.point.pos);
-        };
-        restoreFailed(job.d, job.m, job.target_cache, job.entry_id, err, refusals, had);
-        return null;
-    }
-};
 
 pub fn planDiskRestore(
     hc: *pc.HotPrefixCache,
@@ -970,26 +733,156 @@ pub fn planDiskRestore(
     has_tools: bool,
     media_limits: kv_disk_cache.MediaLimits,
 ) ?pc.LookupResult {
-    const hm = d.bestHybridMatch(prompt_ids, has_tools, target_cache.config, @intCast(prompt_ids.len), media_limits) orelse return null;
-    if (@as(usize, hm.cp) < ram_eff + kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS) return null;
-    const cap = mlx.engine.uncapped();
-    defer mlx.engine.capped(cap);
-    const had = mlx.errorPending();
-    const refusals = mlx.memoryRefusals();
-    const entry_id = d.entries.items[hm.idx].id;
-    const job = hc.allocator.create(DiskJob) catch |err| {
-        restoreFailed(d, m, target_cache, entry_id, err, refusals, had);
-        return null;
-    };
-    job.* = .{ .hc = hc, .d = d, .m = m, .target_cache = target_cache, .ids = prompt_ids, .entry_id = entry_id, .into = .{ .m = m }, .point = undefined };
-    job.point = planDiskInto(d, m, target_cache, hm.idx, hm.cp, &job.into) catch |err| {
-        hc.allocator.destroy(job);
-        restoreFailed(d, m, target_cache, entry_id, err, refusals, had);
-        return null;
-    };
-    hc.pending_restore = .{ .ctx = job, .step = DiskJob.step, .finish = DiskJob.finish };
-    return .{ .matched = 0, .full_match = false, .pending = true };
+    return Ctrl.planDiskRestore(hc, d, m, target_cache, ram_eff, prompt_ids, has_tools, media_limits);
 }
+
+/// Hy4-Flash adapter for `prefix_controller.Controller`.
+const Adapter = struct {
+    pub const Model = State;
+    pub const ConstModel = *const hy4_model.Model;
+    pub const Request = *hy4_model.Request;
+    pub const Record = Live;
+    pub const WriteThroughCache = *const trunk.KVCache;
+    pub const DiskInto = Into;
+    pub const log_tag = "[hy4-prefix]";
+    pub const require_ssd_first = false;
+    pub const always_release_on_write_through = true;
+
+    pub fn livesOf(hc: *pc.HotPrefixCache) *Lives {
+        if (comptime !prefix_arch.has("hy4flash")) unreachable;
+        return &hc.arch.hy4flash;
+    }
+
+    pub fn clearLive(live: *Live, _: *pc.HotPrefixCache, m: State) void {
+        live.clear(m);
+    }
+
+    pub fn seatMatch(live: *const Live, m: ConstModel, i: usize, kv: ?kv_quant.KVQuantConfig, prompt: []const u32, has_tools: bool, cap: usize) ?usize {
+        const seat = &m.seats[i];
+        return (live.servesIdx(&seat.req, kv orelse seat.req.kv, prompt, has_tools, cap) orelse return null).pos;
+    }
+
+    pub fn lendSeat(m: State, i: usize) @TypeOf(m.lend(&m.seats[i].req)) {
+        return m.lend(&m.seats[i].req);
+    }
+
+    pub fn takeSeat(m: State, r: Request, i: usize) void {
+        m.takeSeat(r, i);
+    }
+
+    pub fn dropSeat(m: State, i: usize) void {
+        m.dropSeat(i);
+    }
+
+    pub fn seatBytes(_: *pc.HotPrefixCache, m: ConstModel, i: usize) u64 {
+        return @import("hy4_prefix.zig").seatBytes(m, i);
+    }
+
+    pub const trimSeat = @import("hy4_prefix.zig").trimSeat;
+    pub const restoreFromCheckpoint = restore;
+    pub const resetModel = reset;
+    pub const planDiskInto = @import("hy4_prefix.zig").planDiskInto;
+    pub const installDisk = @import("hy4_prefix.zig").installDisk;
+
+    pub fn flushStatePos(live: *const Live, m: State) ?usize {
+        const r = m.req();
+        if (live.epoch != r.epoch or live.points.items.len == 0) return null;
+        return r.pos;
+    }
+
+    pub fn makeFlushCtx(_: *kv_disk_cache.DiskTier, m: State) FlushCtx {
+        return .{ .m = m };
+    }
+
+    pub fn flushQuant(_: *const Live, m: State) kv_quant.KVQuantConfig {
+        return m.req().kv;
+    }
+
+    pub fn stateStream(m: State) mlx.mlx_stream {
+        return m.s;
+    }
+
+    pub fn afterFlush(disk: *kv_disk_cache.DiskTier, m: State, f: prefix_controller.FlushResult) void {
+        if (f.id) |id| live_points.markOnDisk(m.req().live_points.items, disk, id);
+    }
+
+    pub fn logFlush(why: []const u8, f: prefix_controller.FlushResult) void {
+        log.info("[hy4-prefix] live points to SSD ({s}): {d} points to {d}, {d:.2} MB staged\n", .{ why, f.points, f.top, @as(f64, @floatFromInt(f.bytes)) / 1e6 });
+    }
+
+    pub fn dropUnseatedLive(m: State) void {
+        m.dropLive();
+    }
+
+    pub fn unseatedRowsBase(m: State) usize {
+        return m.reqConst().rows_base;
+    }
+
+    pub fn markWrittenOnDisk(live: *Live, m: State, disk: *kv_disk_cache.DiskTier, id: u64) void {
+        for ([_][]hy4_model.Model.Point{ live.points.items, m.req().live_points.items }) |list| live_points.markOnDisk(list, disk, id);
+    }
+
+    pub fn logWriteThrough(prompt_len: usize, _: live_points.Stage, w: prefix_controller.WrittenResult) void {
+        log.info("[hy4-prefix] restore points to SSD at {d}: {d:.2} MB staged\n", .{ prompt_len, @as(f64, @floatFromInt(w.bytes)) / 1e6 });
+    }
+
+    pub fn matchLive(live: *Live, m: State, target_cache: *trunk.KVCache, prompt: []const u32, has_tools: bool, cap: usize) ?prefix_controller.LiveMatch {
+        const r = m.req();
+        // A record of another state: its points' rows are gone.
+        if (live.epoch != r.epoch) {
+            live.clear(m);
+            return null;
+        }
+        // The state and its points hold rows at the width they were made at; a request at another starts over.
+        return live.servesIdx(r, target_cache.config, prompt, has_tools, cap);
+    }
+
+    pub fn beforeRollbackFlush(_: *const Live, m: State, _: []const u32) void {
+        // The points a request kept and never published are past the record's: not this request's.
+        m.dropLive();
+    }
+
+    pub fn rollbackCoveredPos(m: State) usize {
+        return m.req().pos;
+    }
+
+    pub fn applyRollback(_: *pc.HotPrefixCache, live: *Live, m: State, match: prefix_controller.LiveMatch, prompt: []const u32) !void {
+        if (match.point_idx) |idx| {
+            m.rollbackPoint(&live.points.items[idx], prompt.len) catch |err| {
+                log.warn("  [hy4-prefix] live state not rolled back: {s}\n", .{@errorName(err)});
+                live.clear(m);
+                m.reset();
+                return err;
+            };
+        }
+        live.truncateAfterRollback(m, match.pos);
+    }
+
+    pub fn onEntryRestored(hc: *pc.HotPrefixCache, m: State, cp: *const ssm_cache.SSMCheckpoint, _: Bridge.Latch) void {
+        if (liveFor(hc, m)) |live| live.base = cp.pos else m.req().rows_base = cp.pos;
+    }
+
+    pub fn reserveToEnd(m: State, end: usize) !void {
+        const r = try m.liveReq();
+        if (end >= r.pos) try m.reserveFor(end) else r.reach = end;
+    }
+
+    pub fn onDiskRestored(hc: *pc.HotPrefixCache, m: State, entry_id: u64, cp: u32, _: usize, _: u64, _: Bridge.Latch) pc.LookupResult {
+        hc.last_restored_disk_id = entry_id;
+        const r = m.req();
+        if (liveFor(hc, m)) |live| {
+            live.base = cp;
+            live.restored_disk = .{ .id = entry_id, .rows = cp };
+        } else r.rows_base = cp;
+        // The point the request restored is on SSD where it was read.
+        if (r.live_points.items.len > 0) r.live_points.items[r.live_points.items.len - 1].disk_id = entry_id;
+        return Bridge.diskLookupResult(entry_id, cp);
+    }
+
+    pub fn logDiskRestoreFailed(err: anyerror) void {
+        log.warn("  [disk-cache] Hy4 restore failed: {s}; RAM or cold path\n", .{@errorName(err)});
+    }
+};
 
 test "hy4 prefix: a cache-biased load's SSD tier is its own namespace, apart from an exact load's, and the flag off keeps the exact one (HY4_STQ_TINY)" {
     const a = std.testing.allocator;
