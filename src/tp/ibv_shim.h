@@ -80,6 +80,9 @@ void ibv_shim_bf16_sum_inplace(const uint16_t* __restrict src, uint16_t* __restr
 void ibv_shim_bf16_sum2(const uint16_t* __restrict a, const uint16_t* __restrict b, uint16_t* __restrict out, size_t n);
 void ibv_shim_bf16_sum_inplace_sw(const uint16_t* __restrict src, uint16_t* __restrict dst, size_t n);
 void ibv_shim_bf16_sum2_sw(const uint16_t* __restrict a, const uint16_t* __restrict b, uint16_t* __restrict out, size_t n);
+// Four-rank sum in rank order, rounded to bf16 after each add.
+void ibv_shim_bf16_sum4(const uint16_t* a, const uint16_t* b, const uint16_t* c, const uint16_t* d, uint16_t* out, size_t n);
+void ibv_shim_bf16_sum4_sw(const uint16_t* a, const uint16_t* b, const uint16_t* c, const uint16_t* d, uint16_t* out, size_t n);
 
 #ifdef __cplusplus
 }
