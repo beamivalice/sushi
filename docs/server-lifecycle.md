@@ -241,8 +241,8 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
 ## Settings precedence
 
 - **An explicit launch flag outranks `model-settings.json`**, which outranks the default (`settings_resolve.resolve`,
-  the one resolver: `Setting(T) = { value, source: flag | model_settings | default }`; `--ctx-size 0` = not given). Applies to `--mtp/--no-mtp`, `--kv-quant`, `--ctx-size`,
-  `--ssd-budget-gb`, `--ssd-prefetch`, `--preserve-thinking`, `--vision/--no-vision`, `--max-tokens`; a request's own field still applies on top. Design reviews reject "file beats
+  the one single-key resolver: `Setting(T) = { value, source: flag | model_settings | default }`; `--ctx-size 0` = not given). Applies to `--mtp/--no-mtp`, `--kv-quant`, `--ctx-size`,
+  `--ssd-prefetch`, `--preserve-thinking`, `--vision/--no-vision`, `--max-tokens`; a request's own field still applies on top. Streaming budgets use `streaming_budget.resolveBudget` (the dedicated two-mode resolver for `--memory-budget-gb` / `--ssd-budget-gb` and `memory_budget_gb` / `ssd_budget_gb`, enforcing the same flag > `model-settings.json` > RAM-default precedence while letting an explicit flag switch modes cleanly over a saved setting). Design reviews reject "file beats
   flag".
 - **`--mtp-min-depth` / `--mtp-max-depth` are launch-only**: the range is a property of the machine, so it has no
   `model-settings.json` key ([engine-mtp](engine-mtp.md#depth-range)).
@@ -397,7 +397,7 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   - `Slot.request`'s type is `sched.NativeRequest` (`arch_state.SlotRequest`, a member per arch that keeps one;
     `sched.initRequest` builds the slot's arch's), and the slot's context points that arch at it through
     `arch_state.ctxForSlot`.
-- `src/model_load.zig`: load plan, streaming plan, load bills; `src/slot_admission.zig`: slot and memory admission, batching
+- `src/model_load.zig`: load orchestration, catalog/streaming I/O wrappers, load bills (`src/streaming_budget.zig` holds the MLX-free host-tier streaming budget parsers, fit checks, RAM-tier defaults, and total-memory solver); `src/slot_admission.zig`: slot and memory admission, batching
   policy; `src/mtp_tick.zig`: grouped MTP tick; `src/slot_outcome.zig`: slot end, finish outcome, loop-stop reasons;
   `src/vision_queue.zig`: vision encode queue, media deferral.
 - Text slots BATCH-decode on `qwen4_exp` (`configBatchesDecode`); `--max-concurrent` sizes the submit queue. A resident

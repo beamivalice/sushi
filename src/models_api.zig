@@ -20,6 +20,7 @@ const model_registry_mod = @import("model_registry.zig");
 const model_discovery = @import("model_discovery.zig");
 const bills = @import("bills.zig");
 const bills_refusal = @import("bills_refusal.zig");
+const streaming_budget = @import("streaming_budget.zig");
 const model_settings = @import("model_settings.zig");
 const metrics = @import("status.zig");
 const arch_chat = @import("arch/chat.zig");
@@ -54,7 +55,7 @@ const optSamplingRecJson = request_policy.optSamplingRecJson;
 const queryModel = request_parse.queryModel;
 const reasoningEffortsJson = request_policy.reasoningEffortsJson;
 const resolvedPrefixCacheMem = server.resolvedPrefixCacheMem;
-const rowSsdBudgetGb = server.rowSsdBudgetGb;
+const rowSsdBudgetGb = streaming_budget.rowSsdBudgetGb;
 const sendErrorResponse = http.sendErrorResponse;
 const sendResponse = http.sendResponse;
 

@@ -16,6 +16,7 @@ const scheduler_mod = @import("scheduler.zig");
 const test_support = @import("test_support.zig");
 const bills = @import("bills.zig");
 const bills_machine = @import("bills_machine.zig");
+const streaming_budget = @import("streaming_budget.zig");
 const model_mod = @import("model.zig");
 const trunk = @import("trunk.zig");
 const http = @import("http.zig");
@@ -289,7 +290,7 @@ const SharedServer = struct {
             .prefix_cache_mem_bytes = server_state.prefix_cache_mem_bytes,
             .prefix_cache_mem_resolver = server.prefixCacheMemForLoad,
             .prefix_cache_disk_resolver = server.prefixCacheDiskForLoad,
-            .expert_cache_fit_resolver = server.expertCacheFitForLoad,
+            .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
             .ssm_checkpoint_stride = server_state.ssm_checkpoint_stride,
             .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
         };
@@ -599,7 +600,7 @@ fn withServer(tmp: *testing.TmpDir, ssd_budget_gb: ?u32, max_concurrent: u32, ne
         .prefix_cache_mem_bytes = server_state.prefix_cache_mem_bytes,
         .prefix_cache_mem_resolver = server.prefixCacheMemForLoad,
         .prefix_cache_disk_resolver = server.prefixCacheDiskForLoad,
-        .expert_cache_fit_resolver = server.expertCacheFitForLoad,
+        .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
         .ssm_checkpoint_stride = server_state.ssm_checkpoint_stride,
         .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
     };
@@ -612,7 +613,7 @@ fn withServer(tmp: *testing.TmpDir, ssd_budget_gb: ?u32, max_concurrent: u32, ne
     const unwire_was = model_load.unwire_wait_max_ms;
     model_load.unwire_wait_max_ms = 0;
     defer model_load.unwire_wait_max_ms = unwire_was;
-    // As `--max-concurrent` sets it: the scheduler's rows and every model's count (`model_load.resolveConcurrency`).
+    // As `--max-concurrent` sets it: the scheduler's rows and every model's count (`settings_resolve.resolveConcurrency`).
     const prev_max = server_state.max_concurrent;
     const prev_flag = server_state.max_concurrent_flag;
     server_state.max_concurrent = max_concurrent;
@@ -915,7 +916,7 @@ fn tinyState() @import("model_registry.zig").LoadState {
 const LoadBodyHold = struct {
     const Resolver = *const fn (*model_mod.ModelConfig, u64, scheduler_mod.BudgetRevise, *u64) u64;
     var served: ?Resolver = null;
-    var fit_served: ?model_load.FitResolver = null;
+    var fit_served: ?streaming_budget.FitResolver = null;
     var armed: std.atomic.Value(bool) = .init(false);
     var held: std.atomic.Value(bool) = .init(false);
     var released: std.atomic.Value(bool) = .init(false);
@@ -934,7 +935,7 @@ const LoadBodyHold = struct {
         hold();
         return if (served) |f| f(cfg, requested, revise, idle) else requested;
     }
-    fn fit(cfg: *const model_mod.ModelConfig, bytes: u64) ?bills.ExpertCacheRefusal {
+    fn fit(cfg: *const model_mod.ModelConfig, bytes: u64) ?streaming_budget.ExpertCacheRefusal {
         hold();
         return if (fit_served) |f| f(cfg, bytes) else null;
     }

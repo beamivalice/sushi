@@ -184,6 +184,22 @@ pub fn maxImageRows(vp: chat.VisionPreproc) usize {
     };
 }
 
+/// GPU bytes a media encode peaks at for `worst` max block patches, `input_bytes` of decoded pixels, and `rows` soft-token rows.
+pub fn encodeBillFor(config: *const model.ModelConfig, worst: u64, input_bytes: u64, rows: usize) u64 {
+    if (mediaBill(config, worst, input_bytes, rows)) |bytes| return bytes;
+    const output_bytes = @as(u64, rows) * @max(config.qv_out_hidden, 1) * 2;
+    return scratchBytes(config, worst) + input_bytes + 3 * output_bytes;
+}
+
+/// The encode bill of the largest single image this tower's processor admits: a streamed
+/// `--vision` load proves it fits beside its budget. Every request is still checked live.
+pub fn largestImageEncodeBytes(config: *const model.ModelConfig) u64 {
+    const vp = preproc(config);
+    const patches = maxImagePatches(vp);
+    const patch_bytes: u64 = 3 * @as(u64, config.qv_temporal_patch) * config.qv_patch * config.qv_patch * 4;
+    return encodeBillFor(config, patches, patches * patch_bytes, maxImageRows(vp));
+}
+
 /// Prompt rows one image of this patch grid holds.
 pub fn imageRows(config: *const model.ModelConfig, merge: u32, grid_h: u32, grid_w: u32) usize {
     const tag = ofConfig(config) orelse return gridRows(1, grid_h, grid_w, merge);

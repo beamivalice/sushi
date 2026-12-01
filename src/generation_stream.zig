@@ -14,7 +14,7 @@ const log = @import("log.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
 const scheduler_mod = @import("scheduler.zig");
 const slot_outcome = @import("slot_outcome.zig");
-const model_load_mod = @import("model_load.zig");
+const streaming_budget = @import("streaming_budget.zig");
 const vision_queue = @import("vision_queue.zig");
 const slot_admission = @import("slot_admission.zig");
 const model_registry_mod = @import("model_registry.zig");
@@ -2070,7 +2070,7 @@ pub fn loadRefusalFor(err: anyerror) ?LoadRefusal {
         error.ExpertCacheDoesNotFit => .{ .type = "expert_cache_does_not_fit", .message = "Not enough memory to load this model: its SSD streaming memory and what serving needs beside it do not fit under the GPU memory limit. Lower Memory budget (GiB) in its settings (--memory-budget-gb), or quit other apps or unload another model." },
         error.ExpertStreamingMtpUnsupported => .{ .type = "expert_streaming_mtp_unsupported", .message = expert_plan.MTP_UNSUPPORTED },
         error.MtpHeadMissing => .{ .type = "mtp_head_missing", .message = "--mtp, or this model's saved mtp, asks for a drafting head this pack does not ship. Restart with --no-mtp." },
-        error.ExpertStreamingRequired => .{ .type = "expert_streaming_required", .message = model_load_mod.budget_required_message },
+        error.ExpertStreamingRequired => .{ .type = "expert_streaming_required", .message = streaming_budget.budget_required_message },
         error.ExpertStreamingUnsupportedLayout => .{ .type = "expert_streaming_unsupported_layout", .message = arch_load.refusalText("ExpertStreamingUnsupportedLayout") orelse "This checkpoint has no complete expert-bank layout this build can stream. Check the pack and all indexed shards." },
         error.ExpertSlabImportCopied => .{ .type = "expert_slab_import_copied", .message = "MLX copied the expert slab instead of aliasing it, so this machine cannot stream experts zero-copy. Report the Mac model and macOS version." },
         error.ExpertLayoutUnsupported => .{ .type = "expert_layout_unsupported", .message = "This checkpoint's routed experts are not a pack layout this build can load. An EXL3 pack's expert_quant names format exl3, a k, and codebook mcg or mul1, or format stq and codebook std1, spec1 or pair1 (with their codebook_table and codebook_digest); re-convert the pack." },
@@ -2102,7 +2102,7 @@ pub fn loadRefusalFor(err: anyerror) ?LoadRefusal {
         error.Exl3CodebookTableRateMissing => .{ .type = "exl3_codebook_table_rate_missing", .message = "This STQ pack has a routed bank at a rate its codebook table has no row for (each table covers the even n it lists: spec1-w15 n16 to n128, the others n24 to n64)." },
         error.Exl3CodebookTableLegacyConfig => .{ .type = "exl3_codebook_table_legacy_config", .message = "This pack's expert_quant names a codebook table by a digest from before the table grew (spec1-w15 2ac2594d, now 37f72431). Re-convert the pack." },
         error.Exl3CodebookTableUndecodable => .{ .type = "exl3_codebook_table_undecodable", .message = "This STQ pack's codebook table holds PAIR1 constants this build's kernels have not compiled." },
-        error.ConflictingBudgetSettings => .{ .type = "conflicting_budget_settings", .message = bills_mod.budget_settings_conflict_msg },
+        error.ConflictingBudgetSettings => .{ .type = "conflicting_budget_settings", .message = streaming_budget.budget_settings_conflict_msg },
         error.SsdBudgetBelowResident => .{ .type = "ssd_budget_below_resident", .message = "This model's memory budget is too small to load it: raise Memory budget (GiB) in its settings (--memory-budget-gb)." },
         error.SsdBudgetBelowVision => .{ .type = "ssd_budget_below_vision", .message = arch_load.refusalText("SsdBudgetBelowVision") orelse "--memory-budget-gb cannot hold the vision tower (--vision) beside the minimum expert cache. Raise the budget or pass --no-vision." },
         error.SsdBudgetExceedsWiredLimit => .{ .type = "ssd_budget_exceeds_wired_limit", .message = "Not enough memory to load this model: its SSD streaming memory and the context it plans are more than this Mac's GPU memory limit. Lower Memory budget (GiB) in its settings (--memory-budget-gb)." },

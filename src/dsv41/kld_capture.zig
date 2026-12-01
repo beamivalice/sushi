@@ -36,6 +36,7 @@ const expert_plan = @import("../expert_plan.zig");
 const expert_stream = @import("../expert_stream.zig");
 const util = @import("../kld_capture_util.zig");
 const model_load = @import("../model_load.zig");
+const streaming_budget = @import("../streaming_budget.zig");
 const bills_machine = @import("../bills_machine.zig");
 const log = @import("../log.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -106,9 +107,9 @@ pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out
     // The batch pins one layer's whole union at a time, so the cache itself stays at its two-slot floor.
     const floor = try captureFloor(io, a, &cfg, opts.model_dir);
     const load = loadOptions(opts, floor);
-    const sizing = try sizeBatch(io, a, &cfg, opts, floor, model_load.ramDefaultTierFor(&cfg));
+    const sizing = try sizeBatch(io, a, &cfg, opts, floor, streaming_budget.ramDefaultTierFor(&cfg));
     var origin_buf: [160]u8 = undefined;
-    log.info("{s}; {d} windows per batch\n", .{ model_load.budgetOriginLine(&origin_buf, sizing.budget, sizing.budget.resident), sizing.batch });
+    log.info("{s}; {d} windows per batch\n", .{ streaming_budget.budgetOriginLine(&origin_buf, sizing.budget, sizing.budget.resident), sizing.batch });
     const loaded = try kld.loadModel(io, a, load);
     defer loaded.deinit();
     try runLoaded(a, io, loaded, opts, sizing.batch, chunk_rows, out);
@@ -179,13 +180,13 @@ pub fn batchWindows(dc: *const dsv_cfg.Config, budget: u64, floor: u64, rows: us
     return @intCast(@min(fits, batch_cap));
 }
 
-const Sizing = struct { budget: model_load.SsdBudgetChoice, batch: u32 };
+const Sizing = struct { budget: streaming_budget.SsdBudgetChoice, batch: u32 };
 
 /// The budget the batch is sized from (flag, setting, else the RAM default of `tier`, resolved as serve does) and the
 /// batch it buys. A RAM default too small for one window is refused by name: only the owner's flag can grant more.
-fn sizeBatch(io: std.Io, a: std.mem.Allocator, cfg: *const model.ModelConfig, opts: kld.Options, floor: u64, tier: ?model_load.RamTier) !Sizing {
+fn sizeBatch(io: std.Io, a: std.mem.Allocator, cfg: *const model.ModelConfig, opts: kld.Options, floor: u64, tier: ?streaming_budget.RamTier) !Sizing {
     const dc = cfg.dsv41.?;
-    const asked = model_load.resolveBudget(opts.memory_budget_tenths, opts.ssd_budget_bytes, cfg.overrides.memory_budget_tenths, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
+    const asked = streaming_budget.resolveBudget(opts.memory_budget_tenths, opts.ssd_budget_bytes, cfg.overrides.memory_budget_tenths, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
     var settle: bills_machine.SettleBudget = .{};
     const budget = try model_load.withRamDefault(io, a, cfg, opts.model_dir, asked, tier, false, 0, &settle);
     if (opts.batch_windows != 0) return .{ .budget = budget, .batch = opts.batch_windows };
@@ -198,7 +199,7 @@ fn sizeBatch(io: std.Io, a: std.mem.Allocator, cfg: *const model.ModelConfig, op
     return .{ .budget = budget, .batch = batch };
 }
 
-fn ramDefaultTooSmallLine(buf: []u8, budget: model_load.SsdBudgetChoice, needed: u64) []const u8 {
+fn ramDefaultTooSmallLine(buf: []u8, budget: streaming_budget.SsdBudgetChoice, needed: u64) []const u8 {
     const gib: f64 = 1 << 30;
     return std.fmt.bufPrint(buf, "[kld] the RAM default ssd budget ({d:.1} GiB{s}) does not fit this layer-major capture, which needs at least {d:.1} GiB for one window: pass --memory-budget-gb <GB>", .{
         @as(f64, @floatFromInt(budget.bytes)) / gib,
@@ -1848,11 +1849,11 @@ test "deepseek_v41 layer-major capture: with no budget the batch is sized from t
     const no_flag = kld.Options{ .model_dir = dir, .command = .capture, .layer_major = true, .no_template = true, .tokens = 1 };
 
     // A streamed tier: W is what an explicit budget of the default's size buys.
-    for ([_]model_load.RamTier{ .gb96, .gb128 }) |tier| {
+    for ([_]streaming_budget.RamTier{ .gb96, .gb128 }) |tier| {
         var serve_wait: bills_machine.SettleBudget = .{};
         const serve = model_load.ramDefaultFor(io, a, &cfg, dir, tier, false, 0, &serve_wait);
         const got = try sizeBatch(io, a, &cfg, no_flag, floor, tier);
-        try testing.expectEqual(model_load.SsdBudgetOrigin.ram_default, got.budget.origin);
+        try testing.expectEqual(streaming_budget.SsdBudgetOrigin.ram_default, got.budget.origin);
         try testing.expectEqual(serve.bytes, got.budget.bytes);
         var explicit = no_flag;
         explicit.ssd_budget_bytes = serve.bytes;
@@ -1861,7 +1862,7 @@ test "deepseek_v41 layer-major capture: with no budget the batch is sized from t
     }
 
     // A default that cannot clear the capture's floor buys no window, on a streamed tier and a resident one alike.
-    for ([_]model_load.RamTier{ .gb96, .gb192 }) |tier| {
+    for ([_]streaming_budget.RamTier{ .gb96, .gb192 }) |tier| {
         var granted_wait: bills_machine.SettleBudget = .{};
         const granted = model_load.ramDefaultFor(io, a, &cfg, dir, tier, false, 0, &granted_wait).bytes;
         try testing.expectError(error.Dsv41CaptureRamDefaultTooSmall, sizeBatch(io, a, &cfg, no_flag, granted, tier));
@@ -1885,9 +1886,9 @@ test "deepseek_v41 layer-major capture: an explicit budget sizes the batch as be
     const dc = cfg.dsv41.?;
     const floor = try captureFloor(io, a, &cfg, dir);
     var opts = kld.Options{ .model_dir = dir, .command = .capture, .layer_major = true, .no_template = true, .tokens = 1, .ssd_budget_bytes = 100 << 30 };
-    for ([_]?model_load.RamTier{ null, .gb96, .gb192 }) |tier| {
+    for ([_]?streaming_budget.RamTier{ null, .gb96, .gb192 }) |tier| {
         const got = try sizeBatch(io, a, &cfg, opts, floor, tier);
-        try testing.expectEqual(model_load.SsdBudgetOrigin.flag, got.budget.origin);
+        try testing.expectEqual(streaming_budget.SsdBudgetOrigin.flag, got.budget.origin);
         try testing.expectEqual(@as(u64, 100 << 30), got.budget.bytes);
         try testing.expectEqual(try batchWindows(&dc, 100 << 30, floor, chunk_rows), got.batch);
     }
@@ -2106,7 +2107,7 @@ test "kld: a deepseek_v41 load with no budget takes the RAM default, and a box o
     const io = std.Io.Threaded.global_single_threaded.io();
     var cfg = try model.parseConfig(io, testing.allocator, dir);
     defer cfg.deinit(testing.allocator);
-    if (@import("../model_load.zig").ramDefaultTierFor(&cfg) == null) {
+    if (streaming_budget.ramDefaultTierFor(&cfg) == null) {
         try testing.expectError(error.ExpertStreamingRequired, kld.loadModel(io, testing.allocator, .{ .model_dir = dir }));
     } else if (kld.loadModel(io, testing.allocator, .{ .model_dir = dir })) |l| l.deinit() else |e| try testing.expect(e != error.ExpertStreamingRequired);
     try testing.expectError(error.Dsv41KvQuantUnsupported, kld.loadModel(io, testing.allocator, .{ .model_dir = dir, .kv_quant_config = trunk_mod.KVQuantConfig.affine(8), .ssd_budget_bytes = 1 << 30 }));

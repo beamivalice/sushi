@@ -4,6 +4,7 @@ const testing = std.testing;
 const mlx = @import("../mlx.zig");
 const model_mod = @import("../model.zig");
 const model_load = @import("../model_load.zig");
+const streaming_budget = @import("../streaming_budget.zig");
 const arch_handle = @import("../arch/handle.zig");
 const arch_sched = @import("../arch/sched.zig");
 const prefix_arch = @import("../arch/prefix.zig");
@@ -122,7 +123,7 @@ test "qwen4 cache bias: bias 0 routes as no flag, a bias favours cached experts 
                 const plan = while (budget <= 64 << 30) : (budget += 1 << 30) {
                     break model_load.planExpertStreamingWith(io, a, &ld.config, dir, budget, false, 0) catch continue;
                 } else return error.TestUnexpectedResult;
-                model_load.applyStreamingPlan(&ld.config, plan, budget);
+                streaming_budget.applyStreamingPlan(&ld.config, plan, budget);
                 // A cache of twenty experts a layer, of the pack's sixty-four: a one-row step misses.
                 ld.config.expert_cache_bytes = 20 * ld.config.expertLayerCount() * plan.cache.expert_bytes;
                 if (ld.config.expert_source_dir == null) ld.config.expert_source_dir = try a.dupe(u8, dir);

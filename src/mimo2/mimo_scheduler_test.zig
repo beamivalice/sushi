@@ -14,11 +14,12 @@ const testing = std.testing;
 const scheduler_mod = @import("../scheduler.zig");
 const mtp_tick = @import("../mtp_tick.zig");
 const model_load = @import("../model_load.zig");
+const streaming_budget = @import("../streaming_budget.zig");
 const Slot = scheduler_mod.Slot;
 const anyPenalised = mtp_tick.anyPenalised;
 const mimoCoarseHeadBytes = model_load.coarseHeadBytes;
 const mimoVerifyWarmWanted = @import("mimo2_load.zig").verifyWarmWanted;
-const resolveExpertCache = model_load.resolveExpertCache;
+const resolveExpertCache = streaming_budget.resolveExpertCache;
 const sched = @import("../arch/sched.zig");
 
 fn slotMimoMtpCrowdable(slot: *const Slot) bool {

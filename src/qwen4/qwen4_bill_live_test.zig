@@ -6,6 +6,7 @@ const fixtures = @import("../bills_fixtures_test.zig");
 const launch_state = @import("../server_state.zig");
 const model_mod = @import("../model.zig");
 const model_load = @import("../model_load.zig");
+const streaming_budget = @import("../streaming_budget.zig");
 const http_conn = @import("../http_conn.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
@@ -457,7 +458,7 @@ test "Flash-Next streamed: a request refused at admission for its max_tokens nam
     const plan = while (budget <= 64 << 30) : (budget += 1 << 30) {
         break model_load.planExpertStreamingWith(t.io, a, &config, dir, budget, false, 0) catch continue;
     } else return error.TestUnexpectedResult;
-    model_load.applyStreamingPlan(&config, plan, budget);
+    streaming_budget.applyStreamingPlan(&config, plan, budget);
     try t.expect(config.expert_streaming and !config.expert_resident);
     // A declared GPU limit whose floor is `room` past what the process holds: the streamed load's ceiling.
     const ram = @import("../status.zig").getTotalMemBytes();
@@ -520,7 +521,7 @@ test "Flash-Next resident: the ssd budget a refused resident load offers loads i
     var floor: u64 = 1;
     while (planner.needAt(floor << 30) == null) floor += 1;
     const avail = planner.needAt(floor << 30).? + (1 << 30);
-    const fits = bills.streamedBudgetThatFits(512 << 30, avail, planner);
+    const fits = streaming_budget.streamedBudgetThatFits(512 << 30, avail, planner);
     try t.expect(fits >= floor);
     try t.expect(planner.needAt(fits << 30).? <= avail);
 }
@@ -537,12 +538,12 @@ test "Flash-Next streamed: the ssd budget a refused budget names is admitted und
     const readings = bills_machine.FitReadings{ .ceiling = .{ .declared = 28000 << 20, .working_set = 21 * gib, .total_ram = 32 * gib, .margin = gib, .unplanned = gib }, .free = 20 * gib };
     const asked: u64 = 30 * gib;
     var planned = config;
-    model_load.applyStreamingPlan(&planned, try model_load.planExpertStreamingWith(t.io, a, &config, dir, asked, false, 0), asked);
-    const refused = bills.expertCacheRefusal(&planned, 0, readings) orelse return error.TestExpectedRefusal;
+    streaming_budget.applyStreamingPlan(&planned, try model_load.planExpertStreamingWith(t.io, a, &config, dir, asked, false, 0), asked);
+    const refused = streaming_budget.expertCacheRefusal(&planned, 0, readings) orelse return error.TestExpectedRefusal;
     try t.expectEqual(error.SsdBudgetExceedsWiredLimit, refused.err);
     const plan_at = model_load.BudgetPlanner{ .io = t.io, .allocator = a, .config = &config, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
     const planner = model_load.LoadPlanner{ .plan = plan_at, .readings = readings };
-    const fits = bills.streamedBudgetThatFits(asked, 0, planner);
+    const fits = streaming_budget.streamedBudgetThatFits(asked, 0, planner);
     try t.expect(fits > 0 and fits < 30);
     try t.expectEqual(@as(?u64, 0), planner.needAt(fits << 30));
     try t.expect(planner.needAt((fits + 1) << 30).? > 0);
@@ -574,14 +575,14 @@ test "Flash-Next streamed: the ssd budget a fit refusal names passes the preflig
     const asked: u64 = 30 * gib;
     const plan = try model_load.planExpertStreamingWith(t.io, a, &config, dir, asked, false, 0);
     var planned = config;
-    model_load.applyStreamingPlan(&planned, plan, asked);
+    streaming_budget.applyStreamingPlan(&planned, plan, asked);
     const resident = plan.split.trunk +| plan.split.mtp +| plan.split.vision;
     // A 32 GB Mac at iogpu.wired_limit_mb 28000 (floor 26976 MB under the 1 GiB margin), its free RAM below the floor.
     for ([_]u64{ 6, 8 }) |free_gib| {
         const readings = bills_machine.FitReadings{ .ceiling = .{ .declared = 28000 << 20, .working_set = 28000 << 20, .total_ram = 32 * gib, .margin = gib, .unplanned = gib }, .free = free_gib * gib };
-        _ = bills.expertCacheRefusal(&planned, resident, readings) orelse return error.TestExpectedRefusal;
+        _ = streaming_budget.expertCacheRefusal(&planned, resident, readings) orelse return error.TestExpectedRefusal;
         const plan_at = model_load.BudgetPlanner{ .io = t.io, .allocator = a, .config = &config, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
-        const fits = bills.streamedBudgetThatFits(asked, 0, model_load.LoadPlanner{ .plan = plan_at, .readings = readings });
+        const fits = streaming_budget.streamedBudgetThatFits(asked, 0, model_load.LoadPlanner{ .plan = plan_at, .readings = readings });
         try t.expect(fits > 0);
         const need = plan_at.needAt(fits << 30).?;
         const avail = readings.preflightAvailable().bytes.?;
@@ -609,11 +610,11 @@ test "Flash-Next: the ssd budget a resident or streamed preflight refusal names 
         launch_state.server_config.max_context_size = @min(ctx, config.contextCap());
         const ws: u64 = if (wired_mb > 0) wired_mb * mib else 21 * gib;
         const readings = bills_machine.FitReadings{ .ceiling = .{ .declared = if (wired_mb > 0) wired_mb * mib else null, .working_set = ws, .total_ram = 32 * gib, .margin = gib, .unplanned = gib }, .free = free_gib * gib };
-        const fits = bills.streamedBudgetThatFits(512 << 30, 0, model_load.LoadPlanner{ .plan = plan_at, .readings = readings });
+        const fits = streaming_budget.streamedBudgetThatFits(512 << 30, 0, model_load.LoadPlanner{ .plan = plan_at, .readings = readings });
         if (fits == 0) continue;
         named += 1;
         const at = plan_at.planAt(fits << 30).?;
-        if (bills.expertCacheRefusal(&at.config, at.resident, readings)) |refused| {
+        if (streaming_budget.expertCacheRefusal(&at.config, at.resident, readings)) |refused| {
             var buf: [2048]u8 = undefined;
             std.debug.print("--ctx-size {d}, wired {d} MB, free {d} GiB: the named --ssd-budget-gb {d} is refused by the fit check:\n{s}\n", .{ ctx, wired_mb, free_gib, fits, bills_refusal.loadMemoryRefusalText(&buf, refused.refusal) });
             return error.TestUnexpectedResult;
@@ -648,7 +649,7 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
         const readings = bills_machine.FitReadings{ .ceiling = .{ .declared = 28000 * mib, .working_set = 28000 * mib, .total_ram = 32 * gib, .margin = gib, .unplanned = gib }, .free = free };
         const planner = model_load.LoadPlanner{ .plan = plan_at, .readings = readings };
         for ([_]u64{ 17, 18 }) |budget| got.add(planner.needAt(budget * gib).? == 0);
-        got.add(bills.streamedBudgetThatFits(512 * gib, 0, planner));
+        got.add(streaming_budget.streamedBudgetThatFits(512 * gib, 0, planner));
     }
     try fixtures.pinEq("the 32 GB recipe", &.{ 6670866778, 6670866778, 1, 1, 26, 1, 1, 26, 0, 0, 4 }, got.slice());
 }

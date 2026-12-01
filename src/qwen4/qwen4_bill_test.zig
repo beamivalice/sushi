@@ -2,6 +2,7 @@
 const bills = @import("../bills.zig");
 const bills_machine = @import("../bills_machine.zig");
 const bills_refusal = @import("../bills_refusal.zig");
+const streaming_budget = @import("../streaming_budget.zig");
 const CTX_SIZING_CACHE_RESERVE = bills.CTX_SIZING_CACHE_RESERVE;
 const PREFILL_CHUNK_LADDER = bills.PREFILL_CHUNK_LADDER;
 const PREFILL_RUNTIME_FLOOR_BYTES = bills.PREFILL_RUNTIME_FLOOR_BYTES;
@@ -18,7 +19,7 @@ const clampReserveWidth = bills.clampReserveWidth;
 const defaultKvBits = bills.defaultKvBits;
 const defaultPrefixCacheAsk = bills.defaultPrefixCacheAsk;
 const diskBytesPerToken = bills.diskBytesPerToken;
-const expertStreamingLoadFits = bills.expertStreamingLoadFits;
+const expertStreamingLoadFits = streaming_budget.expertStreamingLoadFits;
 const expertStreamingPlannedKvBytes = bills.expertStreamingPlannedKvBytes;
 const expertStreamingPlannedSeq = bills.expertStreamingPlannedSeq;
 const expertStreamingServingBytes = bills.expertStreamingServingBytes;
@@ -2409,7 +2410,7 @@ test "Flash-Next: a streamed load the preflight and the fit admit leaves its ser
     }
     var c: u64 = 18_000 * MiB;
     while (c < 24_000 * MiB) : (c += 50 * MiB) {
-        if (!bills.expertStreamingConfigFits(&config, c, 0, weights)) continue;
+        if (!streaming_budget.expertStreamingConfigFits(&config, c, 0, weights)) continue;
         const headroom = bills.liveHeadroomFrom(&config, c, held, 0, 0);
         const chunk = bills.warmChunkAdmitted(&config, bits, top, headroom);
         try t.expect(chunk > 0);

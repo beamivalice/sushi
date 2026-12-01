@@ -881,7 +881,7 @@ test "under a declared wired limit every load's preflight reads at most the Ceil
 test "a default ssd budget's limits plan against the Ceiling's floor: the GPU floor's margin and a limit past RAM" {
     const MiB: u64 = 1 << 20;
     const GiB: u64 = 1 << 30;
-    const model_load = @import("model_load.zig");
+    const streaming_budget = @import("streaming_budget.zig");
     const NoPreflight = struct {
         pub fn needAt(_: @This(), _: u64) ?u64 {
             return null;
@@ -900,7 +900,7 @@ test "a default ssd budget's limits plan against the Ceiling's floor: the GPU fl
         const c = bills_machine.ceilingNow();
         const floor = c.floor().?;
         const limits = bills_machine.defaultBudgetLimits();
-        const d = model_load.ramDefaultBudget(.gb96, 0, 0, limits, NoPreflight{});
+        const d = streaming_budget.ramDefaultBudget(.gb96, 0, 0, limits, NoPreflight{});
         const by_ceiling = limits.ceiling -| limits.margin;
         if (by_ceiling > floor or d.bytes > floor) {
             bad += 1;

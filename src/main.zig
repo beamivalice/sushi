@@ -37,7 +37,7 @@ const dflash_mod = @import("dflash.zig");
 const chat_mod = @import("chat.zig");
 const server_mod = @import("server.zig");
 const server_state = @import("server_state.zig");
-const bills_mod = @import("bills.zig");
+const streaming_budget = @import("streaming_budget.zig");
 const bills_machine = @import("bills_machine.zig");
 const bills_refusal = @import("bills_refusal.zig");
 const scheduler_mod = @import("scheduler.zig");
@@ -252,7 +252,7 @@ fn runCli(init: std.process.Init) !void {
                 }
             }
             if (has_mem_budget and has_ssd_budget) {
-                log.err("{s}\n", .{bills_mod.budget_flags_conflict_msg});
+                log.err("{s}\n", .{streaming_budget.budget_flags_conflict_msg});
                 std.process.exit(1);
             }
             run_model_dir = try cli_mod.ensureModelAvailableWithOptions(allocator, io, args[2], .{
@@ -704,13 +704,13 @@ fn runCli(init: std.process.Init) !void {
             };
         } else if (std.mem.eql(u8, args[i], "--memory-budget-gb") and flag_value.follows(args, i)) {
             i += 1;
-            memory_budget_tenths = server_mod.parseMemoryBudgetGbTenths(args[i]) catch {
+            memory_budget_tenths = streaming_budget.parseMemoryBudgetGbTenths(args[i]) catch {
                 log.err("--memory-budget-gb: expected a number in 0.1..512.0 with at most 1 decimal digit; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
         } else if (std.mem.eql(u8, args[i], "--ssd-budget-gb") and flag_value.follows(args, i)) {
             i += 1;
-            ssd_budget_bytes = server_mod.parseSsdBudgetGb(args[i]) catch {
+            ssd_budget_bytes = streaming_budget.parseSsdBudgetGb(args[i]) catch {
                 log.err("--ssd-budget-gb: expected an integer in 1..512; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
@@ -740,8 +740,8 @@ fn runCli(init: std.process.Init) !void {
             std.process.exit(1);
         }
     }
-    bills_mod.checkBudgetFlagConflict(bills_mod.memoryBudgetTenthsToBytes(memory_budget_tenths), ssd_budget_bytes) catch {
-        log.err("{s}\n", .{bills_mod.budget_flags_conflict_msg});
+    streaming_budget.checkBudgetFlagConflict(streaming_budget.memoryBudgetTenthsToBytes(memory_budget_tenths), ssd_budget_bytes) catch {
+        log.err("{s}\n", .{streaming_budget.budget_flags_conflict_msg});
         std.process.exit(1);
     };
     mtp_flag = model_settings_mod.onOffFlagFrom(mtp_on, no_mtp) catch {
@@ -914,7 +914,7 @@ fn runCli(init: std.process.Init) !void {
         }
     }
     defer log.closeFile();
-    if (ssd_budget_bytes > 0) log.warnYellow(bills_mod.ssd_budget_flag_deprecated_msg);
+    if (ssd_budget_bytes > 0) log.warnYellow(streaming_budget.ssd_budget_flag_deprecated_msg);
     var hf_cache_on = hf_cache;
     {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -1311,7 +1311,7 @@ fn runCli(init: std.process.Init) !void {
             .prefix_cache_disk_resolver = server_mod.prefixCacheDiskForLoad,
             .memory_budget_tenths = memory_budget_tenths,
             .ssd_budget_bytes = ssd_budget_bytes,
-            .expert_cache_fit_resolver = server_mod.expertCacheFitForLoad,
+            .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
             .ssm_checkpoint_stride = server_mod.effectiveSsmCheckpointStride(server_state.ssm_checkpoint_stride, server_state.prefix_cache_capacity, server_state.prefix_cache_ram_enabled, server_state.prefix_cache_disk_bytes),
             .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
             .tokenize_cache_entries = server_mod.tokenize_cache_entries,
@@ -1579,7 +1579,7 @@ fn runHeadlessServe(
         .prefix_cache_disk_resolver = server_mod.prefixCacheDiskForLoad,
         .memory_budget_tenths = memory_budget_tenths,
         .ssd_budget_bytes = ssd_budget_bytes,
-        .expert_cache_fit_resolver = server_mod.expertCacheFitForLoad,
+        .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
         .ssm_checkpoint_stride = server_state.ssm_checkpoint_stride,
         .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
         .tokenize_cache_entries = server_mod.tokenize_cache_entries,

@@ -4,6 +4,7 @@ const std = @import("std");
 const bills = @import("../bills.zig");
 const bills_machine = @import("../bills_machine.zig");
 const bills_refusal = @import("../bills_refusal.zig");
+const streaming_budget = @import("../streaming_budget.zig");
 const dsv41_bill = @import("dsv41_bill.zig");
 const dsv41_borrow = @import("dsv41_borrow.zig");
 const dsv41_wide_bytes = @import("dsv41_wide_bytes.zig");
@@ -167,8 +168,8 @@ test "a streamed DeepSeek bills its workspace at load and no fill peak at load o
     const resident: u64 = 8_295 * mib;
     const held = resident + config.expert_cache_bytes + config.expert_bounce_bytes + config.expert_workspace_bytes + config.expertPoolBytes();
     const serving = bills.expertStreamingServingBytes(&config);
-    try std.testing.expect(bills.expertStreamingConfigFits(&config, held + serving, 0, resident));
-    try std.testing.expect(!bills.expertStreamingConfigFits(&config, held + serving - 1, 0, resident));
+    try std.testing.expect(streaming_budget.expertStreamingConfigFits(&config, held + serving, 0, resident));
+    try std.testing.expect(!streaming_budget.expertStreamingConfigFits(&config, held + serving - 1, 0, resident));
 }
 
 test "DeepSeek's live headroom and its load fit each count the decode pool the ledger parks once" {
@@ -446,7 +447,7 @@ test "DeepSeek: a streamed load the preflight and the fit admit on a 32 GB Mac l
     while (avail < need + (2 << 30)) : (avail += 50 * MiB) {
         if (bills_machine.memInsufficientForLoad(weights, avail, need)) {
             // The refusal's budget is one the ledger's planner fits in what is free.
-            const fits = bills.streamedBudgetThatFits(config.expert_ssd_budget_bytes, avail, SlotPlanner{ .config = &config, .weights = weights });
+            const fits = streaming_budget.streamedBudgetThatFits(config.expert_ssd_budget_bytes, avail, SlotPlanner{ .config = &config, .weights = weights });
             if (fits > 0) try t.expect(SlotPlanner.needAt(.{ .config = &config, .weights = weights }, fits << 30).? <= avail);
             continue;
         }
@@ -456,7 +457,7 @@ test "DeepSeek: a streamed load the preflight and the fit admit on a 32 GB Mac l
     // The declared ceiling: every one the load's fit admits leaves the warm a chunk with memory to spare.
     var c: u64 = 18_000 * MiB;
     while (c < 24_000 * MiB) : (c += 50 * MiB) {
-        if (!bills.expertStreamingConfigFits(&config, c, 0, weights)) continue;
+        if (!streaming_budget.expertStreamingConfigFits(&config, c, 0, weights)) continue;
         try t.expect(bills.warmChunkAdmitted(&config, bits, top, warmHeadroomAfterLoad(&config, c, weights)) > 0);
     }
 
@@ -479,13 +480,13 @@ test "DeepSeek: the iogpu.wired_limit_mb a refused ssd budget names admits that 
         const floor = bills_machine.wiredLimitFloor(if (wired_mb > 0) wired_mb * MiB else null, ram, unplanned);
         const r = bills_machine.FitReadings{ .ceiling = .{ .declared = if (wired_mb > 0) wired_mb * MiB else null, .working_set = 96 * GiB, .total_ram = ram, .margin = unplanned, .unplanned = unplanned }, .free = ram };
         const limit = floor orelse r.ceiling.working_set;
-        config.expert_ssd_budget_bytes = (limit -| bills.expertStreamingBesideBudgetBytes(&config)) / GiB * GiB + GiB;
-        const refused = bills.expertCacheRefusal(&config, 0, r) orelse return error.TestExpectedRefusal;
+        config.expert_ssd_budget_bytes = (limit -| streaming_budget.expertStreamingBesideBudgetBytes(&config)) / GiB * GiB + GiB;
+        const refused = streaming_budget.expertCacheRefusal(&config, 0, r) orelse return error.TestExpectedRefusal;
         try t.expectEqual(error.SsdBudgetExceedsWiredLimit, refused.err);
         const mb = refused.refusal.wiredLimitThatFits() orelse return error.TestExpectedWiredLimit;
         var raised = r;
         raised.ceiling.declared = mb * MiB;
-        if (bills.expertCacheRefusal(&config, 0, raised)) |again| {
+        if (streaming_budget.expertCacheRefusal(&config, 0, raised)) |again| {
             var buf: [2048]u8 = undefined;
             std.debug.print("margin {d} GiB, iogpu.wired_limit_mb {d}, --ssd-budget-gb {d}: the refusal names {d}, under which the same check refuses again:\n{s}\n", .{ margin_gib, wired_mb, config.expert_ssd_budget_bytes / GiB, mb, bills_refusal.loadMemoryRefusalText(&buf, again.refusal) });
             return error.TestUnexpectedResult;
@@ -722,15 +723,15 @@ test "DeepSeek: the RAM default a load takes passes every check the load runs on
     const GiB: u64 = 1 << 30;
     const ram: u64 = 128 * GiB;
     const wired: u64 = 125_000 << 20;
-    const limits = model_load.BudgetLimits{ .wired_limit = wired, .ceiling = wired, .ceiling_name = "iogpu.wired_limit_mb", .margin = GiB, .user_wire = 0, .user_wire_name = "", .user_wire_margin = GiB };
+    const limits = bills_machine.BudgetLimits{ .wired_limit = wired, .ceiling = wired, .ceiling_name = "iogpu.wired_limit_mb", .margin = GiB, .user_wire = 0, .user_wire_name = "", .user_wire_margin = GiB };
     // A 128 GB Mac at iogpu.wired_limit_mb 125000 with plenty of RAM free, and another model holding 20 GiB on the GPU.
     const readings = bills_machine.FitReadings{ .ceiling = .{ .declared = wired, .working_set = wired, .total_ram = ram, .margin = GiB, .unplanned = GiB }, .active = 20 * GiB, .free = 118 * GiB };
-    const d = model_load.ramDefaultAtLoad(.gb128, 0, 5_000_000_000, limits, plan, readings);
+    const d = streaming_budget.ramDefaultAtLoad(.gb128, 0, 5_000_000_000, limits, plan, readings);
     // It steps down from 108 rather than leave the load to refuse it.
     try t.expect(d.bytes > 0 and d.bytes < 108 * GiB);
     try t.expectEqualStrings("the memory free at the load", d.bound_by);
     const at = plan.planAt(d.bytes).?;
-    if (bills.expertCacheRefusal(&at.config, at.resident, readings)) |refused| {
+    if (streaming_budget.expertCacheRefusal(&at.config, at.resident, readings)) |refused| {
         var buf: [2048]u8 = undefined;
         std.debug.print("the RAM default {d} GiB is refused at the load:\n{s}\n", .{ d.bytes >> 30, bills_refusal.loadMemoryRefusalText(&buf, refused.refusal) });
         return error.TestUnexpectedResult;
@@ -739,7 +740,7 @@ test "DeepSeek: the RAM default a load takes passes every check the load runs on
     // With nothing else on the GPU the same Mac keeps 108.
     var idle = readings;
     idle.active = 0;
-    try t.expectEqual(108 * GiB, model_load.ramDefaultAtLoad(.gb128, 0, 5_000_000_000, limits, plan, idle).bytes);
+    try t.expectEqual(108 * GiB, streaming_budget.ramDefaultAtLoad(.gb128, 0, 5_000_000_000, limits, plan, idle).bytes);
 }
 
 // Contract (engine-memory-admission "Every runtime ceiling..."): the advertised context is admitted when asked, at the readings
@@ -846,7 +847,7 @@ test "DeepSeek: a fully resident load whose ceiling fits it and its floor warm s
         var fit_hi = max_ceiling;
         while (fit_lo < fit_hi) {
             const mid = fit_lo + (fit_hi - fit_lo) / 2;
-            if (bills.expertStreamingConfigFits(&config, mid, 0, resident_weights)) fit_hi = mid else fit_lo = mid + 1;
+            if (streaming_budget.expertStreamingConfigFits(&config, mid, 0, resident_weights)) fit_hi = mid else fit_lo = mid + 1;
         }
         for ([_]u64{ @max(owned, fit_lo -| MiB), fit_lo, @min(max_ceiling, fit_lo + MiB) }) |cand| {
             points[n_pts] = cand;
@@ -867,7 +868,7 @@ test "DeepSeek: a fully resident load whose ceiling fits it and its floor warm s
             n_pts += 1;
         }
         for (points[0..n_pts]) |ceiling| {
-            if (!bills.expertStreamingConfigFits(&config, ceiling, 0, resident_weights)) continue;
+            if (!streaming_budget.expertStreamingConfigFits(&config, ceiling, 0, resident_weights)) continue;
             // The served warm takes the widest rung its headroom holds, and the fit leaves it one.
             const head = warmHeadroomAfterLoad(&config, ceiling, resident_weights);
             const rung = bills.warmChunkAdmitted(&config, bits, top, head);

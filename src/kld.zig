@@ -10,7 +10,7 @@ const model_handle = @import("model_handle.zig");
 const trunk = @import("trunk.zig");
 const expert_plan = @import("expert_plan.zig");
 const model_load = @import("model_load.zig");
-const bills = @import("bills.zig");
+const streaming_budget = @import("streaming_budget.zig");
 const bills_machine = @import("bills_machine.zig");
 const model_settings_mod = @import("model_settings.zig");
 const server_mod = @import("server.zig");
@@ -196,10 +196,10 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
                 .qwen_gdn => o.qwen_gdn_f32 = model_mod.parseQwenGdn(v) orelse return error.BadFlagValue,
                 .drop_expert => o.drop_expert = @import("expert_usage.zig").parseCount(v) orelse return error.BadFlagValue,
                 .memory_budget_gb => {
-                    o.memory_budget_tenths = server_mod.parseMemoryBudgetGbTenths(v) catch return error.BadFlagValue;
-                    o.memory_budget_bytes = bills.memoryBudgetTenthsToBytes(o.memory_budget_tenths);
+                    o.memory_budget_tenths = streaming_budget.parseMemoryBudgetGbTenths(v) catch return error.BadFlagValue;
+                    o.memory_budget_bytes = streaming_budget.memoryBudgetTenthsToBytes(o.memory_budget_tenths);
                 },
-                .ssd_budget_gb => o.ssd_budget_bytes = server_mod.parseSsdBudgetGb(v) catch return error.BadFlagValue,
+                .ssd_budget_gb => o.ssd_budget_bytes = streaming_budget.parseSsdBudgetGb(v) catch return error.BadFlagValue,
                 .ssd_prefetch => o.ssd_prefetch = model_mod.parseSsdPrefetch(v) orelse return error.BadFlagValue,
                 .expert_pick_tolerance => o.pick_tolerance = expert_plan.parsePickTolerance(v) catch return error.BadFlagValue,
                 .expert_cache_bias => o.cache_bias = expert_plan.parseCacheBias(v) catch return error.BadFlagValue,
@@ -353,7 +353,7 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
     if (exactTeacherLine(opts.command, &self.config)) |line| log.info("{s}\n", .{line});
     self.config.overrides.ctx = model_settings_mod.contextPick(opts.ctx_size, self.config.overrides.ctx).value;
 
-    const checked_budget = try model_load.resolveBudgetChecked(
+    const checked_budget = try streaming_budget.resolveBudgetChecked(
         &self.config,
         opts.memory_budget_tenths,
         opts.ssd_budget_bytes,
@@ -999,7 +999,7 @@ pub fn cmdKld(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
         out.print("{s}", .{USAGE});
         return;
     }
-    if (opts.ssd_budget_bytes > 0) log.warnYellow(bills.ssd_budget_flag_deprecated_msg);
+    if (opts.ssd_budget_bytes > 0) log.warnYellow(streaming_budget.ssd_budget_flag_deprecated_msg);
     if (opts.command == .capture) if (hidden_capture.envPath()) |dir| {
         opts.hidden_out = dir;
         log.info("[kld] {s}: appending every prompt forward's block boundaries to {s}\n", .{ hidden_capture.ENV_VAR, dir });
@@ -1223,13 +1223,13 @@ test "kld: a streamed load with no flag and no setting takes serve's RAM default
     var cfg = try model_mod.parseConfig(io, testing.allocator, fixture);
     defer cfg.deinit(testing.allocator);
     try testing.expect(cfg.expertStreamingRequired());
-    const none = model_load.resolveSsdBudget(0, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
-    for (std.enums.values(model_load.RamTier)) |tier| {
+    const none = streaming_budget.resolveSsdBudget(0, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
+    for (std.enums.values(streaming_budget.RamTier)) |tier| {
         var serve_wait: bills_machine.SettleBudget = .{};
         var got_wait: bills_machine.SettleBudget = .{};
         const serve = model_load.ramDefaultFor(io, testing.allocator, &cfg, fixture, tier, false, 0, &serve_wait);
         const got = try model_load.withRamDefault(io, testing.allocator, &cfg, fixture, none, tier, false, 0, &got_wait);
-        try testing.expectEqual(model_load.SsdBudgetOrigin.ram_default, got.origin);
+        try testing.expectEqual(streaming_budget.SsdBudgetOrigin.ram_default, got.origin);
         try testing.expectEqual(serve.bytes, got.bytes);
         try testing.expectEqual(serve.wired_limit_mb, got.wired_limit_mb);
         // A big tier is resident unless this box's own limits stepped it down, which the default says.

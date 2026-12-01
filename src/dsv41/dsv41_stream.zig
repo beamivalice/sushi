@@ -3270,13 +3270,14 @@ test "dsv41 stream: the ssd budget a refused streamed load names is priced by th
     const model_mod = @import("../model.zig");
     const model_load = @import("../model_load.zig");
     const bills = @import("../bills.zig");
+    const streaming_budget = @import("../streaming_budget.zig");
     const io = std.Io.Threaded.global_single_threaded.io();
     var config = try model_mod.parseConfig(io, testing.allocator, dir);
     defer config.deinit(testing.allocator);
     const budget: u64 = 4 << 30;
     const plan = try model_load.planExpertStreamingWith(io, testing.allocator, &config, dir, budget, false, 0);
     var applied = config;
-    model_load.applyStreamingPlan(&applied, plan, budget);
+    streaming_budget.applyStreamingPlan(&applied, plan, budget);
     const resident = plan.split.trunk +| plan.split.mtp +| plan.split.vision;
     const planner = model_load.BudgetPlanner{ .io = io, .allocator = testing.allocator, .config = &applied, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
     // Planned again from the config the load applied, its own budget costs what the preflight billed.
@@ -3285,7 +3286,7 @@ test "dsv41 stream: the ssd budget a refused streamed load names is priced by th
     while (b < budget >> 30) : (b += 1) {
         const need = planner.needAt(b << 30) orelse continue;
         for ([_]u64{ need -| 1, need, need + (1 << 20) }) |avail| {
-            const fits = bills.streamedBudgetThatFits(budget, avail, planner);
+            const fits = streaming_budget.streamedBudgetThatFits(budget, avail, planner);
             if (fits == 0) continue;
             try testing.expect(planner.needAt(fits << 30).? <= avail);
             if (fits + 1 < budget >> 30) try testing.expect(planner.needAt((fits + 1) << 30).? > avail);

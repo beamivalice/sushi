@@ -50,6 +50,7 @@ test {
     _ = @import("bills.zig");
     _ = @import("bills_machine.zig");
     _ = @import("bills_refusal.zig");
+    _ = @import("streaming_budget.zig");
     _ = @import("effort.zig");
     _ = @import("reasoning_protocol.zig");
     _ = @import("json_schema.zig");
