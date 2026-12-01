@@ -98,35 +98,32 @@ fn isConcreteArchPath(path: []const u8) bool {
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {
     const src_rank = rankOf(report.file) orelse return;
     const owners = try rule.owners(arena, tree);
+    const imports = try rule.collectImports(arena, tree);
     const dir = std.fs.path.dirname(report.file) orelse return;
 
-    var t: u32 = 0;
-    while (t + 2 < tree.tokens.len) : (t += 1) {
-        if (tree.tokenTag(t) != .builtin) continue;
-        if (!std.mem.eql(u8, tree.tokenSlice(t), "@import")) continue;
-        if (tree.tokenTag(t + 1) != .l_paren) continue;
-        if (tree.tokenTag(t + 2) != .string_literal) continue;
-        const lit = tree.tokenSlice(t + 2);
-        if (lit.len < 2) continue;
-        const target = lit[1 .. lit.len - 1];
+    for (imports.items) |imp| {
+        const key = if (rule.ownerOf(owners.items, imp.token)) |o| o.key else "-";
+        const target = imp.target orelse {
+            try report.add(tree, imp.token, key, "forbidden non-literal @import(...): bills leaves must use static literal imports", .{});
+            continue;
+        };
         if (!std.mem.endsWith(u8, target, ".zig")) continue;
 
-        const resolved = std.fs.path.resolvePosix(arena, &.{ dir, target }) catch continue;
+        const resolved = try std.fs.path.resolvePosix(arena, &.{ dir, target });
         if (std.mem.eql(u8, resolved, report.file)) continue;
-        const key = if (rule.ownerOf(owners.items, t)) |o| o.key else "-";
 
         if (rankOf(resolved)) |dst_rank| {
             if (dst_rank >= src_rank) {
-                try report.add(tree, t, key, "forbidden leaf @import(\"{s}\"): bills rank {d} cannot import rank {d} ({s})", .{ target, src_rank, dst_rank, resolved });
+                try report.add(tree, imp.token, key, "forbidden leaf @import(\"{s}\"): bills rank {d} cannot import rank {d} ({s})", .{ target, src_rank, dst_rank, resolved });
                 continue;
             }
         }
         if (inList(&forbidden_upward, resolved) or hasForbiddenPrefix(resolved)) {
-            try report.add(tree, t, key, "forbidden leaf @import(\"{s}\"): bills leaf cannot import upward runtime module {s}", .{ target, resolved });
+            try report.add(tree, imp.token, key, "forbidden leaf @import(\"{s}\"): bills leaf cannot import upward runtime module {s}", .{ target, resolved });
             continue;
         }
         if (isConcreteArchPath(resolved)) {
-            try report.add(tree, t, key, "forbidden leaf @import(\"{s}\"): bills leaf cannot import concrete architecture module {s}", .{ target, resolved });
+            try report.add(tree, imp.token, key, "forbidden leaf @import(\"{s}\"): bills leaf cannot import concrete architecture module {s}", .{ target, resolved });
             continue;
         }
     }

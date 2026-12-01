@@ -626,7 +626,10 @@ fn handleResponsesInner(
     defer if (instructed) |m| allocator.free(m);
     if (inject_json_instruction) {
         const owned = try buildResponsesJsonInstruction(allocator, grammar_schema_val, active_has_tools);
-        try rf_allocs.append(allocator, owned);
+        rf_allocs.append(allocator, owned) catch |err| {
+            allocator.free(owned);
+            return err;
+        };
         instructed = try withJsonInstruction(allocator, pi.messages.items, owned, &rf_allocs);
         prompt_messages = instructed.?;
         if (active_has_tools) {
@@ -641,6 +644,8 @@ fn handleResponsesInner(
     var tokenize_sw = Stopwatch.init(stream.io);
     const render_config = renderConfigFor(chat_config, req.templateKwarg("preserve_thinking"), model_settings.preserve_thinking_flag, config.overrides.preserve_thinking);
     var prompt_ids_raw = try cachedFormatChat(allocator, stream.io, lm, tok, &render_config, prompt_messages, active_tools_json, active_tool_choice_instruction, enable_thinking, template_effort, false);
+    var prompt_ids_owned = true;
+    defer if (prompt_ids_owned) allocator.free(prompt_ids_raw);
     var schema_proto: rp_mod.Protocol = undefined;
     var schema_proto_active = false;
     if (grammar_schema_val != null and !active_has_tools and enable_thinking) {
@@ -657,8 +662,10 @@ fn handleResponsesInner(
         .fallback_thinking_off => {
             schema_proto_active = false;
             allocator.free(prompt_ids_raw);
+            prompt_ids_owned = false;
             enable_thinking = false;
             prompt_ids_raw = try cachedFormatChat(allocator, stream.io, lm, tok, &render_config, prompt_messages, active_tools_json, active_tool_choice_instruction, false, template_effort, false);
+            prompt_ids_owned = true;
             log.info("[grammar] reasoning protocol unsupported for this model/prompt; rerendered with thinking off\n", .{});
         },
         .no_mask, .token_zero => schema_proto_active = false,
@@ -683,14 +690,12 @@ fn handleResponsesInner(
     switch (try prepareRequestMedia(allocator, lm, prompt_messages, &prompt_ids_raw, getEffectiveContextLength(config))) {
         .ready => |r| req_media = r,
         .refused => |fault| {
-            allocator.free(prompt_ids_raw);
             log.warn("POST /v1/responses -> {d} ({s})\n", .{ fault.code(), fault.text() });
             try sendErrorResponse(allocator, stream, fault.status(), fault.errorType(), fault.text(), fault.code());
             return;
         },
     }
     const prompt_ids = prompt_ids_raw;
-    defer allocator.free(prompt_ids);
 
     // ── context limit ──
     const effective_ctx = getEffectiveContextLength(config);

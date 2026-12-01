@@ -727,9 +727,11 @@ pub fn nonStreamingViaScheduler(
     // row, each firing sooner than the last (live 2026-08-05, under pi).
     // Only reachable non-streaming: a delta cannot be retracted, so a
     // streaming client has already received the tail.
-    const emit_ids = loopTrimmedIds(output_ids.items, if (last.loop_trim_start) |t| cont_from + t else null);
-    const text = try reply_tags.decodeReply(allocator, tok, reading, emit_ids);
     const token_ids = try output_ids.toOwnedSlice(allocator);
+    errdefer allocator.free(token_ids);
+    const emit_ids = loopTrimmedIds(token_ids, if (last.loop_trim_start) |t| cont_from + t else null);
+    const text = try reply_tags.decodeReply(allocator, tok, reading, emit_ids);
+    errdefer allocator.free(text);
 
     // Convert the generator's (token index, byte offset) payload boundary
     // into a byte offset inside `text`. The prefix decode uses the same
@@ -1004,7 +1006,10 @@ pub const StreamingTokenStream = struct {
             switch (nr) {
                 .token => |t| {
                     if (s.top_logprobs != null) {
-                        if (self.last_logprob) |old| old.deinit(allocator);
+                        if (self.last_logprob) |old| {
+                            old.deinit(allocator);
+                            self.last_logprob = null;
+                        }
                         self.last_logprob = try s.takeLogprob(self.delivered, allocator);
                     }
                     self.delivered += 1;

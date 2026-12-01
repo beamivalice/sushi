@@ -242,10 +242,16 @@ pub fn handleChatCompletions(
                 }
 
                 const instruction = try allocator.dupe(u8, schema_instruction.items);
-                try rf_allocs.append(allocator, instruction);
+                rf_allocs.append(allocator, instruction) catch |err| {
+                    allocator.free(instruction);
+                    return err;
+                };
                 if (messages.items.len > 0 and std.mem.eql(u8, messages.items[0].role, "system")) {
                     const combined = try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ messages.items[0].content, instruction });
-                    try rf_allocs.append(allocator, combined);
+                    rf_allocs.append(allocator, combined) catch |err| {
+                        allocator.free(combined);
+                        return err;
+                    };
                     messages.items[0].content = combined;
                 } else {
                     try messages.insert(allocator, 0, .{ .role = "system", .content = instruction, .tool_calls = null, .tool_call_id = null });
@@ -254,7 +260,10 @@ pub fn handleChatCompletions(
                 const instruction = "Respond with valid JSON only. No other text, no markdown fences (no ``` or ```json), no explanation. Begin your response with `{` or `[`.";
                 if (messages.items.len > 0 and std.mem.eql(u8, messages.items[0].role, "system")) {
                     const combined = try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ messages.items[0].content, instruction });
-                    try rf_allocs.append(allocator, combined);
+                    rf_allocs.append(allocator, combined) catch |err| {
+                        allocator.free(combined);
+                        return err;
+                    };
                     messages.items[0].content = combined;
                 } else {
                     try messages.insert(allocator, 0, .{ .role = "system", .content = instruction, .tool_calls = null, .tool_call_id = null });
@@ -373,6 +382,8 @@ pub fn handleChatCompletions(
     var tokenize_sw = Stopwatch.init(stream.io);
     const render_config = request_policy.renderConfigFor(chat_config, req.templateKwarg("preserve_thinking"), model_settings.preserve_thinking_flag, config.overrides.preserve_thinking);
     var prompt_ids_raw = request_policy.cachedFormatChat(allocator, stream.io, lm, tok, &render_config, messages.items, tools_json, tool_choice_instruction, enable_thinking, template_effort, continue_final) catch |err| return generation_stream.sendGenerationError(allocator, stream, err, .openai);
+    var prompt_ids_owned = true;
+    defer if (prompt_ids_owned) allocator.free(prompt_ids_raw);
     var schema_proto: rp_mod.Protocol = undefined;
     var schema_proto_active = false;
     if (grammar_schema_val != null and !has_tools and enable_thinking and reasoning_budget < 0) {
@@ -389,8 +400,10 @@ pub fn handleChatCompletions(
         .fallback_thinking_off => {
             schema_proto_active = false;
             allocator.free(prompt_ids_raw);
+            prompt_ids_owned = false;
             enable_thinking = false;
             prompt_ids_raw = request_policy.cachedFormatChat(allocator, stream.io, lm, tok, &render_config, messages.items, tools_json, tool_choice_instruction, false, template_effort, continue_final) catch |err| return generation_stream.sendGenerationError(allocator, stream, err, .openai);
+            prompt_ids_owned = true;
             log.info("[grammar] {s}; rerendered with thinking off\n", .{if (reasoning_budget >= 0) "finite reasoning budget" else "reasoning protocol unsupported for this model/prompt"});
         },
         .no_mask, .token_zero => schema_proto_active = false,
@@ -419,14 +432,12 @@ pub fn handleChatCompletions(
     switch (try request_media.prepareRequestMedia(allocator, lm, messages.items, &prompt_ids_raw, bills.getEffectiveContextLength(config))) {
         .ready => |r| req_media = r,
         .refused => |fault| {
-            allocator.free(prompt_ids_raw);
             log.warn("POST /v1/chat/completions -> {d} ({s})\n", .{ fault.code(), fault.text() });
             try http_conn.sendErrorResponse(allocator, stream, fault.status(), fault.errorType(), fault.text(), fault.code());
             return;
         },
     }
     const prompt_ids = prompt_ids_raw;
-    defer allocator.free(prompt_ids);
     enable_mtp = request_admission.admitMtpForCtx(enable_mtp, prompt_ids.len);
 
     // Enforce context size limit
@@ -682,8 +693,8 @@ pub fn handleNonStreamingGeneration(
             {
                 if (generation_stream.deliveredReasoning(budget_truncated_reasoning, tc_think_split.reasoning_content)) |reasoning| {
                     const escaped_reasoning = try http.jsonEscape(allocator, reasoning);
+                    defer allocator.free(escaped_reasoning);
                     tc_reasoning_json = try std.fmt.allocPrint(allocator, ",\"reasoning_content\":{s}", .{escaped_reasoning});
-                    allocator.free(escaped_reasoning);
                     tc_reasoning_allocated = true;
                 }
             }

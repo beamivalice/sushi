@@ -177,7 +177,10 @@ fn readAnthropicConversation(wire: *WireMessages, system: ?std.json.Value, items
             .text => |t| t,
             .parts => |parts| blk: {
                 const joined = try joinedTextParts(allocator, parts);
-                if (joined.owned) try wire.texts.append(allocator, joined.text);
+                if (joined.owned) wire.texts.append(allocator, joined.text) catch |err| {
+                    allocator.free(joined.text);
+                    return err;
+                };
                 break :blk joined.text;
             },
         };
@@ -269,6 +272,7 @@ pub fn readAnthropicMessages(wire: *WireMessages, items: []const std.json.Value,
                     var think_content: chat_mod.TextJoin = .{};
                     defer think_content.deinit(allocator);
                     var tcs = std.ArrayList(chat_mod.ToolCall).empty;
+                    defer tcs.deinit(allocator);
 
                     for (parts) |block| {
                         if (block != .object) continue;
@@ -282,13 +286,17 @@ pub fn readAnthropicMessages(wire: *WireMessages, items: []const std.json.Value,
                             const tc_name = if (block.object.get("name")) |v| (if (v == .string) v.string else "") else "";
                             // Serialize input object to JSON string
                             var args_buf = std.ArrayList(u8).empty;
+                            defer args_buf.deinit(allocator);
                             if (block.object.get("input")) |input_val| {
                                 try json_text.appendValue(allocator, &args_buf, input_val);
                             } else {
                                 try args_buf.appendSlice(allocator, "{}");
                             }
                             const args_str = try args_buf.toOwnedSlice(allocator);
-                            try wire.texts.append(allocator, args_str);
+                            wire.texts.append(allocator, args_str) catch |err| {
+                                allocator.free(args_str);
+                                return err;
+                            };
                             try tcs.append(allocator, .{ .id = tc_id, .name = tc_name, .arguments = args_str });
                         } else if (std.mem.eql(u8, btype, "thinking")) {
                             // History reasoning → Message.reasoning_content, same
@@ -304,16 +312,23 @@ pub fn readAnthropicMessages(wire: *WireMessages, items: []const std.json.Value,
                     var msg_tool_calls: ?[]const chat_mod.ToolCall = null;
                     if (tcs.items.len > 0) {
                         const owned = try tcs.toOwnedSlice(allocator);
-                        try wire.tool_call_lists.append(allocator, owned);
+                        wire.tool_call_lists.append(allocator, owned) catch |err| {
+                            allocator.free(owned);
+                            return err;
+                        };
                         msg_tool_calls = owned;
-                    } else {
-                        tcs.deinit(allocator);
                     }
 
                     const content = try text_content.finish(allocator);
-                    if (content.owned) try wire.texts.append(allocator, content.text);
+                    if (content.owned) wire.texts.append(allocator, content.text) catch |err| {
+                        allocator.free(content.text);
+                        return err;
+                    };
                     const thought = try think_content.finish(allocator);
-                    if (thought.owned) try wire.texts.append(allocator, thought.text);
+                    if (thought.owned) wire.texts.append(allocator, thought.text) catch |err| {
+                        allocator.free(thought.text);
+                        return err;
+                    };
                     const msg_reasoning: ?[]const u8 = if (thought.text.len > 0) thought.text else null;
                     try wire.push(.{ .role = "assistant", .content = content.text, .tool_calls = msg_tool_calls, .reasoning_content = msg_reasoning });
                 },
@@ -325,7 +340,10 @@ pub fn readAnthropicMessages(wire: *WireMessages, items: []const std.json.Value,
                 .text => |t| t,
                 .parts => |parts| blk: {
                     const joined = try joinedTextParts(allocator, parts);
-                    if (joined.owned) try wire.texts.append(allocator, joined.text);
+                    if (joined.owned) wire.texts.append(allocator, joined.text) catch |err| {
+                        allocator.free(joined.text);
+                        return err;
+                    };
                     break :blk joined.text;
                 },
             };

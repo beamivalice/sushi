@@ -89,14 +89,15 @@ pub fn WsConn(comptime ConnT: type) type {
                         returned = true;
                         return .{ .opcode = frame.opcode, .payload = frame.payload };
                     }
-                    // First frame of a fragmented message.
+                    // First frame of a fragmented message. Charge before storing `in_message` so an error
+                    // cannot run both `errdefer buf.deinit` and `WsConn.deinit` on the same buffer.
+                    self.budget = .init(self.message_limit);
+                    try self.charge(frame);
                     var buf: std.ArrayList(u8) = .empty;
                     errdefer buf.deinit(allocator);
                     try buf.appendSlice(allocator, frame.payload);
                     self.in_message = buf;
                     self.in_opcode = frame.opcode;
-                    self.budget = .init(self.message_limit);
-                    try self.charge(frame);
                 } else {
                     if (frame.opcode != .continuation) return error.WsProtocol;
                     var buf = &self.in_message.?;
@@ -163,21 +164,36 @@ const RawFrame = struct {
     wire: usize,
 };
 
-fn readExact(conn: anytype, buf: []u8, limit_ms: ?i64) !void {
+fn readExact(conn: anytype, buf: []u8, deadline_ms: ?i64, fallback_limit_ms: ?i64) !void {
+    const ConnT = @TypeOf(conn.*);
     var off: usize = 0;
     while (off < buf.len) {
-        const n = try conn.read(buf[off..], limit_ms);
+        const limit: ?i64 = if (comptime @hasDecl(ConnT, "nowMs")) blk: {
+            if (deadline_ms) |dl| {
+                const left = dl -| conn.nowMs();
+                if (left <= 0) return error.ReadStalled;
+                break :blk left;
+            }
+            break :blk fallback_limit_ms;
+        } else fallback_limit_ms;
+        const n = try conn.read(buf[off..], limit);
         if (n == 0) return error.WsClosed;
         off += n;
     }
 }
 
-/// One frame. The wait for its first byte has no limit (a socket idle between messages); each later read waits at most
-/// `frame_limit_ms`, so a frame left half sent is dropped.
+/// One frame. The wait for its first byte has no limit (a socket idle between messages); once the first byte arrives,
+/// the remainder of the frame must complete within `frame_limit_ms` (total per-frame deadline when `conn` provides
+/// `nowMs`, or per-read limit on test mocks without a clock), so a frame dripped past the limit is dropped.
 fn readFrame(conn: anytype, allocator: std.mem.Allocator, limit: usize, frame_limit_ms: ?i64) !RawFrame {
+    const ConnT = @TypeOf(conn.*);
     var hdr: [2]u8 = undefined;
-    try readExact(conn, hdr[0..1], null);
-    try readExact(conn, hdr[1..], frame_limit_ms);
+    try readExact(conn, hdr[0..1], null, null);
+    const frame_deadline: ?i64 = if (comptime @hasDecl(ConnT, "nowMs"))
+        if (frame_limit_ms) |ms| conn.nowMs() +| ms else null
+    else
+        null;
+    try readExact(conn, hdr[1..], frame_deadline, frame_limit_ms);
 
     const fin = (hdr[0] & 0x80) != 0;
     const rsv = (hdr[0] & 0x70) != 0;
@@ -188,26 +204,29 @@ fn readFrame(conn: anytype, allocator: std.mem.Allocator, limit: usize, frame_li
     const masked = (hdr[1] & 0x80) != 0;
     if (!masked) return error.WsProtocol; // Client→server MUST be masked.
     const len7: u8 = hdr[1] & 0x7F;
+    // RFC 6455 §5.5: control frames cannot be fragmented and payload length must be <= 125 (never 126/127).
+    // Reject before reading extended length or allocating the payload buffer.
+    if (isControlOpcode(opcode) and (!fin or len7 > 125)) return error.WsProtocol;
 
     var payload_len: u64 = len7;
     if (len7 == 126) {
         var ext: [2]u8 = undefined;
-        try readExact(conn, &ext, frame_limit_ms);
+        try readExact(conn, &ext, frame_deadline, frame_limit_ms);
         payload_len = std.mem.readInt(u16, &ext, .big);
     } else if (len7 == 127) {
         var ext: [8]u8 = undefined;
-        try readExact(conn, &ext, frame_limit_ms);
+        try readExact(conn, &ext, frame_deadline, frame_limit_ms);
         payload_len = std.mem.readInt(u64, &ext, .big);
     }
     if (payload_len > limit) return error.WsTooLarge;
 
     var mask_key: [4]u8 = undefined;
-    try readExact(conn, &mask_key, frame_limit_ms);
+    try readExact(conn, &mask_key, frame_deadline, frame_limit_ms);
 
     const len_usize: usize = @intCast(payload_len);
     const payload = try allocator.alloc(u8, len_usize);
     errdefer allocator.free(payload);
-    if (len_usize > 0) try readExact(conn, payload, frame_limit_ms);
+    if (len_usize > 0) try readExact(conn, payload, frame_deadline, frame_limit_ms);
     for (payload, 0..) |*b, i| b.* ^= mask_key[i & 3];
 
     const ext_len: usize = if (len7 == 126) 2 else if (len7 == 127) 8 else 0;
@@ -530,4 +549,51 @@ test "a fragmented message keeps the limit it started with across an interleaved
     const m2 = try ws.readMessage(a);
     defer a.free(m2.payload);
     try testing.expectEqualStrings("abcde", m2.payload);
+}
+
+test "oversized control frame is rejected as WsProtocol before reading extended length or allocating" {
+    const a = testing.allocator;
+    // Masked ping (FIN=1, opcode=0x9) declaring 16-bit extended length (len7=126), with no further bytes.
+    // Must fail immediately as WsProtocol without trying to read extended length or allocate a payload buffer.
+    const hdr_only = [_]u8{ 0x89, 0x80 | 126 };
+    var mock = MockConn.init(a, &hdr_only);
+    defer mock.deinit();
+    var ws = WsConn(MockConn).init(&mock, &test_limit);
+    defer ws.deinit(a);
+    try testing.expectError(error.WsProtocol, ws.readMessage(a));
+}
+
+test "readFrame enforces a single per-frame deadline across dripped reads" {
+    const a = testing.allocator;
+    const SlowConn = struct {
+        data: []const u8,
+        pos: usize = 0,
+        clock_ms: i64 = 1000,
+        step_ms: i64 = 15,
+
+        pub fn nowMs(self: *const @This()) i64 {
+            return self.clock_ms;
+        }
+
+        pub fn read(self: *@This(), buf: []u8, limit_ms: ?i64) !usize {
+            if (limit_ms) |ms| {
+                if (ms <= 0) return error.ReadStalled;
+            }
+            if (self.pos >= self.data.len) return 0;
+            // Deliver 1 byte per read and advance the clock so each read would stay under limit_ms=40
+            // individually, but total frame time exceeds 40 ms.
+            buf[0] = self.data[self.pos];
+            self.pos += 1;
+            if (limit_ms != null) self.clock_ms += self.step_ms;
+            return 1;
+        }
+    };
+
+    const frame = try buildClientFrame(a, .text, true, "abcdefgh");
+    defer a.free(frame);
+    var slow = SlowConn{ .data = frame };
+    var ws = WsConn(SlowConn).init(&slow, &test_limit);
+    ws.frame_limit_ms = 40;
+    defer ws.deinit(a);
+    try testing.expectError(error.ReadStalled, ws.readMessage(a));
 }

@@ -71,38 +71,34 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
     if ((self_rank == null or self_rank.? >= 6) and !is_drafter_seam) return;
 
     const owners = try rule.owners(arena, tree);
+    const imports = try rule.collectImports(arena, tree);
     const dir = std.fs.path.dirname(report.file) orelse return;
-    var t: u32 = 0;
-    while (t + 2 < tree.tokens.len) : (t += 1) {
-        if (tree.tokenTag(t) != .builtin) continue;
-        if (!std.mem.eql(u8, tree.tokenSlice(t), "@import")) continue;
-        if (tree.tokenTag(t + 1) != .l_paren) continue;
-        if (tree.tokenTag(t + 2) != .string_literal) continue;
-        const lit = tree.tokenSlice(t + 2);
-        if (lit.len < 2) continue;
-        const target = lit[1 .. lit.len - 1];
+    for (imports.items) |imp| {
+        const key = if (rule.ownerOf(owners.items, imp.token)) |o| o.key else "-";
+        const target = imp.target orelse {
+            try report.add(tree, imp.token, key, "forbidden non-literal @import(...): generate-layer modules must use static literal imports", .{});
+            continue;
+        };
         if (!std.mem.endsWith(u8, target, ".zig")) continue;
-        const resolved = std.fs.path.resolvePosix(arena, &.{ dir, target }) catch continue;
+        const resolved = try std.fs.path.resolvePosix(arena, &.{ dir, target });
         if (std.mem.eql(u8, resolved, report.file)) continue;
-
-        const key = if (rule.ownerOf(owners.items, t)) |o| o.key else "-";
 
         if (is_drafter_seam) {
             if (containsPath(&drafter_seam_forbidden, resolved)) {
-                try report.add(tree, t, key, "forbidden drafter-seam @import(\"{s}\"): arch/drafter.zig cannot import generate/mtp_policy/mtp_round/prefill_job", .{target});
+                try report.add(tree, imp.token, key, "forbidden drafter-seam @import(\"{s}\"): arch/drafter.zig cannot import generate/mtp_policy/mtp_round/prefill_job", .{target});
             }
             continue;
         }
 
         const r = self_rank.?;
         if (std.mem.eql(u8, report.file, "src/decode_constraints.zig") and containsPath(&host_leaf_forbidden_runtime, resolved)) {
-            try report.add(tree, t, key, "forbidden runtime @import(\"{s}\"): decode_constraints.zig must stay MLX-free for host tests", .{target});
+            try report.add(tree, imp.token, key, "forbidden runtime @import(\"{s}\"): decode_constraints.zig must stay MLX-free for host tests", .{target});
             continue;
         }
 
         if (rankOf(resolved)) |target_rank| {
             if (target_rank >= r) {
-                try report.add(tree, t, key, "forbidden upward/peer @import(\"{s}\"): layer rank {d} cannot import rank {d} ({s})", .{ target, r, target_rank, resolved });
+                try report.add(tree, imp.token, key, "forbidden upward/peer @import(\"{s}\"): layer rank {d} cannot import rank {d} ({s})", .{ target, r, target_rank, resolved });
             }
         }
     }

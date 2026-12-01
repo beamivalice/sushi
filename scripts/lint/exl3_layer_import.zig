@@ -140,27 +140,24 @@ fn contains(list: []const []const u8, value: []const u8) bool {
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {
     const role = roleOf(report.file) orelse return;
     const owners = try rule.owners(arena, tree);
+    const imports = try rule.collectImports(arena, tree);
     const dir = std.fs.path.dirname(report.file) orelse return;
 
-    var t: u32 = 0;
-    while (t + 2 < tree.tokens.len) : (t += 1) {
-        if (tree.tokenTag(t) != .builtin) continue;
-        if (!std.mem.eql(u8, tree.tokenSlice(t), "@import")) continue;
-        if (tree.tokenTag(t + 1) != .l_paren) continue;
-        if (tree.tokenTag(t + 2) != .string_literal) continue;
-        const lit = tree.tokenSlice(t + 2);
-        if (lit.len < 2) continue;
-        const target = lit[1 .. lit.len - 1];
-        const why = violationFor(arena, role, dir, target) orelse continue;
-        const key = if (rule.ownerOf(owners.items, t)) |o| o.key else "-";
-        try report.add(tree, t, key, "forbidden @import(\"{s}\"): {s}", .{ target, why });
+    for (imports.items) |imp| {
+        const key = if (rule.ownerOf(owners.items, imp.token)) |o| o.key else "-";
+        const target = imp.target orelse {
+            try report.add(tree, imp.token, key, "forbidden non-literal @import(...): EXL3/metallib_exl3 modules must use static literal imports", .{});
+            continue;
+        };
+        const why = (try violationFor(arena, role, dir, target)) orelse continue;
+        try report.add(tree, imp.token, key, "forbidden @import(\"{s}\"): {s}", .{ target, why });
     }
 }
 
-fn violationFor(arena: std.mem.Allocator, role: Role, dir: []const u8, target: []const u8) ?[]const u8 {
+fn violationFor(arena: std.mem.Allocator, role: Role, dir: []const u8, target: []const u8) !?[]const u8 {
     const is_zig = std.mem.endsWith(u8, target, ".zig");
     const resolved = if (is_zig)
-        std.fs.path.resolvePosix(arena, &.{ dir, target }) catch return "cannot resolve .zig import path"
+        try std.fs.path.resolvePosix(arena, &.{ dir, target })
     else
         "";
 

@@ -302,6 +302,10 @@ pub const Conn = struct {
         return c.heartbeat.due(nowMsMonotonic(c.io));
     }
 
+    pub fn nowMs(c: *const Conn) i64 {
+        return nowMsMonotonic(c.io);
+    }
+
     pub fn writer(c: *Conn) *std.Io.Writer {
         return &c.write_state.interface;
     }
@@ -977,6 +981,8 @@ const ChunkDecoder = struct {
             if (d.state != .data_end) d.line_raw += 1;
             // A CR only right before its LF: a skipped byte would count toward no cap.
             if (d.cr and b != '\n') return error.BadChunk;
+            // Charge trailer bytes as they arrive so an unterminated trailer line cannot bypass the framing budget.
+            if (d.state == .trailer) try budget.take(0, 1);
             d.cr = b == '\r';
             if (d.cr) continue;
             if (b != '\n') {
@@ -1007,7 +1013,6 @@ const ChunkDecoder = struct {
                 },
                 .data_end => d.state = .size,
                 .trailer => {
-                    try budget.take(0, d.line_raw);
                     if (d.line_len == 0) d.state = .done;
                     d.line_len = 0;
                     d.line_raw = 0;
@@ -1118,7 +1123,9 @@ pub fn readRequestWithin(allocator: std.mem.Allocator, stream: *Conn, limit_ms: 
     var hdr_buf: [MAX_HEAD_BYTES]u8 = undefined;
     var total_read: usize = 0;
     const header_end_pos = while (total_read < hdr_buf.len) {
-        const n = stream.read(hdr_buf[total_read..], head_deadline -| nowMsMonotonic(stream.io)) catch |err| switch (err) {
+        const left = head_deadline -| nowMsMonotonic(stream.io);
+        if (left <= 0) return .stalled;
+        const n = stream.read(hdr_buf[total_read..], left) catch |err| switch (err) {
             error.Shutdown => {
                 total_read += stream.readArrived(hdr_buf[total_read..]);
                 return refuseAtShutdown(allocator, stream, hdr_buf[0..total_read]);
@@ -1153,7 +1160,16 @@ pub fn readRequestWithin(allocator: std.mem.Allocator, stream: *Conn, limit_ms: 
             return .refused;
         },
     }) {
-        .chunked => return readChunkedRequest(allocator, stream, limit_ms, head, hdr_buf[header_end_pos..total_read], max_request_bytes),
+        .chunked => {
+            if (header_end_pos > max_request_bytes) {
+                var msg_buf: [128]u8 = undefined;
+                const msg = payloadTooLargeMessage(&msg_buf, header_end_pos, max_request_bytes);
+                log.warn("[http] 413: {s}\n", .{msg});
+                try sendErrorResponse(allocator, stream, "413 Payload Too Large", "invalid_request_error", msg, 413);
+                return .refused;
+            }
+            return readChunkedRequest(allocator, stream, limit_ms, head, hdr_buf[header_end_pos..total_read], max_request_bytes);
+        },
         .length => |n| n,
     };
     const total_size = header_end_pos +| length;
@@ -2615,4 +2631,58 @@ test "readRequest: a client that drips a Content-Length or chunked body past the
     // body deadline, every 10 ms drip would reset the 60 ms per-read timeout and hold the socket open.
     try std.testing.expect(try readerGivesUp(head ++ "Content-Length: 500\r\n\r\n{}", 60, 10));
     try std.testing.expect(try readerGivesUp(head ++ "Transfer-Encoding: chunked\r\n\r\n1f4\r\n{}", 60, 10));
+}
+
+test "chunked decoder: an unterminated trailer line trips FramingOverAllowance at the framing cap" {
+    const t = std.testing;
+    var d: ChunkDecoder = .{};
+    var budget = ByteBudget.init(1024);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(t.allocator);
+
+    _ = try d.feed(t.allocator, &out, "0\r\n", &budget);
+    try t.expect(d.state == .trailer);
+    var junk: [9000]u8 = undefined;
+    @memset(&junk, 'a');
+    try t.expectError(error.FramingOverAllowance, d.feed(t.allocator, &out, &junk, &budget));
+}
+
+test "readRequest: chunked head exceeding max_request_bytes is refused 413 and expired head deadline stalls immediately" {
+    const t = std.testing;
+    const prev_max = server_state.max_request_bytes.swap(32, .monotonic);
+    defer _ = server_state.max_request_bytes.swap(prev_max, .monotonic);
+
+    // Chunked head > max_request_bytes (32) must be refused 413 even for an empty 0-byte body.
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        defer conn.close();
+        defer _ = std.c.close(sv[1]);
+
+        const req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        _ = std.c.send(sv[1], req.ptr, req.len, 0);
+        const got = try readRequestWithin(t.allocator, &conn, 1000);
+        try t.expect(got == .refused);
+        var resp: [64]u8 = undefined;
+        const rn = std.c.recv(sv[1], &resp, resp.len, 0);
+        try t.expect(rn > 0);
+        try t.expect(std.mem.startsWith(u8, resp[0..@intCast(rn)], "HTTP/1.1 413 "));
+    }
+
+    // Expired header deadline (limit_ms = 0) must return .stalled immediately even when bytes are readable.
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        defer conn.close();
+        defer _ = std.c.close(sv[1]);
+
+        const partial = "POST /v1/chat/completions HTTP/1.1\r\n";
+        _ = std.c.send(sv[1], partial.ptr, partial.len, 0);
+        const got = try readRequestWithin(t.allocator, &conn, 0);
+        try t.expect(got == .stalled);
+    }
 }
