@@ -2943,7 +2943,7 @@ test "dsv41 stq: StqStream caller scratch ensure and fill makes 0 steady-state a
     try testing.expectError(error.ExpertOutOfRange, st.fillPicks(failing.allocator(), &.{ 1, 16 }));
 }
 
-test "dsv41 stq: applyScored steady-state hit route makes at most 1 engine allocation and 0 caller scratch allocations (DSV41_STQ_TINY)" {
+test "dsv41 stq: applyScored steady-state hit route makes zero caller-scratch allocations and 5 engine allocations (4 CacheSnapshot + 1 Prepared.remapped) (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
     const s = mlx.gpuStream();

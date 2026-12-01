@@ -5293,24 +5293,38 @@ test "hy4 caller scratch: planStqBatches and StreamScratch steady-state calls ma
 
     const picks1 = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 5, 12, 15 };
     const want1 = [_]u32{ 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 2, 2, 0, 1, 2, 3, 0, 0, 0, 3 };
-    try scratch.ensureCapacity(a, picks1.len, 16, 4);
     const first = try planStqBatches(a, &scratch, pools, &picks1);
+    _ = try StreamScratch.ensure(u16, &scratch.occurrences, a, picks1.len);
+    _ = try StreamScratch.ensure(u32, &scratch.slots, a, picks1.len);
+    _ = try StreamScratch.ensure(u32, &scratch.row_ids, a, 4);
+    _ = try StreamScratch.ensure(f32, &scratch.mask_v, a, picks1.len);
     try std.testing.expectEqual(@as(u32, 4), first.max_groups);
     try std.testing.expectEqualSlices(u32, &want1, first.groups);
 
     const picks2 = [_]u32{ 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 15, 10, 3, 0 };
     const want2 = [_]u32{ 0, 1, 2, 3, 0, 0, 0, 1, 1, 1, 2, 2, 0, 0, 1, 1, 0, 0, 0, 1 };
+    const groups_ptr_before = scratch.groups.items.ptr;
+    const seen_ptr_before = scratch.seen.items.ptr;
+    const occ_ptr_before = scratch.occurrences.items.ptr;
+    const slots_ptr_before = scratch.slots.items.ptr;
     const allocs_before = failing.alloc_index;
     const resizes_before = failing.resize_index;
-    try scratch.ensureCapacity(a, picks2.len, 16, 4);
     const second = try planStqBatches(a, &scratch, pools, &picks2);
     const occ = try StreamScratch.ensure(u16, &scratch.occurrences, a, picks2.len);
     const slots = try StreamScratch.ensure(u32, &scratch.slots, a, picks2.len);
+    const row_ids = try StreamScratch.ensure(u32, &scratch.row_ids, a, 4);
+    const mask_v = try StreamScratch.ensure(f32, &scratch.mask_v, a, picks2.len);
     const alloc_delta = failing.alloc_index - allocs_before;
     const resize_delta = failing.resize_index - resizes_before;
 
     try std.testing.expectEqual(@as(usize, picks2.len), occ.len);
     try std.testing.expectEqual(@as(usize, picks2.len), slots.len);
+    try std.testing.expectEqual(@as(usize, 4), row_ids.len);
+    try std.testing.expectEqual(@as(usize, picks2.len), mask_v.len);
+    try std.testing.expectEqual(groups_ptr_before, scratch.groups.items.ptr);
+    try std.testing.expectEqual(seen_ptr_before, scratch.seen.items.ptr);
+    try std.testing.expectEqual(occ_ptr_before, occ.ptr);
+    try std.testing.expectEqual(slots_ptr_before, slots.ptr);
     try std.testing.expectEqual(@as(u32, 4), second.max_groups);
     try std.testing.expectEqualSlices(u32, &want2, second.groups);
     try std.testing.expectEqual(@as(usize, 0), alloc_delta);
@@ -5340,6 +5354,73 @@ test "hy4 caller scratch: cachePenalty with cache_bias == 0 makes 0 allocations"
     const alloc_delta = failing.alloc_index - allocs_before;
     try std.testing.expect(pen == null);
     try std.testing.expectEqual(@as(usize, 0), alloc_delta);
+}
+
+test "hy4 caller scratch: cachePenalty with cache_bias > 0 reuses StreamScratch.penalty with 0 steady-state allocations" {
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pack = try expert_stream.writeTinyQuantCheckpoint(std.testing.allocator, tmp.dir, 0x51ab, 4, 64, 64, 32, .{ 4, 8, 4 });
+    defer pack.deinit();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+    const geom: expert_stream.Geometry = .{ .layers = 1, .experts = 4, .hidden = 64, .intermediate = 64 };
+    const per_expert = try expert_stream.expertBytesFor(std.testing.allocator, path, geom, .quantized_split);
+
+    const saved_tol = expert_stream.pick_tolerance;
+    defer expert_stream.pick_tolerance = saved_tol;
+    expert_stream.pick_tolerance = 0;
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const bias: f32 = 0.75;
+    var eng = try expert_stream.Engine.initWithOptions(failing.allocator(), path, geom, 2 * per_expert, cpu, .{
+        .io_workers = 1,
+        .bounce_size = 1 << 20,
+        .layout = .quantized_split,
+        .cache_bias = bias,
+    });
+    defer eng.deinit();
+    try eng.warmCache();
+
+    var m: Model = undefined;
+    m.gpa = failing.allocator();
+    m.s = cpu;
+    m.stream_scratch = .{};
+    defer m.stream_scratch.deinit(m.gpa);
+    var o: Ops = .{ .s = cpu };
+    defer o.deinit();
+    const w = mlx.mlx_array_new_data(&[_]f32{ 0, 0, 0, 0, 0, 0, 0, 0 }, &[_]c_int{ 4, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(w);
+
+    // Call 1 warms StreamScratch.penalty and Engine.layers[0].spec_host.
+    const pen1 = (try cachePenalty(&m, &o, &eng, 0, .{ .weight = w, .bias = w })) orelse return error.TestUnexpectedResult;
+    try mlx.check(mlx.mlx_array_eval(pen1));
+    const got1 = (mlx.mlx_array_data_float32(pen1) orelse return error.HostRead)[0..4];
+    try std.testing.expectEqualSlices(f32, &.{ 0, -bias, -bias, -bias }, got1);
+
+    // Load expert 2 into the remaining slot so call 2 writes updated penalty values into the reused buffer.
+    var prep = try eng.prepareHost(0, &.{2});
+    prep.deinit();
+    eng.drainPendingReaders();
+
+    const ptr_before = m.stream_scratch.penalty.items.ptr;
+    const cap_before = m.stream_scratch.penalty.capacity;
+    const allocs_before = failing.alloc_index;
+    const resizes_before = failing.resize_index;
+    const pen2 = (try cachePenalty(&m, &o, &eng, 0, .{ .weight = w, .bias = w })) orelse return error.TestUnexpectedResult;
+    const alloc_delta = failing.alloc_index - allocs_before;
+    const resize_delta = failing.resize_index - resizes_before;
+
+    try std.testing.expectEqual(@as(usize, 0), alloc_delta);
+    try std.testing.expectEqual(@as(usize, 0), resize_delta);
+    try std.testing.expectEqual(ptr_before, m.stream_scratch.penalty.items.ptr);
+    try std.testing.expectEqual(cap_before, m.stream_scratch.penalty.capacity);
+    try mlx.check(mlx.mlx_array_eval(pen2));
+    // First penalty array keeps its initial copy (no aliasing with StreamScratch.penalty).
+    try std.testing.expectEqualSlices(f32, &.{ 0, -bias, -bias, -bias }, got1);
+    const got2 = (mlx.mlx_array_data_float32(pen2) orelse return error.HostRead)[0..4];
+    try std.testing.expectEqualSlices(f32, &.{ 0, -bias, 0, -bias }, got2);
 }
 
 test "hy4 prefetch ranking: NaN logits leave no uninitialized candidate or score in the unfilled tail" {
