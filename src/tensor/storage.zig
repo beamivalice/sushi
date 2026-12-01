@@ -735,8 +735,8 @@ pub const MappedStorage = struct {
         t.dtype = dtype;
         t.offset = 0;
         var kept = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_array_set(&kept, a));
         errdefer _ = mlx.mlx_array_free(kept);
+        try mlx.check(mlx.mlx_array_set(&kept, a));
         const raw_buf = raw orelse return error.NotEvaluated;
         const store = gpa.create(Store) catch return error.OutOfMemory;
         store.* = .{ .buffer = .{ .raw = raw_buf }, .at = at, .ptr = ptr, .len = metal_mlx.span(a) * itemSize(dtype), .origin = .{ .mlx = kept } };

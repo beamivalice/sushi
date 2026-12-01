@@ -3938,3 +3938,136 @@ test "abortNarrow and abortWide with no active arena preserve an active recordin
         try t.expectEqual(@as(?*const Store, dst.store), intoArmed());
     }
 }
+
+test "discardOpenPass drains retired mapped aliases, clears stale intra-pass levels, and preserves pass_wait_rdma" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const ops = @import("ops.zig");
+    try sync();
+    const s = try st();
+
+    const page: usize = @max(std.heap.pageSize(), std.heap.page_size_max);
+    const mapped = try std.posix.mmap(null, page, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(mapped);
+    @memset(mapped, 0);
+
+    const ReleaseState = struct {
+        released: bool = false,
+        fn cb(p: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(p.?));
+            self.released = true;
+        }
+    };
+    var rel: ReleaseState = .{};
+    defer if (!rel.released) sync() catch {};
+
+    const m = try wrapMapped(mapped.ptr, .float32, &.{@intCast(page / 4)}, &rel, ReleaseState.cb);
+    var m_released = false;
+    defer if (!m_released) release(m);
+
+    // Encode a dispatch reading `m` into the open pass, plus a pending RDMA wait watermark.
+    const y = try ops.unary(.negative, m);
+    defer release(y);
+    try t.expectEqual(s.sched.seq, y.store.lev_seq);
+    try t.expect(y.store.lev_write > 0);
+    const saved_rdma_wait = s.sched.rdma.pass_wait_rdma;
+    defer s.sched.rdma.pass_wait_rdma = saved_rdma_wait;
+    s.sched.rdma.pass_wait_rdma = 42;
+
+    // Release `m` while the open pass still binds it so `dropStore` queues it onto `s.mapped.retired`.
+    release(m);
+    m_released = true;
+    try t.expect(!rel.released);
+    try t.expect(s.mapped.retired.items.len > 0);
+
+    // Trigger `ReadsFillingSlab` via `sync()` (`waitFor`): open pass is discarded and `retired` must drain immediately.
+    fill_marks.add(@intFromPtr(mapped.ptr), page);
+    defer fill_marks.remove(@intFromPtr(mapped.ptr));
+    try t.expectError(error.ReadsFillingSlab, sync());
+
+    try t.expect(rel.released);
+    try t.expectEqual(@as(usize, 0), s.mapped.retired.items.len);
+    try t.expectEqual(@as(u64, 0), y.store.lev_seq);
+    try t.expectEqual(@as(u32, 0), y.store.lev_write);
+    try t.expectEqual(@as(u64, 42), s.sched.rdma.pass_wait_rdma);
+    s.sched.rdma.pass_wait_rdma = saved_rdma_wait;
+}
+
+test "poolStore removes candidate from free list before poisonHandOut waits, preventing re-entrant evict UAF" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const ops = @import("ops.zig");
+    try sync();
+    trim();
+
+    const s = try st();
+    const len: usize = 1 << 20;
+    const elems: c_int = @intCast(len / @sizeOf(f32));
+    const class = pool_class.classOf(len);
+    const bytes = pool_class.classBytes(class);
+
+    const a_in = try fresh(.float32, &.{elems});
+    defer release(a_in);
+    const a = try ops.unary(.negative, a_in);
+    const a_store = a.store;
+    try submit();
+    const b = try fresh(.float32, &.{elems});
+    var b_dropped = false;
+    defer if (!b_dropped) release(b);
+
+    // Return `a` to `free[class]` while its pass is still unwaited (`a_store.seq > s.sched.done`).
+    release(a);
+    try t.expect(a_store.seq > s.sched.done);
+
+    // On the second `takeBack` call (inside `poisonHandOut` -> `sched.waitFor(a_store.seq)`), drop `b` with
+    // `free_cap = 0` so `evict` runs over `free[class]`. Because `a_store` is removed from `free[class]` before
+    // `poisonHandOut`, `evict` frees only `b` and never destroys `a_store` out from under `poisonHandOut`.
+    const Hook = struct {
+        var calls: usize = 0;
+        var target: ?*Tensor = null;
+        var dropped_flag: *bool = undefined;
+
+        fn takeBackHook() void {
+            calls += 1;
+            if (calls == 2) {
+                if (target) |tb| {
+                    target = null;
+                    const saved_cap = free_cap;
+                    free_cap = 0;
+                    defer free_cap = saved_cap;
+                    release(tb);
+                    dropped_flag.* = true;
+                }
+            }
+            takeBack();
+        }
+    };
+    Hook.calls = 0;
+    Hook.target = b;
+    Hook.dropped_flag = &b_dropped;
+
+    var env = execEnv(s);
+    env.take_back_fn = Hook.takeBackHook;
+    var poison_skipped_local: u64 = 0;
+    const got = try s.pool.poolStore(
+        len,
+        false,
+        &s.sched,
+        env,
+        &peaks,
+        peak_trace_hook,
+        &refused_budget,
+        &pool_refusals,
+        &fault.inner,
+        &fault.sites,
+        0x5a,
+        &poison_skipped_local,
+    );
+    defer s.pool.dropPoolStore(got, @intCast(class), &s.sched, execEnv(s), &peaks, peak_trace_hook, free_cap);
+
+    try t.expect(b_dropped);
+    try t.expectEqual(a_store, got);
+    try t.expect(std.mem.allEqual(u8, got.ptr[0..bytes], 0x5a));
+    try t.expectEqual(@as(usize, 0), s.pool.free[class].items.len);
+    try sync();
+}

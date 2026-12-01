@@ -522,8 +522,10 @@ pub const RawMemoryReadings = struct {
             .ceiling = raw.ceiling,
             .active = raw.promised_active -| cedable,
             .cache = raw.cache,
-            .free = (raw.os_free +| parked_reclaim) -| held,
+            .free = if (raw.os_free > 0) (raw.os_free +| parked_reclaim) -| held else 0,
             .proc_free = if (raw.proc_free > 0) (raw.proc_free +| parked_reclaim) -| held else 0,
+            .free_known = raw.os_free > 0,
+            .proc_free_known = raw.proc_free > 0,
         };
     }
 
@@ -577,6 +579,10 @@ pub const FitReadings = struct {
     free: u64 = 0,
     /// The per-process headroom (iOS's jetsam limit; 0 elsewhere), which the preflight trusts over `free`.
     proc_free: u64 = 0,
+    /// True when `free` / `proc_free` came from a valid OS reading that may have saturated to 0 after subtracting
+    /// held/unseen reservations, distinguishing exhausted 0 from an unread 0 query.
+    free_known: bool = false,
+    proc_free_known: bool = false,
 
     pub fn now() FitReadings {
         return nowFor(false);
@@ -594,7 +600,13 @@ pub const FitReadings = struct {
     /// What every load's preflight compares its need with, whichever engine loads it: the least of the free RAM, the
     /// working set and the declared floor, each GPU bound less the active buffers.
     pub fn preflightAvailable(r: FitReadings) SushiAvailable {
-        return sushiAvailable(r.free, r.proc_free, r.ceiling.working_set, r.active, r.ceiling.floor());
+        const free: ?u64 = if (r.proc_free_known or r.proc_free > 0)
+            r.proc_free
+        else if (r.free_known or r.free > 0)
+            r.free
+        else
+            null;
+        return sushiAvailableWithFree(free, r.ceiling.working_set, r.active, r.ceiling.floor());
     }
 };
 
@@ -794,9 +806,7 @@ pub const SushiAvailable = struct {
     }
 };
 
-pub fn sushiAvailable(host_avail: u64, proc_avail: u64, gpu_limit: u64, active: u64, wired_floor: ?u64) SushiAvailable {
-    // A reading of 0 is a query that failed; a bound less the active buffers is read, down to 0.
-    const free: ?u64 = if (proc_avail > 0) proc_avail else if (host_avail > 0) host_avail else null;
+fn sushiAvailableWithFree(free: ?u64, gpu_limit: u64, active: u64, wired_floor: ?u64) SushiAvailable {
     const gpu: ?u64 = if (gpu_limit > 0) gpu_limit -| active else null;
     const declared: ?u64 = if (wired_floor) |f| f -| active else null;
     var bytes: ?u64 = null;
@@ -804,6 +814,12 @@ pub fn sushiAvailable(host_avail: u64, proc_avail: u64, gpu_limit: u64, active: 
         bytes = @min(v, bytes orelse v);
     };
     return .{ .bytes = bytes, .free = free, .gpu = gpu, .declared = declared };
+}
+
+pub fn sushiAvailable(host_avail: u64, proc_avail: u64, gpu_limit: u64, active: u64, wired_floor: ?u64) SushiAvailable {
+    // A reading of 0 is a query that failed; a bound less the active buffers is read, down to 0.
+    const free: ?u64 = if (proc_avail > 0) proc_avail else if (host_avail > 0) host_avail else null;
+    return sushiAvailableWithFree(free, gpu_limit, active, wired_floor);
 }
 
 pub fn effectiveSushiAvailableBytes(host_avail: u64, proc_avail: u64, gpu_limit: u64, active: u64, wired_floor: ?u64) ?u64 {
@@ -1571,4 +1587,66 @@ test "ceilingOffline matches wired limit floor and working set without live GPU 
     const c_undecl = ceilingOffline(null, 32 * GiB, 24 * GiB, 0, 0);
     try t.expectEqual(@as(?u64, null), c_undecl.floor());
     try t.expectEqual(24 * GiB, c_undecl.planning());
+}
+
+test "RawMemoryReadings.project preserves exhausted-to-0 OS/process free RAM without treating it as unread" {
+    const t = std.testing;
+    const GiB: u64 = 1 << 30;
+
+    // 1. OS free RAM succeeds (25 GiB) while unseen ledger holds 30 GiB and GPU working set still has 80 GiB room:
+    //    projected free RAM saturates to 0 and MUST bind preflightAvailable() to 0 (never jump to 80 GiB!).
+    const sat_os: RawMemoryReadings = .{
+        .ceiling = .{ .working_set = 100 * GiB, .declared = 90 * GiB, .total_ram = 128 * GiB, .unplanned = GiB },
+        .promised_active = 20 * GiB,
+        .unseen = 30 * GiB,
+        .os_free = 25 * GiB,
+    };
+    const proj_sat = sat_os.project(0);
+    try t.expectEqual(@as(u64, 0), proj_sat.free);
+    try t.expect(proj_sat.free_known);
+    const av_sat = proj_sat.preflightAvailable();
+    try t.expectEqual(@as(?u64, 0), av_sat.free);
+    try t.expectEqual(@as(?u64, 0), av_sat.bytes);
+    try t.expectEqual(SushiAvailable.Bound.free_ram, av_sat.bound());
+    try t.expect(!sat_os.feasibleWithCedable(10 * GiB, 0, false));
+    try t.expect(!sat_os.feasibleWithCedable(10 * GiB, 0, true));
+
+    // Monotonic boundary: 1 byte above held gives 1 byte available; at held gives 0 (never jumps to GPU room).
+    var edge = sat_os;
+    edge.os_free = 30 * GiB + 1;
+    try t.expectEqual(@as(?u64, 1), edge.project(0).preflightAvailable().bytes);
+    edge.os_free = 30 * GiB;
+    try t.expectEqual(@as(?u64, 0), edge.project(0).preflightAvailable().bytes);
+
+    // 2. Per-process jetsam headroom (`proc_free > 0`) saturating to 0 MUST NOT fall through to host `os_free`.
+    const sat_proc: RawMemoryReadings = .{
+        .ceiling = .{ .working_set = 100 * GiB },
+        .promised_active = 20 * GiB,
+        .unseen = 30 * GiB,
+        .os_free = 50 * GiB,
+        .proc_free = 25 * GiB,
+    };
+    const av_proc = sat_proc.project(0).preflightAvailable();
+    try t.expectEqual(@as(?u64, 0), av_proc.free);
+    try t.expectEqual(@as(?u64, 0), av_proc.bytes);
+    try t.expectEqual(SushiAvailable.Bound.free_ram, av_proc.bound());
+
+    // 3. Unread OS free query (`os_free == 0`) stays unread (`free == null`) even when donor parked_reclaim > 0.
+    const unread_os: RawMemoryReadings = .{
+        .ceiling = .{ .working_set = 100 * GiB },
+        .promised_active = 20 * GiB,
+        .unseen = 10 * GiB,
+        .os_free = 0,
+    };
+    const proj_unread = unread_os.project(15 * GiB);
+    try t.expectEqual(@as(u64, 0), proj_unread.free);
+    try t.expect(!proj_unread.free_known);
+    const av_unread = proj_unread.preflightAvailable();
+    try t.expectEqual(@as(?u64, null), av_unread.free);
+    try t.expectEqual(@as(?u64, 95 * GiB), av_unread.bytes);
+
+    // 4. Hand-built FitReadings omitting `.free` preserves unread `.free == null` default behavior.
+    const literal: FitReadings = .{ .ceiling = .{ .working_set = 40 * GiB }, .active = 12 * GiB };
+    try t.expectEqual(@as(?u64, null), literal.preflightAvailable().free);
+    try t.expectEqual(@as(?u64, 28 * GiB), literal.preflightAvailable().bytes);
 }

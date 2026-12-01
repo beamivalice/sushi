@@ -290,8 +290,22 @@ pub const Pool = struct {
             if (for_host and rseq > 0 and rseq > RdmaState.doneCached(env.rdma_cfg)) continue;
             // A buffer the open pass already binds would make its next dispatch wait for the ones before it.
             if (store.seq == sched.seq and sched.pass != null) continue;
-            if (comptime builtin.is_test) try poisonHandOut(poison_byte, poison_skipped, sched, env, store, bytes);
+            // Remove from the free list BEFORE `poisonHandOut` waits: `waitFor` runs `takeBack`, which can
+            // re-enter `dropPoolStore` -> `evict` and destroy any idle store still sitting in `self.free`.
             _ = list.swapRemove(at);
+            env.stats.pool_free -= bytes;
+            if (comptime builtin.is_test) poisonHandOut(poison_byte, poison_skipped, sched, env, store, bytes) catch |e| {
+                if (list.append(gpa, store)) |_| {
+                    env.stats.pool_free += bytes;
+                } else |_| {
+                    _ = sched.writers.remove(store);
+                    store.buffer.release();
+                    env.stats.pool_bytes -= bytes;
+                    gpa.destroy(store);
+                }
+                peaks.publishPool(env.stats);
+                return e;
+            };
             if (!for_host and rseq > sched.rdma.gpu_waited_rdma and rseq > RdmaState.doneCached(env.rdma_cfg)) {
                 sched.rdma.pass_wait_rdma = @max(sched.rdma.pass_wait_rdma, rseq);
             }
@@ -300,7 +314,6 @@ pub const Pool = struct {
             store.known_zero = false;
             store.rdma_read_seq = 0;
             store.rdma_write_seq = 0;
-            env.stats.pool_free -= bytes;
             env.stats.pool_asked += len;
             if (peaks.peakTraceOn(peak_trace_hook)) peaks.tracePoolAsk(store, env.stats.pool_bytes - env.stats.pool_free);
             peaks.publishPool(env.stats);

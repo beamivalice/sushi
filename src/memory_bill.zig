@@ -700,6 +700,7 @@ pub fn compute(
     // Save and restore any global flag/machine state read by `bills.zig` / `settings_resolve.zig` so calls stay pure
     // and never wake MLX or leak `[mem]` / `[expert-exl3]` info logs onto stderr.
     const saved_ctx = server_state.server_config.max_context_size;
+    const saved_max_conc = server_state.max_concurrent_flag;
     const saved_kv = server_state.configured_kv_quant;
     const saved_mtp = server_state.configured_mtp;
     const saved_chunk_max = settings_resolve.launch.prefill_chunk_max;
@@ -717,6 +718,7 @@ pub fn compute(
     const saved_log_level = log.getLevel();
     defer {
         server_state.server_config.max_context_size = saved_ctx;
+        server_state.max_concurrent_flag = saved_max_conc;
         server_state.configured_kv_quant = saved_kv;
         server_state.configured_mtp = saved_mtp;
         settings_resolve.launch.prefill_chunk_max = saved_chunk_max;
@@ -766,6 +768,7 @@ pub fn compute(
     config.drop_expert = opts.drop_expert;
 
     server_state.server_config.max_context_size = opts.ctx_size;
+    server_state.max_concurrent_flag = opts.max_concurrent;
     server_state.configured_kv_quant = opts.kv_quant_flag;
     server_state.configured_mtp = opts.mtp_flag;
     settings_resolve.launch.prefill_chunk_max = opts.prefill_chunk_max;
@@ -844,6 +847,7 @@ pub fn compute(
     const vision_choice = model_settings.VisionChoice.resolve(opts.vision_flag, null, vision_default);
     const vision_on = config.has_vision and vision_choice.on;
     config.keeps_tower = vision_on;
+    settings_resolve.resolveConcurrency(&config);
 
     // KV quantization setup.
     const kv_cfg = bills_policy.configuredKvQuantFor(&config);
@@ -869,7 +873,7 @@ pub fn compute(
         .kv_bits = kv_bits,
         .vision_on = vision_on,
         .mtp_on = mtp_on,
-        .max_concurrent = opts.max_concurrent,
+        .max_concurrent = @max(1, config.max_concurrent),
         .shard_count = catalog.shards.len,
         .tensor_count = catalog.tensors.len,
         .pack_disk_bytes = pack_disk_bytes,
@@ -1159,6 +1163,9 @@ pub fn compute(
         if (!report.mtp_on) config.hy4flash.?.dfly.layers = 0;
     }
 
+    settings_resolve.resolveConcurrency(&config);
+    report.max_concurrent = @max(1, config.max_concurrent);
+
     report.weights_and_slots_total_bytes = report.weights_resident_total_bytes +| report.expert_cache_bytes +| report.expert_stream_scratch_bytes;
     report.host_restore_points_bytes = if (is_ledger) bills_policy.heldPointsBill(&config) else 0;
     report.vision_encode_bytes = if (vision_on) arch_media.largestImageEncodeBytes(&config) else 0;
@@ -1185,7 +1192,7 @@ pub fn compute(
     defer if (cached_env) |*e| e.deinit(allocator);
 
     // ── Chunk Admission, Arenas & Context Sizing ──
-    const conc: u64 = @max(1, opts.max_concurrent);
+    const conc: u64 = @max(1, report.max_concurrent);
 
     if (is_ledger) {
         // Static-bill Cooler path: closed-form ledger terms + D97 cached envelope or pre-load analytical arena bound.
@@ -1276,7 +1283,7 @@ pub fn compute(
                     .{
                         opts.ctx_size,
                         bills_policy.mbUp(report.kv_total_bytes),
-                        opts.max_concurrent,
+                        report.max_concurrent,
                         report.model_bill_bytes / MiB,
                         effective_budget / MiB,
                         room_at_min / MiB,
@@ -1371,7 +1378,7 @@ pub fn compute(
                 report.refusal_reason = try std.fmt.allocPrint(
                     allocator,
                     "--ctx-size {d} needs {d} MiB for {d} slot(s) beside model bill ({d} MiB); budget ({d} MiB) holds at most {d} tokens",
-                    .{ opts.ctx_size, bills_policy.mbUp(report.kv_total_bytes), opts.max_concurrent, report.model_bill_bytes / MiB, effective_budget / MiB, max_fits },
+                    .{ opts.ctx_size, bills_policy.mbUp(report.kv_total_bytes), report.max_concurrent, report.model_bill_bytes / MiB, effective_budget / MiB, max_fits },
                 );
             } else {
                 report.refusal_reason = try std.fmt.allocPrint(
@@ -2590,4 +2597,134 @@ test "memory-bill: streamed Hy4 fills slabs in place so analytical wide_arena_by
     var cfg_res_vis = cfg_res;
     cfg_res_vis.keeps_tower = true;
     try testing.expectEqual(bills_mlx.warmChunkPeakBytes(&cfg_res_vis, 8, 512), r_vis.wide_arena_bytes);
+
+    // 3. Streamed Hy4-Flash: `--max-concurrent 2` must survive `applyStreamingPlan` -> `resolveConcurrency`
+    //    (not get clobbered to 1 by stale/null `server_state.max_concurrent_flag`), and `--max-concurrent 4`
+    //    must clamp to 2 (`slots / top_k == 2`), matching live `sushi serve`.
+    const saved_hy4_flag = server_state.max_concurrent_flag;
+    defer server_state.max_concurrent_flag = saved_hy4_flag;
+    server_state.max_concurrent_flag = 1;
+    var r_conc2 = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .ssd_budget_bytes = 20 * GiB,
+        .prefill_chunk_max = 512,
+        .ctx_size = 4096,
+        .max_concurrent = 2,
+        .vision_flag = false,
+        .mtp_flag = false,
+    }, m_ultra);
+    defer r_conc2.deinit(a);
+    try testing.expectEqual(@as(u32, 2), r_conc2.max_concurrent);
+    try testing.expectEqual(2 * r_stream.kv_total_bytes, r_conc2.kv_total_bytes);
+
+    var r_clamped = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .ssd_budget_bytes = 20 * GiB,
+        .prefill_chunk_max = 512,
+        .ctx_size = 4096,
+        .max_concurrent = 4,
+        .vision_flag = false,
+        .mtp_flag = false,
+    }, m_ultra);
+    defer r_clamped.deinit(a);
+    try testing.expectEqual(@as(u32, 2), r_clamped.max_concurrent);
+    try testing.expectEqual(2 * r_stream.kv_total_bytes, r_clamped.kv_total_bytes);
+    try testing.expectEqual(@as(?u32, 1), server_state.max_concurrent_flag);
+}
+
+test "memory-bill: --max-concurrent resolves via server_state flag, scales host restore points, and restores globals" {
+    if (comptime !@hasField(arch_registry.Tag, "qwen4")) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    const m_ultra = MachineProfile.fromSynthetic("applegpu_g17d", 256 * GiB, 240 * GiB, 240 * GiB);
+    const saved_flag = server_state.max_concurrent_flag;
+    defer server_state.max_concurrent_flag = saved_flag;
+    server_state.max_concurrent_flag = 1;
+
+    // 1. Resident Cooler Qwen4 (no forced streaming): `--max-concurrent 4` stays 4 and scales `heldPointsBill` 3x
+    //    (9 vs 3 held points) without being clobbered by a prior `server_state.max_concurrent_flag = 1`.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const cfg =
+            \\{
+            \\  "model_type": "qwen4_exp",
+            \\  "text_config": {
+            \\    "model_type": "qwen4_exp_text",
+            \\    "dtype": "bfloat16",
+            \\    "vocab_size": 256,
+            \\    "hidden_size": 128,
+            \\    "moe_intermediate_size": 64,
+            \\    "shared_expert_intermediate_size": 64,
+            \\    "num_hidden_layers": 2,
+            \\    "full_attention_interval": 2,
+            \\    "layer_types": ["linear_attention", "full_attention"],
+            \\    "num_attention_heads": 4,
+            \\    "num_key_value_heads": 2,
+            \\    "head_dim": 64,
+            \\    "linear_num_key_heads": 2,
+            \\    "linear_num_value_heads": 4,
+            \\    "linear_key_head_dim": 32,
+            \\    "linear_value_head_dim": 32,
+            \\    "linear_conv_kernel_dim": 4,
+            \\    "hc_count": 4,
+            \\    "hc_lowrank": 32,
+            \\    "ple_layer_ids": [1],
+            \\    "ple_embed_dim": 128,
+            \\    "ple_conv_kernel_size": 4,
+            \\    "ngram_size": 3,
+            \\    "heads_per_ngram": 2,
+            \\    "ngram_vocab_size_base": 100,
+            \\    "make_ngram_vocab_size_divisible_by": 8,
+            \\    "split_ngram_parts": 2,
+            \\    "num_experts": 4,
+            \\    "num_experts_per_tok": 2,
+            \\    "max_position_embeddings": 16384
+            \\  }
+            \\}
+        ;
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg });
+        const trunk_bytes: usize = 16 * MiB;
+        const hdr = try std.fmt.allocPrint(a, "{{\"model.language_model.embed_tokens.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[0,{d}]}}}}", .{ trunk_bytes / 2, trunk_bytes });
+        defer a.free(hdr);
+        try writeSparseSafetensors(io, tmp.dir, "model.safetensors", hdr, trunk_bytes);
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+        var r1 = try compute(a, io, dir_path, .{ .pack = dir_path, .max_concurrent = 1 }, m_ultra);
+        defer r1.deinit(a);
+        try testing.expectEqual(EngineKind.cooler_static_bill, r1.engine);
+        try testing.expectEqual(true, r1.fits);
+        try testing.expectEqual(@as(u32, 1), r1.max_concurrent);
+        try testing.expect(r1.host_restore_points_bytes > 0);
+
+        var r4 = try compute(a, io, dir_path, .{ .pack = dir_path, .max_concurrent = 4 }, m_ultra);
+        defer r4.deinit(a);
+        try testing.expectEqual(EngineKind.cooler_static_bill, r4.engine);
+        try testing.expectEqual(true, r4.fits);
+        try testing.expectEqual(@as(u32, 4), r4.max_concurrent);
+        // heldPointsBill = (max_concurrent * HELD_POINTS_PER_REQUEST + 1) * heldPointBytes: 9x vs 3x = 3x.
+        try testing.expectEqual(3 * r1.host_restore_points_bytes, r4.host_restore_points_bytes);
+    }
+
+    // 2. BF16 streamed-required Qwen4 Cooler (`coolerRows == 1`): `resolveConcurrency` clamps `--max-concurrent 4` -> 1
+    //    so `report.max_concurrent`, `kv_total_bytes`, and `host_restore_points_bytes` stay consistent with `sushi serve`.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try createStaticLedgerFixture(a, io, tmp.dir);
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+        var r1 = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false, .max_concurrent = 1 }, m_ultra);
+        defer r1.deinit(a);
+        var r4 = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false, .max_concurrent = 4 }, m_ultra);
+        defer r4.deinit(a);
+        try testing.expectEqual(@as(u32, 1), r4.max_concurrent);
+        try testing.expectEqual(r1.host_restore_points_bytes, r4.host_restore_points_bytes);
+        try testing.expectEqual(r1.kv_total_bytes, r4.kv_total_bytes);
+    }
+
+    // Global flag must be restored after compute().
+    try testing.expectEqual(@as(?u32, 1), server_state.max_concurrent_flag);
 }
