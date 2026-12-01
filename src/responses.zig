@@ -12,6 +12,8 @@ const json_text = @import("json_text.zig");
 const utf8_seq = @import("utf8_seq.zig");
 const reply_tags = @import("reply_tags.zig");
 const chat_mod = @import("chat.zig");
+const http = @import("http.zig");
+const request_arm = @import("request_arm.zig");
 
 // ─── small json helpers (intentionally duplicated from server.zig to avoid
 // ─── a circular import; identical behavior) ──────────────────────────────
@@ -1451,4 +1453,47 @@ test "parseInput: a function_call whose arguments are a JSON object keeps them" 
     try testing.expectEqualStrings("{\"path\":\"a.txt\",\"n\":2}", args[0]);
     try testing.expectEqualStrings("{\"k\":1}", args[1]);
     try testing.expectEqualStrings("{}", args[2]);
+}
+
+test "EVERY JSON string escaper survives bytes that are not valid UTF-8" {
+    // Class guard over the three escapers (OpenAI/Anthropic, Responses, the prompt
+    // render): one passing bytes through loses a whole reply.
+    const a = std.testing.allocator;
+    const cases = [_][]const u8{
+        "near\xe8\x91\xe4\xb8\x89 in", // 3-byte lead, one continuation, then another lead
+        "\xff\xfe", // never-valid lead bytes
+        "tail\xf0\x9f", // first half of a 4-byte emoji, cut by max_tokens
+    };
+    for (cases) |bad| {
+        const a1 = try http.jsonEscape(a, bad);
+        defer a.free(a1);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(a1));
+
+        const a2 = try jsonEscape(a, bad);
+        defer a.free(a2);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(a2));
+
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(a);
+        try json_text.appendJsonString(a, &buf, bad);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(buf.items));
+    }
+    // Valid input is passed through byte for byte.
+    const good = try http.jsonEscape(a, "héllo \u{1F600}");
+    defer a.free(good);
+    try std.testing.expectEqualStrings("\"héllo \u{1F600}\"", good);
+}
+
+test "responses: a forced tool_choice is committed at the answer boundary on every family" {
+    const a = std.testing.allocator;
+    const wire =
+        \\[{"type":"function","name":"get_time","parameters":{"type":"object","properties":{"timezone":{"type":"string"}}}},
+        \\ {"type":"function","name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}]
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, wire, .{});
+    defer parsed.deinit();
+    const tools = try buildToolsJson(a, parsed.value.array);
+    defer a.free(tools);
+    try request_arm.expectSurfaceForcesCall("{\"type\":\"function\",\"name\":\"get_time\"}", tools, "get_time");
+    try request_arm.expectSurfaceForcesCall("\"required\"", tools, null);
 }

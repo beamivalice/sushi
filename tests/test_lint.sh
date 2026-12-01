@@ -1663,6 +1663,56 @@ printf '%s\n' 'const s = @import("settings.zig");' 'const w = @import("weights.z
 printf '%s\n' 'const ml = @import("../model_load.zig");' 'pub fn ok() void { _ = ml; }' > "$TMP/t/src/other/caller.zig"
 expect_green "model_load DAG downward imports and non-leaf model_load import"
 
+# rule server-ingress-layer
+tree
+printf '%s\n' 'const s = @import("server.zig");' 'pub fn f() void { _ = s; }' > "$TMP/t/src/http_conn.zig"
+expect_red "http_conn upward import of server.zig" 'src/http_conn.zig:1:11 \[server-ingress-layer\] -: layer violation @import("server.zig"): rank 2 cannot import rank 9'
+
+tree
+printf '%s\n' 'const a = @import("anthropic.zig");' 'pub fn f() void { _ = a; }' > "$TMP/t/src/generation_stream.zig"
+expect_red "generation_stream upward import of anthropic.zig" 'src/generation_stream.zig:1:11 \[server-ingress-layer\] -: layer violation @import("anthropic.zig"): rank 6 cannot import rank 8'
+
+tree
+printf '%s\n' 'const s = @import("server.zig");' 'pub fn f() void { _ = s; }' > "$TMP/t/src/responses_api.zig"
+expect_red "responses_api upward import of server.zig" 'src/responses_api.zig:1:11 \[server-ingress-layer\] -: layer violation @import("server.zig"): rank 8 cannot import rank 9'
+
+tree
+printf '%s\n' 'const r = @import("responses_api.zig");' 'pub fn f() void { _ = r; }' > "$TMP/t/src/anthropic.zig"
+expect_red "anthropic peer import of responses_api.zig" 'src/anthropic.zig:1:11 \[server-ingress-layer\] -: layer violation @import("responses_api.zig"): rank 8 cannot import rank 8'
+
+tree
+printf '%s\n' 'const m = @import("request_media.zig");' 'pub fn f() void { _ = m; }' > "$TMP/t/src/request_policy.zig"
+expect_red "request_policy peer import of request_media.zig" 'src/request_policy.zig:1:11 \[server-ingress-layer\] -: layer violation @import("request_media.zig"): rank 5 cannot import rank 5'
+
+tree
+printf '%s\n' 'test "root" {' '    _ = @import("http.zig");' '}' > "$TMP/t/src/tests.zig"
+printf '%s\n' 'test "bad" {' '    _ = @import("http_conn.zig");' '}' > "$TMP/t/src/http.zig"
+expect_red "http test upward import of http_conn.zig" 'src/http.zig:2:9 \[server-ingress-layer\] bad: layer violation @import("http_conn.zig"): rank 1 cannot import rank 2'
+
+tree
+printf '%s\n' 'const mlx = @import("mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/request_arm.zig"
+expect_red "request_arm host-leaf MLX import" 'src/request_arm.zig:1:13 \[server-ingress-layer\] -: forbidden runtime @import("mlx.zig"): host-tier leaf src/request_arm.zig must stay MLX/engine-free'
+
+tree
+printf '%s\n' 'const sched = @import("scheduler.zig");' 'pub fn f() void { _ = sched; }' > "$TMP/t/src/web_tools.zig"
+expect_red "web_tools host-leaf scheduler import" 'src/web_tools.zig:1:15 \[server-ingress-layer\] -: forbidden runtime @import("scheduler.zig"): host-tier leaf src/web_tools.zig must stay MLX/engine-free'
+
+tree
+printf '%s\n' 'const gm = @import("gpu_mem.zig");' 'pub fn f() void { _ = gm; }' > "$TMP/t/src/http.zig"
+expect_red "http host-leaf gpu_mem import" 'src/http.zig:1:12 \[server-ingress-layer\] -: forbidden runtime @import("gpu_mem.zig"): host-tier leaf src/http.zig must stay MLX/engine-free'
+
+tree
+printf '%s\n' 'pub fn ok() void {}' > "$TMP/t/src/server_state.zig"
+printf '%s\n' 'const ss = @import("server_state.zig");' 'pub fn ok() void { _ = ss; }' > "$TMP/t/src/http.zig"
+printf '%s\n' 'const h = @import("http.zig");' 'pub fn ok() void { _ = h; }' > "$TMP/t/src/http_conn.zig"
+printf '%s\n' 'const h = @import("http.zig");' 'pub fn ok() void { _ = h; }' > "$TMP/t/src/request_arm.zig"
+printf '%s\n' 'const hc = @import("http_conn.zig");' 'const ss = @import("server_state.zig");' 'pub fn ok() void { _ = hc; _ = ss; }' > "$TMP/t/src/web_tools.zig"
+printf '%s\n' 'const ra = @import("request_arm.zig");' 'const hc = @import("http_conn.zig");' 'pub fn ok() void { _ = ra; _ = hc; }' > "$TMP/t/src/request_admission.zig"
+printf '%s\n' 'const ra = @import("request_admission.zig");' 'pub fn ok() void { _ = ra; }' > "$TMP/t/src/generation_stream.zig"
+printf '%s\n' 'const gs = @import("generation_stream.zig");' 'const ra = @import("request_admission.zig");' 'pub fn ok() void { _ = gs; _ = ra; }' > "$TMP/t/src/chat_completions.zig"
+printf '%s\n' 'const cc = @import("chat_completions.zig");' 'const wt = @import("web_tools.zig");' 'pub fn ok() void { _ = cc; _ = wt; }' > "$TMP/t/src/server.zig"
+expect_green "valid acyclic server-ingress-layer DAG imports"
+
 # the allowlist
 tree
 printf '%s\n' 'const S = struct { x: u32 };' 'fn handleOf(s: *S) *S { return s; }' 'fn f(self: *const S) *S {' \

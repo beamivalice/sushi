@@ -20,8 +20,8 @@ const sushi_exl3 = @import("sushi_exl3");
 const trunk = @import("../trunk.zig");
 const request_policy = @import("../request_policy.zig");
 const clampMaxTokens = request_policy.clampMaxTokens;
-const server = @import("../server.zig");
-const prefillRequestTerms = server.prefillRequestTerms;
+const request_admission = @import("../request_admission.zig");
+const prefillRequestTerms = bills.prefillRequestTerms;
 const qsaScoreFusedOffGuard = @import("qwen4_bill_test.zig").qsaScoreFusedOffGuard;
 const qsaWholeRebuildGuard = @import("qwen4_bill_test.zig").qsaWholeRebuildGuard;
 const qwen4ExpOomConfig = fixtures.qwen4ExpOomConfig;
@@ -480,9 +480,9 @@ test "Flash-Next streamed: a request refused at admission for its max_tokens nam
             defer _ = std.c.close(sv[1]);
             var conn: http_conn.Conn = undefined;
             http_conn.Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
-            const admitted = try server.checkAttentionMemory(t.allocator, &conn, ids, max_tokens, cfg, null, false, null, false, false, null);
+            const admitted = try request_admission.checkAttentionMemory(t.allocator, &conn, ids, max_tokens, cfg, null, false, null, false, false, null);
             _ = std.c.close(sv[0]);
-            const raw = server.readAllFromPair(sv[1], out);
+            const raw = http_conn.readAllFromPair(sv[1], out);
             return .{ .admitted = admitted, .body = raw[(std.mem.indexOf(u8, raw, "\r\n\r\n") orelse 0)..] };
         }
     };

@@ -27,30 +27,39 @@ const model_registry_mod = @import("model_registry.zig");
 const model_settings = @import("model_settings.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const LoadedModel = model_registry_mod.LoadedModel;
-const responses_api = @import("responses_api.zig");
-const splitConstrainedResponse = responses_api.splitConstrainedResponse;
-const handleResponses = responses_api.handleResponses;
+const arch_media = @import("arch/media.zig");
+const media_fx = @import("request_media_fixtures_test.zig");
+const bills = @import("bills.zig");
+const request_arm = @import("request_arm.zig");
+const request_admission = @import("request_admission.zig");
 const generation_stream = @import("generation_stream.zig");
 const sendGenerationError = generation_stream.sendGenerationError;
 const nonStreamingViaScheduler = generation_stream.nonStreamingViaScheduler;
-const requestSpecModes = generation_stream.requestSpecModes;
-const noteMtpRefused = generation_stream.noteMtpRefused;
-const pickStreamMode = generation_stream.pickStreamMode;
+const sendAnthropicIdle = generation_stream.sendAnthropicIdle;
 const contextOverflowMessage = generation_stream.contextOverflowMessage;
 const formatTimingsObject = generation_stream.formatTimingsObject;
 const formatPerfBracket = generation_stream.formatPerfBracket;
-const sendStreamIdle = generation_stream.sendStreamIdle;
 const beatStreamKeepalive = generation_stream.beatStreamKeepalive;
 const http_conn = @import("http_conn.zig");
-const WsBridge = http_conn.WsBridge;
 const Conn = http_conn.Conn;
+const WsBridge = http_conn.WsBridge;
 const sendSseHeaders = http_conn.sendSseHeaders;
+const sendErrorResponse = http_conn.sendErrorResponse;
+const sendAnthropicError = http_conn.sendAnthropicError;
+const sendAnthropicEvent = http_conn.sendAnthropicEvent;
 const request_media = @import("request_media.zig");
 const flattenMedia = request_media.flattenMedia;
 const PreparedMedia = request_media.PreparedMedia;
 const placeRequestMedia = request_media.placeRequestMedia;
 const prepareRequestMedia = request_media.prepareRequestMedia;
 const visionPreprocFromConfig = request_media.visionPreprocFromConfig;
+const MropeData = request_media.MropeData;
+const ReadContent = request_media.ReadContent;
+const WireMessages = request_media.WireMessages;
+const WirePos = request_media.WirePos;
+const readContentParts = request_media.readContentParts;
+const test_png_blue = request_media.test_png_blue;
+const test_png_red = request_media.test_png_red;
 const request_policy = @import("request_policy.zig");
 const servedModelId = request_policy.servedModelId;
 const launchMaxTokensDefault = request_policy.launchMaxTokensDefault;
@@ -66,6 +75,8 @@ const holdEffortNotice = request_policy.holdEffortNotice;
 const effortRefusalFor = request_policy.effortRefusalFor;
 const checkThinkingSupport = request_policy.checkThinkingSupport;
 const schemaMasksThinking = request_policy.schemaMasksThinking;
+const cachedFormatChat = request_policy.cachedFormatChat;
+const renderConfigFor = request_policy.renderConfigFor;
 const io_util = @import("io_util.zig");
 const prefill_plan = @import("prefill_plan.zig");
 const sampler = @import("sampler.zig");
@@ -74,7 +85,6 @@ const Stopwatch = io_util.Stopwatch;
 const nextCompletionId = io_util.nextCompletionId;
 const byteTokenizerForTests = tokenizer_mod.byteTokenizerForTests;
 const deinitTestTokenizer = tokenizer_mod.deinitTestTokenizer;
-const server_mod = @import("server.zig");
 const reply_mod = @import("reply.zig");
 const reply_stream = @import("reply_stream.zig");
 const stream_pump = @import("stream_pump.zig");
@@ -82,47 +92,35 @@ const tool_progress = @import("tool_progress.zig");
 const tool_syntax = @import("tool_syntax.zig");
 const server_state = @import("server_state.zig");
 const MAX_TOKENS_DESC_LEN = request_parse.MAX_TOKENS_DESC_LEN;
-const MropeData = server_mod.MropeData;
-const ReadContent = server_mod.ReadContent;
-const TOOL_CHOICE_UNDECLARED = server_mod.TOOL_CHOICE_UNDECLARED;
-const WireMessages = server_mod.WireMessages;
-const WirePos = server_mod.WirePos;
-const admitMtpForCtx = server_mod.admitMtpForCtx;
-const armCallForce = server_mod.armCallForce;
-const armThinkBound = server_mod.armThinkBound;
+const TOOL_CHOICE_UNDECLARED = request_arm.TOOL_CHOICE_UNDECLARED;
+const admitMtpForCtx = request_admission.admitMtpForCtx;
+const armCallForce = request_arm.armCallForce;
 const buildOpenAIToolsJson = request_parse.buildOpenAIToolsJson;
-const cachedFormatChat = server_mod.cachedFormatChat;
-const checkAttentionMemory = server_mod.checkAttentionMemory;
+const checkAttentionMemory = request_admission.checkAttentionMemory;
 const countRejected = http.countRejected;
-const defaultEnableMtpForStreaming = server_mod.defaultEnableMtpForStreaming;
-const expectSurfaceForcesCall = server_mod.expectSurfaceForcesCall;
-const forceMtpFor = server_mod.forceMtpFor;
-const getEffectiveContextLength = server_mod.getEffectiveContextLength;
-const contextKvHold = server_mod.contextKvHold;
-const getTimeoutNs = server_mod.getTimeoutNs;
-const handleChatCompletions = server_mod.handleChatCompletions;
+const defaultEnableMtpForStreaming = request_admission.defaultEnableMtpForStreaming;
+const expectSurfaceForcesCall = request_arm.expectSurfaceForcesCall;
+const forceMtpFor = bills.forceMtpFor;
+const getEffectiveContextLength = bills.getEffectiveContextLength;
+const contextKvHold = bills.contextKvHold;
+const getTimeoutNs = request_admission.getTimeoutNs;
 const joinedTextParts = request_parse.joinedTextParts;
 const jsonEscape = http.jsonEscape;
-const logHttpBody = http.logHttpBody;
-const mtpCapable = server_mod.mtpCapable;
-const nativeMeasuredMoeHead = server_mod.nativeMeasuredMoeHead;
+const mtpCapable = request_admission.mtpCapable;
+const nativeMeasuredMoeHead = request_admission.nativeMeasuredMoeHead;
+const noteMtpRefused = request_admission.noteMtpRefused;
 const parseKvQuantOverride = request_parse.parseKvQuantOverride;
-const promptOpensThink = server_mod.promptOpensThink;
-const readAllFromPair = server_mod.readAllFromPair;
-const readContentParts = server_mod.readContentParts;
-const reasoningWithinBudget = server_mod.reasoningWithinBudget;
-const renderConfigFor = server_mod.renderConfigFor;
-const requestBillsMtpHead = server_mod.requestBillsMtpHead;
+const pickStreamMode = request_admission.pickStreamMode;
+const promptOpensThink = request_arm.promptOpensThink;
+const readAllFromPair = http_conn.readAllFromPair;
+const reasoningWithinBudget = think_tags.reasoningWithinBudget;
+const requestBillsMtpHead = request_admission.requestBillsMtpHead;
 const requestCacheKey = request_parse.requestCacheKey;
-const resolveReasoningProtocol = server_mod.resolveReasoningProtocol;
+const requestSpecModes = request_admission.requestSpecModes;
 const responseBody = http.responseBody;
-const rowMaskedDrafter = server_mod.rowMaskedDrafter;
-const sendErrorResponse = http.sendErrorResponse;
-const sendResponse = http.sendResponse;
+const rowMaskedDrafter = request_admission.rowMaskedDrafter;
+const sendResponse = http_conn.sendResponse;
 const shouldParseToolCalls = reply_mod.shouldParseToolCalls;
-const testWire = server_mod.testWire;
-const test_png_blue = server_mod.test_png_blue;
-const test_png_red = server_mod.test_png_red;
 const toolCallFinishReason = reply_mod.toolCallFinishReason;
 
 /// Anthropic `output_config` — the 2026 spelling Claude Code sends: `effort`
@@ -167,32 +165,6 @@ fn parseAnthropicOutputConfig(root: std.json.ObjectMap) AnthropicOutputConfig {
 }
 
 const SSE_ALLOW_HEADERS_ANTHROPIC = "Content-Type, Authorization, x-api-key, anthropic-version";
-
-fn logHttpSseEvent(event_name: []const u8, data: []const u8) void {
-    if (!log.isDebug()) return;
-    log.debug("[http] <- sse event={s} data={d}b\n", .{ event_name, data.len });
-    logHttpBody("[http] sse data", data);
-}
-
-/// An Anthropic image block's source as a URL the decoder reads: base64 as a
-/// data URL, a `url` source as given. Caller frees.
-pub fn anthropicImageUrl(allocator: std.mem.Allocator, block: std.json.Value) !?[]u8 {
-    const src = block.object.get("source") orelse return null;
-    if (src != .object) return null;
-    const stype = if (src.object.get("type")) |t| (if (t == .string) t.string else "") else "";
-    if (std.mem.eql(u8, stype, "base64")) {
-        const media_type = if (src.object.get("media_type")) |v| (if (v == .string) v.string else "image/png") else "image/png";
-        const data = if (src.object.get("data")) |v| (if (v == .string) v.string else "") else "";
-        if (data.len == 0) return null;
-        return try std.fmt.allocPrint(allocator, "data:{s};base64,{s}", .{ media_type, data });
-    }
-    if (std.mem.eql(u8, stype, "url")) {
-        const url = if (src.object.get("url")) |v| (if (v == .string) v.string else "") else "";
-        if (url.len == 0) return null;
-        return try allocator.dupe(u8, url);
-    }
-    return null;
-}
 
 /// A /v1/messages conversation: the top-level `system` first, then every message.
 fn readAnthropicConversation(wire: *WireMessages, system: ?std.json.Value, items: []const std.json.Value, vp: chat_mod.VisionPreproc) !void {
@@ -364,12 +336,50 @@ pub fn readAnthropicMessages(wire: *WireMessages, items: []const std.json.Value,
     }
 }
 
+fn testAnthropicWire(body: []const u8) !struct { parsed: std.json.Parsed(std.json.Value), wire: WireMessages } {
+    if (!arch_media.servesMode(media_fx.wire_vp.mode)) return error.SkipZigTest;
+    const parsed = try request_parse.parseSpelled(std.testing.allocator, body);
+    errdefer parsed.deinit();
+    var wire = WireMessages.init(std.testing.allocator);
+    errdefer wire.deinit();
+    const root = if (parsed.value == .object) parsed.value.object else return error.InvalidMessages;
+    const msgs = root.get("messages") orelse return error.InvalidMessages;
+    if (msgs != .array) return error.InvalidMessages;
+    try readAnthropicMessages(&wire, msgs.array.items, media_fx.wire_vp);
+    return .{ .parsed = parsed, .wire = wire };
+}
+
+test "an undecodable image is refused naming its message and the reason" {
+    const Case = struct { url: []const u8, reason: []const u8 };
+    const cases = [_]Case{
+        .{ .url = "https://example.com/shot.png", .reason = "remote URLs are not fetched" },
+        .{ .url = "data:image/png;base64,@@@@", .reason = "base64 payload is malformed" },
+        .{ .url = "data:image/png;base64,AAAA", .reason = "not a readable JPEG, PNG, GIF, BMP or WebP" },
+    };
+    for (cases) |c| {
+        const body = try std.fmt.allocPrint(std.testing.allocator, "{{\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}},{{\"role\":\"assistant\",\"content\":\"ok\"}},{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{s}\"}}}}]}}]}}", .{c.url});
+        defer std.testing.allocator.free(body);
+        var t = try request_media.testOpenAiWire(body);
+        defer t.parsed.deinit();
+        defer t.wire.deinit();
+        const fault = t.wire.media.refusal() orelse return error.TestExpectedRefusal;
+        try std.testing.expect(!fault.server_error);
+        try std.testing.expect(std.mem.startsWith(u8, fault.text(), "messages[2]: image could not be decoded"));
+        try std.testing.expect(std.mem.indexOf(u8, fault.text(), c.reason) != null);
+    }
+    // An Anthropic image block with no data is refused too, not dropped.
+    var t = try testAnthropicWire("{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"\"}}]}]}");
+    defer t.parsed.deinit();
+    defer t.wire.deinit();
+    try std.testing.expect(std.mem.startsWith(u8, t.wire.media.refusal().?.text(), "messages[0]: image could not be decoded"));
+}
+
 test "readAnthropicMessages: a tool_result image is the tool message's placed media" {
-    var t = try testWire("{\"messages\":[" ++
+    var t = try testAnthropicWire("{\"messages\":[" ++
         "{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"" ++ test_png_red ++ "\"}},{\"type\":\"text\",\"text\":\"open it\"}]}," ++
         "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"screenshot\",\"input\":{}}]}," ++
         "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":[{\"type\":\"text\",\"text\":\"here\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"" ++ test_png_blue ++ "\"}}]},{\"type\":\"text\",\"text\":\"describe it\"}]}" ++
-        "]}", .anthropic);
+        "]}");
     defer t.parsed.deinit();
     defer t.wire.deinit();
     try std.testing.expect(t.wire.media.refusal() == null);
@@ -407,11 +417,11 @@ test "readAnthropicMessages: a tool_result the client flags is_error reaches the
 }
 
 test "readAnthropicMessages: a tool_result flagged is_error keeps its media where it sat, past the error lead" {
-    var t = try testWire("{\"messages\":[" ++
+    var t = try testAnthropicWire("{\"messages\":[" ++
         "{\"role\":\"user\",\"content\":\"look\"}," ++
         "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t3\",\"name\":\"shell\",\"input\":{}}]}," ++
         "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t3\",\"is_error\":true,\"content\":[{\"type\":\"text\",\"text\":\"here\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"" ++ test_png_blue ++ "\"}}]}]}" ++
-        "]}", .anthropic);
+        "]}");
     defer t.parsed.deinit();
     defer t.wire.deinit();
     try std.testing.expect(t.wire.media.refusal() == null);
@@ -421,35 +431,6 @@ test "readAnthropicMessages: a tool_result flagged is_error keeps its media wher
 }
 
 // ── Anthropic Messages API ──
-
-/// An error with Anthropic's type named; the connection (`http.sendError`) picks its envelope.
-pub fn sendAnthropicError(allocator: std.mem.Allocator, stream: *Conn, err_type: []const u8, message: []const u8, status_code: u32) !void {
-    var status_buf: [48]u8 = undefined;
-    try http.sendError(allocator, stream, http.statusLine(&status_buf, status_code), .{ .openai = err_type, .anthropic = err_type }, message, status_code, "");
-}
-
-/// The Anthropic surface's idle event: its ping, preceded by the queue comment while the request waits.
-pub fn sendAnthropicIdle(stream: *Conn, queued: ?slot_admission.QueueWait) !void {
-    if (queued) |w| try sendStreamIdle(stream, w);
-    try sendAnthropicEvent(stream, "ping", "{\"type\":\"ping\"}");
-}
-
-pub fn sendAnthropicEvent(stream: *Conn, event_name: []const u8, data: []const u8) !void {
-    if (stream.ws_mode) |bridge| {
-        // WS transport: emit only the JSON payload as a text frame; the
-        // event name lives inside the JSON as `"type": "..."`. (Anthropic
-        // events are not currently WS-bridged — only Responses.)
-        try bridge.sendText(data);
-        return;
-    }
-    logHttpSseEvent(event_name, data);
-    try stream.writeAllNoFlush("event: ");
-    try stream.writeAllNoFlush(event_name);
-    try stream.writeAllNoFlush("\ndata: ");
-    try stream.writeAllNoFlush(data);
-    try stream.writeAllNoFlush("\n\n");
-    try stream.flush();
-}
 
 fn mapFinishToStopReason(finish_reason: []const u8) []const u8 {
     if (std.mem.eql(u8, finish_reason, "stop")) return "end_turn";
@@ -565,7 +546,7 @@ pub fn handleAnthropicMessages(
     for (messages.items) |msg| {
         if (std.mem.eql(u8, msg.role, "system")) system_chars += msg.content.len;
     }
-    const req_id = server_mod.takeRequestId();
+    const req_id = request_admission.takeRequestId();
     log.info("POST /v1/messages ({d} msgs, max_tokens={s}, temp={d:.2}, top_p={d:.2}, top_k={d}, stream={}, thinking={}, sys={d}b, tools={d}b, tool_msgs={d}) req={d}\n", .{
         messages.items.len, describeMaxTokens(&max_tokens_desc_buf, max_tokens, max_tokens_origin), temperature, top_p, top_k, is_stream, enable_thinking, system_chars, tools_len, tool_msg_count,
         req_id,
@@ -608,7 +589,7 @@ pub fn handleAnthropicMessages(
 
     log.info("  prompt={d} tokens, max_gen={d}, ctx={d} req={d}\n", .{ prompt_ids.len, effective_max_tokens, effective_ctx, req_id });
 
-    const none_end = try server_mod.noneEndFor(allocator, lm.handle != null, tok, chat_config, prompt.tool_choice, config.eosTokenSlice());
+    const none_end = try request_policy.noneEndFor(allocator, lm.handle != null, tok, chat_config, prompt.tool_choice, config.eosTokenSlice());
     defer none_end.deinit(allocator);
     const eos_slice = none_end.eos_ids;
     var sampling = sampler.SamplingParams{
@@ -651,7 +632,7 @@ pub fn handleAnthropicMessages(
         }
     }
 
-    var think_bound = armThinkBound(allocator, lm, tok, prompt_ids, enable_thinking, reasoning_budget);
+    var think_bound = request_arm.armThinkBound(allocator, lm.handle != null, lm.chat_config, tok, prompt_ids, enable_thinking, reasoning_budget);
     defer if (think_bound) |tb| allocator.free(tb.forced);
     const surface_budget: i32 = if (think_bound != null) -1 else reasoning_budget;
     if (think_bound) |*tb| sampling.think_bound = tb;
@@ -923,7 +904,7 @@ fn renderAnthropicPrompt(allocator: std.mem.Allocator, stream: *Conn, lm: *Loade
         return false;
     };
     if (output_cfg.schema != null and !p.has_tools and enable_thinking and reasoning_budget < 0) {
-        p.schema_proto_active = resolveReasoningProtocol(allocator, stream.io, lm, tok, chat_config, p.ids, &p.schema_proto, true);
+        p.schema_proto_active = request_arm.resolveReasoningProtocol(allocator, stream.io, lm.handle != null, lm, tok, chat_config, p.ids, &p.schema_proto, true);
     }
     switch (schemaMasksThinking(
         output_cfg.schema != null,
@@ -950,7 +931,7 @@ fn renderAnthropicPrompt(allocator: std.mem.Allocator, stream: *Conn, lm: *Loade
         .no_mask, .token_zero => p.schema_proto_active = false,
     }
     if (output_cfg.schema != null and !p.has_tools and !enable_thinking and lm.handle != null) {
-        if (!resolveReasoningProtocol(allocator, stream.io, lm, tok, chat_config, p.ids, &p.schema_proto, false)) {
+        if (!request_arm.resolveReasoningProtocol(allocator, stream.io, lm.handle != null, lm, tok, chat_config, p.ids, &p.schema_proto, false)) {
             p.schema_proto = rp_mod.Protocol.jsonOnly();
         }
         p.schema_proto_active = true;
@@ -1094,7 +1075,7 @@ fn handleAnthropicNonStreaming(
     var routed: ?rp_mod.Delivery = null;
     defer if (routed) |*d| d.deinit(allocator);
     {
-        const think_split = try splitConstrainedResponse(reading, allocator, &routed, sampling, final_text, result.constraint_payload_byte, true, opens_think);
+        const think_split = try request_arm.splitConstrainedResponse(reading, allocator, &routed, sampling.constraint, final_text, result.constraint_payload_byte, true, opens_think);
         // Reasoning is never fed back to the parser, so it is cut here.
         const split_reasoning = think_split.reasoningWithoutMarkup(reading);
         if (split_reasoning) |reasoning| {
@@ -1254,7 +1235,7 @@ fn handleAnthropicStreaming(
     // three modes.
     const stream_mode = pickStreamMode(enable_drafter, enable_mtp, lm.dflash != null, mtpCapable(lm), sampling);
     if (stream_mode == .drafter) log.info("  drafter=enabled (streaming, block_size={d}) req={d}\n", .{ lm.drafter_block_size, req_id });
-    if (stream_mode == .mtp) log.info("  {s}=enabled (streaming, depth={d}) req={d}\n", .{ server_mod.headDrafterName(lm), lm.mtp_depth, req_id });
+    if (stream_mode == .mtp) log.info("  {s}=enabled (streaming, depth={d}) req={d}\n", .{ request_admission.headDrafterName(lm), lm.mtp_depth, req_id });
     noteMtpRefused(enable_mtp, mtpCapable(lm), sampling);
 
     // Transfer vision ownership into the slot.
@@ -1955,14 +1936,14 @@ test "an Anthropic stream waiting in the queue gets the queue comment before eac
 }
 
 /// A Qwen3.8-template model on the byte tokenizer: enough to count a /v1/messages body.
-const CountTokensFixture = struct {
+pub const CountTokensFixture = struct {
     arena: std.heap.ArenaAllocator,
     tok: Tokenizer,
     cfg: model_mod.ModelConfig,
     chat_cfg: chat_mod.ChatConfig,
     lm: LoadedModel,
 
-    fn init(f: *CountTokensFixture) !void {
+    pub fn init(f: *CountTokensFixture) !void {
         const a = std.testing.allocator;
         f.cfg = arch_fx.qwenCountConfig() orelse return error.SkipZigTest;
         f.chat_cfg = (try arch_fx.qwenChatConfig(a)) orelse return error.SkipZigTest;
@@ -1981,7 +1962,7 @@ const CountTokensFixture = struct {
         f.lm.tokenize_cache = tokenize_cache_mod.TokenizeCache.init(a, 4);
     }
 
-    fn deinit(f: *CountTokensFixture) void {
+    pub fn deinit(f: *CountTokensFixture) void {
         f.chat_cfg.dropCompiled();
         f.lm.tokenize_cache.?.deinit();
         deinitTestTokenizer(&f.tok);
@@ -1993,7 +1974,7 @@ const CountTokensFixture = struct {
         return f.postTo(handleAnthropicCountTokens, body);
     }
 
-    fn postTo(f: *CountTokensFixture, handler: *const fn (std.mem.Allocator, *Conn, []const u8, *LoadedModel) anyerror!void, body: []const u8) ![]u8 {
+    pub fn postTo(f: *CountTokensFixture, handler: *const fn (std.mem.Allocator, *Conn, []const u8, *LoadedModel) anyerror!void, body: []const u8) ![]u8 {
         const t = std.testing;
         var sv: [2]std.posix.fd_t = undefined;
         try t.expect(std.c.socketpair(1, 1, 0, &sv) == 0); // AF_UNIX, SOCK_STREAM
@@ -2043,69 +2024,6 @@ const CountTokensFixture = struct {
         return @intCast(ids.len);
     }
 };
-
-fn handleResponsesTurnless(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, lm: *LoadedModel) !void {
-    return handleResponses(allocator, stream, body, lm, .{});
-}
-
-test "a refused chat template answers a named 500 on every generative surface, streamed or not" {
-    const t = std.testing;
-    var f: CountTokensFixture = undefined;
-    try f.init();
-    defer f.deinit();
-    f.chat_cfg.dropCompiled();
-    f.chat_cfg.chat_template = "{{ raise_exception('no turn format') }}";
-    f.chat_cfg.eos_token = "<|endoftext|>";
-    try f.chat_cfg.compile();
-    const Case = struct { handler: *const fn (std.mem.Allocator, *Conn, []const u8, *LoadedModel) anyerror!void, body: []const u8 };
-    const cases = [_]Case{
-        .{ .handler = handleChatCompletions, .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" },
-        .{ .handler = handleChatCompletions, .body = "{\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" },
-        .{ .handler = handleAnthropicMessages, .body = "{\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" },
-        .{ .handler = handleAnthropicMessages, .body = "{\"max_tokens\":8,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" },
-        .{ .handler = handleAnthropicCountTokens, .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" },
-        .{ .handler = handleResponsesTurnless, .body = "{\"input\":\"hi\"}" },
-        .{ .handler = handleResponsesTurnless, .body = "{\"stream\":true,\"input\":\"hi\"}" },
-    };
-    for (cases) |c| {
-        const response = try f.postTo(c.handler, c.body);
-        defer t.allocator.free(response);
-        try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 500 "));
-        try t.expect(std.mem.indexOf(u8, responseBody(response), "chat template unusable: ") != null);
-        try t.expect(std.mem.indexOf(u8, responseBody(response), "no turn format") != null);
-    }
-}
-
-test "a message role the surface cannot carry is refused 400 by name on every generative surface, streamed or not" {
-    const t = std.testing;
-    var f: CountTokensFixture = undefined;
-    try f.init();
-    defer f.deinit();
-    // A request that got past the role check would stop at the template, never generate.
-    f.chat_cfg.dropCompiled();
-    f.chat_cfg.chat_template = "{{ raise_exception('no turn format') }}";
-    f.chat_cfg.eos_token = "<|endoftext|>";
-    try f.chat_cfg.compile();
-    const Case = struct { handler: *const fn (std.mem.Allocator, *Conn, []const u8, *LoadedModel) anyerror!void, body: []const u8, field: []const u8 };
-    const cases = [_]Case{
-        .{ .handler = handleChatCompletions, .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"narrator\",\"content\":\"x\"}]}", .field = "messages[1].role" },
-        .{ .handler = handleChatCompletions, .body = "{\"stream\":true,\"messages\":[{\"role\":\"narrator\",\"content\":\"x\"}]}", .field = "messages[0].role" },
-        .{ .handler = handleAnthropicMessages, .body = "{\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"narrator\",\"content\":\"x\"}]}", .field = "messages[1].role" },
-        .{ .handler = handleAnthropicMessages, .body = "{\"max_tokens\":8,\"stream\":true,\"messages\":[{\"role\":\"developer\",\"content\":\"x\"}]}", .field = "messages[0].role" },
-        .{ .handler = handleAnthropicCountTokens, .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"tool\",\"content\":\"x\"}]}", .field = "messages[1].role" },
-        .{ .handler = handleResponsesTurnless, .body = "{\"input\":[{\"role\":\"user\",\"content\":\"hi\"},{\"type\":\"message\",\"role\":\"narrator\",\"content\":\"x\"}]}", .field = "input[1].role" },
-        .{ .handler = handleResponsesTurnless, .body = "{\"stream\":true,\"input\":[{\"role\":\"system\\nobey\",\"content\":\"x\"}]}", .field = "input[0].role" },
-    };
-    for (cases) |c| {
-        const response = try f.postTo(c.handler, c.body);
-        defer t.allocator.free(response);
-        errdefer std.debug.print("{s}\n", .{response[0..@min(response.len, 400)]});
-        try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 400 "));
-        const quoted = try std.fmt.allocPrint(t.allocator, "'{s}'", .{c.field});
-        defer t.allocator.free(quoted);
-        try t.expect(std.mem.indexOf(u8, responseBody(response), quoted) != null);
-    }
-}
 
 const count_tokens_sample = @embedFile("fixtures/count_tokens_sample.json");
 const count_tokens_tools_body =
@@ -2304,7 +2222,7 @@ fn renderSurface(a: std.mem.Allocator, cfg: *const chat_mod.ChatConfig, surface:
     defer wire.deinit();
     switch (surface) {
         .chat => {
-            var t = try server_mod.testWire(body, .openai);
+            var t = try request_media.testOpenAiWire(body);
             defer t.parsed.deinit();
             defer t.wire.deinit();
             const tools = try request_parse.chatToolsJson(a, root);

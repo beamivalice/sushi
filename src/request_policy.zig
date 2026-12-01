@@ -3,9 +3,11 @@ const test_note = @import("test_note.zig");
 const arch_chat = @import("arch/chat.zig");
 const request_parse = @import("request_parse.zig");
 const request_fields = @import("request_fields.zig");
+const request_arm = @import("request_arm.zig");
 const http = @import("http.zig");
 const trunk = @import("trunk.zig");
 const tokenizer_mod = @import("tokenizer.zig");
+const tokenize_cache_mod = @import("tokenize_cache.zig");
 const chat_mod = @import("chat.zig");
 const think_tags = @import("think_tags.zig");
 const model_mod = @import("model.zig");
@@ -17,23 +19,19 @@ const responses_mod = @import("responses.zig");
 const model_registry_mod = @import("model_registry.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const LoadedModel = model_registry_mod.LoadedModel;
-const sampler = @import("sampler.zig");
 const testing = std.testing;
-const server = @import("server.zig");
 const server_state = @import("server_state.zig");
 const http_conn = @import("http_conn.zig");
-const generation_stream = @import("generation_stream.zig");
 const Conn = http_conn.Conn;
 const MAX_TOKENS_DESC_LEN = request_parse.MAX_TOKENS_DESC_LEN;
-const StreamMode = generation_stream.StreamMode;
-const atomicTokenId = server.atomicTokenId;
+const atomicTokenId = request_arm.atomicTokenId;
 const jsonEscape = http.jsonEscape;
-const parseOnOff = server.parseOnOff;
-const pickStreamMode = generation_stream.pickStreamMode;
-const renderConfigFor = server.renderConfigFor;
-const requestSpecModes = generation_stream.requestSpecModes;
-const sendAnthropicError = @import("anthropic.zig").sendAnthropicError;
-const sendErrorResponse = http.sendErrorResponse;
+const parseOnOff = request_arm.parseOnOff;
+const sendAnthropicError = http_conn.sendAnthropicError;
+const sendErrorResponse = http_conn.sendErrorResponse;
+
+/// Default entry count of the per-model tokenized-prompt cache.
+pub const tokenize_cache_entries: u32 = 4;
 
 /// Sampling-default resolution chain: request body > CLI launch flag >
 /// model generation_config.json > hardcoded fallback. An explicit request
@@ -73,6 +71,54 @@ pub fn noneEnd(allocator: std.mem.Allocator, tool_choice: tool_calls_mod.ToolCho
     if (tool_choice != .none or !model_loaded) return none;
     const id = opener orelse return none;
     return .{ .eos_ids = try std.mem.concat(allocator, u32, &.{ eos, &.{id} }), .owned = true };
+}
+
+/// `noneEnd` for one request on any surface: the template's call opener is looked up only under
+/// tool_choice none. The caller `deinit`s the result.
+pub fn noneEndFor(allocator: std.mem.Allocator, model_loaded: bool, tok: *const Tokenizer, chat_config: *const chat_mod.ChatConfig, tool_choice: tool_calls_mod.ToolChoice, eos: []const u32) !NoneEnd {
+    const opener = if (tool_choice == .none) request_arm.noneCallOpener(allocator, tok, chat_config) else null;
+    return noneEnd(allocator, tool_choice, model_loaded, opener, eos);
+}
+
+/// The model's chat config as this request renders it.
+pub fn renderConfigFor(chat_config: *const chat_mod.ChatConfig, request_preserve: ?bool, flag: ?bool, setting: ?bool) chat_mod.ChatConfig {
+    var cfg = chat_config.*;
+    cfg.preserve_thinking = resolvePreserveThinking(request_preserve, flag, setting);
+    return cfg;
+}
+
+pub fn cachedFormatChat(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    lm: *LoadedModel,
+    tok: *const Tokenizer,
+    chat_config: *const chat_mod.ChatConfig,
+    messages: []const chat_mod.Message,
+    tools_json: ?[]const u8,
+    tool_choice_instruction: ?[]const u8,
+    enable_thinking: bool,
+    reasoning_effort: ?[]const u8,
+    /// Extend the trailing assistant message rather than answering after it.
+    continue_final: bool,
+) ![]u32 {
+    const cache_ptr: ?*tokenize_cache_mod.TokenizeCache = if (lm.tokenize_cache) |*tc| tc else null;
+    const key_opt: ?tokenize_cache_mod.TokenizeCache.Key = if (cache_ptr != null)
+        try tokenize_cache_mod.TokenizeCache.keyFor(allocator, messages, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final, chat_config.preserve_thinking)
+    else
+        null;
+    defer if (key_opt) |key| allocator.free(key.bytes);
+    if (cache_ptr) |cache| if (key_opt) |key| {
+        if (try cache.get(io, key, allocator)) |cached| return cached;
+    };
+    const ids = try chat_mod.formatChat(allocator, tok, messages, chat_config, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final);
+    if (cache_ptr) |cache| if (key_opt) |key| {
+        // Insert is best-effort; an OOM in the cache shouldn't fail the
+        // request — the user already has their tokenized prompt.
+        cache.put(io, key, ids) catch |err| {
+            log.warn("[tokenize-cache] put failed: {s}\n", .{@errorName(err)});
+        };
+    };
+    return ids;
 }
 
 /// The in-stream thinking bound needs atomic think markers.
@@ -276,19 +322,6 @@ pub fn holdEffortNotice(allocator: std.mem.Allocator, stream: *Conn, model_name:
     return notice;
 }
 
-fn effortNoticeHeaderSafe(notice: []const u8) bool {
-    for (notice) |c| if (c < 0x20 or c == 0x7f) return false;
-    return true;
-}
-
-pub fn writeEffortNoticeHeader(stream: *Conn) !void {
-    const notice = stream.effort_notice orelse return;
-    if (!effortNoticeHeaderSafe(notice)) return;
-    try stream.writeAllNoFlush("X-Sushi-Effort-Notice: ");
-    try stream.writeAllNoFlush(notice);
-    try stream.writeAllNoFlush("\r\nAccess-Control-Expose-Headers: X-Sushi-Effort-Notice\r\n");
-}
-
 /// `clampMaxTokens` for a request: a cut the window made to the client's own number also rides the
 /// response head, so the client sees it was not granted its ask. A filled budget asked for nothing.
 pub fn clampMaxTokensFor(stream: *Conn, max_tokens: u32, client_asked: bool, prompt_len: usize, effective_ctx: u32) u32 {
@@ -299,13 +332,6 @@ pub fn clampMaxTokensFor(stream: *Conn, max_tokens: u32, client_asked: bool, pro
         stream.max_tokens_cut_len = @intCast(text.len);
     }
     return granted;
-}
-
-pub fn writeMaxTokensCutHeader(stream: *Conn) !void {
-    if (stream.max_tokens_cut_len == 0) return;
-    try stream.writeAllNoFlush("X-Sushi-Max-Tokens-Cut: ");
-    try stream.writeAllNoFlush(stream.max_tokens_cut[0..stream.max_tokens_cut_len]);
-    try stream.writeAllNoFlush("\r\nAccess-Control-Expose-Headers: X-Sushi-Max-Tokens-Cut\r\n");
 }
 
 pub fn withEffortNoticeJson(allocator: std.mem.Allocator, json: []const u8, field: ?[]const u8) ![]u8 {
@@ -546,23 +572,6 @@ pub fn schemaMasksThinking(
     if (has_finite_reasoning_budget) return .fallback_thinking_off;
     if (protocol_ready) return .deferred;
     return .fallback_thinking_off;
-}
-
-test "requestSpecModes: a repeat, presence or frequency penalty keeps the sidecar off but MTP on" {
-    const presence = sampler.SamplingParams{ .presence_penalty = 1.5 };
-    const repeat = sampler.SamplingParams{ .repeat_penalty = 1.1 };
-    const frequency = sampler.SamplingParams{ .frequency_penalty = 0.5 };
-    for ([_]sampler.SamplingParams{ presence, repeat, frequency }) |sampling| {
-        // A loaded sidecar cannot take the request, so the round falls to MTP.
-        var r = requestSpecModes(true, true, true, true, sampling);
-        try std.testing.expect(r.use_mtp and !r.use_drafter);
-        try std.testing.expectEqual(StreamMode.mtp, pickStreamMode(true, true, true, true, sampling));
-        r = requestSpecModes(true, true, false, true, sampling);
-        try std.testing.expect(r.use_mtp and !r.use_drafter);
-        // Without MTP the penalty leaves the sidecar nothing to run.
-        r = requestSpecModes(true, false, true, false, sampling);
-        try std.testing.expect(!r.use_mtp and !r.use_drafter);
-    }
 }
 
 /// The template's `preserve_thinking`: request > `--preserve-thinking` >
@@ -1749,4 +1758,60 @@ test "request policy: tool_choice none ends the turn at the call opener" {
     defer unloaded.deinit(a);
     try std.testing.expectEqualSlices(u32, &eos, unloaded.eos_ids);
     try std.testing.expect(!unloaded.owned);
+}
+
+test "tool_choice none on any surface: the template's one-token opener is a stop id" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>", "</tool_call>", "<|im_start|>", "<|im_end|>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    var config = chat_mod.ChatConfig{ .chat_template = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja"), .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+    try config.compile();
+    defer config.dropCompiled();
+    const opener = tok.special_tokens.get("<tool_call>").?;
+    const eos = [_]u32{ 5, 6 };
+
+    const stop = try noneEndFor(a, true, &tok, &config, .none, &eos);
+    defer stop.deinit(a);
+    try std.testing.expectEqualSlices(u32, &.{ 5, 6, opener }, stop.eos_ids);
+    const auto = try noneEndFor(a, true, &tok, &config, .auto, &eos);
+    defer auto.deinit(a);
+    try std.testing.expectEqualSlices(u32, &eos, auto.eos_ids);
+}
+
+test "a client max_tokens the window cuts rides the response head of a JSON and an SSE answer; an uncut or filled one adds no header" {
+    var sv: [2]std.posix.fd_t = undefined;
+    try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+    try std.testing.expectEqual(@as(u32, 96), clampMaxTokensFor(&conn, 64000, true, 4000, 4096));
+    try http_conn.sendResponseFramed(&conn, "200 OK", "application/json", "{}");
+    var buf: [2048]u8 = undefined;
+    const json_raw = try http_conn.rawResponseFor(&conn, sv[1], &buf);
+    try std.testing.expect(std.mem.indexOf(u8, json_raw, "\r\nX-Sushi-Max-Tokens-Cut: 64000 -> 96\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_raw, "Access-Control-Expose-Headers: X-Sushi-Max-Tokens-Cut\r\n") != null);
+
+    var sv2: [2]std.posix.fd_t = undefined;
+    try std.testing.expect(std.c.socketpair(1, 1, 0, &sv2) == 0);
+    defer _ = std.c.close(sv2[1]);
+    var sse: Conn = undefined;
+    Conn.init(&sse, .{ .socket = .{ .handle = sv2[0], .address = undefined } }, std.testing.io);
+    _ = clampMaxTokensFor(&sse, 64000, true, 4000, 4096);
+    try http_conn.sendSseHeaders(&sse, "chat", "Content-Type");
+    const sse_raw = try http_conn.rawResponseFor(&sse, sv2[1], &buf);
+    try std.testing.expect(std.mem.indexOf(u8, sse_raw, "\r\nX-Sushi-Max-Tokens-Cut: 64000 -> 96\r\n") != null);
+
+    for ([_]struct { u32, bool }{ .{ 50, true }, .{ ENGINE_DEFAULT_MAX_TOKENS, false }, .{ 64000, false } }) |case| {
+        var sv3: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv3) == 0);
+        defer _ = std.c.close(sv3[1]);
+        var plain: Conn = undefined;
+        Conn.init(&plain, .{ .socket = .{ .handle = sv3[0], .address = undefined } }, std.testing.io);
+        _ = clampMaxTokensFor(&plain, case[0], case[1], 4000, 4096);
+        try http_conn.sendResponseFramed(&plain, "200 OK", "application/json", "{}");
+        const raw = try http_conn.rawResponseFor(&plain, sv3[1], &buf);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "X-Sushi-Max-Tokens-Cut") == null);
+    }
 }

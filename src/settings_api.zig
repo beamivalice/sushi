@@ -11,7 +11,7 @@ const default_port = @import("default_port.zig");
 const model_registry_mod = @import("model_registry.zig");
 const disk_placement = @import("disk_placement.zig");
 const http_conn = @import("http_conn.zig");
-const server = @import("server.zig");
+const bills = @import("bills.zig");
 const server_state = @import("server_state.zig");
 const arch_flags = @import("arch/flags.zig");
 const model_discovery = @import("model_discovery.zig");
@@ -122,7 +122,7 @@ pub fn resolvedDefaults(config: *const model_mod.ModelConfig) model_settings.Ove
     bare.ssd_prefetch = null;
     bare.cooler.flag = null;
     var o: model_settings.Override = .{
-        .kv_quant = server.kvCacheForLaunch(&bare, null).config,
+        .kv_quant = bills.kvCacheForLaunch(&bare, null).config,
         .mtp = model_load.mtpChoiceFor(null, &bare).on,
         .ssd_prefetch = bare.ssdPrefetchPct(),
         .preserve_thinking = model_settings.default_preserve_thinking,
@@ -721,7 +721,7 @@ fn collectRows(allocator: std.mem.Allocator, registry: *model_registry_mod.Model
 
 pub fn handleGet(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
     const registry = server_state.global_registry orelse {
-        try http.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -740,14 +740,14 @@ pub fn handleGet(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
         .default_models_dir = default_dir,
         .boot_roots = roots,
         .hf_cache_dir = hf_dir,
-        .ask_bytes = server.diskAsk().bytes,
+        .ask_bytes = bills.diskAsk().bytes,
         .think = effort_mod.think_effort_flag,
         .total_ram = status_mod.getTotalMemBytes(),
         .wired_in_use = bills_machine.ceilingNow().declared orelse 0,
         .wire_now = bills_machine.wireLimitsNow(),
     });
     defer allocator.free(body);
-    try http.sendResponse(stream, "200 OK", "application/json", body);
+    try http_conn.sendResponse(stream, "200 OK", "application/json", body);
 }
 
 /// Why `path` cannot be the models folder, by name, or null when it can be listed.
@@ -766,7 +766,7 @@ fn refusalMessage(arena: std.mem.Allocator, fit: model_settings.Fit, existing: ?
 
 pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request_body: []const u8) !void {
     const sch = server_state.global_scheduler orelse {
-        try http.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
     var arena_state = std.heap.ArenaAllocator.init(allocator);
@@ -777,14 +777,14 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
         .rejected => |r| {
             var status_buf: [32]u8 = undefined;
             const status = std.fmt.bufPrint(&status_buf, "{d} Bad Request", .{r.status}) catch "400 Bad Request";
-            try http.sendErrorResponse(allocator, stream, status, r.err_type, r.message, r.status);
+            try http_conn.sendErrorResponse(allocator, stream, status, r.err_type, r.message, r.status);
             return;
         },
     };
 
     for (plan.server_edits) |e| if (std.mem.eql(u8, e.key, "models_dir")) if (e.value) |v| {
         if (try modelsDirRefusal(stream.io, v.string)) |why| {
-            try http.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_setting", try std.fmt.allocPrint(arena, "models_dir: {s}", .{why}), 400);
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_setting", try std.fmt.allocPrint(arena, "models_dir: {s}", .{why}), 400);
             return;
         }
     };
@@ -796,7 +796,7 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
     var model_fit: ?model_settings.Fit = null;
     if (plan.model_id) |id| {
         const entry = sch.registry.resolveEntry(id) catch {
-            try http.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
+            try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
             return;
         };
         model_path = entry.path;
@@ -815,7 +815,7 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
     const saved = save(live, arena, stream.io, path, plan, model_path, model_fit) catch |err| return writeFailed(allocator, stream, err);
     const messages = switch (saved) {
         .refused => |message| {
-            try http.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_setting", message, 400);
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_setting", message, 400);
             return;
         },
         .saved => |m| m,
@@ -844,7 +844,7 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
         try writeJson(w, if (model_loaded) "saved; the loaded model uses it after a reload" else "saved; applies at the model's next load");
     }
     try w.print("}},\"model_loaded\":{}}}", .{model_loaded});
-    try http.sendResponse(stream, "200 OK", "application/json", out.written());
+    try http_conn.sendResponse(stream, "200 OK", "application/json", out.written());
 }
 
 /// What a save reaches beyond its own file: the scheduler's SSD tiers and model rescan, and the registry's stored load
@@ -1047,11 +1047,11 @@ fn classified(key: []const u8) bool {
 
 fn writeFailed(allocator: std.mem.Allocator, stream: *http_conn.Conn, err: anyerror) !void {
     if (err == error.MalformedSettingsFile) {
-        try http.sendErrorResponse(allocator, stream, "409 Conflict", "settings_file_malformed", "The settings file is not a JSON object; fix or remove it before saving", 409);
+        try http_conn.sendErrorResponse(allocator, stream, "409 Conflict", "settings_file_malformed", "The settings file is not a JSON object; fix or remove it before saving", 409);
         return;
     }
     log.warn("[settings] write failed: {s}\n", .{@errorName(err)});
-    try http.sendErrorResponse(allocator, stream, "500 Internal Server Error", "settings_write_failed", "Could not write the settings file; nothing was saved or applied", 500);
+    try http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "settings_write_failed", "Could not write the settings file; nothing was saved or applied", 500);
 }
 
 fn cacheBudgetMessage(running_tiers_resized: usize) []const u8 {

@@ -3,7 +3,6 @@
 const arch_media = @import("arch/media.zig");
 const chat_mod = @import("chat.zig");
 const model_mod = @import("model.zig");
-const request_media = @import("request_media.zig");
 
 pub const vision_modes = [_]chat_mod.VisionPreproc{
     .{ .mode = arch_media.modeNamed("qwen") orelse .gemma, .patch = 16, .tps = 2, .merge = 2, .min_pixels = 65536, .max_pixels = 1048576 },
@@ -23,18 +22,6 @@ pub fn towerConfigs() [3]?model_mod.ModelConfig {
         row.* = null;
     };
     return rows;
-}
-
-pub const Processors = struct { qwen: ?chat_mod.VisionPreproc, mimo: ?chat_mod.VisionPreproc, glm5: ?chat_mod.VisionPreproc, dsv41: ?chat_mod.VisionPreproc };
-
-pub fn processors() Processors {
-    const cfgs = towerConfigs();
-    return .{
-        .qwen = if (cfgs[0]) |*c| request_media.visionPreprocFromConfig(c) else null,
-        .mimo = if (cfgs[1]) |*c| request_media.visionPreprocFromConfig(c) else null,
-        .glm5 = if (cfgs[2]) |*c| request_media.visionPreprocFromConfig(c) else null,
-        .dsv41 = request_media.testVp("deepseek_v41"),
-    };
 }
 
 /// The processor the wire-shape parses read images with.

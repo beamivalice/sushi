@@ -156,11 +156,18 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   `global_scheduler`, `global_registry`, `configured_mtp`, `configured_kv_quant`, the `prefix_cache_*` set, the SSD
   permit, the SSM checkpoint stride and cap, `max_concurrent`, the wired margin, the per-thread refusal slots) lives in
   `src/server_state.zig`. A Zig `var` cannot be re-exported, so a reader names `server_state`, never `server`.
-  `server.zig` keeps `serve`, `handleConnection` and the handlers; `src/http.zig` is the HTTP bind/response/error
-  writer (`resolveBind`, `sendResponse*`, `sendErrorResponse`, `jsonEscape`), `src/http_conn.zig` owns the connection,
-  socket reader/writer, chunked/WS framing, `ROUTE_PATHS`, and `crossOriginRefused`, `src/byte_budget.zig` enforces
-  payload and idle-framing caps (`ByteBudget`), and `src/request_parse.zig` reads a request (model id,
-  seed, cache key, content parts, tool definitions); these run in the host tier.
+  `server.zig` keeps `serve`, `handleConnection`, route dispatch and lifecycle/load handlers; the HTTP/ingress/API
+  cluster obeys a strict acyclic layer DAG locked by lint `server-ingress-layer`: `src/http.zig` holds HTTP bind,
+  error envelopes, HTTP/SSE logging and `jsonEscape`; `src/http_conn.zig` owns `Conn`, `SocketWriter`,
+  `sendResponse*`/`sendErrorResponse`/`sendAnthropic*`/`sendResponsesEvent`, chunked/WS framing, `ROUTE_PATHS`, auth
+  and `crossOriginRefused`; `src/byte_budget.zig` enforces payload and idle-framing caps (`ByteBudget`);
+  `src/request_parse.zig` and `src/request_fields.zig` validate and read requests; `src/request_arm.zig` arms
+  decode-time `ThinkBound`, `CallForce` and `ReasoningProtocol` (`armThinkBound`, `armCallForce`, `loopCloseBound`,
+  `resolveReasoningProtocol`); `src/web_tools.zig` serves `/v1/web-tools`; `src/request_admission.zig` owns
+  `checkAttentionMemory`, `requestBillsMtpHead`, `defaultEnableMtp`, `pickStreamMode` and `batchVerdictFor`; and
+  `src/chat_completions.zig` owns `/v1/chat/completions` and its SSE framing. The MLX-free leaves (`server_state.zig`,
+  `http.zig`, `request_model.zig`, `request_parse.zig`, `request_fields.zig`, `request_arm.zig`, `web_tools.zig`,
+  `byte_budget.zig`) run in the host tier (`zig build test-host`).
 - **Bind**: `http.resolveBind` takes `--port`, else `server.port` of `model-settings.json`, else `127.0.0.1:12345`; `--host` takes an IPv4 literal, `0.0.0.0` or
   `localhost` (= 127.0.0.1; anything else is refused by name, never widened). Before any model loads,
   `ensurePortFree` probes the address with a connect AND a bind, so a listener or a bound-but-silent socket both refuse
@@ -718,7 +725,7 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
 - **Media refusals are named**: an undecodable image is a 400 naming `messages[i]`/`input[i]` and the reason
   (`imageRejectReason`), an `input_audio` part a 400 unless the model encodes audio (`RequestMedia.accepts_audio`),
   more than `chat.MAX_REQUEST_IMAGES` (1024) a 400 with both counts, a prompt the media pushes past the context a 400
-  naming the media's tokens, an encode that does not fit a 400 (`towerFitFault`), a failed encode a 500
+  naming the media's tokens, an encode that does not fit a 400 (`request_media.towerFitFault`), a failed encode a 500
   (`MediaFault`); both of the last two are raised after the restore as the slot's `MediaRefused`; never a text-only answer.
   An encode that MLX or the engine refused memory is the 503 a forward gets (`TransientCapExceeded`, or the memory
   503). Every failed encode takes the MLX error it raised (`mlx.settledErrorName`), so the next request starts clean.

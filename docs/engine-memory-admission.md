@@ -23,7 +23,7 @@ The billing subsystem forms a strict acyclic DAG locked by `scripts/lint/bills_l
 - Rank 6 — `src/streaming_budget.zig`: streaming budget parsers, conflict/deprecation rules, fit checks, RAM-tier defaults, and pure total-memory budget solver (zero `bills.zig` import).
 - Top — `src/bills.zig`: lean admission, refusal, and load-preflight orchestration surface (`AdmissionBill`, `prefillAdmissionBill`, `prefixCacheMemForLoad`, `fixStaticPrefillChunk`, `pinAutoContext`, refusal formatters).
 
-`gpu_mem.zig` holds the live GPU readers, so a host test that would read the device panics instead of guessing. An arch's own terms are in `src/<arch>/<arch>_bill.zig` or `hy4_ledger.zig` ([engine-arch-seam](engine-arch-seam.md)). `--log-level debug` prints every term of the bill it last computed (`[bill] prefill seq=… fwd=… envelope=… gross=…`, from `bills_mlx.prefillMemoryNeeded`, or `[ledger] model bill …` on static-ledger loads): read a bill's composition off a live boot instead of re-deriving it, the way [qwen4-perf](qwen4-perf.md#m1-max-64-gb-what-a-long-context-tool-calls-prefill-actually-costs-2026-11-20) did. `bills.zig` exposes `launch_state` (an alias of `server_state.zig`, the process globals' file); `requestBillsMtpHead` stays in `server.zig`. The `bill pin:` tests hold every bill function's output on the committed fixture configs of all served packs: a bill change moves a pin, on purpose.
+`gpu_mem.zig` holds the live GPU readers, so a host test that would read the device panics instead of guessing. An arch's own terms are in `src/<arch>/<arch>_bill.zig` or `hy4_ledger.zig` ([engine-arch-seam](engine-arch-seam.md)). `--log-level debug` prints every term of the bill it last computed (`[bill] prefill seq=… fwd=… envelope=… gross=…`, from `bills_mlx.prefillMemoryNeeded`, or `[ledger] model bill …` on static-ledger loads): read a bill's composition off a live boot instead of re-deriving it, the way [qwen4-perf](qwen4-perf.md#m1-max-64-gb-what-a-long-context-tool-calls-prefill-actually-costs-2026-11-20) did. `bills.zig` exposes `launch_state` (an alias of `server_state.zig`, the process globals' file); `requestBillsMtpHead` lives in `request_admission.zig`. The `bill pin:` tests hold every bill function's output on the committed fixture configs of all served packs: a bill change moves a pin, on purpose.
 
 ## Metal OOM
 
@@ -36,7 +36,7 @@ The billing subsystem forms a strict acyclic DAG locked by `scripts/lint/bills_l
   `server_state.wiredMarginBytes()` as it plans, never a boot copy, so a save reaches the next request and the next load.
   It binds only under a declared GPU limit; with none set it only moves the default SSD budget, and the Settings row says so.
 - Every message or doc that tells a user to raise `iogpu.wired_limit_mb` raises `vm.global_user_wire_limit` and
-  `vm.user_wire_limit` with it, to the same amount in bytes (N MiB, `server.wireLimitsCommand`): the lower cap binds silently.
+  `vm.user_wire_limit` with it, to the same amount in bytes (N MiB, `bills_machine.wireLimitsCommand`): the lower cap binds silently.
 - The RAM default's room under the user-wire cap holds what stands beside the weights, as its room under the ceiling
   does (`streaming_budget.limitsDefault`: `user_wire` less its margin less `beside`).
 - **A load whose owned bytes plus 1 GiB pass the lower of `vm.global_user_wire_limit` and `vm.user_wire_limit` logs one
@@ -609,7 +609,7 @@ the ledger (`static_bill.onLedger`; docs/bill_redesign.md parts 4 and 9). Its bi
     last, and the rest stay once the shortfall is covered. A conversation a request takes over leaves the line when its lookup ends
     (`sched.restoreEnd` -> `syncParked`), so until then a request is weighed beside the state it continues; `restoreEnd` resets stale deep state on lookup miss (`step == 0`) and trims oversized reserves on shorter rollback before `syncParked`, and `parkSeat` drops an unrun state (`pos/n == 0`) so pre-forward cancel never parks unbilled buffers.
   - **Admission** (`static_bill.admitProtecting`, inference thread, before the request allocates, its encode included): live slots' restored entries (`EntryIdSet.addLiveExcluding`) stay pinned on `.parked`, any post-release `.parked` shortfall while another request runs (`.state > 0`) that fits once running ends returns `wait` instead of `too_big`, and `wait` / `refuse` return 400 in different words; then the reservation is taken, and free RAM is read as a second gate that only refuses (`ledger.freeRamRefuses`: memory is held outside this server, never by whom). A slot holds one reservation: a prefill run again (a retry) releases the first before it is admitted again.
-  - **The connection thread** (`server.checkAttentionMemory` takes the request's deferred media; `static_bill.check`):
+  - **The connection thread** (`request_admission.checkAttentionMemory` takes the request's deferred media; `static_bill.check`):
     admit, release and wait proceed, the scheduler holds a wait (`slot_admission.memoryAdmitCount`, which prices a
     pending slot from the slot itself, `static_bill.holdBill`); a refusal names the room a wait would free
     (`Snapshot.roomAfter(.running)`), the maximum context that room holds past the encode and the pixels
@@ -739,7 +739,7 @@ the ledger (`static_bill.onLedger`; docs/bill_redesign.md parts 4 and 9). Its bi
   is free, what the hot cache gives back and what the running requests' bills priced them to hold, counted from
   admission until the slot's free, whichever list it is in: `Scheduler.live_hold`). A
   prompt short only of what they hold is logged `deferring until N running requests finish` and waits in `pending`;
-  alone, its prefill evicts or refuses it by name. Every surface and arch bills here (`checkAttentionMemory`).
+  alone, its prefill evicts or refuses it by name. Every surface and arch bills here (`request_admission.checkAttentionMemory`).
 - **An admitted request keeps its unallocated cache growth promised across ticks** (`Slot.growth_commit`, the bill's
   `commit`, released as the slot's resident cache reaches it): a later admission subtracts every live slot's
   outstanding share from its headroom. A request still prefilling owes more, its prefill's peak too: what its bill
@@ -774,7 +774,7 @@ the ledger (`static_bill.onLedger`; docs/bill_redesign.md parts 4 and 9). Its bi
   clear, both on `reservesKvCapacity`): the request-end clear runs before the slot is freed, so its KV parked there
   (MiMo: 1.6 GiB after a 128k request, 3.2 after 256k) and the next admission read it as spent.
 - MiMo MTP adds a constant per-request and load-time reserve (`mimo_mtp.State.billedBytes`) for all three sliding head KVs, retained hiddens, and catch-up/concatenation buffers; it is zero with MTP off and never scales with context.
-- **A vision encode is billed before it runs** (`towerFitFault`, `request_media.visionEncodeBill`), for the blocks the prefix
+- **A vision encode is billed before it runs** (`request_media.towerFitFault`, `request_media.visionEncodeBill`), for the blocks the prefix
   restore leaves to encode, never the whole history: the largest block's tower
   scratch (`qwen_vision.encodeScratchBytes`: on Sushi Cooler the pool's exact buffers and the margin, on MLX fitted
   >= 25% over the measured peak) plus every block's float32 pixels

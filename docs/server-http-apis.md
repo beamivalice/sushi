@@ -2,7 +2,7 @@
 
 What each HTTP surface promises its clients: the OpenAI chat/completions/Responses and Anthropic Messages contracts,
 streaming and usage chunks, seeds and sampling, reasoning budgets and constrained JSON, plus the agent
-launcher. Read this before touching `src/server.zig`, `src/http.zig`, `src/request_fields.zig`, `src/request_parse.zig`, `src/http_conn.zig`, `src/anthropic.zig`, `src/responses_api.zig`, `src/completions.zig`, `src/generation_stream.zig`, `src/request_policy.zig`, `src/responses.zig`, `src/launch.zig` or the sampler.
+launcher. Read this before touching `src/server.zig`, `src/http.zig`, `src/http_conn.zig`, `src/request_fields.zig`, `src/request_parse.zig`, `src/request_arm.zig`, `src/request_policy.zig`, `src/request_media.zig`, `src/request_admission.zig`, `src/web_tools.zig`, `src/chat_completions.zig`, `src/anthropic.zig`, `src/responses_api.zig`, `src/completions.zig`, `src/generation_stream.zig`, `src/responses.zig`, `src/launch.zig` or the sampler.
 
 Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-tool-calling](server-tool-calling.md),
 [server-lifecycle](server-lifecycle.md), [engine-mtp](engine-mtp.md).
@@ -86,7 +86,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-tool-calling](serv
   response says `"store":false`, as asked (the turn reaches `handleResponses` forced to store, `turn.kept` set). A reply cut by `max_output_tokens` ends in
   `response.incomplete` (status `incomplete`, `incomplete_details.reason` `max_output_tokens`), stream, WebSocket and not alike. On the
   WebSocket every refusal is the turn's terminal `{"type":"error","status":N,...}` frame, sent by the one error sender
-  (`http.sendErrorResponse`), never an HTTP body. A message is JSON in a text frame: a binary one is answered by a 400
+  (`http_conn.sendErrorResponse`, wired through `responses_api.handleResponsesWebSocket`), never an HTTP body. A message is JSON in a text frame: a binary one is answered by a 400
   error frame and a 1003 close. Every end of the socket sends its close frame from one sender (`wsEndOf`): 1000 to the
   client's close, 1001 at a shutdown, 1002 a protocol error, 1003 a binary message, 1009 a message over the cap, 1011
   anything else; an upgrade without `Sec-WebSocket-Key` is a 400. Each turn routes and holds its own `model` as
@@ -378,7 +378,7 @@ before reading a completed stream and requires clean EOF.
 
 ## Reasoning budget
 
-Enforced at DECODE (`server.armThinkBound` → `SamplingParams.think_bound`, `scheduler.thinkBoundTick`): at the budget
+Enforced at DECODE (`request_arm.armThinkBound` → `SamplingParams.think_bound`, `scheduler.thinkBoundTick`): at the budget
 the early-stop line + the atomic closer + the separator the template writes before an answer (`chat.answerSeparator`:
 `\n\n` on Qwen, none on GLM, so the turn reads back as the template writes it) commit as ONE multi-token forward (`commitForcedTokens`); the whole closed
 thought is delivered. Every decode tick checks it with the loop stop (`loopGuardTick`), the plain batched tick too

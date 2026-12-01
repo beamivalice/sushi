@@ -706,7 +706,7 @@ pub fn handleGet(allocator: Allocator, stream: *http_conn.Conn, raw_path: []cons
     }
     const body = try render(allocator, stream.io);
     defer allocator.free(body);
-    try http.sendResponseQuiet(stream, "200 OK", "application/json", body);
+    try http_conn.sendResponseQuiet(stream, "200 OK", "application/json", body);
 }
 
 fn bodyRepo(arena: Allocator, body: []const u8) ?[]const u8 {
@@ -736,9 +736,9 @@ pub fn handleStart(allocator: Allocator, stream: *http_conn.Conn, body: []const 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const asked = bodyRepo(arena, body) orelse
-        return http.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Send {\"repo\":\"beamster/<repo>\"}", 400);
+        return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Send {\"repo\":\"beamster/<repo>\"}", 400);
     if (!dp.validRepo(cli.HF_ORG, asked))
-        return http.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Not a Sushi pack: downloads come from the Hugging Face org beamster only", 400);
+        return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Not a Sushi pack: downloads come from the Hugging Face org beamster only", 400);
     var size: ?u64 = null;
     var listing: []hf_pull.RepoFile = &.{};
     const repo = blk: {
@@ -752,7 +752,7 @@ pub fn handleStart(allocator: Allocator, stream: *http_conn.Conn, body: []const 
             for (listing) |*f| f.path = try arena.dupe(u8, f.path);
         };
         break :blk try arena.dupe(u8, r);
-    } orelse return http.sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Not a published Sushi pack; Check again refreshes the list", 404);
+    } orelse return http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Not a published Sushi pack; Check again refreshes the list", 404);
 
     var dest_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = destRoot(&dest_buf, stream.io, server_state.global_registry).path;
@@ -765,26 +765,26 @@ pub fn handleStart(allocator: Allocator, stream: *http_conn.Conn, body: []const 
         switch (dp.spaceVerdict(need, v.free, v.total)) {
             .short => {
                 const msg = try std.fmt.allocPrint(arena, "{s} needs {d:.1} GiB; the destination has {d:.1} GiB free and keeps {d:.1} GiB in reserve", .{ repo, gib(need), gib(v.free), gib(dp.reserve(v.total)) });
-                return http.sendErrorResponse(allocator, stream, "507 Insufficient Storage", "insufficient_storage", msg, 507);
+                return http_conn.sendErrorResponse(allocator, stream, "507 Insufficient Storage", "insufficient_storage", msg, 507);
             },
             .low => warning = try std.fmt.allocPrint(arena, "leaves {d:.1} GiB free on the destination", .{gib(v.free - need)}),
             .fits => {},
         }
     };
-    const dest_folder = FolderId.of(stream.io, dest) catch return http.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "The downloads folder is not a usable path", 400);
+    const dest_folder = FolderId.of(stream.io, dest) catch return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "The downloads folder is not a usable path", 400);
     const claim = claimDest(arena, stream.io, repo, dest, &dest_folder, installed != null);
     if (claim.loaded_as) |id| {
         const msg = try std.fmt.allocPrint(arena, "{s} is loaded as {s}: unload {s} first, then update it", .{ repo, id, id });
-        return http.sendErrorResponse(allocator, stream, "409 Conflict", "model_loaded", msg, 409);
+        return http_conn.sendErrorResponse(allocator, stream, "409 Conflict", "model_loaded", msg, 409);
     }
     const queued_now = claim.queued catch |err| switch (err) {
-        error.ShuttingDown => return http.sendErrorResponse(allocator, stream, "503 Service Unavailable", http.shutting_down_type, http.shutting_down_message, 503),
+        error.ShuttingDown => return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", http.shutting_down_type, http.shutting_down_message, 503),
         else => return err,
     };
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
     try std.json.Stringify.value(.{ .ok = true, .queued = queued_now, .repo = repo, .dest = dest, .warning = warning }, .{}, &out.writer);
-    try http.sendResponse(stream, "202 Accepted", "application/json", out.written());
+    try http_conn.sendResponse(stream, "202 Accepted", "application/json", out.written());
 }
 
 /// `POST /v1/downloads/cancel {"repo":...}`: the partials stay, so starting it again resumes.
@@ -792,11 +792,11 @@ pub fn handleCancel(allocator: Allocator, stream: *http_conn.Conn, body: []const
     var arena_state: std.heap.ArenaAllocator = .init(allocator);
     defer arena_state.deinit();
     const repo = bodyRepo(arena_state.allocator(), body) orelse
-        return http.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Send {\"repo\":\"beamster/<repo>\"}", 400);
+        return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Send {\"repo\":\"beamster/<repo>\"}", 400);
     switch (cancel(repo)) {
-        .none => return http.sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "No download of that pack is queued or running", 404),
-        .too_late => return http.sendErrorResponse(allocator, stream, "409 Conflict", "download_finishing", "That download has finished and its pack is being registered: it cannot be stopped now", 409),
-        .stopped => try http.sendResponse(stream, "200 OK", "application/json", "{\"ok\":true}"),
+        .none => return http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "No download of that pack is queued or running", 404),
+        .too_late => return http_conn.sendErrorResponse(allocator, stream, "409 Conflict", "download_finishing", "That download has finished and its pack is being registered: it cannot be stopped now", 409),
+        .stopped => try http_conn.sendResponse(stream, "200 OK", "application/json", "{\"ok\":true}"),
     }
 }
 

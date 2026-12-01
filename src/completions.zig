@@ -22,9 +22,6 @@ const sendGenerationError = generation_stream.sendGenerationError;
 const sendCompletionProgressChunk = generation_stream.sendCompletionProgressChunk;
 const nonStreamingViaScheduler = generation_stream.nonStreamingViaScheduler;
 const StreamingTokenStream = generation_stream.StreamingTokenStream;
-const requestSpecModes = generation_stream.requestSpecModes;
-const noteMtpRefused = generation_stream.noteMtpRefused;
-const pickStreamMode = generation_stream.pickStreamMode;
 const contextOverflowMessage = generation_stream.contextOverflowMessage;
 const formatTimingsObject = generation_stream.formatTimingsObject;
 const formatChatUsage = generation_stream.formatChatUsage;
@@ -33,7 +30,13 @@ const sendStreamIdle = generation_stream.sendStreamIdle;
 const http_conn = @import("http_conn.zig");
 const Conn = http_conn.Conn;
 const sendSseHeaders = http_conn.sendSseHeaders;
+const request_arm = @import("request_arm.zig");
 const request_policy = @import("request_policy.zig");
+const request_admission = @import("request_admission.zig");
+const bills = @import("bills.zig");
+const requestSpecModes = request_admission.requestSpecModes;
+const noteMtpRefused = request_admission.noteMtpRefused;
+const pickStreamMode = request_admission.pickStreamMode;
 const servedModelId = request_policy.servedModelId;
 const filledMaxTokens = request_policy.filledMaxTokens;
 const launchMaxTokensDefault = request_policy.launchMaxTokensDefault;
@@ -53,50 +56,35 @@ const nextCompletionId = io_util.nextCompletionId;
 const testing = std.testing;
 const byteTokenizerForTests = tokenizer_mod.byteTokenizerForTests;
 const deinitTestTokenizer = tokenizer_mod.deinitTestTokenizer;
-const server_mod = @import("server.zig");
 const server_state = @import("server_state.zig");
 const MAX_TOKENS_DESC_LEN = request_parse.MAX_TOKENS_DESC_LEN;
 const SSE_ALLOW_HEADERS_DEFAULT = http.SSE_ALLOW_HEADERS_DEFAULT;
-const admitMtpForCtx = server_mod.admitMtpForCtx;
-const checkAttentionMemory = server_mod.checkAttentionMemory;
+const admitMtpForCtx = request_admission.admitMtpForCtx;
+const checkAttentionMemory = request_admission.checkAttentionMemory;
+const completionShowsToken = request_arm.completionShowsToken;
+const completionText = request_arm.completionText;
 const countRejected = http.countRejected;
-const defaultEnableMtpForStreaming = server_mod.defaultEnableMtpForStreaming;
-const finishDetailsField = server_mod.finishDetailsField;
-const forceMtpFor = server_mod.forceMtpFor;
-const getEffectiveContextLength = server_mod.getEffectiveContextLength;
-const contextKvHold = server_mod.contextKvHold;
-const getTimeoutNs = server_mod.getTimeoutNs;
+const defaultEnableMtpForStreaming = request_admission.defaultEnableMtpForStreaming;
+const finishDetailsField = request_arm.finishDetailsField;
+const forceMtpFor = bills.forceMtpFor;
+const getEffectiveContextLength = bills.getEffectiveContextLength;
+const contextKvHold = bills.contextKvHold;
+const getTimeoutNs = request_admission.getTimeoutNs;
 const jsonEscape = http.jsonEscape;
-const jsonEscapeOrEmpty = server_mod.jsonEscapeOrEmpty;
+const jsonEscapeOrEmpty = http.jsonEscapeOrEmpty;
 const logHttpSseData = http.logHttpSseData;
-const mtpCapable = server_mod.mtpCapable;
-const nativeMeasuredMoeHead = server_mod.nativeMeasuredMoeHead;
+const mtpCapable = request_admission.mtpCapable;
+const nativeMeasuredMoeHead = request_admission.nativeMeasuredMoeHead;
 const parseKvQuantOverride = request_parse.parseKvQuantOverride;
-const requestBillsMtpHead = server_mod.requestBillsMtpHead;
+const requestBillsMtpHead = request_admission.requestBillsMtpHead;
 const requestCacheKey = request_parse.requestCacheKey;
-const sendErrorResponse = http.sendErrorResponse;
-const sendResponse = http.sendResponse;
+const sendErrorResponse = http_conn.sendErrorResponse;
+const sendResponse = http_conn.sendResponse;
 
 /// vLLM's `ignore_eos`: an EOS id does not end the reply, so it runs to `max_tokens`. Stop
 /// sequences and the loop stops still end it.
 fn requestEosSlice(config: *const model_mod.ModelConfig, req: request_fields.Checked(.completions)) []const u32 {
     return if (req.flag("ignore_eos") orelse false) &.{} else config.eosTokenSlice();
-}
-
-/// vLLM's default `skip_special_tokens` for a completion that decodes past EOS: the
-/// `special: true` turn markers it writes there stay out of its text, on both paths.
-pub fn completionShowsToken(tok: *const Tokenizer, id: u32, skip_special: bool) bool {
-    if (!skip_special) return true;
-    for (tok.flagged_specials) |sp| if (sp.id == id) return false;
-    return true;
-}
-
-pub fn completionText(allocator: std.mem.Allocator, tok: *const Tokenizer, ids: []const u32, skip_special: bool) ![]u8 {
-    if (!skip_special) return tok.decode(allocator, ids);
-    var shown = std.ArrayList(u32).empty;
-    defer shown.deinit(allocator);
-    for (ids) |id| if (completionShowsToken(tok, id, true)) try shown.append(allocator, id);
-    return tok.decode(allocator, shown.items);
 }
 
 fn withTextPromptBos(allocator: std.mem.Allocator, config: *const model_mod.ModelConfig, body: []const u32) ![]u32 {
@@ -246,7 +234,7 @@ pub fn handleCompletions(
 
     // Log the request
     var max_tokens_desc_buf: [MAX_TOKENS_DESC_LEN]u8 = undefined;
-    const req_id = server_mod.takeRequestId();
+    const req_id = request_admission.takeRequestId();
     log.info("POST /v1/completions (max_tokens={s}, temp={d:.2}, top_p={d:.2}, top_k={d}, stream={}) req={d}\n", .{ describeMaxTokens(&max_tokens_desc_buf, max_tokens, max_tokens_origin), sampling.temperature, sampling.top_p, sampling.top_k, is_stream, req_id });
     switch (prompt) {
         .text => |s| log.info("  > \"{s}{s}\"\n", .{ s[0..@min(s.len, 80)], if (s.len > 80) "..." else "" }),
@@ -704,7 +692,7 @@ fn handleStreamingCompletion(
 
     const stream_mode = pickStreamMode(enable_drafter, enable_mtp, lm.dflash != null, mtpCapable(lm), sampling);
     if (stream_mode == .drafter) log.info("  drafter=enabled (streaming, block_size={d}) req={d}\n", .{ lm.drafter_block_size, req_id });
-    if (stream_mode == .mtp) log.info("  {s}=enabled (streaming, depth={d}) req={d}\n", .{ server_mod.headDrafterName(lm), lm.mtp_depth, req_id });
+    if (stream_mode == .mtp) log.info("  {s}=enabled (streaming, depth={d}) req={d}\n", .{ request_admission.headDrafterName(lm), lm.mtp_depth, req_id });
     noteMtpRefused(enable_mtp, mtpCapable(lm), sampling);
 
     var slot_handle: ?*scheduler_mod.Slot = null;
@@ -1348,4 +1336,38 @@ test "CompletionStreamBuffer preserves logprobs across stop_gate buffering, EOS 
         defer parsed.deinit();
         try testing.expectEqual(@as(usize, 2), parsed.value.object.get("tokens").?.array.items.len);
     }
+}
+
+test "POST /v1/completions with a prompt that tokenizes to nothing answers 400 before any generation" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tok = Tokenizer.initEmpty(a);
+    defer tok.deinit();
+    var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0, .pinned_context = 4096 };
+    var lm: LoadedModel = undefined;
+    lm.id = "";
+    lm.config = &cfg;
+    lm.tokenizer = &tok;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.mtp = null;
+
+    var sv: [2]std.posix.fd_t = undefined;
+    try t.expect(std.c.socketpair(1, 1, 0, &sv) == 0); // AF_UNIX, SOCK_STREAM
+    defer _ = std.c.close(sv[1]);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+    try handleCompletions(a, &conn, "{\"prompt\":\"\",\"max_tokens\":4}", &lm);
+    _ = std.c.close(sv[0]);
+
+    var buf: [4096]u8 = undefined;
+    var got: usize = 0;
+    while (got < buf.len) {
+        const n = std.c.read(sv[1], buf[got..].ptr, buf.len - got);
+        if (n <= 0) break;
+        got += @intCast(n);
+    }
+    try t.expect(std.mem.startsWith(u8, buf[0..got], "HTTP/1.1 400 Bad Request\r\n"));
+    try t.expect(std.mem.indexOf(u8, buf[0..got], "\"invalid_request_error\"") != null);
+    try t.expect(std.mem.indexOf(u8, buf[0..got], EMPTY_PROMPT_MSG) != null);
 }

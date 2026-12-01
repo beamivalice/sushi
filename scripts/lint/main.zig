@@ -76,6 +76,7 @@ const rules = .{
     @import("exl3_layer_import.zig"),
     @import("bills_leaf_import.zig"),
     @import("model_load_leaf_import.zig"),
+    @import("server_ingress_layer.zig"),
 };
 
 const skipped_dirs = [_][]const u8{ "zig-cache", ".zig-cache", "zig-out", "lib" };

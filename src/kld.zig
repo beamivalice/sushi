@@ -15,7 +15,6 @@ const load_weights = @import("model_load/weights.zig");
 const streaming_budget = @import("streaming_budget.zig");
 const bills_machine = @import("bills_machine.zig");
 const model_settings_mod = @import("model_settings.zig");
-const server_mod = @import("server.zig");
 const arch_flags = @import("arch/flags.zig");
 const server_state = @import("server_state.zig");
 const hidden_capture = @import("hidden_capture.zig");
@@ -205,7 +204,7 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
                 .ssd_prefetch => o.ssd_prefetch = model_mod.parseSsdPrefetch(v) orelse return error.BadFlagValue,
                 .expert_pick_tolerance => o.pick_tolerance = expert_plan.parsePickTolerance(v) catch return error.BadFlagValue,
                 .expert_cache_bias => o.cache_bias = expert_plan.parseCacheBias(v) catch return error.BadFlagValue,
-                .wired_margin_gib => o.wired_margin_bytes = server_mod.parseWiredMarginGib(v) catch return error.BadFlagValue,
+                .wired_margin_gib => o.wired_margin_bytes = bills_machine.parseWiredMarginGib(v) catch return error.BadFlagValue,
                 .batch_windows => o.batch_windows = std.fmt.parseInt(u32, v, 10) catch return error.BadFlagValue,
                 .imatrix_windows => o.imatrix_windows = std.fmt.parseInt(u32, v, 10) catch return error.BadFlagValue,
                 .pause_file => o.pause_file = v,

@@ -11,7 +11,6 @@ const chat_mod = @import("chat.zig");
 const launch_state = @import("server_state.zig");
 const model_mod = @import("model.zig");
 const request_media = @import("request_media.zig");
-const server = @import("server.zig");
 const mtp_plan = @import("mtp_plan.zig");
 const slot_admission = @import("slot_admission.zig");
 const std = @import("std");
@@ -766,7 +765,7 @@ test "a 64 GB Mac at a declared 59,000 MB serves the 2.75 pack at kv8 to 262,144
             cfg.pinned_context = context;
             const whole = bills.prefillAdmissionBill(&cfg, null, context - 32_000, 32_000, kv8, false, null, .{ .mtp_on = true });
             try testing.expect(whole.fits());
-            try testing.expectEqual(@as(?request_media.MediaFault, null), server.towerFitFault(&cfg, &shot, &.{}, shot_rows, request_media.visionEncodeAvailable(&cfg)));
+            try testing.expectEqual(@as(?request_media.MediaFault, null), request_media.towerFitFault(&cfg, &shot, &.{}, shot_rows, request_media.visionEncodeAvailable(&cfg)));
         }
         // The same verdict and the same figures at every reading.
         if (first) |f| {

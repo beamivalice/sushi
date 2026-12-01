@@ -21,6 +21,8 @@ const model_registry_mod = @import("model_registry.zig");
 const model_discovery = @import("model_discovery.zig");
 const bills_ledger = @import("bills_ledger.zig");
 const bills_machine = @import("bills_machine.zig");
+const bills_mlx = @import("bills_mlx.zig");
+const bills_policy = @import("bills_policy.zig");
 const bills_refusal = @import("bills_refusal.zig");
 const streaming_budget = @import("streaming_budget.zig");
 const model_settings = @import("model_settings.zig");
@@ -38,32 +40,49 @@ const io_util = @import("io_util.zig");
 const version_mod = @import("version.zig");
 const nowSecs = io_util.nowSecs;
 const testing = std.testing;
-const server = @import("server.zig");
 const server_state = @import("server_state.zig");
 const json_text = @import("json_text.zig");
 const disk_placement = @import("disk_placement.zig");
 const http_conn = @import("http_conn.zig");
 const request_policy = @import("request_policy.zig");
+const request_admission = @import("request_admission.zig");
 const Conn = http_conn.Conn;
-const batchVerdictFor = server.batchVerdictFor;
+const batchVerdictFor = request_admission.batchVerdictFor;
 const chatTemplateSupportsThinking = chat_mod.templateSupportsThinking;
-const computeMemoryContext = server.computeMemoryContext;
-const defaultEnableMtpForStreaming = server.defaultEnableMtpForStreaming;
-const forceMtpFor = server.forceMtpFor;
-const getEffectiveContextLength = server.getEffectiveContextLength;
+const computeMemoryContext = bills_mlx.computeMemoryContext;
+const defaultEnableMtpForStreaming = request_admission.defaultEnableMtpForStreaming;
+const forceMtpFor = bills_policy.forceMtpFor;
+const getEffectiveContextLength = bills_mlx.getEffectiveContextLength;
 const jsonEscape = http.jsonEscape;
-const kvCacheFor = server.kvCacheFor;
-const modelQuantizationLabel = server.modelQuantizationLabel;
-const mtpCapable = server.mtpCapable;
-const mtpChoiceFor = server.mtpChoiceFor;
-const nativeMeasuredMoeHead = server.nativeMeasuredMoeHead;
+const kvCacheFor = bills_policy.kvCacheFor;
+const mtpCapable = request_admission.mtpCapable;
+const mtpChoiceFor = bills_policy.mtpChoiceFor;
+const nativeMeasuredMoeHead = request_admission.nativeMeasuredMoeHead;
 const optSamplingRecJson = request_policy.optSamplingRecJson;
 const queryModel = request_parse.queryModel;
 const reasoningEffortsJson = request_policy.reasoningEffortsJson;
-const resolvedPrefixCacheMem = server.resolvedPrefixCacheMem;
+const resolvedPrefixCacheMem = bills_policy.resolvedPrefixCacheMem;
 const rowSsdBudgetGb = streaming_budget.rowSsdBudgetGb;
-const sendErrorResponse = http.sendErrorResponse;
-const sendResponse = http.sendResponse;
+const sendErrorResponse = http_conn.sendErrorResponse;
+const sendResponse = http_conn.sendResponse;
+
+pub fn modelQuantizationLabel(allocator: std.mem.Allocator, config: *const model_mod.ModelConfig) ![]u8 {
+    if (config.expert_layout == .exl3_k4) {
+        var rate_buf: [8]u8 = undefined;
+        var trunk_buf: [40]u8 = undefined;
+        const k = config.expert_quant_rate.kText(&rate_buf);
+        const dense = if (config.fp8_block128_trunk)
+            "raw FP8 E4M3FN block128 trunk"
+        else if (config.trunk_quant_rate) |r| blk: {
+            var k_buf: [8]u8 = undefined;
+            break :blk try std.fmt.bufPrint(&trunk_buf, "{s}-bit STQ trunk", .{r.kText(&k_buf)});
+        } else try std.fmt.bufPrint(&trunk_buf, "{d}-bit dense", .{config.quant_bits});
+        // An STQ pack's config `k` is the highest rate its rate-grouped layers hold, not their mean.
+        if (config.expert_quant_codebook.hasTable()) return std.fmt.allocPrint(allocator, "STQ experts up to {s}bpw, {s}", .{ k, dense });
+        return std.fmt.allocPrint(allocator, "EXL3 {s}bpw experts, {s}", .{ k, dense });
+    }
+    return std.fmt.allocPrint(allocator, "{d}-bit", .{config.quant_bits});
+}
 
 pub fn streamingStubMarker(architecture: []const u8, geometry_ok: bool, index_complete: bool) bool {
     return expert_quant.isExpertStreamingArch(architecture) and geometry_ok and index_complete;

@@ -10,6 +10,7 @@ const slot_admission = @import("slot_admission.zig");
 const server_state = @import("server_state.zig");
 const http_conn = @import("http_conn.zig");
 const Conn = http_conn.Conn;
+const request_admission = @import("request_admission.zig");
 const generation_stream = @import("generation_stream.zig");
 const StreamingTokenStream = generation_stream.StreamingTokenStream;
 const reply_stream = @import("reply_stream.zig");
@@ -31,7 +32,7 @@ pub fn submitStreamSlot(
     sch: *scheduler_mod.Scheduler,
     tok: *const Tokenizer,
     params_in: scheduler_mod.SubmitParams,
-    stream_mode: generation_stream.StreamMode,
+    stream_mode: request_admission.StreamMode,
     eos_token_ids: []const u32,
     thought: ?*const generation_stream.ThoughtResume,
 ) !Submitted {

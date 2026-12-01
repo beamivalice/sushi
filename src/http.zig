@@ -1,16 +1,23 @@
-//! The HTTP transport of the server: the bind address, the response writers and their debug log, the error body, and the
-//! JSON string escape every body goes through. No request is interpreted here.
+//! The HTTP protocol primitives of the server: the bind address, API envelope
+//! selection, debug body logging, error envelopes, and the JSON string escape
+//! every body goes through. Connection I/O and response writers live in
+//! `http_conn.zig`; no request is interpreted here.
 const json_text = @import("json_text.zig");
 const utf8_seq = @import("utf8_seq.zig");
 const reply_tags = @import("reply_tags.zig");
-const http_conn = @import("http_conn.zig");
 const instr = @import("metrics.zig");
 const log = @import("log.zig");
-const request_policy = @import("request_policy.zig");
-const responses_mod = @import("responses.zig");
 const server_state = @import("server_state.zig");
 const std = @import("std");
 const testing = std.testing;
+
+/// The error envelope a request's API takes: OpenAI's `{"error":{...}}` or Anthropic's `{"type":"error",...}`.
+pub const Api = enum { openai, anthropic };
+
+/// The one predicate of a request's API: every path under `/v1/messages` is Anthropic's, its 401 and 404 included.
+pub fn apiOfPath(path: []const u8) Api {
+    return if (std.mem.eql(u8, path, "/v1/messages") or std.mem.startsWith(u8, path, "/v1/messages/")) .anthropic else .openai;
+}
 
 pub const BindConfig = struct {
     host: []const u8,
@@ -45,16 +52,6 @@ pub fn bindAddress(host: []const u8, port: u16) error{InvalidHost}!std.Io.net.Ip
     return .{ .ip4 = .{ .bytes = ip4_bytes, .port = port } };
 }
 
-pub fn ensurePortFree(io: std.Io, host: []const u8, port: u16) (error{InvalidHost} || std.Io.net.IpAddress.ListenError)!void {
-    const addr = try bindAddress(host, port);
-    if (addr.connect(io, .{ .mode = .stream })) |s| {
-        s.close(io);
-        return error.AddressInUse;
-    } else |_| {}
-    var probe = try http_conn.startListener(host, port);
-    probe.deinit(io);
-}
-
 pub fn startupRefusal(err: anyerror, host: []const u8, port: u16, buf: []u8) ?[]const u8 {
     switch (err) {
         error.AddressInUse => return std.fmt.bufPrint(buf, "port {d} is already in use", .{port}) catch unreachable,
@@ -63,83 +60,11 @@ pub fn startupRefusal(err: anyerror, host: []const u8, port: u16, buf: []u8) ?[]
     }
 }
 
-/// A response whose head carries `extra_headers` (complete `Name: value\r\n` lines), then closes: the 405's
-/// `Allow` and a 503's `Retry-After`.
-pub fn sendResponseWithHeaders(stream: *http_conn.Conn, status: []const u8, content_type: []const u8, body: []const u8, extra_headers: []const u8) !void {
-    logHttpResponse(status, content_type, body);
-    if (stream.ws_mode) |bridge| {
-        if (body.len > 0) try bridge.sendText(body);
-        return;
-    }
-    var hdr_buf: [768]u8 = undefined;
-    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}Connection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n\r\n", .{
-        status, content_type, body.len, extra_headers,
-    }) catch return error.Overflow;
-    try stream.writeAllNoFlush(hdr);
-    stream.length_framed = true;
-    if (body.len > 0 and !stream.head_only) try stream.writeAll(body) else try stream.flush();
-}
-
-/// A known path asked with a method it does not answer: 405 with the `Allow` list.
-pub fn sendMethodNotAllowed(allocator: std.mem.Allocator, stream: *http_conn.Conn, path: []const u8, allow: []const u8) !void {
-    const message = try std.fmt.allocPrint(allocator, "{s} answers {s} only", .{ path, allow });
-    defer allocator.free(message);
-    var allow_line: [96]u8 = undefined;
-    const header = std.fmt.bufPrint(&allow_line, "Allow: {s}\r\n", .{allow}) catch "";
-    try sendErrorResponseWithHeaders(allocator, stream, "405 Method Not Allowed", "invalid_request_error", message, 405, header);
-}
-
-/// The body-less answer to a HEAD request: the head a GET would send, its Content-Length included.
-fn sendHeadOnly(stream: *http_conn.Conn, status: []const u8, content_type: []const u8, body_len: usize) !void {
-    var hdr_buf: [512]u8 = undefined;
-    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n", .{ status, content_type, body_len }) catch return error.Overflow;
-    try stream.writeAllNoFlush(hdr);
-    stream.length_framed = true;
-    try stream.flush();
-}
-
-pub fn sendResponse(stream: *http_conn.Conn, status: []const u8, content_type: []const u8, body: []const u8) !void {
-    logHttpResponse(status, content_type, body);
-    try sendResponseFramed(stream, status, content_type, body);
-}
-
-/// Like `sendResponse` but does NOT dump the response body to the debug log —
-/// only a one-line status summary. For high-frequency, self-describing bodies
-/// where the full dump is pure noise: the Prometheus scrape (`/metrics`, hit
-/// every couple seconds) and the panel's JSON feed (`/metrics.json`, ~1 Hz).
-pub fn sendResponseQuiet(stream: *http_conn.Conn, status: []const u8, content_type: []const u8, body: []const u8) !void {
-    if (log.isDebug()) log.debug("[http] <- {s} {s} body={d}b (scrape; body not logged)\n", .{ status, content_type, body.len });
-    try sendResponseFramed(stream, status, content_type, body);
-}
-
-pub fn sendResponseFramed(stream: *http_conn.Conn, status: []const u8, content_type: []const u8, body: []const u8) !void {
-    if (stream.head_only) return sendHeadOnly(stream, status, content_type, body.len);
-    const extra = stream.effort_notice_json orelse "";
-    const inject = extra.len > 0 and body.len > 0 and body[body.len - 1] == '}' and std.mem.indexOf(u8, body, "\"effort_notice\":") == null;
-    const out_len = body.len + if (inject) extra.len else 0;
-    if (stream.ws_mode) |bridge| {
-        if (body.len > 0) try bridge.sendText(body);
-        return;
-    }
-
-    var hdr_buf: [512]u8 = undefined;
-    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n", .{
-        status,
-        content_type,
-        out_len,
-    }) catch return error.Overflow;
-    try stream.writeAllNoFlush(hdr);
-    try request_policy.writeEffortNoticeHeader(stream);
-    try request_policy.writeMaxTokensCutHeader(stream);
-    try stream.writeAllNoFlush("\r\n");
-    stream.length_framed = true;
-    if (inject) {
-        try stream.writeAllNoFlush(body[0 .. body.len - 1]);
-        try stream.writeAllNoFlush(extra);
-        try stream.writeAll("}");
-    } else if (body.len > 0) {
-        try stream.writeAll(body);
-    } else try stream.flush();
+/// The chat page URL printed at startup. A wildcard bind is shown as loopback,
+/// because browsers refuse to open 0.0.0.0.
+pub fn chatPageUrl(buf: []u8, host: []const u8, port: u16) []const u8 {
+    const shown = if (std.mem.eql(u8, host, "0.0.0.0")) "127.0.0.1" else host;
+    return std.fmt.bufPrint(buf, "http://{s}:{d}/", .{ shown, port }) catch "http://127.0.0.1/";
 }
 
 /// `raw_path` with the value of every `api_key` / `key` query parameter replaced by `***`; a query too long for
@@ -192,6 +117,12 @@ pub fn logHttpSseData(data: []const u8) void {
     if (!log.isDebug()) return;
     log.debug("[http] <- sse data={d}b\n", .{data.len});
     logHttpBody("[http] sse data", data);
+}
+
+pub fn logHttpSseEvent(event_name: []const u8, data: []const u8) void {
+    if (!log.isDebug()) return;
+    log.debug("[http] <- sse event={s} data={d}b\n", .{ event_name, data.len });
+    logHttpBody("[http] sse event data", data);
 }
 
 /// Cap on how much of a BINARY body reaches the debug log.
@@ -251,55 +182,18 @@ pub fn ipIsLoopback(addr: std.Io.net.IpAddress) bool {
     };
 }
 
-pub fn peerIsLoopback(conn: *const http_conn.Conn) bool {
-    return ipIsLoopback(conn.stream.socket.address);
-}
-
 pub fn responseBody(response: []const u8) []const u8 {
     const at = std.mem.indexOf(u8, response, "\r\n\r\n") orelse return "";
     return response[at + 4 ..];
 }
 
-test "ipIsLoopback exempts local addresses only" {
-    // IPv4 loopback (whole 127.0.0.0/8) is exempt; a LAN address is not.
-    try std.testing.expect(ipIsLoopback(.{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } }));
-    try std.testing.expect(ipIsLoopback(.{ .ip4 = .{ .bytes = .{ 127, 3, 2, 1 }, .port = 0 } }));
-    try std.testing.expect(!ipIsLoopback(.{ .ip4 = .{ .bytes = .{ 192, 168, 1, 42 }, .port = 0 } }));
-    try std.testing.expect(!ipIsLoopback(.{ .ip4 = .{ .bytes = .{ 10, 0, 0, 5 }, .port = 0 } }));
-    // IPv6 ::1 is exempt; a routable v6 address is not.
-    try std.testing.expect(ipIsLoopback(.{ .ip6 = .{ .bytes = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, .port = 0 } }));
-    // IPv4-mapped loopback ::ffff:127.0.0.1
-    try std.testing.expect(ipIsLoopback(.{ .ip6 = .{ .bytes = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1 }, .port = 0 } }));
-    try std.testing.expect(!ipIsLoopback(.{ .ip6 = .{ .bytes = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, .port = 0 } }));
-}
-
-/// Body text for a context-overflow 400, in a caller-owned buffer.
-///
-/// The COUNTS are the point. "Prompt exceeds maximum context length" tells a
-/// client only that it failed; with both numbers the client can say how far
-/// over it went and offer the one action that fixes it (raise the context to
-/// N). Our own app renders exactly that, and the numbers are only knowable
-/// here — the request is rejected before any usage is reported.
-///
-/// The legacy sentence stays the PREFIX: `APIError.looksLikeContextOverflow`
-/// and third-party clients key on it, so appending must not move it. Output is
-/// digits and spaces, so it carries no escaping hazard into the JSON sink, and
-/// a bufPrint failure falls back to the bare sentence rather than sending no
-/// body at all (the media-gen fixed-buffer class).
 /// The `error.NotEnoughMemory` refusal, in ONE place because two identical
 /// copies of it is how they drift.
-///
-/// The old wording ("retry after current requests complete") named concurrency,
-/// which is the one thing it is never waiting for: the gate refuses against a
-/// STATIC cap, so on an idle server with nothing loaded there is nothing to
-/// retry after (#126). The counts are knowable only server-side and go to the
-/// log; what the client needs is the knob.
 ///
 /// ONE gate reaches this arm: the resident-model budget with no evictable
 /// LRU victim (scheduler's `planEvictionsLocked` refusal). The free-memory
 /// PREFLIGHT refuses as `error.InsufficientMemory` and gets its own message
-/// below (#144) — blaming free memory here sends a user quitting apps when
-/// the fix is unloading a model or moving the cap.
+/// below.
 pub const not_enough_memory_message =
     "Not enough memory to load this model: it would pass the resident-model budget, and every loaded model is in use.\n" ++
     "To load it:\n" ++
@@ -323,9 +217,7 @@ pub const not_ready_message = "The server is still starting: retry in a moment."
 /// Seconds a client waits before retrying a refusal that clears when a running request ends.
 pub const BUSY_RETRY_AFTER_SECS: u32 = 5;
 
-/// #144: the memory PREFLIGHT refusal (free RAM can't hold weights + warmup
-/// headroom) is distinct from the resident-budget gate above and has a
-/// different knob. Counts go to the log (#126); the client gets the remedy.
+/// The memory PREFLIGHT refusal (free RAM can't hold weights + warmup headroom).
 pub const insufficient_free_memory_message =
     "Not enough free memory to load model: weights + warmup headroom exceed what is currently available. " ++
     "Close other apps or models and retry (the server log names the peak estimate and available memory), or turn on \"Skip the memory check before loading\" in Settings (or pass --skip-mem-preflight) to override.";
@@ -333,31 +225,6 @@ pub const insufficient_free_memory_message =
 /// A request refused before it owned a slot. A null sink (metrics off) is one branch.
 pub fn countRejected() void {
     if (instr.current()) |m| m.recordRejected();
-}
-
-pub fn sendErrorResponse(allocator: std.mem.Allocator, stream: *http_conn.Conn, status: []const u8, err_type: []const u8, message: []const u8, code: ?u32) !void {
-    return sendErrorResponseWithHeaders(allocator, stream, status, err_type, message, code, "");
-}
-
-/// `sendErrorResponse` whose head also carries `extra_headers` (complete `Name: value\r\n` lines).
-pub fn sendErrorResponseWithHeaders(allocator: std.mem.Allocator, stream: *http_conn.Conn, status: []const u8, err_type: []const u8, message: []const u8, code: ?u32, extra_headers: []const u8) !void {
-    return sendError(allocator, stream, status, .{ .openai = err_type, .anthropic = anthropicErrorType(statusCode(status)) }, message, code, extra_headers);
-}
-
-/// THE error sender: the connection picks the envelope, never the caller. On a Responses WebSocket an error is the
-/// turn's terminal frame; otherwise the request's API (`Conn.api`) shapes the body.
-pub fn sendError(allocator: std.mem.Allocator, stream: *http_conn.Conn, status: []const u8, types: ErrorTypes, message: []const u8, code: ?u32, extra_headers: []const u8) !void {
-    const envelope = ErrorEnvelope.of(status, types, message, code);
-    if (stream.ws_mode) |bridge| {
-        const frame = try envelope.wsFrame(allocator);
-        defer allocator.free(frame);
-        logHttpResponse(status, "application/json", frame);
-        return bridge.sendText(frame);
-    }
-    const body = try envelope.body(allocator, stream.api);
-    defer allocator.free(body);
-    if (extra_headers.len == 0) return sendResponse(stream, status, "application/json", body);
-    try sendResponseWithHeaders(stream, status, "application/json", body, extra_headers);
 }
 
 /// An error's type in each API: OpenAI's names the case, Anthropic's the status class.
@@ -385,7 +252,7 @@ pub const ErrorEnvelope = struct {
     }
 
     /// The body of a non-streaming answer on the request's API.
-    pub fn body(self: ErrorEnvelope, allocator: std.mem.Allocator, api: http_conn.Api) ![]u8 {
+    pub fn body(self: ErrorEnvelope, allocator: std.mem.Allocator, api: Api) ![]u8 {
         const esc = try jsonEscape(allocator, self.message);
         defer allocator.free(esc);
         var code_buf: [16]u8 = undefined;
@@ -444,7 +311,7 @@ fn codeText(buf: *[16]u8, code: ?u32) []const u8 {
 }
 
 /// Anthropic's error type for a status: its API types the status class.
-fn anthropicErrorType(status: u32) []const u8 {
+pub fn anthropicErrorType(status: u32) []const u8 {
     return switch (status) {
         401 => "authentication_error",
         403 => "permission_error",
@@ -462,7 +329,7 @@ pub fn statusLine(buf: []u8, status: u32) []const u8 {
 }
 
 /// The number of a status line (`NNN Reason`); one without a number is the server's own error.
-fn statusCode(status: []const u8) u32 {
+pub fn statusCode(status: []const u8) u32 {
     return std.fmt.parseInt(u32, status[0..@min(status.len, 3)], 10) catch 500;
 }
 
@@ -477,6 +344,13 @@ pub fn jsonEscape(allocator: std.mem.Allocator, generated: []const u8) ![]const 
     const clean = try utf8_seq.utf8Sanitize(allocator, input);
     defer allocator.free(clean);
     return jsonEscapeValid(allocator, clean);
+}
+
+pub const EscapedText = struct { slice: []const u8, owned: bool };
+
+pub fn jsonEscapeOrEmpty(allocator: std.mem.Allocator, text: []const u8) EscapedText {
+    const s = jsonEscape(allocator, text) catch return .{ .slice = "\"\"", .owned = false };
+    return .{ .slice = s, .owned = true };
 }
 
 fn jsonEscapeValid(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
@@ -506,64 +380,36 @@ fn jsonEscapeValid(allocator: std.mem.Allocator, input: []const u8) ![]const u8 
     return result.toOwnedSlice(allocator);
 }
 
-test "EVERY JSON string escaper survives bytes that are not valid UTF-8" {
-    // Class guard over the three escapers (OpenAI/Anthropic, Responses, the prompt
-    // render): one passing bytes through loses a whole reply.
-    const a = std.testing.allocator;
-    const cases = [_][]const u8{
-        "near\xe8\x91\xe4\xb8\x89 in", // 3-byte lead, one continuation, then another lead
-        "\xff\xfe", // never-valid lead bytes
-        "tail\xf0\x9f", // first half of a 4-byte emoji, cut by max_tokens
-    };
-    for (cases) |bad| {
-        const a1 = try jsonEscape(a, bad);
-        defer a.free(a1);
-        try std.testing.expect(std.unicode.utf8ValidateSlice(a1));
-
-        const a2 = try responses_mod.jsonEscape(a, bad);
-        defer a.free(a2);
-        try std.testing.expect(std.unicode.utf8ValidateSlice(a2));
-
-        var buf = std.ArrayList(u8).empty;
-        defer buf.deinit(a);
-        try json_text.appendJsonString(a, &buf, bad);
-        try std.testing.expect(std.unicode.utf8ValidateSlice(buf.items));
-    }
-    // Valid input is passed through byte for byte.
-    const good = try jsonEscape(a, "héllo \u{1F600}");
-    defer a.free(good);
-    try std.testing.expectEqualStrings("\"héllo \u{1F600}\"", good);
+test "ipIsLoopback exempts local addresses only" {
+    // IPv4 loopback (whole 127.0.0.0/8) is exempt; a LAN address is not.
+    try std.testing.expect(ipIsLoopback(.{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } }));
+    try std.testing.expect(ipIsLoopback(.{ .ip4 = .{ .bytes = .{ 127, 3, 2, 1 }, .port = 0 } }));
+    try std.testing.expect(!ipIsLoopback(.{ .ip4 = .{ .bytes = .{ 192, 168, 1, 42 }, .port = 0 } }));
+    try std.testing.expect(!ipIsLoopback(.{ .ip4 = .{ .bytes = .{ 10, 0, 0, 5 }, .port = 0 } }));
+    // IPv6 ::1 is exempt; a routable v6 address is not.
+    try std.testing.expect(ipIsLoopback(.{ .ip6 = .{ .bytes = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, .port = 0 } }));
+    // IPv4-mapped loopback ::ffff:127.0.0.1
+    try std.testing.expect(ipIsLoopback(.{ .ip6 = .{ .bytes = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1 }, .port = 0 } }));
+    try std.testing.expect(!ipIsLoopback(.{ .ip6 = .{ .bytes = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, .port = 0 } }));
 }
 
 test "debug body log bounds BINARY but never truncates text (multipart PNG class)" {
-    // `/v1/images/edits` is the first binary body we serve. `logHttpBody` dumped
-    // whatever it got verbatim, so at --log-level debug one image upload wrote
-    // raw PNG bytes into the log — and a body near the 64 MB request cap blew
-    // straight through the 32 MB rotation, taking the post-mortem file with it.
-    //
-    // Text bodies must stay WHOLE: reading a full request body out of the debug
-    // log is the documented way to reproduce a tool-calling bug.
     try testing.expect(bodyIsText("{\"model\":\"x\",\"prompt\":\"hi\"}"));
     try testing.expect(bodyIsText("multi\nline\twith\r\nwhitespace"));
     try testing.expect(bodyIsText("utf8 stays text: é ✓ 🎉")); // multibyte, not control
     try testing.expect(!bodyIsText("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"));
-    // The real shape: text multipart framing wrapped around a binary payload.
     try testing.expect(!bodyIsText("--B\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\n\x89PNG\x00\x01\r\n--B--"));
 
-    // A binary preview is bounded AND strictly printable ASCII.
     var buf: [64]u8 = undefined;
     const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\xffbinary tail";
     const p = bodyPreview(&buf, png);
     try testing.expect(p.len <= buf.len);
     for (p) |c| try testing.expect(c == '\n' or c == '\r' or c == '\t' or (c >= 0x20 and c < 0x7f));
 
-    // Larger than the sink → truncated, never streamed.
-    const big = try testing.allocator.alloc(u8, 1024 * 1024);
-    defer testing.allocator.free(big);
+    const big = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(big);
     @memset(big, 0);
     try testing.expectEqual(@as(usize, buf.len), bodyPreview(&buf, big).len);
-    // The cap is the SMALLER of the caller's buffer and the byte limit, so a
-    // generous buffer can't reintroduce the megabyte dump.
     var huge: [BODY_LOG_LIMIT * 2]u8 = undefined;
     try testing.expectEqual(@as(usize, BODY_LOG_LIMIT), bodyPreview(&huge, big).len);
 }
@@ -595,6 +441,24 @@ test "jsonEscape empty string" {
     const result = try jsonEscape(allocator, "");
     defer allocator.free(result);
     try testing.expectEqualStrings("\"\"", result);
+}
+
+test "jsonEscapeOrEmpty: escaping an empty string is OWNED (leak class 2026-07-19)" {
+    // Regression: escaping "" produces an allocated "\"\"", which must be
+    // flagged `owned = true` so the caller frees it. An earlier `eql(s, "\"\"")`
+    // check confused a freshly-allocated empty escape with the static fallback,
+    // leaking 2 bytes on every all-reasoning response.
+    const a = std.testing.allocator;
+    const empty = jsonEscapeOrEmpty(a, "");
+    try std.testing.expect(empty.owned);
+    try std.testing.expectEqualStrings("\"\"", empty.slice);
+    a.free(empty.slice);
+
+    // OOM path must still fall back to the static "\"\"" with owned = false.
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    const oom = jsonEscapeOrEmpty(failing.allocator(), "anything");
+    try std.testing.expect(!oom.owned);
+    try std.testing.expectEqualStrings("\"\"", oom.slice);
 }
 
 test "resolveBind: the port is the flag's, else the settings file's, else 12345" {
@@ -647,6 +511,25 @@ test "bindAddress: garbage is refused by name" {
     try std.testing.expectEqualStrings("invalid --host '999.1.2.3'", startupRefusal(error.InvalidHost, "999.1.2.3", 80, &buf).?);
 }
 
+test "chat page URL: a wildcard bind is opened through loopback" {
+    const t = std.testing;
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("http://127.0.0.1:12345/", chatPageUrl(&buf, "127.0.0.1", 12345));
+    try t.expectEqualStrings("http://127.0.0.1:8080/", chatPageUrl(&buf, "0.0.0.0", 8080));
+    try t.expectEqualStrings("http://localhost:1/", chatPageUrl(&buf, "localhost", 1));
+    try t.expectEqualStrings("http://192.168.1.5:18800/", chatPageUrl(&buf, "192.168.1.5", 18800));
+}
+
+test "the debug log redacts api_key and key query values and keeps the rest" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("/metrics", redactQueryKeys(&buf, "/metrics"));
+    try std.testing.expectEqualStrings("/metrics?api_key=***", redactQueryKeys(&buf, "/metrics?api_key=s3cret"));
+    try std.testing.expectEqualStrings("/m?a=1&key=***&b=2", redactQueryKeys(&buf, "/m?a=1&key=abc&b=2"));
+    try std.testing.expectEqualStrings("/m?api_key=***&key=***", redactQueryKeys(&buf, "/m?api_key=x&key=y"));
+    try std.testing.expectEqualStrings("/m?apikey=1&flag", redactQueryKeys(&buf, "/m?apikey=1&flag"));
+    try std.testing.expectEqualStrings("/m?", redactQueryKeys(&buf, "/m?" ++ "a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&" ++ "key=zzzz"));
+}
+
 test "an error envelope is the same bytes in every frame and API" {
     const a = testing.allocator;
     const e = ErrorEnvelope.of("429 Too Many Requests", .{ .openai = "rate_limit", .anthropic = "rate_limit_error" }, "slow \"down\"", 429);
@@ -668,4 +551,26 @@ test "an error envelope is the same bytes in every frame and API" {
     const class = try refused.body(a, .anthropic);
     defer a.free(class);
     try testing.expectEqualStrings("{\"type\":\"error\",\"error\":{\"type\":\"not_found_error\",\"message\":\"gone\"}}", class);
+}
+
+test "http.jsonEscape and json_text survive bytes that are not valid UTF-8" {
+    const a = std.testing.allocator;
+    const cases = [_][]const u8{
+        "near\xe8\x91\xe4\xb8\x89 in",
+        "\xff\xfe",
+        "tail\xf0\x9f",
+    };
+    for (cases) |bad| {
+        const a1 = try jsonEscape(a, bad);
+        defer a.free(a1);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(a1));
+
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(a);
+        try json_text.appendJsonString(a, &buf, bad);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(buf.items));
+    }
+    const good = try jsonEscape(a, "héllo \u{1F600}");
+    defer a.free(good);
+    try std.testing.expectEqualStrings("\"héllo \u{1F600}\"", good);
 }

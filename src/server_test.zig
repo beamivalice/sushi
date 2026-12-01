@@ -20,7 +20,14 @@ const streaming_budget = @import("streaming_budget.zig");
 const model_mod = @import("model.zig");
 const trunk = @import("trunk.zig");
 const http = @import("http.zig");
+const http_head = @import("http_head.zig");
+const instr = @import("metrics.zig");
+const update_mod = @import("update.zig");
+const request_model = @import("request_model.zig");
+const anthropic_mod = @import("anthropic.zig");
+const chat_completions = @import("chat_completions.zig");
 const ModelRegistry = @import("model_registry.zig").ModelRegistry;
+const LoadedModel = @import("model_registry.zig").LoadedModel;
 const nowMsMonotonic = @import("io_util.zig").nowMsMonotonic;
 
 const io = std.testing.io;
@@ -288,8 +295,8 @@ const SharedServer = struct {
             .prefix_cache_capacity = server_state.prefix_cache_capacity,
             .prefix_cache_ram_enabled = server_state.prefix_cache_ram_enabled,
             .prefix_cache_mem_bytes = server_state.prefix_cache_mem_bytes,
-            .prefix_cache_mem_resolver = server.prefixCacheMemForLoad,
-            .prefix_cache_disk_resolver = server.prefixCacheDiskForLoad,
+            .prefix_cache_mem_resolver = bills.prefixCacheMemForLoad,
+            .prefix_cache_disk_resolver = bills.prefixCacheDiskForLoad,
             .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
             .ssm_checkpoint_stride = server_state.ssm_checkpoint_stride,
             .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
@@ -598,8 +605,8 @@ fn withServer(tmp: *testing.TmpDir, ssd_budget_gb: ?u32, max_concurrent: u32, ne
         .prefix_cache_capacity = server_state.prefix_cache_capacity,
         .prefix_cache_ram_enabled = server_state.prefix_cache_ram_enabled,
         .prefix_cache_mem_bytes = server_state.prefix_cache_mem_bytes,
-        .prefix_cache_mem_resolver = server.prefixCacheMemForLoad,
-        .prefix_cache_disk_resolver = server.prefixCacheDiskForLoad,
+        .prefix_cache_mem_resolver = bills.prefixCacheMemForLoad,
+        .prefix_cache_disk_resolver = bills.prefixCacheDiskForLoad,
         .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
         .ssm_checkpoint_stride = server_state.ssm_checkpoint_stride,
         .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
@@ -4225,4 +4232,780 @@ test "server: GET /v1/models/load-preview previews co-residence, unload, pinned 
 test "server: shared server tears down cleanly before later modules" {
     SharedServer.stop();
     try testing.expect(!SharedServer.active);
+}
+
+// ─── Wire routing and cross-surface integration tests ─────────────────────
+
+const Conn = http_conn.Conn;
+const responseBody = http.responseBody;
+
+fn statusLineOf(reply: []const u8) []const u8 {
+    return reply[0..@min(reply.len, std.mem.indexOf(u8, reply, "\r\n") orelse reply.len)];
+}
+
+/// One raw request through `handleConnection` from a loopback peer, over a
+/// socketpair against an empty registry; returns the raw response (caller frees).
+pub fn serveOneForTest(raw_req: []const u8) ![]u8 {
+    return serveSplitForTest(raw_req, "");
+}
+
+/// `serveOneForTest` with the request sent in two parts: `rest` goes out once `head` has been answered with
+/// `100 Continue` (when it asks for one), as a client holding its body back does.
+pub fn serveSplitForTest(head: []const u8, rest: []const u8) ![]u8 {
+    const reg = try ModelRegistry.init(std.testing.allocator, std.testing.io, null, 1, 0, null);
+    defer reg.deinit();
+    reg.settings_path = "/nonexistent/sushi-test/model-settings.json";
+    return serveWithRegistryForTest(reg, head, rest);
+}
+
+/// `serveSplitForTest` with `reg` as the server's registry; null serves a server that has none yet.
+fn serveWithRegistryForTest(reg: ?*ModelRegistry, head: []const u8, rest: []const u8) ![]u8 {
+    const a = std.testing.allocator;
+    const prev_registry = server_state.global_registry;
+    defer server_state.global_registry = prev_registry;
+    server_state.global_registry = reg;
+
+    var sv: [2]std.posix.fd_t = undefined;
+    if (std.c.socketpair(1, 1, 0, &sv) != 0) return error.SocketPairFailed; // AF_UNIX, SOCK_STREAM
+    var client_open = true;
+    defer if (client_open) {
+        _ = std.c.close(sv[1]);
+    };
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = .loopback(0) } } }, std.testing.io);
+    if (std.c.write(sv[1], head.ptr, head.len) != @as(isize, @intCast(head.len))) return error.WriteFailed;
+    const server_th = try std.Thread.spawn(.{}, struct {
+        fn run(c: *Conn) void {
+            server.handleConnection(std.testing.allocator, c) catch {};
+            c.close();
+        }
+    }.run, .{&conn});
+
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(a);
+    var buf: [16 * 1024]u8 = undefined;
+    const interim = "HTTP/1.1 100 Continue\r\n\r\n";
+    while (rest.len > 0) {
+        const n = std.c.read(sv[1], &buf, buf.len);
+        if (n <= 0) break;
+        try out.appendSlice(a, buf[0..@intCast(n)]);
+        if (std.mem.indexOf(u8, out.items, interim) != null or std.mem.startsWith(u8, out.items, "HTTP/1.1 4")) break;
+    }
+    if (rest.len > 0 and std.c.write(sv[1], rest.ptr, rest.len) != @as(isize, @intCast(rest.len))) return error.WriteFailed;
+    while (true) {
+        const n = std.c.read(sv[1], &buf, buf.len);
+        if (n <= 0) break;
+        try out.appendSlice(a, buf[0..@intCast(n)]);
+    }
+    // The client closes first, as a finished one does, so the server's close need not linger.
+    _ = std.c.close(sv[1]);
+    client_open = false;
+    server_th.join();
+    return out.toOwnedSlice(a);
+}
+
+test "request size limit: content-length and chunked bodies use the current limit" {
+    const t = std.testing;
+    const previous = server_state.max_request_bytes.swap(256, .monotonic);
+    defer server_state.max_request_bytes.store(previous, .monotonic);
+    const body: [256]u8 = @splat(' ');
+    for ([_]bool{ false, true }) |chunked| {
+        const raw_req = if (chunked)
+            try std.fmt.allocPrint(t.allocator, "GET /health HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n100\r\n{s}\r\n0\r\n\r\n", .{body})
+        else
+            try std.fmt.allocPrint(t.allocator, "GET /health HTTP/1.1\r\nContent-Length: 256\r\n\r\n{s}", .{body});
+        defer t.allocator.free(raw_req);
+        const size = std.mem.indexOf(u8, raw_req, "\r\n\r\n").? + 4 + body.len;
+        server_state.max_request_bytes.store(size - 1, .monotonic);
+        const rejected = try serveOneForTest(raw_req);
+        defer t.allocator.free(rejected);
+        try t.expect(std.mem.startsWith(u8, rejected, "HTTP/1.1 413 "));
+        try t.expect(std.mem.indexOf(u8, rejected, "limit (server.max_request_mb)") != null);
+        server_state.max_request_bytes.store(size, .monotonic);
+        const accepted = try serveOneForTest(raw_req);
+        defer t.allocator.free(accepted);
+        try t.expect(std.mem.startsWith(u8, accepted, "HTTP/1.1 200 "));
+    }
+}
+
+test "chat page: GET / and GET /chat serve the embedded page as HTML" {
+    const t = std.testing;
+    for ([_][]const u8{ "/", "/chat", "/?utm=x" }) |path| {
+        const raw_req = try std.fmt.allocPrint(t.allocator, "GET {s} HTTP/1.1\r\nHost: localhost\r\n\r\n", .{path});
+        defer t.allocator.free(raw_req);
+        const response = try serveOneForTest(raw_req);
+        defer t.allocator.free(response);
+        try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 200 OK\r\n"));
+        try t.expect(std.mem.indexOf(u8, response, "\r\nContent-Type: text/html; charset=utf-8\r\n") != null);
+        try t.expectEqualStrings(@embedFile("webui/index.html"), responseBody(response));
+    }
+}
+
+test "dashboard page: GET /dashboard and GET /downloads serve the same embedded page as HTML" {
+    const t = std.testing;
+    for ([_][]const u8{ "/dashboard", "/dashboard?x=1", "/downloads" }) |path| {
+        const raw_req = try std.fmt.allocPrint(t.allocator, "GET {s} HTTP/1.1\r\nHost: localhost\r\n\r\n", .{path});
+        defer t.allocator.free(raw_req);
+        const response = try serveOneForTest(raw_req);
+        defer t.allocator.free(response);
+        try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 200 OK\r\n"));
+        try t.expect(std.mem.indexOf(u8, response, "\r\nContent-Type: text/html; charset=utf-8\r\n") != null);
+        try t.expectEqualStrings(@embedFile("webui/index.html"), responseBody(response));
+    }
+}
+
+test "dashboard page: every other method is a 405 and /dashboard/x is not the page" {
+    const t = std.testing;
+    for ([_][]const u8{ "POST", "PUT", "DELETE", "PATCH" }) |method| {
+        const raw_req = try std.fmt.allocPrint(t.allocator, "{s} /dashboard HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{{}}", .{method});
+        defer t.allocator.free(raw_req);
+        const response = try serveOneForTest(raw_req);
+        defer t.allocator.free(response);
+        try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 405 Method Not Allowed\r\n"));
+    }
+    const response = try serveOneForTest("GET /dashboard/x HTTP/1.1\r\n\r\n");
+    defer t.allocator.free(response);
+    try t.expect(!std.mem.startsWith(u8, response, "HTTP/1.1 200 OK\r\n"));
+}
+
+test "dashboard page: --api-key leaves the page open and keeps the metrics feed behind the key" {
+    const t = std.testing;
+    const prev_key = server_state.g_api_key;
+    const prev_strict = server_state.g_api_key_strict;
+    defer {
+        server_state.g_api_key = prev_key;
+        server_state.g_api_key_strict = prev_strict;
+    }
+    server_state.g_api_key = "s3cret";
+    server_state.g_api_key_strict = true;
+    const Case = struct { request: []const u8, status: []const u8 };
+    for ([_]Case{
+        .{ .request = "GET /dashboard HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 200 OK\r\n" },
+        .{ .request = "POST /dashboard HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 401 Unauthorized\r\n" },
+        .{ .request = "GET /metrics.json HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 401 Unauthorized\r\n" },
+    }) |c| {
+        const response = try serveOneForTest(c.request);
+        defer t.allocator.free(response);
+        try t.expect(std.mem.startsWith(u8, response, c.status));
+    }
+}
+
+test "metrics enable: any other method is a 405 and leaves metrics off" {
+    const t = std.testing;
+    instr.process = .{};
+    defer instr.process = .{};
+    for ([_][]const u8{ "GET", "PUT", "DELETE" }) |method| {
+        const raw_req = try std.fmt.allocPrint(t.allocator, "{s} /metrics/enable HTTP/1.1\r\n\r\n", .{method});
+        defer t.allocator.free(raw_req);
+        const response = try serveOneForTest(raw_req);
+        defer t.allocator.free(response);
+        try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 405 "));
+    }
+    try t.expect(instr.current() == null);
+}
+
+test "metrics enable: --api-key binds the route, and a foreign Origin is refused before it acts" {
+    const t = std.testing;
+    instr.process = .{};
+    defer instr.process = .{};
+    const prev_key = server_state.g_api_key;
+    const prev_strict = server_state.g_api_key_strict;
+    const old_host = server_state.listen_host;
+    const old_port = server_state.listen_port;
+    defer {
+        server_state.g_api_key = prev_key;
+        server_state.g_api_key_strict = prev_strict;
+        server_state.listen_host = old_host;
+        server_state.listen_port = old_port;
+    }
+    server_state.g_api_key = "s3cret";
+    server_state.g_api_key_strict = true;
+    server_state.listen_host = "127.0.0.1";
+    server_state.listen_port = 12345;
+    const keyless = try serveOneForTest("POST /metrics/enable HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+    defer t.allocator.free(keyless);
+    try t.expect(std.mem.startsWith(u8, keyless, "HTTP/1.1 401 "));
+    const wrong = try serveOneForTest("POST /metrics/enable HTTP/1.1\r\nAuthorization: Bearer nope\r\nContent-Length: 0\r\n\r\n");
+    defer t.allocator.free(wrong);
+    try t.expect(std.mem.startsWith(u8, wrong, "HTTP/1.1 401 "));
+    try t.expect(instr.current() == null);
+
+    const foreign = try serveOneForTest("POST /metrics/enable HTTP/1.1\r\nAuthorization: Bearer s3cret\r\nOrigin: http://evil.test\r\nContent-Length: 0\r\n\r\n");
+    defer t.allocator.free(foreign);
+    try t.expect(std.mem.startsWith(u8, foreign, "HTTP/1.1 403 "));
+    try t.expect(instr.current() == null);
+
+    const ok = try serveOneForTest("POST /metrics/enable HTTP/1.1\r\nAuthorization: Bearer s3cret\r\nOrigin: http://localhost:12345\r\nContent-Length: 0\r\n\r\n");
+    defer t.allocator.free(ok);
+    try t.expect(std.mem.startsWith(u8, ok, "HTTP/1.1 200 OK\r\n"));
+    try t.expect(instr.current() != null);
+}
+
+test "routes: a wrong method is a 405 with Allow, HEAD is a GET without its body, an unserved sub-path says so" {
+    const t = std.testing;
+    const Case = struct { request: []const u8, status: []const u8, has: []const u8 };
+    for ([_]Case{
+        .{ .request = "PUT /v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}", .status = "HTTP/1.1 405 ", .has = "Allow: POST\r\n" },
+        .{ .request = "GET /v1/chat/completions HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 405 ", .has = "Allow: POST\r\n" },
+        .{ .request = "POST /health HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}", .status = "HTTP/1.1 405 ", .has = "Allow: GET, HEAD\r\n" },
+        .{ .request = "HEAD /v1/chat/completions HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 405 ", .has = "Allow: POST\r\n" },
+        .{ .request = "HEAD /health HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 200 OK\r\n", .has = "Content-Length: 15\r\n" },
+        .{ .request = "GET /v1/models/no-such HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 404 ", .has = "Unknown model id" },
+        .{ .request = "GET /v1/responses/resp_1/input_items HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 404 ", .has = "sub-resource is not supported" },
+    }) |c| {
+        const response = try serveOneForTest(c.request);
+        defer t.allocator.free(response);
+        errdefer std.debug.print("\n{s}\n", .{response});
+        try t.expect(std.mem.startsWith(u8, response, c.status));
+        try t.expect(std.mem.indexOf(u8, response, c.has) != null);
+        if (std.mem.startsWith(u8, c.request, "HEAD")) try t.expectEqual(@as(usize, 0), responseBody(response).len);
+    }
+}
+
+test "chat page: another method on the page paths is refused before any model resolves" {
+    const t = std.testing;
+    const response = try serveOneForTest("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}");
+    defer t.allocator.free(response);
+    try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 405 Method Not Allowed\r\n"));
+}
+
+test "chat page: the API routes beside it answer as before" {
+    const t = std.testing;
+    const Case = struct { request: []const u8, body: []const u8 };
+    for ([_]Case{
+        .{ .request = "GET /health HTTP/1.1\r\n\r\n", .body = "{\"status\":\"ok\"}" },
+        .{ .request = "GET /v1/models HTTP/1.1\r\n\r\n", .body = "{\"object\":\"list\",\"data\":[]}" },
+    }) |c| {
+        const response = try serveOneForTest(c.request);
+        defer t.allocator.free(response);
+        try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 200 OK\r\n"));
+        try t.expectEqualStrings(c.body, responseBody(response));
+    }
+    // Only the two exact paths are the page.
+    for ([_][]const u8{ "GET /index.html HTTP/1.1\r\n\r\n", "GET /chat/x HTTP/1.1\r\n\r\n" }) |raw_req| {
+        const response = try serveOneForTest(raw_req);
+        defer t.allocator.free(response);
+        try t.expect(!std.mem.startsWith(u8, response, "HTTP/1.1 200 OK\r\n"));
+    }
+}
+
+test "chat page: --api-key leaves the page open and keeps the API behind the key" {
+    const t = std.testing;
+    const prev_key = server_state.g_api_key;
+    const prev_strict = server_state.g_api_key_strict;
+    defer {
+        server_state.g_api_key = prev_key;
+        server_state.g_api_key_strict = prev_strict;
+    }
+    // Strict so the loopback test peer is gated like a network one.
+    server_state.g_api_key = "s3cret";
+    server_state.g_api_key_strict = true;
+    const Case = struct { request: []const u8, status: []const u8 };
+    for ([_]Case{
+        .{ .request = "GET / HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 200 OK\r\n" },
+        .{ .request = "GET /chat HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 200 OK\r\n" },
+        .{ .request = "POST / HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 401 Unauthorized\r\n" },
+        .{ .request = "GET /v1/models HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 401 Unauthorized\r\n" },
+        .{ .request = "GET /v1/models HTTP/1.1\r\nAuthorization: Bearer s3cret\r\n\r\n", .status = "HTTP/1.1 200 OK\r\n" },
+    }) |c| {
+        const response = try serveOneForTest(c.request);
+        defer t.allocator.free(response);
+        try t.expect(std.mem.startsWith(u8, response, c.status));
+    }
+    // The key is refused in each API's own error envelope; the scheme word is any case.
+    const messages_401 = try serveOneForTest("POST /v1/messages HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
+    defer t.allocator.free(messages_401);
+    try t.expect(std.mem.startsWith(u8, responseBody(messages_401), "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\""));
+    const lower = try serveOneForTest("GET /v1/models HTTP/1.1\r\nAuthorization: bearer s3cret\r\n\r\n");
+    defer t.allocator.free(lower);
+    try t.expect(std.mem.startsWith(u8, lower, "HTTP/1.1 200 OK\r\n"));
+}
+
+test "self-update: /v1/update refuses by name over the wire and never shuts the server down" {
+    const t = std.testing;
+    const prev_key = server_state.g_api_key;
+    const old_port = server_state.listen_port;
+    defer {
+        server_state.g_api_key = prev_key;
+        server_state.listen_port = old_port;
+    }
+    // The Origin cases name this port; a server test earlier in the binary leaves its own bound port behind.
+    server_state.listen_port = 12345;
+    // A test binary is no release install, in a checkout's cache or a gate's outside one: refused by the reason its
+    // place gives, before asking whether a release is newer.
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var why_buf: [512]u8 = undefined;
+    const install = update_mod.selfInstallRefusal(t.io, &path_buf, &why_buf) orelse return error.TestBinaryIsAnInstall;
+    const Case = struct { request: []const u8, status: []const u8, says: []const u8 };
+    for ([_]Case{
+        .{ .request = "GET /v1/update HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 405 ", .says = "POST only" },
+        .{ .request = "POST /v1/update HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 403 ", .says = "no Origin" },
+        .{ .request = "POST /v1/update HTTP/1.1\r\nOrigin: http://evil.test\r\n\r\n", .status = "HTTP/1.1 403 ", .says = "Origin" },
+        .{ .request = "POST /v1/update HTTP/1.1\r\nOrigin: http://localhost:12345\r\n\r\n", .status = "HTTP/1.1 409 ", .says = install },
+    }) |c| {
+        const response = try serveOneForTest(c.request);
+        defer t.allocator.free(response);
+        try t.expect(std.mem.startsWith(u8, response, c.status));
+        try t.expect(std.mem.indexOf(u8, responseBody(response), c.says) != null);
+    }
+    // The key binds this route from loopback too: loopback is otherwise exempt.
+    server_state.g_api_key = "s3cret";
+    const keyless = try serveOneForTest("POST /v1/update HTTP/1.1\r\nOrigin: http://localhost:12345\r\n\r\n");
+    defer t.allocator.free(keyless);
+    try t.expect(std.mem.startsWith(u8, keyless, "HTTP/1.1 401 "));
+    try t.expect(!update_mod.relaunch_requested.load(.acquire));
+    try t.expect(!server_state.shutdown_requested.load(.acquire));
+}
+
+test "cross-origin policy: the routes answer 403 over the wire before any model resolves" {
+    const t = std.testing;
+    const old_host = server_state.listen_host;
+    const old_port = server_state.listen_port;
+    defer {
+        server_state.listen_host = old_host;
+        server_state.listen_port = old_port;
+    }
+    server_state.listen_host = "127.0.0.1";
+    server_state.listen_port = 12345;
+    const Case = struct { request: []const u8, status: []const u8 };
+    for ([_]Case{
+        .{ .request = "POST /v1/load-model HTTP/1.1\r\nOrigin: http://evil.test\r\nContent-Length: 2\r\n\r\n{}", .status = "HTTP/1.1 403 " },
+        .{ .request = "POST /v1/unload-model HTTP/1.1\r\nOrigin: http://evil.test\r\nContent-Length: 2\r\n\r\n{}", .status = "HTTP/1.1 403 " },
+        .{ .request = "POST /v1/slots/cancel HTTP/1.1\r\nOrigin: http://evil.test\r\nContent-Length: 10\r\n\r\n{\"id\":123}", .status = "HTTP/1.1 403 " },
+        .{ .request = "POST /v1/models/rescan HTTP/1.1\r\nOrigin: http://evil.test\r\n\r\n", .status = "HTTP/1.1 403 " },
+        .{ .request = "GET /v1/responses HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: http://evil.test\r\n\r\n", .status = "HTTP/1.1 403 " },
+        .{ .request = "POST /v1/models/rescan HTTP/1.1\r\nOrigin: http://localhost:12345\r\n\r\n", .status = "HTTP/1.1 200 " },
+        .{ .request = "POST /v1/models/rescan HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 200 " },
+    }) |c| {
+        const response = try serveOneForTest(c.request);
+        defer t.allocator.free(response);
+        try t.expect(std.mem.startsWith(u8, response, c.status));
+    }
+    server_state.listen_host = "0.0.0.0";
+    for ([_]Case{
+        .{ .request = "POST /v1/models/rescan HTTP/1.1\r\nHost: 192.168.1.5:12345\r\nOrigin: http://192.168.1.5:12345\r\n\r\n", .status = "HTTP/1.1 200 " },
+        .{ .request = "POST /v1/models/rescan HTTP/1.1\r\nHost: 192.168.1.5:12345\r\nOrigin: http://evil.test:12345\r\n\r\n", .status = "HTTP/1.1 403 " },
+        .{ .request = "POST /v1/models/rescan HTTP/1.1\r\nHost: evil.test:12345\r\nOrigin: http://evil.test:12345\r\n\r\n", .status = "HTTP/1.1 403 " },
+        .{ .request = "POST /v1/models/rescan HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nOrigin: http://127.0.0.1:12345\r\n\r\n", .status = "HTTP/1.1 200 " },
+        .{ .request = "POST /v1/models/rescan HTTP/1.1\r\nOrigin: http://192.168.1.5:12345\r\n\r\n", .status = "HTTP/1.1 403 " },
+    }) |c| {
+        const response = try serveOneForTest(c.request);
+        defer t.allocator.free(response);
+        try t.expect(std.mem.startsWith(u8, response, c.status));
+    }
+}
+
+test "downloads: the routes refuse a bad request by name before any model resolves" {
+    const t = std.testing;
+    const Case = struct { request: []const u8, status: []const u8, says: []const u8 };
+    for ([_]Case{
+        .{ .request = "POST /v1/downloads HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}", .status = "HTTP/1.1 400 ", .says = "Send {" },
+        .{ .request = "POST /v1/downloads HTTP/1.1\r\nContent-Length: 21\r\n\r\n{\"repo\":\"other/Pack\"}", .status = "HTTP/1.1 400 ", .says = "org beamster only" },
+        .{ .request = "POST /v1/downloads/cancel HTTP/1.1\r\nContent-Length: 24\r\n\r\n{\"repo\":\"beamster/None\"}", .status = "HTTP/1.1 404 ", .says = "queued or running" },
+        .{ .request = "POST /v1/downloads HTTP/1.1\r\nContent-Length: 22\r\n\r\n{\"repo\":\"beamster/..\"}", .status = "HTTP/1.1 400 ", .says = "org beamster only" },
+        .{ .request = "POST /v1/downloads HTTP/1.1\r\nContent-Length: 30\r\n\r\n{\"repo\":\"beamster/Not-A-Pack\"}", .status = "HTTP/1.1 404 ", .says = "published Sushi pack" },
+        .{ .request = "DELETE /v1/downloads HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 405 ", .says = "GET" },
+        .{ .request = "GET /v1/downloads/cancel HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 405 ", .says = "POST" },
+    }) |c| {
+        const response = try serveOneForTest(c.request);
+        defer t.allocator.free(response);
+        try t.expect(std.mem.startsWith(u8, response, c.status));
+        try t.expect(std.mem.indexOf(u8, responseBody(response), c.says) != null);
+    }
+}
+
+test "slots: cancel route validates request and method" {
+    const t = std.testing;
+    const Case = struct { request: []const u8, status: []const u8, says: []const u8 };
+    for ([_]Case{
+        .{ .request = "GET /v1/slots/cancel HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 405 ", .says = "POST only" },
+        .{ .request = "POST /v1/slots/cancel HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}", .status = "HTTP/1.1 400 ", .says = "Send {\\\"id\\\": <request_id>}" },
+        .{ .request = "POST /v1/slots/cancel HTTP/1.1\r\nContent-Length: 12\r\n\r\n{\"id\":\"bad\"}", .status = "HTTP/1.1 400 ", .says = "Send {\\\"id\\\": <request_id>}" },
+    }) |c| {
+        const response = try serveOneForTest(c.request);
+        defer t.allocator.free(response);
+        try t.expect(std.mem.startsWith(u8, response, c.status));
+        try t.expect(std.mem.indexOf(u8, responseBody(response), c.says) != null);
+    }
+}
+
+test "readRequest: a Content-Length that wraps the size sum is a 413" {
+    const response = try serveOneForTest("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n{}");
+    defer std.testing.allocator.free(response);
+    try std.testing.expect(std.mem.startsWith(u8, response, "HTTP/1.1 413"));
+}
+
+test "count_tokens: routed like /v1/messages, with Anthropic-shaped refusals, behind the key" {
+    const t = std.testing;
+    try t.expect(http_conn.routeExists("/v1/messages/count_tokens"));
+    try t.expect(http_conn.isTextGenRoute("POST", "/v1/messages/count_tokens"));
+    try t.expectEqual(http.Api.anthropic, http.apiOfPath("/v1/messages/count_tokens"));
+
+    const prev_key = server_state.g_api_key;
+    const prev_strict = server_state.g_api_key_strict;
+    defer {
+        server_state.g_api_key = prev_key;
+        server_state.g_api_key_strict = prev_strict;
+    }
+    server_state.g_api_key = "s3cret";
+    server_state.g_api_key_strict = true;
+    const keyless = try serveOneForTest("POST /v1/messages/count_tokens?beta=true HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
+    defer t.allocator.free(keyless);
+    try t.expect(std.mem.startsWith(u8, keyless, "HTTP/1.1 401 "));
+}
+
+test "request framing: a chunked body is decoded and routed like its Content-Length twin" {
+    const t = std.testing;
+    const chunked = "POST /v1/downloads HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n" ++
+        "6\r\n{\"repo\r\n8\r\n\":\"other\r\n7\r\n/Pack\"}\r\n0\r\n\r\n";
+    const response = try serveOneForTest(chunked);
+    defer t.allocator.free(response);
+    try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 400 "));
+    try t.expect(std.mem.indexOf(u8, responseBody(response), "org beamster only") != null);
+
+    // A coding the server does not implement before `chunked` is a 501; one that leaves the body unframed a 400.
+    const gzip = try serveOneForTest("POST /v1/downloads HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n");
+    defer t.allocator.free(gzip);
+    try t.expect(std.mem.startsWith(u8, gzip, "HTTP/1.1 501 "));
+    const bare = try serveOneForTest("POST /v1/downloads HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n");
+    defer t.allocator.free(bare);
+    try t.expect(std.mem.startsWith(u8, bare, "HTTP/1.1 400 "));
+    const garbled = try serveOneForTest("POST /v1/downloads HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nnot-hex\r\n");
+    defer t.allocator.free(garbled);
+    try t.expect(std.mem.startsWith(u8, garbled, "HTTP/1.1 400 "));
+}
+
+test "request framing: Expect 100-continue is answered before the body is read" {
+    const t = std.testing;
+    const body = "{\"repo\":\"other/Pack\"}";
+    const sized = try serveSplitForTest("POST /v1/downloads HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 21\r\n\r\n", body);
+    defer t.allocator.free(sized);
+    try t.expect(std.mem.startsWith(u8, sized, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 400 "));
+    try t.expect(std.mem.indexOf(u8, responseBody(sized["HTTP/1.1 100 Continue\r\n\r\n".len..]), "org beamster only") != null);
+
+    const chunked = try serveSplitForTest("POST /v1/downloads HTTP/1.1\r\nexpect: 100-Continue\r\nTransfer-Encoding: chunked\r\n\r\n", "15\r\n" ++ body ++ "\r\n0\r\n\r\n");
+    defer t.allocator.free(chunked);
+    try t.expect(std.mem.startsWith(u8, chunked, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 400 "));
+
+    const other = try serveSplitForTest("POST /v1/downloads HTTP/1.1\r\nExpect: 200-ok\r\nContent-Length: 21\r\n\r\n", body);
+    defer t.allocator.free(other);
+    try t.expect(std.mem.startsWith(u8, other, "HTTP/1.1 417 "));
+}
+
+test "every response says Connection: close, because the server closes after one request" {
+    const t = std.testing;
+    for ([_][]const u8{
+        "GET /health HTTP/1.1\r\n\r\n",
+        "GET /v1/models HTTP/1.1\r\n\r\n",
+        "GET /nope HTTP/1.1\r\n\r\n",
+        "POST /v1/downloads HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
+        "OPTIONS /v1/models HTTP/1.1\r\n\r\n",
+        "POST /v1/downloads HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+    }) |raw_req| {
+        const response = try serveOneForTest(raw_req);
+        defer t.allocator.free(response);
+        const head = response[0 .. std.mem.indexOf(u8, response, "\r\n\r\n") orelse response.len];
+        try t.expect(std.mem.indexOf(u8, head, "\r\nConnection: close") != null);
+    }
+}
+
+/// Whether `response` carries Anthropic's error envelope.
+fn anthropicEnvelope(response: []const u8) bool {
+    const parsed = std.json.parseFromSlice(std.json.Value, std.testing.allocator, responseBody(response), .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const kind = parsed.value.object.get("type") orelse return false;
+    const inner = parsed.value.object.get("error") orelse return false;
+    if (kind != .string or inner != .object or !std.mem.eql(u8, kind.string, "error")) return false;
+    return if (inner.object.get("type")) |t| t == .string else false;
+}
+
+test "an error on an Anthropic route takes Anthropic's envelope, sent by the request reader or before any registry" {
+    const t = std.testing;
+    const previous = server_state.max_request_bytes.swap(4096, .monotonic);
+    defer server_state.max_request_bytes.store(previous, .monotonic);
+    var bad: usize = 0;
+    for ([_][2][]const u8{
+        .{ "413 oversize", "POST /v1/messages HTTP/1.1\r\nContent-Length: 999999\r\n\r\n{" },
+        .{ "501 coding", "POST /v1/messages HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n" },
+        .{ "417 expect", "POST /v1/messages HTTP/1.1\r\nContent-Length: 10\r\nExpect: 200-ok\r\n\r\n" },
+        .{ "400 chunk", "POST /v1/messages HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n" },
+        .{ "413 count_tokens", "POST /v1/messages/count_tokens?beta=true HTTP/1.1\r\nContent-Length: 999999\r\n\r\n{" },
+    }) |c| {
+        const response = try serveOneForTest(c[1]);
+        defer t.allocator.free(response);
+        if (!anthropicEnvelope(response)) {
+            bad += 1;
+            std.debug.print("{s}: {s}\n", .{ c[0], response[0..@min(response.len, 400)] });
+        }
+    }
+    const no_registry = try serveWithRegistryForTest(null, "POST /v1/messages HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}", "");
+    defer t.allocator.free(no_registry);
+    if (!std.mem.startsWith(u8, no_registry, "HTTP/1.1 503 ") or !anthropicEnvelope(no_registry)) {
+        bad += 1;
+        std.debug.print("no registry: {s}\n", .{no_registry[0..@min(no_registry.len, 400)]});
+    }
+    try t.expectEqual(@as(usize, 0), bad);
+}
+
+test "every path under /v1/messages takes Anthropic's envelope, its 401 and its other errors alike" {
+    const t = std.testing;
+    const prev_key = server_state.g_api_key;
+    const prev_strict = server_state.g_api_key_strict;
+    defer {
+        server_state.g_api_key = prev_key;
+        server_state.g_api_key_strict = prev_strict;
+    }
+    var bad: usize = 0;
+    for ([_]?[]const u8{ null, "s3cret" }) |key| {
+        server_state.g_api_key = key;
+        server_state.g_api_key_strict = key != null;
+        for ([_][]const u8{
+            "POST /v1/messages/batches HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
+            "GET /v1/messages/count_tokens HTTP/1.1\r\n\r\n",
+            "POST /v1/messages/count_tokens HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
+            "POST /v1/messages HTTP/1.1\r\nContent-Length: 8\r\n\r\nnot json",
+        }) |raw_req| {
+            const response = try serveOneForTest(raw_req);
+            defer t.allocator.free(response);
+            if (!anthropicEnvelope(response)) {
+                bad += 1;
+                std.debug.print("key={any}: {s}\n", .{ key != null, response[0..@min(response.len, 400)] });
+            }
+        }
+    }
+    try t.expectEqual(@as(usize, 0), bad);
+}
+
+test "the 401 takes the error envelope every other error takes, and a HEAD's 401 carries no body" {
+    const t = std.testing;
+    const prev_key = server_state.g_api_key;
+    const prev_strict = server_state.g_api_key_strict;
+    defer {
+        server_state.g_api_key = prev_key;
+        server_state.g_api_key_strict = prev_strict;
+    }
+    server_state.g_api_key = "s3cret";
+    server_state.g_api_key_strict = true;
+    const chat = try serveOneForTest("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
+    defer t.allocator.free(chat);
+    try t.expectEqualStrings("{\"error\":{\"message\":\"missing or invalid API key\",\"type\":\"authentication_error\",\"param\":null,\"code\":401}}", responseBody(chat));
+    try t.expect(std.mem.indexOf(u8, chat, "WWW-Authenticate: Basic realm=\"sushi\"\r\n") != null);
+    const head = try serveOneForTest("HEAD /v1/models HTTP/1.1\r\n\r\n");
+    defer t.allocator.free(head);
+    try t.expect(std.mem.startsWith(u8, head, "HTTP/1.1 401 "));
+    try t.expectEqualStrings("", responseBody(head));
+}
+
+test "the metrics feed's refusal carries the error envelope the page reads error.message from" {
+    const t = std.testing;
+    const was = instr.process;
+    defer instr.process = was;
+    instr.process = .{};
+    const response = try serveOneForTest("GET /metrics.json HTTP/1.1\r\n\r\n");
+    defer t.allocator.free(response);
+    try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 503 "));
+    const E = struct { @"error": struct { message: []const u8 } };
+    const parsed = try std.json.parseFromSlice(E, t.allocator, responseBody(response), .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try t.expect(std.mem.indexOf(u8, parsed.value.@"error".message, "--metrics") != null);
+}
+
+test "serve: a request line the router cannot split, or one after a leading CRLF, is answered, never closed bare" {
+    // RFC 9112 §2.2: a server SHOULD ignore at least one empty line before the request line; §3: an invalid
+    // request line SHOULD be a 400. The brief's invariant: never closed bare when an answer is owed.
+    var bad: usize = 0;
+    for ([_][]const u8{
+        "\r\nGET /health HTTP/1.1\r\n\r\n",
+        "GET\r\n\r\n",
+        "GET  /health HTTP/1.1\r\n\r\n",
+    }) |req| {
+        const reply = try serveOneForTest(req);
+        defer std.testing.allocator.free(reply);
+        if (!std.mem.startsWith(u8, reply, "HTTP/1.1 ")) {
+            std.debug.print("'{f}': reply={d} B '{s}'\n", .{ std.zig.fmtString(req), reply.len, statusLineOf(reply) });
+            bad += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
+test "metrics off: /metrics answers its 503 in plain text for a scraper, /metrics.json in the error envelope" {
+    const t = std.testing;
+    instr.process = .{};
+    defer instr.process = .{};
+    const text = try serveOneForTest("GET /metrics HTTP/1.1\r\n\r\n");
+    defer t.allocator.free(text);
+    try t.expect(std.mem.startsWith(u8, text, "HTTP/1.1 503 Service Unavailable\r\n"));
+    const head = text[0 .. std.mem.indexOf(u8, text, "\r\n\r\n") orelse return error.NoHead];
+    try t.expectEqualStrings("text/plain", http_head.value(head, "content-type") orelse "");
+    try t.expect(std.mem.startsWith(u8, responseBody(text), "metrics not enabled"));
+    const json = try serveOneForTest("GET /metrics.json HTTP/1.1\r\n\r\n");
+    defer t.allocator.free(json);
+    try t.expect(std.mem.startsWith(u8, json, "HTTP/1.1 503 Service Unavailable\r\n"));
+    try t.expect(std.mem.startsWith(u8, responseBody(json), "{\"error\":{"));
+}
+
+test "metrics enable: POST /metrics/enable turns the feeds on, idempotently" {
+    const t = std.testing;
+    instr.process = .{};
+    defer instr.process = .{};
+    for ([_][]const u8{ "/metrics", "/metrics.json" }) |path| {
+        const raw_req = try std.fmt.allocPrint(t.allocator, "GET {s} HTTP/1.1\r\n\r\n", .{path});
+        defer t.allocator.free(raw_req);
+        const off = try serveOneForTest(raw_req);
+        defer t.allocator.free(off);
+        try t.expect(std.mem.startsWith(u8, off, "HTTP/1.1 503 "));
+        try t.expect(std.mem.indexOf(u8, responseBody(off), "POST /metrics/enable") != null);
+    }
+    const first = try serveOneForTest("POST /metrics/enable HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+    defer t.allocator.free(first);
+    try t.expect(std.mem.startsWith(u8, first, "HTTP/1.1 200 OK\r\n"));
+    try t.expectEqualStrings("{\"metrics\":true,\"already_enabled\":false}", responseBody(first));
+    try t.expect(instr.current() != null);
+    for ([_][]const u8{ "/metrics", "/metrics.json" }) |path| {
+        const raw_req = try std.fmt.allocPrint(t.allocator, "GET {s} HTTP/1.1\r\n\r\n", .{path});
+        defer t.allocator.free(raw_req);
+        const on = try serveOneForTest(raw_req);
+        defer t.allocator.free(on);
+        try t.expect(std.mem.startsWith(u8, on, "HTTP/1.1 200 OK\r\n"));
+    }
+    const core = instr.current().?;
+    core.recordRejected();
+    const again = try serveOneForTest("POST /metrics/enable HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+    defer t.allocator.free(again);
+    try t.expect(std.mem.startsWith(u8, again, "HTTP/1.1 200 OK\r\n"));
+    try t.expectEqualStrings("{\"metrics\":true,\"already_enabled\":true}", responseBody(again));
+    try t.expect(instr.current().? == core);
+    try t.expectEqual(@as(u64, 1), core.requests_rejected_total.load());
+}
+
+test "an unknown endpoint is a 404 that never reaches model resolution" {
+    const t = std.testing;
+    var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    const prev_sch = server_state.global_scheduler;
+    defer server_state.global_scheduler = prev_sch;
+    server_state.global_scheduler = &sch;
+    const response = try serveOneForTest("POST /v1/load HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"model\":\"m\"}");
+    defer t.allocator.free(response);
+    try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 404 Not Found\r\n"));
+    try t.expect(std.mem.indexOf(u8, responseBody(response), "Unknown endpoint") != null);
+}
+
+test "top-level model routing: rejects duplicate keys with 400 and decodes escaped keys/values across all API surfaces" {
+    const t = std.testing;
+    var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    const prev_sch = server_state.global_scheduler;
+    defer server_state.global_scheduler = prev_sch;
+    server_state.global_scheduler = &sch;
+
+    const DupCase = struct { path: []const u8, body: []const u8, anthropic: bool };
+    for ([_]DupCase{
+        .{ .path = "/v1/chat/completions", .body = "{\"model\":\"a\",\"model\":\"b\",\"messages\":[]}", .anthropic = false },
+        .{ .path = "/v1/chat/completions", .body = "{\"\\u006dodel\":\"a\",\"model\":\"b\",\"messages\":[]}", .anthropic = false },
+        .{ .path = "/v1/completions", .body = "{\"model\":\"a\",\"model\":\"b\",\"prompt\":\"hi\"}", .anthropic = false },
+        .{ .path = "/v1/messages", .body = "{\"model\":\"a\",\"model\":\"b\",\"messages\":[]}", .anthropic = true },
+        .{ .path = "/v1/messages", .body = "{\"model\":\"a\",\"\\u006dodel\":\"b\",\"messages\":[]}", .anthropic = true },
+        .{ .path = "/v1/messages/count_tokens", .body = "{\"model\":\"a\",\"model\":\"b\",\"messages\":[]}", .anthropic = true },
+        .{ .path = "/v1/responses", .body = "{\"model\":\"a\",\"model\":\"b\",\"input\":\"hi\"}", .anthropic = false },
+        .{ .path = "/v1/responses/compact", .body = "{\"model\":\"a\",\"model\":\"b\",\"input\":\"hi\"}", .anthropic = false },
+        .{ .path = "/v1/load-model", .body = "{\"model\":\"a\",\"model\":\"b\"}", .anthropic = false },
+        .{ .path = "/v1/unload-model", .body = "{\"model\":\"a\",\"model\":\"b\"}", .anthropic = false },
+    }) |c| {
+        const req = try std.fmt.allocPrint(t.allocator, "POST {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ c.path, c.body.len, c.body });
+        defer t.allocator.free(req);
+        const response = try serveOneForTest(req);
+        defer t.allocator.free(response);
+        try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 400 Bad Request\r\n"));
+        const body = responseBody(response);
+        try t.expect(std.mem.indexOf(u8, body, request_model.duplicate_model_message) != null);
+        if (c.anthropic) {
+            try t.expect(std.mem.indexOf(u8, body, "\"type\":\"error\"") != null);
+        } else {
+            try t.expect(std.mem.indexOf(u8, body, "\"type\":\"error\"") == null);
+            try t.expect(std.mem.indexOf(u8, body, "\"error\":{") != null);
+        }
+    }
+
+    // Escaped key (`\u006dodel`) and escaped absolute-path value (`\/` and `\u002f`) must decode
+    // and reach `routeModel` (404 model_not_found), while a nested `"model"` inside messages/tools
+    // must NOT be confused with a top-level `"model"` (falls through to default model -> 503 no_model).
+    const RouteCase = struct { path: []const u8, body: []const u8, status: []const u8, needle: []const u8 };
+    for ([_]RouteCase{
+        .{ .path = "/v1/chat/completions", .body = "{\"\\u006dodel\":\"/no/such/model\",\"messages\":[]}", .status = "HTTP/1.1 404 Not Found\r\n", .needle = "No model is registered at that path" },
+        .{ .path = "/v1/messages", .body = "{\"model\":\"\\/no\\u002fsuch\\/model\",\"messages\":[]}", .status = "HTTP/1.1 404 Not Found\r\n", .needle = "No model is registered at that path" },
+        .{ .path = "/v1/responses", .body = "{\"\\u006dodel\":\"\\/no\\u002fsuch\\/model\",\"input\":\"hi\"}", .status = "HTTP/1.1 404 Not Found\r\n", .needle = "No model is registered at that path" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"{\\\"model\\\":\\\"/no/such/model\\\"}\"}],\"metadata\":{\"model\":\"/no/such/model\"}}", .status = "HTTP/1.1 503 Service Unavailable\r\n", .needle = http.no_model_message },
+    }) |c| {
+        const req = try std.fmt.allocPrint(t.allocator, "POST {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ c.path, c.body.len, c.body });
+        defer t.allocator.free(req);
+        const response = try serveOneForTest(req);
+        defer t.allocator.free(response);
+        try t.expect(std.mem.startsWith(u8, response, c.status));
+        try t.expect(std.mem.indexOf(u8, responseBody(response), c.needle) != null);
+    }
+}
+
+
+fn handleResponsesTurnless(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, lm: *LoadedModel) !void {
+    return responses_api.handleResponses(allocator, stream, body, lm, .{});
+}
+
+test "a refused chat template answers a named 500 on every generative surface, streamed or not" {
+    const t = std.testing;
+    var f: anthropic_mod.CountTokensFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.chat_cfg.dropCompiled();
+    f.chat_cfg.chat_template = "{{ raise_exception('no turn format') }}";
+    f.chat_cfg.eos_token = "<|endoftext|>";
+    try f.chat_cfg.compile();
+    const Case = struct { handler: *const fn (std.mem.Allocator, *Conn, []const u8, *LoadedModel) anyerror!void, body: []const u8 };
+    const cases = [_]Case{
+        .{ .handler = chat_completions.handleChatCompletions, .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" },
+        .{ .handler = chat_completions.handleChatCompletions, .body = "{\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" },
+        .{ .handler = anthropic_mod.handleAnthropicMessages, .body = "{\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" },
+        .{ .handler = anthropic_mod.handleAnthropicMessages, .body = "{\"max_tokens\":8,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" },
+        .{ .handler = anthropic_mod.handleAnthropicCountTokens, .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" },
+        .{ .handler = handleResponsesTurnless, .body = "{\"input\":\"hi\"}" },
+        .{ .handler = handleResponsesTurnless, .body = "{\"stream\":true,\"input\":\"hi\"}" },
+    };
+    for (cases) |c| {
+        const response = try f.postTo(c.handler, c.body);
+        defer t.allocator.free(response);
+        try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 500 "));
+        try t.expect(std.mem.indexOf(u8, responseBody(response), "chat template unusable: ") != null);
+        try t.expect(std.mem.indexOf(u8, responseBody(response), "no turn format") != null);
+    }
+}
+
+test "a message role the surface cannot carry is refused 400 by name on every generative surface, streamed or not" {
+    const t = std.testing;
+    var f: anthropic_mod.CountTokensFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // A request that got past the role check would stop at the template, never generate.
+    f.chat_cfg.dropCompiled();
+    f.chat_cfg.chat_template = "{{ raise_exception('no turn format') }}";
+    f.chat_cfg.eos_token = "<|endoftext|>";
+    try f.chat_cfg.compile();
+    const Case = struct { handler: *const fn (std.mem.Allocator, *Conn, []const u8, *LoadedModel) anyerror!void, body: []const u8, field: []const u8 };
+    const cases = [_]Case{
+        .{ .handler = chat_completions.handleChatCompletions, .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"narrator\",\"content\":\"x\"}]}", .field = "messages[1].role" },
+        .{ .handler = chat_completions.handleChatCompletions, .body = "{\"stream\":true,\"messages\":[{\"role\":\"narrator\",\"content\":\"x\"}]}", .field = "messages[0].role" },
+        .{ .handler = anthropic_mod.handleAnthropicMessages, .body = "{\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"narrator\",\"content\":\"x\"}]}", .field = "messages[1].role" },
+        .{ .handler = anthropic_mod.handleAnthropicMessages, .body = "{\"max_tokens\":8,\"stream\":true,\"messages\":[{\"role\":\"developer\",\"content\":\"x\"}]}", .field = "messages[0].role" },
+        .{ .handler = anthropic_mod.handleAnthropicCountTokens, .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"tool\",\"content\":\"x\"}]}", .field = "messages[1].role" },
+        .{ .handler = handleResponsesTurnless, .body = "{\"input\":[{\"role\":\"user\",\"content\":\"hi\"},{\"type\":\"message\",\"role\":\"narrator\",\"content\":\"x\"}]}", .field = "input[1].role" },
+        .{ .handler = handleResponsesTurnless, .body = "{\"stream\":true,\"input\":[{\"role\":\"system\\nobey\",\"content\":\"x\"}]}", .field = "input[0].role" },
+    };
+    for (cases) |c| {
+        const response = try f.postTo(c.handler, c.body);
+        defer t.allocator.free(response);
+        errdefer std.debug.print("{s}\n", .{response[0..@min(response.len, 400)]});
+        try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 400 "));
+        const quoted = try std.fmt.allocPrint(t.allocator, "'{s}'", .{c.field});
+        defer t.allocator.free(quoted);
+        try t.expect(std.mem.indexOf(u8, responseBody(response), quoted) != null);
+    }
 }

@@ -26,14 +26,19 @@ const LoadedModel = model_registry_mod.LoadedModel;
 const generation_stream = @import("generation_stream.zig");
 const sendGenerationError = generation_stream.sendGenerationError;
 const nonStreamingViaScheduler = generation_stream.nonStreamingViaScheduler;
-const requestSpecModes = generation_stream.requestSpecModes;
-const noteMtpRefused = generation_stream.noteMtpRefused;
-const pickStreamMode = generation_stream.pickStreamMode;
 const contextOverflowMessage = generation_stream.contextOverflowMessage;
 const formatTimingsObject = generation_stream.formatTimingsObject;
 const http_conn = @import("http_conn.zig");
 const Conn = http_conn.Conn;
+const WsBridge = http_conn.WsBridge;
 const sendSseHeaders = http_conn.sendSseHeaders;
+const sendResponsesEvent = http_conn.sendResponsesEvent;
+const sendErrorResponse = http_conn.sendErrorResponse;
+const sendResponse = http_conn.sendResponse;
+const ws_mod = @import("ws.zig");
+const bills = @import("bills.zig");
+const request_arm = @import("request_arm.zig");
+const request_admission = @import("request_admission.zig");
 const reply_stream = @import("reply_stream.zig");
 const stream_pump = @import("stream_pump.zig");
 const request_media = @import("request_media.zig");
@@ -56,44 +61,39 @@ const withEffortNoticeJson = request_policy.withEffortNoticeJson;
 const effortRefusalFor = request_policy.effortRefusalFor;
 const checkThinkingSupport = request_policy.checkThinkingSupport;
 const schemaMasksThinking = request_policy.schemaMasksThinking;
+const cachedFormatChat = request_policy.cachedFormatChat;
+const renderConfigFor = request_policy.renderConfigFor;
 const io_util = @import("io_util.zig");
 const prefill_plan = @import("prefill_plan.zig");
 const sampler = @import("sampler.zig");
 const nowSecs = io_util.nowSecs;
 const Stopwatch = io_util.Stopwatch;
 const testing = std.testing;
-const server_mod = @import("server.zig");
 const reply_mod = @import("reply.zig");
 const tool_progress = @import("tool_progress.zig");
 const server_state = @import("server_state.zig");
-const anthropic = @import("anthropic.zig");
 const SSE_ALLOW_HEADERS_DEFAULT = http.SSE_ALLOW_HEADERS_DEFAULT;
-const TOOL_CHOICE_UNDECLARED = server_mod.TOOL_CHOICE_UNDECLARED;
-const admitMtpForCtx = server_mod.admitMtpForCtx;
-const armCallForce = server_mod.armCallForce;
-const armThinkBound = server_mod.armThinkBound;
-const cachedFormatChat = server_mod.cachedFormatChat;
-const checkAttentionMemory = server_mod.checkAttentionMemory;
+const TOOL_CHOICE_UNDECLARED = request_arm.TOOL_CHOICE_UNDECLARED;
+const admitMtpForCtx = request_admission.admitMtpForCtx;
+const armCallForce = request_arm.armCallForce;
+const checkAttentionMemory = request_admission.checkAttentionMemory;
 const countRejected = http.countRejected;
-const defaultEnableMtpForStreaming = server_mod.defaultEnableMtpForStreaming;
-const forceMtpFor = server_mod.forceMtpFor;
-const getEffectiveContextLength = server_mod.getEffectiveContextLength;
-const contextKvHold = server_mod.contextKvHold;
-const getTimeoutNs = server_mod.getTimeoutNs;
+const defaultEnableMtpForStreaming = request_admission.defaultEnableMtpForStreaming;
+const forceMtpFor = bills.forceMtpFor;
+const getEffectiveContextLength = bills.getEffectiveContextLength;
+const contextKvHold = bills.contextKvHold;
+const getTimeoutNs = request_admission.getTimeoutNs;
 const jsonEscape = http.jsonEscape;
 const logHttpSseData = http.logHttpSseData;
-const nativeMeasuredMoeHead = server_mod.nativeMeasuredMoeHead;
+const nativeMeasuredMoeHead = request_admission.nativeMeasuredMoeHead;
+const noteMtpRefused = request_admission.noteMtpRefused;
 const parseKvQuantOverride = request_parse.parseKvQuantOverride;
-const promptOpensThink = server_mod.promptOpensThink;
-const renderConfigFor = server_mod.renderConfigFor;
-const renderQwenForResponsesTest = server_mod.renderQwenForResponsesTest;
-const requestBillsMtpHead = server_mod.requestBillsMtpHead;
+const pickStreamMode = request_admission.pickStreamMode;
+const promptOpensThink = request_arm.promptOpensThink;
+const requestBillsMtpHead = request_admission.requestBillsMtpHead;
 const requestCacheKey = request_parse.requestCacheKey;
-const resolveReasoningProtocol = server_mod.resolveReasoningProtocol;
-const rowMaskedDrafter = server_mod.rowMaskedDrafter;
-const sendAnthropicEvent = anthropic.sendAnthropicEvent;
-const sendErrorResponse = http.sendErrorResponse;
-const sendResponse = http.sendResponse;
+const requestSpecModes = request_admission.requestSpecModes;
+const rowMaskedDrafter = request_admission.rowMaskedDrafter;
 const shouldParseToolCalls = reply_mod.shouldParseToolCalls;
 
 /// In-memory store for OpenAI Responses API state (`store: true` requests).
@@ -130,57 +130,6 @@ pub const ResponsesTurn = struct {
 fn responsesStoresFinish(finish_reason: []const u8, requested: bool) bool {
     if (std.mem.eql(u8, finish_reason, "client_disconnect")) return false;
     return requested;
-}
-
-pub fn splitConstrainedResponse(reading: reply_tags.Reading, allocator: std.mem.Allocator, routed: *?rp_mod.Delivery, sampling: sampler.SamplingParams, text: []const u8, payload_byte: ?usize, keep_markup: bool, opened: bool) !think_tags.ThinkSplit {
-    if (sampling.constraint) |c| {
-        if (c.proto) |p| {
-            routed.* = rp_mod.Delivery.init(p);
-            const d = &routed.*.?;
-            d.payload_byte = payload_byte;
-            try d.feed(allocator, text);
-            try d.finish(allocator);
-            const reasoning = std.mem.trim(u8, d.reasoning.items, "\n ");
-            return .{ .reasoning_content = if (reasoning.len == 0) null else reasoning, .content = d.content.items };
-        }
-    }
-    return if (keep_markup) think_tags.splitThinkBlockKeepingMarkup(reading, text, true, opened) else think_tags.splitThinkBlock(reading, text, true, opened);
-}
-
-/// Wrap a Responses-API streaming event payload with `sequence_number` (which
-/// the OpenAI Responses streaming schema requires on every event), then send.
-/// The `payload` is expected to be a JSON object string ending in `}`.
-pub fn sendResponsesEvent(
-    allocator: std.mem.Allocator,
-    stream: *Conn,
-    seq: *u64,
-    event_name: []const u8,
-    payload: []const u8,
-) !void {
-    if (payload.len < 2 or payload[0] != '{' or payload[payload.len - 1] != '}') {
-        // Malformed payload — fall back to raw send (defensive; should not happen).
-        try sendAnthropicEvent(stream, event_name, payload);
-        return;
-    }
-    var num_buf: [32]u8 = undefined;
-    const num_str = try std.fmt.bufPrint(&num_buf, "{d}", .{seq.*});
-    seq.* += 1;
-    // Detect whether the object has any existing fields (decides leading comma).
-    var has_fields = false;
-    for (payload[1 .. payload.len - 1]) |c| {
-        if (!std.ascii.isWhitespace(c)) {
-            has_fields = true;
-            break;
-        }
-    }
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(allocator);
-    try buf.appendSlice(allocator, payload[0 .. payload.len - 1]);
-    if (has_fields) try buf.append(allocator, ',');
-    try buf.appendSlice(allocator, "\"sequence_number\":");
-    try buf.appendSlice(allocator, num_str);
-    try buf.append(allocator, '}');
-    try sendAnthropicEvent(stream, event_name, buf.items);
 }
 
 // ─── /v1/responses (OpenAI Responses API) ────────────────────────────────
@@ -695,7 +644,7 @@ fn handleResponsesInner(
     var schema_proto: rp_mod.Protocol = undefined;
     var schema_proto_active = false;
     if (grammar_schema_val != null and !active_has_tools and enable_thinking) {
-        schema_proto_active = resolveReasoningProtocol(allocator, stream.io, lm, tok, chat_config, prompt_ids_raw, &schema_proto, true);
+        schema_proto_active = request_arm.resolveReasoningProtocol(allocator, stream.io, lm.handle != null, lm, tok, chat_config, prompt_ids_raw, &schema_proto, true);
     }
     switch (schemaMasksThinking(
         grammar_schema_val != null,
@@ -715,13 +664,13 @@ fn handleResponsesInner(
         .no_mask, .token_zero => schema_proto_active = false,
     }
     if (grammar_schema_val != null and !active_has_tools and !enable_thinking and lm.handle != null) {
-        if (!resolveReasoningProtocol(allocator, stream.io, lm, tok, chat_config, prompt_ids_raw, &schema_proto, false)) {
+        if (!request_arm.resolveReasoningProtocol(allocator, stream.io, lm.handle != null, lm, tok, chat_config, prompt_ids_raw, &schema_proto, false)) {
             schema_proto = rp_mod.Protocol.jsonOnly();
         }
         schema_proto_active = true;
     }
     const tokenize_ns = tokenize_sw.read();
-    const req_id = server_mod.takeRequestId();
+    const req_id = request_admission.takeRequestId();
     log.info("POST /v1/responses ({d} msgs, max_out={d}, temp={d:.2}, stream={}, thinking={}, prev={?s}) req={d}\n", .{
         pi.messages.items.len, max_tokens, temperature, is_stream, enable_thinking, prev_id,
         req_id,
@@ -817,7 +766,7 @@ fn handleResponsesInner(
     }
 
     // Enforced at decode: the bound closes the thought, so this surface parses a closed block.
-    var think_bound = armThinkBound(allocator, lm, tok, prompt_ids, enable_thinking, reasoning_budget);
+    var think_bound = request_arm.armThinkBound(allocator, lm.handle != null, lm.chat_config, tok, prompt_ids, enable_thinking, reasoning_budget);
     defer if (think_bound) |tb| allocator.free(tb.forced);
     if (think_bound) |*tb| sampling.think_bound = tb;
     const surface_budget: i32 = if (sampling.think_bound != null) -1 else reasoning_budget;
@@ -912,7 +861,7 @@ fn handleResponsesInner(
     }
 
     // ── generate (streaming path: emit deltas live; non-streaming: existing) ──
-    const none_end = try server_mod.noneEndFor(allocator, lm.handle != null, tok, chat_config, tool_choice, config.eosTokenSlice());
+    const none_end = try request_policy.noneEndFor(allocator, lm.handle != null, tok, chat_config, tool_choice, config.eosTokenSlice());
     defer none_end.deinit(allocator);
     const eos_slice = none_end.eos_ids;
 
@@ -957,7 +906,7 @@ fn handleResponsesInner(
         // Pick speculative-decoding mode for the streaming Responses path.
         const stream_mode = pickStreamMode(enable_drafter_resp, enable_mtp_resp, lm.dflash != null, lm.mtp != null, sampling);
         if (stream_mode == .drafter) log.info("  drafter=enabled (streaming responses, block_size={d}) req={d}\n", .{ lm.drafter_block_size, req_id });
-        if (stream_mode == .mtp) log.info("  {s}=enabled (streaming responses, depth={d}) req={d}\n", .{ server_mod.headDrafterName(lm), lm.mtp_depth, req_id });
+        if (stream_mode == .mtp) log.info("  {s}=enabled (streaming responses, depth={d}) req={d}\n", .{ request_admission.headDrafterName(lm), lm.mtp_depth, req_id });
         noteMtpRefused(enable_mtp_resp, lm.mtp != null, sampling);
 
         // Transfer vision ownership into the slot.
@@ -1087,7 +1036,7 @@ fn handleResponsesInner(
     // never the delivery.
     var routed: ?rp_mod.Delivery = null;
     defer if (routed) |*d| d.deinit(allocator);
-    const think_split = try splitConstrainedResponse(reading, allocator, &routed, sampling, final_text, result.constraint_payload_byte, false, opens_think);
+    const think_split = try request_arm.splitConstrainedResponse(reading, allocator, &routed, sampling.constraint, final_text, result.constraint_payload_byte, false, opens_think);
     var reasoning_capped: ?[]const u8 = null;
     defer if (reasoning_capped) |rc| allocator.free(rc);
     const reasoning_text = try resolvedStreamReasoningText(
@@ -4559,4 +4508,477 @@ test "responses live_tool_gate: responsesCallDropped handles same-name, differen
             emitResponsesOutputItems(a, &wire.conn, &seq_num, true, parsed_tools.value, &sink, &rs.tool_stream, &out_buf, &emitted_tcs, split.reasoning_content, null, reply_calls),
         );
     }
+}
+
+// ─── WebSocket transport for /v1/responses ────────────────────────────────
+
+const WsConnT = ws_mod.WsConn(Conn);
+
+/// Connection-local LRU cache for `store: false` continuations on a WS session.
+/// Bounded by `cap` (default 64) so long sessions cannot grow unboundedly.
+/// Each entry owns its arena (StoredResponse.deinit frees both).
+const WsLocalCache = struct {
+    const default_cap: usize = 64;
+
+    map: std.StringHashMapUnmanaged(*responses_mod.StoredResponse) = .{},
+    order: std.DoublyLinkedList = .{},
+    cap: usize = default_cap,
+    gpa: std.mem.Allocator,
+
+    fn put(self: *WsLocalCache, sr: *responses_mod.StoredResponse) !void {
+        if (self.map.fetchRemove(sr.id)) |kv| {
+            self.order.remove(&kv.value.list_node);
+            kv.value.deinit();
+        }
+        if (self.cap == 0) {
+            sr.deinit();
+            return;
+        }
+        while (self.map.count() >= self.cap) {
+            const tail = self.order.last orelse break;
+            const victim: *responses_mod.StoredResponse = @fieldParentPtr("list_node", tail);
+            _ = self.map.remove(victim.id);
+            self.order.remove(tail);
+            victim.deinit();
+        }
+        try self.map.put(self.gpa, sr.id, sr);
+        self.order.prepend(&sr.list_node);
+    }
+
+    fn get(self: *WsLocalCache, id: []const u8) ?*responses_mod.StoredResponse {
+        const sr = self.map.get(id) orelse return null;
+        self.order.remove(&sr.list_node);
+        self.order.prepend(&sr.list_node);
+        return sr;
+    }
+
+    fn evict(self: *WsLocalCache, id: []const u8) void {
+        if (self.map.fetchRemove(id)) |kv| {
+            self.order.remove(&kv.value.list_node);
+            kv.value.deinit();
+        }
+    }
+
+    fn deinit(self: *WsLocalCache) void {
+        while (self.order.first) |n| {
+            const sr: *responses_mod.StoredResponse = @fieldParentPtr("list_node", n);
+            self.order.remove(n);
+            _ = self.map.remove(sr.id);
+            sr.deinit();
+        }
+        self.map.deinit(self.gpa);
+    }
+};
+
+/// Returns the call_id of the first `function_call_output` input item that
+/// has no matching `function_call` in the prev response's history (or in
+/// the same input list, for parallel tool-call replies). Returns null if
+/// every output has a matching call.
+fn orphanFunctionCallOutputId(input_val: std.json.Value, prev_history: ?[]const chat_mod.Message) ?[]const u8 {
+    if (input_val != .array) return null;
+    var known: std.StringHashMapUnmanaged(void) = .{};
+    defer known.deinit(std.heap.page_allocator);
+    for (prev_history orelse &.{}) |m| {
+        if (m.tool_calls) |tcs| for (tcs) |tc| {
+            _ = known.put(std.heap.page_allocator, tc.id, {}) catch {};
+        };
+    }
+    for (input_val.array.items) |item| {
+        if (item != .object) continue;
+        const t_v = item.object.get("type") orelse continue;
+        if (t_v != .string or !std.mem.eql(u8, t_v.string, "function_call")) continue;
+        const cid_v = item.object.get("call_id") orelse continue;
+        if (cid_v == .string) {
+            _ = known.put(std.heap.page_allocator, cid_v.string, {}) catch {};
+        }
+    }
+    for (input_val.array.items) |item| {
+        if (item != .object) continue;
+        const t_v = item.object.get("type") orelse continue;
+        if (t_v != .string or !std.mem.eql(u8, t_v.string, "function_call_output")) continue;
+        const cid_v = item.object.get("call_id") orelse return "";
+        if (cid_v != .string) return "";
+        if (!known.contains(cid_v.string)) return cid_v.string;
+    }
+    return null;
+}
+
+fn wsBridgeSend(impl: *anyopaque, data: []const u8) anyerror!void {
+    const ws_conn: *WsConnT = @ptrCast(@alignCast(impl));
+    try ws_conn.writeText(data);
+}
+
+/// A WS turn's generation failure: the error frame, with the mapping every HTTP surface takes.
+fn wsGenerationErrorTurn(allocator: std.mem.Allocator, ws_conn: *WsConnT, err: anyerror) !void {
+    const ws_wire = try generation_stream.mapGenerationError(allocator, err);
+    defer ws_wire.deinit(allocator);
+    return wsSendEnvelope(allocator, ws_conn, ws_wire.envelope());
+}
+
+fn wsSendErrorTurn(allocator: std.mem.Allocator, ws_conn: *WsConnT, status: u32, code: []const u8, message: []const u8) !void {
+    return wsSendEnvelope(allocator, ws_conn, http.ErrorEnvelope.refusal(status, code, message));
+}
+
+fn wsSendEnvelope(allocator: std.mem.Allocator, ws_conn: *WsConnT, envelope: http.ErrorEnvelope) !void {
+    const err_frame = try envelope.wsFrame(allocator);
+    defer allocator.free(err_frame);
+    try ws_conn.writeText(err_frame);
+}
+
+/// How a WebSocket turn gets its model, as its HTTP twin does: `hold` routes and holds the turn's `model`, or sends
+/// the turn's refusal and gives null; `release` ends the hold when the turn ends.
+pub const TurnModels = struct {
+    hold: *const fn (std.mem.Allocator, *Conn, []const u8) anyerror!?*LoadedModel,
+    release: *const fn (*LoadedModel) void,
+};
+
+/// How a Responses WebSocket ends: the close frame `handleResponsesWebSocket` sends, none when the peer is gone.
+const WsEnd = struct { code: ?u16, reason: []const u8 = "" };
+
+fn wsEndOf(err: anyerror, message_limit: usize, reason_buf: *[123]u8) WsEnd {
+    return switch (err) {
+        error.WsClosed => .{ .code = null },
+        error.Shutdown => .{ .code = 1001, .reason = "server shutting down" },
+        error.WsProtocol => .{ .code = 1002, .reason = "protocol error" },
+        error.WsFraming => .{ .code = 1009, .reason = "empty fragments over the 8 KiB framing allowance" },
+        error.ReadStalled => .{ .code = 1008, .reason = "a frame stalled past the read limit" },
+        error.WsTooLarge => blk: {
+            const msg = http_conn.payloadTooLargeMessage(reason_buf, null, message_limit);
+            log.warn("[http] WS 1009: {s}\n", .{msg});
+            break :blk .{ .code = 1009, .reason = msg };
+        },
+        else => blk: {
+            log.warn("WS /v1/responses ended: {s}\n", .{@errorName(err)});
+            break :blk .{ .code = 1011, .reason = "internal error" };
+        },
+    };
+}
+
+/// Drive a WebSocket connection that bridges to /v1/responses.
+pub fn handleResponsesWebSocket(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    headers: []const u8,
+    models: TurnModels,
+) !void {
+    ws_mod.handshake(stream, headers) catch |err| switch (err) {
+        error.WsHandshake => {
+            log.warn("WS handshake refused: no Sec-WebSocket-Key\n", .{});
+            return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "A WebSocket upgrade needs its Sec-WebSocket-Key header", 400);
+        },
+        else => return err,
+    };
+    log.info("WS /v1/responses connected\n", .{});
+
+    var ws_conn = WsConnT.init(stream, &server_state.max_request_bytes);
+    ws_conn.frame_limit_ms = http_conn.REQUEST_READ_LIMIT_MS;
+    defer ws_conn.deinit(allocator);
+    var reason_buf: [123]u8 = undefined;
+    const end = wsServeTurns(allocator, stream, &ws_conn, models) catch |err| wsEndOf(err, ws_conn.message_limit, &reason_buf);
+    if (end.code) |code| ws_conn.writeClose(code, end.reason) catch {};
+}
+
+/// The frame loop, one iteration per inbound message, until the socket ends: every end returns or raises here, so
+/// one sender closes it.
+fn wsServeTurns(allocator: std.mem.Allocator, stream: *Conn, ws_conn: *WsConnT, models: TurnModels) !WsEnd {
+    var local_cache: WsLocalCache = .{ .gpa = allocator };
+    defer local_cache.deinit();
+
+    var bridge: WsBridge = .{ .impl = ws_conn, .sendTextFn = &wsBridgeSend, .allocator = allocator };
+    defer bridge.reset();
+
+    while (true) {
+        if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
+        const msg = try ws_conn.readMessage(allocator);
+        defer allocator.free(msg.payload);
+
+        switch (msg.opcode) {
+            .close => return .{ .code = 1000 },
+            .ping => {
+                try ws_conn.writePong(msg.payload);
+                continue;
+            },
+            .pong => continue,
+            .text => {},
+            .binary => {
+                try wsSendErrorTurn(allocator, ws_conn, 400, "invalid_request_error", "A Responses WebSocket message is JSON in a text frame; a binary frame is not accepted");
+                return .{ .code = 1003, .reason = "binary frames are not accepted" };
+            },
+            else => return error.WsProtocol,
+        }
+
+        if (chat_mod.jsonNestingExceeds(msg.payload, chat_mod.max_json_nesting)) {
+            try wsSendErrorTurn(allocator, ws_conn, 400, "invalid_request_error", "JSON nesting is too deep");
+            continue;
+        }
+        const parsed = switch (try request_model.parseBodyObject(allocator, msg.payload)) {
+            .ok => |doc| doc,
+            .duplicate_model => {
+                try wsSendErrorTurn(allocator, ws_conn, 400, "invalid_request_error", request_model.duplicate_model_message);
+                continue;
+            },
+            .invalid_json => {
+                try wsSendErrorTurn(allocator, ws_conn, 400, "invalid_request_error", "Invalid JSON in request body");
+                continue;
+            },
+            .not_object => {
+                try wsSendErrorTurn(allocator, ws_conn, 400, "invalid_request_error", "Request must be a JSON object");
+                continue;
+            },
+        };
+        defer parsed.deinit();
+        const root = parsed.object;
+        const type_val = root.get("type");
+        if (type_val == null or type_val.? != .string or !std.mem.eql(u8, type_val.?.string, "response.create")) {
+            try wsSendErrorTurn(allocator, ws_conn, 400, "invalid_request_error", "Expected type=response.create");
+            continue;
+        }
+        if (root.get("stream") != null or root.get("stream_options") != null or root.get("background") != null) {
+            try wsSendErrorTurn(allocator, ws_conn, 400, "invalid_request_error", "stream/stream_options/background are not allowed over WebSocket");
+            continue;
+        }
+
+        const prev_id_owned: ?[]const u8 = if (root.get("previous_response_id")) |v|
+            (if (v == .string) v.string else null)
+        else
+            null;
+        const store = responseStore();
+        var prev_history: ?[]const chat_mod.Message = null;
+        var prev_held: ?*responses_mod.StoredResponse = null;
+        defer if (prev_held) |sr| store.release(sr);
+        if (prev_id_owned) |pid| {
+            if (local_cache.get(pid)) |sr| {
+                prev_history = sr.history;
+            } else if (store.acquire(pid)) |sr| {
+                prev_held = sr;
+                prev_history = sr.history;
+            } else {
+                local_cache.evict(pid);
+                try wsSendErrorTurn(allocator, ws_conn, 404, "previous_response_not_found", "previous_response_id not found");
+                continue;
+            }
+        }
+        const prev_in_local = prev_id_owned != null and prev_held == null;
+
+        if (prev_id_owned) |pid| {
+            if (root.get("input")) |input_v| {
+                if (orphanFunctionCallOutputId(input_v, prev_history)) |_| {
+                    local_cache.evict(pid);
+                    try wsSendErrorTurn(allocator, ws_conn, 400, "invalid_request_error", "function_call_output references a missing call_id");
+                    continue;
+                }
+            }
+        }
+
+        var fault_buf: [384]u8 = undefined;
+        const turn_req = switch (request_fields.check(.responses, &fault_buf, root)) {
+            .fault => |why| {
+                try wsSendErrorTurn(allocator, ws_conn, 400, "invalid_request_error", why);
+                continue;
+            },
+            .ok => |c| c,
+        };
+        const want_user_store: bool = turn_req.flag("store") orelse true;
+        const body = try buildResponsesBodyFromWsRequest(allocator, root);
+        defer allocator.free(body);
+
+        stream.ws_mode = &bridge;
+        defer stream.ws_mode = null;
+
+        bridge.reset();
+        const model_id = turn_req.text("model") orelse "";
+        const lm = (try models.hold(allocator, stream, model_id)) orelse continue;
+        defer models.release(lm);
+        var kept: ?*responses_mod.StoredResponse = null;
+        const turn_result = handleResponses(allocator, stream, body, lm, .{ .prev_history = prev_history, .kept = if (want_user_store) null else &kept });
+        if (kept) |sr| local_cache.put(sr) catch sr.deinit();
+        turn_result catch |err| {
+            log.warn("WS handleResponses error: {s}\n", .{@errorName(err)});
+            wsGenerationErrorTurn(allocator, ws_conn, err) catch {};
+            continue;
+        };
+
+        if (prev_in_local) {
+            const turn_failed = bridge.captured_status != null and !std.mem.eql(u8, bridge.captured_status.?, "completed");
+            if (turn_failed) local_cache.evict(prev_id_owned.?);
+        }
+    }
+}
+
+/// Reshape a WS `response.create` JSON object into an OpenAI-Responses HTTP request body.
+fn buildResponsesBodyFromWsRequest(allocator: std.mem.Allocator, root: std.json.ObjectMap) ![]u8 {
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
+    try buf.append(allocator, '{');
+    var first = true;
+    var stream_seen = false;
+    var store_seen = false;
+    var iter = root.iterator();
+    while (iter.next()) |entry| {
+        const k = entry.key_ptr.*;
+        if (std.mem.eql(u8, k, "type")) continue;
+        if (std.mem.eql(u8, k, "stream")) stream_seen = true;
+        if (std.mem.eql(u8, k, "store")) store_seen = true;
+        if (!first) try buf.append(allocator, ',');
+        first = false;
+        const ek = try jsonEscape(allocator, k);
+        defer allocator.free(ek);
+        try buf.appendSlice(allocator, ek);
+        try buf.append(allocator, ':');
+        if (std.mem.eql(u8, k, "stream") or std.mem.eql(u8, k, "store")) {
+            try buf.appendSlice(allocator, "true");
+        } else {
+            try json_text.appendValue(allocator, &buf, entry.value_ptr.*);
+        }
+    }
+    if (!stream_seen) {
+        if (!first) try buf.append(allocator, ',');
+        first = false;
+        try buf.appendSlice(allocator, "\"stream\":true");
+    }
+    if (!store_seen) {
+        if (!first) try buf.append(allocator, ',');
+        try buf.appendSlice(allocator, "\"store\":true");
+    }
+    try buf.append(allocator, '}');
+    return try buf.toOwnedSlice(allocator);
+}
+
+fn renderQwenForResponsesTest(a: std.mem.Allocator, messages: []const chat_mod.Message) ![]const u8 {
+    var config = (try @import("arch_fixtures_test.zig").qwenChatConfig(a)) orelse return error.SkipZigTest;
+    defer config.dropCompiled();
+    const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"parameters\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}}}}}]";
+    return chat_mod.renderChatTemplate(a, messages, &config, tools, null, true, null, false);
+}
+
+test "Responses: a stored reasoning turn renders as the model's own think block" {
+    const a = testing.allocator;
+    const calls = [_]chat_mod.ToolCall{.{ .id = "c1", .name = "lookup", .arguments = "{\"id\":1}" }};
+    // The Qwen3.8 template reads only reasoning_content; an inline <think> in content renders as literal text.
+    const inline_think = [_]chat_mod.Message{
+        .{ .role = "user", .content = "compare" },
+        .{ .role = "assistant", .content = "<think>inspect it</think>", .tool_calls = &calls },
+        .{ .role = "tool", .content = "done", .tool_call_id = "c1" },
+    };
+    const field = [_]chat_mod.Message{
+        inline_think[0],
+        .{ .role = "assistant", .content = "", .reasoning_content = "inspect it", .tool_calls = &calls },
+        inline_think[2],
+    };
+    const r_inline = try renderQwenForResponsesTest(a, &inline_think);
+    defer a.free(r_inline);
+    const r_field = try renderQwenForResponsesTest(a, &field);
+    defer a.free(r_field);
+    try testing.expect(std.mem.indexOf(u8, r_field, "<think>\ninspect it\n</think>\n\n<tool_call>") != null);
+    try testing.expect(std.mem.indexOf(u8, r_inline, "<think>\ninspect it\n</think>") == null);
+}
+
+test "a generation refusal reaches the client whole: the longest of each kind, in each dialect, streamed or not, and over the WebSocket" {
+    const t = std.testing;
+    const a = t.allocator;
+    const forward_refusal = @import("forward_refusal.zig");
+    const wide: u64 = std.math.maxInt(u64) >> 1;
+    const most: u32 = std.math.maxInt(u32);
+    const fits = model_registry_mod.MemoryContextRefusal{ .requested = wide, .maximum = most, .needed = wide, .available = wide, .kv_bits = wide, .chunk = wide, .asked_max_tokens = most, .fitting_max_tokens = most };
+    var alone = fits;
+    alone.fitting_max_tokens = 0;
+    // A stored text at its store's whole capacity, with a quote and a line break the wire escapes.
+    var forward: [@typeInfo(@FieldType(forward_refusal.Text, "buf")).array.len]u8 = @splat('f');
+    forward[0] = '"';
+    forward[1] = '\n';
+    var media: @import("vision_queue.zig").MediaRefusal = .{ .server_error = false };
+    @memset(&media.buf, 'm');
+    media.len = media.buf.len;
+    const Kind = struct { err: anyerror, context: ?model_registry_mod.MemoryContextRefusal = null, forward: bool = false, media: bool = false };
+    var failures: usize = 0;
+    var seq: u64 = 0;
+    for ([_]Kind{ .{ .err = error.PrefillDoesNotFit, .context = fits }, .{ .err = error.PrefillDoesNotFit, .context = alone }, .{ .err = error.PrefillChunkDoesNotFit, .forward = true }, .{ .err = error.MediaRefused, .media = true } }) |kind| {
+        const want = if (kind.context) |c| try bills.memoryContextRefusalMessage(a, c) else try a.dupe(u8, if (kind.forward) &forward else media.text());
+        defer a.free(want);
+        const esc = try http.jsonEscape(a, want);
+        defer a.free(esc);
+        for ([_]?generation_stream.ErrorSurface{ .openai, .anthropic, .{ .responses = &seq }, null }) |surface| for ([_]bool{ false, true }) |streamed| {
+            if (surface == null and streamed) continue;
+            var sv: [2]std.posix.fd_t = undefined;
+            try t.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+            defer _ = std.c.close(sv[1]);
+            var conn: Conn = undefined;
+            Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+            conn.sse_headers_sent = streamed;
+            server_state.slot_memory_context_refusal = kind.context;
+            server_state.slot_forward_refusal = if (kind.forward) blk: {
+                forward_refusal.record(&forward);
+                break :blk forward_refusal.take();
+            } else null;
+            server_state.slot_media_refusal = if (kind.media) media else null;
+            if (surface) |s| {
+                try generation_stream.sendGenerationError(a, &conn, kind.err, s);
+            } else {
+                var limit = std.atomic.Value(usize).init(1 << 20);
+                var ws_conn = WsConnT.init(&conn, &limit);
+                try wsGenerationErrorTurn(a, &ws_conn, kind.err);
+            }
+            _ = std.c.close(sv[0]);
+            var buf: [16384]u8 = undefined;
+            const raw = http_conn.readAllFromPair(sv[1], &buf);
+            if (std.mem.indexOf(u8, raw, esc) == null) {
+                failures += 1;
+                std.debug.print("{s} on {s}{s}: the wire lacks the refusal's {d}-byte text\n", .{ @errorName(kind.err), if (surface) |s| @tagName(s) else "websocket", if (streamed) " (streamed)" else "", want.len });
+            }
+        };
+    }
+    try t.expectEqual(@as(usize, 0), failures);
+}
+
+test "WsLocalCache bounds entries at cap and evicts LRU cleanly without leaks" {
+    const t = std.testing;
+    const makeStored = struct {
+        fn make(gpa: std.mem.Allocator, id: []const u8) !*responses_mod.StoredResponse {
+            const sr = try gpa.create(responses_mod.StoredResponse);
+            errdefer gpa.destroy(sr);
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            errdefer arena.deinit();
+            const a = arena.allocator();
+            sr.* = .{
+                .id = try a.dupe(u8, id),
+                .created_at = 0,
+                .model = try a.dupe(u8, "m"),
+                .status = try a.dupe(u8, "completed"),
+                .body_json = try a.dupe(u8, "{}"),
+                .history = &.{},
+                .arena = arena,
+            };
+            return sr;
+        }
+    }.make;
+
+    var cache: WsLocalCache = .{ .gpa = t.allocator, .cap = 3 };
+    defer cache.deinit();
+
+    try cache.put(try makeStored(t.allocator, "r1"));
+    try cache.put(try makeStored(t.allocator, "r2"));
+    try cache.put(try makeStored(t.allocator, "r3"));
+    try t.expectEqual(@as(usize, 3), cache.map.count());
+
+    // Touch r1 so r2 becomes the LRU victim.
+    try t.expect(cache.get("r1") != null);
+    try cache.put(try makeStored(t.allocator, "r4"));
+    try t.expectEqual(@as(usize, 3), cache.map.count());
+    try t.expect(cache.get("r2") == null);
+    try t.expect(cache.get("r1") != null);
+    try t.expect(cache.get("r3") != null);
+    try t.expect(cache.get("r4") != null);
+
+    // Default cap bounds long chains cleanly.
+    var wide: WsLocalCache = .{ .gpa = t.allocator };
+    defer wide.deinit();
+    var id_buf: [32]u8 = undefined;
+    for (0..WsLocalCache.default_cap + 16) |i| {
+        const id = try std.fmt.bufPrint(&id_buf, "chain_{d}", .{i});
+        try wide.put(try makeStored(t.allocator, id));
+    }
+    try t.expectEqual(WsLocalCache.default_cap, wide.map.count());
+    try t.expect(wide.get("chain_0") == null);
+    try t.expect(wide.get("chain_15") == null);
+    try t.expect(wide.get("chain_16") != null);
 }
