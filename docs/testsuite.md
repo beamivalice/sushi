@@ -520,8 +520,9 @@ not a cold build; remove it after a toolchain or SDK change, as a checkout's `.z
 Green writes `~/.sushi/runs/gate/<sha>.json` (sha, time, Zig version, the step counts of the Build Summary, the test counts of the per-test log (a `--continue` run's zig counts only the steps it ran), each step's minutes,
 every test's ms, step and status from the log, `<sha>.logs/tests.tsv`); a failed step names itself and writes none.
 `./release.sh` dispatches only with a record for origin's main head and passes its sha; `release.yml` starts only
-from a dispatch and refuses a release run that builds any other commit (a `dry_run` packaging check needs none). The runner keeps only what a clean checkout alone proves: the build from the pins,
-the shipped binary's smoke test and staged-mlx check, `test_no_local_paths.sh`, signing and packaging.
+from a dispatch and refuses a release run that builds any other commit (a `dry_run` packaging check needs none). Its runner keeps only what a clean checkout alone proves: the build from the pins,
+the shipped binary's smoke test and staged-mlx check, `test_no_local_paths.sh`, signing and packaging; the per-PR
+checks are [Remote CI](#remote-ci)'s.
 The hermetic guards are one list, `tests/hermetic_guards.sh`, which the gate and every landing run; it fails on a skip,
 so a box without PyYAML (`python3 -m pip install pyyaml`; the gate takes `SUSHI_GATE_PYTHON`) cannot pass it unseen.
 The arch drop test runs only when an architecture joins the family or one is dropped for
@@ -531,6 +532,24 @@ architecture the series did not touch is not dropped, and a series that touched 
 a954450b (the slowest drop's 687 s), against 42 minutes one after another.
 A landing runs what its diff can break and nothing for ceremony: its new tests, the filters of the code it changed, one
 arch domain when it reaches that arch widely. A rebase that touched none of its files repeats no run.
+
+## Remote CI
+
+`.github/workflows/pr.yml` runs on every pull request to `main` and every push to it; it proves what a GitHub
+`macos-26` runner can without packs, and `tests/gate.sh` stays the release gate.
+- `scope` (`scripts/ci_scope.py`, guarded by `tests/test_ci_scope.py`) reads the change set: prose alone (root markdown,
+  `docs/` markdown and images, `tests/CLAUDE.md`, `.claude/` markdown, the license files) skips the Zig legs, and
+  anything else, or a change set it cannot read, runs them. No Zig test reads a doc; the guards that do always run.
+- `guards` runs `tests/hermetic_guards.sh` and `test_no_local_paths.sh` on Linux, where the quiet-runner guard skips
+  (it needs zig).
+- `test` is five legs, each the test binaries `scripts/ci_legs.py` gives it (a binary no leg names runs in the last),
+  compiled and run ReleaseFast as the gate does. The host leg also builds what ships, checks the staged mlx, and runs
+  `tests/run.sh` (the hermetic and host scripts). Each leg prints `tests/lib/test_log.py`'s summary.
+- The runner (3 cores, 7 GiB, `VirtualMac2,1`) has an Apple Paravirtual GPU, which faults or answers wrongly on the
+  kernels here: `mlx.requireGpu` skips there, and a fixture test skips without its fixture. A green run proves the
+  build, the CPU tests and every test's compile, never a kernel's bytes.
+- A test step declares the RSS of a big box's compile (up to 10 GiB); on the runner a ReleaseFast test compile peaks
+  near 3 GiB, so the legs pass `--maxrss 12G`. A Debug compile is no faster there.
 
 ## Integration scripts
 

@@ -1,0 +1,99 @@
+name: PR checks
+
+# What a GitHub macOS runner proves on every pull request, without model packs: the hermetic guards, the build, and every
+# test binary compiled and run. A test that needs a fixture pack skips, and so does one that needs Metal kernels: the
+# runner's GPU is paravirtual (mlx.requireGpu). tests/gate.sh on a box with the tiny fixtures stays the release gate.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Prose alone skips the Zig legs; the guards, which read the docs, always run (scripts/ci_scope.py).
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      zig: ${{ steps.scope.outputs.zig }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: python3 scripts/ci_scope.py --event "$EVENT" --before "$BEFORE" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  guards:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m pip install --quiet pyyaml
+      - run: bash tests/test_no_local_paths.sh
+      - run: bash tests/hermetic_guards.sh
+
+  # Each leg compiles and runs its test binaries (scripts/ci_legs.py; a binary no leg names runs in the last). The
+  # declared step bounds are a big box's: on this 7 GiB runner a ReleaseFast test compile peaks near 3 GiB.
+  test:
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.zig == 'true') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [host, server, cooler, archs, rest]
+    name: test (${{ matrix.leg }})
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      LEG: ${{ matrix.leg }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up the build
+        uses: ./.github/actions/setup-build
+
+      - name: Plan the leg
+        id: plan
+        run: |
+          zig build test-plan -Doptimize=ReleaseFast
+          echo "steps=$(python3 scripts/ci_legs.py --plan zig-out/test-plan.json --leg "$LEG")" >> "$GITHUB_OUTPUT"
+
+      # The host leg also builds what ships (sushi, sushibar, sushi.metallib) and runs the model-free scripts on it.
+      - name: Build and test
+        env:
+          STEPS: ${{ steps.plan.outputs.steps }}
+        run: |
+          targets=test
+          if [ "$LEG" = host ]; then targets="install test"; fi
+          # shellcheck disable=SC2086
+          zig build $targets $STEPS -Doptimize=ReleaseFast --maxrss 12G --summary all \
+            -Dtest-log="$RUNNER_TEMP/tests.tsv" 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Test report
+        if: ${{ !cancelled() }}
+        run: python3 tests/lib/test_log.py summary "$RUNNER_TEMP/tests.tsv" "$RUNNER_TEMP/build.log" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Shipped binary checks
+        if: ${{ matrix.leg == 'host' }}
+        run: |
+          ./zig-out/bin/sushi --version
+          ./zig-out/bin/sushi --help > /dev/null
+          bash tests/test_mlx_staged_nax.sh
+          bash tests/run.sh --no-build --keep-going
