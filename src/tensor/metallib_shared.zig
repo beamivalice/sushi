@@ -1802,7 +1802,8 @@ const static_specs = [_]KernelSpec{
         .outputs = &.{.{ .name = "y", .ty = par("T") }},
         .params = &.{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
-            .{ .name = "BITS", .kind = .ct_int, .ints = &.{ 4, 6, 8 } },
+            .{ .name = "BITS", .kind = .ct_int, .ints = &.{ 4, 5, 6, 8 } },
+            .{ .name = "GS", .kind = .fc_int, .ints = &.{ 64, 128 } },
             .{ .name = "ALIGNED_N", .kind = .fc_bool },
         },
     },
@@ -1824,7 +1825,8 @@ const static_specs = [_]KernelSpec{
         .outputs = &.{.{ .name = "y", .ty = par("T") }},
         .params = &.{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
-            .{ .name = "BITS", .kind = .ct_int, .ints = &.{ 4, 6, 8 } },
+            .{ .name = "BITS", .kind = .ct_int, .ints = &.{ 4, 5, 6, 8 } },
+            .{ .name = "GS", .kind = .fc_int, .ints = &.{ 64, 128 } },
             .{ .name = "ALIGNED_N", .kind = .fc_bool },
         },
     },

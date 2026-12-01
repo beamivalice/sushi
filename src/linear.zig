@@ -144,7 +144,7 @@ pub const Linear = union(enum) {
     }
 
     /// Project multiple `linears` from the same `x`, sharing one canonical-K INT8 activation
-    /// quantization across all eligible affine-64 projections during prefill.
+    /// quantization across all eligible affine-64/128 projections during prefill.
     pub fn applyShared(ctx: Ctx, x: mlx.mlx_array, linears: []const *const Linear, outs: []mlx.mlx_array) !void {
         std.debug.assert(linears.len == outs.len);
         if (linears.len >= 2 and affine_int8_nax.enabled() and nax_gate.verifyQmmNaxAvailable() and x.ctx != null and mlx.streamIsGpu(ctx.s)) blk: {
@@ -155,7 +155,7 @@ pub const Linear = union(enum) {
             if (affine_count < 2) break :blk;
 
             const xsh = mlx.getShape(x);
-            if (xsh.len < 2 or xsh[xsh.len - 1] <= 0) break :blk;
+            if (xsh.len < 2 or xsh.len > 8 or xsh[xsh.len - 1] <= 0) break :blk;
             const last = xsh[xsh.len - 1];
             if (@mod(last, 64) != 0) break :blk;
             const rows = mlx.mlx_array_size(x) / @as(usize, @intCast(last));
@@ -164,18 +164,22 @@ pub const Linear = union(enum) {
             if (dt != .bfloat16 and dt != .float16) break :blk;
 
             var eligible: usize = 0;
+            var anchored: usize = 0;
             var last_eligible: usize = 0;
             for (linears, 0..) |lin, idx| {
                 if (lin.* == .affine) {
                     const a = &lin.affine;
                     const qp = a.solve(ctx.config, @intCast(last)) catch continue;
-                    if (a.b.ctx != null and qp.mode == .affine and affine_int8_nax.takes(rows, qp.bits, qp.group_size)) {
+                    if (a.b.ctx != null and qp.mode == .affine and
+                        affine_int8_nax.canMatmulQuantized(rows, xsh, dt, a.w, a.s, a.b, qp.bits, qp.group_size))
+                    {
                         eligible += 1;
+                        if (affine_int8_nax.takes(rows, qp.bits, qp.group_size)) anchored += 1;
                         last_eligible = idx;
                     }
                 }
             }
-            if (eligible < 2) break :blk;
+            if (anchored == 0 or eligible < 2) break :blk;
 
             var qa_opt: ?affine_int8_nax.QuantizedActivation = (try affine_int8_nax.quantizeRows(ctx.s, x, false)) orelse break :blk;
             defer if (qa_opt) |qa| qa.deinit();
@@ -189,7 +193,9 @@ pub const Linear = union(enum) {
                     if (lin.* == .affine) {
                         const a = &lin.affine;
                         const qp = try a.solve(ctx.config, @intCast(last));
-                        if (a.b.ctx != null and qp.mode == .affine and affine_int8_nax.takes(rows, qp.bits, qp.group_size)) {
+                        if (a.b.ctx != null and qp.mode == .affine and
+                            affine_int8_nax.canMatmulQuantized(rows, xsh, dt, a.w, a.s, a.b, qp.bits, qp.group_size))
+                        {
                             const iy = try affine_int8_nax.matmulQuantized(ctx.s, qa, xsh, a.w, a.s, a.b, qp.bits, qp.group_size);
                             if (idx == last_eligible) {
                                 qa.deinit();
@@ -227,9 +233,13 @@ pub const Linear = union(enum) {
             .trellis => if (exl3_trunk.gemmRows(rows, ctx.wide)) pool(rows * in * 2) + pool(rows * out * 2) else 0,
             .affine => |*a| blk: {
                 const in_u32 = std.math.cast(u32, in) orelse break :blk 0;
+                const k_cint = std.math.cast(c_int, in) orelse break :blk 0;
                 const qp = a.solve(ctx.config, in_u32) catch break :blk 0;
                 if (qp.mode != .affine or a.b.ctx == null) break :blk 0;
-                if (in > 0 and in % 64 == 0 and affine_int8_nax.takes(rows, qp.bits, qp.group_size)) {
+                const s_dt = mlx.mlx_array_dtype(a.s);
+                if (affine_int8_nax.takes(rows, qp.bits, qp.group_size) and
+                    affine_int8_nax.weightEligibleFor(a.w, a.s, a.b, s_dt, qp.bits, qp.group_size, k_cint))
+                {
                     break :blk affine_int8_nax.scratchBytes(rows, in);
                 }
                 const dq = verify_moe.prefillDqGemmTakes(rows, qp.bits);
@@ -595,4 +605,112 @@ test "linear: INT8 NAX affine scratchBytes bills only quantized activation scrat
     try testing.expectEqual(before_fb + 1, affine_int8_nax.engaged);
     try testing.expect(try @import("test_support.zig").qsaArraysAllEqual(pair_fallback[0], direct, s));
     try testing.expect(try @import("test_support.zig").qsaArraysAllEqual(pair_fallback[1], dense_direct, s));
+
+    // Mixed bits & group_size applyShared: (bits=8, gs=64) + (bits=8, gs=128) + (bits=5, gs=128)
+    // shares one QuantizedActivation across all three projections.
+    var gs_lins: [3]Linear = undefined;
+    var gs_arrays: [3][3]mlx.mlx_array = undefined;
+    const specs = [_]struct { bits: u32, gs: u32, out: c_int }{
+        .{ .bits = 8, .gs = 64, .out = 128 },
+        .{ .bits = 8, .gs = 128, .out = 64 },
+        .{ .bits = 5, .gs = 128, .out = 192 },
+    };
+    for (specs, 0..) |sp, idx| {
+        const w_src = try randBf16(rnd, &.{ sp.out, in_dim }, 1.0, s);
+        defer _ = mlx.mlx_array_free(w_src);
+        var vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        try mlx.check(mlx.mlx_quantize(&vec, w_src, .{ .value = @intCast(sp.gs), .has_value = true }, .{ .value = @intCast(sp.bits), .has_value = true }, "affine", .{ .ctx = null }, s));
+        for (&gs_arrays[idx], 0..) |*a, j| {
+            a.* = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_vector_array_get(a, vec, j));
+        }
+        gs_lins[idx] = try Linear.bind(&config, gs_arrays[idx][0], gs_arrays[idx][1], gs_arrays[idx][2]);
+    }
+    defer for (gs_arrays) |arr| {
+        for (arr) |a| _ = mlx.mlx_array_free(a);
+    };
+
+    var mix_gs_outs: [3]mlx.mlx_array = undefined;
+    const before_mix_gs = affine_int8_nax.engaged;
+    try Linear.applyShared(ctx, x, &.{ &gs_lins[0], &gs_lins[1], &gs_lins[2] }, &mix_gs_outs);
+    defer for (mix_gs_outs) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    try testing.expectEqual(before_mix_gs + 3, affine_int8_nax.engaged);
+    for (&gs_lins, mix_gs_outs) |*gl, mo| {
+        const ref_out = try gl.apply(ctx, x);
+        defer _ = mlx.mlx_array_free(ref_out);
+        const rel = blk: {
+            const n_el = mlx.mlx_array_size(ref_out);
+            const gf = try @import("test_support.zig").evalToF32(testing.allocator, mo, n_el, s);
+            defer testing.allocator.free(gf);
+            const rf = try @import("test_support.zig").evalToF32(testing.allocator, ref_out, n_el, s);
+            defer testing.allocator.free(rf);
+            var num: f64 = 0;
+            var den: f64 = 0;
+            for (gf, rf) |gv, rv| {
+                const d = @as(f64, gv) - @as(f64, rv);
+                num += d * d;
+                den += @as(f64, rv) * @as(f64, rv);
+            }
+            break :blk if (den > 0) @sqrt(num / den) else @sqrt(num);
+        };
+        try testing.expect(rel < 2.0e-2);
+    }
+
+    // Pure gs=128 pair (anchored == 0) declines INT8 NAX cleanly without engaging quantizeRows.
+    {
+        var gs128_outs: [2]mlx.mlx_array = undefined;
+        const before_gs128 = affine_int8_nax.engaged;
+        try Linear.applyShared(ctx, x, &.{ &gs_lins[1], &gs_lins[2] }, &gs128_outs);
+        defer for (gs128_outs) |o| {
+            _ = mlx.mlx_array_free(o);
+        };
+        try testing.expectEqual(before_gs128, affine_int8_nax.engaged);
+    }
+
+    // Eligible bf16-scale affine + ineligible float32-scale affine: eligible == 1 < 2, so applyShared
+    // falls back without wasting quantizeRows, and scratchBytes rejects float32 scales.
+    {
+        var sc_f32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sc_f32);
+        var bi_f32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bi_f32);
+        try mlx.check(mlx.mlx_astype(&sc_f32, q[1], .float32, s));
+        try mlx.check(mlx.mlx_astype(&bi_f32, q[2], .float32, s));
+        const f32_lin = try Linear.bind(&config, q[0], sc_f32, bi_f32);
+
+        try testing.expectEqual(pool(@as(u64, @intCast(in_dim)) * @as(u64, @intCast(out_dim)) * 2), f32_lin.scratchBytes(ctx, rows, @intCast(in_dim), @intCast(out_dim)));
+        try testing.expectEqual(@as(u64, 0), f32_lin.scratchBytes(ctx, 256, @intCast(in_dim), @intCast(out_dim)));
+
+        // Note: verify applyShared rejects ineligible affine linears in Loop 1 before quantizing:
+        // (1) f32 scales fail canMatmulQuantized / scratchBytes, and (2) gs=32 affine + bf16-scale
+        // gs=64 affine has eligible == 1 < 2 so applyShared falls back without wasting quantizeRows.
+        const w_bad = try randBf16(rnd, &.{ out_dim, in_dim }, 1.0, s);
+        defer _ = mlx.mlx_array_free(w_bad);
+        var vec_bad = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec_bad);
+        try mlx.check(mlx.mlx_quantize(&vec_bad, w_bad, .{ .value = 32, .has_value = true }, .{ .value = 4, .has_value = true }, "affine", .{ .ctx = null }, s));
+        var qb: [3]mlx.mlx_array = undefined;
+        for (&qb, 0..) |*a, j| {
+            a.* = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_vector_array_get(a, vec_bad, j));
+        }
+        defer for (qb) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        const gs32_lin = try Linear.bind(&config, qb[0], qb[1], qb[2]);
+
+        var mix_dt_outs: [2]mlx.mlx_array = undefined;
+        const before_dt = affine_int8_nax.engaged;
+        try Linear.applyShared(ctx, x, &.{ &lin, &gs32_lin }, &mix_dt_outs);
+        defer for (mix_dt_outs) |o| {
+            _ = mlx.mlx_array_free(o);
+        };
+        // Only lin takes matmulWithRows (1 dispatch); gs32_lin falls back to stock without wasting quantizeRows.
+        try testing.expectEqual(before_dt + 1, affine_int8_nax.engaged);
+        try testing.expect(try @import("test_support.zig").qsaArraysAllEqual(mix_dt_outs[0], direct, s));
+        try testing.expect(!affine_int8_nax.canMatmulQuantized(256, mlx.getShape(x), .bfloat16, q[0], sc_f32, bi_f32, 4, 64));
+    }
 }

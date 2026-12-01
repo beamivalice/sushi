@@ -2453,9 +2453,10 @@ pub fn rateGroupedPrefillBytesPerRow(config: *const model_mod.ModelConfig) u64 {
 /// Whether `affine_int8_nax` handles this model's affine projections on the active machine,
 /// unpacking weights in threadgroup SRAM with zero decoded BF16 weight matrix.
 pub fn affineInt8NaxCoversConfig(config: *const model_mod.ModelConfig) bool {
-    if (config.quant_mode != .affine or config.quant_group_size != 64) return false;
-    if (config.quant_bits != 4 and config.quant_bits != 6 and config.quant_bits != 8) return false;
-    return @import("affine_int8_nax.zig").enabled() and @import("nax_gate.zig").verifyQmmNaxAvailable();
+    const affine_int8 = @import("affine_int8_nax.zig");
+    if (config.quant_mode != .affine) return false;
+    if (!affine_int8.covers(config.quant_bits, config.quant_group_size)) return false;
+    return affine_int8.enabled() and @import("nax_gate.zig").verifyQmmNaxAvailable();
 }
 
 /// Quantized activation scratch (`xq` + `xs`, plus grouped MoE `offsets`) held by

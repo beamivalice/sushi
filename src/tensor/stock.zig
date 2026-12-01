@@ -4700,7 +4700,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
     };
     try testing.expect(!catalog.resolve("sushi_expert_bf16_down_reduce", &bdr_ins, &.{.bfloat16}, &bdr_bad0, &res));
 
-    // 13. Track I2 affine INT8 NAX kernels resolve and compile PSOs across bf16/f16, 4/6/8-bit, and ALIGNED_N.
+    // 13. Track I2 affine INT8 NAX kernels resolve and compile PSOs across bf16/f16, 4/5/6/8-bit, gs=64/128, and ALIGNED_N.
     const goff_ins = [_]catalog.RuntimeInput{
         .{ .name = "indices", .dtype = .uint32 },
         .{ .name = "M_size", .dtype = .int32, .scalar = true },
@@ -4733,20 +4733,124 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
                 .{ .name = "M_size", .dtype = .int32, .scalar = true },
                 .{ .name = "E_size", .dtype = .int32, .scalar = true },
             };
-            for ([_]i32{ 4, 6, 8 }) |bits| {
+            var res128: catalog.Resolved = undefined;
+            for ([_]i32{ 4, 5, 6, 8 }) |bits| {
                 for ([_]bool{ false, true }) |aligned_n| {
-                    const targs = [_]catalog.RuntimeTarg{
+                    const targs64 = [_]catalog.RuntimeTarg{
                         .{ .name = "T", .value = .{ .dtype = dt } },
                         .{ .name = "BITS", .value = .{ .int = bits } },
+                        .{ .name = "GS", .value = .{ .int = 64 } },
                         .{ .name = "ALIGNED_N", .value = .{ .boolean = aligned_n } },
                     };
-                    try testing.expect(catalog.resolve("sushi_affine_int8_qmm_nax", &qmm_ins, &.{dt}, &targs, &res));
+                    const targs128 = [_]catalog.RuntimeTarg{
+                        .{ .name = "T", .value = .{ .dtype = dt } },
+                        .{ .name = "BITS", .value = .{ .int = bits } },
+                        .{ .name = "GS", .value = .{ .int = 128 } },
+                        .{ .name = "ALIGNED_N", .value = .{ .boolean = aligned_n } },
+                    };
+                    try testing.expect(catalog.resolve("sushi_affine_int8_qmm_nax", &qmm_ins, &.{dt}, &targs64, &res));
                     try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
-                    try testing.expect(catalog.resolve("sushi_affine_int8_gather_qmm_nax", &gqmm_ins, &.{dt}, &targs, &res));
+                    try testing.expect(catalog.resolve("sushi_affine_int8_qmm_nax", &qmm_ins, &.{dt}, &targs128, &res128));
+                    try testing.expect((try specializeMaxThreads(dev, l, &res128)) >= 128);
+                    try testing.expect(!std.mem.eql(u8, res.hashKey(), res128.hashKey()));
+
+                    try testing.expect(catalog.resolve("sushi_affine_int8_gather_qmm_nax", &gqmm_ins, &.{dt}, &targs64, &res));
                     try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+                    try testing.expect(catalog.resolve("sushi_affine_int8_gather_qmm_nax", &gqmm_ins, &.{dt}, &targs128, &res128));
+                    try testing.expect((try specializeMaxThreads(dev, l, &res128)) >= 128);
+                    try testing.expect(!std.mem.eql(u8, res.hashKey(), res128.hashKey()));
                 }
             }
+            const bad_gs = [_]catalog.RuntimeTarg{
+                .{ .name = "T", .value = .{ .dtype = dt } },
+                .{ .name = "BITS", .value = .{ .int = 5 } },
+                .{ .name = "GS", .value = .{ .int = 32 } },
+                .{ .name = "ALIGNED_N", .value = .{ .boolean = true } },
+            };
+            try testing.expect(!catalog.resolve("sushi_affine_int8_qmm_nax", &qmm_ins, &.{dt}, &bad_gs, &res));
+            try testing.expect(!catalog.resolve("sushi_affine_int8_gather_qmm_nax", &gqmm_ins, &.{dt}, &bad_gs, &res));
         }
+    }
+
+    // Archive.bin round-trip under core.sealed = true for a GS=64 vs GS=128 pair on sushi_affine_int8_qmm_nax.
+    if (has_nax) {
+        const cache = @import("pipeline_cache.zig");
+        const qmm_ins = [_]catalog.RuntimeInput{
+            .{ .name = "xq", .dtype = .int8 },
+            .{ .name = "xs", .dtype = .float32 },
+            .{ .name = "w", .dtype = .uint32 },
+            .{ .name = "scales", .dtype = .bfloat16 },
+            .{ .name = "biases", .dtype = .bfloat16 },
+            .{ .name = "M_size", .dtype = .int32, .scalar = true },
+        };
+        var pair: [2]catalog.Resolved = undefined;
+        var keys_buf: [2][512]u8 = undefined;
+        var key_lens: [2]usize = undefined;
+        var recipes: [2]manifest.Recipe = undefined;
+        for ([_]i32{ 64, 128 }, 0..) |gs, idx| {
+            const targs = [_]catalog.RuntimeTarg{
+                .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+                .{ .name = "BITS", .value = .{ .int = 5 } },
+                .{ .name = "GS", .value = .{ .int = gs } },
+                .{ .name = "ALIGNED_N", .value = .{ .boolean = true } },
+            };
+            try testing.expect(catalog.resolve("sushi_affine_int8_qmm_nax", &qmm_ins, &.{.bfloat16}, &targs, &pair[idx]));
+            const hk = pair[idx].hashKey();
+            @memcpy(keys_buf[idx][0..hk.len], hk);
+            key_lens[idx] = hk.len;
+            forget(keys_buf[idx][0..key_lens[idx]]);
+
+            var flags: [catalog.max_fc_bools]metal.Flag = undefined;
+            for (pair[idx].flagSlice(), 0..) |f, i| flags[i] = .{ .index = f.index, .value = f.value };
+            var ints_fc: [catalog.max_fc_ints]metal.IntConstant = undefined;
+            for (pair[idx].intSlice(), 0..) |c, i| ints_fc[i] = .{ .index = c.index, .value = c.value };
+            _ = try kernelConstantsMade(pair[idx].fnName(), keys_buf[idx][0..key_lens[idx]], flags[0..pair[idx].n_flags], ints_fc[0..pair[idx].n_ints]);
+
+            recipes[idx] = for (registry.recipes()) |r| {
+                if (r.kind == .stock_flags and std.mem.eql(u8, r.key, keys_buf[idx][0..key_lens[idx]])) break r;
+            } else return error.RecipeNotRecorded;
+        }
+        try testing.expect(!std.mem.eql(u8, keys_buf[0][0..key_lens[0]], keys_buf[1][0..key_lens[1]]));
+
+        const enc = try manifest.encode(testing.allocator, "int8-nax-gs-pair", &recipes);
+        defer testing.allocator.free(enc);
+        var loaded = try manifest.decode(testing.allocator, enc);
+        defer loaded.deinit();
+
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir_len = try tmp.dir.realPath(testing.io, &dir_buf);
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const archive_path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/int8_gs_archive.bin", .{dir_buf[0..dir_len]}, 0);
+
+        try testing.expectEqual(@as(usize, 2), try cache.writeArchive(testing.io, loaded.recipes, archive_path));
+        for (0..2) |idx| forget(keys_buf[idx][0..key_lens[idx]]);
+
+        const arch = try cache.openArchive(archive_path);
+        defer arch.release();
+        const report = cache.finish(try cache.startWithArchive(loaded.recipes, 2, arch));
+        try testing.expectEqual(@as(usize, 2), report.made);
+        try testing.expectEqual(@as(usize, 0), report.failed);
+        try testing.expectEqual(@as(usize, 0), report.archive_missed);
+
+        const made_before = core.pipelines;
+        const late_before = core.pipelines_late;
+        const preloaded_before = core.pipelines_preloaded;
+        const was_sealed = core.sealed;
+        core.sealed = true;
+        defer core.sealed = was_sealed;
+
+        for (0..2) |idx| {
+            var flags: [catalog.max_fc_bools]metal.Flag = undefined;
+            for (pair[idx].flagSlice(), 0..) |f, i| flags[i] = .{ .index = f.index, .value = f.value };
+            var ints_fc: [catalog.max_fc_ints]metal.IntConstant = undefined;
+            for (pair[idx].intSlice(), 0..) |c, i| ints_fc[i] = .{ .index = c.index, .value = c.value };
+            _ = try kernelConstantsMade(pair[idx].fnName(), keys_buf[idx][0..key_lens[idx]], flags[0..pair[idx].n_flags], ints_fc[0..pair[idx].n_ints]);
+        }
+        try testing.expectEqual(made_before, core.pipelines);
+        try testing.expectEqual(late_before, core.pipelines_late);
+        try testing.expectEqual(preloaded_before + 2, core.pipelines_preloaded);
     }
 }
 
