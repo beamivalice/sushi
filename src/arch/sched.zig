@@ -718,7 +718,6 @@ fn isHook(comptime name: []const u8) bool {
 
 /// Arch-internal grouped-scheduler exports read by an arch's own state/tests (not dispatch hooks).
 const internal_exports = [_][]const u8{
-    "GroupSched",
     "evalGroupVerdicts",
 };
 

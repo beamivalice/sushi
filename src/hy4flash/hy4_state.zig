@@ -6,6 +6,7 @@ const trunk = @import("../trunk.zig");
 const arch_state = @import("../arch/arch_state.zig");
 const hy4_model = @import("hy4_model.zig");
 const hy4_dfly = @import("hy4_dfly.zig");
+const group_spec_policy = @import("../group_spec_policy.zig");
 
 pub var joined_ticks_for_test: u64 = 0;
 
@@ -30,8 +31,8 @@ pub const State = struct {
     /// The prefill meter's mark (`SUSHI_PREFILL_UBENCH_KV`), each timed chunk rolled back to it.
     ubench_mark: ?hy4_model.Model.Mark = null,
     own_run: ?hy4_model.Model.Lent = null,
-    /// Per-model grouped decode cost/gate/calibration state (`hy4_sched`).
-    group_sched: @import("hy4_sched.zig").GroupSched = .{},
+    /// Per-model grouped decode cost/gate/calibration state (`group_spec_policy`).
+    group_sched: group_spec_policy.GroupSchedState = .{},
 
     pub const Verify = hy4_model.Verify;
 
@@ -59,6 +60,7 @@ pub const State = struct {
             allocator.destroy(w);
             self.weights = null;
         }
+        self.group_sched = .{};
     }
 
     /// The composed model, not the trunk's layers, runs every forward.
