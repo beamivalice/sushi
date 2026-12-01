@@ -1652,9 +1652,13 @@ pub fn endRecording() Error!void {
 
 // ── The arena (docs/bill_redesign.md#arena) ──
 
-/// The host ring's replicas: execution `k` fills replica `k mod ring_replicas`, so its host writes wait only for
-/// execution `k - ring_replicas` to have run.
+/// The host ring's replicas: narrow executions bump persistently within the active replica and flip to the next
+/// replica on overflow (wide executions flip per execution), so host writes wait only when wrapping onto a replica
+/// whose prior GPU/RDMA work is still in flight.
 pub const ring_replicas = 2;
+comptime {
+    std.debug.assert(ring_replicas <= 8);
+}
 
 /// The engine's one arena, `[host ring x replicas | scratch]`, made at a load's end and shared by every planned model:
 /// executions never overlap.
@@ -1668,7 +1672,10 @@ const Arena = struct {
     ring_rdma_seq: [ring_replicas]u64 = @splat(0),
     /// Highest unwaited RDMA source sequence from a previous execution's scratch before `region.fit` reset.
     scratch_rdma_seq: u64 = 0,
-    /// Completed or started arena executions (cycles host-ring replicas).
+    /// Active host-ring replica and persistent bump cursor across narrow executions.
+    host_replica: u32 = 0,
+    host_top: u64 = 0,
+    /// Completed or started arena executions.
     executions: u64 = 0,
     /// The arena stores alive now, each at its `live_at`: one alive when its execution ends escaped.
     live: std.ArrayList(*Store) = .empty,
@@ -1963,10 +1970,11 @@ fn noteArenaLevel(store: *Store, seq: u64, lev: u32) void {
 /// host-filled asks sequentially in the host ring's replica. A reused place goes above prior dispatches on it.
 const Region = struct {
     fit: plan.region.Fit = .{},
-    host_top: u64 = 0,
+    /// Host bytes asked by this execution since its start or last `evalPoint` (enforces single-execution `WideFull`).
+    host_asked: u64 = 0,
     begin: u64 = 0,
-    replica: u32 = 0,
-    ring_ready: bool = false,
+    /// Bitmask of host-ring replicas written during this execution (`1 << replica`); 0 means zero host asks.
+    host_replicas_used: u8 = 0,
 };
 var region: Region = .{};
 /// Secondary region scratchpad swapped into `region` while an outer execution is suspended so hosted narrow
@@ -2160,16 +2168,23 @@ fn beginRegion(mode: plan.Mode, target: ?*NarrowArena) Error!void {
     region.fit.recycle_lo = 0;
     region.fit.untouch_lo = std.math.maxInt(u64);
     region.fit.high = 0;
-    region.host_top = 0;
+    region.host_asked = 0;
     region.begin = markNow(s);
-    region.replica = @intCast(ar.executions % ar.layout.replicas);
+    region.host_replicas_used = 0;
     ar.executions += 1;
-    region.ring_ready = false;
     if (ar.scratch_rdma_seq > s.gpu_waited_rdma) {
         s.pass_wait_rdma = @max(s.pass_wait_rdma, ar.scratch_rdma_seq);
     }
     if (s.rdma_pending_src_rdma_seq > s.gpu_waited_rdma) {
         s.pass_wait_rdma = @max(s.pass_wait_rdma, s.rdma_pending_src_rdma_seq);
+    }
+    if (ar.escaped == 0 and ar.host_top > 0) {
+        if (mode == .wide) {
+            ar.host_replica = (ar.host_replica + 1) % ar.layout.replicas;
+            ar.host_top = 0;
+        } else if (ar.ring_seq[ar.host_replica] <= s.done and (ar.ring_rdma_seq[ar.host_replica] == 0 or rdma_sync == null or ar.ring_rdma_seq[ar.host_replica] <= rdmaDoneCached())) {
+            ar.host_top = 0;
+        }
     }
     refused_wide = null;
     active_arena = ar;
@@ -2198,8 +2213,15 @@ fn leaveRegion(ar: *Arena) void {
         s.stats.wide_high = @max(s.stats.wide_high, high);
         s.stats.wide_last_high = high;
     }
-    ar.ring_seq[region.replica] = if (s.pass != null) s.seq else s.seq - 1;
-    ar.ring_rdma_seq[region.replica] = s.rdma_seq_submitted;
+    if (region.host_replicas_used != 0) {
+        const end_seq = if (s.pass != null) s.seq else s.seq - 1;
+        for (0..ar.layout.replicas) |rep| {
+            if ((region.host_replicas_used & (@as(u8, 1) << @intCast(rep))) != 0) {
+                ar.ring_seq[rep] = @max(ar.ring_seq[rep], end_seq);
+                ar.ring_rdma_seq[rep] = @max(ar.ring_rdma_seq[rep], s.rdma_seq_submitted);
+            }
+        }
+    }
     if (s.rdma_pending_src_rdma_seq > s.gpu_waited_rdma) {
         ar.scratch_rdma_seq = @max(ar.scratch_rdma_seq, s.rdma_pending_src_rdma_seq);
     }
@@ -2221,19 +2243,42 @@ fn arenaStore(len: usize, for_host: bool) Error!*Store {
     var after: u64 = region.begin;
     var gap_mark: u64 = 0;
     if (for_host) {
-        if (!region.ring_ready) {
-            const seq = ar.ring_seq[region.replica];
-            if (seq > s.done) try waitFor(s, seq);
-            const rseq = ar.ring_rdma_seq[region.replica];
-            if (rseq > 0) if (rdma_sync) |rs| try rs.wait_fn(rs.ctx, rseq);
-            region.ring_ready = true;
-        }
-        if (region.host_top + place_len > ar.layout.h) {
-            if (refused_wide == null) refused_wide = .{ .asked = region.host_top + place_len, .room = ar.layout.h, .host = true };
+        if (region.host_asked + place_len > ar.layout.h) {
+            if (refused_wide == null) refused_wide = .{ .asked = region.host_asked + place_len, .room = ar.layout.h, .host = true };
             return refusing("an execution's host asks past the region the load holds", error.WideFull);
         }
-        at = region.replica * ar.layout.h + region.host_top;
-        region.host_top += place_len;
+        if (ar.host_top + place_len > ar.layout.h) {
+            const cur_rep = ar.host_replica;
+            if ((region.host_replicas_used & (@as(u8, 1) << @intCast(cur_rep))) != 0) {
+                ar.ring_seq[cur_rep] = @max(ar.ring_seq[cur_rep], if (s.pass != null) s.seq else s.seq - 1);
+                ar.ring_rdma_seq[cur_rep] = @max(ar.ring_rdma_seq[cur_rep], s.rdma_seq_submitted);
+            }
+            const next_rep: u32 = (cur_rep + 1) % ar.layout.replicas;
+            const next_base = next_rep * ar.layout.h;
+            var next_top: u64 = 0;
+            for (ar.live.items) |live_store| switch (live_store.origin) {
+                .arena => |a| if (a.host and a.at >= next_base and a.at < next_base + ar.layout.h) {
+                    next_top = @max(next_top, a.at - next_base + a.len);
+                },
+                else => {},
+            };
+            if (next_top + place_len > ar.layout.h) {
+                if (refused_wide == null) refused_wide = .{ .asked = next_top + place_len, .room = ar.layout.h, .host = true };
+                return refusing("an execution's host asks past the region the load holds", error.WideFull);
+            }
+            const seq = ar.ring_seq[next_rep];
+            if (seq > s.done) try waitFor(s, seq);
+            const rseq = ar.ring_rdma_seq[next_rep];
+            if (rseq > 0) if (rdma_sync) |rs| try rs.wait_fn(rs.ctx, rseq);
+            ar.host_replica = next_rep;
+            ar.host_top = next_top;
+        } else if (ar.host_top == 0 and (region.host_replicas_used & (@as(u8, 1) << @intCast(ar.host_replica))) == 0) {
+            const seq = ar.ring_seq[ar.host_replica];
+            if (seq > s.done) try waitFor(s, seq);
+            const rseq = ar.ring_rdma_seq[ar.host_replica];
+            if (rseq > 0) if (rdma_sync) |rs| try rs.wait_fn(rs.ctx, rseq);
+        }
+        at = ar.host_replica * ar.layout.h + ar.host_top;
     } else {
         const cap = if (ar.tail_leased) ar.layout.g else (ar.layout.keep orelse ar.layout.g);
         const band_limit = std.mem.alignBackward(u64, cap / 8, ar.layout.alignment);
@@ -2267,9 +2312,7 @@ fn arenaStore(len: usize, for_host: bool) Error!*Store {
         gap_mark = got.mark;
         after = @max(after, got.mark);
     }
-    errdefer if (for_host) {
-        region.host_top -= place_len;
-    } else {
+    errdefer if (!for_host) {
         region.fit.give(gpa, at - ar.layout.h * ar.layout.replicas, at - ar.layout.h * ar.layout.replicas + place_len, after) catch {};
     };
     try ar.live.ensureUnusedCapacity(gpa, 1);
@@ -2293,6 +2336,11 @@ fn arenaStore(len: usize, for_host: bool) Error!*Store {
         }
     }
     if (comptime builtin.is_test) if (!for_host) try arena_check.handOut(s, ar, store, place_len, after);
+    if (for_host) {
+        ar.host_top += place_len;
+        region.host_asked += place_len;
+        region.host_replicas_used |= @as(u8, 1) << @intCast(ar.host_replica);
+    }
     store.live_at = @intCast(ar.live.items.len);
     ar.live.appendAssumeCapacity(store);
     if (plan.session.mode == .narrow) s.stats.arena_asks += 1 else s.stats.wide_asks += 1;
@@ -3470,15 +3518,23 @@ pub fn evalPoint() Error!void {
     if (!plan.arenaActive()) return;
     try syncState(try st());
     const ar = active_arena.?;
-    const base = region.replica * ar.layout.h;
-    var top: u64 = 0;
+    const base = ar.host_replica * ar.layout.h;
+    var cur_top: u64 = 0;
+    var live_host_bytes: u64 = 0;
+    var live_reps: u8 = 0;
     for (ar.live.items) |store| switch (store.origin) {
         .arena => |a| if (a.host) {
-            top = @max(top, a.at - base + a.len);
+            live_host_bytes += a.len;
+            if (ar.layout.h > 0) live_reps |= @as(u8, 1) << @intCast(a.at / ar.layout.h);
+            if (a.at >= base and a.at < base + ar.layout.h) {
+                cur_top = @max(cur_top, a.at - base + a.len);
+            }
         },
         else => {},
     };
-    region.host_top = top;
+    ar.host_top = cur_top;
+    region.host_asked = live_host_bytes;
+    region.host_replicas_used = live_reps;
 }
 
 /// A store over an MLX array that waits for a pass of ours is freed now, its passes waited on. MLX's allocator goes to
@@ -6092,4 +6148,164 @@ test "commitPass and pass cap flying command buffers below Metal 256 limit acros
     }
     try t.expect(max_seen > 0);
     try sync();
+}
+
+test "arena host ring: narrow bump cursor avoids waits across consecutive executions, skips ring_seq on zero host asks, wraps cleanly, and preserves WideFull" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const ops = @import("ops.zig");
+    try sync();
+
+    // (a) 10 consecutive narrow executions writing 16 B each into h=4096 trigger 0 waits and 0 drains,
+    //     and zero-host executions do not stamp ring_seq or advance the host cursor.
+    {
+        const na = try narrowArenaCreate(.{ .g = 64 << 10, .h = 4096 });
+        defer narrowArenaDestroy(na) catch {};
+        var outs: [10]*Tensor = undefined;
+        var built: usize = 0;
+        defer for (outs[0..built]) |o| release(o);
+        for (&outs) |*o| {
+            o.* = try fresh(.float32, &.{4});
+            built += 1;
+        }
+        try sync();
+        const waits0 = stats().waits;
+        const submits0 = stats().submits;
+        for (0..10) |i| {
+            const v: f32 = @floatFromInt(i + 1);
+            const vals = [_]f32{ v, v * 2, v * 3, v * 4 };
+            try beginNarrowOn(na);
+            var open = true;
+            errdefer if (open) abortNarrow();
+            {
+                const x = try fromHost(std.mem.sliceAsBytes(&vals), .float32, &.{4});
+                defer release(x);
+                const y = try ops.binary(.add, x, x);
+                defer release(y);
+                const cp = try ops.sliceUpdate(outs[i], y, &.{0}, &.{4});
+                release(outs[i]);
+                outs[i] = cp;
+                try ops.settle(outs[i]);
+            }
+            open = false;
+            try endNarrow();
+        }
+        // Interleave narrow executions with zero host asks: ring_seq and host_top stay untouched.
+        const ring_before = na.ring_seq;
+        const top_before = na.host_top;
+        const rep_before = na.host_replica;
+        for (0..4) |_| {
+            try beginNarrowOn(na);
+            var open = true;
+            errdefer if (open) abortNarrow();
+            {
+                const scratch = try ops.binary(.add, outs[0], outs[0]);
+                defer release(scratch);
+            }
+            open = false;
+            try endNarrow();
+        }
+        try t.expectEqual(waits0, stats().waits);
+        try t.expectEqual(ring_before, na.ring_seq);
+        try t.expectEqual(top_before, na.host_top);
+        try t.expectEqual(rep_before, na.host_replica);
+        try t.expect(stats().submits - submits0 <= 3); // no per-execution pass flushes
+        // Verify every execution's host payload survived intact in the single replica.
+        for (outs, 0..) |o, i| {
+            const v: f32 = @floatFromInt(i + 1);
+            const got = std.mem.bytesAsSlice(f32, try hostRead(o));
+            try t.expectEqualSlices(f32, &.{ v * 2, v * 4, v * 6, v * 8 }, @alignCast(got));
+        }
+    }
+
+    // (b) Wrapping past `ar.layout.h` across narrow executions (including mid-execution flip)
+    //     synchronizes cleanly on the prior replica with zero data corruption.
+    {
+        const na = try narrowArenaCreate(.{ .g = 64 << 10, .h = 512 });
+        defer narrowArenaDestroy(na) catch {};
+        var outs: [8]*Tensor = undefined;
+        var built: usize = 0;
+        defer for (outs[0..built]) |o| release(o);
+        for (&outs) |*o| {
+            o.* = try fresh(.float32, &.{4});
+            built += 1;
+        }
+        try sync();
+        const waits0 = stats().waits;
+        // 6 single-slot executions (256 B each): execs 0..1 fill rep 0, execs 2..3 fill rep 1,
+        // exec 4 wraps back to rep 0 (waits on rep 0), exec 5 fills rep 0.
+        for (0..6) |i| {
+            const v: f32 = @floatFromInt(100 + i);
+            const vals = [_]f32{ v, v + 1, v + 2, v + 3 };
+            try beginNarrowOn(na);
+            var open = true;
+            errdefer if (open) abortNarrow();
+            {
+                const x = try fromHost(std.mem.sliceAsBytes(&vals), .float32, &.{4});
+                defer release(x);
+                const y = try ops.binary(.add, x, x);
+                defer release(y);
+                const cp = try ops.sliceUpdate(outs[i], y, &.{0}, &.{4});
+                release(outs[i]);
+                outs[i] = cp;
+                try ops.settle(outs[i]);
+            }
+            open = false;
+            try endNarrow();
+        }
+        // First 4 executions fill both replicas without waiting; wrapping back to rep 0 waits once.
+        try t.expect(stats().waits >= waits0 + 1);
+
+        // Now start a single execution with 256 B already occupied in the current replica,
+        // asking for 512 B total (2 x 256 B): the second ask must flip replicas mid-execution and succeed!
+        try beginNarrowOn(na);
+        var open = true;
+        errdefer if (open) abortNarrow();
+        {
+            const a_vals = [_]f32{ 1, 2, 3, 4 };
+            const b_vals = [_]f32{ 10, 20, 30, 40 };
+            const a = try fromHost(std.mem.sliceAsBytes(&a_vals), .float32, &.{4});
+            defer release(a);
+            const b = try fromHost(std.mem.sliceAsBytes(&b_vals), .float32, &.{4});
+            defer release(b);
+            const sum = try ops.binary(.add, a, b);
+            defer release(sum);
+            const cp = try ops.sliceUpdate(outs[6], sum, &.{0}, &.{4});
+            release(outs[6]);
+            outs[6] = cp;
+            try ops.settle(outs[6]);
+        }
+        open = false;
+        try endNarrow();
+
+        // Also test single-execution overflow past `h = 512` (3 x 256 B > 512 B) from mid-replica -> WideFull.
+        try beginNarrowOn(na);
+        open = true;
+        {
+            const v = [_]f32{ 7, 7, 7, 7 };
+            const a = try fromHost(std.mem.sliceAsBytes(&v), .float32, &.{4});
+            defer release(a);
+            const b = try fromHost(std.mem.sliceAsBytes(&v), .float32, &.{4});
+            defer release(b);
+            try t.expectError(error.WideFull, fromHost(std.mem.sliceAsBytes(&v), .float32, &.{4}));
+            try t.expect(refused_wide != null and refused_wide.?.host);
+            try t.expectEqual(@as(u64, 512), refused_wide.?.room);
+            const sum = try ops.binary(.add, a, b);
+            defer release(sum);
+            const cp = try ops.sliceUpdate(outs[7], sum, &.{0}, &.{4});
+            release(outs[7]);
+            outs[7] = cp;
+            try ops.settle(outs[7]);
+        }
+        open = false;
+        try endNarrow();
+
+        for (0..6) |i| {
+            const v: f32 = @floatFromInt(100 + i);
+            const got = std.mem.bytesAsSlice(f32, try hostRead(outs[i]));
+            try t.expectEqualSlices(f32, &.{ v * 2, (v + 1) * 2, (v + 2) * 2, (v + 3) * 2 }, @alignCast(got));
+        }
+        try t.expectEqualSlices(f32, &.{ 11, 22, 33, 44 }, @alignCast(std.mem.bytesAsSlice(f32, try hostRead(outs[6]))));
+        try t.expectEqualSlices(f32, &.{ 14, 14, 14, 14 }, @alignCast(std.mem.bytesAsSlice(f32, try hostRead(outs[7]))));
+    }
 }
