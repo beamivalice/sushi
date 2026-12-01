@@ -139,6 +139,13 @@ pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, lin: *const Linear) 
     return lin.apply(self.linearCtx(), x);
 }
 
+pub inline fn qmatmulShared(self: *const Trunk, x: mlx.mlx_array, linears: []const *const Linear, outs: []mlx.mlx_array) !void {
+    if (trunk.linear_tap) |tap| {
+        for (linears) |lin| tap.record(tap.ctx, lin.weight(), x);
+    }
+    return Linear.applyShared(self.linearCtx(), x, linears, outs);
+}
+
 /// Final logits projection. For dense bf16 the lm_head weight is [vocab, hidden]
 /// and is NOT pre-transposed at load (when tied it aliases emb.w, which must stay
 /// [vocab, hidden] for the embedding lookup), so we project via a lazy transposed
@@ -1762,9 +1769,11 @@ pub const GdnVerifyInputs = struct {
 
 pub fn denseMLP(self: *Trunk, x: mlx.mlx_array, dw: *const DenseMlpWeights) !mlx.mlx_array {
     const stacked = try self.stackedPair(x, dw.gate_up_stack);
-    const gate = if (stacked) |pair| pair[0] else try self.qmatmul(x, &dw.gate);
+    var shared_pair: [2]mlx.mlx_array = undefined;
+    if (stacked == null) try self.qmatmulShared(x, &.{ &dw.gate, &dw.up }, &shared_pair);
+    const gate = if (stacked) |pair| pair[0] else shared_pair[0];
     defer _ = mlx.mlx_array_free(gate);
-    const up = if (stacked) |pair| pair[1] else try self.qmatmul(x, &dw.up);
+    const up = if (stacked) |pair| pair[1] else shared_pair[1];
     defer _ = mlx.mlx_array_free(up);
     const activated = try computeGeglu(self, gate, up);
     defer _ = mlx.mlx_array_free(activated);

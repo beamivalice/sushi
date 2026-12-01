@@ -21,6 +21,7 @@ const mtp_dense = @import("../mtp_dense_rows.zig");
 const mtp_qmv = @import("../mtp_qmv.zig");
 const verify_moe = @import("../verify_moe.zig");
 const verify_qmm = @import("../verify_qmm.zig");
+const affine_int8 = @import("../affine_int8_nax.zig");
 const dflash_conv = @import("../dflash_conv.zig");
 const dflash_qmv = @import("../dflash_qmv.zig");
 const kv_quant = @import("../kv_quant.zig");
@@ -1762,6 +1763,70 @@ const static_specs = [_]KernelSpec{
             .{ .name = "KCONST", .kind = .fc_int },
         },
         .fc_filter = vqmmNaxFcFilter,
+    },
+
+    // ── src/affine_int8_nax.zig (4 kernels, 2 NAX) ──
+    .{
+        .name = "sushi_affine_int8_quant",
+        .source = if (custom.is_codegen) affine_int8.QUANT_SOURCE else "",
+        .inputs = &.{.{ .name = "x", .ty = par("T") }},
+        .outputs = &.{
+            .{ .name = "xq", .ty = fix(.int8) },
+            .{ .name = "xs", .ty = fix(.float32) },
+        },
+        .params = &.{.{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s }},
+    },
+    .{
+        .name = "sushi_affine_gather_offsets",
+        .source = if (custom.is_codegen) affine_int8.GATHER_OFFSETS_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "indices", .ty = fix(.uint32) },
+            .{ .name = "M_size", .ty = fix(.int32), .scalar = true },
+            .{ .name = "E_size", .ty = fix(.int32), .scalar = true },
+        },
+        .outputs = &.{.{ .name = "offsets", .ty = fix(.int32) }},
+    },
+    .{
+        .name = "sushi_affine_int8_qmm_nax",
+        .nax = true,
+        .header = if (custom.is_codegen) affine_int8.NAX_HEADER else "",
+        .source = if (custom.is_codegen) affine_int8.QMM_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "xq", .ty = fix(.int8) },
+            .{ .name = "xs", .ty = fix(.float32) },
+            .{ .name = "w", .ty = fix(.uint32) },
+            .{ .name = "scales", .ty = par("T") },
+            .{ .name = "biases", .ty = par("T") },
+            .{ .name = "M_size", .ty = fix(.int32), .scalar = true },
+        },
+        .outputs = &.{.{ .name = "y", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "BITS", .kind = .ct_int, .ints = &.{ 4, 6, 8 } },
+            .{ .name = "ALIGNED_N", .kind = .fc_bool },
+        },
+    },
+    .{
+        .name = "sushi_affine_int8_gather_qmm_nax",
+        .nax = true,
+        .header = if (custom.is_codegen) affine_int8.NAX_HEADER else "",
+        .source = if (custom.is_codegen) affine_int8.GATHER_QMM_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "xq", .ty = fix(.int8) },
+            .{ .name = "xs", .ty = fix(.float32) },
+            .{ .name = "w", .ty = fix(.uint32) },
+            .{ .name = "scales", .ty = par("T") },
+            .{ .name = "biases", .ty = par("T") },
+            .{ .name = "offsets", .ty = fix(.int32) },
+            .{ .name = "M_size", .ty = fix(.int32), .scalar = true },
+            .{ .name = "E_size", .ty = fix(.int32), .scalar = true },
+        },
+        .outputs = &.{.{ .name = "y", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "BITS", .kind = .ct_int, .ints = &.{ 4, 6, 8 } },
+            .{ .name = "ALIGNED_N", .kind = .fc_bool },
+        },
     },
 
     // ── src/dflash_conv.zig (2 kernels) ──

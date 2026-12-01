@@ -4699,6 +4699,55 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "STAGE", .value = .{ .int = 1 } },
     };
     try testing.expect(!catalog.resolve("sushi_expert_bf16_down_reduce", &bdr_ins, &.{.bfloat16}, &bdr_bad0, &res));
+
+    // 13. Track I2 affine INT8 NAX kernels resolve and compile PSOs across bf16/f16, 4/6/8-bit, and ALIGNED_N.
+    const goff_ins = [_]catalog.RuntimeInput{
+        .{ .name = "indices", .dtype = .uint32 },
+        .{ .name = "M_size", .dtype = .int32, .scalar = true },
+        .{ .name = "E_size", .dtype = .int32, .scalar = true },
+    };
+    try testing.expect(catalog.resolve("sushi_affine_gather_offsets", &goff_ins, &.{.int32}, &.{}, &res));
+    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    for ([_]@import("metallib_spec.zig").Dtype{ .bfloat16, .float16 }) |dt| {
+        const q_ins = [_]catalog.RuntimeInput{.{ .name = "x", .dtype = dt }};
+        const q_targs = [_]catalog.RuntimeTarg{.{ .name = "T", .value = .{ .dtype = dt } }};
+        try testing.expect(catalog.resolve("sushi_affine_int8_quant", &q_ins, &.{ .int8, .float32 }, &q_targs, &res));
+        try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 256);
+
+        if (has_nax) {
+            const qmm_ins = [_]catalog.RuntimeInput{
+                .{ .name = "xq", .dtype = .int8 },
+                .{ .name = "xs", .dtype = .float32 },
+                .{ .name = "w", .dtype = .uint32 },
+                .{ .name = "scales", .dtype = dt },
+                .{ .name = "biases", .dtype = dt },
+                .{ .name = "M_size", .dtype = .int32, .scalar = true },
+            };
+            const gqmm_ins = [_]catalog.RuntimeInput{
+                .{ .name = "xq", .dtype = .int8 },
+                .{ .name = "xs", .dtype = .float32 },
+                .{ .name = "w", .dtype = .uint32 },
+                .{ .name = "scales", .dtype = dt },
+                .{ .name = "biases", .dtype = dt },
+                .{ .name = "offsets", .dtype = .int32 },
+                .{ .name = "M_size", .dtype = .int32, .scalar = true },
+                .{ .name = "E_size", .dtype = .int32, .scalar = true },
+            };
+            for ([_]i32{ 4, 6, 8 }) |bits| {
+                for ([_]bool{ false, true }) |aligned_n| {
+                    const targs = [_]catalog.RuntimeTarg{
+                        .{ .name = "T", .value = .{ .dtype = dt } },
+                        .{ .name = "BITS", .value = .{ .int = bits } },
+                        .{ .name = "ALIGNED_N", .value = .{ .boolean = aligned_n } },
+                    };
+                    try testing.expect(catalog.resolve("sushi_affine_int8_qmm_nax", &qmm_ins, &.{dt}, &targs, &res));
+                    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+                    try testing.expect(catalog.resolve("sushi_affine_int8_gather_qmm_nax", &gqmm_ins, &.{dt}, &targs, &res));
+                    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+                }
+            }
+        }
+    }
 }
 
 test "stock metallib: affine FC PSO occupancy across all 1152 specializations and archive.bin round-trip" {

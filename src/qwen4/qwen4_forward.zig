@@ -2560,11 +2560,34 @@ pub fn gatedFullAttnProjected(
     defer if (stacked) |*values| values.deinit();
     const given: ?*const AttnVerifyInputs = if (stacked) |*values| values else projected;
 
-    // Q projection
-    var q_proj: ?mlx.mlx_array = if (given) |values| values.q else try self.qmatmul(x, &fa.q);
+    // Q, K, V projections (shared INT8 activation reuse on affine-64 prefill)
+    var q_proj: ?mlx.mlx_array = null;
     defer if (given == null) if (q_proj) |a| {
         _ = mlx.mlx_array_free(a);
     };
+    var k_proj: ?mlx.mlx_array = null;
+    defer if (given == null) if (k_proj) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    var v_proj: ?mlx.mlx_array = null;
+    defer if (given == null) if (v_proj) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    if (given) |values| {
+        q_proj = values.q;
+        k_proj = values.k;
+        v_proj = values.v;
+    } else if (seq_len >= @import("../affine_int8_nax.zig").MIN_M) {
+        var qkv: [3]mlx.mlx_array = undefined;
+        try self.qmatmulShared(x, &.{ &fa.q, &fa.k, &fa.v }, &qkv);
+        q_proj = qkv[0];
+        k_proj = qkv[1];
+        v_proj = qkv[2];
+    } else {
+        q_proj = try self.qmatmul(x, &fa.q);
+        k_proj = try self.qmatmul(x, &fa.k);
+        v_proj = try self.qmatmul(x, &fa.v);
+    }
 
     // With output gate: q_proj outputs [B, S, 2*H*D], split into queries + gate
     // Without: q_proj outputs [B, S, H*D], used directly as queries
@@ -2606,16 +2629,6 @@ pub fn gatedFullAttnProjected(
         const q_shape = [_]c_int{ batch, seq_len, h_count, hd };
         try mlx.check(mlx.mlx_reshape(&queries.?, q_proj.?, &q_shape, 4, self.s));
     }
-
-    // K, V projections
-    var k_proj: ?mlx.mlx_array = if (given) |values| values.k else try self.qmatmul(x, &fa.k);
-    defer if (given == null) if (k_proj) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
-    var v_proj: ?mlx.mlx_array = if (given) |values| values.v else try self.qmatmul(x, &fa.v);
-    defer if (given == null) if (v_proj) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
 
     if (layer == 3) if (qwen4_trace) |tr| {
         Qwen4Trace.set(&tr.q3_raw, q_proj.?);

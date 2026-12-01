@@ -20,6 +20,7 @@ const seHash = trunk_helpers_test.seHash;
 const transposeBf16Weight = mlx_util.transposeBf16Weight;
 
 const expert_bf16 = @import("expert_bf16_kernels.zig");
+const affine_int8_nax = @import("affine_int8_nax.zig");
 
 pub var expert_swap_logged: bool = false;
 pub var expert_swap_total_swapped: u64 = 0;
@@ -544,8 +545,52 @@ pub fn gatherExpertMm(res: *mlx.mlx_array, x: mlx.mlx_array, w: mlx.mlx_array, s
         // correctly.
         try mlx.check(mlx.mlx_gather_mm(res, x, w, lhs_idx, rhs_idx, false, s));
     } else {
+        if (mode == .affine and bi.ctx != null) {
+            if (try affine_int8_nax.gatherMatmul(s, x, w, sc, bi, lhs_idx, rhs_idx, bits, group_size, sorted)) |gy| {
+                try mlx.check(mlx.mlx_array_set(res, gy));
+                _ = mlx.mlx_array_free(gy);
+                return;
+            }
+        }
         try mlx.check(mlx.mlx_gather_qmm(res, x, w, sc, bi, lhs_idx, rhs_idx, true, mlx.mlx_optional_int.some(@intCast(group_size)), mlx.mlx_optional_int.some(@intCast(bits)), mode.cstr(), sorted, s));
     }
+}
+
+pub fn gatherPairExpertMm(
+    res0: *mlx.mlx_array,
+    res1: *mlx.mlx_array,
+    x: mlx.mlx_array,
+    w0: mlx.mlx_array,
+    sc0: mlx.mlx_array,
+    bi0: mlx.mlx_array,
+    bits0: u32,
+    gs0: u32,
+    mode0: QuantMode,
+    w1: mlx.mlx_array,
+    sc1: mlx.mlx_array,
+    bi1: mlx.mlx_array,
+    bits1: u32,
+    gs1: u32,
+    mode1: QuantMode,
+    lhs_idx: mlx.mlx_array,
+    rhs_idx: mlx.mlx_array,
+    sorted: bool,
+    s: mlx.mlx_stream,
+) !void {
+    if (sc0.ctx != null and sc1.ctx != null and bi0.ctx != null and bi1.ctx != null and mode0 == .affine and mode1 == .affine) {
+        var pair: [2]mlx.mlx_array = undefined;
+        if (try affine_int8_nax.gatherPairMatmul(s, x, lhs_idx, rhs_idx, w0, sc0, bi0, bits0, gs0, w1, sc1, bi1, bits1, gs1, sorted, &pair)) {
+            defer {
+                _ = mlx.mlx_array_free(pair[0]);
+                _ = mlx.mlx_array_free(pair[1]);
+            }
+            try mlx.check(mlx.mlx_array_set(res0, pair[0]));
+            try mlx.check(mlx.mlx_array_set(res1, pair[1]));
+            return;
+        }
+    }
+    try gatherExpertMm(res0, x, w0, sc0, bi0, lhs_idx, rhs_idx, bits0, gs0, mode0, sorted, s);
+    try gatherExpertMm(res1, x, w1, sc1, bi1, lhs_idx, rhs_idx, bits1, gs1, mode1, sorted, s);
 }
 
 fn seSplitViews(s: mlx.mlx_stream, gate_up: mlx.mlx_array, down_raw: mlx.mlx_array, u: c_int, inter: c_int, hidden: c_int) !struct { gate: mlx.mlx_array, up: mlx.mlx_array, down: mlx.mlx_array } {
@@ -1357,4 +1402,96 @@ test "the GPU expert pick declines a shape its threadgroup cannot hold" {
     const a_starved = mlx.mlx_array_new_data(&starved, &[_]c_int{2048}, 1, .uint8);
     defer _ = mlx.mlx_array_free(a_starved);
     try testing.expectError(error.UnsupportedShape, expertPickGpu(a_ids, a_logits, a_map, a_starved, 0.2, s));
+}
+
+test "gatherPairExpertMm reuses INT8 NAX when both projections qualify and falls back cleanly on mixed bits" {
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s) or !@import("nax_gate.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x9A72);
+    const rnd = prng.random();
+
+    const experts: c_int = 4;
+    const rows: c_int = 128; // avg 32 >= GATHER_MIN_AVG_ROWS (16)
+    const k: c_int = 128;
+    const n: c_int = 96;
+    var host_inds: [rows]u32 = undefined;
+    for (&host_inds, 0..) |*id, i| id.* = @intCast(i / 32);
+    const rhs = mlx.mlx_array_new_data(&host_inds, &.{rows}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(rhs);
+
+    const w_bf0 = try test_support.attn256RandBf16Scaled(rnd, &.{ experts, n, k }, 1.0, s);
+    defer _ = mlx.mlx_array_free(w_bf0);
+    const w_bf1 = try test_support.attn256RandBf16Scaled(rnd, &.{ experts, n, k }, 1.0, s);
+    defer _ = mlx.mlx_array_free(w_bf1);
+
+    var t0 = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(t0);
+    try mlx.check(mlx.mlx_quantize(&t0, w_bf0, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{}, s));
+    var w0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w0);
+    var sc0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sc0);
+    var bi0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bi0);
+    try mlx.check(mlx.mlx_vector_array_get(&w0, t0, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&sc0, t0, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&bi0, t0, 2));
+
+    var t1 = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(t1);
+    try mlx.check(mlx.mlx_quantize(&t1, w_bf1, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{}, s));
+    var w1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w1);
+    var sc1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sc1);
+    var bi1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bi1);
+    try mlx.check(mlx.mlx_vector_array_get(&w1, t1, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&sc1, t1, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&bi1, t1, 2));
+
+    // Also test 2-bit weight for partial w1-ineligible fallback.
+    var t2 = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(t2);
+    try mlx.check(mlx.mlx_quantize(&t2, w_bf1, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(2), "affine", .{}, s));
+    var w2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w2);
+    var sc2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sc2);
+    var bi2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bi2);
+    try mlx.check(mlx.mlx_vector_array_get(&w2, t2, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&sc2, t2, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&bi2, t2, 2));
+
+    const x = try test_support.attn256RandBf16Scaled(rnd, &.{ rows, 1, k }, 1.0, s);
+    defer _ = mlx.mlx_array_free(x);
+
+    // Eligible pair (4-bit + 8-bit) engages grouped INT8 NAX for both.
+    var p0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(p0);
+    var p1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(p1);
+    const before_pair = affine_int8_nax.gather_engaged;
+    try gatherPairExpertMm(&p0, &p1, x, w0, sc0, bi0, 4, 64, .affine, w1, sc1, bi1, 8, 64, .affine, .{}, rhs, true, s);
+    try testing.expectEqual(before_pair + 2, affine_int8_nax.gather_engaged);
+
+    var r0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(r0);
+    try gatherExpertMm(&r0, x, w0, sc0, bi0, .{}, rhs, 4, 64, .affine, true, s);
+    try testing.expect(try test_support.qsaArraysAllEqual(p0, r0, s));
+
+    // Partial fallback (w0 4-bit + w1 2-bit): falls back per projection cleanly (1 INT8 + 1 stock).
+    var f0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f0);
+    var f1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f1);
+    const before_fb = affine_int8_nax.gather_engaged;
+    try gatherPairExpertMm(&f0, &f1, x, w0, sc0, bi0, 4, 64, .affine, w2, sc2, bi2, 2, 64, .affine, .{}, rhs, true, s);
+    try testing.expectEqual(before_fb + 1, affine_int8_nax.gather_engaged);
+    try testing.expect(try test_support.qsaArraysAllEqual(f0, r0, s));
+    const f1_vals = try test_support.evalToF32(alloc, f1, @intCast(rows * n), s);
+    defer alloc.free(f1_vals);
+    try testing.expect(std.math.isFinite(f1_vals[0]));
 }

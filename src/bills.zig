@@ -2975,16 +2975,43 @@ pub fn rateGroupedPrefillBytesPerRow(config: *const model_mod.ModelConfig) u64 {
     return top_k * 2 * (@as(u64, config.hidden_size) * (2 + down) + 3 * @as(u64, config.moe_intermediate_size));
 }
 
+/// Whether `affine_int8_nax` handles this model's affine projections on the active machine,
+/// unpacking weights in threadgroup SRAM with zero decoded BF16 weight matrix.
+pub fn affineInt8NaxCoversConfig(config: *const model_mod.ModelConfig) bool {
+    if (config.quant_mode != .affine or config.quant_group_size != 64) return false;
+    if (config.quant_bits != 4 and config.quant_bits != 6 and config.quant_bits != 8) return false;
+    return @import("affine_int8_nax.zig").enabled() and @import("nax_gate.zig").verifyQmmNaxAvailable();
+}
+
+/// Quantized activation scratch (`xq` + `xs`, plus grouped MoE `offsets`) held by
+/// `affine_int8_nax` on NAX-eligible prefill forwards (`fwd >= MIN_M`).
+pub fn affineInt8ScratchBytes(config: *const model_mod.ModelConfig, fwd: u64) u64 {
+    const affine_int8 = @import("affine_int8_nax.zig");
+    if (!affineInt8NaxCoversConfig(config) or fwd < affine_int8.MIN_M) return 0;
+    const in_dim: u64 = @max(@as(u64, config.hidden_size), prefillFfnWidth(config));
+    var bytes: u64 = affine_int8.scratchBytes(fwd, in_dim);
+    if (config.isMoe() and config.num_experts > 0) {
+        const top_k: u64 = @max(@as(u64, config.num_experts_per_tok), 1);
+        const sorted_rows = fwd *| top_k;
+        if (sorted_rows / @as(u64, config.num_experts) >= affine_int8.GATHER_MIN_AVG_ROWS) {
+            const moe_dim: u64 = @max(@as(u64, config.hidden_size), @as(u64, config.moe_intermediate_size));
+            bytes +|= affine_int8.scratchBytes(sorted_rows, moe_dim) + @as(u64, config.num_experts) * 4;
+        }
+    }
+    return bytes;
+}
+
 /// The dequantized-weight working set `verify_moe.prefillDqGemm` materializes
 /// (a bf16 copy of the weight plus its transpose, ~3 alive across the layer
 /// loop). Chunk-INDEPENDENT — it is weights, not activations — and billed only
-/// where the route can fire: affine-quantized weights, and (inside
-/// `prefillMemoryNeeded`) forwards at least `PREFILL_DQ_GEMM_MIN_M` wide.
-/// Reads the same kill switch the route does, so an A/B with the route off
-/// does not get billed for it.
+/// where the route can fire: affine-quantized weights when INT8 NAX does not
+/// cover the config, and (inside `prefillMemoryNeeded`) forwards at least
+/// `PREFILL_DQ_GEMM_MIN_M` wide. Reads the same kill switches the routes do,
+/// so an A/B with a route off reflects its real allocation.
 pub fn prefillDequantWeightBytes(config: *const model_mod.ModelConfig) u64 {
     if (config.quant_bits == 0 or config.quant_mode != .affine) return 0;
     if (!trunk.prefillDqGemmEnabled()) return 0;
+    if (affineInt8NaxCoversConfig(config)) return 0;
     return 3 * prefillFfnWidth(config) * @as(u64, config.hidden_size) * 2;
 }
 
@@ -3600,7 +3627,8 @@ pub fn forwardWidthBytes(config: *const model_mod.ModelConfig, _: u64, fwd: u64,
     return qsaMaskBytes(config, fwd, keys) +
         slidingBandScoreBytes(config, fwd) +
         fp8DequantScratchBytes(config, fwd) +
-        trunkDecodeScratchBytes(config, fwd);
+        trunkDecodeScratchBytes(config, fwd) +
+        affineInt8ScratchBytes(config, fwd);
 }
 
 /// The rows a decode step's forward carries: a speculative round's verify block, else one.
