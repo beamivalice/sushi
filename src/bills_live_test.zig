@@ -447,23 +447,23 @@ const ArchCfg = struct { name: []const u8, cfg: model_mod.ModelConfig };
 /// geometry, GLM with and without its DFlash2 assistant, DeepSeek on MLX and Cooler.
 fn everyArchConfig(fx: *const fixtures.PinFx, glm_dflash: *const model_mod.ModelConfig, out: *[9]ArchCfg) []ArchCfg {
     var n: usize = 0;
-    if (bills.archBuilt("qwen4")) {
+    if (fixtures.archBuilt("qwen4")) {
         out[n] = .{ .name = "qwen-mlx", .cfg = fixtures.qwen4MeasuredTestConfig() };
         out[n + 1] = .{ .name = "qwen-cooler", .cfg = @import("qwen4/qwen4_bill_test.zig").coolerFlashNext() };
         out[n + 2] = .{ .name = "qwen-pack", .cfg = fx.qwen };
         n += 3;
     }
-    if (bills.archBuilt("mimo2")) {
+    if (fixtures.archBuilt("mimo2")) {
         out[n] = .{ .name = "mimo", .cfg = fx.mimo };
         out[n + 1] = .{ .name = "mimo-flash", .cfg = fixtures.mimoV2FlashBillConfig() };
         n += 2;
     }
-    if (bills.archBuilt("glm5")) {
+    if (fixtures.archBuilt("glm5")) {
         out[n] = .{ .name = "glm", .cfg = fx.glm };
         out[n + 1] = .{ .name = "glm-dflash", .cfg = glm_dflash.* };
         n += 2;
     }
-    if (bills.archBuilt("dsv41")) {
+    if (fixtures.archBuilt("dsv41")) {
         out[n] = .{ .name = "dsv-mlx", .cfg = fx.dsv };
         out[n].cfg.cooler.for_test = false;
         out[n + 1] = .{ .name = "dsv-cooler", .cfg = fx.dsv };
@@ -512,7 +512,7 @@ test "a request's prefill phase and its decode phase less the decode transient n
     const edge = trunk.KVCache.RESERVE_MIN_TOKENS;
     var falls: u32 = 0;
     for ([_]bool{ false, true }) |tier| {
-        const guard = bills.TierGuard.pin(false, if (tier) launch_state.prefix_cache_disk_bytes else 0);
+        const guard = fixtures.TierGuard.pin(false, if (tier) launch_state.prefix_cache_disk_bytes else 0);
         defer guard.restore();
         for (cfgs) |*c| for ([_]bool{ false, true }) |mtp| for ([_]u64{ 512, 8192 }) |chunk| for ([_]u64{ 16_383, 32_768, 70_001, 262_144 }) |ctx| {
             const warm: bills.WarmPrefix = .{ .mtp_on = mtp };
@@ -698,7 +698,7 @@ test "#109: admission under a declared wired limit reads the same room whatever 
 }
 
 test "a 64 GB Mac at a declared 59,000 MB serves the 2.75 pack at kv8 to 262,144 with a 124K prompt, and an image at 131,072 and 262,144, whatever free RAM other apps leave" {
-    if (!bills.archBuilt("qwen4")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     var cfg = try model_mod.parseConfigFromJson(testing.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(testing.allocator);
     cfg.expert_layout = .exl3_k4;
@@ -779,7 +779,7 @@ test "DeepSeek streamed under a declared wired limit reads the limit's floor as 
     const dsv41_config = @import("dsv41/dsv41_config.zig");
     var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
     // A build without DeepSeek (`-Darchs`) has no field of its config to set.
-    if (comptime bills.archBuilt("dsv41")) cfg.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
+    if (comptime fixtures.archBuilt("dsv41")) cfg.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
     cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     cfg.max_position_embeddings = 1_048_576;
     cfg.cooler.for_test = true;
@@ -848,7 +848,7 @@ test "owner ruling: a declared iogpu.wired_limit_mb is the ceiling of every load
     const mimo = fixtures.mimoV2FlashBillConfig();
     const dsv41_config = @import("dsv41/dsv41_config.zig");
     var dsv = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_resident = true };
-    if (comptime bills.archBuilt("dsv41")) dsv.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
+    if (comptime fixtures.archBuilt("dsv41")) dsv.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
     dsv.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     dsv.max_position_embeddings = 1_048_576;
     // A 128 GB Mac whose owner lowered the limit under macOS's default 75% (98,304 MiB) to keep room for other apps,
