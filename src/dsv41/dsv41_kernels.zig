@@ -3435,6 +3435,153 @@ pub fn markovStepWith(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A
     return .{ .row = o[0], .pick = pick[0], .conf = o[3] };
 }
 
+/// Batched Markov step for `M` (2..8) active requests in `draftBatch`: streams the 66 MB `head` `[V, R]`
+/// ONCE across all `M` requests instead of `M` separate reads, preserving bit-exact `fma` and tie-breaking.
+pub const MARKOV_ROW_BATCH_SOURCE =
+    \\const uint tid = thread_index_in_threadgroup, tgx = threadgroup_position_in_grid.x;
+    \\const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    \\const int V = logits_shape[1], D = hout_shape[1];
+    \\const int G = (V + TG - 1) / TG;
+    \\threadgroup float t_me[M * 256];
+    \\for (int r = 0; r < M; ++r) {
+    \\  const device T* me = embed + size_t(prevs[r]) * R;
+    \\  for (int j = int(tid); j < R; j += TG) t_me[r * R + j] = float(me[j]);
+    \\}
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\const int v = int(tgx) * TG + int(tid);
+    \\float val[M];
+    \\#pragma clang loop unroll(full)
+    \\for (int r = 0; r < M; ++r) val[r] = -INFINITY;
+    \\if (v < V) {
+    \\  const device T* w = head + size_t(v) * R;
+    \\  float4 s[M];
+    \\  #pragma clang loop unroll(full)
+    \\  for (int r = 0; r < M; ++r) s[r] = float4(0.0f);
+    \\  int j = 0;
+    \\  if ((R & 3) == 0) {
+    \\    for (; j + 4 <= R; j += 4) {
+    \\      const metal::vec<T, 4> wv = *(const device metal::vec<T, 4>*)(w + j);
+    \\      const float4 wf = float4(float(wv.x), float(wv.y), float(wv.z), float(wv.w));
+    \\      #pragma clang loop unroll(full)
+    \\      for (int r = 0; r < M; ++r) {
+    \\        const float4 mv = *(const threadgroup float4*)(t_me + r * R + j);
+    \\        s[r] = metal::fma(wf, mv, s[r]);
+    \\      }
+    \\    }
+    \\  } else {
+    \\    for (; j + 4 <= R; j += 4) {
+    \\      const float4 wf = float4(float(w[j]), float(w[j + 1]), float(w[j + 2]), float(w[j + 3]));
+    \\      #pragma clang loop unroll(full)
+    \\      for (int r = 0; r < M; ++r) s[r] = metal::fma(wf, *(const threadgroup float4*)(t_me + r * R + j), s[r]);
+    \\    }
+    \\    for (; j < R; ++j) {
+    \\      const float wf = float(w[j]);
+    \\      #pragma clang loop unroll(full)
+    \\      for (int r = 0; r < M; ++r) s[r].x = metal::fma(wf, t_me[r * R + j], s[r].x);
+    \\    }
+    \\  }
+    \\  #pragma clang loop unroll(full)
+    \\  for (int r = 0; r < M; ++r) {
+    \\    val[r] = logits[size_t(rows[r]) * V + v] + ((s[r].x + s[r].y) + (s[r].z + s[r].w));
+    \\    if (WRITE_ROW) row[size_t(r) * V + v] = val[r];
+    \\  }
+    \\}
+    \\threadgroup float sg_val[M * (TG / 32)], sg_c[M * (TG / 32)];
+    \\threadgroup int sg_idx[M * (TG / 32)];
+    \\#pragma clang loop unroll(full)
+    \\for (int r = 0; r < M; ++r) {
+    \\  const float smx = metal::simd_max(val[r]);
+    \\  const int sbi = metal::simd_min((val[r] == smx && v < V) ? int(tid) : 0x7fffffff);
+    \\  if (lane == 0u) { sg_val[r * (TG / 32) + sg] = smx; sg_idx[r * (TG / 32) + sg] = sbi; }
+    \\}
+    \\if (tgx == 0u) {
+    \\  for (int r = 0; r < M; ++r) {
+    \\    const int rk = rows[r];
+    \\    float c = 0.0f;
+    \\    for (int i = int(tid); i < D + R; i += TG) {
+    \\      const float xv = i < D ? float(hout[size_t(rk) * D + i]) : t_me[r * R + (i - D)];
+    \\      c = metal::fma(xv, cw[i], c);
+    \\    }
+    \\    c = metal::simd_sum(c);
+    \\    if (lane == 0u) sg_c[r * (TG / 32) + sg] = c;
+    \\  }
+    \\}
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\if (sg == 0u) {
+    \\  for (int r = 0; r < M; ++r) {
+    \\    const float lv = lane < (TG / 32u) ? sg_val[r * (TG / 32) + lane] : -INFINITY;
+    \\    const int li = lane < (TG / 32u) ? sg_idx[r * (TG / 32) + lane] : 0x7fffffff;
+    \\    const float bmx = metal::simd_max(lv);
+    \\    const int bbi = metal::simd_min(lv == bmx ? li : 0x7fffffff);
+    \\    if (lane == 0u) {
+    \\      part_val[size_t(r) * G + tgx] = bmx;
+    \\      part_idx[size_t(r) * G + tgx] = (bbi < TG) ? (int(tgx) * TG + bbi) : 0x7fffffff;
+    \\    }
+    \\    if (tgx == 0u) {
+    \\      const float cs = metal::simd_sum(lane < (TG / 32u) ? sg_c[r * (TG / 32) + lane] : 0.0f);
+    \\      if (lane == 0u) conf[r] = cs;
+    \\    }
+    \\  }
+    \\}
+;
+
+pub const MARKOV_PICK_BATCH_SOURCE =
+    \\const uint tid = thread_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    \\const int r = int(threadgroup_position_in_grid.y);
+    \\const int n = part_val_shape[1];
+    \\const size_t base = size_t(r) * size_t(n);
+    \\float bv = -INFINITY;
+    \\int bi = 0x7fffffff;
+    \\for (int i = int(tid); i < n; i += 256) {
+    \\  const float v = part_val[base + i];
+    \\  const int idx = part_idx[base + i];
+    \\  if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
+    \\}
+    \\const float smx = metal::simd_max(bv);
+    \\const int sbi = metal::simd_min(bv == smx ? bi : 0x7fffffff);
+    \\threadgroup float sg_val[8];
+    \\threadgroup int sg_idx[8];
+    \\if (lane == 0u) { sg_val[sg] = smx; sg_idx[sg] = sbi; }
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\if (sg == 0u) {
+    \\  const float lv = lane < 8u ? sg_val[lane] : -INFINITY;
+    \\  const int li = lane < 8u ? sg_idx[lane] : 0x7fffffff;
+    \\  const float bmx = metal::simd_max(lv);
+    \\  const int bbi = metal::simd_min(lv == bmx ? li : 0x7fffffff);
+    \\  if (lane == 0u) pick[r] = (bbi < 0x7fffffff) ? bbi : 0;
+    \\}
+;
+
+var markov_row_batch_def = Def{ .name = "dsv41_markov_row_batch", .ins = &.{ "logits", "head", "embed", "prevs", "hout", "cw", "rows" }, .outs = &.{ "row", "part_val", "part_idx", "conf" }, .source = MARKOV_ROW_BATCH_SOURCE };
+var markov_pick_batch_def = Def{ .name = "dsv41_markov_pick_batch", .ins = &.{ "part_val", "part_idx" }, .outs = &.{"pick"}, .source = MARKOV_PICK_BATCH_SOURCE };
+
+/// Batched Markov step across `m` (2..8) requests sharing one pass over `head` `[V, R]`.
+pub fn markovStepBatch(sc: *Scope, logits: A, head: A, embed: A, prevs: A, hout: A, cw: A, row_idxs: []const i32, write_row: bool) !MarkovStep {
+    const m = row_idxs.len;
+    const tg: usize = 256;
+    const v = dim(logits, 1);
+    const groups = (v + tg - 1) / tg;
+    var o: [4]A = undefined;
+    try launch(sc, &markov_row_batch_def, &.{ logits, head, embed, prevs, hout, cw, try sc.ints(row_idxs, &.{ci(m)}) }, &.{
+        .{ .shape = &.{ ci(m), if (write_row) ci(v) else 1 }, .dt = .float32 },
+        .{ .shape = &.{ ci(m), ci(groups) }, .dt = .float32 },
+        .{ .shape = &.{ ci(m), ci(groups) }, .dt = .int32 },
+        .{ .shape = &.{ci(m)}, .dt = .float32 },
+    }, .{ groups * tg, 1, 1 }, .{ tg, 1, 1 }, &.{
+        .{ .name = "R", .v = ci(dim(head, 1)) },
+        .{ .name = "TG", .v = ci(tg) },
+        .{ .name = "M", .v = ci(m) },
+        .{ .name = "WRITE_ROW", .v = @intFromBool(write_row) },
+    }, &.{
+        .{ .name = "T", .dt = mlx.mlx_array_dtype(head) },
+        .{ .name = "HT", .dt = mlx.mlx_array_dtype(hout) },
+    }, &o);
+    var pick: [1]A = undefined;
+    try launch(sc, &markov_pick_batch_def, &.{ o[1], o[2] }, &.{.{ .shape = &.{ci(m)}, .dt = .int32 }}, .{ 256, m, 1 }, .{ 256, 1, 1 }, &.{}, &.{}, &pick);
+    return .{ .row = o[0], .pick = pick[0], .conf = o[3] };
+}
+
 /// Local `(max_val_f32_bits, global_idx)` packed as `[L, 2]` uint32 (`8 B/row`) over a vocab-sharded logits slice.
 pub const LOCAL_ARGMAX_SOURCE =
     \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
@@ -8354,4 +8501,59 @@ test "dsv41 kernels: hcStageFastEx matches hcExpandFused + hcStageFast and local
     try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(pick_u));
     const got_u = try sc_mod.hostI32(try sc.view(pick_u, .int32));
     try testing.expectEqual(@as(u32, 13345), @as(u32, @bitCast(got_u[0])));
+}
+
+test "dsv41 markovStepBatch matches sequential markovStepWith bit-for-bit" {
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+    const V: usize = 1024;
+    const R: usize = 256;
+    const D: usize = 128;
+    const total_rows: usize = 8;
+    var prng = std.Random.DefaultPrng.init(0x5a17e4);
+    const rnd = prng.random();
+    const logits_h = try testing.allocator.alloc(f32, total_rows * V);
+    defer testing.allocator.free(logits_h);
+    for (logits_h) |*v| v.* = rnd.float(f32) * 4.0 - 2.0;
+    const head_h = try testing.allocator.alloc(f32, V * R);
+    defer testing.allocator.free(head_h);
+    for (head_h) |*v| v.* = rnd.float(f32) * 0.2 - 0.1;
+    const embed_h = try testing.allocator.alloc(f32, V * R);
+    defer testing.allocator.free(embed_h);
+    for (embed_h) |*v| v.* = rnd.float(f32) * 0.2 - 0.1;
+    const hout_h = try testing.allocator.alloc(f32, total_rows * D);
+    defer testing.allocator.free(hout_h);
+    for (hout_h) |*v| v.* = rnd.float(f32) * 0.5 - 0.25;
+    const cw_h = try testing.allocator.alloc(f32, D + R);
+    defer testing.allocator.free(cw_h);
+    for (cw_h) |*v| v.* = rnd.float(f32) * 0.2 - 0.1;
+    const logits = try sc.floats(logits_h, &.{ ci(total_rows), ci(V) });
+    const head = try sc.astype(try sc.floats(head_h, &.{ ci(V), ci(R) }), .bfloat16);
+    const embed = try sc.astype(try sc.floats(embed_h, &.{ ci(V), ci(R) }), .bfloat16);
+    const hout = try sc.astype(try sc.floats(hout_h, &.{ ci(total_rows), ci(D) }), .bfloat16);
+    const cw = try sc.floats(cw_h, &.{ci(D + R)});
+    const prev_vals = [_]i32{ 17, 513, 0, 1023, 42, 777, 128, 999 };
+    const row_vals = [_]i32{ 0, 2, 5, 7, 1, 3, 4, 6 };
+    for ([_]usize{ 2, 4, 8 }) |m| {
+        const prevs = try sc.ints(prev_vals[0..m], &.{ci(m)});
+        const batched = try markovStepBatch(&sc, logits, head, embed, prevs, hout, cw, row_vals[0..m], true);
+        try testing.expectEqual(@as(c_int, 0), mlx.mlx_array_eval(batched.pick));
+        try testing.expectEqual(@as(c_int, 0), mlx.mlx_array_eval(batched.conf));
+        try testing.expectEqual(@as(c_int, 0), mlx.mlx_array_eval(batched.row));
+        const bp = mlx.mlx_array_data_int32(batched.pick).?[0..m];
+        const bc = mlx.mlx_array_data_float32(batched.conf).?[0..m];
+        const br = mlx.mlx_array_data_float32(batched.row).?[0 .. m * V];
+        for (0..m) |i| {
+            const single = try markovStepWith(&sc, logits, head, embed, try sc.ints(prev_vals[i .. i + 1], &.{1}), hout, cw, @intCast(row_vals[i]), true);
+            try testing.expectEqual(@as(c_int, 0), mlx.mlx_array_eval(single.pick));
+            try testing.expectEqual(@as(c_int, 0), mlx.mlx_array_eval(single.conf));
+            try testing.expectEqual(@as(c_int, 0), mlx.mlx_array_eval(single.row));
+            try testing.expectEqual(mlx.mlx_array_data_int32(single.pick).?[0], bp[i]);
+            try testing.expectEqual(@as(u32, @bitCast(mlx.mlx_array_data_float32(single.conf).?[0])), @as(u32, @bitCast(bc[i])));
+            const sr = mlx.mlx_array_data_float32(single.row).?[0..V];
+            try testing.expect(bitsEqual(sr, br[i * V .. (i + 1) * V]));
+        }
+    }
 }

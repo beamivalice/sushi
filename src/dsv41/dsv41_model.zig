@@ -3088,6 +3088,7 @@ pub fn fusedHeads(sc: *Scope, sink: A, q: A, keys_w: A, wp: usize, window: usize
 pub const DsBatch = struct {
     keys: []const A,
     rows: []const usize,
+    p0s: []const usize = &.{},
     pos: A,
 };
 
@@ -3142,10 +3143,43 @@ fn dsparkAttention(sc: *Scope, m: *const Model, li: usize, h: A, ds: DsKeys, p0:
     if (ds.batch) |batch| {
         const in = try attnQuery(sc, m, ly, h, m.maxJoinedRows());
         const qr = in[0];
-        const q_all = try ropeQ(sc, m, try sc.reshape(try ly.wq_b.apply(sc, qr), &.{ ci(B), ci(c.heads), ci(hd) }), rope, batch.pos, false, .none, null);
-        const kv_all = try windowRow(sc, m, ly, in[1], rope, batch.pos);
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
         const n = batch.rows.len;
+        var all_bf16 = batch.p0s.len == n;
+        if (all_bf16) for (batch.keys) |wk| {
+            if (mlx.mlx_array_dtype(wk) != .bfloat16) {
+                all_bf16 = false;
+                break;
+            }
+        };
+        const can_nax_b = m.attn_nax and m.tap == null and m.trace == null and
+            fusedOn(sc, m) and mlx.engine.isStream(sc.s) and c.rope_dim > 0 and
+            m.act == .bfloat16 and all_bf16 and
+            kernels.attnDecodeNaxFits(c.heads, hd, m.act, m.act, false, 0) and
+            kernels.attnEpilogueFits(c.heads, hd, c.o_groups) and kernels.kvRowFits(hd);
+        if (can_nax_b) {
+            const q_flat = if (ly.wq_b.stq) |qb|
+                (if (try exl3.linear.linearRope(sc.s, qr, qb.p, qb.dec, .{ .rows = sc.rows }, .{ .freqs = rope, .pos = batch.pos, .hd = ci(hd), .rd = ci(c.rope_dim) })) |y| try sc.keep(y) else null)
+            else
+                null;
+            const q_all = if (q_flat) |qf|
+                try sc.reshape(qf, &.{ ci(B), ci(c.heads), ci(hd) })
+            else
+                try ropeQ(sc, m, try sc.reshape(try ly.wq_b.apply(sc, qr), &.{ ci(B), ci(c.heads), ci(hd) }), rope, batch.pos, false, .none, null);
+            const kv_all = try kernels.kvRow(sc, in[1], ly.kv_norm, rope, batch.pos, c.rope_dim, c.eps, m.qat_on);
+            const heads_g = try sc.a.alloc(A, n);
+            defer sc.a.free(heads_g);
+            var r0: usize = 0;
+            for (batch.rows, batch.keys, batch.p0s, 0..) |br, win_k, p0_i, i| {
+                const r1 = r0 + br;
+                heads_g[i] = try kernels.attnDsparkNax(sc, try sc.slice(q_all, 0, r0, r1), win_k, try sc.slice(kv_all, 0, r0, r1), ly.sink, p0_i, scale, rope, c.rope_dim, m.qat_on, c.o_groups, null, null);
+                r0 = r1;
+            }
+            const joined_g = if (n == 1) heads_g[0] else try sc.concat(heads_g, 1);
+            return attnOutGrouped(sc, m, li, ly, joined_g, null);
+        }
+        const q_all = try ropeQ(sc, m, try sc.reshape(try ly.wq_b.apply(sc, qr), &.{ ci(B), ci(c.heads), ci(hd) }), rope, batch.pos, false, .none, null);
+        const kv_all = try windowRow(sc, m, ly, in[1], rope, batch.pos);
         const heads = try sc.a.alloc(A, n);
         defer sc.a.free(heads);
         var r0: usize = 0;
@@ -7473,6 +7507,8 @@ pub fn draftBatch(
     defer dummy.deinit(gpa);
 
     var stage_keys: [16]A = undefined;
+    var stage_p0s: [16]usize = undefined;
+    for (reqs, 0..) |req, i| stage_p0s[i] = req.state.?.n;
     for (0..c.n_mtp) |si| {
         for (reqs, 0..) |req, i| {
             const st_i = &req.state.?;
@@ -7480,7 +7516,7 @@ pub fn draftBatch(
             stage_keys[i] = try st_i.ds[si].read(&sc, st_i.n - win, st_i.n);
         }
         const out = try block(&sc, m, &reqs[0].state.?, c.layers + si, x, pre, 0, &dummy, SPAN, .{
-            .batch = .{ .keys = stage_keys[0..n_reqs], .rows = rows_usize[0..n_reqs], .pos = pos_all },
+            .batch = .{ .keys = stage_keys[0..n_reqs], .rows = rows_usize[0..n_reqs], .p0s = stage_p0s[0..n_reqs], .pos = pos_all },
         }, &.{});
         x = try sc.keep(out.x);
         pre = try sc.keep(out.pre);
@@ -7507,7 +7543,54 @@ pub fn draftBatch(
     var rows_all: [16]A = undefined;
     var confs_all: [16]A = undefined;
     var r0: usize = 0;
-    for (t1s, widths) |t1, b| {
+    const can_batch_markov = !use_packed and fused and n_reqs >= 2 and n_reqs <= 8 and dim(mhead, 1) <= 256;
+    if (can_batch_markov) {
+        var req_r0: [16]usize = undefined;
+        var cur_ids: [16]A = undefined;
+        var max_b: usize = 0;
+        for (t1s, widths, 0..) |t1, b, i| {
+            req_r0[i] = r0;
+            cur_ids[i] = try sc.reshape(try sc.i(@intCast(t1)), &.{1});
+            if (b > max_b) max_b = b;
+            r0 += b;
+        }
+        for (0..max_b) |k| {
+            var active_req: [8]usize = undefined;
+            var active_prev: [8]A = undefined;
+            var active_row: [8]i32 = undefined;
+            var na: usize = 0;
+            for (widths, 0..) |b, i| {
+                if (k < b) {
+                    active_req[na] = i;
+                    active_prev[na] = cur_ids[i];
+                    active_row[na] = @intCast(req_r0[i] + k);
+                    na += 1;
+                }
+            }
+            if (na == 1) {
+                const i = active_req[0];
+                const lg_i = try sc.slice(logits, 0, req_r0[i], req_r0[i] + widths[i]);
+                const h_i = try sc.slice(hout, 0, req_r0[i], req_r0[i] + widths[i]);
+                const step = try kernels.markovStepWith(&sc, lg_i, mhead, ds.markov_embed, cur_ids[i], h_i, ds.conf, k, with_heads);
+                rows_all[req_r0[i] + k] = step.row;
+                if (with_conf) confs_all[req_r0[i] + k] = step.conf;
+                cur_ids[i] = step.pick;
+                picks_all[req_r0[i] + k] = step.pick;
+            } else {
+                const prevs_k = try sc.concat(active_prev[0..na], 0);
+                const step = try kernels.markovStepBatch(&sc, logits, mhead, ds.markov_embed, prevs_k, hout, ds.conf, active_row[0..na], with_heads);
+                for (0..na) |a| {
+                    const i = active_req[a];
+                    const pos_slot = req_r0[i] + k;
+                    const pk = try sc.slice(step.pick, 0, a, a + 1);
+                    cur_ids[i] = pk;
+                    picks_all[pos_slot] = pk;
+                    if (with_heads) rows_all[pos_slot] = try sc.slice(step.row, 0, a, a + 1);
+                    if (with_conf) confs_all[pos_slot] = try sc.slice(step.conf, 0, a, a + 1);
+                }
+            }
+        }
+    } else for (t1s, widths) |t1, b| {
         const r1 = r0 + b;
         const lg_i = try sc.slice(logits, 0, r0, r1);
         const h_i = try sc.slice(hout, 0, r0, r1);

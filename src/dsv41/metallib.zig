@@ -1527,6 +1527,42 @@ pub const specs: []const KernelSpec = &.{
         .outputs = &.{.{ .name = "pick", .ty = fix(.int32) }},
     },
     .{
+        .name = "dsv41_markov_row_batch",
+        .source = k.MARKOV_ROW_BATCH_SOURCE,
+        .inputs = &.{
+            .{ .name = "logits", .ty = fix(.float32) },
+            .{ .name = "head", .ty = par("T") },
+            .{ .name = "embed", .ty = par("T") },
+            .{ .name = "prevs", .ty = fix(.int32) },
+            .{ .name = "hout", .ty = par("HT") },
+            .{ .name = "cw", .ty = fix(.float32) },
+            .{ .name = "rows", .ty = fix(.int32) },
+        },
+        .outputs = &.{
+            .{ .name = "row", .ty = fix(.float32) },
+            .{ .name = "part_val", .ty = fix(.float32) },
+            .{ .name = "part_idx", .ty = fix(.int32) },
+            .{ .name = "conf", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &bf_f32 },
+            .{ .name = "HT", .kind = .ct_dtype, .dtypes = &bf_f32 },
+            .{ .name = "TG", .kind = .ct_int, .ints = &.{256} },
+            .{ .name = "M", .kind = .ct_int, .ints = &.{ 2, 3, 4, 5, 6, 7, 8 } },
+            .{ .name = "R", .kind = .fc_int },
+            .{ .name = "WRITE_ROW", .kind = .fc_int },
+        },
+    },
+    .{
+        .name = "dsv41_markov_pick_batch",
+        .source = k.MARKOV_PICK_BATCH_SOURCE,
+        .inputs = &.{
+            .{ .name = "part_val", .ty = fix(.float32) },
+            .{ .name = "part_idx", .ty = fix(.int32) },
+        },
+        .outputs = &.{.{ .name = "pick", .ty = fix(.int32) }},
+    },
+    .{
         .name = "dsv41_local_argmax",
         .source = k.LOCAL_ARGMAX_SOURCE,
         .inputs = &.{
