@@ -1155,7 +1155,10 @@ pub fn qsaPooledCosSin(self: *Trunk, ctx: *ForwardCtx, rope_dims: c_int, base: c
 /// one fused kernel, bit-identical to the chain; M-RoPE and other shapes keep the chain.
 pub fn qsaPooledKeys(self: *Trunk, ctx: *ForwardCtx, kb4: mlx.mlx_array, norm_w: mlx.mlx_array, rope_dims: c_int, base: c_int) !mlx.mlx_array {
     const sh = mlx.getShape(kb4);
-    const transient = self.arch_state.qwen4.plans != null or @import("../tensor/plan/plan_api.zig").session.mode != .off;
+    // Only cache `qsa_pooled_rope` inside an active plan/arena execution when `qwen4_plan` owns
+    // that execution (`exec_caches_owned`) and is guaranteed to call `clearExecCaches` before it ends
+    // (including dry probes). External recordings/arenas stay transient so no arena store escapes.
+    const transient = !self.arch_state.qwen4.exec_caches_owned and @import("../tensor/plan/plan_api.zig").session.mode != .off;
     const is_mrope = ctx.arch_ctx.qwen4.mrope_pos != null;
     if (!is_mrope and qsaPoolRopeFusedEnabled() and mlx.mlx_array_dtype(norm_w) == .bfloat16) {
         const cs = if (transient)
@@ -1409,7 +1412,24 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
             .value = cfg.rope_theta,
             .has_value = !use_yarn,
         }, 1.0, eff_off, if (use_yarn) self.yarn.freqs.? else .{ .ctx = null }, self.s));
-        if (use_yarn) try qwen4_forward.yarnScaleRotated(self, &q_rope, rope_dims);
+        if (use_yarn) {
+            if (self.yarn.mscale != null and rope_dims == @as(c_int, @intCast(cfg.yarnRotaryDim())) and idx_hd <= @as(c_int, @intCast(cfg.head_dim))) {
+                const ms_full = try trunk_mod.constTableAs(self.yarn.mscale.?, mlx.mlx_array_dtype(q_rope), &self.yarn.mscale_cast, self.s);
+                if (idx_hd <= mlx.getShape(ms_full)[0]) {
+                    var ms_idx = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(ms_idx);
+                    try mlx.check(mlx.mlx_slice(&ms_idx, ms_full, &[_]c_int{0}, 1, &[_]c_int{idx_hd}, 1, &[_]c_int{1}, 1, self.s));
+                    var scaled = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_multiply(&scaled, q_rope, ms_idx, self.s));
+                    _ = mlx.mlx_array_free(q_rope);
+                    q_rope = scaled;
+                } else {
+                    try qwen4_forward.yarnScaleRotated(self, &q_rope, rope_dims);
+                }
+            } else {
+                try qwen4_forward.yarnScaleRotated(self, &q_rope, rope_dims);
+            }
+        }
     }
 
     // Pooled block keys: mean of leftover + this chunk, already appended above.
