@@ -542,6 +542,8 @@ arch domain when it reaches that arch widely. A rebase that touched none of its 
   anything else, or a change set it cannot read, runs them. No Zig test reads a doc; the guards that do always run.
 - `guards` runs `tests/hermetic_guards.sh` and `test_no_local_paths.sh` on a macOS runner without zig, where the
   quiet-runner guard skips; the release and gate guards stub macOS tools, so Linux cannot run them.
+- `mlx` builds the self-built mlx stage once on a cache miss (`.github/actions/setup-build`, the key `release.yml` shares)
+  and saves it for the legs, so a pin bump makes one build and one round of its CMake downloads.
 - `test` is five legs, each the test binaries `scripts/ci_legs.py` gives it (a binary no leg names runs in the last),
   compiled and run in Debug, whose safety checks the gate's ReleaseFast run lacks. The host leg also builds what ships,
   the microbenches and `exl3-host-check`, and checks the staged mlx. Each leg prints `tests/lib/test_log.py`'s summary.

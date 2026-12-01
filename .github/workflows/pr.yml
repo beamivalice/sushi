@@ -49,13 +49,24 @@ jobs:
       - run: bash tests/test_no_local_paths.sh
       - run: bash tests/hermetic_guards.sh
 
+  # The self-built mlx stage, once per pin: a miss builds it here and saves the cache every leg then restores, so a pin
+  # bump makes one build (and one round of its CMake downloads), not one per leg.
+  mlx:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/setup-build
+
   # Each leg compiles and runs its test binaries (scripts/ci_legs.py; a binary no leg names runs in the last). The
   # runner's GPU is Apple's paravirtual device, which faults or answers wrongly on the kernels here, so the legs run as a
   # box without Metal (SUSHI_TEST_NO_GPU): GPU tests skip, as fixture tests do without their packs. The declared step
   # bounds are a big box's; on this 7 GiB runner a test compile peaks near 1 GiB in Debug.
   test:
-    needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.zig == 'true') }}
+    needs: [scope, mlx]
+    if: ${{ !cancelled() && needs.mlx.result == 'success' && (needs.scope.result != 'success' || needs.scope.outputs.zig == 'true') }}
     strategy:
       fail-fast: false
       matrix:
@@ -109,7 +120,7 @@ jobs:
 
   # The one check to require: a prose-only change skips the legs, and a skipped matrix job never reports its legs' names.
   ci:
-    needs: [scope, guards, test]
+    needs: [scope, guards, mlx, test]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -117,7 +128,7 @@ jobs:
       - env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
-          echo "scope guards test: $RESULTS"
+          echo "scope guards mlx test: $RESULTS"
           for r in $RESULTS; do
             case "$r" in success | skipped) ;; *) exit 1 ;; esac
           done
