@@ -238,9 +238,12 @@ pub fn moeSharedDown(self: *Trunk, comptime proj: trunk_kernels.SharedProjKind, 
     };
     const stacked = try self.stackedPair(x, mw.shared_gate_up_stack);
     if (proj == .verify_rows and mw.shared_gate_up_stack != null and stacked == null) return null;
-    const gate = if (stacked) |pair| pair[0] else (try moeSharedProject(self, proj, x, &mw.shared_gate, widths)) orelse return null;
+    var shared_pair: [2]mlx.mlx_array = undefined;
+    const use_shared = stacked == null and proj == .qmatmul and total >= @import("affine_int8_nax.zig").MIN_M;
+    if (use_shared) try trunk_ops.qmatmulShared(self, x, &.{ &mw.shared_gate, &mw.shared_up }, &shared_pair);
+    const gate = if (stacked) |pair| pair[0] else if (use_shared) shared_pair[0] else (try moeSharedProject(self, proj, x, &mw.shared_gate, widths)) orelse return null;
     defer _ = mlx.mlx_array_free(gate);
-    const up = if (stacked) |pair| pair[1] else (try moeSharedProject(self, proj, x, &mw.shared_up, widths)) orelse return null;
+    const up = if (stacked) |pair| pair[1] else if (use_shared) shared_pair[1] else (try moeSharedProject(self, proj, x, &mw.shared_up, widths)) orelse return null;
     defer _ = mlx.mlx_array_free(up);
     const act = try trunk_ops.computeGeglu(self, gate, up);
     defer _ = mlx.mlx_array_free(act);
@@ -1356,14 +1359,33 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         const expert_act = blk: {
             var gate_out_3d = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(gate_out_3d);
-            try gatherExpertMm(&gate_out_3d, x_rep, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, projection_lhs, sorted_inds, gate_qp.bits, gate_qp.group_size, gate_qp.mode, true, self.s);
+            var up_out_3d = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(up_out_3d);
+            try moe_stream_compute.gatherPairExpertMm(
+                &gate_out_3d,
+                &up_out_3d,
+                x_rep,
+                mw.switch_gate_w,
+                mw.switch_gate_s,
+                mw.switch_gate_b,
+                gate_qp.bits,
+                gate_qp.group_size,
+                gate_qp.mode,
+                mw.switch_up_w,
+                mw.switch_up_s,
+                mw.switch_up_b,
+                up_qp.bits,
+                up_qp.group_size,
+                up_qp.mode,
+                projection_lhs,
+                sorted_inds,
+                true,
+                self.s,
+            );
             var gate_out = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(gate_out);
             try mlx.check(mlx.mlx_squeeze(&gate_out, gate_out_3d, self.s));
 
-            var up_out_3d = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(up_out_3d);
-            try gatherExpertMm(&up_out_3d, x_rep, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, projection_lhs, sorted_inds, up_qp.bits, up_qp.group_size, up_qp.mode, true, self.s);
             var up_out = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(up_out);
             try mlx.check(mlx.mlx_squeeze(&up_out, up_out_3d, self.s));

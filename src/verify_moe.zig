@@ -19,6 +19,7 @@ const attn_kernels = @import("attn_kernels.zig");
 const QsaCfgCache = attn_kernels.QsaCfgCache;
 const sliceAttentionSeq = attn_kernels.sliceAttentionSeq;
 const nax_gate = @import("nax_gate.zig");
+const affine_int8_nax = @import("affine_int8_nax.zig");
 const device = @import("sushi_exl3").device;
 const naxMinMForBits = nax_gate.naxMinMForBits;
 const verifyQmmNaxAvailable = nax_gate.verifyQmmNaxAvailable;
@@ -597,9 +598,10 @@ pub fn qmatmulBits(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ml
     // (see VERIFY_QMM_SOURCE) — stock qmm's qmv/steel dead zone.
     if (try verifyQmm(s, x, w, sc, bi, bits, group_size)) |vy| return vy;
 
-    // Prefill-width fast path: M >= 2048 dequantizes + runs the steel bf16
-    // GEMM (see prefillDqGemm) — stock qmm_t's 32x32x32 tile dead zone.
-    if (try prefillDqGemm(x, w, sc, bi, bits, group_size, s)) |py| return py;
+    // Prefill-width fast path: zero-copy INT8 NAX (M >= 256, gs=64, 4/6/8-bit)
+    // unpacks weights in threadgroup SRAM with zero dequantized-weight middleman;
+    // falls back to dequant+GEMM (M >= 2048) only when INT8 NAX is ineligible.
+    if (try prefillAffine(x, w, sc, bi, bits, group_size, s)) |py| return py;
 
     var result = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(result);
@@ -618,12 +620,21 @@ pub fn qmatmulBits(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ml
     return result;
 }
 
-/// The dequant+GEMM prefill route (see the block comment above
-/// prefillDqGemmEnabled). Returns null when the call must stay on stock qmm.
-fn prefillDqGemm(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, s: mlx.mlx_stream) !?mlx.mlx_array {
+/// Zero-copy INT8 NAX prefill first (when eligible), else dequant+GEMM fallback.
+fn prefillAffine(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, s: mlx.mlx_stream) !?mlx.mlx_array {
     const last = lastDim(x) orelse return null;
-    if (last == 0) return null;
+    if (last <= 0) return null;
     const rows = mlx.mlx_array_size(x) / @as(usize, @intCast(last));
+    if (affine_int8_nax.takes(rows, bits, group_size)) {
+        const k_cint = std.math.cast(c_int, last) orelse return null;
+        if (try affine_int8_nax.matmulWithRows(s, x, rows, k_cint, w, sc, bi, bits, group_size)) |iy| return iy;
+    }
+    return try prefillDqGemmWithRows(x, rows, w, sc, bi, bits, group_size, s);
+}
+
+/// The dequant+GEMM prefill fallback (see prefillDqGemmEnabled). Returns null
+/// when the call must stay on stock qmm.
+fn prefillDqGemmWithRows(x: mlx.mlx_array, rows: usize, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, s: mlx.mlx_stream) !?mlx.mlx_array {
     if (!prefillDqGemmTakes(rows, bits)) return null;
     const xd = mlx.mlx_array_dtype(x);
     if (xd != .bfloat16 and xd != .float16) return null;
@@ -1089,7 +1100,10 @@ test "qmatmulBits: prefill-width affine calls take the dequant+GEMM route (engag
     const gtd = mlx.mlx_array_data_float32(gt) orelse return error.InvalidDtype;
     const on: usize = @intCast(M * N);
 
-    // Stock qmm (route forced off).
+    // Stock qmm (both routes forced off).
+    const int8_was = affine_int8_nax.override;
+    affine_int8_nax.override = false;
+    defer affine_int8_nax.override = int8_was;
     prefill_dq_gemm_override = false;
     const stock = try qmatmulBits(x, wq, wsc, wbi, 4, 64, .affine, s);
     defer _ = mlx.mlx_array_free(stock);
@@ -1133,6 +1147,61 @@ test "qmatmulBits: prefill-width affine calls take the dequant+GEMM route (engag
     defer _ = mlx.mlx_array_free(small);
     try mlx.check(mlx.mlx_array_eval(small));
     try testing.expectEqual(small_before, prefill_dq_gemm_engaged);
+}
+
+test "qmatmulBits: INT8 NAX affine prefill bypasses dequant+GEMM on M5" {
+    try mlx.requireGpu();
+    if (!verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const al = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xA1F8);
+    const rnd = prng.random();
+    const K: c_int = 256;
+    const N: c_int = 320;
+    const M: c_int = @intCast(PREFILL_DQ_GEMM_MIN_M);
+
+    const wn: usize = @intCast(N * K);
+    const wbuf = try al.alloc(f32, wn);
+    for (wbuf) |*v| v.* = bf16Trunc(rnd.float(f32) - 0.5);
+    const w32 = mlx.mlx_array_new_data(wbuf.ptr, &[_]c_int{ N, K }, 2, .float32);
+    al.free(wbuf);
+    defer _ = mlx.mlx_array_free(w32);
+    var wb = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wb);
+    try mlx.check(mlx.mlx_astype(&wb, w32, .bfloat16, s));
+
+    const xn: usize = @intCast(M * K);
+    const xbuf = try al.alloc(f32, xn);
+    for (xbuf) |*v| v.* = bf16Trunc(rnd.float(f32) - 0.5);
+    const x32 = mlx.mlx_array_new_data(xbuf.ptr, &[_]c_int{ 1, M, K }, 3, .float32);
+    al.free(xbuf);
+    defer _ = mlx.mlx_array_free(x32);
+    var x = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x);
+    try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s));
+
+    for ([_]u32{ 4, 6, 8 }) |bits| {
+        var triple = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(triple);
+        try mlx.check(mlx.mlx_quantize(&triple, wb, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{}, s));
+        var wq = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wq);
+        var wsc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wsc);
+        var wbi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wbi);
+        try mlx.check(mlx.mlx_vector_array_get(&wq, triple, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&wsc, triple, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&wbi, triple, 2));
+
+        const int8_before = affine_int8_nax.engaged;
+        const dq_before = prefill_dq_gemm_engaged;
+        const out = try qmatmulBits(x, wq, wsc, wbi, bits, 64, .affine, s);
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_eval(out));
+        try testing.expectEqual(int8_before + 1, affine_int8_nax.engaged);
+        try testing.expectEqual(dq_before, prefill_dq_gemm_engaged);
+    }
 }
 
 test "verify expert reuse preserves stock gather reductions" {

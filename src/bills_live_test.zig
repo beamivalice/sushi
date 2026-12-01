@@ -1494,3 +1494,33 @@ test "static bill: aliased PageSlabs over a static arena tail are excluded from 
     try testing.expectEqual(aliased_before, core.aliasedMappedTotal());
     try testing.expectEqual(mapped_before, core.mappedTotal());
 }
+
+test "bills: affine INT8 NAX zeros prefillDequantWeightBytes and bills quantized activation scratch on M5" {
+    const affine_int8 = @import("affine_int8_nax.zig");
+    const nax_gate = @import("nax_gate.zig");
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+
+    var cfg = fixtures.qwen4DeployedTestConfig();
+    cfg.quant_bits = 4;
+    cfg.quant_group_size = 64;
+    cfg.quant_mode = .affine;
+
+    const saved = affine_int8.override;
+    affine_int8.override = true;
+    defer affine_int8.override = saved;
+
+    // NAX INT8 eliminates the decoded BF16 weight copy at all forward widths.
+    try testing.expectEqual(@as(u64, 0), bills.prefillDequantWeightBytes(&cfg));
+    // Below MIN_M (256), no INT8 activation scratch is billed; at MIN_M (256+), activation scratch is billed.
+    try testing.expectEqual(@as(u64, 0), bills.affineInt8ScratchBytes(&cfg, 128));
+    const scratch_256 = bills.affineInt8ScratchBytes(&cfg, 256);
+    try testing.expect(scratch_256 > 0);
+    // MoE grouped scratch kicks in when sorted_rows / num_experts >= 16 (fwd >= 820 for top_k=10, E=512).
+    const scratch_1024 = bills.affineInt8ScratchBytes(&cfg, 1024);
+    try testing.expect(scratch_1024 > bills.affineInt8ScratchBytes(&cfg, 512) * 2);
+
+    // Turning INT8 NAX off restores the DQ fallback weight bill and drops INT8 scratch to 0.
+    affine_int8.override = false;
+    try testing.expect(bills.prefillDequantWeightBytes(&cfg) > 0);
+    try testing.expectEqual(@as(u64, 0), bills.affineInt8ScratchBytes(&cfg, 256));
+}

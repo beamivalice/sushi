@@ -12,6 +12,7 @@ comptime {
 }
 
 test {
+    _ = @import("affine_int8_nax.zig");
     _ = @import("attn_kernels.zig");
     _ = @import("dflash_conv.zig");
     _ = @import("dflash_qmv.zig");
