@@ -1417,7 +1417,7 @@ fn pairCase(s: mlx.mlx_stream, backend: BackendKind) !void {
     const compact_runs = [_][]const Run{
         &.{.{ .opts = exact, .rows = 3 }},
         &.{ .{ .opts = .{}, .rows = 1 }, .{ .opts = wide_exact, .rows = 16 } },
-        &.{.{ .opts = .{}, .rows = 1 }},
+        &.{ .{ .opts = .{}, .rows = 1 }, .{ .opts = exact, .rows = 1 } },
     };
     for (shapes, 0..) |sh, si| {
         if (sh.n == 80 and backend != .engine) continue;

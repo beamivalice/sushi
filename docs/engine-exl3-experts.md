@@ -578,6 +578,15 @@ or from 1024 rows the decoded path below.
     (+8 us), the finish folded into the launch (the last threadgroup of an output block sums its partials in split order,
     arrival counters in a persistent buffer: 0 of 9e7 values differ, `wq_b` -1.1 / -2.6 us at 2 / 8 rows, `wo_b` ±1,
     `wq_a`+`wkv` +2.4 us at 8 rows with 40 splits).
+- **Share prep across 256 output columns on one-row NAX trunk shards.** TP2/TP4 `wq_b` and split-input `wo_b`
+  use eight simdgroups on their measured K5 shapes. They stage at most 512 halves and keep the original K splits
+  and FP32 partials. On M5 Max (`91f715d1` control, job 824 TP4 dimensions, `taskpolicy -a`, GPU lock, 16 ABBA
+  blocks), the generated TP4 kernels save 2.89 µs for `wq_b` and 3.30 µs for `wo_b` per dispatch,
+  with 16 out of 16 paired blocks faster in each case. On M5 Ultra (job 835, `fdd81ed9` geometry, Studio 4,
+  `taskpolicy -a`, exclusive borrow, 16 ABBA blocks), the TP4 `wq_b` arm lost 0.740 µs in all 16 blocks, so it
+  keeps four simdgroups. TP4 `wo_b` saves 0.071 µs, and the TP2 `wq_b` and `wo_b` shapes save 0.148 µs and
+  0.799 µs per dispatch. All partial bytes matched over 12 seeded banks per shape. A separate prep dispatch
+  lost on all four TP4 trunk shapes. Folding the original K splits into one threadgroup kept the bytes and lost time.
 - **k sliced across the simdgroups of a threadgroup (sum order changes).** The NAX rows kernel takes `kph` slices of
   four simdgroups each: slice j walks the k-tiles with `(tk - tk0) % kph == j`, the slices sum in threadgroup memory in
   slice order, and `nsplit` 1 folds the finish into the launch (one dispatch, no partials). A row's bytes still do not

@@ -1732,9 +1732,27 @@ pub fn launchRowsRope(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arra
     return y;
 }
 
+pub const NAX_WIDE_CHUNK = 512;
+
+fn widenedNaxGeometry(s: mlx.mlx_stream, l: RowsLaunch, g: RowsGeom) RowsGeom {
+    if (!g.nax or g.tgrp != 4 or g.kph != 1 or g.unr != 2 or g.nsplit <= 1 or g.chunk > NAX_WIDE_CHUNK or
+        l.rows != 1 or l.groups != 1 or l.n != 80 or l.out_dt != .bfloat16 or l.thru or
+        !mlx.engine.isStream(s) or !kernels.activeDecode().codebook.isHashMask()) return g;
+    const gpu = device.current();
+    if (!gpu.has(.matrix_g17) or (gpu.class != .s and gpu.class != .d)) return g;
+    if (gpu.class == .d and l.in_dim == 1280 and l.out_dim == 8192) return g;
+    var wide = g;
+    wide.tgrp = 8;
+    return wide;
+}
+
 /// `launchRows` without its finish, for a launch that has one (`g` does not fold): the k-split partials
 /// `[groups * rows * nsplit, out]` in f32, which `launchRowsFrom` reads.
-pub fn launchRowsParts(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom) !mlx.mlx_array {
+pub fn launchRowsParts(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, geom: RowsGeom) !mlx.mlx_array {
+    const g = if (l.in_dim == 1280 and (l.out_dim == 8192 or l.out_dim == 16384) and geom.nsplit == 5)
+        widenedNaxGeometry(s, l, geom)
+    else
+        geom;
     if (rowsFolds(g)) return error.BadExl3Shape;
     const bounds: [3]c_int = @splat(l.out_dim);
     const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = l.groups, .n = l.n, .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru };
@@ -1754,7 +1772,12 @@ pub fn launchRowsParts(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arr
 /// `launchRows` whose input rows are `part`, the partials `launchRowsParts` made under `pend` (`xsvh` that launch's
 /// svh): input column `g * pend.xodim + c` of row r is that launch's finished `[g, r, c]`. The bytes of the two launches
 /// with a finish between them, one dispatch fewer. With `expand` (fitted to `l` and `g`) the finish expands the rows into it.
-pub fn launchRowsFrom(s: mlx.mlx_stream, part: mlx.mlx_array, xsvh: mlx.mlx_array, pend: Pending, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, expand: ?Fitted) !mlx.mlx_array {
+pub fn launchRowsFrom(s: mlx.mlx_stream, part: mlx.mlx_array, xsvh: mlx.mlx_array, pend: Pending, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, geom: RowsGeom, expand: ?Fitted) !mlx.mlx_array {
+    const g = if (l.out_dim == 5120 and pend.xodim == 1024 and pend.xdt == .bfloat16 and geom.nsplit == 8 and
+        ((l.in_dim == 2048 and pend.xsplit == 32) or (l.in_dim == 4096 and pend.xsplit == 16)))
+        widenedNaxGeometry(s, l, geom)
+    else
+        geom;
     if (pend.xsplit < 1 or l.groups != 1 or @rem(pend.xodim, 128) != 0 or @rem(l.in_dim, pend.xodim) != 0) return error.BadExl3Shape;
     const fold = rowsFolds(g);
     const bounds: [3]c_int = @splat(l.out_dim);
@@ -3621,5 +3644,23 @@ test "exl3 NAX_TUNED Flash-Next shapes keep UNR=2, guard Ultra and shared-expert
             try checkFlashNextParity(t.allocator, es, 2560, 256, 96, .bfloat16, null, 1, 0x9404, !on_engine);
             try checkFlashNextParity(t.allocator, es, 2560, 256, 64, .float16, null, 1, 0x9414, !on_engine);
         }
+    }
+}
+
+test "exl3 one-row Q-up: wide NAX uses the measured GPU and shard shapes" {
+    const decode = kernels.activeDecode();
+    defer kernels.setDecodeParams(decode);
+    kernels.setDecodeParams(.{ .codebook = .alpha });
+    const geom: RowsGeom = .{ .tgrp = 4, .kph = 1, .nsplit = 5, .chunk = 256, .nax = true, .unr = 2 };
+    const cases = [_]struct { arch: []const u8, out_dim: c_int, tgrp: c_int }{
+        .{ .arch = "applegpu_g17d", .out_dim = 8192, .tgrp = 4 },
+        .{ .arch = "applegpu_g17d", .out_dim = 16384, .tgrp = 8 },
+        .{ .arch = "applegpu_g17s", .out_dim = 8192, .tgrp = 8 },
+    };
+    for (cases) |case| {
+        const profile = device.withProfile(device.Profile.from(case.arch, .{ .major = 26, .minor = 2 }, false));
+        defer profile.end();
+        const l: RowsLaunch = .{ .in_dim = 1280, .out_dim = case.out_dim, .rows = 1, .groups = 1, .n = 80, .out_dt = .bfloat16 };
+        try std.testing.expectEqual(case.tgrp, widenedNaxGeometry(mlx.engine.stream(), l, geom).tgrp);
     }
 }
