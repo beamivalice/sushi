@@ -216,3 +216,62 @@ test "orderMessages: calls without an id order nothing, and results before any c
     orderMessages(@as([]OrderMsg, &msgs));
     try expectOrder(&.{ "x", "y", "calls", "B", "A" }, &msgs);
 }
+
+test "the DeepSeek-V4.1 template renders every encoder case, task and reminder included" {
+    if (@import("../arch/registry.zig").ofModelType("deepseek_v41") == null) return error.SkipZigTest;
+    const chat = @import("../chat.zig");
+    var doc_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer doc_arena.deinit();
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, doc_arena.allocator(), @embedFile("../fixtures/dsv41_template_cases.json"), .{});
+    var cc = chat.ChatConfig{
+        .chat_template = pin.template,
+        .bos_token = null,
+        .eos_token = "<｜end▁of▁sentence｜>",
+        .add_bos_token = false,
+        .allocator = std.testing.allocator,
+        .model_type = "deepseek_v41",
+    };
+    try cc.compile();
+    defer cc.dropCompiled();
+    for (doc.array.items) |case| {
+        const o = case.object;
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var msgs = std.ArrayList(chat.Message).empty;
+        for (o.get("messages").?.array.items) |mv| {
+            const m = mv.object;
+            var tcs: ?[]const chat.ToolCall = null;
+            if (m.get("tool_calls")) |list| {
+                var built = std.ArrayList(chat.ToolCall).empty;
+                for (list.array.items) |tv| {
+                    const f = tv.object.get("function").?.object;
+                    const args = f.get("arguments").?;
+                    try built.append(a, .{
+                        .id = if (tv.object.get("id")) |id| id.string else "",
+                        .name = f.get("name").?.string,
+                        .arguments = if (args == .string) args.string else try std.json.Stringify.valueAlloc(a, args, .{}),
+                    });
+                }
+                tcs = built.items;
+            }
+            try msgs.append(a, .{
+                .role = m.get("role").?.string,
+                .content = if (m.get("content")) |c| (if (c == .string) c.string else "") else "",
+                .tool_calls = tcs,
+                .tool_call_id = if (m.get("tool_call_id")) |t| (if (t == .string) t.string else null) else null,
+                .reasoning_content = if (m.get("reasoning_content")) |r| (if (r == .string) r.string else null) else null,
+                .task = if (m.get("task")) |t| (if (t == .string) t.string else null) else null,
+            });
+        }
+        chat.orderMessages("deepseek_v41", msgs.items);
+        const effort_v = o.get("reasoning_effort").?;
+        const req_effort: ?[]const u8 = if (effort_v == .string) effort_v.string else try std.fmt.allocPrint(a, "{d}", .{effort_v.integer});
+        const tools: ?[]const u8 = if (o.get("tools").? == .null) null else try std.json.Stringify.valueAlloc(a, o.get("tools").?, .{});
+        const got = try chat.renderChatTemplate(a, msgs.items, &cc, tools, null, std.mem.eql(u8, o.get("thinking_mode").?.string, "thinking"), req_effort, false);
+        if (!std.mem.eql(u8, got, o.get("expected").?.string)) {
+            std.debug.print("\ndsv41 case {s} differs\n", .{o.get("label").?.string});
+            try std.testing.expectEqualStrings(o.get("expected").?.string, got);
+        }
+    }
+}

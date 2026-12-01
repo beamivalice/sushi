@@ -1073,7 +1073,8 @@ pub const turn_boundaries = [_][]const u8{
     "<｜read_url｜>",
 };
 
-/// template opened (Qwen 3.5/3.6 style: `…assistant\n<think>\n`). Callers/// decode the last few prompt tokens and pass the tail here. A thinking-off
+/// template opened (Qwen 3.5/3.6 style: `…assistant\n<think>\n`). Callers
+/// decode the last few prompt tokens and pass the tail here. A thinking-off
 /// render ends with a CLOSED `</think>` block and must not match.
 pub fn promptTailOpensThink(tail: []const u8) bool {
     const trimmed = std.mem.trimEnd(u8, tail, "\n\r\t ");

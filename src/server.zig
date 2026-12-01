@@ -4363,7 +4363,7 @@ test "promptOpensThink: a reminder turn stands inside the turn's thought, an act
     try std.testing.expect(!promptOpensThink(a, &pack.tok, &.{ reminder, 'D', 'a', 't', 'e' }));
     // A reminder LONGER than any fixed window still stands inside the turn's thought: the reach back covers the
     // turn, so the reminder's length cannot decide the channel.
-    const long = try pack.tok.encode(arena, "Date: 2026-11-30, 09:41 UTC, workspace /Users/framedstone/Documents/ET, " ++
+    const long = try pack.tok.encode(arena, "Date: 2026-11-30, 09:41 UTC, workspace /workspace/project, " ++
         "locale en-GB, turn 17 of a long session, model deepseek-v4.1-flash, effort high, tools 0, history 42k tokens. ");
     var wide = std.ArrayList(u32).empty;
     defer wide.deinit(a);
