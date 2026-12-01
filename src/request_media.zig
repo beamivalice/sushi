@@ -465,15 +465,6 @@ pub fn mediaInputs(config: *const model_mod.ModelConfig, images: []const chat_mo
     return .{ .worst = worst, .input_bytes = input_bytes };
 }
 
-/// The encode bill of the largest single image this tower's processor admits: a streamed
-/// `--vision` load proves it fits beside its budget. Every request is still checked live.
-pub fn largestImageEncodeBytes(config: *const model_mod.ModelConfig) u64 {
-    const vp = visionPreprocFromConfig(config);
-    const patches = arch_media.maxImagePatches(vp);
-    const largest = [_]chat_mod.ImageData{.{ .pixels = &.{}, .width = 0, .height = 0, .grid_h = 1, .grid_w = @intCast(patches) }};
-    return visionEncodeBill(config, &largest, &.{}, arch_media.maxImageRows(vp)).bytes;
-}
-
 pub fn visionEncodeBillBytes(config: *const model_mod.ModelConfig, images: []const chat_mod.ImageData, videos: []const chat_mod.VideoData, rows: usize) u64 {
     return visionEncodeBill(config, images, videos, rows).bytes;
 }
@@ -1408,7 +1399,7 @@ test "the largest-image encode bill covers any single image the tower's processo
     const sides = [_][2]u32{ .{ 1080, 1920 }, .{ 20000, 20000 }, .{ 30000, 64 }, .{ 64, 30000 }, .{ 4321, 3210 }, .{ 7, 9 } };
     for (fx.towerConfigs()) |row| {
         const config = row orelse continue;
-        const reserve = largestImageEncodeBytes(&config);
+        const reserve = arch_media.largestImageEncodeBytes(&config);
         const vp = visionPreprocFromConfig(&config);
         var largest: u64 = 0;
         for (sides) |s| {
@@ -1431,7 +1422,7 @@ test "the largest-image reserve covers the rows the runtime bills of any image H
     const sides = [_][2]u32{ .{ 73728, 32 }, .{ 32, 73728 }, .{ 20000, 20000 }, .{ 4321, 3210 }, .{ 30000, 64 }, .{ 64, 30000 } };
     for ([_]?model_mod.ModelConfig{ hy4, dsv }) |row| {
         const config = row orelse continue;
-        const reserve = largestImageEncodeBytes(&config);
+        const reserve = arch_media.largestImageEncodeBytes(&config);
         const vp = visionPreprocFromConfig(&config);
         for (sides) |s| {
             const plan = arch_media.planImage(vp, s[1], s[0]) orelse continue;
@@ -1450,7 +1441,7 @@ test "an image request bills its encode the same on a streamed load as on a resi
         var streamed = resident;
         streamed.expert_streaming = true;
         streamed.expert_vision_tower_bytes = 1 << 30;
-        streamed.expert_vision_encode_bytes = largestImageEncodeBytes(&resident);
+        streamed.expert_vision_encode_bytes = arch_media.largestImageEncodeBytes(&resident);
         const bill = visionEncodeBill(&resident, &img, &.{}, 943);
         try t.expectEqual(bill.bytes, visionEncodeBill(&streamed, &img, &.{}, 943).bytes);
         try t.expect(towerFitFault(&streamed, &img, &.{}, 943, bill.bytes) == null);
@@ -1821,7 +1812,7 @@ test "DeepSeek vision serving: the processor carries the release's budgets, a pl
     try std.testing.expectEqual(arch_media.scratchBytes(&cfg, 1530) + input_bytes + 3 * output_bytes, bill.bytes);
 
     // The reserve a streamed load keeps covers the largest image the processor admits.
-    const reserve = largestImageEncodeBytes(&cfg);
+    const reserve = arch_media.largestImageEncodeBytes(&cfg);
     var largest: u64 = 0;
     for ([_][2]u32{ .{ 1920, 1080 }, .{ 4000, 3000 }, .{ 7000, 1000 }, .{ 1000, 7000 }, .{ 640, 640 }, .{ 14, 14 } }) |s| {
         const plan = arch_media.planImage(vp, s[0], s[1]).?;
@@ -1841,7 +1832,7 @@ test "DeepSeek's image-encode bill, which is also its transient cap, covers a qu
     // Less the 0.052 GiB a decode forward holds before the encode starts: the cap is over that level.
     const added: u64 = 1_137_000_000;
     try std.testing.expect(visionEncodeBill(&cfg, &images, &.{}, 1031).bytes >= added * 5 / 4);
-    try std.testing.expect(largestImageEncodeBytes(&cfg) >= added * 5 / 4);
+    try std.testing.expect(arch_media.largestImageEncodeBytes(&cfg) >= added * 5 / 4);
 }
 
 const test_gif_2x2 = [_]u8{ 71, 73, 70, 56, 57, 97, 2, 0, 2, 0, 129, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 44, 0, 0, 0, 0, 2, 0, 2, 0, 0, 2, 3, 68, 52, 5, 0, 59 };
@@ -1936,11 +1927,11 @@ test "the reserve a streamed load keeps for the largest image is pinned per towe
     const want = [_]u64{ 1770396672, 2256535552, 5814411264 };
     for (cfgs, want) |row, bytes| {
         const cfg = row orelse continue;
-        try std.testing.expectEqual(bytes, largestImageEncodeBytes(&cfg));
+        try std.testing.expectEqual(bytes, arch_media.largestImageEncodeBytes(&cfg));
     }
     const full = arch_media.testConfig("deepseek_v41") orelse return;
     const dsv: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .dsv41 = full.dsv41 };
-    try std.testing.expectEqual(@as(u64, 123627520), largestImageEncodeBytes(&dsv));
+    try std.testing.expectEqual(@as(u64, 123627520), arch_media.largestImageEncodeBytes(&dsv));
 }
 
 test {

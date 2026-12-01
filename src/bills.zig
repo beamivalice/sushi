@@ -6609,6 +6609,7 @@ test "bill: a decode step's dense KV rebuild prices every key up to its cap, pas
 }
 
 test "bill: a checkpoint's pooled-bank copy is priced at any row count the max-context search asks, past a c_int too" {
+    try test_note.needArchs(&.{"qwen4"});
     var fx = try fixtures.PinFx.init();
     defer fx.deinit();
     const c = &fx.qwen;

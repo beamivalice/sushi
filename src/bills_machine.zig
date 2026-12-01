@@ -134,7 +134,7 @@ pub fn mlxPerBufferFromEnv(raw: ?[]const u8, default: u64) u64 {
 /// PURE: prefill bytes the command-buffer cadence keeps alive beyond what the bill's fitted
 /// terms already hold; ops per buffer does not move the peak. A narrower cap is not credited.
 pub fn cadenceInflightBytes(mb_per_buffer: u64) u64 {
-    return (mb_per_buffer -| BILL_FIT_MB_PER_BUFFER) * (1 << 20) * 9 / 8;
+    return (mb_per_buffer -| BILL_FIT_MB_PER_BUFFER) *| (1 << 20) *| 9 / 8;
 }
 
 /// The effective `MLX_MAX_MB_PER_BUFFER`, resolved once at startup.
@@ -1390,4 +1390,14 @@ test "RawMemoryReadings: cedeShortfall captures D91/OS-free saturation deficits 
     };
     try t.expectEqual(@as(u64, 30), with_pool.cedeShortfall(50, 0));
     try t.expectEqual(@as(u64, 35), with_pool.cedeShortfall(50, 5));
+}
+
+test "cadenceInflightBytes saturates instead of overflowing on huge MLX_MAX_MB_PER_BUFFER" {
+    const t = std.testing;
+    const sat = std.math.maxInt(u64) / 8;
+    try t.expectEqual(sat, cadenceInflightBytes(std.math.maxInt(u64)));
+    // Past 2^64 / (9 * 2^20) (~1.95e12) where `* 9` overflows, and past 2^44 where `* (1 << 20)` overflows.
+    try t.expectEqual(sat, cadenceInflightBytes(2_000_000_000_000));
+    try t.expectEqual(sat, cadenceInflightBytes(20_000_000_000_000));
+    try t.expect(sat >= cadenceInflightBytes(1_000_000_000_000));
 }
