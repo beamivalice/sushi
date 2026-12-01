@@ -711,7 +711,8 @@ const GroupTraits = struct {
             for (groups[0..n], 0..) |g, k| {
                 const orig = perm[k];
                 const w_k = g.ids.len;
-                views_out[orig] = try step5_model.writeGroupBlock(g.request, joined, @intCast(start), @intCast(start + w_k), m.logits_rows, xfm.s);
+                const cap_rows = @max(m.logits_rows, @as(c_int, @intCast(w_k)));
+                views_out[orig] = try step5_model.writeGroupBlock(g.request, joined, @intCast(start), @intCast(start + w_k), cap_rows, xfm.s);
                 start += w_k;
             }
         }

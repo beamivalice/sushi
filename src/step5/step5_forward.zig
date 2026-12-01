@@ -20,6 +20,7 @@ const step5_rope = @import("step5_rope.zig");
 const step5_route = @import("step5_route.zig");
 const step5_index = @import("step5_index.zig");
 const step5_attn = @import("step5_attn.zig");
+const step5_kv = @import("step5_kv.zig");
 const step5_store = @import("step5_store.zig");
 const step5_stq = @import("step5_stq.zig");
 const step5_expert_mv = @import("step5_expert_mv.zig");
@@ -543,8 +544,9 @@ pub fn forwardAttn(
                 const qkv_q = sl.rawQuantKv().?;
                 attn_out_3d = try o.own(try step5_attn.slidingRangeQuant(o.s, try o.contiguous(q), qkv_q, ci(prev_pos), ci(window), 0, 0, scale));
             } else {
-                var k_all = k;
-                var v_all = v;
+                const cur_kv = try roundTripQuantKv(o, k, v, sl);
+                var k_all = cur_kv.k;
+                var v_all = cur_kv.v;
                 var p0: usize = 0;
                 if (sl.pos > 0) {
                     var po: Ops = .{ .s = o.s };
@@ -555,8 +557,8 @@ pub fn forwardAttn(
                     const drop = live - keep;
                     const pk = if (drop > 0) try po.slice(prior.k, 0, ci(drop), ci(live)) else prior.k;
                     const pv = if (drop > 0) try po.slice(prior.v, 0, ci(drop), ci(live)) else prior.v;
-                    k_all = try o.own(try po.result(try po.concat(&.{ pk, k }, 0)));
-                    v_all = try o.own(try po.result(try po.concat(&.{ pv, v }, 0)));
+                    k_all = try o.own(try po.result(try po.concat(&.{ pk, cur_kv.k }, 0)));
+                    v_all = try o.own(try po.result(try po.concat(&.{ pv, cur_kv.v }, 0)));
                     p0 = keep;
                 }
                 attn_out_3d = try runSlidingAttn(o, gpa, q, k_all, v_all, ci(p0), ci(window), scale, use_gpu);
@@ -950,8 +952,9 @@ pub fn forwardAttnJoinedGroups(
                     const qkv_q = sl.rawQuantKv().?;
                     break :blk try ro.own(try step5_attn.slidingRangeQuant(ro.s, try ro.contiguous(qi), qkv_q, ci(prev_pos), ci(window), 0, 0, scale));
                 } else {
-                    var k_all = ki;
-                    var v_all = vi;
+                    const cur_kv = try roundTripQuantKv(&ro, ki, vi, sl);
+                    var k_all = cur_kv.k;
+                    var v_all = cur_kv.v;
                     var p0: usize = 0;
                     if (sl.pos > 0) {
                         var po: Ops = .{ .s = ro.s };
@@ -962,8 +965,8 @@ pub fn forwardAttnJoinedGroups(
                         const drop = live - keep;
                         const pk = if (drop > 0) try po.slice(prior.k, 0, ci(drop), ci(live)) else prior.k;
                         const pv = if (drop > 0) try po.slice(prior.v, 0, ci(drop), ci(live)) else prior.v;
-                        k_all = try ro.own(try po.result(try po.concat(&.{ pk, ki }, 0)));
-                        v_all = try ro.own(try po.result(try po.concat(&.{ pv, vi }, 0)));
+                        k_all = try ro.own(try po.result(try po.concat(&.{ pk, cur_kv.k }, 0)));
+                        v_all = try ro.own(try po.result(try po.concat(&.{ pv, cur_kv.v }, 0)));
                         p0 = keep;
                     }
                     const attn_r = try runSlidingAttn(&ro, gpa, qi, k_all, v_all, ci(p0), ci(window), scale, use_gpu);
@@ -1065,6 +1068,31 @@ pub fn forwardAttnJoinedGroups(
         o_in = try o.reshape(attn_out_3d, &.{ ci(total_rows), ci(hq * d) });
     }
     return linearBf16(o, o_in, attn.o);
+}
+
+/// Quantizes and dequantizes newly projected `(k, v)` through the sliding cache's affine KV quantizer so
+/// multi-row sliding attention (`sl.pos + t > window` or prefill) sees the exact same quantized K/V values
+/// that `sl.append` writes and single-token decode (`t == 1`) attends to.
+pub fn roundTripQuantKv(o: *Ops, k: Arr, v: Arr, sl: *const step5_store.SlidingState) !struct { k: Arr, v: Arr } {
+    if (!sl.kv_cfg.isQuant()) return .{ .k = k, .v = v };
+    const sh = mlx.getShape(k);
+    const t_rows = sh[0];
+    const shape3 = [_]c_int{ t_rows, ci(sl.hkv), ci(sl.head_dim) };
+    const cols = ci(sl.hkv * sl.head_dim);
+    var qo: Ops = .{ .s = o.s };
+    defer qo.deinit();
+    const kf = try qo.reshape(try qo.contiguous(k), &.{ t_rows, cols });
+    const vf = try qo.reshape(try qo.contiguous(v), &.{ t_rows, cols });
+    var kq = try step5_kv.quantizeRows(o.s, kf, sl.kv_cfg);
+    defer kq.deinit();
+    var vq = try step5_kv.quantizeRows(o.s, vf, sl.kv_cfg);
+    defer vq.deinit();
+    const kd = try qo.own(try step5_kv.dequantizeRows(o.s, kq.q, kq.scales, kq.biases, sl.kv_cfg));
+    const vd = try qo.own(try step5_kv.dequantizeRows(o.s, vq.q, vq.scales, vq.biases, sl.kv_cfg));
+    return .{
+        .k = try o.own(try qo.result(try qo.reshape(kd, &shape3))),
+        .v = try o.own(try qo.result(try qo.reshape(vd, &shape3))),
+    };
 }
 
 fn runSlidingAttn(o: *Ops, gpa: std.mem.Allocator, q: Arr, k: Arr, v: Arr, p0: c_int, window: c_int, scale: f32, use_gpu: bool) !Arr {

@@ -265,6 +265,8 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) Error!Config {
 
     c.num_nextn_predict_layers = if (field(text, "num_nextn_predict_layers") != null) try uint(u32, text, "num_nextn_predict_layers") else 0;
     const total_layers = std.math.add(u32, c.num_hidden_layers, c.num_nextn_predict_layers) catch return refuse("num_hidden_layers + num_nextn_predict_layers overflows u32", .{});
+    if (total_layers > max_layers)
+        return refuse("total layers {d} exceeds max_layers {d}", .{ total_layers, max_layers });
 
     c.rms_norm_eps = @floatCast(try num(text, "rms_norm_eps"));
     if (!std.math.isFinite(c.rms_norm_eps) or !(c.rms_norm_eps > 0)) return refuse("rms_norm_eps {d}", .{c.rms_norm_eps});
@@ -322,8 +324,15 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) Error!Config {
             .full
         else
             return refuse("layer_types[{d}] is {s}", .{ l, t.string });
-        if (l < c.num_hidden_layers) c.layer_types[l] = kind;
+        if (l < total_layers) c.layer_types[l] = kind;
     }
+
+    const mtp_fallback_layer: ?usize = blk: {
+        for (0..c.num_hidden_layers) |l| {
+            if (c.layer_types[l] == .sliding) break :blk l;
+        }
+        break :blk null;
+    };
 
     if (field(text, "sliding_window") != null) {
         c.sliding_window = try uint(u32, text, "sliding_window");
@@ -336,7 +345,7 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) Error!Config {
         .integer, .float => {
             const theta = try numVal(rt, "rope_theta");
             if (!std.math.isFinite(theta) or !(theta > 0)) return refuse("rope_theta {d}", .{theta});
-            for (0..c.num_hidden_layers) |l| c.rope_theta[l] = theta;
+            for (0..total_layers) |l| c.rope_theta[l] = theta;
         },
         .array => |arr| {
             if (arr.items.len != c.num_hidden_layers and arr.items.len != total_layers)
@@ -344,7 +353,12 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) Error!Config {
             for (arr.items, 0..) |v, l| {
                 const theta = try numVal(v, "rope_theta");
                 if (!std.math.isFinite(theta) or !(theta > 0)) return refuse("rope_theta[{d}] {d}", .{ l, theta });
-                if (l < c.num_hidden_layers) c.rope_theta[l] = theta;
+                if (l < total_layers) c.rope_theta[l] = theta;
+            }
+            if (arr.items.len == c.num_hidden_layers) {
+                if (mtp_fallback_layer) |ref| {
+                    for (c.num_hidden_layers..total_layers) |l| c.rope_theta[l] = c.rope_theta[ref];
+                }
             }
         },
         else => return refuse("rope_theta is not a number or list", .{}),
@@ -358,15 +372,20 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) Error!Config {
         for (prf.array.items, 0..) |v, l| {
             const f = try numVal(v, "partial_rotary_factors");
             if (!std.math.isFinite(f) or !(f > 0.0) or f > 1.0) return refuse("partial_rotary_factors[{d}] {d}", .{ l, f });
-            if (l < c.num_hidden_layers) {
+            if (l < total_layers) {
                 c.partial_rotary_factors[l] = f;
                 if (c.rotarySpan(l) == 0) return refuse("partial_rotary_factors[{d}] rounds to 0 rotary dims", .{l});
             }
         }
+        if (prf.array.items.len == c.num_hidden_layers) {
+            if (mtp_fallback_layer) |ref| {
+                for (c.num_hidden_layers..total_layers) |l| c.partial_rotary_factors[l] = c.partial_rotary_factors[ref];
+            }
+        }
     }
 
-    try parseSwigluLimits(text, "swiglu_limits", &c.swiglu_limits, c.num_hidden_layers, total_layers);
-    try parseSwigluLimits(text, "swiglu_limits_shared", &c.swiglu_limits_shared, c.num_hidden_layers, total_layers);
+    try parseSwigluLimits(text, "swiglu_limits", &c.swiglu_limits, c.num_hidden_layers, total_layers, mtp_fallback_layer);
+    try parseSwigluLimits(text, "swiglu_limits_shared", &c.swiglu_limits_shared, c.num_hidden_layers, total_layers, mtp_fallback_layer);
 
     c.rope_scaling = try parseRopeScaling(text, c.max_position_embeddings);
     c.sparse_config = try parseSparseConfig(text, c);
@@ -481,13 +500,13 @@ pub fn samplingDefaults(config: anytype) void {
     if (config.gen_top_p == null) config.gen_top_p = 0.95;
 }
 
-fn parseSwigluLimits(text: std.json.ObjectMap, key: []const u8, dst: *[max_layers]f32, n_layers: u32, total_layers: u32) Error!void {
+fn parseSwigluLimits(text: std.json.ObjectMap, key: []const u8, dst: *[max_layers]f32, n_layers: u32, total_layers: u32, mtp_fallback: ?usize) Error!void {
     const v = field(text, key) orelse return;
     switch (v) {
         .integer, .float => {
             const lim: f32 = @floatCast(try numVal(v, key));
             if (!std.math.isFinite(lim) or !(lim > 0)) return refuse("{s} {d}", .{ key, lim });
-            for (0..n_layers) |l| dst[l] = lim;
+            for (0..total_layers) |l| dst[l] = lim;
         },
         .array => |arr| {
             if (arr.items.len == 0) return;
@@ -496,7 +515,12 @@ fn parseSwigluLimits(text: std.json.ObjectMap, key: []const u8, dst: *[max_layer
             for (arr.items, 0..) |item, l| {
                 const lim: f32 = @floatCast(try numVal(item, key));
                 if (!std.math.isFinite(lim) or !(lim > 0)) return refuse("{s}[{d}] {d}", .{ key, l, lim });
-                if (l < n_layers) dst[l] = lim;
+                if (l < total_layers) dst[l] = lim;
+            }
+            if (arr.items.len == n_layers) {
+                if (mtp_fallback) |ref| {
+                    for (n_layers..total_layers) |l| dst[l] = dst[ref];
+                }
             }
         },
         else => return refuse("{s} is not a number or list", .{key}),
@@ -1111,4 +1135,63 @@ test "step5 config: invalid or unsupported shapes are refused by name" {
         defer testing.allocator.free(edited);
         try testing.expectError(error.UnsupportedStep5Config, parseText(edited));
     }
+}
+
+test "step5 config: MTP per-layer schedules preserve indices past num_hidden_layers and refuse overflow" {
+    // 1. Explicit total_layers = num_hidden_layers + num_nextn_predict_layers preserves distinct MTP entries.
+    const full_mtp =
+        \\{"model_type":"step5","vocab_size":256,"hidden_size":128,"intermediate_size":256,
+        \\ "num_hidden_layers":4,"num_nextn_predict_layers":2,
+        \\ "rms_norm_eps":1e-5,"max_position_embeddings":2048,"bos_token_id":0,"eos_token_id":[1],
+        \\ "num_attention_heads":8,"num_attention_groups":2,"head_dim":64,"sliding_window":16,
+        \\ "layer_types":["sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","full_attention"],
+        \\ "rope_theta":[10000.0,10000.0,10000.0,500000.0,20000.0,30000.0],
+        \\ "partial_rotary_factors":[1.0,1.0,1.0,0.5,0.75,0.5],
+        \\ "swiglu_limits":[7.0,7.0,7.0,7.0,5.5,6.5],
+        \\ "swiglu_limits_shared":[7.0,7.0,7.0,7.0,4.5,5.0],
+        \\ "use_moe":false}
+    ;
+    const c = try parseText(full_mtp);
+    try testing.expectEqual(LayerKind.sliding, c.layer_types[4]);
+    try testing.expectEqual(LayerKind.full, c.layer_types[5]);
+    try testing.expectEqual(@as(f64, 20000.0), c.ropeTheta(4));
+    try testing.expectEqual(@as(f64, 30000.0), c.ropeTheta(5));
+    try testing.expectEqual(@as(u32, 48), c.rotarySpan(4));
+    try testing.expectEqual(@as(u32, 32), c.rotarySpan(5));
+    try testing.expectEqual(@as(f32, 5.5), c.swigluLimit(4));
+    try testing.expectEqual(@as(f32, 6.5), c.swigluLimit(5));
+    try testing.expectEqual(@as(f32, 4.5), c.swigluLimitShared(4));
+    try testing.expectEqual(@as(f32, 5.0), c.swigluLimitShared(5));
+
+    // 2. Stripped configs (length == num_hidden_layers) and scalars populate MTP indices cleanly.
+    const stripped =
+        \\{"model_type":"step5","vocab_size":256,"hidden_size":128,"intermediate_size":256,
+        \\ "num_hidden_layers":4,"num_nextn_predict_layers":2,
+        \\ "rms_norm_eps":1e-5,"max_position_embeddings":2048,"bos_token_id":0,"eos_token_id":[1],
+        \\ "num_attention_heads":8,"num_attention_groups":2,"head_dim":64,"sliding_window":16,
+        \\ "layer_types":["sliding_attention","sliding_attention","sliding_attention","full_attention"],
+        \\ "rope_theta":12345.0,
+        \\ "partial_rotary_factors":[0.5,0.5,0.5,0.25],
+        \\ "swiglu_limits":6.0,
+        \\ "use_moe":false}
+    ;
+    const s = try parseText(stripped);
+    try testing.expectEqual(LayerKind.sliding, s.layer_types[4]);
+    try testing.expectEqual(@as(f64, 12345.0), s.ropeTheta(4));
+    try testing.expectEqual(@as(f64, 12345.0), s.ropeTheta(5));
+    try testing.expectEqual(@as(u32, 32), s.rotarySpan(4));
+    try testing.expectEqual(@as(u32, 32), s.rotarySpan(5));
+    try testing.expectEqual(@as(f32, 6.0), s.swigluLimit(4));
+    try testing.expectEqual(@as(f32, 6.0), s.swigluLimit(5));
+
+    // 3. num_hidden_layers + num_nextn_predict_layers > max_layers is cleanly refused.
+    const overflow =
+        \\{"model_type":"step5","vocab_size":256,"hidden_size":128,"intermediate_size":256,
+        \\ "num_hidden_layers":127,"num_nextn_predict_layers":2,
+        \\ "rms_norm_eps":1e-5,"max_position_embeddings":2048,"bos_token_id":0,"eos_token_id":[1],
+        \\ "num_attention_heads":8,"num_attention_groups":2,"head_dim":64,"sliding_window":16,
+        \\ "layer_types":["sliding_attention"],
+        \\ "rope_theta":10000.0,"use_moe":false}
+    ;
+    try testing.expectError(error.UnsupportedStep5Config, parseText(overflow));
 }

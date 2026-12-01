@@ -2529,7 +2529,10 @@ test "parseStubMeta falls back to moe_layer_list when moe_layers_enum is absent"
 }
 
 test "streamingIndexComplete accepts Step-5 pair_major STQ pack without ngram_table.bin" {
-    try test_note.needArchs(&.{"step5"});
+    if (comptime !@hasField(@import("arch/registry.zig").Tag, "step5")) {
+        test_note.notePartSkipped("step5: not in this build (-Darchs)");
+        return error.SkipZigTest;
+    }
     const io = std.testing.io;
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });

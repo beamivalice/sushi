@@ -46,6 +46,8 @@ pub const prefix = @import("step5_prefix.zig");
 pub const bill = @import("step5_bill.zig");
 pub const media = @import("step5_media.zig");
 pub const load = @import("step5_load.zig");
+pub const step5_config = config_file;
+pub const step5_census = @import("step5_census.zig");
 pub const kld = @import("step5_kld_capture.zig");
 pub const repack: arch_config.Repack = .{ .hidden_key = "hidden_size" };
 pub const ubench = @import("ubench.zig");
@@ -366,7 +368,7 @@ pub fn warmup(xfm: Model) !void {
         try m.warmJoined(joined, kv);
         if (xfm.arch_state.step5.drafter) |*d| {
             try d.warmKernels(m, kv);
-            try m.warmJoinedGroups(joined, kv);
+            try m.warmJoinedGroups(joined, kv, d);
         }
     }
     try xfm.warmupTrunk();

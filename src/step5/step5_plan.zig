@@ -59,6 +59,7 @@ pub const Probe = struct {
     ns: []const usize = &.{},
     lm_head_nax: bool = false,
     mtp_pos: usize = 0,
+    mtp_pos_mixed: bool = false,
 };
 
 pub const Key = Probe;
@@ -463,7 +464,7 @@ fn recordDraftBatch(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usiz
             try m.dryState(ni, reach);
             try m.dryHandover();
             const mtp_st = try m.ensureMtpState(&reqs[i], d.num_layers);
-            try mtp_st.dryState(probe.mtp_pos, m.s);
+            try mtp_st.dryState(if (probe.mtp_pos_mixed and i == 0) 0 else probe.mtp_pos, m.s);
         }
     }
     var rec = plan.Recorder.begin(gpa);
@@ -663,6 +664,8 @@ pub fn record(
                 if (n_use == 0 or slots * (n_use + 1) > 64) continue;
                 var widths: [step5_mtp.max_batch_slots]u16 = @splat(@intCast(n_use));
                 try measureProbe(m, p, .{ .rows = n_use, .readout = .all, .keep_hidden = true, .kv = kv, .n = @min(1, deep), .phase = .draft, .drafter = d, .groups = widths[0..slots], .mtp_pos = mtp_wrap_pos });
+                probes += 1;
+                try measureProbe(m, p, .{ .rows = n_use, .readout = .all, .keep_hidden = true, .kv = kv, .n = @min(1, deep), .phase = .draft, .drafter = d, .groups = widths[0..slots], .mtp_pos = mtp_wrap_pos, .mtp_pos_mixed = true });
                 probes += 1;
                 if (si + 1 == valid_slots.len) {
                     try measureProbe(m, p, .{ .rows = n_use, .readout = .all, .keep_hidden = true, .kv = kv, .n = @min(1, deep), .phase = .draft, .drafter = d, .groups = widths[0..slots], .mtp_pos = 0 });
@@ -1014,6 +1017,37 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
                 }, p.reach, .zeros, .spread);
                 passes_ran += sp.traces.len;
                 sp.deinit();
+            }
+        }
+        if (p.joined >= 4) {
+            const mtp_wrap_pos: usize = 2 * w + 2;
+            var probe_slots: [joined_rows_max]usize = undefined;
+            const valid_slots = joinedGroupProbeSlots(p.joined, &probe_slots);
+            for (valid_slots) |slots| {
+                const n_use = groupDraftWidth(d.num_layers, p.joined, slots);
+                if (n_use == 0 or slots * (n_use + 1) > 64) continue;
+                var widths: [step5_mtp.max_batch_slots]u16 = @splat(@intCast(n_use));
+                const batch_variants = [_]struct { pos: usize, mixed: bool }{
+                    .{ .pos = mtp_wrap_pos, .mixed = false },
+                    .{ .pos = mtp_wrap_pos, .mixed = true },
+                    .{ .pos = 0, .mixed = false },
+                };
+                for (batch_variants) |bv| {
+                    var bp = try recordPasses(m, gpa, .{
+                        .rows = n_use,
+                        .readout = .all,
+                        .keep_hidden = true,
+                        .kv = p.kv,
+                        .n = @min(1, p.reach -| 1),
+                        .phase = .draft,
+                        .drafter = d,
+                        .groups = widths[0..slots],
+                        .mtp_pos = bv.pos,
+                        .mtp_pos_mixed = bv.mixed,
+                    }, p.reach, .zeros, .spread);
+                    passes_ran += bp.traces.len;
+                    bp.deinit();
+                }
             }
         }
     }

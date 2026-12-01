@@ -891,22 +891,26 @@ test "step5 mtp: end-to-end Cooler speculative rounds and grouped MTP-3 match se
         try testing.expectEqualSlices(u32, spec_adapt_1.items, spec_adapt_2.items);
     }
 
-    // 3. Grouped speculative decode: 2 concurrent MTP-3 slots via Scheduler match solo serial decode byte-for-byte.
+    // 3. Grouped speculative decode: 3 concurrent MTP-3 slots (including a 1-token cold-tail slot to exercise
+    //    mixed `has_tail` and `total_rows > PROJECT_ROWS_MAX` in `draftBatch`) match solo serial decode byte-for-byte.
     stage = "grouped";
+    const p3 = prompt_ids[0..1];
     var serial_p2 = try contract.greedy(&cooler, p2, n_gen);
     defer serial_p2.deinit(a);
+    var serial_p3 = try contract.greedy(&cooler, p3, n_gen);
+    defer serial_p3.deinit(a);
     {
         var sv: contract.Served = undefined;
         try sv.init(&cooler, dir);
         defer sv.deinit();
-        sv.sch.queue_cap = 2;
+        sv.sch.queue_cap = 3;
 
         const group_ticks0 = step5_state.group_ticks_for_test;
-        var slots: [2]*contract.Served.scheduler.Slot = undefined;
+        var slots: [3]*contract.Served.scheduler.Slot = undefined;
         var made: usize = 0;
         defer for (0..made) |i| endSlot(&sv, slots[i]);
 
-        const prompts = [_][]const u32{ p1, p2 };
+        const prompts = [_][]const u32{ p1, p2, p3 };
         for (prompts, 0..) |pr, i| {
             slots[i] = try submitSlot(&sv, pr, n_gen, true);
             made = i + 1;
@@ -916,7 +920,7 @@ test "step5 mtp: end-to-end Cooler speculative rounds and grouped MTP-3 match se
 
         var ticks: usize = 0;
         while (ticks < 64) : (ticks += 1) {
-            var act: [2]*contract.Served.scheduler.Slot = undefined;
+            var act: [3]*contract.Served.scheduler.Slot = undefined;
             var k: usize = 0;
             for (slots[0..made]) |s| if (s.joinsTick()) {
                 act[k] = s;
@@ -927,7 +931,7 @@ test "step5 mtp: end-to-end Cooler speculative rounds and grouped MTP-3 match se
             contract.Served.scheduler.cullDecoding(&sv.sch);
         }
         try testing.expect(step5_state.group_ticks_for_test > group_ticks0);
-        for (slots[0..made], [_][]const u32{ serial_greedy.items, serial_p2.items }) |s, want| {
+        for (slots[0..made], [_][]const u32{ serial_greedy.items, serial_p2.items, serial_p3.items }) |s, want| {
             try testing.expect(s.error_code == null);
             const g = &s.legacy_gen.?;
             try testing.expectEqualSlices(u32, want, g.generated_ids.items);
@@ -962,4 +966,223 @@ test "step5 mtp: checkpoint without MTP weights loads cleanly with drafter == nu
     var got = try contract.greedy(ld, prompt_ids[0..@min(prompt_ids.len, 16)], 4);
     defer got.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 4), got.items.len);
+}
+
+fn argmaxRow(o: *Ops, logits: Arr, row: usize, vocab: usize) !u32 {
+    const data = try hostF32(o, logits);
+    const slice = data[row * vocab .. (row + 1) * vocab];
+    var best_i: usize = 0;
+    var best_v: f32 = slice[0];
+    for (slice[1..], 1..) |v, i| {
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    return @intCast(best_i);
+}
+
+test "step5 mtp: Drafter.init drops packed QKV originals on GPU with fallback intact and skips packing on CPU (STEP5_BF16_TINY_MTP)" {
+    try mlx.requireGpu();
+    step5_held.releaseHeld();
+
+    // 1. GPU stream: qkv_packed replaces q/k/v.w via zero-copy slices and drops originals from `pack`.
+    {
+        const s = mlx.gpuStream();
+        defer _ = mlx.mlx_stream_free(s);
+        var tiny = try MtpTiny.open(s);
+        defer tiny.close();
+
+        const m = try step5_model.Model.init(testing.allocator, tiny.config, &tiny.pack, s);
+        defer m.deinit();
+        try testing.expectEqual(fwd.verify_rows_max, m.logits_rows);
+
+        var drafter = (try step5_mtp.Drafter.init(testing.allocator, &tiny.config, &tiny.pack, .{}, s)) orelse
+            return error.Step5MtpMissing;
+        defer drafter.deinit();
+
+        for (0..drafter.num_layers) |k| {
+            const l = tiny.config.num_hidden_layers + k;
+            try testing.expect(drafter.layers[k].block.attn.qkv != null);
+            var buf: [128]u8 = undefined;
+            try testing.expect(tiny.pack.get(try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.q_proj.weight", .{l})) == null);
+            try testing.expect(tiny.pack.get(try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.k_proj.weight", .{l})) == null);
+            try testing.expect(tiny.pack.get(try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.v_proj.weight", .{l})) == null);
+        }
+
+        // Verify fused (`kernels_on = true`) and fallback (`kernels_on = false`, using zero-copy slices of qkv_packed) agree.
+        var o: Ops = .{ .s = s };
+        defer o.deinit();
+        const h_last = try tiny.ref("h_target", .{});
+        var st_fused = drafter.newState(tiny.config, .dense);
+        defer st_fused.deinit();
+        try st_fused.reserve(s);
+        var st_ref = drafter.newState(tiny.config, .dense);
+        defer st_ref.deinit();
+        try st_ref.reserve(s);
+
+        var d_fused = try drafter.draftBlock(m, &st_fused, 3, h_last, drafter.num_layers);
+        defer d_fused.deinit();
+
+        const was_k = fwd.kernels_on;
+        fwd.kernels_on = false;
+        defer fwd.kernels_on = was_k;
+        var d_ref = try drafter.draftBlock(m, &st_ref, 3, h_last, drafter.num_layers);
+        defer d_ref.deinit();
+        try testing.expectEqualSlices(u32, d_fused.ids, d_ref.ids);
+    }
+
+    // 2. CPU stream: qkv_packed is NOT allocated and original q/k/v_proj.weight remain untouched in `pack`.
+    {
+        const cpu = mlx.mlx_default_cpu_stream_new();
+        defer _ = mlx.mlx_stream_free(cpu);
+        var tiny_cpu = try MtpTiny.open(cpu);
+        defer tiny_cpu.close();
+
+        var drafter_cpu = (try step5_mtp.Drafter.init(testing.allocator, &tiny_cpu.config, &tiny_cpu.pack, .{}, cpu)) orelse
+            return error.Step5MtpMissing;
+        defer drafter_cpu.deinit();
+
+        for (0..drafter_cpu.num_layers) |k| {
+            const l = tiny_cpu.config.num_hidden_layers + k;
+            try testing.expect(drafter_cpu.layers[k].block.attn.qkv == null);
+            var buf: [128]u8 = undefined;
+            try testing.expect(tiny_cpu.pack.get(try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.q_proj.weight", .{l})) != null);
+            try testing.expect(tiny_cpu.pack.get(try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.k_proj.weight", .{l})) != null);
+            try testing.expect(tiny_cpu.pack.get(try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.v_proj.weight", .{l})) != null);
+        }
+    }
+}
+
+test "step5 mtp: quantized KV (kv8 and kv4) sliding verify, grouped writeGroupBlock, and draftBatch match serial past sliding_window (STEP5_BF16_TINY_MTP)" {
+    try mlx.requireGpu();
+    step5_held.releaseHeld();
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var tiny = try MtpTiny.open(s);
+    defer tiny.close();
+
+    const m = try step5_model.Model.init(testing.allocator, tiny.config, &tiny.pack, s);
+    defer m.deinit();
+    m.keep_hidden = true;
+
+    var drafter = (try step5_mtp.Drafter.init(testing.allocator, &tiny.config, &tiny.pack, .{}, s)) orelse
+        return error.Step5MtpMissing;
+    defer drafter.deinit();
+
+    const vocab: usize = tiny.config.vocab_size;
+    try testing.expect(tiny.config.sliding_window <= 16);
+
+    for ([_]kv_quant.KVQuantConfig{ kv_quant.KVQuantConfig.affine(8), kv_quant.KVQuantConfig.affine(4) }) |kv_cfg| {
+        // 1. Plain serial token-by-token decode (`t == 1`) for 16 tokens crossing `sliding_window`.
+        var serial_in: [16]u32 = undefined;
+        var serial_out: [16]u32 = undefined;
+        {
+            var req = step5_model.Request.initServed(testing.allocator, tiny.config, kv_cfg);
+            defer req.deinit();
+            const lent = m.lend(&req);
+            defer lent.end();
+
+            var cur: u32 = 3;
+            for (0..16) |step| {
+                serial_in[step] = cur;
+                const logits = try m.forwardReadout(&.{cur}, .last);
+                defer _ = mlx.mlx_array_free(logits);
+                var o: Ops = .{ .s = s };
+                defer o.deinit();
+                cur = try argmaxRow(&o, logits, 0, vocab);
+                serial_out[step] = cur;
+            }
+        }
+
+        // 2. Multi-row sliding verify (`t = 4` chunks crossing `sliding_window`) matches serial 16/16.
+        {
+            var req = step5_model.Request.initServed(testing.allocator, tiny.config, kv_cfg);
+            defer req.deinit();
+            const lent = m.lend(&req);
+            defer lent.end();
+
+            var pos: usize = 0;
+            while (pos < 16) : (pos += 4) {
+                const logits = try m.forwardReadout(serial_in[pos .. pos + 4], .all);
+                defer _ = mlx.mlx_array_free(logits);
+                var o: Ops = .{ .s = s };
+                defer o.deinit();
+                for (0..4) |j| {
+                    try testing.expectEqual(serial_out[pos + j], try argmaxRow(&o, logits, j, vocab));
+                }
+            }
+        }
+
+        // 3. Grouped verify (`extendGroups` + `writeGroupBlock` with `m.plans == null`) matches serial 16/16.
+        {
+            var req_a = step5_model.Request.initServed(testing.allocator, tiny.config, kv_cfg);
+            defer req_a.deinit();
+            var req_b = step5_model.Request.initServed(testing.allocator, tiny.config, kv_cfg);
+            defer req_b.deinit();
+
+            var pos: usize = 0;
+            while (pos < 16) : (pos += 4) {
+                const chunk = serial_in[pos .. pos + 4];
+                const groups = [_]step5_model.Model.Group{
+                    .{ .request = &req_a, .ids = chunk },
+                    .{ .request = &req_b, .ids = chunk },
+                };
+                const joined = try m.extendGroups(&groups);
+                defer _ = mlx.mlx_array_free(joined);
+                const va = try step5_model.writeGroupBlock(&req_a, joined, 0, 4, m.logits_rows, s);
+                defer _ = mlx.mlx_array_free(va);
+                const vb = try step5_model.writeGroupBlock(&req_b, joined, 4, 8, m.logits_rows, s);
+                defer _ = mlx.mlx_array_free(vb);
+                var o: Ops = .{ .s = s };
+                defer o.deinit();
+                for (0..4) |j| {
+                    try testing.expectEqual(serial_out[pos + j], try argmaxRow(&o, va, j, vocab));
+                    try testing.expectEqual(serial_out[pos + j], try argmaxRow(&o, vb, j, vocab));
+                }
+            }
+        }
+
+        // 4. `draftBatch` vs solo `draftBlock` under quantized KV past `sliding_window` (including mixed cold/warm tail).
+        {
+            var req_warm = step5_model.Request.initServed(testing.allocator, tiny.config, kv_cfg);
+            defer req_warm.deinit();
+            var st_warm = drafter.newState(tiny.config, kv_cfg);
+            defer st_warm.deinit();
+            try st_warm.reserve(s);
+            {
+                const lent = m.lend(&req_warm);
+                defer lent.end();
+                var pos: usize = 0;
+                while (pos < 12) : (pos += 4) {
+                    const logits = try m.forwardReadout(serial_in[pos .. pos + 4], .all);
+                    _ = mlx.mlx_array_free(logits);
+                    const h4 = m.takeVerifyHiddens(&req_warm, 4) orelse return error.Step5MtpNoHandover;
+                    defer _ = mlx.mlx_array_free(h4);
+                    try st_warm.syncCommitted(&drafter, m, serial_in[pos .. pos + 4], h4);
+                }
+            }
+            const h_last = req_warm.last_hidden orelse return error.Step5MtpNoHandover;
+
+            var st_cold = drafter.newState(tiny.config, kv_cfg);
+            defer st_cold.deinit();
+            try st_cold.reserve(s);
+
+            var solo_warm = try drafter.draftBlock(m, &st_warm, serial_out[11], h_last, drafter.num_layers);
+            defer solo_warm.deinit();
+            var solo_cold = try drafter.draftBlock(m, &st_cold, serial_out[0], h_last, drafter.num_layers);
+            defer solo_cold.deinit();
+
+            var states = [_]*step5_mtp.MtpRequestState{ &st_cold, &st_warm };
+            const t1s = [_]u32{ serial_out[0], serial_out[11] };
+            const h_targets = [_]Arr{ h_last, h_last };
+            var batch_out: [2]step5_mtp.Draft = undefined;
+            try drafter.draftBatch(m, &states, &t1s, &h_targets, drafter.num_layers, &batch_out);
+            defer for (&batch_out) |*b| b.deinit();
+
+            try testing.expectEqualSlices(u32, solo_cold.ids, batch_out[0].ids);
+            try testing.expectEqualSlices(u32, solo_warm.ids, batch_out[1].ids);
+        }
+    }
 }

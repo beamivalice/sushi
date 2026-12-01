@@ -339,7 +339,7 @@ pub const Model = struct {
     seat_clock: u64 = 0,
     logits_fixed: [2]?Arr = .{ null, null },
     logits_turn: u1 = 0,
-    logits_rows: c_int = 1,
+    logits_rows: c_int = fwd.verify_rows_max,
     ids_fixed: ?Arr = null,
     rows_lm_head_nax: ?bool = null,
     last_moe_acc: ?Arr = null,
@@ -2449,11 +2449,12 @@ pub const Model = struct {
         }
     }
 
-    pub fn warmJoinedGroups(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig) !void {
+    pub fn warmJoinedGroups(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig, drafter: ?*const @import("step5_mtp.zig").Drafter) !void {
+        const mtp = @import("step5_mtp.zig");
         const cap = @min(rows, @as(usize, @intCast(fwd.joinedRowsMax())));
         if (cap < 4) return;
         const max_rows: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
-        const n_slots: usize = @min(@as(usize, 4), cap / 2);
+        const n_slots: usize = @min(cap / 2, mtp.max_batch_slots);
         var reqs: [max_rows]Request = undefined;
         var made: usize = 0;
         defer for (reqs[0..made]) |*r| r.deinit();
@@ -2485,6 +2486,53 @@ pub const Model = struct {
                 try mlx.check(mlx.mlx_array_eval(out));
             }
         }
+
+        // Warm batched MTP drafting (`draftBatch`) across every valid slot count (2..=n_slots) in uniform warm,
+        // mixed (`has_tail` false + true), and uniform cold states so STQ/BF16 pipelines above PROJECT_ROWS_MAX
+        // are compiled before seal.
+        if (drafter) |d| if (n_slots >= 2) {
+            var o: Ops = .{ .s = self.s };
+            defer o.deinit();
+            const hist_len: usize = 4;
+            var hist_ids: [hist_len]u32 = undefined;
+            for (&hist_ids, 0..) |*id, i| id.* = @intCast(i % self.config.vocab_size);
+            const h_hist = try o.zeros(&.{ ci(hist_len), ci(self.config.hidden_size) }, .float32);
+            const h_last = try o.zeros(&.{ 1, ci(self.config.hidden_size) }, .float32);
+
+            var mtp_states: [mtp.max_batch_slots]mtp.MtpRequestState = undefined;
+            var mtp_made: usize = 0;
+            defer for (mtp_states[0..mtp_made]) |*ms| ms.deinit();
+            for (0..n_slots) |i| {
+                mtp_states[i] = d.newState(self.config, kv);
+                mtp_made = i + 1;
+                try mtp_states[i].reserve(self.s);
+                try mtp_states[i].syncCommitted(d, self, &hist_ids, h_hist);
+            }
+
+            var ptrs: [mtp.max_batch_slots]*mtp.MtpRequestState = undefined;
+            var t1s: [mtp.max_batch_slots]u32 = undefined;
+            var h_targets: [mtp.max_batch_slots]Arr = undefined;
+            for (0..n_slots) |i| {
+                ptrs[i] = &mtp_states[i];
+                t1s[i] = @intCast(i % self.config.vocab_size);
+                h_targets[i] = h_last;
+            }
+            var batch_out: [mtp.max_batch_slots]mtp.Draft = undefined;
+
+            for (0..3) |mode| {
+                if (mode == 1) {
+                    mtp_states[0].empty();
+                } else if (mode == 2) {
+                    for (1..n_slots) |i| mtp_states[i].empty();
+                }
+                for (2..n_slots + 1) |ns| {
+                    const n_use = plan.groupDraftWidth(d.num_layers, cap, ns);
+                    if (n_use == 0 or ns * (n_use + 1) > 64) continue;
+                    try d.draftBatch(self, ptrs[0..ns], t1s[0..ns], h_targets[0..ns], n_use, batch_out[0..ns]);
+                    for (batch_out[0..ns]) |*b| b.deinit();
+                }
+            }
+        };
     }
 
     // ── Kernel & Joined-Row Warmup ───────────────────────────────────────────────────────────────

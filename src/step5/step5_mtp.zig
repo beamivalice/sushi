@@ -17,6 +17,7 @@ const mlx = @import("../mlx.zig");
 const mlx_pages = @import("../mlx_pages.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const model_mod = @import("../model.zig");
+const owned_weights = @import("../owned_weights.zig");
 const kv_quant = @import("../kv_quant.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const ssm_cache = @import("../ssm_cache.zig");
@@ -396,7 +397,6 @@ pub const Drafter = struct {
     gpa: std.mem.Allocator,
     num_layers: usize = 0,
     layers: [max_layers]MtpLayer = undefined,
-    attn_inv_freq: Arr = none,
     owned_arrays: std.ArrayList(Arr) = .empty,
 
     /// True when `w` contains at least layer `cfg.num_hidden_layers`'s MTP `eh_proj` weight (BF16 or STQ).
@@ -406,11 +406,13 @@ pub const Drafter = struct {
     }
 
     /// Loads `1..=3` MTP layers from `w` (supporting BF16 or STQ `SPEC1` banks).
+    /// On GPU streams, packs dense BF16 Q/K/V (or K/V when Q is STQ) into owned weight regions,
+    /// replaces `q/k/v.w` with zero-copy slices, and drops the originals from `w` so zero bytes are double-billed.
     /// Returns `null` cleanly when `cfg.num_nextn_predict_layers == 0` or no MTP weights exist in `w`.
     pub fn init(
         gpa: std.mem.Allocator,
         cfg: *const step5_config.Config,
-        w: *const model_mod.Weights,
+        w: *model_mod.Weights,
         quant: step5_stq.Quant,
         s: mlx.mlx_stream,
     ) !?Drafter {
@@ -430,40 +432,74 @@ pub const Drafter = struct {
         };
         errdefer d.deinit();
 
-        // RoPE inv_freq for MTP sliding layers (matches sliding-layer theta=10000.0, full head_dim, no scaling).
-        const rope_ref_layer: usize = firstSlidingLayer(cfg);
-        const rot_span = if (rope_ref_layer < cfg.num_hidden_layers) cfg.rotarySpan(rope_ref_layer) else (cfg.head_dim & ~@as(u32, 1));
-        const theta = if (rope_ref_layer < cfg.num_hidden_layers) cfg.ropeTheta(rope_ref_layer) else 10000.0;
-        const sc_opt = if (rope_ref_layer < cfg.num_hidden_layers) cfg.ropeScalingFor(rope_ref_layer) else null;
-        const rs: ?step5_rope.RopeScaling = if (sc_opt) |sc| .{
-            .factor = sc.factor,
-            .low_freq_factor = sc.low_freq_factor,
-            .high_freq_factor = sc.high_freq_factor,
-            .original_max_position_embeddings = @floatFromInt(sc.original_max_position_embeddings),
-        } else null;
-        d.attn_inv_freq = try step5_rope.buildInvFreqArray(gpa, rot_span, theta, rs);
-        try d.owned_arrays.append(gpa, d.attn_inv_freq);
-
+        const on_gpu = mlx.streamIsGpu(s);
         for (0..count) |k| {
             const l = cfg.num_hidden_layers + k;
             const pfx = "model.layers.{d}.";
-            const q_lin = try d.loadLin(w, quant, s, pfx ++ "self_attn.q_proj", .{l});
-            const k_lin = try d.loadLin(w, quant, s, pfx ++ "self_attn.k_proj", .{l});
-            const v_lin = try d.loadLin(w, quant, s, pfx ++ "self_attn.v_proj", .{l});
+            var q_lin = try d.loadLin(w, quant, s, pfx ++ "self_attn.q_proj", .{l});
+            var k_lin = try d.loadLin(w, quant, s, pfx ++ "self_attn.k_proj", .{l});
+            var v_lin = try d.loadLin(w, quant, s, pfx ++ "self_attn.v_proj", .{l});
 
             var qkv_packed: ?Arr = null;
-            if (q_lin.stq == null and k_lin.stq == null and v_lin.stq == null and
+            var kv_packed: ?Arr = null;
+            if (on_gpu and q_lin.stq == null and k_lin.stq == null and v_lin.stq == null and
                 mlx.mlx_array_dtype(q_lin.w) == .bfloat16 and mlx.mlx_array_dtype(k_lin.w) == .bfloat16 and mlx.mlx_array_dtype(v_lin.w) == .bfloat16)
             {
-                const owned_scope = mlx.engine.widePhase();
-                defer owned_scope.end();
-                var o: Ops = .{ .s = s };
-                defer o.deinit();
-                const cat = try o.result(try o.contiguous(try o.concat(&.{ q_lin.w, k_lin.w, v_lin.w }, 0)));
-                errdefer _ = mlx.mlx_array_free(cat);
-                try mlx.check(mlx.mlx_array_eval(cat));
-                try d.owned_arrays.append(gpa, cat);
-                qkv_packed = cat;
+                const q_rows = mlx.getShape(q_lin.w)[0];
+                const k_rows = mlx.getShape(k_lin.w)[0];
+                const v_rows = mlx.getShape(v_lin.w)[0];
+                const cols = mlx.getShape(q_lin.w)[1];
+                const packed_qkv = try d.packRowsOwned(&.{ q_lin.w, k_lin.w, v_lin.w }, s);
+                q_lin.w = try d.sliceRowsOwned(packed_qkv, 0, q_rows, cols, s);
+                k_lin.w = try d.sliceRowsOwned(packed_qkv, q_rows, q_rows + k_rows, cols, s);
+                v_lin.w = try d.sliceRowsOwned(packed_qkv, q_rows + k_rows, q_rows + k_rows + v_rows, cols, s);
+                dropWeight(w, pfx ++ "self_attn.q_proj.weight", .{l});
+                dropWeight(w, pfx ++ "self_attn.k_proj.weight", .{l});
+                dropWeight(w, pfx ++ "self_attn.v_proj.weight", .{l});
+                qkv_packed = packed_qkv;
+            } else if (comptime @hasField(fwd.Attn, "kv_packed")) {
+                if (on_gpu and q_lin.stq != null and k_lin.stq == null and v_lin.stq == null and
+                    mlx.mlx_array_dtype(k_lin.w) == .bfloat16 and mlx.mlx_array_dtype(v_lin.w) == .bfloat16)
+                {
+                    const k_rows = mlx.getShape(k_lin.w)[0];
+                    const v_rows = mlx.getShape(v_lin.w)[0];
+                    const cols = mlx.getShape(k_lin.w)[1];
+                    const packed_kv = try d.packRowsOwned(&.{ k_lin.w, v_lin.w }, s);
+                    k_lin.w = try d.sliceRowsOwned(packed_kv, 0, k_rows, cols, s);
+                    v_lin.w = try d.sliceRowsOwned(packed_kv, k_rows, k_rows + v_rows, cols, s);
+                    dropWeight(w, pfx ++ "self_attn.k_proj.weight", .{l});
+                    dropWeight(w, pfx ++ "self_attn.v_proj.weight", .{l});
+                    kv_packed = packed_kv;
+                }
+            }
+
+            // Per-layer RoPE inv_freq directly from this MTP layer's parsed config entry `l`.
+            const rot_span = cfg.rotarySpan(l);
+            const theta = cfg.ropeTheta(l);
+            const sc_opt = cfg.ropeScalingFor(l);
+            const rs: ?step5_rope.RopeScaling = if (sc_opt) |sc| .{
+                .factor = sc.factor,
+                .low_freq_factor = sc.low_freq_factor,
+                .high_freq_factor = sc.high_freq_factor,
+                .original_max_position_embeddings = @floatFromInt(sc.original_max_position_embeddings),
+            } else null;
+            const attn_inv = try step5_rope.buildInvFreqArray(gpa, rot_span, theta, rs);
+            errdefer _ = mlx.mlx_array_free(attn_inv);
+            try d.owned_arrays.append(gpa, attn_inv);
+
+            var attn: fwd.Attn = .{
+                .qkv = qkv_packed,
+                .q = q_lin,
+                .k = k_lin,
+                .v = v_lin,
+                .o = try d.loadLin(w, quant, s, pfx ++ "self_attn.o_proj", .{l}),
+                .g = if (cfg.use_head_wise_attn_gate) try d.loadLin(w, quant, s, pfx ++ "self_attn.g_proj", .{l}) else null,
+                .q_norm = try getReq(w, pfx ++ "self_attn.q_norm.weight", .{l}),
+                .k_norm = try getReq(w, pfx ++ "self_attn.k_norm.weight", .{l}),
+                .indexer = null,
+            };
+            if (comptime @hasField(fwd.Attn, "kv_packed")) {
+                attn.kv_packed = kv_packed;
             }
 
             d.layers[k] = .{
@@ -474,18 +510,8 @@ pub const Drafter = struct {
                     .idx = l,
                     .input_norm = try getReq(w, pfx ++ "input_layernorm.weight", .{l}),
                     .post_norm = try getReq(w, pfx ++ "post_attention_layernorm.weight", .{l}),
-                    .attn = .{
-                        .qkv = qkv_packed,
-                        .q = q_lin,
-                        .k = k_lin,
-                        .v = v_lin,
-                        .o = try d.loadLin(w, quant, s, pfx ++ "self_attn.o_proj", .{l}),
-                        .g = if (cfg.use_head_wise_attn_gate) try d.loadLin(w, quant, s, pfx ++ "self_attn.g_proj", .{l}) else null,
-                        .q_norm = try getReq(w, pfx ++ "self_attn.q_norm.weight", .{l}),
-                        .k_norm = try getReq(w, pfx ++ "self_attn.k_norm.weight", .{l}),
-                        .indexer = null,
-                    },
-                    .attn_inv_freq = d.attn_inv_freq,
+                    .attn = attn,
+                    .attn_inv_freq = attn_inv,
                     .idx_inv_freq = null,
                     .ffn = .{ .dense = .{
                         .gate = try d.loadLin(w, quant, s, pfx ++ "mlp.gate_proj", .{l}),
@@ -503,8 +529,33 @@ pub const Drafter = struct {
     pub fn deinit(self: *Drafter) void {
         for (self.owned_arrays.items) |a| _ = mlx.mlx_array_free(a);
         self.owned_arrays.deinit(self.gpa);
-        self.attn_inv_freq = none;
         self.num_layers = 0;
+    }
+
+    fn packRowsOwned(self: *Drafter, parts: []const Arr, s: mlx.mlx_stream) !Arr {
+        if (try owned_weights.stack(parts, .rows)) |stacked| {
+            errdefer _ = mlx.mlx_array_free(stacked);
+            try self.owned_arrays.append(self.gpa, stacked);
+            return stacked;
+        }
+        const owned_scope = mlx.engine.widePhase();
+        defer owned_scope.end();
+        var o: Ops = .{ .s = s };
+        defer o.deinit();
+        const cat = try o.result(try o.contiguous(try o.concat(parts, 0)));
+        errdefer _ = mlx.mlx_array_free(cat);
+        try mlx.check(mlx.mlx_array_eval(cat));
+        try self.owned_arrays.append(self.gpa, cat);
+        return cat;
+    }
+
+    fn sliceRowsOwned(self: *Drafter, src: Arr, start_row: c_int, stop_row: c_int, cols: c_int, s: mlx.mlx_stream) !Arr {
+        var view = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(view);
+        try mlx.check(mlx.mlx_slice(&view, src, &[_]c_int{ start_row, 0 }, 2, &[_]c_int{ stop_row, cols }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        try mlx.check(mlx.mlx_array_eval(view));
+        try self.owned_arrays.append(self.gpa, view);
+        return view;
     }
 
     /// Bytes of extra arrays owned directly by `Drafter` (`qkv_packed`, `attn_inv_freq`, STQ views).
@@ -922,8 +973,17 @@ pub const Drafter = struct {
                 kv_v = try o.own(res.v);
             } else {
                 const q_raw = try fwd.linearBf16(o, normed, attn.q);
-                const k_raw = try fwd.linearBf16(o, normed, attn.k);
-                const v_raw = try fwd.linearBf16(o, normed, attn.v);
+                var k_raw: Arr = undefined;
+                var v_raw: Arr = undefined;
+                if (attn.kv_packed) |kv_w| {
+                    const kv_all = try fwd.linearBf16(o, normed, .{ .w = kv_w });
+                    const kv_cols = ci(g * d);
+                    k_raw = try o.slice(kv_all, 1, 0, kv_cols);
+                    v_raw = try o.slice(kv_all, 1, kv_cols, kv_cols * 2);
+                } else {
+                    k_raw = try fwd.linearBf16(o, normed, attn.k);
+                    v_raw = try fwd.linearBf16(o, normed, attn.v);
+                }
                 q = try o.own(try step5_rope.headNormRope(o.s, try o.contiguous(q_raw), attn.q_norm, ly.attn_inv_freq, positions, true, ci(hq), ci(d), ci(half), eps));
                 kv_k = try o.own(try step5_rope.headNormRope(o.s, try o.contiguous(k_raw), attn.k_norm, ly.attn_inv_freq, positions, true, ci(g), ci(d), ci(half), eps));
                 kv_v = try o.reshape(v_raw, &.{ ci(total_t), ci(g), ci(d) });
@@ -957,8 +1017,9 @@ pub const Drafter = struct {
             const ki = try ro.slice(kv_k, 0, ci(r0), ci(r0 + t_i));
             const vi = try ro.slice(kv_v, 0, ci(r0), ci(r0 + t_i));
             const sl = &states[i].layers[k].sliding;
-            var k_all = ki;
-            var v_all = vi;
+            const cur_kv = try fwd.roundTripQuantKv(&ro, ki, vi, sl);
+            var k_all = cur_kv.k;
+            var v_all = cur_kv.v;
             var p0: usize = 0;
             if (sl.pos > 0 and window > 1) {
                 const prior = try sl.readBf16(&ro, true);
@@ -967,8 +1028,8 @@ pub const Drafter = struct {
                 const drop = live - keep;
                 const pk = if (drop > 0) try ro.slice(prior.k, 0, ci(drop), ci(live)) else prior.k;
                 const pv = if (drop > 0) try ro.slice(prior.v, 0, ci(drop), ci(live)) else prior.v;
-                k_all = try ro.concat(&.{ pk, ki }, 0);
-                v_all = try ro.concat(&.{ pv, vi }, 0);
+                k_all = try ro.concat(&.{ pk, cur_kv.k }, 0);
+                v_all = try ro.concat(&.{ pv, cur_kv.v }, 0);
                 p0 = keep;
             }
             const out_i = if (use_gpu and step5_attn.applies(ro.s, qi, k_all, v_all))
@@ -1224,11 +1285,10 @@ fn layerPresent(w: *const model_mod.Weights, l: usize) bool {
     return w.get(t_name) != null;
 }
 
-fn firstSlidingLayer(cfg: *const step5_config.Config) usize {
-    for (0..cfg.num_hidden_layers) |l| {
-        if (cfg.isSlidingLayer(l)) return l;
-    }
-    return cfg.num_hidden_layers;
+fn dropWeight(w: *model_mod.Weights, comptime fmt: []const u8, args: anytype) void {
+    var buf: [160]u8 = undefined;
+    const name = std.fmt.bufPrint(&buf, fmt, args) catch return;
+    w.drop(name);
 }
 
 fn mtpLayerFromEhProj(key: []const u8) ?u32 {

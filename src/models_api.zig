@@ -2363,7 +2363,11 @@ test "models_api: estimateForPreview classifies ledger eligibility across quanti
 }
 
 test "models_api: unloaded streaming stub preserves vision when vision_on_streamed is set" {
-    try test_note.needArchs(&.{ "step5", "qwen4" });
+    if (comptime !@hasField(@import("arch/registry.zig").Tag, "step5")) {
+        test_note.notePartSkipped("step5: not in this build (-Darchs)");
+        return error.SkipZigTest;
+    }
+    try test_note.needArchs(&.{"qwen4"});
     const t = std.testing;
     var tmp = t.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
