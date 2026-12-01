@@ -2582,3 +2582,741 @@ test "qwen4AttnProjected: shares INT8 activation across Q/K/V/idx_qk and gates o
 /// A unit test's cache stands for one request whose end lies past every row the test writes: the +25% policy alone
 /// sizes its grows (`KVCache.heldRows`).
 const test_request_end: usize = 1 << 20;
+
+test "attnGatePreQuant: bit-exact parity across GATED 0/1/2, affine/fp8/mxfp8, batch 1..2, tiny/NaN/Inf, MLX and Cooler" {
+    try mlx.requireGpu();
+    const linear_mod = @import("../linear.zig");
+    const affine_int8 = @import("../affine_int8_nax.zig");
+    const fp8_int8 = @import("../fp8_int8_nax.zig");
+    const nax_gate = @import("../nax_gate.zig");
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+
+    const was_engine = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was_engine);
+
+    const sides = [_]mlx.mlx_stream{ mlx.gpuStream(), mlx.engine.stream() };
+    const plans = [_]linear_mod.PreQuantPlan{ .affine_g64, .affine_g128, .fp8_block_g128, .mxfp8_g32 };
+    const geometries = [_][4]c_int{
+        .{ 1, 4, 13, 128 }, // non-64-aligned seq, B=1, D=128
+        .{ 2, 2, 33, 256 }, // B=2, Qwen4 D=256
+    };
+
+    var prng = std.Random.DefaultPrng.init(0xA778);
+    const rnd = prng.random();
+
+    for (sides, 0..) |s, side_idx| {
+        var cooler_pipelines: ?u64 = null;
+        for (geometries) |geo| {
+            const batch = geo[0];
+            const heads = geo[1];
+            const seq = geo[2];
+            const hd = geo[3];
+            const k = heads * hd;
+
+            const n_attn: usize = @intCast(batch * heads * seq * hd);
+            const n_qg: usize = @intCast(batch * seq * heads * 2 * hd);
+            const attn_bits = try testing.allocator.alloc(u16, n_attn);
+            defer testing.allocator.free(attn_bits);
+            const qg_bits = try testing.allocator.alloc(u16, n_qg);
+            defer testing.allocator.free(qg_bits);
+            for (attn_bits) |*v| v.* = @truncate(@as(u32, @bitCast((rnd.float(f32) - 0.5) * 4.0)) >> 16);
+            for (qg_bits) |*v| v.* = @truncate(@as(u32, @bitCast((rnd.float(f32) - 0.5) * 6.0)) >> 16);
+
+            // Inject edge cases: row 0 tiny (`tiny_grp`), row 1 NaN, row 2 +/-Inf.
+            for (0..@as(usize, @intCast(heads))) |h| {
+                for (0..@as(usize, @intCast(hd))) |d| {
+                    const a0 = ((0 * @as(usize, @intCast(heads)) + h) * @as(usize, @intCast(seq)) + 0) * @as(usize, @intCast(hd)) + d;
+                    attn_bits[a0] = 0x0001 + @as(u16, @intCast(d % 7));
+                }
+            }
+            const a_nan = ((0 * @as(usize, @intCast(heads)) + 0) * @as(usize, @intCast(seq)) + 1) * @as(usize, @intCast(hd)) + 3;
+            const a_pinf = ((0 * @as(usize, @intCast(heads)) + 0) * @as(usize, @intCast(seq)) + 2) * @as(usize, @intCast(hd)) + 5;
+            const a_ninf = ((0 * @as(usize, @intCast(heads)) + 0) * @as(usize, @intCast(seq)) + 2) * @as(usize, @intCast(hd)) + 7;
+            attn_bits[a_nan] = 0x7FC0;
+            attn_bits[a_pinf] = 0x7F80;
+            attn_bits[a_ninf] = 0xFF80;
+
+            const attn_h = try mlx.newData(attn_bits.ptr, &[_]c_int{ batch, heads, seq, hd }, .bfloat16);
+            defer _ = mlx.mlx_array_free(attn_h);
+            var attn_out = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(attn_out);
+            try mlx.check(mlx.mlx_contiguous(&attn_out, attn_h, false, s));
+
+            const qg_h = try mlx.newData(qg_bits.ptr, &[_]c_int{ batch, seq, heads, 2 * hd }, .bfloat16);
+            defer _ = mlx.mlx_array_free(qg_h);
+            var q_gate_r = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_gate_r);
+            try mlx.check(mlx.mlx_contiguous(&q_gate_r, qg_h, false, s));
+
+            var gate_strided = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(gate_strided);
+            try mlx.check(mlx.mlx_slice(&gate_strided, q_gate_r, &[_]c_int{ 0, 0, 0, hd }, 4, &[_]c_int{ batch, seq, heads, 2 * hd }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+            var gate_contig = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(gate_contig);
+            try mlx.check(mlx.mlx_contiguous(&gate_contig, gate_strided, false, s));
+            try mlx.check(mlx.mlx_array_eval(attn_out));
+            try mlx.check(mlx.mlx_array_eval(q_gate_r));
+            try mlx.check(mlx.mlx_array_eval(gate_contig));
+
+            // Reference BF16 activations for ungated (GATED=0) and gated (GATED=1/2).
+            var transposed = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(transposed);
+            try mlx.check(mlx.mlx_transpose_axes(&transposed, attn_out, &[_]c_int{ 0, 2, 1, 3 }, 4, s));
+            var ref_ungated = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ref_ungated);
+            try mlx.check(mlx.mlx_reshape(&ref_ungated, transposed, &[_]c_int{ batch * seq, k }, 2, s));
+
+            var sig_gate = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sig_gate);
+            try mlx.check(mlx.mlx_sigmoid(&sig_gate, gate_contig, s));
+            var mul_gated = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(mul_gated);
+            try mlx.check(mlx.mlx_multiply(&mul_gated, transposed, sig_gate, s));
+            var ref_gated = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ref_gated);
+            try mlx.check(mlx.mlx_reshape(&ref_gated, mul_gated, &[_]c_int{ batch * seq, k }, 2, s));
+
+            for (plans) |plan| {
+                for ([_]u8{ 0, 1, 2 }) |mode| {
+                    const ref_bf16 = if (mode == 0) ref_ungated else ref_gated;
+                    const want: linear_mod.PreQuantActivation = switch (plan) {
+                        .affine_g64 => .{ .affine = (try affine_int8.quantizeRows(s, ref_bf16, 64, false)) orelse return error.TestUnexpectedResult },
+                        .affine_g128 => .{ .affine = (try affine_int8.quantizeRows(s, ref_bf16, 128, false)) orelse return error.TestUnexpectedResult },
+                        .fp8_block_g128 => .{ .fp8 = (try fp8_int8.quantizeRowsGs(s, ref_bf16, false, 128)) orelse return error.TestUnexpectedResult },
+                        .mxfp8_g32 => .{ .fp8 = (try fp8_int8.quantizeRowsGs(s, ref_bf16, false, 32)) orelse return error.TestUnexpectedResult },
+                        .none => unreachable,
+                    };
+                    defer want.deinit();
+
+                    const calls_before = qwen4_attn_kernels.attn_gate_int8_calls;
+                    const got = (try qwen4_attn_kernels.attnGatePreQuant(
+                        s,
+                        attn_out,
+                        if (mode == 1) gate_contig else gate_strided,
+                        if (mode == 2) q_gate_r else null,
+                        mode != 0,
+                        plan,
+                    )) orelse return error.TestUnexpectedResult;
+                    defer got.deinit();
+                    try testing.expectEqual(calls_before + 1, qwen4_attn_kernels.attn_gate_int8_calls);
+
+                    const wq = switch (want) {
+                        .affine => |a| a.xq,
+                        .fp8 => |f| f.xq,
+                    };
+                    const ws = switch (want) {
+                        .affine => |a| a.xs,
+                        .fp8 => |f| f.xs,
+                    };
+                    const gq = switch (got) {
+                        .affine => |a| a.xq,
+                        .fp8 => |f| f.xq,
+                    };
+                    const gs = switch (got) {
+                        .affine => |a| a.xs,
+                        .fp8 => |f| f.xs,
+                    };
+                    try testing.expectEqualSlices(c_int, mlx.getShape(wq), mlx.getShape(gq));
+                    try testing.expectEqualSlices(c_int, mlx.getShape(ws), mlx.getShape(gs));
+                    const vec = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ wq, gq, ws, gs }, 4);
+                    defer _ = mlx.mlx_vector_array_free(vec);
+                    try mlx.check(mlx.mlx_eval(vec));
+                    _ = mlx.mlx_synchronize(s);
+                    try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(wq).?[0..mlx.mlx_array_size(wq)], mlx.mlx_array_data_uint8(gq).?[0..mlx.mlx_array_size(gq)]);
+                    const wsd = mlx.mlx_array_data_float32(ws).?[0..mlx.mlx_array_size(ws)];
+                    const gsd = mlx.mlx_array_data_float32(gs).?[0..mlx.mlx_array_size(gs)];
+                    for (wsd, gsd) |a, b| {
+                        if (std.math.isNan(a)) {
+                            try testing.expect(std.math.isNan(b));
+                        } else {
+                            try testing.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
+                        }
+                    }
+                }
+            }
+
+            // On Cooler, re-running with a different `seq` width (same H/D/plan/mode) must incur 0 new pipelines.
+            if (side_idx == 1 and batch == 1 and hd == 128) {
+                const warm_after = mlx.engine.pipelinesMade().count;
+                cooler_pipelines = warm_after;
+                const a2_shape = [_]c_int{ 1, heads, 19, hd };
+                const qg2_shape = [_]c_int{ 1, 19, heads, 2 * hd };
+                var a2 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(a2);
+                try mlx.check(mlx.mlx_zeros(&a2, &a2_shape, 4, .bfloat16, s));
+                var qg2 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(qg2);
+                try mlx.check(mlx.mlx_zeros(&qg2, &qg2_shape, 4, .bfloat16, s));
+                try mlx.check(mlx.mlx_array_eval(a2));
+                try mlx.check(mlx.mlx_array_eval(qg2));
+                const g2 = (try qwen4_attn_kernels.attnGatePreQuant(s, a2, a2, qg2, true, .affine_g64)) orelse return error.TestUnexpectedResult;
+                defer g2.deinit();
+                try mlx.check(mlx.mlx_array_eval(g2.affine.xq));
+                try testing.expectEqual(cooler_pipelines.?, mlx.engine.pipelinesMade().count);
+            }
+
+            // Guards: plan=.none, missing gate when gated=true, non-NAX decline cleanly.
+            try testing.expect((try qwen4_attn_kernels.attnGatePreQuant(s, attn_out, gate_contig, q_gate_r, true, .none)) == null);
+            try testing.expect((try qwen4_attn_kernels.attnGatePreQuant(s, attn_out, .{ .ctx = null }, null, true, .affine_g64)) == null);
+            {
+                const no_nax = sushi_exl3.device.forceMatrix(false);
+                defer no_nax.end();
+                try testing.expect((try qwen4_attn_kernels.attnGatePreQuant(s, attn_out, gate_contig, q_gate_r, true, .affine_g64)) == null);
+            }
+        }
+    }
+}
+
+fn fusionRandBf16(list: *std.ArrayList(mlx.mlx_array), r: std.Random, shape: []const c_int, scale: f32, s: mlx.mlx_stream) !mlx.mlx_array {
+    const a = try attn256RandBf16Scaled(r, shape, scale, s);
+    try list.append(testing.allocator, a);
+    return a;
+}
+
+fn fusionQuantAffine(list: *std.ArrayList(mlx.mlx_array), r: std.Random, rows: c_int, cols: c_int, scale: f32, s: mlx.mlx_stream) ![3]mlx.mlx_array {
+    const dense = try attn256RandBf16Scaled(r, &.{ rows, cols }, scale, s);
+    defer _ = mlx.mlx_array_free(dense);
+    var parts = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(parts);
+    try mlx.check(mlx.mlx_quantize(&parts, dense, .{ .value = 64, .has_value = true }, .{ .value = 4, .has_value = true }, "affine", .{ .ctx = null }, s));
+    var q: [3]mlx.mlx_array = undefined;
+    for (&q, 0..) |*a, i| {
+        a.* = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(a, parts, i));
+        try mlx.check(mlx.mlx_array_eval(a.*));
+        try list.append(testing.allocator, a.*);
+    }
+    return q;
+}
+
+fn fusionQuantFp8Block(list: *std.ArrayList(mlx.mlx_array), r: std.Random, rows: c_int, cols: c_int, scale: f32, s: mlx.mlx_stream) ![3]mlx.mlx_array {
+    const nw: usize = @intCast(rows * cols);
+    const w_buf = try testing.allocator.alloc(u8, nw);
+    defer testing.allocator.free(w_buf);
+    for (w_buf) |*b| {
+        // Finite E4M3 codes (sign bit + exponent/mantissa in [0x00..0x4F], never NaN 0x7F).
+        const mag: u8 = r.intRangeAtMost(u8, 0, 0x4F);
+        b.* = mag | (if (r.boolean()) @as(u8, 0x80) else 0);
+    }
+    const wh = try mlx.newData(w_buf.ptr, &[_]c_int{ rows, cols }, .uint8);
+    defer _ = mlx.mlx_array_free(wh);
+    var w = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_contiguous(&w, wh, false, s));
+    try mlx.check(mlx.mlx_array_eval(w));
+    try list.append(testing.allocator, w);
+
+    const sr: c_int = @divTrunc(rows + 127, 128);
+    const sc: c_int = @divTrunc(cols + 127, 128);
+    const s_buf = try testing.allocator.alloc(f32, @intCast(sr * sc));
+    defer testing.allocator.free(s_buf);
+    for (s_buf) |*v| v.* = scale * (0.5 + r.float(f32));
+    const sh = try mlx.newData(s_buf.ptr, &[_]c_int{ sr, sc }, .float32);
+    defer _ = mlx.mlx_array_free(sh);
+    var sc_arr = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_contiguous(&sc_arr, sh, false, s));
+    try mlx.check(mlx.mlx_array_eval(sc_arr));
+    try list.append(testing.allocator, sc_arr);
+    return .{ w, sc_arr, .{ .ctx = null } };
+}
+
+fn fusionMakeProj(list: *std.ArrayList(mlx.mlx_array), r: std.Random, fp8: bool, rows: c_int, cols: c_int, scale: f32, s: mlx.mlx_stream) ![3]mlx.mlx_array {
+    return if (fp8)
+        fusionQuantFp8Block(list, r, rows, cols, scale, s)
+    else
+        fusionQuantAffine(list, r, rows, cols, scale, s);
+}
+
+fn fusionExpectClose(want: mlx.mlx_array, got: mlx.mlx_array, s: mlx.mlx_stream, max_rel_rms: f64) !void {
+    const a = try qwen4ReadF32(testing.allocator, want, s);
+    defer testing.allocator.free(a);
+    const b = try qwen4ReadF32(testing.allocator, got, s);
+    defer testing.allocator.free(b);
+    try testing.expectEqual(a.len, b.len);
+    var sq_err: f64 = 0;
+    var sq_ref: f64 = 0;
+    for (a, b) |x, y| {
+        try testing.expect(std.math.isFinite(x) and std.math.isFinite(y));
+        const d = @as(f64, x) - @as(f64, y);
+        sq_err += d * d;
+        sq_ref += @as(f64, x) * @as(f64, x);
+    }
+    try testing.expect(sq_ref > 0);
+    const rel_rms = @sqrt(sq_err / sq_ref);
+    try testing.expect(rel_rms < max_rel_rms);
+}
+
+test "qwen4 prefill producer -> int8 fusion: end-to-end parity across affine, fp8_block, GDN, QSA share_idx_qk, dense MLP, MTP, PLE, Cooler + MLX, and fallback guards" {
+    try mlx.requireGpu();
+    const qwen4_gdn = @import("qwen4_gdn.zig");
+    const linear_mod = @import("../linear.zig");
+    const affine_int8 = @import("../affine_int8_nax.zig");
+    const fp8_int8 = @import("../fp8_int8_nax.zig");
+    const nax_gate = @import("../nax_gate.zig");
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+
+    const was_engine = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was_engine);
+
+    const saved_affine = affine_int8.override;
+    const saved_fp8 = fp8_int8.block_override;
+    const saved_standin = qwen4_common.qwen4_standin_override;
+    const saved_tap = trunk_mod.linear_tap;
+    const saved_trace = qwen4_common.qwen4_trace;
+    defer {
+        affine_int8.override = saved_affine;
+        fp8_int8.block_override = saved_fp8;
+        qwen4_common.qwen4_standin_override = saved_standin;
+        trunk_mod.linear_tap = saved_tap;
+        qwen4_common.qwen4_trace = saved_trace;
+    }
+    qwen4_common.qwen4_standin_override = .{};
+
+    const Arm = struct { fp8: bool, cooler: bool };
+    const arms = [_]Arm{
+        .{ .fp8 = false, .cooler = false },
+        .{ .fp8 = false, .cooler = true },
+        .{ .fp8 = true, .cooler = false },
+    };
+
+    const HIDDEN: c_int = 512;
+    const HC: c_int = 4;
+    const RANK: c_int = 128;
+    const VOCAB: c_int = 512;
+    const INTER: c_int = 512;
+    const H: c_int = 2;
+    const KV_H: c_int = 1;
+    const HD: c_int = 256;
+    const HK: c_int = 4;
+    const HV: c_int = 32; // ab_out = 64 >= MIN_SHARED_N (matches real Qwen4 GDN Hv)
+    const DK: c_int = 128;
+    const DV: c_int = 128;
+    const IDX_H: c_int = 2;
+    const IDX_D: c_int = 128;
+    const SEQ: c_int = 256;
+
+    for (arms) |arm| {
+        var diag_stage: []const u8 = "init";
+        errdefer {
+            var ebuf: [512]u8 = undefined;
+            const emsg = mlx.takeError(&ebuf) orelse "(none)";
+            std.debug.print("[fusion-test] fp8={} cooler={} stage={s} mlx_err={s}\n", .{ arm.fp8, arm.cooler, diag_stage, emsg });
+        }
+        const s = if (arm.cooler) mlx.engine.stream() else mlx.gpuStream();
+        var owned: std.ArrayList(mlx.mlx_array) = .empty;
+        defer {
+            for (owned.items) |a| _ = mlx.mlx_array_free(a);
+            owned.deinit(testing.allocator);
+        }
+
+        var fx: Qwen4LadderHostFixture = undefined;
+        try fx.init();
+        defer fx.deinit();
+        const xfm = fx.xfm();
+        xfm.s = s;
+        defer inline for (.{
+            &xfm.arch_state.qwen4.gdn_q_scale,
+            &xfm.arch_state.qwen4.gdn_k_scale,
+            &xfm.arch_state.qwen4.gdn_eps,
+            &xfm.arch_state.qwen4.gdn_ones_w,
+        }) |p| {
+            if (p.*) |a| _ = mlx.mlx_array_free(a);
+            p.* = null;
+        };
+
+        const st = xfm.arch_state.qwen4.model.?;
+        const ple_emb_dim: c_int = @intCast(st.table.dim * st.hash.n_heads); // 64 * 8 = 512
+        xfm.config = .{
+            .model_type = "qwen4_exp",
+            .hidden_size = @intCast(HIDDEN),
+            .hc_count = @intCast(HC),
+            .hc_lowrank = @intCast(RANK),
+            .num_hidden_layers = 2,
+            .vocab_size = @intCast(VOCAB),
+            .intermediate_size = @intCast(INTER),
+            .num_attention_heads = @intCast(H),
+            .num_key_value_heads = @intCast(KV_H),
+            .head_dim = @intCast(HD),
+            .query_pre_attn_scalar = @intCast(HD),
+            .rope_theta = 10_000_000.0,
+            .partial_rotary_factor = 0.25,
+            .attn_output_gate = true,
+            .rms_norm_eps = 1e-6,
+            .quant_bits = if (arm.fp8) 0 else 4,
+            .quant_group_size = 64,
+            .quant_mode = .affine,
+            .hidden_act = .silu,
+            .linear_num_key_heads = @intCast(HK),
+            .linear_num_value_heads = @intCast(HV),
+            .linear_key_head_dim = @intCast(DK),
+            .linear_value_head_dim = @intCast(DV),
+            .linear_conv_kernel_dim = 4,
+            .indexer_n_heads = @intCast(IDX_H),
+            .indexer_head_dim = @intCast(IDX_D),
+            .indexer_budget = 64,
+            .indexer_compress_ratio = 4,
+            .ple_embed_dim = @intCast(ple_emb_dim),
+            .ple_conv_kernel = 3,
+        };
+        xfm.scalars = try trunk_mod.ScalarConsts.make(s, 1e-6, false, true);
+        defer xfm.scalars.free();
+
+        var prng = std.Random.DefaultPrng.init(0xF051);
+        const r = prng.random();
+
+        const w_scale: f32 = if (arm.fp8) 0.015 else 0.04;
+        xfm.emb.w = try fusionRandBf16(&owned, r, &.{ VOCAB, HIDDEN }, 0.25, s);
+        const head_t = try fusionMakeProj(&owned, r, arm.fp8, VOCAB, HIDDEN, w_scale, s);
+        xfm.head.w = head_t[0];
+        xfm.head.s = head_t[1];
+        xfm.head.b = head_t[2];
+        xfm.head.linear = try linear_mod.Linear.bind(&xfm.config, head_t[0], head_t[1], head_t[2]);
+
+        var ones = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_ones(&ones, &[_]c_int{HIDDEN}, 1, .bfloat16, s));
+        try owned.append(testing.allocator, ones);
+        xfm.arch_state.qwen4.ones_hidden = ones;
+
+        const makeHc = struct {
+            fn build(list: *std.ArrayList(mlx.mlx_array), rnd_g: std.Random, cfg: *const ModelConfig, stream: mlx.mlx_stream, with_inj: bool) !HcWeights {
+                const none: mlx.mlx_array = .{ .ctx = null };
+                var hc_w: HcWeights = .{
+                    .norm_w = try fusionRandBf16(list, rnd_g, &.{ HC, HIDDEN }, 0.2, stream),
+                    .down_w = try fusionRandBf16(list, rnd_g, &.{ HC * HIDDEN, RANK }, 0.03, stream),
+                    .down_s = none,
+                    .down_b = none,
+                    .up_w = try fusionRandBf16(list, rnd_g, &.{ RANK, HC * HIDDEN }, 0.03, stream),
+                    .up_s = none,
+                    .up_b = none,
+                    .inject_flat = if (with_inj) try fusionRandBf16(list, rnd_g, &.{ HC * HIDDEN, HC }, 0.02, stream) else none,
+                };
+                try bindLinears(&hc_w, cfg);
+                if (with_inj) hc_w.inject = .{ .dense = hc_w.inject_flat };
+                return hc_w;
+            }
+        }.build;
+
+        const makeDenseMlp = struct {
+            fn build(list: *std.ArrayList(mlx.mlx_array), rnd_g: std.Random, cfg: *const ModelConfig, is_fp8: bool, sc: f32, stream: mlx.mlx_stream) !DenseMlpWeights {
+                const gt = try fusionMakeProj(list, rnd_g, is_fp8, INTER, HIDDEN, sc, stream);
+                const ut = try fusionMakeProj(list, rnd_g, is_fp8, INTER, HIDDEN, sc, stream);
+                const dt = try fusionMakeProj(list, rnd_g, is_fp8, HIDDEN, INTER, sc, stream);
+                return .{
+                    .gate = try linear_mod.Linear.bind(cfg, gt[0], gt[1], gt[2]),
+                    .up = try linear_mod.Linear.bind(cfg, ut[0], ut[1], ut[2]),
+                    .down = try linear_mod.Linear.bind(cfg, dt[0], dt[1], dt[2]),
+                };
+            }
+        }.build;
+
+        const makeFullAttn = struct {
+            fn build(list: *std.ArrayList(mlx.mlx_array), rnd_g: std.Random, cfg: *const ModelConfig, is_fp8: bool, sc: f32, stream: mlx.mlx_stream) !FullAttnWeights {
+                const qt = try fusionMakeProj(list, rnd_g, is_fp8, H * HD * 2, HIDDEN, sc, stream);
+                const kt = try fusionMakeProj(list, rnd_g, is_fp8, KV_H * HD, HIDDEN, sc, stream);
+                const vt = try fusionMakeProj(list, rnd_g, is_fp8, KV_H * HD, HIDDEN, sc, stream);
+                const ot = try fusionMakeProj(list, rnd_g, is_fp8, HIDDEN, H * HD, sc, stream);
+                const it = try fusionMakeProj(list, rnd_g, is_fp8, (IDX_H + 1) * IDX_D, HIDDEN, sc, stream);
+                var fa = std.mem.zeroInit(FullAttnWeights, .{
+                    .q_w = qt[0],
+                    .q_s = qt[1],
+                    .q_b = qt[2],
+                    .k_w = kt[0],
+                    .k_s = kt[1],
+                    .k_b = kt[2],
+                    .v_w = vt[0],
+                    .v_s = vt[1],
+                    .v_b = vt[2],
+                    .o_w = ot[0],
+                    .o_s = ot[1],
+                    .o_b = ot[2],
+                    .idx_qk_w = it[0],
+                    .idx_qk_s = it[1],
+                    .idx_qk_b = it[2],
+                    .q_norm = try fusionRandBf16(list, rnd_g, &.{HD}, 0.5, stream),
+                    .k_norm = try fusionRandBf16(list, rnd_g, &.{HD}, 0.5, stream),
+                    .idx_q_norm = try fusionRandBf16(list, rnd_g, &.{IDX_D}, 0.5, stream),
+                    .idx_k_norm = try fusionRandBf16(list, rnd_g, &.{IDX_D}, 0.5, stream),
+                });
+                try bindLinears(&fa, cfg);
+                return fa;
+            }
+        }.build;
+
+        xfm.arch_state.qwen4.mixer = try makeHc(&owned, r, &xfm.config, s, false);
+
+        // Layer 0: GDN + PLE + Dense MLP
+        const qkv_dim = HK * DK * 2 + HV * DV;
+        const val_dim = HV * DV;
+        const qkv_t = try fusionMakeProj(&owned, r, arm.fp8, qkv_dim, HIDDEN, w_scale, s);
+        const z_t = try fusionMakeProj(&owned, r, arm.fp8, val_dim, HIDDEN, w_scale, s);
+        const ab_t = try fusionMakeProj(&owned, r, arm.fp8, 2 * HV, HIDDEN, w_scale, s);
+        const gdn_out_t = try fusionMakeProj(&owned, r, arm.fp8, HIDDEN, val_dim, w_scale, s);
+        var la = std.mem.zeroInit(LinearAttnWeights, .{
+            .qkv_w = qkv_t[0],
+            .qkv_s = qkv_t[1],
+            .qkv_b = qkv_t[2],
+            .z_w = z_t[0],
+            .z_s = z_t[1],
+            .z_b = z_t[2],
+            .ab_w = ab_t[0],
+            .ab_s = ab_t[1],
+            .ab_b = ab_t[2],
+            .conv1d_w = try fusionRandBf16(&owned, r, &.{ qkv_dim, 4, 1 }, 0.1, s),
+            .A_log = try fusionRandBf16(&owned, r, &.{HV}, 0.2, s),
+            .dt_bias = try fusionRandBf16(&owned, r, &.{HV}, 0.2, s),
+            .norm_w = try fusionRandBf16(&owned, r, &.{DV}, 0.5, s),
+            .out_w = gdn_out_t[0],
+            .out_s = gdn_out_t[1],
+            .out_b = gdn_out_t[2],
+        });
+        try bindLinears(&la, &xfm.config);
+
+        const ple_k = try fusionMakeProj(&owned, r, arm.fp8, HC * HIDDEN, ple_emb_dim, w_scale, s);
+        const ple_v = try fusionMakeProj(&owned, r, arm.fp8, HIDDEN, ple_emb_dim, w_scale, s);
+        var ple: PleWeights = .{
+            .key_w = ple_k[0],
+            .key_s = ple_k[1],
+            .key_b = ple_k[2],
+            .value_w = ple_v[0],
+            .value_s = ple_v[1],
+            .value_b = ple_v[2],
+            .norm_key = try fusionRandBf16(&owned, r, &.{ HC, HIDDEN }, 0.3, s),
+            .norm_query = try fusionRandBf16(&owned, r, &.{ HC, HIDDEN }, 0.3, s),
+            .norm_conv = try fusionRandBf16(&owned, r, &.{ HC, HIDDEN }, 0.3, s),
+            .conv_w = try fusionRandBf16(&owned, r, &.{ HC * HIDDEN, 3, 1 }, 0.1, s),
+        };
+        try bindLinears(&ple, &xfm.config);
+
+        var layers: [2]MoeLayerWeights = .{
+            .{
+                .input_norm = .{},
+                .post_attn_norm = .{},
+                .is_linear = true,
+                .attn = .{ .linear = la },
+                .mlp = .{ .dense = try makeDenseMlp(&owned, r, &xfm.config, arm.fp8, w_scale, s) },
+                .hc_attn = try makeHc(&owned, r, &xfm.config, s, true),
+                .hc_mlp = try makeHc(&owned, r, &xfm.config, s, true),
+                .ple = ple,
+            },
+            .{
+                .input_norm = .{},
+                .post_attn_norm = .{},
+                .is_linear = false,
+                .attn = .{ .full = try makeFullAttn(&owned, r, &xfm.config, arm.fp8, w_scale, s) },
+                .mlp = .{ .dense = try makeDenseMlp(&owned, r, &xfm.config, arm.fp8, w_scale, s) },
+                .hc_attn = try makeHc(&owned, r, &xfm.config, s, true),
+                .hc_mlp = try makeHc(&owned, r, &xfm.config, s, true),
+                .ple = null,
+            },
+        };
+        xfm.moe_layers = &layers;
+
+        // Attach MTP head to cover `pre_norm_emb -> int8 -> fc_emb` + MTP full-attn + dense MLP.
+        const fc_emb_t = try fusionMakeProj(&owned, r, arm.fp8, HIDDEN, HIDDEN, w_scale, s);
+        const fc_hid_t = try fusionMakeProj(&owned, r, arm.fp8, HIDDEN, HIDDEN, w_scale, s);
+        var mtp_cache = try KVCache.init(testing.allocator, 3);
+        mtp_cache.bound(test_request_end);
+        const mtp_layer: MoeLayerWeights = .{
+            .input_norm = .{},
+            .post_attn_norm = .{},
+            .is_linear = false,
+            .attn = .{ .full = try makeFullAttn(&owned, r, &xfm.config, arm.fp8, w_scale, s) },
+            .mlp = .{ .dense = try makeDenseMlp(&owned, r, &xfm.config, arm.fp8, w_scale, s) },
+            .hc_attn = try makeHc(&owned, r, &xfm.config, s, true),
+            .hc_mlp = try makeHc(&owned, r, &xfm.config, s, true),
+            .ple = null,
+        };
+        xfm.arch_state.qwen4.mtp = .{
+            .layer = mtp_layer,
+            .pre_norm_emb = try fusionRandBf16(&owned, r, &.{HIDDEN}, 0.5, s),
+            .pre_norm_hidden = try fusionRandBf16(&owned, r, &.{HC * HIDDEN}, 0.5, s),
+            .fc_emb = try linear_mod.Linear.bind(&xfm.config, fc_emb_t[0], fc_emb_t[1], fc_emb_t[2]),
+            .fc_hid = try linear_mod.Linear.bind(&xfm.config, fc_hid_t[0], fc_hid_t[1], fc_hid_t[2]),
+            .mixer = try makeHc(&owned, r, &xfm.config, s, false),
+            .owned = &.{},
+            .cache = mtp_cache,
+            .entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_end_rows = test_request_end },
+        };
+        defer {
+            const m = &xfm.arch_state.qwen4.mtp.?;
+            ssmFreeQsaState(&m.entry);
+            m.qsa_marks.deinit();
+            m.cache.deinit();
+            xfm.arch_state.qwen4.mtp = null;
+        }
+
+        var ids: [SEQ]i32 = undefined;
+        for (&ids, 0..) |*id, i| id.* = @intCast((i * 13 + 7) % @as(usize, @intCast(VOCAB)));
+        const ids_h = try mlx.newData(&ids, &[_]c_int{ 1, SEQ }, .int32);
+        defer _ = mlx.mlx_array_free(ids_h);
+        var ids_arr = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ids_arr);
+        try mlx.check(mlx.mlx_contiguous(&ids_arr, ids_h, false, s));
+        try mlx.check(mlx.mlx_array_eval(ids_arr));
+
+        const mtp_stream = try fusionRandBf16(&owned, r, &.{ 1, SEQ, HC * HIDDEN }, 0.3, s);
+
+        // 1. Reference unfused pass (INT8 NAX off for this format).
+        diag_stage = "ref_trunk";
+        affine_int8.override = false;
+        fp8_int8.block_override = false;
+        const ref_slot = try Qwen4TestSlot.init(testing.allocator, 2);
+        defer ref_slot.deinit(testing.allocator);
+        ref_slot.bindPass(SEQ);
+        const ref_logits = try forwardQwen4With(xfm, &ref_slot.ctx, ids_arr);
+        defer _ = mlx.mlx_array_free(ref_logits);
+        try mlx.check(mlx.mlx_array_eval(ref_logits));
+
+        diag_stage = "ref_mtp";
+        const ref_mtp = try qwen4_mtp.qwen4MtpForward(xfm, mtp_stream, ids_arr, 0, null, .all_rows);
+        defer {
+            if (ref_mtp.logits.ctx != null) _ = mlx.mlx_array_free(ref_mtp.logits);
+            if (ref_mtp.stream.ctx != null) _ = mlx.mlx_array_free(ref_mtp.stream);
+            if (ref_mtp.mixed.ctx != null) _ = mlx.mlx_array_free(ref_mtp.mixed);
+        }
+        try mlx.check(mlx.mlx_array_eval(ref_mtp.logits));
+        try qwen4_mtp.qwen4MtpReset(xfm);
+
+        // 2. Fused producer -> INT8 NAX pass: assert every fusion site fires and matches reference.
+        diag_stage = "fused_trunk";
+        affine_int8.override = !arm.fp8;
+        fp8_int8.block_override = arm.fp8;
+        const c_gdn_in = qwen4_gdn.gdn_input_prequant_calls;
+        const c_gdn_ng = qwen4_gdn.gdn_normgate_int8_calls;
+        const c_attn_in = qwen4_attn.attn_input_prequant_calls;
+        const c_attn_gate = qwen4_attn_kernels.attn_gate_int8_calls;
+        const c_hc_mix = qwen4_hc.hc_mix_int8_calls;
+        const c_swiglu = if (arm.fp8) fp8_int8.fused_swiglu_quant_calls else affine_int8.fused_swiglu_quant_calls;
+        const c_mtp_emb = qwen4_mtp.mtp_pre_norm_emb_int8_calls;
+
+        const fused_slot = try Qwen4TestSlot.init(testing.allocator, 2);
+        defer fused_slot.deinit(testing.allocator);
+        fused_slot.bindPass(SEQ);
+        const fused_logits = try forwardQwen4With(xfm, &fused_slot.ctx, ids_arr);
+        defer _ = mlx.mlx_array_free(fused_logits);
+        try mlx.check(mlx.mlx_array_eval(fused_logits));
+
+        diag_stage = "fused_mtp";
+        const fused_mtp = try qwen4_mtp.qwen4MtpForward(xfm, mtp_stream, ids_arr, 0, null, .all_rows);
+        defer {
+            if (fused_mtp.logits.ctx != null) _ = mlx.mlx_array_free(fused_mtp.logits);
+            if (fused_mtp.stream.ctx != null) _ = mlx.mlx_array_free(fused_mtp.stream);
+            if (fused_mtp.mixed.ctx != null) _ = mlx.mlx_array_free(fused_mtp.mixed);
+        }
+        try mlx.check(mlx.mlx_array_eval(fused_mtp.logits));
+        try qwen4_mtp.qwen4MtpReset(xfm);
+        diag_stage = "assert";
+
+        // Every fusion counter must fire:
+        // - Layer 0 GDN: input prequant (1) + normgate->int8 (1) + dense MLP SwiGLU->int8 (1)
+        // - Layer 1 FullAttn (QSA): input prequant (1) + attn_gate->int8 (1) + dense MLP SwiGLU->int8 (1)
+        // - Final mixer -> lm_head: hc_mix->int8 (total >= 5 across trunk + MTP)
+        // - MTP: pre_norm_emb->int8 (1) + FullAttn input prequant (+1) + attn_gate->int8 (+1) + dense MLP SwiGLU->int8 (+1)
+        try testing.expectEqual(c_gdn_in + 1, qwen4_gdn.gdn_input_prequant_calls);
+        try testing.expectEqual(c_gdn_ng + 1, qwen4_gdn.gdn_normgate_int8_calls);
+        try testing.expectEqual(c_attn_in + 2, qwen4_attn.attn_input_prequant_calls);
+        try testing.expectEqual(c_attn_gate + 2, qwen4_attn_kernels.attn_gate_int8_calls);
+        try testing.expect(qwen4_hc.hc_mix_int8_calls >= c_hc_mix + 7);
+        const c_swiglu_after = if (arm.fp8) fp8_int8.fused_swiglu_quant_calls else affine_int8.fused_swiglu_quant_calls;
+        try testing.expectEqual(c_swiglu + 3, c_swiglu_after);
+        try testing.expectEqual(c_mtp_emb + 1, qwen4_mtp.mtp_pre_norm_emb_int8_calls);
+
+        try fusionExpectClose(ref_logits, fused_logits, s, 0.06);
+        try fusionExpectClose(ref_mtp.logits, fused_mtp.logits, s, 0.06);
+
+        // 3. Mixed dense `idx_qk` + quantized `q/k/v/o`: `attnInputPreQuantPlan` declines cleanly
+        // (zero `attn_input_prequant_calls`), while `attnGatePreQuant` still fuses `fa.o`.
+        if (!arm.fp8 and !arm.cooler) {
+            const saved_idx_lin = layers[1].attn.full.idx_qk;
+            const dense_idx = try fusionRandBf16(&owned, r, &.{ HIDDEN, (IDX_H + 1) * IDX_D }, 0.04, s);
+            layers[1].attn.full.idx_qk = .{ .dense = dense_idx };
+            defer layers[1].attn.full.idx_qk = saved_idx_lin;
+
+            const mix_slot = try Qwen4TestSlot.init(testing.allocator, 2);
+            defer mix_slot.deinit(testing.allocator);
+            mix_slot.bindPass(SEQ);
+            const ai0 = qwen4_attn.attn_input_prequant_calls;
+            const ag0 = qwen4_attn_kernels.attn_gate_int8_calls;
+            const mix_out = try forwardQwen4With(xfm, &mix_slot.ctx, ids_arr);
+            defer _ = mlx.mlx_array_free(mix_out);
+            try mlx.check(mlx.mlx_array_eval(mix_out));
+            try testing.expectEqual(ai0, qwen4_attn.attn_input_prequant_calls);
+            try testing.expectEqual(ag0 + 1, qwen4_attn_kernels.attn_gate_int8_calls);
+
+            // 4. Non-NAX fallback (`forceMatrix(false)`): 0 fused calls across every site.
+            {
+                const no_nax = sushi_exl3.device.forceMatrix(false);
+                defer no_nax.end();
+                layers[1].attn.full.idx_qk = saved_idx_lin;
+                const fb_slot = try Qwen4TestSlot.init(testing.allocator, 2);
+                defer fb_slot.deinit(testing.allocator);
+                fb_slot.bindPass(SEQ);
+                const g0 = qwen4_gdn.gdn_normgate_int8_calls;
+                const gi0 = qwen4_gdn.gdn_input_prequant_calls;
+                const h0 = qwen4_hc.hc_mix_int8_calls;
+                const a0 = qwen4_attn.attn_input_prequant_calls;
+                const ag1 = qwen4_attn_kernels.attn_gate_int8_calls;
+                const sw0 = affine_int8.fused_swiglu_quant_calls;
+                const fb_out = try forwardQwen4With(xfm, &fb_slot.ctx, ids_arr);
+                defer _ = mlx.mlx_array_free(fb_out);
+                try mlx.check(mlx.mlx_array_eval(fb_out));
+                try testing.expectEqual(g0, qwen4_gdn.gdn_normgate_int8_calls);
+                try testing.expectEqual(gi0, qwen4_gdn.gdn_input_prequant_calls);
+                try testing.expectEqual(h0, qwen4_hc.hc_mix_int8_calls);
+                try testing.expectEqual(a0, qwen4_attn.attn_input_prequant_calls);
+                try testing.expectEqual(ag1, qwen4_attn_kernels.attn_gate_int8_calls);
+                try testing.expectEqual(sw0, affine_int8.fused_swiglu_quant_calls);
+                try expectRowsByteEqual(testing.allocator, s, ref_logits, fb_out, "qwen4 non-NAX fallback");
+            }
+
+            // 5. `linear_tap` and `qwen4_trace` guards: fused producer paths decline cleanly so
+            // calibration taps and per-layer trace captures always observe BF16 activations.
+            {
+                var tap_hits: u64 = 0;
+                const TapFn = struct {
+                    fn record(ctx_ptr: *anyopaque, _: mlx.mlx_array, _: mlx.mlx_array) void {
+                        const hits: *u64 = @ptrCast(@alignCast(ctx_ptr));
+                        hits.* += 1;
+                    }
+                };
+                trunk_mod.linear_tap = .{ .ctx = @ptrCast(&tap_hits), .record = TapFn.record };
+                defer trunk_mod.linear_tap = null;
+                layers[1].attn.full.idx_qk = saved_idx_lin;
+                const tap_slot = try Qwen4TestSlot.init(testing.allocator, 2);
+                defer tap_slot.deinit(testing.allocator);
+                tap_slot.bindPass(SEQ);
+                const g0 = qwen4_gdn.gdn_normgate_int8_calls;
+                const gi0 = qwen4_gdn.gdn_input_prequant_calls;
+                const h0 = qwen4_hc.hc_mix_int8_calls;
+                const a0 = qwen4_attn.attn_input_prequant_calls;
+                const ag1 = qwen4_attn_kernels.attn_gate_int8_calls;
+                const sw0 = affine_int8.fused_swiglu_quant_calls;
+                const tap_out = try forwardQwen4With(xfm, &tap_slot.ctx, ids_arr);
+                defer _ = mlx.mlx_array_free(tap_out);
+                try mlx.check(mlx.mlx_array_eval(tap_out));
+                try testing.expect(tap_hits > 0);
+                try testing.expectEqual(g0, qwen4_gdn.gdn_normgate_int8_calls);
+                try testing.expectEqual(gi0, qwen4_gdn.gdn_input_prequant_calls);
+                try testing.expectEqual(h0, qwen4_hc.hc_mix_int8_calls);
+                try testing.expectEqual(a0, qwen4_attn.attn_input_prequant_calls);
+                try testing.expectEqual(ag1, qwen4_attn_kernels.attn_gate_int8_calls);
+                try testing.expectEqual(sw0, affine_int8.fused_swiglu_quant_calls);
+            }
+            {
+                var tr: qwen4_common.Qwen4Trace = .{};
+                defer tr.deinit();
+                qwen4_common.qwen4_trace = &tr;
+                defer qwen4_common.qwen4_trace = null;
+                layers[1].attn.full.idx_qk = saved_idx_lin;
+                const tr_slot = try Qwen4TestSlot.init(testing.allocator, 2);
+                defer tr_slot.deinit(testing.allocator);
+                tr_slot.bindPass(SEQ);
+                const tr_out = try forwardQwen4With(xfm, &tr_slot.ctx, ids_arr);
+                defer _ = mlx.mlx_array_free(tr_out);
+                try mlx.check(mlx.mlx_array_eval(tr_out));
+                try testing.expect(tr.mixed_attn.ctx != null and tr.mixed_mlp.ctx != null);
+            }
+        }
+    }
+}

@@ -11,7 +11,15 @@ const expert_exl3_kernels = sushi_exl3.kernels;
 const chains = @import("../tensor/chains.zig");
 const fixed_ring = @import("../tensor/plan/fixed_ring.zig");
 const mlx = @import("../mlx.zig");
+const linear_mod = @import("../linear.zig");
+const affine_int8 = @import("../affine_int8_nax.zig");
+const fp8_int8 = @import("../fp8_int8_nax.zig");
+const nax_gate = @import("../nax_gate.zig");
+const hc_prefill = @import("../hc_prefill.zig");
 const qwen4_common = @import("qwen4_common.zig");
+
+const PreQuantPlan = linear_mod.PreQuantPlan;
+const PreQuantActivation = linear_mod.PreQuantActivation;
 const testing = std.testing;
 const test_support = @import("../test_support.zig");
 const testTrunk = test_support.testTrunk;
@@ -154,6 +162,222 @@ pub const HcRead = struct {
         if (self.inj.ctx != null) _ = mlx.mlx_array_free(self.inj);
     }
 };
+
+pub const HcReadPreQuant = struct {
+    qa: ?PreQuantActivation,
+    inj: mlx.mlx_array, // [B, S, hc, 1] (null-ctx on the mixer)
+
+    pub fn deinit(self: *@This()) void {
+        if (self.qa) |q| q.deinit();
+        self.qa = null;
+        if (self.inj.ctx != null) _ = mlx.mlx_array_free(self.inj);
+        self.inj = .{};
+    }
+
+    pub fn xqArray(self: *const @This()) mlx.mlx_array {
+        const q = self.qa orelse return .{};
+        return switch (q) {
+            .affine => |a| a.xq,
+            .fp8 => |f| f.xq,
+        };
+    }
+};
+
+/// Fused hyper-connection prefill mix -> symmetric `int8` (`GS in {32, 64, 128}`, `WITH_QSUM in {0, 1}`).
+/// Mirrors `hc_prefill_mix.metal`'s exact BF16 rounding (`sigtab[up] * normed`, sequential BF16 sum,
+/// multiply by `T(1/HC)`), quantizing directly to `(xq, xs)` with zero BF16 `[B, S, H]` materialization.
+pub const HC_MIX_INT8_HEADER: [:0]const u8 = affine_int8.QUANT_HEADER ++ fp8_int8.QUANT_HEADER;
+
+pub const HC_MIX_INT8_SOURCE: [:0]const u8 =
+    \\const int M = normed_shape[0] * normed_shape[1];
+    \\const int K = H;
+    \\const int RPAD = int(threads_per_grid.y);
+    \\const int KG = (GS == 128) ? (K >> 7) : ((GS == 64) ? (K >> 6) : (K >> 5));
+    \\const uint simd_lid = thread_index_in_simdgroup;
+    \\const int k = int(thread_position_in_grid.x) * 8;
+    \\const int row = int(thread_position_in_grid.y);
+    \\const bool valid = k < K;
+    \\vec<T, 8> v = vec<T, 8>(0);
+    \\if (valid && row < M) {
+    \\  const T inv_hc = T(1.0f / float(HC));
+    \\  const float inv_hc_f = float(inv_hc);
+    \\  for (int h = 0; h < HC; h++) {
+    \\    const int64_t off = (int64_t(row) * HC + h) * K + k;
+    \\    const vec<T, 8> uv = *(const device vec<T, 8>*)(up + off);
+    \\    const vec<T, 8> nv = *(const device vec<T, 8>*)(normed + off);
+    \\    #pragma clang loop unroll(full)
+    \\    for (short j = 0; j < 8; j++) {
+    \\      const T sig = sigtab[as_type<ushort>(uv[j])];
+    \\      const T product = T(float(sig) * float(nv[j]));
+    \\      v[j] = (h == 0) ? product : T(float(product) + float(v[j]));
+    \\    }
+    \\  }
+    \\  #pragma clang loop unroll(full)
+    \\  for (short j = 0; j < 8; j++) {
+    \\    v[j] = T(float(v[j]) * inv_hc_f);
+    \\  }
+    \\}
+    \\if (WITH_QSUM != 0) {
+    \\  affine_int8_quantize_vec8<T>(v, valid, k, row, K, KG, GS, simd_lid, xq, xs);
+    \\} else {
+    \\  fp8_int8_quantize_vec8<T>(v, valid, k, row, 0, K, RPAD, KG, GS, simd_lid, xq, xs);
+    \\}
+;
+
+pub var hc_mix_int8_calls: u64 = 0;
+
+var hc_mix_int8_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+fn getHcMixInt8Kernel() !mlx.mlx_fast_metal_kernel {
+    if (hc_mix_int8_kernel) |k| return k;
+    const input_names = [_][*:0]const u8{ "up", "normed", "sigtab" };
+    const output_names = [_][*:0]const u8{ "xq", "xs" };
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new("sushi_qwen4_hc_mix_int8", in_vec, out_vec, HC_MIX_INT8_SOURCE, HC_MIX_INT8_HEADER, true, false);
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    hc_mix_int8_kernel = kernel;
+    return kernel;
+}
+
+pub fn hcMixPreQuantEligible(batch: c_int, seq_len: c_int, hc: u32, hidden: u32, dt: mlx.mlx_dtype, plan: PreQuantPlan) bool {
+    if (plan == .none or dt != .bfloat16 or !nax_gate.verifyQmmNaxAvailable()) return false;
+    return batch >= 1 and seq_len >= 1 and hc >= 1 and hc <= 8 and hidden >= 128 and hidden <= 4096 and hidden % 128 == 0;
+}
+
+/// Fused `mean(sigmoid(up4) * n4, axis 2)` -> `PreQuantActivation` `(xq, xs)`.
+pub fn hcMixPreQuant(s: mlx.mlx_stream, up4: mlx.mlx_array, n4: mlx.mlx_array, batch: c_int, seq_len: c_int, plan: PreQuantPlan) !?PreQuantActivation {
+    if (plan == .none or !mlx.streamIsGpu(s) or !nax_gate.verifyQmmNaxAvailable()) return null;
+    if (up4.ctx == null or n4.ctx == null or mlx.mlx_array_dtype(up4) != .bfloat16 or mlx.mlx_array_dtype(n4) != .bfloat16) return null;
+    const shape4 = mlx.getShape(n4);
+    if (shape4.len != 4 or batch <= 0 or seq_len <= 0 or shape4[0] != batch or shape4[1] != seq_len) return null;
+    const hc = shape4[2];
+    const hidden = shape4[3];
+    if (hc < 1 or hc > 8 or hidden < 128 or hidden > 4096 or @mod(hidden, 128) != 0) return null;
+    const total_rows = std.math.mul(c_int, batch, seq_len) catch return null;
+    const count = std.math.mul(usize, @intCast(total_rows), @as(usize, @intCast(hc)) * @as(usize, @intCast(hidden))) catch return null;
+    if (mlx.mlx_array_size(up4) != count or mlx.mlx_array_size(n4) != count) return null;
+
+    const gs: u32 = switch (plan) {
+        .none => return null,
+        .affine_g64 => 64,
+        .affine_g128, .fp8_block_g128 => 128,
+        .mxfp8_g32 => 32,
+    };
+    const gs_c: c_int = @intCast(gs);
+    const with_qsum = plan == .affine_g64 or plan == .affine_g128;
+    const kg: c_int = @divExact(hidden, gs_c);
+    const rpad: c_int = std.math.cast(c_int, @divTrunc(@as(i64, total_rows) + 63, 64) * 64) orelse return null;
+    const tx: c_int = std.math.cast(c_int, @divTrunc(@as(i64, @divExact(hidden, 8)) + 31, 32) * 32) orelse return null;
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    if (with_qsum) {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rpad, hidden }, 2, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rpad, 2 * kg }, 2, .float32));
+    } else {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, rpad, hidden }, 3, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, rpad, kg }, 3, .float32));
+    }
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tx, rpad, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(tx, 256), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
+    const ints = .{
+        .{ "HC", hc },
+        .{ "H", hidden },
+        .{ "GS", gs_c },
+        .{ "WITH_QSUM", @as(c_int, @intFromBool(with_qsum)) },
+    };
+    inline for (ints) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
+
+    const kernel = try getHcMixInt8Kernel();
+    const ins = mlx.mlx_vector_array_new_data(&.{ up4, n4, try hc_prefill.sigmoidTable(s) }, 3);
+    defer _ = mlx.mlx_vector_array_free(ins);
+    var outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, kernel, ins, cfg, s));
+    if (mlx.mlx_vector_array_size(outs) != 2) return error.MetalKernelBadOutputCount;
+    var xq = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(xq);
+    var xs = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(xs);
+    try mlx.check(mlx.mlx_vector_array_get(&xq, outs, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&xs, outs, 1));
+    hc_mix_int8_calls +%= 1;
+    return if (with_qsum)
+        .{ .affine = .{ .xq = xq, .xs = xs, .rows = total_rows, .k = hidden, .rpad = rpad, .dtype = .bfloat16, .group_size = gs } }
+    else
+        .{ .fp8 = .{ .xq = xq, .xs = xs, .batch = 1, .rows = total_rows, .k = hidden, .rpad = rpad, .dtype = .bfloat16, .group_size = gs } };
+}
+
+fn hcReadNormedPreQuant(self: *Trunk, n4: mlx.mlx_array, w: *const HcWeights, batch: c_int, seq_len: c_int, raw_inject: ?mlx.mlx_array, plan: PreQuantPlan) !HcReadPreQuant {
+    const hc: c_int = @intCast(self.config.hc_count);
+    const hidden: c_int = @intCast(self.config.hidden_size);
+    const flat_shape = [_]c_int{ batch, seq_len, hc * hidden };
+    var n_flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(n_flat);
+    try mlx.check(mlx.mlx_reshape(&n_flat, n4, &flat_shape, 3, self.s));
+
+    const qa = blk_qa: {
+        const down = try self.qmatmul(n_flat, &w.down);
+        defer _ = mlx.mlx_array_free(down);
+        const act = (try qwen4_common.applyClosure(self.arch_state.qwen4.compiled_hc_silu, &.{down})) orelse try self.silu(down);
+        defer _ = mlx.mlx_array_free(act);
+        const up = try self.qmatmul(act, &w.up);
+        defer _ = mlx.mlx_array_free(up);
+        const shape4 = [_]c_int{ batch, seq_len, hc, hidden };
+        var up4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(up4);
+        try mlx.check(mlx.mlx_reshape(&up4, up, &shape4, 4, self.s));
+        break :blk_qa (try hcMixPreQuant(self.s, up4, n4, batch, seq_len, plan)) orelse return error.PreQuantApplyFailed;
+    };
+    errdefer qa.deinit();
+
+    var inj = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(inj);
+    if (w.inject != .absent) {
+        const raw = if (raw_inject) |r| try standinRef(r) else try self.qmatmul(n_flat, &w.inject);
+        defer _ = mlx.mlx_array_free(raw);
+        const g = (try qwen4_common.applyClosure(self.arch_state.qwen4.compiled_hc_inj, &.{raw})) orelse try hcInjChain(self, raw);
+        defer _ = mlx.mlx_array_free(g);
+        const inj_shape = [_]c_int{ batch, seq_len, hc, 1 };
+        try mlx.check(mlx.mlx_reshape(&inj, g, &inj_shape, 4, self.s));
+    }
+    return .{ .qa = qa, .inj = inj };
+}
+
+/// Prefill `hcReadPending` emitting `PreQuantActivation` directly via `sushi_qwen4_hc_mix_int8`,
+/// bypassing `[B, S, hidden]` BF16 `mixed` materialization. Returns `null` without mutating `h`
+/// or `pending` when ineligible.
+pub fn hcReadPendingPreQuant(self: *Trunk, h: *mlx.mlx_array, w: *const HcWeights, batch: c_int, seq_len: c_int, pending: *?HcPending, plan: PreQuantPlan) !?HcReadPreQuant {
+    if (!mlx.streamIsGpu(self.s) or !hcMixPreQuantEligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, mlx.mlx_array_dtype(h.*), plan)) {
+        return null;
+    }
+    if (self.scalars.rms_eps_arr.ctx != null and hc_prefill.eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, w.inject_flat, mlx.mlx_array_dtype(h.*))) {
+        const pend_in: ?hc_prefill.Pending = if (pending.*) |p| .{ .out = p.out, .inj = p.inj } else null;
+        if (try hc_prefill.norm(self.s, h.*, w.norm_w, w.inject_flat, self.scalars.rms_eps_arr, batch, seq_len, pend_in)) |n| {
+            defer n.deinit();
+            if (pending.*) |*pd| {
+                pd.deinit();
+                pending.* = null;
+                const next_stream = try standinRef(n.stream);
+                _ = mlx.mlx_array_free(h.*);
+                h.* = next_stream;
+            }
+            return try hcReadNormedPreQuant(self, n.normalized, w, batch, seq_len, n.raw_inject, plan);
+        }
+    }
+    if (pending.*) |*pd| {
+        defer pending.* = null;
+        defer pd.deinit();
+        h.* = try hcWrite(self, h.*, pd.out, pd.inj, batch, seq_len);
+    }
+    const n4 = try hcGroupNorm(self, h.*, w.norm_w, batch, seq_len);
+    defer _ = mlx.mlx_array_free(n4);
+    return try hcReadNormedPreQuant(self, n4, w, batch, seq_len, null, plan);
+}
 
 /// `hcRead` that first applies a deferred write (`*pending`, consumed):
 /// fused when the N kernel takes it, else the chain's hcWrite. `h` is
@@ -544,10 +768,19 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
             defer _ = mlx.mlx_array_free(emb);
             if (qwen4_common.qwen4_trace) |tr| qwen4_common.Qwen4Trace.set(&tr.ple_emb, emb);
 
-            const key_raw = try self.qmatmul(emb, &pw.key);
-            errdefer _ = mlx.mlx_array_free(key_raw);
-            const v = try self.qmatmul(emb, &pw.value);
-            errdefer _ = mlx.mlx_array_free(v);
+            const total_rows: usize = if (batch > 0 and seq_len > 0) @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len)) else 0;
+            var key_raw: mlx.mlx_array = undefined;
+            var v: mlx.mlx_array = undefined;
+            if (total_rows >= @min(affine_int8.MIN_M, @min(fp8_int8.block_min_m, fp8_int8.mxfp8_min_m))) {
+                var kv_pair: [2]mlx.mlx_array = undefined;
+                try self.qmatmulShared(emb, &.{ &pw.key, &pw.value }, &kv_pair);
+                key_raw = kv_pair[0];
+                v = kv_pair[1];
+            } else {
+                key_raw = try self.qmatmul(emb, &pw.key);
+                errdefer _ = mlx.mlx_array_free(key_raw);
+                v = try self.qmatmul(emb, &pw.value);
+            }
             break :blk_val .{ .key_raw = key_raw, .value = v };
         };
         defer _ = mlx.mlx_array_free(value.value);

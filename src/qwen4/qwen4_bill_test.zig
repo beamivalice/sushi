@@ -3115,3 +3115,82 @@ test "on Sushi Cooler qwen4 ledgerTerms covers every Metal pool buffer reserveFo
         }
     }
 }
+
+test "qwen4 bill: producer -> int8 unfused dim preconditions and non-NAX/host invariance" {
+    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    const t = std.testing;
+    const qb = @import("qwen4_bill.zig");
+
+    var cfg = fixtures.qwen4DeployedTestConfig();
+    cfg.hidden_act = .silu;
+    cfg.hc_count = 4;
+    cfg.hc_lowrank = 320;
+    cfg.ple_embed_dim = 256;
+    cfg.overrides.mtp = false;
+    // Standard Flash-Next geometry with MTP off: gdn_out (6144), attn_o (6144), SwiGLU down, and
+    // hc_down (out=320 < 512) do not hold unfused affine INT8 scratch beside live BF16 activations.
+    try t.expectEqual(@as(u64, 2560), qb.qwen4UnfusedDenseInDim(&cfg, false));
+    // FP8 block has no MIN_UNSHARED_N floor, so `hc.down` (`4 * 2560 = 10240`) stays billed for FP8 block.
+    try t.expectEqual(@as(u64, 10_240), qb.qwen4UnfusedDenseInDim(&cfg, true));
+
+    // When MTP is enabled, unfused `mtp.fc_hid` (`[hc*fwd, hidden]`) holds INT8 scratch beside
+    // live BF16 `hn` (`[1, fwd, hc*hidden]`), so `hc * hidden = 10_240` stays conservatively billed.
+    var mtp_cfg = cfg;
+    mtp_cfg.overrides.mtp = true;
+    try t.expectEqual(@as(u64, 10_240), qb.qwen4UnfusedDenseInDim(&mtp_cfg, false));
+
+    // When `hc_lowrank >= MIN_UNSHARED_N` (or unspecified), `hc.down` is conservatively kept unfused.
+    var wide_hc = cfg;
+    wide_hc.hc_lowrank = 512;
+    try t.expectEqual(@as(u64, 10_240), qb.qwen4UnfusedDenseInDim(&wide_hc, false));
+    wide_hc.hc_lowrank = 0;
+    try t.expectEqual(@as(u64, 10_240), qb.qwen4UnfusedDenseInDim(&wide_hc, false));
+
+    // Off-geometry preconditions (`dv != 128`, `head_dim % 8 != 0`, `attn_k % gs != 0`, `.float16`,
+    // non-SiLU) stay conservatively billed.
+    var bad_dv = cfg;
+    bad_dv.linear_value_head_dim = 64;
+    try t.expectEqual(@as(u64, 48 * 64), qb.qwen4UnfusedDenseInDim(&bad_dv, false));
+    var bad_hd = cfg;
+    bad_hd.head_dim = 132;
+    try t.expectEqual(@as(u64, 24 * 132), qb.qwen4UnfusedDenseInDim(&bad_hd, false));
+    // `attn_k = 15 * 192 = 2880`: `192 % 8 == 0`, `2880 % 64 == 0`, `2880 % 128 == 64 != 0`.
+    var odd_k = cfg;
+    odd_k.hc_count = 1;
+    odd_k.num_attention_heads = 15;
+    odd_k.head_dim = 192;
+    try t.expectEqual(@as(u64, 2560), qb.qwen4UnfusedDenseInDim(&odd_k, false));
+    try t.expectEqual(@as(u64, 2880), qb.qwen4UnfusedDenseInDim(&odd_k, true));
+    odd_k.quant_group_size = 128;
+    try t.expectEqual(@as(u64, 2880), qb.qwen4UnfusedDenseInDim(&odd_k, false));
+    var odd_k_scan = odd_k;
+    odd_k_scan.quant_group_size = 64;
+    odd_k_scan.affine_prefill.scanned = true;
+    odd_k_scan.affine_prefill.recordDenseSpec(false, 4, 128, true);
+    try t.expectEqual(@as(u64, 2880), qb.qwen4UnfusedDenseInDim(&odd_k_scan, false));
+    // Float16 affine checkpoint (`int8_dense_mask` bit 16+): both `gdn_out` and `attn_o` decline to unfused.
+    var f16_cfg = cfg;
+    f16_cfg.affine_prefill.scanned = true;
+    f16_cfg.affine_prefill.recordDenseSpec(true, 4, 64, true);
+    try t.expectEqual(@as(u64, 6144), qb.qwen4UnfusedDenseInDim(&f16_cfg, false));
+    var f16_attn_only = f16_cfg;
+    f16_attn_only.linear_num_value_heads = 0;
+    try t.expectEqual(@as(u64, 6144), qb.qwen4UnfusedDenseInDim(&f16_attn_only, false));
+    var f16_gdn_only = f16_cfg;
+    f16_gdn_only.num_attention_heads = 0;
+    try t.expectEqual(@as(u64, 6144), qb.qwen4UnfusedDenseInDim(&f16_gdn_only, false));
+    var bad_act = cfg;
+    bad_act.hidden_act = .gelu;
+    try t.expectEqual(bills_mlx.prefillFfnWidth(&bad_act), qb.qwen4UnfusedDenseInDim(&bad_act, false));
+
+    // Non-NAX / host tier: affine fusion savings are strictly 0 and `transientReserve` declines cleanly.
+    const no_nax = @import("sushi_exl3").device.forceMatrix(false);
+    defer no_nax.end();
+    try t.expectEqual(@as(u64, 0), qb.qwen4ProducerFusionSavedBytes(&cfg, 4096));
+    try t.expectEqual(@as(?u64, null), qb.transientReserve(&cfg, 8, 4096, 4096));
+    // Affine/STQ configs (`!fp8_block128_trunk`) bill 0 FP8 scratch; FP8 block non-NAX bills weight copies.
+    try t.expectEqual(@as(?u64, 0), qb.fp8Scratch(&cfg, 4096));
+    var fp8_cfg = cfg;
+    fp8_cfg.fp8_block128_trunk = true;
+    try t.expect(qb.fp8Scratch(&fp8_cfg, 4096).? > 0);
+}

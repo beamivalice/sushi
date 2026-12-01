@@ -1796,6 +1796,7 @@ pub const EnvelopeKeyInput = struct {
     decode_async_ladder: u32 = 0,
     qsa_gather_flags: u8 = 0,
     qsa_nax_enabled: bool = true,
+    int8_nax_flags: u8 = 0,
     qsa_score_sheet_budget: u64 = 0,
     num_experts_per_tok: u32 = 0,
     partial_rotary_bits: u32 = 0,
@@ -1884,6 +1885,7 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     d.addInt("decode ladder", in.decode_async_ladder);
     d.addInt("qsa gather flags", in.qsa_gather_flags);
     d.addInt("qsa nax", @intFromBool(in.qsa_nax_enabled));
+    d.addInt("int8 nax flags", in.int8_nax_flags);
     d.addInt("qsa score sheet", in.qsa_score_sheet_budget);
     d.addInt("top k", in.num_experts_per_tok);
     d.addInt("partial rotary", in.partial_rotary_bits);
@@ -1965,6 +1967,10 @@ pub fn envelopeKeyFor(
         .qsa_gather_flags = @as(u8, @intFromBool(qwen4_qsa_gather.qsaBatchedGatherOn(1))) |
             (@as(u8, @intFromBool(qwen4_qsa_gather.qsaBatchedGatherOn(2))) << 1),
         .qsa_nax_enabled = qwen4_qsa_gather.qsaNaxEnabled(),
+        .int8_nax_flags = @as(u8, @intFromBool(@import("../nax_gate.zig").verifyQmmNaxAvailable())) |
+            (@as(u8, @intFromBool(@import("../affine_int8_nax.zig").enabled())) << 1) |
+            (@as(u8, @intFromBool(@import("../fp8_int8_nax.zig").blockEnabled())) << 2) |
+            (@as(u8, @intFromBool(@import("../fp8_int8_nax.zig").mxfp8Enabled())) << 3),
         .qsa_score_sheet_budget = @import("qwen4_qsa_attn.zig").qsaScoreSheetBudget(),
         .num_experts_per_tok = cfg.num_experts_per_tok,
         .partial_rotary_bits = @bitCast(cfg.partial_rotary_factor),
@@ -2126,6 +2132,10 @@ test "qwen4 plan: envelopeKey invalidates on every key input mutation" {
     var m_nax = base;
     m_nax.qsa_nax_enabled = !base.qsa_nax_enabled;
     try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_nax)));
+
+    var m_i8 = base;
+    m_i8.int8_nax_flags = base.int8_nax_flags ^ 0x3;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_i8)));
 
     var m_sheet = base;
     m_sheet.qsa_score_sheet_budget = 512 << 20;

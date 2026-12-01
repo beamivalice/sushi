@@ -6,6 +6,7 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const mlx_pages = @import("../mlx_pages.zig");
 const trunk_mod = @import("../trunk.zig");
+const trunk_ops = @import("../trunk_ops.zig");
 const layer_weights = @import("../layer_weights.zig");
 const linear_mod = @import("../linear.zig");
 const mrope = @import("../mrope.zig");
@@ -967,6 +968,8 @@ pub fn qwen4MtpForwardBatched(
     return buf.abandon();
 }
 
+pub var mtp_pre_norm_emb_int8_calls: u64 = 0;
+
 pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, pos_offset: c_int, mrope_ctx: ?mrope.PositionContext, project: Qwen4MtpProject) !Qwen4MtpOut {
     return qwen4MtpForwardSlot(self, m, live, stream_prev, token_ids_in, pos_offset, mrope_ctx, project, 0);
 }
@@ -998,9 +1001,24 @@ fn qwen4MtpForwardSlot(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_p
             try mlx.check(mlx.mlx_reshape(&token_ids, token_ids_in, &[_]c_int{ batch, seq_len }, 2, self.s));
             const e = try self.embedding(token_ids);
             defer _ = mlx.mlx_array_free(e);
-            const en = try self.rmsNorm(e, m.pre_norm_emb);
-            defer _ = mlx.mlx_array_free(en);
-            const ep = try self.qmatmul(en, &m.fc_emb);
+            const ep = blk_ep: {
+                if (trunk_mod.linear_tap == null and batch > 0 and seq_len > 0) {
+                    const rows: usize = @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len));
+                    const lctx = self.linearCtx();
+                    const plan = m.fc_emb.preQuantPlan(lctx, rows, hidden, mlx.mlx_array_dtype(e), false);
+                    if (plan != .none) {
+                        if (try plan.quantizeRmsNorm(self.s, e, m.pre_norm_emb, cfg.rms_norm_eps, false)) |qa| {
+                            defer qa.deinit();
+                            mtp_pre_norm_emb_int8_calls +%= 1;
+                            const e_shape = [_]c_int{ batch, seq_len, hidden };
+                            break :blk_ep (try m.fc_emb.applyPreQuant(lctx, qa, &e_shape)) orelse return error.PreQuantApplyFailed;
+                        }
+                    }
+                }
+                const en = try self.rmsNorm(e, m.pre_norm_emb);
+                defer _ = mlx.mlx_array_free(en);
+                break :blk_ep try self.qmatmul(en, &m.fc_emb);
+            };
             defer _ = mlx.mlx_array_free(ep);
             const hn = try self.rmsNorm(stream_prev, m.pre_norm_hidden); // ONE rms over all hc*H
             defer _ = mlx.mlx_array_free(hn);
@@ -1036,24 +1054,55 @@ fn qwen4MtpForwardSlot(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_p
         var pending: ?HcPending = null;
         defer if (pending) |*pd| pd.deinit();
         {
-            var pre = try qwen4_hc.hcReadPending(self, &h, &lw.hc_attn.?, batch, seq_len, &pending);
-            defer pre.deinit();
-            const attn_out = switch (lw.attn) {
-                .full => |*fa| try qwen4_attn.qwen4AttnWith(self, &ctx, pre.mixed, fa, live.entry, li, @intCast(live.seq_offset.*), live.pos_base.*, batch, seq_len, is_prefill),
+            const fa = switch (lw.attn) {
+                .full => |*f| f,
                 .linear => return error.MtpLayerNotAttention,
             };
-            defer _ = mlx.mlx_array_free(attn_out);
-            try qwen4_hc.hcWriteOrDefer(self, &h, attn_out, pre.inj, batch, seq_len, lw.hc_mlp.?.inject_flat, &pending);
+            const attn_plan = qwen4_attn.attnInputPreQuantPlan(self, fa, batch, seq_len, mlx.mlx_array_dtype(h));
+            var did_attn_pq = false;
+            if (attn_plan != .none) blk_mtp_attn_pq: {
+                var pre_pq = (try qwen4_hc.hcReadPendingPreQuant(self, &h, &lw.hc_attn.?, batch, seq_len, &pending, attn_plan)) orelse break :blk_mtp_attn_pq;
+                defer pre_pq.deinit();
+                const attn_out = try qwen4_attn.qwen4AttnPreQuant(self, &ctx, &pre_pq.qa, fa, live.entry, li, @intCast(live.seq_offset.*), live.pos_base.*, batch, seq_len, is_prefill);
+                defer _ = mlx.mlx_array_free(attn_out);
+                try qwen4_hc.hcWriteOrDefer(self, &h, attn_out, pre_pq.inj, batch, seq_len, lw.hc_mlp.?.inject_flat, &pending);
+                did_attn_pq = true;
+            }
+            if (!did_attn_pq) {
+                var pre = try qwen4_hc.hcReadPending(self, &h, &lw.hc_attn.?, batch, seq_len, &pending);
+                defer pre.deinit();
+                const attn_out = try qwen4_attn.qwen4AttnWith(self, &ctx, pre.mixed, fa, live.entry, li, @intCast(live.seq_offset.*), live.pos_base.*, batch, seq_len, is_prefill);
+                defer _ = mlx.mlx_array_free(attn_out);
+                try qwen4_hc.hcWriteOrDefer(self, &h, attn_out, pre.inj, batch, seq_len, lw.hc_mlp.?.inject_flat, &pending);
+            }
         }
         {
-            var pre2 = try qwen4_hc.hcReadPending(self, &h, &lw.hc_mlp.?, batch, seq_len, &pending);
-            defer pre2.deinit();
-            const mlp_out = switch (lw.mlp) {
-                .moe => |*mw| try self.moeMLP(pre2.mixed, mw),
-                .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
-            };
-            defer _ = mlx.mlx_array_free(mlp_out);
-            try qwen4_hc.hcWriteOrDefer(self, &h, mlp_out, pre2.inj, batch, seq_len, .{ .ctx = null }, &pending);
+            const dense_plan: linear_mod.PreQuantPlan = if (lw.mlp == .dense and trunk_mod.linear_tap == null and batch > 0 and seq_len > 0)
+                Linear.sharedPreQuantPlan(self.linearCtx(), &.{ &lw.mlp.dense.gate, &lw.mlp.dense.up }, @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len)), hidden, mlx.mlx_array_dtype(h))
+            else
+                .none;
+            var did_dense_pq = false;
+            if (dense_plan != .none) blk_mtp_dense_pq: {
+                var pre2_pq = (try qwen4_hc.hcReadPendingPreQuant(self, &h, &lw.hc_mlp.?, batch, seq_len, &pending, dense_plan)) orelse break :blk_mtp_dense_pq;
+                defer pre2_pq.deinit();
+                const mixed_shape = [_]c_int{ batch, seq_len, hidden };
+                const mlp_out = try trunk_ops.denseMLPPreQuant(self, pre2_pq.qa.?, &mixed_shape, &lw.mlp.dense);
+                defer _ = mlx.mlx_array_free(mlp_out);
+                pre2_pq.qa.?.deinit();
+                pre2_pq.qa = null;
+                try qwen4_hc.hcWriteOrDefer(self, &h, mlp_out, pre2_pq.inj, batch, seq_len, .{ .ctx = null }, &pending);
+                did_dense_pq = true;
+            }
+            if (!did_dense_pq) {
+                var pre2 = try qwen4_hc.hcReadPending(self, &h, &lw.hc_mlp.?, batch, seq_len, &pending);
+                defer pre2.deinit();
+                const mlp_out = switch (lw.mlp) {
+                    .moe => |*mw| try self.moeMLP(pre2.mixed, mw),
+                    .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
+                };
+                defer _ = mlx.mlx_array_free(mlp_out);
+                try qwen4_hc.hcWriteOrDefer(self, &h, mlp_out, pre2.inj, batch, seq_len, .{ .ctx = null }, &pending);
+            }
         }
         qwen4MtpAdvance(live.cache, live.seq_offset, seq_len);
 

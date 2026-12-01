@@ -5,7 +5,12 @@ const qwen4_common = @import("qwen4_common.zig");
 const model_mod = @import("../model.zig");
 const bills_policy = @import("../bills_policy.zig");
 const bills_mlx = @import("../bills_mlx.zig");
+const bills_machine = @import("../bills_machine.zig");
 const bills_server_state = @import("../server_state.zig");
+const affine_int8 = @import("../affine_int8_nax.zig");
+const fp8_block = @import("../fp8_block.zig");
+const fp8_int8 = @import("../fp8_int8_nax.zig");
+const prefill_plan = @import("../prefill_plan.zig");
 const trunk_mod = @import("../trunk.zig");
 const qwen4_exp = @import("qwen4_exp.zig");
 const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
@@ -176,4 +181,160 @@ pub fn thoughtPoint(config: *const model_mod.ModelConfig, warm: bills_mlx.WarmPr
 pub fn residentCheckpointCap(config: *const model_mod.ModelConfig) ?u64 {
     if (!bills_policy.diskTierOn(config)) return null;
     return trunk_mod.SSM_RESIDENT_MAX;
+}
+
+/// Widest dense input dimension that may still hold INT8 activation scratch beside a live BF16
+/// activation after Qwen4 producer -> `int8` fusion (`sushi_gdn_normgate_int8`,
+/// `sushi_qwen4_attn_gate_int8`, `sushi_qwen4_hc_mix_int8`, and `swigluDownPreQuant`).
+/// Falls back conservatively to include any projection whose exact fusion precondition is unmet.
+pub fn qwen4UnfusedDenseInDim(config: *const model_mod.ModelConfig, for_fp8_block: bool) u64 {
+    var widest: u64 = @max(
+        @as(u64, config.hidden_size),
+        @max(@as(u64, config.ple_embed_dim), @as(u64, config.hc_lowrank)),
+    );
+    // `hc.down` (`in = hc*hidden`, `out = hc_lowrank`) enters unshared affine INT8 when
+    // `hc_lowrank >= MIN_UNSHARED_N` (or unspecified); FP8 block has no `MIN_UNSHARED_N` floor.
+    // On MTP-enabled loads, `qwen4_mtp` runs unfused `fc_hid` (`[hc*fwd, hidden]`, `n = hidden`)
+    // simultaneously beside live BF16 `hn` (`[1, fwd, hc*hidden]`), whose INT8 scratch matches
+    // `scratchBytesForGroup(fwd, hc*hidden, gs)` (<= at non-64-aligned `fwd`).
+    if (config.hc_count > 1 and (for_fp8_block or bills_policy.mtpHeadDefaultOn(config) or config.hc_lowrank == 0 or config.hc_lowrank >= affine_int8.MIN_UNSHARED_N)) {
+        widest = @max(widest, @as(u64, config.hc_count) *| config.hidden_size);
+    }
+    // `gdnNormGatePreQuant` and `attnGatePreQuant` require `.bfloat16` activations (decline `.float16`);
+    // `affine_prefill.int8_dense_mask` flags `.float16` dense specs in bits `16..31` and `gs == 128`
+    // specs in bit 1 of each 4-bit nibble (`0xCCCC_CCCC`).
+    const has_f16_dense = config.affine_prefill.scanned and (config.affine_prefill.int8_dense_mask & 0xFFFF_0000) != 0;
+    const has_gs128_dense = if (config.affine_prefill.scanned)
+        (config.affine_prefill.int8_dense_mask & 0xCCCC_CCCC) != 0 or config.affine_prefill.min_int8_dense_gs == 128
+    else
+        config.quant_group_size == 128;
+    // `sushi_gdn_normgate_int8` requires `.bfloat16` and `dv == 128`.
+    if (config.linear_num_value_heads > 0 and (has_f16_dense or config.linear_value_head_dim != 128)) {
+        widest = @max(widest, @as(u64, config.linear_num_value_heads) *| config.linear_value_head_dim);
+    }
+    // `sushi_qwen4_attn_gate_int8` requires `.bfloat16`, `head_dim % 8 == 0`, and `(heads * head_dim) % gs == 0`.
+    if (config.num_attention_heads > 0) {
+        const attn_k = @as(u64, config.num_attention_heads) *| config.head_dim;
+        const attn_k_align: u64 = if (for_fp8_block or has_gs128_dense) 128 else 64;
+        if (has_f16_dense or config.head_dim == 0 or config.head_dim % 8 != 0 or attn_k % attn_k_align != 0) {
+            widest = @max(widest, attn_k);
+        }
+    }
+    // `swigluDownPreQuant` requires `hidden_act == .silu`.
+    if (config.hidden_act != .silu) {
+        widest = @max(widest, bills_mlx.prefillFfnWidth(config));
+    }
+    return widest;
+}
+
+/// Over-billed INT8 activation scratch bytes offset by Qwen4 producer -> `int8` fusion at `fwd`
+/// prefill rows: fused `gdn_out`, `attn_o`, dense/shared `down`, and routed `switch_down` replace
+/// their live BF16 intermediates (~1.06-1.125 B/elem vs 2.0 B/elem) instead of holding `(xq, xs)`
+/// beside a live BF16 buffer. Strictly 0 on non-NAX hardware, under `affine_int8.override = false`,
+/// or below INT8 NAX row floors, and strictly bounded by `bills_mlx.affineInt8ScratchBytes` so
+/// prompt-growth monotonicity holds everywhere.
+pub fn qwen4ProducerFusionSavedBytes(config: *const model_mod.ModelConfig, fwd: u64) u64 {
+    if (!bills_mlx.affineInt8NaxAvailable() or fwd == 0) return 0;
+    const unfused = bills_mlx.affineInt8ScratchBytes(config, fwd);
+    if (unfused == 0) return 0;
+
+    var dense_possible = false;
+    var moe_possible = false;
+    var dense_in: u64 = 0;
+    var moe_in: u64 = 0;
+
+    if (config.affine_prefill.scanned) {
+        dense_possible = config.affine_prefill.has_int8_dense;
+        moe_possible = config.affine_prefill.has_int8_moe;
+        dense_in = config.affine_prefill.max_int8_dense_in;
+        moe_in = config.affine_prefill.max_int8_moe_in;
+    } else {
+        const base_int8 = (config.quant_mode == .affine and affine_int8.covers(config.quant_bits, config.quant_group_size)) or config.affine_prefill.has_int8_dense;
+        dense_possible = base_int8;
+        moe_possible = base_int8 and config.isMoe() and !config.expert_streaming and config.expert_layout != .exl3_k4;
+        if (dense_possible) dense_in = bills_mlx.maxDenseAffineInDim(config);
+        if (moe_possible) moe_in = @max(@max(@as(u64, config.hidden_size), @as(u64, config.expert_hidden)), @as(u64, config.moe_intermediate_size));
+    }
+
+    const dense_gs: u32 = if (config.affine_prefill.scanned)
+        (if (config.affine_prefill.min_int8_dense_gs != 0) config.affine_prefill.min_int8_dense_gs else 64)
+    else if (config.quant_mode == .affine and config.quant_group_size == 128 and !config.affine_prefill.has_int8_gs64)
+        128
+    else
+        64;
+    const moe_gs: u32 = if (config.affine_prefill.scanned)
+        (if (config.affine_prefill.min_int8_moe_gs != 0) config.affine_prefill.min_int8_moe_gs else 64)
+    else if (config.quant_mode == .affine and config.quant_group_size == 128 and !config.affine_prefill.has_int8_gs64)
+        128
+    else
+        64;
+
+    const fused_dense_in = @min(dense_in, qwen4UnfusedDenseInDim(config, false));
+    const fused_moe_in = if (config.hidden_act == .silu)
+        @min(moe_in, @max(@as(u64, config.hidden_size), @as(u64, config.expert_hidden)))
+    else
+        moe_in;
+
+    var fused: u64 = 0;
+    if (dense_possible and fwd >= affine_int8.MIN_M and fused_dense_in >= dense_gs) {
+        fused +|= affine_int8.scratchBytesForGroup(fwd, fused_dense_in, dense_gs);
+    }
+    if (moe_possible and config.num_experts > 0 and fused_moe_in >= moe_gs) {
+        const top_k: u64 = @max(@as(u64, config.num_experts_per_tok), 1);
+        const sorted_rows = fwd *| top_k;
+        if (sorted_rows >= 64 and sorted_rows / @as(u64, config.num_experts) >= affine_int8.GATHER_MIN_AVG_ROWS) {
+            fused +|= affine_int8.groupedScratchBytesForGroup(sorted_rows, fused_moe_in, config.num_experts, moe_gs);
+        }
+    }
+    return unfused -| fused;
+}
+
+/// Prefill transient reserve hook: credits `qwen4ProducerFusionSavedBytes` on NAX+INT8 while
+/// returning `null` (byte-identical generic reserve) whenever fusion savings are zero.
+pub fn transientReserve(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, seq: u64) ?u64 {
+    const fwd: u64 = @min(chunk, @max(seq, 1));
+    const saved = qwen4ProducerFusionSavedBytes(config, fwd);
+    if (saved == 0) return null;
+    return bills_mlx.prefillMemoryNeeded(
+        seq,
+        config.num_attention_heads,
+        config.num_key_value_heads,
+        0,
+        config.head_dim,
+        config.prefillScoreHeadDim(),
+        config.hidden_size,
+        bills_mlx.prefillFfnWidth(config),
+        kv_bits,
+        chunk,
+        config.prefillAttnKeys(seq),
+        bills_mlx.prefillStreamBytesPerToken(config),
+        bills_mlx.prefillDequantWeightBytes(config),
+        .{
+            .state_bytes = if (bills_policy.mtpHeadDefaultOn(config)) bills_policy.mtpHeadRingBytes(config) else 0,
+            .qsa_ring_bytes = bills_policy.slotRingBytes(config, kv_bits),
+            .dequant_scratch_bytes = bills_mlx.kvDequantScratchBytes(config, seq, fwd),
+            .uplift_16ths = bills_mlx.fittedNet16ths(config, seq),
+        },
+    ) + (bills_mlx.forwardWidthBytes(config, kv_bits, fwd, seq, false) -| saved) +
+        (if (config.expert_streaming) config.expert_fill_peak_bytes else 0) +
+        bills_machine.cadenceInflightBytes(bills_machine.mlx_mb_per_buffer);
+}
+
+/// FP8 block dequant/activation scratch hook for FP8-trunk Qwen4 checkpoints.
+/// Returns 0 on affine/STQ checkpoints (`!config.fp8_block128_trunk`); on NAX+INT8 FP8 checkpoints,
+/// bills only unfused residual `fp8_block` activation scratch after producer fusion.
+pub fn fp8Scratch(config: *const model_mod.ModelConfig, fwd: u64) ?u64 {
+    if (!config.fp8_block128_trunk or fwd <= @as(u64, @intCast(fp8_block.gemv_max_rows))) return 0;
+    const fwd_usize = std.math.cast(usize, fwd) orelse std.math.maxInt(usize);
+    if (!fp8_block.reference_route and
+        fp8_int8.takesBlock(fwd_usize) and
+        fp8_int8.takesBlock(fwd_usize +| prefill_plan.TAIL_MERGE_MAX))
+    {
+        return fp8_int8.scratchBytesBlock(fwd, qwen4UnfusedDenseInDim(config, true));
+    }
+    const gdn_qkv: u64 = 2 *| @as(u64, config.linear_num_key_heads) *| config.linear_key_head_dim +|
+        @as(u64, config.linear_num_value_heads) *| config.linear_value_head_dim;
+    const attn_qkv: u64 = 2 *| @as(u64, config.num_attention_heads) *| config.head_dim;
+    const widest: u64 = @max(bills_mlx.prefillFfnWidth(config), @max(gdn_qkv, attn_qkv));
+    return 2 *| widest *| @as(u64, config.hidden_size) *| 2;
 }

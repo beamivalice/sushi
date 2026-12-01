@@ -5,6 +5,14 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const trunk_mod = @import("../trunk.zig");
+const linear_mod = @import("../linear.zig");
+const affine_int8 = @import("../affine_int8_nax.zig");
+const fp8_int8 = @import("../fp8_int8_nax.zig");
+const nax_gate = @import("../nax_gate.zig");
+const hc_prefill = @import("../hc_prefill.zig");
+
+const PreQuantPlan = linear_mod.PreQuantPlan;
+const PreQuantActivation = linear_mod.PreQuantActivation;
 
 const FUSED256_MIN_Q_LEN = trunk_mod.FUSED256_MIN_Q_LEN;
 const QsaCfgCache = trunk_mod.QsaCfgCache;
@@ -525,4 +533,170 @@ pub fn fusedQkNormRope256(
         log.info("[attn] fused QK-norm+RoPE (hd-256) engaged: hq={d} hk={d} S={d} rd={d}\n", .{ hq, hk, seq, rd });
     }
     return .{ oq, ok };
+}
+
+/// Fused attention output transpose + optional sigmoid output gate -> symmetric `int8`
+/// (`GS in {32, 64, 128}`, `WITH_QSUM in {0, 1}`, `GATED in {0, 1, 2}`):
+/// - `GATED == 0`: transpose `[B, H, S, D]` -> `[B*S, H*D]` and quantize directly.
+/// - `GATED == 1`: apply `attn * sigtab[gate]` with standalone `[B, S, H, D]` gate.
+/// - `GATED == 2`: apply `attn * sigtab[q_gate[..., D..2*D]]` directly from packed `[B, S, H, 2*D]`,
+///   avoiding strided split/transpose copies, the `[B, S, H*D]` BF16 buffer, and standalone `quantizeRows`.
+pub const ATTN_GATE_INT8_HEADER: [:0]const u8 = affine_int8.QUANT_HEADER ++ fp8_int8.QUANT_HEADER;
+
+pub const ATTN_GATE_INT8_SOURCE: [:0]const u8 =
+    \\const int B = attn_shape[0];
+    \\const int S = attn_shape[2];
+    \\const int M = B * S;
+    \\const int K = H * D;
+    \\const int RPAD = int(threads_per_grid.y);
+    \\const int KG = (GS == 128) ? (K >> 7) : ((GS == 64) ? (K >> 6) : (K >> 5));
+    \\const uint simd_lid = thread_index_in_simdgroup;
+    \\const int k = int(thread_position_in_grid.x) * 8;
+    \\const int row = int(thread_position_in_grid.y);
+    \\const bool valid = k < K;
+    \\vec<T, 8> v = vec<T, 8>(0);
+    \\if (valid && row < M) {
+    \\  const int b = (B == 1) ? 0 : (row / S);
+    \\  const int s = (B == 1) ? row : (row - b * S);
+    \\  const int h = k / D;
+    \\  const int d = k - h * D;
+    \\  const int64_t a_off = ((int64_t(b) * H + h) * S + s) * D + d;
+    \\  const vec<T, 8> av = *(const device vec<T, 8>*)(attn + a_off);
+    \\  if (GATED == 0) {
+    \\    v = av;
+    \\  } else {
+    \\    const int64_t g_off = (GATED == 2)
+    \\        ? ((int64_t(row) * H + h) * (2 * D) + D + d)
+    \\        : ((int64_t(row) * H + h) * D + d);
+    \\    const vec<T, 8> gv = *(const device vec<T, 8>*)(gate_in + g_off);
+    \\    #pragma clang loop unroll(full)
+    \\    for (short j = 0; j < 8; j++) {
+    \\      const T sig = sigtab[as_type<ushort>(gv[j])];
+    \\      v[j] = T(float(av[j]) * float(sig));
+    \\    }
+    \\  }
+    \\}
+    \\if (WITH_QSUM != 0) {
+    \\  affine_int8_quantize_vec8<T>(v, valid, k, row, K, KG, GS, simd_lid, xq, xs);
+    \\} else {
+    \\  fp8_int8_quantize_vec8<T>(v, valid, k, row, 0, K, RPAD, KG, GS, simd_lid, xq, xs);
+    \\}
+;
+
+pub var attn_gate_int8_calls: u64 = 0;
+
+var attn_gate_int8_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+fn getAttnGateInt8Kernel() !mlx.mlx_fast_metal_kernel {
+    if (attn_gate_int8_kernel) |k| return k;
+    const input_names = [_][*:0]const u8{ "attn", "gate_in", "sigtab" };
+    const output_names = [_][*:0]const u8{ "xq", "xs" };
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new("sushi_qwen4_attn_gate_int8", in_vec, out_vec, ATTN_GATE_INT8_SOURCE, ATTN_GATE_INT8_HEADER, true, false);
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    attn_gate_int8_kernel = kernel;
+    return kernel;
+}
+
+/// Fused `[B, H, S, D]` transpose (+ optional sigmoid output gate) -> `PreQuantActivation` `(xq, xs)`
+/// for `fa.o`. When `gated` is true, prefers packed `q_gate_r` (`[B, S, H, 2*D]`) if supplied to avoid
+/// copying a strided split `gate` view; otherwise reads `gate` (`[B, S, H, D]`). Returns null when ineligible.
+pub fn attnGatePreQuant(
+    s: mlx.mlx_stream,
+    attn_out: mlx.mlx_array,
+    gate: mlx.mlx_array,
+    q_gate_r: ?mlx.mlx_array,
+    gated: bool,
+    plan: PreQuantPlan,
+) !?PreQuantActivation {
+    if (plan == .none or !mlx.streamIsGpu(s) or !nax_gate.verifyQmmNaxAvailable()) return null;
+    if (attn_out.ctx == null or mlx.mlx_array_dtype(attn_out) != .bfloat16) return null;
+    const ash = mlx.getShape(attn_out);
+    if (ash.len != 4 or ash[0] <= 0 or ash[1] <= 0 or ash[2] <= 0 or ash[3] <= 0) return null;
+    const batch = ash[0];
+    const heads = ash[1];
+    const seq = ash[2];
+    const hd = ash[3];
+    if (@mod(hd, 8) != 0) return null;
+    const k = std.math.mul(c_int, heads, hd) catch return null;
+    const gs: u32 = switch (plan) {
+        .none => return null,
+        .affine_g64 => 64,
+        .affine_g128, .fp8_block_g128 => 128,
+        .mxfp8_g32 => 32,
+    };
+    const gs_c: c_int = @intCast(gs);
+    if (@mod(k, gs_c) != 0) return null;
+
+    var gate_mode: c_int = 0;
+    var gate_in: mlx.mlx_array = attn_out;
+    if (gated) {
+        if (q_gate_r) |qg| {
+            if (qg.ctx != null and mlx.mlx_array_dtype(qg) == .bfloat16) {
+                const qgsh = mlx.getShape(qg);
+                if (qgsh.len == 4 and qgsh[0] == batch and qgsh[1] == seq and qgsh[2] == heads and qgsh[3] == hd * 2) {
+                    gate_mode = 2;
+                    gate_in = qg;
+                }
+            }
+        }
+        if (gate_mode == 0) {
+            if (gate.ctx == null or mlx.mlx_array_dtype(gate) != .bfloat16) return null;
+            const gsh = mlx.getShape(gate);
+            if (gsh.len != 4 or gsh[0] != batch or gsh[1] != seq or gsh[2] != heads or gsh[3] != hd) return null;
+            gate_mode = 1;
+            gate_in = gate;
+        }
+    }
+
+    const total_rows = std.math.mul(c_int, batch, seq) catch return null;
+    const rpad: c_int = std.math.cast(c_int, @divTrunc(@as(i64, total_rows) + 63, 64) * 64) orelse return null;
+    const with_qsum = plan == .affine_g64 or plan == .affine_g128;
+    const kg: c_int = @divExact(k, gs_c);
+    const tx: c_int = std.math.cast(c_int, @divTrunc(@as(i64, @divExact(k, 8)) + 31, 32) * 32) orelse return null;
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    if (with_qsum) {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rpad, k }, 2, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rpad, 2 * kg }, 2, .float32));
+    } else {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, rpad, k }, 3, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, rpad, kg }, 3, .float32));
+    }
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tx, rpad, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(tx, 256), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
+    const ints = .{
+        .{ "H", heads },
+        .{ "D", hd },
+        .{ "GATED", gate_mode },
+        .{ "GS", gs_c },
+        .{ "WITH_QSUM", @as(c_int, @intFromBool(with_qsum)) },
+    };
+    inline for (ints) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
+
+    const kernel = try getAttnGateInt8Kernel();
+    const sigtab = if (gate_mode != 0) try hc_prefill.sigmoidTable(s) else attn_out;
+    const inputs_arr = [_]mlx.mlx_array{ attn_out, gate_in, sigtab };
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var outputs_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, cfg, s));
+    if (mlx.mlx_vector_array_size(outputs_vec) != 2) return error.MetalKernelBadOutputCount;
+    var xq = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(xq);
+    var xs = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(xs);
+    try mlx.check(mlx.mlx_vector_array_get(&xq, outputs_vec, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&xs, outputs_vec, 1));
+    attn_gate_int8_calls +%= 1;
+    return if (with_qsum)
+        .{ .affine = .{ .xq = xq, .xs = xs, .rows = total_rows, .k = k, .rpad = rpad, .dtype = .bfloat16, .group_size = gs } }
+    else
+        .{ .fp8 = .{ .xq = xq, .xs = xs, .batch = 1, .rows = total_rows, .k = k, .rpad = rpad, .dtype = .bfloat16, .group_size = gs } };
 }

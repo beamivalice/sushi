@@ -96,3 +96,131 @@ test "hc prefill: pending write, normalized streams, native inject reduction and
         }
     }
 }
+
+test "hc mix -> int8: bit-exact parity across HC 1..8, affine/fp8/mxfp8, tiny/NaN/Inf, MLX and Cooler" {
+    try mlx.requireGpu();
+    const nax_gate = @import("../nax_gate.zig");
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const hp = @import("../hc_prefill.zig");
+    const qwen4_hc = @import("qwen4_hc.zig");
+    const linear_mod = @import("../linear.zig");
+    const affine_int8 = @import("../affine_int8_nax.zig");
+    const fp8_int8 = @import("../fp8_int8_nax.zig");
+    const sushi_exl3 = @import("sushi_exl3");
+
+    const was_engine = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was_engine);
+
+    const streams = [_]mlx.mlx_stream{ mlx.gpuStream(), mlx.engine.stream() };
+    const plans = [_]linear_mod.PreQuantPlan{ .affine_g64, .affine_g128, .fp8_block_g128, .mxfp8_g32 };
+    var prng = std.Random.DefaultPrng.init(0x4C18_1007);
+    const rnd = prng.random();
+
+    for (streams) |s| {
+        for ([_][4]c_int{ .{ 1, 19, 1, 128 }, .{ 1, 23, 2, 256 }, .{ 2, 17, 4, 256 }, .{ 1, 33, 8, 512 } }) |geo| {
+            const batch = geo[0];
+            const seq = geo[1];
+            const hc = geo[2];
+            const hidden = geo[3];
+            const n: usize = @intCast(batch * seq * hc * hidden);
+            const up_bits = try testing.allocator.alloc(u16, n);
+            defer testing.allocator.free(up_bits);
+            const norm_bits = try testing.allocator.alloc(u16, n);
+            defer testing.allocator.free(norm_bits);
+            for (up_bits) |*v| v.* = @truncate(@as(u32, @bitCast((rnd.float(f32) - 0.5) * 6.0)) >> 16);
+            for (norm_bits) |*v| v.* = @truncate(@as(u32, @bitCast((rnd.float(f32) - 0.5) * 3.0)) >> 16);
+            // Row 0: tiny values -> `tiny_grp`; Row 1: NaN; Row 2: +/-Inf.
+            for (0..@as(usize, @intCast(hc * hidden))) |i| {
+                up_bits[i] = 0xC180;
+                norm_bits[i] = 0x0001 + @as(u16, @intCast(i % 13));
+            }
+            norm_bits[@as(usize, @intCast(hc * hidden)) + 2] = 0x7FC0;
+            norm_bits[@as(usize, @intCast(2 * hc * hidden)) + 5] = 0x7F80;
+            norm_bits[@as(usize, @intCast(2 * hc * hidden)) + 7] = 0xFF80;
+
+            const up4_h = try mlx.newData(up_bits.ptr, &[_]c_int{ batch, seq, hc, hidden }, .bfloat16);
+            defer _ = mlx.mlx_array_free(up4_h);
+            var up4 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(up4);
+            try mlx.check(mlx.mlx_contiguous(&up4, up4_h, false, s));
+            const n4_h = try mlx.newData(norm_bits.ptr, &[_]c_int{ batch, seq, hc, hidden }, .bfloat16);
+            defer _ = mlx.mlx_array_free(n4_h);
+            var n4 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(n4);
+            try mlx.check(mlx.mlx_contiguous(&n4, n4_h, false, s));
+            try mlx.check(mlx.mlx_array_eval(up4));
+            try mlx.check(mlx.mlx_array_eval(n4));
+
+            const mixed_ref = (try hp.mix(s, up4, n4, batch, seq)) orelse return error.HcFusedDeclined;
+            defer _ = mlx.mlx_array_free(mixed_ref);
+
+            for (plans) |plan| {
+                const want: linear_mod.PreQuantActivation = switch (plan) {
+                    .affine_g64 => .{ .affine = (try affine_int8.quantizeRows(s, mixed_ref, 64, false)) orelse return error.TestUnexpectedResult },
+                    .affine_g128 => .{ .affine = (try affine_int8.quantizeRows(s, mixed_ref, 128, false)) orelse return error.TestUnexpectedResult },
+                    .fp8_block_g128 => blk_ref: {
+                        var flat2 = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(flat2);
+                        try mlx.check(mlx.mlx_reshape(&flat2, mixed_ref, &[_]c_int{ batch * seq, hidden }, 2, s));
+                        break :blk_ref .{ .fp8 = (try fp8_int8.quantizeRowsGs(s, flat2, false, 128)) orelse return error.TestUnexpectedResult };
+                    },
+                    .mxfp8_g32 => blk_ref: {
+                        var flat2 = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(flat2);
+                        try mlx.check(mlx.mlx_reshape(&flat2, mixed_ref, &[_]c_int{ batch * seq, hidden }, 2, s));
+                        break :blk_ref .{ .fp8 = (try fp8_int8.quantizeRowsGs(s, flat2, false, 32)) orelse return error.TestUnexpectedResult };
+                    },
+                    .none => unreachable,
+                };
+                defer want.deinit();
+
+                const calls_before = qwen4_hc.hc_mix_int8_calls;
+                const got = (try qwen4_hc.hcMixPreQuant(s, up4, n4, batch, seq, plan)) orelse return error.TestUnexpectedResult;
+                defer got.deinit();
+                try testing.expectEqual(calls_before + 1, qwen4_hc.hc_mix_int8_calls);
+
+                const wq = switch (want) {
+                    .affine => |a| a.xq,
+                    .fp8 => |f| f.xq,
+                };
+                const ws = switch (want) {
+                    .affine => |a| a.xs,
+                    .fp8 => |f| f.xs,
+                };
+                const gq = switch (got) {
+                    .affine => |a| a.xq,
+                    .fp8 => |f| f.xq,
+                };
+                const gs = switch (got) {
+                    .affine => |a| a.xs,
+                    .fp8 => |f| f.xs,
+                };
+                try testing.expectEqualSlices(c_int, mlx.getShape(wq), mlx.getShape(gq));
+                try testing.expectEqualSlices(c_int, mlx.getShape(ws), mlx.getShape(gs));
+                const eval_vec = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ wq, gq, ws, gs }, 4);
+                defer _ = mlx.mlx_vector_array_free(eval_vec);
+                try mlx.check(mlx.mlx_eval(eval_vec));
+                _ = mlx.mlx_synchronize(s);
+                try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(wq).?[0..mlx.mlx_array_size(wq)], mlx.mlx_array_data_uint8(gq).?[0..mlx.mlx_array_size(gq)]);
+                const wsd = mlx.mlx_array_data_float32(ws).?[0..mlx.mlx_array_size(ws)];
+                const gsd = mlx.mlx_array_data_float32(gs).?[0..mlx.mlx_array_size(gs)];
+                for (wsd, gsd) |a, b| {
+                    if (std.math.isNan(a)) {
+                        try testing.expect(std.math.isNan(b));
+                    } else {
+                        try testing.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
+                    }
+                }
+            }
+            // Guard checks: bad seq, plan=.none, and non-NAX decline cleanly.
+            try testing.expect((try qwen4_hc.hcMixPreQuant(s, up4, n4, batch, seq + 1, .affine_g64)) == null);
+            try testing.expect((try qwen4_hc.hcMixPreQuant(s, up4, n4, batch, seq, .none)) == null);
+            {
+                const no_nax = sushi_exl3.device.forceMatrix(false);
+                defer no_nax.end();
+                try testing.expect((try qwen4_hc.hcMixPreQuant(s, up4, n4, batch, seq, .affine_g64)) == null);
+            }
+        }
+    }
+}
