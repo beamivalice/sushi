@@ -4,6 +4,8 @@ const arch_config = @import("../arch/config.zig");
 const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
 const base = @import("glm5_model.zig");
+const affine_int8_nax = @import("../affine_int8_nax.zig");
+const fp8_int8_nax = @import("../fp8_int8_nax.zig");
 const primitive = @import("glm5_next.zig");
 const exl3 = @import("sushi_exl3");
 const sampler = @import("../sampler.zig");
@@ -214,9 +216,26 @@ pub const Mla = struct {
         const latent: c_int = @intCast(cfg.mla_kv_lora_rank);
         var x_projs: [4]Arr = undefined;
         try Linear.applyShared(ops, x, &.{ self.qa, self.kva, self.ik, self.iw }, &x_projs);
-        const qr = try ops.rms(x_projs[0], self.qa_norm, cfg.rms_norm_eps);
         var qr_projs: [2]Arr = undefined;
-        try Linear.applyShared(ops, qr, &.{ self.qb, self.iq }, &qr_projs);
+        const qr_sh = mlx.getShape(x_projs[0]);
+        const qr_fused = if (qr_sh.len >= 2 and t > 0) blk: {
+            const qr_kind = Linear.sharedPreQuantKind(ops.s, &.{ self.qb, self.iq }, @intCast(t), qr_sh[qr_sh.len - 1], mlx.mlx_array_dtype(x_projs[0]));
+            break :blk switch (qr_kind) {
+                .affine_g128 => if (try affine_int8_nax.quantizeRmsNormRows(ops.s, x_projs[0], self.qa_norm, cfg.rms_norm_eps, 128, false)) |qa| inner: {
+                    defer qa.deinit();
+                    break :inner try Linear.applySharedPreQuant(ops, .{ .affine = qa }, qr_sh, &.{ self.qb, self.iq }, &qr_projs);
+                } else false,
+                .fp8_g128 => if (try fp8_int8_nax.quantizeRmsNormRowsGs(ops.s, x_projs[0], self.qa_norm, cfg.rms_norm_eps, false, 128)) |qa| inner: {
+                    defer qa.deinit();
+                    break :inner try Linear.applySharedPreQuant(ops, .{ .fp8 = qa }, qr_sh, &.{ self.qb, self.iq }, &qr_projs);
+                } else false,
+                .none => false,
+            };
+        } else false;
+        if (!qr_fused) {
+            const qr = try ops.rms(x_projs[0], self.qa_norm, cfg.rms_norm_eps);
+            try Linear.applyShared(ops, qr, &.{ self.qb, self.iq }, &qr_projs);
+        }
         const q = try ops.reshape(qr_projs[0], &.{ t, h, 1, kd });
         const dense = densePrefillEligible(dense_prefill, t, state.processed, cfg, mlx.mlx_array_dtype(q));
         const absorbed: Arr = if (dense) .{ .ctx = null } else if (try @import("glm5_mla_prefill_batch.zig").run(ops, .{ .x = q, .w = self.wk, .scales = self.sk, .biases = self.bk, .bits = self.kv_bits }, .query)) |batched|
@@ -848,6 +867,38 @@ pub const Model = struct {
     }
 
     fn layerBody(self: *const Model, ops: *Ops, layer: *const Layer, state: *LayerState, h: Arr, dense_prefill: bool) !Arr {
+        if (layer.ffn == .dense and base.linear_tap == null) {
+            const dense = layer.ffn.dense;
+            const cfg = &self.cfg;
+            const pre = try layer.hc_attn.collapse(ops, h, cfg);
+            defer pre.deinit();
+            const x = try ops.rms(pre.mixed, layer.norm_attn, cfg.rms_norm_eps);
+            const a = switch (layer.attn) {
+                .kda => |kda| try kda.apply(ops, x, cfg, &state.recurrent),
+                .mla => |*mla| try mla.applyMode(ops, x, cfg, &state.attention, dense_prefill),
+            };
+            const joined = try ops.own(try primitive.hcExpand(h, a, pre.post, pre.comb, self.s));
+            const ff = try layer.hc_ffn.collapse(ops, joined, cfg);
+            defer ff.deinit();
+            const fsh = mlx.getShape(ff.mixed);
+            const frows: usize = if (fsh.len >= 2 and fsh[0] > 0 and fsh[1] > 0) @intCast(@as(i64, fsh[0]) * @as(i64, fsh[1])) else 0;
+            const fkind = if (fsh.len >= 2 and frows > 0)
+                Linear.sharedPreQuantKind(ops.s, &.{ dense.gate, dense.up }, frows, fsh[fsh.len - 1], mlx.mlx_array_dtype(ff.mixed))
+            else
+                .none;
+            const y = switch (fkind) {
+                .affine_g128 => if (try affine_int8_nax.quantizeRmsNormRows(ops.s, ff.mixed, layer.norm_ffn, cfg.rms_norm_eps, 128, false)) |qa| blk: {
+                    defer qa.deinit();
+                    break :blk try dense.applyPreQuant(ops, .{ .affine = qa }, fsh, cfg.swiglu_limit);
+                } else try dense.apply(ops, try ops.rms(ff.mixed, layer.norm_ffn, cfg.rms_norm_eps), cfg.swiglu_limit),
+                .fp8_g128 => if (try fp8_int8_nax.quantizeRmsNormRowsGs(ops.s, ff.mixed, layer.norm_ffn, cfg.rms_norm_eps, false, 128)) |qa| blk: {
+                    defer qa.deinit();
+                    break :blk try dense.applyPreQuant(ops, .{ .fp8 = qa }, fsh, cfg.swiglu_limit);
+                } else try dense.apply(ops, try ops.rms(ff.mixed, layer.norm_ffn, cfg.rms_norm_eps), cfg.swiglu_limit),
+                .none => try dense.apply(ops, try ops.rms(ff.mixed, layer.norm_ffn, cfg.rms_norm_eps), cfg.swiglu_limit),
+            };
+            return ops.own(try primitive.hcExpand(joined, y, ff.post, ff.comb, self.s));
+        }
         var prefix = try self.prepareFfn(ops, layer, state, h, dense_prefill);
         defer prefix.deinit();
         return self.finishFfn(ops, layer, &prefix);
@@ -895,7 +946,24 @@ pub const Model = struct {
         var ops = Ops{ .s = self.s };
         defer ops.deinit();
         const chosen = if (last_only) try ops.slice(h, 1, t - 1, t) else h;
-        const normalized = try ops.rms(try ops.reduce(chosen, 2, true, false), self.norm, self.cfg.rms_norm_eps);
+        const mean = try ops.reduce(chosen, 2, true, false);
+        if (!last_only and t > 0) {
+            const msh = mlx.getShape(mean);
+            if (msh.len >= 2) {
+                switch (self.head.preQuantKind(ops.s, @intCast(t), msh[msh.len - 1], mlx.mlx_array_dtype(mean), false)) {
+                    .affine_g128 => if (try affine_int8_nax.quantizeRmsNormRows(ops.s, mean, self.norm, self.cfg.rms_norm_eps, 128, false)) |qa| {
+                        defer qa.deinit();
+                        if (try self.head.applyPreQuant(&ops, .{ .affine = qa }, msh)) |y| return ops.result(y);
+                    },
+                    .fp8_g128 => if (try fp8_int8_nax.quantizeRmsNormRowsGs(ops.s, mean, self.norm, self.cfg.rms_norm_eps, false, 128)) |qa| {
+                        defer qa.deinit();
+                        if (try self.head.applyPreQuant(&ops, .{ .fp8 = qa }, msh)) |y| return ops.result(y);
+                    },
+                    .none => {},
+                }
+            }
+        }
+        const normalized = try ops.rms(mean, self.norm, self.cfg.rms_norm_eps);
         return ops.result(try self.head.apply(&ops, normalized));
     }
 };

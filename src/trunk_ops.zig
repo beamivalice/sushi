@@ -1859,14 +1859,66 @@ pub const GdnVerifyInputs = struct {
 
 // ── Dense MLP (SwiGLU: SiLU(gate(x)) * up(x) -> down) ──
 
+/// Fused `SwiGLU -> int8 -> down` for dense / shared-expert MLPs when `down` is guaranteed to take
+/// INT8 NAX directly. Frees `*gate` and `*up` immediately after quantization (setting both to null-ctx)
+/// BEFORE launching `down`, eliminating both the intermediate BF16 activation buffer and live overlap.
+pub fn swigluDownPreQuant(self: *Trunk, gate: *mlx.mlx_array, up: *mlx.mlx_array, down: *const Linear) !?mlx.mlx_array {
+    if (self.config.hidden_act != .silu or self.closures.geglu != null or trunk.linear_tap != null) return null;
+    if (gate.ctx == null or up.ctx == null) return null;
+    const gsh = mlx.getShape(gate.*);
+    if (gsh.len < 2 or gsh.len > 8) return null;
+    const k = gsh[gsh.len - 1];
+    if (k <= 0) return null;
+    const rows = mlx.mlx_array_size(gate.*) / @as(usize, @intCast(k));
+    const dt = mlx.mlx_array_dtype(gate.*);
+    const lctx = self.linearCtx();
+    const plan = down.preQuantPlan(lctx, rows, k, dt, false);
+    if (plan == .none) return null;
+    var shape_buf: [8]c_int = undefined;
+    @memcpy(shape_buf[0..gsh.len], gsh);
+    const qa = (try plan.quantizeSwiglu(self.s, gate.*, up.*, false, null)) orelse return null;
+    defer qa.deinit();
+    _ = mlx.mlx_array_free(gate.*);
+    gate.* = .{};
+    _ = mlx.mlx_array_free(up.*);
+    up.* = .{};
+    return (try down.applyPreQuant(lctx, qa, shape_buf[0..gsh.len])) orelse return error.PreQuantApplyFailed;
+}
+
 pub fn denseMLP(self: *Trunk, x: mlx.mlx_array, dw: *const DenseMlpWeights) !mlx.mlx_array {
     const stacked = try self.stackedPair(x, dw.gate_up_stack);
     var shared_pair: [2]mlx.mlx_array = undefined;
     if (stacked == null) try self.qmatmulShared(x, &.{ &dw.gate, &dw.up }, &shared_pair);
-    const gate = if (stacked) |pair| pair[0] else shared_pair[0];
-    defer _ = mlx.mlx_array_free(gate);
-    const up = if (stacked) |pair| pair[1] else shared_pair[1];
-    defer _ = mlx.mlx_array_free(up);
+    var gate = if (stacked) |pair| pair[0] else shared_pair[0];
+    defer if (gate.ctx != null) {
+        _ = mlx.mlx_array_free(gate);
+    };
+    var up = if (stacked) |pair| pair[1] else shared_pair[1];
+    defer if (up.ctx != null) {
+        _ = mlx.mlx_array_free(up);
+    };
+    if (try swigluDownPreQuant(self, &gate, &up, &dw.down)) |out| return out;
+    const activated = try computeGeglu(self, gate, up);
+    defer _ = mlx.mlx_array_free(activated);
+    return self.qmatmul(activated, &dw.down);
+}
+
+/// Dense MLP consuming a pre-quantized INT8 activation (`RMSNorm -> int8` or `Add+RMSNorm -> int8`),
+/// feeding `gate` and `up` directly and fusing `SwiGLU -> int8` into `down`.
+pub fn denseMLPPreQuant(self: *Trunk, qa: linear_mod.PreQuantActivation, x_shape: []const c_int, dw: *const DenseMlpWeights) !mlx.mlx_array {
+    var shared_pair: [2]mlx.mlx_array = .{ .{}, .{} };
+    if (!(try Linear.applySharedPreQuant(self.linearCtx(), qa, x_shape, &.{ &dw.gate, &dw.up }, &shared_pair))) {
+        return error.PreQuantApplyFailed;
+    }
+    var gate = shared_pair[0];
+    defer if (gate.ctx != null) {
+        _ = mlx.mlx_array_free(gate);
+    };
+    var up = shared_pair[1];
+    defer if (up.ctx != null) {
+        _ = mlx.mlx_array_free(up);
+    };
+    if (try swigluDownPreQuant(self, &gate, &up, &dw.down)) |out| return out;
     const activated = try computeGeglu(self, gate, up);
     defer _ = mlx.mlx_array_free(activated);
     return self.qmatmul(activated, &dw.down);
