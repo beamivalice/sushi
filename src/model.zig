@@ -154,9 +154,58 @@ pub const AffinePrefillProfile = struct {
     has_int8_dense: bool = false,
     has_int8_moe: bool = false,
     has_dq_fallback: bool = false,
+    has_int8_gs64: bool = false,
     max_int8_dense_in: u64 = 0,
     max_int8_moe_in: u64 = 0,
     max_dq_weight_bytes: u64 = 0,
+    min_int8_dense_gs: u32 = 0,
+    min_int8_moe_gs: u32 = 0,
+    /// Bitmasks of active `(dtype, bits, gs, aligned_n)` specs for legacy MLX Metal JIT warmup.
+    /// Bit index: `(is_f16 << 4) | (bits_idx << 2) | (gs128 << 1) | aligned_n`.
+    int8_dense_mask: u32 = 0,
+    int8_gather_mask: u32 = 0,
+
+    pub fn specBit(is_f16: bool, bits: u32, group_size: u32, aligned_n: bool) ?u5 {
+        const b_idx: u5 = switch (bits) {
+            4 => 0,
+            5 => 1,
+            6 => 2,
+            8 => 3,
+            else => return null,
+        };
+        const gs_bit: u5 = switch (group_size) {
+            64 => 0,
+            128 => 1,
+            else => return null,
+        };
+        return (@as(u5, @intFromBool(is_f16)) << 4) | (b_idx << 2) | (gs_bit << 1) | @as(u5, @intFromBool(aligned_n));
+    }
+
+    pub fn recordDenseSpec(self: *AffinePrefillProfile, is_f16: bool, bits: u32, group_size: u32, aligned_n: bool) void {
+        if (specBit(is_f16, bits, group_size, aligned_n)) |bit| {
+            self.int8_dense_mask |= @as(u32, 1) << bit;
+        }
+    }
+
+    pub fn recordGatherSpec(self: *AffinePrefillProfile, is_f16: bool, bits: u32, group_size: u32, aligned_n: bool) void {
+        if (specBit(is_f16, bits, group_size, aligned_n)) |bit| {
+            self.int8_gather_mask |= @as(u32, 1) << bit;
+        }
+    }
+
+    pub fn recordDenseGs(self: *AffinePrefillProfile, group_size: u32) void {
+        if (group_size == 64) self.has_int8_gs64 = true;
+        if (self.min_int8_dense_gs == 0 or group_size < self.min_int8_dense_gs) {
+            self.min_int8_dense_gs = group_size;
+        }
+    }
+
+    pub fn recordMoeGs(self: *AffinePrefillProfile, group_size: u32) void {
+        if (group_size == 64) self.has_int8_gs64 = true;
+        if (self.min_int8_moe_gs == 0 or group_size < self.min_int8_moe_gs) {
+            self.min_int8_moe_gs = group_size;
+        }
+    }
 };
 
 pub const ModelConfig = struct {

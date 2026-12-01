@@ -589,8 +589,9 @@ pub fn parseConfigFromJsonFor(allocator: std.mem.Allocator, content: []const u8,
                 else
                     config.quant_mode;
             if (ov_mode == .affine and ov_bits > 0) {
-                if (ov_gs == 64 and (ov_bits == 4 or ov_bits == 6 or ov_bits == 8)) {
+                if ((ov_gs == 64 or ov_gs == 128) and (ov_bits == 4 or ov_bits == 5 or ov_bits == 6 or ov_bits == 8)) {
                     config.affine_prefill.has_int8_dense = true;
+                    if (ov_gs == 64) config.affine_prefill.has_int8_gs64 = true;
                     if (config.isMoe()) config.affine_prefill.has_int8_moe = true;
                 } else {
                     config.affine_prefill.has_dq_fallback = true;

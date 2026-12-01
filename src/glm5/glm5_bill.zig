@@ -27,8 +27,9 @@ fn glmMlaLayersPending(config: *const model_mod.ModelConfig, pending: u32) u32 {
 }
 
 /// Transient prefill scratch for GLM's affine trunk projections across `pending` in-flight layers:
-/// zero-copy INT8 quantized-activation scratch when INT8 NAX is active, otherwise the A6 dense-once
-/// BF16 weight expansion budget.
+/// zero-copy INT8 quantized-activation scratch (group-128) when INT8 NAX is active, using
+/// `mla_pending` so MLA-only `q_lora` and `mla_v_width` are not billed on KDA layers; otherwise
+/// the A6 dense-once BF16 weight expansion budget.
 pub fn glm5AffinePrefillTransientBytes(config: *const model_mod.ModelConfig, rows: usize, pending: usize) !u64 {
     if (glm5_model.int8NaxEnabled()) {
         if (config.fp8_block128_trunk or rows < affine_int8_nax.MIN_M or pending == 0) return 0;
@@ -37,15 +38,29 @@ pub fn glm5AffinePrefillTransientBytes(config: *const model_mod.ModelConfig, row
         const q_lora: u64 = config.mla_q_lora_rank;
         const kda_width: u64 = @as(u64, config.linear_num_value_heads) * config.linear_value_head_dim;
         const mla_v_width: u64 = @as(u64, config.num_attention_heads) * config.mla_v_head_dim;
-        const attn_out_k = @max(kda_width, mla_v_width);
         const ffn_down_k = @max(@as(u64, config.intermediate_size), @as(u64, config.moe_intermediate_size));
-        // Per pending layer: shared attn input (x), MLA qr, attn out, shared FFN input (x), FFN down.
-        const per_layer = affine_int8_nax.scratchBytes(r, hidden) +|
-            affine_int8_nax.scratchBytes(r, q_lora) +|
-            affine_int8_nax.scratchBytes(r, attn_out_k) +|
-            affine_int8_nax.scratchBytes(r, hidden) +|
-            affine_int8_nax.scratchBytes(r, ffn_down_k);
-        return std.math.mul(u64, per_layer, pending);
+        // Common to every pending layer: shared attn input (x), shared FFN input (x), FFN down.
+        const common_per_layer = affine_int8_nax.scratchBytesForGroup(r, hidden, 128) +|
+            affine_int8_nax.scratchBytesForGroup(r, hidden, 128) +|
+            affine_int8_nax.scratchBytesForGroup(r, ffn_down_k, 128);
+        // MLA layer adds qr (q_lora) and mla o_proj (mla_v_width); KDA layer adds kda o_proj (kda_width).
+        const mla_extra = affine_int8_nax.scratchBytesForGroup(r, q_lora, 128) +|
+            affine_int8_nax.scratchBytesForGroup(r, mla_v_width, 128);
+        const kda_extra = affine_int8_nax.scratchBytesForGroup(r, kda_width, 128);
+        const p32 = std.math.cast(u32, pending) orelse return error.Overflow;
+        const mla_pending: u64 = if (p32 <= config.num_hidden_layers)
+            glmMlaLayersPending(config, p32)
+        else blk: {
+            var total: u64 = 0;
+            for (0..config.num_hidden_layers) |i| total += @intFromBool(!config.isLinearLayer(@intCast(i)));
+            break :blk total;
+        };
+        const kda_pending: u64 = pending - mla_pending;
+        const attn_extra: u64 = if (mla_extra >= kda_extra)
+            try std.math.add(u64, try std.math.mul(u64, mla_extra, mla_pending), try std.math.mul(u64, kda_extra, kda_pending))
+        else
+            try std.math.mul(u64, kda_extra, pending);
+        return try std.math.add(u64, try std.math.mul(u64, common_per_layer, pending), attn_extra);
     }
     return try @import("glm5_a6_dense_once.zig").transientBudget(rows, pending);
 }

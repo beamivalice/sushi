@@ -34,6 +34,7 @@ pub fn initGlm5(allocator: std.mem.Allocator, config: ModelConfig, weights: *con
     var request = try glm5_mod.Request.initServing(allocator, config.num_hidden_layers);
     errdefer request.deinit();
     var shell = try Trunk.initHost(allocator, config, s);
+    mdl.stampAffinePrefillProfile(&shell.config);
     shell.arch_state.glm5 = .{ .model = mdl, .request = request };
     shell.expert_stream = engine;
     return shell;

@@ -227,9 +227,10 @@ pub const Linear = union(enum) {
             const dt = mlx.mlx_array_dtype(x);
             if (dt != .bfloat16 and dt != .float16) break :blk;
 
-            var eligible: usize = 0;
-            var anchored: usize = 0;
-            var last_eligible: usize = 0;
+            var eligible_64: usize = 0;
+            var eligible_128: usize = 0;
+            var last_64: usize = 0;
+            var last_128: usize = 0;
             for (linears, 0..) |lin, idx| {
                 if (lin.* == .affine) {
                     const a = &lin.affine;
@@ -237,38 +238,56 @@ pub const Linear = union(enum) {
                     if (a.b.ctx != null and qp.mode == .affine and
                         affine_int8_nax.canMatmulQuantized(rows, xsh, dt, a.w, a.s, a.b, qp.bits, qp.group_size))
                     {
-                        eligible += 1;
-                        if (affine_int8_nax.takes(rows, qp.bits, qp.group_size)) anchored += 1;
-                        last_eligible = idx;
+                        if (qp.group_size == 128) {
+                            eligible_128 += 1;
+                            last_128 = idx;
+                        } else {
+                            eligible_64 += 1;
+                            last_64 = idx;
+                        }
                     }
                 }
             }
-            if (anchored == 0 or eligible < 2) break :blk;
+            if (eligible_64 < 2 and eligible_128 < 2) break :blk;
 
-            var qa_opt: ?affine_int8_nax.QuantizedActivation = (try affine_int8_nax.quantizeRows(ctx.s, x, false)) orelse break :blk;
-            defer if (qa_opt) |qa| qa.deinit();
+            var qa64_opt: ?affine_int8_nax.QuantizedActivation = null;
+            defer if (qa64_opt) |qa| qa.deinit();
+            var qa128_opt: ?affine_int8_nax.QuantizedActivation = null;
+            defer if (qa128_opt) |qa| qa.deinit();
+            var qa64_failed = false;
+            var qa128_failed = false;
 
             var done: usize = 0;
             errdefer for (outs[0..done]) |o| {
                 _ = mlx.mlx_array_free(o);
             };
             for (linears, outs, 0..) |lin, *out, idx| {
-                if (qa_opt) |qa| {
-                    if (lin.* == .affine) {
-                        const a = &lin.affine;
-                        const qp = try a.solve(ctx.config, @intCast(last));
-                        if (a.b.ctx != null and qp.mode == .affine and
-                            affine_int8_nax.canMatmulQuantized(rows, xsh, dt, a.w, a.s, a.b, qp.bits, qp.group_size))
+                if (lin.* == .affine) {
+                    const a = &lin.affine;
+                    const qp = a.solve(ctx.config, @intCast(last)) catch null;
+                    if (qp) |p| {
+                        const shared_gs = (p.group_size == 64 and eligible_64 >= 2) or (p.group_size == 128 and eligible_128 >= 2);
+                        if (shared_gs and a.b.ctx != null and p.mode == .affine and
+                            affine_int8_nax.canMatmulQuantized(rows, xsh, dt, a.w, a.s, a.b, p.bits, p.group_size))
                         {
-                            const iy = try affine_int8_nax.matmulQuantized(ctx.s, qa, xsh, a.w, a.s, a.b, qp.bits, qp.group_size);
-                            if (idx == last_eligible) {
-                                qa.deinit();
-                                qa_opt = null;
+                            const qa_slot: *?affine_int8_nax.QuantizedActivation = if (p.group_size == 128) &qa128_opt else &qa64_opt;
+                            const failed_slot: *bool = if (p.group_size == 128) &qa128_failed else &qa64_failed;
+                            const last_idx = if (p.group_size == 128) last_128 else last_64;
+                            if (qa_slot.* == null and !failed_slot.*) {
+                                qa_slot.* = try affine_int8_nax.quantizeRows(ctx.s, x, p.group_size, false);
+                                if (qa_slot.* == null) failed_slot.* = true;
                             }
-                            if (iy) |y| {
-                                out.* = y;
-                                done += 1;
-                                continue;
+                            if (qa_slot.*) |qa| {
+                                const iy = try affine_int8_nax.matmulQuantized(ctx.s, qa, xsh, a.w, a.s, a.b, p.bits, p.group_size);
+                                if (idx == last_idx) {
+                                    qa.deinit();
+                                    qa_slot.* = null;
+                                }
+                                if (iy) |y| {
+                                    out.* = y;
+                                    done += 1;
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -293,6 +312,10 @@ pub const Linear = union(enum) {
         kind: AffinePrefillKind = .none,
         in_dim: u64 = 0,
         out_dim: u64 = 0,
+        bits: u32 = 0,
+        group_size: u32 = 0,
+        is_f16: bool = false,
+        shared_int8_eligible: bool = false,
     };
 
     /// Classifies an affine linear for prefill scratch/dequant billing using the exact
@@ -309,12 +332,17 @@ pub const Linear = union(enum) {
         const in_dim: u64 = (@as(u64, @intCast(wsh[1])) * 32) / qp.bits;
         const k_cint = std.math.cast(c_int, in_dim) orelse return .{};
         const s_dt = mlx.mlx_array_dtype(a.s);
-        const int8_eligible = affine_int8_nax.covers(qp.bits, qp.group_size) and
+        const base_eligible = affine_int8_nax.covers(qp.bits, qp.group_size) and
             affine_int8_nax.weightEligibleFor(a.w, a.s, a.b, s_dt, qp.bits, qp.group_size, k_cint);
+        const int8_eligible = base_eligible and out_dim >= affine_int8_nax.MIN_UNSHARED_N;
         return .{
             .kind = if (int8_eligible) .int8_nax else .dq_fallback,
             .in_dim = in_dim,
             .out_dim = out_dim,
+            .bits = qp.bits,
+            .group_size = qp.group_size,
+            .is_f16 = s_dt == .float16,
+            .shared_int8_eligible = base_eligible and out_dim >= affine_int8_nax.MIN_SHARED_N,
         };
     }
 
@@ -339,7 +367,7 @@ pub const Linear = union(enum) {
                     },
                     .int8_nax => {
                         if (rows >= affine_int8_nax.MIN_M and affine_int8_nax.enabled() and nax_gate.verifyQmmNaxAvailable()) {
-                            break :blk affine_int8_nax.scratchBytes(rows, in);
+                            break :blk affine_int8_nax.scratchBytesForGroup(rows, in, info.group_size);
                         }
                     },
                     .dq_fallback => {},
@@ -814,12 +842,12 @@ test "linear: INT8 NAX affine scratchBytes bills only quantized activation scrat
     try testing.expect(try bitsEqual(s, decode_outs[0], direct_1a));
     try testing.expect(try bitsEqual(s, decode_outs[1], direct_1b));
 
-    // Mixed bits & group_size applyShared: (bits=8, gs=64) + (bits=8, gs=128) + (bits=5, gs=128)
-    // shares one QuantizedActivation across all three projections.
+    // Mixed bits & group_size applyShared: (bits=8, gs=64, N=512) + (bits=8, gs=128, N=64) + (bits=5, gs=128, N=192):
+    // the two gs=128 projections share one GS=128 QuantizedActivation while wide standalone gs=64 takes its own GS=64 path.
     var gs_lins: [3]Linear = undefined;
     var gs_arrays: [3][3]mlx.mlx_array = undefined;
     const specs = [_]struct { bits: u32, gs: u32, out: c_int }{
-        .{ .bits = 8, .gs = 64, .out = 128 },
+        .{ .bits = 8, .gs = 64, .out = 512 },
         .{ .bits = 8, .gs = 128, .out = 64 },
         .{ .bits = 5, .gs = 128, .out = 192 },
     };
@@ -841,11 +869,13 @@ test "linear: INT8 NAX affine scratchBytes bills only quantized activation scrat
 
     var mix_gs_outs: [3]mlx.mlx_array = undefined;
     const before_mix_gs = affine_int8_nax.engaged;
+    const before_mix_gs_q = affine_int8_nax.quant_calls;
     try Linear.applyShared(ctx, x, &.{ &gs_lins[0], &gs_lins[1], &gs_lins[2] }, &mix_gs_outs);
     defer for (mix_gs_outs) |o| {
         _ = mlx.mlx_array_free(o);
     };
     try testing.expectEqual(before_mix_gs + 3, affine_int8_nax.engaged);
+    try testing.expectEqual(before_mix_gs_q + 2, affine_int8_nax.quant_calls);
     for (&gs_lins, mix_gs_outs) |*gl, mo| {
         const ref_out = try gl.apply(ctx, x);
         defer _ = mlx.mlx_array_free(ref_out);
@@ -867,15 +897,25 @@ test "linear: INT8 NAX affine scratchBytes bills only quantized activation scrat
         try testing.expect(rel < 2.0e-2);
     }
 
-    // Pure gs=128 pair (anchored == 0) declines INT8 NAX cleanly without engaging quantizeRows.
+    // Pure gs=128 pair (even with narrow N=64/192 < MIN_UNSHARED_N) shares one GS=128 QuantizedActivation,
+    // while standalone apply on narrow N=192 declines INT8 NAX cleanly.
     {
+        const before_narrow = affine_int8_nax.engaged;
+        const narrow_direct = try gs_lins[2].apply(ctx, x);
+        defer _ = mlx.mlx_array_free(narrow_direct);
+        try testing.expectEqual(before_narrow, affine_int8_nax.engaged);
+
         var gs128_outs: [2]mlx.mlx_array = undefined;
         const before_gs128 = affine_int8_nax.engaged;
+        const before_gs128_q = affine_int8_nax.quant_calls;
         try Linear.applyShared(ctx, x, &.{ &gs_lins[1], &gs_lins[2] }, &gs128_outs);
         defer for (gs128_outs) |o| {
             _ = mlx.mlx_array_free(o);
         };
-        try testing.expectEqual(before_gs128, affine_int8_nax.engaged);
+        try testing.expectEqual(before_gs128 + 2, affine_int8_nax.engaged);
+        try testing.expectEqual(before_gs128_q + 1, affine_int8_nax.quant_calls);
+        try testing.expect(try bitsEqual(s, gs128_outs[0], mix_gs_outs[1]));
+        try testing.expect(try bitsEqual(s, gs128_outs[1], mix_gs_outs[2]));
     }
 
     // Eligible bf16-scale affine + ineligible float32-scale affine: eligible == 1 < 2, so applyShared
@@ -923,7 +963,7 @@ test "linear: INT8 NAX affine scratchBytes bills only quantized activation scrat
     }
 }
 
-test "linear: affinePrefillInfo classifies 4/6/8-bit gs=64, dq fallbacks, and non-eligible linears" {
+test "linear: affinePrefillInfo classifies {4,5,6,8}-bit gs={64,128}, narrow/uncovered dq fallbacks, and non-eligible linears" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0xAF10);
@@ -934,41 +974,55 @@ test "linear: affinePrefillInfo classifies 4/6/8-bit gs=64, dq fallbacks, and no
     const none = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(none);
 
-    for ([_]u32{ 4, 6, 8 }) |bits| {
-        const q = try quantizeTestAffine(rnd, 320, 256, bits, 64, s);
-        defer for (q) |a| {
-            _ = mlx.mlx_array_free(a);
-        };
-        const lin = try Linear.bind(&config, q[0], q[1], q[2]);
-        const hinted = lin.affinePrefillInfo(&config, 256);
-        try testing.expectEqual(Linear.AffinePrefillKind.int8_nax, hinted.kind);
-        try testing.expectEqual(@as(u64, 256), hinted.in_dim);
-        try testing.expectEqual(@as(u64, 320), hinted.out_dim);
+    for ([_]u32{ 64, 128 }) |gs| {
+        for ([_]u32{ 4, 5, 6, 8 }) |bits| {
+            const q = try quantizeTestAffine(rnd, 512, 256, bits, gs, s);
+            defer for (q) |a| {
+                _ = mlx.mlx_array_free(a);
+            };
+            const lin = try Linear.bind(&config, q[0], q[1], q[2]);
+            const hinted = lin.affinePrefillInfo(&config, 256);
+            try testing.expectEqual(Linear.AffinePrefillKind.int8_nax, hinted.kind);
+            try testing.expect(hinted.shared_int8_eligible);
+            try testing.expectEqual(@as(u64, 256), hinted.in_dim);
+            try testing.expectEqual(@as(u64, 512), hinted.out_dim);
+            try testing.expectEqual(bits, hinted.bits);
+            try testing.expectEqual(gs, hinted.group_size);
 
-        const lin_unhinted = try Linear.bind(&config, q[0], q[1], q[2]);
-        const unhinted = lin_unhinted.affinePrefillInfo(&config, null);
-        try testing.expectEqual(Linear.AffinePrefillKind.int8_nax, unhinted.kind);
-        try testing.expectEqual(@as(u64, 256), unhinted.in_dim);
-        try testing.expectEqual(@as(u64, 320), unhinted.out_dim);
+            const cfg_gs = ModelConfig{ .quant_bits = bits, .quant_group_size = gs };
+            const lin_unhinted = try Linear.bind(&cfg_gs, q[0], q[1], q[2]);
+            const unhinted = lin_unhinted.affinePrefillInfo(&cfg_gs, null);
+            try testing.expectEqual(Linear.AffinePrefillKind.int8_nax, unhinted.kind);
+            try testing.expectEqual(@as(u64, 256), unhinted.in_dim);
+            try testing.expectEqual(@as(u64, 512), unhinted.out_dim);
+            if (nax_gate.verifyQmmNaxAvailable()) {
+                try testing.expectEqual(
+                    affine_int8_nax.scratchBytesForGroup(2048, 256, gs),
+                    lin.scratchBytes(ctx, 2048, 256, 512),
+                );
+            }
+        }
     }
 
-    // 5-bit gs=64, 4-bit gs=128, and non-64-divisible K=160 gs=32 classify as dq_fallback.
-    const FallbackCase = struct { in_dim: c_int, bits: u32, gs: u32 };
+    // Narrow standalone (out_dim=320 < MIN_UNSHARED_N), uncovered 3-bit/gs=64, and gs=32 classify as dq_fallback.
+    const FallbackCase = struct { in_dim: c_int, out_dim: c_int, bits: u32, gs: u32, shared_ok: bool };
     for ([_]FallbackCase{
-        .{ .in_dim = 256, .bits = 5, .gs = 64 },
-        .{ .in_dim = 256, .bits = 4, .gs = 128 },
-        .{ .in_dim = 160, .bits = 4, .gs = 32 },
+        .{ .in_dim = 256, .out_dim = 320, .bits = 4, .gs = 64, .shared_ok = true },
+        .{ .in_dim = 256, .out_dim = 320, .bits = 5, .gs = 128, .shared_ok = true },
+        .{ .in_dim = 256, .out_dim = 512, .bits = 3, .gs = 64, .shared_ok = false },
+        .{ .in_dim = 160, .out_dim = 512, .bits = 4, .gs = 32, .shared_ok = false },
     }) |c| {
-        const q = try quantizeTestAffine(rnd, 320, c.in_dim, c.bits, c.gs, s);
+        const q = try quantizeTestAffine(rnd, c.out_dim, c.in_dim, c.bits, c.gs, s);
         defer for (q) |a| {
             _ = mlx.mlx_array_free(a);
         };
         const lin = try Linear.bind(&config, q[0], q[1], q[2]);
         const info = lin.affinePrefillInfo(&config, @intCast(c.in_dim));
         try testing.expectEqual(Linear.AffinePrefillKind.dq_fallback, info.kind);
+        try testing.expectEqual(c.shared_ok, info.shared_int8_eligible);
         try testing.expectEqual(@as(u64, @intCast(c.in_dim)), info.in_dim);
-        try testing.expectEqual(@as(u64, 320), info.out_dim);
-        try testing.expectEqual(pool(@as(u64, @intCast(c.in_dim)) * 320 * 2), lin.scratchBytes(ctx, 2048, @intCast(c.in_dim), 320));
+        try testing.expectEqual(@as(u64, @intCast(c.out_dim)), info.out_dim);
+        try testing.expectEqual(pool(@as(u64, @intCast(c.in_dim)) * @as(u64, @intCast(c.out_dim)) * 2), lin.scratchBytes(ctx, 2048, @intCast(c.in_dim), @intCast(c.out_dim)));
     }
 
     // Dense, absent, fp8_block, null-bias affine (legacy mxfp), and mxfp8 classify as none.

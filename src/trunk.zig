@@ -878,12 +878,14 @@ fn dimHint(v: u32) ?u32 {
 
 fn recordAffineLinear(config: *ModelConfig, lin: *const Linear, in_hint: ?u32) !void {
     const info = lin.affinePrefillInfo(config, in_hint);
+    if (info.shared_int8_eligible) {
+        config.affine_prefill.has_int8_dense = true;
+        config.affine_prefill.recordDenseSpec(info.is_f16, info.bits, info.group_size, info.out_dim % 64 == 0);
+        config.affine_prefill.recordDenseGs(info.group_size);
+        config.affine_prefill.max_int8_dense_in = @max(config.affine_prefill.max_int8_dense_in, info.in_dim);
+    }
     switch (info.kind) {
-        .none => {},
-        .int8_nax => {
-            config.affine_prefill.has_int8_dense = true;
-            config.affine_prefill.max_int8_dense_in = @max(config.affine_prefill.max_int8_dense_in, info.in_dim);
-        },
+        .none, .int8_nax => {},
         .dq_fallback => {
             config.affine_prefill.has_dq_fallback = true;
             config.affine_prefill.max_dq_weight_bytes = @max(
@@ -897,20 +899,26 @@ fn recordAffineLinear(config: *ModelConfig, lin: *const Linear, in_hint: ?u32) !
 fn recordAffineSwitch(
     config: *ModelConfig,
     w: mlx.mlx_array,
+    s: mlx.mlx_array,
     b: mlx.mlx_array,
     qp: layer_weights.QuantParams,
     in_hint: ?u32,
 ) void {
-    if (w.ctx == null or b.ctx == null or qp.mode != .affine or qp.bits == 0) return;
+    if (w.ctx == null or s.ctx == null or b.ctx == null or qp.mode != .affine or qp.bits == 0) return;
     if (trunk_stq.isStq(w)) return;
     const wsh = mlx.getShape(w);
     const in_dim: u64 = if (wsh.len >= 2) blk: {
         const w_cols = std.math.cast(u64, wsh[wsh.len - 1]) orelse break :blk @as(u64, in_hint orelse 0);
         break :blk (w_cols *| 32) / qp.bits;
     } else @as(u64, in_hint orelse 0);
-    if (@import("affine_int8_nax.zig").covers(qp.bits, qp.group_size) and in_dim > 0 and in_dim % 64 == 0) {
+    const s_dt = mlx.mlx_array_dtype(s);
+    const dt_ok = s_dt == .bfloat16 or s_dt == .float16;
+    if (dt_ok and @import("affine_int8_nax.zig").covers(qp.bits, qp.group_size) and in_dim > 0 and in_dim % qp.group_size == 0) {
         config.affine_prefill.has_int8_moe = true;
         config.affine_prefill.max_int8_moe_in = @max(config.affine_prefill.max_int8_moe_in, in_dim);
+        config.affine_prefill.recordMoeGs(qp.group_size);
+        const aligned_n = if (wsh.len == 3 and wsh[1] > 0) @mod(wsh[1], 64) == 0 else true;
+        config.affine_prefill.recordGatherSpec(s_dt == .float16, qp.bits, qp.group_size, aligned_n);
     } else {
         config.affine_prefill.has_dq_fallback = true;
     }
@@ -971,9 +979,9 @@ fn scanLayerLinears(config: *ModelConfig, lw: *const layer_weights.MoeLayerWeigh
                 if (mw.switch_qp) |qps| {
                     const expert_in = dimHint(if (config.expert_hidden != 0) config.expert_hidden else config.hidden_size);
                     const inter_in = dimHint(config.moe_intermediate_size);
-                    recordAffineSwitch(config, mw.switch_gate_w, mw.switch_gate_b, qps[0], expert_in);
-                    recordAffineSwitch(config, mw.switch_up_w, mw.switch_up_b, qps[1], expert_in);
-                    recordAffineSwitch(config, mw.switch_down_w, mw.switch_down_b, qps[2], inter_in);
+                    recordAffineSwitch(config, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, qps[0], expert_in);
+                    recordAffineSwitch(config, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, qps[1], expert_in);
+                    recordAffineSwitch(config, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, qps[2], inter_in);
                 }
             }
         },

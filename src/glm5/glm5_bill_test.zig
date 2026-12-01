@@ -355,6 +355,21 @@ test "GLM affine INT8 NAX transient bill replaces A6 dense-once at 2048 and cove
     try t.expectEqual(@as(u64, 0), int8_128);
     try t.expectEqual(a6_2048 - int8_2048, total_off_2048 - total_on_2048);
 
+    // Tightened MLA-pending billing uses gs=128 halved xs and charges MLA q_lora + mla_v only on mla_pending
+    // (1 of 2 pending layers on glm5_config.json), strictly below billing MLA on both pending layers.
+    affine_int8_nax.override = true;
+    const r: u64 = 2048;
+    const hidden: u64 = cfg.hidden_size;
+    const q_lora: u64 = cfg.mla_q_lora_rank;
+    const kda_width: u64 = @as(u64, cfg.linear_num_value_heads) * cfg.linear_value_head_dim;
+    const mla_v_width: u64 = @as(u64, cfg.num_attention_heads) * cfg.mla_v_head_dim;
+    const ffn_k: u64 = @max(@as(u64, cfg.intermediate_size), @as(u64, cfg.moe_intermediate_size));
+    const common = 2 * affine_int8_nax.scratchBytesForGroup(r, hidden, 128) + affine_int8_nax.scratchBytesForGroup(r, ffn_k, 128);
+    const mla_extra = affine_int8_nax.scratchBytesForGroup(r, q_lora, 128) + affine_int8_nax.scratchBytesForGroup(r, mla_v_width, 128);
+    const kda_extra = affine_int8_nax.scratchBytesForGroup(r, kda_width, 128);
+    try t.expectEqual(2 * common + mla_extra + kda_extra, int8_2048);
+    try t.expect(int8_2048 < 2 * (common + mla_extra));
+
     // FP8 trunk skips affine INT8 scratch; non-NAX GPU bills 0 for both arms.
     affine_int8_nax.override = true;
     var fp8_cfg = cfg;

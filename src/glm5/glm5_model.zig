@@ -151,7 +151,7 @@ pub const Linear = struct {
                         }
                     }
                     if (count >= 1) {
-                        if (try affine_int8_nax.quantizeRows(ops.s, x, false)) |qa| {
+                        if (try affine_int8_nax.quantizeRows(ops.s, x, 128, false)) |qa| {
                             defer qa.deinit();
                             for (linears, 0..) |lin, i| {
                                 if (i < 32 and (mask & (@as(u32, 1) << @intCast(i))) != 0) {
@@ -184,8 +184,8 @@ pub const Linear = struct {
                     if (mlx.streamIsGpu(ops.s) and x.ctx != null) {
                         const xs = mlx.getShape(x);
                         if (shapeRows(xs)) |rows| {
-                            if (rows >= affine_int8_nax.MIN_M and self.canUseInt8Nax(xs, mlx.mlx_array_dtype(x), rows)) {
-                                if (try affine_int8_nax.quantizeRows(ops.s, x, false)) |qa| {
+                            if (rows >= affine_int8_nax.MIN_M and self.output >= @as(c_int, @intCast(affine_int8_nax.MIN_UNSHARED_N)) and self.canUseInt8Nax(xs, mlx.mlx_array_dtype(x), rows)) {
+                                if (try affine_int8_nax.quantizeRows(ops.s, x, 128, false)) |qa| {
                                     defer qa.deinit();
                                     if (try affine_int8_nax.matmulQuantized(ops.s, qa, xs, self.w, self.scales, self.biases, @intCast(self.bits), 128)) |y| {
                                         return ops.own(y);
@@ -1404,7 +1404,7 @@ test "GLM affine INT8 NAX: prefill engages on A5/A6/A8 g128 with shared reuse an
     }
 
     const k: usize = 512;
-    const n: usize = 256;
+    const n: usize = 512;
     const m: c_int = @intCast(affine_int8_nax.MIN_M);
     for ([_]BoundKind{ .affine5, .affine6, .affine8 }) |kind| {
         var weights = model.Weights.init(std.testing.allocator);
@@ -1496,4 +1496,25 @@ test "GLM affine INT8 NAX: prefill engages on A5/A6/A8 g128 with shared reuse an
         try mlx.check(mlx.mlx_array_item_bool(&same, eq));
         try std.testing.expect(same);
     }
+
+    // Narrow standalone projection (N=256 < MIN_UNSHARED_N) declines INT8 NAX, while applyShared
+    // still amortizes one GS=128 quantization across narrow siblings.
+    var nw0 = model.Weights.init(std.testing.allocator);
+    defer nw0.deinit();
+    var nw1 = model.Weights.init(std.testing.allocator);
+    defer nw1.deinit();
+    try putKind(&nw0, .affine5, 256, k);
+    try putKind(&nw1, .affine8, 256, k);
+    const nlins = [_]Linear{
+        try Linear.load(&nw0, "p", @intCast(k)),
+        try Linear.load(&nw1, "p", @intCast(k)),
+    };
+    const eng_narrow = affine_int8_nax.engaged;
+    _ = try nlins[0].apply(&ops, x);
+    try std.testing.expectEqual(eng_narrow, affine_int8_nax.engaged);
+    var nshared: [2]Arr = undefined;
+    const q_narrow = affine_int8_nax.quant_calls;
+    try Linear.applyShared(&ops, x, &nlins, &nshared);
+    try std.testing.expectEqual(eng_narrow + 2, affine_int8_nax.engaged);
+    try std.testing.expectEqual(q_narrow + 1, affine_int8_nax.quant_calls);
 }
