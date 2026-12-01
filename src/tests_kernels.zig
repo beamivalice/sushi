@@ -37,10 +37,12 @@ test {
     _ = @import("verify_moe.zig");
     _ = @import("verify_qmm.zig");
     _ = @import("tensor/core.zig");
+    _ = @import("tensor/pass.zig");
+    _ = @import("tensor/pool.zig");
     _ = @import("tensor/kernel.zig");
     _ = @import("tensor/pipeline_cache.zig");
     _ = @import("tensor/pipeline_registry.zig");
     _ = @import("tensor/plan/fixed_ring.zig");
-    _ = @import("tensor/route.zig");
+    _ = @import("tensor/route_test.zig");
     _ = @import("tensor/stock.zig");
 }

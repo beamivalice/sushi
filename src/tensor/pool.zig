@@ -1,0 +1,515 @@
+//! Cooler size-class Metal buffer pool allocator: free lists, budget/eviction/trim,
+//! pool gate, cross-thread byte/peak counters, peak stack tracing, and test fault/poison hooks.
+//!
+//! Strictly acyclic leaf under `src/tensor/`: imports only `pool_class.zig`, `storage.zig`, and
+//! `pass.zig` inside `src/tensor/` and never imports `core.zig`, `route.zig`, `arena.zig`,
+//! `ops.zig`, `kernel.zig`, `matmul.zig`, `stock.zig`, or architecture folders.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const metal = @import("../metal.zig");
+const io_util = @import("../io_util.zig");
+const log = @import("../log.zig");
+const mlx = @import("../mlx.zig");
+const pool_class = @import("pool_class.zig");
+const storage = @import("storage.zig");
+const pass_mod = @import("pass.zig");
+
+const classes = pool_class.classes;
+const classOf = pool_class.classOf;
+const classBytes = pool_class.classBytes;
+const Error = storage.Error;
+const Stats = storage.Stats;
+const Store = storage.Store;
+const gpa = storage.gpa;
+const ExecEnv = pass_mod.ExecEnv;
+const RdmaState = pass_mod.RdmaState;
+const RdmaSync = pass_mod.RdmaSync;
+const Scheduler = pass_mod.Scheduler;
+
+/// Which high-water of the pool's bytes in use: the one the process's peak reading resets, or a forward phase's.
+pub const Peak = enum { process, phase };
+
+/// Past a load's seal its narrow phases run on the arena it planned (docs/bill_redesign.md, part 9): an ask of the
+/// pool outside a wide phase is one the plan missed. `.refuse` fails it by name; `.census` counts it and serves it, a
+/// diagnostic that lists what a plan still leaves on the pool.
+pub const PoolGate = enum { open, census, refuse };
+
+/// The cap as `uncapped` found it, and the pool buffers in use then.
+pub const Uncapped = struct { limit: ?u64 = null, in_use: u64 = 0 };
+
+/// What the pool refused last for its budget: the buffer wanted, what Metal held for the pool, what the tensors in use
+/// asked for, and the limit on the first of those. For the refusal's message.
+pub const RefusedBudget = struct {
+    wanted: u64 = 0,
+    held: u64 = 0,
+    asked: u64 = 0,
+    limit: u64 = 0,
+};
+
+/// A pool ask in use: its bytes and its caller's return addresses, innermost first, past the pool's own frames.
+pub const PeakAsk = struct { len: usize, at: [8]usize };
+
+/// TEST-ONLY fault injector state for pool allocations (`PoolOverBudget` sweeps).
+pub const FaultInjector = struct {
+    remaining: u64 = 0, // 0 = disarmed
+    every: bool = false,
+    asked: u64 = 0,
+
+    pub fn arm(self: *FaultInjector, sites: *mlx.FaultSites, k: u64) void {
+        self.remaining = k;
+        self.every = false;
+        sites.target = null;
+        sites.armed();
+    }
+
+    pub fn armEvery(self: *FaultInjector, sites: *mlx.FaultSites) void {
+        self.remaining = 0;
+        self.every = true;
+        sites.target = null;
+        sites.armed();
+    }
+
+    pub fn disarm(self: *FaultInjector, sites: *mlx.FaultSites) void {
+        self.remaining = 0;
+        self.every = false;
+        sites.disarmed();
+    }
+
+    pub fn armAt(self: *FaultInjector, sites: *mlx.FaultSites, p: mlx.FaultSites.SitePoint) void {
+        self.remaining = 0;
+        self.every = false;
+        sites.armAt(p);
+    }
+
+    pub fn armed(self: *const FaultInjector, sites: *const mlx.FaultSites) bool {
+        return self.remaining != 0 or self.every or sites.target != null;
+    }
+
+    pub fn count(self: *const FaultInjector) u64 {
+        return self.asked;
+    }
+
+    pub fn hit(self: *FaultInjector, sites: *mlx.FaultSites) bool {
+        self.asked += 1;
+        switch (sites.take()) {
+            .noted, .pass => return false,
+            .fail => return true,
+            .count => {},
+        }
+        if (self.every) return true;
+        if (self.remaining == 0) return false;
+        self.remaining -= 1;
+        return self.remaining == 0;
+    }
+};
+
+/// Cross-thread atomic mirrors of pool total/free/peak bytes plus optional stack-traced peak breakdown.
+pub const PeakTracker = struct {
+    /// `Stats.pool_bytes` and `pool_free` for a thread that is not the inference thread (`stats` is a plain read of
+    /// state it writes): stored where they change, a relaxed store each, so a launch takes no lock for them.
+    pool_total: std.atomic.Value(u64) = .init(0),
+    pool_unused: std.atomic.Value(u64) = .init(0),
+    pool_peaks: [2]std.atomic.Value(u64) = .{ .init(0), .init(0) },
+    held_peaks: [2]std.atomic.Value(u64) = .{ .init(0), .init(0) },
+    peak_trace_env: ?bool = null,
+    peak_live: std.AutoHashMapUnmanaged(usize, PeakAsk) = .empty,
+    peak_set: std.ArrayList(PeakAsk) = .empty,
+    peak_set_in_use: u64 = 0,
+
+    pub fn poolTotal(self: *const PeakTracker) u64 {
+        return self.pool_total.load(.monotonic);
+    }
+
+    pub fn poolFree(self: *const PeakTracker) u64 {
+        return self.pool_unused.load(.monotonic);
+    }
+
+    pub fn poolPeak(self: *const PeakTracker, which: Peak) u64 {
+        return self.pool_peaks[@backingInt(which)].load(.monotonic);
+    }
+
+    /// The high-water of what the pool holds, its free buffers included: what Metal counts against the device.
+    pub fn poolHeldPeak(self: *const PeakTracker, which: Peak) u64 {
+        return self.held_peaks[@backingInt(which)].load(.monotonic);
+    }
+
+    /// Both high-waters start again from now: in use, and held.
+    pub fn resetPoolPeak(self: *PeakTracker, which: Peak) void {
+        self.pool_peaks[@backingInt(which)].store(self.poolTotal() - self.poolFree(), .monotonic);
+        if (which == .process) {
+            self.peak_set.clearRetainingCapacity();
+            self.peak_set_in_use = self.poolTotal() - self.poolFree();
+        }
+        self.held_peaks[@backingInt(which)].store(self.poolTotal(), .monotonic);
+    }
+
+    pub fn publishPool(self: *PeakTracker, stats: *const Stats) void {
+        self.pool_total.store(stats.pool_bytes, .monotonic);
+        self.pool_unused.store(stats.pool_free, .monotonic);
+        const in_use = stats.pool_bytes - stats.pool_free;
+        for (&self.pool_peaks) |*peak| if (in_use > peak.load(.monotonic)) peak.store(in_use, .monotonic);
+        for (&self.held_peaks) |*peak| if (stats.pool_bytes > peak.load(.monotonic)) peak.store(stats.pool_bytes, .monotonic);
+    }
+
+    pub fn peakTraceOn(self: *PeakTracker, hook: ?bool) bool {
+        return hook orelse io_util.diagEnvOnCached(&self.peak_trace_env, "SUSHI_ENGINE_POOL_PEAK_TRACE");
+    }
+
+    /// The asks in use when the pool was fullest since the process peak's last reset.
+    pub fn peakTrace(self: *const PeakTracker) []const PeakAsk {
+        return self.peak_set.items;
+    }
+
+    pub fn removeLive(self: *PeakTracker, hook: ?bool, store: *const Store) void {
+        if (self.peakTraceOn(hook)) _ = self.peak_live.remove(@intFromPtr(store));
+    }
+
+    pub noinline fn tracePoolAsk(self: *PeakTracker, store: *const Store, in_use: u64) void {
+        var ask: PeakAsk = .{ .len = store.len, .at = @splat(0) };
+        var addrs: [ask.at.len + 2]usize = undefined;
+        const all = std.debug.captureCurrentStackTrace(.{}, &addrs).return_addresses;
+        // This frame and `poolStore`'s.
+        if (all.len > 2) for (all[2..], 0..) |r, i| {
+            ask.at[i] = r;
+        };
+        self.peak_live.put(gpa, @intFromPtr(store), ask) catch return;
+        if (in_use <= self.peak_set_in_use) return;
+        self.peak_set_in_use = in_use;
+        self.peak_set.clearRetainingCapacity();
+        var it = self.peak_live.valueIterator();
+        while (it.next()) |v| self.peak_set.append(gpa, v.*) catch return;
+    }
+
+    /// Debug lines for the trace: the asks in use at the pool's fullest, by call site, largest first; nothing while the
+    /// switch is off.
+    pub fn logPoolPeakTrace(self: *PeakTracker, hook: ?bool) void {
+        if (!self.peakTraceOn(hook)) return;
+        var sites: std.AutoArrayHashMapUnmanaged([8]usize, struct { bytes: u64, n: u64 }) = .empty;
+        defer sites.deinit(gpa);
+        var total: u64 = 0;
+        for (self.peak_set.items) |ask| {
+            const g = sites.getOrPut(gpa, ask.at) catch return;
+            if (!g.found_existing) g.value_ptr.* = .{ .bytes = 0, .n = 0 };
+            g.value_ptr.bytes += ask.len;
+            g.value_ptr.n += 1;
+            total += ask.len;
+        }
+        const Order = struct {
+            v: []const @TypeOf(sites.values()[0]),
+            pub fn lessThan(o: @This(), a: usize, b: usize) bool {
+                return o.v[a].bytes > o.v[b].bytes;
+            }
+        };
+        sites.sort(Order{ .v = sites.values() });
+        log.debug("[engine-peak] {d} MB asked by {d} tensors at the pool's fullest ({d} MB in use), {d} call sites\n", .{ total >> 20, self.peak_set.items.len, self.peak_set_in_use >> 20, sites.count() });
+        for (sites.keys(), sites.values()) |at, v| {
+            log.debug("[engine-peak] {d} KB in {d} tensors from:\n", .{ v.bytes >> 10, v.n });
+            var addrs = at;
+            const n = std.mem.indexOfScalar(usize, &addrs, 0) orelse addrs.len;
+            std.debug.dumpStackTrace(&.{ .return_addresses = addrs[0..n], .skipped = .unknown });
+        }
+    }
+};
+
+pub const Pool = struct {
+    free: [classes]std.ArrayList(*Store) = @splat(.empty),
+    /// The most `pool_bytes` may be (`budget`); null before the first budget.
+    pool_limit: ?u64 = null,
+    /// Whether an ask outside a wide phase may reach the pool (`closePool`), and how many wide phases are open.
+    pool_gate: PoolGate = .open,
+    wide: u32 = 0,
+
+    pub fn gateAsk(self: *const Pool, len: usize, stats: *Stats) Error!void {
+        if (self.pool_gate == .open or self.wide > 0) return;
+        stats.closed_asks += 1;
+        stats.closed_ask_bytes += len;
+        if (self.pool_gate == .refuse) return error.PoolClosed;
+    }
+
+    /// Writes `b` over every free buffer, every pass having run. The bytes written.
+    pub fn poisonFree(self: *Pool, b: u8, sched: *Scheduler, env: ExecEnv) usize {
+        sched.syncState(env) catch return 0;
+        env.take_back_fn();
+        var n: usize = 0;
+        for (&self.free, 0..) |*list, class| for (list.items) |store| {
+            @memset(store.ptr[0..classBytes(class)], b);
+            n += classBytes(class);
+        };
+        return n;
+    }
+
+    pub fn poisonHandOut(
+        byte: ?u8,
+        skipped: *u64,
+        sched: *Scheduler,
+        env: ExecEnv,
+        store: *Store,
+        bytes: usize,
+    ) Error!void {
+        const b = byte orelse return;
+        if (store.seq > sched.done and store.seq < sched.seq) try sched.waitFor(store.seq, env);
+        const rseq = @max(store.rdma_read_seq, store.rdma_write_seq);
+        if (rseq > 0) if (env.rdma_cfg) |rs| try rs.wait_fn(rs.ctx, rseq);
+        if (store.seq <= sched.done) @memset(store.ptr[0..bytes], b) else skipped.* += 1;
+    }
+
+    /// A store of at least `len` bytes from the pool, never one the open pass binds. `for_host` asks for one no
+    /// submitted pass still binds either, since the host is about to write it. A new buffer stays inside the budget:
+    /// free buffers go to make room, and with none left the op is refused.
+    pub fn poolStore(
+        self: *Pool,
+        len: usize,
+        for_host: bool,
+        sched: *Scheduler,
+        env: ExecEnv,
+        peaks: *PeakTracker,
+        peak_trace_hook: ?bool,
+        refused_budget: *RefusedBudget,
+        pool_refusals: *u64,
+        fault_inj: *FaultInjector,
+        fault_sites: *mlx.FaultSites,
+        poison_byte: ?u8,
+        poison_skipped: *u64,
+    ) Error!*Store {
+        env.take_back_fn();
+        if (comptime builtin.is_test) if (fault_inj.hit(fault_sites)) {
+            pool_refusals.* += 1;
+            return error.PoolOverBudget;
+        };
+        const class = classOf(len);
+        if (class >= classes) return error.TensorShape;
+        const bytes = classBytes(class);
+        const list = &self.free[class];
+        var at = list.items.len;
+        while (at > 0) {
+            at -= 1;
+            const store = list.items[at];
+            const rseq = @max(store.rdma_read_seq, store.rdma_write_seq);
+            if (for_host and store.seq > sched.done) continue;
+            if (for_host and rseq > 0 and rseq > RdmaState.doneCached(env.rdma_cfg)) continue;
+            // A buffer the open pass already binds would make its next dispatch wait for the ones before it.
+            if (store.seq == sched.seq and sched.pass != null) continue;
+            if (comptime builtin.is_test) try poisonHandOut(poison_byte, poison_skipped, sched, env, store, bytes);
+            _ = list.swapRemove(at);
+            if (!for_host and rseq > sched.rdma.gpu_waited_rdma and rseq > RdmaState.doneCached(env.rdma_cfg)) {
+                sched.rdma.pass_wait_rdma = @max(sched.rdma.pass_wait_rdma, rseq);
+            }
+            store.refs = 1;
+            store.len = len;
+            store.known_zero = false;
+            store.rdma_read_seq = 0;
+            store.rdma_write_seq = 0;
+            env.stats.pool_free -= bytes;
+            env.stats.pool_asked += len;
+            if (peaks.peakTraceOn(peak_trace_hook)) peaks.tracePoolAsk(store, env.stats.pool_bytes - env.stats.pool_free);
+            peaks.publishPool(env.stats);
+            return store;
+        }
+        if (self.pool_limit) |limit| {
+            // A buffer larger than the cap fits under no trim: an empty pool would otherwise let it through.
+            if (bytes > limit or !try self.trimTo(limit - bytes, sched, env, peaks)) {
+                refused_budget.* = .{ .wanted = bytes, .held = env.stats.pool_bytes, .asked = env.stats.pool_asked, .limit = limit };
+                pool_refusals.* += 1;
+                return error.PoolOverBudget;
+            }
+        }
+        const buffer = try env.dev.alloc(bytes);
+        errdefer buffer.release();
+        const store = gpa.create(Store) catch return error.OutOfMemory;
+        store.* = .{ .buffer = buffer, .at = 0, .ptr = buffer.bytes().ptr, .len = len, .origin = .{ .pool = @intCast(class) }, .known_zero = true };
+        if (comptime builtin.is_test) if (poison_byte) |b| {
+            @memset(store.ptr[0..bytes], b);
+            store.known_zero = false;
+        };
+        env.stats.pool_bytes += bytes;
+        env.stats.pool_asked += len;
+        if (peaks.peakTraceOn(peak_trace_hook)) peaks.tracePoolAsk(store, env.stats.pool_bytes - env.stats.pool_free);
+        peaks.publishPool(env.stats);
+        return store;
+    }
+
+    /// Releases free buffers until the pool holds at most `bytes`, waiting for the passes that still bind some when
+    /// the idle ones are not enough, the open one too where no dispatch is between its binds. False when the buffers in
+    /// use hold more, or those a dispatch being bound still pins.
+    pub fn trimTo(self: *Pool, bytes: u64, sched: *Scheduler, env: ExecEnv, peaks: *PeakTracker) Error!bool {
+        if (env.stats.pool_bytes <= bytes) return true;
+        if (self.evict(bytes, sched, env.rdma_cfg, env.stats, peaks)) return true;
+        // Only the passes that free enough: the ones after them keep the GPU busy while the host goes on.
+        try sched.waitFor(try self.pendingFrees(bytes, sched, env.stats) orelse sched.seq - 1, env);
+        if (self.evict(bytes, sched, env.rdma_cfg, env.stats, peaks)) return true;
+        if (sched.pass == null or sched.next_in.count() != 0 or sched.next_out.count() != 0) return false;
+        try sched.waitFor(sched.seq, env);
+        return self.evict(bytes, sched, env.rdma_cfg, env.stats, peaks);
+    }
+
+    /// The committed pass whose end lets `evict` bring the pool to `bytes`, from the free buffers passes still bind.
+    fn pendingFrees(self: *const Pool, bytes: u64, sched: *const Scheduler, stats: *const Stats) Error!?u64 {
+        var pending: std.ArrayList([2]u64) = .empty;
+        defer pending.deinit(gpa);
+        for (self.free, 0..) |list, class| for (list.items) |store| {
+            if (store.seq > sched.done and store.seq < sched.seq)
+                pending.append(gpa, .{ store.seq, classBytes(class) }) catch return error.OutOfMemory;
+        };
+        return passFreeing(pending.items, stats.pool_bytes, bytes);
+    }
+
+    /// Of free buffers `pending` (the last pass that binds each, its bytes), the oldest pass after whose end releasing
+    /// them brings `held` to `bytes`; null when all of them do not.
+    pub fn passFreeing(pending: [][2]u64, held: u64, bytes: u64) ?u64 {
+        std.mem.sort([2]u64, pending, {}, struct {
+            fn lt(_: void, a: [2]u64, b: [2]u64) bool {
+                return a[0] < b[0];
+            }
+        }.lt);
+        var left = held;
+        for (pending) |p| {
+            left -|= p[1];
+            if (left <= bytes) return p[0];
+        }
+        return null;
+    }
+
+    /// The largest first; a buffer a pass has yet to run over stays.
+    pub fn evict(self: *Pool, bytes: u64, sched: *Scheduler, rdma_cfg: ?RdmaSync, stats: *Stats, peaks: *PeakTracker) bool {
+        var class: usize = classes;
+        while (stats.pool_bytes > bytes and class > 0) {
+            class -= 1;
+            const list = &self.free[class];
+            var at = list.items.len;
+            while (at > 0 and stats.pool_bytes > bytes) {
+                at -= 1;
+                const store = list.items[at];
+                if (store.seq > sched.done) continue;
+                const rseq = @max(store.rdma_read_seq, store.rdma_write_seq);
+                if (rseq > 0 and rseq > RdmaState.doneCached(rdma_cfg)) continue;
+                _ = list.swapRemove(at);
+                _ = sched.writers.remove(store);
+                store.buffer.release();
+                gpa.destroy(store);
+                stats.pool_bytes -= classBytes(class);
+                stats.pool_free -= classBytes(class);
+                stats.pool_evictions += 1;
+            }
+        }
+        metal.commitResident();
+        peaks.publishPool(stats);
+        return stats.pool_bytes <= bytes;
+    }
+
+    pub fn dropPoolStore(
+        self: *Pool,
+        store: *Store,
+        class: u16,
+        sched: *Scheduler,
+        env: ExecEnv,
+        peaks: *PeakTracker,
+        peak_trace_hook: ?bool,
+        free_cap: ?u64,
+    ) void {
+        peaks.removeLive(peak_trace_hook, store);
+        env.stats.pool_asked -= store.len;
+        if (self.free[class].append(gpa, store)) |_| {
+            env.stats.pool_free += classBytes(class);
+            if (store.seq == sched.seq and sched.pass != null) sched.pass_freed += classBytes(class);
+            if (free_cap) |cap| if (env.stats.pool_free > cap) {
+                _ = self.evict(env.stats.pool_bytes - (env.stats.pool_free - cap), sched, env.rdma_cfg, env.stats, peaks);
+            };
+        } else |_| {
+            // No room to keep it: it goes once the passes that bind it have run.
+            if (store.seq > sched.done) sched.waitFor(store.seq, env) catch {};
+            const rseq = @max(store.rdma_read_seq, store.rdma_write_seq);
+            if (rseq > 0) if (env.rdma_cfg) |rs| rs.wait_fn(rs.ctx, rseq) catch {};
+            _ = sched.writers.remove(store);
+            store.buffer.release();
+            env.stats.pool_bytes -= classBytes(class);
+            gpa.destroy(store);
+        }
+        peaks.publishPool(env.stats);
+    }
+
+    /// Releases every free buffer no pass still binds; the budget stays as it was.
+    pub fn trim(self: *Pool, sched: *Scheduler, rdma_cfg: ?RdmaSync, stats: *Stats, peaks: *PeakTracker, take_back_fn: *const fn () void) void {
+        take_back_fn();
+        const limit = self.pool_limit;
+        _ = self.evict(0, sched, rdma_cfg, stats, peaks);
+        self.pool_limit = limit;
+    }
+
+    /// From here Metal holds at most `bytes` for the pool beyond the buffers of the tensors in use, free buffers and the
+    /// size rounding of what is made from here included: a forward's cap, installed as it begins. Free buffers past it
+    /// go now.
+    pub fn budget(self: *Pool, bytes: u64, sched: *Scheduler, env: ExecEnv, peaks: *PeakTracker) Error!void {
+        env.take_back_fn();
+        self.pool_limit = (env.stats.pool_bytes - env.stats.pool_free) +| bytes;
+        _ = try self.trimTo(self.pool_limit.?, sched, env, peaks);
+    }
+
+    /// The cap rises by the buffers that tensors of these `lens` bytes take from the pool.
+    pub fn room(self: *Pool, lens: []const usize) void {
+        const limit = self.pool_limit orelse return;
+        var bytes: u64 = 0;
+        for (lens) |len| {
+            if (len > 0) {
+                const class = classOf(len);
+                if (class < classes) bytes += classBytes(class);
+            }
+        }
+        self.pool_limit = limit +| bytes;
+    }
+
+    /// No cap from here until `capped`.
+    pub fn uncapped(self: *Pool, stats: *const Stats, take_back_fn: *const fn () void) Uncapped {
+        take_back_fn();
+        const was: Uncapped = .{ .limit = self.pool_limit, .in_use = stats.pool_bytes - stats.pool_free };
+        self.pool_limit = null;
+        return was;
+    }
+
+    /// The cap `uncapped` lifted, raised by the buffers that came into use since; free buffers past it go.
+    pub fn capped(self: *Pool, was: Uncapped, sched: *Scheduler, rdma_cfg: ?RdmaSync, stats: *Stats, peaks: *PeakTracker, take_back_fn: *const fn () void) void {
+        const limit = was.limit orelse return;
+        take_back_fn();
+        self.pool_limit = limit +| ((stats.pool_bytes - stats.pool_free) -| was.in_use);
+        _ = self.evict(self.pool_limit.?, sched, rdma_cfg, stats, peaks);
+    }
+};
+
+test "a trim waits for the oldest pass whose end frees enough, not for every pass in flight" {
+    const t = std.testing;
+    // Free buffers as (the last pass that binds each, its bytes), in no order.
+    var pending = [_][2]u64{ .{ 7, 200 }, .{ 3, 50 }, .{ 5, 100 }, .{ 3, 25 } };
+    try t.expectEqual(@as(?u64, 3), Pool.passFreeing(&pending, 1000, 925));
+    try t.expectEqual(@as(?u64, 5), Pool.passFreeing(&pending, 1000, 850));
+    try t.expectEqual(@as(?u64, 7), Pool.passFreeing(&pending, 1000, 625));
+    try t.expectEqual(@as(?u64, null), Pool.passFreeing(&pending, 1000, 600));
+    try t.expectEqual(@as(?u64, null), Pool.passFreeing(pending[0..0], 1000, 900));
+}
+
+test "a pool buffer is whole pages and under a sixteenth larger than what was asked" {
+    const t = std.testing;
+    var len: usize = 1;
+    var last: usize = 0;
+    while (len < 1 << 34) : (len += len / 7 + 4097) {
+        const bytes = classBytes(classOf(len));
+        try t.expect(bytes >= len and bytes >= last);
+        try t.expectEqual(@as(usize, 0), bytes % pool_class.page_bytes);
+        try t.expect(bytes - len < pool_class.page_bytes or (bytes - len) * 16 < len);
+        // The class of its own size: a returned buffer is found again.
+        try t.expectEqual(classOf(len), classOf(bytes));
+        last = bytes;
+    }
+    try t.expectEqual(@as(usize, pool_class.page_bytes), classBytes(classOf(1)));
+    try t.expectEqual(@as(usize, 17 * pool_class.page_bytes), classBytes(classOf(16 * pool_class.page_bytes + 1)));
+}
+
+test "core: pool_class handles zero and near-max sizes without underflow or overflow" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 0), pool_class.classOf(0));
+    try t.expectEqual(@as(usize, 0), pool_class.poolBytes(0));
+    try t.expectEqual(@as(usize, 0), pool_class.classOf(1));
+    try t.expectEqual(@as(usize, 0), pool_class.classOf(pool_class.page_bytes));
+    try t.expectEqual(@as(usize, 1), pool_class.classOf(pool_class.page_bytes + 1));
+    try t.expect(pool_class.classOf(std.math.maxInt(usize)) >= pool_class.classes);
+    try t.expectEqual(std.math.maxInt(usize), pool_class.poolBytes(std.math.maxInt(usize)));
+}

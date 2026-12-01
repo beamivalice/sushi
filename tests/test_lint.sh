@@ -1319,6 +1319,73 @@ printf '%s\n' 'const g = @import("generate.zig");' 'const mp = @import("mtp_poli
 printf '%s\n' 'const st = @import("../spec_types.zig");' 'pub fn ok() void { _ = st; }' > "$TMP/t/src/arch/drafter.zig"
 expect_green "valid downward generate/sampler/mtp/prefill_job DAG imports"
 
+# rule tensor-leaf-import
+tree
+mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'const core = @import("core.zig");' 'pub fn f() void { _ = core; }' > "$TMP/t/src/tensor/storage.zig"
+expect_red "tensor storage leaf import of core.zig" 'src/tensor/storage.zig:1:14 \[tensor-leaf-import\] -: forbidden leaf @import("core.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'const route = @import("route.zig");' 'pub fn f() void { _ = route; }' > "$TMP/t/src/tensor/pass.zig"
+expect_red "tensor pass leaf import of route.zig" 'src/tensor/pass.zig:1:15 \[tensor-leaf-import\] -: forbidden leaf @import("route.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'const pass_mod = @import("pass.zig");' 'pub fn f() void { _ = pass_mod; }' > "$TMP/t/src/tensor/storage.zig"
+expect_red "tensor storage reverse-tier import of pass.zig" 'src/tensor/storage.zig:1:18 \[tensor-leaf-import\] -: forbidden leaf @import("pass.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'const storage = @import("storage.zig");' 'pub fn f() void { _ = storage; }' > "$TMP/t/src/tensor/pool_class.zig"
+expect_red "tensor pool_class import of storage.zig" 'src/tensor/pool_class.zig:1:17 \[tensor-leaf-import\] -: forbidden leaf @import("storage.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'const arena = @import("arena.zig");' 'pub fn f() void { _ = arena; }' > "$TMP/t/src/tensor/pool.zig"
+expect_red "tensor pool lateral import of arena.zig" 'src/tensor/pool.zig:1:15 \[tensor-leaf-import\] -: forbidden leaf @import("arena.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'const pool = @import("pool.zig");' 'pub fn f() void { _ = pool; }' > "$TMP/t/src/tensor/arena.zig"
+expect_red "tensor arena lateral import of pool.zig" 'src/tensor/arena.zig:1:14 \[tensor-leaf-import\] -: forbidden leaf @import("pool.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'const plan_api = @import("plan/plan_api.zig");' 'pub fn f() void { _ = plan_api; }' > "$TMP/t/src/tensor/arena.zig"
+expect_red "tensor arena upward import of plan/plan_api.zig" 'src/tensor/arena.zig:1:18 \[tensor-leaf-import\] -: forbidden leaf @import("plan/plan_api.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'const m = @import("../dsv41/dsv41_plan.zig");' 'pub fn f() void { _ = m; }' > "$TMP/t/src/tensor/pool.zig"
+expect_red "tensor pool import of concrete arch folder" 'src/tensor/pool.zig:1:11 \[tensor-leaf-import\] -: forbidden leaf @import("../dsv41/dsv41_plan.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'test "root" {' '    _ = @import("tensor/pass.zig");' '}' > "$TMP/t/src/tests.zig"
+printf '%s\n' 'test "bad" {' '    _ = @import("../mlx.zig");' '}' > "$TMP/t/src/tensor/pass.zig"
+expect_red "tensor pass test import of ../mlx.zig" 'src/tensor/pass.zig:2:9 \[tensor-leaf-import\] bad: forbidden leaf @import("../mlx.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'const mm = @import("../metal_mlx.zig");' 'pub fn f() void { _ = mm; }' > "$TMP/t/src/tensor/pass.zig"
+expect_red "tensor pass transitive MLX import of ../metal_mlx.zig" 'src/tensor/pass.zig:1:12 \[tensor-leaf-import\] -: forbidden leaf @import("../metal_mlx.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'const mm = @import("../metal_mlx.zig");' 'pub fn f() void { _ = mm; }' > "$TMP/t/src/tensor/arena.zig"
+expect_red "tensor arena transitive MLX import of ../metal_mlx.zig" 'src/tensor/arena.zig:1:12 \[tensor-leaf-import\] -: forbidden leaf @import("../metal_mlx.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'const std = @import("std");' 'pub fn ok() usize { return @sizeOf(std.mem.Allocator); }' > "$TMP/t/src/tensor/pool_class.zig"
+printf '%s\n' 'const pc = @import("pool_class.zig");' 'const pt = @import("plan/plan_trace.zig");' 'const mm = @import("../metal_mlx.zig");' 'const mlx = @import("../mlx.zig");' 'pub fn ok() void { _ = pc; _ = pt; _ = mm; _ = mlx; }' > "$TMP/t/src/tensor/storage.zig"
+printf '%s\n' 'const storage = @import("storage.zig");' 'const metal = @import("../metal.zig");' 'pub fn ok() void { _ = storage; _ = metal; }' > "$TMP/t/src/tensor/pass.zig"
+printf '%s\n' 'const pass_mod = @import("pass.zig");' 'const mlx = @import("../mlx.zig");' 'pub fn ok() void { _ = pass_mod; _ = mlx; }' > "$TMP/t/src/tensor/pool.zig"
+printf '%s\n' 'const pass_mod = @import("pass.zig");' 'const pr = @import("plan/plan_region.zig");' 'pub fn ok() void { _ = pass_mod; _ = pr; }' > "$TMP/t/src/tensor/arena.zig"
+printf '%s\n' 'const core = @import("core.zig");' 'pub fn ok() void { _ = core; }' > "$TMP/t/src/tensor/ops.zig"
+expect_green "valid acyclic tensor core leaf imports and non-leaf tensor import of core.zig"
+
 # the allowlist
 tree
 printf '%s\n' 'const S = struct { x: u32 };' 'fn handleOf(s: *S) *S { return s; }' 'fn f(self: *const S) *S {' \

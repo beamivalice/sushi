@@ -1,0 +1,856 @@
+//! Cooler tensor buffer, mapped/slab storage, MLX import/lend queue, and core tensor/store types.
+//!
+//! Strictly acyclic leaf under `src/tensor/`: never imports `core.zig`, `route.zig`, `ops.zig`,
+//! `kernel.zig`, `matmul.zig`, `stock.zig`, `pool.zig`, `arena.zig`, `pass.zig`, or architecture folders.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const metal = @import("../metal.zig");
+const metal_mlx = @import("../metal_mlx.zig");
+const mlx = @import("../mlx.zig");
+const plan_trace = @import("plan/plan_trace.zig");
+const pool_class = @import("pool_class.zig");
+
+pub const max_dims = 8;
+pub const Dtype = mlx.mlx_dtype;
+pub const phases = 6;
+pub const page_bytes = pool_class.page_bytes;
+
+/// Words of the counter page (`counterPage`): the first `counter_words` are counters, the rest a counted launch's
+/// scratch.
+pub const counter_page_words = 8192;
+pub const counter_words = 256;
+
+pub const Error = metal.Error || error{
+    OutOfMemory,
+    MlxError,
+    NotEvaluated,
+    NotRowContiguous,
+    TensorShape,
+    TensorDtype,
+    TensorUnsupported,
+    TensorNull,
+    MlxAtRest,
+    PoolOverBudget,
+    ReadsFillingSlab,
+    EnvUnparsed,
+    DryReadback,
+    DryHostWrite,
+    DryStore,
+    PlanNeedsLease,
+    PlanEscape,
+    PoolClosed,
+    WideFull,
+};
+
+/// Sink for recording the human-readable restriction behind a refused operation.
+pub const Refusal = struct {
+    why: *?[]const u8,
+
+    pub fn refusing(self: Refusal, text: []const u8, e: Error) Error {
+        self.why.* = text;
+        return e;
+    }
+};
+
+/// A shape built a piece at a time: past `max_dims` axes a piece is `TensorShape`, never a write past the buffer.
+pub const Dims = struct {
+    buf: [max_dims]c_int = undefined,
+    len: usize = 0,
+
+    pub fn of(dims: []const c_int) Error!Dims {
+        var d: Dims = .{};
+        try d.appendSlice(dims);
+        return d;
+    }
+
+    pub fn append(self: *Dims, d: c_int) Error!void {
+        if (self.len == max_dims) return error.TensorShape;
+        self.buf[self.len] = d;
+        self.len += 1;
+    }
+
+    pub fn appendSlice(self: *Dims, ds: []const c_int) Error!void {
+        if (ds.len > max_dims - self.len) return error.TensorShape;
+        @memcpy(self.buf[self.len..][0..ds.len], ds);
+        self.len += ds.len;
+    }
+
+    pub fn slice(self: *const Dims) []const c_int {
+        return self.buf[0..self.len];
+    }
+};
+
+pub fn itemSize(d: Dtype) usize {
+    return switch (d) {
+        .bool_, .uint8, .int8 => 1,
+        .uint16, .int16, .float16, .bfloat16 => 2,
+        .uint32, .int32, .float32 => 4,
+        .uint64, .int64, .float64, .complex64 => 8,
+    };
+}
+
+/// Opaque handle to an arena owner (`arena.Arena`) so `Store.Origin.arena` stays strictly acyclic with `arena.zig`.
+pub const ArenaHandle = opaque {};
+
+pub const Range = struct { ptr: usize, len: usize };
+
+/// Gives back a mapping the engine wrapped. Called once, on the inference thread.
+pub const MappedRelease = *const fn (?*anyopaque) callconv(.c) void;
+
+/// A shared page-aligned mapping wrapped ONCE as a single `metal.Buffer`, backing many sub-allocated
+/// weight tensors (`wrapMappedSlice` / `moveToMappedSlice`) without per-tensor `MTLBuffer` creation.
+/// Created with `refs = 1` for the builder; each sub-allocated `Store` retains one reference until
+/// its last GPU pass finishes and `freeAlias` calls `releaseMappedSlab`.
+pub const MappedSlab = struct {
+    buffer: metal.Buffer,
+    ptr: [*]u8,
+    len: usize,
+    payload: ?*anyopaque,
+    release_fn: MappedRelease,
+    refs: std.atomic.Value(usize) = .init(1),
+};
+
+/// The bytes a tensor's data lives in. A view shares its base's store.
+pub const Store = struct {
+    buffer: metal.Buffer,
+    /// Where the data starts in `buffer`, and the host address of that byte.
+    at: usize,
+    ptr: [*]u8,
+    len: usize,
+    refs: u32 = 1,
+    /// Active MLX arrays holding this store via `lend`, decremented on `twinGone`.
+    lent: std.atomic.Value(u32) = .init(0),
+    /// The last pass that binds it. The host touches the bytes only once that pass has run.
+    seq: u64 = 0,
+    origin: Origin,
+    /// The recording that asked for it (`Recording.gen`, 0 for none) and its ask there.
+    plan_gen: u32 = 0,
+    plan_ref: plan_trace.Ref = 0,
+    /// The recording one of whose dispatches wrote it: a host read of it then reads that execution's GPU work (D10).
+    wrote_gen: u32 = 0,
+    /// A dry recording's dispatch wrote it, dropped: its bytes are not the ones its tensors say, so no real dispatch or
+    /// host read takes it again until it is freed (the counter page, which every launch leaves zero, aside).
+    dry_written: bool = false,
+    /// An arena store: the pass and the highest level of its last dispatches (`markOf`), which the next tenant of its
+    /// bytes goes above; its index in `Arena.live`; and whether its execution ended with it alive (`escaped`): its
+    /// bytes are another execution's from then, and a bind or a host read of it is refused.
+    level_seq: u64 = 0,
+    level_hi: u32 = 0,
+    lev_seq: u64 = 0,
+    lev_read: u32 = 0,
+    lev_write: u32 = 0,
+    lev_whole: u32 = 0,
+    live_at: u32 = 0,
+    escaped: bool = false,
+    /// Every byte is zero: the buffer is new from the device and nothing has written it (`takeZero`).
+    known_zero: bool = false,
+    /// Highest RDMA sequence reading from or writing into this store.
+    rdma_write_seq: u64 = 0,
+    rdma_read_seq: u64 = 0,
+
+    pub const Origin = union(enum) {
+        /// An ask of a dry recording: no buffer. A host ask keeps a host scratch of its bytes, which its filler writes
+        /// (D8); it lives only while recording and is no arena or pool memory.
+        dry: ?[]u8,
+        /// A buffer of the pool, by size class.
+        pool: u16,
+        /// The memory of an MLX array, which this handle keeps alive.
+        mlx: mlx.mlx_array,
+        /// Memory its maker mapped and the engine wrapped (`wrapMapped`): `release(payload)` gives it back. `owned`: a
+        /// state owner's buffer (`wrapOwned`), written in place while it is sole; else its maker's (a weight), never.
+        /// When `slab` is non-null, `buffer` is owned by `slab` and released when the slab's last store dies.
+        /// When `aliased_metal` is non-null (`wrapMappedAliased`), the pages are already owned and counted under
+        /// another Metal buffer (e.g., the static arena's mapped tail); `aliased_metal` holds `buffer.allocatedSize()`
+        /// so `aliasedMappedTotal()` tracks Metal's duplicate allocation without adding it to `mapped_bytes`.
+        mapped: struct {
+            payload: ?*anyopaque,
+            release: MappedRelease,
+            owned: bool = false,
+            slab: ?*MappedSlab = null,
+            aliased_metal: ?u64 = null,
+        },
+        /// A buffer the engine holds for the process (`counterPage`): never released, never written in place.
+        held,
+        /// A place in an arena's D97 region (`beginNarrow` / `beginNarrowOn` / `beginWide`): scratch from the scratch
+        /// region (`len` bytes starting at `at`, given back to first-fit gaps on drop) or host-filled from the host
+        /// ring's replica, owned by `owner` (either the shared wide arena or a per-model `NarrowArena`).
+        arena: struct { owner: *ArenaHandle, at: u64, len: u64, host: bool },
+    };
+};
+
+pub const Stores = std.AutoHashMapUnmanaged(*Store, void);
+
+pub const Tensor = struct {
+    store: *Store,
+    /// Bytes from the store's start to element 0.
+    offset: usize,
+    dtype: Dtype,
+    ndim: u8,
+    shape: [max_dims]c_int,
+    /// In elements, as MLX reports strides.
+    strides: [max_dims]usize,
+    /// An MLX array over the same bytes, made when an MLX op first takes this tensor (`lend`).
+    twin: mlx.mlx_array = .{},
+    /// A slice update not yet written: `ops.settle` writes it before the bytes are first used.
+    pending: ?*Pending = null,
+    /// False once released: the box waits for its next tensor, and a second release of the same handle is refused.
+    live: bool = true,
+
+    pub fn dims(t: *const Tensor) []const c_int {
+        return t.shape[0..t.ndim];
+    }
+
+    pub fn size(t: *const Tensor) usize {
+        var n: usize = 1;
+        for (t.dims()) |d| n *= @intCast(d);
+        return n;
+    }
+
+    pub fn nbytes(t: *const Tensor) usize {
+        return t.size() * itemSize(t.dtype);
+    }
+
+    /// The bytes from the first element `t` reads to the end of the last, whatever its strides skip between them.
+    pub fn reach(t: *const Tensor) usize {
+        var last: usize = 0;
+        for (t.dims(), t.strides[0..t.ndim]) |n, stride| {
+            if (n == 0) return 0;
+            last += (@as(usize, @intCast(n)) - 1) * stride;
+        }
+        return (last + 1) * itemSize(t.dtype);
+    }
+
+    /// Whether an axis reads one element many times, as a broadcast does.
+    pub fn repeats(t: *const Tensor) bool {
+        for (t.dims(), t.strides[0..t.ndim]) |n, stride| if (n > 1 and stride == 0) return true;
+        return false;
+    }
+
+    pub fn rowContiguous(t: *const Tensor) bool {
+        var want: usize = 1;
+        var axis: usize = t.ndim;
+        while (axis > 0) {
+            axis -= 1;
+            if (t.shape[axis] != 1 and t.strides[axis] != want) return false;
+            want *= @intCast(t.shape[axis]);
+        }
+        return true;
+    }
+
+    pub fn setShape(t: *Tensor, shape: []const c_int) Error!void {
+        if (shape.len > max_dims) return error.TensorShape;
+        t.ndim = @intCast(shape.len);
+        var stride: usize = 1;
+        var axis = shape.len;
+        while (axis > 0) {
+            axis -= 1;
+            if (shape[axis] < 0) return error.TensorShape;
+            t.shape[axis] = shape[axis];
+            t.strides[axis] = stride;
+            stride = std.math.mul(usize, stride, @intCast(shape[axis])) catch return error.TensorShape;
+        }
+    }
+};
+
+/// `update` to be written over `start..stop` of the tensor that holds this.
+pub const Pending = struct {
+    update: *Tensor,
+    start: [max_dims]c_int,
+    stop: [max_dims]c_int,
+};
+
+pub const Stats = struct {
+    dispatches: u64 = 0,
+    barriers: u64 = 0,
+    /// Dispatches encoded a second time by the double switch (`kernelDoubled`), not counted in `dispatches`.
+    doubled: u64 = 0,
+    /// Time the inference thread spent waiting for the GPU, and committing passes.
+    wait_ns: u64 = 0,
+    commit_ns: u64 = 0,
+    submits: u64 = 0,
+    waits: u64 = 0,
+    /// Bytes of pool buffers Metal has allocated for the engine, in use or free; those free; and what the tensors
+    /// in use asked for.
+    pool_bytes: u64 = 0,
+    pool_free: u64 = 0,
+    pool_asked: u64 = 0,
+    /// Free buffers released to keep the pool inside its budget.
+    pool_evictions: u64 = 0,
+    /// Bytes `ops.zeros` wrote: a buffer new from the device is zeros already and takes none.
+    zero_fill_bytes: u64 = 0,
+    /// Passes handed over early: a burst's first because the GPU had none of ours to run, the rest behind it.
+    kicks: u64 = 0,
+    /// Passes handed over because they had freed `pass_freed_cap` bytes they still bind, or, in an execution on the
+    /// arena, because they held `execution_pass_bounds.dispatches`.
+    freed_kicks: u64 = 0,
+    bound_kicks: u64 = 0,
+    /// The most dispatches one pass held, and the most passes committed and unfinished at once.
+    longest_pass: u64 = 0,
+    most_flying: u64 = 0,
+    /// Passes a caller handed over by `submit`, outside the kicks and the waits.
+    handovers: u64 = 0,
+    /// GPU time of our command buffers, and the time between one ending and the next beginning when that is under
+    /// `gap_limit_s`: the GPU had none of ours to run. Buffers whose times Metal had not set yet are counted apart.
+    gpu_busy_ns: u64 = 0,
+    gpu_gap_ns: u64 = 0,
+    gpu_untimed: u64 = 0,
+    /// The pauses by length: under 20 us, under 100 us, under 1 ms, longer; how many and their time.
+    gpu_gap_count: [4]u64 = @splat(0),
+    gpu_gap_sum: [4]u64 = @splat(0),
+    /// The pauses by the phase of the pass that ended them.
+    gpu_gap_phase: [phases]u64 = @splat(0),
+    /// Bytes of the mappings the engine wraps as buffers of its own (`wrapMapped`).
+    mapped_bytes: u64 = 0,
+    /// Bytes of live `wrapMappedAliased` buffers as Metal counts them (`MTLBuffer.allocatedSize`), over pages already
+    /// accounted for by another Metal buffer (such as the static arena's mapped tail).
+    aliased_mapped_bytes: u64 = 0,
+    /// MLX arrays read by an op of ours.
+    imports: u64 = 0,
+    /// Tensors handed to MLX as arrays over their own bytes.
+    lends: u64 = 0,
+    /// The lends of a tensor over a wrapped mapping: MLX makes a second buffer over pages a buffer of ours wires.
+    mapped_lends: u64 = 0,
+    /// Slice updates written into the base's bytes, and those that had to copy the base first.
+    updates_in_place: u64 = 0,
+    updates_copied: u64 = 0,
+    /// Tensors asked of the pool since the engine began, and their bytes (`freshFor`): a recording holds each one.
+    asks: u64 = 0,
+    ask_bytes: u64 = 0,
+    /// Asks made while the pool was closed and no wide phase open, and their bytes: refused, or served by a census.
+    closed_asks: u64 = 0,
+    closed_ask_bytes: u64 = 0,
+    /// Executions on the arena, the places they asked for, and those placed over bytes a dispatch of the open pass
+    /// still binds: each takes that dispatch's level as its floor (`markNow`).
+    executions: u64 = 0,
+    arena_asks: u64 = 0,
+    arena_floors: u64 = 0,
+    /// Wide executions (D97), the places they asked for, and their scratch's highest top.
+    wide_executions: u64 = 0,
+    wide_asks: u64 = 0,
+    wide_high: u64 = 0,
+    /// The last wide execution's own highest top.
+    wide_last_high: u64 = 0,
+};
+
+pub const gpa = if (builtin.is_test) test_host_alloc.allocator() else std.heap.c_allocator;
+
+pub const test_host_alloc = struct {
+    /// TEST-ONLY: fail host allocations on the calling thread to exercise OOM fallback paths without racing MLX's completion thread.
+    pub threadlocal var fail_alloc: bool = false;
+
+    pub fn allocator() std.mem.Allocator {
+        return .{ .ptr = undefined, .vtable = &vtable };
+    }
+
+    const vtable: std.mem.Allocator.VTable = .{
+        .alloc = alloc,
+        .resize = resize,
+        .remap = remap,
+        .free = free,
+    };
+
+    fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        if (fail_alloc) return null;
+        return std.heap.c_allocator.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        if (fail_alloc and new_len > memory.len) return false;
+        return std.heap.c_allocator.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        if (fail_alloc and new_len > memory.len) return null;
+        return std.heap.c_allocator.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        std.heap.c_allocator.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+// ── Dry scratch backing ──
+
+/// The address of a dry ask with no bytes, which nothing may read.
+pub const dry_ptr: [*]u8 = @ptrFromInt(page_bytes);
+
+/// A dry host ask this large takes whole pages, which the system hands out zeroed and backs only as they are touched:
+/// a state reserved for a long context is written by no host in a dry recording, and zeroing it each probe was most of
+/// a plan build's time.
+const dry_paged_min: usize = 64 << 10;
+
+pub fn dryScratch(len: usize) Error![]u8 {
+    if (len >= dry_paged_min) return std.heap.page_allocator.alloc(u8, len) catch error.OutOfMemory;
+    const b = gpa.alloc(u8, len) catch return error.OutOfMemory;
+    @memset(b, 0);
+    return b;
+}
+
+pub fn freeDryScratch(b: []u8) void {
+    if (b.len >= dry_paged_min) std.heap.page_allocator.free(b) else gpa.free(b);
+}
+
+pub fn dryStore(len: usize, for_host: bool) Error!*Store {
+    const store = gpa.create(Store) catch return error.OutOfMemory;
+    errdefer gpa.destroy(store);
+    // Zeros until its filler writes it, so a read before the fill gives the same bytes every run.
+    const scratch: ?[]u8 = if (for_host) try dryScratch(len) else null;
+    store.* = .{ .buffer = .{ .raw = null }, .at = 0, .ptr = if (scratch) |b| b.ptr else dry_ptr, .len = len, .origin = .{ .dry = scratch } };
+    return store;
+}
+
+// ── Tensor box pool & counter page ──
+
+pub const BoxPool = struct {
+    boxes: std.ArrayList(*Tensor) = .empty,
+    /// The counter page (`counterPage`), made at its first ask.
+    counters: ?*Tensor = null,
+
+    pub fn box(self: *BoxPool) Error!*Tensor {
+        const t = self.boxes.pop() orelse (gpa.create(Tensor) catch return error.OutOfMemory);
+        t.twin = .{};
+        t.pending = null;
+        t.live = true;
+        return t;
+    }
+
+    /// The box of a tensor that is gone, kept for the next one.
+    pub fn unbox(self: *BoxPool, t: *Tensor) void {
+        t.live = false;
+        self.boxes.append(gpa, t) catch gpa.destroy(t);
+    }
+
+    /// Another tensor on `base`'s bytes, to be given its own shape, strides and offset.
+    pub fn share(self: *BoxPool, base: *const Tensor) Error!*Tensor {
+        const t = try self.box();
+        t.* = base.*;
+        t.twin = .{};
+        t.pending = null;
+        t.store.refs += 1;
+        return t;
+    }
+
+    /// A handle on the engine's counter page, u32 [counter_page_words], zero when Metal makes it and held for the process.
+    /// Only a counted launch binds it (`kernel.launchCounted`), and each leaves the counters zero when it ends.
+    pub fn counterPage(self: *BoxPool, dev: *const metal.Device) Error!*Tensor {
+        if (self.counters == null) {
+            const t = try self.box();
+            errdefer self.unbox(t);
+            try t.setShape(&.{counter_page_words});
+            t.dtype = .uint32;
+            t.offset = 0;
+            const buffer = try dev.alloc(counter_page_words * 4);
+            errdefer buffer.release();
+            const store = gpa.create(Store) catch return error.OutOfMemory;
+            store.* = .{ .buffer = buffer, .at = 0, .ptr = buffer.bytes().ptr, .len = counter_page_words * 4, .origin = .held };
+            t.store = store;
+            self.counters = t;
+        }
+        return self.share(self.counters.?);
+    }
+};
+
+pub fn newPending(update: *Tensor, start: []const c_int, stop: []const c_int) Error!*Pending {
+    const p = gpa.create(Pending) catch return error.OutOfMemory;
+    p.* = .{ .update = update, .start = @splat(0), .stop = @splat(0) };
+    @memcpy(p.start[0..start.len], start);
+    @memcpy(p.stop[0..stop.len], stop);
+    return p;
+}
+
+// ── Mapped & slab storage, MLX alias retirement, and cross-thread counters ──
+
+pub const MappedCounters = struct {
+    mapped_total: std.atomic.Value(u64) = .init(0),
+    aliased_mapped_total: std.atomic.Value(u64) = .init(0),
+
+    /// `Stats.mapped_bytes`, readable off the inference thread.
+    pub fn mappedTotal(self: *const MappedCounters) u64 {
+        return self.mapped_total.load(.monotonic);
+    }
+
+    /// `Stats.aliased_mapped_bytes`, readable off the inference thread.
+    pub fn aliasedMappedTotal(self: *const MappedCounters) u64 {
+        return self.aliased_mapped_total.load(.monotonic);
+    }
+};
+
+pub const MappedStorage = struct {
+    /// MLX-backed and mapped stores dropped while a pass that binds them had not run: released at the next sync.
+    retired: std.ArrayList(*Store) = .empty,
+
+    pub fn wrapMappedInner(
+        boxes: *BoxPool,
+        counters: *MappedCounters,
+        stats: *Stats,
+        ptr: [*]u8,
+        dtype: Dtype,
+        shape: []const c_int,
+        payload: ?*anyopaque,
+        release_fn: MappedRelease,
+        aliased: bool,
+    ) Error!*Tensor {
+        const t = try boxes.box();
+        errdefer boxes.unbox(t);
+        try t.setShape(shape);
+        t.dtype = dtype;
+        t.offset = 0;
+        const nbytes = std.math.mul(usize, t.size(), itemSize(dtype)) catch return error.TensorShape;
+        const len = @max(nbytes, 1);
+        const store = gpa.create(Store) catch return error.OutOfMemory;
+        errdefer gpa.destroy(store);
+        const buffer = try (try metal.device()).wrap(ptr, len);
+        const aliased_metal: ?u64 = if (aliased) @as(u64, @intCast(buffer.allocatedSize())) else null;
+        store.* = .{ .buffer = buffer, .at = 0, .ptr = ptr, .len = len, .origin = .{ .mapped = .{
+            .payload = payload,
+            .release = release_fn,
+            .aliased_metal = aliased_metal,
+        } } };
+        t.store = store;
+        if (aliased_metal) |aliased_bytes| {
+            stats.aliased_mapped_bytes += aliased_bytes;
+            counters.aliased_mapped_total.store(stats.aliased_mapped_bytes, .monotonic);
+        } else {
+            stats.mapped_bytes += len;
+            counters.mapped_total.store(stats.mapped_bytes, .monotonic);
+        }
+        return t;
+    }
+
+    pub fn createMappedSlab(
+        counters: *MappedCounters,
+        stats: *Stats,
+        ptr: [*]u8,
+        len: usize,
+        payload: ?*anyopaque,
+        release_fn: MappedRelease,
+    ) Error!*MappedSlab {
+        if (len == 0) return error.TensorShape;
+        const buffer = try (try metal.device()).wrap(ptr, len);
+        const slab = gpa.create(MappedSlab) catch {
+            buffer.release();
+            return error.OutOfMemory;
+        };
+        slab.* = .{
+            .buffer = buffer,
+            .ptr = ptr,
+            .len = len,
+            .payload = payload,
+            .release_fn = release_fn,
+        };
+        stats.mapped_bytes += len;
+        counters.mapped_total.store(stats.mapped_bytes, .monotonic);
+        return slab;
+    }
+
+    /// Drops one reference on `slab`; when the last reference dies (after every GPU pass binding any tensor
+    /// in `slab` has completed), releases its single `metal.Buffer`, subtracts `mapped_bytes`, and invokes `release_fn`.
+    pub fn releaseMappedSlab(slab: *MappedSlab, counters: *MappedCounters, stats_opt: ?*Stats) void {
+        if (slab.refs.fetchSub(1, .acq_rel) != 1) return;
+        slab.buffer.release();
+        if (stats_opt) |stats| {
+            stats.mapped_bytes -= slab.len;
+            counters.mapped_total.store(stats.mapped_bytes, .monotonic);
+        }
+        const payload = slab.payload;
+        const release_fn = slab.release_fn;
+        gpa.destroy(slab);
+        release_fn(payload);
+    }
+
+    /// A tensor over `[offset .. offset + nbytes]` inside an existing `MappedSlab`: shares `slab`'s single
+    /// `metal.Buffer` via `Store.at = offset` (`Tensor.offset == 0`) and retains one slab ref until freed.
+    pub fn wrapMappedSlice(
+        boxes: *BoxPool,
+        slab: *MappedSlab,
+        offset: usize,
+        dtype: Dtype,
+        shape: []const c_int,
+    ) Error!*Tensor {
+        const t = try boxes.box();
+        errdefer boxes.unbox(t);
+        try t.setShape(shape);
+        t.dtype = dtype;
+        t.offset = 0;
+        const nbytes = std.math.mul(usize, t.size(), itemSize(dtype)) catch return error.TensorShape;
+        const len = @max(nbytes, 1);
+        const end = std.math.add(usize, offset, len) catch return error.TensorShape;
+        if (end > slab.len) return error.TensorShape;
+        const store = gpa.create(Store) catch return error.OutOfMemory;
+        _ = slab.refs.fetchAdd(1, .monotonic);
+        store.* = .{
+            .buffer = slab.buffer,
+            .at = offset,
+            .ptr = slab.ptr + offset,
+            .len = len,
+            .origin = .{ .mapped = .{ .payload = slab.payload, .release = slab.release_fn, .slab = slab } },
+        };
+        t.store = store;
+        return t;
+    }
+
+    pub fn moveToMappedInner(
+        t: *Tensor,
+        counters: *MappedCounters,
+        stats: *Stats,
+        refusal: Refusal,
+        ptr: [*]u8,
+        len: usize,
+        payload: ?*anyopaque,
+        release_fn: MappedRelease,
+        already_synced: bool,
+        hooks: anytype,
+    ) Error!void {
+        if (!t.live) return refusal.refusing("a move into a mapping of a released tensor", error.TensorUnsupported);
+        const store = t.store;
+        if (store.origin != .pool) return refusal.refusing("a move into a mapping of a tensor not in the pool", error.TensorUnsupported);
+        if (t.twin.ctx != null or store.lent.load(.acquire) != 0 or t.pending != null)
+            return refusal.refusing("a move into a mapping of a tensor lent to MLX or with a write pending", error.TensorUnsupported);
+        // Pairs with `twinGone`'s release store of `returned_count` before `store.lent.fetchSub(1, .release)`:
+        // once `store.lent == 0` is observed, `takeBack()` is guaranteed to drain any already-queued return of `store`.
+        hooks.takeBack();
+        if (len < store.len) return refusal.refusing("a move into a mapping smaller than the tensor's store", error.TensorUnsupported);
+        if (!already_synced or store.seq > hooks.done()) try hooks.sync();
+        @memcpy(ptr[0..store.len], store.ptr[0..store.len]);
+        const buffer = try (try metal.device()).wrap(ptr, len);
+        const old = gpa.create(Store) catch {
+            buffer.release();
+            return error.OutOfMemory;
+        };
+        old.* = store.*;
+        old.refs = 1;
+        old.lent = .init(0);
+        hooks.untrackPeak(store);
+        store.* = .{ .buffer = buffer, .at = 0, .ptr = ptr, .len = len, .refs = store.refs, .origin = .{ .mapped = .{ .payload = payload, .release = release_fn } } };
+        stats.mapped_bytes += len;
+        counters.mapped_total.store(stats.mapped_bytes, .monotonic);
+        hooks.dropStore(old);
+    }
+
+    pub fn moveToMappedSlice(
+        t: *Tensor,
+        refusal: Refusal,
+        slab: *MappedSlab,
+        offset: usize,
+        already_synced: bool,
+        hooks: anytype,
+    ) Error!void {
+        if (!t.live) return refusal.refusing("a move into a mapping of a released tensor", error.TensorUnsupported);
+        const store = t.store;
+        if (store.origin != .pool) return refusal.refusing("a move into a mapping of a tensor not in the pool", error.TensorUnsupported);
+        if (t.twin.ctx != null or store.lent.load(.acquire) != 0 or t.pending != null)
+            return refusal.refusing("a move into a mapping of a tensor lent to MLX or with a write pending", error.TensorUnsupported);
+        // Pairs with `twinGone`'s release store of `returned_count` before `store.lent.fetchSub(1, .release)`:
+        // once `store.lent == 0` is observed, `takeBack()` is guaranteed to drain any already-queued return of `store`.
+        hooks.takeBack();
+        const end = std.math.add(usize, offset, store.len) catch
+            return refusal.refusing("a move into a mapping smaller than the tensor's store", error.TensorUnsupported);
+        if (end > slab.len) return refusal.refusing("a move into a mapping smaller than the tensor's store", error.TensorUnsupported);
+        if (!already_synced or store.seq > hooks.done()) try hooks.sync();
+        const dst = slab.ptr + offset;
+        @memcpy(dst[0..store.len], store.ptr[0..store.len]);
+        const old = gpa.create(Store) catch return error.OutOfMemory;
+        old.* = store.*;
+        old.refs = 1;
+        old.lent = .init(0);
+        hooks.untrackPeak(store);
+        _ = slab.refs.fetchAdd(1, .monotonic);
+        store.* = .{
+            .buffer = slab.buffer,
+            .at = offset,
+            .ptr = dst,
+            .len = store.len,
+            .refs = store.refs,
+            .origin = .{ .mapped = .{ .payload = slab.payload, .release = slab.release_fn, .slab = slab } },
+        };
+        hooks.dropStore(old);
+    }
+
+    /// The end of a store over memory the pool does not own, once no pass binds it.
+    pub fn freeAlias(
+        counters: *MappedCounters,
+        stats: *Stats,
+        store: *Store,
+        hooks: anytype,
+    ) void {
+        hooks.removeWriter(store);
+        switch (store.origin) {
+            .pool, .held, .dry, .arena => unreachable,
+            .mlx => |kept| _ = mlx.mlx_array_free(kept),
+            .mapped => |m| {
+                if (m.slab) |slab| {
+                    releaseMappedSlab(slab, counters, stats);
+                } else {
+                    store.buffer.release();
+                    if (m.aliased_metal) |aliased_bytes| {
+                        stats.aliased_mapped_bytes -= aliased_bytes;
+                        counters.aliased_mapped_total.store(stats.aliased_mapped_bytes, .monotonic);
+                    } else {
+                        stats.mapped_bytes -= store.len;
+                        counters.mapped_total.store(stats.mapped_bytes, .monotonic);
+                    }
+                    m.release(m.payload);
+                }
+            },
+        }
+        gpa.destroy(store);
+    }
+
+    pub fn hasRetiredMlx(self: *const MappedStorage) bool {
+        for (self.retired.items) |store| {
+            if (store.origin == .mlx) return true;
+        }
+        return false;
+    }
+
+    /// A pass on our queue when it keeps mappings resident (`metal.Device.touch`); nothing otherwise.
+    pub fn touch(stats: *const Stats) void {
+        // With nothing wrapped there is no residency to keep, only a release since the last pass to tell the driver of.
+        if (stats.mapped_bytes == 0 and stats.aliased_mapped_bytes == 0) return metal.commitResident();
+        (metal.device() catch return).touch();
+    }
+
+    /// Like `touch`, waiting for Metal to finish wiring the committed residency sets before returning.
+    pub fn touchSync(stats: *const Stats) void {
+        if (stats.mapped_bytes == 0 and stats.aliased_mapped_bytes == 0) return metal.commitResident();
+        (metal.device() catch return).touchSync();
+    }
+
+    /// Imports an already-validated non-empty MLX array into an engine tensor without copying its Metal buffer.
+    pub fn importMlxArray(boxes: *BoxPool, stats: *Stats, a: mlx.mlx_array, dims: []const c_int) Error!*Tensor {
+        var available = false;
+        try mlx.check(mlx._mlx_array_is_available(&available, a));
+        if (!available) try mlx.check(mlx.rawArrayEval(a));
+        const ptr: [*]u8 = @constCast(mlx.mlx_array_data_uint8(a) orelse return error.NotEvaluated);
+        var raw: ?*anyopaque = null;
+        var at: usize = 0;
+        try mlx.check(mlx._mlx_array_metal_buffer(&raw, &at, a));
+        const dtype = mlx.mlx_array_dtype(a);
+        const t = try boxes.box();
+        errdefer boxes.unbox(t);
+        try t.setShape(dims);
+        const strides = mlx.mlx_array_strides(a);
+        for (0..t.ndim) |axis| t.strides[axis] = strides[axis];
+        t.dtype = dtype;
+        t.offset = 0;
+        var kept = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&kept, a));
+        errdefer _ = mlx.mlx_array_free(kept);
+        const raw_buf = raw orelse return error.NotEvaluated;
+        const store = gpa.create(Store) catch return error.OutOfMemory;
+        store.* = .{ .buffer = .{ .raw = raw_buf }, .at = at, .ptr = ptr, .len = metal_mlx.span(a) * itemSize(dtype), .origin = .{ .mlx = kept } };
+        t.store = store;
+        stats.imports += 1;
+        return t;
+    }
+};
+
+// ── Tensors lent to MLX ──
+
+/// Stores whose MLX array has gone. MLX may drop an array from a Metal completion thread, so the list has a lock
+/// and the inference thread takes the stores back.
+pub const LendQueue = struct {
+    lock: std.atomic.Value(bool) = .init(false),
+    count: std.atomic.Value(usize) = .init(0),
+    items: std.ArrayList(*Store) = .empty,
+
+    fn acquire(self: *LendQueue) void {
+        while (self.lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    }
+
+    pub fn pushFromCallback(self: *LendQueue, store: *Store) void {
+        self.acquire();
+        defer self.lock.store(false, .release);
+        self.items.append(gpa, store) catch @panic("engine: out of memory returning a lent store");
+        _ = self.count.fetchAdd(1, .release);
+        // Decrement `store.lent` AFTER publishing to `items`/`count` under the lock so a subsequent
+        // `store.lent.load(.acquire) == 0` followed by `drain()` is guaranteed to drain this return before mutating `store`.
+        _ = store.lent.fetchSub(1, .release);
+    }
+
+    pub fn drain(self: *LendQueue, drop_fn: *const fn (*Store) void) void {
+        if (self.count.load(.acquire) == 0) return;
+        var mine: std.ArrayList(*Store) = .empty;
+        {
+            self.acquire();
+            defer self.lock.store(false, .release);
+            std.mem.swap(std.ArrayList(*Store), &mine, &self.items);
+            self.count.store(0, .release);
+        }
+        defer mine.deinit(gpa);
+        for (mine.items) |store| drop_fn(store);
+    }
+};
+
+/// Whether `t` reads the whole of the MLX array `a` as `a` itself does.
+pub fn sameLayout(t: *const Tensor, a: mlx.mlx_array) bool {
+    if (t.dtype != mlx.mlx_array_dtype(a) or !std.mem.eql(c_int, t.dims(), mlx.getShape(a))) return false;
+    const strides = mlx.mlx_array_strides(a);
+    for (0..t.ndim) |axis| if (t.strides[axis] != strides[axis]) return false;
+    return true;
+}
+
+/// Whether a lend of `t` is made for one call and freed after it. MLX bills and wires every buffer it wraps for as
+/// long as it holds it: a twin kept with a weight would stand, billed and wired twice, until the unload.
+pub fn lendsOnce(t: *const Tensor) bool {
+    if (!t.live or t.store.origin != .mapped or t.twin.ctx != null) return false;
+    // `route.lendOf` adopts a pool copy for sliced or non-contiguous views, so the resulting lend owns `t.twin`.
+    if (t.offset != 0 or !t.rowContiguous()) return false;
+    if (t.pending != null) {
+        const mp = t.store.origin.mapped;
+        if (!mp.owned or t.repeats() or t.store.refs != 1) return false;
+    }
+    return true;
+}
+
+/// `t` as an MLX array over the same bytes, for an op on MLX's queue: ours is waited on first. The array is `t`'s
+/// and goes with it; MLX holds the bytes until its last reference to the array goes. `t` is row-contiguous at
+/// offset 0. A wrapped mapping keeps no such array (`lendsOnce`): the one returned is the caller's to free once MLX
+/// has taken it.
+pub fn lendTensor(
+    t: *Tensor,
+    stats: *Stats,
+    twin_gone_cb: *const fn (?*anyopaque) callconv(.c) void,
+) Error!mlx.mlx_array {
+    if (t.store.origin == .mlx and sameLayout(t, t.store.origin.mlx)) {
+        var twin = mlx.raw.mlx_array_new();
+        errdefer _ = mlx.raw.mlx_array_free(twin);
+        try mlx.check(mlx.raw.mlx_array_set(&twin, t.store.origin.mlx));
+        t.twin = twin;
+        return twin;
+    }
+    t.store.refs += 1;
+    _ = t.store.lent.fetchAdd(1, .monotonic);
+    const arr = mlx.raw.mlx_array_new_data_managed_payload(t.store.ptr, &t.shape, t.ndim, t.dtype, t.store, twin_gone_cb);
+    if (arr.ctx == null) {
+        _ = t.store.lent.fetchSub(1, .monotonic);
+        t.store.refs -= 1;
+        return error.MlxError;
+    }
+    stats.lends += 1;
+    if (t.store.origin == .mapped) {
+        stats.mapped_lends += 1;
+        return arr;
+    }
+    t.twin = arr;
+    return arr;
+}
+
+/// Whether no one else reads `store`'s bytes, so that a write into them changes nothing another holder sees. For
+/// bytes MLX made this is MLX's own rule for writing in place: the kept handle is the array's and the buffer's only
+/// holder, a command buffer of MLX's still in flight counted.
+pub fn sole(store: *const Store) Error!bool {
+    if (store.refs != 1) return false;
+    switch (store.origin) {
+        .pool, .dry, .arena => return true,
+        .mlx => |kept| {
+            var only = false;
+            try mlx.check(mlx._mlx_array_is_donatable(&only, kept));
+            return only;
+        },
+        // A wrapped mapping is its maker's (a weight), never written in place, but a state owner's own.
+        .mapped => |mp| return mp.owned,
+        .held => return false,
+    }
+}

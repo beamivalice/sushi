@@ -586,13 +586,13 @@ const cooler_requests_fault_spec_tests = [_]TestRef{
     .{ .file = "cooler_requests_fault_test", .name = "cooler contract: a Cooler request failed at any of its checked MLX call sites leaves the engine as a whole request does, and the next says the same tokens" },
 };
 
-/// Heavy affine FC full-matrix sweeps split out of `tensor/route.zig` into parallel `test-kernels-affine-*`
+/// Heavy affine FC full-matrix sweeps split out of `tensor/route_test.zig` into parallel `test-kernels-affine-*`
 /// run steps (sibling step `test-kernels-route` excludes both so every test runs once).
 const kernels_affine_f16_tests = [_]TestRef{
-    .{ .file = "tensor/route", .name = "engine affine FC full matrix matches MLX (f16, f32 quant/dequant, bits 2..8, groups 32/64/128, qmm plans, and gather_qmm)" },
+    .{ .file = "tensor/route_test", .name = "engine affine FC full matrix matches MLX (f16, f32 quant/dequant, bits 2..8, groups 32/64/128, qmm plans, and gather_qmm)" },
 };
 const kernels_affine_bf16_tests = [_]TestRef{
-    .{ .file = "tensor/route", .name = "engine affine FC full matrix matches MLX (bf16, bits 2..8, groups 32/64/128, qmm plans, and gather_qmm)" },
+    .{ .file = "tensor/route_test", .name = "engine affine FC full matrix matches MLX (bf16, bits 2..8, groups 32/64/128, qmm plans, and gather_qmm)" },
 };
 const kernels_affine_all_tests = kernels_affine_f16_tests ++ kernels_affine_bf16_tests;
 
@@ -691,9 +691,9 @@ const test_domains = [_]TestDomain{
         },
         .steps = &.{
             .{ .name = "test-kernels-core", .rest = true, .run_gib = 6, .weight = 69 },
-            .{ .name = "test-kernels-affine-f16", .files = &.{"tensor/route"}, .tests = &kernels_affine_f16_tests, .run_gib = 4, .weight = 42 },
-            .{ .name = "test-kernels-affine-bf16", .files = &.{"tensor/route"}, .tests = &kernels_affine_bf16_tests, .run_gib = 4, .weight = 42 },
-            .{ .name = "test-kernels-route", .files = &.{"tensor/route"}, .exclude_tests = &kernels_affine_all_tests, .run_gib = 4, .weight = 38 },
+            .{ .name = "test-kernels-affine-f16", .files = &.{"tensor/route_test"}, .tests = &kernels_affine_f16_tests, .run_gib = 4, .weight = 42 },
+            .{ .name = "test-kernels-affine-bf16", .files = &.{"tensor/route_test"}, .tests = &kernels_affine_bf16_tests, .run_gib = 4, .weight = 42 },
+            .{ .name = "test-kernels-route", .files = &.{"tensor/route_test"}, .exclude_tests = &kernels_affine_all_tests, .run_gib = 4, .weight = 38 },
         },
     },
     .{ .name = "generate", .root = "src/tests_generate.zig", .compile_gib = 8, .run_gib = 2, .weight = 10, .folders = &.{"scheduler"}, .files = &.{
@@ -750,9 +750,9 @@ const alone_tests = [_]AloneTest{
     .{ .step = "qwen-late-vision-tower", .holds_cut = false, .file = "qwen4/qwen_vision", .name = "qwen vision: a Cooler load's tower warms before the seal, so images and videos of any grid compile nothing inside a request" },
     .{ .step = "qwen-late-qsa-split", .holds_cut = false, .file = "qwen4/qwen4_qsa_select", .name = "qsa select on the engine before the seal makes the split's pipelines, so a long select after it compiles none" },
     .{ .step = "qwen-late-qsa-row-class", .holds_cut = false, .file = "qwen4/qwen4_qsa_select", .name = "qsa select before the seal, at the one row class a warm's wide chunk takes, makes every row class's, so a chunk's remainder of any width compiles none" },
-    .{ .step = "kernels-late-f32-simd", .file = "tensor/route", .name = "engine f32 matmul on the SIMD tiles: the first use of a tile before the seal makes every alignment of it, so no length compiles inside a request" },
-    .{ .step = "kernels-late-bf16-nax", .file = "tensor/route", .name = "engine bf16 matmul on the NAX tiles: a weight's first product before the seal makes what every row count to the widest chunk picks, so no length compiles inside a request" },
-    .{ .step = "kernels-late-by-size", .file = "tensor/route", .name = "engine kernels a request's lengths pick by size: an elementwise op's and a matrix-vector product's first use before the seal makes every size's, so a long prompt compiles nothing" },
+    .{ .step = "kernels-late-f32-simd", .file = "tensor/route_test", .name = "engine f32 matmul on the SIMD tiles: the first use of a tile before the seal makes every alignment of it, so no length compiles inside a request" },
+    .{ .step = "kernels-late-bf16-nax", .file = "tensor/route_test", .name = "engine bf16 matmul on the NAX tiles: a weight's first product before the seal makes what every row count to the widest chunk picks, so no length compiles inside a request" },
+    .{ .step = "kernels-late-by-size", .file = "tensor/route_test", .name = "engine kernels a request's lengths pick by size: an elementwise op's and a matrix-vector product's first use before the seal makes every size's, so a long prompt compiles nothing" },
 };
 
 /// What every `alone_tests` entry proves: no kernel compiles after a load's warm or seal, which only a process whose
