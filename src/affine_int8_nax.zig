@@ -1640,7 +1640,9 @@ test "affine_int8_nax: A/B/B/A microbench for (5,64), (5,128), (6,128), (8,128) 
     const k: c_int = 4096;
     const ArmNax = struct {
         fn run(_: @This(), st: mlx.mlx_stream, x: mlx.mlx_array, _: QuantizedActivation, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, gs: u32) !mlx.mlx_array {
-            return (try matmul(st, x, w, sc, bi, bits, gs)) orelse error.ExpectedInt8Nax;
+            const qx = (try quantizeRows(st, x, false)) orelse return error.ExpectedQuant;
+            defer qx.deinit();
+            return (try matmulQuantized(st, qx, mlx.getShape(x), w, sc, bi, bits, gs)) orelse error.ExpectedInt8Nax;
         }
     };
     const ArmNaxShared = struct {
