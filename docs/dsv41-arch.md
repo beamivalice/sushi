@@ -614,6 +614,8 @@ Serving is bf16, where neither matters.
 <a id="fused"></a>
 ## Fused kernels
 
+At one-row HC entry, the first mix group for each stream accumulates its sum of squares alongside the two weight dots. The norm group computes the collapsed activation. Both paths preserve the FP32 lane and threadgroup reduction order.
+
 At one-row FFN entry, eight SIMD groups share one expanded and normalized activation. Each SIMD group scores one expert, reduces the two halves of its dot product independently in FP32, then adds them in order. The 384-expert gate expands the activation in 48 router threadgroups per layer.
 
 `src/dsv41/dsv41_kernels.zig` holds Metal kernels, each replacing a chain of MLX ops of `dsv41_model.zig`; the chain stays as

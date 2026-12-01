@@ -3747,13 +3747,20 @@ pub const HC_SPLIT_PART_SOURCE: [:0]const u8 =
 /// with coalesced `float4` loads and multi-row `fn` weight reuse (`RBLK <= 8`), writing compact stream partials
 /// `[L, 125]` reduced inside the downstream riding HC split (`HC_SPLIT_GLOBAL`) with zero extra dispatch.
 pub const HC_STAGE_FAST_SOURCE: [:0]const u8 =
+    \\threadgroup float t_m[16][8];
+    \\auto stage = [&](int L, int D, int chunks) {
+++ "\n" ++ HC_STAGE_FAST_BODY ++ "\n" ++
+    \\};
+    \\if (RBLK == 1 && x_shape[0] == 1 && x_shape[2] == 5120) stage(1, 5120, 5);
+    \\else stage(x_shape[0], x_shape[2], 8);
+;
+
+const HC_STAGE_FAST_BODY: [:0]const u8 =
     \\#pragma clang fp contract(off)
     \\const uint role = threadgroup_position_in_grid.x;
     \\const int l0 = int(threadgroup_position_in_grid.y) * RBLK;
     \\const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-    \\const int L = x_shape[0], D = x_shape[2];
     \\const int nr = metal::min(RBLK, L - l0);
-    \\threadgroup float t_m[16][8];
     \\if (int(role) < RBLK) {
     \\  const int l = l0 + int(role);
     \\  if (l >= L) return;
@@ -3764,7 +3771,7 @@ pub const HC_STAGE_FAST_SOURCE: [:0]const u8 =
     \\  float ss = 0.0f, sq0 = 0.0f, sq1 = 0.0f, sq2 = 0.0f, sq3 = 0.0f;
     \\  T hv[8][4];
     \\  #pragma clang loop unroll(full)
-    \\  for (int c = 0; c < 8; ++c) {
+    \\  for (int c = 0; c < chunks; ++c) {
     \\    const int d = int(tid) * 4 + c * 1024;
     \\    if (d < D) {
     \\      const metal::vec<T, 4> x0 = *(const device metal::vec<T, 4>*)(xr + d);
@@ -3774,10 +3781,12 @@ pub const HC_STAGE_FAST_SOURCE: [:0]const u8 =
     \\      #pragma clang loop unroll(full)
     \\      for (int k = 0; k < 4; ++k) {
     \\        const float v0 = float(x0[k]), v1 = float(x1[k]), v2 = float(x2[k]), v3 = float(x3[k]);
-    \\        sq0 = metal::fma(v0, v0, sq0);
-    \\        sq1 = metal::fma(v1, v1, sq1);
-    \\        sq2 = metal::fma(v2, v2, sq2);
-    \\        sq3 = metal::fma(v3, v3, sq3);
+    \\        if (RBLK != 1) {
+    \\          sq0 = metal::fma(v0, v0, sq0);
+    \\          sq1 = metal::fma(v1, v1, sq1);
+    \\          sq2 = metal::fma(v2, v2, sq2);
+    \\          sq3 = metal::fma(v3, v3, sq3);
+    \\        }
     \\        const T h = T(cp[0] * v0 + cp[1] * v1 + cp[2] * v2 + cp[3] * v3);
     \\        hv[c][k] = h;
     \\        ss += float(h) * float(h);
@@ -3785,15 +3794,18 @@ pub const HC_STAGE_FAST_SOURCE: [:0]const u8 =
     \\    }
     \\  }
     \\  ss = metal::simd_sum(ss);
-    \\  sq0 = metal::simd_sum(sq0); sq1 = metal::simd_sum(sq1); sq2 = metal::simd_sum(sq2); sq3 = metal::simd_sum(sq3);
-    \\  if (lane == 0u) { t_m[0][sg] = ss; t_m[1][sg] = sq0; t_m[2][sg] = sq1; t_m[3][sg] = sq2; t_m[4][sg] = sq3; }
+    \\  if (RBLK != 1) {
+    \\    sq0 = metal::simd_sum(sq0); sq1 = metal::simd_sum(sq1); sq2 = metal::simd_sum(sq2); sq3 = metal::simd_sum(sq3);
+    \\    if (lane == 0u) { t_m[1][sg] = sq0; t_m[2][sg] = sq1; t_m[3][sg] = sq2; t_m[4][sg] = sq3; }
+    \\  }
+    \\  if (lane == 0u) t_m[0][sg] = ss;
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\  float tot = 0.0f;
     \\  #pragma clang loop unroll(full)
     \\  for (int g = 0; g < 8; ++g) tot += t_m[0][g];
     \\  const float inv = metal::precise::rsqrt(tot / float(D) + eps[0]);
     \\  #pragma clang loop unroll(full)
-    \\  for (int c = 0; c < 8; ++c) {
+    \\  for (int c = 0; c < chunks; ++c) {
     \\    const int d = int(tid) * 4 + c * 1024;
     \\    if (d < D) {
     \\      const metal::vec<T, 4> wv = *(const device metal::vec<T, 4>*)(w + d);
@@ -3803,7 +3815,7 @@ pub const HC_STAGE_FAST_SOURCE: [:0]const u8 =
     \\      *(device metal::vec<T, 4>*)(h_out + size_t(l) * D + d) = ov;
     \\    }
     \\  }
-    \\  if (tid < 4u) {
+    \\  if (RBLK != 1 && tid < 4u) {
     \\    float s = 0.0f;
     \\    #pragma clang loop unroll(full)
     \\    for (int g = 0; g < 8; ++g) s += t_m[1 + tid][g];
@@ -3819,21 +3831,34 @@ pub const HC_STAGE_FAST_SOURCE: [:0]const u8 =
     \\const device float* fr1 = fn + (size_t(m0 + 1) * 4 + i) * D;
     \\if (RBLK == 1) {
     \\  const device T* xr = x + (size_t(l0) * 4 + i) * D;
-    \\  float dd0 = 0.0f, dd1 = 0.0f;
+    \\  float dd0 = 0.0f, dd1 = 0.0f, sq = 0.0f;
     \\  for (int d = int(tid) * 4; d < D; d += 1024) {
     \\    const float4 fv0 = *(const device float4*)(fr0 + d);
     \\    const float4 fv1 = *(const device float4*)(fr1 + d);
     \\    const metal::vec<T, 4> xv = *(const device metal::vec<T, 4>*)(xr + d);
     \\    const float x0 = float(xv[0]), x1 = float(xv[1]), x2 = float(xv[2]), x3 = float(xv[3]);
+    \\    if (m0 == 0) {
+    \\      sq = metal::fma(x0, x0, sq); sq = metal::fma(x1, x1, sq);
+    \\      sq = metal::fma(x2, x2, sq); sq = metal::fma(x3, x3, sq);
+    \\    }
     \\    dd0 = metal::fma(x0, fv0[0], dd0); dd1 = metal::fma(x0, fv1[0], dd1);
     \\    dd0 = metal::fma(x1, fv0[1], dd0); dd1 = metal::fma(x1, fv1[1], dd1);
     \\    dd0 = metal::fma(x2, fv0[2], dd0); dd1 = metal::fma(x2, fv1[2], dd1);
     \\    dd0 = metal::fma(x3, fv0[3], dd0); dd1 = metal::fma(x3, fv1[3], dd1);
     \\  }
+    \\  if (m0 == 0) {
+    \\    sq = metal::simd_sum(sq);
+    \\    if (lane == 0u) t_m[2][sg] = sq;
+    \\  }
     \\  dd0 = metal::simd_sum(dd0);
     \\  dd1 = metal::simd_sum(dd1);
     \\  if (lane == 0u) { t_m[0][sg] = dd0; t_m[1][sg] = dd1; }
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  if (m0 == 0 && tid == 0) {
+    \\    float a = 0.0f;
+    \\    for (int g = 0; g < 8; ++g) a += t_m[2][g];
+    \\    z_part[size_t(l0) * 125 + 24 * 5 + i] = a;
+    \\  }
     \\  if (tid < 2u) {
     \\    const int m = m0 + int(tid);
     \\    float a = 0.0f;
@@ -6679,11 +6704,13 @@ test "dsv41 hcStageFast: matches hcStage + hcSplitZ across L=1,6,10 (including r
     try expectLe("hcStageFast comb", relErrF(try sc_mod.hostF32(fast_sp.comb), try sc_mod.hostF32(ref_sp.comb)), 1e-5);
     // Width-exactness: L=1 and L=6 rows must be bit-identical to L=10 slices.
     const h10 = try hostOf(&sc, fast_all.h);
+    const z10 = try sc_mod.hostF32(fast_all.z);
     const p10 = try sc_mod.hostF32(fast_sp.comb);
     for ([_]usize{ 1, 6 }) |L| {
         const sub = try hcStageFast(&sc, try sc.slice(d.x, 0, 0, L), try sc.slice(d.cpre, 0, 0, L), d.w, d.hw, d.eps);
         const sub_sp = try hcSplitZ(&sc, sub.z, 4, 20, d.eps);
         try expectBitEqual("hcStageFast h width", try hostOf(&sc, sub.h), h10[0 .. L * d.d]);
+        try expectBitEqual("hcStageFast stream partials width", try sc_mod.hostF32(sub.z), z10[0 .. L * 125]);
         try expectBitEqual("hcStageFast comb width", try sc_mod.hostF32(sub_sp.comb), p10[0 .. L * 16]);
     }
     // Riding inside routeSplitSlots with z_part [10, 125].
