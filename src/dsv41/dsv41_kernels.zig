@@ -5009,7 +5009,8 @@ fn hcExpandFusedDef(sc: *Scope, x: A, y: A, post: A, comb: A, fp32: bool) !A {
             const d4: usize = @intCast(@divExact(sh[2], 4));
             var o: [1]A = undefined;
             const def = if (fp32) &hc_expand_v4_fp32_def else &hc_expand_v4_def;
-            try launch(sc, def, &.{ x, y, post, comb }, &.{.{ .shape = sh, .dt = dt }}, .{ (d4 + 31) / 32 * 32, L, 1 }, .{ 32, 1, 1 }, &.{}, &.{.{ .name = "T", .dt = dt }}, &o);
+            const tg: usize = if (fp32) 32 else 256;
+            try launch(sc, def, &.{ x, y, post, comb }, &.{.{ .shape = sh, .dt = dt }}, .{ (d4 + tg - 1) / tg * tg, L, 1 }, .{ tg, 1, 1 }, &.{}, &.{.{ .name = "T", .dt = dt }}, &o);
             return o[0];
         }
     }
