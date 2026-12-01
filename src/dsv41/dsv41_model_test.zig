@@ -1922,6 +1922,7 @@ test "dsv41 indexer: a row's head weights are the same bytes alone and beside ot
 }
 
 test "dsv41 index decode: scoring the candidate blocks' keys picks what the masked whole scan picks" {
+    try mlx.requireGpu();
     const gpu = mlx.gpuStream();
     if (!mlx.streamIsGpu(gpu)) return error.SkipZigTest;
     var sc = Scope.plain(testing.allocator, gpu);
