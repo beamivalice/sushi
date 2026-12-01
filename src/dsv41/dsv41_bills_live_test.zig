@@ -1,6 +1,8 @@
 //! DeepSeek-V4.1's bill on the tiny fixture, which needs MLX (`DSV41_TINY`).
 const std = @import("std");
 const bills = @import("../bills.zig");
+const bills_policy = @import("../bills_policy.zig");
+const bills_mlx = @import("../bills_mlx.zig");
 const dsv41_prefix = @import("dsv41_prefix.zig");
 const launch_state = @import("../server_state.zig");
 const mlx = @import("../mlx.zig");
@@ -29,14 +31,14 @@ test "dsv41 bills: a prefill holds its restore points beside the state with a RA
     const one = c.stateFixedBytes(cfg.drafterOn()) + seq * c.stateBytesPerToken();
     launch_state.prefix_cache_ram_enabled = false;
     launch_state.prefix_cache_disk_bytes = 0;
-    const off = bills.prefillNeededAtChunk(&cfg, seq, 0, 8, 512, .{});
+    const off = bills_mlx.prefillNeededAtChunk(&cfg, seq, 0, 8, 512, .{});
     try t.expectEqual(@as(u64, 0), bills.checkpointReserve(&cfg, seq, 512));
     for ([_][2]bool{ .{ true, false }, .{ true, true } }) |tiers| {
         launch_state.prefix_cache_ram_enabled = tiers[0];
         launch_state.prefix_cache_disk_bytes = if (tiers[1]) 20 << 30 else 0;
         // One checkpoint per 8192-token stride and the prompt end, plus the copy taken before a thin.
         try t.expectEqual(@as(u64, 4) * one, bills.checkpointReserve(&cfg, seq, 512));
-        try t.expectEqual(off + 4 * one * 5 / 4, bills.prefillNeededAtChunk(&cfg, seq, 0, 8, 512, .{}));
+        try t.expectEqual(off + 4 * one * 5 / 4, bills_mlx.prefillNeededAtChunk(&cfg, seq, 0, 8, 512, .{}));
         // The list is capped, whatever the prompt.
         try t.expectEqual(@as(u64, 5) * (c.stateFixedBytes(cfg.drafterOn()) + 1_000_000 * c.stateBytesPerToken()), bills.checkpointReserve(&cfg, 1_000_000, 512));
     }
@@ -52,7 +54,7 @@ test "dsv41 bills: a prefill holds its restore points beside the state with a RA
     try t.expectEqual(@min(launch_state.disk_writer_permit_bytes, rings + big * c.stateBytesPerToken()) + rings + kept, bills.checkpointReserve(&cfg, big, 512));
     try t.expect(bills.checkpointReserve(&cfg, 100, 512) == 2 * (rings + 100 * c.stateBytesPerToken()));
     // An entry on disk keeps its rows once and the fixed rings of one point per grid step.
-    try t.expectEqual(c.stateBytesPerToken() + (rings + dsv41_prefix.row_span - 1) / dsv41_prefix.row_span, bills.diskBytesPerToken(&cfg, 8));
+    try t.expectEqual(c.stateBytesPerToken() + (rings + dsv41_prefix.row_span - 1) / dsv41_prefix.row_span, bills_policy.diskBytesPerToken(&cfg, 8));
     launch_state.ssm_checkpoint_stride = 0;
     try t.expectEqual(@as(u64, 0), bills.checkpointReserve(&cfg, seq, 512));
 }

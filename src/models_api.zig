@@ -19,7 +19,7 @@ const slot_admission = @import("slot_admission.zig");
 const model_load = @import("model_load.zig");
 const model_registry_mod = @import("model_registry.zig");
 const model_discovery = @import("model_discovery.zig");
-const bills = @import("bills.zig");
+const bills_ledger = @import("bills_ledger.zig");
 const bills_machine = @import("bills_machine.zig");
 const bills_refusal = @import("bills_refusal.zig");
 const streaming_budget = @import("streaming_budget.zig");
@@ -800,7 +800,7 @@ fn estimateForPreview(
     }
     probe_cfg.overrides.cooler = arch_flags.coolerSettingOf(&probe_cfg, o);
     probe_cfg.stampCooler();
-    const on_ledger = bills.ledgerArch(&probe_cfg);
+    const on_ledger = bills_ledger.ledgerArch(&probe_cfg);
 
     const sch_mem_tenths: u32 = if (server_state.global_scheduler) |sch| sch.memory_budget_tenths else 0;
     const sch_ssd_bytes: u64 = if (server_state.global_scheduler) |sch| sch.ssd_budget_bytes else 0;
@@ -1250,7 +1250,7 @@ fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
         .kv_quant = kv.wireName(),
         .kv_cache = kv_cache,
         // A static-bill load runs the chunk it fixed (D4).
-        .prefill_chunk = if (config.static_prefill_chunk != 0) config.static_prefill_chunk else @as(usize, bills.checkpointStrideBase(config)),
+        .prefill_chunk = if (config.static_prefill_chunk != 0) config.static_prefill_chunk else @as(usize, bills_ledger.checkpointStrideBase(config)),
         .prefill_decode_share = scheduler_mod.prefillDecodeShare(),
         .mtp_loaded = mtpCapable(lm),
         .mtp_default_on = defaultEnableMtpForStreaming(lm.mtp != null, config.isMoe(), forceMtpFor(config), nativeMeasuredMoeHead(lm), model_mod.isServedArch(config.model_type), config.expert_streaming and !config.stream_mtp_head),

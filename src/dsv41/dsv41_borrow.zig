@@ -18,7 +18,7 @@ const dsv41_model = @import("dsv41_model.zig");
 
 /// The live headroom (`bills.headroomNow`), installed by the server. Unset (tests, `sushi kld`), nothing is ever released.
 pub var headroom_fn: ?*const fn (*const ModelConfig) Headroom = null;
-const Headroom = @import("../bills.zig").Headroom;
+const Headroom = @import("../bills_mlx.zig").Headroom;
 /// The need of the wide forward `beforeForward` is sizing, which a test's `headroom_fn` reads.
 pub var forward_need: u64 = 0;
 
@@ -1053,7 +1053,7 @@ test "dsv41 borrow: with decode on the engine of our own every forward installs 
             const sets = PoolProbe.own_sets;
             _ = endRequest(&config, PoolProbe.ops);
             try testing.expectEqual(sets, PoolProbe.own_sets);
-            const want_rest: u64 = if (@import("../bills.zig").ledgerArch(&config)) 0 else c.forwardCap(verify_rows, 1);
+            const want_rest: u64 = if (@import("../bills_ledger.zig").ledgerArch(&config)) 0 else c.forwardCap(verify_rows, 1);
             try testing.expectEqual(want_rest, @import("../arch/cooler.zig").restCap(&config));
             // The unload trims the engine's pool and leaves it without a cap for the next load.
             _ = unloadModel(&config, PoolProbe.ops);
@@ -1247,7 +1247,7 @@ test "dsv41 borrow: the ledger bills the pool that is parked: MLX's decode pool,
     try testing.expectEqual(c.forwardCap(verify_rows, 1), config.expertPoolBytes());
     try testing.expect(config.expertPoolBytes() < cfg_mod.dsv41_pool_bytes);
     // What a request's end leaves the engine is what the ledger billed (0 when on the static ledger).
-    const want_rest: u64 = if (@import("../bills.zig").ledgerArch(&config)) 0 else config.expertPoolBytes();
+    const want_rest: u64 = if (@import("../bills_ledger.zig").ledgerArch(&config)) 0 else config.expertPoolBytes();
     try testing.expectEqual(want_rest, @import("../arch/cooler.zig").restCap(&config));
 }
 

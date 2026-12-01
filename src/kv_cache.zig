@@ -4017,7 +4017,7 @@ fn requestHeldRows(cfg: *const @import("model.zig").ModelConfig, restored: c_int
 
 test "a Flash-Next cache restored at its rows or cold holds no more rows than its request's bill, nor than a prompt filling its context" {
     try mlx.requireGpu();
-    const bills = @import("bills.zig");
+    const bills_mlx = @import("bills_mlx.zig");
     var cfg = @import("bills_fixtures_test.zig").qwen4ExpOomConfig();
     // {context, restored, prompt, reply}: up to a chunk no reservation (`prefill_plan.reservedPrefillTokens`), so the
     // cache grows by the policy from where the restore left it; the last three end at their context.
@@ -4028,11 +4028,11 @@ test "a Flash-Next cache restored at its rows or cold holds no more rows than it
     var over: usize = 0;
     for (cases) |c| {
         cfg.pinned_context = @intCast(c[0]);
-        const ctx = bills.getEffectiveContextLength(&cfg);
+        const ctx = bills_mlx.getEffectiveContextLength(&cfg);
         const chunk: u64 = 2048;
         const held = try requestHeldRows(&cfg, c[1], c[2], c[3], chunk);
-        const billed = bills.cacheCapacityTokens(&cfg, @intCast(c[2]), @intCast(c[3]), chunk, ctx, 0, 8);
-        if (held > billed or billed > bills.cacheCapacityTokens(&cfg, ctx, 0, chunk, ctx, 0, 8)) over += 1;
+        const billed = bills_mlx.cacheCapacityTokens(&cfg, @intCast(c[2]), @intCast(c[3]), chunk, ctx, 0, 8);
+        if (held > billed or billed > bills_mlx.cacheCapacityTokens(&cfg, ctx, 0, chunk, ctx, 0, 8)) over += 1;
     }
     try testing.expectEqual(@as(usize, 0), over);
 }
@@ -4153,16 +4153,16 @@ fn warmTailHeldRows(cfg: *const @import("model.zig").ModelConfig, restored: c_in
 
 test "a warm Flash-Next request restored at all but its last token holds no more rows than its request's bill" {
     try mlx.requireGpu();
-    const bills = @import("bills.zig");
+    const bills_mlx = @import("bills_mlx.zig");
     var cfg = @import("bills_fixtures_test.zig").qwen4ExpOomConfig();
     // {restored, prompt, reply}: a regenerate's trimmed RAM restore (off the grid, exact rows), an SSD-sized one, and a
     // 50-token tail beside them.
     const cases = [_][3]c_int{ .{ 1900, 1901, 100 }, .{ 8000, 8001, 300 }, .{ 1900, 1950, 100 } };
     for (cases) |c| {
-        const ctx = bills.getEffectiveContextLength(&cfg);
+        const ctx = bills_mlx.getEffectiveContextLength(&cfg);
         const chunk: u64 = 2048;
         const held = try warmTailHeldRows(&cfg, c[0], c[1], c[2], chunk);
-        const billed = bills.cacheCapacityTokens(&cfg, @intCast(c[1]), @intCast(c[2]), chunk, ctx, 0, 8);
+        const billed = bills_mlx.cacheCapacityTokens(&cfg, @intCast(c[1]), @intCast(c[2]), chunk, ctx, 0, 8);
         if (held > billed) std.debug.print("restored {d} seq {d} reply {d}: held {d} rows, bill {d}\n", .{ c[0], c[1], c[2], held, billed });
         try testing.expect(held <= billed);
     }
@@ -4243,6 +4243,7 @@ const regrow_page_slack: u64 = mlx_pages.page;
 test "the dearest decode regrow of a request on MLX holds beside the grown cache no more than the request's bill carries beyond it, at every prompt and reply" {
     try mlx.requireGpu();
     const bills = @import("bills.zig");
+    const bills_mlx = @import("bills_mlx.zig");
     const fixtures = @import("bills_fixtures_test.zig");
     const s = mlx.gpuStream();
     var over: usize = 0;
@@ -4302,7 +4303,7 @@ test "the dearest decode regrow of a request on MLX holds beside the grown cache
         }
         const billed = terms.decode_regrow_bytes;
         // A ringed arch bills its sliding rings' compaction beside, which a decode step's regrow of the global layers never meets.
-        if (dearest > billed + regrow_page_slack or billed > @max(dearest + later_most + regrow_page_slack, bills.ringCompactionBytes(&cfg, bits))) {
+        if (dearest > billed + regrow_page_slack or billed > @max(dearest + later_most + regrow_page_slack, bills_mlx.ringCompactionBytes(&cfg, bits))) {
             over += 1;
             std.debug.print("{s} kv{d}: a {d}-token prompt + {d}: the dearest regrow holds {d} B past the grown buffers, billed {d} B\n", .{ cfg.model_type, bits, seq, max_tokens, dearest, billed });
         }
@@ -4314,6 +4315,8 @@ test "the dearest decode regrow of a request on MLX holds beside the grown cache
 test "the dearest decode regrow of the MTP head's cache on MLX holds beside the grown cache no more than the request's bill carries beyond it, at every prompt and reply" {
     try mlx.requireGpu();
     const bills = @import("bills.zig");
+    const bills_policy = @import("bills_policy.zig");
+    const bills_mlx = @import("bills_mlx.zig");
     const fixtures = @import("bills_fixtures_test.zig");
     if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     const s = mlx.gpuStream();
@@ -4322,12 +4325,12 @@ test "the dearest decode regrow of the MTP head's cache on MLX holds beside the 
     while (!cfg.isKvPerTokenLayer(first)) first += 1;
     // The head's own scheme is dense unless the kv-quant lever is on: its buffers are K and V alone, one layer of the trunk's shape.
     const kv_heads: u64 = cfg.layerKVHeads(first);
-    if (bills.mtpHeadKvBytesPerToken(&cfg) != kv_heads * (cfg.layerHeadDim(first) + cfg.layerVHeadDim(first)) * 2) return error.SkipZigTest;
+    if (bills_policy.mtpHeadKvBytesPerToken(&cfg) != kv_heads * (cfg.layerHeadDim(first) + cfg.layerVHeadDim(first)) * 2) return error.SkipZigTest;
     const chunk: u64 = 2048;
     var over: usize = 0;
     for ([_]u64{ 4096, 8192 }) |seq| for ([_]u64{ 1, 4096 }) |max_tokens| {
         const terms = bills.prefillRequestTerms(&cfg, seq, max_tokens, 8, chunk, .{ .mtp_on = true });
-        const end = KVCache.requestEnd(seq, max_tokens, bills.getEffectiveContextLength(&cfg), bills.speculativeRowsPastEnd(&cfg, .{ .mtp_on = true }));
+        const end = KVCache.requestEnd(seq, max_tokens, bills_mlx.getEffectiveContextLength(&cfg), bills_mlx.speculativeRowsPastEnd(&cfg, .{ .mtp_on = true }));
         var cache = try KVCache.initWithConfig(testing.allocator, 1, KVQuantConfig.dense);
         defer cache.deinit();
         cache.reserve(@intCast(@import("prefill_plan.zig").reservedPrefillTokens(&cfg, seq, max_tokens, chunk, 0)));

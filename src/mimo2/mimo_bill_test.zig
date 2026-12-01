@@ -1,6 +1,6 @@
 //! MiMo's bill tests that need MLX: they run in the MLX tier; the rest of mimo_bill.zig runs in test-host.
 const std = @import("std");
-const bills = @import("../bills.zig");
+const bills_policy = @import("../bills_policy.zig");
 const mlx = @import("../mlx.zig");
 
 /// MLX memory above where it started that one sliding layer's kv8 ring holds across one-row appends after its first
@@ -48,7 +48,7 @@ test "a kv8 sliding ring's appends on MLX stay inside the slot bill when MLX's p
     // holds every sliding layer's copy.
     const copied = try ringAppendHeld(true) -| try ringAppendHeld(false);
     try std.testing.expect(copied > 0);
-    try std.testing.expect(copied <= bills.ringAppendCopyBytes(&cfg, 8) / 39);
+    try std.testing.expect(copied <= bills_policy.ringAppendCopyBytes(&cfg, 8) / 39);
 }
 
 test "mimo fp8Scratch guards tail-merge cap cliffs, o_proj width, and non-NAX fallback" {

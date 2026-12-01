@@ -266,7 +266,7 @@ const LateUnwireHeadroom = struct {
     var req: usize = 0;
     var reads: u32 = 0;
     var borrowed = false;
-    fn headroom(_: *const model_mod.ModelConfig) @import("bills.zig").Headroom {
+    fn headroom(_: *const model_mod.ModelConfig) @import("bills_mlx.zig").Headroom {
         const need = @import("dsv41/dsv41_borrow.zig").forward_need;
         if (req == 0 and !borrowed and need > 0) {
             reads += 1;
@@ -317,7 +317,7 @@ test "cooler contract: the first served DeepSeek request after a Cooler load's w
             // decoder holds expert-cache pools a prefill can borrow: a resident one never takes the borrow path.
             const state = &arch_handle.trunk(sv.entry.handle.?).arch_state;
             // A build without DeepSeek (`-Darchs`) has no streamed decoder that lends.
-            const is_ledger = @import("bills.zig").ledgerArch(&ld.config);
+            const is_ledger = @import("bills_ledger.zig").ledgerArch(&ld.config);
             const lends = if (comptime @hasField(@TypeOf(state.*), "dsv41")) (!is_ledger and if (state.dsv41.stq_experts) |x| x.engine.borrow_from < x.engine.layers.len else false) else false;
             try testing.expectEqual(lends, LateUnwireHeadroom.borrowed);
             // A headroom read counts MLX's cache and the pool's free buffers as free: the first request starts as the second.
@@ -338,7 +338,7 @@ test "cooler contract: a resident load beside buffers already past a declared wi
     try mlx.requireGpu();
     const dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
     const a = testing.allocator;
-    const bills = @import("bills.zig");
+    const bills_server_state = @import("server_state.zig");
     const bills_machine = @import("bills_machine.zig");
     const status = @import("status.zig");
     const registry_mod = @import("model_registry.zig");
@@ -353,9 +353,9 @@ test "cooler contract: a resident load beside buffers already past a declared wi
     const mb_was = bills_machine.wired_limit_mb_override;
     defer bills_machine.wired_limit_mb_override = mb_was;
     bills_machine.wired_limit_mb_override = (total - (1 << 30)) >> 20;
-    const margin_was = bills.launch_state.wired_margin_flag_bytes;
-    defer bills.launch_state.wired_margin_flag_bytes = margin_was;
-    bills.launch_state.wired_margin_flag_bytes = total - (2 << 30);
+    const margin_was = bills_server_state.wired_margin_flag_bytes;
+    defer bills_server_state.wired_margin_flag_bytes = margin_was;
+    bills_server_state.wired_margin_flag_bytes = total - (2 << 30);
     const floor_was = bills_machine.gpu_floor_bytes.load(.monotonic);
     defer bills_machine.gpu_floor_bytes.store(floor_was, .monotonic);
 
@@ -497,7 +497,7 @@ test "cooler contract: a Cooler load beside a sealed one that the load cannot fi
         fn run(comptime C: type, dir: []const u8, _: []const u32) !void {
             const a = testing.allocator;
             var cfg = try contract.prepareConfig(C, dir, true);
-            const ledger = @import("bills.zig").ledgerArch(&cfg);
+            const ledger = @import("bills_ledger.zig").ledgerArch(&cfg);
             cfg.deinit(a);
             if (!ledger) return error.SkipZigTest;
             const registry_mod = @import("model_registry.zig");

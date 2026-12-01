@@ -635,7 +635,7 @@ pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const model.ModelCon
 pub fn setDiskGrownSpec(allocator: std.mem.Allocator, config: *const model.ModelConfig, disk: *kv_disk_cache.DiskTier) !void {
     disk.points_hold_state = true;
     const c = config.hy4flash orelse return;
-    try setRowSpan(allocator, &c, disk, row_span, @import("../bills.zig").defaultKvBits(config));
+    try setRowSpan(allocator, &c, disk, row_span, @import("../bills_policy.zig").defaultKvBits(config));
 }
 
 /// The tier's split of Hy4's points (`kv_disk_cache.GrownSpec`) on a grid of `span` tokens; its row bytes are the
@@ -919,14 +919,14 @@ test "hy4 prefix: a cache-biased load's SSD tier is its own namespace, apart fro
 }
 
 test "hy4 prefix: setDiskGrownSpec sets row_bytes from the configured KV width (8 and 16)" {
-    const bills = @import("../bills.zig");
+    const bills_server_state = @import("../server_state.zig");
     const B = @import("hy4_ledger.zig");
     const hy4_config = @import("hy4_config.zig");
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const prev_kv = bills.launch_state.configured_kv_quant;
-    defer bills.launch_state.configured_kv_quant = prev_kv;
-    bills.launch_state.configured_kv_quant = null;
+    const prev_kv = bills_server_state.configured_kv_quant;
+    defer bills_server_state.configured_kv_quant = prev_kv;
+    bills_server_state.configured_kv_quant = null;
     const c = try hy4_config.parseText(hy4_config.release_config);
     for ([_]struct { kv: kv_quant.KVQuantConfig, bits: u64 }{
         .{ .kv = .engine_default, .bits = 8 },

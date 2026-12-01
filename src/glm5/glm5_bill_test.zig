@@ -3,6 +3,9 @@ const std = @import("std");
 const test_note = @import("../test_note.zig");
 const model_mod = @import("../model.zig");
 const bills = @import("../bills.zig");
+const bills_policy = @import("../bills_policy.zig");
+const bills_mlx = @import("../bills_mlx.zig");
+const bills_server_state = @import("../server_state.zig");
 const fixtures = @import("../bills_fixtures_test.zig");
 const glm5_generate = @import("glm5_generate.zig");
 const glm5_prefix = @import("glm5_prefix.zig");
@@ -13,65 +16,65 @@ test "GLM admission bills the checkpoints and assistant window a request keeps; 
     cfg.dflash.loaded = true;
     cfg.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
     cfg.dflash.capture_bytes_per_token = (5 * 4096 + 2 * 4096) * 2 + 5 * 8 * 128 * 4;
-    const saved = .{ bills.launch_state.prefix_cache_capacity, bills.launch_state.ssm_checkpoint_stride, bills.launch_state.ssm_checkpoint_max };
+    const saved = .{ bills_server_state.prefix_cache_capacity, bills_server_state.ssm_checkpoint_stride, bills_server_state.ssm_checkpoint_max };
     const tiers = fixtures.TierGuard.pin(true, 0);
     defer tiers.restore();
     defer {
-        bills.launch_state.prefix_cache_capacity = saved[0];
-        bills.launch_state.ssm_checkpoint_stride = saved[1];
-        bills.launch_state.ssm_checkpoint_max = saved[2];
+        bills_server_state.prefix_cache_capacity = saved[0];
+        bills_server_state.ssm_checkpoint_stride = saved[1];
+        bills_server_state.ssm_checkpoint_max = saved[2];
     }
-    bills.launch_state.ssm_checkpoint_stride = 256;
-    bills.launch_state.ssm_checkpoint_max = 16;
+    bills_server_state.ssm_checkpoint_stride = 256;
+    bills_server_state.ssm_checkpoint_max = 16;
     const per_cp = cfg.ssmCheckpointBytes();
     try std.testing.expectEqual(@as(u64, 147_619_840), per_cp);
-    bills.launch_state.prefix_cache_capacity = 0;
-    const off = bills.prefillNeededAtChunk(&cfg, 65536, 1024, 8, 2048, .{ .checkpoints = 8 });
-    const sizer_off = bills.prefillTransientReserve(&cfg, 8, 2048);
-    const ctx_off = bills.memoryContextAtChunk(&cfg, 8, 120 << 30, 100 << 30, 2048);
+    bills_server_state.prefix_cache_capacity = 0;
+    const off = bills_mlx.prefillNeededAtChunk(&cfg, 65536, 1024, 8, 2048, .{ .checkpoints = 8 });
+    const sizer_off = bills_mlx.prefillTransientReserve(&cfg, 8, 2048);
+    const ctx_off = bills_mlx.memoryContextAtChunk(&cfg, 8, 120 << 30, 100 << 30, 2048);
     const cap = glm5_prefix.checkpointMax(16);
     try std.testing.expectEqual(@as(u64, 0), glm_bill.glmPrefixStateBytes(&cfg, 65536, .{ .checkpoints = cap }));
-    bills.launch_state.prefix_cache_capacity = 32;
+    bills_server_state.prefix_cache_capacity = 32;
     // Every 8192-token grid point and the prompt end, thinned to the GLM cap; the newest
     // copy exists before each thin.
     const held = @as(u64, glm_bill.glmPrefillSchedule(65536, 0, cap).peak) * per_cp + cfg.dflash.window_bytes;
     try std.testing.expectEqual(held, glm_bill.glmPrefixStateBytes(&cfg, 65536, .{ .checkpoints = cap }));
-    const on = bills.prefillNeededAtChunk(&cfg, 65536, 1024, 8, 2048, .{ .checkpoints = cap });
+    const on = bills_mlx.prefillNeededAtChunk(&cfg, 65536, 1024, 8, 2048, .{ .checkpoints = cap });
     try std.testing.expect(on - off >= held * 5 / 4 - 1 and on - off <= held * 5 / 4 + 1);
     // Fewer checkpoints hold fewer copies; none hold no window either.
     try std.testing.expectEqual(2 * per_cp + cfg.dflash.window_bytes, glm_bill.glmPrefixStateBytes(&cfg, 65536, .{ .checkpoints = 1 }));
-    try std.testing.expectEqual(off, bills.prefillNeededAtChunk(&cfg, 65536, 1024, 8, 2048, .{}));
+    try std.testing.expectEqual(off, bills_mlx.prefillNeededAtChunk(&cfg, 65536, 1024, 8, 2048, .{}));
     // The advertised context and the RAM tier's clamp are sized as with the cache off.
-    try std.testing.expectEqual(sizer_off, bills.prefillTransientReserve(&cfg, 8, 2048));
-    try std.testing.expectEqual(@as(u64, 0), bills.ctxSizingCacheReserve(&cfg));
-    try std.testing.expectEqual(ctx_off, bills.memoryContextAtChunk(&cfg, 8, 120 << 30, 100 << 30, 2048));
+    try std.testing.expectEqual(sizer_off, bills_mlx.prefillTransientReserve(&cfg, 8, 2048));
+    try std.testing.expectEqual(@as(u64, 0), bills_policy.ctxSizingCacheReserve(&cfg));
+    try std.testing.expectEqual(ctx_off, bills_mlx.memoryContextAtChunk(&cfg, 8, 120 << 30, 100 << 30, 2048));
     // A warm restore at 61440 captures only over its own span: the prompt-end checkpoint (the grid point 65536 is past the loop's end).
-    try std.testing.expectEqual(per_cp, bills.retainedSsmCheckpointBytes(&cfg, 65536, 61440, 2048));
-    try std.testing.expect(bills.prefillNeededAtChunk(&cfg, 65536, 1024, 8, 2048, .{ .matched_tokens = 61440, .checkpoints = cap }) < on);
+    try std.testing.expectEqual(per_cp, bills_mlx.retainedSsmCheckpointBytes(&cfg, 65536, 61440, 2048));
+    try std.testing.expect(bills_mlx.prefillNeededAtChunk(&cfg, 65536, 1024, 8, 2048, .{ .matched_tokens = 61440, .checkpoints = cap }) < on);
 }
 
 test "GLM bills two KDA states, not eight, while its prefill moves each to SSD and frees the RAM copy" {
     var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     cfg.dflash.loaded = true;
     cfg.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
-    const saved = .{ bills.launch_state.prefix_cache_capacity, bills.launch_state.ssm_checkpoint_stride, bills.launch_state.ssm_checkpoint_max, bills.launch_state.prefix_cache_disk_bytes, bills.launch_state.prefix_cache_ram_enabled };
+    const saved = .{ bills_server_state.prefix_cache_capacity, bills_server_state.ssm_checkpoint_stride, bills_server_state.ssm_checkpoint_max, bills_server_state.prefix_cache_disk_bytes, bills_server_state.prefix_cache_ram_enabled };
     defer {
-        bills.launch_state.prefix_cache_capacity = saved[0];
-        bills.launch_state.ssm_checkpoint_stride = saved[1];
-        bills.launch_state.ssm_checkpoint_max = saved[2];
-        bills.launch_state.prefix_cache_disk_bytes = saved[3];
-        bills.launch_state.prefix_cache_ram_enabled = saved[4];
+        bills_server_state.prefix_cache_capacity = saved[0];
+        bills_server_state.ssm_checkpoint_stride = saved[1];
+        bills_server_state.ssm_checkpoint_max = saved[2];
+        bills_server_state.prefix_cache_disk_bytes = saved[3];
+        bills_server_state.prefix_cache_ram_enabled = saved[4];
     }
-    bills.launch_state.ssm_checkpoint_stride = 256;
-    bills.launch_state.ssm_checkpoint_max = 16;
-    bills.launch_state.prefix_cache_capacity = 32;
-    bills.launch_state.prefix_cache_disk_bytes = 12 << 30;
-    bills.launch_state.prefix_cache_ram_enabled = false;
+    bills_server_state.ssm_checkpoint_stride = 256;
+    bills_server_state.ssm_checkpoint_max = 16;
+    bills_server_state.prefix_cache_capacity = 32;
+    bills_server_state.prefix_cache_disk_bytes = 12 << 30;
+    bills_server_state.prefix_cache_ram_enabled = false;
     const per_cp = cfg.ssmCheckpointBytes();
     const window = cfg.dflash.window_bytes;
     const cap = glm5_prefix.checkpointMax(16);
-    const keeps = bills.WarmPrefix{ .checkpoints = cap };
-    const releases = bills.WarmPrefix{ .checkpoints = cap, .released = true };
+    const keeps = bills_mlx.WarmPrefix{ .checkpoints = cap };
+    const releases = bills_mlx.WarmPrefix{ .checkpoints = cap, .released = true };
     // 65,536 tokens capture 7 grid points and the prompt end: eight held before, two now.
     try std.testing.expectEqual(8 * per_cp + window, glm_bill.glmPrefixStateBytes(&cfg, 65536, keeps));
     try std.testing.expectEqual(2 * per_cp + window, glm_bill.glmPrefixStateBytes(&cfg, 65536, releases));
@@ -81,8 +84,8 @@ test "GLM bills two KDA states, not eight, while its prefill moves each to SSD a
     try std.testing.expectEqual(8 * per_cp + window, glm_bill.glmCommitStateBytes(&cfg, 65536, keeps, 8));
     try std.testing.expectEqual(2 * per_cp + window, glm_bill.glmCommitStateBytes(&cfg, 65536, releases, 8));
     // Admission follows the storage: the difference is the six states that are no longer held (a 5/4 margin rides the checkpoints).
-    const kept_bill = bills.prefillNeededAtChunk(&cfg, 65536, 1024, 8, 2048, keeps);
-    const released_bill = bills.prefillNeededAtChunk(&cfg, 65536, 1024, 8, 2048, releases);
+    const kept_bill = bills_mlx.prefillNeededAtChunk(&cfg, 65536, 1024, 8, 2048, keeps);
+    const released_bill = bills_mlx.prefillNeededAtChunk(&cfg, 65536, 1024, 8, 2048, releases);
     try std.testing.expect(kept_bill - released_bill >= 6 * per_cp * 5 / 4 - 1 and kept_bill - released_bill <= 6 * per_cp * 5 / 4 + 1);
 }
 
@@ -90,33 +93,33 @@ test "a thought point is one more checkpoint state in the bill: every Qwen reque
 
     try test_note.needArchs(&.{"qwen4"});
     const t = std.testing;
-    const saved = .{ bills.launch_state.prefix_cache_capacity, bills.launch_state.ssm_checkpoint_stride, bills.launch_state.ssm_checkpoint_max, bills.launch_state.prefix_cache_disk_bytes, bills.launch_state.prefix_cache_ram_enabled };
+    const saved = .{ bills_server_state.prefix_cache_capacity, bills_server_state.ssm_checkpoint_stride, bills_server_state.ssm_checkpoint_max, bills_server_state.prefix_cache_disk_bytes, bills_server_state.prefix_cache_ram_enabled };
     defer {
-        bills.launch_state.prefix_cache_capacity = saved[0];
-        bills.launch_state.ssm_checkpoint_stride = saved[1];
-        bills.launch_state.ssm_checkpoint_max = saved[2];
-        bills.launch_state.prefix_cache_disk_bytes = saved[3];
-        bills.launch_state.prefix_cache_ram_enabled = saved[4];
+        bills_server_state.prefix_cache_capacity = saved[0];
+        bills_server_state.ssm_checkpoint_stride = saved[1];
+        bills_server_state.ssm_checkpoint_max = saved[2];
+        bills_server_state.prefix_cache_disk_bytes = saved[3];
+        bills_server_state.prefix_cache_ram_enabled = saved[4];
     }
-    bills.launch_state.ssm_checkpoint_stride = 256;
-    bills.launch_state.ssm_checkpoint_max = 16;
-    bills.launch_state.prefix_cache_capacity = 32;
-    bills.launch_state.prefix_cache_disk_bytes = 12 << 30;
-    bills.launch_state.prefix_cache_ram_enabled = false;
+    bills_server_state.ssm_checkpoint_stride = 256;
+    bills_server_state.ssm_checkpoint_max = 16;
+    bills_server_state.prefix_cache_capacity = 32;
+    bills_server_state.prefix_cache_disk_bytes = 12 << 30;
+    bills_server_state.prefix_cache_ram_enabled = false;
 
     var qwen = try model_mod.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer qwen.deinit(t.allocator);
     qwen.expert_layout = .exl3_k4;
     const q_per = qwen.ssmCheckpointBytes();
     try t.expect(q_per > 0);
-    try t.expectEqual(q_per, bills.thoughtPointBytes(&qwen, .{ .thought = true }));
-    try t.expectEqual(@as(u64, 0), bills.thoughtPointBytes(&qwen, .{}));
+    try t.expectEqual(q_per, bills_mlx.thoughtPointBytes(&qwen, .{ .thought = true }));
+    try t.expectEqual(@as(u64, 0), bills_mlx.thoughtPointBytes(&qwen, .{}));
     const q_terms = bills.prefillRequestTerms(&qwen, 4096, 1024, 8, 512, .{ .thought = true });
-    try t.expectEqual(bills.retainedSsmCheckpointBytes(&qwen, 4096, 0, 512) + q_per, q_terms.checkpoint_bytes);
-    try t.expectEqual(bills.retainedSsmCheckpointBytes(&qwen, 4096, 0, 512), bills.prefillRequestTerms(&qwen, 4096, 1024, 8, 512, .{}).checkpoint_bytes);
-    bills.launch_state.ssm_checkpoint_stride = 0;
-    try t.expectEqual(@as(u64, 0), bills.thoughtPointBytes(&qwen, .{ .thought = true }));
-    bills.launch_state.ssm_checkpoint_stride = 256;
+    try t.expectEqual(bills_mlx.retainedSsmCheckpointBytes(&qwen, 4096, 0, 512) + q_per, q_terms.checkpoint_bytes);
+    try t.expectEqual(bills_mlx.retainedSsmCheckpointBytes(&qwen, 4096, 0, 512), bills.prefillRequestTerms(&qwen, 4096, 1024, 8, 512, .{}).checkpoint_bytes);
+    bills_server_state.ssm_checkpoint_stride = 0;
+    try t.expectEqual(@as(u64, 0), bills_mlx.thoughtPointBytes(&qwen, .{ .thought = true }));
+    bills_server_state.ssm_checkpoint_stride = 256;
 
     var glm = try model_mod.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
     defer glm.deinit(t.allocator);
@@ -128,8 +131,8 @@ test "a thought point is one more checkpoint state in the bill: every Qwen reque
     // A request that takes no thought point, keeps no checkpoints, or has no tier to take one bills nothing.
     try t.expectEqual(@as(u64, 0), glm_bill.glmThoughtPointBytes(&glm, .{ .checkpoints = 8 }));
     try t.expectEqual(@as(u64, 0), glm_bill.glmThoughtPointBytes(&glm, .{ .thought = true }));
-    bills.launch_state.prefix_cache_capacity = 0;
-    bills.launch_state.prefix_cache_disk_bytes = 0;
+    bills_server_state.prefix_cache_capacity = 0;
+    bills_server_state.prefix_cache_disk_bytes = 0;
     try t.expectEqual(@as(u64, 0), glm_bill.glmThoughtPointBytes(&glm, .{ .checkpoints = 8, .thought = true }));
 }
 
@@ -140,28 +143,28 @@ test "GLM admission bills the commit's row copy, so a long generation cannot com
     var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     cfg.dflash.loaded = true;
     cfg.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
-    const saved = .{ bills.launch_state.prefix_cache_capacity, bills.launch_state.ssm_checkpoint_stride, bills.launch_state.prefix_cache_disk_bytes, bills.launch_state.prefix_cache_ram_enabled, bills.launch_state.prefix_cache_mem_bytes };
+    const saved = .{ bills_server_state.prefix_cache_capacity, bills_server_state.ssm_checkpoint_stride, bills_server_state.prefix_cache_disk_bytes, bills_server_state.prefix_cache_ram_enabled, bills_server_state.prefix_cache_mem_bytes };
     defer {
-        bills.launch_state.prefix_cache_capacity = saved[0];
-        bills.launch_state.ssm_checkpoint_stride = saved[1];
-        bills.launch_state.prefix_cache_disk_bytes = saved[2];
-        bills.launch_state.prefix_cache_ram_enabled = saved[3];
-        bills.launch_state.prefix_cache_mem_bytes = saved[4];
+        bills_server_state.prefix_cache_capacity = saved[0];
+        bills_server_state.ssm_checkpoint_stride = saved[1];
+        bills_server_state.prefix_cache_disk_bytes = saved[2];
+        bills_server_state.prefix_cache_ram_enabled = saved[3];
+        bills_server_state.prefix_cache_mem_bytes = saved[4];
     }
-    bills.launch_state.ssm_checkpoint_stride = 256;
-    bills.launch_state.prefix_cache_capacity = 32;
-    bills.launch_state.prefix_cache_mem_bytes = glm_bill.PREFIX_CACHE_MEM_DEFAULT;
+    bills_server_state.ssm_checkpoint_stride = 256;
+    bills_server_state.prefix_cache_capacity = 32;
+    bills_server_state.prefix_cache_mem_bytes = glm_bill.PREFIX_CACHE_MEM_DEFAULT;
     const per_cp = cfg.ssmCheckpointBytes();
-    const row_bytes = bills.sessionBytesPerToken(&cfg, 8);
+    const row_bytes = bills_policy.sessionBytesPerToken(&cfg, 8);
     const cap = glm5_prefix.checkpointMax(16);
     const Arm = struct { ram: bool, disk: u64 };
     for ([_]Arm{ .{ .ram = true, .disk = 0 }, .{ .ram = false, .disk = 12 << 30 }, .{ .ram = true, .disk = 12 << 30 } }) |arm| {
         const ram = arm.ram;
-        bills.launch_state.prefix_cache_ram_enabled = ram;
-        bills.launch_state.prefix_cache_disk_bytes = arm.disk;
+        bills_server_state.prefix_cache_ram_enabled = ram;
+        bills_server_state.prefix_cache_disk_bytes = arm.disk;
         const staged: u64 = 0;
         for ([_]u64{ 64, 131_072, 900_000, 1_040_000 }) |seq| {
-            const max_tokens: u32 = @intCast(bills.getEffectiveContextLength(&cfg) - seq);
+            const max_tokens: u32 = @intCast(bills_mlx.getEffectiveContextLength(&cfg) - seq);
             const oracle = glm5_generate.glmCaptureOracle(glm5_generate.glm_checkpoint_stride, glm5_generate.glm_capture_stride, cap, 0, seq, 2048);
             // Eight spread checkpoints below the newest, each at its real size.
             var positions: [8]usize = undefined;
@@ -172,7 +175,7 @@ test "GLM admission bills the commit's row copy, so a long generation cannot com
             // The SSD tier copies none: its flush reads the request's own rows.
             const copied_len = if (!ram) 0 else glm5_prefix.glmCommitLenFor(
                 .min_span_recency,
-                bills.resolvedPrefixCacheMem(),
+                bills_policy.resolvedPrefixCacheMem(),
                 false,
                 oracle.newest,
                 row_bytes,
@@ -181,21 +184,21 @@ test "GLM admission bills the commit's row copy, so a long generation cannot com
                 bytes[8 - kept ..],
             ) orelse 0;
             const commit_peak = glm_bill.glmCacheBytes(&cfg, seq, max_tokens, 8) + copied_len * row_bytes + @as(u64, @intCast(kept)) * per_cp + cfg.dflash.window_bytes + staged;
-            const needed = bills.prefillNeededAtChunk(&cfg, seq, max_tokens, 8, 2048, .{ .checkpoints = cap });
+            const needed = bills_mlx.prefillNeededAtChunk(&cfg, seq, max_tokens, 8, 2048, .{ .checkpoints = cap });
             std.testing.expect(needed >= commit_peak) catch |e| {
                 std.debug.print("ram={any} seq {d}: admitted {d} bytes, commit peaks at {d}\n", .{ ram, seq, needed, commit_peak });
                 return e;
             };
             // A long prompt's checkpoints are priced by its prefill alone: the copy is smaller than its transient.
-            const warm = bills.WarmPrefix{ .checkpoints = cap };
+            const warm = bills_mlx.WarmPrefix{ .checkpoints = cap };
             try std.testing.expect(glm_bill.glmCommitStateBytes(&cfg, seq, warm, 8) <= glm_bill.glm5TransientBytes(&cfg, seq, 2048, 8) +| glm_bill.glmPrefixStateBytes(&cfg, seq, warm));
             // SSD-only: checkpoints, window and the writer's staged bytes, no rows at any length.
             if (!ram) try std.testing.expectEqual(@as(u64, @min(oracle.events, cap)) * per_cp + cfg.dflash.window_bytes + staged, glm_bill.glmCommitStateBytes(&cfg, seq, warm, 8));
             // Both tiers: the RAM tier's copy; the disk tier adds no term of its own here.
             if (ram and arm.disk > 0) {
-                bills.launch_state.prefix_cache_disk_bytes = 0;
+                bills_server_state.prefix_cache_disk_bytes = 0;
                 const ram_only = glm_bill.glmCommitStateBytes(&cfg, seq, warm, 8);
-                bills.launch_state.prefix_cache_disk_bytes = arm.disk;
+                bills_server_state.prefix_cache_disk_bytes = arm.disk;
                 try std.testing.expectEqual(ram_only, glm_bill.glmCommitStateBytes(&cfg, seq, warm, 8));
             }
         }
@@ -210,7 +213,7 @@ test "GLM prefill bills the packed selection planes of its history" {
     // Beyond selection planes, only the growing kv8 latent (544) and pooled index (64) scale with history.
     const growth = (long - short) * (544 + 64);
     const planes = try attention.selectionScratchBytes(long) - try attention.selectionScratchBytes(short);
-    try std.testing.expectEqual(growth + planes, bills.prefillTransientReserveAtKv(&cfg, 8, 2048, long) - bills.prefillTransientReserveAtKv(&cfg, 8, 2048, short));
+    try std.testing.expectEqual(growth + planes, bills_mlx.prefillTransientReserveAtKv(&cfg, 8, 2048, long) - bills_mlx.prefillTransientReserveAtKv(&cfg, 8, 2048, short));
 }
 
 test "GLM DFlash2 reserve at prefill end fits the admission bill at every request shape" {
@@ -305,7 +308,7 @@ test "a native GLM decode step's regrow, one buffer's old copy and tail, fits wh
                 const max_tokens: u32 = @intCast(@min(shape[1], ctx - shape[0]));
                 // Old copy and zero tail make up the grown buffer whole, at most the cache's final rows.
                 const regrow = glm_bill.glmCacheRows(&cfg, shape[0], max_tokens, kv_bits) * row;
-                const beyond = glm_bill.requestBill(&cfg, shape[0], max_tokens, kv_bits, 2048, .{}).? - glm_bill.glmCacheBytes(&cfg, shape[0], max_tokens, kv_bits) - bills.slotRingBytes(&cfg, kv_bits);
+                const beyond = glm_bill.requestBill(&cfg, shape[0], max_tokens, kv_bits, 2048, .{}).? - glm_bill.glmCacheBytes(&cfg, shape[0], max_tokens, kv_bits) - bills_policy.slotRingBytes(&cfg, kv_bits);
                 if (regrow > beyond) {
                     short += 1;
                     std.debug.print("ctx {d} kv{d} {d}+{d}: regrow {d} B, bill beyond the cache and its ring {d} B\n", .{ ctx, kv_bits, shape[0], max_tokens, regrow, beyond });

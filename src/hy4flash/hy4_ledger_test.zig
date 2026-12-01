@@ -5,6 +5,9 @@ const std = @import("std");
 const testing = std.testing;
 const mlx = @import("../mlx.zig");
 const bills = @import("../bills.zig");
+const bills_policy = @import("../bills_policy.zig");
+const bills_ledger = @import("../bills_ledger.zig");
+const bills_mlx = @import("../bills_mlx.zig");
 const bills_machine = @import("../bills_machine.zig");
 const ledger = @import("../ledger.zig");
 const static_bill = @import("../static_bill.zig");
@@ -361,18 +364,18 @@ test "hy4 ledger: a load that plans commits its model bill at the seal, its warm
             try testing.expectEqual(bills_machine.billMarginBytes(), l.of(.margin));
             try testing.expect(ld.config.pinned_context > 0);
             // The ledger carries the terms of the chunk the load fixed, at its KV width.
-            const kv = bills.defaultKvBits(&ld.config);
+            const kv = bills_policy.defaultKvBits(&ld.config);
             const terms = l.terms.?;
-            try testing.expectEqual(bills.ledgerTermsAt(&ld.config, kv, ld.config.static_prefill_chunk).?, terms);
+            try testing.expectEqual(bills_ledger.ledgerTermsAt(&ld.config, kv, ld.config.static_prefill_chunk).?, terms);
             // The seal computed the context once and kept it on the ledger, where the context readers find it.
-            const fits = ledger.contextFor(l.budget() - l.snapshot().modelBill(), terms, bills.ledgerWindow(&ld.config));
+            const fits = ledger.contextFor(l.budget() - l.snapshot().modelBill(), terms, bills_ledger.ledgerWindow(&ld.config));
             try testing.expectEqual(fits, l.context.load(.acquire));
             try testing.expectEqual(fits, ld.config.pinned_context);
-            try testing.expectEqual(fits, bills.memoryContextAtChunk(&ld.config, kv, 0, 0, ld.config.static_prefill_chunk));
+            try testing.expectEqual(fits, bills_mlx.memoryContextAtChunk(&ld.config, kv, 0, 0, ld.config.static_prefill_chunk));
             // The arena was made before the warm, which ran its prefill there as a request does: its widest request asked
             // and held of the pool no more than the terms at its reach.
             const w = cooler_warm.longest_for_test orelse return error.TestNoWarmMeasured;
-            const reach = bills.warmLongestPrompt(&ld.config, ld.config.static_prefill_chunk) + bills.WARM_REPLY_TOKENS;
+            const reach = bills_policy.warmLongestPrompt(&ld.config, ld.config.static_prefill_chunk) + bills_policy.WARM_REPLY_TOKENS;
             errdefer std.debug.print("{s}: the warm's widest request asked {d} B, held {d} B, against its bill {d} B (the terms at its reach alone {d} B)\n", .{ dir, w.asked, w.held, w.bill, terms.at(reach) });
             try testing.expectEqual(terms.at(reach), w.bill);
             try testing.expect(w.asked <= w.bill);
@@ -768,7 +771,7 @@ fn sealedTight(ld: *Load, comptime C: type, dir: []const u8, ctx: u32) !Tight {
     errdefer ld.discard();
     const job = model_load.JobTurn.begin(ld.h, &ld.config);
     defer job.end();
-    const kv_cfg = bills.kvCacheForLaunch(&ld.config, null).config;
+    const kv_cfg = bills_policy.kvCacheForLaunch(&ld.config, null).config;
     try ld.xfm.cache.reinit(ld.config.num_hidden_layers, kv_cfg);
     const mtp_on = ld.mtpOn();
     if (mtp_on) _ = try @import("../arch/arch_state.zig").buildDraftRerank(ld.xfm);
@@ -778,13 +781,13 @@ fn sealedTight(ld: *Load, comptime C: type, dir: []const u8, ctx: u32) !Tight {
     var measured: model_load.PlanArena = .{ .xfm = ld.xfm };
     try cooler.planRecord(ld.xfm, null);
     const widest = @import("../arch/config.zig").staticChunkDefault(&ld.config);
-    const tight = (try measured.arena().of(widest)) + bills.ledgerTermsAt(&ld.config, bills.defaultKvBits(&ld.config), widest).?.at(ctx);
+    const tight = (try measured.arena().of(widest)) + bills_ledger.ledgerTermsAt(&ld.config, bills_policy.defaultKvBits(&ld.config), widest).?.at(ctx);
     if (tight > room) return error.SkipZigTest;
     const l = ld.config.static_ledger.?;
     l.setBudget(l.budget() - (room - tight));
     ld.config.overrides.ctx = ctx;
     const chunk = try bills.fixStaticPrefillChunk(&ld.config, .{ .room = tight, .arena = measured.arena() });
-    l.terms = bills.ledgerTermsAt(&ld.config, bills.defaultKvBits(&ld.config), chunk).?;
+    l.terms = bills_ledger.ledgerTermsAt(&ld.config, bills_policy.defaultKvBits(&ld.config), chunk).?;
     ld.xfm.config.static_prefill_chunk = chunk;
     ld.xfm.config.pinned_prefill_chunk = chunk;
     try cooler.planLoad(ld.xfm);
@@ -804,18 +807,18 @@ test "hy4 ledger: a fixed context the seal's lines no longer hold refuses the lo
             try testing.expectEqual(@as(u32, 0), l.context.load(.acquire));
             try testing.expectError(error.ContextDoesNotFit, t.sealed);
             var buf: [256]u8 = undefined;
-            const b = switch (bills.prefillChunkBounds(&buf, &ld.config)) {
+            const b = switch (bills_ledger.prefillChunkBounds(&buf, &ld.config)) {
                 .bounds => |b| b,
                 else => return error.TestExpectedBounds,
             };
             const bill = static_bill.Before.modelBill(ld.before);
             const held = bill.sum() - bill.arena;
-            const kv = bills.defaultKvBits(&ld.config);
-            const rung = (try bills.chunkHoldingContext(&ld.config, b, t.chunk, t.tokens, held, l.budget(), t.arena)) orelse return error.TestNoRungHoldsIt;
+            const kv = bills_policy.defaultKvBits(&ld.config);
+            const rung = (try bills_ledger.chunkHoldingContext(&ld.config, b, t.chunk, t.tokens, held, l.budget(), t.arena)) orelse return error.TestNoRungHoldsIt;
             errdefer std.debug.print("{s}: a context of {d} tokens fixed at chunk {d}; the rung {d} holds it\n", .{ dir, t.tokens, t.chunk, rung });
             try testing.expect(rung < t.chunk and rung >= b.min);
-            try testing.expect(held + try t.arena.of(rung) + bills.ledgerTermsAt(&ld.config, kv, rung).?.at(t.tokens) <= l.budget());
-            try testing.expect(held + try t.arena.of(t.chunk) + bills.ledgerTermsAt(&ld.config, kv, t.chunk).?.at(t.tokens) > l.budget());
+            try testing.expect(held + try t.arena.of(rung) + bills_ledger.ledgerTermsAt(&ld.config, kv, rung).?.at(t.tokens) <= l.budget());
+            try testing.expect(held + try t.arena.of(t.chunk) + bills_ledger.ledgerTermsAt(&ld.config, kv, t.chunk).?.at(t.tokens) > l.budget());
         }
     }.run);
 }

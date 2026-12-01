@@ -1,0 +1,340 @@
+//! Static-bill / ledger load sizing and chunk planner (MLX-free, host tier). Rank 3 leaf in
+//! the bills DAG: imports only `bills_machine.zig` and `bills_policy.zig` (never `bills_mlx.zig`,
+//! `streaming_budget.zig`, or `bills.zig`) so dropping legacy MLX in 2.0 leaves the static-bill
+//! ledger planner untouched.
+const std = @import("std");
+const arch_config = @import("arch/config.zig");
+const settings_resolve = @import("settings_resolve.zig");
+const cooler_side = @import("cooler_side.zig");
+const model_mod = @import("model.zig");
+const model_settings = @import("model_settings.zig");
+const ledger_mod = @import("ledger.zig");
+const launch_state = @import("server_state.zig");
+const bills_machine = @import("bills_machine.zig");
+const bills_policy = @import("bills_policy.zig");
+const testing = std.testing;
+
+/// The context a load plans its forwards to: a manual context, which caps every request, else the model's cap (auto
+/// context is solved on the ledger after the plans, so it cannot bound them). A manual context narrower than the load's
+/// own served warm is planned to the warm's reach at the widest chunk the ledger may fix, a verify block past it.
+pub fn planReach(config: *const model_mod.ModelConfig) u32 {
+    const cap = config.contextCap();
+    const manual = bills_policy.manualContext(config);
+    if (manual == 0 or manual >= cap) return cap;
+    const warm = bills_policy.warmReach(config, if (ledgerArch(config)) arch_config.staticChunkMax(config) else 0) + @import("mtp_policy.zig").mtpVerifyDraftsMax(config) + 1;
+    return @intCast(@min(cap, @max(manual, warm)));
+}
+
+/// Explicit or session-pinned context for a resident-budgeted load:
+/// `--ctx-size`, else `model-settings.json` `ctx_size`, else `pinned_context` (D89). 0 when unpinned.
+pub fn expertStreamingPinnedContext(config: *const model_mod.ModelConfig) u32 {
+    const manual = bills_policy.manualContext(config);
+    if (manual > 0) return manual;
+    return config.pinned_context;
+}
+
+pub fn expertStreamingPlannedSeq(config: *const model_mod.ModelConfig) u64 {
+    const manual = bills_policy.manualContext(config);
+    if (manual > 0) return manual;
+    if (config.expert_resident) {
+        // Unpinned resident pack under `--memory-budget-gb`: price at one request of the narrowest chunk so
+        // weights + minimal serving stay resident, letting `static_bill.seal` (`ledger.contextFor`) fix the exact
+        // context the remaining room holds (preferring resident-at-smaller-context over streamed-at-full-context).
+        // A session-pinned reload (`pinned_context > 0`) keeps full-context pricing so D89 is honored.
+        if (config.pinned_context > 0) return config.pinned_context;
+        return @min(config.contextCap(), chunkBoundsOf(config).min);
+    }
+    return @min(config.contextCap(), 65_536);
+}
+
+/// The rows a model's prefill chunk is chosen within (`settings_resolve.ChunkBounds`). `max_given` / `min_given`: a flag
+/// or a model-settings key named it; else it is the model's default.
+pub const ChunkBounds = settings_resolve.ChunkBounds;
+
+pub const ChunkBoundsPick = union(enum) {
+    bounds: ChunkBounds,
+    /// The line the launch refuses with.
+    refused: []const u8,
+};
+
+/// The refusal line of `settings_resolve.chunkBounds`, the ONE decision: any value not on a rung, or a min above a GIVEN
+/// max, is refused by name. `buf` holds the line.
+pub fn prefillChunkBounds(buf: []u8, config: *const model_mod.ModelConfig) ChunkBoundsPick {
+    return switch (settings_resolve.chunkBounds(config)) {
+        .bounds => |b| .{ .bounds = b },
+        .refused => |r| .{ .refused = switch (r) {
+            .not_a_rung => |g| std.fmt.bufPrint(buf, "{s} {d} is not a prefill chunk this model runs: " ++ settings_resolve.static_chunk_rungs_text, .{ g.name, g.rows }) catch g.name,
+            .min_above_given_max => |m| std.fmt.bufPrint(buf, "{s} {d} is above {s} {d}", .{ m.min_name, m.min, m.max_name, m.max }) catch m.min_name,
+            .min_above_arch_ceiling => |m| std.fmt.bufPrint(buf, "{s} {d} is above the {d} rows this model's prefill width can reach; lower {s}", .{ m.min_name, m.min, m.ceiling, m.min_name }) catch m.min_name,
+        } },
+    };
+}
+
+/// `settings_resolve.chunkBounds`'s bounds for the bill's hot paths. A refusal never reaches them: the launch checks the
+/// flags and the load checks the file (`model_load.loadRefusal`) before any bill runs, so one here is a defect.
+pub fn chunkBoundsOf(config: *const model_mod.ModelConfig) ChunkBounds {
+    return switch (settings_resolve.chunkBounds(config)) {
+        .bounds => |b| b,
+        .refused => @panic("a prefill chunk bound was refused before the load checked it"),
+    };
+}
+
+/// The widest chunk a no-flag run had, and the stride it must cover: the model's max where a bound named it, else the
+/// widest rung (8192, the old global default), so a bound-free load keeps every figure it had at 42dea73af.
+pub fn checkpointStrideBase(config: *const model_mod.ModelConfig) u32 {
+    const b = chunkBoundsOf(config);
+    return if (b.max_given) b.max else settings_resolve.chunk_rung_top;
+}
+
+/// An omitted `--prefill-chunk-min`: the narrowest rung, never above the max.
+pub fn defaultChunkMin(max: u32) u32 {
+    return settings_resolve.defaultChunkMin(max);
+}
+
+/// A load's width inside its bounds. `refused`: a GIVEN min is above what the load's memory sizes its chunk to; the
+/// width that fits and the min are named rather than clamping up, which would bill under a width the sizer refused.
+pub const LoadChunkPick = union(enum) {
+    chunk: u32,
+    refused: struct { fits: u32, min: u32 },
+};
+
+pub fn loadChunkWithin(b: ChunkBounds, sizer: u32) LoadChunkPick {
+    // No bound named: the sizer's width is the width it always was (the old global default capped nothing).
+    if (!b.max_given and !b.min_given) return .{ .chunk = sizer };
+    const fits = if (b.max_given) @min(sizer, b.max) else sizer;
+    if (b.min_given and fits < b.min) return .{ .refused = .{ .fits = fits, .min = b.min } };
+    return .{ .chunk = std.math.clamp(fits, if (b.min_given) b.min else 0, if (b.max_given) b.max else std.math.maxInt(u32)) };
+}
+
+pub fn chunkBelowMinLine(buf: []u8, fits: u32, min: u32, from_file: bool) []const u8 {
+    const given = if (from_file) "model-settings.json prefill_chunk_min" else "--prefill-chunk-min";
+    const remedy = if (from_file) "the model's prefill_chunk_min" else "--prefill-chunk-min";
+    return std.fmt.bufPrint(buf, "[prefill] {s} {d} is above the {d} rows this load's memory sizes its prefill chunk to; lower {s} to at most {d}, or remove it", .{ given, min, fits, remedy, fits }) catch "[prefill] this load cannot hold its narrowest prefill chunk";
+}
+
+/// The widths a static-bill load tries, widest first: every rung from the max down to the min.
+pub fn staticChunkCandidates(b: ChunkBounds, out: *[settings_resolve.static_chunk_rungs.len]u32) []const u32 {
+    var n: usize = 0;
+    for (settings_resolve.static_chunk_rungs) |r| if (r <= b.max and r >= b.min) {
+        out[n] = r;
+        n += 1;
+    };
+    return out[0..n];
+}
+
+pub const StaticChunkChoice = union(enum) {
+    chunk: u32,
+    /// Not even `min` fits: what it and the context need beside the load, and the room there is.
+    refused: Refusal,
+
+    pub const Refusal = struct { min: u32, needed: u64, free: u64, context: ContextSource };
+};
+
+/// Whether `config`'s arch bills only on its ledger (its bill answers `ledgerTerms`, and on dual-engine archs it is
+/// running on Sushi Cooler). A load of it that warms is on the ledger (`static_bill.onLedger`), whose arena its forwards
+/// run in under no pool cap; before its load a request is priced by the closed-form terms (D105); a load of it that
+/// serves no request (`sushi kld`) runs uncapped.
+pub fn ledgerArch(config: *const model_mod.ModelConfig) bool {
+    return arch_config.hasLedgerTerms(config) and cooler_side.onEngine(config);
+}
+
+/// A load on the ledger: what its requests hold at `chunk` (the arch's `ledgerTerms`); null for any other.
+pub fn ledgerTermsAt(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) ?ledger_mod.RequestTerms {
+    if (!ledgerArch(config)) return null;
+    return bills_policy.archHook("ledgerTerms", ledger_mod.RequestTerms, config, .{ kv_bits, chunk });
+}
+
+/// What a request reaching `reach` tokens bills before its load, for an arch on the ledger (D105): its closed-form terms
+/// at the chunk the load fixed, else the widest it may fix (`staticChunkMax`), and at the load's KV width (D103). Every
+/// pre-load estimate of such an arch returns from this one price: its forwards run in the arena its ledger sizes with
+/// the chunk, which narrows the chunk or refuses the load by name where none fits. Null for an arch off the ledger.
+pub fn ledgerRequestBeforeLoad(config: *const model_mod.ModelConfig, reach: u64) ?u64 {
+    return (ledgerTermsAt(config, bills_policy.defaultKvBits(config), chunkBeforeLoad(config)) orelse return null).at(reach);
+}
+
+pub fn chunkBeforeLoad(config: *const model_mod.ModelConfig) u64 {
+    if (config.static_prefill_chunk != 0) return config.static_prefill_chunk;
+    if (config.expert_resident and expertStreamingPinnedContext(config) == 0) return chunkBoundsOf(config).min;
+    return arch_config.staticChunkMax(config);
+}
+
+/// The longest context a load on the ledger serves: the model's default where it has one, else its window.
+pub fn ledgerWindow(config: *const model_mod.ModelConfig) u32 {
+    return if (config.defaultContext() > 0) config.defaultContext() else config.contextCap();
+}
+
+/// Why a fixed context (`--ctx-size`, the model's `ctx_size`) is refused before a load on the ledger reads a weight: the
+/// ledger serves no context past `serve_defaults.context`, whatever memory is free, so the seal after the load could
+/// only refuse it, and by a line about memory. Null for no fixed context, no model default below its window, one within
+/// it, or an arch off the ledger.
+pub fn ledgerWindowRefusal(buf: []u8, config: *const model_mod.ModelConfig, ctx_flag: u32) ?[]const u8 {
+    if (!ledgerArch(config)) return null;
+    const pick = model_settings.contextPick(ctx_flag, config.overrides.ctx);
+    const window = config.contextWindow();
+    const serves = config.serve_defaults.context;
+    if (pick.value == 0 or serves == 0 or (window > 0 and serves >= window) or pick.value <= serves) return null;
+    const key = if (pick.source == .flag) "--ctx-size" else "ctx_size";
+    const prefix = if (pick.source == .flag) "" else "[model-settings] ";
+    return std.fmt.bufPrint(buf, "{s}{s} {d} is above the {d} tokens this model serves on Sushi Cooler (its default context, inside its {d}-token window); lower {s} to {d} or less", .{ prefix, key, pick.value, serves, window, key, serves }) catch null;
+}
+
+pub const LedgerContext = struct { tokens: u32, source: ContextSource };
+
+/// The context a load on the ledger serves, beside lines that hold `fits` tokens (`ledger.contextFor` over the room its
+/// model bill leaves, computed once by the caller): `--ctx-size`, else the model's `ctx_size` setting, else the context a
+/// session pinned, else `fits`.
+pub fn ledgerContext(config: *const model_mod.ModelConfig, fits: u32) LedgerContext {
+    const manual = model_settings.contextPick(launch_state.server_config.max_context_size, config.overrides.ctx);
+    if (manual.value > 0) return .{ .tokens = manual.value, .source = if (manual.source == .flag) .flag else .setting };
+    if (config.pinned_context > 0) return .{ .tokens = config.pinned_context, .source = .pinned };
+    return .{ .tokens = fits, .source = .auto };
+}
+
+/// The chunk a load on the ledger fixes (D4, docs/bill_redesign.md part 9): the context first, at the narrowest
+/// candidate's terms (`ledgerContext` over the room its arena leaves), then the widest candidate whose arena and request
+/// at that context fit `room`, the load's budget less what it holds now and its margin. An auto context of no token
+/// refuses as a min that does not fit.
+pub fn chooseLedgerPrefillChunk(config: *const model_mod.ModelConfig, b: ChunkBounds, choice: anytype) anyerror!StaticChunkChoice {
+    const kv = bills_policy.defaultKvBits(config);
+    const room = choice.room;
+    const narrow = ledgerTermsAt(config, kv, b.min).?;
+    const narrow_arena = try choice.arena.of(b.min);
+    const ctx = ledgerContext(config, ledger_mod.contextFor(room -| narrow_arena, narrow, ledgerWindow(config)));
+    const tokens: u64 = @max(ctx.tokens, 1);
+    var buf: [settings_resolve.static_chunk_rungs.len]u32 = undefined;
+    if (ctx.tokens > 0) for (staticChunkCandidates(b, &buf)) |c| {
+        const t = ledgerTermsAt(config, kv, c).?;
+        if ((try choice.arena.of(c)) +| t.at(tokens) <= room) return .{ .chunk = c };
+    };
+    return .{ .refused = .{ .min = b.min, .needed = narrow_arena +| narrow.at(tokens), .free = room, .context = ctx.source } };
+}
+
+/// The refusal a load on the ledger gives before it records its plans: its choice's with no arena at any chunk, a lower
+/// bound, as an arena only adds to a chunk's need. An auto context gives it only where not one token fits: with an arena
+/// it holds fewer tokens, and a chunk may then fit. Null where the plans decide.
+pub fn refusedBeforePlans(config: *const model_mod.ModelConfig, b: ChunkBounds, room: u64) anyerror!?StaticChunkChoice.Refusal {
+    const kv = bills_policy.defaultKvBits(config);
+    const narrow = ledgerTermsAt(config, kv, b.min).?;
+    const ctx = ledgerContext(config, ledger_mod.contextFor(room, narrow, ledgerWindow(config)));
+    const tokens: u64 = @max(ctx.tokens, 1);
+    const refused: StaticChunkChoice.Refusal = .{ .min = b.min, .needed = narrow.at(tokens), .free = room, .context = ctx.source };
+    if (ctx.tokens == 0) return refused;
+    if (ctx.source == .auto) return null;
+    var buf: [settings_resolve.static_chunk_rungs.len]u32 = undefined;
+    for (staticChunkCandidates(b, &buf)) |c| if (ledgerTermsAt(config, kv, c).?.at(tokens) <= room) return null;
+    return refused;
+}
+
+/// Fixes, with the load's chunk, the widest chunk a prefill runs beside a decoding request
+/// (`sched_policy.interleaveChunkAt`): within `chunk`, so the chunk's bill and its warm cover it.
+pub fn fixInterleaveChunk(config: *model_mod.ModelConfig, chunk: u32) u32 {
+    config.interleave_prefill_chunk = @import("sched_policy.zig").interleaveChunkAt(arch_config.interleaveChunk(config), cooler_side.onEngine(config), chunk);
+    return config.interleave_prefill_chunk;
+}
+
+/// Where the context a chunk is priced beside came from, which decides what the refusal can tell the user to lower.
+pub const ContextSource = enum {
+    flag,
+    /// The model's `ctx_size` in model-settings.json.
+    setting,
+    pinned,
+    auto,
+
+    /// What names the source in a refusal.
+    pub fn label(source: ContextSource) []const u8 {
+        return switch (source) {
+            .flag => "--ctx-size",
+            .setting => "the model's ctx_size setting",
+            .pinned => "the context this session advertised",
+            .auto => "the auto context",
+        };
+    }
+};
+
+/// What a refusal's need counts: the arena the plans measure, or none, before the plans are recorded (a lower bound).
+pub const RefusalNeed = enum { measured, at_least };
+
+pub fn staticChunkRefusalLine(buf: []u8, min: u32, needed: u64, free: u64, context: ContextSource, need: RefusalNeed) []const u8 {
+    const remedy = switch (context) {
+        .flag => "lower --prefill-chunk-min or --ctx-size",
+        .setting => "lower --prefill-chunk-min or the model's ctx_size setting",
+        .auto => "lower --prefill-chunk-min",
+        // The context a session advertised stays across its reloads: clients budget against it.
+        .pinned => "the session keeps the context it advertised: free memory, or restart the server",
+    };
+    const at_least = if (need == .at_least) "at least " else "";
+    return std.fmt.bufPrint(buf, "[prefill] the load cannot hold its narrowest prefill chunk: {d} rows need {s}{d} MB beside the context, and {d} MB is free; {s}", .{ min, at_least, bills_policy.mbUp(needed), free >> 20, remedy }) catch "[prefill] the load cannot hold its narrowest prefill chunk";
+}
+
+/// The widest chunk below `chosen`, down to the load's min, whose arena and request of `tokens` fit `budget` beside `held`
+/// (the model bill less its arena): the rung that holds a context the seal's lines no longer hold at the chosen chunk.
+/// Null when none does.
+pub fn chunkHoldingContext(config: *const model_mod.ModelConfig, b: ChunkBounds, chosen: u32, tokens: u64, held: u64, budget: u64, arena: anytype) anyerror!?u32 {
+    const kv = bills_policy.defaultKvBits(config);
+    var buf: [settings_resolve.static_chunk_rungs.len]u32 = undefined;
+    for (staticChunkCandidates(b, &buf)) |c| {
+        if (c >= chosen) continue;
+        const t = ledgerTermsAt(config, kv, c).?;
+        if (held +| (try arena.of(c)) +| t.at(tokens) <= budget) return c;
+    }
+    return null;
+}
+
+/// Pure static-bill ledger beside-load commitment given a pre-computed `arena_floor_bytes`
+/// lower bound: bill margin + fixed held-restore-points host line + arena floor; 0 off the ledger.
+pub fn ledgerBesideLoadBytesFor(config: *const model_mod.ModelConfig, arena_floor_bytes: u64) u64 {
+    return if (ledgerArch(config)) bills_machine.billMarginBytes() +| bills_policy.heldPointsBill(config) +| arena_floor_bytes else 0;
+}
+
+/// Pure static-bill desired budget for an unbudgeted ledger load opening beside ready ledger donors,
+/// given a pre-computed `arena_floor_bytes` lower bound.
+pub fn ledgerDesiredBudgetFor(config: *const model_mod.ModelConfig, held_bytes: u64, arena_floor_bytes: u64) u64 {
+    const fixed = expertStreamingPinnedContext(config);
+    const ctx_tokens: u64 = if (fixed > 0) fixed else ledgerWindow(config);
+    const per_req = ledgerRequestBeforeLoad(config, ctx_tokens) orelse 0;
+    return held_bytes +| ledgerBesideLoadBytesFor(config, arena_floor_bytes) +|
+        @as(u64, @max(1, config.max_concurrent)) *| per_req;
+}
+
+test "a load's width sits inside its bounds: the max caps the sizer, a given min it cannot hold refuses by name" {
+    const t = std.testing;
+    const b = ChunkBounds{ .min = 1024, .max = 4096, .max_given = true, .min_given = true };
+    try t.expectEqual(@as(u32, 512), loadChunkWithin(b, 512).refused.fits);
+    try t.expectEqual(@as(u32, 1024), loadChunkWithin(b, 512).refused.min);
+    try t.expectEqual(@as(u32, 2048), loadChunkWithin(b, 2048).chunk);
+    try t.expectEqual(@as(u32, 4096), loadChunkWithin(b, 8192).chunk);
+    // An omitted min never refuses: the sizer is already at its floor.
+    const quiet = ChunkBounds{ .min = 512, .max = 4096 };
+    try t.expectEqual(@as(u32, 512), loadChunkWithin(quiet, 512).chunk);
+    var buf: [256]u8 = undefined;
+    try t.expectEqualStrings("[prefill] --prefill-chunk-min 1024 is above the 512 rows this load's memory sizes its prefill chunk to; lower --prefill-chunk-min to at most 512, or remove it", chunkBelowMinLine(&buf, 512, 1024, false));
+    try t.expectEqualStrings("[prefill] model-settings.json prefill_chunk_min 1024 is above the 512 rows this load's memory sizes its prefill chunk to; lower the model's prefill_chunk_min to at most 512, or remove it", chunkBelowMinLine(&buf, 512, 1024, true));
+}
+
+test "a narrowest-chunk refusal one byte short of the free memory names a need above what it says is free" {
+    const free: u64 = 1024 << 20;
+    var buf: [256]u8 = undefined;
+    const line = staticChunkRefusalLine(&buf, 4096, free + 1, free, .auto, .measured);
+    try std.testing.expectEqualStrings("[prefill] the load cannot hold its narrowest prefill chunk: 4096 rows need 1025 MB beside the context, and 1024 MB is free; lower --prefill-chunk-min", line);
+}
+
+test "bills_ledger: staticChunkCandidates filters rungs descending within bounds" {
+    var buf: [settings_resolve.static_chunk_rungs.len]u32 = undefined;
+    try testing.expectEqualSlices(u32, &.{ 4096, 2048, 1024 }, staticChunkCandidates(.{ .min = 1024, .max = 4096 }, &buf));
+    try testing.expectEqualSlices(u32, &.{512}, staticChunkCandidates(.{ .min = 512, .max = 512 }, &buf));
+    try testing.expectEqualSlices(u32, &.{ 8192, 4096, 2048, 1024, 512 }, staticChunkCandidates(.{ .min = 512, .max = 8192 }, &buf));
+}
+
+test "bills_ledger: ledgerWindow prefers serve default context over contextCap" {
+    var cfg = model_mod.ModelConfig{ .max_position_embeddings = 1_048_576 };
+    try testing.expectEqual(@as(u32, 1_048_576), ledgerWindow(&cfg));
+    cfg.serve_defaults.context = 262_144;
+    try testing.expectEqual(@as(u32, 262_144), ledgerWindow(&cfg));
+}
+
+test "bills_ledger: ledgerBesideLoadBytesFor and ledgerDesiredBudgetFor are zero/held-only off the ledger" {
+    var cfg = model_mod.ModelConfig{ .model_type = "glm5_next", .max_position_embeddings = 65_536 };
+    try testing.expect(!ledgerArch(&cfg));
+    try testing.expectEqual(@as(u64, 0), ledgerBesideLoadBytesFor(&cfg, 128 << 20));
+    try testing.expectEqual(@as(u64, 10 << 30), ledgerDesiredBudgetFor(&cfg, 10 << 30, 128 << 20));
+}

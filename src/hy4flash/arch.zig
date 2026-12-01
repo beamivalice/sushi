@@ -259,7 +259,7 @@ fn trunkRates(m: *const @import("hy4_model.zig").Model, out: *[2 * config_file.m
 
 pub fn warmup(xfm: Model) !void {
     const joined = @import("hy4_plan.zig").joinedRows(&xfm.config);
-    const kv = @import("../bills.zig").configuredKvQuantFor(&xfm.config);
+    const kv = @import("../bills_policy.zig").configuredKvQuantFor(&xfm.config);
     var rates_buf: [2 * config_file.max_layers]u64 = undefined;
     const rates = if (xfm.arch_state.hy4flash.model) |m| trunkRates(m, &rates_buf) else &.{};
     const marker: ?[16]u8 = if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope| archWarmMarker(scope, &xfm.config, joined, kv, rates) else null;
@@ -284,7 +284,8 @@ pub fn warmup(xfm: Model) !void {
 pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower) !void {
     const m = xfm.arch_state.hy4flash.model orelse return error.Hy4ModelMissing;
     if (m.plans != null or m.recorded != null) return;
-    const bills = @import("../bills.zig");
+    const bills_policy = @import("../bills_policy.zig");
+    const bills_ledger = @import("../bills_ledger.zig");
     const hy4_plan = @import("hy4_plan.zig");
     const dfly: ?*const @import("hy4_dfly.zig").Drafter = if (xfm.arch_state.hy4flash.drafter) |*d| d else null;
     const v = m.config.vision;
@@ -296,8 +297,8 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     // The ledger holds the encode where the load recorded that it keeps the tower (`ModelConfig.keeps_tower`).
     if (has_tower_weight != xfm.config.keeps_tower) return error.Hy4TowerUnbilled;
     const max_patches: u64 = if (has_tower_weight) media.maxImagePatches(media.preproc(&xfm.config)) else 0;
-    const reach = bills.planReach(&xfm.config);
-    const kv = bills.configuredKvQuantFor(&xfm.config);
+    const reach = bills_ledger.planReach(&xfm.config);
+    const kv = bills_policy.configuredKvQuantFor(&xfm.config);
     const joined = hy4_plan.joinedRows(&xfm.config);
     const masks: @import("hy4_sample_plan.zig").Masks = .{ .suppress = xfm.suppress_mask };
     const vision_attn_rows: u64 = if (tower_ptr) |tp| tp.attn_rows else if (has_tower_weight) @import("hy4_vision.zig").attn_query_rows else 0;

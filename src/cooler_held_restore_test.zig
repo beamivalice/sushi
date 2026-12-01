@@ -804,16 +804,16 @@ test "cooler contract: held Qwen restore points are the load's own budget: a com
             defer sv.deinit();
             const disk = &sv.entry.prefix_cache.?.disk.?;
             // The load fixed room for two points of the pack a request it serves at once.
-            const bills = @import("bills.zig");
+            const bills_policy = @import("bills_policy.zig");
             const config = sv.entry.config.?;
-            try testing.expectEqual(bills.heldPointsBudget(config), disk.held_cap);
+            try testing.expectEqual(bills_policy.heldPointsBudget(config), disk.held_cap);
             try testing.expect(disk.held_cap > 0);
-            try testing.expectEqual(bills.heldPointBytes(config), disk.held_slack);
-            try testing.expectEqual(disk.held_cap + disk.held_slack, bills.heldPointsBill(config));
+            try testing.expectEqual(bills_policy.heldPointBytes(config), disk.held_slack);
+            try testing.expectEqual(disk.held_cap + disk.held_slack, bills_policy.heldPointsBill(config));
             var wider = config.*;
             wider.max_concurrent = 2 * @max(1, config.max_concurrent);
-            try testing.expectEqual(2 * disk.held_cap, bills.heldPointsBudget(&wider));
-            if (config.static_ledger) |l| try testing.expectEqual(bills.heldPointsBill(config), l.of(.host));
+            try testing.expectEqual(2 * disk.held_cap, bills_policy.heldPointsBudget(&wider));
+            if (config.static_ledger) |l| try testing.expectEqual(bills_policy.heldPointsBill(config), l.of(.host));
             var p0 = try heldPrompt(a, ids, 3000, 11);
             defer p0.deinit(a);
             var p1 = try heldPrompt(a, ids, 3000, 12);
@@ -828,7 +828,7 @@ test "cooler contract: held Qwen restore points are the load's own budget: a com
             try testing.expect(disk.held.items.len > 0);
             try testing.expect(disk.held_bytes <= disk.held_cap);
             try testing.expectEqual(cold, ssmWritten());
-            for (disk.held.items) |h| try testing.expect(h.bytes.len <= bills.heldPointBytes(config));
+            for (disk.held.items) |h| try testing.expect(h.bytes.len <= bills_policy.heldPointBytes(config));
             // Another conversation's chunk writes need the whole permit: the held points stay where they are.
             disk.held_cap_for_test = 4 * one;
             const permit = disk.writer.?.permit_bytes;
@@ -957,7 +957,7 @@ test "cooler contract: a served Qwen turn that shares part of the last turn's RA
 test "cooler contract: a served Qwen takeover turn, whole or partial, is credited the capacity it writes in place, and holds no more in use than the exact part of its bill" {
     try eachQwenServed(struct {
         /// The warm inputs of the last admission probe that took the entry over.
-        var taken: ?@import("bills.zig").WarmPrefix = null;
+        var taken: ?@import("bills_mlx.zig").WarmPrefix = null;
         var seq: usize = 0;
 
         fn fitsTaken(_: *const @import("model.zig").ModelConfig, prompt_len: usize, _: u32, _: @import("trunk.zig").KVQuantConfig, _: bool, matched: u64, capacity: u64, will_donate: bool, mtp: bool, cps: @import("scheduler.zig").CheckpointPlan) bool {
@@ -978,10 +978,11 @@ test "cooler contract: a served Qwen takeover turn, whole or partial, is credite
 
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
-            const bills = @import("bills.zig");
+            const bills_policy = @import("bills_policy.zig");
+            const bills_mlx = @import("bills_mlx.zig");
             const ld = try heldLoad(Q, dir);
             const c = &ld.config;
-            const kv = bills.configuredKvQuantFor(c);
+            const kv = bills_policy.configuredKvQuantFor(c);
             const kv_bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
             const chunk: u64 = c.prefillStartWidth();
             // The unnamed small tensors of a request: well under one recurrent state set.
@@ -1018,9 +1019,9 @@ test "cooler contract: a served Qwen takeover turn, whole or partial, is credite
                 const warm = taken orelse return error.TestTurnNotTakenOver;
                 // The buffers the turn took hold the last turn's reservation, past the rows it shares.
                 try testing.expect(warm.capacity_tokens > warm.matched_tokens);
-                const reserved = bills.cacheStorage(c, seq, 16, kv_bits, chunk, warm).rows;
+                const reserved = bills_mlx.cacheStorage(c, seq, 16, kv_bits, chunk, warm).rows;
                 try testing.expectEqual(@min(warm.capacity_tokens, reserved), warm.creditedRows(reserved));
-                const exact = bills.requestHeldBytes(c, seq, 16, kv_bits, chunk, warm);
+                const exact = bills_mlx.requestHeldBytes(c, seq, 16, kv_bits, chunk, warm);
                 if (peak > exact + small) std.debug.print("cooler contract: {d} KB in use at the peak, {d} KB past the exact bill ({d} KB)\n", .{ peak >> 10, (peak - exact) >> 10, exact >> 10 });
                 try testing.expect(peak <= exact + small);
             }

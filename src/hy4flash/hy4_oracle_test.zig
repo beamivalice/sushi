@@ -2281,14 +2281,14 @@ const ChunkFlags = struct {
     }
 };
 
-fn boundsOf(pick: @import("../bills.zig").ChunkBoundsPick) !@import("../bills.zig").ChunkBounds {
+fn boundsOf(pick: @import("../bills_ledger.zig").ChunkBoundsPick) !@import("../bills_ledger.zig").ChunkBounds {
     return switch (pick) {
         .bounds => |b| b,
         else => error.TestExpectedBounds,
     };
 }
 
-fn refusedOf(pick: @import("../bills.zig").ChunkBoundsPick) ![]const u8 {
+fn refusedOf(pick: @import("../bills_ledger.zig").ChunkBoundsPick) ![]const u8 {
     return switch (pick) {
         .refused => |line| line,
         else => error.TestExpectedRefusal,
@@ -2296,70 +2296,70 @@ fn refusedOf(pick: @import("../bills.zig").ChunkBoundsPick) ![]const u8 {
 }
 
 test "hy4 bill: with no bound named, the max is 4096, and a given min wider than it raises it" {
-    const bills = @import("../bills.zig");
+    const bills_ledger = @import("../bills_ledger.zig");
     const sr = @import("../settings_resolve.zig");
     const saved = ChunkFlags.save();
     defer saved.restore();
     sr.launch = .{};
     var config = model_mod.ModelConfig{ .model_type = "hy_v4_flash" };
     var buf: [256]u8 = undefined;
-    try testing.expectEqual(bills.ChunkBounds{ .min = 512, .max = 4096 }, try boundsOf(bills.prefillChunkBounds(&buf, &config)));
+    try testing.expectEqual(bills_ledger.ChunkBounds{ .min = 512, .max = 4096 }, try boundsOf(bills_ledger.prefillChunkBounds(&buf, &config)));
     // A given min above the model's default max raises the max to it (no max was named).
     sr.launch.prefill_chunk_min = 8192;
-    try testing.expectEqual(bills.ChunkBounds{ .min = 8192, .max = 8192, .max_given = true, .min_given = true, .raised_by_min = true }, try boundsOf(bills.prefillChunkBounds(&buf, &config)));
+    try testing.expectEqual(bills_ledger.ChunkBounds{ .min = 8192, .max = 8192, .max_given = true, .min_given = true, .raised_by_min = true }, try boundsOf(bills_ledger.prefillChunkBounds(&buf, &config)));
     // Above a GIVEN max it is the launch error by name.
     sr.launch = .{ .prefill_chunk_max = 4096, .prefill_chunk_min = 8192 };
-    try testing.expectEqualStrings("--prefill-chunk-min 8192 is above --prefill-chunk-max 4096", try refusedOf(bills.prefillChunkBounds(&buf, &config)));
+    try testing.expectEqualStrings("--prefill-chunk-min 8192 is above --prefill-chunk-max 4096", try refusedOf(bills_ledger.prefillChunkBounds(&buf, &config)));
     // A bound-free Hy4 load takes the 8192 base it always had, for the checkpoint stride and the bills.
     sr.launch = .{};
-    try testing.expectEqual(@as(u32, 8192), bills.checkpointStrideBase(&config));
+    try testing.expectEqual(@as(u32, 8192), bills_ledger.checkpointStrideBase(&config));
     try testing.expectEqual(@as(u32, 8192), @import("../model_load.zig").ssdHoldStride(&config, 256));
     // A named max moves both, so a 2048-grid point is on the SSD tier's hold grid.
     sr.launch = .{ .prefill_chunk_max = 2048 };
-    try testing.expectEqual(@as(u32, 2048), bills.checkpointStrideBase(&config));
+    try testing.expectEqual(@as(u32, 2048), bills_ledger.checkpointStrideBase(&config));
     try testing.expectEqual(@as(u32, 2048), @import("../model_load.zig").ssdHoldStride(&config, 256));
     sr.launch = .{ .prefill_chunk_max = 8192 };
-    try testing.expectEqual(bills.ChunkBounds{ .min = 512, .max = 8192, .max_given = true }, try boundsOf(bills.prefillChunkBounds(&buf, &config)));
+    try testing.expectEqual(bills_ledger.ChunkBounds{ .min = 512, .max = 8192, .max_given = true }, try boundsOf(bills_ledger.prefillChunkBounds(&buf, &config)));
 }
 
 test "hy4 bill: a load's chunk bounds default to 512 and 4096; a flag outranks the file; a bound other than 512, 1024, 2048, 4096 or 8192 rows, from any source, or a min above the max is refused by name" {
-    const bills = @import("../bills.zig");
+    const bills_ledger = @import("../bills_ledger.zig");
     const sr = @import("../settings_resolve.zig");
     const saved = ChunkFlags.save();
     defer saved.restore();
     sr.launch = .{};
     var config = model_mod.ModelConfig{ .model_type = "hy_v4_flash" };
     var buf: [256]u8 = undefined;
-    try testing.expectEqual(bills.ChunkBounds{ .min = 512, .max = 4096 }, try boundsOf(bills.prefillChunkBounds(&buf, &config)));
+    try testing.expectEqual(bills_ledger.ChunkBounds{ .min = 512, .max = 4096 }, try boundsOf(bills_ledger.prefillChunkBounds(&buf, &config)));
     config.overrides.prefill_chunk_max = 2048;
     config.overrides.prefill_chunk_min = 1024;
-    try testing.expectEqual(bills.ChunkBounds{ .min = 1024, .max = 2048, .max_given = true, .min_given = true, .min_from_file = true }, try boundsOf(bills.prefillChunkBounds(&buf, &config)));
+    try testing.expectEqual(bills_ledger.ChunkBounds{ .min = 1024, .max = 2048, .max_given = true, .min_given = true, .min_from_file = true }, try boundsOf(bills_ledger.prefillChunkBounds(&buf, &config)));
     sr.launch.prefill_chunk_max = 4096;
     sr.launch.prefill_chunk_min = 4096;
-    try testing.expectEqual(bills.ChunkBounds{ .min = 4096, .max = 4096, .max_given = true, .min_given = true }, try boundsOf(bills.prefillChunkBounds(&buf, &config)));
+    try testing.expectEqual(bills_ledger.ChunkBounds{ .min = 4096, .max = 4096, .max_given = true, .min_given = true }, try boundsOf(bills_ledger.prefillChunkBounds(&buf, &config)));
     // A flag min under the file's max still binds the max the load takes.
     sr.launch = .{ .prefill_chunk_min = 2048 };
-    try testing.expectEqual(bills.ChunkBounds{ .min = 2048, .max = 2048, .max_given = true, .min_given = true }, try boundsOf(bills.prefillChunkBounds(&buf, &config)));
+    try testing.expectEqual(bills_ledger.ChunkBounds{ .min = 2048, .max = 2048, .max_given = true, .min_given = true }, try boundsOf(bills_ledger.prefillChunkBounds(&buf, &config)));
     config.overrides.prefill_chunk_min = null;
     config.overrides.prefill_chunk_max = null;
     sr.launch = .{ .prefill_chunk_max = 3000 };
-    try testing.expectEqualStrings("--prefill-chunk-max 3000 is not a prefill chunk this model runs: 512, 1024, 2048, 4096 or 8192 rows", try refusedOf(bills.prefillChunkBounds(&buf, &config)));
+    try testing.expectEqualStrings("--prefill-chunk-max 3000 is not a prefill chunk this model runs: 512, 1024, 2048, 4096 or 8192 rows", try refusedOf(bills_ledger.prefillChunkBounds(&buf, &config)));
     sr.launch = .{ .prefill_chunk_min = 256 };
-    try testing.expectEqualStrings("--prefill-chunk-min 256 is not a prefill chunk this model runs: 512, 1024, 2048, 4096 or 8192 rows", try refusedOf(bills.prefillChunkBounds(&buf, &config)));
+    try testing.expectEqualStrings("--prefill-chunk-min 256 is not a prefill chunk this model runs: 512, 1024, 2048, 4096 or 8192 rows", try refusedOf(bills_ledger.prefillChunkBounds(&buf, &config)));
     sr.launch = .{};
     config.overrides.prefill_chunk_max = 9000;
-    try testing.expectEqualStrings("model-settings.json prefill_chunk_max 9000 is not a prefill chunk this model runs: 512, 1024, 2048, 4096 or 8192 rows", try refusedOf(bills.prefillChunkBounds(&buf, &config)));
+    try testing.expectEqualStrings("model-settings.json prefill_chunk_max 9000 is not a prefill chunk this model runs: 512, 1024, 2048, 4096 or 8192 rows", try refusedOf(bills_ledger.prefillChunkBounds(&buf, &config)));
     config.overrides.prefill_chunk_max = 4096;
     config.overrides.prefill_chunk_min = 1000;
-    try testing.expectEqualStrings("model-settings.json prefill_chunk_min 1000 is not a prefill chunk this model runs: 512, 1024, 2048, 4096 or 8192 rows", try refusedOf(bills.prefillChunkBounds(&buf, &config)));
+    try testing.expectEqualStrings("model-settings.json prefill_chunk_min 1000 is not a prefill chunk this model runs: 512, 1024, 2048, 4096 or 8192 rows", try refusedOf(bills_ledger.prefillChunkBounds(&buf, &config)));
     config.overrides.prefill_chunk_min = null;
     config.overrides.prefill_chunk_max = 1024;
     sr.launch.prefill_chunk_min = 2048;
-    try testing.expectEqualStrings("--prefill-chunk-min 2048 is above model-settings.json prefill_chunk_max 1024", try refusedOf(bills.prefillChunkBounds(&buf, &config)));
+    try testing.expectEqualStrings("--prefill-chunk-min 2048 is above model-settings.json prefill_chunk_max 1024", try refusedOf(bills_ledger.prefillChunkBounds(&buf, &config)));
 }
 
 test "hy4 bill: a load whose chunk is fixed runs and prices exactly that chunk: no per-request chooser, no adaptive width, no merged tail" {
-    const bills = @import("../bills.zig");
+    const bills_mlx = @import("../bills_mlx.zig");
     const prefill_plan = @import("../prefill_plan.zig");
     const sr = @import("../settings_resolve.zig");
     const saved = ChunkFlags.save();
@@ -2374,15 +2374,15 @@ test "hy4 bill: a load whose chunk is fixed runs and prices exactly that chunk: 
     config.static_prefill_chunk = 2048;
     config.pinned_prefill_chunk = 2048;
     try testing.expect(!config.perRequestPrefillChunk());
-    try testing.expect(!bills.perRequestPrefillChunkEnabled(&config));
-    try testing.expect(!bills.adaptivePrefillChunkEnabled(&config));
-    try testing.expectEqual(@as(u32, 2048), bills.requestPrefillPick(&config, 100_000, 64, 8, 1 << 40, false, .{}));
-    try testing.expectEqual(@as(u32, 2048), bills.requestPrefillPick(&config, 100, 64, 8, 0, false, .{}));
-    try testing.expectEqual(@as(u32, 2048), bills.widestServedRung(&config));
-    try testing.expectEqual(@as(u64, 2048), bills.sushiContextWidth(&config, 65536));
+    try testing.expect(!bills_mlx.perRequestPrefillChunkEnabled(&config));
+    try testing.expect(!bills_mlx.adaptivePrefillChunkEnabled(&config));
+    try testing.expectEqual(@as(u32, 2048), bills_mlx.requestPrefillPick(&config, 100_000, 64, 8, 1 << 40, false, .{}));
+    try testing.expectEqual(@as(u32, 2048), bills_mlx.requestPrefillPick(&config, 100, 64, 8, 0, false, .{}));
+    try testing.expectEqual(@as(u32, 2048), bills_mlx.widestServedRung(&config));
+    try testing.expectEqual(@as(u64, 2048), bills_mlx.sushiContextWidth(&config, 65536));
     // A prompt one short tail past the chunk runs the chunk, then the tail: no forward is wider than 2048 rows.
-    try testing.expectEqual(@as(u64, 2048), bills.requestForwardRows(&config, 2048 + 300, 2048, 0));
-    try testing.expectEqual(@as(u64, 300), bills.requestForwardRows(&config, 300, 2048, 0));
+    try testing.expectEqual(@as(u64, 2048), bills_mlx.requestForwardRows(&config, 2048 + 300, 2048, 0));
+    try testing.expectEqual(@as(u64, 300), bills_mlx.requestForwardRows(&config, 300, 2048, 0));
     try testing.expectEqual(@as(usize, 2048), prefill_plan.chunkEndFor(true, 0, 2048 + 300, 2048, false, 0, 0, false));
     try testing.expectEqual(@as(usize, 2048 + 300), prefill_plan.chunkEndFor(true, 2048, 2048 + 300, 2048, false, 0, 0, false));
     try testing.expectEqual(@as(usize, 2048 + 300), prefill_plan.chunkEndFor(false, 0, 2048 + 300, 2048, false, 0, 0, false));

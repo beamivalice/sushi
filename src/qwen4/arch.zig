@@ -182,7 +182,7 @@ fn trunkWarmMarker(scope: [16]u8, kv: @import("../kv_quant.zig").KVQuantConfig) 
 
 pub fn warmup(xfm: Model) !void {
     const on_engine = @import("../cooler_side.zig").onEngine(&xfm.config);
-    const kv = @import("../bills.zig").configuredKvQuantFor(&xfm.config);
+    const kv = @import("../bills_policy.zig").configuredKvQuantFor(&xfm.config);
     const marker: ?[16]u8 = if (on_engine) if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope| trunkWarmMarker(scope, kv) else null else null;
     if (marker) |mk| if (mlx.engine.pipeline_registry.takeMarker(&mk)) {
         @import("../log.zig").info("[warm] qwen4 trunk warmup skipped: the manifest holds all trunk pipelines\n", .{});
@@ -199,11 +199,12 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     const qs = &xfm.arch_state.qwen4;
     if (!@import("../cooler_side.zig").onEngine(&xfm.config) or qs.plans != null or qs.recorded != null) return;
     if (qs.model == null) return;
-    const bills = @import("../bills.zig");
-    const chunk_cap: usize = @intCast(bills.chunkBoundsOf(&xfm.config).max);
-    const warm_reach: usize = @intCast(bills.warmLongestPrompt(&xfm.config, chunk_cap) +| bills.WARM_REPLY_TOKENS);
-    const reach: usize = @max(@as(usize, bills.planReach(&xfm.config)), @max(warm_reach, 2 * chunk_cap + 128));
-    const kv = bills.configuredKvQuantFor(&xfm.config);
+    const bills_policy = @import("../bills_policy.zig");
+    const bills_ledger = @import("../bills_ledger.zig");
+    const chunk_cap: usize = @intCast(bills_ledger.chunkBoundsOf(&xfm.config).max);
+    const warm_reach: usize = @intCast(bills_policy.warmLongestPrompt(&xfm.config, chunk_cap) +| bills_policy.WARM_REPLY_TOKENS);
+    const reach: usize = @max(@as(usize, bills_ledger.planReach(&xfm.config)), @max(warm_reach, 2 * chunk_cap + 128));
+    const kv = bills_policy.configuredKvQuantFor(&xfm.config);
     const joined: usize = qwen4_sched.rowCap(&xfm.config) orelse 1;
     const masks: qwen4_sample_plan.Masks = .{ .suppress = xfm.suppress_mask };
     const vision_tower: ?*@import("qwen_vision.zig").QwenVision = if (xfm.config.qwen_vision and xfm.config.keeps_tower)

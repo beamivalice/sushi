@@ -18,7 +18,7 @@ const eachArch = contract.eachArch;
 fn isLedgerArch(comptime C: type, dir: []const u8) !bool {
     var cfg = try contract.prepareConfig(C, dir, true);
     defer cfg.deinit(testing.allocator);
-    return @import("bills.zig").ledgerArch(&cfg);
+    return @import("bills_ledger.zig").ledgerArch(&cfg);
 }
 
 /// Process-local in-memory cache of manifests written by an earlier test's real cold warm (plus its optional
@@ -110,7 +110,7 @@ fn warmEntered(comptime C: type, dir: []const u8, chunk: u32) !struct { runs: u3
 
     const job = model_load.JobTurn.begin(cooler.h, &cooler.config);
     defer job.end();
-    const kv = @import("bills.zig").kvCacheForLaunch(&cooler.config, null).config;
+    const kv = @import("bills_policy.zig").kvCacheForLaunch(&cooler.config, null).config;
     try cooler.xfm.cache.reinit(cooler.config.num_hidden_layers, kv);
     const mtp_on = cooler.mtpOn();
     if (mtp_on) _ = try @import("arch/arch_state.zig").buildDraftRerank(cooler.xfm);

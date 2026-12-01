@@ -5,7 +5,7 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const model_mod = @import("../model.zig");
 const sampler = @import("../sampler.zig");
-const bills = @import("../bills.zig");
+const bills_policy = @import("../bills_policy.zig");
 const arch_handle = @import("../arch/handle.zig");
 const arch_sched = @import("../arch/sched.zig");
 const contract = @import("../cooler_contract_test.zig");
@@ -187,7 +187,7 @@ fn heldRest(w: *std.Io.Writer) bool {
         m.own_lent = false;
         m.keep_hidden = h.keep_hidden;
         m.serves_requests = h.serves_requests;
-        m.own.kv = bills.kvCacheForLaunch(&h.ld.config, null).config;
+        m.own.kv = bills_policy.kvCacheForLaunch(&h.ld.config, null).config;
     }
     const turn = arch_handle.turnFor(h.ld.h, &h.ld.config);
     defer turn.end();
@@ -195,7 +195,7 @@ fn heldRest(w: *std.Io.Writer) bool {
         w.writeAll(" a held load's cache not reset;") catch {};
         left = true;
     };
-    h.ld.xfm.cache.reinit(h.ld.config.num_hidden_layers, bills.kvCacheForLaunch(&h.ld.config, null).config) catch {
+    h.ld.xfm.cache.reinit(h.ld.config.num_hidden_layers, bills_policy.kvCacheForLaunch(&h.ld.config, null).config) catch {
         w.writeAll(" a held load's cache not made again;") catch {};
         left = true;
     };
