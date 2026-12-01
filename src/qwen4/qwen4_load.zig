@@ -113,11 +113,12 @@ pub fn checkPlePlacement(config: *const model_mod.ModelConfig, has_ple: []const 
     return error.Qwen4PleNotInstalled;
 }
 
-fn specWarmMarker(scope: [16]u8, max_width: u32, kv: KVQuantConfig) [16]u8 {
+fn specWarmMarker(scope: [16]u8, max_width: u32, joined: usize, kv: KVQuantConfig) [16]u8 {
     const manifest = @import("../pipeline_manifest.zig");
     var d: manifest.Digest = .{};
     d.add("qwen4 spec warm", &scope);
     d.addInt("max width", max_width);
+    d.addInt("joined", joined);
     d.addInt("kv scheme", @backingInt(kv.scheme));
     d.addInt("kv bits", kv.bits);
     d.addInt("kv group", kv.group_size);
@@ -129,7 +130,8 @@ fn specWarmMarker(scope: [16]u8, max_width: u32, kv: KVQuantConfig) [16]u8 {
 pub fn warmVerify(config: *const model_mod.ModelConfig, xfm: *Trunk, max_width: u32, kv_config: KVQuantConfig) !void {
     if (qwen4_state.mtpOf(xfm) == null) return;
     const on_engine = @import("../cooler_side.zig").onEngine(config);
-    const marker: ?[16]u8 = if (on_engine) if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope| specWarmMarker(scope, max_width, kv_config) else null else null;
+    const joined: usize = @import("qwen4_sched.zig").rowCap(config) orelse 1;
+    const marker: ?[16]u8 = if (on_engine) if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope| specWarmMarker(scope, max_width, joined, kv_config) else null else null;
     if (marker) |mk| if (mlx.engine.pipeline_registry.takeMarker(&mk)) {
         log.info("[spec-warmup] skipped: the manifest holds all verify, group and head pipelines\n", .{});
         return;

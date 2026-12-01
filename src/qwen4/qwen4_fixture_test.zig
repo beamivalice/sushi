@@ -834,7 +834,7 @@ test "verify vocabulary projections preserve solo logits across request widths (
             for (lengths[0..count]) |width| total += width;
             const x = try attn256RandBf16(prng.random(), &.{ 1, total, k }, s);
             defer _ = mlx.mlx_array_free(x);
-            if (total > 12 or lengths[0] > 6) {
+            if (total > 16 or lengths[0] > 6) {
                 try testing.expect((try verifyLmHeadProjection(s, x, w, sc, bi, lengths[0..count])) == null);
                 continue;
             }

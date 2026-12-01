@@ -682,8 +682,9 @@ test "an unclaimed config has no facts, batches nothing and caps no rows" {
 
 test "batching per model type: what batches, and the rows one forward carries" {
     const Row = struct { model_type: []const u8, batches: bool, cap: ?usize };
+    const qwen4_cap: ?usize = @intCast(@import("sushi_exl3").project_rows.rowsMax(.{ .exact = true, .wide = true }));
     const rows = [_]Row{
-        .{ .model_type = "qwen4_exp", .batches = true, .cap = 8 },
+        .{ .model_type = "qwen4_exp", .batches = true, .cap = qwen4_cap },
         .{ .model_type = "mimo_v2", .batches = true, .cap = 4 },
         .{ .model_type = "glm5_next", .batches = true, .cap = 4 },
         .{ .model_type = "deepseek_v41", .batches = false, .cap = null },

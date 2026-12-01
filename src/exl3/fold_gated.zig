@@ -122,7 +122,7 @@ fn get(v: mlx.mlx_vector_array, i: usize) !mlx.mlx_array {
 }
 
 /// The routed sum plus `sigmoid(gate) * shared` of `moeWithGatedShared`, with the shared expert `sh` folded into the
-/// routed chain's launches, for one to eight rows of `x` [1, rows, hidden]: bf16, in `x`'s shape. `gate` [rows] is the
+/// routed chain's launches, for one to sixteen rows of `x` [1, rows, hidden]: bf16, in `x`'s shape. `gate` [rows] is the
 /// shared-expert gate's bf16 logit unless `sh.logit` names its bank. Null where the chain or the riders do not serve
 /// the inputs; nothing has run then.
 pub fn moeGatedSharedFolded(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, sh: riders.Shared, gate: ?mlx.mlx_array) !?mlx.mlx_array {

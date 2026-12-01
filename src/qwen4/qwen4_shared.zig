@@ -559,7 +559,7 @@ test "Qwen shared expert fold: the geometry bound at load is the one the shapes 
             if (c.trellis_bits == 0) try std.testing.expect(stored != null);
         }
         var served: usize = 0;
-        for ([_]usize{ 1, 8 }) |rows| {
+        for ([_]usize{ 1, 8, 9, 16 }) |rows| {
             var scope = Ops{ .s = s };
             defer scope.deinit();
             const route = try routing(&scope, rnd, rows, 24);

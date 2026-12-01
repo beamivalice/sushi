@@ -131,7 +131,7 @@ fn geluClosureCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, 
 // ── Core ops ──
 
 pub inline fn linearCtx(self: *const Trunk) linear_mod.Ctx {
-    return .{ .s = self.s, .config = &self.config, .wide = self.spec_capture_ssm };
+    return .{ .s = self.s, .config = &self.config, .wide = self.wideRows() };
 }
 
 pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, lin: *const Linear) !mlx.mlx_array {
@@ -1542,6 +1542,16 @@ pub fn mtpProjectionRows(self: *Trunk, x: mlx.mlx_array, lin: *const Linear, lm_
                 if (try msvQmvRows(self.s, x, a.w, a.s, a.b, qp.bits, qp.group_size)) |y| return y;
             }
         },
+        .trellis => {
+            if (n >= 2 and !@import("sushi_exl3").trunk.gemmRows(n, self.wideRows())) {
+                if (comptime @import("builtin").is_test) {
+                    if (lm_head) trunk.head_rows_for_test +%= trunk_kernels.rowsOf(x);
+                }
+                const joined_was = @import("sushi_exl3").trunk.joinedRows(true);
+                defer _ = @import("sushi_exl3").trunk.joinedRows(joined_was);
+                return try self.qmatmul(x, lin);
+            }
+        },
         else => {},
     };
     var parts: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
@@ -1784,7 +1794,7 @@ pub fn denseMLP(self: *Trunk, x: mlx.mlx_array, dw: *const DenseMlpWeights) !mlx
 pub fn stackedPair(self: *Trunk, x: mlx.mlx_array, stack: ?trunk_stq.Shared) !?[2]mlx.mlx_array {
     const sh = stack orelse return null;
     var outs: [2]mlx.mlx_array = undefined;
-    if (!try trunk_stq.sharedProject(self.s, x, sh, self.config.trunk_quant orelse return error.TrunkQuantMissing, &outs, self.spec_capture_ssm)) return null;
+    if (!try trunk_stq.sharedProject(self.s, x, sh, self.config.trunk_quant orelse return error.TrunkQuantMissing, &outs, self.wideRows())) return null;
     return outs;
 }
 

@@ -96,8 +96,12 @@ pub fn sampleJoinedRows(
     return true;
 }
 
+fn joinedRowsMax() usize {
+    return @intCast(@import("sushi_exl3").project_rows.rowsMax(.{ .exact = true, .wide = true }));
+}
+
 pub fn rowCap(config: *const ModelConfig) ?usize {
-    return if (qwen4_config.supportsBatchedRows(config)) 8 else null;
+    return if (qwen4_config.supportsBatchedRows(config)) joinedRowsMax() else null;
 }
 
 pub fn modelBatches(xfm: *const Trunk) bool {

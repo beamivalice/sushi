@@ -18,7 +18,7 @@ fn storedGeo(mw: *const trunk_mod.MoeMlpWeights, x: Arr, own_logit: bool) ?*cons
     return if (mw.shared_geo[@intCast(shape[1] - 1)]) |*geo| geo else null;
 }
 
-/// The layer output with the shared expert folded into the routed launches, for one to eight rows of `x` [1, rows, hidden];
+/// The layer output with the shared expert folded into the routed launches, for one to sixteen rows of `x` [1, rows, hidden];
 /// null where the separate chain runs. `router_logit` is the shared-expert gate logit when the router kernel already
 /// computed it (null ctx otherwise: the fold computes it). `trunk_dec` decodes a trellis shared expert.
 pub fn folded(s: mlx.mlx_stream, x: Arr, mw: *const trunk_mod.MoeMlpWeights, inds: Arr, scores: Arr, dec: api.format.Decode, trunk_dec: ?api.format.Decode, router_logit: Arr) !?Arr {

@@ -232,8 +232,8 @@ pub fn moeSharedDown(self: *Trunk, comptime proj: trunk_kernels.SharedProjKind, 
     // would run its parts alone, in other bytes, so the rows decline it.
     var total: c_int = 0;
     for (widths) |w| total += w;
-    // Speculative rows (a row wider than one) run every total through one pipeline, as `verifyRowsJoined` does.
-    const joined_was: ?bool = if (proj == .verify_rows) @import("sushi_exl3").trunk.joinedRows(total > widths.len) else null;
+    // Joined rows run every count through one dynamic-row pipeline on trellis banks.
+    const joined_was: ?bool = if (proj == .verify_rows) @import("sushi_exl3").trunk.joinedRows(widths.len >= 2) else null;
     defer if (joined_was) |was| {
         _ = @import("sushi_exl3").trunk.joinedRows(was);
     };
@@ -356,7 +356,7 @@ fn moeVerifyRowsSolo(self: *Trunk, inputs: []const mlx.mlx_array, mw: *const Moe
 
 pub fn moeVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, mw: *const MoeMlpWeights) ![]mlx.mlx_array {
     if (!arch_state_mod.rowVerify(&self.arch_state) or !mlx.streamIsGpu(self.s) or !moeRouterFusedEnabled() or
-        inputs.len < 2 or inputs.len > 8 or self.config.hidden_size < 32 or self.config.num_experts_per_tok >= 32 or
+        inputs.len < 2 or inputs.len > 16 or self.config.hidden_size < 32 or self.config.num_experts_per_tok >= 32 or
         mw.shared_expert_gate == .absent or arch_kernels.moeStandin().moe_shared or
         self.config.num_experts == 0 or self.config.num_experts_per_tok == 0 or
         mw.expert_bias != null)

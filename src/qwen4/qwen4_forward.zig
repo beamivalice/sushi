@@ -101,8 +101,8 @@ const decodeProfileEnabled = trunk_mod.decodeProfileEnabled;
 const decodeRowsProjection = trunk_mod.decodeRowsProjection;
 const verify_moe = @import("../verify_moe.zig");
 
-/// Maximum summed verify tokens eligible for a single joined lm_head projection.
-pub const JOIN_LMHEAD_MAX_ROWS: c_int = 12;
+/// Maximum summed verify tokens eligible for joined projections and a single joined lm_head projection.
+pub const JOIN_LMHEAD_MAX_ROWS: c_int = 16;
 const diagEnvOn = trunk_mod.diagEnvOn;
 const diagEnvOnCached = trunk_mod.diagEnvOnCached;
 const fusedSdpa256Masked = qwen4_qsa_gather.fusedSdpa256Masked;
@@ -195,8 +195,7 @@ pub var mtp_verify_hc_prepared_active = false;
 pub var mtp_verify_hc_prepared_calls: u64 = 0;
 
 pub fn mtpHeadRowsFit(widths: []const c_int, hc: u32) bool {
-    if (widths.len == 0 or widths.len > 8 or hc == 0) return false;
-    if (@as(u64, hc) * widths.len > 16) return false;
+    if (widths.len == 0 or widths.len > 16 or hc == 0) return false;
     for (widths) |width| if (width != 1) return false;
     return true;
 }
@@ -1095,6 +1094,9 @@ pub fn qwen4MtpForwardBatched(
         }
         return buf.abandon();
     }
+    const wide_was = self.wide_rows;
+    self.wide_rows = rows.len > 1;
+    defer self.wide_rows = wide_was;
     if (self.arch_state.qwen4.plans != null and @import("../tensor/plan/plan_api.zig").session.mode == .off) {
         for (rows, 0..) |r, i| {
             var live = qwen4MtpLiveState(r.st);
@@ -1655,7 +1657,7 @@ pub const Qwen4Trace = struct {
 
 pub fn qwen4VerifyRowsEligible(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx) bool {
     if (self.arch_state.qwen4.model == null or !mlx.streamIsGpu(self.s) or !moeRouterFusedEnabled() or
-        token_rows.len < 2 or token_rows.len > 8 or token_rows.len != ctxs.len or
+        token_rows.len < 2 or token_rows.len > 16 or token_rows.len != ctxs.len or
         self.config.hidden_size < 32 or self.config.num_experts_per_tok >= 32)
     {
         return false;
@@ -1768,7 +1770,7 @@ pub fn forwardQwen4VerifyRows(
                     group_projection = group_projection and row.seq >= 2 and row.seq <= 6;
                     total += row.seq;
                 }
-                group_projection = group_projection and total <= 12;
+                group_projection = group_projection and total <= JOIN_LMHEAD_MAX_ROWS;
             }
             var attn_reads: [MAX_BATCH_ROWS]qwen4_hc.HcRead = undefined;
             var attn_count: usize = 0;
@@ -1863,15 +1865,15 @@ pub fn forwardQwen4VerifyRows(
         }
 
         var join_lmhead = true;
+        var lmhead_total: c_int = 0;
         var lmhead_widths: [MAX_BATCH_ROWS]c_int = undefined;
         if (join_lmhead) {
-            var total: c_int = 0;
             for (rows[0..initialized], 0..) |row, i| {
                 join_lmhead = join_lmhead and !row.ctx.skip_lm_head and row.seq >= 2 and row.seq <= 6;
                 lmhead_widths[i] = row.seq;
-                total += row.seq;
+                lmhead_total += row.seq;
             }
-            join_lmhead = join_lmhead and total <= JOIN_LMHEAD_MAX_ROWS;
+            join_lmhead = join_lmhead and lmhead_total <= JOIN_LMHEAD_MAX_ROWS;
         }
         var lmhead_inputs: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{});
         defer for (lmhead_inputs[0..initialized]) |value| {
@@ -1912,7 +1914,14 @@ pub fn forwardQwen4VerifyRows(
             var joined = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(joined);
             try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 1, self.s));
-            if (try verifyLmHeadProjection(self.s, joined, self.head.w, self.head.s, self.head.b, lmhead_widths[0..initialized])) |logits_raw| {
+            const joined_logits_opt: ?mlx.mlx_array = if (self.head.linear == .trellis and self.head.s.ctx != null) blk: {
+                if (@import("sushi_exl3").trunk.gemmRows(@intCast(lmhead_total), self.wideRows())) break :blk null;
+                if (comptime @import("builtin").is_test) trunk_mod.head_rows_for_test +%= @intCast(lmhead_total);
+                const joined_was = @import("sushi_exl3").trunk.joinedRows(true);
+                defer _ = @import("sushi_exl3").trunk.joinedRows(joined_was);
+                break :blk try self.qmatmul(joined, &self.head.linear);
+            } else try verifyLmHeadProjection(self.s, joined, self.head.w, self.head.s, self.head.b, lmhead_widths[0..initialized]);
+            if (joined_logits_opt) |logits_raw| {
                 var logits = logits_raw;
                 if (ex.plans) |p| {
                     errdefer _ = mlx.mlx_array_free(logits);
@@ -2026,6 +2035,9 @@ pub fn forwardQwen4DecodeRows(
         };
         errdefer for (ctxs) |ctx| qwen4_hc.discardDeferredPle(self, ctx);
         self.spec_capture_ssm = false;
+        const wide_was = self.wide_rows;
+        self.wide_rows = n > 1;
+        defer self.wide_rows = wide_was;
         var generation = self.fwd_gen;
         for (ctxs, next_tokens) |ctx, token| {
             generation +%= 1;
@@ -2161,8 +2173,17 @@ pub fn forwardQwen4DecodeRows(
             var joined = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(joined);
             try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 1, self.s));
-            const widths: [MAX_BATCH_ROWS]c_int = @splat(1);
-            joined_logits = try decodeRowsProjection(self.s, joined, self.head.w, self.head.s, self.head.b, widths[0..n]);
+            if (self.head.linear == .trellis and self.head.s.ctx != null) {
+                if (!@import("sushi_exl3").trunk.gemmRows(@intCast(n), self.wideRows())) {
+                    if (comptime @import("builtin").is_test) trunk_mod.head_rows_for_test +%= n;
+                    const joined_was = @import("sushi_exl3").trunk.joinedRows(true);
+                    defer _ = @import("sushi_exl3").trunk.joinedRows(joined_was);
+                    joined_logits = try self.qmatmul(joined, &self.head.linear);
+                }
+            } else {
+                const widths: [MAX_BATCH_ROWS]c_int = @splat(1);
+                joined_logits = try decodeRowsProjection(self.s, joined, self.head.w, self.head.s, self.head.b, widths[0..n]);
+            }
         }
         for (live, 0..) |row, i| {
             lgs[i] = if (joined_logits) |value| slice_blk: {
@@ -2531,7 +2552,7 @@ fn hcStreamMean(s: mlx.mlx_stream, h: mlx.mlx_array, hc: u32) !mlx.mlx_array {
 pub fn stackedAttnProjections(self: *Trunk, x: mlx.mlx_array, fa: *const FullAttnWeights) !?AttnVerifyInputs {
     const stack = fa.qkv_stack orelse return null;
     var outs: [3]mlx.mlx_array = undefined;
-    if (!try trunk_stq.sharedProject(self.s, x, stack, self.config.trunk_quant orelse return error.TrunkQuantMissing, &outs, self.spec_capture_ssm)) return null;
+    if (!try trunk_stq.sharedProject(self.s, x, stack, self.config.trunk_quant orelse return error.TrunkQuantMissing, &outs, self.wideRows())) return null;
     return .{ .q = outs[0], .k = outs[1], .v = outs[2] };
 }
 
@@ -3084,7 +3105,7 @@ pub fn verifyRowsJoined(
         .gdn => *const LinearAttnWeights,
     },
 ) !?[]mlx.mlx_array {
-    if (inputs.len < 2 or inputs.len > 8) return null;
+    if (inputs.len < 2 or inputs.len > 16) return null;
     // The joined affine kernel and the trellis rows launch both give a row its one-row bytes: one look at the group's
     // kinds, not a query per projection.
     var trellis = false;
@@ -3104,12 +3125,11 @@ pub fn verifyRowsJoined(
         widths[i] = shape[1];
         total += shape[1];
     }
-    if (total > 12) return null;
+    if (total > JOIN_LMHEAD_MAX_ROWS) return null;
     // Past the rows launch the trellis GEMM serves, in other bytes than a row's own tick.
-    if (trellis and @import("sushi_exl3").trunk.gemmRows(@intCast(total), self.spec_capture_ssm)) return null;
-    // A speculative group's total is any sum of its rows' widths: one pipeline serves them all, so none compiles inside a
-    // request. A plain group's total is its row count, each of which the warm joins.
-    const joined_was = @import("sushi_exl3").trunk.joinedRows(trellis and total > inputs.len);
+    if (trellis and @import("sushi_exl3").trunk.gemmRows(@intCast(total), self.wideRows())) return null;
+    // Joined trellis groups run every row total through one pipeline so n=3..15 compiles nothing late.
+    const joined_was = @import("sushi_exl3").trunk.joinedRows(trellis);
     defer _ = @import("sushi_exl3").trunk.joinedRows(joined_was);
     const vec = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
     defer _ = mlx.mlx_vector_array_free(vec);
@@ -6258,11 +6278,14 @@ test "head row coverage declines virtual widths before any stacked dispatch" {
     try testing.expect(mtpHeadRowsFit(&.{1}, 4));
     try testing.expect(mtpHeadRowsFit(&.{ 1, 1 }, 4));
     try testing.expect(mtpHeadRowsFit(&.{ 1, 1, 1, 1 }, 4));
-    try testing.expect(!mtpHeadRowsFit(&.{ 1, 1, 1, 1, 1 }, 4));
-    try testing.expect(!mtpHeadRowsFit(&.{ 1, 1, 1, 1, 1, 1, 1, 1 }, 4));
+    try testing.expect(mtpHeadRowsFit(&.{ 1, 1, 1, 1, 1 }, 4));
+    try testing.expect(mtpHeadRowsFit(&.{ 1, 1, 1, 1, 1, 1, 1, 1 }, 4));
+    try testing.expect(mtpHeadRowsFit(&.{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 }, 4));
+    try testing.expect(!mtpHeadRowsFit(&.{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 }, 4));
     try testing.expect(!mtpHeadRowsFit(&.{ 2, 3 }, 4));
     try testing.expect(!mtpHeadRowsFit(&.{ 2, 2 }, 4));
     try testing.expect(!mtpHeadRowsFit(&.{}, 4));
+    try testing.expect(!mtpHeadRowsFit(&.{1}, 0));
 }
 
 test "verify MoE rows preserve every value with fewer graph operations" {
