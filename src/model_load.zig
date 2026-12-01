@@ -42,6 +42,7 @@ const dflash_mod = @import("dflash.zig");
 const arch_state = @import("arch/arch_state.zig");
 const tp = @import("tp.zig");
 const bills = @import("bills.zig");
+const bills_ledger = @import("bills_ledger.zig");
 const bills_machine = @import("bills_machine.zig");
 const bills_refusal = @import("bills_refusal.zig");
 const streaming_budget_mod = @import("streaming_budget.zig");
@@ -682,13 +683,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const synced_chunk = try tp.minU32(local_chunk);
         if (synced_chunk > 0 and synced_chunk != local_chunk) {
             log.info("[tp] synchronized static_prefill_chunk {d} -> {d} across {d} ranks\n", .{ local_chunk, synced_chunk, tp.size });
-            xfm_ptr.config.static_prefill_chunk = synced_chunk;
-            xfm_ptr.config.pinned_prefill_chunk = synced_chunk;
-            if (params.config.static_ledger) |led| {
-                if (bills.ledgerTermsAt(params.config, bills.defaultKvBits(params.config), synced_chunk)) |terms| {
-                    led.terms = terms;
-                }
-            }
+            applySyncedPrefillChunk(params.config, &xfm_ptr.config, synced_chunk);
             try arch_cooler.planLoad(xfm_ptr);
         }
     }
@@ -764,6 +759,23 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
 }
 
 // ── Cold-load, eviction, and unload request handlers ──
+
+/// Propagates a TP-synchronized static prefill chunk to both the load config (installed on
+/// `LoadedModel` and read by warmup, `sealLedger`, and serving prefill) and the trunk's config copy,
+/// re-clamping `interleave_prefill_chunk` and updating the open ledger's terms.
+fn applySyncedPrefillChunk(load_cfg: *ModelConfig, xfm_cfg: *ModelConfig, synced_chunk: u32) void {
+    load_cfg.static_prefill_chunk = synced_chunk;
+    load_cfg.pinned_prefill_chunk = synced_chunk;
+    const interleave = bills_ledger.fixInterleaveChunk(load_cfg, synced_chunk);
+    xfm_cfg.static_prefill_chunk = synced_chunk;
+    xfm_cfg.pinned_prefill_chunk = synced_chunk;
+    xfm_cfg.interleave_prefill_chunk = interleave;
+    if (load_cfg.static_ledger) |led| {
+        if (bills.ledgerTermsAt(load_cfg, bills.defaultKvBits(load_cfg), synced_chunk)) |terms| {
+            led.terms = terms;
+        }
+    }
+}
 
 /// Takes a resident model out of memory, inside its job turn: its restore points not on SSD are written while the
 /// state they lean on is still there, then its arrays and its arch's process-wide state go.
@@ -979,4 +991,30 @@ test "a failed cold load hands its error over as it is, a refusal for memory or 
     }
     failLoadRequest(&sch, &req, error.LoadFailed, false);
     try testing.expectEqual(error.LoadFailed, req.outcome.failed);
+}
+
+test "applySyncedPrefillChunk updates both load config and trunk config including interleave width" {
+    var load_cfg: ModelConfig = .{
+        .model_type = "test",
+        .weight_prefix = "model",
+        .num_hidden_layers = 4,
+        .hidden_size = 128,
+        .head_dim = 32,
+        .num_attention_heads = 4,
+        .num_key_value_heads = 4,
+        .max_position_embeddings = 4096,
+        .static_prefill_chunk = 2048,
+        .pinned_prefill_chunk = 2048,
+        .interleave_prefill_chunk = 1024,
+    };
+    var xfm_cfg = load_cfg;
+
+    applySyncedPrefillChunk(&load_cfg, &xfm_cfg, 512);
+
+    try testing.expectEqual(@as(u32, 512), load_cfg.static_prefill_chunk);
+    try testing.expectEqual(@as(u32, 512), load_cfg.pinned_prefill_chunk);
+    try testing.expectEqual(@as(u32, 512), xfm_cfg.static_prefill_chunk);
+    try testing.expectEqual(@as(u32, 512), xfm_cfg.pinned_prefill_chunk);
+    try testing.expectEqual(load_cfg.interleave_prefill_chunk, xfm_cfg.interleave_prefill_chunk);
+    try testing.expect(load_cfg.interleave_prefill_chunk <= 512);
 }

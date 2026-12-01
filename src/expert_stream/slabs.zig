@@ -327,9 +327,10 @@ pub const GroupedLayer = struct {
                 spare = std.math.sub(u64, spare, self.expertBytes(g)) catch return error.ExpertCacheTooSmall;
             }
             var changed = false;
+            if (free_bytes == 0) return;
             for (0..count) |g| {
                 if (pinned[g]) continue;
-                const fit = spare * self.groups.keptOf(g) / free_bytes;
+                const fit = @as(u128, spare) * self.groups.keptOf(g) / free_bytes;
                 if (fit == 0) {
                     pinned[g] = true;
                     changed = true;
@@ -925,4 +926,20 @@ test "expert stream: a slab made on the engine's stream is the engine's buffer o
     try std.testing.expectEqual(calls, mlx.engine.mlxCalls());
     try std.testing.expectEqual(timeouts, slab_release_timeouts.load(.monotonic));
     try std.testing.expectEqual(mapped, mlx.engine.mappedTotal());
+}
+
+test "GroupedLayer sizePools handles maxInt(u64) budget without u64 multiplication overflow" {
+    const t = std.testing;
+    var groups: quant.LayerGroups = .{};
+    groups.count = 2;
+    groups.n[0] = .{ 48, 48, 48 };
+    groups.n[1] = .{ 64, 64, 64 };
+    groups.base[0] = 0;
+    groups.base[1] = 16;
+    groups.experts[0] = 16;
+    groups.experts[1] = 16;
+    var gl: GroupedLayer = .{ .groups = groups, .hidden = 128, .inter = 128 };
+    try gl.sizePools(std.math.maxInt(u64));
+    try t.expectEqual(@as(u32, 16), gl.slots[0]);
+    try t.expectEqual(@as(u32, 16), gl.slots[1]);
 }
