@@ -81,7 +81,9 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const ple_pairs: u64 = 2 *| ple_bytes;
     const max_verify: u64 = @intCast(mtp_mod.MAX_DEPTH + 1);
     const spec_state_slots: u64 = if (has_mtp) qwen4_gdn.specStateSlotsFor(config) else 0;
-    const spec_bytes: u64 = if (!has_mtp) 0 else linear_layers *| (spec_state_slots *| state_bytes +| (kernel - 1 + max_verify) *| conv_dim *| 2 +| 2 *| max_verify *| hv *| 2) +|
+    // `qwen4_store` allocates `spec_ab_fixed` (2*max_verify*hv) + `spec_b_fixed` (max_verify*hv) when `ab` is stacked
+    // (or `spec_a_fixed` + `spec_b_fixed` = 2*max_verify*hv otherwise); bill the 3*max_verify*hv upper bound.
+    const spec_bytes: u64 = if (!has_mtp) 0 else linear_layers *| (spec_state_slots *| state_bytes +| (kernel - 1 + max_verify) *| conv_dim *| 2 +| 3 *| max_verify *| hv *| 2) +|
         (if (config.ple_layer_idx >= 0) (ple_state_len + max_verify) *| ple_width *| 2 else 0);
 
     const kv_bufs: u64 = @as(u64, if (kv_bits >= 16) 2 else 6) * attn_layers +

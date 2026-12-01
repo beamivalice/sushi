@@ -1647,8 +1647,8 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
         }
         if (p.has_mtp) {
             const v_row_cap: usize = @min(mtp_mod.MAX_DEPTH + 1, reach);
-            // Joined lm_head (`row.seq <= 6` and `total <= 12`) and GDN `stepFold` (`rows == 2`) are not reached
-            // at `v_row_cap == 9`, so probe their widest narrow shapes explicitly.
+            // Joined lm_head (`row.seq <= 6` and `total <= 12`) and narrow `rows == 2` joined verify
+            // (covering `CAP == 2` GDN nocap fold) are not reached at `v_row_cap == 9`, so probe them explicitly.
             const join_rows: usize = @min(6, v_row_cap);
             if (join_rows >= 2 and join_rows < v_row_cap) {
                 try measureProbe(xfm, p, &p.narrow, .{ .kind = .verify_rows, .rows = join_rows, .batch_n = 2, .n = deep -| join_rows });

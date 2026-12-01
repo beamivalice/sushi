@@ -3038,7 +3038,8 @@ fn qwen4ReservePoolBytes(cfg: *const model_mod.ModelConfig, kv_bits: u64, reach:
     if (has_mtp) {
         total += linear_layers * ((if (spec_state_slots > 0) pool_class.poolBytes(spec_state_slots * state_bytes) else 0) +
             pool_class.poolBytes((kernel - 1 + max_verify) * conv_dim * 2) +
-            2 * pool_class.poolBytes(max_verify * hv * 2));
+            pool_class.poolBytes(2 * max_verify * hv * 2) +
+            pool_class.poolBytes(max_verify * hv * 2));
     }
     if (cfg.ple_layer_idx >= 0) {
         const ple_state_len: u64 = (cfg.ple_conv_kernel -| 1) *| cfg.ngram_size;

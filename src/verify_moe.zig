@@ -480,7 +480,7 @@ pub fn verifyJoinedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_ar
     const wide = kind != .shared;
     const shape_ok = switch (kind) {
         .shared => (k == 2560 and n == 640) or (k == 640 and n == 2560),
-        .gdn => (k == 2560 and (n == 10240 or n == 6144 or n == 48)) or (k == 6144 and n == 2560),
+        .gdn => (k == 2560 and (n == 10240 or n == 6144 or n == 48 or n == 96)) or (k == 6144 and n == 2560),
         .lm_head => k == 2560 and n == 248320,
         .attention => (k == 2560 and (n == 12288 or n == 512)) or (k == 6144 and n == 2560),
     };
@@ -846,7 +846,7 @@ test "verify GDN projections preserve solo qmv values across request widths" {
     if (mlx.noGpuBackend() or !verifySharedHardware()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x5A4E);
-    for ([_][2]c_int{ .{ 2560, 10240 }, .{ 2560, 6144 }, .{ 2560, 48 }, .{ 6144, 2560 } }) |shape| {
+    for ([_][2]c_int{ .{ 2560, 10240 }, .{ 2560, 6144 }, .{ 2560, 48 }, .{ 2560, 96 }, .{ 6144, 2560 } }) |shape| {
         const k = shape[0];
         const n = shape[1];
         const weight = try testRandWeightBf16(prng.random(), &.{ n, k }, s);

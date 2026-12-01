@@ -5137,3 +5137,322 @@ test "stock installPreloadedInto does not release borrowed stock pipeline or bum
         try testing.expectEqual(preloaded_before, core.pipelines_preloaded);
     }
 }
+
+test "stock metallib: sushi_rg_fold pair_split, pair_prepared, and down_prepared resolve, specialize, and guard caps" {
+    try @import("../mlx.zig").requireGpu();
+    const dev = try metal.device();
+    const l = try lib(dev);
+    const names = try l.functionNames(testing.allocator);
+    defer {
+        for (names) |s| testing.allocator.free(s);
+        testing.allocator.free(names);
+    }
+    var have: std.StringHashMapUnmanaged(void) = .empty;
+    defer have.deinit(testing.allocator);
+    for (names) |s| try have.put(testing.allocator, s, {});
+    const catalog = @import("../metallib_catalog.zig");
+    const exl3_mod = @import("metallib_exl3.zig");
+
+    const assertDisjointFcs = struct {
+        fn check(r: *const catalog.Resolved) !void {
+            if (r.n_ints > 1) for (1..r.n_ints) |i| try testing.expect(r.ints[i - 1].index < r.ints[i].index);
+            if (r.n_flags > 1) for (1..r.n_flags) |i| try testing.expect(r.flags[i - 1].index < r.flags[i].index);
+        }
+    }.check;
+
+    const has_nax = @import("sushi_exl3").device.current().has(.matrix_g17);
+    var res: catalog.Resolved = undefined;
+    var nbuf: [224]u8 = undefined;
+
+    const a_pair_ins = [_]catalog.RuntimeInput{
+        .{ .name = "x", .dtype = .bfloat16 },
+        .{ .name = "suhg", .dtype = .float16 },
+        .{ .name = "suhu", .dtype = .float16 },
+        .{ .name = "tg", .dtype = .uint16 },
+        .{ .name = "tu", .dtype = .uint16 },
+        .{ .name = "slots", .dtype = .uint32 },
+        .{ .name = "meta", .dtype = .uint32 },
+    };
+    const a_pair_prep_ins = [_]catalog.RuntimeInput{
+        .{ .name = "prep", .dtype = .float16 },
+        .{ .name = "tg", .dtype = .uint16 },
+        .{ .name = "tu", .dtype = .uint16 },
+        .{ .name = "slots", .dtype = .uint32 },
+        .{ .name = "meta", .dtype = .uint32 },
+    };
+    const a_down_prep_ins = [_]catalog.RuntimeInput{
+        .{ .name = "middle", .dtype = .float16 },
+        .{ .name = "trellis", .dtype = .uint16 },
+        .{ .name = "slots", .dtype = .uint32 },
+        .{ .name = "meta", .dtype = .uint32 },
+    };
+    const b_aff_gu = [_]catalog.RuntimeInput{
+        .{ .name = "s_x", .dtype = .bfloat16 },
+        .{ .name = "s_wg", .dtype = .uint32 },
+        .{ .name = "s_sg", .dtype = .bfloat16 },
+        .{ .name = "s_bg", .dtype = .bfloat16 },
+        .{ .name = "s_wu", .dtype = .uint32 },
+        .{ .name = "s_su", .dtype = .bfloat16 },
+        .{ .name = "s_bu", .dtype = .bfloat16 },
+        .{ .name = "s_sigmoid", .dtype = .bfloat16 },
+    };
+    const b_logit = [_]catalog.RuntimeInput{
+        .{ .name = "s_lw", .dtype = .uint32 },
+        .{ .name = "s_ls", .dtype = .bfloat16 },
+        .{ .name = "s_lb", .dtype = .bfloat16 },
+    };
+    const b_aff_dn = [_]catalog.RuntimeInput{
+        .{ .name = "s_x", .dtype = .bfloat16 },
+        .{ .name = "s_w", .dtype = .uint32 },
+        .{ .name = "s_sc", .dtype = .bfloat16 },
+        .{ .name = "s_bi", .dtype = .bfloat16 },
+    };
+    const b_tr_gu = [_]catalog.RuntimeInput{
+        .{ .name = "s_x", .dtype = .bfloat16 },
+        .{ .name = "s_trellis", .dtype = .uint16 },
+        .{ .name = "s_suh", .dtype = .float16 },
+        .{ .name = "s_svh", .dtype = .float16 },
+    };
+    const b_tr_dn = [_]catalog.RuntimeInput{
+        .{ .name = "s_x", .dtype = .bfloat16 },
+        .{ .name = "s_trellis", .dtype = .uint16 },
+        .{ .name = "s_suh", .dtype = .float16 },
+        .{ .name = "s_svh", .dtype = .float16 },
+        .{ .name = "s_g1", .dtype = .float32 },
+        .{ .name = "s_g1svh", .dtype = .float16 },
+        .{ .name = "s_sigmoid", .dtype = .bfloat16 },
+    };
+
+    const codecs = [_]struct { tag: []const u8, cls_pair: []const u8, cls_down: []const u8 }{
+        .{ .tag = "spec1_w15_t37f72431", .cls_pair = "32x32_48x48", .cls_down = "32x0_48x0" },
+        .{ .tag = "pair1_w16", .cls_pair = "32x32_48x48", .cls_down = "32x0_48x0" },
+    };
+    const tms = [_][]const u8{ "", "_tm" };
+
+    for (codecs) |cd| {
+        for (tms) |tm| {
+            // 1. Affine + Trellis `pair_split` (both KSPAN <= 1280 and KSPAN > 1280 buckets) & `pair_prepared`
+            for ([_][]const u8{ "pair_split", "pair_prepared" }) |kind| {
+                const is_prep = std.mem.eql(u8, kind, "pair_prepared");
+                const kspan_idims: []const i32 = if (is_prep) &.{2560} else &.{ 2560, 5120 };
+                for (kspan_idims) |idim| {
+                    for ([_]bool{ false, true }) |with_logit| {
+                        const logit_sfx: []const u8 = if (with_logit) "_logit" else "";
+                        // Affine shared expert
+                        {
+                            const nm = try std.fmt.bufPrint(&nbuf, "sushi_rg_fold_{s}_{s}_{s}{s}{s}", .{ kind, cd.tag, cd.cls_pair, logit_sfx, tm });
+                            const ins_split_nl = a_pair_ins ++ b_aff_gu;
+                            const ins_split_lg = a_pair_ins ++ b_aff_gu ++ b_logit;
+                            const ins_prep_nl = a_pair_prep_ins ++ b_aff_gu;
+                            const ins_prep_lg = a_pair_prep_ins ++ b_aff_gu ++ b_logit;
+                            const ins: []const catalog.RuntimeInput = if (is_prep)
+                                (if (with_logit) &ins_prep_lg else &ins_prep_nl)
+                            else
+                                (if (with_logit) &ins_split_lg else &ins_split_nl);
+                            const outs: []const @import("metallib_custom.zig").Dtype = if (with_logit) &.{ .float32, .float32, .bfloat16, .bfloat16 } else &.{ .float32, .float32, .bfloat16 };
+                            const targs = [_]catalog.RuntimeTarg{
+                                .{ .name = "OTPT", .value = .{ .int = 2 } },
+                                .{ .name = "NSPLIT", .value = .{ .int = 2 } },
+                                .{ .name = "TOPK", .value = .{ .int = 10 } },
+                                .{ .name = "IDIM", .value = .{ .int = idim } },
+                                .{ .name = "ODIM", .value = .{ .int = 640 } },
+                                .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+                                .{ .name = "S_K", .value = .{ .int = idim } },
+                                .{ .name = "S_N", .value = .{ .int = 640 } },
+                                .{ .name = "S_GS", .value = .{ .int = 64 } },
+                                .{ .name = "S_FAST", .value = .{ .int = 1 } },
+                                .{ .name = "S_LGS", .value = .{ .int = 64 } },
+                                .{ .name = "FZ_AX", .value = .{ .int = 20 } },
+                                .{ .name = "FZ_AY", .value = .{ .int = 10 } },
+                                .{ .name = "FZ_BX", .value = .{ .int = 40 } },
+                                .{ .name = "FZ_BY", .value = .{ .int = 1 } },
+                                .{ .name = "FZ_NA", .value = .{ .int = 800 } },
+                                .{ .name = "FZ_NB", .value = .{ .int = 40 } },
+                                .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
+                            };
+                            try testing.expect(catalog.resolve(nm, ins, outs, &targs, &res));
+                            try testing.expect(have.contains(res.fnName()));
+                            try assertDisjointFcs(&res);
+                            try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+                        }
+                        // Trellis shared expert
+                        {
+                            const nm = try std.fmt.bufPrint(&nbuf, "sushi_rg_fold_{s}_{s}_{s}{s}{s}_tr_spec1_w15_n96_96_t37f72431", .{ kind, cd.tag, cd.cls_pair, logit_sfx, tm });
+                            const ins_split_nl = a_pair_ins ++ b_tr_gu;
+                            const ins_split_lg = a_pair_ins ++ b_tr_gu ++ b_logit;
+                            const ins_prep_nl = a_pair_prep_ins ++ b_tr_gu;
+                            const ins_prep_lg = a_pair_prep_ins ++ b_tr_gu ++ b_logit;
+                            const ins: []const catalog.RuntimeInput = if (is_prep)
+                                (if (with_logit) &ins_prep_lg else &ins_prep_nl)
+                            else
+                                (if (with_logit) &ins_split_lg else &ins_split_nl);
+                            const outs: []const @import("metallib_custom.zig").Dtype = if (with_logit) &.{ .float32, .float32, .float32, .bfloat16 } else &.{ .float32, .float32, .float32 };
+                            const targs_nl = [_]catalog.RuntimeTarg{
+                                .{ .name = "OTPT", .value = .{ .int = 2 } },
+                                .{ .name = "NSPLIT", .value = .{ .int = 2 } },
+                                .{ .name = "TOPK", .value = .{ .int = 10 } },
+                                .{ .name = "IDIM", .value = .{ .int = idim } },
+                                .{ .name = "ODIM", .value = .{ .int = 640 } },
+                                .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+                                .{ .name = "S_IDIM", .value = .{ .int = idim } },
+                                .{ .name = "S_ODIM", .value = .{ .int = 1280 } },
+                                .{ .name = "S_ROWS", .value = .{ .int = 1 } },
+                                .{ .name = "S_GROUPS", .value = .{ .int = 1 } },
+                                .{ .name = "S_TGRP", .value = .{ .int = 4 } },
+                                .{ .name = "S_KPH", .value = .{ .int = 1 } },
+                                .{ .name = "S_NSPLIT", .value = .{ .int = 2 } },
+                                .{ .name = "S_CHUNK", .value = .{ .int = 256 } },
+                                .{ .name = "S_FOLD", .value = .{ .int = 0 } },
+                                .{ .name = "S_NHW", .value = .{ .int = 96 } },
+                                .{ .name = "S_SB1", .value = .{ .int = 1280 } },
+                                .{ .name = "S_SB2", .value = .{ .int = 1280 } },
+                                .{ .name = "S_SB3", .value = .{ .int = 1280 } },
+                                .{ .name = "S_UNR", .value = .{ .int = 2 } },
+                                .{ .name = "S_R32", .value = .{ .int = 1 } },
+                                .{ .name = "S_SW", .value = .{ .int = 1 } },
+                                .{ .name = "FZ_AX", .value = .{ .int = 20 } },
+                                .{ .name = "FZ_AY", .value = .{ .int = 10 } },
+                                .{ .name = "FZ_BX", .value = .{ .int = 20 } },
+                                .{ .name = "FZ_BY", .value = .{ .int = 2 } },
+                                .{ .name = "FZ_NA", .value = .{ .int = 800 } },
+                                .{ .name = "FZ_NB", .value = .{ .int = 40 } },
+                                .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
+                            };
+                            const targs_lg = targs_nl[0..22].* ++ [_]catalog.RuntimeTarg{
+                                .{ .name = "S_K", .value = .{ .int = idim } },
+                                .{ .name = "S_LGS", .value = .{ .int = 64 } },
+                                .{ .name = "S_TILES", .value = .{ .int = 20 } },
+                            } ++ targs_nl[22..].*;
+                            const targs: []const catalog.RuntimeTarg = if (with_logit) &targs_lg else &targs_nl;
+                            try testing.expect(catalog.resolve(nm, ins, outs, targs, &res));
+                            try testing.expect(have.contains(res.fnName()));
+                            try assertDisjointFcs(&res);
+                            if (has_nax) {
+                                try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 640);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Affine + Trellis `down_prepared`
+            {
+                const nm = try std.fmt.bufPrint(&nbuf, "sushi_rg_fold_down_prepared_{s}_{s}{s}", .{ cd.tag, cd.cls_down, tm });
+                const ins = a_down_prep_ins ++ b_aff_dn;
+                const targs = [_]catalog.RuntimeTarg{
+                    .{ .name = "OTPT", .value = .{ .int = 2 } },
+                    .{ .name = "NSPLIT", .value = .{ .int = 2 } },
+                    .{ .name = "IDIM", .value = .{ .int = 640 } },
+                    .{ .name = "ODIM", .value = .{ .int = 2560 } },
+                    .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+                    .{ .name = "S_K", .value = .{ .int = 640 } },
+                    .{ .name = "S_N", .value = .{ .int = 2560 } },
+                    .{ .name = "S_GS", .value = .{ .int = 64 } },
+                    .{ .name = "S_FAST", .value = .{ .int = 1 } },
+                    .{ .name = "FZ_AX", .value = .{ .int = 80 } },
+                    .{ .name = "FZ_AY", .value = .{ .int = 10 } },
+                    .{ .name = "FZ_BX", .value = .{ .int = 160 } },
+                    .{ .name = "FZ_BY", .value = .{ .int = 1 } },
+                    .{ .name = "FZ_NA", .value = .{ .int = 800 } },
+                    .{ .name = "FZ_NB", .value = .{ .int = 160 } },
+                    .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
+                };
+                try testing.expect(catalog.resolve(nm, &ins, &.{ .float16, .bfloat16 }, &targs, &res));
+                try testing.expect(have.contains(res.fnName()));
+                try assertDisjointFcs(&res);
+                try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+            }
+            {
+                const nm = try std.fmt.bufPrint(&nbuf, "sushi_rg_fold_down_prepared_{s}_{s}{s}_tr_spec1_w15_n96_96_t37f72431", .{ cd.tag, cd.cls_down, tm });
+                const ins = a_down_prep_ins ++ b_tr_dn;
+                const targs = [_]catalog.RuntimeTarg{
+                    .{ .name = "OTPT", .value = .{ .int = 2 } },
+                    .{ .name = "NSPLIT", .value = .{ .int = 2 } },
+                    .{ .name = "IDIM", .value = .{ .int = 640 } },
+                    .{ .name = "ODIM", .value = .{ .int = 2560 } },
+                    .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+                    .{ .name = "S_IDIM", .value = .{ .int = 640 } },
+                    .{ .name = "S_ODIM", .value = .{ .int = 2560 } },
+                    .{ .name = "S_ROWS", .value = .{ .int = 4 } },
+                    .{ .name = "S_GROUPS", .value = .{ .int = 1 } },
+                    .{ .name = "S_TGRP", .value = .{ .int = 4 } },
+                    .{ .name = "S_KPH", .value = .{ .int = 1 } },
+                    .{ .name = "S_NSPLIT", .value = .{ .int = 2 } },
+                    .{ .name = "S_CHUNK", .value = .{ .int = 256 } },
+                    .{ .name = "S_FOLD", .value = .{ .int = 0 } },
+                    .{ .name = "S_NHW", .value = .{ .int = 96 } },
+                    .{ .name = "S_SB1", .value = .{ .int = 2560 } },
+                    .{ .name = "S_SB2", .value = .{ .int = 2560 } },
+                    .{ .name = "S_SB3", .value = .{ .int = 2560 } },
+                    .{ .name = "S_UNR", .value = .{ .int = 2 } },
+                    .{ .name = "S_R32", .value = .{ .int = 1 } },
+                    .{ .name = "S_SW", .value = .{ .int = 1 } },
+                    .{ .name = "S_GNSPLIT", .value = .{ .int = 2 } },
+                    .{ .name = "S_GODIM", .value = .{ .int = 1280 } },
+                    .{ .name = "S_GWIDTH", .value = .{ .int = 640 } },
+                    .{ .name = "FZ_AX", .value = .{ .int = 80 } },
+                    .{ .name = "FZ_AY", .value = .{ .int = 10 } },
+                    .{ .name = "FZ_BX", .value = .{ .int = 20 } },
+                    .{ .name = "FZ_BY", .value = .{ .int = 2 } },
+                    .{ .name = "FZ_NA", .value = .{ .int = 800 } },
+                    .{ .name = "FZ_NB", .value = .{ .int = 40 } },
+                    .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
+                };
+                try testing.expect(catalog.resolve(nm, &ins, &.{ .float16, .float32 }, &targs, &res));
+                try testing.expect(have.contains(res.fnName()));
+                try assertDisjointFcs(&res);
+                if (has_nax) {
+                    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 640);
+                }
+            }
+        }
+    }
+
+    // 3. Negative guards: down_prepared rejects `_logit`, and pair_split rejects 2*KSPAN > tg_caps.pair_prepared.
+    {
+        const ins_dn = a_down_prep_ins ++ b_aff_dn;
+        const dn_targs = [_]catalog.RuntimeTarg{
+            .{ .name = "OTPT", .value = .{ .int = 2 } },
+            .{ .name = "NSPLIT", .value = .{ .int = 2 } },
+            .{ .name = "IDIM", .value = .{ .int = 640 } },
+            .{ .name = "ODIM", .value = .{ .int = 2560 } },
+            .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+            .{ .name = "S_K", .value = .{ .int = 640 } },
+            .{ .name = "S_N", .value = .{ .int = 2560 } },
+            .{ .name = "S_GS", .value = .{ .int = 64 } },
+            .{ .name = "S_FAST", .value = .{ .int = 1 } },
+            .{ .name = "FZ_AX", .value = .{ .int = 80 } },
+            .{ .name = "FZ_AY", .value = .{ .int = 10 } },
+            .{ .name = "FZ_BX", .value = .{ .int = 160 } },
+            .{ .name = "FZ_BY", .value = .{ .int = 1 } },
+            .{ .name = "FZ_NA", .value = .{ .int = 800 } },
+            .{ .name = "FZ_NB", .value = .{ .int = 160 } },
+            .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
+        };
+        try testing.expect(!catalog.resolve("sushi_rg_fold_down_prepared_spec1_w15_t37f72431_32x0_48x0_logit", &ins_dn, &.{ .float16, .bfloat16 }, &dn_targs, &res));
+
+        const ins_ps = a_pair_ins ++ b_aff_gu;
+        const over_idim = exl3_mod.tg_caps.pair_prepared + 256;
+        const over_targs = [_]catalog.RuntimeTarg{
+            .{ .name = "OTPT", .value = .{ .int = 2 } },
+            .{ .name = "NSPLIT", .value = .{ .int = 2 } },
+            .{ .name = "TOPK", .value = .{ .int = 10 } },
+            .{ .name = "IDIM", .value = .{ .int = over_idim } },
+            .{ .name = "ODIM", .value = .{ .int = 640 } },
+            .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+            .{ .name = "S_K", .value = .{ .int = over_idim } },
+            .{ .name = "S_N", .value = .{ .int = 640 } },
+            .{ .name = "S_GS", .value = .{ .int = 64 } },
+            .{ .name = "S_FAST", .value = .{ .int = 1 } },
+            .{ .name = "S_LGS", .value = .{ .int = 64 } },
+            .{ .name = "FZ_AX", .value = .{ .int = 20 } },
+            .{ .name = "FZ_AY", .value = .{ .int = 10 } },
+            .{ .name = "FZ_BX", .value = .{ .int = 40 } },
+            .{ .name = "FZ_BY", .value = .{ .int = 1 } },
+            .{ .name = "FZ_NA", .value = .{ .int = 800 } },
+            .{ .name = "FZ_NB", .value = .{ .int = 40 } },
+            .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
+        };
+        try testing.expect(!catalog.resolve("sushi_rg_fold_pair_split_spec1_w15_t37f72431_32x32_48x48", &ins_ps, &.{ .float32, .float32, .bfloat16 }, &over_targs, &res));
+    }
+}
