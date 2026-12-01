@@ -14,9 +14,14 @@ const registry = @import("arch/registry.zig");
 const arch_handle = @import("arch/handle.zig");
 const test_support = @import("test_support.zig");
 const model_load = @import("model_load.zig");
+const load_settings = @import("model_load/settings.zig");
+const load_weights = @import("model_load/weights.zig");
+const prefix_attach = @import("model_load/prefix_attach.zig");
+const cooler_lifecycle = @import("model_load/cooler_lifecycle.zig");
+const load_warmup = @import("model_load/warmup.zig");
 const arch_serve = @import("arch/serve.zig");
 const arch_sched = @import("arch/sched.zig");
-const JobTurn = model_load.JobTurn;
+const JobTurn = cooler_lifecycle.JobTurn;
 const Generator = @import("generate.zig").Generator;
 const prefill_job = @import("prefill_job.zig");
 const Tokenizer = @import("tokenizer.zig").Tokenizer;
@@ -56,7 +61,7 @@ pub const Load = struct {
         model_mod.cooler_off = if (cooler) .empty else .full;
         self.config = try model_mod.parseConfig(io, a, dir);
         errdefer self.config.deinit(a);
-        model_load.applyModelSettings(&self.config, if (settings_from_file) @import("model_settings.zig").overrideFor(a, io, dir) else .{});
+        load_settings.applyModelSettings(&self.config, if (settings_from_file) @import("model_settings.zig").overrideFor(a, io, dir) else .{});
         try C.prepare(a, &self.config, dir);
         @import("cooler_side.zig").forTest(&self.config, true);
     }
@@ -72,7 +77,7 @@ pub const Load = struct {
         self.xfm = try a.create(Trunk);
         errdefer a.destroy(self.xfm);
         // As a served load makes it: single-pass catalog + weights + Trunk.init (adopting loaded config) + engine publish.
-        try model_load.loadTrunkCore(io, a, .{
+        try load_weights.loadTrunkCore(io, a, .{
             .profile = .contract_test,
             .model_dir = dir,
             .config = &self.config,
@@ -84,7 +89,7 @@ pub const Load = struct {
             self.xfm.deinit();
             self.weights.deinit();
         }
-        model_load.compileClosures(self.xfm, .all);
+        load_weights.compileClosures(self.xfm, .all);
         self.h = arch_handle.adopt(self.xfm);
     }
 
@@ -146,7 +151,7 @@ pub const Load = struct {
         const job = JobTurn.begin(self.h, &self.config);
         defer job.end();
         const kv = @import("bills_policy.zig").kvCacheForLaunch(&self.config, null).config;
-        try model_load.applyRuntimeSetup(.{
+        try load_weights.applyRuntimeSetup(.{
             .profile = .contract_test,
             .config = &self.config,
             .xfm = self.xfm,
@@ -159,15 +164,15 @@ pub const Load = struct {
         const verify_cap: ?u32 = if (verify_cap_override) |v| @intCast(v) else if (mtp_on) @min(policy.resolveMtpDepthCapForProfile(0, .generic), policy.mtpVerifyDraftsMax(&self.config)) else null;
         // An arch on the ledger opens it, fixes its chunk and arena, warms and seals, as a served load does.
         errdefer static_bill.close(&self.config);
-        try model_load.openLedger(&self.config, self.xfm, self.before, true, null);
-        try model_load.warmLoad(io, self.a, &self.config, self.xfm, verify_cap, null, kv);
-        try model_load.sealLedger(&self.config, self.xfm, self.before);
+        try cooler_lifecycle.openLedger(&self.config, self.xfm, self.before, true, null);
+        try load_warmup.warmLoad(io, self.a, &self.config, self.xfm, verify_cap, null, kv);
+        try cooler_lifecycle.sealLedger(&self.config, self.xfm, self.before);
     }
 
     /// Whether a launch with no MTP flag drafts with the arch's MTP head.
     pub fn mtpOn(self: *Load) bool {
-        const mtp = model_load.mtpChoiceFor(null, &self.config);
-        return mtp.on and !model_load.mtpDefaultOffUnderStreaming(mtp, self.config.expert_streaming, self.config.stream_mtp_head) and
+        const mtp = load_settings.mtpChoiceFor(null, &self.config);
+        return mtp.on and !load_settings.mtpDefaultOffUnderStreaming(mtp, self.config.expert_streaming, self.config.stream_mtp_head) and
             !@import("arch/config.zig").fact(&self.config, "no_mtp_head");
     }
 
@@ -829,7 +834,7 @@ pub const Served = struct {
         _ = setenv("SUSHI_PREFIX_CACHE_DIR", self.cache_dir.ptr, 1);
         defer _ = unsetenv("SUSHI_PREFIX_CACHE_DIR");
         const server_state = @import("server_state.zig");
-        model_load.attachPrefixCache(a, io, self.entry, .{
+        prefix_attach.attachPrefixCache(a, io, self.entry, .{
             .capacity = 4,
             .ram_enabled = ram_bytes > 0,
             .mem_bytes = ram_bytes,

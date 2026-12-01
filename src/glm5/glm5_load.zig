@@ -9,7 +9,7 @@ const scheduler_mod = @import("../scheduler.zig");
 const trunk_mod = @import("../trunk.zig");
 const dflash_mod = @import("../dflash.zig");
 const model_mod = @import("../model.zig");
-const model_load = @import("../model_load.zig");
+const model_load_streaming = @import("../model_load/streaming.zig");
 const arch_load = @import("../arch/load.zig");
 const tokenizer_mod = @import("../tokenizer.zig");
 const diagnostic = @import("glm5_diagnostic.zig");
@@ -43,7 +43,7 @@ pub fn drafterOff(config: *const ModelConfig, drafter_dir: []const u8) !bool {
 
 fn dflashLoadBytes(io: std.Io, allocator: std.mem.Allocator, config: *ModelConfig, model_dir: []const u8, directory: []const u8) !u64 {
     if (directory.len == 0) return 0;
-    model_load.stampDflashRequestTerms(io, allocator, config, directory) catch |err| return switch (err) {
+    model_load_streaming.stampDflashRequestTerms(io, allocator, config, directory) catch |err| return switch (err) {
         error.DflashAssistantRequired => error.GlmDflashAssistantRequired,
         error.DflashTargetMismatch => error.GlmDraftTargetMismatch,
         else => err,
@@ -64,10 +64,10 @@ pub fn stageDrafter(io: std.Io, allocator: std.mem.Allocator, config: *ModelConf
 
 /// What a resident cold load reserves in the registry: the requirement its load preflight compares with free memory.
 pub fn coldLoadBillBytes(io: std.Io, allocator: std.mem.Allocator, config: *ModelConfig, model_dir: []const u8, load_vision: bool, no_drafter: bool, drafter_dir: []const u8) !u64 {
-    const drafter = model_load.LoadDrafterDir.resolve(io, allocator, config, no_drafter, drafter_dir, model_dir);
+    const drafter = model_load_streaming.LoadDrafterDir.resolve(io, allocator, config, no_drafter, drafter_dir, model_dir);
     defer drafter.deinit(allocator);
     const resident = try residentLoadBytes(io, allocator, model_dir, config, load_vision, false);
-    return model_load.loadRequirementBytes(config, resident +| try dflashLoadBytes(io, allocator, config, model_dir, drafter.dir), false, 0);
+    return bills.loadRequirementBytes(config, resident +| try dflashLoadBytes(io, allocator, config, model_dir, drafter.dir), false, 0);
 }
 
 /// The shipped assistant becomes the runtime cache built beside the pack; a build that falls back bills the BF16 bytes.
@@ -82,7 +82,7 @@ pub fn prepareDrafter(io: std.Io, allocator: std.mem.Allocator, config: *const M
         bytes = resident_bytes.? -| cached_bytes +| bf16_bytes;
         if (!scheduler_mod.skipMemPreflight()) {
             const available = bills_machine.preflightAvailableNow();
-            const needed = model_load.loadRequirementBytes(config, bytes.?, false, 0);
+            const needed = bills.loadRequirementBytes(config, bytes.?, false, 0);
             log.info("[preflight] BF16 DFlash2 fallback: weights ~{d:.2} GiB, needs ~{d:.2} GiB, available {?d} MiB\n", .{ @as(f64, @floatFromInt(bytes.?)) / (1 << 30), @as(f64, @floatFromInt(needed)) / (1 << 30), if (available) |b| b >> 20 else null });
             if (bills_machine.memInsufficientForLoad(bytes.?, available, needed)) return error.InsufficientMemory;
         }

@@ -103,7 +103,7 @@ separate M-RoPE guard.
   - **Static ledger & context**: `static_bill.seal` (`src/static_bill.zig:178-190`) solves served context on the closed-form
     ledger (`qwen4_bill.ledgerTerms`); `resolvedContextForLoad` reads `l.context` (`src/bills.zig:2501`), and
     `prefixCacheMemForLoad` returns `requested` (`src/bills.zig:2339-2342`).
-  - **Load-fixed chunking**: prefill width is fixed once at load (`model_load.zig:487` sets `static_prefill_chunk`,
+  - **Load-fixed chunking**: prefill width is fixed once at load (`model_load/cooler_lifecycle.zig:92` sets `static_prefill_chunk`,
     returned directly by `bills.requestPrefillPick` at `src/bills.zig:3703`, bypassing `chooseRequestPrefillChunk` and
     `adaptivePrefillWidth`).
   - **Upfront KV & admission**: `prefill_plan.reservedPrefillTokens` (`src/prefill_plan.zig:411-413`) reserves

@@ -255,7 +255,7 @@ const EngineFixture = struct {
         }
         self.weights = try model_mod.loadWeightsForConfig(io, a, dir, &self.config, false);
         errdefer self.weights.deinit();
-        self.xfm = try @import("../model_load.zig").initTrunk(io, a, &self.config, &self.weights);
+        self.xfm = try @import("../model_load/weights.zig").initTrunk(io, a, &self.config, &self.weights);
     }
 
     fn restore(self: *EngineFixture) void {
@@ -2666,9 +2666,9 @@ test "dsv41 DSpark: on the real pack each row of a wide verify is the bits of it
     config.stream_mtp_head = true;
     config.has_vision = false;
     const budget: u64 = 40 << 30;
-    const model_load = @import("../model_load.zig");
+    const model_load_streaming = @import("../model_load/streaming.zig");
     const streaming_budget = @import("../streaming_budget.zig");
-    const plan = try model_load.planExpertStreamingWith(io, a, &config, dir, budget, false, 0);
+    const plan = try model_load_streaming.planExpertStreamingWith(io, a, &config, dir, budget, false, 0);
     streaming_budget.applyStreamingPlan(&config, plan, budget);
     config.expert_source_dir = try a.dupe(u8, dir);
     var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
@@ -3492,7 +3492,7 @@ const HeldFixtures = struct {
         fx.config.test_skip_warm = true;
         fx.weights = try model_mod.loadWeightsForConfig(io, gpa, dir, &fx.config, false);
         errdefer fx.weights.deinit();
-        fx.xfm = try @import("../model_load.zig").initTrunk(io, gpa, &fx.config, &fx.weights);
+        fx.xfm = try @import("../model_load/weights.zig").initTrunk(io, gpa, &fx.config, &fx.weights);
         fx.was_enabled = current.was_enabled;
         slot.* = fx;
         const count: u32 = @as(u32, @intFromBool(current.stq != null)) + @as(u32, @intFromBool(current.tiny != null));

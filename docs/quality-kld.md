@@ -45,7 +45,7 @@ Other architecture capture behavior, serving defaults and compare profiles remai
 the trunk, full expert union, I/O bounce slabs, per-layer LRU and at least 8 GiB request reserve; allocator cache is 0.
 Dense prefill uses at most 512 tokens per chunk and synchronous layers, with BF16 compressed MLA and FP32 KDA state.
 Capture refuses any kv-quant; `kld compare --kv-quant 8` or `6` scores a GLM student with its served kv8 or kv6 latent.
-`sushi kld` loads through `model_load.launchRefusal`, the serving load's one question: an unserved arch, a launch flag or `--kv-quant` the arch cannot act on, and a context above the window or `max_kv_tokens` are refused by name before a weight is read.
+`sushi kld` loads through `model_load/settings.launchRefusal`, the serving load's one question: an unserved arch, a launch flag or `--kv-quant` the arch cannot act on, and a context above the window or `max_kv_tokens` are refused by name before a weight is read.
 A GLM pack (not `bf16_individual`) captures through the generic path instead: a student self-reference of its served
 forward at a BF16 latent (kv4/kv6/kv8 refused), `reference_numerics` off. Generic GLM capture and compare prefill
 prompts in 2048-token chunks, so 128K-token prompts fit and both sides chunk alike.
@@ -94,7 +94,7 @@ seeded GLM checks this at several W, across chunks and across a resume (`glm5_la
 <a id="dsv41-kld"></a>
 ### DeepSeek-V4.1
 
-`kld capture` and `compare` run `deepseek_v41` through the generic path on serve's RAM default (`model_load.withRamDefault`): fully resident on a 192 or 256 GB Mac, and a box outside the tiers is refused by name before touching the GPU. The state is the activation dtype and the model keeps its own, so a flag that
+`kld capture` and `compare` run `deepseek_v41` through the generic path on serve's RAM default (`model_load/streaming.withRamDefault`): fully resident on a 192 or 256 GB Mac, and a box outside the tiers is refused by name before touching the GPU. The state is the activation dtype and the model keeps its own, so a flag that
 would silently do nothing is refused by name at load (`kld_capture.refuse`): `--kv-quant` (`Dsv41KvQuantUnsupported`),
 `--qwen-gdn 16` (`Dsv41HasNoQwenGdnState`), `--hidden-out` (`Dsv41HiddenCaptureUnsupported`) and `SUSHI_IMATRIX_OUT`
 (`Dsv41ImatrixCaptureUnsupported`; the layer-major capture below takes it). The teacher is exact routing: `capture` refuses `--drop-expert`,
@@ -180,7 +180,7 @@ Refused by name: a quantized latent,
 
 `--layer-major --tokens 1 --no-template` on a `deepseek_v41` checkpoint (`src/dsv41/kld_capture.zig`) runs W windows through
 layer 0, then layer 1, and so on, with one pinned union of the layer's 384 FP4 experts per batch
-(`dsv41_stream.Stream.pin`, the budget sizes W: the cache itself stays at its two-slot floor). The budget is the load's own (the setting, else serve's RAM default through `model_load.withRamDefault`) (a resident default sizes W as an explicit budget of its size would); a default that buys no window, or a box outside the tiers, is refused before the load, naming the budget one window needs. A window is one
+(`dsv41_stream.Stream.pin`, the budget sizes W: the cache itself stays at its two-slot floor). The budget is the load's own (the setting, else serve's RAM default through `model_load/streaming.withRamDefault`) (a resident default sizes W as an explicit budget of its size would); a default that buys no window, or a box outside the tiers, is refused before the load, naming the budget one window needs. A window is one
 forward of at most 2048 rows (longer ones run in 2048-row chunks, each layer over all its chunks in order); the layer step
 is the model's own (`dsv41_model.passLayer`, the same code `extendSpan` loops), so the standard fixture (`prompts/NN_id`,
 `baseline.json`) is the window-major capture's byte for byte. It also writes, in `<out>/calib/`, what a quantizer needs:

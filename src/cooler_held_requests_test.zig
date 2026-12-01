@@ -1108,7 +1108,7 @@ test "cooler contract: the decode meter's prefill, whose chunks nobody reads, ru
             mlx.engine.close();
             const in0 = Sheet.now().in_use;
             mlx.engine.resetPoolPeak(.process);
-            try testing.expectEqual(tokens, try @import("model_load.zig").meterPrefill(testing.allocator, ld.xfm, &ctx, tokens));
+            try testing.expectEqual(tokens, try @import("model_load/warmup.zig").meterPrefill(testing.allocator, ld.xfm, &ctx, tokens));
             mlx.engine.close();
             // A served chunk reads out no logits and runs inside the planned arena: the pool holds only resting buffers.
             const cap = @import("arch/cooler.zig").restCap(&ld.config);

@@ -13,7 +13,7 @@ const dsv41_bill = @import("dsv41_bill.zig");
 const dsv41_borrow = @import("dsv41_borrow.zig");
 const dsv41_wide_bytes = @import("dsv41_wide_bytes.zig");
 const dsv41_config = @import("dsv41_config.zig");
-const model_load = @import("../model_load.zig");
+const model_load_streaming = @import("../model_load/streaming.zig");
 const model_mod = @import("../model.zig");
 const mtp_plan = @import("../mtp_plan.zig");
 const prefill_plan = @import("../prefill_plan.zig");
@@ -23,7 +23,7 @@ test "DeepSeek: the streamed request bill brackets the prefill peaks measured on
     config.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
-    config.expert_fill_peak_bytes = model_load.billedFillPeakBytes(&config, 9_911 << 20);
+    config.expert_fill_peak_bytes = bills.billedFillPeakBytes(&config, 9_911 << 20);
     // No decoder pool to lend: the bill is the working set's, as measured.
     config.expert_borrow_bytes = 0;
     // Live per-chunk `peak_bytes - active_bytes` (`SUSHI_PREFILL_CHUNK_PEAK`), CED prefill, `--ssd-budget-gb 94`, the STQ d4
@@ -83,7 +83,7 @@ test "DeepSeek prices its chunk per request: 8192 while the bill fits, then each
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
     config.num_attention_heads = 64;
-    config.expert_fill_peak_bytes = model_load.billedFillPeakBytes(&config, 9_911 << 20);
+    config.expert_fill_peak_bytes = bills.billedFillPeakBytes(&config, 9_911 << 20);
     // No decoder pool to lend: the bill is the working set's, as measured.
     config.expert_borrow_bytes = 0;
     const MB: u64 = 1 << 20;
@@ -137,7 +137,7 @@ test "DeepSeek advertises the longest context its own request bill admits" {
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
     config.num_attention_heads = 64;
-    config.expert_fill_peak_bytes = model_load.billedFillPeakBytes(&config, 9_911 << 20);
+    config.expert_fill_peak_bytes = bills.billedFillPeakBytes(&config, 9_911 << 20);
     // No decoder pool to lend: the bill is the working set's, as measured.
     config.expert_borrow_bytes = 0;
     const GB: u64 = 1_000_000_000;
@@ -163,7 +163,7 @@ test "a streamed DeepSeek bills its workspace at load and no fill peak at load o
     config.expert_cache_bytes = 93_993 << 20;
     config.expert_bounce_bytes = 512 << 20;
     config.expert_workspace_bytes = 3_525 << 20;
-    config.expert_fill_peak_bytes = model_load.billedFillPeakBytes(&config, 9_911 << 20);
+    config.expert_fill_peak_bytes = bills.billedFillPeakBytes(&config, 9_911 << 20);
     const mib: u64 = 1 << 20;
     // No decoder pool to lend: the bill is the working set's, as measured.
     config.expert_borrow_bytes = 0;
@@ -404,7 +404,7 @@ test "DeepSeek: a request's decode state is billed as growth after admission onl
 /// What the served warm reads as its headroom right after a streamed load took what it holds under `ceiling`, the
 /// decode pool among it parked as the engine's.
 fn warmHeadroomAfterLoad(config: *const model_mod.ModelConfig, ceiling: u64, weights: u64) u64 {
-    const held = bills_policy.expertStreamingGateBytes(weights, config.expert_cache_bytes, model_load.loadStagingBytes(config, config.expert_fill_peak_bytes, config.expert_workspace_bytes), config.expert_bounce_bytes);
+    const held = bills_policy.expertStreamingGateBytes(weights, config.expert_cache_bytes, bills_policy.loadStagingBytes(config, config.expert_fill_peak_bytes, config.expert_workspace_bytes), config.expert_bounce_bytes);
     const pool = config.expertPoolBytes();
     const engine_free: u64 = if (@import("../cooler_side.zig").onEngine(config)) pool else 0;
     return bills_mlx.liveHeadroomFrom(config, ceiling, held - pool, 0, engine_free);
@@ -648,7 +648,7 @@ test "DeepSeek: a refusal caused by max_tokens names the max_tokens and the cont
     config.max_position_embeddings = 1_048_576;
     config.num_attention_heads = 64;
     config.pinned_context = 1_048_576;
-    config.expert_fill_peak_bytes = model_load.billedFillPeakBytes(&config, 9_911 << 20);
+    config.expert_fill_peak_bytes = bills.billedFillPeakBytes(&config, 9_911 << 20);
     config.expert_borrow_bytes = 0;
     for ([_]bool{ false, true }) |cooler| {
         config.cooler.for_test = cooler;
@@ -721,7 +721,7 @@ test "DeepSeek: the RAM default a load takes passes every check the load runs on
     config.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
-    config.expert_fill_peak_bytes = model_load.billedFillPeakBytes(&config, 9_911 << 20);
+    config.expert_fill_peak_bytes = bills.billedFillPeakBytes(&config, 9_911 << 20);
     config.expert_borrow_bytes = 2_100_000_000;
     const plan = ReleasePlan{ .config = &config };
     const GiB: u64 = 1 << 30;
@@ -756,7 +756,7 @@ test "DeepSeek: a request at the advertised context is admitted at the readings 
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
     config.num_attention_heads = 64;
-    config.expert_fill_peak_bytes = model_load.billedFillPeakBytes(&config, 9_911 << 20);
+    config.expert_fill_peak_bytes = bills_policy.billedFillPeakBytes(&config, 9_911 << 20);
     const saved = .{ bills_server_state.prefix_cache_ram_enabled, bills_server_state.prefix_cache_disk_bytes };
     defer {
         bills_server_state.prefix_cache_ram_enabled = saved[0];
@@ -1015,8 +1015,8 @@ test "a resident DeepSeek load's cold bill holds its Engram row caches, as a str
     try std.testing.expect(caches > 0);
     var none = cfg;
     none.dsv41.?.engram.n = 0;
-    const with = try model_load.sushiResidentLoadBytes(io, a, path, &cfg, false, false);
-    const without = try model_load.sushiResidentLoadBytes(io, a, path, &none, false, false);
+    const with = try model_load_streaming.sushiResidentLoadBytes(io, a, path, &cfg, false, false);
+    const without = try model_load_streaming.sushiResidentLoadBytes(io, a, path, &none, false, false);
     try std.testing.expectEqual(caches, with - without);
 }
 

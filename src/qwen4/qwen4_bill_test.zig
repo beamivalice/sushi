@@ -41,7 +41,7 @@ const kv_disk_cache = @import("../kv_disk_cache.zig");
 const launch_state = @import("../server_state.zig");
 const memoryContextAt = bills_mlx.memoryContextAt;
 const memoryRefusalMessage = bills.memoryRefusalMessage;
-const model_load = @import("../model_load.zig");
+const model_load_settings = @import("../model_load/settings.zig");
 const model_mod = @import("../model.zig");
 const mtpHeadKvBytesPerToken = bills_policy.mtpHeadKvBytesPerToken;
 const mtp_plan = @import("../mtp_plan.zig");
@@ -345,7 +345,7 @@ test "Flash-Next's streamed request bill brackets the streamed peaks measured on
     launch_state.server_config.max_context_size = 49152;
     var cfg = fixtures.qwen4MeasuredTestConfig();
     cfg.expert_streaming = true;
-    cfg.expert_fill_peak_bytes = model_load.billedFillPeakBytes(&cfg, 1_848_000_000);
+    cfg.expert_fill_peak_bytes = bills.billedFillPeakBytes(&cfg, 1_848_000_000);
     // Live `peak_bytes - active_bytes` after one cold prompt per width, `--ssd-budget-gb 23`, kv8, no MTP, SSD tier on.
     const measured = [_]struct { tokens: u64, chunk: u64, peak_mib: u64 }{
         .{ .tokens = 7987, .chunk = 1024, .peak_mib = 1224 },
@@ -2426,7 +2426,7 @@ test "Flash-Next: a streamed load the preflight and the fit admit leaves its ser
     config.expert_bounce_bytes = 512 * MiB;
     const bits = defaultKvBits(&config);
     const top = bills_mlx.widestServedRung(&config);
-    const held = bills_policy.expertStreamingGateBytes(weights, config.expert_cache_bytes, model_load.loadStagingBytes(&config, config.expert_fill_peak_bytes, config.expert_workspace_bytes), config.expert_bounce_bytes);
+    const held = bills_policy.expertStreamingGateBytes(weights, config.expert_cache_bytes, bills_policy.loadStagingBytes(&config, config.expert_fill_peak_bytes, config.expert_workspace_bytes), config.expert_bounce_bytes);
 
     const ceiling = bills_machine.wiredLimitFloor(28_000 * MiB, 32 << 30, 1 << 30).?;
     const need = bills_mlx.loadRequirementBytes(&config, weights, true, 0);
@@ -2624,9 +2624,9 @@ test "Flash-Next on Cooler: the advertised context is admitted when asked under 
     }
 }
 
-/// The load preflight's context terms (`model_load.preflightServing`) with the serving bill the server installs.
-fn preflightAt(cfg: *const model_mod.ModelConfig, weights: u64, a: bills_machine.SushiAvailable) model_load.PreflightServing {
-    return model_load.preflightServing(cfg, weights, false, a, &bills.loadServingBill);
+/// The load preflight's context terms (`model_load/settings.preflightServing`) with the serving bill the server installs.
+fn preflightAt(cfg: *const model_mod.ModelConfig, weights: u64, a: bills_machine.SushiAvailable) model_load_settings.PreflightServing {
+    return model_load_settings.preflightServing(cfg, weights, false, a, &bills.loadServingBill);
 }
 
 /// Whether a request of `prompt` + `reply` tokens is admitted at `available`, at the width admission picks.

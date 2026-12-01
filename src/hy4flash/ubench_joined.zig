@@ -5,7 +5,9 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const core = @import("../tensor/core.zig");
 const model = @import("../model.zig");
-const load = @import("../model_load.zig");
+const load_cooler = @import("../model_load/cooler_lifecycle.zig");
+const load_streaming = @import("../model_load/streaming.zig");
+const load_weights = @import("../model_load/weights.zig");
 const streaming_budget = @import("../streaming_budget.zig");
 const report = @import("../ubench_report.zig");
 const Trunk = @import("../trunk.zig").Trunk;
@@ -98,7 +100,7 @@ fn parseShape(raw: []const u8) !ShapeSpec {
 const PackCtx = struct {
     a: std.mem.Allocator,
     cfg: model.ModelConfig,
-    job: load.JobTurn,
+    job: load_cooler.JobTurn,
     weights: model.Weights,
     xfm: Trunk,
     m: *hy4_model.Model,
@@ -112,19 +114,19 @@ const PackCtx = struct {
         errdefer self.cfg.deinit(a);
         if (self.cfg.hy4flash == null) return error.Hy4ConfigMissing;
         self.cfg.stream_mtp_head = false;
-        self.job = load.JobTurn.begin(null, &self.cfg);
+        self.job = load_cooler.JobTurn.begin(null, &self.cfg);
         errdefer self.job.end();
         const tier = streaming_budget.ramDefaultTierFor(&self.cfg) orelse return error.Hy4RowsStreamed;
         var settle: @import("../bills_machine.zig").SettleBudget = .{};
-        const budget = load.ramDefaultFor(io, a, &self.cfg, dir, tier, false, 0, &settle);
+        const budget = load_streaming.ramDefaultFor(io, a, &self.cfg, dir, tier, false, 0, &settle);
         if (!budget.resident) return error.Hy4RowsStreamed;
-        const plan = try load.planExpertStreaming(io, a, &self.cfg, dir, budget.bytes, false);
+        const plan = try load_streaming.planExpertStreaming(io, a, &self.cfg, dir, budget.bytes, false);
         if (!plan.cache.resident) return error.Hy4RowsStreamed;
         streaming_budget.applyStreamingPlan(&self.cfg, plan, budget.bytes);
         self.cfg.expert_source_dir = try a.dupe(u8, dir);
         self.weights = try model.loadWeightsForConfig(io, a, dir, &self.cfg, false);
         errdefer self.weights.deinit();
-        self.xfm = try load.initTrunk(io, a, &self.cfg, &self.weights);
+        self.xfm = try load_weights.initTrunk(io, a, &self.cfg, &self.weights);
         errdefer self.xfm.deinit();
         self.m = self.xfm.arch_state.hy4flash.model orelse return error.Hy4ModelMissing;
         self.max_rows = @min(@as(usize, @intCast(fwd.joinedRowsMax())), hy4_plan.joinedRows(&self.cfg));

@@ -11,7 +11,7 @@ const sampler = @import("../sampler.zig");
 const trunk_mod = @import("../trunk.zig");
 const scheduler = @import("../scheduler.zig");
 const sched = @import("../arch/sched.zig");
-const model_load = @import("../model_load.zig");
+const model_load_streaming = @import("../model_load/streaming.zig");
 
 const Slot = scheduler.Slot;
 const Scheduler = scheduler.Scheduler;
@@ -80,5 +80,5 @@ pub fn tickClass(slot: *const Slot) sched.TickClass {
 
 pub fn coldLoadBill(load: sched.ColdLoad) !?u64 {
     if (!mimo_config.usesSourceTrunk(load.config)) return null;
-    return try model_load.residentColdLoadBillBytes(load.io, load.allocator, load.config, load.path, load.load_vision, load.mtp_on, load.no_drafter, load.drafter_dir, load.load_serving_bill);
+    return try model_load_streaming.residentColdLoadBillBytes(load.io, load.allocator, load.config, load.path, load.load_vision, load.mtp_on, load.no_drafter, load.drafter_dir, load.load_serving_bill);
 }

@@ -504,7 +504,7 @@ test "hy4 arch: planRecord refuses keeps_tower without vision weights and avoids
     const kv = @import("../kv_quant.zig").KVQuantConfig.engine_default;
     const before_mark = archWarmMarker(@splat('0'), &xfm.config, 1, kv, &.{});
     var load_cfg = xfm.config;
-    @import("../model_load.zig").clearMissingVisionTower(&load_cfg, &xfm.config);
+    @import("../model_load/settings.zig").clearMissingVisionTower(&load_cfg, &xfm.config);
     try std.testing.expect(!load_cfg.keeps_tower);
     try std.testing.expect(!xfm.config.keeps_tower);
     try std.testing.expect(!std.mem.eql(u8, &before_mark, &archWarmMarker(@splat('0'), &xfm.config, 1, kv, &.{})));

@@ -7,7 +7,8 @@ const bills_refusal = @import("../bills_refusal.zig");
 const fixtures = @import("../bills_fixtures_test.zig");
 const launch_state = @import("../server_state.zig");
 const model_mod = @import("../model.zig");
-const model_load = @import("../model_load.zig");
+const model_load_settings = @import("../model_load/settings.zig");
+const model_load_streaming = @import("../model_load/streaming.zig");
 const streaming_budget = @import("../streaming_budget.zig");
 const http_conn = @import("../http_conn.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
@@ -454,12 +455,12 @@ test "Flash-Next streamed: a request refused at admission for its max_tokens nam
     launch_state.configured_mtp = null;
     var config = try model_mod.parseConfig(t.io, a, dir);
     defer config.deinit(a);
-    model_load.applyModelSettings(&config, .{});
+    model_load_settings.applyModelSettings(&config, .{});
     launch_state.server_config.max_context_size = config.contextCap();
     // The smallest budget the tiny pack plans: a streamed load, its experts read from the SSD.
     var budget: u64 = 1 << 30;
     const plan = while (budget <= 64 << 30) : (budget += 1 << 30) {
-        break model_load.planExpertStreamingWith(t.io, a, &config, dir, budget, false, 0) catch continue;
+        break model_load_streaming.planExpertStreamingWith(t.io, a, &config, dir, budget, false, 0) catch continue;
     } else return error.TestUnexpectedResult;
     streaming_budget.applyStreamingPlan(&config, plan, budget);
     try t.expect(config.expert_streaming and !config.expert_resident);
@@ -517,9 +518,9 @@ test "Flash-Next resident: the ssd budget a refused resident load offers loads i
     const dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
     var config = try model_mod.parseConfig(t.io, a, dir);
     defer config.deinit(a);
-    model_load.applyModelSettings(&config, .{});
+    model_load_settings.applyModelSettings(&config, .{});
     try t.expect(!config.expert_streaming and config.supportsExpertStreaming());
-    const planner = model_load.BudgetPlanner{ .io = t.io, .allocator = a, .config = &config, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
+    const planner = model_load_streaming.BudgetPlanner{ .io = t.io, .allocator = a, .config = &config, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
     // Room for the smallest streamed plan and one GiB more, under what the whole pack streamed at 512 GiB needs.
     var floor: u64 = 1;
     while (planner.needAt(floor << 30) == null) floor += 1;
@@ -535,17 +536,17 @@ test "Flash-Next streamed: the ssd budget a refused budget names is admitted und
     const dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
     var config = try model_mod.parseConfig(t.io, a, dir);
     defer config.deinit(a);
-    model_load.applyModelSettings(&config, .{});
+    model_load_settings.applyModelSettings(&config, .{});
     const gib: u64 = 1 << 30;
     // A 32 GB Mac with iogpu.wired_limit_mb 28000: its floor under the 1 GiB margin is the ceiling every check reads.
     const readings = bills_machine.FitReadings{ .ceiling = .{ .declared = 28000 << 20, .working_set = 21 * gib, .total_ram = 32 * gib, .margin = gib, .unplanned = gib }, .free = 20 * gib };
     const asked: u64 = 30 * gib;
     var planned = config;
-    streaming_budget.applyStreamingPlan(&planned, try model_load.planExpertStreamingWith(t.io, a, &config, dir, asked, false, 0), asked);
+    streaming_budget.applyStreamingPlan(&planned, try model_load_streaming.planExpertStreamingWith(t.io, a, &config, dir, asked, false, 0), asked);
     const refused = streaming_budget.expertCacheRefusal(&planned, 0, readings) orelse return error.TestExpectedRefusal;
     try t.expectEqual(error.SsdBudgetExceedsWiredLimit, refused.err);
-    const plan_at = model_load.BudgetPlanner{ .io = t.io, .allocator = a, .config = &config, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
-    const planner = model_load.LoadPlanner{ .plan = plan_at, .readings = readings };
+    const plan_at = model_load_streaming.BudgetPlanner{ .io = t.io, .allocator = a, .config = &config, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
+    const planner = model_load_streaming.LoadPlanner{ .plan = plan_at, .readings = readings };
     const fits = streaming_budget.streamedBudgetThatFits(asked, 0, planner);
     try t.expect(fits > 0 and fits < 30);
     try t.expectEqual(@as(?u64, 0), planner.needAt(fits << 30));
@@ -558,10 +559,10 @@ test "Flash-Next streamed: an ssd budget refusal for a pack with no smaller publ
     const dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
     var config = try model_mod.parseConfig(t.io, a, dir);
     defer config.deinit(a);
-    model_load.applyModelSettings(&config, .{});
+    model_load_settings.applyModelSettings(&config, .{});
     var buf: [512]u8 = undefined;
     // A RAM default the GPU limit left no room for, the one text that suggested a pack.
-    const text = model_load.ssdBudgetBelowRefusal(&buf, t.io, a, &config, dir, .{ .bytes = 0, .origin = .ram_default, .setting_ignored = false }, false, 0);
+    const text = model_load_streaming.ssdBudgetBelowRefusal(&buf, t.io, a, &config, dir, .{ .bytes = 0, .origin = .ram_default, .setting_ignored = false }, false, 0);
     errdefer std.debug.print("{s}\n", .{text});
     try t.expect(std.mem.indexOf(u8, text, "is unset") != null);
     try t.expect(std.mem.indexOf(u8, text, "smaller pack") == null);
@@ -573,10 +574,10 @@ test "Flash-Next streamed: the ssd budget a fit refusal names passes the preflig
     const dir = std.mem.span(std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest);
     var config = try model_mod.parseConfig(t.io, a, dir);
     defer config.deinit(a);
-    model_load.applyModelSettings(&config, .{});
+    model_load_settings.applyModelSettings(&config, .{});
     const gib: u64 = 1 << 30;
     const asked: u64 = 30 * gib;
-    const plan = try model_load.planExpertStreamingWith(t.io, a, &config, dir, asked, false, 0);
+    const plan = try model_load_streaming.planExpertStreamingWith(t.io, a, &config, dir, asked, false, 0);
     var planned = config;
     streaming_budget.applyStreamingPlan(&planned, plan, asked);
     const resident = plan.split.trunk +| plan.split.mtp +| plan.split.vision;
@@ -584,8 +585,8 @@ test "Flash-Next streamed: the ssd budget a fit refusal names passes the preflig
     for ([_]u64{ 6, 8 }) |free_gib| {
         const readings = bills_machine.FitReadings{ .ceiling = .{ .declared = 28000 << 20, .working_set = 28000 << 20, .total_ram = 32 * gib, .margin = gib, .unplanned = gib }, .free = free_gib * gib };
         _ = streaming_budget.expertCacheRefusal(&planned, resident, readings) orelse return error.TestExpectedRefusal;
-        const plan_at = model_load.BudgetPlanner{ .io = t.io, .allocator = a, .config = &config, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
-        const fits = streaming_budget.streamedBudgetThatFits(asked, 0, model_load.LoadPlanner{ .plan = plan_at, .readings = readings });
+        const plan_at = model_load_streaming.BudgetPlanner{ .io = t.io, .allocator = a, .config = &config, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
+        const fits = streaming_budget.streamedBudgetThatFits(asked, 0, model_load_streaming.LoadPlanner{ .plan = plan_at, .readings = readings });
         try t.expect(fits > 0);
         const need = plan_at.needAt(fits << 30).?;
         const avail = readings.preflightAvailable().bytes.?;
@@ -600,20 +601,20 @@ test "Flash-Next: the ssd budget a resident or streamed preflight refusal names 
     const dir = std.mem.span(std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest);
     var config = try model_mod.parseConfig(t.io, a, dir);
     defer config.deinit(a);
-    model_load.applyModelSettings(&config, .{});
+    model_load_settings.applyModelSettings(&config, .{});
     try t.expect(config.supportsExpertStreaming());
     const gib: u64 = 1 << 30;
     const mib: u64 = 1 << 20;
     const saved_ctx = launch_state.server_config.max_context_size;
     defer launch_state.server_config.max_context_size = saved_ctx;
-    const plan_at = model_load.BudgetPlanner{ .io = t.io, .allocator = a, .config = &config, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
+    const plan_at = model_load_streaming.BudgetPlanner{ .io = t.io, .allocator = a, .config = &config, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
     var named: u32 = 0;
     // A 32 GB Mac at macOS's default and at iogpu.wired_limit_mb 28000, the planned context automatic and the window's.
     for ([_]u32{ 0, 262_144 }) |ctx| for ([_]u64{ 0, 28000 }) |wired_mb| for ([_]u64{ 4, 8, 12, 16 }) |free_gib| {
         launch_state.server_config.max_context_size = @min(ctx, config.contextCap());
         const ws: u64 = if (wired_mb > 0) wired_mb * mib else 21 * gib;
         const readings = bills_machine.FitReadings{ .ceiling = .{ .declared = if (wired_mb > 0) wired_mb * mib else null, .working_set = ws, .total_ram = 32 * gib, .margin = gib, .unplanned = gib }, .free = free_gib * gib };
-        const fits = streaming_budget.streamedBudgetThatFits(512 << 30, 0, model_load.LoadPlanner{ .plan = plan_at, .readings = readings });
+        const fits = streaming_budget.streamedBudgetThatFits(512 << 30, 0, model_load_streaming.LoadPlanner{ .plan = plan_at, .readings = readings });
         if (fits == 0) continue;
         named += 1;
         const at = plan_at.planAt(fits << 30).?;
@@ -636,7 +637,7 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
     defer composed.deinit();
     var config = try model_mod.parseConfig(t.io, a, dir);
     defer config.deinit(a);
-    model_load.applyModelSettings(&config, .{});
+    model_load_settings.applyModelSettings(&config, .{});
     // The recipe's M1 runs no fused QSA score kernel, so its history bills the score bank; left to the process, the
     // bill reads whether an earlier load's trial kept the kernel on this box.
     const fused_off = @import("qwen4_bill_test.zig").qsaScoreFusedOffGuard();
@@ -648,7 +649,7 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
     const saved_affine_i8 = affine_int8.override;
     affine_int8.override = false;
     defer affine_int8.override = saved_affine_i8;
-    const plan_at = model_load.BudgetPlanner{ .io = t.io, .allocator = a, .config = &config, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
+    const plan_at = model_load_streaming.BudgetPlanner{ .io = t.io, .allocator = a, .config = &config, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
     // A 32 GB M1 has no NAX, so INT8 NAX prefill is inactive and the FP16 bill holds verbatim.
     {
         const no_nax = sushi_exl3.device.forceMatrix(false);
@@ -659,7 +660,7 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
         // 200 MB over and under the cut's need.
         for ([_]u64{ 21 * gib, 6_670_866_778 + 200 * mib, 6_670_866_778 - 200 * mib }) |free| {
             const readings = bills_machine.FitReadings{ .ceiling = .{ .declared = 28000 * mib, .working_set = 28000 * mib, .total_ram = 32 * gib, .margin = gib, .unplanned = gib }, .free = free };
-            const planner = model_load.LoadPlanner{ .plan = plan_at, .readings = readings };
+            const planner = model_load_streaming.LoadPlanner{ .plan = plan_at, .readings = readings };
             for ([_]u64{ 17, 18 }) |budget| got.add(planner.needAt(budget * gib).? == 0);
             got.add(streaming_budget.streamedBudgetThatFits(512 * gib, 0, planner));
         }

@@ -1152,7 +1152,7 @@ test "hy4 stq served: with no flag and no setting the release takes the RAM-tier
 test "hy4 stq served: the RAM-tier default holds every routed expert resident, its vision tower beside them, on a 192 or 256 GB Mac and on a 128 GB one, and 390 of 512 slots on a 96 GB one" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const model_load = @import("../model_load.zig");
+    const model_load_settings = @import("../model_load/settings.zig");
     const streaming_budget = @import("../streaming_budget.zig");
     const bills_machine = @import("../bills_machine.zig");
     var config = try model_mod.parseConfigText(io, a, "", hy4_config.release_config);
@@ -1160,7 +1160,7 @@ test "hy4 stq served: the RAM-tier default holds every routed expert resident, i
     // The 4bpw pack: a 6.28 GB trunk and 512 slots a layer of 3.557 MB experts (74.68 GB), none of Engram's tables
     // (read by row from SSD), and the tower at affine 8 (0.63 GB), which a no-flag load keeps.
     const per: u64 = 3_557_000;
-    const vision = model_load.coldLoadVision(&config, true);
+    const vision = model_load_settings.coldLoadVision(&config, true);
     try testing.expect(vision);
     const all = @as(u64, config.expertLayerCount()) * config.keptExperts() * per;
     config.expert_shape = .{ .union_sets = 1, .all_bytes = all };

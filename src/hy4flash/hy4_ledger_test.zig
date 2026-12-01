@@ -700,7 +700,7 @@ test "hy4 ledger: the arena a load's chunk is chosen on is the arena it then hol
     hy4_held.releaseHeld();
     try contract.servedOn("hy4flash", &.{ "HY4_BF16_TINY", "HY4_STQ_TINY" }, struct {
         fn run(comptime C: type, dir: []const u8, _: []const u32) !void {
-            const model_load = @import("../model_load.zig");
+            const model_load_cooler = @import("../model_load/cooler_lifecycle.zig");
             const cooler = @import("../arch/cooler.zig");
             const before = static_bill.Before.now();
             var ld: Load = undefined;
@@ -708,8 +708,8 @@ test "hy4 ledger: the arena a load's chunk is chosen on is the arena it then hol
             try ld.load(dir);
             defer ld.discard();
             const room = try static_bill.open(&ld.config, before);
-            var measured: model_load.PlanArena = .{ .xfm = ld.xfm };
-            const job = model_load.JobTurn.begin(ld.h, &ld.config);
+            var measured: model_load_cooler.PlanArena = .{ .xfm = ld.xfm };
+            const job = model_load_cooler.JobTurn.begin(ld.h, &ld.config);
             defer job.end();
             try cooler.planRecord(ld.xfm, null);
             const chunk = try bills.fixStaticPrefillChunk(&ld.config, .{ .room = room, .arena = measured.arena() });
@@ -764,12 +764,13 @@ const Tight = struct { chunk: u32, tokens: u32, sealed: anyerror!void, arena: bi
 /// A served load of `ld` (`Load.serve`) whose chunk is chosen in exactly the room that holds its widest chunk beside a
 /// context of `ctx` tokens: the static and pipelines its warm adds at the seal were unknown to the choice.
 fn sealedTight(ld: *Load, comptime C: type, dir: []const u8, ctx: u32) !Tight {
-    const model_load = @import("../model_load.zig");
+    const model_load_cooler = @import("../model_load/cooler_lifecycle.zig");
+    const model_load_warmup = @import("../model_load/warmup.zig");
     const cooler = @import("../arch/cooler.zig");
     try ld.prepare(C, dir, true);
     try ld.load(dir);
     errdefer ld.discard();
-    const job = model_load.JobTurn.begin(ld.h, &ld.config);
+    const job = model_load_cooler.JobTurn.begin(ld.h, &ld.config);
     defer job.end();
     const kv_cfg = bills_policy.kvCacheForLaunch(&ld.config, null).config;
     try ld.xfm.cache.reinit(ld.config.num_hidden_layers, kv_cfg);
@@ -778,7 +779,7 @@ fn sealedTight(ld: *Load, comptime C: type, dir: []const u8, ctx: u32) !Tight {
     const policy = @import("../mtp_policy.zig");
     const verify_cap: ?u32 = if (mtp_on) @min(policy.resolveMtpDepthCapForProfile(0, .generic), policy.mtpVerifyDraftsMax(&ld.config)) else null;
     const room = try static_bill.open(&ld.config, ld.before);
-    var measured: model_load.PlanArena = .{ .xfm = ld.xfm };
+    var measured: model_load_cooler.PlanArena = .{ .xfm = ld.xfm };
     try cooler.planRecord(ld.xfm, null);
     const widest = @import("../arch/config.zig").staticChunkDefault(&ld.config);
     const tight = (try measured.arena().of(widest)) + bills_ledger.ledgerTermsAt(&ld.config, bills_policy.defaultKvBits(&ld.config), widest).?.at(ctx);
@@ -791,8 +792,8 @@ fn sealedTight(ld: *Load, comptime C: type, dir: []const u8, ctx: u32) !Tight {
     ld.xfm.config.static_prefill_chunk = chunk;
     ld.xfm.config.pinned_prefill_chunk = chunk;
     try cooler.planLoad(ld.xfm);
-    try model_load.warmLoad(std.Io.Threaded.global_single_threaded.io(), ld.a, &ld.config, ld.xfm, verify_cap, null, kv_cfg);
-    const sealed = model_load.sealLedger(&ld.config, ld.xfm, ld.before);
+    try model_load_warmup.warmLoad(std.Io.Threaded.global_single_threaded.io(), ld.a, &ld.config, ld.xfm, verify_cap, null, kv_cfg);
+    const sealed = model_load_cooler.sealLedger(&ld.config, ld.xfm, ld.before);
     return .{ .chunk = chunk, .tokens = ctx, .sealed = sealed, .arena = measured.arena() };
 }
 

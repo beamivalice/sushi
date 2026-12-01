@@ -296,15 +296,15 @@ test "hy4 load: the release's resident bytes, streamed and resident, from its 1,
 }
 
 test "hy4 load: a streamed load keeps images on by default, its tower resident beside the experts as the rest but Engram" {
-    const model_load = @import("../model_load.zig");
+    const model_load_settings = @import("../model_load/settings.zig");
     const config = ModelConfig{ .model_type = "hy_v4_flash", .has_vision = true };
-    try std.testing.expect(model_load.visionDefaultOn(&config, true));
-    try std.testing.expect(model_load.coldLoadVision(&config, true));
+    try std.testing.expect(model_load_settings.visionDefaultOn(&config, true));
+    try std.testing.expect(model_load_settings.coldLoadVision(&config, true));
 }
 
 test "hy4 load: DFly2 drafts by default: a launch with no --mtp and no setting turns it on, --no-mtp turns it off" {
-    const model_load = @import("../model_load.zig");
+    const model_load_settings = @import("../model_load/settings.zig");
     const config = ModelConfig{ .model_type = "hy_v4_flash" };
-    try std.testing.expect(model_load.mtpChoiceFor(null, &config).on);
-    try std.testing.expect(!model_load.mtpChoiceFor(false, &config).on);
+    try std.testing.expect(model_load_settings.mtpChoiceFor(null, &config).on);
+    try std.testing.expect(!model_load_settings.mtpChoiceFor(false, &config).on);
 }

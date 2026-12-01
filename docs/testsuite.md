@@ -152,7 +152,7 @@ Every test has exactly one of these purposes. A test that fits none is not writt
   skips the served warm; every cell that reads a kernel compile, a manifest, a pipeline count or the pool's grown
   buffers keeps the full warm.
   Requests run in the model's turn and end as serve ends them; unloads run serve's teardown. A contract load makes its
-  trunk as serve does (`model_load.initTrunk`), so the config a cell bills from carries what the load recorded past
+  trunk as serve does (`model_load/weights.initTrunk`), so the config a cell bills from carries what the load recorded past
   the parse (DeepSeek's wide arms). An arch on Sushi
   Cooler is admitted by declaring it. A cell runs on the fixtures whose paths differ for its property: every fixture
   (`eachFixture`: a kernel, a bill or a late compile, which a geometry changes), one per arch and expert layout

@@ -3,7 +3,7 @@ const std = @import("std");
 const log = @import("../log.zig");
 const model_mod = @import("../model.zig");
 const dflash_mod = @import("../dflash.zig");
-const model_load = @import("../model_load.zig");
+const model_load_streaming = @import("../model_load/streaming.zig");
 const tokenizer_mod = @import("../tokenizer.zig");
 const qwen4_config = @import("qwen4_config.zig");
 const qwen4_mtp = @import("qwen4_mtp.zig");
@@ -56,7 +56,7 @@ pub fn fusedStreamFoldsNorm(key: []const u8) bool {
 }
 
 pub fn drafterChosen(io: std.Io, allocator: std.mem.Allocator, config: *model_mod.ModelConfig, drafter_dir: []const u8, no_drafter: bool, mtp_on: bool) !void {
-    if (drafter_dir.len > 0) return model_load.stampDflashRequestTerms(io, allocator, config, drafter_dir);
+    if (drafter_dir.len > 0) return model_load_streaming.stampDflashRequestTerms(io, allocator, config, drafter_dir);
     const why: []const u8 = if (no_drafter) "--no-drafter" else "DFlash2: --drafter <path>";
     log.info("[spec] Qwen3.8-Flash-Next decodes with {s} ({s})\n", .{ if (mtp_on) "MTP" else "plain ticks", why });
 }

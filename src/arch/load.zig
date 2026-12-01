@@ -132,6 +132,13 @@ pub fn warmSpec(io: std.Io, config: *const ModelConfig, xfm: *Trunk, head: ?*any
     }
 }
 
+/// TP follower warm loop executed on follower ranks while the lead rank warms speculative/served paths.
+pub fn followUntilWarmDone(xfm: *Trunk) !void {
+    switch (xfm.arch) {
+        inline else => |t| if (comptime has(t, "followUntilWarmDone")) try L(t).followUntilWarmDone(xfm),
+    }
+}
+
 /// A drafter the load binds in place of the one it found: `path` is owned, `resident_bytes` the bill with it.
 pub const Prepared = struct { path: []u8, resident_bytes: ?u64 };
 

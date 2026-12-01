@@ -256,7 +256,7 @@ route and the MLX arm still build the bank at prepare time.
   stream; the model keeps a hold of its own from `initDsv41` to its unload). What the job did on MLX before the
   model was made is under it: the readings around the weights, the wired limit. The ledger's cap of MLX's pool is
   an MLX load's alone (`capMlxPool`): a Cooler load swallowed it, and an MLX model loaded after it ran uncapped.
-- **Another model takes a turn** (`engine.turnTo`, `Turn.end`; `arch_handle.turnFor`, `model_load.JobTurn`). While a
+- **Another model takes a turn** (`engine.turnTo`, `Turn.end`; `arch_handle.turnFor`, `model_load/cooler_lifecycle.JobTurn`). While a
   Cooler load holds, work for a model that is not the engine's steps out of the scope and of the allocator at rest
   for its span and steps back at its end: the scheduler's prefill, decode ticks, slot cleanup and live-state flush,
   an image encode, a cache clear, and the load, evict and unload jobs. Inside a turn MLX is asked as it always was;
@@ -390,7 +390,7 @@ Each one cost a wrong result or a large slowdown before it was a rule.
   the host builds on. Waiting for all of them drained the queue at each trim: on DeepSeek STQ 1.75bpw (M5 Ultra, 29k
   tokens) GPU idle 254 to 140 ms a request at 2048-row chunks and 1,063 to 364 ms at 8192 rows.
 - **A wide forward that reads out every row must account for its readout:** a served chunk sets `skip_lm_head` (so does
-  the decode meter's prefill, `model_load.meterPrefill`), while `sushi kld` reads out the whole chunk (logits
+  the decode meter's prefill, `model_load/warmup.meterPrefill`), while `sushi kld` reads out the whole chunk (logits
   `rows x vocab x 2` plus head scratch) and runs uncapped off the static ledger. *(Historical pre-ledger finding: before
   readout billing and static plan arenas, a 418-row KLD prompt on the STQ 2.75 pack hit `PoolOverBudget` at the head's
   `sushi_exl3_finish_h128` under the bare chunk cap.)*
@@ -470,7 +470,7 @@ Each one cost a wrong result or a large slowdown before it was a rule.
 - **A Cooler load's cache arrays live on its side** (`prefix.arraysOn`, the shared `cooler_side.stream`): Qwen's did not
   declare it when each arch did, and the first SSD
   restore of a served Cooler load read its checkpoint on MLX's CPU stream inside the request and crashed.
-- **A Cooler load compiles no MLX closure** (`model_load.compileClosures`; `qwen4_hc.hcReadPreparedWidth` declines on
+- **A Cooler load compiles no MLX closure** (`model_load/weights.compileClosures`; `qwen4_hc.hcReadPreparedWidth` declines on
   the engine's stream): a closure applied on the engine's arrays leaves the engine, and crashed the request. The engine
   runs each such chain as one kernel where `tensor/chains.zig` has it (shared gate tail, hc inject and write, SiLU, the
   attention output gate, the PLE gate) and op by op otherwise, MLX's unfused chain byte for byte; only the f32 GDN gate's compiled
@@ -737,7 +737,7 @@ Each one cost a wrong result or a large slowdown before it was a rule.
 - **The warm verifies as wide as a round can** (`Generator.mtpWarmVerifyCap`): a prompt-lookup chain drafts past the
   MTP head's depth cap (8 drafts against 6 on an M5 Max), so the warm's verify cap is the wider of the two, and the
   contract pins every such width past a sparse indexer's budget on the served-geometry cut.
-- **A Cooler load whose warm fails does not serve** (`model_load.warmLoad`): a forward that fails in the warm fails in a
+- **A Cooler load whose warm fails does not serve** (`model_load/warmup.warmLoad`): a forward that fails in the warm fails in a
   request. A warm that ends seals the engine and trims its transients (`arch_cooler.warmEnded`), for every Cooler arch;
   a model torn down before its warm ended puts back the seal its build lifted (`Trunk.warm_seal`), so a failed load
   beside a sealed model leaves the engine sealed.
@@ -829,10 +829,10 @@ A complete warm leaves two files in `~/.sushi/cache/pipelines/<scope>-<build>/`:
    for each by name (`Report.archive_missed`) and never takes the manifest's count for the archive's. It inherits
    `<scope>-<build>` (binary SHA-256, `sushi.metallib` SHA-256, GPU architecture, OS build, manifest version) and
    is pruned together with older build directories by `manifest.prune`.
-   `model_load.warmLoadWith` stores the manifest and binary archive once vision and served warm complete (`if (plan) |p| p.store() else cooler_pipelines.finalizeLate()` at `src/model_load.zig:445`) so all ~1,210+ pipelines land in one pass.
+   `model_load/warmup.warmLoadWith` stores the manifest and binary archive once vision and served warm complete (`if (plan) |p| p.store() else cooler_pipelines.finalizeLate()` at `src/model_load/warmup.zig:125`) so all ~1,210+ pipelines land in one pass.
 
 - **Every Cooler load keeps one** (`arch/cooler_pipelines.zig`): the arch names its scope (`coolerPipelineScope`, or
-  DeepSeek's own load, which also decides from it which warm forwards run); `model_load.beginPipelinesAsync` kicks off
+  DeepSeek's own load, which also decides from it which warm forwards run); `model_load/cooler_lifecycle.beginPipelinesAsync` kicks off
   manifest preload (`Plan.startAsync`) before weight reads so pipeline creation overlaps with SSD I/O, joining via
   `Plan.await` before `initTrunk`. Pipelines already present in `stock` (`stock.has`) are skipped on reloads, `buildKey`
   is memoized per process, and warm loads whose `pipeline_registry` generation did not advance skip rewriting

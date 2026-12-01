@@ -7,7 +7,8 @@ const testing = std.testing;
 const mlx = @import("mlx.zig");
 const arch_handle = @import("arch/handle.zig");
 const test_support = @import("test_support.zig");
-const model_load = @import("model_load.zig");
+const cooler_lifecycle = @import("model_load/cooler_lifecycle.zig");
+const load_warmup = @import("model_load/warmup.zig");
 const arch_sched = @import("arch/sched.zig");
 const io = std.Io.Threaded.global_single_threaded.io();
 const contract = @import("cooler_contract_test.zig");
@@ -108,7 +109,7 @@ fn warmEntered(comptime C: type, dir: []const u8, chunk: u32) !struct { runs: u3
     try cooler.load(dir);
     defer _ = cooler.close();
 
-    const job = model_load.JobTurn.begin(cooler.h, &cooler.config);
+    const job = cooler_lifecycle.JobTurn.begin(cooler.h, &cooler.config);
     defer job.end();
     const kv = @import("bills_policy.zig").kvCacheForLaunch(&cooler.config, null).config;
     try cooler.xfm.cache.reinit(cooler.config.num_hidden_layers, kv);
@@ -116,9 +117,9 @@ fn warmEntered(comptime C: type, dir: []const u8, chunk: u32) !struct { runs: u3
     if (mtp_on) _ = try @import("arch/arch_state.zig").buildDraftRerank(cooler.xfm);
     const policy = @import("mtp_policy.zig");
     const verify_cap: ?u32 = if (mtp_on) @min(policy.resolveMtpDepthCapForProfile(0, .generic), policy.mtpVerifyDraftsMax(&cooler.config)) else null;
-    try model_load.openLedger(&cooler.config, cooler.xfm, cooler.before, true, null);
+    try cooler_lifecycle.openLedger(&cooler.config, cooler.xfm, cooler.before, true, null);
 
-    var pipelines = model_load.beginPipelines(io, cooler.a, &cooler.config);
+    var pipelines = cooler_lifecycle.beginPipelines(io, cooler.a, &cooler.config);
     defer if (pipelines) |*p| p.deinit();
     @import("arch/cooler.zig").warmBegins(cooler.xfm);
     try cooler.xfm.warmup();
@@ -620,7 +621,7 @@ fn settingProbe(comptime C: type, dir: []const u8, written: std.Io.Dir, comptime
             defer turn.end();
             const policy = @import("mtp_policy.zig");
             const verify_cap: ?u32 = if (@hasDecl(C, "specTokens")) @min(policy.resolveMtpDepthCapForProfile(0, .generic), policy.mtpVerifyDraftsMax(&cooler.config)) else null;
-            try model_load.warmLoad(io, testing.allocator, &cooler.config, cooler.xfm, verify_cap, null, cooler.xfm.cache.config);
+            try load_warmup.warmLoad(io, testing.allocator, &cooler.config, cooler.xfm, verify_cap, null, cooler.xfm.cache.config);
         }
         added = mlx.engine.latePipelines() - late;
         if (added > 0) std.debug.print("{s} left {d} kernels late:\n{f}\n", .{ if (flipped) |F| @typeName(F) else "the control", added, mlx.engine.late_names.snapshot() });
@@ -774,7 +775,7 @@ test "cooler contract: a reload of a pack in its own scope skips its served warm
                 defer turn.end();
                 const policy = @import("mtp_policy.zig");
                 const verify_cap: ?u32 = if (@hasDecl(C, "specTokens")) @min(policy.resolveMtpDepthCapForProfile(0, .generic), policy.mtpVerifyDraftsMax(&cooler.config)) else null;
-                try model_load.warmLoad(io, a, &cooler.config, cooler.xfm, verify_cap, null, cooler.xfm.cache.config);
+                try load_warmup.warmLoad(io, a, &cooler.config, cooler.xfm, verify_cap, null, cooler.xfm.cache.config);
             }
             errdefer std.debug.print("the skipped warm left these to its requests:\n{f}", .{mlx.engine.late_names.snapshot()});
             try testing.expectEqual(late, mlx.engine.latePipelines());

@@ -11,7 +11,7 @@ All completed work packages followed these rules:
 - **Keep full model-format coverage:** keep all affine bit-widths (`2, 3, 4, 5, 6, 8`-bit), `mxfp4`, and `mxfp8` in both `bfloat16` and `float16`.
 - **Keep `mxfp8` `batch_1`:** used in production by DeepSeek-V4.1's grouped `wo_a` projection (`src/dsv41/dsv41_model.zig:3113`, `[8, N, K]` batched weight).
 - **Keep `float32` `quantize` / `dequantize`:** small (~0.1 MiB) and used by KV cache, verification, and calibration paths.
-- **Keep active bench/reference kernels:** keep `sushi_exl3_k4_gemm_nax_ref_*` (`src/exl3_ubench/ubench.zig`, `src/model_load.zig`) and `dsv41_ubench_*` (`src/dsv41/ubench.zig`). Unreachable `exl3_rg_simd` `g4`/`g8`/`g16` variants (never emitted by production `rate_groups.zig:groupFor`, while `sushi-ubench` runs on legacy MLX and only routes `--opt group=` to `fz_*`) were trimmed in Phase 7.
+- **Keep active bench/reference kernels:** keep `sushi_exl3_k4_gemm_nax_ref_*` (`src/exl3_ubench/ubench.zig`, `src/model_load/warmup.zig`) and `dsv41_ubench_*` (`src/dsv41/ubench.zig`). Unreachable `exl3_rg_simd` `g4`/`g8`/`g16` variants (never emitted by production `rate_groups.zig:groupFor`, while `sushi-ubench` runs on legacy MLX and only routes `--opt group=` to `fz_*`) were trimmed in Phase 7.
 - **Update synthetic unit tests instead of shipping dead kernels:** replace unused `float32` quantized matmul / `gather_qmm` test cases with `float16` + explicit refusal tests, and replace test-only kernels/tables with real shipping equivalents where practical.
 
 ---
