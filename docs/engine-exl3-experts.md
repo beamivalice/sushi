@@ -677,6 +677,7 @@ helpers renamed `s_`, `S_`, `sx_exl3_`, so SPEC1's decoder lives beside PAIR1's)
 simdgroup per threadgroup for the shared down finish and adds its bf16 result, rounded as the shared chain's own reduce
 rounded it. Every part runs its own statements and its own K split, so the output is the bytes of the shared chain folded
 into `moeDecodeClamped`'s reduce.
+On the native one-row 5120×1152, top-6 PAIR1 gate/up path, the default grid places a shared threadgroup before each of the first pairs of routed threadgroups. The remaining routed groups retain their original order.
 - **Proof** (`exl3 rate groups: the shared expert riding ...`): bytes equal to `moeClamped` plus the folded reduce at 1
   to 16 rows (512/256 over four rate groups with a mixed class), a DSpark stage's one group at top-3, and the real
   5120/2304 geometry at 1, 2, 4 and 6 rows, with either part's threadgroups first, and five launches per layer.

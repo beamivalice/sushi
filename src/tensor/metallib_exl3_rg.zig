@@ -372,7 +372,20 @@ fn narrowShardGrid(comptime shape: []const u8) []const u8 {
 
 const narrow_down_grid = narrowShardGrid("FZ_AY == 6 && ODIM == 5120 && S_ODIM == ODIM && S_IDIM == IDIM && (IDIM == 640 || IDIM == 512)");
 
-const narrow_pair_grid = narrowShardGrid("TOPK == 6 && IDIM == 5120 && S_IDIM == IDIM && S_ODIM == ODIM && (ODIM == 640 || ODIM == 512)");
+// The one-row shared gate/up groups walk longer K spans on the TP2 shard (ODIM 1152). Start them throughout the
+// first waves. Both remaps preserve the original coordinates within each projection and never apply together.
+const pair_grid = narrowShardGrid("TOPK == 6 && IDIM == 5120 && S_IDIM == IDIM && S_ODIM == ODIM && (ODIM == 640 || ODIM == 512)") ++
+    \\if (FC_I34 == 1 && S_ROWS == 1 && TOPK == 6 && IDIM == 5120 && ODIM == 1152 && FZ_B_FIRST == 0 && FZ_NA >= 2 * FZ_NB) {
+    \\  const uint shared = uint(FZ_NB);
+    \\  if (fz_lin < 3u * shared) {
+    \\    const uint group = fz_lin / 3u;
+    \\    fz_lin = fz_lin % 3u == 0u ? uint(FZ_NA) + group : fz_lin - group - 1u;
+    \\  } else {
+    \\    fz_lin -= shared;
+    \\  }
+    \\}
+    \\
+;
 
 fn srcFzStage(comptime is_down: bool, comptime group: u32, comptime a_pair1: bool) ?custom.SourceFn {
     if (!custom.is_codegen) return null;
@@ -402,7 +415,7 @@ fn srcFzStage(comptime is_down: bool, comptime group: u32, comptime a_pair1: boo
             else
                 &.{ "xg", "xu", "tg", "tu", "slots", "yg", "yu" };
             const b_ints: []const []const u8 = &.{ "IDIM", "ODIM", "NHW", "ROWS", "SHARED_ROWS" };
-            const grid = if (group != 0 or !a_pair1) common.linear_grid else if (is_down) narrow_down_grid else narrow_pair_grid;
+            const grid = if (group != 0 or !a_pair1) common.linear_grid else if (is_down) narrow_down_grid else pair_grid;
             return common.buildFusedSourceGrid(a, a_body, b_body, b_io, b_ints, grid);
         }
     }.f;
