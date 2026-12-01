@@ -352,10 +352,12 @@ and in the band the temporaries never split a gap one of them needs. The two hal
 because each carries only its own tenants' barrier marks, so the region is the sum of their peaks
 (`plan_region.needSplit`). `regionAt` records it at the state's start, its deepest chunk, the pending-KV boundary and,
 per index ratio, the last start whose spans all still scan densely, where the band's temporaries are largest.
-Fragmentation inside the band can still move the band's own peak with the start. To check a pack, load it with
-`SUSHI_DSV41_REGION_SWEEP=1`: the load dry-records a chunk at every multiple of the chunk width below reach and logs the
-worst scratch against the region, and the largest ask whose size changes with the start against the band limit. Other
-wide executions keep plain first fit.
+Fragmentation inside the band still moves the band's own peak with the start: on the STQ 2.7 pack at TP4 the 512-row
+region from the sampled starts fell 3.8% short of the worst aligned start. So `regionAt` also dry-records a chunk at
+every multiple of the chunk width below reach (plain and CED split) and takes the most of all of them. On a cold load
+that sweep took about 30 s of the plan stage (640 starts at 512 rows, 40 at 8192); the cached envelope skips it after.
+A warning names any ask whose size changes with the start past the band limit. `SUSHI_DSV41_REGION_SWEEP=1` logs the
+sweep's worst start against what the sampled starts alone recorded. Other wide executions keep plain first fit.
 
 On the STQ 2.7 pack at TP4, the band raised the arena from 6,489 to 6,835 MB on the 640-wide rank 0 (+346 MB) and
 from 6,580 to 6,796 MB on the 512-wide rank 2 (+216 MB, 0.43% of its model bill; 88c9048d against 8238ecf4,

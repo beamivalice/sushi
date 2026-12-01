@@ -834,7 +834,8 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         }
     }
 
-    if (@import("../io_util.zig").diagEnvOn("SUSHI_DSV41_REGION_SWEEP")) try sweepRegion(m, p, rows, most);
+    // The band's own first fit still moves its peak with the start, so the region holds every aligned start.
+    most = most.max(try sweepRegion(m, p, rows, most));
 
     try p.wide_cache.put(gpa, rows, most);
     p.envelope_dirty = true;
@@ -843,9 +844,9 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
     return most;
 }
 
-/// Diagnostic: dry-records a chunk at every multiple of `rows` below reach (plain and CED split) and logs the worst
-/// scratch against `region`, plus the largest ask whose size changes with the start against the band limit.
-fn sweepRegion(m: *Model, p: *Plans, rows: usize, region: plan.region.Need) !void {
+/// The most a chunk at any multiple of `rows` below reach needs (plain and CED split). Warns when an ask whose size
+/// changes with the start outgrows the band; `SUSHI_DSV41_REGION_SWEEP` logs the sweep against the `sampled` region.
+fn sweepRegion(m: *Model, p: *Plans, rows: usize, sampled: plan.region.Need) !plan.region.Need {
     const gpa = p.gpa;
     const p0_hi = p.reach -| rows;
     var deep = try recordPasses(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0_hi, .want = .last, .route_spec = false }, p.reach, .zeros, .zeros);
@@ -875,11 +876,16 @@ fn sweepRegion(m: *Model, p: *Plans, rows: usize, region: plan.region.Need) !voi
         }
         starts += 1;
     }
-    const region_ok = if (worst.scratch <= region.scratch) "ok" else "OVER";
-    const band_ok = if (moving_ask <= plan.region.wide_band_limit) "ok" else "OVER";
-    log.info("[dsv41-plan] region sweep rows={d}: {d} starts, worst at {d}: scratch {d} B of the region's {d} ({s}); largest start-dependent ask {d} B, band limit {d} ({s})\n", .{
-        rows, starts, worst_at, worst.scratch, region.scratch, region_ok, moving_ask, plan.region.wide_band_limit, band_ok,
-    });
+    if (moving_ask > plan.region.wide_band_limit) {
+        log.warn("[dsv41-plan] rows={d}: an ask of {d} B changes with the chunk start past the {d} B band limit, so large blocks can move again\n", .{ rows, moving_ask, plan.region.wide_band_limit });
+    }
+    if (@import("../io_util.zig").diagEnvOn("SUSHI_DSV41_REGION_SWEEP")) {
+        const sampled_ok = if (worst.scratch <= sampled.scratch) "ok" else "OVER";
+        log.info("[dsv41-plan] region sweep rows={d}: {d} starts, worst at {d}: scratch {d} B against the sampled starts' {d} ({s}); largest start-dependent ask {d} B\n", .{
+            rows, starts, worst_at, worst.scratch, sampled.scratch, sampled_ok, moving_ask,
+        });
+    }
+    return worst;
 }
 
 pub const Encode = struct {
