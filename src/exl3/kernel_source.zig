@@ -3,6 +3,7 @@ const exl3 = @import("expert_exl3.zig");
 const mlx = @import("mlx_host").mlx;
 const std = @import("std");
 const kernels = @import("expert_exl3_kernels.zig");
+const src_f16 = @import("kernels_source_f16.zig");
 
 const N_CB = exl3.Codebook.count;
 
@@ -392,11 +393,11 @@ pub fn tableKernelName(alloc: std.mem.Allocator, comptime cb: exl3.Codebook, nam
 }
 
 pub fn naxHeader(comptime cb: exl3.Codebook, comptime win: exl3.Window) [:0]const u8 {
-    return comptime kernels.GEMM_NAX_INCLUDES ++ codebookHelpers(cb, win) ++ kernels.GEMM_NAX_FRAGS;
+    return comptime src_f16.GEMM_NAX_INCLUDES ++ codebookHelpers(cb, win) ++ src_f16.GEMM_NAX_FRAGS;
 }
 
 pub fn naxHeaderUnfolded(comptime cb: exl3.Codebook, comptime win: exl3.Window) [:0]const u8 {
-    return comptime kernels.GEMM_NAX_INCLUDES ++ decodeHelpers(cb, win, 1) ++ kernels.GEMM_NAX_FRAGS;
+    return comptime src_f16.GEMM_NAX_INCLUDES ++ decodeHelpers(cb, win, 1) ++ src_f16.GEMM_NAX_FRAGS;
 }
 
 /// A weight kernel under the active decode parameters: its own slot, name and

@@ -2,6 +2,7 @@
 const std = @import("std");
 const mlx = @import("mlx_host").mlx;
 const base = @import("expert_exl3_kernels.zig");
+const src_f16 = @import("kernels_source_f16.zig");
 const kernel_src = @import("kernel_source.zig");
 const log = @import("mlx_host").log;
 const api = @import("root.zig");
@@ -19,7 +20,7 @@ fn replace(comptime source: []const u8, comptime old: []const u8, comptime value
     const at = comptime std.mem.indexOf(u8, source, old).?;
     return source[0..at] ++ value ++ source[at + old.len ..] ++ "";
 }
-pub const SOURCE = replace(replace(support.source, "uint win = uint(threadgroup_position_in_grid.y);", "uint win = uint(threadgroup_position_in_grid.x);"), "uint(threadgroup_position_in_grid.x) * 128u + sg * 32u", "uint(threadgroup_position_in_grid.y) * 128u + sg * 32u");
+pub const SOURCE = replace(replace(src_f16.GEMM_NAX_SOURCE, "uint win = uint(threadgroup_position_in_grid.y);", "uint win = uint(threadgroup_position_in_grid.x);"), "uint(threadgroup_position_in_grid.x) * 128u + sg * 32u", "uint(threadgroup_position_in_grid.y) * 128u + sg * 32u");
 var kernels: [kernel_src.SLOT_ROWS][api.format.Window.count]?mlx.mlx_fast_metal_kernel = @splat(@splat(null));
 var failed: [kernel_src.SLOT_ROWS][api.format.Window.count]bool = @splat(@splat(false));
 var build_attempts: usize = 0;

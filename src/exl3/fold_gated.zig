@@ -6,6 +6,7 @@ const std = @import("std");
 const mlx = @import("mlx_host").mlx;
 const exl3 = @import("expert_exl3.zig");
 const kernels = @import("expert_exl3_kernels.zig");
+const src_fused = @import("kernels_source_fused.zig");
 const rate_groups = @import("rate_groups.zig");
 const codebook_tables = @import("codebook_tables.zig");
 const fuse = @import("fuse.zig");
@@ -68,14 +69,14 @@ fn routedParts(alloc: std.mem.Allocator, stage: Stage, hidden: c_int, inter: c_i
     switch (stage) {
         .pair => return .{
             .launch = .{ .tgs = .{ @divExact(@divExact(inter, 16), layout.tiles), nslots, nsplit }, .threads = 128, .ints = try ints(alloc, .{ .{ "IDIM", hidden }, .{ "ODIM", inter }, .{ "NSPLIT", nsplit }, .{ "NHW", @as(c_int, @intCast(n)) }, .{ "TOPK", topk }, .{ "FUNNEL", funnel }, .{ "OTPT", layout.tiles } }), .outs = try outs(alloc, 2, .{ &.{ nslots * nsplit, inter }, &.{ nslots * nsplit, inter } }, .{ .float32, .float32 }) },
-            .body = kernels.PAIR_GEMV_SOURCE,
+            .body = src_fused.PAIR_GEMV_SOURCE,
             .ins = &.{ "x", "suhg", "suhu", "tg", "tu", "slots" },
             .outs = &.{ "yg", "yu" },
             .header = header,
         },
         .down => return .{
             .launch = .{ .tgs = .{ @divExact(@divExact(hidden, 16), layout.tiles), nslots, 1 }, .threads = 128, .ints = try ints(alloc, .{ .{ "IDIM", inter }, .{ "ODIM", hidden }, .{ "NSPLIT", nsplit }, .{ "NHW", @as(c_int, @intCast(n)) }, .{ "FUNNEL", funnel }, .{ "OTPT", layout.tiles } }), .outs = try outs(alloc, 1, .{&.{ nslots, hidden }}, .{.float16}) },
-            .body = kernels.DOWN_FUSED_SOURCE,
+            .body = src_fused.DOWN_FUSED_SOURCE,
             .ins = &.{ "ig", "iu", "trellis", "svhg", "svhu", "suhd", "slots" },
             .outs = &.{"y"},
             .header = header,

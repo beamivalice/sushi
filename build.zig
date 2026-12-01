@@ -1446,10 +1446,10 @@ const exl3_test_bins = [_]Exl3Bin{
         .area = "experts",
         .compile_gib = 4,
         .run_gib = 6,
-        .files = &.{ "expert_exl3_kernels", "expert_exl3", "rate_groups", "project_rows", "coop_rows2", "prefill_grid", "sorted_windows", "geometry_5120x2304_test" },
+        .files = &.{ "expert_exl3_kernels_test", "expert_exl3", "rate_groups_test", "project_rows", "coop_rows2", "prefill_grid", "sorted_windows", "geometry_5120x2304_test" },
         .steps = &.{
             .{ .name = "test-exl3-experts-groups", .rest = true, .run_gib = 6, .weight = 80 },
-            .{ .name = "test-exl3-experts-kernels", .files = &.{"expert_exl3_kernels"}, .run_gib = 6, .weight = 78 },
+            .{ .name = "test-exl3-experts-kernels", .files = &.{"expert_exl3_kernels_test"}, .run_gib = 6, .weight = 78 },
         },
     },
     .{ .area = "trunk", .compile_gib = 2, .run_gib = 8, .cut = true, .weight = 35, .files = &.{ "linear", "trunk", "trunk_gemm" } },

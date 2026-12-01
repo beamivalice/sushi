@@ -5,6 +5,7 @@
 const std = @import("std");
 const mlx = @import("mlx_host").mlx;
 const kernels = @import("expert_exl3_kernels.zig");
+const src_f16 = @import("kernels_source_f16.zig");
 const kernel_src = @import("kernel_source.zig");
 
 /// Test and bench seam: false keeps every linear on the sorted GEMM.
@@ -66,7 +67,7 @@ pub fn decodeDense(s: mlx.mlx_stream, trellis: mlx.mlx_array) !mlx.mlx_array {
         dense_cfgs.put(key, c);
         break :blk c;
     };
-    const k = try kernel_src.codebookKernelWith(&dense_slots, "sushi_exl3_trunk_dense_nax", &.{"trellis"}, &.{"y"}, DENSE_SOURCE, kernels.GEMM_NAX_INCLUDES ++ kernels.GEMM_NAX_FRAGS);
+    const k = try kernel_src.codebookKernelWith(&dense_slots, "sushi_exl3_trunk_dense_nax", &.{"trellis"}, &.{"y"}, DENSE_SOURCE, src_f16.GEMM_NAX_INCLUDES ++ src_f16.GEMM_NAX_FRAGS);
     const ov = try kernels.applyOuts(s, k, &.{trellis}, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var out = mlx.mlx_array_new();

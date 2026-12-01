@@ -7,6 +7,7 @@ const std = @import("std");
 const mlx = @import("mlx_host").mlx;
 const exl3 = @import("expert_exl3.zig");
 const kernels = @import("expert_exl3_kernels.zig");
+const src_f16 = @import("kernels_source_f16.zig");
 const kernel_src = @import("kernel_source.zig");
 const project_rows = @import("project_rows.zig");
 const fuse = @import("fuse.zig");
@@ -120,7 +121,7 @@ pub const MID_HEADER: [:0]const u8 =
 ;
 
 /// The down kernel, preparing its input from the gate/up partials instead of reading it.
-pub const DOWN_SOURCE: [:0]const u8 = kernels.metalReplaceFound(
+pub const DOWN_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
     project_rows.ROWS_NAX_SOURCE,
     "const auto xr = x + (size_t)r * uint(IDIM) + k;",
     "const mid_row_t xr = mid_row(g1, g1svh, sigmoid, r, k, lane, uint(GNSPLIT), uint(GODIM), uint(GWIDTH));",
@@ -185,7 +186,7 @@ pub fn downInputs(b: Banks, x: mlx.mlx_array, partials: mlx.mlx_array, sigmoid: 
 /// The routed finish reduce with the shared down finish and the sigmoid-gated add: threadgroup `shv` holds the
 /// shared expert's block as `rowsFinish` stored it, summed from the `SNSPLIT` partials by one idle simdgroup.
 pub const REDUCE_SOURCE: [:0]const u8 = blk: {
-    const gated = kernels.REDUCE_GATED_SHARED_SOURCE;
+    const gated = src_f16.REDUCE_GATED_SHARED_SOURCE;
     const barrier = "threadgroup_barrier(mem_flags::mem_threadgroup);";
     const finish =
         \\if (sg == (uint(TOPK) > 1u ? 1u : 0u)) {
@@ -203,12 +204,12 @@ pub const REDUCE_SOURCE: [:0]const u8 = blk: {
         \\}
         \\
     ;
-    const with_finish = kernels.metalReplaceFound(gated, barrier, finish ++ barrier);
-    const rc = kernels.metalReplaceFound(with_finish, "shared[yb + c]", "shv[c]");
-    const r0 = kernels.metalReplaceFound(rc, "shared[yb + lane + 32u]", "shv[lane + 32u]");
-    const r1 = kernels.metalReplaceFound(r0, "shared[yb + lane + 64u]", "shv[lane + 64u]");
-    const r2 = kernels.metalReplaceFound(r1, "shared[yb + lane + 96u]", "shv[lane + 96u]");
-    break :blk "threadgroup T shv[128];\n" ++ kernels.metalReplaceFound(r2, "shared[yb + lane]", "shv[lane]");
+    const with_finish = src_f16.metalReplaceFound(gated, barrier, finish ++ barrier);
+    const rc = src_f16.metalReplaceFound(with_finish, "shared[yb + c]", "shv[c]");
+    const r0 = src_f16.metalReplaceFound(rc, "shared[yb + lane + 32u]", "shv[lane + 32u]");
+    const r1 = src_f16.metalReplaceFound(r0, "shared[yb + lane + 64u]", "shv[lane + 64u]");
+    const r2 = src_f16.metalReplaceFound(r1, "shared[yb + lane + 96u]", "shv[lane + 96u]");
+    break :blk "threadgroup T shv[128];\n" ++ src_f16.metalReplaceFound(r2, "shared[yb + lane]", "shv[lane]");
 };
 
 const ReduceKey = struct { out_dim: c_int, rows: c_int, topk: c_int, nsplit: c_int };

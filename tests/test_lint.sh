@@ -892,12 +892,12 @@ expect_red "a file the list names only in a comment" "\[arch-test-unlisted\] -: 
 
 # rule test-unrooted
 tree
-mkdir -p "$TMP/t/src/sub" "$TMP/t/src/exl3"
+mkdir -p "$TMP/t/src/sub" "$TMP/t/src/encoder"
 printf '%s\n' 'test {' '    _ = @import("listed.zig");' '    _ = @import("sub/nested.zig");' '}' '// _ = @import("comment.zig");' > "$TMP/t/src/tests.zig"
-printf '%s\n' 'test {' '    _ = @import("own.zig");' '    _ = @import("../up.zig");' '}' > "$TMP/t/src/exl3/root.zig"
+printf '%s\n' 'test {' '    _ = @import("own.zig");' '    _ = @import("../up.zig");' '}' > "$TMP/t/src/encoder/root.zig"
 printf '%s\n' 'pub fn f() void {}' 'test "listed" { f(); }' > "$TMP/t/src/listed.zig"
 printf '%s\n' 'pub fn f() void {}' 'test "nested" { f(); }' > "$TMP/t/src/sub/nested.zig"
-printf '%s\n' 'pub fn f() void {}' 'test "own" { f(); }' > "$TMP/t/src/exl3/own.zig"
+printf '%s\n' 'pub fn f() void {}' 'test "own" { f(); }' > "$TMP/t/src/encoder/own.zig"
 printf '%s\n' 'pub fn f() void {}' 'test "up" { f(); }' > "$TMP/t/src/up.zig"
 printf '%s\n' 'pub fn h() void {}' > "$TMP/t/src/sub/no_tests.zig"
 expect_green "files a test root names, by a path from the root's folder, and a file with no test"
@@ -1485,6 +1485,71 @@ printf '%s\n' 'const qc = @import("qwen4_common.zig");' 'pub fn ok() void { _ = 
 printf '%s\n' 'const qk = @import("qwen4_attn_kernels.zig");' 'pub fn ok() void { _ = qk; }' > "$TMP/t/src/qwen4/metallib.zig"
 printf '%s\n' 'const qf = @import("qwen4_forward.zig");' 'pub fn ok() void { _ = qf; }' > "$TMP/t/src/qwen4/qwen4_sched.zig"
 expect_green "valid acyclic qwen4 forward leaf DAG and upper caller import of qwen4_forward.zig"
+
+# rule exl3-layer-import
+tree
+mkdir -p "$TMP/t/src/exl3"
+printf '%s\n' 'const exl3 = @import("expert_exl3.zig");' 'pub fn f() void { _ = exl3; }' > "$TMP/t/src/exl3/kernels_source_f16.zig"
+expect_red "exl3 Tier-0 source_f16 import of expert_exl3.zig" 'src/exl3/kernels_source_f16.zig:1:14 \[exl3-layer-import\] -: forbidden @import("expert_exl3.zig")'
+
+tree
+mkdir -p "$TMP/t/src/exl3"
+printf '%s\n' 'const mlx = @import("mlx_host");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/exl3/kernels_source_i8.zig"
+expect_red "exl3 Tier-1 source_i8 import of mlx_host" 'src/exl3/kernels_source_i8.zig:1:13 \[exl3-layer-import\] -: forbidden @import("mlx_host")'
+
+tree
+mkdir -p "$TMP/t/src/exl3"
+printf '%s\n' 'const i8s = @import("kernels_source_i8.zig");' 'pub fn f() void { _ = i8s; }' > "$TMP/t/src/exl3/kernels_source_fused.zig"
+expect_red "exl3 Tier-1 source_fused lateral import of source_i8" 'src/exl3/kernels_source_fused.zig:1:13 \[exl3-layer-import\] -: forbidden @import("kernels_source_i8.zig")'
+
+tree
+mkdir -p "$TMP/t/src/exl3"
+printf '%s\n' 'const rg = @import("rate_groups.zig");' 'pub fn f() void { _ = rg; }' > "$TMP/t/src/exl3/rate_groups_kernels.zig"
+expect_red "exl3 rate_groups_kernels upward import of rate_groups.zig" 'src/exl3/rate_groups_kernels.zig:1:12 \[exl3-layer-import\] -: forbidden @import("rate_groups.zig")'
+
+tree
+mkdir -p "$TMP/t/src/exl3"
+printf '%s\n' 'const exl3 = @import("expert_exl3.zig");' 'pub fn f() void { _ = exl3; }' > "$TMP/t/src/exl3/policy.zig"
+expect_red "exl3 policy leaf import of expert_exl3.zig" 'src/exl3/policy.zig:1:14 \[exl3-layer-import\] -: forbidden @import("expert_exl3.zig")'
+
+tree
+mkdir -p "$TMP/t/src/exl3"
+printf '%s\n' 'const pr = @import("project_rows.zig");' 'pub fn f() void { _ = pr; }' > "$TMP/t/src/exl3/expert_exl3_kernels.zig"
+expect_red "exl3 expert_exl3_kernels cycle import of project_rows.zig" 'src/exl3/expert_exl3_kernels.zig:1:12 \[exl3-layer-import\] -: forbidden @import("project_rows.zig")'
+
+tree
+mkdir -p "$TMP/t/src/exl3"
+printf '%s\n' 'const m = @import("../qwen4/qwen4_model.zig");' 'pub fn f() void { _ = m; }' > "$TMP/t/src/exl3/rate_groups.zig"
+expect_red "exl3 rate_groups import of arch folder" 'src/exl3/rate_groups.zig:1:11 \[exl3-layer-import\] -: forbidden @import("../qwen4/qwen4_model.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'const rg = @import("metallib_exl3_rg.zig");' 'pub fn f() void { _ = rg; }' > "$TMP/t/src/tensor/metallib_exl3_dense.zig"
+expect_red "metallib_exl3_dense lateral import of metallib_exl3_rg.zig" 'src/tensor/metallib_exl3_dense.zig:1:12 \[exl3-layer-import\] -: forbidden @import("metallib_exl3_rg.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'const top = @import("metallib_exl3.zig");' 'pub fn f() void { _ = top; }' > "$TMP/t/src/tensor/metallib_exl3_common.zig"
+expect_red "metallib_exl3_common upward import of metallib_exl3.zig" 'src/tensor/metallib_exl3_common.zig:1:13 \[exl3-layer-import\] -: forbidden @import("metallib_exl3.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'const arch = @import("../dsv41/metallib.zig");' 'pub fn f() void { _ = arch; }' > "$TMP/t/src/tensor/metallib_exl3.zig"
+expect_red "metallib_exl3 import of arch metallib" 'src/tensor/metallib_exl3.zig:1:14 \[exl3-layer-import\] -: forbidden @import("../dsv41/metallib.zig")'
+
+tree
+mkdir -p "$TMP/t/src/exl3" "$TMP/t/src/tensor"
+printf '%s\n' 'const std = @import("std");' 'pub fn ok() usize { return @sizeOf(std.mem.Allocator); }' > "$TMP/t/src/exl3/kernels_source_f16.zig"
+printf '%s\n' 'const f16 = @import("kernels_source_f16.zig");' 'pub fn ok() void { _ = f16; }' > "$TMP/t/src/exl3/kernels_source_i8.zig"
+printf '%s\n' 'const f16 = @import("kernels_source_f16.zig");' 'pub fn ok() void { _ = f16; }' > "$TMP/t/src/exl3/kernels_source_fused.zig"
+printf '%s\n' 'const f16 = @import("kernels_source_f16.zig");' 'const i8s = @import("kernels_source_i8.zig");' 'const fsd = @import("kernels_source_fused.zig");' 'pub fn ok() void { _ = f16; _ = i8s; _ = fsd; }' > "$TMP/t/src/exl3/rate_groups_kernels.zig"
+printf '%s\n' 'const dev = @import("device.zig");' 'pub fn ok() void { _ = dev; }' > "$TMP/t/src/exl3/policy.zig"
+printf '%s\n' 'const f16 = @import("kernels_source_f16.zig");' 'const pol = @import("policy.zig");' 'pub fn ok() void { _ = f16; _ = pol; }' > "$TMP/t/src/exl3/expert_exl3_kernels.zig"
+printf '%s\n' 'const rgk = @import("rate_groups_kernels.zig");' 'const k = @import("expert_exl3_kernels.zig");' 'pub fn ok() void { _ = rgk; _ = k; }' > "$TMP/t/src/exl3/rate_groups.zig"
+printf '%s\n' 'const c = @import("metallib_custom.zig");' 'const e = @import("sushi_exl3");' 'pub fn ok() void { _ = c; _ = e; }' > "$TMP/t/src/tensor/metallib_exl3_common.zig"
+printf '%s\n' 'const cm = @import("metallib_exl3_common.zig");' 'pub fn ok() void { _ = cm; }' > "$TMP/t/src/tensor/metallib_exl3_dense.zig"
+printf '%s\n' 'const cm = @import("metallib_exl3_common.zig");' 'const d = @import("metallib_exl3_dense.zig");' 'pub fn ok() void { _ = cm; _ = d; }' > "$TMP/t/src/tensor/metallib_exl3.zig"
+expect_green "valid acyclic EXL3 source/policy/dispatch/rate_groups and metallib_exl3 DAG imports"
 
 # the allowlist
 tree
