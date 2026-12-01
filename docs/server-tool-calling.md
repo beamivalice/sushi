@@ -357,7 +357,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   the template's opener tag (`chat.callOpener`, `<tool_call>` on all three families) to `eos_ids` when it is one token, and leaves
   it unarmed when the tokenizer splits it (its first piece would be a plain `<`). Every probe reads the closer the template RENDERS, plain or Hy4's `</think:opensource>` (`think_tags.lastRenderedCloseBefore`); a server lookup by the plain text (the budget's closer, the continuation bridge) reaches Hy4's one token through the tokenizer's alias. Drafts stay on.
   The chat page and `sushi run` send `tool_choice: "none"` on every request that offers no tools.
-- **`required`/`any` and a named function are enforced at decode** (`generate.CallForce`, armed by
+- **`required`/`any` and a named function are enforced at decode** (`decode_constraints.CallForce`, armed by
   `server.armCallForce`): the markup the template itself writes after a closed thought (`chat.forcedCallText`; Qwen3.8
   `\n\n<tool_call>\n<function=`, MiMo `<tool_call><function=`) is committed as tokens, through the name and its
   delimiter when one is named. For `required` the name is then one of the DECLARED names (each with its delimiter, as

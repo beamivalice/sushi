@@ -1263,6 +1263,62 @@ printf '%s\n' 'const tc = @import("tool_calls.zig");' 'const tt = @import("think
 printf '%s\n' 'const ts = @import("tool_schema.zig");' 'const ac = @import("arch/chat.zig");' 'pub fn ok() void { _ = ts; _ = ac; }' > "$TMP/t/src/chat.zig"
 expect_green "strictly downward chat-parse-layer DAG imports and rank-5 arch/chat.zig"
 
+# rule generate-layer-import
+tree
+printf '%s\n' 'const mlx = @import("mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/decode_constraints.zig"
+expect_red "decode_constraints importing mlx.zig" 'src/decode_constraints.zig:1:13 \[generate-layer-import\] -: forbidden runtime @import("mlx.zig")'
+
+tree
+printf '%s\n' 'const sampler = @import("sampler.zig");' 'pub fn f() void { _ = sampler; }' > "$TMP/t/src/decode_constraints.zig"
+expect_red "decode_constraints importing sampler.zig" 'src/decode_constraints.zig:1:17 \[generate-layer-import\] -: forbidden upward/peer @import("sampler.zig")'
+
+tree
+printf '%s\n' 'const gen = @import("generate.zig");' 'pub fn f() void { _ = gen; }' > "$TMP/t/src/sampler.zig"
+expect_red "sampler importing generate.zig" 'src/sampler.zig:1:13 \[generate-layer-import\] -: forbidden upward/peer @import("generate.zig")'
+
+tree
+printf '%s\n' 'test "bad" {' '    _ = @import("mtp_policy.zig");' '}' > "$TMP/t/src/sampler.zig"
+printf '%s\n' 'test "root" { _ = @import("sampler.zig"); }' > "$TMP/t/src/tests.zig"
+expect_red "sampler test importing mtp_policy.zig" 'src/sampler.zig:2:9 \[generate-layer-import\] bad: forbidden upward/peer @import("mtp_policy.zig")'
+
+tree
+printf '%s\n' 'const gen = @import("generate.zig");' 'pub fn f() void { _ = gen; }' > "$TMP/t/src/mtp_plan.zig"
+expect_red "mtp_plan importing generate.zig" 'src/mtp_plan.zig:1:13 \[generate-layer-import\] -: forbidden upward/peer @import("generate.zig")'
+
+tree
+printf '%s\n' 'const mp = @import("mtp_policy.zig");' 'pub fn f() void { _ = mp; }' > "$TMP/t/src/generate.zig"
+expect_red "generate importing mtp_policy.zig" 'src/generate.zig:1:12 \[generate-layer-import\] -: forbidden upward/peer @import("mtp_policy.zig")'
+
+tree
+printf '%s\n' 'const pj = @import("prefill_job.zig");' 'pub fn f() void { _ = pj; }' > "$TMP/t/src/generate.zig"
+expect_red "generate importing prefill_job.zig" 'src/generate.zig:1:12 \[generate-layer-import\] -: forbidden upward/peer @import("prefill_job.zig")'
+
+tree
+printf '%s\n' 'pub fn f() void {' '    const mr = @import("./mtp_round.zig");' '    _ = mr;' '}' > "$TMP/t/src/mtp_policy.zig"
+expect_red "mtp_policy importing mtp_round.zig" 'src/mtp_policy.zig:2:16 \[generate-layer-import\] f: forbidden upward/peer @import("./mtp_round.zig")'
+
+tree
+printf '%s\n' 'const mr = @import("mtp_round.zig");' 'pub fn f() void { _ = mr; }' > "$TMP/t/src/prefill_job.zig"
+expect_red "prefill_job importing peer mtp_round.zig" 'src/prefill_job.zig:1:12 \[generate-layer-import\] -: forbidden upward/peer @import("mtp_round.zig")'
+
+tree
+mkdir -p "$TMP/t/src/arch"
+printf '%s\n' 'const mp = @import("../mtp_policy.zig");' 'pub fn f() void { _ = mp; }' > "$TMP/t/src/arch/drafter.zig"
+expect_red "arch/drafter importing mtp_policy.zig" 'src/arch/drafter.zig:1:12 \[generate-layer-import\] -: forbidden drafter-seam @import("../mtp_policy.zig")'
+
+tree
+mkdir -p "$TMP/t/src/arch"
+printf '%s\n' 'pub fn ok() void {}' > "$TMP/t/src/decode_constraints.zig"
+printf '%s\n' 'pub fn ok() void {}' > "$TMP/t/src/spec_types.zig"
+printf '%s\n' 'const dc = @import("decode_constraints.zig");' 'const st = @import("spec_types.zig");' 'pub fn ok() void { _ = dc; _ = st; }' > "$TMP/t/src/sampler.zig"
+printf '%s\n' 'const dc = @import("decode_constraints.zig");' 'const s = @import("sampler.zig");' 'pub fn ok() void { _ = dc; _ = s; }' > "$TMP/t/src/mtp_plan.zig"
+printf '%s\n' 'const dc = @import("decode_constraints.zig");' 'const st = @import("spec_types.zig");' 'const s = @import("sampler.zig");' 'const p = @import("mtp_plan.zig");' 'pub fn ok() void { _ = dc; _ = st; _ = s; _ = p; }' > "$TMP/t/src/generate.zig"
+printf '%s\n' 'const st = @import("spec_types.zig");' 'const s = @import("sampler.zig");' 'const g = @import("generate.zig");' 'pub fn ok() void { _ = st; _ = s; _ = g; }' > "$TMP/t/src/mtp_policy.zig"
+printf '%s\n' 'const g = @import("generate.zig");' 'const mp = @import("mtp_policy.zig");' 'pub fn ok() void { _ = g; _ = mp; }' > "$TMP/t/src/mtp_round.zig"
+printf '%s\n' 'const g = @import("generate.zig");' 'const mp = @import("mtp_policy.zig");' 'pub fn ok() void { _ = g; _ = mp; }' > "$TMP/t/src/prefill_job.zig"
+printf '%s\n' 'const st = @import("../spec_types.zig");' 'pub fn ok() void { _ = st; }' > "$TMP/t/src/arch/drafter.zig"
+expect_green "valid downward generate/sampler/mtp/prefill_job DAG imports"
+
 # the allowlist
 tree
 printf '%s\n' 'const S = struct { x: u32 };' 'fn handleOf(s: *S) *S { return s; }' 'fn f(self: *const S) *S {' \

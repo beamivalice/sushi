@@ -55,6 +55,7 @@ test {
     _ = @import("streaming_budget.zig");
     _ = @import("effort.zig");
     _ = @import("reasoning_protocol.zig");
+    _ = @import("decode_constraints.zig");
     _ = @import("json_schema.zig");
     _ = @import("json_grammar.zig");
     _ = @import("token_mask.zig");

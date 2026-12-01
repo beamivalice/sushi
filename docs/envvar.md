@@ -20,7 +20,7 @@ Two arms that trade speed, memory or exactness, or a policy a user may want to m
 | `SUSHI_DSV41_DSPARK_EXACT` | `dsv41_serving.zig:96` (`initDsv41`) | default on: a DSpark round's trunk linears give a row the same bytes at every verify width (the NAX arm at one row too, the lm_head on the SIMD rows arm), so greedy text is the same at every round-width mix; `0` takes the faster arms (SIMD one-row step, NAX head), whose text may differ with the mix | load | yes: dsv41-arch |
 | `SUSHI_LMHEAD_FULL` | `mimo2_shortlist.zig:25` | `1` reads the full lm_head instead of the greedy top-32 shortlist (MiMo; the shortlist is not certified exact) | once | yes: engine-mtp |
 | `SUSHI_LOOP_TRIM` | `scheduler/token_sink.zig:57` | default on: trims displayed loop-stop replies; `0` keeps the whole degenerate tail for strict bytes | once | yes: server-http-apis |
-| `SUSHI_MTP_ADAPTIVE_SERIAL` | `mtp_policy.zig:805` | default on; `0` disables the adaptive speculate-vs-serial vote at long KV | once | yes: mimo2-perf |
+| `SUSHI_MTP_ADAPTIVE_SERIAL` | `mtp_policy.zig:814` | default on; `0` disables the adaptive speculate-vs-serial vote at long KV | once | yes: mimo2-perf |
 | `SUSHI_MTP_DRAFT_HEAD_BITS` | `mtp.zig:122, mimo_mtp.zig:46` | coarse rerank readout width (default 3, MiMo 2; `0\|off` disables); verification is untouched | load | yes: mimo2-mtp |
 | `SUSHI_NGRAM_WARM` | `qwen4_exp.zig:148` | default on: pread the Flash-Next n-gram table at load; `0` skips it | once | yes: qwen4-arch, qwen4-perf |
 | `SUSHI_QSA_SCORE_SHEET_MB` | `qwen4_qsa_attn.zig:1242` | QSA block-score sheet budget in MB (default 256); the memory bill reads it too, and a moved value is logged | once | no |
@@ -97,13 +97,13 @@ Log, trace or dump output, off by default, and the knobs a correctness test need
 | `SUSHI_LMHEAD_SHORTLIST_AUDIT` | `mimo2_shortlist.zig:51` | `1` re-reads the full head on every shortlist row and counts disagreements | once | yes: engine-mtp, mimo2-perf |
 | `SUSHI_MOE_DUMP` | `forward_diag.zig:174` | `<dir>` writes one forward's MoE tensors as raw f32 | once | no |
 | `SUSHI_VQMM_PARITY_DEBUG`, `REPLAY_DUMP_SOFT` | `verify_qmm.zig:1043`, `tool_traffic_replay_test.zig:74` | extra prints inside a test | test | no |
-| `SUSHI_MTP_TRACE` | `mtp_policy.zig:482, round_cost.zig:774` | `1` per-round MTP phase trace; also disarms round-cost persistence | once (uncached `std.c.getenv` in `round_cost.persistDiagArmed` per save check) | yes: mimo2-perf, qwen4-perf, tests/CLAUDE |
-| `SUSHI_MTP_TRACE_SYNC` | `mtp_round.zig:1450` | drains the GPU before the verify build so the `sync` lap is separable; read only while tracing | once | no |
+| `SUSHI_MTP_TRACE` | `mtp_policy.zig:498, round_cost.zig:774` | `1` per-round MTP phase trace; also disarms round-cost persistence | once (uncached `std.c.getenv` in `round_cost.persistDiagArmed` per save check) | yes: mimo2-perf, qwen4-perf, tests/CLAUDE |
+| `SUSHI_MTP_TRACE_SYNC` | `mtp_round.zig:1348` | drains the GPU before the verify build so the `sync` lap is separable; read only while tracing | once | no |
 | `SUSHI_PROFILE_ATTN` | `qwen4_forward.zig:3457` | `1` logs synced indexer/projection/QSA/tail laps per Qwen4 forward | once | yes: qwen4-qsa-long-context |
-| `SUSHI_PREFILL_CHUNK_PEAK` | `generate.zig:1480` | at `--log-level debug`, resets the peak (MLX's and the engine's pool) after each `[prefill-trace] mem` line, so each line's `peak_bytes` (and `pool_in_use_peak_bytes`, the engine pool's in-use high-water a Cooler bill is held to, beside `pool_in_use_bytes` now) is its own chunk's | per prefill when `--log-level debug` | yes: dsv41-arch |
+| `SUSHI_PREFILL_CHUNK_PEAK` | `prefill_job.zig:225` | at `--log-level debug`, resets the peak (MLX's and the engine's pool) after each `[prefill-trace] mem` line, so each line's `peak_bytes` (and `pool_in_use_peak_bytes`, the engine pool's in-use high-water a Cooler bill is held to, beside `pool_in_use_bytes` now) is its own chunk's | per prefill when `--log-level debug` | yes: dsv41-arch |
 | `SUSHI_RAW_DUMP_FILE` | `reply_stream.zig:302` | `<abs path>` appends the full pre-parse buffer of every tools request (corpus harvest) | per tool request | yes: server-tool-calling |
 | `SUSHI_EXL3_GEMM_WIN`, `SUSHI_EXL3_WIN_ALIGN` | `exl3/expert_exl3_kernels.zig:1317, 1330` | prefill GEMM window rows (default 32) and `0` unaligns it; the window-geometry parity tests drive both | once | yes: engine-exl3-experts |
-| `SUSHI_MTP_COST_TABLE` | `mtp_policy.zig:217` | `0` uses the prior only, no measured round costs; `tests/test_mtp_equivalence.sh` needs it for a seeded sampled byte comparison | once | yes: engine-mtp, tests/CLAUDE |
+| `SUSHI_MTP_COST_TABLE` | `mtp_policy.zig:248` | `0` uses the prior only, no measured round costs; `tests/test_mtp_equivalence.sh` needs it for a seeded sampled byte comparison | once | yes: engine-mtp, tests/CLAUDE |
 | `SUSHI_MTP_HEAD_PERSIST` | `qwen4_drafter.zig:131` | default on: Qwen4 MTP head history rides the prefix cache; `0` turns it off (kill switch; no script boots it) | once | no |
 | `SUSHI_PREFILL_INTERLEAVE` | `scheduler/prefill_driver.zig:45` | default on: decode streams tick between another request's prefill units; `0` runs a prefill that started to its end before another, one tick of the streams after each (kill switch; no script boots it) | once | yes: server-lifecycle |
 | `SUSHI_QSA_NAX` | `qwen4_qsa_gather.zig:353, 444` | `0` runs the stock QSA arm instead of the NAX path (dev A/B lever; `tests/qwen4/test_qsa_nax_prefill.py` runs the default NAX arm) | once | no |
@@ -118,7 +118,7 @@ In-process meters. Load-time meters run on the served binary; the rest are tests
 | `SUSHI_DECODE_FWD_UBENCH` | `model_load.zig:4251` | `<n>` times n decode-width forwards at load (no sampling, no cache bookkeeping), then resets the KV | load | yes: engine-kernels, mimo2-arch, mimo2-perf, ... |
 | `SUSHI_DECODE_FWD_UBENCH_S`, `SUSHI_DECODE_FWD_UBENCH_KV` | `model_load.zig:4265, 4277` | `<rows>[,...]` verify widths to time; `<tokens>` prefill before timing | load | yes: perf-baselines |
 | `SUSHI_DECODE_FWD_UBENCH_PROFILE` | `model_load.zig:4275` | one extra profiled pass per width | load | no |
-| `SUSHI_DECODE_TICK_UBENCH` | `generate.zig:64, exl3/expert_exl3_kernels.zig:1373` | `<n>` times n decode ticks end to end | once | no |
+| `SUSHI_DECODE_TICK_UBENCH` | `generate.zig:62, exl3/expert_exl3_kernels.zig:1373` | `<n>` times n decode ticks end to end | once | no |
 | `SUSHI_HY4_DFLY_PROBE`, `SUSHI_HY4_DFLY_PROBE_TEXT` | `hy4_load.zig:204, 255` (`warmUbench`), `hy4_dfly.zig` (`probe`) | `<tokens>[,<every>]` on a Hy4-Flash load with `--mtp`: DFly2's teacher-forced acceptance at load, each prompt decoded greedily with a block drafted at every `every`-th position, logged as `[dfly-probe]`; `<file>` one chat-formatted prompt in place of the built-in code and prose pair | load | yes: hy4-flash-arch |
 | `SUSHI_GLM_ROUND_UBENCH`, `SUSHI_GLM_ROUND_UBENCH_CTX`, `SUSHI_GLM_ROUND_UBENCH_TEXT` | `glm5_rows_tick.zig:137-141`, `glm5_load.zig:104` | `<n>` greedy DFlash2 rounds per arm at load; context list in tokens; `<file>` text prompt | load | yes: glm5-perf |
 | `SUSHI_GLM_ROWS_UBENCH`, `SUSHI_GLM_ROWS_UBENCH_CTX`, `SUSHI_GLM_ROWS_UBENCH_TEXT` | `glm5_rows_tick.zig:116-120`, `glm5_load.zig:129` | `<n>` rounds per width B in 1..4 of plain decode at load, then one request's 1..8-row chain verify (ms, and bit-equality of every row against serial decode) and a routed layer's feed-forward at 1..8 rows; context list; `<file>` text prompt | load | yes: glm5-kernels, mlx-serve-sync, perf-baselines |
@@ -181,7 +181,7 @@ Kept because the launch flag cannot express what the env does.
 
 | var | where | default → effect | read | documented |
 |---|---|---|---|---|
-| `SUSHI_MTP_ADAPTIVE` | `mtp_policy.zig:461` | `0` selects the windowed depth controller, a different algorithm that can also disable MTP; `--mtp-min-depth n --mtp-max-depth n` pins a depth but cannot express it | once | yes: engine-mtp, tests/CLAUDE, --help |
+| `SUSHI_MTP_ADAPTIVE` | `spec_types.zig:164` | `0` selects the windowed depth controller, a different algorithm that can also disable MTP; `--mtp-min-depth n --mtp-max-depth n` pins a depth but cannot express it | once | yes: engine-mtp, tests/CLAUDE, --help |
 | `SUSHI_PREFIX_CACHE_DIR` | `disk_placement.zig:154, 684` | absolute directory for the SSD prefix cache (default under `~/.sushi`); `--prefix-cache-disk` sets a size, not a directory | boot | yes: engine-prefix-cache, tests/CLAUDE, --help |
 
 ## Reads to fix

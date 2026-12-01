@@ -18,6 +18,7 @@ const arch_serve = @import("arch/serve.zig");
 const arch_sched = @import("arch/sched.zig");
 const JobTurn = model_load.JobTurn;
 const Generator = @import("generate.zig").Generator;
+const prefill_job = @import("prefill_job.zig");
 const Tokenizer = @import("tokenizer.zig").Tokenizer;
 const SamplingParams = @import("sampler.zig").SamplingParams;
 
@@ -760,7 +761,7 @@ pub fn serialPricingWidth(ld: *Load, ids: []const u32, n: u32, sampling: Samplin
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     try xfm.resetCache();
-    var gen = try Generator.initPricingWidth(io, a, xfm, &tok, ids, n, sampling, &.{}, options, pricing);
+    var gen = try prefill_job.initPricingWidth(io, a, xfm, &tok, ids, n, sampling, &.{}, options, pricing);
     defer gen.deinit(a);
     var got: std.ArrayList(u32) = .empty;
     errdefer got.deinit(a);

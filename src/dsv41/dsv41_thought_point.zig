@@ -19,7 +19,7 @@ const dsv41_model = @import("dsv41_model.zig");
 const Trunk = transformer_mod.Trunk;
 const ModelConfig = model_mod.ModelConfig;
 const Generator = generate_mod.Generator;
-const mtp_plan = @import("../mtp_plan.zig");
+const decode_constraints = @import("../decode_constraints.zig");
 const testing = std.testing;
 const scheduler_mod = @import("../scheduler.zig");
 const model_load = @import("../model_load.zig");
@@ -238,7 +238,7 @@ pub fn writeDsv41ThoughtPoint(slot: *Slot, gen: *Generator, block: []const u32) 
 
 test "a fired thinking bound keeps a DSpark slot in DSpark ticks, unless the close left it disabled" {
     var forced = [_]u32{7};
-    var tb = mtp_plan.ThinkBound{ .budget = 4, .opener_id = null, .closer_id = 7, .forced = &forced, .in_think = true, .fired = true };
+    var tb = decode_constraints.ThinkBound{ .budget = 4, .opener_id = null, .closer_id = 7, .forced = &forced, .in_think = true, .fired = true };
     var gen: Generator = undefined;
     gen.sampling = .{ .think_bound = &tb };
     gen.think_closed_by_loop = false;

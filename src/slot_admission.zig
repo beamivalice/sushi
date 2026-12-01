@@ -13,6 +13,7 @@ const LoadedModel = model_registry_mod.LoadedModel;
 const prefill_plan = @import("prefill_plan.zig");
 const testing = std.testing;
 const scheduler_mod = @import("scheduler.zig");
+const mtp_policy = @import("mtp_policy.zig");
 const services_mod = @import("scheduler/services.zig");
 const Scheduler = scheduler_mod.Scheduler;
 const Slot = scheduler_mod.Slot;
@@ -174,7 +175,7 @@ pub fn slotExclusiveDecode(slot: *const Slot) bool {
         modelExclusiveDecode(slot.model),
         if (head) |h| h.moduleOwned() else false,
         sched_policy.slotDrivesHead(slot.enable_mtp, slot.enable_drafter, slot.dflash != null),
-        if (slot.legacy_gen) |*g| g.mtpModuleHeadReleased() else false,
+        if (slot.legacy_gen) |*g| mtp_policy.mtpModuleHeadReleased(g) else false,
     );
 }
 

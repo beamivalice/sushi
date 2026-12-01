@@ -8,6 +8,7 @@ const mlx = @import("mlx.zig");
 const trunk = @import("trunk.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const generate_mod = @import("generate.zig");
+const mtp_policy = @import("mtp_policy.zig");
 const drafter_mod = @import("arch/drafter.zig");
 const mtp_mod = @import("mtp.zig");
 const depth_bounds = @import("mtp_depth_bounds.zig");
@@ -2378,14 +2379,14 @@ pub const LoadTransaction = struct {
             entry.mtp = generate_mod.MtpHeadRef.fromModel(xfm_ptr, args.mtp_enabled, self.aux_head);
             // Resolve the auto (0) cap here so every downstream reader of
             // `lm.mtp_depth` (server log lines, slot params) sees the real value.
-            entry.mtp_depth = generate_mod.Generator.resolveMtpDepthCapForProfile(args.mtp_depth, args.mtp_cost_profile);
-            xfm_ptr.spec.mtp_depth_free = generate_mod.Generator.mtpDepthCapFree(args.mtp_depth);
+            entry.mtp_depth = mtp_policy.resolveMtpDepthCapForProfile(args.mtp_depth, args.mtp_cost_profile);
+            xfm_ptr.spec.mtp_depth_free = mtp_policy.mtpDepthCapFree(args.mtp_depth);
             if (self.aux_head) |h| if (arch_load.headDepthCap(self.config, h)) |cap| {
                 entry.mtp_depth = @min(entry.mtp_depth, cap);
                 xfm_ptr.spec.mtp_depth_free = @min(xfm_ptr.spec.mtp_depth_free, cap);
             };
             // A round never drafts past the verify rows that stay byte-identical to serial decode.
-            const verify_drafts = generate_mod.Generator.mtpVerifyDraftsMax(self.config);
+            const verify_drafts = mtp_policy.mtpVerifyDraftsMax(self.config);
             entry.mtp_depth = @min(entry.mtp_depth, verify_drafts);
             xfm_ptr.spec.mtp_depth_free = @min(xfm_ptr.spec.mtp_depth_free, verify_drafts);
             if (entry.mtp != null and !arch_config.fact(self.config, "no_mtp_head")) log.info("[mtp] depth range {d}..{d} ({s})\n", .{
@@ -3270,9 +3271,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // on this thread's stream. ~600-900 ms at boot but the first user request
     // skips a cold path.
     if (params.warmup_eager) {
-        const verify_cap: ?u32 = if (mtp_enabled) generate_mod.Generator.mtpWarmVerifyCap(
+        const verify_cap: ?u32 = if (mtp_enabled) mtp_policy.mtpWarmVerifyCap(
             params.config,
-            generate_mod.Generator.resolveMtpDepthCapForProfile(params.mtp_depth, mtp_cost_profile),
+            mtp_policy.resolveMtpDepthCapForProfile(params.mtp_depth, mtp_cost_profile),
         ) else null;
         try warmLoadWith(sch.io, sch.allocator, params.config, xfm_ptr, verify_cap, txn.aux_head, kv_quant_config, if (txn.pipelines) |*p| p else null);
     }

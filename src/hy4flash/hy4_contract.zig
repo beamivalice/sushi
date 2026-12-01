@@ -4,7 +4,7 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const model_mod = @import("../model.zig");
 const Trunk = @import("../trunk.zig").Trunk;
-const Generator = @import("../generate.zig").Generator;
+const prefill_job = @import("../prefill_job.zig");
 const Tokenizer = @import("../tokenizer.zig").Tokenizer;
 
 pub const fixtures = [_][:0]const u8{ "HY4_BF16_TINY", "HY4_STQ_TINY" };
@@ -107,7 +107,7 @@ fn specRounds(a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, n: u32, sampl
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     try xfm.resetCache();
-    var gen = try Generator.initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, xfm, &tok, ids, n, sampling, &.{}, .{ .drafter_enabled = true });
+    var gen = try prefill_job.initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, xfm, &tok, ids, n, sampling, &.{}, .{ .drafter_enabled = true });
     defer gen.deinit(a);
     gen.drafter_diag = diag;
     var got: std.ArrayList(u32) = .empty;

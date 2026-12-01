@@ -28,9 +28,9 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [qwen4-arch](qwen4-arch.md
 | `src/qwen4/qwen4_drafter.zig` | Flash-Next drafters: in-checkpoint MTP `Head` / `Cache` and `.dflash2` support |
 | `src/dsv41/dsv41_drafter.zig` | DeepSeek-V4.1 drafter seam wrapping DSpark rounds (`dsv41_dspark.zig`) |
 | `src/hy4flash/hy4_drafter.zig` | Hy4-Flash drafter seam wrapping DFly2 block rounds (`hy4_dfly.zig`, `Model.mark` / `rollbackTo`) |
-| `src/spec_types.zig` | what the round, the policy and the drafters share so none imports `generate.zig` or `scheduler.zig`: `RoundOpts`, `EvSeed`, `Kind`, `CommittedArgmax`, `verifyArgmax`, `verifyRows2d`, `isEosId`, `readEnvBool` |
-| `src/mtp_policy.zig` | adaptive serial/MTP, regime, EV plan and cost table, depth caps (`Generator` methods) |
-| `src/mtp_round.zig` | round chain build and dispatch, batched accept graphs, serial ticks, group verify (`Generator` methods) |
+| `src/spec_types.zig` | what the round, the policy, the sampler and the drafters share so none imports `generate.zig` or `scheduler.zig`: `RoundOpts`, `EvSeed`, `Kind`, `MtpEvCosts`, `MtpRoundPlan`, `MtpTrace`, `MtpRegime`, `MtpPriceWindow`, `MtpAdaptive`, `MtpHistStash`, `MtpPreDraft`, `CommittedArgmax`, `verifyArgmax`, `verifyRows2d`, `isEosId`, `readEnvBool` |
+| `src/mtp_policy.zig` | adaptive serial/MTP, regime, EV plan and cost table, depth caps, draft-sampling policy (`mtp_policy.*` free functions over `*Generator`) |
+| `src/mtp_round.zig` | round chain build and dispatch, batched accept graphs, serial ticks, group verify (`mtp_round.*` free functions over `*Generator`) |
 
 ## The drafter seam
 
@@ -87,7 +87,7 @@ Moved to [mimo2-mtp](mimo2-mtp.md).
   invariant; a committed argmax is a `CommittedArgmax` (only `verifyArgmax` builds one, masking reserved ids).
 - A reasoning budget (or loop-recovery close) keeps MTP on for the answer: the forced closer re-seeds the head
   (`mtpResumeAfterForced`: qwen4 head reset; MiMo's three heads take the hole like an adaptive serial block) and the slot
-  ramps back through the serial exit. A round before the bound may emit at most the thought room (`mtp_plan.ThinkBound.room`):
+  ramps back through the serial exit. A round before the bound may emit at most the thought room (`decode_constraints.ThinkBound.room`):
   drafts are capped, the last room token runs serial, so the closer lands where serial decode lands it. Grouped rounds
   take the same per-slot cap (`plannerRowCap`, `capMtpRoundToThinkBound`; room 1 is a plain planner row), and a
   planner-owned slot rejoins the planner after the close instead of the serial ramp. DSpark takes the same cut
@@ -140,7 +140,7 @@ Moved to [mimo2-mtp](mimo2-mtp.md).
   run of their own** (`runPlannerTicks`, model order as the batched path's): a request of another model decoding in the
   same tick, DeepSeek's included, takes none of the Qwen rows' grouping, and each model's work stays in its own turn's cap.
   A price key names a round as `observeGroupRound` records it: its proposal bit is whether the chain keeps its drafts'
-  probabilities (`mtp_round.mtpKeepsDraftProbs`; a served request draws at positions and keeps none), never the draft
+  probabilities (`mtp_policy.mtpKeepsDraftProbs`; a served request draws at positions and keeps none), never the draft
   temperature alone. A key no round writes leaves the planner no price, and it never drafts those rows. Four MTP streams on MCG K3
   aggregate ~85 tok/s; a linear model of the measured verify-row cost predicts ~95-125 with merged verify at depth
   2-3. Measure before any code.

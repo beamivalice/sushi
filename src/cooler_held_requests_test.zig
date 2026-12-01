@@ -21,6 +21,8 @@ const onTheCut = contract.onTheCut;
 const firstAsks = contract.firstAsks;
 const greedy = contract.greedy;
 const Generator = @import("generate.zig").Generator;
+const mtp_round = @import("mtp_round.zig");
+const prefill_job = @import("prefill_job.zig");
 const Tokenizer = @import("tokenizer.zig").Tokenizer;
 const SamplingParams = @import("sampler.zig").SamplingParams;
 const ContractOf = contract.ContractOf;
@@ -902,7 +904,7 @@ test "cooler contract: a cold prompt admitted at its 512-row bill holds no more 
     const held0 = mlx.engine.poolTotal();
     var box: AdmittedBox = .{ .cfg = c, .bits = bits, .avail = bill, .in0 = mlx.engine.poolTotal() - mlx.engine.poolFree() };
     mlx.engine.resetPoolPeak(.process);
-    var gen = try Generator.initPricingWidth(io, a, ld.xfm, &tok, long, n, .{ .temperature = 0.0 }, &.{}, .{
+    var gen = try prefill_job.initPricingWidth(io, a, ld.xfm, &tok, long, n, .{ .temperature = 0.0 }, &.{}, .{
         .pinned_prefill_chunk = picked,
         .adaptive_chunk_width = true,
     }, .{ .ctx = &box, .call = AdmittedBox.call, .confirm = AdmittedBox.confirm });
@@ -1362,7 +1364,7 @@ test "cooler contract: a prefill its caller steps forwards one chunk a step, and
                 var tok = Tokenizer.initEmpty(a);
                 defer tok.deinit();
                 try ld.xfm.resetCache();
-                var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, options);
+                var job = try prefill_job.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, options);
                 defer job.deinit();
                 var more: usize = 0;
                 var at: usize = 0;
@@ -1373,7 +1375,7 @@ test "cooler contract: a prefill its caller steps forwards one chunk a step, and
                 }
                 try testing.expectEqual(job.loop_end, job.pos);
                 try testing.expect(more >= 2);
-                try testing.expectEqual(Generator.PrefillJob.Step.done, try job.step(0));
+                try testing.expectEqual(prefill_job.PrefillJob.Step.done, try job.step(0));
                 var gen = try job.finish();
                 defer gen.deinit(a);
                 var got: std.ArrayList(u32) = .empty;
@@ -1403,9 +1405,9 @@ test "cooler contract: a prefill its caller steps forwards one chunk a step, and
                 const max_was = ld.xfm.config.overrides.prefill_chunk_max;
                 defer ld.xfm.config.overrides.prefill_chunk_max = max_was;
                 ld.xfm.config.overrides.prefill_chunk_max = @intCast(width);
-                var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, abort_opts);
+                var job = try prefill_job.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, abort_opts);
                 defer job.deinit();
-                try testing.expectEqual(Generator.PrefillJob.Step.more, try job.step(0));
+                try testing.expectEqual(prefill_job.PrefillJob.Step.more, try job.step(0));
                 try testing.expect(job.ssm_checkpoints.items.len > 0);
                 job.deinit();
                 job.deinit();
@@ -1429,10 +1431,10 @@ test "cooler contract: a prefill its caller steps forwards one chunk a step, and
                 var tok = Tokenizer.initEmpty(a);
                 defer tok.deinit();
                 try ld.xfm.resetCache();
-                var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, long[0..1], 6, .{ .temperature = 0.0 }, &.{}, options);
+                var job = try prefill_job.PrefillJob.init(io, a, ld.xfm, &tok, long[0..1], 6, .{ .temperature = 0.0 }, &.{}, options);
                 defer job.deinit();
-                try testing.expectEqual(Generator.PrefillJob.Step.done, try job.step(0));
-                try testing.expectEqual(Generator.PrefillJob.Step.done, try job.step(0));
+                try testing.expectEqual(prefill_job.PrefillJob.Step.done, try job.step(0));
+                try testing.expectEqual(prefill_job.PrefillJob.Step.done, try job.step(0));
                 var gen = try job.finish();
                 defer gen.deinit(a);
                 var got: std.ArrayList(u32) = .empty;
@@ -1466,7 +1468,7 @@ test "cooler contract: PrefillJob transitions to .failed on fault-injected error
                 var tok = Tokenizer.initEmpty(a);
                 defer tok.deinit();
                 try ld.xfm.resetCache();
-                var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, options);
+                var job = try prefill_job.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, options);
                 defer job.deinit();
                 mlx.fault.arm(1);
                 defer mlx.fault.disarm();
@@ -1493,7 +1495,7 @@ test "cooler contract: PrefillJob transitions to .failed on fault-injected error
                 var tok = Tokenizer.initEmpty(a);
                 defer tok.deinit();
                 try ld.xfm.resetCache();
-                var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, options);
+                var job = try prefill_job.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, options);
                 defer job.deinit();
                 while (try job.step(0) == .more) {}
                 try testing.expectEqual(.prefix_done, job.phase);
@@ -1565,9 +1567,9 @@ test "cooler contract: PrefillJob cancel_flag salvages checkpoints into cancelle
                 ld.xfm.config.overrides.prefill_chunk_max = @intCast(width);
                 cancel_opts.cancel_flag = &cancelled;
                 cancel_opts.cancelled_checkpoint_sink = &sink;
-                var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, cancel_opts);
+                var job = try prefill_job.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, cancel_opts);
                 defer job.deinit();
-                try testing.expectEqual(Generator.PrefillJob.Step.more, try job.step(0));
+                try testing.expectEqual(prefill_job.PrefillJob.Step.more, try job.step(0));
                 try testing.expect(job.ssm_checkpoints.items.len > 0);
                 const forwarded = job.pos;
                 const cp_count = job.ssm_checkpoints.items.len;
@@ -1604,12 +1606,12 @@ test "cooler contract: PrefillJob cancel_flag salvages checkpoints into cancelle
                 var tok = Tokenizer.initEmpty(a);
                 defer tok.deinit();
                 try ld.xfm.resetCache();
-                var seed = try Generator.initWithOptions(io, a, ld.xfm, &tok, long[0..prefix_n], 1, .{ .temperature = 0.0 }, &.{}, .{
+                var seed = try prefill_job.initWithOptions(io, a, ld.xfm, &tok, long[0..prefix_n], 1, .{ .temperature = 0.0 }, &.{}, .{
                     .pinned_prefill_chunk = 512,
                     .skip_lazy_preforward = true,
                 });
                 seed.deinit(a);
-                var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, long[prefix_n .. prefix_n + tail_n], 6, .{ .temperature = 0.0 }, &.{}, tail_opts);
+                var gen = try prefill_job.initWithOptions(io, a, ld.xfm, &tok, long[prefix_n .. prefix_n + tail_n], 6, .{ .temperature = 0.0 }, &.{}, tail_opts);
                 defer gen.deinit(a);
                 while (try gen.next(a)) |t| try whole_tail.append(a, t);
                 try ld.xfm.resetCache();
@@ -1621,19 +1623,19 @@ test "cooler contract: PrefillJob cancel_flag salvages checkpoints into cancelle
                 var tok = Tokenizer.initEmpty(a);
                 defer tok.deinit();
                 try ld.xfm.resetCache();
-                var seed = try Generator.initWithOptions(io, a, ld.xfm, &tok, long[0..prefix_n], 1, .{ .temperature = 0.0 }, &.{}, .{
+                var seed = try prefill_job.initWithOptions(io, a, ld.xfm, &tok, long[0..prefix_n], 1, .{ .temperature = 0.0 }, &.{}, .{
                     .pinned_prefill_chunk = 512,
                     .skip_lazy_preforward = true,
                 });
                 seed.deinit(a);
-                var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, long[prefix_n .. prefix_n + tail_n], 6, .{ .temperature = 0.0 }, &.{}, tail_opts);
+                var job = try prefill_job.PrefillJob.init(io, a, ld.xfm, &tok, long[prefix_n .. prefix_n + tail_n], 6, .{ .temperature = 0.0 }, &.{}, tail_opts);
                 defer job.deinit();
                 try testing.expectEqual(@as(usize, 0), job.loop_end);
                 try testing.expectEqual(@as(usize, 0), job.final_start);
-                try testing.expectEqual(Generator.PrefillJob.Step.done, try job.step(0));
+                try testing.expectEqual(prefill_job.PrefillJob.Step.done, try job.step(0));
                 try testing.expectEqual(@as(usize, 0), job.n_chunks);
                 try testing.expectEqual(.prefix_done, job.phase);
-                try testing.expectEqual(Generator.PrefillJob.Step.done, try job.step(0));
+                try testing.expectEqual(prefill_job.PrefillJob.Step.done, try job.step(0));
                 var gen = try job.finish();
                 defer gen.deinit(a);
                 var got: std.ArrayList(u32) = .empty;
@@ -1675,9 +1677,9 @@ test "cooler contract: PrefillJob MTP head stepping and mid-prefill abort match 
                 var tok = Tokenizer.initEmpty(a);
                 defer tok.deinit();
                 try ld.xfm.resetCache();
-                var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, mtp_opts);
+                var gen = try prefill_job.initWithOptions(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, mtp_opts);
                 defer gen.deinit(a);
-                while (try gen.nextMtp(a)) |r| {
+                while (try mtp_round.nextMtp(&gen, a)) |r| {
                     defer a.free(r.tokens);
                     try whole.appendSlice(a, r.tokens);
                 }
@@ -1692,7 +1694,7 @@ test "cooler contract: PrefillJob MTP head stepping and mid-prefill abort match 
                 var tok = Tokenizer.initEmpty(a);
                 defer tok.deinit();
                 try ld.xfm.resetCache();
-                var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, mtp_opts);
+                var job = try prefill_job.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, mtp_opts);
                 defer job.deinit();
                 try testing.expect(job.mtp_active);
                 try testing.expect(job.mtp_cache != null);
@@ -1708,7 +1710,7 @@ test "cooler contract: PrefillJob MTP head stepping and mid-prefill abort match 
                 try testing.expect(job.mtp_cache == null);
                 var got: std.ArrayList(u32) = .empty;
                 defer got.deinit(a);
-                while (try gen.nextMtp(a)) |r| {
+                while (try mtp_round.nextMtp(&gen, a)) |r| {
                     defer a.free(r.tokens);
                     try got.appendSlice(a, r.tokens);
                 }
@@ -1724,9 +1726,9 @@ test "cooler contract: PrefillJob MTP head stepping and mid-prefill abort match 
                 var tok = Tokenizer.initEmpty(a);
                 defer tok.deinit();
                 try ld.xfm.resetCache();
-                var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, mtp_opts);
+                var job = try prefill_job.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, mtp_opts);
                 defer job.deinit();
-                try testing.expectEqual(Generator.PrefillJob.Step.more, try job.step(0));
+                try testing.expectEqual(prefill_job.PrefillJob.Step.more, try job.step(0));
                 try testing.expectEqual(job.pos, job.mtp_cache.?.step());
                 job.deinit();
                 try testing.expect(job.mtp_cache == null);
@@ -1741,11 +1743,11 @@ test "cooler contract: PrefillJob MTP head stepping and mid-prefill abort match 
                 var tok = Tokenizer.initEmpty(a);
                 defer tok.deinit();
                 try ld.xfm.resetCache();
-                var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, mtp_opts);
+                var gen = try prefill_job.initWithOptions(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, mtp_opts);
                 defer gen.deinit(a);
                 var after: std.ArrayList(u32) = .empty;
                 defer after.deinit(a);
-                while (try gen.nextMtp(a)) |r| {
+                while (try mtp_round.nextMtp(&gen, a)) |r| {
                     defer a.free(r.tokens);
                     try after.appendSlice(a, r.tokens);
                 }
@@ -1799,7 +1801,7 @@ fn withPrefilled(ld: *Load, ids: []const u32, n: u32, chunk: usize, ctx: anytype
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     try ld.xfm.resetCache();
-    var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, ids, n, .{ .temperature = 0.0 }, &.{}, .{ .pinned_prefill_chunk = chunk });
+    var gen = try prefill_job.initWithOptions(io, a, ld.xfm, &tok, ids, n, .{ .temperature = 0.0 }, &.{}, .{ .pinned_prefill_chunk = chunk });
     defer gen.deinit(a);
     try body(ctx, &gen);
 }
@@ -1836,7 +1838,7 @@ fn prefillHandsChunksBack(comptime Q: type) !void {
         mlx.engine.trim();
         var tok = Tokenizer.initEmpty(a);
         defer tok.deinit();
-        var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, long[0..len], 1, .{ .temperature = 0.0 }, &.{}, .{ .pinned_prefill_chunk = 512, .skip_lazy_preforward = true });
+        var gen = try prefill_job.initWithOptions(io, a, ld.xfm, &tok, long[0..len], 1, .{ .temperature = 0.0 }, &.{}, .{ .pinned_prefill_chunk = 512, .skip_lazy_preforward = true });
         defer gen.deinit(a);
         mlx.engine.close();
         free.* = mlx.engine.stats().pool_free;
@@ -1868,7 +1870,7 @@ fn commitCutHoldsOneBuffer(comptime Q: type) !void {
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     try ld.xfm.resetCache();
-    var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, long, n, .{ .temperature = 0.0 }, &.{}, .{});
+    var gen = try prefill_job.initWithOptions(io, a, ld.xfm, &tok, long, n, .{ .temperature = 0.0 }, &.{}, .{});
     defer gen.deinit(a);
     // The reply is stopped a hundred tokens in: the request reserved its last row (the prompt and all 3,072 asked).
     for (0..100) |_| _ = try gen.next(a);
@@ -1933,12 +1935,12 @@ const BoundRun = struct {
         const turn = arch_handle.turnFor(ld.h, &ld.config);
         defer turn.end();
         defer arch_sched.endRequest(&ld.config);
-        var bound = @import("mtp_plan.zig").ThinkBound{ .budget = budget, .opener_id = null, .closer_id = forced[forced.len - 2], .forced = forced, .in_think = true };
+        var bound = @import("decode_constraints.zig").ThinkBound{ .budget = budget, .opener_id = null, .closer_id = forced[forced.len - 2], .forced = forced, .in_think = true };
         var tok = Tokenizer.initEmpty(a);
         defer tok.deinit();
         try ld.xfm.resetCache();
         const options: Generator.InitOptions = if (mode == .mtp) C.specOptions(ld.xfm, mode.mtp) else .{};
-        var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, prompt, n, .{ .temperature = 0.0, .think_bound = &bound }, &.{}, options);
+        var gen = try prefill_job.initWithOptions(io, a, ld.xfm, &tok, prompt, n, .{ .temperature = 0.0, .think_bound = &bound }, &.{}, options);
         defer gen.deinit(a);
         var out: BoundRun = .{};
         errdefer out.deinit(a);
@@ -1952,7 +1954,7 @@ const BoundRun = struct {
                 try out.tokens.appendSlice(a, r.emitted);
                 if (r.stopped) break;
                 out.logits = try test_support.qwen4ReadF32(a, gen.pending.?.logits, ld.xfm.s);
-                if (!try gen.mtpResumeAfterForced(a)) {
+                if (!try mtp_round.mtpResumeAfterForced(&gen, a)) {
                     gen.spec_disabled_runtime = true;
                     gen.spec_disable_reason = .think_bound;
                 }
@@ -1961,7 +1963,7 @@ const BoundRun = struct {
             if (mode == .mtp and !scheduler.thinkBoundForcesPlain(&gen)) {
                 gen.mtp_group_cap = 0;
                 scheduler.capMtpRoundToThinkBound(&gen);
-                const r = (try gen.nextMtp(a)) orelse break;
+                const r = (try mtp_round.nextMtp(&gen, a)) orelse break;
                 defer a.free(r.tokens);
                 try out.tokens.appendSlice(a, r.tokens);
             } else if (mode == .drained and bound.room() == 1) switch (try gen.drainPipelineForSpec(a)) {
@@ -2120,7 +2122,7 @@ fn greedyOn(ld: *Load, ids: []const u32, n: u32) !std.ArrayList(u32) {
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     try ld.xfm.resetCache();
-    var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, ids, n, .{ .temperature = 0.0 }, &.{}, .{});
+    var gen = try prefill_job.initWithOptions(io, a, ld.xfm, &tok, ids, n, .{ .temperature = 0.0 }, &.{}, .{});
     defer gen.deinit(a);
     var got: std.ArrayList(u32) = .empty;
     errdefer got.deinit(a);

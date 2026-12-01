@@ -1,7 +1,8 @@
 //! Flash-Next MTP cost profiles: the runtime fingerprint of the packs the G17 surfaces were measured on.
 const mtp_mod = @import("../mtp.zig");
 const mtp_policy = @import("../mtp_policy.zig");
-const MtpEvCosts = mtp_policy.MtpEvCosts;
+const spec_types = @import("../spec_types.zig");
+const MtpEvCosts = spec_types.MtpEvCosts;
 const MtpCostProfile = mtp_mod.MtpCostProfile;
 const trunk_mod = @import("../trunk.zig");
 const Trunk = trunk_mod.Trunk;
@@ -347,7 +348,7 @@ pub fn evCosts(profile: MtpCostProfile) ?MtpEvCosts {
 
 test "mtpEvCostsForProfile: G17 profiles are explicit" {
     const generic = mtp_policy.mtpEvCostsForProfile(.generic);
-    try std.testing.expectEqual(mtp_policy.MTP_EV_DEFAULT_COSTS, generic);
+    try std.testing.expectEqual(spec_types.MTP_EV_DEFAULT_COSTS, generic);
 
     const qwen4 = mtp_policy.mtpEvCostsForProfile(.g17_nax_qwen4_q4_gs64);
     try std.testing.expectEqual(MTP_EV_G17_NAX_QWEN4_Q4_GS64_COSTS, qwen4);

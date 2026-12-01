@@ -6,6 +6,8 @@ const model_handle = @import("model_handle.zig");
 const trunk = @import("trunk.zig");
 const spec_types = @import("spec_types.zig");
 const generate = @import("generate.zig");
+const mtp_policy = @import("mtp_policy.zig");
+const mtp_round = @import("mtp_round.zig");
 const dflash_mod = @import("dflash.zig");
 const dflash_policy = @import("dflash_policy.zig");
 const drafter = @import("arch/drafter.zig");
@@ -288,7 +290,7 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
                 // Selector-sampled draft: q is the traced step's own
                 // candidate softmax — exact, no GPU read.
                 const kk = sp.cand_ids.len / @as(usize, m_full);
-                break :blk Generator.specAcceptProb(p_draft, sp.q.?[@as(usize, k) * kk + sp.chosen_idx[k]]);
+                break :blk mtp_round.specAcceptProb(p_draft, sp.q.?[@as(usize, k) * kk + sp.chosen_idx[k]]);
             } else @min(1.0, p_draft);
             const u: f32 = self.prng.random().float(f32);
             if (u >= accept_prob) break;
@@ -335,9 +337,9 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
                 else
                     try sampler.pldOneHotRow(drafts[accepted], vl_shape[2], s);
                 defer _ = mlx.mlx_array_free(q_row);
-                break :blk try sampler.sampleResidual(probs, q_row, self.mtpSamplingDraw(self.sampling), s);
+                break :blk try sampler.sampleResidual(probs, q_row, mtp_round.mtpSamplingDraw(self, self.sampling), s);
             } else {
-                break :blk try sampler.sampleFromProbs(probs, self.mtpSamplingDraw(self.sampling), s);
+                break :blk try sampler.sampleFromProbs(probs, mtp_round.mtpSamplingDraw(self, self.sampling), s);
             }
         } else {
             const argmax_data = try verify_argmax.ids(1 + m);
@@ -434,8 +436,8 @@ pub fn recordDflashRound(
 ) void {
     const epoch_moved = self.epoch_moved;
     self.epoch_moved = false;
-    const wall = if (post_warmup) self.mtpRegimeWallMs(raw_ms) else raw_ms;
-    self.specObserveRound(self.dflash_round_width, wall, @floatFromInt(emitted), post_warmup and emitted > 0 and !epoch_moved, false);
+    const wall = if (post_warmup) mtp_policy.mtpRegimeWallMs(self, raw_ms) else raw_ms;
+    mtp_policy.specObserveRound(self, self.dflash_round_width, wall, @floatFromInt(emitted), post_warmup and emitted > 0 and !epoch_moved, false);
     if (round_committed and self.dflash_round_width > 0 and !epoch_moved) {
         self.dflash_wall_ms += wall;
         self.dflash_gate_window.clean_attempted += 1;
@@ -504,7 +506,7 @@ pub fn cutAcceptedForCommit(
     eos_token_ids: []const u32,
 ) struct { accepted: u32, stop: ?u32 } {
     const budgeted = mtp_plan.capAcceptedForTokenBudget(accepted_in, completion_tokens, max_tokens);
-    const prefix = Generator.mtpStopPrefix(drafts, budgeted, eos_token_ids);
+    const prefix = mtp_round.mtpStopPrefix(drafts, budgeted, eos_token_ids);
     return .{ .accepted = prefix.accepted, .stop = prefix.stop };
 }
 

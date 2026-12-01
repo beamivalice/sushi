@@ -29,6 +29,7 @@ pub const expert_io = @import("expert_io.zig");
 pub const model = @import("model.zig");
 const round_cost_mod = @import("round_cost.zig");
 const generate_mod = @import("generate.zig");
+const prefill_job = @import("prefill_job.zig");
 const model_discovery = @import("model_discovery.zig");
 const model_registry_mod = @import("model_registry.zig");
 const mtp_mod = @import("mtp.zig");
@@ -1396,7 +1397,7 @@ fn runCli(init: std.process.Init) !void {
         if (stream_mode) {
             // Streaming: print tokens as they're generated
             const prefill_start = std.Io.Timestamp.now(io, .awake);
-            var gen = try generate_mod.Generator.init(io, allocator, &xfm, tok, prompt_ids, max_tokens, sampling, eos_slice);
+            var gen = try prefill_job.init(io, allocator, &xfm, tok, prompt_ids, max_tokens, sampling, eos_slice);
             defer gen.deinit(allocator);
 
             const prefill_ns: u64 = @intCast(prefill_start.untilNow(io, .awake).nanoseconds);
@@ -1429,7 +1430,7 @@ fn runCli(init: std.process.Init) !void {
             try stdout_w.print("Generation: {d} tokens, {d:.3} tokens-per-sec\n", .{ completion_tokens, decode_tps });
         } else {
             // Non-streaming: generate all tokens then print
-            const result = try generate_mod.generate(io, allocator, &xfm, tok, prompt_ids, max_tokens, sampling, eos_slice, 0);
+            const result = try prefill_job.generate(io, allocator, &xfm, tok, prompt_ids, max_tokens, sampling, eos_slice, 0);
             defer result.deinit(allocator);
 
             try stdout_w.writeAll("==========\n");

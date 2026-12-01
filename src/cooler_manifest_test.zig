@@ -619,7 +619,7 @@ fn settingProbe(comptime C: type, dir: []const u8, written: std.Io.Dir, comptime
             const turn = arch_handle.turnFor(cooler.h, &cooler.config);
             defer turn.end();
             const policy = @import("mtp_policy.zig");
-            const verify_cap: ?u32 = if (@hasDecl(C, "specTokens")) @min(policy.resolveMtpDepthCapForProfile(0, .generic), @import("generate.zig").Generator.mtpVerifyDraftsMax(&cooler.config)) else null;
+            const verify_cap: ?u32 = if (@hasDecl(C, "specTokens")) @min(policy.resolveMtpDepthCapForProfile(0, .generic), policy.mtpVerifyDraftsMax(&cooler.config)) else null;
             try model_load.warmLoad(io, testing.allocator, &cooler.config, cooler.xfm, verify_cap, null, cooler.xfm.cache.config);
         }
         added = mlx.engine.latePipelines() - late;
@@ -773,7 +773,7 @@ test "cooler contract: a reload of a pack in its own scope skips its served warm
                 const turn = arch_handle.turnFor(cooler.h, &cooler.config);
                 defer turn.end();
                 const policy = @import("mtp_policy.zig");
-                const verify_cap: ?u32 = if (@hasDecl(C, "specTokens")) @min(policy.resolveMtpDepthCapForProfile(0, .generic), @import("generate.zig").Generator.mtpVerifyDraftsMax(&cooler.config)) else null;
+                const verify_cap: ?u32 = if (@hasDecl(C, "specTokens")) @min(policy.resolveMtpDepthCapForProfile(0, .generic), policy.mtpVerifyDraftsMax(&cooler.config)) else null;
                 try model_load.warmLoad(io, a, &cooler.config, cooler.xfm, verify_cap, null, cooler.xfm.cache.config);
             }
             errdefer std.debug.print("the skipped warm left these to its requests:\n{f}", .{mlx.engine.late_names.snapshot()});

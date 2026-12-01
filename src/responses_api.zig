@@ -6,6 +6,7 @@ const request_fields = @import("request_fields.zig");
 const http = @import("http.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const generate_mod = @import("generate.zig");
+const decode_constraints = @import("decode_constraints.zig");
 const chat_mod = @import("chat.zig");
 const reply_tags = @import("reply_tags.zig");
 const tool_syntax = @import("tool_syntax.zig");
@@ -787,7 +788,7 @@ fn handleResponsesInner(
         .frequency_penalty = frequency_penalty,
         .seed = seed,
     };
-    var sc: generate_mod.SchemaConstraint = undefined;
+    var sc: decode_constraints.SchemaConstraint = undefined;
     var sc_init = false;
     defer if (sc_init) sc.deinit();
     if (grammar_schema_val) |sv| {
@@ -917,7 +918,7 @@ fn handleResponsesInner(
 
     const opens_think = promptOpensThink(allocator, tok, prompt_ids);
     const reading = generation_stream.replyReading(tok, sampling);
-    const constrained_proto = generate_mod.payloadRouted(sampling.constraint);
+    const constrained_proto = decode_constraints.payloadRouted(sampling.constraint);
     const dialect: ?tool_syntax.Dialect = if (active_has_tools) try chat_mod.callDialect(allocator, chat_config) else null;
 
     // Streaming bookkeeping. When we live-stream a reasoning, message, or

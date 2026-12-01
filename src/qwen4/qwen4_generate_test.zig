@@ -34,10 +34,12 @@ const generate = @import("../generate.zig");
 const Generator = generate.Generator;
 const mtp_round = @import("../mtp_round.zig");
 const mtp_policy = @import("../mtp_policy.zig");
+const prefill_job = @import("../prefill_job.zig");
+const spec_types = @import("../spec_types.zig");
 const MtpHeadRef = generate.MtpHeadRef;
 const MtpCacheRef = MtpHeadRef.Cache;
 const qwen4_state = @import("qwen4_state.zig");
-const MtpPreDraft = mtp_round.MtpPreDraft;
+const MtpPreDraft = spec_types.MtpPreDraft;
 const MtpRoundOpen = mtp_round.MtpRoundOpen;
 const sharedQwen4TestModel = @import("qwen4_fixture_test.zig").sharedQwen4TestModel;
 
@@ -99,40 +101,40 @@ test "MTP EV seed round-trips on the qwen4 head; a fresh or absent head reads nu
 }
 
 test "Qwen4 mixed MTP cost prior prices the measured width-seven fallback" {
-    const costs = Generator.mtpEvCostsForProfile(.g17_nax_qwen4_mixed_4_8_gs64);
+    const costs = mtp_policy.mtpEvCostsForProfile(.g17_nax_qwen4_mixed_4_8_gs64);
     // The 8k forced-depth echo sweep measures about 5 ms per position
     // through depth 5, then an approximately 8 ms step at depth 6.
     // Width 7 is outside the single-stream verifier's optimized envelope.
-    const optimized = Generator.mtpEvMarginalCost(costs, 5);
-    const fallback = Generator.mtpEvMarginalCost(costs, 6);
+    const optimized = mtp_policy.mtpEvMarginalCost(costs, 5);
+    const fallback = mtp_policy.mtpEvMarginalCost(costs, 6);
     try testing.expect(fallback > 1.4 * optimized);
-    try testing.expect(Generator.mtpEvMarginalCost(costs, 7) < fallback);
+    try testing.expect(mtp_policy.mtpEvMarginalCost(costs, 7) < fallback);
 
     // At this confidence the old smooth ramp picks depth 6. The measured
     // fallback cost makes depth 5 the better cold-start expected rate.
     const acceptance: [6]f32 = @splat(0.97);
-    const plan = Generator.mtpEvPlanFor(&acceptance, 6, costs, 6);
+    const plan = mtp_policy.mtpEvPlanFor(&acceptance, 6, costs, 6);
     try testing.expectEqual(@as(u32, 5), plan.m_lo);
 }
 
 test "mtpEvPlanFor: realistic warmup EMAs stop the generic surface early and never open qwen4 to depth 8" {
-    const p = mtp_policy.MTP_EV_PRIOR;
+    const p = spec_types.MTP_EV_PRIOR;
     const a = [_]f32{ 0.97, 0.89, p, p, p, p, p, p };
 
     // The M1-M4 surface stops at the first expensive ramp position.
-    const generic = Generator.mtpEvPlanFor(&a, 8, mtp_policy.MTP_EV_DEFAULT_COSTS, 3);
+    const generic = mtp_policy.mtpEvPlanFor(&a, 8, spec_types.MTP_EV_DEFAULT_COSTS, 3);
     try testing.expectEqual(@as(u32, 3), generic.m_lo);
     try testing.expect(generic.m_hi < 8);
 
     // qwen4_exp's measured surface has no NAX takeover — a verify row is
     // bytes at every width — so the same base depth stands but the same
     // evidence must NOT extend to depth 8.
-    const qwen4_plan = Generator.mtpEvPlanFor(&a, 8, cost_profile.MTP_EV_G17_NAX_QWEN4_Q4_GS64_COSTS, 3);
+    const qwen4_plan = mtp_policy.mtpEvPlanFor(&a, 8, cost_profile.MTP_EV_G17_NAX_QWEN4_Q4_GS64_COSTS, 3);
     try testing.expectEqual(@as(u32, 3), qwen4_plan.m_lo);
     try testing.expect(qwen4_plan.m_hi < 8);
 
     const cold = [_]f32{ 0.2, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1 };
-    const cold_plan = Generator.mtpEvPlanFor(&cold, 8, cost_profile.MTP_EV_G17_NAX_QWEN4_Q4_GS64_COSTS, 8);
+    const cold_plan = mtp_policy.mtpEvPlanFor(&cold, 8, cost_profile.MTP_EV_G17_NAX_QWEN4_Q4_GS64_COSTS, 8);
     try testing.expectEqual(@as(u32, 1), cold_plan.m_lo);
     try testing.expectEqual(@as(u32, 1), cold_plan.m_hi);
 }
@@ -185,7 +187,6 @@ test "qwen4: the coarse rerank head is READY before any draft has run" {
 test "mtpAdaptiveVoteFor: four real switch events of the qwen4 A/B" {
     // Four switches the v1 controller made on a 62.7k prose prompt where MTP was the faster
     // arm (56.8 vs 51.6 tok/s): the modeled token count ran 12-31% under the cell's own `tok`.
-    const G = Generator;
     const margin = mtp_policy.MTP_ADAPTIVE_MARGIN;
     const Event = struct {
         name: []const u8,
@@ -203,23 +204,23 @@ test "mtpAdaptiveVoteFor: four real switch events of the qwen4 A/B" {
     };
     for (events) |e| {
         try testing.expectEqual(
-            mtp_policy.MtpAdaptiveVote.mtp,
-            G.mtpAdaptiveVoteFor(e.table_ms_tok, e.table_ms_tok, e.serial_ms_tok, margin),
+            spec_types.MtpAdaptiveVote.mtp,
+            mtp_policy.mtpAdaptiveVoteFor(e.table_ms_tok, e.table_ms_tok, e.serial_ms_tok, margin),
         );
         // Must not vote serial on any row; an unfilled window is `.undecided`.
         const win: ?f32 = if (e.window_full) e.window_ms_tok else null;
-        const got = G.mtpAdaptiveVoteFor(e.table_ms_tok, win, e.serial_ms_tok, margin);
+        const got = mtp_policy.mtpAdaptiveVoteFor(e.table_ms_tok, win, e.serial_ms_tok, margin);
         try testing.expect(got != .serial);
         try testing.expectEqual(
-            if (e.window_full) mtp_policy.MtpAdaptiveVote.mtp else mtp_policy.MtpAdaptiveVote.undecided,
+            if (e.window_full) spec_types.MtpAdaptiveVote.mtp else spec_types.MtpAdaptiveVote.undecided,
             got,
         );
     }
     // Rule B ungated reproduces the b1-long2 mistake.
     const b1l2 = events[1];
     try testing.expectEqual(
-        mtp_policy.MtpAdaptiveVote.serial,
-        G.mtpAdaptiveVoteFor(30.0, b1l2.window_ms_tok, b1l2.serial_ms_tok, margin),
+        spec_types.MtpAdaptiveVote.serial,
+        mtp_policy.mtpAdaptiveVoteFor(30.0, b1l2.window_ms_tok, b1l2.serial_ms_tok, margin),
     );
 }
 
@@ -274,7 +275,7 @@ const MtpChainTestSlot = struct {
             a.free(entries);
         }
         const ctx: ForwardCtx = .{ .cache = &slot.cache, .moe_seq_offset = &slot.off, .ssm_entries = entries, .capture_hidden = null, .vision_embeddings = null };
-        slot.gen = try Generator.initWithOptions(io, a, xfm, tok, prompt, 256, .{ .temperature = 0 }, &.{}, .{
+        slot.gen = try prefill_job.initWithOptions(io, a, xfm, tok, prompt, 256, .{ .temperature = 0 }, &.{}, .{
             .ctx = ctx,
             .mtp = MtpHeadRef.of("qwen4", xfm),
             .mtp_enabled = true,
@@ -302,7 +303,7 @@ const MtpChainTestSlot = struct {
         g.spec_cost_solo = false;
         g.mtp_batch_head = true;
         defer g.mtp_batch_head = false;
-        const begun = try g.mtpRoundBegin(a);
+        const begun = try mtp_round.mtpRoundBegin(g, a);
         var open = switch (begun) {
             .open => |o| o,
             .verify => |v| {
@@ -406,11 +407,11 @@ test "Generator rounds preserve acceptance and next-round stashes at N=4" {
                 for (0..n) |i| {
                     const g = &solo[i].?.gen.?;
                     const open = try MtpChainTestSlot.begin(g, a, depth, i % 2 == 1);
-                    ss[i] = try g.mtpRoundContinue(a, open);
-                    try g.mtpRoundVerify(&ss[i].?);
+                    ss[i] = try mtp_round.mtpRoundContinue(g, a, open);
+                    try mtp_round.mtpRoundVerify(g, &ss[i].?);
                 }
                 var opens: [4]mtp_round.MtpRoundOpen = undefined;
-                var chains: [4]mtp_round.MtpPreDraft = undefined;
+                var chains: [4]spec_types.MtpPreDraft = undefined;
                 var owns: [4]bool = @splat(false);
                 var gens: [4]*Generator = undefined;
                 defer for (&chains, owns) |*chain, owned| {
@@ -422,7 +423,7 @@ test "Generator rounds preserve acceptance and next-round stashes at N=4" {
                     chains[i] = opens[i].chain;
                     owns[i] = true;
                 }
-                try Generator.mtpChainBuildBatched(gens[0..n], chains[0..n], 0, depth);
+                try mtp_round.mtpChainBuildBatched(gens[0..n], chains[0..n], 0, depth);
                 var batch_states: [4]?mtp_round.MtpRoundState = @splat(null);
                 defer for (&batch_states) |*state| {
                     if (state.*) |*p| p.deinit(a);
@@ -431,15 +432,15 @@ test "Generator rounds preserve acceptance and next-round stashes at N=4" {
                 for (0..n) |i| {
                     opens[i].chain = chains[i];
                     owns[i] = false;
-                    batch_states[i] = try gens[i].mtpRoundContinue(a, opens[i]);
+                    batch_states[i] = try mtp_round.mtpRoundContinue(gens[i], a, opens[i]);
                     batch_ptrs[i] = &batch_states[i].?;
                 }
                 const grouped_verify = @import("../mtp_group_planner.zig").enabled();
                 if (grouped_verify) {
-                    try Generator.mtpGroupVerify(gens[0..n], batch_ptrs[0..n]);
-                    try Generator.mtpGroupAccept(gens[0..n], batch_ptrs[0..n]);
+                    try mtp_round.mtpGroupVerify(gens[0..n], batch_ptrs[0..n]);
+                    try mtp_round.mtpGroupAccept(gens[0..n], batch_ptrs[0..n]);
                 } else {
-                    for (gens[0..n], batch_ptrs[0..n]) |g, state| try g.mtpRoundVerify(state);
+                    for (gens[0..n], batch_ptrs[0..n]) |g, state| try mtp_round.mtpRoundVerify(g, state);
                 }
                 for (0..n) |i| {
                     const bs = batch_ptrs[i];
@@ -448,9 +449,9 @@ test "Generator rounds preserve acceptance and next-round stashes at N=4" {
                     for (ss[i].?.chain.draft_arrs[0..depth], bs.chain.draft_arrs[0..depth]) |x, y| try MtpChainTestSlot.equal(x, y, xfm.s, "x");
                     try MtpChainTestSlot.equal(ss[i].?.verify_logits, bs.verify_logits, xfm.s, "ss[i].?.verify_logits");
                     const sg = &solo[i].?.gen.?;
-                    results[i] = try sg.mtpRoundFinish(a, &ss[i].?);
+                    results[i] = try mtp_round.mtpRoundFinish(sg, a, &ss[i].?);
                     try testing.expect(results[i] != null);
-                    const result = (try gens[i].mtpRoundFinish(a, bs)) orelse return error.MtpRoundDeclined;
+                    const result = (try mtp_round.mtpRoundFinish(gens[i], a, bs)) orelse return error.MtpRoundDeclined;
                     defer a.free(result.tokens);
                     try testing.expectEqualSlices(u32, results[i].?.tokens, result.tokens);
                     try testing.expectEqual(ss[i].?.retained, bs.retained);
@@ -521,7 +522,7 @@ test "sampled qwen4 chains hand the verify the density each depth drew from (QWE
     for (&prompt, 0..) |*id, i| id.* = @intCast(1 + (i * 7919) % 40000);
 
     const Check = struct {
-        fn chain(c: *const mtp_round.MtpPreDraft, s: mlx.mlx_stream) !void {
+        fn chain(c: *const spec_types.MtpPreDraft, s: mlx.mlx_stream) !void {
             const qs = c.q_probs orelse return error.ExpectedProposalRows;
             try testing.expectEqual(c.m, c.n_qp);
             for (0..c.m) |i| {
@@ -551,17 +552,17 @@ test "sampled qwen4 chains hand the verify the density each depth drew from (QWE
     }
     for (0..2) |_| {
         const g = &slots[0].?.gen.?;
-        var st = try g.mtpRoundContinue(a, try MtpChainTestSlot.begin(g, a, depth, false));
+        var st = try mtp_round.mtpRoundContinue(g, a, try MtpChainTestSlot.begin(g, a, depth, false));
         defer st.deinit(a);
         try Check.chain(&st.chain, xfm.s);
-        try g.mtpRoundVerify(&st);
-        const r = (try g.mtpRoundFinish(a, &st)) orelse return error.MtpRoundDeclined;
+        try mtp_round.mtpRoundVerify(g, &st);
+        const r = (try mtp_round.mtpRoundFinish(g, a, &st)) orelse return error.MtpRoundDeclined;
         a.free(r.tokens);
     }
     for (0..2) |_| {
         var gens: [2]*Generator = undefined;
         var opens: [2]mtp_round.MtpRoundOpen = undefined;
-        var chains: [2]mtp_round.MtpPreDraft = undefined;
+        var chains: [2]spec_types.MtpPreDraft = undefined;
         var owns: [2]bool = @splat(false);
         defer for (&chains, owns) |*c, owned| {
             if (owned) c.deinit(a);
@@ -572,7 +573,7 @@ test "sampled qwen4 chains hand the verify the density each depth drew from (QWE
             chains[i] = opens[i].chain;
             owns[i] = true;
         }
-        try Generator.mtpChainBuildBatched(&gens, &chains, 0, depth);
+        try mtp_round.mtpChainBuildBatched(&gens, &chains, 0, depth);
         var states: [2]?mtp_round.MtpRoundState = @splat(null);
         defer for (&states) |*st| {
             if (st.*) |*v| v.deinit(a);
@@ -581,11 +582,11 @@ test "sampled qwen4 chains hand the verify the density each depth drew from (QWE
         for (0..2) |i| {
             opens[i].chain = chains[i];
             owns[i] = false;
-            states[i] = try gens[i].mtpRoundContinue(a, opens[i]);
+            states[i] = try mtp_round.mtpRoundContinue(gens[i], a, opens[i]);
         }
         for (0..2) |i| {
-            try gens[i].mtpRoundVerify(&states[i].?);
-            const r = (try gens[i].mtpRoundFinish(a, &states[i].?)) orelse return error.MtpRoundDeclined;
+            try mtp_round.mtpRoundVerify(gens[i], &states[i].?);
+            const r = (try mtp_round.mtpRoundFinish(gens[i], a, &states[i].?)) orelse return error.MtpRoundDeclined;
             a.free(r.tokens);
         }
     }
@@ -653,7 +654,7 @@ test "acceptance failure restores every unfinished row after verify returns" {
         slots[i] = try MtpChainTestSlot.init(a, io, xfm, &tok, prompt[0..if (i == 0) @as(usize, 96) else 61], 1);
         const slot = slots[i].?;
         gens[i] = &slot.gen.?;
-        states[i] = try gens[i].mtpRoundContinue(a, try MtpChainTestSlot.begin(gens[i], a, 1, false));
+        states[i] = try mtp_round.mtpRoundContinue(gens[i], a, try MtpChainTestSlot.begin(gens[i], a, 1, false));
         ptrs[i] = &states[i].?;
         before[i] = slot.off;
         for (slot.cache.entries, 0..) |entry, layer| {
@@ -669,11 +670,11 @@ test "acceptance failure restores every unfinished row after verify returns" {
         saved_rows += 1;
     }
     const syncs = kv_cache.deferred_ple_group_syncs;
-    try Generator.mtpGroupVerify(&gens, &ptrs);
+    try mtp_round.mtpGroupVerify(&gens, &ptrs);
     try testing.expectEqual(@as(u64, 1), kv_cache.deferred_ple_group_syncs - syncs);
     for (states) |state| try testing.expect(state.?.verify_rollback != null);
     mlx.fault.arm(1);
-    const result = Generator.mtpGroupAccept(&gens, &ptrs);
+    const result = mtp_round.mtpGroupAccept(&gens, &ptrs);
     mlx.fault.disarm();
     try testing.expect(mlx.fault.didFire());
     try testing.expectError(error.MlxError, result);
@@ -691,11 +692,11 @@ test "acceptance failure restores every unfinished row after verify returns" {
         }
     }
     for (0..2) |i| {
-        states[i] = try gens[i].mtpRoundContinue(a, try MtpChainTestSlot.begin(gens[i], a, 1, false));
+        states[i] = try mtp_round.mtpRoundContinue(gens[i], a, try MtpChainTestSlot.begin(gens[i], a, 1, false));
         ptrs[i] = &states[i].?;
     }
-    try Generator.mtpGroupVerify(&gens, &ptrs);
-    try Generator.mtpGroupAccept(&gens, &ptrs);
+    try mtp_round.mtpGroupVerify(&gens, &ptrs);
+    try mtp_round.mtpGroupAccept(&gens, &ptrs);
     try mlx.check(mlx.mlx_synchronize(xfm.s));
     for (&states, 0..) |*state, i| {
         state.*.?.deinit(a);
@@ -789,17 +790,17 @@ test "plain to prime resumes the same MTP history and next draft as legacy hidde
             gen.mtp_planner_owned = true;
             gen.mtp_planner_width = 2;
             gen.mtp_batch_head = true;
-            const result = (try gen.nextMtp(a)) orelse return error.MissingInitialMtpRound;
+            const result = (try mtp_round.nextMtp(gen, a)) orelse return error.MissingInitialMtpRound;
             a.free(result.tokens);
             try testing.expect(gen.mtp_hist_stash != null);
-            try gen.mtpDetachHead(a, true);
+            try mtp_round.mtpDetachHead(gen, a, true);
         }
     }
     for (0..48) |_| {
         try L11PlainReplay.tick(xfm, &reference, true);
         try L11PlainReplay.tick(xfm, &planned, false);
     }
-    for (planned) |slot| try expectError(error.MtpHiddenStale, slot.gen.?.mtpRoundBegin(a));
+    for (planned) |slot| try expectError(error.MtpHiddenStale, mtp_round.mtpRoundBegin(&slot.gen.?, a));
     try L11PlainReplay.tick(xfm, &reference, true);
     try L11PlainReplay.tick(xfm, &planned, true);
     for (reference, planned) |ref, candidate| {
@@ -813,21 +814,21 @@ test "plain to prime resumes the same MTP history and next draft as legacy hidde
         try testing.expectEqual(rh.meta(), ch.meta());
         try MtpChainTestSlot.equal(rh.entry.aux_state, ch.entry.aux_state, xfm.s, "resumed head keys");
         try MtpChainTestSlot.equal(rh.entry.qsa_pooled, ch.entry.qsa_pooled, xfm.s, "resumed head pool");
-        var rs = try rg.mtpRoundContinue(a, try MtpChainTestSlot.begin(rg, a, 2, false));
+        var rs = try mtp_round.mtpRoundContinue(rg, a, try MtpChainTestSlot.begin(rg, a, 2, false));
         defer rs.deinit(a);
-        var cs = try cg.mtpRoundContinue(a, try MtpChainTestSlot.begin(cg, a, 2, false));
+        var cs = try mtp_round.mtpRoundContinue(cg, a, try MtpChainTestSlot.begin(cg, a, 2, false));
         defer cs.deinit(a);
         for (rs.chain.draft_arrs[0..2], cs.chain.draft_arrs[0..2]) |left, right| {
             try MtpChainTestSlot.equal(left, right, xfm.s, "resumed draft ids");
         }
-        try rg.mtpRoundVerify(&rs);
-        try cg.mtpRoundVerify(&cs);
+        try mtp_round.mtpRoundVerify(rg, &rs);
+        try mtp_round.mtpRoundVerify(cg, &cs);
         try MtpChainTestSlot.equal(rs.verify_logits, cs.verify_logits, xfm.s, "resumed verify logits");
         rg.mtp_batch_head = true;
         cg.mtp_batch_head = true;
-        const rr = (try rg.mtpRoundFinish(a, &rs)) orelse return error.MissingReferenceRound;
+        const rr = (try mtp_round.mtpRoundFinish(rg, a, &rs)) orelse return error.MissingReferenceRound;
         defer a.free(rr.tokens);
-        const cr = (try cg.mtpRoundFinish(a, &cs)) orelse return error.MissingPlannedRound;
+        const cr = (try mtp_round.mtpRoundFinish(cg, a, &cs)) orelse return error.MissingPlannedRound;
         defer a.free(cr.tokens);
         try testing.expectEqualSlices(u32, rr.tokens, cr.tokens);
         try testing.expectEqual(rr.accepted_tokens, cr.accepted_tokens);
@@ -877,12 +878,12 @@ test "cold grouped MTP rounds detach and resume exactly like solo heads" {
     }
     for (0..2) |_| {
         for (solo) |slot| {
-            const result = (try slot.gen.?.nextMtp(a)) orelse return error.MissingSoloRound;
+            const result = (try mtp_round.nextMtp(&slot.gen.?, a)) orelse return error.MissingSoloRound;
             a.free(result.tokens);
         }
         var gens: [2]*Generator = undefined;
         var opens: [2]mtp_round.MtpRoundOpen = undefined;
-        var chains: [2]mtp_round.MtpPreDraft = undefined;
+        var chains: [2]spec_types.MtpPreDraft = undefined;
         var owns: [2]bool = @splat(false);
         defer for (&chains, owns) |*chain, owned| {
             if (owned) chain.deinit(a);
@@ -894,7 +895,7 @@ test "cold grouped MTP rounds detach and resume exactly like solo heads" {
             chains[row] = opens[row].chain;
             owns[row] = true;
         }
-        try Generator.mtpChainBuildBatched(&gens, &chains, 0, 1);
+        try mtp_round.mtpChainBuildBatched(&gens, &chains, 0, 1);
         var states: [2]?mtp_round.MtpRoundState = @splat(null);
         defer for (&states) |*state| {
             if (state.*) |*value| value.deinit(a);
@@ -903,13 +904,13 @@ test "cold grouped MTP rounds detach and resume exactly like solo heads" {
         for (0..2) |row| {
             opens[row].chain = chains[row];
             owns[row] = false;
-            states[row] = try gens[row].mtpRoundContinue(a, opens[row]);
+            states[row] = try mtp_round.mtpRoundContinue(gens[row], a, opens[row]);
             pointers[row] = &states[row].?;
         }
-        try Generator.mtpGroupVerify(&gens, &pointers);
-        try Generator.mtpGroupAccept(&gens, &pointers);
+        try mtp_round.mtpGroupVerify(&gens, &pointers);
+        try mtp_round.mtpGroupAccept(&gens, &pointers);
         for (gens, pointers) |gen, state| {
-            const result = (try gen.mtpRoundFinish(a, state)) orelse return error.MissingGroupedRound;
+            const result = (try mtp_round.mtpRoundFinish(gen, a, state)) orelse return error.MissingGroupedRound;
             a.free(result.tokens);
         }
     }
@@ -917,8 +918,8 @@ test "cold grouped MTP rounds detach and resume exactly like solo heads" {
         const rg = &ref.gen.?;
         const bg = &row.gen.?;
         try testing.expect(bg.mtp_hist_stash.?.off0 > 0);
-        try bg.mtpDetachHead(a, true);
-        try rg.mtpDetachHead(a, true);
+        try mtp_round.mtpDetachHead(bg, a, true);
+        try mtp_round.mtpDetachHead(rg, a, true);
         const rh = rg.mtp_cache.?.as("qwen4").batchState();
         const bh = bg.mtp_cache.?.as("qwen4").batchState();
         try testing.expectEqual(@as(c_int, 1), bh.pos_base);
@@ -927,9 +928,9 @@ test "cold grouped MTP rounds detach and resume exactly like solo heads" {
         try MtpChainTestSlot.equal(rg.last_hidden, bg.last_hidden, xfm.s, "cold head committed hidden");
         try MtpChainTestSlot.equal(rh.entry.aux_state, bh.entry.aux_state, xfm.s, "cold head QSA keys");
         try MtpChainTestSlot.equal(rh.entry.qsa_pooled, bh.entry.qsa_pooled, xfm.s, "cold head QSA pool");
-        const rr = (try rg.nextMtp(a)) orelse return error.MissingSoloResume;
+        const rr = (try mtp_round.nextMtp(rg, a)) orelse return error.MissingSoloResume;
         defer a.free(rr.tokens);
-        const br = (try bg.nextMtp(a)) orelse return error.MissingGroupedResume;
+        const br = (try mtp_round.nextMtp(bg, a)) orelse return error.MissingGroupedResume;
         defer a.free(br.tokens);
         try testing.expectEqualSlices(u32, rr.tokens, br.tokens);
         try testing.expectEqual(rr.accepted_tokens, br.accepted_tokens);
@@ -977,7 +978,7 @@ test "a Qwen round below 8192 KV prices widths by the table's realized tokens an
         .mtp_ev_m_lo_prev = 4,
         .spec_cost_solo = false,
     };
-    const plan = gen.mtpRoundPlan();
+    const plan = mtp_policy.mtpRoundPlan(&gen);
     try testing.expectEqual(@as(u32, 3), plan.m_lo);
     try testing.expect(plan.m_hi > plan.m_lo);
     try testing.expect(plan.tau_ln < 0.0);
@@ -1019,7 +1020,7 @@ test "a Qwen STQ round drafts no wider than the rows its trellis trunk keeps at 
     sushi_exl3.kernels.gemm_nax_failed = true;
     const rows: u32 = @intCast(sushi_exl3.project_rows.rowsMax(.{ .exact = true, .wide = true }));
     try testing.expect(rows < mtp_mod.MAX_DEPTH + 1);
-    const plan = gen.mtpRoundPlan();
+    const plan = mtp_policy.mtpRoundPlan(&gen);
     try testing.expectEqual(rows - 1, plan.m_lo);
     try testing.expectEqual(rows - 1, plan.m_hi);
 }
@@ -1039,7 +1040,7 @@ test "qwen4 thought point: MTP rounds cut at the closer emit the tokens the uncu
     const whole = try MtpChainTestSlot.init(a, io, xfm, &tok, &prompt, 4);
     defer whole.deinit(a);
     while (whole.gen.?.generated_ids.items.len < want) {
-        const round = (try whole.gen.?.nextMtp(a)) orelse return error.MtpRoundDeclined;
+        const round = (try mtp_round.nextMtp(&whole.gen.?, a)) orelse return error.MtpRoundDeclined;
         a.free(round.tokens);
     }
     const reference = whole.gen.?.generated_ids.items;
@@ -1052,7 +1053,7 @@ test "qwen4 thought point: MTP rounds cut at the closer emit the tokens the uncu
     const gen = &cut.gen.?;
     gen.thought_point = .{ .closer = closer, .grid = 1, .min_tokens = 0, .base = prompt.len };
     while (gen.generated_ids.items.len < want) {
-        const round = (try gen.nextMtp(a)) orelse return error.MtpRoundDeclined;
+        const round = (try mtp_round.nextMtp(gen, a)) orelse return error.MtpRoundDeclined;
         a.free(round.tokens);
         // The round that took the point ended on the closer, and the state stands right behind it.
         if (gen.thought_point.?.state == .taken and gen.ssm_checkpoints.items.len == 1 and gen.generated_ids.items.len == at + 1) {
@@ -1137,7 +1138,7 @@ test "qwen4 decode-end point: an MTP finish hands over the state behind the repl
     const whole = try MtpChainTestSlot.init(a, io, xfm, &tok, &prompt, 4);
     defer whole.deinit(a);
     while (whole.gen.?.generated_ids.items.len < want) {
-        const round = (try whole.gen.?.nextMtp(a)) orelse return error.MtpRoundDeclined;
+        const round = (try mtp_round.nextMtp(&whole.gen.?, a)) orelse return error.MtpRoundDeclined;
         a.free(round.tokens);
     }
     const reference = whole.gen.?.generated_ids.items;
@@ -1152,7 +1153,7 @@ test "qwen4 decode-end point: an MTP finish hands over the state behind the repl
     const gen = &spec.gen.?;
     gen.eos_token_ids = &eos;
     gen.end_point_armed = true;
-    while (try gen.nextMtp(a)) |round| a.free(round.tokens);
+    while (try mtp_round.nextMtp(gen, a)) |round| a.free(round.tokens);
     try testing.expectEqual(@as(?u32, eos[0]), gen.stop_token);
     try testing.expectEqualSlices(u32, reference[0..at], gen.generated_ids.items);
     const kept = gen.ssm_checkpoints.items.len;
@@ -1191,13 +1192,13 @@ test "qwen4 decode-end point: an MTP finish hands over the state behind the repl
     sw.eos_token_ids = &eos;
     sw.end_point_armed = true;
     while (sw.next_token_id != eos[0]) {
-        const round = (try sw.nextMtp(a)) orelse return error.MtpRoundDeclined;
+        const round = (try mtp_round.nextMtp(sw, a)) orelse return error.MtpRoundDeclined;
         a.free(round.tokens);
     }
     errdefer std.debug.print("[decode-end] switched: next {d} off {d} generated {d} round_end {?d} stop {?d}\n", .{ sw.next_token_id, switched.off, sw.generated_ids.items.len, sw.trunk_stands_at, sw.stop_token });
     sw.spec_disabled_runtime = true;
     sw.spec_disable_reason = .max_ctx;
-    try testing.expect(try sw.nextMtp(a) == null);
+    try testing.expect(try mtp_round.nextMtp(sw, a) == null);
     try testing.expectEqual(mtp_plan.EndPoint.taken, sw.handOverEndPoint(end, eos[0]));
 
     // Serial decode to the end: its trunk ran past the reply, so no point is taken and the state stays with the slot.
@@ -1207,13 +1208,13 @@ test "qwen4 decode-end point: an MTP finish hands over the state behind the repl
     sg.eos_token_ids = &eos;
     sg.end_point_armed = true;
     for (0..2) |_| {
-        const round = (try sg.nextMtp(a)) orelse return error.MtpRoundDeclined;
+        const round = (try mtp_round.nextMtp(sg, a)) orelse return error.MtpRoundDeclined;
         a.free(round.tokens);
     }
     sg.spec_disabled_runtime = true;
     sg.spec_disable_reason = .max_ctx;
     errdefer std.debug.print("[decode-end] serial: off {d} generated {d} round_end {?d} stop {?d}\n", .{ serial.off, sg.generated_ids.items.len, sg.trunk_stands_at, sg.stop_token });
-    while (try sg.nextMtp(a)) |round| a.free(round.tokens);
+    while (try mtp_round.nextMtp(sg, a)) |round| a.free(round.tokens);
     try testing.expectEqualSlices(u32, reference[0..at], sg.generated_ids.items);
     const serial_kept = sg.ssm_checkpoints.items.len;
     try testing.expectEqual(mtp_plan.EndPoint.serial_finish, sg.handOverEndPoint(end, eos[0]));
@@ -1302,7 +1303,7 @@ test "MTP continuation releases its owned chain when drafting fails" {
         .ph = undefined,
         .round_watch = undefined,
     };
-    try expectError(error.NoMtpHead, gen.mtpRoundContinue(allocator, open));
+    try expectError(error.NoMtpHead, mtp_round.mtpRoundContinue(&gen, allocator, open));
 }
 
 test "PrefillJob.init frees unadopted restored MTP cache on early error or disabled mode" {
@@ -1371,7 +1372,7 @@ test "PrefillJob.init frees unadopted restored MTP cache on early error or disab
         var active_with: usize = 0;
         _ = mlx.mlx_get_active_memory(&active_with);
         try testing.expect(active_with > base_active);
-        try testing.expectError(error.EmptyPrompt, Generator.PrefillJob.init(
+        try testing.expectError(error.EmptyPrompt, prefill_job.PrefillJob.init(
             io,
             a,
             &xfm,
@@ -1391,7 +1392,7 @@ test "PrefillJob.init frees unadopted restored MTP cache on early error or disab
     // (b) PromptTokenOutOfVocab
     {
         const restored = try makeRestored(a, mtp_head, s);
-        try testing.expectError(error.PromptTokenOutOfVocab, Generator.PrefillJob.init(
+        try testing.expectError(error.PromptTokenOutOfVocab, prefill_job.PrefillJob.init(
             io,
             a,
             &xfm,
@@ -1411,7 +1412,7 @@ test "PrefillJob.init frees unadopted restored MTP cache on early error or disab
     // (c) Disabled mode (mtp_enabled = false) on happy path
     {
         const restored = try makeRestored(a, mtp_head, s);
-        var job = try Generator.PrefillJob.init(
+        var job = try prefill_job.PrefillJob.init(
             io,
             a,
             &xfm,
@@ -1433,7 +1434,7 @@ test "PrefillJob.init frees unadopted restored MTP cache on early error or disab
     {
         const restored = try makeRestored(a, mtp_head, s);
         var failing = testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-        try testing.expectError(error.OutOfMemory, Generator.PrefillJob.init(
+        try testing.expectError(error.OutOfMemory, prefill_job.PrefillJob.init(
             io,
             failing.allocator(),
             &xfm,
@@ -1484,7 +1485,7 @@ test "PrefillJob.init reserves Qwen4 MTP head QSA only for its own MTP cache and
     var slot_a = try SpecWarmSlot.init(&xfm, .dense, 1);
     defer slot_a.deinit(a);
     const prompt_short: [16]u32 = @splat(1);
-    var job_a = try Generator.PrefillJob.init(
+    var job_a = try prefill_job.PrefillJob.init(
         io,
         a,
         &xfm,
@@ -1506,7 +1507,7 @@ test "PrefillJob.init reserves Qwen4 MTP head QSA only for its own MTP cache and
     var slot_b = try SpecWarmSlot.init(&xfm, .dense, 1);
     defer slot_b.deinit(a);
     const prompt_long: [64]u32 = @splat(2);
-    var job_b = try Generator.PrefillJob.init(
+    var job_b = try prefill_job.PrefillJob.init(
         io,
         a,
         &xfm,
@@ -1531,7 +1532,7 @@ test "PrefillJob.init reserves Qwen4 MTP head QSA only for its own MTP cache and
     var slot_c = try SpecWarmSlot.init(&xfm, .dense, 1);
     defer slot_c.deinit(a);
     const prompt_tail: [24]u32 = @splat(3);
-    var job_c = try Generator.PrefillJob.init(
+    var job_c = try prefill_job.PrefillJob.init(
         io,
         a,
         &xfm,
@@ -1582,7 +1583,7 @@ test "PrefillJob.init on Qwen4 Cooler keeps another slot MTP head QSA hold intac
             // Slot A: short MTP request.
             var slot_a = try SpecWarmSlot.init(ld.xfm, .dense, 1);
             defer slot_a.deinit(a);
-            var job_a = try Generator.PrefillJob.init(
+            var job_a = try prefill_job.PrefillJob.init(
                 io,
                 a,
                 ld.xfm,
@@ -1602,7 +1603,7 @@ test "PrefillJob.init on Qwen4 Cooler keeps another slot MTP head QSA hold intac
             // Slot B: long non-MTP request must not clobber Slot A's active head QSA hold.
             var slot_b = try SpecWarmSlot.init(ld.xfm, .dense, 1);
             defer slot_b.deinit(a);
-            var job_b = try Generator.PrefillJob.init(
+            var job_b = try prefill_job.PrefillJob.init(
                 io,
                 a,
                 ld.xfm,
@@ -1623,7 +1624,7 @@ test "PrefillJob.init on Qwen4 Cooler keeps another slot MTP head QSA hold intac
             // Slot C: warm MTP request with mtp_position_base = 64.
             var slot_c = try SpecWarmSlot.init(ld.xfm, .dense, 1);
             defer slot_c.deinit(a);
-            var job_c = try Generator.PrefillJob.init(
+            var job_c = try prefill_job.PrefillJob.init(
                 io,
                 a,
                 ld.xfm,
@@ -1680,7 +1681,7 @@ test "qwen4MtpStateNew starts with clean QSA reservation metadata instead of inh
     var slot_a = try SpecWarmSlot.init(&xfm, .dense, 1);
     defer slot_a.deinit(a);
     const prompt_long: [64]u32 = @splat(1);
-    var job_a = try Generator.PrefillJob.init(
+    var job_a = try prefill_job.PrefillJob.init(
         io,
         a,
         &xfm,
@@ -1706,7 +1707,7 @@ test "qwen4MtpStateNew starts with clean QSA reservation metadata instead of inh
     var slot_b = try SpecWarmSlot.init(&xfm, .dense, 1);
     defer slot_b.deinit(a);
     const prompt_short: [16]u32 = @splat(2);
-    var job_b = try Generator.PrefillJob.init(
+    var job_b = try prefill_job.PrefillJob.init(
         io,
         a,
         &xfm,
@@ -1832,7 +1833,7 @@ test "PrefillJob DFlash stepping, mid-prefill abort, and fault unwind (QWEN4_STQ
             defer whole.deinit(a);
             {
                 try ld.xfm.resetCache();
-                var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, prompt, 6, .{ .temperature = 0.0 }, &.{}, dfl_opts);
+                var gen = try prefill_job.initWithOptions(io, a, ld.xfm, &tok, prompt, 6, .{ .temperature = 0.0 }, &.{}, dfl_opts);
                 defer gen.deinit(a);
                 try testing.expectEqual(prompt.len, gen.dflash_ctx.?.absLen());
                 while (try gen.nextDflash(a)) |r| {
@@ -1844,7 +1845,7 @@ test "PrefillJob DFlash stepping, mid-prefill abort, and fault unwind (QWEN4_STQ
             // Full stepped DFlash prefill matches whole prefill and clears capture_layers between chunks.
             {
                 try ld.xfm.resetCache();
-                var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, prompt, 6, .{ .temperature = 0.0 }, &.{}, dfl_opts);
+                var job = try prefill_job.PrefillJob.init(io, a, ld.xfm, &tok, prompt, 6, .{ .temperature = 0.0 }, &.{}, dfl_opts);
                 defer job.deinit();
                 try testing.expect(job.dflash_active);
                 try testing.expect(job.dflash_ctx != null);
@@ -1873,9 +1874,9 @@ test "PrefillJob DFlash stepping, mid-prefill abort, and fault unwind (QWEN4_STQ
             // Mid-prefill DFlash abort frees dflash_ctx and dfl_out_buf cleanly on idempotent deinit().
             {
                 try ld.xfm.resetCache();
-                var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, prompt, 6, .{ .temperature = 0.0 }, &.{}, dfl_opts);
+                var job = try prefill_job.PrefillJob.init(io, a, ld.xfm, &tok, prompt, 6, .{ .temperature = 0.0 }, &.{}, dfl_opts);
                 defer job.deinit();
-                try testing.expectEqual(Generator.PrefillJob.Step.more, try job.step(0));
+                try testing.expectEqual(prefill_job.PrefillJob.Step.more, try job.step(0));
                 try testing.expect(job.ctx.capture_layers == null);
                 try testing.expectEqual(job.pos, job.dflash_ctx.?.absLen());
                 job.deinit();
@@ -1888,7 +1889,7 @@ test "PrefillJob DFlash stepping, mid-prefill abort, and fault unwind (QWEN4_STQ
             // Latching MLX fault inside step() with DFlash active unwinds capture_layers, transitions to .failed, and leaks nothing.
             {
                 try ld.xfm.resetCache();
-                var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, prompt, 6, .{ .temperature = 0.0 }, &.{}, dfl_opts);
+                var job = try prefill_job.PrefillJob.init(io, a, ld.xfm, &tok, prompt, 6, .{ .temperature = 0.0 }, &.{}, dfl_opts);
                 defer job.deinit();
                 mlx.armLatchingFaultForTest(1);
                 defer mlx.armLatchingFaultForTest(0);

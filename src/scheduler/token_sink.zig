@@ -5,7 +5,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const degenerate = @import("../degenerate.zig");
+const decode_constraints = @import("../decode_constraints.zig");
 const generate_mod = @import("../generate.zig");
+const mtp_policy = @import("../mtp_policy.zig");
+const mtp_round = @import("../mtp_round.zig");
+const spec_types = @import("../spec_types.zig");
 const io_util = @import("../io_util.zig");
 const log = @import("../log.zig");
 const model_registry_mod = @import("../model_registry.zig");
@@ -74,10 +78,10 @@ fn swapLoopTrimForTest(next: ?bool) ?bool {
 /// A loop convicted INSIDE an open think block is recoverable once per request: the
 /// bound's early-stop line and closer are committed and the model answers. Anything else
 /// (answer-side loop, a second loop, no room before `max_tokens`) keeps the ordinary cut.
-pub fn loopRecoveryAction(tb: *mtp_plan.ThinkBound, ids: []const u32, completion_tokens: u32, max_tokens: u32, recovered: bool) LoopAction {
+pub fn loopRecoveryAction(tb: *decode_constraints.ThinkBound, ids: []const u32, completion_tokens: u32, max_tokens: u32, recovered: bool) LoopAction {
     tb.observe(ids);
     if (recovered or tb.fired or !tb.in_think) return .cut;
-    if (!generate_mod.forcedBoundaryCanContinue(completion_tokens, max_tokens, tb.forced.len + 1)) return .cut;
+    if (!decode_constraints.forcedBoundaryCanContinue(completion_tokens, max_tokens, tb.forced.len + 1)) return .cut;
     return .close_thought;
 }
 
@@ -165,7 +169,7 @@ pub const Target = struct {
 /// t1 is on the host once an MTP prefill ends; the first round would only stream it after its
 /// verify. An EOS t1 stays with the round, which ends the answer the usual way.
 pub fn handoverToken(mtp: bool, completion_tokens: u32, done: bool, t1: u32, eos: []const u32) ?u32 {
-    if (!mtp or completion_tokens != 0 or done or generate_mod.isEosId(t1, eos)) return null;
+    if (!mtp or completion_tokens != 0 or done or spec_types.isEosId(t1, eos)) return null;
     return t1;
 }
 
@@ -275,7 +279,7 @@ pub fn emitSerialToken(target: *Target, gen: *Generator, tok_opt: ?u32, planner_
         return .{ .finish = finishFromGen(target, gen, "") };
     };
     const lp = gen.takeLastLogprob();
-    gen.observeSerialTick();
+    mtp_policy.observeSerialTick(gen);
     if (Planner.enabled()) {
         if (planner_force_plain) gen.mtp_planner_plain_ticks += 1;
         plannerOutputClock(target, gen);
@@ -345,7 +349,7 @@ const GenGuardOps = struct {
         return gen.drafterResumeAfterForced(allocator);
     }
     fn mtpResumeAfterForced(_: @This(), gen: *Generator, allocator: std.mem.Allocator) !bool {
-        return gen.mtpResumeAfterForced(allocator);
+        return mtp_round.mtpResumeAfterForced(gen, allocator);
     }
 };
 
@@ -407,9 +411,9 @@ fn closeThoughtOnLoopWith(
     thinking: services_mod.ThinkingHooks,
     ops: anytype,
 ) !?GuardOutcome {
-    var lazy: ?mtp_plan.ThinkBound = null;
+    var lazy: ?decode_constraints.ThinkBound = null;
     defer if (lazy) |b| target.allocator.free(b.forced);
-    const tb: *mtp_plan.ThinkBound = gen.sampling.think_bound orelse blk: {
+    const tb: *decode_constraints.ThinkBound = gen.sampling.think_bound orelse blk: {
         const model = target.model orelse return null;
         const tok = model.tokenizer orelse return null;
         lazy = thinking.closeBound(target.allocator, model, tok, target.full_prompt, target.enable_thinking) orelse return null;
@@ -442,7 +446,7 @@ fn thinkBoundTickWith(
         return .spent;
     }
     tb.fired = true;
-    if (!generate_mod.forcedBoundaryCanContinue(gen.completion_tokens, gen.max_tokens, tb.forced.len + 1)) {
+    if (!decode_constraints.forcedBoundaryCanContinue(gen.completion_tokens, gen.max_tokens, tb.forced.len + 1)) {
         log.warn("[think-bound] budget {d} reached with no room to close the thought (max_tokens {d}) req={d}\n", .{ tb.budget, gen.max_tokens, target.request_id });
         return .proceed;
     }
@@ -698,7 +702,7 @@ test "token_sink: constraintPayloadStart span is published strictly before pushT
     var xfm = @import("../test_support.zig").testTrunk("qwen3");
     var gen = testGen(&.{});
     gen.xfm = &xfm;
-    var constraint: generate_mod.Constraint = .{
+    var constraint: decode_constraints.Constraint = .{
         .grammar = undefined,
         .token_bytes = undefined,
         .mask_buf = &.{},
@@ -860,7 +864,7 @@ test "token_sink: loop guard recovery vs cut, constraint activation, and think-b
     // 2. Loop inside open think block recovers via closeThoughtOnLoop when non-hosted.
     {
         const forced = [_]u32{ 99, 100 };
-        var tb: mtp_plan.ThinkBound = .{ .budget = 1000, .opener_id = 10, .closer_id = 100, .forced = &forced, .in_think = true };
+        var tb: decode_constraints.ThinkBound = .{ .budget = 1000, .opener_id = 10, .closer_id = 100, .forced = &forced, .in_think = true };
         var gen = testGen(&.{});
         defer gen.generated_ids.deinit(testing.allocator);
         gen.sampling = .{ .think_bound = &tb };
@@ -886,7 +890,7 @@ test "token_sink: loop guard recovery vs cut, constraint activation, and think-b
     // 3. Hosted tick defers both think-bound close and loop-inside-think recovery without committing forced tokens.
     {
         const forced = [_]u32{ 99, 100 };
-        var tb: mtp_plan.ThinkBound = .{ .budget = 4, .opener_id = 10, .closer_id = 100, .forced = &forced, .in_think = true };
+        var tb: decode_constraints.ThinkBound = .{ .budget = 4, .opener_id = 10, .closer_id = 100, .forced = &forced, .in_think = true };
         var gen = testGen(&.{});
         defer gen.generated_ids.deinit(testing.allocator);
         gen.sampling = .{ .think_bound = &tb };
@@ -923,7 +927,7 @@ test "token_sink: loop guard recovery vs cut, constraint activation, and think-b
         gen.completion_tokens = @intCast(gen.generated_ids.items.len);
         gen.max_tokens = 512;
         var proto = rp_mod.Protocol{ .kind = .bare_think };
-        var constraint: generate_mod.Constraint = .{
+        var constraint: decode_constraints.Constraint = .{
             .grammar = undefined,
             .token_bytes = undefined,
             .mask_buf = &.{},
@@ -949,7 +953,7 @@ test "token_sink: loop guard recovery vs cut, constraint activation, and think-b
         gen.completion_tokens = @intCast(gen.generated_ids.items.len);
         gen.max_tokens = 512;
         var proto = rp_mod.Protocol{ .kind = .bare_think };
-        var constraint: generate_mod.Constraint = .{
+        var constraint: decode_constraints.Constraint = .{
             .grammar = undefined,
             .token_bytes = undefined,
             .mask_buf = &.{},
@@ -969,7 +973,7 @@ test "token_sink: loop guard recovery vs cut, constraint activation, and think-b
     // 6. Think-bound with insufficient room returns `.proceed` and marks `tb.fired` without closing.
     {
         const forced = [_]u32{ 99, 100 };
-        var tb: mtp_plan.ThinkBound = .{ .budget = 4, .opener_id = 10, .closer_id = 100, .forced = &forced, .in_think = true };
+        var tb: decode_constraints.ThinkBound = .{ .budget = 4, .opener_id = 10, .closer_id = 100, .forced = &forced, .in_think = true };
         var gen = testGen(&.{});
         defer gen.generated_ids.deinit(testing.allocator);
         gen.sampling = .{ .think_bound = &tb };
@@ -1010,7 +1014,7 @@ test "token_sink: closeThoughtOnLoopWith lazily initializes think_bound via Thin
             t: *const tokenizer_mod.Tokenizer,
             p: []const u32,
             enable_thinking: bool,
-        ) ?mtp_plan.ThinkBound {
+        ) ?decode_constraints.ThinkBound {
             if (model != expected_model.? or t != expected_tok.?) return null;
             if (!std.mem.eql(u32, p, expected_prompt) or !enable_thinking) return null;
             calls += 1;
@@ -1028,7 +1032,7 @@ test "token_sink: closeThoughtOnLoopWith lazily initializes think_bound via Thin
     gen.max_tokens = 512;
     for (0..50) |_| try gen.generated_ids.appendSlice(testing.allocator, &.{ 7, 8, 9 });
     gen.completion_tokens = @intCast(gen.generated_ids.items.len);
-    try testing.expectEqual(@as(?*mtp_plan.ThinkBound, null), gen.sampling.think_bound);
+    try testing.expectEqual(@as(?*decode_constraints.ThinkBound, null), gen.sampling.think_bound);
 
     var fix = SinkFixture{
         .allocator = testing.allocator,
@@ -1051,7 +1055,7 @@ test "token_sink: closeThoughtOnLoopWith lazily initializes think_bound via Thin
     try testing.expectEqual(mtp_plan.SpecDisableReason.think_bound, gen.spec_disable_reason);
     try testing.expectEqualSlices(u32, &.{ 99, 100 }, fix.tokens.items);
     try testing.expect(!fix.was_pad_only);
-    try testing.expectEqual(@as(?*mtp_plan.ThinkBound, null), gen.sampling.think_bound);
+    try testing.expectEqual(@as(?*decode_constraints.ThinkBound, null), gen.sampling.think_bound);
 }
 
 test "token_sink: loopTrimEnabled initializes atomically across concurrent callers" {

@@ -469,13 +469,13 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
     - A request that leaves between two units ends its restore with the state empty (`SlotPrefill.reset`).
   - **A unit that fails leaves the prefill as before its first unit** (`SlotPrefill.reset`, called by name: an
     `errdefer` does not run for an error that leaves a block as a value). The QSA-gap retry depends on it.
-  - **A prefill is a resumable job** (`Generator.PrefillJob`): `init` takes ownership of any restored MTP/DFlash cache at
+  - **A prefill is a resumable job** (`prefill_job.PrefillJob`): `init` takes ownership of any restored MTP/DFlash cache at
     entry (freeing unadopted handles on error or disabled mode), reserves and plans, each `step(cap)` forwards
     one chunk of the prefix and says `.more` or `.done`, `finish` forwards the final span and makes the Generator,
     any error in `step` or `finish` moves `phase` to `.failed`, and `deinit` is idempotent from any phase and frees
     what the job still holds. A step calls nobody: its owner prices the next chunk's width right
     before the step (`repriceWidth` then `confirmWiden`), once whatever ran since the last chunk (ticks, other
-    prefills' rows) has allocated, and passes the cap. `Generator.initWithOptions` is that loop run to its end at
+    prefills' rows) has allocated, and passes the cap. `prefill_job.initWithOptions` is that loop run to its end at
     the admitted width, and `scheduler.runPrefill` is one request's prefill run whole with the loop's ticks between
     its units (harnesses).
   - **A media encode is a cursor too** (`vision_queue.MediaEncode`, `EncodeRun`): a step is one image or one frame
@@ -543,7 +543,7 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   `syncParked`), latching `Slot.state_released`, and entering `ExecPhase.terminated` so `cleanupSlot` never
   double-releases, rather than waiting for its connection thread to call `complete()`: an errored request's reserve once
   held 11 GB.
-- `src/generate.zig`: generation, `commitForcedTokens`; `src/mtp_policy.zig` / `src/mtp_round.zig`: MTP policy and rounds; `src/sampler.zig`: sampling;
+- `src/generate.zig`: generation, `commitForcedTokens`; `src/prefill_job.zig`: resumable `PrefillJob` and `initWithOptions`/`generate`; `src/decode_constraints.zig`: MLX-free `Constraint`, `SchemaConstraint`, `CallForce`, `ThinkBound`; `src/mtp_policy.zig` / `src/mtp_round.zig`: MTP policy and rounds; `src/sampler.zig`: sampling;
   `src/prefill_plan.zig`: prefill chunking; `src/degenerate.zig`: `StallClock`, loop-stop tiers. `src/tokenize_cache.zig`: per-LoadedModel LRU of rendered+encoded prompts, a hit matched by the key's bytes, never its hash alone; `src/segment_cache.zig`: per-model token ids of prompt segments.
 
 ## sushibar

@@ -11,6 +11,7 @@ const arch_handle = @import("../arch/handle.zig");
 const cache_stats = @import("../cache_stats.zig");
 const dflash_mod = @import("../dflash.zig");
 const generate_mod = @import("../generate.zig");
+const prefill_job = @import("../prefill_job.zig");
 const io_util = @import("../io_util.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const log = @import("../log.zig");
@@ -245,7 +246,7 @@ pub fn SlotPrefillFor(comptime RestoreTarget: type, comptime MediaEncode: type) 
         write_through_on: bool = false,
         write_through: prefix_ops.OpaqueWriteThroughCtx,
         width: ChunkWidthCtx,
-        job: ?Generator.PrefillJob = null,
+        job: ?prefill_job.PrefillJob = null,
 
         pub fn of(sch: anytype, slot: anytype) !*Self {
             if (slot.prefillDriver()) |sp| return sp;
@@ -720,7 +721,7 @@ fn prefillProgressWake(comptime SlotType: type) *const fn (*anyopaque) void {
 }
 
 /// Before the first chunk: runs the eviction-to-admit pass, picks chunk width and checkpoints,
-/// donates any checkout, and initializes `Generator.PrefillJob`.
+/// donates any checkout, and initializes `prefill_job.PrefillJob`.
 pub fn prefillPlan(sch: anytype, slot: anytype, sp: anytype, comptime ops: anytype) !void {
     const SlotType = std.meta.Child(@TypeOf(slot));
     const observe = sp.observed;
@@ -907,7 +908,7 @@ pub fn prefillPlan(sch: anytype, slot: anytype, sp: anytype, comptime ops: anyty
     const pricing = sp.pricing();
     sp.cp_stride = cp_stride;
     sp.write_through_on = write_through_on;
-    sp.job = try Generator.PrefillJob.init(
+    sp.job = try prefill_job.PrefillJob.init(
         sch.io,
         slot.allocator,
         xfm_ptr,

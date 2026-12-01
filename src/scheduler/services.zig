@@ -3,6 +3,7 @@ const chat = @import("../chat.zig");
 const log = @import("../log.zig");
 const model_mod = @import("../model.zig");
 const model_registry = @import("../model_registry.zig");
+const decode_constraints = @import("../decode_constraints.zig");
 const mtp_plan = @import("../mtp_plan.zig");
 const settings_resolve = @import("../settings_resolve.zig");
 const tokenizer_mod = @import("../tokenizer.zig");
@@ -166,7 +167,7 @@ pub const LoopCloseBoundFn = *const fn (
     tok: *const tokenizer_mod.Tokenizer,
     prompt_ids: []const u32,
     enable_thinking: bool,
-) ?mtp_plan.ThinkBound;
+) ?decode_constraints.ThinkBound;
 
 pub const NoteActivityFn = *const fn () void;
 
@@ -258,7 +259,7 @@ pub const ThinkingHooks = struct {
         tok: *const tokenizer_mod.Tokenizer,
         prompt: []const u32,
         enable_thinking: bool,
-    ) ?mtp_plan.ThinkBound {
+    ) ?decode_constraints.ThinkBound {
         if (self.loop_close_bound) |f| return f(alloc, model, tok, prompt, enable_thinking);
         return null;
     }

@@ -11,6 +11,8 @@ const arch_sched = @import("arch/sched.zig");
 const arch_cooler = @import("arch/cooler.zig");
 const prefill_plan = @import("prefill_plan.zig");
 const Generator = @import("generate.zig").Generator;
+const mtp_round = @import("mtp_round.zig");
+const prefill_job = @import("prefill_job.zig");
 const Tokenizer = @import("tokenizer.zig").Tokenizer;
 const SamplingParams = @import("sampler.zig").SamplingParams;
 const io = std.Io.Threaded.global_single_threaded.io();
@@ -210,9 +212,9 @@ fn headPrefillWithinStorage(comptime Q: type, dir: []const u8) !void {
         generate.held_between_chunks_for_test = 0;
         var opts = Q.specOptions(ld.xfm, 0);
         opts.pinned_prefill_chunk = chunk;
-        var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, long, 1, .{ .temperature = 0.0 }, &.{}, opts);
+        var gen = try prefill_job.initWithOptions(io, a, ld.xfm, &tok, long, 1, .{ .temperature = 0.0 }, &.{}, opts);
         defer gen.deinit(a);
-        if (try gen.nextMtp(a)) |r| a.free(r.tokens);
+        if (try mtp_round.nextMtp(&gen, a)) |r| a.free(r.tokens);
         held[k] = generate.held_between_chunks_for_test -| active0;
     }
     const grew = held[1] -| held[0];
@@ -1791,11 +1793,11 @@ fn requestWithinBillOn(comptime Q: type, dir: []const u8) !bool {
         var mlx0: usize = 0;
         _ = mlx.mlx_get_active_memory(&mlx0);
         _ = mlx.mlx_reset_peak_memory();
-        var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, long, n, .{ .temperature = 0.0 }, &.{}, if (spec) Q.specOptions(ld.xfm, 0) else .{});
+        var gen = try prefill_job.initWithOptions(io, a, ld.xfm, &tok, long, n, .{ .temperature = 0.0 }, &.{}, if (spec) Q.specOptions(ld.xfm, 0) else .{});
         defer gen.deinit(a);
         var emitted: u32 = 0;
         if (spec) {
-            while (try gen.nextMtp(a)) |r| {
+            while (try mtp_round.nextMtp(&gen, a)) |r| {
                 emitted += @intCast(r.tokens.len);
                 a.free(r.tokens);
                 if (emitted >= 8) break;
@@ -1852,10 +1854,10 @@ test "cooler contract: a Cooler request's bill is its larger phase, the prefill'
         var tok = Tokenizer.initEmpty(a);
         defer tok.deinit();
         try resetQwenHeld(ld);
-        var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, prompt, 8, .{ .temperature = 0.0 }, &.{}, if (spec) Q.specOptions(ld.xfm, 0) else .{});
+        var gen = try prefill_job.initWithOptions(io, a, ld.xfm, &tok, prompt, 8, .{ .temperature = 0.0 }, &.{}, if (spec) Q.specOptions(ld.xfm, 0) else .{});
         defer gen.deinit(a);
         if (spec) {
-            while (try gen.nextMtp(a)) |r| a.free(r.tokens);
+            while (try mtp_round.nextMtp(&gen, a)) |r| a.free(r.tokens);
         } else while (try gen.next(a) != null) {}
     }
     // A reply that regrows the cache from a prompt under the reservation, a short prompt, a long one with a short reply, and one so
@@ -1880,7 +1882,7 @@ test "cooler contract: a Cooler request's bill is its larger phase, the prefill'
         mlx.engine.trim();
         const held0 = mlx.engine.poolTotal();
         mlx.engine.resetPoolPeak(.process);
-        var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, prompt, req.n, .{ .temperature = 0.0 }, &.{}, if (spec) Q.specOptions(ld.xfm, 0) else .{});
+        var gen = try prefill_job.initWithOptions(io, a, ld.xfm, &tok, prompt, req.n, .{ .temperature = 0.0 }, &.{}, if (spec) Q.specOptions(ld.xfm, 0) else .{});
         defer gen.deinit(a);
         mlx.engine.close();
         const prefill_peak = mlx.engine.poolHeldPeak(.process) -| held0;
@@ -1898,7 +1900,7 @@ test "cooler contract: a Cooler request's bill is its larger phase, the prefill'
         var decode_peak: u64 = 0;
         var decode_inuse: u64 = 0;
         if (spec) {
-            while (try gen.nextMtp(a)) |r| a.free(r.tokens);
+            while (try mtp_round.nextMtp(&gen, a)) |r| a.free(r.tokens);
             mlx.engine.close();
             decode_peak = mlx.engine.poolHeldPeak(.process) -| held0;
             decode_inuse = mlx.engine.poolPeak(.process) -| held0;
@@ -1988,7 +1990,7 @@ test "cooler contract: a commit hands its checkpoint the QSA history's own rows,
         try resetQwenHeld(ld);
         var opts = if (spec) Q.specOptions(ld.xfm, 0) else Generator.InitOptions{};
         opts.ssm_checkpoint_stride = 256;
-        var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, prompt, req.n, .{ .temperature = 0.0 }, &.{}, opts);
+        var gen = try prefill_job.initWithOptions(io, a, ld.xfm, &tok, prompt, req.n, .{ .temperature = 0.0 }, &.{}, opts);
         defer gen.deinit(a);
         try testing.expect(gen.ssm_checkpoints.items.len > 0);
         const cp = &gen.ssm_checkpoints.items[gen.ssm_checkpoints.items.len - 1];
@@ -2281,10 +2283,10 @@ test "cooler contract: a speculative request whose reply ends at a cache step gr
             var tok = Tokenizer.initEmpty(a);
             defer tok.deinit();
             try resetQwenHeld(ld);
-            var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, prompt, n, .{ .temperature = 0.0 }, &.{}, Q.specOptions(ld.xfm, 6));
+            var gen = try prefill_job.initWithOptions(io, a, ld.xfm, &tok, prompt, n, .{ .temperature = 0.0 }, &.{}, Q.specOptions(ld.xfm, 6));
             defer gen.deinit(a);
             var head: usize = 0;
-            while (try gen.nextMtp(a)) |r| {
+            while (try mtp_round.nextMtp(&gen, a)) |r| {
                 a.free(r.tokens);
                 if (gen.mtp_cache) |*mc| mc.activate();
                 head = @max(head, Q.headCacheTokens(ld.xfm));
@@ -2334,7 +2336,7 @@ test "cooler contract: a speculative request's growth commit, less its resident 
             var tok = Tokenizer.initEmpty(a);
             defer tok.deinit();
             try resetQwenHeld(ld);
-            var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, prompt, n, .{ .temperature = 0.0 }, &.{}, Q.specOptions(ld.xfm, 6));
+            var gen = try prefill_job.initWithOptions(io, a, ld.xfm, &tok, prompt, n, .{ .temperature = 0.0 }, &.{}, Q.specOptions(ld.xfm, 6));
             defer gen.deinit(a);
             // At each round's end: what admission holds outstanding (the slot side reads the trunk's KV as resident), and
             // everything the request's storage holds.
@@ -2344,7 +2346,7 @@ test "cooler contract: a speculative request's growth commit, less its resident 
                 if (gen.mtp_cache) |*mc| mc.activate();
                 const trunk_kv = ld.xfm.cache.residentBytes();
                 try points.append(a, .{ outstandingGrowth(commit, trunk_kv), trunk_kv + Q.stateHeldBytes(ld.xfm) });
-                const r = try gen.nextMtp(a) orelse break;
+                const r = try mtp_round.nextMtp(&gen, a) orelse break;
                 a.free(r.tokens);
             }
             var peak: u64 = 0;
@@ -2396,7 +2398,7 @@ fn oneTokenRequestHeld(comptime Q: type, cooler: bool) !void {
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     try resetQwenHeld(ld);
-    var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, &one, n, .{ .temperature = 0.0 }, &.{}, .{});
+    var gen = try prefill_job.initWithOptions(io, a, ld.xfm, &tok, &one, n, .{ .temperature = 0.0 }, &.{}, .{});
     defer gen.deinit(a);
     var steps: usize = 0;
     while (try gen.next(a)) |_| steps += 1;

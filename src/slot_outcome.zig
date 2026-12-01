@@ -3,6 +3,8 @@ const arch_handle = @import("arch/handle.zig");
 const sched_policy = @import("sched_policy.zig");
 const mlx = @import("mlx.zig");
 const generate_mod = @import("generate.zig");
+const spec_types = @import("spec_types.zig");
+const mtp_policy = @import("mtp_policy.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
 const metrics_mod = @import("metrics.zig");
 const request_log = @import("request_log.zig");
@@ -111,9 +113,9 @@ fn formatStop(out: []u8, line: StopLine) []const u8 {
 /// An EOS ends the turn by itself; a `tool_choice: "none"` call opener joins `eos` outside the
 /// model's own EOS set; token 0 ends the turn only as the third pad in a row.
 fn stopKind(token: u32, eos: []const u32, model_eos: ?[]const u32) []const u8 {
-    if (!generate_mod.isEosId(token, eos)) return "pad-run";
+    if (!spec_types.isEosId(token, eos)) return "pad-run";
     if (model_eos) |meos| {
-        if (!generate_mod.isEosId(token, meos)) return "tool-choice-none";
+        if (!spec_types.isEosId(token, meos)) return "tool-choice-none";
     }
     return "eos";
 }
@@ -377,7 +379,7 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
         // wiring it only beside generate.zig's own logSpecStats() calls (the
         // legacy/CLI path) makes it dead on every served request.
         g.logArchMeters();
-        g.persistRoundCost();
+        mtp_policy.persistRoundCost(g);
     }
     const latched: ?[]const u8 = mlx.peekErrorName();
     if (latched) |name| {

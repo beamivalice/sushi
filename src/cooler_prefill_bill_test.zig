@@ -88,7 +88,7 @@ fn checkpointsTakenAndBilled(ld: *Load, dir: []const u8, ids: []const u32, launc
     var tok = @import("tokenizer.zig").Tokenizer.initEmpty(a);
     defer tok.deinit();
     try ld.xfm.resetCache();
-    var gen = try @import("generate.zig").Generator.initWithOptions(io, a, ld.xfm, &tok, &long, 1, .{ .temperature = 0.0 }, &.{}, .{
+    var gen = try @import("prefill_job.zig").initWithOptions(io, a, ld.xfm, &tok, &long, 1, .{ .temperature = 0.0 }, &.{}, .{
         .ssm_checkpoint_stride = walk,
         .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
     });

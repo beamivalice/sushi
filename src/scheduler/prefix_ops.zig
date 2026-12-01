@@ -9,7 +9,7 @@ const testing = std.testing;
 const arch_handle = @import("../arch/handle.zig");
 const cache_stats = @import("../cache_stats.zig");
 const cooler_side = @import("../cooler_side.zig");
-const generate_mod = @import("../generate.zig");
+const spec_types = @import("../spec_types.zig");
 const log = @import("../log.zig");
 const mlx = @import("../mlx.zig");
 const model_mod = @import("../model.zig");
@@ -243,7 +243,7 @@ pub fn replyReRendered(slot: anytype, generated: []const u32) bool {
 pub fn takeDecodeEndPoint(slot: anytype, gen: anytype) ?mtp_plan.EndPoint {
     if (!gen.end_point_armed) return null;
     const stop = gen.stop_token orelse return .not_eos;
-    if (slotIsCancelled(slot) or !generate_mod.isEosId(stop, slot.eos_token_ids)) return .not_eos;
+    if (slotIsCancelled(slot) or !spec_types.isEosId(stop, slot.eos_token_ids)) return .not_eos;
     const generated = gen.generated_ids.items;
     if (generated.len == 0) return .not_eos;
     if (!replyReRendered(slot, generated)) return .edges;
@@ -378,7 +378,7 @@ pub fn commitSlotIfApplicable(sch: anytype, slot: anytype, comptime ops: anytype
     }
     const mtp_commit: ?prefix_cache_mod.DflashCommit = blk: {
         const mc = if (gen_ptr.mtp_cache) |*m| m else break :blk null;
-        if (gen_ptr.mtpModuleHeadReleased()) break :blk null;
+        if (gen_ptr.mtp_head_released) break :blk null;
         const committed = gen_ptr.mtpCommittedHistoryLen();
         if (committed == 0) break :blk null;
         mc.truncate(committed, arch_handle.trunk(slot.model.handle.?).s) catch |err| {
@@ -698,6 +698,7 @@ const StubGen = struct {
     mtp_cache: ?StubMtp = null,
     mtp_position_base: usize = 0,
     dflash_ctx: ?StubDflash = null,
+    mtp_head_released: bool = false,
 
     pub fn dropPending(self: *@This()) void {
         self.dropped_pending += 1;
@@ -709,9 +710,6 @@ const StubGen = struct {
     pub fn dropThoughtPoint(_: *@This()) void {}
     pub fn takeSsmCheckpoints(_: *@This()) []trunk.SSMCheckpoint {
         return &.{};
-    }
-    pub fn mtpModuleHeadReleased(_: *const @This()) bool {
-        return false;
     }
     pub fn mtpCommittedHistoryLen(_: *const @This()) usize {
         return 0;

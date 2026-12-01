@@ -30,15 +30,19 @@ const nextChunkEnd = prefill_plan.nextChunkEnd;
 const ssmSnapshotBackoff = prefill_plan.ssmSnapshotBackoff;
 const sampler = @import("../sampler.zig");
 const SamplingParams = sampler.SamplingParams;
+const decode_constraints = @import("../decode_constraints.zig");
+const mtp_round = @import("../mtp_round.zig");
+const prefill_job = @import("../prefill_job.zig");
+const spec_types = @import("../spec_types.zig");
 const generate = @import("../generate.zig");
-const CallForce = generate.CallForce;
+const CallForce = decode_constraints.CallForce;
 const Generator = generate.Generator;
 const dflash_mod = @import("../dflash.zig");
 const io_util = @import("../io_util.zig");
 const log = @import("../log.zig");
 const DrafterStepResult = Generator.DrafterStepResult;
 const ForwardCtx = trunk_mod.ForwardCtx;
-const isEosId = generate.isEosId;
+const isEosId = spec_types.isEosId;
 const tokenStops = generate.tokenStops;
 
 /// `nextChunkEnd` for a GLM prefill, whose checkpoint grid must be hit exactly: the tail merge never
@@ -272,7 +276,7 @@ pub const glm_lookup_drafts = 3;
 /// assistant's tree.
 pub fn glmLookupChain(self: *Generator, allocator: std.mem.Allocator) !?@import("glm5_dflash.zig").Proposal {
     if (self.opts.lookup_disabled or isEosId(self.next_token_id, self.eos_token_ids)) return null;
-    const got = (try self.mtpLookupIndex(allocator)).match(self.next_token_id, glm_lookup_drafts);
+    const got = (try mtp_round.mtpLookupIndex(self, allocator)).match(self.next_token_id, glm_lookup_drafts);
     const chain = glmLookupProposal(got, self.next_token_id, self.max_tokens -| self.completion_tokens) orelse return null;
     if (self.native_lookup.rounds == 0) log.info("[glm-dflash] lookup chain engaged: {d} drafts, suffix {d}\n", .{ glm_lookup_drafts, got.?.suffix });
     return chain;
@@ -398,37 +402,35 @@ test "a penalty keeps DFlash and the drafter off but not MTP" {
 }
 
 test "Generator.dflashGateShouldDisable: a serial price decides by ms per token, the ladder break-even decides without one" {
-    const G = Generator;
     const w = DFLASH_GATE_WARMUP;
     const round_ms: f64 = 30.6; // a 4-row round, Sushi-2.6bpw M5 Max
     // Never decided before the warmup rounds.
-    try testing.expect(!G.dflashGateShouldDisable(w - 1, 0, round_ms * @as(f64, @floatFromInt(w - 1)), 4.0, 13.3));
+    try testing.expect(!dflash_policy.dflashGateShouldDisable(w - 1, 0, round_ms * @as(f64, @floatFromInt(w - 1)), 4.0, 13.3));
     // Against a 13.3 ms serial token: one accepted draft per round costs 15.3 ms per token and loses,
     // one and a half costs 12.2 and wins.
-    try testing.expect(G.dflashGateShouldDisable(w, w, round_ms * @as(f64, @floatFromInt(w)), 4.0, 13.3));
-    try testing.expect(!G.dflashGateShouldDisable(w, w + w / 2, round_ms * @as(f64, @floatFromInt(w)), 4.0, 13.3));
+    try testing.expect(dflash_policy.dflashGateShouldDisable(w, w, round_ms * @as(f64, @floatFromInt(w)), 4.0, 13.3));
+    try testing.expect(!dflash_policy.dflashGateShouldDisable(w, w + w / 2, round_ms * @as(f64, @floatFromInt(w)), 4.0, 13.3));
     // A slower serial token (a larger pack) keeps rounds the 13.3 ms one would drop.
-    try testing.expect(!G.dflashGateShouldDisable(w, w, round_ms * @as(f64, @floatFromInt(w)), 4.0, 20.0));
+    try testing.expect(!dflash_policy.dflashGateShouldDisable(w, w, round_ms * @as(f64, @floatFromInt(w)), 4.0, 20.0));
     // No serial sample: the ladder's break-even yield, 0.69 accepted drafts at 4 rows.
-    try testing.expectApproxEqAbs(@as(f32, 0.69), G.dflashBreakEvenAccepted(4.0), 0.01);
-    try testing.expect(G.dflashGateShouldDisable(w, w / 2, 0, 4.0, null));
-    try testing.expect(!G.dflashGateShouldDisable(w, w * 9 / 10, 0, 4.0, null));
+    try testing.expectApproxEqAbs(@as(f32, 0.69), dflash_policy.dflashBreakEvenAccepted(4.0), 0.01);
+    try testing.expect(dflash_policy.dflashGateShouldDisable(w, w / 2, 0, 4.0, null));
+    try testing.expect(!dflash_policy.dflashGateShouldDisable(w, w * 9 / 10, 0, 4.0, null));
     // A round never offers fewer accepted drafts than its break-even asks for, up to eight rows.
-    for ([_]f32{ 3, 4, 5, 6, 8 }) |rows| try testing.expect(G.dflashBreakEvenAccepted(rows) < rows - 1);
+    for ([_]f32{ 3, 4, 5, 6, 8 }) |rows| try testing.expect(dflash_policy.dflashBreakEvenAccepted(rows) < rows - 1);
     // Rows the policy left out of a round are not a cost: 1.3 accepted per round at five rows on average
     // clears the bar, and the same yield at the eight-row block does not.
     const rounds = 3 * w;
-    try testing.expect(!G.dflashGateShouldDisable(rounds, rounds * 13 / 10, 0, 5.0, null));
-    try testing.expect(G.dflashGateShouldDisable(rounds, rounds * 13 / 10, 0, 8.0, null));
+    try testing.expect(!dflash_policy.dflashGateShouldDisable(rounds, rounds * 13 / 10, 0, 5.0, null));
+    try testing.expect(dflash_policy.dflashGateShouldDisable(rounds, rounds * 13 / 10, 0, 8.0, null));
     // Normandy, 15k context: 1.18 accepted per round over 3.3 rows at 15.26 ms per token, against 17.74 ms serial,
     // is a request DFlash wins, whether or not the bucket held a serial price when the gate looked.
     const emitted: f64 = 1370 + 1617;
-    try testing.expect(!G.dflashGateShouldDisable(1370, 1617, 15.26 * emitted, 3.33, 17.74));
-    try testing.expect(!G.dflashGateShouldDisable(1370, 1617, 15.26 * emitted, 3.33, null));
+    try testing.expect(!dflash_policy.dflashGateShouldDisable(1370, 1617, 15.26 * emitted, 3.33, 17.74));
+    try testing.expect(!dflash_policy.dflashGateShouldDisable(1370, 1617, 15.26 * emitted, 3.33, null));
 }
 
 test "Generator.DflashGateWindow: one-time costs in the warmup rounds do not decide the request, a steady loser is still dropped" {
-    const G = Generator;
     const w: u64 = DFLASH_GATE_WARMUP;
     const serial: f32 = 14.5;
     // Warmup rounds of 80 ms (graph builds), then 30 ms rounds that emit 3.4 tokens: 8.8 ms per token.
@@ -441,7 +443,7 @@ test "Generator.DflashGateWindow: one-time costs in the warmup rounds do not dec
         try testing.expect(!win.shouldDisable(n + 1, 2 * w + (n + 1 - w) * 5 / 2, wall, 5.0, serial));
     }
     // The cumulative price over the same rounds is above the serial token, so the unwindowed test dropped it.
-    try testing.expect(G.dflashGateShouldDisable(w, 2 * w, 80.0 * @as(f64, @floatFromInt(w)), 5.0, serial));
+    try testing.expect(dflash_policy.dflashGateShouldDisable(w, 2 * w, 80.0 * @as(f64, @floatFromInt(w)), 5.0, serial));
     // Rounds of 60 ms emitting 2 tokens (30 ms per token) lose once a warmup's worth of them has run.
     var loser = DflashGateWindow{};
     var lw: f64 = 30.0 * @as(f64, @floatFromInt(w));
@@ -469,26 +471,26 @@ test "Generator.stopDflash: the drafter's window is released and no later tick c
     try testing.expect(g.dflash_ctx == null);
 }
 
-test "Generator.dflashSerialPrice prices a context bucket by its own cell, never a shorter bucket's" {
+test "dflash_policy.dflashSerialPrice prices a context bucket by its own cell, never a shorter bucket's" {
     var t = round_cost.Table{ .layout = .long };
     const short_kv: u32 = 24000;
     const long_kv: u32 = 90000;
     for (0..round_cost.MIN_SAMPLES) |_| _ = t.observe(0, short_kv, 17.74, 1, true, false);
-    try testing.expectApproxEqAbs(@as(f32, 17.74), Generator.dflashSerialPrice(&t, t.bucketOf(short_kv)).?, 1e-3);
-    try testing.expect(Generator.dflashSerialPrice(&t, t.bucketOf(long_kv)) == null);
+    try testing.expectApproxEqAbs(@as(f32, 17.74), dflash_policy.dflashSerialPrice(&t, t.bucketOf(short_kv)).?, 1e-3);
+    try testing.expect(dflash_policy.dflashSerialPrice(&t, t.bucketOf(long_kv)) == null);
     for (0..round_cost.MIN_SAMPLES) |_| _ = t.observe(0, long_kv, 30.2, 1, true, false);
-    try testing.expectApproxEqAbs(@as(f32, 30.2), Generator.dflashSerialPrice(&t, t.bucketOf(long_kv)).?, 1e-3);
-    try testing.expectApproxEqAbs(@as(f32, 17.74), Generator.dflashSerialPrice(&t, t.bucketOf(short_kv)).?, 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, 30.2), dflash_policy.dflashSerialPrice(&t, t.bucketOf(long_kv)).?, 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, 17.74), dflash_policy.dflashSerialPrice(&t, t.bucketOf(short_kv)).?, 1e-3);
 }
 
-test "Generator.dflashSerialPrice reads the width-0 cell the DFlash fallback feeds, then the serial row" {
+test "dflash_policy.dflashSerialPrice reads the width-0 cell the DFlash fallback feeds, then the serial row" {
     var t = round_cost.Table{ .layout = .long };
-    try testing.expect(Generator.dflashSerialPrice(&t, 0) == null);
+    try testing.expect(dflash_policy.dflashSerialPrice(&t, 0) == null);
     for (0..round_cost.MIN_SAMPLES) |_| _ = t.observe(0, 1000, 13.4, 1, true, false);
-    try testing.expectApproxEqAbs(@as(f32, 13.4), Generator.dflashSerialPrice(&t, 0).?, 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, 13.4), dflash_policy.dflashSerialPrice(&t, 0).?, 1e-3);
     var row = round_cost.Table{ .layout = .long };
     for (0..round_cost.MIN_SAMPLES) |_| _ = row.observeSerial(1000, 15.0, true, false);
-    try testing.expectApproxEqAbs(@as(f32, 15.0), Generator.dflashSerialPrice(&row, 0).?, 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, 15.0), dflash_policy.dflashSerialPrice(&row, 0).?, 1e-3);
 }
 
 /// The checkpoints a GLM prefill takes, replayed from the loop's own chunk ends (test oracle for `glmCaptureSchedule`).
@@ -575,7 +577,7 @@ test "GLM short prompts and odd chunk widths still checkpoint only on pool bound
     for ([_]struct { len: usize, chunk: usize }{ .{ .len = 14, .chunk = 64 }, .{ .len = 150, .chunk = 37 } }) |case| {
         var xfm = try Trunk.init(testing.io, a, cfg, &weights);
         defer xfm.deinit();
-        var gen = try Generator.initWithOptions(testing.io, a, &xfm, &tok, prompt[0..case.len], 2, greedy, &.{}, .{ .skip_lazy_preforward = true, .pinned_prefill_chunk = case.chunk, .adaptive_chunk_width = true, .ssm_checkpoint_stride = 1, .ssm_checkpoint_max = 16 });
+        var gen = try prefill_job.initWithOptions(testing.io, a, &xfm, &tok, prompt[0..case.len], 2, greedy, &.{}, .{ .skip_lazy_preforward = true, .pinned_prefill_chunk = case.chunk, .adaptive_chunk_width = true, .ssm_checkpoint_stride = 1, .ssm_checkpoint_max = 16 });
         defer gen.deinit(a);
         try testing.expect(gen.ssm_checkpoints.items.len > 0);
         for (gen.ssm_checkpoints.items) |cp| try testing.expectEqual(@as(usize, 0), cp.pos % 4);
@@ -592,7 +594,7 @@ test "an empty prompt is a typed error at the generator, never an index" {
     const cfg = try glmGeneratorFixture(&weights);
     var xfm = try Trunk.init(testing.io, a, cfg, &weights);
     defer xfm.deinit();
-    try expectError(error.EmptyPrompt, Generator.initWithOptions(testing.io, a, &xfm, &tok, &.{}, 4, .{ .temperature = 0.0 }, &.{}, .{}));
+    try expectError(error.EmptyPrompt, prefill_job.initWithOptions(testing.io, a, &xfm, &tok, &.{}, 4, .{ .temperature = 0.0 }, &.{}, .{}));
 }
 
 test "a serial step whose MLX call raises at any point ends the request by name and loses no token" {
@@ -613,7 +615,7 @@ test "a serial step whose MLX call raises at any point ends the request by name 
         /// error (none at 0): a failed step, or one that returns with the error latched, ends it.
         fn tokens(x: *Trunk, t: *Tokenizer, ids: []const u32, sampling: SamplingParams, k: u64, out: *std.ArrayList(u32), fired: *bool) !void {
             try x.resetCache();
-            var gen = try Generator.initWithOptions(testing.io, testing.allocator, x, t, ids, 12, sampling, &.{}, .{ .skip_lazy_preforward = true });
+            var gen = try prefill_job.initWithOptions(testing.io, testing.allocator, x, t, ids, 12, sampling, &.{}, .{ .skip_lazy_preforward = true });
             defer gen.deinit(testing.allocator);
             for (0..3) |_| try out.append(testing.allocator, (try gen.next(testing.allocator)).?);
             mlx.armLatchingFaultForTest(k);
@@ -682,7 +684,7 @@ test "GLM prefill checkpoints sit on chunk boundaries, and a restore there prefi
     const cfg = try glmGeneratorFixture(&weights);
     var turn = try Trunk.init(testing.io, a, cfg, &weights);
     defer turn.deinit();
-    var gen = try Generator.initWithOptions(testing.io, a, &turn, &tok, &first, 4, greedy, &.{}, opts);
+    var gen = try prefill_job.initWithOptions(testing.io, a, &turn, &tok, &first, 4, greedy, &.{}, opts);
     defer gen.deinit(a);
     var at: [5]usize = undefined;
     for (gen.ssm_checkpoints.items, 0..) |cp, i| at[i] = cp.pos;
@@ -693,7 +695,7 @@ test "GLM prefill checkpoints sit on chunk boundaries, and a restore there prefi
 
     var cold_xfm = try Trunk.init(testing.io, a, cfg, &weights);
     defer cold_xfm.deinit();
-    var cold = try Generator.initWithOptions(testing.io, a, &cold_xfm, &tok, &next, 4, greedy, &.{}, opts);
+    var cold = try prefill_job.initWithOptions(testing.io, a, &cold_xfm, &tok, &next, 4, greedy, &.{}, opts);
     defer cold.deinit(a);
 
     var warm_xfm = try Trunk.init(testing.io, a, cfg, &weights);
@@ -702,7 +704,7 @@ test "GLM prefill checkpoints sit on chunk boundaries, and a restore there prefi
     warm_xfm.cache.step = 256;
     var warm_opts = opts;
     warm_opts.ssm_checkpoint_pos_offset = 256;
-    var warm = try Generator.initWithOptions(testing.io, a, &warm_xfm, &tok, next[256..], 4, greedy, &.{}, warm_opts);
+    var warm = try prefill_job.initWithOptions(testing.io, a, &warm_xfm, &tok, next[256..], 4, greedy, &.{}, warm_opts);
     defer warm.deinit(a);
     try glm5_prefix.expectSameLogicalState(glm5_state.ownRequestOf(&cold_xfm).?, glm5_state.ownRequestOf(&warm_xfm).?);
     try testing.expectEqual(cold.next_token_id, warm.next_token_id);
@@ -766,7 +768,7 @@ test "the GLM prefill holds as many checkpoints as its schedule says, and ends o
     for ([_]usize{ 14, 70, 300 }) |len| for ([_]u32{ 2, 16 }) |cap| {
         var xfm = try Trunk.init(testing.io, a, cfg, &weights);
         defer xfm.deinit();
-        var gen = try Generator.initWithOptions(testing.io, a, &xfm, &tok, prompt[0..len], 2, greedy, &.{}, .{ .skip_lazy_preforward = true, .pinned_prefill_chunk = 64, .adaptive_chunk_width = true, .ssm_checkpoint_stride = 1, .ssm_checkpoint_max = cap });
+        var gen = try prefill_job.initWithOptions(testing.io, a, &xfm, &tok, prompt[0..len], 2, greedy, &.{}, .{ .skip_lazy_preforward = true, .pinned_prefill_chunk = 64, .adaptive_chunk_width = true, .ssm_checkpoint_stride = 1, .ssm_checkpoint_max = cap });
         defer gen.deinit(a);
         const sched = glmCaptureSchedule(64, cap, 0, len);
         try testing.expectEqual(sched.peak, gen.ssm_cp_peak);
@@ -811,7 +813,7 @@ test "a GLM prefill whose hook releases landed checkpoints holds at most two sta
         var kept_xfm = try Trunk.init(testing.io, a, cfg, &weights);
         defer kept_xfm.deinit();
         const base: Generator.InitOptions = .{ .skip_lazy_preforward = true, .pinned_prefill_chunk = 64, .adaptive_chunk_width = true, .ssm_checkpoint_stride = 1, .ssm_checkpoint_max = cap };
-        var kept = try Generator.initWithOptions(testing.io, a, &kept_xfm, &tok, prompt[0..len], 2, greedy, &.{}, base);
+        var kept = try prefill_job.initWithOptions(testing.io, a, &kept_xfm, &tok, prompt[0..len], 2, greedy, &.{}, base);
         defer kept.deinit(a);
 
         var xfm = try Trunk.init(testing.io, a, cfg, &weights);
@@ -819,7 +821,7 @@ test "a GLM prefill whose hook releases landed checkpoints holds at most two sta
         var releasing = GlmReleasing{};
         var opts = base;
         opts.write_through_hook = .{ .ctx = &releasing, .call = GlmReleasing.call };
-        var gen = try Generator.initWithOptions(testing.io, a, &xfm, &tok, prompt[0..len], 2, greedy, &.{}, opts);
+        var gen = try prefill_job.initWithOptions(testing.io, a, &xfm, &tok, prompt[0..len], 2, greedy, &.{}, opts);
         defer gen.deinit(a);
 
         const sched = glmCaptureSchedule(64, cap, 0, len);
@@ -868,7 +870,7 @@ test "GLM checkpoints stay on the grid when a request steps its chunk down, and 
 
     var turn = try Trunk.init(testing.io, a, cfg, &weights);
     defer turn.deinit();
-    var gen = try Generator.initPricingWidth(testing.io, a, &turn, &tok, &first, 2, greedy, &.{}, opts, pricing);
+    var gen = try prefill_job.initPricingWidth(testing.io, a, &turn, &tok, &first, 2, greedy, &.{}, opts, pricing);
     defer gen.deinit(a);
     var at: [5]usize = undefined;
     for (gen.ssm_checkpoints.items, 0..) |cp, i| at[i] = cp.pos;
@@ -879,7 +881,7 @@ test "GLM checkpoints stay on the grid when a request steps its chunk down, and 
 
     var cold_xfm = try Trunk.init(testing.io, a, cfg, &weights);
     defer cold_xfm.deinit();
-    var cold = try Generator.initPricingWidth(testing.io, a, &cold_xfm, &tok, &next, 2, greedy, &.{}, opts, pricing);
+    var cold = try prefill_job.initPricingWidth(testing.io, a, &cold_xfm, &tok, &next, 2, greedy, &.{}, opts, pricing);
     defer cold.deinit(a);
 
     var warm_xfm = try Trunk.init(testing.io, a, cfg, &weights);
@@ -890,7 +892,7 @@ test "GLM checkpoints stay on the grid when a request steps its chunk down, and 
     warm_opts.ssm_checkpoint_pos_offset = 192;
     // The width in force at 192 in the cold run.
     warm_opts.pinned_prefill_chunk = 32;
-    var warm = try Generator.initPricingWidth(testing.io, a, &warm_xfm, &tok, next[192..], 2, greedy, &.{}, warm_opts, pricing);
+    var warm = try prefill_job.initPricingWidth(testing.io, a, &warm_xfm, &tok, next[192..], 2, greedy, &.{}, warm_opts, pricing);
     defer warm.deinit(a);
     try glm5_prefix.expectSameLogicalState(glm5_state.ownRequestOf(&cold_xfm).?, glm5_state.ownRequestOf(&warm_xfm).?);
     try testing.expectEqual(cold.next_token_id, warm.next_token_id);
@@ -929,7 +931,7 @@ test "GLM thought point: the round that carries the closer is cut to a pool boun
     const cfg = try glmGeneratorFixture(&weights);
     var turn = try Trunk.init(testing.io, a, cfg, &weights);
     defer turn.deinit();
-    var gen = try Generator.initWithOptions(testing.io, a, &turn, &tok, &prompt, 4, greedy, &.{}, opts);
+    var gen = try prefill_job.initWithOptions(testing.io, a, &turn, &tok, &prompt, 4, greedy, &.{}, opts);
     defer gen.deinit(a);
     const closer: u32 = 3;
     const base = glm5_state.ownRequestOf(&turn).?.offset;
@@ -969,7 +971,7 @@ test "GLM thought point: the round that carries the closer is cut to a pool boun
     try commitTestRound(&gen, &next);
     var warm_opts = opts;
     warm_opts.ssm_checkpoint_pos_offset = point.pos;
-    var warm = try Generator.initWithOptions(testing.io, a, &warm_xfm, &tok, &next, 4, greedy, &.{}, warm_opts);
+    var warm = try prefill_job.initWithOptions(testing.io, a, &warm_xfm, &tok, &next, 4, greedy, &.{}, warm_opts);
     defer warm.deinit(a);
     try glm5_prefix.expectSameLogicalState(glm5_state.ownRequestOf(&turn).?, glm5_state.ownRequestOf(&warm_xfm).?);
 

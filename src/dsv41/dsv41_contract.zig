@@ -7,7 +7,7 @@ const Trunk = @import("../trunk.zig").Trunk;
 const dsv41_model = @import("dsv41_model.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const pool_class = @import("../tensor/pool_class.zig");
-const Generator = @import("../generate.zig").Generator;
+const prefill_job = @import("../prefill_job.zig");
 const Tokenizer = @import("../tokenizer.zig").Tokenizer;
 
 pub const fixtures = [_][:0]const u8{ "DSV41_STQ_TINY", "DSV41_STQ_TINY_PM", "DSV41_TINY" };
@@ -329,7 +329,7 @@ pub fn specTokensWith(a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, n: u3
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     try xfm.resetCache();
-    var gen = try Generator.initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, xfm, &tok, ids, n, sampling, &.{}, .{ .drafter_enabled = true });
+    var gen = try prefill_job.initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, xfm, &tok, ids, n, sampling, &.{}, .{ .drafter_enabled = true });
     defer gen.deinit(a);
     gen.drafter_diag = .sweep;
     var got: std.ArrayList(u32) = .empty;

@@ -6,6 +6,10 @@
 //! engine's.
 const std = @import("std");
 const generate = @import("generate.zig");
+const mtp_policy = @import("mtp_policy.zig");
+const mtp_round = @import("mtp_round.zig");
+const prefill_job = @import("prefill_job.zig");
+const spec_types = @import("spec_types.zig");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
 const sampler = @import("sampler.zig");
@@ -71,7 +75,7 @@ fn warmMarker(scope: [16]u8, c: *const @import("model.zig").ModelConfig, drafter
     d.addInt("kv bits", kv.bits);
     d.addInt("kv group", kv.group_size);
     d.addInt("drafter", if (drafter) |h| @as(u64, @intFromEnum(h.kind())) + 1 else 0);
-    d.addInt("verify drafts", generate.Generator.mtpVerifyDraftsMax(c));
+    d.addInt("verify drafts", mtp_policy.mtpVerifyDraftsMax(c));
     if (drafter != null) {
         const depth = @import("mtp_depth_bounds.zig").active;
         d.addInt("mtp lookup off", @intFromBool(generate.mtp_lookup_disabled));
@@ -266,10 +270,9 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
         defer if (expert_eng) |eng| eng.setWarmCacheOnly(true);
         // The long request's rounds take every plan in turn: the planner opens a shape from the costs it measures, which
         // a warm cannot count on reaching.
-        const policy = @import("mtp_policy.zig");
-        var plans: [64]policy.MtpRoundPlan = undefined;
-        if (spec.drafter != null) policy.warm_plans = policy.everyPlan(&plans, @import("generate.zig").Generator.mtpVerifyDraftsMax(c));
-        defer policy.warm_plans = &.{};
+        var plans: [64]spec_types.MtpRoundPlan = undefined;
+        if (spec.drafter != null) mtp_policy.warm_plans = mtp_policy.everyPlan(&plans, mtp_policy.mtpVerifyDraftsMax(c));
+        defer mtp_policy.warm_plans = &.{};
         // The widest chunk's request, measured against its bill: a pack whose forwards ask more than the bill says, or
         // that the pool refuses, is refused here by name, not deep in a kernel on a served request. What the pool keeps
         // free up to its cap is not a bill's. The bill lends no decoder pool: the warm's chunk fits the headroom
@@ -397,7 +400,7 @@ pub fn imageRequest(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gen
     arch_state.setMrope(&ctx.arch_ctx, pos, len, 0);
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
-    var gen = try generate.Generator.initWithOptions(io, a, xfm, &tok, ids, n, sampling, &.{}, .{
+    var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, ids, n, sampling, &.{}, .{
         .ctx = ctx,
         .mtp = drafter,
         .mtp_enabled = drafter != null,
@@ -428,7 +431,7 @@ pub fn joinedRounds(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: gene
     for (prompts, 0..) |p, i| {
         slots[i] = try Trunk.SpecWarmSlot.init(xfm, xfm.cache.config, p.len + n);
         made += 1;
-        gens[i] = try generate.Generator.initWithOptions(io, a, xfm, &tok, p, n, sampling, &.{}, .{ .ctx = slots[i].ctx, .mtp = drafter, .mtp_enabled = true, .model_has_mtp = true });
+        gens[i] = try prefill_job.initWithOptions(io, a, xfm, &tok, p, n, sampling, &.{}, .{ .ctx = slots[i].ctx, .mtp = drafter, .mtp_enabled = true, .model_has_mtp = true });
         ptrs[i] = &gens[i];
         started += 1;
     }
@@ -461,7 +464,7 @@ pub fn joinedRows(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, ids: []const u3
     for (0..most) |i| {
         slots[i] = try Trunk.SpecWarmSlot.init(xfm, xfm.cache.config, 9 + i + 64);
         made += 1;
-        gens[i] = try generate.Generator.initWithOptions(io, a, xfm, &tok, ids[0 .. 9 + i], 64, .{ .temperature = 0 }, &.{}, .{ .ctx = slots[i].ctx, .skip_lazy_preforward = true });
+        gens[i] = try prefill_job.initWithOptions(io, a, xfm, &tok, ids[0 .. 9 + i], 64, .{ .temperature = 0 }, &.{}, .{ .ctx = slots[i].ctx, .skip_lazy_preforward = true });
         started += 1;
     }
     var toks: [trunk_mod.MAX_BATCH_ROWS]u32 = undefined;
@@ -502,9 +505,8 @@ pub fn joinedRows(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, ids: []const u3
 }
 
 fn joinedRound(a: std.mem.Allocator, gens: []const *generate.Generator) !void {
-    const mtp_round = @import("mtp_round.zig");
     var opens: [8]mtp_round.MtpRoundOpen = undefined;
-    var chains: [8]mtp_round.MtpPreDraft = undefined;
+    var chains: [8]spec_types.MtpPreDraft = undefined;
     var open_gens: [8]*generate.Generator = undefined;
     var states: [8]mtp_round.MtpRoundState = undefined;
     var n: usize = 0;
@@ -520,13 +522,13 @@ fn joinedRound(a: std.mem.Allocator, gens: []const *generate.Generator) !void {
         if (g.done) continue;
         g.mtp_group_cap = 0;
         g.mtp_batch_head = true;
-        switch (try g.mtpRoundBegin(a)) {
+        switch (try mtp_round.mtpRoundBegin(g, a)) {
             .done => |r| if (r) |got| a.free(got.tokens),
             .verify => |begun| {
                 var st = begun;
                 defer st.deinit(a);
-                try g.mtpRoundVerify(&st);
-                if (try g.mtpRoundFinish(a, &st)) |got| a.free(got.tokens);
+                try mtp_round.mtpRoundVerify(g, &st);
+                if (try mtp_round.mtpRoundFinish(g, a, &st)) |got| a.free(got.tokens);
             },
             .open => |o| {
                 opens[n] = o;
@@ -539,26 +541,26 @@ fn joinedRound(a: std.mem.Allocator, gens: []const *generate.Generator) !void {
     if (n == 0) return;
     var depth: u32 = 1;
     for (chains[0..n]) |ch| depth = @max(depth, ch.m);
-    try generate.Generator.mtpChainBuildBatched(open_gens[0..n], chains[0..n], 0, depth);
-    try generate.Generator.mtpChainDispatchBatched(chains[0..n]);
+    try mtp_round.mtpChainBuildBatched(open_gens[0..n], chains[0..n], 0, depth);
+    try mtp_round.mtpChainDispatchBatched(chains[0..n]);
     var ptrs: [8]*mtp_round.MtpRoundState = undefined;
     for (0..n) |i| {
         opens[i].chain = chains[i];
         handed = i + 1;
-        states[i] = try open_gens[i].mtpRoundContinue(a, opens[i]);
+        states[i] = try mtp_round.mtpRoundContinue(open_gens[i], a, opens[i]);
         ptrs[i] = &states[i];
         stated = i + 1;
     }
-    try generate.Generator.mtpGroupVerify(open_gens[0..n], ptrs[0..n]);
-    try generate.Generator.mtpGroupAccept(open_gens[0..n], ptrs[0..n]);
-    for (open_gens[0..n], ptrs[0..n]) |g, st| if (try g.mtpRoundFinish(a, st)) |got| a.free(got.tokens);
+    try mtp_round.mtpGroupVerify(open_gens[0..n], ptrs[0..n]);
+    try mtp_round.mtpGroupAccept(open_gens[0..n], ptrs[0..n]);
+    for (open_gens[0..n], ptrs[0..n]) |g, st| if (try mtp_round.mtpRoundFinish(g, a, st)) |got| a.free(got.tokens);
 }
 
 fn drain(a: std.mem.Allocator, gen: *generate.Generator) !void {
     if (gen.drafter_on) {
         while (try gen.nextDrafterRound(a)) |r| a.free(r.tokens);
     } else if (gen.mtp != null) {
-        while (try gen.nextMtp(a)) |r| a.free(r.tokens);
+        while (try mtp_round.nextMtp(gen, a)) |r| a.free(r.tokens);
     } else {
         while (try gen.next(a)) |_| {}
     }
@@ -585,7 +587,7 @@ pub fn narrowAfter(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, ids: []const u
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     try xfm.resetCache();
-    var gen = try generate.Generator.initWithOptions(io, a, xfm, &tok, ids, 1, .{ .temperature = 0 }, &.{}, .{ .skip_lazy_preforward = true, .pinned_prefill_chunk = chunk });
+    var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, ids, 1, .{ .temperature = 0 }, &.{}, .{ .skip_lazy_preforward = true, .pinned_prefill_chunk = chunk });
     defer gen.deinit(a);
     _ = try gen.next(a);
     try narrowAfterOn(xfm, ids);
@@ -659,7 +661,6 @@ fn warmSampleSeq2(a: std.mem.Allocator, s: mlx.mlx_stream, logits2: mlx.mlx_arra
 
 fn warmVerdictOnce(s: mlx.mlx_stream, xfm: *Trunk, logits_r: mlx.mlx_array, row_ids: mlx.mlx_array, committed: ?mlx.mlx_array, row_masks: ?[]const bool, sp: sampler.SamplingParams, rows: usize, vocab: usize) !void {
     const seen_penalty = @import("seen_penalty.zig");
-    const spec_types = @import("spec_types.zig");
     const arch_cooler = @import("arch/cooler.zig");
     var mix: sampler.Mix = .{
         .entry = .verdict,
@@ -711,7 +712,6 @@ fn warmVerdictOnce(s: mlx.mlx_stream, xfm: *Trunk, logits_r: mlx.mlx_array, row_
 
 fn warmGlueShiftOnce(xfm: *Trunk, s: mlx.mlx_stream, logits_r: mlx.mlx_array, row_ids: mlx.mlx_array, committed: mlx.mlx_array, rows: usize, sp: sampler.SamplingParams) !void {
     const seen_penalty = @import("seen_penalty.zig");
-    const spec_types = @import("spec_types.zig");
     const arch_cooler = @import("arch/cooler.zig");
     const glue = try arch_cooler.beginGlue(xfm);
     errdefer glue.abort();
@@ -748,7 +748,6 @@ fn warmGlueShiftOnce(xfm: *Trunk, s: mlx.mlx_stream, logits_r: mlx.mlx_array, ro
 }
 
 fn warmGlueVerdict(xfm: *Trunk, s: mlx.mlx_stream, logits_r: mlx.mlx_array, row_ids: mlx.mlx_array, row_ids_i64: ?mlx.mlx_array, committed: mlx.mlx_array, rows: usize, filter_list: []const sampler.SamplingParams, pen_list: []const sampler.SamplingParams) !void {
-    const spec_types = @import("spec_types.zig");
     const arch_cooler = @import("arch/cooler.zig");
     {
         const glue = try arch_cooler.beginGlue(xfm);
@@ -812,7 +811,7 @@ pub fn warmSamplerPipelines(a: std.mem.Allocator, xfm: *Trunk, spec: Spec) !void
     const vocab_c: c_int = @intCast(vocab);
 
     const has_draft = spec.drafter != null or spec.drafter_on;
-    const raw_max = @import("generate.zig").Generator.mtpVerifyDraftsMax(&xfm.config) + 1;
+    const raw_max = mtp_policy.mtpVerifyDraftsMax(&xfm.config) + 1;
     const max_v_rows: usize = if (has_draft) @max(@as(usize, 2), @min(@max(raw_max, if (spec.drafter_on) @as(usize, 8) else 2), sampler_draw.max_rows)) else 2;
 
     var seen_ids: [4]u32 = .{ 1, 2, 2, 7 };
@@ -913,11 +912,10 @@ pub fn warmSamplerPipelines(a: std.mem.Allocator, xfm: *Trunk, spec: Spec) !void
         // Exercise `probsAtLastPos` (`seq_len == 1`) and `logitsStepProposal` across `mtpDraftSamplingFor`
         // (including penalized targets) and `min_p`/`temp=1.0`.
         {
-            const mtp_round = @import("mtp_round.zig");
             const arch_cooler = @import("arch/cooler.zig");
-            const draft_temp = mtp_round.mtpDraftTempFor(&xfm.config);
-            const draft_pen = mtp_round.mtpDraftSamplingFor(sp_list[10], false, draft_temp);
-            const draft_minp = mtp_round.mtpDraftSamplingFor(sp_list[6], false, draft_temp);
+            const draft_temp = mtp_policy.mtpDraftTempFor(&xfm.config);
+            const draft_pen = mtp_policy.mtpDraftSamplingFor(sp_list[10], false, draft_temp);
+            const draft_minp = mtp_policy.mtpDraftSamplingFor(sp_list[6], false, draft_temp);
             for ([_]sampler.SamplingParams{ draft_pen, draft_minp, sp_list[7] }) |dsp| {
                 const glue = try arch_cooler.beginGlue(xfm);
                 errdefer glue.abort();
@@ -1030,7 +1028,7 @@ fn request(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, spec
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     try xfm.resetCache();
-    var gen = try generate.Generator.initWithOptions(io, a, xfm, &tok, ids, n, sampling, &.{}, .{
+    var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, ids, n, sampling, &.{}, .{
         .mtp = spec.drafter,
         .mtp_enabled = spec.drafter != null,
         .model_has_mtp = spec.drafter != null,
@@ -1134,7 +1132,7 @@ test "cooler warm: warmSamplerPipelines and warmGlueVerdict exercise greedy, fil
     xfm9.config.vocab_size = 64;
     xfm9.s = cpu;
     xfm9.suppress_mask = mask_arr;
-    try t.expectEqual(@as(u32, 8), generate.Generator.mtpVerifyDraftsMax(&xfm9.config));
+    try t.expectEqual(@as(u32, 8), mtp_policy.mtpVerifyDraftsMax(&xfm9.config));
     const draft9: ?generate.MtpHeadRef = if (comptime generate.MtpHeadRef.has("qwen4")) generate.MtpHeadRef.of("qwen4", &xfm9) else null;
     if (draft9 != null) try warmSamplerPipelines(t.allocator, &xfm9, .{ .drafter = draft9, .drafter_on = false, .chunk = 64 });
 

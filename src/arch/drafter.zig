@@ -8,7 +8,6 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const mtp_mod = @import("../mtp.zig");
-const mtp_policy = @import("../mtp_policy.zig");
 const registry = @import("registry.zig");
 const spec_types = @import("../spec_types.zig");
 const trunk = @import("../trunk.zig");
@@ -369,7 +368,7 @@ pub const shipped_subdirs = blk: {
 };
 
 /// The EV cost surface a built arch holds for `profile`; null when none does.
-pub fn evCosts(profile: mtp_mod.MtpCostProfile) ?mtp_policy.MtpEvCosts {
+pub fn evCosts(profile: mtp_mod.MtpCostProfile) ?spec_types.MtpEvCosts {
     inline for (comptime std.meta.fieldNames(registry.Tag)) |name| {
         if (comptime @hasDecl(drafterOf(name), "evCosts")) {
             if (drafterOf(name).evCosts(profile)) |costs| return costs;

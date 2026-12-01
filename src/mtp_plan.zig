@@ -1,18 +1,12 @@
 const std = @import("std");
 const trunk = @import("trunk.zig");
 const rp_mod = @import("reasoning_protocol.zig");
-const io_util = @import("io_util.zig");
-const round_cost = @import("round_cost.zig");
-const depth_bounds = @import("mtp_depth_bounds.zig");
-const Trunk = trunk.Trunk;
 const testing = std.testing;
-const generate = @import("generate.zig");
+const decode_constraints = @import("decode_constraints.zig");
 const drafter_rows = @import("drafter_rows.zig");
 const sampler = @import("sampler.zig");
-const mtp_policy = @import("mtp_policy.zig");
-const CallForce = generate.CallForce;
-const Constraint = generate.Constraint;
-const Generator = generate.Generator;
+const CallForce = decode_constraints.CallForce;
+const Constraint = decode_constraints.Constraint;
 const SamplingParams = sampler.SamplingParams;
 const drafterEligible = drafter_rows.eligible;
 const penaltyActive = sampler.penaltyActive;
@@ -51,54 +45,6 @@ pub const SpecDisableReason = enum {
     think_bound,
     /// The measured round cost more per token than a measured serial token (`MtpAdaptive`).
     adaptive,
-};
-
-/// A thinking budget enforced while decoding: once `budget` tokens have been
-/// generated inside the think block, `forced` (an early-stop sentence, the
-/// pack's atomic closer, a separator) is committed through the model and the
-/// answer follows. Markers are single token ids, so only packs whose think
-/// tags are atomic tokens can be bound; `observe` walks the generated ids
-/// incrementally and `due` asks whether the tail is an open block at budget.
-pub const ThinkBound = struct {
-    budget: u32,
-    opener_id: ?u32,
-    closer_id: u32,
-    forced: []const u32,
-    in_think: bool,
-    count: u32 = 0,
-    cursor: usize = 0,
-    fired: bool = false,
-
-    pub fn observe(self: *ThinkBound, ids: []const u32) void {
-        while (self.cursor < ids.len) : (self.cursor += 1) {
-            const id = ids[self.cursor];
-            if (id == self.closer_id) {
-                self.in_think = false;
-            } else if (self.opener_id != null and id == self.opener_id.?) {
-                self.in_think = true;
-                self.count = 0;
-            } else if (self.in_think) {
-                self.count += 1;
-            }
-        }
-    }
-
-    pub fn due(self: *const ThinkBound) bool {
-        return !self.fired and self.in_think and self.count >= self.budget;
-    }
-
-    /// Pure side-effect-free check of whether `due()` would hold after observing `ids` (used by hosted eligibility).
-    pub fn wouldBeDue(self: *const ThinkBound, ids: []const u32) bool {
-        var copy = self.*;
-        copy.observe(ids);
-        return copy.due();
-    }
-
-    /// Thought tokens left before the bound is due; null once it cannot fire. `observe` first.
-    pub fn room(self: *const ThinkBound) ?u32 {
-        if (self.fired or !self.in_think) return null;
-        return self.budget -| self.count;
-    }
 };
 
 /// Drafts an MTP round may carry so it emits at most `room` tokens (t1 plus accepted drafts) and the
@@ -316,37 +262,6 @@ test "specDecodeUnsupported: a forced tool call keeps every draft path off" {
     try testing.expect(specDecodeUnsupported(.{ .call_force = &cf }));
 }
 
-test "ThinkBound: counts only tokens inside the think block and fires at the budget" {
-    const OPEN: u32 = 10;
-    const CLOSE: u32 = 11;
-    const forced = [_]u32{ 30, 31, CLOSE, 32 };
-    var tb = ThinkBound{ .budget = 3, .opener_id = OPEN, .closer_id = CLOSE, .forced = &forced, .in_think = false };
-
-    // Content before any opener never counts.
-    tb.observe(&[_]u32{ 1, 2, 3, 4, 5 });
-    try testing.expect(!tb.due());
-
-    // Opened by the model: the budget counts from the opener.
-    tb.observe(&[_]u32{ 1, 2, 3, 4, 5, OPEN, 6, 7 });
-    try testing.expect(!tb.due());
-    tb.observe(&[_]u32{ 1, 2, 3, 4, 5, OPEN, 6, 7, 8 });
-    try testing.expect(tb.due());
-
-    // A model that closed on its own is never forced.
-    var closed = ThinkBound{ .budget = 3, .opener_id = OPEN, .closer_id = CLOSE, .forced = &forced, .in_think = true };
-    closed.observe(&[_]u32{ 6, 7, CLOSE, 8, 9, 10, 11 });
-    try testing.expect(!closed.due());
-
-    // Prompt-opened: the count starts at token 0 and the forced closer ends it.
-    var po = ThinkBound{ .budget = 2, .opener_id = null, .closer_id = CLOSE, .forced = &forced, .in_think = true };
-    po.observe(&[_]u32{ 6, 7 });
-    try testing.expect(po.due());
-    po.fired = true;
-    po.observe(&[_]u32{ 6, 7, 30, 31, CLOSE, 32, 40 });
-    try testing.expect(!po.in_think);
-    try testing.expect(!po.due());
-}
-
 test "commitAdaptiveWidth: the summary follows the running width from both commit sites" {
     const t = testing;
     var cur: usize = 2048;
@@ -361,156 +276,6 @@ test "commitAdaptiveWidth: the summary follows the running width from both commi
     try t.expectEqual(@as(u32, 2), st.transitions);
     try t.expectEqual(@as(u32, 1024), st.width_min);
     try t.expectEqual(@as(u32, 4096), st.width_max);
-}
-
-fn mtpEvTestGenerator() Generator {
-    var g: Generator = undefined;
-    g.mtp_depth = mtp_policy.MTP_ADAPTIVE_DEFAULT_CAP;
-    g.mtp_depth_current = 1;
-    g.mtp_window_drafted = @splat(0);
-    g.mtp_window_accepted = @splat(0);
-    g.mtp_window_idx = 0;
-    g.mtp_rounds_since_switch = 0;
-    g.mtp_promote_cooldown = 0;
-    g.mtp_ev_accept = @splat(mtp_policy.MTP_EV_PRIOR);
-    g.mtp_ev_rounds = mtp_policy.MTP_EV_WARMUP_ROUNDS;
-    g.mtp_ev_m_lo_prev = 1;
-    g.mtp_ev_costs = mtp_policy.MTP_EV_DEFAULT_COSTS;
-    g.spec_disabled_runtime = false;
-    return g;
-}
-
-test "updateMtpEvRound: sticky disable uses the first draft at base depth one" {
-    var good = mtpEvTestGenerator();
-    for (0..mtp_policy.MTP_DEPTH_WINDOW * 2) |_| good.updateMtpEvRound(8, 1);
-    try testing.expect(!good.spec_disabled_runtime);
-    for (good.mtp_window_drafted) |sample| try testing.expectEqual(@as(u8, 1), sample);
-    for (good.mtp_window_accepted) |sample| try testing.expectEqual(@as(u8, 1), sample);
-
-    var bad = mtpEvTestGenerator();
-    for (0..mtp_policy.MTP_DEPTH_WINDOW - 1) |_| {
-        bad.updateMtpEvRound(8, 0);
-        try testing.expect(!bad.spec_disabled_runtime);
-    }
-    bad.updateMtpEvRound(8, 0);
-    try testing.expect(bad.spec_disabled_runtime);
-}
-
-test "updateMtpEvRound: warmup and wider base rounds reset floor evidence" {
-    var g = mtpEvTestGenerator();
-    g.mtp_ev_rounds = mtp_policy.MTP_EV_WARMUP_ROUNDS - 1;
-    g.mtp_window_idx = 7;
-    g.updateMtpEvRound(4, 0);
-    try testing.expectEqual(mtp_policy.MTP_EV_WARMUP_ROUNDS, g.mtp_ev_rounds);
-    try testing.expectEqual(@as(u32, 0), g.mtp_window_idx);
-
-    for (0..mtp_policy.MTP_DEPTH_WINDOW - 1) |_| g.updateMtpEvRound(1, 0);
-    try testing.expect(!g.spec_disabled_runtime);
-    try testing.expectEqual(mtp_policy.MTP_DEPTH_WINDOW - 1, g.mtp_window_idx);
-
-    g.mtp_ev_m_lo_prev = 2;
-    g.updateMtpEvRound(4, 0);
-    try testing.expectEqual(@as(u32, 0), g.mtp_window_idx);
-    try testing.expect(!g.spec_disabled_runtime);
-}
-
-fn mtpBoundsPlanFixture(xfm: *Trunk, model_type: []const u8, prompt: []u32, depth: u32) Generator {
-    xfm.config = .{ .model_type = model_type };
-    xfm.spec = .{ .round_cost = .{ .layout = .long, .first_use_logged = true } };
-    for (0..round_cost.MIN_SAMPLES) |_| {
-        _ = xfm.spec.round_cost.observe(2, 1000, 29.0, 2.6, true, false);
-        _ = xfm.spec.round_cost.observe(3, 1000, 31.0, 2.9, true, false);
-        _ = xfm.spec.round_cost.observe(4, 1000, 36.0, 3.1, true, false);
-        _ = xfm.spec.round_cost.observe(5, 1000, 42.0, 3.5, true, false);
-    }
-    return Generator{
-        .opts = .{},
-        .xfm = xfm,
-        .ctx = undefined,
-        .tok = undefined,
-        .next_token_id = 0,
-        .step = 0,
-        .max_tokens = 1,
-        .sampling = .{ .temperature = 0 },
-        .prompt_tokens = 0,
-        .completion_tokens = 0,
-        .finish_reason = "length",
-        .done = false,
-        .eos_token_ids = &.{},
-        .generated_ids = .empty,
-        .timeout_ns = 0,
-        .timer = io_util.Stopwatch.init(testing.io),
-        .last_hidden = .{ .ctx = null },
-        .has_last_hidden = false,
-        .prompt_ids_owned = prompt,
-        .mtp_depth = depth,
-        .mtp_depth_free = depth,
-        .mtp_ev_rounds = 64,
-        .mtp_ev_accept = .{ 0.92, 0.9, 0.88, 0.86, 0.84, 0.8, 0.8, 0.8 },
-        .mtp_ev_m_lo_prev = 4,
-        .spec_cost_solo = false,
-    };
-}
-
-test "MTP depth bounds: the planner reads min..max from its table-priced plan" {
-    const before = depth_bounds.active;
-    defer depth_bounds.active = before;
-    var xfm: Trunk = undefined;
-    var prompt: [1000]u32 = @splat(0);
-
-    depth_bounds.active = .{};
-    var gen = mtpBoundsPlanFixture(&xfm, "qwen4_exp", &prompt, 6);
-    try testing.expectEqual(@as(u32, 3), gen.mtpRoundPlan().m_lo);
-
-    depth_bounds.active = .{ .min = 5 };
-    gen = mtpBoundsPlanFixture(&xfm, "qwen4_exp", &prompt, 6);
-    var plan = gen.mtpRoundPlan();
-    try testing.expect(plan.m_lo >= 5 and plan.m_hi >= plan.m_lo and plan.m_hi <= 6);
-
-    depth_bounds.active = .{ .max = 2 };
-    gen = mtpBoundsPlanFixture(&xfm, "qwen4_exp", &prompt, 2);
-    plan = gen.mtpRoundPlan();
-    try testing.expect(plan.m_lo <= 2 and plan.m_hi <= 2);
-}
-
-test "MTP depth bounds: min == max drafts that depth every round" {
-    const before = depth_bounds.active;
-    defer depth_bounds.active = before;
-    var xfm: Trunk = undefined;
-    var prompt: [1000]u32 = @splat(0);
-    for ([_]u32{ 2, 4, 5 }) |depth| {
-        depth_bounds.active = .{ .min = depth, .max = depth };
-        var gen = mtpBoundsPlanFixture(&xfm, "qwen4_exp", &prompt, depth);
-        for (0..4) |_| {
-            const plan = gen.mtpRoundPlan();
-            try testing.expectEqual(depth, plan.m_lo);
-            try testing.expectEqual(depth, plan.m_hi);
-        }
-    }
-}
-
-test "MTP depth bounds: the windowed controller never leaves min..max and never disables above a floor of 1" {
-    const before = depth_bounds.active;
-    defer depth_bounds.active = before;
-    depth_bounds.active = .{ .min = 3, .max = 5 };
-    var hot = mtpEvTestGenerator();
-    hot.mtp_depth = 5;
-    hot.mtp_depth_current = 3;
-    for (0..64) |_| {
-        hot.updateMtpDepth(5, 5);
-        try testing.expect(hot.mtp_depth_current >= 3 and hot.mtp_depth_current <= 5);
-    }
-    try testing.expectEqual(@as(u32, 5), hot.mtp_depth_current);
-
-    var cold = mtpEvTestGenerator();
-    cold.mtp_depth = 5;
-    cold.mtp_depth_current = 5;
-    for (0..64) |_| {
-        cold.updateMtpDepth(5, 0);
-        try testing.expect(cold.mtp_depth_current >= 3 and cold.mtp_depth_current <= 5);
-    }
-    try testing.expectEqual(@as(u32, 3), cold.mtp_depth_current);
-    try testing.expect(!cold.spec_disabled_runtime);
 }
 
 test "mtpRefusal: a constraint speculates only where the drafter verifies rows under masks, and never through a channel header" {

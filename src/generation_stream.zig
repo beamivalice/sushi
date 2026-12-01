@@ -5,6 +5,9 @@ const http = @import("http.zig");
 const trunk = @import("trunk.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const generate_mod = @import("generate.zig");
+const decode_constraints = @import("decode_constraints.zig");
+const spec_types = @import("spec_types.zig");
+const mtp_round = @import("mtp_round.zig");
 const chat_mod = @import("chat.zig");
 const reply_tags = @import("reply_tags.zig");
 const tool_syntax = @import("tool_syntax.zig");
@@ -356,7 +359,7 @@ fn deliveredReasoning(capped: ?[]const u8, raw: ?[]const u8) ?[]const u8 {
 /// How a chat reply's text spells its think tags. A constrained reply's payload is data, so its text is the model's bytes
 /// as decoded.
 pub fn replyReading(tok: *const Tokenizer, sampling: sampler.SamplingParams) reply_tags.Reading {
-    return if (generate_mod.payloadRouted(sampling.constraint)) .text else reply_tags.readingOf(tok);
+    return if (decode_constraints.payloadRouted(sampling.constraint)) .text else reply_tags.readingOf(tok);
 }
 
 /// Client stop sequences a non-stream surface hands the scheduler wait, so generation ends when one completes.
@@ -437,10 +440,10 @@ const ThoughtStep = union(enum) {
 /// After `slot`'s turn ends: whether it ended on its end-of-turn token with a thought and nothing else, and if so the
 /// once-only continuation, submitted, or why none runs. `params` is what `slot` was submitted with.
 /// `force` holds the continuation's forced call, if any, until its slot completes.
-fn continueAfterThought(allocator: std.mem.Allocator, sch: *scheduler_mod.Scheduler, tok: *const Tokenizer, r: *const ThoughtResume, slot: *scheduler_mod.Slot, generated: []const u32, params: scheduler_mod.SubmitParams, force: *?generate_mod.CallForce) !ThoughtStep {
+fn continueAfterThought(allocator: std.mem.Allocator, sch: *scheduler_mod.Scheduler, tok: *const Tokenizer, r: *const ThoughtResume, slot: *scheduler_mod.Slot, generated: []const u32, params: scheduler_mod.SubmitParams, force: *?decode_constraints.CallForce) !ThoughtStep {
     if (!std.mem.eql(u8, slot.finish_reason, "stop") or slot.finish_details != null) return .none;
     const stop = slot.stopToken() orelse return .none;
-    if (!generate_mod.isEosId(stop, slot.eos_token_ids) or !server_state.continueAfterThought()) return .none;
+    if (!spec_types.isEosId(stop, slot.eos_token_ids) or !server_state.continueAfterThought()) return .none;
     const reading = reply_tags.readingOf(tok);
     const text = try reply_tags.decodeReply(allocator, tok, reading, generated);
     defer allocator.free(text);
@@ -491,7 +494,7 @@ fn continueAfterThought(allocator: std.mem.Allocator, sch: *scheduler_mod.Schedu
 }
 
 /// The request's sampling for its continuation, which starts after the closed thought.
-fn continuationSampling(allocator: std.mem.Allocator, tok: *const Tokenizer, r: *const ThoughtResume, prompt: []const u32, base: sampler.SamplingParams, force: *?generate_mod.CallForce) sampler.SamplingParams {
+fn continuationSampling(allocator: std.mem.Allocator, tok: *const Tokenizer, r: *const ThoughtResume, prompt: []const u32, base: sampler.SamplingParams, force: *?decode_constraints.CallForce) sampler.SamplingParams {
     var s = base;
     s.think_bound = null;
     // The prompt closed the thought, so a forced call is armed as an answer's: committed at the first token.
@@ -659,7 +662,7 @@ pub fn nonStreamingViaScheduler(
     if (end == .failed) return slotFailure(slot);
     // The part a continuation after the thought generates: its forced call, its slot, and where its tokens start in
     // `output_ids`. The force outlives the slot.
-    var force: ?generate_mod.CallForce = null;
+    var force: ?decode_constraints.CallForce = null;
     defer if (force) |*f| f.deinit(allocator);
     var cont: ?*scheduler_mod.Slot = null;
     defer if (cont) |c| sch.complete(c);
@@ -844,7 +847,7 @@ pub fn handleNonStreamingGeneration(
     const settled = try reply_mod.settle(allocator, generatedOf(&result), .{
         .reading = reading,
         .stops = stop_sequences,
-        .normalize = !generate_mod.payloadRouted(sampling.constraint),
+        .normalize = !decode_constraints.payloadRouted(sampling.constraint),
         .has_tools = has_tools,
         .tools_json = tools_json,
         .allow_parallel = allow_parallel_tools,
@@ -861,7 +864,7 @@ pub fn handleNonStreamingGeneration(
     var budget_reasoning_allocated = false;
     defer if (budget_reasoning_allocated) allocator.free(budget_truncated_reasoning.?);
 
-    if (!generate_mod.payloadRouted(sampling.constraint) and reasoning_budget >= 0) {
+    if (!decode_constraints.payloadRouted(sampling.constraint) and reasoning_budget >= 0) {
         const think_split = think_tags.splitThinkBlock(reading, final_text, true, opens_think);
         if (think_split.reasoning_content) |reasoning| {
             const capped = try reasoningWithinBudget(allocator, tok, reasoning, reasoning_budget);
@@ -1109,7 +1112,7 @@ pub const StreamingTokenStream = struct {
         /// Why the turn that ended inside its thought was not continued.
         kept: ?[]const u8 = null,
         /// The continuation's forced call, freed once its slot completes.
-        force: ?generate_mod.CallForce = null,
+        force: ?decode_constraints.CallForce = null,
     };
 
     /// Phase A2-streaming: build a token stream backed by a scheduler Slot.
@@ -1323,14 +1326,14 @@ pub const StreamingTokenStream = struct {
             .mtp => {
                 // Mirror the drafter branch — `nextMtp` returns the same
                 // `{tokens, accepted_tokens}` shape.
-                const r = (try gen.nextMtp(allocator)) orelse return null;
+                const r = (try mtp_round.nextMtp(gen, allocator)) orelse return null;
                 defer allocator.free(r.tokens);
                 if (r.tokens.len == 0) {
                     self.finished = true;
                     return null;
                 }
                 var first_idx: usize = 0;
-                while (first_idx < r.tokens.len and generate_mod.isEosId(r.tokens[first_idx], self.eos_token_ids)) : (first_idx += 1) {}
+                while (first_idx < r.tokens.len and spec_types.isEosId(r.tokens[first_idx], self.eos_token_ids)) : (first_idx += 1) {}
                 if (first_idx >= r.tokens.len) {
                     gen.done = true;
                     gen.finish_reason = "stop";
@@ -1340,7 +1343,7 @@ pub const StreamingTokenStream = struct {
                 const first_tok = r.tokens[first_idx];
                 var i: usize = first_idx + 1;
                 while (i < r.tokens.len) : (i += 1) {
-                    if (generate_mod.isEosId(r.tokens[i], self.eos_token_ids)) {
+                    if (spec_types.isEosId(r.tokens[i], self.eos_token_ids)) {
                         gen.done = true;
                         gen.finish_reason = "stop";
                         self.finished = true;
@@ -1362,7 +1365,7 @@ pub const StreamingTokenStream = struct {
                     return null;
                 }
                 var first_idx: usize = 0;
-                while (first_idx < r.tokens.len and generate_mod.isEosId(r.tokens[first_idx], self.eos_token_ids)) : (first_idx += 1) {}
+                while (first_idx < r.tokens.len and spec_types.isEosId(r.tokens[first_idx], self.eos_token_ids)) : (first_idx += 1) {}
                 if (first_idx >= r.tokens.len) {
                     gen.done = true;
                     gen.finish_reason = "stop";
@@ -1372,7 +1375,7 @@ pub const StreamingTokenStream = struct {
                 const first_tok = r.tokens[first_idx];
                 var i: usize = first_idx + 1;
                 while (i < r.tokens.len) : (i += 1) {
-                    if (generate_mod.isEosId(r.tokens[i], self.eos_token_ids)) {
+                    if (spec_types.isEosId(r.tokens[i], self.eos_token_ids)) {
                         gen.done = true;
                         gen.finish_reason = "stop";
                         self.finished = true;
@@ -1446,7 +1449,7 @@ test "requestSpecModes: a loaded DFlash sidecar outranks the checkpoint's MTP he
     r = requestSpecModes(false, true, true, true, plain);
     try std.testing.expect(r.use_mtp and !r.use_drafter);
     // A grammar disables every spec mode, dflash included.
-    var dummy: generate_mod.Constraint = .{ .grammar = undefined, .token_bytes = undefined, .mask_buf = &.{} };
+    var dummy: decode_constraints.Constraint = .{ .grammar = undefined, .token_bytes = undefined, .mask_buf = &.{} };
     r = requestSpecModes(true, true, true, true, .{ .constraint = &dummy });
     try std.testing.expect(!r.use_mtp and !r.use_drafter);
     // Nothing loaded -> regular decode.
@@ -1578,7 +1581,7 @@ pub fn handleStreamingGeneration(
         progress_sent_at = nowMsMonotonic(stream.io);
     }
 
-    const constrained_proto = generate_mod.payloadRouted(sampling.constraint);
+    const constrained_proto = decode_constraints.payloadRouted(sampling.constraint);
     const dialect: ?tool_syntax.Dialect = if (has_tools) (if (lm.chat_config) |cc| try chat_mod.callDialect(allocator, cc) else null) else null;
     var rs = reply_stream.ReplyStream.init(.{
         .reading = reading,
@@ -3447,7 +3450,7 @@ test "a continued thought keeps the request's forced tool_choice: the call is co
             const turns = [_]chat_mod.Message{ user, .{ .role = "assistant", .content = "", .reasoning_content = "hmm" } };
             const prompt = try chat_mod.formatChat(a, &tok, &turns, &config, tools, instruction, true, null, true);
             defer a.free(prompt);
-            var force: ?generate_mod.CallForce = null;
+            var force: ?decode_constraints.CallForce = null;
             defer if (force) |*cf| cf.deinit(a);
             const sampling = continuationSampling(a, &tok, &r, prompt, .{}, &force);
             errdefer std.debug.print("[{s}] {s}\n", .{ f.head, @tagName(choice) });
@@ -3656,7 +3659,7 @@ test "continueAfterThought inherits the head request_id and logs [thought] lines
     server_state.setContinueAfterThought(true);
     defer server_state.setContinueAfterThought(saved_cont);
 
-    var force: ?generate_mod.CallForce = null;
+    var force: ?decode_constraints.CallForce = null;
     defer if (force) |*f| f.deinit(a);
     const step = try continueAfterThought(a, &sch, &tok, &r, slot, generated, params, &force);
     switch (step) {

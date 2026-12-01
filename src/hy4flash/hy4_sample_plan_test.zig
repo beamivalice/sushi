@@ -148,7 +148,7 @@ test "hy4 sample plan: a draw of every mix the load plans runs as one execution 
 }
 
 const Generator = @import("../generate.zig").Generator;
-const CallForce = @import("../generate.zig").CallForce;
+const CallForce = @import("../decode_constraints.zig").CallForce;
 const Tokenizer = @import("../tokenizer.zig").Tokenizer;
 
 /// A served request's tokens, its draws as executions and the pool's asks past the
@@ -170,7 +170,7 @@ fn serve(a: std.mem.Allocator, ld: *contract.Load, prompt: []const u32, sampling
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     try ld.xfm.resetCache();
-    var gen = try Generator.initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, ld.xfm, &tok, prompt, 16, sampling, eos, opts);
+    var gen = try @import("../prefill_job.zig").initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, ld.xfm, &tok, prompt, 16, sampling, eos, opts);
     defer gen.deinit(a);
     var out: Served = .{};
     const draws = if (saved) |p| p.sample.draws else 0;
