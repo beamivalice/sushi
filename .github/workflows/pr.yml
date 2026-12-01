@@ -42,9 +42,11 @@ jobs:
   # skips; the legs' test steps run the same binaries.
   guards:
     runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true
       - run: python3 -m pip install --quiet --break-system-packages pyyaml
       - run: bash tests/test_no_local_paths.sh
       - run: bash tests/hermetic_guards.sh
