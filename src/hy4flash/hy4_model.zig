@@ -3378,13 +3378,15 @@ pub const Model = struct {
             const logits = try self.forward(&.{0});
             _ = mlx.mlx_array_free(logits);
         }
-        const short: usize = @import("../drafter_rows.zig").Policy.short_drafts;
-        if (short > 0 and short < self.config.dfly.draft) {
-            var d_short = try drafter.draftLimit(self, 0, short);
-            d_short.deinit();
+        // Warm every solo draft count `1..dfly.draft` so clamped rounds (`--mtp-max-depth`, `nd == 1`) compile nothing late.
+        if (self.config.dfly.draft > 0) {
+            for (1..@as(usize, self.config.dfly.draft)) |d_w| {
+                var d_w_out = try drafter.draftLimit(self, 0, d_w);
+                d_w_out.deinit();
+            }
+            var d_full = try drafter.draft(self, 0);
+            d_full.deinit();
         }
-        var d_full = try drafter.draft(self, 0);
-        d_full.deinit();
         var zeros: [fwd.verify_rows_max]u32 = @splat(0);
         const start_w: usize = @min(@as(usize, self.config.dfly.draft) + 2, @as(usize, @intCast(fwd.verify_rows_max)) + 1);
         for (start_w..@as(usize, @intCast(fwd.verify_rows_max)) + 1) |w| {
@@ -3430,13 +3432,16 @@ pub const Model = struct {
         var seen_w: u32 = 0;
         var warmed_w: u32 = 0;
         for (2..max_slots + 1) |slots| {
-            const n_use = hy4_plan.groupDraftWidth(@as(usize, self.config.dfly.draft), cap, slots);
-            if (n_use > 0 and slots * (n_use + 1) <= 64) {
+            const max_n_use = hy4_plan.groupDraftWidth(@as(usize, self.config.dfly.draft), cap, slots);
+            if (max_n_use > 0) {
                 for (0..slots) |i| req_ptrs[i] = &reqs[i];
-                const scope = try GemmScope.begin();
-                defer scope.end();
-                try drafter.draftBatch(self, req_ptrs[0..slots], t1s[0..slots], n_use, drafts[0..slots]);
-                for (drafts[0..slots]) |*d| d.deinit();
+                for (1..max_n_use + 1) |n_use| {
+                    if (slots * (n_use + 1) > 64) continue;
+                    const scope = try GemmScope.begin();
+                    defer scope.end();
+                    try drafter.draftBatch(self, req_ptrs[0..slots], t1s[0..slots], n_use, drafts[0..slots]);
+                    for (drafts[0..slots]) |*d| d.deinit();
+                }
             }
             var templates: [hy4_plan.max_group_templates][max_g]u16 = undefined;
             const n_tpl = hy4_plan.groupWidthTemplates(@as(usize, self.config.dfly.draft), cap, slots, &templates);

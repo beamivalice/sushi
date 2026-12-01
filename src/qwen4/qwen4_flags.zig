@@ -2,6 +2,7 @@
 const model = @import("../model.zig");
 const arch_config = @import("../arch/config.zig");
 const flags = @import("../arch/flags.zig");
+const depth_bounds = @import("../mtp_depth_bounds.zig");
 const trunk = @import("../trunk.zig");
 const qwen4_exp = @import("qwen4_exp.zig");
 
@@ -43,6 +44,11 @@ pub const think_refusal = "Qwen off|low|medium|xhigh";
 
 /// Vision encodes on static-bill Cooler run in the pre-sized arena (`qwen4_encode_plan`), requiring no pool cap.
 pub const serve = struct {};
+
+/// Maximum MTP draft depth supported on Qwen4's checkpoint MTP head.
+pub fn mtpDepthCap(_: *const model.ModelConfig) ?flags.MtpDepthCap {
+    return .{ .max_depth = depth_bounds.default_max_depth, .label = "qwen4_exp's MTP head" };
+}
 
 pub const warm = struct {
     pub fn bytes(comptime order: @import("std").builtin.AtomicOrder) u64 {

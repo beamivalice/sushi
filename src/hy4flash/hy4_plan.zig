@@ -534,6 +534,15 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const 
                         try measureProbe(m, p, .{ .rows = n_use, .readout = .all, .keep_hidden = true, .kv = kv, .n = 1, .phase = .draft, .drafter = d, .groups = widths[0..slots] });
                         probes += 1;
                     }
+                    // Also measure the SIMD arm (`total <= PROJECT_ROWS_MAX`) when `n_use` runs NAX, so pre-draft clamping stays within `p.narrow`.
+                    if (slots * (n_use + 1) > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX))) {
+                        const simd_w = @min(n_use, @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) / slots -| 1);
+                        if (simd_w >= 1 and simd_w < n_use) {
+                            var simd_widths: [Drafter.max_batch_slots]u16 = @splat(@intCast(simd_w));
+                            try measureProbe(m, p, .{ .rows = simd_w, .readout = .all, .keep_hidden = true, .kv = kv, .n = draft_deep, .phase = .draft, .drafter = d, .groups = simd_widths[0..slots] });
+                            probes += 1;
+                        }
+                    }
                 }
             }
         };

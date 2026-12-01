@@ -2,6 +2,9 @@
 
 const std = @import("std");
 
+/// Hard draft-depth ceiling shared across launch flags, `--help`, and `mtp.MAX_DEPTH` (MLX-free for host tests).
+pub const default_max_depth: u32 = 8;
+
 pub const Bounds = struct {
     min: u32 = 1,
     /// 0 = no flag: the planner's own cap (cost profile, per-silicon row) applies.

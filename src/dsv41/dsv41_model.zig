@@ -4884,8 +4884,8 @@ fn warmOwn(m: *Model, t1: u32, schedules: enum { both, queued }) !void {
 /// as a copy round's rows are whatever the context held.
 fn warmRound(m: *Model, t1: u32, w: usize) !void {
     try warmBudget(m, w);
-    const short = @import("../drafter_rows.zig").Policy.short_drafts;
-    var d = try draftMeasured(m, t1, .conf, if (w == short + 1) short else null, null);
+    const limit: ?u32 = if (w >= 2 and w <= m.cfg.dspark.block) @intCast(w - 1) else null;
+    var d = try draftMeasured(m, t1, .conf, limit, null);
     defer d.deinit();
     var round: [cfg_mod.ring_slack]u32 = undefined;
     round[0] = t1;

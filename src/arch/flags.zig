@@ -7,6 +7,7 @@
 //! - `think_rank`, `think_help`, `think_refusal`: the arch's words for `--think`;
 //! - `command`: a subcommand (`name`, `runs_gpu`, `help`, `run`);
 //! - `refusal(use)`: a launch flag this arch cannot act on;
+//! - `mtpDepthCap(config)`: optional `?MtpDepthCap` giving the model's draft ceiling (`max_depth`, `label`) above which `--mtp-max-depth`/`--mtp-min-depth` are refused at load;
 //! - `mtp_off_line`, `kvQuantRequestRefusal(kv)`, `kv_quant_choices` (the spellings its cache stores),
 //!   `settings_kv_quant_ignored`: the arch's lines and refusals where it differs from the shared rule;
 //! - `serve` (`install`, `uninstall`) and `warm` (`bytes`, `total`): the MLX-side hooks `arch/serve.zig` reaches.
@@ -148,6 +149,28 @@ pub fn bootLines(config: *const model.ModelConfig, use: LaunchFlagUse, out: *[op
     return out[0..options.len];
 }
 
+/// Draft depth ceiling returned by an arch's optional `mtpDepthCap(config)` hook.
+pub const MtpDepthCap = struct {
+    max_depth: u32,
+    label: []const u8,
+};
+
+threadlocal var mtp_depth_refusal_buf: [192]u8 = undefined;
+
+fn mtpDepthRefusal(comptime t: registry.Tag, config: *const model.ModelConfig, use: LaunchFlagUse) ?[]const u8 {
+    if (comptime !hasDecl(t, "mtpDepthCap")) return null;
+    const cap: MtpDepthCap = flagsOf(t).mtpDepthCap(config) orelse return null;
+    if (cap.max_depth == 0) return null;
+    const fmt = "{s} {d} is above {s} of {d} drafts; use {d} or lower";
+    if (use.mtp_max_depth > cap.max_depth) {
+        return std.fmt.bufPrint(&mtp_depth_refusal_buf, fmt, .{ "--mtp-max-depth", use.mtp_max_depth, cap.label, cap.max_depth, cap.max_depth }) catch "an MTP depth flag is above this model's draft limit";
+    }
+    if (use.mtp_min_depth > cap.max_depth) {
+        return std.fmt.bufPrint(&mtp_depth_refusal_buf, fmt, .{ "--mtp-min-depth", use.mtp_min_depth, cap.label, cap.max_depth, cap.max_depth }) catch "an MTP depth flag is above this model's draft limit";
+    }
+    return null;
+}
+
 /// A launch flag with nothing to act on in this arch, named with the reason; null when every flag given applies.
 /// An explicit flag is refused rather than ignored, before the weights load.
 pub fn archFlagRefusal(config: *const model.ModelConfig, use: LaunchFlagUse) ?[]const u8 {
@@ -158,6 +181,7 @@ pub fn archFlagRefusal(config: *const model.ModelConfig, use: LaunchFlagUse) ?[]
     switch (tag) {
         inline else => |t| {
             if (comptime hasDecl(t, "refusal")) if (flagsOf(t).refusal(config, use)) |r| return r;
+            if (mtpDepthRefusal(t, config, use)) |r| return r;
             return coolerRefusal(t, config, use);
         },
     }
@@ -623,5 +647,46 @@ test "flags: --prefill-chunk-max and --prefill-chunk-min parse 512, 1024, 2048, 
         try testing.expect(model_settings.applies("prefill_chunk_max", settingsFit(&cfg)));
         try testing.expect(model_settings.applies("prefill_chunk_min", settingsFit(&cfg)));
         try testing.expectEqual(@as([]const []const u8, &model_settings.chunk_choices), model_settings.findKey(&model_settings.model_keys, "prefill_chunk_max").?.choices);
+    }
+}
+
+test "arch flags: uniform MTP depth cap validation across deepseek_v41, hy_v4_flash, and qwen4_exp" {
+    // DeepSeek-V4.1: capped by DSpark block, checks --mtp-max-depth before --mtp-min-depth, and orders after arch refusal / before --drafter.
+    if (built("deepseek_v41")) {
+        var ds = model.ModelConfig{ .model_type = "deepseek_v41", .cooler = .{ .for_test = true } };
+        ds.dsv41 = .{ .dspark = .{ .block = 5 } };
+        try testing.expectEqualStrings("--mtp-max-depth 6 is above deepseek_v41's DSpark block of 5 drafts; use 5 or lower", archFlagRefusal(&ds, .{ .mtp_max_depth = 6 }).?);
+        try testing.expectEqualStrings("--mtp-min-depth 7 is above deepseek_v41's DSpark block of 5 drafts; use 5 or lower", archFlagRefusal(&ds, .{ .mtp_min_depth = 7 }).?);
+        try testing.expectEqualStrings("--mtp-max-depth 6 is above deepseek_v41's DSpark block of 5 drafts; use 5 or lower", archFlagRefusal(&ds, .{ .mtp_min_depth = 7, .mtp_max_depth = 6 }).?);
+        try testing.expectEqualStrings("--mtp-max-depth 6 is above deepseek_v41's DSpark block of 5 drafts; use 5 or lower", archFlagRefusal(&ds, .{ .mtp_max_depth = 6, .drafter = true }).?);
+        try testing.expect(std.mem.startsWith(u8, archFlagRefusal(&ds, .{ .kv_quant = true, .mtp_max_depth = 6 }).?, "--kv-quant has no effect on deepseek_v41"));
+        try testing.expect(archFlagRefusal(&ds, .{ .mtp_min_depth = 5, .mtp_max_depth = 5 }) == null);
+
+        ds.dsv41 = .{ .dspark = .{ .block = 0 } };
+        try testing.expect(archFlagRefusal(&ds, .{ .mtp_max_depth = 6 }) == null);
+    }
+
+    // Hy4-Flash: capped by DFly2 block and bounded by the verify window; null when no DFly2 draft config.
+    if (built("hy_v4_flash")) {
+        var hy = model.ModelConfig{ .model_type = "hy_v4_flash" };
+        try testing.expect(archFlagRefusal(&hy, .{ .mtp_max_depth = 8 }) == null);
+
+        hy.hy4flash = .{ .dfly = .{ .draft = 5 } };
+        try testing.expectEqualStrings("--mtp-max-depth 6 is above hy_v4_flash's DFly2 block of 5 drafts; use 5 or lower", archFlagRefusal(&hy, .{ .mtp_max_depth = 6 }).?);
+        try testing.expectEqualStrings("--mtp-min-depth 6 is above hy_v4_flash's DFly2 block of 5 drafts; use 5 or lower", archFlagRefusal(&hy, .{ .mtp_min_depth = 6 }).?);
+        try testing.expect(archFlagRefusal(&hy, .{ .mtp_min_depth = 1, .mtp_max_depth = 5 }) == null);
+
+        hy.hy4flash = .{ .dfly = .{ .draft = 12 } };
+        try testing.expectEqualStrings("--mtp-max-depth 8 is above hy_v4_flash's verify window of 7 drafts; use 7 or lower", archFlagRefusal(&hy, .{ .mtp_max_depth = 8 }).?);
+        try testing.expect(archFlagRefusal(&hy, .{ .mtp_max_depth = 7 }) == null);
+    }
+
+    // Qwen4: capped by MTP head limit (8 drafts).
+    if (built("qwen4_exp")) {
+        var qw = model.ModelConfig{ .model_type = "qwen4_exp", .cooler = .{ .for_test = true } };
+        try testing.expect(archFlagRefusal(&qw, .{ .mtp_min_depth = 8, .mtp_max_depth = 8 }) == null);
+        try testing.expectEqualStrings("--mtp-max-depth 9 is above qwen4_exp's MTP head of 8 drafts; use 8 or lower", archFlagRefusal(&qw, .{ .mtp_max_depth = 9 }).?);
+        try testing.expectEqualStrings("--mtp-min-depth 9 is above qwen4_exp's MTP head of 8 drafts; use 8 or lower", archFlagRefusal(&qw, .{ .mtp_min_depth = 9 }).?);
+        try testing.expectEqualStrings("--mtp-max-depth 9 is above qwen4_exp's MTP head of 8 drafts; use 8 or lower", archFlagRefusal(&qw, .{ .mtp_max_depth = 9, .drafter = true }).?);
     }
 }
