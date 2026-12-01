@@ -225,7 +225,7 @@ pub const SsdBudgetChoice = struct {
     tenths: u32 = 0,
     /// The `iogpu.wired_limit_mb` that earned a 128 GB Mac the larger default; 0 = none did.
     wired_limit_mb: u64 = 0,
-    /// The RAM default holds every routed expert resident (a 192 or 256 GB Mac).
+    /// The RAM default holds every routed expert resident (a 48, 64, 192, 256 or 512 GB Mac where it fits).
     resident: bool = false,
 };
 
@@ -329,6 +329,7 @@ pub const RamTier = enum {
     gb128,
     gb192,
     gb256,
+    gb512,
 
     fn gib(self: RamTier) u64 {
         return switch (self) {
@@ -338,6 +339,7 @@ pub const RamTier = enum {
             .gb128 => 128,
             .gb192 => 192,
             .gb256 => 256,
+            .gb512 => 512,
         };
     }
 
@@ -345,7 +347,7 @@ pub const RamTier = enum {
     /// resident, one that cannot streams at the largest budget its limits and preflight admit.
     fn wantsResident(self: RamTier) bool {
         return switch (self) {
-            .gb48, .gb64, .gb192, .gb256 => true,
+            .gb48, .gb64, .gb192, .gb256, .gb512 => true,
             .gb96, .gb128 => false,
         };
     }
@@ -381,7 +383,7 @@ pub const RamDefault = struct {
 
 /// PURE: the budget a load takes with no flag and no setting. A 96 GB Mac streams at 80 GiB and a 128 GB Mac at
 /// 96, or 108 once `iogpu.wired_limit_mb` is at least 120000;
-/// 48, 64, 192 and 256 GB Macs load fully resident (`resident_need`, the planner's bytes for it, 0 = the pack cannot)
+/// 48, 64, 192, 256 and 512 GB Macs load fully resident (`resident_need`, the planner's bytes for it, 0 = the pack cannot)
 /// where the limits and the preflight hold it, else at the largest streamed budget they do.
 /// A budget the limits cannot hold beside `beside` (the 1M request bill and the image encode) steps down to the
 /// largest whole-GiB streamed budget they do, and one whose load needs more than `limits.free` (`preflight.needAt`,
@@ -412,7 +414,7 @@ fn limitsDefault(tier: RamTier, resident_need: u64, beside: u64, limits: bills_m
     const wanted: u64 = switch (tier) {
         .gb96 => 80 * GiB,
         .gb128 => if (limits.wired_limit >= wired_limit_for_108) 108 * GiB else 96 * GiB,
-        .gb48, .gb64, .gb192, .gb256 => resident_need,
+        .gb48, .gb64, .gb192, .gb256, .gb512 => resident_need,
     };
     const by_ceiling = limits.ceiling -| limits.margin -| beside;
     const by_wire = if (limits.user_wire > 0) limits.user_wire -| limits.user_wire_margin -| beside else std.math.maxInt(u64);
@@ -468,7 +470,7 @@ pub fn stepDownLine(buf: []u8, d: RamDefault) []const u8 {
 }
 
 /// The refusal for a load that needs a budget and has no default: names the flag, the setting and the two tiers' defaults.
-pub const budget_required_message = "This checkpoint streams its experts from SSD and needs --memory-budget-gb <n[.d]> or \"memory_budget_gb\" in model-settings.json; with neither, a 48, 64, 192 or 256 GB Mac loads the pack fully resident where its memory holds it and else takes the largest budget that fits, a 96 GB Mac takes 80, and a 128 GB Mac 96 (108 with iogpu.wired_limit_mb at 120000 or more); a Mac of another memory size has no default.";
+pub const budget_required_message = "This checkpoint streams its experts from SSD and needs --memory-budget-gb <n[.d]> or \"memory_budget_gb\" in model-settings.json; with neither, a 48, 64, 192, 256 or 512 GB Mac loads the pack fully resident where its memory holds it and else takes the largest budget that fits, a 96 GB Mac takes 80, and a 128 GB Mac 96 (108 with iogpu.wired_limit_mb at 120000 or more); a Mac of another memory size has no default.";
 
 /// The refusal of a streamed load with no flag, no setting and no RAM tier to take a default from.
 pub fn requireBudgetSource(choice: SsdBudgetChoice, tier: ?RamTier) error{ExpertStreamingRequired}!void {
@@ -1446,8 +1448,9 @@ test "a load with no flag and no setting takes its RAM tier's budget" {
     try t.expectEqual(RamTier.gb128, ramTier(127 * GiB).?);
     try t.expectEqual(RamTier.gb192, ramTier(192 * GiB).?);
     try t.expectEqual(RamTier.gb256, ramTier(256 * GiB).?);
+    try t.expectEqual(RamTier.gb512, ramTier(512 * GiB).?);
     // Any other size has no default: the budget stays required.
-    try t.expectEqual(@as(?RamTier, null), ramTier(512 * GiB));
+    try t.expectEqual(@as(?RamTier, null), ramTier(1024 * GiB));
     try t.expectEqual(@as(?RamTier, null), ramTier(0));
 
     // Roomy limits: 96 GB takes 80; 128 GB takes 108 only with the wired limit raised to 120000 MB or more.
@@ -1498,7 +1501,7 @@ test "a load with no flag and no setting takes its RAM tier's budget" {
     try t.expect(by_wire.bytes + beside + GiB <= 125 * GB);
 }
 
-test "192 and 256 GB Macs load the shipped pack fully resident, a pack too big for the limits streams instead" {
+test "192, 256 and 512 GB Macs load the shipped pack fully resident, a pack too big for the limits streams instead" {
     const t = testing;
     const GiB: u64 = 1 << 30;
     const GB: u64 = 1_000_000_000;
@@ -1508,6 +1511,7 @@ test "192 and 256 GB Macs load the shipped pack fully resident, a pack too big f
     for ([_]struct { tier: RamTier, ceiling: u64, wire: u64 }{
         .{ .tier = .gb192, .ceiling = 172 * GB, .wire = 175 * GB },
         .{ .tier = .gb256, .ceiling = 230 * GB, .wire = 233 * GB },
+        .{ .tier = .gb512, .ceiling = 460 * GB, .wire = 466 * GB },
     }) |c| {
         const limits = bills_machine.BudgetLimits{ .ceiling = c.ceiling, .ceiling_name = "the GPU working set", .margin = GiB, .user_wire = c.wire, .user_wire_name = "vm.global_user_wire_limit", .user_wire_margin = GiB };
         const d = ramDefaultBudget(c.tier, shipped, beside, limits, TestPreflight{});
@@ -1636,6 +1640,9 @@ test "a 48 and a 64 GB Mac are RAM tiers within 3% of their size; a 32 or 36 GB 
     defer status.total_mem_override = was;
     status.total_mem_override = 64 * GiB;
     try t.expectEqual(@as(?RamTier, .gb64), ramDefaultTierFor(&asks));
+    try requireBudgetSource(.{ .bytes = 0, .origin = .none, .setting_ignored = false }, ramDefaultTierFor(&asks));
+    status.total_mem_override = 512 * GiB;
+    try t.expectEqual(@as(?RamTier, .gb512), ramDefaultTierFor(&asks));
     try requireBudgetSource(.{ .bytes = 0, .origin = .none, .setting_ignored = false }, ramDefaultTierFor(&asks));
     status.total_mem_override = 36 * GiB;
     try t.expectError(error.ExpertStreamingRequired, requireBudgetSource(.{ .bytes = 0, .origin = .none, .setting_ignored = false }, ramDefaultTierFor(&asks)));
