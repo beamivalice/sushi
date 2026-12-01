@@ -1,5 +1,5 @@
 //! Rule `promise-active`: a fn that reads the GPU's active bytes (`.activeBytes()`) and never asks
-//! `bills.promisedActive`. A promise (admission, a headroom, a load's fit, a pinned context or chunk) counts the decoder
+//! `bills_machine.promisedActive`. A promise (admission, a headroom, a load's fit, a pinned context or chunk) counts the decoder
 //! pools a lease lent out of the active bytes in use; a reading that took them raw promised them free (the lessee's
 //! own reading too: it frees only its own model's). A report or the lent term's own measure is an allowlist entry with
 //! its reason. Token scan, no Sema.
@@ -26,6 +26,6 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
             if (tree.tokenTag(u) == .identifier and std.mem.eql(u8, tree.tokenSlice(u), "promisedActive")) break true;
         } else false;
         if (asks) continue;
-        try report.add(tree, t, owner.key, "the active bytes read raw: a promise takes them through bills.promisedActive", .{});
+        try report.add(tree, t, owner.key, "the active bytes read raw: a promise takes them through bills_machine.promisedActive", .{});
     }
 }

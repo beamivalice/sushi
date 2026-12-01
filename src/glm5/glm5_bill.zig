@@ -4,6 +4,7 @@ const arch_config = @import("../arch/config.zig");
 const model_mod = @import("../model.zig");
 const fixtures = @import("../bills_fixtures_test.zig");
 const bills = @import("../bills.zig");
+const bills_machine = @import("../bills_machine.zig");
 const PinCfg = fixtures.PinCfg;
 const fp8_block = @import("../fp8_block.zig");
 const glm5_generate = @import("glm5_generate.zig");
@@ -149,7 +150,7 @@ pub fn requestBill(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u
         glmCommitStateBytes(config, seq, warm, kv_bits) +| glmThoughtPointBytes(config, warm),
     )) *| 5 / 4 +|
         (if (config.expert_streaming) config.expert_fill_peak_bytes else 0) +|
-        bills.cadenceInflightBytes(bills.mlx_mb_per_buffer);
+        bills_machine.cadenceInflightBytes(bills_machine.mlx_mb_per_buffer);
 }
 
 pub fn transientReserve(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, seq: u64) ?u64 {

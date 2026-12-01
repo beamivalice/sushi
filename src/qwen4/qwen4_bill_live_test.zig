@@ -1,5 +1,6 @@
 //! Flash-Next bills against live memory: the request chunk chooser, SSD-first and the reservation clamp.
 const bills = @import("../bills.zig");
+const bills_machine = @import("../bills_machine.zig");
 const fixtures = @import("../bills_fixtures_test.zig");
 const launch_state = @import("../server_state.zig");
 const model_mod = @import("../model.zig");
@@ -281,9 +282,9 @@ test "SSD-first is gated on a DISK TIER: with --prefix-cache-disk off, qwen4_exp
     defer prefix_cache_mod.ssd_first_override = orig_over;
     prefix_cache_mod.ssd_first_override = true; // the env switch is not what is on trial
     // The budget is a property of the machine; the test's machine is a 128 GB one, not the runner.
-    const orig_ceiling = bills.static_ceiling_override;
-    defer bills.static_ceiling_override = orig_ceiling;
-    bills.static_ceiling_override = 109_395 * (1 << 20);
+    const orig_ceiling = bills_machine.static_ceiling_override;
+    defer bills_machine.static_ceiling_override = orig_ceiling;
+    bills_machine.static_ceiling_override = 109_395 * (1 << 20);
 
     try t.expect(!prefix_cache_mod.ssdFirstActive(&cfg, false, true));
     try t.expect(prefix_cache_mod.ssdFirstActive(&cfg, true, true));
@@ -328,33 +329,33 @@ test "an explicitly raised iogpu.wired_limit_mb is a FLOOR under the ceiling" {
     const mb: u64 = 1024 * 1024;
     const total_ram: u64 = 131_072 * mb;
     const working_set: u64 = 120_000 * mb;
-    const saved = bills.wired_limit_mb_override;
-    defer bills.wired_limit_mb_override = saved;
-    bills.wired_limit_mb_override = 120_000;
+    const saved = bills_machine.wired_limit_mb_override;
+    defer bills_machine.wired_limit_mb_override = saved;
+    bills_machine.wired_limit_mb_override = 120_000;
 
     try t.expectEqual(@as(u64, 1 << 30), launch_state.WIRED_LIMIT_MARGIN_BYTES);
-    try t.expectEqual(@as(?u64, 118_976 * mb), bills.wiredLimitFloor(120_000 * mb, total_ram, launch_state.WIRED_LIMIT_MARGIN_BYTES));
+    try t.expectEqual(@as(?u64, 118_976 * mb), bills_machine.wiredLimitFloor(120_000 * mb, total_ram, launch_state.WIRED_LIMIT_MARGIN_BYTES));
     // Owner ruling: any declared value is a declaration, the macOS default's 75% of RAM and under included; none
     // declared is no floor; and however absurd the sysctl, never plan within the margin of physical RAM.
-    try t.expectEqual(@as(?u64, 97_280 * mb), bills.wiredLimitFloor(98_304 * mb, total_ram, launch_state.WIRED_LIMIT_MARGIN_BYTES));
-    try t.expectEqual(@as(?u64, null), bills.wiredLimitFloor(null, total_ram, launch_state.WIRED_LIMIT_MARGIN_BYTES));
-    try t.expectEqual(@as(?u64, 118_976 * mb), bills.wiredLimitFloor(120_000 * mb, 0, launch_state.WIRED_LIMIT_MARGIN_BYTES));
-    try t.expectEqual(@as(?u64, total_ram - launch_state.WIRED_LIMIT_MARGIN_BYTES), bills.wiredLimitFloor(400 * (1 << 30), total_ram, launch_state.WIRED_LIMIT_MARGIN_BYTES));
+    try t.expectEqual(@as(?u64, 97_280 * mb), bills_machine.wiredLimitFloor(98_304 * mb, total_ram, launch_state.WIRED_LIMIT_MARGIN_BYTES));
+    try t.expectEqual(@as(?u64, null), bills_machine.wiredLimitFloor(null, total_ram, launch_state.WIRED_LIMIT_MARGIN_BYTES));
+    try t.expectEqual(@as(?u64, 118_976 * mb), bills_machine.wiredLimitFloor(120_000 * mb, 0, launch_state.WIRED_LIMIT_MARGIN_BYTES));
+    try t.expectEqual(@as(?u64, total_ram - launch_state.WIRED_LIMIT_MARGIN_BYTES), bills_machine.wiredLimitFloor(400 * (1 << 30), total_ram, launch_state.WIRED_LIMIT_MARGIN_BYTES));
 
     const box96: u64 = 96_000 * mb;
     const six: u64 = 6 << 30;
-    try t.expectEqual(@as(?u64, 90_000 * mb - six), bills.wiredLimitFloor(90_000 * mb, box96, six));
-    try t.expectEqual(@as(?u64, box96 - six), bills.wiredLimitFloor(96_000 * mb, box96, six));
-    try t.expectEqual(@as(?u64, 90_000 * mb - launch_state.WIRED_LIMIT_MARGIN_BYTES), bills.wiredLimitFloor(90_000 * mb, box96, launch_state.WIRED_LIMIT_MARGIN_BYTES));
+    try t.expectEqual(@as(?u64, 90_000 * mb - six), bills_machine.wiredLimitFloor(90_000 * mb, box96, six));
+    try t.expectEqual(@as(?u64, box96 - six), bills_machine.wiredLimitFloor(96_000 * mb, box96, six));
+    try t.expectEqual(@as(?u64, 90_000 * mb - launch_state.WIRED_LIMIT_MARGIN_BYTES), bills_machine.wiredLimitFloor(90_000 * mb, box96, launch_state.WIRED_LIMIT_MARGIN_BYTES));
 
     // No floor is `physicalMemoryCeiling` exactly.
     const cfg = fixtures.qwen4ExpLive364kConfig();
-    const declared_floor = bills.wiredLimitFloor(120_000 * mb, total_ram, launch_state.WIRED_LIMIT_MARGIN_BYTES).?;
+    const declared_floor = bills_machine.wiredLimitFloor(120_000 * mb, total_ram, launch_state.WIRED_LIMIT_MARGIN_BYTES).?;
     const footprint: u64 = 87_722 * mb;
     for ([_]u64{ 0, 12_934 * mb, 400 * (1 << 30) }) |free| {
         try t.expectEqual(
-            bills.physicalMemoryCeiling(working_set, footprint, free),
-            bills.gpuCeilingWithWiredFloor(working_set, footprint, free, null),
+            bills_machine.physicalMemoryCeiling(working_set, footprint, free),
+            bills_machine.gpuCeilingWithWiredFloor(working_set, footprint, free, null),
         );
     }
 
@@ -365,15 +366,15 @@ test "an explicitly raised iogpu.wired_limit_mb is a FLOOR under the ceiling" {
     const shared = bills.WarmPrefix{ .matched_tokens = 448_531, .capacity_tokens = 448_531, .will_donate = false };
     const needed = bills.prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, 512, shared);
     try t.expectEqual(@as(u64, 17_504), needed / mb);
-    try t.expect(needed > bills.gpuCeilingWithWiredFloor(working_set, footprint, 10_000 * mb, null) -| footprint);
-    const lifted = bills.gpuCeilingWithWiredFloor(working_set, footprint, 12_934 * mb, declared_floor);
+    try t.expect(needed > bills_machine.gpuCeilingWithWiredFloor(working_set, footprint, 10_000 * mb, null) -| footprint);
+    const lifted = bills_machine.gpuCeilingWithWiredFloor(working_set, footprint, 12_934 * mb, declared_floor);
     try t.expectEqual(@as(u64, 31_254), (lifted -| footprint) / mb);
     try t.expect(needed <= lifted -| footprint);
 
     // Under a declared limit the margin holds however much RAM is free: a load on a quiet box saw the
     // working set, the margin gone, and proved a context its own requests then refused.
-    try t.expectEqual(declared_floor, bills.gpuCeilingWithWiredFloor(working_set, 0, working_set, declared_floor));
-    try t.expectEqual(declared_floor, bills.gpuCeilingWithWiredFloor(working_set, footprint, 400 * (1 << 30), declared_floor));
+    try t.expectEqual(declared_floor, bills_machine.gpuCeilingWithWiredFloor(working_set, 0, working_set, declared_floor));
+    try t.expectEqual(declared_floor, bills_machine.gpuCeilingWithWiredFloor(working_set, footprint, 400 * (1 << 30), declared_floor));
 }
 
 test "the admission probe bills the request's OWN kv-quant and chunking, not the process defaults" {
@@ -447,8 +448,8 @@ test "Flash-Next streamed: a request refused at admission for its max_tokens nam
     const ram = @import("../status.zig").getTotalMemBytes();
     const saved_margin = launch_state.wired_margin_flag_bytes;
     defer launch_state.wired_margin_flag_bytes = saved_margin;
-    bills.wired_limit_mb_override = ram >> 20;
-    defer bills.wired_limit_mb_override = null;
+    bills_machine.wired_limit_mb_override = ram >> 20;
+    defer bills_machine.wired_limit_mb_override = null;
     var prompt: [15]u32 = undefined;
     for (&prompt, 0..) |*p, i| p.* = @intCast(i + 10);
     const asked: u32 = @intCast(config.contextCap() - prompt.len);
@@ -518,7 +519,7 @@ test "Flash-Next streamed: the ssd budget a refused budget names is admitted und
     model_load.applyModelSettings(&config, .{});
     const gib: u64 = 1 << 30;
     // A 32 GB Mac with iogpu.wired_limit_mb 28000: its floor under the 1 GiB margin is the ceiling every check reads.
-    const readings = bills.FitReadings{ .ceiling = .{ .declared = 28000 << 20, .working_set = 21 * gib, .total_ram = 32 * gib, .margin = gib, .unplanned = gib }, .free = 20 * gib };
+    const readings = bills_machine.FitReadings{ .ceiling = .{ .declared = 28000 << 20, .working_set = 21 * gib, .total_ram = 32 * gib, .margin = gib, .unplanned = gib }, .free = 20 * gib };
     const asked: u64 = 30 * gib;
     var planned = config;
     model_load.applyStreamingPlan(&planned, try model_load.planExpertStreamingWith(t.io, a, &config, dir, asked, false, 0), asked);
@@ -562,7 +563,7 @@ test "Flash-Next streamed: the ssd budget a fit refusal names passes the preflig
     const resident = plan.split.trunk +| plan.split.mtp +| plan.split.vision;
     // A 32 GB Mac at iogpu.wired_limit_mb 28000 (floor 26976 MB under the 1 GiB margin), its free RAM below the floor.
     for ([_]u64{ 6, 8 }) |free_gib| {
-        const readings = bills.FitReadings{ .ceiling = .{ .declared = 28000 << 20, .working_set = 28000 << 20, .total_ram = 32 * gib, .margin = gib, .unplanned = gib }, .free = free_gib * gib };
+        const readings = bills_machine.FitReadings{ .ceiling = .{ .declared = 28000 << 20, .working_set = 28000 << 20, .total_ram = 32 * gib, .margin = gib, .unplanned = gib }, .free = free_gib * gib };
         _ = bills.expertCacheRefusal(&planned, resident, readings) orelse return error.TestExpectedRefusal;
         const plan_at = model_load.BudgetPlanner{ .io = t.io, .allocator = a, .config = &config, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
         const fits = bills.streamedBudgetThatFits(asked, 0, model_load.LoadPlanner{ .plan = plan_at, .readings = readings });
@@ -592,7 +593,7 @@ test "Flash-Next: the ssd budget a resident or streamed preflight refusal names 
     for ([_]u32{ 0, 262_144 }) |ctx| for ([_]u64{ 0, 28000 }) |wired_mb| for ([_]u64{ 4, 8, 12, 16 }) |free_gib| {
         launch_state.server_config.max_context_size = @min(ctx, config.contextCap());
         const ws: u64 = if (wired_mb > 0) wired_mb * mib else 21 * gib;
-        const readings = bills.FitReadings{ .ceiling = .{ .declared = if (wired_mb > 0) wired_mb * mib else null, .working_set = ws, .total_ram = 32 * gib, .margin = gib, .unplanned = gib }, .free = free_gib * gib };
+        const readings = bills_machine.FitReadings{ .ceiling = .{ .declared = if (wired_mb > 0) wired_mb * mib else null, .working_set = ws, .total_ram = 32 * gib, .margin = gib, .unplanned = gib }, .free = free_gib * gib };
         const fits = bills.streamedBudgetThatFits(512 << 30, 0, model_load.LoadPlanner{ .plan = plan_at, .readings = readings });
         if (fits == 0) continue;
         named += 1;
@@ -629,7 +630,7 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
     // A 32 GB M1 at iogpu.wired_limit_mb 28000 (floor 26976 MB under the 1 GiB margin): about 21 GB free, then free RAM
     // 200 MB over and under the cut's need.
     for ([_]u64{ 21 * gib, 6_670_866_778 + 200 * mib, 6_670_866_778 - 200 * mib }) |free| {
-        const readings = bills.FitReadings{ .ceiling = .{ .declared = 28000 * mib, .working_set = 28000 * mib, .total_ram = 32 * gib, .margin = gib, .unplanned = gib }, .free = free };
+        const readings = bills_machine.FitReadings{ .ceiling = .{ .declared = 28000 * mib, .working_set = 28000 * mib, .total_ram = 32 * gib, .margin = gib, .unplanned = gib }, .free = free };
         const planner = model_load.LoadPlanner{ .plan = plan_at, .readings = readings };
         for ([_]u64{ 17, 18 }) |budget| got.add(planner.needAt(budget * gib).? == 0);
         got.add(bills.streamedBudgetThatFits(512 * gib, 0, planner));
@@ -707,27 +708,27 @@ test "under a declared wired limit the RAM hot-cache budget leaves the unplanned
     cfg.pinned_context = 0;
     // #110's box: 64 GB, iogpu.wired_limit_mb=59392, --wired-margin-gib 4; the working set tracks the sysctl.
     const saved_total = status.total_mem_override;
-    const saved_wired = bills.wired_limit_mb_override;
+    const saved_wired = bills_machine.wired_limit_mb_override;
     const saved_margin = launch_state.wired_margin_flag_bytes;
     const saved_avail = status.available_mem_override;
-    const saved_static = bills.static_ceiling_override;
+    const saved_static = bills_machine.static_ceiling_override;
     defer {
         status.total_mem_override = saved_total;
-        bills.wired_limit_mb_override = saved_wired;
+        bills_machine.wired_limit_mb_override = saved_wired;
         launch_state.wired_margin_flag_bytes = saved_margin;
         status.available_mem_override = saved_avail;
-        bills.static_ceiling_override = saved_static;
+        bills_machine.static_ceiling_override = saved_static;
     }
     status.total_mem_override = 64 * GiB;
-    bills.wired_limit_mb_override = 59_392;
+    bills_machine.wired_limit_mb_override = 59_392;
     launch_state.wired_margin_flag_bytes = 4 * GiB;
     status.available_mem_override = 3_501 * MiB;
-    bills.static_ceiling_override = 59_392 * MiB;
+    bills_machine.static_ceiling_override = 59_392 * MiB;
 
     var idle: u64 = 0;
     const budget = bills.prefixCacheMemForLoad(&cfg, 64 * GiB, .{}, &idle);
     const active: u64 = gpu.activeBytes();
-    const floor = bills.currentGpuMemoryCeiling(active);
+    const floor = bills_machine.currentGpuMemoryCeiling(active);
     const kv_bits = bills.defaultKvBits(&cfg);
     const ctx_kv = bills.sessionBytesPerToken(&cfg, kv_bits) *| 262_144 +| bills.slotRingBytes(&cfg, kv_bits);
     const reserve = bills.prefillTransientReserve(&cfg, kv_bits, bills.clampReserveWidth(&cfg, cfg.pinned_prefill_chunk));

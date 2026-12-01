@@ -13,6 +13,7 @@ const Tokenizer = @import("tokenizer.zig").Tokenizer;
 const trunk_mod = @import("trunk.zig");
 const Trunk = trunk_mod.Trunk;
 const bills = @import("bills.zig");
+const bills_machine = @import("bills_machine.zig");
 const arch_state = @import("arch/arch_state.zig");
 const manifest = @import("pipeline_manifest.zig");
 const expert_stream = @import("expert_stream.zig");
@@ -98,7 +99,7 @@ pub var bill_for_test: ?u64 = null;
 pub const Longest = struct { asked: u64, held: u64, bill: u64 };
 pub var longest_for_test: ?Longest = null;
 
-fn underDeclaredLimit(buf: []u8, c: bills.Ceiling) []const u8 {
+fn underDeclaredLimit(buf: []u8, c: bills_machine.Ceiling) []const u8 {
     const declared = c.declared.? >> 20;
     const mb = bills.mbUp(c.unplanned);
     if (c.unplanned <= c.margin)
@@ -200,7 +201,7 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
     const chunk: u32 = if (fixed != 0) fixed else bills.warmChunkAdmitted(c, bits, top, headroom);
     if (chunk == 0) {
         const floor = bills.PREFILL_CHUNK_LADDER[bills.PREFILL_CHUNK_LADDER.len - 1];
-        const ceil = bills.ceilingNow();
+        const ceil = bills_machine.ceilingNow();
         var under_buf: [160]u8 = undefined;
         const under = if (ceil.declared != null) underDeclaredLimit(&under_buf, ceil) else "the GPU working set";
         log.warn("[warm] no prefill chunk fits beside the load: the narrowest ({d} rows) needs {d} MB, the headroom is {d} MB (under {s}); a lower --ssd-budget-gb leaves room\n", .{

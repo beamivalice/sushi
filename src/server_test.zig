@@ -15,6 +15,7 @@ const http_conn = @import("http_conn.zig");
 const scheduler_mod = @import("scheduler.zig");
 const test_support = @import("test_support.zig");
 const bills = @import("bills.zig");
+const bills_machine = @import("bills_machine.zig");
 const model_mod = @import("model.zig");
 const trunk = @import("trunk.zig");
 const http = @import("http.zig");
@@ -976,19 +977,19 @@ fn readExact(fd: std.posix.fd_t, out: []u8) !void {
 
 /// Declares an `iogpu.wired_limit_mb` whose floor (the limit less the margin) is `floor` bytes, refused when the bill
 /// would read another: a cell under a floor it does not have tests nothing. The limit is the box's RAM, since a floor
-/// is also at most the RAM less the margin (`bills.wiredLimitFloor`). `clearWiredFloor` restores both.
+/// is also at most the RAM less the margin (`bills_machine.wiredLimitFloor`). `clearWiredFloor` restores both.
 fn setWiredFloor(floor: u64) !void {
     const total = @import("status.zig").getTotalMemBytes();
     const limit_mb: u64 = total >> 20;
-    bills.wired_limit_mb_override = limit_mb;
+    bills_machine.wired_limit_mb_override = limit_mb;
     server_state.wired_margin_flag_bytes = (limit_mb << 20) - floor;
-    if (bills.ceilingNow().floor() == floor) return;
+    if (bills_machine.ceilingNow().floor() == floor) return;
     clearWiredFloor();
     return error.WiredFloorNotDeclared;
 }
 
 fn clearWiredFloor() void {
-    bills.wired_limit_mb_override = null;
+    bills_machine.wired_limit_mb_override = null;
     server_state.wired_margin_flag_bytes = null;
 }
 

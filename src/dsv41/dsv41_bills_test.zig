@@ -2,6 +2,7 @@
 //! decoder pools a prefill may lend. MLX-free, so the host tier runs it.
 const std = @import("std");
 const bills = @import("../bills.zig");
+const bills_machine = @import("../bills_machine.zig");
 const dsv41_bill = @import("dsv41_bill.zig");
 const dsv41_borrow = @import("dsv41_borrow.zig");
 const dsv41_wide_bytes = @import("dsv41_wide_bytes.zig");
@@ -62,7 +63,7 @@ test "issue 105: a raised --wired-margin-gib lowers the declared ceiling only, s
     // The report: an M5 at iogpu.wired_limit_mb=124518 with --wired-margin-gib 16 for other apps' models, DeepSeek STQ
     // 1.75 at --ssd-budget-gb 100 loaded (~99.4 GB active).
     const margin: u64 = 16 * GiB;
-    const declared: u64 = bills.wiredLimitFloor(124_518 * MiB, 128 * GiB, margin).?;
+    const declared: u64 = bills_machine.wiredLimitFloor(124_518 * MiB, 128 * GiB, margin).?;
     try t.expectEqual(@as(u64, 108_134 * MiB), declared);
     const active: u64 = 99_400 * MiB;
     const width = bills.widestChunkAdmitted(&config, 16, 8192, bills.prefillHeadroomFrom(declared, active, 0));
@@ -438,11 +439,11 @@ test "DeepSeek: a streamed load the preflight and the fit admit on a 32 GB Mac l
     const top = bills.widestServedRung(&config);
 
     // Free memory: every reading the preflight admits leaves the warm a chunk.
-    const ceiling = bills.wiredLimitFloor(28_000 * MiB, 32 << 30, 1 << 30).?;
+    const ceiling = bills_machine.wiredLimitFloor(28_000 * MiB, 32 << 30, 1 << 30).?;
     const need = bills.loadRequirementBytes(&config, weights, true, 0);
     var avail = need -| (2 << 30);
     while (avail < need + (2 << 30)) : (avail += 50 * MiB) {
-        if (bills.memInsufficientForLoad(weights, avail, need)) {
+        if (bills_machine.memInsufficientForLoad(weights, avail, need)) {
             // The refusal's budget is one the ledger's planner fits in what is free.
             const fits = bills.streamedBudgetThatFits(config.expert_ssd_budget_bytes, avail, SlotPlanner{ .config = &config, .weights = weights });
             if (fits > 0) try t.expect(SlotPlanner.needAt(.{ .config = &config, .weights = weights }, fits << 30).? <= avail);
@@ -474,8 +475,8 @@ test "DeepSeek: the iogpu.wired_limit_mb a refused ssd budget names admits that 
     // macOS's default limit and two declared ones, at the default margin and a raised one; a budget just past each.
     for ([_]u64{ 1, 4 }) |margin_gib| for ([_]u64{ 0, 100_000, 110_000 }) |wired_mb| {
         const unplanned = margin_gib * GiB;
-        const floor = bills.wiredLimitFloor(if (wired_mb > 0) wired_mb * MiB else null, ram, unplanned);
-        const r = bills.FitReadings{ .ceiling = .{ .declared = if (wired_mb > 0) wired_mb * MiB else null, .working_set = 96 * GiB, .total_ram = ram, .margin = unplanned, .unplanned = unplanned }, .free = ram };
+        const floor = bills_machine.wiredLimitFloor(if (wired_mb > 0) wired_mb * MiB else null, ram, unplanned);
+        const r = bills_machine.FitReadings{ .ceiling = .{ .declared = if (wired_mb > 0) wired_mb * MiB else null, .working_set = 96 * GiB, .total_ram = ram, .margin = unplanned, .unplanned = unplanned }, .free = ram };
         const limit = floor orelse r.ceiling.working_set;
         config.expert_ssd_budget_bytes = (limit -| bills.expertStreamingBesideBudgetBytes(&config)) / GiB * GiB + GiB;
         const refused = bills.expertCacheRefusal(&config, 0, r) orelse return error.TestExpectedRefusal;
@@ -722,7 +723,7 @@ test "DeepSeek: the RAM default a load takes passes every check the load runs on
     const wired: u64 = 125_000 << 20;
     const limits = model_load.BudgetLimits{ .wired_limit = wired, .ceiling = wired, .ceiling_name = "iogpu.wired_limit_mb", .margin = GiB, .user_wire = 0, .user_wire_name = "", .user_wire_margin = GiB };
     // A 128 GB Mac at iogpu.wired_limit_mb 125000 with plenty of RAM free, and another model holding 20 GiB on the GPU.
-    const readings = bills.FitReadings{ .ceiling = .{ .declared = wired, .working_set = wired, .total_ram = ram, .margin = GiB, .unplanned = GiB }, .active = 20 * GiB, .free = 118 * GiB };
+    const readings = bills_machine.FitReadings{ .ceiling = .{ .declared = wired, .working_set = wired, .total_ram = ram, .margin = GiB, .unplanned = GiB }, .active = 20 * GiB, .free = 118 * GiB };
     const d = model_load.ramDefaultAtLoad(.gb128, 0, 5_000_000_000, limits, plan, readings);
     // It steps down from 108 rather than leave the load to refuse it.
     try t.expect(d.bytes > 0 and d.bytes < 108 * GiB);
@@ -733,7 +734,7 @@ test "DeepSeek: the RAM default a load takes passes every check the load runs on
         std.debug.print("the RAM default {d} GiB is refused at the load:\n{s}\n", .{ d.bytes >> 30, bills.loadMemoryRefusalText(&buf, refused.refusal) });
         return error.TestUnexpectedResult;
     }
-    try t.expect(!bills.memInsufficientForLoad(at.resident, readings.preflightAvailable().bytes, plan.needAt(d.bytes).?));
+    try t.expect(!bills_machine.memInsufficientForLoad(at.resident, readings.preflightAvailable().bytes, plan.needAt(d.bytes).?));
     // With nothing else on the GPU the same Mac keeps 108.
     var idle = readings;
     idle.active = 0;

@@ -413,7 +413,7 @@ fn lentHeldOff(dir: []const u8, cooler: bool) !void {
                 .admission = bills.admissionAvailableNow(c),
                 .beside = bills.admissionAvailableNow(q),
                 .forward = bills.prefillHeadroomNow(c, 0),
-                .load = bills.FitReadings.now().preflightAvailable().bytes orelse 0,
+                .load = @import("bills_machine.zig").FitReadings.now().preflightAvailable().bytes orelse 0,
                 .own = @import("dsv41/dsv41_bill.zig").dsv41Headroom(c).bound(),
             };
         }
@@ -1107,6 +1107,7 @@ test "cooler contract: a DeepSeek request admitted while an earlier borrower's p
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
     try requirePoolCapDir(D, dir);
     const bills = @import("bills.zig");
+    const bills_machine = @import("bills_machine.zig");
     const borrow = @import("dsv41/dsv41_borrow.zig");
     var lease: LentLease = undefined;
     try lease.open(dir, true);
@@ -1114,9 +1115,9 @@ test "cooler contract: a DeepSeek request admitted while an earlier borrower's p
     const engine = lease.engine;
     const config = &lease.ld.config;
     const m = @import("dsv41/dsv41_state.zig").modelOf(arch_handle.trunk(lease.ld.h)).?;
-    const ceil_was = bills.static_ceiling_override;
-    defer bills.static_ceiling_override = ceil_was;
-    bills.static_ceiling_override = 256 << 30;
+    const ceil_was = bills_machine.static_ceiling_override;
+    defer bills_machine.static_ceiling_override = ceil_was;
+    bills_machine.static_ceiling_override = 256 << 30;
     if (engine.layers.len - engine.borrow_from < 3) return error.SkipZigTest;
     const last: u16 = @intCast(engine.layers.len - 1);
     // The union workspace made before the reading at rest, as `lentHeldOff` does: only the pools move the readings.
@@ -1161,9 +1162,9 @@ test "cooler contract: a DeepSeek request admitted while an earlier borrower's p
         const avail_was = status.available_mem_override;
         defer status.available_mem_override = avail_was;
         // No declared wired limit, so the free RAM the override names is the live ceiling on every box.
-        const mb_was = bills.wired_limit_mb_override;
-        defer bills.wired_limit_mb_override = mb_was;
-        bills.wired_limit_mb_override = 0;
+        const mb_was = @import("bills_machine.zig").wired_limit_mb_override;
+        defer @import("bills_machine.zig").wired_limit_mb_override = mb_was;
+        @import("bills_machine.zig").wired_limit_mb_override = 0;
         const r0: u64 = 4 << 30;
         status.available_mem_override = r0;
         const a0 = bills.admissionAvailableNow(config);
@@ -1203,17 +1204,18 @@ test "cooler contract: a DeepSeek prefill's chunk width holds where it held befo
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
     try requirePoolCapDir(D, dir);
     const bills = @import("bills.zig");
+    const bills_machine = @import("bills_machine.zig");
     var lease: LentLease = undefined;
     try lease.open(dir, true);
     defer lease.close();
     const engine = lease.engine;
     const config = &lease.ld.config;
     // The working set is the ceiling the width reads, whatever wired limit the box declares.
-    const ceil_was = bills.static_ceiling_override;
-    const wired_was = bills.wired_limit_mb_override;
-    defer bills.static_ceiling_override = ceil_was;
-    defer bills.wired_limit_mb_override = wired_was;
-    bills.wired_limit_mb_override = 0;
+    const ceil_was = bills_machine.static_ceiling_override;
+    const wired_was = bills_machine.wired_limit_mb_override;
+    defer bills_machine.static_ceiling_override = ceil_was;
+    defer bills_machine.wired_limit_mb_override = wired_was;
+    bills_machine.wired_limit_mb_override = 0;
     if (engine.layers.len - engine.borrow_from < 3) return error.SkipZigTest;
     try testing.expect(bills.adaptivePrefillChunkEnabled(config));
     const last: u16 = @intCast(engine.layers.len - 1);
@@ -1222,7 +1224,7 @@ test "cooler contract: a DeepSeek prefill's chunk width holds where it held befo
     const chunk: u32 = 2048;
     const Pick = struct {
         fn at(c: *const model_mod.ModelConfig, ceiling: u64) u32 {
-            @import("bills.zig").static_ceiling_override = ceiling;
+            @import("bills_machine.zig").static_ceiling_override = ceiling;
             var st: @import("mtp_plan.zig").AdaptiveWidthState = .{};
             return @import("bills.zig").adaptivePrefillWidthNow(c, 8, 0, chunk, chunk, &st, 0);
         }

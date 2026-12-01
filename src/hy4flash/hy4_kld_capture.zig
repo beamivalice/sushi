@@ -7,7 +7,7 @@ const kld = @import("../kld.zig");
 const kv_quant = @import("../kv_quant.zig");
 const layer_major = @import("hy4_layer_major.zig");
 const model_load = @import("../model_load.zig");
-const bills = @import("../bills.zig");
+const bills_machine = @import("../bills_machine.zig");
 
 /// The launch options Hy4 cannot honor, refused by name before the load: a flag that would silently do nothing, or
 /// a latent width the model does not serve.
@@ -75,7 +75,7 @@ pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out
     const chunk = kld.promptChunk(&cfg);
     const rows: u64 = try longestWindow(a, io, opts);
     const asked = model_load.resolveBudget(opts.memory_budget_tenths, opts.ssd_budget_bytes, cfg.overrides.memory_budget_tenths, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
-    var settle: bills.SettleBudget = .{};
+    var settle: bills_machine.SettleBudget = .{};
     const budget = (try model_load.withRamDefault(io, a, &cfg, opts.model_dir, asked, model_load.ramDefaultTierFor(&cfg), false, 0, &settle)).bytes;
     var load = opts;
     load.memory_budget_tenths = 0;

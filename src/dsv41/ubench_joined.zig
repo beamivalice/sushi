@@ -470,7 +470,7 @@ fn withLoadedModel(run: *report.Run, comptime body: fn (*report.Run, *Trunk, *ds
     const job = load.JobTurn.begin(null, &cfg);
     defer job.end();
     const tier = load.ramDefaultTierFor(&cfg) orelse return error.Dsv41RowsStreamed;
-    var settle: @import("../bills.zig").SettleBudget = .{};
+    var settle: @import("../bills_machine.zig").SettleBudget = .{};
     const budget = load.ramDefaultFor(io, a, &cfg, dir, tier, false, 0, &settle);
     if (!budget.resident) return error.Dsv41RowsStreamed;
     const plan = try load.planExpertStreaming(io, a, &cfg, dir, budget.bytes, false);

@@ -11,6 +11,7 @@ const trunk = @import("trunk.zig");
 const expert_stream_mod = @import("expert_stream.zig");
 const model_load = @import("model_load.zig");
 const bills = @import("bills.zig");
+const bills_machine = @import("bills_machine.zig");
 const model_settings_mod = @import("model_settings.zig");
 const server_mod = @import("server.zig");
 const arch_flags = @import("arch/flags.zig");
@@ -364,7 +365,7 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
     defer cat_scope.deinit();
 
     if (checked_budget.streamed) {
-        var settle: bills.SettleBudget = .{};
+        var settle: bills_machine.SettleBudget = .{};
         const rs = try model_load.resolveStreamingBudgetPlan(io, allocator, .{
             .profile = .kld,
             .model_dir = opts.model_dir,
@@ -1016,8 +1017,8 @@ pub fn cmdKld(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     expert_stream_mod.pick_tolerance = opts.pick_tolerance;
     if (opts.cache_bias > 0) @import("model_settings.zig").expert_cache_bias_flag = opts.cache_bias;
     if (opts.wired_margin_bytes) |b| server_state.wired_margin_flag_bytes = b;
-    var margin_buf: [@import("bills.zig").WIRED_MARGIN_REFUSAL_MAX]u8 = undefined;
-    if (@import("bills.zig").wiredMarginRefusal(&margin_buf, @import("bills.zig").ceilingNow())) |why| {
+    var margin_buf: [@import("bills_machine.zig").WIRED_MARGIN_REFUSAL_MAX]u8 = undefined;
+    if (@import("bills_machine.zig").wiredMarginRefusal(&margin_buf, @import("bills_machine.zig").ceilingNow())) |why| {
         log.err("sushi kld: {s}\n", .{why});
         std.process.exit(1);
     }
@@ -1059,9 +1060,9 @@ test "kld: --help states the wired margin range its parser takes" {
     const lo = model_settings_mod.wired_margin_gib_min;
     const hi = model_settings_mod.wired_margin_gib_max;
     try testing.expect(std.mem.indexOf(u8, USAGE, std.fmt.comptimePrint("(integers {d}..{d})", .{ lo, hi })) != null);
-    _ = try bills.parseWiredMarginGib(std.fmt.comptimePrint("{d}", .{lo}));
-    _ = try bills.parseWiredMarginGib(std.fmt.comptimePrint("{d}", .{hi}));
-    try testing.expectError(error.InvalidWiredMargin, bills.parseWiredMarginGib(std.fmt.comptimePrint("{d}", .{hi + 1})));
+    _ = try bills_machine.parseWiredMarginGib(std.fmt.comptimePrint("{d}", .{lo}));
+    _ = try bills_machine.parseWiredMarginGib(std.fmt.comptimePrint("{d}", .{hi}));
+    try testing.expectError(error.InvalidWiredMargin, bills_machine.parseWiredMarginGib(std.fmt.comptimePrint("{d}", .{hi + 1})));
 }
 
 test "kld: compare memory report serializes aggregate MLX byte counters" {
@@ -1224,8 +1225,8 @@ test "kld: a streamed load with no flag and no setting takes serve's RAM default
     try testing.expect(cfg.expertStreamingRequired());
     const none = model_load.resolveSsdBudget(0, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
     for (std.enums.values(model_load.RamTier)) |tier| {
-        var serve_wait: bills.SettleBudget = .{};
-        var got_wait: bills.SettleBudget = .{};
+        var serve_wait: bills_machine.SettleBudget = .{};
+        var got_wait: bills_machine.SettleBudget = .{};
         const serve = model_load.ramDefaultFor(io, testing.allocator, &cfg, fixture, tier, false, 0, &serve_wait);
         const got = try model_load.withRamDefault(io, testing.allocator, &cfg, fixture, none, tier, false, 0, &got_wait);
         try testing.expectEqual(model_load.SsdBudgetOrigin.ram_default, got.origin);
@@ -1234,7 +1235,7 @@ test "kld: a streamed load with no flag and no setting takes serve's RAM default
         // A big tier is resident unless this box's own limits stepped it down, which the default says.
         if (tier != .gb96 and tier != .gb128) try testing.expect(serve.resident or serve.bound_by.len > 0);
     }
-    var none_wait: bills.SettleBudget = .{};
+    var none_wait: bills_machine.SettleBudget = .{};
     try testing.expectError(error.ExpertStreamingRequired, model_load.withRamDefault(io, testing.allocator, &cfg, fixture, none, null, false, 0, &none_wait));
 }
 

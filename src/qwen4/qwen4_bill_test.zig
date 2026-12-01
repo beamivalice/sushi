@@ -1,5 +1,6 @@
 //! Flash-Next bills: the QSA mask, sheet and history, the MTP head and the long-context admission.
 const bills = @import("../bills.zig");
+const bills_machine = @import("../bills_machine.zig");
 const CTX_SIZING_CACHE_RESERVE = bills.CTX_SIZING_CACHE_RESERVE;
 const PREFILL_CHUNK_LADDER = bills.PREFILL_CHUNK_LADDER;
 const PREFILL_RUNTIME_FLOOR_BYTES = bills.PREFILL_RUNTIME_FLOOR_BYTES;
@@ -42,7 +43,7 @@ const mtp_plan = @import("../mtp_plan.zig");
 const oneSessionEntryBytes = bills.oneSessionEntryBytes;
 const oneSessionFor = bills.oneSessionFor;
 const perRequestPrefillChunkEnabled = bills.perRequestPrefillChunkEnabled;
-const physicalMemoryCeiling = bills.physicalMemoryCeiling;
+const physicalMemoryCeiling = bills_machine.physicalMemoryCeiling;
 const planHotCache = bills.planHotCache;
 const prefillChunkCost = bills.prefillChunkCost;
 const prefillDequantWeightBytes = bills.prefillDequantWeightBytes;
@@ -2396,7 +2397,7 @@ test "Flash-Next: a streamed load the preflight and the fit admit leaves its ser
     const top = bills.widestServedRung(&config);
     const held = bills.expertStreamingGateBytes(weights, config.expert_cache_bytes, model_load.loadStagingBytes(&config, config.expert_fill_peak_bytes, config.expert_workspace_bytes), config.expert_bounce_bytes);
 
-    const ceiling = bills.wiredLimitFloor(28_000 * MiB, 32 << 30, 1 << 30).?;
+    const ceiling = bills_machine.wiredLimitFloor(28_000 * MiB, 32 << 30, 1 << 30).?;
     const need = bills.loadRequirementBytes(&config, weights, true, 0);
     var avail = need;
     while (avail < need + (2 << 30)) : (avail += 50 * MiB) {
@@ -2435,11 +2436,11 @@ test "Flash-Next: a resident load the free-RAM preflight admits at its edge leav
         const need = bills.loadRequirementBytes(&config, weights, mtp, 0);
         var free = need;
         while (free < need + 2 * GiB) : (free += 10 * MiB) {
-            const a = bills.sushiAvailable(free, 0, working_set, 0, floor);
-            if (bills.memInsufficientForLoad(weights, a.bytes, need)) continue;
+            const a = bills_machine.sushiAvailable(free, 0, working_set, 0, floor);
+            if (bills_machine.memInsufficientForLoad(weights, a.bytes, need)) continue;
             // After the load the weights are active and the rest of the free RAM is what macOS can still give.
             const reclaimable = free - weights;
-            const ceiling = bills.gpuCeilingWithWiredFloor(working_set, weights, reclaimable, floor);
+            const ceiling = bills_machine.gpuCeilingWithWiredFloor(working_set, weights, reclaimable, floor);
             const headroom = bills.liveHeadroomFrom(&config, ceiling, weights, 0, 0);
             const chunk = bills.warmChunkAdmitted(&config, bits, top, headroom);
             errdefer std.debug.print("floor {d} MB, MTP {}: admitted with {d} MB free for a {d} MB need; the warm's headroom is {d} MB and its dearest forward at the narrowest chunk needs {d} MB\n", .{ (floor orelse 0) / MiB, mtp, free / MiB, need / MiB, headroom / MiB, bills.warmFloorChunkBytes(&config) / MiB });
@@ -2593,7 +2594,7 @@ test "Flash-Next on Cooler: the advertised context is admitted when asked under 
 }
 
 /// The load preflight's context terms (`model_load.preflightServing`) with the serving bill the server installs.
-fn preflightAt(cfg: *const model_mod.ModelConfig, weights: u64, a: bills.SushiAvailable) model_load.PreflightServing {
+fn preflightAt(cfg: *const model_mod.ModelConfig, weights: u64, a: bills_machine.SushiAvailable) model_load.PreflightServing {
     return model_load.preflightServing(cfg, weights, false, a, &bills.loadServingBill);
 }
 
@@ -2608,7 +2609,7 @@ fn admittedAt(cfg: *const model_mod.ModelConfig, prompt: u64, reply: u32, availa
 // load admission reads the same machine, F less the W the load wired. The --ctx-size a refusal names (the edge, at
 // 1M asked) passes the preflight and is admitted at every split once loaded.
 fn namedContextHolds(cfg: *const model_mod.ModelConfig, weights: u64, ws: u64, free: u64, floor: ?u64) !?u32 {
-    const a = bills.sushiAvailable(free, 0, ws, 0, floor);
+    const a = bills_machine.sushiAvailable(free, 0, ws, 0, floor);
     const avail = a.bytes.?;
     launch_state.server_config.max_context_size = 1_000_000;
     const refused = preflightAt(cfg, weights, a);
@@ -2619,7 +2620,7 @@ fn namedContextHolds(cfg: *const model_mod.ModelConfig, weights: u64, ws: u64, f
     const at = preflightAt(cfg, weights, a);
     errdefer std.debug.print("ws {d} MB, floor {d} MB, free {d} MB, weights {d} MB: --ctx-size {d} named; preflight needs {d} MB of {d} MB\n", .{ ws >> 20, (floor orelse 0) >> 20, free >> 20, weights >> 20, named, at.needed >> 20, avail >> 20 });
     try std.testing.expect(at.needed <= avail);
-    const ceiling = bills.gpuCeilingWithWiredFloor(ws, weights, free - weights, floor);
+    const ceiling = bills_machine.gpuCeilingWithWiredFloor(ws, weights, free - weights, floor);
     const available = bills.admissionAvailableFor(cfg, ceiling, weights, 0);
     for ([_]u64{ named, named - 1, named / 2, 15 }) |prompt| {
         errdefer std.debug.print("loaded at --ctx-size {d}: prompt {d} + max_tokens {d} refused at {d} MB\n", .{ named, prompt, named - prompt, available >> 20 });

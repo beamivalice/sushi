@@ -56,6 +56,7 @@ const LoadedModel = model_registry_mod.LoadedModel;
 const sampler = @import("sampler.zig");
 const testing = std.testing;
 const bills = @import("bills.zig");
+const bills_machine = @import("bills_machine.zig");
 const static_bill = @import("static_bill.zig");
 const ledger_mod = @import("ledger.zig");
 const slot_admission = @import("slot_admission.zig");
@@ -923,7 +924,7 @@ pub fn ramDefaultBudget(tier: RamTier, resident_need: u64, beside: u64, limits: 
 
 /// The default a load takes: the limits' default, stepped down to the largest budget every check the load runs admits
 /// on `readings` (`LoadPlannerOf(plan)`); none admitted leaves it to the load, whose refusal names the budget that fits.
-pub fn ramDefaultAtLoad(tier: RamTier, resident_need: u64, beside: u64, limits: BudgetLimits, plan: anytype, readings: bills.FitReadings) RamDefault {
+pub fn ramDefaultAtLoad(tier: RamTier, resident_need: u64, beside: u64, limits: BudgetLimits, plan: anytype, readings: bills_machine.FitReadings) RamDefault {
     var at = limits;
     at.free = 0;
     at.free_name = "the memory free at the load";
@@ -1001,7 +1002,7 @@ pub fn ramDefaultFromGeometry(
     tier: RamTier,
     load_vision: bool,
     assistant_bytes: u64,
-    settle: ?*bills.SettleBudget,
+    settle: ?*bills_machine.SettleBudget,
 ) RamDefault {
     return ramDefaultFromGeometryWithCedable(io, config, geom, tier, load_vision, assistant_bytes, settle, 0);
 }
@@ -1013,7 +1014,7 @@ pub fn ramDefaultFromGeometryWithCedable(
     tier: RamTier,
     load_vision: bool,
     assistant_bytes: u64,
-    settle: ?*bills.SettleBudget,
+    settle: ?*bills_machine.SettleBudget,
     cedable_bytes: u64,
 ) RamDefault {
     // A streamed plan's requirement does not read `mtp_on`.
@@ -1025,7 +1026,7 @@ pub fn ramDefaultFromGeometryWithCedable(
         .beside = 0,
         .mtp_on = false,
     };
-    const limits = bills.defaultBudgetLimitsFor(bills.ledgerArch(config));
+    const limits = bills_machine.defaultBudgetLimitsFor(bills.ledgerArch(config));
     var resident_need: u64 = 0;
     var beside: u64 = 0;
     const unbound = blk: {
@@ -1049,7 +1050,7 @@ pub fn ramDefaultFromGeometryWithCedable(
         @as(f64, @floatFromInt(f)) / (1024.0 * 1024.0 * 1024.0),
         @as(f64, @floatFromInt(needed)) / (1024.0 * 1024.0 * 1024.0),
     });
-    const settled = bills.settleAvailableBytes(first, needed, budget, &reader);
+    const settled = bills_machine.settleAvailableBytes(first, needed, budget, &reader);
     var give_up_buf: [320]u8 = undefined;
     const gave_up = settled.giveUpLine(&give_up_buf);
     if (gave_up.len > 0) log.info("[expert-stream] {s}\n", .{gave_up});
@@ -1058,10 +1059,10 @@ pub fn ramDefaultFromGeometryWithCedable(
 
 /// The budget a DeepSeek load takes from its Mac's RAM tier. The planner is asked what holding every routed expert
 /// resident needs (a budget no pack exhausts), and the limits then decide whether that, or a streamed budget, fits.
-/// A `settle` budget (the load's `bills.SettleBudget`) steps it down to what every check the load runs admits on the
+/// A `settle` budget (the load's `bills_machine.SettleBudget`) steps it down to what every check the load runs admits on the
 /// readings at the load, once memory still being released has come back, and charges the wait to that budget; none
 /// (the registry gate, before its evictions) bills the default without them (never less). It calls no MLX.
-pub fn ramDefaultFor(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, model_dir: []const u8, tier: RamTier, load_vision: bool, assistant_bytes: u64, settle: ?*bills.SettleBudget) RamDefault {
+pub fn ramDefaultFor(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, model_dir: []const u8, tier: RamTier, load_vision: bool, assistant_bytes: u64, settle: ?*bills_machine.SettleBudget) RamDefault {
     const geom_opt: ?StreamingGeometry = blk: {
         const span = load_clock.beginCatalog();
         defer span.end();
@@ -1070,8 +1071,8 @@ pub fn ramDefaultFor(io: std.Io, allocator: std.mem.Allocator, config: *const Mo
     return ramDefaultFromGeometry(io, config, if (geom_opt) |*g| g else null, tier, load_vision, assistant_bytes, settle);
 }
 
-/// The load preflight's readings, polled by `bills.settleAvailableBytes` while memory still being released comes back:
-/// each read takes `bills.FitReadings.nowFor` (using 0 GiB default wired margin for static-bill loads) and the bound the
+/// The load preflight's readings, polled by `bills_machine.settleAvailableBytes` while memory still being released comes back:
+/// each read takes `bills_machine.FitReadings.nowFor` (using 0 GiB default wired margin for static-bill loads) and the bound the
 /// preflight compares its need with.
 const PreflightReader = struct {
     io: std.Io,
@@ -1079,11 +1080,11 @@ const PreflightReader = struct {
     /// Bytes ready ledger donors can cede above their seal floors (projected into readings before actual cede).
     cedable_bytes: u64 = 0,
     /// The readings last taken, which a refusal and the budgets it names are priced on, and their bounds.
-    readings: bills.FitReadings = .{},
-    last: ?bills.SushiAvailable = null,
+    readings: bills_machine.FitReadings = .{},
+    last: ?bills_machine.SushiAvailable = null,
 
     pub fn read(r: *PreflightReader) ?u64 {
-        const readings = bills.FitReadings.nowForWithCedable(bills.ledgerArch(r.config), r.cedable_bytes);
+        const readings = bills_machine.FitReadings.nowForWithCedable(bills.ledgerArch(r.config), r.cedable_bytes);
         const got = readings.preflightAvailable();
         // An unread figure keeps the last one read, which the wait returns and a refusal is priced on.
         if (got.bytes == null and r.last != null) return null;
@@ -1111,11 +1112,11 @@ pub fn requireBudgetSource(choice: SsdBudgetChoice, tier: ?RamTier) error{Expert
 }
 
 /// Zero-syscall variant of `withRamDefault` operating on a precomputed `StreamingGeometry`.
-pub fn withRamDefaultFromGeometry(io: std.Io, config: *const ModelConfig, geom: ?*const StreamingGeometry, choice: SsdBudgetChoice, tier: ?RamTier, load_vision: bool, assistant_bytes: u64, settle: *bills.SettleBudget) error{ExpertStreamingRequired}!SsdBudgetChoice {
+pub fn withRamDefaultFromGeometry(io: std.Io, config: *const ModelConfig, geom: ?*const StreamingGeometry, choice: SsdBudgetChoice, tier: ?RamTier, load_vision: bool, assistant_bytes: u64, settle: *bills_machine.SettleBudget) error{ExpertStreamingRequired}!SsdBudgetChoice {
     return withRamDefaultFromGeometryWithCedable(io, config, geom, choice, tier, load_vision, assistant_bytes, settle, 0);
 }
 
-pub fn withRamDefaultFromGeometryWithCedable(io: std.Io, config: *const ModelConfig, geom: ?*const StreamingGeometry, choice: SsdBudgetChoice, tier: ?RamTier, load_vision: bool, assistant_bytes: u64, settle: *bills.SettleBudget, cedable_bytes: u64) error{ExpertStreamingRequired}!SsdBudgetChoice {
+pub fn withRamDefaultFromGeometryWithCedable(io: std.Io, config: *const ModelConfig, geom: ?*const StreamingGeometry, choice: SsdBudgetChoice, tier: ?RamTier, load_vision: bool, assistant_bytes: u64, settle: *bills_machine.SettleBudget, cedable_bytes: u64) error{ExpertStreamingRequired}!SsdBudgetChoice {
     try requireBudgetSource(choice, tier);
     if (choice.bytes > 0) return choice;
     const d = ramDefaultFromGeometryWithCedable(io, config, geom, tier.?, load_vision, assistant_bytes, settle, cedable_bytes);
@@ -1126,7 +1127,7 @@ pub fn withRamDefaultFromGeometryWithCedable(io: std.Io, config: *const ModelCon
 
 /// The one place a streamed load with no flag and no setting takes its budget: every load path that takes `--ssd-budget-gb`
 /// (serve, `kld`) resolves it here, so a box whose tier defaults to fully resident loads resident on each.
-pub fn withRamDefault(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, model_dir: []const u8, choice: SsdBudgetChoice, tier: ?RamTier, load_vision: bool, assistant_bytes: u64, settle: *bills.SettleBudget) error{ExpertStreamingRequired}!SsdBudgetChoice {
+pub fn withRamDefault(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, model_dir: []const u8, choice: SsdBudgetChoice, tier: ?RamTier, load_vision: bool, assistant_bytes: u64, settle: *bills_machine.SettleBudget) error{ExpertStreamingRequired}!SsdBudgetChoice {
     try requireBudgetSource(choice, tier);
     if (choice.bytes > 0) return choice;
     const d = ramDefaultFor(io, allocator, config, model_dir, tier.?, load_vision, assistant_bytes, settle);
@@ -1603,11 +1604,11 @@ pub fn resolveStreamedColdLoadGate(
 
 /// PURE: returns true if a solved total-RAM plan passes all three live checks on `readings`, with room for what a load
 /// on the ledger commits beside its weights (`cooler_bytes`).
-fn totalMemoryPlanFitsReadings(eval: TotalMemoryEval, beside_drafter: u64, mtp_on: bool, readings: bills.FitReadings) bool {
+fn totalMemoryPlanFitsReadings(eval: TotalMemoryEval, beside_drafter: u64, mtp_on: bool, readings: bills_machine.FitReadings) bool {
     if (bills.expertCacheRefusal(&eval.config, eval.resident, readings) != null) return false;
     const weights = eval.resident +| beside_drafter;
     const avail = readings.preflightAvailable().bytes;
-    if (bills.memInsufficientForLoad(weights, avail, loadRequirementBytes(&eval.config, weights, mtp_on, 0))) return false;
+    if (bills_machine.memInsufficientForLoad(weights, avail, loadRequirementBytes(&eval.config, weights, mtp_on, 0))) return false;
     // What a load on the ledger commits beside its weights stands under the same reading as its dearest check.
     const dearest = @max(eval.breakdown.budget_need_bytes, @max(eval.breakdown.fit_need_bytes, eval.breakdown.preflight_need_bytes));
     if (eval.breakdown.cooler_bytes > 0) if (avail) |a| if (dearest +| eval.breakdown.cooler_bytes > a) return false;
@@ -1622,7 +1623,7 @@ pub fn memoryBudgetThatFits(
     vision: bool,
     beside_drafter: u64,
     mtp_on: bool,
-    readings: bills.FitReadings,
+    readings: bills_machine.FitReadings,
 ) u32 {
     if (upper_tenths <= 1) return 0;
     const cap_tenths: u32 = @min(upper_tenths - 1, bills.memory_budget_max_tenths);
@@ -1780,7 +1781,7 @@ pub const LoadPlanner = LoadPlannerOf(BudgetPlanner);
 pub fn LoadPlannerOf(comptime Plan: type) type {
     return struct {
         plan: Plan,
-        readings: bills.FitReadings,
+        readings: bills_machine.FitReadings,
 
         pub fn prepared(p: @This()) if (@hasDecl(Plan, "prepared")) LoadPlannerOf(@TypeOf(p.plan.prepared())) else @This() {
             if (comptime @hasDecl(Plan, "prepared")) {
@@ -1795,7 +1796,7 @@ pub fn LoadPlannerOf(comptime Plan: type) type {
             if (bills.expertCacheRefusal(&at.config, at.resident, r) != null) return std.math.maxInt(u64);
             const weights = at.resident +| p.plan.beside;
             const avail = r.preflightAvailable().bytes;
-            if (bills.memInsufficientForLoad(weights, avail, loadRequirementBytes(&at.config, weights, p.plan.mtp_on, 0))) return std.math.maxInt(u64);
+            if (bills_machine.memInsufficientForLoad(weights, avail, loadRequirementBytes(&at.config, weights, p.plan.mtp_on, 0))) return std.math.maxInt(u64);
             return 0;
         }
     };
@@ -2134,7 +2135,7 @@ pub const PreflightServing = struct { serving: ?LoadServingBill, needed: u64 };
 /// A load's requirement on a preflight reading, and its explicit context's serving bill: the context is priced on the room
 /// the reading leaves once the weights are resident. A load on the ledger prices its measured arena beside the context
 /// at its chunk's choice (D98), after its weights, and refuses there by name.
-pub fn preflightServing(config: *const ModelConfig, weights: u64, mtp_on: bool, avail: bills.SushiAvailable, bill_fn: ?services_mod.LoadServingBillFn) PreflightServing {
+pub fn preflightServing(config: *const ModelConfig, weights: u64, mtp_on: bool, avail: bills_machine.SushiAvailable, bill_fn: ?services_mod.LoadServingBillFn) PreflightServing {
     const resident = weights;
     const serving = if (bill_fn) |bill| bill(config, if (avail.bytes) |b| b -| resident else 0) else null;
     return .{ .serving = serving, .needed = loadRequirementBytes(config, weights, mtp_on, if (serving) |b| b.needed else 0) };
@@ -3315,7 +3316,7 @@ pub const StreamingBudgetRequest = struct {
     load_vision: bool = false,
     no_drafter: bool = true,
     drafter_dir: []const u8 = "",
-    settle_budget: *bills.SettleBudget,
+    settle_budget: *bills_machine.SettleBudget,
     /// Bytes ready ledger donors can cede above their seal floors (D90 amendment), credited to RAM-default sizing.
     cedable_bytes: u64 = 0,
     refusal_buf: ?*[640]u8 = null,
@@ -3871,7 +3872,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     };
     var streaming_resident_bytes: ?u64 = null;
     // The waits for memory to come back, here and in the preflight, share one bound.
-    var settle_budget: bills.SettleBudget = .{};
+    var settle_budget: bills_machine.SettleBudget = .{};
     var launch_buf: [384]u8 = undefined;
     if (launchRefusal(&launch_buf, params.config, params.kv_quant, sch.ctx_size_flag)) |r| {
         log.err("{s}\n", .{r.line});
@@ -3979,7 +3980,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                     (gpu_mem.cacheBytes() -| gpu_mem.engineFree()) +| txn.engine_before.held.free
                 else
                     0;
-                const raw = bills.RawMemoryReadings.nowFor(is_ledger);
+                const raw = bills_machine.RawMemoryReadings.nowFor(is_ledger);
                 const cedable = sch.registry.cedableLedgerBytes(params.entry.id);
                 const shortfall = raw.cedeShortfall(target_want, extra_others);
                 if (shortfall == 0 or cedable == 0) break;
@@ -3992,7 +3993,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         if (params.expert_cache_fit_resolver) |fit| if (fit(params.config, streaming_resident_bytes.?)) |refused| {
             var refusal = refused.refusal;
             refusal.smaller_pack = smallerPackOf(params.model_dir);
-            const ref_readings = bills.FitReadings.nowForWithCedable(bills.ledgerArch(params.config), sch.registry.cedableLedgerBytes(params.entry.id));
+            const ref_readings = bills_machine.FitReadings.nowForWithCedable(bills.ledgerArch(params.config), sch.registry.cedableLedgerBytes(params.entry.id));
             if (active_budget.mode == .total_memory) {
                 const fits_t = if (planned_pack) |*pk| memoryBudgetThatFits(active_budget.tenths, pk, load_vision, 0, mtpChoiceFor(params.mtp, params.config).on, ref_readings) else 0;
                 refusal.knob = .{ .memory_budget = .{ .tenths = active_budget.tenths, .fits_tenths = fits_t, .from_flag = active_budget.origin == .flag } };
@@ -4080,7 +4081,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                     (gpu_mem.cacheBytes() -| gpu_mem.engineFree()) +| txn.engine_before.held.free
                 else
                     0;
-                const raw = bills.RawMemoryReadings.nowFor(is_ledger);
+                const raw = bills_machine.RawMemoryReadings.nowFor(is_ledger);
                 const cedable = sch.registry.cedableLedgerBytes(params.entry.id);
                 const shortfall = raw.cedeShortfall(want_preflight, extra_others);
                 if (shortfall == 0 or cedable == 0) break;
@@ -4097,12 +4098,12 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 needed = priced.needed;
             }
         }
-        if (bills.memInsufficientForLoad(weights_bytes, avail_bytes, needed) and reader.freeRamBinds()) {
+        if (bills_machine.memInsufficientForLoad(weights_bytes, avail_bytes, needed) and reader.freeRamBinds()) {
             log.info("[preflight] {d:.2} GB available of {d:.2} GB needed; waiting while memory is still being released\n", .{
                 @as(f64, @floatFromInt(avail_bytes.?)) / (1024.0 * 1024.0 * 1024.0),
                 @as(f64, @floatFromInt(needed)) / (1024.0 * 1024.0 * 1024.0),
             });
-            const settled = bills.settleAvailableBytes(avail_bytes, needed, &settle_budget, &reader);
+            const settled = bills_machine.settleAvailableBytes(avail_bytes, needed, &settle_budget, &reader);
             if (settled.end == .shutdown) {
                 log.info("[preflight] a shutdown was asked while waiting for memory; the load is refused\n", .{});
                 return error.Shutdown;
@@ -4121,7 +4122,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         var line_buf: [384]u8 = undefined;
         log.info("[preflight] {s}\n", .{bills.preflightLine(&line_buf, params.config, weights_bytes, needed, avail_line)});
         // Every bound that was read refuses here, an exhausted one (read as 0) included.
-        if (bills.memInsufficientForLoad(weights_bytes, avail_bytes, needed)) {
+        if (bills_machine.memInsufficientForLoad(weights_bytes, avail_bytes, needed)) {
             const avail = avail_bytes.?;
             var refusal = bills.LoadMemoryRefusal{
                 .needed = needed,
@@ -4131,7 +4132,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 .total_ram = reader.readings.ceiling.total_ram,
                 .smaller_pack = smallerPackOf(params.model_dir),
             };
-            const ref_readings = bills.FitReadings.nowForWithCedable(bills.ledgerArch(params.config), sch.registry.cedableLedgerBytes(params.entry.id));
+            const ref_readings = bills_machine.FitReadings.nowForWithCedable(bills.ledgerArch(params.config), sch.registry.cedableLedgerBytes(params.entry.id));
             if (params.config.expert_streaming and active_budget.mode == .total_memory and active_budget.tenths > 0) {
                 const fits_t = if (planned_pack) |*pk| memoryBudgetThatFits(active_budget.tenths, pk, load_vision, weights_bytes -| planned_resident, mtp_on, ref_readings) else 0;
                 refusal.knob = .{ .memory_budget = .{ .tenths = active_budget.tenths, .fits_tenths = fits_t, .from_flag = active_budget.origin == .flag } };
@@ -6205,7 +6206,7 @@ test "solveMemoryBudgetForPack: zero gap between planner and all three checks ac
             try testing.expect(ev.breakdown.preflight_need_bytes <= B);
 
             // Live Check A (budget) and Check B (fit) at exact ceiling = B, free = B, active = 0:
-            const readings: bills.FitReadings = .{
+            const readings: bills_machine.FitReadings = .{
                 .ceiling = .{ .working_set = B, .total_ram = 256 * GiB },
                 .free = B,
                 .active = 0,
@@ -6214,7 +6215,7 @@ test "solveMemoryBudgetForPack: zero gap between planner and all three checks ac
             try testing.expect(bills.expertCacheRefusal(&ev.config, ev.resident, readings) == null);
             // Live Check C (preflight) at exact avail = B:
             const req = loadRequirementBytes(&ev.config, ev.resident, false, 0);
-            try testing.expect(!bills.memInsufficientForLoad(ev.resident, B, req));
+            try testing.expect(!bills_machine.memInsufficientForLoad(ev.resident, B, req));
 
             // Maximality: when streamed (not resident), one more slot per layer MUST exceed B!
             if (!ev.breakdown.resident) {
@@ -6245,12 +6246,12 @@ test "solveMemoryBudgetForPack: zero gap between planner and all three checks ac
         try testing.expect(ctx_ev.breakdown.serving_bytes > auto_ev.breakdown.serving_bytes);
         try testing.expect(ctx_ev.breakdown.slots_per_layer < auto_ev.breakdown.slots_per_layer);
         try testing.expect(ctx_ev.breakdown.total_need_bytes <= B_mid);
-        const readings_mid: bills.FitReadings = .{
+        const readings_mid: bills_machine.FitReadings = .{
             .ceiling = .{ .working_set = B_mid, .total_ram = 256 * GiB },
             .free = B_mid,
         };
         try testing.expect(bills.expertCacheRefusal(&ctx_ev.config, ctx_ev.resident, readings_mid) == null);
-        try testing.expect(!bills.memInsufficientForLoad(ctx_ev.resident, B_mid, loadRequirementBytes(&ctx_ev.config, ctx_ev.resident, false, 0)));
+        try testing.expect(!bills_machine.memInsufficientForLoad(ctx_ev.resident, B_mid, loadRequirementBytes(&ctx_ev.config, ctx_ev.resident, false, 0)));
 
         // 5. Vision tower pushing over B sets below_vision == true when text-only fits B.
         const at_text_min = bills.memoryBudgetTenthsToBytes(min_tenths);
@@ -6263,7 +6264,7 @@ test "solveMemoryBudgetForPack: zero gap between planner and all three checks ac
         // 6. memoryBudgetThatFits returns the exact largest tenths strictly below asked that fits tight readings.
         const tight_tenths = min_tenths + 30;
         const tight_B = bills.memoryBudgetTenthsToBytes(tight_tenths);
-        const tight_readings: bills.FitReadings = .{
+        const tight_readings: bills_machine.FitReadings = .{
             .ceiling = .{ .working_set = tight_B, .total_ram = 256 * GiB },
             .free = tight_B,
         };
@@ -6317,12 +6318,12 @@ test "solveMemoryBudgetForPack: unpinned resident pack stays resident inside tig
         try testing.expectEqual(@as(u64, 0), unpinned.plan.resolved.ledger.?.bounce_bytes);
         try testing.expect(unpinned.breakdown.total_need_bytes <= tight_B);
 
-        const tight_readings: bills.FitReadings = .{
+        const tight_readings: bills_machine.FitReadings = .{
             .ceiling = .{ .working_set = tight_B, .total_ram = 256 * GiB },
             .free = tight_B,
         };
         try testing.expect(bills.expertCacheRefusal(&unpinned.config, unpinned.resident, tight_readings) == null);
-        try testing.expect(!bills.memInsufficientForLoad(unpinned.resident, tight_B, loadRequirementBytes(&unpinned.config, unpinned.resident, false, 0)));
+        try testing.expect(!bills_machine.memInsufficientForLoad(unpinned.resident, tight_B, loadRequirementBytes(&unpinned.config, unpinned.resident, false, 0)));
         var td_buf: [256]u8 = undefined;
         if (on_cooler) {
             const td = residentContextTradeDownLine(&td_buf, tight_tenths, tight_B, unpinned);
@@ -6551,7 +6552,7 @@ test "StreamingGeometry: budget bisection & solveMemoryBudgetForPack run in-memo
     const pack_from_geom = packFromGeometry(&geom, &cfg, 0);
     const solved_mem = try solveMemoryBudgetForPack(&pack_from_geom, 16 << 30, false, 0, false);
     try testing.expect(solved_mem == .fits);
-    const mem_readings: bills.FitReadings = .{
+    const mem_readings: bills_machine.FitReadings = .{
         .ceiling = .{ .working_set = 16 << 30, .total_ram = 64 << 30 },
         .free = 16 << 30,
     };
@@ -6885,7 +6886,7 @@ test "resolveBudgetChecked and resolveStreamingBudgetPlan: shared conflict, KLD 
         defer cfg.deinit(a);
         const checked = try resolveBudgetChecked(&cfg, 160, 0, null, null);
         try testing.expect(checked.streamed);
-        var settle: bills.SettleBudget = .{};
+        var settle: bills_machine.SettleBudget = .{};
         try testing.expectError(error.ExpertStreamingMtpUnsupported, resolveStreamingBudgetPlan(io, a, .{
             .profile = .kld,
             .model_dir = root,
@@ -6902,7 +6903,7 @@ test "resolveBudgetChecked and resolveStreamingBudgetPlan: shared conflict, KLD 
         var cfg_kld = base_cfg;
         defer cfg_kld.deinit(a);
         const checked = try resolveBudgetChecked(&cfg_kld, 160, 0, null, null);
-        var settle: bills.SettleBudget = .{};
+        var settle: bills_machine.SettleBudget = .{};
         const rs = try resolveStreamingBudgetPlan(io, a, .{
             .profile = .kld,
             .model_dir = root,
@@ -6920,7 +6921,7 @@ test "resolveBudgetChecked and resolveStreamingBudgetPlan: shared conflict, KLD 
         var cfg_serve = base_cfg;
         defer cfg_serve.deinit(a);
         const checked = try resolveBudgetChecked(&cfg_serve, 0, 16 << 30, null, null);
-        var settle: bills.SettleBudget = .{};
+        var settle: bills_machine.SettleBudget = .{};
         const rs = try resolveStreamingBudgetPlan(io, a, .{
             .profile = .serve,
             .model_dir = root,
