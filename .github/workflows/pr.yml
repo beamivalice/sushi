@@ -73,15 +73,17 @@ jobs:
         id: plan
         run: |
           zig build test-plan -Doptimize=ReleaseFast
-          echo "steps=$(python3 scripts/ci_legs.py --plan zig-out/test-plan.json --leg "$LEG")" >> "$GITHUB_OUTPUT"
+          steps=$(python3 scripts/ci_legs.py --plan zig-out/test-plan.json --leg "$LEG")
+          echo "steps=$steps" >> "$GITHUB_OUTPUT"
 
-      # The host leg also builds what ships (sushi, sushibar, sushi.metallib) and runs the model-free scripts on it.
+      # The host leg also builds what ships (sushi, sushibar, sushi.metallib), the microbenches and the exl3 host-only
+      # module, as tests/gate.sh does, and runs the model-free scripts on the shipped binary.
       - name: Build and test
         env:
           STEPS: ${{ steps.plan.outputs.steps }}
         run: |
           targets=test
-          if [ "$LEG" = host ]; then targets="install test"; fi
+          if [ "$LEG" = host ]; then targets="install ubench exl3-host-check test"; fi
           # shellcheck disable=SC2086
           zig build $targets $STEPS -Doptimize=ReleaseFast --maxrss 12G --summary all \
             -Dtest-log="$RUNNER_TEMP/tests.tsv" 2>&1 | tee "$RUNNER_TEMP/build.log"
@@ -97,3 +99,18 @@ jobs:
           ./zig-out/bin/sushi --help > /dev/null
           bash tests/test_mlx_staged_nax.sh
           bash tests/run.sh --no-build --keep-going
+
+  # The one check to require: a prose-only change skips the legs, and a skipped matrix job never reports its legs' names.
+  ci:
+    needs: [scope, guards, test]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "scope guards test: $RESULTS"
+          for r in $RESULTS; do
+            case "$r" in success | skipped) ;; *) exit 1 ;; esac
+          done
