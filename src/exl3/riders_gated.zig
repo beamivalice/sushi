@@ -292,4 +292,4 @@ pub const Routing = struct {
 };
 
 /// The widest row count the riders serve: the verify and batched decode widths.
-pub const max_rows: c_int = @import("project_rows.zig").NAX_ROWS_MAX;
+pub const max_rows: c_int = @import("policy.zig").GATED_FOLD_MAX_ROWS;

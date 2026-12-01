@@ -1,0 +1,967 @@
+//! Unified EXL3 MoE, shared-expert, and dense-rows dispatch policy core (pure, MLX-free, host-testable).
+//!
+//! Every ragged/uniform decode, verify, prefill-routing, shared-expert, and dense-rows arm decision
+//! lives here as a single source of truth, parameterized strictly by tensor geometry, `SharedMode`,
+//! row/slot counts, `device.Profile`, and explicit test/bench overrides — zero architecture names.
+const std = @import("std");
+const device = @import("device.zig");
+
+/// Maximum rows routed to the decode GEMV chain before switching to the prefill GEMM arm.
+pub const DECODE_ROWS_MAX: usize = 16;
+/// Maximum rows a single SIMD multi-row dense projection serves.
+pub const PROJECT_ROWS_MAX: c_int = 8;
+/// Maximum rows a single NAX 16-row MMA tile serves on the same sums.
+pub const NAX_ROWS_MAX: c_int = 16;
+/// Maximum rows served by the gated shared-expert rider chain.
+pub const GATED_FOLD_MAX_ROWS: c_int = 8;
+/// Maximum top-k per row held by the finish-reduce threadgroup (one simdgroup per slot).
+pub const REDUCE_MAX_TOPK: c_int = 32;
+/// Default member bucket for expert-grouped multi-row decode (pairs keep two output tiles per TG).
+pub const DECODE_GROUP_MEMBERS: c_int = 2;
+/// Maximum flat slots covered by one-ballot-per-32-slots grouped decode kernels.
+pub const DECODE_GROUP_MAX_SLOTS: c_int = 512;
+/// Member capacities built for grouped decode kernels; buckets > 2 drop to one output tile per TG.
+pub const GROUP_BUCKETS = [_]c_int{ 2, 4, 8, 16 };
+/// Maximum `2 * (in_dim / nsplit)` half elements held by the self-preparing pair GEMV threadgroup buffer.
+pub const PAIR_PREPARED_CAP: u32 = 7680;
+/// Maximum experts served by the single-threadgroup GPU window-table builder.
+pub const GPU_WINDOW_MAX_EXPERTS: c_int = 512;
+/// Threadgroup staging byte budget for dense multi-row projections (`project_rows`).
+pub const ROWS_TG_BYTES: c_int = 8192;
+
+/// How a layer's shared expert (if any) rides the routed EXL3 decode launches.
+pub const SharedMode = enum {
+    /// Standalone routed MoE decode (no shared expert fused into routed pair/down launches).
+    none,
+    /// Ungated trellis shared expert fused alongside the prepared routed stages.
+    ungated_fused,
+    /// Gated shared expert (affine or trellis) riding the routed pair/down launches.
+    gated_rider,
+};
+
+/// Geometry and bank capability properties of an EXL3 routed MoE layer.
+pub const Geometry = struct {
+    hidden: c_int,
+    inter: c_int,
+    experts: c_int = 0,
+    topk: c_int = 0,
+    tile_major: bool = false,
+    prefill_only: bool = false,
+};
+
+/// Preparation schedule selected for a `.gated_rider` ragged decode chain.
+pub const GatedFoldMode = enum { fused, down_prep, both_prep, split_down_prep };
+
+/// Routed pair GEMV variant selected for a ragged decode chain.
+pub const PairKind = enum { fused, split, prepared };
+
+/// Routed down GEMV variant selected for a ragged decode chain.
+pub const DownKind = enum { fused, prepared };
+
+/// How a decode GEMV threadgroup (`FUNNEL`, `OTPT`) reads the bank.
+pub const GemvLayout = struct { funnel: bool, tiles: c_int };
+
+/// Explicit test, bench, and runtime-latch overrides (`null` / `false` = follow policy).
+pub const Overrides = struct {
+    /// Overrides prepared-chain selection on ragged banks.
+    prepared: ?bool = null,
+    /// Overrides expert-grouping bucket (`0` = ungrouped, `2|4|8|16` = bucket).
+    group: ?c_int = null,
+    /// Overrides prepared-mid selection on uniform-rate banks.
+    prepared_mid: ?bool = null,
+    /// Overrides `.gated_rider` preparation mode when dims are multiples of 128.
+    gated_fold: ?GatedFoldMode = null,
+    /// Forces non-funnel generic window GEMV (`FUNNEL = 0`, `OTPT = 1`).
+    funnel_off: bool = false,
+    /// Disables expert-grouped decode on uniform-rate banks.
+    grouped_off: bool = false,
+    /// Forces self-preparing pair GEMV on multi-row prepared uniform banks.
+    pair_selfprep: bool = false,
+    /// Disables multi-row NAX shared expert.
+    shared_nax_off: bool = false,
+    /// Runtime NAX compile/launch failure latch.
+    gemm_nax_failed: bool = false,
+    /// Overrides fused grid ordering (`true` = shared part listed first).
+    shared_first: ?bool = null,
+    /// Overrides pair K-split count.
+    pair_splits: ?u32 = null,
+    /// Disables one-row cooperative GEMV.
+    one_row_coop_off: bool = false,
+};
+
+/// Resolved decode/verify policy for a ragged EXL3 MoE bank.
+pub const DecodePolicy = struct {
+    /// Whether this `SharedMode` arm is admitted for the bank geometry, funnel state, and row count.
+    eligible: bool,
+    /// Whether routed stages run prepared (`pair_prepare` + `mid` for `.none`/`.ungated_fused`;
+    /// `down_prepared` for `.gated_rider`).
+    prepared: bool,
+    /// Routed pair GEMV variant (`fused`, `split`, or `prepared`).
+    pair_kind: PairKind,
+    /// Routed down GEMV variant (`fused` or `prepared`).
+    down_kind: DownKind,
+    /// Preparation mode for `.gated_rider` (always resolved for inspection).
+    gated_mode: GatedFoldMode,
+    /// Expert-grouping member bucket (`0` = ungrouped, else `2`, `4`, `8`, or `16`).
+    group: c_int,
+    /// Pair GEMV `(funnel, tiles)` before group adjustment (`inter / 16` output tiles).
+    pair_base_layout: GemvLayout,
+    /// Down GEMV `(funnel, tiles)` before group adjustment (`hidden / 16` output tiles).
+    down_base_layout: GemvLayout,
+    /// Pair GEMV `(funnel, tiles)` after `groupedLayout(..., group)`.
+    pair_layout: GemvLayout,
+    /// Down GEMV `(funnel, tiles)` after `groupedLayout(..., group)`.
+    down_layout: GemvLayout,
+    /// H128-aligned K-split count for self-preparing / split pair kernels.
+    pair_nsplit: u32,
+    /// Whether the multi-row NAX shared expert engages (`.ungated_fused` only).
+    shared_nax: bool,
+    /// K-split count for the NAX shared pair projection (`1` when `!shared_nax`).
+    shared_pair_nsplit: c_int,
+    /// K-split count for the NAX shared down projection (`1` when `!shared_nax`).
+    shared_down_nsplit: c_int,
+    /// Rows served per threadgroup on the SIMD shared-rows arm (`2` or `3`).
+    shared_rows_span: c_int,
+    /// Whether fused stages place the shared part's threadgroups ahead of the routed part's.
+    shared_first: bool,
+};
+
+/// Resolved decode/verify/prefill policy for a uniform-rate EXL3 MoE bank.
+pub const UniformDecodePolicy = struct {
+    /// Whether prepared-mid (`midSwigluPrep` + `downGemvPreparedMid`) engages.
+    prepared_mid: bool,
+    /// Whether `pairPrepare` + `pairGemvPrepared` engages (`prepared_mid and rows >= 2 and !pair_selfprep`).
+    pair_prepared: bool,
+    /// Requested expert-grouping bucket before funnel gating.
+    group_ask: c_int,
+    /// Effective expert-grouping bucket after funnel gating (`0` when `funnel_off`).
+    group: c_int,
+    /// Pair GEMV layout after grouping.
+    pair_layout: GemvLayout,
+    /// Down GEMV layout after grouping.
+    down_layout: GemvLayout,
+    /// Pair K-split count.
+    pair_nsplit: u32,
+    /// Whether `rows > DECODE_ROWS_MAX` routes to the prefill GEMM arm.
+    uses_prefill_arm: bool,
+    /// Whether GPU window metadata and inverse-indexed finish engage on the prefill arm.
+    gpu_window_prefill: bool,
+};
+
+/// Per-call launch mode for dense multi-row trellis projections (`project_rows`).
+pub const RowsMode = struct {
+    /// A row has the same bytes at every width: NAX at 1 row too, except vocab heads where SIMD stays bit-exact.
+    exact: bool = false,
+    /// Spec-verify wide mode: with `exact` on NAX hardware, serves up to `NAX_ROWS_MAX` rows on the NAX arm.
+    wide: bool = false,
+    /// Input arrives f32, rounds to bf16 on read, and stores bf16-rounded f32 outputs.
+    thru_bf16: bool = false,
+    /// When `exact` is set and `rows > PROJECT_ROWS_MAX`, allows vocab-head shapes onto one NAX launch (`<= 16` rows).
+    lm_head_nax: bool = false,
+};
+
+/// Resolved launch geometry for a dense multi-row trellis projection (`project_rows`).
+pub const RowsGeom = struct {
+    tgrp: c_int,
+    kph: c_int,
+    nsplit: c_int,
+    chunk: c_int,
+    nax: bool = false,
+    unr: c_int = 1,
+    r32: bool = false,
+    sw: bool = false,
+};
+
+/// Tuned `(kph, nsplit)` pair for the NAX dense-rows arm.
+pub const NaxSplit = struct { kph: c_int, nsplit: c_int };
+
+/// Shape-keyed NAX dense-rows tuning entry.
+/// `ultra_k5` (`n == 80`) / `ultra_k6` (`n == 96`) override `(kph, nsplit)` on desktop `Class.d`;
+/// `skip_ultra` leaves unmeasured `Class.d` shapes on the fallback heuristic.
+pub const NaxTuned = struct {
+    in_dim: c_int,
+    out_dim: c_int,
+    groups: c_int,
+    kph: c_int,
+    nsplit: c_int,
+    ultra_k5: ?NaxSplit = null,
+    ultra_k6: ?NaxSplit = null,
+    skip_ultra: bool = false,
+};
+
+/// Tuned dense trunk shapes on the NAX arm (`kph` simdgroups share a threadgroup's k range).
+/// Shared-expert shapes (`2560 -> 1280`, `640 -> 2560`) stay off this table so `shared_trellis`
+/// always receives `kph == 1` and `nsplit >= 2`.
+pub const NAX_TUNED = [_]NaxTuned{
+    .{ .in_dim = 5120, .out_dim = 1792, .groups = 1, .kph = 4, .nsplit = 5, .ultra_k5 = .{ .kph = 1, .nsplit = 20 } },
+    .{ .in_dim = 1280, .out_dim = 32768, .groups = 1, .kph = 4, .nsplit = 1, .ultra_k5 = .{ .kph = 2, .nsplit = 1 } },
+    .{ .in_dim = 4096, .out_dim = 1024, .groups = 8, .kph = 4, .nsplit = 8, .ultra_k5 = .{ .kph = 4, .nsplit = 2 } },
+    .{ .in_dim = 8192, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4, .ultra_k5 = .{ .kph = 1, .nsplit = 8 } },
+    .{ .in_dim = 6144, .out_dim = 25600, .groups = 1, .kph = 2, .nsplit = 4, .ultra_k5 = .{ .kph = 2, .nsplit = 1 } },
+    .{ .in_dim = 5120, .out_dim = 129280, .groups = 1, .kph = 1, .nsplit = 2, .ultra_k6 = .{ .kph = 1, .nsplit = 1 } },
+    .{ .in_dim = 3072, .out_dim = 120832, .groups = 1, .kph = 1, .nsplit = 2, .ultra_k6 = .{ .kph = 1, .nsplit = 1 } },
+    .{ .in_dim = 6144, .out_dim = 2560, .groups = 1, .kph = 4, .nsplit = 6, .skip_ultra = true },
+    .{ .in_dim = 2560, .out_dim = 16384, .groups = 1, .kph = 4, .nsplit = 5, .skip_ultra = true },
+    .{ .in_dim = 2560, .out_dim = 13312, .groups = 1, .kph = 4, .nsplit = 5, .skip_ultra = true },
+    .{ .in_dim = 2560, .out_dim = 248320, .groups = 1, .kph = 2, .nsplit = 1, .skip_ultra = true },
+};
+
+/// K6 (`n == 96`) dense trunk overrides on `Class.d` GPUs.
+pub const NAX_ULTRA_K6 = [_]NaxTuned{
+    .{ .in_dim = 16384, .out_dim = 3072, .groups = 1, .kph = 4, .nsplit = 8 },
+    .{ .in_dim = 8192, .out_dim = 3072, .groups = 1, .kph = 4, .nsplit = 8 },
+    .{ .in_dim = 1024, .out_dim = 16384, .groups = 1, .kph = 4, .nsplit = 1 },
+    .{ .in_dim = 3072, .out_dim = 16384, .groups = 1, .kph = 4, .nsplit = 2 },
+    .{ .in_dim = 3072, .out_dim = 8192, .groups = 1, .kph = 4, .nsplit = 2 },
+    .{ .in_dim = 3072, .out_dim = 13824, .groups = 1, .kph = 4, .nsplit = 2 },
+    .{ .in_dim = 13824, .out_dim = 3072, .groups = 1, .kph = 4, .nsplit = 9 },
+};
+
+// ---- Shared low-level predicates ----
+
+pub fn usesPrefillArm(rows: usize) bool {
+    return rows > DECODE_ROWS_MAX;
+}
+
+pub fn naxAvailable(profile: device.Profile, overrides: Overrides) bool {
+    return !overrides.gemm_nax_failed and profile.has(.matrix_g17);
+}
+
+pub fn gemvLayout(out_tiles: c_int, funnel_off: bool) GemvLayout {
+    const funnel = !funnel_off;
+    return .{ .funnel = funnel, .tiles = if (funnel and @rem(out_tiles, 2) == 0) 2 else 1 };
+}
+
+/// Buckets wider than a pair keep member accumulators in registers, dropping to one output tile per TG.
+pub fn groupedLayout(layout: GemvLayout, group: c_int) GemvLayout {
+    return if (group > DECODE_GROUP_MEMBERS) .{ .funnel = layout.funnel, .tiles = 1 } else layout;
+}
+
+/// Tile-major banks are read exclusively by the funnel decode kernels.
+pub fn tileMajorAdmitted(geo: Geometry, funnel_off: bool) bool {
+    return !geo.tile_major or !funnel_off;
+}
+
+/// Pair-GEMV K-split count: cuts `in_dim` on a 128-wide Hadamard block boundary and keeps
+/// `2 * (in_dim / s) <= PAIR_PREPARED_CAP`.
+pub fn pairSplitCount(in_dim: c_int, force: ?u32) u32 {
+    const n: u32 = force orelse 2;
+    if (in_dim <= 0 or @rem(in_dim, 128) != 0) return 1;
+    const dim: u32 = @intCast(in_dim);
+    const blocks: u32 = dim / 128;
+    const base: u32 = if (n > 0 and blocks % n == 0) n else 1;
+    if (2 * @as(u64, dim / base) <= PAIR_PREPARED_CAP) return base;
+    const min_s: u32 = @intCast((2 * @as(u64, dim) + PAIR_PREPARED_CAP - 1) / PAIR_PREPARED_CAP);
+    var s: u32 = @max(base, min_s);
+    while (s <= blocks) : (s += 1) {
+        if (blocks % s == 0 and 2 * @as(u64, dim / s) <= PAIR_PREPARED_CAP) return s;
+    }
+    return base;
+}
+
+/// Whole H128 blocks (`in_tiles % 8 == 0`) and even output tile counts (`out_tiles % 2 == 0`).
+pub fn oneRowCoopServes(in_tiles: c_int, out_tiles: c_int, off: bool) bool {
+    return !off and in_tiles > 0 and out_tiles > 0 and @mod(in_tiles, 8) == 0 and @mod(out_tiles, 2) == 0;
+}
+
+pub fn maxTopkFor(mode: SharedMode) c_int {
+    return switch (mode) {
+        .ungated_fused => REDUCE_MAX_TOPK - 1,
+        .none, .gated_rider => REDUCE_MAX_TOPK,
+    };
+}
+
+// ---- Geometry classifiers ----
+
+/// Wide prepared MoE geometry (`hidden == 5120`, `inter >= 512`, `inter % 128 == 0`), covering
+/// full width (`5120x2304`) and TP2-sharded (`5120x1152`) while guarding non-128-multiple TP4 (`5120x576`)
+/// and sub-512 slices (`5120x384`).
+pub fn isWidePreparedGeometry(hidden: c_int, inter: c_int) bool {
+    return hidden == 5120 and inter >= 512 and @rem(inter, 128) == 0;
+}
+
+/// Narrow gated-shared MoE geometry (`2560x640`): uses `.gated_rider` with internal preparation when
+/// folded, prepared standalone decode when unfolded, and skips default `group = 2`.
+pub fn isNarrowGatedGeometry(hidden: c_int, inter: c_int) bool {
+    return hidden == 2560 and inter == 640;
+}
+
+/// Large square-scale MoE geometry (`hidden >= 1536`, `inter >= 1536`, both 128-multiples): enables
+/// prepared standalone decode from 2 rows up.
+pub fn isLargeSquareScaleGeometry(hidden: c_int, inter: c_int) bool {
+    return hidden >= 1536 and inter >= 1536 and @rem(hidden, 128) == 0 and @rem(inter, 128) == 0;
+}
+
+/// Whether a prepared multi-row decode chain engages default `group = 2` expert deduplication.
+/// `2560x640` (large expert pool) has too little cross-row overlap for `group = 2` to pay.
+pub fn groupedEligible(geo: Geometry) bool {
+    return !isNarrowGatedGeometry(geo.hidden, geo.inter);
+}
+
+// ---- Ragged MoE & shared-expert decode policy ----
+
+/// Whether `.ungated_fused` prepared decode engages (and `.gated_rider` defers).
+pub fn ungatedFusedPrepared(geo: Geometry, overrides: Overrides) bool {
+    if (overrides.prepared) |v| return v;
+    return isWidePreparedGeometry(geo.hidden, geo.inter);
+}
+
+/// Whether standalone `.none` ragged decode prepares inputs (`pair_prepare` + `mid`) once per slot.
+pub fn standalonePrepared(geo: Geometry, rows: c_int, overrides: Overrides) bool {
+    if (overrides.prepared) |v| return v;
+    if (isWidePreparedGeometry(geo.hidden, geo.inter)) return true;
+    if (isNarrowGatedGeometry(geo.hidden, geo.inter)) return true;
+    return rows >= 2 and isLargeSquareScaleGeometry(geo.hidden, geo.inter);
+}
+
+/// Preparation mode for a `.gated_rider` ragged decode chain:
+/// - non-128-multiple dims stay `.fused` (even under override),
+/// - `rows == 1` picks `.split_down_prep` (avoids the extra `pair_prepare` barrier),
+/// - `rows >= 2` picks `.both_prep` (prepares once per slot across verify widths).
+pub fn gatedFoldMode(geo: Geometry, rows: c_int, overrides: Overrides) GatedFoldMode {
+    if (geo.hidden <= 0 or geo.inter <= 0 or @rem(geo.hidden, 128) != 0 or @rem(geo.inter, 128) != 0) return .fused;
+    if (overrides.gated_fold) |m| return m;
+    return if (rows == 1) .split_down_prep else .both_prep;
+}
+
+/// Expert-grouping bucket for a prepared ragged decode chain (`.none` and `.ungated_fused`).
+pub fn raggedGroup(geo: Geometry, rows: c_int, nslots: c_int, prepared: bool, overrides: Overrides) c_int {
+    if (!prepared) return 0;
+    if (rows < 2 or nslots < 0 or nslots > DECODE_GROUP_MAX_SLOTS or overrides.funnel_off) return 0;
+    if (overrides.group) |g| return g;
+    if (!groupedEligible(geo)) return 0;
+    return GROUP_BUCKETS[0];
+}
+
+/// Whether multi-row NAX matmul2d(16, 32, 16) runs for the ungated shared expert (`rows` in `3..16`,
+/// `inter >= 512`, both `hidden` and `inter` 128-multiples, shared scales present, NAX available).
+pub fn sharedNaxActive(geo: Geometry, rows: c_int, profile: device.Profile, has_shared_scales: bool, overrides: Overrides) bool {
+    return naxAvailable(profile, overrides) and !overrides.shared_nax_off and
+        rows >= 3 and rows <= NAX_ROWS_MAX and
+        geo.hidden > 0 and geo.inter >= 512 and
+        @rem(geo.inter, 128) == 0 and @rem(geo.hidden, 128) == 0 and
+        has_shared_scales;
+}
+
+pub fn sharedPairNsplit(in_dim: c_int) c_int {
+    if (in_dim <= 0) return 1;
+    if (@rem(in_dim, 4 * 128) == 0) return 4;
+    if (@rem(in_dim, 2 * 128) == 0) return 2;
+    return 1;
+}
+
+pub fn sharedDownNsplit(in_dim: c_int) c_int {
+    if (in_dim <= 0) return 1;
+    if (@rem(in_dim, 4 * 16) == 0) return 4;
+    if (@rem(in_dim, 2 * 16) == 0) return 2;
+    return 1;
+}
+
+/// Rows served per threadgroup on the SIMD shared-rows arm: threes fit narrow verify widths (`3, 5, 6`),
+/// pairs fit the remaining multi-row widths.
+pub fn sharedRowsSpan(rows: c_int) c_int {
+    return switch (rows) {
+        3, 5, 6 => 3,
+        else => 2,
+    };
+}
+
+/// Fast, zero-FFI bank/geometry pre-check before querying tensor shapes/dtypes on hot decode paths.
+pub fn modeAdmitsBank(mode: SharedMode, geo: Geometry, overrides: Overrides) bool {
+    if (geo.prefill_only or !tileMajorAdmitted(geo, overrides.funnel_off)) return false;
+    if (geo.topk != 0 and (geo.topk < 0 or geo.topk > maxTopkFor(mode))) return false;
+    return switch (mode) {
+        .none => true,
+        .ungated_fused => ungatedFusedPrepared(geo, overrides),
+        .gated_rider => !ungatedFusedPrepared(geo, overrides),
+    };
+}
+
+/// Resolves the complete ragged decode/verify policy for `(mode, geo, rows, nslots, profile, has_shared_scales, overrides)`.
+pub fn decodePolicy(
+    mode: SharedMode,
+    geo: Geometry,
+    rows: c_int,
+    nslots: c_int,
+    profile: device.Profile,
+    has_shared_scales: bool,
+    overrides: Overrides,
+) DecodePolicy {
+    const pair_out_tiles: c_int = if (geo.inter > 0 and @rem(geo.inter, 16) == 0) @divExact(geo.inter, 16) else 1;
+    const down_out_tiles: c_int = if (geo.hidden > 0 and @rem(geo.hidden, 16) == 0) @divExact(geo.hidden, 16) else 1;
+    const pair_base = gemvLayout(pair_out_tiles, overrides.funnel_off);
+    const down_base = gemvLayout(down_out_tiles, overrides.funnel_off);
+    const bank_admitted = modeAdmitsBank(mode, geo, overrides);
+    const gated_mode = gatedFoldMode(geo, rows, overrides);
+
+    var eligible: bool = false;
+    var prepared: bool = false;
+    var pair_kind: PairKind = .fused;
+    var down_kind: DownKind = .fused;
+    var group: c_int = 0;
+    var shared_nax: bool = false;
+    var shared_first: bool = false;
+
+    switch (mode) {
+        .none => {
+            eligible = bank_admitted and rows >= 1;
+            prepared = if (eligible) standalonePrepared(geo, rows, overrides) else false;
+            pair_kind = if (prepared) .prepared else .fused;
+            down_kind = if (prepared) .prepared else .fused;
+            group = if (eligible) raggedGroup(geo, rows, nslots, prepared, overrides) else 0;
+        },
+        .ungated_fused => {
+            eligible = bank_admitted and rows >= 1 and rows <= @as(c_int, @intCast(DECODE_ROWS_MAX));
+            prepared = eligible;
+            pair_kind = .prepared;
+            down_kind = .prepared;
+            group = if (eligible) raggedGroup(geo, rows, nslots, true, overrides) else 0;
+            shared_nax = eligible and sharedNaxActive(geo, rows, profile, has_shared_scales, overrides);
+            shared_first = overrides.shared_first orelse true;
+        },
+        .gated_rider => {
+            eligible = bank_admitted and rows >= 1 and rows <= GATED_FOLD_MAX_ROWS;
+            pair_kind = switch (gated_mode) {
+                .fused, .down_prep => .fused,
+                .both_prep => .prepared,
+                .split_down_prep => .split,
+            };
+            down_kind = switch (gated_mode) {
+                .fused => .fused,
+                .down_prep, .both_prep, .split_down_prep => .prepared,
+            };
+            prepared = down_kind == .prepared;
+            shared_first = overrides.shared_first orelse false;
+        },
+    }
+
+    return .{
+        .eligible = eligible,
+        .prepared = prepared,
+        .pair_kind = pair_kind,
+        .down_kind = down_kind,
+        .gated_mode = gated_mode,
+        .group = group,
+        .pair_base_layout = pair_base,
+        .down_base_layout = down_base,
+        .pair_layout = groupedLayout(pair_base, group),
+        .down_layout = groupedLayout(down_base, group),
+        .pair_nsplit = pairSplitCount(geo.hidden, overrides.pair_splits),
+        .shared_nax = shared_nax,
+        .shared_pair_nsplit = if (shared_nax) sharedPairNsplit(geo.hidden) else 1,
+        .shared_down_nsplit = if (shared_nax) sharedDownNsplit(geo.inter) else 1,
+        .shared_rows_span = sharedRowsSpan(rows),
+        .shared_first = shared_first,
+    };
+}
+
+/// Convenience wrapper reading the active `device.current()` profile.
+pub fn decodePolicyCurrent(
+    mode: SharedMode,
+    geo: Geometry,
+    rows: c_int,
+    nslots: c_int,
+    has_shared_scales: bool,
+    overrides: Overrides,
+) DecodePolicy {
+    return decodePolicy(mode, geo, rows, nslots, device.current(), has_shared_scales, overrides);
+}
+
+// ---- Uniform-rate MoE decode & prefill policy ----
+
+/// Whether uniform-rate decode prepares the SwiGLU mid once per slot (`4096x2048` rows 1..8,
+/// `2560x640` rows 2..9, bf16).
+pub fn uniformPreparedMid(geo: Geometry, rows: c_int, is_bf16: bool, overrides: Overrides) bool {
+    if (overrides.prepared_mid) |v| return v;
+    if (!is_bf16) return false;
+    const wide_4096 = geo.hidden == 4096 and geo.inter == 2048 and geo.experts > 0 and geo.experts <= 256 and geo.topk == 8 and rows >= 1 and rows <= 8;
+    const narrow_2560 = geo.hidden == 2560 and geo.inter == 640 and geo.experts > 0 and geo.experts <= 512 and geo.topk == 10 and rows >= 2 and rows <= 9;
+    return wide_4096 or narrow_2560;
+}
+
+/// A 1-row uniform pair keeps preparing its own K span; multi-row prepared chains run `pairPrepare`.
+pub fn uniformPairPrepared(prepared_mid: bool, rows: c_int, overrides: Overrides) bool {
+    return prepared_mid and rows >= 2 and !overrides.pair_selfprep;
+}
+
+/// Expert-grouping bucket requested on uniform-rate decode (before funnel gating in the kernel launcher).
+pub fn uniformDecodeGroup(geo: Geometry, rows: c_int, nslots: c_int, prepared: bool, overrides: Overrides) c_int {
+    if (rows < 2 or nslots < 0 or nslots > DECODE_GROUP_MAX_SLOTS or overrides.grouped_off) return 0;
+    if (overrides.group) |g| return g;
+    if (!groupedEligible(geo)) return 0;
+    return if (prepared) DECODE_GROUP_MEMBERS else 0;
+}
+
+/// Whether GPU window metadata + inverse-indexed finish engages on uniform-rate prefill.
+pub fn gpuWindowPrefillOn(geo: Geometry) bool {
+    if (geo.experts < 1) return false;
+    return (geo.hidden == 4096 and geo.inter == 2048 and geo.experts <= 256 and geo.topk == 8) or
+        (geo.hidden == 2560 and geo.inter == 640 and geo.experts <= GPU_WINDOW_MAX_EXPERTS and geo.topk == 10);
+}
+
+/// Resolves the complete uniform-rate MoE decode/verify/prefill policy.
+pub fn uniformDecodePolicy(
+    geo: Geometry,
+    rows: c_int,
+    nslots: c_int,
+    x_is_bf16: bool,
+    out_is_bf16: bool,
+    overrides: Overrides,
+) UniformDecodePolicy {
+    const prepared_mid = uniformPreparedMid(geo, rows, out_is_bf16, overrides) and x_is_bf16;
+    const pair_prepared = uniformPairPrepared(prepared_mid, rows, overrides);
+    const group_ask = uniformDecodeGroup(geo, rows, nslots, prepared_mid, overrides);
+    const group: c_int = if (!overrides.funnel_off) group_ask else 0;
+    const pair_out_tiles: c_int = if (geo.inter > 0 and @rem(geo.inter, 16) == 0) @divExact(geo.inter, 16) else 1;
+    const down_out_tiles: c_int = if (geo.hidden > 0 and @rem(geo.hidden, 16) == 0) @divExact(geo.hidden, 16) else 1;
+    return .{
+        .prepared_mid = prepared_mid,
+        .pair_prepared = pair_prepared,
+        .group_ask = group_ask,
+        .group = group,
+        .pair_layout = groupedLayout(gemvLayout(pair_out_tiles, overrides.funnel_off), group),
+        .down_layout = groupedLayout(gemvLayout(down_out_tiles, overrides.funnel_off), group),
+        .pair_nsplit = pairSplitCount(geo.hidden, overrides.pair_splits),
+        .uses_prefill_arm = if (rows > 0) usesPrefillArm(@intCast(rows)) else false,
+        .gpu_window_prefill = gpuWindowPrefillOn(geo),
+    };
+}
+
+// ---- Dense multi-row projection policy (`project_rows`) ----
+
+pub fn isVocabHeadGeometry(in_dim: c_int, out_dim: c_int, groups: c_int) bool {
+    return groups == 1 and ((in_dim == 5120 and out_dim == 129280) or (in_dim == 3072 and out_dim == 120832));
+}
+
+pub fn rowsFolds(g: RowsGeom) bool {
+    return g.tgrp == 4 and g.nsplit == 1;
+}
+
+pub fn rowsChunk(in_dim: c_int, rows: c_int, nsplit: c_int) c_int {
+    return @min(@divExact(in_dim, nsplit), @max(128, @divFloor(@divFloor(ROWS_TG_BYTES / 2, rows), 128) * 128));
+}
+
+pub fn rowsMax(mode: RowsMode, profile: device.Profile, overrides: Overrides) c_int {
+    return if (mode.wide and mode.exact and naxAvailable(profile, overrides)) NAX_ROWS_MAX else PROJECT_ROWS_MAX;
+}
+
+fn rowsLaunch(
+    in_dim: c_int,
+    out_dim: c_int,
+    rows: c_int,
+    groups: c_int,
+    n: c_int,
+    nax: bool,
+    profile: device.Profile,
+    geom_force: ?NaxSplit,
+) RowsGeom {
+    if (nax) if (geom_force) |f| return .{ .tgrp = 4, .kph = f.kph, .nsplit = f.nsplit, .chunk = rowsChunk(in_dim, rows, f.nsplit), .nax = true };
+    if (nax) for (NAX_TUNED) |t| {
+        if (t.in_dim == in_dim and t.out_dim == out_dim and t.groups == groups) {
+            if (t.skip_ultra and profile.class == .d) break;
+            const base: NaxSplit = .{ .kph = t.kph, .nsplit = t.nsplit };
+            const g = if (profile.class == .d)
+                (if (n == 80) t.ultra_k5 else if (n == 96) t.ultra_k6 else null) orelse base
+            else
+                base;
+            return .{ .tgrp = 4, .kph = g.kph, .nsplit = g.nsplit, .chunk = rowsChunk(in_dim, rows, g.nsplit), .nax = true };
+        }
+    };
+    if (nax and n == 96 and profile.class == .d) for (NAX_ULTRA_K6) |t| {
+        if (t.in_dim == in_dim and t.out_dim == out_dim and t.groups == groups) {
+            return .{ .tgrp = 4, .kph = t.kph, .nsplit = t.nsplit, .chunk = rowsChunk(in_dim, rows, t.nsplit), .nax = true };
+        }
+    };
+    if (@divExact(out_dim, 128) * groups >= 1024) return .{ .tgrp = 4, .kph = if (nax) 1 else 2, .nsplit = 1, .chunk = rowsChunk(in_dim, rows, 1), .nax = nax };
+    const blocks = @divExact(in_dim, 128);
+    const tgs = groups * @divExact(out_dim, @as(c_int, if (nax) 128 else 32));
+    var nsplit: c_int = 1;
+    while (nsplit < blocks and (@rem(blocks, nsplit) != 0 or @divExact(in_dim, nsplit) > 512 or tgs * nsplit < 320)) nsplit += 1;
+    if (nax) return .{ .tgrp = 4, .kph = 1, .nsplit = nsplit, .chunk = rowsChunk(in_dim, rows, nsplit), .nax = true };
+    return .{ .tgrp = if (rows >= 2) 2 else 1, .kph = 4, .nsplit = nsplit, .chunk = rowsChunk(in_dim, rows, nsplit) };
+}
+
+/// Resolves dense multi-row launch geometry when NAX vs SIMD is already chosen.
+pub fn rowsGeometryFor(
+    in_dim: c_int,
+    out_dim: c_int,
+    rows: c_int,
+    groups: c_int,
+    n: c_int,
+    nax: bool,
+    profile: device.Profile,
+    geom_force: ?NaxSplit,
+) RowsGeom {
+    var g = rowsLaunch(in_dim, out_dim, rows, groups, n, nax, profile, geom_force);
+    if (g.nax) {
+        g.r32 = true;
+        g.sw = true;
+        const k_slice = @divExact(in_dim, g.nsplit);
+        if (@rem(k_slice, g.kph * 32) == 0 and @rem(g.chunk, g.kph * 32) == 0) g.unr = 2;
+    }
+    return g;
+}
+
+/// Resolves dense multi-row launch geometry from mode, device profile, and test/bench overrides.
+pub fn rowsGeometry(
+    in_dim: c_int,
+    out_dim: c_int,
+    rows: c_int,
+    groups: c_int,
+    n: c_int,
+    mode: RowsMode,
+    profile: device.Profile,
+    nax_force: ?bool,
+    geom_force: ?NaxSplit,
+    overrides: Overrides,
+) RowsGeom {
+    const nax = nax_force orelse if (mode.exact) (!isVocabHeadGeometry(in_dim, out_dim, groups) or (mode.lm_head_nax and rows > PROJECT_ROWS_MAX)) else rows >= 2;
+    return rowsGeometryFor(in_dim, out_dim, rows, groups, n, nax and naxAvailable(profile, overrides), profile, geom_force);
+}
+
+// ---- Host-tier unit tests (pure, MLX-free, geometry-keyed) ----
+
+const ok_os: device.Os = .{ .major = 26, .minor = 4 };
+const prof_m5_max = device.Profile.from("applegpu_g17s", ok_os, false);
+const prof_m5_ultra = device.Profile.from("applegpu_g17d", ok_os, false);
+const prof_m4_max = device.Profile.from("applegpu_g16s", ok_os, false);
+const prof_m1_max = device.Profile.from("applegpu_g13c", ok_os, false);
+
+test "exl3 policy: ragged decode matrix across all three SharedModes, geometries, TP widths, rows, and profiles" {
+    const t = std.testing;
+    const GeoCase = struct {
+        geo: Geometry,
+        want_uf_prep: bool,
+        want_none_prep_1: bool,
+        want_none_prep_2: bool,
+        want_group_ok: bool,
+        want_gated_1: GatedFoldMode,
+        want_gated_2: GatedFoldMode,
+        want_nax_3: bool,
+        want_pair_nsplit: c_int,
+        want_down_nsplit: c_int,
+    };
+    const cases = [_]GeoCase{
+        // 5120x2304 TP1
+        .{ .geo = .{ .hidden = 5120, .inter = 2304, .experts = 256, .topk = 8 }, .want_uf_prep = true, .want_none_prep_1 = true, .want_none_prep_2 = true, .want_group_ok = true, .want_gated_1 = .split_down_prep, .want_gated_2 = .both_prep, .want_nax_3 = true, .want_pair_nsplit = 4, .want_down_nsplit = 4 },
+        // 5120x1152 TP2
+        .{ .geo = .{ .hidden = 5120, .inter = 1152, .experts = 256, .topk = 8 }, .want_uf_prep = true, .want_none_prep_1 = true, .want_none_prep_2 = true, .want_group_ok = true, .want_gated_1 = .split_down_prep, .want_gated_2 = .both_prep, .want_nax_3 = true, .want_pair_nsplit = 4, .want_down_nsplit = 4 },
+        // 5120x576 TP4: 576 % 128 == 64 != 0 -> prepared off, shared NAX off, gated fold stays fused
+        .{ .geo = .{ .hidden = 5120, .inter = 576, .experts = 256, .topk = 8 }, .want_uf_prep = false, .want_none_prep_1 = false, .want_none_prep_2 = false, .want_group_ok = true, .want_gated_1 = .fused, .want_gated_2 = .fused, .want_nax_3 = false, .want_pair_nsplit = 1, .want_down_nsplit = 1 },
+        // 5120x512 minimum wide prepared width
+        .{ .geo = .{ .hidden = 5120, .inter = 512, .experts = 256, .topk = 8 }, .want_uf_prep = true, .want_none_prep_1 = true, .want_none_prep_2 = true, .want_group_ok = true, .want_gated_1 = .split_down_prep, .want_gated_2 = .both_prep, .want_nax_3 = true, .want_pair_nsplit = 4, .want_down_nsplit = 4 },
+        // 5120x384 below 512 guard -> prepared off, shared NAX off
+        .{ .geo = .{ .hidden = 5120, .inter = 384, .experts = 256, .topk = 8 }, .want_uf_prep = false, .want_none_prep_1 = false, .want_none_prep_2 = false, .want_group_ok = true, .want_gated_1 = .split_down_prep, .want_gated_2 = .both_prep, .want_nax_3 = false, .want_pair_nsplit = 1, .want_down_nsplit = 1 },
+        // 2560x640 narrow gated geometry
+        .{ .geo = .{ .hidden = 2560, .inter = 640, .experts = 512, .topk = 10 }, .want_uf_prep = false, .want_none_prep_1 = true, .want_none_prep_2 = true, .want_group_ok = false, .want_gated_1 = .split_down_prep, .want_gated_2 = .both_prep, .want_nax_3 = false, .want_pair_nsplit = 1, .want_down_nsplit = 1 },
+        // 4096x2048 large square-scale geometry
+        .{ .geo = .{ .hidden = 4096, .inter = 2048, .experts = 256, .topk = 8 }, .want_uf_prep = false, .want_none_prep_1 = false, .want_none_prep_2 = true, .want_group_ok = true, .want_gated_1 = .split_down_prep, .want_gated_2 = .both_prep, .want_nax_3 = false, .want_pair_nsplit = 1, .want_down_nsplit = 1 },
+        // 1536x1536 large square-scale threshold
+        .{ .geo = .{ .hidden = 1536, .inter = 1536, .experts = 64, .topk = 8 }, .want_uf_prep = false, .want_none_prep_1 = false, .want_none_prep_2 = true, .want_group_ok = true, .want_gated_1 = .split_down_prep, .want_gated_2 = .both_prep, .want_nax_3 = false, .want_pair_nsplit = 1, .want_down_nsplit = 1 },
+        // 256x128 small 128-multiple test geometry
+        .{ .geo = .{ .hidden = 256, .inter = 128, .experts = 8, .topk = 2 }, .want_uf_prep = false, .want_none_prep_1 = false, .want_none_prep_2 = false, .want_group_ok = true, .want_gated_1 = .split_down_prep, .want_gated_2 = .both_prep, .want_nax_3 = false, .want_pair_nsplit = 1, .want_down_nsplit = 1 },
+        // 192x128 non-128-multiple hidden dim
+        .{ .geo = .{ .hidden = 192, .inter = 128, .experts = 8, .topk = 2 }, .want_uf_prep = false, .want_none_prep_1 = false, .want_none_prep_2 = false, .want_group_ok = true, .want_gated_1 = .fused, .want_gated_2 = .fused, .want_nax_3 = false, .want_pair_nsplit = 1, .want_down_nsplit = 1 },
+    };
+
+    const profiles = [_]device.Profile{ prof_m5_max, prof_m5_ultra, prof_m4_max, prof_m1_max };
+    for (profiles) |prof| {
+        const scope = device.withProfile(prof);
+        defer scope.end();
+        const is_nax = prof.has(.matrix_g17);
+        for (cases) |c| {
+            for ([_]c_int{ 1, 2, 3, 4, 8, 9, 16 }) |rows| {
+                const nslots = rows * c.geo.topk;
+
+                // Mode 1: .none
+                const p_none = decodePolicyCurrent(.none, c.geo, rows, nslots, true, .{});
+                try t.expect(p_none.eligible);
+                const want_none_prep = if (rows == 1) c.want_none_prep_1 else c.want_none_prep_2;
+                try t.expectEqual(want_none_prep, p_none.prepared);
+                try t.expectEqual(if (want_none_prep) PairKind.prepared else PairKind.fused, p_none.pair_kind);
+                try t.expectEqual(if (want_none_prep) DownKind.prepared else DownKind.fused, p_none.down_kind);
+                const want_none_group: c_int = if (want_none_prep and rows >= 2 and c.want_group_ok and nslots <= DECODE_GROUP_MAX_SLOTS) 2 else 0;
+                try t.expectEqual(want_none_group, p_none.group);
+                try t.expect(!p_none.shared_nax);
+                try t.expect(!p_none.shared_first);
+
+                // Mode 2: .ungated_fused
+                const p_uf = decodePolicyCurrent(.ungated_fused, c.geo, rows, nslots, true, .{});
+                try t.expectEqual(c.want_uf_prep, p_uf.eligible);
+                try t.expectEqual(c.want_uf_prep, p_uf.prepared);
+                try t.expect(p_uf.shared_first);
+                const want_uf_group: c_int = if (c.want_uf_prep and rows >= 2 and c.want_group_ok and nslots <= DECODE_GROUP_MAX_SLOTS) 2 else 0;
+                try t.expectEqual(want_uf_group, p_uf.group);
+                const want_snax = c.want_uf_prep and is_nax and rows >= 3 and c.want_nax_3;
+                try t.expectEqual(want_snax, p_uf.shared_nax);
+                try t.expectEqual(if (want_snax) c.want_pair_nsplit else 1, p_uf.shared_pair_nsplit);
+                try t.expectEqual(if (want_snax) c.want_down_nsplit else 1, p_uf.shared_down_nsplit);
+
+                // Mode 3: .gated_rider
+                const p_gr = decodePolicyCurrent(.gated_rider, c.geo, rows, nslots, false, .{});
+                try t.expectEqual(!c.want_uf_prep and rows <= GATED_FOLD_MAX_ROWS, p_gr.eligible);
+                try t.expectEqual(if (rows == 1) c.want_gated_1 else c.want_gated_2, p_gr.gated_mode);
+                try t.expectEqual(@as(c_int, 0), p_gr.group);
+                try t.expect(!p_gr.shared_nax);
+                try t.expect(!p_gr.shared_first);
+                if (c.want_gated_1 == .fused) {
+                    try t.expectEqual(PairKind.fused, p_gr.pair_kind);
+                    try t.expectEqual(DownKind.fused, p_gr.down_kind);
+                    try t.expect(!p_gr.prepared);
+                } else {
+                    try t.expectEqual(if (rows == 1) PairKind.split else PairKind.prepared, p_gr.pair_kind);
+                    try t.expectEqual(DownKind.prepared, p_gr.down_kind);
+                    try t.expect(p_gr.prepared);
+                }
+            }
+        }
+    }
+}
+
+test "exl3 policy: shared NAX guards, splits, row spans, OS floor, QA withhold, and failure latch" {
+    const t = std.testing;
+    const g_tp1: Geometry = .{ .hidden = 5120, .inter = 2304, .topk = 8 };
+    const g_tp2: Geometry = .{ .hidden = 5120, .inter = 1152, .topk = 8 };
+    const g_tp4: Geometry = .{ .hidden = 5120, .inter = 576, .topk = 8 };
+    const g_512: Geometry = .{ .hidden = 5120, .inter = 512, .topk = 8 };
+    const g_384: Geometry = .{ .hidden = 5120, .inter = 384, .topk = 8 };
+
+    // Rows boundary: 3..16 active on M5 NAX for TP1/TP2/512; 1, 2, 17 off; TP4 (576%128!=0) and 384 (<512) always off.
+    for ([_]c_int{ 1, 2, 3, 4, 8, 9, 16, 17 }) |rows| {
+        const in_band = rows >= 3 and rows <= 16;
+        try t.expectEqual(in_band, sharedNaxActive(g_tp1, rows, prof_m5_max, true, .{}));
+        try t.expectEqual(in_band, sharedNaxActive(g_tp2, rows, prof_m5_ultra, true, .{}));
+        try t.expectEqual(in_band, sharedNaxActive(g_512, rows, prof_m5_max, true, .{}));
+        try t.expect(!sharedNaxActive(g_tp4, rows, prof_m5_max, true, .{}));
+        try t.expect(!sharedNaxActive(g_384, rows, prof_m5_max, true, .{}));
+        // Non-NAX hardware (M1..M4), missing scales, OS below 26.2, QA withhold, shared_nax_off, failure latch.
+        try t.expect(!sharedNaxActive(g_tp1, rows, prof_m4_max, true, .{}));
+        try t.expect(!sharedNaxActive(g_tp1, rows, prof_m1_max, true, .{}));
+        try t.expect(!sharedNaxActive(g_tp1, rows, prof_m5_max, false, .{}));
+        try t.expect(!sharedNaxActive(g_tp1, rows, device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 1 }, false), true, .{}));
+        try t.expect(!sharedNaxActive(g_tp1, rows, device.Profile.from("applegpu_g17s", ok_os, true), true, .{}));
+        try t.expect(!sharedNaxActive(g_tp1, rows, prof_m5_max, true, .{ .shared_nax_off = true }));
+        try t.expect(!sharedNaxActive(g_tp1, rows, prof_m5_max, true, .{ .gemm_nax_failed = true }));
+    }
+    try t.expect(!sharedNaxActive(.{ .hidden = 0, .inter = 1024 }, 4, prof_m5_max, true, .{}));
+
+    // Shared NAX split counts across release, TP, small, and non-positive dims.
+    try t.expectEqual(@as(c_int, 4), sharedPairNsplit(5120));
+    try t.expectEqual(@as(c_int, 4), sharedPairNsplit(2560));
+    try t.expectEqual(@as(c_int, 4), sharedPairNsplit(1536));
+    try t.expectEqual(@as(c_int, 2), sharedPairNsplit(256));
+    try t.expectEqual(@as(c_int, 1), sharedPairNsplit(128));
+    try t.expectEqual(@as(c_int, 1), sharedPairNsplit(0));
+    try t.expectEqual(@as(c_int, 1), sharedPairNsplit(-512));
+
+    try t.expectEqual(@as(c_int, 4), sharedDownNsplit(2304));
+    try t.expectEqual(@as(c_int, 4), sharedDownNsplit(1152));
+    try t.expectEqual(@as(c_int, 4), sharedDownNsplit(576));
+    try t.expectEqual(@as(c_int, 4), sharedDownNsplit(512));
+    try t.expectEqual(@as(c_int, 2), sharedDownNsplit(32));
+    try t.expectEqual(@as(c_int, 1), sharedDownNsplit(16));
+    try t.expectEqual(@as(c_int, 1), sharedDownNsplit(0));
+    try t.expectEqual(@as(c_int, 1), sharedDownNsplit(-64));
+
+    // SIMD shared-rows span: 3 for 3/5/6, 2 otherwise.
+    for ([_]struct { r: c_int, span: c_int }{
+        .{ .r = 1, .span = 2 }, .{ .r = 2, .span = 2 }, .{ .r = 3, .span = 3 }, .{ .r = 4, .span = 2 },
+        .{ .r = 5, .span = 3 }, .{ .r = 6, .span = 3 }, .{ .r = 8, .span = 2 }, .{ .r = 16, .span = 2 },
+    }) |c| try t.expectEqual(c.span, sharedRowsSpan(c.r));
+}
+
+test "exl3 policy: 2560x640 grouping agrees across none, ungated_fused, gated_rider, and uniform decode" {
+    const t = std.testing;
+    const g_2560: Geometry = .{ .hidden = 2560, .inter = 640, .experts = 512, .topk = 10 };
+    const g_5120: Geometry = .{ .hidden = 5120, .inter = 2304, .experts = 256, .topk = 8 };
+
+    // On 2560x640 with prepared forced true, ALL modes skip default group=2 at rows=4.
+    const force_prep: Overrides = .{ .prepared = true };
+    const p_none = decodePolicy(.none, g_2560, 4, 40, prof_m5_max, false, force_prep);
+    const p_uf = decodePolicy(.ungated_fused, g_2560, 4, 40, prof_m5_max, true, force_prep);
+    const p_gr = decodePolicy(.gated_rider, g_2560, 4, 40, prof_m5_max, false, .{});
+    const p_uni = uniformDecodePolicy(g_2560, 4, 40, true, true, .{});
+    try t.expect(p_none.prepared and p_uf.eligible and p_gr.eligible and p_uni.prepared_mid);
+    try t.expectEqual(@as(c_int, 0), p_none.group);
+    try t.expectEqual(@as(c_int, 0), p_uf.group);
+    try t.expectEqual(@as(c_int, 0), p_gr.group);
+    try t.expectEqual(@as(c_int, 0), p_uni.group);
+
+    // Explicit group override still engages on .none, .ungated_fused, and uniform decode; >2 drops tiles to 1.
+    const force_g4: Overrides = .{ .prepared = true, .group = 4 };
+    const p_uf_g4 = decodePolicy(.ungated_fused, g_2560, 4, 40, prof_m5_max, true, force_g4);
+    try t.expectEqual(@as(c_int, 4), p_uf_g4.group);
+    try t.expectEqual(@as(c_int, 2), p_uf_g4.pair_base_layout.tiles);
+    try t.expectEqual(@as(c_int, 1), p_uf_g4.pair_layout.tiles);
+    try t.expectEqual(@as(c_int, 1), p_uf_g4.down_layout.tiles);
+
+    // On 5120x2304, group=2 engages for rows>=2 while nslots<=512, and turns off past 512 or under funnel_off / group=0.
+    try t.expectEqual(@as(c_int, 2), decodePolicy(.ungated_fused, g_5120, 4, 32, prof_m5_max, true, .{}).group);
+    try t.expectEqual(@as(c_int, 2), decodePolicy(.ungated_fused, g_5120, 4, 32, prof_m5_max, true, .{}).pair_layout.tiles);
+    try t.expectEqual(@as(c_int, 0), decodePolicy(.ungated_fused, g_5120, 4, 513, prof_m5_max, true, .{}).group);
+    try t.expectEqual(@as(c_int, 0), decodePolicy(.ungated_fused, g_5120, 4, 32, prof_m5_max, true, .{ .funnel_off = true }).group);
+    try t.expectEqual(@as(c_int, 0), decodePolicy(.ungated_fused, g_5120, 4, 32, prof_m5_max, true, .{ .group = 0 }).group);
+}
+
+test "exl3 policy: overrides, tile-major funnel gate, prefill-only gate, topk caps, and gatedFoldMode" {
+    const t = std.testing;
+    const g_wide: Geometry = .{ .hidden = 5120, .inter = 2304, .topk = 8, .tile_major = true };
+    const g_narrow: Geometry = .{ .hidden = 2560, .inter = 640, .topk = 10, .tile_major = true };
+
+    // tile_major requires funnel on across all three modes.
+    for ([_]SharedMode{ .none, .ungated_fused, .gated_rider }) |mode| {
+        const geo = if (mode == .gated_rider) g_narrow else g_wide;
+        try t.expect(decodePolicy(mode, geo, 2, 16, prof_m5_max, true, .{}).eligible);
+        try t.expect(!decodePolicy(mode, geo, 2, 16, prof_m5_max, true, .{ .funnel_off = true }).eligible);
+    }
+
+    // prefill_only disables decode across all three modes.
+    var pf = g_wide;
+    pf.prefill_only = true;
+    for ([_]SharedMode{ .none, .ungated_fused, .gated_rider }) |mode| {
+        try t.expect(!decodePolicy(mode, pf, 2, 16, prof_m5_max, true, .{ .prepared = mode != .gated_rider }).eligible);
+    }
+
+    // topk=32 fits .none and .gated_rider, but .ungated_fused reserves 1 simdgroup for the shared expert (max 31).
+    const g_k32: Geometry = .{ .hidden = 5120, .inter = 2304, .topk = 32 };
+    try t.expect(decodePolicy(.none, g_k32, 1, 32, prof_m5_max, false, .{}).eligible);
+    try t.expect(!decodePolicy(.ungated_fused, g_k32, 1, 32, prof_m5_max, true, .{}).eligible);
+    try t.expect(decodePolicy(.ungated_fused, .{ .hidden = 5120, .inter = 2304, .topk = 31 }, 1, 31, prof_m5_max, true, .{}).eligible);
+    try t.expect(decodePolicy(.gated_rider, .{ .hidden = 2560, .inter = 640, .topk = 32 }, 1, 32, prof_m5_max, false, .{}).eligible);
+    try t.expect(!decodePolicy(.none, .{ .hidden = 5120, .inter = 2304, .topk = 33 }, 1, 33, prof_m5_max, false, .{}).eligible);
+
+    // prepared override swaps .ungated_fused vs .gated_rider eligibility; shared_first override flips default per mode.
+    try t.expect(modeAdmitsBank(.ungated_fused, g_wide, .{}));
+    try t.expect(!modeAdmitsBank(.ungated_fused, g_wide, .{ .prepared = false }));
+    try t.expect(modeAdmitsBank(.gated_rider, g_wide, .{ .prepared = false }));
+    try t.expect(!decodePolicy(.ungated_fused, g_wide, 2, 16, prof_m5_max, true, .{ .prepared = false }).eligible);
+    try t.expect(decodePolicy(.gated_rider, g_wide, 2, 16, prof_m5_max, false, .{ .prepared = false }).eligible);
+    try t.expect(!decodePolicy(.ungated_fused, g_wide, 2, 16, prof_m5_max, true, .{ .shared_first = false }).shared_first);
+    try t.expect(decodePolicy(.gated_rider, g_narrow, 2, 20, prof_m5_max, false, .{ .shared_first = true }).shared_first);
+
+    // gated_fold override applies on 128-multiple dims, but non-128-multiple dims always stay .fused.
+    for ([_]GatedFoldMode{ .fused, .down_prep, .both_prep, .split_down_prep }) |m| {
+        try t.expectEqual(m, gatedFoldMode(g_narrow, 1, .{ .gated_fold = m }));
+        try t.expectEqual(GatedFoldMode.fused, gatedFoldMode(.{ .hidden = 5120, .inter = 576 }, 1, .{ .gated_fold = m }));
+    }
+}
+
+test "exl3 policy: uniform decode, prepared-mid, prefill routing, splits, layout, and one-row coop" {
+    const t = std.testing;
+    const g_4096: Geometry = .{ .hidden = 4096, .inter = 2048, .experts = 256, .topk = 8 };
+    const g_2560: Geometry = .{ .hidden = 2560, .inter = 640, .experts = 512, .topk = 10 };
+    const g_5120: Geometry = .{ .hidden = 5120, .inter = 2304, .experts = 256, .topk = 8 };
+
+    // 4096x2048: prepared_mid rows 1..8 (bf16), pair_prepared rows 2..8, group=2 rows 2..8, gpuWindowPrefillOn true.
+    for ([_]c_int{ 1, 2, 4, 8, 9, 16, 17 }) |rows| {
+        const p = uniformDecodePolicy(g_4096, rows, rows * 8, true, true, .{});
+        const want_mid = rows <= 8;
+        try t.expectEqual(want_mid, p.prepared_mid);
+        try t.expectEqual(want_mid and rows >= 2, p.pair_prepared);
+        try t.expectEqual(if (want_mid and rows >= 2) @as(c_int, 2) else 0, p.group);
+        try t.expectEqual(rows > 16, p.uses_prefill_arm);
+        try t.expect(p.gpu_window_prefill);
+    }
+    // Non-bf16 disables uniform prepared_mid unless overridden; pair_selfprep and grouped_off overrides apply.
+    try t.expect(!uniformDecodePolicy(g_4096, 4, 32, false, true, .{}).prepared_mid);
+    try t.expect(!uniformDecodePolicy(g_4096, 4, 32, true, false, .{}).prepared_mid);
+    try t.expect(uniformDecodePolicy(g_4096, 4, 32, true, false, .{ .prepared_mid = true }).prepared_mid);
+    try t.expect(!uniformDecodePolicy(g_4096, 4, 32, true, true, .{ .pair_selfprep = true }).pair_prepared);
+    try t.expectEqual(@as(c_int, 0), uniformDecodePolicy(g_4096, 4, 32, true, true, .{ .grouped_off = true }).group);
+    try t.expectEqual(@as(c_int, 0), uniformDecodePolicy(g_4096, 4, 32, true, true, .{ .funnel_off = true }).group);
+    try t.expectEqual(@as(c_int, 2), uniformDecodePolicy(g_4096, 4, 32, true, true, .{ .funnel_off = true }).group_ask);
+
+    // 2560x640: prepared_mid rows 2..9 (bf16), never row 1 or row 10; group=0; gpuWindowPrefillOn true up to 512 experts.
+    for ([_]c_int{ 1, 2, 4, 8, 9, 10, 16 }) |rows| {
+        const p = uniformDecodePolicy(g_2560, rows, rows * 10, true, true, .{});
+        const want_mid = rows >= 2 and rows <= 9;
+        try t.expectEqual(want_mid, p.prepared_mid);
+        try t.expectEqual(want_mid, p.pair_prepared);
+        try t.expectEqual(@as(c_int, 0), p.group);
+        try t.expect(p.gpu_window_prefill);
+    }
+    try t.expect(!gpuWindowPrefillOn(.{ .hidden = 2560, .inter = 640, .experts = 513, .topk = 10 }));
+    try t.expect(!gpuWindowPrefillOn(g_5120));
+    try t.expect(!uniformDecodePolicy(g_5120, 4, 32, true, true, .{}).prepared_mid);
+
+    // Pair K-split counts and PAIR_PREPARED_CAP overflow escalation.
+    try t.expectEqual(@as(u32, 2), pairSplitCount(5120, null));
+    try t.expectEqual(@as(u32, 2), pairSplitCount(2560, null));
+    try t.expectEqual(@as(u32, 2), pairSplitCount(7680, null));
+    try t.expectEqual(@as(u32, 4), pairSplitCount(8192, null));
+    try t.expectEqual(@as(u32, 8), pairSplitCount(16384, null));
+    try t.expectEqual(@as(u32, 31), pairSplitCount(3968, null));
+    try t.expectEqual(@as(u32, 1), pairSplitCount(3840, 1));
+    try t.expectEqual(@as(u32, 2), pairSplitCount(4096, 1));
+    try t.expectEqual(@as(u32, 1), pairSplitCount(0, null));
+    try t.expectEqual(@as(u32, 1), pairSplitCount(192, null));
+
+    // gemvLayout and oneRowCoopServes.
+    try t.expectEqual(GemvLayout{ .funnel = true, .tiles = 2 }, gemvLayout(40, false));
+    try t.expectEqual(GemvLayout{ .funnel = true, .tiles = 1 }, gemvLayout(41, false));
+    try t.expectEqual(GemvLayout{ .funnel = false, .tiles = 1 }, gemvLayout(40, true));
+    try t.expect(oneRowCoopServes(160, 40, false));
+    try t.expect(!oneRowCoopServes(160, 40, true));
+    try t.expect(!oneRowCoopServes(164, 40, false));
+    try t.expect(!oneRowCoopServes(160, 41, false));
+    try t.expect(!oneRowCoopServes(0, 40, false));
+}
+
+test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU classes, vocab heads, and shared shapes" {
+    const t = std.testing;
+    const exact_wide: RowsMode = .{ .exact = true, .wide = true };
+
+    // M5 Max (g17s): tuned entries engage with UNR=2; shared-expert shapes stay kph=1, nsplit>=2; vocab head stays SIMD.
+    {
+        const scope = device.withProfile(prof_m5_max);
+        defer scope.end();
+        const p = device.current();
+        try t.expectEqual(@as(c_int, 16), rowsMax(exact_wide, p, .{}));
+        try t.expectEqual(@as(c_int, 8), rowsMax(exact_wide, p, .{ .gemm_nax_failed = true }));
+
+        const g_5120 = rowsGeometry(5120, 1792, 4, 1, 80, exact_wide, p, null, null, .{});
+        try t.expect(g_5120.nax and g_5120.kph == 4 and g_5120.nsplit == 5 and g_5120.unr == 2);
+
+        const g_2560 = rowsGeometry(2560, 16384, 16, 1, 64, exact_wide, p, null, null, .{});
+        try t.expect(g_2560.nax and g_2560.kph == 4 and g_2560.nsplit == 5 and g_2560.unr == 2 and g_2560.chunk == 256);
+
+        for ([_][2]c_int{ .{ 2560, 1280 }, .{ 640, 2560 } }) |sh| {
+            const g_sh = rowsGeometry(sh[0], sh[1], 4, 1, 64, exact_wide, p, null, null, .{});
+            try t.expect(g_sh.nax and g_sh.kph == 1 and g_sh.nsplit >= 2 and !rowsFolds(g_sh));
+        }
+
+        // Vocab heads stay SIMD under exact without lm_head_nax, and switch to NAX only past PROJECT_ROWS_MAX when opted in.
+        const lm_mode: RowsMode = .{ .exact = true, .wide = true, .lm_head_nax = true };
+        try t.expect(!rowsGeometry(5120, 129280, 9, 1, 96, exact_wide, p, null, null, .{}).nax);
+        try t.expect(!rowsGeometry(5120, 129280, 8, 1, 96, lm_mode, p, null, null, .{}).nax);
+        const lm_nax = rowsGeometry(5120, 129280, 9, 1, 96, lm_mode, p, null, null, .{});
+        try t.expect(lm_nax.nax and lm_nax.kph == 1 and lm_nax.nsplit == 2);
+        try t.expect(rowsGeometry(3072, 120832, 9, 1, 96, lm_mode, p, null, null, .{}).nax);
+    }
+
+    // M5 Ultra (g17d): ultra_k5, ultra_k6, skip_ultra, and NAX_ULTRA_K6 apply.
+    {
+        const scope = device.withProfile(prof_m5_ultra);
+        defer scope.end();
+        const p = device.current();
+        const k5 = rowsGeometry(5120, 1792, 4, 1, 80, exact_wide, p, null, null, .{});
+        try t.expect(k5.nax and k5.kph == 1 and k5.nsplit == 20);
+        const lm_u = rowsGeometry(5120, 129280, 9, 1, 96, .{ .exact = true, .wide = true, .lm_head_nax = true }, p, null, null, .{});
+        try t.expect(lm_u.nax and lm_u.kph == 1 and lm_u.nsplit == 1 and rowsFolds(lm_u));
+        const skip_u = rowsGeometry(6144, 2560, 4, 1, 64, exact_wide, p, null, null, .{});
+        try t.expect(skip_u.nax and skip_u.kph == 1 and skip_u.nsplit == 16);
+        const uk6 = rowsGeometry(1024, 16384, 1, 1, 96, exact_wide, p, null, null, .{});
+        try t.expect(uk6.nax and uk6.kph == 4 and uk6.nsplit == 1 and rowsFolds(uk6));
+        try t.expect(rowsGeometry(1024, 16384, 1, 1, 64, exact_wide, p, null, null, .{}).nsplit > 1);
+    }
+
+    // M1..M4 SIMD: NAX stays off even under nax_force = true, and rowsMax caps at PROJECT_ROWS_MAX (8).
+    for ([_]device.Profile{ prof_m4_max, prof_m1_max }) |prof| {
+        const scope = device.withProfile(prof);
+        defer scope.end();
+        const p = device.current();
+        try t.expectEqual(@as(c_int, 8), rowsMax(exact_wide, p, .{}));
+        const g = rowsGeometry(5120, 1792, 4, 1, 80, exact_wide, p, true, null, .{});
+        try t.expect(!g.nax and g.tgrp == 2 and g.kph == 4);
+    }
+}

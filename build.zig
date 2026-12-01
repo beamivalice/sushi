@@ -219,6 +219,32 @@ pub fn build(b: *std.Build) void {
             }
         }
     }
+    // Pure, MLX-free host-tier coverage of `src/exl3/policy.zig` under `zig build test-host`
+    // (on `zig build test`, `test-exl3-format` already runs it, so it stays off `test_step` and `runs.plan`).
+    if (exl3PolicyHostFilters(b, test_filter)) |policy_filters| {
+        const policy_host_mod = b.createModule(.{
+            .root_source_file = b.path("src/exl3/policy.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        linkApple(policy_host_mod, macos_sdk_frameworks);
+        const policy_host_tests = b.addTest(.{
+            .name = "test-exl3-policy-host",
+            .root_module = policy_host_mod,
+            .filters = policy_filters,
+            .test_runner = testRunner(b),
+            .max_rss = 1 * gib,
+        });
+        const run_policy_host = b.addRunArtifact(policy_host_tests);
+        runEveryTime(run_policy_host);
+        run_policy_host.setName("run test-exl3-policy-host");
+        run_policy_host.addArg("--env=SUSHI_TEST_STEP=test-exl3-policy-host");
+        if (test_log) |path| run_policy_host.addArg(b.fmt("--env=SUSHI_TEST_LOG={s}", .{path}));
+        run_policy_host.step.max_rss = host_run_gib * gib;
+        test_host_step.dependOn(&run_policy_host.step);
+        if (test_filter == null) test_host_step.dependOn(countGuard(b, count_guard, policy_host_tests));
+    }
     const ScheduledRun = struct { run: *std.Build.Step.Run, weight: u16 };
     var scheduled_runs: std.ArrayList(ScheduledRun) = .empty;
     var count_guards: std.ArrayList(*std.Build.Step) = .empty;
@@ -397,6 +423,19 @@ fn sushibarFilters(b: *std.Build, user: ?[]const []const u8) ?[]const []const u8
     var names: std.ArrayList([]const u8) = .empty;
     appendTestNames(b, &names, "sushibar_main", source);
     const filters = user orelse return &.{"sushibar_main.test."};
+    var out: std.ArrayList([]const u8) = .empty;
+    for (names.items) |name| if (selectedByUser(filters, name)) out.append(b.allocator, nameFilter(name, names.items, filters)) catch @panic("OOM");
+    return if (out.items.len == 0) null else out.items;
+}
+
+/// Filters for the MLX-free `src/exl3/policy.zig` host-tier test binary; null when the user's filter selects none.
+fn exl3PolicyHostFilters(b: *std.Build, user: ?[]const []const u8) ?[]const []const u8 {
+    const path = "src/exl3/policy.zig";
+    const source = buildRootHandle(b).readFileAlloc(b.graph.io, path, b.allocator, .limited(16 << 20)) catch |e| std.debug.panic("{s}: {t}", .{ path, e });
+    b.dependOnFileContents(b.path(path));
+    var names: std.ArrayList([]const u8) = .empty;
+    appendTestNames(b, &names, "policy", source);
+    const filters = user orelse return &.{"policy.test."};
     var out: std.ArrayList([]const u8) = .empty;
     for (names.items) |name| if (selectedByUser(filters, name)) out.append(b.allocator, nameFilter(name, names.items, filters)) catch @panic("OOM");
     return if (out.items.len == 0) null else out.items;
@@ -1414,7 +1453,7 @@ const exl3_test_bins = [_]Exl3Bin{
         },
     },
     .{ .area = "trunk", .compile_gib = 2, .run_gib = 8, .cut = true, .weight = 35, .files = &.{ "linear", "trunk", "trunk_gemm" } },
-    .{ .area = "format", .compile_gib = 2, .run_gib = 2, .metallib = false, .weight = 5, .files = &.{ "root", "device", "kernel_source", "codebook_tables", "side_cache", "layout", "pack" } },
+    .{ .area = "format", .compile_gib = 2, .run_gib = 2, .metallib = false, .weight = 5, .files = &.{ "root", "device", "policy", "kernel_source", "codebook_tables", "side_cache", "layout", "pack" } },
 };
 
 const Exl3Bin = struct {
