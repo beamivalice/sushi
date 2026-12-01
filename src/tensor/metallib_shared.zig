@@ -23,6 +23,7 @@ const verify_moe = @import("../verify_moe.zig");
 const verify_qmm = @import("../verify_qmm.zig");
 const dflash_conv = @import("../dflash_conv.zig");
 const dflash_qmv = @import("../dflash_qmv.zig");
+const kv_quant = @import("../kv_quant.zig");
 
 const KernelSpec = custom.KernelSpec;
 const ParamSpec = custom.ParamSpec;
@@ -1005,6 +1006,29 @@ const static_specs = [_]KernelSpec{
         },
         .outputs = &.{.{ .name = "y", .ty = par("T") }},
         .params = &.{.{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s }},
+    },
+
+    .{
+        .name = "sushi_kv_quant_append",
+        .source = kv_quant.APPEND_AFFINE_SOURCE,
+        .inputs = &.{
+            .{ .name = "src_k", .ty = par("T") },
+            .{ .name = "src_v", .ty = par("T") },
+            .{ .name = "meta", .ty = fix(.int32) },
+        },
+        .outputs = &.{
+            .{ .name = "k_q", .ty = fix(.uint32) },
+            .{ .name = "k_sc", .ty = par("T") },
+            .{ .name = "k_bi", .ty = par("T") },
+            .{ .name = "v_q", .ty = fix(.uint32) },
+            .{ .name = "v_sc", .ty = par("T") },
+            .{ .name = "v_bi", .ty = par("T") },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats },
+            .{ .name = "BITS", .kind = .fc_int, .ints = &.{ 4, 6, 8 } },
+            .{ .name = "GS", .kind = .fc_int, .ints = &.{ 32, 64, 128 } },
+        },
     },
 
     // ── src/attn_kernels.zig (4 kernels, 1 NAX) ──
