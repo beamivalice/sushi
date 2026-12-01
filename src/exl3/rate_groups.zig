@@ -1505,7 +1505,7 @@ pub fn moeDecodeClampedSharedFusedKeep(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
         .sdec = se.dec,
         .sn = sr.n,
         .coop = false,
-        .b_first = fused_shared_first orelse shared_nax,
+        .b_first = fused_shared_first orelse true,
         .shared_nax = shared_nax,
         .shared_nsplit = shared_pair_nsplit,
     };
