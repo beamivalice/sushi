@@ -33,6 +33,7 @@ test {
     _ = @import("sampler.zig");
     _ = @import("scheduler.zig");
     _ = @import("scheduler/control_plane.zig");
+    _ = @import("scheduler/prefill_driver.zig");
     _ = @import("scheduler/prefix_ops.zig");
     _ = @import("scheduler/services.zig");
     _ = @import("scheduler/token_sink.zig");
