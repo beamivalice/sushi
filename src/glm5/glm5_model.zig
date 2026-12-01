@@ -6,6 +6,7 @@ const model = @import("../model.zig");
 const primitive = @import("glm5_next.zig");
 const Arr = mlx.mlx_array;
 const fp8_block = @import("../fp8_block.zig");
+const affine_int8_nax = @import("../affine_int8_nax.zig");
 
 /// Every GLM fast kernel defers to its reference arm.
 pub var reference_numerics = false;
@@ -27,6 +28,22 @@ pub fn leaveTeacher() void {
 /// tiles). Qwen's and MiMo's gate, so `SUSHI_FORCE_GPU_FAMILY_FALLBACK=1` rehearses an M1–M4.
 pub fn naxArms() bool {
     return @import("../trunk.zig").verifyQmmNaxAvailable();
+}
+
+/// Whether GLM prefill routes affine g128 projections through zero-copy INT8 NAX by default.
+/// Disabled in reference/teacher modes, on non-NAX GPUs, or when `affine_int8_nax.override == false`.
+pub fn int8NaxEnabled() bool {
+    return !reference_numerics and !teacher and affine_int8_nax.enabled() and naxArms();
+}
+
+fn shapeRows(xs: []const c_int) ?usize {
+    if (xs.len < 2 or xs[xs.len - 1] <= 0) return null;
+    var rows: usize = 1;
+    for (xs[0 .. xs.len - 1]) |d| {
+        if (d <= 0) return null;
+        rows = std.math.mul(usize, rows, @intCast(d)) catch return null;
+    }
+    return rows;
 }
 
 pub const Ops = @import("../mlx_ops.zig").Ops;
@@ -108,16 +125,75 @@ pub const Linear = struct {
         return self.kind == .dense_bf16;
     }
 
+    fn canUseInt8Nax(self: Linear, xs: []const c_int, x_dtype: mlx.mlx_dtype, rows: usize) bool {
+        if (!int8NaxEnabled() or rows < affine_int8_nax.MIN_M or xs.len < 2) return false;
+        if (self.kind != .affine_a6 and self.kind != .affine) return false;
+        if (self.bits <= 0) return false;
+        const bits: u32 = @intCast(self.bits);
+        if (!affine_int8_nax.supportsShared(bits, 128)) return false;
+        return affine_int8_nax.weightEligibleFor(self.w, self.scales, self.biases, x_dtype, bits, 128, xs[xs.len - 1]);
+    }
+
+    /// Project one activation through sibling linears, quantizing `x` once for all eligible affine g128
+    /// prefill projections when zero-copy INT8 NAX is active.
+    pub fn applyShared(ops: *Ops, x: Arr, linears: []const Linear, outs: []Arr) !void {
+        if (int8NaxEnabled() and linear_tap == null and mlx.streamIsGpu(ops.s) and x.ctx != null and linears.len >= 2) {
+            const xs = mlx.getShape(x);
+            if (shapeRows(xs)) |rows| {
+                if (rows >= affine_int8_nax.MIN_M) {
+                    const x_dtype = mlx.mlx_array_dtype(x);
+                    var mask: u32 = 0;
+                    var count: usize = 0;
+                    for (linears, 0..) |lin, i| {
+                        if (i < 32 and lin.canUseInt8Nax(xs, x_dtype, rows)) {
+                            mask |= @as(u32, 1) << @intCast(i);
+                            count += 1;
+                        }
+                    }
+                    if (count >= 1) {
+                        if (try affine_int8_nax.quantizeRows(ops.s, x, false)) |qa| {
+                            defer qa.deinit();
+                            for (linears, 0..) |lin, i| {
+                                if (i < 32 and (mask & (@as(u32, 1) << @intCast(i))) != 0) {
+                                    if (try affine_int8_nax.matmulQuantized(ops.s, qa, xs, lin.w, lin.scales, lin.biases, @intCast(lin.bits), 128)) |y| {
+                                        outs[i] = try ops.own(y);
+                                        continue;
+                                    }
+                                }
+                                outs[i] = try lin.apply(ops, x);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        for (linears, 0..) |lin, i| outs[i] = try lin.apply(ops, x);
+    }
+
     pub fn apply(self: Linear, ops: *Ops, x: Arr) !Arr {
         if (linear_tap) |t| try t.observe(t.ctx, self.w, x);
         switch (self.kind) {
             .fp8 => return ops.own(try fp8_block.linear(ops.s, x, self.w, self.scales)),
-            .affine_a6 => {
-                if (try @import("glm5_a6_dense_once.zig").tryPrefillBound(ops, x, self)) |result| return result;
-                return ops.qmmBits(x, self.w, self.scales, self.biases, true, self.bits);
-            },
-            .affine => {
+            .affine_a6, .affine => {
                 if (self.bits == 0) return error.InvalidAffine;
+                if (int8NaxEnabled()) {
+                    if (mlx.streamIsGpu(ops.s) and x.ctx != null) {
+                        const xs = mlx.getShape(x);
+                        if (shapeRows(xs)) |rows| {
+                            if (rows >= affine_int8_nax.MIN_M and self.canUseInt8Nax(xs, mlx.mlx_array_dtype(x), rows)) {
+                                if (try affine_int8_nax.quantizeRows(ops.s, x, false)) |qa| {
+                                    defer qa.deinit();
+                                    if (try affine_int8_nax.matmulQuantized(ops.s, qa, xs, self.w, self.scales, self.biases, @intCast(self.bits), 128)) |y| {
+                                        return ops.own(y);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (self.kind == .affine_a6) {
+                    if (try @import("glm5_a6_dense_once.zig").tryPrefillBound(ops, x, self)) |result| return result;
+                }
                 return ops.qmmBits(x, self.w, self.scales, self.biases, true, self.bits);
             },
             .dense_bf16, .dense => return ops.binary(.mm, x, try ops.transpose(self.w, &.{ 1, 0 })),
@@ -164,8 +240,10 @@ pub const DenseMlp = struct {
     pub fn apply(self: DenseMlp, ops: *Ops, x: Arr, limit: f32) !Arr {
         if (linear_tap == null) if (try @import("glm5_shared.zig").gateUp(ops.s, x, .{ .weight = self.gate.w, .scales = self.gate.scales, .biases = self.gate.biases }, .{ .weight = self.up.w, .scales = self.up.scales, .biases = self.up.biases }, limit, try @import("../hc_prefill.zig").sigmoidTable(ops.s))) |middle|
             return self.down.apply(ops, try ops.own(middle));
-        const gate = try self.gate.apply(ops, x);
-        const up = try self.up.apply(ops, x);
+        var pair: [2]Arr = undefined;
+        try Linear.applyShared(ops, x, &.{ self.gate, self.up }, &pair);
+        const gate = pair[0];
+        const up = pair[1];
         if (try @import("glm5_activation.zig").apply(ops.s, gate, up, limit)) |middle|
             return self.down.apply(ops, try ops.own(middle));
         const hi = try ops.scalar(limit, mlx.mlx_array_dtype(gate));
@@ -416,7 +494,11 @@ pub const KdaLayer = struct {
                 result[i] = try ops.own(value);
             }
             break :blk result;
-        } else [_]Arr{ try self.q.apply(ops, x), try self.k.apply(ops, x), try self.v.apply(ops, x) };
+        } else blk: {
+            var qkv: [3]Arr = undefined;
+            try Linear.applyShared(ops, x, &.{ self.q, self.k, self.v }, &qkv);
+            break :blk qkv;
+        };
     }
 
     pub fn applyFused(self: KdaLayer, ops: *Ops, x: Arr, cfg: *const model.ModelConfig, state: *@import("../trunk.zig").SSMCacheEntry) !?Arr {
@@ -1238,6 +1320,9 @@ fn kindShape(kind: BoundKind) [2]usize {
 test "GLM bound linear: every stored kind gives the bytes of the per-call dtype dispatch" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
+    const saved_int8 = affine_int8_nax.override;
+    affine_int8_nax.override = false;
+    defer affine_int8_nax.override = saved_int8;
     for (std.enums.values(BoundKind)) |kind| {
         var weights = model.Weights.init(std.testing.allocator);
         defer weights.deinit();
@@ -1286,8 +1371,123 @@ test "GLM bound linear: a projection reads no weight dtype, shape or bits per ca
             _ = try ops.own(try fp8_block.linear(s, x, linear.w, linear.scales));
             try std.testing.expectEqual(mlx.query_count - direct, queries);
         } else {
-            // The A6 arm looks at the activation's shape and nothing of the weight.
-            try std.testing.expect(queries <= (if (kind == .a6) @as(u64, 2) else 0));
+            // Affine arms check only the activation's shape to gate prefill INT8/A6 and read nothing of the weight.
+            const max_queries: u64 = switch (kind) {
+                .a6, .affine5, .affine6, .affine8 => 2,
+                else => 0,
+            };
+            try std.testing.expect(queries <= max_queries);
         }
+    }
+}
+
+test "GLM affine INT8 NAX: prefill engages on A5/A6/A8 g128 with shared reuse and respects decode, reference, and teacher gates" {
+    try mlx.requireGpu();
+    if (!naxArms()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const saved_override = affine_int8_nax.override;
+    const saved_ref = reference_numerics;
+    const saved_teacher = teacher;
+    affine_int8_nax.override = null;
+    reference_numerics = false;
+    teacher = false;
+    defer {
+        affine_int8_nax.override = saved_override;
+        reference_numerics = saved_ref;
+        teacher = saved_teacher;
+    }
+
+    const k: usize = 512;
+    const n: usize = 256;
+    const m: c_int = @intCast(affine_int8_nax.MIN_M);
+    for ([_]BoundKind{ .affine5, .affine6, .affine8 }) |kind| {
+        var weights = model.Weights.init(std.testing.allocator);
+        defer weights.deinit();
+        try putKind(&weights, kind, n, k);
+        const lin = try Linear.load(&weights, "p", @intCast(k));
+        var ops = Ops{ .s = s };
+        defer ops.deinit();
+        const x = try syntheticArray(&ops, &.{ 1, m, @intCast(k) }, .bfloat16, @as(u64, 401) + @intFromEnum(kind), -1, 1);
+
+        const eng_before = affine_int8_nax.engaged;
+        const got = try lin.apply(&ops, x);
+        try std.testing.expectEqual(eng_before + 1, affine_int8_nax.engaged);
+
+        const ref = try ops.qmmBits(x, lin.w, lin.scales, lin.biases, true, lin.bits);
+        try mlx.check(mlx.mlx_array_eval(got));
+        try mlx.check(mlx.mlx_array_eval(ref));
+        var got32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(got32);
+        var ref32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref32);
+        try mlx.check(mlx.mlx_astype(&got32, got, .float32, s));
+        try mlx.check(mlx.mlx_astype(&ref32, ref, .float32, s));
+        try mlx.check(mlx.mlx_array_eval(got32));
+        try mlx.check(mlx.mlx_array_eval(ref32));
+        const count = mlx.mlx_array_size(got32);
+        const gs = mlx.mlx_array_data_float32(got32).?[0..count];
+        const rs = mlx.mlx_array_data_float32(ref32).?[0..count];
+        var err_sq: f64 = 0;
+        var ref_sq: f64 = 0;
+        for (gs, rs) |g, r| {
+            const d = @as(f64, g) - @as(f64, r);
+            err_sq += d * d;
+            ref_sq += @as(f64, r) * @as(f64, r);
+        }
+        try std.testing.expect(@sqrt(err_sq / @max(ref_sq, 1e-12)) < 2.5e-2);
+
+        // Decode rows (< MIN_M) must not engage INT8 NAX.
+        const x_dec = try ops.slice(x, 1, 0, 3);
+        const dec_before = affine_int8_nax.engaged;
+        _ = try lin.apply(&ops, x_dec);
+        try std.testing.expectEqual(dec_before, affine_int8_nax.engaged);
+
+        // reference_numerics and teacher modes must both bypass INT8 NAX.
+        reference_numerics = true;
+        const ref_before = affine_int8_nax.engaged;
+        _ = try lin.apply(&ops, x);
+        try std.testing.expectEqual(ref_before, affine_int8_nax.engaged);
+        reference_numerics = false;
+
+        teacher = true;
+        const teach_before = affine_int8_nax.engaged;
+        _ = try lin.apply(&ops, x);
+        try std.testing.expectEqual(teach_before, affine_int8_nax.engaged);
+        teacher = false;
+    }
+
+    // Shared activation reuse across 3 distinct sibling linears (KDA Q/K/V pattern):
+    // 3 GEMMs, 1 activation quantization, matching individual INT8 projections bit-for-bit.
+    var w0 = model.Weights.init(std.testing.allocator);
+    defer w0.deinit();
+    var w1 = model.Weights.init(std.testing.allocator);
+    defer w1.deinit();
+    var w2 = model.Weights.init(std.testing.allocator);
+    defer w2.deinit();
+    try putKind(&w0, .affine6, n, k);
+    try putKind(&w1, .affine5, n, k);
+    try putKind(&w2, .affine8, n, k);
+    const lins = [_]Linear{
+        try Linear.load(&w0, "p", @intCast(k)),
+        try Linear.load(&w1, "p", @intCast(k)),
+        try Linear.load(&w2, "p", @intCast(k)),
+    };
+    var ops = Ops{ .s = s };
+    defer ops.deinit();
+    const x = try syntheticArray(&ops, &.{ 1, m, @intCast(k) }, .bfloat16, 777, -1, 1);
+    const eng_before = affine_int8_nax.engaged;
+    const q_before = affine_int8_nax.quant_calls;
+    var shared_outs: [3]Arr = undefined;
+    try Linear.applyShared(&ops, x, &lins, &shared_outs);
+    try std.testing.expectEqual(eng_before + 3, affine_int8_nax.engaged);
+    try std.testing.expectEqual(q_before + 1, affine_int8_nax.quant_calls);
+    for (lins, shared_outs) |lin, got| {
+        const single = try lin.apply(&ops, x);
+        var eq = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(eq);
+        try mlx.check(mlx.mlx_array_equal(&eq, single, got, false, s));
+        var same = false;
+        try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+        try std.testing.expect(same);
     }
 }

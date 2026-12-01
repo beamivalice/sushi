@@ -212,8 +212,12 @@ pub const Mla = struct {
         const h: c_int = @intCast(cfg.num_attention_heads);
         const kd: c_int = @intCast(cfg.mla_qk_nope_head_dim);
         const latent: c_int = @intCast(cfg.mla_kv_lora_rank);
-        const qr = try ops.rms(try self.qa.apply(ops, x), self.qa_norm, cfg.rms_norm_eps);
-        const q = try ops.reshape(try self.qb.apply(ops, qr), &.{ t, h, 1, kd });
+        var x_projs: [4]Arr = undefined;
+        try Linear.applyShared(ops, x, &.{ self.qa, self.kva, self.ik, self.iw }, &x_projs);
+        const qr = try ops.rms(x_projs[0], self.qa_norm, cfg.rms_norm_eps);
+        var qr_projs: [2]Arr = undefined;
+        try Linear.applyShared(ops, qr, &.{ self.qb, self.iq }, &qr_projs);
+        const q = try ops.reshape(qr_projs[0], &.{ t, h, 1, kd });
         const dense = densePrefillEligible(dense_prefill, t, state.processed, cfg, mlx.mlx_array_dtype(q));
         const absorbed: Arr = if (dense) .{ .ctx = null } else if (try @import("glm5_mla_prefill_batch.zig").run(ops, .{ .x = q, .w = self.wk, .scales = self.sk, .biases = self.bk, .bits = self.kv_bits }, .query)) |batched|
             batched
@@ -221,10 +225,10 @@ pub const Mla = struct {
             try ops.qmmBits(q, self.wk, self.sk, self.bk, false, self.kv_bits)
         else
             try ops.binary(.mm, q, self.wk);
-        const kv = try ops.rms(try self.kva.apply(ops, x), self.kv_norm, cfg.rms_norm_eps);
-        const iq = try ops.reshape(try self.iq.apply(ops, qr), &.{ t, @intCast(cfg.indexer_n_heads), @intCast(cfg.indexer_head_dim) });
-        const ik = try ops.layerNorm(try self.ik.apply(ops, x), self.ik_norm, self.ik_bias, 1e-6);
-        const iw = try ops.cast(try ops.binary(.mul, try self.iw.apply(ops, x), try ops.scalar(1 / @sqrt(@as(f32, @floatFromInt(cfg.indexer_n_heads * cfg.indexer_head_dim))), .float32)), mlx.mlx_array_dtype(iq));
+        const kv = try ops.rms(x_projs[1], self.kv_norm, cfg.rms_norm_eps);
+        const iq = try ops.reshape(qr_projs[1], &.{ t, @intCast(cfg.indexer_n_heads), @intCast(cfg.indexer_head_dim) });
+        const ik = try ops.layerNorm(x_projs[2], self.ik_norm, self.ik_bias, 1e-6);
+        const iw = try ops.cast(try ops.binary(.mul, x_projs[3], try ops.scalar(1 / @sqrt(@as(f32, @floatFromInt(cfg.indexer_n_heads * cfg.indexer_head_dim))), .float32)), mlx.mlx_array_dtype(iq));
         const gates = try ops.binary(.mm, x, try ops.transpose(self.compress, &.{ 1, 0 }));
         const offset = try state.append(try ops.reshape(kv, &.{ t, latent }), try ops.reshape(ik, &.{ t, @intCast(cfg.indexer_head_dim) }), try ops.reshape(gates, &.{ t, @intCast(cfg.indexer_head_dim) }), self.ape, ops.s);
         if (dense) return self.densePrefill(ops, q, cfg, state);
