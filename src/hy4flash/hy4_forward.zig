@@ -661,17 +661,9 @@ pub fn hostPicksInto(gpa: std.mem.Allocator, out: *std.ArrayList(u32), o: *Ops, 
     return copyPicksInto(gpa, out, try readHostPicks(o, picks, result, true));
 }
 
-/// Like `hostPicks`, but reads contiguous `uint32` picks directly and waits only on the pass that wrote `picks`
+/// Like `hostPicksInto`, but reads contiguous `uint32` picks directly and waits only on the pass that wrote `picks`
 /// (`core.hostRead` via `mlx.hostResult`), skipping `evalPoint` (`syncState`) so later submitted GPU passes
 /// (e.g. `lat_down` + `moeShared`) run concurrently with host SSD fills.
-pub fn hostPicksAsync(gpa: std.mem.Allocator, o: *Ops, picks: Arr, result: ?u32) ![]u32 {
-    const raw = try readHostPicks(o, picks, result, false);
-    const out = try gpa.alloc(u32, raw.len);
-    @memcpy(out, raw);
-    return out;
-}
-
-/// `hostPicksAsync` writing into a reusable caller-owned `ArrayList(u32)` scratch buffer.
 pub fn hostPicksAsyncInto(gpa: std.mem.Allocator, out: *std.ArrayList(u32), o: *Ops, picks: Arr, result: ?u32) ![]u32 {
     return copyPicksInto(gpa, out, try readHostPicks(o, picks, result, false));
 }

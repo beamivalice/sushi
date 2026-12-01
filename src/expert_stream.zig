@@ -379,12 +379,15 @@ pub const GroupCache = struct {
         return slot;
     }
 
-    /// Valid until the scratch's next `begin`. When `!workspace`, `union_slots` memset and `remapped` population are skipped.
-    pub fn resolveInto(self: *GroupCache, scratch: *RouteScratch, occurrences: []const u16) error{ExpertOutOfRange}!GroupResolution {
-        return self.resolveIntoImpl(scratch, occurrences, false);
+    const RemapMode = enum { none, workspace_only, always };
+
+    /// Valid until the scratch's next `begin`. When `write_remapped` is true, populates `remapped` only when
+    /// `workspace` is true; when false, skips `union_slots` memset and `remapped` population unconditionally.
+    pub fn resolveInto(self: *GroupCache, scratch: *RouteScratch, occurrences: []const u16, comptime write_remapped: bool) error{ExpertOutOfRange}!GroupResolution {
+        return self.resolveIntoImpl(scratch, occurrences, if (write_remapped) .workspace_only else .none);
     }
 
-    fn resolveIntoImpl(self: *GroupCache, scratch: *RouteScratch, occurrences: []const u16, always_remap: bool) error{ExpertOutOfRange}!GroupResolution {
+    fn resolveIntoImpl(self: *GroupCache, scratch: *RouteScratch, occurrences: []const u16, comptime remap: RemapMode) error{ExpertOutOfRange}!GroupResolution {
         std.debug.assert(scratch.in_route);
         const expert_count = self.expert_to_slot.len;
         std.debug.assert(scratch.last.len >= expert_count);
@@ -461,7 +464,11 @@ pub const GroupCache = struct {
         }
 
         var remapped: []u16 = &.{};
-        if (workspace or always_remap) {
+        if (switch (remap) {
+            .none => false,
+            .workspace_only => workspace,
+            .always => true,
+        }) {
             std.debug.assert(scratch.union_slots.len >= expert_count);
             std.debug.assert(scratch.remapped.capacity - scratch.remapped.items.len >= occurrences.len);
             const union_slots = scratch.union_slots[0..expert_count];
@@ -488,7 +495,7 @@ pub const GroupCache = struct {
         defer scratch.deinit(allocator);
         try scratch.begin(allocator, occurrences.len, self.expert_to_slot.len);
         defer scratch.end();
-        const borrowed = try self.resolveIntoImpl(&scratch, occurrences, true);
+        const borrowed = try self.resolveIntoImpl(&scratch, occurrences, .always);
         const union_ids = try allocator.dupe(u16, borrowed.union_ids);
         errdefer allocator.free(union_ids);
         const remapped = try allocator.dupe(u16, borrowed.remapped);
@@ -4611,7 +4618,7 @@ pub const Engine = struct {
                 }
             }
             try txn.captureUndo(&gl.caches[resolved], self.route_scratch.local.items, &self.cache_snapshots);
-            resolutions[resolved] = try gl.caches[resolved].resolveInto(&self.route_scratch, self.route_scratch.local.items);
+            resolutions[resolved] = try gl.caches[resolved].resolveInto(&self.route_scratch, self.route_scratch.local.items, false);
             use_union = use_union or resolutions[resolved].workspace;
             resolved += 1;
         }
@@ -5074,7 +5081,7 @@ pub const Engine = struct {
         try self.route_scratch.begin(self.allocator, eff_occurrences.len, self.geometry.experts);
         defer self.route_scratch.end();
 
-        const resolution = try layer.cache.resolveInto(&self.route_scratch, eff_occurrences);
+        const resolution = try layer.cache.resolveInto(&self.route_scratch, eff_occurrences, true);
         const use_union = resolution.workspace;
         // A store with no union workspace serves routes of at most its cache's slots (`Geometry.union_within_cache`).
         if (use_union and self.geometry.union_within_cache) return error.RouteWiderThanCache;
@@ -8246,10 +8253,10 @@ test "expert stream hit-only host route on OneSlotPools makes at most 1 allocati
     try t.expectEqual(@as(usize, 0), resize_delta);
 }
 
-test "expert stream GroupCache.resolveInto skips union_slots and remapped when !workspace and remaps partial-group union/borrowed routes" {
+test "expert stream GroupCache.resolveInto skips union_slots and remapped when !workspace or !write_remapped and remaps partial-group union/borrowed routes" {
     const t = std.testing;
-    // 1. resolveInto skips union_slots memset and remapped when !workspace, populates remapped when workspace,
-    //    and leaves the cache untouched on ExpertOutOfRange.
+    // 1. resolveInto skips union_slots memset and remapped when !workspace or !write_remapped,
+    //    populates remapped when workspace and write_remapped, and leaves the cache untouched on ExpertOutOfRange.
     {
         var cache = try GroupCache.init(t.allocator, 2, 5);
         defer cache.deinit();
@@ -8260,7 +8267,7 @@ test "expert stream GroupCache.resolveInto skips union_slots and remapped when !
             try scratch.begin(t.allocator, 2, 5);
             defer scratch.end();
             @memset(scratch.union_slots, 0xAA55);
-            const non_union = try cache.resolveInto(&scratch, &.{ 1, 3 });
+            const non_union = try cache.resolveInto(&scratch, &.{ 1, 3 }, true);
             try t.expect(!non_union.workspace);
             try t.expectEqual(@as(usize, 0), non_union.remapped.len);
             for (scratch.union_slots) |v| try t.expectEqual(@as(u16, 0xAA55), v);
@@ -8270,20 +8277,34 @@ test "expert stream GroupCache.resolveInto skips union_slots and remapped when !
         {
             try scratch.begin(t.allocator, 4, 5);
             defer scratch.end();
-            const union_res = try cache.resolveInto(&scratch, &.{ 0, 3, 4, 0 });
+            @memset(scratch.union_slots, 0xAA55);
+            const no_remap = try cache.resolveInto(&scratch, &.{ 0, 3, 4, 0 }, false);
+            try t.expect(no_remap.workspace);
+            try t.expectEqual(@as(usize, 0), no_remap.remapped.len);
+            try t.expectEqual(@as(usize, 0), scratch.remapped.items.len);
+            for (scratch.union_slots) |v| try t.expectEqual(@as(u16, 0xAA55), v);
+            try t.expectEqualSlices(u16, &.{ 3, 4, 0 }, no_remap.union_ids);
+            markResolvedReady(&cache, &no_remap);
+        }
+
+        {
+            try scratch.begin(t.allocator, 4, 5);
+            defer scratch.end();
+            const union_res = try cache.resolveInto(&scratch, &.{ 0, 3, 4, 0 }, true);
             try t.expect(union_res.workspace);
             try t.expectEqualSlices(u16, &.{ 2, 0, 1, 2 }, union_res.remapped);
             try t.expectEqualSlices(u16, &.{ 3, 4, 0 }, union_res.union_ids);
 
             var snap = try CacheSnapshot.take(t.allocator, &cache);
             defer snap.deinit(t.allocator);
-            try t.expectError(error.ExpertOutOfRange, cache.resolveInto(&scratch, &.{ 1, 5 }));
+            try t.expectError(error.ExpertOutOfRange, cache.resolveInto(&scratch, &.{ 1, 5 }, true));
             try expectCacheIs(&snap, &cache);
         }
     }
 
     // 2. Partial-group overflow in prepareGrouped (group 0 overflows, group 1 fits -> use_union == true while
-    //    group 1's resolution has !workspace) and prepareBorrowed both remap correctly via RouteScratch.
+    //    group 1's resolution has !workspace) skips scratch.remapped and remaps correctly via RouteScratch,
+    //    and prepareBorrowed remaps cleanly via RouteScratch.
     {
         var fx: OneSlotPools = undefined;
         try fx.open(t.allocator);
@@ -8295,6 +8316,7 @@ test "expert stream GroupCache.resolveInto skips union_slots and remapped when !
             var partial = try fx.eng.prepareHost(1, &.{ 0, 1, 2 });
             defer partial.deinit();
             try t.expect(partial.workspace);
+            try t.expectEqual(@as(usize, 0), fx.eng.route_scratch.remapped.items.len);
             try t.expectEqualSlices(u16, &.{ @intCast(gl.union_base[0] + 0), @intCast(gl.union_base[0] + 1), @intCast(gl.union_base[1] + 0) }, partial.remapped);
         }
         fx.eng.drainPendingReaders();
