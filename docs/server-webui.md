@@ -157,7 +157,7 @@ and the page tooltip share them.
 
 ## Settings sections and the Thinking effort card
 
-- Settings groups its cards under small uppercase section labels (`.sec-h`): GPU memory (`#wiredCard`: `#wiredSet` with the `sudo sysctl` wired-limit
+- Settings groups its cards under small uppercase section labels (`.sec-h`): GPU memory (`#wiredCard`: `#wiredNow` with the three wire limits as they read now, refetched when the window regains focus as after Terminal, `#wiredWarn` with a restart line while `iogpu` differs from the limit sushi started with, `#wiredSet` with the `sudo sysctl` wired-limit
   command: copy button, a MB box that defaults to the Mac's memory in GB less 4 and is saved in the browser under
   `sushi-wired-limit-mb`, never on the server, plus `#marginSet` for `server.wired_margin_gib`; hidden when the RAM is unknown), Storage (Model discovery for the opt-in
   Hugging Face Hub cache toggle `server.hf_cache`, and SSD cache),
@@ -170,9 +170,7 @@ and the page tooltip share them.
   one the server will not open (a macOS privacy block, its permissions, a file) opens on itself with the server's reason.
 - A toast that carries the server's refusal (a load, an update and its result, a Models or Settings action) stays until dismissed
   (`toast(..., "err", { stay: true })`); any other error toast leaves after 8 s, a confirmation after 2.4 s.
-- Each model's page shows the three wire limits as they read now (refetched when the window regains focus, as after
-  Terminal) and the standard `sudo sysctl` line with a copy button; it says to restart while `iogpu` differs from the
-  limit sushi started with.
+- A model's page shows no GPU memory limit: Settings' GPU memory card is its one place.
 - The Thinking effort card: a `.seg` tab row per family (`Qwen`, `DeepSeek`, `GLM`, `Hy4 Flash`; arrow keys, Home and End move between tabs), then a `.tbl` of
   the six words with Offered (checkbox), Sends (a select of the family's values — Qwen `low|medium|xhigh`, GLM `low|high|max`, Hy4 Flash `high|max`; DeepSeek a 1-100 box with 50/75/100
   chips), Cap (a box; blank keeps the default, `none` removes it) and Default (radio). Default values show in grey
