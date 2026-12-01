@@ -365,12 +365,26 @@ test "an explicitly raised iogpu.wired_limit_mb is a FLOOR under the ceiling" {
     const seq: u64 = 448_604;
     const max_tokens: u32 = @intCast(bills.getEffectiveContextLength(&cfg) - seq);
     const shared = bills.WarmPrefix{ .matched_tokens = 448_531, .capacity_tokens = 448_531, .will_donate = false };
+    const affine_int8 = @import("../affine_int8_nax.zig");
+    const nax_gate = @import("../nax_gate.zig");
+    const saved_nax = affine_int8.override;
+    affine_int8.override = false;
+    defer affine_int8.override = saved_nax;
+
     const needed = bills.prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, 512, shared);
     try t.expectEqual(@as(u64, 17_504), needed / mb);
     try t.expect(needed > bills_machine.gpuCeilingWithWiredFloor(working_set, footprint, 10_000 * mb, null) -| footprint);
     const lifted = bills_machine.gpuCeilingWithWiredFloor(working_set, footprint, 12_934 * mb, declared_floor);
     try t.expectEqual(@as(u64, 31_254), (lifted -| footprint) / mb);
     try t.expect(needed <= lifted -| footprint);
+
+    if (nax_gate.verifyQmmNaxAvailable()) {
+        affine_int8.override = true;
+        const nax_needed = bills.prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, 512, shared);
+        try t.expectEqual(needed + bills.affineInt8ScratchBytes(&cfg, 512), nax_needed);
+        try t.expectEqual(@as(u64, 17_508), nax_needed / mb);
+        try t.expect(nax_needed <= lifted -| footprint);
+    }
 
     // Under a declared limit the margin holds however much RAM is free: a load on a quiet box saw the
     // working set, the margin gone, and proved a context its own requests then refused.

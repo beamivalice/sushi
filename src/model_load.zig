@@ -3063,6 +3063,7 @@ fn settleLoadLatch(had_error: bool) void {
 pub fn initTrunk(io: std.Io, allocator: std.mem.Allocator, config: *model_mod.ModelConfig, weights: *Weights) !Trunk {
     const t = try Trunk.init(io, allocator, config.*, weights);
     arch_config.adoptLoaded(config, &t.config);
+    config.affine_prefill = t.config.affine_prefill;
     return t;
 }
 

@@ -131,14 +131,21 @@ pub const Linear = union(enum) {
 
     /// `x @ W`, in the numbers the kind's path has always given.
     pub fn apply(self: *const Linear, ctx: Ctx, x: mlx.mlx_array) !mlx.mlx_array {
+        return self.applyImpl(ctx, x, null, true);
+    }
+
+    fn applyImpl(self: *const Linear, ctx: Ctx, x: mlx.mlx_array, in_hint: ?u32, comptime check_prefill: bool) !mlx.mlx_array {
         switch (self.*) {
             .absent => return error.LinearUnbound,
             .dense => |w| return verify_moe.qmatmulBits(x, w, .{}, .{}, 0, 64, .affine, ctx.s),
             .fp8_block => |f| return fp8_block.linearServing(ctx.s, x, f.w, f.s),
             .trellis => |*t| return exl3_trunk.matmulGeo(ctx.s, x, t.w, t.suh, t.svh, t.geo, t.dec, ctx.wide),
             .affine => |*a| {
-                const qp = try a.params(ctx, x);
-                return verify_moe.qmatmulBits(x, a.w, a.s, a.b, qp.bits, qp.group_size, qp.mode, ctx.s);
+                const qp = if (in_hint) |hint| try a.solve(ctx.config, hint) else try a.params(ctx, x);
+                return if (check_prefill)
+                    verify_moe.qmatmulBits(x, a.w, a.s, a.b, qp.bits, qp.group_size, qp.mode, ctx.s)
+                else
+                    verify_moe.qmatmulBitsNoPrefill(x, a.w, a.s, a.b, qp.bits, qp.group_size, qp.mode, ctx.s);
             },
         }
     }
@@ -159,7 +166,20 @@ pub const Linear = union(enum) {
             const last = xsh[xsh.len - 1];
             if (@mod(last, 64) != 0) break :blk;
             const rows = mlx.mlx_array_size(x) / @as(usize, @intCast(last));
-            if (rows < affine_int8_nax.MIN_M) break :blk;
+            if (rows < affine_int8_nax.MIN_M) {
+                if (rows < verify_moe.PREFILL_DQ_GEMM_MIN_M) {
+                    var done: usize = 0;
+                    errdefer for (outs[0..done]) |o| {
+                        _ = mlx.mlx_array_free(o);
+                    };
+                    for (linears, outs) |lin, *out| {
+                        out.* = try lin.applyImpl(ctx, x, @intCast(last), false);
+                        done += 1;
+                    }
+                    return;
+                }
+                break :blk;
+            }
             const dt = mlx.mlx_array_dtype(x);
             if (dt != .bfloat16 and dt != .float16) break :blk;
 
@@ -224,6 +244,36 @@ pub const Linear = union(enum) {
         }
     }
 
+    pub const AffinePrefillKind = enum { none, int8_nax, dq_fallback };
+    pub const AffinePrefillInfo = struct {
+        kind: AffinePrefillKind = .none,
+        in_dim: u64 = 0,
+        out_dim: u64 = 0,
+    };
+
+    /// Classifies an affine linear for prefill scratch/dequant billing using the exact
+    /// geometry and parameter rules of `verify_moe.prefillAffine`.
+    pub fn affinePrefillInfo(self: *const Linear, config: *const ModelConfig, in_hint: ?u32) AffinePrefillInfo {
+        if (self.* != .affine) return .{};
+        const a = &self.affine;
+        if (a.w.ctx == null or a.s.ctx == null or a.b.ctx == null) return .{};
+        const wsh = mlx.getShape(a.w);
+        if (wsh.len != 2 or wsh[0] <= 0 or wsh[1] <= 0) return .{};
+        const qp = a.solve(config, in_hint) catch return .{};
+        if (qp.mode != .affine or qp.bits == 0) return .{};
+        const out_dim: u64 = @intCast(wsh[0]);
+        const in_dim: u64 = (@as(u64, @intCast(wsh[1])) * 32) / qp.bits;
+        const k_cint = std.math.cast(c_int, in_dim) orelse return .{};
+        const s_dt = mlx.mlx_array_dtype(a.s);
+        const int8_eligible = affine_int8_nax.covers(qp.bits, qp.group_size) and
+            affine_int8_nax.weightEligibleFor(a.w, a.s, a.b, s_dt, qp.bits, qp.group_size, k_cint);
+        return .{
+            .kind = if (int8_eligible) .int8_nax else .dq_fallback,
+            .in_dim = in_dim,
+            .out_dim = out_dim,
+        };
+    }
+
     /// The engine pool's bytes `apply` holds beside its output over `rows` 16-bit rows of `in` -> `out`: a trellis
     /// GEMM's prepared rows and f16 plane, an affine prefill's quantized activation scratch (or dequantized weight
     /// fallback when INT8 NAX is ineligible). Dense and FP8 kinds count none.
@@ -231,17 +281,19 @@ pub const Linear = union(enum) {
         const pool = @import("tensor/pool_class.zig").poolBytes;
         return switch (self.*) {
             .trellis => if (exl3_trunk.gemmRows(rows, ctx.wide)) pool(rows * in * 2) + pool(rows * out * 2) else 0,
-            .affine => |*a| blk: {
+            .affine => blk: {
                 const in_u32 = std.math.cast(u32, in) orelse break :blk 0;
-                const k_cint = std.math.cast(c_int, in) orelse break :blk 0;
-                const qp = a.solve(ctx.config, in_u32) catch break :blk 0;
-                if (qp.mode != .affine or a.b.ctx == null) break :blk 0;
-                const s_dt = mlx.mlx_array_dtype(a.s);
-                if (affine_int8_nax.takes(rows, qp.bits, qp.group_size) and
-                    affine_int8_nax.weightEligibleFor(a.w, a.s, a.b, s_dt, qp.bits, qp.group_size, k_cint))
-                {
-                    break :blk affine_int8_nax.scratchBytes(rows, in);
+                const info = self.affinePrefillInfo(ctx.config, in_u32);
+                switch (info.kind) {
+                    .none => break :blk 0,
+                    .int8_nax => {
+                        if (rows >= affine_int8_nax.MIN_M and affine_int8_nax.enabled() and nax_gate.verifyQmmNaxAvailable()) {
+                            break :blk affine_int8_nax.scratchBytes(rows, in);
+                        }
+                    },
+                    .dq_fallback => {},
                 }
+                const qp = self.affine.solvedParams() orelse break :blk 0;
                 const dq = verify_moe.prefillDqGemmTakes(rows, qp.bits);
                 break :blk if (dq) pool(in * out * 2) else 0;
             },
@@ -524,7 +576,24 @@ test "linear: a decode projection of each kind costs its activation's queries an
     try testing.expect(old[0] > got[1] and old[1] > got[0]);
 }
 
-test "linear: INT8 NAX affine scratchBytes bills only quantized activation scratch and applyShared reuses across QKV" {
+fn quantizeTestAffine(rnd: std.Random, out_dim: c_int, in_dim: c_int, bits: u32, gs: u32, s: mlx.mlx_stream) ![3]mlx.mlx_array {
+    const dense = try randBf16(rnd, &.{ out_dim, in_dim }, 1.0, s);
+    defer _ = mlx.mlx_array_free(dense);
+    var quantized = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(quantized);
+    try mlx.check(mlx.mlx_quantize(&quantized, dense, .{ .value = @intCast(gs), .has_value = true }, .{ .value = @intCast(bits), .has_value = true }, "affine", .{ .ctx = null }, s));
+    var q: [3]mlx.mlx_array = undefined;
+    for (&q, 0..) |*a, i| {
+        a.* = mlx.mlx_array_new();
+        errdefer for (q[0..i]) |prev| {
+            _ = mlx.mlx_array_free(prev);
+        };
+        try mlx.check(mlx.mlx_vector_array_get(a, quantized, i));
+    }
+    return q;
+}
+
+test "linear: INT8 NAX affine scratchBytes bills only quantized activation scratch and applyShared reuses across distinct projections" {
     try mlx.requireGpu();
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
@@ -533,49 +602,70 @@ test "linear: INT8 NAX affine scratchBytes bills only quantized activation scrat
     const config = ModelConfig{ .quant_bits = 4, .quant_group_size = 64 };
     const ctx: Ctx = .{ .s = s, .config = &config };
     const in_dim: c_int = 256;
-    const out_dim: c_int = 2560;
+    const out_a: c_int = 2560;
+    const out_b: c_int = 512;
+    const out_5: c_int = 384;
+    const out_3: c_int = 128;
     const rows: u64 = 2048;
 
-    const dense = try randBf16(rnd, &.{ out_dim, in_dim }, 1.0, s);
-    defer _ = mlx.mlx_array_free(dense);
-    var quantized = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(quantized);
-    try mlx.check(mlx.mlx_quantize(&quantized, dense, .{ .value = 64, .has_value = true }, .{ .value = 4, .has_value = true }, "affine", .{ .ctx = null }, s));
-    var q: [3]mlx.mlx_array = undefined;
-    for (&q, 0..) |*a, i| {
-        a.* = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_vector_array_get(a, quantized, i));
-    }
-    defer for (q) |a| {
+    const qa = try quantizeTestAffine(rnd, out_a, in_dim, 4, 64, s);
+    defer for (qa) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const qb = try quantizeTestAffine(rnd, out_b, in_dim, 8, 64, s);
+    defer for (qb) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const q5 = try quantizeTestAffine(rnd, out_5, in_dim, 5, 64, s);
+    defer for (q5) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const q3 = try quantizeTestAffine(rnd, out_3, in_dim, 3, 64, s);
+    defer for (q3) |a| {
         _ = mlx.mlx_array_free(a);
     };
 
-    const lin = try Linear.bind(&config, q[0], q[1], q[2]);
+    const lin_a = try Linear.bind(&config, qa[0], qa[1], qa[2]);
+    const lin_b = try Linear.bind(&config, qb[0], qb[1], qb[2]);
+    const lin_5 = try Linear.bind(&config, q5[0], q5[1], q5[2]);
+    const lin_3 = try Linear.bind(&config, q3[0], q3[1], q3[2]);
     const pool = @import("tensor/pool_class.zig").poolBytes;
-    const int8_scratch = lin.scratchBytes(ctx, rows, @intCast(in_dim), @intCast(out_dim));
+    const int8_scratch = lin_a.scratchBytes(ctx, rows, @intCast(in_dim), @intCast(out_a));
     try testing.expectEqual(affine_int8_nax.scratchBytes(rows, @intCast(in_dim)), int8_scratch);
-    try testing.expect(int8_scratch < pool(@as(u64, @intCast(in_dim)) * @as(u64, @intCast(out_dim)) * 2));
+    try testing.expect(int8_scratch < pool(@as(u64, @intCast(in_dim)) * @as(u64, @intCast(out_a)) * 2));
 
     const saved = affine_int8_nax.override;
     affine_int8_nax.override = false;
     defer affine_int8_nax.override = saved;
-    try testing.expectEqual(pool(@as(u64, @intCast(in_dim)) * @as(u64, @intCast(out_dim)) * 2), lin.scratchBytes(ctx, rows, @intCast(in_dim), @intCast(out_dim)));
+    try testing.expectEqual(pool(@as(u64, @intCast(in_dim)) * @as(u64, @intCast(out_a)) * 2), lin_a.scratchBytes(ctx, rows, @intCast(in_dim), @intCast(out_a)));
     affine_int8_nax.override = saved;
 
     const x = try randBf16(rnd, &.{ 1, 256, in_dim }, 1.0, s);
     defer _ = mlx.mlx_array_free(x);
+    const direct_a = try lin_a.apply(ctx, x);
+    defer _ = mlx.mlx_array_free(direct_a);
+    const direct_b = try lin_b.apply(ctx, x);
+    defer _ = mlx.mlx_array_free(direct_b);
+    const direct_5 = try lin_5.apply(ctx, x);
+    defer _ = mlx.mlx_array_free(direct_5);
+    const direct_3 = try lin_3.apply(ctx, x);
+    defer _ = mlx.mlx_array_free(direct_3);
+    try testing.expectEqualSlices(c_int, &.{ 1, 256, out_a }, mlx.getShape(direct_a));
+    try testing.expectEqualSlices(c_int, &.{ 1, 256, out_b }, mlx.getShape(direct_b));
+
     var shared_outs: [2]mlx.mlx_array = undefined;
-    try Linear.applyShared(ctx, x, &.{ &lin, &lin }, &shared_outs);
+    const before_pair = affine_int8_nax.engaged;
+    const before_pair_q = affine_int8_nax.quant_calls;
+    try Linear.applyShared(ctx, x, &.{ &lin_a, &lin_b }, &shared_outs);
     defer for (shared_outs) |o| {
         _ = mlx.mlx_array_free(o);
     };
-    const direct = try lin.apply(ctx, x);
-    defer _ = mlx.mlx_array_free(direct);
-    for (shared_outs) |o| {
-        try testing.expect(try @import("test_support.zig").qsaArraysAllEqual(o, direct, s));
-    }
+    try testing.expectEqual(before_pair + 2, affine_int8_nax.engaged);
+    try testing.expectEqual(before_pair_q + 1, affine_int8_nax.quant_calls);
+    try testing.expect(try bitsEqual(s, shared_outs[0], direct_a));
+    try testing.expect(try bitsEqual(s, shared_outs[1], direct_b));
 
-    // Mixed-kind applyShared (2 affine + 1 trailing dense, plus < 2 affine fallback).
+    // Mixed-kind applyShared (distinct 4-bit + 8-bit affine + trailing dense).
     const w_dense = try randBf16(rnd, &.{ in_dim, 64 }, 1.0, s);
     defer _ = mlx.mlx_array_free(w_dense);
     const none = mlx.mlx_array_new();
@@ -584,27 +674,93 @@ test "linear: INT8 NAX affine scratchBytes bills only quantized activation scrat
 
     var mixed_outs: [3]mlx.mlx_array = undefined;
     const before_engaged = affine_int8_nax.engaged;
-    try Linear.applyShared(ctx, x, &.{ &lin, &lin, &dense_lin }, &mixed_outs);
+    try Linear.applyShared(ctx, x, &.{ &lin_a, &lin_b, &dense_lin }, &mixed_outs);
     defer for (mixed_outs) |o| {
         _ = mlx.mlx_array_free(o);
     };
     try testing.expectEqual(before_engaged + 2, affine_int8_nax.engaged);
     const dense_direct = try dense_lin.apply(ctx, x);
     defer _ = mlx.mlx_array_free(dense_direct);
-    try testing.expect(try @import("test_support.zig").qsaArraysAllEqual(mixed_outs[0], direct, s));
-    try testing.expect(try @import("test_support.zig").qsaArraysAllEqual(mixed_outs[1], direct, s));
-    try testing.expect(try @import("test_support.zig").qsaArraysAllEqual(mixed_outs[2], dense_direct, s));
+    try testing.expect(try bitsEqual(s, mixed_outs[0], direct_a));
+    try testing.expect(try bitsEqual(s, mixed_outs[1], direct_b));
+    try testing.expect(try bitsEqual(s, mixed_outs[2], dense_direct));
+
+    // Anchored 5-bit gs=64 projection rides the shared INT8 activation alongside 4-bit + 8-bit siblings.
+    var shared_5_outs: [3]mlx.mlx_array = undefined;
+    const before_5 = affine_int8_nax.engaged;
+    const before_5_q = affine_int8_nax.quant_calls;
+    try Linear.applyShared(ctx, x, &.{ &lin_a, &lin_5, &lin_b }, &shared_5_outs);
+    defer for (shared_5_outs) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    try testing.expectEqual(before_5 + 3, affine_int8_nax.engaged);
+    try testing.expectEqual(before_5_q + 1, affine_int8_nax.quant_calls);
+    try testing.expect(try bitsEqual(s, shared_5_outs[0], direct_a));
+    try testing.expect(try bitsEqual(s, shared_5_outs[2], direct_b));
+    const rel5 = blk: {
+        const n_el = mlx.mlx_array_size(direct_5);
+        const gf = try @import("test_support.zig").evalToF32(testing.allocator, shared_5_outs[1], n_el, s);
+        defer testing.allocator.free(gf);
+        const rf = try @import("test_support.zig").evalToF32(testing.allocator, direct_5, n_el, s);
+        defer testing.allocator.free(rf);
+        var num: f64 = 0;
+        var den: f64 = 0;
+        for (gf, rf) |gv, rv| {
+            const d = @as(f64, gv) - @as(f64, rv);
+            num += d * d;
+            den += @as(f64, rv) * @as(f64, rv);
+        }
+        break :blk if (den > 0) @sqrt(num / den) else @sqrt(num);
+    };
+    try testing.expect(rel5 < 2.0e-2);
+
+    // Interleaved ineligible 3-bit gs=64 projection falls back cleanly while 4-bit + 8-bit reuse qa.
+    var mixed_quant_outs: [3]mlx.mlx_array = undefined;
+    const before_mq = affine_int8_nax.engaged;
+    try Linear.applyShared(ctx, x, &.{ &lin_a, &lin_3, &lin_b }, &mixed_quant_outs);
+    defer for (mixed_quant_outs) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    try testing.expectEqual(before_mq + 2, affine_int8_nax.engaged);
+    try testing.expect(try bitsEqual(s, mixed_quant_outs[0], direct_a));
+    try testing.expect(try bitsEqual(s, mixed_quant_outs[1], direct_3));
+    try testing.expect(try bitsEqual(s, mixed_quant_outs[2], direct_b));
 
     // < 2 affine linears: falls back cleanly without running quantizeRows.
     var pair_fallback: [2]mlx.mlx_array = undefined;
     const before_fb = affine_int8_nax.engaged;
-    try Linear.applyShared(ctx, x, &.{ &lin, &dense_lin }, &pair_fallback);
+    try Linear.applyShared(ctx, x, &.{ &lin_a, &dense_lin }, &pair_fallback);
     defer for (pair_fallback) |o| {
         _ = mlx.mlx_array_free(o);
     };
     try testing.expectEqual(before_fb + 1, affine_int8_nax.engaged);
-    try testing.expect(try @import("test_support.zig").qsaArraysAllEqual(pair_fallback[0], direct, s));
-    try testing.expect(try @import("test_support.zig").qsaArraysAllEqual(pair_fallback[1], dense_direct, s));
+    try testing.expect(try bitsEqual(s, pair_fallback[0], direct_a));
+    try testing.expect(try bitsEqual(s, pair_fallback[1], dense_direct));
+
+    // Decode row (rows=1): bit-identical and zero query-count regression vs separate apply calls.
+    const x1 = try randBf16(rnd, &.{ 1, 1, in_dim }, 1.0, s);
+    defer _ = mlx.mlx_array_free(x1);
+    const direct_1a = try lin_a.apply(ctx, x1);
+    defer _ = mlx.mlx_array_free(direct_1a);
+    const direct_1b = try lin_b.apply(ctx, x1);
+    defer _ = mlx.mlx_array_free(direct_1b);
+    const q_before_direct = mlx.query_count;
+    const q_1a = try lin_a.apply(ctx, x1);
+    defer _ = mlx.mlx_array_free(q_1a);
+    const q_1b = try lin_b.apply(ctx, x1);
+    defer _ = mlx.mlx_array_free(q_1b);
+    const direct_queries = mlx.query_count - q_before_direct;
+
+    var decode_outs: [2]mlx.mlx_array = undefined;
+    const q_before_shared = mlx.query_count;
+    try Linear.applyShared(ctx, x1, &.{ &lin_a, &lin_b }, &decode_outs);
+    defer for (decode_outs) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    const shared_queries = mlx.query_count - q_before_shared;
+    try testing.expect(shared_queries <= direct_queries);
+    try testing.expect(try bitsEqual(s, decode_outs[0], direct_1a));
+    try testing.expect(try bitsEqual(s, decode_outs[1], direct_1b));
 
     // Mixed bits & group_size applyShared: (bits=8, gs=64) + (bits=8, gs=128) + (bits=5, gs=128)
     // shares one QuantizedActivation across all three projections.
@@ -677,40 +833,130 @@ test "linear: INT8 NAX affine scratchBytes bills only quantized activation scrat
         defer _ = mlx.mlx_array_free(sc_f32);
         var bi_f32 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(bi_f32);
-        try mlx.check(mlx.mlx_astype(&sc_f32, q[1], .float32, s));
-        try mlx.check(mlx.mlx_astype(&bi_f32, q[2], .float32, s));
-        const f32_lin = try Linear.bind(&config, q[0], sc_f32, bi_f32);
+        try mlx.check(mlx.mlx_astype(&sc_f32, qa[1], .float32, s));
+        try mlx.check(mlx.mlx_astype(&bi_f32, qa[2], .float32, s));
+        const f32_lin = try Linear.bind(&config, qa[0], sc_f32, bi_f32);
 
-        try testing.expectEqual(pool(@as(u64, @intCast(in_dim)) * @as(u64, @intCast(out_dim)) * 2), f32_lin.scratchBytes(ctx, rows, @intCast(in_dim), @intCast(out_dim)));
-        try testing.expectEqual(@as(u64, 0), f32_lin.scratchBytes(ctx, 256, @intCast(in_dim), @intCast(out_dim)));
+        try testing.expectEqual(pool(@as(u64, @intCast(in_dim)) * @as(u64, @intCast(out_a)) * 2), f32_lin.scratchBytes(ctx, rows, @intCast(in_dim), @intCast(out_a)));
+        try testing.expectEqual(@as(u64, 0), f32_lin.scratchBytes(ctx, 256, @intCast(in_dim), @intCast(out_a)));
 
         // Note: verify applyShared rejects ineligible affine linears in Loop 1 before quantizing:
         // (1) f32 scales fail canMatmulQuantized / scratchBytes, and (2) gs=32 affine + bf16-scale
         // gs=64 affine has eligible == 1 < 2 so applyShared falls back without wasting quantizeRows.
-        const w_bad = try randBf16(rnd, &.{ out_dim, in_dim }, 1.0, s);
+        const w_bad = try randBf16(rnd, &.{ out_a, in_dim }, 1.0, s);
         defer _ = mlx.mlx_array_free(w_bad);
         var vec_bad = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(vec_bad);
         try mlx.check(mlx.mlx_quantize(&vec_bad, w_bad, .{ .value = 32, .has_value = true }, .{ .value = 4, .has_value = true }, "affine", .{ .ctx = null }, s));
-        var qb: [3]mlx.mlx_array = undefined;
-        for (&qb, 0..) |*a, j| {
+        var qb_bad: [3]mlx.mlx_array = undefined;
+        for (&qb_bad, 0..) |*a, j| {
             a.* = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_vector_array_get(a, vec_bad, j));
         }
-        defer for (qb) |a| {
+        defer for (qb_bad) |a| {
             _ = mlx.mlx_array_free(a);
         };
-        const gs32_lin = try Linear.bind(&config, qb[0], qb[1], qb[2]);
+        const gs32_lin = try Linear.bind(&config, qb_bad[0], qb_bad[1], qb_bad[2]);
 
         var mix_dt_outs: [2]mlx.mlx_array = undefined;
         const before_dt = affine_int8_nax.engaged;
-        try Linear.applyShared(ctx, x, &.{ &lin, &gs32_lin }, &mix_dt_outs);
+        try Linear.applyShared(ctx, x, &.{ &lin_a, &gs32_lin }, &mix_dt_outs);
         defer for (mix_dt_outs) |o| {
             _ = mlx.mlx_array_free(o);
         };
-        // Only lin takes matmulWithRows (1 dispatch); gs32_lin falls back to stock without wasting quantizeRows.
+        // Only lin_a takes matmulWithRows (1 dispatch); gs32_lin falls back to stock without wasting quantizeRows.
         try testing.expectEqual(before_dt + 1, affine_int8_nax.engaged);
-        try testing.expect(try @import("test_support.zig").qsaArraysAllEqual(mix_dt_outs[0], direct, s));
-        try testing.expect(!affine_int8_nax.canMatmulQuantized(256, mlx.getShape(x), .bfloat16, q[0], sc_f32, bi_f32, 4, 64));
+        try testing.expect(try bitsEqual(s, mix_dt_outs[0], direct_a));
+        try testing.expect(!affine_int8_nax.canMatmulQuantized(256, mlx.getShape(x), .bfloat16, qa[0], sc_f32, bi_f32, 4, 64));
     }
+}
+
+test "linear: affinePrefillInfo classifies 4/6/8-bit gs=64, dq fallbacks, and non-eligible linears" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0xAF10);
+    const rnd = prng.random();
+    const pool = @import("tensor/pool_class.zig").poolBytes;
+    const config = ModelConfig{ .quant_bits = 4, .quant_group_size = 64 };
+    const ctx: Ctx = .{ .s = s, .config = &config };
+    const none = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(none);
+
+    for ([_]u32{ 4, 6, 8 }) |bits| {
+        const q = try quantizeTestAffine(rnd, 320, 256, bits, 64, s);
+        defer for (q) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        const lin = try Linear.bind(&config, q[0], q[1], q[2]);
+        const hinted = lin.affinePrefillInfo(&config, 256);
+        try testing.expectEqual(Linear.AffinePrefillKind.int8_nax, hinted.kind);
+        try testing.expectEqual(@as(u64, 256), hinted.in_dim);
+        try testing.expectEqual(@as(u64, 320), hinted.out_dim);
+
+        const lin_unhinted = try Linear.bind(&config, q[0], q[1], q[2]);
+        const unhinted = lin_unhinted.affinePrefillInfo(&config, null);
+        try testing.expectEqual(Linear.AffinePrefillKind.int8_nax, unhinted.kind);
+        try testing.expectEqual(@as(u64, 256), unhinted.in_dim);
+        try testing.expectEqual(@as(u64, 320), unhinted.out_dim);
+    }
+
+    // 5-bit gs=64, 4-bit gs=128, and non-64-divisible K=160 gs=32 classify as dq_fallback.
+    const FallbackCase = struct { in_dim: c_int, bits: u32, gs: u32 };
+    for ([_]FallbackCase{
+        .{ .in_dim = 256, .bits = 5, .gs = 64 },
+        .{ .in_dim = 256, .bits = 4, .gs = 128 },
+        .{ .in_dim = 160, .bits = 4, .gs = 32 },
+    }) |c| {
+        const q = try quantizeTestAffine(rnd, 320, c.in_dim, c.bits, c.gs, s);
+        defer for (q) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        const lin = try Linear.bind(&config, q[0], q[1], q[2]);
+        const info = lin.affinePrefillInfo(&config, @intCast(c.in_dim));
+        try testing.expectEqual(Linear.AffinePrefillKind.dq_fallback, info.kind);
+        try testing.expectEqual(@as(u64, @intCast(c.in_dim)), info.in_dim);
+        try testing.expectEqual(@as(u64, 320), info.out_dim);
+        try testing.expectEqual(pool(@as(u64, @intCast(c.in_dim)) * 320 * 2), lin.scratchBytes(ctx, 2048, @intCast(c.in_dim), 320));
+    }
+
+    // Dense, absent, fp8_block, null-bias affine (legacy mxfp), and mxfp8 classify as none.
+    const w_dense = try randBf16(rnd, &.{ 256, 320 }, 1.0, s);
+    defer _ = mlx.mlx_array_free(w_dense);
+    const dense_lin = try Linear.bind(&config, w_dense, none, none);
+    try testing.expectEqual(Linear.AffinePrefillKind.none, dense_lin.affinePrefillInfo(&config, 256).kind);
+
+    const absent_lin = try Linear.bind(&config, none, none, none);
+    try testing.expectEqual(Linear.AffinePrefillKind.none, absent_lin.affinePrefillInfo(&config, 256).kind);
+
+    var codes: [128 * 128]u8 = @splat(0x38);
+    const w_fp8 = mlx.mlx_array_new_data(&codes, &[_]c_int{ 128, 128 }, 2, .uint8);
+    defer _ = mlx.mlx_array_free(w_fp8);
+    const sc_vals = [_]f32{1e-3};
+    const sc_fp8 = mlx.mlx_array_new_data(&sc_vals, &[_]c_int{ 1, 1 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(sc_fp8);
+    const fp8_lin = try Linear.bind(&config, w_fp8, sc_fp8, none);
+    try testing.expectEqual(Linear.AffinePrefillKind.none, fp8_lin.affinePrefillInfo(&config, 128).kind);
+
+    const q4 = try quantizeTestAffine(rnd, 320, 256, 4, 64, s);
+    defer for (q4) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const null_bias_lin = try Linear.bind(&config, q4[0], q4[1], none);
+    try testing.expectEqual(Linear.AffinePrefillKind.none, null_bias_lin.affinePrefillInfo(&config, 256).kind);
+
+    const mxfp_cfg = ModelConfig{ .quant_bits = 8, .quant_group_size = 32, .quant_mode = .mxfp8 };
+    const mx_dense = try randBf16(rnd, &.{ 128, 128 }, 1.0, s);
+    defer _ = mlx.mlx_array_free(mx_dense);
+    var mx_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(mx_vec);
+    try mlx.check(mlx.mlx_quantize(&mx_vec, mx_dense, .{ .value = 32, .has_value = true }, .{ .value = 8, .has_value = true }, "mxfp8", .{ .ctx = null }, s));
+    var mx_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mx_w);
+    var mx_s = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mx_s);
+    try mlx.check(mlx.mlx_vector_array_get(&mx_w, mx_vec, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&mx_s, mx_vec, 1));
+    const mxfp_lin = try Linear.bind(&mxfp_cfg, mx_w, mx_s, none);
+    try testing.expectEqual(Linear.AffinePrefillKind.none, mxfp_lin.affinePrefillInfo(&mxfp_cfg, 128).kind);
+    try testing.expectEqual(@as(u64, 0), mxfp_lin.scratchBytes(.{ .s = s, .config = &mxfp_cfg }, 2048, 128, 128));
 }

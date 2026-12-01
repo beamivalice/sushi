@@ -2805,7 +2805,7 @@ pub fn gatedDeltaNetProjected(
         a_proj = values.a;
         b_proj = values.b;
         ab_packed = la.ab != .absent and mlx.getShape(a_proj)[2] == 2 * num_v_heads;
-    } else if (seq_len >= @import("../affine_int8_nax.zig").MIN_M) {
+    } else if (batch > 0 and seq_len > 0 and @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len)) >= @import("../affine_int8_nax.zig").MIN_M) {
         if (la.ab != .absent) {
             var outs3: [3]mlx.mlx_array = undefined;
             try self.qmatmulShared(x, &.{ &la.qkv, &la.z, &la.ab }, &outs3);
@@ -3708,9 +3708,10 @@ pub fn computeGdnGate(self: *const Trunk, A_log: mlx.mlx_array, a: mlx.mlx_array
 
 pub fn gdnProjGpu(self: *Trunk, x: mlx.mlx_array, la: *const LinearAttnWeights) !GdnProj {
     if (try self.stackedPair(x, la.qkvz_stack)) |pair| return .{ .qkv = pair[0], .z = pair[1] };
-    var outs: [2]mlx.mlx_array = undefined;
-    try self.qmatmulShared(x, &.{ &la.qkv, &la.z }, &outs);
-    return .{ .qkv = outs[0], .z = outs[1] };
+    const qkv = try self.qmatmul(x, &la.qkv);
+    errdefer _ = mlx.mlx_array_free(qkv);
+    const z = try self.qmatmul(x, &la.z);
+    return .{ .qkv = qkv, .z = z };
 }
 
 test "gdnGateChain matches g = exp(-exp(A_log) * softplus(a + dt_bias))" {

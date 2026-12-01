@@ -239,7 +239,7 @@ pub fn moeSharedDown(self: *Trunk, comptime proj: trunk_kernels.SharedProjKind, 
     const stacked = try self.stackedPair(x, mw.shared_gate_up_stack);
     if (proj == .verify_rows and mw.shared_gate_up_stack != null and stacked == null) return null;
     var shared_pair: [2]mlx.mlx_array = undefined;
-    const use_shared = stacked == null and proj == .qmatmul and total >= @import("affine_int8_nax.zig").MIN_M;
+    const use_shared = stacked == null and proj == .qmatmul;
     if (use_shared) try trunk_ops.qmatmulShared(self, x, &.{ &mw.shared_gate, &mw.shared_up }, &shared_pair);
     const gate = if (stacked) |pair| pair[0] else if (use_shared) shared_pair[0] else (try moeSharedProject(self, proj, x, &mw.shared_gate, widths)) orelse return null;
     defer _ = mlx.mlx_array_free(gate);
