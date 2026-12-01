@@ -1922,6 +1922,7 @@ test "dsv41 indexer: a row's head weights are the same bytes alone and beside ot
 }
 
 test "dsv41 index decode: scoring the candidate blocks' keys picks what the masked whole scan picks" {
+    try mlx.requireGpu();
     const gpu = mlx.gpuStream();
     if (!mlx.streamIsGpu(gpu)) return error.SkipZigTest;
     var sc = Scope.plain(testing.allocator, gpu);
@@ -3398,6 +3399,7 @@ test "dsv41 abortVerifyReq drains pipelined layers and falls back to resetState 
 }
 
 test "dsv41 finishVerifyJoined preserves verify snapshots on error for caller abortVerifyReq rollback" {
+    mlx.installErrorHandler();
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     const m = try testing.allocator.create(Model);

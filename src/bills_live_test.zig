@@ -417,6 +417,7 @@ test "the width the scheduler runs a request at is the one its admission bill wa
 }
 
 test "a model loaded while decoder pools are lent pins its auto-context and prefill chunk with them in use, as admission reads them" {
+    try @import("mlx.zig").requireGpu();
     const status = @import("status.zig");
     const avail_was = status.available_mem_override;
     status.available_mem_override = 1 << 40;
