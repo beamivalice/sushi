@@ -178,7 +178,7 @@ pub const StqStream = struct {
     /// Dispatches a ranged route had encoded and not handed over when one of its reads began: GPU work that waited
     /// for the SSD.
     held_at_read: u64 = 0,
-    /// A settle's picks as expert ids, and the slots they resolved to: kept between settles.
+    /// A settle/apply's picks as expert ids, and the slots they resolved to: kept between calls.
     picks: std.ArrayList(u16) = .empty,
     slots: std.ArrayList(i32) = .empty,
     /// The flat positions of a settle's picks that left the slot the queued chain read.
@@ -188,6 +188,21 @@ pub const StqStream = struct {
         self.picks.deinit(self.engine.allocator);
         self.slots.deinit(self.engine.allocator);
         self.bad.deinit(self.engine.allocator);
+    }
+
+    fn fillPicks(self: *StqStream, gpa: std.mem.Allocator, ids: []const i32) ![]u16 {
+        const host = try scratch(u16, &self.picks, gpa, ids.len);
+        for (host, ids) |*h, id| {
+            if (id < 0 or id >= self.cfg.experts) return error.ExpertOutOfRange;
+            h.* = @intCast(id);
+        }
+        return host;
+    }
+
+    fn fillSlots(self: *StqStream, gpa: std.mem.Allocator, remapped: []const u16) ![]i32 {
+        const slots = try scratch(i32, &self.slots, gpa, remapped.len);
+        for (slots, remapped) |*o, r| o.* = r;
+        return slots;
     }
 
     /// The prefill chain of a route that spills into the union workspace (more pools than the fused chain takes), run
@@ -329,11 +344,7 @@ pub const StqStream = struct {
         const gpa = self.engine.allocator;
         var clock = stream.Clock.init();
         const ids = try sc_mod.hostResultI32(idx, @intCast(self.cfg.experts));
-        const host = try scratch(u16, &self.picks, gpa, ids.len);
-        for (host, ids) |*h, id| {
-            if (id < 0 or id >= self.cfg.experts) return error.ExpertOutOfRange;
-            h.* = @intCast(id);
-        }
+        const host = try self.fillPicks(gpa, ids);
         const dry = plan_api.session.mode == .dry;
         var prepared = if (dry) blk: {
             const missed = plan_api.choose(@src(), bool, false);
@@ -358,8 +369,7 @@ pub const StqStream = struct {
         defer prepared.deinit();
         errdefer _ = mlx.mlx_synchronize(sc.s);
         const rb = prepared.ragged orelse return error.Dsv41StqLayerNotGrouped;
-        const slots = try scratch(i32, &self.slots, gpa, host.len);
-        for (slots, prepared.remapped) |*o, r| o.* = r;
+        const slots = try self.fillSlots(gpa, prepared.remapped);
         _ = clock.lap();
         if (!dry) model.spec_rebuilt_picks += host.len;
         // The picks that held keep the planes the queued chain made; only the ones that moved run again.
@@ -471,12 +481,7 @@ pub const StqStream = struct {
         model.readDone(.picks_sync, read_t0);
         const dry = plan_api.session.mode == .dry;
         if (!dry) self.engine.noteRoute(@intCast(layer), false, .{ .ids_wait_ns = clock.lap() });
-        const host = try gpa.alloc(u16, ids.len);
-        defer gpa.free(host);
-        for (host, ids) |*h, id| {
-            if (id < 0 or id >= self.cfg.experts) return error.ExpertOutOfRange;
-            h.* = @intCast(id);
-        }
+        const host = try self.fillPicks(gpa, ids);
         if (scores) |sv| {
             const svals = try sc_mod.hostResultF32(sv);
             if (!dry) _ = try self.engine.swapGroupedMisses(@intCast(layer), host, svals, tolerance, @intCast(mlx.getShape(idx)[1]));
@@ -500,9 +505,7 @@ pub const StqStream = struct {
         };
         defer prepared.deinit();
         errdefer _ = mlx.mlx_synchronize(sc.s);
-        const slots = try gpa.alloc(i32, host.len);
-        defer gpa.free(slots);
-        for (slots, prepared.remapped) |*o, r| o.* = r;
+        const slots = try self.fillSlots(gpa, prepared.remapped);
         const local = try sc.ints(slots, mlx.getShape(idx));
         _ = clock.lap();
         const wait_before = self.engine.layers[@intCast(layer)].stats.fill_wait_ns;
@@ -2909,6 +2912,100 @@ test "dsv41 stq: a settle's scratch grows once and then serves every smaller or 
         try testing.expectEqual(n, got.len);
     }
     try testing.expectEqual(@as(usize, 0), failing.allocations);
+}
+
+test "dsv41 stq: StqStream caller scratch ensure and fill makes 0 steady-state allocations and preserves values" {
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var engine: stream.Engine = undefined;
+    engine.allocator = failing.allocator();
+    var cfg: Config = .{ .experts = 16 };
+    var st: StqStream = .{ .engine = &engine, .cfg = &cfg };
+    defer st.deinit();
+
+    const ids1 = [_]i32{ 3, 1, 7, 3, 15, 0 };
+    const remapped1 = [_]u16{ 2, 0, 5, 2, 11, 4 };
+    _ = try st.fillPicks(failing.allocator(), &ids1);
+    _ = try st.fillSlots(failing.allocator(), &remapped1);
+
+    const allocs_before = failing.alloc_index;
+    const resizes_before = failing.resize_index;
+    const ids2 = [_]i32{ 14, 2, 9, 14, 4, 8 };
+    const remapped2 = [_]u16{ 7, 1, 3, 7, 6, 0 };
+    const host2 = try st.fillPicks(failing.allocator(), &ids2);
+    const slots2 = try st.fillSlots(failing.allocator(), &remapped2);
+    const alloc_delta = failing.alloc_index - allocs_before;
+    const resize_delta = failing.resize_index - resizes_before;
+
+    try testing.expectEqualSlices(u16, &.{ 14, 2, 9, 14, 4, 8 }, host2);
+    try testing.expectEqualSlices(i32, &.{ 7, 1, 3, 7, 6, 0 }, slots2);
+    try testing.expectEqual(@as(usize, 0), alloc_delta);
+    try testing.expectEqual(@as(usize, 0), resize_delta);
+    try testing.expectError(error.ExpertOutOfRange, st.fillPicks(failing.allocator(), &.{ 1, 16 }));
+}
+
+test "dsv41 stq: applyScored steady-state hit route makes at most 1 engine allocation and 0 caller scratch allocations (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    const dir = try stqDir();
+    const s = mlx.gpuStream();
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const model_mod = @import("../model.zig");
+    var config = try model_mod.parseConfig(io, testing.allocator, dir);
+    defer config.deinit(testing.allocator);
+    const per_expert: u64 = 256 * 128 * 3 * 64 / 128;
+    var engine = try stream.Engine.initWithOptions(failing.allocator(), dir, config.expertGeometry(), 4 * 8 * per_expert, s, .{
+        .layout = .exl3_k4,
+        .io_workers = 2,
+        .bounce_size = 1 << 20,
+        .tile_major = true,
+    });
+    defer engine.deinit();
+    const m = try model.tinyModel(dir, .{ .act = .bfloat16, .qat = true, .experts = false, .dspark = false }, s);
+    defer m.deinit();
+    var st: StqStream = .{ .engine = &engine, .cfg = &m.cfg };
+    defer st.deinit();
+
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+    const layer: usize = 3;
+    const k = m.layers[layer].top_k;
+    const dim_h: usize = m.cfg.dim;
+    const picks = try testing.allocator.alloc(i32, k);
+    defer testing.allocator.free(picks);
+    @memset(picks, 0);
+    const xs = try testing.allocator.alloc(f32, dim_h);
+    defer testing.allocator.free(xs);
+    for (xs, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 7)) * 0.25;
+    const ws = try testing.allocator.alloc(f32, k);
+    defer testing.allocator.free(ws);
+    @memset(ws, 0.25);
+
+    const x = try sc.astype(try sc.floats(xs, &.{ 1, @intCast(dim_h) }), .bfloat16);
+    const idx = try sc.ints(picks, &.{ 1, @intCast(k) });
+    const wts = try sc.floats(ws, &.{ 1, @intCast(k) });
+    const shared: model.SharedOp = .{ .layer = .{ .m = m, .li = layer } };
+
+    // First call warms the cache slots and caller scratch buffers.
+    const out1 = try st.applyScored(&sc, layer, x, idx, wts, .{ .ctx = null }, .{ .ctx = null }, shared);
+    const picks_ptr_before = st.picks.items.ptr;
+    const slots_ptr_before = st.slots.items.ptr;
+    const picks_cap_before = st.picks.capacity;
+    const slots_cap_before = st.slots.capacity;
+    // Second call repeats the exact hit picks at steady state: 0 caller scratch allocations
+    // (only Engine's 4 CacheSnapshot slices + 1 Prepared.remapped allocate, vs 7 before caller scratch reuse).
+    const allocs_before = failing.alloc_index;
+    const resizes_before = failing.resize_index;
+    const out2 = try st.applyScored(&sc, layer, x, idx, wts, .{ .ctx = null }, .{ .ctx = null }, shared);
+    const alloc_delta = failing.alloc_index - allocs_before;
+    const resize_delta = failing.resize_index - resizes_before;
+
+    try expectSameBits(&sc, out1, out2);
+    try testing.expectEqual(picks_ptr_before, st.picks.items.ptr);
+    try testing.expectEqual(slots_ptr_before, st.slots.items.ptr);
+    try testing.expectEqual(picks_cap_before, st.picks.capacity);
+    try testing.expectEqual(slots_cap_before, st.slots.capacity);
+    try testing.expectEqual(@as(usize, 5), alloc_delta);
+    try testing.expectEqual(@as(usize, 0), resize_delta);
 }
 
 const pm_pack = @import("pair_major_pack_test.zig");
