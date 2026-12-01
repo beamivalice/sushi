@@ -302,8 +302,9 @@ pub fn Rounds(comptime A: type) type {
                 try drafterCopyDrafts(self, allocator, t1, ids_buf[1..])
             else
                 0;
+            const rem_budget: ?u32 = if (self.max_tokens > 0) self.max_tokens -| self.completion_tokens else null;
             const policy_rows: ?usize = if (copied > 0) copied + 1 else if (self.spec_disabled_runtime and self.spec_disable_reason == .max_ctx) 1 else switch (diag) {
-                .off, .log => if (policy.range.max_rows <= 1) 1 else fixed_rows orelse if (policy.next() == .plain) 1 else null,
+                .off, .log => if (policy.range.max_rows <= 1 or (rem_budget != null and rem_budget.? <= 1)) 1 else fixed_rows orelse if (policy.next() == .plain) 1 else null,
                 .rows => |n| n,
                 .sweep => drafter_sweep_rows[self.drafter_stats.rounds % drafter_sweep_rows.len],
             };
@@ -317,11 +318,12 @@ pub fn Rounds(comptime A: type) type {
             var block_len: usize = 1 + copied;
             if (meter) |m| m.mark(.entry);
             if (copied == 0 and (forced == null or forced.? > 1)) {
-                // An arch that drafts to a limit honors `--mtp-max-depth` and the policy's shorter block after misses.
-                block = if (comptime @hasDecl(A, "draftMeasured"))
-                    try A.draftMeasured(xfm, &self.ctx, t1, policy.draftCap(diag, forced, A.stageBlock(xfm)), meter)
-                else
-                    try A.draft(xfm, &self.ctx, t1);
+                // An arch that drafts to a limit honors `--mtp-max-depth`, remaining token budget, and the policy's shorter block after misses.
+                block = if (comptime @hasDecl(A, "draftMeasured")) blk: {
+                    const lim = policy.draftCap(diag, forced, A.stageBlock(xfm), rem_budget);
+                    if (lim) |l| std.debug.assert(l > 0);
+                    break :blk try A.draftMeasured(xfm, &self.ctx, t1, lim, meter);
+                } else try A.draft(xfm, &self.ctx, t1);
                 block_len = block.?.ids.len;
                 @memcpy(ids_buf[0..block_len], block.?.ids);
                 @memcpy(conf_buf[0 .. block_len - 1], block.?.conf);
@@ -1183,4 +1185,24 @@ test "drafter_round: measuredRound clamps draftMeasured pre-draft to --mtp-max-d
     gen.drafter_policy.range.max_rows = 1;
     if (try R.measuredRound(&gen, testing.allocator, null)) |r| testing.allocator.free(r.tokens);
     try testing.expectEqual(@as(u64, 2), State.calls);
+
+    // 4. Remaining token budget clamps draftMeasured pre-draft (`rem = 2` -> `limit = 1`) and skips drafting at `rem = 1`.
+    gen.drafter_policy = drafter_rows.Policy.init(.{}, 5);
+    gen.max_tokens = gen.completion_tokens + 2;
+    if (try R.measuredRound(&gen, testing.allocator, null)) |r| {
+        defer testing.allocator.free(r.tokens);
+        try testing.expectEqual(@as(usize, 2), r.tokens.len);
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 3), State.calls);
+    try testing.expectEqual(@as(?u32, 1), State.last_limit);
+    try testing.expect(gen.done);
+
+    gen.done = false;
+    gen.max_tokens = gen.completion_tokens + 1;
+    if (try R.measuredRound(&gen, testing.allocator, null)) |r| {
+        defer testing.allocator.free(r.tokens);
+        try testing.expectEqual(@as(usize, 1), r.tokens.len);
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 3), State.calls);
+    try testing.expect(gen.done);
 }

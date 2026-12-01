@@ -4719,6 +4719,9 @@ fn warmOwnFills(m: *Model, t1: u32) !void {
         try warmBudget(m, 1);
         var d = try draftHeads(m, t1, .conf);
         d.deinit();
+        // Keep the `window`-loop warm to full `dspark.block` + `short_drafts` to avoid multiplying cold-warm cost across
+        // every clamped width: on release NAX (`attnDsparkNax`), both `B` and `nw` are runtime `meta` args and `warmRound`
+        // already warms every solo draft width `1..dspark.block`.
         if (m.cfg.dspark.block > @import("../drafter_rows.zig").Policy.short_drafts) {
             var short = try draftMeasured(m, t1, .conf, @import("../drafter_rows.zig").Policy.short_drafts, null);
             short.deinit();

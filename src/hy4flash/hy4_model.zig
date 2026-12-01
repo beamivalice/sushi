@@ -3361,8 +3361,8 @@ pub const Model = struct {
         }
     }
 
-    /// Warms solo DFly2 drafts (`short_drafts` and full `dfly.draft`) and wide verify blocks up to `verify_rows_max`
-    /// (for `copyArm`) so neither short-draft nor copy-round ticks ever compile a late Metal pipeline.
+    /// Warms solo DFly2 drafts across `1..dfly.draft` and wide verify blocks up to `verify_rows_max`
+    /// (for `copyArm`) so neither clamped/short-draft nor copy-round ticks ever compile a late Metal pipeline.
     pub fn warmDrafter(self: *Model, drafter: *const @import("hy4_dfly.zig").Drafter, kv: kv_quant.KVQuantConfig) !void {
         var req_ = try Request.init(self.gpa, 0);
         defer req_.deinit();

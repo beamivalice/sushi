@@ -200,16 +200,22 @@ pub const Policy = struct {
         return if (self.low_stages == 3 and self.range.min_rows == 1) short_drafts else null;
     }
 
-    /// Pre-draft limit for a solo round: honors `draftLimit()` and clamps to `range.max_rows - 1`
-    /// when `--mtp-max-depth` sits below `block_drafts`, while leaving `.rows`/`.sweep` diagnostics unclamped.
-    pub fn draftCap(self: *const Policy, diag: Diag, forced: ?usize, block_drafts: u32) ?u32 {
+    /// Pre-draft limit for a solo round: honors `draftLimit()` (when `forced == null`), clamps to
+    /// `range.max_rows -| 1` when `--mtp-max-depth` sits below `block_drafts`, and clamps to
+    /// `rem_tokens -| 1` when the remaining generation budget leaves fewer drafts than `block_drafts`.
+    /// Return contract:
+    /// - `null`: draft the full block (`.rows`/`.sweep` diagnostics, or uncapped).
+    /// - `0`: skip drafting and run a plain 1-row step (callers must not pass `0` to `draftMeasured`).
+    /// - `1..block_drafts`: clamp the solo draft width to this many drafts.
+    pub fn draftCap(self: *const Policy, diag: Diag, forced: ?usize, block_drafts: u32, rem_tokens: ?u32) ?u32 {
         return switch (diag) {
             .rows, .sweep => null,
             .off, .log => {
                 var lim: ?u32 = if (forced == null) self.draftLimit() else null;
-                const range_d: u32 = self.range.max_rows -| 1;
-                if (range_d < block_drafts) {
-                    lim = if (lim) |l| @min(l, range_d) else range_d;
+                var cap_d: u32 = self.range.max_rows -| 1;
+                if (rem_tokens) |rem| cap_d = @min(cap_d, rem -| 1);
+                if (cap_d < block_drafts) {
+                    lim = if (lim) |l| @min(l, cap_d) else cap_d;
                 }
                 return lim;
             },
@@ -857,32 +863,48 @@ test "drafter rows: observeGroupPrior avoids stopping-time downward bias on mult
     try testing.expect(p_verified.group_accept_prior > 0.72);
 }
 
-test "drafter rows: draftCap clamps solo drafting to --mtp-max-depth and draftLimit while leaving .rows/.sweep diagnostics unclamped" {
+test "drafter rows: draftCap clamps solo drafting to --mtp-max-depth, remaining budget, and draftLimit while leaving .rows/.sweep diagnostics unclamped" {
     var unbounded = Policy.init(.{}, 5);
-    try testing.expectEqual(@as(?u32, null), unbounded.draftCap(.off, null, 5));
-    try testing.expectEqual(@as(?u32, null), unbounded.draftCap(.log, null, 5));
-    try testing.expectEqual(@as(?u32, null), unbounded.draftCap(.off, 3, 5));
+    try testing.expectEqual(@as(?u32, null), unbounded.draftCap(.off, null, 5, null));
+    try testing.expectEqual(@as(?u32, null), unbounded.draftCap(.log, null, 5, 6));
+    try testing.expectEqual(@as(?u32, null), unbounded.draftCap(.off, 3, 5, 16));
+
+    // Remaining token budget clamps to `rem_tokens -| 1` (returning `0` when only t1 remains).
+    try testing.expectEqual(@as(?u32, 3), unbounded.draftCap(.off, null, 5, 4));
+    try testing.expectEqual(@as(?u32, 1), unbounded.draftCap(.off, 3, 5, 2));
+    try testing.expectEqual(@as(?u32, 0), unbounded.draftCap(.off, null, 5, 1));
+    try testing.expectEqual(@as(?u32, 0), unbounded.draftCap(.off, null, 5, 0));
+    try testing.expectEqual(@as(?u32, null), unbounded.draftCap(.{ .rows = 6 }, 6, 5, 1));
+    try testing.expectEqual(@as(?u32, null), unbounded.draftCap(.sweep, 6, 5, 1));
 
     unbounded.low_stages = 3;
-    try testing.expectEqual(@as(?u32, Policy.short_drafts), unbounded.draftCap(.off, null, 5));
-    try testing.expectEqual(@as(?u32, null), unbounded.draftCap(.off, 3, 5));
+    try testing.expectEqual(@as(?u32, Policy.short_drafts), unbounded.draftCap(.off, null, 5, null));
+    try testing.expectEqual(@as(?u32, Policy.short_drafts), unbounded.draftCap(.off, null, 5, 4));
+    try testing.expectEqual(@as(?u32, 1), unbounded.draftCap(.off, null, 5, 2));
+    try testing.expectEqual(@as(?u32, null), unbounded.draftCap(.off, 3, 5, null));
 
     var capped = Policy.init(.{ .max = 3 }, 5);
-    try testing.expectEqual(@as(?u32, 3), capped.draftCap(.off, null, 5));
-    try testing.expectEqual(@as(?u32, 3), capped.draftCap(.log, null, 5));
-    try testing.expectEqual(@as(?u32, 3), capped.draftCap(.off, 3, 5));
+    try testing.expectEqual(@as(?u32, 3), capped.draftCap(.off, null, 5, null));
+    try testing.expectEqual(@as(?u32, 3), capped.draftCap(.log, null, 5, 16));
+    try testing.expectEqual(@as(?u32, 3), capped.draftCap(.off, 3, 5, 16));
+    try testing.expectEqual(@as(?u32, 2), capped.draftCap(.off, null, 5, 3));
     capped.low_stages = 3;
-    try testing.expectEqual(@as(?u32, Policy.short_drafts), capped.draftCap(.off, null, 5));
+    try testing.expectEqual(@as(?u32, Policy.short_drafts), capped.draftCap(.off, null, 5, null));
 
     var tighter = Policy.init(.{ .max = 1 }, 5);
     tighter.low_stages = 3;
-    try testing.expectEqual(@as(?u32, 1), tighter.draftCap(.off, null, 5));
+    try testing.expectEqual(@as(?u32, 1), tighter.draftCap(.off, null, 5, null));
+
+    // `range.max_rows == 1` returns `0` (plain 1-row step; caller must skip drafting).
+    var plain_only = Policy.init(.{}, 5);
+    plain_only.range.max_rows = 1;
+    try testing.expectEqual(@as(?u32, 0), plain_only.draftCap(.off, null, 5, 16));
 
     // Pinned depth below block clamps pre-drafting too, while .rows and .sweep diagnostics stay unclamped.
     const pinned = Policy.init(.{ .min = 2, .max = 2 }, 5);
-    try testing.expectEqual(@as(?u32, 2), pinned.draftCap(.off, null, 5));
-    try testing.expectEqual(@as(?u32, null), pinned.draftCap(.{ .rows = 6 }, 6, 5));
-    try testing.expectEqual(@as(?u32, null), pinned.draftCap(.sweep, 6, 5));
-    try testing.expectEqual(@as(?u32, null), tighter.draftCap(.{ .rows = 5 }, 5, 5));
-    try testing.expectEqual(@as(?u32, null), tighter.draftCap(.sweep, 5, 5));
+    try testing.expectEqual(@as(?u32, 2), pinned.draftCap(.off, null, 5, null));
+    try testing.expectEqual(@as(?u32, null), pinned.draftCap(.{ .rows = 6 }, 6, 5, null));
+    try testing.expectEqual(@as(?u32, null), pinned.draftCap(.sweep, 6, 5, null));
+    try testing.expectEqual(@as(?u32, null), tighter.draftCap(.{ .rows = 5 }, 5, 5, null));
+    try testing.expectEqual(@as(?u32, null), tighter.draftCap(.sweep, 5, 5, null));
 }
