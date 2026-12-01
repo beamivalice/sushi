@@ -541,6 +541,9 @@ fn qmatmulBitsImpl(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ml
     // affine. Checked BEFORE the legacy null-bias heuristic below, which
     // would misroute e.g. an mxfp4 weight to mxfp8.
     if (mode != .affine) {
+        if (mode == .mxfp8 and !@import("fp8_block.zig").reference_route) {
+            if (try @import("fp8_int8_nax.zig").matmulMxfp8(s, x, w, sc)) |out| return out;
+        }
         var result = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(result);
         try mlx.check(mlx.mlx_quantized_matmul(
@@ -575,6 +578,9 @@ fn qmatmulBitsImpl(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ml
             break :blk 32;
         } else 32;
 
+        if (mxfp_gs == 32 and !@import("fp8_block.zig").reference_route) {
+            if (try @import("fp8_int8_nax.zig").matmulMxfp8(s, x, w, sc)) |out| return out;
+        }
         const null_bi = mlx.mlx_array{ .ctx = null };
         var result = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(result);

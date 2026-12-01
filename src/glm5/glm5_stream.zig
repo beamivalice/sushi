@@ -295,6 +295,88 @@ fn exl3Bank(raw: *const [stream.quant.component_count]Arr) exl3.Bank {
     return .{ .gate = proj(raw, .gate_w, .gate_s, .gate_b), .up = proj(raw, .up_w, .up_s, .up_b), .down = proj(raw, .down_w, .down_s, .down_b) };
 }
 
+fn fp8RoutedInt8(
+    ops: *Ops,
+    a: std.mem.Allocator,
+    x: Arr,
+    bank: *const [stream.quant.component_count]Arr,
+    pick: Arr,
+    contiguous: bool,
+    n: c_int,
+    dense: []const u32,
+    ids_shape: []const c_int,
+    scores: Arr,
+    limit: f32,
+) !?Arr {
+    const C = stream.quant.Component;
+    const fp8_int8 = @import("../fp8_int8_nax.zig");
+    const xs = mlx.getShape(x);
+    const bs_b = xs[0];
+    const bs_s = xs[1];
+    const hidden = xs[2];
+    const topk: usize = @intCast(ids_shape[2]);
+    const total: usize = dense.len;
+
+    const gate_full = bank[@backingInt(C.gate_w)];
+    const inter = mlx.getShape(gate_full)[1];
+    if (@mod(inter, 128) != 0) return null;
+
+    var parts: [6]Arr = undefined;
+    for ([_]C{ .gate_w, .gate_s, .up_w, .up_s, .down_w, .down_s }, &parts) |c, *part| {
+        const all = bank[@backingInt(c)];
+        part.* = if (contiguous) try ops.slice(all, 0, 0, n) else try ops.take(all, pick, 0);
+    }
+
+    const order = try a.alloc(u32, total);
+    defer a.free(order);
+    for (order, 0..) |*v, i| v.* = @intCast(i);
+    const Ctx = struct { d: []const u32 };
+    std.mem.sort(u32, order, Ctx{ .d = dense }, struct {
+        fn lt(ctx: Ctx, lhs: u32, rhs: u32) bool {
+            const dl = ctx.d[lhs];
+            const dr = ctx.d[rhs];
+            return if (dl != dr) dl < dr else lhs < rhs;
+        }
+    }.lt);
+
+    const lhs_tok = try a.alloc(u32, total);
+    defer a.free(lhs_tok);
+    const sorted_exp = try a.alloc(u32, total);
+    defer a.free(sorted_exp);
+    const inv_order = try a.alloc(u32, total);
+    defer a.free(inv_order);
+    for (order, 0..) |pos, i| {
+        lhs_tok[i] = @intCast(pos / topk);
+        sorted_exp[i] = dense[pos];
+        inv_order[pos] = @intCast(i);
+    }
+
+    const total_i: c_int = @intCast(total);
+    const lhs_arr = try ops.own(mlx.mlx_array_new_data(lhs_tok.ptr, &.{total_i}, 1, .uint32));
+    const sorted_arr = try ops.own(mlx.mlx_array_new_data(sorted_exp.ptr, &.{total_i}, 1, .uint32));
+    const inv_arr = try ops.own(mlx.mlx_array_new_data(inv_order.ptr, &.{total_i}, 1, .uint32));
+
+    const x_flat = try ops.reshape(x, &.{ bs_b * bs_s, hidden });
+    const x_rep = try ops.reshape(try ops.take(x_flat, lhs_arr, 0), &.{ total_i, 1, hidden });
+
+    var gu_pair: [2]Arr = .{ .{}, .{} };
+    if (!(try fp8_int8.gatherBlockPairMatmul(ops.s, x_rep, sorted_arr, parts[0], parts[1], parts[2], parts[3], true, &gu_pair))) {
+        return null;
+    }
+    const g = try ops.own(gu_pair[0]);
+    const u = try ops.own(gu_pair[1]);
+
+    const hi = try ops.scalar(limit, .bfloat16);
+    const lo = try ops.scalar(-limit, .bfloat16);
+    const act = try ops.binary(.mul, try ops.silu(try ops.binary(.min, g, hi)), try ops.binary(.max, try ops.binary(.min, u, hi), lo));
+
+    const y_sorted = try ops.own((try fp8_int8.gatherBlockMatmul(ops.s, act, parts[4], parts[5], sorted_arr, true)) orelse return null);
+    const y_unsorted = try ops.take(try ops.reshape(y_sorted, &.{ total_i, hidden }), inv_arr, 0);
+    const y4 = try ops.reshape(y_unsorted, &.{ bs_b, bs_s, @intCast(topk), hidden });
+    const weights = try ops.reshape(scores, &.{ bs_b, bs_s, @intCast(topk), 1 });
+    return try ops.cast(try ops.reduce(try ops.binary(.mul, y4, weights), -2, false, false), .bfloat16);
+}
+
 /// FP8 experts by the bf16-dequant route: the routed slots' `[out, in]` e4m3 weights become
 /// bf16(code * block scale) (`fp8_block.dequantize`), then the BF16 routed composite. `slots`
 /// index `bank`'s leading axis; only the distinct routed slots are dequantized.
@@ -319,6 +401,12 @@ pub fn fp8Routed(ops: *Ops, a: std.mem.Allocator, x: Arr, bank: *const [stream.q
     // A union slab holds exactly its routed experts in slots 0..n-1: no gather copy.
     const contiguous = used[used.len - 1] == used.len - 1;
     const pick = try ops.own(mlx.mlx_array_new_data(used.ptr, &.{n}, 1, .uint32));
+    const xs = mlx.getShape(x);
+    if (!fp8_block.reference_route and mlx.streamIsGpu(ops.s) and xs.len == 3 and ids_shape.len == 3 and
+        @import("../fp8_int8_nax.zig").takesBlockGather(slots.len, used.len, true) and @mod(xs[2], 64) == 0)
+    {
+        if (try fp8RoutedInt8(ops, a, x, bank, pick, contiguous, n, dense, ids_shape, scores, limit)) |y| return y;
+    }
     var views: [3]Arr = undefined;
     for ([_][2]C{ .{ .gate_w, .gate_s }, .{ .up_w, .up_s }, .{ .down_w, .down_s } }, &views) |pair, *view| {
         var parts: [2]Arr = undefined;
@@ -596,6 +684,105 @@ test "GLM FP8 expert dequant is bf16 of the e4m3 code times its block scale, aga
         const want: u16 = @truncate((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
         try t.expectEqual(want, got[(e * 256 + r) * 256 + col]);
     };
+}
+
+test "GLM stream GPU FP8 routed INT8 NAX path matches bf16-dequant routed at >= 64 rows" {
+    try mlx.requireGpu();
+    const fp8_int8_nax = @import("../fp8_int8_nax.zig");
+    if (!@import("../nax_gate.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+
+    const a = t.allocator;
+    const rows: c_int = 72;
+    const topk: c_int = 2; // 144 slots across 4 experts (avg=36 >= 16)
+    const experts: usize = 4;
+    const hidden: c_int = 128;
+    const inter: c_int = 128;
+
+    var prng = std.Random.DefaultPrng.init(0x9157);
+    const rnd = prng.random();
+
+    const gw = try a.alloc(u8, experts * @as(usize, @intCast(inter)) * @as(usize, @intCast(hidden)));
+    defer a.free(gw);
+    const uw = try a.alloc(u8, experts * @as(usize, @intCast(inter)) * @as(usize, @intCast(hidden)));
+    defer a.free(uw);
+    const dw = try a.alloc(u8, experts * @as(usize, @intCast(hidden)) * @as(usize, @intCast(inter)));
+    defer a.free(dw);
+    for ([_][]u8{ gw, uw, dw }) |buf| for (buf) |*c| {
+        c.* = rnd.int(u8) & 0xbf;
+        if (c.* & 0x7f == 0x7f) c.* ^= 1;
+    };
+    var gs: [experts]f32 = undefined;
+    var ds: [experts]f32 = undefined;
+    for (&gs) |*v| v.* = (0.5 + rnd.float(f32)) * 4.0e-4;
+    for (&ds) |*v| v.* = (0.5 + rnd.float(f32)) * 4.0e-4;
+
+    var bank: [stream.quant.component_count]Arr = @splat(.{ .ctx = null });
+    defer for (bank) |b| if (b.ctx != null) {
+        _ = mlx.mlx_array_free(b);
+    };
+    const C = stream.quant.Component;
+    bank[@backingInt(C.gate_w)] = mlx.mlx_array_new_data(gw.ptr, &.{ @intCast(experts), inter, hidden }, 3, .uint8);
+    bank[@backingInt(C.up_w)] = mlx.mlx_array_new_data(uw.ptr, &.{ @intCast(experts), inter, hidden }, 3, .uint8);
+    bank[@backingInt(C.down_w)] = mlx.mlx_array_new_data(dw.ptr, &.{ @intCast(experts), hidden, inter }, 3, .uint8);
+    bank[@backingInt(C.gate_s)] = mlx.mlx_array_new_data(&gs, &.{ @intCast(experts), 1, 1 }, 3, .float32);
+    bank[@backingInt(C.up_s)] = mlx.mlx_array_new_data(&gs, &.{ @intCast(experts), 1, 1 }, 3, .float32);
+    bank[@backingInt(C.down_s)] = mlx.mlx_array_new_data(&ds, &.{ @intCast(experts), 1, 1 }, 3, .float32);
+
+    const x_host = try a.alloc(u16, @as(usize, @intCast(rows)) * @as(usize, @intCast(hidden)));
+    defer a.free(x_host);
+    for (x_host) |*v| v.* = @truncate(@as(u32, @bitCast((rnd.float(f32) - 0.5) * 2.0)) >> 16);
+    const x = mlx.mlx_array_new_data(x_host.ptr, &.{ 1, rows, hidden }, 3, .bfloat16);
+    defer _ = mlx.mlx_array_free(x);
+
+    const slots = try a.alloc(u32, @intCast(rows * topk));
+    defer a.free(slots);
+    const scores_host = try a.alloc(f32, @intCast(rows * topk));
+    defer a.free(scores_host);
+    for (0..@intCast(rows)) |r| {
+        slots[r * 2] = @intCast((r * 2) % experts);
+        slots[r * 2 + 1] = @intCast((r * 2 + 1) % experts);
+        scores_host[r * 2] = 0.6;
+        scores_host[r * 2 + 1] = 0.4;
+    }
+    const scores = mlx.mlx_array_new_data(scores_host.ptr, &.{ 1, rows, topk }, 3, .float32);
+    defer _ = mlx.mlx_array_free(scores);
+
+    var ops = Ops{ .s = s };
+    defer ops.deinit();
+
+    const prev_ref = fp8_block.reference_route;
+    defer fp8_block.reference_route = prev_ref;
+
+    fp8_block.reference_route = true;
+    const ref = try fp8Routed(&ops, a, x, &bank, slots, &.{ 1, rows, topk }, scores, 10.0);
+
+    fp8_block.reference_route = false;
+    const before = fp8_int8_nax.block_gather_engaged;
+    const got = try fp8Routed(&ops, a, x, &bank, slots, &.{ 1, rows, topk }, scores, 10.0);
+    try t.expect(fp8_int8_nax.block_gather_engaged >= before + 3);
+
+    const total_elems: usize = @intCast(rows * hidden);
+    var ref_f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ref_f);
+    var got_f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(got_f);
+    try mlx.check(mlx.mlx_astype(&ref_f, ref, .float32, s));
+    try mlx.check(mlx.mlx_astype(&got_f, got, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(ref_f));
+    try mlx.check(mlx.mlx_array_eval(got_f));
+    const rp = mlx.mlx_array_data_float32(ref_f).?;
+    const gp = mlx.mlx_array_data_float32(got_f).?;
+    var num: f64 = 0;
+    var den: f64 = 0;
+    for (0..total_elems) |i| {
+        const d: f64 = @as(f64, gp[i]) - @as(f64, rp[i]);
+        num += d * d;
+        den += @as(f64, rp[i]) * @as(f64, rp[i]);
+    }
+    try t.expect(@sqrt(num / den) < 2.0e-2);
 }
 
 test "GLM stream CPU only one request holds the admitted cache reserve" {

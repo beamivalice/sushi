@@ -83,6 +83,10 @@ pub fn glm5TransientBytes(config: *const model_mod.ModelConfig, seq: u64, chunk:
 /// the pending layer graph is evaluated. Decode uses its direct GEMV, with none.
 pub fn glmFp8DequantScratchBytes(config: *const model_mod.ModelConfig, rows: u64, pending_layers: u64) u64 {
     if (!config.fp8_block128_trunk or rows <= @as(u64, @intCast(fp8_block.gemv_max_rows))) return 0;
+    const fp8_int8_nax = @import("../fp8_int8_nax.zig");
+    if (!fp8_block.reference_route and !glm5_model.reference_numerics and !glm5_model.teacher and fp8_int8_nax.takesBlock(rows)) {
+        return 3 *| fp8_int8_nax.scratchBytes(rows, @max(config.hidden_size, config.intermediate_size)) *| pending_layers;
+    }
     const hidden: u64 = config.hidden_size;
     const dense = 3 *| hidden *| config.intermediate_size;
     const shared = 3 *| hidden *| config.moe_intermediate_size;
@@ -341,12 +345,20 @@ test "GLM prefill transient bill follows the latent width: kv6 sheds 128 bytes p
 }
 
 test "GLM raw FP8 scratch bills all pending projections only beyond direct decode" {
+    const fp8_int8_nax = @import("../fp8_int8_nax.zig");
+    const prev_ov = fp8_int8_nax.block_override;
+    defer fp8_int8_nax.block_override = prev_ov;
     var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     try std.testing.expectEqual(@as(u64, 0), glmFp8DequantScratchBytes(&cfg, 2048, 2));
     cfg.fp8_block128_trunk = true;
     try std.testing.expectEqual(@as(u64, 0), glmFp8DequantScratchBytes(&cfg, @intCast(fp8_block.gemv_max_rows), 2));
+    fp8_int8_nax.block_override = false;
     try std.testing.expectEqual(@as(u64, 576 * 1024 * 1024), glmFp8DequantScratchBytes(&cfg, 2048, 2));
     try std.testing.expectEqual(glmFp8DequantScratchBytes(&cfg, 17, 1) * 2, glmFp8DequantScratchBytes(&cfg, 2048, 2));
+    fp8_int8_nax.block_override = null;
+    if (fp8_int8_nax.takesBlock(256)) {
+        try std.testing.expect(glmFp8DequantScratchBytes(&cfg, 256, 2) < 64 * 1024 * 1024);
+    }
 }
 
 test "GLM billed checkpoint peak equals the checkpoints its prefill captures, whatever stride is configured" {

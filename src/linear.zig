@@ -5,6 +5,7 @@ const std = @import("std");
 const mlx = @import("mlx.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const fp8_block = @import("fp8_block.zig");
+const fp8_int8_nax = @import("fp8_int8_nax.zig");
 const layer_weights = @import("layer_weights.zig");
 const mlx_util = @import("mlx_util.zig");
 const model_mod = @import("model.zig");
@@ -150,10 +151,53 @@ pub const Linear = union(enum) {
         }
     }
 
+    fn isMxfp8Compat(qp: anytype, a: *const Affine) bool {
+        return a.s.ctx != null and (qp.mode == .mxfp8 or (qp.mode == .affine and qp.bits == 8 and qp.group_size == 32 and a.b.ctx == null));
+    }
+
+    fn applySharedFp8(ctx: Ctx, x: mlx.mlx_array, linears: []const *const Linear, outs: []mlx.mlx_array) !bool {
+        if (fp8_block.reference_route or linears.len < 2 or linears.len > 3 or outs.len < linears.len) return false;
+        if (!nax_gate.verifyQmmNaxAvailable() or x.ctx == null or !mlx.streamIsGpu(ctx.s)) return false;
+        const xsh = mlx.getShape(x);
+        if (xsh.len < 2 or xsh.len > 8 or xsh[xsh.len - 1] <= 0) return false;
+        const rows = mlx.mlx_array_size(x) / @as(usize, @intCast(xsh[xsh.len - 1]));
+        if (rows < @min(fp8_int8_nax.block_min_m, fp8_int8_nax.mxfp8_min_m)) return false;
+        var ws: [3]mlx.mlx_array = undefined;
+        var scs: [3]mlx.mlx_array = undefined;
+        switch (linears[0].*) {
+            .fp8_block => {
+                if (!fp8_int8_nax.takesBlock(rows)) return false;
+                for (linears, 0..) |l, i| switch (l.*) {
+                    .fp8_block => |f| {
+                        ws[i] = f.w;
+                        scs[i] = f.s;
+                    },
+                    else => return false,
+                };
+                return fp8_int8_nax.projectBlockMulti(ctx.s, x, ws[0..linears.len], scs[0..linears.len], outs);
+            },
+            .affine => {
+                if (!fp8_int8_nax.takesMxfp8(rows)) return false;
+                for (linears, 0..) |l, i| switch (l.*) {
+                    .affine => |*a| {
+                        const qp = a.params(ctx, x) catch return false;
+                        if (!isMxfp8Compat(qp, a)) return false;
+                        ws[i] = a.w;
+                        scs[i] = a.s;
+                    },
+                    else => return false,
+                };
+                return fp8_int8_nax.matmulMxfp8Multi(ctx.s, x, ws[0..linears.len], scs[0..linears.len], outs);
+            },
+            else => return false,
+        }
+    }
+
     /// Project multiple `linears` from the same `x`, sharing one canonical-K INT8 activation
-    /// quantization across all eligible affine-64/128 projections during prefill.
+    /// quantization across all eligible affine-64/128 or fp8_block/mxfp8 projections during prefill.
     pub fn applyShared(ctx: Ctx, x: mlx.mlx_array, linears: []const *const Linear, outs: []mlx.mlx_array) !void {
         std.debug.assert(linears.len == outs.len);
+        if (try applySharedFp8(ctx, x, linears, outs)) return;
         if (linears.len >= 2 and affine_int8_nax.enabled() and nax_gate.verifyQmmNaxAvailable() and x.ctx != null and mlx.streamIsGpu(ctx.s)) blk: {
             var affine_count: usize = 0;
             for (linears) |lin| {
@@ -276,7 +320,7 @@ pub const Linear = union(enum) {
 
     /// The engine pool's bytes `apply` holds beside its output over `rows` 16-bit rows of `in` -> `out`: a trellis
     /// GEMM's prepared rows and f16 plane, an affine prefill's quantized activation scratch (or dequantized weight
-    /// fallback when INT8 NAX is ineligible). Dense and FP8 kinds count none.
+    /// fallback when INT8 NAX is ineligible), or fp8/mxfp8 INT8 NAX scratch. Dense counts none.
     pub fn scratchBytes(self: *const Linear, ctx: Ctx, rows: u64, in: u64, out: u64) u64 {
         const pool = @import("tensor/pool_class.zig").poolBytes;
         return switch (self.*) {
@@ -285,7 +329,14 @@ pub const Linear = union(enum) {
                 const in_u32 = std.math.cast(u32, in) orelse break :blk 0;
                 const info = self.affinePrefillInfo(ctx.config, in_u32);
                 switch (info.kind) {
-                    .none => break :blk 0,
+                    .none => {
+                        const a = &self.affine;
+                        const qp = a.solve(ctx.config, in_u32) catch break :blk 0;
+                        if (!fp8_block.reference_route and isMxfp8Compat(qp, a) and fp8_int8_nax.takesMxfp8Dims(rows, in, out)) {
+                            break :blk fp8_int8_nax.scratchBytes(rows, in);
+                        }
+                        break :blk 0;
+                    },
                     .int8_nax => {
                         if (rows >= affine_int8_nax.MIN_M and affine_int8_nax.enabled() and nax_gate.verifyQmmNaxAvailable()) {
                             break :blk affine_int8_nax.scratchBytes(rows, in);
@@ -297,7 +348,8 @@ pub const Linear = union(enum) {
                 const dq = verify_moe.prefillDqGemmTakes(rows, qp.bits);
                 break :blk if (dq) pool(in * out * 2) else 0;
             },
-            .absent, .dense, .fp8_block => 0,
+            .fp8_block => if (!fp8_block.reference_route and fp8_int8_nax.takesBlock(rows)) fp8_int8_nax.scratchBytes(rows, in) else 0,
+            .absent, .dense => 0,
         };
     }
 };

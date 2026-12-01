@@ -41,6 +41,10 @@ pub fn decodeRows(config: *const model_mod.ModelConfig) ?u64 {
 /// the widest linear's, and one more for the copy MLX's buffer cache still holds when the next linear dequantizes.
 pub fn fp8Scratch(config: *const model_mod.ModelConfig, fwd: u64) ?u64 {
     if (!mimo_config.usesSourceTrunk(config) or fwd <= @as(u64, @intCast(fp8_block.gemv_max_rows))) return 0;
+    const fp8_int8_nax = @import("../fp8_int8_nax.zig");
+    if (!fp8_block.reference_route and fp8_int8_nax.takesBlock(fwd)) {
+        return 2 *| fp8_int8_nax.scratchBytes(fwd, @max(config.hidden_size, config.intermediate_size));
+    }
     var widest: u64 = config.intermediate_size;
     for (0..config.num_hidden_layers) |i| {
         const l: u32 = @intCast(i);
