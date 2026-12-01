@@ -837,6 +837,7 @@ pub const PrefillJob = struct {
     pub fn finish(self: *PrefillJob) !Generator {
         std.debug.assert(self.phase == .prefix_done);
         errdefer self.phase = .failed;
+        try self.checkCancelled();
         const allocator = self.allocator;
         const xfm = self.xfm;
         const options = &self.options;
@@ -1391,6 +1392,7 @@ pub fn generate(
     });
 
     const text = try tok.decode(allocator, output_ids.items);
+    errdefer allocator.free(text);
     const token_ids = try output_ids.toOwnedSlice(allocator);
 
     return .{
@@ -1469,6 +1471,20 @@ test "PrefillJob.step returns error.Cancelled on a 1-token prompt and at pos == 
     job2.options = .{ .cancel_flag = &cancel, .cancelled_checkpoint_sink = &sink };
     try testing.expectError(error.Cancelled, job2.step(0));
     try testing.expectEqual(@as(usize, 12), sink.forwarded);
+
+    // Cancelled between step() returning .done and finish() (interleaved yieldBeforePrefillFinish):
+    // finish() must abort before running the final span, salvage forwarded progress, and mark .failed.
+    sink.forwarded = 0;
+    var job3: PrefillJob = undefined;
+    job3.allocator = testing.allocator;
+    job3.phase = .prefix_done;
+    job3.pos = 4;
+    job3.ssm_cp_offset = 10;
+    job3.ssm_checkpoints = .empty;
+    job3.options = .{ .cancel_flag = &cancel, .cancelled_checkpoint_sink = &sink };
+    try testing.expectError(error.Cancelled, job3.finish());
+    try testing.expectEqual(.failed, job3.phase);
+    try testing.expectEqual(@as(usize, 14), sink.forwarded);
 }
 
 test "PrefillJob.init frees unadopted restored DFlash context on early error or disabled mode" {

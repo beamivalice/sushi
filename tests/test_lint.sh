@@ -1815,6 +1815,67 @@ printf '%s\n' 'const m = @import("hy4_model.zig");' 'const k = @import("hy4_kv.z
 printf '%s\n' 'const m = @import("hy4_model.zig");' 'const j = @import("hy4_joined.zig");' 'const p = @import("hy4_plan.zig");' 'const d = @import("hy4_dfly.zig");' 'pub fn ok() void { _ = m; _ = j; _ = p; _ = d; }' > "$TMP/t/src/hy4flash/hy4_warm.zig"
 expect_green "valid strict acyclic dsv41 and hy4flash model split DAG imports"
 
+# AST-level @import coverage across all 11 layering rules: function bodies, comptime blocks,
+# grouped expressions, escaped string literals, `++` concatenation, multiline strings, and fail-closed non-literals.
+tree
+mkdir -p "$TMP/t/src/scheduler" "$TMP/t/src/tensor" "$TMP/t/src/expert_stream" "$TMP/t/src/qwen4" "$TMP/t/src/exl3" "$TMP/t/src/model_load" "$TMP/t/src/dsv41"
+printf '%s\n' \
+  'pub fn f() void {' \
+  '    const a = @import(("../server.zig"));' \
+  '    const b = @import("../server\x2ezig");' \
+  '    const c = @import("../" ++ "server.zig");' \
+  '    const p = "../server.zig";' \
+  '    const d = @import(p);' \
+  '    _ = .{ a, b, c, d };' \
+  '}' \
+  'comptime { _ = @import(comptime "../scheduler.zig"); }' > "$TMP/t/src/scheduler/evade.zig"
+printf '%s\n' \
+  'pub fn f() void { const S = struct { const c = @import(("chat.zig")); }; _ = S; }' > "$TMP/t/src/think_tags.zig"
+printf '%s\n' \
+  'comptime { _ = @import("mlx" ++ ".zig"); }' > "$TMP/t/src/decode_constraints.zig"
+printf '%s\n' \
+  'pub fn f() void { _ = @import(("core\x2ezig")); }' > "$TMP/t/src/tensor/storage.zig"
+printf '%s\n' \
+  'pub fn f() void { _ = @import("../" ++ "server.zig"); }' > "$TMP/t/src/expert_stream/store.zig"
+printf '%s\n' \
+  'comptime { _ = @import(("qwen4_forward.zig")); }' > "$TMP/t/src/qwen4/qwen4_common.zig"
+printf '%s\n' \
+  'pub fn f() void { _ = @import("expert_" ++ "exl3.zig"); }' > "$TMP/t/src/exl3/policy.zig"
+printf '%s\n' \
+  'pub fn f() void { const p = "bills.zig"; _ = @import(p); }' > "$TMP/t/src/bills_policy.zig"
+printf '%s\n' \
+  'comptime { _ = @import("../model_load\x2ezig"); }' > "$TMP/t/src/model_load/weights.zig"
+printf '%s\n' \
+  'pub fn f() void { _ = @import(("ser" ++ "ver.zig")); }' > "$TMP/t/src/http_conn.zig"
+printf '%s\n' \
+  'comptime { _ = @import(("../hy4flash/" ++ "hy4_model.zig")); }' > "$TMP/t/src/dsv41/dsv41_weights.zig"
+expect_red "grouped @import in fn body" 'src/scheduler/evade.zig:2:15 \[scheduler-leaf-import\] f: forbidden leaf @import("../server.zig")'
+expect_red "escaped string @import in fn body" 'src/scheduler/evade.zig:3:15 \[scheduler-leaf-import\] f: forbidden leaf @import("../server.zig")'
+expect_red "concatenated string @import in fn body" 'src/scheduler/evade.zig:4:15 \[scheduler-leaf-import\] f: forbidden leaf @import("../server.zig")'
+expect_red "non-literal @import fails closed" 'src/scheduler/evade.zig:6:15 \[scheduler-leaf-import\] f: forbidden non-literal @import(...)'
+expect_red "comptime block @import" 'src/scheduler/evade.zig:9:16 \[scheduler-leaf-import\] -: forbidden leaf @import("../scheduler.zig")'
+expect_red "chat-parse-layer nested struct grouped @import in fn body" 'src/think_tags.zig:1:48 \[chat-parse-layer\] f: layer violation @import("chat.zig")'
+expect_red "generate-layer-import comptime concat @import" 'src/decode_constraints.zig:1:16 \[generate-layer-import\] -: forbidden runtime @import("mlx.zig")'
+expect_red "tensor-leaf-import grouped escaped @import in fn body" 'src/tensor/storage.zig:1:23 \[tensor-leaf-import\] f: forbidden leaf @import("core.zig")'
+expect_red "expert-stream-leaf-import concat @import in fn body" 'src/expert_stream/store.zig:1:23 \[expert-stream-leaf-import\] f: forbidden leaf @import("../server.zig")'
+expect_red "qwen4-forward-leaf-import comptime grouped @import" 'src/qwen4/qwen4_common.zig:1:16 \[qwen4-forward-leaf-import\] -: forbidden leaf @import("qwen4_forward.zig")'
+expect_red "exl3-layer-import concat @import in fn body" 'src/exl3/policy.zig:1:23 \[exl3-layer-import\] f: forbidden @import("expert_exl3.zig")'
+expect_red "bills-leaf-import non-literal @import in fn body" 'src/bills_policy.zig:1:46 \[bills-leaf-import\] f: forbidden non-literal @import(...)'
+expect_red "model-load-leaf-import comptime escaped @import" 'src/model_load/weights.zig:1:16 \[model-load-leaf-import\] -: forbidden leaf @import("../model_load.zig")'
+expect_red "server-ingress-layer grouped concat @import in fn body" 'src/http_conn.zig:1:23 \[server-ingress-layer\] f: layer violation @import("server.zig")'
+expect_red "arch-model-leaf-import comptime grouped concat @import" 'src/dsv41/dsv41_weights.zig:1:16 \[arch-model-leaf-import\] -: forbidden leaf @import("../hy4flash/hy4_model.zig")'
+
+tree
+mkdir -p "$TMP/t/src/scheduler"
+printf '%s\n' \
+  'pub fn ok() void {' \
+  '    const std_a = @import(("std"));' \
+  '    const std_b = @import("st" ++ "d");' \
+  '    const h = @import(comptime "../arch/" ++ "handle.zig");' \
+  '    _ = .{ std_a, std_b, h };' \
+  '}' > "$TMP/t/src/scheduler/leaf.zig"
+expect_green "allowed grouped, concatenated, and comptime @import expressions stay green"
+
 # the allowlist
 tree
 printf '%s\n' 'const S = struct { x: u32 };' 'fn handleOf(s: *S) *S { return s; }' 'fn f(self: *const S) *S {' \

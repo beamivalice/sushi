@@ -327,6 +327,9 @@ pub const ReplyStream = struct {
             .dialect = self.cfg.dialect,
             .opens_think = self.opens_think and !self.buf_think_closed,
         });
+        // Capture the orphan-stripped source before ownership of `buf_stripped` transfers into `settled.normalized`,
+        // so `flushToolPrefix` below inspects the stripped text rather than falling back to raw `self.text_buf.items`.
+        const raw_src: []const u8 = buf_stripped orelse self.text_buf.items;
         if (buf_stripped != null and settled.normalized == null) {
             settled.normalized = buf_stripped;
             buf_stripped = null;
@@ -342,7 +345,6 @@ pub const ReplyStream = struct {
                 const tail = std.mem.trimStart(u8, rc[self.prefixed_reasoning_len..], "\n ");
                 break :blk if (tail.len > 0) tail else null;
             } else think_split.reasoning_content;
-            const raw_src: []const u8 = buf_stripped orelse self.text_buf.items;
             const has_r = rem_reasoning != null and rem_reasoning.?.len > 0;
             const closed_new_thought = think_split.closed and !self.prefixed_closed_reasoning;
             const emitted_tail = if (has_r) try self.emitCappedReasoningTail(allocator, tok, rem_reasoning.?) else false;
@@ -2029,4 +2031,25 @@ test "reply_stream: exact surface_budget hit in keepalive flush does not double-
     try testing.expectEqualStrings("plan", reasoning.items);
     try testing.expectEqual(@as(usize, 1), closes);
     try testing.expectEqual(@as(usize, 1), exhausts);
+}
+
+test "reply_stream: settleGated preserves held whitespace after stripping leading orphan closer before unclosed thought and tool call" {
+    const a = testing.allocator;
+    const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"parameters\":{\"type\":\"object\"}}}]";
+    var rs = ReplyStream.init(.{
+        .reading = .text,
+        .prompt_opened_think = false,
+        .enable_thinking = false,
+        .has_tools = true,
+        .tools_json = tools,
+    });
+    defer rs.deinit(a);
+    const out = try collectStream(&rs, a, null, &.{
+        "<think>t1</think>A ",
+        "</think>more<think>t2<tool_call>\n<function=get_time>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>",
+    });
+    defer a.free(out.reasoning);
+    defer a.free(out.content);
+    try testing.expectEqualStrings("A more", out.content);
+    try testing.expectEqualStrings("t1\n\nt2", out.reasoning);
 }

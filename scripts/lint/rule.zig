@@ -31,6 +31,83 @@ pub const Report = struct {
     }
 };
 
+/// One `@import(...)` call in `tree`, found by walking all AST nodes (top-level decls,
+/// function bodies, `comptime` blocks, nested containers, and `test` blocks).
+/// `target` is the statically resolved import path when the argument is a string literal,
+/// multiline string literal, grouped/comptime expression, or `++` concatenation of those;
+/// `null` when the argument is non-literal or unresolvable (so layering rules fail closed).
+pub const Import = struct {
+    token: u32,
+    target: ?[]const u8,
+};
+
+fn evalStaticString(arena: std.mem.Allocator, tree: *const Ast, start: Ast.Node.Index, depth: u8) std.mem.Allocator.Error!?[]const u8 {
+    var n = start;
+    var d = depth;
+    while (d < 32) : (d += 1) {
+        switch (tree.nodeTag(n)) {
+            .grouped_expression => n = tree.nodeData(n).node_and_token[0],
+            .@"comptime" => n = tree.nodeData(n).node,
+            .string_literal => {
+                const raw = tree.tokenSlice(tree.nodeMainToken(n));
+                return std.zig.string_literal.parseAlloc(arena, raw) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidLiteral => return null,
+                };
+            },
+            .multiline_string_literal => {
+                const pair = tree.nodeData(n).token_and_token;
+                var out: std.ArrayList(u8) = .empty;
+                var tok = pair[0];
+                while (tok <= pair[1]) : (tok += 1) {
+                    if (tree.tokenTag(tok) != .multiline_string_literal_line) return null;
+                    const line = tree.tokenSlice(tok);
+                    if (line.len < 2) return null;
+                    if (tok > pair[0]) try out.append(arena, '\n');
+                    try out.appendSlice(arena, std.mem.trimEnd(u8, line[2..], "\r\n"));
+                }
+                return out.items;
+            },
+            .array_cat => {
+                const pair = tree.nodeData(n).node_and_node;
+                const lhs = (try evalStaticString(arena, tree, pair[0], d + 1)) orelse return null;
+                const rhs = (try evalStaticString(arena, tree, pair[1], d + 1)) orelse return null;
+                return try std.mem.concat(arena, u8, &.{ lhs, rhs });
+            },
+            else => return null,
+        }
+    }
+    return null;
+}
+
+/// Every `@import(...)` call in `tree` across all AST nodes (top-level decls, function bodies,
+/// `comptime` blocks, nested containers, and `test` blocks), ordered by source token.
+pub fn collectImports(arena: std.mem.Allocator, tree: *const Ast) !std.ArrayList(Import) {
+    var list: std.ArrayList(Import) = .empty;
+    for (0..tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        switch (tree.nodeTag(node)) {
+            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {},
+            else => continue,
+        }
+        const tok = tree.nodeMainToken(node);
+        if (!std.mem.eql(u8, tree.tokenSlice(tok), "@import")) continue;
+        var buf: [2]Ast.Node.Index = undefined;
+        const params = tree.builtinCallParams(&buf, node);
+        const target = if (params) |p|
+            if (p.len == 1) try evalStaticString(arena, tree, p[0], 0) else null
+        else
+            null;
+        try list.append(arena, .{ .token = tok, .target = target });
+    }
+    std.mem.sort(Import, list.items, {}, struct {
+        fn less(_: void, a: Import, b: Import) bool {
+            return a.token < b.token;
+        }
+    }.less);
+    return list;
+}
+
 /// A fn or a test of the file: the allowlist key a finding inside it takes.
 pub const Owner = struct { key: []const u8, first: u32, last: u32, is_test: bool };
 

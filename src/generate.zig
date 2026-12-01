@@ -2986,18 +2986,19 @@ pub fn computeTokenLogprob(
         }
     } else return error.InvalidLogitsShape;
 
-    var row_f32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(row_f32);
-    if (mlx.mlx_array_dtype(row) != .float32) {
+    var row_f32: mlx.mlx_array = .{ .ctx = null };
+    defer if (row_f32.ctx != null) {
+        _ = mlx.mlx_array_free(row_f32);
+    };
+    const src_f32: mlx.mlx_array = if (mlx.mlx_array_dtype(row) != .float32) blk: {
+        row_f32 = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_astype(&row_f32, row, .float32, s));
-    } else {
-        row_f32 = row;
-        row = mlx.mlx_array_new();
-    }
+        break :blk row_f32;
+    } else row;
 
     var contiguous = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(contiguous);
-    try mlx.check(mlx.mlx_contiguous(&contiguous, row_f32, false, s));
+    try mlx.check(mlx.mlx_contiguous(&contiguous, src_f32, false, s));
     try mlx.check(mlx.mlx_array_eval(contiguous));
     const ptr = mlx.mlx_array_data_float32(contiguous) orelse return error.LogitsUnreadable;
     return computeTokenLogprobFromSlice(allocator, ptr[0..vocab], chosen_id, top_n, defined_vocab);

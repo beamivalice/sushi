@@ -400,28 +400,22 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
                 if (chain.q_probs) |slots| {
                     const prop = try sampler.shortlistProposal(sl, at, s);
                     chain.draft_arrs[i] = prop.id;
+                    chain.n_drafted = i + 1;
                     slots[i] = prop.q;
+                    chain.n_qp = i + 1;
                     try glue_sl.keep(&slots[i]);
-                } else chain.draft_arrs[i] = try sampler.shortlistDraw(sl, at, s);
+                } else {
+                    chain.draft_arrs[i] = try sampler.shortlistDraw(sl, at, s);
+                    chain.n_drafted = i + 1;
+                }
                 try glue_sl.keep(&chain.draft_arrs[i]);
                 try glue_sl.end();
             } else {
                 // The coarse head just retired: propose greedily and hand
                 // the verify the one-hot q that proposal really has.
                 const id = try head.draftSelect(xfm, rerank_x, draft_sampling.suppress_mask);
-                if (chain.q_probs) |slots| {
-                    const glue_sl = try arch_cooler.beginGlue(xfm);
-                    errdefer glue_sl.abort();
-                    const prop = try sampler.argmaxStepProposal(id, xfm.lmHeadRows(), s);
-                    _ = mlx.mlx_array_free(id);
-                    chain.draft_arrs[i] = prop.id;
-                    slots[i] = prop.q;
-                    try glue_sl.keep(&chain.draft_arrs[i]);
-                    try glue_sl.keep(&slots[i]);
-                    try glue_sl.end();
-                } else chain.draft_arrs[i] = id;
+                try argmaxDraftIntoChain(xfm, id, chain, i, xfm.lmHeadRows(), s);
             }
-            if (chain.q_probs != null) chain.n_qp = i + 1;
         } else if (use_rerank) {
             const rerank_x = if (step_out.rerank_x.ctx != null) step_out.rerank_x else step_out.hidden_next;
             chain.draft_arrs[i] = try head.draftSelect(xfm, rerank_x, draft_sampling.suppress_mask);
@@ -562,6 +556,39 @@ pub fn mtpChainBuildBatched(gens: []const *Generator, chains: []MtpPreDraft, fro
     }
 }
 
+/// Record an argmax draft `id` into `chain` at `step`, taking ownership of `id`.
+/// When `chain.q_probs` is present, converts `id` into `[1]` + one-hot `q` via
+/// `sampler.argmaxStepProposal` (which consumes `id` itself — never freed twice).
+pub fn argmaxDraftIntoChain(
+    xfm: *Trunk,
+    id: mlx.mlx_array,
+    chain: *MtpPreDraft,
+    step: u32,
+    vocab: c_int,
+    s: mlx.mlx_stream,
+) !void {
+    if (chain.q_probs) |slots| {
+        var id_owned = true;
+        errdefer if (id_owned) {
+            _ = mlx.mlx_array_free(id);
+        };
+        const glue = try arch_cooler.beginGlue(xfm);
+        errdefer glue.abort();
+        id_owned = false; // `argmaxStepProposal` consumes `id`.
+        const prop = try sampler.argmaxStepProposal(id, vocab, s);
+        chain.draft_arrs[step] = prop.id;
+        chain.n_drafted = step + 1;
+        slots[step] = prop.q;
+        chain.n_qp = step + 1;
+        try glue.keep(&chain.draft_arrs[step]);
+        try glue.keep(&slots[step]);
+        try glue.end();
+    } else {
+        chain.draft_arrs[step] = id;
+        chain.n_drafted = step + 1;
+    }
+}
+
 /// One draft step for a group whose rerank rows include sampled chains:
 /// per-row shortlists off ONE coarse readout, then one batched proposal
 /// over the rows that sample this depth when they share a sampler and none
@@ -589,19 +616,7 @@ pub fn mtpGroupSampledDrafts(
             const xsh = mlx.getShape(stacked_x);
             try mlx.check(mlx.mlx_slice(&xk, stacked_x, &[_]c_int{ k_c, 0, 0 }, 3, &[_]c_int{ k_c + 1, 1, xsh[xsh.len - 1] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             const id = try g.mtp.?.draftSelect(xfm, xk, g.sampling.suppress_mask);
-            if (c.q_probs) |slots| {
-                const glue_arg = try arch_cooler.beginGlue(xfm);
-                errdefer glue_arg.abort();
-                const prop = try sampler.argmaxStepProposal(id, vocab, s);
-                _ = mlx.mlx_array_free(id);
-                c.draft_arrs[step] = prop.id;
-                slots[step] = prop.q;
-                c.n_qp = step + 1;
-                try glue_arg.keep(&c.draft_arrs[step]);
-                try glue_arg.keep(&slots[step]);
-                try glue_arg.end();
-            } else c.draft_arrs[step] = id;
-            c.n_drafted = step + 1;
+            try argmaxDraftIntoChain(xfm, id, c, step, vocab, s);
         }
         return;
     }
@@ -654,11 +669,14 @@ pub fn mtpGroupSampledDrafts(
     var draws: [32]sampler.SamplingParams = undefined;
     for (sampled[0..k_sampled], params[0..k_sampled], draws[0..k_sampled]) |row, row_params, *d| d.* = mtpSamplingDraw(gens[row], row_params);
     const group = try sampler.shortlistProposalRows(shortlists[0..n], sampled[0..k_sampled], params[0], draws[0..k_sampled], s);
+    // Transfer every returned handle to its chain before any `keep` can fail.
     for (sampled[0..k_sampled], 0..) |row, j| {
         chains[row].draft_arrs[step] = group.ids[j];
         chains[row].n_drafted = step + 1;
         chains[row].q_probs.?[step] = group.qs[j];
         chains[row].n_qp = step + 1;
+    }
+    for (sampled[0..k_sampled]) |row| {
         try glue_grp.keep(&chains[row].draft_arrs[step]);
         try glue_grp.keep(&chains[row].q_probs.?[step]);
     }
@@ -2935,4 +2953,50 @@ test "the group accept block declines a mixed sampler and any seeded row" {
     try testing.expect(!mtpGroupAcceptBatchable(&.{ a, b }));
     try testing.expect(!mtpGroupAcceptBatchable(&.{ a, seeded }));
     try testing.expect(!mtpGroupAcceptBatchable(&.{}));
+}
+
+test "argmaxDraftIntoChain consumes id once and populates one-hot q_probs without double-free" {
+    if (comptime !@import("arch/drafter.zig").Drafter.has("mimo2")) return error.SkipZigTest;
+    const a = testing.allocator;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    var xfm: Trunk = undefined;
+    xfm.config = .{ .model_type = "mimo_v2" };
+    xfm.arch = @import("arch/registry.zig").ofModelType("mimo_v2").?;
+    xfm.arch_state = .{};
+    xfm.s = cpu;
+    xfm.spec = .{};
+    xfm.cooler_budget = .{};
+
+    var chain: MtpPreDraft = .{
+        .plan = .{ .m_lo = 1, .m_hi = 1, .tau_ln = 0 },
+        .off0 = 0,
+        .t1 = 0,
+        .t1_arr = mlx.mlx_array_new_int(0),
+        .drafts = try a.alloc(u32, 1),
+        .draft_arrs = undefined,
+        .n_drafted = 0,
+        .conf_arrs = null,
+        .n_conf = 0,
+        .q_probs = try a.alloc(mlx.mlx_array, 1),
+        .n_qp = 0,
+        .h_chain = null,
+        .m = 1,
+    };
+    defer chain.deinit(a);
+
+    const id = mlx.mlx_array_new_int(2);
+    try argmaxDraftIntoChain(&xfm, id, &chain, 0, 4, cpu);
+    try testing.expectEqual(@as(u32, 1), chain.n_drafted);
+    try testing.expectEqual(@as(u32, 1), chain.n_qp);
+
+    try mlx.check(mlx.mlx_array_eval(chain.draft_arrs[0]));
+    var drafted: i32 = -1;
+    try mlx.check(mlx.mlx_array_item_int32(&drafted, chain.draft_arrs[0]));
+    try testing.expectEqual(@as(i32, 2), drafted);
+
+    const q = try sampler.proposalTestRead(a, chain.q_probs.?[0], 4, cpu);
+    defer a.free(q);
+    try testing.expectEqualSlices(f32, &.{ 0, 0, 1, 0 }, q);
 }

@@ -122,7 +122,10 @@ pub fn readContentParts(
         }
     }
     const joined = try request_parse.joinedTextParts(allocator, parts);
-    if (joined.owned) try texts.append(allocator, joined.text);
+    if (joined.owned) texts.append(allocator, joined.text) catch |err| {
+        allocator.free(joined.text);
+        return err;
+    };
     return .{
         .text = joined.text,
         .images = media.imagesSlice(img_slot),
@@ -182,6 +185,7 @@ pub fn readOpenAiMessages(wire: *WireMessages, items: []const std.json.Value, vp
             if (obj.get("tool_calls")) |tc_val| {
                 if (tc_val == .array) {
                     var tcs = std.ArrayList(chat_mod.ToolCall).empty;
+                    defer tcs.deinit(allocator);
                     for (tc_val.array.items) |tc_item| {
                         if (tc_item != .object) continue;
                         const tc_id = if (tc_item.object.get("id")) |v| (if (v == .string) v.string else "") else "";
@@ -197,10 +201,11 @@ pub fn readOpenAiMessages(wire: *WireMessages, items: []const std.json.Value, vp
                     }
                     if (tcs.items.len > 0) {
                         const owned = try tcs.toOwnedSlice(allocator);
-                        try wire.tool_call_lists.append(allocator, owned);
+                        wire.tool_call_lists.append(allocator, owned) catch |e| {
+                            allocator.free(owned);
+                            return e;
+                        };
                         msg_tool_calls = owned;
-                    } else {
-                        tcs.deinit(allocator);
                     }
                 }
             }

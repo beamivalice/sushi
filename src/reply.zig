@@ -459,6 +459,13 @@ pub fn parseToolCallsForRequest(
         .autocorrect = server_state.g_tool_autocorrect,
         .dialect = origin.dialect,
     });
+    errdefer if (calls) |cs| {
+        for (cs) |tc| {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        allocator.free(cs);
+    };
     if (defects.len > 0 or calls == null) {
         if (try unparsedOf(allocator, text, origin, defects)) |cut| noteUnparsed(text, cut);
     }

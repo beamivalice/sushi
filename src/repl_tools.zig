@@ -135,6 +135,18 @@ pub fn confineNewPath(allocator: std.mem.Allocator, io: std.Io, root: []const u8
     defer allocator.free(real_parent);
     const parent_rel = within(root, real_parent) orelse return .{ .refused = refuse_outside };
     if (componentRefusal(parent_rel)) |msg| return .{ .refused = msg };
+    // Refuse if `base` itself already exists as a symlink (e.g. a dangling symlink pointing outside `root`,
+    // to a hidden/secret path, or into a symlink loop): `realpath` in `confinePath` fails when the target
+    // does not exist, so falling through here must never admit a symlink entry.
+    var parent_dir = std.Io.Dir.openDirAbsolute(io, real_parent, .{}) catch
+        return .{ .refused = "refused: that folder does not exist; the parent of a written file has to" };
+    defer parent_dir.close(io);
+    if (parent_dir.statFile(io, base, .{ .follow_symlinks = false })) |st| {
+        if (st.kind == .sym_link) return .{ .refused = refuse_outside };
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return .{ .refused = refuse_outside },
+    }
     return .{ .ok = try std.fs.path.join(allocator, &.{ real_parent, base }) };
 }
 
@@ -2112,6 +2124,7 @@ test "repl tools: confineNewPath answers for a name that does not exist yet" {
         .{ .path = ".dot.md", .want = null },
         .{ .path = "sub.env/x.md", .want = null },
         .{ .path = "dirlink/through.md", .want = null },
+        .{ .path = "link.txt", .want = null },
         .{ .path = "elsewhere/away.md", .want = null },
         .{ .path = abs_up, .want = null },
     }) |c| {
@@ -2132,6 +2145,52 @@ test "repl tools: confineNewPath answers for a name that does not exist yet" {
             },
         }
     }
+}
+
+test "repl tools: confineWriteTarget and write_file refuse dangling and looping symlinks" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try writeFixture(&tmp, allocator);
+    defer allocator.free(root);
+    try tmp.dir.symLink(io, "../elsewhere/created.txt", "proj/dangling_out.txt", .{});
+    try tmp.dir.symLink(io, ".env", "proj/dangling_secret.txt", .{});
+    try tmp.dir.symLink(io, "loop.txt", "proj/loop.txt", .{});
+    // Live in-root symlink still resolves cleanly through confinePath.
+    try tmp.dir.symLink(io, "notes.txt", "proj/inlink.txt", .{});
+
+    for ([_][]const u8{ "dangling_out.txt", "dangling_secret.txt", "loop.txt" }) |name| {
+        switch (try confineWriteTarget(allocator, io, root, name)) {
+            .ok => |p| {
+                allocator.free(p);
+                return error.ExpectedRefused;
+            },
+            .refused => |msg| try testing.expect(std.mem.startsWith(u8, msg, "refused:")),
+        }
+    }
+    switch (try confineWriteTarget(allocator, io, root, "inlink.txt")) {
+        .ok => |p| {
+            defer allocator.free(p);
+            try testing.expect(std.mem.endsWith(u8, p, "/notes.txt"));
+        },
+        .refused => return error.ExpectedAllowed,
+    }
+
+    const ctx: Context = .{ .allocator = allocator, .io = io, .root = root, .vision = false, .writable = true };
+    for ([_][]const u8{
+        "{\"path\":\"dangling_out.txt\",\"content\":\"escape\"}",
+        "{\"path\":\"dangling_secret.txt\",\"content\":\"SECRET=1\"}",
+        "{\"path\":\"loop.txt\",\"content\":\"loop\"}",
+    }) |args| {
+        const text = try runForTest(ctx, "write_file", args);
+        defer allocator.free(text);
+        try expectStartsWith("refused:", text);
+    }
+    // External target was never created and the dangling symlink entry itself was not replaced.
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "elsewhere/created.txt", .{}));
+    const link_st = try tmp.dir.statFile(io, "proj/dangling_out.txt", .{ .follow_symlinks = false });
+    try testing.expectEqual(std.Io.File.Kind.sym_link, link_st.kind);
 }
 
 test "repl tools: a replaced file keeps its permissions" {
