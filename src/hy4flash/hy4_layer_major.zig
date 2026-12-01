@@ -949,6 +949,7 @@ fn readSums(a: std.mem.Allocator, io: std.Io, path: []const u8, name: []const u8
 
 test "hy4 layer-major calib writer: two batches give the rows, routes and head rows in window order and the sums of every row, and a resume truncates an interrupted batch" {
     writerCase() catch |e| {
+        if (e == error.SkipZigTest) return e;
         std.debug.print("\nwriter: {t}\n", .{e});
         if (@errorReturnTrace()) |tr| std.debug.dumpErrorReturnTrace(tr);
         return e;
@@ -1526,6 +1527,7 @@ test "hy4 layer-major lean: a lean run without head rows is refused, and each mo
 
 test "hy4 layer-major lean writer: only the head rows are written, and no sum is built for any other input" {
     leanWriterCase() catch |e| {
+        if (e == error.SkipZigTest) return e;
         std.debug.print("\nlean writer: {t}\n", .{e});
         if (@errorReturnTrace()) |tr| std.debug.dumpErrorReturnTrace(tr);
         return e;

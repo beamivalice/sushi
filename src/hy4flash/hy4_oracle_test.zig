@@ -889,6 +889,7 @@ test "hy4 served: with its experts streamed from SSD through a cache of 4 slots 
 
 fn servedTinySaid(streamed: bool) !void {
     servedTiny(streamed) catch |e| {
+        if (e == error.SkipZigTest) return e;
         var said: [512]u8 = undefined;
         std.debug.print("\nserved: {t}: {s}\n", .{ e, mlx.takeError(&said) orelse "(no message)" });
         if (@errorReturnTrace()) |tr| std.debug.dumpErrorReturnTrace(tr);
