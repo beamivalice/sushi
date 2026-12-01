@@ -67,7 +67,7 @@ names it; absent is the pack order.
   The index's `total_size` counts the tensors, never the pads.
   The published DeepSeek revision 2.0 starts 43 of its `trellis_pm` tensors on a 4 KiB block rather than a 16 KiB
   page; the loader accepts any start, and only the direct-read share depends on it.
-- Only `deepseek_v41` and `hy_v4_flash` read `pair_major` (their `config_facts.reads_pair_major`; the parse refuses the order under any other arch). `hy_v4_flash` reads nothing else (`reads_pack_order` false): a pack-order Hy4-Flash pack is refused at parse, `Exl3TileOrderUnsupported`, and migrated by `sushi repack <pack>`. The refusal keys on the routed experts: the DFly2 drafter's banks are dense trellis banks and stay in the pack order. A load skips every `__pad__.` key. The streaming engine lands the bytes in the slot pools unchanged: no CPU
+- Only `deepseek_v41`, `hy_v4_flash`, and `step5_vl` read `pair_major` (their `config_facts.reads_pair_major`; the parse refuses the order under any other arch). `hy_v4_flash` and `step5_vl` read nothing else (`reads_pack_order` false): a pack-order pack is refused at parse, `Exl3TileOrderUnsupported`, and migrated by `sushi repack <pack>`. The refusal keys on the routed experts: dense trunk or drafter banks stay in the pack order. A load skips every `__pad__.` key. The streaming engine lands the bytes in the slot pools unchanged: no CPU
   reshuffle, and a read whose file offset, length and destination lie on pages goes straight into the slab. A
   pair-major pack's rate-group pools always start on pages (the layer's bill grows by under one page per pool, per
   projection), so a trellis that is off its page costs only its own reads their direct path.
@@ -84,9 +84,9 @@ names it; absent is the pack order.
 
 `sushi repack <pack>` (one positional; options below; a path, relative directory or known alias, never downloaded) turns a
 pack-order STQ pack into the pair-major one, in place. It is the one repacker, and shared: an arch whose packs can be
-pair-major (`deepseek_v41`, `hy_v4_flash`) declares `repack` in its `arch.zig` (the key text before a routed
-projection, `.mlp.switch_mlp.` for both, and the `text_config` key of the expert's hidden width: `hidden_size` for
-DeepSeek, `routed_expert_hidden_size` for Hy4, whose experts are narrower than its trunk), any other arch is `RepackArchitectureUnsupported`.
+pair-major (`deepseek_v41`, `hy_v4_flash`, `step5_vl`) declares `repack` in its `arch.zig` (the key text before a routed
+projection, `.mlp.switch_mlp.` for each, and the `text_config` key of the expert's hidden width: `hidden_size` for
+DeepSeek and Step-5, `routed_expert_hidden_size` for Hy4, whose experts are narrower than its trunk), any other arch is `RepackArchitectureUnsupported`.
 
 - It repacks every routed rate group (`<layer>.mlp.switch_mlp.<proj>.g<N>.trellis`, a trunk layer's or a head's) and
   nothing else: a dense trellis bank (a SPEC1 trunk matrix, a DFly2 drafter layer) has no pair-major form and its shard
@@ -372,6 +372,15 @@ Written by `sushi convert vision-affine8 --model <pack> --out <dir>` over an enc
   matrix stored as a float, grids beside a float weight or beside no tower matrix, or any other dtype is
   `Hy4VisionTensorFormat`, naming the tensor. The codes multiply through `quantized_matmul`, BF16 rows in and out as the
   BF16 weight's.
+
+<a id="step5-stq"></a>
+### Step-5 STQ packs (`step5_vl` / `step5`)
+
+Written by `sushi convert exl3` ([encoder](encoder.md#step5)) and `sushi convert vision-affine8`, and loaded by `src/step5/{step5_load,step5_census,step5_stq,step5_model,step5_mtp,step5_vision}.zig`.
+- **Routed experts** (`model-layer-LL.safetensors`, MoE layers `3..90`, skipping dense prefix `0..2` and trailing dense `91`): `pair_major`-only PAIR1 (or SPEC1) rate groups under `model.layers.{L}.mlp.switch_mlp.{gate,up,down}_proj.gN.{trellis_pm,suh,svh}` (pack-order `.trellis` is refused by name). Source 3D `bf16_split` banks (`model.layers.{L}.moe.{gate,up,down}_proj.weight`) are split into group order with `moe.gate.weight` and `moe.router_bias` rows permuted to match. Uses post-SiLU clamped SwiGLU (`limit = 7`, `min(silu(g), 7) * clamp(u, -7, 7)`).
+- **Trunk banks** (`trunk_quant` SPEC1 `spec1-w15`): large 128-grid trunk projections (`self_attn.{q,o}_proj`, dense `mlp.{gate,up,down}_proj`, `share_expert.{gate,up,down}_proj`) are stored at `--trunk-k` (default K6, or K5/K4) in `model-trunk-LL.safetensors`; `lm_head` and `model.embed_tokens` stay at K6 (`n = 96`) in `model-globals.safetensors`, with `trunk_quant.k` stamped to the ceiling `max(trunk_k, head_k)`.
+- **Kept BF16 / F32**: `self_attn.{k,v}_proj`, all DSA indexer tensors (`sparse_indexer_{q,k,z}` BF16, `sparse_indexer_w` and `sparse_indexer_{q,k}_norm` F32), `self_attn.g_proj`, `moe.gate`, `moe.router_bias`, `ssmax_s`, and all norms stay as stored. Optional MTP-3 layers `92..94` are stored in `model-drafter.safetensors` when present and loaded when `--mtp` is enabled.
+- **Vision tower at affine 8**: `sushi convert vision-affine8 --model <pack> --out <dir>` moves `vision_model.*` and `vit_large_projector.weight` into `model-vision.safetensors`, quantizing all 191 affine-eligible matrices (47×4 resblock linears, 2 3×3 downsamplers flattened `[out, C*9]`, and projector) at group `visionGroup(width)` (`128` on release, `0` matrices kept BF16; `conv1`, positional embedding, norms, biases, and LayerScale gammas stay BF16) and stamping `vision_quant` in `config.json`.
 
 ### Stored-affine trunk linears (`mimo_v2`)
 

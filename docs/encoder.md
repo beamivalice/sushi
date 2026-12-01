@@ -494,15 +494,21 @@ capture of skewed rows gives a trunk bank and an expert a lower error than the i
 shards of a synthetic and an identity-Hessian pack are the pack order's tiles through `tileMajor`, and every other file the same bytes).
 
 **The vision tower at affine 8** (`sushi convert vision-affine8 --model <pack> --out <dir>`, flags `--model` and `--out`
-only): a copy of an encoded Hy4 pack whose tower is MLX affine 8, the layout in
-[pack-format](pack-format.md#hy4-vision-affine8). The pack is read, never written: each file but the config, the index and
-the shards holding `vit.*` tensors is cloned into `--out` (`CloneFailed` across volumes, never a copy), those shards are
+only): a copy of an encoded Hy4-Flash or Step-5 pack whose tower is MLX affine 8, the layout in
+[pack-format](pack-format.md#hy4-vision-affine8) and [pack-format](pack-format.md#step5-stq). The pack is read, never written: each file but the config, the index and
+the shards holding vision tensors (`vit.*` on Hy4-Flash; `vision_model.*` and `vit_large_projector.*` on Step-5) is cloned into `--out` (`CloneFailed` across volumes, never a copy), those shards are
 written again without the tower, `model-vision.safetensors` takes it (quantized by `mx.quantize` on the CPU stream), and
-the config is written last. Refused by name: another arch (`ArchitectureNotConvertible`), no tower (`Hy4NoVisionTower`), a
+the config is written last. Refused by name: another arch (`ArchitectureNotConvertible`), no tower (`Hy4NoVisionTower` / `Step5NoVisionTower`), a
 tower already affine (`VisionAlreadyAffine`), a pack with a `model-vision.safetensors` (`VisionShardExists`), no index
 (`IndexMissing`), a matrix not BF16 of its shape (`VisionMatrixShape`), a non-empty `--out` (`OutputNotEmpty`). The release
-tower takes seconds of CPU. Test: `hy4 vision affine8` (`HY4_STQ_TINY`: every other file's sha256, the globals' kept
-tensors and stamp, each code within its rounding of the source, the index's names and `total_size`, the config).
+tower takes seconds of CPU. Tests: `hy4 vision affine8` (`HY4_STQ_TINY`) and `step5 vision affine8` (`STEP5_BF16_TINY`).
+
+<a id="step5"></a>
+### Step-5 (`step5_vl` / `step5`)
+
+`--model` a `step5_vl` checkpoint writes a `pair_major`-only STQ pack ([pack-format](pack-format.md#step5-stq)): routed experts (`layers 3..90`, skipping dense `0..2`, `91`) are written as `trellis_pm` PAIR1 (or SPEC1) rate groups from 3D `bf16_split` source banks (`moe.{gate,up,down}_proj.weight`), with `moe.gate.weight` and `moe.router_bias` rows permuted to match group order. Large trunk linears (`self_attn.{q,o}_proj`, dense `mlp.{gate,up,down}_proj`, `share_expert.{gate,up,down}_proj`) are SPEC1 `spec1-w15` banks at `--trunk-k` (default K6; e.g. `--trunk-k 5` for K5 trunk), while `lm_head` and `model.embed_tokens` stay at K6 (`trunk_quant.k` stamps the ceiling `6`). Smaller projections (`self_attn.{k,v}_proj`, `g_proj`, `moe.gate`), all DSA `sparse_indexer_*` tensors, `ssmax_s`, and all norms stay BF16/F32 as stored; when MTP layers (`92..94`) are present, their trunk linears are written into `model-drafter.safetensors` at `--drafter-k`.
+
+Code sources are selected with exactly one of `--capture <calib dir>` (reading `calib/{mlp-in-LL.{bf16,f32},route-LL.u16,trunk-LL.safetensors,trunk-head.safetensors}` from `sushi kld capture --layer-major`, using Step-5's post-SiLU clamped SwiGLU `limit = 7` for routed `down_proj` Hessians), `--identity-hessian`, or `--synthetic-codes`. `--resume` validates every existing shard's `pack_revision` and `tile_order` up front and resumes from the remaining shards; `SUSHI_ENCODER_STEP5_LAYERS=<L,...>` encodes a layer subset for timing runs. Tests: `step5 convert` (`STEP5_BF16_TINY_STQ`) and `./tests/test_step5_pack_recipe.sh`.
 
 ## Sources
 

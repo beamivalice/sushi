@@ -814,3 +814,23 @@ release's `chat_template.jinja` and hy4_pre_tokenizer.json its tokenizer.json's
 Hy4-Flash forward in src/hy4flash/ follows the release's modeling code in
 huggingface/transformers (`models/hy_v4_flash`) and the llama.cpp graph of
 ggml-org/llama.cpp pull request 32517, implemented in Zig on Sushi Cooler.
+
+================================================================================
+StepFun Model License 1.0
+================================================================================
+
+--------------------------------------------------------------------------------
+Step-5-Preview release files
+https://huggingface.co/stepfun-ai/Step-5-Preview-BF16
+Copyright (c) 2026 StepFun AI
+Licensed under the StepFun Model License 1.0, shipped with the release as
+LICENSE.txt.
+
+src/step5/fixtures/step5_vl.json is the release's `config.json`, unmodified;
+src/step5/fixtures/step5_tensors.txt lists the release's 2,449 tensor names,
+dtypes and shapes; src/step5/fixtures/step5_chat_template.jinja is the
+release's `chat_template.jinja` and src/step5/fixtures/step5_pre_tokenizer.json
+its tokenizer.json's `pre_tokenizer`, both unmodified. The Step-5 forward,
+MTP-3 drafter, and vision encoder in src/step5/ follow the release's reference
+modeling code (`inference/{model,kernel,vision_encoder}.py` and vLLM
+`vllm/models/step5/nvidia/mtp.py`), implemented in Zig and Metal on Sushi Cooler.

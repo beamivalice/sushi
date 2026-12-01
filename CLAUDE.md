@@ -24,7 +24,7 @@ and the encoder stay in `1.x` only; **MLX will be cut off in Sushi 2.0**. OpenAI
 
 This file holds rules and the map. Knowledge, measurements and lessons live in `docs/<category>-<topic>.md`; read the
 doc for the area before changing it, and update it in the same landing. A doc about ONE served architecture takes
-that architecture as its prefix (`qwen4-`, `mimo2-`, `glm5-`, `dsv41-`, `hy4-`); `engine-`, `server-` and the rest are shared.
+that architecture as its prefix (`qwen4-`, `mimo2-`, `glm5-`, `dsv41-`, `hy4-`, `step5-`); `engine-`, `server-` and the rest are shared.
 
 | doc | what it holds |
 |---|---|
@@ -53,6 +53,7 @@ that architecture as its prefix (`qwen4-`, `mimo2-`, `glm5-`, `dsv41-`, `hy4-`);
 | [docs/dsv41-parity.md](docs/dsv41-parity.md) | DeepSeek-V4.1 against Qwen: feature matrix, larger gaps, live checks |
 | [docs/hy4-flash-arch.md](docs/hy4-flash-arch.md) | Hy4-Flash (served from 1.8.0): forward on Sushi Cooler, seams, bills, pack, parity, 1.8.0 parts |
 | [docs/hy4-parity.md](docs/hy4-parity.md) | Hy4-Flash against Qwen and DeepSeek: feature matrix, larger gaps, live checks |
+| [docs/step5-arch.md](docs/step5-arch.md) | Step-5 (`step5_vl`): Cooler forward, DSA sparse attn, MTP-3, STQ pair-major packs, static bill, capture |
 | [docs/engine-exl3-experts.md](docs/engine-exl3-experts.md) | EXL3 rate/codebook/window, prefill GEMM, decode chain, f32 SwiGLU, parity bars |
 | [docs/encoder.md](docs/encoder.md) | `sushi convert exl3`: flags, what a pack holds, trunk rules, calibration, Hessians, resume, stamps |
 | [docs/engine-exl3-encoder.md](docs/engine-exl3-encoder.md) | EXL3 encoder core: trellis search, LDLQ, signs, shard writer, Qwen BF16 reader |
