@@ -9,6 +9,7 @@ const std = @import("std");
 const sushi_exl3 = @import("sushi_exl3");
 const expert_exl3_kernels = sushi_exl3.kernels;
 const chains = @import("../tensor/chains.zig");
+const fixed_ring = @import("../tensor/plan/fixed_ring.zig");
 const mlx = @import("../mlx.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
 const testing = std.testing;
@@ -615,7 +616,7 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
                 if (entry.ple_fixed[0] != null) {
                     if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
                     entry.aux_state = .{ .ctx = null };
-                    entry.aux_state = try trunk.ssm_cache.storeFixedPair(&entry.ple_fixed, &entry.ple_turn, view, @intCast(mlx.mlx_array_size(view)), self.s);
+                    entry.aux_state = try fixed_ring.storeFixedPair(&entry.ple_fixed, &entry.ple_turn, view, @intCast(mlx.mlx_array_size(view)), self.s);
                 } else {
                     const owned = try materializedOwnedCopy(self.s, view);
                     ssmFreeQsaState(entry); // PLE layer: no QSA state to lose
@@ -626,7 +627,7 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
                 if (entry.spec_ple_input.ctx != null) _ = mlx.mlx_array_free(entry.spec_ple_input);
                 entry.spec_ple_input = .{ .ctx = null };
                 if (entry.spec_ple_fixed != null) {
-                    entry.spec_ple_input = try trunk.ssm_cache.storeFixed(&entry.spec_ple_fixed, cat, @intCast(mlx.mlx_array_size(cat)), self.s);
+                    entry.spec_ple_input = try fixed_ring.storeFixed(&entry.spec_ple_fixed, cat, @intCast(mlx.mlx_array_size(cat)), self.s);
                 } else {
                     entry.spec_ple_input = mlx.mlx_array_new();
                     try mlx.check(mlx.mlx_array_set(&entry.spec_ple_input, cat));

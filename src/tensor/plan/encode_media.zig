@@ -139,43 +139,40 @@ pub fn record(
     defer gpa.free(values);
     for (values, 0..) |*x, i| x.* = if (spread) @as(f32, @floatFromInt(@as(i32, @intCast(i % 255)) - 127)) / 64 else 0;
     const pixels = std.mem.sliceAsBytes(values);
-    var passes: std.ArrayList(plan_trace.Trace) = .empty;
-    errdefer {
-        for (passes.items) |*tr| tr.deinit();
-        passes.deinit(gpa);
-    }
-    var driver: plan.Driver = .{ .gpa = gpa };
-    defer driver.deinit();
-    while (true) {
-        var media = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(media);
-        {
-            var rec = plan.Recorder.begin(gpa);
+    const Ctx = struct {
+        spec: Spec,
+        fill: core.Fill,
+        pixels: []const u8,
+        inner: @TypeOf(ctx),
+    };
+    const recordOne = struct {
+        fn f(c: Ctx, alloc: std.mem.Allocator, driver: *plan.Driver) !plan_trace.Trace {
+            var media = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(media);
+            {
+                var rec = plan.Recorder.begin(alloc);
+                defer rec.deinit();
+                var state_driver: plan.Driver = .{ .gpa = alloc };
+                defer state_driver.deinit();
+                try core.beginRecording(.{ .dry = .{ .driver = &state_driver } }, &rec);
+                defer core.endRecording() catch {};
+                try mlx.check(mlx.engine.freshArray(&media, &[_]c_int{ 1, @intCast(c.spec.media_rows), @intCast(c.spec.out_dim) }, c.spec.dtype));
+            }
+            var rec = plan.Recorder.begin(alloc);
             defer rec.deinit();
-            var state_driver: plan.Driver = .{ .gpa = gpa };
-            defer state_driver.deinit();
-            try core.beginRecording(.{ .dry = .{ .driver = &state_driver } }, &rec);
-            defer core.endRecording() catch {};
-            try mlx.check(mlx.engine.freshArray(&media, &[_]c_int{ 1, @intCast(spec.media_rows), @intCast(spec.out_dim) }, spec.dtype));
+            {
+                try core.beginRecording(.{ .dry = .{ .driver = driver, .fill = c.fill } }, &rec);
+                defer core.endRecording() catch {};
+                try encode_fn(c.inner, &media, 0, c.pixels, c.spec.grid.h, c.spec.grid.w);
+            }
+            return rec.end() catch |e| {
+                if (e == error.PlanEscape) log.err("{s} an ask outlives an encode of {d} x {d} patches\n", .{ log_tag, c.spec.grid.h, c.spec.grid.w });
+                return e;
+            };
         }
-        var rec = plan.Recorder.begin(gpa);
-        defer rec.deinit();
-        {
-            try core.beginRecording(.{ .dry = .{ .driver = &driver, .fill = fill } }, &rec);
-            defer core.endRecording() catch {};
-            try encode_fn(ctx, &media, 0, pixels, spec.grid.h, spec.grid.w);
-        }
-        var tr = rec.end() catch |e| {
-            if (e == error.PlanEscape) log.err("{s} an ask outlives an encode of {d} x {d} patches\n", .{ log_tag, spec.grid.h, spec.grid.w });
-            return e;
-        };
-        passes.append(gpa, tr) catch |e| {
-            tr.deinit();
-            return e;
-        };
-        if (!try driver.next()) break;
-    }
-    return passes.toOwnedSlice(gpa);
+    }.f;
+    const passes = try plan.probe.recordPasses(gpa, Ctx{ .spec = spec, .fill = fill, .pixels = pixels, .inner = ctx }, recordOne);
+    return passes.traces;
 }
 
 /// Records `spec` twice (zeros/flat vs ramp/spread) and verifies identical trace shapes.
@@ -186,27 +183,29 @@ pub fn recordChecked(
     ctx: anytype,
     comptime encode_fn: anytype,
 ) ![]plan_trace.Trace {
-    const zeros = try record(gpa, spec, .zeros, false, log_tag, ctx, encode_fn);
-    errdefer freeTraces(gpa, zeros);
-    const other = try record(gpa, spec, .ramp, true, log_tag, ctx, encode_fn);
-    defer freeTraces(gpa, other);
-    if (zeros.len != other.len) return error.PlanDataSteers;
-    for (zeros, other) |z, r| if (plan_trace.firstDifference(z.view(), r.view())) |d| {
-        log.err("{s} an encode of {d} x {d} patches records two shapes over two inputs ({t} at {d})\n", .{
-            log_tag,
-            spec.grid.h,
-            spec.grid.w,
-            d.what,
-            d.at,
-        });
+    var zeros: plan.probe.Passes = .{ .gpa = gpa, .traces = try record(gpa, spec, .zeros, false, log_tag, ctx, encode_fn) };
+    errdefer zeros.deinit();
+    var other: plan.probe.Passes = .{ .gpa = gpa, .traces = try record(gpa, spec, .ramp, true, log_tag, ctx, encode_fn) };
+    defer other.deinit();
+    if (plan.probe.firstPassesDifference(&zeros, &other)) |mm| {
+        switch (mm) {
+            .pass_count => {},
+            .trace => |tr| log.err("{s} an encode of {d} x {d} patches records two shapes over two inputs ({t} at {d})\n", .{
+                log_tag,
+                spec.grid.h,
+                spec.grid.w,
+                tr.diff.what,
+                tr.diff.at,
+            }),
+        }
         return error.PlanDataSteers;
-    };
-    return zeros;
+    }
+    return zeros.traces;
 }
 
 pub fn freeTraces(gpa: std.mem.Allocator, traces: []plan_trace.Trace) void {
-    for (traces) |*tr| tr.deinit();
-    gpa.free(traces);
+    var passes: plan.probe.Passes = .{ .gpa = gpa, .traces = traces };
+    passes.deinit();
 }
 
 /// Measures the shared wide region (`scratch`, `host`) across all `grids`.
@@ -222,9 +221,9 @@ pub fn need(
 ) !plan.region.Need {
     var most: plan.region.Need = .{};
     for (grids) |g| {
-        const traces = try recordChecked(gpa, spec_fn(ctx, g), log_tag, ctx, encode_fn);
-        defer freeTraces(gpa, traces);
-        for (traces) |*tr| most = most.max(try plan.region.needWithGuard(gpa, tr, alignment, guard));
+        var passes: plan.probe.Passes = .{ .gpa = gpa, .traces = try recordChecked(gpa, spec_fn(ctx, g), log_tag, ctx, encode_fn) };
+        defer passes.deinit();
+        try plan.probe.foldNeed(gpa, &most, &passes, alignment, guard);
     }
     return most;
 }

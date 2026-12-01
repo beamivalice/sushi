@@ -72,7 +72,7 @@ pub const Plans = struct {
     encode: plan.region.Need = .{},
     region: plan.region.Need = .{},
     region_rows: usize = 0,
-    wide_cache: std.AutoHashMapUnmanaged(usize, plan.region.Need) = .empty,
+    wide_cache: plan.probe.WideCache = .empty,
     sample: SampleState = .{},
     host: ArenaHost = .{},
     envelope_key: ?[32]u8 = null,
@@ -107,16 +107,7 @@ pub const Plans = struct {
 
 pub const Ids = enum { zeros, spread };
 
-pub const Passes = struct {
-    gpa: std.mem.Allocator,
-    traces: []plan_trace.Trace,
-
-    pub fn deinit(self: *Passes) void {
-        for (self.traces) |*t| t.deinit();
-        self.gpa.free(self.traces);
-        self.* = undefined;
-    }
-};
+pub const Passes = plan.probe.Passes;
 
 fn spreadIds(c: *const cfg_mod.Config, ids: []u32, kind: Ids, has_img: bool) void {
     const vocab = @max(c.vocab, 2);
@@ -243,22 +234,13 @@ fn freeJoinedViewsAndFree(joined: mlx.mlx_array, reqs: []dsv41_model.Request, se
 pub var last_prep_deaths_for_test: u32 = 0;
 
 pub fn recordPasses(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids) !Passes {
-    var driver: plan.Driver = .{ .gpa = gpa };
-    defer driver.deinit();
-    var traces: std.ArrayList(plan_trace.Trace) = .empty;
-    errdefer {
-        for (traces.items) |*t| t.deinit();
-        traces.deinit(gpa);
-    }
-    while (true) {
-        var tr = try recordOnePass(m, gpa, probe, reach, fill, ids_kind, &driver);
-        traces.append(gpa, tr) catch |e| {
-            tr.deinit();
-            return e;
-        };
-        if (!try driver.next()) break;
-    }
-    return .{ .gpa = gpa, .traces = try traces.toOwnedSlice(gpa) };
+    const Ctx = struct { m: *Model, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids };
+    const runOne = struct {
+        fn f(c: Ctx, alloc: std.mem.Allocator, driver: *plan.Driver) !plan_trace.Trace {
+            return recordOnePass(c.m, alloc, c.probe, c.reach, c.fill, c.ids_kind, driver);
+        }
+    }.f;
+    return plan.probe.recordPasses(gpa, Ctx{ .m = m, .probe = probe, .reach = reach, .fill = fill, .ids_kind = ids_kind }, runOne);
 }
 
 fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver) !plan_trace.Trace {
@@ -453,25 +435,37 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
 /// Records `probe` under `.zeros` and `.ramp` fills and verifies identical trace shape, ask sizes, dispatch levels,
 /// and wait points across both fills (`D2`).
 pub fn recordChecked(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize) !Passes {
-    var z = try recordPasses(m, gpa, probe, reach, .zeros, .zeros);
-    errdefer z.deinit();
-    var r = try recordPasses(m, gpa, probe, reach, .ramp, .spread);
-    defer r.deinit();
-    if (z.traces.len != r.traces.len) return error.Dsv41PlanFillMismatch;
-    for (z.traces, r.traces, 0..) |zt, rt, pass| {
-        if (plan_trace.firstDifference(zt.view(), rt.view())) |diff| {
-            log.err("[dsv41-plan] two-fill mismatch at {s} rows={d} n={d}: pass {d} {t} at {d}\n", .{
-                @tagName(probe.phase),
-                probe.rows,
-                probe.n,
-                pass,
-                diff.what,
-                diff.at,
-            });
-            return error.Dsv41PlanFillMismatch;
+    const Seed = struct { fill: core.Fill, ids: Ids };
+    const Ctx = struct { m: *Model, probe: Probe, reach: usize };
+    const runOne = struct {
+        fn f(c: Ctx, alloc: std.mem.Allocator, seed: Seed, driver: *plan.Driver) !plan_trace.Trace {
+            return recordOnePass(c.m, alloc, c.probe, c.reach, seed.fill, seed.ids, driver);
         }
-    }
-    return z;
+    }.f;
+    var mm: plan.probe.Mismatch = undefined;
+    return plan.probe.recordChecked(
+        gpa,
+        Seed{ .fill = .zeros, .ids = .zeros },
+        Seed{ .fill = .ramp, .ids = .spread },
+        &mm,
+        Ctx{ .m = m, .probe = probe, .reach = reach },
+        runOne,
+    ) catch |e| switch (e) {
+        error.ProbeDataSteers => {
+            if (mm == .trace) {
+                log.err("[dsv41-plan] two-fill mismatch at {s} rows={d} n={d}: pass {d} {t} at {d}\n", .{
+                    @tagName(probe.phase),
+                    probe.rows,
+                    probe.n,
+                    mm.trace.pass,
+                    mm.trace.diff.what,
+                    mm.trace.diff.at,
+                });
+            }
+            return error.Dsv41PlanFillMismatch;
+        },
+        else => return e,
+    };
 }
 
 fn maxRatio(c: *const cfg_mod.Config) usize {
@@ -490,9 +484,7 @@ fn pendPos(max_p0: usize, max_ratio: usize) usize {
 fn measureProbe(m: *Model, p: *Plans, probe: Probe) !void {
     var passes = try recordChecked(m, p.gpa, probe, p.reach);
     defer passes.deinit();
-    for (passes.traces) |*tr| {
-        p.narrow = p.narrow.max(try plan.region.needWithGuard(p.gpa, tr, p.alignment, p.guard));
-    }
+    try plan.probe.foldNeed(p.gpa, &p.narrow, &passes, p.alignment, p.guard);
 }
 
 /// Sizes DeepSeek-V4.1's D97 narrow arena envelopes from worst-case dry probes (no exact-trace book or cartesian sweeps).
@@ -763,9 +755,7 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
     inline for (.{ .{ .zeros, .zeros }, .{ .ramp, .spread } }) |seed| {
         var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0_hi, .want = .last, .route_spec = false }, p.reach, seed[0], seed[1]);
         defer passes.deinit();
-        for (passes.traces) |*tr| {
-            most = most.max(try plan.region.needWithGuard(gpa, tr, p.alignment, p.guard));
-        }
+        try plan.probe.foldNeed(gpa, &most, &passes, p.alignment, p.guard);
     }
     // Shallow & pending-KV-boundary wide chunks.
     const extra_pos = [_]usize{ 0, p0_pend };
@@ -774,9 +764,7 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         if (pi > 0 and p0 == extra_pos[0]) continue;
         var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0, .want = .last, .route_spec = false }, p.reach, .zeros, .zeros);
         defer passes.deinit();
-        for (passes.traces) |*tr| {
-            most = most.max(try plan.region.needWithGuard(gpa, tr, p.alignment, p.guard));
-        }
+        try plan.probe.foldNeed(gpa, &most, &passes, p.alignment, p.guard);
     }
     // Near-chunk tails (final span and chunk - 1).
     const span = @min(@as(usize, @import("../prefill_plan.zig").final_span_rows), rows);
@@ -787,17 +775,13 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         const p0 = p.reach -| extra_rows;
         var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = extra_rows, .n = p0, .want = .last, .route_spec = false }, p.reach, .zeros, .zeros);
         defer passes.deinit();
-        for (passes.traces) |*tr| {
-            most = most.max(try plan.region.needWithGuard(gpa, tr, p.alignment, p.guard));
-        }
+        try plan.probe.foldNeed(gpa, &most, &passes, p.alignment, p.guard);
     }
     // Vision-spliced wide chunk.
     if (m.cfg.image_token_id != 0 and m.layers[0].gate_bias_vl.ctx != null and p.reach >= rows) {
         var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0_hi, .want = .last, .has_img = true, .route_spec = false }, p.reach, .zeros, .zeros);
         defer passes.deinit();
-        for (passes.traces) |*tr| {
-            most = most.max(try plan.region.needWithGuard(gpa, tr, p.alignment, p.guard));
-        }
+        try plan.probe.foldNeed(gpa, &most, &passes, p.alignment, p.guard);
     }
     // CED split wide chunk.
     if (m.ced_split != null and rows > m.cfg.window and p.reach >= rows) {
@@ -807,9 +791,7 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
             inline for (.{ .{ .zeros, .zeros }, .{ .ramp, .spread } }) |seed| {
                 var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0, .want = .last, .ced_skip = true, .route_spec = false }, p.reach, seed[0], seed[1]);
                 defer passes.deinit();
-                for (passes.traces) |*tr| {
-                    most = most.max(try plan.region.needWithGuard(gpa, tr, p.alignment, p.guard));
-                }
+                try plan.probe.foldNeed(gpa, &most, &passes, p.alignment, p.guard);
             }
         }
     }
@@ -1544,17 +1526,7 @@ pub fn restoreFromEnvelope(
 
 /// Persists `p`'s narrow, encode, and wide_cache envelopes beside the active manifest.
 pub fn saveEnvelope(p: *Plans) void {
-    const key = p.envelope_key orelse return;
-    const wide_entries = cooler_pipelines.collectWideEntries(p.gpa, &p.wide_cache) catch return;
-    defer p.gpa.free(wide_entries);
-    cooler_pipelines.savePlanEnvelope(p.gpa, .{
-        .arch = envelope_arch,
-        .key = key,
-        .narrow = .{ .scratch = p.narrow.scratch, .host = p.narrow.host },
-        .encode = .{ .scratch = p.encode.scratch, .host = p.encode.host },
-        .wide = wide_entries,
-    });
-    p.envelope_dirty = false;
+    cooler_pipelines.saveCachedEnvelope(p.gpa, envelope_arch, p.envelope_key, p.narrow, p.encode, &p.wide_cache, &.{}, &p.envelope_dirty);
 }
 
 test "dsv41 plan: envelopeKey invalidates on every key input mutation" {

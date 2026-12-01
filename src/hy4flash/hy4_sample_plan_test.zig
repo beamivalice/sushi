@@ -44,7 +44,7 @@ fn fillLogits(a: std.mem.Allocator, m: *hy4_model.Model) !void {
     defer scope.end();
     const arr = try mlx.newData(host.ptr, &[_]c_int{ @intCast(rows), @intCast(vocab) }, .float32);
     defer _ = mlx.mlx_array_free(arr);
-    try hy4_model.writeFixed(&m.logits_fixed[0], arr, &.{ @intCast(rows), @intCast(vocab) }, m.s);
+    try plan.fixed_ring.writeFixed(&m.logits_fixed[0], arr, &.{ @intCast(rows), @intCast(vocab) }, m.s);
 }
 
 fn tokenOf(a: mlx.mlx_array) !u32 {
@@ -452,7 +452,7 @@ test "hy4 sample plan: multi-slot batched verdicts run as ONE narrow execution w
         @min(@as(usize, m.config.dfly.draft) + 1, @as(usize, @intCast(fwd.verify_rows_max))),
         @min(joined, @as(usize, @intCast(@max(m.logits_rows, 0)))),
     );
-    const n_asc = sample_plan.fillAscendingCuts(joined, v_max, &cases[1].cuts);
+    const n_asc = plan.sample_arena.fillAscendingCuts(joined, v_max, &cases[1].cuts);
     if (n_asc >= 2) {
         cases[1].n = n_asc;
         n_cases = 2;

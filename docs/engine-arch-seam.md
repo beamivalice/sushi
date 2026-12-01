@@ -91,7 +91,10 @@ without it. An arch added later joins the list in the landing that adds it.
   load names the flag, and `main` pins each given flag's setting). A load's side is one decision for every arch,
   `cooler_side.sideOf` (the opt-out, then the arch's gap, then a test's side; lint `cooler-side-query`), and its stream
   is `cooler_side.stream`. Every Cooler arch now serves on `bills.ledgerArch` with `arch/cooler.zig` `restCap == 0`
-  (no `cooler_own_caps` / `coolerRestCap` hooks remain), and declares `cooler_contract` (the fixtures and the arch's
+  (no `cooler_own_caps` / `coolerRestCap` hooks remain), delegates joined-row sampling to `arch/cooler.zig`
+  (`sampleJoinedRows` / `sampleRowsBatchable`), shares fixed-ring/probe/arena/sample/encode primitives in
+  `src/tensor/plan/` (`fixed_ring.zig`, `probe_driver.zig`, `arena_host.zig`, `sample_arena.zig`, `encode_media.zig`)
+  plus `arch/cooler_pipelines.zig` (`saveCachedEnvelope`), and declares `cooler_contract` (the fixtures and the arch's
   own reads the shared Sushi Cooler contract runs on). The `load` slot (`arch/load.zig`) beside its
   `weights` and `residentLoadBytes`: `drafterOff`, `stageDrafter`, `prepareDrafter`, `loadDflash`, `bindDflash`,
   `dflashRowBounds(min, max, drafter_block)`, `logLoad`, `logDflashReady`, `warmUbench`, which `model_load.zig` calls by the

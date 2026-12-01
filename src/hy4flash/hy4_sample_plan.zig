@@ -75,41 +75,11 @@ pub fn makeInputs(m: *Model, st: *const State, gpa: std.mem.Allocator, probe: Pr
 }
 
 /// What a draw hands back: a step's token (a view of its block), a serial draw's token, or a verdict.
-pub const Drawn = union(enum) {
-    step: Arr,
-    sync: sampler.SampleResult,
-    verdict: Verdict,
-
-    pub fn deinit(d: Drawn) void {
-        switch (d) {
-            .step => |a| _ = mlx.mlx_array_free(a),
-            .sync, .verdict => {},
-        }
-    }
-};
-
-const Verdict = @import("hy4_drafter.zig").rounds.Verdict;
+pub const Drawn = sample_arena.DrawnWith(@import("hy4_drafter.zig").rounds.Verdict);
 
 /// A draw of `mix` over `in`, as a served draw of its mix runs it.
 pub fn draw(m: *Model, st: *State, in: *const Inputs, mix: Mix) !Drawn {
-    const s = m.s;
-    switch (mix.entry) {
-        .step => {
-            const step: sampler.Step = .{ .logits = in.logits, .sampling = in.sampling, .generated = in.generated, .grammar = if (in.masks) |b| b else null };
-            if (!std.meta.eql(step.mix(), mix)) return error.Hy4SampleProbeMix;
-            return .{ .step = try sample_arena.kept(st, s, try sampler.sampleStep(std.heap.page_allocator, step, s)) };
-        },
-        .sync => {
-            if (!std.meta.eql(sampler.syncMix(in.sampling, in.generated), mix)) return error.Hy4SampleProbeMix;
-            return .{ .sync = try sampler.sampleToken(in.logits, in.sampling, in.generated, s) };
-        },
-        .verdict => {
-            const rounds = @import("hy4_drafter.zig").rounds;
-            const v: rounds.VerdictIn = .{ .logits = in.logits, .ids = in.ids[0..mix.rows], .sampling = in.sampling, .committed = if (mix.repeat or mix.additive) in.generated else null, .masks = if (in.masks) |b| b else null, .streams = .{ .ops = s, .greedy = s, .draws = s } };
-            if (!std.meta.eql(v.mix(), mix)) return error.Hy4SampleProbeMix;
-            return .{ .verdict = try rounds.verdictOf(v) };
-        },
-    }
+    return sample_arena.drawWith(max_verdict_rows, @import("hy4_drafter.zig").rounds, error.Hy4SampleProbeMix, m.s, st, in, mix);
 }
 
 pub fn makeTokens(m: *Model, st: *State) !void {
@@ -124,155 +94,28 @@ pub fn sampleRowsMax(m: *const Model, p: *const Plans) u8 {
     return @intCast(@max(single, group));
 }
 
-pub fn fillAscendingCuts(cap: usize, v_max: usize, out: *[max_verdict_rows]usize) usize {
-    var n: usize = 0;
-    var rem = cap;
-    var w: usize = 2;
-    while (w <= v_max and w <= rem) : (w += 1) {
-        out[n] = w;
-        n += 1;
-        rem -= w;
-    }
-    return n;
-}
-
-const GroupVerdictMode = enum { sampled, greedy, mixed };
-
-fn recordGroupedVerdictPass(
-    m: *Model,
-    cuts: []const usize,
-    masks: Masks,
-    gpa: std.mem.Allocator,
-    fill: core.Fill,
-    mode: GroupVerdictMode,
-) !plan_trace.Trace {
-    const s = m.s;
-    const vocab: c_int = @intCast(m.config.vocab);
-    const logits_block = m.logits_fixed[0].?;
-    const n_slots = cuts.len;
-    var logits_views: [max_verdict_rows]Arr = @splat(mlx.mlx_array_new());
-    defer for (logits_views[0..n_slots]) |a| if (a.ctx != null) {
-        _ = mlx.mlx_array_free(a);
-    };
-    for (cuts, 0..) |cut, vi| {
-        var head = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(head);
-        try mlx.check(mlx.mlx_slice(&head, logits_block, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ @intCast(cut), vocab }, 2, &[_]c_int{ 1, 1 }, 2, s));
-        try mlx.check(mlx.mlx_reshape(&logits_views[vi], head, &[_]c_int{ 1, @intCast(cut), vocab }, 3, s));
-    }
-    var ids_buf: [max_verdict_rows]u32 = undefined;
-    for (&ids_buf, 0..) |*id, i| id.* = @intCast(i + 1);
-
-    var driver: plan.Driver = .{ .gpa = gpa };
-    defer driver.deinit();
-    var rec = plan.Recorder.begin(gpa);
-    defer rec.deinit();
-    {
-        try core.beginRecording(.{ .dry = .{ .driver = &driver, .fill = fill } }, &rec);
-        defer core.endRecording() catch {};
-        const rounds = @import("hy4_drafter.zig").rounds;
-        var lvs: [max_verdict_rows]rounds.LazyVerdict = @splat(.{});
-        var lv_made: usize = 0;
-        defer for (lvs[0..lv_made]) |*lv| lv.deinit();
-        var lazy_arrs: [max_verdict_rows]Arr = undefined;
-        for (cuts, 0..) |cut, vi| {
-            const greedy = switch (mode) {
-                .sampled => false,
-                .greedy => true,
-                .mixed => (vi % 2 == 0),
-            };
-            var sp: sampler.SamplingParams = .{
-                .draw_root = 1 + @as(u64, vi),
-                .suppress_mask = masks.suppress,
-                .temperature = if (greedy) 0.0 else 1.3,
-            };
-            if (!greedy) {
-                sp.top_k = 40;
-                sp.top_p = 0.9;
-                sp.min_p = 0.05;
-                sp.seed = 7;
-            }
-            lvs[vi] = try rounds.verdictBegin(.{
-                .logits = logits_views[vi],
-                .ids = ids_buf[0..cut],
-                .sampling = sp,
-                .committed = null,
-                .masks = null,
-                .streams = .{ .ops = s, .greedy = s, .draws = s },
-            });
-            lv_made = vi + 1;
-            lazy_arrs[vi] = lvs[vi].lazy();
-        }
-        const eval_vec = mlx.mlx_vector_array_new_data(&lazy_arrs, n_slots);
-        defer _ = mlx.mlx_vector_array_free(eval_vec);
-        try mlx.check(mlx.mlx_eval(eval_vec));
-        for (cuts, 0..) |cut, vi| {
-            _ = try lvs[vi].read(ids_buf[1..cut]);
-        }
-    }
-    return rec.end() catch |e| {
-        if (e == error.PlanEscape) {
-            const at = rec.escape.?;
-            log.err("{s} PlanEscape in grouped verdict slots={d} at ordinal {d} ({d} B)\n", .{
-                token_cfg.log_tag,
-                n_slots,
-                at,
-                rec.asks.items[at].bytes,
-            });
-        }
-        return e;
-    };
-}
-
-fn recordGroupedVerdictChecked(m: *Model, p: *Plans, cuts: []const usize, masks: Masks, mode: GroupVerdictMode) !void {
-    var zeros = try recordGroupedVerdictPass(m, cuts, masks, p.gpa, .zeros, mode);
-    defer zeros.deinit();
-    var ramp = try recordGroupedVerdictPass(m, cuts, masks, p.gpa, .ramp, mode);
-    defer ramp.deinit();
-    if (plan_trace.firstDifference(zeros.view(), ramp.view())) |d| {
-        log.err("{s} grouped verdict ({d} slots) records two shapes under two fills ({t} at {d})\n", .{
-            token_cfg.log_tag,
-            cuts.len,
-            d.what,
-            d.at,
-        });
-        return error.PlanReadbackSteers;
-    }
-    p.narrow = p.narrow.max(try plan.region.needWithGuard(p.gpa, &zeros, p.alignment, p.guard));
-}
-
 fn recordGroupedVerdicts(m: *Model, p: *Plans, masks: Masks) !void {
     if (p.drafter == null or p.joined < 4 or m.config.dfly.draft == 0) return;
     const cap = @min(p.joined, max_verdict_rows);
-    if (cap < 4) return;
     const v_max = @min(
         @min(@as(usize, m.config.dfly.draft) + 1, @as(usize, @intCast(fwd.verify_rows_max))),
         @min(cap, @as(usize, @intCast(@max(m.logits_rows, 0)))),
     );
-    if (v_max < 2) return;
-
-    // 1. Max verifying slots (`cap / 2` x 2 rows): worst-case host ring asks and simultaneous `LazyVerdict` count.
-    var max_slots_cuts: [max_verdict_rows]usize = undefined;
-    const n_max = cap / 2;
-    @memset(max_slots_cuts[0..n_max], 2);
-    for ([_]GroupVerdictMode{ .sampled, .greedy, .mixed }) |mode| {
-        try recordGroupedVerdictChecked(m, p, max_slots_cuts[0..n_max], masks, mode);
-    }
-
-    // 2. Strictly ascending cuts `[2, 3, 4, ...]` up to `v_max`: each slot misses earlier scratch gaps.
-    var asc_cuts: [max_verdict_rows]usize = undefined;
-    const n_asc = fillAscendingCuts(cap, v_max, &asc_cuts);
-    if (n_asc >= 2) {
-        for ([_]GroupVerdictMode{ .sampled, .greedy, .mixed }) |mode| {
-            try recordGroupedVerdictChecked(m, p, asc_cuts[0..n_asc], masks, mode);
-        }
-    }
-    if (n_asc == 0 or (asc_cuts[n_asc - 1] < v_max and 2 + v_max <= cap)) {
-        const pair = [2]usize{ 2, v_max };
-        for ([_]GroupVerdictMode{ .sampled, .greedy, .mixed }) |mode| {
-            try recordGroupedVerdictChecked(m, p, &pair, masks, mode);
-        }
-    }
+    try sample_arena.recordGroupedVerdicts(
+        max_verdict_rows,
+        token_cfg,
+        @import("hy4_drafter.zig").rounds,
+        m.logits_fixed[0].?,
+        m.config.vocab,
+        m.s,
+        p.gpa,
+        &p.narrow,
+        p.alignment,
+        p.guard,
+        cap,
+        v_max,
+        masks,
+    );
 }
 
 fn recordJoinedSamplesPass(
@@ -450,6 +293,6 @@ test "hy4 sample plan: sampleRowsMax covers grouped joined rows without clamping
     try testing.expectEqual(@as(u8, @intCast(fwd.verify_rows_max)), sampleRowsMax(&m, &p));
 
     var cuts: [max_verdict_rows]usize = undefined;
-    const n = fillAscendingCuts(16, 8, &cuts);
+    const n = sample_arena.fillAscendingCuts(16, 8, &cuts);
     try testing.expectEqualSlices(usize, &.{ 2, 3, 4, 5 }, cuts[0..n]);
 }

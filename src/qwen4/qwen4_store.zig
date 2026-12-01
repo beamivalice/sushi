@@ -3,6 +3,7 @@
 //! so narrow and wide forwards write strictly into fixed slots or pre-sized `InPlace` buffers.
 const mlx = @import("../mlx.zig");
 const mlx_pages = @import("../mlx_pages.zig");
+const fixed_ring = @import("../tensor/plan/fixed_ring.zig");
 const kv_cache = @import("../kv_cache.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const trunk_mod = @import("../trunk.zig");
@@ -19,27 +20,6 @@ const Trunk = trunk_mod.Trunk;
 
 fn ci(v: anytype) c_int {
     return @intCast(v);
-}
-
-pub const writeFixed = ssm_cache.writeFixed;
-pub const storeFixed = ssm_cache.storeFixed;
-pub const pickSolePair = ssm_cache.pickSolePair;
-pub const storeFixedPair = ssm_cache.storeFixedPair;
-
-fn ensureRingPair(blocks: *[2]?mlx.mlx_array, turn_ptr: *u1, cap_elems: c_int, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !void {
-    for (blocks) |*slot| try ensureRingSlot(slot, cap_elems, dtype, s);
-    _ = turn_ptr;
-}
-
-fn ensureRingSlot(slot: *?mlx.mlx_array, cap_elems: c_int, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !void {
-    if (cap_elems <= 0) return;
-    if (slot.*) |b| {
-        const sh = mlx.getShape(b);
-        if (mlx.mlx_array_dtype(b) == dtype and sh.len == 2 and sh[1] == 1 and sh[0] >= cap_elems) return;
-        _ = mlx.mlx_array_free(b);
-        slot.* = null;
-    }
-    slot.* = (try mlx_pages.ringBuffer(&.{ cap_elems, 1 }, dtype, s)).array;
 }
 
 pub fn ensureQsaLayerFixed(
@@ -283,39 +263,32 @@ pub fn reserveFor(
                         _ = mlx.mlx_array_free(e.ssm_state);
                         e.ssm_state = cast;
                     }
-                    try ensureRingPair(&e.conv_fixed, &e.conv_turn, conv_elems, .bfloat16, s);
-                    try ensureRingPair(&e.ssm_fixed, &e.ssm_turn, ssm_elems, state_dtype, s);
+                    try fixed_ring.ensureSlice(&e.conv_fixed, conv_elems, .bfloat16, s);
+                    try fixed_ring.ensureSlice(&e.ssm_fixed, ssm_elems, state_dtype, s);
                     if (has_mtp) {
                         if (spec_state_slots > 0) {
-                            try ensureRingSlot(&e.spec_state_fixed, ci(spec_state_slots) * ssm_elems, state_dtype, s);
-                        } else if (e.spec_state_fixed) |old| {
-                            _ = mlx.mlx_array_free(old);
-                            e.spec_state_fixed = null;
-                        }
-                        try ensureRingSlot(&e.spec_conv_fixed, ci((kernel - 1 + max_verify) * conv_dim), .bfloat16, s);
-                        if (lw.attn.linear.ab != .absent) {
-                            if (e.spec_a_fixed) |old| {
-                                _ = mlx.mlx_array_free(old);
-                                e.spec_a_fixed = null;
-                            }
-                            try ensureRingSlot(&e.spec_ab_fixed, ci(2 * max_verify * hv), .bfloat16, s);
-                            try ensureRingSlot(&e.spec_b_fixed, ci(max_verify * hv), .bfloat16, s);
+                            try fixed_ring.ensureCap(&e.spec_state_fixed, ci(spec_state_slots) * ssm_elems, state_dtype, s);
                         } else {
-                            if (e.spec_ab_fixed) |old| {
-                                _ = mlx.mlx_array_free(old);
-                                e.spec_ab_fixed = null;
-                            }
-                            try ensureRingSlot(&e.spec_a_fixed, ci(max_verify * hv), .bfloat16, s);
-                            try ensureRingSlot(&e.spec_b_fixed, ci(max_verify * hv), .bfloat16, s);
+                            fixed_ring.freeOne(&e.spec_state_fixed);
+                        }
+                        try fixed_ring.ensureCap(&e.spec_conv_fixed, ci((kernel - 1 + max_verify) * conv_dim), .bfloat16, s);
+                        if (lw.attn.linear.ab != .absent) {
+                            fixed_ring.freeOne(&e.spec_a_fixed);
+                            try fixed_ring.ensureCap(&e.spec_ab_fixed, ci(2 * max_verify * hv), .bfloat16, s);
+                            try fixed_ring.ensureCap(&e.spec_b_fixed, ci(max_verify * hv), .bfloat16, s);
+                        } else {
+                            fixed_ring.freeOne(&e.spec_ab_fixed);
+                            try fixed_ring.ensureCap(&e.spec_a_fixed, ci(max_verify * hv), .bfloat16, s);
+                            try fixed_ring.ensureCap(&e.spec_b_fixed, ci(max_verify * hv), .bfloat16, s);
                         }
                     }
                     if (lw.ple != null) {
                         const ple_state_len = (cfg.ple_conv_kernel -| 1) * cfg.ngram_size;
                         const ple_width = cfg.hc_count * cfg.hidden_size;
                         const ple_elems: c_int = ci(ple_state_len * ple_width);
-                        try ensureRingPair(&e.ple_fixed, &e.ple_turn, ple_elems, .bfloat16, s);
+                        try fixed_ring.ensureSlice(&e.ple_fixed, ple_elems, .bfloat16, s);
                         if (has_mtp) {
-                            try ensureRingSlot(&e.spec_ple_fixed, ci((ple_state_len + max_verify) * ple_width), .bfloat16, s);
+                            try fixed_ring.ensureCap(&e.spec_ple_fixed, ci((ple_state_len + max_verify) * ple_width), .bfloat16, s);
                         }
                     }
                 }
@@ -351,13 +324,13 @@ pub fn reserveGroupFor(xfm: *Trunk, merged: []SSMCacheEntry, batch_n: usize) !vo
     for (ml[0..n_layers], 0..) |*lw, li| {
         if (lw.attn != .linear) continue;
         var e = &merged[li];
-        try ensureRingPair(&e.conv_fixed, &e.conv_turn, conv_elems, .bfloat16, s);
-        try ensureRingPair(&e.ssm_fixed, &e.ssm_turn, ssm_elems, state_dtype, s);
+        try fixed_ring.ensureSlice(&e.conv_fixed, conv_elems, .bfloat16, s);
+        try fixed_ring.ensureSlice(&e.ssm_fixed, ssm_elems, state_dtype, s);
         if (lw.ple != null) {
             const ple_state_len = (cfg.ple_conv_kernel -| 1) * cfg.ngram_size;
             const ple_width = cfg.hc_count * cfg.hidden_size;
             const ple_elems: c_int = ci(batch_n * ple_state_len * ple_width);
-            try ensureRingPair(&e.ple_fixed, &e.ple_turn, ple_elems, .bfloat16, s);
+            try fixed_ring.ensureSlice(&e.ple_fixed, ple_elems, .bfloat16, s);
         }
     }
 }

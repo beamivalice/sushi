@@ -239,7 +239,7 @@ test "dsv41 sample plan: multi-slot batched verdicts run as ONE narrow execution
 
     // Case 1: strictly ascending widths [2, 3, 4, ...] up to v_max.
     const v_max = @min(@as(usize, m.cfg.dspark.block) + 1, @min(joined, @as(usize, @intCast(@max(m.logits_rows, 0)))));
-    const n_asc = sample_plan.fillAscendingCuts(joined, v_max, &cases[1].cuts);
+    const n_asc = plan.sample_arena.fillAscendingCuts(joined, v_max, &cases[1].cuts);
     if (n_asc >= 2) {
         cases[1].n = n_asc;
         n_cases = 2;

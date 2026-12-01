@@ -66,7 +66,7 @@ pub const Plans = struct {
     encode: plan.region.Need = .{},
     region: plan.region.Need = .{},
     region_rows: usize = 0,
-    wide_cache: std.AutoHashMapUnmanaged(usize, plan.region.Need) = .empty,
+    wide_cache: plan.probe.WideCache = .empty,
     host: ArenaHost = .{},
     envelope_key: ?[32]u8 = null,
     envelope_dirty: bool = false,
@@ -89,16 +89,7 @@ pub const Plans = struct {
     }
 };
 
-pub const Passes = struct {
-    gpa: std.mem.Allocator,
-    traces: []plan_trace.Trace,
-
-    pub fn deinit(p: *Passes) void {
-        for (p.traces) |*t| t.deinit();
-        p.gpa.free(p.traces);
-        p.* = undefined;
-    }
-};
+pub const Passes = plan.probe.Passes;
 
 pub const Ids = enum { zeros, spread };
 
@@ -107,22 +98,13 @@ pub fn draftProbe(d: *const Drafter, c: *const hy4_config.Config, kv: KVQuantCon
 }
 
 fn recordPasses(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids: Ids) !Passes {
-    var passes: std.ArrayList(plan_trace.Trace) = .empty;
-    errdefer {
-        for (passes.items) |*t| t.deinit();
-        passes.deinit(gpa);
-    }
-    var driver: plan.Driver = .{ .gpa = gpa };
-    defer driver.deinit();
-    while (true) {
-        var t = try recordPass(m, gpa, probe, reach, fill, ids, &driver);
-        passes.append(gpa, t) catch |e| {
-            t.deinit();
-            return e;
-        };
-        if (!try driver.next()) break;
-    }
-    return .{ .gpa = gpa, .traces = try passes.toOwnedSlice(gpa) };
+    const Ctx = struct { m: *Model, probe: Probe, reach: usize, fill: core.Fill, ids: Ids };
+    const runOne = struct {
+        fn f(c: Ctx, alloc: std.mem.Allocator, driver: *plan.Driver) !plan_trace.Trace {
+            return recordPass(c.m, alloc, c.probe, c.reach, c.fill, c.ids, driver);
+        }
+    }.f;
+    return plan.probe.recordPasses(gpa, Ctx{ .m = m, .probe = probe, .reach = reach, .fill = fill, .ids = ids }, runOne);
 }
 
 fn recordPass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver) !plan_trace.Trace {
@@ -391,21 +373,31 @@ fn recordDraftBatch(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usiz
 
 /// Records `probe` under both fills and zero vs spread ids to prove data never steers unannotated allocations.
 pub fn recordChecked(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize) !Passes {
-    var zeros = try recordPasses(m, gpa, probe, reach, .zeros, .zeros);
-    errdefer zeros.deinit();
-    var other = try recordPasses(m, gpa, probe, reach, .ramp, .spread);
-    defer other.deinit();
-    if (zeros.traces.len != other.traces.len) {
-        log.err("[plan] a forward of {d} rows at {d} records {d} passes over one input and {d} over another: its data steers a choice no `plan.choose` declares\n", .{ probe.rows, probe.n, zeros.traces.len, other.traces.len });
-        return error.Hy4PlanDataSteers;
-    }
-    for (zeros.traces, other.traces, 0..) |z, r, pass| if (plan_trace.firstDifference(z.view(), r.view())) |d| {
-        const ask = if (d.what == .asks and d.at < z.asks.len) z.asks[d.at].bytes else 0;
-        const other_ask = if (d.what == .asks and d.at < r.asks.len) r.asks[d.at].bytes else 0;
-        log.err("[plan] a forward of {d} rows at {d} records two shapes over two inputs (pass {d}, {t} at {d}: {d} B against {d} B): its data steers a size no `plan.bound` declares\n", .{ probe.rows, probe.n, pass, d.what, d.at, ask, other_ask });
-        return error.Hy4PlanDataSteers;
+    const Seed = struct { fill: core.Fill, ids: Ids };
+    const Ctx = struct { m: *Model, probe: Probe, reach: usize };
+    const runOne = struct {
+        fn f(c: Ctx, alloc: std.mem.Allocator, seed: Seed, driver: *plan.Driver) !plan_trace.Trace {
+            return recordPass(c.m, alloc, c.probe, c.reach, seed.fill, seed.ids, driver);
+        }
+    }.f;
+    var mm: plan.probe.Mismatch = undefined;
+    return plan.probe.recordChecked(
+        gpa,
+        Seed{ .fill = .zeros, .ids = .zeros },
+        Seed{ .fill = .ramp, .ids = .spread },
+        &mm,
+        Ctx{ .m = m, .probe = probe, .reach = reach },
+        runOne,
+    ) catch |e| switch (e) {
+        error.ProbeDataSteers => {
+            switch (mm) {
+                .pass_count => |pc| log.err("[plan] a forward of {d} rows at {d} records {d} passes over one input and {d} over another: its data steers a choice no `plan.choose` declares\n", .{ probe.rows, probe.n, pc.first, pc.second }),
+                .trace => |tr| log.err("[plan] a forward of {d} rows at {d} records two shapes over two inputs (pass {d}, {t} at {d}: {d} B against {d} B): its data steers a size no `plan.bound` declares\n", .{ probe.rows, probe.n, tr.pass, tr.diff.what, tr.diff.at, tr.first_bytes, tr.second_bytes }),
+            }
+            return error.Hy4PlanDataSteers;
+        },
+        else => return e,
     };
-    return zeros;
 }
 
 fn spreadIds(c: *const hy4_config.Config, ids: []u32, kind: Ids) void {
@@ -422,9 +414,7 @@ fn spreadIds(c: *const hy4_config.Config, ids: []u32, kind: Ids) void {
 fn measureProbe(m: *Model, p: *Plans, probe: Probe) !void {
     var passes = try recordChecked(m, p.gpa, probe, p.reach);
     defer passes.deinit();
-    for (passes.traces) |*tr| {
-        p.narrow = p.narrow.max(try plan.region.needWithGuard(p.gpa, tr, p.alignment, p.guard));
-    }
+    try plan.probe.foldNeed(p.gpa, &p.narrow, &passes, p.alignment, p.guard);
 }
 
 /// Measures a joined-groups probe at `depth` for both default SIMD `lmHead` and (past `PROJECT_ROWS_MAX`) `lm_head_nax`.
@@ -609,9 +599,7 @@ fn measureWide(m: *Model, p: *const Plans, most: *plan.region.Need, rows: usize,
     if (rows == 0) return;
     var passes = try recordChecked(m, p.gpa, .{ .rows = rows, .readout = readout, .keep_hidden = m.keep_hidden, .kv = p.kv, .n = n, .phase = .wide }, p.reach);
     defer passes.deinit();
-    for (passes.traces) |*t| {
-        most.* = most.*.max(try plan.region.needWithGuard(p.gpa, t, p.alignment, p.guard));
-    }
+    try plan.probe.foldNeed(p.gpa, most, &passes, p.alignment, p.guard);
 }
 
 fn straddleDepth(c: *const hy4_config.Config, reach: usize, rows: usize) ?usize {
@@ -1422,20 +1410,10 @@ pub fn restoreFromEnvelope(
 
 /// Persists `p`'s narrow, encode, wide_cache envelopes and latched `hy4_hc` grants beside the active manifest.
 pub fn saveEnvelope(m: *const Model, p: *Plans) void {
-    const key = p.envelope_key orelse return;
-    const wide_entries = cooler_pipelines.collectWideEntries(p.gpa, &p.wide_cache) catch return;
-    defer p.gpa.free(wide_entries);
+    if (p.envelope_key == null) return;
     const grants_bytes = hy4_hc.encodeGrants(p.gpa, @intCast(m.config.hc_mult), @intCast(m.config.dim)) catch return;
     defer p.gpa.free(grants_bytes);
-    cooler_pipelines.savePlanEnvelope(p.gpa, .{
-        .arch = envelope_arch,
-        .key = key,
-        .narrow = .{ .scratch = p.narrow.scratch, .host = p.narrow.host },
-        .encode = .{ .scratch = p.encode.scratch, .host = p.encode.host },
-        .wide = wide_entries,
-        .extra = grants_bytes,
-    });
-    p.envelope_dirty = false;
+    cooler_pipelines.saveCachedEnvelope(p.gpa, envelope_arch, p.envelope_key, p.narrow, p.encode, &p.wide_cache, grants_bytes, &p.envelope_dirty);
 }
 
 test "hy4 plan: envelopeKey invalidates on every key input mutation" {

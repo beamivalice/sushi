@@ -709,6 +709,32 @@ pub fn restoreWideEntries(a: std.mem.Allocator, map: anytype, entries: []const m
     }
 }
 
+/// Persists a load's narrow, encode, and `wide_cache` envelopes (plus optional arch-specific `extra` payload)
+/// beside the active manifest, clearing `dirty.*` once written.
+pub fn saveCachedEnvelope(
+    a: std.mem.Allocator,
+    arch: []const u8,
+    envelope_key: ?[32]u8,
+    narrow: @import("../tensor/plan/plan_region.zig").Need,
+    encode: @import("../tensor/plan/plan_region.zig").Need,
+    wide_cache: anytype,
+    extra: []const u8,
+    dirty: *bool,
+) void {
+    const key = envelope_key orelse return;
+    const wide_entries = collectWideEntries(a, wide_cache) catch return;
+    defer a.free(wide_entries);
+    savePlanEnvelope(a, .{
+        .arch = arch,
+        .key = key,
+        .narrow = .{ .scratch = narrow.scratch, .host = narrow.host },
+        .encode = .{ .scratch = encode.scratch, .host = encode.host },
+        .wide = wide_entries,
+        .extra = extra,
+    });
+    dirty.* = false;
+}
+
 pub fn settledScope() ?[16]u8 {
     return state.settledScope();
 }

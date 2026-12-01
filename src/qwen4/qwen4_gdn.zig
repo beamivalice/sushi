@@ -4,6 +4,7 @@ const qwen4_forward = @import("qwen4_forward.zig");
 const qwen4_state = @import("qwen4_state.zig");
 const trunk_helpers_test = @import("../trunk_helpers_test.zig");
 const ssm_cache = @import("../ssm_cache.zig");
+const fixed_ring = @import("../tensor/plan/fixed_ring.zig");
 const std = @import("std");
 const gdn_decode = @import("gdn_decode.zig");
 const mlx = @import("../mlx.zig");
@@ -2883,7 +2884,7 @@ pub fn gatedDeltaNetProjected(
                 if (ssm.spec_conv_input.ctx != null) _ = mlx.mlx_array_free(ssm.spec_conv_input);
                 ssm.spec_conv_input = .{ .ctx = null };
                 if (ssm.spec_conv_fixed != null) {
-                    ssm.spec_conv_input = try ssm_cache.storeFixed(&ssm.spec_conv_fixed, f.conv_input, @intCast(mlx.mlx_array_size(f.conv_input)), self.s);
+                    ssm.spec_conv_input = try fixed_ring.storeFixed(&ssm.spec_conv_fixed, f.conv_input, @intCast(mlx.mlx_array_size(f.conv_input)), self.s);
                 } else {
                     ssm.spec_conv_input = f.conv_input;
                     f.conv_input = .{ .ctx = null };
@@ -2892,7 +2893,7 @@ pub fn gatedDeltaNetProjected(
                 ssm.spec_state_seq = .{ .ctx = null };
                 ssm.spec_replay.deinit();
                 if (ssm.spec_state_fixed != null) {
-                    ssm.spec_state_seq = try ssm_cache.storeFixed(&ssm.spec_state_fixed, f.state_seq, @intCast(mlx.mlx_array_size(f.state_seq)), self.s);
+                    ssm.spec_state_seq = try fixed_ring.storeFixed(&ssm.spec_state_fixed, f.state_seq, @intCast(mlx.mlx_array_size(f.state_seq)), self.s);
                 } else {
                     ssm.spec_state_seq = f.state_seq;
                     f.state_seq = .{ .ctx = null };
@@ -2900,7 +2901,7 @@ pub fn gatedDeltaNetProjected(
                 _ = mlx.mlx_array_free(ssm.conv_state);
                 ssm.conv_state = .{ .ctx = null };
                 if (ssm.conv_fixed[0] != null) {
-                    ssm.conv_state = try ssm_cache.storeFixedPair(&ssm.conv_fixed, &ssm.conv_turn, f.conv_state, @intCast(mlx.mlx_array_size(f.conv_state)), self.s);
+                    ssm.conv_state = try fixed_ring.storeFixedPair(&ssm.conv_fixed, &ssm.conv_turn, f.conv_state, @intCast(mlx.mlx_array_size(f.conv_state)), self.s);
                 } else {
                     ssm.conv_state = f.conv_state;
                     f.conv_state = .{ .ctx = null };
@@ -2908,7 +2909,7 @@ pub fn gatedDeltaNetProjected(
                 _ = mlx.mlx_array_free(ssm.ssm_state);
                 ssm.ssm_state = .{ .ctx = null };
                 if (ssm.ssm_fixed[0] != null) {
-                    ssm.ssm_state = try ssm_cache.storeFixedPair(&ssm.ssm_fixed, &ssm.ssm_turn, f.ssm_state, @intCast(mlx.mlx_array_size(f.ssm_state)), self.s);
+                    ssm.ssm_state = try fixed_ring.storeFixedPair(&ssm.ssm_fixed, &ssm.ssm_turn, f.ssm_state, @intCast(mlx.mlx_array_size(f.ssm_state)), self.s);
                 } else {
                     ssm.ssm_state = f.ssm_state;
                     f.ssm_state = .{ .ctx = null };
@@ -2928,7 +2929,7 @@ pub fn gatedDeltaNetProjected(
                 _ = mlx.mlx_array_free(ssm.conv_state);
                 ssm.conv_state = .{ .ctx = null };
                 if (ssm.conv_fixed[0] != null) {
-                    ssm.conv_state = try ssm_cache.storeFixedPair(&ssm.conv_fixed, &ssm.conv_turn, f.conv_state, @intCast(mlx.mlx_array_size(f.conv_state)), self.s);
+                    ssm.conv_state = try fixed_ring.storeFixedPair(&ssm.conv_fixed, &ssm.conv_turn, f.conv_state, @intCast(mlx.mlx_array_size(f.conv_state)), self.s);
                 } else {
                     ssm.conv_state = f.conv_state;
                     f.conv_state = .{ .ctx = null };
@@ -2937,7 +2938,7 @@ pub fn gatedDeltaNetProjected(
                 ssm.ssm_state = .{ .ctx = null };
                 ssm.spec_replay.deinit();
                 if (ssm.ssm_fixed[0] != null) {
-                    ssm.ssm_state = try ssm_cache.storeFixedPair(&ssm.ssm_fixed, &ssm.ssm_turn, f.ssm_state, @intCast(mlx.mlx_array_size(f.ssm_state)), self.s);
+                    ssm.ssm_state = try fixed_ring.storeFixedPair(&ssm.ssm_fixed, &ssm.ssm_turn, f.ssm_state, @intCast(mlx.mlx_array_size(f.ssm_state)), self.s);
                 } else {
                     ssm.ssm_state = f.ssm_state;
                     f.ssm_state = .{ .ctx = null };
@@ -2956,7 +2957,7 @@ pub fn gatedDeltaNetProjected(
                 if (ssm.spec_conv_input.ctx != null) _ = mlx.mlx_array_free(ssm.spec_conv_input);
                 ssm.spec_conv_input = .{ .ctx = null };
                 if (ssm.spec_conv_fixed != null) {
-                    ssm.spec_conv_input = try ssm_cache.storeFixed(&ssm.spec_conv_fixed, f.conv_input, @intCast(mlx.mlx_array_size(f.conv_input)), self.s);
+                    ssm.spec_conv_input = try fixed_ring.storeFixed(&ssm.spec_conv_fixed, f.conv_input, @intCast(mlx.mlx_array_size(f.conv_input)), self.s);
                 } else {
                     ssm.spec_conv_input = f.conv_input;
                     f.conv_input = .{ .ctx = null };
@@ -2965,7 +2966,7 @@ pub fn gatedDeltaNetProjected(
                 ssm.spec_state_seq = .{ .ctx = null };
                 ssm.spec_replay.deinit();
                 if (ab_packed and ssm.spec_ab_fixed != null) {
-                    const ab_view = try ssm_cache.storeFixed(&ssm.spec_ab_fixed, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), self.s);
+                    const ab_view = try fixed_ring.storeFixed(&ssm.spec_ab_fixed, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), self.s);
                     defer _ = mlx.mlx_array_free(ab_view);
                     var fixed_inputs = inputs;
                     fixed_inputs.a = ab_view;
@@ -2975,9 +2976,9 @@ pub fn gatedDeltaNetProjected(
                     try ssm.spec_replay.hold(pre_state, geo, fixed_inputs);
                 } else if (!ab_packed and (ssm.spec_a_fixed != null or ssm.spec_ab_fixed != null) and ssm.spec_b_fixed != null) {
                     const a_slot = if (ssm.spec_a_fixed != null) &ssm.spec_a_fixed else &ssm.spec_ab_fixed;
-                    const a_view = try ssm_cache.storeFixed(a_slot, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), self.s);
+                    const a_view = try fixed_ring.storeFixed(a_slot, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), self.s);
                     defer _ = mlx.mlx_array_free(a_view);
-                    const b_view = try ssm_cache.storeFixed(&ssm.spec_b_fixed, inputs.b, @intCast(mlx.mlx_array_size(inputs.b)), self.s);
+                    const b_view = try fixed_ring.storeFixed(&ssm.spec_b_fixed, inputs.b, @intCast(mlx.mlx_array_size(inputs.b)), self.s);
                     defer _ = mlx.mlx_array_free(b_view);
                     var fixed_inputs = inputs;
                     fixed_inputs.a = a_view;
@@ -2993,7 +2994,7 @@ pub fn gatedDeltaNetProjected(
                 _ = mlx.mlx_array_free(ssm.conv_state);
                 ssm.conv_state = .{ .ctx = null };
                 if (ssm.conv_fixed[0] != null) {
-                    ssm.conv_state = try ssm_cache.storeFixedPair(&ssm.conv_fixed, &ssm.conv_turn, f.conv_state, @intCast(mlx.mlx_array_size(f.conv_state)), self.s);
+                    ssm.conv_state = try fixed_ring.storeFixedPair(&ssm.conv_fixed, &ssm.conv_turn, f.conv_state, @intCast(mlx.mlx_array_size(f.conv_state)), self.s);
                 } else {
                     ssm.conv_state = f.conv_state;
                     f.conv_state = .{ .ctx = null };
@@ -3001,7 +3002,7 @@ pub fn gatedDeltaNetProjected(
                 if (ssm.ssm_state.ctx != null) _ = mlx.mlx_array_free(ssm.ssm_state);
                 ssm.ssm_state = .{ .ctx = null };
                 if (ssm.ssm_fixed[0] != null) {
-                    ssm.ssm_state = try ssm_cache.storeFixedPair(&ssm.ssm_fixed, &ssm.ssm_turn, f.ssm_state, @intCast(mlx.mlx_array_size(f.ssm_state)), self.s);
+                    ssm.ssm_state = try fixed_ring.storeFixedPair(&ssm.ssm_fixed, &ssm.ssm_turn, f.ssm_state, @intCast(mlx.mlx_array_size(f.ssm_state)), self.s);
                 } else {
                     ssm.ssm_state = f.ssm_state;
                     f.ssm_state = .{ .ctx = null };
@@ -3034,7 +3035,7 @@ pub fn gatedDeltaNetProjected(
             ssm.spec_conv_input = .{ .ctx = null };
             if (ssm.spec_conv_fixed != null) {
                 defer _ = mlx.mlx_array_free(conv_input);
-                ssm.spec_conv_input = try ssm_cache.storeFixed(&ssm.spec_conv_fixed, conv_input, @intCast(mlx.mlx_array_size(conv_input)), self.s);
+                ssm.spec_conv_input = try fixed_ring.storeFixed(&ssm.spec_conv_fixed, conv_input, @intCast(mlx.mlx_array_size(conv_input)), self.s);
             } else {
                 // The state holds the capture from here: a failure below leaves it the state's to release.
                 ssm.spec_conv_input = conv_input;
@@ -3043,7 +3044,7 @@ pub fn gatedDeltaNetProjected(
             ssm.spec_state_seq = .{ .ctx = null };
             ssm.spec_replay.deinit();
             if (ab_packed and ssm.spec_ab_fixed != null) {
-                const ab_view = try ssm_cache.storeFixed(&ssm.spec_ab_fixed, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), self.s);
+                const ab_view = try fixed_ring.storeFixed(&ssm.spec_ab_fixed, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), self.s);
                 defer _ = mlx.mlx_array_free(ab_view);
                 var fixed_inputs = inputs;
                 fixed_inputs.a = ab_view;
@@ -3053,9 +3054,9 @@ pub fn gatedDeltaNetProjected(
                 try ssm.spec_replay.hold(pre_state, geo, fixed_inputs);
             } else if (!ab_packed and (ssm.spec_a_fixed != null or ssm.spec_ab_fixed != null) and ssm.spec_b_fixed != null) {
                 const a_slot = if (ssm.spec_a_fixed != null) &ssm.spec_a_fixed else &ssm.spec_ab_fixed;
-                const a_view = try ssm_cache.storeFixed(a_slot, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), self.s);
+                const a_view = try fixed_ring.storeFixed(a_slot, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), self.s);
                 defer _ = mlx.mlx_array_free(a_view);
-                const b_view = try ssm_cache.storeFixed(&ssm.spec_b_fixed, inputs.b, @intCast(mlx.mlx_array_size(inputs.b)), self.s);
+                const b_view = try fixed_ring.storeFixed(&ssm.spec_b_fixed, inputs.b, @intCast(mlx.mlx_array_size(inputs.b)), self.s);
                 defer _ = mlx.mlx_array_free(b_view);
                 var fixed_inputs = inputs;
                 fixed_inputs.a = a_view;
@@ -3072,7 +3073,7 @@ pub fn gatedDeltaNetProjected(
         _ = mlx.mlx_array_free(ssm.conv_state);
         ssm.conv_state = .{ .ctx = null };
         if (ssm.conv_fixed[0] != null) {
-            ssm.conv_state = try ssm_cache.storeFixedPair(&ssm.conv_fixed, &ssm.conv_turn, r.conv_state, @intCast(mlx.mlx_array_size(r.conv_state)), self.s);
+            ssm.conv_state = try fixed_ring.storeFixedPair(&ssm.conv_fixed, &ssm.conv_turn, r.conv_state, @intCast(mlx.mlx_array_size(r.conv_state)), self.s);
         } else {
             ssm.conv_state = r.conv_state;
             r.conv_state = .{ .ctx = null };
@@ -3081,7 +3082,7 @@ pub fn gatedDeltaNetProjected(
         ssm.ssm_state = .{ .ctx = null };
         if (!self.spec_capture_ssm) ssm.spec_replay.deinit();
         if (ssm.ssm_fixed[0] != null) {
-            ssm.ssm_state = try ssm_cache.storeFixedPair(&ssm.ssm_fixed, &ssm.ssm_turn, r.ssm_state, @intCast(mlx.mlx_array_size(r.ssm_state)), self.s);
+            ssm.ssm_state = try fixed_ring.storeFixedPair(&ssm.ssm_fixed, &ssm.ssm_turn, r.ssm_state, @intCast(mlx.mlx_array_size(r.ssm_state)), self.s);
         } else {
             ssm.ssm_state = r.ssm_state;
             r.ssm_state = .{ .ctx = null };
@@ -3161,7 +3162,7 @@ pub fn gatedDeltaNetProjected(
             ssm.spec_conv_input = .{ .ctx = null };
             if (ssm.spec_conv_fixed != null) {
                 defer _ = mlx.mlx_array_free(conv_input);
-                ssm.spec_conv_input = try ssm_cache.storeFixed(&ssm.spec_conv_fixed, conv_input, @intCast(mlx.mlx_array_size(conv_input)), self.s);
+                ssm.spec_conv_input = try fixed_ring.storeFixed(&ssm.spec_conv_fixed, conv_input, @intCast(mlx.mlx_array_size(conv_input)), self.s);
             } else {
                 ssm.spec_conv_input = conv_input;
             }
@@ -3187,7 +3188,7 @@ pub fn gatedDeltaNetProjected(
         if (ssm.conv_state.ctx != null) _ = mlx.mlx_array_free(ssm.conv_state);
         ssm.conv_state = .{ .ctx = null };
         if (ssm.conv_fixed[0] != null) {
-            ssm.conv_state = try ssm_cache.storeFixedPair(&ssm.conv_fixed, &ssm.conv_turn, pre.conv_state, @intCast(mlx.mlx_array_size(pre.conv_state)), self.s);
+            ssm.conv_state = try fixed_ring.storeFixedPair(&ssm.conv_fixed, &ssm.conv_turn, pre.conv_state, @intCast(mlx.mlx_array_size(pre.conv_state)), self.s);
             _ = mlx.mlx_array_free(pre.conv_state);
         } else {
             ssm.conv_state = pre.conv_state;
@@ -3399,7 +3400,7 @@ pub fn gatedDeltaNetProjected(
         ssm.spec_replay.deinit();
         if (ssm.spec_state_fixed != null) {
             defer _ = mlx.mlx_array_free(state_seq);
-            ssm.spec_state_seq = try ssm_cache.storeFixed(&ssm.spec_state_fixed, state_seq, @intCast(mlx.mlx_array_size(state_seq)), self.s);
+            ssm.spec_state_seq = try fixed_ring.storeFixed(&ssm.spec_state_fixed, state_seq, @intCast(mlx.mlx_array_size(state_seq)), self.s);
         } else {
             ssm.spec_state_seq = state_seq;
         }
@@ -3413,7 +3414,7 @@ pub fn gatedDeltaNetProjected(
         ssm.ssm_state = .{ .ctx = null };
         if (ssm.ssm_fixed[0] != null) {
             defer _ = mlx.mlx_array_free(final_state);
-            ssm.ssm_state = try ssm_cache.storeFixedPair(&ssm.ssm_fixed, &ssm.ssm_turn, final_state, @intCast(mlx.mlx_array_size(final_state)), self.s);
+            ssm.ssm_state = try fixed_ring.storeFixedPair(&ssm.ssm_fixed, &ssm.ssm_turn, final_state, @intCast(mlx.mlx_array_size(final_state)), self.s);
         } else {
             ssm.ssm_state = final_state;
         }
@@ -3464,7 +3465,7 @@ pub fn gatedDeltaNetProjected(
             ssm.spec_replay.deinit();
             if (ssm.ssm_fixed[0] != null) {
                 defer _ = mlx.mlx_array_free(new_state);
-                ssm.ssm_state = try ssm_cache.storeFixedPair(&ssm.ssm_fixed, &ssm.ssm_turn, new_state, @intCast(mlx.mlx_array_size(new_state)), self.s);
+                ssm.ssm_state = try fixed_ring.storeFixedPair(&ssm.ssm_fixed, &ssm.ssm_turn, new_state, @intCast(mlx.mlx_array_size(new_state)), self.s);
             } else {
                 ssm.ssm_state = new_state;
             }
@@ -3570,7 +3571,7 @@ pub fn conv1dWithCache(
         if (ssm.conv_fixed[0] != null) {
             if (ssm.conv_state.ctx != null) _ = mlx.mlx_array_free(ssm.conv_state);
             ssm.conv_state = .{ .ctx = null };
-            ssm.conv_state = try ssm_cache.storeFixedPair(&ssm.conv_fixed, &ssm.conv_turn, new_conv_state, @intCast(mlx.mlx_array_size(new_conv_state)), self.s);
+            ssm.conv_state = try fixed_ring.storeFixedPair(&ssm.conv_fixed, &ssm.conv_turn, new_conv_state, @intCast(mlx.mlx_array_size(new_conv_state)), self.s);
             _ = mlx.mlx_array_free(new_conv_state);
         } else {
             if (compactConvStateEnabled() and t_rows >= PREFILL_EVAL_MIN_SEQ) {
@@ -3592,7 +3593,7 @@ pub fn conv1dWithCache(
         if (ssm.spec_conv_input.ctx != null) _ = mlx.mlx_array_free(ssm.spec_conv_input);
         ssm.spec_conv_input = .{ .ctx = null };
         if (ssm.spec_conv_fixed != null) {
-            ssm.spec_conv_input = try ssm_cache.storeFixed(&ssm.spec_conv_fixed, conv_input, @intCast(mlx.mlx_array_size(conv_input)), self.s);
+            ssm.spec_conv_input = try fixed_ring.storeFixed(&ssm.spec_conv_fixed, conv_input, @intCast(mlx.mlx_array_size(conv_input)), self.s);
         } else {
             ssm.spec_conv_input = mlx.mlx_array_new();
             _ = mlx.mlx_array_set(&ssm.spec_conv_input, conv_input);
