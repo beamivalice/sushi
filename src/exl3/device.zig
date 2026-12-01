@@ -426,7 +426,7 @@ test "device: a test's profile answers until its scope ends, and scopes nest" {
 test "device: on a box with a GPU the process's profile holds the generation of its name and the OS it runs" {
     var buf: [64]u8 = undefined;
     const name = archName(&buf);
-    if (name.len == 0) return error.SkipZigTest;
+    if (name.len == 0 or systemGpuVirtual()) return error.SkipZigTest;
     const p = current();
     try testing.expectEqual(parseArch(name).generation, p.generation);
     try testing.expect(p.generation >= 13);
