@@ -496,7 +496,7 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, chunk_max: usize,
     p.* = .{
         .gpa = gpa,
         .reach = reach,
-        .joined = if (joined > 1) @min(joined, 16) else 0,
+        .joined = if (joined > 1) @min(joined, @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX))) else 0,
     };
     errdefer p.deinit();
 
@@ -631,7 +631,8 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, chunk_max: usize,
 
         const max_p0 = reach -| 1;
         const pend_p0 = pendPos(max_p0, max_r);
-        const nrows_list = [_]usize{ 2, p.joined };
+        const max_plain = @min(p.joined, 16);
+        const nrows_list = [_]usize{ 2, max_plain };
         for (nrows_list, 0..) |nrows, ni| {
             if (ni > 0 and nrows == nrows_list[0]) continue;
             var groups: [16]u32 = @splat(1);
@@ -645,7 +646,7 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, chunk_max: usize,
                 .route_spec = m.route_spec,
             });
             probes += 1;
-            if (nrows == p.joined) {
+            if (nrows == max_plain) {
                 if (m.lazy_head) {
                     try measureProbe(m, p, .{
                         .phase = .joined,
@@ -1370,7 +1371,7 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     d.add("manifest scope", &in.manifest_key.scope);
     d.add("manifest build", &in.manifest_key.build);
     d.addInt("reach", in.reach);
-    d.addInt("joined", if (in.joined > 1) @min(in.joined, 16) else 0);
+    d.addInt("joined", if (in.joined > 1) @min(in.joined, @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX))) else 0);
     d.addInt("chunk max", in.chunk_max);
     d.addInt("lazy head", @intFromBool(in.lazy_head));
     d.addInt("route spec", @intFromBool(in.route_spec));
@@ -1511,7 +1512,7 @@ pub fn restoreFromEnvelope(
     p.* = .{
         .gpa = gpa,
         .reach = reach,
-        .joined = if (joined > 1) @min(joined, 16) else 0,
+        .joined = if (joined > 1) @min(joined, @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX))) else 0,
         .narrow = .{ .scratch = env.narrow.scratch, .host = env.narrow.host },
         .encode = .{ .scratch = env.encode.scratch, .host = env.encode.host },
         .envelope_key = env.key,

@@ -1310,12 +1310,12 @@ pub fn transformRowsSource(a: std.mem.Allocator, base: []const u8, is_nax: bool,
     s = try replaceOptAlloc(a, s, "static_assert(GROUPS == 1, \"a launch that reads partials has one bank\");", "");
 
     if (is_nax) {
-        s = try replaceOnceAlloc(a, s, "constexpr uint PART_F = uint(ROWS) * KPARTS * 128u;", "constexpr uint PART_F = uint(ROW_CAP) * KPARTS * 128u;");
+        s = try replaceOnceAlloc(a, s, "constexpr uint PART_F = (uint(ROWS) > 16u ? 16u : uint(ROWS)) * KPARTS * 128u;", "constexpr uint PART_F = (uint(ROW_CAP) > 16u ? 16u : uint(ROW_CAP)) * KPARTS * 128u;");
         s = try replaceOnceAlloc(a, s, "rows_wfrag<N, R32, SW>(wp, lane)", "rows_wfrag<N>(wp, lane, uint(R32), uint(SW))");
         s = try replaceOnceAlloc(a, s, "rows_wfrag<N, R32, SW>(wp + PACKED_W, lane)", "rows_wfrag<N>(wp + PACKED_W, lane, uint(R32), uint(SW))");
-        s = try replaceOnceAlloc(a, s, "if constexpr (FOLD || KPARTS > 1u) tgm[", "if (FOLD != 0 || KPARTS > 1u) tgm[");
-        s = try replaceOnceAlloc(a, s, "if constexpr (FOLD) {", "if (FOLD != 0) {");
-        s = try replaceOnceAlloc(a, s, "} else if constexpr (KPARTS > 1u) {", "} else if (KPARTS > 1u) {");
+        s = try replaceAllAlloc(a, s, "if constexpr (FOLD || KPARTS > 1u) tgm[", "if (FOLD != 0 || KPARTS > 1u) tgm[");
+        s = try replaceAllAlloc(a, s, "if constexpr (FOLD) {", "if (FOLD != 0) {");
+        s = try replaceAllAlloc(a, s, "} else if constexpr (KPARTS > 1u) {", "} else if (KPARTS > 1u) {");
     } else {
         s = try replaceOnceAlloc(a, s, "constexpr uint PART_F = uint(ROWS) * KPARTS * TGT * 16u;", "constexpr uint PART_F = uint(ROW_CAP) * KPARTS * TGT * 16u;");
         s = try replaceOnceAlloc(a, s, "float acc[ROWS][2][2] = {};", "float acc[ROW_CAP][2][2] = {};");
@@ -1327,6 +1327,7 @@ pub fn transformRowsSource(a: std.mem.Allocator, base: []const u8, is_nax: bool,
     }
 
     if (is_counted) {
+        s = try replaceOptAlloc(a, s, "static_assert(ROWS > 16 || PART_F >= uint(ROWS) * 128u, \"the finish sums a block's rows in tgm\");", "static_assert(PART_F >= 128u, \"tgm holds at least one block\");");
         s = try replaceOptAlloc(a, s, "static_assert(PART_F >= uint(ROWS) * 128u, \"the finish sums a block's rows in tgm\");", "static_assert(PART_F >= 128u, \"tgm holds at least one block\");");
         s = try replaceOptAlloc(a, s, "static_assert(GROUPS == 2, \"a pair is two banks\");", "");
         // Replace COUNTED_SUM block (handles both plain PB=y and pair PB=(y0 + ...))

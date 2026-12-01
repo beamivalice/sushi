@@ -699,7 +699,8 @@ fn resolveSingleRate(
                 break :blk if (rows <= 4) 4 else 8;
             }
             const kph = common.findIntTarg(targs, "KPH") orelse return false;
-            if (rows < 1 or rows > 16) return false;
+            if (rows < 1 or rows > 32) return false;
+            if (rows > 16) break :blk 32;
             if (kph == 4 and rows <= 8) break :blk 8;
             break :blk 16;
         } else blk: {

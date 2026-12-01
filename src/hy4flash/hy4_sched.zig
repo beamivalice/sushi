@@ -111,7 +111,7 @@ pub fn sampleJoinedRows(
 pub fn coolerRows(config: *const model.ModelConfig) sched.CoolerRows {
     const c = config.hy4flash;
     const exclusive_why = "its routed experts stream from SSD with fewer than 2 * top_k cached slots per layer, or its decode runs off Sushi Cooler";
-    return sched.joinedCoolerRows(.{
+    var r = sched.joinedCoolerRows(.{
         .expert_resident = config.expert_resident,
         .experts = if (c) |h| h.experts else 0,
         .top_k = if (c) |h| h.top_k else 0,
@@ -122,6 +122,9 @@ pub fn coolerRows(config: *const model.ModelConfig) sched.CoolerRows {
         .streamed_why = exclusive_why,
         .mlx_why = exclusive_why,
     });
+    const hy4_max: usize = @intCast(@import("hy4_gemv.zig").max_rows);
+    if (r.rows > hy4_max) r.rows = hy4_max;
+    return r;
 }
 
 pub fn rowCap(config: *const model.ModelConfig) ?usize {

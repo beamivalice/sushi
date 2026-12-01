@@ -953,7 +953,7 @@ test "streamed DeepSeek coolerRows joins rows when the expert cache holds at lea
     // >= 2 * top_k slots unlocks joined rows capped at min(hwJoinedRowsMax, slots / top_k) on Cooler, still refused on MLX.
     cfg.expert_cache_slots = 48;
     try std.testing.expectEqual(@min(sched.hwJoinedRowsMax(), @as(usize, 8)), coolerRows(&cfg).rows);
-    cfg.expert_cache_slots = 96;
+    cfg.expert_cache_slots = 192;
     try std.testing.expectEqual(sched.hwJoinedRowsMax(), coolerRows(&cfg).rows);
     try std.testing.expect(batches(&cfg));
     cfg.cooler.for_test = false;

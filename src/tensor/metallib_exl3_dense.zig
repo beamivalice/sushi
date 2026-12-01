@@ -402,10 +402,8 @@ fn rowsNaxFilter(vals: []const CtVal) bool {
     const cap = vals[2].int;
     const kph = vals[3].int;
     if (y_t != .float32 and y_t != out_t) return false;
-    if (kph == 1 and cap != 16) return false;
-    if (kph == 2 and cap != 16) return false;
-    if (kph == 4 and cap != 8 and cap != 16) return false;
-    return true;
+    if (kph < 4) return cap == 16 or cap == 32;
+    return cap == 8 or cap == 16 or cap == 32;
 }
 
 fn rowsNaxDynFilter(vals: []const CtVal) bool {
@@ -417,8 +415,8 @@ fn rowsNaxDynFilter(vals: []const CtVal) bool {
     const unr = vals[4].int;
     if (y_t != .float32 and y_t != out_t) return false;
     if (unr != 2) return false;
-    if (kph < 4) return cap == 16;
-    return cap == 8 or cap == 16;
+    if (kph < 4) return cap == 16 or cap == 32;
+    return cap == 8 or cap == 16 or cap == 32;
 }
 
 fn rowsNaxPendFilter(vals: []const CtVal) bool {
@@ -432,8 +430,8 @@ fn rowsNaxPendFilter(vals: []const CtVal) bool {
     if (out_t != xt) return false;
     if (y_t != .float32 and y_t != out_t) return false;
     if (unr != 2) return false;
-    if (kph < 4) return cap == 16;
-    return cap == 8 or cap == 16;
+    if (kph < 4) return cap == 16 or cap == 32;
+    return cap == 8 or cap == 16 or cap == 32;
 }
 
 fn rowsNaxThruFilter(vals: []const CtVal) bool {
@@ -443,8 +441,8 @@ fn rowsNaxThruFilter(vals: []const CtVal) bool {
     const kph = vals[n - 2].int;
     const unr = vals[n - 1].int;
     if (unr == 1 and kph != 1) return false;
-    if (kph < 4) return cap == 16;
-    return cap == 8 or cap == 16;
+    if (kph < 4) return cap == 16 or cap == 32;
+    return cap == 8 or cap == 16 or cap == 32;
 }
 
 fn rowsNaxCountedFilter(vals: []const CtVal) bool {
@@ -466,7 +464,7 @@ pub const rows_nax_specs = [_]KernelSpec{
         .params = &.{
             .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &common.floats },
             .{ .name = "Y", .kind = .io_dtype, .dtypes = &common.floats },
-            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 8, 16 } },
+            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 8, 16, 32 } },
             .{ .name = "KPH", .kind = .ct_int, .ints = &.{ 1, 2, 4 } },
             .{ .name = "UNR", .kind = .ct_int, .ints = &.{ 1, 2 } },
             common.fcInt("NHW"),
@@ -497,7 +495,7 @@ pub const rows_nax_specs = [_]KernelSpec{
         .params = &.{
             .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &common.bf_f16 },
             .{ .name = "Y", .kind = .io_dtype, .dtypes = &common.floats },
-            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 16, 32 } },
             .{ .name = "KPH", .kind = .ct_int, .ints = &.{1} },
             .{ .name = "UNR", .kind = .ct_int, .ints = &.{2} },
             common.fcInt("NHW"),
@@ -527,7 +525,7 @@ pub const rows_nax_specs = [_]KernelSpec{
         .outputs = &.{common.outSlot("y", common.par("OutT"))},
         .params = &.{
             .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &common.floats },
-            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 8, 16 } },
+            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 8, 16, 32 } },
             .{ .name = "KPH", .kind = .ct_int, .ints = &.{ 1, 2, 4 } },
             .{ .name = "UNR", .kind = .ct_int, .ints = &.{ 1, 2 } },
             common.fcInt("NHW"),
@@ -559,7 +557,7 @@ pub const rows_nax_specs = [_]KernelSpec{
         .outputs = &.{common.outSlot("y", common.par("OutT"))},
         .params = &.{
             .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &common.bf_f16 },
-            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 16, 32 } },
             .{ .name = "KPH", .kind = .ct_int, .ints = &.{1} },
             .{ .name = "UNR", .kind = .ct_int, .ints = &.{2} },
             common.fcInt("NHW"),
@@ -592,7 +590,7 @@ pub const rows_nax_specs = [_]KernelSpec{
         .params = &.{
             .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &common.bf_f16 },
             .{ .name = "Y", .kind = .io_dtype, .dtypes = &common.floats },
-            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 8, 16 } },
+            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 8, 16, 32 } },
             .{ .name = "KPH", .kind = .ct_int, .ints = &.{ 1, 2, 4 } },
             .{ .name = "UNR", .kind = .ct_int, .ints = &.{ 1, 2 } },
             common.fcInt("NHW"),
@@ -624,7 +622,7 @@ pub const rows_nax_specs = [_]KernelSpec{
             .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &common.floats },
             .{ .name = "XT", .kind = .ct_dtype, .dtypes = &common.floats },
             .{ .name = "Y", .kind = .io_dtype, .dtypes = &common.floats },
-            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 8, 16 } },
+            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 8, 16, 32 } },
             .{ .name = "KPH", .kind = .ct_int, .ints = &.{ 1, 2, 4 } },
             .{ .name = "UNR", .kind = .ct_int, .ints = &.{ 1, 2 } },
             common.fcInt("NHW"),
@@ -657,7 +655,7 @@ pub const rows_nax_specs = [_]KernelSpec{
         .params = &.{
             .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
             .{ .name = "X", .kind = .io_dtype, .dtypes = &common.bf_f32 },
-            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 8, 16 } },
+            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 8, 16, 32 } },
             .{ .name = "KPH", .kind = .ct_int, .ints = &.{ 1, 2, 4 } },
             .{ .name = "UNR", .kind = .ct_int, .ints = &.{ 1, 2 } },
             common.fcInt("NHW"),

@@ -672,7 +672,7 @@ pub const Model = struct {
     logits_turn: u1 = 0,
     pick_fixed: [2]?A = .{ null, null },
     pick_turn: u1 = 0,
-    logits_rows: c_int = cfg_mod.ring_slack,
+    logits_rows: c_int = @intCast(exl3.project_rows.NAX_ROWS_MAX),
     ids_fixed: ?A = null,
     placeholder: ?A = null,
     pass_fixed: ?*store_mod.PassFixed = null,
@@ -1889,7 +1889,7 @@ fn ropeQ(sc: *Scope, m: *const Model, x: A, freqs: A, pos: A, inverse: bool, qat
 
 /// Whether the f32 kernel sums `l` over the rows `x`: a dense weight at decode width.
 fn denseNarrow(fused: bool, l: *const Lin, x: A) bool {
-    return fused and l.stq == null and l.s.ctx == null and dim(x, 0) <= NARROW_ROWS and kernels.denseF32xFits(dim(l.w, 0), dim(l.w, 1));
+    return fused and l.stq == null and l.s.ctx == null and dim(x, 0) <= JOINED_NARROW_ROWS and kernels.denseF32xFits(dim(l.w, 0), dim(l.w, 1));
 }
 
 /// `x` (f32) through `l`: a dense weight at decode width is summed in f32 by the kernel, as the reference does after
@@ -3022,7 +3022,7 @@ fn attentionRowsJoined(sc: *Scope, m: *const Model, li: usize, h: A, segs: []con
 
     // Hoist indexer query & head-weight projections across all joined rows when any segment scores compressed keys.
     var idx_all: ?PreIdx = null;
-    if (ly.idx) |*iw| if (L <= NARROW_ROWS and iw.wq_b.stq != null and (iw.weights_proj.stq != null or denseNarrow(fus, &iw.weights_proj, h))) {
+    if (ly.idx) |*iw| if (L <= JOINED_NARROW_ROWS and iw.wq_b.stq != null and (iw.weights_proj.stq != null or denseNarrow(fus, &iw.weights_proj, h))) {
         if (any_clen) {
             const iq = try ropeQ(&attn_sc, m, try attn_sc.reshape(try iw.wq_b.apply(&attn_sc, in[0]), &.{ ci(L), ci(c.index_heads), ci(c.index_head_dim) }), m.rope_yarn.freqs, pos_all, false, .fp4_ue8m0, .float32);
             const iwts = try indexWeights(&attn_sc, fus, &iw.weights_proj, h);
@@ -3255,6 +3255,7 @@ fn attnOutGrouped(sc: *Scope, m: *const Model, li: usize, ly: *const Layer, obg:
 /// Rows up to which the per-row kernels (router GEMV, hyper-connection stage, Engram gate) serve; a wider chunk
 /// is throughput-bound and keeps the matmul chains.
 const NARROW_ROWS: usize = @intCast(cfg_mod.narrow_rows);
+const JOINED_NARROW_ROWS: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
 
 /// Whether the fused kernels serve this scope: the model allows them and the ops run on the GPU stream.
 fn fusedOn(sc: *const Scope, m: *const Model) bool {
@@ -3300,7 +3301,7 @@ fn router(sc: *Scope, m: *const Model, li: usize, h: A, img: A, mix: ?*HcMix, qu
         .resident => {},
     };
     if (fusedOn(sc, m) and c.experts <= 1024) {
-        const logits = if (rows <= NARROW_ROWS and c.dim % 8 == 0)
+        const logits = if (rows <= JOINED_NARROW_ROWS and c.dim % 8 == 0)
             try kernels.gateLogits(sc, h, ly.gate_w)
         else
             try gateLogitsWide(sc, h, ly.gate_w);
@@ -3911,7 +3912,7 @@ fn hcPre(sc: *Scope, m: *const Model, x: A, ex: ?HcPrev, cpre: A, hc: *const Hc,
     if (fusedOn(sc, m) and dim(hc.fn_w, 0) == (2 + c.hc_mult) * c.hc_mult and dim(x, 2) % 32 == 0) {
         const eps = try kernels.hcEps(sc, c.eps, c.hc_eps);
         const hw = kernels.HcWeights{ .fn_w = hc.fn_w, .scale = hc.scale, .base = hc.base };
-        if (dim(x, 0) <= NARROW_ROWS) {
+        if (dim(x, 0) <= JOINED_NARROW_ROWS) {
             if (mlx.engine.isStream(sc.s) and kernels.hcStageFastFits(x, hw) and (ex == null or (tp.on() and kernels.hcExpandProbed()))) {
                 if (ex) |e| {
                     const s = try e.prev.split(sc, m);
@@ -4637,11 +4638,12 @@ fn warmOwnRows(m: *Model, t1: u32) !void {
     var reqs: [16]Request = @splat(.{});
     defer for (&reqs) |*r| r.deinit();
     const most = m.servedJoinedRows();
-    if (most > reqs.len) return error.Dsv41RowsWidth;
+    if (most == 0) return error.Dsv41RowsWidth;
     const was = ownBegin(m);
     defer ownEnd(m, was);
     const ids = [1]u32{t1};
-    for (reqs[0..most]) |*r| {
+    const req_cap = @min(most, 16);
+    for (reqs[0..req_cap]) |*r| {
         const scope = try enterForward(m, r);
         defer scope.endForward();
         try warmBudget(m, 1);
@@ -4649,7 +4651,7 @@ fn warmOwnRows(m: *Model, t1: u32) !void {
     }
     var segs: [16]Seg = undefined;
     var seqs: [16]u64 = undefined;
-    for (2..most + 1) |n| {
+    for (2..req_cap + 1) |n| {
         for ([_]bool{ false, true }) |nax| {
             if (nax and (n <= @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) or !m.dspark_exact or !exl3.kernels.gemmNaxOn())) continue;
             for (segs[0..n], seqs[0..n], reqs[0..n]) |*sg, *seq, *r| {
@@ -6635,19 +6637,19 @@ fn prefetchJoinedEngram(m: *Model, ps: []const Pass, rows: *JoinedRows, total_ro
     if (plan_api.session.mode == .dry) return;
     const hs = &(m.hash orelse return);
     if (m.engrams.len == 0 or !m.decode_engram_ahead or ps.len <= 1 or split_every_layer or
-        m.tap != null or m.profile != null or total_rows == 0 or total_rows > NARROW_ROWS) return;
+        m.tap != null or m.profile != null or total_rows == 0 or total_rows > JOINED_NARROW_ROWS) return;
     for (m.engrams) |*e| if (e.wkv.stq == null) return;
     const cols = hs.cols();
     const n_layers = hs.n_layers;
     if (n_layers != m.engrams.len or cols > engram.MAX_COLS) return;
-    var all_ids_buf: [NARROW_ROWS * cfg_mod.max_engram * engram.MAX_COLS]u32 = undefined;
+    var all_ids_buf: [JOINED_NARROW_ROWS * cfg_mod.max_engram * engram.MAX_COLS]u32 = undefined;
     const all_ids = all_ids_buf[0 .. total_rows * n_layers * cols];
     var off: usize = 0;
     for (ps) |p| {
         @memcpy(all_ids[off..][0..p.rows.len], p.rows);
         off += p.rows.len;
     }
-    var mine_buf: [NARROW_ROWS * engram.MAX_COLS]u32 = undefined;
+    var mine_buf: [JOINED_NARROW_ROWS * engram.MAX_COLS]u32 = undefined;
     var all_cached = true;
     for (m.engrams, 0..) |*e, ei| {
         const cache = e.table.cache orelse {
@@ -6710,7 +6712,7 @@ fn joinedEngram(sc: *Scope, m: *Model, ps: []const Pass, rows: *JoinedRows, li: 
             if (mlx.engine.isStream(m.s)) try mlx.engine.submit();
             break :blk try e.table.gatherAs(sc.a, ids, m.act, m.s);
         };
-        if (m.pass_fixed) |pf| if (total_tokens <= NARROW_ROWS and pf.engram_rows[ei] != null) {
+        if (m.pass_fixed) |pf| if (total_tokens <= JOINED_NARROW_ROWS and pf.engram_rows[ei] != null) {
             defer _ = mlx.mlx_array_free(raw_eng);
             rows.engram_rows[ei] = try store_mod.storeFixed(&pf.engram_rows[ei], raw_eng, pf.engram_cap, m.s);
         } else {
@@ -6786,7 +6788,7 @@ fn passLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Joine
     for (undos[0..n_undo]) |*un| try un.restore();
     for (ps) |*p| p.sh.clearUnpackedAll();
     rows.deinitArrays();
-    if (m.pass_fixed != null and total_rows <= NARROW_ROWS) {
+    if (m.pass_fixed != null and total_rows <= JOINED_NARROW_ROWS) {
         const ex_take = exact;
         exact = none;
         try adoptFixedStream(m, &rows.x_turn, &rows.cpre_turn, &rows.x, &rows.pre, ex_take, handle(u.pre), stateStream(m));
@@ -6847,7 +6849,7 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
         try captureJoinedTargets(&sc, m, ps, segs, li, x, &ev);
     }
     const out = try block(&sc, m, ps[0].st, li, x, pre, 0, joined, SPAN, null, segs);
-    if (m.pass_fixed != null and dim(out.x, 0) <= NARROW_ROWS) {
+    if (m.pass_fixed != null and dim(out.x, 0) <= JOINED_NARROW_ROWS) {
         try adoptFixedStream(m, &rows.x_turn, &rows.cpre_turn, &rows.x, &rows.pre, out.x, out.pre, sc.s);
         rows.unresolved = joined.spec;
         joined.spec = null;
@@ -7433,7 +7435,7 @@ pub fn draftBatch(
         rows_usize[i] = b;
         total_b += b;
     }
-    if (total_b == 0 or total_b > cap or total_b > 16) return error.Dsv41RowsWidth;
+    if (total_b == 0 or total_b > cap or total_b > 32) return error.Dsv41RowsWidth;
 
     const gpa = m.gpa;
     const saved_profile = m.profile;
@@ -7454,8 +7456,8 @@ pub fn draftBatch(
     var sc = m.scope();
     defer sc.deinit();
 
-    var in_ids: [16]i32 = undefined;
-    var pos_host: [16]i32 = undefined;
+    var in_ids: [32]i32 = undefined;
+    var pos_host: [32]i32 = undefined;
     var off: usize = 0;
     for (reqs, t1s, widths) |req, t1, b| {
         const p0 = req.state.?.n;
@@ -7503,9 +7505,9 @@ pub fn draftBatch(
         break :blk try sc.transpose(mh_all, &.{ 1, 0 });
     } else ds.markov_head;
 
-    var picks_all: [16]A = undefined;
-    var rows_all: [16]A = undefined;
-    var confs_all: [16]A = undefined;
+    var picks_all: [32]A = undefined;
+    var rows_all: [32]A = undefined;
+    var confs_all: [32]A = undefined;
     var r0: usize = 0;
     for (t1s, widths) |t1, b| {
         const r1 = r0 + b;

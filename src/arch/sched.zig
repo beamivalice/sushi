@@ -893,7 +893,7 @@ test "row-width policy: hwJoinedRowsMax matches matrix-unit capability" {
     }
     const scope = exl3.device.forceMatrix(true);
     defer scope.end();
-    try std.testing.expectEqual(@as(usize, 16), hwJoinedRowsMax());
+    try std.testing.expectEqual(@as(usize, 32), hwJoinedRowsMax());
 }
 
 test "row-width policy: streamedRowsCap bounds streamed caches across edge cases" {

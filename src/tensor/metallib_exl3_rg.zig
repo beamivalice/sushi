@@ -314,15 +314,16 @@ fn srcFzSnaxStage(comptime is_down: bool, comptime group: u32, comptime a_pair1:
             s = try common.replaceOnceAlloc(a, s, "static_assert(UNR == 1 || UNR == 2, \"unrolled walk is 1 or 2 k-tiles\");", "");
             s = try common.replaceOnceAlloc(a, s, "constexpr uint OT = uint(ODIM) / TILE;", "const uint OT = uint(ODIM) / TILE;");
             s = try common.replaceOnceAlloc(a, s, "constexpr uint KT = uint(IDIM) / uint(NSPLIT) / TILE;", "const uint KT = uint(IDIM) / uint(NSPLIT) / TILE;");
-            s = try common.replaceOnceAlloc(a, s, "constexpr uint PART_F = uint(ROWS) * KPARTS * 128u;", "constexpr uint PART_F = 16u * KPARTS * 128u;");
+            s = try common.replaceOnceAlloc(a, s, "constexpr uint PART_F = (uint(ROWS) > 16u ? 16u : uint(ROWS)) * KPARTS * 128u;", "constexpr uint PART_F = 16u * KPARTS * 128u;");
             s = try common.replaceOnceAlloc(a, s, "threadgroup float tgm[(FOLD || KPARTS > 1u) ? PART_F : 1u];", "threadgroup float tgm[1u];");
             s = try common.replaceOnceAlloc(a, s, "rows_wfrag<N, R32, SW>(wp, lane)", "rows_wfrag<N>(wp, lane, uint(R32), uint(SW))");
             s = try common.replaceOnceAlloc(a, s, "rows_wfrag<N, R32, SW>(wp + PACKED_W, lane)", "rows_wfrag<N>(wp + PACKED_W, lane, uint(R32), uint(SW))");
             s = try common.replaceOnceAlloc(a, s, "nfrag wf[UNR][2];", "nfrag wf[2][2];");
             s = try common.replaceAllAlloc(a, s, "#pragma clang loop unroll(full)\n  for (uint u = 0u; u < uint(UNR); u++) {", "#pragma clang loop unroll(full)\n  for (uint u = 0u; u < 2u; u++) { if (u >= uint(UNR)) break;");
-            s = try common.replaceOnceAlloc(a, s, "if constexpr (FOLD || KPARTS > 1u) tgm[", "if constexpr (false) tgm[");
-            s = try common.replaceOnceAlloc(a, s, "if constexpr (FOLD) {", "if constexpr (false) {");
-            s = try common.replaceOnceAlloc(a, s, "} else if constexpr (KPARTS > 1u) {", "} else if constexpr (false) {");
+            s = try common.replaceOptAlloc(a, s, "if (pass > 0u && (FOLD || KPARTS > 1u))", "if constexpr (false)");
+            s = try common.replaceAllAlloc(a, s, "if constexpr (FOLD || KPARTS > 1u) tgm[", "if constexpr (false) tgm[");
+            s = try common.replaceAllAlloc(a, s, "if constexpr (FOLD) {", "if constexpr (false) {");
+            s = try common.replaceAllAlloc(a, s, "} else if constexpr (KPARTS > 1u) {", "} else if constexpr (false) {");
             s = try common.replaceAllAlloc(a, s, "uint(KPH)", "1u");
             s = try common.replaceOptAlloc(a, s, "KPH", "1");
             const tr_fc = try common.fcSingleRateNhw(a, s);
@@ -480,7 +481,7 @@ fn srcFoldTrellis(comptime mixed: bool, comptime kind: common.RgKind, comptime w
             tr_body = try common.replaceOptAlloc(a, tr_body, "KPH", "1");
             tr_body = try common.replaceAllAlloc(a, tr_body, "uint(UNR)", "2u");
             tr_body = try common.replaceAllAlloc(a, tr_body, "UNR", "2");
-            tr_body = try common.replaceOnceAlloc(a, tr_body, "uint(ROW_CAP)", "16u");
+            tr_body = try common.replaceAllAlloc(a, tr_body, "uint(ROW_CAP)", "16u");
             const tr_fc = try common.fcSingleRateNhw(a, tr_body);
 
             const b_full: []const u8 = if (!is_down and with_logit) blk: {

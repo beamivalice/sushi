@@ -28,7 +28,7 @@ pub const nil_slot: Slot = @splat(none);
 /// Point slots a state owns: a live record's points (`dsv41_prefix.live_point_cap`) and a prefill's
 /// (`dsv41_prefix.checkpoint_cap`), at one row and on a seat alike.
 pub const point_slots: usize = 12;
-pub const narrow_cap: usize = cfg_mod.verify_rows;
+pub const narrow_cap: usize = @max(cfg_mod.verify_rows, @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX)));
 
 /// Rows appended one chunk at a time, in a buffer made at the rows its request ends at, or for a store no request has
 /// bound, grown by `rows_grow_div`'s fraction.

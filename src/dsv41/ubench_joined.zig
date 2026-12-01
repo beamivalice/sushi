@@ -502,7 +502,7 @@ fn parseShape(v: []const u8) !struct { n: usize, w: usize } {
     const x = std.mem.indexOfScalar(u8, v, 'x') orelse return error.BadOpt;
     const n = try std.fmt.parseUnsigned(usize, v[0..x], 10);
     const w = try std.fmt.parseUnsigned(usize, v[x + 1 ..], 10);
-    if (n == 0 or w == 0 or n * w > 16) return error.Dsv41RowsWidth;
+    if (n == 0 or w == 0 or n * w > 32) return error.Dsv41RowsWidth;
     return .{ .n = n, .w = w };
 }
 

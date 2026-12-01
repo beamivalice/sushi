@@ -6,7 +6,7 @@ const spec_cost_gate = @import("spec_cost_gate.zig");
 const dflash_policy = @import("dflash_policy.zig");
 
 /// Maximum concurrent joined decode rows supported by grouped speculation (`NAX_ROWS_MAX`).
-pub const max_rows: usize = 16;
+pub const max_rows: usize = 32;
 
 /// Why a drafting-enabled slot ran as a plain 1-row slot in a grouped tick.
 pub const PlainReason = enum { none, gate, cap, gain, ineligible };

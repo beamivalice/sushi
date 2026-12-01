@@ -623,7 +623,7 @@ test "exl3 trunk: a 9- to 16-row spec verify keeps each row's decode tick bytes,
         }
     }.f;
     // Serial decode ticks: one row each, the stacked launch and the plain one.
-    var alone: [16][3]mlx.mlx_array = undefined;
+    var alone: [@intCast(project_rows.NAX_ROWS_MAX)][3]mlx.mlx_array = undefined;
     for (0..max) |r| {
         const xr = try rowsOf(s, xs, r, r + 1, &pool);
         alone[r][0] = try matmul(s, xr, t.w, t.s, t.b, dec, false);

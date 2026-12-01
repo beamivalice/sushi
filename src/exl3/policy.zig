@@ -11,9 +11,9 @@ pub const DECODE_ROWS_MAX: usize = 16;
 /// Maximum rows a single SIMD multi-row dense projection serves.
 pub const PROJECT_ROWS_MAX: c_int = 8;
 /// Maximum rows a single NAX 16-row MMA tile serves on the same sums.
-pub const NAX_ROWS_MAX: c_int = 16;
+pub const NAX_ROWS_MAX: c_int = 32;
 /// Maximum rows served by the gated shared-expert rider chain.
-pub const GATED_FOLD_MAX_ROWS: c_int = NAX_ROWS_MAX;
+pub const GATED_FOLD_MAX_ROWS: c_int = 16;
 /// Maximum top-k per row held by the finish-reduce threadgroup (one simdgroup per slot).
 pub const REDUCE_MAX_TOPK: c_int = 32;
 /// Default member bucket for expert-grouped multi-row decode (pairs keep two output tiles per TG).
@@ -728,9 +728,9 @@ test "exl3 policy: shared NAX guards, splits, row spans, OS floor, QA withhold, 
     const g_512: Geometry = .{ .hidden = 5120, .inter = 512, .topk = 8 };
     const g_384: Geometry = .{ .hidden = 5120, .inter = 384, .topk = 8 };
 
-    // Rows boundary: 3..16 active on M5 NAX for TP1/TP2/512; 1, 2, 17 off; TP4 (576%128!=0) and 384 (<512) always off.
-    for ([_]c_int{ 1, 2, 3, 4, 8, 9, 16, 17 }) |rows| {
-        const in_band = rows >= 3 and rows <= 16;
+    // Rows boundary: 3..32 active on M5 NAX for TP1/TP2/512; 1, 2, 33 off; TP4 (576%128!=0) and 384 (<512) always off.
+    for ([_]c_int{ 1, 2, 3, 4, 8, 9, 16, 32, 33 }) |rows| {
+        const in_band = rows >= 3 and rows <= 32;
         try t.expectEqual(in_band, sharedNaxActive(g_tp1, rows, prof_m5_max, true, .{}));
         try t.expectEqual(in_band, sharedNaxActive(g_tp2, rows, prof_m5_ultra, true, .{}));
         try t.expectEqual(in_band, sharedNaxActive(g_512, rows, prof_m5_max, true, .{}));
@@ -918,7 +918,7 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
         const scope = device.withProfile(prof_m5_max);
         defer scope.end();
         const p = device.current();
-        try t.expectEqual(@as(c_int, 16), rowsMax(exact_wide, p, .{}));
+        try t.expectEqual(@as(c_int, 32), rowsMax(exact_wide, p, .{}));
         try t.expectEqual(@as(c_int, 8), rowsMax(exact_wide, p, .{ .gemm_nax_failed = true }));
 
         const g_5120 = rowsGeometry(5120, 1792, 4, 1, 80, exact_wide, p, null, null, .{});

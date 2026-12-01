@@ -116,10 +116,11 @@ const ROWS_CHUNK_OPEN: []const u8 =
 
 /// The fold: row r's 128 output sums, KPARTS partials each in `tgm`, through the output H128 + svh.
 const ROWS_FOLD: []const u8 =
-    \\  for (uint r = sg; r < uint(ROWS); r += SGS) {
+    \\  for (uint r_loc = sg; r_loc < r_cnt; r_loc += SGS) {
+    \\    const uint r = r_base + r_loc;
     \\    float4 v = 0.0f;
     \\    for (uint k = 0u; k < KPARTS; k++) {
-    \\      const threadgroup float *pr = tgm + (r * KPARTS + k) * 128u + lane;
+    \\      const threadgroup float *pr = tgm + (r_loc * KPARTS + k) * 128u + lane;
     \\      v += float4(pr[0], pr[32], pr[64], pr[96]);
     \\    }
     \\    v = exl3_h128(v, lane);
@@ -135,10 +136,11 @@ const ROWS_FOLD: []const u8 =
 
 /// `ROWS_FOLD` with in-register tail RoPE on each `HD`-channel head's last `RD` channels (zero DRAM roundtrip).
 const ROWS_FOLD_ROPE: []const u8 =
-    \\  for (uint r = sg; r < uint(ROWS); r += SGS) {
+    \\  for (uint r_loc = sg; r_loc < r_cnt; r_loc += SGS) {
+    \\    const uint r = r_base + r_loc;
     \\    float4 v = 0.0f;
     \\    for (uint k = 0u; k < KPARTS; k++) {
-    \\      const threadgroup float *pr = tgm + (r * KPARTS + k) * 128u + lane;
+    \\      const threadgroup float *pr = tgm + (r_loc * KPARTS + k) * 128u + lane;
     \\      v += float4(pr[0], pr[32], pr[64], pr[96]);
     \\    }
     \\    v = exl3_h128(v, lane);
@@ -283,6 +285,8 @@ pub const ROWS_BODY: [:0]const u8 =
     \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\if constexpr (FOLD) {
+    \\  const uint r_base = 0u;
+    \\  const uint r_cnt = uint(ROWS);
     \\
 ++ ROWS_FOLD ++
     \\} else {
@@ -308,7 +312,7 @@ const ROWS_NAX_BODY: [:0]const u8 =
     \\constexpr uint SGS = 4u * uint(KPH);
     \\constexpr uint KPARTS = uint(KPH);
     \\constexpr uint TGT = 8u;
-    \\constexpr uint PART_F = uint(ROWS) * KPARTS * 128u;
+    \\constexpr uint PART_F = (uint(ROWS) > 16u ? 16u : uint(ROWS)) * KPARTS * 128u;
     \\
 ++ ROWS_HEAD ++
     \\constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
@@ -316,10 +320,14 @@ const ROWS_NAX_BODY: [:0]const u8 =
     \\auto left = op.get_left_input_cooperative_tensor<half, half, float>();
     \\auto right = op.get_right_input_cooperative_tensor<half, half, float>();
     \\auto destination = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+    \\auto dest_hi = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
     \\nax_zero(destination);
+    \\if (ROWS > 16) nax_zero(dest_hi);
     \\const short2 origin = nax_origin(lane);
     \\const uint xrow = min(uint(origin.y), uint(ROWS) - 1u);
     \\const uint xrow8 = min(uint(origin.y) + 8u, uint(ROWS) - 1u);
+    \\const uint xrow16 = min(uint(origin.y) + 16u, uint(ROWS) - 1u);
+    \\const uint xrow24 = min(uint(origin.y) + 24u, uint(ROWS) - 1u);
     \\const uint lid = uint(thread_index_in_threadgroup);
     \\const uint col0 = sg & 3u;
     \\const uint kslice = sg >> 2u;
@@ -328,6 +336,8 @@ const ROWS_NAX_BODY: [:0]const u8 =
 ++ ROWS_CHUNK_OPEN ++
     \\  const threadgroup half *pl = prep + xrow * uint(CHUNK) + uint(origin.x);
     \\  const threadgroup half *pl8 = prep + xrow8 * uint(CHUNK) + uint(origin.x);
+    \\  const threadgroup half *pl16 = prep + xrow16 * uint(CHUNK) + uint(origin.x);
+    \\  const threadgroup half *pl24 = prep + xrow24 * uint(CHUNK) + uint(origin.x);
     \\  for (uint tk = c0 + (kslice + uint(KPH) - (c0 - tk0) % uint(KPH)) % uint(KPH); tk < c1; tk += uint(UNR) * uint(KPH)) {
     \\    nfrag wf[UNR][2];
     \\    #pragma clang loop unroll(full)
@@ -349,34 +359,51 @@ const ROWS_NAX_BODY: [:0]const u8 =
     \\        left[4 + c] = v8[c];
     \\      }
     \\      op.run(left, right, destination);
+    \\      if (ROWS > 16) {
+    \\        const half4 v16 = *((const threadgroup half4 *)(pl16 + (tk + u * uint(KPH) - c0) * TILE));
+    \\        const half4 v24 = ROWS > 24 ? *((const threadgroup half4 *)(pl24 + (tk + u * uint(KPH) - c0) * TILE)) : half4(0.0h);
+    \\        for (uint c = 0u; c < 4u; c++) {
+    \\          left[c] = v16[c];
+    \\          left[4 + c] = v24[c];
+    \\        }
+    \\        op.run(left, right, dest_hi);
+    \\      }
     \\    }
     \\  }
     \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\for (uint h = 0u; h < (ROWS > 8 ? 2u : 1u); h++) {
-    \\  const uint row = uint(origin.y) + 8u * h;
-    \\  if (row >= uint(ROWS)) continue;
-    \\  for (uint ct = 0u; ct < 2u; ct++) {
-    \\    for (uint c = 0u; c < 4u; c++) {
-    \\      const uint col = col0 * 32u + ct * 16u + uint(origin.x) + c;
-    \\      if constexpr (FOLD || KPARTS > 1u) tgm[(row * KPARTS + kslice) * 128u + col] = destination[ct * 8u + 4u * h + c];
-    \\      else exl3_store(y + (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, exl3_out(float(destination[ct * 8u + 4u * h + c])));
+    \\for (uint pass = 0u; pass < (ROWS > 16 ? 2u : 1u); pass++) {
+    \\  const uint r_base = pass * 16u;
+    \\  const uint r_cnt = min(uint(ROWS) - r_base, 16u);
+    \\  if (pass > 0u && (FOLD || KPARTS > 1u)) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  for (uint h = 0u; h < (r_cnt > 8u ? 2u : 1u); h++) {
+    \\    const uint r_loc = uint(origin.y) + 8u * h;
+    \\    if (r_loc >= r_cnt) continue;
+    \\    const uint row = r_base + r_loc;
+    \\    for (uint ct = 0u; ct < 2u; ct++) {
+    \\      for (uint c = 0u; c < 4u; c++) {
+    \\        const uint col = col0 * 32u + ct * 16u + uint(origin.x) + c;
+    \\        const float val = pass == 0u ? float(destination[ct * 8u + 4u * h + c]) : float(dest_hi[ct * 8u + 4u * h + c]);
+    \\        if constexpr (FOLD || KPARTS > 1u) tgm[(r_loc * KPARTS + kslice) * 128u + col] = val;
+    \\        else exl3_store(y + (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, exl3_out(val));
+    \\      }
     \\    }
     \\  }
-    \\}
-    \\if constexpr (FOLD) {
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\  const float psc = exl3_out(0.08838834764831845f);
+    \\  if constexpr (FOLD) {
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const float psc = exl3_out(0.08838834764831845f);
     \\
 ++ ROWS_FOLD ++
-    \\} else if constexpr (KPARTS > 1u) {
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\  for (uint i = lid; i < uint(ROWS) * 128u; i += SGS * 32u) {
-    \\    const uint r = i / 128u;
-    \\    const uint c = i - r * 128u;
-    \\    float sum = 0.0f;
-    \\    for (uint k = 0u; k < KPARTS; k++) sum += tgm[(r * KPARTS + k) * 128u + c];
-    \\    exl3_store(y + (size_t)(r * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + c, exl3_out(sum));
+    \\  } else if constexpr (KPARTS > 1u) {
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    for (uint i = lid; i < r_cnt * 128u; i += SGS * 32u) {
+    \\      const uint r_loc = i / 128u;
+    \\      const uint r = r_base + r_loc;
+    \\      const uint c = i - r_loc * 128u;
+    \\      float sum = 0.0f;
+    \\      for (uint k = 0u; k < KPARTS; k++) sum += tgm[(r_loc * KPARTS + k) * 128u + c];
+    \\      exl3_store(y + (size_t)(r * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + c, exl3_out(sum));
+    \\    }
     \\  }
     \\}
 ;
@@ -403,7 +430,7 @@ pub const ROWS_NAX_PREPPED_SOURCE: [:0]const u8 =
     \\constexpr uint SGS = 4u * uint(KPH);
     \\constexpr uint KPARTS = uint(KPH);
     \\constexpr uint TGT = 8u;
-    \\constexpr uint PART_F = uint(ROWS) * KPARTS * 128u;
+    \\constexpr uint PART_F = (uint(ROWS) > 16u ? 16u : uint(ROWS)) * KPARTS * 128u;
     \\
 ++ ROWS_PREPPED_HEAD ++
     \\constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
@@ -411,16 +438,22 @@ pub const ROWS_NAX_PREPPED_SOURCE: [:0]const u8 =
     \\auto left = op.get_left_input_cooperative_tensor<half, half, float>();
     \\auto right = op.get_right_input_cooperative_tensor<half, half, float>();
     \\auto destination = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+    \\auto dest_hi = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
     \\nax_zero(destination);
+    \\if (ROWS > 16) nax_zero(dest_hi);
     \\const short2 origin = nax_origin(lane);
     \\const uint xrow = min(uint(origin.y), uint(ROWS) - 1u);
     \\const uint xrow8 = min(uint(origin.y) + 8u, uint(ROWS) - 1u);
+    \\const uint xrow16 = min(uint(origin.y) + 16u, uint(ROWS) - 1u);
+    \\const uint xrow24 = min(uint(origin.y) + 24u, uint(ROWS) - 1u);
     \\const uint lid = uint(thread_index_in_threadgroup);
     \\const uint col0 = sg & 3u;
     \\const uint kslice = sg >> 2u;
     \\const device uint *wcol = (const device uint *)trellis + ((size_t)tk0 * OT + ot0 + 2u * col0) * PACKED_W;
     \\const device half *pl = (const device half *)x + (size_t)xrow * uint(IDIM) + uint(origin.x);
     \\const device half *pl8 = (const device half *)x + (size_t)xrow8 * uint(IDIM) + uint(origin.x);
+    \\const device half *pl16 = (const device half *)x + (size_t)xrow16 * uint(IDIM) + uint(origin.x);
+    \\const device half *pl24 = (const device half *)x + (size_t)xrow24 * uint(IDIM) + uint(origin.x);
     \\for (uint tk = tk0 + kslice; tk < tk0 + KT; tk += uint(UNR) * uint(KPH)) {
     \\  nfrag wf[UNR][2];
     \\  #pragma clang loop unroll(full)
@@ -442,32 +475,49 @@ pub const ROWS_NAX_PREPPED_SOURCE: [:0]const u8 =
     \\      left[4 + c] = v8[c];
     \\    }
     \\    op.run(left, right, destination);
-    \\  }
-    \\}
-    \\for (uint h = 0u; h < (ROWS > 8 ? 2u : 1u); h++) {
-    \\  const uint row = uint(origin.y) + 8u * h;
-    \\  if (row >= uint(ROWS)) continue;
-    \\  for (uint ct = 0u; ct < 2u; ct++) {
-    \\    for (uint c = 0u; c < 4u; c++) {
-    \\      const uint col = col0 * 32u + ct * 16u + uint(origin.x) + c;
-    \\      if constexpr (FOLD || KPARTS > 1u) tgm[(row * KPARTS + kslice) * 128u + col] = destination[ct * 8u + 4u * h + c];
-    \\      else exl3_store(y + (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, exl3_out(float(destination[ct * 8u + 4u * h + c])));
+    \\    if (ROWS > 16) {
+    \\      const half4 v16 = *((const device half4 *)(pl16 + (tk + u * uint(KPH)) * TILE));
+    \\      const half4 v24 = ROWS > 24 ? *((const device half4 *)(pl24 + (tk + u * uint(KPH)) * TILE)) : half4(0.0h);
+    \\      for (uint c = 0u; c < 4u; c++) {
+    \\        left[c] = v16[c];
+    \\        left[4 + c] = v24[c];
+    \\      }
+    \\      op.run(left, right, dest_hi);
     \\    }
     \\  }
     \\}
-    \\if constexpr (FOLD) {
-    \\  const float psc = exl3_out(0.08838834764831845f);
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\for (uint pass = 0u; pass < (ROWS > 16 ? 2u : 1u); pass++) {
+    \\  const uint r_base = pass * 16u;
+    \\  const uint r_cnt = min(uint(ROWS) - r_base, 16u);
+    \\  if (pass > 0u && (FOLD || KPARTS > 1u)) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  for (uint h = 0u; h < (r_cnt > 8u ? 2u : 1u); h++) {
+    \\    const uint r_loc = uint(origin.y) + 8u * h;
+    \\    if (r_loc >= r_cnt) continue;
+    \\    const uint row = r_base + r_loc;
+    \\    for (uint ct = 0u; ct < 2u; ct++) {
+    \\      for (uint c = 0u; c < 4u; c++) {
+    \\        const uint col = col0 * 32u + ct * 16u + uint(origin.x) + c;
+    \\        const float val = pass == 0u ? float(destination[ct * 8u + 4u * h + c]) : float(dest_hi[ct * 8u + 4u * h + c]);
+    \\        if constexpr (FOLD || KPARTS > 1u) tgm[(r_loc * KPARTS + kslice) * 128u + col] = val;
+    \\        else exl3_store(y + (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, exl3_out(val));
+    \\      }
+    \\    }
+    \\  }
+    \\  if constexpr (FOLD) {
+    \\    const float psc = exl3_out(0.08838834764831845f);
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\
 ++ ROWS_FOLD ++
-    \\} else if constexpr (KPARTS > 1u) {
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\  for (uint i = lid; i < uint(ROWS) * 128u; i += SGS * 32u) {
-    \\    const uint r = i / 128u;
-    \\    const uint c = i - r * 128u;
-    \\    float sum = 0.0f;
-    \\    for (uint k = 0u; k < KPARTS; k++) sum += tgm[(r * KPARTS + k) * 128u + c];
-    \\    exl3_store(y + (size_t)(r * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + c, exl3_out(sum));
+    \\  } else if constexpr (KPARTS > 1u) {
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    for (uint i = lid; i < r_cnt * 128u; i += SGS * 32u) {
+    \\      const uint r_loc = i / 128u;
+    \\      const uint r = r_base + r_loc;
+    \\      const uint c = i - r_loc * 128u;
+    \\      float sum = 0.0f;
+    \\      for (uint k = 0u; k < KPARTS; k++) sum += tgm[(r_loc * KPARTS + k) * 128u + c];
+    \\      exl3_store(y + (size_t)(r * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + c, exl3_out(sum));
+    \\    }
     \\  }
     \\}
 ;
@@ -842,8 +892,12 @@ var rows_finish_dyn_cfgs: kernel_src.CfgCache(RowsFinishKey, 64) = .{};
 fn dynRowsSource(comptime src: []const u8, comptime rn: []const u8) [:0]const u8 {
     comptime {
         var t: []const u8 = src_f16.metalReplaceFound(src, "uint(ROWS)", "RN");
-        // Past eight rows is decided at compile time on an eight-row pipeline, at run time on the cap's.
+        // Past 8/16/24 rows is decided at compile time on a smaller cap, at run time on a wider cap.
         if (std.mem.indexOf(u8, t, "ROWS > 8") != null) t = src_f16.metalReplaceFound(t, "ROWS > 8", "(ROWS > 8 && RN > 8u)");
+        if (std.mem.indexOf(u8, t, "ROWS > 16") != null) t = src_f16.metalReplaceFound(t, "ROWS > 16", "(ROWS > 16 && RN > 16u)");
+        if (std.mem.indexOf(u8, t, "ROWS > 24") != null) t = src_f16.metalReplaceFound(t, "ROWS > 24", "(ROWS > 24 && RN > 24u)");
+        if (std.mem.indexOf(u8, t, "constexpr uint PART_F = (RN > 16u ? 16u : RN)") != null)
+            t = src_f16.metalReplaceFound(t, "constexpr uint PART_F = (RN > 16u ? 16u : RN)", "constexpr uint PART_F = (uint(ROWS) > 16u ? 16u : uint(ROWS))");
         for ([_][]const u8{ "PREP_F", "PART_F" }) |f| {
             if (std.mem.indexOf(u8, t, "constexpr uint " ++ f ++ " = RN") != null)
                 t = src_f16.metalReplaceFound(t, "constexpr uint " ++ f ++ " = RN", "constexpr uint " ++ f ++ " = uint(ROWS)");
@@ -858,7 +912,7 @@ pub const ROWS_FINISH_DYN_SOURCE: [:0]const u8 = dynRowsSource(ROWS_FINISH_SOURC
 
 /// The rows a dynamic-rows launch of `rows` compiles at: eight or the cap, so a small total keeps a wide chunk.
 fn dynCap(rows: c_int) c_int {
-    return if (rows <= 8) 8 else NAX_ROWS_MAX;
+    return if (rows <= 8) 8 else if (rows <= 16) 16 else NAX_ROWS_MAX;
 }
 
 /// The geometry a dynamic-rows launch compiles at: `g`'s, staged at its cap's chunk.
@@ -1194,14 +1248,14 @@ const COUNTED_PAIR_FIN: [:0]const u8 =
 ;
 
 /// The tail a counted launch appends to its rows kernel, `fin` its finished rows.
-const COUNTED_TAIL: [:0]const u8 = "{\n  static_assert(PART_F >= uint(ROWS) * 128u, \"the finish sums a block's rows in tgm\");\n" ++
+const COUNTED_TAIL: [:0]const u8 = "{\n  static_assert(ROWS > 16 || PART_F >= uint(ROWS) * 128u, \"the finish sums a block's rows in tgm\");\n" ++
     src_f16.metalReplaceFound(COUNTED_ENTER, "ARRIVALS", "BT * uint(NSPLIT)") ++ src_f16.metalReplaceFound(COUNTED_SUM, "PB", "y") ++ COUNTED_FIN ++ "}\n";
 
-const COUNTED_NORM_TAIL: [:0]const u8 = "{\n  static_assert(PART_F >= uint(ROWS) * 128u, \"the finish sums a block's rows in tgm\");\n" ++
+const COUNTED_NORM_TAIL: [:0]const u8 = "{\n  static_assert(ROWS > 16 || PART_F >= uint(ROWS) * 128u, \"the finish sums a block's rows in tgm\");\n" ++
     src_f16.metalReplaceFound(COUNTED_ENTER, "ARRIVALS", "BT * uint(NSPLIT)") ++ src_f16.metalReplaceFound(COUNTED_SUM, "PB", "y") ++
     src_f16.metalReplaceFound(COUNTED_FIN, "exl3_fin(", "exl3_fin_atomic(") ++ COUNTED_NORM ++ "}\n";
 
-const COUNTED_PAIR_TAIL: [:0]const u8 = "{\n  static_assert(PART_F >= uint(ROWS) * 128u, \"the finish sums a block's rows in tgm\");\n  static_assert(GROUPS == 2, \"a pair is two banks\");\n" ++
+const COUNTED_PAIR_TAIL: [:0]const u8 = "{\n  static_assert(ROWS > 16 || PART_F >= uint(ROWS) * 128u, \"the finish sums a block's rows in tgm\");\n  static_assert(GROUPS == 2, \"a pair is two banks\");\n" ++
     src_f16.metalReplaceFound(COUNTED_ENTER, "ARRIVALS", "2u * BT * uint(NSPLIT)") ++ COUNTED_PAIR_FIN ++ "}\n";
 
 /// A rows source whose partials leave by `exl3_store_part`.
@@ -1401,20 +1455,26 @@ pub fn projectRows(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, 
     const out = ts[ts.len - 2] * 16;
     const g = rowsGeometry(xs[1], out, rows, groups, ts[ts.len - 1], mode);
     if (g.nax or groups != 1 or rows <= PROJECT_ROWS_MAX or rows > rowsMax(mode)) return projectRowsThru(s, x, trellis, suh, svh, g, null, mode.thru_bf16);
-    // A SIMD launch holds `PROJECT_ROWS_MAX` rows and sums a row the same at every count: a wider call goes in halves.
-    const half = @divFloor(rows + 1, 2);
-    var parts: [2]mlx.mlx_array = @splat(.{});
-    defer for (parts) |part| {
-        _ = mlx.mlx_array_free(part);
+    // A SIMD launch holds `PROJECT_ROWS_MAX` rows and sums a row the same at every count: split into <=4 balanced chunks.
+    const max_parts: usize = @intCast(@divTrunc(NAX_ROWS_MAX + PROJECT_ROWS_MAX - 1, PROJECT_ROWS_MAX));
+    const n_parts: usize = @intCast(@divTrunc(rows + PROJECT_ROWS_MAX - 1, PROJECT_ROWS_MAX));
+    var parts: [max_parts]mlx.mlx_array = @splat(.{});
+    defer for (parts[0..n_parts]) |part| {
+        if (part.ctx != null) _ = mlx.mlx_array_free(part);
     };
-    for (&parts, [_][2]c_int{ .{ 0, half }, .{ half, rows } }) |*part, span| {
+    var start: c_int = 0;
+    for (0..n_parts) |pi| {
+        const rem = rows - start;
+        const left: c_int = @intCast(n_parts - pi);
+        const take = @divTrunc(rem + left - 1, left);
         var xp: mlx.mlx_array = .{};
         defer _ = mlx.mlx_array_free(xp);
-        try mlx.check(mlx.mlx_slice(&xp, x, &[_]c_int{ span[0], 0 }, 2, &[_]c_int{ span[1], xs[1] }, 2, &[_]c_int{ 1, 1 }, 2, s));
-        const gp = rowsGeometry(xs[1], out, span[1] - span[0], 1, ts[ts.len - 1], mode);
-        part.* = try projectRowsThru(s, xp, trellis, suh, svh, gp, null, mode.thru_bf16);
+        try mlx.check(mlx.mlx_slice(&xp, x, &[_]c_int{ start, 0 }, 2, &[_]c_int{ start + take, xs[1] }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        const gp = rowsGeometry(xs[1], out, take, 1, ts[ts.len - 1], mode);
+        parts[pi] = try projectRowsThru(s, xp, trellis, suh, svh, gp, null, mode.thru_bf16);
+        start += take;
     }
-    const joined = mlx.mlx_vector_array_new_data(&parts, parts.len);
+    const joined = mlx.mlx_vector_array_new_data(&parts, n_parts);
     defer _ = mlx.mlx_vector_array_free(joined);
     var y: mlx.mlx_array = .{};
     errdefer _ = mlx.mlx_array_free(y);
@@ -2334,12 +2394,12 @@ test "exl3 NAX joined rows: one launch at every row total gives each row its one
             };
         }
         // Every total ran one template set a cap: eight rows' and the cap's.
-        try std.testing.expectEqual(@as(usize, 2), try dynTemplates(@intCast(sh[0]), @intCast(sh[1]), @intCast(sh[2]), n, exact, .{ .kph = g1.kph, .nsplit = g1.nsplit }));
+        try std.testing.expectEqual(@as(usize, 3), try dynTemplates(@intCast(sh[0]), @intCast(sh[1]), @intCast(sh[2]), n, exact, .{ .kph = g1.kph, .nsplit = g1.nsplit }));
     }
     const profile = device.withProfile(device.Profile.from("g17d", .{ .major = 26, .minor = 2 }, false));
     defer profile.end();
-    try std.testing.expectEqual(@as(usize, 2), try dynTemplates(8192, 5120, 1, 80, exact, .{ .kph = 1, .nsplit = 8 }));
-    try std.testing.expectEqual(@as(usize, 2), try dynTemplates(8192, 5120, 1, 64, exact, .{ .kph = 2, .nsplit = 4 }));
+    try std.testing.expectEqual(@as(usize, 3), try dynTemplates(8192, 5120, 1, 80, exact, .{ .kph = 1, .nsplit = 8 }));
+    try std.testing.expectEqual(@as(usize, 3), try dynTemplates(8192, 5120, 1, 64, exact, .{ .kph = 2, .nsplit = 4 }));
 }
 
 test "exl3 multi-row projection is one dispatch on an lm_head-wide output and two on a narrower one" {
@@ -2927,7 +2987,8 @@ test "exl3 NAX_TUNED Flash-Next shapes keep UNR=2, guard Ultra and shared-expert
                     try t.expectEqual(@as(c_int, 2), g.unr);
                     try t.expectEqual(c.nsplit == 1, rowsFolds(g));
                     try t.expectEqual(@as(c_int, 0), @rem(g.chunk, 128));
-                    if (rows == @as(usize, @intCast(NAX_ROWS_MAX))) try t.expectEqual(@as(c_int, 256), g.chunk);
+                    if (rows == 16) try t.expectEqual(@as(c_int, 256), g.chunk);
+                    if (rows == @as(usize, @intCast(NAX_ROWS_MAX))) try t.expectEqual(@as(c_int, 128), g.chunk);
                 }
                 const g2 = rowsGeometry(c.in, c.out, 1, 2, n, exact_wide);
                 try t.expect(g2.nax);
