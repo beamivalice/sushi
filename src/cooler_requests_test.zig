@@ -891,7 +891,6 @@ test "cooler contract: a streamed Hy4 load yields hosted narrow decode ticks to 
         sch.pending.deinit(a);
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
-        sch.cleanup_queue.deinit(a);
     }
 
     var loop: scheduler.LoopState = .{};
@@ -901,8 +900,7 @@ test "cooler contract: a streamed Hy4 load yields hosted narrow decode ticks to 
     defer {
         scheduler.endPrefilling(&sch);
         for (slots) |s| if (s) |x| sch.complete(x);
-        scheduler.drainSlots(&sch, sch.cleanup_queue.items);
-        sch.cleanup_queue.clearRetainingCapacity();
+        sch.drainCleanupQueue();
     }
 
     var phase: []const u8 = "init";
@@ -1035,8 +1033,7 @@ test "cooler contract: a streamed Hy4 load yields hosted narrow decode ticks to 
         qwen_a_verified = true;
         sch.complete(qwen_slot_a);
         slots[0] = null;
-        scheduler.drainSlots(&sch, sch.cleanup_queue.items);
-        sch.cleanup_queue.clearRetainingCapacity();
+        sch.drainCleanupQueue();
     }
     if (qwen_slot_b.finished) {
         try testing.expectEqualSlices(u32, qwen_want_b.items, qwen_slot_b.legacy_gen.?.generated_ids.items);
@@ -1044,8 +1041,7 @@ test "cooler contract: a streamed Hy4 load yields hosted narrow decode ticks to 
         qwen_b_verified = true;
         sch.complete(qwen_slot_b);
         slots[1] = null;
-        scheduler.drainSlots(&sch, sch.cleanup_queue.items);
-        sch.cleanup_queue.clearRetainingCapacity();
+        sch.drainCleanupQueue();
     }
 
     var qwen_slot_c: ?*scheduler.Slot = null;
@@ -1210,7 +1206,6 @@ test "cooler contract: a streamed DeepSeek-V4.1 load runs safely with fill-wait 
         sch.pending.deinit(a);
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
-        sch.cleanup_queue.deinit(a);
     }
 
     var loop: scheduler.LoopState = .{};
@@ -1219,8 +1214,7 @@ test "cooler contract: a streamed DeepSeek-V4.1 load runs safely with fill-wait 
     defer {
         scheduler.endPrefilling(&sch);
         for (slots) |s| if (s) |x| sch.complete(x);
-        scheduler.drainSlots(&sch, sch.cleanup_queue.items);
-        sch.cleanup_queue.clearRetainingCapacity();
+        sch.drainCleanupQueue();
     }
 
     // Hold job 0 briefly so DSv4.1 prefill/decode fill waits give Qwen4 a chance to run hosted narrow ticks

@@ -376,12 +376,15 @@ test "a repeat or presence penalty keeps DFlash and the drafter off and samples 
     try testing.expect(draftsRefused(.{ .presence_penalty = 0.5 }));
     try testing.expect(!draftsRefused(.{}));
     var g: Generator = undefined;
+    g.top_logprobs = null;
     g.sampling = .{ .presence_penalty = 0.5 };
     try testing.expect(g.samplesSync());
     g.sampling = .{ .repeat_penalty = 1.2 };
     try testing.expect(g.samplesSync());
     g.sampling = .{};
     try testing.expect(!g.samplesSync());
+    g.top_logprobs = 0;
+    try testing.expect(g.samplesSync());
 }
 
 test "a penalty keeps DFlash and the drafter off but not MTP" {
