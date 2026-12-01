@@ -563,7 +563,7 @@ the ledger (`static_bill.onLedger`; docs/bill_redesign.md parts 4 and 9). Its bi
   load began: `weights` (the regions the loader mapped, whole pages), `slots` (the expert slabs), `static` (what the
   pool keeps), `arena` (the plan's `G + D·H`), `pipelines` (what Metal allocated for the load past every buffer the engine and MLX
   count, after the warm compiled them), `host` (`bills.heldPointsBill(config)`: non-zero for Qwen4 SSD-first `held` points, `0` for Hy4-Flash and DeepSeek-V4.1), and
-  `margin` (`BILL_MARGIN_BYTES`, D7, until one is measured per GPU class). Committed whole or the load refuses
+  `margin` (`bills_machine.billMarginBytes()`, S6/D7: 128 MiB on measured `applegpu_g17d`/`applegpu_g17s` Macs with > 32 GiB RAM, 256 MiB conservative default on `<= 32 GiB` Macs and unmeasured GPUs). Committed whole or the load refuses
   (`ModelBillPastBudget`).
 - **Context, closed form**: `ctx = (B - model bill - fixed - points - forward) / per_token`, capped by the model's
   default context, else its window (`ledger.contextFor`, `bills.ledgerContext`). The arch states the terms as upper

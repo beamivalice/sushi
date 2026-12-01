@@ -358,7 +358,7 @@ test "hy4 ledger: a load that plans commits its model bill at the seal, its warm
             const l = ld.config.static_ledger.?;
             try testing.expect(l.of(.weights) > 0);
             try testing.expect(l.of(.arena) > 0);
-            try testing.expectEqual(bills.BILL_MARGIN_BYTES, l.of(.margin));
+            try testing.expectEqual(bills_machine.billMarginBytes(), l.of(.margin));
             try testing.expect(ld.config.pinned_context > 0);
             // The ledger carries the terms of the chunk the load fixed, at its KV width.
             const kv = bills.defaultKvBits(&ld.config);

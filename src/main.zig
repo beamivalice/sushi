@@ -52,6 +52,7 @@ const cli_error = @import("cli_error.zig");
 const arch_flags = @import("arch/flags.zig");
 const arch_packs = @import("arch/packs.zig");
 const bench_mod = @import("bench.zig");
+const memory_bill_mod = @import("memory_bill.zig");
 const encoder_cli = @import("sushi_encoder").cli;
 const launch_mod = @import("launch.zig");
 pub const log = @import("log.zig");
@@ -123,7 +124,8 @@ fn commandUsesGpu(proc_args: std.process.Args) bool {
     var first = true;
     while (it.next()) |a| {
         if (first and (std.mem.eql(u8, a, "pull") or std.mem.eql(u8, a, "list") or std.mem.eql(u8, a, "launch") or
-            std.mem.eql(u8, a, "update") or std.mem.eql(u8, a, "repack") or arch_flags.commandSkipsGpu(a))) return false;
+            std.mem.eql(u8, a, "update") or std.mem.eql(u8, a, "repack") or std.mem.eql(u8, a, "memory-bill") or
+            arch_flags.commandSkipsGpu(a))) return false;
         first = false;
         if (std.mem.eql(u8, a, "--version") or std.mem.eql(u8, a, "--guest-manifest") or
             std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return false;
@@ -298,6 +300,9 @@ fn runCli(init: std.process.Init) !void {
             return;
         } else if (std.mem.eql(u8, cmd, "repack")) {
             try repack_mod.cmdRepack(allocator, io, args[2..]);
+            return;
+        } else if (std.mem.eql(u8, cmd, "memory-bill")) {
+            try memory_bill_mod.cmdMemoryBill(allocator, io, args[2..]);
             return;
         } else if (std.mem.eql(u8, cmd, "update")) {
             try update_mod.cmdUpdate(allocator, io, args[2..]);

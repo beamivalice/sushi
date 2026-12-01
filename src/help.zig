@@ -76,6 +76,12 @@ const shared =
     \\                        stamp (repeatable; a symlinked shard needs it)
     \\                      --check  read only: every shard not unstamped
     \\                        carries the config's revision
+    \\  memory-bill <pack>  Dry-load memory breakdown from pack headers and
+    \\                      config without waking MLX or loading weights onto
+    \\                      GPU. Prints resident/streamed weights, KV cache,
+    \\                      arenas/scratch, S6 Metal margin, admitted chunk,
+    \\                      and context fit (or refusal breakdown).
+    \\                      `sushi memory-bill --help` for options
     \\  update              Replace this install with the newest release,
     \\                      after checking its SHA-256, its signature and
     \\                      that it runs; the old one stays as
@@ -418,12 +424,40 @@ pub const list_usage =
     \\  --hf-cache  Also include models from the Hugging Face Hub cache.
     \\
 ;
+pub const memory_bill_usage =
+    \\usage: sushi memory-bill <pack> [options]
+    \\  Offline dry-load memory breakdown (reads config.json, shard headers, and any
+    \\  cached .plan.bin envelope without waking MLX or loading weights onto GPU).
+    \\  Exits 0 when the load fits, 1 on refusal (still printing the full breakdown).
+    \\
+    \\Options:
+    \\  --ctx-size <n>            Requested context length in tokens (0 = auto)
+    \\  --memory-budget-gb <n>    Total memory budget in GiB (0.1..512.0, 1 decimal)
+    \\  --ssd-budget-gb <n>       Legacy weights-only SSD budget in GiB (1..512)
+    \\  --kv-quant <spec>         KV width: 16/off (BF16), 8, 6, or 4
+    \\  --mtp-head-kv-quant       Apply --kv-quant to the MTP head KV cache
+    \\  --vision / --no-vision    Enable or disable the vision tower
+    \\  --vision-bf16             Keep vision tower weights in BF16
+    \\  --mtp / --no-mtp          Enable or disable the speculative MTP/drafter head
+    \\  --prefill-chunk-max <n>   Upper prefill chunk rung (512|1024|2048|4096|8192)
+    \\  --prefill-chunk-min <n>   Lower prefill chunk rung (512|1024|2048|4096|8192)
+    \\  --max-concurrent <n>      Concurrent request slots to budget (1..64, default 1)
+    \\  --wired-margin-gib <n>    Safety margin under iogpu.wired_limit_mb (0..32 GiB)
+    \\  --qwen-gdn <16|32>        GDN recurrent state width
+    \\  --drop-expert <n>         Drop n lowest-usage routed experts per layer (mult of 8)
+    \\  --ds41-mlx-engine         Price DeepSeek-V4.1 on MLX instead of Sushi Cooler
+    \\  --qwen-mlx-engine         Price Qwen3.8 on MLX instead of Sushi Cooler
+    \\  --plan-envelope <path>    Read D97 arena envelope from an explicit .plan.bin file
+    \\  --json                    Emit machine-readable JSON instead of text
+    \\  -h, --help                Show this help text
+    \\
+;
 
 /// `--think`'s accepted words, for the refusal that names them.
 pub const think_values = thinkParts("think_refusal", ", ");
 
 /// The commands the launcher takes: its own, the archs', and the rest.
-pub const known_commands = "run, pull, list, launch, kld, bench, convert, repack, " ++ archCommands() ++ "update, or serve";
+pub const known_commands = "run, pull, list, launch, kld, bench, convert, repack, memory-bill, " ++ archCommands() ++ "update, or serve";
 
 fn archCommands() []const u8 {
     comptime {
@@ -494,5 +528,5 @@ test "the arch gate order and the packs' product names make the refusal lists" {
     );
     try std.testing.expectEqualStrings("qwen4_exp, mimo_v2, glm5_next, deepseek_v41 or hy_v4_flash", packs.served_types_or);
     try std.testing.expectEqualStrings("GLM low|high|max, Hy4 off|high|max, Qwen off|low|medium|xhigh, MiMo off or any level (on)", think_values);
-    try std.testing.expectEqualStrings("run, pull, list, launch, kld, bench, convert, repack, update, or serve", known_commands);
+    try std.testing.expectEqualStrings("run, pull, list, launch, kld, bench, convert, repack, memory-bill, update, or serve", known_commands);
 }
