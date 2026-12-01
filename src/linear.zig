@@ -352,7 +352,18 @@ pub const Linear = union(enum) {
     pub fn scratchBytes(self: *const Linear, ctx: Ctx, rows: u64, in: u64, out: u64) u64 {
         const pool = @import("tensor/pool_class.zig").poolBytes;
         return switch (self.*) {
-            .trellis => if (exl3_trunk.gemmRows(rows, ctx.wide)) pool(rows * in * 2) + pool(rows * out * 2) else 0,
+            .trellis => |*t| if (exl3_trunk.gemmRows(rows, ctx.wide)) blk: {
+                const tsh = mlx.getShape(t.w);
+                const out_c = std.math.cast(c_int, out) orelse break :blk pool(rows * in * 2) + pool(rows * out * 2);
+                if (@rem(in, 128) == 0 and tsh.len == 4) {
+                    if (sushi_exl3.kernels.packedRate(tsh[3])) |rate| {
+                        if (sushi_exl3.kernels.int8NaxServes(t.dec, rate, out_c)) {
+                            break :blk pool(rows * in) + pool(rows * (in / 32)) + pool(rows * out * 2);
+                        }
+                    } else |_| {}
+                }
+                break :blk pool(rows * in * 2) + pool(rows * out * 2);
+            } else 0,
             .affine => blk: {
                 const in_u32 = std.math.cast(u32, in) orelse break :blk 0;
                 const info = self.affinePrefillInfo(ctx.config, in_u32);

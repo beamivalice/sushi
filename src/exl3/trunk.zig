@@ -384,6 +384,7 @@ fn relRms(got: []const f32, want: []const f32) f64 {
 
 /// The kernels' bar over the f32 truth (`exl3/linear.zig`) plus a bf16 store's own rounding.
 const MATMUL_BAR: f64 = 1.5e-3 + 4e-3;
+const MATMUL_I8_BAR: f64 = 1.5e-2 + 4e-3;
 
 test "exl3 trunk: a trellis triple multiplies as its host-decoded dense twin does, at every row count" {
     try mlx.requireGpu();
@@ -428,7 +429,8 @@ test "exl3 trunk: a trellis triple multiplies as its host-decoded dense twin doe
         for (0..rows) |r| for (0..in) |i| for (0..out) |j| {
             want[r * out + j] += xs[r * in + i] * twin[i * out + j];
         };
-        try testing.expect(relRms(got, want) < MATMUL_BAR);
+        const bar = if (rows > 8 and kernels.int8NaxServes(dec, .{ .n = 64 }, @intCast(out))) MATMUL_I8_BAR else MATMUL_BAR;
+        try testing.expect(relRms(got, want) < bar);
     }
 }
 

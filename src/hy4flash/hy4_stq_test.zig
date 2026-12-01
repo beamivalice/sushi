@@ -220,8 +220,10 @@ test "hy4 stq: the tiny STQ pack (K6 trunk, PAIR1 experts resident in their rate
         const dec = try o.own(try m.forward(ids[40..41]));
         break :blk try o.own(try o.result(try o.contiguous(try o.concat(&.{ pre, dec }, 0))));
     };
+    const exl3 = @import("sushi_exl3");
     const scale = expertBar(narrowest) / expert_bar;
-    const kld_bar = model_kld_bar * scale * scale;
+    const base_bar: f64 = if (exl3.kernels.int8PrefillActive()) 7.5e-2 else model_kld_bar;
+    const kld_bar = base_bar * scale * scale;
     const w = try hostRows(&o, want);
     const g = try hostRows(&o, got);
     var kld_sum: f64 = 0;
@@ -3331,6 +3333,9 @@ test "hy4 stq: wide trunk banks (sliding gate, W_o, dense FFN) take the decoded 
     defer @import("../test_support.zig").restoreEngine(was);
     const was_en = exl3.trunk_gemm.enabled;
     defer exl3.trunk_gemm.enabled = was_en;
+    const was_i8 = exl3.kernels.int8_prefill_force;
+    exl3.kernels.int8_prefill_force = false;
+    defer exl3.kernels.int8_prefill_force = was_i8;
     const es = mlx.engine.stream();
     const scope = mlx.engine.enter(es);
     defer scope.end();
@@ -3434,7 +3439,7 @@ test "hy4 stq: wide SwiGLU fuses gate/up finish, swiglu and down prepare into on
         const fused_d = mlx.engine.stats().dispatches - d1;
 
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try hostRows(&o, want)), std.mem.sliceAsBytes(try hostRows(&o, got)));
-        const decoded = cs.rows >= exl3.trunk_gemm.DECODED_MIN_ROWS and exl3.trunk_gemm.decodedCanServe();
+        const decoded = !hy4_stq.bankInt8Serves(sw.down.stq.?) and cs.rows >= exl3.trunk_gemm.DECODED_MIN_ROWS and exl3.trunk_gemm.decodedCanServe();
         const want_d: u64 = if (decoded) 11 else 8;
         try testing.expect(unfused_d > fused_d);
         try testing.expectEqual(want_d, fused_d);
@@ -3500,7 +3505,7 @@ test "hy4 stq: wide moeFinishBack fuses shared down and lat_up finish into backM
         _ = hck;
         for ([_]Arr{ x, routed, h, post, fn_w, scale, base, norm_w, m.combine }) |a| try mlx.check(mlx.mlx_array_eval(a));
         const g: fwd.MoeGeometry = .{ .top_k = 16, .inter = @intCast(cs.inter), .scale = 3.998, .swiglu_limit = 10, .eps = 1e-5 };
-        const decoded = cs.rows >= exl3.trunk_gemm.DECODED_MIN_ROWS and exl3.trunk_gemm.decodedCanServe();
+        const decoded = !hy4_stq.bankInt8Serves(m.lat_up.stq.?) and cs.rows >= exl3.trunk_gemm.DECODED_MIN_ROWS and exl3.trunk_gemm.decodedCanServe();
         const want_d: u64 = if (decoded) 13 else 9;
 
         for ([_]bool{ true, false }) |with_next| {

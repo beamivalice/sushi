@@ -55,8 +55,9 @@ test "dsv41 geometry: the grouped chain at 5120x2304 over n24, n26 and a mixed c
     defer for (&banks) |*b| bench.freeBank(b);
     for (GEOMETRY_ROW_COUNTS) |rows| {
         const err = try routedErr(alloc, s, &rb, &dense, rnd, hidden, inter, rows, 3, 4);
-        if (err >= 0.005) std.debug.print("dsv41 geometry rows {d}: relRms {d}\n", .{ rows, err });
-        try t.expect(err < 0.005);
+        const bar: f64 = if (rows > kernels.DECODE_ROWS_MAX and rate_groups.rateGroupsInt8Serves(&rb, PAIR1)) 0.025 else 0.005;
+        if (err >= bar) std.debug.print("dsv41 geometry rows {d}: relRms {d}\n", .{ rows, err });
+        try t.expect(err < bar);
     }
 }
 

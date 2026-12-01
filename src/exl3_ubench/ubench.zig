@@ -2638,3 +2638,292 @@ fn runLaunchTable(run: *report.Run, table: []const TrunkLaunch) anyerror!void {
         }
     }
 }
+
+pub const dense_i8_prefill: report.Bench = .{
+    .name = "shared.exl3_dense_i8_prefill",
+    .scope = .shared,
+    .what = "dense prefill linear (prepare + inner + finish): f16 decoded+matmul, f16 NAX, and zero-middleman int8 NAX",
+    .unit = .us,
+    .steps = 4,
+    .axes = &.{
+        .{ .name = "shape", .values = &.{ "dsv41_wo_b", "dsv41_wq_b", "dsv41_shared", "qwen_qkv", "hy4_ffn" }, .numeric = false },
+        .{ .name = "rows", .values = &.{ "256", "512", "1024", "2048", "4096", "8192" } },
+    },
+    .arms = &.{ "decoded_mm", "f16_nax", "i8_nax" },
+    .ref = "decoded_mm",
+    .run = runDenseI8Prefill,
+};
+
+const DenseI8Shape = struct { name: []const u8, in: c_int, out: c_int, n: u32 };
+const DENSE_I8_SHAPES = [_]DenseI8Shape{
+    .{ .name = "dsv41_wo_b", .in = 8192, .out = 5120, .n = 96 },
+    .{ .name = "dsv41_wq_b", .in = 1280, .out = 32768, .n = 96 },
+    .{ .name = "dsv41_shared", .in = 5120, .out = 2304, .n = 96 },
+    .{ .name = "qwen_qkv", .in = 2560, .out = 10240, .n = 96 },
+    .{ .name = "hy4_ffn", .in = 2560, .out = 640, .n = 96 },
+};
+
+const DenseI8Ctx = struct {
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    trellis: mlx.mlx_array,
+    suh: mlx.mlx_array,
+    svh: mlx.mlx_array,
+    slots: mlx.mlx_array,
+    tab: kernels.WindowTable,
+    calls: usize,
+};
+
+fn denseI8Call(c: DenseI8Ctx, arm: usize) !mlx.mlx_array {
+    kernels.setDecodeParams(kernels.SPEC1_W15);
+    if (arm <= 1) {
+        const prep = try kernels.prepareIndexed(c.s, c.x, c.suh, c.slots);
+        defer _ = mlx.mlx_array_free(prep);
+        const inner = if (arm == 0)
+            try root.trunk_gemm.innerDense(c.s, prep, c.trellis)
+        else
+            try kernels.innerGemmSortedTable(c.s, prep, c.trellis, c.slots, 32, true, c.tab);
+        defer _ = mlx.mlx_array_free(inner);
+        return kernels.finishIndexedAs(c.s, inner, c.svh, c.slots, .bfloat16);
+    }
+    var prep = try kernels.prepareIndexedI8(c.s, c.x, c.suh, c.slots);
+    defer prep.deinit();
+    const inner = try kernels.innerDenseNaxI8(c.s, prep, c.trellis);
+    defer _ = mlx.mlx_array_free(inner);
+    return kernels.finishIndexedAs(c.s, inner, c.svh, c.slots, .bfloat16);
+}
+
+fn sampleDenseI8(c: DenseI8Ctx, arm: usize) anyerror!f64 {
+    const outs = try std.heap.page_allocator.alloc(mlx.mlx_array, c.calls);
+    defer std.heap.page_allocator.free(outs);
+    var made: usize = 0;
+    defer for (outs[0..made]) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    for (outs) |*o| {
+        o.* = try denseI8Call(c, arm);
+        made += 1;
+        _ = mlx.mlx_vector_array_append_value(vec, o.*);
+    }
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var sw = io_util.Stopwatch.init(io);
+    try mlx.check(mlx.mlx_eval(vec));
+    return @as(f64, @floatFromInt(sw.read())) / @as(f64, @floatFromInt(c.calls));
+}
+
+fn checkDenseI8Parity(run: *report.Run, c: DenseI8Ctx) !void {
+    const ref_arr = try denseI8Call(c, 1);
+    defer _ = mlx.mlx_array_free(ref_arr);
+    var ref_f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ref_f);
+    try mlx.check(mlx.mlx_astype(&ref_f, ref_arr, .float32, c.s));
+    try mlx.check(mlx.mlx_array_eval(ref_f));
+    const n_el = mlx.mlx_array_size(ref_f);
+    const rp = (mlx.mlx_array_data_float32(ref_f) orelse return error.Unreadable)[0..n_el];
+    for ([_]usize{2}) |arm| {
+        if (!run.hasArm(dense_i8_prefill.arms[arm])) continue;
+        const got = try denseI8Call(c, arm);
+        defer _ = mlx.mlx_array_free(got);
+        var gf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gf);
+        try mlx.check(mlx.mlx_astype(&gf, got, .float32, c.s));
+        try mlx.check(mlx.mlx_array_eval(gf));
+        const gp = (mlx.mlx_array_data_float32(gf) orelse return error.Unreadable)[0..n_el];
+        var se: f64 = 0;
+        var sr: f64 = 0;
+        for (rp, gp) |rv, gv| {
+            const d = @as(f64, gv) - @as(f64, rv);
+            se += d * d;
+            sr += @as(f64, rv) * @as(f64, rv);
+        }
+        if (!(@sqrt(se / @max(sr, 1e-12)) < 0.02)) run.invalid("dense i8 variant exceeded 2% rel_rmse");
+    }
+}
+
+fn runDenseI8Prefill(run: *report.Run) anyerror!void {
+    const s = mlx.gpuStream();
+    defer kernels.setDecodeParams(.mul1);
+    try kernels.SPEC1_W15.requireTable();
+    var prng = std.Random.DefaultPrng.init(0x1818);
+    const rnd = prng.random();
+    for (DENSE_I8_SHAPES) |sh| {
+        if (!listed(run.axis("shape"), sh.name)) continue;
+        const trellis = try randomTrellis(rnd, 1, sh.in, sh.out, sh.n);
+        defer _ = mlx.mlx_array_free(trellis);
+        const suh_h = try std.heap.page_allocator.alloc(u16, @intCast(sh.in));
+        defer std.heap.page_allocator.free(suh_h);
+        @memset(suh_h, exl3.f32ToF16Bits(1.0));
+        const svh_h = try std.heap.page_allocator.alloc(u16, @intCast(sh.out));
+        defer std.heap.page_allocator.free(svh_h);
+        @memset(svh_h, exl3.f32ToF16Bits(1.0));
+        const suh = mlx.mlx_array_new_data(suh_h.ptr, &[_]c_int{ 1, sh.in }, 2, .float16);
+        defer _ = mlx.mlx_array_free(suh);
+        const svh = mlx.mlx_array_new_data(svh_h.ptr, &[_]c_int{ 1, sh.out }, 2, .float16);
+        defer _ = mlx.mlx_array_free(svh);
+        for (run.axis("rows")) |rows_text| {
+            const rows = try std.fmt.parseInt(c_int, rows_text, 10);
+            const xs = try std.heap.page_allocator.alloc(u16, @as(usize, @intCast(rows)) * @as(usize, @intCast(sh.in)));
+            defer std.heap.page_allocator.free(xs);
+            for (xs) |*v| v.* = @truncate(@as(u32, @bitCast((rnd.float(f32) - 0.5) * 0.5)) >> 16);
+            const x = mlx.mlx_array_new_data(xs.ptr, &[_]c_int{ rows, sh.in }, 2, .bfloat16);
+            defer _ = mlx.mlx_array_free(x);
+            const inputs = try root.linear.gemmInputs(1, @intCast(rows), 32);
+            const ctx: DenseI8Ctx = .{ .s = s, .x = x, .trellis = trellis, .suh = suh, .svh = svh, .slots = inputs.slots, .tab = inputs.tab, .calls = run.steps(4) };
+            try checkDenseI8Parity(run, ctx);
+            const label = try std.fmt.allocPrint(run.a, "{s} [{d}x{d}] M={d}", .{ sh.name, sh.out, sh.in, rows });
+            try run.interleave(label, ctx, sampleDenseI8);
+        }
+    }
+}
+
+pub const moe_i8_prefill: report.Bench = .{
+    .name = "shared.exl3_moe_i8_prefill",
+    .scope = .shared,
+    .what = "sorted MoE prefill linear (prepare + inner + finish): f16 NAX vs zero-middleman int8 NAX",
+    .unit = .us,
+    .steps = 4,
+    .axes = &.{
+        .{ .name = "shape", .values = &.{ "dsv41_gate_up", "dsv41_down", "qwen_gate_up", "qwen_down" }, .numeric = false },
+        .{ .name = "slots", .values = &.{ "1024", "4096", "8192", "16384", "32768" } },
+    },
+    .arms = &.{ "f16_nax", "i8_nax" },
+    .ref = "f16_nax",
+    .run = runMoeI8Prefill,
+};
+
+const MoeI8Shape = struct { name: []const u8, experts: c_int, in: c_int, out: c_int, n: u32, dec: exl3.Decode };
+const MOE_I8_SHAPES = [_]MoeI8Shape{
+    .{ .name = "dsv41_gate_up", .experts = 384, .in = 5120, .out = 2304, .n = 56, .dec = .{ .codebook = .pair1, .window = .w16 } },
+    .{ .name = "dsv41_down", .experts = 384, .in = 2304, .out = 5120, .n = 56, .dec = .{ .codebook = .pair1, .window = .w16 } },
+    .{ .name = "qwen_gate_up", .experts = 512, .in = 2560, .out = 1024, .n = 80, .dec = kernels.SPEC1_W15 },
+    .{ .name = "qwen_down", .experts = 512, .in = 1024, .out = 2560, .n = 80, .dec = kernels.SPEC1_W15 },
+};
+
+const MoeI8Ctx = struct {
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    trellis: mlx.mlx_array,
+    suh: mlx.mlx_array,
+    svh: mlx.mlx_array,
+    eids: mlx.mlx_array,
+    tab_f16: kernels.WindowTable,
+    tab_i8: kernels.WindowTable,
+    dec: exl3.Decode,
+    calls: usize,
+};
+
+fn moeI8Call(c: MoeI8Ctx, arm: usize) !mlx.mlx_array {
+    kernels.setDecodeParams(c.dec);
+    if (arm == 0) {
+        const prep = try kernels.prepareIndexed(c.s, c.x, c.suh, c.eids);
+        defer _ = mlx.mlx_array_free(prep);
+        const inner = try kernels.innerGemmSortedTable(c.s, prep, c.trellis, c.eids, 32, true, c.tab_f16);
+        defer _ = mlx.mlx_array_free(inner);
+        return kernels.finishIndexedAs(c.s, inner, c.svh, c.eids, .bfloat16);
+    }
+    var prep = try kernels.prepareIndexedI8(c.s, c.x, c.suh, c.eids);
+    defer prep.deinit();
+    const inner = try kernels.innerGemmSortedTableOrderedI8(c.s, prep, c.trellis, c.eids, kernels.GEMM_I8_WINDOW_MAX_ROWS, true, c.tab_i8, .pack);
+    defer _ = mlx.mlx_array_free(inner);
+    return kernels.finishIndexedAs(c.s, inner, c.svh, c.eids, .bfloat16);
+}
+
+fn sampleMoeI8(c: MoeI8Ctx, arm: usize) anyerror!f64 {
+    const outs = try std.heap.page_allocator.alloc(mlx.mlx_array, c.calls);
+    defer std.heap.page_allocator.free(outs);
+    var made: usize = 0;
+    defer for (outs[0..made]) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    for (outs) |*o| {
+        o.* = try moeI8Call(c, arm);
+        made += 1;
+        _ = mlx.mlx_vector_array_append_value(vec, o.*);
+    }
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var sw = io_util.Stopwatch.init(io);
+    try mlx.check(mlx.mlx_eval(vec));
+    return @as(f64, @floatFromInt(sw.read())) / @as(f64, @floatFromInt(c.calls));
+}
+
+fn checkMoeI8Parity(run: *report.Run, c: MoeI8Ctx) !void {
+    if (!run.hasArm(moe_i8_prefill.arms[1])) return;
+    const ref_arr = try moeI8Call(c, 0);
+    defer _ = mlx.mlx_array_free(ref_arr);
+    var ref_f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ref_f);
+    try mlx.check(mlx.mlx_astype(&ref_f, ref_arr, .float32, c.s));
+    try mlx.check(mlx.mlx_array_eval(ref_f));
+    const n_el = mlx.mlx_array_size(ref_f);
+    const rp = (mlx.mlx_array_data_float32(ref_f) orelse return error.Unreadable)[0..n_el];
+    const got = try moeI8Call(c, 1);
+    defer _ = mlx.mlx_array_free(got);
+    var gf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gf);
+    try mlx.check(mlx.mlx_astype(&gf, got, .float32, c.s));
+    try mlx.check(mlx.mlx_array_eval(gf));
+    const gp = (mlx.mlx_array_data_float32(gf) orelse return error.Unreadable)[0..n_el];
+    var se: f64 = 0;
+    var sr: f64 = 0;
+    for (rp, gp) |rv, gv| {
+        if (!std.math.isFinite(gv)) {
+            run.invalid("moe i8 variant produced non-finite output");
+            return;
+        }
+        const d = @as(f64, gv) - @as(f64, rv);
+        se += d * d;
+        sr += @as(f64, rv) * @as(f64, rv);
+    }
+    if (!(@sqrt(se / @max(sr, 1e-12)) < 0.02)) run.invalid("moe i8 variant exceeded 2% rel_rmse");
+}
+
+fn runMoeI8Prefill(run: *report.Run) anyerror!void {
+    const s = mlx.gpuStream();
+    defer kernels.setDecodeParams(.mul1);
+    var prng = std.Random.DefaultPrng.init(0x2020);
+    const rnd = prng.random();
+    for (MOE_I8_SHAPES) |sh| {
+        if (!listed(run.axis("shape"), sh.name)) continue;
+        try sh.dec.requireTable();
+        const trellis = try randomTrellis(rnd, sh.experts, sh.in, sh.out, sh.n);
+        defer _ = mlx.mlx_array_free(trellis);
+        const suh_h = try std.heap.page_allocator.alloc(u16, @as(usize, @intCast(sh.experts)) * @as(usize, @intCast(sh.in)));
+        defer std.heap.page_allocator.free(suh_h);
+        @memset(suh_h, exl3.f32ToF16Bits(1.0));
+        const svh_h = try std.heap.page_allocator.alloc(u16, @as(usize, @intCast(sh.experts)) * @as(usize, @intCast(sh.out)));
+        defer std.heap.page_allocator.free(svh_h);
+        @memset(svh_h, exl3.f32ToF16Bits(1.0));
+        const suh = mlx.mlx_array_new_data(suh_h.ptr, &[_]c_int{ sh.experts, sh.in }, 2, .float16);
+        defer _ = mlx.mlx_array_free(suh);
+        const svh = mlx.mlx_array_new_data(svh_h.ptr, &[_]c_int{ sh.experts, sh.out }, 2, .float16);
+        defer _ = mlx.mlx_array_free(svh);
+        for (run.axis("slots")) |slots_text| {
+            const nslots = try std.fmt.parseInt(c_int, slots_text, 10);
+            const ids = try std.heap.page_allocator.alloc(u32, @intCast(nslots));
+            defer std.heap.page_allocator.free(ids);
+            for (ids) |*v| v.* = rnd.uintLessThan(u32, @intCast(sh.experts));
+            std.mem.sort(u32, ids, {}, std.sort.asc(u32));
+            const eids = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{nslots}, 1, .uint32);
+            defer _ = mlx.mlx_array_free(eids);
+            const tab_f16 = try kernels.gemmWindowTable(s, eids, nslots, 32, true);
+            defer _ = mlx.mlx_array_free(tab_f16.starts);
+            defer _ = mlx.mlx_array_free(tab_f16.nlives);
+            const tab_i8 = try kernels.gemmWindowTable(s, eids, nslots, kernels.GEMM_I8_WINDOW_MAX_ROWS, true);
+            defer _ = mlx.mlx_array_free(tab_i8.starts);
+            defer _ = mlx.mlx_array_free(tab_i8.nlives);
+            const xs = try std.heap.page_allocator.alloc(u16, @as(usize, @intCast(nslots)) * @as(usize, @intCast(sh.in)));
+            defer std.heap.page_allocator.free(xs);
+            for (xs) |*v| v.* = @truncate(@as(u32, @bitCast((rnd.float(f32) - 0.5) * 0.5)) >> 16);
+            const x = mlx.mlx_array_new_data(xs.ptr, &[_]c_int{ nslots, sh.in }, 2, .bfloat16);
+            defer _ = mlx.mlx_array_free(x);
+            const ctx: MoeI8Ctx = .{ .s = s, .x = x, .trellis = trellis, .suh = suh, .svh = svh, .eids = eids, .tab_f16 = tab_f16, .tab_i8 = tab_i8, .dec = sh.dec, .calls = run.steps(4) };
+            try checkMoeI8Parity(run, ctx);
+            const label = try std.fmt.allocPrint(run.a, "{s} n{d} slots={d}", .{ sh.name, sh.n, nslots });
+            try run.interleave(label, ctx, sampleMoeI8);
+        }
+    }
+}

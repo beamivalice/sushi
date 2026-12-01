@@ -234,6 +234,9 @@ fn gridMatchesSortedChain(rates: [3]c_int, skewed: bool, dec: api.format.Decode)
     const ids = try o.own(mlx.mlx_array_new_data(&id_data, &[_]c_int{ 1, 2048, 8 }, 3, .uint32));
     const scores = try o.own(mlx.mlx_array_new_data(&score_data, &[_]c_int{ 1, 2048, 8 }, 3, .float32));
     // A hash-mask or PAIR1 codebook's reference is its sorted chain with the scale decoded into every weight.
+    const was_i8 = base.int8_prefill_force;
+    base.int8_prefill_force = false;
+    defer base.int8_prefill_force = was_i8;
     base.unfolded_for_test = dec.codebook.isHashMask() or dec.codebook == .pair1;
     defer base.unfolded_for_test = false;
     const want = try o.own(try api.moeClamped(s, x.*, bank, ids.*, scores.*, dec, 10));

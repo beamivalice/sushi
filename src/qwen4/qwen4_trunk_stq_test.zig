@@ -30,6 +30,15 @@ const mtp_policy = @import("../mtp_policy.zig");
 /// A trellis projection through the kernels against its host-decoded dense twin in bf16: the kernels' bar plus the
 /// twin's own weight rounding (a GDN layer on it measures 3.6e-3 and 4.7e-3).
 pub const STQ_PROJECTION_BAR: f64 = 1e-2;
+/// Prefill-width INT8 NAX bar (`rows > PROJECT_ROWS_MAX`): ~1.1% single linear, ~1.5% across a stacked/chained layer.
+const STQ_PROJECTION_PREFILL_BAR: f64 = 2.2e-2;
+
+fn barForRows(rows: c_int) f64 {
+    return if (rows > sushi_exl3.project_rows.PROJECT_ROWS_MAX and sushi_exl3.kernels.int8PrefillActive())
+        STQ_PROJECTION_PREFILL_BAR
+    else
+        STQ_PROJECTION_BAR;
+}
 
 /// Relative RMS error of `got` against `want`, both read as f32.
 pub fn relRms(s: mlx.mlx_stream, got: mlx.mlx_array, want: mlx.mlx_array) !f64 {
@@ -86,7 +95,9 @@ test "trunk STQ: qmatmul serves a trellis triple as its decoded dense twin and r
         const want = try xfm.qmatmul(x, &twin_lin);
         defer _ = mlx.mlx_array_free(want);
         try testing.expectEqualSlices(c_int, &.{ 1, rows, 384 }, mlx.getShape(got));
-        try testing.expect(try relRms(s, got, want) < STQ_PROJECTION_BAR);
+        const rms = try relRms(s, got, want);
+        errdefer std.debug.print("qmatmul rows={d}: relRms={d:.6}\n", .{ rows, rms });
+        try testing.expect(rms < barForRows(rows));
     }
     xfm.config.trunk_quant = null;
     try testing.expectError(error.TrunkQuantMissing, Linear.bind(&xfm.config, stq.w, stq.s, stq.b));
@@ -470,8 +481,9 @@ fn attnTwinCase(stacked: bool) !void {
     try bindLinears(&fa_twin, &xfm.config);
     const slots = [2]*Qwen4TestSlot{ try Qwen4TestSlot.init(testing.allocator, 1), try Qwen4TestSlot.init(testing.allocator, 1) };
     defer for (slots) |sl| sl.deinit(testing.allocator);
-    // A prefill chunk past the stacked launch, a verify block, then single decode ticks.
+    // A prefill chunk past the stacked launch (which seeds the KV cache under INT8 NAX), a verify block, then single decode ticks.
     var offset: c_int = 0;
+    const prefill_bar = if (sushi_exl3.kernels.int8PrefillActive()) STQ_PROJECTION_PREFILL_BAR else STQ_PROJECTION_BAR;
     for ([_]c_int{ 12, 4, 1, 1 }) |seq| {
         const x = try rand(rnd, &.{ 1, seq, @intCast(hidden) }, 2.0, s);
         defer _ = mlx.mlx_array_free(x);
@@ -483,7 +495,9 @@ fn attnTwinCase(stacked: bool) !void {
         defer for (outs) |o| {
             _ = mlx.mlx_array_free(o);
         };
-        try testing.expect(try relRms(s, outs[0], outs[1]) < STQ_PROJECTION_BAR);
+        const rms = try relRms(s, outs[0], outs[1]);
+        errdefer std.debug.print("attnTwin stacked={} seq={d}: relRms={d:.6}\n", .{ stacked, seq, rms });
+        try testing.expect(rms < prefill_bar);
         offset += seq;
         for (slots) |sl| sl.cache.step = @intCast(offset);
     }
@@ -609,7 +623,9 @@ fn gdnTwinCase(stacked: bool) !void {
         defer _ = mlx.mlx_array_free(got);
         const want = try qwen4_gdn.gatedDeltaNetProjected(&xfm, x, &la_twin, &entries[1], 0, 1, seq, seq > 1, null, false);
         defer _ = mlx.mlx_array_free(want);
-        try testing.expect(try relRms(s, got, want) < STQ_PROJECTION_BAR);
+        const rms = try relRms(s, got, want);
+        errdefer std.debug.print("gdnTwin stacked={} seq={d}: relRms={d:.6}\n", .{ stacked, seq, rms });
+        try testing.expect(rms < barForRows(seq));
     }
 }
 

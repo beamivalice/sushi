@@ -4,6 +4,7 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const Arr = mlx.mlx_array;
 const kcfg = @import("hy4_kcfg.zig");
+const exl3_kernels = @import("sushi_exl3").kernels;
 
 /// MLX's `Sigmoid` functor (`unary_ops.h`, the engine's `sushi_sigmoid`) on a float, plus the KV8 affine unpacker
 /// compiled outside `#pragma clang fp contract(off)` so its bf16 multiply-add matches `hy4_latent.zig` byte for byte.
@@ -33,11 +34,14 @@ pub const swiglu_source: [:0]const u8 =
 var swiglu_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 fn getKernel(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, ins: []const [*:0]const u8, src: [:0]const u8) !mlx.mlx_fast_metal_kernel {
+    return getKernelOuts(slot, name, ins, &.{"out"}, src);
+}
+
+fn getKernelOuts(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, src: [:0]const u8) !mlx.mlx_fast_metal_kernel {
     if (slot.*) |k| return k;
-    const outs = [_][*:0]const u8{"out"};
     const iv = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
     defer _ = mlx.mlx_vector_string_free(iv);
-    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+    const ov = mlx.mlx_vector_string_new_data(outs.ptr, outs.len);
     defer _ = mlx.mlx_vector_string_free(ov);
     const k = mlx.mlx_fast_metal_kernel_new(name, iv, ov, src, header, true, false);
     if (k.ctx == null) return error.MetalKernelCompileFailed;
@@ -46,7 +50,7 @@ fn getKernel(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, ins: []cons
 }
 
 /// Which launch a config is for, and its shape.
-const Kind = enum { swiglu, swiglu_finish_prepare, groups, rows, gated, gated_into, gated_prepared_into, sink_sm_causal, sink_sm_mask, ring_keys };
+const Kind = enum { swiglu, swiglu_finish_prepare, swiglu_finish_prepare_i8, groups, rows, gated, gated_into, gated_prepared_into, sink_sm_causal, sink_sm_mask, ring_keys };
 const Key = struct { kind: Kind, a: c_int, b: c_int, c: c_int = 0, d: c_int = 0, e: c_int = 0 };
 var cfgs: kcfg.Cache(Key) = .{};
 
@@ -70,6 +74,15 @@ fn build(k: Key) !kcfg.Config {
         .swiglu_finish_prepare => {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.a, k.b }, 2, .float16));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divExact(k.b, 128) * 32, k.a, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "DIM", k.b));
+        },
+        .swiglu_finish_prepare_i8 => {
+            const blocks = @divExact(k.b, 128);
+            const grid_x = std.math.cast(c_int, @as(i64, blocks) * 32) orelse return error.InvalidShape;
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.a, k.b }, 2, .int8));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.a, blocks }, 2, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, k.a, 1));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "DIM", k.b));
         },
@@ -256,6 +269,20 @@ pub const swiglu_finish_prepare_source: [:0]const u8 =
 ;
 
 var swiglu_finish_prepare_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var swiglu_finish_prepare_i8_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+pub const swiglu_finish_prepare_i8_source: [:0]const u8 = blk: {
+    @setEvalBranchQuota(100_000);
+    const old =
+        \\out[xb + lane] = half((s0 + s2) * sc);
+        \\out[xb + lane + 32u] = half((s1 + s3) * sc);
+        \\out[xb + lane + 64u] = half((s0 - s2) * sc);
+        \\out[xb + lane + 96u] = half((s1 - s3) * sc);
+    ;
+    const new = exl3_kernels.i8QuantBlock("out", "out_s", "o", "DIM", "xb", "false");
+    const at = std.mem.indexOf(u8, swiglu_finish_prepare_source, old).?;
+    break :blk swiglu_finish_prepare_source[0..at] ++ new ++ swiglu_finish_prepare_source[at + old.len ..];
+};
 
 /// `silu(gate) · up` from the two banks' unfinished GEMM rows (`hy4_stq.applyInner`), finished with their `svh`, then
 /// prepared for the down bank (`suh`, Hadamard, f16): the finishes, the SwiGLU and the prepare in one launch, their
@@ -267,6 +294,16 @@ pub fn swigluFinishPrepare(s: mlx.mlx_stream, g_inner: Arr, g_svh: Arr, u_inner:
     var out: [1]Arr = undefined;
     try applyOuts(s, k, &.{ g_inner, g_svh, u_inner, u_svh, d_suh }, cfg, &out);
     return out[0];
+}
+
+pub fn swigluFinishPrepareI8(s: mlx.mlx_stream, g_inner: Arr, g_svh: Arr, u_inner: Arr, u_svh: Arr, d_suh: Arr) ![2]Arr {
+    const sh = mlx.getShape(g_inner);
+    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0 or @rem(sh[1], 128) != 0) return error.InvalidShape;
+    const k = try getKernelOuts(&swiglu_finish_prepare_i8_kernel, "sushi_hy4_swiglu_finish_prepare_i8", &.{ "g_inner", "g_svh", "u_inner", "u_svh", "d_suh" }, &.{ "out", "out_s" }, swiglu_finish_prepare_i8_source);
+    const cfg = try cfgs.get(.{ .kind = .swiglu_finish_prepare_i8, .a = sh[0], .b = sh[1] }, build);
+    var out: [2]Arr = undefined;
+    try applyOuts(s, k, &.{ g_inner, g_svh, u_inner, u_svh, d_suh }, cfg, &out);
+    return out;
 }
 
 /// `recallAt`'s groups [T, take + 1] f32: the picks `order` [T, take] (int32) widened, then each row's own group

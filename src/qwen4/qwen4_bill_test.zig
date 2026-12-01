@@ -2341,10 +2341,36 @@ test "a rate-grouped Flash-Next prefill chunk bills every plane its widest layer
     cfg.expert_rate_groups = 11;
     const rows: u64 = 8162;
     const sorted = rows * cfg.num_experts_per_tok;
-    // At the combine the chain holds, f16 over every sorted row: the gate and up inputs, the gate, up and SwiGLU
-    // planes, one down plane per group and the combined one.
-    const held = sorted * 2 * (@as(u64, cfg.hidden_size) * (2 + 11 + 1) + 3 * @as(u64, cfg.moe_intermediate_size));
+    // At the combine the chain holds int8+scale gate/up/mid inputs beside f16 gate/up and per-group+combined down planes.
+    const h: u64 = cfg.hidden_size;
+    const i: u64 = cfg.moe_intermediate_size;
+    const exl3 = @import("sushi_exl3");
+    const was_i8 = exl3.kernels.int8_prefill_force;
+    defer exl3.kernels.int8_prefill_force = was_i8;
+    const was_moe = exl3.kernels.int8_moe_force;
+    defer exl3.kernels.int8_moe_force = was_moe;
+    const held_i8 = sorted * (2 * (h + h / 32) + (11 + 1) * h * 2 + 2 * i * 2 + (i + i / 32));
+    try t.expectEqual(@as(u64, 5_708_502_800), held_i8);
+    const held = sorted * 2 * (h * (2 + 11 + 1) + 3 * i);
     try t.expectEqual(@as(u64, 6_163_942_400), held);
+    {
+        const nax = exl3.device.forceMatrix(true);
+        defer nax.end();
+        exl3.kernels.int8_prefill_force = true;
+        exl3.kernels.int8_moe_force = false;
+        try t.expectEqual(held, (prefillStreamBytesPerToken(&cfg) - prefillStreamBytesPerToken(&dense)) * rows);
+        exl3.kernels.int8_moe_force = true;
+        try t.expectEqual(held_i8, (prefillStreamBytesPerToken(&cfg) - prefillStreamBytesPerToken(&dense)) * rows);
+    }
+    {
+        const no_nax = exl3.device.forceMatrix(false);
+        defer no_nax.end();
+        exl3.kernels.int8_prefill_force = true;
+        exl3.kernels.int8_moe_force = true;
+        try t.expectEqual(held, (prefillStreamBytesPerToken(&cfg) - prefillStreamBytesPerToken(&dense)) * rows);
+    }
+    exl3.kernels.int8_prefill_force = false;
+    exl3.kernels.int8_moe_force = false;
     try t.expectEqual(held, (prefillStreamBytesPerToken(&cfg) - prefillStreamBytesPerToken(&dense)) * rows);
     // The STQ 4bpw pack's two groups stay inside the fitted gather-sort expansion.
     cfg.expert_rate_groups = 2;

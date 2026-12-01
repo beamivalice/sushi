@@ -772,23 +772,50 @@ test "dsv41 forward cap: a wide forward's row term is the shape sum of its wides
     tiny.rate_groups = 3;
     const rel_stq = try releaseStqForTest();
     const rel = try parseText(release_config);
-    const Case = struct { c: *const Config, rows: u64, shapes: u64 };
+    const exl3_kernels = @import("sushi_exl3").kernels;
+    const was_i8 = exl3_kernels.int8_prefill_force;
+    defer exl3_kernels.int8_prefill_force = was_i8;
+    const was_moe = exl3_kernels.int8_moe_force;
+    defer exl3_kernels.int8_moe_force = was_moe;
+    const Case = struct { c: *const Config, rows: u64, shapes: u64, i8_shapes: u64 };
     // At `parseText`'s arms, the served kernels'. The tiny: layer 2 (Engram, KV source and index owner) at its routed chain over six pools; its trace at three
     // pools reads these less the three spill pools. The release: layer 14 (the same roles) over ten pools (the STQ
     // pack's combined chain) or the FP4 experts' sorted gather.
-    for ([_]Case{
-        .{ .c = &tiny, .rows = 512, .shapes = 18_890_752 },
-        .{ .c = &tiny, .rows = 2048, .shapes = 58_998_784 },
-        .{ .c = &tiny, .rows = 8192, .shapes = 234_749_952 },
-        .{ .c = &rel_stq, .rows = 363, .shapes = 410_353_664 },
-        .{ .c = &rel_stq, .rows = 2048, .shapes = 2_199_404_544 },
-        .{ .c = &rel_stq, .rows = 4096, .shapes = 4_397_432_832 },
-        .{ .c = &rel_stq, .rows = 8192, .shapes = 8_787_296_256 },
-        .{ .c = &rel, .rows = 2048, .shapes = 1_257_570_304 },
-    }) |k| {
-        const got = k.c.forwardCap(k.rows, k.rows) - BILL_MARGIN_BYTES;
-        errdefer std.debug.print("{d} rows: shape sum {d}\n", .{ k.rows, got });
-        try testing.expectEqual(k.shapes, got);
+    const cases = [_]Case{
+        .{ .c = &tiny, .rows = 512, .shapes = 18_890_752, .i8_shapes = 18_890_752 },
+        .{ .c = &tiny, .rows = 2048, .shapes = 58_998_784, .i8_shapes = 55_951_360 },
+        .{ .c = &tiny, .rows = 8192, .shapes = 234_749_952, .i8_shapes = 222_560_256 },
+        .{ .c = &rel_stq, .rows = 363, .shapes = 410_353_664, .i8_shapes = 388_005_888 },
+        .{ .c = &rel_stq, .rows = 2048, .shapes = 2_199_404_544, .i8_shapes = 2_077_507_584 },
+        .{ .c = &rel_stq, .rows = 4096, .shapes = 4_397_432_832, .i8_shapes = 4_153_638_912 },
+        .{ .c = &rel_stq, .rows = 8192, .shapes = 8_787_296_256, .i8_shapes = 8_299_708_416 },
+        .{ .c = &rel, .rows = 2048, .shapes = 1_257_570_304, .i8_shapes = 1_257_570_304 },
+    };
+    const exl3_dev = @import("sushi_exl3").device;
+    for (cases) |k| {
+        {
+            const nax = exl3_dev.forceMatrix(true);
+            defer nax.end();
+            exl3_kernels.int8_prefill_force = true;
+            exl3_kernels.int8_moe_force = true;
+            const got_i8 = k.c.forwardCap(k.rows, k.rows) - BILL_MARGIN_BYTES;
+            errdefer std.debug.print("{d} rows i8: shape sum {d}\n", .{ k.rows, got_i8 });
+            try testing.expectEqual(k.i8_shapes, got_i8);
+        }
+        {
+            const no_nax = exl3_dev.forceMatrix(false);
+            defer no_nax.end();
+            exl3_kernels.int8_prefill_force = true;
+            exl3_kernels.int8_moe_force = true;
+            const got_nonax = k.c.forwardCap(k.rows, k.rows) - BILL_MARGIN_BYTES;
+            errdefer std.debug.print("{d} rows non-nax: shape sum {d}\n", .{ k.rows, got_nonax });
+            try testing.expectEqual(k.shapes, got_nonax);
+        }
+        exl3_kernels.int8_prefill_force = false;
+        exl3_kernels.int8_moe_force = false;
+        const got_f16 = k.c.forwardCap(k.rows, k.rows) - BILL_MARGIN_BYTES;
+        errdefer std.debug.print("{d} rows f16: shape sum {d}\n", .{ k.rows, got_f16 });
+        try testing.expectEqual(k.shapes, got_f16);
     }
 }
 
@@ -796,24 +823,38 @@ test "dsv41 forward cap: a resident plan's route makes no spill pool, so its wid
     var tiny = try parseText(stq_tiny_config);
     tiny.rate_groups = 3;
     var rel_stq = try releaseStqForTest();
-    const Case = struct { c: *Config, rows: u64, shapes: u64, attn_wins_streamed: bool = false };
-    for ([_]Case{
-        .{ .c = &tiny, .rows = 512, .shapes = 18_890_752, .attn_wins_streamed = true },
-        .{ .c = &tiny, .rows = 2048, .shapes = 48_119_808 },
-        .{ .c = &tiny, .rows = 8192, .shapes = 184_713_216 },
-        .{ .c = &rel_stq, .rows = 363, .shapes = 249_626_624 },
-        .{ .c = &rel_stq, .rows = 2048, .shapes = 1_325_875_200 },
-        .{ .c = &rel_stq, .rows = 4096, .shapes = 2_650_472_448 },
-        .{ .c = &rel_stq, .rows = 8192, .shapes = 5_293_359_104 },
-    }) |k| {
-        k.c.spill_pools = true;
-        const streamed = k.c.forwardCap(k.rows, k.rows) - BILL_MARGIN_BYTES;
-        k.c.spill_pools = false;
-        const got = k.c.forwardCap(k.rows, k.rows) - BILL_MARGIN_BYTES;
-        errdefer std.debug.print("{d} rows: resident shape sum {d}, streamed {d}\n", .{ k.rows, got, streamed });
-        try testing.expectEqual(k.shapes, got);
-        try testing.expectEqual(wide_bytes.bytesAt(k.c, k.rows, k.rows, k.c.rate_groups), got);
-        if (k.attn_wins_streamed) try testing.expectEqual(streamed, got) else try testing.expect(got < streamed);
+    const exl3_kernels = @import("sushi_exl3").kernels;
+    const was_i8 = exl3_kernels.int8_prefill_force;
+    defer exl3_kernels.int8_prefill_force = was_i8;
+    const was_moe = exl3_kernels.int8_moe_force;
+    defer exl3_kernels.int8_moe_force = was_moe;
+    const Case = struct { c: *Config, rows: u64, shapes: u64, i8_shapes: u64, attn_wins_streamed: bool = false };
+    const cases = [_]Case{
+        .{ .c = &tiny, .rows = 512, .shapes = 18_890_752, .i8_shapes = 18_890_752, .attn_wins_streamed = true },
+        .{ .c = &tiny, .rows = 2048, .shapes = 48_119_808, .i8_shapes = 48_119_808 },
+        .{ .c = &tiny, .rows = 8192, .shapes = 184_713_216, .i8_shapes = 182_681_600 },
+        .{ .c = &rel_stq, .rows = 363, .shapes = 249_626_624, .i8_shapes = 245_055_488 },
+        .{ .c = &rel_stq, .rows = 2048, .shapes = 1_325_875_200, .i8_shapes = 1_307_017_216 },
+        .{ .c = &rel_stq, .rows = 4096, .shapes = 2_650_472_448, .i8_shapes = 2_612_740_096 },
+        .{ .c = &rel_stq, .rows = 8192, .shapes = 5_293_359_104, .i8_shapes = 5_217_878_016 },
+    };
+    const exl3_dev = @import("sushi_exl3").device;
+    for ([_]bool{ true, false }) |i8_on| {
+        const nax = exl3_dev.forceMatrix(i8_on);
+        defer nax.end();
+        exl3_kernels.int8_prefill_force = i8_on;
+        exl3_kernels.int8_moe_force = i8_on;
+        for (cases) |k| {
+            k.c.spill_pools = true;
+            const streamed = k.c.forwardCap(k.rows, k.rows) - BILL_MARGIN_BYTES;
+            k.c.spill_pools = false;
+            const got = k.c.forwardCap(k.rows, k.rows) - BILL_MARGIN_BYTES;
+            const want = if (i8_on) k.i8_shapes else k.shapes;
+            errdefer std.debug.print("{d} rows (i8={}): resident shape sum {d}, streamed {d}\n", .{ k.rows, i8_on, got, streamed });
+            try testing.expectEqual(want, got);
+            try testing.expectEqual(wide_bytes.bytesAt(k.c, k.rows, k.rows, k.c.rate_groups), got);
+            if (k.attn_wins_streamed) try testing.expectEqual(streamed, got) else try testing.expect(got < streamed);
+        }
     }
 }
 

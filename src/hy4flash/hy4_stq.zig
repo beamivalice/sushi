@@ -91,6 +91,14 @@ pub fn wideInnerApplies(x: Arr, b: Bank) bool {
         sh[1] == b.inDim() and @rem(b.outDim(), 128) == 0;
 }
 
+/// Whether zero-middleman `int8 x int8` NAX prefill serves `b`.
+pub fn bankInt8Serves(b: Bank) bool {
+    const sh = mlx.getShape(b.w);
+    if (sh.len != 4 or @rem(b.inDim(), 128) != 0) return false;
+    const rate = exl3.kernels.packedRate(sh[3]) catch return false;
+    return exl3.kernels.int8NaxServes(b.dec, rate, b.outDim());
+}
+
 /// The bank's GEMM of rows already prepared (`prepareIndexed`'s f16 rows), before its finish: decoded to f16 and
 /// multiplied where that serves, in the sorted GEMM's K order (the fused arm where MLX would split K), else the sorted
 /// GEMM.
@@ -146,10 +154,34 @@ pub fn applyPreparedStored(o: *Ops, prepared: Arr, b: Bank) !Arr {
     return try o.own(try exl3.kernels.finishIndexedAs(o.s, inner, b.svh, inputs.slots, .bfloat16));
 }
 
+pub fn applyPreparedInnerI8(o: *Ops, prepared: exl3.kernels.PreparedI8, b: Bank) !Arr {
+    try b.dec.requireTable();
+    exl3.kernels.setDecodeParams(b.dec);
+    return o.own(try exl3.kernels.innerDenseNaxI8(o.s, prepared, b.w));
+}
+
+pub fn applyInnerI8(o: *Ops, x: Arr, b: Bank) !Arr {
+    try b.dec.requireTable();
+    exl3.kernels.setDecodeParams(b.dec);
+    const xb = try o.cast(x, .bfloat16);
+    const rows = mlx.getShape(xb)[0];
+    const inputs = try exl3.linear.gemmInputs(1, @intCast(rows), exl3.kernels.gemmWindowRows());
+    var prepared = try exl3.kernels.prepareIndexedI8(o.s, xb, b.suh, inputs.slots);
+    defer prepared.deinit();
+    return o.own(try exl3.kernels.innerDenseNaxI8(o.s, prepared, b.w));
+}
+
+pub fn applyPreparedStoredI8(o: *Ops, prepared: exl3.kernels.PreparedI8, b: Bank) !Arr {
+    const inner = try applyPreparedInnerI8(o, prepared, b);
+    const inputs = try exl3.linear.gemmInputs(1, @intCast(mlx.getShape(prepared.q)[0]), exl3.kernels.gemmWindowRows());
+    return try o.own(try exl3.kernels.finishIndexedAs(o.s, inner, b.svh, inputs.slots, .bfloat16));
+}
+
 /// A wide chunk through a bank the shared decoded arm refuses (past `trunk_gemm.DECODED_MAX_WEIGHTS`, or a K order
 /// only the fused arm keeps): `applyPreparedStored` of its prepared rows, the sorted GEMM's bytes. Null where the
 /// shared arms serve.
 fn applyWideDecoded(o: *Ops, x: Arr, b: Bank) !?Arr {
+    if (bankInt8Serves(b)) return null;
     if (!exl3.trunk_gemm.decodedCanServe() or exl3.linear.force_arm != null) return null;
     const sh = mlx.getShape(x);
     if (sh.len != 2) return null;
@@ -263,6 +295,9 @@ pub fn makeIdentityBf16(gpa: std.mem.Allocator, s: mlx.mlx_stream, in: usize) !A
 
 /// Decodes `b` to a dense BF16 `[out, in]` using a pre-built `[in, in]` BF16 identity matrix.
 pub fn decodeDenseWithEye(s: mlx.mlx_stream, b: Bank, eye_bf16: Arr) !Arr {
+    const was_i8 = exl3.kernels.int8_prefill_force;
+    exl3.kernels.int8_prefill_force = false;
+    defer exl3.kernels.int8_prefill_force = was_i8;
     var o: Ops = .{ .s = s };
     defer o.deinit();
     // Row i of the product is column i of W: [in, out] = Wᵀ, exact in BF16 (one term a sum).

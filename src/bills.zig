@@ -495,11 +495,47 @@ pub fn fp8DequantScratchBytes(config: *const model_mod.ModelConfig, fwd: u64) u6
     return archHook("fp8Scratch", u64, config, .{fwd}) orelse 0;
 }
 
+/// Whether zero-middleman INT8 NAX prefill serves every trellis trunk linear in `config`,
+/// eliminating the decoded f16 weight scratch (`DECODED_SCRATCH_BYTES`).
+fn trunkInt8ServesConfig(config: *const model_mod.ModelConfig) bool {
+    const dec = config.trunk_quant orelse return false;
+    if (!sushi_exl3.kernels.int8PrefillActive()) return false;
+    const rate: sushi_exl3.format.Rate = config.trunk_quant_rate orelse blk: {
+        if (dec.table) |ti| if (ti < sushi_exl3.codebook_tables.tables.len) break :blk sushi_exl3.codebook_tables.tables[ti].rateOf(0);
+        break :blk .{ .n = 64 };
+    };
+    if (sushi_exl3.format.int8WeightScale(dec, rate) == null) return false;
+    const h: u64 = config.hidden_size;
+    if (h == 0 or @rem(h, 128) != 0) return false;
+    const v_hd: u64 = if (config.v_head_dim != 0) config.v_head_dim else config.head_dim;
+    const g_hd: u64 = if (config.global_head_dim != 0) config.global_head_dim else config.head_dim;
+    const g_vhd: u64 = if (config.global_v_head_dim != 0) config.global_v_head_dim else if (config.global_head_dim != 0) config.global_head_dim else v_hd;
+    const dims = [_]u64{
+        h,
+        @as(u64, config.num_attention_heads) * config.head_dim,
+        @as(u64, config.num_key_value_heads) * config.head_dim,
+        @as(u64, config.num_key_value_heads) * v_hd,
+        @as(u64, config.num_global_key_value_heads) * g_hd,
+        @as(u64, config.num_global_key_value_heads) * g_vhd,
+        if (config.intermediate_size_declared) @as(u64, config.intermediate_size) else 0,
+        config.shared_expert_intermediate_size,
+        @as(u64, config.linear_num_key_heads) * config.linear_key_head_dim,
+        @as(u64, config.linear_num_value_heads) * config.linear_value_head_dim,
+    };
+    for (dims) |d| {
+        if (d == 0) continue;
+        const dc = std.math.cast(c_int, d) orelse return false;
+        if (!sushi_exl3.kernels.int8NaxServes(dec, rate, dc)) return false;
+    }
+    return true;
+}
+
 /// The f16 weight a trellis trunk linear decodes into when a forward is wide enough for MLX's GEMM
 /// (`trunk_gemm.decodedServes`).
 pub fn trunkDecodeScratchBytes(config: *const model_mod.ModelConfig, fwd: u64) u64 {
     if (config.trunk_quant == null or fwd < @as(u64, @intCast(sushi_exl3.trunk_gemm.DECODED_MIN_ROWS))) return 0;
     if (!sushi_exl3.trunk_gemm.decodedCanServe()) return 0;
+    if (trunkInt8ServesConfig(config)) return 0;
     return sushi_exl3.trunk_gemm.DECODED_SCRATCH_BYTES;
 }
 
@@ -2269,7 +2305,12 @@ pub fn rateGroupedPrefillBytesPerRow(config: *const model_mod.ModelConfig) u64 {
     const one_plane = cooler_side.onEngine(config) and !config.expert_streaming;
     const down: u64 = if (one_plane or pools == 1) 1 else pools + 1;
     const top_k: u64 = @max(@as(u64, config.num_experts_per_tok), 1);
-    return top_k * 2 * (@as(u64, config.hidden_size) * (2 + down) + 3 * @as(u64, config.moe_intermediate_size));
+    const h: u64 = config.hidden_size;
+    const i: u64 = config.moe_intermediate_size;
+    if (sushi_exl3.kernels.int8MoeActive() and @rem(h, 128) == 0 and @rem(i, 128) == 0) {
+        return top_k * (2 * (h + h / 32) + down * h * 2 + 2 * i * 2 + (i + i / 32));
+    }
+    return top_k * 2 * (h * (2 + down) + 3 * i);
 }
 
 /// Whether `affine_int8_nax` is enabled and supported on the active hardware.
@@ -5657,6 +5698,25 @@ test "a trellis trunk's prefill bill carries one decoded bank pair from the deco
     stq.trunk_quant = sushi_exl3.format.Decode.tabled(.spec1, .w15);
     const min: u64 = @intCast(sushi_exl3.trunk_gemm.DECODED_MIN_ROWS);
     defer sushi_exl3.trunk_gemm.can_serve_for_test = null;
+    const was_i8 = sushi_exl3.kernels.int8_prefill_force;
+    defer sushi_exl3.kernels.int8_prefill_force = was_i8;
+    // Non-128-aligned trunk (`num_key_value_heads = 3, head_dim = 192 -> 576`) keeps decoded scratch even with NAX INT8 on.
+    {
+        const nax = sushi_exl3.device.forceMatrix(true);
+        defer nax.end();
+        sushi_exl3.trunk_gemm.can_serve_for_test = true;
+        sushi_exl3.kernels.int8_prefill_force = true;
+        try t.expectEqual(sushi_exl3.trunk_gemm.DECODED_SCRATCH_BYTES, trunkDecodeScratchBytes(&stq, 4096));
+        // A 128-aligned trunk drops decoded scratch when NAX + INT8 are active.
+        var aligned = fixtures.mimoV2FlashBillConfig();
+        aligned.trunk_quant = sushi_exl3.format.Decode.tabled(.spec1, .w15);
+        try t.expectEqual(@as(u64, 0), trunkDecodeScratchBytes(&aligned, 4096));
+        // Without NAX matrix units, even a 128-aligned trunk keeps its FP16 decoded scratch bill.
+        const no_nax = sushi_exl3.device.forceMatrix(false);
+        defer no_nax.end();
+        try t.expectEqual(sushi_exl3.trunk_gemm.DECODED_SCRATCH_BYTES, trunkDecodeScratchBytes(&aligned, 4096));
+    }
+    sushi_exl3.kernels.int8_prefill_force = false;
     // A GPU without the NAX GEMM never decodes the weight, so its bill holds none.
     sushi_exl3.trunk_gemm.can_serve_for_test = false;
     try t.expectEqual(@as(u64, 0), trunkDecodeScratchBytes(&stq, 4096));

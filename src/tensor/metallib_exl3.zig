@@ -390,6 +390,7 @@ fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
             \\  }}
             \\  return exl3_decode2_fc(uint2(uint(cw[slot]), 0u), N).x;
             \\}}
+            \\__attribute__((always_inline)) static inline bool exl3_fold4096_fc() {{ return (FC_B{d} || FC_I{d} == 2) && FC_B{d}; }}
             \\#define exl3_pairh(cw) exl3_pairh_fc((cw), N)
             \\#define exl3_mma_pairh(cw) exl3_mma_pairh_fc((cw), N)
             \\#define exl3_decode2(cw) exl3_decode2_fc((cw), N)
@@ -420,6 +421,9 @@ fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
             cb_fc,
             fold_b,
             p1_b,
+            p1_b,
+            cb_fc,
+            fold_b,
         });
         // Include only the non-template parts of `HELPERS_TAIL` (`exl3_end`, `exl3_window`, `exl3_lane_sh`,
         // and `exl3_win` / `exl3_pair_window`) since `EXL3_LANE_FIRST` is a function constant here.
@@ -460,12 +464,13 @@ fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
                 \\  const float2 w = exl3_decode2_fc(uint2(0u, uint(cw[slot | 1u])), N);
                 \\  return (slot & 1u) != 0u ? w.y : w.x;
                 \\}}
+                \\__attribute__((always_inline)) static inline bool exl3_fold4096_fc() {{ return FC_B{d}; }}
                 \\#define exl3_pairh(cw) exl3_pairh_fc((cw), N)
                 \\#define exl3_mma_pairh(cw) exl3_mma_pairh_fc((cw), N)
                 \\#define exl3_decode2(cw) exl3_decode2_fc((cw), N)
                 \\#define exl3_slot(cw, slot) exl3_slot_fc((cw), (slot), N)
                 \\
-            , .{ win_fc, fc_pair1_mult, fc_pair1_mask0, fc_pair1_rot, fc_pair1_mask1, fold_b, fold_b, fold_b });
+            , .{ win_fc, fc_pair1_mult, fc_pair1_mask0, fc_pair1_rot, fc_pair1_mask1, fold_b, fold_b, fold_b, fold_b });
         } else {
             try emitPair1RowsTable(&raw, a);
             try raw.print(a,
@@ -492,12 +497,13 @@ fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
                 \\  const float2 w = exl3_decode2_n<N>(uint2(0u, uint(cw[slot | 1u])));
                 \\  return (slot & 1u) != 0u ? w.y : w.x;
                 \\}}
+                \\__attribute__((always_inline)) static inline bool exl3_fold4096_fc() {{ return FC_B{d}; }}
                 \\#define exl3_pairh(cw) exl3_pairh_n<N>((cw))
                 \\#define exl3_mma_pairh(cw) exl3_mma_pairh_n<N>((cw))
                 \\#define exl3_decode2(cw) exl3_decode2_n<N>((cw))
                 \\#define exl3_slot(cw, slot) exl3_slot_n<N>((cw), (slot))
                 \\
-            , .{ win_fc, fold_b, fold_b, fold_b });
+            , .{ win_fc, fold_b, fold_b, fold_b, fold_b });
         }
     } else {
         try raw.appendSlice(a, "#define EXL3_LANE_FIRST 0u\n");
@@ -539,12 +545,13 @@ fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
                 \\__attribute__((always_inline)) static inline float exl3_slot_fc(thread const ushort *cw, uint slot, uint N) {{
                 \\  return exl3_decode2_fc(uint2(uint(cw[slot]), 0u), N).x;
                 \\}}
+                \\__attribute__((always_inline)) static inline bool exl3_fold4096_fc() {{ return (FC_I{d} == 2) && FC_B{d}; }}
                 \\#define exl3_pairh(cw) exl3_pairh_fc((cw), N)
                 \\#define exl3_mma_pairh(cw) exl3_mma_pairh_fc((cw), N)
                 \\#define exl3_decode2(cw) exl3_decode2_fc((cw), N)
                 \\#define exl3_slot(cw, slot) exl3_slot_fc((cw), (slot), N)
                 \\
-            , .{ win_fc, cb_fc, mult_fc, mask_fc, cb_fc, cb_fc, cb_fc, fold_b, cb_fc, fold_b, cb_fc, fold_b });
+            , .{ win_fc, cb_fc, mult_fc, mask_fc, cb_fc, cb_fc, cb_fc, fold_b, cb_fc, fold_b, cb_fc, fold_b, cb_fc, fold_b });
         } else {
             try raw.print(a,
                 \\template<uint N> __attribute__((always_inline)) static inline half2 exl3_unscaled_n(uint2 cw) {{
@@ -594,12 +601,13 @@ fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
                 \\template<uint N> __attribute__((always_inline)) static inline float exl3_slot_n(thread const ushort *cw, uint slot) {{
                 \\  return exl3_decode2_n<N>(uint2(uint(cw[slot]), 0u)).x;
                 \\}}
+                \\__attribute__((always_inline)) static inline bool exl3_fold4096_fc() {{ return (FC_I{d} == 2) && FC_B{d}; }}
                 \\#define exl3_pairh(cw) exl3_pairh_n<N>((cw))
                 \\#define exl3_mma_pairh(cw) exl3_mma_pairh_n<N>((cw))
                 \\#define exl3_decode2(cw) exl3_decode2_n<N>((cw))
                 \\#define exl3_slot(cw, slot) exl3_slot_n<N>((cw), (slot))
                 \\
-            , .{ cb_fc, cb_fc, cb_fc, fold_b, cb_fc, fold_b, cb_fc, fold_b });
+            , .{ cb_fc, cb_fc, cb_fc, fold_b, cb_fc, fold_b, cb_fc, fold_b, cb_fc, fold_b });
         }
     }
     try raw.appendSlice(a, kernel_src.HELPERS_TAIL);
@@ -981,6 +989,22 @@ fn buildNaxFragsFc(a: std.mem.Allocator) ![]u8 {
         \\__attribute__((always_inline)) static inline nfrag rows_wfrag_fc(uint N, const device uint *words, uint lane, uint, uint) {
         \\  return nax_wfrag_fc<false>(N, words, lane);
         \\}
+        \\__attribute__((always_inline)) static inline uint nax_pack_i8_4(half2 a, half2 b) {
+        \\  const uchar4 c0 = as_type<uchar4>(a);
+        \\  const uchar4 c1 = as_type<uchar4>(b);
+        \\  return as_type<uint>(uchar4(c0.x, c0.z, c1.x, c1.z));
+        \\}
+        \\__attribute__((always_inline)) static inline uint2 nax_wfrag_i8_fc(uint N, const device uint *words, uint lane, half inv_sw_h) {
+        \\  const half2 inv2 = half2(inv_sw_h);
+        \\  const bool fold = exl3_fold4096_fc();
+        \\  const nfrag w = fold ? nax_wfrag_fc<false>(N, words, lane) : nax_wfrag_fc<true>(N, words, lane);
+        \\  const half2 bias = fold ? half2(0.375h) : half2(1536.0h);
+        \\  const half2 q0 = metal::fma(half2(w[0], w[1]), inv2, bias);
+        \\  const half2 q1 = metal::fma(half2(w[2], w[3]), inv2, bias);
+        \\  const half2 q2 = metal::fma(half2(w[4], w[5]), inv2, bias);
+        \\  const half2 q3 = metal::fma(half2(w[6], w[7]), inv2, bias);
+        \\  return uint2(nax_pack_i8_4(q0, q1), nax_pack_i8_4(q2, q3));
+        \\}
         \\
     ;
     return std.mem.concat(a, u8, &.{ prefix, kernels.GEMM_NAX_FRAGS[tail_at..] });
@@ -1098,6 +1122,7 @@ fn fcSingleRateNhw(a: std.mem.Allocator, base: []const u8) ![]u8 {
     s = try replaceOptAlloc(a, s, "smat_group<N>(", "smat_group_fc<false>(N, ");
     s = try replaceOptAlloc(a, s, "nax_wfrag_k<N, true>(", "nax_wfrag_fc<true>(N, ");
     s = try replaceOptAlloc(a, s, "nax_wfrag_k<N>(", "nax_wfrag_fc<false>(N, ");
+    s = try replaceOptAlloc(a, s, "nax_wfrag_i8_k<N>(", "nax_wfrag_i8_fc(N, ");
     s = try replaceOptAlloc(a, s, "rows_wfrag<N>(", "rows_wfrag_fc(N, ");
     s = try ensureUnrollP4(a, s);
     return s;
@@ -1111,6 +1136,7 @@ fn fcCleanSource(a: std.mem.Allocator, base: []const u8) ![]u8 {
     s = try replaceOptAlloc(a, s, "threadgroup float vals[(uint(TOPK) + 1u) * 128u];", std.fmt.comptimePrint("threadgroup float vals[{d}u * 128u];", .{tg_caps.topk_fused + 1}));
     s = try replaceOptAlloc(a, s, "threadgroup uint counts[uint(EXPERTS)];", std.fmt.comptimePrint("threadgroup uint counts[{d}u];", .{tg_caps.experts}));
     s = try replaceOptAlloc(a, s, "constexpr uint IT = uint(IDIM) / TILE;", "const uint IT = uint(IDIM) / TILE;");
+    s = try replaceOptAlloc(a, s, "constexpr uint KB = uint(IDIM) / 128u;", "const uint KB = uint(IDIM) / 128u;");
     s = try replaceOptAlloc(a, s, "constexpr uint OT = uint(ODIM) / TILE;", "const uint OT = uint(ODIM) / TILE;");
     s = try replaceOptAlloc(a, s, "constexpr uint OT = uint(ODIM) / 16u;", "const uint OT = uint(ODIM) / 16u;");
     s = try replaceOptAlloc(a, s, "constexpr uint SGS = uint(IDIM) / 128u;", "const uint SGS = uint(IDIM) / 128u;");
@@ -1639,42 +1665,70 @@ fn srcTokenPairUnsorted(a: std.mem.Allocator, _: usize) ![]const u8 {
     return replaceOnceAlloc(a, kernels.TOKEN_PAIR_PREPARE_MULTI_SOURCE, "const uint orig = uint(order[slot]);", "const uint orig = slot;");
 }
 
+fn srcTokenPairUnsortedI8(a: std.mem.Allocator, _: usize) ![]const u8 {
+    return replaceOnceAlloc(a, kernels.TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE, "const uint orig = uint(order[slot]);", "const uint orig = slot;");
+}
+
 fn srcCombine(a: std.mem.Allocator, chained: usize) ![]const u8 {
     return rate_groups.combineSource(a, rate_groups.COMBINE_PLANES, chained != 0);
 }
 
-fn srcFzPrefillPrep(a: std.mem.Allocator, _: usize) ![]const u8 {
+fn srcFzPrefillPrepWith(a: std.mem.Allocator, body_a: []const u8, body_b: []const u8, outs_a: []const [*:0]const u8, outs_b: []const [*:0]const u8) ![]const u8 {
     const a_part: fuse.Part = .{
         .launch = .{ .tgs = .{ 1, 1, 1 }, .threads = 128, .ints = &.{ .{ .name = "IDIM", .value = 0 }, .{ .name = "TOPK", .value = 0 } }, .outs = &.{} },
-        .body = rate_groups.PREFILL_PAIR_PREP_SOURCE,
+        .body = body_a,
         .ins = &.{ "x", "suhg", "suhu", "slots", "order" },
-        .outs = &.{ "yg", "yu" },
+        .outs = outs_a,
     };
     const b_part: fuse.Part = .{
         .launch = .{ .tgs = .{ 1, 1, 1 }, .threads = 128, .ints = &.{ .{ .name = "IDIM", .value = 0 }, .{ .name = "TOPK", .value = 0 } }, .outs = &.{} },
-        .body = rate_groups.SHARED_PREFILL_PREP_SOURCE,
+        .body = body_b,
         .ins = &.{ "x", "suhg", "suhu", "slots" },
-        .outs = &.{ "yg", "yu" },
+        .outs = outs_b,
     };
     return fuse.sourceRuntime(a, a_part, b_part);
 }
 
-fn srcFzPrefillMid(a: std.mem.Allocator, _: usize) ![]const u8 {
-    const a_body = try fcCleanSource(a, rate_groups.MID_PLANES_MULTI_SOURCE);
-    const b_body = try fcCleanSource(a, rate_groups.SHARED_MID_MULTI_SOURCE);
+fn srcFzPrefillPrep(a: std.mem.Allocator, _: usize) ![]const u8 {
+    return srcFzPrefillPrepWith(a, rate_groups.PREFILL_PAIR_PREP_SOURCE, rate_groups.SHARED_PREFILL_PREP_SOURCE, &.{ "yg", "yu" }, &.{ "yg", "yu" });
+}
+
+fn srcFzPrefillPrepI8(a: std.mem.Allocator, _: usize) ![]const u8 {
+    return srcFzPrefillPrepWith(a, rate_groups.PREFILL_PAIR_PREP_I8_SOURCE, rate_groups.SHARED_PREFILL_PREP_I8_SOURCE, &.{ "yg", "yg_s", "yu", "yu_s" }, &.{ "yg", "yg_s", "yu", "yu_s" });
+}
+
+fn srcFzPrefillPrepSharedI8(a: std.mem.Allocator, _: usize) ![]const u8 {
+    return srcFzPrefillPrepWith(a, rate_groups.PREFILL_PAIR_PREP_SOURCE, rate_groups.SHARED_PREFILL_PREP_I8_SOURCE, &.{ "yg", "yu" }, &.{ "yg", "yg_s", "yu", "yu_s" });
+}
+
+fn srcFzPrefillMidWith(a: std.mem.Allocator, raw_a: []const u8, raw_b: []const u8, outs_a: []const [*:0]const u8, outs_b: []const [*:0]const u8) ![]const u8 {
+    const a_body = try fcCleanSource(a, raw_a);
+    const b_body = try fcCleanSource(a, raw_b);
     const a_part: fuse.Part = .{
         .launch = .{ .tgs = .{ 1, 1, 1 }, .threads = 128, .ints = &.{ .{ .name = "ODIM", .value = 0 }, .{ .name = "CLAMP_LIMIT", .value = 0 } }, .outs = &.{} },
         .body = a_body,
         .ins = &rate_groups.MID_PLANES_INS,
-        .outs = &.{"yd"},
+        .outs = outs_a,
     };
     const b_part: fuse.Part = .{
         .launch = .{ .tgs = .{ 1, 1, 1 }, .threads = 128, .ints = &.{ .{ .name = "ODIM", .value = 0 }, .{ .name = "CLAMP_LIMIT", .value = 0 } }, .outs = &.{} },
         .body = b_body,
         .ins = &.{ "ig", "iu", "svhg", "svhu", "suhd" },
-        .outs = &.{"yd"},
+        .outs = outs_b,
     };
     return fuse.sourceRuntime(a, a_part, b_part);
+}
+
+fn srcFzPrefillMid(a: std.mem.Allocator, _: usize) ![]const u8 {
+    return srcFzPrefillMidWith(a, rate_groups.MID_PLANES_MULTI_SOURCE, rate_groups.SHARED_MID_MULTI_SOURCE, &.{"yd"}, &.{"yd"});
+}
+
+fn srcFzPrefillMidI8(a: std.mem.Allocator, _: usize) ![]const u8 {
+    return srcFzPrefillMidWith(a, rate_groups.MID_PLANES_MULTI_I8_SOURCE, rate_groups.SHARED_MID_MULTI_I8_SOURCE, &.{ "yd", "yd_s" }, &.{ "yd", "yd_s" });
+}
+
+fn srcFzPrefillMidSharedI8(a: std.mem.Allocator, _: usize) ![]const u8 {
+    return srcFzPrefillMidWith(a, rate_groups.MID_PLANES_MULTI_SOURCE, rate_groups.SHARED_MID_MULTI_I8_SOURCE, &.{"yd"}, &.{ "yd", "yd_s" });
 }
 
 fn srcClampedMidDown(a: std.mem.Allocator, _: usize) ![]const u8 {
@@ -2055,6 +2109,13 @@ const static_simd_specs = [_]KernelSpec{
         .params = &.{ .{ .name = "X", .kind = .io_dtype, .dtypes = &floats }, fcInt("IDIM") },
     },
     .{
+        .name = "sushi_exl3_prepare_h128_i8",
+        .source = kernels.PREPARE_I8_SOURCE,
+        .inputs = &.{ inSlot("x", par("X")), inSlot("suh", fix(.float16)), idxSlot("slots") },
+        .outputs = &.{ outSlot("y", fix(.int8)), outSlot("scales", fix(.float32)) },
+        .params = &.{ .{ .name = "X", .kind = .io_dtype, .dtypes = &floats }, fcInt("IDIM") },
+    },
+    .{
         .name = "sushi_exl3_finish_h128",
         .source = kernels.FINISH_SOURCE,
         .inputs = &.{ inSlot("inner", fix(.float16)), inSlot("svh", fix(.float16)), idxSlot("slots") },
@@ -2067,6 +2128,13 @@ const static_simd_specs = [_]KernelSpec{
         .source_fn = srcClean(kernels.MID_MULTI_SOURCE),
         .inputs = &.{ inSlot("ig", fix(.float16)), inSlot("iu", fix(.float16)), inSlot("svhg", fix(.float16)), inSlot("svhu", fix(.float16)), inSlot("suhd", fix(.float16)), idxSlot("slots") },
         .outputs = &.{outSlot("yd", fix(.float16))},
+        .params = &.{ fcInt("ODIM"), fcInt("CLAMP_LIMIT") },
+    },
+    .{
+        .name = "sushi_exl3_mid_swiglu_i8",
+        .source_fn = srcClean(kernels.MID_MULTI_I8_SOURCE),
+        .inputs = &.{ inSlot("ig", fix(.float16)), inSlot("iu", fix(.float16)), inSlot("svhg", fix(.float16)), inSlot("svhu", fix(.float16)), inSlot("suhd", fix(.float16)), idxSlot("slots") },
+        .outputs = &.{ outSlot("yd", fix(.int8)), outSlot("yd_s", fix(.float32)) },
         .params = &.{ fcInt("ODIM"), fcInt("CLAMP_LIMIT") },
     },
     .{
@@ -2190,6 +2258,20 @@ const static_simd_specs = [_]KernelSpec{
         .params = &.{ .{ .name = "X", .kind = .io_dtype, .dtypes = &floats }, fcInt("IDIM"), fcInt("TOPK") },
     },
     .{
+        .name = "sushi_exl3_token_pair_prepare_i8",
+        .source = kernels.TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE,
+        .inputs = &.{ inSlot("x", par("X")), inSlot("suhg", fix(.float16)), inSlot("suhu", fix(.float16)), idxSlot("slots"), idxSlot("order") },
+        .outputs = &.{ outSlot("yg", fix(.int8)), outSlot("yg_s", fix(.float32)), outSlot("yu", fix(.int8)), outSlot("yu_s", fix(.float32)) },
+        .params = &.{ .{ .name = "X", .kind = .io_dtype, .dtypes = &floats }, fcInt("IDIM"), fcInt("TOPK") },
+    },
+    .{
+        .name = "sushi_exl3_token_pair_unsorted_i8",
+        .source_fn = custom.codegenFn(srcTokenPairUnsortedI8),
+        .inputs = &.{ inSlot("x", par("X")), inSlot("suhg", fix(.float16)), inSlot("suhu", fix(.float16)), idxSlot("slots") },
+        .outputs = &.{ outSlot("yg", fix(.int8)), outSlot("yg_s", fix(.float32)), outSlot("yu", fix(.int8)), outSlot("yu_s", fix(.float32)) },
+        .params = &.{ .{ .name = "X", .kind = .io_dtype, .dtypes = &floats }, fcInt("IDIM"), fcInt("TOPK") },
+    },
+    .{
         .name = "sushi_exl3_token_scatter",
         .source = kernels.TOKEN_SCATTER_SOURCE,
         .inputs = &.{ inSlot("x", par("X")), idxSlot("order") },
@@ -2286,6 +2368,42 @@ const static_simd_specs = [_]KernelSpec{
         .source_fn = custom.codegenFn(srcFzPrefillMid),
         .inputs = &prefill_mid_ins,
         .outputs = &.{ outSlot("yd", fix(.float16)), outSlot("s_yd", fix(.float16)) },
+        .params = &.{ fcInt("ODIM"), fcInt("CLAMP_LIMIT"), fcInt("S_ODIM"), fcInt("S_CLAMP_LIMIT") },
+    },
+    .{
+        .name = "sushi_exl3_fz_prefill_prep_i8",
+        .source_fn = custom.codegenFn(srcFzPrefillPrepI8),
+        .inputs = &.{
+            inSlot("x", fix(.bfloat16)), inSlot("suhg", fix(.float16)), inSlot("suhu", fix(.float16)), inSlot("slots", fix(.uint32)), inSlot("order", fix(.int32)),
+            inSlot("s_x", fix(.bfloat16)), inSlot("s_suhg", fix(.float16)), inSlot("s_suhu", fix(.float16)), inSlot("s_slots", fix(.uint32)),
+            inSlot("fz_grid", fix(.uint32)),
+        },
+        .outputs = &.{ outSlot("yg", fix(.int8)), outSlot("yg_s", fix(.float32)), outSlot("yu", fix(.int8)), outSlot("yu_s", fix(.float32)), outSlot("s_yg", fix(.int8)), outSlot("s_yg_s", fix(.float32)), outSlot("s_yu", fix(.int8)), outSlot("s_yu_s", fix(.float32)) },
+        .params = &.{ fcInt("IDIM"), fcInt("TOPK"), fcInt("S_IDIM"), fcInt("S_TOPK") },
+    },
+    .{
+        .name = "sushi_exl3_fz_prefill_mid_i8",
+        .source_fn = custom.codegenFn(srcFzPrefillMidI8),
+        .inputs = &prefill_mid_ins,
+        .outputs = &.{ outSlot("yd", fix(.int8)), outSlot("yd_s", fix(.float32)), outSlot("s_yd", fix(.int8)), outSlot("s_yd_s", fix(.float32)) },
+        .params = &.{ fcInt("ODIM"), fcInt("CLAMP_LIMIT"), fcInt("S_ODIM"), fcInt("S_CLAMP_LIMIT") },
+    },
+    .{
+        .name = "sushi_exl3_fz_prefill_prep_shared_i8",
+        .source_fn = custom.codegenFn(srcFzPrefillPrepSharedI8),
+        .inputs = &.{
+            inSlot("x", fix(.bfloat16)), inSlot("suhg", fix(.float16)), inSlot("suhu", fix(.float16)), inSlot("slots", fix(.uint32)), inSlot("order", fix(.int32)),
+            inSlot("s_x", fix(.bfloat16)), inSlot("s_suhg", fix(.float16)), inSlot("s_suhu", fix(.float16)), inSlot("s_slots", fix(.uint32)),
+            inSlot("fz_grid", fix(.uint32)),
+        },
+        .outputs = &.{ outSlot("yg", fix(.float16)), outSlot("yu", fix(.float16)), outSlot("s_yg", fix(.int8)), outSlot("s_yg_s", fix(.float32)), outSlot("s_yu", fix(.int8)), outSlot("s_yu_s", fix(.float32)) },
+        .params = &.{ fcInt("IDIM"), fcInt("TOPK"), fcInt("S_IDIM"), fcInt("S_TOPK") },
+    },
+    .{
+        .name = "sushi_exl3_fz_prefill_mid_shared_i8",
+        .source_fn = custom.codegenFn(srcFzPrefillMidSharedI8),
+        .inputs = &prefill_mid_ins,
+        .outputs = &.{ outSlot("yd", fix(.float16)), outSlot("s_yd", fix(.int8)), outSlot("s_yd_s", fix(.float32)) },
         .params = &.{ fcInt("ODIM"), fcInt("CLAMP_LIMIT"), fcInt("S_ODIM"), fcInt("S_CLAMP_LIMIT") },
     },
 };
@@ -3027,10 +3145,23 @@ const fz_simd_specs = blk: {
 // ── Unit 5: `exl3_gemm_nax` Spec Tables ──
 
 const dense_nax_p = nhwParams(&.{ fcInt("IDIM"), fcInt("ODIM") });
+const gemm_i8_ins = [_]InputSlot{
+    inSlot("x", fix(.int8)),
+    inSlot("xs", fix(.float32)),
+    inSlot("trellis", fix(.uint16)),
+    idxSlot("eids"),
+    inSlot("wstarts", fix(.uint32)),
+    inSlot("wnlive", fix(.uint32)),
+};
+const gemm_sorted_i8_p = nhwParams(&.{ fcInt("IDIM"), fcInt("ODIM"), fcInt("WIN"), fcInt("INV_SW_H") });
+const dense_nax_i8_p = nhwParams(&.{ fcInt("IDIM"), fcInt("ODIM"), fcInt("INV_SW_H") });
 
 const gemm_nax_specs =
     pairCodecSpecs("sushi_exl3_k4_gemm_nax", true, hdr_scalar_nax, hdr_pair1_nax, srcSingleClean(kernels.GEMM_NAX_SOURCE), &gemm_ins, &gemm_outs, &gemm_sorted_p) ++
     pairCodecSpecs("sushi_exl3_k4_gemm_nax_tm", true, hdr_scalar_nax, hdr_pair1_nax, srcSingleClean(kernels.GEMM_NAX_TM_SOURCE), &gemm_ins, &gemm_outs, &gemm_sorted_p) ++
+    pairCodecSpecs("sushi_exl3_k4_gemm_nax_i8", true, hdr_scalar_nax, hdr_pair1_nax, srcSingleClean(kernels.GEMM_NAX_I8_SOURCE), &gemm_i8_ins, &gemm_outs, &gemm_sorted_i8_p) ++
+    pairCodecSpecs("sushi_exl3_k4_gemm_nax_i8_tm", true, hdr_scalar_nax, hdr_pair1_nax, srcSingleClean(kernels.GEMM_NAX_I8_TM_SOURCE), &gemm_i8_ins, &gemm_outs, &gemm_sorted_i8_p) ++
+    pairCodecSpecs("sushi_exl3_dense_nax_i8", true, hdr_scalar_nax, hdr_pair1_nax, srcSingleClean(kernels.GEMM_NAX_I8_DENSE_SOURCE), &.{ inSlot("x", fix(.int8)), inSlot("xs", fix(.float32)), inSlot("trellis", fix(.uint16)) }, &gemm_outs, &dense_nax_i8_p) ++
     pairCodecSpecs("sushi_exl3_k4_gemm_nax_ref", true, hdr_scalar_nax, hdr_pair1_nax, srcSingleClean(kernels.GEMM_NAX_REFERENCE_SOURCE), &gemm_ins, &gemm_outs, &gemm_sorted_p) ++
     pairCodecSpecs("sushi_exl3_trunk_dense_nax", true, hdr_scalar_nax, hdr_pair1_nax, srcSingleClean(trunk_gemm.DENSE_SOURCE), &.{inSlot("trellis", fix(.uint16))}, &.{outSlot("y", fix(.float16))}, &dense_nax_p) ++
     pairCodecSpecs("sushi_prefill_grid_transpose", true, hdr_scalar_nax, hdr_pair1_nax, srcSingleClean(prefill_grid.SOURCE), &gemm_ins, &gemm_outs, &gemm_sorted_p);
@@ -4488,6 +4619,7 @@ comptime {
         "sushi_gated_fold_",
     };
     const all_lists = .{ &static_simd_specs, &rows_finish_specs, &single_simd_specs, &rg_simd_specs, &fz_simd_specs, &fz_nax_specs };
+    @setEvalBranchQuota(200_000);
     for (all_lists) |list| {
         for (list) |s| {
             for (capped_prefixes) |pfx| {

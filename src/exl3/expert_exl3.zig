@@ -392,6 +392,77 @@ pub fn decodeTile(words: []const u16, rate: Rate, dec: Decode, out: *[TILE_VALUE
     }
 }
 
+pub const Int8WeightScale = struct {
+    /// FP16 bit pattern of `half(127.0 / M_max)`.
+    inv_sw_h_bits: u16,
+    /// FP32 weight dequant scale `1.0 / f32(half(127.0 / M_max))`, matching the rounded `half` multiplier.
+    sw_f32: f32,
+};
+
+const n_even_rates: usize = (Rate.max_n - Rate.min_n) / 2 + 1;
+const n_pair1_rates: usize = (64 - 24) / 2 + 1;
+
+var max_abs_scalar_cache: [3][Window.count]std.atomic.Value(u32) = @splat(@splat(std.atomic.Value(u32).init(0)));
+var max_abs_pair1_cache: [Window.count][n_pair1_rates]std.atomic.Value(u32) = @splat(@splat(std.atomic.Value(u32).init(0)));
+var max_abs_tabled_cache: [codebook_tables.tables.len][Window.count][n_even_rates]std.atomic.Value(u32) = @splat(@splat(@splat(std.atomic.Value(u32).init(0))));
+
+fn cacheSlotForMaxAbs(dec: Decode, rate: Rate) ?*std.atomic.Value(u32) {
+    if (rate.n % 2 != 0 or rate.n < Rate.min_n or rate.n > Rate.max_n) return null;
+    const wi = dec.window.index();
+    return switch (dec.codebook) {
+        .mul1 => &max_abs_scalar_cache[0][wi],
+        .mcg => &max_abs_scalar_cache[1][wi],
+        .alpha => &max_abs_scalar_cache[2][wi],
+        .pair1 => if (rate.n >= 24 and rate.n <= 64) &max_abs_pair1_cache[wi][(rate.n - 24) / 2] else null,
+        .spec1, .std1 => blk: {
+            const tid = dec.table orelse return null;
+            if (tid >= codebook_tables.tables.len) return null;
+            break :blk &max_abs_tabled_cache[tid][wi][(rate.n - Rate.min_n) / 2];
+        },
+    };
+}
+
+/// Hard algebraic ceiling `max |w|` over all masked codewords for `(dec, rate)`.
+/// Returns null if `dec`/`rate` has no valid decode (e.g. missing table row).
+pub fn maxAbsWeight(dec: Decode, rate: Rate) ?f32 {
+    const slot = cacheSlotForMaxAbs(dec, rate) orelse return null;
+    const cached = slot.load(.acquire);
+    if (cached != 0) return @bitCast(cached);
+    const limit: u32 = @as(u32, dec.window.mask()) + 1;
+    var mx: f32 = 0;
+    if (dec.codebook.pair(rate)) |p| {
+        for (0..limit) |cw| {
+            const w = decodePair(@intCast(cw), p);
+            mx = @max(mx, @abs(f16BitsToF32(w[0])));
+            mx = @max(mx, @abs(f16BitsToF32(w[1])));
+        }
+    } else if (dec.codebook.tabledHashMask()) {
+        const hm = dec.hashMask(rate) orelse return null;
+        for (0..limit) |cw| {
+            mx = @max(mx, @abs(f16BitsToF32(decodeHashMask(@intCast(cw), hm))));
+        }
+    } else {
+        for (0..limit) |cw| {
+            mx = @max(mx, @abs(f16BitsToF32(decodeCodeword(@intCast(cw), dec.codebook))));
+        }
+    }
+    const safe_mx = @max(mx, 1e-6);
+    slot.store(@bitCast(safe_mx), .release);
+    return safe_mx;
+}
+
+/// Quantization multiplier (`half(127.0 / M_max)`) and unbiased dequantization scale (`1.0 / f32(half(127.0 / M_max))`)
+/// for direct `trellis -> int8` conversion with zero clipping and zero dynamic reduction.
+pub fn int8WeightScale(dec: Decode, rate: Rate) ?Int8WeightScale {
+    const mx = maxAbsWeight(dec, rate) orelse return null;
+    const inv_h: f16 = @floatCast(@as(f64, 127.0) / @as(f64, mx));
+    const inv_f32: f32 = @floatCast(inv_h);
+    return .{
+        .inv_sw_h_bits = @bitCast(inv_h),
+        .sw_f32 = 1.0 / inv_f32,
+    };
+}
+
 /// Host truth for a Metal PAIR1 pair decode run over all 65536 codewords at `rate`: `got[cw]` holds weight 2j's
 /// half bits low and weight 2j+1's high. The first codeword whose pair differs, or 0 for a rate with no row.
 pub fn firstPair1PairMismatch(rate: Rate, got: []const u32) ?usize {
@@ -1214,5 +1285,29 @@ test "hadamard128 and the column pass give the bytes of the plain row-by-row sum
         var acc: f32 = 0;
         for (0..HAD_DIM) |k| acc += hadamardEntry(r, k) * w[k];
         try t.expectEqual(@as(u32, @bitCast(acc)), @as(u32, @bitCast(row[r])));
+    }
+}
+
+test "exl3 maxAbsWeight and int8WeightScale bound every active codebook and rate with zero clipping" {
+    const t = std.testing;
+    try t.expectApproxEqAbs(@as(f32, 3.94921875), maxAbsWeight(.mcg, .{ .n = 48 }).?, 1e-6);
+    try t.expectApproxEqAbs(@as(f32, 3.90625), maxAbsWeight(.{ .codebook = .alpha }, .{ .n = 48 }).?, 1e-6);
+    try t.expectApproxEqAbs(@as(f32, 3.453125), maxAbsWeight(.mul1, .{ .n = 48 }).?, 1e-6);
+    try t.expectApproxEqAbs(@as(f32, 3.9296875), maxAbsWeight(Decode.tabled(.std1, .w16), .{ .n = 48 }).?, 1e-6);
+    try t.expectApproxEqAbs(@as(f32, 2.734375), maxAbsWeight(.{ .codebook = .pair1 }, .{ .n = 24 }).?, 1e-6);
+    try t.expectApproxEqAbs(@as(f32, 3.71875), maxAbsWeight(.{ .codebook = .pair1 }, .{ .n = 64 }).?, 1e-6);
+    const spec1_w15 = Decode.tabled(.spec1, .w15);
+    try t.expectApproxEqAbs(@as(f32, 3.98046875), maxAbsWeight(spec1_w15, .{ .n = 96 }).?, 1e-6);
+    for ([_]Decode{ .mcg, .{ .codebook = .alpha }, .mul1, Decode.tabled(.std1, .w15), spec1_w15, .{ .codebook = .pair1 } }) |dec| {
+        var n: u32 = Rate.min_n;
+        while (n <= Rate.max_n) : (n += 2) {
+            const rate: Rate = .{ .n = n };
+            const mx = maxAbsWeight(dec, rate) orelse continue;
+            try t.expect(mx > 0 and mx <= 4.0);
+            const sc = int8WeightScale(dec, rate).?;
+            const inv_f16: f32 = f16BitsToF32(sc.inv_sw_h_bits);
+            try t.expect(mx * inv_f16 < 127.5);
+            try t.expectApproxEqAbs(@as(f32, 1.0), inv_f16 * sc.sw_f32, 1e-6);
+        }
     }
 }

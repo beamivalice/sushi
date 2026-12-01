@@ -455,18 +455,32 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
     }
     const inputs = try gemmInputs(groups, rows, kernels.gemmWindowRows());
     const slots = inputs.slots;
-    const prepared = try kernels.prepareIndexed(s, x, p.suh, slots);
-    defer _ = mlx.mlx_array_free(prepared);
-    const inner = if ((force_arm orelse .gemm) == .gemm) blk: {
-        const out_dim: c_int = mlx.getShape(p.trellis)[2] * 16;
-        if (trunk_gemm.decodedServesWith(opts.decoded_billed, @intCast(rows), mlx.getShape(x)[1], out_dim, groups, opts.decoded_min_rows, opts.decoded_max_weights)) {
-            break :blk if (groups == 1)
-                try trunk_gemm.innerDense(s, prepared, p.trellis)
-            else
-                try trunk_gemm.innerDenseGrouped(s, prepared, p.trellis, @intCast(groups));
+    const in_dim: c_int = mlx.getShape(x)[1];
+    const out_dim: c_int = tsh[2] * 16;
+    const rate = try kernels.packedRate(tsh[3]);
+    const use_i8 = (force_arm orelse .gemm) == .gemm and @rem(in_dim, 128) == 0 and kernels.int8NaxServes(dec, rate, out_dim);
+    var prepared_f16: ?mlx.mlx_array = null;
+    defer if (prepared_f16) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const inner = if (use_i8) blk: {
+        var prepared = try kernels.prepareIndexedI8(s, x, p.suh, slots);
+        defer prepared.deinit();
+        break :blk try kernels.innerDenseNaxI8(s, prepared, p.trellis);
+    } else blk: {
+        const prepared = try kernels.prepareIndexed(s, x, p.suh, slots);
+        prepared_f16 = prepared;
+        if ((force_arm orelse .gemm) == .gemm) {
+            if (trunk_gemm.decodedServesWith(opts.decoded_billed, @intCast(rows), in_dim, out_dim, groups, opts.decoded_min_rows, opts.decoded_max_weights)) {
+                break :blk if (groups == 1)
+                    try trunk_gemm.innerDense(s, prepared, p.trellis)
+                else
+                    try trunk_gemm.innerDenseGrouped(s, prepared, p.trellis, @intCast(groups));
+            }
+            break :blk try kernels.innerGemmSortedTable(s, prepared, p.trellis, slots, kernels.gemmWindowRows(), true, inputs.tab);
         }
-        break :blk try kernels.innerGemmSortedTable(s, prepared, p.trellis, slots, kernels.gemmWindowRows(), true, inputs.tab);
-    } else try kernels.indexedGemvCoopF16(s, prepared, p.trellis, slots);
+        break :blk try kernels.indexedGemvCoopF16(s, prepared, p.trellis, slots);
+    };
     defer _ = mlx.mlx_array_free(inner);
     return kernels.finishIndexedAs(s, inner, p.svh, slots, mlx.mlx_array_dtype(x));
 }
@@ -731,6 +745,7 @@ fn bf16ToF32(b: u16) f32 {
 /// Worst measured over the cases below is 4.1e-4 (f16 stores on the prepared input and the output, f32 sums), past the
 /// output dtype's own rounding.
 const LINEAR_BAR: f64 = 1.5e-3;
+const LINEAR_I8_BAR: f64 = 1.5e-2;
 
 fn roundTo(dt: mlx.mlx_dtype, v: f32) f32 {
     return switch (dt) {
@@ -805,7 +820,8 @@ test "exl3 linear: one-bank and grouped trellis linears hold the f32-truth bar o
             const got = try hostF32(s, y, &cy);
             for (got) |v| try t.expect(std.math.isFinite(v));
             const err = relRms(got, want);
-            if (err >= @sqrt(LINEAR_BAR * LINEAR_BAR + floor * floor)) {
+            const bar = if (rows > kernels.DECODE_ROWS_MAX and kernels.int8NaxServes(cs.dec, .{ .n = cs.n }, @intCast(out))) LINEAR_I8_BAR else LINEAR_BAR;
+            if (err >= @sqrt(bar * bar + floor * floor)) {
                 std.debug.print("linear {s} n{d} groups {d} rows {d} {s}: relRms {d}\n", .{ @tagName(cs.dec.codebook), cs.n, groups, rows, @tagName(dt), err });
                 failed += 1;
             }
