@@ -1097,6 +1097,10 @@ fn traceOf(sc: *Scope, tr: *const w_mod.Trace, name: []const u8) ![]f32 {
 
 test "dsv41 stq: the served STQ pack (trunk banks, affine embedding, streamed rate-grouped experts) follows its dense twin (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
+    // Pin the f16 prepared-input prefill arm for the 0.9999 cosine / 1e-2 route-tie contract; INT8 NAX prefill has its own parity test.
+    const was_i8 = exl3.kernels.int8_prefill_force;
+    exl3.kernels.int8_prefill_force = false;
+    defer exl3.kernels.int8_prefill_force = was_i8;
     const dir = try stqDir();
     var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
@@ -2754,6 +2758,10 @@ const NO_WORSE_F16_ULPS = 0.25;
 
 test "dsv41 stq: the served path is no farther from the f32 CPU truth than the GPU twin, layers 0 to 4 (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
+    // Pin the f16 prepared-input arm for the NO_WORSE_F16_ULPS / 2e-2 contract; INT8 NAX prefill is checked below.
+    const was_i8 = exl3.kernels.int8_prefill_force;
+    exl3.kernels.int8_prefill_force = false;
+    defer exl3.kernels.int8_prefill_force = was_i8;
     const dir = try stqDir();
     var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
@@ -2815,6 +2823,176 @@ test "dsv41 stq: the served path is no farther from the f32 CPU truth than the G
         const near_twin = !mlx.engine.tf32Units() or served_err <= twin_err + NO_WORSE_F16_ULPS * F16_ULP;
         try testing.expect(near_twin and served_err < 2e-2);
     };
+}
+
+/// INT8 NAX prefill parity bounds: per-128 Hadamard activation quantization and fixed codebook weight quantization
+/// add ~1.1% RMS per linear, compounding across attention (`wq_a/b`, `wkv`, grouped `wo_a`, `wo_b`) and FFN.
+const INT8_SINGLE_LINEAR_BAR: f64 = 1.8e-2;
+const INT8_CHAINED_Q_BAR: f64 = 2.5e-2;
+const INT8_ATTN_OUT_BAR: f64 = 3.0e-2;
+const INT8_ATTN_BAR: f64 = 3.5e-2;
+const INT8_FFN_UNFLIPPED_BAR: f64 = 4.5e-2;
+const INT8_ROUTE_TIE: f64 = 2.5e-2;
+
+test "dsv41 stq: default INT8 NAX prefill holds per-layer trace, streaming bit-identity, and logits parity (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!exl3.kernels.int8PrefillActive()) return error.SkipZigTest;
+    const dir = try stqDir();
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
+    defer fx.deinit();
+    const gs = mlx.gpuStream();
+    const cs = mlx.mlx_default_cpu_stream_new();
+    var sc = Scope.plain(testing.allocator, gs);
+    defer sc.deinit();
+    const ids = try model_test.tokens(&sc, &fx);
+    defer testing.allocator.free(ids);
+    try testing.expect(ids.len > exl3.project_rows.NAX_ROWS_MAX);
+
+    var tt: w_mod.Trace = .{ .gpa = testing.allocator };
+    defer tt.deinit();
+    const truth_logits = blk: {
+        w_mod.exact_matmul = true;
+        defer w_mod.exact_matmul = false;
+        var truth_src: StqServed = undefined;
+        try truth_src.init(dir, .float32, false, false, 8, cs);
+        defer truth_src.deinit();
+        try denseTwin(&sc, truth_src.m, dir);
+        truth_src.m.fused = false;
+        truth_src.m.trace = &tt;
+        const tl = try model.extendSpan(truth_src.m, ids, .all, 64);
+        truth_src.m.trace = null;
+        defer _ = mlx.mlx_array_free(tl);
+        break :blk try model_test.hostRows(&sc, tl);
+    };
+    defer testing.allocator.free(truth_logits);
+
+    var resident: StqServed = undefined;
+    try resident.init(dir, .float32, false, false, 8, gs);
+    defer resident.deinit();
+    try testing.expect(resident.m.layers[0].wq_b.stq != null and resident.m.layers[0].wo_a.stq != null and resident.m.head.stq != null);
+    resident.m.fused = false;
+    var st: w_mod.Trace = .{ .gpa = testing.allocator };
+    defer st.deinit();
+    resident.m.trace = &st;
+    const sl = try model.extendSpan(resident.m, ids, .all, 64);
+    resident.m.trace = null;
+    defer _ = mlx.mlx_array_free(sl);
+    const got_logits = try model_test.hostRows(&sc, sl);
+    defer testing.allocator.free(got_logits);
+
+    // Streamed experts (3 slots) under default INT8 NAX prefill must reproduce the resident run bit for bit.
+    var streamed: StqServed = undefined;
+    try streamed.init(dir, .float32, false, false, 3, gs);
+    defer streamed.deinit();
+    streamed.m.fused = false;
+    const sl3 = try model.extendSpan(streamed.m, ids, .all, 64);
+    defer _ = mlx.mlx_array_free(sl3);
+    const got_streamed = try model_test.hostRows(&sc, sl3);
+    defer testing.allocator.free(got_streamed);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(got_logits), std.mem.sliceAsBytes(got_streamed));
+
+    // Layer-0 pre-routing traces cover every attention trunk linear (`wq_a`, `wq_b`, `wkv`, grouped `wo_a`, `wo_b`).
+    const report = std.c.getenv("SUSHI_DSV41_STQ_REPORT") != null;
+    for ([_]struct { name: []const u8, max_err: f64, min_cos: f64 }{
+        .{ .name = "attn_in_0", .max_err = 1e-4, .min_cos = 0.999999 },
+        .{ .name = "sa_kv_0", .max_err = INT8_SINGLE_LINEAR_BAR, .min_cos = 0.9998 },
+        .{ .name = "sa_q_0", .max_err = INT8_CHAINED_Q_BAR, .min_cos = 0.9995 },
+        .{ .name = "sa_o_0", .max_err = INT8_ATTN_OUT_BAR, .min_cos = 0.9995 },
+        .{ .name = "attn_0", .max_err = INT8_ATTN_BAR, .min_cos = 0.999 },
+    }) |chk| {
+        const t = try traceOf(&sc, &tt, chk.name);
+        defer testing.allocator.free(t);
+        const b = try traceOf(&sc, &st, chk.name);
+        defer testing.allocator.free(b);
+        for (b) |v| try testing.expect(std.math.isFinite(v));
+        const err = relErr(b, t);
+        const cos = cosine(b, t);
+        if (report) std.debug.print("dsv41 stq int8 {s}: relErr {e:.3} cosine {d:.6}\n", .{ chk.name, err, cos });
+        try testing.expect(err < chk.max_err and cos > chk.min_cos);
+    }
+
+    // Layer-0 routing & FFN: every row picks its own top-k, any flip is a near-tie within INT8 score movement,
+    // and unflipped rows hold the compounded FFN bound.
+    const ffn0_t = try traceOf(&sc, &tt, "ffn_0");
+    defer testing.allocator.free(ffn0_t);
+    const ffn0_s = try traceOf(&sc, &st, "ffn_0");
+    defer testing.allocator.free(ffn0_s);
+    const d_dim = resident.m.cfg.dim;
+    var same_routes: usize = 0;
+    var sq_clean: f64 = 0;
+    var norm_clean: f64 = 0;
+    for (0..ids.len) |row| {
+        const rx = try routeRow(&sc, resident.m, 0, &st, row);
+        const rt = try routeRow(&sc, resident.m, 0, &tt, row);
+        try testing.expect(rx.isTopK() and rt.isTopK());
+        var same = rx.k == rt.k;
+        for (rx.picks[0..rx.k]) |p| same = same and rt.isPick(p);
+        if (same) {
+            same_routes += 1;
+            for (ffn0_s[row * d_dim ..][0..d_dim], ffn0_t[row * d_dim ..][0..d_dim]) |u, v| {
+                sq_clean += (@as(f64, u) - v) * (@as(f64, u) - v);
+                norm_clean += @as(f64, v) * v;
+            }
+        } else {
+            var dev: f64 = 0;
+            for (rx.sel[0..rx.n], rt.sel[0..rt.n]) |u, v| dev = @max(dev, @abs(u - v));
+            try testing.expect(dev <= INT8_ROUTE_TIE and rt.margin() <= INT8_ROUTE_TIE);
+        }
+    }
+    try testing.expect(same_routes * 5 >= ids.len * 4);
+    const clean_ffn_err = @sqrt(sq_clean / norm_clean);
+    if (report) std.debug.print("dsv41 stq int8 ffn_0: same_routes {d}/{d} clean_relErr {e:.3}\n", .{ same_routes, ids.len, clean_ffn_err });
+    try testing.expect(clean_ffn_err < INT8_FFN_UNFLIPPED_BAR);
+
+    // Layers 0 to 4 stay finite and directionally aligned with CPU f32 truth.
+    for (0..5) |li| for ([_][]const u8{ "attn", "stream" }) |nm| {
+        var nb: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&nb, "{s}_{d}", .{ nm, li });
+        const t = try traceOf(&sc, &tt, name);
+        defer testing.allocator.free(t);
+        const b = try traceOf(&sc, &st, name);
+        defer testing.allocator.free(b);
+        for (b) |v| try testing.expect(std.math.isFinite(v));
+        const cos = cosine(b, t);
+        if (report) std.debug.print("dsv41 stq int8 {s}: relErr {e:.3} cosine {d:.6}\n", .{ name, relErr(b, t), cos });
+        try testing.expect(cos > 0.90);
+    };
+
+    // Final logits: finite, strong cosine, and top-1 agreement well above chance across the 256-token vocab.
+    for (got_logits) |v| try testing.expect(std.math.isFinite(v));
+    const logits_cos = cosine(got_logits, truth_logits);
+    const vocab = resident.m.cfg.vocab;
+    var top1_agree: usize = 0;
+    for (0..ids.len) |r| {
+        if (argmax(got_logits[r * vocab ..][0..vocab]) == argmax(truth_logits[r * vocab ..][0..vocab])) top1_agree += 1;
+    }
+    if (report) std.debug.print("dsv41 stq int8 logits: cosine {d:.6} top1 {d}/{d}\n", .{ logits_cos, top1_agree, ids.len });
+    try testing.expect(logits_cos > 0.80 and top1_agree * 4 >= ids.len);
+
+    // Mixed prefill -> decode chunks (20 rows via INT8 NAX, then 1 and 5 via multi-row decode kernels).
+    var twin_src: StqServed = undefined;
+    try twin_src.init(dir, .float32, false, false, 8, gs);
+    defer twin_src.deinit();
+    try denseTwin(&sc, twin_src.m, dir);
+    twin_src.m.fused = false;
+    model.resetState(streamed.m);
+    streamed.m.fused = false;
+    var at: usize = 0;
+    for ([_]usize{ 20, 1, 5 }) |n| {
+        const a = try model.extend(streamed.m, ids[at..][0..n], .last);
+        defer _ = mlx.mlx_array_free(a);
+        const b = try model.extend(twin_src.m, ids[at..][0..n], .last);
+        defer _ = mlx.mlx_array_free(b);
+        at += n;
+        const ga = try model_test.hostRows(&sc, a);
+        defer testing.allocator.free(ga);
+        const gb = try model_test.hostRows(&sc, b);
+        defer testing.allocator.free(gb);
+        for (ga) |v| try testing.expect(std.math.isFinite(v));
+        const dc = cosine(ga, gb);
+        if (report) std.debug.print("dsv41 stq int8 decode chunk {d}: cosine {d:.6}\n", .{ n, dc });
+        try testing.expect(dc > 0.85);
+    }
 }
 
 test "dsv41 kernels: the spilled-route warm reads nothing, leaves every pool as it was, and the served logits are the unwarmed model's bit for bit (DSV41_STQ_TINY)" {
