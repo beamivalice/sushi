@@ -1381,16 +1381,10 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: RgKind, group: u32, is_pair1: 
     const raw_base: []const u8 = if (group > 0) switch (kind) {
         .pair_prepared => switch (group) {
             2 => comptime kernels.pairPreparedGroupedSource(2),
-            4 => comptime kernels.pairPreparedGroupedSource(4),
-            8 => comptime kernels.pairPreparedGroupedSource(8),
-            16 => comptime kernels.pairPreparedGroupedSource(16),
             else => unreachable,
         },
         .down_prepared => switch (group) {
             2 => comptime kernels.downGroupedSource(2),
-            4 => comptime kernels.downGroupedSource(4),
-            8 => comptime kernels.downGroupedSource(8),
-            16 => comptime kernels.downGroupedSource(16),
             else => unreachable,
         },
         else => unreachable,
@@ -2801,7 +2795,7 @@ fn rgDownSpec(comptime is_pair1: bool) KernelSpec {
 
 fn rgPrepPairSpec(comptime group: u32, comptime is_pair1: bool) KernelSpec {
     const suffix = (if (group == 0) "" else std.fmt.comptimePrint("_g{d}", .{group})) ++ (if (is_pair1) "_pair1" else "_scalar");
-    const otpts: []const i32 = if (group <= 2) &.{ 1, 2 } else &.{1};
+    const otpts: []const i32 = &.{ 1, 2 };
     return .{
         .name = "sushi_exl3_rg_pair_prepared" ++ suffix,
         .header_fn = custom.codegenFn(exl3HeaderFn),
@@ -2819,7 +2813,7 @@ fn rgPrepPairSpec(comptime group: u32, comptime is_pair1: bool) KernelSpec {
 
 fn rgPrepDownSpec(comptime group: u32, comptime is_pair1: bool) KernelSpec {
     const suffix = (if (group == 0) "" else std.fmt.comptimePrint("_g{d}", .{group})) ++ (if (is_pair1) "_pair1" else "_scalar");
-    const otpts: []const i32 = if (group <= 2) &.{ 1, 2 } else &.{1};
+    const otpts: []const i32 = &.{ 1, 2 };
     return .{
         .name = "sushi_exl3_rg_down_prepared" ++ suffix,
         .header_fn = custom.codegenFn(exl3HeaderFn),
@@ -2835,19 +2829,15 @@ fn rgPrepDownSpec(comptime group: u32, comptime is_pair1: bool) KernelSpec {
     };
 }
 
+// Live serving (`rate_groups.groupFor`) only dispatches g0 and g2; wider g4/g8/g16 buckets
+// remain available on legacy MLX ubench paths without shipping 4.74 MiB of unused AIR bitcode.
 const rg_simd_specs = [_]KernelSpec{
     rgPairSpec(false),        rgPairSpec(true),
     rgDownSpec(false),        rgDownSpec(true),
     rgPrepPairSpec(0, false), rgPrepPairSpec(0, true),
     rgPrepPairSpec(2, false), rgPrepPairSpec(2, true),
-    rgPrepPairSpec(4, false), rgPrepPairSpec(4, true),
-    rgPrepPairSpec(8, false), rgPrepPairSpec(8, true),
-    rgPrepPairSpec(16, false), rgPrepPairSpec(16, true),
     rgPrepDownSpec(0, false), rgPrepDownSpec(0, true),
     rgPrepDownSpec(2, false), rgPrepDownSpec(2, true),
-    rgPrepDownSpec(4, false), rgPrepDownSpec(4, true),
-    rgPrepDownSpec(8, false), rgPrepDownSpec(8, true),
-    rgPrepDownSpec(16, false), rgPrepDownSpec(16, true),
 };
 
 // ── Unit 4: `exl3_fz_simd` Spec Tables ──

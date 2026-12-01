@@ -1,9 +1,12 @@
 //! DSv41 precompiled custom kernels catalog (`sushi.metallib`).
-//! Covers every DSv41 custom kernel across `src/dsv41/{dsv41_qat,dsv41_kernels,ubench}.zig`.
+//! Covers every DSv41 custom kernel across `src/dsv41/{dsv41_qat,dsv41_kernels,ubench}.zig` plus DSv41-only HC/index kernels.
 //! Single source of truth for `gen-metallib`, runtime `kernel.zig` resolution, and `stock.zig` completeness test.
 
 const std = @import("std");
 const custom = @import("../tensor/metallib_custom.zig");
+const metal_def = @import("../metal_def.zig");
+const hck = @import("../hc_kernels.zig");
+const sparse = @import("../sparse_select.zig");
 const qat = @import("dsv41_qat.zig");
 const k = @import("dsv41_kernels.zig");
 const ub = @import("ubench.zig");
@@ -36,6 +39,35 @@ fn findIntTarg(targs: []const custom.RuntimeTarg, name: []const u8) ?i32 {
         }
     }
     return null;
+}
+
+fn hcMixNaxFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const nk = findIntTarg(targs, "NK") orelse return false;
+    return nk > 0 and @rem(nk, 16 * 16) == 0;
+}
+
+fn hcStageFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const tg = findIntTarg(targs, "TG") orelse return false;
+    const nd = findIntTarg(targs, "ND") orelse return false;
+    return tg >= 32 and tg <= 1024 and @rem(tg, 32) == 0 and nd >= 1 and nd <= 32;
+}
+
+fn hcStageZFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const iters = findIntTarg(targs, "ITERS") orelse return false;
+    return hcStageFcFilter(targs) and iters >= 1;
+}
+
+fn indexTileFilter(vals: []const CtVal) bool {
+    // vals: [KT, T]
+    const kt = vals[0].int;
+    const t = vals[1].dtype;
+    return (t == .float32 and kt == 32) or (t != .float32 and kt == 64);
+}
+
+fn indexTileFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const ih = findIntTarg(targs, "IH") orelse return false;
+    const ihd = findIntTarg(targs, "IHD") orelse return false;
+    return ih >= 8 and ih <= 64 and @rem(ih, 8) == 0 and ihd >= 8 and ihd <= 128 and @rem(ihd, 8) == 0;
 }
 
 fn denseF32xFcFilter(targs: []const custom.RuntimeTarg) bool {
@@ -1834,6 +1866,208 @@ pub const specs: []const KernelSpec = &.{
         .params = &.{
             .{ .name = "OT", .kind = .ct_dtype, .dtypes = &bf_f32 },
             .{ .name = "KT", .kind = .io_dtype, .dtypes = &bf_f32 },
+        },
+    },
+
+    // ── src/hc_kernels.zig & src/sparse_select.zig: DSv41-only kernels (7 SIMD + 2 NAX) ──
+    .{
+        .name = "dsv41_hc_mix_nax",
+        .nax = true,
+        .header = metal_def.NAX_HEADER ++ hck.HC_HEADER,
+        .source = hck.HC_MIX_NAX_SOURCE,
+        .inputs = &.{
+            .{ .name = "x", .ty = par("T") },
+            .{ .name = "fn", .ty = fix(.float32) },
+            .{ .name = "scale", .ty = fix(.float32) },
+            .{ .name = "base", .ty = fix(.float32) },
+            .{ .name = "eps", .ty = fix(.float32) },
+        },
+        .outputs = &.{.{ .name = "z", .ty = fix(.float32) }},
+        .params = &.{
+            .{ .name = "NK", .kind = .fc_int },
+            .{ .name = "NSG", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "MIXN", .kind = .ct_int, .ints = &.{ 8, 12, 16, 24 } },
+            .{ .name = "HC", .kind = .fc_int, .ints = &.{ 2, 4 } },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+        },
+        .fc_filter = hcMixNaxFcFilter,
+    },
+    .{
+        .name = "dsv41_hc_stage",
+        .header = hck.HC_HEADER,
+        .source = hck.HC_STAGE_SOURCE,
+        .inputs = &.{
+            .{ .name = "x", .ty = par("T") },
+            .{ .name = "cpre", .ty = fix(.float32) },
+            .{ .name = "w", .ty = par("T") },
+            .{ .name = "fn", .ty = fix(.float32) },
+            .{ .name = "scale", .ty = fix(.float32) },
+            .{ .name = "base", .ty = fix(.float32) },
+            .{ .name = "eps", .ty = fix(.float32) },
+        },
+        .outputs = &.{
+            .{ .name = "h_out", .ty = par("T") },
+            .{ .name = "z", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "TG", .kind = .fc_int },
+            .{ .name = "HC", .kind = .fc_int, .ints = &.{ 2, 4 } },
+            .{ .name = "ND", .kind = .fc_int },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &bf_f16_f32 },
+        },
+        .fc_filter = hcStageFcFilter,
+    },
+    .{
+        .name = "dsv41_hc_stage_x",
+        .header = hck.HC_HEADER,
+        .source = hck.HC_STAGE_X_SOURCE,
+        .inputs = &.{
+            .{ .name = "x", .ty = par("T") },
+            .{ .name = "y", .ty = par("T") },
+            .{ .name = "spost", .ty = fix(.float32) },
+            .{ .name = "scomb", .ty = fix(.float32) },
+            .{ .name = "cpre", .ty = fix(.float32) },
+            .{ .name = "w", .ty = par("T") },
+            .{ .name = "fn", .ty = fix(.float32) },
+            .{ .name = "scale", .ty = fix(.float32) },
+            .{ .name = "base", .ty = fix(.float32) },
+            .{ .name = "eps", .ty = fix(.float32) },
+        },
+        .outputs = &.{
+            .{ .name = "h_out", .ty = par("T") },
+            .{ .name = "z", .ty = fix(.float32) },
+            .{ .name = "x1", .ty = par("T") },
+        },
+        .params = &.{
+            .{ .name = "TG", .kind = .fc_int },
+            .{ .name = "HC", .kind = .fc_int, .ints = &.{ 2, 4 } },
+            .{ .name = "ND", .kind = .fc_int },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &bf_f16_f32 },
+        },
+        .fc_filter = hcStageFcFilter,
+    },
+    .{
+        .name = "dsv41_hc_stage_z",
+        .header = hck.HC_HEADER,
+        .source = hck.HC_STAGE_Z_SOURCE,
+        .inputs = &.{
+            .{ .name = "x", .ty = par("T") },
+            .{ .name = "y", .ty = par("T") },
+            .{ .name = "za", .ty = fix(.float32) },
+            .{ .name = "w", .ty = par("T") },
+            .{ .name = "fn", .ty = fix(.float32) },
+            .{ .name = "scale", .ty = fix(.float32) },
+            .{ .name = "base", .ty = fix(.float32) },
+            .{ .name = "eps", .ty = fix(.float32) },
+        },
+        .outputs = &.{
+            .{ .name = "h_out", .ty = par("T") },
+            .{ .name = "z", .ty = fix(.float32) },
+            .{ .name = "x1", .ty = par("T") },
+        },
+        .params = &.{
+            .{ .name = "TG", .kind = .fc_int },
+            .{ .name = "HC", .kind = .fc_int, .ints = &.{ 2, 4 } },
+            .{ .name = "ND", .kind = .fc_int },
+            .{ .name = "ITERS", .kind = .fc_int },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &bf_f16_f32 },
+        },
+        .fc_filter = hcStageZFcFilter,
+    },
+    .{
+        .name = "dsv41_hc_split",
+        .disambig = "2in",
+        .source = hck.HC_SPLIT_SOURCE,
+        .inputs = &.{
+            .{ .name = "z", .ty = fix(.float32) },
+            .{ .name = "eps", .ty = fix(.float32) },
+        },
+        .outputs = &.{
+            .{ .name = "pre", .ty = fix(.float32) },
+            .{ .name = "post", .ty = fix(.float32) },
+            .{ .name = "comb", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "HC", .kind = .fc_int },
+            .{ .name = "ITERS", .kind = .fc_int },
+        },
+    },
+    .{
+        .name = "dsv41_hc_norm",
+        .source = hck.HC_NORM_SOURCE,
+        .inputs = &.{
+            .{ .name = "z", .ty = fix(.float32) },
+            .{ .name = "x", .ty = par("T") },
+            .{ .name = "cpre", .ty = fix(.float32) },
+            .{ .name = "w", .ty = par("T") },
+            .{ .name = "eps", .ty = fix(.float32) },
+        },
+        .outputs = &.{
+            .{ .name = "pre", .ty = fix(.float32) },
+            .{ .name = "post", .ty = fix(.float32) },
+            .{ .name = "comb", .ty = fix(.float32) },
+            .{ .name = "h_out", .ty = par("T") },
+        },
+        .params = &.{
+            .{ .name = "TG", .kind = .fc_int },
+            .{ .name = "HC", .kind = .fc_int },
+            .{ .name = "ITERS", .kind = .fc_int },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &bf_f16_f32 },
+        },
+    },
+    .{
+        .name = "dsv41_hc_expand",
+        .source = hck.HC_EXPAND_SOURCE,
+        .inputs = &.{
+            .{ .name = "x", .ty = par("T") },
+            .{ .name = "y", .ty = par("T") },
+            .{ .name = "post", .ty = fix(.float32) },
+            .{ .name = "comb", .ty = fix(.float32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "HC", .kind = .ct_int, .ints = &.{4} },
+            .{ .name = "COPY", .kind = .fc_int },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &bf_f16_f32 },
+        },
+    },
+    .{
+        .name = "dsv41_index_tile",
+        .source = sparse.IDX_TILE_SOURCE,
+        .inputs = &.{
+            .{ .name = "q", .ty = par("T") },
+            .{ .name = "keys", .ty = par("T") },
+            .{ .name = "w", .ty = par("WDT") },
+            .{ .name = "meta", .ty = fix(.int32) },
+            .{ .name = "wsc", .ty = fix(.float32) },
+        },
+        .outputs = &.{.{ .name = "scores", .ty = fix(.float32) }},
+        .params = &.{
+            .{ .name = "IH", .kind = .fc_int },
+            .{ .name = "IHD", .kind = .fc_int },
+            .{ .name = "KT", .kind = .ct_int, .ints = &.{ 32, 64 } },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &bf_f16_f32 },
+            .{ .name = "WDT", .kind = .io_dtype, .dtypes = &bf_f32 },
+        },
+        .filter = indexTileFilter,
+        .fc_filter = indexTileFcFilter,
+    },
+    .{
+        .name = "dsv41_index_tile_nax",
+        .nax = true,
+        .header = if (custom.is_codegen) metal_def.NAX_HEADER else "",
+        .source = if (custom.is_codegen) sparse.IDX_TILE_NAX_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "q", .ty = fix(.bfloat16) },
+            .{ .name = "keys", .ty = fix(.bfloat16) },
+            .{ .name = "w", .ty = par("WDT") },
+            .{ .name = "meta", .ty = fix(.int32) },
+            .{ .name = "wsc", .ty = fix(.float32) },
+        },
+        .outputs = &.{.{ .name = "scores", .ty = fix(.float32) }},
+        .params = &.{
+            .{ .name = "IT", .kind = .ct_int, .ints = &.{4} },
+            .{ .name = "WDT", .kind = .io_dtype, .dtypes = &bf_f32 },
         },
     },
 

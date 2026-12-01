@@ -69,6 +69,11 @@ pub const ParamKind = enum {
     fc_int,
     /// Runtime `[[function_constant(slot)]]` bool parameter (`const bool NAME = FC_B<slot>;`).
     fc_bool,
+    /// Runtime `[[function_constant(slot)]]` dtype parameter (`const int NAME_DT = FC_I<slot>;`)
+    /// with raw-byte (`uint8_t*`) buffer erasure on referencing input/output slots.
+    fc_dtype,
+    /// Implicit runtime `[[function_constant(slot)]]` IO dtype (not in `cfg.targs`) with raw-byte buffer erasure.
+    fc_io_dtype,
     /// Unused template parameter accepted at runtime and omitted from Metal.
     ignored,
 
@@ -78,6 +83,10 @@ pub const ParamKind = enum {
 
     pub fn isTemplate(k: ParamKind) bool {
         return k == .ct_int or k == .ct_bool or k == .ct_dtype;
+    }
+
+    pub fn isFcDtype(k: ParamKind) bool {
+        return k == .fc_dtype or k == .fc_io_dtype;
     }
 };
 
@@ -243,6 +252,11 @@ pub fn variantParamIndex(ks: *const KernelSpec, param_name: []const u8) ?usize {
     return null;
 }
 
+fn findParamIndex(ks: *const KernelSpec, param_name: []const u8) ?usize {
+    for (ks.params, 0..) |p, idx| if (std.mem.eql(u8, p.name, param_name)) return idx;
+    return null;
+}
+
 fn findParam(ks: *const KernelSpec, param_name: []const u8) ?ParamSpec {
     for (ks.params) |p| if (std.mem.eql(u8, p.name, param_name)) return p;
     return null;
@@ -252,6 +266,9 @@ pub fn resolveTypeRef(ks: *const KernelSpec, tr: TypeRef, vals: []const CtVal) D
     return switch (tr) {
         .fixed => |d| d,
         .param => |pname| blk: {
+            if (findParam(ks, pname)) |p| {
+                if (p.kind.isFcDtype()) break :blk .uint8;
+            }
             const idx = variantParamIndex(ks, pname) orelse @panic("metallib_custom: TypeRef names unknown variant param");
             break :blk vals[idx].dtype;
         },
@@ -465,7 +482,7 @@ pub fn resolveSpec(
     var next_bool: u32 = ks.fc_bool_base;
     for (ks.params, 0..) |p, pi| {
         switch (p.kind) {
-            .fc_int => {
+            .fc_int, .fc_dtype, .fc_io_dtype => {
                 fc_slots[pi] = p.slot orelse next_int;
                 next_int = fc_slots[pi] + 1;
             },
@@ -478,12 +495,14 @@ pub fn resolveSpec(
     }
 
     var param_seen: [64]bool = @splat(false);
+    var fc_dt_vals: [64]Dtype = undefined;
+    var fc_dt_set: [64]bool = @splat(false);
     out.n_flags = 0;
     out.n_ints = 0;
 
     for (targs) |ta| {
         const pi = for (ks.params, 0..) |p, idx| {
-            if (p.kind != .io_dtype and std.mem.eql(u8, p.name, ta.name)) break idx;
+            if (p.kind != .io_dtype and p.kind != .fc_io_dtype and std.mem.eql(u8, p.name, ta.name)) break idx;
         } else return false;
         if (param_seen[pi]) return false;
         param_seen[pi] = true;
@@ -537,18 +556,33 @@ pub fn resolveSpec(
                 out.flags[out.n_flags] = .{ .index = fc_slots[pi], .value = bv };
                 out.n_flags += 1;
             },
+            .fc_dtype => {
+                if (ta.value != .dtype) return false;
+                const dt = ta.value.dtype;
+                if (p.dtypes.len > 0) {
+                    const ok = for (p.dtypes) |allowed| {
+                        if (allowed == dt) break true;
+                    } else false;
+                    if (!ok) return false;
+                }
+                if (out.n_ints >= max_fc_ints) return false;
+                fc_dt_vals[pi] = dt;
+                fc_dt_set[pi] = true;
+                out.ints[out.n_ints] = .{ .index = fc_slots[pi], .value = @intFromEnum(dt) };
+                out.n_ints += 1;
+            },
             .ignored => {},
-            .io_dtype => unreachable,
+            .io_dtype, .fc_io_dtype => unreachable,
         }
     }
 
     // Verify every non-io_dtype non-ignored param was provided.
     for (ks.params, 0..) |p, pi| {
-        if (p.kind == .io_dtype or p.kind == .ignored) continue;
+        if (p.kind == .io_dtype or p.kind == .fc_io_dtype or p.kind == .ignored) continue;
         if (!param_seen[pi]) return false;
     }
 
-    // Bind `.io_dtype` params and check all input/output dtypes.
+    // Bind `.io_dtype` / `.fc_io_dtype` params and check all input/output dtypes.
     var in_dt: [max_inputs]Dtype = undefined;
     for (inputs, ks.inputs, 0..) |ri, si, i| {
         in_dt[i] = ri.dtype;
@@ -561,36 +595,84 @@ pub fn resolveSpec(
                 } else return false;
             },
             .param => |pname| {
-                const vi = variantParamIndex(ks, pname) orelse return false;
-                if (val_set[vi]) {
-                    if (vals[vi].dtype != ri.dtype) return false;
+                const pi = findParamIndex(ks, pname) orelse return false;
+                const p = ks.params[pi];
+                if (p.kind.isFcDtype()) {
+                    if (ri.scalar) return false;
+                    in_dt[i] = .uint8;
+                    if (fc_dt_set[pi]) {
+                        if (fc_dt_vals[pi] != ri.dtype) return false;
+                    } else {
+                        if (p.dtypes.len > 0) {
+                            const ok = for (p.dtypes) |allowed| {
+                                if (allowed == ri.dtype) break true;
+                            } else false;
+                            if (!ok) return false;
+                        }
+                        if (out.n_ints >= max_fc_ints) return false;
+                        fc_dt_vals[pi] = ri.dtype;
+                        fc_dt_set[pi] = true;
+                        out.ints[out.n_ints] = .{ .index = fc_slots[pi], .value = @intFromEnum(ri.dtype) };
+                        out.n_ints += 1;
+                    }
                 } else {
-                    vals[vi] = .{ .dtype = ri.dtype };
-                    val_set[vi] = true;
+                    const vi = variantParamIndex(ks, pname) orelse return false;
+                    if (val_set[vi]) {
+                        if (vals[vi].dtype != ri.dtype) return false;
+                    } else {
+                        vals[vi] = .{ .dtype = ri.dtype };
+                        val_set[vi] = true;
+                    }
                 }
             },
         }
     }
-    for (out_dtypes, ks.outputs) |od, so| {
+    var out_dt: [max_outputs]Dtype = undefined;
+    for (out_dtypes, ks.outputs, 0..) |od, so, i| {
+        out_dt[i] = od;
         switch (so.ty) {
             .fixed => |d| if (od != d) return false,
             .param => |pname| {
-                const vi = variantParamIndex(ks, pname) orelse return false;
-                if (val_set[vi]) {
-                    if (vals[vi].dtype != od) return false;
+                const pi = findParamIndex(ks, pname) orelse return false;
+                const p = ks.params[pi];
+                if (p.kind.isFcDtype()) {
+                    out_dt[i] = .uint8;
+                    if (fc_dt_set[pi]) {
+                        if (fc_dt_vals[pi] != od) return false;
+                    } else {
+                        if (p.dtypes.len > 0) {
+                            const ok = for (p.dtypes) |allowed| {
+                                if (allowed == od) break true;
+                            } else false;
+                            if (!ok) return false;
+                        }
+                        if (out.n_ints >= max_fc_ints) return false;
+                        fc_dt_vals[pi] = od;
+                        fc_dt_set[pi] = true;
+                        out.ints[out.n_ints] = .{ .index = fc_slots[pi], .value = @intFromEnum(od) };
+                        out.n_ints += 1;
+                    }
                 } else {
-                    vals[vi] = .{ .dtype = od };
-                    val_set[vi] = true;
+                    const vi = variantParamIndex(ks, pname) orelse return false;
+                    if (val_set[vi]) {
+                        if (vals[vi].dtype != od) return false;
+                    } else {
+                        vals[vi] = .{ .dtype = od };
+                        val_set[vi] = true;
+                    }
                 }
             },
         }
     }
 
+    for (ks.params, 0..) |p, pi| {
+        if (p.kind == .fc_io_dtype and !fc_dt_set[pi]) return false;
+    }
     for (val_set[0..n_var]) |s| if (!s) return false;
     if (!tupleEmitted(ks, vals[0..n_var])) return false;
     if (ks.fc_filter) |flt| if (!flt(targs)) return false;
 
-    const fname = customFnName(&out.fn_buf, ks, vals[0..n_var], in_dt[0..inputs.len], out_dtypes) catch return false;
+    const fname = customFnName(&out.fn_buf, ks, vals[0..n_var], in_dt[0..inputs.len], out_dt[0..out_dtypes.len]) catch return false;
     out.fn_len = fname.len;
     // Sort FC flags/ints by index so hash keys are canonical regardless of caller targ order.
     std.mem.sortUnstable(Flag, out.flags[0..out.n_flags], {}, struct {
@@ -644,7 +726,13 @@ pub fn writeUnitPreamble(out: *std.ArrayList(u8), a: std.mem.Allocator, is_nax: 
         \\
     );
     try out.appendSlice(a, bf16_math_metal);
-    try out.appendSlice(a, "\n");
+    try out.print(a,
+        \\
+        \\static constexpr constant int SUSHI_DT_F16 = {d};
+        \\static constexpr constant int SUSHI_DT_F32 = {d};
+        \\static constexpr constant int SUSHI_DT_BF16 = {d};
+        \\
+    , .{ @intFromEnum(Dtype.float16), @intFromEnum(Dtype.float32), @intFromEnum(Dtype.bfloat16) });
     for (0..spec.fc_int_count) |i| {
         try out.print(a, "constant int FC_I{d} [[function_constant({d})]];\n", .{ i, spec.fc_int_base + i });
     }
@@ -967,6 +1055,11 @@ pub fn emitSpecSharded(
                     const slot = p.slot orelse next_int;
                     next_int = slot + 1;
                     try out.print(a, "  const int {s} = FC_I{d}; (void){s};\n", .{ p.name, slot, p.name });
+                },
+                .fc_dtype, .fc_io_dtype => {
+                    const slot = p.slot orelse next_int;
+                    next_int = slot + 1;
+                    try out.print(a, "  const int {s}_DT = FC_I{d}; (void){s}_DT;\n", .{ p.name, slot, p.name });
                 },
                 .fc_bool => {
                     const slot = p.slot orelse next_bool;

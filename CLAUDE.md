@@ -65,7 +65,7 @@ that architecture as its prefix (`qwen4-`, `mimo2-`, `glm5-`, `dsv41-`, `hy4-`);
 | [docs/engine-kernels.md](docs/engine-kernels.md) | decode/MoE/prefill/verify kernels, NAX/MPP pitfalls, proving and timing a kernel |
 | [docs/engine-own-forward.md](docs/engine-own-forward.md) | Sushi Cooler (`src/tensor/`): Metal queue/arenas, dry pipelines & warm reload, metallib, stock kernels |
 | [docs/engine-mlx-gotchas.md](docs/engine-mlx-gotchas.md) | legacy MLX (cut in 2.0), mlx-c, and Zig traps: dtypes, barriers, views, allocator, tokenizer |
-| [docs/metallib-trim-plan.md](docs/metallib-trim-plan.md) | `sushi.metallib` audit and completed trim record (88.54 → 49.28 MiB, 5,362 → 2,831 funcs incl. affine FC fold) |
+| [docs/metallib-trim-plan.md](docs/metallib-trim-plan.md) | `sushi.metallib` audit and completed trim record (88.54 → 47.87 MiB, 5,362 → 2,855 funcs, 54 → 39 units) |
 | [docs/engine-memory-admission.md](docs/engine-memory-admission.md) | Metal OOM, preflight, auto-context, prefill chunk, admission |
 | [docs/bill_redesign.md](docs/bill_redesign.md) | static Cooler bill masterplan: recorded plans, D97 arena, storage-owned state, ledger, build order |
 | [docs/bill_redesign_prompt.md](docs/bill_redesign_prompt.md) | static bill continuation brief: status, assignment, fixed decisions, traps |

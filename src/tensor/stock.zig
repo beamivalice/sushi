@@ -1761,59 +1761,7 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
         try testing.expect(!catalog.resolve("hc_ident_mix_expand", &hc_ident_ins, &.{ .float32, .float32 }, &targs, &res));
     }
 
-    // 2. dsv41_hc_stage{,_z}: valid HC/ND/TG/ITERS + OOB rejection.
-    const hc_st_ins = [_]catalog.RuntimeInput{
-        .{ .name = "x", .dtype = .bfloat16 },
-        .{ .name = "cpre", .dtype = .float32 },
-        .{ .name = "w", .dtype = .bfloat16 },
-        .{ .name = "fn", .dtype = .float32 },
-        .{ .name = "scale", .dtype = .float32 },
-        .{ .name = "base", .dtype = .float32 },
-        .{ .name = "eps", .dtype = .float32 },
-    };
-    const hc_st_ok = [_]catalog.RuntimeTarg{
-        .{ .name = "TG", .value = .{ .int = 1024 } },
-        .{ .name = "HC", .value = .{ .int = 4 } },
-        .{ .name = "ND", .value = .{ .int = 5 } },
-        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
-    };
-    try testing.expect(catalog.resolve("dsv41_hc_stage", &hc_st_ins, &.{ .bfloat16, .float32 }, &hc_st_ok, &res));
-    try checkPso(dev, l, &res, min_threads);
-    const hc_stz_ins = [_]catalog.RuntimeInput{
-        .{ .name = "x", .dtype = .bfloat16 },
-        .{ .name = "y", .dtype = .bfloat16 },
-        .{ .name = "za", .dtype = .float32 },
-        .{ .name = "w", .dtype = .bfloat16 },
-        .{ .name = "fn", .dtype = .float32 },
-        .{ .name = "scale", .dtype = .float32 },
-        .{ .name = "base", .dtype = .float32 },
-        .{ .name = "eps", .dtype = .float32 },
-    };
-    const hc_stz_ok = hc_st_ok ++ [_]catalog.RuntimeTarg{.{ .name = "ITERS", .value = .{ .int = 20 } }};
-    try testing.expect(catalog.resolve("dsv41_hc_stage_z", &hc_stz_ins, &.{ .bfloat16, .float32, .bfloat16 }, &hc_stz_ok, &res));
-    try checkPso(dev, l, &res, min_threads);
-    var hc_stz_bad = hc_stz_ok;
-    hc_stz_bad[4] = .{ .name = "ITERS", .value = .{ .int = 0 } };
-    try testing.expect(!catalog.resolve("dsv41_hc_stage_z", &hc_stz_ins, &.{ .bfloat16, .float32, .bfloat16 }, &hc_stz_bad, &res));
-    const hc_st_narrow = [_]catalog.RuntimeTarg{
-        .{ .name = "TG", .value = .{ .int = 256 } },
-        .{ .name = "HC", .value = .{ .int = 4 } },
-        .{ .name = "ND", .value = .{ .int = 20 } },
-        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
-    };
-    try testing.expect(catalog.resolve("dsv41_hc_stage", &hc_st_ins, &.{ .bfloat16, .float32 }, &hc_st_narrow, &res));
-    try checkPso(dev, l, &res, 256);
-    for ([_][3]i32{ .{ 1024, 8, 5 }, .{ 1024, 4, 33 }, .{ 2048, 4, 5 }, .{ 1024, 4, 0 } }) |bad| {
-        const targs = [_]catalog.RuntimeTarg{
-            .{ .name = "TG", .value = .{ .int = bad[0] } },
-            .{ .name = "HC", .value = .{ .int = bad[1] } },
-            .{ .name = "ND", .value = .{ .int = bad[2] } },
-            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
-        };
-        try testing.expect(!catalog.resolve("dsv41_hc_stage", &hc_st_ins, &.{ .bfloat16, .float32 }, &targs, &res));
-    }
-
-    // 3. dsv41_index_scores & dsv41_index_tile: valid QS_CAP/IH/IHD + OOB rejection.
+    // 2. dsv41_index_scores: valid QS_CAP/IH/IHD + OOB rejection.
     const idx_ins = [_]catalog.RuntimeInput{
         .{ .name = "q", .dtype = .float32 },
         .{ .name = "keys", .dtype = .bfloat16 },
@@ -1838,73 +1786,8 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
         };
         try testing.expect(!catalog.resolve("dsv41_index_scores", &idx_ins, &.{.float32}, &targs, &res));
     }
-    const tile_ins = [_]catalog.RuntimeInput{
-        .{ .name = "q", .dtype = .bfloat16 },
-        .{ .name = "keys", .dtype = .bfloat16 },
-        .{ .name = "w", .dtype = .float32 },
-        .{ .name = "meta", .dtype = .int32 },
-        .{ .name = "wsc", .dtype = .float32 },
-    };
-    const tile_ok = [_]catalog.RuntimeTarg{
-        .{ .name = "IH", .value = .{ .int = 32 } },
-        .{ .name = "IHD", .value = .{ .int = 128 } },
-        .{ .name = "KT", .value = .{ .int = 64 } },
-        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
-    };
-    try testing.expect(catalog.resolve("dsv41_index_tile", &tile_ins, &.{.float32}, &tile_ok, &res));
-    try checkPso(dev, l, &res, min_threads);
-    for ([_][2]i32{ .{ 72, 128 }, .{ 12, 128 }, .{ 32, 136 } }) |bad| {
-        const targs = [_]catalog.RuntimeTarg{
-            .{ .name = "IH", .value = .{ .int = bad[0] } },
-            .{ .name = "IHD", .value = .{ .int = bad[1] } },
-            .{ .name = "KT", .value = .{ .int = 64 } },
-            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
-        };
-        try testing.expect(!catalog.resolve("dsv41_index_tile", &tile_ins, &.{.float32}, &targs, &res));
-    }
 
-    // 4. gated_delta_step{,_vec}: valid Dk + KDA (InT=f32, BT=bf16) + OOB rejection.
-    const gdn_ins = [_]catalog.RuntimeInput{
-        .{ .name = "q", .dtype = .float32 },
-        .{ .name = "k", .dtype = .float32 },
-        .{ .name = "v", .dtype = .float32 },
-        .{ .name = "g", .dtype = .float32 },
-        .{ .name = "beta", .dtype = .bfloat16 },
-        .{ .name = "state_in", .dtype = .float32 },
-        .{ .name = "T", .dtype = .int32, .scalar = true },
-    };
-    const gdn_ok = [_]catalog.RuntimeTarg{
-        .{ .name = "InT", .value = .{ .dtype = .float32 } },
-        .{ .name = "StT", .value = .{ .dtype = .float32 } },
-        .{ .name = "OutT", .value = .{ .dtype = .float32 } },
-        .{ .name = "Dk", .value = .{ .int = 128 } },
-        .{ .name = "Dv", .value = .{ .int = 128 } },
-        .{ .name = "Hk", .value = .{ .int = 16 } },
-        .{ .name = "Hv", .value = .{ .int = 48 } },
-    };
-    try testing.expect(catalog.resolve("gated_delta_step_vec", &gdn_ins, &.{ .float32, .float32 }, &gdn_ok, &res));
-    try checkPso(dev, l, &res, min_threads);
-    const gdn_seq_ins = gdn_ins ++ [_]catalog.RuntimeInput{
-        .{ .name = "seq_stride", .dtype = .int32, .scalar = true },
-    };
-    var gdn_seq_ok = gdn_ok;
-    gdn_seq_ok[2] = .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } };
-    try testing.expect(catalog.resolve("gated_delta_step_seq_vec", &gdn_seq_ins, &.{ .bfloat16, .float32, .float32 }, &gdn_seq_ok, &res));
-    try checkPso(dev, l, &res, min_threads);
-    for ([_][3]i32{ .{ 288, 16, 48 }, .{ 48, 16, 48 }, .{ 128, 16, 50 } }) |bad| {
-        const targs = [_]catalog.RuntimeTarg{
-            .{ .name = "InT", .value = .{ .dtype = .float32 } },
-            .{ .name = "StT", .value = .{ .dtype = .float32 } },
-            .{ .name = "OutT", .value = .{ .dtype = .float32 } },
-            .{ .name = "Dk", .value = .{ .int = bad[0] } },
-            .{ .name = "Dv", .value = .{ .int = 128 } },
-            .{ .name = "Hk", .value = .{ .int = bad[1] } },
-            .{ .name = "Hv", .value = .{ .int = bad[2] } },
-        };
-        try testing.expect(!catalog.resolve("gated_delta_step_vec", &gdn_ins, &.{ .float32, .float32 }, &targs, &res));
-    }
-
-    // 5. sushi_attn_qsa256_qsplit: valid BITS ∈ {2,3,4,6,8}, BK ∈ {16,32}, DK/DV + OOB rejection.
+    // 3. sushi_attn_qsa256_qsplit: valid BITS ∈ {2,3,4,6,8}, BK ∈ {16,32}, DK/DV + OOB rejection.
     const qsplit_ins = [_]catalog.RuntimeInput{
         .{ .name = "q", .dtype = .bfloat16 },
         .{ .name = "scl", .dtype = .float32 },
@@ -3651,7 +3534,7 @@ test "stock metallib: EXL3 OTPT function-constant folding, bounds, and PSO headr
     };
     try checkPair(dev, l, "sushi_exl3_clamped_middle_down_pair1_w15", &cmd_ins, &.{.float16}, &cmd_targs, 1, &.{ 1, 4, 8 }, &.{ 0, 2, 3, 16 }, 640);
 
-    // 3. Mixed-rate rg_pair_prepared g2 (OTPT in {1, 2}) and g4 (OTPT in {1})
+    // 3. Mixed-rate rg_pair_prepared g2 (OTPT in {1, 2}); wider g4/g8/g16 buckets are trimmed from sushi.metallib.
     const rg_pp_ins = [_]catalog.RuntimeInput{
         .{ .name = "prep", .dtype = .float16 }, .{ .name = "tg", .dtype = .uint16 },
         .{ .name = "tu", .dtype = .uint16 },    .{ .name = "slots", .dtype = .uint32 },
@@ -3665,9 +3548,16 @@ test "stock metallib: EXL3 OTPT function-constant folding, bounds, and PSO headr
     };
     try checkPair(dev, l, "sushi_exl3_rg_pair_prepared_pair1_w15_g2_32x32_48x48_tm", &rg_pp_ins, &.{ .float32, .float32 }, &rg_g2_targs, 1, &.{ 1, 2 }, &.{ 0, 3 }, 640);
 
-    var rg_g4_targs = rg_g2_targs;
-    rg_g4_targs[0].value = .{ .int = 4 };
-    try checkPair(dev, l, "sushi_exl3_rg_pair_prepared_pair1_w15_g4_32x32_48x48_tm", &rg_pp_ins, &.{ .float32, .float32 }, &rg_g4_targs, 1, &.{1}, &.{ 0, 2, 3 }, 640);
+    for ([_]struct { g: i32, name: []const u8 }{
+        .{ .g = 4, .name = "sushi_exl3_rg_pair_prepared_pair1_w15_g4_32x32_48x48_tm" },
+        .{ .g = 8, .name = "sushi_exl3_rg_pair_prepared_pair1_w15_g8_32x32_48x48_tm" },
+        .{ .g = 16, .name = "sushi_exl3_rg_pair_prepared_pair1_w15_g16_32x32_48x48_tm" },
+    }) |trimmed| {
+        var rg_wide = rg_g2_targs;
+        rg_wide[0].value = .{ .int = trimmed.g };
+        var res_wide: catalog.Resolved = undefined;
+        try testing.expect(!catalog.resolve(trimmed.name, &rg_pp_ins, &.{ .float32, .float32 }, &rg_wide, &res_wide));
+    }
 
     // 4. Fused DSv41 fz_down SIMD and NAX (OTPT in {1, 2})
     const fz_down_ins = [_]catalog.RuntimeInput{

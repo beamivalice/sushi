@@ -1,6 +1,6 @@
 # `sushi.metallib` Audit & Trim Record
 
-> **Status: Completed (Phases 1–6 landed in `main`; further reduced by affine function-constant folding).** Phases 1–3 landed in `fd057a97`, Phases 4–6 landed in `58d07c04`, and post-Phase-6 affine function-constant folding landed in `1eda681a`. At `488b7573`, `build.zig:addSushiMetallib` compiles **53 units** (**24** lean stock MLX units in `src/tensor/metallib/*.metal`, **25** generated units from `gen-metallib` — 22 shared/EXL3/NAX/`ops` shards plus 3 per-arch `arch_{dsv41,hy4flash,qwen4}_simd` units — and **4** whole-file MLX units: `dot`, `gather_mm_offsets`, `logsumexp`, `softmax`), and `zig build sushi-metallib -Doptimize=ReleaseFast` emits **51,669,897 B (~49.28 MiB)** across **2,831** kernel functions on disk.
+> **Status: Completed (Phases 1–7 landed; Track 4 Metallib Hygiene added on top of `0cd2b69d`).** Phases 1–3 landed in `fd057a97`, Phases 4–6 landed in `58d07c04`, post-Phase-6 affine function-constant folding landed in `1eda681a`, and Phase 7 (Track 4 Metallib Hygiene) trimmed `sushi.metallib` from **55,714,950 B (53.13 MiB, 2,930 funcs, 54 units)** at `0cd2b69d` down to **50,197,936 B (47.87 MiB, 2,855 funcs, 39 units)** (`-5.26 MiB / -9.90%`, `-75` funcs, `-15` compilation units). `build.zig:addSushiMetallib` now compiles **39 units**: **17** lean stock MLX units in `src/tensor/metallib/*.metal`, **1** whole-file MLX unit (`fence`, which uses `#pragma METAL internals : enable`), and **21** generated units from `gen-metallib` (18 shared/EXL3/NAX/`ops` shards plus 3 per-arch `arch_{dsv41,hy4flash,qwen4}_simd` units).
 
 Quantitative audit of `zig-out/lib/sushi.metallib` (measured at commit `8643088f`: **92,276,557 B / 88.00 MiB**, **5,362** Metal functions across **54** compilation units; **92,844,301 B / 88.54 MiB** at the pre-Phase-1 baseline before `fd057a97`) and the completed phased implementation that removed **27.05 MiB (30.6%)** of dead, mathematically unreachable, and unused-in-production GPU bitcode in Phases 1–6 (before post-Phase-6 affine FC folding) without dropping any supported model format or benchmark seam.
 
@@ -11,7 +11,7 @@ All completed work packages followed these rules:
 - **Keep full model-format coverage:** keep all affine bit-widths (`2, 3, 4, 5, 6, 8`-bit), `mxfp4`, and `mxfp8` in both `bfloat16` and `float16`.
 - **Keep `mxfp8` `batch_1`:** used in production by DeepSeek-V4.1's grouped `wo_a` projection (`src/dsv41/dsv41_model.zig:3113`, `[8, N, K]` batched weight).
 - **Keep `float32` `quantize` / `dequantize`:** small (~0.1 MiB) and used by KV cache, verification, and calibration paths.
-- **Keep bench-only kernels:** keep `exl3_rg_simd` `g4`/`g8`/`g16` (`src/exl3_ubench/ubench.zig:153`), `sushi_exl3_k4_gemm_nax_ref_*` (`src/exl3_ubench/ubench.zig:1526`, `src/model_load.zig:5006,5031`), and `dsv41_ubench_*` (`src/dsv41/ubench.zig:702,1143`).
+- **Keep active bench/reference kernels:** keep `sushi_exl3_k4_gemm_nax_ref_*` (`src/exl3_ubench/ubench.zig`, `src/model_load.zig`) and `dsv41_ubench_*` (`src/dsv41/ubench.zig`). Unreachable `exl3_rg_simd` `g4`/`g8`/`g16` variants (never emitted by production `rate_groups.zig:groupFor`, while `sushi-ubench` runs on legacy MLX and only routes `--opt group=` to `fz_*`) were trimmed in Phase 7.
 - **Update synthetic unit tests instead of shipping dead kernels:** replace unused `float32` quantized matmul / `gather_qmm` test cases with `float16` + explicit refusal tests, and replace test-only kernels/tables with real shipping equivalents where practical.
 
 ---
@@ -177,6 +177,26 @@ Largest single win, zero production impact:
 
 ---
 
+### Phase 7 — Track 4 Metallib Hygiene (**-5.26 MiB, -75 funcs, 54 → 39 units**)
+
+Measured against `origin/main` baseline `0cd2b69d` (**55,714,950 B / 53.134 MiB**, **2,930** functions, **54,996,112 B** AIR bitcode, **54** units):
+
+1. **Trim unreachable `exl3_rg_simd` `g4`/`g8`/`g16` variants & rebalance shards (`-4.764 MiB`, `-12` funcs, `6 → 2` shards)**
+   - Production `rate_groups.zig:groupFor` only returns `0` or `GROUP_BUCKETS[0]` (`2`), and `single_simd_specs` / `fz_simd_specs` already shipped only `g0`/`g2`. `sushi-ubench` runs on legacy MLX and only routes `--opt group=` to fused (`fz_*`) kernels, leaving the 12 `g4`/`g8`/`g16` `rg_simd_specs` functions unreachable in Cooler.
+   - **Landed:** Removed `g4`/`g8`/`g16` from `rg_simd_specs` and `buildMixedRateBody` in `src/tensor/metallib_exl3.zig`, collapsed `exl3_rg_simd` from `6` shards (`7,597,352 B` / 28 funcs) to `2` shards (`2,601,992 B` / 16 funcs) in `build.zig`, and asserted `g4`/`g8`/`g16` refusal in `src/tensor/stock.zig`.
+2. **Fold `sushi_hy4_rms` `64 → 1` via Metal function-constant dtypes (`-516.9 KiB`, `-63` funcs)**
+   - `sushi_hy4_rms` previously instantiated all `2^6 = 64` combinations of `(T, TY, TZ, OT, TW, THP) ∈ {f32, bf16}` (`539,136 B` inside `arch_hy4flash_simd`).
+   - **Landed:** Added `.fc_dtype` and `.fc_io_dtype` parameter kinds to `src/tensor/metallib_custom.zig` (erasing Metal buffer signatures to `uint8_t*` while keeping runtime dtype validation, distinct `hashKey`s for `manifest.bin`/`archive.bin`, and `SUSHI_DT_{F16,F32,BF16}` constexprs), updated `src/hy4flash/hy4_norm.zig` with hoisted row pointers (`xr_{bf,f32}`, `o_{bf,f32}`) to preserve scalar-base addressing in AGX, and switched `sushi_hy4_rms` in `src/hy4flash/metallib.zig` to emit 1 function (`sushi_k_sushi_hy4_rms__u8_u8_u8_u8_u8_u8__u8`, `9,840 B`).
+   - **Same-process A/B/B/A GPU verification (Apple M5 Ultra, `baseline.metallib` vs FC-folded `sushi.metallib`, 10×2 paired batches × 200 dispatches):** bit-exact (`memcmp == 0`), identical PSO `maxTotalThreadsPerThreadgroup = 1024` and `staticThreadgroupMemoryLength = 144 B` across all tested shapes (`decode_plain R=1 D=3072`: `4.98 → 5.14 us`, `prefill_plain R=64`: `4.66 → 4.36 us`, `prefill_plain R=2048`: `27.47 → 27.47 us (-0.01%)`, `verify_expand R=6 HC=4`: `5.62 → 5.49 us`, `prefill_expand R=512 HC=4`: `45.96 → 45.58 us (-0.82%)`).
+3. **Relocate arch-only GDN & DSv41 kernels out of `shared_simd` / `nax_small` (`-126` SIMD funcs / `-958.4 KiB` from `shared_simd`)**
+   - Moved the 4 GDN step specs (`gated_delta_step{,_vec,_seq,_seq_vec}`, 104 funcs / `752.6 KiB` bitcode) from `src/tensor/metallib_shared.zig` to `src/qwen4/metallib.zig` (Qwen4 is the sole Cooler GDN caller; GLM-5 runs on legacy MLX).
+   - Moved the 9 DSv41-only HC/index specs (`dsv41_hc_mix_nax`, `dsv41_hc_stage{,_x,_z}`, `dsv41_hc_split` `2in`, `dsv41_hc_norm`, `dsv41_hc_expand`, `dsv41_index_tile{,_nax}`, 22 SIMD + 6 NAX funcs / `268.0 KiB`) from `src/tensor/metallib_shared.zig` to `src/dsv41/metallib.zig`, keeping genuinely shared kernels (`dsv41_hc_mix`, `hc_ident_*`, `dsv41_topk*`, `dsv41_index_scores`, `sushi_attn_qsa256_*`) in `shared_simd`.
+   - Moved arch-only resolution/OOB/PSO tests out of `src/tensor/stock.zig` into `src/dsv41/dsv41_kernels.zig` and `src/qwen4/gdn_decode.zig` so `-Darchs=...` subset builds and `tests/test_arch_drop_self.sh` hold cleanly.
+4. **Consolidate 13 tiny stock compilation units into 2 balanced units (`54 → 39` total units, `-11` stock `xcrun metal` + `air-lld` launches)**
+   - Merged 9 tiny `src/tensor/metallib/*.metal` units plus 4 small `mlx_whole_files` (`dot`, `gather_mm_offsets`, `logsumexp`, `softmax`) totaling `571,088 B` (76 funcs) into `src/tensor/metallib/stock_small_a.metal` (`371,548 B`, 51 funcs: `rope`, `arg_reduce`, `rms_norm`, `softmax`, `dot`, `gather_mm_offsets`, `steel_conv`, `conv`, `random`) and `src/tensor/metallib/stock_small_b.metal` (`201,896 B`, 25 funcs: `layer_norm`, `logsumexp`, `scan`, `steel_attention`), split cleanly around the `rms_norm`/`layer_norm` `function_constant(20)` and `steel/gemm/mma.h` vs `steel/attn/mma.h` conflicts. Only `fence` remains in `mlx_whole_files` (`#pragma METAL internals : enable`).
+
+---
+
 ## Measured Total Impact
 
 | Phase | Scope | Bitcode Saved | Risk |
@@ -190,15 +210,16 @@ Largest single win, zero production impact:
 | Phase 6 | Replace `spec1-test-per-rate` (`tid == 4`) + 4 replaceable `sushi_test_*` specs | **~0.10 MiB** | Low (also simplifies mixed-rate EXL3 AIR) |
 | *Phases 4–6 measured (`58d07c04`)* | *3,844 → 3,573 funcs (`67,121,975` B → `64,475,624` B, 0 Metal warnings)* | **2.52 MiB (-271 funcs)** | *Implemented & verified* |
 | **Total (Phases 1–6 measured)** | **5,362 → 3,573 funcs (`92,844,301` B / 88.54 MiB pre-Phase-1 → `64,475,624` B / 61.49 MiB)** | **27.05 MiB (30.6%, -1,789 funcs)** | **Zero impact on shipping models or benches** |
-| **Post-Phase-6 (`1eda681a` → `488b7573`)** | Affine function-constant folding (`828 → 32 affine_*_fc_*` funcs; `1eda681a` saved `13,217,269 B / -796 funcs`) and subsequent kernel waves; **53 units** (**24** lean stock, **25** generated, **4** `mlx_whole_files`) | **→ 51,669,897 B (~49.28 MiB), 2,831 funcs** | *Verified on disk at `488b7573`* |
+| **Post-Phase-6 (`1eda681a` → `0cd2b69d`)** | Affine FC folding (`828 → 32 affine_*_fc_*` funcs) and subsequent feature waves (`54` units: 24 stock, 5 whole-file, 25 generated) | **55,714,950 B (53.13 MiB), 2,930 funcs** | *Pre-Track-4 baseline on `0cd2b69d`* |
+| **Phase 7 (Track 4 Metallib Hygiene)** | Trim `exl3_rg_simd` `g4`/`g8`/`g16` (`6→2` shards), fold `sushi_hy4_rms` `64→1` via `.fc_dtype`/`.fc_io_dtype`, relocate GDN + DSv41-only kernels, consolidate 13 tiny stock units into 2 (**39 units**: 17 stock, 1 whole-file, 21 generated) | **-5.26 MiB (-9.90%, -75 funcs, -15 units) → 50,197,936 B (47.87 MiB), 2,855 funcs** | **Bit-exact, 0 Metal warnings, 0 perf regression** |
 
 ### Explicitly Kept (Non-Goals)
 
 - All affine bit-widths (`2, 3, 4, 5, 6, 8`-bit) and `mxfp4` / `mxfp8` in `bfloat16` and `float16`.
 - `mxfp8` `batch_1` (`dsv41_model.zig:3113`).
 - `float32` `quantize` / `dequantize` and dense `float32` `steel_gemm_*` / `gemv`.
-- All bench-only kernels (`exl3_rg_simd` `g4`/`g8`/`g16` — 4.78 MiB at baseline, `sushi_exl3_k4_gemm_nax_ref_*` — 62 KiB at baseline, `dsv41_ubench_*` — 42 KiB at baseline).
-- `ops_all` (already function-constant folded; 221 funcs / 1.14 MiB at baseline).
+- Active bench/reference kernels (`sushi_exl3_k4_gemm_nax_ref_*` — 62 KiB, `dsv41_ubench_*` — 42 KiB).
+- `ops_all` (already function-constant folded; 221 funcs / 1.39 MiB).
 
 ---
 

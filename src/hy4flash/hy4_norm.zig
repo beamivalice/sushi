@@ -14,6 +14,10 @@ const reads = 4;
 pub const max_cols: c_int = 4096;
 
 pub const source: [:0]const u8 =
+    \\#ifdef SUSHI_METALLIB
+    \\#define HY4_RD(p_bf, p_f32, idx, dt) ((dt) == SUSHI_DT_BF16 ? float((p_bf)[idx]) : (p_f32)[idx])
+    \\#define HY4_WR(p_bf, p_f32, idx, dt, val) do { if ((dt) == SUSHI_DT_BF16) { (p_bf)[idx] = static_cast<bfloat16_t>(val); } else { (p_f32)[idx] = (val); } } while (0)
+    \\#endif
     \\constexpr int N_READS = 4;
     \\constexpr int SIMD_SIZE = 32;
     \\uint gid = threadgroup_position_in_grid.x;
@@ -25,15 +29,32 @@ pub const source: [:0]const u8 =
     \\threadgroup float local_sums[SIMD_SIZE];
     \\float acc = 0;
     \\float thread_x[N_READS];
+    \\#ifdef SUSHI_METALLIB
+    \\const size_t x_off = (size_t)gid * (size_t)x_strides[0];
+    \\const size_t y_off = YROW ? 0 : (size_t)gid * (size_t)y_strides[0];
+    \\const size_t z_off = (size_t)gid * (size_t)z_strides[0];
+    \\const device bfloat16_t* xr_bf = reinterpret_cast<const device bfloat16_t*>(x) + x_off;
+    \\const device float* xr_f32 = reinterpret_cast<const device float*>(x) + x_off;
+    \\const device bfloat16_t* yr_bf = reinterpret_cast<const device bfloat16_t*>(y) + y_off;
+    \\const device float* yr_f32 = reinterpret_cast<const device float*>(y) + y_off;
+    \\const device bfloat16_t* zr_bf = reinterpret_cast<const device bfloat16_t*>(z) + z_off;
+    \\const device float* zr_f32 = reinterpret_cast<const device float*>(z) + z_off;
+    \\#else
     \\const device T* xr = x + (size_t)gid * (size_t)x_strides[0];
     \\const device TY* yr = y + (YROW ? 0 : (size_t)gid * (size_t)y_strides[0]);
     \\const device TZ* zr = z + (size_t)gid * (size_t)z_strides[0];
+    \\#endif
     \\for (int i = 0; i < N_READS; i++) {
     \\  uint c = lid * N_READS + i;
     \\  float v = 0;
     \\  if (c < axis_size) {
+    \\#ifdef SUSHI_METALLIB
+    \\    v = HY4_RD(xr_bf, xr_f32, (size_t)c * (size_t)x_strides[1], T_DT);
+    \\    if (ADD) v = v + HY4_RD(yr_bf, yr_f32, (size_t)c * (size_t)y_strides[1], TY_DT);
+    \\#else
     \\    v = static_cast<float>(xr[(size_t)c * (size_t)x_strides[1]]);
     \\    if (ADD) v = v + static_cast<float>(yr[(size_t)c * (size_t)y_strides[1]]);
+    \\#endif
     \\  }
     \\  thread_x[i] = v;
     \\  acc += thread_x[i] * thread_x[i];
@@ -54,10 +75,36 @@ pub const source: [:0]const u8 =
     \\  }
     \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\#ifdef SUSHI_METALLIB
+    \\const size_t o_off = (size_t)gid * (size_t)(HC > 0 ? HC : 1) * (size_t)D;
+    \\device bfloat16_t* o_bf = reinterpret_cast<device bfloat16_t*>(out) + o_off;
+    \\device float* o_f32 = reinterpret_cast<device float*>(out) + o_off;
+    \\const device bfloat16_t* w_bf = reinterpret_cast<const device bfloat16_t*>(w);
+    \\const device float* w_f32 = reinterpret_cast<const device float*>(w);
+    \\const device bfloat16_t* hs_bf = reinterpret_cast<const device bfloat16_t*>(hs) + (size_t)gid * HC * (size_t)D;
+    \\const device float* hs_f32 = reinterpret_cast<const device float*>(hs) + (size_t)gid * HC * (size_t)D;
+    \\const device bfloat16_t* post_bf = reinterpret_cast<const device bfloat16_t*>(post) + (size_t)gid * HC;
+    \\const device float* post_f32 = reinterpret_cast<const device float*>(post) + (size_t)gid * HC;
+    \\#else
     \\device OT* o = out + (size_t)gid * (size_t)(HC > 0 ? HC : 1) * (size_t)D;
+    \\#endif
     \\for (int i = 0; i < N_READS; i++) {
     \\  uint c = lid * N_READS + i;
     \\  if (c < axis_size) {
+    \\#ifdef SUSHI_METALLIB
+    \\    float v = HY4_RD(w_bf, w_f32, c, TW_DT) * static_cast<float>(thread_x[i] * local_inv_mean[0]);
+    \\    if (MUL) v = HY4_RD(zr_bf, zr_f32, (size_t)c * (size_t)z_strides[1], TZ_DT) * v;
+    \\    if (HC > 0) {
+    \\      // The streams' write-back `post_k · y + h_k` (`hc_ident_expand`), one rounding a step.
+    \\      for (int k = 0; k < HC; ++k) {
+    \\        float py = HY4_RD(post_bf, post_f32, k, THP_DT) * v;
+    \\        size_t at = (size_t)k * (size_t)D + c;
+    \\        HY4_WR(o_bf, o_f32, at, OT_DT, py + HY4_RD(hs_bf, hs_f32, at, THP_DT));
+    \\      }
+    \\    } else {
+    \\      HY4_WR(o_bf, o_f32, c, OT_DT, v);
+    \\    }
+    \\#else
     \\    float v = static_cast<float>(w[c]) * static_cast<float>(thread_x[i] * local_inv_mean[0]);
     \\    if (MUL) v = static_cast<float>(zr[(size_t)c * (size_t)z_strides[1]]) * v;
     \\    if (HC > 0) {
@@ -70,6 +117,7 @@ pub const source: [:0]const u8 =
     \\    } else {
     \\      o[c] = static_cast<OT>(v);
     \\    }
+    \\#endif
     \\  }
     \\}
 ;
@@ -479,4 +527,109 @@ test "hy4 norm: the combine norm with the streams' write-back in its launch give
         try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - before);
         try testing.expectEqualSlices(u8, want, try hostBytes(&o, got));
     };
+}
+
+test "hy4 norm: FC-folded sushi_hy4_rms resolves all 64 f32/bf16 combinations to one metallib function, rejects invalid dtypes, and holds full PSO occupancy" {
+    try mlx.requireGpu();
+    const catalog = @import("../metallib_catalog.zig");
+    const metal = @import("../metal.zig");
+    const stock = @import("../tensor/stock.zig");
+    const dev = try metal.device();
+    const lib = try stock.lib(dev);
+    const dts = [_]catalog.Dtype{ .float32, .bfloat16 };
+
+    var res_a: catalog.Resolved = undefined;
+    var res_b: catalog.Resolved = undefined;
+    var prev_hash: [1024]u8 = undefined;
+    var prev_len: usize = 0;
+    for (dts) |tx| for (dts) |ty| for (dts) |tz| for (dts) |tw| for (dts) |thp| for (dts) |ot| {
+        const ins = [_]catalog.RuntimeInput{
+            .{ .name = "x", .dtype = tx },
+            .{ .name = "y", .dtype = ty },
+            .{ .name = "z", .dtype = tz },
+            .{ .name = "w", .dtype = tw },
+            .{ .name = "hs", .dtype = thp },
+            .{ .name = "post", .dtype = thp },
+        };
+        const targs = [_]catalog.RuntimeTarg{
+            .{ .name = "T", .value = .{ .dtype = tx } },
+            .{ .name = "TY", .value = .{ .dtype = ty } },
+            .{ .name = "TZ", .value = .{ .dtype = tz } },
+            .{ .name = "OT", .value = .{ .dtype = ot } },
+            .{ .name = "HC", .value = .{ .int = 0 } },
+            .{ .name = "D", .value = .{ .int = 3072 } },
+            .{ .name = "EPS", .value = .{ .int = kcfg.bits(1e-5) } },
+            .{ .name = "ADD", .value = .{ .boolean = false } },
+            .{ .name = "YROW", .value = .{ .boolean = false } },
+            .{ .name = "MUL", .value = .{ .boolean = false } },
+        };
+        try testing.expect(catalog.resolve("sushi_hy4_rms", &ins, &.{ot}, &targs, &res_a));
+        try testing.expectEqualStrings("sushi_k_sushi_hy4_rms__u8_u8_u8_u8_u8_u8__u8", res_a.fnName());
+        if (prev_len > 0) try testing.expect(!std.mem.eql(u8, prev_hash[0..prev_len], res_a.hashKey()));
+        @memcpy(prev_hash[0..res_a.hashKey().len], res_a.hashKey());
+        prev_len = res_a.hashKey().len;
+    };
+
+    // Reject float16, mismatched T vs x, and mismatched hs vs post.
+    const bad_f16_ins = [_]catalog.RuntimeInput{
+        .{ .name = "x", .dtype = .float16 },
+        .{ .name = "y", .dtype = .float32 },
+        .{ .name = "z", .dtype = .float32 },
+        .{ .name = "w", .dtype = .bfloat16 },
+        .{ .name = "hs", .dtype = .float32 },
+        .{ .name = "post", .dtype = .float32 },
+    };
+    const base_targs = [_]catalog.RuntimeTarg{
+        .{ .name = "T", .value = .{ .dtype = .float32 } },
+        .{ .name = "TY", .value = .{ .dtype = .float32 } },
+        .{ .name = "TZ", .value = .{ .dtype = .float32 } },
+        .{ .name = "OT", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "HC", .value = .{ .int = 4 } },
+        .{ .name = "D", .value = .{ .int = 3072 } },
+        .{ .name = "EPS", .value = .{ .int = kcfg.bits(1e-5) } },
+        .{ .name = "ADD", .value = .{ .boolean = true } },
+        .{ .name = "YROW", .value = .{ .boolean = false } },
+        .{ .name = "MUL", .value = .{ .boolean = false } },
+    };
+    try testing.expect(!catalog.resolve("sushi_hy4_rms", &bad_f16_ins, &.{.bfloat16}, &base_targs, &res_b));
+    var bad_t_targs = base_targs;
+    bad_t_targs[0].value = .{ .dtype = .float16 };
+    try testing.expect(!catalog.resolve("sushi_hy4_rms", &bad_f16_ins, &.{.bfloat16}, &bad_t_targs, &res_b));
+    const mismatch_hp_ins = [_]catalog.RuntimeInput{
+        .{ .name = "x", .dtype = .float32 },
+        .{ .name = "y", .dtype = .float32 },
+        .{ .name = "z", .dtype = .float32 },
+        .{ .name = "w", .dtype = .bfloat16 },
+        .{ .name = "hs", .dtype = .float32 },
+        .{ .name = "post", .dtype = .bfloat16 },
+    };
+    try testing.expect(!catalog.resolve("sushi_hy4_rms", &mismatch_hp_ins, &.{.bfloat16}, &base_targs, &res_b));
+
+    // Specialize PSO on release shapes (plain f32->bf16 and expand HC=4 f32+f32->f32) and check occupancy.
+    const ok_ins = [_]catalog.RuntimeInput{
+        .{ .name = "x", .dtype = .float32 },
+        .{ .name = "y", .dtype = .float32 },
+        .{ .name = "z", .dtype = .float32 },
+        .{ .name = "w", .dtype = .bfloat16 },
+        .{ .name = "hs", .dtype = .float32 },
+        .{ .name = "post", .dtype = .float32 },
+    };
+    for ([_]struct { ot: catalog.Dtype, hc: i32, add: bool }{
+        .{ .ot = .bfloat16, .hc = 0, .add = false },
+        .{ .ot = .float32, .hc = 4, .add = true },
+    }) |c| {
+        var targs = base_targs;
+        targs[3].value = .{ .dtype = c.ot };
+        targs[4].value = .{ .int = c.hc };
+        targs[7].value = .{ .boolean = c.add };
+        try testing.expect(catalog.resolve("sushi_hy4_rms", &ok_ins, &.{c.ot}, &targs, &res_b));
+        var fbuf: [512]u8 = undefined;
+        const fname = try std.fmt.bufPrintSentinel(&fbuf, "{s}", .{res_b.fnName()}, 0);
+        var flags: [catalog.max_fc_bools]metal.Flag = undefined;
+        for (res_b.flagSlice(), 0..) |f, i| flags[i] = .{ .index = f.index, .value = f.value };
+        var ints: [catalog.max_fc_ints]metal.IntConstant = undefined;
+        for (res_b.intSlice(), 0..) |ic, i| ints[i] = .{ .index = ic.index, .value = ic.value };
+        const pso = try dev.pipelineOfConstants(lib, fname, flags[0..res_b.n_flags], ints[0..res_b.n_ints]);
+        try testing.expect(pso.max_threads >= 1024);
+    }
 }
