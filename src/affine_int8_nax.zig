@@ -1237,6 +1237,8 @@ fn warmMlxKernelMasks(s: mlx.mlx_stream, dense_mask: u32, gather_mask: u32) !voi
     const saved_quant = quant_calls;
     const saved_logged_dense = logged_dense;
     const saved_logged_gather = logged_gather;
+    logged_dense = true;
+    logged_gather = true;
     defer {
         engaged = saved_engaged;
         gather_engaged = saved_gather;
@@ -2635,6 +2637,14 @@ test "affine_int8_nax: warmMlxKernels compiles MLX JIT specs without mutating te
     const eng_before = engaged;
     const gath_before = gather_engaged;
     const q_before = quant_calls;
+    const saved_ld = logged_dense;
+    const saved_lg = logged_gather;
+    logged_dense = false;
+    logged_gather = false;
+    defer {
+        logged_dense = saved_ld;
+        logged_gather = saved_lg;
+    }
 
     // 1. MLX stream compiles and executes tiny synthetic specs cleanly with zero telemetry mutation.
     mlx.engine.enabled = false;
@@ -2649,6 +2659,7 @@ test "affine_int8_nax: warmMlxKernels compiles MLX JIT specs without mutating te
     try testing.expectEqual(eng_before, engaged);
     try testing.expectEqual(gath_before, gather_engaged);
     try testing.expectEqual(q_before, quant_calls);
+    try testing.expect(!logged_dense and !logged_gather);
 
     // 2. warmMlxKernelsForConfig warms recorded profile masks on MLX stream, and is a no-op when disabled or on Cooler.
     var cfg = @import("model.zig").ModelConfig{};

@@ -150,7 +150,7 @@ pub const Linear = struct {
                             count += 1;
                         }
                     }
-                    if (count >= 1) {
+                    if (count >= 2) {
                         if (try affine_int8_nax.quantizeRows(ops.s, x, 128, false)) |qa| {
                             defer qa.deinit();
                             for (linears, 0..) |lin, i| {
@@ -1517,4 +1517,20 @@ test "GLM affine INT8 NAX: prefill engages on A5/A6/A8 g128 with shared reuse an
     try Linear.applyShared(&ops, x, &nlins, &nshared);
     try std.testing.expectEqual(eng_narrow + 2, affine_int8_nax.engaged);
     try std.testing.expectEqual(q_narrow + 1, affine_int8_nax.quant_calls);
+
+    // Mixed 1 narrow affine (N=256 < MIN_UNSHARED_N) + 1 dense linear has count == 1 < 2:
+    // delegates to lin.apply and declines INT8 NAX cleanly without wasting quantizeRows.
+    var dw = model.Weights.init(std.testing.allocator);
+    defer dw.deinit();
+    try putKind(&dw, .dense_bf16, 256, k);
+    const mixed_lins = [_]Linear{
+        nlins[0],
+        try Linear.load(&dw, "p", @intCast(k)),
+    };
+    var mixed_outs: [2]Arr = undefined;
+    const eng_mix = affine_int8_nax.engaged;
+    const q_mix = affine_int8_nax.quant_calls;
+    try Linear.applyShared(&ops, x, &mixed_lins, &mixed_outs);
+    try std.testing.expectEqual(eng_mix, affine_int8_nax.engaged);
+    try std.testing.expectEqual(q_mix, affine_int8_nax.quant_calls);
 }

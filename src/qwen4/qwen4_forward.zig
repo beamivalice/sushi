@@ -2574,8 +2574,31 @@ pub fn gatedFullAttnProjected(
     defer if (stacked) |*values| values.deinit();
     const given: ?*const AttnVerifyInputs = if (stacked) |*values| values else projected;
 
-    // Q, K, V (+ QSA idx_qk when active) projections sharing one INT8 activation quantization on prefill.
+    // Only defer QSA into the Q/K/V qmatmulShared bundle when fa.idx_qk can share the
+    // INT8 activation quantization with affine Q/K/V siblings. Otherwise run qsaMask
+    // BEFORE allocating q_proj/k_proj/v_proj so EXL3/BF16/non-NAX/short paths never
+    // hold Q/K/V live across the indexer peak or fold Q/K/V time into .indexer prof.
+    const affine_int8 = @import("../affine_int8_nax.zig");
+    const nax_gate = @import("../nax_gate.zig");
     const want_qsa = fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa;
+    const wide_rows = batch > 0 and seq_len > 0 and @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len)) >= affine_int8.MIN_M;
+    const share_idx_qk = want_qsa and given == null and wide_rows and
+        affine_int8.enabled() and nax_gate.verifyQmmNaxAvailable() and
+        fa.idx_qk == .affine and (fa.q == .affine or fa.k == .affine or fa.v == .affine);
+    if (want_qsa and !share_idx_qk) {
+        ctx.arch_ctx.qwen4.qsa_mask = try qwen4_qsa.qsaMask(self, ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len);
+        if (attn_prof) Qwen4AttnProf.lap(if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null) ctx.arch_ctx.qwen4.qsa_blocks else ctx.arch_ctx.qwen4.qsa_mask, .indexer);
+        if (layer == 3) if (qwen4_trace) |tr| {
+            if (ctx.arch_ctx.qwen4.qsa_mask.ctx != null) {
+                Qwen4Trace.set(&tr.qsa_mask, ctx.arch_ctx.qwen4.qsa_mask);
+            } else if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null) {
+                const m = try qsaMaskFromBlocks(self.s, ctx.arch_ctx.qwen4.qsa_blocks, cache_len + seq_len, @intCast(self.config.indexer_compress_ratio));
+                defer _ = mlx.mlx_array_free(m);
+                Qwen4Trace.set(&tr.qsa_mask, m);
+            }
+        };
+    }
+
     var q_proj: ?mlx.mlx_array = null;
     defer if (given == null) if (q_proj) |a| {
         _ = mlx.mlx_array_free(a);
@@ -2596,8 +2619,8 @@ pub fn gatedFullAttnProjected(
         q_proj = values.q;
         k_proj = values.k;
         v_proj = values.v;
-    } else if (batch > 0 and seq_len > 0 and @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len)) >= @import("../affine_int8_nax.zig").MIN_M) {
-        if (want_qsa and fa.idx_qk.isPresent()) {
+    } else if (wide_rows) {
+        if (share_idx_qk) {
             var qkvi: [4]mlx.mlx_array = undefined;
             try self.qmatmulShared(x, &.{ &fa.q, &fa.k, &fa.v, &fa.idx_qk }, &qkvi);
             q_proj = qkvi[0];
@@ -2616,26 +2639,21 @@ pub fn gatedFullAttnProjected(
         k_proj = try self.qmatmul(x, &fa.k);
         v_proj = try self.qmatmul(x, &fa.v);
     }
-    if (want_qsa) {
-        ctx.arch_ctx.qwen4.qsa_mask = if (idx_qk_proj) |qk|
-            try qwen4_qsa.qsaMaskWithQk(self, ctx, qk, fa, entry, layer, cache_len, pos_base, batch, seq_len)
-        else
-            try qwen4_qsa.qsaMask(self, ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len);
-        if (idx_qk_proj) |qk| {
-            _ = mlx.mlx_array_free(qk);
-            idx_qk_proj = null;
-        }
+    if (share_idx_qk) {
+        ctx.arch_ctx.qwen4.qsa_mask = try qwen4_qsa.qsaMaskWithQk(self, ctx, idx_qk_proj.?, fa, entry, layer, cache_len, pos_base, batch, seq_len);
+        _ = mlx.mlx_array_free(idx_qk_proj.?);
+        idx_qk_proj = null;
         if (attn_prof) Qwen4AttnProf.lap(if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null) ctx.arch_ctx.qwen4.qsa_blocks else ctx.arch_ctx.qwen4.qsa_mask, .indexer);
+        if (layer == 3) if (qwen4_trace) |tr| {
+            if (ctx.arch_ctx.qwen4.qsa_mask.ctx != null) {
+                Qwen4Trace.set(&tr.qsa_mask, ctx.arch_ctx.qwen4.qsa_mask);
+            } else if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null) {
+                const m = try qsaMaskFromBlocks(self.s, ctx.arch_ctx.qwen4.qsa_blocks, cache_len + seq_len, @intCast(self.config.indexer_compress_ratio));
+                defer _ = mlx.mlx_array_free(m);
+                Qwen4Trace.set(&tr.qsa_mask, m);
+            }
+        };
     }
-    if (layer == 3) if (qwen4_trace) |tr| {
-        if (ctx.arch_ctx.qwen4.qsa_mask.ctx != null) {
-            Qwen4Trace.set(&tr.qsa_mask, ctx.arch_ctx.qwen4.qsa_mask);
-        } else if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null) {
-            const m = try qsaMaskFromBlocks(self.s, ctx.arch_ctx.qwen4.qsa_blocks, cache_len + seq_len, @intCast(self.config.indexer_compress_ratio));
-            defer _ = mlx.mlx_array_free(m);
-            Qwen4Trace.set(&tr.qsa_mask, m);
-        }
-    };
 
     // With output gate: q_proj outputs [B, S, 2*H*D], split into queries + gate
     // Without: q_proj outputs [B, S, H*D], used directly as queries
@@ -6998,6 +7016,27 @@ test "qwen4AttnProjected: shares INT8 activation across Q/K/V/idx_qk and gates o
         try mlx.check(mlx.mlx_array_eval(out));
         try testing.expectEqual(eng_before + 3, affine_int8.engaged);
         try testing.expectEqual(q_before + 1, affine_int8.quant_calls);
+    }
+
+    // 3. When INT8 NAX is disabled (or non-affine), QSA runs on the pre-QKV path without engaging INT8 NAX.
+    {
+        affine_int8.override = false;
+        defer affine_int8.override = true;
+        var kv = try KVCache.init(testing.allocator, 1);
+        defer kv.deinit();
+        kv.bound(test_request_end);
+        var seq_off: usize = 0;
+        var ctx: ForwardCtx = .{ .cache = &kv, .moe_seq_offset = &seq_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+        var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .qsa_end_rows = test_request_end };
+        defer ssmFreeQsaState(&entry);
+        const x_in = try rig.weight(r, &.{ 1, @intCast(affine_int8.MIN_M), 128 });
+        const eng_before = affine_int8.engaged;
+        const q_before = affine_int8.quant_calls;
+        const out = try qwen4AttnProjected(xfm, &ctx, x_in, &fa, &entry, 0, 0, 0, 1, @intCast(affine_int8.MIN_M), true, null, false);
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_eval(out));
+        try testing.expectEqual(eng_before, affine_int8.engaged);
+        try testing.expectEqual(q_before, affine_int8.quant_calls);
     }
 }
 
