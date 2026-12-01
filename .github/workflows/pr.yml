@@ -38,12 +38,14 @@ jobs:
           BEFORE: ${{ github.event.before }}
         run: python3 scripts/ci_scope.py --event "$EVENT" --before "$BEFORE" | tee -a "$GITHUB_STEP_SUMMARY"
 
+  # macOS: the release and gate guards stub macOS tools (sw_vers, taskpolicy). No zig here, so the quiet-runner guard
+  # skips; the legs' test steps run the same binaries.
   guards:
-    runs-on: ubuntu-latest
+    runs-on: macos-26
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - run: python3 -m pip install --quiet pyyaml
+      - run: python3 -m pip install --quiet --break-system-packages pyyaml
       - run: bash tests/test_no_local_paths.sh
       - run: bash tests/hermetic_guards.sh
 

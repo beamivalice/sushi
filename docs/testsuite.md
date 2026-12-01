@@ -540,8 +540,8 @@ arch domain when it reaches that arch widely. A rebase that touched none of its 
 - `scope` (`scripts/ci_scope.py`, guarded by `tests/test_ci_scope.py`) reads the change set: prose alone (root markdown,
   `docs/` markdown and images, `tests/CLAUDE.md`, `.claude/` markdown, the license files) skips the Zig legs, and
   anything else, or a change set it cannot read, runs them. No Zig test reads a doc; the guards that do always run.
-- `guards` runs `tests/hermetic_guards.sh` and `test_no_local_paths.sh` on Linux, where the quiet-runner guard skips
-  (it needs zig).
+- `guards` runs `tests/hermetic_guards.sh` and `test_no_local_paths.sh` on a macOS runner without zig, where the
+  quiet-runner guard skips; the release and gate guards stub macOS tools, so Linux cannot run them.
 - `test` is five legs, each the test binaries `scripts/ci_legs.py` gives it (a binary no leg names runs in the last),
   compiled and run ReleaseFast as the gate does. The host leg also builds what ships, checks the staged mlx, and runs
   `tests/run.sh` (the hermetic and host scripts). Each leg prints `tests/lib/test_log.py`'s summary.
