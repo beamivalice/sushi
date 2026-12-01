@@ -233,6 +233,203 @@ pub fn mixedText(alloc: std.mem.Allocator, kind: Kind, classes: []const RateClas
     return if (group > 0) mixedGroupedSource(alloc, kind, classes, group, tile_major) else mixedSource(alloc, kind, classes, limit, tile_major);
 }
 
+/// Mixed-rate NAX grouped routed MoE kernel (`GROUP = 16`, `matmul2d(16, 32, 16)`, 4 SGs x 32 cols).
+/// Deduplicates up to 16 slots sharing an expert via `simd_ballot` so each expert weight tile is read once.
+pub fn mixedRoutedNaxSource(alloc: std.mem.Allocator, down: bool, classes: []const RateClass, tile_major: bool) ![:0]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc,
+        \\constexpr uint TILE = 16u;
+        \\constexpr uint IT = uint(IDIM) / TILE;
+        \\constexpr uint OT = uint(ODIM) / TILE;
+        \\constexpr uint KT = IT / uint(NSPLIT);
+        \\const uint ot0 = uint(threadgroup_position_in_grid.x) * 8u;
+        \\const uint first = uint(threadgroup_position_in_grid.y);
+        \\const uint sg = uint(simdgroup_index_in_threadgroup);
+        \\const uint lane = uint(thread_index_in_simdgroup);
+        \\
+    );
+    if (down) {
+        try out.appendSlice(alloc, "const uint tk0 = 0u;\n");
+    } else {
+        try out.appendSlice(alloc,
+            \\const uint proj = uint(threadgroup_position_in_grid.z) & 1u;
+            \\const uint split = uint(threadgroup_position_in_grid.z) >> 1u;
+            \\const uint tk0 = split * KT;
+            \\
+        );
+    }
+    try out.appendSlice(alloc,
+        \\const uint eid = uint(slots[first]);
+        \\constexpr uint NW = (uint(NSLOTS) + 31u) / 32u;
+        \\const short2 origin = nax_origin(lane);
+        \\const uint want0 = uint(origin.y);
+        \\const uint want1 = want0 + 8u;
+        \\uint m0 = first;
+        \\uint m1 = first;
+        \\uint rank = 0u;
+        \\uint m = 0u;
+        \\for (uint i = 0u; i < NW; i++) {
+        \\  const bool hit = i * 32u + lane < uint(NSLOTS) && uint(slots[i * 32u + lane]) == eid;
+        \\  const uint word = uint(static_cast<simd_vote::vote_t>(simd_ballot(hit)));
+        \\  const uint below = first >= (i + 1u) * 32u ? 0xffffffffu : (first <= i * 32u ? 0u : (1u << (first - i * 32u)) - 1u);
+        \\  rank += popcount(word & below);
+        \\  uint rem = word & ~below;
+        \\  while (rem != 0u && m < 16u) {
+        \\    const uint at = i * 32u + ctz(rem);
+        \\    if (m == want0) m0 = at;
+        \\    if (m == want1) m1 = at;
+        \\    m++;
+        \\    rem &= rem - 1u;
+        \\  }
+        \\}
+        \\if ((rank & 15u) != 0u) return;
+        \\constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+        \\matmul2d<desc, execution_simdgroup> op;
+        \\auto left = op.get_left_input_cooperative_tensor<half, half, float>();
+        \\auto right = op.get_right_input_cooperative_tensor<half, half, float>();
+        \\auto destination = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+        \\nax_zero(destination);
+        \\const uint obase = ot0 * TILE + sg * 32u;
+        \\
+    );
+    if (down) {
+        try out.appendSlice(alloc,
+            \\const device half *xl0 = middle + (size_t)m0 * uint(IDIM) + uint(origin.x);
+            \\const device half *xl1 = middle + (size_t)m1 * uint(IDIM) + uint(origin.x);
+            \\switch (meta[eid * 8u + 2u]) {
+            \\
+        );
+    } else {
+        try out.appendSlice(alloc,
+            \\const device ushort *trellis = (proj == 0u) ? tg : tu;
+            \\device float *y = (proj == 0u) ? yg : yu;
+            \\const device half *xl0 = prep + ((size_t)m0 * 2u + proj) * uint(IDIM) + tk0 * TILE + uint(origin.x);
+            \\const device half *xl1 = prep + ((size_t)m1 * 2u + proj) * uint(IDIM) + tk0 * TILE + uint(origin.x);
+            \\switch (meta[eid * 8u + proj]) {
+            \\
+        );
+    }
+    var seen: [max_groups * 2]u32 = undefined;
+    var n_seen: usize = 0;
+    for (classes) |c| {
+        const rates = if (down) [_]u32{ c.gate, c.gate } else [_]u32{ c.gate, c.up };
+        for (rates) |n| {
+            if (std.mem.indexOfScalar(u32, seen[0..n_seen], n) != null) continue;
+            seen[n_seen] = n;
+            n_seen += 1;
+            try out.print(alloc, "case {d}u: {{\nconstexpr uint N = {d}u;\nconstexpr uint PACKED_W = N / 2u;\n", .{ n, n });
+            if (down) {
+                try out.appendSlice(alloc, "const device uint *trellis_e = (const device uint *)trellis + (size_t)meta[eid * 8u + 6u];\n");
+            } else {
+                try out.appendSlice(alloc, "const device uint *trellis_e = (const device uint *)trellis + (size_t)meta[eid * 8u + 4u + proj];\n");
+            }
+            if (tile_major) {
+                try out.appendSlice(alloc,
+                    \\const device uint *wp = trellis_e + ((size_t)(obase / (2u * TILE)) * (size_t)IT + tk0) * 2u * PACKED_W;
+                    \\constexpr size_t WSTRIDE = (size_t)2u * PACKED_W;
+                    \\
+                );
+            } else {
+                try out.appendSlice(alloc,
+                    \\const device uint *wp = trellis_e + ((size_t)tk0 * (size_t)OT + (size_t)(obase / TILE)) * PACKED_W;
+                    \\constexpr size_t WSTRIDE = (size_t)OT * PACKED_W;
+                    \\
+                );
+            }
+            try out.appendSlice(alloc,
+                \\if (m > 8u) {
+                \\  uint k = 0u;
+                \\  for (; k + 1u < KT; k += 2u) {
+                \\    const half4 a00 = *(const device half4 *)(xl0 + k * TILE);
+                \\    const half4 a01 = *(const device half4 *)(xl1 + k * TILE);
+                \\    const half4 a10 = *(const device half4 *)(xl0 + (k + 1u) * TILE);
+                \\    const half4 a11 = *(const device half4 *)(xl1 + (k + 1u) * TILE);
+                \\    const nfrag w00 = nax_wfrag_k<N>(wp, lane);
+                \\    const nfrag w01 = nax_wfrag_k<N>(wp + PACKED_W, lane);
+                \\    const nfrag w10 = nax_wfrag_k<N>(wp + WSTRIDE, lane);
+                \\    const nfrag w11 = nax_wfrag_k<N>(wp + WSTRIDE + PACKED_W, lane);
+                \\    wp += 2u * WSTRIDE;
+                \\    for (short s = 0; s < 8; s++) { right[s] = w00[s]; right[8 + s] = w01[s]; }
+                \\    for (uint c = 0u; c < 4u; c++) { left[c] = a00[c]; left[4 + c] = a01[c]; }
+                \\    op.run(left, right, destination);
+                \\    for (short s = 0; s < 8; s++) { right[s] = w10[s]; right[8 + s] = w11[s]; }
+                \\    for (uint c = 0u; c < 4u; c++) { left[c] = a10[c]; left[4 + c] = a11[c]; }
+                \\    op.run(left, right, destination);
+                \\  }
+                \\  if (k < KT) {
+                \\    const half4 a00 = *(const device half4 *)(xl0 + k * TILE);
+                \\    const half4 a01 = *(const device half4 *)(xl1 + k * TILE);
+                \\    const nfrag w00 = nax_wfrag_k<N>(wp, lane);
+                \\    const nfrag w01 = nax_wfrag_k<N>(wp + PACKED_W, lane);
+                \\    for (short s = 0; s < 8; s++) { right[s] = w00[s]; right[8 + s] = w01[s]; }
+                \\    for (uint c = 0u; c < 4u; c++) { left[c] = a00[c]; left[4 + c] = a01[c]; }
+                \\    op.run(left, right, destination);
+                \\  }
+                \\} else {
+                \\  uint k = 0u;
+                \\  for (; k + 1u < KT; k += 2u) {
+                \\    const half4 a00 = *(const device half4 *)(xl0 + k * TILE);
+                \\    const half4 a10 = *(const device half4 *)(xl0 + (k + 1u) * TILE);
+                \\    const nfrag w00 = nax_wfrag_k<N>(wp, lane);
+                \\    const nfrag w01 = nax_wfrag_k<N>(wp + PACKED_W, lane);
+                \\    const nfrag w10 = nax_wfrag_k<N>(wp + WSTRIDE, lane);
+                \\    const nfrag w11 = nax_wfrag_k<N>(wp + WSTRIDE + PACKED_W, lane);
+                \\    wp += 2u * WSTRIDE;
+                \\    for (short s = 0; s < 8; s++) { right[s] = w00[s]; right[8 + s] = w01[s]; }
+                \\    for (uint c = 0u; c < 4u; c++) { left[c] = a00[c]; left[4 + c] = half(0.0h); }
+                \\    op.run(left, right, destination);
+                \\    for (short s = 0; s < 8; s++) { right[s] = w10[s]; right[8 + s] = w11[s]; }
+                \\    for (uint c = 0u; c < 4u; c++) { left[c] = a10[c]; left[4 + c] = half(0.0h); }
+                \\    op.run(left, right, destination);
+                \\  }
+                \\  if (k < KT) {
+                \\    const half4 a00 = *(const device half4 *)(xl0 + k * TILE);
+                \\    const nfrag w00 = nax_wfrag_k<N>(wp, lane);
+                \\    const nfrag w01 = nax_wfrag_k<N>(wp + PACKED_W, lane);
+                \\    for (short s = 0; s < 8; s++) { right[s] = w00[s]; right[8 + s] = w01[s]; }
+                \\    for (uint c = 0u; c < 4u; c++) { left[c] = a00[c]; left[4 + c] = half(0.0h); }
+                \\    op.run(left, right, destination);
+                \\  }
+                \\}
+                \\} break;
+                \\
+            );
+        }
+    }
+    try out.appendSlice(alloc,
+        \\default: break;
+        \\}
+        \\const bool l0 = uint(origin.y) < m;
+        \\const bool l1 = (uint(origin.y) + 8u) < m;
+        \\
+    );
+    if (down) {
+        try out.appendSlice(alloc,
+            \\const size_t o0 = (size_t)m0 * uint(ODIM);
+            \\const size_t o1 = (size_t)m1 * uint(ODIM);
+            \\for (uint ct = 0u; ct < 2u; ct++) {
+            \\  const uint col0 = obase + ct * 16u + uint(origin.x);
+            \\  if (l0) *(device half4 *)(y + o0 + col0) = half4(half(exl3_out(float(destination[ct * 8u]))), half(exl3_out(float(destination[ct * 8u + 1u]))), half(exl3_out(float(destination[ct * 8u + 2u]))), half(exl3_out(float(destination[ct * 8u + 3u]))));
+            \\  if (l1) *(device half4 *)(y + o1 + col0) = half4(half(exl3_out(float(destination[ct * 8u + 4u]))), half(exl3_out(float(destination[ct * 8u + 5u]))), half(exl3_out(float(destination[ct * 8u + 6u]))), half(exl3_out(float(destination[ct * 8u + 7u]))));
+            \\}
+            \\
+        );
+    } else {
+        try out.appendSlice(alloc,
+            \\const size_t o0 = ((size_t)m0 * uint(NSPLIT) + split) * uint(ODIM);
+            \\const size_t o1 = ((size_t)m1 * uint(NSPLIT) + split) * uint(ODIM);
+            \\for (uint ct = 0u; ct < 2u; ct++) {
+            \\  const uint col0 = obase + ct * 16u + uint(origin.x);
+            \\  if (l0) *(device float4 *)(y + o0 + col0) = float4(exl3_out(float(destination[ct * 8u])), exl3_out(float(destination[ct * 8u + 1u])), exl3_out(float(destination[ct * 8u + 2u])), exl3_out(float(destination[ct * 8u + 3u])));
+            \\  if (l1) *(device float4 *)(y + o1 + col0) = float4(exl3_out(float(destination[ct * 8u + 4u])), exl3_out(float(destination[ct * 8u + 5u])), exl3_out(float(destination[ct * 8u + 6u])), exl3_out(float(destination[ct * 8u + 7u])));
+            \\}
+            \\
+        );
+    }
+    return out.toOwnedSliceSentinel(alloc, 0);
+}
+
 /// `REDUCE_FUSED_SOURCE` without `S_DOWN_NSPLIT`, used by `PREFILL_REDUCE_SOURCE` where both down planes are f16.
 pub const REDUCE_FUSED_PREFILL_BASE: [:0]const u8 = REDUCE_FUSED_HEAD ++
     \\const device half *rows_in = own ? s_inner : inner;

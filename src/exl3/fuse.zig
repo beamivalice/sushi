@@ -79,7 +79,7 @@ fn renameB(alloc: std.mem.Allocator, src: []const u8, names: []const []const u8,
             try out.appendSlice(alloc, word);
         } else if (std.mem.eql(u8, word, "threadgroup_position_in_grid")) {
             try out.appendSlice(alloc, "fz_tgp");
-        } else if (std.mem.startsWith(u8, word, "exl3_") or std.mem.startsWith(u8, word, "EXL3_")) {
+        } else if (std.mem.startsWith(u8, word, "exl3_") or std.mem.startsWith(u8, word, "EXL3_") or std.mem.startsWith(u8, word, "nax_") or std.mem.eql(u8, word, "nfrag") or std.mem.eql(u8, word, "rows_wfrag")) {
             try out.appendSlice(alloc, "sx_");
             try out.appendSlice(alloc, word);
         } else if (io_hit: for (names) |n| {

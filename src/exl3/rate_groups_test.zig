@@ -582,7 +582,9 @@ test "exl3 rate groups: verify rows grouped by expert write the per-slot chain's
     defer kernels.setDecodeParams(.mul1);
     defer rg.prepared_force = null;
     defer rg.group_force = null;
+    defer rg.routed_nax_force = null;
     rg.prepared_force = true;
+    rg.routed_nax_force = false;
     for ([_]usize{ 2, 9, 16 }) |rows| {
         for (0..4) |kind| {
             try f.redraw(alloc, rows, 400, try plantedPicks(alloc, kind, rows, 6), 0x5eed);
@@ -600,6 +602,50 @@ test "exl3 rate groups: verify rows grouped by expert write the per-slot chain's
             defer _ = mlx.mlx_array_free(c1);
             try t.expectEqual(kernels.GROUP_BUCKETS[0], kernels.grouped_widest);
             try t.expectEqualSlices(u8, want, try bytesOf(s, y, &c1));
+        }
+    }
+}
+
+test "exl3 rate groups: NAX grouped routed MoE matches SIMD per-slot decode across planted routes" {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s) or !kernels.gemmNaxOn()) return error.SkipZigTest;
+    const limit: c_int = 10;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 32, 32, 40 }, .{ 48, 48, 64 }, .{ 32, 26, 24 } };
+    const experts = [_]u32{ 20, 12, 16, 8 };
+    var f = try Fixture.init(alloc, s, .{ .hidden = 512, .inter = 256, .rates = &rates, .experts = &experts, .rows = 1, .topk = 6, .banks = .{ 0.0126, 1.03, 0.0083, 1.009 }, .x_scale = 400 });
+    defer f.deinit();
+    kernels.setDecodeParams(.{ .codebook = .pair1, .window = .w16 });
+    defer kernels.setDecodeParams(.mul1);
+    defer rg.prepared_force = null;
+    defer rg.group_force = null;
+    defer rg.routed_nax_force = null;
+    rg.prepared_force = true;
+    for ([_]usize{ 2, 9, 16 }) |rows| {
+        for (0..4) |kind| {
+            try f.redraw(alloc, rows, 400, try plantedPicks(alloc, kind, rows, 6), 0x5eed);
+            rg.group_force = 0;
+            rg.routed_nax_force = false;
+            const ref = try rg.moeDecodeClamped(s, f.x, &f.rb, f.slots, f.scores, f.topk(), .float32, null, null, limit);
+            defer _ = mlx.mlx_array_free(ref);
+            rg.group_force = null;
+            rg.routed_nax_force = true;
+            const got = try rg.moeDecodeClamped(s, f.x, &f.rb, f.slots, f.scores, f.topk(), .float32, null, null, limit);
+            defer _ = mlx.mlx_array_free(got);
+            try t.expectEqual(@as(c_int, 0), mlx.mlx_array_eval(ref));
+            try t.expectEqual(@as(c_int, 0), mlx.mlx_array_eval(got));
+            const n = mlx.mlx_array_size(ref);
+            const r_data = mlx.mlx_array_data_float32(ref).?[0..n];
+            const g_data = mlx.mlx_array_data_float32(got).?[0..n];
+            var max_rel: f64 = 0;
+            for (r_data, g_data) |rv, gv| {
+                const denom = @max(@abs(@as(f64, rv)), 1.0);
+                max_rel = @max(max_rel, @abs(@as(f64, rv) - @as(f64, gv)) / denom);
+            }
+            try t.expect(max_rel < 1e-2);
         }
     }
 }

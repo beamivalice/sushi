@@ -611,19 +611,141 @@ fn pairPreparedMixed(s: mlx.mlx_stream, prep: mlx.mlx_array, rb: *const Ragged, 
     return .{ g, try getOut(ov, 1) };
 }
 
+/// Test/bench arm: force routed NAX on/off (null follows policy / SUSHI_EXL3_ROUTED_NAX).
+pub var routed_nax_force: ?bool = null;
+
+fn routedNaxMinRows() c_int {
+    if (std.c.getenv("SUSHI_EXL3_ROUTED_NAX")) |raw| {
+        const v = std.mem.span(raw);
+        if (std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "off")) return std.math.maxInt(c_int);
+        if (std.mem.eql(u8, v, "all")) return 1;
+        if (std.mem.eql(u8, v, "multi")) return 2;
+        if (std.fmt.parseInt(c_int, v, 10)) |n| return if (n <= 0) std.math.maxInt(c_int) else n else |_| {}
+    }
+    return 9;
+}
+
+fn routedNaxActive(rb: *const Ragged, rows: c_int, nslots: c_int) bool {
+    if (!kernels.gemmNaxOn()) return false;
+    if (group_force != null) return false;
+    if (rb.hidden < 128 or @rem(rb.hidden, 128) != 0 or rb.inter < 128 or @rem(rb.inter, 128) != 0) return false;
+    if (nslots < 1 or nslots > kernels.DECODE_GROUP_MAX_SLOTS) return false;
+    if (routed_nax_force) |f| return f;
+    return rows >= routedNaxMinRows();
+}
+
+fn routedNaxLaunch(alloc: std.mem.Allocator, in_dim: c_int, out_dim: c_int, nslots: c_int, down: bool, nsplit_in: c_int) !fuse.Launch {
+    const nsplit: c_int = if (down) 1 else (if (nsplit_in > 0) nsplit_in else @intCast(kernels.pairSplitCountFor(in_dim)));
+    const outs = try alloc.alloc(fuse.Out, if (down) 1 else 2);
+    if (down) {
+        outs[0] = .{ .shape = try alloc.dupe(c_int, &.{ nslots, out_dim }), .dtype = .float16 };
+    } else {
+        const sh = try alloc.dupe(c_int, &.{ nslots * nsplit, out_dim });
+        outs[0] = .{ .shape = sh, .dtype = .float32 };
+        outs[1] = .{ .shape = sh, .dtype = .float32 };
+    }
+    return .{
+        .tgs = .{ @divExact(out_dim, 128), nslots, if (down) 1 else nsplit * 2 },
+        .threads = 128,
+        .ints = try intArgs(alloc, .{ .{ "IDIM", in_dim }, .{ "ODIM", out_dim }, .{ "NSPLIT", nsplit }, .{ "NSLOTS", nslots } }),
+        .outs = outs,
+    };
+}
+
+const RoutedNaxKernelEntry = struct {
+    down: bool,
+    tile_major: bool,
+    classes: [max_groups]rg_kernels.RateClass,
+    count: usize,
+    decode: exl3.Decode,
+    kernel: ?mlx.mlx_fast_metal_kernel,
+};
+var routed_nax_kernel_cache: std.ArrayList(RoutedNaxKernelEntry) = .empty;
+const RoutedNaxCfgKey = struct { in_dim: c_int, out_dim: c_int, nslots: c_int, down: bool, nsplit: c_int };
+var routed_nax_cfgs: kernel_src.CfgCache(RoutedNaxCfgKey, 16) = .{};
+
+fn routedNaxKernel(down: bool, classes: []const rg_kernels.RateClass, tile_major: bool) !mlx.mlx_fast_metal_kernel {
+    const dec = kernels.activeDecode();
+    const slot = for (routed_nax_kernel_cache.items) |*e| {
+        if (e.down == down and e.tile_major == tile_major and std.meta.eql(e.decode, dec) and e.count == classes.len and std.mem.eql(u8, std.mem.sliceAsBytes(e.classes[0..e.count]), std.mem.sliceAsBytes(classes))) break &e.kernel;
+    } else blk: {
+        var entry: RoutedNaxKernelEntry = .{ .down = down, .tile_major = tile_major, .classes = std.mem.zeroes([max_groups]rg_kernels.RateClass), .count = classes.len, .decode = dec, .kernel = null };
+        @memcpy(entry.classes[0..classes.len], classes);
+        try routed_nax_kernel_cache.append(std.heap.page_allocator, entry);
+        break :blk &routed_nax_kernel_cache.items[routed_nax_kernel_cache.items.len - 1].kernel;
+    };
+    if (slot.*) |k| return k;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const src = try rg_kernels.mixedRoutedNaxSource(alloc, down, classes, tile_major);
+    const base_head = try header(alloc, dec);
+    const full_head = try std.mem.concatWithSentinel(alloc, u8, &.{ base_head, "\n", src_f16.GEMM_NAX_INCLUDES, src_f16.GEMM_NAX_FRAGS }, 0);
+    var name: std.ArrayList(u8) = .empty;
+    try name.print(alloc, "sushi_exl3_rg_nax_{s}_{s}_w{d}", .{ if (down) "down" else "pair", @tagName(dec.codebook), dec.window.bits() });
+    if (dec.codebook.tabledHashMask()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[dec.table.?].digest});
+    for (classes) |c| try name.print(alloc, "_{d}x{d}", .{ c.gate, c.up });
+    if (tile_major) try name.appendSlice(alloc, "_tm");
+    try name.append(alloc, 0);
+    const ins: []const [*:0]const u8 = if (down) &.{ "middle", "trellis", "slots", "meta" } else &.{ "prep", "tg", "tu", "slots", "meta" };
+    const outs: []const [*:0]const u8 = if (down) &.{"y"} else &.{ "yg", "yu" };
+    return kernels.getNamedKernel(slot, @ptrCast(name.items.ptr), ins, outs, src, full_head);
+}
+
+fn routedNaxConfig(key: RoutedNaxCfgKey) !mlx.mlx_fast_metal_kernel_config {
+    if (routed_nax_cfgs.get(key)) |c| return c;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const l = try routedNaxLaunch(alloc, key.in_dim, key.out_dim, key.nslots, key.down, key.nsplit);
+    const c = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    for (l.outs) |o| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, o.shape.ptr, @intCast(o.shape.len), o.dtype));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, l.tgs[0] * l.threads, l.tgs[1], l.tgs[2]));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, l.threads, 1, 1));
+    for (l.ints) |ia| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, ia.name, ia.value));
+    routed_nax_cfgs.put(key, c);
+    return c;
+}
+
+fn pairPreparedNaxMixed(s: mlx.mlx_stream, prep: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, classes: []const rg_kernels.RateClass) ![2]mlx.mlx_array {
+    const nslots: c_int = @intCast(mlx.mlx_array_size(slots));
+    const nsplit: c_int = @intCast(kernels.pairSplitCountFor(rb.hidden));
+    const cfg = try routedNaxConfig(.{ .in_dim = rb.hidden, .out_dim = rb.inter, .nslots = nslots, .down = false, .nsplit = nsplit });
+    const ov = try kernels.applyOuts(s, try routedNaxKernel(false, classes, rb.tile_major), &.{ prep, rb.trellis[0], rb.trellis[1], slots, rb.meta }, cfg, 2);
+    defer _ = mlx.mlx_vector_array_free(ov);
+    const g = try getOut(ov, 0);
+    errdefer _ = mlx.mlx_array_free(g);
+    return .{ g, try getOut(ov, 1) };
+}
+
+fn downPreparedNaxMixed(s: mlx.mlx_stream, middle: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, classes: []const rg_kernels.RateClass) !mlx.mlx_array {
+    const nslots: c_int = @intCast(mlx.mlx_array_size(slots));
+    const cfg = try routedNaxConfig(.{ .in_dim = rb.inter, .out_dim = rb.hidden, .nslots = nslots, .down = true, .nsplit = 1 });
+    const ov = try kernels.applyOuts(s, try routedNaxKernel(true, classes, rb.tile_major), &.{ middle, rb.trellis[2], slots, rb.meta }, cfg, 1);
+    defer _ = mlx.mlx_vector_array_free(ov);
+    return getOut(ov, 0);
+}
+
 const MidKey = struct { dim: c_int, nslots: c_int, nsplit: c_int };
 
 var mid_cfgs: kernel_src.CfgCache(MidKey, 16) = .{};
 
-var mid_kernels: [4]struct { limit: c_int = -1, kernel: ?mlx.mlx_fast_metal_kernel = null } = @splat(.{});
+const MidKernelSlot = struct { limit: c_int = -1, kernel: ?mlx.mlx_fast_metal_kernel = null };
+var mid_kernels: [4]MidKernelSlot = @splat(.{});
+var mid_linear_kernels: [4]MidKernelSlot = @splat(.{});
 
 /// The SwiGLU mid and the down input's Hadamard once per slot, `[nslots, inter]` f16: what the fused-mid down
 /// otherwise re-derives in every threadgroup of the slot.
 fn midMixed(s: mlx.mlx_stream, inner: [2]mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, limit: c_int) !mlx.mlx_array {
-    return midMixedSlots(s, inner, rb, slots, @intCast(mlx.mlx_array_size(slots)), limit);
+    return midMixedSlots(s, inner, rb, slots, @intCast(mlx.mlx_array_size(slots)), limit, false);
 }
 
-fn midMixedSlots(s: mlx.mlx_stream, inner: [2]mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, nslots: c_int, limit: c_int) !mlx.mlx_array {
+fn midMixedLinear(s: mlx.mlx_stream, inner: [2]mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, limit: c_int) !mlx.mlx_array {
+    return midMixedSlots(s, inner, rb, slots, @intCast(mlx.mlx_array_size(slots)), limit, true);
+}
+
+fn midMixedSlots(s: mlx.mlx_stream, inner: [2]mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, nslots: c_int, limit: c_int, linear_out: bool) !mlx.mlx_array {
     const nsplit: c_int = @intCast(kernels.pairSplitCountFor(rb.hidden));
     const key: MidKey = .{ .dim = rb.inter, .nslots = nslots, .nsplit = nsplit };
     const cfg = mid_cfgs.get(key) orelse blk: {
@@ -637,19 +759,21 @@ fn midMixedSlots(s: mlx.mlx_stream, inner: [2]mlx.mlx_array, rb: *const Ragged, 
         mid_cfgs.put(key, c);
         break :blk c;
     };
-    const slot = for (&mid_kernels) |*k| {
+    const bank_k = if (linear_out) &mid_linear_kernels else &mid_kernels;
+    const slot = for (bank_k) |*k| {
         if (k.limit == limit or k.limit == -1) break k;
     } else return error.Exl3GroupMissing;
     if (slot.kernel == null) {
         const alloc = std.heap.page_allocator;
-        const clamped = if (limit > 0) try rg_kernels.clampSwiglu(alloc, src_fused.DECODE_MID_SOURCE, limit) else null;
+        const base_src = if (linear_out) src_fused.DECODE_MID_LINEAR_SOURCE else src_fused.DECODE_MID_SOURCE;
+        const clamped = if (limit > 0) try rg_kernels.clampSwiglu(alloc, base_src, limit) else null;
         defer if (clamped) |c| alloc.free(c);
-        const text: []const u8 = clamped orelse src_fused.DECODE_MID_SOURCE;
+        const text: []const u8 = clamped orelse base_src;
         const src = try alloc.allocSentinel(u8, text.len, 0);
         defer alloc.free(src);
         @memcpy(src, text);
         var name_buf: [64]u8 = undefined;
-        const name = try std.fmt.bufPrint(&name_buf, "sushi_exl3_rg_mid_clamp{d}\x00", .{limit});
+        const name = try std.fmt.bufPrint(&name_buf, "sushi_exl3_rg_mid{s}_clamp{d}\x00", .{ if (linear_out) "_lin" else "", limit });
         slot.limit = limit;
         slot.kernel = try kernels.getNamedKernel(&slot.kernel, @ptrCast(name.ptr), &.{ "ig", "iu", "svhg", "svhu", "suhd", "slots" }, &.{"prepared"}, src, "");
     }
@@ -727,6 +851,7 @@ pub const FuseKey = struct {
     coop: bool,
     b_first: bool,
     shared_nax: bool = false,
+    routed_nax: bool = false,
     shared_nsplit: c_int = 1,
     nsplit: c_int = 0,
 };
@@ -867,11 +992,17 @@ fn routedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8) !fu
     switch (k.stage) {
         .prep => return .{
             .launch = .{ .tgs = .{ @divExact(k.hidden, 128), k.nslots, 2 }, .threads = 32, .ints = try intArgs(alloc, .{ .{ "IDIM", k.hidden }, .{ "TOPK", k.topk } }), .outs = try outs1(alloc, try halfOut(alloc, k.nslots * 2, k.hidden)) },
-            .body = src_fused.PAIR_PREP_SOURCE,
+            .body = if (k.routed_nax) src_fused.PAIR_PREP_LINEAR_SOURCE else src_fused.PAIR_PREP_SOURCE,
             .ins = &.{ "x", "suhg", "suhu", "slots" },
             .outs = &.{"prep"},
         },
-        .pair => return .{
+        .pair => if (k.routed_nax) return .{
+            .launch = try routedNaxLaunch(alloc, k.hidden, k.inter, k.nslots, false, k.nsplit),
+            .body = try rg_kernels.mixedRoutedNaxSource(alloc, false, classes, k.tile_major),
+            .ins = &.{ "prep", "tg", "tu", "slots", "meta" },
+            .outs = &.{ "yg", "yu" },
+            .header = try std.mem.concat(alloc, u8, &.{ header_text, "\n", src_f16.GEMM_NAX_INCLUDES, src_f16.GEMM_NAX_FRAGS }),
+        } else return .{
             .launch = try decodeLaunch(alloc, .{ .in_dim = k.hidden, .out_dim = k.inter, .nslots = k.nslots, .topk = k.topk, .down = false, .layout = .{ .funnel = k.funnel, .tiles = k.tiles }, .group = k.group, .split_proj = true, .nsplit = k.nsplit }),
             .body = try rg_kernels.mixedText(alloc, .pair_prepared, classes, 0, k.group, k.tile_major),
             .ins = &.{ "prep", "tg", "tu", "slots", "meta" },
@@ -880,7 +1011,8 @@ fn routedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8) !fu
         },
         .mid => {
             const nsplit: c_int = if (k.nsplit > 0) k.nsplit else @intCast(kernels.pairSplitCountFor(k.hidden));
-            const body = if (k.limit > 0) try rg_kernels.clampSwiglu(alloc, src_fused.DECODE_MID_SOURCE, k.limit) else try alloc.dupe(u8, src_fused.DECODE_MID_SOURCE);
+            const base_mid = if (k.routed_nax) src_fused.DECODE_MID_LINEAR_SOURCE else src_fused.DECODE_MID_SOURCE;
+            const body = if (k.limit > 0) try rg_kernels.clampSwiglu(alloc, base_mid, k.limit) else try alloc.dupe(u8, base_mid);
             return .{
                 .launch = .{ .tgs = .{ @divExact(k.inter, 128), k.nslots, 1 }, .threads = 32, .ints = try intArgs(alloc, .{ .{ "IDIM", k.inter }, .{ "NSPLIT", nsplit } }), .outs = try outs1(alloc, try halfOut(alloc, k.nslots, k.inter)) },
                 .body = body,
@@ -888,7 +1020,13 @@ fn routedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8) !fu
                 .outs = &.{"prepared"},
             };
         },
-        .down => return .{
+        .down => if (k.routed_nax) return .{
+            .launch = try routedNaxLaunch(alloc, k.inter, k.hidden, k.nslots, true, 1),
+            .body = try rg_kernels.mixedRoutedNaxSource(alloc, true, classes, k.tile_major),
+            .ins = &.{ "middle", "trellis", "slots", "meta" },
+            .outs = &.{"y"},
+            .header = try std.mem.concat(alloc, u8, &.{ header_text, "\n", src_f16.GEMM_NAX_INCLUDES, src_f16.GEMM_NAX_FRAGS }),
+        } else return .{
             .launch = try decodeLaunch(alloc, .{ .in_dim = k.inter, .out_dim = k.hidden, .nslots = k.nslots, .topk = 0, .down = true, .layout = .{ .funnel = k.funnel, .tiles = k.tiles }, .group = k.group, .nsplit = k.nsplit }),
             .body = try rg_kernels.mixedText(alloc, .down_prepared, classes, 0, k.group, k.tile_major),
             .ins = &.{ "middle", "trellis", "slots", "meta" },
@@ -995,6 +1133,7 @@ pub fn buildStage(gpa: std.mem.Allocator, k: FuseKey) !FusedStage {
     if (k.stage == .mid) try name.print(alloc, "_clamp{d}", .{k.limit});
     if (k.coop) try name.appendSlice(alloc, if (k.rows == 1) "_one" else "_shared_rows");
     if (k.shared_nax) try name.appendSlice(alloc, "_snax");
+    if (k.routed_nax) try name.appendSlice(alloc, "_rnax");
     if (k.tile_major) try name.appendSlice(alloc, "_tm");
     try name.append(alloc, 0);
     var slot: ?mlx.mlx_fast_metal_kernel = null;
@@ -1151,7 +1290,8 @@ pub fn moeDecodeClampedSharedFusedKeep(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
     const pair = classesOf(rb, false, &pc);
     const downs = classesOf(rb, true, &dc);
     logEngaged(.decode, rb, pair.len, downs.len);
-    const group = dp.group;
+    const routed_nax = routedNaxActive(rb, rows, nslots);
+    const group = if (routed_nax) 0 else dp.group;
     if (group > 0) kernels.logGroupedEngaged(group);
     const layout = dp.pair_base_layout;
     const shared_nax = dp.shared_nax;
@@ -1177,6 +1317,7 @@ pub fn moeDecodeClampedSharedFusedKeep(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
         .coop = false,
         .b_first = dp.shared_first,
         .shared_nax = shared_nax,
+        .routed_nax = routed_nax,
         .shared_nsplit = shared_pair_nsplit,
     };
     const zeros = try zeroSlots(@intCast(rows));
@@ -1285,15 +1426,28 @@ pub fn moeDecodeClampedSharedRedo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *cons
     var xr = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(xr);
     try mlx.check(mlx.mlx_take_axis(&xr, x, rows_b, 0, s));
-    const prep = try kernels.pairPrepare(s, xr, rb.suh[0], rb.suh[1], slots_b, rb.hidden, nb, 1);
+    const rnax = routedNaxActive(rb, rows, @intCast(n));
+    const prep = if (rnax)
+        try kernels.pairPrepareLinear(s, xr, rb.suh[0], rb.suh[1], slots_b, rb.hidden, nb, 1)
+    else
+        try kernels.pairPrepare(s, xr, rb.suh[0], rb.suh[1], slots_b, rb.hidden, nb, 1);
     defer _ = mlx.mlx_array_free(prep);
-    const inner = try pairPreparedMixed(s, prep, rb, slots_b, 1, pair, 0);
+    const inner = if (rnax)
+        try pairPreparedNaxMixed(s, prep, rb, slots_b, pair)
+    else
+        try pairPreparedMixed(s, prep, rb, slots_b, 1, pair, 0);
     defer for (inner) |a| {
         _ = mlx.mlx_array_free(a);
     };
-    const middle = try midMixed(s, inner, rb, slots_b, limit);
+    const middle = if (rnax)
+        try midMixedLinear(s, inner, rb, slots_b, limit)
+    else
+        try midMixed(s, inner, rb, slots_b, limit);
     defer _ = mlx.mlx_array_free(middle);
-    const part = try downPreparedMixed(s, middle, rb, slots_b, downs, 0);
+    const part = if (rnax)
+        try downPreparedNaxMixed(s, middle, rb, slots_b, downs)
+    else
+        try downPreparedMixed(s, middle, rb, slots_b, downs, 0);
     defer _ = mlx.mlx_array_free(part);
     return try reduceFused(s, kept.down, rb, slots, scores, kept.shared, se, rows, topk, out_dtype, null, .{ .part = part, .at = redo_at }, kept.shared_nsplit);
 }
@@ -1555,7 +1709,7 @@ fn gatedFold(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.m
         _ = mlx.mlx_array_free(m);
     };
     const down_a_len: usize = if (down_kind == .down_prepared) blk: {
-        middle_arr = try midMixedSlots(s, .{ ig, iu }, rb, slots, nslots, 0);
+        middle_arr = try midMixedSlots(s, .{ ig, iu }, rb, slots, nslots, 0, false);
         launches += 1;
         down_in[0..4].* = .{ middle_arr.?, rb.trellis[2], slots, rb.meta };
         break :blk 4;
@@ -1642,9 +1796,14 @@ pub fn moeDecodeClamped(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, 
     const nslots: c_int = if (need_slots) @intCast(mlx.mlx_array_size(slots)) else 0;
     const dp = policy.decodePolicy(.none, geo, rows, nslots, device.current(), false, ov);
     const prepared = dp.prepared;
-    const group = dp.group;
+    const rnax = prepared and routedNaxActive(rb, rows, nslots);
+    const group = if (rnax) 0 else dp.group;
     if (group > 0) kernels.logGroupedEngaged(group);
-    const inner = if (prepared) blk: {
+    const inner = if (rnax) blk: {
+        const prep = try kernels.pairPrepareLinear(s, x, rb.suh[0], rb.suh[1], slots, rb.hidden, nslots, topk);
+        defer _ = mlx.mlx_array_free(prep);
+        break :blk try pairPreparedNaxMixed(s, prep, rb, slots, pair);
+    } else if (prepared) blk: {
         const prep = try kernels.pairPrepare(s, x, rb.suh[0], rb.suh[1], slots, rb.hidden, nslots, topk);
         defer _ = mlx.mlx_array_free(prep);
         break :blk try pairPreparedMixed(s, prep, rb, slots, topk, pair, group);
@@ -1652,7 +1811,12 @@ pub fn moeDecodeClamped(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, 
     defer for (inner) |a| {
         _ = mlx.mlx_array_free(a);
     };
-    const down = if (prepared) blk: {
+    const down = if (rnax) blk: {
+        const middle = try midMixedLinear(s, inner, rb, slots, limit);
+        defer _ = mlx.mlx_array_free(middle);
+        prepared_engaged = true;
+        break :blk try downPreparedNaxMixed(s, middle, rb, slots, downs);
+    } else if (prepared) blk: {
         const middle = try midMixed(s, inner, rb, slots, limit);
         defer _ = mlx.mlx_array_free(middle);
         prepared_engaged = true;

@@ -919,6 +919,8 @@ pub fn downPreparedGroupedText(group: c_int) ![:0]const u8 {
 /// A slot's Hadamard-prepared input for both projections, `[slot][gate|up][IDIM]` f16: the values
 /// `PAIR_GEMV_SOURCE` otherwise re-derives in every threadgroup of the slot, in lane order.
 pub const PAIR_PREP_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(PAIR_PREP_BODY, "LANE_SLOT", src_f16.LANE_ORDER_SLOT);
+/// `PAIR_PREP_SOURCE` writing each 128-block in linear lane order for NAX `matmul2d`.
+pub const PAIR_PREP_LINEAR_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(PAIR_PREP_BODY, "LANE_SLOT", "lane");
 
 const PAIR_PREP_BODY: [:0]const u8 =
     \\const uint block = uint(threadgroup_position_in_grid.x);

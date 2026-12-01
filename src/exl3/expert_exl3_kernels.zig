@@ -2919,13 +2919,13 @@ const PairPrepKeyD = struct { in_dim: c_int, nslots: c_int, topk: c_int };
 var pair_prep_cfgs: kernel_src.CfgCache(PairPrepKeyD, 8) = .{};
 
 var pair_prep_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var pair_prep_linear_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 var pair_gemv_prepared_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 
 var pair_gemv_prepared_grouped_kernel: GroupedSlots = @splat(kernel_src.no_kernels);
 
-/// Each slot's gate and up inputs, Hadamard-prepared once: `[nslots * 2, in_dim]` f16.
-pub fn pairPrepare(s: mlx.mlx_stream, x: mlx.mlx_array, suhg: mlx.mlx_array, suhu: mlx.mlx_array, slots: mlx.mlx_array, in_dim: c_int, nslots: c_int, topk: c_int) !mlx.mlx_array {
+fn pairPrepareWith(s: mlx.mlx_stream, x: mlx.mlx_array, suhg: mlx.mlx_array, suhu: mlx.mlx_array, slots: mlx.mlx_array, in_dim: c_int, nslots: c_int, topk: c_int, linear_out: bool) !mlx.mlx_array {
     const key = PairPrepKeyD{ .in_dim = in_dim, .nslots = nslots, .topk = topk };
     const cfg = pair_prep_cfgs.get(key) orelse blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
@@ -2938,13 +2938,26 @@ pub fn pairPrepare(s: mlx.mlx_stream, x: mlx.mlx_array, suhg: mlx.mlx_array, suh
         pair_prep_cfgs.put(key, c);
         break :blk c;
     };
-    const kernel = try getNamedKernel(&pair_prep_kernel, "sushi_exl3_pair_prepare", &.{ "x", "suhg", "suhu", "slots" }, &.{"prep"}, src_fused.PAIR_PREP_SOURCE, "");
+    const kernel = if (linear_out)
+        try getNamedKernel(&pair_prep_linear_kernel, "sushi_exl3_pair_prepare_linear", &.{ "x", "suhg", "suhu", "slots" }, &.{"prep"}, src_fused.PAIR_PREP_LINEAR_SOURCE, "")
+    else
+        try getNamedKernel(&pair_prep_kernel, "sushi_exl3_pair_prepare", &.{ "x", "suhg", "suhu", "slots" }, &.{"prep"}, src_fused.PAIR_PREP_SOURCE, "");
     const ov = try applyOuts(s, kernel, &.{ x, suhg, suhu, slots }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var prep = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(prep);
     try mlx.check(mlx.mlx_vector_array_get(&prep, ov, 0));
     return prep;
+}
+
+/// Each slot's gate and up inputs, Hadamard-prepared once: `[nslots * 2, in_dim]` f16.
+pub fn pairPrepare(s: mlx.mlx_stream, x: mlx.mlx_array, suhg: mlx.mlx_array, suhu: mlx.mlx_array, slots: mlx.mlx_array, in_dim: c_int, nslots: c_int, topk: c_int) !mlx.mlx_array {
+    return pairPrepareWith(s, x, suhg, suhu, slots, in_dim, nslots, topk, false);
+}
+
+/// `pairPrepare` writing each 128-block in linear lane order for NAX `matmul2d`.
+pub fn pairPrepareLinear(s: mlx.mlx_stream, x: mlx.mlx_array, suhg: mlx.mlx_array, suhu: mlx.mlx_array, slots: mlx.mlx_array, in_dim: c_int, nslots: c_int, topk: c_int) !mlx.mlx_array {
+    return pairPrepareWith(s, x, suhg, suhu, slots, in_dim, nslots, topk, true);
 }
 
 /// `pairGemv` on `pairPrepare`'s output: the same planes, bit for bit.
