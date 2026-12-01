@@ -603,7 +603,8 @@ pub const FitReadings = struct {
 /// (D90: `ledger.unseenBeside`). Only the lessee's own reading (`leaseHolderHeadroomNow`) counts the lent pools free.
 /// The ceiling is read from the active bytes alone: the lent pages are the system's until the read-back.
 pub fn promisedActive(active: u64, reader: ?*const model_mod.ModelConfig) u64 {
-    return active +| gpu_mem.lentBytes() +| ledger_mod.unseenBeside(if (reader) |c| c.static_ledger else null);
+    const lent: u64 = if (gpu_mem.active_bytes_override != null) 0 else gpu_mem.lentBytes();
+    return active +| lent +| ledger_mod.unseenBeside(if (reader) |c| c.static_ledger else null);
 }
 
 extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: ?*usize, newp: ?*const anyopaque, newlen: usize) c_int;

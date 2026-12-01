@@ -11,6 +11,7 @@ const catalog_mod = @import("checkpoint_catalog.zig");
 const bills = @import("bills.zig");
 const bills_machine = @import("bills_machine.zig");
 const bills_refusal = @import("bills_refusal.zig");
+const gpu_mem = @import("gpu_mem.zig");
 const streaming_budget = @import("streaming_budget.zig");
 const ledger = @import("ledger.zig");
 const expert_store = @import("expert_store.zig");
@@ -31,6 +32,7 @@ const trunk_mod = @import("trunk.zig");
 const vision_common = @import("vision_common.zig");
 const pipeline_manifest = @import("pipeline_manifest.zig");
 const plan_region = @import("tensor/plan/plan_region.zig");
+const pool_class = @import("tensor/pool_class.zig");
 const status = @import("status.zig");
 const json_text = @import("json_text.zig");
 const flag_value = @import("flag_value.zig");
@@ -354,6 +356,7 @@ pub const Report = struct {
     wide_arena_bytes: u64 = 0,
     arena_total_bytes: u64 = 0,
     vision_encode_bytes: u64 = 0,
+    vision_encode_covered_by_arena: bool = false,
     host_restore_points_bytes: u64 = 0,
 
     margin_bytes: u64 = 0,
@@ -464,7 +467,7 @@ fn unindexedCatalogSplit(
         if (catalog.get(entry.name) != entry) continue;
         const k = entry.name;
         if (std.mem.startsWith(u8, k, pad_prefix)) continue;
-        if (std.mem.startsWith(u8, k, "language_model.mtp.") or std.mem.startsWith(u8, k, "mtp.")) {
+        if (std.mem.startsWith(u8, k, "language_model.mtp.") or std.mem.startsWith(u8, k, "model.mtp.") or std.mem.startsWith(u8, k, "mtp.")) {
             if (mtp_on) mtp +|= entry.nbytes;
             continue;
         }
@@ -518,7 +521,7 @@ fn catalogResidentSplit(
         }
     }
     if (comptime @hasField(arch_registry.Tag, "mimo2")) {
-        if (std.mem.eql(u8, config.model_type, "mimo_v2")) {
+        if (std.mem.eql(u8, config.model_type, "mimo_v2") and @import("mimo2/mimo_config.zig").usesSourceTrunk(config)) {
             const mimo_source = @import("mimo2/mimo_source.zig");
             return mimo_source.splitBytesFromCatalog(allocator, catalog, config, want_vision, mtp_on);
         }
@@ -537,6 +540,12 @@ fn catalogResidentSplit(
 
 // ── Cached D97 Plan Envelope Discovery (Read-Only) ──
 
+fn alignArenaPage(bytes: u64) u64 {
+    if (bytes == 0) return 0;
+    const page: u64 = @max(pool_class.page_bytes, std.heap.pageSize());
+    return std.mem.alignForward(u64, bytes, page);
+}
+
 const CachedEnvelope = struct {
     loaded: pipeline_manifest.LoadedPlanEnvelope,
     alignment: u64 = plan_region.default_alignment,
@@ -551,7 +560,7 @@ const CachedEnvelope = struct {
             self.alignment,
         );
         const lay: plan_region.Layout = .{ .g = n.scratch, .h = n.host, .replicas = 2, .alignment = self.alignment };
-        return lay.arenaBytes();
+        return alignArenaPage(lay.arenaBytes());
     }
 
     pub fn encodeBytes(self: *const CachedEnvelope) u64 {
@@ -560,7 +569,7 @@ const CachedEnvelope = struct {
             self.alignment,
         );
         const lay: plan_region.Layout = .{ .g = e.scratch, .h = e.host, .replicas = 2, .alignment = self.alignment };
-        return lay.arenaBytes();
+        return alignArenaPage(lay.arenaBytes());
     }
 
     /// Combined shared wide arena bytes for `chunk_rows` (covering narrow baseline, wide prefill at `chunk_rows`,
@@ -589,7 +598,7 @@ const CachedEnvelope = struct {
             .replicas = 2,
             .alignment = self.alignment,
         };
-        return lay.arenaBytes();
+        return alignArenaPage(@max(lay.arenaBytes(), 1));
     }
 };
 
@@ -615,6 +624,7 @@ fn tryLoadCachedEnvelope(
     io: std.Io,
     config: *const ModelConfig,
     explicit_path: ?[]const u8,
+    vision_on: bool,
 ) !?CachedEnvelope {
     const arch_name = envelopeArchName(config) orelse {
         if (explicit_path != null) return error.EnvelopeArch;
@@ -652,7 +662,12 @@ fn tryLoadCachedEnvelope(
             if (mtime_ns < best_mtime) continue;
             const bytes = sub.readFileAlloc(io, fe.name, allocator, .limited(4 << 20)) catch continue;
             defer allocator.free(bytes);
-            const loaded = pipeline_manifest.inspectPlanEnvelope(allocator, bytes, arch_name) catch continue;
+            var loaded = pipeline_manifest.inspectPlanEnvelope(allocator, bytes, arch_name) catch continue;
+            // Never auto-bind a `--no-vision` envelope (encode scratch == 0) onto a `--vision` dry-load.
+            if (vision_on and loaded.encode.scratch == 0) {
+                loaded.deinit(allocator);
+                continue;
+            }
             if (best_env) |*old| old.deinit(allocator);
             best_env = loaded;
             best_mtime = mtime_ns;
@@ -684,6 +699,7 @@ pub fn compute(
     // and never wake MLX or leak `[mem]` / `[expert-exl3]` info logs onto stderr.
     const saved_ctx = server_state.server_config.max_context_size;
     const saved_kv = server_state.configured_kv_quant;
+    const saved_mtp = server_state.configured_mtp;
     const saved_chunk_max = settings_resolve.launch.prefill_chunk_max;
     const saved_chunk_min = settings_resolve.launch.prefill_chunk_min;
     const saved_gdn = model_mod.qwen_gdn_f32;
@@ -694,10 +710,13 @@ pub fn compute(
     const saved_wired_mb = bills_machine.wired_limit_mb_override;
     const saved_wired_logged = bills_machine.wired_floor_logged.load(.monotonic);
     const saved_total_mem = status.total_mem_override;
+    const saved_gpu_active = gpu_mem.active_bytes_override;
+    const saved_gpu_cache = gpu_mem.cache_bytes_override;
     const saved_log_level = log.getLevel();
     defer {
         server_state.server_config.max_context_size = saved_ctx;
         server_state.configured_kv_quant = saved_kv;
+        server_state.configured_mtp = saved_mtp;
         settings_resolve.launch.prefill_chunk_max = saved_chunk_max;
         settings_resolve.launch.prefill_chunk_min = saved_chunk_min;
         model_mod.qwen_gdn_f32 = saved_gdn;
@@ -708,6 +727,8 @@ pub fn compute(
         bills_machine.wired_limit_mb_override = saved_wired_mb;
         bills_machine.wired_floor_logged.store(saved_wired_logged, .monotonic);
         status.total_mem_override = saved_total_mem;
+        gpu_mem.active_bytes_override = saved_gpu_active;
+        gpu_mem.cache_bytes_override = saved_gpu_cache;
         log.setLevel(saved_log_level);
     }
 
@@ -716,6 +737,8 @@ pub fn compute(
     bills_machine.wired_limit_mb_override = if (machine.wired_limit_declared_bytes) |w| w >> 20 else 0;
     bills_machine.wired_floor_logged.store(true, .monotonic);
     if (machine.total_ram_bytes > 0) status.total_mem_override = machine.total_ram_bytes;
+    gpu_mem.active_bytes_override = 0;
+    gpu_mem.cache_bytes_override = 0;
 
     var abs_dir_owned: ?[]u8 = try resolvePackDir(allocator, io, pack_dir);
     errdefer if (abs_dir_owned) |d| allocator.free(d);
@@ -742,6 +765,7 @@ pub fn compute(
 
     server_state.server_config.max_context_size = opts.ctx_size;
     server_state.configured_kv_quant = opts.kv_quant_flag;
+    server_state.configured_mtp = opts.mtp_flag;
     settings_resolve.launch.prefill_chunk_max = opts.prefill_chunk_max;
     settings_resolve.launch.prefill_chunk_min = opts.prefill_chunk_min;
     if (opts.qwen_gdn_f32) |f32_on| model_mod.qwen_gdn_f32 = f32_on;
@@ -778,9 +802,11 @@ pub fn compute(
     else if (std.mem.eql(u8, config.model_type, "deepseek_v41"))
         catalog.hasPrefix("mtp.")
     else
-        catalog.hasPrefix("language_model.mtp.") or catalog.hasPrefix("mtp.");
+        catalog.hasPrefix("language_model.mtp.") or catalog.hasPrefix("model.mtp.") or catalog.hasPrefix("mtp.");
     const mtp_on = mtp_choice.on and has_mtp_tensors and !arch_config.fact(&config, "no_mtp_head");
-    config.stream_mtp_head = mtp_on and (if (streaming_layout) |lay| arch_admission.streamedMtpHead(&config, lay) else false);
+    const streamed_mtp_supported = if (streaming_layout) |lay| arch_admission.streamedMtpHead(&config, lay) else false;
+    config.stream_mtp_head = mtp_on and streamed_mtp_supported;
+    if (!mtp_on) server_state.configured_mtp = false;
     if (std.mem.eql(u8, config.model_type, "hy_v4_flash") and config.hy4flash != null) {
         if (!mtp_on) config.hy4flash.?.dfly.layers = 0;
     }
@@ -912,7 +938,8 @@ pub fn compute(
     report.weights_extra_bytes = extra_resident;
 
     var budget_too_small_refusal = false;
-    if (streaming_layout) |lay| {
+    if (wants_stream_plan) {
+        const lay = streaming_layout.?;
         var geometry = config.expertGeometry();
         if (opts.drop_expert != 0 and !arch_admission.expertStream(&config).drop_expert) {
             if (early_refusal == null) {
@@ -938,38 +965,104 @@ pub fn compute(
             .bill = expert_bill,
         };
         const pack = streaming_budget.packFromGeometry(&geom, &config, 0);
+        // When the pack ships an MTP head that stays resident on resident loads but cannot stream beside routed
+        // experts (`!streamed_mtp_supported`), probe resident viability WITH `raw_split.mtp` first so resident loads
+        // neither under-bill nor falsely pick resident when `resident + mtp` exceeds budget.
+        const needs_resident_mtp_probe = mtp_on and !streamed_mtp_supported and raw_split.mtp > 0;
+        const pack_res: ?streaming_budget.StreamingPack = if (needs_resident_mtp_probe) blk: {
+            var cfg_res = config;
+            cfg_res.stream_mtp_head = true;
+            break :blk streaming_budget.packFromGeometry(&geom, &cfg_res, 0);
+        } else null;
 
         report.expert_all_bytes = expert_bill.shape.all_bytes;
         report.expert_total_per_layer = @intCast(config.keptExperts());
         report.weights_trunk_bytes = raw_split.trunk;
-        report.weights_mtp_bytes = if (config.stream_mtp_head or mtp_on) raw_split.mtp else 0;
+        report.weights_extra_bytes = pack.split.trunk -| raw_split.trunk;
+        report.weights_mtp_bytes = if (mtp_on) raw_split.mtp else 0;
         report.weights_vision_bytes = if (vision_on) raw_split.vision else 0;
-        report.weights_resident_total_bytes = report.weights_trunk_bytes +| report.weights_mtp_bytes +| report.weights_vision_bytes +| extra_resident;
+        report.weights_resident_total_bytes = pack.split.trunk +| report.weights_mtp_bytes +| report.weights_vision_bytes;
 
         if (opts.ssd_budget_bytes > 0) {
             // Legacy weights-only `--ssd-budget-gb` planning.
-            const plan = streaming_budget.planFromPack(&pack, opts.ssd_budget_bytes, vision_on) catch |err| blk: {
-                if (early_refusal == null) {
-                    early_refusal = try std.fmt.allocPrint(allocator, "--ssd-budget-gb {d} GiB is too small ({s})", .{ opts.ssd_budget_bytes >> 30, @errorName(err) });
-                }
-                budget_too_small_refusal = true;
-                break :blk null;
-            };
-            if (plan) |p| {
+            var chosen_plan: ?streaming_budget.StreamingPlan = null;
+            var kept_resident_mtp = false;
+            if (pack_res) |*pr| {
+                if (streaming_budget.planFromPack(pr, opts.ssd_budget_bytes, vision_on)) |p_res| {
+                    if (p_res.cache.resident) {
+                        chosen_plan = p_res;
+                        kept_resident_mtp = true;
+                    }
+                } else |_| {}
+            }
+            if (chosen_plan == null) {
+                chosen_plan = streaming_budget.planFromPack(&pack, opts.ssd_budget_bytes, vision_on) catch |err| blk: {
+                    if (early_refusal == null) {
+                        early_refusal = try std.fmt.allocPrint(allocator, "--ssd-budget-gb {d} GiB is too small ({s})", .{ opts.ssd_budget_bytes >> 30, @errorName(err) });
+                    }
+                    budget_too_small_refusal = true;
+                    break :blk null;
+                };
+            }
+            if (chosen_plan) |p| {
+                if (kept_resident_mtp) config.stream_mtp_head = true;
                 streaming_budget.applyStreamingPlan(&config, p, opts.ssd_budget_bytes);
+                if (mtp_on and !streamed_mtp_supported and !kept_resident_mtp and (!p.cache.resident or needs_resident_mtp_probe)) {
+                    switch (expert_plan.mtpUnderStreaming(mtp_choice.on, false, mtp_choice.source == .default, false)) {
+                        .refuse => {
+                            if (early_refusal == null) {
+                                early_refusal = try std.fmt.allocPrint(allocator, "{s}; MTP is on (--mtp), pass --no-mtp", .{expert_plan.MTP_UNSUPPORTED});
+                            }
+                        },
+                        .drop_default, .drop_settings, .off => {
+                            report.mtp_on = false;
+                            server_state.configured_mtp = false;
+                            config.stream_mtp_head = false;
+                            if (std.mem.eql(u8, config.model_type, "hy_v4_flash") and config.hy4flash != null) {
+                                config.hy4flash.?.dfly.layers = 0;
+                            }
+                        },
+                        .keep => {},
+                    }
+                }
                 report.resident_experts = p.cache.resident;
                 report.weights_trunk_bytes = raw_split.trunk;
+                report.weights_extra_bytes = p.split.trunk -| raw_split.trunk;
                 report.weights_mtp_bytes = p.split.mtp;
                 report.weights_vision_bytes = p.split.vision;
                 report.weights_resident_total_bytes = p.split.trunk +| p.split.mtp +| p.split.vision;
                 report.expert_slots_per_layer = p.cache.slots_per_layer;
-                report.expert_cache_bytes = p.cache.cache_bytes;
-                report.expert_stream_scratch_bytes = if (p.cache.resident) 0 else p.cache.workspace_bytes +| p.cache.bounce_bytes +| pack.streamed.expert_shape.pool_bytes +| pack.streamed.expert_shape.kept_bytes;
+                if (p.resolved.ledger) |led| {
+                    report.expert_cache_bytes = led.cache_bytes;
+                    report.expert_stream_scratch_bytes = led.workspace_bytes +| led.selected_bytes +| led.bounce_bytes +| led.pool_bytes +| led.kept_bytes;
+                } else {
+                    const selected_bytes = @as(u64, @min(config.num_experts_per_tok, config.keptExperts())) *| pack.per_expert;
+                    report.expert_cache_bytes = p.cache.cache_bytes;
+                    report.expert_stream_scratch_bytes = if (p.cache.resident)
+                        pack.streamed.expert_shape.pool_bytes
+                    else
+                        p.cache.workspace_bytes +| selected_bytes +| p.cache.bounce_bytes +| pack.streamed.expert_shape.pool_bytes +| pack.streamed.expert_shape.kept_bytes;
+                }
             }
         } else {
             // Unified total-memory budget solver against `effective_budget` (handles both `--memory-budget-gb` and ceiling).
             const solve_budget = effective_budget;
-            const solved = try streaming_budget.solveMemoryBudgetForPack(&pack, solve_budget, vision_on, 0, mtp_on);
+            var chosen_eval: ?streaming_budget.TotalMemoryEval = null;
+            var kept_resident_mtp = false;
+            if (pack_res) |*pr| {
+                const solved_res = try streaming_budget.solveMemoryBudgetForPack(pr, solve_budget, vision_on, 0, mtp_on);
+                switch (solved_res) {
+                    .fits => |ev_res| if (ev_res.breakdown.resident) {
+                        chosen_eval = ev_res;
+                        kept_resident_mtp = true;
+                    },
+                    .too_small => {},
+                }
+            }
+            const solved: streaming_budget.TotalMemorySolve = if (chosen_eval) |ev|
+                .{ .fits = ev }
+            else
+                try streaming_budget.solveMemoryBudgetForPack(&pack, solve_budget, vision_on, 0, mtp_on and streamed_mtp_supported);
             switch (solved) {
                 .fits => |ev| {
                     config = ev.config;
@@ -977,21 +1070,50 @@ pub fn compute(
                     if (comptime builtin.is_test) {
                         if (!opts.ds41_mlx_engine and !opts.qwen_mlx_engine) cooler_side.forTest(&config, true);
                     }
+                    if (mtp_on and !streamed_mtp_supported and !kept_resident_mtp and (!ev.breakdown.resident or needs_resident_mtp_probe)) {
+                        switch (expert_plan.mtpUnderStreaming(mtp_choice.on, false, mtp_choice.source == .default, false)) {
+                            .refuse => {
+                                if (early_refusal == null) {
+                                    early_refusal = try std.fmt.allocPrint(allocator, "{s}; MTP is on (--mtp), pass --no-mtp", .{expert_plan.MTP_UNSUPPORTED});
+                                }
+                            },
+                            .drop_default, .drop_settings, .off => {
+                                report.mtp_on = false;
+                                server_state.configured_mtp = false;
+                                config.stream_mtp_head = false;
+                                if (std.mem.eql(u8, config.model_type, "hy_v4_flash") and config.hy4flash != null) {
+                                    config.hy4flash.?.dfly.layers = 0;
+                                }
+                            },
+                            .keep => {},
+                        }
+                    }
                     report.resident_experts = ev.breakdown.resident;
                     report.weights_trunk_bytes = raw_split.trunk;
+                    report.weights_extra_bytes = ev.plan.split.trunk -| raw_split.trunk;
                     report.weights_mtp_bytes = ev.plan.split.mtp;
                     report.weights_vision_bytes = ev.plan.split.vision;
-                    report.weights_resident_total_bytes = ev.plan.split.trunk +| ev.plan.split.mtp +| ev.plan.split.vision;
+                    report.weights_resident_total_bytes = ev.breakdown.resident_bytes;
                     report.expert_slots_per_layer = ev.plan.cache.slots_per_layer;
-                    report.expert_cache_bytes = ev.plan.cache.cache_bytes;
-                    report.expert_stream_scratch_bytes = if (ev.plan.cache.resident) 0 else ev.plan.cache.workspace_bytes +| ev.plan.cache.bounce_bytes +| pack.streamed.expert_shape.pool_bytes +| pack.streamed.expert_shape.kept_bytes;
+                    report.expert_cache_bytes = ev.breakdown.cache_bytes;
+                    report.expert_stream_scratch_bytes = ev.breakdown.scratch_bytes;
                 },
                 .too_small => |ts| {
                     budget_too_small_refusal = true;
                     report.min_budget_tenths = ts.min_tenths;
                     report.resident_experts = ts.floor.resident;
+                    report.weights_trunk_bytes = raw_split.trunk;
+                    report.weights_extra_bytes = pack.split.trunk -| raw_split.trunk;
+                    report.weights_mtp_bytes = pack.split.mtp;
+                    report.weights_vision_bytes = if (vision_on) pack.split.vision else 0;
+                    report.weights_resident_total_bytes = ts.floor.resident_bytes;
                     report.expert_slots_per_layer = ts.floor.slots_per_layer;
-                    report.expert_cache_bytes = ts.floor.weights_budget_bytes -| report.weights_resident_total_bytes;
+                    report.expert_cache_bytes = ts.floor.cache_bytes;
+                    report.expert_stream_scratch_bytes = ts.floor.scratch_bytes;
+                    if (mtp_on and !streamed_mtp_supported and mtp_choice.source == .default) {
+                        report.mtp_on = false;
+                        server_state.configured_mtp = false;
+                    }
                     if (early_refusal == null) {
                         var min_buf: [16]u8 = undefined;
                         const min_str = bills_refusal.formatTenthsGb(&min_buf, ts.min_tenths);
@@ -1013,13 +1135,25 @@ pub fn compute(
             }
         }
     } else {
-        // Non-streaming (resident dense / small MoE) pack.
+        // Non-streaming (resident dense or resident MoE when no budget flag forces streaming).
         const split = try catalogResidentSplit(allocator, &catalog, &config, null, vision_on, mtp_on);
         report.resident_experts = true;
-        report.weights_trunk_bytes = split.trunk;
         report.weights_mtp_bytes = split.mtp;
         report.weights_vision_bytes = split.vision;
-        report.weights_resident_total_bytes = split.trunk +| split.mtp +| split.vision +| extra_resident;
+        if (streaming_layout) |lay| {
+            // Separate routed expert banks from trunk so resident MoE output matches the streamed breakdown layout.
+            const raw_split = try catalogResidentSplit(allocator, &catalog, &config, lay, vision_on, mtp_on);
+            const routed_all = split.trunk -| raw_split.trunk;
+            report.weights_trunk_bytes = if (raw_split.trunk <= split.trunk) raw_split.trunk else split.trunk;
+            report.weights_resident_total_bytes = report.weights_trunk_bytes +| split.mtp +| split.vision +| extra_resident;
+            report.expert_all_bytes = routed_all;
+            report.expert_cache_bytes = routed_all;
+            report.expert_slots_per_layer = @intCast(config.keptExperts());
+            report.expert_total_per_layer = @intCast(config.keptExperts());
+        } else {
+            report.weights_trunk_bytes = split.trunk;
+            report.weights_resident_total_bytes = split.trunk +| split.mtp +| split.vision +| extra_resident;
+        }
     }
 
     report.weights_and_slots_total_bytes = report.weights_resident_total_bytes +| report.expert_cache_bytes +| report.expert_stream_scratch_bytes;
@@ -1040,7 +1174,7 @@ pub fn compute(
 
     // Optional read-only lookup of a cached D97 `.plan.bin` envelope.
     var cached_env: ?CachedEnvelope = if (is_ledger)
-        try tryLoadCachedEnvelope(allocator, io, &config, opts.plan_envelope_path)
+        try tryLoadCachedEnvelope(allocator, io, &config, opts.plan_envelope_path, vision_on)
     else if (opts.plan_envelope_path != null)
         return error.EnvelopeArch
     else
@@ -1105,6 +1239,7 @@ pub fn compute(
         report.arena_source = if (chosen_cached) .cached_plan_envelope else .analytical_preload_bound;
         if (chosen_cached and vision_on and cached_env.?.encodeBytes() > 0) {
             report.vision_encode_bytes = cached_env.?.encodeBytes();
+            report.vision_encode_covered_by_arena = true;
         }
         report.narrow_arena_bytes = chosen_narrow;
         report.wide_arena_bytes = chosen_wide;
@@ -1197,7 +1332,7 @@ pub fn compute(
             const clamped: u32 = @intCast(@min(toks_u64, std.math.maxInt(u32)));
             break :blk if (report.window_tokens > 0) @min(clamped, report.window_tokens) else clamped;
         };
-        const max_fits = if (conc == 1 and max_fits_raw > 0) @min(max_fits_raw, max_fits_exact) else max_fits_exact;
+        const max_fits = @min(max_fits_raw, max_fits_exact);
         report.max_fitting_context_tokens = max_fits;
 
         const target_ctx: u32 = if (opts.ctx_size > 0) opts.ctx_size else max_fits;
@@ -1219,9 +1354,9 @@ pub fn compute(
                 "prefill chunk minimum {d} rows does not fit budget ({d} MiB); widest fitting chunk is {d} rows",
                 .{ pick.refused.min, effective_budget / MiB, pick.refused.fits },
             );
-        } else if (report.total_need_bytes > effective_budget or (opts.ctx_size > 0 and opts.ctx_size > max_fits_exact) or target_ctx == 0) {
+        } else if (report.total_need_bytes > effective_budget or (opts.ctx_size > 0 and opts.ctx_size > max_fits) or target_ctx == 0) {
             report.fits = false;
-            chosen_chunk = if (report.model_bill_bytes <= effective_budget) chosen_chunk else 0;
+            chosen_chunk = if (report.model_bill_bytes <= effective_budget and target_ctx > 0) chosen_chunk else 0;
             report.admitted_chunk_rows = chosen_chunk;
             if (report.model_bill_bytes > effective_budget) {
                 report.refusal_reason = try std.fmt.allocPrint(
@@ -1229,11 +1364,17 @@ pub fn compute(
                     "model bill ({d} MiB) exceeds budget ({d} MiB) by {d} MiB",
                     .{ report.model_bill_bytes / MiB, effective_budget / MiB, (report.model_bill_bytes -| effective_budget) / MiB },
                 );
-            } else {
+            } else if (opts.ctx_size > 0) {
                 report.refusal_reason = try std.fmt.allocPrint(
                     allocator,
                     "--ctx-size {d} needs {d} MiB for {d} slot(s) beside model bill ({d} MiB); budget ({d} MiB) holds at most {d} tokens",
-                    .{ opts.ctx_size, bills.mbUp(report.kv_total_bytes), opts.max_concurrent, report.model_bill_bytes / MiB, effective_budget / MiB, max_fits_exact },
+                    .{ opts.ctx_size, bills.mbUp(report.kv_total_bytes), opts.max_concurrent, report.model_bill_bytes / MiB, effective_budget / MiB, max_fits },
+                );
+            } else {
+                report.refusal_reason = try std.fmt.allocPrint(
+                    allocator,
+                    "not one token fits inside budget ({d} MiB) beside model bill ({d} MiB) at chunk {d}",
+                    .{ effective_budget / MiB, report.model_bill_bytes / MiB, eval_chunk },
                 );
             }
         } else {
@@ -1319,7 +1460,8 @@ pub fn writeText(r: *const Report, w: *std.Io.Writer) !void {
         }
         try w.print(")\n", .{});
         if (r.expert_stream_scratch_bytes > 0) {
-            try w.print("  stream workspace:     {s:>10}  (workspace + bounce + pool)\n", .{fmtSize(&b1, r.expert_stream_scratch_bytes)});
+            const scratch_lbl = if (r.resident_experts) "pool" else "workspace + selected + bounce + pool";
+            try w.print("  stream workspace:     {s:>10}  ({s})\n", .{ fmtSize(&b1, r.expert_stream_scratch_bytes), scratch_lbl });
         }
     }
 
@@ -1335,7 +1477,7 @@ pub fn writeText(r: *const Report, w: *std.Io.Writer) !void {
     if (r.vision_on and r.vision_encode_bytes > 0) {
         try w.print("  vision encode peak:   {s:>10}  (largest single image; {s})\n", .{
             fmtSize(&b1, r.vision_encode_bytes),
-            if (r.arena_source == .cached_plan_envelope) "covered by shared wide arena" else "transient peak",
+            if (r.vision_encode_covered_by_arena) "covered by shared wide arena" else "transient peak",
         });
     }
     if (r.engine == .cooler_static_bill) {
@@ -1771,6 +1913,7 @@ test "memory-bill: dense fixture computes resident breakdown, JSON parses cleanl
 }
 
 test "memory-bill: static-bill fixture applies S6 per-GPU margin, vision toggle, tight-budget refusal, and cached D97 plan envelope" {
+    if (comptime !@hasField(arch_registry.Tag, "qwen4")) return error.SkipZigTest;
     const a = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -1846,4 +1989,501 @@ test "memory-bill: static-bill fixture applies S6 per-GPU margin, vision toggle,
     try testing.expect(!r_small.fits);
     try testing.expect(r_small.refusal_reason != null);
     try testing.expect(r_small.min_budget_tenths != null);
+}
+
+fn writeSparseSafetensors(
+    io: std.Io,
+    dir: std.Io.Dir,
+    name: []const u8,
+    header_json: []const u8,
+    payload_len: u64,
+) !void {
+    var f = try dir.createFile(io, name, .{ .truncate = true });
+    defer f.close(io);
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, header_json.len, .little);
+    try f.writePositionalAll(io, &len_buf, 0);
+    try f.writePositionalAll(io, header_json, 8);
+    try f.setLength(io, 8 + header_json.len + payload_len);
+}
+
+fn createStreamedMoeFixture(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, include_mtp: bool) !struct {
+    trunk_bytes: u64,
+    mtp_bytes: u64,
+    per_expert_bytes: u64,
+    all_expert_bytes: u64,
+} {
+    // 20-layer affine 4-bit `.quantized_split` MoE fixture (16 experts, top_k=2, 13.5 MiB/expert => 4320 MiB total experts):
+    //   - `expertStreamingRequired() == false` -> loads RESIDENT with MTP head when no budget flag is given.
+    //   - `streamedMtpHead(.quantized_split) == false` -> streams when `--memory-budget-gb` / `--ssd-budget-gb` is given,
+    //     billing `selected_bytes`, dropping default MTP, and refusing explicit `--mtp`.
+    const cfg =
+        \\{
+        \\  "model_type": "qwen4_exp",
+        \\  "quantization": { "bits": 4, "group_size": 64 },
+        \\  "text_config": {
+        \\    "model_type": "qwen4_exp_text",
+        \\    "dtype": "bfloat16",
+        \\    "vocab_size": 256,
+        \\    "hidden_size": 4096,
+        \\    "moe_intermediate_size": 2048,
+        \\    "shared_expert_intermediate_size": 2048,
+        \\    "num_hidden_layers": 20,
+        \\    "full_attention_interval": 2,
+        \\    "layer_types": ["linear_attention","full_attention","linear_attention","full_attention","linear_attention","full_attention","linear_attention","full_attention","linear_attention","full_attention","linear_attention","full_attention","linear_attention","full_attention","linear_attention","full_attention","linear_attention","full_attention","linear_attention","full_attention"],
+        \\    "num_attention_heads": 4,
+        \\    "num_key_value_heads": 2,
+        \\    "head_dim": 64,
+        \\    "linear_num_key_heads": 2,
+        \\    "linear_num_value_heads": 4,
+        \\    "linear_key_head_dim": 32,
+        \\    "linear_value_head_dim": 32,
+        \\    "linear_conv_kernel_dim": 4,
+        \\    "hc_count": 4,
+        \\    "hc_lowrank": 32,
+        \\    "ple_layer_ids": [1],
+        \\    "ple_embed_dim": 128,
+        \\    "ple_conv_kernel_size": 4,
+        \\    "ngram_size": 3,
+        \\    "heads_per_ngram": 2,
+        \\    "ngram_vocab_size_base": 100,
+        \\    "make_ngram_vocab_size_divisible_by": 8,
+        \\    "split_ngram_parts": 2,
+        \\    "num_experts": 16,
+        \\    "num_experts_per_tok": 2,
+        \\    "max_position_embeddings": 16384
+        \\  }
+        \\}
+    ;
+    try dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg });
+
+    const trunk_bytes: u64 = 64 * MiB;
+    const mtp_bytes: u64 = if (include_mtp) 128 * MiB else 0;
+    const gu_w: u64 = 16 * 2048 * 512 * 4; // 64 MiB (4 MiB/expert)
+    const gu_s: u64 = 16 * 2048 * 64 * 2; // 4 MiB (256 KiB/expert)
+    const dn_w: u64 = 16 * 4096 * 256 * 4; // 64 MiB (4 MiB/expert)
+    const dn_s: u64 = 16 * 4096 * 32 * 2; // 4 MiB (256 KiB/expert)
+    const per_layer_experts: u64 = 2 * (gu_w + 2 * gu_s) + (dn_w + 2 * dn_s); // 216 MiB
+    const per_expert_bytes: u64 = per_layer_experts / 16; // 13.5 MiB
+    const all_expert_bytes: u64 = 20 * per_layer_experts; // 4320 MiB
+
+    var hdr: std.Io.Writer.Allocating = .init(allocator);
+    defer hdr.deinit();
+    var idx: std.Io.Writer.Allocating = .init(allocator);
+    defer idx.deinit();
+
+    var off: u64 = 0;
+    try hdr.writer.writeAll("{");
+    try idx.writer.writeAll("{\"weight_map\":{");
+
+    try hdr.writer.print("\"language_model.model.embed_tokens.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ trunk_bytes / 2, off, off + trunk_bytes });
+    try idx.writer.writeAll("\"language_model.model.embed_tokens.weight\":\"model-00001-of-00001.safetensors\"");
+    off += trunk_bytes;
+
+    for (0..20) |layer| {
+        inline for ([_][]const u8{ "gate_proj", "up_proj" }) |proj| {
+            try hdr.writer.print(",\"language_model.model.layers.{d}.mlp.switch_mlp.{s}.weight\":{{\"dtype\":\"U32\",\"shape\":[16,2048,512],\"data_offsets\":[{d},{d}]}}", .{ layer, proj, off, off + gu_w });
+            try idx.writer.print(",\"language_model.model.layers.{d}.mlp.switch_mlp.{s}.weight\":\"model-00001-of-00001.safetensors\"", .{ layer, proj });
+            off += gu_w;
+            inline for ([_][]const u8{ "scales", "biases" }) |part| {
+                try hdr.writer.print(",\"language_model.model.layers.{d}.mlp.switch_mlp.{s}.{s}\":{{\"dtype\":\"BF16\",\"shape\":[16,2048,64],\"data_offsets\":[{d},{d}]}}", .{ layer, proj, part, off, off + gu_s });
+                try idx.writer.print(",\"language_model.model.layers.{d}.mlp.switch_mlp.{s}.{s}\":\"model-00001-of-00001.safetensors\"", .{ layer, proj, part });
+                off += gu_s;
+            }
+        }
+        try hdr.writer.print(",\"language_model.model.layers.{d}.mlp.switch_mlp.down_proj.weight\":{{\"dtype\":\"U32\",\"shape\":[16,4096,256],\"data_offsets\":[{d},{d}]}}", .{ layer, off, off + dn_w });
+        try idx.writer.print(",\"language_model.model.layers.{d}.mlp.switch_mlp.down_proj.weight\":\"model-00001-of-00001.safetensors\"", .{layer});
+        off += dn_w;
+        inline for ([_][]const u8{ "scales", "biases" }) |part| {
+            try hdr.writer.print(",\"language_model.model.layers.{d}.mlp.switch_mlp.down_proj.{s}\":{{\"dtype\":\"BF16\",\"shape\":[16,4096,32],\"data_offsets\":[{d},{d}]}}", .{ layer, part, off, off + dn_s });
+            try idx.writer.print(",\"language_model.model.layers.{d}.mlp.switch_mlp.down_proj.{s}\":\"model-00001-of-00001.safetensors\"", .{ layer, part });
+            off += dn_s;
+        }
+    }
+    if (include_mtp) {
+        try hdr.writer.print(",\"language_model.mtp.layers.0.fc.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ mtp_bytes / 2, off, off + mtp_bytes });
+        try idx.writer.writeAll(",\"language_model.mtp.layers.0.fc.weight\":\"model-00001-of-00001.safetensors\"");
+        off += mtp_bytes;
+    }
+    try hdr.writer.writeAll("}");
+    try idx.writer.writeAll("}}");
+
+    try writeSparseSafetensors(io, dir, "model-00001-of-00001.safetensors", hdr.written(), off);
+    try dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx.written() });
+    return .{
+        .trunk_bytes = trunk_bytes,
+        .mtp_bytes = mtp_bytes,
+        .per_expert_bytes = per_expert_bytes,
+        .all_expert_bytes = all_expert_bytes,
+    };
+}
+
+test "memory-bill: streamed MoE bills selected scratch and enforces resident vs streamed MTP rules" {
+    if (comptime !@hasField(arch_registry.Tag, "qwen4")) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dims = try createStreamedMoeFixture(a, io, tmp.dir, true);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    const m_ultra = MachineProfile.fromSynthetic("applegpu_g17d", 256 * GiB, 240 * GiB, 240 * GiB);
+
+    // 1. Generous budget -> resident load keeps MTP head billed (even though BF16 layout cannot stream MTP).
+    var r_res = try compute(a, io, dir_path, .{ .pack = dir_path }, m_ultra);
+    defer r_res.deinit(a);
+    try testing.expect(r_res.fits);
+    try testing.expect(r_res.resident_experts);
+    try testing.expect(r_res.mtp_on);
+    try testing.expectEqual(dims.mtp_bytes, r_res.weights_mtp_bytes);
+    try testing.expectEqual(dims.all_expert_bytes, r_res.expert_cache_bytes);
+    try testing.expectEqual(
+        r_res.weights_trunk_bytes + r_res.weights_mtp_bytes + r_res.weights_vision_bytes + r_res.weights_extra_bytes,
+        r_res.weights_resident_total_bytes,
+    );
+    try testing.expectEqual(
+        r_res.weights_resident_total_bytes + r_res.expert_cache_bytes + r_res.expert_stream_scratch_bytes,
+        r_res.weights_and_slots_total_bytes,
+    );
+
+    // 2. Tight budget (2.8 GiB < ~4.1 GiB resident) with default MTP -> streams, drops default MTP, bills selected_bytes.
+    var r_stream = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .memory_budget_tenths = 28,
+    }, m_ultra);
+    defer r_stream.deinit(a);
+    try testing.expect(r_stream.fits);
+    try testing.expect(!r_stream.resident_experts);
+    try testing.expect(!r_stream.mtp_on);
+    try testing.expectEqual(@as(u64, 0), r_stream.weights_mtp_bytes);
+    try testing.expect(r_stream.expert_slots_per_layer >= 2 and r_stream.expert_slots_per_layer < 16);
+    const expected_workspace: u64 = 16 * dims.per_expert_bytes;
+    const expected_selected: u64 = 2 * dims.per_expert_bytes;
+    try testing.expect(r_stream.expert_stream_scratch_bytes >= expected_workspace + expected_selected + expert_plan.BOUNCE_BYTES);
+    try testing.expectEqual(
+        r_stream.weights_trunk_bytes + r_stream.weights_mtp_bytes + r_stream.weights_vision_bytes + r_stream.weights_extra_bytes,
+        r_stream.weights_resident_total_bytes,
+    );
+    try testing.expectEqual(
+        r_stream.weights_resident_total_bytes + r_stream.expert_cache_bytes + r_stream.expert_stream_scratch_bytes,
+        r_stream.weights_and_slots_total_bytes,
+    );
+
+    // Text formatter names `selected` in streamed scratch breakdown.
+    var txt_out: std.Io.Writer.Allocating = .init(a);
+    defer txt_out.deinit();
+    try writeText(&r_stream, &txt_out.writer);
+    try testing.expect(std.mem.indexOf(u8, txt_out.written(), "workspace + selected + bounce + pool") != null);
+
+    // 3. Same streamed budget with explicit `--mtp` -> refused with MTP_UNSUPPORTED.
+    var r_mtp_refuse = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .memory_budget_tenths = 28,
+        .mtp_flag = true,
+    }, m_ultra);
+    defer r_mtp_refuse.deinit(a);
+    try testing.expect(!r_mtp_refuse.fits);
+    try testing.expect(r_mtp_refuse.refusal_reason != null);
+    try testing.expect(std.mem.indexOf(u8, r_mtp_refuse.refusal_reason.?, expert_plan.MTP_UNSUPPORTED) != null);
+    try testing.expect(std.mem.indexOf(u8, r_mtp_refuse.refusal_reason.?, "--no-mtp") != null);
+
+    // 4. Legacy `--ssd-budget-gb 2` (2.0 GiB < 3.75 GiB all_bytes) also bills selected_bytes on streamed plan.
+    var r_ssd = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .ssd_budget_bytes = 2 * GiB,
+    }, m_ultra);
+    defer r_ssd.deinit(a);
+    try testing.expect(!r_ssd.resident_experts);
+    try testing.expect(!r_ssd.mtp_on);
+    try testing.expect(r_ssd.expert_stream_scratch_bytes >= expected_workspace + expected_selected + expert_plan.BOUNCE_BYTES);
+}
+
+test "memory-bill: off-ledger path refuses zero-token fits cleanly and rejects ctx above max_fits" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try createDenseFixture(a, io, tmp.dir);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    // 1. Measure baseline model bill on a comfortable machine, then construct a machine ceiling just above
+    //    `model_bill_bytes` (leaving < 1 token of KV room) with `ctx_size == 0` -> must say "not one token fits",
+    //    never "--ctx-size 0".
+    const mac_big = MachineProfile.fromSynthetic("applegpu_g17d", 256 * GiB, 240 * GiB, 240 * GiB);
+    var r_ref = try compute(a, io, dir_path, .{ .pack = dir_path, .prefill_chunk_max = 512 }, mac_big);
+    defer r_ref.deinit(a);
+    try testing.expect(r_ref.fits);
+    try testing.expect(r_ref.kv_bytes_per_token > 0);
+
+    const barely_model_bill = r_ref.model_bill_bytes + (r_ref.kv_bytes_per_token / 2);
+    const mac_zero_tok = MachineProfile.fromSynthetic("applegpu_g13c", 32 * GiB, barely_model_bill, null);
+    var r_zero = try compute(a, io, dir_path, .{ .pack = dir_path, .prefill_chunk_max = 512 }, mac_zero_tok);
+    defer r_zero.deinit(a);
+    try testing.expect(!r_zero.fits);
+    try testing.expectEqual(@as(u32, 0), r_zero.max_fitting_context_tokens);
+    try testing.expect(r_zero.refusal_reason != null);
+    try testing.expect(std.mem.indexOf(u8, r_zero.refusal_reason.?, "not one token fits") != null);
+    try testing.expect(std.mem.indexOf(u8, r_zero.refusal_reason.?, "--ctx-size 0") == null);
+
+    // 2. When `memoryContextAtChunk` caps `max_fits` below `max_fits_exact` (e.g. 0.64x safety margin on dense),
+    //    requesting `ctx_size` in `(max_fits, max_fits_exact]` must REFUSE (never contradictory FITS).
+    const room_for_4k: u64 = r_ref.model_bill_bytes + r_ref.request_fixed_bytes + 4096 * r_ref.kv_bytes_per_token;
+    const mac_tight_ctx = MachineProfile.fromSynthetic("applegpu_g13c", 32 * GiB, room_for_4k, null);
+    var r_auto = try compute(a, io, dir_path, .{ .pack = dir_path, .prefill_chunk_max = 512 }, mac_tight_ctx);
+    defer r_auto.deinit(a);
+    try testing.expect(r_auto.fits);
+    try testing.expect(r_auto.max_fitting_context_tokens > 0 and r_auto.max_fitting_context_tokens < 4096);
+
+    const over_admitted = r_auto.max_fitting_context_tokens + 64;
+    var r_over = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .prefill_chunk_max = 512,
+        .ctx_size = over_admitted,
+    }, mac_tight_ctx);
+    defer r_over.deinit(a);
+    try testing.expect(!r_over.fits);
+    try testing.expect(r_over.refusal_reason != null);
+    try testing.expect(std.mem.indexOf(u8, r_over.refusal_reason.?, "--ctx-size ") != null);
+
+    // 3. Long-context-gated off-ledger (`--qwen-mlx-engine`) where `memoryContextAtChunk` returns 0 while
+    //    raw headroom `max_fits_exact > 0` must honor `max_fits == 0` and refuse without bogus `--ctx-size 0`.
+    if (comptime @hasField(arch_registry.Tag, "qwen4")) {
+        var tmp_mlx = testing.tmpDir(.{});
+        defer tmp_mlx.cleanup();
+        try createStaticLedgerFixture(a, io, tmp_mlx.dir);
+        var mlx_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const mlx_path = mlx_buf[0..try tmp_mlx.dir.realPath(io, &mlx_buf)];
+        var r_mlx_ref = try compute(a, io, mlx_path, .{
+            .pack = mlx_path,
+            .qwen_mlx_engine = true,
+            .vision_flag = false,
+            .prefill_chunk_max = 512,
+        }, mac_big);
+        defer r_mlx_ref.deinit(a);
+        try testing.expectEqual(EngineKind.mlx, r_mlx_ref.engine);
+        try testing.expect(r_mlx_ref.fits);
+
+        // Ceiling just above `model_bill_bytes` + 4 MiB so `max_fits_exact > 0` while MLX admission (`memoryContextAtChunk`) fits 0 tokens.
+        const tight_mlx_ceil = r_mlx_ref.model_bill_bytes + 4 * MiB;
+        const mac_mlx_tight = MachineProfile.fromSynthetic("applegpu_g13c", 32 * GiB, tight_mlx_ceil, null);
+        var r_mlx_zero = try compute(a, io, mlx_path, .{
+            .pack = mlx_path,
+            .qwen_mlx_engine = true,
+            .vision_flag = false,
+            .prefill_chunk_max = 512,
+        }, mac_mlx_tight);
+        defer r_mlx_zero.deinit(a);
+        try testing.expect(!r_mlx_zero.fits);
+        try testing.expect(r_mlx_zero.refusal_reason != null);
+        try testing.expect(std.mem.indexOf(u8, r_mlx_zero.refusal_reason.?, "--ctx-size 0") == null);
+    }
+}
+
+test "memory-bill: converted non-source hybrid MoE fixture falls back cleanly to indexed catalog split" {
+    if (comptime !@hasField(arch_registry.Tag, "mimo2")) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cfg =
+        \\{
+        \\  "model_type": "mimo_v2",
+        \\  "num_hidden_layers": 2,
+        \\  "hidden_size": 128,
+        \\  "num_attention_heads": 4,
+        \\  "num_key_value_heads": 2,
+        \\  "head_dim": 32,
+        \\  "v_head_dim": 32,
+        \\  "swa_head_dim": 32,
+        \\  "swa_v_head_dim": 32,
+        \\  "swa_num_attention_heads": 4,
+        \\  "swa_num_key_value_heads": 2,
+        \\  "hybrid_layer_pattern": [0, 1],
+        \\  "moe_layer_freq": [0, 1],
+        \\  "n_routed_experts": 4,
+        \\  "num_experts_per_tok": 2,
+        \\  "moe_intermediate_size": 128,
+        \\  "max_position_embeddings": 8192,
+        \\  "quantization": { "bits": 4, "group_size": 32, "mode": "mxfp4" }
+        \\}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg });
+
+    const trunk_bytes: u64 = 16 * MiB;
+    const sw_w: u64 = 4 * 128 * 16 * 4; // U32 [4, 128, 16] = 32 KiB
+    const sw_s: u64 = 4 * 128 * 4;
+    var off: u64 = 0;
+    const off_t1 = off + trunk_bytes;
+    off = off_t1;
+    const off_g1 = off + sw_w;
+    off = off_g1;
+    const off_gs1 = off + sw_s;
+    off = off_gs1;
+    const off_u1 = off + sw_w;
+    off = off_u1;
+    const off_us1 = off + sw_s;
+    off = off_us1;
+    const off_d1 = off + sw_w;
+    off = off_d1;
+    const off_ds1 = off + sw_s;
+    off = off_ds1;
+
+    const hdr = try std.fmt.allocPrint(
+        a,
+        "{{" ++
+            "\"model.embed_tokens.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[0,{d}]}}," ++
+            "\"model.layers.1.mlp.switch_mlp.gate_proj.weight\":{{\"dtype\":\"U32\",\"shape\":[4,128,16],\"data_offsets\":[{d},{d}]}}," ++
+            "\"model.layers.1.mlp.switch_mlp.gate_proj.scales\":{{\"dtype\":\"U8\",\"shape\":[4,128,4],\"data_offsets\":[{d},{d}]}}," ++
+            "\"model.layers.1.mlp.switch_mlp.up_proj.weight\":{{\"dtype\":\"U32\",\"shape\":[4,128,16],\"data_offsets\":[{d},{d}]}}," ++
+            "\"model.layers.1.mlp.switch_mlp.up_proj.scales\":{{\"dtype\":\"U8\",\"shape\":[4,128,4],\"data_offsets\":[{d},{d}]}}," ++
+            "\"model.layers.1.mlp.switch_mlp.down_proj.weight\":{{\"dtype\":\"U32\",\"shape\":[4,128,16],\"data_offsets\":[{d},{d}]}}," ++
+            "\"model.layers.1.mlp.switch_mlp.down_proj.scales\":{{\"dtype\":\"U8\",\"shape\":[4,128,4],\"data_offsets\":[{d},{d}]}}" ++
+            "}}",
+        .{ trunk_bytes / 2, off_t1, off_t1, off_g1, off_g1, off_gs1, off_gs1, off_u1, off_u1, off_us1, off_us1, off_d1, off_d1, off_ds1 },
+    );
+    defer a.free(hdr);
+    try writeSparseSafetensors(io, tmp.dir, "model-00001-of-00001.safetensors", hdr, off);
+
+    const idx =
+        \\{
+        \\  "weight_map": {
+        \\    "model.embed_tokens.weight": "model-00001-of-00001.safetensors",
+        \\    "model.layers.1.mlp.switch_mlp.gate_proj.weight": "model-00001-of-00001.safetensors",
+        \\    "model.layers.1.mlp.switch_mlp.gate_proj.scales": "model-00001-of-00001.safetensors",
+        \\    "model.layers.1.mlp.switch_mlp.up_proj.weight": "model-00001-of-00001.safetensors",
+        \\    "model.layers.1.mlp.switch_mlp.up_proj.scales": "model-00001-of-00001.safetensors",
+        \\    "model.layers.1.mlp.switch_mlp.down_proj.weight": "model-00001-of-00001.safetensors",
+        \\    "model.layers.1.mlp.switch_mlp.down_proj.scales": "model-00001-of-00001.safetensors"
+        \\  }
+        \\}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const mac = MachineProfile.fromSynthetic("applegpu_g17d", 256 * GiB, 240 * GiB, 240 * GiB);
+
+    var rep = try compute(a, io, dir_path, .{ .pack = dir_path }, mac);
+    defer rep.deinit(a);
+    try testing.expect(rep.fits);
+    try testing.expect(rep.resident_experts);
+    try testing.expectEqual(trunk_bytes, rep.weights_trunk_bytes);
+
+    // Explicit `--memory-budget-gb` engages the off-ledger streaming solver without touching the live GPU.
+    var rep_stream = try compute(a, io, dir_path, .{ .pack = dir_path, .memory_budget_tenths = 200 }, mac);
+    defer rep_stream.deinit(a);
+    try testing.expect(rep_stream.fits);
+    try testing.expectEqual(trunk_bytes, rep_stream.weights_trunk_bytes);
+}
+
+test "memory-bill: cached envelope auto-discovery skips visionless envelopes for vision loads and page-aligns arenas" {
+    if (comptime !@hasField(arch_registry.Tag, "qwen4")) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp_pack = testing.tmpDir(.{});
+    defer tmp_pack.cleanup();
+    try createStaticLedgerFixture(a, io, tmp_pack.dir);
+    var pack_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const pack_path = pack_buf[0..try tmp_pack.dir.realPath(io, &pack_buf)];
+
+    var cfg = try model_mod.parseConfig(io, a, pack_path);
+    defer cfg.deinit(a);
+    const scope = scopeHexForConfig(&cfg).?;
+
+    var tmp_home = testing.tmpDir(.{});
+    defer tmp_home.cleanup();
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home_path = home_buf[0..try tmp_home.dir.realPath(io, &home_buf)];
+
+    try pipeline_manifest.setRootFromHome(home_path);
+    defer pipeline_manifest.clearRootForTest();
+
+    // Place a `--no-vision` cached envelope (`encode = 0`, unaligned raw sizes) under the matching scope directory.
+    const sub_novis = try std.fmt.allocPrint(a, ".sushi/cache/pipelines/{s}-1111111111111111", .{&scope});
+    defer a.free(sub_novis);
+    try tmp_home.dir.createDirPath(io, sub_novis);
+    const novis_bytes = try pipeline_manifest.encodePlanEnvelope(a, .{
+        .arch = "qwen4",
+        .key = @splat(0x11),
+        .narrow = .{ .scratch = 2 * MiB + 333, .host = 512 * 1024 + 17 },
+        .encode = .{ .scratch = 0, .host = 0 },
+        .wide = &.{
+            .{ .rows = 512, .need = .{ .scratch = 8 * MiB + 777, .host = 1 * MiB + 31 } },
+            .{ .rows = 4096, .need = .{ .scratch = 32 * MiB + 999, .host = 2 * MiB + 63 } },
+        },
+    });
+    defer a.free(novis_bytes);
+    const novis_rel = try std.fmt.allocPrint(a, "{s}/novis{s}", .{ sub_novis, pipeline_manifest.envelope_suffix });
+    defer a.free(novis_rel);
+    try tmp_home.dir.writeFile(io, .{ .sub_path = novis_rel, .data = novis_bytes });
+
+    const m_ultra = MachineProfile.fromSynthetic("applegpu_g17d", 256 * GiB, 240 * GiB, 240 * GiB);
+    const page: u64 = @max(pool_class.page_bytes, std.heap.pageSize());
+
+    // 1. Vision ON auto-discovery must skip the visionless (`encode.scratch == 0`) envelope -> analytical fallback.
+    var r_vis_skip = try compute(a, io, pack_path, .{ .pack = pack_path, .vision_flag = true }, m_ultra);
+    defer r_vis_skip.deinit(a);
+    try testing.expect(r_vis_skip.fits);
+    try testing.expectEqual(ArenaSource.analytical_preload_bound, r_vis_skip.arena_source);
+    try testing.expect(!r_vis_skip.vision_encode_covered_by_arena);
+
+    // 2. Vision OFF auto-discovery loads the visionless envelope and page-aligns narrow & wide arenas.
+    var r_novis_hit = try compute(a, io, pack_path, .{ .pack = pack_path, .vision_flag = false }, m_ultra);
+    defer r_novis_hit.deinit(a);
+    try testing.expect(r_novis_hit.fits);
+    try testing.expectEqual(ArenaSource.cached_plan_envelope, r_novis_hit.arena_source);
+    try testing.expect(r_novis_hit.narrow_arena_bytes > 0 and r_novis_hit.narrow_arena_bytes % page == 0);
+    try testing.expect(r_novis_hit.wide_arena_bytes > 0 and r_novis_hit.wide_arena_bytes % page == 0);
+
+    // 3. Explicit `--plan-envelope` with `encode.scratch == 0` under `--vision` keeps `vision_encode_covered_by_arena = false`
+    //    and prints "transient peak" instead of falsely claiming "covered by shared wide arena".
+    const novis_abs = try std.fmt.allocPrint(a, "{s}/{s}", .{ home_path, novis_rel });
+    defer a.free(novis_abs);
+    var r_exp_novis = try compute(a, io, pack_path, .{
+        .pack = pack_path,
+        .vision_flag = true,
+        .plan_envelope_path = novis_abs,
+    }, m_ultra);
+    defer r_exp_novis.deinit(a);
+    try testing.expect(r_exp_novis.fits);
+    try testing.expectEqual(ArenaSource.cached_plan_envelope, r_exp_novis.arena_source);
+    try testing.expect(!r_exp_novis.vision_encode_covered_by_arena);
+    var txt_novis: std.Io.Writer.Allocating = .init(a);
+    defer txt_novis.deinit();
+    try writeText(&r_exp_novis, &txt_novis.writer);
+    try testing.expect(std.mem.indexOf(u8, txt_novis.written(), "transient peak") != null);
+    try testing.expect(std.mem.indexOf(u8, txt_novis.written(), "covered by shared wide arena") == null);
+
+    // 4. Adding a vision-enabled envelope allows `--vision` auto-discovery to bind it and mark encode covered + page-aligned.
+    const sub_vis = try std.fmt.allocPrint(a, ".sushi/cache/pipelines/{s}-2222222222222222", .{&scope});
+    defer a.free(sub_vis);
+    try tmp_home.dir.createDirPath(io, sub_vis);
+    const vis_bytes = try pipeline_manifest.encodePlanEnvelope(a, .{
+        .arch = "qwen4",
+        .key = @splat(0x22),
+        .narrow = .{ .scratch = 2 * MiB + 111, .host = 512 * 1024 },
+        .encode = .{ .scratch = 3 * MiB + 555, .host = 256 * 1024 },
+        .wide = &.{
+            .{ .rows = 512, .need = .{ .scratch = 8 * MiB + 333, .host = 1 * MiB } },
+            .{ .rows = 4096, .need = .{ .scratch = 32 * MiB + 444, .host = 2 * MiB } },
+        },
+    });
+    defer a.free(vis_bytes);
+    const vis_rel = try std.fmt.allocPrint(a, "{s}/vis{s}", .{ sub_vis, pipeline_manifest.envelope_suffix });
+    defer a.free(vis_rel);
+    try tmp_home.dir.writeFile(io, .{ .sub_path = vis_rel, .data = vis_bytes });
+
+    var r_vis_hit = try compute(a, io, pack_path, .{ .pack = pack_path, .vision_flag = true }, m_ultra);
+    defer r_vis_hit.deinit(a);
+    try testing.expect(r_vis_hit.fits);
+    try testing.expectEqual(ArenaSource.cached_plan_envelope, r_vis_hit.arena_source);
+    try testing.expect(r_vis_hit.vision_encode_covered_by_arena);
+    try testing.expect(r_vis_hit.vision_encode_bytes > 0 and r_vis_hit.vision_encode_bytes % page == 0);
+    var txt_vis: std.Io.Writer.Allocating = .init(a);
+    defer txt_vis.deinit();
+    try writeText(&r_vis_hit, &txt_vis.writer);
+    try testing.expect(std.mem.indexOf(u8, txt_vis.written(), "covered by shared wide arena") != null);
 }
