@@ -3,6 +3,7 @@ const std = @import("std");
 const test_note = @import("../test_note.zig");
 const model_mod = @import("../model.zig");
 const bills = @import("../bills.zig");
+const fixtures = @import("../bills_fixtures_test.zig");
 const glm5_generate = @import("glm5_generate.zig");
 const glm5_prefix = @import("glm5_prefix.zig");
 const glm_bill = @import("glm5_bill.zig");
@@ -13,7 +14,7 @@ test "GLM admission bills the checkpoints and assistant window a request keeps; 
     cfg.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
     cfg.dflash.capture_bytes_per_token = (5 * 4096 + 2 * 4096) * 2 + 5 * 8 * 128 * 4;
     const saved = .{ bills.launch_state.prefix_cache_capacity, bills.launch_state.ssm_checkpoint_stride, bills.launch_state.ssm_checkpoint_max };
-    const tiers = bills.TierGuard.pin(true, 0);
+    const tiers = fixtures.TierGuard.pin(true, 0);
     defer tiers.restore();
     defer {
         bills.launch_state.prefix_cache_capacity = saved[0];

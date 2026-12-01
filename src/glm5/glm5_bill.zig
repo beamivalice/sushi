@@ -4,7 +4,7 @@ const arch_config = @import("../arch/config.zig");
 const model_mod = @import("../model.zig");
 const fixtures = @import("../bills_fixtures_test.zig");
 const bills = @import("../bills.zig");
-const PinCfg = model_mod.ModelConfig;
+const PinCfg = fixtures.PinCfg;
 const fp8_block = @import("../fp8_block.zig");
 const glm5_generate = @import("glm5_generate.zig");
 const glm5_prefix = @import("glm5_prefix.zig");
@@ -251,7 +251,7 @@ test "a model whose SSD tier did not come up bills and budgets as with --prefix-
     const warm: bills.WarmPrefix = .{ .checkpoints = 4 };
 
     // RAM off: the SSD tier is the only retention, so with it GLM keeps checkpoints and without it none.
-    const tiers = bills.TierGuard.pin(false, 20 << 30);
+    const tiers = fixtures.TierGuard.pin(false, 20 << 30);
     defer tiers.restore();
     try t.expect(bills.diskTierOn(&glm));
     const with_tier = glmCommitStateBytes(&glm, 65536, warm, 8);
@@ -268,7 +268,7 @@ test "a model whose SSD tier did not come up bills and budgets as with --prefix-
     try t.expectEqual(off_flag[1], glmPrefixStateBytes(&glm, 65536, warm));
     try t.expectEqual(@as(u64, 0), off_flag[0]);
     // The RAM sizing no longer takes the SSD-first arm for this model either; the probe config is Qwen's.
-    if (!bills.archBuilt("qwen4")) return;
+    if (!fixtures.archBuilt("qwen4")) return;
     var cfg = fixtures.qwen4DeployedTestConfig();
     const saved_over = prefix_cache_mod.ssd_first_override;
     defer prefix_cache_mod.ssd_first_override = saved_over;
@@ -389,7 +389,7 @@ test "GLM SSD-only bills its checkpoints and window, no writer term (the shared 
 }
 
 test "bill pin: the checkpoint and thought-point terms" {
-    try bills.pinConfigs("checkpointTerms", &.{
+    try fixtures.pinConfigs("checkpointTerms", &.{
         115458048, 0, 0, 0, 0, 0, 0, 0,
         115458048, 115458048, 115458048, 0, 0, 0, 0, 0,
         0, 0, 115458048, 115458048, 346374144, 0, 0, 0,
@@ -416,16 +416,16 @@ test "bill pin: the checkpoint and thought-point terms" {
         0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0,
     }, struct {
-        fn run(c: *const PinCfg, g: *bills.PinGot) void {
+        fn run(c: *const PinCfg, g: *fixtures.PinGot) void {
             for ([_]u64{ 5000, 120_000 }) |seq| for ([_]u64{ 0, 3000 }) |matched| {
                 g.add(bills.retainedSsmCheckpointBytes(c, seq, matched, 2048));
                 g.add(bills.checkpointReserve(c, seq, 2048));
-                for (bills.pinWarms()) |w| {
+                for (fixtures.pinWarms()) |w| {
                     g.add(glmPrefixStateBytes(c, seq, w));
                     g.add(glmCommitStateBytes(c, seq, w, 8));
                 }
             };
-            for (bills.pinWarms()) |w| {
+            for (fixtures.pinWarms()) |w| {
                 g.add(bills.thoughtPointBytes(c, w));
                 g.add(glmThoughtPointBytes(c, w));
             }
@@ -435,14 +435,14 @@ test "bill pin: the checkpoint and thought-point terms" {
 }
 
 test "bill pin: the GLM terms" {
-    try bills.pinConfigsRagged("glmTerms", &.{
+    try fixtures.pinConfigsRagged("glmTerms", &.{
         1, 0, 0, 0, 0, 0, 0, 2,
         0, 0, 0, 0, 0, 0, 1, 0,
         0, 0, 0, 0, 0, 3251384576, 61636608, 1120247784,
         3250570240, 110297088, 1181447424, 2, 0, 0, 0, 0,
         0, 0,
     }, .{ 7, 7, 13, 7 }, struct {
-        fn run(c: *const PinCfg, g: *bills.PinGot) void {
+        fn run(c: *const PinCfg, g: *fixtures.PinGot) void {
             g.add(glmMlaLayersPending(c, 2));
             for ([_]u64{ 1, 5000 }) |rows| {
                 g.add(glmFp8DequantScratchBytes(c, rows, 2));
@@ -450,7 +450,7 @@ test "bill pin: the GLM terms" {
                 g.add(bills.dflashRequestBytes(c, rows));
             }
             if (arch_config.isOf(c, "glm5")) {
-                for (bills.pin_bits) |b| {
+                for (fixtures.pin_bits) |b| {
                     g.add(glm5TransientBytes(c, 5000, 2048, b));
                     g.add(glmCacheBytes(c, 5000, 4096, b));
                     g.add(dflashReserveBudget(c, 5000, 4096, b, 1 << 20));

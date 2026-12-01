@@ -4314,112 +4314,6 @@ pub fn getMetalBufferLimit() u64 {
     return mem * 75 / 100;
 }
 
-/// Pins the cache tiers a bill test is about. The defaults (no RAM tier, an SSD tier) bill differently:
-/// SSD-first stages the writer's flush and a ringed arch bills its restore's coexistence.
-pub const TierGuard = struct {
-    ram: bool,
-    disk: u64,
-
-    pub fn pin(ram: bool, disk: u64) TierGuard {
-        const saved: TierGuard = .{ .ram = launch_state.prefix_cache_ram_enabled, .disk = launch_state.prefix_cache_disk_bytes };
-        launch_state.prefix_cache_ram_enabled = ram;
-        launch_state.prefix_cache_disk_bytes = disk;
-        return saved;
-    }
-
-    pub fn restore(self: TierGuard) void {
-        launch_state.prefix_cache_ram_enabled = self.ram;
-        launch_state.prefix_cache_disk_bytes = self.disk;
-    }
-};
-
-/// The generic admission bill for `qwen4ExpOomConfig`, minus the live-memory read a unit test cannot make.
-pub fn oomBillFor(cfg: *const model_mod.ModelConfig, seq: u64, chunk: u64, terms: PrefillRequestTerms) u64 {
-    return prefillMemoryNeeded(seq, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.kvBytesPerToken(), cfg.head_dim, cfg.prefillScoreHeadDim(), cfg.hidden_size, prefillFfnWidth(cfg), 8, chunk, cfg.prefillAttnKeys(seq), prefillStreamBytesPerToken(cfg), prefillDequantWeightBytes(cfg), terms) +
-        qsaMaskBytes(cfg, @min(chunk, @max(seq, 1)), seq);
-}
-
-/// The widest width the adaptive chooser may take for a prompt on this config.
-pub fn adaptCapFor(cfg: *const model_mod.ModelConfig, seq: u64) u32 {
-    return widthForRung(cfg, seq, PREFILL_CHUNK_LADDER[0]);
-}
-
-/// The live 768k scenario's checkout inputs, as the SSD-first lookup's up-front take reads them.
-pub const CheckoutCase = struct {
-    ssd_first: bool = true,
-    move_enabled: bool = true,
-    pending_disk: bool = false,
-    entry_tokens: usize = 786_695,
-    shared: usize = 786_695,
-    has_slot: bool = true,
-
-    /// The WarmPrefix the scheduler builds, with `will_donate` from restore-move's own predicate.
-    pub fn warm(self: CheckoutCase, matched: u64, capacity: u64) WarmPrefix {
-        return .{
-            .matched_tokens = matched,
-            .capacity_tokens = capacity,
-            .will_donate = prefix_cache_mod.HotPrefixCache.upFrontTakeEligible(
-                self.ssd_first,
-                self.has_slot,
-                self.move_enabled,
-                self.pending_disk,
-                self.entry_tokens,
-                self.shared,
-            ),
-        };
-    }
-};
-
-pub const PinCfg = model_mod.ModelConfig;
-
-/// A test that parses an arch's config needs that arch in the build (`-Darchs`); without it the test skips.
-pub fn archBuilt(comptime name: []const u8) bool {
-    return @hasField(arch_registry.Tag, name);
-}
-
-pub const PinGot = struct {
-    buf: [2048]u64 = undefined,
-    n: usize = 0,
-
-    pub fn add(self: *PinGot, v: anytype) void {
-        self.buf[self.n] = switch (@typeInfo(@TypeOf(v))) {
-            .bool => @intFromBool(v),
-            .@"enum" => @backingInt(v),
-            .optional => if (v) |x| @as(u64, @intCast(x)) else 0,
-            else => @intCast(v),
-        };
-        self.n += 1;
-    }
-
-    pub fn slice(self: *const PinGot) []const u64 {
-        return self.buf[0..self.n];
-    }
-};
-
-pub fn pinEq(comptime name: []const u8, want: []const u64, got: []const u64) !void {
-    std.testing.expectEqualSlices(u64, want, got) catch |err| {
-        std.debug.print("pin {s} moved\n", .{name});
-        return err;
-    };
-}
-
-pub const pinConfigs = fixtures.pinConfigs;
-pub const pinConfigsRagged = fixtures.pinConfigsRagged;
-pub const pinLoadConfigs = fixtures.pinLoadConfigs;
-
-pub const pin_bits = [_]u64{ 8, 16 };
-
-pub const pin_gib: u64 = 1 << 30;
-
-pub fn pinWarms() [4]WarmPrefix {
-    return .{
-        .{},
-        .{ .mtp_on = true },
-        .{ .matched_tokens = 50_000, .capacity_tokens = 60_000, .will_donate = true },
-        .{ .checkpoints = 4, .released = true, .thought = true, .mtp_on = true },
-    };
-}
-
 test "every enabled arch's bill is part of the build" {
     inline for (std.enums.values(arch_registry.Tag)) |tag| _ = arch_registry.Mod(tag).bill;
 }
@@ -4694,8 +4588,8 @@ test "Sushi quant memory production context CPU audit" {
 }
 
 test "Sushi quant memory rejects an oversized context with an exact maximum at KV8" {
-    if (!archBuilt("mimo2")) return error.SkipZigTest;
-    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     const saved_ctx = launch_state.server_config.max_context_size;
     defer launch_state.server_config.max_context_size = saved_ctx;
     const saved_mtp = launch_state.configured_mtp;
@@ -4780,7 +4674,7 @@ test "defaultPrefixCacheAsk: the machine's headroom still caps the defaulted ask
 }
 
 test "oneSessionEntryBytes: a ringed session is billed with its ring and every checkpoint an entry keeps" {
-    if (!archBuilt("mimo2")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
     var cfg = fixtures.mimoV2FlashBillConfig();
     const ctx: u64 = 454_656;
@@ -4794,7 +4688,7 @@ test "oneSessionEntryBytes: a ringed session is billed with its ring and every c
 }
 
 test "oneSessionFor: a full MiMo cache leaves a cold full-context prompt its bill at the pinned width" {
-    if (!archBuilt("mimo2")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
     attn_kernels.fused256_override = true;
     defer attn_kernels.fused256_override = null;
@@ -4971,7 +4865,7 @@ test "ssd budget parses GiB and admits against the wired limit" {
 }
 
 test "planHotCache: the budget is MONOTONE in the ask" {
-    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     // The defect: a bigger ask stepped the chunk down, shrank the reserve and bought MORE cache
     // (10GB -> 3873 MB, 24GB -> 5703 MB, same box).
     const t = std.testing;
@@ -4999,7 +4893,7 @@ test "planHotCache: the budget is MONOTONE in the ask" {
 }
 
 test "planHotCache: an out-of-the-box boot gets the whole remaining headroom, never the 1-byte floor" {
-    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     // One boot with no flags: `requested == 0` used to hand the sizer a zero reserve, so it took
     // a wide rung and the clamp returned its 1-byte floor.
     const t = std.testing;
@@ -5062,7 +4956,7 @@ test "the clamp's live inversion, as arithmetic" {
 }
 
 test "a given --prefill-chunk-max is the widest chunk a request may run, not a pin" {
-    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
     const GiB: u64 = 1 << 30;
     var cfg = fixtures.longCtxTestConfig();
@@ -5154,7 +5048,7 @@ test "an explicit --ctx-size keeps the load-time context byte-identical" {
 }
 
 test "prefillMemoryNeeded: the wider chunk bills every chunk-scaled term at the wider width" {
-    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
     const cfg = fixtures.qwen4RequestTestConfig();
     const kv_bits: u64 = 8;
@@ -5174,7 +5068,7 @@ test "prefillMemoryNeeded: the wider chunk bills every chunk-scaled term at the 
 }
 
 test "a given --prefill-chunk-max is the widest width a request may run, not a pin (MiMo)" {
-    if (!archBuilt("mimo2")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
     attn_kernels.fused256_override = true;
     defer attn_kernels.fused256_override = null;
@@ -5349,7 +5243,7 @@ test "safeAutoContext leaves headroom below the memory ceiling and rounds to 102
 }
 
 test "every served model advertises 93% of the memory ceiling, capped at its own maximum" {
-    if (!archBuilt("qwen4") or !archBuilt("mimo2") or !archBuilt("glm5")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4") or !fixtures.archBuilt("mimo2") or !fixtures.archBuilt("glm5")) return error.SkipZigTest;
     const t = testing;
     var qwen = try model_mod.parseConfigFromJson(t.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
     defer qwen.deinit(t.allocator);
@@ -5564,7 +5458,7 @@ test "auto-context never sizes past the ceiling as weights grow" {
 }
 
 test "expertPoolBytes: only DeepSeek-V4.1 takes a ledger pool, within the RAM-wide cap" {
-    if (!archBuilt("qwen4") or !archBuilt("mimo2") or !archBuilt("glm5") or !archBuilt("dsv41")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4") or !fixtures.archBuilt("mimo2") or !fixtures.archBuilt("glm5") or !fixtures.archBuilt("dsv41")) return error.SkipZigTest;
     const ds = model_mod.ModelConfig{ .model_type = "deepseek_v41" };
     try testing.expect(ds.expertPoolBytes() > 0);
     try testing.expect(ds.expertPoolBytes() <= mlxCacheLimitBytes(128 << 30));
@@ -6181,7 +6075,7 @@ test "prefillFfnWidth: a declared MoE width beats the struct default, which is o
 }
 
 test "the load-time bill prices the MTP head a served pack runs by default" {
-    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
     const saved_force = launch_state.server_config.default_force_mtp;
     defer launch_state.server_config.default_force_mtp = saved_force;
@@ -6205,7 +6099,7 @@ test "the load-time bill prices the MTP head a served pack runs by default" {
 }
 
 test "the load-time bill drops the MTP head when Qwen's default round is DFlash2" {
-    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
     const saved_force = launch_state.server_config.default_force_mtp;
     defer launch_state.server_config.default_force_mtp = saved_force;
@@ -6316,7 +6210,7 @@ test "resolvedContextForLoad: an auto boot bills the session it will serve, not 
 test "the published hot-cache budget is retired when the cache is dropped" {
     // The budget is per model, the global is process-wide.
     const t = std.testing;
-    const tiers = TierGuard.pin(true, 0);
+    const tiers = fixtures.TierGuard.pin(true, 0);
     defer tiers.restore();
     publishResolvedPrefixCacheMem(4096);
     try t.expectEqual(@as(u64, 4096), resolvedPrefixCacheMem());
@@ -6344,7 +6238,7 @@ test "pinnedResidentBytes names the entry a restore would share, and only that" 
 }
 
 test "prefillChunkCap: the chunk sizer's two long-context changes are qwen4_exp-only" {
-    if (!archBuilt("qwen4") or !archBuilt("glm5")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4") or !fixtures.archBuilt("glm5")) return error.SkipZigTest;
     // Both sizer changes (dropping the ask, the ctx bar) moved the prefill width on every arch;
     // the ungated arithmetic is the previous `resolvePrefillChunk`.
     const t = std.testing;
@@ -6379,7 +6273,7 @@ test "prefillChunkCap: the chunk sizer's two long-context changes are qwen4_exp-
 }
 
 test "prefillRequestTerms: a loaded DFlash2 assistant bills its window and chunk rows on qwen4 only" {
-    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
     var cfg = fixtures.qwen4ExpOomConfig();
     const seq: u64 = 200_000;
@@ -6399,7 +6293,7 @@ test "prefillRequestTerms: a loaded DFlash2 assistant bills its window and chunk
 }
 
 test "the 64 GB Sushi-STQ-2.75bpw recipe's bills at both GDN widths: 250000 context, kv8, MTP, 32000 new tokens" {
-    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
     const mb: u64 = 1024 * 1024;
     var cfg = try model_mod.parseConfigFromJson(t.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
@@ -6430,7 +6324,7 @@ test "the 64 GB Sushi-STQ-2.75bpw recipe's bills at both GDN widths: 250000 cont
 }
 
 test "an SSD tier bounds the checkpoints a Qwen prefill holds, at both GDN widths" {
-    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
     var cfg = try model_mod.parseConfigFromJson(t.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(t.allocator);
@@ -6447,13 +6341,13 @@ test "an SSD tier bounds the checkpoints a Qwen prefill holds, at both GDN width
         const per_cp = cfg.ssmCheckpointBytes();
         try t.expectEqual(if (f32_state) @as(u64, 115_458_048) else 58_834_944, per_cp);
 
-        const no_tier = TierGuard.pin(true, 0);
+        const no_tier = fixtures.TierGuard.pin(true, 0);
         try t.expectEqual(@as(u64, 16) * per_cp, retainedSsmCheckpointBytes(&cfg, seq, 0, 512));
         no_tier.restore();
 
         // A write-through prefill holds two states; one it cannot serve is thinned to two and holds a third
         // while one is captured: the bill covers the larger.
-        const ssd_only = TierGuard.pin(false, 20 << 30);
+        const ssd_only = fixtures.TierGuard.pin(false, 20 << 30);
         try t.expectEqual(@as(u64, 3) * per_cp, retainedSsmCheckpointBytes(&cfg, seq, 0, 512));
         // A prompt under one stride captures its prompt-end snapshot alone and bills just that.
         try t.expectEqual(per_cp, retainedSsmCheckpointBytes(&cfg, 300, 0, 512));
@@ -6461,28 +6355,28 @@ test "an SSD tier bounds the checkpoints a Qwen prefill holds, at both GDN width
         // is taken, and with it on every one stays in RAM.
         cfg.prefix_cache_disk_declined = true;
         try t.expectEqual(@as(u64, 0), retainedSsmCheckpointBytes(&cfg, seq, 0, 512));
-        const declined_with_ram = TierGuard.pin(true, 20 << 30);
+        const declined_with_ram = fixtures.TierGuard.pin(true, 20 << 30);
         try t.expectEqual(@as(u64, 16) * per_cp, retainedSsmCheckpointBytes(&cfg, seq, 0, 512));
         declined_with_ram.restore();
         cfg.prefix_cache_disk_declined = false;
         ssd_only.restore();
 
         // A RAM tier beside the SSD one keeps its entry's newest two out of the same states.
-        const both = TierGuard.pin(true, 20 << 30);
+        const both = fixtures.TierGuard.pin(true, 20 << 30);
         try t.expectEqual(@as(u64, 3) * per_cp, retainedSsmCheckpointBytes(&cfg, seq, 0, 512));
         both.restore();
     }
 }
 
 test "ctxSizingCacheReserve: the advertised context is unchanged on every other arch" {
-    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     // The constant changes the advertised `context_length` at every ask except the 2 GiB default,
     // and an agent CLI budgets against that number for a whole session.
     const t = std.testing;
     const GiB: u64 = 1 << 30;
     const saved = launch_state.prefix_cache_mem_bytes;
     defer launch_state.prefix_cache_mem_bytes = saved;
-    const tiers = TierGuard.pin(true, 0);
+    const tiers = fixtures.TierGuard.pin(true, 0);
     defer tiers.restore();
 
     var q4 = fixtures.longCtxTestConfig(); // declares qwen4_exp
@@ -6551,7 +6445,7 @@ test "the MLX buffer pool is inside `available` by construction, so a refusal ca
 }
 
 test "a MiMo slot bills the decode rebuilds the other rows of its batched decode hold" {
-    if (!archBuilt("mimo2")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
     var cfg = fixtures.mimoV2BillConfig();
     // One global layer's dense K/V below the packed arms' floor, for every other row of a full group.
@@ -6568,7 +6462,7 @@ test "a MiMo slot bills the decode rebuilds the other rows of its batched decode
 }
 
 test "the sliding ring is billed once per slot and staged per chunk token" {
-    if (!archBuilt("mimo2")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
     const cfg = fixtures.mimoV2BillConfig();
     // Once per slot, at the width the cache stores — the twin of the QSA ring,
@@ -6608,7 +6502,7 @@ test "the sliding ring is billed once per slot and staged per chunk token" {
 }
 
 test "a ringed arch's kv-quant dequant scratch is one layer's rebuild, not the model's" {
-    if (!archBuilt("mimo2")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
     const cfg = fixtures.mimoV2BillConfig();
     const seq: u64 = 512 * 1024;
@@ -6657,9 +6551,9 @@ test "a ringed arch's kv-quant dequant scratch is one layer's rebuild, not the m
 }
 
 test "a ringed arch reserves its KV capacity once and bills the ring it holds" {
-    if (!archBuilt("mimo2")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
-    const tiers = TierGuard.pin(true, 0);
+    const tiers = fixtures.TierGuard.pin(true, 0);
     defer tiers.restore();
     const cfg = fixtures.mimoV2BillConfig();
     const seq: u64 = 512 * 1024;
@@ -6704,7 +6598,7 @@ test "a ringed arch reserves its KV capacity once and bills the ring it holds" {
 }
 
 test "a prompt of several chunks under the long-prompt threshold reserves its own length (one grow, as a reserved cache takes), and is billed the cache its reply grows it to" {
-    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
     const cfg = fixtures.qwen4ExpOomConfig();
     try t.expect(cfg.reservesKvCapacity());
@@ -6721,9 +6615,9 @@ test "a prompt of several chunks under the long-prompt threshold reserves its ow
 }
 
 test "mimo_v2 prefill bill: fusing qk 192 drops the global and the band score sheets" {
-    if (!archBuilt("mimo2")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
-    const tiers = TierGuard.pin(true, 0);
+    const tiers = fixtures.TierGuard.pin(true, 0);
     defer tiers.restore();
     const cfg = fixtures.mimoV2BillConfig();
     const seq: u64 = 512 * 1024;
@@ -6756,7 +6650,7 @@ test "mimo_v2 prefill bill: fusing qk 192 drops the global and the band score sh
 }
 
 test "a trellis trunk's prefill bill carries one decoded bank pair from the decoded path's width, where the GPU serves it" {
-    if (!archBuilt("mimo2")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
     var plain = fixtures.mimoV2BillConfig();
     var stq = plain;
@@ -6774,7 +6668,7 @@ test "a trellis trunk's prefill bill carries one decoded bank pair from the deco
 }
 
 test "mimo_v2 prefill bill carries the FP8 trunk's dequant scratch past the GEMV width" {
-    if (!archBuilt("mimo2")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
     var cfg = fixtures.mimoV2BillConfig();
     cfg.intermediate_size = 1536;
@@ -6793,7 +6687,7 @@ test "mimo_v2 prefill bill carries the FP8 trunk's dequant scratch past the GEMV
 }
 
 test "mimo_v2 with an SSD tier bills a restored global layer beside its first grow" {
-    if (!archBuilt("mimo2")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     // An SSD restore installs each global layer at exactly the restored rows, and the first
     // append grows it while the restored buffer is still alive. MiMo's admission never sees
     // the restore, so with a disk tier it bills one eval window of that coexistence.
@@ -6814,7 +6708,7 @@ test "mimo_v2 with an SSD tier bills a restored global layer beside its first gr
 }
 
 test "mimo_v2 prefills at the widest width its request bill admits, not at the load-time pin" {
-    if (!archBuilt("mimo2")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
     attn_kernels.fused256_override = true;
     defer attn_kernels.fused256_override = null;
@@ -6852,7 +6746,7 @@ test "mimo_v2 prefills at the widest width its request bill admits, not at the l
 }
 
 test "mimo_v2: a 64k prompt keeps 2048 rows at every chunk where its box has room" {
-    if (!archBuilt("mimo2")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     // The per-chunk estimator once stepped a 64k MiMo prompt down to 512 on a box that had room.
     const t = std.testing;
     attn_kernels.fused256_override = true;
@@ -6875,7 +6769,7 @@ test "mimo_v2: a 64k prompt keeps 2048 rows at every chunk where its box has roo
 }
 
 test "the load line calls a per-request arch's pin the fallback, not the width it prefills at" {
-    if (!archBuilt("mimo2")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
     attn_kernels.fused256_override = true;
     defer attn_kernels.fused256_override = null;
@@ -6896,7 +6790,7 @@ test "the load line calls a per-request arch's pin the fallback, not the width i
 }
 
 test "mimo_v2 admission credits the hot cache: a gap the cache covers is an evict, not a refusal" {
-    if (!archBuilt("qwen4") or !archBuilt("mimo2")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4") or !fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
     const MB: u64 = 1024 * 1024;
     const cfg = fixtures.mimoV2FlashBillConfig();
@@ -6920,7 +6814,7 @@ test "mimo_v2 admission credits the hot cache: a gap the cache covers is an evic
 }
 
 test "mimo_v2 warm bill credits only the restored global rows, never the ring" {
-    if (!archBuilt("mimo2")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
     const cfg = fixtures.mimoV2FlashBillConfig();
     const kv_bits: u64 = 8;
@@ -6944,7 +6838,7 @@ test "mimo_v2 warm bill credits only the restored global rows, never the ring" {
 }
 
 test "mimo_v2 at 500k, kv8, chunk 2048: the fused sliding arm drops the band sheet but the widest composed width's" {
-    if (!archBuilt("mimo2")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
     const cfg = fixtures.mimoV2FlashBillConfig();
     const seq: u64 = 500_000;
@@ -6981,7 +6875,7 @@ test "mimo_v2 at 500k, kv8, chunk 2048: the fused sliding arm drops the band she
 }
 
 test "MiMo MTP state bill is constant and follows retained storage" {
-    if (!archBuilt("mimo2")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const t = std.testing;
     const saved = launch_state.server_config.default_force_mtp;
     defer launch_state.server_config.default_force_mtp = saved;
@@ -7028,7 +6922,7 @@ test "resolvedPrefixCacheMem: RAM-off bills zero despite a configured disk tier"
 }
 
 test "disabled prefix cache: sizing releases the cache reserve on every arch" {
-    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     const saved_capacity = launch_state.prefix_cache_capacity;
     const saved_ask = launch_state.prefix_cache_mem_bytes;
     defer launch_state.prefix_cache_capacity = saved_capacity;
@@ -7070,7 +6964,7 @@ test "disabled prefix cache: sizing releases the cache reserve on every arch" {
 }
 
 test "a Qwen request commits its whole cache at admission, as admission counts what it is still to grow; MiMo commits none" {
-    if (!archBuilt("qwen4") or !archBuilt("mimo2")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4") or !fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const cfg = fixtures.qwen4ExpOomConfig();
     const ctx = getEffectiveContextLength(&cfg);
     const chunk = chunkBoundsOf(&cfg).max;
@@ -7088,7 +6982,7 @@ test "a Qwen request commits its whole cache at admission, as admission counts w
 }
 
 test "GLM release defaults advertise the full context at the widest prefill chunk that keeps it" {
-    if (!archBuilt("glm5")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("glm5")) return error.SkipZigTest;
     var cfg = try fixtures.glmAssistantFixture();
     cfg.pinned_prefill_chunk = 0;
     const kv_bits: u64 = 8;
@@ -7118,7 +7012,7 @@ test "GLM release defaults advertise the full context at the widest prefill chun
 }
 
 test "GLM prefill chunk never widens past the width its numerics are built for" {
-    if (!archBuilt("glm5")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("glm5")) return error.SkipZigTest;
     var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
     const roomy: u64 = 1 << 40;
     for ([_]bool{ false, true }) |assistant| {
@@ -7128,7 +7022,7 @@ test "GLM prefill chunk never widens past the width its numerics are built for" 
 }
 
 test "GLM admission credits the hot cache, so an eviction lets a long prefill in" {
-    if (!archBuilt("glm5")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("glm5")) return error.SkipZigTest;
     const cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
     const gb: u64 = 1 << 30;
     const bill = creditedAdmissionBill(&cfg, 20 * gb, 19 * gb, 3 * gb / 2, 3 * gb / 2, 2048);
@@ -7151,52 +7045,52 @@ test "auto context on a room of about 1.8 GB neither advertises a few tokens nor
 }
 
 test "bill pin: kvBytesPerTokenAtBits" {
-    var got = PinGot{};
+    var got = fixtures.PinGot{};
     for ([_]u64{ 1, 98_304, 12_345_678 }) |dense| for ([_]u64{ 4, 6, 8, 16 }) |bits| got.add(kvBytesPerTokenAtBits(dense, bits));
-    try pinEq("kvBytesPerTokenAtBits", &.{
+    try fixtures.pinEq("kvBytesPerTokenAtBits", &.{
         0,       0,       0,       1,        27648, 39936, 52224, 98304,
         3472221, 5015431, 6558641, 12345678,
     }, got.slice());
 }
 
 test "bill pin: slotRingBytes" {
-    try pinConfigs("slotRingBytes", &.{ 98304, 98304, 207572352, 348541440, 147636736, 147636736, 6303744, 6303744 }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
-            for (pin_bits) |b| g.add(slotRingBytes(c, b));
+    try fixtures.pinConfigs("slotRingBytes", &.{ 98304, 98304, 207572352, 348541440, 147636736, 147636736, 6303744, 6303744 }, struct {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
+            for (fixtures.pin_bits) |b| g.add(slotRingBytes(c, b));
         }
     }.run);
 }
 
 test "bill pin: batchedDecodeRowsBytes" {
-    try pinConfigs("batchedDecodeRowsBytes", &.{ 0, 31449600, 0, 0 }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
+    try fixtures.pinConfigs("batchedDecodeRowsBytes", &.{ 0, 31449600, 0, 0 }, struct {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             g.add(batchedDecodeRowsBytes(c));
         }
     }.run);
 }
 
 test "bill pin: statePerTokenBilled" {
-    try pinConfigs("statePerTokenBilled", &.{ 2304, 0, 704, 0 }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
+    try fixtures.pinConfigs("statePerTokenBilled", &.{ 2304, 0, 704, 0 }, struct {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             g.add(statePerTokenBilled(c));
         }
     }.run);
 }
 
 test "bill pin: sessionBytesPerToken" {
-    try pinConfigs("sessionBytesPerToken", &.{ 17600, 29120, 12240, 23040, 6688, 11968, 890, 890 }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
-            for (pin_bits) |b| g.add(sessionBytesPerToken(c, b));
+    try fixtures.pinConfigs("sessionBytesPerToken", &.{ 17600, 29120, 12240, 23040, 6688, 11968, 890, 890 }, struct {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
+            for (fixtures.pin_bits) |b| g.add(sessionBytesPerToken(c, b));
         }
     }.run);
 }
 
 test "bill pin: the MTP head terms" {
-    try pinConfigs("mtpHead", &.{
+    try fixtures.pinConfigs("mtpHead", &.{
         2048, 8192, 192, 1, 0, 0, 0, 1,
         0,    0,    0,   0, 0, 0, 0, 0,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             g.add(mtpHeadKvBytesPerToken(c));
             g.add(mtpHeadQsaRingBytes(c));
             g.add(mtpHeadStateBytesPerToken(c));
@@ -7206,11 +7100,11 @@ test "bill pin: the MTP head terms" {
 }
 
 test "bill pin: prefillFfnWidth prefillStreamBytesPerToken prefillDequantWeightBytes" {
-    try pinConfigs("prefillWidths", &.{
+    try fixtures.pinConfigs("prefillWidths", &.{
         7040, 614400, 108134400, 16384, 812032, 0, 18432, 1032192,
         0,    15360,  0,         0,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             g.add(prefillFfnWidth(c));
             g.add(prefillStreamBytesPerToken(c));
             g.add(prefillDequantWeightBytes(c));
@@ -7219,7 +7113,7 @@ test "bill pin: prefillFfnWidth prefillStreamBytesPerToken prefillDequantWeightB
 }
 
 test "bill pin: prefillMemoryNeeded" {
-    try pinConfigs("prefillMemoryNeeded", &.{
+    try fixtures.pinConfigs("prefillMemoryNeeded", &.{
         1155274240, 945764388,  1167114240, 939458596,  1598768640, 1300559908, 1610608640, 1294254116,
         2457994240, 1846628388, 3286794240, 2635202596, 3989079040, 3071496228, 4817879040, 3860070436,
         1381541280, 1122682020, 1387361280, 1115656228, 2036788640, 1646879908, 2042608640, 1639854116,
@@ -7229,9 +7123,9 @@ test "bill pin: prefillMemoryNeeded" {
         1153777840, 938423268,  1144060340, 921015476,  1603518640, 1298215908, 1593801140, 1280808116,
         1901047840, 970991268,  1220822840, 982425476,  3316625440, 2103453348, 2636400440, 2114887556,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             const terms = PrefillRequestTerms{ .reserved_kv_bytes = 1 << 20, .state_bytes = 2 << 20, .checkpoint_bytes = 3 << 20, .shared_resident_bytes = 1 << 19, .grow_coexist_bytes = 5, .qsa_ring_bytes = 7, .mtp_head_kv_bytes = 11, .dflash_bytes = 13, .uplift_16ths = 16, .dequant_scratch_bytes = 17 << 20 };
-            for ([_]u64{ 1000, 70_000 }) |seq| for ([_]u64{ 512, 2048 }) |chunk| for (pin_bits) |b| {
+            for ([_]u64{ 1000, 70_000 }) |seq| for ([_]u64{ 512, 2048 }) |chunk| for (fixtures.pin_bits) |b| {
                 for ([_]PrefillRequestTerms{ .{}, terms }) |t|
                     g.add(prefillMemoryNeeded(seq, c.num_attention_heads, c.num_key_value_heads, c.kvBytesPerToken(), c.head_dim, c.prefillScoreHeadDim(), c.hidden_size, prefillFfnWidth(c), b, chunk, c.prefillAttnKeys(seq), prefillStreamBytesPerToken(c), prefillDequantWeightBytes(c), t));
             };
@@ -7240,14 +7134,14 @@ test "bill pin: prefillMemoryNeeded" {
 }
 
 test "bill pin: prefillTransientReserve and prefillTransientReserveAtKv" {
-    try pinConfigs("prefillTransientReserve", &.{
+    try fixtures.pinConfigs("prefillTransientReserve", &.{
         913670144,  2007965696, 3841163264,  5598519296,  912621568,  1751965696, 3832774656,  5342519296,
         1641361120, 1847799520, 6463500000,  6660108000,  1814295680, 1814295680, 6626604160,  6626604160,
         1637207552, 1701999104, 5399432704,  5462045184,  1635074560, 1747620352, 5397070336,  5505716736,
         1657405440, 1657405440, 10465443840, 10465443840, 1657405440, 1657405440, 10465443840, 10465443840,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
-            for (pin_bits) |b| for ([_]u64{ 512, 4096 }) |chunk| {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
+            for (fixtures.pin_bits) |b| for ([_]u64{ 512, 4096 }) |chunk| {
                 g.add(prefillTransientReserve(c, b, chunk));
                 g.add(prefillTransientReserveAtKv(c, b, chunk, 100_000));
             };
@@ -7256,7 +7150,7 @@ test "bill pin: prefillTransientReserve and prefillTransientReserveAtKv" {
 }
 
 test "bill pin: the per-forward scratch terms" {
-    try pinConfigs("scratchTerms", &.{
+    try fixtures.pinConfigs("scratchTerms", &.{
         0,         0,         0,         4231168, 350000,     0,         0,         0,
         143360000, 431128576, 0,         0,       0,          143360000, 813694976, 65536,
         0,         0,         167772160, 0,       1090560,    0,         0,         167772160,
@@ -7266,7 +7160,7 @@ test "bill pin: the per-forward scratch terms" {
         0,         0,         0,         0,       0,          0,         0,         0,
         0,         0,         0,         0,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for ([_]u64{ 1, 512, 4096 }) |fwd| {
                 g.add(slidingBandScoreBytes(c, fwd));
                 g.add(fp8DequantScratchBytes(c, fwd));
@@ -7279,19 +7173,19 @@ test "bill pin: the per-forward scratch terms" {
 }
 
 test "bill pin: prefillChunkCap" {
-    try pinConfigs("prefillChunkCap", &.{
+    try fixtures.pinConfigs("prefillChunkCap", &.{
         10737418240, 10737418240, 3221225472, 3221225472, 10737418240, 9663676416, 3221225472, 2147483648,
         10737418240, 9663676416,  3221225472, 2147483648, 10737418240, 9663676416, 3221225472, 2147483648,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
-            for ([_][2]u64{ .{ 100 * pin_gib, 60 * pin_gib }, .{ 32 * pin_gib, 20 * pin_gib } }) |m| for ([_]u64{ 0, 4 * pin_gib }) |ask|
-                g.add(prefillChunkCap(c, m[0], m[1], 2 * pin_gib, ask));
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
+            for ([_][2]u64{ .{ 100 * fixtures.pin_gib, 60 * fixtures.pin_gib }, .{ 32 * fixtures.pin_gib, 20 * fixtures.pin_gib } }) |m| for ([_]u64{ 0, 4 * fixtures.pin_gib }) |ask|
+                g.add(prefillChunkCap(c, m[0], m[1], 2 * fixtures.pin_gib, ask));
         }
     }.run);
 }
 
 test "bill pin: resolvePrefillChunk and billedPrefillChunk" {
-    try pinConfigs("resolvePrefillChunk", &.{
+    try fixtures.pinConfigs("resolvePrefillChunk", &.{
         8192, 8192, 1024, 8192, 8192, 1024, 2048, 2048,
         1024, 2048, 2048, 1024, 4096, 4096, 1024, 4096,
         4096, 1024, 1024, 1024, 1024, 1024, 1024, 1024,
@@ -7299,25 +7193,25 @@ test "bill pin: resolvePrefillChunk and billedPrefillChunk" {
         1024, 512,  512,  1024, 8192, 8192, 1024, 8192,
         8192, 1024, 2048, 2048, 1024, 2048, 2048, 1024,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
-            for ([_][2]u64{ .{ 100 * pin_gib, 60 * pin_gib }, .{ 32 * pin_gib, 20 * pin_gib } }) |m| for (pin_bits) |b| {
-                g.add(resolvePrefillChunk(c, b, m[0], m[1], 0, 2 * pin_gib));
-                g.add(billedPrefillChunk(c, b, m[0], m[1], 0, 2 * pin_gib, 0));
-                g.add(billedPrefillChunk(c, b, m[0], m[1], 0, 2 * pin_gib, 1024));
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
+            for ([_][2]u64{ .{ 100 * fixtures.pin_gib, 60 * fixtures.pin_gib }, .{ 32 * fixtures.pin_gib, 20 * fixtures.pin_gib } }) |m| for (fixtures.pin_bits) |b| {
+                g.add(resolvePrefillChunk(c, b, m[0], m[1], 0, 2 * fixtures.pin_gib));
+                g.add(billedPrefillChunk(c, b, m[0], m[1], 0, 2 * fixtures.pin_gib, 0));
+                g.add(billedPrefillChunk(c, b, m[0], m[1], 0, 2 * fixtures.pin_gib, 1024));
             };
         }
     }.run);
 }
 
 test "bill pin: contextNeutralChunk and advertisedContextAt" {
-    try pinConfigs("advertisedContextAt", &.{
+    try fixtures.pinConfigs("advertisedContextAt", &.{
         974848,  2048, 974848,  2048, 1048576, 2048, 1048576, 2048,
         1048576, 2048, 1048576, 2048, 1000000, 2048, 1000000, 2048,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for ([_]u64{ 512, 2048 }) |chunk| {
-                g.add(advertisedContextAt(c, 8, 100 * pin_gib, 60 * pin_gib, chunk));
-                g.add(contextNeutralChunk(c, 8, 100 * pin_gib, 60 * pin_gib, 2048));
+                g.add(advertisedContextAt(c, 8, 100 * fixtures.pin_gib, 60 * fixtures.pin_gib, chunk));
+                g.add(contextNeutralChunk(c, 8, 100 * fixtures.pin_gib, 60 * fixtures.pin_gib, 2048));
             }
         }
     }.run);
@@ -7327,9 +7221,9 @@ test "bill pin: sizerCtxKvBytes" {
     const saved = launch_state.server_config.max_context_size;
     defer launch_state.server_config.max_context_size = saved;
     launch_state.server_config.max_context_size = 100_000;
-    try pinConfigs("sizerCtxKvBytes", &.{ 1760098304, 2912098304, 1431572352, 2652541440, 816436736, 1344436736, 95303744, 95303744 }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
-            for (pin_bits) |b| g.add(sizerCtxKvBytes(c, b));
+    try fixtures.pinConfigs("sizerCtxKvBytes", &.{ 1760098304, 2912098304, 1431572352, 2652541440, 816436736, 1344436736, 95303744, 95303744 }, struct {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
+            for (fixtures.pin_bits) |b| g.add(sizerCtxKvBytes(c, b));
         }
     }.run);
 }
@@ -7338,18 +7232,18 @@ test "bill pin: sushiContextBytesAt and the max-context search" {
     const saved = launch_state.server_config.max_context_size;
     defer launch_state.server_config.max_context_size = saved;
     launch_state.server_config.max_context_size = 100_000;
-    try pinConfigs("maxSushiContext", &.{
+    try fixtures.pinConfigs("maxSushiContext", &.{
         4802232960, 512,     1048576,    1048576, 200000,  3669110880, 512,    1048576,
         1048576,    200000,  3049059800, 512,     1048576, 1048576,    200000, 3195170789,
         512,        1048576, 1048576,    200000,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             const at = sushiContextBytesAt(c, 100_000, 8);
             g.add(at.bytes);
             g.add(at.chunk);
-            g.add(maxSushiContextForBudget(c, 8, 40 * pin_gib));
-            g.add(maxSushiContextAtWidth(c, 8, 40 * pin_gib, 1024, .{}));
-            g.add(maxSushiContextUpTo(c, 200_000, 16, 40 * pin_gib, null, .{ .mtp_on = true }));
+            g.add(maxSushiContextForBudget(c, 8, 40 * fixtures.pin_gib));
+            g.add(maxSushiContextAtWidth(c, 8, 40 * fixtures.pin_gib, 1024, .{}));
+            g.add(maxSushiContextUpTo(c, 200_000, 16, 40 * fixtures.pin_gib, null, .{ .mtp_on = true }));
         }
     }.run);
 }
@@ -7358,16 +7252,16 @@ test "bill pin: loadServingBill" {
     const saved = launch_state.server_config.max_context_size;
     defer launch_state.server_config.max_context_size = saved;
     launch_state.server_config.max_context_size = 100_000;
-    try pinConfigsRagged("loadServingBill", &.{
+    try fixtures.pinConfigsRagged("loadServingBill", &.{
         0, 1,      100000,     4802232960, 1048576, 8,   512, 0,
         1, 100000, 3937546336, 1048576,    8,       512, 0,   0,
         0, 0,
     }, .{ 7, 7, 2, 2 }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             var exl3 = c.*;
             exl3.expert_layout = .exl3_k4;
-            for ([_]*const PinCfg{ c, &exl3 }) |cfg| {
-                const bill = loadServingBill(cfg, 40 * pin_gib);
+            for ([_]*const fixtures.PinCfg{ c, &exl3 }) |cfg| {
+                const bill = loadServingBill(cfg, 40 * fixtures.pin_gib);
                 g.add(bill != null);
                 if (bill) |b| {
                     g.add(b.requested_context);
@@ -7382,12 +7276,12 @@ test "bill pin: loadServingBill" {
 }
 
 test "bill pin: memoryContextAt and memoryContextAtChunk" {
-    try pinConfigs("memoryContextAt", &.{
+    try fixtures.pinConfigs("memoryContextAt", &.{
         1048576, 1048576, 439808, 439808,  2051901, 2159911, 479887,  587897,
         3799051, 3953345, 922039, 1076334, 1076224, 1076224, 1076224, 1076224,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
-            for ([_][2]u64{ .{ 100 * pin_gib, 60 * pin_gib }, .{ 32 * pin_gib, 20 * pin_gib } }) |m| {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
+            for ([_][2]u64{ .{ 100 * fixtures.pin_gib, 60 * fixtures.pin_gib }, .{ 32 * fixtures.pin_gib, 20 * fixtures.pin_gib } }) |m| {
                 g.add(memoryContextAt(c, m[0], m[1]));
                 g.add(memoryContextAtChunk(c, 8, m[0], m[1], 512));
             }
@@ -7396,7 +7290,7 @@ test "bill pin: memoryContextAt and memoryContextAtChunk" {
 }
 
 test "bill pin: the cache reserve and the context margins" {
-    try pinConfigs("ctxReserve", &.{
+    try fixtures.pinConfigs("ctxReserve", &.{
         0,         2147483648, 536870912, 0,          930,       930,        930,       185344,
         185344,    185344,     1048576,   2789376,    1048576,   1024,       0,         2147483648,
         536870912, 0,          930,       930,        930,       185344,     185344,    185344,
@@ -7405,10 +7299,10 @@ test "bill pin: the cache reserve and the context margins" {
         1048576,   1024,       0,         2147483648, 536870912, 0,          930,       930,
         930,       185344,     185344,    185344,     1048576,   2789376,    1000000,   1076224,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             g.add(ctxSizingCacheReserve(c));
-            g.add(ctxCacheShare(100 * pin_gib, 60 * pin_gib, 2 * pin_gib));
-            g.add(ctxCacheShare(100 * pin_gib, 99 * pin_gib, 2 * pin_gib));
+            g.add(ctxCacheShare(100 * fixtures.pin_gib, 60 * fixtures.pin_gib, 2 * fixtures.pin_gib));
+            g.add(ctxCacheShare(100 * fixtures.pin_gib, 99 * fixtures.pin_gib, 2 * fixtures.pin_gib));
             g.add(billedAutoContext(c));
             for ([_]u32{ 1000, 200_000, 3_000_000 }) |m| {
                 g.add(billedAdvertisedContext(c, m));
@@ -7421,34 +7315,34 @@ test "bill pin: the cache reserve and the context margins" {
 }
 
 test "bill pin: contextForBudget and safeContextForBudget" {
-    var got = PinGot{};
-    for ([_]u64{ 0, 1 << 20 }) |per_tok| for ([_]u64{ 0, 2 * pin_gib }) |reserve| {
-        got.add(contextForBudget(100 * pin_gib, 60 * pin_gib, reserve, per_tok));
-        got.add(safeContextForBudget(100 * pin_gib, 60 * pin_gib, reserve, per_tok, 131_072));
-        got.add(safeContextForBudget(100 * pin_gib, 99 * pin_gib, reserve, per_tok, 0));
+    var got = fixtures.PinGot{};
+    for ([_]u64{ 0, 1 << 20 }) |per_tok| for ([_]u64{ 0, 2 * fixtures.pin_gib }) |reserve| {
+        got.add(contextForBudget(100 * fixtures.pin_gib, 60 * fixtures.pin_gib, reserve, per_tok));
+        got.add(safeContextForBudget(100 * fixtures.pin_gib, 60 * fixtures.pin_gib, reserve, per_tok, 131_072));
+        got.add(safeContextForBudget(100 * fixtures.pin_gib, 99 * fixtures.pin_gib, reserve, per_tok, 0));
     };
-    try pinEq("safeContextForBudget", &.{
+    try fixtures.pinEq("safeContextForBudget", &.{
         0,    1024,  1024,  0,    1024, 1024, 26214, 26214,
         1024, 24903, 24903, 1024,
     }, got.slice());
 }
 
 test "bill pin: clampedPrefixCacheMem and ssdFirstPrefixCacheMem" {
-    var got = PinGot{};
-    for ([_]u64{ 0, 2 * pin_gib, 80 * pin_gib }) |req| {
-        got.add(clampedPrefixCacheMem(req, 100 * pin_gib, 60 * pin_gib, 4 * pin_gib, pin_gib));
-        got.add(clampedPrefixCacheMem(req, 60 * pin_gib, 60 * pin_gib, 4 * pin_gib, pin_gib));
-        got.add(ssdFirstPrefixCacheMem(req, 100 * pin_gib, 60 * pin_gib, 4 * pin_gib, pin_gib));
-        got.add(ssdFirstPrefixCacheMem(req, 60 * pin_gib, 60 * pin_gib, 4 * pin_gib, pin_gib));
+    var got = fixtures.PinGot{};
+    for ([_]u64{ 0, 2 * fixtures.pin_gib, 80 * fixtures.pin_gib }) |req| {
+        got.add(clampedPrefixCacheMem(req, 100 * fixtures.pin_gib, 60 * fixtures.pin_gib, 4 * fixtures.pin_gib, fixtures.pin_gib));
+        got.add(clampedPrefixCacheMem(req, 60 * fixtures.pin_gib, 60 * fixtures.pin_gib, 4 * fixtures.pin_gib, fixtures.pin_gib));
+        got.add(ssdFirstPrefixCacheMem(req, 100 * fixtures.pin_gib, 60 * fixtures.pin_gib, 4 * fixtures.pin_gib, fixtures.pin_gib));
+        got.add(ssdFirstPrefixCacheMem(req, 60 * fixtures.pin_gib, 60 * fixtures.pin_gib, 4 * fixtures.pin_gib, fixtures.pin_gib));
     }
-    try pinEq("clampedPrefixCacheMem", &.{
+    try fixtures.pinEq("clampedPrefixCacheMem", &.{
         37580963840, 1, 4294967296,  4294967296, 2147483648, 1, 6442450944, 4294967296,
         37580963840, 1, 41875931136, 4294967296,
     }, got.slice());
 }
 
 test "bill pin: planHotCache" {
-    try pinConfigs("planHotCache", &.{
+    try fixtures.pinConfigs("planHotCache", &.{
         8192,        512,         913670144,  1760098304, 40275904512, 1024,        512,        913670144,
         1760098304,  40275904512, 8192,       512,        913670144,   1760098304,  2147483648, 1024,
         512,         913670144,   1760098304, 2147483648, 4096,        512,         1641361120, 1431572352,
@@ -7460,9 +7354,9 @@ test "bill pin: planHotCache" {
         41196963776, 1024,        512,        1657405440, 95303744,    41196963776, 8192,       512,
         1657405440,  95303744,    2147483648, 1024,       512,         1657405440,  95303744,   2147483648,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
-            for ([_]u64{ 0, 2 * pin_gib }) |req| for ([_]u32{ 0, 1024 }) |over| {
-                const p = planHotCache(c, 8, 100 * pin_gib, 60 * pin_gib, 100_000, 0, req, over);
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
+            for ([_]u64{ 0, 2 * fixtures.pin_gib }) |req| for ([_]u32{ 0, 1024 }) |over| {
+                const p = planHotCache(c, 8, 100 * fixtures.pin_gib, 60 * fixtures.pin_gib, 100_000, 0, req, over);
                 g.add(p.chunk);
                 g.add(p.reserve_chunk);
                 g.add(p.reserve);
@@ -7474,23 +7368,23 @@ test "bill pin: planHotCache" {
 }
 
 test "bill pin: resolvedContextForLoad" {
-    var got = PinGot{};
-    got.add(resolvedContextForLoad(50_000, 0, 100 * pin_gib, 60 * pin_gib, pin_gib, pin_gib, 1 << 20, 262_144, 0));
-    got.add(resolvedContextForLoad(0, 40_000, 100 * pin_gib, 60 * pin_gib, pin_gib, pin_gib, 1 << 20, 262_144, 0));
-    got.add(resolvedContextForLoad(0, 0, 100 * pin_gib, 60 * pin_gib, pin_gib, pin_gib, 1 << 20, 262_144, 0));
-    got.add(resolvedContextForLoad(0, 0, 100 * pin_gib, 60 * pin_gib, pin_gib, pin_gib, 1 << 20, 16_000, 20_000));
-    got.add(resolvedContextForLoad(0, 0, 100 * pin_gib, 60 * pin_gib, pin_gib, pin_gib, 0, 262_144, 0));
-    try pinEq("resolvedContextForLoad", &.{ 50000, 40000, 22528, 20000, 952 }, got.slice());
+    var got = fixtures.PinGot{};
+    got.add(resolvedContextForLoad(50_000, 0, 100 * fixtures.pin_gib, 60 * fixtures.pin_gib, fixtures.pin_gib, fixtures.pin_gib, 1 << 20, 262_144, 0));
+    got.add(resolvedContextForLoad(0, 40_000, 100 * fixtures.pin_gib, 60 * fixtures.pin_gib, fixtures.pin_gib, fixtures.pin_gib, 1 << 20, 262_144, 0));
+    got.add(resolvedContextForLoad(0, 0, 100 * fixtures.pin_gib, 60 * fixtures.pin_gib, fixtures.pin_gib, fixtures.pin_gib, 1 << 20, 262_144, 0));
+    got.add(resolvedContextForLoad(0, 0, 100 * fixtures.pin_gib, 60 * fixtures.pin_gib, fixtures.pin_gib, fixtures.pin_gib, 1 << 20, 16_000, 20_000));
+    got.add(resolvedContextForLoad(0, 0, 100 * fixtures.pin_gib, 60 * fixtures.pin_gib, fixtures.pin_gib, fixtures.pin_gib, 0, 262_144, 0));
+    try fixtures.pinEq("resolvedContextForLoad", &.{ 50000, 40000, 22528, 20000, 952 }, got.slice());
 }
 
 test "bill pin: clampReserveWidth and perRequestFloorWidth" {
-    try pinConfigs("clampReserveWidth", &.{
+    try fixtures.pinConfigs("clampReserveWidth", &.{
         512, 512, 4096, 512,
         512, 512, 2048, 512,
         512, 512, 2048, 512,
         512, 512, 8192, 512,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             g.add(clampReserveWidth(c, 2048));
             g.add(perRequestFloorWidth(c));
             g.add(ladderTop(c));
@@ -7500,7 +7394,7 @@ test "bill pin: clampReserveWidth and perRequestFloorWidth" {
 }
 
 test "bill pin: the unnamed hot-cache ask" {
-    try pinConfigs("defaultPrefixCacheAsk", &.{
+    try fixtures.pinConfigs("defaultPrefixCacheAsk", &.{
         0,          0,          0,          0,          3221225472, 3221225472, 2147483648, 2147483648,
         5368709120, 5368709120, 5368709120, 5368709120, 0,          0,          0,          0,
         3221225472, 3221225472, 2147483648, 2147483648, 5368709120, 5368709120, 5368709120, 5368709120,
@@ -7508,24 +7402,24 @@ test "bill pin: the unnamed hot-cache ask" {
         5368709120, 5368709120, 5368709120, 5368709120, 0,          0,          0,          0,
         3221225472, 3221225472, 2147483648, 2147483648, 5368709120, 5368709120, 5368709120, 5368709120,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
-            for ([_]u64{ 0, launch_state.PREFIX_CACHE_MEM_DEFAULT, 5 * pin_gib }) |req| for ([_]bool{ false, true }) |explicit| {
-                g.add(defaultPrefixCacheAsk(req, explicit, 3 * pin_gib));
-                g.add(defaultPrefixCacheAskFor(c, req, explicit, 3 * pin_gib));
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
+            for ([_]u64{ 0, launch_state.PREFIX_CACHE_MEM_DEFAULT, 5 * fixtures.pin_gib }) |req| for ([_]bool{ false, true }) |explicit| {
+                g.add(defaultPrefixCacheAsk(req, explicit, 3 * fixtures.pin_gib));
+                g.add(defaultPrefixCacheAskFor(c, req, explicit, 3 * fixtures.pin_gib));
             };
         }
     }.run);
 }
 
 test "bill pin: oneSessionEntryBytes and oneSessionFor" {
-    try pinConfigs("oneSession", &.{
+    try fixtures.pinConfigs("oneSession", &.{
         2250651648,  2250651648, 36432432640, 5443498496, 1073741824,  2250651648, 1526246400,  1526246400,
         37433413536, 4442517600, 1073741824,  1526246400, 2052183552,  2052183552, 38071504936, 3804426200,
         1073741824,  2052183552, 96290880,    96290880,   37265182747, 4610748389, 1073741824,  96290880,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             g.add(oneSessionEntryBytes(c, 8, 100_000, 1024));
-            const one = oneSessionFor(c, 8, 100 * pin_gib, 60 * pin_gib, pin_gib, 100_000, 1024);
+            const one = oneSessionFor(c, 8, 100 * fixtures.pin_gib, 60 * fixtures.pin_gib, fixtures.pin_gib, 100_000, 1024);
             g.add(one.session);
             g.add(one.room);
             g.add(one.bill);
@@ -7536,21 +7430,21 @@ test "bill pin: oneSessionEntryBytes and oneSessionFor" {
 }
 
 test "bill pin: diskBytesPerToken" {
-    try pinConfigs("diskBytesPerToken", &.{ 30030, 41550, 12240, 23040, 24708, 29988, 1660, 1660 }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
-            for (pin_bits) |b| g.add(diskBytesPerToken(c, b));
+    try fixtures.pinConfigs("diskBytesPerToken", &.{ 30030, 41550, 12240, 23040, 24708, 29988, 1660, 1660 }, struct {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
+            for (fixtures.pin_bits) |b| g.add(diskBytesPerToken(c, b));
         }
     }.run);
 }
 
 test "bill pin: reservedCacheTokens" {
-    var got = PinGot{};
+    var got = fixtures.PinGot{};
     for ([_]u64{ 100, 5000, 200_000 }) |seq| for ([_]u64{ 0, 4096 }) |max| got.add(reservedCacheTokens(seq, max, 2048, 262_144));
-    try pinEq("reservedCacheTokens", &.{ 0, 0, 0, 0, 202048, 206144 }, got.slice());
+    try fixtures.pinEq("reservedCacheTokens", &.{ 0, 0, 0, 0, 202048, 206144 }, got.slice());
 }
 
 test "bill pin: prefillRequestTerms" {
-    try pinConfigs("prefillRequestTerms", &.{
+    try fixtures.pinConfigs("prefillRequestTerms", &.{
         53790720,  11796480,  115458048, 0,         0,         98304,     0,         0,
         16,        2048000,   53790720,  12779520,  115458048, 0,         0,         106496,
         10485760,  0,         16,        2048000,   53790720,  11796480,  0,         66846720,
@@ -7632,8 +7526,8 @@ test "bill pin: prefillRequestTerms" {
         0,         0,         0,         0,         20,        0,         0,         0,
         0,         0,         0,         0,         0,         0,         20,        0,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
-            for ([_]u64{ 1000, 100_000 }) |seq| for (pin_bits) |b| for (pinWarms()) |w| {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
+            for ([_]u64{ 1000, 100_000 }) |seq| for (fixtures.pin_bits) |b| for (fixtures.pinWarms()) |w| {
                 const t = prefillRequestTerms(c, seq, 4096, b, 2048, w);
                 g.add(t.reserved_kv_bytes);
                 g.add(t.state_bytes);
@@ -7651,15 +7545,15 @@ test "bill pin: prefillRequestTerms" {
 }
 
 test "bill pin: growCoexistBytes and the eval-window terms" {
-    try pinConfigs("growCoexist", &.{
+    try fixtures.pinConfigs("growCoexist", &.{
         0,          0,          491520000,  0,         409600000,  4915200000, 1,          16,
         20,         1092266666, 1092266666, 655360000, 1092266666, 546133333,  4915199997, 1,
         20,         20,         0,          0,         536203636,  0,          446836363,  4915199993,
         1,          20,         20,         0,         0,          491520000,  0,          409600000,
         4915200000, 4,          20,         20,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
-            for (pinWarms()) |w| g.add(growCoexistBytes(c, w, 100_000, 120_000, 98_304));
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
+            for (fixtures.pinWarms()) |w| g.add(growCoexistBytes(c, w, 100_000, 120_000, 98_304));
             g.add(oldBuffersInEvalWindow(c, 50_000, 2048, 98_304));
             g.add(oldBuffersInEvalWindow(c, 50_000, 1, 98_304));
             g.add(attnLayersPerEvalWindow(c, 4));
@@ -7670,7 +7564,7 @@ test "bill pin: growCoexistBytes and the eval-window terms" {
 }
 
 test "bill pin: prefillNeededAtChunk" {
-    try pinConfigs("prefillNeededAtChunk", &.{
+    try fixtures.pinConfigs("prefillNeededAtChunk", &.{
         1158641464, 1170118456, 929714176,  1285576504, 1473158464, 1484635456, 1290853696, 1600093504,
         1215575864, 1227052856, 927666176,  1342510904, 1530092864, 1541569856, 1288805696, 1657027904,
         4598979200, 4892344960, 3701379200, 5036667520, 6443059712, 6740603392, 5545459712, 6884925952,
@@ -7688,16 +7582,16 @@ test "bill pin: prefillNeededAtChunk" {
         3199727589, 3199727589, 3199727589, 3199727589, 7446460389, 7446460389, 7446460389, 7446460389,
         3199727589, 3199727589, 3199727589, 3199727589, 7446460389, 7446460389, 7446460389, 7446460389,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
-            for ([_]u64{ 1000, 100_000 }) |seq| for (pin_bits) |b| for ([_]u64{ 512, 2048 }) |chunk| for (pinWarms()) |w|
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
+            for ([_]u64{ 1000, 100_000 }) |seq| for (fixtures.pin_bits) |b| for ([_]u64{ 512, 2048 }) |chunk| for (fixtures.pinWarms()) |w|
                 g.add(prefillNeededAtChunk(c, seq, 4096, b, chunk, w));
         }
     }.run);
 }
 
 test "bill pin: defaultRequestBill" {
-    try pinConfigs("defaultRequestBill", &.{ 546347013, 1625568640, 1037824640, 3974850117 }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
+    try fixtures.pinConfigs("defaultRequestBill", &.{ 546347013, 1625568640, 1037824640, 3974850117 }, struct {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             g.add(defaultRequestBill(c));
         }
     }.run);
@@ -7740,7 +7634,7 @@ test "bill: a checkpoint's pooled-bank copy is priced at any row count the max-c
 }
 
 test "bill: commitTrimBytesForHold prices MTP head QSA serially with trunk QSA handoff" {
-    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     var cfg = fixtures.qwen4ExpLive364kConfig();
     cooler_side.forTest(&cfg, true);
     cfg.expert_layout = .exl3_k4;
@@ -7786,7 +7680,7 @@ test "bill: commitTrimBytesForHold prices MTP head QSA serially with trunk QSA h
 
     // An arch with trunk QSA history (`qsaHistoryBytesPerToken() > 0`) but no MTP head QSA
     // must not bill a phantom head QSA bank even when `head_init` is true.
-    if (archBuilt("glm5")) {
+    if (fixtures.archBuilt("glm5")) {
         var fx = try fixtures.PinFx.init();
         defer fx.deinit();
         var glm = fx.glm;
@@ -7801,7 +7695,7 @@ test "bill: commitTrimBytesForHold prices MTP head QSA serially with trunk QSA h
 }
 
 test "bill pin: chooseRequestPrefillChunk and requestPrefillPick" {
-    try pinConfigs("chooseRequestPrefillChunk", &.{
+    try fixtures.pinConfigs("chooseRequestPrefillChunk", &.{
         4096, 4096, 4096, 2048,
         4096, 4096, 4096, 2048,
         1024, 1024, 1024, 2048,
@@ -7819,8 +7713,8 @@ test "bill pin: chooseRequestPrefillChunk and requestPrefillPick" {
         1024, 1024, 1024, 2048,
         8192, 8192, 8192, 2048,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
-            for ([_]u64{ 1000, 100_000 }) |seq| for ([_]u64{ 6 * pin_gib, 40 * pin_gib }) |avail| {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
+            for ([_]u64{ 1000, 100_000 }) |seq| for ([_]u64{ 6 * fixtures.pin_gib, 40 * fixtures.pin_gib }) |avail| {
                 g.add(chooseRequestPrefillChunk(c, seq, 4096, 8, avail, 2048, .{}));
                 g.add(chooseRequestPrefillChunk(c, seq, 4096, 8, avail, 2048, .{ .mtp_on = true }));
                 g.add(requestPrefillPick(c, seq, 4096, 8, avail, false, .{}));
@@ -7831,7 +7725,7 @@ test "bill pin: chooseRequestPrefillChunk and requestPrefillPick" {
 }
 
 test "bill pin: rungWidth" {
-    try pinConfigs("rungWidth", &.{
+    try fixtures.pinConfigs("rungWidth", &.{
         4096, 4096, 512,
         8192, 4096, 512,
         4096, 4096, 512,
@@ -7873,7 +7767,7 @@ test "bill pin: rungWidth" {
         512,  8192, 512,
         512,  8192, 512,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for (PREFILL_CHUNK_LADDER) |rung| for ([_]bool{ false, true }) |gated| {
                 g.add(rungWidth(c, 100_000, rung, gated));
                 g.add(chunkBoundsOf(c).max);
@@ -7884,7 +7778,7 @@ test "bill pin: rungWidth" {
 }
 
 test "bill pin: prefillChunkCost and the adaptive width" {
-    try pinConfigs("adaptivePrefillWidth", &.{
+    try fixtures.pinConfigs("adaptivePrefillWidth", &.{
         2015830016, 5661433856, 512,  512,  0,          1,           512,  512,
         0,          1,          512,  1024, 0,          0,           2048, 2048,
         0,          0,          512,  1024, 0,          0,           2048, 4096,
@@ -7900,9 +7794,9 @@ test "bill pin: prefillChunkCost and the adaptive width" {
         0,          0,          2048, 2048, 0,          0,           512,  1024,
         0,          0,          2048, 4096, 0,          0,           1,    1,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for ([_]u64{ 512, 4096 }) |width| g.add(prefillChunkCost(c, 8, width, 100_000, .{}));
-            for ([_]u64{ pin_gib, 6 * pin_gib, 40 * pin_gib }) |headroom| for ([_]u32{ 512, 2048 }) |current| {
+            for ([_]u64{ fixtures.pin_gib, 6 * fixtures.pin_gib, 40 * fixtures.pin_gib }) |headroom| for ([_]u32{ 512, 2048 }) |current| {
                 var st = mtp_plan.AdaptiveWidthState{};
                 g.add(adaptivePrefillWidth(c, 8, 100_000, headroom, current, 8192, &st));
                 g.add(adaptivePrefillWidth(c, 8, 100_000, headroom, current, 8192, &st));
@@ -7916,16 +7810,16 @@ test "bill pin: prefillChunkCost and the adaptive width" {
 }
 
 test "bill pin: admissionAvailable and prefillHeadroomFrom" {
-    var got = PinGot{};
-    got.add(admissionAvailable(100 * pin_gib, 60 * pin_gib));
-    got.add(admissionAvailable(60 * pin_gib, 100 * pin_gib));
-    got.add(prefillHeadroomFrom(100 * pin_gib, 60 * pin_gib, pin_gib));
-    got.add(prefillHeadroomFrom(60 * pin_gib, 60 * pin_gib, pin_gib));
-    try pinEq("admissionAvailable", &.{ 42949672960, 0, 41875931136, 0 }, got.slice());
+    var got = fixtures.PinGot{};
+    got.add(admissionAvailable(100 * fixtures.pin_gib, 60 * fixtures.pin_gib));
+    got.add(admissionAvailable(60 * fixtures.pin_gib, 100 * fixtures.pin_gib));
+    got.add(prefillHeadroomFrom(100 * fixtures.pin_gib, 60 * fixtures.pin_gib, fixtures.pin_gib));
+    got.add(prefillHeadroomFrom(60 * fixtures.pin_gib, 60 * fixtures.pin_gib, fixtures.pin_gib));
+    try fixtures.pinEq("admissionAvailable", &.{ 42949672960, 0, 41875931136, 0 }, got.slice());
 }
 
 test "bill pin: creditedAdmissionBill and its verdict" {
-    try pinConfigs("creditedAdmissionBill", &.{
+    try fixtures.pinConfigs("creditedAdmissionBill", &.{
         10737418240, 12884901888, 5368709120,  3221225472,  1024,        1,           1,           0,
         2147483648,  12884901888, 10737418240, 5368709120,  3221225472,  1024,        0,           1,
         1,           2147483648,  12884901888, 11811160064, 5368709120,  3221225472,  1024,        0,
@@ -7941,9 +7835,9 @@ test "bill pin: creditedAdmissionBill and its verdict" {
         0,           1024,        0,           0,           2,           0,           12884901888, 11811160064,
         0,           0,           1024,        0,           0,           2,           0,           0,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
-            for ([_][2]u64{ .{ 10 * pin_gib, 12 * pin_gib }, .{ 12 * pin_gib, 10 * pin_gib }, .{ 12 * pin_gib, 11 * pin_gib } }) |m| {
-                const bill = creditedAdmissionBill(c, m[0], m[1], 5 * pin_gib, 3 * pin_gib, 1024);
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
+            for ([_][2]u64{ .{ 10 * fixtures.pin_gib, 12 * fixtures.pin_gib }, .{ 12 * fixtures.pin_gib, 10 * fixtures.pin_gib }, .{ 12 * fixtures.pin_gib, 11 * fixtures.pin_gib } }) |m| {
+                const bill = creditedAdmissionBill(c, m[0], m[1], 5 * fixtures.pin_gib, 3 * fixtures.pin_gib, 1024);
                 g.add(bill.needed);
                 g.add(bill.available);
                 g.add(bill.evictable);
@@ -7960,9 +7854,9 @@ test "bill pin: creditedAdmissionBill and its verdict" {
 }
 
 test "bill pin: admissionLogLevel" {
-    var got = PinGot{};
+    var got = fixtures.PinGot{};
     for ([_]bool{ false, true }) |first| for ([_]u64{ 5, 9, 10 }) |needed| got.add(admissionLogLevel(needed, 10, first));
-    try pinEq("admissionLogLevel", &.{ 3, 3, 2, 2, 2, 2 }, got.slice());
+    try fixtures.pinEq("admissionLogLevel", &.{ 3, 3, 2, 2, 2, 2 }, got.slice());
 }
 
 test "bill pin: the refusal sentences" {
@@ -8015,16 +7909,16 @@ test "bill pin: requestContextRefusal" {
     const saved = launch_state.server_config.max_context_size;
     defer launch_state.server_config.max_context_size = saved;
     launch_state.server_config.max_context_size = 100_000;
-    try pinConfigsRagged("requestContextRefusal", &.{
+    try fixtures.pinConfigsRagged("requestContextRefusal", &.{
         1,           94096,       100000,      32212254720, 22548578304, 8,    1024,  1,
         94096,       100000,      32212254720, 22548578304, 8,           1024, 1,     94096,
         100000,      32212254720, 22548578304, 8,           1024,        1,    94096, 100000,
         32212254720, 22548578304, 8,           1024,
     }, .{ 7, 7, 7, 7 }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             var exl3 = c.*;
             exl3.expert_layout = .exl3_k4;
-            const bill = AdmissionBill{ .needed = 30 * pin_gib, .available = 20 * pin_gib, .reclaimable = pin_gib, .chunk = 1024 };
+            const bill = AdmissionBill{ .needed = 30 * fixtures.pin_gib, .available = 20 * fixtures.pin_gib, .reclaimable = fixtures.pin_gib, .chunk = 1024 };
             const r = requestContextRefusal(&exl3, 90_000, 4096, trunk.KVQuantConfig.affine(8), bill, .{});
             g.add(r != null);
             if (r) |x| {
@@ -8040,36 +7934,36 @@ test "bill pin: requestContextRefusal" {
 }
 
 test "bill pin: the machine-limit arithmetic" {
-    var got = PinGot{};
+    var got = fixtures.PinGot{};
     const mb: u64 = 1 << 20;
-    got.add(physicalMemoryCeiling(100 * pin_gib, 10 * pin_gib, 20 * pin_gib));
-    got.add(physicalMemoryCeiling(100 * pin_gib, 90 * pin_gib, 20 * pin_gib));
-    got.add(wiredLimitFloor(120_000 * mb, 128 * pin_gib, pin_gib));
-    got.add(wiredLimitFloor(90 * pin_gib, 128 * pin_gib, pin_gib));
-    got.add(wiredLimitFloor(null, 128 * pin_gib, pin_gib));
-    got.add((Ceiling{ .working_set = 100 * pin_gib }).planning());
-    got.add((Ceiling{ .declared = 110 * pin_gib, .working_set = 100 * pin_gib }).planning());
-    got.add(ssdBudgetAdmits(80 * pin_gib, 10 * pin_gib, 100 * pin_gib));
-    got.add(ssdBudgetAdmits(95 * pin_gib, 10 * pin_gib, 100 * pin_gib));
-    got.add(wiredLimitMbForBudget(80 * pin_gib, 10 * pin_gib));
-    got.add(wiredUnplannedBytes(pin_gib, 0));
-    got.add(wiredUnplannedBytes(pin_gib, 900 * mb));
+    got.add(physicalMemoryCeiling(100 * fixtures.pin_gib, 10 * fixtures.pin_gib, 20 * fixtures.pin_gib));
+    got.add(physicalMemoryCeiling(100 * fixtures.pin_gib, 90 * fixtures.pin_gib, 20 * fixtures.pin_gib));
+    got.add(wiredLimitFloor(120_000 * mb, 128 * fixtures.pin_gib, fixtures.pin_gib));
+    got.add(wiredLimitFloor(90 * fixtures.pin_gib, 128 * fixtures.pin_gib, fixtures.pin_gib));
+    got.add(wiredLimitFloor(null, 128 * fixtures.pin_gib, fixtures.pin_gib));
+    got.add((Ceiling{ .working_set = 100 * fixtures.pin_gib }).planning());
+    got.add((Ceiling{ .declared = 110 * fixtures.pin_gib, .working_set = 100 * fixtures.pin_gib }).planning());
+    got.add(ssdBudgetAdmits(80 * fixtures.pin_gib, 10 * fixtures.pin_gib, 100 * fixtures.pin_gib));
+    got.add(ssdBudgetAdmits(95 * fixtures.pin_gib, 10 * fixtures.pin_gib, 100 * fixtures.pin_gib));
+    got.add(wiredLimitMbForBudget(80 * fixtures.pin_gib, 10 * fixtures.pin_gib));
+    got.add(wiredUnplannedBytes(fixtures.pin_gib, 0));
+    got.add(wiredUnplannedBytes(fixtures.pin_gib, 900 * mb));
     got.add(gpuFloorFrom(28_960 * mb, 28_280 * mb, 60 * mb));
-    got.add(gpuCeilingWithWiredFloor(100 * pin_gib, 10 * pin_gib, 20 * pin_gib, null));
-    got.add(gpuCeilingWithWiredFloor(100 * pin_gib, 10 * pin_gib, 20 * pin_gib, 90 * pin_gib));
+    got.add(gpuCeilingWithWiredFloor(100 * fixtures.pin_gib, 10 * fixtures.pin_gib, 20 * fixtures.pin_gib, null));
+    got.add(gpuCeilingWithWiredFloor(100 * fixtures.pin_gib, 10 * fixtures.pin_gib, 20 * fixtures.pin_gib, 90 * fixtures.pin_gib));
     got.add(cadenceInflightBytes(50));
     got.add(cadenceInflightBytes(1000));
     got.add(mlxDefaultMbPerBuffer(.s));
     got.add(mlxDefaultOpsPerBuffer(.p));
     got.add(mlxPerBufferFromEnv("1000", 50));
-    got.add(mlxCacheLimitBytes(128 * pin_gib));
-    got.add(mlxCacheLimitBytes(16 * pin_gib));
-    got.add(wireLimitMbFor(100 * pin_gib));
-    got.add(rowSsdBudgetGb(96 * pin_gib, 80));
+    got.add(mlxCacheLimitBytes(128 * fixtures.pin_gib));
+    got.add(mlxCacheLimitBytes(16 * fixtures.pin_gib));
+    got.add(wireLimitMbFor(100 * fixtures.pin_gib));
+    got.add(rowSsdBudgetGb(96 * fixtures.pin_gib, 80));
     got.add(rowSsdBudgetGb(0, 80));
-    got.add(effectiveSsmCheckpointStride(256, 32, false, 4 * pin_gib));
-    got.add(effectiveSsmCheckpointStride(256, 0, true, 4 * pin_gib));
-    try pinEq("machineLimits", &.{
+    got.add(effectiveSsmCheckpointStride(256, 32, false, 4 * fixtures.pin_gib));
+    got.add(effectiveSsmCheckpointStride(256, 0, true, 4 * fixtures.pin_gib));
+    try fixtures.pinEq("machineLimits", &.{
         32212254720, 107374182400, 124755378176, 95563022336, 0,          107374182400, 118111600640, 1,
         0,           92160,        1073741824,   1480589312,  650117120,  32212254720,  96636764160,  0,
         1120665600,  50,           20,           1000,        8589934592, 2147483648,   102400,       96,
@@ -8081,50 +7975,50 @@ test "bill pin: the wire-limit sentences" {
     var buf: [384]u8 = undefined;
     var cmd: [192]u8 = undefined;
     try std.testing.expectEqualStrings("sudo sysctl iogpu.wired_limit_mb=120000 vm.global_user_wire_limit=125829120000 vm.user_wire_limit=125829120000", wireLimitsCommand(&cmd, 120_000));
-    const cannot = userWireWarning(&buf, 117 * pin_gib, .{ 116 * pin_gib, 116 * pin_gib }, 0, 128 * pin_gib).?;
+    const cannot = userWireWarning(&buf, 117 * fixtures.pin_gib, .{ 116 * fixtures.pin_gib, 116 * fixtures.pin_gib }, 0, 128 * fixtures.pin_gib).?;
     try std.testing.expectEqualStrings("[mem] warning: this load wires 118.0 GB but vm.global_user_wire_limit is 116.0 GB: prefill will run slower. This Mac cannot wire that much: use a lower --memory-budget-gb", cannot);
-    const raise = userWireWarning(&buf, 100 * pin_gib, .{ 96 * pin_gib, 96 * pin_gib }, 0, 128 * pin_gib).?;
+    const raise = userWireWarning(&buf, 100 * fixtures.pin_gib, .{ 96 * fixtures.pin_gib, 96 * fixtures.pin_gib }, 0, 128 * fixtures.pin_gib).?;
     try std.testing.expectEqualStrings("[mem] warning: this load wires 101.0 GB but vm.global_user_wire_limit is 96.0 GB: prefill will run slower. Raise it: sudo sysctl iogpu.wired_limit_mb=103500 vm.global_user_wire_limit=108527616000 vm.user_wire_limit=108527616000 (resets at reboot)", raise);
-    try std.testing.expect(userWireWarning(&buf, 10 * pin_gib, .{ 116 * pin_gib, 116 * pin_gib }, 0, 128 * pin_gib) == null);
+    try std.testing.expect(userWireWarning(&buf, 10 * fixtures.pin_gib, .{ 116 * fixtures.pin_gib, 116 * fixtures.pin_gib }, 0, 128 * fixtures.pin_gib) == null);
 }
 
 test "bill pin: the streamed-load fit" {
-    try pinConfigs("expertStreaming", &.{
+    try fixtures.pinConfigs("expertStreaming", &.{
         65536,      1006731264, 4679639040, 3154214912, 1,          0,          65536,      978283392,
         5371112800, 3125767040, 1,          0,          65536,      585941504,  5012268760, 2733425152,
         1,          0,          65536,      64630784,   6293757765, 2212114432, 1,          0,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             var s = c.*;
             s.expert_streaming = true;
-            s.expert_cache_bytes = 10 * pin_gib;
-            s.expert_bounce_bytes = pin_gib;
-            s.expert_workspace_bytes = pin_gib;
-            s.expert_vision_encode_bytes = 2 * pin_gib;
+            s.expert_cache_bytes = 10 * fixtures.pin_gib;
+            s.expert_bounce_bytes = fixtures.pin_gib;
+            s.expert_workspace_bytes = fixtures.pin_gib;
+            s.expert_vision_encode_bytes = 2 * fixtures.pin_gib;
             g.add(expertStreamingPlannedSeq(&s));
             g.add(expertStreamingPlannedKvBytes(&s));
             g.add(expertStreamingServingBytes(&s));
             g.add(expertStreamingBesideBudgetBytes(&s));
-            g.add(expertStreamingConfigFits(&s, 100 * pin_gib, 5 * pin_gib, 20 * pin_gib));
-            g.add(expertStreamingConfigFits(&s, 20 * pin_gib, 5 * pin_gib, 20 * pin_gib));
+            g.add(expertStreamingConfigFits(&s, 100 * fixtures.pin_gib, 5 * fixtures.pin_gib, 20 * fixtures.pin_gib));
+            g.add(expertStreamingConfigFits(&s, 20 * fixtures.pin_gib, 5 * fixtures.pin_gib, 20 * fixtures.pin_gib));
         }
     }.run);
 }
 
 test "bill pin: expertStreamingLoadFits" {
-    var got = PinGot{};
-    got.add(expertStreamingLoadFits(100 * pin_gib, 10 * pin_gib, 16 * pin_gib, 60 * pin_gib, pin_gib, pin_gib, 9 * pin_gib));
-    got.add(expertStreamingLoadFits(80 * pin_gib, 10 * pin_gib, 16 * pin_gib, 60 * pin_gib, pin_gib, pin_gib, 9 * pin_gib));
-    try pinEq("expertStreamingLoadFits", &.{ 1, 0 }, got.slice());
+    var got = fixtures.PinGot{};
+    got.add(expertStreamingLoadFits(100 * fixtures.pin_gib, 10 * fixtures.pin_gib, 16 * fixtures.pin_gib, 60 * fixtures.pin_gib, fixtures.pin_gib, fixtures.pin_gib, 9 * fixtures.pin_gib));
+    got.add(expertStreamingLoadFits(80 * fixtures.pin_gib, 10 * fixtures.pin_gib, 16 * fixtures.pin_gib, 60 * fixtures.pin_gib, fixtures.pin_gib, fixtures.pin_gib, 9 * fixtures.pin_gib));
+    try fixtures.pinEq("expertStreamingLoadFits", &.{ 1, 0 }, got.slice());
 }
 
 test "bill pin: the SSD ask and tier" {
-    try pinConfigs("diskAsk", &.{
+    try fixtures.pinConfigs("diskAsk", &.{
         21474836480, 0, 0,           1, 21474836480, 0, 21474836480, 0,
         0,           1, 21474836480, 0, 21474836480, 0, 0,           1,
         21474836480, 0, 21474836480, 0, 0,           1, 21474836480, 0,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             const ask = diskAsk();
             g.add(ask.bytes);
             g.add(ask.explicit());
@@ -8183,7 +8077,7 @@ test "a takeover's warm credit is the capacity it writes in place, up to the res
 }
 
 test "a warm restore whose buffers hold the prompt but not the reservation bills one window of old rows" {
-    if (!archBuilt("qwen4") or !archBuilt("mimo2")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4") or !fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     // seq <= C < R: the prefill grows each KV layer to R before it writes, one eval at a time
     // (`KVCache.growToReservation`), so only one window's C-row buffers are alive beside the new.
     const t = std.testing;
@@ -8222,12 +8116,12 @@ test "a warm restore whose buffers hold the prompt but not the reservation bills
 test "bill pin: the manual context and the KV scheme" {
     const saved = launch_state.server_config.max_context_size;
     defer launch_state.server_config.max_context_size = saved;
-    try pinConfigs("manualContext", &.{
+    try fixtures.pinConfigs("manualContext", &.{
         0,  8,      8, 1,      262144, 0, 8,      8,
         1,  262144, 0, 8,      8,      1, 262144, 0,
         16, 0,      0, 262144,
     }, struct {
-        fn run(c: *const PinCfg, g: *PinGot) void {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             g.add(manualContext(c));
             g.add(defaultKvBits(c));
             const kv = kvCacheFor(c);
@@ -8908,7 +8802,7 @@ test "residentWeightBytes: a boot entry without a disk hint reports its measured
 }
 
 test "the Sushi resident bill leaves out the coarse rerank copy of a trellis head" {
-    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     var config = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
     config.vocab_size = 128;
     config.hidden_size = 64;
@@ -8922,7 +8816,7 @@ test "the Sushi resident bill leaves out the coarse rerank copy of a trellis hea
 }
 
 test "on a Cooler load the coarse rerank head is billed as the pool holds it, each buffer at its size class" {
-    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     // The Qwen STQ 2.75 cut's head: its 227 MiB of packed rows take a 232 MiB class.
     var config = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
     config.vocab_size = 248320;
@@ -9231,7 +9125,7 @@ test "effectiveAvailableBytes prefers the per-process jetsam headroom when prese
 }
 
 test "a streamed load bills its trunk, expert cache, fill union and bounce buffers, and its warm's narrowest chunk" {
-    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     const gib: u64 = 1 << 30;
     const cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp", .expert_streaming = true, .expert_cache_bytes = 12 * gib, .expert_fill_peak_bytes = 2 * gib, .expert_bounce_bytes = gib / 2 };
     const warm = warmFloorChunkBytes(&cfg);
@@ -9242,8 +9136,8 @@ test "a streamed load bills its trunk, expert cache, fill union and bounce buffe
 }
 
 test "the exact load bill admits a MiMo load the flat 7 GiB headroom refused" {
-    if (!archBuilt("qwen4") or !archBuilt("glm5")) return error.SkipZigTest;
-    if (!archBuilt("mimo2")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4") or !fixtures.archBuilt("glm5")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const gib: u64 = 1 << 30;
     var f = try fixtures.LoadBillFixtures.init();
     defer f.deinit();
@@ -9270,8 +9164,8 @@ test "the eviction gate bills weights plus 10% headroom" {
 }
 
 test "bill pin: billedFillPeakBytes and loadStagingBytes" {
-    try pinLoadConfigs("fillPeak", &.{ 0, 3221225472, 3221225472, 3221225472, 3221225472, 3221225472, 0, 6442450944 }, struct {
-        fn run(c: *const model_mod.ModelConfig, g: *PinGot) void {
+    try fixtures.pinLoadConfigs("fillPeak", &.{ 0, 3221225472, 3221225472, 3221225472, 3221225472, 3221225472, 0, 6442450944 }, struct {
+        fn run(c: *const model_mod.ModelConfig, g: *fixtures.PinGot) void {
             g.add(billedFillPeakBytes(c, 3 << 30));
             g.add(loadStagingBytes(c, 3 << 30, 2 << 30));
         }
@@ -9279,8 +9173,8 @@ test "bill pin: billedFillPeakBytes and loadStagingBytes" {
 }
 
 test "bill pin: loadWarmupBytes" {
-    try pinLoadConfigs("loadWarmupBytes", &.{ 134217728, 1342177280, 268435456, 268435456, 562545152, 562545152, 134217728, 1342177280 }, struct {
-        fn run(c: *const model_mod.ModelConfig, g: *PinGot) void {
+    try fixtures.pinLoadConfigs("loadWarmupBytes", &.{ 134217728, 1342177280, 268435456, 268435456, 562545152, 562545152, 134217728, 1342177280 }, struct {
+        fn run(c: *const model_mod.ModelConfig, g: *fixtures.PinGot) void {
             g.add(loadWarmupBytes(c, false));
             g.add(loadWarmupBytes(c, true));
         }
@@ -9288,13 +9182,13 @@ test "bill pin: loadWarmupBytes" {
 }
 
 test "bill pin: loadRequirementBytes" {
-    try pinLoadConfigs("loadRequirementBytes", &.{
+    try fixtures.pinLoadConfigs("loadRequirementBytes", &.{
         64558727168, 85899345920, 65766686720, 85899345920, 77394064896, 77394064896, 77394064896, 77394064896,
         64692944896, 85899345920, 64692944896, 85899345920, 77825018464, 77825018464, 77825018464, 77825018464,
         64987054592, 85899345920, 64987054592, 85899345920, 78192610496, 78192610496, 78192610496, 78192610496,
         67156112384, 67156112384, 67156112384, 67156112384, 80041014272, 80041014272, 80041014272, 80041014272,
     }, struct {
-        fn run(c: *const model_mod.ModelConfig, g: *PinGot) void {
+        fn run(c: *const model_mod.ModelConfig, g: *fixtures.PinGot) void {
             var streamed = c.*;
             streamed.expert_streaming = true;
             streamed.expert_cache_bytes = 10 << 30;
@@ -9307,22 +9201,22 @@ test "bill pin: loadRequirementBytes" {
 }
 
 test "bill pin: streamedLoadRequirementBytes and expertStreamingGateBytes" {
-    var got = PinGot{};
+    var got = fixtures.PinGot{};
     got.add(streamedLoadRequirementBytes(5 << 30, 10 << 30, 2 << 30, 1 << 30, 1 << 30));
     got.add(expertStreamingGateBytes(5 << 30, 10 << 30, 2 << 30, 1 << 30));
     got.add(expertStreamingGateBytes(std.math.maxInt(u64), 1, 1, 1));
-    try pinEq("streamedLoadRequirementBytes", &.{ 20401094656, 19327352832, 18446744073709551615 }, got.slice());
+    try fixtures.pinEq("streamedLoadRequirementBytes", &.{ 20401094656, 19327352832, 18446744073709551615 }, got.slice());
 }
 
 test "bill pin: rerankCoarseBill and the coarse head bytes" {
-    try pinLoadConfigs("rerankCoarseBill", &.{
+    try fixtures.pinLoadConfigs("rerankCoarseBill", &.{
         0,         0,         0, 0, 0, 0, 278118400, 0,
         0,         0,         0, 0, 0, 0, 0,         273416192,
         0,         0,         0, 0, 0, 0, 0,         0,
         277544960, 0,         0, 0, 0, 0, 0,         0,
         0,         440509440, 0, 0,
     }, struct {
-        fn run(c: *const model_mod.ModelConfig, g: *PinGot) void {
+        fn run(c: *const model_mod.ModelConfig, g: *fixtures.PinGot) void {
             const affine: model_mod.ResidentSplit = .{ .trunk = 1000, .mtp = 100 };
             const trellis: model_mod.ResidentSplit = .{ .trunk = 1000, .mtp = 100, .stq_head = true };
             for ([_]bool{ false, true }) |mtp| for ([_]u32{ 0, 3 }) |bits| {
@@ -9335,17 +9229,17 @@ test "bill pin: rerankCoarseBill and the coarse head bytes" {
 }
 
 test "bill pin: the registry gate estimates" {
-    var got = PinGot{};
+    var got = fixtures.PinGot{};
     got.add(gateEstimateBytes(null, 48, 2560));
     got.add(gateEstimateBytes(64 << 30, 48, 2560));
     got.add(residentWeightBytes(null, null, 64 << 30, 48, 2560));
     got.add(residentWeightBytes(97 << 30, 64 << 30, 64 << 30, 48, 2560));
     got.add(residentWeightBytes(null, null, 0, 48, 2560));
-    try pinEq("gateEstimateBytes", &.{ 2162688, 75591424409, 68719476736, 104152956928, 1966080 }, got.slice());
+    try fixtures.pinEq("gateEstimateBytes", &.{ 2162688, 75591424409, 68719476736, 104152956928, 1966080 }, got.slice());
 }
 
 test "bill pin: the preflight's available figures" {
-    var got = PinGot{};
+    var got = fixtures.PinGot{};
     const gib: u64 = 1 << 30;
     got.add(effectiveAvailableBytes(98 * gib, 0, 36 * gib));
     got.add(effectiveAvailableBytes(4 * gib, 6 * gib, 0));
@@ -9353,22 +9247,22 @@ test "bill pin: the preflight's available figures" {
     got.add(effectiveSushiAvailableBytes(25 * gib, 0, 29 * gib, 0, 28 * gib));
     got.add(memInsufficientForLoad(70 * gib, 36 * gib, 71 * gib));
     got.add(memInsufficientForLoad(0, 36 * gib, 71 * gib));
-    try pinEq("effectiveAvailableBytes", &.{ 38654705664, 6442450944, 57982058496, 26843545600, 1, 0 }, got.slice());
+    try fixtures.pinEq("effectiveAvailableBytes", &.{ 38654705664, 6442450944, 57982058496, 26843545600, 1, 0 }, got.slice());
 }
 
 test "bill pin: fp8ExpertScratchBytes" {
-    var got = PinGot{};
+    var got = fixtures.PinGot{};
     const geometry = expert_stream_mod.Geometry{ .layers = 4, .first_moe_layer = 1, .experts = 16, .hidden = 128, .intermediate = 64 };
     got.add(fp8ExpertScratchBytes(.fp8_individual, geometry));
     got.add(fp8ExpertScratchBytes(.mxfp4_individual, geometry));
-    try pinEq("fp8ExpertScratchBytes", &.{ 1179648, 0 }, got.slice());
+    try fixtures.pinEq("fp8ExpertScratchBytes", &.{ 1179648, 0 }, got.slice());
 }
 
 test "a long cold prompt admitted at the edge runs its first chunk at a width whose bill fits the memory admission read, on every arch's geometry" {
     const t = std.testing;
     const MiB: u64 = 1 << 20;
     const bits: u64 = 8;
-    inline for (.{ "qwen4", "mimo2", "glm5" }) |arch| if (archBuilt(arch)) {
+    inline for (.{ "qwen4", "mimo2", "glm5" }) |arch| if (fixtures.archBuilt(arch)) {
         const json: []const u8 = if (comptime std.mem.eql(u8, arch, "qwen4"))
             @embedFile("fixtures/model-configs/qwen4_exp.json")
         else if (comptime std.mem.eql(u8, arch, "glm5"))
@@ -9869,7 +9763,7 @@ fn refusedPick(pick: ChunkBoundsPick) ![]const u8 {
 }
 
 test "no flag: every arch family's chunk bounds are the ones it ran with before (max = its ladder top, min = 512)" {
-    if (!archBuilt("qwen4") or !archBuilt("mimo2") or !archBuilt("glm5") or !archBuilt("dsv41") or !archBuilt("hy4flash")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4") or !fixtures.archBuilt("mimo2") or !fixtures.archBuilt("glm5") or !fixtures.archBuilt("dsv41") or !fixtures.archBuilt("hy4flash")) return error.SkipZigTest;
     const t = std.testing;
     const saved = settings_resolve.launch;
     defer settings_resolve.launch = saved;
@@ -10328,7 +10222,7 @@ test "memoryBudgetBelowText and LoadMemoryRefusal .memory_budget knob format exa
 }
 
 test "resolveStreamedColdLoadGate: total_memory keeps ev.breakdown.total_need_bytes (including cooler_bytes) and weights_only uses planned config plus ledgerBesideLoadBytes" {
-    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
     const gib: u64 = 1 << 30;
     const io = std.Io.Threaded.global_single_threaded.io();

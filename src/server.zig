@@ -4466,7 +4466,7 @@ test "a request naming another kv_quant than a load on the ledger serves is refu
 }
 
 test "a kv_quant the arch refuses ends a Responses WebSocket turn in its error frame" {
-    if (!bills.archBuilt("glm5")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("glm5")) return error.SkipZigTest;
     const a = std.testing.allocator;
     const Frames = struct {
         out: std.ArrayList(u8) = .empty,

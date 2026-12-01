@@ -1,9 +1,12 @@
-//! Fixtures the bill tests share: the served shapes as configs, and the pin fixture over all four archs.
+//! Fixtures and helpers the bill tests share: the served shapes as configs, tier/pin guards, and the pin fixture over all four archs.
 const std = @import("std");
 const arch_config = @import("arch/config.zig");
+const arch_registry = @import("arch/registry.zig");
 const model_mod = @import("model.zig");
-const PinCfg = model_mod.ModelConfig;
+pub const PinCfg = model_mod.ModelConfig;
 const bills = @import("bills.zig");
+const launch_state = @import("server_state.zig");
+const prefix_cache_mod = @import("prefix_cache.zig");
 const testing = std.testing;
 
 /// A stand-in for the deployed long-context pack: a GDN+MoE trunk with a QSA
@@ -226,20 +229,120 @@ pub const LoadBillFixtures = struct {
     }
 };
 
+/// Pins the cache tiers a bill test is about. The defaults (no RAM tier, an SSD tier) bill differently:
+/// SSD-first stages the writer's flush and a ringed arch bills its restore's coexistence.
+pub const TierGuard = struct {
+    ram: bool,
+    disk: u64,
+
+    pub fn pin(ram: bool, disk: u64) TierGuard {
+        const saved: TierGuard = .{ .ram = launch_state.prefix_cache_ram_enabled, .disk = launch_state.prefix_cache_disk_bytes };
+        launch_state.prefix_cache_ram_enabled = ram;
+        launch_state.prefix_cache_disk_bytes = disk;
+        return saved;
+    }
+
+    pub fn restore(self: TierGuard) void {
+        launch_state.prefix_cache_ram_enabled = self.ram;
+        launch_state.prefix_cache_disk_bytes = self.disk;
+    }
+};
+
+/// The generic admission bill for `qwen4ExpOomConfig`, minus the live-memory read a unit test cannot make.
+pub fn oomBillFor(cfg: *const model_mod.ModelConfig, seq: u64, chunk: u64, terms: bills.PrefillRequestTerms) u64 {
+    return bills.prefillMemoryNeeded(seq, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.kvBytesPerToken(), cfg.head_dim, cfg.prefillScoreHeadDim(), cfg.hidden_size, bills.prefillFfnWidth(cfg), 8, chunk, cfg.prefillAttnKeys(seq), bills.prefillStreamBytesPerToken(cfg), bills.prefillDequantWeightBytes(cfg), terms) +
+        bills.qsaMaskBytes(cfg, @min(chunk, @max(seq, 1)), seq);
+}
+
+/// The widest width the adaptive chooser may take for a prompt on this config.
+pub fn adaptCapFor(cfg: *const model_mod.ModelConfig, seq: u64) u32 {
+    return bills.widthForRung(cfg, seq, bills.PREFILL_CHUNK_LADDER[0]);
+}
+
+/// The live 768k scenario's checkout inputs, as the SSD-first lookup's up-front take reads them.
+pub const CheckoutCase = struct {
+    ssd_first: bool = true,
+    move_enabled: bool = true,
+    pending_disk: bool = false,
+    entry_tokens: usize = 786_695,
+    shared: usize = 786_695,
+    has_slot: bool = true,
+
+    /// The WarmPrefix the scheduler builds, with `will_donate` from restore-move's own predicate.
+    pub fn warm(self: CheckoutCase, matched: u64, capacity: u64) bills.WarmPrefix {
+        return .{
+            .matched_tokens = matched,
+            .capacity_tokens = capacity,
+            .will_donate = prefix_cache_mod.HotPrefixCache.upFrontTakeEligible(
+                self.ssd_first,
+                self.has_slot,
+                self.move_enabled,
+                self.pending_disk,
+                self.entry_tokens,
+                self.shared,
+            ),
+        };
+    }
+};
+
+/// A test that parses an arch's config needs that arch in the build (`-Darchs`); without it the test skips.
+pub fn archBuilt(comptime name: []const u8) bool {
+    return @hasField(arch_registry.Tag, name);
+}
+
+pub const PinGot = struct {
+    buf: [2048]u64 = undefined,
+    n: usize = 0,
+
+    pub fn add(self: *PinGot, v: anytype) void {
+        self.buf[self.n] = switch (@typeInfo(@TypeOf(v))) {
+            .bool => @intFromBool(v),
+            .@"enum" => @backingInt(v),
+            .optional => if (v) |x| @as(u64, @intCast(x)) else 0,
+            else => @intCast(v),
+        };
+        self.n += 1;
+    }
+
+    pub fn slice(self: *const PinGot) []const u64 {
+        return self.buf[0..self.n];
+    }
+};
+
+pub fn pinEq(comptime name: []const u8, want: []const u64, got: []const u64) !void {
+    std.testing.expectEqualSlices(u64, want, got) catch |err| {
+        std.debug.print("pin {s} moved\n", .{name});
+        return err;
+    };
+}
+
+pub const pin_bits = [_]u64{ 8, 16 };
+
+pub const pin_gib: u64 = 1 << 30;
+
+pub fn pinWarms() [4]bills.WarmPrefix {
+    return .{
+        .{},
+        .{ .mtp_on = true },
+        .{ .matched_tokens = 50_000, .capacity_tokens = 60_000, .will_donate = true },
+        .{ .checkpoints = 4, .released = true, .thought = true, .mtp_on = true },
+    };
+}
+
 const pin_archs = [_][]const u8{ "qwen4", "mimo2", "glm5", "dsv41" };
 
 /// A pin lists one run of values per served pack, in `pin_archs` order, equal runs unless `lens` says otherwise. The runs
 /// of an arch `-Darchs` leaves out are not checked; a build with none of them skips.
-fn pinRows(comptime name: []const u8, want: []const u64, lens: ?[4]usize, cfgs: [4]*const PinCfg, comptime run: fn (*const PinCfg, *bills.PinGot) void) !void {
+fn pinRows(comptime name: []const u8, want: []const u64, lens: ?[4]usize, cfgs: [4]*const PinCfg, comptime run: fn (*const PinCfg, *PinGot) void) !void {
     try testing.expect(lens != null or want.len % pin_archs.len == 0);
     var start: usize = 0;
     var checked: usize = 0;
     inline for (pin_archs, 0..) |arch, i| {
         const n = if (lens) |l| l[i] else want.len / pin_archs.len;
-        if (bills.archBuilt(arch)) {
-            var got = bills.PinGot{};
+        if (archBuilt(arch)) {
+            var got = PinGot{};
             run(cfgs[i], &got);
-            try bills.pinEq(name, want[start..][0..n], got.slice());
+            try pinEq(name, want[start..][0..n], got.slice());
             checked += 1;
         }
         start += n;
@@ -248,21 +351,20 @@ fn pinRows(comptime name: []const u8, want: []const u64, lens: ?[4]usize, cfgs: 
     if (checked == 0) return error.SkipZigTest;
 }
 
-pub fn pinConfigs(comptime name: []const u8, want: []const u64, comptime run: fn (*const PinCfg, *bills.PinGot) void) !void {
+pub fn pinConfigs(comptime name: []const u8, want: []const u64, comptime run: fn (*const PinCfg, *PinGot) void) !void {
     var fx = try PinFx.init();
     defer fx.deinit();
     try pinRows(name, want, null, fx.all(), run);
 }
 
 /// `pinConfigs` for a bill whose run adds a different number of values per pack.
-pub fn pinConfigsRagged(comptime name: []const u8, want: []const u64, lens: [4]usize, comptime run: fn (*const PinCfg, *bills.PinGot) void) !void {
+pub fn pinConfigsRagged(comptime name: []const u8, want: []const u64, lens: [4]usize, comptime run: fn (*const PinCfg, *PinGot) void) !void {
     var fx = try PinFx.init();
     defer fx.deinit();
     try pinRows(name, want, lens, fx.all(), run);
 }
 
-
-pub fn pinLoadConfigs(comptime name: []const u8, want: []const u64, comptime run: fn (*const PinCfg, *bills.PinGot) void) !void {
+pub fn pinLoadConfigs(comptime name: []const u8, want: []const u64, comptime run: fn (*const PinCfg, *PinGot) void) !void {
     var fx = try LoadBillFixtures.init();
     defer fx.deinit();
     var dsv = PinCfg{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };

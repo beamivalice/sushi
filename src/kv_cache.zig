@@ -4119,7 +4119,7 @@ test "the dearest decode regrow of a request on MLX holds beside the grown cache
     var over: usize = 0;
     var regrows: usize = 0;
     inline for (.{ .{ "qwen4", fixtures.qwen4ExpLive364kConfig }, .{ "mimo2", fixtures.mimoV2FlashBillConfig } }) |arch| for ([_]u64{ 8, 16 }) |bits| for ([_]u64{ 4096, 8192 }) |seq| for ([_]u64{ 1, 4096 }) |max_tokens| {
-        if (!bills.archBuilt(arch[0])) continue;
+        if (!fixtures.archBuilt(arch[0])) continue;
         var cfg = arch[1]();
         const chunk: u64 = 2048;
         const terms = bills.prefillRequestTerms(&cfg, seq, max_tokens, bits, chunk, .{});
@@ -4185,9 +4185,10 @@ test "the dearest decode regrow of a request on MLX holds beside the grown cache
 test "the dearest decode regrow of the MTP head's cache on MLX holds beside the grown cache no more than the request's bill carries beyond it, at every prompt and reply" {
     try mlx.requireGpu();
     const bills = @import("bills.zig");
-    if (!bills.archBuilt("qwen4")) return error.SkipZigTest;
+    const fixtures = @import("bills_fixtures_test.zig");
+    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     const s = mlx.gpuStream();
-    const cfg = @import("bills_fixtures_test.zig").qwen4ExpLive364kConfig();
+    const cfg = fixtures.qwen4ExpLive364kConfig();
     var first: u32 = 0;
     while (!cfg.isKvPerTokenLayer(first)) first += 1;
     // The head's own scheme is dense unless the kv-quant lever is on: its buffers are K and V alone, one layer of the trunk's shape.
@@ -4247,9 +4248,10 @@ test "the dearest decode regrow of the MTP head's cache on MLX holds beside the 
 test "the compaction of a ringed arch's sliding layers in a decode step on MLX holds beside the live rings no more than the request's bill carries, every layer's in one graph" {
     try mlx.requireGpu();
     const bills = @import("bills.zig");
-    if (!bills.archBuilt("mimo2")) return error.SkipZigTest;
+    const fixtures = @import("bills_fixtures_test.zig");
+    if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
     const s = mlx.gpuStream();
-    const cfg = @import("bills_fixtures_test.zig").mimoV2FlashBillConfig();
+    const cfg = fixtures.mimoV2FlashBillConfig();
     const cap = @as(usize, cfg.sliding_window) + ModelConfig.SWA_RING_SLACK;
     var over: usize = 0;
     var compactions: usize = 0;

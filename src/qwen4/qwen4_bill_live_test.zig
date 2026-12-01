@@ -624,7 +624,7 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
     const gib: u64 = 1 << 30;
     const mib: u64 = 1 << 20;
     const plan_at = model_load.BudgetPlanner{ .io = t.io, .allocator = a, .config = &config, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
-    var got = bills.PinGot{};
+    var got = fixtures.PinGot{};
     for ([_]u64{ 17, 18 }) |budget| got.add(plan_at.needAt(budget * gib).?);
     // A 32 GB M1 at iogpu.wired_limit_mb 28000 (floor 26976 MB under the 1 GiB margin): about 21 GB free, then free RAM
     // 200 MB over and under the cut's need.
@@ -634,7 +634,7 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
         for ([_]u64{ 17, 18 }) |budget| got.add(planner.needAt(budget * gib).? == 0);
         got.add(bills.streamedBudgetThatFits(512 * gib, 0, planner));
     }
-    try bills.pinEq("the 32 GB recipe", &.{ 6670866778, 6670866778, 1, 1, 26, 1, 1, 26, 0, 0, 4 }, got.slice());
+    try fixtures.pinEq("the 32 GB recipe", &.{ 6670866778, 6670866778, 1, 1, 26, 1, 1, 26, 0, 0, 4 }, got.slice());
 }
 
 const Refused = struct { tried: u32 = 0, refused: u32 = 0, worst: u64 = 0, worst_prompt: u64 = 0 };
@@ -661,8 +661,8 @@ fn refusedSplits(cfg: *const model_mod.ModelConfig, named: u64, budget: u64, war
 }
 
 test "Flash-Next: the context the auto search names at a budget is admitted at every prompt and reply split, at the width admission picks, from 1k to 600k tokens" {
-    if (!bills.archBuilt("qwen4")) return error.SkipZigTest;
-    const no_tier = bills.TierGuard.pin(true, 0);
+    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
+    const no_tier = fixtures.TierGuard.pin(true, 0);
     defer no_tier.restore();
     var cfgs = [_]model_mod.ModelConfig{ coolerFlashNext(), fixtures.qwen4MeasuredTestConfig() };
     const targets = [_]u64{ 1_000, 4_000, 16_000, 32_768, 65_536, 131_072, 262_144, 400_000, 550_000 };
