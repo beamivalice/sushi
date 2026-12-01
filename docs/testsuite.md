@@ -551,7 +551,8 @@ arch domain when it reaches that arch widely. A rebase that touched none of its 
   python) and `test_arch_drop.sh` alone took 23 minutes.
 - The runner (3 cores, 7 GiB, `VirtualMac2,1`) has an Apple Paravirtual GPU, which faults or answers wrongly on the
   kernels here: `mlx.requireGpu` skips there (`device.systemGpuVirtual`), and a fixture test skips without its fixture.
-  A green run proves the build, the CPU tests and every test's compile, never a kernel's bytes. `SUSHI_TEST_NO_GPU`
+  A green run proves the build, the CPU tests and every test's compile, never a kernel's bytes or a verdict that reads
+  the GPU class (the runner takes the SIMD rows, 8 joined; an M5 the NAX ones, 16), so a GPU change still runs local. `SUSHI_TEST_NO_GPU`
   is no stand-in: under it the encoder and MLX fault-site tests fail instead of skipping.
 - A test step declares the RSS of a big box's compile (up to 10 GiB); on the runner a test compile peaks near 3 GiB in
   ReleaseFast, so the legs pass `--maxrss 12G`. Two compiles at once ran slower on its 3 cores than one after the
