@@ -125,6 +125,8 @@ cooler contract: a served Qwen turn that shares part of the last turn's RAM entr
 cooler contract: a served Qwen turn whose partial share fits once an idle entry is evicted is served as a share, and the entry it restores from stays whole (#109)
 cooler contract: a served speculative Qwen conversation of takeovers, partial and whole, says its share arm's tokens with the pool poisoned
 cooler contract: a speculative Qwen turn that ends on its end-of-turn token asks the closed pool nothing at its commit, and its head's history reaches the reply end
+cooler contract: a streamed DeepSeek-V4.1 load runs safely with fill-wait hosting armed beside a co-resident Qwen4 with bit-identical tokens and zero PlanEscape
+cooler contract: a streamed Hy4 load yields hosted narrow decode ticks to a co-resident Qwen4 during both prefill and decode fill waits with bit-identical tokens, zero PlanEscape, and exact timing isolation
 cooler contract: a streamed Qwen Cooler load decodes one row per forward, so a restore while two requests decode patches no live group and the engine refuses nothing
 cooler contract: a warmed DeepSeek load runs grouped DSpark rounds of three requests on its plans and compiles nothing in them
 cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on DeepSeek
@@ -168,7 +170,7 @@ exl3 expert bytes at the MiMo K2.5 geometry size the resident admission
 exl3 linear: a pair whose second launch sums the first's partials gives the two launches' bytes at DeepSeek's wo shapes and small ones, 1 to 16 rows, on the machine's arm and SIMD, MLX's stream and the engine's
 exl3 linear: with exact rows a row has the same bytes at widths 1 to 6 at DeepSeek's trunk shapes, and the lm_head keeps its serial launch's
 exl3 paired cooperative projections preserve GLM width and mixed rate fallback
-exl3 prepared mid keys on MiMo geometry, never on the rate, and excludes qwen and unmeasured widths
+exl3 prepared mid keys on MiMo and multi-row Flash-Next geometry, never on the rate
 exl3 rate groups: the shared expert riding the decode launches at DeepSeek's geometry, 1 to 6 rows
 exl3 the served grouping stays the MiMo pair: prepared multi-row blocks only
 exl3 unsorted paired prepare preserves distinct scale planes at GLM widths
