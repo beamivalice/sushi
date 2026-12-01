@@ -417,9 +417,26 @@ pub const GEMM_NAX_FRAGS: [:0]const u8 =
     \\        return nax_quads<N, Scaled>(nax_funnel(lo, pw >> s, W), lo, 0u, d, 0u);
     \\      } else {
     \\        const uint prev_i = (N >= 38u) ? (last - 1u) : (last == 0u ? W - 1u : last - 1u);
-    \\        const uint w_last = words[last];
-    \\        const uint pw = words[prev_i];
-    \\        const uint p2 = words[prev_i == 0u ? W - 1u : prev_i - 1u];
+    \\        uint w_last, pw, p2;
+    \\        if constexpr (N == 40u || N == 48u || N == 56u) {
+    \\          if (prev_i > 0u) {
+    \\            if ((prev_i & 1u) == 0u) {
+    \\              const uint2 pair = *(const device uint2 *)(words + prev_i);
+    \\              pw = pair.x; w_last = pair.y;
+    \\              p2 = words[prev_i - 1u];
+    \\            } else {
+    \\              const uint2 pair = *(const device uint2 *)(words + prev_i - 1u);
+    \\              p2 = pair.x; pw = pair.y;
+    \\              w_last = words[last];
+    \\            }
+    \\          } else {
+    \\            w_last = words[last]; pw = words[0u]; p2 = words[W - 1u];
+    \\          }
+    \\        } else {
+    \\          w_last = words[last];
+    \\          pw = words[prev_i];
+    \\          p2 = words[prev_i == 0u ? W - 1u : prev_i - 1u];
+    \\        }
     \\        const uint lo = nax_funnel(w_last, pw, s);
     \\        const bool small = (s + W) < 32u;
     \\        const uint hi_w = nax_funnel(small ? w_last : pw, small ? pw : p2, (s + W) & 31u);
