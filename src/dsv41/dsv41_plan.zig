@@ -970,11 +970,23 @@ pub fn wideAhead(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.V
     const logits = blk: {
         const scope = try GemmScope.begin();
         defer scope.end();
-        break :blk try dsv41_model.extendAhead(m, ids, want, dsv41_weights.SPAN, vision, ahead);
+        break :blk dsv41_model.extendAhead(m, ids, want, dsv41_weights.SPAN, vision, ahead) catch |e| {
+            noteWideRefusal(m, p, ids.len);
+            return e;
+        };
     };
     errdefer _ = mlx.mlx_array_free(logits);
     try wide_guard.finish();
     return logits;
+}
+
+/// Names a refused wide chunk's start, so a chunk past the recorded region reads as this case and not as a new bug.
+fn noteWideRefusal(m: *Model, p: *const Plans, rows: usize) void {
+    const refused = core.refused_wide orelse return;
+    const start: usize = if (dsv41_model.ensureState(m)) |st| st.n else |_| 0;
+    log.warn("[dsv41-plan] wide chunk of {d} rows at start {d} refused: asked {d} B of {d} ({s}); the region was recorded for {d}-row chunks at {d} B\n", .{
+        rows, start, refused.asked, refused.room, if (refused.host) "host ring" else "scratch", p.region_rows, p.region.scratch,
+    });
 }
 
 pub fn wideState(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, ahead: []const u32) !void {
@@ -990,6 +1002,7 @@ pub fn wideState(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, a
         const scope = try GemmScope.begin();
         defer scope.end();
         dsv41_forward.extendState(m, ids, dsv41_weights.SPAN, vision, ahead) catch |e| {
+            noteWideRefusal(m, p, ids.len);
             dsv41_moe.pipeDrain(m.pipeCtx()) catch {};
             return e;
         };

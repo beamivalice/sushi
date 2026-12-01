@@ -359,6 +359,11 @@ that sweep took about 30 s of the plan stage (640 starts at 512 rows, 40 at 8192
 A warning names any ask whose size changes with the start past the band limit. `SUSHI_DSV41_REGION_SWEEP=1` logs the
 sweep's worst start against what the sampled starts alone recorded. Other wide executions keep plain first fit.
 
+The sweep covers aligned starts only. A chunk after a prefix or SSD restore can start anywhere, and nothing proves those
+starts fit. A refused wide chunk logs its rows, its start and the region it was recorded for, so a field refusal names
+this case. The structural fix is still open: split the band itself into long-lived and span-lived asks, so the band's
+peak stops depending on the start.
+
 On the STQ 2.7 pack at TP4, the band raised the arena from 6,489 to 6,835 MB on the 640-wide rank 0 (+346 MB) and
 from 6,580 to 6,796 MB on the 512-wide rank 2 (+216 MB, 0.43% of its model bill; 88c9048d against 8238ecf4,
 upstream INT8 prefill defaults). On rank 2 about 50 MB of that is chunk-16384 scratch the three sampled starts used to
