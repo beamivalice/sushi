@@ -1524,3 +1524,72 @@ test "bills: affine INT8 NAX zeros prefillDequantWeightBytes and bills quantized
     try testing.expect(bills.prefillDequantWeightBytes(&cfg) > 0);
     try testing.expectEqual(@as(u64, 0), bills.affineInt8ScratchBytes(&cfg, 256));
 }
+
+test "bills: Trunk-billed affine INT8 NAX covers gs=64 {4,6,8}-bit and excludes gs=128/5-bit in prefillNeededAtChunk" {
+    const affine_int8 = @import("affine_int8_nax.zig");
+    const nax_gate = @import("nax_gate.zig");
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+
+    const saved = affine_int8.override;
+    defer affine_int8.override = saved;
+
+    // Covered Trunk-billed configs (Qwen4 GDN+MoE and MiMo-V2-Flash): gs=64, bits in {4, 6, 8}.
+    for ([_]u32{ 4, 6, 8 }) |bits| {
+        var cfg = fixtures.qwen4DeployedTestConfig();
+        cfg.quant_bits = bits;
+        cfg.quant_group_size = 64;
+        cfg.quant_mode = .affine;
+
+        affine_int8.override = true;
+        try testing.expect(bills.affineInt8NaxCoversConfig(&cfg));
+        try testing.expectEqual(@as(u64, 0), bills.prefillDequantWeightBytes(&cfg));
+        const fwd_512 = bills.requestForwardRows(&cfg, 4096, 512, 0);
+        const scratch_512 = bills.affineInt8ScratchBytes(&cfg, fwd_512);
+        const scratch_2048 = bills.affineInt8ScratchBytes(&cfg, 2048);
+        try testing.expect(scratch_512 > 0);
+        try testing.expect(scratch_2048 > scratch_512);
+        const fwd_on = bills.forwardWidthBytes(&cfg, 8, fwd_512, 4096, false);
+        const need_on_512 = bills.prefillNeededAtChunk(&cfg, 4096, 0, 8, 512, .{});
+        const need_on_2048 = bills.prefillNeededAtChunk(&cfg, 4096, 256, 8, 2048, .{});
+
+        affine_int8.override = false;
+        try testing.expect(!bills.affineInt8NaxCoversConfig(&cfg));
+        const dq_off = bills.prefillDequantWeightBytes(&cfg);
+        try testing.expect(dq_off > scratch_2048);
+        try testing.expectEqual(@as(u64, 0), bills.affineInt8ScratchBytes(&cfg, fwd_512));
+        try testing.expectEqual(fwd_on - scratch_512, bills.forwardWidthBytes(&cfg, 8, fwd_512, 4096, false));
+        // Below PREFILL_DQ_GEMM_MIN_M (2048), DQ weight bytes are unbilled; at 2048+, DQ savings exceed scratch.
+        try testing.expectEqual(need_on_512 - scratch_512, bills.prefillNeededAtChunk(&cfg, 4096, 0, 8, 512, .{}));
+        try testing.expect(bills.prefillNeededAtChunk(&cfg, 4096, 256, 8, 2048, .{}) > need_on_2048);
+    }
+
+    // MiMo-V2-Flash Trunk-billed config: (6, 64) covered vs (5, 64), (5, 128), (6, 128) uncovered.
+    {
+        var mimo = fixtures.mimoV2FlashBillConfig();
+        mimo.quant_mode = .affine;
+        mimo.quant_bits = 6;
+        mimo.quant_group_size = 64;
+        affine_int8.override = true;
+        try testing.expect(bills.affineInt8NaxCoversConfig(&mimo));
+        try testing.expectEqual(@as(u64, 0), bills.prefillDequantWeightBytes(&mimo));
+        const mimo_scratch = bills.affineInt8ScratchBytes(&mimo, 2048);
+        try testing.expect(mimo_scratch > 0);
+        const mimo_fwd = bills.forwardWidthBytes(&mimo, 8, 2048, 4096, false);
+        const mimo_need = bills.prefillNeededAtChunk(&mimo, 4096, 256, 8, 2048, .{});
+
+        for ([_]struct { bits: u32, gs: u32 }{
+            .{ .bits = 5, .gs = 64 },
+            .{ .bits = 5, .gs = 128 },
+            .{ .bits = 6, .gs = 128 },
+        }) |uncov| {
+            mimo.quant_bits = uncov.bits;
+            mimo.quant_group_size = uncov.gs;
+            try testing.expect(!bills.affineInt8NaxCoversConfig(&mimo));
+            const dq = bills.prefillDequantWeightBytes(&mimo);
+            try testing.expect(dq > mimo_scratch);
+            try testing.expectEqual(@as(u64, 0), bills.affineInt8ScratchBytes(&mimo, 2048));
+            try testing.expectEqual(mimo_fwd - mimo_scratch, bills.forwardWidthBytes(&mimo, 8, 2048, 4096, false));
+            try testing.expect(bills.prefillNeededAtChunk(&mimo, 4096, 256, 8, 2048, .{}) > mimo_need);
+        }
+    }
+}
