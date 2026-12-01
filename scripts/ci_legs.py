@@ -12,12 +12,14 @@ import json
 import os
 import sys
 
-# Balanced by each binary's ReleaseFast compile on a macos-26 runner (3 cores), the cost that dominates a leg.
+# Balanced by each binary's ReleaseFast compile on a macos-26 runner (3 cores), the cost that dominates a leg, in
+# minutes: test-server 10, test-deepseek 9, test-cooler 8, test-hy4 7, test-generate 6, test-cooler-requests 5,
+# test-qwen 5, test-glm 5, test-mimo 5, test-kernels 5, test-host 4, test-encoder 4; the host leg also builds sushi (8).
 LEGS = [
-    ("host", ["test-host"]),
-    ("server", ["test-server"]),
-    ("cooler", ["test-cooler", "test-cooler-requests"]),
-    ("archs", ["test-deepseek", "test-hy4", "test-qwen", "test-glm", "test-mimo"]),
+    ("host", ["test-host", "test-sushibar"]),
+    ("server", ["test-server", "test-generate"]),
+    ("cooler", ["test-cooler", "test-cooler-requests", "test-prefix-cache"]),
+    ("archs", ["test-deepseek", "test-hy4", "test-glm"]),
     ("rest", []),
 ]
 

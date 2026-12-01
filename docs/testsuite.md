@@ -545,16 +545,17 @@ arch domain when it reaches that arch widely. A rebase that touched none of its 
 - `mlx` builds the self-built mlx stage once on a cache miss (`.github/actions/setup-build`, the key `release.yml` shares)
   and saves it for the legs, so a pin bump makes one build and one round of its CMake downloads.
 - `test` is five legs, each the test binaries `scripts/ci_legs.py` gives it (a binary no leg names runs in the last),
-  compiled and run in Debug, whose safety checks the gate's ReleaseFast run lacks. The host leg also builds what ships,
+  compiled and run ReleaseFast as the gate does. The host leg also builds what ships,
   the microbenches and `exl3-host-check`, and checks the staged mlx. Each leg prints `tests/lib/test_log.py`'s summary.
   `tests/run.sh` stays local: on the runner its hermetic and host scripts need tools it lacks (bun, torch, a PyYAML
   python) and `test_arch_drop.sh` alone took 23 minutes.
 - The runner (3 cores, 7 GiB, `VirtualMac2,1`) has an Apple Paravirtual GPU, which faults or answers wrongly on the
-  kernels here, so the legs set `SUSHI_TEST_NO_GPU=1`: GPU tests skip, and a fixture test skips without its fixture. A
-  green run proves the build, the CPU tests and every test's compile, never a kernel's bytes.
+  kernels here: `mlx.requireGpu` skips there (`device.systemGpuVirtual`), and a fixture test skips without its fixture.
+  A green run proves the build, the CPU tests and every test's compile, never a kernel's bytes. `SUSHI_TEST_NO_GPU`
+  is no stand-in: under it the encoder and MLX fault-site tests fail instead of skipping.
 - A test step declares the RSS of a big box's compile (up to 10 GiB); on the runner a test compile peaks near 3 GiB in
-  ReleaseFast and 1 GiB in Debug, so the legs pass `--maxrss 24G` and two compiles overlap. `test-kernels` compiled
-  in 2 minutes in Debug and 5 in ReleaseFast.
+  ReleaseFast, so the legs pass `-j2 --maxrss 24G` and two compiles overlap. A Debug run compiles 2 to 3 times faster
+  but trips safety checks the suite has not been run under (an integer overflow in a GLM bill test).
 
 ## Integration scripts
 

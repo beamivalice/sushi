@@ -63,9 +63,9 @@ jobs:
       - uses: ./.github/actions/setup-build
 
   # Each leg compiles and runs its test binaries (scripts/ci_legs.py; a binary no leg names runs in the last). The
-  # runner's GPU is Apple's paravirtual device, which faults or answers wrongly on the kernels here, so the legs run as a
-  # box without Metal (SUSHI_TEST_NO_GPU): GPU tests skip, as fixture tests do without their packs. The declared step
-  # bounds are a big box's; on this 7 GiB runner a test compile peaks near 1 GiB in Debug.
+  # runner's GPU is Apple's paravirtual device, which faults or answers wrongly on the kernels here: mlx.requireGpu
+  # skips there, as a fixture test does without its pack. The declared step bounds are a big box's; on this 7 GiB
+  # runner a ReleaseFast test compile peaks near 3 GiB, so two run at once.
   test:
     needs: [scope, mlx]
     if: ${{ !cancelled() && needs.mlx.result == 'success' && (needs.scope.result != 'success' || needs.scope.outputs.zig == 'true') }}
@@ -78,8 +78,6 @@ jobs:
     timeout-minutes: 60
     env:
       LEG: ${{ matrix.leg }}
-      OPTIMIZE: Debug
-      SUSHI_TEST_NO_GPU: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -91,7 +89,7 @@ jobs:
       - name: Plan the leg
         id: plan
         run: |
-          zig build test-plan -Doptimize="$OPTIMIZE"
+          zig build test-plan -Doptimize=ReleaseFast
           steps=$(python3 scripts/ci_legs.py --plan zig-out/test-plan.json --leg "$LEG")
           echo "steps=$steps" >> "$GITHUB_OUTPUT"
 
@@ -104,7 +102,7 @@ jobs:
           targets=test
           if [ "$LEG" = host ]; then targets="install ubench exl3-host-check test"; fi
           # shellcheck disable=SC2086
-          /usr/bin/time -l zig build $targets $STEPS -Doptimize="$OPTIMIZE" --maxrss 24G --summary all \
+          /usr/bin/time -l zig build $targets $STEPS -Doptimize=ReleaseFast -j2 --maxrss 24G --summary all \
             -Dtest-log="$RUNNER_TEMP/tests.tsv" 2>&1 | tee "$RUNNER_TEMP/build.log"
 
       - name: Test report
