@@ -345,7 +345,7 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
         pub fn arenaLeaseHeld() bool {
             return tail_leased;
         }
-        pub fn beginWide() !void {
+        pub fn beginWideBand(_: u64) !void {
             if (suspended) return refusing("wide while suspended", error.TensorUnsupported);
             if (MockPlan.session.mode != .off) return refusing("nested wide", error.TensorUnsupported);
             if (fail_begin_wide) return refusing("injected beginWide failure", error.TensorUnsupported);

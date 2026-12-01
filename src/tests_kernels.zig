@@ -36,6 +36,7 @@ test {
     _ = @import("sampler_draw.zig");
     _ = @import("verify_moe.zig");
     _ = @import("verify_qmm.zig");
+    _ = @import("tensor/arena.zig");
     _ = @import("tensor/core.zig");
     _ = @import("tensor/pass.zig");
     _ = @import("tensor/pool.zig");
