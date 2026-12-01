@@ -32,10 +32,24 @@ const servedOn = contract.servedOn;
 const servedRows = contract.servedRows;
 
 fn leasedPrefillRows(config: *const model_mod.ModelConfig, prompt: []const u32) usize {
+    if (prompt.len <= 1) return 0;
     var tok = Tokenizer.initEmpty(testing.allocator);
     defer tok.deinit();
-    const backoff = @import("arch/config.zig").snapshotBackoff(config, &tok, prompt) orelse prefill_plan.SSM_SNAPSHOT_BACKOFF;
-    return prompt.len - 1 - backoff;
+    const prefix_len = prompt.len - 1;
+    const raw = @import("arch/config.zig").snapshotBackoff(config, &tok, prompt) orelse prefill_plan.SSM_SNAPSHOT_BACKOFF;
+    return prefix_len - prefill_plan.snapshotBackoffOf(true, prefix_len, false, raw);
+}
+
+test "cooler pool: leasedPrefillRows matches snapshotBackoffOf without underflow on short prompts" {
+    const cfg: model_mod.ModelConfig = .{};
+    try testing.expectEqual(@as(usize, 0), leasedPrefillRows(&cfg, &.{}));
+    try testing.expectEqual(@as(usize, 0), leasedPrefillRows(&cfg, &.{1}));
+    var short: [prefill_plan.SSM_SNAPSHOT_BACKOFF]u32 = @splat(1);
+    try testing.expectEqual(@as(usize, short.len - 1), leasedPrefillRows(&cfg, &short));
+    var at_bound: [prefill_plan.SSM_SNAPSHOT_BACKOFF + 1]u32 = @splat(1);
+    try testing.expectEqual(@as(usize, at_bound.len - 1), leasedPrefillRows(&cfg, &at_bound));
+    var past_bound: [prefill_plan.SSM_SNAPSHOT_BACKOFF + 2]u32 = @splat(1);
+    try testing.expectEqual(@as(usize, 1), leasedPrefillRows(&cfg, &past_bound));
 }
 
 fn requirePoolCapDir(comptime C: type, dir: []const u8) !void {
