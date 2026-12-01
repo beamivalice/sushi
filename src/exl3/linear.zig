@@ -433,6 +433,8 @@ pub var force_arm: ?Arm = null;
 
 /// `x` [groups * rows, in], bank g's rows contiguous.
 fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, groups: usize, rows: usize, opts: Opts) !mlx.mlx_array {
+    const scope = host_side.enter(s);
+    defer scope.end();
     try dec.requireTable();
     const tsh = mlx.getShape(p.trellis);
     if (tsh.len != 4 or tsh[0] != groups) return error.BadExl3Shape;
@@ -1830,4 +1832,73 @@ test "exl3 linear: linearSharedNormedRing in-place matches out-of-place bit-for-
             try t.expectEqualSlices(u8, std.mem.sliceAsBytes(want_r), std.mem.sliceAsBytes(got_r));
         }
     }
+}
+
+test "exl3 linear GEMM arm on Cooler stream without outer enter keeps gemmInputs on side 1 and respects mlx_at_rest" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x71e4);
+    const rnd = prng.random();
+    const dec = exl3.Decode.tabled(.spec1, .w15);
+    const in_dim: usize = 256;
+    const out_dim: usize = 256;
+    const rows: usize = 40;
+    const rate_n: usize = 32;
+
+    const was_eng = mlx.engine.enabled;
+    const was_rest = mlx.engine.mlx_at_rest.on.load(.acquire);
+    defer {
+        dropGemmInputs(1);
+        mlx.engine.mlx_at_rest.on.store(was_rest, .release);
+        mlx.engine.enabled = was_eng;
+    }
+    mlx.engine.enabled = true;
+    const es = mlx.engine.stream();
+
+    var host = try Host.init(alloc, rnd, 1, in_dim, out_dim, rate_n);
+    defer host.deinit();
+    const xs = try alloc.alloc(f32, rows * in_dim);
+    for (xs) |*v| v.* = (rnd.float(f32) * 2 - 1) * 4.0;
+    const xb = try alloc.alloc(u16, xs.len);
+    for (xb, xs) |*b, *v| {
+        b.* = bf16Bits(v.*);
+        v.* = bf16ToF32(b.*);
+    }
+
+    var p_e: root.Proj = .{ .trellis = .{}, .suh = .{}, .svh = .{} };
+    defer for ([_]mlx.mlx_array{ p_e.trellis, p_e.suh, p_e.svh }) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
+    var x_e: mlx.mlx_array = .{};
+    defer if (x_e.ctx != null) {
+        _ = mlx.mlx_array_free(x_e);
+    };
+    {
+        const scope = mlx.engine.enter(es);
+        defer scope.end();
+        p_e.trellis = try host_side.made(mlx.mlx_array_new_data(host.words.ptr, &[_]c_int{ 1, @intCast(in_dim / 16), @intCast(out_dim / 16), @intCast(rate_n) }, 4, .uint16));
+        p_e.suh = try host_side.made(mlx.mlx_array_new_data(host.suh.ptr, &[_]c_int{ 1, @intCast(in_dim) }, 2, .float16));
+        p_e.svh = try host_side.made(mlx.mlx_array_new_data(host.svh.ptr, &[_]c_int{ 1, @intCast(out_dim) }, 2, .float16));
+        x_e = try host_side.made(mlx.mlx_array_new_data(xb.ptr, &[_]c_int{ @intCast(rows), @intCast(in_dim) }, 2, .bfloat16));
+    }
+
+    _ = kernels.gemmNaxOn();
+    dropGemmInputs(0);
+    dropGemmInputs(1);
+    const off_scope = mlx.engine.makers(false);
+    defer off_scope.end();
+    try t.expectEqual(@as(u1, 0), host_side.making());
+    mlx.engine.mlx_at_rest.on.store(true, .release);
+    const breaks_before = mlx.rest_breaks.load(.acquire);
+
+    const y = try linear(es, x_e, p_e, dec);
+    defer _ = mlx.mlx_array_free(y);
+    try t.expect(mlx.engine.isOurs(y));
+    try mlx.check(mlx.mlx_array_eval(y));
+    try t.expectEqual(breaks_before, mlx.rest_breaks.load(.acquire));
+    try t.expect(gemm_cache[0].entries[0] == null);
+    try t.expect(gemm_cache[1].entries[0] != null);
 }

@@ -5340,3 +5340,94 @@ test "exl3 row32: host shape/dtype guards and Cooler unentered side-scope slots 
     defer alloc.free(got);
     try expectRelRmse(want, got, 0.015);
 }
+
+test "exl3 int8 sorted gemm rejects zero rows or zero out_dim and Cooler NAX probes/window tables stay on engine side with mlx_at_rest" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const alloc = t.allocator;
+    const dec = exl3.Decode.tabled(.spec1, .w15);
+    kernels.setDecodeParams(dec);
+    const s = mlx.gpuStream();
+
+    // 1. gemmSortedI8Into rejects n == 0 and out_dim == 0 with BadExl3Shape (preventing uint(0)-1 OOB in Metal).
+    const rate_n: usize = 16; // n=16 (2 bpw)
+    const in_dim: usize = 128;
+    const zero_u32 = [_]u32{0};
+    const one_u32 = [_]u32{1};
+    const eids = mlx.mlx_array_new_data(&zero_u32, &[_]c_int{1}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(eids);
+    const starts = mlx.mlx_array_new_data(&zero_u32, &[_]c_int{1}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(starts);
+    const nlives = mlx.mlx_array_new_data(&one_u32, &[_]c_int{1}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(nlives);
+    const tab: kernels.WindowTable = .{ .starts = starts, .nlives = nlives, .nwin = 1 };
+
+    const tr_ok_h = try alloc.alloc(u16, 1 * (in_dim / 16) * 8 * rate_n);
+    defer alloc.free(tr_ok_h);
+    @memset(tr_ok_h, 0);
+    const tr_ok = mlx.mlx_array_new_data(tr_ok_h.ptr, &[_]c_int{ 1, @intCast(in_dim / 16), 8, @intCast(rate_n) }, 4, .uint16);
+    defer _ = mlx.mlx_array_free(tr_ok);
+
+    const xq_zero = mlx.mlx_array_new_data(null, &[_]c_int{ 0, @intCast(in_dim) }, 2, .int8);
+    defer _ = mlx.mlx_array_free(xq_zero);
+    const xs_zero = mlx.mlx_array_new_data(null, &[_]c_int{ 0, @intCast(in_dim / 128) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(xs_zero);
+    try t.expectError(error.BadExl3Shape, kernels.innerGemmSortedTableOrderedI8(s, .{ .q = xq_zero, .scales = xs_zero }, tr_ok, eids, 32, true, tab, .pack));
+
+    const xq_h = std.mem.zeroes([in_dim]i8);
+    const xs_h = [_]f32{1.0};
+    const xq_one = mlx.mlx_array_new_data(&xq_h, &[_]c_int{ 1, @intCast(in_dim) }, 2, .int8);
+    defer _ = mlx.mlx_array_free(xq_one);
+    const xs_one = mlx.mlx_array_new_data(&xs_h, &[_]c_int{ 1, 1 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(xs_one);
+    const tr_zero = mlx.mlx_array_new_data(null, &[_]c_int{ 1, @intCast(in_dim / 16), 0, @intCast(rate_n) }, 4, .uint16);
+    defer _ = mlx.mlx_array_free(tr_zero);
+    try t.expectError(error.BadExl3Shape, kernels.innerGemmSortedTableOrderedI8(s, .{ .q = xq_one, .scales = xs_one }, tr_zero, eids, 32, true, tab, .pack));
+
+    // 2. Cooler-stream NAX probe and window-table builders enter host_side.enter(es) themselves so calls without an
+    // outer mlx.engine.enter(es) scope never touch MLX or fail under mlx_at_rest.
+    const was_eng = mlx.engine.enabled;
+    const was_rest = mlx.engine.mlx_at_rest.on.load(.acquire);
+    defer {
+        mlx.engine.mlx_at_rest.on.store(was_rest, .release);
+        mlx.engine.enabled = was_eng;
+    }
+    mlx.engine.enabled = true;
+    const es = mlx.engine.stream();
+    var eids_e: mlx.mlx_array = .{};
+    defer if (eids_e.ctx != null) {
+        _ = mlx.mlx_array_free(eids_e);
+    };
+    {
+        const scope = mlx.engine.enter(es);
+        defer scope.end();
+        const ev = [_]u32{ 0, 0, 1, 1 };
+        eids_e = try host_side.made(mlx.mlx_array_new_data(&ev, &[_]c_int{4}, 1, .uint32));
+    }
+    const nax_on = kernels.gemmNaxOn();
+    const off_scope = mlx.engine.makers(false);
+    defer off_scope.end();
+    try t.expectEqual(@as(u1, 0), host_side.making());
+    mlx.engine.mlx_at_rest.on.store(true, .release);
+    const breaks_before = mlx.rest_breaks.load(.acquire);
+
+    const tab_aligned = try kernels.gemmWindowTable(es, eids_e, 4, 32, true);
+    defer _ = mlx.mlx_array_free(tab_aligned.starts);
+    defer _ = mlx.mlx_array_free(tab_aligned.nlives);
+    try t.expect(mlx.engine.isOurs(tab_aligned.starts));
+    try t.expect(mlx.engine.isOurs(tab_aligned.nlives));
+
+    const tab_stride = try kernels.gemmWindowTable(es, eids_e, 4, 32, false);
+    defer _ = mlx.mlx_array_free(tab_stride.starts);
+    defer _ = mlx.mlx_array_free(tab_stride.nlives);
+    try t.expect(mlx.engine.isOurs(tab_stride.starts));
+    try t.expect(mlx.engine.isOurs(tab_stride.nlives));
+
+    if (nax_on) {
+        var taken = kernels.takeGemmNaxForTest(dec, .pack);
+        defer taken.putBack();
+        try kernels.prepareGemmNax(dec, .pack, es);
+        try kernels.prepareGemmNaxI8(dec, .pack, es);
+    }
+    try t.expectEqual(breaks_before, mlx.rest_breaks.load(.acquire));
+}

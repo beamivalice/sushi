@@ -3642,3 +3642,34 @@ test "hy4 stq: the drafter's dense decodes free the identity they share, so a DF
     try testing.expectEqual(@as(usize, 0), m.decode_eye_dim);
     try testing.expect(m.decode_eye == null);
 }
+
+test "hy4 stq: makeIdentityBf16 on Cooler stream enters host scope and respects mlx_at_rest" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const was_eng = mlx.engine.enabled;
+    const was_rest = mlx.engine.mlx_at_rest.on.load(.acquire);
+    defer {
+        mlx.engine.mlx_at_rest.on.store(was_rest, .release);
+        @import("../test_support.zig").restoreEngine(was_eng);
+    }
+    mlx.engine.enabled = true;
+    const off_scope = mlx.engine.makers(false);
+    defer off_scope.end();
+    mlx.engine.mlx_at_rest.on.store(true, .release);
+    const es = mlx.engine.stream();
+    const breaks_before = mlx.rest_breaks.load(.acquire);
+
+    const eye = try hy4_stq.makeIdentityBf16(a, es, 16);
+    defer _ = mlx.mlx_array_free(eye);
+    try testing.expect(mlx.engine.isOurs(eye));
+    try testing.expectEqual(breaks_before, mlx.rest_breaks.load(.acquire));
+    try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(eye));
+    try testing.expectEqualSlices(c_int, &.{ 16, 16 }, mlx.getShape(eye));
+    const vals = try copyF32Bytes(a, eye);
+    defer a.free(vals);
+    const floats = std.mem.bytesAsSlice(f32, vals);
+    for (0..16) |r| for (0..16) |c| {
+        const want: f32 = if (r == c) 1.0 else 0.0;
+        try testing.expectEqual(want, floats[r * 16 + c]);
+    };
+}

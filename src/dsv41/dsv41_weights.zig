@@ -1646,7 +1646,10 @@ pub fn fuseShared(lc: *LoadCtx, lins: []const *Lin) !?exl3.linear.Shared {
 /// `x` through the stacked bank `sh`: `outs[s]` is linear s's `[rows, width]` in x's dtype, owned by `sc`.
 pub fn sharedApply(sc: *Scope, sh: exl3.linear.Shared, dec: exl3.format.Decode, x: A, outs: []A) !void {
     try exl3.linear.linearSharedWith(sc.s, x, sh, dec, outs, .{ .rows = sc.rows });
-    for (outs) |o| _ = try sc.keep(o);
+    for (outs, 0..) |o, i| _ = sc.keep(o) catch |e| {
+        for (outs[i + 1 ..]) |rest| _ = mlx.mlx_array_free(rest);
+        return e;
+    };
 }
 
 /// Loads and casts `name` to `dt` as a caller-owned temporary handle (not added to `m.owned`), dropping `name` from `w`.

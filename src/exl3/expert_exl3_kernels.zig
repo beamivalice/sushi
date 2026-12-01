@@ -723,6 +723,8 @@ fn buildNaxI8GemmKernel(source: [:0]const u8, header: [:0]const u8, name: [*:0]c
 }
 
 fn probeNaxI8Gemm(kernel: mlx.mlx_fast_metal_kernel, s: mlx.mlx_stream) bool {
+    const scope = host_side.enter(s);
+    defer scope.end();
     const had_error = mlx.errorPending();
     defer if (host_side.of(s) != 1) mlx.dropLatchedErrorUnless(had_error);
     const rate_n: u32 = if (active_decode.table) |ti| codebook_tables.tables[ti].rateOf(0).n else 32;
@@ -791,6 +793,8 @@ pub fn buildNaxGemmKernel(source: [:0]const u8, header: [:0]const u8, name: [*:0
 }
 
 fn probeNaxGemm(kernel: mlx.mlx_fast_metal_kernel, s: mlx.mlx_stream) bool {
+    const scope = host_side.enter(s);
+    defer scope.end();
     const had_error = mlx.errorPending();
     // On the host's own engine a failed proof is an error of its caller's, which reads what it latched.
     defer if (host_side.of(s) != 1) mlx.dropLatchedErrorUnless(had_error);
@@ -901,10 +905,14 @@ fn buildWindowTable(s: mlx.mlx_stream, eids: mlx.mlx_array, n: c_int, win: c_int
 }
 
 pub fn gemmWindowTable(s: mlx.mlx_stream, eids: mlx.mlx_array, n: c_int, win: c_int, aligned: bool) !WindowTable {
+    const scope = host_side.enter(s);
+    defer scope.end();
     return if (aligned) buildWindowTable(s, eids, n, win) else buildStrideTable(n, win);
 }
 
 pub fn buildWindowTableHost(s: mlx.mlx_stream, eids: mlx.mlx_array, n: c_int, win: c_int) !WindowTable {
+    const scope = host_side.enter(s);
+    defer scope.end();
     const ids = try std.heap.page_allocator.alloc(u32, @intCast(n));
     defer std.heap.page_allocator.free(ids);
     var contig = mlx.mlx_array_new();
@@ -1142,6 +1150,8 @@ fn gemmSortedI8Into(
     order: TileOrder,
     into: ?mlx.mlx_array,
 ) !mlx.mlx_array {
+    const scope = host_side.enter(s);
+    defer scope.end();
     const xsh = mlx.getShape(x.q);
     const xssh = mlx.getShape(x.scales);
     const tsh = mlx.getShape(trellis);
@@ -1151,6 +1161,7 @@ fn gemmSortedI8Into(
     const n = xsh[0];
     const in_dim = xsh[1];
     const out_dim = tsh[2] * 16;
+    if (n <= 0 or in_dim <= 0 or out_dim <= 0) return error.BadExl3Shape;
     const rate = try packedRate(tsh[3]);
     if (tsh[1] * 16 != in_dim or xssh[0] != n or xssh[1] * 128 != in_dim) return error.BadExl3Shape;
     if (@rem(out_dim, 128) != 0 or tab.nwin <= 0 or !gemmNaxOn()) return error.BadExl3Shape;
@@ -1214,6 +1225,8 @@ fn buildDenseNaxI8Kernel(source: [:0]const u8, header: [:0]const u8, name: [*:0]
 }
 
 fn probeDenseNaxI8(kernel: mlx.mlx_fast_metal_kernel, s: mlx.mlx_stream) bool {
+    const scope = host_side.enter(s);
+    defer scope.end();
     const had_error = mlx.errorPending();
     defer if (host_side.of(s) != 1) mlx.dropLatchedErrorUnless(had_error);
     const rate_n: u32 = if (active_decode.table) |ti| codebook_tables.tables[ti].rateOf(0).n else 32;
@@ -1255,6 +1268,8 @@ fn probeDenseNaxI8(kernel: mlx.mlx_fast_metal_kernel, s: mlx.mlx_stream) bool {
 }
 
 pub fn innerDenseNaxI8(s: mlx.mlx_stream, x: PreparedI8, trellis: mlx.mlx_array) !mlx.mlx_array {
+    const scope = host_side.enter(s);
+    defer scope.end();
     const xsh = mlx.getShape(x.q);
     const xssh = mlx.getShape(x.scales);
     const tsh = mlx.getShape(trellis);
@@ -1333,6 +1348,8 @@ fn gemmSortedInto(
     order: TileOrder,
     into: ?mlx.mlx_array,
 ) !mlx.mlx_array {
+    const scope = host_side.enter(s);
+    defer scope.end();
     const xsh = mlx.getShape(x);
     const tsh = mlx.getShape(trellis);
     if (xsh.len != 2 or tsh.len != 4) return error.BadExl3Shape;
@@ -1340,6 +1357,7 @@ fn gemmSortedInto(
     const n = xsh[0];
     const in_dim = xsh[1];
     const out_dim = tsh[2] * 16;
+    if (n <= 0 or in_dim <= 0 or out_dim <= 0) return error.BadExl3Shape;
     const out_tiles = tsh[2];
     const rate = try packedRate(tsh[3]);
     if (tsh[1] * 16 != in_dim) return error.BadExl3Shape;
@@ -1794,6 +1812,8 @@ pub fn applyOutsInto(s: mlx.mlx_stream, kernel: mlx.mlx_fast_metal_kernel, input
 }
 
 fn applyOutsAs(s: mlx.mlx_stream, kernel: mlx.mlx_fast_metal_kernel, inputs: []const mlx.mlx_array, cfg: mlx.mlx_fast_metal_kernel_config, n_out: usize, into: ?mlx.mlx_array) !mlx.mlx_vector_array {
+    const scope = host_side.enter(s);
+    defer scope.end();
     fused_dispatches += 1;
     const inputs_vec = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);

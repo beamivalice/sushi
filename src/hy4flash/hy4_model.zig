@@ -1033,11 +1033,11 @@ pub const Model = struct {
             const rows = try self.gpa.alloc(f32, ids.len * c.dim);
             defer self.gpa.free(rows);
             try g.rows(self.gpa, ids, rows);
-            const e_rows = try o.own(mlx.mlx_array_new_data(rows.ptr, &[_]c_int{ t, @intCast(c.dim) }, 2, .float32));
+            const e_rows = try o.own(try mlx.newData(rows.ptr, &[_]c_int{ t, @intCast(c.dim) }, .float32));
             // Evaluated before `rows` is freed: an array made from host data may read it when it is evaluated.
             try mlx.check(mlx.mlx_array_eval(e_rows));
             break :blk e_rows;
-        } else try o.cast(try o.take(self.embed, try o.own(mlx.mlx_array_new_data(ids.ptr, &[_]c_int{t}, 1, .uint32)), 0), .float32);
+        } else try o.cast(try o.take(self.embed, try o.own(try mlx.newData(ids.ptr, &[_]c_int{t}, .uint32)), 0), .float32);
         const n_img: usize = if (vision) |vr| mlx.mlx_array_size(vr.rows) / c.dim else 0;
         const spliced = if (self.splicesImage(ids, vision)) blk: {
             const vr = vision.?;
@@ -1051,7 +1051,7 @@ pub const Model = struct {
                 } else d.* = @intCast(i);
             }
             if (k > n_img) return error.Hy4ImageRowsShort;
-            const sel = try o.own(mlx.mlx_array_new_data(pick.ptr, &[_]c_int{t}, 1, .uint32));
+            const sel = try o.own(try mlx.newData(pick.ptr, &[_]c_int{t}, .uint32));
             const img = try o.reshape(vr.rows, &.{ @intCast(n_img), @intCast(c.dim) });
             const out = try o.take(try o.concat(&.{ e, try o.cast(img, .float32) }, 0), sel, 0);
             // Evaluated before `pick` is freed: an array made from host data may read it when it is evaluated.
@@ -1602,9 +1602,9 @@ pub const Model = struct {
         const gathered = if (e.disk) |*d|
             try o.own(try self.gatherDiskEngram(d, e.module, mine, pf))
         else
-            try o.take(e.table, try o.own(mlx.mlx_array_new_data(mine.ptr, &[_]c_int{t * cols}, 1, .uint32)), 0);
+            try o.take(e.table, try o.own(try mlx.newData(mine.ptr, &[_]c_int{t * cols}, .uint32)), 0);
         const table_rows = try o.reshape(gathered, &.{ t, cols, @intCast(self.config.engram.head_dim) });
-        const live = try o.own(mlx.mlx_array_new_data(r.live.ptr, &[_]c_int{t}, 1, .float32));
+        const live = try o.own(try mlx.newData(r.live.ptr, &[_]c_int{t}, .float32));
         return o.result(try fwd.engramAdd(&o, hs, table_rows, live, e.tensors, null));
     }
 
@@ -1662,9 +1662,9 @@ pub const Model = struct {
             const gathered = if (e.disk) |*d|
                 try o.own(try self.gatherDiskEngram(d, e.module, mine, engram_pf))
             else
-                try o.take(e.table, try o.own(mlx.mlx_array_new_data(mine.ptr, &[_]c_int{t * cols}, 1, .uint32)), 0);
+                try o.take(e.table, try o.own(try mlx.newData(mine.ptr, &[_]c_int{t * cols}, .uint32)), 0);
             const table_rows = try o.reshape(gathered, &.{ t, cols, @intCast(c.engram.head_dim) });
-            const live = try o.own(mlx.mlx_array_new_data(r.live.ptr, &[_]c_int{t}, 1, .float32));
+            const live = try o.own(try mlx.newData(r.live.ptr, &[_]c_int{t}, .float32));
             with_engram = try keep.own(try o.result(try fwd.engramAdd(&o, hs, table_rows, live, e.tensors, at)));
         };
         {

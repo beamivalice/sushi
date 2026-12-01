@@ -180,8 +180,9 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
 }
 
 fn affineLinearBytes(v: hy4_config.Vision, rows: u64, in_w: u64, out_w: u64) u64 {
+    if (rows == 0 or in_w == 0 or out_w == 0) return 0;
     const partials: u64 = if (v.quant) |q|
-        if (in_w % q.group == 0)
+        if (q.group > 0 and in_w % q.group == 0)
             @import("../tensor/quantized.zig").partialsBytesMost(@intCast(rows), @intCast(out_w), @intCast(in_w), q.group, bf16b)
         else
             0
@@ -222,7 +223,7 @@ pub fn encodeArenaBytes(c: *const hy4_config.Config, v: hy4_config.Vision, n: u6
     // Stage 3: RMSNorm + 2x2 merger MLP + newline column.
     const rows_max = 2 *| cells;
     const s_merger = 12 *| n *| d +|
-        affineLinearBytes(v, cells, 4 *| d, dm) +| 28 *| cells *| dm +|
+        affineLinearBytes(v, cells, dm, dm) +| 28 *| cells *| dm +|
         affineLinearBytes(v, cells, dm, out) +| 8 *| rows_max *| out;
 
     const raw_scratch = @max(@max(s_embed, s_block_attn), @max(s_block_mlp, s_merger)) +| 4 *| n *| feat;
@@ -536,4 +537,43 @@ test "hy4 bill: visionEncodeArenaFloor and chunkTransientAt price the D97 encode
     q8_cfg.hy4flash.?.vision.?.quant = .{ .bits = 8, .group = 128 };
     try testing.expectEqual(floor_bf16, visionEncodeArenaFloor(&q8_cfg));
     try testing.expectEqual(@as(u64, 0), encodeArenaBytes(&config.hy4flash.?, config.hy4flash.?.vision.?, 0));
+}
+
+test "hy4 bill: encodeArenaBytes handles sub-cell patch counts, zero group, and non-2 merge without divide-by-zero or under-billing" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var config = try model_mod.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
+    defer config.deinit(a);
+    const c = config.hy4flash.?;
+    var v = c.vision.?;
+    v.quant = .{ .bits = 8, .group = 128 };
+
+    // Non-standard sub-cell patch counts (1..3 when merge=2 => cells=0) must not divide by zero in affineLinearBytes.
+    for ([_]u64{ 1, 2, 3, 5 }) |n| try testing.expect(encodeArenaBytes(&c, v, n) > 0);
+    try testing.expectEqual(@as(u64, 0), affineLinearBytes(v, 0, 4 * v.hidden, 4 * v.hidden));
+    try testing.expectEqual(@as(u64, 0), affineLinearBytes(v, 1, 0, v.hidden));
+    try testing.expectEqual(@as(u64, 0), affineLinearBytes(v, 1, v.hidden, 0));
+
+    // Zero quant group must not divide by zero.
+    var v_zero_g = v;
+    v_zero_g.quant = .{ .bits = 8, .group = 0 };
+    try testing.expect(encodeArenaBytes(&c, v_zero_g, 16) > 0);
+
+    // Non-2 merge uses dm = d * m * m (not hardcoded 4 * d) for merger input width:
+    // choose a wide out_hidden so s_merger dominates raw_scratch and verify dm-width partials are billed end-to-end.
+    var v_m4 = v;
+    v_m4.merge = 4;
+    v_m4.hidden = 64;
+    v_m4.inter = 64;
+    v_m4.heads = 1;
+    v_m4.patch = 1;
+    v_m4.out_hidden = 4096;
+    v_m4.quant = .{ .bits = 8, .group = 64 };
+    const dm: u64 = 16 * v_m4.hidden;
+    try testing.expect(affineLinearBytes(v_m4, 2, dm, dm) > affineLinearBytes(v_m4, 2, 4 * v_m4.hidden, dm));
+    var v_m4_fp = v_m4;
+    v_m4_fp.quant = null;
+    const delta_q8 = encodeArenaBytes(&c, v_m4, 32) - encodeArenaBytes(&c, v_m4_fp, 32);
+    // Both merger linears split-K: dm->dm adds 65,536 B partials (vs 16,384 B if 4*d were passed) and dm->out adds 65,536 B.
+    try testing.expect(delta_q8 >= 128 * 1024);
 }

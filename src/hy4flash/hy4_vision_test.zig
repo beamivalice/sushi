@@ -369,9 +369,7 @@ test "hy4 vision: after warmKernels an image prompt's prefill makes no pipeline 
     m.reset();
     var n_img: c_int = 0;
     for (prompt) |t| n_img += @intFromBool(t == f.config.image_id);
-    const rows = try o.own(mlx.mlx_array_new());
-    var r = rows;
-    try mlx.check(mlx.mlx_zeros(&r, &[_]c_int{ 1, n_img, @intCast(f.config.dim) }, 3, .float32, es));
+    const r = try o.zeros(&.{ 1, n_img, @intCast(f.config.dim) }, .float32);
     try mlx.check(mlx.mlx_array_eval(r));
     const before = mlx.engine.pipelinesMade().count;
     _ = try o.own(try m.forwardSpliced(prompt, .{ .rows = r }, .last));
@@ -884,4 +882,58 @@ test "hy4 vision: a Cooler load's tower warms before the seal, so an image of an
 
 test "hy4 vision: a Cooler load's tower warms before the seal, so an image of any grid compiles nothing inside a request, at the release's widths, its matrices affine 8" {
     try towerAfterWarm(true);
+}
+
+test "hy4 vision: Tower.forward on Cooler stream without outer enter keeps positions and scalars on Cooler side under mlx_at_rest" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const was_eng = mlx.engine.enabled;
+    const was_rest = mlx.engine.mlx_at_rest.on.load(.acquire);
+    defer {
+        mlx.engine.mlx_at_rest.on.store(was_rest, .release);
+        @import("../test_support.zig").restoreEngine(was_eng);
+    }
+    mlx.engine.enabled = true;
+    const es = mlx.engine.stream();
+    const v: hy4_config.Vision = .{ .layers = 1, .hidden = 64, .heads = 4, .inter = 128, .patch = 4, .merge = 2, .out_hidden = 64 };
+    var w = model_mod.Weights.init(a);
+    defer w.deinit();
+    var patches: Arr = .{};
+    defer if (patches.ctx != null) {
+        _ = mlx.mlx_array_free(patches);
+    };
+    {
+        const scope = mlx.engine.enter(es);
+        defer scope.end();
+        try releaseTower(&w, v);
+        const zeros = try a.alloc(f32, 4 * 3 * v.patch * v.patch);
+        defer a.free(zeros);
+        @memset(zeros, 0);
+        patches = try mlx.newData(zeros.ptr, &[_]c_int{ 4, @intCast(3 * v.patch * v.patch) }, .float32);
+    }
+    var tower = try hy4_vision.Tower.init(a, v, &w);
+    defer tower.deinit();
+
+    // Warm one-time cached matmul/device probes before enabling mlx_at_rest.
+    {
+        const scope = mlx.engine.enter(es);
+        defer scope.end();
+        var wo: Ops = .{ .s = es };
+        defer wo.deinit();
+        const z = try wo.zeros(&.{ 2, 2 }, .float32);
+        const mm = try wo.binary(.mm, z, z);
+        try mlx.check(mlx.mlx_array_eval(mm));
+    }
+    _ = fwd.joinedRowsMax();
+    const off_scope = mlx.engine.makers(false);
+    defer off_scope.end();
+    mlx.engine.mlx_at_rest.on.store(true, .release);
+    const breaks_before = mlx.rest_breaks.load(.acquire);
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const rows = try tower.forward(&o, patches, 2, 2, null);
+    try testing.expect(mlx.engine.isOurs(rows));
+    try mlx.check(mlx.mlx_array_eval(rows));
+    try testing.expectEqual(breaks_before, mlx.rest_breaks.load(.acquire));
+    try testing.expectEqualSlices(c_int, &.{ 2, @intCast(v.out_hidden) }, mlx.getShape(rows));
 }

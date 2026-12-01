@@ -1273,8 +1273,8 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                     break :blk try forwardDsv41With(self, &ctx, ids_mlx, m);
                 };
                 if (out.ctx != null) {
+                    defer _ = mlx.mlx_array_free(out);
                     try mlx.check(mlx.mlx_array_eval(out));
-                    _ = mlx.mlx_array_free(out);
                 }
             },
             .draft => {
@@ -1303,8 +1303,8 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 ctx.cache = &fake_cache;
                 ctx.arch_ctx.dsv41.request = req;
                 const out = try dsv41VerifyImpl(self, &ctx, payload[0..hdr.rows]);
+                defer _ = mlx.mlx_array_free(out);
                 try mlx.check(mlx.mlx_array_eval(out));
-                _ = mlx.mlx_array_free(out);
             },
             .end => {
                 const rid: u64 = @as(u64, hdr.pos) | (@as(u64, hdr.arg) << 32);
@@ -1369,14 +1369,14 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 if (views_mode) {
                     var views: [16]mlx.mlx_array = undefined;
                     try forwardRowsViews(self, segs_buf[0..count], lazy_head, views[0..count]);
-                    for (views[0..count]) |v| {
-                        try mlx.check(mlx.mlx_array_eval(v));
+                    defer for (views[0..count]) |v| {
                         _ = mlx.mlx_array_free(v);
-                    }
+                    };
+                    for (views[0..count]) |v| try mlx.check(mlx.mlx_array_eval(v));
                 } else {
                     const out = try forwardRowsWith(self, segs_buf[0..count], lazy_head);
+                    defer _ = mlx.mlx_array_free(out);
                     try mlx.check(mlx.mlx_array_eval(out));
-                    _ = mlx.mlx_array_free(out);
                 }
             },
             .draft_batch => {
