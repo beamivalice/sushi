@@ -766,6 +766,20 @@ pub const specs: []const KernelSpec = &.{
         .params = &.{.{ .name = "DIM", .kind = .fc_int }},
     },
     .{
+        .name = "sushi_hy4_swiglu_finish_prepare_i8",
+        .header = hy4_chain.header,
+        .source = hy4_chain.swiglu_finish_prepare_i8_source,
+        .inputs = &.{
+            .{ .name = "g_inner", .ty = .{ .fixed = .float16 } },
+            .{ .name = "g_svh", .ty = .{ .fixed = .float16 } },
+            .{ .name = "u_inner", .ty = .{ .fixed = .float16 } },
+            .{ .name = "u_svh", .ty = .{ .fixed = .float16 } },
+            .{ .name = "d_suh", .ty = .{ .fixed = .float16 } },
+        },
+        .outputs = &.{ .{ .name = "out", .ty = .{ .fixed = .int8 } }, .{ .name = "out_s", .ty = .{ .fixed = .float32 } } },
+        .params = &.{.{ .name = "DIM", .kind = .fc_int }},
+    },
+    .{
         .name = "sushi_hy4_recall_groups",
         .header = hy4_chain.header,
         .source = hy4_chain.groups_source,

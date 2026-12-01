@@ -30,7 +30,38 @@ const Tally = struct {
     fn t(self: *Tally, count: u64, len: u64) void {
         self.bytes += count * pool_class.poolBytes(@intCast(len));
     }
+
+    fn prepIf(self: *Tally, active: bool, count: u64, rows: u64, cols: u64) void {
+        if (active and @rem(cols, 128) == 0) {
+            self.t(count, rows * cols);
+            self.t(count, rows * (cols / 32));
+        } else {
+            self.t(count, rows * cols * act);
+        }
+    }
 };
+
+fn trunkInt8Active(c: *const Config) bool {
+    return c.trunk_dec != null and sushi_exl3.kernels.int8PrefillActive();
+}
+
+fn expertInt8Active(c: *const Config) bool {
+    return c.expert_dec != null and sushi_exl3.kernels.int8MoeActive();
+}
+
+fn sharedInt8Active(c: *const Config) bool {
+    return trunkInt8Active(c) and @rem(c.dim, 128) == 0 and @rem(c.moe_inter, 128) == 0;
+}
+
+fn fusedChainInt8Active(c: *const Config) bool {
+    return sharedInt8Active(c) and expertInt8Active(c);
+}
+
+fn prepPeakBytes(active: bool, rows: u64, cols: u64) u64 {
+    var pt: Tally = .{};
+    pt.prepIf(active, 1, rows, cols);
+    return pt.bytes;
+}
 
 /// The most the pool holds in use over one wide forward of `rows` rows ending at position `seq`, past what was in
 /// use when it began: the widest layer's peak.
@@ -279,9 +310,12 @@ fn attention(c: *const Config, li: usize, L: u64, p0: u64) u64 {
         // `exl3.linear.run` holds `prepared` and `inner` live alongside the decoded weight or `finishIndexedAs` output;
         // on the composed arm, `linearGroupedWith` also flattens transposed `obg` (`flat`).
         const flat_bytes = if (!fusedHeads(c)) pool_class.poolBytes(@intCast(L * H * hd * act)) else 0;
-        const wo_a_prep = pool_class.poolBytes(@intCast(L * H * hd * act));
+        const wo_a_i8 = trunkInt8Active(c) and @rem(c.o_lora, 128) == 0 and @rem(H * hd / c.o_groups, 128) == 0;
+        const wo_b_i8 = trunkInt8Active(c) and @rem(c.dim, 128) == 0;
+        const wo_a_prep = prepPeakBytes(wo_a_i8, L, H * hd);
+        const wo_b_prep = prepPeakBytes(wo_b_i8, L, @as(u64, c.o_groups) * c.o_lora);
         const wo_a_peak = flat_bytes + wo_a_prep + oa_bytes + @max(wo_a_dec, oa_bytes);
-        const wo_b_peak = oa_bytes + mid_bytes + oa_bytes + wo_b_out + @max(wo_b_dec, wo_b_out);
+        const wo_b_peak = oa_bytes + mid_bytes + wo_b_prep + wo_b_out + @max(wo_b_dec, wo_b_out);
         out.bytes += @max(wo_a_peak, wo_b_peak);
     } else {
         const wo_b_in: u64 = c.o_groups * c.o_lora;
@@ -297,12 +331,14 @@ fn attention(c: *const Config, li: usize, L: u64, p0: u64) u64 {
 /// Transient f16 bank decoded once by `trunk_gemm.decodeDense` when `Stq.apply` / `Stq.applyGrouped` takes the
 /// decoded NAX GEMM path (`decoded_max_weights = 1 << 26` for wide prefill `L >= DECODED_MIN_ROWS`).
 fn decodedTrunkWeight(c: *const Config, L: u64, weights: u64) u64 {
+    if (trunkInt8Active(c)) return 0;
     return decodedWeight(c, L, weights, 1 << 26);
 }
 
 /// Transient f16 bank decoded once by `trunk_gemm.decodeDense` when `rate_groups.sharedGemm` takes the decoded NAX
 /// GEMM path (`DECODED_MAX_WEIGHTS = 1 << 25` for wide prefill `L >= DECODED_MIN_ROWS`).
 fn decodedSharedWeight(c: *const Config, L: u64, weights: u64) u64 {
+    if (sharedInt8Active(c)) return 0;
     return decodedWeight(c, L, weights, sushi_exl3.trunk_gemm.DECODED_MAX_WEIGHTS);
 }
 
@@ -442,6 +478,8 @@ fn fusedChain(c: *const Config, L: u64, p: u64) u64 {
     const D: u64 = c.dim;
     const I: u64 = c.moe_inter;
     const n = L * c.top_k;
+    const routed_i8 = fusedChainInt8Active(c);
+    const shared_i8 = sharedInt8Active(c);
     const shared_dec = decodedSharedWeight(c, L, D * I);
     var base: Tally = .{};
     base.t(1, n * i32b);
@@ -450,33 +488,31 @@ fn fusedChain(c: *const Config, L: u64, p: u64) u64 {
     windows(&base, c, n, p);
 
     // 1. `prep` + `sharedGemm`: `sprep_g` freed right after `sg`, `sprep_u` right after `su`.
-    // When `c.trunk_dec` is active at wide prefill (`L >= DECODED_MIN_ROWS`), each `sharedGemm` call decodes a 1x
-    // dense f16 weight (`[I, D]`, `shared_dec`) inside `trunk_gemm.innerDense`.
     var prep_sg: Tally = .{};
-    prep_sg.t(2, n * D * act);
-    prep_sg.t(2, L * D * act);
+    prep_sg.prepIf(routed_i8, 2, n, D);
+    prep_sg.prepIf(shared_i8, 2, L, D);
     prep_sg.t(1, L * I * act);
     prep_sg.bytes += shared_dec;
     var prep_su: Tally = .{};
-    prep_su.t(2, n * D * act);
-    prep_su.t(1, L * D * act);
+    prep_su.prepIf(routed_i8, 2, n, D);
+    prep_su.prepIf(shared_i8, 1, L, D);
     prep_su.t(2, L * I * act);
     prep_su.bytes += shared_dec;
 
     // 2. `gateUp`: staged keeps both `prep`s alongside all `2 * p` planes; filled frees `prep_g` before `up`.
     const gate_up: u64 = if (c.spill_pools) blk: {
         var t: Tally = .{};
-        t.t(2, n * D * act);
+        t.prepIf(routed_i8, 2, n, D);
         t.t(2, L * I * act);
         t.t(2 * p, n * I * act);
         break :blk t.bytes;
     } else blk: {
         var gate: Tally = .{};
-        gate.t(2, n * D * act);
+        gate.prepIf(routed_i8, 2, n, D);
         gate.t(2, L * I * act);
         gate.t(p, n * I * act);
         var up: Tally = .{};
-        up.t(1, n * D * act);
+        up.prepIf(routed_i8, 1, n, D);
         up.t(2, L * I * act);
         up.t(2 * p, n * I * act);
         break :blk @max(gate.bytes, up.bytes);
@@ -484,20 +520,22 @@ fn fusedChain(c: *const Config, L: u64, p: u64) u64 {
 
     // 3. `mid_ov`: `2 * p` gate/up planes, `sg`, `su`, `mid`, `smid` (planes and `sg`/`su` freed right after).
     var mid_phase: Tally = .{};
-    mid_phase.t(2 * p + 1, n * I * act);
-    mid_phase.t(3, L * I * act);
+    mid_phase.t(2 * p, n * I * act);
+    mid_phase.prepIf(routed_i8, 1, n, I);
+    mid_phase.t(2, L * I * act);
+    mid_phase.prepIf(shared_i8, 1, L, I);
 
     // 4a. `sd = sharedGemm(smid)`: `mid`, `smid`, `sd`, plus `shared_dec` (`[D, I]` f16) inside `innerDense`
     // (`smid` freed right after).
     var shared_down: Tally = .{};
-    shared_down.t(1, n * I * act);
-    shared_down.t(1, L * I * act);
+    shared_down.prepIf(routed_i8, 1, n, I);
+    shared_down.prepIf(shared_i8, 1, L, I);
     shared_down.t(1, L * D * act);
     shared_down.bytes += shared_dec;
 
     // 4b. `dp = gemmPlanes(mid)`: `mid`, `sd`, `p` down planes (`mid` freed right after).
     var down_phase: Tally = .{};
-    down_phase.t(1, n * I * act);
+    down_phase.prepIf(routed_i8, 1, n, I);
     down_phase.t(1, L * D * act);
     down_phase.t(p, n * D * act);
 
@@ -521,6 +559,7 @@ fn combinedChain(c: *const Config, L: u64, p: u64) u64 {
     const D: u64 = c.dim;
     const I: u64 = c.moe_inter;
     const n = L * c.top_k;
+    const use_i8 = expertInt8Active(c) and @rem(D, 128) == 0 and @rem(I, 128) == 0;
     // When `shared_fold` declines at `p > direct_planes`, `applyScored` + `stqRouted*` already hold `local` (`n * i32b`)
     // and `flat` (`n * 4`) in `sc` when `shared.value` runs `sharedExpert`.
     var shared: Tally = .{};
@@ -536,28 +575,29 @@ fn combinedChain(c: *const Config, L: u64, p: u64) u64 {
     // 1. `gateUpCombined`: staged builds `2 * p` planes then combines into `g`/`u`; filled writes `g` then frees `prep0` before `u`.
     const gate_up: u64 = if (c.spill_pools) blk: {
         var staged_gemm: Tally = .{};
-        staged_gemm.t(2, n * D * act);
+        staged_gemm.prepIf(use_i8, 2, n, D);
         staged_gemm.t(2 * p, n * I * act);
         var combine_gu: Tally = .{};
         combine_gu.t(2 * p + 2, n * I * act);
         break :blk @max(staged_gemm.bytes, combine_gu.bytes);
     } else blk: {
         var gate: Tally = .{};
-        gate.t(2, n * D * act);
+        gate.prepIf(use_i8, 2, n, D);
         gate.t(1, n * I * act);
         var up: Tally = .{};
-        up.t(1, n * D * act);
+        up.prepIf(use_i8, 1, n, D);
         up.t(2, n * I * act);
         break :blk @max(gate.bytes, up.bytes);
     };
 
     // 2. `midSwigluPrepWithLimit`: `gu_gate`, `gu_up`, `mid`.
     var mid_phase: Tally = .{};
-    mid_phase.t(3, n * I * act);
+    mid_phase.t(2, n * I * act);
+    mid_phase.prepIf(use_i8, 1, n, I);
 
     // 3. `d = groupedGemm(mid)`: `mid` + one combined down plane on Cooler (`gemmPlaneOn`).
     var down_phase: Tally = .{};
-    down_phase.t(1, n * I * act);
+    down_phase.prepIf(use_i8, 1, n, I);
     down_phase.t(1, n * D * act);
 
     // 4. `finishSortedInverse(d)`: `d` + bf16 output (and after `d` is freed, `y` + f32 casts + sum).
@@ -610,7 +650,7 @@ fn sharedOpsPeak(c: *const Config, L: u64, prefix_bytes: u64, shared_bytes: u64)
         return @max(gu_peak, shared_bytes + down_scratch);
     }
     const down_dec = decodedTrunkWeight(c, L, D * I);
-    return shared_bytes + pool_class.poolBytes(@intCast(L * I * act)) + @max(down_dec, pool_class.poolBytes(@intCast(L * D * act)));
+    return shared_bytes + prepPeakBytes(trunkInt8Active(c) and @rem(D, 128) == 0, L, I) + @max(down_dec, pool_class.poolBytes(@intCast(L * D * act)));
 }
 
 /// `moeWide` over FP4 experts beside the shared expert's ops: the slots, the sort and its inverse, the gathered rows,
@@ -638,7 +678,7 @@ test "dsv41 wide attention prices one grouped head buffer across prefill spans" 
     const input_bytes = rows * (2 * 1280 + 2 * 512 + 64 * 512) * 2 + 2 * pool_class.page_bytes;
     const head_bytes = rows * 64 * 512 * 2;
     // `wo_a.applyGrouped` (`prepared` + `inner` + `oa`) exceeds `wo_b` (`oa` + `mid` + `prepared` + `inner` + `out`).
-    const wo_a_peak = rows * (64 * 512 + 2 * 8 * 1024) * 2;
+    const wo_a_peak = prepPeakBytes(trunkInt8Active(&c), rows, 64 * 512) + 2 * pool_class.poolBytes(@intCast(rows * 8 * 1024 * 2));
     try std.testing.expectEqual(@as(u64, input_bytes + head_bytes + wo_a_peak), attention(&c, 0, rows, 0));
     // Below DECODED_MIN_ROWS (1024), decoded dense does not run; on release STQ at its 5 resident rate groups,
     // phased routed dominates attention for L >= 1024.
@@ -652,16 +692,36 @@ test "dsv41 wide routed prices trunk_dec sharedGemm decoded f16 weight in fusedC
     const std = @import("std");
     const L: u64 = @intCast(sushi_exl3.trunk_gemm.DECODED_MIN_ROWS);
 
-    // 1. `fusedChain` (1 pool, top_k = 1, resident): at L = DECODED_MIN_ROWS, `prep_sg` dominates `gate_up` once
-    // `sharedGemm` decodes its 1x f16 `[I, D]` weight (`poolBytes(D * I * 2)`), whereas without `trunk_dec` or
-    // below `DECODED_MIN_ROWS` or past `DECODED_MAX_WEIGHTS` the decoded buffer is 0.
     var fused_cfg = try cfg_mod.releaseStqForTest();
     fused_cfg.top_k = 1;
     fused_cfg.spill_pools = false;
     fused_cfg.rate_groups = 1;
     const D: u64 = fused_cfg.dim;
     const I: u64 = fused_cfg.moe_inter;
+    const was_i8 = sushi_exl3.kernels.int8_prefill_force;
+    defer sushi_exl3.kernels.int8_prefill_force = was_i8;
+    const was_moe = sushi_exl3.kernels.int8_moe_force;
+    defer sushi_exl3.kernels.int8_moe_force = was_moe;
     const expected_dec = pool_class.poolBytes(@intCast(D * I * 2));
+    // With NAX + dense INT8 active (default, MoE INT8 off), both trunk and shared expert use dense INT8 (zero decoded f16 weight);
+    // without NAX or with INT8 disabled, both keep FP16 decoded scratch.
+    {
+        const nax = sushi_exl3.device.forceMatrix(true);
+        defer nax.end();
+        sushi_exl3.kernels.int8_prefill_force = true;
+        sushi_exl3.kernels.int8_moe_force = false;
+        try std.testing.expectEqual(@as(u64, 0), decodedSharedWeight(&fused_cfg, L, D * I));
+        try std.testing.expectEqual(@as(u64, 0), decodedTrunkWeight(&fused_cfg, L, D * I));
+        sushi_exl3.kernels.int8_moe_force = true;
+        try std.testing.expectEqual(@as(u64, 0), decodedSharedWeight(&fused_cfg, L, D * I));
+        try std.testing.expectEqual(@as(u64, 0), decodedTrunkWeight(&fused_cfg, L, D * I));
+        const no_nax = sushi_exl3.device.forceMatrix(false);
+        defer no_nax.end();
+        try std.testing.expectEqual(expected_dec, decodedSharedWeight(&fused_cfg, L, D * I));
+        try std.testing.expectEqual(expected_dec, decodedTrunkWeight(&fused_cfg, L, D * I));
+    }
+    sushi_exl3.kernels.int8_prefill_force = false;
+    sushi_exl3.kernels.int8_moe_force = false;
     try std.testing.expectEqual(expected_dec, decodedSharedWeight(&fused_cfg, L, D * I));
     try std.testing.expectEqual(@as(u64, 0), decodedSharedWeight(&fused_cfg, L - 1, D * I));
     try std.testing.expectEqual(@as(u64, 0), decodedSharedWeight(&fused_cfg, L, sushi_exl3.trunk_gemm.DECODED_MAX_WEIGHTS + 1));

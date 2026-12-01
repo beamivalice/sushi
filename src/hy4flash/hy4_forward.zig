@@ -508,32 +508,54 @@ pub const Swiglu = struct { gate: Lin, up: Lin, down: Lin };
 
 /// A wide chunk's trellis SwiGLU with its finishes, the SwiGLU and the down bank's prepare in one launch
 /// (`hy4_chain.swigluFinishPrepare`); null where it does not serve (a tap, a narrow chunk, a BF16 bank).
-fn swigluPreparedDown(o: *Ops, x: Arr, w: Swiglu, at: ?At) !?Arr {
+const PreparedDown = union(enum) {
+    f16: Arr,
+    i8: @import("sushi_exl3").kernels.PreparedI8,
+};
+
+fn swigluPreparedDown(o: *Ops, x: Arr, w: Swiglu, at: ?At) !?PreparedDown {
     // The stream query comes first: a reading tap makes the untapped forward's MLX calls.
     if (!mlx.streamIsGpu(o.s) or at != null or !chain_kernels_on) return null;
     const gb = w.gate.stq orelse return null;
     const ub = w.up.stq orelse return null;
     const db = w.down.stq orelse return null;
     if (!hy4_stq.wideInnerApplies(x, gb) or !hy4_stq.wideInnerApplies(x, ub) or gb.outDim() != ub.outDim() or gb.outDim() != db.inDim()) return null;
+    if (hy4_stq.bankInt8Serves(gb) and hy4_stq.bankInt8Serves(ub) and hy4_stq.bankInt8Serves(db)) {
+        const g_inner = try hy4_stq.applyInnerI8(o, x, gb);
+        const u_inner = try hy4_stq.applyInnerI8(o, x, ub);
+        const p = try hy4_chain.swigluFinishPrepareI8(o.s, g_inner, gb.svh, u_inner, ub.svh, db.suh);
+        const q = blk: {
+            errdefer _ = mlx.mlx_array_free(p[1]);
+            break :blk try o.own(p[0]);
+        };
+        return .{ .i8 = .{ .q = q, .scales = try o.own(p[1]) } };
+    }
     const g_inner = try hy4_stq.applyInner(o, x, gb);
     const u_inner = try hy4_stq.applyInner(o, x, ub);
-    return try o.own(try hy4_chain.swigluFinishPrepare(o.s, g_inner, gb.svh, u_inner, ub.svh, db.suh));
+    return .{ .f16 = try o.own(try hy4_chain.swigluFinishPrepare(o.s, g_inner, gb.svh, u_inner, ub.svh, db.suh)) };
+}
+
+fn applyPreparedDown(o: *Ops, prep: PreparedDown, b: hy4_stq.Bank) !Arr {
+    return switch (prep) {
+        .f16 => |a| hy4_stq.applyPreparedStored(o, a, b),
+        .i8 => |p| hy4_stq.applyPreparedStoredI8(o, p, b),
+    };
 }
 
 /// `down(silu(gate·x) ⊙ up·x)`: the dense layer's FFN and the shared expert (`HYV4FlashMLP`, before its norm).
 pub fn swiglu(o: *Ops, x: Arr, w: Swiglu, at: ?At) !Arr {
-    if (try swigluPreparedDown(o, x, w, at)) |prep| return o.cast(try hy4_stq.applyPreparedStored(o, prep, w.down.stq.?), .float32);
+    if (try swigluPreparedDown(o, x, w, at)) |prep| return o.cast(try applyPreparedDown(o, prep, w.down.stq.?), .float32);
     return linear(o, try swigluActAs(o, x, w, if (at == null) linearInputDtype(w.down) else .float32, at), w.down);
 }
 
 fn swigluStored(o: *Ops, x: Arr, w: Swiglu, at: ?At) !Arr {
-    if (try swigluPreparedDown(o, x, w, at)) |prep| return hy4_stq.applyPreparedStored(o, prep, w.down.stq.?);
+    if (try swigluPreparedDown(o, x, w, at)) |prep| return applyPreparedDown(o, prep, w.down.stq.?);
     return linearStored(o, try swigluActAs(o, x, w, if (at == null) linearInputDtype(w.down) else .float32, at), w.down);
 }
 
 /// `norm(swiglu(x, w), norm_w, eps)`: the dense layer's FFN and its `post_fc2_norm` (`linearNormed`).
 pub fn swigluNormed(o: *Ops, x: Arr, w: Swiglu, norm_w: Arr, eps: f32, at: ?At) !Arr {
-    if (norm_kernel_on) if (try swigluPreparedDown(o, x, w, at)) |prep| return normAs(o, try hy4_stq.applyPreparedStored(o, prep, w.down.stq.?), null, norm_w, eps, .float32);
+    if (norm_kernel_on) if (try swigluPreparedDown(o, x, w, at)) |prep| return normAs(o, try applyPreparedDown(o, prep, w.down.stq.?), null, norm_w, eps, .float32);
     return linearNormed(o, try swigluActAs(o, x, w, if (at == null) linearInputDtype(w.down) else .float32, at), w.down, norm_w, eps);
 }
 
@@ -725,8 +747,11 @@ pub fn moeFinishBack(o: *Ops, x: Arr, w: Moe, g: MoeGeometry, routed: Arr, at: ?
     if (back) |b| if (narrow and chain_kernels_on and hcKernels(o)) {
         if (w.shared.down.stq) |db| if (w.lat_up.stq) |ub| if (hy4_stq.wideInnerApplies(routed, ub)) {
             if (try swigluPreparedDown(o, x, w.shared, at)) |prep| {
-                const shared_in = try hy4_stq.applyPreparedInner(o, prep, db);
-                const up_in = try hy4_stq.applyInner(o, routed, ub);
+                const shared_in = switch (prep) {
+                    .f16 => |a| try hy4_stq.applyPreparedInner(o, a, db),
+                    .i8 => |p| try hy4_stq.applyPreparedInnerI8(o, p, db),
+                };
+                const up_in = if (hy4_stq.bankInt8Serves(ub)) try hy4_stq.applyInnerI8(o, routed, ub) else try hy4_stq.applyInner(o, routed, ub);
                 const h = try o.contiguous(try o.cast(b.h, .float32));
                 const post = try o.contiguous(try o.cast(b.post, .float32));
                 if (b.next) |nx| if (back_mix_on and mix_norm_on and hy4_hc.backInnerApplies(o.s, h, post, up_in, ub.svh, shared_in, db.svh, w.combine, nx.mix.fn_, nx.mix.scale)) {

@@ -26,6 +26,8 @@ const recipe_env = [_][*:0]const u8{
 
 pub fn addRecipeEnv(d: *manifest.Digest) void {
     for (recipe_env) |name| if (std.c.getenv(name)) |v| d.add(std.mem.span(name), std.mem.span(v));
+    d.addInt("int8_prefill", @intFromBool(@import("sushi_exl3").kernels.int8PrefillActive()));
+    d.addInt("int8_moe", @intFromBool(@import("sushi_exl3").kernels.int8MoeActive()));
 }
 
 var cached_build_key: ?[16]u8 = null;

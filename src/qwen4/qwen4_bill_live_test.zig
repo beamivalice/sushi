@@ -13,6 +13,7 @@ const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
 const settings_resolve = @import("../settings_resolve.zig");
 const slot_admission = @import("../slot_admission.zig");
 const std = @import("std");
+const sushi_exl3 = @import("sushi_exl3");
 const trunk = @import("../trunk.zig");
 const request_policy = @import("../request_policy.zig");
 const clampMaxTokens = request_policy.clampMaxTokens;
@@ -640,18 +641,54 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
     defer fused_off.deinit();
     const gib: u64 = 1 << 30;
     const mib: u64 = 1 << 20;
+    const affine_int8 = @import("../affine_int8_nax.zig");
+    const nax_gate = @import("../nax_gate.zig");
+    const saved_affine_i8 = affine_int8.override;
+    affine_int8.override = false;
+    defer affine_int8.override = saved_affine_i8;
     const plan_at = model_load.BudgetPlanner{ .io = t.io, .allocator = a, .config = &config, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
-    var got = fixtures.PinGot{};
-    for ([_]u64{ 17, 18 }) |budget| got.add(plan_at.needAt(budget * gib).?);
-    // A 32 GB M1 at iogpu.wired_limit_mb 28000 (floor 26976 MB under the 1 GiB margin): about 21 GB free, then free RAM
-    // 200 MB over and under the cut's need.
-    for ([_]u64{ 21 * gib, 6_670_866_778 + 200 * mib, 6_670_866_778 - 200 * mib }) |free| {
-        const readings = bills_machine.FitReadings{ .ceiling = .{ .declared = 28000 * mib, .working_set = 28000 * mib, .total_ram = 32 * gib, .margin = gib, .unplanned = gib }, .free = free };
-        const planner = model_load.LoadPlanner{ .plan = plan_at, .readings = readings };
-        for ([_]u64{ 17, 18 }) |budget| got.add(planner.needAt(budget * gib).? == 0);
-        got.add(streaming_budget.streamedBudgetThatFits(512 * gib, 0, planner));
+    // A 32 GB M1 has no NAX, so INT8 NAX prefill is inactive and the FP16 bill holds verbatim.
+    {
+        const no_nax = sushi_exl3.device.forceMatrix(false);
+        defer no_nax.end();
+        var got = fixtures.PinGot{};
+        for ([_]u64{ 17, 18 }) |budget| got.add(plan_at.needAt(budget * gib).?);
+        // A 32 GB M1 at iogpu.wired_limit_mb 28000 (floor 26976 MB under the 1 GiB margin): about 21 GB free, then free RAM
+        // 200 MB over and under the cut's need.
+        for ([_]u64{ 21 * gib, 6_670_866_778 + 200 * mib, 6_670_866_778 - 200 * mib }) |free| {
+            const readings = bills_machine.FitReadings{ .ceiling = .{ .declared = 28000 * mib, .working_set = 28000 * mib, .total_ram = 32 * gib, .margin = gib, .unplanned = gib }, .free = free };
+            const planner = model_load.LoadPlanner{ .plan = plan_at, .readings = readings };
+            for ([_]u64{ 17, 18 }) |budget| got.add(planner.needAt(budget * gib).? == 0);
+            got.add(streaming_budget.streamedBudgetThatFits(512 * gib, 0, planner));
+        }
+        try fixtures.pinEq("the 32 GB recipe", &.{ 6670866778, 6670866778, 1, 1, 26, 1, 1, 26, 0, 0, 4 }, got.slice());
     }
-    try fixtures.pinEq("the 32 GB recipe", &.{ 6670866778, 6670866778, 1, 1, 26, 1, 1, 26, 0, 0, 4 }, got.slice());
+    // On NAX hardware, default (routed MoE INT8 opt-in off) keeps the FP16 MoE bill `6_670_866_778`;
+    // opting into routed MoE INT8 drops the bill to `6_625_612_978`, and disabling INT8 restores `6_670_866_778`.
+    {
+        const nax = sushi_exl3.device.forceMatrix(true);
+        defer nax.end();
+        const was_i8 = sushi_exl3.kernels.int8_prefill_force;
+        defer sushi_exl3.kernels.int8_prefill_force = was_i8;
+        const was_moe = sushi_exl3.kernels.int8_moe_force;
+        defer sushi_exl3.kernels.int8_moe_force = was_moe;
+        sushi_exl3.kernels.int8_prefill_force = true;
+        sushi_exl3.kernels.int8_moe_force = false;
+        try t.expectEqual(@as(u64, 6_670_866_778), plan_at.needAt(17 * gib).?);
+        try t.expectEqual(@as(u64, 6_670_866_778), plan_at.needAt(18 * gib).?);
+        sushi_exl3.kernels.int8_moe_force = true;
+        try t.expectEqual(@as(u64, 6_625_612_978), plan_at.needAt(17 * gib).?);
+        try t.expectEqual(@as(u64, 6_625_612_978), plan_at.needAt(18 * gib).?);
+        if (nax_gate.verifyQmmNaxAvailable()) {
+            affine_int8.override = true;
+            try t.expectEqual(@as(u64, 6_635_639_986), plan_at.needAt(17 * gib).?);
+            try t.expectEqual(@as(u64, 6_635_639_986), plan_at.needAt(18 * gib).?);
+            affine_int8.override = false;
+        }
+        sushi_exl3.kernels.int8_prefill_force = false;
+        try t.expectEqual(@as(u64, 6_670_866_778), plan_at.needAt(17 * gib).?);
+        try t.expectEqual(@as(u64, 6_670_866_778), plan_at.needAt(18 * gib).?);
+    }
 }
 
 const Refused = struct { tried: u32 = 0, refused: u32 = 0, worst: u64 = 0, worst_prompt: u64 = 0 };

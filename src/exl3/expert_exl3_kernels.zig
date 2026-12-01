@@ -783,6 +783,27 @@ pub const GEMM_NAX_FRAGS: [:0]const u8 =
     \\    return nfrag(hp0.x, hp0.y, hp2.x, hp2.y, hp1.x, hp1.y, hp3.x, hp3.y);
     \\  }
     \\}
+    \\__attribute__((always_inline)) static inline uint nax_pack_i8_4(half2 a, half2 b) {
+    \\  const uchar4 c0 = as_type<uchar4>(a);
+    \\  const uchar4 c1 = as_type<uchar4>(b);
+    \\  return as_type<uint>(uchar4(c0.x, c0.z, c1.x, c1.z));
+    \\}
+    \\template<uint N>
+    \\__attribute__((always_inline)) static inline uint2 nax_wfrag_i8_k(const device uint *words, uint lane, half inv_sw_h) {
+    \\  const half2 inv2 = half2(inv_sw_h);
+    \\#if EXL3_FOLD4096
+    \\  const nfrag w = nax_wfrag_k<N, false>(words, lane);
+    \\  const half2 bias = half2(0.375h);
+    \\#else
+    \\  const nfrag w = nax_wfrag_k<N, true>(words, lane);
+    \\  const half2 bias = half2(1536.0h);
+    \\#endif
+    \\  const half2 q0 = metal::fma(half2(w[0], w[1]), inv2, bias);
+    \\  const half2 q1 = metal::fma(half2(w[2], w[3]), inv2, bias);
+    \\  const half2 q2 = metal::fma(half2(w[4], w[5]), inv2, bias);
+    \\  const half2 q3 = metal::fma(half2(w[6], w[7]), inv2, bias);
+    \\  return uint2(nax_pack_i8_4(q0, q1), nax_pack_i8_4(q2, q3));
+    \\}
     \\__attribute__((always_inline)) static inline short2 nax_origin(uint lane) {
     \\  const short qid = short(lane >> 2u);
     \\  return short2(short(((qid & 2) | short(lane & 1u)) * 4), short((qid & 4) | short((lane >> 1u) & 3u)));
@@ -833,6 +854,28 @@ pub const GEMM_NAX_FRAGS: [:0]const u8 =
     \\    if (l0) *(device y4 *)(y + o0 + col0) = y4(Y(exl3_out(float(dst[ct * 8u]))), Y(exl3_out(float(dst[ct * 8u + 1u]))), Y(exl3_out(float(dst[ct * 8u + 2u]))), Y(exl3_out(float(dst[ct * 8u + 3u]))));
     \\    if (l1) *(device y4 *)(y + o1 + col0) = y4(Y(exl3_out(float(dst[ct * 8u + 4u]))), Y(exl3_out(float(dst[ct * 8u + 5u]))), Y(exl3_out(float(dst[ct * 8u + 6u]))), Y(exl3_out(float(dst[ct * 8u + 7u]))));
     \\  }
+    \\}
+    \\__attribute__((always_inline)) static inline float nax_i8_deq(int c, float s, float acc) {
+    \\  return (s < 0.0f) ? (acc + ldexp(float(c) * (-s), -64)) : fma(float(c), s, acc);
+    \\}
+    \\template <typename Y>
+    \\static inline void nax_i8_store16(const thread float *acc, device Y *y, uint row, uint odim, uint obase, short2 origin, uint rem, float sw) {
+    \\  const size_t o0 = (size_t)(row + uint(origin.y)) * (size_t)odim;
+    \\  const size_t o1 = o0 + 8u * (size_t)odim;
+    \\  const bool l0 = uint(origin.y) < rem;
+    \\  const bool l1 = uint(origin.y) + 8u < rem;
+    \\  using y4 = vec<Y, 4>;
+    \\  for (uint ct = 0u; ct < 2u; ct++) {
+    \\    const uint col0 = obase + ct * 16u + uint(origin.x);
+    \\    if (col0 >= odim) continue;
+    \\    if (l0) *(device y4 *)(y + o0 + col0) = y4(Y(acc[ct * 8u] * sw), Y(acc[ct * 8u + 1u] * sw), Y(acc[ct * 8u + 2u] * sw), Y(acc[ct * 8u + 3u] * sw));
+    \\    if (l1) *(device y4 *)(y + o1 + col0) = y4(Y(acc[ct * 8u + 4u] * sw), Y(acc[ct * 8u + 5u] * sw), Y(acc[ct * 8u + 6u] * sw), Y(acc[ct * 8u + 7u] * sw));
+    \\  }
+    \\}
+    \\template <typename Y>
+    \\static inline void nax_i8_store32(const thread float *acc, device Y *y, uint row, uint odim, uint obase, short2 origin, uint rem, float sw) {
+    \\  nax_i8_store16(acc, y, row, odim, obase, origin, rem, sw);
+    \\  if (rem > 16u) nax_i8_store16(acc + 16u, y, row + 16u, odim, obase, origin, rem - 16u, sw);
     \\}
 ;
 
@@ -993,6 +1036,253 @@ pub const GEMM_NAX_TM_SOURCE: [:0]const u8 = metalReplaceFound(
     "wp += (size_t)OT * PACKED_W;",
     "wp += 2u * PACKED_W;",
 );
+
+/// Direct `int8 x int8 -> int32` NAX MoE GEMM (`BM=64, BN=32`, 4 SGs collaboratively decoding 16 trellis
+/// tiles per `K=128` into double-buffered 8 KB `bT_tg[2]`, 16 rows/SG `16x32x32` MMA with separated register
+/// phases so `cT[16]` dies before trellis decode and `mode::multiply` avoids zeroing `cT`).
+pub const GEMM_NAX_I8_SOURCE: [:0]const u8 =
+    \\uint win = uint(threadgroup_position_in_grid.y);
+    \\uint sg = uint(simdgroup_index_in_threadgroup);
+    \\uint lane = uint(thread_index_in_simdgroup);
+    \\constexpr uint TILE = 16u;
+    \\constexpr uint N = uint(NHW);
+    \\constexpr uint PACKED_HW = N;
+    \\constexpr uint PACKED_W = N / 2u;
+    \\constexpr uint KB = uint(IDIM) / 128u;
+    \\constexpr uint IT = uint(IDIM) / TILE;
+    \\constexpr uint OT = uint(ODIM) / TILE;
+    \\const uint start = wstarts[win];
+    \\const uint n = wnlive[win];
+    \\if (n == 0u || n > uint(WIN)) return;
+    \\const half inv_sw_h = as_type<half>(ushort(uint(INV_SW_H)));
+    \\const float sw_f32 = 1.0f / float(inv_sw_h);
+    \\const short2 origin = nax_origin(lane);
+    \\const uint output_base = uint(threadgroup_position_in_grid.x) * 32u;
+    \\const uint last_row = uint(x_shape[0]) - 1u;
+    \\const uint sg_k = sg >> 1u;
+    \\const uint sg_n = sg & 1u;
+    \\threadgroup uint bT_tg[2][4][4][2][32];
+    \\constexpr auto desc_mul = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+    \\constexpr auto desc_acc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    \\matmul2d<desc_mul, execution_simdgroup> op_mul;
+    \\matmul2d<desc_acc, execution_simdgroup> op_acc;
+    \\uint row = start;
+    \\const uint end = start + n;
+    \\while (row < end) {
+    \\  const uint run0 = row;
+    \\  const uint eid = uint(eids[row]);
+    \\  uint run_end = row + 1u;
+    \\  while (run_end < end && uint(eids[run_end]) == eid) run_end++;
+    \\  const uint nlive = run_end - row;
+    \\  const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW);
+    \\  const device uint *wp = trellis_e + ((size_t)sg_k * (size_t)OT + (size_t)(output_base / TILE + sg_n)) * PACKED_W;
+    \\  const uint sg_row = sg * 16u;
+    \\  const bool active = sg_row < nlive;
+    \\  const uint sg_nlive = active ? min(16u, nlive - sg_row) : 0u;
+    \\  const uint row0 = run0 + sg_row;
+    \\  const uint r0 = min(row0 + uint(origin.y), last_row);
+    \\  const uint r1 = min(row0 + uint(origin.y) + 8u, last_row);
+    \\  const device int8_t *x0 = x + (size_t)r0 * (size_t)IDIM + uint(origin.x);
+    \\  const device int8_t *x1 = x + (size_t)r1 * (size_t)IDIM + uint(origin.x);
+    \\  const size_t xsb0 = (size_t)r0 * (size_t)KB;
+    \\  const size_t xsb1 = (size_t)r1 * (size_t)KB;
+    \\  float acc[16];
+    \\  for (uint s = 0u; s < 16u; s++) acc[s] = 0.0f;
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint sub = 0u; sub < 4u; sub++) {
+    \\    const uint2 t = nax_wfrag_i8_k<N>(wp, lane, inv_sw_h);
+    \\    wp += 2u * (size_t)OT * PACKED_W;
+    \\    bT_tg[0][sub][sg][0][lane] = t.x;
+    \\    bT_tg[0][sub][sg][1][lane] = t.y;
+    \\  }
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  for (uint kb = 0u; kb < KB; kb++) {
+    \\    const uint buf = kb & 1u;
+    \\    const uint nxt = buf ^ 1u;
+    \\    if (active) {
+    \\      auto left = op_mul.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    \\      auto right = op_mul.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    \\      auto cT = op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
+    \\      thread uint *ap = (thread uint *)&left;
+    \\      thread uint *bp = (thread uint *)&right;
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint sub = 0u; sub < 4u; sub++) {
+    \\        const uint k_off = kb * 128u + sub * 32u;
+    \\        ap[0] = *(const device uint *)(x0 + k_off);
+    \\        ap[1] = *(const device uint *)(x1 + k_off);
+    \\        ap[2] = *(const device uint *)(x0 + k_off + 16u);
+    \\        ap[3] = *(const device uint *)(x1 + k_off + 16u);
+    \\        bp[0] = bT_tg[buf][sub][0][0][lane]; bp[1] = bT_tg[buf][sub][0][1][lane];
+    \\        bp[2] = bT_tg[buf][sub][1][0][lane]; bp[3] = bT_tg[buf][sub][1][1][lane];
+    \\        bp[4] = bT_tg[buf][sub][2][0][lane]; bp[5] = bT_tg[buf][sub][2][1][lane];
+    \\        bp[6] = bT_tg[buf][sub][3][0][lane]; bp[7] = bT_tg[buf][sub][3][1][lane];
+    \\        if (sub == 0u) op_mul.run(left, right, cT);
+    \\        else op_acc.run(left, right, cT);
+    \\      }
+    \\      const float s0 = xs[xsb0 + kb], s1 = xs[xsb1 + kb];
+    \\      if (__builtin_expect((s0 < 0.0f) || (s1 < 0.0f), 0)) {
+    \\        for (uint c = 0u; c < 4u; c++) {
+    \\          acc[0u + c] = nax_i8_deq(cT[0u + c], s0, acc[0u + c]);
+    \\          acc[4u + c] = nax_i8_deq(cT[4u + c], s1, acc[4u + c]);
+    \\          acc[8u + c] = nax_i8_deq(cT[8u + c], s0, acc[8u + c]);
+    \\          acc[12u + c] = nax_i8_deq(cT[12u + c], s1, acc[12u + c]);
+    \\        }
+    \\      } else {
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint c = 0u; c < 4u; c++) {
+    \\          acc[0u + c] = fma(float(cT[0u + c]), s0, acc[0u + c]);
+    \\          acc[4u + c] = fma(float(cT[4u + c]), s1, acc[4u + c]);
+    \\          acc[8u + c] = fma(float(cT[8u + c]), s0, acc[8u + c]);
+    \\          acc[12u + c] = fma(float(cT[12u + c]), s1, acc[12u + c]);
+    \\        }
+    \\      }
+    \\    }
+    \\    if (kb + 1u < KB) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint sub = 0u; sub < 4u; sub++) {
+    \\        const uint2 t = nax_wfrag_i8_k<N>(wp, lane, inv_sw_h);
+    \\        wp += 2u * (size_t)OT * PACKED_W;
+    \\        bT_tg[nxt][sub][sg][0][lane] = t.x;
+    \\        bT_tg[nxt][sub][sg][1][lane] = t.y;
+    \\      }
+    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\  }
+    \\  if (active) nax_i8_store16(acc, y, row0, uint(ODIM), output_base, origin, sg_nlive, sw_f32);
+    \\  if (run_end < end) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  row = run_end;
+    \\}
+;
+
+pub const GEMM_NAX_I8_TM_SOURCE: [:0]const u8 = metalReplaceFound(
+    metalReplaceFound(
+        GEMM_NAX_I8_SOURCE,
+        "const device uint *wp = trellis_e + ((size_t)sg_k * (size_t)OT + (size_t)(output_base / TILE + sg_n)) * PACKED_W;",
+        "const device uint *wp = trellis_e + ((size_t)(output_base / (2u * TILE)) * (size_t)IT * 2u + (size_t)sg_k * 2u + (size_t)sg_n) * PACKED_W;",
+    ),
+    "wp += 2u * (size_t)OT * PACKED_W;",
+    "wp += 4u * PACKED_W;",
+);
+
+pub const GEMM_NAX_I8_DENSE_SOURCE: [:0]const u8 =
+    \\uint sg = uint(simdgroup_index_in_threadgroup);
+    \\uint lane = uint(thread_index_in_simdgroup);
+    \\constexpr uint TILE = 16u;
+    \\constexpr uint N = uint(NHW);
+    \\constexpr uint PACKED_W = N / 2u;
+    \\constexpr uint KB = uint(IDIM) / 128u;
+    \\constexpr uint IT = uint(IDIM) / TILE;
+    \\constexpr uint OT = uint(ODIM) / TILE;
+    \\const half inv_sw_h = as_type<half>(ushort(uint(INV_SW_H)));
+    \\const float sw_f32 = 1.0f / float(inv_sw_h);
+    \\const short2 origin = nax_origin(lane);
+    \\const uint grp = uint(threadgroup_position_in_grid.z);
+    \\const uint groups = uint(threadgroups_per_grid.z);
+    \\const uint rows = uint(x_shape[0]) / groups;
+    \\const uint row_base = grp * rows;
+    \\const uint last_row = row_base + rows - 1u;
+    \\const uint output_base = uint(threadgroup_position_in_grid.x) * 32u;
+    \\const uint row_in_grp = uint(threadgroup_position_in_grid.y) * 128u + sg * 32u;
+    \\const bool active = row_in_grp < rows;
+    \\const uint nlive = active ? min(32u, rows - row_in_grp) : 0u;
+    \\const uint row0 = row_base + row_in_grp;
+    \\const device uint *trellis_g = (const device uint *)trellis + (size_t)grp * (size_t)IT * (size_t)OT * PACKED_W;
+    \\const uint sg_k = sg >> 1u;
+    \\const uint sg_n = sg & 1u;
+    \\const device uint *wp = trellis_g + ((size_t)sg_k * (size_t)OT + (size_t)(output_base / TILE + sg_n)) * PACKED_W;
+    \\threadgroup uint bT_tg[2][4][4][2][32];
+    \\constexpr auto desc_mul = matmul2d_descriptor(32, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+    \\constexpr auto desc_acc = matmul2d_descriptor(32, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    \\matmul2d<desc_mul, execution_simdgroup> op_mul;
+    \\matmul2d<desc_acc, execution_simdgroup> op_acc;
+    \\float acc[32];
+    \\for (uint s = 0u; s < 32u; s++) acc[s] = 0.0f;
+    \\const uint r0 = min(row0 + uint(origin.y), last_row);
+    \\const uint r1 = min(row0 + uint(origin.y) + 8u, last_row);
+    \\const uint r2 = min(row0 + 16u + uint(origin.y), last_row);
+    \\const uint r3 = min(row0 + 16u + uint(origin.y) + 8u, last_row);
+    \\const device int8_t *x0 = x + (size_t)r0 * (size_t)IDIM + uint(origin.x);
+    \\const device int8_t *x1 = x + (size_t)r1 * (size_t)IDIM + uint(origin.x);
+    \\const device int8_t *x2 = x + (size_t)r2 * (size_t)IDIM + uint(origin.x);
+    \\const device int8_t *x3 = x + (size_t)r3 * (size_t)IDIM + uint(origin.x);
+    \\const size_t xsb0 = (size_t)r0 * (size_t)KB;
+    \\const size_t xsb1 = (size_t)r1 * (size_t)KB;
+    \\const size_t xsb2 = (size_t)r2 * (size_t)KB;
+    \\const size_t xsb3 = (size_t)r3 * (size_t)KB;
+    \\#pragma clang loop unroll(full)
+    \\for (uint sub = 0u; sub < 4u; sub++) {
+    \\  const uint2 t = nax_wfrag_i8_k<N>(wp, lane, inv_sw_h);
+    \\  wp += 2u * (size_t)OT * PACKED_W;
+    \\  bT_tg[0][sub][sg][0][lane] = t.x;
+    \\  bT_tg[0][sub][sg][1][lane] = t.y;
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\for (uint kb = 0u; kb < KB; kb++) {
+    \\  const uint buf = kb & 1u;
+    \\  const uint nxt = buf ^ 1u;
+    \\  if (active) {
+    \\    auto left = op_mul.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    \\    auto right = op_mul.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    \\    auto cT = op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
+    \\    thread uint *ap = (thread uint *)&left;
+    \\    thread uint *bp = (thread uint *)&right;
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint sub = 0u; sub < 4u; sub++) {
+    \\      const uint k_off = kb * 128u + sub * 32u;
+    \\      ap[0] = *(const device uint *)(x0 + k_off);
+    \\      ap[1] = *(const device uint *)(x1 + k_off);
+    \\      ap[2] = *(const device uint *)(x0 + k_off + 16u);
+    \\      ap[3] = *(const device uint *)(x1 + k_off + 16u);
+    \\      ap[4] = *(const device uint *)(x2 + k_off);
+    \\      ap[5] = *(const device uint *)(x3 + k_off);
+    \\      ap[6] = *(const device uint *)(x2 + k_off + 16u);
+    \\      ap[7] = *(const device uint *)(x3 + k_off + 16u);
+    \\      bp[0] = bT_tg[buf][sub][0][0][lane]; bp[1] = bT_tg[buf][sub][0][1][lane];
+    \\      bp[2] = bT_tg[buf][sub][1][0][lane]; bp[3] = bT_tg[buf][sub][1][1][lane];
+    \\      bp[4] = bT_tg[buf][sub][2][0][lane]; bp[5] = bT_tg[buf][sub][2][1][lane];
+    \\      bp[6] = bT_tg[buf][sub][3][0][lane]; bp[7] = bT_tg[buf][sub][3][1][lane];
+    \\      if (sub == 0u) op_mul.run(left, right, cT);
+    \\      else op_acc.run(left, right, cT);
+    \\    }
+    \\    const float s0 = xs[xsb0 + kb], s1 = xs[xsb1 + kb], s2 = xs[xsb2 + kb], s3 = xs[xsb3 + kb];
+    \\    if (__builtin_expect((s0 < 0.0f) || (s1 < 0.0f) || (s2 < 0.0f) || (s3 < 0.0f), 0)) {
+    \\      for (uint c = 0u; c < 4u; c++) {
+    \\        acc[0u + c] = nax_i8_deq(cT[0u + c], s0, acc[0u + c]);
+    \\        acc[4u + c] = nax_i8_deq(cT[4u + c], s1, acc[4u + c]);
+    \\        acc[8u + c] = nax_i8_deq(cT[8u + c], s0, acc[8u + c]);
+    \\        acc[12u + c] = nax_i8_deq(cT[12u + c], s1, acc[12u + c]);
+    \\        acc[16u + c] = nax_i8_deq(cT[16u + c], s2, acc[16u + c]);
+    \\        acc[20u + c] = nax_i8_deq(cT[20u + c], s3, acc[20u + c]);
+    \\        acc[24u + c] = nax_i8_deq(cT[24u + c], s2, acc[24u + c]);
+    \\        acc[28u + c] = nax_i8_deq(cT[28u + c], s3, acc[28u + c]);
+    \\      }
+    \\    } else {
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint c = 0u; c < 4u; c++) {
+    \\        acc[0u + c] = fma(float(cT[0u + c]), s0, acc[0u + c]);
+    \\        acc[4u + c] = fma(float(cT[4u + c]), s1, acc[4u + c]);
+    \\        acc[8u + c] = fma(float(cT[8u + c]), s0, acc[8u + c]);
+    \\        acc[12u + c] = fma(float(cT[12u + c]), s1, acc[12u + c]);
+    \\        acc[16u + c] = fma(float(cT[16u + c]), s2, acc[16u + c]);
+    \\        acc[20u + c] = fma(float(cT[20u + c]), s3, acc[20u + c]);
+    \\        acc[24u + c] = fma(float(cT[24u + c]), s2, acc[24u + c]);
+    \\        acc[28u + c] = fma(float(cT[28u + c]), s3, acc[28u + c]);
+    \\      }
+    \\    }
+    \\  }
+    \\  if (kb + 1u < KB) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint sub = 0u; sub < 4u; sub++) {
+    \\      const uint2 t = nax_wfrag_i8_k<N>(wp, lane, inv_sw_h);
+    \\      wp += 2u * (size_t)OT * PACKED_W;
+    \\      bT_tg[nxt][sub][sg][0][lane] = t.x;
+    \\      bT_tg[nxt][sub][sg][1][lane] = t.y;
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  }
+    \\}
+    \\if (active) nax_i8_store32(acc, y, row0, uint(ODIM), output_base, origin, nlive, sw_f32);
+;
 pub const GEMM_SIMDMAT_TM_SOURCE: [:0]const u8 = metalReplaceFound(
     metalReplaceFound(GEMM_SIMDMAT_SOURCE, "(size_t)N) + (col0 / TILE) * PACKED_W;", "(size_t)N) + (col0 / (2u * TILE)) * (size_t)IT * 2u * PACKED_W;"),
     "tiles + (size_t)tk * (size_t)OT * (size_t)PACKED_W;",
@@ -1150,6 +1440,91 @@ pub const TOKEN_PAIR_PREPARE_MULTI_SOURCE: [:0]const u8 =
     \\}
 ;
 
+/// Loads `[xb + lane + {0,32,64,96}]` into `float x0..x3` without Metal fast-math FTZ losing BF16 subnormals
+/// or tiny normals (`max_ab < 0x0E00u`), setting `pre_var` true when scaled up by `2^64`.
+pub fn i8Load4Block(comptime pre_var: []const u8) []const u8 {
+    return "  float x0, x1, x2, x3;\n" ++
+        "  bool " ++ pre_var ++ " = false;\n" ++
+        "  if constexpr (sizeof(x[0]) == 2) {\n" ++
+        "    auto x_val = x[0];\n" ++
+        "    if constexpr (float(decltype(x_val)(1.00390625f)) == 1.0f) {\n" ++
+        "      const device ushort *xp = (const device ushort *)x;\n" ++
+        "      const uint u0 = xp[xb + lane];\n" ++
+        "      const uint u1 = xp[xb + lane + 32u];\n" ++
+        "      const uint u2 = xp[xb + lane + 64u];\n" ++
+        "      const uint u3 = xp[xb + lane + 96u];\n" ++
+        "      const uint a0 = u0 & 0x7FFFu, a1 = u1 & 0x7FFFu, a2 = u2 & 0x7FFFu, a3 = u3 & 0x7FFFu;\n" ++
+        "      const uint max_ab = simd_max(max(max(a0, a1), max(a2, a3)));\n" ++
+        "      " ++ pre_var ++ " = (max_ab > 0u) && (max_ab < 0x0E00u);\n" ++
+        "      if (" ++ pre_var ++ ") {\n" ++
+        "        x0 = (a0 == 0u) ? 0.0f : ((a0 < 0x0080u) ? (((u0 & 0x8000u) ? -1.0f : 1.0f) * float(a0) * 0x1.0p-69f) : as_type<float>(((u0 & 0x8000u) << 16u) | ((a0 + 0x2000u) << 16u)));\n" ++
+        "        x1 = (a1 == 0u) ? 0.0f : ((a1 < 0x0080u) ? (((u1 & 0x8000u) ? -1.0f : 1.0f) * float(a1) * 0x1.0p-69f) : as_type<float>(((u1 & 0x8000u) << 16u) | ((a1 + 0x2000u) << 16u)));\n" ++
+        "        x2 = (a2 == 0u) ? 0.0f : ((a2 < 0x0080u) ? (((u2 & 0x8000u) ? -1.0f : 1.0f) * float(a2) * 0x1.0p-69f) : as_type<float>(((u2 & 0x8000u) << 16u) | ((a2 + 0x2000u) << 16u)));\n" ++
+        "        x3 = (a3 == 0u) ? 0.0f : ((a3 < 0x0080u) ? (((u3 & 0x8000u) ? -1.0f : 1.0f) * float(a3) * 0x1.0p-69f) : as_type<float>(((u3 & 0x8000u) << 16u) | ((a3 + 0x2000u) << 16u)));\n" ++
+        "      } else {\n" ++
+        "        x0 = float(x[xb + lane]); x1 = float(x[xb + lane + 32u]); x2 = float(x[xb + lane + 64u]); x3 = float(x[xb + lane + 96u]);\n" ++
+        "      }\n" ++
+        "    } else {\n" ++
+        "      x0 = float(x[xb + lane]); x1 = float(x[xb + lane + 32u]); x2 = float(x[xb + lane + 64u]); x3 = float(x[xb + lane + 96u]);\n" ++
+        "    }\n" ++
+        "  } else {\n" ++
+        "    x0 = float(x[xb + lane]); x1 = float(x[xb + lane + 32u]); x2 = float(x[xb + lane + 64u]); x3 = float(x[xb + lane + 96u]);\n" ++
+        "  }";
+}
+
+/// Shared per-128-element Hadamard -> INT8 quantization snippet (tiny normal overflow safe, clamped, NaN/Inf safe).
+pub fn i8QuantBlock(
+    comptime out_name: []const u8,
+    comptime scale_name: []const u8,
+    comptime prefix: []const u8,
+    comptime dim: []const u8,
+    comptime base_var: []const u8,
+    comptime pre_scaled_expr: []const u8,
+) []const u8 {
+    return "  const float " ++ prefix ++ "0 = s0 + s2, " ++ prefix ++ "1 = s1 + s3, " ++ prefix ++ "2 = s0 - s2, " ++ prefix ++ "3 = s1 - s3;\n" ++
+        "  const float " ++ prefix ++ "a = max(max(metal::abs(" ++ prefix ++ "0), metal::abs(" ++ prefix ++ "1)), max(metal::abs(" ++ prefix ++ "2), metal::abs(" ++ prefix ++ "3)));\n" ++
+        "  const bool " ++ prefix ++ "fin = (simd_sum(uint(!metal::isfinite(" ++ prefix ++ "a))) == 0u);\n" ++
+        "  const float " ++ prefix ++ "m = simd_max(" ++ prefix ++ "a);\n" ++
+        "  const bool " ++ prefix ++ "pre = " ++ pre_scaled_expr ++ ";\n" ++
+        "  const bool " ++ prefix ++ "tiny = " ++ prefix ++ "fin && !" ++ prefix ++ "pre && (" ++ prefix ++ "m > 0.0f) && (" ++ prefix ++ "m < 0x1.0p-110f);\n" ++
+        "  const float " ++ prefix ++ "mu = " ++ prefix ++ "tiny ? ldexp(" ++ prefix ++ "m, 64) : " ++ prefix ++ "m;\n" ++
+        "  const float " ++ prefix ++ "i = (" ++ prefix ++ "fin && " ++ prefix ++ "mu > 0.0f) ? (127.0f / " ++ prefix ++ "mu) : 0.0f;\n" ++
+        "  " ++ out_name ++ "[" ++ base_var ++ " + lane] = char(clamp(int(metal::rint((" ++ prefix ++ "tiny ? ldexp(" ++ prefix ++ "0, 64) : " ++ prefix ++ "0) * " ++ prefix ++ "i)), -127, 127));\n" ++
+        "  " ++ out_name ++ "[" ++ base_var ++ " + lane + 32u] = char(clamp(int(metal::rint((" ++ prefix ++ "tiny ? ldexp(" ++ prefix ++ "1, 64) : " ++ prefix ++ "1) * " ++ prefix ++ "i)), -127, 127));\n" ++
+        "  " ++ out_name ++ "[" ++ base_var ++ " + lane + 64u] = char(clamp(int(metal::rint((" ++ prefix ++ "tiny ? ldexp(" ++ prefix ++ "2, 64) : " ++ prefix ++ "2) * " ++ prefix ++ "i)), -127, 127));\n" ++
+        "  " ++ out_name ++ "[" ++ base_var ++ " + lane + 96u] = char(clamp(int(metal::rint((" ++ prefix ++ "tiny ? ldexp(" ++ prefix ++ "3, 64) : " ++ prefix ++ "3) * " ++ prefix ++ "i)), -127, 127));\n" ++
+        "  if (lane == 0u) {\n" ++
+        "    const float " ++ prefix ++ "st = " ++ prefix ++ "mu * (sc / 127.0f);\n" ++
+        "    " ++ scale_name ++ "[(size_t)slot * (size_t)(uint(" ++ dim ++ ") / 128u) + block] = " ++ prefix ++ "fin ? ((" ++ prefix ++ "mu > 0.0f && (" ++ prefix ++ "pre || " ++ prefix ++ "tiny)) ? -" ++ prefix ++ "st : " ++ prefix ++ "st) : NAN;\n" ++
+        "  }";
+}
+
+pub const TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE: [:0]const u8 = metalReplaceFound(
+    metalReplaceFound(
+        metalReplaceFound(
+            TOKEN_PAIR_PREPARE_MULTI_SOURCE,
+            \\  const float x0 = float(x[xb + lane]);
+            \\  const float x1 = float(x[xb + lane + 32u]);
+            \\  const float x2 = float(x[xb + lane + 64u]);
+            \\  const float x3 = float(x[xb + lane + 96u]);
+            ,
+            i8Load4Block("x_pre"),
+        ),
+        \\  yg[yb + lane] = half((s0 + s2) * sc);
+        \\  yg[yb + lane + 32u] = half((s1 + s3) * sc);
+        \\  yg[yb + lane + 64u] = half((s0 - s2) * sc);
+        \\  yg[yb + lane + 96u] = half((s1 - s3) * sc);
+        ,
+        i8QuantBlock("yg", "yg_s", "g", "IDIM", "yb", "x_pre"),
+    ),
+    \\  yu[yb + lane] = half((s0 + s2) * sc);
+    \\  yu[yb + lane + 32u] = half((s1 + s3) * sc);
+    \\  yu[yb + lane + 64u] = half((s0 - s2) * sc);
+    \\  yu[yb + lane + 96u] = half((s1 - s3) * sc);
+    ,
+    i8QuantBlock("yu", "yu_s", "u", "IDIM", "yb", "x_pre"),
+);
+
 pub const TOKEN_SCATTER_SOURCE: [:0]const u8 =
     \\uint col = uint(thread_position_in_grid.x);
     \\uint slot = uint(thread_position_in_grid.y);
@@ -1204,6 +1579,26 @@ pub const PREPARE_SOURCE: [:0]const u8 =
     \\  y[xb + lane + 96u] = half((s1 - s3) * sc);
     \\}
 ;
+
+/// `PREPARE_SOURCE` emitting row-major `int8_t` (`y`) + per-128-block `float` scale (`scales`) with `HAD_SCALE` deferred into `scales`.
+pub const PREPARE_I8_SOURCE: [:0]const u8 = metalReplaceFound(
+    metalReplaceFound(
+        PREPARE_SOURCE,
+        \\  float4 v = float4(
+        \\    float(x[xb + lane]) * sh.x,
+        \\    float(x[xb + lane + 32u]) * sh.y,
+        \\    float(x[xb + lane + 64u]) * sh.z,
+        \\    float(x[xb + lane + 96u]) * sh.w);
+        ,
+        i8Load4Block("x_pre") ++ "\n  float4 v = float4(x0 * sh.x, x1 * sh.y, x2 * sh.z, x3 * sh.w);",
+    ),
+    \\  y[xb + lane] = half((s0 + s2) * sc);
+    \\  y[xb + lane + 32u] = half((s1 + s3) * sc);
+    \\  y[xb + lane + 64u] = half((s0 - s2) * sc);
+    \\  y[xb + lane + 96u] = half((s1 - s3) * sc);
+    ,
+    i8QuantBlock("y", "scales", "o", "IDIM", "xb", "x_pre"),
+);
 
 pub const FINISH_SOURCE: [:0]const u8 =
     \\const uint block = uint(threadgroup_position_in_grid.x);
@@ -1286,6 +1681,7 @@ pub const GEMM_WINDOW_ROWS: c_int = 32;
 
 /// Maximum run supported by all sorted-GEMM bodies; larger runs leave tail rows unwritten.
 const GEMM_WINDOW_MAX_ROWS: c_int = 32;
+pub const GEMM_I8_WINDOW_MAX_ROWS: c_int = 64;
 
 var gemm_win_cached: ?c_int = null;
 var gemm_align_cached: ?bool = null;
@@ -1328,8 +1724,46 @@ var finish_cfgs: kernel_src.CfgCache(FinishKey, 8) = .{};
 var gemm_sorted_cfgs: kernel_src.CfgCache(GemmSortedKey, 8) = .{};
 var gemm_simdmat_cfgs: kernel_src.CfgCache(GemmSortedKey, 8) = .{};
 var gemm_nax_cfgs: kernel_src.CfgCache(GemmSortedKey, 8) = .{};
+const GemmNaxI8Key = struct { in_dim: c_int, out_dim: c_int, rows: c_int, win: c_int, n: u32, inv_sw_h_bits: u16 };
+const DenseNaxI8Key = struct { in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: u32, inv_sw_h_bits: u16 };
+var gemm_nax_i8_cfgs: kernel_src.CfgCache(GemmNaxI8Key, 8) = .{};
+var dense_nax_i8_cfgs: kernel_src.CfgCache(DenseNaxI8Key, 32) = .{};
 var gemm_nax_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+var gemm_nax_i8_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+var gemm_nax_i8_tm_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+var dense_nax_i8_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+var prepare_i8_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var prepare_i8_cfgs: kernel_src.CfgCache(UnaryKey, 8) = .{};
 pub var gemm_nax_failed: bool = false;
+pub var gemm_nax_i8_failed: bool = false;
+/// Test and bench seam: force int8 NAX prefill on (true) or off (false); null reads `SUSHI_EXL3_INT8_PREFILL` (default on).
+pub var int8_prefill_force: ?bool = null;
+var int8_prefill_env: ?bool = null;
+/// Test and bench seam: force int8 NAX routed MoE prefill on (true) or off (false); null reads `SUSHI_EXL3_INT8_MOE` (default off).
+pub var int8_moe_force: ?bool = null;
+var int8_moe_env: ?bool = null;
+
+pub fn int8PrefillEnabled() bool {
+    if (int8_prefill_force) |v| return v;
+    if (int8_prefill_env) |v| return v;
+    const off = if (std.c.getenv("SUSHI_EXL3_INT8_PREFILL")) |raw| blk: {
+        const s = std.mem.span(raw);
+        break :blk std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false");
+    } else false;
+    int8_prefill_env = !off;
+    return !off;
+}
+
+pub fn int8MoeEnabled() bool {
+    if (int8_moe_force) |v| return v;
+    if (int8_moe_env) |v| return v;
+    const on = if (std.c.getenv("SUSHI_EXL3_INT8_MOE")) |raw| blk: {
+        const s = std.mem.span(raw);
+        break :blk std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
+    } else false;
+    int8_moe_env = on;
+    return on;
+}
 /// A NAX launch has worked in this process. A launch that fails after that is the launch's own failure (a pass the
 /// engine refuses by name, memory), not the arm's: it is returned, and the arm stays on.
 var gemm_nax_worked: bool = false;
@@ -1340,13 +1774,17 @@ const MidKey = struct { dim: c_int, nslots: c_int, limit: c_int = 0 };
 pub const DecodeReduceKey = struct { out_dim: c_int, rows: c_int, topk: c_int, dtype: mlx.mlx_dtype };
 var pair_gemv_cfgs: kernel_src.CfgCache(PairGemvKey, 8) = .{};
 var mid_cfgs: kernel_src.CfgCache(MidKey, 8) = .{};
+var mid_i8_cfgs: kernel_src.CfgCache(MidKey, 8) = .{};
 var reduce_cfgs: kernel_src.CfgCache(DecodeReduceKey, 8) = .{};
 var down_fused_cfgs: kernel_src.CfgCache(DownFusedKey, 8) = .{};
 var token_pair_prep_cfgs: kernel_src.CfgCache(PairPrepKey, 8) = .{};
+var token_pair_prep_i8_cfgs: kernel_src.CfgCache(PairPrepKey, 8) = .{};
 const ScatterKey = struct { dim: c_int, nslots: c_int };
 var token_scatter_cfgs: kernel_src.CfgCache(ScatterKey, 8) = .{};
 var token_pair_prepare_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var token_pair_unsorted_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var token_pair_prepare_i8_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var token_pair_unsorted_i8_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var token_scatter_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var fused_dispatches: u32 = 0;
 var apply_host_ns: u64 = 0;
@@ -1374,6 +1812,22 @@ pub fn gemmNaxOn() bool {
     return policy.naxAvailable(device.current(), .{ .gemm_nax_failed = gemm_nax_failed });
 }
 
+/// Whether zero-middleman `int8 x int8` NAX dense prefill is enabled and supported on the active hardware.
+pub fn int8PrefillActive() bool {
+    return int8PrefillEnabled() and gemmNaxOn() and !gemm_nax_i8_failed;
+}
+
+/// Whether zero-middleman `int8 x int8` NAX routed MoE prefill is enabled (opt-in `SUSHI_EXL3_INT8_MOE=1`) and active.
+pub fn int8MoeActive() bool {
+    return int8PrefillActive() and int8MoeEnabled();
+}
+
+/// Whether zero-middleman `int8 x int8` NAX prefill serves `(dec, rate, out_dim)`.
+pub fn int8NaxServes(dec: exl3.Decode, rate: exl3.Rate, out_dim: c_int) bool {
+    if (!int8PrefillActive()) return false;
+    return @rem(out_dim, 128) == 0 and exl3.int8WeightScale(dec, rate) != null;
+}
+
 /// Builds and proves the NAX GEMM kernel of `dec` and `order` now, on `s`, the stream the forwards run on: the proof
 /// is a launch like any other, so a load proves the kernel where it will run it.
 /// On the host's own engine a kernel that cannot be proven is the load's error, with what the proof latched: every GPU
@@ -1386,6 +1840,42 @@ pub fn prepareGemmNax(dec: exl3.Decode, order: TileOrder, s: mlx.mlx_stream) !vo
     defer active_decode = previous;
     active_decode = dec;
     _ = getGemmNaxKernelFor(order, s) catch |e| {
+        if (host_side.of(s) == 1) return e;
+        mlx.dropLatchedErrorUnless(had_error);
+    };
+    if (int8MoeActive()) {
+        _ = getGemmNaxI8KernelFor(order, s) catch |e| {
+            if (host_side.of(s) == 1) return e;
+            mlx.dropLatchedErrorUnless(had_error);
+        };
+    }
+    if (int8PrefillActive() and order == .pack) {
+        _ = getDenseNaxI8KernelFor(s) catch |e| {
+            if (host_side.of(s) == 1) return e;
+            mlx.dropLatchedErrorUnless(had_error);
+        };
+    }
+}
+
+pub fn prepareDenseNaxI8(dec: exl3.Decode, s: mlx.mlx_stream) !void {
+    if (!int8PrefillActive()) return;
+    const had_error = mlx.errorPending();
+    const previous = active_decode;
+    defer active_decode = previous;
+    active_decode = dec;
+    _ = getDenseNaxI8KernelFor(s) catch |e| {
+        if (host_side.of(s) == 1) return e;
+        mlx.dropLatchedErrorUnless(had_error);
+    };
+}
+
+pub fn prepareGemmNaxI8(dec: exl3.Decode, order: TileOrder, s: mlx.mlx_stream) !void {
+    if (!int8MoeActive()) return;
+    const had_error = mlx.errorPending();
+    const previous = active_decode;
+    defer active_decode = previous;
+    active_decode = dec;
+    _ = getGemmNaxI8KernelFor(order, s) catch |e| {
         if (host_side.of(s) == 1) return e;
         mlx.dropLatchedErrorUnless(had_error);
     };
@@ -1474,6 +1964,101 @@ fn getGemmNaxKernelFor(order: TileOrder, s: mlx.mlx_stream) !mlx.mlx_fast_metal_
             },
         },
     }
+}
+
+fn getGemmNaxI8KernelFor(order: TileOrder, s: mlx.mlx_stream) !mlx.mlx_fast_metal_kernel {
+    @setEvalBranchQuota(100_000);
+    const slots = if (order == .tile_major) &gemm_nax_i8_tm_kernel else &gemm_nax_i8_kernel;
+    switch (active_decode.codebook) {
+        inline else => |cb| switch (active_decode.window) {
+            inline else => |win| {
+                const slot = &slots[kernel_src.slotRow(cb, false)][win.index()];
+                if (slot.*) |k| return k;
+                if (host_side.dry()) return error.Exl3KernelProofDry;
+                var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+                defer arena.deinit();
+                const alloc = arena.allocator();
+                const header = try kernel_src.withTableRows(alloc, cb, kernel_src.naxHeader(cb, win));
+                const name = if (order == .tile_major)
+                    try kernel_src.tableKernelName(alloc, cb, comptime "sushi_exl3_k4_gemm_nax_i8_tm" ++ kernel_src.cbSuffix(cb) ++ kernel_src.winSuffix(win))
+                else
+                    try kernel_src.tableKernelName(alloc, cb, comptime "sushi_exl3_k4_gemm_nax_i8" ++ kernel_src.cbSuffix(cb) ++ kernel_src.winSuffix(win));
+                const source = if (order == .tile_major) GEMM_NAX_I8_TM_SOURCE else GEMM_NAX_I8_SOURCE;
+                const kernel = buildNaxI8GemmKernel(source, header, name.ptr, s) orelse {
+                    if (host_side.of(s) == 1) return error.MetalKernelCompileFailed;
+                    gemm_nax_i8_failed = true;
+                    return error.MetalKernelCompileFailed;
+                };
+                slot.* = kernel;
+                return kernel;
+            },
+        },
+    }
+}
+
+fn buildNaxI8GemmKernel(source: [:0]const u8, header: [:0]const u8, name: [*:0]const u8, s: mlx.mlx_stream) ?mlx.mlx_fast_metal_kernel {
+    const input_names = [_][*:0]const u8{ "x", "xs", "trellis", "eids", "wstarts", "wnlive" };
+    const output_names = [_][*:0]const u8{"y"};
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(name, in_vec, out_vec, source, header, true, false);
+    if (kernel.ctx == null) return null;
+    if (probeNaxI8Gemm(kernel, s)) return kernel;
+    _ = mlx.mlx_fast_metal_kernel_free(kernel);
+    return null;
+}
+
+fn probeNaxI8Gemm(kernel: mlx.mlx_fast_metal_kernel, s: mlx.mlx_stream) bool {
+    const had_error = mlx.errorPending();
+    defer if (host_side.of(s) != 1) mlx.dropLatchedErrorUnless(had_error);
+    const rate_n: u32 = if (active_decode.table) |ti| codebook_tables.tables[ti].rateOf(0).n else 32;
+    const ws = exl3.int8WeightScale(active_decode, .{ .n = rate_n }) orelse return false;
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const in_dim: c_int = 128;
+    const out_dim: c_int = 128;
+    if (mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, out_dim }, 2, .float16) != 0) return false;
+    if (mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1) != 0) return false;
+    if (mlx.mlx_fast_metal_kernel_config_set_grid(cfg, out_dim * 4, 1, 1) != 0) return false;
+    if (mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "IDIM", in_dim) != 0) return false;
+    if (mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ODIM", out_dim) != 0) return false;
+    if (mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "WIN", GEMM_I8_WINDOW_MAX_ROWS) != 0) return false;
+    if (mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NHW", @intCast(rate_n)) != 0) return false;
+    if (mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "INV_SW_H", @intCast(ws.inv_sw_h_bits)) != 0) return false;
+    const xh = std.mem.zeroes([128]i8);
+    const x = host_side.made(mlx.mlx_array_new_data(&xh, &[_]c_int{ 1, in_dim }, 2, .int8)) catch return false;
+    defer _ = mlx.mlx_array_free(x);
+    const xsh = [_]f32{0.0};
+    const xs = host_side.made(mlx.mlx_array_new_data(&xsh, &[_]c_int{ 1, 1 }, 2, .float32)) catch return false;
+    defer _ = mlx.mlx_array_free(xs);
+    const n_trellis = 8 * 8 * @as(usize, rate_n);
+    const th = std.heap.page_allocator.alloc(u16, n_trellis) catch return false;
+    defer std.heap.page_allocator.free(th);
+    @memset(th, 0);
+    const trellis = host_side.made(mlx.mlx_array_new_data(th.ptr, &[_]c_int{ 1, 8, 8, @intCast(rate_n) }, 4, .uint16)) catch return false;
+    defer _ = mlx.mlx_array_free(trellis);
+    const zero = [_]u32{0};
+    const one = [_]u32{1};
+    const eids = host_side.made(mlx.mlx_array_new_data(&zero, &[_]c_int{1}, 1, .uint32)) catch return false;
+    defer _ = mlx.mlx_array_free(eids);
+    const starts = host_side.made(mlx.mlx_array_new_data(&zero, &[_]c_int{1}, 1, .uint32)) catch return false;
+    defer _ = mlx.mlx_array_free(starts);
+    const nlive = host_side.made(mlx.mlx_array_new_data(&one, &[_]c_int{1}, 1, .uint32)) catch return false;
+    defer _ = mlx.mlx_array_free(nlive);
+    const inputs = [_]mlx.mlx_array{ x, xs, trellis, eids, starts, nlive };
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var outputs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs);
+    if (mlx.mlx_fast_metal_kernel_apply(&outputs, kernel, inputs_vec, cfg, s) != 0) return false;
+    if (mlx.mlx_vector_array_size(outputs) != 1) return false;
+    var out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out);
+    if (mlx.mlx_vector_array_get(&out, outputs, 0) != 0) return false;
+    if (mlx.mlx_array_eval(out) != 0) return false;
+    return !mlx.errorPending();
 }
 
 /// Metal JIT-compiles a kernel at its first EVAL, not at apply, so a source the
@@ -1782,6 +2367,229 @@ pub fn innerGemmSortedTableOrdered(
 
 /// `innerGemmSortedTableOrdered` writing its windows' live rows over `into`, a plane of the engine's of the output's
 /// shape: the rows no window of `tab` holds keep what `into` holds, so the groups of a rate-grouped bank write one plane.
+pub const PreparedI8 = struct {
+    q: mlx.mlx_array,
+    scales: mlx.mlx_array,
+
+    pub fn deinit(self: *PreparedI8) void {
+        _ = mlx.mlx_array_free(self.q);
+        _ = mlx.mlx_array_free(self.scales);
+    }
+};
+
+pub fn innerGemmSortedTableOrderedI8(
+    s: mlx.mlx_stream,
+    x: PreparedI8,
+    trellis: mlx.mlx_array,
+    eids: mlx.mlx_array,
+    win: c_int,
+    aligned: bool,
+    tab: WindowTable,
+    order: TileOrder,
+) !mlx.mlx_array {
+    return gemmSortedI8Into(s, x, trellis, eids, win, aligned, tab, order, null);
+}
+
+pub fn innerGemmSortedTableOrderedI8Into(
+    s: mlx.mlx_stream,
+    x: PreparedI8,
+    trellis: mlx.mlx_array,
+    eids: mlx.mlx_array,
+    win: c_int,
+    aligned: bool,
+    tab: WindowTable,
+    order: TileOrder,
+    into: mlx.mlx_array,
+) !mlx.mlx_array {
+    return gemmSortedI8Into(s, x, trellis, eids, win, aligned, tab, order, into);
+}
+
+fn gemmNaxI8Cfg(key: GemmNaxI8Key) !mlx.mlx_fast_metal_kernel_config {
+    if (gemm_nax_i8_cfgs.get(key)) |c| return c;
+    const c = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ key.rows, key.out_dim }, 2, .float16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "IDIM", key.in_dim));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ODIM", key.out_dim));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "WIN", key.win));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NHW", @intCast(key.n)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "INV_SW_H", @intCast(key.inv_sw_h_bits)));
+    gemm_nax_i8_cfgs.put(key, c);
+    return c;
+}
+
+fn gemmSortedI8Into(
+    s: mlx.mlx_stream,
+    x: PreparedI8,
+    trellis: mlx.mlx_array,
+    eids: mlx.mlx_array,
+    win: c_int,
+    aligned: bool,
+    tab: WindowTable,
+    order: TileOrder,
+    into: ?mlx.mlx_array,
+) !mlx.mlx_array {
+    const xsh = mlx.getShape(x.q);
+    const xssh = mlx.getShape(x.scales);
+    const tsh = mlx.getShape(trellis);
+    if (xsh.len != 2 or xssh.len != 2 or tsh.len != 4) return error.BadExl3Shape;
+    if (mlx.mlx_array_dtype(x.q) != .int8 or mlx.mlx_array_dtype(x.scales) != .float32) return error.BadExl3Shape;
+    if (win <= 0 or win > GEMM_I8_WINDOW_MAX_ROWS) return error.BadExl3Shape;
+    const n = xsh[0];
+    const in_dim = xsh[1];
+    const out_dim = tsh[2] * 16;
+    const rate = try packedRate(tsh[3]);
+    if (tsh[1] * 16 != in_dim or xssh[0] != n or xssh[1] * 128 != in_dim) return error.BadExl3Shape;
+    if (@rem(out_dim, 128) != 0 or tab.nwin <= 0 or !gemmNaxOn()) return error.BadExl3Shape;
+    const ws = exl3.int8WeightScale(active_decode, rate) orelse return error.BadExl3Shape;
+    logGemmSelector(win, aligned, tab.nwin, n);
+    const nk = try getGemmNaxI8KernelFor(order, s);
+    const cfg = try gemmNaxI8Cfg(.{ .in_dim = in_dim, .out_dim = out_dim, .rows = n, .win = win, .n = rate.n, .inv_sw_h_bits = ws.inv_sw_h_bits });
+    const grid_x = std.math.cast(c_int, @as(i64, out_dim) * 4) orelse return error.BadExl3Shape;
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, tab.nwin, 1));
+    const inputs = [_]mlx.mlx_array{ x.q, x.scales, trellis, eids, tab.starts, tab.nlives };
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var outputs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs);
+    if (applyOut(&outputs, nk, inputs_vec, cfg, s, into) != 0 or mlx.mlx_vector_array_size(outputs) != 1) return error.Exl3GemmLaunchFailed;
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, outputs, 0));
+    logFunnel(funnelReads(rate.n), rate.n, .nax, .int8);
+    gemm_nax_worked = true;
+    return out;
+}
+
+fn getDenseNaxI8KernelFor(s: mlx.mlx_stream) !mlx.mlx_fast_metal_kernel {
+    @setEvalBranchQuota(100_000);
+    switch (active_decode.codebook) {
+        inline else => |cb| switch (active_decode.window) {
+            inline else => |win| {
+                const slot = &dense_nax_i8_kernel[kernel_src.slotRow(cb, false)][win.index()];
+                if (slot.*) |k| return k;
+                if (host_side.dry()) return error.Exl3KernelProofDry;
+                var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+                defer arena.deinit();
+                const alloc = arena.allocator();
+                const header = try kernel_src.withTableRows(alloc, cb, kernel_src.naxHeader(cb, win));
+                const name = try kernel_src.tableKernelName(alloc, cb, comptime "sushi_exl3_dense_nax_i8" ++ kernel_src.cbSuffix(cb) ++ kernel_src.winSuffix(win));
+                const kernel = buildDenseNaxI8Kernel(GEMM_NAX_I8_DENSE_SOURCE, header, name.ptr, s) orelse {
+                    if (host_side.of(s) == 1) return error.MetalKernelCompileFailed;
+                    gemm_nax_i8_failed = true;
+                    return error.MetalKernelCompileFailed;
+                };
+                slot.* = kernel;
+                return kernel;
+            },
+        },
+    }
+}
+
+fn buildDenseNaxI8Kernel(source: [:0]const u8, header: [:0]const u8, name: [*:0]const u8, s: mlx.mlx_stream) ?mlx.mlx_fast_metal_kernel {
+    const input_names = [_][*:0]const u8{ "x", "xs", "trellis" };
+    const output_names = [_][*:0]const u8{"y"};
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(name, in_vec, out_vec, source, header, true, false);
+    if (kernel.ctx == null) return null;
+    if (probeDenseNaxI8(kernel, s)) return kernel;
+    _ = mlx.mlx_fast_metal_kernel_free(kernel);
+    return null;
+}
+
+fn probeDenseNaxI8(kernel: mlx.mlx_fast_metal_kernel, s: mlx.mlx_stream) bool {
+    const had_error = mlx.errorPending();
+    defer if (host_side.of(s) != 1) mlx.dropLatchedErrorUnless(had_error);
+    const rate_n: u32 = if (active_decode.table) |ti| codebook_tables.tables[ti].rateOf(0).n else 32;
+    const ws = exl3.int8WeightScale(active_decode, .{ .n = rate_n }) orelse return false;
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const in_dim: c_int = 128;
+    const out_dim: c_int = 128;
+    if (mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, out_dim }, 2, .float16) != 0) return false;
+    if (mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1) != 0) return false;
+    if (mlx.mlx_fast_metal_kernel_config_set_grid(cfg, out_dim * 4, 1, 1) != 0) return false;
+    if (mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "IDIM", in_dim) != 0) return false;
+    if (mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ODIM", out_dim) != 0) return false;
+    if (mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NHW", @intCast(rate_n)) != 0) return false;
+    if (mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "INV_SW_H", @intCast(ws.inv_sw_h_bits)) != 0) return false;
+    const xh = std.mem.zeroes([128]i8);
+    const x = host_side.made(mlx.mlx_array_new_data(&xh, &[_]c_int{ 1, in_dim }, 2, .int8)) catch return false;
+    defer _ = mlx.mlx_array_free(x);
+    const xsh = [_]f32{0.0};
+    const xs = host_side.made(mlx.mlx_array_new_data(&xsh, &[_]c_int{ 1, 1 }, 2, .float32)) catch return false;
+    defer _ = mlx.mlx_array_free(xs);
+    const th = std.heap.page_allocator.alloc(u16, 8 * 8 * @as(usize, rate_n)) catch return false;
+    defer std.heap.page_allocator.free(th);
+    @memset(th, 0);
+    const trellis = host_side.made(mlx.mlx_array_new_data(th.ptr, &[_]c_int{ 1, 8, 8, @intCast(rate_n) }, 4, .uint16)) catch return false;
+    defer _ = mlx.mlx_array_free(trellis);
+    const inputs = [_]mlx.mlx_array{ x, xs, trellis };
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var outputs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs);
+    if (mlx.mlx_fast_metal_kernel_apply(&outputs, kernel, inputs_vec, cfg, s) != 0) return false;
+    if (mlx.mlx_vector_array_size(outputs) != 1) return false;
+    var out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out);
+    if (mlx.mlx_vector_array_get(&out, outputs, 0) != 0) return false;
+    if (mlx.mlx_array_eval(out) != 0) return false;
+    return !mlx.errorPending();
+}
+
+pub fn innerDenseNaxI8(s: mlx.mlx_stream, x: PreparedI8, trellis: mlx.mlx_array) !mlx.mlx_array {
+    const xsh = mlx.getShape(x.q);
+    const xssh = mlx.getShape(x.scales);
+    const tsh = mlx.getShape(trellis);
+    if (xsh.len != 2 or xssh.len != 2 or tsh.len != 4 or tsh[0] < 1) return error.BadExl3Shape;
+    if (mlx.mlx_array_dtype(x.q) != .int8 or mlx.mlx_array_dtype(x.scales) != .float32) return error.BadExl3Shape;
+    const groups = tsh[0];
+    const total_rows = xsh[0];
+    if (total_rows <= 0 or @rem(total_rows, groups) != 0) return error.BadExl3Shape;
+    const rows = @divExact(total_rows, groups);
+    const in_dim = xsh[1];
+    const out_dim = tsh[2] * 16;
+    const rate = try packedRate(tsh[3]);
+    if (in_dim <= 0 or out_dim <= 0) return error.BadExl3Shape;
+    if (tsh[1] * 16 != in_dim or xssh[0] != total_rows or xssh[1] * 128 != in_dim) return error.BadExl3Shape;
+    if (@rem(out_dim, 128) != 0 or !gemmNaxOn()) return error.BadExl3Shape;
+    const grid_x = std.math.cast(c_int, @as(i64, out_dim) * 4) orelse return error.BadExl3Shape;
+    const grid_y = std.math.cast(c_int, @divFloor(@as(i64, rows) + 127, 128)) orelse return error.BadExl3Shape;
+    const ws = exl3.int8WeightScale(active_decode, rate) orelse return error.BadExl3Shape;
+    const k = try getDenseNaxI8KernelFor(s);
+    const key = DenseNaxI8Key{ .in_dim = in_dim, .out_dim = out_dim, .rows = total_rows, .groups = groups, .n = rate.n, .inv_sw_h_bits = ws.inv_sw_h_bits };
+    const cfg = dense_nax_i8_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ total_rows, out_dim }, 2, .float16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "IDIM", in_dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ODIM", out_dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NHW", @intCast(rate.n)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "INV_SW_H", @intCast(ws.inv_sw_h_bits)));
+        dense_nax_i8_cfgs.put(key, c);
+        break :blk c;
+    };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, grid_y, groups));
+    const inputs = [_]mlx.mlx_array{ x.q, x.scales, trellis };
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var outputs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs);
+    if (applyOut(&outputs, k, inputs_vec, cfg, s, null) != 0 or mlx.mlx_vector_array_size(outputs) != 1) return error.Exl3GemmLaunchFailed;
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, outputs, 0));
+    logFunnel(funnelReads(rate.n), rate.n, .nax, .int8);
+    gemm_nax_worked = true;
+    return out;
+}
+
 pub fn innerGemmSortedTableOrderedInto(
     s: mlx.mlx_stream,
     x: mlx.mlx_array,
@@ -1872,6 +2680,80 @@ fn gemmSortedInto(
     const cfg = try sortedGemmCfg(&gemm_sorted_cfgs, key);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, out_tiles * 128, tab.nwin, 1));
     return applySortedGemm(s, try getGemmSortedKernel(order), cfg, x, trellis, eids, tab, into);
+}
+
+fn getPrepareI8Kernel() !mlx.mlx_fast_metal_kernel {
+    if (prepare_i8_kernel) |k| return k;
+    const input_names = [_][*:0]const u8{ "x", "suh", "slots" };
+    const output_names = [_][*:0]const u8{ "y", "scales" };
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        "sushi_exl3_prepare_h128_i8",
+        in_vec,
+        out_vec,
+        PREPARE_I8_SOURCE,
+        "",
+        true,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    prepare_i8_kernel = kernel;
+    return kernel;
+}
+
+fn gridSlotsY(rows: c_int) !c_int {
+    if (rows <= 0) return error.BadExl3Shape;
+    return std.math.cast(c_int, @divFloor(@as(i64, rows) + 31, 32)) orelse error.BadExl3Shape;
+}
+
+pub fn prepareIndexedI8(s: mlx.mlx_stream, x_in: mlx.mlx_array, suh: mlx.mlx_array, slots: mlx.mlx_array) !PreparedI8 {
+    const ssh = mlx.getShape(slots);
+    if (ssh.len != 1) return error.BadExl3Shape;
+    const topk = ssh[0];
+    const xsh = mlx.getShape(x_in);
+    const in_dim = xsh[xsh.len - 1];
+    if (topk <= 0 or in_dim <= 0 or @rem(in_dim, 128) != 0) return error.BadExl3Shape;
+    if (xsh.len > 2 or (xsh.len == 2 and xsh[0] != topk)) return error.BadExl3Shape;
+    const grid_y = try gridSlotsY(topk);
+    var x = x_in;
+    var owned = false;
+    if (xsh.len == 1) {
+        var b = mlx.mlx_array_new();
+        const shape = [_]c_int{ topk, in_dim };
+        try mlx.check(mlx.mlx_broadcast_to(&b, x_in, &shape, 2, s));
+        x = b;
+        owned = true;
+    }
+    defer if (owned) {
+        _ = mlx.mlx_array_free(x);
+    };
+    const blocks = @divExact(in_dim, 128);
+    const key = UnaryKey{ .dim = in_dim, .topk = topk };
+    const cfg = prepare_i8_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        const q_shape = [_]c_int{ topk, in_dim };
+        const s_shape = [_]c_int{ topk, blocks };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &q_shape, 2, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &s_shape, 2, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, in_dim, grid_y, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "IDIM", in_dim));
+        prepare_i8_cfgs.put(key, c);
+        break :blk c;
+    };
+    const outputs_vec = try applyOuts(s, try getPrepareI8Kernel(), &.{ x, suh, slots }, cfg, 2);
+    defer _ = mlx.mlx_vector_array_free(outputs_vec);
+    var q = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(q);
+    var scales = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(scales);
+    try mlx.check(mlx.mlx_vector_array_get(&q, outputs_vec, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&scales, outputs_vec, 1));
+    return .{ .q = q, .scales = scales };
 }
 
 fn getPrepareKernel() !mlx.mlx_fast_metal_kernel {
@@ -2863,6 +3745,16 @@ pub const MID_MULTI_SOURCE: [:0]const u8 =
     \\}
 ;
 
+pub const MID_MULTI_I8_SOURCE: [:0]const u8 = metalReplaceFound(
+    MID_MULTI_SOURCE,
+    \\  yd[xb + lane] = half((s0 + s2) * sc);
+    \\  yd[xb + lane + 32u] = half((s1 + s3) * sc);
+    \\  yd[xb + lane + 64u] = half((s0 - s2) * sc);
+    \\  yd[xb + lane + 96u] = half((s1 - s3) * sc);
+    ,
+    i8QuantBlock("yd", "yd_s", "d", "ODIM", "xb", "false"),
+);
+
 pub const REDUCE_SOURCE: [:0]const u8 =
     \\threadgroup float vals[uint(TOPK) * 128u];
     \\uint block = uint(threadgroup_position_in_grid.x);
@@ -2986,6 +3878,7 @@ fn logFunnel(on: bool, n: u32, arm: FunnelArm, dtype: mlx.mlx_dtype) void {
 var pair_gemv_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 var pair_gemv_grouped_kernel: GroupedSlots = @splat(kernel_src.no_kernels);
 var mid_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var mid_i8_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var reduce_shared_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var reduce_shared_lead_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -3117,6 +4010,38 @@ pub fn midSwigluPrepWithLimit(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_
     return a;
 }
 
+pub fn midSwigluPrepWithLimitI8(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, svhg: mlx.mlx_array, svhu: mlx.mlx_array, suhd: mlx.mlx_array, slots: mlx.mlx_array, dim: c_int, nslots: c_int, limit: c_int) !PreparedI8 {
+    if (dim <= 0 or @rem(dim, 128) != 0) return error.BadExl3Shape;
+    const grid_y = try gridSlotsY(nslots);
+    const key = MidKey{ .dim = dim, .nslots = nslots, .limit = limit };
+    const cfg = mid_i8_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        const q_sh = [_]c_int{ nslots, dim };
+        const s_sh = [_]c_int{ nslots, @divExact(dim, 128) };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &q_sh, 2, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &s_sh, 2, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, dim, grid_y, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ODIM", dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "CLAMP_LIMIT", limit));
+        mid_i8_cfgs.put(key, c);
+        break :blk c;
+    };
+    const ins = [_][*:0]const u8{ "ig", "iu", "svhg", "svhu", "suhd", "slots" };
+    const outs = [_][*:0]const u8{ "yd", "yd_s" };
+    const kernel = try getNamedKernel(&mid_i8_kernel, "sushi_exl3_mid_swiglu_i8", &ins, &outs, MID_MULTI_I8_SOURCE, "");
+    const ov = try applyOuts(s, kernel, &.{ ig, iu, svhg, svhu, suhd, slots }, cfg, 2);
+    defer _ = mlx.mlx_vector_array_free(ov);
+    var q = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(q);
+    var scales = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(scales);
+    try mlx.check(mlx.mlx_vector_array_get(&q, ov, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&scales, ov, 1));
+    return .{ .q = q, .scales = scales };
+}
+
 /// One simdgroup per (row, k) slot, so the threadgroup cannot hold more slots
 /// than Metal allows threads.
 pub const REDUCE_MAX_TOPK: c_int = policy.REDUCE_MAX_TOPK;
@@ -3214,6 +4139,57 @@ pub fn pairPrepareFromTokens(s: mlx.mlx_stream, x: mlx.mlx_array, suhg: mlx.mlx_
     try mlx.check(mlx.mlx_vector_array_get(&a, ov, 0));
     try mlx.check(mlx.mlx_vector_array_get(&b, ov, 1));
     return .{ a, b };
+}
+
+pub const PairPreparedI8 = struct {
+    gate: PreparedI8,
+    up: PreparedI8,
+};
+
+pub fn pairPrepareFromTokensI8(s: mlx.mlx_stream, x: mlx.mlx_array, suhg: mlx.mlx_array, suhu: mlx.mlx_array, slots: mlx.mlx_array, order: ?mlx.mlx_array, in_dim: c_int, nslots: c_int, topk: c_int) !PairPreparedI8 {
+    if (in_dim <= 0 or @rem(in_dim, 128) != 0 or topk <= 0) return error.BadExl3Shape;
+    const grid_y = try gridSlotsY(nslots);
+    const key = PairPrepKey{ .in_dim = in_dim, .nslots = nslots, .topk = topk };
+    const cfg = token_pair_prep_i8_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        const q_sh = [_]c_int{ nslots, in_dim };
+        const s_sh = [_]c_int{ nslots, @divExact(in_dim, 128) };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &q_sh, 2, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &s_sh, 2, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &q_sh, 2, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &s_sh, 2, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, in_dim, grid_y, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "IDIM", in_dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOPK", topk));
+        token_pair_prep_i8_cfgs.put(key, c);
+        break :blk c;
+    };
+    const ins = [_][*:0]const u8{ "x", "suhg", "suhu", "slots", "order" };
+    const outs = [_][*:0]const u8{ "yg", "yg_s", "yu", "yu_s" };
+    const kernel = if (order != null)
+        try getNamedKernel(&token_pair_prepare_i8_kernel, "sushi_exl3_token_pair_prepare_i8", &ins, &outs, TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE, "")
+    else
+        try getNamedKernel(&token_pair_unsorted_i8_kernel, "sushi_exl3_token_pair_unsorted_i8", ins[0..4], &outs, metalReplaceFound(TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE, "const uint orig = uint(order[slot]);", "const uint orig = slot;"), "");
+    const ov = if (order) |sorted|
+        try applyOuts(s, kernel, &.{ x, suhg, suhu, slots, sorted }, cfg, 4)
+    else
+        try applyOuts(s, kernel, &.{ x, suhg, suhu, slots }, cfg, 4);
+    defer _ = mlx.mlx_vector_array_free(ov);
+    var gq = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(gq);
+    var gs = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(gs);
+    var uq = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(uq);
+    var us = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(us);
+    try mlx.check(mlx.mlx_vector_array_get(&gq, ov, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&gs, ov, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&uq, ov, 2));
+    try mlx.check(mlx.mlx_vector_array_get(&us, ov, 3));
+    return .{ .gate = .{ .q = gq, .scales = gs }, .up = .{ .q = uq, .scales = us } };
 }
 
 fn scatterSorted(s: mlx.mlx_stream, x: mlx.mlx_array, order: mlx.mlx_array, dim: c_int, nslots: c_int) !mlx.mlx_array {
@@ -9775,5 +10751,321 @@ test "exl3 downFinishReduce guards zero-weight infinite slots against NaN poison
         const gsp = (mlx.mlx_array_data_float32(got_s) orelse return error.Unreadable)[0..n_el];
         for (gsp) |v| try t.expect(std.math.isFinite(v));
         try t.expectEqualSlices(f32, wsp, gsp);
+    }
+}
+
+test "exl3 int8 nax parity matches f16 nax across codebooks, rates, shapes, and tile orders" {
+    try mlx.requireGpu();
+    if (!gemmNaxOn()) return error.SkipZigTest;
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    const was_dec = active_decode;
+    defer setDecodeParams(was_dec);
+    const was_simdmat = gemm_simdmat_force;
+    defer gemm_simdmat_force = was_simdmat;
+    gemm_simdmat_force = false;
+
+    const spec1_w15_idx: u8 = blk: {
+        for (codebook_tables.tables, 0..) |tb, i| {
+            if (std.mem.eql(u8, tb.name, "spec1-w15")) break :blk @intCast(i);
+        }
+        return error.SkipZigTest;
+    };
+
+    const Case = struct { dec: exl3.Decode, rates: []const u32 };
+    const cases = [_]Case{
+        .{ .dec = .{ .codebook = .pair1, .window = .w16 }, .rates = &.{ 24, 32, 40, 48, 56, 64 } },
+        .{ .dec = .{ .codebook = .spec1, .window = .w15, .table = spec1_w15_idx }, .rates = &.{ 24, 32, 40, 48, 64, 80, 96, 128 } },
+        .{ .dec = exl3.Decode.tabled(.std1, .w16), .rates = &.{ 32, 64 } },
+        .{ .dec = .{ .codebook = .alpha, .window = .w16 }, .rates = &.{32} },
+        .{ .dec = .{ .codebook = .mcg, .window = .w16 }, .rates = &.{ 32, 48, 64 } },
+        .{ .dec = .{ .codebook = .mul1, .window = .w16 }, .rates = &.{ 32, 48 } },
+    };
+
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x18a7_57a9);
+    const rnd = prng.random();
+
+    const experts: usize = 4;
+    for (cases) |c| {
+        setDecodeParams(c.dec);
+        for (c.rates) |n| {
+            const shape = if (n == 48 or n == 96 or n == 128) [2]usize{ 384, 512 } else [2]usize{ 256, 256 };
+            const it = shape[0] / 16;
+            const ot = shape[1] / 16;
+            const per = it * ot * n;
+            const pack = try alloc.alloc(u16, experts * per);
+            for (pack) |*v| v.* = @truncate(rnd.int(u32));
+            const major = try alloc.alloc(u16, pack.len);
+            for (0..experts) |e| @import("layout.zig").tileMajor(u16, major[e * per ..][0..per], pack[e * per ..][0..per], it, ot, n);
+
+            const dims = [_]c_int{ @intCast(experts), @intCast(it), @intCast(ot), @intCast(n) };
+            const tr_pack = mlx.mlx_array_new_data(pack.ptr, &dims, 4, .uint16);
+            defer _ = mlx.mlx_array_free(tr_pack);
+            const tr_major = mlx.mlx_array_new_data(major.ptr, &dims, 4, .uint16);
+            defer _ = mlx.mlx_array_free(tr_major);
+
+            const suh_h = try alloc.alloc(u16, experts * shape[0]);
+            for (suh_h) |*v| v.* = if ((rnd.int(u8) & 1) == 0) exl3.f32ToF16Bits(1.0) else exl3.f32ToF16Bits(-1.0);
+            const suh = mlx.mlx_array_new_data(suh_h.ptr, &[_]c_int{ @intCast(experts), @intCast(shape[0]) }, 2, .float16);
+            defer _ = mlx.mlx_array_free(suh);
+
+            // Cover single-row tail (<16), exact 16 boundary, >16 (multi-SG), and multi-window (>64).
+            const row_counts: []const usize = if (n == 40 or n == 96) &.{ 1, 7, 16, 17, 25, 32, 45, 96 } else &.{ 16, 25 };
+            for (row_counts) |rows| {
+                const ids = try alloc.alloc(u32, rows);
+                for (ids) |*v| v.* = rnd.uintLessThan(u32, @intCast(experts));
+                std.mem.sort(u32, ids, {}, std.sort.asc(u32));
+                const eids = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(rows)}, 1, .uint32);
+                defer _ = mlx.mlx_array_free(eids);
+
+                const xh = try alloc.alloc(u16, rows * shape[0]);
+                for (xh) |*v| {
+                    // Mix normal activation magnitudes (gaussian-like sum of uniforms).
+                    const f = (rnd.float(f32) + rnd.float(f32) + rnd.float(f32) - 1.5) * 0.5;
+                    v.* = exl3.f32ToF16Bits(f);
+                }
+                const x_raw = mlx.mlx_array_new_data(xh.ptr, &[_]c_int{ @intCast(rows), @intCast(shape[0]) }, 2, .float16);
+                defer _ = mlx.mlx_array_free(x_raw);
+
+                const prep_f16 = try prepareIndexed(s, x_raw, suh, eids);
+                defer _ = mlx.mlx_array_free(prep_f16);
+                var prep_i8 = try prepareIndexedI8(s, x_raw, suh, eids);
+                defer prep_i8.deinit();
+
+                const tab_f16 = try gemmWindowTable(s, eids, @intCast(rows), 32, true);
+                defer _ = mlx.mlx_array_free(tab_f16.starts);
+                defer _ = mlx.mlx_array_free(tab_f16.nlives);
+                const i8_win: c_int = if (rows > 32) GEMM_I8_WINDOW_MAX_ROWS else 32;
+                const i8_aligned = (rows != 45);
+                const tab_i8 = try gemmWindowTable(s, eids, @intCast(rows), i8_win, i8_aligned);
+                defer _ = mlx.mlx_array_free(tab_i8.starts);
+                defer _ = mlx.mlx_array_free(tab_i8.nlives);
+
+                for ([_]TileOrder{ .pack, .tile_major }) |order| {
+                    const tr = if (order == .pack) tr_pack else tr_major;
+                    const want = try innerGemmSortedTableOrdered(s, prep_f16, tr, eids, 32, true, tab_f16, order);
+                    defer _ = mlx.mlx_array_free(want);
+                    const got = innerGemmSortedTableOrderedI8(s, prep_i8, tr, eids, i8_win, i8_aligned, tab_i8, order) catch |err| {
+                        std.debug.print("ERR cb={s} n={d} rows={d} order={s}: {s}\n", .{ @tagName(c.dec.codebook), n, rows, @tagName(order), @errorName(err) });
+                        return err;
+                    };
+                    defer _ = mlx.mlx_array_free(got);
+
+                    var wf = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(wf);
+                    var gf = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(gf);
+                    try mlx.check(mlx.mlx_astype(&wf, want, .float32, s));
+                    try mlx.check(mlx.mlx_astype(&gf, got, .float32, s));
+                    try mlx.check(mlx.mlx_array_eval(wf));
+                    try mlx.check(mlx.mlx_array_eval(gf));
+                    const count = rows * shape[1];
+                    const wp = (mlx.mlx_array_data_float32(wf) orelse return error.Unreadable)[0..count];
+                    const gp = (mlx.mlx_array_data_float32(gf) orelse return error.Unreadable)[0..count];
+                    var sum_sq_err: f64 = 0;
+                    var sum_sq_ref: f64 = 0;
+                    for (wp, gp) |wv, gv| {
+                        try t.expect(std.math.isFinite(gv));
+                        const d = @as(f64, gv) - @as(f64, wv);
+                        sum_sq_err += d * d;
+                        sum_sq_ref += @as(f64, wv) * @as(f64, wv);
+                    }
+                    const rel_rmse = @sqrt(sum_sq_err / @max(sum_sq_ref, 1e-12));
+                    if (!(rel_rmse < 0.015)) {
+                        std.debug.print("FAIL cb={s} n={d} rows={d} order={s} rel_rmse={d:.6} ref0={d:.4} got0={d:.4}\n", .{ @tagName(c.dec.codebook), n, rows, @tagName(order), rel_rmse, wp[0], gp[0] });
+                    }
+                    try t.expect(rel_rmse < 0.015);
+                }
+            }
+        }
+    }
+}
+
+test "exl3 i8 quantize & nax: bf16 tiny normal, subnormal, huge finite, and NaN/Inf groups" {
+    try mlx.requireGpu();
+    if (!gemmNaxAvailable()) return error.SkipZigTest;
+    const t = std.testing;
+    const alloc = t.allocator;
+    const s = mlx.gpuStream();
+    const prev_dec = active_decode;
+    defer setDecodeParams(prev_dec);
+    setDecodeParams(SPEC1_W15);
+    try SPEC1_W15.requireTable();
+    if (!int8NaxServes(SPEC1_W15, .{ .n = 64 }, 128)) return error.SkipZigTest;
+
+    // 5 test rows x 128 cols in bfloat16:
+    // 0: tiny normal (0x0081 ~ 1.185e-38)
+    // 1: subnormal (0x0001 ~ 9.18e-41)
+    // 2: huge finite (0x7D00 ~ 1.38e37, stays finite in prepareIndexedI8)
+    // 3: NaN (0x7FC0)
+    // 4: +Inf (0x7F80)
+    const rows: usize = 5;
+    const in_dim: usize = 128;
+    const out_dim: usize = 128;
+    const x_bf = try alloc.alloc(u16, rows * in_dim);
+    defer alloc.free(x_bf);
+    @memset(x_bf, 0);
+    const row_vals = [rows]u16{ 0x0081, 0x0001, 0x7D00, 0x7FC0, 0x7F80 };
+    for (0..rows) |r| {
+        x_bf[r * in_dim] = row_vals[r];
+        x_bf[r * in_dim + 1] = row_vals[r];
+    }
+    const x_raw = mlx.mlx_array_new_data(x_bf.ptr, &[_]c_int{ @intCast(rows), @intCast(in_dim) }, 2, .bfloat16);
+    defer _ = mlx.mlx_array_free(x_raw);
+
+    const suh_h = try alloc.alloc(u16, in_dim);
+    defer alloc.free(suh_h);
+    @memset(suh_h, exl3.f32ToF16Bits(1.0));
+    const suh = mlx.mlx_array_new_data(suh_h.ptr, &[_]c_int{ 1, @intCast(in_dim) }, 2, .float16);
+    defer _ = mlx.mlx_array_free(suh);
+
+    const slot_ids = try alloc.alloc(u32, rows);
+    defer alloc.free(slot_ids);
+    @memset(slot_ids, 0);
+    const slots = mlx.mlx_array_new_data(slot_ids.ptr, &[_]c_int{@intCast(rows)}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(slots);
+
+    var prep = try prepareIndexedI8(s, x_raw, suh, slots);
+    defer prep.deinit();
+    try mlx.check(mlx.mlx_array_eval(prep.q));
+    try mlx.check(mlx.mlx_array_eval(prep.scales));
+
+    const q_raw: [*]const i8 = @ptrCast(mlx.mlx_array_data_uint8(prep.q) orelse return error.Unreadable);
+    const q_host = q_raw[0 .. rows * in_dim];
+    const s_host = (mlx.mlx_array_data_float32(prep.scales) orelse return error.Unreadable)[0..rows];
+    // Tiny normal (0) and subnormal (1) must be rescued (negative scale flag, non-zero i8 codes, finite).
+    for (0..2) |r| {
+        try t.expect(std.math.isFinite(s_host[r]));
+        try t.expect(s_host[r] < 0.0);
+        var nz: usize = 0;
+        for (q_host[r * in_dim .. (r + 1) * in_dim]) |qv| {
+            try t.expect(qv >= -127 and qv <= 127);
+            if (qv != 0) nz += 1;
+        }
+        try t.expect(nz > 0);
+    }
+    // Huge finite (2) must stay finite and clamped.
+    try t.expect(std.math.isFinite(s_host[2]));
+    try t.expect(s_host[2] > 0.0);
+    for (q_host[2 * in_dim .. 3 * in_dim]) |qv| try t.expect(qv >= -127 and qv <= 127);
+    // NaN (3) and +Inf (4) must yield non-finite scales and clamped zeros.
+    for (3..5) |r| {
+        try t.expect(!std.math.isFinite(s_host[r]));
+        for (q_host[r * in_dim .. (r + 1) * in_dim]) |qv| try t.expectEqual(@as(i8, 0), qv);
+    }
+
+    // Run through innerDenseNaxI8 with non-zero weights: tiny/subnormal rows must stay finite; NaN/Inf rows must be NaN.
+    var prng = std.Random.DefaultPrng.init(0x9191);
+    const rnd = prng.random();
+    const tr_h = try alloc.alloc(u16, (in_dim / 16) * (out_dim / 16) * 64);
+    defer alloc.free(tr_h);
+    for (tr_h) |*v| v.* = rnd.int(u16);
+    const trellis = mlx.mlx_array_new_data(tr_h.ptr, &[_]c_int{ 1, @intCast(in_dim / 16), @intCast(out_dim / 16), 64 }, 4, .uint16);
+    defer _ = mlx.mlx_array_free(trellis);
+
+    // Replace huge row 2 with a FP16-representable finite value (0x4100 = 8.0) before running innerDenseNaxI8.
+    x_bf[2 * in_dim] = 0x4100;
+    x_bf[2 * in_dim + 1] = 0x4100;
+    const x_nax = mlx.mlx_array_new_data(x_bf.ptr, &[_]c_int{ @intCast(rows), @intCast(in_dim) }, 2, .bfloat16);
+    defer _ = mlx.mlx_array_free(x_nax);
+    var prep_nax = try prepareIndexedI8(s, x_nax, suh, slots);
+    defer prep_nax.deinit();
+    const inner = try innerDenseNaxI8(s, prep_nax, trellis);
+    defer _ = mlx.mlx_array_free(inner);
+    var inner_f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(inner_f);
+    try mlx.check(mlx.mlx_astype(&inner_f, inner, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(inner_f));
+    const y_host = (mlx.mlx_array_data_float32(inner_f) orelse return error.Unreadable)[0 .. rows * out_dim];
+    for (0..3) |r| {
+        for (y_host[r * out_dim .. (r + 1) * out_dim]) |yv| try t.expect(std.math.isFinite(yv));
+    }
+    for (3..5) |r| {
+        for (y_host[r * out_dim .. (r + 1) * out_dim]) |yv| try t.expect(std.math.isNan(yv));
+    }
+}
+
+test "exl3 dense i8 nax: batched groups > 1 matches fp16 sorted reference across tail and multi-tile rows" {
+    try mlx.requireGpu();
+    if (!gemmNaxAvailable()) return error.SkipZigTest;
+    const t = std.testing;
+    const alloc = t.allocator;
+    const s = mlx.gpuStream();
+    const prev_dec = active_decode;
+    defer setDecodeParams(prev_dec);
+    setDecodeParams(SPEC1_W15);
+    try SPEC1_W15.requireTable();
+    const groups: usize = 4;
+    const in_dim: usize = 256;
+    const out_dim: usize = 256;
+    const rate_n: u32 = 64;
+    if (!int8NaxServes(SPEC1_W15, .{ .n = rate_n }, @intCast(out_dim))) return error.SkipZigTest;
+
+    var prng = std.Random.DefaultPrng.init(0x70a8_1234);
+    const rnd = prng.random();
+    const it = in_dim / 16;
+    const ot = out_dim / 16;
+    const tr_h = try alloc.alloc(u16, groups * it * ot * rate_n);
+    defer alloc.free(tr_h);
+    for (tr_h) |*v| v.* = rnd.int(u16);
+    const trellis = mlx.mlx_array_new_data(tr_h.ptr, &[_]c_int{ @intCast(groups), @intCast(it), @intCast(ot), @intCast(rate_n) }, 4, .uint16);
+    defer _ = mlx.mlx_array_free(trellis);
+
+    const suh_h = try alloc.alloc(u16, groups * in_dim);
+    defer alloc.free(suh_h);
+    for (suh_h) |*v| v.* = if ((rnd.int(u8) & 1) == 0) exl3.f32ToF16Bits(1.0) else exl3.f32ToF16Bits(-1.0);
+    const suh = mlx.mlx_array_new_data(suh_h.ptr, &[_]c_int{ @intCast(groups), @intCast(in_dim) }, 2, .float16);
+    defer _ = mlx.mlx_array_free(suh);
+
+    for ([_]usize{ 17, 145 }) |rows_per_grp| {
+        const total_rows = groups * rows_per_grp;
+        const ids = try alloc.alloc(u32, total_rows);
+        defer alloc.free(ids);
+        for (0..groups) |g| @memset(ids[g * rows_per_grp .. (g + 1) * rows_per_grp], @intCast(g));
+        const eids = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(total_rows)}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(eids);
+
+        const xh = try alloc.alloc(u16, total_rows * in_dim);
+        defer alloc.free(xh);
+        for (xh) |*v| v.* = exl3.f32ToF16Bits((rnd.float(f32) + rnd.float(f32) - 1.0) * 0.5);
+        const x_raw = mlx.mlx_array_new_data(xh.ptr, &[_]c_int{ @intCast(total_rows), @intCast(in_dim) }, 2, .float16);
+        defer _ = mlx.mlx_array_free(x_raw);
+
+        const prep_f16 = try prepareIndexed(s, x_raw, suh, eids);
+        defer _ = mlx.mlx_array_free(prep_f16);
+        const tab = try gemmWindowTable(s, eids, @intCast(total_rows), 32, true);
+        defer _ = mlx.mlx_array_free(tab.starts);
+        defer _ = mlx.mlx_array_free(tab.nlives);
+        const want = try innerGemmSortedTable(s, prep_f16, trellis, eids, 32, true, tab);
+        defer _ = mlx.mlx_array_free(want);
+
+        var prep_i8 = try prepareIndexedI8(s, x_raw, suh, eids);
+        defer prep_i8.deinit();
+        const got = try innerDenseNaxI8(s, prep_i8, trellis);
+        defer _ = mlx.mlx_array_free(got);
+
+        var wf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wf);
+        var gf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gf);
+        try mlx.check(mlx.mlx_astype(&wf, want, .float32, s));
+        try mlx.check(mlx.mlx_astype(&gf, got, .float32, s));
+        try mlx.check(mlx.mlx_array_eval(wf));
+        try mlx.check(mlx.mlx_array_eval(gf));
+        const count = total_rows * out_dim;
+        const wp = (mlx.mlx_array_data_float32(wf) orelse return error.Unreadable)[0..count];
+        const gp = (mlx.mlx_array_data_float32(gf) orelse return error.Unreadable)[0..count];
+        var se: f64 = 0;
+        var sr: f64 = 0;
+        for (wp, gp) |wv, gv| {
+            try t.expect(std.math.isFinite(gv));
+            const d = @as(f64, gv) - @as(f64, wv);
+            se += d * d;
+            sr += @as(f64, wv) * @as(f64, wv);
+        }
+        try t.expect(@sqrt(se / @max(sr, 1e-12)) < 0.015);
     }
 }

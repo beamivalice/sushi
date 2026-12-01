@@ -1056,6 +1056,19 @@ fn outs2(alloc: std.mem.Allocator, a: fuse.Out, b: fuse.Out) ![]const fuse.Out {
     return alloc.dupe(fuse.Out, &.{ a, b });
 }
 
+fn outs4(alloc: std.mem.Allocator, a: fuse.Out, b: fuse.Out, c: fuse.Out, d: fuse.Out) ![]const fuse.Out {
+    return alloc.dupe(fuse.Out, &.{ a, b, c, d });
+}
+
+fn i8PairOuts(alloc: std.mem.Allocator, rows: c_int, dim: c_int) ![]const fuse.Out {
+    const blocks = @divExact(dim, 128);
+    return outs4(alloc, try typedOut(alloc, rows, dim, .int8), try typedOut(alloc, rows, blocks, .float32), try typedOut(alloc, rows, dim, .int8), try typedOut(alloc, rows, blocks, .float32));
+}
+
+fn i8MidOuts(alloc: std.mem.Allocator, rows: c_int, dim: c_int) ![]const fuse.Out {
+    return outs2(alloc, try typedOut(alloc, rows, dim, .int8), try typedOut(alloc, rows, @divExact(dim, 128), .float32));
+}
+
 fn routedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8) !fuse.Part {
     const classes = k.classes[0..k.class_count];
     switch (k.stage) {
@@ -2462,13 +2475,43 @@ const GroupPlanes = struct {
     }
 };
 
+const PrepAct = union(enum) {
+    f16: mlx.mlx_array,
+    i8: kernels.PreparedI8,
+
+    fn deinit(self: *PrepAct) void {
+        switch (self.*) {
+            .f16 => |a| _ = mlx.mlx_array_free(a),
+            .i8 => |*p| p.deinit(),
+        }
+    }
+
+    fn isOurs(self: PrepAct) bool {
+        return switch (self) {
+            .f16 => |a| mlx.engine.isOurs(a),
+            .i8 => |p| mlx.engine.isOurs(p.q),
+        };
+    }
+};
+
+pub fn rateGroupsInt8Serves(rb: *const Ragged, dec: exl3.Decode) bool {
+    if (!kernels.int8MoeActive()) return false;
+    if (@rem(rb.hidden, 128) != 0 or @rem(rb.inter, 128) != 0) return false;
+    for (0..rb.count) |g| {
+        if (!kernels.int8NaxServes(dec, .{ .n = rb.rates[g][0] }, rb.inter) or
+            !kernels.int8NaxServes(dec, .{ .n = rb.rates[g][1] }, rb.inter) or
+            !kernels.int8NaxServes(dec, .{ .n = rb.rates[g][2] }, rb.hidden)) return false;
+    }
+    return true;
+}
+
 /// One pool's GEMM plane of projection `pi`, over the pool's own window segment and bank view.
-fn gemmPlaneOf(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, pi: usize, g: usize, w: *const GroupWindows, win: c_int) !mlx.mlx_array {
+fn gemmPlaneOf(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: usize, w: *const GroupWindows, win: c_int) !mlx.mlx_array {
     return gemmPlaneOn(s, x, rb, pi, g, w, win, null);
 }
 
 /// `gemmPlaneOf`, its rows written over `into` where one is given (the plane the groups before wrote).
-fn gemmPlaneOn(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, pi: usize, g: usize, w: *const GroupWindows, win: c_int, into: ?mlx.mlx_array) !mlx.mlx_array {
+fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: usize, w: *const GroupWindows, win: c_int, into: ?mlx.mlx_array) !mlx.mlx_array {
     const lo: c_int = @as(c_int, @intCast(g)) * w.per_all + @as(c_int, @intCast(rb.base[g]));
     const len = w.per_all + @as(c_int, @intCast(rb.experts_of[g]));
     var starts = mlx.mlx_array_new();
@@ -2480,12 +2523,20 @@ fn gemmPlaneOn(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, pi: usize
     const trellis = projOf(rb.views[g], pi).trellis;
     const tab: kernels.WindowTable = .{ .starts = starts, .nlives = nlives, .nwin = len };
     const order: kernels.TileOrder = if (rb.tile_major) .tile_major else .pack;
-    if (into) |t| return kernels.innerGemmSortedTableOrderedInto(s, x, trellis, w.local, win, true, tab, order, t);
-    return kernels.innerGemmSortedTableOrdered(s, x, trellis, w.local, win, true, tab, order);
+    return switch (x) {
+        .f16 => |a| if (into) |t|
+            kernels.innerGemmSortedTableOrderedInto(s, a, trellis, w.local, win, true, tab, order, t)
+        else
+            kernels.innerGemmSortedTableOrdered(s, a, trellis, w.local, win, true, tab, order),
+        .i8 => |p| if (into) |t|
+            kernels.innerGemmSortedTableOrderedI8Into(s, p, trellis, w.local, win, true, tab, order, t)
+        else
+            kernels.innerGemmSortedTableOrderedI8(s, p, trellis, w.local, win, true, tab, order),
+    };
 }
 
 /// One projection's GEMM, once per group. `keep` takes a handle to each group's plane.
-fn gemmPlanes(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, pi: usize, w: *const GroupWindows, win: c_int, keep: ?*[max_groups]mlx.mlx_array) !GroupPlanes {
+fn gemmPlanes(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, w: *const GroupWindows, win: c_int, keep: ?*[max_groups]mlx.mlx_array) !GroupPlanes {
     var planes: GroupPlanes = .{};
     errdefer planes.deinit();
     for (0..rb.count) |g| {
@@ -2501,8 +2552,8 @@ fn gemmPlanes(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, pi: usize,
 
 /// `gemmPlanes` combined into one plane. On the engine each group writes its own rows over the first group's plane, so
 /// one plane is held, never a plane a group and a combine of them (`gemmPlaneOn`); the bytes are the combine's.
-fn groupedGemm(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, pi: usize, sorted: mlx.mlx_array, w: *const GroupWindows, win: c_int, keep: ?*[max_groups]mlx.mlx_array) !mlx.mlx_array {
-    if (keep == null and rb.count > 1 and mlx.engine.isOurs(x)) {
+fn groupedGemm(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, sorted: mlx.mlx_array, w: *const GroupWindows, win: c_int, keep: ?*[max_groups]mlx.mlx_array) !mlx.mlx_array {
+    if (keep == null and rb.count > 1 and x.isOurs()) {
         // The first group's plane is made as the others write it, so the groups' GEMMs run side by side.
         var plane = try gemmPlaneOn(s, x, rb, pi, 0, w, win, .{ .ctx = null });
         errdefer _ = mlx.mlx_array_free(plane);
@@ -2541,23 +2592,23 @@ const PlaneSource = union(enum) {
     }
 
     /// The gate and up planes of every pool, uncombined. Frees `xg`/`xu` as soon as each GEMM finishes.
-    fn gateUp(self: PlaneSource, s: mlx.mlx_stream, rb: *const Ragged, xg: *?mlx.mlx_array, xu: *?mlx.mlx_array, w: *const GroupWindows, win: c_int) !GateUp {
+    fn gateUp(self: PlaneSource, s: mlx.mlx_stream, rb: *const Ragged, xg: *?PrepAct, xu: *?PrepAct, w: *const GroupWindows, win: c_int) !GateUp {
         switch (self) {
             .filled => |f| {
                 var gate = try gemmPlanes(s, xg.*.?, rb, 0, w, win, if (f.early) |e| &e.gate else null);
                 errdefer gate.deinit();
-                _ = mlx.mlx_array_free(xg.*.?);
+                xg.*.?.deinit();
                 xg.* = null;
                 const up = try gemmPlanes(s, xu.*.?, rb, 1, w, win, if (f.early) |e| &e.up else null);
-                _ = mlx.mlx_array_free(xu.*.?);
+                xu.*.?.deinit();
                 xu.* = null;
                 return .{ .gate = gate, .up = up };
             },
             .staged => |st| {
                 const res = try gateUpStaged(s, xg.*.?, xu.*.?, rb, w, win, st);
-                _ = mlx.mlx_array_free(xg.*.?);
+                xg.*.?.deinit();
                 xg.* = null;
-                _ = mlx.mlx_array_free(xu.*.?);
+                xu.*.?.deinit();
                 xu.* = null;
                 return res;
             },
@@ -2565,23 +2616,23 @@ const PlaneSource = union(enum) {
     }
 
     /// The gate and up planes, each combined into one. Frees `xg`/`xu` as soon as each GEMM finishes.
-    fn gateUpCombined(self: PlaneSource, s: mlx.mlx_stream, rb: *const Ragged, xg: *?mlx.mlx_array, xu: *?mlx.mlx_array, sorted: mlx.mlx_array, w: *const GroupWindows, win: c_int) !struct { gate: mlx.mlx_array, up: mlx.mlx_array } {
+    fn gateUpCombined(self: PlaneSource, s: mlx.mlx_stream, rb: *const Ragged, xg: *?PrepAct, xu: *?PrepAct, sorted: mlx.mlx_array, w: *const GroupWindows, win: c_int) !struct { gate: mlx.mlx_array, up: mlx.mlx_array } {
         switch (self) {
             .filled => |f| {
                 const g = try groupedGemm(s, xg.*.?, rb, 0, sorted, w, win, if (f.early) |e| &e.gate else null);
                 errdefer _ = mlx.mlx_array_free(g);
-                _ = mlx.mlx_array_free(xg.*.?);
+                xg.*.?.deinit();
                 xg.* = null;
                 const u = try groupedGemm(s, xu.*.?, rb, 1, sorted, w, win, if (f.early) |e| &e.up else null);
-                _ = mlx.mlx_array_free(xu.*.?);
+                xu.*.?.deinit();
                 xu.* = null;
                 return .{ .gate = g, .up = u };
             },
             .staged => |st| {
                 var planes = try gateUpStaged(s, xg.*.?, xu.*.?, rb, w, win, st);
-                _ = mlx.mlx_array_free(xg.*.?);
+                xg.*.?.deinit();
                 xg.* = null;
-                _ = mlx.mlx_array_free(xu.*.?);
+                xu.*.?.deinit();
                 xu.* = null;
                 defer planes.gate.deinit();
                 defer planes.up.deinit();
@@ -2628,18 +2679,23 @@ fn moePrefillFrom(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slots: 
     const rows = mlx.getShape(x)[0];
     const n = rows * topk;
     logEngaged(.prefill, rb, 0, 0);
-    const win = kernels.gemmWindowRows();
+    const use_i8 = rateGroupsInt8Serves(rb, kernels.activeDecode());
+    const win = if (use_i8) kernels.GEMM_I8_WINDOW_MAX_ROWS else kernels.gemmWindowRows();
     var sw = try sortAndWindows(s, rb, slots, n, win);
     defer sw.deinit();
-    const prep = try kernels.pairPrepareFromTokens(s, x, rb.suh[0], rb.suh[1], sw.sorted, sw.order_i, rb.hidden, n, topk);
-    var prep0: ?mlx.mlx_array = prep[0];
-    var prep1: ?mlx.mlx_array = prep[1];
-    defer if (prep0) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
-    defer if (prep1) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
+    var prep0: ?PrepAct = null;
+    var prep1: ?PrepAct = null;
+    if (use_i8) {
+        const prep = try kernels.pairPrepareFromTokensI8(s, x, rb.suh[0], rb.suh[1], sw.sorted, sw.order_i, rb.hidden, n, topk);
+        prep0 = .{ .i8 = prep.gate };
+        prep1 = .{ .i8 = prep.up };
+    } else {
+        const prep = try kernels.pairPrepareFromTokens(s, x, rb.suh[0], rb.suh[1], sw.sorted, sw.order_i, rb.hidden, n, topk);
+        prep0 = .{ .f16 = prep[0] };
+        prep1 = .{ .f16 = prep[1] };
+    }
+    defer if (prep0) |*a| a.deinit();
+    defer if (prep1) |*a| a.deinit();
     const gu = try src.gateUpCombined(s, rb, &prep0, &prep1, sw.sorted, &sw.w, win);
     var gu_gate: ?mlx.mlx_array = gu.gate;
     var gu_up: ?mlx.mlx_array = gu.up;
@@ -2649,16 +2705,17 @@ fn moePrefillFrom(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slots: 
     defer if (gu_up) |a| {
         _ = mlx.mlx_array_free(a);
     };
-    var mid: ?mlx.mlx_array = try kernels.midSwigluPrepWithLimit(s, gu_gate.?, gu_up.?, rb.svh[0], rb.svh[1], rb.suh[2], sw.sorted, rb.inter, n, limit);
+    var mid: ?PrepAct = if (use_i8)
+        .{ .i8 = try kernels.midSwigluPrepWithLimitI8(s, gu_gate.?, gu_up.?, rb.svh[0], rb.svh[1], rb.suh[2], sw.sorted, rb.inter, n, limit) }
+    else
+        .{ .f16 = try kernels.midSwigluPrepWithLimit(s, gu_gate.?, gu_up.?, rb.svh[0], rb.svh[1], rb.suh[2], sw.sorted, rb.inter, n, limit) };
     _ = mlx.mlx_array_free(gu_gate.?);
     gu_gate = null;
     _ = mlx.mlx_array_free(gu_up.?);
     gu_up = null;
-    defer if (mid) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
+    defer if (mid) |*a| a.deinit();
     const d = try groupedGemm(s, mid.?, rb, 2, sw.sorted, &sw.w, win, null);
-    _ = mlx.mlx_array_free(mid.?);
+    mid.?.deinit();
     mid = null;
     defer _ = mlx.mlx_array_free(d);
     return sorted_windows.finishSortedInverse(s, d, sw.w.inverse, rb.svh[2], slots, scores, rb.hidden, rows, topk, out_dtype orelse mlx.mlx_array_dtype(x));
@@ -2758,6 +2815,34 @@ pub const PREFILL_PAIR_PREP_SOURCE: [:0]const u8 =
 ;
 
 pub const SHARED_PREFILL_PREP_SOURCE: [:0]const u8 = kernels.metalReplaceFound(PREFILL_PAIR_PREP_SOURCE, "const uint orig = uint(order[slot]);", "const uint orig = slot;");
+
+pub const PREFILL_PAIR_PREP_I8_SOURCE: [:0]const u8 = kernels.metalReplaceFound(
+    kernels.metalReplaceFound(
+        kernels.metalReplaceFound(
+            PREFILL_PAIR_PREP_SOURCE,
+            \\  const float x0 = float(x[xb + lane]);
+            \\  const float x1 = float(x[xb + lane + 32u]);
+            \\  const float x2 = float(x[xb + lane + 64u]);
+            \\  const float x3 = float(x[xb + lane + 96u]);
+            ,
+            kernels.i8Load4Block("x_pre"),
+        ),
+        \\  yg[yb + lane] = half((s0 + s2) * sc);
+        \\  yg[yb + lane + 32u] = half((s1 + s3) * sc);
+        \\  yg[yb + lane + 64u] = half((s0 - s2) * sc);
+        \\  yg[yb + lane + 96u] = half((s1 - s3) * sc);
+        ,
+        kernels.i8QuantBlock("yg", "yg_s", "g", "IDIM", "yb", "x_pre"),
+    ),
+    \\  yu[yb + lane] = half((s0 + s2) * sc);
+    \\  yu[yb + lane + 32u] = half((s1 + s3) * sc);
+    \\  yu[yb + lane + 64u] = half((s0 - s2) * sc);
+    \\  yu[yb + lane + 96u] = half((s1 - s3) * sc);
+    ,
+    kernels.i8QuantBlock("yu", "yu_s", "u", "IDIM", "yb", "x_pre"),
+);
+
+pub const SHARED_PREFILL_PREP_I8_SOURCE: [:0]const u8 = kernels.metalReplaceFound(PREFILL_PAIR_PREP_I8_SOURCE, "const uint orig = uint(order[slot]);", "const uint orig = slot;");
 
 /// Multi-row (4 SGs x 8 rows = 32 rows/TG) `MID_PLANES_SOURCE` caching `svhg`/`svhu`/`suhd` and
 /// plane pointers across consecutive sorted slots of the same expert; bit-exact with `MID_PLANES_SOURCE`.
@@ -2981,6 +3066,16 @@ pub const SHARED_MID_MULTI_SOURCE: [:0]const u8 =
     \\}
 ;
 
+const yd_f16_store =
+    \\  yd[xb + lane] = half((s0 + s2) * sc);
+    \\  yd[xb + lane + 32u] = half((s1 + s3) * sc);
+    \\  yd[xb + lane + 64u] = half((s0 - s2) * sc);
+    \\  yd[xb + lane + 96u] = half((s1 - s3) * sc);
+;
+
+pub const MID_PLANES_MULTI_I8_SOURCE: [:0]const u8 = kernels.metalReplaceFound(MID_PLANES_MULTI_SOURCE, yd_f16_store, kernels.i8QuantBlock("yd", "yd_s", "d", "ODIM", "xb", "false"));
+pub const SHARED_MID_MULTI_I8_SOURCE: [:0]const u8 = kernels.metalReplaceFound(SHARED_MID_MULTI_SOURCE, yd_f16_store, kernels.i8QuantBlock("yd", "yd_s", "d", "ODIM", "xb", "false"));
+
 /// `MID_SOURCE` reading the gate and up rows from the plane of the row's rate group (`ig0..`, `iu0..`) instead of a
 /// combined one.
 pub const MID_PLANES_SOURCE: [:0]const u8 = kernels.metalReplaceFound(
@@ -3037,14 +3132,14 @@ pub const PREFILL_REDUCE_PLANES_SOURCE: [:0]const u8 = blk: {
 pub const MID_PLANES_INS = planeNames("ig") ++ planeNames("iu") ++ [_][*:0]const u8{ "svhg", "svhu", "suhd", "slots", "meta" };
 pub const REDUCE_PLANES_INS = planeNames("inner") ++ [_][*:0]const u8{ "svh", "slots", "sc", "s_inner", "s_svh", "unit", "inverse", "meta" };
 
-const PrefillStage = enum { prep, mid };
+const PrefillStage = enum { prep, mid, prep_i8, mid_i8, prep_shared_i8, mid_shared_i8 };
 
 /// What shapes a prefill stage's launch: `n` routed slots (`rows * topk`) beside the shared expert's `rows`.
 const PrefillGeo = struct { hidden: c_int, inter: c_int, n: c_int, rows: c_int, topk: c_int, limit: c_int };
 
 const PrefillFused = struct { kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config, grid: [7]u32 };
 
-var prefill_fused_kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
+var prefill_fused_kernels: [6]?mlx.mlx_fast_metal_kernel = @splat(null);
 var prefill_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var prefill_reduce_cfgs: kernel_src.CfgCache(ReduceKey, 8) = .{};
 
@@ -3081,6 +3176,74 @@ fn prefillParts(alloc: std.mem.Allocator, stage: PrefillStage, g: PrefillGeo) !s
                     .body = SHARED_MID_MULTI_SOURCE,
                     .ins = &.{ "ig", "iu", "svhg", "svhu", "suhd" },
                     .outs = &.{"yd"},
+                },
+            };
+        },
+        .prep_i8 => {
+            const tgs = @divExact(g.hidden, 128);
+            return .{
+                .a = .{
+                    .launch = .{ .tgs = .{ tgs, @divFloor(g.n + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "IDIM", g.hidden }, .{ "TOPK", g.topk } }), .outs = try i8PairOuts(alloc, g.n, g.hidden) },
+                    .body = PREFILL_PAIR_PREP_I8_SOURCE,
+                    .ins = &.{ "x", "suhg", "suhu", "slots", "order" },
+                    .outs = &.{ "yg", "yg_s", "yu", "yu_s" },
+                },
+                .b = .{
+                    .launch = .{ .tgs = .{ tgs, @divFloor(g.rows + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "IDIM", g.hidden }, .{ "TOPK", 1 } }), .outs = try i8PairOuts(alloc, g.rows, g.hidden) },
+                    .body = SHARED_PREFILL_PREP_I8_SOURCE,
+                    .ins = &.{ "x", "suhg", "suhu", "slots" },
+                    .outs = &.{ "yg", "yg_s", "yu", "yu_s" },
+                },
+            };
+        },
+        .mid_i8 => {
+            const tgs = @divExact(g.inter, 128);
+            return .{
+                .a = .{
+                    .launch = .{ .tgs = .{ tgs, @divFloor(g.n + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", g.limit } }), .outs = try i8MidOuts(alloc, g.n, g.inter) },
+                    .body = MID_PLANES_MULTI_I8_SOURCE,
+                    .ins = &MID_PLANES_INS,
+                    .outs = &.{ "yd", "yd_s" },
+                },
+                .b = .{
+                    .launch = .{ .tgs = .{ tgs, @divFloor(g.rows + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", g.limit } }), .outs = try i8MidOuts(alloc, g.rows, g.inter) },
+                    .body = SHARED_MID_MULTI_I8_SOURCE,
+                    .ins = &.{ "ig", "iu", "svhg", "svhu", "suhd" },
+                    .outs = &.{ "yd", "yd_s" },
+                },
+            };
+        },
+        .prep_shared_i8 => {
+            const tgs = @divExact(g.hidden, 128);
+            return .{
+                .a = .{
+                    .launch = .{ .tgs = .{ tgs, @divFloor(g.n + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "IDIM", g.hidden }, .{ "TOPK", g.topk } }), .outs = try outs2(alloc, try halfOut(alloc, g.n, g.hidden), try halfOut(alloc, g.n, g.hidden)) },
+                    .body = PREFILL_PAIR_PREP_SOURCE,
+                    .ins = &.{ "x", "suhg", "suhu", "slots", "order" },
+                    .outs = &.{ "yg", "yu" },
+                },
+                .b = .{
+                    .launch = .{ .tgs = .{ tgs, @divFloor(g.rows + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "IDIM", g.hidden }, .{ "TOPK", 1 } }), .outs = try i8PairOuts(alloc, g.rows, g.hidden) },
+                    .body = SHARED_PREFILL_PREP_I8_SOURCE,
+                    .ins = &.{ "x", "suhg", "suhu", "slots" },
+                    .outs = &.{ "yg", "yg_s", "yu", "yu_s" },
+                },
+            };
+        },
+        .mid_shared_i8 => {
+            const tgs = @divExact(g.inter, 128);
+            return .{
+                .a = .{
+                    .launch = .{ .tgs = .{ tgs, @divFloor(g.n + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", g.limit } }), .outs = try outs1(alloc, try halfOut(alloc, g.n, g.inter)) },
+                    .body = MID_PLANES_MULTI_SOURCE,
+                    .ins = &MID_PLANES_INS,
+                    .outs = &.{"yd"},
+                },
+                .b = .{
+                    .launch = .{ .tgs = .{ tgs, @divFloor(g.rows + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", g.limit } }), .outs = try i8MidOuts(alloc, g.rows, g.inter) },
+                    .body = SHARED_MID_MULTI_I8_SOURCE,
+                    .ins = &.{ "ig", "iu", "svhg", "svhu", "suhd" },
+                    .outs = &.{ "yd", "yd_s" },
                 },
             };
         },
@@ -3123,15 +3286,39 @@ fn zerosU32(s: mlx.mlx_stream, rows: c_int) !mlx.mlx_array {
 
 /// One shared-expert projection over every row: decoded NAX GEMM where admitted (same bytes, decoded once for the
 /// chunk), else the sorted GEMM on a window table of `rows`.
-fn sharedGemm(s: mlx.mlx_stream, prepared: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, back: exl3.Decode, zeros: mlx.mlx_array, rows: c_int) !mlx.mlx_array {
+fn sharedGemm(s: mlx.mlx_stream, prepared: PrepAct, p: root.Proj, dec: exl3.Decode, back: exl3.Decode, zeros: mlx.mlx_array, rows: c_int) !mlx.mlx_array {
     kernels.setDecodeParams(dec);
     defer kernels.setDecodeParams(back);
-    const tsh = mlx.getShape(p.trellis);
-    if (linear.force_arm == null and trunk_gemm.decodedServes(true, rows, tsh[1] * 16, tsh[2] * 16))
-        return trunk_gemm.innerDense(s, prepared, p.trellis);
-    const win = kernels.gemmWindowRows();
-    const tab = (try linear.gemmInputs(1, @intCast(rows), win)).tab;
-    return kernels.innerGemmSortedTable(s, prepared, p.trellis, zeros, win, true, tab);
+    return switch (prepared) {
+        .i8 => |i8p| kernels.innerDenseNaxI8(s, i8p, p.trellis),
+        .f16 => |a| blk: {
+            const tsh = mlx.getShape(p.trellis);
+            if (linear.force_arm == null and trunk_gemm.decodedServes(true, rows, tsh[1] * 16, tsh[2] * 16))
+                break :blk trunk_gemm.innerDense(s, a, p.trellis);
+            const win = kernels.gemmWindowRows();
+            const tab = (try linear.gemmInputs(1, @intCast(rows), win)).tab;
+            break :blk kernels.innerGemmSortedTable(s, a, p.trellis, zeros, win, true, tab);
+        },
+    };
+}
+
+fn sharedInt8Serves(se: SharedExpert, rb: *const Ragged) bool {
+    const g_rate = kernels.packedRate(mlx.getShape(se.bank.gate.trellis)[3]) catch return false;
+    const u_rate = kernels.packedRate(mlx.getShape(se.bank.up.trellis)[3]) catch return false;
+    const d_rate = kernels.packedRate(mlx.getShape(se.bank.down.trellis)[3]) catch return false;
+    return kernels.int8NaxServes(se.dec, g_rate, rb.inter) and
+        kernels.int8NaxServes(se.dec, u_rate, rb.inter) and
+        kernels.int8NaxServes(se.dec, d_rate, rb.hidden);
+}
+
+fn prepPairFromOv(ov: mlx.mlx_vector_array, comptime idx: usize, comptime use_i8: bool) !PrepAct {
+    if (use_i8) {
+        const q = try getOut(ov, idx);
+        errdefer _ = mlx.mlx_array_free(q);
+        const scales = try getOut(ov, idx + 1);
+        return .{ .i8 = .{ .q = q, .scales = scales } };
+    }
+    return .{ .f16 = try getOut(ov, idx) };
 }
 
 fn sharedServed(se: SharedExpert, rb: *const Ragged) bool {
@@ -3170,47 +3357,53 @@ fn moePrefillSharedFusedFrom(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSour
     if (@rem(rb.hidden, 128) != 0 or @rem(rb.inter, 128) != 0 or !sharedServed(se, rb) or rb.count > DIRECT_PLANES) return null;
     try se.dec.requireTable();
     const routed_dec = kernels.activeDecode();
+    const shared_i8 = sharedInt8Serves(se, rb);
+    const routed_i8 = rateGroupsInt8Serves(rb, routed_dec) and shared_i8;
     const rows = mlx.getShape(x)[0];
     const n = rows * topk;
     logEngaged(.prefill, rb, 0, 0);
-    const win = kernels.gemmWindowRows();
+    const win = if (routed_i8) kernels.GEMM_I8_WINDOW_MAX_ROWS else kernels.gemmWindowRows();
     var sw = try sortAndWindows(s, rb, slots, n, win);
     defer sw.deinit();
     const zeros = try zerosU32(s, rows);
     defer _ = mlx.mlx_array_free(zeros);
     const geo: PrefillGeo = .{ .hidden = rb.hidden, .inter = rb.inter, .n = n, .rows = rows, .topk = topk, .limit = limit };
 
-    var prep_ov: ?mlx.mlx_vector_array = try applyPrefillFused(s, try prefillFused(.prep, geo), &.{ x, rb.suh[0], rb.suh[1], sw.sorted, sw.order_i }, &.{ x, se.bank.gate.suh, se.bank.up.suh, zeros }, 4);
+    const prep_stage: PrefillStage = if (routed_i8) .prep_i8 else if (shared_i8) .prep_shared_i8 else .prep;
+    const prep_outs: usize = if (routed_i8) 8 else if (shared_i8) 6 else 4;
+    var prep_ov: ?mlx.mlx_vector_array = try applyPrefillFused(s, try prefillFused(prep_stage, geo), &.{ x, rb.suh[0], rb.suh[1], sw.sorted, sw.order_i }, &.{ x, se.bank.gate.suh, se.bank.up.suh, zeros }, prep_outs);
     defer if (prep_ov) |v| {
         _ = mlx.mlx_vector_array_free(v);
     };
-    var prep_g: ?mlx.mlx_array = try getOut(prep_ov.?, 0);
-    defer if (prep_g) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
-    var prep_u: ?mlx.mlx_array = try getOut(prep_ov.?, 1);
-    defer if (prep_u) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
-    var sprep_g: ?mlx.mlx_array = try getOut(prep_ov.?, 2);
-    defer if (sprep_g) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
-    var sprep_u: ?mlx.mlx_array = try getOut(prep_ov.?, 3);
-    defer if (sprep_u) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
+    var prep_g: ?PrepAct = if (routed_i8) try prepPairFromOv(prep_ov.?, 0, true) else try prepPairFromOv(prep_ov.?, 0, false);
+    defer if (prep_g) |*a| a.deinit();
+    var prep_u: ?PrepAct = if (routed_i8) try prepPairFromOv(prep_ov.?, 2, true) else try prepPairFromOv(prep_ov.?, 1, false);
+    defer if (prep_u) |*a| a.deinit();
+    var sprep_g: ?PrepAct = if (routed_i8)
+        try prepPairFromOv(prep_ov.?, 4, true)
+    else if (shared_i8)
+        try prepPairFromOv(prep_ov.?, 2, true)
+    else
+        try prepPairFromOv(prep_ov.?, 2, false);
+    defer if (sprep_g) |*a| a.deinit();
+    var sprep_u: ?PrepAct = if (routed_i8)
+        try prepPairFromOv(prep_ov.?, 6, true)
+    else if (shared_i8)
+        try prepPairFromOv(prep_ov.?, 4, true)
+    else
+        try prepPairFromOv(prep_ov.?, 3, false);
+    defer if (sprep_u) |*a| a.deinit();
     _ = mlx.mlx_vector_array_free(prep_ov.?);
     prep_ov = null;
 
     var sg: ?mlx.mlx_array = try sharedGemm(s, sprep_g.?, se.bank.gate, se.dec, routed_dec, zeros, rows);
-    _ = mlx.mlx_array_free(sprep_g.?);
+    sprep_g.?.deinit();
     sprep_g = null;
     defer if (sg) |a| {
         _ = mlx.mlx_array_free(a);
     };
     var su: ?mlx.mlx_array = try sharedGemm(s, sprep_u.?, se.bank.up, se.dec, routed_dec, zeros, rows);
-    _ = mlx.mlx_array_free(sprep_u.?);
+    sprep_u.?.deinit();
     sprep_u = null;
     defer if (su) |a| {
         _ = mlx.mlx_array_free(a);
@@ -3225,7 +3418,9 @@ fn moePrefillSharedFusedFrom(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSour
 
     const gb = planes.gate.bound();
     const ub = planes.up.bound();
-    var mid_ov: ?mlx.mlx_vector_array = try applyPrefillFused(s, try prefillFused(.mid, geo), &(gb ++ ub ++ [_]mlx.mlx_array{ rb.svh[0], rb.svh[1], rb.suh[2], sw.sorted, rb.meta }), &.{ sg.?, su.?, se.bank.gate.svh, se.bank.up.svh, se.bank.down.suh }, 2);
+    const mid_stage: PrefillStage = if (routed_i8) .mid_i8 else if (shared_i8) .mid_shared_i8 else .mid;
+    const mid_outs: usize = if (routed_i8) 4 else if (shared_i8) 3 else 2;
+    var mid_ov: ?mlx.mlx_vector_array = try applyPrefillFused(s, try prefillFused(mid_stage, geo), &(gb ++ ub ++ [_]mlx.mlx_array{ rb.svh[0], rb.svh[1], rb.suh[2], sw.sorted, rb.meta }), &.{ sg.?, su.?, se.bank.gate.svh, se.bank.up.svh, se.bank.down.suh }, mid_outs);
     planes.gate.deinit();
     planes.up.deinit();
     planes_live = false;
@@ -3236,23 +3431,24 @@ fn moePrefillSharedFusedFrom(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSour
     defer if (mid_ov) |v| {
         _ = mlx.mlx_vector_array_free(v);
     };
-    var mid: ?mlx.mlx_array = try getOut(mid_ov.?, 0);
-    defer if (mid) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
-    var smid: ?mlx.mlx_array = try getOut(mid_ov.?, 1);
-    defer if (smid) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
+    var mid: ?PrepAct = if (routed_i8) try prepPairFromOv(mid_ov.?, 0, true) else try prepPairFromOv(mid_ov.?, 0, false);
+    defer if (mid) |*a| a.deinit();
+    var smid: ?PrepAct = if (routed_i8)
+        try prepPairFromOv(mid_ov.?, 2, true)
+    else if (shared_i8)
+        try prepPairFromOv(mid_ov.?, 1, true)
+    else
+        try prepPairFromOv(mid_ov.?, 1, false);
+    defer if (smid) |*a| a.deinit();
     _ = mlx.mlx_vector_array_free(mid_ov.?);
     mid_ov = null;
 
     const sd = try sharedGemm(s, smid.?, se.bank.down, se.dec, routed_dec, zeros, rows);
-    _ = mlx.mlx_array_free(smid.?);
+    smid.?.deinit();
     smid = null;
     defer _ = mlx.mlx_array_free(sd);
     var dp = try gemmPlanes(s, mid.?, rb, 2, &sw.w, win, null);
-    _ = mlx.mlx_array_free(mid.?);
+    mid.?.deinit();
     mid = null;
     defer dp.deinit();
     const out = try prefillReduce(s, dp.bound(), sw.w.inverse, rb, slots, scores, sd, se, rows, topk);
@@ -3302,7 +3498,7 @@ pub const FillStages = struct {
 
 /// The gate and up planes of every pool, rate group by rate group: group `g` is read (`stages.group`), its pools'
 /// planes encoded, and the pass handed to the GPU. The planes are indexed by pool, as `gemmPlanes` returns them.
-fn gateUpStaged(s: mlx.mlx_stream, xg: mlx.mlx_array, xu: mlx.mlx_array, rb: *const Ragged, w: *const GroupWindows, win: c_int, stages: FillStages) !GateUp {
+fn gateUpStaged(s: mlx.mlx_stream, xg: PrepAct, xu: PrepAct, rb: *const Ragged, w: *const GroupWindows, win: c_int, stages: FillStages) !GateUp {
     var gate: GroupPlanes = .{};
     var up: GroupPlanes = .{};
     var made: [max_groups]bool = @splat(false);
@@ -3935,7 +4131,10 @@ test "exl3 rate groups: a clamped SwiGLU holds the f32-truth bar at decode and p
         defer _ = mlx.mlx_array_free(cy);
         const got = try toF32(s, y, &cy);
         for (got) |v| try t.expect(std.math.isFinite(v));
-        try t.expect(relRms(got, want) < 0.01);
+        const bar: f64 = if (rows > kernels.DECODE_ROWS_MAX and rateGroupsInt8Serves(&f.rb, dec)) 0.05 else 0.01;
+        const err = relRms(got, want);
+        if (err >= bar) std.debug.print("clamped rows {d}: relRms {d} (bar {d})\n", .{ rows, err, bar });
+        try t.expect(err < bar);
     }
 }
 
@@ -4032,7 +4231,10 @@ test "exl3 rate groups: on the engine a prefill's groups hold the f32-truth bar 
         else => return error.TestUnexpectedResult,
     }
     for (vals) |v| try t.expect(std.math.isFinite(v));
-    try t.expect(relRms(vals, want) < 0.01);
+    const bar: f64 = if (rateGroupsInt8Serves(&f.rb, dec)) 0.05 else 0.01;
+    const err = relRms(vals, want);
+    if (err >= bar) std.debug.print("engine prefill: relRms {d} (bar {d})\n", .{ err, bar });
+    try t.expect(err < bar);
     try t.expectEqual(combines, combineCount());
 }
 
@@ -4816,7 +5018,8 @@ test "exl3 rate groups: prefill rows hold the f32-truth bar for every codebook, 
             defer _ = mlx.mlx_array_free(cy);
             const got = try toF32(s, y, &cy);
             for (got) |v| try t.expect(std.math.isFinite(v));
-            try t.expect(relRms(got, want) < 0.01);
+            const bar: f64 = if (rateGroupsInt8Serves(&f.rb, dec)) 0.03 else 0.01;
+            try t.expect(relRms(got, want) < bar);
         }
     }
 }

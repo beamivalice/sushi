@@ -265,11 +265,13 @@ fn helpersWithBody(comptime prefix: [:0]const u8, comptime body: [:0]const u8, c
     else
         prefix ++ "static inline half2 exl3_pairh(uint2 cw) {\n" ++ mask ++ body ++ "\n}\n";
     const decode = comptime if (fold == 1)
+        \\#define EXL3_FOLD4096 0u
         \\static inline half2 exl3_mma_pairh(uint2 cw) { return exl3_pairh(cw); }
         \\static inline float2 exl3_decode2(uint2 cw) { return float2(exl3_pairh(cw)); }
         \\static inline float exl3_out(float v) { return v; }
         \\
     else if (hash_scale != null and fold == hash_scale.?)
+        (if (fold == 4096) "#define EXL3_FOLD4096 1u\n" else "#define EXL3_FOLD4096 0u\n") ++
         \\static inline half2 exl3_mma_pairh(uint2 cw) { return exl3_unscaled(cw); }
         \\static inline float2 exl3_decode2(uint2 cw) { return float2(exl3_unscaled(cw)); }
         \\
@@ -289,11 +291,13 @@ fn helpersWithBody(comptime prefix: [:0]const u8, comptime body: [:0]const u8, c
 /// `N` to them, so each row constant is a compile-time immediate of its own kernel instance.
 fn rowedHelpers(comptime fold: u32, comptime scale: u32, comptime slot: [:0]const u8) [:0]const u8 {
     const out: [:0]const u8 = comptime if (fold == 1)
-        "template<uint N> static inline half2 exl3_mma_pairh_n(uint2 cw) { return exl3_pairh_n<N>(cw); }\n" ++
+        "#define EXL3_FOLD4096 0u\n" ++
+            "template<uint N> static inline half2 exl3_mma_pairh_n(uint2 cw) { return exl3_pairh_n<N>(cw); }\n" ++
             "template<uint N> static inline float2 exl3_decode2_n(uint2 cw) { return float2(exl3_pairh_n<N>(cw)); }\n" ++
             "static inline float exl3_out(float v) { return v; }\n"
     else if (fold == scale)
-        "template<uint N> static inline half2 exl3_mma_pairh_n(uint2 cw) { return exl3_unscaled_n<N>(cw); }\n" ++
+        (if (fold == 4096) "#define EXL3_FOLD4096 1u\n" else "#define EXL3_FOLD4096 0u\n") ++
+            "template<uint N> static inline half2 exl3_mma_pairh_n(uint2 cw) { return exl3_unscaled_n<N>(cw); }\n" ++
             "template<uint N> static inline float2 exl3_decode2_n(uint2 cw) { return float2(exl3_unscaled_n<N>(cw)); }\n" ++
             std.fmt.comptimePrint("static inline float exl3_out(float v) {{ return v * {d}.0f; }}\n", .{fold})
     else

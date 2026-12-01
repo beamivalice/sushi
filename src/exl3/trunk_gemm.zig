@@ -248,6 +248,9 @@ test "trunk gemm: a billed one-bank linear past the decoded width takes the deco
     };
     const x = mlx.mlx_array_new_data(xs.ptr, &[_]c_int{ rows, @intCast(in) }, 2, .bfloat16);
     defer _ = mlx.mlx_array_free(x);
+    const was_i8 = kernels.int8_prefill_force;
+    kernels.int8_prefill_force = false;
+    defer kernels.int8_prefill_force = was_i8;
     var got: [2]mlx.mlx_array = undefined;
     for (&got, [_]bool{ false, true }) |*g, billed| {
         const before = decoded_calls;
@@ -436,4 +439,48 @@ test "trunk gemm: grouped dense decode and batched matmul write the sorted GEMM'
     const wp: [*]const u16 = @ptrCast(mlx.mlx_array_data_float16(want) orelse return error.Unreadable);
     const gp: [*]const u16 = @ptrCast(mlx.mlx_array_data_float16(got) orelse return error.Unreadable);
     try t.expectEqualSlices(u16, wp[0..len], gp[0..len]);
+}
+
+test "trunk gemm: default int8 prefill bypasses decodeDense on linearWith at M >= DECODED_MIN_ROWS" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    if (!kernels.gemmNaxOn()) return error.SkipZigTest;
+    const linear = @import("linear.zig");
+    const fmt = @import("expert_exl3.zig");
+    const s = mlx.gpuStream();
+    kernels.setDecodeParams(kernels.SPEC1_W15);
+    defer kernels.setDecodeParams(.mul1);
+    var prng = std.Random.DefaultPrng.init(0x7eb);
+    const rnd = prng.random();
+    const in: usize = 512;
+    const out: usize = 256;
+    const n: u32 = 64;
+    const rows: c_int = DECODED_MIN_ROWS;
+    const words = try t.allocator.alloc(u16, (in / 16) * (out / 16) * n);
+    defer t.allocator.free(words);
+    for (words) |*v| v.* = rnd.int(u16);
+    const suh_v = try t.allocator.alloc(u16, in);
+    defer t.allocator.free(suh_v);
+    const svh_v = try t.allocator.alloc(u16, out);
+    defer t.allocator.free(svh_v);
+    for (suh_v) |*v| v.* = fmt.f32ToF16Bits(0.05 + rnd.float(f32) * 0.05);
+    for (svh_v) |*v| v.* = fmt.f32ToF16Bits(0.5 + rnd.float(f32));
+    const xs = try t.allocator.alloc(u16, @as(usize, @intCast(rows)) * in);
+    defer t.allocator.free(xs);
+    for (xs) |*v| v.* = @truncate(@as(u32, @bitCast(rnd.float(f32) * 2 - 1)) >> 16);
+    const p: @import("root.zig").Proj = .{
+        .trellis = mlx.mlx_array_new_data(words.ptr, &[_]c_int{ 1, @intCast(in / 16), @intCast(out / 16), @intCast(n) }, 4, .uint16),
+        .suh = mlx.mlx_array_new_data(suh_v.ptr, &[_]c_int{ 1, @intCast(in) }, 2, .float16),
+        .svh = mlx.mlx_array_new_data(svh_v.ptr, &[_]c_int{ 1, @intCast(out) }, 2, .float16),
+    };
+    defer for ([_]mlx.mlx_array{ p.trellis, p.suh, p.svh }) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const x = mlx.mlx_array_new_data(xs.ptr, &[_]c_int{ rows, @intCast(in) }, 2, .bfloat16);
+    defer _ = mlx.mlx_array_free(x);
+    const before = decoded_calls;
+    const y = try linear.linearWith(s, x, p, kernels.SPEC1_W15, .{ .decoded_billed = true });
+    defer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_array_eval(y));
+    try t.expectEqual(before, decoded_calls);
 }
