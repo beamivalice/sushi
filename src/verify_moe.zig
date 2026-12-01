@@ -613,9 +613,10 @@ fn qmatmulBitsImpl(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ml
     // (see VERIFY_QMM_SOURCE) — stock qmm's qmv/steel dead zone.
     if (try verifyQmm(s, x, w, sc, bi, bits, group_size)) |vy| return vy;
 
-    // Prefill-width fast path: zero-copy INT8 NAX (M >= 256, gs=64, 4/6/8-bit)
-    // unpacks weights in threadgroup SRAM with zero dequantized-weight middleman;
-    // falls back to dequant+GEMM (M >= 2048) only when INT8 NAX is ineligible.
+    // Prefill-width fast path: zero-copy INT8 NAX (M >= 256, N >= 512 standalone,
+    // gs in {64, 128}, 4/5/6/8-bit) unpacks weights in threadgroup SRAM with zero
+    // dequantized-weight middleman; falls back to dequant+GEMM (M >= 2048) only
+    // when INT8 NAX is ineligible.
     if (check_prefill) {
         if (try prefillAffine(x, w, sc, bi, bits, group_size, s)) |py| return py;
     }
@@ -642,9 +643,12 @@ fn prefillAffine(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.
     const last = lastDim(x) orelse return null;
     if (last <= 0) return null;
     const rows = mlx.mlx_array_size(x) / @as(usize, @intCast(last));
-    if (affine_int8_nax.takes(rows, bits, group_size)) {
-        const k_cint = std.math.cast(c_int, last) orelse return null;
-        if (try affine_int8_nax.matmulWithRows(s, x, rows, k_cint, w, sc, bi, bits, group_size)) |iy| return iy;
+    if (rows >= affine_int8_nax.MIN_M and affine_int8_nax.enabled() and affine_int8_nax.covers(bits, group_size) and w.ctx != null) {
+        const wsh = mlx.getShape(w);
+        if (wsh.len == 2 and wsh[0] > 0 and affine_int8_nax.takes(rows, @intCast(wsh[0]), bits, group_size)) {
+            const k_cint = std.math.cast(c_int, last) orelse return null;
+            if (try affine_int8_nax.matmulWithRows(s, x, rows, k_cint, w, sc, bi, bits, group_size)) |iy| return iy;
+        }
     }
     return try prefillDqGemmWithRows(x, rows, w, sc, bi, bits, group_size, s);
 }
@@ -1174,7 +1178,7 @@ test "qmatmulBits: INT8 NAX affine prefill bypasses dequant+GEMM on M5" {
     var prng = std.Random.DefaultPrng.init(0xA1F8);
     const rnd = prng.random();
     const K: c_int = 256;
-    const N: c_int = 320;
+    const N: c_int = 512;
     const M: c_int = @intCast(PREFILL_DQ_GEMM_MIN_M);
 
     const wn: usize = @intCast(N * K);
@@ -1197,27 +1201,29 @@ test "qmatmulBits: INT8 NAX affine prefill bypasses dequant+GEMM on M5" {
     defer _ = mlx.mlx_array_free(x);
     try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s));
 
-    for ([_]u32{ 4, 6, 8 }) |bits| {
-        var triple = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(triple);
-        try mlx.check(mlx.mlx_quantize(&triple, wb, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{}, s));
-        var wq = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(wq);
-        var wsc = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(wsc);
-        var wbi = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(wbi);
-        try mlx.check(mlx.mlx_vector_array_get(&wq, triple, 0));
-        try mlx.check(mlx.mlx_vector_array_get(&wsc, triple, 1));
-        try mlx.check(mlx.mlx_vector_array_get(&wbi, triple, 2));
+    for ([_]u32{ 64, 128 }) |gs| {
+        for ([_]u32{ 4, 5, 6, 8 }) |bits| {
+            var triple = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(triple);
+            try mlx.check(mlx.mlx_quantize(&triple, wb, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{}, s));
+            var wq = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(wq);
+            var wsc = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(wsc);
+            var wbi = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(wbi);
+            try mlx.check(mlx.mlx_vector_array_get(&wq, triple, 0));
+            try mlx.check(mlx.mlx_vector_array_get(&wsc, triple, 1));
+            try mlx.check(mlx.mlx_vector_array_get(&wbi, triple, 2));
 
-        const int8_before = affine_int8_nax.engaged;
-        const dq_before = prefill_dq_gemm_engaged;
-        const out = try qmatmulBits(x, wq, wsc, wbi, bits, 64, .affine, s);
-        defer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_array_eval(out));
-        try testing.expectEqual(int8_before + 1, affine_int8_nax.engaged);
-        try testing.expectEqual(dq_before, prefill_dq_gemm_engaged);
+            const int8_before = affine_int8_nax.engaged;
+            const dq_before = prefill_dq_gemm_engaged;
+            const out = try qmatmulBits(x, wq, wsc, wbi, bits, gs, .affine, s);
+            defer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_array_eval(out));
+            try testing.expectEqual(int8_before + 1, affine_int8_nax.engaged);
+            try testing.expectEqual(dq_before, prefill_dq_gemm_engaged);
+        }
     }
 }
 
@@ -1534,25 +1540,14 @@ test "dense projections are row-identical to serial matmul" {
     }
 }
 
-test "verify_moe: mixed-quant prefillAffine falls back cleanly to prefillDqGemmWithRows at M=2048" {
+test "verify_moe: uncovered and narrow standalone prefillAffine falls back cleanly to prefillDqGemmWithRows at M=2048" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     const al = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0xD9F4);
     const rnd = prng.random();
     const K: c_int = 256;
-    const N: c_int = 128;
     const M: c_int = @intCast(PREFILL_DQ_GEMM_MIN_M);
-    const on: usize = @intCast(M * N);
-
-    const wbuf = try al.alloc(f32, @intCast(N * K));
-    for (wbuf) |*v| v.* = bf16Trunc(rnd.float(f32) - 0.5);
-    const w32 = mlx.mlx_array_new_data(wbuf.ptr, &[_]c_int{ N, K }, 2, .float32);
-    al.free(wbuf);
-    defer _ = mlx.mlx_array_free(w32);
-    var wb = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(wb);
-    try mlx.check(mlx.mlx_astype(&wb, w32, .bfloat16, s));
 
     const xbuf = try al.alloc(f32, @intCast(M * K));
     for (xbuf) |*v| v.* = bf16Trunc(rnd.float(f32) - 0.5);
@@ -1563,8 +1558,23 @@ test "verify_moe: mixed-quant prefillAffine falls back cleanly to prefillDqGemmW
     defer _ = mlx.mlx_array_free(x);
     try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s));
 
-    const Case = struct { bits: u32, gs: u32 };
-    for ([_]Case{ .{ .bits = 5, .gs = 64 }, .{ .bits = 4, .gs = 128 } }) |c| {
+    const Case = struct { n: c_int, bits: u32, gs: u32 };
+    for ([_]Case{
+        .{ .n = 128, .bits = 4, .gs = 64 }, // narrow standalone N < MIN_UNSHARED_N
+        .{ .n = 512, .bits = 3, .gs = 64 }, // uncovered 3-bit
+        .{ .n = 512, .bits = 4, .gs = 32 }, // uncovered gs=32
+    }) |c| {
+        const N = c.n;
+        const on: usize = @intCast(M * N);
+        const wbuf = try al.alloc(f32, @intCast(N * K));
+        for (wbuf) |*v| v.* = bf16Trunc(rnd.float(f32) - 0.5);
+        const w32 = mlx.mlx_array_new_data(wbuf.ptr, &[_]c_int{ N, K }, 2, .float32);
+        al.free(wbuf);
+        defer _ = mlx.mlx_array_free(w32);
+        var wb = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wb);
+        try mlx.check(mlx.mlx_astype(&wb, w32, .bfloat16, s));
+
         var triple = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(triple);
         try mlx.check(mlx.mlx_quantize(&triple, wb, mlx.mlx_optional_int.some(@intCast(c.gs)), mlx.mlx_optional_int.some(@intCast(c.bits)), "affine", .{}, s));
@@ -1627,8 +1637,8 @@ test "verify_moe: moeSharedDown .qmatmul reuses INT8 NAX across shared gate/up/d
     const rnd = prng.random();
 
     const M: c_int = @intCast(affine_int8_nax.MIN_M);
-    const hidden: c_int = 256;
-    const inter: c_int = 128;
+    const hidden: c_int = 512;
+    const inter: c_int = 512;
 
     const x = try test_support.attn256RandBf16Scaled(rnd, &.{ 1, M, hidden }, 1.0, s);
     defer _ = mlx.mlx_array_free(x);

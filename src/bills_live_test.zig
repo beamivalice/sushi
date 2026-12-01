@@ -1526,7 +1526,7 @@ test "bills: affine INT8 NAX zeros prefillDequantWeightBytes and bills quantized
     try testing.expectEqual(@as(u64, 0), bills.affineInt8ScratchBytes(&cfg, 256));
 }
 
-test "bills: Trunk-billed affine INT8 NAX covers gs=64 {4,6,8}-bit and excludes gs=128/5-bit in prefillNeededAtChunk" {
+test "bills: Trunk-billed affine INT8 NAX covers gs={64,128} {4,5,6,8}-bit and excludes 3-bit/gs=32 in prefillNeededAtChunk" {
     const affine_int8 = @import("affine_int8_nax.zig");
     const nax_gate = @import("nax_gate.zig");
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
@@ -1534,42 +1534,56 @@ test "bills: Trunk-billed affine INT8 NAX covers gs=64 {4,6,8}-bit and excludes 
     const saved = affine_int8.override;
     defer affine_int8.override = saved;
 
-    // Covered Trunk-billed configs (Qwen4 GDN+MoE and MiMo-V2-Flash): gs=64, bits in {4, 6, 8}.
-    for ([_]u32{ 4, 6, 8 }) |bits| {
-        var cfg = fixtures.qwen4DeployedTestConfig();
-        cfg.quant_bits = bits;
-        cfg.quant_group_size = 64;
-        cfg.quant_mode = .affine;
+    // Covered Trunk-billed configs (Qwen4 GDN+MoE): gs in {64, 128}, bits in {4, 5, 6, 8}.
+    for ([_]u32{ 64, 128 }) |gs| {
+        for ([_]u32{ 4, 5, 6, 8 }) |bits| {
+            var cfg = fixtures.qwen4DeployedTestConfig();
+            cfg.quant_bits = bits;
+            cfg.quant_group_size = gs;
+            cfg.quant_mode = .affine;
 
-        affine_int8.override = true;
-        try testing.expect(bills.affineInt8NaxCoversConfig(&cfg));
-        try testing.expectEqual(@as(u64, 0), bills.prefillDequantWeightBytes(&cfg));
-        const fwd_512 = bills.requestForwardRows(&cfg, 4096, 512, 0);
-        const scratch_512 = bills.affineInt8ScratchBytes(&cfg, fwd_512);
-        const scratch_2048 = bills.affineInt8ScratchBytes(&cfg, 2048);
-        try testing.expect(scratch_512 > 0);
-        try testing.expect(scratch_2048 > scratch_512);
-        const fwd_on = bills.forwardWidthBytes(&cfg, 8, fwd_512, 4096, false);
-        const need_on_512 = bills.prefillNeededAtChunk(&cfg, 4096, 0, 8, 512, .{});
-        const need_on_2048 = bills.prefillNeededAtChunk(&cfg, 4096, 256, 8, 2048, .{});
+            affine_int8.override = true;
+            try testing.expect(bills.affineInt8NaxCoversConfig(&cfg));
+            try testing.expectEqual(@as(u64, 0), bills.prefillDequantWeightBytes(&cfg));
+            const fwd_512 = bills.requestForwardRows(&cfg, 4096, 512, 0);
+            const scratch_512 = bills.affineInt8ScratchBytes(&cfg, fwd_512);
+            const scratch_2048 = bills.affineInt8ScratchBytes(&cfg, 2048);
+            try testing.expect(scratch_512 > 0);
+            try testing.expect(scratch_2048 > scratch_512);
+            const fwd_on = bills.forwardWidthBytes(&cfg, 8, fwd_512, 4096, false);
+            const need_on_512 = bills.prefillNeededAtChunk(&cfg, 4096, 0, 8, 512, .{});
+            const need_on_2048 = bills.prefillNeededAtChunk(&cfg, 4096, 256, 8, 2048, .{});
 
-        affine_int8.override = false;
-        try testing.expect(!bills.affineInt8NaxCoversConfig(&cfg));
-        const dq_off = bills.prefillDequantWeightBytes(&cfg);
-        try testing.expect(dq_off > scratch_2048);
-        try testing.expectEqual(@as(u64, 0), bills.affineInt8ScratchBytes(&cfg, fwd_512));
-        try testing.expectEqual(fwd_on - scratch_512, bills.forwardWidthBytes(&cfg, 8, fwd_512, 4096, false));
-        // Below PREFILL_DQ_GEMM_MIN_M (2048), DQ weight bytes are unbilled; at 2048+, DQ savings exceed scratch.
-        try testing.expectEqual(need_on_512 - scratch_512, bills.prefillNeededAtChunk(&cfg, 4096, 0, 8, 512, .{}));
-        try testing.expect(bills.prefillNeededAtChunk(&cfg, 4096, 256, 8, 2048, .{}) > need_on_2048);
+            affine_int8.override = false;
+            try testing.expect(!bills.affineInt8NaxCoversConfig(&cfg));
+            const dq_off = bills.prefillDequantWeightBytes(&cfg);
+            try testing.expect(dq_off > scratch_2048);
+            try testing.expectEqual(@as(u64, 0), bills.affineInt8ScratchBytes(&cfg, fwd_512));
+            try testing.expectEqual(fwd_on - scratch_512, bills.forwardWidthBytes(&cfg, 8, fwd_512, 4096, false));
+            // Below PREFILL_DQ_GEMM_MIN_M (2048), DQ weight bytes are unbilled; at 2048+, DQ savings exceed scratch.
+            try testing.expectEqual(need_on_512 - scratch_512, bills.prefillNeededAtChunk(&cfg, 4096, 0, 8, 512, .{}));
+            try testing.expect(bills.prefillNeededAtChunk(&cfg, 4096, 256, 8, 2048, .{}) > need_on_2048);
+        }
     }
 
-    // MiMo-V2-Flash Trunk-billed config: (6, 64) covered vs (5, 64), (5, 128), (6, 128) uncovered.
+    // Pure gs=128 halves xs scratch vs gs=64.
+    {
+        affine_int8.override = true;
+        var cfg64 = fixtures.qwen4DeployedTestConfig();
+        cfg64.quant_bits = 4;
+        cfg64.quant_group_size = 64;
+        cfg64.quant_mode = .affine;
+        var cfg128 = cfg64;
+        cfg128.quant_group_size = 128;
+        try testing.expect(bills.affineInt8ScratchBytes(&cfg128, 2048) < bills.affineInt8ScratchBytes(&cfg64, 2048));
+    }
+
+    // MiMo-V2-Flash Trunk-billed config: (5, 128) and (6, 64) covered vs (3, 64), (2, 64), (4, 32) uncovered.
     {
         var mimo = fixtures.mimoV2FlashBillConfig();
         mimo.quant_mode = .affine;
-        mimo.quant_bits = 6;
-        mimo.quant_group_size = 64;
+        mimo.quant_bits = 5;
+        mimo.quant_group_size = 128;
         affine_int8.override = true;
         try testing.expect(bills.affineInt8NaxCoversConfig(&mimo));
         try testing.expectEqual(@as(u64, 0), bills.prefillDequantWeightBytes(&mimo));
@@ -1579,9 +1593,9 @@ test "bills: Trunk-billed affine INT8 NAX covers gs=64 {4,6,8}-bit and excludes 
         const mimo_need = bills.prefillNeededAtChunk(&mimo, 4096, 256, 8, 2048, .{});
 
         for ([_]struct { bits: u32, gs: u32 }{
-            .{ .bits = 5, .gs = 64 },
-            .{ .bits = 5, .gs = 128 },
-            .{ .bits = 6, .gs = 128 },
+            .{ .bits = 3, .gs = 64 },
+            .{ .bits = 2, .gs = 64 },
+            .{ .bits = 4, .gs = 32 },
         }) |uncov| {
             mimo.quant_bits = uncov.bits;
             mimo.quant_group_size = uncov.gs;
@@ -1629,7 +1643,7 @@ test "bills: prefillTransientReserve and prefillTransientReserveAtKv match forwa
     }
 }
 
-test "bills: mixed-quant 5-bit override keeps DQ weight reserve and affine-64 override in mxfp4 bills INT8 scratch on M5" {
+test "bills: mixed-quant 5-bit/gs=128 override is covered, 3-bit override keeps DQ reserve, and affine override in mxfp4 bills INT8 scratch" {
     const affine_int8 = @import("affine_int8_nax.zig");
     const nax_gate = @import("nax_gate.zig");
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
@@ -1638,7 +1652,8 @@ test "bills: mixed-quant 5-bit override keeps DQ weight reserve and affine-64 ov
     affine_int8.override = true;
     defer affine_int8.override = saved;
 
-    const mixed_dq_json =
+    // 5-bit / gs=128 override inside a 4-bit / gs=64 affine model is now INT8-NAX-covered (no DQ fallback).
+    const covered_override_json =
         \\{
         \\  "model_type": "qwen4_exp",
         \\  "hidden_size": 2560,
@@ -1666,6 +1681,43 @@ test "bills: mixed-quant 5-bit override keeps DQ weight reserve and affine-64 ov
         \\    "group_size": 64,
         \\    "mode": "affine",
         \\    "language_model.model.layers.0.mlp.gate": { "bits": 5, "group_size": 128 }
+        \\  }
+        \\}
+    ;
+    const covered_cfg = try model_mod.parseConfigFromJson(testing.allocator, covered_override_json);
+    try testing.expect(!covered_cfg.affine_prefill.has_dq_fallback);
+    try testing.expect(bills.affineInt8NaxCoversConfig(&covered_cfg));
+    try testing.expectEqual(@as(u64, 0), bills.prefillDequantWeightBytes(&covered_cfg));
+
+    // Uncovered 3-bit / gs=64 override keeps the DQ weight reserve.
+    const mixed_dq_json =
+        \\{
+        \\  "model_type": "qwen4_exp",
+        \\  "hidden_size": 2560,
+        \\  "intermediate_size": 7040,
+        \\  "num_hidden_layers": 4,
+        \\  "full_attention_interval": 4,
+        \\  "num_attention_heads": 16,
+        \\  "num_key_value_heads": 4,
+        \\  "head_dim": 256,
+        \\  "vocab_size": 151936,
+        \\  "num_experts": 512,
+        \\  "num_experts_per_tok": 10,
+        \\  "moe_intermediate_size": 768,
+        \\  "ple_layer_ids": [1],
+        \\  "ngram_size": 3,
+        \\  "heads_per_ngram": 8,
+        \\  "ngram_vocab_size_base": 20000000,
+        \\  "make_ngram_vocab_size_divisible_by": 128,
+        \\  "indexer_n_heads": 4,
+        \\  "indexer_head_dim": 128,
+        \\  "indexer_budget": 2048,
+        \\  "indexer_compress_ratio": 4,
+        \\  "quantization": {
+        \\    "bits": 4,
+        \\    "group_size": 64,
+        \\    "mode": "affine",
+        \\    "language_model.model.layers.0.mlp.gate": { "bits": 3, "group_size": 64 }
         \\  }
         \\}
     ;
@@ -1818,15 +1870,15 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
         }
     }.f;
 
-    // Case 1: 4-bit / gs=64 quantized lm_head -> INT8 NAX covered, DQ zero.
+    // Case 1: Wide 4-bit / gs=64 quantized lm_head (vocab=512 >= MIN_UNSHARED_N) -> INT8 NAX covered, DQ zero.
     {
         var weights = model_mod.Weights.init(testing.allocator);
         defer weights.deinit();
-        try putOnes(&weights, "model.embed_tokens.weight", &.{ 64, 128 }, .bfloat16, s);
+        try putOnes(&weights, "model.embed_tokens.weight", &.{ 512, 128 }, .bfloat16, s);
         try putOnes(&weights, "model.norm.weight", &.{128}, .bfloat16, s);
-        try putOnes(&weights, "model.lm_head.weight", &.{ 64, 16 }, .uint32, s);
-        try putOnes(&weights, "model.lm_head.scales", &.{ 64, 2 }, .bfloat16, s);
-        try putOnes(&weights, "model.lm_head.biases", &.{ 64, 2 }, .bfloat16, s);
+        try putOnes(&weights, "model.lm_head.weight", &.{ 512, 16 }, .uint32, s);
+        try putOnes(&weights, "model.lm_head.scales", &.{ 512, 2 }, .bfloat16, s);
+        try putOnes(&weights, "model.lm_head.biases", &.{ 512, 2 }, .bfloat16, s);
 
         var cfg = model_mod.ModelConfig{
             .model_type = "mimo_v2",
@@ -1834,7 +1886,7 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
             .expert_layout = .mxfp4_individual,
             .num_hidden_layers = 0,
             .hidden_size = 128,
-            .vocab_size = 64,
+            .vocab_size = 512,
             .quant_bits = 4,
             .quant_group_size = 64,
             .quant_mode = .affine,
@@ -1849,19 +1901,21 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
         try testing.expect(cfg.affine_prefill.has_int8_dense);
         try testing.expect(!cfg.affine_prefill.has_dq_fallback);
         try testing.expectEqual(@as(u64, 128), cfg.affine_prefill.max_int8_dense_in);
+        try testing.expectEqual(@as(u32, 64), cfg.affine_prefill.min_int8_dense_gs);
+        try testing.expect(cfg.affine_prefill.int8_dense_mask != 0);
         try testing.expect(bills.affineInt8NaxCoversConfig(&cfg));
         try testing.expectEqual(@as(u64, 0), bills.prefillDequantWeightBytes(&cfg));
     }
 
-    // Case 2: 5-bit / gs=64 override on lm_head inside 4-bit model -> stamps has_dq_fallback and exact weight size.
+    // Case 2: Uncovered 3-bit / gs=64 override on lm_head inside 4-bit model -> stamps has_dq_fallback and exact weight size.
     {
         var weights = model_mod.Weights.init(testing.allocator);
         defer weights.deinit();
-        try putOnes(&weights, "model.embed_tokens.weight", &.{ 64, 128 }, .bfloat16, s);
+        try putOnes(&weights, "model.embed_tokens.weight", &.{ 512, 128 }, .bfloat16, s);
         try putOnes(&weights, "model.norm.weight", &.{128}, .bfloat16, s);
-        try putOnes(&weights, "model.lm_head.weight", &.{ 64, 20 }, .uint32, s);
-        try putOnes(&weights, "model.lm_head.scales", &.{ 64, 2 }, .bfloat16, s);
-        try putOnes(&weights, "model.lm_head.biases", &.{ 64, 2 }, .bfloat16, s);
+        try putOnes(&weights, "model.lm_head.weight", &.{ 512, 12 }, .uint32, s);
+        try putOnes(&weights, "model.lm_head.scales", &.{ 512, 2 }, .bfloat16, s);
+        try putOnes(&weights, "model.lm_head.biases", &.{ 512, 2 }, .bfloat16, s);
 
         var cfg = model_mod.ModelConfig{
             .model_type = "mimo_v2",
@@ -1869,7 +1923,7 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
             .expert_layout = .mxfp4_individual,
             .num_hidden_layers = 0,
             .hidden_size = 128,
-            .vocab_size = 64,
+            .vocab_size = 512,
             .quant_bits = 4,
             .quant_group_size = 64,
             .quant_mode = .affine,
@@ -1883,8 +1937,44 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
         try testing.expect(cfg.affine_prefill.scanned);
         try testing.expect(!cfg.affine_prefill.has_int8_dense);
         try testing.expect(cfg.affine_prefill.has_dq_fallback);
-        try testing.expectEqual(@as(u64, 64 * 128 * 2), cfg.affine_prefill.max_dq_weight_bytes);
+        try testing.expectEqual(@as(u64, 512 * 128 * 2), cfg.affine_prefill.max_dq_weight_bytes);
         try testing.expect(!bills.affineInt8NaxCoversConfig(&cfg));
-        try testing.expectEqual(@as(u64, 3 * 64 * 128 * 2), bills.prefillDequantWeightBytes(&cfg));
+        try testing.expectEqual(@as(u64, 3 * 512 * 128 * 2), bills.prefillDequantWeightBytes(&cfg));
+    }
+
+    // Case 3: Wide 5-bit / gs=128 lm_head -> INT8 NAX covered with min_int8_dense_gs == 128 (halved xs billing).
+    {
+        var weights = model_mod.Weights.init(testing.allocator);
+        defer weights.deinit();
+        try putOnes(&weights, "model.embed_tokens.weight", &.{ 512, 128 }, .bfloat16, s);
+        try putOnes(&weights, "model.norm.weight", &.{128}, .bfloat16, s);
+        try putOnes(&weights, "model.lm_head.weight", &.{ 512, 20 }, .uint32, s);
+        try putOnes(&weights, "model.lm_head.scales", &.{ 512, 1 }, .bfloat16, s);
+        try putOnes(&weights, "model.lm_head.biases", &.{ 512, 1 }, .bfloat16, s);
+
+        var cfg = model_mod.ModelConfig{
+            .model_type = "mimo_v2",
+            .weight_prefix = "model",
+            .expert_layout = .mxfp4_individual,
+            .num_hidden_layers = 0,
+            .hidden_size = 128,
+            .vocab_size = 512,
+            .quant_bits = 5,
+            .quant_group_size = 128,
+            .quant_mode = .affine,
+            .has_final_norm = true,
+            .norm_has_offset = false,
+            .tie_word_embeddings = false,
+        };
+        var t = try model_load.initTrunk(testing.io, testing.allocator, &cfg, &weights);
+        defer t.deinit();
+
+        try testing.expect(cfg.affine_prefill.scanned);
+        try testing.expect(cfg.affine_prefill.has_int8_dense);
+        try testing.expect(!cfg.affine_prefill.has_dq_fallback);
+        try testing.expectEqual(@as(u32, 128), cfg.affine_prefill.min_int8_dense_gs);
+        try testing.expect(bills.affineInt8NaxCoversConfig(&cfg));
+        try testing.expectEqual(@as(u64, 0), bills.prefillDequantWeightBytes(&cfg));
+        try testing.expectEqual(affine_int8.scratchBytesForGroup(2048, 128, 128), bills.affineInt8ScratchBytes(&cfg, 2048));
     }
 }

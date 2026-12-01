@@ -1426,7 +1426,10 @@ const static_specs = [_]KernelSpec{
             .{ .name = "xq", .ty = fix(.int8) },
             .{ .name = "xs", .ty = fix(.float32) },
         },
-        .params = &.{.{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "GS", .kind = .fc_int, .ints = &.{ 64, 128 } },
+        },
     },
     .{
         .name = "sushi_affine_gather_offsets",

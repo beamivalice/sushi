@@ -4600,9 +4600,25 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
     try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
     for ([_]@import("metallib_spec.zig").Dtype{ .bfloat16, .float16 }) |dt| {
         const q_ins = [_]catalog.RuntimeInput{.{ .name = "x", .dtype = dt }};
-        const q_targs = [_]catalog.RuntimeTarg{.{ .name = "T", .value = .{ .dtype = dt } }};
-        try testing.expect(catalog.resolve("sushi_affine_int8_quant", &q_ins, &.{ .int8, .float32 }, &q_targs, &res));
+        var q_res128: catalog.Resolved = undefined;
+        const q_targs64 = [_]catalog.RuntimeTarg{
+            .{ .name = "T", .value = .{ .dtype = dt } },
+            .{ .name = "GS", .value = .{ .int = 64 } },
+        };
+        const q_targs128 = [_]catalog.RuntimeTarg{
+            .{ .name = "T", .value = .{ .dtype = dt } },
+            .{ .name = "GS", .value = .{ .int = 128 } },
+        };
+        const q_bad_gs = [_]catalog.RuntimeTarg{
+            .{ .name = "T", .value = .{ .dtype = dt } },
+            .{ .name = "GS", .value = .{ .int = 32 } },
+        };
+        try testing.expect(catalog.resolve("sushi_affine_int8_quant", &q_ins, &.{ .int8, .float32 }, &q_targs64, &res));
         try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 256);
+        try testing.expect(catalog.resolve("sushi_affine_int8_quant", &q_ins, &.{ .int8, .float32 }, &q_targs128, &q_res128));
+        try testing.expect((try specializeMaxThreads(dev, l, &q_res128)) >= 256);
+        try testing.expect(!std.mem.eql(u8, res.hashKey(), q_res128.hashKey()));
+        try testing.expect(!catalog.resolve("sushi_affine_int8_quant", &q_ins, &.{ .int8, .float32 }, &q_bad_gs, &res));
 
         if (has_nax) {
             const qmm_ins = [_]catalog.RuntimeInput{

@@ -1211,11 +1211,15 @@ pub fn qsaSlotEntry(sc: *ForwardCtx, layer: u32) *SSMCacheEntry {
     return &sc.ssm_entries.?[layer];
 }
 
+pub fn qsaMaskWithQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *const FullAttnWeights, entry: *SSMCacheEntry, layer: u32, cache_len: c_int, pos_base: c_int, batch: c_int, seq_len: c_int) !mlx.mlx_array {
+    if (ctx.batch_slots) |slots| return qsaMaskBatched(self, slots, qk, fa, layer);
+    return qsaMaskFromQk(self, ctx, qk, fa, entry, cache_len, pos_base, batch, seq_len, layer);
+}
+
 pub fn qsaMask(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: *const FullAttnWeights, entry: *SSMCacheEntry, layer: u32, cache_len: c_int, pos_base: c_int, batch: c_int, seq_len: c_int) !mlx.mlx_array {
     const qk = try self.qmatmul(x, &fa.idx_qk); // [B,S,(n+1)*hd]
     defer _ = mlx.mlx_array_free(qk);
-    if (ctx.batch_slots) |slots| return qsaMaskBatched(self, slots, qk, fa, layer);
-    return qsaMaskFromQk(self, ctx, qk, fa, entry, cache_len, pos_base, batch, seq_len, layer);
+    return qsaMaskWithQk(self, ctx, qk, fa, entry, layer, cache_len, pos_base, batch, seq_len);
 }
 
 /// Batched decode: the indexer projection ran once on `[N,1,·]`; each row

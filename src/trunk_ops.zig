@@ -843,6 +843,15 @@ pub fn warmupTrunk(self: *Trunk) !void {
     }
     _ = mlx.mlx_clear_cache();
     try self.resetCache();
+
+    // Warm legacy MLX Metal JIT pipelines for active affine INT8 NAX specs on tiny synthetic
+    // tensors (< 0.1 ms GPU) so the first wide prefill avoids a ~570 ms JIT stall.
+    // Skipped on Sushi Cooler (uses precompiled `sushi.metallib`).
+    const affine_int8_nax = @import("affine_int8_nax.zig");
+    const nax_gate = @import("nax_gate.zig");
+    if (!mlx.engine.isStream(self.s) and affine_int8_nax.enabled() and nax_gate.verifyQmmNaxAvailable()) {
+        try affine_int8_nax.warmMlxKernelsForConfig(self.s, &self.config);
+    }
 }
 
 // A throw-away slot for the spec warm-up: its own KV, SSM entries and context, so nothing

@@ -2326,15 +2326,28 @@ pub fn affineInt8ScratchBytes(config: *const model_mod.ModelConfig, fwd: u64) u6
         if (moe_possible) moe_in = @max(@max(@as(u64, config.hidden_size), @as(u64, config.expert_hidden)), @as(u64, config.moe_intermediate_size));
     }
 
+    const dense_gs: u32 = if (config.affine_prefill.scanned)
+        (if (config.affine_prefill.min_int8_dense_gs != 0) config.affine_prefill.min_int8_dense_gs else 64)
+    else if (config.quant_mode == .affine and config.quant_group_size == 128 and !config.affine_prefill.has_int8_gs64)
+        128
+    else
+        64;
+    const moe_gs: u32 = if (config.affine_prefill.scanned)
+        (if (config.affine_prefill.min_int8_moe_gs != 0) config.affine_prefill.min_int8_moe_gs else 64)
+    else if (config.quant_mode == .affine and config.quant_group_size == 128 and !config.affine_prefill.has_int8_gs64)
+        128
+    else
+        64;
+
     var bytes: u64 = 0;
-    if (dense_possible and fwd >= affine_int8.MIN_M and dense_in >= 64) {
-        bytes +|= affine_int8.scratchBytes(fwd, dense_in);
+    if (dense_possible and fwd >= affine_int8.MIN_M and dense_in >= dense_gs) {
+        bytes +|= affine_int8.scratchBytesForGroup(fwd, dense_in, dense_gs);
     }
-    if (moe_possible and config.num_experts > 0 and moe_in >= 64) {
+    if (moe_possible and config.num_experts > 0 and moe_in >= moe_gs) {
         const top_k: u64 = @max(@as(u64, config.num_experts_per_tok), 1);
         const sorted_rows = fwd *| top_k;
         if (sorted_rows >= 64 and sorted_rows / @as(u64, config.num_experts) >= affine_int8.GATHER_MIN_AVG_ROWS) {
-            bytes +|= affine_int8.groupedScratchBytes(sorted_rows, moe_in, config.num_experts);
+            bytes +|= affine_int8.groupedScratchBytesForGroup(sorted_rows, moe_in, config.num_experts, moe_gs);
         }
     }
     return bytes;

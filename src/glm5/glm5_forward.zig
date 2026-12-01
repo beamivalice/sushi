@@ -600,6 +600,40 @@ pub const Model = struct {
         if (self.expert_stream) |owned| self.allocator.destroy(owned);
     }
 
+    fn recordAffineWarmSpec(cfg: *model.ModelConfig, lin: Linear) void {
+        if ((lin.kind != .affine and lin.kind != .affine_a6) or lin.bits <= 0 or lin.output <= 0) return;
+        if (lin.scales.ctx == null or lin.biases.ctx == null) return;
+        const dt = mlx.mlx_array_dtype(lin.scales);
+        if (dt != .bfloat16 and dt != .float16) return;
+        cfg.affine_prefill.recordDenseSpec(dt == .float16, @intCast(lin.bits), 128, @mod(lin.output, 64) == 0);
+    }
+
+    /// Stamps active affine g128 INT8 NAX specs on `cfg.affine_prefill` so `warmupTrunk()`
+    /// pre-compiles MLX Metal JIT pipelines before the first wide prefill.
+    pub fn stampAffinePrefillProfile(self: *const Model, cfg: *model.ModelConfig) void {
+        recordAffineWarmSpec(cfg, self.head);
+        for (self.layers) |*layer| {
+            switch (layer.attn) {
+                .mla => |*mla| {
+                    for ([_]Linear{ mla.qa, mla.qb, mla.kva, mla.out, mla.iq, mla.ik, mla.iw }) |l| recordAffineWarmSpec(cfg, l);
+                },
+                .kda => |*kda| {
+                    for ([_]Linear{ kda.q, kda.k, kda.v, kda.fa, kda.fb, kda.ga, kda.gb, kda.beta, kda.out }) |l| recordAffineWarmSpec(cfg, l);
+                },
+            }
+            switch (layer.ffn) {
+                .dense => |*mlp| {
+                    for ([_]Linear{ mlp.gate, mlp.up, mlp.down }) |l| recordAffineWarmSpec(cfg, l);
+                },
+                .moe => |*moe| {
+                    if (moe.shared) |*mlp| {
+                        for ([_]Linear{ mlp.gate, mlp.up, mlp.down }) |l| recordAffineWarmSpec(cfg, l);
+                    }
+                },
+            }
+        }
+    }
+
     pub fn routeLayer(self: *const Model, index: usize, ops: *Ops, x: Arr) !Routed {
         if (index >= self.layers.len) return error.InvalidGlmLayer;
         return switch (self.layers[index].ffn) {
