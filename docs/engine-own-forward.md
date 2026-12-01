@@ -324,7 +324,8 @@ with its serving values for `MLX_RANK`, `MLX_WORLD_SIZE=2`, `MLX_IBV_DEVICES` an
 
 On four ranks, a BF16 sum of up to 32 KiB, or a gather that fits one registered buffer, is one padded exchange. Every
 rank posts and announces its receives, sends one payload to each peer, then adds the four buffers in rank order and
-rounds to bf16 after each add. The ARMv8.6 path runs when `FEAT_BF16` is present; the software path gives the same bits.
+rounds to bf16 after each add. The ARMv8.6 path runs when `FEAT_BF16` is present. The software path gives the same bits for
+every result that is not NaN; where two NaNs meet, the vector path may keep either payload.
 The 5,120-element hidden-row sum that every decode layer makes skips the readiness credit. At startup each peer pair
 opens a second queue with two 10,240-byte receives posted. A rank re-posts the slot it consumed before its next send,
 so a peer runs at most one sum ahead. If any rank cannot open these queues, all four ranks stay on the credit mesh.
