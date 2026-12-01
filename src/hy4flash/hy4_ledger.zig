@@ -10,7 +10,7 @@ const bills_ledger = @import("../bills_ledger.zig");
 const bills_mlx = @import("../bills_mlx.zig");
 const bills_server_state = @import("../server_state.zig");
 const hy4_config = @import("hy4_config.zig");
-const hy4_model = @import("hy4_model.zig");
+const hy4_kv = @import("hy4_kv.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 
 pub const Terms = ledger.RequestTerms;
@@ -68,12 +68,12 @@ pub fn stateBytes(c: *const hy4_config.Config, kv_bits: u64, rows: u64) u64 {
 }
 
 /// The most rows a store that has held `rows` has (`row_store.capBound`): the rows and the slack of its last grow, a
-/// `hy4_model.rows_grow_div`th of them, 64 at least.
+/// `hy4_kv.rows_grow_div`th of them, 64 at least.
 pub fn capRows(rows: u64) u64 {
-    return @import("../row_store.zig").capBound(@intCast(rows), hy4_model.rows_grow_div);
+    return @import("../row_store.zig").capBound(@intCast(rows), hy4_kv.rows_grow_div);
 }
 
-/// A point within the state (`hy4_model.Model.Point`), whatever its position: each sliding layer's ring, its own once
+/// A point within the state (`hy4_kv.Point`), whatever its position: each sliding layer's ring, its own once
 /// the state's next write copies it, and each sparse layer's open group at its widest. A drafter's hidden state apart.
 pub fn pointBytes(c: *const hy4_config.Config, kv_bits: u64) u64 {
     var s: Sum = .{};
@@ -82,11 +82,11 @@ pub fn pointBytes(c: *const hy4_config.Config, kv_bits: u64) u64 {
     return s.total;
 }
 
-/// The `Points` slots made with a request's state (`Model.point_slots`: the running request's points and the live
+/// The `Points` slots made with a request's state (`hy4_kv.point_slots`: the running request's points and the live
 /// record's), each a point's small state at its widest, with the hidden state where the model keeps it
 /// (`Model.keep_hidden`); whatever the context (`hy4_prefix.ram_tier_max_bytes` bounds it).
 pub fn pointsBytes(c: *const hy4_config.Config, kv_bits: u64, keep_hidden: bool) u64 {
-    return @as(u64, hy4_model.Model.point_slots) *| (pointBytes(c, kv_bits) +| (if (keep_hidden) hiddenBytes(c) else 0));
+    return @as(u64, hy4_kv.point_slots) *| (pointBytes(c, kv_bits) +| (if (keep_hidden) hiddenBytes(c) else 0));
 }
 
 /// A drafting load's mark blocks (`Model.mark_fixed`, `mark_hidden`), reserved with every request's state: a point's
@@ -149,7 +149,7 @@ pub fn checkpointCap(config: *const model_mod.ModelConfig, chunk: u64) u64 {
 /// A state store reserved for `rows` holds `capRows` of them (`rows + rows / rows_grow_div`, at least 64), each array a
 /// pool buffer at its size class (under 1/16 over, and a page): the rate a token as held, both slacks counted.
 fn heldRate(rate: u64) u64 {
-    const capped = rate +| (std.math.divCeil(u64, rate, hy4_model.rows_grow_div) catch unreachable);
+    const capped = rate +| (std.math.divCeil(u64, rate, hy4_kv.rows_grow_div) catch unreachable);
     return capped +| (std.math.divCeil(u64, capped, pool_class.steps) catch unreachable);
 }
 

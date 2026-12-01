@@ -104,9 +104,16 @@ mixes, sinks and the gate bias f32. Each backbone layer sits in its own shard (~
   4 threads against 605 ms and 17.8 CPU s on 64, while 4.66 GB cold took 5.54 s on 4 against 1.55 s on 64. The n-gram hash and the compressed-vocabulary map
   are the reference's (`engram.py`); the map ships embedded (`src/dsv41/fixtures/dsv41_engram_token_map.bin`) and a pack's own
   `engram_token_map.json` outranks it. `tests/dsv41/dump_dsv41_token_map.py --check` re-derives it from `tokenizer.json`.
-- **Forward** (`src/dsv41/dsv41_model.zig`): bf16 activations, f32 where the reference is f32 (head, compressor, hyper-connection
-  mixes, attention scores and sink, router). Prefill runs in spans of 256 rows; the window is a ring, the compressed and
-  index rows are made at the request's last row before its first chunk (`dsv41_model.bindRequest`; a store no request bound grows by a sixteenth, `rows_grow_div`); decode is the one-row case of the same code.
+- **Forward & module split** (`src/dsv41/dsv41_model.zig` over strict acyclic modules, locked by `scripts/lint/arch_model_leaf_import.zig` with zero facade re-exports):
+  - Tier 0 leaf: `src/dsv41/dsv41_weights.zig` (weights, `Lin`/MXFP8/`Stq`/`Embed`/`Bank`, HC helpers, async eval, loaders, memory audit).
+  - Tier 1 disjoint leaves: `src/dsv41/dsv41_mla.zig` (MLA attention, streamed/packed/NAX indexer, candidate blocks, DSpark attention, vocab gather) and `src/dsv41/dsv41_moe.zig` (router, routed/STQ/shared experts, speculative settle, async pipeline drain, Engram write).
+  - Tier 2 coordinator: `src/dsv41/dsv41_model.zig` (`Model`/`Request` lifecycle, seats/lending, single-pass `beginPass`/`passLayer`/`finishPass` and thin `init`/`extend`/`dsparkCalibrate`).
+  - Tier 3a disjoint orchestrators: `src/dsv41/dsv41_forward.zig` (joined rows `extendRows`, lazy decode `extendLazy`, CED `extendState`, DSpark draft/verify) and `src/dsv41/dsv41_snapshot.zig` (`captureState`, `restoreState`/`restoreBegin`, `rollbackState`, `captureLiveShared`).
+  - Tier 3b warmup orchestrator: `src/dsv41/dsv41_warm.zig` (`warmKernels`, `warmOwn*`, `warmLentRoutes`, `warmBudget`; owns `dsv41_borrow` + `dsv41_plan` warm wiring).
+  - Unit & fixture tests: `src/dsv41/dsv41_model_test.zig` (rooted in `src/dsv41/arch_tests.zig`).
+  - bf16 activations, f32 where the reference is f32 (head, compressor, hyper-connection
+    mixes, attention scores and sink, router). Prefill runs in spans of 256 rows; the window is a ring, the compressed and
+    index rows are made at the request's last row before its first chunk (`dsv41_model.bindRequest`; a store no request bound grows by a sixteenth, `rows_grow_div`); decode is the one-row case of the same code.
 - **Indexer top-k, streamed** (`indexStream`): a wide span (more than 16 rows) with more index keys than one tile
   (`index_stream_tile`, 32768) scores one tile of keys at a time with the matrix kernel (unpacking only that tile) and folds
   each tile's top-k into a running top-k, so no `[rows, keys]` scores exist. The candidate source folds its block maxima
@@ -390,7 +397,7 @@ Proofs (`DSV41_TINY`, CPU stream, f32, QAT off):
 
 State-only chunks (a chunk another chunk follows runs no decoder tail):
 - A chunk's decoder tail only fills the decoder's and DSpark's window rings (`window` rows), and the next chunk's tail
-  overwrites them before any query reads one. `dsv41_model.extendState` runs the encoder layers and the split layer's
+  overwrites them before any query reads one. `dsv41_forward.extendState` runs the encoder layers and the split layer's
   compressor over every row and stops: no decoder, no DSpark rows, no head, no logits. Port of CommunityServe/plugins
   #11 by @STRML ([NOTICE](../NOTICE)).
 - The chunk loop engages it (`ForwardCtx.ahead_min_rows` and `holds_point`, `dsv41_serving.tailUnread`) for a chunk of
@@ -600,7 +607,7 @@ tests at the output.
 | `Transformer.forward` through the shell | identical to the model's own, across prefill and decode chunks |
 | chat template | 14 cases byte for byte with `encode_messages` |
 
-The tight bar runs on the CPU stream (`dsv41_model.exact_matmul`, dequantize plus a plain matmul): MLX's GPU f32 `matmul`
+The tight bar runs on the CPU stream (`dsv41_weights.exact_matmul`, dequantize plus a plain matmul): MLX's GPU f32 `matmul`
 keeps about 11 bits (3e-3 absolute on values of 4) and its `quantized_matmul` with an f32 input is only ~5e-4 relative.
 Serving is bf16, where neither matters.
 
@@ -767,13 +774,13 @@ accept), the serial sampler's distribution (`Generator.dsparkSampledVerdict`, MT
   trunk's `expert_stream`): both are intended. DeepSeek has no draft head: `lmHeadForDraft` refuses by name, and no
   caller reaches it (DFlash2 is not one of its drafters).
 - **A round** (`Generator.nextDrafterRound`): draft from the pending token, verify `[t1, drafts]` as one chunk through the
-  normal forward and the streamed experts (`dsv41_model.verify`), keep the longest prefix the trunk's own masked argmax
+  normal forward and the streamed experts (`dsv41_forward.verify`), keep the longest prefix the trunk's own masked argmax
   agrees with plus the argmax after it (`finishVerify`). The chunk is cut to the tokens the budget still allows.
 - **Rollback** (the model's own state, no capture): the backbone rings hold 16 rows of slack (`ring_slack`), so a rejected
   row never overwrites a row a later query reads; the compressed rows and index keys roll back by their row count; an open
   pooling group is re-cut from the concatenation the verify saved; Engram history is truncated; the stage rings take the main rows of the
   kept positions only. The tests check every accepted count 0..block against serial decode, then a second round, then the next draft.
-- **Grouped DSpark** (`group_sched.Runtime` bound by `dsv41_sched.zig`, `dsv41_model.draftBatch`, `finishVerifyJoined`): when two or more
+- **Grouped DSpark** (`group_sched.Runtime` bound by `dsv41_sched.zig`, `dsv41_forward.draftBatch`, `finishVerifyJoined`): when two or more
   slots decode together (`rows_company_min = 2`), eligible DSpark slots draft in one batched stage + shared LM-head
   pass (`draftBatch`), verify rows are allocated across slots by calibrated marginal-gain confidence knapsack
   (`group_spec_policy.allocateGroupWidthsWithCensus`, pruning low-confidence or non-finite-confidence slots to 1 plain row with zero rollback overhead while concentrating
@@ -1016,7 +1023,7 @@ lever on the 13 ms step).
 A pack with `expert_quant` and `trunk_quant` ([pack-format](pack-format.md#dsv41-stq)) serves its routed experts as
 PAIR1 rate groups streamed through the expert cache (`dsv41_stream.StqStream`: each group a slot pool, the picks on the
 grouped trellis chain with the clamped SwiGLU, `exl3.rate_groups`), its DSpark stage experts as resident ragged banks,
-its trunk linears and head as SPEC1 banks (`dsv41_model.Stq`, [dense linears](engine-exl3-experts.md#dense-linears)),
+its trunk linears and head as SPEC1 banks (`dsv41_weights.Stq`, [dense linears](engine-exl3-experts.md#dense-linears)),
 and its embedding through the affine row gather. The FP4 fused kernels do not engage on it (the shared expert is a
 trellis bank); the FFN is the routed sum plus the shared expert, which at decode width (<= 16 rows) is one expert of the fused
 trellis chain (`sharedFused`: pair GEMV, fused mid and down, reduce; the clamped SwiGLU stays in f32) and over more rows the
@@ -1079,7 +1086,7 @@ verdict is a value built on the logits), and neither it nor `finishVerify` waits
 `v.mh` and a rolled-back open group stay lazy for the next pass's layer evaluation, so the argmax is the round's only
 wait besides the layers' pick reads (`dsv41 DSpark: a verify round waits on neither ...`, `readsAt`). On the same gate (text, no tap/trace/profile, layer 0 not an Engram
 layer) the forward queues the argmax, the embedding gather and layer 0 before the host reads the token
-(`dsv41_model.extendLazy`, `Model.lazy_starts`); the host then reads the token, hashes it for the Engram rows and runs
+(`dsv41_forward.extendLazy`, `Model.lazy_starts`); the host then reads the token, hashes it for the Engram rows and runs
 layer 1 on; the token read first or still on the GPU, the forward gives the same bytes (`dsv41 generator: a one-row decode
 that hands its logits back unevaluated and queues layer 0 ahead of its token ...`, tokens and logits bit for bit, an image
 id the model emitted included). The FFN's hc split
@@ -1183,7 +1190,7 @@ engine default ([engine-prefix-cache](engine-prefix-cache.md#defaults)): the SSD
 retention off unless `--prefix-cache-mem` names a size. With no flags every turn restores from SSD (SSD-first); with
 `--prefix-cache-mem` the RAM tier serves the active session and the SSD tier backs it.
 
-- **A restore point is the whole state at one position** (`dsv41_model.captureState`): each layer's window ring and open
+- **A restore point is the whole state at one position** (`dsv41_snapshot.captureState`): each layer's window ring and open
   pooling group, the compressed and index rows through the position, the DSpark stage windows. The Engram history is
   rebuilt from the prompt's token ids. It is stored as an `SSMCheckpoint` (`src/dsv41/dsv41_prefix.zig`): each slot's four
   arrays ride two snapshot layers' conv and ssm fields (the aux and pooled fields mean a QSA history to the cache, so
@@ -1239,7 +1246,7 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
   donor's segments that lie wholly inside the prefix they share ([engine-prefix-cache](engine-prefix-cache.md)),
   so a turn that drops its predecessor's thinking writes only the rows past the divergence. An entry at 393k tokens holds the
   48 spans (350 MB) and 49 points (about 300 MB), against four full copies of 28 to 357 MB.
-- **A follow-up turn rolls the live state back instead of reading SSD** (`dsv41_prefix.Live`, `dsv41_model.rollbackState`):
+- **A follow-up turn rolls the live state back instead of reading SSD** (`dsv41_prefix.Live`, `dsv41_snapshot.rollbackState`):
   rows are append-only, so a point at `p` is the fixed arrays at `p` (window rings, open pooling groups, DSpark
   windows, about 6 MB) plus each row buffer's `used = p / ratio`. A request keeps those arrays for its deepest 8 points
   (`live_point_cap`; those it writes through and the point it restored from) and publishes them at its commit with its
@@ -1261,7 +1268,7 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
   (`writeFixed`, `storeFixed`), checkpoint slot copies (`copyCheckpointIntoFixedSlot`), ring reads wider than 512 rows,
   and direct SSD restore targets (`restoreDest`, with `restoreEnd` validating all layer/stage counts before mutating
   state).
-- **Requests joined as rows of one decode forward** (`dsv41_model.extendRows`, `dsv41_serving.forwardRows`): each
+- **Requests joined as rows of one decode forward** (`dsv41_forward.extendRows`, `dsv41_serving.forwardRows`): each
   request keeps its own pass (embedding, Engram rows, DSpark targets, head, its state's advance), and a layer joins
   the rows for everything but the attention, which runs per request over its own state, the hc split's ride on its
   slice. A row is its request's one-row step bit for bit: the `.rows` arm is exact and wide, a load that joins rows
@@ -1359,7 +1366,7 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
   another model's load: both go through `model_load.retire`), an idle queue for 300 s
   (`live_flush_idle_secs`) and a clean shutdown write every point of the record that is not on SSD yet (up to 8: the
   prompt-end and thought points; a grid point was written through), as one commit over the record's tokens with rows that
-  are views of the live ones (`dsv41_model.captureLiveShared`), before the new prefill touches them. A point a later
+  are views of the live ones (`dsv41_snapshot.captureLiveShared`), before the new prefill touches them. A point a later
   prefill overwrote was popped from the record by its rollback and is not written. A record with images is written under its vision key (a hash of the pixels), so only a prompt with the same images restores past its first image row.
   "On SSD" is the tier's answer, never the record's memory: a point keeps the id of the entry it was written to or
   restored from (`LivePoint.disk_id`, set once the commit took it) and counts as on SSD only while that entry holds it
@@ -1586,7 +1593,7 @@ The f16 attention arm's KLD run (the kernel is in, `Model.attn_f16` off); the li
   every token) or a new prompt length built new libraries. They are read at run time now. Row counts of 1..16 stay
   template args of the row kernels (register tiles), so on the legacy `--ds41-mlx-engine` warm path (and pre-D97 Cooler) the load runs every decode width and DSpark verify width once,
   then a CED chunk of 256 rows, a 42-row chunk and the 31-row held-back span, on a throwaway state
-  (`dsv41_model.warmKernels`, logged `[dsv41] kernels warmed ... in N ms`), then a spilled route's prefill chain at
+  (`dsv41_warm.warmKernels`, logged `[dsv41] kernels warmed ... in N ms`), then a spilled route's prefill chain at
   the prefill width over one layer's own pools on rows of zeros (`StqStream.warmSplit`: no read, no cache change); after
   it nothing compiles but the streamed index top-k past 32k keys (`dsv41 kernels:` tests, `SUSHI_KERNEL_BUILD_LOG=1`).
   On default **Sushi Cooler** (`D97` static plans), `dsv41_plan` instead measures worst-case narrow/wide envelopes into

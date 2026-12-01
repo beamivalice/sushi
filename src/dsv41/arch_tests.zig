@@ -10,7 +10,7 @@ pub const tests = .{
     @import("dsv41_qat.zig"),
     @import("dsv41_engram.zig"),
     @import("dsv41_source.zig"),
-    @import("dsv41_model.zig"),
+    @import("dsv41_model_test.zig"),
     @import("dsv41_plan.zig"),
     @import("dsv41_plan_test.zig"),
     @import("dsv41_sample_plan.zig"),

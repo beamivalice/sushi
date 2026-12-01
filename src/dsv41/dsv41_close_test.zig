@@ -10,6 +10,7 @@ const dsv41_contract = @import("dsv41_contract.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const dsv41_sched = @import("dsv41_sched.zig");
 const dsv41_model = @import("dsv41_model.zig");
+const dsv41_snapshot = @import("dsv41_snapshot.zig");
 const static_bill = @import("../static_bill.zig");
 const sampler = @import("../sampler.zig");
 const Generator = @import("../generate.zig").Generator;
@@ -990,7 +991,7 @@ test "dsv41 restoreEnd single-row: held > bill fallback reads dec_state even whe
 
     const held_before = dsv41_store.heldBytes(&m.dec_state.?);
     try testing.expect(held_before > 1);
-    try testing.expect(!dsv41_model.storesExceed(m, prompt_b.len + 4096));
+    try testing.expect(!dsv41_snapshot.storesExceed(m, prompt_b.len + 4096));
 
     const orig_reach = slot_c.ledger.?.reach;
     slot_c.ledger.?.reach = held_before - 1;

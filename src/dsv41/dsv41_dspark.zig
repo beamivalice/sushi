@@ -2,14 +2,14 @@
 //! block and its trunk verifying and cutting back (`dsv41_serving`).
 const drafter_round = @import("../drafter_round.zig");
 const dsv41_config = @import("dsv41_config.zig");
-const dsv41_model = @import("dsv41_model.zig");
+const dsv41_forward = @import("dsv41_forward.zig");
 const dsv41_serving = @import("dsv41_serving.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const arch_drafter_rounds = @import("../arch/drafter_rounds.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 
 const Hooks = struct {
-    pub const Draft = dsv41_model.Draft;
+    pub const Draft = dsv41_forward.Draft;
     pub const row_grammar = @import("../row_grammar.zig");
     /// A ring slack's rows.
     pub const max_verify_rows: u8 = @intCast(dsv41_config.ring_slack);

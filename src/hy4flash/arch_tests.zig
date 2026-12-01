@@ -6,7 +6,7 @@ pub const tests = .{
     @import("arch.zig"),
     @import("hy4_config.zig"),
     @import("hy4_forward.zig"),
-    @import("hy4_model.zig"),
+    @import("hy4_model_test.zig"),
     @import("hy4_state.zig"),
     @import("hy4_request_test.zig"),
     @import("hy4_prefix.zig"),

@@ -282,7 +282,8 @@ test "hy4 late: the kernel warm alone makes every pipeline a chunk's short last 
     const m = cooler.xfm.arch_state.hy4flash.model orelse return error.Hy4ModelMissing;
     const turn = hy4_contract.openTurn(cooler.h, &cooler.config);
     defer turn.end();
-    try m.warmKernels();
+    const hy4_warm = @import("hy4_warm.zig");
+    try hy4_warm.warmKernels(m);
     const made = mlx.engine.pipelinesMade().count;
     var first: ?struct { layer: usize, tail: c_int } = null;
     const layer = &m.layers[0];
@@ -368,7 +369,7 @@ test "hy4 late: the kernel warm alone makes every pipeline a chunk's short last 
         rel.layers[1].attn = base_attn;
         rel.layers[1].indexer = std.mem.zeroInit(fwd.Indexer, .{});
 
-        try rel.warmKernels();
+        try hy4_warm.warmKernels(&rel);
         const rel_made = mlx.engine.pipelinesMade().count;
         const exact = mlx.engine.exactF32();
         defer exact.end();

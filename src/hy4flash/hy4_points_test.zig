@@ -67,10 +67,11 @@ fn logitsOf(o: *Ops, m: *hy4_model.Model, ids: []const u32) ![]f32 {
 /// bytes appended to `out`.
 fn stateBytes(o: *Ops, m: *hy4_model.Model, out: *std.ArrayList(u8)) !void {
     const a = testing.allocator;
-    const rows = try a.alloc([hy4_model.Model.point_arrays]?Arr, m.config.layers);
+    const hy4_kv = @import("hy4_kv.zig");
+    const rows = try a.alloc([hy4_kv.point_arrays]?Arr, m.config.layers);
     defer a.free(rows);
     try m.capturePoint(rows);
-    defer hy4_model.Model.freeArrays(rows);
+    defer hy4_kv.freeArrays(rows);
     for (rows) |row| for (row) |maybe| if (maybe) |x| {
         const c = try o.contiguous(x);
         try mlx.check(mlx.mlx_array_eval(c));
@@ -260,7 +261,7 @@ test "hy4 bill: the Points slots a request's state reserves hold exactly pointsB
         const held = try prefix.pointsHeldBytes(m);
         errdefer std.debug.print("[hy4-points] kv{d} drafts={}: the slots hold {d} B, billed {d} B\n", .{ kv, drafts, held, B.pointsBytes(&t.config, kv, drafts) });
         try testing.expectEqual(B.pointsBytes(&t.config, kv, drafts), held);
-        for (0..hy4_model.Model.point_slots) |_| _ = try m.point();
+        for (0..@import("hy4_kv.zig").point_slots) |_| _ = try m.point();
         try testing.expectError(error.Hy4PointsFull, m.point());
     };
 }

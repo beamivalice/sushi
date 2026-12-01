@@ -15,6 +15,13 @@ const dsv41_prefix = @import("dsv41_prefix.zig");
 const dsv41_serving = @import("dsv41_serving.zig");
 const dsv41_borrow = @import("dsv41_borrow.zig");
 const dsv41_config = @import("dsv41_config.zig");
+const dsv41_weights = @import("dsv41_weights.zig");
+const dsv41_moe = @import("dsv41_moe.zig");
+const dsv41_forward = @import("dsv41_forward.zig");
+const dsv41_snapshot = @import("dsv41_snapshot.zig");
+const dsv41_warm = @import("dsv41_warm.zig");
+const dsv41_store = @import("dsv41_store.zig");
+const dsv41_model_test = @import("dsv41_model_test.zig");
 const KVCache = trunk_mod.KVCache;
 const test_support = @import("../test_support.zig");
 const testing = std.testing;
@@ -48,7 +55,7 @@ const LazyHeadRun = struct {
 };
 
 /// A DSpark draft on the model's own state, as a context with no slot request runs it.
-fn draftOnDefault(xfm: *Trunk, t1: u32) !@import("dsv41_model.zig").Draft {
+fn draftOnDefault(xfm: *Trunk, t1: u32) !dsv41_forward.Draft {
     var ctx = xfm.defaultCtx();
     return dsv41_serving.dsv41DraftImpl(xfm, &ctx, t1);
 }
@@ -222,15 +229,14 @@ const EngineFixture = struct {
     fn prepare(self: *EngineFixture, dir: []const u8, ask: ?@import("../arch/config.zig").CoolerAsk, cache_bytes: u64) !void {
         const a = testing.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
-        const dsv41_model = @import("dsv41_model.zig");
         self.was_enabled = mlx.engine.enabled;
         mlx.engine.enabled = true;
         errdefer self.restore();
-        var fx = try dsv41_model.loadFixture(dir, "fixture_noqat.safetensors");
+        var fx = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
         defer fx.deinit();
         var sc = @import("dsv41_scope.zig").Scope.plain(a, mlx.gpuStream());
         defer sc.deinit();
-        self.ids = try dsv41_model.tokens(&sc, &fx);
+        self.ids = try dsv41_model_test.tokens(&sc, &fx);
         errdefer a.free(self.ids);
         self.config = try model_mod.parseConfig(io, a, dir);
         errdefer self.config.deinit(a);
@@ -468,7 +474,7 @@ fn censusOf(dir: []const u8, work: *[9]u64, throwaway: bool) ![9]Asked {
     var image = try ImageStandIn.give(a, &fx);
     var image_given = true;
     defer if (image_given) image.drop();
-    try @import("dsv41_model.zig").warmOwnImages(m);
+    try dsv41_warm.warmOwnImages(m);
 
     const Request = struct {
         fn run(f: *EngineFixture, t: *Tokenizer, ids: []const u32, sampling: SamplingParams, opts: Generator.InitOptions) !void {
@@ -636,11 +642,11 @@ fn liveStateHash(m: *@import("dsv41_model.zig").Model) ![32]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     const n = (try dsv41_model.ensureState(m)).n;
     h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, n)));
-    const slots = try m.gpa.alloc(dsv41_model.Slot, dsv41_model.slotCount(m));
+    const slots = try m.gpa.alloc(dsv41_store.Slot, dsv41_snapshot.slotCount(m));
     defer m.gpa.free(slots);
-    @memset(slots, dsv41_model.nil_slot);
-    try dsv41_model.captureStateShared(m, slots);
-    defer for (slots) |*sl| dsv41_model.freeSlot(sl);
+    @memset(slots, dsv41_store.nil_slot);
+    try dsv41_snapshot.captureStateShared(m, slots);
+    defer for (slots) |*sl| dsv41_snapshot.freeSlot(sl);
     for (slots, 0..) |sl, i| for (sl, 0..) |x, k| {
         const ring = k == 0 and i % 2 == 0 and i < 2 * m.cfg.layers and i / 2 >= m.ced_split.?;
         if (!ring) {
@@ -706,15 +712,14 @@ fn wideChunkProof(dir: []const u8, plans: []const []const usize, cache_bytes: u6
     const timeouts = @import("../expert_stream/slabs.zig").slab_release_timeouts.load(.monotonic);
     defer if (refused != null) @import("../expert_stream/slabs.zig").slab_release_timeouts.store(timeouts, .monotonic);
     const io = std.Io.Threaded.global_single_threaded.io();
-    const dsv41_model = @import("dsv41_model.zig");
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer test_support.restoreEngine(was);
-    var fx = try dsv41_model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     var sc = @import("dsv41_scope.zig").Scope.plain(a, mlx.gpuStream());
     defer sc.deinit();
-    const ids = try dsv41_model.tokens(&sc, &fx);
+    const ids = try dsv41_model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     var prompt: [1100]u32 = undefined;
     for (&prompt, 0..) |*t, i| t.* = ids[(i * 5 + 3) % ids.len];
@@ -927,7 +932,7 @@ const TailArm = struct {
         for ([_]usize{ 5, 1, 1, 1 }) |n| {
             const lg = try dsv41_model.extend(m, prompt[at..][0..n], .all);
             defer _ = mlx.mlx_array_free(lg);
-            const h = try dsv41_model.hostRows(sc, lg);
+            const h = try dsv41_model_test.hostRows(sc, lg);
             defer a.free(h);
             try rows.appendSlice(a, h);
             at += n;
@@ -1059,13 +1064,13 @@ const WidthProbe = struct {
         const st = try dsv41_model.ensureState(m);
         try @import("dsv41_borrow.zig").beforeForward(engine, &xfm.config, &m.cfg, ids.len, st.n + ids.len, 0, .{});
         engine.beginForward();
-        const out = if (plain) try dsv41_model.extendAhead(m, ids, .last, dsv41_model.SPAN, null, &.{}) else try dsv41_model.verify(m, ids);
+        const out = if (plain) try dsv41_model.extendAhead(m, ids, .last, dsv41_weights.SPAN, null, &.{}) else try dsv41_forward.verify(m, ids);
         engine.finishForward(ids.len);
         try mlx.check(mlx.mlx_array_eval(out));
         return out;
     }
 
-    fn last(t: *const dsv41_model.Trace, name: []const u8) ?A {
+    fn last(t: *const dsv41_weights.Trace, name: []const u8) ?A {
         var i = t.items.items.len;
         while (i > 0) {
             i -= 1;
@@ -1095,7 +1100,7 @@ const WidthProbe = struct {
     }
 
     /// Counts the elements of row `row` of `wide` that differ from row 0 of `narrow`; reports each name that differs.
-    fn diffRow(a: std.mem.Allocator, s: mlx.mlx_stream, wide: *const dsv41_model.Trace, narrow: *const dsv41_model.Trace, row: usize, verbose: bool) !usize {
+    fn diffRow(a: std.mem.Allocator, s: mlx.mlx_stream, wide: *const dsv41_weights.Trace, narrow: *const dsv41_weights.Trace, row: usize, verbose: bool) !usize {
         var differing: usize = 0;
         var seen: std.StringHashMapUnmanaged(void) = .empty;
         defer seen.deinit(a);
@@ -1141,39 +1146,39 @@ const WidthProbe = struct {
     fn at(a: std.mem.Allocator, xfm: *Trunk, prompt: []const u32, cont: []const u32, W: usize, verbose: bool) !usize {
         @setRuntimeSafety(true);
         if (W == 0 or W > dsv41_max_verify_rows or cont.len <= W) return error.BadProbeWidth;
-        defer dsv41_model.width_probe = null;
+        defer dsv41_weights.width_probe = null;
         const m = dsv41_state.modelOf(xfm).?;
         // One-row rounds, each traced.
         dsv41_model.resetState(m);
         _ = mlx.mlx_array_free(try forward(xfm, prompt, true));
-        var narrow: [dsv41_max_verify_rows + 1]dsv41_model.Trace = undefined;
+        var narrow: [dsv41_max_verify_rows + 1]dsv41_weights.Trace = undefined;
         for (&narrow) |*t| t.* = .{ .gpa = a };
         defer for (&narrow) |*t| t.deinit();
         for (0..W + 1) |i| {
-            dsv41_model.width_probe = &narrow[i];
-            defer dsv41_model.width_probe = null;
+            dsv41_weights.width_probe = &narrow[i];
+            defer dsv41_weights.width_probe = null;
             _ = mlx.mlx_array_free(try forward(xfm, cont[i .. i + 1], false));
-            try dsv41_model.finishVerify(m, 0);
+            try dsv41_forward.finishVerify(m, 0);
         }
 
         // The same tokens as one W-row verify that keeps every row, then a one-row round after it.
         dsv41_model.resetState(m);
         _ = mlx.mlx_array_free(try forward(xfm, prompt, true));
-        var wide: dsv41_model.Trace = .{ .gpa = a };
+        var wide: dsv41_weights.Trace = .{ .gpa = a };
         defer wide.deinit();
-        var after: dsv41_model.Trace = .{ .gpa = a };
+        var after: dsv41_weights.Trace = .{ .gpa = a };
         defer after.deinit();
         {
-            dsv41_model.width_probe = &wide;
-            defer dsv41_model.width_probe = null;
+            dsv41_weights.width_probe = &wide;
+            defer dsv41_weights.width_probe = null;
             _ = mlx.mlx_array_free(try forward(xfm, cont[0..W], false));
-            try dsv41_model.finishVerify(m, W - 1);
+            try dsv41_forward.finishVerify(m, W - 1);
         }
         {
-            dsv41_model.width_probe = &after;
-            defer dsv41_model.width_probe = null;
+            dsv41_weights.width_probe = &after;
+            defer dsv41_weights.width_probe = null;
             _ = mlx.mlx_array_free(try forward(xfm, cont[W .. W + 1], false));
-            try dsv41_model.finishVerify(m, 0);
+            try dsv41_forward.finishVerify(m, 0);
         }
         const kept = @min(2, W);
         var bad: usize = 0;
@@ -1188,22 +1193,22 @@ const WidthProbe = struct {
             var ids: [dsv41_max_verify_rows]u32 = undefined;
             @memcpy(ids[0..W], cont[0..W]);
             for (kept..W) |k| ids[k] = (cont[k] + 1) % @as(u32, @intCast(m.cfg.vocab));
-            var t: dsv41_model.Trace = .{ .gpa = a };
+            var t: dsv41_weights.Trace = .{ .gpa = a };
             defer t.deinit();
-            dsv41_model.width_probe = &t;
+            dsv41_weights.width_probe = &t;
             _ = mlx.mlx_array_free(try forward(xfm, ids[0..W], false));
-            dsv41_model.width_probe = null;
-            try dsv41_model.finishVerify(m, kept - 1);
+            dsv41_weights.width_probe = null;
+            try dsv41_forward.finishVerify(m, kept - 1);
             if (verbose) std.debug.print("  -- rejected verify: kept rows\n", .{});
             for (0..kept) |r| bad += try diffRow(a, m.s, &t, &narrow[r], r, verbose);
         }
         for (kept..W + 1) |i| {
-            var t: dsv41_model.Trace = .{ .gpa = a };
+            var t: dsv41_weights.Trace = .{ .gpa = a };
             defer t.deinit();
-            dsv41_model.width_probe = &t;
+            dsv41_weights.width_probe = &t;
             _ = mlx.mlx_array_free(try forward(xfm, cont[i .. i + 1], false));
-            dsv41_model.width_probe = null;
-            try dsv41_model.finishVerify(m, 0);
+            dsv41_weights.width_probe = null;
+            try dsv41_forward.finishVerify(m, 0);
             if (verbose) std.debug.print("  -- one-row round {d} after the rollback\n", .{i});
             bad += try diffRow(a, m.s, &t, &narrow[i], 0, verbose);
         }
@@ -1212,14 +1217,14 @@ const WidthProbe = struct {
         dsv41_model.resetState(m);
         _ = mlx.mlx_array_free(try forward(xfm, prompt, true));
         for (0..W + 1) |i| {
-            var d = try dsv41_model.draftHeads(m, cont[i], .conf);
+            var d = try dsv41_forward.draftHeads(m, cont[i], .conf);
             d.deinit();
-            var t: dsv41_model.Trace = .{ .gpa = a };
+            var t: dsv41_weights.Trace = .{ .gpa = a };
             defer t.deinit();
-            dsv41_model.width_probe = &t;
+            dsv41_weights.width_probe = &t;
             _ = mlx.mlx_array_free(try forward(xfm, cont[i .. i + 1], false));
-            dsv41_model.width_probe = null;
-            try dsv41_model.finishVerify(m, 0);
+            dsv41_weights.width_probe = null;
+            try dsv41_forward.finishVerify(m, 0);
             if (verbose) std.debug.print("  -- one-row round {d} behind a draft\n", .{i});
             bad += try diffRow(a, m.s, &t, &narrow[i], 0, verbose);
         }
@@ -1634,11 +1639,11 @@ test "dsv41 generator: on MLX's route a seeded sampled request verifies at one w
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var fx = try dsv41_model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     var sc = @import("dsv41_scope.zig").Scope.plain(a, mlx.gpuStream());
     defer sc.deinit();
-    const ids = try dsv41_model.tokens(&sc, &fx);
+    const ids = try dsv41_model_test.tokens(&sc, &fx);
     defer a.free(ids);
     var config = try model_mod.parseConfig(io, a, dir);
     defer config.deinit(a);
@@ -1713,15 +1718,14 @@ test "dsv41 generator: on MLX's route a seeded sampled request verifies at one w
 
 test "dsv41 generator: DSpark requests leave the MLX active memory flat (DSV41_TINY)" {
     try mlx.requireGpu();
-    const dsv41_model = @import("dsv41_model.zig");
-    const dir = try dsv41_model.fixtureDir();
+    const dir = try dsv41_model_test.fixtureDir();
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var fx = try dsv41_model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     var sc = @import("dsv41_scope.zig").Scope.plain(a, mlx.gpuStream());
     defer sc.deinit();
-    const ids = try dsv41_model.tokens(&sc, &fx);
+    const ids = try dsv41_model_test.tokens(&sc, &fx);
     defer a.free(ids);
     var config = try model_mod.parseConfig(io, a, dir);
     defer config.deinit(a);
@@ -1756,14 +1760,14 @@ test "dsv41 generator: the restore point behind a thought's closer, written mid-
     const dsv41_model = @import("dsv41_model.zig");
     const prefix_cache = @import("../prefix_cache.zig");
     const kv_disk_cache = @import("../kv_disk_cache.zig");
-    const dir = try dsv41_model.fixtureDir();
+    const dir = try dsv41_model_test.fixtureDir();
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var fx = try dsv41_model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     var sc = @import("dsv41_scope.zig").Scope.plain(a, mlx.gpuStream());
     defer sc.deinit();
-    const ids = try dsv41_model.tokens(&sc, &fx);
+    const ids = try dsv41_model_test.tokens(&sc, &fx);
     defer a.free(ids);
     var config = try model_mod.parseConfig(io, a, dir);
     defer config.deinit(a);
@@ -1920,12 +1924,11 @@ test "dsv41 generator: a one-row decode that hands its logits back unevaluated a
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const dsv41_model = @import("dsv41_model.zig");
-    var fx = try dsv41_model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     var sc = @import("dsv41_scope.zig").Scope.plain(a, mlx.gpuStream());
     defer sc.deinit();
-    const ids = try dsv41_model.tokens(&sc, &fx);
+    const ids = try dsv41_model_test.tokens(&sc, &fx);
     defer a.free(ids);
     var config = try model_mod.parseConfig(io, a, dir);
     defer config.deinit(a);
@@ -2538,7 +2541,7 @@ test "dsv41 engine: a restore point's copies take their own room in the pool, wh
     // Every row the point holds is a tensor of the engine's (an absent slot is a placeholder).
     var held_rows: usize = 0;
     for (cp.layers) |l| for ([_]mlx.mlx_array{ l.conv_state, l.ssm_state }) |x| {
-        if (!@import("dsv41_model.zig").present(x)) continue;
+        if (!dsv41_store.present(x)) continue;
         held_rows += 1;
         try testing.expect(mlx.engine.isOurs(x));
     };
@@ -2571,7 +2574,7 @@ test "dsv41 engine: an image warm and an image prompt whose routes read experts 
     defer image.drop();
     // The load's image warm calls the model outside a request's scope, on the engine's stream all the same: its wide
     // routes take the engine's order, a group's kernels after that group has landed, never MLX's.
-    try @import("dsv41_model.zig").warmOwnImages(fx.model());
+    try dsv41_warm.warmOwnImages(fx.model());
     var got = try imagePromptBytes(a, &fx, image.rows, &.{40}, 3);
     got.deinit(a);
     try testing.expectEqual(@as(u64, 0), dsv41_state.stqExpertsOf(&fx.xfm).?.mlx_order_routes);
@@ -3156,7 +3159,7 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
         }
 
         phase = "the warm run again";
-        try dsv41_model.warmKernels(m);
+        try dsv41_warm.warmKernels(m);
         mlx.engine.seal(true);
         defer mlx.engine.seal(false);
         late = mlx.engine.latePipelines();
@@ -3254,7 +3257,7 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
             defer mlx.engine.seal(false);
             var image = try ImageStandIn.give(a, &fx);
             defer image.drop();
-            try dsv41_model.warmOwnImages(m);
+            try @import("dsv41_warm.zig").warmOwnImages(m);
             for ([_][]const usize{ &.{40}, &.{ 8, 16, 40 }, &.{ 4, 12, 13, 20, 40 } }) |cuts| {
                 const ops = mlx.engine.mlx_ops;
                 const made = mlx.engine.pipelinesMade().count;
@@ -3269,7 +3272,7 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
         phase = "a draft at any fill of the stages' windows";
         {
             m.cfg.window = 80;
-            try dsv41_model.warmKernels(m);
+            try dsv41_warm.warmKernels(m);
             mlx.engine.seal(true);
             late = mlx.engine.latePipelines();
             try xfm.resetCache();
@@ -3289,11 +3292,11 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
         const was = mlx.engine.enabled;
         mlx.engine.enabled = true;
         defer test_support.restoreEngine(was);
-        var fx_w = try dsv41_model.loadFixture(dir, "fixture_noqat.safetensors");
+        var fx_w = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
         defer fx_w.deinit();
         var sc = @import("dsv41_scope.zig").Scope.plain(a, mlx.gpuStream());
         defer sc.deinit();
-        const ids = try dsv41_model.tokens(&sc, &fx_w);
+        const ids = try dsv41_model_test.tokens(&sc, &fx_w);
         defer a.free(ids);
         var config = try model_mod.parseConfig(io, a, dir);
         defer config.deinit(a);
@@ -3466,17 +3469,16 @@ const HeldFixtures = struct {
         }
         const gpa = std.heap.smp_allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
-        const dsv41_model = @import("dsv41_model.zig");
         const fx = try gpa.create(EngineFixture);
         errdefer gpa.destroy(fx);
         const ids = blk: {
             const turn = mlx.engine.turnTo(false);
             defer turn.end();
-            var fxb = try dsv41_model.loadFixture(dir, "fixture_noqat.safetensors");
+            var fxb = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
             defer fxb.deinit();
             var sc = @import("dsv41_scope.zig").Scope.plain(gpa, mlx.gpuStream());
             defer sc.deinit();
-            const tmp_ids = try dsv41_model.tokens(&sc, &fxb);
+            const tmp_ids = try dsv41_model_test.tokens(&sc, &fxb);
             defer testing.allocator.free(tmp_ids);
             break :blk try gpa.dupe(u32, tmp_ids);
         };
@@ -3532,7 +3534,7 @@ fn heldStqWarmed() !*EngineFixture {
 }
 
 fn heldTiny() !*EngineFixture {
-    const dir = try @import("dsv41_model.zig").fixtureDir();
+    const dir = try dsv41_model_test.fixtureDir();
     return HeldFixtures.openSlot(&HeldFixtures.current.tiny, dir);
 }
 
@@ -3568,7 +3570,7 @@ test "dsv41 engine: requests joined as rows of one decode forward each get the b
     // Every width from two rows to four, rows in any order, a request sitting a round out and coming back.
     const rounds = [_][]const usize{ &.{ 0, 1, 2, 3 }, &.{ 0, 2, 3 }, &.{ 1, 3 }, &.{ 3, 0, 1, 2 }, &.{ 2, 1 }, &.{ 0, 3, 2 } };
     for (rounds) |round| {
-        var segs: [n]dsv41_model.Seg = undefined;
+        var segs: [n]dsv41_forward.Seg = undefined;
         for (round, 0..) |i, k| segs[k] = .{ .request = &joined[i], .ids = next[i .. i + 1] };
         const rows = try dsv41_serving.forwardRows(&fx.xfm, segs[0..round.len]);
         defer _ = mlx.mlx_array_free(rows);
@@ -3600,15 +3602,15 @@ test "dsv41 engine: joined decode gathers each Engram table once across ragged r
     const ids = fx.prompt(&buf);
     var reqs: [4]dsv.Request = @splat(.{});
     defer for (&reqs) |*r| r.deinit();
-    var segs: [reqs.len]dsv.Seg = undefined;
+    var segs: [reqs.len]dsv41_forward.Seg = undefined;
     for (&reqs, 0..) |*r, i| {
         _ = mlx.mlx_array_free(try forwardOn(fx, r, ids[i .. 2 * i + 5]));
         segs[reqs.len - 1 - i] = .{ .request = r, .ids = ids[2 * i + 5 ..][0..1] };
     }
     try testing.expect(m.engrams.len > 0);
-    const before = dsv.readsAt(.engram);
+    const before = dsv41_weights.readsAt(.engram);
     _ = mlx.mlx_array_free(try dsv41_serving.forwardRows(&fx.xfm, &segs));
-    try testing.expectEqual(@as(u64, m.engrams.len), dsv.readsAt(.engram) - before);
+    try testing.expectEqual(@as(u64, m.engrams.len), dsv41_weights.readsAt(.engram) - before);
 }
 
 test "dsv41 engine: the widest joined head keeps every request's solo logits and next step (DSV41_STQ_TINY)" {
@@ -3625,7 +3627,7 @@ test "dsv41 engine: the widest joined head keeps every request's solo logits and
     var joined: [16]dsv.Request = @splat(.{});
     defer for (&joined) |*r| r.deinit();
     var ids: [16]u32 = undefined;
-    var segs: [16]dsv.Seg = undefined;
+    var segs: [16]dsv41_forward.Seg = undefined;
     for (0..n) |i| {
         const prompt = tokens[i .. i + 5 + i % 3];
         _ = mlx.mlx_array_free(try forwardOn(fx, &solo[i], prompt));
@@ -3634,10 +3636,10 @@ test "dsv41 engine: the widest joined head keeps every request's solo logits and
         segs[n - 1 - i] = .{ .request = &joined[i], .ids = ids[i .. i + 1] };
     }
     for (0..2) |_| {
-        const reads = dsv.readsAt(.head);
+        const reads = dsv41_weights.readsAt(.head);
         const rows = try dsv41_serving.forwardRows(&fx.xfm, segs[0..n]);
         defer _ = mlx.mlx_array_free(rows);
-        try testing.expectEqual(@as(u64, 1), dsv.readsAt(.head) - reads);
+        try testing.expectEqual(@as(u64, 1), dsv41_weights.readsAt(.head) - reads);
         var got: std.ArrayList(u8) = .empty;
         defer got.deinit(testing.allocator);
         try logitBytes(testing.allocator, &got, rows);
@@ -3688,7 +3690,7 @@ test "dsv41 engine: a joined decode forward copies a request's rows out only at 
         fn copies(f: *EngineFixture, rs: *[n]dsv41_model.Request, ids: *[n]u32) !u64 {
             try core.sync();
             core.resetKernelProfile();
-            var segs: [n]dsv41_model.Seg = undefined;
+            var segs: [n]dsv41_forward.Seg = undefined;
             for (0..n) |i| segs[i] = .{ .request = &rs[i], .ids = ids[i .. i + 1] };
             const rows = try dsv41_serving.forwardRows(&f.xfm, &segs);
             _ = mlx.mlx_array_free(rows);
@@ -3700,15 +3702,15 @@ test "dsv41 engine: a joined decode forward copies a request's rows out only at 
     };
     core.kernel_prof_hook = true;
     defer core.kernel_prof_hook = null;
-    dsv41_model.split_every_layer = true;
+    dsv41_forward.split_every_layer = true;
     const every = Joined.copies(fx, &reqs, &next) catch |e| {
-        dsv41_model.split_every_layer = false;
+        dsv41_forward.split_every_layer = false;
         return e;
     };
-    dsv41_model.split_every_layer = false;
+    dsv41_forward.split_every_layer = false;
     const joined = try Joined.copies(fx, &reqs, &next);
     var skipped: u64 = 0;
-    for (0..m.cfg.layers) |li| skipped += @intFromBool(li > 0 and !dsv41_model.layerTakesOwnInput(m, li));
+    for (0..m.cfg.layers) |li| skipped += @intFromBool(li > 0 and !dsv41_forward.layerTakesOwnInput(m, li));
     // A layer that takes no request's own input keeps the rows joined: it saves at least the join of x and of the hc
     // pre after it (a split is mostly views).
     try testing.expect(skipped > 0);
@@ -3728,7 +3730,7 @@ test "dsv41 engine: rounds and steps through an expert cache too small to hold a
     }
     // Three layers' worth of eight experts.
     const small = 3 * 8 * (256 * 128 * 3 * 64 / 128);
-    const rebuilt_before = @import("dsv41_model.zig").spec_rebuilt;
+    const rebuilt_before = dsv41_moe.spec_rebuilt;
     var fx: EngineFixture = undefined;
     try fx.openSized(dir, null, small);
     defer fx.deinit();
@@ -3739,7 +3741,7 @@ test "dsv41 engine: rounds and steps through an expert cache too small to hold a
         errdefer std.debug.print("every layer rebuilt: {}\n", .{rebuild_all});
         try testing.expectEqualSlices(u8, want.items, got.items);
     }
-    try testing.expect(@import("dsv41_model.zig").spec_rebuilt > rebuilt_before);
+    try testing.expect(dsv41_moe.spec_rebuilt > rebuilt_before);
 }
 
 test "dsv41 engine: with joined rows a forward runs its own request's state for its span only, and a read off a forward needs the state lent (DSV41_STQ_TINY)" {
@@ -3777,7 +3779,7 @@ test "dsv41 engine: with joined rows a forward runs its own request's state for 
     try testing.expectError(error.Dsv41StateNotLent, dsv41_model.currentState(m));
     try testing.expectError(error.Dsv41StateNotLent, dsv41_model.ensureState(m));
     try testing.expectError(error.Dsv41StateNotLent, dsv41_prefix.capture(a, m, prompt.len));
-    try testing.expectError(error.Dsv41StateNotLent, dsv41_model.liveRowsFit(m, prompt.len));
+    try testing.expectError(error.Dsv41StateNotLent, dsv41_snapshot.liveRowsFit(m, prompt.len));
 
     // A prefill's checkpoint lends its own request.
     {
@@ -3801,7 +3803,7 @@ test "dsv41 engine: with joined rows a forward runs its own request's state for 
         ctx.cache.step = prompt.len;
         _ = mlx.mlx_array_free(try forwardIds(&fx.xfm, &ctx, buf[20..21]));
         try testing.expect(m.bound == &rb);
-        try testing.expectEqual(@as(?*const dsv41_model.State, null), try dsv41_model.currentState(m));
+        try testing.expectEqual(@as(?*const dsv41_store.State, null), try dsv41_model.currentState(m));
     }
     try testing.expectEqual(prompt.len + 1, ra.position());
     try testing.expect(rb.state == null);
@@ -3934,7 +3936,7 @@ test "dsv41 engine: a slot whose prompt held an image joins the batched tick bes
     const m = fx.model();
     var image = try ImageStandIn.give(a, fx);
     defer image.drop();
-    try dsv41_model.warmOwnImages(m);
+    try @import("dsv41_warm.zig").warmOwnImages(m);
     fx.xfm.config.expert_resident = true;
     defer fx.xfm.config.expert_resident = false;
     m.serves_rows = true;
@@ -4099,7 +4101,7 @@ test "dsv41 engine: draftBatch matches solo draftMeasured bit-for-bit across rag
     for (cases) |case| {
         var reqs: [n]*dsv41_model.Request = undefined;
         for (0..case.count) |i| reqs[i] = &joined[i];
-        var got: [n]dsv41_model.Draft = undefined;
+        var got: [n]dsv41_forward.Draft = undefined;
         var made: usize = 0;
         defer for (got[0..made]) |*d| d.deinit();
         try dsv41_serving.dsv41DraftBatch(&fx.xfm, reqs[0..case.count], t1s[0..case.count], case.widths[0..case.count], got[0..case.count], false);
@@ -4110,7 +4112,7 @@ test "dsv41 engine: draftBatch matches solo draftMeasured bit-for-bit across rag
             const own = dsv41_model.ownBegin(m);
             defer dsv41_model.ownEnd(m, fx.xfm.s);
             _ = own;
-            var want = try dsv41_model.draftMeasured(m, t1s[i], .conf, case.widths[i], null);
+            var want = try dsv41_forward.draftMeasured(m, t1s[i], .conf, case.widths[i], null);
             defer want.deinit();
             try testing.expectEqualSlices(u32, want.ids, got[i].ids);
             try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want.conf), std.mem.sliceAsBytes(got[i].conf));
@@ -4187,7 +4189,7 @@ test "dsv41 engine: grouped DSpark multi-row verify + finishVerifyJoined reprodu
                 nd += 1;
             }
         }
-        var drafts: [n]dsv41_model.Draft = undefined;
+        var drafts: [n]dsv41_forward.Draft = undefined;
         var d_made: usize = 0;
         defer for (drafts[0..d_made]) |*d| d.deinit();
         if (nd > 0) {
@@ -4195,12 +4197,12 @@ test "dsv41 engine: grouped DSpark multi-row verify + finishVerifyJoined reprodu
             d_made = nd;
         }
 
-        var segs: [n]dsv41_model.Seg = undefined;
+        var segs: [n]dsv41_forward.Seg = undefined;
         var d_pos: usize = 0;
         for (0..n) |i| {
             if (rd.drafting[i]) {
                 @memcpy(ids_buf[i][0..rd.widths[i]], drafts[d_pos].ids[0..rd.widths[i]]);
-                try dsv41_model.beginVerifyReq(m, &joined[i], rd.widths[i]);
+                try dsv41_forward.beginVerifyReq(m, &joined[i], rd.widths[i]);
                 d_pos += 1;
             } else {
                 ids_buf[i][0] = next[i];
@@ -4243,13 +4245,13 @@ test "dsv41 engine: grouped DSpark multi-row verify + finishVerifyJoined reprodu
             try testing.expectEqual(solo[i].position(), joined[i].position());
             const sc_s = try dsv41_model.enterForward(m, &solo[i]);
             _ = dsv41_model.ownBegin(m);
-            var ds_solo = try dsv41_model.draftMeasured(m, next[i], .conf, 2, null);
+            var ds_solo = try dsv41_forward.draftMeasured(m, next[i], .conf, 2, null);
             dsv41_model.ownEnd(m, fx.xfm.s);
             sc_s.endForward();
             defer ds_solo.deinit();
             const sc_j = try dsv41_model.enterForward(m, &joined[i]);
             _ = dsv41_model.ownBegin(m);
-            var ds_join = try dsv41_model.draftMeasured(m, next[i], .conf, 2, null);
+            var ds_join = try dsv41_forward.draftMeasured(m, next[i], .conf, 2, null);
             dsv41_model.ownEnd(m, fx.xfm.s);
             sc_j.endForward();
             defer ds_join.deinit();
@@ -5093,7 +5095,7 @@ test "dsv41 engine: the warm's restore-point copies include an open pooling grou
     const closed_cost = mlx.engine.stats().dispatches - from;
 
     from = mlx.engine.stats().dispatches;
-    try dsv41_model.warmOwnCapture(m);
+    try dsv41_warm.warmOwnCapture(m);
     const warm_cost = mlx.engine.stats().dispatches - from;
 
     // The warm leaves the state at the position whose groups it copied open.
@@ -6259,7 +6261,7 @@ test "dsv41 engine: a slot request holds the one decode state while it runs and 
             }
         }
         const cur_st = (try dsv41_model.currentState(m)).?;
-        const held = if (m.onEngine()) @import("dsv41_store.zig").heldBytes(cur_st) else dsv41_model.stateBytes(cur_st);
+        const held = if (m.onEngine()) @import("dsv41_store.zig").heldBytes(cur_st) else dsv41_store.stateBytes(cur_st);
         if (slots) {
             // Running, the request holds the state and bills it; the model parks none.
             try testing.expect(m.dec_state == null and first.state != null);
@@ -6456,7 +6458,7 @@ test "dsv41 engine: image spans cut at their edges and inside, a chunk of image 
     defer mlx.engine.poison.byte = null;
     var image = try ImageStandIn.give(a, fx);
     defer image.drop();
-    try @import("dsv41_model.zig").warmOwnImages(fx.model());
+    try dsv41_warm.warmOwnImages(fx.model());
     for (cases) |c| {
         var clean = try imageSpanBytes(a, fx, image.rows, c.spans, c.cuts, 3);
         defer clean.deinit(a);

@@ -10,7 +10,7 @@ const model_mod = @import("../model.zig");
 
 test "dsv41 bills: a prefill holds its restore points beside the state with a RAM tier, and only the writer's in-flight bytes SSD-first (DSV41_TINY)" {
     try mlx.requireGpu();
-    const dir = try @import("dsv41_model.zig").fixtureDir();
+    const dir = try @import("dsv41_model_test.zig").fixtureDir();
     const t = std.testing;
     const io = std.Io.Threaded.global_single_threaded.io();
     var cfg = try model_mod.parseConfig(io, t.allocator, dir);

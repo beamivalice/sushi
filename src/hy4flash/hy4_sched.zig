@@ -4,6 +4,7 @@ const std = @import("std");
 const model = @import("../model.zig");
 const mlx = @import("../mlx.zig");
 const hy4_model = @import("hy4_model.zig");
+const hy4_joined = @import("hy4_joined.zig");
 const hy4_prefix = @import("hy4_prefix.zig");
 const Slot = @import("../scheduler.zig").Slot;
 const Scheduler = @import("../scheduler.zig").Scheduler;
@@ -300,7 +301,7 @@ fn dropVerify(xfm: *Trunk, ctx: *ForwardCtx, reset: bool) void {
     if (reset) ctx.cache.step = 0;
 }
 
-fn rowsIntoRequests(allocator: std.mem.Allocator, joined: mlx.mlx_array, segs: []const hy4_model.Model.Seg, block_rows: c_int, s: mlx.mlx_stream) ![]mlx.mlx_array {
+fn rowsIntoRequests(allocator: std.mem.Allocator, joined: mlx.mlx_array, segs: []const hy4_joined.Seg, block_rows: c_int, s: mlx.mlx_stream) ![]mlx.mlx_array {
     const out = try allocator.alloc(mlx.mlx_array, segs.len);
     var made: usize = 0;
     errdefer {
@@ -308,7 +309,7 @@ fn rowsIntoRequests(allocator: std.mem.Allocator, joined: mlx.mlx_array, segs: [
         allocator.free(out);
     }
     for (segs, 0..) |sg, i| {
-        out[i] = try hy4_model.writeGroupBlock(sg.request, joined, @intCast(i), @intCast(i + 1), block_rows, s);
+        out[i] = try hy4_joined.writeGroupBlock(sg.request, joined, @intCast(i), @intCast(i + 1), block_rows, s);
         made = i + 1;
     }
     return out;
@@ -440,7 +441,7 @@ const GroupTraits = struct {
         forwarded: *bool,
     ) !group_sched.PlainForwardRaw {
         const n = reqs.len;
-        var segs: [max_rows]hy4_model.Model.Seg = undefined;
+        var segs: [max_rows]hy4_joined.Seg = undefined;
         for (reqs, next_tokens, 0..) |req, t, i| {
             segs[i] = .{ .request = req, .id = t };
         }
@@ -458,7 +459,7 @@ const GroupTraits = struct {
                     const push_nax = if (nax_ok) m.pushRowsLmHeadNax(true) else null;
                     defer if (push_nax) |p| p.end();
                     defer if (xfm.expert_stream) |engine| engine.finishForward(n);
-                    break :blk_j try m.extendRows(segs[0..n]);
+                    break :blk_j try hy4_joined.extendRows(m, segs[0..n]);
                 };
                 defer _ = mlx.mlx_array_free(joined);
                 break :blk try rowsIntoRequests(allocator, joined, segs[0..n], m.logits_rows, xfm.s);
@@ -476,7 +477,7 @@ const GroupTraits = struct {
         const joined = blk_j: {
             const push_nax = if (nax_ok) m.pushRowsLmHeadNax(true) else null;
             defer if (push_nax) |p| p.end();
-            break :blk_j try m.extendRows(segs[0..n]);
+            break :blk_j try hy4_joined.extendRows(m, segs[0..n]);
         };
         defer _ = mlx.mlx_array_free(joined);
         const out = try group_sched.rowsOf(allocator, joined, n, xfm.s);
@@ -724,7 +725,7 @@ const GroupTraits = struct {
         const GemmScope = @import("sushi_exl3").linear.GemmScope;
         const n = reqs.len;
         const use_narrow = m.plans != null;
-        var groups: [max_rows]hy4_model.Model.Group = undefined;
+        var groups: [max_rows]hy4_joined.Group = undefined;
         for (0..n) |k| {
             const orig = perm[k];
             groups[k] = .{ .request = reqs[orig], .ids = seg_ids[orig] };
@@ -741,14 +742,14 @@ const GroupTraits = struct {
                 const push_nax = if (nax_ok) m.pushRowsLmHeadNax(true) else null;
                 defer if (push_nax) |p| p.end();
                 defer if (xfm.expert_stream) |engine| engine.finishForward(total_rows);
-                break :blk try m.extendGroups(groups[0..n]);
+                break :blk try hy4_joined.extendGroups(m, groups[0..n]);
             };
             defer _ = mlx.mlx_array_free(joined);
             var start: usize = 0;
             for (groups[0..n], 0..) |g, k| {
                 const orig = perm[k];
                 const w_k = g.ids.len;
-                views_out[orig] = try hy4_model.writeGroupBlock(g.request, joined, @intCast(start), @intCast(start + w_k), m.logits_rows, xfm.s);
+                views_out[orig] = try hy4_joined.writeGroupBlock(g.request, joined, @intCast(start), @intCast(start + w_k), m.logits_rows, xfm.s);
                 start += w_k;
             }
         }

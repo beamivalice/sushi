@@ -111,6 +111,9 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
 const testing = std.testing;
 const mlx = @import("../mlx.zig");
 const dsv41_model = @import("dsv41_model.zig");
+const dsv41_mla = @import("dsv41_mla.zig");
+const dsv41_warm = @import("dsv41_warm.zig");
+const dsv41_model_test = @import("dsv41_model_test.zig");
 const Plan = shared.Plan;
 const forget = shared.forget;
 const rewriteLate = shared.rewriteLate;
@@ -140,11 +143,11 @@ const Served = struct {
         self.was_enabled = mlx.engine.enabled;
         mlx.engine.enabled = true;
         errdefer test_support.restoreEngine(self.was_enabled);
-        var fx = try dsv41_model.loadFixture(dir, "fixture_noqat.safetensors");
+        var fx = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
         defer fx.deinit();
         var sc = dsv41_scope.Scope.plain(a, mlx.gpuStream());
         defer sc.deinit();
-        self.ids = try dsv41_model.tokens(&sc, &fx);
+        self.ids = try dsv41_model_test.tokens(&sc, &fx);
         errdefer a.free(self.ids);
         self.config = try model_mod.parseConfig(io, a, dir);
         errdefer self.config.deinit(a);
@@ -176,7 +179,7 @@ const Served = struct {
     }
 
     /// One load's warm as `initDsv41` runs it: settle the plan, warm what it says, store after a full warm.
-    fn load(self: *Served, plan: *Plan) !dsv41_model.WarmScope {
+    fn load(self: *Served, plan: *Plan) !dsv41_warm.WarmScope {
         const scope = dsv41_serving.warmScopeOf(plan.settle());
         try dsv41_serving.warmAllAt(&self.xfm, self.model(), null, scope, 256);
         if (scope == .all) plan.store();
@@ -243,14 +246,14 @@ test "dsv41 pipelines: a load with no manifest writes one with the wide chunks' 
     try testing.expectEqual(Case.off, rootless.case);
     try testing.expect(rootless.root == null);
     try testing.expectEqualStrings("no manifest root was given", rootless.why);
-    try testing.expectEqual(dsv41_model.WarmScope.all, dsv41_serving.warmScopeOf(rootless.settle()));
+    try testing.expectEqual(dsv41_warm.WarmScope.all, dsv41_serving.warmScopeOf(rootless.settle()));
 
     var first = plainBegin(tmp.dir, key);
     defer first.deinit();
     try testing.expectEqual(Case.none, first.case);
     const before_full = engineDispatches();
     const state_only = m.state_only_used;
-    try testing.expectEqual(dsv41_model.WarmScope.all, try served.load(&first));
+    try testing.expectEqual(dsv41_warm.WarmScope.all, try served.load(&first));
     const full = engineDispatches() - before_full;
     // The wide warm ran before the manifest was stored, so it holds the wide recipes.
     try testing.expect(m.state_only_used > state_only);
@@ -262,13 +265,13 @@ test "dsv41 pipelines: a load with no manifest writes one with the wide chunks' 
     var prompt: [97]u32 = undefined;
     for (&prompt, 0..) |*t, i| t.* = served.ids[(i * 5 + 3) % served.ids.len];
     const late_full = mlx.engine.latePipelines();
-    const streams_full = dsv41_model.indexStreams();
+    const streams_full = dsv41_mla.indexStreams();
     // The fixture's context is under one served tile of keys: the smallest tile makes its second chunk span two.
-    m.index_stream_tile = dsv41_model.indexStreamTileMin(m);
+    m.index_stream_tile = dsv41_mla.indexStreamTileMin(&m.cfg, m.act);
     try served.xfm.resetCache();
     try served.prefillChunk(prompt[0..64]);
     try served.prefillChunk(prompt[64..97]);
-    try testing.expect(dsv41_model.indexStreams() > streams_full);
+    try testing.expect(dsv41_mla.indexStreams() > streams_full);
     try testing.expectEqual(late_full, mlx.engine.latePipelines());
 
     var written = try manifest.lookup(testing.allocator, std.Io.Threaded.global_single_threaded.io(), tmp.dir, key);
@@ -283,7 +286,7 @@ test "dsv41 pipelines: a load with no manifest writes one with the wide chunks' 
     try testing.expectEqual(Case.same, second.case);
     const before_skip = engineDispatches();
     const state_only_second = m.state_only_used;
-    try testing.expectEqual(dsv41_model.WarmScope.mlx, try served.load(&second));
+    try testing.expectEqual(dsv41_warm.WarmScope.mlx, try served.load(&second));
     try testing.expect(engineDispatches() - before_skip < full);
     try testing.expectEqual(state_only_second, m.state_only_used);
     mlx.engine.seal(true);
@@ -296,11 +299,11 @@ test "dsv41 pipelines: a load with no manifest writes one with the wide chunks' 
     try served.prefillChunk(prompt[64..97]);
     try testing.expectEqual(late, mlx.engine.latePipelines());
     try served.xfm.resetCache();
-    const streams_manifest = dsv41_model.indexStreams();
-    m.index_stream_tile = dsv41_model.indexStreamTileMin(m);
+    const streams_manifest = dsv41_mla.indexStreams();
+    m.index_stream_tile = dsv41_mla.indexStreamTileMin(&m.cfg, m.act);
     try served.prefillChunk(prompt[0..64]);
     try served.prefillChunk(prompt[64..97]);
-    try testing.expect(dsv41_model.indexStreams() > streams_manifest);
+    try testing.expect(dsv41_mla.indexStreams() > streams_manifest);
     try testing.expectEqual(late, mlx.engine.latePipelines());
 }
 
@@ -349,7 +352,7 @@ test "dsv41 pipelines: a manifest of another build is recompiled, the warm runs 
     var second = plainBegin(tmp.dir, new);
     defer second.deinit();
     try testing.expectEqual(Case.other_build, second.case);
-    try testing.expectEqual(dsv41_model.WarmScope.all, dsv41_serving.warmScopeOf(second.settle()));
+    try testing.expectEqual(dsv41_warm.WarmScope.all, dsv41_serving.warmScopeOf(second.settle()));
     second.store();
 
     var now = try manifest.lookup(testing.allocator, io, tmp.dir, new);
@@ -389,7 +392,7 @@ test "dsv41 pipelines: a truncated manifest is reported by name and rebuilt, nev
     defer second.deinit();
     try testing.expectEqual(Case.unreadable, second.case);
     try testing.expectEqualStrings("ManifestChecksum", second.why);
-    try testing.expectEqual(dsv41_model.WarmScope.all, dsv41_serving.warmScopeOf(second.settle()));
+    try testing.expectEqual(dsv41_warm.WarmScope.all, dsv41_serving.warmScopeOf(second.settle()));
     second.store();
 
     var rebuilt = try manifest.lookup(testing.allocator, io, tmp.dir, key);
