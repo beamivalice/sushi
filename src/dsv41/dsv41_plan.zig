@@ -834,11 +834,52 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         }
     }
 
+    if (@import("../io_util.zig").diagEnvOn("SUSHI_DSV41_REGION_SWEEP")) try sweepRegion(m, p, rows, most);
+
     try p.wide_cache.put(gpa, rows, most);
     p.envelope_dirty = true;
     p.region = most;
     p.region_rows = rows;
     return most;
+}
+
+/// Diagnostic: dry-records a chunk at every multiple of `rows` below reach (plain and CED split) and logs the worst
+/// scratch against `region`, plus the largest ask whose size changes with the start against the band limit.
+fn sweepRegion(m: *Model, p: *Plans, rows: usize, region: plan.region.Need) !void {
+    const gpa = p.gpa;
+    const p0_hi = p.reach -| rows;
+    var deep = try recordPasses(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0_hi, .want = .last, .route_spec = false }, p.reach, .zeros, .zeros);
+    defer deep.deinit();
+    var fixed_sizes: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer fixed_sizes.deinit(gpa);
+    for (deep.traces) |*tr| for (tr.asks) |a| try fixed_sizes.put(gpa, a.bytes, {});
+
+    var worst: plan.region.Need = .{};
+    var worst_at: usize = 0;
+    var moving_ask: u64 = 0;
+    var starts: usize = 0;
+    const ced = m.ced_split != null and rows > m.cfg.window;
+    var start: usize = 0;
+    while (start <= p0_hi) : (start += rows) {
+        for ([_]bool{ false, true }) |ced_skip| {
+            if (ced_skip and !ced) continue;
+            var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = rows, .n = start, .want = .last, .ced_skip = ced_skip, .route_spec = false }, p.reach, .zeros, .zeros);
+            defer passes.deinit();
+            var one: plan.region.Need = .{};
+            try foldWide(p, &one, &passes);
+            if (one.scratch > worst.scratch) worst_at = start;
+            worst = worst.max(one);
+            for (passes.traces) |*tr| for (tr.asks) |a| {
+                if (!a.host and !a.external and !fixed_sizes.contains(a.bytes)) moving_ask = @max(moving_ask, a.bytes);
+            };
+        }
+        starts += 1;
+    }
+    const region_ok = if (worst.scratch <= region.scratch) "ok" else "OVER";
+    const band_ok = if (moving_ask <= plan.region.wide_band_limit) "ok" else "OVER";
+    log.info("[dsv41-plan] region sweep rows={d}: {d} starts, worst at {d}: scratch {d} B of the region's {d} ({s}); largest start-dependent ask {d} B, band limit {d} ({s})\n", .{
+        rows, starts, worst_at, worst.scratch, region.scratch, region_ok, moving_ask, plan.region.wide_band_limit, band_ok,
+    });
 }
 
 pub const Encode = struct {
