@@ -65,6 +65,7 @@ a streamed GLM bills its fill peak per request and its latent at the KV width pl
 an SSD tier bounds the checkpoints a Qwen prefill holds, at both GDN widths
 an unloaded qwen4 stub is text-only only when the checkpoint must stream
 applyFamilySamplingDefaults: qwen family gets top_k 20 / top_p 0.95 when the checkpoint ships no generation_config
+arch flags: uniform MTP depth cap validation across deepseek_v41, hy_v4_flash, and qwen4_exp
 bf16 slab kernels hold parity at the Qwen3.8-Flash-Next expert geometry
 bills: Qwen HC (K=10240) and grouped MoE +16 pad boundary billing on M5
 capture (real Qwen checkpoint, SUSHI_ENCODER_REAL_MODEL=1 and SUSHI_MODELS_DIR): a re-rounded trunk writes every layer's and the head's linears, the pack it makes reproduces the streamed boundaries, and the taps see exactly the forward's inputs without changing it

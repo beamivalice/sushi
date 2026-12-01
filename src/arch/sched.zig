@@ -181,21 +181,20 @@ pub const JoinedRowsSpec = struct {
 
 /// Shared row-width & streamed-cap policy for Cooler loads that join concurrent decode rows.
 pub fn joinedCoolerRows(spec: JoinedRowsSpec) CoolerRows {
-    const hw = if (spec.override) |ov| @min(hwJoinedRowsMax(), ov.rows) else hwJoinedRowsMax();
-    if (!spec.expert_resident) {
-        const cap = streamedRowsCap(spec.experts, spec.top_k, spec.cache_slots, hw);
-        if (cap <= 1) {
-            if (spec.override) |ov| if (ov.rows <= 1) return .{ .rows = 1, .why = ov.why };
-            return .{ .rows = 1, .why = spec.streamed_why };
-        }
-        if (!spec.on_engine) return .{ .rows = 1, .why = spec.mlx_why };
-        if (!spec.width_exact) return .{ .rows = 1, .why = spec.width_exact_why };
-        return .{ .rows = cap, .note = spec.streamed_note };
-    }
+    const hw_max = hwJoinedRowsMax();
+    const hw = if (spec.override) |ov| @min(hw_max, ov.rows) else hw_max;
+    const stream_cap = if (!spec.expert_resident)
+        streamedRowsCap(spec.experts, spec.top_k, spec.cache_slots, hw_max)
+    else
+        hw_max;
+    if (!spec.expert_resident and stream_cap <= 1) return .{ .rows = 1, .why = spec.streamed_why };
     if (!spec.on_engine) return .{ .rows = 1, .why = spec.mlx_why };
     if (!spec.width_exact) return .{ .rows = 1, .why = spec.width_exact_why };
     if (hw <= 1) return .{ .rows = 1, .why = if (spec.override) |ov| ov.why else spec.mlx_why };
-    return .{ .rows = hw, .note = spec.resident_note };
+    return .{
+        .rows = if (!spec.expert_resident) @min(stream_cap, hw) else hw,
+        .note = if (!spec.expert_resident) spec.streamed_note else spec.resident_note,
+    };
 }
 
 /// An arch's explicit decode row-cap override below `hwJoinedRowsMax()`, if it declares one.
@@ -1002,17 +1001,32 @@ test "row-width policy: joinedCoolerRows handles residency, cache cap, side, exa
     capped_streamed.cache_slots = 18;
     try std.testing.expectEqual(@as(usize, 3), joinedCoolerRows(capped_streamed).rows);
 
-    // Explicit RowCapOverride <= 1 forces 1 row and surfaces override.why.
-    var cap_one = base;
-    cap_one.override = .{ .rows = 1, .why = "serial only" };
-    const cap_one_res = joinedCoolerRows(cap_one);
-    try std.testing.expectEqual(@as(usize, 1), cap_one_res.rows);
-    try std.testing.expectEqualStrings("serial only", cap_one_res.why.?);
-    cap_one.expert_resident = false;
-    cap_one.cache_slots = 96;
-    const cap_one_streamed = joinedCoolerRows(cap_one);
-    try std.testing.expectEqual(@as(usize, 1), cap_one_streamed.rows);
-    try std.testing.expectEqualStrings("serial only", cap_one_streamed.why.?);
+    // Explicit RowCapOverride <= 1 forces 1 row and surfaces override.why on engine/exact loads,
+    // while keeping on_engine/width_exact precedence symmetric across resident and streamed roomy loads.
+    for ([_]usize{ 0, 1 }) |ov_rows| {
+        for ([_]bool{ true, false }) |resident_flag| {
+            var cap_one = base;
+            cap_one.expert_resident = resident_flag;
+            cap_one.cache_slots = if (resident_flag) 0 else 96;
+            cap_one.override = .{ .rows = ov_rows, .why = "serial only" };
+            const cap_one_res = joinedCoolerRows(cap_one);
+            try std.testing.expectEqual(@as(usize, 1), cap_one_res.rows);
+            try std.testing.expectEqualStrings("serial only", cap_one_res.why.?);
+            try std.testing.expect(cap_one_res.note == null);
+
+            var cap_one_mlx = cap_one;
+            cap_one_mlx.on_engine = false;
+            const cap_one_mlx_res = joinedCoolerRows(cap_one_mlx);
+            try std.testing.expectEqual(@as(usize, 1), cap_one_mlx_res.rows);
+            try std.testing.expectEqualStrings("runs on MLX", cap_one_mlx_res.why.?);
+
+            var cap_one_ne = cap_one;
+            cap_one_ne.width_exact = false;
+            const cap_one_ne_res = joinedCoolerRows(cap_one_ne);
+            try std.testing.expectEqual(@as(usize, 1), cap_one_ne_res.rows);
+            try std.testing.expectEqualStrings("non-exact layout", cap_one_ne_res.why.?);
+        }
+    }
 }
 
 test "row-width policy: every arch row_cap_override names a positive cap and non-empty reason" {
