@@ -5,7 +5,9 @@ const mlx = @import("../mlx.zig");
 const exl3 = @import("sushi_exl3");
 const trunk_mod = @import("../trunk.zig");
 const model_mod = @import("../model.zig");
-const dsv41_model = @import("dsv41_model.zig");
+const dsv41_weights = @import("dsv41_weights.zig");
+const dsv41_moe = @import("dsv41_moe.zig");
+const dsv41_model_test = @import("dsv41_model_test.zig");
 const scope_mod = @import("dsv41_scope.zig");
 const Scope = scope_mod.Scope;
 const Trunk = trunk_mod.Trunk;
@@ -30,7 +32,7 @@ fn activations(sc: *Scope, shape: []const c_int) !mlx.mlx_array {
 
 test "dsv41 queries: a trellis trunk linear and a grouped one (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
-    const m = try dsv41_model.tinyModel(try stqDir(), .{ .act = .bfloat16, .experts = false }, mlx.gpuStream());
+    const m = try dsv41_model_test.tinyModel(try stqDir(), .{ .act = .bfloat16, .experts = false }, mlx.gpuStream());
     defer m.deinit();
     const ly = &m.layers[0];
     const q = ly.wq_a.stq.?;
@@ -65,7 +67,7 @@ test "dsv41 queries: a trellis trunk linear and a grouped one (DSV41_STQ_TINY)" 
 
 test "dsv41 queries: an mxfp8 trunk linear reads nothing off its weight (DSV41_TINY)" {
     try mlx.requireGpu();
-    const m = try dsv41_model.tinyModel(try tinyDir(), .{ .act = .bfloat16, .experts = false }, mlx.gpuStream());
+    const m = try dsv41_model_test.tinyModel(try tinyDir(), .{ .act = .bfloat16, .experts = false }, mlx.gpuStream());
     defer m.deinit();
     var sc = Scope.plain(testing.allocator, mlx.gpuStream());
     defer sc.deinit();
@@ -83,7 +85,7 @@ test "dsv41 queries: the shared expert riding the routed chain (DSV41_STQ_TINY)"
     try mlx.requireGpu();
     exl3.rate_groups.prepared_force = true;
     defer exl3.rate_groups.prepared_force = null;
-    const m = try dsv41_model.tinyModel(try stqDir(), .{ .act = .bfloat16, .experts = false, .dspark = true }, mlx.gpuStream());
+    const m = try dsv41_model_test.tinyModel(try stqDir(), .{ .act = .bfloat16, .experts = false, .dspark = true }, mlx.gpuStream());
     defer m.deinit();
     const c = &m.cfg;
     const li = c.layers;
@@ -104,7 +106,7 @@ test "dsv41 queries: the shared expert riding the routed chain (DSV41_STQ_TINY)"
         const w = try sc.floats(wts[0..n], &.{ rows, k });
         for (0..2) |_| {
             const before = mlx.query_count;
-            const y = try dsv41_model.stqRouted(&sc, c.expert_dec.?, @intFromFloat(c.swiglu_limit), &m.dspark.?.stq[0], x, slots, w, .{ .layer = .{ .m = m, .li = li } });
+            const y = try dsv41_moe.stqRouted(&sc, c.expert_dec.?, @intFromFloat(c.swiglu_limit), &m.dspark.?.stq[0], x, slots, w, .{ .layer = m.sharedLayer(li, null) });
             _ = mlx.mlx_array_eval(y);
             got[i] = mlx.query_count - before;
         }
@@ -122,12 +124,12 @@ fn sameBits(a: mlx.mlx_array, b: mlx.mlx_array, sc: *Scope) !void {
 
 test "dsv41 stq: a one-bank trunk linear's launches bound at load give the shape-reading launch's bytes (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
-    const m = try dsv41_model.tinyModel(try stqDir(), .{ .act = .bfloat16, .experts = false }, mlx.gpuStream());
+    const m = try dsv41_model_test.tinyModel(try stqDir(), .{ .act = .bfloat16, .experts = false }, mlx.gpuStream());
     defer m.deinit();
     const ly = &m.layers[0];
     var sc = Scope.plain(testing.allocator, mlx.gpuStream());
     defer sc.deinit();
-    for ([_]dsv41_model.Stq{ ly.wq_a.stq.?, ly.wq_b.stq.?, ly.shared[2].stq.? }) |q| {
+    for ([_]dsv41_weights.Stq{ ly.wq_a.stq.?, ly.wq_b.stq.?, ly.shared[2].stq.? }) |q| {
         try testing.expect(q.geo != null);
         var bare = q;
         bare.geo = null;
@@ -144,14 +146,14 @@ test "dsv41 stq: the shared bank's lane read at load gives the bytes of the lane
     try mlx.requireGpu();
     exl3.rate_groups.prepared_force = true;
     defer exl3.rate_groups.prepared_force = null;
-    const m = try dsv41_model.tinyModel(try stqDir(), .{ .act = .bfloat16, .experts = false, .dspark = true }, mlx.gpuStream());
+    const m = try dsv41_model_test.tinyModel(try stqDir(), .{ .act = .bfloat16, .experts = false, .dspark = true }, mlx.gpuStream());
     defer m.deinit();
     const c = &m.cfg;
     const li = c.layers;
     const ly = &m.layers[li];
     const rb = &m.dspark.?.stq[0];
     const lane = ly.shared_lane orelse return error.TestExpectedLane;
-    const sq = [3]dsv41_model.Stq{ ly.shared[0].stq.?, ly.shared[1].stq.?, ly.shared[2].stq.? };
+    const sq = [3]dsv41_weights.Stq{ ly.shared[0].stq.?, ly.shared[1].stq.?, ly.shared[2].stq.? };
     try testing.expectEqual(exl3.rate_groups.SharedLane.read(.{ .gate = sq[0].p, .up = sq[1].p, .down = sq[2].p }, rb), lane);
     var sc = Scope.plain(testing.allocator, mlx.gpuStream());
     defer sc.deinit();
@@ -167,10 +169,10 @@ test "dsv41 stq: the shared bank's lane read at load gives the bytes of the lane
         }
         const slots = try sc.ints(ids[0..n], &.{ rows, k });
         const w = try sc.floats(wts[0..n], &.{ rows, k });
-        const op: dsv41_model.SharedOp = .{ .layer = .{ .m = m, .li = li } };
-        const bound = try dsv41_model.stqRouted(&sc, c.expert_dec.?, @intFromFloat(c.swiglu_limit), rb, x, slots, w, op);
+        const op: dsv41_weights.SharedOp = .{ .layer = m.sharedLayer(li, null) };
+        const bound = try dsv41_moe.stqRouted(&sc, c.expert_dec.?, @intFromFloat(c.swiglu_limit), rb, x, slots, w, op);
         m.layers[li].shared_lane = null;
-        const read = try dsv41_model.stqRouted(&sc, c.expert_dec.?, @intFromFloat(c.swiglu_limit), rb, x, slots, w, op);
+        const read = try dsv41_moe.stqRouted(&sc, c.expert_dec.?, @intFromFloat(c.swiglu_limit), rb, x, slots, w, op);
         m.layers[li].shared_lane = lane;
         try sameBits(bound, read, &sc);
     }
@@ -190,11 +192,11 @@ fn decodeTokens(env: [:0]const u8) !?[6]u64 {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = std.mem.span(std.c.getenv(env) orelse return null);
-    var fx = try dsv41_model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     var sc = Scope.plain(a, mlx.gpuStream());
     defer sc.deinit();
-    const ids = try dsv41_model.tokens(&sc, &fx);
+    const ids = try dsv41_model_test.tokens(&sc, &fx);
     defer a.free(ids);
     var config = try model_mod.parseConfig(io, a, dir);
     defer config.deinit(a);

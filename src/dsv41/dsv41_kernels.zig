@@ -5128,7 +5128,7 @@ fn probeHcExpandIn(sc: *Scope, D: usize, fp32: bool) !bool {
         const y = try sc.astype(try probeValues(sc, &.{ L, d }, 172, 1.0), dt);
         const post = try probeValues(sc, &.{ L, 4 }, 173, 0.7);
         const comb = try probeValues(sc, &.{ L, 4, 4 }, 174, 0.5);
-        const want = try sc_mod.hostF32(try sc.astype(try model.hcExpandOps(sc, x, y, post, comb), .float32));
+        const want = try sc_mod.hostF32(try sc.astype(try w_mod.hcExpandOps(sc, x, y, post, comb), .float32));
         const got = try sc_mod.hostF32(try sc.astype(try hcExpandFusedDef(sc, x, y, post, comb, fp32), .float32));
         if (fp32) {
             const rel = maxRelDiff(got, want);
@@ -5253,7 +5253,9 @@ pub fn engramGate(sc: *Scope, x: A, kv: A, qk: A, eps: f32) !A {
 // ── tests ────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
-const model = @import("dsv41_model.zig");
+const w_mod = @import("dsv41_weights.zig");
+const mla_mod = @import("dsv41_mla.zig");
+const moe_mod = @import("dsv41_moe.zig");
 const Config = @import("dsv41_config.zig").Config;
 
 pub fn randn(sc: *Scope, shape: []const c_int, dt: mlx.mlx_dtype, seed: u64, std_dev: f32) !A {
@@ -5389,17 +5391,17 @@ fn ffnData(sc: *Scope, c: FfnCase, dt: mlx.mlx_dtype) !FfnData {
 fn composedFfn(sc: *Scope, f: *const FfnData, dt: mlx.mlx_dtype) !A {
     var cfg = Config{};
     cfg.swiglu_limit = f.c.limit;
-    const banks = model.BankSet{
+    const banks = w_mod.BankSet{
         .gate = .{ .w = f.e.gate.w, .s = f.e.gate.s },
         .up = .{ .w = f.e.up.w, .s = f.e.up.s },
         .down = .{ .w = f.e.down.w, .s = f.e.down.s },
     };
-    const routed = try model.routedSum(sc, &cfg, dt, f.x, banks, f.idx, f.wts);
-    const g = try (model.Lin{ .w = f.sh.gate.w, .s = f.sh.gate.s }).apply(sc, f.x);
-    const u = try (model.Lin{ .w = f.sh.up.w, .s = f.sh.up.s }).apply(sc, f.x);
-    const sy = try (model.Lin{ .w = f.sh.down.w, .s = f.sh.down.s }).apply(sc, try sc.astype(try model.clampedSwiglu(sc, g, u, f.c.limit), dt));
+    const routed = try w_mod.routedSum(sc, &cfg, dt, f.x, banks, f.idx, f.wts);
+    const g = try (w_mod.Lin{ .w = f.sh.gate.w, .s = f.sh.gate.s }).apply(sc, f.x);
+    const u = try (w_mod.Lin{ .w = f.sh.up.w, .s = f.sh.up.s }).apply(sc, f.x);
+    const sy = try (w_mod.Lin{ .w = f.sh.down.w, .s = f.sh.down.s }).apply(sc, try sc.astype(try w_mod.clampedSwiglu(sc, g, u, f.c.limit), dt));
     const y = try sc.astype(try sc.add(routed, try sc.astype(sy, .float32)), dt);
-    return model.hcExpandOps(sc, f.res, y, f.post, f.comb);
+    return w_mod.hcExpandOps(sc, f.res, y, f.post, f.comb);
 }
 
 /// The FFN in f64 from the exact dequantized weights and the same inputs, no rounding between stages.
@@ -5817,7 +5819,7 @@ test "dsv41 moe act: the clamped SwiGLU times the routing weight is the composed
         const g = try sc.astype(try randn(&sc, &.{ n, 1, N }, .float32, 71, 6.0), dt);
         const u = try sc.astype(try randn(&sc, &.{ n, 1, N }, .float32, 72, 6.0), dt);
         const w = try randn(&sc, &.{n}, .float32, 73, 0.5);
-        const want = try sc.astype(try sc.mul(try model.clampedSwiglu(&sc, g, u, 10), try sc.reshape(w, &.{ n, 1, 1 })), dt);
+        const want = try sc.astype(try sc.mul(try w_mod.clampedSwiglu(&sc, g, u, 10), try sc.reshape(w, &.{ n, 1, 1 })), dt);
         const got = try moeAct(&sc, g, u, w, 10);
         try expectBitEqual("moe act", try hostOf(&sc, got), try hostOf(&sc, want));
     }
@@ -6052,7 +6054,7 @@ test "dsv41 decode attention: every split count is no further from the f64 truth
     for (lo..a.c.p0 + 1, 0..) |p, i| slots[i] = @intCast(p % a.c.window);
     const keys_w = try sc.take(a.ring, try sc.ints(slots[0..a.c.window], &.{ci(a.c.window)}), 0);
     const band = try sc.broadcast(try sc.keep(mlx.mlx_array_new_bool(true)), &.{ 1, ci(a.c.window) });
-    const comp = try hostOf(&sc, try model.attnCore(&sc, a.sink, a.q, keys_w, band, a.comp, a.topk, 1.0 / @sqrt(@as(f32, 512)), .float32));
+    const comp = try hostOf(&sc, try mla_mod.attnCore(&sc, a.sink, a.q, keys_w, band, a.comp, a.topk, 1.0 / @sqrt(@as(f32, 512)), .float32));
     const err_comp = relErr(comp, truth);
     for ([_]usize{ 1, 2, 4, 5 }) |splits| {
         const got = try hostOf(&sc, try attnDecodeSplit(&sc, decodeArgs(&a, .float32, null), splits));
@@ -6241,7 +6243,7 @@ test "dsv41 wide attention: the f16 core gives the f32 chain's heads at the rele
     const qpos = try sc.add(try sc.reshape(try sc.arange(0, L), &.{ L, 1 }), try sc.i(wp));
     const kpos = try sc.reshape(try sc.arange(0, wp + L), &.{ 1, wp + L });
     const band = try sc.op2(mlx.mlx_logical_and, try sc.op2(mlx.mlx_less_equal, kpos, qpos), try sc.op2(mlx.mlx_greater, kpos, try sc.sub(qpos, try sc.i(window))));
-    const want = try hostOf(&sc, try model.attnCore(&sc, sink, q, keys, band, comp, topk, scale, .bfloat16));
+    const want = try hostOf(&sc, try mla_mod.attnCore(&sc, sink, q, keys, band, comp, topk, scale, .bfloat16));
     const got = try hostOf(&sc, try attnWide(&sc, sink, q, keys, wp, window, comp, topk, scale, .bfloat16));
     try expectLe("f16 core vs f32 chain", relErrF(got, want), 1.0 / 64.0);
 }
@@ -6483,7 +6485,7 @@ fn composedHc(sc: *Scope, d: *const HcData, x: A) !struct { z: A, h: A } {
         try sc.add(try sc.mul(try sc.slice(mixes, 1, 4, 8), s1), try sc.slice(d.hw.base, 0, 4, 8)),
         try sc.add(try sc.mul(try sc.slice(mixes, 1, 8, 24), s2), try sc.slice(d.hw.base, 0, 8, 24)),
     }, 1);
-    return .{ .z = z, .h = try sc.rms(try model.hcCollapse(sc, x, d.cpre), d.w, 1e-6) };
+    return .{ .z = z, .h = try sc.rms(try w_mod.hcCollapse(sc, x, d.cpre), d.w, 1e-6) };
 }
 
 /// The same in f64 for row 0: z and h of the stream `x`.
@@ -6529,7 +6531,7 @@ test "dsv41 hc stage: the mixes and the normed collapse are no further from the 
     try expectNoWorse("stage z", relErr(try hostOf(&sc, st.z), z_truth), relErr(try hostOf(&sc, ref.z), z_truth));
     try expectNoWorse("stage h", relErr(try hostOf(&sc, st.h), h_truth), relErr(try hostOf(&sc, ref.h), h_truth));
     // the expanded stream: the chain's `hcExpand`, then the same two outputs of its mixes
-    const x1_ref = try model.hcExpandOps(&sc, d.x, d.y, d.prev.post, d.prev.comb);
+    const x1_ref = try w_mod.hcExpandOps(&sc, d.x, d.y, d.prev.post, d.prev.comb);
     const sx = try hcStage(&sc, d.x, .{ .y = d.y, .prev = .{ .split = d.prev } }, d.cpre, d.w, d.hw, d.eps);
     const xh = try hostOf(&sc, d.x);
     const yh = try hostOf(&sc, d.y);
@@ -6699,7 +6701,7 @@ test "dsv41 hc expand: the kernel gives the op chain's stream, bit for bit" {
     const tf32_class = blk: {
         const x = try sc.astype(try randn(&sc, &.{ 1, 4, 64 }, .float32, 185, 1.5), .float32);
         const comb = try randn(&sc, &.{ 1, 4, 4 }, .float32, 186, 0.5);
-        const got = try hostOf(&sc, try model.hcExpandOps(&sc, x, try sc.zeros(&.{ 1, 64 }, .float32), try sc.zeros(&.{ 1, 4 }, .float32), comb));
+        const got = try hostOf(&sc, try w_mod.hcExpandOps(&sc, x, try sc.zeros(&.{ 1, 64 }, .float32), try sc.zeros(&.{ 1, 4 }, .float32), comb));
         const xs = try hostOf(&sc, x);
         const cs = try hostOf(&sc, comb);
         var worst: f64 = 0;
@@ -6718,7 +6720,7 @@ test "dsv41 hc expand: the kernel gives the op chain's stream, bit for bit" {
         const y = try cs.astype(try randn(&cs, &.{ L, D }, .float32, 182, 1.0), dt);
         const post = try randn(&cs, &.{ L, 4 }, .float32, 183, 0.7);
         const comb = try randn(&cs, &.{ L, 4, 4 }, .float32, 184, 0.5);
-        const want = try hostOf(&cs, try model.hcExpandOps(&cs, x, y, post, comb));
+        const want = try hostOf(&cs, try w_mod.hcExpandOps(&cs, x, y, post, comb));
         const got = try hostOf(&cs, try hcExpandFused(&cs, x, y, post, comb));
         try expectBitEqual("hc expand", got, want);
     };
@@ -6740,7 +6742,7 @@ test "dsv41 engram: the gate kernel writes the op chain's stream, bit for bit" {
             const x = try sc.astype(try randn(&sc, &.{ l, 4, d }, .float32, 151, 1.5), dt);
             const kv = try sc.astype(try randn(&sc, &.{ l, 5 * d }, .float32, 152, 1.0), dt);
             const qk = try randn(&sc, &.{ 4, d }, .float32, 153, 0.8);
-            const want = try model.engramGateOps(&sc, &cfg, qk, x, kv);
+            const want = try moe_mod.engramGateOps(&sc, &cfg, qk, x, kv);
             const got = try engramGate(&sc, x, kv, qk, 1e-6);
             try expectBitEqual("engram gate", try hostOf(&sc, got), try hostOf(&sc, want));
         }
@@ -6771,7 +6773,7 @@ test "dsv41 engram: the gate kernel writes the op chain's stream at prefill widt
         const x = try sc.astype(try sc.floats(big[0 .. n * 4 * 5120], &.{ l, 4, 5120 }), .bfloat16);
         const kv = try sc.astype(try sc.floats(big[big.len - n * 5 * 5120 ..], &.{ l, 5 * 5120 }), .bfloat16);
         const qk = try sc.floats(big[n * 4 * 5120 ..][0 .. 4 * 5120], &.{ 4, 5120 });
-        const want = try model.engramGateOps(&sc, &cfg, qk, x, kv);
+        const want = try moe_mod.engramGateOps(&sc, &cfg, qk, x, kv);
         const got = try engramGate(&sc, x, kv, qk, 1e-6);
         try testing.expectEqual(own, mlx.engine.isOurs(got));
         try expectBitEqual("engram gate", try hostOf(&sc, got), try hostOf(&sc, want));
@@ -6876,7 +6878,7 @@ test "dsv41 draft: attnDsparkNax matches attnCore + inverse RoPE + QAT + grouped
         const win = if (W == 0) try sc.zeros(&.{ 0, ci(D) }, .bfloat16) else try sc.astype(try sc.floats(win_h, &.{ ci(W), ci(D) }), .bfloat16);
         const keys = if (W == 0) blk else try sc.concat(&.{ win, blk }, 0);
         const band = try sc.ge(try sc.zeros(&.{ ci(B), ci(W + B) }, .float32), try sc.f(0));
-        const ref_heads = try model.attnCore(&sc, sink, q, keys, band, sc_mod.none, sc_mod.none, scale, .bfloat16);
+        const ref_heads = try mla_mod.attnCore(&sc, sink, q, keys, band, sc_mod.none, sc_mod.none, scale, .bfloat16);
         const ref_rot = try ropeTail(&sc, ref_heads, freqs, pos, rd, true, .none, null);
         const ref_g = try sc.transpose(try sc.reshape(ref_rot, &.{ ci(B), ci(og), ci(H * D / og) }), &.{ 1, 0, 2 });
         var sp: ?HcSplit = null;
@@ -7989,7 +7991,7 @@ test "dsv41 wave2 edge cases: attn_merge D=96 S=20/36, dense_f32x odd N, hc_expa
                 const post = try trialValues(&sc, &.{ 1, 4 }, .float32, 233, 0.7);
                 const comb = try trialValues(&sc, &.{ 1, 4, 4 }, .float32, 234, 0.5);
                 const use_ops = @rem(D, 4) == 0 and !hc_expand_tf32 and hc_expand_fp32;
-                const want = try hostOf(&sc, if (use_ops) try model.hcExpandOps(&sc, x, y, post, comb) else try hcExpandPerColumn(&sc, x, y, post, comb));
+                const want = try hostOf(&sc, if (use_ops) try w_mod.hcExpandOps(&sc, x, y, post, comb) else try hcExpandPerColumn(&sc, x, y, post, comb));
                 const got = try hostOf(&sc, try hcExpandFused(&sc, x, y, post, comb));
                 try expectBitEqual("hcExpandFused tail/L=1", got, want);
             }

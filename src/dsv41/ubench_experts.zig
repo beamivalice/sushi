@@ -4,7 +4,7 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const report = @import("../ubench_report.zig");
-const dsv = @import("dsv41_model.zig");
+const dsv_w = @import("dsv41_weights.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const exl3 = @import("sushi_exl3");
 const kernels = exl3.kernels;
@@ -172,7 +172,7 @@ fn runShared(s: mlx.mlx_stream, x: mlx.mlx_array, se: rate_groups.SharedExpert) 
     defer sc.deinit();
     const g = try sc.keep(try linear.linear(s, x, se.bank.gate, se.dec));
     const u = try sc.keep(try linear.linear(s, x, se.bank.up, se.dec));
-    const act = try sc.astype(try dsv.clampedSwiglu(&sc, g, u, @floatFromInt(LIMIT)), .bfloat16);
+    const act = try sc.astype(try dsv_w.clampedSwiglu(&sc, g, u, @floatFromInt(LIMIT)), .bfloat16);
     return linear.linear(s, act, se.bank.down, se.dec);
 }
 

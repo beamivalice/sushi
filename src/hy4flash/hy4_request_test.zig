@@ -2267,12 +2267,13 @@ test "hy4 seats: parked seat keeps logits_fixed on the slot Request so mid-decod
             // Defense in depth: `pickSolePair` skips the block held by `held`, and refuses inside a plan if both are held.
             const held_idx: u1 = req_b.logits_turn ^ 1;
             req_b.logits_turn = held_idx;
-            try testing.expectEqual(held_idx ^ 1, try hy4_model.pickSolePair(&req_b.logits_fixed, &req_b.logits_turn, m.s));
+            const hy4_kv = @import("hy4_kv.zig");
+            try testing.expectEqual(held_idx ^ 1, try hy4_kv.pickSolePair(&req_b.logits_fixed, &req_b.logits_turn, m.s));
             const v2 = try hy4_plan.run(m, ids[3..4], null, .last);
             defer _ = mlx.mlx_array_free(v2);
             var narrow = try m.plans.?.host.beginNarrow();
             defer narrow.deinit();
-            try testing.expectError(error.Hy4LogitsBlocksHeld, hy4_model.pickSolePair(&req_b.logits_fixed, &req_b.logits_turn, m.s));
+            try testing.expectError(error.Hy4LogitsBlocksHeld, hy4_kv.pickSolePair(&req_b.logits_fixed, &req_b.logits_turn, m.s));
         }
         const after = core.stats();
         try testing.expectEqual(before.wide_executions, after.wide_executions);

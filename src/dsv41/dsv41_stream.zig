@@ -10,6 +10,11 @@ const expert_cache = @import("../expert_stream/cache.zig");
 const expert_metrics = @import("../expert_stream/metrics.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const model = @import("dsv41_model.zig");
+const w_mod = @import("dsv41_weights.zig");
+const moe_mod = @import("dsv41_moe.zig");
+const fwd_mod = @import("dsv41_forward.zig");
+const warm_mod = @import("dsv41_warm.zig");
+const model_test = @import("dsv41_model_test.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const log = @import("../log.zig");
 
@@ -65,17 +70,17 @@ pub const Stream = struct {
         self.pinned = null;
     }
 
-    pub fn hook(self: *Stream) model.Experts.Hook {
+    pub fn hook(self: *Stream) w_mod.Experts.Hook {
         return .{ .ctx = self, .apply = applyOpaque, .lease = leaseOpaque, .release = releaseOpaque };
     }
 
-    fn applyOpaque(ctx: *anyopaque, sc: *Scope, layer: usize, x: A, idx: A, wts: A, _: A, _: A, shared: ?model.SharedOp) anyerror!A {
+    fn applyOpaque(ctx: *anyopaque, sc: *Scope, layer: usize, x: A, idx: A, wts: A, _: A, _: A, shared: ?w_mod.SharedOp) anyerror!A {
         const self: *Stream = @ptrCast(@alignCast(ctx));
         const y = try self.apply(sc, layer, x, idx, wts);
         return if (shared) |op| sc.add(y, try sc.astype(try op.value(sc, x), .float32)) else y;
     }
 
-    fn leaseOpaque(ctx: *anyopaque, sc: *Scope, layer: usize, idx: A) anyerror!model.Experts.Lease {
+    fn leaseOpaque(ctx: *anyopaque, sc: *Scope, layer: usize, idx: A) anyerror!w_mod.Experts.Lease {
         const self: *Stream = @ptrCast(@alignCast(ctx));
         return self.lease(sc, layer, idx);
     }
@@ -86,7 +91,7 @@ pub const Stream = struct {
     }
 
     /// Router ids reach the slabs as slot ids; the banks are views of the slabs until `release`.
-    pub fn lease(self: *Stream, sc: *Scope, layer: usize, idx: A) !model.Experts.Lease {
+    pub fn lease(self: *Stream, sc: *Scope, layer: usize, idx: A) !w_mod.Experts.Lease {
         if (!mlx.streamIsGpu(sc.s)) return error.Dsv41StreamRequiresGpu;
         std.debug.assert(self.held == null);
         const gpa = self.engine.allocator;
@@ -124,11 +129,11 @@ pub const Stream = struct {
         const local = try sc.ints(slots, mlx.getShape(idx));
         const C = stream.quant.Component;
         const bank = struct {
-            fn of(p: *const stream.Prepared, w: C, s: C) model.Bank {
+            fn of(p: *const stream.Prepared, w: C, s: C) w_mod.Bank {
                 return .{ .w = p.quantOperand(w), .s = p.quantOperand(s) };
             }
         }.of;
-        const banks = model.BankSet{
+        const banks = w_mod.BankSet{
             .gate = bank(prepared, .gate_w, .gate_s),
             .up = bank(prepared, .up_w, .up_s),
             .down = bank(prepared, .down_w, .down_s),
@@ -147,7 +152,7 @@ pub const Stream = struct {
         const lease_ = try self.lease(sc, layer, idx);
         defer self.release();
         errdefer _ = mlx.mlx_synchronize(sc.s);
-        const out = try model.routedSum(sc, self.cfg, self.act, x, lease_.banks, lease_.local, wts);
+        const out = try w_mod.routedSum(sc, self.cfg, self.act, x, lease_.banks, lease_.local, wts);
         // Every slab reader completes before another layer can refill the union.
         try mlx.check(mlx.mlx_array_eval(out));
         return out;
@@ -232,7 +237,7 @@ pub const StqStream = struct {
         const x = try sc.zeros(&.{ @intCast(rows), @intCast(self.cfg.dim) }, m.act);
         const slots = try sc.ints(ids, &.{ @intCast(rows), @intCast(k) });
         const wts = try sc.zeros(&.{ @intCast(rows), @intCast(k) }, .float32);
-        const out = try model.stqRoutedEarly(&sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), &bank, x, slots, wts, .{ .layer = .{ .m = m, .li = li } }, null, null);
+        const out = try moe_mod.stqRoutedEarly(&sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), &bank, x, slots, wts, .{ .layer = m.sharedLayer(li, null) }, null, null);
         try sc_mod.evalAll(&.{out});
     }
 
@@ -259,12 +264,12 @@ pub const StqStream = struct {
             const x = try sc.zeros(&.{ @intCast(rows), @intCast(self.cfg.dim) }, .bfloat16);
             const slots = try sc.ints(ids, &.{ @intCast(rows), @intCast(k) });
             const wts = try sc.zeros(&.{ @intCast(rows), @intCast(k) }, .float32);
-            const out = try model.stqRouted(&sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, slots, wts, .{ .layer = .{ .m = m, .li = li } });
+            const out = try moe_mod.stqRouted(&sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, slots, wts, .{ .layer = m.sharedLayer(li, null) });
             try sc_mod.evalAll(&.{out});
         }
     }
 
-    pub fn hook(self: *StqStream) model.Experts.Hook {
+    pub fn hook(self: *StqStream) w_mod.Experts.Hook {
         return .{ .ctx = self, .apply = applyOpaque, .lease = leaseOpaque, .release = releaseOpaque, .host_ns = hostNsOpaque, .slot_map = slotMapOpaque, .prefetch = prefetchOpaque, .can_prefetch = canPrefetchOpaque, .spec = .{
             .can = canQueue,
             .queue = queueOpaque,
@@ -312,7 +317,7 @@ pub const StqStream = struct {
     }
 
     /// The chain over the slots the layer's GPU map holds for the picks, which the host checks in `settle`.
-    fn queueOpaque(ctx: *anyopaque, sc: *Scope, layer: usize, x: A, idx: A, local_in: A, wts: A, shared: model.SharedOp, ride: ?[]const A) anyerror!model.Experts.Queued {
+    fn queueOpaque(ctx: *anyopaque, sc: *Scope, layer: usize, x: A, idx: A, local_in: A, wts: A, shared: w_mod.SharedOp, ride: ?[]const A) anyerror!w_mod.Experts.Queued {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
         var spec_slots: A = .{ .ctx = null };
         var spec_host: []const i32 = &.{};
@@ -332,17 +337,17 @@ pub const StqStream = struct {
         }
         const idx32 = try sc.astype(idx, .int32);
         // Submitted before the chain, so the host's read of the picks waits for the router only, not for the chain.
-        if (ride) |r| try model.submitWith(idx32, r);
+        if (ride) |r| try w_mod.submitWith(idx32, r);
         const local = if (local_in.ctx != null) local_in else try sc.take(spec_slots, idx32, 0);
         var kept: exl3.rate_groups.Kept = .{};
         errdefer kept.deinit();
-        const out = try model.stqRoutedKept(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), spec_bank, x, local, wts, shared, &kept);
+        const out = try moe_mod.stqRoutedKept(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), spec_bank, x, local, wts, shared, &kept);
         return .{ .out = out, .idx = idx32, .map = spec_host, .kept = kept };
     }
 
     /// Reads the picks and resolves them in the cache: null when each sat in the slot `map` gave the queued chain, else
     /// the chain over the slots they now hold. The cache is touched here only, so a discarded successor never moves it.
-    fn settleOpaque(ctx: *anyopaque, sc: *Scope, layer: usize, x: A, idx: A, wts: A, shared: model.SharedOp, map: []const i32, kept: exl3.rate_groups.Kept) anyerror!?A {
+    fn settleOpaque(ctx: *anyopaque, sc: *Scope, layer: usize, x: A, idx: A, wts: A, shared: w_mod.SharedOp, map: []const i32, kept: exl3.rate_groups.Kept) anyerror!?A {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
         const gpa = self.engine.allocator;
         var clock = expert_metrics.Clock.init();
@@ -374,7 +379,7 @@ pub const StqStream = struct {
         const rb = prepared.ragged orelse return error.Dsv41StqLayerNotGrouped;
         const slots = try self.fillSlots(gpa, prepared.remapped);
         _ = clock.lap();
-        if (!dry) model.spec_rebuilt_picks += host.len;
+        if (!dry) moe_mod.spec_rebuilt_picks += host.len;
         // The picks that held keep the planes the queued chain made; only the ones that moved run again.
         const bad = try scratch(u32, &self.bad, gpa, host.len);
         var n_bad: usize = 0;
@@ -399,17 +404,17 @@ pub const StqStream = struct {
         const can_redo = !prepared.workspace and n_bad < host.len and kept.down.ctx != null;
         const local = try sc.ints(slots, mlx.getShape(idx));
         if (can_redo) {
-            if (try model.stqRoutedRedo(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, local, prepared.remapped, wts, shared, kept, bad[0..bounded])) |out| {
+            if (try moe_mod.stqRoutedRedo(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, local, prepared.remapped, wts, shared, kept, bad[0..bounded])) |out| {
                 if (!dry) {
-                    model.spec_redone += 1;
-                    model.spec_redo_picks += bounded;
+                    moe_mod.spec_redone += 1;
+                    moe_mod.spec_redo_picks += bounded;
                     self.engine.noteExpertCompute(@intCast(layer), clock.lap());
                 }
                 return out;
             }
         }
-        if (!dry) model.spec_redo_picks += host.len;
-        const out = try model.stqRouted(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, local, wts, shared);
+        if (!dry) moe_mod.spec_redo_picks += host.len;
+        const out = try moe_mod.stqRouted(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, local, wts, shared);
         if (!dry) self.engine.noteExpertCompute(@intCast(layer), clock.lap());
         return out;
     }
@@ -429,7 +434,7 @@ pub const StqStream = struct {
         return self.engine.fill_ns_total + self.engine.copy_ns_total;
     }
 
-    fn applyOpaque(ctx: *anyopaque, sc: *Scope, layer: usize, x: A, idx: A, wts: A, logits: A, local: A, shared: ?model.SharedOp) anyerror!A {
+    fn applyOpaque(ctx: *anyopaque, sc: *Scope, layer: usize, x: A, idx: A, wts: A, logits: A, local: A, shared: ?w_mod.SharedOp) anyerror!A {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
         return self.applyScored(sc, layer, x, idx, wts, logits, local, shared orelse return error.Dsv41StqNeedsSharedExpert);
     }
@@ -448,7 +453,7 @@ pub const StqStream = struct {
     }
 
     /// The FP4 kernels lease banks; trellis experts never reach them.
-    fn leaseOpaque(_: *anyopaque, _: *Scope, _: usize, _: A) anyerror!model.Experts.Lease {
+    fn leaseOpaque(_: *anyopaque, _: *Scope, _: usize, _: A) anyerror!w_mod.Experts.Lease {
         return error.Dsv41StqExpertsHaveNoFp4Banks;
     }
 
@@ -460,12 +465,12 @@ pub const StqStream = struct {
     }
 
     /// `apply` with the router's `logits`, which a decode-width route's lossy pick (`expert_plan.pick_tolerance`) reads.
-    pub fn applyScored(self: *StqStream, sc: *Scope, layer: usize, x: A, idx: A, wts: A, logits: A, local_in: A, shared: model.SharedOp) !A {
+    pub fn applyScored(self: *StqStream, sc: *Scope, layer: usize, x: A, idx: A, wts: A, logits: A, local_in: A, shared: w_mod.SharedOp) !A {
         if (!mlx.streamIsGpu(sc.s)) return error.Dsv41StreamRequiresGpu;
         // A resident layer maps the picks to slots on the GPU: no host read, so the forward is never stalled on one.
         if (self.engine.residentRoute(@intCast(layer))) |rr| {
             const local = if (local_in.ctx != null) local_in else try sc.take(rr.map, try sc.astype(idx, .int32), 0);
-            return model.stqRouted(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rr.bank, x, local, wts, shared);
+            return moe_mod.stqRouted(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rr.bank, x, local, wts, shared);
         }
         const gpa = self.engine.allocator;
         var clock = expert_metrics.Clock.init();
@@ -478,10 +483,10 @@ pub const StqStream = struct {
             null;
         const idx32 = try sc.astype(idx, .int32);
         // The wait for the picks is the GPU's attention of this layer; the breakdown line reports it as idswait.
-        const read_t0 = model.readStart();
+        const read_t0 = w_mod.readStart();
         try sc_mod.evalAll(if (scores) |sv| &.{ idx32, sv } else &.{idx32});
         const ids = try sc_mod.hostResultI32(idx32, @intCast(self.cfg.experts));
-        model.readDone(.picks_sync, read_t0);
+        w_mod.readDone(.picks_sync, read_t0);
         const dry = plan_api.session.mode == .dry;
         if (!dry) self.engine.noteRoute(@intCast(layer), false, .{ .ids_wait_ns = clock.lap() });
         const host = try self.fillPicks(gpa, ids);
@@ -564,9 +569,9 @@ pub const StqStream = struct {
         };
         var reads = Reads{ .engine = self.engine, .prepared = &prepared, .stall_ns = self.stall_ns, .held = &self.held_at_read, .dry_rb = dry_rb };
         const out = if (ranged)
-            try model.stqRoutedStaged(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), x, local, wts, shared, .{ .ctx = &reads, .scales = Reads.scales, .group = Reads.group })
+            try moe_mod.stqRoutedStaged(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), x, local, wts, shared, .{ .ctx = &reads, .scales = Reads.scales, .group = Reads.group })
         else
-            try model.stqRoutedEarly(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), prepared.ragged orelse return error.Dsv41StqLayerNotGrouped, x, local, wts, shared, if (staged) &early else null, null);
+            try moe_mod.stqRoutedEarly(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), prepared.ragged orelse return error.Dsv41StqLayerNotGrouped, x, local, wts, shared, if (staged) &early else null, null);
         if (ranged and !dry) try self.engine.stageEnd(&prepared);
         if (staged and !dry) {
             const Start = struct {
@@ -596,21 +601,21 @@ const testing = std.testing;
 
 test "dsv41 stream: slab-gathered experts give the resident experts' logits, with a cache that holds every expert and one that does not (DSV41_TINY)" {
     try mlx.requireGpu();
-    const dir = try model.fixtureDir();
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    const dir = try model_test.fixtureDir();
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
 
-    const opts = model.Opts{ .act = .float32, .qat = true };
-    const resident = try model.tinyModel(dir, opts, s);
+    const opts = w_mod.Opts{ .act = .float32, .qat = true };
+    const resident = try model_test.tinyModel(dir, opts, s);
     defer resident.deinit();
     const want_logits = try model.extendSpan(resident, ids, .all, 64);
     defer _ = mlx.mlx_array_free(want_logits);
-    const want = try model.hostRows(&sc, want_logits);
+    const want = try model_test.hostRows(&sc, want_logits);
     defer testing.allocator.free(want);
 
     const per_expert = try expertBytes(&resident.cfg);
@@ -621,13 +626,13 @@ test "dsv41 stream: slab-gathered experts give the resident experts' logits, wit
             .bounce_size = 1 << 20,
         });
         defer engine.deinit();
-        const streamed = try model.tinyModel(dir, .{ .act = .float32, .qat = true, .experts = false }, s);
+        const streamed = try model_test.tinyModel(dir, .{ .act = .float32, .qat = true, .experts = false }, s);
         defer streamed.deinit();
         var st = Stream{ .engine = &engine, .cfg = &streamed.cfg, .act = .float32 };
         streamed.experts = .{ .hook = st.hook() };
         const logits = try model.extendSpan(streamed, ids, .all, 64);
         defer _ = mlx.mlx_array_free(logits);
-        const got = try model.hostRows(&sc, logits);
+        const got = try model_test.hostRows(&sc, logits);
         defer testing.allocator.free(got);
         try testing.expectEqual(want.len, got.len);
         for (want, got) |a, b| try testing.expectEqual(a, b);
@@ -636,15 +641,15 @@ test "dsv41 stream: slab-gathered experts give the resident experts' logits, wit
 
 test "dsv41 stream: decode steps through the fused kernels over leased slabs give the resident banks' logits bit for bit (DSV41_TINY)" {
     try mlx.requireGpu();
-    const dir = try model.fixtureDir();
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    const dir = try model_test.fixtureDir();
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
-    const resident = try model.tinyModel(dir, .{ .act = .bfloat16 }, s);
+    const resident = try model_test.tinyModel(dir, .{ .act = .bfloat16 }, s);
     defer resident.deinit();
     const per_expert = try expertBytes(&resident.cfg);
     var engine = try stream.Engine.initWithOptions(testing.allocator, dir, geometry(&resident.cfg), 3 * resident.cfg.layers * per_expert, s, .{
@@ -653,7 +658,7 @@ test "dsv41 stream: decode steps through the fused kernels over leased slabs giv
         .bounce_size = 1 << 20,
     });
     defer engine.deinit();
-    const streamed = try model.tinyModel(dir, .{ .act = .bfloat16, .experts = false }, s);
+    const streamed = try model_test.tinyModel(dir, .{ .act = .bfloat16, .experts = false }, s);
     defer streamed.deinit();
     var st = Stream{ .engine = &engine, .cfg = &streamed.cfg, .act = .bfloat16 };
     streamed.experts = .{ .hook = st.hook() };
@@ -665,9 +670,9 @@ test "dsv41 stream: decode steps through the fused kernels over leased slabs giv
         const got = try model.extend(streamed, ids[at..][0..take], .last);
         defer _ = mlx.mlx_array_free(got);
         at += take;
-        const w = try model.hostRows(&sc, want);
+        const w = try model_test.hostRows(&sc, want);
         defer testing.allocator.free(w);
-        const g = try model.hostRows(&sc, got);
+        const g = try model_test.hostRows(&sc, got);
         defer testing.allocator.free(g);
         for (w, g) |a, b| try testing.expectEqual(a, b);
     }
@@ -676,15 +681,15 @@ test "dsv41 stream: decode steps through the fused kernels over leased slabs giv
 test "dsv41 shell: the transformer serves the streamed model's logits through forward (DSV41_TINY)" {
     try mlx.requireGpu();
     const io = std.Io.Threaded.global_single_threaded.io();
-    const dir = try model.fixtureDir();
+    const dir = try model_test.fixtureDir();
     const model_mod = @import("../model.zig");
     const Trunk = @import("../trunk.zig").Trunk;
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
 
     var config = try model_mod.parseConfig(io, testing.allocator, dir);
@@ -696,7 +701,7 @@ test "dsv41 shell: the transformer serves the streamed model's logits through fo
     config.expert_source_dir = try testing.allocator.dupe(u8, dir);
     config.test_skip_warm = true;
 
-    const resident = try model.tinyModel(dir, .{}, s);
+    const resident = try model_test.tinyModel(dir, .{}, s);
     defer resident.deinit();
 
     var weights = try model_mod.loadWeightsForConfig(io, testing.allocator, dir, &config, false);
@@ -714,9 +719,9 @@ test "dsv41 shell: the transformer serves the streamed model's logits through fo
         const want = try model.extend(resident, ids[at .. at + take], .last);
         defer _ = mlx.mlx_array_free(want);
         at += take;
-        const got = try model.hostRows(&sc, logits);
+        const got = try model_test.hostRows(&sc, logits);
         defer testing.allocator.free(got);
-        const exp = try model.hostRows(&sc, want);
+        const exp = try model_test.hostRows(&sc, want);
         defer testing.allocator.free(exp);
         try testing.expectEqual(exp.len, got.len);
         for (exp, got) |a, b| try testing.expectEqual(a, b);
@@ -774,7 +779,7 @@ const StqServed = struct {
             .tile_major = true,
         });
         errdefer self.engine.deinit();
-        self.m = try model.tinyModel(dir, .{ .act = act, .qat = qat, .experts = false, .dspark = dspark, .drop = drop }, s);
+        self.m = try model_test.tinyModel(dir, .{ .act = act, .qat = qat, .experts = false, .dspark = dspark, .drop = drop }, s);
         self.hook = .{ .engine = &self.engine, .cfg = &self.m.cfg };
         self.m.experts = .{ .hook = self.hook.hook() };
     }
@@ -845,14 +850,14 @@ fn ownDense(sc: *Scope, m: *model.Model, p: exl3.Proj, dec: exl3.format.Decode, 
 fn denseTwin(sc: *Scope, m: *model.Model, dir: []const u8) !void {
     const dec = m.cfg.trunk_dec.?;
     const lin = struct {
-        fn swap(sc_: *Scope, m_: *model.Model, l: *model.Lin, d: exl3.format.Decode) !void {
+        fn swap(sc_: *Scope, m_: *model.Model, l: *w_mod.Lin, d: exl3.format.Decode) !void {
             const q = l.stq orelse return;
             l.* = .{ .w = try ownDense(sc_, m_, q.p, d, true) };
         }
     }.swap;
     for (m.layers[0..m.cfg.layers]) |*ly| {
         ly.in_shared = null;
-        for ([_]*model.Lin{ &ly.wq_a, &ly.wq_b, &ly.wkv, &ly.wo_a, &ly.wo_b, &ly.shared[0], &ly.shared[1], &ly.shared[2] }) |l| try lin(sc, m, l, dec);
+        for ([_]*w_mod.Lin{ &ly.wq_a, &ly.wq_b, &ly.wkv, &ly.wo_a, &ly.wo_b, &ly.shared[0], &ly.shared[1], &ly.shared[2] }) |l| try lin(sc, m, l, dec);
         if (ly.comp) |*cw| {
             cw.shared = null;
             try lin(sc, m, &cw.wkv, dec);
@@ -869,7 +874,7 @@ fn denseTwin(sc: *Scope, m: *model.Model, dir: []const u8) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
     var w = try @import("dsv41_source.zig").loadResident(io, testing.allocator, dir, .{ .experts = true });
     defer w.deinit();
-    const banks = try testing.allocator.alloc(model.BankSet, m.cfg.layers);
+    const banks = try testing.allocator.alloc(w_mod.BankSet, m.cfg.layers);
     m.experts = .{ .resident = banks };
     const xdec = m.cfg.expert_dec.?;
     for (banks, 0..) |*bs, li| {
@@ -935,15 +940,15 @@ const route_tie: f64 = 1e-2;
 /// A router's own top-k may order scores that tie this closely either way.
 const topk_tie: f64 = 1e-3;
 
-fn routeRow(sc: *Scope, m: *const model.Model, li: usize, t: *const model.Trace, row: usize) !RouteRow {
+fn routeRow(sc: *Scope, m: *const model.Model, li: usize, t: *const w_mod.Trace, row: usize) !RouteRow {
     var nb: [48]u8 = undefined;
     const idx_a = t.get(try std.fmt.bufPrint(&nb, "route_idx_{d}", .{li})) orelse return error.TraceMissing;
-    const idx = try model.hostRows(sc, idx_a);
+    const idx = try model_test.hostRows(sc, idx_a);
     defer testing.allocator.free(idx);
     const logits_a = t.get(try std.fmt.bufPrint(&nb, "route_logits_{d}", .{li})) orelse return error.TraceMissing;
-    const logits = try model.hostRows(sc, logits_a);
+    const logits = try model_test.hostRows(sc, logits_a);
     defer testing.allocator.free(logits);
-    const bias = try model.hostRows(sc, m.layers[li].gate_bias);
+    const bias = try model_test.hostRows(sc, m.layers[li].gate_bias);
     defer testing.allocator.free(bias);
     const rows: usize = @intCast(mlx.getShape(idx_a)[0]);
     var out: RouteRow = .{};
@@ -960,7 +965,7 @@ fn routeRow(sc: *Scope, m: *const model.Model, li: usize, t: *const model.Trace,
 /// Whether the routers of two forwards picked other experts for row `ra` of `a` and row `rb` of `b` at layer `li`. Each
 /// side's picks must be its own top-k, and a difference needs a near-tie on one side: that is the invariant, the bytes
 /// of a pick are not.
-fn routeDiffers(sc: *Scope, m: *const model.Model, li: usize, a: *const model.Trace, ra: usize, b: *const model.Trace, rb: usize) !bool {
+fn routeDiffers(sc: *Scope, m: *const model.Model, li: usize, a: *const w_mod.Trace, ra: usize, b: *const w_mod.Trace, rb: usize) !bool {
     const x = try routeRow(sc, m, li, a, ra);
     const y = try routeRow(sc, m, li, b, rb);
     var same = x.k == y.k;
@@ -1035,13 +1040,13 @@ const SelRow = struct {
 };
 
 /// Row `row` of the selection `what` ("index" or "cand") at layer `li` of a trace; null where the layer selects none.
-fn selRow(sc: *Scope, t: *const model.Trace, what: []const u8, li: usize, row: usize) !?SelRow {
+fn selRow(sc: *Scope, t: *const w_mod.Trace, what: []const u8, li: usize, row: usize) !?SelRow {
     var nb: [48]u8 = undefined;
     const idx_a = t.get(try std.fmt.bufPrint(&nb, "{s}_idx_{d}", .{ what, li })) orelse return null;
     const sc_a = t.get(try std.fmt.bufPrint(&nb, "{s}_scores_{d}", .{ what, li })) orelse return error.TraceMissing;
-    const idx = try model.hostRows(sc, idx_a);
+    const idx = try model_test.hostRows(sc, idx_a);
     defer testing.allocator.free(idx);
-    const scores = try model.hostRows(sc, sc_a);
+    const scores = try model_test.hostRows(sc, sc_a);
     defer testing.allocator.free(scores);
     const k: usize = @intCast(mlx.getShape(idx_a)[1]);
     const n: usize = @intCast(mlx.getShape(sc_a)[1]);
@@ -1060,7 +1065,7 @@ const select_tie: f64 = 2e-2;
 
 /// Whether layer `li` selected other compressed rows for row `ra` of `a` and row `rb` of `b` (the candidate blocks or
 /// the index top-k). A difference must be a near-tie: each side its own top-k, the last pick tied on one side.
-fn selectionDiffers(sc: *Scope, li: usize, a: *const model.Trace, ra: usize, b: *const model.Trace, rb: usize) !bool {
+fn selectionDiffers(sc: *Scope, li: usize, a: *const w_mod.Trace, ra: usize, b: *const w_mod.Trace, rb: usize) !bool {
     for ([_][]const u8{ "cand", "index" }) |what| {
         var x = (try selRow(sc, a, what, li, ra)) orelse continue;
         defer x.deinit();
@@ -1086,19 +1091,19 @@ fn expectTie(what: []const u8, li: usize, a: *const SelRow, b: *const SelRow) !v
     try testing.expect(ma <= tol or mb <= tol);
 }
 
-fn traceOf(sc: *Scope, tr: *const model.Trace, name: []const u8) ![]f32 {
-    return model.hostRows(sc, tr.get(name) orelse return error.TraceMissing);
+fn traceOf(sc: *Scope, tr: *const w_mod.Trace, name: []const u8) ![]f32 {
+    return model_test.hostRows(sc, tr.get(name) orelse return error.TraceMissing);
 }
 
 test "dsv41 stq: the served STQ pack (trunk banks, affine embedding, streamed rate-grouped experts) follows its dense twin (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     var twin_src: StqServed = undefined;
     try twin_src.init(dir, .float32, false, false, 8, s);
@@ -1107,13 +1112,13 @@ test "dsv41 stq: the served STQ pack (trunk banks, affine embedding, streamed ra
     const twin = twin_src.m;
     try denseTwin(&sc, twin, dir);
     twin.fused = false;
-    var tw_tr: model.Trace = .{ .gpa = testing.allocator };
+    var tw_tr: w_mod.Trace = .{ .gpa = testing.allocator };
     defer tw_tr.deinit();
     twin.trace = &tw_tr;
     const want_l = try model.extendSpan(twin, ids, .all, 64);
     twin.trace = null;
     defer _ = mlx.mlx_array_free(want_l);
-    const want = try model.hostRows(&sc, want_l);
+    const want = try model_test.hostRows(&sc, want_l);
     defer testing.allocator.free(want);
     // A cache that holds every expert, and one that streams (reusing the 3-slot one for decode chunks).
     var streamed: StqServed = undefined;
@@ -1134,13 +1139,13 @@ test "dsv41 stq: the served STQ pack (trunk banks, affine embedding, streamed ra
         try testing.expect(served.m.layers[0].wq_b.stq != null and served.m.layers[0].wo_a.stq != null and served.m.head.stq != null);
         try testing.expect(served.m.embed.scales.ctx != null);
         served.m.fused = false;
-        var tr: model.Trace = .{ .gpa = testing.allocator };
+        var tr: w_mod.Trace = .{ .gpa = testing.allocator };
         defer tr.deinit();
         served.m.trace = &tr;
         const got_l = try model.extendSpan(served.m, ids, .all, 64);
         served.m.trace = null;
         defer _ = mlx.mlx_array_free(got_l);
-        const got = try model.hostRows(&sc, got_l);
+        const got = try model_test.hostRows(&sc, got_l);
         defer testing.allocator.free(got);
         // QAT off: a round trip turns a store's rounding into a jump. The first layers agree to the kernels' f16
         // stores; past them a routing near-tie may flip an expert, so the logits hold their direction.
@@ -1177,9 +1182,9 @@ test "dsv41 stq: the served STQ pack (trunk banks, affine embedding, streamed ra
     model.resetState(twin);
     var at: usize = 0;
     for ([_]usize{ 20, 1, 5 }) |n| {
-        var tra: model.Trace = .{ .gpa = testing.allocator };
+        var tra: w_mod.Trace = .{ .gpa = testing.allocator };
         defer tra.deinit();
-        var trb: model.Trace = .{ .gpa = testing.allocator };
+        var trb: w_mod.Trace = .{ .gpa = testing.allocator };
         defer trb.deinit();
         served.m.trace = &tra;
         twin.trace = &trb;
@@ -1200,9 +1205,9 @@ test "dsv41 stq: the served STQ pack (trunk banks, affine embedding, streamed ra
         }
         // From a flip on the two caches hold other rows.
         if (flipped) return;
-        const ga = try model.hostRows(&sc, a);
+        const ga = try model_test.hostRows(&sc, a);
         defer testing.allocator.free(ga);
-        const gb = try model.hostRows(&sc, b);
+        const gb = try model_test.hostRows(&sc, b);
         defer testing.allocator.free(gb);
         if (std.c.getenv("SUSHI_DSV41_STQ_REPORT") != null) std.debug.print("dsv41 stq twin decode chunk {d}: logits cosine {d:.6}\n", .{ n, cosine(ga, gb) });
         try testing.expect(cosine(ga, gb) > 0.98);
@@ -1214,19 +1219,19 @@ test "dsv41 stq: the STQ pack's K4 trunk and affine embedding keep the FP4 model
     const dir = try stqDir();
     var pbuf: [1024]u8 = undefined;
     const src = try sourceOf(&pbuf, dir);
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
-    const resident = try model.tinyModel(src, .{ .act = .float32 }, s);
+    const resident = try model_test.tinyModel(src, .{ .act = .float32 }, s);
     defer resident.deinit();
     var served: StqServed = undefined;
     try served.init(dir, .float32, true, false, 8, s);
     defer served.deinit();
-    var tr: [2]model.Trace = .{ .{ .gpa = testing.allocator }, .{ .gpa = testing.allocator } };
+    var tr: [2]w_mod.Trace = .{ .{ .gpa = testing.allocator }, .{ .gpa = testing.allocator } };
     defer for (&tr) |*t| t.deinit();
     var logits: [2][]f32 = undefined;
     for ([_]*model.Model{ resident, served.m }, 0..) |m, k| {
@@ -1234,7 +1239,7 @@ test "dsv41 stq: the STQ pack's K4 trunk and affine embedding keep the FP4 model
         const lg = try model.extendSpan(m, ids, .all, 64);
         defer _ = mlx.mlx_array_free(lg);
         m.trace = null;
-        logits[k] = try model.hostRows(&sc, lg);
+        logits[k] = try model_test.hostRows(&sc, lg);
     }
     defer for (logits) |l| testing.allocator.free(l);
     const a = try traceOf(&sc, &tr[1], "attn_0");
@@ -1257,9 +1262,9 @@ fn argmax(row: []const f32) usize {
 
 /// Rows of `a` and `b` (f32 logits) equal to the bit.
 fn expectSameBits(sc: *Scope, a: A, b: A) !void {
-    const ga = try model.hostRows(sc, a);
+    const ga = try model_test.hostRows(sc, a);
     defer testing.allocator.free(ga);
-    const gb = try model.hostRows(sc, b);
+    const gb = try model_test.hostRows(sc, b);
     defer testing.allocator.free(gb);
     try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ga), std.mem.sliceAsBytes(gb));
 }
@@ -1267,12 +1272,12 @@ fn expectSameBits(sc: *Scope, a: A, b: A) !void {
 test "dsv41 stq: queueing the routed chains from the cache map gives the waiting schedule's bytes, through hits, misses, the union and rebuilt layers (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     // The prepared chain is the pack's geometry (5120/2304) in serving: it keeps the planes a settle reuses.
     defer exl3.rate_groups.prepared_force = null;
@@ -1289,12 +1294,12 @@ test "dsv41 stq: queueing the routed chains from the cache map gives the waiting
         try eager.init(dir, .bfloat16, true, false, slots, s);
         defer eager.deinit();
         eager.m.route_spec_rebuilds = std.math.maxInt(u32);
-        const kept0 = model.spec_kept;
-        const rebuilt0 = model.spec_rebuilt;
-        const folded0 = model.expands_folded;
-        const redone0 = model.spec_redone;
-        const redo_picks0 = model.spec_redo_picks;
-        const rebuilt_picks0 = model.spec_rebuilt_picks;
+        const kept0 = moe_mod.spec_kept;
+        const rebuilt0 = moe_mod.spec_rebuilt;
+        const folded0 = moe_mod.expands_folded;
+        const redone0 = moe_mod.spec_redone;
+        const redo_picks0 = moe_mod.spec_redo_picks;
+        const rebuilt_picks0 = moe_mod.spec_rebuilt_picks;
         var at: usize = 0;
         for ([_]usize{ 20, 1, 5, 1, 16, 2, 1 }) |n| {
             const take = @min(n, ids.len - at);
@@ -1306,13 +1311,13 @@ test "dsv41 stq: queueing the routed chains from the cache map gives the waiting
             at += take;
             try expectSameBits(&sc, b, d);
         }
-        const kept = model.spec_kept - kept0;
-        const rebuilt = model.spec_rebuilt - rebuilt0;
-        const redone = model.spec_redone - redone0;
-        if (std.c.getenv("SUSHI_DSV41_STQ_REPORT") != null) std.debug.print("dsv41 stq route-spec prepared {?} slots {d}: {d} layers kept, {d} rebuilt, {d} of them recomputing only the missed picks ({d} of {d} picks)\n", .{ prepared, slots, kept, rebuilt, redone, model.spec_redo_picks - redo_picks0, model.spec_rebuilt_picks - rebuilt_picks0 });
+        const kept = moe_mod.spec_kept - kept0;
+        const rebuilt = moe_mod.spec_rebuilt - rebuilt0;
+        const redone = moe_mod.spec_redone - redone0;
+        if (std.c.getenv("SUSHI_DSV41_STQ_REPORT") != null) std.debug.print("dsv41 stq route-spec prepared {?} slots {d}: {d} layers kept, {d} rebuilt, {d} of them recomputing only the missed picks ({d} of {d} picks)\n", .{ prepared, slots, kept, rebuilt, redone, moe_mod.spec_redo_picks - redo_picks0, moe_mod.spec_rebuilt_picks - rebuilt_picks0 });
         // The decode layers write their stream in the reduce, queued from the cache map or resident (8 slots).
         // A GPU whose f32 matmul is true f32 fails the expand kernel's probe and keeps the chain, so no layer folds.
-        try testing.expectEqual(@import("dsv41_kernels.zig").hcExpandProbed(), model.expands_folded > folded0);
+        try testing.expectEqual(@import("dsv41_kernels.zig").hcExpandProbed(), moe_mod.expands_folded > folded0);
         if (slots == 8) {
             try testing.expectEqual(@as(u64, 0), kept + rebuilt);
         } else {
@@ -1341,7 +1346,7 @@ test "dsv41 stq: a settle that recomputes only the picks off the map gives the w
     const dim_h: usize = pack.m.cfg.dim;
     var prng = std.Random.DefaultPrng.init(0x5e771e);
     const rnd = prng.random();
-    const shared: model.SharedOp = .{ .layer = .{ .m = pack.m, .li = layer } };
+    const shared: w_mod.SharedOp = .{ .layer = pack.m.sharedLayer(layer, null) };
     var redone: u64 = 0;
     for ([_]usize{ 1, 2, 4, 16 }) |rows| for ([_]usize{ 1, 2, 0 }) |off| {
         const picks = try testing.allocator.alloc(i32, rows * k);
@@ -1371,12 +1376,12 @@ test "dsv41 stq: a settle that recomputes only the picks off the map gives the w
         defer testing.allocator.free(forced);
         const n_off = if (off == 0) rows * k else off;
         for (picks[0..n_off]) |e| forced[@intCast(e)] = -1;
-        const redone0 = model.spec_redone;
+        const redone0 = moe_mod.spec_redone;
         const part = (try StqStream.settleOpaque(h, &sc, layer, x, q.idx, wts, shared, forced, q.kept)) orelse return error.TestUnexpectedResult;
         const whole = (try StqStream.settleOpaque(h, &sc, layer, x, q.idx, wts, shared, forced, .{})) orelse return error.TestUnexpectedResult;
         try expectSameBits(&sc, part, whole);
         // Every pick that shares an expert with a forced one is off the map as well.
-        redone += model.spec_redone - redone0;
+        redone += moe_mod.spec_redone - redone0;
     };
     try testing.expect(redone > 0);
 }
@@ -1384,12 +1389,12 @@ test "dsv41 stq: a settle that recomputes only the picks off the map gives the w
 test "dsv41 stq: a queued decode layer is one command buffer, two where a prefetch prediction rides its picks (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     // 8 holds every expert (the picks are read before the chain is built), 4 queues the chains from the cache map.
     const cases = [_]struct { slots: u64, dspark: bool, prefetch: bool }{
@@ -1412,17 +1417,17 @@ test "dsv41 stq: a queued decode layer is one command buffer, two where a prefet
         var at: usize = 20;
         // The DSpark stage rings' commit goes out once per step.
         const flush: u64 = @intFromBool(dspark);
-        const predicted_all = model.prefetch_predicted;
+        const predicted_all = moe_mod.prefetch_predicted;
         for ([_]usize{ 1, 3, 1, 4, 2, 1 }) |n| {
-            const q0 = model.async_evals;
-            const rebuilt0 = model.spec_rebuilt;
-            const predicted0 = model.prefetch_predicted;
+            const q0 = w_mod.async_evals;
+            const rebuilt0 = moe_mod.spec_rebuilt;
+            const predicted0 = moe_mod.prefetch_predicted;
             const lg = try model.extend(pack.m, ids[at..][0..n], .all);
             _ = mlx.mlx_array_free(lg);
             at += n;
-            const submits = model.async_evals - q0;
-            const rebuilt = model.spec_rebuilt - rebuilt0;
-            const predicted = model.prefetch_predicted - predicted0;
+            const submits = w_mod.async_evals - q0;
+            const rebuilt = moe_mod.spec_rebuilt - rebuilt0;
+            const predicted = moe_mod.prefetch_predicted - predicted0;
             if (slots == 8) {
                 // The picks with the hc split, then the layer's graph with the routed chain, which the shared expert
                 // rides when every pick is resident.
@@ -1436,7 +1441,7 @@ test "dsv41 stq: a queued decode layer is one command buffer, two where a prefet
             const last_missed = with_all - 2;
             try testing.expect(submits == with_all or submits == last_missed);
         }
-        if (prefetch and slots == 4) try testing.expect(model.prefetch_predicted > predicted_all);
+        if (prefetch and slots == 4) try testing.expect(moe_mod.prefetch_predicted > predicted_all);
     }
 }
 
@@ -1445,12 +1450,12 @@ test "dsv41 stq: a queued decode layer is one command buffer, two where a prefet
 test "dsv41 stq: a pass queues its routed chains up to the queue's row limit and waits for its picks past it (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     const limit: usize = @intCast(cfg_mod.route_spec_rows);
     const prompt: usize = 20;
@@ -1462,12 +1467,12 @@ test "dsv41 stq: a pass queues its routed chains up to the queue's row limit and
     _ = mlx.mlx_array_free(try model.extend(queued.m, ids[0..prompt], .last));
     var at: usize = prompt;
     for ([_]struct { rows: usize, queues: bool }{ .{ .rows = 1, .queues = true }, .{ .rows = limit, .queues = true }, .{ .rows = limit + 1, .queues = false }, .{ .rows = 1, .queues = true } }) |pass| {
-        const settled = model.spec_kept + model.spec_rebuilt;
+        const settled = moe_mod.spec_kept + moe_mod.spec_rebuilt;
         const out = try model.extend(queued.m, ids[at..][0..pass.rows], .all);
         defer _ = mlx.mlx_array_free(out);
         try mlx.check(mlx.mlx_array_eval(out));
         at += pass.rows;
-        try testing.expectEqual(pass.queues, model.spec_kept + model.spec_rebuilt > settled);
+        try testing.expectEqual(pass.queues, moe_mod.spec_kept + moe_mod.spec_rebuilt > settled);
     }
 }
 
@@ -1608,12 +1613,12 @@ test "dsv41 prefetch: experts read ahead leave the pool, the map and the slab by
 test "dsv41 prefetch: decode steps and verify rounds with the pools read ahead give the bytes of a model that reads nothing ahead, through hits, misses and rebuilt layers (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     {
         const slots = 3;
@@ -1633,16 +1638,16 @@ test "dsv41 prefetch: decode steps and verify rounds with the pools read ahead g
         var at: usize = 20;
         // (rows, accepted) of a verify round; 0 rows is a one-row decode step.
         for ([_][2]usize{ .{ 0, 0 }, .{ 5, 2 }, .{ 6, 0 }, .{ 4, 3 }, .{ 0, 0 }, .{ 3, 1 }, .{ 2, 1 } }) |round| {
-            const a = if (round[0] == 0) try model.extend(plain.m, ids[at..][0..1], .all) else try model.verify(plain.m, ids[at..][0..round[0]]);
+            const a = if (round[0] == 0) try model.extend(plain.m, ids[at..][0..1], .all) else try fwd_mod.verify(plain.m, ids[at..][0..round[0]]);
             defer _ = mlx.mlx_array_free(a);
-            const c = if (round[0] == 0) try model.extend(metered.m, ids[at..][0..1], .all) else try model.verify(metered.m, ids[at..][0..round[0]]);
+            const c = if (round[0] == 0) try model.extend(metered.m, ids[at..][0..1], .all) else try fwd_mod.verify(metered.m, ids[at..][0..round[0]]);
             defer _ = mlx.mlx_array_free(c);
             try expectSameBits(&sc, a, c);
             if (round[0] == 0) {
                 at += 1;
             } else {
-                try model.finishVerify(plain.m, round[1]);
-                try model.finishVerify(metered.m, round[1]);
+                try fwd_mod.finishVerify(plain.m, round[1]);
+                try fwd_mod.finishVerify(metered.m, round[1]);
                 at += round[1] + 1;
             }
         }
@@ -1691,12 +1696,12 @@ test "dsv41 prefetch: the read-rate probe leaves the caches and the engine's cou
 test "dsv41 prefetch: one-row decode steps ask for nothing and keep the bytes (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     var plain: StqServed = undefined;
     try plain.init(dir, .bfloat16, true, false, 3, s);
@@ -1747,12 +1752,12 @@ test "dsv41 prefetch: candidates the pool already holds queue no job, the rest q
 test "dsv41 prefetch: a layer that cannot be prefetched is not predicted (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     var armed: StqServed = undefined;
     try armed.init(dir, .bfloat16, true, true, 3, s);
@@ -1760,26 +1765,26 @@ test "dsv41 prefetch: a layer that cannot be prefetched is not predicted (DSV41_
     try enablePrefetch(&armed, 2, 8, 2);
     armed.engine.borrow_from = 2;
     for (2..armed.m.cfg.layers) |li| _ = try armed.engine.borrowLayer(@intCast(li));
-    const before = model.prefetch_predicted;
+    const before = moe_mod.prefetch_predicted;
     const b = try model.extend(armed.m, ids[0..20], .last);
     defer _ = mlx.mlx_array_free(b);
     for ([_]usize{ 5, 3 }) |rows| {
-        const y = try model.verify(armed.m, ids[20..][0..rows]);
+        const y = try fwd_mod.verify(armed.m, ids[20..][0..rows]);
         defer _ = mlx.mlx_array_free(y);
-        try model.finishVerify(armed.m, 1);
+        try fwd_mod.finishVerify(armed.m, 1);
     }
-    try testing.expectEqual(before, model.prefetch_predicted);
+    try testing.expectEqual(before, moe_mod.prefetch_predicted);
 }
 
 test "dsv41 prefetch: with no credit for one whole expert a round predicts nothing and queues nothing (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     var starved: StqServed = undefined;
     try starved.init(dir, .bfloat16, true, true, 3, s);
@@ -1788,27 +1793,27 @@ test "dsv41 prefetch: with no credit for one whole expert a round predicts nothi
     // Demand alone fills the budget: the grant of every round is 0.
     starved.engine.prefetcher.?.credit = PrefetchCredit.init(65, 1e9, 4);
     starved.engine.prefetcher.?.credit.refill(std.time.ns_per_s, 1 << 40);
-    const before = model.prefetch_predicted;
+    const before = moe_mod.prefetch_predicted;
     const b = try model.extend(starved.m, ids[0..20], .last);
     defer _ = mlx.mlx_array_free(b);
     for ([_]usize{ 5, 3 }) |rows| {
-        const y = try model.verify(starved.m, ids[20..][0..rows]);
+        const y = try fwd_mod.verify(starved.m, ids[20..][0..rows]);
         defer _ = mlx.mlx_array_free(y);
-        try model.finishVerify(starved.m, 1);
+        try fwd_mod.finishVerify(starved.m, 1);
     }
-    try testing.expectEqual(before, model.prefetch_predicted);
+    try testing.expectEqual(before, moe_mod.prefetch_predicted);
     try testing.expectEqual(@as(u64, 0), starved.engine.prefetcher.?.jobs_queued.load(.monotonic));
 }
 
 test "dsv41 prefetch: fractional per-layer share still schedules jobs across target layers (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     var frac: StqServed = undefined;
     try frac.init(dir, .bfloat16, true, true, 3, s);
@@ -1825,9 +1830,9 @@ test "dsv41 prefetch: fractional per-layer share still schedules jobs across tar
     defer _ = mlx.mlx_array_free(b);
     // Reset credit right before verify because prefill's endForward refilled it.
     pf.credit = .{ .pct = 100, .max_bps = grant, .target_layers = @floatFromInt(target_layers), .credit = grant, .share = grant / @as(f64, @floatFromInt(target_layers)), .slice = 0 };
-    const y = try model.verify(frac.m, ids[20..][0..5]);
+    const y = try fwd_mod.verify(frac.m, ids[20..][0..5]);
     defer _ = mlx.mlx_array_free(y);
-    try model.finishVerify(frac.m, 1);
+    try fwd_mod.finishVerify(frac.m, 1);
     frac.engine.prefetchQuiesce();
     try testing.expect(pf.jobs_queued.load(.monotonic) > 0);
 }
@@ -1835,12 +1840,12 @@ test "dsv41 prefetch: fractional per-layer share still schedules jobs across tar
 test "dsv41 prefetch: a model that never started it predicts and queues nothing in verify rounds and gives the bytes of one that did (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     var off: StqServed = undefined;
     try off.init(dir, .bfloat16, true, true, 3, s);
@@ -1855,16 +1860,16 @@ test "dsv41 prefetch: a model that never started it predicts and queues nothing 
     defer _ = mlx.mlx_array_free(b);
     try expectSameBits(&sc, a, b);
     for ([_]usize{ 5, 3 }) |rows| {
-        const before = model.prefetch_predicted;
-        const x = try model.verify(off.m, ids[20..][0..rows]);
+        const before = moe_mod.prefetch_predicted;
+        const x = try fwd_mod.verify(off.m, ids[20..][0..rows]);
         defer _ = mlx.mlx_array_free(x);
-        try testing.expectEqual(before, model.prefetch_predicted);
-        const y = try model.verify(on.m, ids[20..][0..rows]);
+        try testing.expectEqual(before, moe_mod.prefetch_predicted);
+        const y = try fwd_mod.verify(on.m, ids[20..][0..rows]);
         defer _ = mlx.mlx_array_free(y);
-        try testing.expect(model.prefetch_predicted > before);
+        try testing.expect(moe_mod.prefetch_predicted > before);
         try expectSameBits(&sc, x, y);
-        try model.finishVerify(off.m, 1);
-        try model.finishVerify(on.m, 1);
+        try fwd_mod.finishVerify(off.m, 1);
+        try fwd_mod.finishVerify(on.m, 1);
     }
     try testing.expect(off.engine.prefetcher == null);
 }
@@ -1872,14 +1877,14 @@ test "dsv41 prefetch: a model that never started it predicts and queues nothing 
 test "dsv41 drop: the STQ pack with experts dropped gives the logits of the full pools under the same router mask, bit for bit, and never reads or caches a dropped expert (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
-    var d = try model.testDrop(8);
+    var d = try model_test.testDrop(8);
     defer d.deinit();
     // A cache that holds every kept expert, and one that streams through hits, misses and the union.
     for ([_]u64{ 8, 3 }) |slots| {
@@ -1908,9 +1913,9 @@ test "dsv41 drop: the STQ pack with experts dropped gives the logits of the full
             const b = try model.extend(cut.m, ids[at..][0..take], .all);
             defer _ = mlx.mlx_array_free(b);
             at += take;
-            const ga = try model.hostRows(&sc, a);
+            const ga = try model_test.hostRows(&sc, a);
             defer testing.allocator.free(ga);
-            const gb = try model.hostRows(&sc, b);
+            const gb = try model_test.hostRows(&sc, b);
             defer testing.allocator.free(gb);
             try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ga), std.mem.sliceAsBytes(gb));
         }
@@ -1920,13 +1925,13 @@ test "dsv41 drop: the STQ pack with experts dropped gives the logits of the full
                 if (d.isDropped(li, gl.groups.base[g] + local)) try testing.expect(gl.caches[g].expert_to_slot[local] < 0);
             };
         }
-        const gone: u16 = model.testDropIds(0)[0];
+        const gone: u16 = model_test.testDropIds(0)[0];
         try testing.expectError(error.ExpertDropped, cut.engine.prepareHost(0, &.{gone}));
         try testing.expectError(error.ExpertDropped, cut.engine.prepareHostWide(0, &.{ 1, gone }));
     }
 }
 
-/// A scratch pack: `fixture` linked in, plus an `expert_usage.json` that counts the experts `model.testDropIds` names
+/// A scratch pack: `fixture` linked in, plus an `expert_usage.json` that counts the experts `model_test.testDropIds` names
 /// least used in each of `layers` layers. The caller frees the path.
 fn usageDir(tmp: *testing.TmpDir, fixture: []const u8, layers: usize, experts: usize) ![:0]u8 {
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -1936,7 +1941,7 @@ fn usageDir(tmp: *testing.TmpDir, fixture: []const u8, layers: usize, experts: u
     try json.appendSlice(testing.allocator, "{\"version\":1,\"source\":\"unit\",\"tokens\":1,\"top_k\":3,\"layers\":[");
     for (0..layers) |li| {
         try json.appendSlice(testing.allocator, if (li == 0) "[" else ",[");
-        const gone = model.testDropIds(li);
+        const gone = model_test.testDropIds(li);
         for (0..experts) |e| {
             var buf: [24]u8 = undefined;
             const least = std.mem.indexOfScalar(u16, &gone, @intCast(e)) != null;
@@ -1956,12 +1961,12 @@ test "dsv41 drop: the transformer loads the pack's usage list, bills the smaller
     const model_mod = @import("../model.zig");
     const model_load_streaming = @import("../model_load/streaming.zig");
     const Trunk = @import("../trunk.zig").Trunk;
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1989,7 +1994,7 @@ test "dsv41 drop: the transformer loads the pack's usage list, bills the smaller
     config.expert_source_dir = try testing.allocator.dupe(u8, root);
     config.test_skip_warm = true;
     var served: StqServed = undefined;
-    var d = try model.testDrop(8);
+    var d = try model_test.testDrop(8);
     defer d.deinit();
     try served.initDrop(dir, .bfloat16, true, config.drafterOn(), 8, s, &d, true);
     defer served.deinit();
@@ -2009,9 +2014,9 @@ test "dsv41 drop: the transformer loads the pack's usage list, bills the smaller
         const want = try model.extend(served.m, ids[at .. at + take], .last);
         defer _ = mlx.mlx_array_free(want);
         at += take;
-        const got = try model.hostRows(&sc, logits);
+        const got = try model_test.hostRows(&sc, logits);
         defer testing.allocator.free(got);
-        const exp = try model.hostRows(&sc, want);
+        const exp = try model_test.hostRows(&sc, want);
         defer testing.allocator.free(exp);
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(exp), std.mem.sliceAsBytes(got));
     }
@@ -2058,12 +2063,12 @@ test "dsv41 stq shell: the transformer loads an STQ pack through the one loader 
     const dir = try stqDir();
     const model_mod = @import("../model.zig");
     const Trunk = @import("../trunk.zig").Trunk;
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
 
     var config = try model_mod.parseConfig(io, testing.allocator, dir);
@@ -2094,9 +2099,9 @@ test "dsv41 stq shell: the transformer loads an STQ pack through the one loader 
         const want = try model.extend(served.m, ids[at .. at + take], .last);
         defer _ = mlx.mlx_array_free(want);
         at += take;
-        const got = try model.hostRows(&sc, logits);
+        const got = try model_test.hostRows(&sc, logits);
         defer testing.allocator.free(got);
-        const exp = try model.hostRows(&sc, want);
+        const exp = try model_test.hostRows(&sc, want);
         defer testing.allocator.free(exp);
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(exp), std.mem.sliceAsBytes(got));
     }
@@ -2105,12 +2110,12 @@ test "dsv41 stq shell: the transformer loads an STQ pack through the one loader 
 test "dsv41 borrow: a released pool gives MLX its bytes back, its routes read the union with the same bytes out, and a restore reads its experts back (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     var kept: StqServed = undefined;
     try kept.init(dir, .bfloat16, true, false, 3, s);
@@ -2166,9 +2171,9 @@ test "dsv41 borrow: a released pool gives MLX its bytes back, its routes read th
         const b = try model.extend(lent.m, ids[at..][0..take], .last);
         defer _ = mlx.mlx_array_free(b);
         at += take;
-        const ga = try model.hostRows(&sc, a);
+        const ga = try model_test.hostRows(&sc, a);
         defer testing.allocator.free(ga);
-        const gb = try model.hostRows(&sc, b);
+        const gb = try model_test.hostRows(&sc, b);
         defer testing.allocator.free(gb);
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ga), std.mem.sliceAsBytes(gb));
     }
@@ -2200,12 +2205,12 @@ fn borrowCase(cache_bytes: u64) !void {
     const model_mod = @import("../model.zig");
     const Trunk = @import("../trunk.zig").Trunk;
     const borrow = @import("dsv41_borrow.zig");
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
 
     var config = try model_mod.parseConfig(io, testing.allocator, dir);
@@ -2250,9 +2255,9 @@ fn borrowCase(cache_bytes: u64) !void {
         const want = try model.extend(served.m, ids[at .. at + take], .last);
         defer _ = mlx.mlx_array_free(want);
         at += take;
-        const got = try model.hostRows(&sc, logits);
+        const got = try model_test.hostRows(&sc, logits);
         defer testing.allocator.free(got);
-        const exp = try model.hostRows(&sc, want);
+        const exp = try model_test.hostRows(&sc, want);
         defer testing.allocator.free(exp);
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(exp), std.mem.sliceAsBytes(got));
     }
@@ -2272,9 +2277,9 @@ fn expectSameStep(sc: *Scope, a: *model.Model, b: *model.Model, ids: []const u32
     defer _ = mlx.mlx_array_free(la);
     const lb = try model.extend(b, ids, .last);
     defer _ = mlx.mlx_array_free(lb);
-    const ga = try model.hostRows(sc, la);
+    const ga = try model_test.hostRows(sc, la);
     defer testing.allocator.free(ga);
-    const gb = try model.hostRows(sc, lb);
+    const gb = try model_test.hostRows(sc, lb);
     defer testing.allocator.free(gb);
     try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ga), std.mem.sliceAsBytes(gb));
 }
@@ -2282,12 +2287,12 @@ fn expectSameStep(sc: *Scope, a: *model.Model, b: *model.Model, ids: []const u32
 test "dsv41 resident: a budget that holds every expert reads them all at load, makes no union workspace, and serves the streamed bytes with no route read (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     var streamed: StqServed = undefined;
     try streamed.init(dir, .bfloat16, true, false, 3, s);
@@ -2336,12 +2341,12 @@ test "dsv41 resident: a budget that holds every expert reads them all at load, m
 test "dsv41 resident: a decode-width layer runs the shared expert on the routed launches and writes its stream in the reduce, the separate chain's bytes (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     // The serving geometry's prepared chain is the one the shared expert rides.
     exl3.rate_groups.prepared_force = true;
@@ -2354,8 +2359,8 @@ test "dsv41 resident: a decode-width layer runs the shared expert on the routed 
     var resident: StqServed = undefined;
     try resident.initBytes(dir, .bfloat16, true, false, 1 << 40, s);
     defer resident.deinit();
-    const rides0 = model.shared_rides;
-    const folded0 = model.expands_folded;
+    const rides0 = moe_mod.shared_rides;
+    const folded0 = moe_mod.expands_folded;
     var at: usize = 0;
     for ([_]usize{ 20, 1, 1, 3, 1, 16, 1 }) |n| {
         const take = @min(n, ids.len - at);
@@ -2367,9 +2372,9 @@ test "dsv41 resident: a decode-width layer runs the shared expert on the routed 
         at += take;
         try expectSameBits(&sc, a, b);
     }
-    try testing.expect(model.shared_rides > rides0);
+    try testing.expect(moe_mod.shared_rides > rides0);
     // A GPU whose f32 matmul is true f32 fails the expand kernel's probe and keeps the chain, so no layer folds.
-    try testing.expectEqual(@import("dsv41_kernels.zig").hcExpandProbed(), model.expands_folded > folded0);
+    try testing.expectEqual(@import("dsv41_kernels.zig").hcExpandProbed(), moe_mod.expands_folded > folded0);
 }
 
 /// A resident pair, streamed and resident, of the tiny STQ pack, the resident one releasable from its CED split.
@@ -2417,12 +2422,12 @@ const LayerOps = struct {
 test "dsv41 borrow: a release that fails at any checked call leaves the layer holding its pool and map, never released with no union workspace, and the next prefill serves (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     var pair: ResidentPair = undefined;
     try pair.init(dir, s);
@@ -2463,12 +2468,12 @@ test "dsv41 borrow: a layer left released with no union workspace is healed befo
     const model_mod = @import("../model.zig");
     const Trunk = @import("../trunk.zig").Trunk;
     const borrow = @import("dsv41_borrow.zig");
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
 
     var config = try model_mod.parseConfig(io, testing.allocator, dir);
@@ -2491,7 +2496,7 @@ test "dsv41 borrow: a layer left released with no union workspace is healed befo
     const chunk = try sc.ints(@as([]const i32, @ptrCast(ids[0..first])), &.{ 1, first });
     const want = try model.extend(served.m, ids[0..first], .last);
     defer _ = mlx.mlx_array_free(want);
-    const exp = try model.hostRows(&sc, want);
+    const exp = try model_test.hostRows(&sc, want);
     defer testing.allocator.free(exp);
     // The next request finds room for its whole prefill: it borrows nothing.
     BorrowProbe.engine = engine;
@@ -2532,7 +2537,7 @@ test "dsv41 borrow: a layer left released with no union workspace is healed befo
         try xfm.resetCache();
         const logits = try xfm.forward(chunk);
         defer _ = mlx.mlx_array_free(logits);
-        const got = try model.hostRows(&sc, logits);
+        const got = try model_test.hostRows(&sc, logits);
         defer testing.allocator.free(got);
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(exp), std.mem.sliceAsBytes(got));
         try engine.restoreLayer(last);
@@ -2544,12 +2549,12 @@ test "dsv41 borrow: a layer left released with no union workspace is healed befo
 test "dsv41 borrow: a restore whose allocation fails at any point leaves the layer released with its union workspace and its experts remembered, and the next restore completes (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     var pair: ResidentPair = undefined;
     try pair.init(dir, s);
@@ -2592,14 +2597,14 @@ test "dsv41 borrow: a restore whose allocation fails at any point leaves the lay
 test "dsv41 drop: a budget that holds the kept experts alone serves them resident, and a dropped id is in no pool and no map (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
-    var d = try model.testDrop(8);
+    var d = try model_test.testDrop(8);
     defer d.deinit();
     // The bytes that hold every expert, and every kept one.
     var whole: StqServed = undefined;
@@ -2658,12 +2663,12 @@ test "dsv41 drop: a budget that holds the kept experts alone serves them residen
 test "dsv41 lossy pick: on rate-grouped layers a missed expert takes the best pooled one within the tolerance, from any group, and nothing at 0 (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     var served: StqServed = undefined;
     try served.init(dir, .bfloat16, true, false, 3, s);
@@ -2750,34 +2755,34 @@ const NO_WORSE_F16_ULPS = 0.25;
 test "dsv41 stq: the served path is no farther from the f32 CPU truth than the GPU twin, layers 0 to 4 (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const gs = mlx.gpuStream();
     const cs = mlx.mlx_default_cpu_stream_new();
     var sc = Scope.plain(testing.allocator, gs);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
-    model.exact_matmul = true;
+    w_mod.exact_matmul = true;
     var truth_src: StqServed = undefined;
     try truth_src.init(dir, .float32, false, false, 8, cs);
     defer truth_src.deinit();
     try denseTwin(&sc, truth_src.m, dir);
     truth_src.m.fused = false;
-    var tt: model.Trace = .{ .gpa = testing.allocator };
+    var tt: w_mod.Trace = .{ .gpa = testing.allocator };
     defer tt.deinit();
     truth_src.m.trace = &tt;
     const tl = try model.extendSpan(truth_src.m, ids, .all, 64);
     truth_src.m.trace = null;
     defer _ = mlx.mlx_array_free(tl);
-    model.exact_matmul = false;
+    w_mod.exact_matmul = false;
 
     var twin_src: StqServed = undefined;
     try twin_src.init(dir, .float32, false, false, 8, gs);
     defer twin_src.deinit();
     try denseTwin(&sc, twin_src.m, dir);
     twin_src.m.fused = false;
-    var wt: model.Trace = .{ .gpa = testing.allocator };
+    var wt: w_mod.Trace = .{ .gpa = testing.allocator };
     defer wt.deinit();
     twin_src.m.trace = &wt;
     const wl = try model.extendSpan(twin_src.m, ids, .all, 64);
@@ -2788,7 +2793,7 @@ test "dsv41 stq: the served path is no farther from the f32 CPU truth than the G
     try served.init(dir, .float32, false, false, 8, gs);
     defer served.deinit();
     served.m.fused = false;
-    var st: model.Trace = .{ .gpa = testing.allocator };
+    var st: w_mod.Trace = .{ .gpa = testing.allocator };
     defer st.deinit();
     served.m.trace = &st;
     const sl = try model.extendSpan(served.m, ids, .all, 64);
@@ -2815,12 +2820,12 @@ test "dsv41 stq: the served path is no farther from the f32 CPU truth than the G
 test "dsv41 kernels: the spilled-route warm reads nothing, leaves every pool as it was, and the served logits are the unwarmed model's bit for bit (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     var rows: [2][]f32 = undefined;
     for (&rows, [_]bool{ false, true }) |*out, warm| {
@@ -2854,11 +2859,11 @@ test "dsv41 kernels: the load's warm leaves no state, and the served logits are 
     const model_mod = @import("../model.zig");
     const Trunk = @import("../trunk.zig").Trunk;
     const ids = blk: {
-        var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+        var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
         defer fx.deinit();
         var sc = Scope.plain(testing.allocator, mlx.gpuStream());
         defer sc.deinit();
-        break :blk try model.tokens(&sc, &fx);
+        break :blk try model_test.tokens(&sc, &fx);
     };
     defer testing.allocator.free(ids);
     const was_enabled = mlx.engine.enabled;
@@ -2882,7 +2887,7 @@ test "dsv41 kernels: the load's warm leaves no state, and the served logits are 
         defer xfm.deinit();
         const m = dsv41_state.modelOf(&xfm).?;
         if (warm) {
-            try model.warmKernels(m);
+            try warm_mod.warmKernels(m);
             try testing.expect((try model.currentState(m)) == null);
         }
         var cs = Scope.plain(testing.allocator, m.s);
@@ -2963,7 +2968,7 @@ test "dsv41 stq: applyScored steady-state hit route makes zero caller-scratch al
         .tile_major = true,
     });
     defer engine.deinit();
-    const m = try model.tinyModel(dir, .{ .act = .bfloat16, .qat = true, .experts = false, .dspark = false }, s);
+    const m = try model_test.tinyModel(dir, .{ .act = .bfloat16, .qat = true, .experts = false, .dspark = false }, s);
     defer m.deinit();
     var st: StqStream = .{ .engine = &engine, .cfg = &m.cfg };
     defer st.deinit();
@@ -2986,7 +2991,7 @@ test "dsv41 stq: applyScored steady-state hit route makes zero caller-scratch al
     const x = try sc.astype(try sc.floats(xs, &.{ 1, @intCast(dim_h) }), .bfloat16);
     const idx = try sc.ints(picks, &.{ 1, @intCast(k) });
     const wts = try sc.floats(ws, &.{ 1, @intCast(k) });
-    const shared: model.SharedOp = .{ .layer = .{ .m = m, .li = layer } };
+    const shared: w_mod.SharedOp = .{ .layer = m.sharedLayer(layer, null) };
 
     // First call warms the cache slots and caller scratch buffers.
     const out1 = try st.applyScored(&sc, layer, x, idx, wts, .{ .ctx = null }, .{ .ctx = null }, shared);
@@ -3085,12 +3090,12 @@ fn pmReference(dir: []const u8, ids: []const u32, sc: *Scope, slots: u64, s: mlx
         const x = try model.extend(legacy.m, ids[at..][0..take], .all);
         defer _ = mlx.mlx_array_free(x);
         at += take;
-        const rows = try model.hostRows(sc, x);
+        const rows = try model_test.hostRows(sc, x);
         defer testing.allocator.free(rows);
         ref.rows[ref.chunks] = try keep.dupe(u8, std.mem.sliceAsBytes(rows));
         ref.chunks += 1;
     }
-    var d = try model.draft(legacy.m, ids[0], true);
+    var d = try fwd_mod.draft(legacy.m, ids[0], true);
     defer d.deinit();
     ref.draft_ids = try keep.dupe(u32, d.ids);
     ref.draft_logits = try keep.dupe(u8, std.mem.sliceAsBytes(d.logits));
@@ -3108,12 +3113,12 @@ fn pmReference(dir: []const u8, ids: []const u32, sc: *Scope, slots: u64, s: mlx
 fn expectPmParity(dir: []const u8, pm_path: []const u8, direct_bytes: u64, budgets: []const u64) !void {
     try mlx.requireGpu();
     @import("../test_rest.zig").releaseHeld();
-    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
-    const ids = try model.tokens(&sc, &fx);
+    const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     for (budgets) |slots| {
         const want = try pmReference(dir, ids, &sc, slots, s);
@@ -3128,13 +3133,13 @@ fn expectPmParity(dir: []const u8, pm_path: []const u8, direct_bytes: u64, budge
             const b = try model.extend(major.m, ids[at..][0..take], .all);
             defer _ = mlx.mlx_array_free(b);
             at += take;
-            const gb = try model.hostRows(&sc, b);
+            const gb = try model_test.hostRows(&sc, b);
             defer testing.allocator.free(gb);
             try testing.expectEqualSlices(u8, want.rows[chunks], std.mem.sliceAsBytes(gb));
             chunks += 1;
         }
         try testing.expectEqual(want.chunks, chunks);
-        var db = try model.draft(major.m, ids[0], true);
+        var db = try fwd_mod.draft(major.m, ids[0], true);
         defer db.deinit();
         try testing.expectEqualSlices(u32, want.draft_ids, db.ids);
         try testing.expectEqualSlices(u8, want.draft_logits, std.mem.sliceAsBytes(db.logits));

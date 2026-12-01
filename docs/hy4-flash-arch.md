@@ -90,6 +90,19 @@ Checkpoint names are not transformers' names. The renames are in the `hy_v4_flas
 
 Sushi reads the checkpoint's own names, as DeepSeek's loader does.
 
+## Model module split
+
+`src/hy4flash/hy4_model.zig` is decomposed into a strict acyclic downward DAG (zero facade re-exports, enforced by `scripts/lint/arch_model_leaf_import.zig`):
+
+- **Tier 0 leaf (`src/hy4flash/hy4_weights.zig`)**: `AttnW`, `DenseW`, `MoeW`, `Layer`, `EngramW`, `Host` weight structures and `deinit`.
+- **Tier 1 disjoint leaves (`src/hy4flash/hy4_kv.zig`, `src/hy4flash/hy4_moe.zig`)**:
+  - `hy4_kv.zig`: `LayerState`, `KvEnv`, `KvMut`, `KvConst`, `Picks`, `Point`, `Mark`, `Back`, sliding-ring / sparse-latent / indexer-pool writes (`poolClosed`, `rows_grow_div`), checkpoints, marks, and rollback.
+  - `hy4_moe.zig`: `MoeEnv`, `Pinned`, `StreamScratch`, dense/MoE routing, streamed STQ pipelining (`moeStqStreamed`, `moeLayerImpl`), and prefetch prediction.
+- **Tier 2 coordinator (`src/hy4flash/hy4_model.zig`)**: `Model` and `Request` lifecycle (including `Request.residentBytes`, breaking `hy4_model <-> hy4_prefix`), seats/lending, single-stream forward pass, and layer-front orchestration.
+- **Tier 3a orchestrator (`src/hy4flash/hy4_joined.zig`)**: joined multi-request decode (`extendRows`) and grouped-DFly2 verification (`extendGroups`).
+- **Tier 3b warmup orchestrator (`src/hy4flash/hy4_warm.zig`)**: `warmKernels` and pipeline warmup (owns `hy4_plan` + `hy4_dfly` warm wiring, breaking `hy4_model <-> hy4_dfly`).
+- **Unit tests (`src/hy4flash/hy4_model_test.zig`)**: extracted verbatim and rooted in `src/hy4flash/arch_tests.zig`.
+
 ## The component map in short
 
 | component | Cooler piece | kind |
@@ -444,7 +457,7 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
     its cache lacks) to the bias row the launch reads (`fwd.cacheBiased`), in sigmoid units; on the tiny at 4 slots a
     layer it raises the decode's hit rate, and at n = 8 no decode route misses (`hy4_stq_test`). Lossy; KLD on the
     release pack not yet measured ([engine-expert-streaming](engine-expert-streaming.md#cache-bias)).
-  - **Streamed STQ pipelining and `--ssd-prefetch`** (`hy4_model.moeStqStreamed`, `expert_stream.zig`):
+  - **Streamed STQ pipelining and `--ssd-prefetch`** (`hy4_moe.moeStqStreamed`, `expert_stream.zig`):
     - Wide prefill chunks (`rows >= 512`) with a grouped union workspace and no dropped expert overlap layer `l`'s SSD
       expert fills with GPU attention/trunk via `startPrefillSplit` / `finishPrefillSplit`, waiting on the prior layer's
       `last_moe_acc` (or pending readers) before reusing union slabs; when `--drop-expert` is active, wide prefill falls
@@ -479,7 +492,7 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
   - The BF16 checkpoint (the internal path: teacher and capture) streams its experts through the engine's `gather_mm`,
     as Qwen's BF16 checkpoint does on Sushi Cooler. The fused `gate_up` bank is split by views (gate rows 0..1535, up
     rows 1536..3071).
-- **The composed forward today** (`hy4_forward.routedExperts`, `hy4_model.moeLayerImpl`):
+- **The composed forward today** (`hy4_forward.routedExperts`, `hy4_moe.moeLayerImpl`):
   - Each pick runs two gathered products over the banks as stored (BF16, f32 sums), its SwiGLU and clamp in f32, in
     blocks of at most 8,192 picks (`pick_block`), each block placed at its picks' positions before a row sums its 16.
   - A streamed layer's cache holds no union workspace (`Geometry.union_within_cache`; a BF16 layer's 512 would take
@@ -581,7 +594,7 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
     slot 1 and slot j-1's draft (its argmax) after that.
   - Each slot's logits are the target's head over `h'_j`, with no other norm. Its confidence is `σ(proj(h'_j))`.
   - The chain is 5 head passes and 5 host reads a draft, one after another.
-- **Grouped DFly2** (`group_sched.Runtime` bound by `hy4_sched.zig`, `hy4_dfly.draftBatch`, `hy4_plan.groupWidthTemplates`, `hy4_model.extendGroups`):
+- **Grouped DFly2** (`group_sched.Runtime` bound by `hy4_sched.zig`, `hy4_dfly.draftBatch`, `hy4_plan.groupWidthTemplates`, `hy4_joined.extendGroups`):
   when two or more slots decode together on a resident or `>= 2 * top_k`-slot streamed Cooler load (`arch/sched.streamedRowsCap`,
   `hy4_sched.joined_rows_min = 2`), eligible handover-ready slots (`Model.hasHandover`) draft in one batched 5-layer DFly2
   pass running `draft_w + 1` causal rows/slot on the static arena (`hy4_plan.runDraftBatch`, capping `total <= 64` rows, with
@@ -867,7 +880,7 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
 
 - **Per token**: each sparse layer keeps its latent row and, per closed group, its pooled index key (128 f32, unrotated:
   the indexer rotates it at its group's position when it scores). Token keys of closed groups are not kept: a group's
-  pooled key is final once its fourth token arrives (`hy4_model.poolClosed`). The pooled keys stay f32, as the oracle
+  pooled key is final once its fourth token arrives (`hy4_kv.poolClosed`). The pooled keys stay f32, as the oracle
   pools them: they decide the selection, which a rounding can flip.
   - With the default 8-bit affine latent (672 B a row, [below](#kv-width)): 12 × 672 + 12 × 128 = **9,600 B a token**,
     10.1 GB at 1,048,576 tokens.
@@ -876,7 +889,7 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
 - **The rows grow in place** (`row_store.Store`, shared with DeepSeek's compressed rows): a sparse layer's latent
   (codes, scales and biases at 8 bits, the BF16 rows at 16) and rope rows are the parts of one store, its pooled keys
   another. An append writes only its new rows (`slice_update`, in place while the buffer has one holder); a store that
-  outgrows its buffers copies its rows once into buffers a sixteenth larger (`hy4_model.rows_grow_div`, 64 rows at
+  outgrows its buffers copies its rows once into buffers a sixteenth larger (`hy4_kv.rows_grow_div`, 64 rows at
   least). A read still pending when an append writes holds the buffer, so that write goes to a copy and the read sees
   the rows it was taken over (`hy4 state:` cells).
 - **Per request, fixed**:
@@ -1247,7 +1260,7 @@ reference difference (the Engram norm ε and rows, the streams' dtype, image pos
    is held to `hy4_plan.joinedRows`, one that cannot stays at 1.
    A joined tick runs from two rows (`hy4_sched.joined_rows_min`, the widths the plans record): a group a drain or an
    entry stop leaves with one row ticks that row serially, and `batchedForward` refuses one row by name (`Hy4RowsWidth`).
-   Drafting requests in company run grouped DFly2 (`hy4_dfly.draftBatch` + `hy4_model.extendGroups` with
+   Drafting requests in company run grouped DFly2 (`hy4_dfly.draftBatch` + `hy4_joined.extendGroups` with
    `hy4_plan.groupDraftWidth` `(64 / slots) -| 1` & `share` caps, batched sliding-window attention
    `hy4_latent.ringWindows` + `attendJoinedLatentStacked`, calibrated marginal-gain width knapsack
    `group_spec_policy.allocateGroupWidthsWithCensus`, descending planned width templates, per-model

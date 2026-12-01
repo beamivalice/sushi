@@ -8,6 +8,8 @@ const core = @import("../tensor/core.zig");
 const contract = @import("../cooler_contract_test.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const dsv41_model = @import("dsv41_model.zig");
+const dsv41_weights = @import("dsv41_weights.zig");
+const dsv41_forward = @import("dsv41_forward.zig");
 const dsv41_contract = @import("dsv41_contract.zig");
 const dsv41_plan = @import("dsv41_plan.zig");
 const exl3 = @import("sushi_exl3");
@@ -88,7 +90,7 @@ fn checkReplayParity(m: *dsv41_model.Model, reach: usize, chunk_max: usize) !voi
         try dsv41_model.reserveNew(m, reach);
         const a_pre = m.arm(.prefill);
         defer a_pre.end();
-        const lg = try dsv41_model.extendVision(m, &prompt, .last, dsv41_model.SPAN, null);
+        const lg = try dsv41_model.extendVision(m, &prompt, .last, dsv41_weights.SPAN, null);
         defer _ = mlx.mlx_array_free(lg);
         break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
     };
@@ -101,7 +103,7 @@ fn checkReplayParity(m: *dsv41_model.Model, reach: usize, chunk_max: usize) !voi
         break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
     };
     defer testing.allocator.free(step_ref);
-    var draft_ref = if (m.dspark != null) try dsv41_model.draftMeasured(m, 7, .conf, null, null) else null;
+    var draft_ref = if (m.dspark != null) try dsv41_forward.draftMeasured(m, 7, .conf, null, null) else null;
     defer if (draft_ref) |*d| d.deinit();
     dsv41_model.resetState(m);
 
@@ -188,7 +190,7 @@ test "dsv41 plan: joined replay bit-exact parity vs pool under closed pool (DSV4
     const prompt1 = [_]u32{ 2, 6, 10, 14 };
     const step0 = [_]u32{25};
     const step1 = [_]u32{18};
-    const segs = [_]dsv41_model.Seg{
+    const segs = [_]dsv41_forward.Seg{
         .{ .request = &req0, .ids = &step0 },
         .{ .request = &req1, .ids = &step1 },
     };
@@ -200,7 +202,7 @@ test "dsv41 plan: joined replay bit-exact parity vs pool under closed pool (DSV4
             try dsv41_model.reserveNew(m, reach);
             const ap = m.arm(.prefill);
             defer ap.end();
-            _ = mlx.mlx_array_free(try dsv41_model.extendVision(m, &prompt0, .last, dsv41_model.SPAN, null));
+            _ = mlx.mlx_array_free(try dsv41_model.extendVision(m, &prompt0, .last, dsv41_weights.SPAN, null));
         }
         {
             const l1 = dsv41_model.lend(m, &req1);
@@ -208,11 +210,11 @@ test "dsv41 plan: joined replay bit-exact parity vs pool under closed pool (DSV4
             try dsv41_model.reserveNew(m, reach);
             const ap = m.arm(.prefill);
             defer ap.end();
-            _ = mlx.mlx_array_free(try dsv41_model.extendVision(m, &prompt1, .last, dsv41_model.SPAN, null));
+            _ = mlx.mlx_array_free(try dsv41_model.extendVision(m, &prompt1, .last, dsv41_weights.SPAN, null));
         }
         const ar = m.arm(.rows);
         defer ar.end();
-        const jlg = try dsv41_model.extendRows(m, &segs);
+        const jlg = try dsv41_forward.extendRows(m, &segs);
         defer _ = mlx.mlx_array_free(jlg);
         break :blk try testing.allocator.dupe(f32, try evalSlice(jlg));
     };
@@ -284,7 +286,7 @@ test "dsv41 plan: borrow-as-alias shares arena tail across wide prefill and narr
         try dsv41_model.reserveNew(m, reach);
         const a_pre = m.arm(.prefill);
         defer a_pre.end();
-        const lg = try dsv41_model.extendVision(m, &prompt, .last, dsv41_model.SPAN, null);
+        const lg = try dsv41_model.extendVision(m, &prompt, .last, dsv41_weights.SPAN, null);
         defer _ = mlx.mlx_array_free(lg);
         break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
     };
@@ -292,7 +294,7 @@ test "dsv41 plan: borrow-as-alias shares arena tail across wide prefill and narr
     const step_ref = blk: {
         const a_step = m.arm(.step);
         defer a_step.end();
-        const lg = try dsv41_model.extendVision(m, &.{7}, .last, dsv41_model.SPAN, null);
+        const lg = try dsv41_model.extendVision(m, &.{7}, .last, dsv41_weights.SPAN, null);
         defer _ = mlx.mlx_array_free(lg);
         break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
     };
@@ -350,7 +352,7 @@ test "dsv41 plan: held logits view with rotated logits_turn stays in-place witho
         try dsv41_model.reserveNew(m, reach);
         const ap = m.arm(.prefill);
         defer ap.end();
-        _ = mlx.mlx_array_free(try dsv41_model.extendVision(m, &prompt, .last, dsv41_model.SPAN, null));
+        _ = mlx.mlx_array_free(try dsv41_model.extendVision(m, &prompt, .last, dsv41_weights.SPAN, null));
         const as0 = m.arm(.step);
         defer as0.end();
         const lg = try dsv41_model.extend(m, &.{7}, .last);
@@ -446,7 +448,7 @@ test "dsv41 plan: resident planBuild skips tail aliasing and performs zero SSD f
             try dsv41_model.reserveNew(m, reach);
             const a_pre = m.arm(.prefill);
             defer a_pre.end();
-            const lg = try dsv41_model.extendVision(m, &prompt, .last, dsv41_model.SPAN, null);
+            const lg = try dsv41_model.extendVision(m, &prompt, .last, dsv41_weights.SPAN, null);
             defer _ = mlx.mlx_array_free(lg);
             break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
         };
@@ -454,7 +456,7 @@ test "dsv41 plan: resident planBuild skips tail aliasing and performs zero SSD f
         const step_ref = blk: {
             const a_step = m.arm(.step);
             defer a_step.end();
-            const lg = try dsv41_model.extendVision(m, &.{7}, .last, dsv41_model.SPAN, null);
+            const lg = try dsv41_model.extendVision(m, &.{7}, .last, dsv41_weights.SPAN, null);
             defer _ = mlx.mlx_array_free(lg);
             break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
         };
@@ -739,7 +741,7 @@ fn recordFinishVerifyJoinedViaExtendRows(
         r.deinit();
     };
     var seg_ids: [16][cfg_mod.ring_slack]u32 = @splat(@splat(0));
-    var segs: [16]dsv41_model.Seg = undefined;
+    var segs: [16]dsv41_forward.Seg = undefined;
     var rptrs: [16]*dsv41_model.Request = undefined;
 
     dsv41_model.resetState(m);
@@ -764,11 +766,11 @@ fn recordFinishVerifyJoinedViaExtendRows(
             try m.makeRequestLogits(&reqs[i]);
             rptrs[i] = &reqs[i];
             segs[i] = .{ .request = &reqs[i], .ids = seg_ids[i][0..w] };
-            if (w > 1) try dsv41_model.beginVerifyReq(m, &reqs[i], w);
+            if (w > 1) try dsv41_forward.beginVerifyReq(m, &reqs[i], w);
         }
         const armed = m.arm(.rows);
         defer armed.end();
-        const jlg = try dsv41_model.extendRows(m, segs[0..groups.len]);
+        const jlg = try dsv41_forward.extendRows(m, segs[0..groups.len]);
         defer _ = mlx.mlx_array_free(jlg);
         const s = dsv41_model.stateStream(m);
         var start: usize = 0;
@@ -786,7 +788,7 @@ fn recordFinishVerifyJoinedViaExtendRows(
     {
         try core.beginRecording(.{ .dry = .{ .driver = &driver, .fill = .zeros } }, &rec);
         defer core.endRecording() catch {};
-        try dsv41_model.finishVerifyJoined(m, rptrs[0..groups.len], accepteds);
+        try dsv41_forward.finishVerifyJoined(m, rptrs[0..groups.len], accepteds);
     }
     return rec.end();
 }
@@ -844,7 +846,7 @@ fn recordFinishVerifyViaVerify(
         try m.makeLogitsBlocks();
         try m.makeIdsBlock();
         try dsv41_plan.dryState(m, n, reach);
-        const vlg = try dsv41_model.verify(m, ids[0..rows]);
+        const vlg = try dsv41_forward.verify(m, ids[0..rows]);
         _ = mlx.mlx_array_free(vlg);
     }
 
@@ -855,7 +857,7 @@ fn recordFinishVerifyViaVerify(
     {
         try core.beginRecording(.{ .dry = .{ .driver = &driver, .fill = .zeros } }, &rec);
         defer core.endRecording() catch {};
-        try dsv41_model.finishVerify(m, keep - 1);
+        try dsv41_forward.finishVerify(m, keep - 1);
     }
     return rec.end();
 }

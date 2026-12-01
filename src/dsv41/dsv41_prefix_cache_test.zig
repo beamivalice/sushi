@@ -2,6 +2,8 @@ const trunk_mod = @import("../trunk.zig");
 const KVCache = trunk_mod.KVCache;
 const SSMCheckpoint = trunk_mod.SSMCheckpoint;
 const dsv41_model = @import("dsv41_model.zig");
+const dsv41_snapshot = @import("dsv41_snapshot.zig");
+const dsv41_model_test = @import("dsv41_model_test.zig");
 const dsv41_prefix = @import("dsv41_prefix.zig");
 const mlx_ops = @import("../mlx_ops.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
@@ -22,14 +24,14 @@ const Dsv41Net = struct {
     fx: model_mod.Weights,
 
     fn load(self: *Dsv41Net) !void {
-        const dir = try dsv41_model.fixtureDir();
-        self.fx = try dsv41_model.loadFixture(dir, "fixture_noqat.safetensors");
+        const dir = try dsv41_model_test.fixtureDir();
+        self.fx = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
         errdefer self.fx.deinit();
         var sc = @import("dsv41_scope.zig").Scope.plain(testing.allocator, mlx.gpuStream());
         defer sc.deinit();
-        self.ids = try dsv41_model.tokens(&sc, &self.fx);
+        self.ids = try dsv41_model_test.tokens(&sc, &self.fx);
         errdefer testing.allocator.free(self.ids);
-        self.m = try dsv41_model.tinyModel(dir, .{ .act = .bfloat16, .dspark = true }, mlx.gpuStream());
+        self.m = try dsv41_model_test.tinyModel(dir, .{ .act = .bfloat16, .dspark = true }, mlx.gpuStream());
     }
 
     fn deinit(self: *Dsv41Net) void {
@@ -1328,7 +1330,7 @@ test "DeepSeek live rollback: only a state still standing for the same history s
     try testing.expectEqual(@as(?usize, null), try live.pick(net.m, turn[0..30], false, 19));
     try testing.expectEqual(@as(?usize, null), try live.pick(net.m, turn[0..30], true, max));
     // Rows past what the prompt's own state would hold are not billed.
-    try testing.expect(try dsv41_model.liveRowsFit(net.m, 40));
+    try testing.expect(try dsv41_snapshot.liveRowsFit(net.m, 40));
     // Another state took the model's place.
     dsv41_model.resetState(net.m);
     try testing.expectEqual(@as(?usize, null), try live.pick(net.m, turn[0..30], false, max));
@@ -1355,11 +1357,11 @@ test "DeepSeek live rollback: the same prompt sent again after a reply four time
     // The reply: 120 tokens past a 30-token prompt.
     for (0..12) |k| _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, turn[30 + 10 * k ..][0..10], .last));
     try live.publish(a, net.m, turn, false, 0, null);
-    try testing.expect(!try dsv41_model.liveRowsFit(net.m, prompt.len));
+    try testing.expect(!try dsv41_snapshot.liveRowsFit(net.m, prompt.len));
 
     const idx = try live.pick(net.m, prompt, false, std.math.maxInt(u32)) orelse return error.RegeneratePrefillsCold;
     try live.rollback(a, net.m, idx, prompt);
-    try testing.expect(try dsv41_model.liveRowsFit(net.m, prompt.len));
+    try testing.expect(try dsv41_snapshot.liveRowsFit(net.m, prompt.len));
 }
 
 test "DeepSeek live rollback: a turn that diverges inside the last turn's generation rolls back to its deepest kept point and continues like an SSD restore (DSV41_TINY)" {
@@ -1627,7 +1629,7 @@ test "DeepSeek SSD tier: the namespace names the layout and another layout's ent
     if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
     try mlx.requireGpu();
     const io = std.testing.io;
-    const dir = try dsv41_model.fixtureDir();
+    const dir = try dsv41_model_test.fixtureDir();
     var cfg = try model_mod.parseConfig(io, testing.allocator, dir);
     defer cfg.deinit(testing.allocator);
     cfg.stream_mtp_head = true;

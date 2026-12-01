@@ -1,5 +1,5 @@
 //! DeepSeek-V4.1 prefix-cache state. A restore point is the request's whole state at one position
-//! (`dsv41_model.captureState`: window rings, open pooling groups, compressed and index rows, DSpark
+//! (`dsv41_snapshot.captureState`: window rings, open pooling groups, compressed and index rows, DSpark
 //! stage windows), stored as an `SSMCheckpoint` whose layers are the model's slots, so the cache's
 //! checkpoint list, thinning, merge and byte bill serve it unchanged.
 const std = @import("std");
@@ -8,6 +8,7 @@ const mlx = @import("../mlx.zig");
 const mlx_pages = @import("../mlx_pages.zig");
 const transformer = @import("../trunk.zig");
 const model = @import("dsv41_model.zig");
+const dsv41_snapshot = @import("dsv41_snapshot.zig");
 const expert_usage = @import("../expert_usage.zig");
 const testing = std.testing;
 const KVCache = transformer.KVCache;
@@ -93,11 +94,11 @@ pub fn reset(m: State) void {
 pub fn stateDigest(m: State, h: *std.crypto.hash.sha2.Sha256, _: mlx.mlx_stream) !void {
     const st = try model.ensureState(m);
     h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, st.n)));
-    const slots = try m.gpa.alloc(model.Slot, model.slotCount(m));
+    const slots = try m.gpa.alloc(store.Slot, dsv41_snapshot.slotCount(m));
     defer m.gpa.free(slots);
-    @memset(slots, model.nil_slot);
-    try model.captureStateShared(m, slots);
-    defer for (slots) |*sl| model.freeSlot(sl);
+    @memset(slots, store.nil_slot);
+    try dsv41_snapshot.captureStateShared(m, slots);
+    defer for (slots) |*sl| dsv41_snapshot.freeSlot(sl);
     for (slots) |sl| for (sl) |a| try restore_dump.feedArray(h, a, m.s);
 }
 
@@ -115,7 +116,7 @@ pub fn handover(self: *pc.HotPrefixCache, m: State, _: mlx.mlx_stream) void {
 /// (the aux and pooled fields mean a QSA history to the cache, so they stay empty). A slot array the
 /// state does not hold is a one-byte placeholder, which keeps every field a real array for the file format.
 pub fn snapshotLayers(m: *const model.Model) usize {
-    return 2 * model.slotCount(m);
+    return 2 * dsv41_snapshot.slotCount(m);
 }
 
 fn placeholder() mlx.HostArrayRefused!mlx.mlx_array {
@@ -148,7 +149,7 @@ pub fn capture(allocator: std.mem.Allocator, m: *model.Model, pos: usize) !trans
     return captureWith(allocator, m, pos, false);
 }
 
-/// `capture` whose rows share the request's own (`model.captureStateShared`): for a restore point the SSD tier stages
+/// `capture` whose rows share the request's own (`dsv41_snapshot.captureStateShared`): for a restore point the SSD tier stages
 /// and releases before the next forward, so the prefill holds no copy of the state.
 pub fn captureShared(allocator: std.mem.Allocator, m: *model.Model, pos: usize) !transformer.SSMCheckpoint {
     return captureWith(allocator, m, pos, true);
@@ -156,10 +157,10 @@ pub fn captureShared(allocator: std.mem.Allocator, m: *model.Model, pos: usize) 
 
 fn captureWith(allocator: std.mem.Allocator, m: *model.Model, pos: usize, share: bool) !transformer.SSMCheckpoint {
     if ((try model.ensureState(m)).n != pos) return error.Dsv41CachePositionMismatch;
-    const slots = try allocator.alloc(model.Slot, model.slotCount(m));
+    const slots = try allocator.alloc(store.Slot, dsv41_snapshot.slotCount(m));
     defer allocator.free(slots);
-    @memset(slots, model.nil_slot);
-    try if (share) model.captureStateShared(m, slots) else model.captureState(m, slots);
+    @memset(slots, store.nil_slot);
+    try if (share) dsv41_snapshot.captureStateShared(m, slots) else dsv41_snapshot.captureState(m, slots);
     if (m.onEngine()) {
         const ph = m.placeholder orelse try m.ensurePlaceholder();
         return fromSlots(allocator, slots, pos, ph);
@@ -172,9 +173,9 @@ fn captureWith(allocator: std.mem.Allocator, m: *model.Model, pos: usize, share:
 }
 
 /// The checkpoint that takes ownership of the arrays in `slots`, which are freed on a failure.
-fn fromSlots(allocator: std.mem.Allocator, slots: []model.Slot, pos: usize, placeholder_src: ?mlx.mlx_array) !transformer.SSMCheckpoint {
+fn fromSlots(allocator: std.mem.Allocator, slots: []store.Slot, pos: usize, placeholder_src: ?mlx.mlx_array) !transformer.SSMCheckpoint {
     const layers = allocator.alloc(transformer.SSMCacheEntrySnapshot, 2 * slots.len) catch |err| {
-        for (slots) |*sl| model.freeSlot(sl);
+        for (slots) |*sl| dsv41_snapshot.freeSlot(sl);
         return err;
     };
     // Filled in order, so a failure frees the snapshots made and the slots not yet taken.
@@ -187,7 +188,7 @@ fn fromSlots(allocator: std.mem.Allocator, slots: []model.Slot, pos: usize, plac
                 _ = mlx.mlx_array_free(l.conv_state);
                 _ = mlx.mlx_array_free(l.ssm_state);
             }
-            for (slots[at / 2 ..]) |*rest| model.freeSlot(rest);
+            for (slots[at / 2 ..]) |*rest| dsv41_snapshot.freeSlot(rest);
             allocator.free(layers);
         }
         const conv = try orPlaceholder(sl[2 * h], &first, placeholder_src);
@@ -202,10 +203,10 @@ fn fromSlots(allocator: std.mem.Allocator, slots: []model.Slot, pos: usize, plac
 
 /// A kept point of the live state as the checkpoint `captureShared` took there, its rows views of the live ones.
 fn captureLive(allocator: std.mem.Allocator, m: *model.Model, p: *const LivePoint) !transformer.SSMCheckpoint {
-    const slots = try allocator.alloc(model.Slot, p.slots.len);
+    const slots = try allocator.alloc(store.Slot, p.slots.len);
     defer allocator.free(slots);
-    @memset(slots, model.nil_slot);
-    try model.captureLiveShared(m, p.slots, p.pos, slots);
+    @memset(slots, store.nil_slot);
+    try dsv41_snapshot.captureLiveShared(m, p.slots, p.pos, slots);
     if (m.onEngine()) {
         const ph = m.placeholder orelse try m.ensurePlaceholder();
         return fromSlots(allocator, slots, p.pos, ph);
@@ -219,14 +220,14 @@ fn captureLive(allocator: std.mem.Allocator, m: *model.Model, p: *const LivePoin
 /// Makes the request's state `cp` over the first `cp.pos` of `ids`; the checkpoint's arrays are shared.
 pub fn restore(m: *model.Model, cp: *const transformer.SSMCheckpoint, ids: []const u32) !void {
     if (cp.layers.len != snapshotLayers(m)) return error.Dsv41CheckpointMismatch;
-    const slots = try m.gpa.alloc(model.Slot, cp.layers.len / 2);
+    const slots = try m.gpa.alloc(store.Slot, cp.layers.len / 2);
     defer m.gpa.free(slots);
     for (slots, 0..) |*sl, i| {
         const lo = cp.layers[2 * i];
         const hi = cp.layers[2 * i + 1];
         sl.* = .{ lo.conv_state, lo.ssm_state, hi.conv_state, hi.ssm_state };
     }
-    try model.restoreState(m, slots, cp.pos, ids);
+    try dsv41_snapshot.restoreState(m, slots, cp.pos, ids);
 }
 
 /// Restore points a finished request keeps in RAM beside its live state: the deepest few, a point's fixed arrays only.
@@ -235,11 +236,11 @@ pub const live_point_cap: u32 = prefix_controller.default_live_point_cap;
 /// One kept restore point: the fixed arrays (`captureState`'s non-row slots) at `pos`.
 /// `disk_id`: the SSD tier entry the point's state was written to or restored from. Whether the tier still holds it
 /// there is the tier's to say (`DiskTier.holdsPoint`): its budget, a cache clear or a poisoned read remove entries.
-pub const LivePoint = struct { pos: usize, slots: []model.Slot, disk_id: ?u64 = null };
+pub const LivePoint = struct { pos: usize, slots: []store.Slot, disk_id: ?u64 = null };
 
 /// The slot's last request, as the next one can roll its live state back into: the points it took and the tokens the
 /// state covers. The rows are the live state's own, append-only, so a point costs its fixed arrays alone. Held only
-/// while the model runs the state it was recorded for (`model.State.id`).
+/// while the model runs the state it was recorded for (`store.State.id`).
 pub const Live = struct {
     points: std.ArrayList(LivePoint) = .empty,
     tokens: []u32 = &.{},
@@ -282,7 +283,7 @@ pub const Live = struct {
     }
 
     fn freePoint(allocator: std.mem.Allocator, p: *LivePoint) void {
-        for (p.slots) |*sl| model.freeSlot(sl);
+        for (p.slots) |*sl| dsv41_snapshot.freeSlot(sl);
         allocator.free(p.slots);
     }
 
@@ -290,17 +291,17 @@ pub const Live = struct {
     pub fn bytes(self: *const Live) u64 {
         var n: u64 = @as(u64, self.tokens.len) * @sizeOf(u32);
         for (self.points.items) |p| for (p.slots) |sl| for (sl) |a| {
-            n += model.arrayBytes(a);
+            n += store.arrayBytes(a);
         };
         return n;
     }
 
-    fn preparePointSlot(self: *Live, allocator: std.mem.Allocator, n_slots: usize, pos: usize) ![]model.Slot {
+    fn preparePointSlot(self: *Live, allocator: std.mem.Allocator, n_slots: usize, pos: usize) ![]store.Slot {
         if (self.ready and !self.open) self.clear(allocator);
         prefix_controller.dropPointsAtOrPast(LivePoint, &self.points, pos, allocator, freePoint);
         prefix_controller.trimPointsForAppend(LivePoint, &self.points, live_point_cap, self.open, self.base, allocator, freePoint);
-        const slots = try allocator.alloc(model.Slot, n_slots);
-        @memset(slots, model.nil_slot);
+        const slots = try allocator.alloc(store.Slot, n_slots);
+        @memset(slots, store.nil_slot);
         return slots;
     }
 
@@ -308,23 +309,23 @@ pub const Live = struct {
     /// On Cooler with pre-allocated `Points` slots, copies into a free slot instead of retaining references to live
     /// state arrays or allocating from the pool.
     pub fn keep(self: *Live, allocator: std.mem.Allocator, m: *model.Model, cp: *const transformer.SSMCheckpoint, disk_id: ?u64) !void {
-        const n_slots = model.slotCount(m);
+        const n_slots = dsv41_snapshot.slotCount(m);
         if (cp.layers.len != 2 * n_slots) return error.Dsv41CheckpointMismatch;
         const slots = try self.preparePointSlot(allocator, n_slots, cp.pos);
         errdefer {
-            for (slots) |*sl| model.freeSlot(sl);
+            for (slots) |*sl| dsv41_snapshot.freeSlot(sl);
             allocator.free(slots);
         }
         if (m.onEngine()) if ((try model.liveSlot(m)).*) |*st| if (st.points != null) {
-            const src_slots = try allocator.alloc(model.Slot, n_slots);
+            const src_slots = try allocator.alloc(store.Slot, n_slots);
             defer allocator.free(src_slots);
-            @memset(src_slots, model.nil_slot);
+            @memset(src_slots, store.nil_slot);
             for (src_slots, 0..) |*sl, j| {
                 if (j < 2 * m.cfg.layers and j % 2 == 1) continue;
                 const lo = cp.layers[2 * j];
                 const hi = cp.layers[2 * j + 1];
                 for ([4]mlx.mlx_array{ lo.conv_state, lo.ssm_state, hi.conv_state, hi.ssm_state }, 0..) |a, k| {
-                    if (model.present(a)) sl[k] = a;
+                    if (store.present(a)) sl[k] = a;
                 }
             }
             try store.copyCheckpointIntoFixedSlot(st, &m.cfg, src_slots, model.stateStream(m), slots);
@@ -336,7 +337,7 @@ pub const Live = struct {
             const lo = cp.layers[2 * j];
             const hi = cp.layers[2 * j + 1];
             for ([4]mlx.mlx_array{ lo.conv_state, lo.ssm_state, hi.conv_state, hi.ssm_state }, 0..) |a, k| {
-                if (!model.present(a)) continue;
+                if (!store.present(a)) continue;
                 sl[k] = mlx.mlx_array_new();
                 try mlx.check(mlx.mlx_array_set(&sl[k], a));
             }
@@ -348,9 +349,9 @@ pub const Live = struct {
     pub fn keepRestoredFromState(self: *Live, allocator: std.mem.Allocator, m: *model.Model, pos: usize, disk_id: ?u64) !void {
         const st = try model.ensureState(m);
         if (st.n != pos) return error.Dsv41CachePositionMismatch;
-        const slots = try self.preparePointSlot(allocator, model.slotCount(m), pos);
+        const slots = try self.preparePointSlot(allocator, dsv41_snapshot.slotCount(m), pos);
         errdefer {
-            for (slots) |*sl| model.freeSlot(sl);
+            for (slots) |*sl| dsv41_snapshot.freeSlot(sl);
             allocator.free(slots);
         }
         try store.captureFixedSlot(st, &m.cfg, model.stateStream(m), slots);
@@ -415,7 +416,7 @@ pub const Live = struct {
     }
 
     /// `pick` over `st`, the state the record would be rolled back in.
-    pub fn pickIn(self: *const Live, st: *const model.State, prompt: []const u32, has_tools: bool, media_cap: usize) ?usize {
+    pub fn pickIn(self: *const Live, st: *const store.State, prompt: []const u32, has_tools: bool, media_cap: usize) ?usize {
         if (!self.ready or self.state_id != st.id or self.has_tools != has_tools) return null;
         const limit = prefix_controller.restoreLimit(prefix_controller.sharedPrefixLen(self.tokens, prompt), st.n, prompt.len, media_cap);
         return prefix_controller.bestPointAtOrBelow(self.points.items, limit);
@@ -428,7 +429,7 @@ pub const Live = struct {
         const p = self.points.items[idx];
         const kept = try allocator.dupe(u32, self.tokens[0..p.pos]);
         errdefer allocator.free(kept);
-        try model.rollbackState(m, p.slots, p.pos, prompt);
+        try dsv41_snapshot.rollbackState(m, p.slots, p.pos, prompt);
         self.dropPointsPast(allocator, p.pos);
         allocator.free(self.tokens);
         self.tokens = kept;
@@ -536,10 +537,10 @@ pub fn diskBytesPerToken(c: *const @import("dsv41_config.zig").Config, dspark: b
 /// The SSD tier's split of this model's restore points (`kv_disk_cache.GrownSpec`): per snapshot layer the tokens
 /// per row of the rows it holds, 0 for a layer of fixed arrays. Caller frees.
 pub fn rowDivisors(allocator: std.mem.Allocator, c: *const @import("dsv41_config.zig").Config, dspark: bool) ![]u32 {
-    const divs = try allocator.alloc(u32, 2 * model.slotCountFor(c, dspark));
+    const divs = try allocator.alloc(u32, 2 * store.slotCountFor(c, dspark));
     @memset(divs, 0);
     for (0..c.layers) |li| {
-        const r = model.rowRatios(c, li);
+        const r = store.rowRatios(c, li);
         divs[4 * li + 2] = r[0];
         divs[4 * li + 3] = r[1];
     }
@@ -623,7 +624,7 @@ const Into = struct {
         const self: *Into = @ptrCast(@alignCast(ctx));
         if (t.dtype == .uint8 and t.shape.len == 1 and t.shape[0] == 1) return null;
         if (li >= self.counts.len) return self.fail(error.Dsv41CheckpointMismatch);
-        const out = model.restoreDest(self.m, li, field, row, t.dtype, t.shape) catch |e| return self.fail(e);
+        const out = dsv41_snapshot.restoreDest(self.m, li, field, row, t.dtype, t.shape) catch |e| return self.fail(e);
         self.counts[li][field] += @intCast(t.shape[0]);
         return out;
     }
@@ -637,14 +638,14 @@ const Into = struct {
 /// Zero-pool Cooler SSD restore, its plan: `m`'s buffers readied for entry `idx`'s point at `pos` (`restoreBegin`)
 /// and the reads that fill them planned, each into the state's own bytes (`restoreDest`).
 fn planDiskInto(d: *kv_disk_cache.DiskTier, m: State, idx: usize, pos: u32, into: *Into) !*kv_disk_cache.DiskTier.PointJob {
-    try model.restoreBegin(m, pos);
+    try dsv41_snapshot.restoreBegin(m, pos);
     return d.beginPoint(idx, pos, snapshotLayers(m), .{ .ctx = into, .dest = Into.dest }, model.stateStream(m)) catch |e| return into.failed orelse e;
 }
 
 /// The state stands at the point `job` read, over `ids` (`restoreEnd`).
 fn installDisk(d: *kv_disk_cache.DiskTier, m: State, target_cache: *KVCache, job: *kv_disk_cache.DiskTier.PointJob, into: *const Into, ids: []const u32) !void {
     try d.endPoint(job, target_cache, model.stateStream(m));
-    try model.restoreEnd(m, job.pos, ids, into.counts[0..snapshotLayers(m)]);
+    try dsv41_snapshot.restoreEnd(m, job.pos, ids, into.counts[0..snapshotLayers(m)]);
 }
 
 /// Entry `idx`'s point at `pos` read whole into `m`'s state, which then stands at it.
@@ -781,7 +782,7 @@ pub fn seatRequest(self: *pc.HotPrefixCache, m: *dsv41_model.Model, r: *dsv41_mo
 /// Seat `i`'s record goes when the state it describes is gone (`state`: what the seat's conversation holds now): a
 /// tick that failed freed that state, and the record's points still share its point slots' arrays, which no line
 /// bills. Such a record can serve and flush nothing.
-pub fn dropOrphanRecord(self: *pc.HotPrefixCache, i: usize, state: ?*const model.State) void {
+pub fn dropOrphanRecord(self: *pc.HotPrefixCache, i: usize, state: ?*const store.State) void {
     const live = &Adapter.livesOf(self).recs[i];
     if (state) |st| {
         if (st.n > 0 and live.ready and live.state_id == st.id) return;
@@ -1139,7 +1140,7 @@ test "dsv41 Live.preparePointSlot preserves rollback anchor when open and writeT
     live.open = true;
     live.base = 100;
     for (0..live_point_cap) |i| {
-        const slots = try a.alloc(model.Slot, 0);
+        const slots = try a.alloc(store.Slot, 0);
         try live.points.append(a, .{ .pos = 100 + i * 100, .slots = slots });
     }
     const next_slots = try live.preparePointSlot(a, 0, 100 + @as(usize, live_point_cap) * 100);

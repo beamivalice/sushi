@@ -12,6 +12,7 @@ const kv_disk_cache = @import("../kv_disk_cache.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const model = @import("../model.zig");
 const hy4_model = @import("hy4_model.zig");
+const hy4_kv = @import("hy4_kv.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const log = @import("../log.zig");
 const live_points = @import("../live_points.zig");
@@ -30,7 +31,7 @@ const Ctrl = prefix_controller.Controller(Bridge, Adapter);
 
 pub const State = *hy4_model.Model;
 
-const Point = [hy4_model.Model.point_arrays]?mlx.mlx_array;
+const Point = [hy4_kv.point_arrays]?mlx.mlx_array;
 /// A point rides `per_layer` snapshot entries a layer, each two of its arrays (`Model.point_fields` by index, null for
 /// the placeholder): the latent and rope rows, the scales and biases, the pooled keys, the open group. An entry's arrays
 /// grow at one rate, which the SSD tier's split reads (`rowDivisors`).
@@ -66,7 +67,7 @@ pub const record_point_cap = prefix_controller.default_live_point_cap;
 pub const ram_tier_max_bytes: u64 = 250_000_000;
 
 pub const Live = struct {
-    points: std.ArrayList(hy4_model.Model.Point) = .empty,
+    points: std.ArrayList(hy4_kv.Point) = .empty,
     tokens: std.ArrayList(u32) = .empty,
     /// What the record's rows were computed under: the next turn is held to it (`rollbackLive`).
     has_tools: bool = false,
@@ -113,13 +114,13 @@ pub const Live = struct {
         return live_points.anyUnflushed(self.points.items, disk);
     }
 
-    fn releasePoint(m: State, p: *hy4_model.Model.Point) void {
+    fn releasePoint(m: State, p: *hy4_kv.Point) void {
         m.releasePoint(p);
     }
 
     /// Lets go of the points deeper than `pos`: a rollback to `pos` writes over their rows.
     fn dropPointsPast(self: *Live, pos: usize, m: State) void {
-        prefix_controller.dropPointsPast(hy4_model.Model.Point, &self.points, pos, m, releasePoint);
+        prefix_controller.dropPointsPast(hy4_kv.Point, &self.points, pos, m, releasePoint);
     }
 
     /// The request over `m` finished with `tokens`, run under `has_tools` and the media stamp: its points join the
@@ -141,7 +142,7 @@ pub const Live = struct {
             return m.dropLive();
         };
         r.live_points.clearRetainingCapacity();
-        prefix_controller.trimOldestToCap(hy4_model.Model.Point, &self.points, record_point_cap, m, releasePoint);
+        prefix_controller.trimOldestToCap(hy4_kv.Point, &self.points, record_point_cap, m, releasePoint);
         self.tokens.clearRetainingCapacity();
         self.tokens.appendSlice(gpa, tokens) catch return self.clear(m);
         self.media_chain.clearRetainingCapacity();
@@ -164,7 +165,7 @@ pub const Live = struct {
 
     /// What of the record's state serves a request with no read: its position, and the point to roll back to (null:
     /// the state continues as it stands).
-    pub const Serve = struct { pos: usize, point: ?*const hy4_model.Model.Point };
+    pub const Serve = struct { pos: usize, point: ?*const hy4_kv.Point };
 
     fn servesIdx(self: *const Live, r: *const hy4_model.Request, want: kv_quant.KVQuantConfig, prompt: []const u32, has_tools: bool, media_cap: usize) ?prefix_controller.LiveMatch {
         const tokens = self.tokens.items;
@@ -248,7 +249,7 @@ pub const Held = struct {
     }
 
     /// A point's arrays, in `Model.capturePoint`'s layout.
-    pub fn addPoint(self: *Held, arrays: []const [hy4_model.Model.point_arrays]?mlx.mlx_array) !void {
+    pub fn addPoint(self: *Held, arrays: []const [hy4_kv.point_arrays]?mlx.mlx_array) !void {
         for (arrays) |row| for (row) |maybe| if (maybe) |a| try self.take(a, true);
     }
 
@@ -261,22 +262,7 @@ pub const Held = struct {
     }
 
     pub fn addRequest(self: *Held, r: *const hy4_model.Request, layers: usize) !void {
-        var arrays: [hy4_model.max_state_arrays]mlx.mlx_array = undefined;
-        for (r.state[0..layers]) |*st| for (hy4_model.stateArrays(st, &arrays)) |a| try self.take(a, true);
-        if (r.last_hidden) |h| try self.take(h, true);
-        if (r.hidden_fixed) |h| try self.take(h, true);
-        for (r.last_picks[0..layers]) |pk| if (pk) |p| {
-            try self.take(p.rows, true);
-            try self.take(p.keep, true);
-        };
-        for (r.picks_fixed[0..layers]) |pf| for (pf) |b| if (b) |a| try self.take(a, true);
-        for (r.picks_rows[0..layers]) |pf| for (pf) |b| if (b) |a| try self.take(a, true);
-        for (r.key_journal[0..layers]) |b| if (b) |a| try self.take(a, true);
-        if (r.rows_streams) |h| try self.take(h, true);
-        try self.addPoint(r.mark_fixed[0..layers]);
-        if (r.mark_hidden) |h| try self.take(h, true);
-        for (r.logits_fixed) |b| if (b) |a| try self.take(a, true);
-        try self.addPoints(r, layers);
+        try r.countHeld(self.gpa, &self.seen, &self.bytes, layers);
     }
 
     /// The request's state (with a drafter's handover, picks and mark blocks) and the `Points` slots.
@@ -286,12 +272,7 @@ pub const Held = struct {
 };
 
 pub fn requestHeldBytes(r: *const hy4_model.Request) u64 {
-    const gpa = r.gpa orelse return 0;
-    const layers: usize = if (r.model) |m| m.config.layers else @import("hy4_config.zig").max_layers;
-    var held: Held = .{ .gpa = gpa };
-    defer held.deinit();
-    held.addRequest(r, layers) catch |err| log.err("[hy4-prefix] the request's held bytes are short: {s}\n", .{@errorName(err)});
-    return held.bytes;
+    return r.residentBytes();
 }
 
 /// What the model's `Points` slots hold past its state, each buffer once (the RAM tier, which `ram_tier_max_bytes`
@@ -300,8 +281,8 @@ pub fn pointsHeldBytes(m: State) !u64 {
     const r = m.reqConst();
     var held: Held = .{ .gpa = m.gpa };
     defer held.deinit();
-    var arrays: [hy4_model.max_state_arrays]mlx.mlx_array = undefined;
-    for (r.state[0..m.config.layers]) |*st| for (hy4_model.stateArrays(st, &arrays)) |a| try held.take(a, false);
+    var arrays: [hy4_kv.max_state_arrays]mlx.mlx_array = undefined;
+    for (r.state[0..m.config.layers]) |*st| for (hy4_kv.stateArrays(st, &arrays)) |a| try held.take(a, false);
     try held.addPoints(r, m.config.layers);
     return held.bytes;
 }
@@ -470,7 +451,7 @@ pub fn flushLive(hc: *pc.HotPrefixCache, m: State, why: []const u8) void {
 const FlushCtx = struct {
     m: State,
 
-    pub fn capture(self: FlushCtx, allocator: std.mem.Allocator, p: *const hy4_model.Model.Point) !ssm_cache.SSMCheckpoint {
+    pub fn capture(self: FlushCtx, allocator: std.mem.Allocator, p: *const hy4_kv.Point) !ssm_cache.SSMCheckpoint {
         return captureLive(allocator, self.m, p);
     }
 
@@ -526,7 +507,7 @@ pub fn capture(allocator: std.mem.Allocator, m: State, pos: usize) !ssm_cache.SS
 
 /// The live point `p` as the stored point `capture` took there: its small state and views of the state's rows below it,
 /// which are the point's own while the record stands on the state.
-fn captureLive(allocator: std.mem.Allocator, m: State, p: *const hy4_model.Model.Point) !ssm_cache.SSMCheckpoint {
+fn captureLive(allocator: std.mem.Allocator, m: State, p: *const hy4_kv.Point) !ssm_cache.SSMCheckpoint {
     const points = try allocator.alloc(Point, m.config.layers);
     defer allocator.free(points);
     try m.pointArrays(p, points);
@@ -662,7 +643,7 @@ pub fn rowDivisors(allocator: std.mem.Allocator, c: *const @import("hy4_config.z
 /// Where a point's arrays land in the request's state, and the rows each took.
 const Into = struct {
     m: State,
-    rows: [@import("hy4_config.zig").max_layers][hy4_model.Model.point_arrays]usize = @splat(@splat(0)),
+    rows: [@import("hy4_config.zig").max_layers][hy4_kv.point_arrays]usize = @splat(@splat(0)),
     /// What the state refused: the reader's own error may name only the read.
     failed: ?anyerror = null,
 
@@ -819,7 +800,7 @@ const Adapter = struct {
     }
 
     pub fn markWrittenOnDisk(live: *Live, m: State, disk: *kv_disk_cache.DiskTier, id: u64) void {
-        for ([_][]hy4_model.Model.Point{ live.points.items, m.req().live_points.items }) |list| live_points.markOnDisk(list, disk, id);
+        for ([_][]hy4_kv.Point{ live.points.items, m.req().live_points.items }) |list| live_points.markOnDisk(list, disk, id);
     }
 
     pub fn logWriteThrough(prompt_len: usize, _: live_points.Stage, w: prefix_controller.WrittenResult) void {
@@ -970,7 +951,7 @@ test "hy4 prefix: the held bytes count each store once, two stores a dry recordi
     try mlx.check(mlx.mlx_array_set(&shared, a));
     var held: Held = .{ .gpa = std.testing.allocator };
     defer held.deinit();
-    const row: [hy4_model.Model.point_arrays]?mlx.mlx_array = .{ a, b, shared, null, null, null };
+    const row: [hy4_kv.point_arrays]?mlx.mlx_array = .{ a, b, shared, null, null, null };
     try held.addPoint(&.{row});
     try std.testing.expectEqual(2 * pool_class.poolBytes(64 * 64 * 4), held.bytes);
 

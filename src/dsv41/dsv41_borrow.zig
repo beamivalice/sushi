@@ -15,6 +15,7 @@ const Config = cfg_mod.Config;
 const cooler_side = @import("../cooler_side.zig");
 const Mem = @import("../bills_refusal.zig").Mem;
 const dsv41_model = @import("dsv41_model.zig");
+const dsv41_forward = @import("dsv41_forward.zig");
 
 /// The live headroom (`bills.headroomNow`), installed by the server. Unset (tests, `sushi kld`), nothing is ever released.
 pub var headroom_fn: ?*const fn (*const ModelConfig) Headroom = null;
@@ -170,7 +171,7 @@ pub const Lease = struct {
     /// The forward's request; null for one that carries none (the warm, a tool's run).
     request: ?*const dsv41_model.Request = null,
     /// A joined forward's rows.
-    rows: []const dsv41_model.Seg = &.{},
+    rows: []const dsv41_forward.Seg = &.{},
 
     /// Whether this decode-width forward reads released pools back; the lessee's ends its lease.
     fn readsBack(self: Lease) bool {

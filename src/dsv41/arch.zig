@@ -227,7 +227,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     return @import("dsv41_pipelines.zig").scopeKey(config);
 }
 
-fn linRateTag(l: @import("dsv41_model.zig").Lin) u64 {
+fn linRateTag(l: @import("dsv41_weights.zig").Lin) u64 {
     if (l.stq) |q| {
         const sh = mlx.getShape(q.p.trellis);
         return if (sh.len > 0) 2 + @as(u64, @intCast(sh[sh.len - 1])) else 2;
@@ -257,7 +257,7 @@ fn archWarmMarker(
     d.addInt("embed group", @intCast(@max(m.embed.group, 0)));
     d.addInt("head lin", linRateTag(m.head));
     for (m.layers) |*ly| {
-        for ([_]@import("dsv41_model.zig").Lin{
+        for ([_]@import("dsv41_weights.zig").Lin{
             ly.wq_a,      ly.wq_b,      ly.wkv,       ly.wo_a,      ly.wo_b,
             ly.shared[0], ly.shared[1], ly.shared[2],
         }) |l| d.addInt("trunk lin", linRateTag(l));

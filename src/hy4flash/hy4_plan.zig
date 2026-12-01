@@ -10,6 +10,7 @@ const plan = @import("../tensor/plan/plan_api.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
 const log = @import("../log.zig");
 const hy4_model = @import("hy4_model.zig");
+const hy4_joined = @import("hy4_joined.zig");
 const hy4_config = @import("hy4_config.zig");
 const hy4_hc = @import("hy4_hc.zig");
 const fwd = @import("hy4_forward.zig");
@@ -173,7 +174,7 @@ fn recordJoined(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, f
     var reqs: [max_rows]hy4_model.Request = undefined;
     var made: usize = 0;
     defer for (reqs[0..made]) |*r| r.deinit();
-    var segs: [max_rows]Model.Seg = undefined;
+    var segs: [max_rows]hy4_joined.Seg = undefined;
     var ids: [max_rows]u32 = undefined;
     m.reset();
     defer m.reset();
@@ -205,7 +206,7 @@ fn recordJoined(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, f
         defer scope.end();
         spreadIds(&m.config, ids[0..n], ids_kind);
         for (0..n) |i| segs[i] = .{ .request = &reqs[i], .id = ids[i] };
-        const joined = try m.extendRows(segs[0..n]);
+        const joined = try hy4_joined.extendRows(m, segs[0..n]);
         _ = mlx.mlx_array_free(joined);
     }
     return rec.end() catch |e| {
@@ -238,7 +239,7 @@ fn recordJoinedGroups(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: us
     var made: usize = 0;
     defer for (reqs[0..made]) |*r| r.deinit();
     var ids: [max_rows][max_rows]u32 = undefined;
-    var groups: [max_rows]Model.Group = undefined;
+    var groups: [max_rows]hy4_joined.Group = undefined;
     m.reset();
     defer m.reset();
     {
@@ -274,10 +275,10 @@ fn recordJoinedGroups(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: us
             spreadIds(&m.config, ids[i][0..w], ids_kind);
             groups[i] = .{ .request = &reqs[i], .ids = ids[i][0..w] };
         }
-        const joined = try m.extendGroups(groups[0..n]);
+        const joined = try hy4_joined.extendGroups(m, groups[0..n]);
         var start: usize = 0;
         for (groups[0..n], 0..) |g, i| {
-            const v = try hy4_model.writeGroupBlock(g.request, joined, @intCast(start), @intCast(start + probe.groups[i]), m.logits_rows, m.s);
+            const v = try hy4_joined.writeGroupBlock(g.request, joined, @intCast(start), @intCast(start + probe.groups[i]), m.logits_rows, m.s);
             _ = mlx.mlx_array_free(v);
             start += probe.groups[i];
         }
@@ -961,7 +962,7 @@ pub fn runDraftBatch(
     try narrow.finish();
 }
 
-pub fn beginJoined(m: *Model, segs: []const Model.Seg) !ArenaHost.NarrowGuard {
+pub fn beginJoined(m: *Model, segs: []const hy4_joined.Seg) !ArenaHost.NarrowGuard {
     const p = m.plans orelse return error.Hy4ModelMissing;
     for (segs) |sg| if (!std.meta.eql(sg.request.kv, p.kv)) {
         log.err("[plan] a joined tick's request holds a kv the load's plans do not: refused, never served in the wide region\n", .{});
@@ -975,7 +976,7 @@ pub fn beginJoined(m: *Model, segs: []const Model.Seg) !ArenaHost.NarrowGuard {
     return p.host.beginNarrow();
 }
 
-pub fn endJoined(guard: *ArenaHost.NarrowGuard, segs: []const Model.Seg) !void {
+pub fn endJoined(guard: *ArenaHost.NarrowGuard, segs: []const hy4_joined.Seg) !void {
     guard.finish() catch |e| {
         for (segs) |sg| sg.request.reset();
         return e;
@@ -1080,7 +1081,7 @@ pub fn groupDraftWidth(drafts: usize, joined: usize, slots: usize) usize {
     return @min(share, @min(max_w -| 1, by_batch));
 }
 
-pub fn beginJoinedGroups(m: *Model, groups: []const Model.Group) !ArenaHost.NarrowGuard {
+pub fn beginJoinedGroups(m: *Model, groups: []const hy4_joined.Group) !ArenaHost.NarrowGuard {
     const p = m.plans orelse return error.Hy4ModelMissing;
     var total_rows: usize = 0;
     for (groups) |g| {
@@ -1111,7 +1112,7 @@ pub fn joinedGroupProbeSlots(joined: usize, out: *[joined_rows_max]usize) []usiz
     return out[0..n];
 }
 
-pub fn endJoinedGroups(guard: *ArenaHost.NarrowGuard, groups: []const Model.Group) !void {
+pub fn endJoinedGroups(guard: *ArenaHost.NarrowGuard, groups: []const hy4_joined.Group) !void {
     guard.finish() catch |e| {
         for (groups) |g| g.request.reset();
         return e;

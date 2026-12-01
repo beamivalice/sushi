@@ -1696,7 +1696,7 @@ test "hy4 prefix: the points a long prefill and its live record keep hold their 
         h.* = try prefix.pointsHeldBytes(m);
         const points = live.points.items.len + m.req().live_points.items.len;
         errdefer std.debug.print("[hy4-points] {d} points at {d} hold {d} B; a point is billed {d} B\n", .{ points, len, h.*, B.pointBytes(&t.config, 8) });
-        try testing.expectEqual(prefix.record_point_cap + hy4_model.Model.live_point_cap, points);
+        try testing.expectEqual(prefix.record_point_cap + @import("hy4_kv.zig").live_point_cap, points);
         try testing.expect(h.* <= points * B.pointBytes(&t.config, 8));
     }
     try testing.expectEqual(held[0], held[1]);
@@ -1734,9 +1734,10 @@ test "hy4 bill: the state a prefill leaves holds exactly its arrays' bytes, whic
         mlx.engine.close();
         mlx.engine.trim();
         const held = (mlx.engine.poolTotal() - mlx.engine.poolFree()) -| in_use0;
-        var arrays: [hy4_model.max_state_arrays]Arr = undefined;
+        const hy4_kv = @import("hy4_kv.zig");
+        var arrays: [hy4_kv.max_state_arrays]Arr = undefined;
         var own: u64 = 0;
-        for (m.req().state[0..t.config.layers]) |*st| for (hy4_model.stateArrays(st, &arrays)) |arr| {
+        for (m.req().state[0..t.config.layers]) |*st| for (hy4_kv.stateArrays(st, &arrays)) |arr| {
             own += @import("../tensor/pool_class.zig").poolBytes(@intCast(@import("../ssm_cache.zig").arrayBytes(arr)));
         };
         const state_billed = B.stateBytes(&t.config, kv, len);
@@ -1758,8 +1759,9 @@ test "hy4 bill: the state a prefill leaves holds exactly its arrays' bytes, whic
 /// reads it.
 fn lazyStateArrays(m: anytype, layers: usize) usize {
     var lazy: usize = 0;
-    var arrays: [@import("hy4_model.zig").max_state_arrays]Arr = undefined;
-    for (m.req().state[0..layers]) |*st| for (@import("hy4_model.zig").stateArrays(st, &arrays)) |arr| {
+    const hy4_kv = @import("hy4_kv.zig");
+    var arrays: [hy4_kv.max_state_arrays]Arr = undefined;
+    for (m.req().state[0..layers]) |*st| for (hy4_kv.stateArrays(st, &arrays)) |arr| {
         var avail = false;
         _ = mlx._mlx_array_is_available(&avail, arr);
         if (!avail) lazy += 1;

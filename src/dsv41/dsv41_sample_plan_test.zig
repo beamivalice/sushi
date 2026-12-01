@@ -12,6 +12,7 @@ const generate = @import("../generate.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const dsv41_model = @import("dsv41_model.zig");
+const dsv41_forward = @import("dsv41_forward.zig");
 const dsv41_store = @import("dsv41_store.zig");
 const dsv41_contract = @import("dsv41_contract.zig");
 const dsv41_plan = @import("dsv41_plan.zig");
@@ -260,7 +261,7 @@ test "dsv41 sample plan: multi-slot batched verdicts run as ONE narrow execution
         };
         var slots: [cfg_mod.ring_slack]scheduler.Slot = undefined;
         var batch: [cfg_mod.ring_slack]*scheduler.Slot = undefined;
-        var segs: [cfg_mod.ring_slack]dsv41_model.Seg = undefined;
+        var segs: [cfg_mod.ring_slack]dsv41_forward.Seg = undefined;
         var verify_idx: [cfg_mod.ring_slack]usize = undefined;
         var row_off: usize = 0;
         for (cs.cuts[0..cs.n], 0..) |cut, si| {
@@ -356,7 +357,7 @@ test "dsv41 sample plan: batched verdict error before run.end cleans LazyVerdict
     };
     var slots: [3]scheduler.Slot = undefined;
     var batch: [3]*scheduler.Slot = undefined;
-    var segs: [3]dsv41_model.Seg = undefined;
+    var segs: [3]dsv41_forward.Seg = undefined;
     const verify_idx = [_]usize{ 0, 1, 2 };
     const ids = [_]u32{ 1, 2 };
     for (0..3) |si| {

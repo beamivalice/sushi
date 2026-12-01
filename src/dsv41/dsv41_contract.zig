@@ -5,6 +5,9 @@ const mlx = @import("../mlx.zig");
 const model_mod = @import("../model.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 const dsv41_model = @import("dsv41_model.zig");
+const dsv41_forward = @import("dsv41_forward.zig");
+const dsv41_store = @import("dsv41_store.zig");
+const dsv41_model_test = @import("dsv41_model_test.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const prefill_job = @import("../prefill_job.zig");
@@ -76,12 +79,12 @@ pub fn storeGrows() u64 {
     return @import("dsv41_store.zig").store_grows;
 }
 
-fn rowStoresOf(st: *const dsv41_model.State) RowStores {
+fn rowStoresOf(st: *const dsv41_store.State) RowStores {
     var out: RowStores = .{ .n = st.n };
     for (st.layers, 0..) |*ls, li| {
         if (ls.comp) |r| out.rows[li] = @intCast(r.cap);
-        for ([_]?dsv41_model.Rows{ ls.comp, ls.idx_k }) |rows| if (rows) |r| {
-            out.bytes[li] += pool_class.poolBytes(dsv41_model.arrayBytes(r.buf.array)) + pool_class.poolBytes(dsv41_model.arrayBytes(r.sbuf.array));
+        for ([_]?dsv41_store.Rows{ ls.comp, ls.idx_k }) |rows| if (rows) |r| {
+            out.bytes[li] += pool_class.poolBytes(dsv41_store.arrayBytes(r.buf.array)) + pool_class.poolBytes(dsv41_store.arrayBytes(r.sbuf.array));
         };
     }
     return out;
@@ -127,34 +130,34 @@ pub fn unboundChunks(a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, chunk:
     }
 }
 
-fn stateFixedRings(st: *const dsv41_model.State) u64 {
+fn stateFixedRings(st: *const dsv41_store.State) u64 {
     var rings: u64 = 0;
     for (st.layers) |*ls| {
-        rings += pool_class.poolBytes(dsv41_model.arrayBytes(ls.win.buf.array));
-        if (ls.pend_kv_buf) |b| rings += pool_class.poolBytes(dsv41_model.arrayBytes(b));
-        if (ls.pend_gate_buf) |b| rings += pool_class.poolBytes(dsv41_model.arrayBytes(b));
+        rings += pool_class.poolBytes(dsv41_store.arrayBytes(ls.win.buf.array));
+        if (ls.pend_kv_buf) |b| rings += pool_class.poolBytes(dsv41_store.arrayBytes(b));
+        if (ls.pend_gate_buf) |b| rings += pool_class.poolBytes(dsv41_store.arrayBytes(b));
     }
-    for (st.ds) |*r| rings += pool_class.poolBytes(dsv41_model.arrayBytes(r.buf.array));
+    for (st.ds) |*r| rings += pool_class.poolBytes(dsv41_store.arrayBytes(r.buf.array));
     for (st.verify_pend_kv[0..st.layers.len]) |opt| if (opt) |b| {
-        rings += pool_class.poolBytes(dsv41_model.arrayBytes(b));
+        rings += pool_class.poolBytes(dsv41_store.arrayBytes(b));
     };
     for (st.verify_pend_gate[0..st.layers.len]) |opt| if (opt) |b| {
-        rings += pool_class.poolBytes(dsv41_model.arrayBytes(b));
+        rings += pool_class.poolBytes(dsv41_store.arrayBytes(b));
     };
-    if (st.verify_mh) |b| rings += pool_class.poolBytes(dsv41_model.arrayBytes(b));
+    if (st.verify_mh) |b| rings += pool_class.poolBytes(dsv41_store.arrayBytes(b));
     if (st.spec_undo.win.cap > 0) {
-        rings += pool_class.poolBytes(dsv41_model.arrayBytes(st.spec_undo.win.buf.array));
+        rings += pool_class.poolBytes(dsv41_store.arrayBytes(st.spec_undo.win.buf.array));
         for ([_]?mlx.mlx_array{ st.spec_undo.pend_kv_buf, st.spec_undo.pend_gate_buf, st.spec_undo.verify_kv_buf, st.spec_undo.verify_gate_buf }) |opt| if (opt) |b| {
-            rings += pool_class.poolBytes(dsv41_model.arrayBytes(b));
+            rings += pool_class.poolBytes(dsv41_store.arrayBytes(b));
         };
     }
     if (st.points) |pts| {
         for (pts.slots[0..pts.cap]) |*slot| {
             for (slot.layers[0..st.layers.len]) |row| for (row) |opt| if (opt) |b| {
-                rings += pool_class.poolBytes(dsv41_model.arrayBytes(b));
+                rings += pool_class.poolBytes(dsv41_store.arrayBytes(b));
             };
             for (slot.ds[0..st.ds.len]) |opt| if (opt) |b| {
-                rings += pool_class.poolBytes(dsv41_model.arrayBytes(b));
+                rings += pool_class.poolBytes(dsv41_store.arrayBytes(b));
             };
         }
     }
@@ -291,11 +294,11 @@ pub fn groupPlanTicks() usize {
 
 /// The fixture's prompt ids (allocated with `a`), read before any load.
 pub fn prompt(a: std.mem.Allocator, dir: []const u8) ![]u32 {
-    var fx = try dsv41_model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     var sc = @import("dsv41_scope.zig").Scope.plain(a, mlx.gpuStream());
     defer sc.deinit();
-    return dsv41_model.tokens(&sc, &fx);
+    return dsv41_model_test.tokens(&sc, &fx);
 }
 
 /// The weights of a Cooler load held outside an owned region: zero when every weight is mapped or built in one. The
@@ -385,7 +388,7 @@ pub fn greedyRows(a: std.mem.Allocator, xfm: *Trunk, prompts: []const []const u3
         try argmaxRows(xfm, logits, next[i .. i + 1]);
         try out[i].append(a, next[i]);
     }
-    const segs = try a.alloc(dsv41_model.Seg, k);
+    const segs = try a.alloc(dsv41_forward.Seg, k);
     defer a.free(segs);
     const views = if (m.plans != null) try a.alloc(mlx.mlx_array, k) else null;
     defer if (views) |vs| a.free(vs);

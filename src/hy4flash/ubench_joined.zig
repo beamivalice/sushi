@@ -154,7 +154,7 @@ const SeededPool = struct {
     reach: usize,
     count: usize = 0,
     reqs: [max_cap]hy4_model.Request = undefined,
-    pts: [max_cap]hy4_model.Model.Point = undefined,
+    pts: [max_cap]@import("hy4_kv.zig").Point = undefined,
 
     fn init(m: *hy4_model.Model, n_reqs: usize, kv: usize, reach: usize) !SeededPool {
         var pool: SeededPool = .{ .m = m, .kv = kv, .reach = reach };
@@ -231,14 +231,15 @@ fn forwardShape(m: *hy4_model.Model, reqs: []hy4_model.Request, ids: []const u32
     defer scope.end();
     if (m.experts) |e| e.beginForward();
     defer if (m.experts) |e| e.finishForward(total);
+    const hy4_joined = @import("hy4_joined.zig");
     if (width == 1) {
-        var segs: [max_cap]hy4_model.Model.Seg = undefined;
+        var segs: [max_cap]hy4_joined.Seg = undefined;
         for (0..n_reqs) |i| segs[i] = .{ .request = &reqs[i], .id = ids[i] };
-        return m.extendRows(segs[0..n_reqs]);
+        return hy4_joined.extendRows(m, segs[0..n_reqs]);
     }
-    var groups: [max_cap]hy4_model.Model.Group = undefined;
+    var groups: [max_cap]hy4_joined.Group = undefined;
     for (0..n_reqs) |i| groups[i] = .{ .request = &reqs[i], .ids = ids[i * width ..][0..width] };
-    return m.extendGroups(groups[0..n_reqs]);
+    return hy4_joined.extendGroups(m, groups[0..n_reqs]);
 }
 
 fn fillStepIds(prng: *std.Random.DefaultPrng, vocab: u32, buf: []u32) void {

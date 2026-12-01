@@ -5,6 +5,7 @@ const model_mod = @import("../model.zig");
 const trunk = @import("../trunk.zig");
 const arch_state = @import("../arch/arch_state.zig");
 const hy4_model = @import("hy4_model.zig");
+const hy4_kv = @import("hy4_kv.zig");
 const hy4_dfly = @import("hy4_dfly.zig");
 const group_spec_policy = @import("../group_spec_policy.zig");
 
@@ -29,7 +30,7 @@ pub const State = struct {
     /// A DFly2 round's open verify: the state before the block and the block's ids (`hy4_drafter`).
     verify: ?Verify = null,
     /// The prefill meter's mark (`SUSHI_PREFILL_UBENCH_KV`), each timed chunk rolled back to it.
-    ubench_mark: ?hy4_model.Model.Mark = null,
+    ubench_mark: ?hy4_kv.Mark = null,
     own_run: ?hy4_model.Model.Lent = null,
     /// Per-model grouped decode cost/gate/calibration state (`group_spec_policy`).
     group_sched: group_spec_policy.GroupSchedState = .{},

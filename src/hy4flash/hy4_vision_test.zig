@@ -364,7 +364,7 @@ test "hy4 vision: after warmKernels an image prompt's prefill makes no pipeline 
     const prompt = ids[0 .. ids_f.len - 4];
     var text: [64]u32 = undefined;
     for (prompt, text[0..prompt.len]) |t, *d| d.* = if (t == f.config.image_id) 7 else t;
-    try m.warmKernels();
+    try @import("hy4_warm.zig").warmKernels(m);
     _ = try o.own(try m.forwardSpliced(text[0..prompt.len], null, .last));
     m.reset();
     var n_img: c_int = 0;

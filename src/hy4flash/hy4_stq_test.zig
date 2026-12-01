@@ -881,7 +881,7 @@ test "hy4 stq: after warmKernels a GPU embedding gather of any block count, in a
     const m = try @import("hy4_model.zig").Model.initWith(a, p.config, &p.stq, es, .{ .dir = p.stq_dir, .quant = p.quant });
     defer m.deinit();
     const g = m.embed_gpu orelse return error.TestUnexpectedResult;
-    try m.warmKernels();
+    try @import("hy4_warm.zig").warmKernels(m);
     // One id a block, so a gather of n ids decodes n blocks: one launch group and past it.
     var ids: [72]u32 = undefined;
     for (&ids, 0..) |*id, b| id.* = @intCast(b * 128 + b % 128);
@@ -960,7 +960,7 @@ test "hy4 stq: after warmKernels the head of a joined tick of any width the load
     defer m.deinit();
     // The widest tick the load joins, as the plan's record declares it.
     m.logits_rows = fwd.joinedRowsMax();
-    try m.warmKernels();
+    try @import("hy4_warm.zig").warmKernels(m);
     var o: Ops = .{ .s = es };
     defer o.deinit();
     const hc: c_int = @intCast(p.config.hc_mult);
@@ -1284,11 +1284,11 @@ fn appendRaw(a: std.mem.Allocator, o: *Ops, list: *std.ArrayList(u8), arr: Arr) 
 /// Every byte of the request's state and handover a round leaves: the point's arrays, the history, the hidden row and
 /// each layer's picks.
 fn appendRoundState(a: std.mem.Allocator, o: *Ops, m: *@import("hy4_model.zig").Model, list: *std.ArrayList(u8)) !void {
-    const hy4_model = @import("hy4_model.zig");
-    var arrays: [hy4_config.max_layers][hy4_model.Model.point_arrays]?Arr = undefined;
+    const hy4_kv = @import("hy4_kv.zig");
+    var arrays: [hy4_config.max_layers][hy4_kv.point_arrays]?Arr = undefined;
     const n = m.config.layers;
     try m.capturePoint(arrays[0..n]);
-    defer hy4_model.Model.freeArrays(arrays[0..n]);
+    defer hy4_kv.freeArrays(arrays[0..n]);
     n_segs = 0;
     for (arrays[0..n], 0..) |row, l| for (row, 0..) |maybe, f| if (maybe) |arr| {
         markSeg(list, l, f);
@@ -2646,7 +2646,7 @@ test "hy4 rows: a load at BF16 KV warms its joined ticks, both attention arms, a
     defer m.deinit();
     m.serves_requests = false;
     // The joined arm is the rows' choice: their KV, never the model's own request's (8-bit by default).
-    try m.warmJoined(4, .dense);
+    try @import("hy4_warm.zig").warmJoined(m, 4, .dense);
 }
 
 test "hy4 rows: a joined two-row decode finishes W_o once a layer, not once a row (HY4_STQ_TINY)" {
@@ -2702,10 +2702,11 @@ test "hy4 rows: a joined two-row decode finishes W_o once a layer, not once a ro
         _ = mlx.mlx_array_free(try m.forwardReadout(&.{ids[positions[i]]}, .last));
     }
     const row_wise = hy4_stq.finished_launches - s0;
-    var row_segs: [2]hy4_model.Model.Seg = undefined;
+    const hy4_joined = @import("hy4_joined.zig");
+    var row_segs: [2]hy4_joined.Seg = undefined;
     for (0..n) |i| row_segs[i] = .{ .request = &joined[i], .id = ids[positions[i]] };
     const j0 = hy4_stq.finished_launches;
-    _ = mlx.mlx_array_free(try m.extendRows(row_segs[0..n]));
+    _ = mlx.mlx_array_free(try hy4_joined.extendRows(m, row_segs[0..n]));
     const layer_wise = hy4_stq.finished_launches - j0;
     try testing.expect(row_wise > 0);
     try testing.expectEqual(row_wise / 2, layer_wise);
@@ -2787,15 +2788,16 @@ test "hy4 rows: N requests at different positions, each row's logits and end sta
                 _ = mlx.mlx_array_free(lg);
             }
         }
-        var row_segs: [16]hy4_model.Model.Seg = undefined;
+        const hy4_joined = @import("hy4_joined.zig");
+        var row_segs: [16]hy4_joined.Seg = undefined;
         for (0..n) |i| row_segs[i] = .{ .request = &joined[i], .id = ids[positions[i]] };
-        const j1 = try m.extendRows(row_segs[0..n]);
+        const j1 = try hy4_joined.extendRows(m, row_segs[0..n]);
         const b1 = try copyF32Bytes(a, j1);
         defer a.free(b1);
         _ = mlx.mlx_array_free(j1);
         for (0..n) |i| try testing.expectEqualSlices(u8, s1[i], b1[i * vb ..][0..vb]);
         for (0..n) |i| row_segs[i] = .{ .request = &joined[i], .id = ids[positions[i] + 1] };
-        const j2 = try m.extendRows(row_segs[0..n]);
+        const j2 = try hy4_joined.extendRows(m, row_segs[0..n]);
         const b2 = try copyF32Bytes(a, j2);
         defer a.free(b2);
         _ = mlx.mlx_array_free(j2);
@@ -2817,10 +2819,11 @@ fn joinedTick(a: std.mem.Allocator, m: *@import("hy4_model.zig").Model, ids: []c
         defer lent.end();
         _ = mlx.mlx_array_free(try m.forwardReadout(ids[0..p], .none));
     }
-    var tick: [16]hy4_model.Model.Seg = undefined;
+    const hy4_joined = @import("hy4_joined.zig");
+    var tick: [16]hy4_joined.Seg = undefined;
     for (positions, 0..) |p, i| tick[i] = .{ .request = &reqs[i], .id = ids[p] };
     const d0 = mlx.engine.stats().dispatches;
-    const j = try m.extendRows(tick[0..n]);
+    const j = try hy4_joined.extendRows(m, tick[0..n]);
     defer _ = mlx.mlx_array_free(j);
     try mlx.check(mlx.mlx_array_eval(j));
     const d = mlx.engine.stats().dispatches - d0;
@@ -2934,9 +2937,10 @@ test "hy4 rows: groups of 1 to 8 rows at different positions, to a 16-row join, 
             want[i] = try copyF32Bytes(a, lg);
             wc = i + 1;
         }
-        var groups: [3]hy4_model.Model.Group = undefined;
+        const hy4_joined = @import("hy4_joined.zig");
+        var groups: [3]hy4_joined.Group = undefined;
         for (0..n) |i| groups[i] = .{ .request = &joined[i], .ids = ids[starts[i]..][0..widths[i]] };
-        const all = try m.extendGroups(groups[0..n]);
+        const all = try hy4_joined.extendGroups(m, groups[0..n]);
         defer _ = mlx.mlx_array_free(all);
         const joined_bytes = try copyF32Bytes(a, all);
         defer a.free(joined_bytes);
@@ -3606,9 +3610,10 @@ test "hy4 rows: a joined tick leaves each drafting request the hidden its solo o
         want[i] = try copyF32Bytes(a, solo[i].last_hidden orelse return error.Hy4DflyNoHandover);
         wc += 1;
     }
-    var row_segs: [2]hy4_model.Model.Seg = undefined;
+    const hy4_joined = @import("hy4_joined.zig");
+    var row_segs: [2]hy4_joined.Seg = undefined;
     for (0..n) |i| row_segs[i] = .{ .request = &joined[i], .id = ids[positions[i]] };
-    _ = mlx.mlx_array_free(try m.extendRows(row_segs[0..n]));
+    _ = mlx.mlx_array_free(try hy4_joined.extendRows(m, row_segs[0..n]));
     for (0..n) |i| {
         const got = try copyF32Bytes(a, joined[i].last_hidden orelse return error.Hy4DflyNoHandover);
         defer a.free(got);

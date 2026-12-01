@@ -144,7 +144,7 @@ const Prefill = struct {
     p: usize,
     reach: usize,
     hidden: bool,
-    mark: ?*?@import("hy4_model.zig").Model.Mark = null,
+    mark: ?*?@import("hy4_kv.zig").Mark = null,
     fn go(self: @This(), m: anytype) !void {
         if (self.mark) |mk| if (mk.*) |*held| {
             m.dropMark(held);
@@ -223,7 +223,7 @@ fn quietOn(prof: hy4_held.Profile) !bool {
     for ([_]usize{ 2, 3, 4, 6, 8 }) |w| {
         var verify: Phase = .{};
         defer verify.deinit();
-        var mark: ?@import("hy4_model.zig").Model.Mark = null;
+        var mark: ?@import("hy4_kv.zig").Mark = null;
         defer if (mark) |*mk| m.dropMark(mk);
         for ([_]usize{ 1, 7, 16, 21 }) |p| try verify.probe(m, .{ .site = 2, .key = w }, Prefill{ .ids = ids, .p = p, .reach = reach, .hidden = hidden, .mark = &mark }, Rows{ .ids = ids, .p = p, .w = w });
         try verify.quiet();
@@ -997,7 +997,7 @@ test "hy4 plan: a request's state is reserved at its own reach: a smaller reach 
     }
     try m.probeWide();
     const g = m.config.indexer.group;
-    const div = @import("hy4_model.zig").rows_grow_div;
+    const div = @import("hy4_kv.zig").rows_grow_div;
     // A request that reached 200 rows, then the next turn, in place, reaching 24: its stores are the bill's for 24.
     try (Prefill{ .ids = ids, .p = 10, .reach = 200, .hidden = false }).go(m);
     try m.reserveFor(24);
@@ -1664,7 +1664,7 @@ test "hy4 plan: a joined tick whose request's kv is not the plans' is refused by
     r0.kv = p.kv;
     r1.kv = p.kv;
     r1.kv.scheme = if (p.kv.scheme == .off) .affine else .off;
-    const segs = [_]hy4_model_mod.Model.Seg{ .{ .request = &r0, .id = 0 }, .{ .request = &r1, .id = 0 } };
+    const segs = [_]@import("hy4_joined.zig").Seg{ .{ .request = &r0, .id = 0 }, .{ .request = &r1, .id = 0 } };
     try testing.expectError(error.Hy4JoinedKvUnplanned, hy4_plan.beginJoined(m, &segs));
 }
 
@@ -1782,7 +1782,7 @@ test "hy4 plan: a joined tick wider than the book's joined width is refused by n
     var reqs: [5]hy4_model_mod.Request = undefined;
     var made: usize = 0;
     defer for (reqs[0..made]) |*r| r.deinit();
-    var segs: [5]hy4_model_mod.Model.Seg = undefined;
+    var segs: [5]@import("hy4_joined.zig").Seg = undefined;
     for (&reqs, &segs, 0..) |*r, *sg, i| {
         r.* = try hy4_model_mod.Request.init(a, 0);
         made = i + 1;

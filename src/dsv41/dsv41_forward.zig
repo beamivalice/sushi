@@ -1,0 +1,1227 @@
+//! DeepSeek-V4.1-Flash multi-request joined forwards (`extendRows`), lazy decode start (`extendLazy`),
+//! and DSpark speculative drafting and verification (`draft`, `draftBatch`, `verify`, `finishVerify`,
+//! `finishVerifyJoined`).
+//!
+//! Tier-3 orchestrator of the `src/dsv41/` model split: imports `dsv41_model.zig` and lower leaves;
+//! never imported by `dsv41_weights`, `dsv41_mla`, `dsv41_moe`, `dsv41_model`, or `dsv41_snapshot`,
+//! and never imports `dsv41_warm`, `dsv41_borrow`, or `dsv41_plan`.
+const std = @import("std");
+const mlx = @import("../mlx.zig");
+const cfg_mod = @import("dsv41_config.zig");
+const sc_mod = @import("dsv41_scope.zig");
+const kernels = @import("dsv41_kernels.zig");
+const engram = @import("dsv41_engram.zig");
+const exl3 = @import("sushi_exl3");
+const transient_peak = @import("../transient_peak.zig");
+const store_mod = @import("dsv41_store.zig");
+const plan_api = @import("../tensor/plan/plan_api.zig");
+const tp = @import("../tp.zig");
+const w_mod = @import("dsv41_weights.zig");
+const mla = @import("dsv41_mla.zig");
+const moe_mod = @import("dsv41_moe.zig");
+const dsv41_model = @import("dsv41_model.zig");
+
+const A = sc_mod.A;
+const Scope = sc_mod.Scope;
+const none = sc_mod.none;
+const dim = sc_mod.dim;
+const ci = sc_mod.ci;
+const evalAll = sc_mod.evalAll;
+
+const State = store_mod.State;
+const Verify = store_mod.Verify;
+const SPAN = w_mod.SPAN;
+const NARROW_ROWS = w_mod.NARROW_ROWS;
+const Shared = w_mod.Shared;
+const Unresolved = w_mod.Unresolved;
+const Undo = w_mod.Undo;
+const Want = w_mod.Want;
+const AttnSeg = mla.AttnSeg;
+const Model = dsv41_model.Model;
+const Request = dsv41_model.Request;
+const Pass = dsv41_model.Pass;
+const VisionRows = dsv41_model.VisionRows;
+
+/// One request in a joined forward: its own state, and the ids it steps by.
+pub const Seg = struct { request: *Request, ids: []const u32 };
+
+/// Advances each request of `segs` by its `ids` (1 row for plain decode, or `1..ring_slack` rows for grouped DSpark
+/// verify) in one forward, and returns the logits of every row (f32 `[sum(sg.ids.len), vocab]` in `segs` order; the
+/// caller frees). Each request keeps its own pass and attention state; a layer joins all rows for every projection and
+/// routed MoE. A row is its request's solo step/verify bit for bit (`serves_rows`).
+pub fn extendRows(m: *Model, segs: []const Seg) !A {
+    const n = segs.len;
+    const cap = m.servedJoinedRows();
+    if (n == 0 or n > cap) return error.Dsv41RowsWidth;
+    var total_rows: usize = 0;
+    for (segs, 0..) |sg, i| {
+        if (sg.ids.len == 0 or sg.ids.len > cfg_mod.ring_slack) return error.Dsv41RowsWidth;
+        total_rows += sg.ids.len;
+        if (sg.request.state == null) return error.Dsv41NoLiveState;
+        for (segs[0..i]) |other| if (other.request == sg.request) return error.Dsv41RowsSameRequest;
+    }
+    if (total_rows == 0 or total_rows > cap) return error.Dsv41RowsWidth;
+    const gpa = m.gpa;
+    errdefer m.dropAhead();
+    transient_peak.begin();
+    defer transient_peak.end(.decode, total_rows, null);
+    const passes = try gpa.alloc(Pass, n);
+    defer gpa.free(passes);
+    var begun: usize = 0;
+    defer for (passes[0..begun]) |*p| p.deinit(gpa);
+    for (segs, passes, 0..) |sg, *p, i| {
+        const st = &sg.request.state.?;
+        p.* = try dsv41_model.beginPassWith(m, st, sg.ids, st.n, SPAN, null);
+        p.sh.slot = @intCast(i);
+        p.targets_fixed = false;
+        begun += 1;
+    }
+    var joined = try Shared.init(gpa, 1);
+    defer joined.deinit(gpa);
+    var rows: JoinedRows = .{};
+    defer rows.deinit();
+    prefetchJoinedEngram(m, passes, &rows, total_rows);
+    for (0..m.cfg.layers) |li| try passLayerRows(m, passes, &joined, li, &rows, total_rows);
+    _ = try settleLastRows(m, &rows);
+    // One vocabulary projection and one wait for every joined row; a tap, trace or profile keeps each pass's own head.
+    if (m.head.stq != null and m.tap == null and m.trace == null and m.profile == null and w_mod.width_probe == null) {
+        var sc = m.scope();
+        defer sc.deinit();
+        if (!try commitMainJoined(&sc, m, passes)) {
+            for (passes) |*p| try dsv41_model.advancePass(m, p);
+        }
+        const local = try dsv41_model.projectHead(&sc, m, rows.x, rows.pre);
+        const out = if (m.vocabSharded()) try mla.allGatherVocab(&sc, local, m.head_plan.?) else local;
+        if (m.defer_head) {
+            try w_mod.submit(out);
+            m.heads_deferred += 1;
+            w_mod.reportReads(total_rows);
+        } else {
+            try dsv41_model.waitHead(m, out, total_rows);
+        }
+        return sc.out(out);
+    }
+    try rows.split(m, passes);
+    const heads = try gpa.alloc(A, n);
+    defer gpa.free(heads);
+    var made: usize = 0;
+    defer for (heads[0..made]) |h| {
+        _ = mlx.mlx_array_free(h);
+    };
+    for (passes, heads) |*p, *h| {
+        h.* = try dsv41_model.finishPass(m, p, if (p.ids.len > 1) .all else .last);
+        made += 1;
+    }
+    var sc = m.scope();
+    defer sc.deinit();
+    const out = sc.out(try sc.concat(heads, 0));
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_array_eval(out));
+    return out;
+}
+
+/// Test seam: true splits a joined forward's rows at every layer, as it did before `layerTakesOwnInput`.
+pub var split_every_layer: bool = false;
+
+/// Whether layer `li` reads or writes a request's own rows before its block: its Engram rows or the tap.
+/// DSpark targets are captured directly from joined `x` without splitting/concatting rows.
+pub fn layerTakesOwnInput(m: *const Model, li: usize) bool {
+    return split_every_layer or m.tap != null or m.cfg.engram.layerAt(li) != null;
+}
+
+/// Captures DSpark target `mean(x, axis=1)` directly from joined `x` `[L, hc, dim]` into each pass's `p.targets[t]`,
+/// avoiding per-layer `rows.split` + `concat` on target layers.
+fn captureJoinedTargets(sc: *Scope, m: *const Model, ps: []Pass, segs: []const AttnSeg, li: usize, x: A, ev: *std.ArrayList(A)) !void {
+    const c = &m.cfg;
+    const ti: usize = for (c.dspark.targets[0..c.dspark.n_targets], 0..) |tl, t| {
+        if (tl == li) break t;
+    } else return;
+    var any = false;
+    for (ps) |*p| if (p.st.ds.len > 0) {
+        any = true;
+        break;
+    };
+    if (!any) return;
+    const mean_all = try sc.astype(try sc.mean(try sc.astype(x, .float32), 1, false), m.act);
+    if (m.activePassFixed()) |pf| if (dim(mean_all, 0) <= NARROW_ROWS and pf.targets[ti] != null) {
+        // Free prior per-pass views first so `pf.targets[ti]` keeps refcount 1 during `storeFixed` (including arm1 rollback),
+        // keeping all returned slices external instead of exporting `mean_all` out of `arm0`/`retry_f`.
+        for (ps) |*p| if (p.targets[ti].ctx != null) {
+            _ = mlx.mlx_array_free(p.targets[ti]);
+            p.targets[ti] = none;
+        };
+        const fixed_all = try store_mod.storeFixed(&pf.targets[ti], mean_all, pf.target_cap, sc.s);
+        defer _ = mlx.mlx_array_free(fixed_all);
+        for (ps, segs) |*p, sg| if (p.st.ds.len > 0) {
+            p.targets[ti] = sc.out(try sc.slice(fixed_all, 0, sg.row, sg.row + sg.rows));
+            if (!mlx.engine.isStream(m.s)) try ev.append(m.gpa, p.targets[ti]);
+        };
+        return;
+    };
+    for (ps, segs) |*p, sg| if (p.st.ds.len > 0) {
+        if (p.targets[ti].ctx != null) _ = mlx.mlx_array_free(p.targets[ti]);
+        p.targets[ti] = sc.out(try sc.slice(mean_all, 0, sg.row, sg.row + sg.rows));
+        if (!mlx.engine.isStream(m.s)) try ev.append(m.gpa, p.targets[ti]);
+    };
+}
+
+/// A joined forward's rows between layers: every request's rows in one array, split per request (`Pass.x`, `Pass.cpre`)
+/// only before a layer that takes a request's own input and after the last.
+const JoinedRows = struct {
+    x: A = none,
+    pre: A = none,
+    unresolved: ?Unresolved = null,
+    rollbacks: usize = 0,
+    x_turn: u1 = 0,
+    cpre_turn: u1 = 0,
+    unres_turn: u1 = 0,
+    engram_pf: ?*engram.Prefetch = null,
+    engram_rows: [cfg_mod.max_engram]A = @splat(none),
+
+    fn deinitArrays(self: *JoinedRows) void {
+        if (self.x.ctx != null) _ = mlx.mlx_array_free(self.x);
+        if (self.pre.ctx != null) _ = mlx.mlx_array_free(self.pre);
+        self.x = none;
+        self.pre = none;
+    }
+
+    fn deinit(self: *JoinedRows) void {
+        self.deinitArrays();
+        if (self.unresolved) |*u| u.deinit();
+        self.unresolved = null;
+        if (self.engram_pf) |pf| pf.finish();
+        self.engram_pf = null;
+        for (&self.engram_rows) |*r| if (r.ctx != null) {
+            _ = mlx.mlx_array_free(r.*);
+            r.* = none;
+        };
+    }
+
+    /// Each request's rows back into its pass, owned there.
+    fn split(self: *JoinedRows, m: *Model, ps: []Pass) !void {
+        var sc = m.scope();
+        defer sc.deinit();
+        var row: usize = 0;
+        for (ps) |*p| {
+            const r1 = row + p.ids.len;
+            p.x = sc.out(try sc.contiguous(try sc.slice(self.x, 0, row, r1)));
+            p.cpre = sc.out(try sc.contiguous(try sc.slice(self.pre, 0, row, r1)));
+            row = r1;
+        }
+        self.deinitArrays();
+    }
+};
+
+/// Starts a background `engram.Prefetch` on `m.engram_pool` for all joined rows before layer 0 whenever any joined
+/// Engram row misses `RowCache`, hiding SSD reads behind layer 0 (for layer 1) and layers 0..13 (for layer 14).
+fn prefetchJoinedEngram(m: *Model, ps: []const Pass, rows: *JoinedRows, total_rows: usize) void {
+    if (plan_api.session.mode == .dry) return;
+    const hs = &(m.hash orelse return);
+    if (m.engrams.len == 0 or !m.decode_engram_ahead or ps.len <= 1 or split_every_layer or
+        m.tap != null or m.profile != null or total_rows == 0 or total_rows > NARROW_ROWS) return;
+    for (m.engrams) |*e| if (e.wkv.stq == null) return;
+    const cols = hs.cols();
+    const n_layers = hs.n_layers;
+    if (n_layers != m.engrams.len or cols > engram.MAX_COLS) return;
+    var all_ids_buf: [NARROW_ROWS * cfg_mod.max_engram * engram.MAX_COLS]u32 = undefined;
+    const all_ids = all_ids_buf[0 .. total_rows * n_layers * cols];
+    var off: usize = 0;
+    for (ps) |p| {
+        @memcpy(all_ids[off..][0..p.rows.len], p.rows);
+        off += p.rows.len;
+    }
+    var mine_buf: [NARROW_ROWS * engram.MAX_COLS]u32 = undefined;
+    var all_cached = true;
+    for (m.engrams, 0..) |*e, ei| {
+        const cache = e.table.cache orelse {
+            all_cached = false;
+            break;
+        };
+        const mine = mine_buf[0 .. total_rows * cols];
+        for (0..total_rows) |t| @memcpy(mine[t * cols ..][0..cols], all_ids[(t * n_layers + ei) * cols ..][0..cols]);
+        if (!cache.hasAll(mine)) {
+            all_cached = false;
+            break;
+        }
+    }
+    if (all_cached) return;
+    var tables: [cfg_mod.max_engram]*const engram.Table = undefined;
+    for (m.engrams, 0..) |*e, i| tables[i] = &e.table;
+    rows.engram_pf = engram.Prefetch.startWithPool(m.engram_pool, m.gpa, tables[0..m.engrams.len], &.{.{ .at = 0, .len = total_rows, .ids = all_ids }}, cols, total_rows) catch null;
+}
+
+/// An Engram layer of a joined forward with an STQ table: every request's ids in one gather and one projection, in
+/// request order, the bytes each request's own lookup gives. Null where a request must take its own input.
+fn joinedEngram(sc: *Scope, m: *Model, ps: []const Pass, rows: *JoinedRows, li: usize, x: A) !?A {
+    const ei = m.cfg.engram.layerAt(li) orelse return null;
+    const e = &m.engrams[ei];
+    if (x.ctx == null or ps.len == 1 or e.wkv.stq == null or split_every_layer or
+        m.tap != null or m.profile != null) return null;
+
+    const cols = m.hash.?.cols();
+    var total_tokens: usize = 0;
+    for (ps) |p| total_tokens += p.ids.len;
+
+    if (rows.engram_rows[ei].ctx == null) {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const t0 = std.Io.Timestamp.now(io, .boot);
+        defer m.engram_wait_ns += @intCast(t0.untilNow(io, .boot).nanoseconds);
+        const rt = w_mod.readStart();
+        defer w_mod.readDone(.engram, rt);
+        const raw_eng = if (plan_api.session.mode == .dry)
+            try e.table.dequantDryAs(sc.a, total_tokens * cols, m.act, m.s)
+        else if (rows.engram_pf) |pf| blk: {
+            const raw = try pf.take(0, ei, 0);
+            defer raw.deinit(m.gpa);
+            break :blk try e.table.dequantAs(raw, total_tokens * cols, m.act, m.s);
+        } else blk: {
+            const ids = try sc.a.alloc(u32, total_tokens * cols);
+            defer sc.a.free(ids);
+            const n_layers = m.hash.?.n_layers;
+            var dst: usize = 0;
+            for (ps) |p| {
+                for (0..p.ids.len) |t| {
+                    @memcpy(ids[dst * cols ..][0..cols], p.rows[(t * n_layers + ei) * cols ..][0..cols]);
+                    dst += 1;
+                }
+            }
+            if (try e.table.tryReadCached(sc.a, ids)) |raw| {
+                defer raw.deinit(sc.a);
+                break :blk try e.table.dequantAs(raw, ids.len, m.act, m.s);
+            }
+            // Hand off the open GPU pass before reading Engram table rows from SSD so GPU work overlaps disk I/O.
+            if (mlx.engine.isStream(m.s)) try mlx.engine.submit();
+            break :blk try e.table.gatherAs(sc.a, ids, m.act, m.s);
+        };
+        if (m.pass_fixed) |pf| if (total_tokens <= NARROW_ROWS and pf.engram_rows[ei] != null) {
+            defer _ = mlx.mlx_array_free(raw_eng);
+            rows.engram_rows[ei] = try store_mod.storeFixed(&pf.engram_rows[ei], raw_eng, pf.engram_cap, m.s);
+        } else {
+            rows.engram_rows[ei] = sc.out(try sc.keep(raw_eng));
+        } else {
+            rows.engram_rows[ei] = sc.out(try sc.keep(raw_eng));
+        }
+    }
+    return try moe_mod.engramApply(sc, m.moeCtx(), e, x, rows.engram_rows[ei]);
+}
+
+/// Whether layer `li` of a joined forward queues its routed chain speculatively from the stream's cache map.
+fn specOnRows(m: *const Model, total_rows: usize, rollbacks: usize, li: usize) bool {
+    if (!m.route_spec or m.sync_layers or total_rows > exl3.kernels.DECODE_ROWS_MAX or moe_mod.specCapReached(rollbacks, m.route_spec_rebuilds, li)) return false;
+    if (m.trace != null or m.profile != null or m.tap != null) return false;
+    const hk = switch (m.experts) {
+        .resident => return false,
+        .hook => |hk| hk,
+    };
+    const sp = hk.spec orelse return false;
+    return sp.can(hk.ctx, li);
+}
+
+/// Settles the joined forward's last unresolved speculative routed layer, if any.
+fn settleLastRows(m: *Model, rows: *JoinedRows) !bool {
+    var u = rows.unresolved orelse return false;
+    rows.unresolved = null;
+    defer u.deinit();
+    w_mod.settle_site = .settle_last;
+    defer w_mod.settle_site = .settle;
+    const exact = try moe_mod.settleRecord(m.moeCtx(), &u) orelse return false;
+    if (m.pass_fixed) |pf| {
+        defer _ = mlx.mlx_array_free(exact);
+        const nxt = rows.x_turn ^ 1;
+        const fx = try store_mod.storeFixed(&pf.x[nxt], exact, pf.x_cap, dsv41_model.stateStream(m));
+        w_mod.freeHandle(&rows.x);
+        rows.x = fx;
+        rows.x_turn = nxt;
+        return true;
+    }
+    if (rows.x.ctx != null) _ = mlx.mlx_array_free(rows.x);
+    rows.x = exact;
+    return true;
+}
+
+/// Layer `li` of a joined forward with overlapped route speculation (`passLayer` over all joined requests): submits
+/// layer `li` before settling layer `li - 1`'s streamed cache map, rolling back every pass's layer-`li` state on miss.
+fn passLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *JoinedRows, total_rows: usize) !void {
+    var on = specOnRows(m, total_rows, rows.rollbacks, li);
+    if (rows.unresolved != null and !on) _ = try settleLastRows(m, rows);
+    var prior = rows.unresolved;
+    rows.unresolved = null;
+    defer if (prior) |*u| u.deinit();
+    var undos: [16]Undo = undefined;
+    var n_undo: usize = 0;
+    defer for (undos[0..n_undo]) |*u| u.deinit();
+    if (prior != null) {
+        for (ps) |*p| {
+            undos[n_undo] = try Undo.take(&m.cfg, p.st, li, p.ids.len, m.s);
+            n_undo += 1;
+        }
+    }
+    joined.spec_on = on;
+    try buildLayerRows(m, ps, joined, li, rows);
+    if (prior == null) return;
+    const u = &prior.?;
+    var exact = try moe_mod.settleRecord(m.moeCtx(), u) orelse return;
+    errdefer if (exact.ctx != null) {
+        _ = mlx.mlx_array_free(exact);
+    };
+    if (rows.unresolved) |*next| next.deinit();
+    rows.unresolved = null;
+    for (undos[0..n_undo]) |*un| try un.restore();
+    for (ps) |*p| p.sh.clearUnpackedAll();
+    rows.deinitArrays();
+    if (m.pass_fixed != null and total_rows <= NARROW_ROWS) {
+        const ex_take = exact;
+        exact = none;
+        try w_mod.adoptFixedStream(m.pass_fixed.?, &rows.x_turn, &rows.cpre_turn, &rows.x, &rows.pre, ex_take, w_mod.handle(u.pre), dsv41_model.stateStream(m));
+    } else {
+        rows.x = exact;
+        exact = none;
+        rows.pre = w_mod.handle(u.pre);
+    }
+    // Release the prior layer's unresolved views before rebuilding `li` so both `pf.unres` slots stay sole.
+    u.deinit();
+    prior = null;
+    rows.rollbacks += 1;
+    try w_mod.submit(rows.x);
+    on = specOnRows(m, total_rows, rows.rollbacks, li);
+    joined.spec_on = on;
+    try buildLayerRows(m, ps, joined, li, rows);
+}
+
+/// Layer `li` of a joined forward: each request's own input, then one block over all rows.
+fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *JoinedRows) !void {
+    const gpa = m.gpa;
+    var sc = m.scope();
+    defer sc.deinit();
+    var ev: std.ArrayList(A) = .empty;
+    defer ev.deinit(gpa);
+    const segs = try gpa.alloc(AttnSeg, ps.len);
+    defer gpa.free(segs);
+    var row: usize = 0;
+    for (ps, segs) |*p, *sg| {
+        sg.* = .{ .st = p.st, .p0 = p.p0, .sh = &p.sh, .span = p.span, .row = row, .rows = p.ids.len };
+        row += p.ids.len;
+    }
+    var x = rows.x;
+    var pre = rows.pre;
+    if (try joinedEngram(&sc, m, ps, rows, li, x)) |written| {
+        x = written;
+        try captureJoinedTargets(&sc, m, ps, segs, li, x, &ev);
+    } else if (x.ctx == null or layerTakesOwnInput(m, li)) {
+        if (x.ctx != null) try rows.split(m, ps);
+        const xs = try gpa.alloc(A, ps.len);
+        defer gpa.free(xs);
+        const pres = try gpa.alloc(A, ps.len);
+        defer gpa.free(pres);
+        for (ps, xs, pres) |*p, *xx, *pp| {
+            try dsv41_model.layerInput(m, p, li, &sc, &ev, false);
+            xx.* = p.x;
+            pp.* = p.cpre;
+        }
+        x = try sc.concat(xs, 0);
+        pre = try sc.concat(pres, 0);
+        for (ps) |*p| {
+            _ = mlx.mlx_array_free(p.x);
+            _ = mlx.mlx_array_free(p.cpre);
+            p.x = none;
+            p.cpre = none;
+        }
+    } else {
+        try captureJoinedTargets(&sc, m, ps, segs, li, x, &ev);
+    }
+    const out = try dsv41_model.block(&sc, m, ps[0].st, li, x, pre, 0, joined, SPAN, null, segs);
+    if (m.pass_fixed != null and dim(out.x, 0) <= NARROW_ROWS) {
+        try w_mod.adoptFixedStream(m.pass_fixed.?, &rows.x_turn, &rows.cpre_turn, &rows.x, &rows.pre, out.x, out.pre, sc.s);
+        rows.unresolved = joined.spec;
+        joined.spec = null;
+        if (rows.unresolved) |*u| try w_mod.adoptFixedUnresolved(m.pass_fixed, &rows.unres_turn, u, sc.s);
+    } else {
+        rows.deinitArrays();
+        rows.x = out.x;
+        rows.pre = out.pre;
+        rows.unresolved = joined.spec;
+        joined.spec = null;
+    }
+    if (rows.unresolved) |u| try ev.append(gpa, u.idx);
+    if (li > 0 and (tp.on() or (li & 3) != 3) and mlx.engine.isStream(m.s) and moe_mod.residentLayer(m.moeCtx(), li) and rows.unresolved == null) return;
+    try ev.append(gpa, rows.x);
+    try ev.append(gpa, rows.pre);
+    for (ps) |*p| {
+        try w_mod.appendStateArrays(gpa, &ev, &p.st.layers[li]);
+        try w_mod.appendVerifyArrays(gpa, &ev, p.st, li);
+    }
+    const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    try w_mod.asyncEval(vec);
+}
+
+/// Whether a decode forward can queue its layer 0 before the host has read its token: that layer reads no Engram rows.
+pub fn lazyStartOk(m: *const Model) bool {
+    return m.lazy_start and m.lazy_head and m.cfg.engram.layerAt(0) == null and m.trace == null and m.profile == null and m.tap == null and !m.sync_layers;
+}
+
+/// `extendAhead` of one token that is still being computed on the GPU: `id` (`[1, 1]` u32, queued by the caller) feeds
+/// the embedding gather, and layer 0 is queued behind it, so the GPU goes from the last head into layer 0 while the host
+/// reads the token for the Engram rows and the layers after. Text only (no image rows, no ahead ids).
+pub fn extendLazy(m: *Model, id: A, host: *[1]u32) !A {
+    errdefer m.dropAhead();
+    const st = try dsv41_model.ensureState(m);
+    transient_peak.begin();
+    defer transient_peak.end(.decode, 1, null);
+    try dsv41_model.flushMain(m, st);
+    const hist0 = st.hist.items.len;
+    errdefer st.hist.shrinkRetainingCapacity(hist0);
+    var pass: Pass = .{ .st = st, .ids = host, .p0 = st.n, .span = SPAN, .rows = &.{}, .x = none, .cpre = none, .sh = try Shared.init(m.gpa, 1) };
+    defer pass.deinit(m.gpa);
+    {
+        var sc = m.scope();
+        defer sc.deinit();
+        pass.x, pass.cpre = try dsv41_model.startStreams(&sc, m, try m.embed.rows(&sc, try sc.reshape(id, &.{1}), m.act), 1);
+    }
+    try dsv41_model.adoptInitialPassFixed(m, &pass);
+    try dsv41_model.passLayer(m, &pass, 0);
+    try mlx.check(mlx.mlx_array_eval(id));
+    host[0] = (mlx.mlx_array_data_uint32(id) orelse return error.InvalidDsv41Input)[0];
+    if (m.hash) |*hs| {
+        const comp = m.compressedId(host[0]);
+        pass.rows = try m.gpa.alloc(u32, hs.n_layers * hs.cols());
+        hs.rows(st.hist.items, &.{comp}, pass.rows);
+        try st.hist.append(m.gpa, comp);
+    }
+    try dsv41_model.prefetchEngram(m, &pass);
+    for (1..m.cfg.layers) |li| try dsv41_model.passLayer(m, &pass, li);
+    m.lazy_starts += 1;
+    const logits = try dsv41_model.finishPass(m, &pass, .last);
+    return logits;
+}
+
+/// Joins `advancePass` + `commitMain` across all non-verify passes of `extendRows` so the ~40 MB `ds.main_proj` and
+/// every stage `wkv` are read once instead of N times. Returns false to fall back to per-pass `advancePass`.
+fn commitMainJoined(sc: *Scope, m: *Model, passes: []Pass) !bool {
+    const ds = &(m.dspark orelse return false);
+    if (passes.len <= 1 or m.trace != null or ds.main_proj.stq == null) return false;
+    const c = &m.cfg;
+    const n_stages = c.n_mtp;
+    for (0..n_stages) |si| if (m.layers[c.layers + si].wkv.stq == null) return false;
+
+    var commit_rows: usize = 0;
+    var commit_passes: usize = 0;
+    for (passes) |*p| {
+        if (p.st.ds.len > 0 and p.st.verify == null) {
+            commit_rows += p.ids.len;
+            commit_passes += 1;
+        }
+    }
+    if (commit_passes <= 1 or commit_rows > m.maxJoinedRows()) return false;
+
+    const parts = try sc.a.alloc(A, commit_passes);
+    defer sc.a.free(parts);
+    var pi: usize = 0;
+    for (passes) |*p| {
+        dsv41_model.reportEngramWait(m, p.ids.len);
+        p.st.n = p.p0 + p.ids.len;
+        if (p.st.ds.len == 0) continue;
+        const main_rows = try sc.concat(p.targets[0..c.dspark.n_targets], -1);
+        if (p.st.verify) |*v| {
+            if (v.mh.ctx != null) _ = mlx.mlx_array_free(v.mh);
+            v.mh = none;
+            if (m.onEngine()) {
+                try store_mod.writeFixed(&p.st.verify_mh, main_rows, &.{ ci(cfg_mod.ring_slack), ci(c.dspark.n_targets * c.dim) }, sc.s);
+                v.mh = try store_mod.headRows(p.st.verify_mh.?, p.ids.len, sc.s);
+            } else {
+                v.mh = sc.out(main_rows);
+            }
+        } else {
+            parts[pi] = main_rows;
+            pi += 1;
+        }
+    }
+    const all_rows = try sc.concat(parts, 0);
+    const main_x = try sc.rms(try ds.main_proj.apply(sc, all_rows), ds.main_norm, c.eps);
+    const fus = dsv41_model.fusedOn(sc, m) and kernels.kvRowFits(c.head_dim);
+    const actx = m.attnCtx();
+    for (0..n_stages) |si| {
+        const ly = &m.layers[c.layers + si];
+        const kv_all = try ly.wkv.apply(sc, main_x);
+        var r0: usize = 0;
+        for (passes) |*p| {
+            if (p.st.ds.len == 0 or p.st.verify != null) continue;
+            const r1 = r0 + p.ids.len;
+            const ring = &p.st.ds[si];
+            const kv_mine = try sc.slice(kv_all, 0, r0, r1);
+            const pos = try w_mod.posArray(sc, p.p0, p.ids.len, 1);
+            if (!(fus and ring.dt == mlx.mlx_array_dtype(kv_mine) and ring.width == c.head_dim and
+                try kernels.kvRowRingInPlace(sc, kv_mine, ly.kv_norm, m.rope_plain.freqs, pos, c.rope_dim, c.eps, m.qat_on, ring.buf.array, ring.cap)))
+            {
+                try ring.write(try mla.windowRow(sc, actx, ly, kv_mine, m.rope_plain.freqs, pos), p.p0, sc.s);
+            }
+            r0 = r1;
+        }
+    }
+    for (passes) |*p| if (p.st.ds.len > 0 and p.st.verify == null) {
+        p.st.main_lazy = !mlx.engine.isStream(sc.s);
+    };
+    return true;
+}
+
+/// A drafted block: `ids[0]` the token the draft started from and `ids[1..]` its `block` picks; with the heads' rows
+/// on the host when asked for (`logits` `[block, vocab]`, the Markov-biased scores each pick came from; `conf`
+/// `[block]`, the confidence head's logit of each).
+pub const Draft = struct {
+    gpa: std.mem.Allocator,
+    ids: []u32,
+    logits: []f32,
+    conf: []f32,
+
+    pub fn deinit(self: *Draft) void {
+        self.gpa.free(self.ids);
+        self.gpa.free(self.logits);
+        self.gpa.free(self.conf);
+    }
+};
+
+/// What `draft` hands back besides the picks: the confidence logits only (serving), or also the biased scores (tests).
+pub const Heads = enum { none, conf, full };
+
+pub fn draft(m: *Model, t1: u32, with_heads: bool) !Draft {
+    return draftHeads(m, t1, if (with_heads) .full else .none);
+}
+
+/// One draft pass for the block `[t1, noise...]` at the positions the request is about to fill: the stages over
+/// the windows of committed main rows, the trunk head over the last stage's norm, then the Markov bigram bias chained
+/// token to token.
+pub fn draftHeads(m: *Model, t1: u32, heads_wanted: Heads) !Draft {
+    return draftMeasured(m, t1, heads_wanted, null, null);
+}
+
+pub fn draftMeasured(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter: ?*@import("../round_meter.zig").RoundMeter) !Draft {
+    const width = @min(m.cfg.dspark.block, limit orelse m.cfg.dspark.block);
+    transient_peak.begin();
+    defer transient_peak.end(.draft, width, null);
+    return draftPass(m, t1, heads_wanted, width, meter);
+}
+
+fn draftPass(m: *Model, t1: u32, heads_wanted: Heads, B: u32, meter: ?*@import("../round_meter.zig").RoundMeter) !Draft {
+    const gpa = m.gpa;
+    const saved_profile = m.profile;
+    m.profile = null;
+    defer m.profile = saved_profile;
+    const with_conf = heads_wanted != .none;
+    const with_heads = heads_wanted == .full;
+    const c = &m.cfg;
+    const st = try dsv41_model.ensureState(m);
+    const n = st.n;
+    const ds = &(m.dspark orelse return error.Dsv41NoDspark);
+    var sc = m.scope();
+    defer sc.deinit();
+    const hc = c.hc_mult;
+    var in: [cfg_mod.max_block]i32 = undefined;
+    for (in[0..B], 0..) |*v, k| v.* = @intCast(if (k == 0) t1 else c.dspark.noise_id);
+    const emb = try m.embed.rows(&sc, try sc.ints(in[0..B], &.{ci(B)}), m.act);
+    var x = try sc.contiguous(try sc.broadcast(try sc.expand(emb, 1), &.{ ci(B), ci(hc), ci(c.dim) }));
+    var pre = try sc.broadcast(try sc.astype(try sc.op2(mlx.mlx_equal, try sc.arange(0, hc), try sc.i(0)), .float32), &.{ ci(B), ci(hc) });
+    var dummy = try Shared.init(gpa, 1);
+    defer dummy.deinit(gpa);
+    const window = @min(c.window, n);
+    for (0..c.n_mtp) |si| {
+        const keys = try st.ds[si].read(&sc, n - window, n);
+        const out = try dsv41_model.block(&sc, m, st, c.layers + si, x, pre, n, &dummy, SPAN, .{ .keys = keys }, &.{});
+        x = try sc.keep(out.x);
+        pre = try sc.keep(out.pre);
+        if (meter) |timing| {
+            if (timing.fence_draft) try evalAll(&.{ x, pre });
+            timing.mark(.stage);
+        }
+    }
+    if (m.skip_head and !m.vocabSharded()) {
+        try evalAll(&.{ x, pre });
+        return .{ .gpa = gpa, .ids = &.{}, .logits = &.{}, .conf = &.{} };
+    }
+    const hout = try w_mod.hcCollapse(&sc, x, pre); // [B, dim]
+    const local_logits = try m.head.apply(&sc, try sc.astype(try sc.rms(hout, ds.norm, c.eps), .float32)); // [B, local_vocab] f32
+    const sharded = m.vocabSharded();
+    const markov_sharded = sharded and dim(ds.markov_head, 0) == m.localVocab();
+    const fused = dsv41_model.fusedOn(&sc, m);
+    const use_packed = sharded and markov_sharded and !with_heads and fused;
+    const logits = if (sharded and !use_packed) try mla.allGatherVocab(&sc, local_logits, m.head_plan.?) else local_logits;
+    const mhead = if (markov_sharded and !use_packed) blk: {
+        const mh_t = try sc.transpose(ds.markov_head, &.{ 1, 0 });
+        const mh_all = try mla.allGatherVocab(&sc, mh_t, m.head_plan.?);
+        break :blk try sc.transpose(mh_all, &.{ 1, 0 });
+    } else ds.markov_head;
+    if (meter) |timing| {
+        if (timing.fence_draft) try evalAll(&.{logits});
+        timing.mark(.head);
+    }
+    var cur = try sc.reshape(try sc.i(@intCast(t1)), &.{1});
+    var picks: [cfg_mod.max_block]A = undefined;
+    var rows: [cfg_mod.max_block]A = undefined;
+    var confs: [cfg_mod.max_block]A = undefined;
+    for (0..B) |k| {
+        if (use_packed) {
+            const step = try kernels.markovStepPack(&sc, logits, ds.markov_head, ds.markov_embed, cur, hout, ds.conf, k, m.vocab_lo);
+            const gathered = try tp.allGather(&sc, step.packed_pair);
+            cur = try kernels.markovPickGlobal(&sc, gathered);
+            if (with_conf) confs[k] = step.conf;
+            picks[k] = cur;
+            continue;
+        }
+        if (fused) {
+            const step = try kernels.markovStepWith(&sc, logits, mhead, ds.markov_embed, cur, hout, ds.conf, k, with_heads);
+            rows[k] = step.row;
+            if (with_conf) confs[k] = step.conf;
+            cur = step.pick;
+            picks[k] = cur;
+            continue;
+        }
+        const me = try sc.astype(try sc.take(ds.markov_embed, cur, 0), .float32); // [1, rank]
+        const row = try sc.add(try sc.slice(logits, 0, k, k + 1), try sc.matmul(me, try sc.t2(try sc.astype(mhead, .float32))));
+        rows[k] = row;
+        if (with_conf) confs[k] = try sc.matmul(try sc.concat(&.{ try sc.slice(try sc.astype(hout, .float32), 0, k, k + 1), me }, -1), try sc.t2(ds.conf));
+        var am = mlx.mlx_array_new();
+        cur = try sc.astype(try sc.reshape(try sc.res(mlx.mlx_argmax_axis(&am, row, -1, false, sc.s), &am), &.{1}), .int32);
+        picks[k] = cur;
+    }
+    const all = try sc.concat(picks[0..B], 0);
+    const heads = if (with_heads) try sc.concat(rows[0..B], 0) else all;
+    const conf = if (with_conf) try sc.reshape(try sc.concat(confs[0..B], 0), &.{ci(B)}) else all;
+    const timed_pick = if (meter) |timing| timing.fence_draft else false;
+    if (meter) |timing| if (!timed_pick) timing.mark(.markov);
+    try evalAll(&.{ all, heads, conf });
+    if (meter) |timing| if (timed_pick) timing.mark(.markov);
+    var out: Draft = .{ .gpa = gpa, .ids = &.{}, .logits = &.{}, .conf = &.{} };
+    errdefer out.deinit();
+    out.ids = try gpa.alloc(u32, B + 1);
+    out.ids[0] = t1;
+    for (try sc_mod.hostResultI32(all, @intCast(c.vocab)), out.ids[1..]) |v, *o| o.* = @intCast(v);
+    out.logits = try gpa.alloc(f32, if (with_heads) B * c.vocab else 0);
+    out.conf = try gpa.alloc(f32, if (with_conf) B else 0);
+    if (with_heads) @memcpy(out.logits, try sc_mod.hostResultF32(heads));
+    if (with_conf) @memcpy(out.conf, try sc_mod.hostResultF32(conf));
+    return out;
+}
+
+/// Batched DSpark draft across `reqs.len` concurrent requests in ONE joined pass through the DSpark stages and ONE
+/// shared `m.head.apply` (reading the ~1.2 GB LM head once instead of N times), with ONE GPU wait for all drafts.
+/// Each request `i` drafts `widths[i]` tokens starting from `t1s[i]` (`sum(widths) <= maxJoinedRows()`).
+pub fn draftBatch(
+    m: *Model,
+    reqs: []const *Request,
+    t1s: []const u32,
+    widths: []const u32,
+    heads_wanted: Heads,
+    out_drafts: []Draft,
+) !void {
+    const n_reqs = reqs.len;
+    if (n_reqs == 0 or t1s.len != n_reqs or widths.len != n_reqs or out_drafts.len != n_reqs) return error.Dsv41RowsWidth;
+    if (n_reqs == 1) {
+        const scope = try dsv41_model.enterForward(m, reqs[0]);
+        defer scope.endForward();
+        out_drafts[0] = try draftMeasured(m, t1s[0], heads_wanted, widths[0], null);
+        return;
+    }
+    const c = &m.cfg;
+    const ds = &(m.dspark orelse return error.Dsv41NoDspark);
+    const cap = m.servedJoinedRows();
+    var total_b: usize = 0;
+    var rows_usize: [16]usize = undefined;
+    if (n_reqs > rows_usize.len) return error.Dsv41RowsWidth;
+    for (reqs, widths, 0..) |req, b, i| {
+        if (b == 0 or b > c.dspark.block) return error.Dsv41RowsWidth;
+        if (req.state == null) return error.Dsv41NoLiveState;
+        rows_usize[i] = b;
+        total_b += b;
+    }
+    if (total_b == 0 or total_b > cap or total_b > 16) return error.Dsv41RowsWidth;
+
+    const gpa = m.gpa;
+    const saved_profile = m.profile;
+    m.profile = null;
+    defer m.profile = saved_profile;
+    const armed = m.arm(.rows);
+    defer armed.end();
+    // Draft batch logits only feed argmax + confidences (verified by the target pass);
+    // at > 8 rows use 1x NAX on lm_head instead of 2x SIMD split + concat.
+    m.rows.lm_head_nax = true;
+    transient_peak.begin();
+    defer transient_peak.end(.draft, total_b, null);
+
+    for (reqs) |req| try dsv41_model.flushMain(m, &req.state.?);
+    const with_conf = heads_wanted != .none;
+    const with_heads = heads_wanted == .full;
+    const hc = c.hc_mult;
+    var sc = m.scope();
+    defer sc.deinit();
+
+    var in_ids: [16]i32 = undefined;
+    var pos_host: [16]i32 = undefined;
+    var off: usize = 0;
+    for (reqs, t1s, widths) |req, t1, b| {
+        const p0 = req.state.?.n;
+        for (0..b) |k| {
+            in_ids[off] = @intCast(if (k == 0) t1 else c.dspark.noise_id);
+            pos_host[off] = @intCast(p0 + k);
+            off += 1;
+        }
+    }
+    const pos_all = try sc.ints(pos_host[0..total_b], &.{ci(total_b)});
+    const emb = try m.embed.rows(&sc, try sc.ints(in_ids[0..total_b], &.{ci(total_b)}), m.act);
+    var x = try sc.contiguous(try sc.broadcast(try sc.expand(emb, 1), &.{ ci(total_b), ci(hc), ci(c.dim) }));
+    var pre = try sc.broadcast(try sc.astype(try sc.op2(mlx.mlx_equal, try sc.arange(0, hc), try sc.i(0)), .float32), &.{ ci(total_b), ci(hc) });
+    var dummy = try Shared.init(gpa, 1);
+    defer dummy.deinit(gpa);
+
+    var stage_keys: [16]A = undefined;
+    for (0..c.n_mtp) |si| {
+        for (reqs, 0..) |req, i| {
+            const st_i = &req.state.?;
+            const win = @min(c.window, st_i.n);
+            stage_keys[i] = try st_i.ds[si].read(&sc, st_i.n - win, st_i.n);
+        }
+        const out = try dsv41_model.block(&sc, m, &reqs[0].state.?, c.layers + si, x, pre, 0, &dummy, SPAN, .{
+            .batch = .{ .keys = stage_keys[0..n_reqs], .rows = rows_usize[0..n_reqs], .pos = pos_all },
+        }, &.{});
+        x = try sc.keep(out.x);
+        pre = try sc.keep(out.pre);
+    }
+
+    if (m.skip_head and !m.vocabSharded()) {
+        try evalAll(&.{ x, pre });
+        return;
+    }
+    const hout = try w_mod.hcCollapse(&sc, x, pre); // [total_b, dim]
+    const local_logits = try m.head.apply(&sc, try sc.astype(try sc.rms(hout, ds.norm, c.eps), .float32)); // [total_b, local_vocab] f32
+    const sharded = m.vocabSharded();
+    const markov_sharded = sharded and dim(ds.markov_head, 0) == m.localVocab();
+    const fused = dsv41_model.fusedOn(&sc, m);
+    const use_packed = sharded and markov_sharded and !with_heads and fused;
+    const logits = if (sharded and !use_packed) try mla.allGatherVocab(&sc, local_logits, m.head_plan.?) else local_logits;
+    const mhead = if (markov_sharded and !use_packed) blk: {
+        const mh_t = try sc.transpose(ds.markov_head, &.{ 1, 0 });
+        const mh_all = try mla.allGatherVocab(&sc, mh_t, m.head_plan.?);
+        break :blk try sc.transpose(mh_all, &.{ 1, 0 });
+    } else ds.markov_head;
+
+    var picks_all: [16]A = undefined;
+    var rows_all: [16]A = undefined;
+    var confs_all: [16]A = undefined;
+    var r0: usize = 0;
+    for (t1s, widths) |t1, b| {
+        const r1 = r0 + b;
+        const lg_i = try sc.slice(logits, 0, r0, r1);
+        const h_i = try sc.slice(hout, 0, r0, r1);
+        var cur = try sc.reshape(try sc.i(@intCast(t1)), &.{1});
+        for (0..b) |k| {
+            if (use_packed) {
+                const step = try kernels.markovStepPack(&sc, lg_i, ds.markov_head, ds.markov_embed, cur, h_i, ds.conf, k, m.vocab_lo);
+                const gathered = try tp.allGather(&sc, step.packed_pair);
+                cur = try kernels.markovPickGlobal(&sc, gathered);
+                if (with_conf) confs_all[r0 + k] = step.conf;
+                picks_all[r0 + k] = cur;
+                continue;
+            }
+            if (fused) {
+                const step = try kernels.markovStepWith(&sc, lg_i, mhead, ds.markov_embed, cur, h_i, ds.conf, k, with_heads);
+                rows_all[r0 + k] = step.row;
+                if (with_conf) confs_all[r0 + k] = step.conf;
+                cur = step.pick;
+                picks_all[r0 + k] = cur;
+            } else {
+                const me = try sc.astype(try sc.take(ds.markov_embed, cur, 0), .float32);
+                const row = try sc.add(try sc.slice(lg_i, 0, k, k + 1), try sc.matmul(me, try sc.t2(try sc.astype(mhead, .float32))));
+                rows_all[r0 + k] = row;
+                if (with_conf) confs_all[r0 + k] = try sc.matmul(try sc.concat(&.{ try sc.slice(try sc.astype(h_i, .float32), 0, k, k + 1), me }, -1), try sc.t2(ds.conf));
+                var am = mlx.mlx_array_new();
+                cur = try sc.astype(try sc.reshape(try sc.res(mlx.mlx_argmax_axis(&am, row, -1, false, sc.s), &am), &.{1}), .int32);
+                picks_all[r0 + k] = cur;
+            }
+        }
+        r0 = r1;
+    }
+    const all_p = try sc.concat(picks_all[0..total_b], 0);
+    const all_h = if (with_heads) try sc.concat(rows_all[0..total_b], 0) else all_p;
+    const all_c = if (with_conf) try sc.reshape(try sc.concat(confs_all[0..total_b], 0), &.{ci(total_b)}) else all_p;
+    try evalAll(&.{ all_p, all_h, all_c });
+
+    const p_host = try sc_mod.hostResultI32(all_p, @intCast(c.vocab));
+    const h_host = if (with_heads) try sc_mod.hostResultF32(all_h) else &[_]f32{};
+    const c_host = if (with_conf) try sc_mod.hostResultF32(all_c) else &[_]f32{};
+
+    var filled: usize = 0;
+    errdefer for (out_drafts[0..filled]) |*d| d.deinit();
+    r0 = 0;
+    for (t1s, widths, out_drafts) |t1, b, *dst| {
+        var d: Draft = .{ .gpa = gpa, .ids = &.{}, .logits = &.{}, .conf = &.{} };
+        errdefer d.deinit();
+        d.ids = try gpa.alloc(u32, b + 1);
+        d.ids[0] = t1;
+        for (p_host[r0 .. r0 + b], d.ids[1..]) |v, *o| o.* = @intCast(v);
+        d.logits = try gpa.alloc(f32, if (with_heads) b * c.vocab else 0);
+        d.conf = try gpa.alloc(f32, if (with_conf) b else 0);
+        if (with_heads) @memcpy(d.logits, h_host[r0 * c.vocab .. (r0 + b) * c.vocab]);
+        if (with_conf) @memcpy(d.conf, c_host[r0 .. r0 + b]);
+        dst.* = d;
+        filled += 1;
+        r0 += b;
+    }
+}
+
+fn initVerify(gpa: std.mem.Allocator, st: *const State, nl: usize, rows: usize) !Verify {
+    const comp_used = try gpa.alloc(usize, nl);
+    errdefer gpa.free(comp_used);
+    const idx_used = try gpa.alloc(usize, nl);
+    errdefer gpa.free(idx_used);
+    const pend_kv = try gpa.alloc(A, nl);
+    errdefer gpa.free(pend_kv);
+    const pend_gate = try gpa.alloc(A, nl);
+    errdefer gpa.free(pend_gate);
+    for (st.layers, 0..) |*ls, li| {
+        comp_used[li] = if (ls.comp) |r| r.used else 0;
+        idx_used[li] = if (ls.idx_k) |r| r.used else 0;
+        pend_kv[li] = none;
+        pend_gate[li] = none;
+    }
+    return .{
+        .n0 = st.n,
+        .rows = rows,
+        .comp_used = comp_used,
+        .idx_used = idx_used,
+        .pend_kv = pend_kv,
+        .pend_gate = pend_gate,
+    };
+}
+
+/// Opens a verify snapshot on `st` before a multi-row verify forward (no-op when `rows <= 1`).
+pub fn beginVerifyState(m: *Model, st: *State, rows: usize) !void {
+    if (st.verify != null) return error.Dsv41VerifyOpen;
+    if (rows <= 1) return;
+    if (rows > cfg_mod.ring_slack or (st.layers.len > 0 and st.layers[0].win.cap < m.cfg.window + rows - 1)) return error.Dsv41VerifyTooWide;
+    st.verify = try initVerify(m.gpa, st, m.cfg.layers, rows);
+}
+
+/// Opens a verify snapshot on `req`'s state before a grouped multi-row `extendRows` (no-op when `rows == 1`).
+pub fn beginVerifyReq(m: *Model, req: *Request, rows: usize) !void {
+    const st = &(req.state orelse return error.Dsv41NoLiveState);
+    return beginVerifyState(m, st, rows);
+}
+
+/// Aborts an open verify snapshot on `req` (on error before `finishVerifyJoined`).
+pub fn dropVerifyReq(req: *Request) void {
+    if (req.state) |*st| st.dropVerify();
+}
+
+/// Rolls back any state mutations written by a failed grouped verify pass back to `v.n0`, then drops the verify
+/// snapshot. Falls back to resetting the request's state if pending-group restoration fails.
+pub fn abortVerifyReq(m: *Model, req: *Request) void {
+    const st = &(req.state orelse return);
+    defer if (req.state) |*cur| cur.dropVerify();
+    const v = &(st.verify orelse return);
+    const restorePending = struct {
+        fn run(mdl: *Model, state: *State, ver: *const Verify) !void {
+            try moe_mod.pipeDrain(mdl.pipeCtx());
+            const c = &mdl.cfg;
+            if (ver.ds_dirty) return error.Dsv41VerifyTooWide;
+            if (state.layers.len > 0 and state.layers[0].win.cap < c.window + ver.rows and ver.n0 >= c.window) {
+                return error.Dsv41VerifyTooWide;
+            }
+            var sc = mdl.scope();
+            defer sc.deinit();
+            const end = ver.n0;
+            for (state.layers, 0..) |*ls, li| {
+                const r = mdl.ratio(li);
+                if (r == 0) continue;
+                if (ls.comp) |*rows| rows.used = ver.comp_used[li];
+                if (ls.idx_k) |*rows| rows.used = ver.idx_used[li];
+                if (r > 1 and ver.pend_kv[li].ctx != null) {
+                    const hi = end % r;
+                    const tail: [2]mlx.mlx_array = if (hi > 0) .{ try sc.slice(ver.pend_kv[li], 0, 0, hi), try sc.slice(ver.pend_gate[li], 0, 0, hi) } else .{ none, none };
+                    if (ls.pend_kv.ctx != null) _ = mlx.mlx_array_free(ls.pend_kv);
+                    if (ls.pend_gate.ctx != null) _ = mlx.mlx_array_free(ls.pend_gate);
+                    ls.pend_kv = none;
+                    ls.pend_gate = none;
+                    if (hi > 0) {
+                        if (mdl.onEngine()) {
+                            try store_mod.writeFixed(&ls.pend_kv_buf, tail[0], &.{ ci(r - 1), ci(c.head_dim) }, sc.s);
+                            try store_mod.writeFixed(&ls.pend_gate_buf, tail[1], &.{ ci(r - 1), ci(c.head_dim) }, sc.s);
+                            ls.pend_kv = try store_mod.headRows(ls.pend_kv_buf.?, hi, sc.s);
+                            ls.pend_gate = store_mod.headRows(ls.pend_gate_buf.?, hi, sc.s) catch |e| {
+                                _ = mlx.mlx_array_free(ls.pend_kv);
+                                ls.pend_kv = none;
+                                return e;
+                            };
+                        } else {
+                            ls.pend_kv = sc.out(tail[0]);
+                            ls.pend_gate = sc.out(tail[1]);
+                        }
+                    }
+                } else if (r > 1) {
+                    const hi = end % r;
+                    if (store_mod.rowsOf(ls.pend_kv) != hi or store_mod.rowsOf(ls.pend_gate) != hi) {
+                        return error.Dsv41VerifyTooWide;
+                    }
+                }
+            }
+            state.n = end;
+            if (state.hist.items.len > end) state.hist.shrinkRetainingCapacity(end);
+        }
+    }.run;
+    restorePending(m, st, v) catch {
+        const lent = dsv41_model.lend(m, req);
+        defer lent.end();
+        dsv41_model.resetState(m);
+    };
+}
+
+/// Cuts back every request's open verify snapshot to `accepteds[i] + 1` rows in O(1), and joins all kept main-row
+/// commits into ONE `ds.main_proj` + stage `wkv` pass (reading the ~40 MB `ds.main_proj` once instead of N times).
+pub fn finishVerifyJoined(m: *Model, reqs: []const *Request, accepteds: []const usize) !void {
+    if (reqs.len != accepteds.len or reqs.len > 16) return error.Dsv41RowsWidth;
+    for (reqs, accepteds) |req, accepted| {
+        const st = &(req.state orelse return error.Dsv41NoLiveState);
+        if (st.verify) |v| {
+            if (accepted + 1 > v.rows) return error.Dsv41VerifyTooWide;
+        } else if (accepted != 0) return error.Dsv41NoVerify;
+    }
+    var finished = false;
+    defer if (finished) for (reqs) |req| if (req.state) |*st| st.dropVerify();
+    const armed = m.arm(.rows);
+    defer armed.end();
+    var sc = m.scope();
+    defer sc.deinit();
+    const c = &m.cfg;
+
+    var kept_mh: [16]A = undefined;
+    var kept_st: [16]*State = undefined;
+    var kept_n0: [16]usize = undefined;
+    var kept_len: [16]usize = undefined;
+    var n_commit: usize = 0;
+    var total_kept: usize = 0;
+
+    for (reqs, accepteds) |req, accepted| {
+        const st = &req.state.?;
+        const v = &(st.verify orelse continue);
+        const keep = accepted + 1;
+        const end = v.n0 + keep;
+        if (keep < v.rows) {
+            for (st.layers, 0..) |*ls, li| {
+                const r = m.ratio(li);
+                if (r == 0) continue;
+                if (ls.comp) |*rows| rows.used = v.comp_used[li] + (end / r - v.n0 / r);
+                if (ls.idx_k) |*rows| rows.used = v.idx_used[li] + (end / r - v.n0 / r);
+                if (r > 1 and v.pend_kv[li].ctx != null) {
+                    const first = v.n0 - v.n0 % r;
+                    const lo = end - end % r - first;
+                    const hi = end - first;
+                    const tail: [2]mlx.mlx_array = if (hi > lo) .{ try sc.slice(v.pend_kv[li], 0, lo, hi), try sc.slice(v.pend_gate[li], 0, lo, hi) } else .{ none, none };
+                    if (ls.pend_kv.ctx != null) _ = mlx.mlx_array_free(ls.pend_kv);
+                    if (ls.pend_gate.ctx != null) _ = mlx.mlx_array_free(ls.pend_gate);
+                    ls.pend_kv = none;
+                    ls.pend_gate = none;
+                    if (hi > lo) {
+                        if (m.onEngine()) {
+                            try store_mod.writeFixed(&ls.pend_kv_buf, tail[0], &.{ ci(r - 1), ci(c.head_dim) }, sc.s);
+                            try store_mod.writeFixed(&ls.pend_gate_buf, tail[1], &.{ ci(r - 1), ci(c.head_dim) }, sc.s);
+                            ls.pend_kv = try store_mod.headRows(ls.pend_kv_buf.?, hi - lo, sc.s);
+                            ls.pend_gate = store_mod.headRows(ls.pend_gate_buf.?, hi - lo, sc.s) catch |e| {
+                                _ = mlx.mlx_array_free(ls.pend_kv);
+                                ls.pend_kv = none;
+                                return e;
+                            };
+                        } else {
+                            ls.pend_kv = sc.out(tail[0]);
+                            ls.pend_gate = sc.out(tail[1]);
+                        }
+                    }
+                }
+            }
+            st.n = end;
+            if (st.hist.items.len > end) st.hist.shrinkRetainingCapacity(end);
+        }
+        if (v.mh.ctx != null) {
+            kept_mh[n_commit] = try sc.slice(v.mh, 0, 0, keep);
+            kept_st[n_commit] = st;
+            kept_n0[n_commit] = v.n0;
+            kept_len[n_commit] = keep;
+            n_commit += 1;
+            total_kept += keep;
+        }
+    }
+
+    if (n_commit == 0) {
+        finished = true;
+        return;
+    }
+    const ds = &(m.dspark orelse {
+        finished = true;
+        return;
+    });
+    var stage_stq = ds.main_proj.stq != null and n_commit > 1 and total_kept <= m.maxJoinedRows() and m.trace == null;
+    if (stage_stq) for (0..c.n_mtp) |si| {
+        if (m.layers[c.layers + si].wkv.stq == null) stage_stq = false;
+    };
+    if (stage_stq) {
+        const all_rows = try sc.concat(kept_mh[0..n_commit], 0);
+        const main_x = try sc.rms(try ds.main_proj.apply(&sc, all_rows), ds.main_norm, c.eps);
+        const fus = dsv41_model.fusedOn(&sc, m) and kernels.kvRowFits(c.head_dim);
+        const actx = m.attnCtx();
+        for (0..c.n_mtp) |si| {
+            const ly = &m.layers[c.layers + si];
+            const kv_all = try ly.wkv.apply(&sc, main_x);
+            var r0: usize = 0;
+            for (0..n_commit) |i| {
+                const r1 = r0 + kept_len[i];
+                const ring = &kept_st[i].ds[si];
+                const kv_mine = try sc.slice(kv_all, 0, r0, r1);
+                const pos = try w_mod.posArray(&sc, kept_n0[i], kept_len[i], 1);
+                if (kept_st[i].verify) |*v| if (kept_n0[i] + kept_len[i] > ring.cap) {
+                    v.ds_dirty = true;
+                };
+                if (!(fus and ring.dt == mlx.mlx_array_dtype(kv_mine) and ring.width == c.head_dim and
+                    try kernels.kvRowRingInPlace(&sc, kv_mine, ly.kv_norm, m.rope_plain.freqs, pos, c.rope_dim, c.eps, m.qat_on, ring.buf.array, ring.cap)))
+                {
+                    try ring.write(try mla.windowRow(&sc, actx, ly, kv_mine, m.rope_plain.freqs, pos), kept_n0[i], sc.s);
+                }
+                r0 = r1;
+            }
+        }
+        for (0..n_commit) |i| kept_st[i].main_lazy = !mlx.engine.isStream(sc.s);
+        finished = true;
+        return;
+    }
+    for (0..n_commit) |i| try dsv41_model.commitMain(&sc, m, kept_st[i], kept_mh[i], kept_n0[i], .lazy);
+    finished = true;
+}
+
+/// Advances the request by `ids` (`[t1, drafts...]`) as a chunk it can give back: the logits of every row (f32
+/// `[L, vocab]`; the caller frees). `finishVerify` keeps a prefix.
+pub fn verify(m: *Model, ids: []const u32) !A {
+    const st = try dsv41_model.ensureState(m);
+    if (st.verify != null) return error.Dsv41VerifyOpen;
+    const armed = m.arm(.verify);
+    defer armed.end();
+    armed.lazyHead(true);
+    if (ids.len == 1) return dsv41_model.extend(m, ids, .all);
+    try beginVerifyState(m, st, ids.len);
+    errdefer st.dropVerify();
+    return dsv41_model.extend(m, ids, .all);
+}
+
+/// Keeps `accepted + 1` of the verify chunk's rows: the positions, the compressed rows and index keys past them, and each
+/// pooling compressor's open group are cut back to the kept rows, and their main rows join the stages' windows.
+pub fn finishVerify(m: *Model, accepted: usize) !void {
+    const st = try dsv41_model.ensureState(m);
+    defer st.dropVerify();
+    // A one-row chunk opens no verify: it keeps its row and had nothing to give back.
+    const v = &(st.verify orelse return if (accepted == 0) {} else error.Dsv41NoVerify);
+    const keep = accepted + 1;
+    if (keep > v.rows) return error.Dsv41VerifyTooWide;
+    var sc = m.scope();
+    defer sc.deinit();
+    const end = v.n0 + keep;
+    if (keep < v.rows) {
+        for (st.layers, 0..) |*ls, li| {
+            const r = m.ratio(li);
+            if (r == 0) continue;
+            if (ls.comp) |*rows| rows.used = v.comp_used[li] + (end / r - v.n0 / r);
+            if (ls.idx_k) |*rows| rows.used = v.idx_used[li] + (end / r - v.n0 / r);
+            if (r > 1 and v.pend_kv[li].ctx != null) {
+                const first = v.n0 - v.n0 % r; // the position of row 0 of the saved open group
+                const lo = end - end % r - first;
+                const hi = end - first;
+                // Slices of the round's evaluated rows, left lazy on MLX or landed into fixed blocks on Cooler.
+                const tail: [2]mlx.mlx_array = if (hi > lo) .{ try sc.slice(v.pend_kv[li], 0, lo, hi), try sc.slice(v.pend_gate[li], 0, lo, hi) } else .{ none, none };
+                if (ls.pend_kv.ctx != null) _ = mlx.mlx_array_free(ls.pend_kv);
+                if (ls.pend_gate.ctx != null) _ = mlx.mlx_array_free(ls.pend_gate);
+                ls.pend_kv = none;
+                ls.pend_gate = none;
+                if (hi > lo) {
+                    if (m.onEngine()) {
+                        try store_mod.writeFixed(&ls.pend_kv_buf, tail[0], &.{ ci(r - 1), ci(m.cfg.head_dim) }, sc.s);
+                        try store_mod.writeFixed(&ls.pend_gate_buf, tail[1], &.{ ci(r - 1), ci(m.cfg.head_dim) }, sc.s);
+                        ls.pend_kv = try store_mod.headRows(ls.pend_kv_buf.?, hi - lo, sc.s);
+                        ls.pend_gate = store_mod.headRows(ls.pend_gate_buf.?, hi - lo, sc.s) catch |e| {
+                            _ = mlx.mlx_array_free(ls.pend_kv);
+                            ls.pend_kv = none;
+                            return e;
+                        };
+                    } else {
+                        ls.pend_kv = sc.out(tail[0]);
+                        ls.pend_gate = sc.out(tail[1]);
+                    }
+                }
+            }
+        }
+        st.n = end;
+        if (st.hist.items.len > end) st.hist.shrinkRetainingCapacity(end);
+    }
+    if (v.mh.ctx != null) try dsv41_model.commitMain(&sc, m, st, try sc.slice(v.mh, 0, 0, keep), v.n0, .lazy);
+}
+
+/// CED beside a pass that runs every layer over every row (a calibration capture): before the decoder's first layer,
+/// the pass's last `window` rows as a pass of their own, which the decoder layers then run after `p` (the compressor
+/// skipped, `p` ran it) and whose `finishPass` gives the CED prefill's last-row logits. Null where `p` does not replay.
+pub fn cedFork(m: *const Model, p: *const Pass, want: Want) !?Pass {
+    const L = p.ids.len;
+    const t = dsv41_model.cedRows(m, p.st, L, want) orelse return null;
+    const gpa = m.gpa;
+    var sc = m.scope();
+    defer sc.deinit();
+    const x = sc.out(try sc.slice(p.x, 0, L - t, L));
+    errdefer _ = mlx.mlx_array_free(x);
+    const pre = sc.out(try sc.slice(p.cpre, 0, L - t, L));
+    errdefer _ = mlx.mlx_array_free(pre);
+    const img = if (p.img.ctx != null) sc.out(try sc.slice(p.img, 0, L - t, L)) else none;
+    errdefer if (img.ctx != null) {
+        _ = mlx.mlx_array_free(img);
+    };
+    try evalAll(if (img.ctx != null) &.{ x, pre, img } else &.{ x, pre });
+    var sh = try Shared.init(gpa, (t + p.span - 1) / p.span);
+    errdefer sh.deinit(gpa);
+    sh.floor = p.p0 + L - t;
+    return .{ .st = p.st, .ids = p.ids[L - t ..], .p0 = p.p0 + L - t, .span = p.span, .rows = try gpa.alloc(u32, 0), .x = x, .cpre = pre, .sh = sh, .img = img };
+}
+
+/// A prompt chunk whose CED decoder tail nothing reads: another chunk wider than the window follows it in the same
+/// prefill. The tail would only fill the decoder's and the DSpark stages' window rings (`window` rows), and the next
+/// chunk's tail overwrites those rows before any query reads one: its band starts at its own first row (`cedReplay`).
+/// So the chunk runs the encoder layers and the split layer's compressor over every row, then stops: no decoder, no
+/// DSpark rows, no head. A caller that takes a restore point at this boundary, or whose next chunk is no wider than the
+/// window, must not use it: the rings it leaves are not the ones the window reads.
+pub fn extendState(m: *Model, ids: []const u32, span: usize, vision: ?VisionRows, ahead: []const u32) !void {
+    const split = m.ced_split orelse return error.Dsv41NoCedSplit;
+    errdefer m.dropAhead();
+    const st = try dsv41_model.ensureState(m);
+    if (st.verify != null or ids.len <= m.cfg.window) return error.Dsv41NoCedSplit;
+    transient_peak.begin();
+    defer transient_peak.end(.prefill_chunk, ids.len, null);
+    var pass = try dsv41_model.beginPassWith(m, st, ids, st.n, span, vision);
+    defer pass.deinit(m.gpa);
+    try dsv41_model.adoptInitialPassFixed(m, &pass);
+    pass.ahead = ahead;
+    try dsv41_model.prefetchEngram(m, &pass);
+    for (0..split) |li| try dsv41_model.passLayer(m, &pass, li);
+    _ = try dsv41_model.settleLast(m, &pass);
+    {
+        var sc = m.scope();
+        defer sc.deinit();
+        try dsv41_model.cedCompress(&sc, m, &pass, split);
+    }
+    var ev: std.ArrayList(A) = .empty;
+    defer ev.deinit(m.gpa);
+    try w_mod.appendStateArrays(m.gpa, &ev, &st.layers[split]);
+    // With resident experts the next chunk keeps the GPU busy behind this one's last layers; its caller drains
+    // (`pipeDrain`) before it reads the state. A streamed expert's next refill must not race a queued reader.
+    if (moe_mod.pipeOn(m.moeCtx(), ids.len) and !moe_mod.streamsExperts(&m.experts)) {
+        try w_mod.submitAll(ev.items);
+    } else {
+        try evalAll(ev.items);
+        try moe_mod.pipeDrain(m.pipeCtx());
+    }
+    dsv41_model.reportEngramWait(m, ids.len);
+    st.n = pass.p0 + ids.len;
+    m.state_only_used += 1;
+    if (w_mod.profFor(m.profile, ids.len)) |pf| {
+        pf.restart();
+        pf.report(ids.len, pass.p0);
+    }
+}

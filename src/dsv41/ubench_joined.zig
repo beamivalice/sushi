@@ -10,6 +10,9 @@ const core = @import("../tensor/core.zig");
 const log = @import("../log.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 const dsv = @import("dsv41_model.zig");
+const dsv_fwd = @import("dsv41_forward.zig");
+const dsv_snap = @import("dsv41_snapshot.zig");
+const dsv_moe = @import("dsv41_moe.zig");
 const store = @import("dsv41_store.zig");
 const serving = @import("dsv41_serving.zig");
 
@@ -129,7 +132,7 @@ const Sample = struct {
     xfm: *Trunk,
     m: *dsv.Model,
     reqs: []dsv.Request,
-    snaps: []const dsv.Slot,
+    snaps: []const store.Slot,
     slot_count: usize,
     dummy_ids: []const u32,
     vocab: u32,
@@ -173,7 +176,7 @@ const Sample = struct {
             rolled = true;
             const sc = try dsv.enterForward(self.m, req);
             defer sc.endForward();
-            try dsv.rollbackState(self.m, self.snaps[i * self.slot_count ..][0..self.slot_count], self.kv, self.dummy_ids);
+            try dsv_snap.rollbackState(self.m, self.snaps[i * self.slot_count ..][0..self.slot_count], self.kv, self.dummy_ids);
         }
         if (rolled) try core.sync();
     }
@@ -182,7 +185,7 @@ const Sample = struct {
         if (self.use_solo_at_one and self.n_reqs == 1 and self.width == 1) {
             return solo(self.xfm, &self.reqs[0], ids[0..1]);
         }
-        var segs: [16]dsv.Seg = undefined;
+        var segs: [16]dsv_fwd.Seg = undefined;
         for (self.reqs[0..self.n_reqs], segs[0..self.n_reqs], 0..) |*req, *sg, i| {
             sg.* = .{ .request = req, .ids = ids[i * self.width ..][0..self.width] };
         }
@@ -378,8 +381,8 @@ fn runRung(
     const steps = run.steps(100);
     if (opts.kv + steps * width + 256 > m.cfg.max_pos) return error.BadOpt;
     const vocab: u32 = @intCast(m.cfg.vocab);
-    const slot_count = dsv.slotCount(m);
-    const snap_buf = try a.alloc(dsv.Slot, n_reqs * slot_count);
+    const slot_count = dsv_snap.slotCount(m);
+    const snap_buf = try a.alloc(store.Slot, n_reqs * slot_count);
     @memset(snap_buf, store.nil_slot);
     const dummy_ids = try a.alloc(u32, opts.kv);
     defer a.free(dummy_ids);
@@ -388,7 +391,7 @@ fn runRung(
     var reqs: [16]dsv.Request = @splat(.{});
     defer for (reqs[0..n_reqs]) |*req| req.deinit();
     defer {
-        for (snap_buf) |*sl| dsv.freeSlot(sl);
+        for (snap_buf) |*sl| dsv_snap.freeSlot(sl);
         a.free(snap_buf);
     }
 
@@ -396,13 +399,13 @@ fn runRung(
         try Sample.seedReq(xfm, vocab, opts.kv, req, i);
         const sc = try dsv.enterForward(m, req);
         defer sc.endForward();
-        try dsv.pipeDrain(m);
+        try dsv_moe.pipeDrain(m.pipeCtx());
         const st = &(req.state orelse return error.Dsv41NoLiveState);
         const out_slots = snap_buf[i * slot_count ..][0..slot_count];
         if (st.points != null) {
             try store.captureFixedSlot(st, &m.cfg, dsv.stateStream(m), out_slots);
         } else {
-            try dsv.captureStateShared(m, out_slots);
+            try dsv_snap.captureStateShared(m, out_slots);
         }
     }
 

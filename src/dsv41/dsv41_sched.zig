@@ -21,6 +21,8 @@ const dsv41_borrow = @import("dsv41_borrow.zig");
 const thought_point = @import("dsv41_thought_point.zig");
 const dsv41_config = @import("dsv41_config.zig");
 const dsv41_model = @import("dsv41_model.zig");
+const dsv41_forward = @import("dsv41_forward.zig");
+const dsv41_snapshot = @import("dsv41_snapshot.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const dsv41_serving = @import("dsv41_serving.zig");
 const log = @import("../log.zig");
@@ -220,7 +222,7 @@ const GroupTraits = struct {
     pub const RowsWidthErr = error.Dsv41RowsWidth;
 
     pub const DraftScope = struct {
-        blocks: [max_rows]dsv41_model.Draft = undefined,
+        blocks: [max_rows]dsv41_forward.Draft = undefined,
         widths: [max_rows]u32 = undefined,
         slot_draft_idx: [max_rows]?usize = @splat(null),
         n_drafting: usize = 0,
@@ -336,7 +338,7 @@ const GroupTraits = struct {
         forwarded: *bool,
     ) !group_sched.PlainForwardRaw {
         const n = reqs.len;
-        var segs: [max_rows]dsv41_model.Seg = undefined;
+        var segs: [max_rows]dsv41_forward.Seg = undefined;
         var ids: [max_rows][1]u32 = undefined;
         for (reqs, next_tokens, 0..) |req, t, i| {
             ids[i] = .{t};
@@ -522,7 +524,7 @@ const GroupTraits = struct {
         views_out: []mlx.mlx_array,
     ) !mlx.mlx_array {
         const n = reqs.len;
-        var segs: [max_rows]dsv41_model.Seg = undefined;
+        var segs: [max_rows]dsv41_forward.Seg = undefined;
         for (0..n) |i| segs[i] = .{ .request = reqs[i], .ids = seg_ids[i] };
         // On the plans each request's rows land in its own logits block (`[1, rows, vocab]`); in the wide region they
         // are views of the one joined array.
@@ -611,7 +613,7 @@ pub fn evalGroupVerdicts(
     xfm: *Trunk,
     batch: []const *Slot,
     views: []const mlx.mlx_array,
-    segs: []const dsv41_model.Seg,
+    segs: []const dsv41_forward.Seg,
     verify_slot_idx: []const usize,
     planned: bool,
     verdicts_out: []@import("dsv41_dspark.zig").Verdict,
@@ -831,7 +833,7 @@ const RestoreHooks = struct {
         return if (dsv41_model.currentState(dsv) catch null) |st| @import("dsv41_store.zig").heldBytes(st) else 0;
     }
     pub fn storesExceed(dsv: *dsv41_model.Model, end: usize) bool {
-        return dsv41_model.storesExceed(dsv, end);
+        return dsv41_snapshot.storesExceed(dsv, end);
     }
     pub fn unbind(dsv: *dsv41_model.Model) void {
         dsv41_model.unbindRows(dsv, null);
@@ -1008,7 +1010,7 @@ test "dsv41 groupForward error unwind resets plain slots even when st.n still eq
     ctx0.arch_ctx.dsv41.request = &req_plain;
     ctx1.arch_ctx.dsv41.request = &req_verify;
     const reqs = [_]*dsv41_model.Request{ &req_plain, &req_verify };
-    try dsv41_model.beginVerifyReq(m, &req_verify, 2);
+    try dsv41_forward.beginVerifyReq(m, &req_verify, 2);
 
     // Simulate extendRows mutating layer state before advancePass updates st.n (so st.n == ctx.cache.step == 5).
     group_rt.unwindGroupForwardOnError(&xfm, m, &.{ &ctx0, &ctx1 }, &reqs, &.{ null, &ctx1 }, true);
@@ -1074,7 +1076,7 @@ test "dsv41 groupForward error unwind resets verifying slots committed before a 
     const reqs = [_]*dsv41_model.Request{ &req_plain, &req_verify };
 
     // Case 1: Error while snapshot is still open -> rolls verifying slot back to n0 == ctx.cache.step.
-    try dsv41_model.beginVerifyReq(m, &req_verify, 3);
+    try dsv41_forward.beginVerifyReq(m, &req_verify, 3);
     req_verify.state.?.n = 8;
     group_rt.unwindGroupForwardOnError(&xfm, m, &.{ &ctx0, &ctx1 }, &reqs, &.{ null, &ctx1 }, true);
     try testing.expect(req_plain.state == null);
@@ -1706,7 +1708,7 @@ test "dsv41 evalGroupVerdicts batches multi-slot verdicts with greedy and seeded
         sl.legacy_gen = g;
     }
     const batch = [_]*Slot{ &slots[0], &slots[1], &slots[2] };
-    const segs = [_]dsv41_model.Seg{
+    const segs = [_]dsv41_forward.Seg{
         .{ .request = undefined, .ids = &id0 },
         .{ .request = undefined, .ids = &id1 },
         .{ .request = undefined, .ids = &id2 },

@@ -1,6 +1,11 @@
 const trunk_mod = @import("../trunk.zig");
 const std = @import("std");
 const dsv41_model = @import("dsv41_model.zig");
+const dsv41_weights = @import("dsv41_weights.zig");
+const dsv41_forward = @import("dsv41_forward.zig");
+const dsv41_snapshot = @import("dsv41_snapshot.zig");
+const dsv41_warm = @import("dsv41_warm.zig");
+const dsv41_store = @import("dsv41_store.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const dsv41_stream = @import("dsv41_stream.zig");
 const kernels = @import("dsv41_kernels.zig");
@@ -114,7 +119,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     try dsv41_model.setAttnNax(mdl, kernels.attn_nax_bar);
     try dsv41_model.setIndexNax(mdl);
     try dsv41_model.setHcMixNax(mdl, kernels.hc_mix_nax_bar);
-    dsv41_model.setReadDiag(diagEnvOn("SUSHI_DSV41_READ_DIAG"));
+    dsv41_weights.setReadDiag(diagEnvOn("SUSHI_DSV41_READ_DIAG"));
     try applyRowsWithSlots(mdl, if (tp_plan != null and config.max_concurrent <= 1) 1 else @import("dsv41_sched.zig").coolerRows(&config).rows, engine.plan.resident, engine.plan.slots_per_layer);
     // With joined rows a conversation's state stays live between its turns, one seat for each request run at once.
     if (mdl.serves_rows) try dsv41_model.setSeats(mdl, config.max_concurrent);
@@ -123,7 +128,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     log.info("[dsv41] prefill pipeline: {d} layers in flight\n", .{mdl.pipe_depth});
     const verify_profile = diagEnvOn("SUSHI_DSV41_VERIFY_PROFILE");
     if (verify_profile or diagEnvOn("SUSHI_DSV41_PREFILL_PROFILE")) {
-        mdl.profile = try allocator.create(dsv41_model.Profile);
+        mdl.profile = try allocator.create(dsv41_weights.Profile);
         mdl.profile.?.* = .init(verify_profile);
     }
     // The trunk's bills price the arms this load serves; `arch_config.adoptLoaded` hands them to the caller's config.
@@ -184,7 +189,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
 
 /// PURE: what a load's warm runs after the model's own forwards. The sampled verdict and the wide chunks are the
 /// engine's, so a manifest stands in for them; the spilled route's prefill chain is MLX's, which no manifest covers.
-pub fn warmAfter(scope: dsv41_model.WarmScope, engine_prefill: bool) struct { sampled_verdict: bool, split: bool, wide: bool } {
+pub fn warmAfter(scope: dsv41_warm.WarmScope, engine_prefill: bool) struct { sampled_verdict: bool, split: bool, wide: bool } {
     // The spilled route's chain on MLX is a prefill chunk's on MLX: a load that prefills on the engine never runs it.
     return .{ .sampled_verdict = scope == .all, .split = !engine_prefill, .wide = scope == .all and engine_prefill };
 }
@@ -192,12 +197,12 @@ pub fn warmAfter(scope: dsv41_model.WarmScope, engine_prefill: bool) struct { sa
 /// The warm of a load: with `.mlx` only the forwards on MLX, the engine's pipelines having come from a manifest. Every
 /// forward of the engine runs under the budget a request's forward has (`dsv41_borrow.enterWarm`), and one the bill does
 /// not cover fails the load.
-pub fn warmAll(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqStream, scope: dsv41_model.WarmScope) !void {
+pub fn warmAll(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqStream, scope: dsv41_warm.WarmScope) !void {
     return warmAllAt(self, mdl, stq, scope, dsv41_config.warm_width);
 }
 
 /// `warmAll` with the widest wide chunk it runs.
-pub fn warmAllAt(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqStream, scope: dsv41_model.WarmScope, width: usize) !void {
+pub fn warmAllAt(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqStream, scope: dsv41_warm.WarmScope, width: usize) !void {
     if (@import("builtin").is_test) @import("../cooler_warm.zig").arch_warm_runs_for_test += 1;
     const on_ledger = mdl.plans != null or self.config.static_ledger != null;
     if (!on_ledger) dsv41_borrow.warm_budget = true;
@@ -212,15 +217,15 @@ pub fn warmAllAt(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqS
     };
 }
 
-fn warmForwards(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqStream, scope: dsv41_model.WarmScope, width: usize) !void {
+fn warmForwards(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqStream, scope: dsv41_warm.WarmScope, width: usize) !void {
     // A warm runs throwaway forwards on the model's own state, whichever request is lent around it.
     const own = dsv41_model.lendOwn(mdl);
     defer own.end();
     const on_ledger = mdl.plans != null or self.config.static_ledger != null;
-    try dsv41_model.warmKernelsFor(mdl, scope);
+    try dsv41_warm.warmKernelsFor(mdl, scope);
     const after = warmAfter(scope, mdl.onEngine());
     if (after.sampled_verdict) {
-        if (!on_ledger) try dsv41_model.warmBudget(mdl, dsv41_config.verify_rows);
+        if (!on_ledger) try dsv41_warm.warmBudget(mdl, dsv41_config.verify_rows);
         try warmSampledVerdict(mdl);
         try warmSerialSampler(mdl);
     }
@@ -235,14 +240,14 @@ fn warmForwards(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqSt
         log.info("[dsv41] wide kernels warmed in {d} ms\n", .{clock.lap() / std.time.ns_per_ms});
         // A prefill that lends decoder pools takes a route no forward over resident pools does (`warmLentRoutes`).
         if (stq) |st| if (st.engine.borrow_from < st.engine.layers.len) {
-            try dsv41_model.warmLentRoutes(mdl);
+            try dsv41_warm.warmLentRoutes(mdl);
             log.info("[dsv41] lent-route kernels made in {d} ms\n", .{clock.lap() / std.time.ns_per_ms});
         };
     }
 }
 
 /// The warm a load runs after its manifest: the forwards on MLX only when the manifest made every engine pipeline.
-pub fn warmScopeOf(made_all: bool) dsv41_model.WarmScope {
+pub fn warmScopeOf(made_all: bool) dsv41_warm.WarmScope {
     return if (made_all) .mlx else .all;
 }
 
@@ -510,7 +515,7 @@ fn startExpertPrefetch(engine: *expert_stream_mod.Engine, mdl: *dsv41_model.Mode
     log.info("[dsv41] expert prefetch on: {d}% of {d:.1} GB/s (probe k2/k4/k8 {d:.1}/{d:.1}/{d:.1} GB/s)\n", .{ pct, probe.max_bps / 1e9, probe.bps[0] / 1e9, probe.bps[1] / 1e9, probe.bps[2] / 1e9 });
 }
 
-/// Whether the chunk's CED decoder tail is read by nothing (`dsv41_model.extendState`): no restore point at its end,
+/// Whether the chunk's CED decoder tail is read by nothing (`dsv41_forward.extendState`): no restore point at its end,
 /// and the next chunk of the loop replays a full window, whose rows overwrite every ring slot a query reads. A next
 /// chunk of `window` rows or fewer is a full pass that reads the rings this chunk's tail would have filled.
 pub fn tailUnread(window: usize, rows: usize, ahead_min_rows: usize, holds_point: bool) bool {
@@ -576,12 +581,12 @@ pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *
     // Where decode runs on the engine every forward does, at a decode width or a prefill's, with image rows or without.
     // On MLX a one-row greedy decode reads its token while layer 0 runs (`extendLazy`).
     const decode_width = m.onEngine();
-    const lazy = !(decode_width and ctx.vision_embeddings == null) and n == 1 and ctx.lazy_logits and ctx.vision_embeddings == null and ctx.ahead_ids.len == 0 and st.verify == null and dsv41_model.lazyStartOk(m);
+    const lazy = !(decode_width and ctx.vision_embeddings == null) and n == 1 and ctx.lazy_logits and ctx.vision_embeddings == null and ctx.ahead_ids.len == 0 and st.verify == null and dsv41_forward.lazyStartOk(m);
     var flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(flat);
     try mlx.check(mlx.mlx_astype(&flat, ids, .uint32, if (decode_width) mlx.engine.stream() else self.s));
     // Queued before any host work, so the token is ready as soon as the head is.
-    if (lazy) try dsv41_model.submit(flat) else try mlx.check(mlx.mlx_array_eval(flat));
+    if (lazy) try dsv41_weights.submit(flat) else try mlx.check(mlx.mlx_array_eval(flat));
     var one: [1]u32 = undefined;
     const host: []const u32 = if (lazy) &one else (mlx.mlx_array_data_uint32(flat) orelse return error.InvalidDsv41Input)[0..n];
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
@@ -610,7 +615,7 @@ pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *
     const own = decode_width;
     if (m.ced_split != null and tailUnread(m.cfg.window, n, ctx.ahead_min_rows, ctx.holds_point) and st.verify == null) {
         if (own) _ = dsv41_model.ownBegin(m);
-        const state_only = dsv41_model.extendState(m, host, dsv41_model.SPAN, vision, ahead);
+        const state_only = dsv41_forward.extendState(m, host, dsv41_weights.SPAN, vision, ahead);
         if (own) dsv41_model.ownEnd(m, self.s);
         try state_only;
         ctx.cache.step = st.n;
@@ -620,7 +625,7 @@ pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *
     if (own) _ = dsv41_model.ownBegin(m);
     if (own) mlx.engine.phase(1);
     defer mlx.engine.phase(0);
-    const forwarded = if (lazy) dsv41_model.extendLazy(m, flat, &one) else dsv41_model.extendAhead(m, host, .last, dsv41_model.SPAN, vision, ahead);
+    const forwarded = if (lazy) dsv41_forward.extendLazy(m, flat, &one) else dsv41_model.extendAhead(m, host, .last, dsv41_weights.SPAN, vision, ahead);
     if (own) dsv41_model.ownEnd(m, self.s);
     const last = try forwarded;
     defer _ = mlx.mlx_array_free(last);
@@ -698,7 +703,7 @@ fn forwardDsv41Host(self: *Trunk, ctx: *ForwardCtx, m: *dsv41_model.Model, host:
     return out;
 }
 
-/// Requests joined as rows of one decode forward: each steps by its one id over its own state (`dsv41_model.extendRows`).
+/// Requests joined as rows of one decode forward: each steps by its one id over its own state (`dsv41_forward.extendRows`).
 /// The logits f32 `[rows, vocab]` in `segs` order. A load whose experts all stay resident only: a streamed load's
 /// expert cache is one request's working set.
 /// The rows the scheduler joins (`dsv41_sched.coolerRows`): a load whose config says every expert is resident serves
@@ -730,18 +735,18 @@ pub fn applyRowsWithSlots(mdl: *dsv41_model.Model, rows: usize, plan_resident: b
     mdl.serves_rows = true;
 }
 
-pub fn forwardRows(self: *Trunk, segs: []const dsv41_model.Seg) !mlx.mlx_array {
+pub fn forwardRows(self: *Trunk, segs: []const dsv41_forward.Seg) !mlx.mlx_array {
     return forwardRowsWith(self, segs, false);
 }
 
 /// `forwardRows` deferring the head eval (`lazy_head`) so `sampler.sampleRows` chains directly onto the logits with
 /// one GPU wait per tick.
-pub fn forwardRowsDeferred(self: *Trunk, segs: []const dsv41_model.Seg) !mlx.mlx_array {
+pub fn forwardRowsDeferred(self: *Trunk, segs: []const dsv41_forward.Seg) !mlx.mlx_array {
     return forwardRowsWith(self, segs, true);
 }
 
 /// `forwardRows` into caller-provided per-request `[1, vocab]` views on the static arena (zero pool asks).
-pub fn forwardRowsViews(self: *Trunk, segs: []const dsv41_model.Seg, lazy_head: bool, out_views: []mlx.mlx_array) !void {
+pub fn forwardRowsViews(self: *Trunk, segs: []const dsv41_forward.Seg, lazy_head: bool, out_views: []mlx.mlx_array) !void {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoModel;
     if (!m.serves_rows) return error.Dsv41RowsStreamed;
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
@@ -764,7 +769,7 @@ pub fn forwardRowsViews(self: *Trunk, segs: []const dsv41_model.Seg, lazy_head: 
     try @import("dsv41_plan.zig").runJoined(m, segs, lazy_head, out_views);
 }
 
-fn forwardRowsWith(self: *Trunk, segs: []const dsv41_model.Seg, lazy_head: bool) !mlx.mlx_array {
+fn forwardRowsWith(self: *Trunk, segs: []const dsv41_forward.Seg, lazy_head: bool) !mlx.mlx_array {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoModel;
     if (!m.serves_rows) return error.Dsv41RowsStreamed;
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
@@ -804,14 +809,14 @@ fn forwardRowsWith(self: *Trunk, segs: []const dsv41_model.Seg, lazy_head: bool)
     if (own) _ = dsv41_model.ownBegin(m);
     if (own) mlx.engine.phase(1);
     defer mlx.engine.phase(0);
-    const joined = dsv41_model.extendRows(m, segs);
+    const joined = dsv41_forward.extendRows(m, segs);
     if (own) dsv41_model.ownEnd(m, self.s);
     return try joined;
 }
 
-/// Batched DSpark draft across `reqs` in ONE stage pass and ONE shared LM head projection (`dsv41_model.draftBatch`).
+/// Batched DSpark draft across `reqs` in ONE stage pass and ONE shared LM head projection (`dsv41_forward.draftBatch`).
 /// `planned`: on the load's narrow plans (`dsv41_plan.groupPlanned`), else in the caller's wide phase.
-pub fn dsv41DraftBatch(self: *Trunk, reqs: []const *dsv41_model.Request, t1s: []const u32, widths: []const u32, out_drafts: []dsv41_model.Draft, planned: bool) !void {
+pub fn dsv41DraftBatch(self: *Trunk, reqs: []const *dsv41_model.Request, t1s: []const u32, widths: []const u32, out_drafts: []dsv41_forward.Draft, planned: bool) !void {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         for (reqs, widths) |r, w| {
@@ -826,7 +831,7 @@ pub fn dsv41DraftBatch(self: *Trunk, reqs: []const *dsv41_model.Request, t1s: []
     mlx.engine.phase(2);
     defer mlx.engine.phase(0);
     if (planned) return @import("dsv41_plan.zig").runDraftBatch(m, reqs, t1s, widths, out_drafts);
-    try dsv41_model.draftBatch(m, reqs, t1s, widths, .conf, out_drafts);
+    try dsv41_forward.draftBatch(m, reqs, t1s, widths, .conf, out_drafts);
 }
 
 /// Opens a verify snapshot on `ctx`'s request before a grouped multi-row `forwardRowsDeferred`.
@@ -841,7 +846,7 @@ pub fn dsv41BeginGroupVerify(self: *Trunk, ctx: *ForwardCtx, rows: usize) !void 
         const rid: u64 = @intFromPtr(req);
         try tp.lead(.begin_group, .{ .pos = @truncate(rid), .arg = @truncate(rid >> 32), .rows = @intCast(rows) }, &.{});
     }
-    try dsv41_model.beginVerifyReq(m, req, rows);
+    try dsv41_forward.beginVerifyReq(m, req, rows);
 }
 
 /// Aborts an open group verify snapshot on `ctx`'s request, rolling back any mutations from a failed verify pass.
@@ -852,13 +857,13 @@ pub fn dsv41DropGroupVerify(self: *Trunk, ctx: *ForwardCtx) void {
         tp.lead(.drop_group, .{ .pos = @truncate(rid), .arg = @truncate(rid >> 32) }, &.{}) catch {};
     }
     const m = dsv41_state.modelOf(self) orelse {
-        dsv41_model.dropVerifyReq(req);
+        dsv41_forward.dropVerifyReq(req);
         return;
     };
     m.s = self.s;
     if (m.onEngine()) _ = dsv41_model.ownBegin(m);
     defer if (m.onEngine()) dsv41_model.ownEnd(m, self.s);
-    dsv41_model.abortVerifyReq(m, req);
+    dsv41_forward.abortVerifyReq(m, req);
     if (req.state == null) ctx.cache.step = 0;
 }
 
@@ -874,15 +879,15 @@ pub fn dsv41FinishGroupVerify(self: *Trunk, reqs: []const *dsv41_model.Request, 
     mlx.engine.phase(4);
     defer mlx.engine.phase(0);
     if (planned) return @import("dsv41_plan.zig").runFinishVerifyJoined(m, reqs, accepteds);
-    try dsv41_model.finishVerifyJoined(m, reqs, accepteds);
+    try dsv41_forward.finishVerifyJoined(m, reqs, accepteds);
 }
 
 /// DeepSeek-V4.1's DSpark round on the request's state (`ctx.cache.step` mirrors it): the drafter's block from `t1`.
-pub fn dsv41DraftImpl(self: *Trunk, ctx: *ForwardCtx, t1: u32) !dsv41_model.Draft {
+pub fn dsv41DraftImpl(self: *Trunk, ctx: *ForwardCtx, t1: u32) !dsv41_forward.Draft {
     return dsv41DraftMeasured(self, ctx, t1, null, null);
 }
 
-pub fn dsv41DraftMeasured(self: *Trunk, ctx: *ForwardCtx, t1: u32, limit: ?u32, meter: ?*@import("../round_meter.zig").RoundMeter) !dsv41_model.Draft {
+pub fn dsv41DraftMeasured(self: *Trunk, ctx: *ForwardCtx, t1: u32, limit: ?u32, meter: ?*@import("../round_meter.zig").RoundMeter) !dsv41_forward.Draft {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
     const req = dsv41_state.requestOf(ctx);
     const scope = try dsv41_model.enterForward(m, req);
@@ -899,7 +904,7 @@ pub fn dsv41DraftMeasured(self: *Trunk, ctx: *ForwardCtx, t1: u32, limit: ?u32, 
     mlx.engine.phase(2);
     defer mlx.engine.phase(0);
     if (m.plans != null) return @import("dsv41_plan.zig").runDraft(m, t1, .conf, limit, meter);
-    return dsv41_model.draftMeasured(m, t1, .conf, limit, meter);
+    return dsv41_forward.draftMeasured(m, t1, .conf, limit, meter);
 }
 
 /// Advances the request by `ids` (`[t1, drafts...]`) as a chunk `dsv41Finish` trims; the logits of every row,
@@ -928,7 +933,7 @@ pub fn dsv41VerifyImpl(self: *Trunk, ctx: *ForwardCtx, ids: []const u32) !mlx.ml
     if (m.onEngine()) _ = dsv41_model.ownBegin(m);
     mlx.engine.phase(3);
     defer mlx.engine.phase(0);
-    const verified = if (m.plans != null) @import("dsv41_plan.zig").runVerify(m, ids) else dsv41_model.verify(m, ids);
+    const verified = if (m.plans != null) @import("dsv41_plan.zig").runVerify(m, ids) else dsv41_forward.verify(m, ids);
     if (m.onEngine()) dsv41_model.ownEnd(m, self.s);
     const all = try verified;
     defer _ = mlx.mlx_array_free(all);
@@ -966,7 +971,7 @@ pub fn dsv41FinishImpl(self: *Trunk, ctx: *ForwardCtx, accepted: usize) !void {
         if (m.plans != null)
             try @import("dsv41_plan.zig").runFinishVerify(m, accepted)
         else
-            try dsv41_model.finishVerify(m, accepted);
+            try dsv41_forward.finishVerify(m, accepted);
     }
     ctx.cache.step = (try dsv41_model.ensureState(m)).n;
 }
@@ -985,10 +990,10 @@ fn syncReqStateIfNeeded(m: *dsv41_model.Model, req: ?*dsv41_model.Request, goal:
     st.tp_sync_needed = false;
 }
 
-fn leadRestoreState(m: *dsv41_model.Model, req: ?*dsv41_model.Request, st: *const dsv41_model.State, goal: usize) !void {
+fn leadRestoreState(m: *dsv41_model.Model, req: ?*dsv41_model.Request, st: *const dsv41_store.State, goal: usize) !void {
     if (req) |r| r.tp_led = true;
     const rid = reqIdOf(req);
-    const bytes = try dsv41_model.packRestoredState(m.gpa, m, st);
+    const bytes = try dsv41_snapshot.packRestoredState(m.gpa, m, st);
     defer m.gpa.free(bytes);
     const total_u64: u64 = bytes.len;
     const hist = st.hist.items;
@@ -1076,7 +1081,7 @@ fn leadForward(
     }, body);
 }
 
-fn leadForwardRows(gpa: std.mem.Allocator, segs: []const dsv41_model.Seg, lazy_head: bool, views_mode: bool) !void {
+fn leadForwardRows(gpa: std.mem.Allocator, segs: []const dsv41_forward.Seg, lazy_head: bool, views_mode: bool) !void {
     var total_words: usize = 3;
     for (segs) |sg| total_words += 3 + sg.ids.len;
     const body = try gpa.alloc(u32, total_words);
@@ -1317,7 +1322,7 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
             .begin_group => {
                 const rid: u64 = @as(u64, hdr.pos) | (@as(u64, hdr.arg) << 32);
                 const req = (try resolveFollowerReq(gpa, m, &req_map, rid)) orelse return error.Dsv41NoRequest;
-                try dsv41_model.beginVerifyReq(m, req, hdr.rows);
+                try dsv41_forward.beginVerifyReq(m, req, hdr.rows);
             },
             .drop_group => {
                 const rid: u64 = @as(u64, hdr.pos) | (@as(u64, hdr.arg) << 32);
@@ -1325,7 +1330,7 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                     m.s = self.s;
                     if (m.onEngine()) _ = dsv41_model.ownBegin(m);
                     defer if (m.onEngine()) dsv41_model.ownEnd(m, self.s);
-                    dsv41_model.abortVerifyReq(m, req);
+                    dsv41_forward.abortVerifyReq(m, req);
                 }
             },
             .finish_group => {
@@ -1350,7 +1355,7 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 if (count > 16) return error.Dsv41RowsWidth;
                 const lazy_head = payload[1] != 0;
                 const views_mode = payload[2] != 0;
-                var segs_buf: [16]dsv41_model.Seg = undefined;
+                var segs_buf: [16]dsv41_forward.Seg = undefined;
                 var at: usize = 3;
                 for (0..count) |i| {
                     if (payload.len - at < 3) return error.Dsv41InvalidTpPayload;
@@ -1382,7 +1387,7 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 var reqs_buf: [16]*dsv41_model.Request = undefined;
                 var t1s_buf: [16]u32 = undefined;
                 var widths_buf: [16]u32 = undefined;
-                var drafts_buf: [16]dsv41_model.Draft = undefined;
+                var drafts_buf: [16]dsv41_forward.Draft = undefined;
                 var at: usize = 1;
                 for (0..count) |i| {
                     const rid: u64 = @as(u64, payload[at]) | (@as(u64, payload[at + 1]) << 32);
@@ -1416,7 +1421,7 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 const req = try resolveFollowerReq(gpa, m, &req_map, rid);
                 const scope = try dsv41_model.enterForward(m, req);
                 defer scope.endForward();
-                try dsv41_model.unpackRestoredState(m, hdr.pos, hdr.arg, hist, buf);
+                try dsv41_snapshot.unpackRestoredState(m, hdr.pos, hdr.arg, hist, buf);
             },
         }
     }

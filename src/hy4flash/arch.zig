@@ -267,12 +267,13 @@ pub fn warmup(xfm: Model) !void {
         @import("../log.zig").info("[warm] hy4 arch warmup skipped: the manifest holds all arch and joined pipelines\n", .{});
         return;
     };
-    if (xfm.arch_state.hy4flash.model) |m| try m.warmKernels();
+    const hy4_warm = @import("hy4_warm.zig");
+    if (xfm.arch_state.hy4flash.model) |m| try hy4_warm.warmKernels(m);
     if (xfm.arch_state.hy4flash.model) |m| {
-        try m.warmJoined(joined, kv);
+        try hy4_warm.warmJoined(m, joined, kv);
         if (xfm.arch_state.hy4flash.drafter) |*d| {
-            try m.warmDrafter(d, kv);
-            try m.warmJoinedGroups(d, joined, kv);
+            try hy4_warm.warmDrafter(m, d, kv);
+            try hy4_warm.warmJoinedGroups(m, d, joined, kv);
         }
     }
     try xfm.warmupTrunk();

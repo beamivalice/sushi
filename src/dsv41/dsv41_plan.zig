@@ -13,6 +13,9 @@ const model = @import("../model.zig");
 const tp = @import("../tp.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const dsv41_model = @import("dsv41_model.zig");
+const dsv41_weights = @import("dsv41_weights.zig");
+const dsv41_moe = @import("dsv41_moe.zig");
+const dsv41_forward = @import("dsv41_forward.zig");
 const store_mod = @import("dsv41_store.zig");
 const dsv41_sched = @import("dsv41_sched.zig");
 const expert_stream = @import("../expert_stream.zig");
@@ -22,8 +25,8 @@ const exl3 = @import("sushi_exl3");
 const GemmScope = exl3.linear.GemmScope;
 
 const Model = dsv41_model.Model;
-const Want = dsv41_model.Want;
-const Heads = dsv41_model.Heads;
+const Want = dsv41_weights.Want;
+const Heads = dsv41_forward.Heads;
 
 pub const Phase = enum {
     forward,
@@ -128,7 +131,7 @@ fn spreadIds(c: *const cfg_mod.Config, ids: []u32, kind: Ids, has_img: bool) voi
     }
 }
 
-fn dryPend(m: *const Model, st: *dsv41_model.State, n: usize) !void {
+fn dryPend(m: *const Model, st: *store_mod.State, n: usize) !void {
     const s = dsv41_model.stateStream(m);
     for (st.layers, 0..) |*ls, li| {
         const r = m.layers[li].ratio;
@@ -162,7 +165,7 @@ pub fn dryState(m: *Model, n: usize, reach: usize) !void {
 
 /// Seeds `st` and its open `st.verify` snapshot directly from dry fixed owners after `rows` verify tokens starting
 /// at `st.n`, avoiding a full 40-layer forward inside `recordOnePass`'s setup pass.
-fn seedDryVerify(m: *const Model, st: *dsv41_model.State, rows: usize) !void {
+fn seedDryVerify(m: *const Model, st: *store_mod.State, rows: usize) !void {
     const s = dsv41_model.stateStream(m);
     const c = &m.cfg;
     const n0 = st.n;
@@ -219,7 +222,7 @@ fn ensureSpecFixed(m: *Model) !void {
     }
 }
 
-fn freeJoinedViewsAndFree(joined: mlx.mlx_array, reqs: []dsv41_model.Request, segs: []const dsv41_model.Seg, m: *Model) !void {
+fn freeJoinedViewsAndFree(joined: mlx.mlx_array, reqs: []dsv41_model.Request, segs: []const dsv41_forward.Seg, m: *Model) !void {
     defer _ = mlx.mlx_array_free(joined);
     const s = dsv41_model.stateStream(m);
     var start: usize = 0;
@@ -291,7 +294,7 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
     };
 
     var seg_ids: [16][cfg_mod.ring_slack]u32 = undefined;
-    var segs: [16]dsv41_model.Seg = undefined;
+    var segs: [16]dsv41_forward.Seg = undefined;
     var rptrs: [16]*dsv41_model.Request = undefined;
     var t1s: [16]u32 = undefined;
     var accepteds_buf: [16]usize = undefined;
@@ -321,7 +324,7 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
             .finish_verify => {
                 try dryState(m, probe.n, reach);
                 const st = try dsv41_model.ensureState(m);
-                if (probe.rows > 1) try dsv41_model.beginVerifyState(m, st, probe.rows);
+                if (probe.rows > 1) try dsv41_forward.beginVerifyState(m, st, probe.rows);
                 try seedDryVerify(m, st, probe.rows);
             },
             .joined, .draft_batch, .finish_verify_joined => {
@@ -339,7 +342,7 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
                     segs[i] = .{ .request = &reqs[i], .ids = seg_ids[i][0..w] };
                     t1s[i] = seg_ids[i][0];
                     if ((probe.phase == .joined and w > 1) or probe.phase == .finish_verify_joined) {
-                        if (w > 1) try dsv41_model.beginVerifyReq(m, &reqs[i], w);
+                        if (w > 1) try dsv41_forward.beginVerifyReq(m, &reqs[i], w);
                         accepteds_buf[i] = if (i < probe.accepteds.len) probe.accepteds[i] else 0;
                     }
                     if (probe.phase == .finish_verify_joined) {
@@ -374,26 +377,26 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
                 if (probe.ced_skip) {
                     const armed = m.arm(fwd_kind);
                     defer armed.end();
-                    errdefer dsv41_model.pipeDrain(m) catch {};
-                    try dsv41_model.extendState(m, ids_buf[0..probe.rows], dsv41_model.SPAN, vr, &.{});
-                    try dsv41_model.pipeDrain(m);
+                    errdefer dsv41_moe.pipeDrain(m.pipeCtx()) catch {};
+                    try dsv41_forward.extendState(m, ids_buf[0..probe.rows], dsv41_weights.SPAN, vr, &.{});
+                    try dsv41_moe.pipeDrain(m.pipeCtx());
                 } else if (probe.verify) {
-                    const lg = try dsv41_model.verify(m, ids_buf[0..probe.rows]);
+                    const lg = try dsv41_forward.verify(m, ids_buf[0..probe.rows]);
                     _ = mlx.mlx_array_free(lg);
                 } else {
                     const armed = m.arm(fwd_kind);
                     defer armed.end();
                     armed.lazyHead(probe.lazy_head);
-                    const lg = try dsv41_model.extendVision(m, ids_buf[0..probe.rows], probe.want, dsv41_model.SPAN, vr);
+                    const lg = try dsv41_model.extendVision(m, ids_buf[0..probe.rows], probe.want, dsv41_weights.SPAN, vr);
                     _ = mlx.mlx_array_free(lg);
                 }
             },
             .draft => {
-                var d = try dsv41_model.draftMeasured(m, ids_buf[0], probe.draft_heads, @intCast(probe.rows), null);
+                var d = try dsv41_forward.draftMeasured(m, ids_buf[0], probe.draft_heads, @intCast(probe.rows), null);
                 d.deinit();
             },
             .finish_verify => {
-                try dsv41_model.finishVerify(m, probe.keep - 1);
+                try dsv41_forward.finishVerify(m, probe.keep - 1);
             },
             .joined => {
                 const n = probe.groups.len;
@@ -402,18 +405,18 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
                 const armed = m.arm(.rows);
                 defer armed.end();
                 armed.lazyHead(probe.lazy_head);
-                const joined = try dsv41_model.extendRows(m, segs[0..n]);
+                const joined = try dsv41_forward.extendRows(m, segs[0..n]);
                 try freeJoinedViewsAndFree(joined, reqs[0..n], segs[0..n], m);
             },
             .draft_batch => {
                 const n = probe.groups.len;
-                var drafts: [16]dsv41_model.Draft = undefined;
-                try dsv41_model.draftBatch(m, rptrs[0..n], t1s[0..n], probe.groups[0..n], probe.draft_heads, drafts[0..n]);
+                var drafts: [16]dsv41_forward.Draft = undefined;
+                try dsv41_forward.draftBatch(m, rptrs[0..n], t1s[0..n], probe.groups[0..n], probe.draft_heads, drafts[0..n]);
                 for (drafts[0..n]) |*d| d.deinit();
             },
             .finish_verify_joined => {
                 const n = probe.groups.len;
-                try dsv41_model.finishVerifyJoined(m, rptrs[0..n], accepteds_buf[0..n]);
+                try dsv41_forward.finishVerifyJoined(m, rptrs[0..n], accepteds_buf[0..n]);
             },
         }
     }
@@ -856,7 +859,7 @@ pub fn makeArenaWithBorrowBudget(m: *Model, p: *Plans, engine: ?*expert_stream.E
 pub fn run(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.VisionRows) !mlx.mlx_array {
     const eff_want: Want = if (ids.len == 1) .last else want;
     const p = m.plans orelse {
-        return dsv41_model.extendVision(m, ids, eff_want, dsv41_model.SPAN, vision);
+        return dsv41_model.extendVision(m, ids, eff_want, dsv41_weights.SPAN, vision);
     };
     if (ids.len > exl3.kernels.DECODE_ROWS_MAX) return wide(m, ids, eff_want, vision);
     const dh = m.defer_head;
@@ -868,7 +871,7 @@ pub fn run(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.VisionR
     const logits = blk: {
         const scope: ?GemmScope = if (ids.len > 1) try GemmScope.begin() else null;
         defer if (scope) |sc| sc.end();
-        break :blk try dsv41_model.extendVision(m, ids, eff_want, dsv41_model.SPAN, vision);
+        break :blk try dsv41_model.extendVision(m, ids, eff_want, dsv41_weights.SPAN, vision);
     };
     errdefer _ = mlx.mlx_array_free(logits);
     try narrow.finish();
@@ -887,13 +890,13 @@ pub fn wideAhead(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.V
     const spec_was = m.route_spec;
     defer m.route_spec = spec_was;
     m.route_spec = false;
-    const p = m.plans orelse return dsv41_model.extendAhead(m, ids, want, dsv41_model.SPAN, vision, ahead);
+    const p = m.plans orelse return dsv41_model.extendAhead(m, ids, want, dsv41_weights.SPAN, vision, ahead);
     var wide_guard = try p.host.beginWide();
     defer wide_guard.deinit();
     const logits = blk: {
         const scope = try GemmScope.begin();
         defer scope.end();
-        break :blk try dsv41_model.extendAhead(m, ids, want, dsv41_model.SPAN, vision, ahead);
+        break :blk try dsv41_model.extendAhead(m, ids, want, dsv41_weights.SPAN, vision, ahead);
     };
     errdefer _ = mlx.mlx_array_free(logits);
     try wide_guard.finish();
@@ -906,37 +909,37 @@ pub fn wideState(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, a
     const spec_was = m.route_spec;
     defer m.route_spec = spec_was;
     m.route_spec = false;
-    const p = m.plans orelse return dsv41_model.extendState(m, ids, dsv41_model.SPAN, vision, ahead);
+    const p = m.plans orelse return dsv41_forward.extendState(m, ids, dsv41_weights.SPAN, vision, ahead);
     var wide_guard = try p.host.beginWide();
     defer wide_guard.deinit();
     {
         const scope = try GemmScope.begin();
         defer scope.end();
-        dsv41_model.extendState(m, ids, dsv41_model.SPAN, vision, ahead) catch |e| {
-            dsv41_model.pipeDrain(m) catch {};
+        dsv41_forward.extendState(m, ids, dsv41_weights.SPAN, vision, ahead) catch |e| {
+            dsv41_moe.pipeDrain(m.pipeCtx()) catch {};
             return e;
         };
-        try dsv41_model.pipeDrain(m);
+        try dsv41_moe.pipeDrain(m.pipeCtx());
     }
     try wide_guard.finish();
 }
 
 pub fn runVerify(m: *Model, ids: []const u32) !mlx.mlx_array {
     if (ids.len == 1) return run(m, ids, .last, null);
-    const p = m.plans orelse return dsv41_model.verify(m, ids);
+    const p = m.plans orelse return dsv41_forward.verify(m, ids);
     const v_max = @min(@as(usize, m.cfg.dspark.block) + 1, cfg_mod.ring_slack);
     if (ids.len > v_max) {
         try p.releaseAliasLease();
         const w = core.widePhase();
         defer w.end();
-        return dsv41_model.verify(m, ids);
+        return dsv41_forward.verify(m, ids);
     }
     var narrow = try p.host.beginNarrow();
     defer narrow.deinit();
     const logits = blk: {
         const scope = try GemmScope.begin();
         defer scope.end();
-        break :blk try dsv41_model.verify(m, ids);
+        break :blk try dsv41_forward.verify(m, ids);
     };
     errdefer _ = mlx.mlx_array_free(logits);
     try narrow.finish();
@@ -944,27 +947,27 @@ pub fn runVerify(m: *Model, ids: []const u32) !mlx.mlx_array {
 }
 
 pub fn runFinishVerify(m: *Model, accepted: usize) !void {
-    const p = m.plans orelse return dsv41_model.finishVerify(m, accepted);
-    const st = (try dsv41_model.currentState(m)) orelse return dsv41_model.finishVerify(m, accepted);
-    const v = st.verify orelse return dsv41_model.finishVerify(m, accepted);
+    const p = m.plans orelse return dsv41_forward.finishVerify(m, accepted);
+    const st = (try dsv41_model.currentState(m)) orelse return dsv41_forward.finishVerify(m, accepted);
+    const v = st.verify orelse return dsv41_forward.finishVerify(m, accepted);
     const v_max = @min(@as(usize, m.cfg.dspark.block) + 1, cfg_mod.ring_slack);
     if (v.rows > v_max) {
         try p.releaseAliasLease();
         const w = core.widePhase();
         defer w.end();
-        return dsv41_model.finishVerify(m, accepted);
+        return dsv41_forward.finishVerify(m, accepted);
     }
     var narrow = try p.host.beginNarrow();
     defer narrow.deinit();
-    try dsv41_model.finishVerify(m, accepted);
+    try dsv41_forward.finishVerify(m, accepted);
     try narrow.finish();
 }
 
-pub fn runDraft(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter: ?*@import("../round_meter.zig").RoundMeter) !dsv41_model.Draft {
-    const p = m.plans orelse return dsv41_model.draftMeasured(m, t1, heads_wanted, limit, meter);
+pub fn runDraft(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter: ?*@import("../round_meter.zig").RoundMeter) !dsv41_forward.Draft {
+    const p = m.plans orelse return dsv41_forward.draftMeasured(m, t1, heads_wanted, limit, meter);
     var narrow = try p.host.beginNarrow();
     defer narrow.deinit();
-    var drafted = try dsv41_model.draftMeasured(m, t1, heads_wanted, limit, meter);
+    var drafted = try dsv41_forward.draftMeasured(m, t1, heads_wanted, limit, meter);
     errdefer drafted.deinit();
     try narrow.finish();
     return drafted;
@@ -992,26 +995,26 @@ fn groupHeld(m: *const Model, p: *const Plans) bool {
     return m.dspark != null and p.sample.planned and p.joined >= m.servedJoinedRows() and block_rows <= cfg_mod.ring_slack and block_rows <= @as(usize, @intCast(m.logits_rows));
 }
 
-/// A grouped tick's batch draft (`dsv41_model.draftBatch`) as one narrow execution.
-pub fn runDraftBatch(m: *Model, reqs: []const *dsv41_model.Request, t1s: []const u32, widths: []const u32, out: []dsv41_model.Draft) !void {
-    const p = m.plans orelse return dsv41_model.draftBatch(m, reqs, t1s, widths, .conf, out);
+/// A grouped tick's batch draft (`dsv41_forward.draftBatch`) as one narrow execution.
+pub fn runDraftBatch(m: *Model, reqs: []const *dsv41_model.Request, t1s: []const u32, widths: []const u32, out: []dsv41_forward.Draft) !void {
+    const p = m.plans orelse return dsv41_forward.draftBatch(m, reqs, t1s, widths, .conf, out);
     var narrow = try p.host.beginNarrow();
     defer narrow.deinit();
     {
         const scope = try GemmScope.begin();
         defer scope.end();
-        try dsv41_model.draftBatch(m, reqs, t1s, widths, .conf, out);
+        try dsv41_forward.draftBatch(m, reqs, t1s, widths, .conf, out);
     }
     errdefer for (out) |*d| d.deinit();
     try narrow.finish();
 }
 
-/// A grouped tick's joined finish (`dsv41_model.finishVerifyJoined`) as one narrow execution.
+/// A grouped tick's joined finish (`dsv41_forward.finishVerifyJoined`) as one narrow execution.
 pub fn runFinishVerifyJoined(m: *Model, reqs: []const *dsv41_model.Request, accepteds: []const usize) !void {
-    const p = m.plans orelse return dsv41_model.finishVerifyJoined(m, reqs, accepteds);
+    const p = m.plans orelse return dsv41_forward.finishVerifyJoined(m, reqs, accepteds);
     var narrow = try p.host.beginNarrow();
     defer narrow.deinit();
-    try dsv41_model.finishVerifyJoined(m, reqs, accepteds);
+    try dsv41_forward.finishVerifyJoined(m, reqs, accepteds);
     try narrow.finish();
 }
 
@@ -1253,7 +1256,7 @@ pub fn makeGroupPipelines(m: *Model, gpa: std.mem.Allocator) !bool {
     return true;
 }
 
-pub fn runJoined(m: *Model, segs: []const dsv41_model.Seg, lazy_head: bool, out_views: []mlx.mlx_array) !void {
+pub fn runJoined(m: *Model, segs: []const dsv41_forward.Seg, lazy_head: bool, out_views: []mlx.mlx_array) !void {
     const p = m.plans orelse return error.Dsv41NoModel;
     if (segs.len > 16 or out_views.len < segs.len) return error.Dsv41RowsWidth;
     for (0..segs.len) |i| out_views[i] = .{ .ctx = null };
@@ -1270,7 +1273,7 @@ pub fn runJoined(m: *Model, segs: []const dsv41_model.Seg, lazy_head: bool, out_
     {
         const scope = try GemmScope.begin();
         defer scope.end();
-        const joined = try dsv41_model.extendRows(m, segs);
+        const joined = try dsv41_forward.extendRows(m, segs);
         defer _ = mlx.mlx_array_free(joined);
         const s = dsv41_model.stateStream(m);
         var start: usize = 0;
