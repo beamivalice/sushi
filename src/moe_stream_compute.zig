@@ -531,6 +531,10 @@ pub fn streamedExpertCompute(s: mlx.mlx_stream, op: StreamedExpertOperands, rows
     return streamedExpertWeightedReduce(s, down_out, op.weights);
 }
 
+fn isMxfp8Compat(mode: QuantMode, bi: mlx.mlx_array, bits: u32, group_size: u32) bool {
+    return mode == .mxfp8 or (mode == .affine and bi.ctx == null and bits == 8 and group_size == 32);
+}
+
 pub fn gatherExpertMm(res: *mlx.mlx_array, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, lhs_idx: mlx.mlx_array, rhs_idx: mlx.mlx_array, bits: u32, group_size: u32, mode: QuantMode, sorted: bool, s: mlx.mlx_stream) !void {
     if (sc.ctx == null) {
         // mlx 0.31.2's `mlx_gather_mm` returns WRONG results with sorted_indices=true
@@ -549,6 +553,11 @@ pub fn gatherExpertMm(res: *mlx.mlx_array, x: mlx.mlx_array, w: mlx.mlx_array, s
             if (try affine_int8_nax.gatherMatmul(s, x, w, sc, bi, lhs_idx, rhs_idx, bits, group_size, sorted)) |gy| {
                 defer _ = mlx.mlx_array_free(gy);
                 try mlx.check(mlx.mlx_array_set(res, gy));
+                return;
+            }
+        } else if (!@import("fp8_block.zig").reference_route and sorted and lhs_idx.ctx == null and isMxfp8Compat(mode, bi, bits, group_size)) {
+            if (try @import("fp8_int8_nax.zig").gatherMxfp8Matmul(s, x, w, sc, lhs_idx, rhs_idx, sorted)) |out| {
+                res.* = out;
                 return;
             }
         }
@@ -586,6 +595,15 @@ pub fn gatherPairExpertMm(
             }
             try mlx.check(mlx.mlx_array_set(res0, pair[0]));
             try mlx.check(mlx.mlx_array_set(res1, pair[1]));
+            return;
+        }
+    } else if (!@import("fp8_block.zig").reference_route and sorted and lhs_idx.ctx == null and sc0.ctx != null and sc1.ctx != null and
+        isMxfp8Compat(mode0, bi0, bits0, gs0) and isMxfp8Compat(mode1, bi1, bits1, gs1))
+    {
+        var pair: [2]mlx.mlx_array = .{ .{}, .{} };
+        if (try @import("fp8_int8_nax.zig").gatherMxfp8PairMatmul(s, x, lhs_idx, rhs_idx, w0, sc0, w1, sc1, sorted, &pair)) {
+            res0.* = pair[0];
+            res1.* = pair[1];
             return;
         }
     }

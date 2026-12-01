@@ -3,6 +3,8 @@
 //! layer's end, and its attention's and its routed sum's in child scopes of their own, so the fullest point is the end
 //! of one layer's attention or of its routed chain, at the layer that holds the most. `Config.forwardCap` bills it.
 const sushi_exl3 = @import("sushi_exl3");
+const fp8_block = @import("../fp8_block.zig");
+const fp8_int8_nax = @import("../fp8_int8_nax.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const Config = cfg_mod.Config;
@@ -267,7 +269,12 @@ fn attention(c: *const Config, li: usize, L: u64, p0: u64) u64 {
         const wo_b_peak = oa_bytes + mid_bytes + oa_bytes + wo_b_out + @max(wo_b_dec, wo_b_out);
         out.bytes += @max(wo_a_peak, wo_b_peak);
     } else {
-        out.bytes += oa_bytes + mid_bytes + wo_b_out;
+        const mxfp8_int8 = !fp8_block.reference_route and fp8_int8_nax.takesMxfp8(@intCast(L));
+        const wo_b_in: u64 = c.o_groups * c.o_lora;
+        const wo_b_scratch = if (mxfp8_int8 and wo_b_in % 64 == 0 and fp8_int8_nax.takesMxfp8Dims(L, wo_b_in, c.dim)) fp8_int8_nax.scratchBytes(L, wo_b_in) else 0;
+        const wo_a_in: u64 = H * hd / c.o_groups;
+        const wo_a_scratch = if (mxfp8_int8 and wo_a_in >= 1024 and wo_a_in % 64 == 0 and fp8_int8_nax.takesMxfp8Dims(L, wo_a_in, c.o_lora)) fp8_int8_nax.scratchBytesBatched(c.o_groups, L, wo_a_in) else 0;
+        out.bytes += @max(oa_bytes + wo_a_scratch, oa_bytes + mid_bytes + wo_b_out + wo_b_scratch);
     }
     const last_heads = if (grouped) 0 else pool_class.poolBytes(@intCast((L - last) * H * hd * act));
     return t.bytes + heads.bytes + @max(span, last_heads + out.bytes);

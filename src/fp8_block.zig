@@ -593,10 +593,10 @@ pub fn project(
     split: RowSplit,
     out: []mlx.mlx_array,
 ) !void {
-    return projectRoute(s, x, w, scales, split, out, false);
+    return projectRoute(s, x, w, scales, split, out, false, false);
 }
 
-/// `project` for a serving forward: the matrix-unit tile takes the bf16 widths it covers.
+/// `project` for a serving forward: the matrix-unit tile takes the bf16 widths it covers, and wider prefills ride zero-copy INT8 NAX.
 pub fn projectServing(
     s: mlx.mlx_stream,
     x: mlx.mlx_array,
@@ -605,7 +605,7 @@ pub fn projectServing(
     split: RowSplit,
     out: []mlx.mlx_array,
 ) !void {
-    return projectRoute(s, x, w, scales, split, out, tile_nax and !reference_route);
+    return projectRoute(s, x, w, scales, split, out, tile_nax and !reference_route, !reference_route);
 }
 
 /// `mt` 16-row tiles per threadgroup over `blocks` z blocks, as even as whole tiles allow.
@@ -625,6 +625,7 @@ fn projectRoute(
     split: RowSplit,
     out: []mlx.mlx_array,
     tile: bool,
+    int8_prefill: bool,
 ) !void {
     const k = try checkWeight(s, w, scales, split, out.len);
     @memset(out[0..split.outputs()], .{});
@@ -684,6 +685,10 @@ fn projectRoute(
             try mlx.check(mlx.mlx_reshape(&out[p], flat[p], &lead, xsh.len, s));
         }
         return;
+    }
+
+    if (int8_prefill) {
+        if (try @import("fp8_int8_nax.zig").projectBlock(s, x, w, scales, split, out)) return;
     }
 
     var dense: [3]mlx.mlx_array = .{ .{}, .{}, .{} };
@@ -1184,10 +1189,13 @@ test "fp8 block serving tile stays within bf16 rounding plus an f32 sum over the
 
 test "fp8 block serving builds at every width when the scales array is small enough for MLX's constant space" {
     if (!naxForTest()) return error.SkipZigTest;
+    const fp8_int8_nax = @import("fp8_int8_nax.zig");
     const s = mlx.gpuStream();
     const armed = tile_nax;
     defer tile_nax = armed;
     tile_nax = true;
+    const armed_int8 = fp8_int8_nax.block_override;
+    defer fp8_int8_nax.block_override = armed_int8;
     const alloc = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0xC0457);
     const rnd = prng.random();
@@ -1207,15 +1215,27 @@ test "fp8 block serving builds at every width when the scales array is small eno
             defer alloc.free(x);
             const xb = try uploadX(s, x, m, tw.k, .bfloat16);
             defer _ = mlx.mlx_array_free(xb);
+            fp8_int8_nax.block_override = false;
             var out: [3]mlx.mlx_array = .{ .{}, .{}, .{} };
             try projectServing(s, xb, tw.w, tw.sc, tw.split, &out);
             defer _ = mlx.mlx_array_free(out[0]);
             const got = try readAs32(alloc, s, out[0]);
             defer alloc.free(got);
             const st = errStats(&tw, &dq, x, m, 0, got);
-            // A bf16 weight rounding and a bf16 output rounding per term, whichever route the width takes.
+            // A bf16 weight rounding and a bf16 output rounding per term, whichever bf16 route the width takes.
             try testing.expect(st.finite);
             try testing.expect(st.max_rel_summands <= std.math.pow(f64, 2, -7));
+
+            if (m > @as(usize, @intCast(tile_max_rows))) {
+                fp8_int8_nax.block_override = true;
+                var out_int8: [3]mlx.mlx_array = .{ .{}, .{}, .{} };
+                try projectServing(s, xb, tw.w, tw.sc, tw.split, &out_int8);
+                defer _ = mlx.mlx_array_free(out_int8[0]);
+                const got_int8 = try readAs32(alloc, s, out_int8[0]);
+                defer alloc.free(got_int8);
+                const st_int8 = errStats(&tw, &dq, x, m, 0, got_int8);
+                try testing.expect(st_int8.finite);
+            }
         }
     }
 }
@@ -1260,25 +1280,31 @@ test "fp8 block serving tile scales V as the composed multiply rounds it" {
 
 test "fp8 block serving widths outside the tile, and every width under the reference route, keep project's bytes" {
     if (!naxForTest()) return error.SkipZigTest;
+    const fp8_int8_nax = @import("fp8_int8_nax.zig");
     const s = mlx.gpuStream();
     const armed = tile_nax;
     defer tile_nax = armed;
     tile_nax = true;
+    const armed_int8 = fp8_int8_nax.block_override;
+    defer fp8_int8_nax.block_override = armed_int8;
     defer reference_route = false;
     const alloc = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x0EF);
     const rnd = prng.random();
     var tw = try TestWeight.init(alloc, rnd, PARITY_SPLITS[2], 512);
     defer tw.deinit(alloc);
-    const cases = [_]struct { m: usize, reference: bool }{
+    const cases = [_]struct { m: usize, reference: bool, int8_override: ?bool = null }{
         .{ .m = @intCast(tile_min_rows - 1), .reference = false },
-        .{ .m = @intCast(tile_max_rows + 1), .reference = false },
+        .{ .m = fp8_int8_nax.block_max_m + 1, .reference = false },
+        .{ .m = @intCast(tile_max_rows + 1), .reference = false, .int8_override = false },
         .{ .m = @intCast(tile_min_rows), .reference = true },
         .{ .m = 64, .reference = true },
         .{ .m = @intCast(tile_max_rows), .reference = true },
+        .{ .m = @intCast(tile_max_rows + 1), .reference = true },
     };
     for (cases) |c| {
         reference_route = c.reference;
+        fp8_int8_nax.block_override = c.int8_override;
         const x = try outlierX(alloc, rnd, c.m, tw.k);
         defer alloc.free(x);
         const xb = try uploadX(s, x, c.m, tw.k, .bfloat16);

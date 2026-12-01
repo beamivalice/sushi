@@ -174,7 +174,10 @@ pub const Linear = struct {
     pub fn apply(self: Linear, ops: *Ops, x: Arr) !Arr {
         if (linear_tap) |t| try t.observe(t.ctx, self.w, x);
         switch (self.kind) {
-            .fp8 => return ops.own(try fp8_block.linear(ops.s, x, self.w, self.scales)),
+            .fp8 => return ops.own(if (reference_numerics or teacher)
+                try fp8_block.linear(ops.s, x, self.w, self.scales)
+            else
+                try fp8_block.linearServing(ops.s, x, self.w, self.scales)),
             .affine_a6, .affine => {
                 if (self.bits == 0) return error.InvalidAffine;
                 if (int8NaxEnabled()) {
@@ -1301,7 +1304,10 @@ fn putKind(weights: *model.Weights, kind: BoundKind, n: usize, k: usize) !void {
 
 /// `Linear.apply` before kinds were bound: the weight's dtype read on every call.
 fn unboundApply(ops: *Ops, w: Arr, sc: Arr, bi: Arr, x: Arr) !Arr {
-    if (mlx.mlx_array_dtype(w) == .uint8) return ops.own(try fp8_block.linear(ops.s, x, w, sc));
+    if (mlx.mlx_array_dtype(w) == .uint8) return ops.own(if (reference_numerics or teacher)
+        try fp8_block.linear(ops.s, x, w, sc)
+    else
+        try fp8_block.linearServing(ops.s, x, w, sc));
     if (sc.ctx != null) {
         if (try @import("glm5_a6_dense_once.zig").tryPrefill(ops, x, w, sc, bi)) |result| return result;
         return ops.qmm(x, w, sc, bi, true);
@@ -1368,7 +1374,7 @@ test "GLM bound linear: a projection reads no weight dtype, shape or bits per ca
         if (kind == .fp8) {
             // The FP8 kernel validates its own operands; the dispatch adds nothing to it.
             const direct = mlx.query_count;
-            _ = try ops.own(try fp8_block.linear(s, x, linear.w, linear.scales));
+            _ = try ops.own(try fp8_block.linearServing(s, x, linear.w, linear.scales));
             try std.testing.expectEqual(mlx.query_count - direct, queries);
         } else {
             // Affine arms check only the activation's shape to gate prefill INT8/A6 and read nothing of the weight.

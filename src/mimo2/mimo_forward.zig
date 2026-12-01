@@ -918,9 +918,7 @@ pub fn mimoAttnWith(
         split.v_scale = cfg.attention_value_scale;
         try fp8_block.projectServing(self.s, x, fa.q_w, fa.q_s, split, &proj);
     } else {
-        proj[0] = try self.qmatmul(x, &fa.q);
-        proj[1] = try self.qmatmul(x, &fa.k);
-        proj[2] = try self.qmatmul(x, &fa.v);
+        try @import("../linear.zig").Linear.applyShared(self.linearCtx(), x, &.{ &fa.q, &fa.k, &fa.v }, &proj);
     }
     const attn_out = if (ctx.arch_ctx.mimo2.batch_rows) |rows|
         try mimoBatchRowsAttn(self, rows, ctx.arch_ctx.mimo2.batch_row_offsets, proj, fa, layer, local_decode_mask)

@@ -16,6 +16,7 @@ const stream_compute = @import("../moe_stream_compute.zig");
 const gqmv = @import("../moe_gqmv.zig");
 const expert_bf16 = @import("../expert_bf16_kernels.zig");
 const fp8 = @import("../fp8_block.zig");
+const fp8_int8 = @import("../fp8_int8_nax.zig");
 const mtp = @import("../mtp.zig");
 const mtp_dense = @import("../mtp_dense_rows.zig");
 const mtp_qmv = @import("../mtp_qmv.zig");
@@ -1827,6 +1828,131 @@ const static_specs = [_]KernelSpec{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
             .{ .name = "BITS", .kind = .ct_int, .ints = &.{ 4, 5, 6, 8 } },
             .{ .name = "GS", .kind = .fc_int, .ints = &.{ 64, 128 } },
+            .{ .name = "ALIGNED_N", .kind = .fc_bool },
+        },
+    },
+
+    // ── src/fp8_int8_nax.zig (7 kernels, 5 NAX) ──
+    .{
+        .name = "sushi_fp8_int8_quant",
+        .source = if (custom.is_codegen) fp8_int8.QUANT_SOURCE else "",
+        .inputs = &.{.{ .name = "x", .ty = par("T") }},
+        .outputs = &.{
+            .{ .name = "xq", .ty = fix(.int8) },
+            .{ .name = "xs", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "GS", .kind = .fc_int, .ints = &.{ 32, 128 } },
+        },
+    },
+    .{
+        .name = "sushi_fp8_gather_offsets",
+        .source = if (custom.is_codegen) fp8_int8.GATHER_OFFSETS_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "indices", .ty = fix(.uint32) },
+            .{ .name = "M_size", .ty = fix(.int32), .scalar = true },
+            .{ .name = "E_size", .ty = fix(.int32), .scalar = true },
+        },
+        .outputs = &.{.{ .name = "offsets", .ty = fix(.int32) }},
+    },
+    .{
+        .name = "sushi_fp8_block_int8_qmm_nax",
+        .nax = true,
+        .header = if (custom.is_codegen) fp8_int8.NAX_HEADER else "",
+        .source = if (custom.is_codegen) fp8_int8.BLOCK_QMM_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "xq", .ty = fix(.int8) },
+            .{ .name = "xs", .ty = fix(.float32) },
+            .{ .name = "w", .ty = fix(.uint8) },
+            .{ .name = "scales", .ty = fix(.float32) },
+            .{ .name = "M_size", .ty = fix(.int32), .scalar = true },
+        },
+        .outputs = &.{.{ .name = "y", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "ALIGNED_N", .kind = .fc_bool },
+        },
+    },
+    .{
+        .name = "sushi_fp8_block_int8_qmm3_nax",
+        .nax = true,
+        .header = if (custom.is_codegen) fp8_int8.NAX_HEADER else "",
+        .source = if (custom.is_codegen) fp8_int8.BLOCK_QMM3_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "xq", .ty = fix(.int8) },
+            .{ .name = "xs", .ty = fix(.float32) },
+            .{ .name = "w", .ty = fix(.uint8) },
+            .{ .name = "scales", .ty = fix(.float32) },
+            .{ .name = "M_size", .ty = fix(.int32), .scalar = true },
+        },
+        .outputs = &fp8_outs_3,
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "ALIGNED_N", .kind = .fc_bool },
+            .{ .name = "TP", .kind = .fc_int },
+            .{ .name = "P0", .kind = .fc_int },
+            .{ .name = "P1", .kind = .fc_int },
+            .{ .name = "P2", .kind = .fc_int },
+            .{ .name = "BPR", .kind = .fc_int },
+            .{ .name = "VSB", .kind = .fc_int },
+        },
+    },
+    .{
+        .name = "sushi_fp8_block_int8_gather_qmm_nax",
+        .nax = true,
+        .header = if (custom.is_codegen) fp8_int8.NAX_HEADER else "",
+        .source = if (custom.is_codegen) fp8_int8.BLOCK_GATHER_QMM_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "xq", .ty = fix(.int8) },
+            .{ .name = "xs", .ty = fix(.float32) },
+            .{ .name = "w", .ty = fix(.uint8) },
+            .{ .name = "scales", .ty = fix(.float32) },
+            .{ .name = "offsets", .ty = fix(.int32) },
+            .{ .name = "M_size", .ty = fix(.int32), .scalar = true },
+            .{ .name = "E_size", .ty = fix(.int32), .scalar = true },
+        },
+        .outputs = &.{.{ .name = "y", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "ALIGNED_N", .kind = .fc_bool },
+        },
+    },
+    .{
+        .name = "sushi_mxfp8_int8_qmm_nax",
+        .nax = true,
+        .header = if (custom.is_codegen) fp8_int8.NAX_HEADER else "",
+        .source = if (custom.is_codegen) fp8_int8.MXFP8_QMM_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "xq", .ty = fix(.int8) },
+            .{ .name = "xs", .ty = fix(.float32) },
+            .{ .name = "w", .ty = fix(.uint32) },
+            .{ .name = "scales", .ty = fix(.uint8) },
+            .{ .name = "M_size", .ty = fix(.int32), .scalar = true },
+        },
+        .outputs = &.{.{ .name = "y", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "ALIGNED_N", .kind = .fc_bool },
+        },
+    },
+    .{
+        .name = "sushi_mxfp8_int8_gather_qmm_nax",
+        .nax = true,
+        .header = if (custom.is_codegen) fp8_int8.NAX_HEADER else "",
+        .source = if (custom.is_codegen) fp8_int8.MXFP8_GATHER_QMM_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "xq", .ty = fix(.int8) },
+            .{ .name = "xs", .ty = fix(.float32) },
+            .{ .name = "w", .ty = fix(.uint32) },
+            .{ .name = "scales", .ty = fix(.uint8) },
+            .{ .name = "offsets", .ty = fix(.int32) },
+            .{ .name = "M_size", .ty = fix(.int32), .scalar = true },
+            .{ .name = "E_size", .ty = fix(.int32), .scalar = true },
+        },
+        .outputs = &.{.{ .name = "y", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
             .{ .name = "ALIGNED_N", .kind = .fc_bool },
         },
     },

@@ -4852,6 +4852,83 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         try testing.expectEqual(late_before, core.pipelines_late);
         try testing.expectEqual(preloaded_before + 2, core.pipelines_preloaded);
     }
+
+    // 14. Track I3 fp8_block & mxfp8 INT8 NAX kernels resolve and compile PSOs across bf16/f16 and ALIGNED_N.
+    try testing.expect(catalog.resolve("sushi_fp8_gather_offsets", &goff_ins, &.{.int32}, &.{}, &res));
+    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    for ([_]@import("metallib_spec.zig").Dtype{ .bfloat16, .float16 }) |dt| {
+        const fq_ins = [_]catalog.RuntimeInput{.{ .name = "x", .dtype = dt }};
+        for ([_]i32{ 32, 128 }) |gs| {
+            const fq_targs = [_]catalog.RuntimeTarg{
+                .{ .name = "T", .value = .{ .dtype = dt } },
+                .{ .name = "GS", .value = .{ .int = gs } },
+            };
+            try testing.expect(catalog.resolve("sushi_fp8_int8_quant", &fq_ins, &.{ .int8, .float32 }, &fq_targs, &res));
+            try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 256);
+        }
+
+        if (has_nax) {
+            const bq_ins = [_]catalog.RuntimeInput{
+                .{ .name = "xq", .dtype = .int8 },
+                .{ .name = "xs", .dtype = .float32 },
+                .{ .name = "w", .dtype = .uint8 },
+                .{ .name = "scales", .dtype = .float32 },
+                .{ .name = "M_size", .dtype = .int32, .scalar = true },
+            };
+            const bgq_ins = [_]catalog.RuntimeInput{
+                .{ .name = "xq", .dtype = .int8 },
+                .{ .name = "xs", .dtype = .float32 },
+                .{ .name = "w", .dtype = .uint8 },
+                .{ .name = "scales", .dtype = .float32 },
+                .{ .name = "offsets", .dtype = .int32 },
+                .{ .name = "M_size", .dtype = .int32, .scalar = true },
+                .{ .name = "E_size", .dtype = .int32, .scalar = true },
+            };
+            const mq_ins = [_]catalog.RuntimeInput{
+                .{ .name = "xq", .dtype = .int8 },
+                .{ .name = "xs", .dtype = .float32 },
+                .{ .name = "w", .dtype = .uint32 },
+                .{ .name = "scales", .dtype = .uint8 },
+                .{ .name = "M_size", .dtype = .int32, .scalar = true },
+            };
+            const mgq_ins = [_]catalog.RuntimeInput{
+                .{ .name = "xq", .dtype = .int8 },
+                .{ .name = "xs", .dtype = .float32 },
+                .{ .name = "w", .dtype = .uint32 },
+                .{ .name = "scales", .dtype = .uint8 },
+                .{ .name = "offsets", .dtype = .int32 },
+                .{ .name = "M_size", .dtype = .int32, .scalar = true },
+                .{ .name = "E_size", .dtype = .int32, .scalar = true },
+            };
+            for ([_]bool{ false, true }) |aligned_n| {
+                const targs = [_]catalog.RuntimeTarg{
+                    .{ .name = "T", .value = .{ .dtype = dt } },
+                    .{ .name = "ALIGNED_N", .value = .{ .boolean = aligned_n } },
+                };
+                try testing.expect(catalog.resolve("sushi_fp8_block_int8_qmm_nax", &bq_ins, &.{dt}, &targs, &res));
+                try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+                try testing.expect(catalog.resolve("sushi_fp8_block_int8_gather_qmm_nax", &bgq_ins, &.{dt}, &targs, &res));
+                try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+                try testing.expect(catalog.resolve("sushi_mxfp8_int8_qmm_nax", &mq_ins, &.{dt}, &targs, &res));
+                try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+                try testing.expect(catalog.resolve("sushi_mxfp8_int8_gather_qmm_nax", &mgq_ins, &.{dt}, &targs, &res));
+                try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+
+                const targs3 = [_]catalog.RuntimeTarg{
+                    .{ .name = "T", .value = .{ .dtype = dt } },
+                    .{ .name = "ALIGNED_N", .value = .{ .boolean = aligned_n } },
+                    .{ .name = "TP", .value = .{ .int = 4 } },
+                    .{ .name = "P0", .value = .{ .int = 128 } },
+                    .{ .name = "P1", .value = .{ .int = 64 } },
+                    .{ .name = "P2", .value = .{ .int = 64 } },
+                    .{ .name = "BPR", .value = .{ .int = 2 } },
+                    .{ .name = "VSB", .value = .{ .int = 0x3f800000 } },
+                };
+                try testing.expect(catalog.resolve("sushi_fp8_block_int8_qmm3_nax", &bq_ins, &.{ dt, dt, dt }, &targs3, &res));
+                try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+            }
+        }
+    }
 }
 
 test "stock metallib: affine FC PSO occupancy across all 1152 specializations and archive.bin round-trip" {

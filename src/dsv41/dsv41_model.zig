@@ -90,8 +90,36 @@ pub const Lin = struct {
         if (self.stq) |q| return q.apply(sc, x);
         if (self.s.ctx == null) return sc.matmul(x, try sc.t2(self.w));
         if (exact_matmul) return sc.matmul(x, try sc.t2(try dequant(sc, self.w, self.s, 8, "mxfp8", mlx.mlx_array_dtype(x))));
+        if (sc.prefill_int8 and !exact_matmul and !@import("../fp8_block.zig").reference_route) {
+            if (try @import("../fp8_int8_nax.zig").matmulMxfp8(sc.s, x, self.w, self.s)) |out| return sc.keep(out);
+        }
         var o = mlx.mlx_array_new();
         return sc.res(mlx.mlx_quantized_matmul(&o, x, self.w, self.s, none, true, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", sc.s), &o);
+    }
+
+    pub fn applyShared(sc: *Scope, x: A, lins: []const *const Lin, outs: []A) !bool {
+        if (!sc.prefill_int8 or exact_matmul or @import("../fp8_block.zig").reference_route) return false;
+        if (lins.len < 2 or lins.len > 3 or outs.len < lins.len) return false;
+        var ws: [3]A = undefined;
+        var scs: [3]A = undefined;
+        for (lins, 0..) |l, i| {
+            if (l.stq != null or l.s.ctx == null) return false;
+            ws[i] = l.w;
+            scs[i] = l.s;
+        }
+        var raw: [3]A = .{ none, none, none };
+        if (!(try @import("../fp8_int8_nax.zig").matmulMxfp8Multi(sc.s, x, ws[0..lins.len], scs[0..lins.len], &raw))) {
+            return false;
+        }
+        for (raw[0..lins.len], 0..) |r, i| {
+            outs[i] = sc.keep(r) catch |e| {
+                for (raw[i + 1 .. lins.len]) |rest| if (rest.ctx != null) {
+                    _ = mlx.mlx_array_free(rest);
+                };
+                return e;
+            };
+        }
+        return true;
     }
 };
 
@@ -663,6 +691,7 @@ pub const Model = struct {
     want_logprobs: bool = false,
     suppress_slice: ?A = null,
     suppress_src: ?*anyopaque = null,
+    prefill_int8: bool = false,
 
     const InitBatch = struct {
         const max_count: usize = 256;
@@ -776,9 +805,10 @@ pub const Model = struct {
     /// The model's forwards are `kind`'s from here to `Armed.end`, which puts back what it found. The one writer of
     /// `rows` and `defer_head`.
     pub fn arm(self: *Model, kind: Forward) Armed {
-        const was: Armed = .{ .m = self, .rows = self.rows, .defer_head = self.defer_head };
+        const was: Armed = .{ .m = self, .rows = self.rows, .defer_head = self.defer_head, .prefill_int8 = self.prefill_int8 };
         self.rows = self.rowsOf(kind);
         self.defer_head = false;
+        self.prefill_int8 = (kind == .prefill);
         return was;
     }
 
@@ -786,6 +816,7 @@ pub const Model = struct {
         m: *Model,
         rows: exl3.project_rows.Mode,
         defer_head: bool,
+        prefill_int8: bool,
 
         /// The caller takes its verdict from a value built on the logits, whose evaluation waits for the head.
         pub fn lazyHead(self: Armed, on: bool) void {
@@ -795,6 +826,7 @@ pub const Model = struct {
         pub fn end(self: Armed) void {
             self.m.rows = self.rows;
             self.m.defer_head = self.defer_head;
+            self.m.prefill_int8 = self.prefill_int8;
         }
     };
 
@@ -816,7 +848,7 @@ pub const Model = struct {
 
     /// A scope over this model's allocator and stream, launching trellis linears in the mode of the pass in flight.
     pub fn scope(self: *const Model) Scope {
-        return .{ .a = self.gpa, .s = self.s, .rows = self.rows };
+        return .{ .a = self.gpa, .s = self.s, .rows = self.rows, .prefill_int8 = self.prefill_int8 };
     }
 
     /// An STQ layer's structural key at `(li, p0, L)` for `plan.frame` and plan position pruning.
@@ -3087,6 +3119,10 @@ fn attnIn(sc: *Scope, ly: *const Layer, h: A, max_rows: usize) ![3]A {
         try sharedApply(sc, sh, ly.wq_a.stq.?.dec, h, outs[0..sh.count]);
         return outs;
     };
+    var shared_outs: [2]A = .{ none, none };
+    if (try Lin.applyShared(sc, h, &.{ &ly.wq_a, &ly.wkv }, &shared_outs)) {
+        return .{ shared_outs[0], shared_outs[1], none };
+    }
     return .{ try ly.wq_a.apply(sc, h), try ly.wkv.apply(sc, h), none };
 }
 
@@ -3212,6 +3248,11 @@ fn attnOutGrouped(sc: *Scope, m: *const Model, li: usize, ly: *const Layer, obg:
     else if (exact_matmul)
         try sc.matmul(obg, try sc.transpose(try dequant(sc, ly.wo_a.w, ly.wo_a.s, 8, "mxfp8", mlx.mlx_array_dtype(obg)), &.{ 0, 2, 1 }))
     else blk: {
+        if (sc.prefill_int8 and !exact_matmul and !@import("../fp8_block.zig").reference_route and dim(obg, 2) >= 1024) {
+            if (try @import("../fp8_int8_nax.zig").matmulMxfp8(sc.s, obg, ly.wo_a.w, ly.wo_a.s)) |out| {
+                break :blk try sc.keep(out);
+            }
+        }
         var ro = mlx.mlx_array_new();
         break :blk try sc.res(mlx.mlx_quantized_matmul(&ro, obg, ly.wo_a.w, ly.wo_a.s, none, true, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", sc.s), &ro);
     };
@@ -3693,8 +3734,10 @@ fn sharedFused(sc: *Scope, m: *const Model, ly: *const Layer, h: A) !?A {
 
 fn sharedExpert(sc: *Scope, m: *const Model, li: usize, ly: *const Layer, h: A) !A {
     if (try sharedFused(sc, m, ly, h)) |y| return y;
-    const g = try ly.shared[0].apply(sc, h);
-    const u = try ly.shared[1].apply(sc, h);
+    var pair: [2]A = .{ none, none };
+    const shared = try Lin.applyShared(sc, h, &.{ &ly.shared[0], &ly.shared[1] }, &pair);
+    const g = if (shared) pair[0] else try ly.shared[0].apply(sc, h);
+    const u = if (shared) pair[1] else try ly.shared[1].apply(sc, h);
     const act = try sc.astype(try clampedSwiglu(sc, g, u, m.cfg.swiglu_limit), m.act);
     try tapInput(m, li, .shared_act, act);
     return ly.shared[2].apply(sc, act);

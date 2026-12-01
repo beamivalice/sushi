@@ -388,7 +388,10 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
                     break :blk .{ .rows = vis_arr, .offset = 0 };
                 } else null;
 
+                const fwd_kind: Model.Forward = if (probe.phase == .wide or probe.rows > exl3.kernels.DECODE_ROWS_MAX) .prefill else .step;
                 if (probe.ced_skip) {
+                    const armed = m.arm(fwd_kind);
+                    defer armed.end();
                     errdefer dsv41_model.pipeDrain(m) catch {};
                     try dsv41_model.extendState(m, ids_buf[0..probe.rows], dsv41_model.SPAN, vr, &.{});
                     try dsv41_model.pipeDrain(m);
@@ -396,7 +399,6 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
                     const lg = try dsv41_model.verify(m, ids_buf[0..probe.rows]);
                     _ = mlx.mlx_array_free(lg);
                 } else {
-                    const fwd_kind: Model.Forward = if (probe.phase == .wide or probe.rows > exl3.kernels.DECODE_ROWS_MAX) .prefill else .step;
                     const armed = m.arm(fwd_kind);
                     defer armed.end();
                     armed.lazyHead(probe.lazy_head);

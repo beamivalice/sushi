@@ -24,6 +24,8 @@ pub const Scope = struct {
     items: std.ArrayList(A) = .empty,
     /// How the trellis linears built through this scope launch.
     rows: exl3.project_rows.Mode = .{},
+    /// True only during `.prefill` model passes, gating zero-copy INT8 NAX mxfp8 prefill.
+    prefill_int8: bool = false,
 
     /// A scope with the default launch mode, for tests, probes and code outside a pass. A scope inside a pass comes
     /// from `Model.scope()` or `child()`, or it drops the pass's exact rows.
@@ -33,7 +35,7 @@ pub const Scope = struct {
 
     /// A scope of its own over the same allocator, stream and launch mode.
     pub fn child(self: *const Scope) Scope {
-        return .{ .a = self.a, .s = self.s, .rows = self.rows };
+        return .{ .a = self.a, .s = self.s, .rows = self.rows, .prefill_int8 = self.prefill_int8 };
     }
 
     pub fn deinit(self: *Scope) void {

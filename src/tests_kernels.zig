@@ -18,6 +18,7 @@ test {
     _ = @import("dflash_qmv.zig");
     _ = @import("expert_bf16_kernels.zig");
     _ = @import("fp8_block.zig");
+    _ = @import("fp8_int8_nax.zig");
     _ = @import("hc_kernels.zig");
     _ = @import("linear.zig");
     _ = @import("metal.zig");
