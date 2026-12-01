@@ -1494,14 +1494,18 @@ pub fn pleFillFromIds(self: *Trunk, ctx: *ForwardCtx, ids_c: mlx.mlx_array, entr
     const st = self.arch_state.qwen4.model.?;
     const ctx_len: usize = st.hash.ngram_size - 1;
     const n: usize = mlx.mlx_array_size(ids_c);
-    const ids = try self.allocator.alloc(u32, n);
-    defer self.allocator.free(ids);
+    var ids_stack: [16]u32 = undefined;
+    const ids_heap = n > ids_stack.len;
+    const ids = if (ids_heap) try self.allocator.alloc(u32, n) else ids_stack[0..n];
+    defer if (ids_heap) self.allocator.free(ids);
     const vocab_bound: ?u32 = if (self.config.vocab_size > 0) @intCast(self.config.vocab_size) else null;
     const src = try mlx.hostResult(i32, ids_c, vocab_bound);
     for (0..n) |i| ids[i] = @intCast(src[i]);
     const nh = st.hash.n_heads;
-    const rows = try self.allocator.alloc(i64, n * nh);
-    defer self.allocator.free(rows);
+    var rows_stack: [16 * @import("qwen4_exp.zig").MAX_HEADS]i64 = undefined;
+    const rows_heap = n * nh > rows_stack.len;
+    const rows = if (rows_heap) try self.allocator.alloc(i64, n * nh) else rows_stack[0 .. n * nh];
+    defer if (rows_heap) self.allocator.free(rows);
     if (ctx.batch_slots) |slots| {
         const S: usize = @intCast(seq_len);
         std.debug.assert(n == slots.len * S);
@@ -1531,17 +1535,21 @@ pub fn pleFillFromIds(self: *Trunk, ctx: *ForwardCtx, ids_c: mlx.mlx_array, entr
     }
     const emb_dim: usize = st.table.dim * nh;
     const raw_bf16 = st.table.bits == 16 and st.table.bf16 == null;
-    const host: []f32 = if (raw_bf16) &.{} else try self.allocator.alloc(f32, n * emb_dim);
-    defer if (!raw_bf16) self.allocator.free(host);
+    const direct_quant_bf16 = st.table.bf16 == null and st.table.bits < 16;
+    const need_host = !raw_bf16 and !direct_quant_bf16;
+    const host: []f32 = if (need_host) try self.allocator.alloc(f32, n * emb_dim) else &.{};
+    defer if (need_host) self.allocator.free(host);
     var gclk: ProfClock = if (diagEnvOnCached(&qwen4_forward.qwen4_profile_fwd_env, "QWEN4_PROFILE_FWD")) ProfClock.init() else undefined;
     const kv_len: u64 = @intCast(ctx.moe_seq_offset.*);
     if (raw_bf16) {
         try st.table.gatherBf16Checked(self.allocator, rows, pk, kv_len);
+    } else if (direct_quant_bf16) {
+        try st.table.gatherQuantToBf16Checked(rows, pk, kv_len);
     } else {
         try st.table.gatherChecked(rows, host, kv_len);
     }
     if (diagEnvOnCached(&qwen4_forward.qwen4_profile_fwd_env, "QWEN4_PROFILE_FWD")) log.info("[qwen4-prof] ple gather S={d}: {d:.2} ms\n", .{ seq_len, @as(f64, @floatFromInt(gclk.lap())) / 1e6 });
-    if (!raw_bf16) {
+    if (need_host) {
         std.debug.assert(pk.len == host.len);
         for (host, 0..) |v, i| {
             const u: u32 = @bitCast(v);

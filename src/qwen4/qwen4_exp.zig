@@ -628,7 +628,94 @@ pub const NgramTable = struct {
         return if (self.bits == 16) self.dim * 2 else self.wcols * 4 + self.scols * 4;
     }
 
+    fn regionResident(map: []align(std.heap.page_size_min) const u8, off: usize, len: usize) bool {
+        if (len == 0 or len > map.len or off > map.len - len) return false;
+        const ps = std.heap.page_size_min;
+        const p0 = std.mem.alignBackward(usize, off, ps);
+        const p1 = std.mem.alignBackward(usize, off + len - 1, ps);
+        if (p0 == p1) return pageResident(map, p0);
+        const span = p1 - p0 + ps;
+        if (span == 2 * ps) {
+            var vec: [2]u8 = .{ 0, 0 };
+            const base: *align(std.heap.page_size_min) anyopaque = @ptrFromInt(@intFromPtr(map.ptr) + p0);
+            if (std.c.mincore(base, span, &vec) != 0) return true;
+            // Darwin MINCORE_INCORE is bit 0 (0x1); higher bits (e.g. MINCORE_PAGED_OUT = 0x20)
+            // can be set on non-resident pages.
+            return (vec[0] & 1) != 0 and (vec[1] & 1) != 0;
+        }
+        var p = p0;
+        while (p <= p1) : (p += ps) {
+            if (!pageResident(map, p)) return false;
+        }
+        return true;
+    }
+
+    /// True when at most 1 region (weight, scale, or bias slice) across the requested rows has a
+    /// non-resident page in the OS page cache.
+    fn rowsMostlyResident(self: *const NgramTable, row_ids: []const i64) bool {
+        var misses: usize = 0;
+        if (self.bits == 16) {
+            const len: usize = @as(usize, self.dim) * 2;
+            for (row_ids) |rid| {
+                if (rid < 0 or @as(u64, @intCast(rid)) >= self.rows) return false;
+                const r: usize = @intCast(rid);
+                if (!regionResident(self.map, self.w_off + r * len, len)) {
+                    misses += 1;
+                    if (misses > 1) return false;
+                }
+            }
+            return true;
+        }
+        const wl: usize = @as(usize, self.wcols) * 4;
+        const sl: usize = @as(usize, self.scols) * 2;
+        for (row_ids) |rid| {
+            if (rid < 0 or @as(u64, @intCast(rid)) >= self.rows) return false;
+            const r: usize = @intCast(rid);
+            if (!regionResident(self.map, self.w_off + r * wl, wl)) {
+                misses += 1;
+                if (misses > 1) return false;
+            }
+            if (!regionResident(self.map, self.s_off + r * sl, sl)) {
+                misses += 1;
+                if (misses > 1) return false;
+            }
+            if (!regionResident(self.map, self.b_off + r * sl, sl)) {
+                misses += 1;
+                if (misses > 1) return false;
+            }
+        }
+        return true;
+    }
+
+    /// True when a narrow decode/verify gather (`<= MAX_ROWS`) can read directly from the resident
+    /// mmap without waking `PrefetchPool` or issuing `pread` syscalls.
+    fn narrowResidentDirect(self: *const NgramTable, row_ids: []const i64, kv_len: u64, oversized: bool) bool {
+        if (oversized or !self.warmDone()) return false;
+        if (plePrefillPrefetchMode() == .on) return false;
+        if (kv_len >= plePrefillPrefetchMinKv()) return false;
+        return self.rowsMostlyResident(row_ids);
+    }
+
     fn dequantRow(self: *const NgramTable, words: []const u8, scales: []const u8, biases: []const u8, out: []f32) void {
+        if (self.bits == 4 and self.group_size % 8 == 0) {
+            const wpg = self.group_size / 8;
+            var g: u32 = 0;
+            var dst: usize = 0;
+            while (g < self.scols) : (g += 1) {
+                const sc = bf16ToF32(std.mem.readInt(u16, scales[g * 2 ..][0..2], .little));
+                const bi = bf16ToF32(std.mem.readInt(u16, biases[g * 2 ..][0..2], .little));
+                var wi: u32 = 0;
+                while (wi < wpg) : (wi += 1) {
+                    var word = std.mem.readInt(u32, words[(g * wpg + wi) * 4 ..][0..4], .little);
+                    inline for (0..8) |_| {
+                        out[dst] = @as(f32, @floatFromInt(word & 0xF)) * sc + bi;
+                        word >>= 4;
+                        dst += 1;
+                    }
+                }
+            }
+            return;
+        }
         const mask: u32 = (@as(u32, 1) << @intCast(self.bits)) - 1;
         var i: u32 = 0;
         while (i < self.dim) : (i += 1) {
@@ -643,6 +730,86 @@ pub const NgramTable = struct {
             const bi = bf16ToF32(std.mem.readInt(u16, biases[g * 2 ..][0..2], .little));
             out[i] = @as(f32, @floatFromInt(q)) * sc + bi;
         }
+    }
+
+    inline fn f32ToBf16(v: f32) u16 {
+        const u: u32 = @bitCast(v);
+        const rounded = u +% 0x7FFF +% ((u >> 16) & 1);
+        return @intCast(rounded >> 16);
+    }
+
+    fn dequantRowBf16(self: *const NgramTable, words: []const u8, scales: []const u8, biases: []const u8, out: []u16) void {
+        if (self.bits == 4 and self.group_size % 8 == 0) {
+            const wpg = self.group_size / 8;
+            var g: u32 = 0;
+            var dst: usize = 0;
+            while (g < self.scols) : (g += 1) {
+                const sc = bf16ToF32(std.mem.readInt(u16, scales[g * 2 ..][0..2], .little));
+                const bi = bf16ToF32(std.mem.readInt(u16, biases[g * 2 ..][0..2], .little));
+                var wi: u32 = 0;
+                while (wi < wpg) : (wi += 1) {
+                    var word = std.mem.readInt(u32, words[(g * wpg + wi) * 4 ..][0..4], .little);
+                    inline for (0..8) |_| {
+                        out[dst] = f32ToBf16(@as(f32, @floatFromInt(word & 0xF)) * sc + bi);
+                        word >>= 4;
+                        dst += 1;
+                    }
+                }
+            }
+            return;
+        }
+        const mask: u32 = (@as(u32, 1) << @intCast(self.bits)) - 1;
+        var i: u32 = 0;
+        while (i < self.dim) : (i += 1) {
+            const off = i * self.bits;
+            const w = off / 32;
+            const shift = off % 32;
+            var v: u64 = std.mem.readInt(u32, words[w * 4 ..][0..4], .little);
+            if (shift + self.bits > 32) v |= @as(u64, std.mem.readInt(u32, words[w * 4 + 4 ..][0..4], .little)) << 32;
+            const q: u32 = @truncate((v >> @intCast(shift)) & mask);
+            const g = i / self.group_size;
+            const sc = bf16ToF32(std.mem.readInt(u16, scales[g * 2 ..][0..2], .little));
+            const bi = bf16ToF32(std.mem.readInt(u16, biases[g * 2 ..][0..2], .little));
+            out[i] = f32ToBf16(@as(f32, @floatFromInt(q)) * sc + bi);
+        }
+    }
+
+    fn rowQuantBf16(self: *const NgramTable, r: u64, out: []u16) void {
+        std.debug.assert(self.bits < 16 and r < self.rows and out.len >= self.dim);
+        const words = self.map[self.w_off + r * self.wcols * 4 ..][0 .. self.wcols * 4];
+        const scales = self.map[self.s_off + r * self.scols * 2 ..][0 .. self.scols * 2];
+        const biases = self.map[self.b_off + r * self.scols * 2 ..][0 .. self.scols * 2];
+        self.dequantRowBf16(words, scales, biases, out);
+    }
+
+    /// Gather + concatenate quantized rows directly into bf16 words (bit-identical to `gatherChecked`
+    /// followed by round-to-nearest-even bf16 conversion, with zero intermediate f32 buffer).
+    pub fn gatherQuantToBf16Checked(self: *const NgramTable, row_ids: []const i64, out: []u16, kv_len: u64) !void {
+        std.debug.assert(self.bf16 == null and self.bits < 16);
+        std.debug.assert(out.len >= row_ids.len * self.dim);
+        const need: usize = self.rowBytes();
+        const wide = row_ids.len > PrefetchPool.MAX_ROWS;
+        const oversized = self.pastResidencyCap();
+        const arm = if (wide) self.wideArm(row_ids, kv_len, oversized) else null;
+        const wide_ok = if (wide) arm.?.wanted else !self.narrowResidentDirect(row_ids, kv_len, oversized);
+        const pooled = wide_ok and self.pool != null and self.fd >= 0 and need <= PrefetchPool.ROW_BUF;
+        if (wide) notePrefillGatherArm(pooled, row_ids.len, PrefetchPool.MAX_ROWS, prefillGatherWhy(wide_ok, pooled, arm.?, self.prefer_pool), arm.?.resident);
+        if (pooled) {
+            const p = self.pool.?;
+            const wl: usize = self.wcols * 4;
+            const sl: usize = self.scols * 2;
+            var start: usize = 0;
+            while (start < row_ids.len) : (start += PrefetchPool.MAX_ROWS) {
+                const end = @min(start + PrefetchPool.MAX_ROWS, row_ids.len);
+                if (!p.run(self, row_ids[start..end])) break;
+                for (start..end) |i| {
+                    const b = &p.bufs[i - start];
+                    self.dequantRowBf16(b[0..wl], b[wl .. wl + sl], b[wl + sl .. wl + 2 * sl], out[i * self.dim ..][0..self.dim]);
+                }
+            }
+            if (start >= row_ids.len) return;
+        }
+        for (row_ids, 0..) |r, i| self.rowQuantBf16(@intCast(r), out[i * self.dim ..][0..self.dim]);
     }
 
     /// Gather + concatenate the `n_heads` rows of each token: `out` is
@@ -665,7 +832,7 @@ pub const NgramTable = struct {
         const wide = row_ids.len > PrefetchPool.MAX_ROWS;
         const oversized = self.pastResidencyCap();
         const arm = if (wide) self.wideArm(row_ids, kv_len, oversized) else null;
-        const wide_ok = arm == null or arm.?.wanted;
+        const wide_ok = if (wide) arm.?.wanted else !self.narrowResidentDirect(row_ids, kv_len, oversized);
         // Announce the arm that actually runs, not the lever that permits it.
         const pooled = wide_ok and self.pool != null and self.fd >= 0 and need <= PrefetchPool.ROW_BUF;
         const whole_chunk = wide and oversized and self.bits == 16;
@@ -701,7 +868,7 @@ pub const NgramTable = struct {
         const wide = row_ids.len > PrefetchPool.MAX_ROWS;
         const oversized = self.map.len > ngramCacheLimit();
         const arm = if (wide) self.wideArm(row_ids, kv_len, oversized) else null;
-        const wide_ok = arm == null or arm.?.wanted;
+        const wide_ok = if (wide) arm.?.wanted else !self.narrowResidentDirect(row_ids, kv_len, oversized);
         const pooled = wide_ok and self.pool != null and self.fd >= 0 and need <= PrefetchPool.ROW_BUF;
         const whole_chunk = wide and oversized;
         if (wide) notePrefillGatherArm(pooled, row_ids.len, if (whole_chunk) row_ids.len else PrefetchPool.MAX_ROWS, prefillGatherWhy(wide_ok, pooled, arm.?, self.prefer_pool), arm.?.resident);
@@ -765,7 +932,8 @@ const PrefetchPool = struct {
     };
     mu: std.Io.Mutex = .init,
     cv: std.Io.Condition = .init,
-    gen: u64 = 0,
+    active: usize = 0,
+    claimed: usize = 0,
     quit: bool = false,
     table: ?*const NgramTable = null,
     rows: []const i64 = &.{},
@@ -789,7 +957,7 @@ const PrefetchPool = struct {
             a.destroy(p);
         }
         for (0..N) |i| {
-            p.threads[i] = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, worker, .{ p, i });
+            p.threads[i] = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, worker, .{p});
             started += 1;
         }
         return p;
@@ -832,33 +1000,43 @@ const PrefetchPool = struct {
     }
 
     fn dispatch(self: *PrefetchPool, table: *const NgramTable, rows: []const i64, out: ?WideOutput, refs: []const RowRead) bool {
+        const regions: usize = if (table.bf16 != null or table.bits == 16) 1 else 3;
+        const total_work: usize = if (out != null) refs.len else rows.len * regions;
+        if (total_work == 0) return true;
         _ = self.runs.fetchAdd(1, .monotonic);
+        const active: usize = @min(N, total_work);
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         self.table = table;
         self.rows = rows;
         self.wide_out = out;
         self.wide_refs = refs;
+        self.active = active;
+        self.claimed = 0;
         self.failed.store(0, .release);
-        self.pending.store(N, .release);
-        self.gen += 1;
-        self.cv.broadcast(io);
+        self.pending.store(@intCast(active), .release);
+        if (active >= N) {
+            self.cv.broadcast(io);
+        } else {
+            for (0..active) |_| self.cv.signal(io);
+        }
         self.mu.unlock(io);
         while (self.pending.load(.acquire) != 0) std.atomic.spinLoopHint();
         return self.failed.load(.acquire) == 0;
     }
 
-    fn worker(self: *PrefetchPool, idx: usize) void {
+    fn worker(self: *PrefetchPool) void {
         const io = std.Io.Threaded.global_single_threaded.io();
-        var seen: u64 = 0;
         while (true) {
             self.mu.lockUncancelable(io);
-            while (self.gen == seen and !self.quit) self.cv.wait(io, &self.mu) catch {};
+            while (self.claimed >= self.active and !self.quit) self.cv.waitUncancelable(io, &self.mu);
             if (self.quit) {
                 self.mu.unlock(io);
                 return;
             }
-            seen = self.gen;
+            const slot = self.claimed;
+            self.claimed += 1;
+            const stride = self.active;
             const table = self.table.?;
             const rows = self.rows;
             const wide_out = self.wide_out;
@@ -867,8 +1045,8 @@ const PrefetchPool = struct {
             if (wide_out) |output| {
                 var buf: [ROW_BUF]u8 = undefined;
                 var reads: u64 = 0;
-                var i = idx;
-                while (i < refs.len) : (i += N) {
+                var i = slot;
+                while (i < refs.len) : (i += stride) {
                     if (i > 0 and refs[i - 1].row == refs[i].row) continue;
                     reads += 1;
                     if (table.preadSite(@intCast(refs[i].row), 0, &buf)) {
@@ -895,8 +1073,8 @@ const PrefetchPool = struct {
                 continue;
             }
             const regions: usize = if (table.bf16 != null or table.bits == 16) 1 else 3;
-            var i = idx;
-            while (i < rows.len * regions) : (i += N) {
+            var i = slot;
+            while (i < rows.len * regions) : (i += stride) {
                 if (!table.preadSite(@intCast(rows[i / regions]), i % regions, &self.bufs[i / regions])) _ = self.failed.fetchAdd(1, .acq_rel);
             }
             _ = self.pending.fetchSub(1, .acq_rel);
@@ -1010,7 +1188,7 @@ fn pageResident(map: []align(std.heap.page_size_min) const u8, off: usize) bool 
     var vec: [1]u8 = .{0};
     const base: *align(std.heap.page_size_min) anyopaque = @ptrFromInt(@intFromPtr(map.ptr) + page);
     if (std.c.mincore(base, std.heap.page_size_min, &vec) != 0) return true; // unreadable: do not demote the arm
-    return vec[0] != 0;
+    return (vec[0] & 1) != 0;
 }
 
 fn plePrefillPrefetchMinKv() u64 {
@@ -1897,6 +2075,154 @@ test "ngram table warm: touches the whole file in the background; close() joins 
     try testing.expectEqual(@as(u32, 4), t4.bits);
     t4.startWarm();
     try testing.expect(t4.warm_thread == null);
+}
+
+test "ngram narrow decode/verify gather: resident warmed table skips pool bit-identically and falls back when evicted or past kv gate" {
+    const buf = try ResidencyImage.build();
+    defer testing.allocator.free(buf);
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try td.dir.realPath(io, &pbuf);
+    var full: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&full, "{s}/ngram_table.bin", .{pbuf[0..root_len]}, 0);
+    try writeUncached(path, buf);
+
+    warm_override = false;
+    defer warm_override = null;
+    ple_prefill_min_kv_override = 65_536;
+    defer ple_prefill_min_kv_override = null;
+    var t = try NgramTable.open(path);
+    defer t.close();
+    const pool = t.pool orelse return error.SkipZigTest;
+
+    // 4-row narrow batch (12 regions < PrefetchPool.N = 48): exercises capped pool dispatch too.
+    const small_ids = [_]i64{ 0, 17, 1024, 4095 };
+    var ids: [64]i64 = undefined;
+    for (&ids, 0..) |*r, i| r.* = @intCast((i *% 61 +% 3) % ResidencyImage.ROWS);
+    const ref_f32 = try testing.allocator.alloc(f32, ids.len * t.dim);
+    defer testing.allocator.free(ref_f32);
+    const got_f32 = try testing.allocator.alloc(f32, ids.len * t.dim);
+    defer testing.allocator.free(got_f32);
+    const ref_bf16 = try testing.allocator.alloc(u16, ids.len * t.dim);
+    defer testing.allocator.free(ref_bf16);
+    const got_bf16 = try testing.allocator.alloc(u16, ids.len * t.dim);
+    defer testing.allocator.free(got_bf16);
+
+    // 1. Warmed flag set, but pages are NOT resident yet (file written with F_NOCACHE):
+    //    must still use the pool (using disjoint `evict_ids` that haven't been pread yet).
+    var evict_ids: [64]i64 = undefined;
+    for (&evict_ids, 0..) |*r, i| r.* = @intCast((i *% 61 +% 11) % ResidencyImage.ROWS);
+    t.warm_bytes.store(t.map.len, .release);
+    const r_evicted = pool.runs.load(.monotonic);
+    try t.gatherQuantToBf16Checked(&evict_ids, got_bf16, 4096);
+    try testing.expectEqual(r_evicted + 1, pool.runs.load(.monotonic));
+    // Verify the evicted-path gather output matches serial f32->bf16 bit-for-bit.
+    t.warm_bytes.store(0, .release);
+    try t.gatherChecked(&evict_ids, ref_f32, 0);
+    for (ref_f32, ref_bf16) |v, *b| b.* = NgramTable.f32ToBf16(v);
+    try testing.expectEqualSlices(u16, ref_bf16, got_bf16);
+
+    // 1b. Page-straddling residency check: fault page 0 of a fresh uncached mapping while leaving
+    //     page 1 evicted; a slice straddling the 16 KiB boundary must report non-resident until
+    //     page 1 is also resident.
+    {
+        const ps = std.heap.page_size_min;
+        var td2 = std.testing.tmpDir(.{});
+        defer td2.cleanup();
+        var pbuf2: [std.fs.max_path_bytes]u8 = undefined;
+        const rlen2 = try td2.dir.realPath(io, &pbuf2);
+        var full2: [std.fs.max_path_bytes]u8 = undefined;
+        const path2 = try std.fmt.bufPrintSentinel(&full2, "{s}/straddle.bin", .{pbuf2[0..rlen2]}, 0);
+        const raw2 = try testing.allocator.alloc(u8, 3 * ps);
+        defer testing.allocator.free(raw2);
+        @memset(raw2, 0x5A);
+        try writeUncached(path2, raw2);
+        const fd2 = std.c.open(path2, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        try testing.expect(fd2 >= 0);
+        defer _ = std.c.close(fd2);
+        const mapped2 = try std.posix.mmap(null, raw2.len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd2, 0);
+        defer std.posix.munmap(mapped2);
+        // Fault only page 0 via volatile read (avoid kernel read-ahead past page 0 with MADV_RANDOM).
+        _ = std.c.madvise(mapped2.ptr, mapped2.len, std.c.MADV.RANDOM);
+        const touch0: *const volatile u8 = &mapped2[0];
+        _ = touch0.*;
+        try testing.expect(NgramTable.regionResident(mapped2, 0, 64));
+        if (!pageResident(mapped2, ps)) {
+            // Page 0 resident, page 1 evicted -> straddling [ps - 16, ps + 16) MUST be false.
+            try testing.expect(!NgramTable.regionResident(mapped2, ps - 16, 32));
+            // 3-page span [0, 2*ps + 16) with middle page evicted MUST also be false.
+            const touch2: *const volatile u8 = &mapped2[2 * ps];
+            _ = touch2.*;
+            try testing.expect(!NgramTable.regionResident(mapped2, 0, 2 * ps + 16));
+        }
+        // Fault page 1 -> now straddling region is resident.
+        const touch1: *const volatile u8 = &mapped2[ps];
+        _ = touch1.*;
+        try testing.expect(NgramTable.regionResident(mapped2, ps - 16, 32));
+        // Out-of-bounds and zero-length regions must return false without overflow.
+        try testing.expect(!NgramTable.regionResident(mapped2, 0, 0));
+        try testing.expect(!NgramTable.regionResident(mapped2, mapped2.len, 16));
+        try testing.expect(!NgramTable.regionResident(mapped2, std.math.maxInt(usize) - 8, 16));
+    }
+
+    // 2. Unwarmed/cold: must use the pool (even for 4 rows = 12 regions < N=48 workers).
+    t.warm_bytes.store(0, .release);
+    const r0 = pool.runs.load(.monotonic);
+    try t.gatherChecked(&small_ids, ref_f32[0 .. small_ids.len * t.dim], 0);
+    try testing.expectEqual(r0 + 1, pool.runs.load(.monotonic));
+    try t.gatherChecked(&ids, ref_f32, 0);
+    try testing.expectEqual(r0 + 2, pool.runs.load(.monotonic));
+    for (ref_f32, ref_bf16) |v, *b| b.* = NgramTable.f32ToBf16(v);
+
+    // 2b. Stress test capped PrefetchPool.dispatch back-to-back with varying active counts
+    //     (rows=1->3, 2->6, 4->12, 16->48 workers, plus empty 0-work early return) to ensure
+    //     the uniform work-claiming condition never deadlocks or loses wakeups.
+    {
+        const runs_before_zero = pool.runs.load(.monotonic);
+        try testing.expect(pool.run(&t, &.{}));
+        try testing.expectEqual(runs_before_zero, pool.runs.load(.monotonic));
+        const counts = [_]usize{ 1, 2, 4, 16, 1, 4, 16, 1 };
+        for (0..25) |_| {
+            for (counts) |cnt| {
+                try t.gatherQuantToBf16Checked(ids[0..cnt], got_bf16[0 .. cnt * t.dim], 0);
+                try testing.expectEqualSlices(u16, ref_bf16[0 .. cnt * t.dim], got_bf16[0 .. cnt * t.dim]);
+            }
+        }
+        // Also exercise exact active counts {1, 4, 12, 48} (1 region/row via bits=16 view).
+        var t16 = t;
+        t16.bits = 16;
+        var small_r: [48]i64 = undefined;
+        for (&small_r, 0..) |*r, i| r.* = @intCast(i);
+        const actives = [_]usize{ 1, 4, 12, 48, 1, 12, 4, 48 };
+        for (0..25) |_| {
+            for (actives) |act| try testing.expect(pool.run(&t16, small_r[0..act]));
+        }
+    }
+
+    // 3. Read every byte into OS page cache and mark warm done: resident narrow gather skips pool bit-identically.
+    t.warm_bytes.store(t.map.len, .release);
+    var scratch: [64 * 1024]u8 = undefined;
+    var off: usize = 0;
+    while (off < t.map.len) {
+        const n = std.c.pread(t.fd, &scratch, scratch.len, @intCast(off));
+        if (n <= 0) break;
+        off += @intCast(n);
+    }
+    const r_res = pool.runs.load(.monotonic);
+    @memset(got_f32, 0);
+    @memset(got_bf16, 0);
+    try t.gatherChecked(&ids, got_f32, 4096);
+    try t.gatherQuantToBf16Checked(&ids, got_bf16, 4096);
+    try testing.expectEqual(r_res, pool.runs.load(.monotonic));
+    try testing.expectEqualSlices(f32, ref_f32, got_f32);
+    try testing.expectEqualSlices(u16, ref_bf16, got_bf16);
+
+    // 4. Past the kv gate: falls back to the pool.
+    try t.gatherQuantToBf16Checked(&ids, got_bf16, 131_072);
+    try testing.expectEqual(r_res + 1, pool.runs.load(.monotonic));
+    try testing.expectEqualSlices(u16, ref_bf16, got_bf16);
 }
 
 /// A whole `ngram_table.bin` image in one page-aligned buffer. Caller frees with the page allocator.
