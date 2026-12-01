@@ -2703,7 +2703,8 @@ test "exl3 multi-row mode: lm_head_nax keeps 1..8 rows on SIMD and switches 9..1
                 const g = rowsGeometry(dims[0], dims[1], @intCast(r), 1, gc.n, mode);
                 try t.expectEqual(r > @as(usize, @intCast(PROJECT_ROWS_MAX)), g.nax);
                 if (g.nax) {
-                    try t.expectEqual(@as(c_int, 1), g.kph);
+                    const want_kph: c_int = if (std.mem.eql(u8, gc.arch, "g17d") and gc.n == 96 and dims[0] == 5120) 2 else 1;
+                    try t.expectEqual(want_kph, g.kph);
                     try t.expectEqual(gc.nsplit, g.nsplit);
                 }
             }
