@@ -1,5 +1,6 @@
 const std = @import("std");
 const test_note = @import("test_note.zig");
+const fixtures = @import("expert_stream_fixtures_test.zig");
 const expert_stats = @import("expert_stats.zig");
 const fill_marks = @import("fill_marks.zig");
 const mlx = @import("mlx.zig");
@@ -1257,183 +1258,6 @@ pub const ExpertStore = struct {
         if (dst.len != gate.len + down.len) return error.InvalidExpertRead;
         try self.readSpan(gate, dst[0..@intCast(gate.len)]);
         try self.readSpan(down, dst[@intCast(gate.len)..]);
-    }
-};
-
-const TableRegion = struct {
-    offset: u64,
-    rows: u64,
-    dim: u32,
-};
-
-fn tensor2dRegionFromCatalog(catalog: *const CheckpointCatalog, shard_name: []const u8, key: []const u8) !TableRegion {
-    const shard = catalog.shardByName(shard_name) orelse return error.MissingNgramShard;
-    const entry = catalog.get(key) orelse return error.MissingNgramTensor;
-    if (!std.mem.eql(u8, catalog.shardOf(entry).name, shard_name)) return error.MissingNgramTensor;
-    const region = io_mod.tensorRegionFromEntry(shard, entry) catch return error.InvalidNgramTensor;
-    if (region.dtype != .bf16 or region.rank != 2 or region.shape[1] > std.math.maxInt(u32)) return error.InvalidNgramTensor;
-    if (region.tensor_bytes != 2 * region.shape[0] * region.shape[1]) return error.InvalidNgramTensor;
-    return .{ .offset = region.data_offset + region.tensor_offset, .rows = region.shape[0], .dim = @intCast(region.shape[1]) };
-}
-
-const TableShard = struct {
-    file: u16,
-    offset: u64,
-};
-
-const NgramKey = struct {
-    layer: u16,
-    shard: u16,
-};
-
-fn ngramKey(key: []const u8) !?NgramKey {
-    const prefix = "model.language_model.layers.";
-    const middle = ".ple.ple_embedding.ngram_embedding.shard_";
-    const suffix = ".weight";
-    if (!std.mem.startsWith(u8, key, prefix) or !std.mem.endsWith(u8, key, suffix)) return null;
-    const body = key[prefix.len .. key.len - suffix.len];
-    const split = std.mem.indexOf(u8, body, middle) orelse return null;
-    const layer = std.fmt.parseInt(u16, body[0..split], 10) catch return error.InvalidNgramTensorKey;
-    const shard = std.fmt.parseInt(u16, body[split + middle.len ..], 10) catch return error.InvalidNgramTensorKey;
-    return .{ .layer = layer, .shard = shard };
-}
-
-pub const Bf16NgramStore = struct {
-    allocator: std.mem.Allocator,
-    files: []SourceFile,
-    shards: []TableShard,
-    rows_per_shard: u64,
-    rows: u64,
-    dim: u32,
-
-    pub fn openFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog) !Bf16NgramStore {
-        if (!catalog.has_index) return if (catalog.index_raw != null) error.InvalidSafetensorsIndex else error.FileNotFound;
-        const weight_map = &catalog.weight_map;
-
-        var table_layer: ?u16 = null;
-        var table_shards: usize = 0;
-        var max_shard: u16 = 0;
-        var weight_it = weight_map.iterator();
-        while (weight_it.next()) |entry| {
-            const parsed_key = try ngramKey(entry.key_ptr.*) orelse continue;
-            if (table_layer) |layer| {
-                if (layer != parsed_key.layer) return error.MultipleNgramLayers;
-            } else {
-                table_layer = parsed_key.layer;
-            }
-            max_shard = @max(max_shard, parsed_key.shard);
-            table_shards += 1;
-        }
-        const layer = table_layer orelse return error.MissingNgramTensor;
-        const shard_count_usize = @as(usize, max_shard) + 1;
-        if (table_shards != shard_count_usize or shard_count_usize > std.math.maxInt(u16)) return error.InvalidNgramShardCount;
-        const shard_count: u16 = @intCast(shard_count_usize);
-
-        var files_list: std.ArrayList(SourceFile) = .empty;
-        errdefer {
-            for (files_list.items) |file| {
-                _ = std.c.close(file.fd);
-                allocator.free(file.name);
-            }
-            files_list.deinit(allocator);
-        }
-        const shards = try allocator.alloc(TableShard, shard_count);
-        errdefer allocator.free(shards);
-        var rows_per_shard: u64 = 0;
-        var dim: u32 = 0;
-        var key_buf: [192]u8 = undefined;
-        for (0..shard_count) |shard_usize| {
-            const key = std.fmt.bufPrint(&key_buf, "model.language_model.layers.{d}.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{ layer, shard_usize }) catch return error.NameTooLong;
-            const shard_name = weight_map.get(key) orelse return error.MissingNgramTensor;
-            const region = try tensor2dRegionFromCatalog(catalog, shard_name, key);
-            var file_index: ?u16 = null;
-            for (files_list.items, 0..) |file, i| {
-                if (std.mem.eql(u8, file.name, shard_name)) {
-                    file_index = @intCast(i);
-                    break;
-                }
-            }
-            if (file_index == null) {
-                const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ catalog.dir_path, shard_name }, 0);
-                defer allocator.free(path);
-                const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-                if (fd < 0) return error.MissingNgramShard;
-                errdefer _ = std.c.close(fd);
-                _ = std.c.fcntl(fd, std.c.F.NOCACHE, @as(c_int, 1));
-                const name = try allocator.dupe(u8, shard_name);
-                errdefer allocator.free(name);
-                try files_list.append(allocator, .{ .name = name, .fd = fd });
-                file_index = @intCast(files_list.items.len - 1);
-            }
-            if (shard_usize == 0) {
-                rows_per_shard = region.rows;
-                dim = region.dim;
-            } else if (region.rows != rows_per_shard or region.dim != dim) {
-                return error.NgramShardGeometryMismatch;
-            }
-            shards[shard_usize] = .{ .file = file_index.?, .offset = region.offset };
-        }
-        const total_rows = std.math.mul(u64, rows_per_shard, shard_count) catch return error.InvalidNgramTensor;
-        return .{ .allocator = allocator, .files = try files_list.toOwnedSlice(allocator), .shards = shards, .rows_per_shard = rows_per_shard, .rows = total_rows, .dim = dim };
-    }
-
-    pub fn open(allocator: std.mem.Allocator, model_dir: []const u8) !Bf16NgramStore {
-        if (CheckpointCatalog.currentFor(model_dir)) |cat| {
-            return openFromCatalog(allocator, cat);
-        }
-        const io = std.Io.Threaded.global_single_threaded.io();
-        var cat = CheckpointCatalog.openWithOptions(allocator, io, model_dir, .{ .require_index = true }) catch |err| return switch (err) {
-            error.SafetensorsTensorOutOfBounds => error.NgramTensorOutOfBounds,
-            error.SafetensorsHeaderTooLarge,
-            error.InvalidSafetensorsHeader,
-            error.SafetensorsPayloadMismatch,
-            error.SafetensorsUnexpectedEof,
-            => error.InvalidNgramTensor,
-            else => err,
-        };
-        defer cat.deinit();
-        return openFromCatalog(allocator, &cat);
-    }
-
-    pub fn deinit(self: *Bf16NgramStore) void {
-        for (self.files) |file| {
-            _ = std.c.close(file.fd);
-            self.allocator.free(file.name);
-        }
-        self.allocator.free(self.files);
-        self.allocator.free(self.shards);
-        self.* = undefined;
-    }
-
-    pub fn gather(self: *const Bf16NgramStore, row_ids: []const i64, out: []f32) !void {
-        if (out.len != row_ids.len * self.dim) return error.InvalidNgramOutput;
-        const row_bytes: usize = @as(usize, self.dim) * 2;
-        const raw = try self.allocator.alloc(u8, row_bytes);
-        defer self.allocator.free(raw);
-        for (row_ids, 0..) |row_signed, i| {
-            try self.readRowBytes(row_signed, raw);
-            try self.decodeRowBytes(raw, out[i * self.dim ..][0..self.dim]);
-        }
-    }
-
-    pub fn readRowBytes(self: *const Bf16NgramStore, row_signed: i64, raw: []u8) !void {
-        const row_bytes: usize = @as(usize, self.dim) * 2;
-        if (raw.len != row_bytes or row_signed < 0) return error.NgramRowOutOfRange;
-        const row: u64 = @intCast(row_signed);
-        if (row >= self.rows) return error.NgramRowOutOfRange;
-        const shard_index: usize = @intCast(row / self.rows_per_shard);
-        const local = row % self.rows_per_shard;
-        const shard = self.shards[shard_index];
-        const offset = shard.offset + local * row_bytes;
-        try readExact(self.files[shard.file].fd, raw, offset);
-    }
-
-    pub fn decodeRowBytes(self: *const Bf16NgramStore, raw: []const u8, out: []f32) !void {
-        if (raw.len != @as(usize, self.dim) * 2 or out.len != self.dim) return error.InvalidNgramOutput;
-        for (0..self.dim) |j| {
-            const bits = std.mem.readInt(u16, raw[j * 2 ..][0..2], .little);
-            out[j] = @bitCast(@as(u32, bits) << 16);
-        }
     }
 };
 
@@ -6305,36 +6129,6 @@ test "expert store maps fused safetensors spans and reads identical bytes" {
     try t.expectEqualSlices(u8, file_bytes[8 + header.len + 28 .. 8 + header.len + 32], got[8..12]);
 }
 
-test "bf16 ngram store gathers rows across safetensors shards" {
-    const t = std.testing;
-    const io = t.io;
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    const key0 = "model.language_model.layers.3.ple.ple_embedding.ngram_embedding.shard_0.weight";
-    const key1 = "model.language_model.layers.3.ple.ple_embedding.ngram_embedding.shard_1.weight";
-    const header = try std.fmt.allocPrint(t.allocator, "{{\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[0,8]}},\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[8,16]}}}}", .{ key0, key1 });
-    defer t.allocator.free(header);
-    const file_bytes = try t.allocator.alloc(u8, 8 + header.len + 16);
-    defer t.allocator.free(file_bytes);
-    std.mem.writeInt(u64, file_bytes[0..8], header.len, .little);
-    @memcpy(file_bytes[8 .. 8 + header.len], header);
-    const values = [_]u16{ 0x3f80, 0x4000, 0x4040, 0x4080, 0x40a0, 0x40c0, 0x40e0, 0x4100 };
-    @memcpy(file_bytes[8 + header.len ..], std.mem.sliceAsBytes(&values));
-    try tmp.dir.writeFile(io, .{ .sub_path = "table.safetensors", .data = file_bytes });
-    const index = try std.fmt.allocPrint(t.allocator, "{{\"weight_map\":{{\"{s}\":\"table.safetensors\",\"{s}\":\"table.safetensors\"}}}}", .{ key0, key1 });
-    defer t.allocator.free(index);
-    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index });
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path_len = try tmp.dir.realPath(io, &path_buf);
-    var store = try Bf16NgramStore.open(t.allocator, path_buf[0..path_len]);
-    defer store.deinit();
-    try t.expectEqual(@as(u64, 4), store.rows);
-    try t.expectEqual(@as(u32, 2), store.dim);
-    var out: [4]f32 = undefined;
-    try store.gather(&.{ 0, 3 }, &out);
-    try t.expectEqualSlices(f32, &.{ 1.0, 2.0, 7.0, 8.0 }, &out);
-}
-
 test "expert stream slab operand preserves direct gather output" {
     try mlx.requireGpu();
     const t = std.testing;
@@ -6427,41 +6221,6 @@ test "real qwen expert store spans and source bytes are exact" {
     try t.expectEqualSlices(u8, direct, combined);
 }
 
-pub fn writeTinyExpertCheckpoint(allocator: std.mem.Allocator, dir: std.Io.Dir, experts: u16, hidden: u32, inter: u32) ![]u8 {
-    const io = std.testing.io;
-    const gate_key = "model.language_model.layers.0.mlp.experts.gate_up_proj";
-    const down_key = "model.language_model.layers.0.mlp.experts.down_proj";
-    const gate_bytes: usize = @as(usize, experts) * 2 * inter * hidden * 2;
-    const down_bytes: usize = @as(usize, experts) * hidden * inter * 2;
-    const header = try std.fmt.allocPrint(
-        allocator,
-        "{{\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d},{d}],\"data_offsets\":[0,{d}]}},\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d},{d}],\"data_offsets\":[{d},{d}]}}}}",
-        .{ gate_key, experts, 2 * inter, hidden, gate_bytes, down_key, experts, hidden, inter, gate_bytes, gate_bytes + down_bytes },
-    );
-    defer allocator.free(header);
-    const file_bytes = try allocator.alloc(u8, 8 + header.len + gate_bytes + down_bytes);
-    errdefer allocator.free(file_bytes);
-    std.mem.writeInt(u64, file_bytes[0..8], header.len, .little);
-    @memcpy(file_bytes[8..][0..header.len], header);
-    const payload = file_bytes[8 + header.len ..];
-    var i: usize = 0;
-    while (i + 1 < payload.len) : (i += 2) {
-        const mixed = (@as(u64, i / 2) +% 1) *% 0x9E3779B97F4A7C15;
-        const sign: u16 = @intCast((mixed >> 40) & 1);
-        const bits: u16 = (sign << 15) | (0x3e00 +% @as(u16, @intCast((mixed >> 53) % 0x0200)));
-        std.mem.writeInt(u16, payload[i..][0..2], bits, .little);
-    }
-    try dir.writeFile(io, .{ .sub_path = "experts.safetensors", .data = file_bytes });
-    const index = try std.fmt.allocPrint(
-        allocator,
-        "{{\"weight_map\":{{\"{s}\":\"experts.safetensors\",\"{s}\":\"experts.safetensors\"}}}}",
-        .{ gate_key, down_key },
-    );
-    defer allocator.free(index);
-    try dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index });
-    return file_bytes;
-}
-
 fn writeTinyExpertCheckpointLayers(allocator: std.mem.Allocator, dir: std.Io.Dir, layers: u16, experts: u16, hidden: u32, inter: u32) ![]u8 {
     const io = std.testing.io;
     if (layers == 0 or experts == 0 or hidden == 0 or inter == 0) return error.InvalidTestGeometry;
@@ -6530,7 +6289,7 @@ test "expert stream zero copy hit refills nothing and keeps the slab operand" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    const raw = try writeTinyExpertCheckpoint(t.allocator, tmp.dir, 4, 64, 64);
+    const raw = try fixtures.writeTinyExpertCheckpoint(t.allocator, tmp.dir, 4, 64, 64);
     defer t.allocator.free(raw);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path_len = try tmp.dir.realPath(t.io, &path_buf);
@@ -6572,7 +6331,7 @@ const TinyEngine = struct {
         const t = std.testing;
         var tmp = t.tmpDir(.{});
         errdefer tmp.cleanup();
-        const raw = try writeTinyExpertCheckpoint(t.allocator, tmp.dir, experts, 64, 64);
+        const raw = try fixtures.writeTinyExpertCheckpoint(t.allocator, tmp.dir, experts, 64, 64);
         errdefer t.allocator.free(raw);
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const path_len = try tmp.dir.realPath(t.io, &path_buf);
@@ -7079,190 +6838,11 @@ test "expert stream a streamed reader holds its slab lease until the next route 
     try t.expectEqual(@as(usize, 0), slab.readerCount());
 }
 
-pub const TinyQuantPack = struct {
-    allocator: std.mem.Allocator,
-    file: []u8,
-    data: [quant.component_count][]align(4) u8,
-    rows: [quant.component_count]u32,
-    cols: [quant.component_count]u32,
-
-    pub fn dtypeOf(ci: usize) mlx.mlx_dtype {
-        return if (quant.partOf(@fromBackingInt(@intCast(ci))) == .weight) .uint32 else .bfloat16;
-    }
-
-    pub fn residentBank(self: *const TinyQuantPack, experts: u16, ci: usize) mlx.HostArrayRefused!mlx.mlx_array {
-        const shape = [_]c_int{ @intCast(experts), @intCast(self.rows[ci]), @intCast(self.cols[ci]) };
-        return try mlx.newData(self.data[ci].ptr, &shape, dtypeOf(ci));
-    }
-
-    pub fn deinit(self: *TinyQuantPack) void {
-        for (self.data) |slice| self.allocator.free(slice);
-        self.allocator.free(self.file);
-        self.* = undefined;
-    }
-};
-
-pub fn writeTinyQuantCheckpoint(
-    allocator: std.mem.Allocator,
-    dir: std.Io.Dir,
-    seed: u64,
-    experts: u16,
-    hidden: u32,
-    inter: u32,
-    group_size: u32,
-    bits: [3]u32,
-) !TinyQuantPack {
-    const io = std.testing.io;
-    var prng = std.Random.DefaultPrng.init(seed);
-    const rnd = prng.random();
-    var pack = TinyQuantPack{
-        .allocator = allocator,
-        .file = &.{},
-        .data = @splat(&.{}),
-        .rows = @splat(0),
-        .cols = @splat(0),
-    };
-    errdefer {
-        for (pack.data) |slice| if (slice.len != 0) allocator.free(slice);
-    }
-    var header: std.ArrayList(u8) = .empty;
-    defer header.deinit(allocator);
-    var index: std.ArrayList(u8) = .empty;
-    defer index.deinit(allocator);
-    try header.append(allocator, '{');
-    try index.appendSlice(allocator, "{\"weight_map\":{");
-    var offset: u64 = 0;
-    var key_buf: [192]u8 = undefined;
-    for (0..quant.component_count) |ci| {
-        const c: quant.Component = @fromBackingInt(@intCast(ci));
-        const projection = quant.projectionOf(c);
-        const in_dim: u32 = if (projection == .down) inter else hidden;
-        const is_weight = quant.partOf(c) == .weight;
-        pack.rows[ci] = if (projection == .down) hidden else inter;
-        pack.cols[ci] = if (is_weight) in_dim * bits[@backingInt(projection)] / 32 else in_dim / group_size;
-        const elem: u64 = if (is_weight) 4 else 2;
-        const span_bytes: usize = @intCast(@as(u64, experts) * pack.rows[ci] * pack.cols[ci] * elem);
-        const buffer = try allocator.alignedAlloc(u8, .@"4", span_bytes);
-        pack.data[ci] = buffer;
-        if (is_weight) {
-            const words: []u32 = @alignCast(std.mem.bytesAsSlice(u32, buffer));
-            for (words) |*word| word.* = rnd.int(u32);
-        } else {
-            const halves: []u16 = @alignCast(std.mem.bytesAsSlice(u16, buffer));
-            const wanted = quant.partOf(c) == .scales;
-            for (halves) |*half| {
-                const value: f32 = if (wanted) 0.002 + rnd.float(f32) * 0.01 else -0.05 + rnd.float(f32) * 0.1;
-                half.* = @truncate(@as(u32, @bitCast(value)) >> 16);
-            }
-        }
-        const key = try quant.tensorKey(&key_buf, 0, c);
-        const sep: []const u8 = if (ci == 0) "" else ",";
-        const entry = try std.fmt.allocPrint(allocator, "{s}\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d},{d},{d}],\"data_offsets\":[{d},{d}]}}", .{
-            sep, key, if (is_weight) "U32" else "BF16", experts, pack.rows[ci], pack.cols[ci], offset, offset + span_bytes,
-        });
-        defer allocator.free(entry);
-        try header.appendSlice(allocator, entry);
-        const mapping = try std.fmt.allocPrint(allocator, "{s}\"{s}\":\"experts.safetensors\"", .{ sep, key });
-        defer allocator.free(mapping);
-        try index.appendSlice(allocator, mapping);
-        offset += span_bytes;
-    }
-    try header.append(allocator, '}');
-    try index.appendSlice(allocator, "}}");
-    const file_bytes = try allocator.alloc(u8, 8 + header.items.len + @as(usize, @intCast(offset)));
-    errdefer allocator.free(file_bytes);
-    std.mem.writeInt(u64, file_bytes[0..8], header.items.len, .little);
-    @memcpy(file_bytes[8..][0..header.items.len], header.items);
-    var at: usize = 8 + header.items.len;
-    for (pack.data) |slice| {
-        @memcpy(file_bytes[at..][0..slice.len], slice);
-        at += slice.len;
-    }
-    try dir.writeFile(io, .{ .sub_path = "experts.safetensors", .data = file_bytes });
-    try dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index.items });
-    pack.file = file_bytes;
-    return pack;
-}
-
-pub fn writeTinyMxfp4Checkpoint(
-    allocator: std.mem.Allocator,
-    dir: std.Io.Dir,
-    experts: u16,
-    hidden: u32,
-    inter: u32,
-) ![]u8 {
-    const io = std.testing.io;
-    const Plan = struct {
-        offset: u64,
-        len: u64,
-        scale: bool,
-    };
-    var header: std.ArrayList(u8) = .empty;
-    defer header.deinit(allocator);
-    var index: std.ArrayList(u8) = .empty;
-    defer index.deinit(allocator);
-    try header.append(allocator, '{');
-    try index.appendSlice(allocator, "{\"weight_map\":{");
-    var plans: [6]Plan = undefined;
-    var plan_count: usize = 0;
-    var offset: u64 = 0;
-    var key_buf: [192]u8 = undefined;
-    for ([_]quant.Projection{ .gate, .up, .down }) |projection| {
-        for ([_]quant.Part{ .weight, .scales }) |part| {
-            const key = try quant.mxfp4TensorKey(&key_buf, 1, projection, part);
-            const in_dim: u64 = if (projection == .down) inter else hidden;
-            const rows: u64 = if (projection == .down) hidden else inter;
-            const cols: u64 = if (part == .weight) in_dim / 8 else in_dim / 32;
-            const elem: u64 = if (part == .weight) 4 else 1;
-            const len = @as(u64, experts) * rows * cols * elem;
-            const sep: []const u8 = if (plan_count == 0) "" else ",";
-            const entry = try std.fmt.allocPrint(allocator, "{s}\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d},{d},{d}],\"data_offsets\":[{d},{d}]}}", .{
-                sep,
-                key,
-                if (part == .weight) "U32" else "U8",
-                experts,
-                rows,
-                cols,
-                offset,
-                offset + len,
-            });
-            defer allocator.free(entry);
-            try header.appendSlice(allocator, entry);
-            const mapping = try std.fmt.allocPrint(allocator, "{s}\"{s}\":\"mxfp4.safetensors\"", .{ sep, key });
-            defer allocator.free(mapping);
-            try index.appendSlice(allocator, mapping);
-            plans[plan_count] = .{ .offset = offset, .len = len, .scale = part == .scales };
-            plan_count += 1;
-            offset += len;
-        }
-    }
-    try header.append(allocator, '}');
-    try index.appendSlice(allocator, "}}");
-
-    const file_bytes = try allocator.alloc(u8, 8 + header.items.len + @as(usize, @intCast(offset)));
-    errdefer allocator.free(file_bytes);
-    std.mem.writeInt(u64, file_bytes[0..8], header.items.len, .little);
-    @memcpy(file_bytes[8..][0..header.items.len], header.items);
-    const payload = file_bytes[8 + header.items.len ..];
-    for (plans[0..plan_count], 0..) |plan, component| {
-        const out = payload[@intCast(plan.offset)..][0..@intCast(plan.len)];
-        if (plan.scale) {
-            const codes = [_]u8{ 0, 125, 126, 127, 128, 129, 254, 255 };
-            for (out, 0..) |*byte, i| byte.* = codes[(i + component) % codes.len];
-        } else {
-            for (out, 0..) |*byte, i| byte.* = @truncate(i * 17 + component * 29);
-        }
-    }
-    try dir.writeFile(io, .{ .sub_path = "mxfp4.safetensors", .data = file_bytes });
-    try dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index.items });
-    return file_bytes;
-}
-
 test "expert stream MXFP4 header spans and fills preserve native bytes" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    const raw = try writeTinyMxfp4Checkpoint(t.allocator, tmp.dir, 2, 32, 32);
+    const raw = try fixtures.writeTinyMxfp4Checkpoint(t.allocator, tmp.dir, 2, 32, 32);
     defer t.allocator.free(raw);
 
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -7363,7 +6943,7 @@ test "expert stream MXFP4 keeps nine component ids but imports and leases only s
     try mlx.requireGpu();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    const raw = try writeTinyMxfp4Checkpoint(t.allocator, tmp.dir, 2, 32, 32);
+    const raw = try fixtures.writeTinyMxfp4Checkpoint(t.allocator, tmp.dir, 2, 32, 32);
     defer t.allocator.free(raw);
 
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -7433,7 +7013,7 @@ test "expert stream quantized slabs alias the nine pack tensors and remap ids" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var pack = try writeTinyQuantCheckpoint(t.allocator, tmp.dir, 0x51ab, 4, 64, 64, 32, .{ 4, 8, 4 });
+    var pack = try fixtures.writeTinyQuantCheckpoint(t.allocator, tmp.dir, 0x51ab, 4, 64, 64, 32, .{ 4, 8, 4 });
     defer pack.deinit();
     const raw = pack.file;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;

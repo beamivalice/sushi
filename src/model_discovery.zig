@@ -23,6 +23,8 @@ const pack_state = @import("pack_state.zig");
 const dflash = @import("dflash.zig");
 const mtp = @import("mtp.zig");
 const expert_stream = @import("expert_stream.zig");
+const expert_stream_fixtures = @import("expert_stream_fixtures_test.zig");
+const ngram_store = @import("ngram_store.zig");
 const expert_quant = @import("expert_quant.zig");
 const expert_io = @import("expert_io.zig");
 const sushi_exl3 = @import("sushi_exl3");
@@ -303,7 +305,7 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
                 .intermediate = geometry.intermediate,
             }) catch return null;
             experts.deinit();
-            var table = expert_stream.Bf16NgramStore.open(allocator, model_dir) catch return null;
+            var table = ngram_store.Bf16NgramStore.open(allocator, model_dir) catch return null;
             defer table.deinit();
             if (table.dim != 160 or table.rows != 320_001_536) return null;
         },
@@ -1945,7 +1947,7 @@ test "mimo_v2 streaming discovery validates MXFP4 headers without a PLE table" {
     try testing.expect(isSupportedModelType("mimo_v2"));
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const bytes = try expert_stream.writeTinyMxfp4Checkpoint(a, tmp.dir, 4, 64, 32);
+    const bytes = try expert_stream_fixtures.writeTinyMxfp4Checkpoint(a, tmp.dir, 4, 64, 32);
     defer a.free(bytes);
     try tmp.dir.writeFile(testing.io, .{
         .sub_path = "config.json",

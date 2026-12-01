@@ -11,6 +11,7 @@ const engram_mod = @import("../engram.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const mlx_pages = @import("../mlx_pages.zig");
 const expert_stream = @import("../expert_stream.zig");
+const expert_stream_fixtures = @import("../expert_stream_fixtures_test.zig");
 const kv_quant = @import("../kv_quant.zig");
 const row_store = @import("../row_store.zig");
 const arch_seats = @import("../arch/seats.zig");
@@ -5361,7 +5362,7 @@ test "hy4 caller scratch: cachePenalty with cache_bias > 0 reuses StreamScratch.
     defer _ = mlx.mlx_stream_free(cpu);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var pack = try expert_stream.writeTinyQuantCheckpoint(std.testing.allocator, tmp.dir, 0x51ab, 4, 64, 64, 32, .{ 4, 8, 4 });
+    var pack = try expert_stream_fixtures.writeTinyQuantCheckpoint(std.testing.allocator, tmp.dir, 0x51ab, 4, 64, 64, 32, .{ 4, 8, 4 });
     defer pack.deinit();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];

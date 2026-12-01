@@ -3,6 +3,7 @@ const trunk = @import("trunk.zig");
 const arch_kernels = @import("arch/kernels.zig");
 const std = @import("std");
 const expert_stream_mod = @import("expert_stream.zig");
+const expert_stream_fixtures = @import("expert_stream_fixtures_test.zig");
 const mlx = @import("mlx.zig");
 const test_support = @import("test_support.zig");
 const attn256MaxDiff = test_support.attn256MaxDiff;
@@ -2095,7 +2096,7 @@ test "a streamed quantized slab matches the resident bank through the same kerne
     for ([_]u32{ 4, 8 }) |bits| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        var pack = try expert_stream_mod.writeTinyQuantCheckpoint(alloc, tmp.dir, 0x9e37 + bits, experts, hidden, inter, gs, .{ bits, bits, bits });
+        var pack = try expert_stream_fixtures.writeTinyQuantCheckpoint(alloc, tmp.dir, 0x9e37 + bits, experts, hidden, inter, gs, .{ bits, bits, bits });
         defer pack.deinit();
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
