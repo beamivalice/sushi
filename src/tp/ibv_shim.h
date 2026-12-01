@@ -75,9 +75,11 @@ int ibv_shim_post_send(ibv_shim_qp* qp, uint64_t wr_id, uint64_t addr, uint32_t 
 int ibv_shim_post_recv(ibv_shim_qp* qp, uint64_t wr_id, uint64_t addr, uint32_t length, uint32_t lkey);
 int ibv_shim_poll_cq(ibv_shim_cq* cq, int num_entries, ibv_shim_wc* out_wcs);
 
-// ARMv8.6-a native bfloat16 reductions (0.31 us vs 0.94 us for 5120 elems).
+// Bfloat16 reductions: runtime-dispatched to ARMv8.6-A FEAT_BF16 when present, else software fallback.
 void ibv_shim_bf16_sum_inplace(const uint16_t* __restrict src, uint16_t* __restrict dst, size_t n);
 void ibv_shim_bf16_sum2(const uint16_t* __restrict a, const uint16_t* __restrict b, uint16_t* __restrict out, size_t n);
+void ibv_shim_bf16_sum_inplace_sw(const uint16_t* __restrict src, uint16_t* __restrict dst, size_t n);
+void ibv_shim_bf16_sum2_sw(const uint16_t* __restrict a, const uint16_t* __restrict b, uint16_t* __restrict out, size_t n);
 
 #ifdef __cplusplus
 }

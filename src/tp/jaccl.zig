@@ -57,6 +57,7 @@ pub fn reduceCopySlice(comptime dt: DType, src_bytes: []const u8, dst_bytes: []u
 }
 
 pub fn reduceAddSlice(comptime dt: DType, src_bytes: []const u8, dst_bytes: []u8) void {
+    if (src_bytes.len < dt.elemBytes()) return;
     switch (dt) {
         .f32 => {
             const s: [*]const f32 = @ptrCast(@alignCast(src_bytes.ptr));
@@ -88,6 +89,7 @@ pub fn reduceAddSlice(comptime dt: DType, src_bytes: []const u8, dst_bytes: []u8
 }
 
 pub fn reduceAddTwoSlice(comptime dt: DType, a_bytes: []const u8, b_bytes: []const u8, dst_bytes: []u8) void {
+    if (a_bytes.len < dt.elemBytes()) return;
     switch (dt) {
         .f32 => {
             const a: [*]const f32 = @ptrCast(@alignCast(a_bytes.ptr));
@@ -2105,6 +2107,152 @@ test "jaccl: bufferSizeFromMessage and bf16 round-trip / sum match MLX bfloat16_
         const want = f32ToBf16(bf16ToF32(va[i]) + bf16ToF32(vb[i]));
         try t.expectEqual(want, vo1[i]);
         try t.expectEqual(want, vo2[i]);
+    }
+}
+
+test "jaccl: bf16 software fallback matches Zig IEEE reference and dispatched reductions across edge cases" {
+    const t = std.testing;
+
+    const Case = struct { a: u16, b: u16, want: ?u16 = null };
+    const cases = [_]Case{
+        // Normal values (positive, negative, cancellation, mixed magnitudes)
+        .{ .a = f32ToBf16(1.0), .b = f32ToBf16(2.5), .want = f32ToBf16(3.5) },
+        .{ .a = f32ToBf16(-1.25), .b = f32ToBf16(0.5), .want = f32ToBf16(-0.75) },
+        .{ .a = f32ToBf16(42.0), .b = f32ToBf16(-42.0), .want = 0x0000 },
+        .{ .a = f32ToBf16(1024.0), .b = f32ToBf16(0.125) },
+        // Exact halfway round-to-nearest-even ties (even LSB stays, odd LSB rounds up)
+        .{ .a = 0x3f80, .b = 0x3b80, .want = 0x3f80 }, // 1.0 (even) + 2^-8 -> 1.0
+        .{ .a = 0x3f81, .b = 0x3b80, .want = 0x3f82 }, // (1.0 + 2^-7) (odd) + 2^-8 -> 1.0 + 2^-6
+        .{ .a = 0xbf80, .b = 0xbb80, .want = 0xbf80 }, // -1.0 (even) + -2^-8 -> -1.0
+        .{ .a = 0xbf81, .b = 0xbb80, .want = 0xbf82 }, // -(1.0 + 2^-7) (odd) + -2^-8 -> -(1.0 + 2^-6)
+        .{ .a = 0x3f80, .b = 0x3b81, .want = 0x3f81 }, // just above halfway -> rounds up despite even LSB
+        // Signed zeros
+        .{ .a = 0x0000, .b = 0x0000, .want = 0x0000 }, // +0 + +0 = +0
+        .{ .a = 0x8000, .b = 0x8000, .want = 0x8000 }, // -0 + -0 = -0
+        .{ .a = 0x0000, .b = 0x8000, .want = 0x0000 }, // +0 + -0 = +0
+        .{ .a = 0x8000, .b = 0x0000, .want = 0x0000 }, // -0 + +0 = +0
+        // Infinities
+        .{ .a = 0x7f80, .b = f32ToBf16(1.0), .want = 0x7f80 }, // +Inf + 1 = +Inf
+        .{ .a = 0xff80, .b = f32ToBf16(-1.0), .want = 0xff80 }, // -Inf + -1 = -Inf
+        .{ .a = 0x7f80, .b = 0x7f80, .want = 0x7f80 }, // +Inf + +Inf = +Inf
+        .{ .a = 0x7f80, .b = 0xff80, .want = 0x7fc0 }, // +Inf + -Inf = qNaN
+        // qNaN and sNaN preservation/quietening (including operand-order and -sNaN)
+        .{ .a = 0x7fc1, .b = f32ToBf16(1.0), .want = 0x7fc1 }, // qNaN + 1
+        .{ .a = 0xffc5, .b = f32ToBf16(1.0), .want = 0xffc5 }, // -qNaN + 1
+        .{ .a = 0x7fc1, .b = 0x7fc2, .want = 0x7fc1 }, // qNaN + qNaN -> first operand (a/dst)
+        .{ .a = 0x7fc2, .b = 0x7fc1, .want = 0x7fc2 }, // qNaN + qNaN reversed operand order
+        .{ .a = 0x7f81, .b = f32ToBf16(1.0), .want = 0x7fc1 }, // sNaN + 1 -> quietened
+        .{ .a = f32ToBf16(1.0), .b = 0x7f81, .want = 0x7fc1 }, // 1 + sNaN -> quietened
+        .{ .a = 0xff81, .b = f32ToBf16(1.0), .want = 0xffc1 }, // -sNaN + 1 -> quietened, sign preserved
+        .{ .a = f32ToBf16(1.0), .b = 0xff81, .want = 0xffc1 }, // 1 + -sNaN -> quietened, sign preserved
+        // Subnormals (staying subnormal, crossing into normal, negative, cancellation)
+        .{ .a = 0x0001, .b = 0x0001, .want = 0x0002 },
+        .{ .a = 0x007f, .b = 0x0001, .want = 0x0080 },
+        .{ .a = 0x8001, .b = 0x8001, .want = 0x8002 },
+        .{ .a = 0x807f, .b = 0x8001, .want = 0x8080 },
+        .{ .a = 0x0040, .b = 0x8040, .want = 0x0000 },
+        // Overflow to Inf (direct sum and halfway-tie rounding overflow)
+        .{ .a = 0x7f7f, .b = 0x7f7f, .want = 0x7f80 },
+        .{ .a = 0xff7f, .b = 0xff7f, .want = 0xff80 },
+        .{ .a = 0x7f7f, .b = 0x7b00, .want = 0x7f80 },
+        .{ .a = 0xff7f, .b = 0xfb00, .want = 0xff80 },
+        // Extra lanes so cases.len > 32 exercises the 32-elem vector loop and scalar tail
+        .{ .a = f32ToBf16(-3.75), .b = f32ToBf16(1.5), .want = f32ToBf16(-2.25) },
+        .{ .a = 0x0080, .b = 0x0001, .want = 0x0081 },
+        .{ .a = f32ToBf16(65536.0), .b = f32ToBf16(1.0), .want = f32ToBf16(65536.0) },
+    };
+
+    var a_buf: [cases.len]u16 = undefined;
+    var b_buf: [cases.len]u16 = undefined;
+    var sw_inplace: [cases.len]u16 = undefined;
+    var sw_sum2: [cases.len]u16 = undefined;
+    var pub_inplace: [cases.len]u16 = undefined;
+    var pub_sum2: [cases.len]u16 = undefined;
+    for (cases, 0..) |cs, i| {
+        a_buf[i] = cs.a;
+        b_buf[i] = cs.b;
+        sw_inplace[i] = cs.a;
+        pub_inplace[i] = cs.a;
+    }
+
+    c.ibv_shim_bf16_sum_inplace_sw(&b_buf, &sw_inplace, cases.len);
+    c.ibv_shim_bf16_sum2_sw(&a_buf, &b_buf, &sw_sum2, cases.len);
+    reduceAddSlice(.bf16, std.mem.sliceAsBytes(&b_buf), std.mem.sliceAsBytes(&pub_inplace));
+    reduceAddTwoSlice(.bf16, std.mem.sliceAsBytes(&a_buf), std.mem.sliceAsBytes(&b_buf), std.mem.sliceAsBytes(&pub_sum2));
+
+    for (cases, 0..) |cs, i| {
+        const ref = f32ToBf16(bf16ToF32(a_buf[i]) + bf16ToF32(b_buf[i]));
+        if (cs.want) |w| try t.expectEqual(w, ref);
+        try t.expectEqual(ref, sw_inplace[i]);
+        try t.expectEqual(ref, sw_sum2[i]);
+        try t.expectEqual(ref, pub_inplace[i]);
+        try t.expectEqual(ref, pub_sum2[i]);
+
+        // Also exercise the scalar tail (n = 1) for every edge case.
+        var s_in = [_]u16{cs.a};
+        var s_out = [_]u16{0};
+        const s_b = [_]u16{cs.b};
+        c.ibv_shim_bf16_sum_inplace_sw(&s_b, &s_in, 1);
+        c.ibv_shim_bf16_sum2_sw(&[_]u16{cs.a}, &s_b, &s_out, 1);
+        try t.expectEqual(ref, s_in[0]);
+        try t.expectEqual(ref, s_out[0]);
+    }
+
+    // n = 0 must be a no-op on both software and dispatched paths.
+    var sentinel_a = [_]u16{0xbeef};
+    var sentinel_b = [_]u16{0xdead};
+    var sentinel_out = [_]u16{0x1234};
+    c.ibv_shim_bf16_sum_inplace_sw(&sentinel_b, &sentinel_a, 0);
+    c.ibv_shim_bf16_sum2_sw(&sentinel_a, &sentinel_b, &sentinel_out, 0);
+    c.ibv_shim_bf16_sum_inplace(&sentinel_b, &sentinel_a, 0);
+    c.ibv_shim_bf16_sum2(&sentinel_a, &sentinel_b, &sentinel_out, 0);
+    reduceAddSlice(.bf16, &.{}, &.{});
+    reduceAddTwoSlice(.bf16, &.{}, &.{}, &.{});
+    try t.expectEqual(@as(u16, 0xbeef), sentinel_a[0]);
+    try t.expectEqual(@as(u16, 0x1234), sentinel_out[0]);
+
+    // Sub-element unaligned slices (< dt.elemBytes()) must return early before @alignCast.
+    var raw_a: [8]u8 align(4) = .{ 0xaa, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77 };
+    var raw_b: [8]u8 align(4) = .{ 0xbb, 0x12, 0x23, 0x34, 0x45, 0x56, 0x67, 0x78 };
+    var raw_dst: [8]u8 align(4) = .{ 0xcc, 0x99, 0xab, 0xcd, 0xef, 0x01, 0x02, 0x03 };
+    const raw_dst_orig = raw_dst;
+    reduceAddSlice(.bf16, raw_a[1..2], raw_dst[1..2]);
+    reduceAddTwoSlice(.bf16, raw_a[1..2], raw_b[1..2], raw_dst[1..2]);
+    reduceAddSlice(.f16, raw_a[1..2], raw_dst[1..2]);
+    reduceAddTwoSlice(.f16, raw_a[1..2], raw_b[1..2], raw_dst[1..2]);
+    reduceAddSlice(.f32, raw_a[1..2], raw_dst[1..2]);
+    reduceAddTwoSlice(.f32, raw_a[1..2], raw_b[1..2], raw_dst[1..2]);
+    reduceAddSlice(.f32, raw_a[1..4], raw_dst[1..4]);
+    reduceAddTwoSlice(.f32, raw_a[1..4], raw_b[1..4], raw_dst[1..4]);
+    reduceAddSlice(.u32, raw_a[1..4], raw_dst[1..4]);
+    reduceAddTwoSlice(.u32, raw_a[1..4], raw_b[1..4], raw_dst[1..4]);
+    reduceAddSlice(.u8, raw_a[1..1], raw_dst[1..1]);
+    reduceAddTwoSlice(.u8, raw_a[1..1], raw_b[1..1], raw_dst[1..1]);
+    try t.expectEqualSlices(u8, &raw_dst_orig, &raw_dst);
+
+    // Odd length (n = 17) covering vector + scalar tails on both paths.
+    var odd_a: [17]u16 = undefined;
+    var odd_b: [17]u16 = undefined;
+    var odd_sw_in: [17]u16 = undefined;
+    var odd_sw_2: [17]u16 = undefined;
+    var odd_pub_in: [17]u16 = undefined;
+    var odd_pub_2: [17]u16 = undefined;
+    for (0..17) |i| {
+        odd_a[i] = cases[i].a;
+        odd_b[i] = cases[i].b;
+        odd_sw_in[i] = odd_a[i];
+        odd_pub_in[i] = odd_a[i];
+    }
+    c.ibv_shim_bf16_sum_inplace_sw(&odd_b, &odd_sw_in, 17);
+    c.ibv_shim_bf16_sum2_sw(&odd_a, &odd_b, &odd_sw_2, 17);
+    reduceAddSlice(.bf16, std.mem.sliceAsBytes(&odd_b), std.mem.sliceAsBytes(&odd_pub_in));
+    reduceAddTwoSlice(.bf16, std.mem.sliceAsBytes(&odd_a), std.mem.sliceAsBytes(&odd_b), std.mem.sliceAsBytes(&odd_pub_2));
+    for (0..17) |i| {
+        const ref = f32ToBf16(bf16ToF32(odd_a[i]) + bf16ToF32(odd_b[i]));
+        try t.expectEqual(ref, odd_sw_in[i]);
+        try t.expectEqual(ref, odd_sw_2[i]);
+        try t.expectEqual(ref, odd_pub_in[i]);
+        try t.expectEqual(ref, odd_pub_2[i]);
     }
 }
 
