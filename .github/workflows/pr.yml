@@ -65,7 +65,7 @@ jobs:
   # Each leg compiles and runs its test binaries (scripts/ci_legs.py; a binary no leg names runs in the last). The
   # runner's GPU is Apple's paravirtual device, which faults or answers wrongly on the kernels here: mlx.requireGpu
   # skips there, as a fixture test does without its pack. The declared step bounds are a big box's; on this 7 GiB
-  # runner a ReleaseFast test compile peaks near 3 GiB, so two run at once.
+  # runner a ReleaseFast test compile peaks near 3 GiB. Two at once ran slower than one after the other on 3 cores.
   test:
     needs: [scope, mlx]
     if: ${{ !cancelled() && needs.mlx.result == 'success' && (needs.scope.result != 'success' || needs.scope.outputs.zig == 'true') }}
@@ -102,7 +102,7 @@ jobs:
           targets=test
           if [ "$LEG" = host ]; then targets="install ubench exl3-host-check test"; fi
           # shellcheck disable=SC2086
-          /usr/bin/time -l zig build $targets $STEPS -Doptimize=ReleaseFast -j2 --maxrss 24G --summary all \
+          /usr/bin/time -l zig build $targets $STEPS -Doptimize=ReleaseFast --maxrss 12G --summary all \
             -Dtest-log="$RUNNER_TEMP/tests.tsv" 2>&1 | tee "$RUNNER_TEMP/build.log"
 
       - name: Test report

@@ -16,10 +16,10 @@ import sys
 # minutes: test-server 10, test-deepseek 9, test-cooler 8, test-hy4 7, test-generate 6, test-cooler-requests 5,
 # test-qwen 5, test-glm 5, test-mimo 5, test-kernels 5, test-host 4, test-encoder 4; the host leg also builds sushi (8).
 LEGS = [
-    ("host", ["test-host", "test-sushibar"]),
-    ("server", ["test-server", "test-generate"]),
-    ("cooler", ["test-cooler", "test-cooler-requests", "test-prefix-cache"]),
-    ("archs", ["test-deepseek", "test-hy4", "test-glm"]),
+    ("host", ["test-host", "test-sushibar", "test-encoder"]),
+    ("server", ["test-server", "test-generate", "test-kernels"]),
+    ("cooler", ["test-cooler", "test-cooler-requests", "test-prefix-cache", "test-glm"]),
+    ("archs", ["test-deepseek", "test-hy4"]),
     ("rest", []),
 ]
 

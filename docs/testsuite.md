@@ -554,8 +554,9 @@ arch domain when it reaches that arch widely. A rebase that touched none of its 
   A green run proves the build, the CPU tests and every test's compile, never a kernel's bytes. `SUSHI_TEST_NO_GPU`
   is no stand-in: under it the encoder and MLX fault-site tests fail instead of skipping.
 - A test step declares the RSS of a big box's compile (up to 10 GiB); on the runner a test compile peaks near 3 GiB in
-  ReleaseFast, so the legs pass `-j2 --maxrss 24G` and two compiles overlap. A Debug run compiles 2 to 3 times faster
-  but trips safety checks the suite has not been run under (an integer overflow in a GLM bill test).
+  ReleaseFast, so the legs pass `--maxrss 12G`. Two compiles at once ran slower on its 3 cores than one after the
+  other (`test-hy4` 7 to 16 minutes). A Debug run compiles 2 to 3 times faster but trips safety checks the suite has
+  not been run under (an integer overflow in a GLM bill test).
 
 ## Integration scripts
 
