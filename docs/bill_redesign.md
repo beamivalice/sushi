@@ -76,7 +76,7 @@ Read on the Hy4 line at 534527ca. Each one rules a design in or out.
   by later work without the host waiting, as long as the engine can see the reuse. Only the host's own writes and
   reads care about GPU timing.
 - **There is no bound on passes in flight** (`State.flying` grows), no fixed Cooler budget (every limit is re-read
-  live through `bills.currentGpuMemoryCeiling`), and Hy4's prefill chunk is re-chosen per request and per chunk from
+  live through `bills_machine.currentGpuMemoryCeiling`), and Hy4's prefill chunk is re-chosen per request and per chunk from
   the live headroom (`bills.chooseRequestPrefillChunk`, `adaptivePrefillWidthNow`).
 - **State is ordinary pool buffers that regrow by copy.** Hy4's row stores grow a sixteenth at a time
   (`row_store.Store.growTo`), Qwen's KV by a quarter (`kv_cache.nextCapacityPolicy`); old and new are both live.
@@ -133,7 +133,7 @@ Everything the engine holds for a Cooler load is one of these. `src/ledger.zig` 
 | owner | bytes | known | allocated |
 |---|---|---|---|
 | `weights` | everything the loader maps: the pack index's tensors, each rounded to pages (`model.ownedRegion`), and the weights a load builds and moves out of the pool (`model.ownInPlace`: decoded banks, a gather's copy, a widened head) | the index before the load; the built ones at the seal, and from a dry load at [stage 8](#build) | load |
-| `slots` | the expert stream's slabs, bounce, union workspace and kept scales, `expert_stream.budgetLedger` | before the load | load |
+| `slots` | the expert stream's slabs, bounce, union workspace and kept scales, `expert_plan.budgetLedger` | before the load | load |
 | `static` | what the load makes on the engine and keeps: tables, maps, kernel configs' arrays, the counter page, the touch scratch, and every cache of engine arrays, filled at load ([below](#caches)) | measured at the seal, cached for the next preflight; from a dry load at stage 8 | load |
 | `arena` | own narrow arena (`G_narrow + D·H_narrow`) plus any shared wide arena delta (`G_wide + D·H_wide`, [part 6](#arena)) | from the plan | load |
 | `pipelines` | the compiled pipelines, measured once per GPU class and build | at the load's end | load |
@@ -150,7 +150,7 @@ admission    = model bill + sum(admitted and parked request bills) <= budget    
 - **The pool closes at the seal.** `arch_cooler.warmEnded` already seals pipelines; from there `core.poolStore`
   refuses (`PoolClosed`). What the pool holds then is `static`, counted from its own stats. Offline tools
   (`sushi kld`, `sushi convert`, `sushi-ubench`) run [record-then-run](#tools) and never open the pool either.
-- **The ledger replaces the readings.** `bills.currentGpuMemoryCeiling`, `admissionAvailableNow`,
+- **The ledger replaces the readings.** `bills_machine.currentGpuMemoryCeiling`, `admissionAvailableNow`,
   `prefillHeadroomNow`, the lent and parked readings and the pool's atomics are no input of a Cooler bill. Free RAM
   is read as one extra gate that can refuse and never admit ([part 9](#admission)). An owner reserves on the ledger
   before it allocates and allocates exactly what it reserved (`ledger.reserve`), so the two cannot differ.
@@ -422,7 +422,7 @@ cost of the host work twice, which no tool minds.
 <a id="borrow"></a>
 ## 7. Expert slots and the borrow
 
-- **Slots are a pure function of the budget, at load**, as today (`expert_stream.budgetLedger`). What the stream
+- **Slots are a pure function of the budget, at load**, as today (`expert_plan.budgetLedger`). What the stream
   makes while serving today becomes fixed at load: the spec maps (rewritten in place), the kept scales (reserved
   whole), and the union workspace, made at load when the plan lends.
 - **A borrow is an alias, decided at load.** Let `G_keep` be the largest root block of the phases that run while
@@ -495,7 +495,7 @@ Shared owners live in `src/tensor/state/`; an arch's state module composes them.
 <a id="admission"></a>
 ## 9. Budget, context, chunk and admission
 
-- **The budget is fixed when the load ends.** `B` is the planning ceiling read once then (`bills.Ceiling.planning`,
+- **The budget is fixed when the load ends.** `B` is the planning ceiling read once then (`bills_machine.Ceiling.planning`,
   as today: the declared wired limit less what stays unplanned, else the working set), less what MLX holds at rest
   and what other resident models bill. From there Cooler owns `B`.
 - **The context is closed form**: `ctx = (B − model bill − fixed − points) / state bytes per token`, capped by the
@@ -1331,7 +1331,7 @@ Ruled by the owner on 2026-11-23, before stage 3 (the open questions of stage 2)
   - D89: a context a session pinned and a reload can no longer hold refuses the load, as `--ctx-size` does.
 - **D90. A load on the ledger holds its budget whole, with a seal floor and atomic cede for co-residence** (stage 5
   review; amended for Issue #185 cross-model serving). Every memory reading outside its ledger counts `B` as taken, not
-  what the load has allocated: `bills.promisedActive` adds each load's `B` less what the active count already holds of
+  what the load has allocated: `bills_machine.promisedActive` adds each load's `B` less what the active count already holds of
   it (`Ledger.seen`, its model bill as counted at the seal, and its parked state: `ledger.unseenBeside`), for another
   model's preflight (its free RAM too), an off-ledger model's admission and headrooms, and the max-context search; the
   load's own readings read its lines. `B` itself (`static_bill.budgetFor`) counts MLX's cache and the engine's free

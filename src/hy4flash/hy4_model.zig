@@ -258,16 +258,6 @@ const StreamScratch = struct {
         return list.items;
     }
 
-    pub fn ensureCapacity(self: *StreamScratch, gpa: std.mem.Allocator, picks_len: usize, experts: usize, rows: usize) !void {
-        _ = try ensure(u32, &self.picks, gpa, picks_len);
-        _ = try ensure(u16, &self.occurrences, gpa, picks_len);
-        _ = try ensure(u32, &self.slots, gpa, picks_len);
-        _ = try ensure(u32, &self.groups, gpa, picks_len);
-        _ = try ensure(u32, &self.seen, gpa, experts);
-        _ = try ensure(u32, &self.row_ids, gpa, rows);
-        _ = try ensure(f32, &self.mask_v, gpa, picks_len);
-    }
-
     pub fn deinit(self: *StreamScratch, gpa: std.mem.Allocator) void {
         self.picks.deinit(gpa);
         self.occurrences.deinit(gpa);
@@ -4708,8 +4698,8 @@ fn moeStqStreamed(self: *Model, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Mo
     else
         null;
     if (mlx.engine.isStream(o.s) and !dry) {
-        // Flush router before encoding `lat_down` + `moeShared` so `hostPicksAsync` wakes as soon as `router` finishes,
-        // overlapping `lat_down` + `moeShared` on GPU with `hostPicksAsync` and SSD fills.
+        // Flush router before encoding `lat_down` + `moeShared` so `hostPicksAsyncInto` wakes as soon as `router` finishes,
+        // overlapping `lat_down` + `moeShared` on GPU with `hostPicksAsyncInto` and SSD fills.
         try mlx.engine.submit();
     }
     const experts: usize = @intCast(mlx.getShape(m.router.weight)[0]);
@@ -4719,7 +4709,7 @@ fn moeStqStreamed(self: *Model, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Mo
     const dec = self.quant.expert.?;
     const is_wide = shape[0] > exl3.kernels.DECODE_ROWS_MAX;
     const use_split = at == null and is_wide and engine.grouped_union.len == expert_stream.quant.component_count;
-    // Start the independent shared expert before blocking on `hostPicksAsync` so GPU runs it alongside router/SSD wait.
+    // Start the independent shared expert before blocking on `hostPicksAsyncInto` so GPU runs it alongside router/SSD wait.
     const shared_opt: ?Arr = if (at == null) try fwd.moeShared(o, x, m, null) else null;
     if (mlx.engine.isStream(o.s) and !mlx.engine.dryOn()) try mlx.engine.submit();
     const pre_async = prefillSplitAsync(use_split, shape[0], mlx.engine.isStream(o.s), dry, engine.geometry.drop != null, engine.warm_cache_only);
@@ -4736,8 +4726,8 @@ fn moeStqStreamed(self: *Model, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Mo
     }
     errdefer if (pre_async) engine.cancelPrefillSplit();
     // The picks steer the groups: a dry recording makes them up and plans the most groups there can be (D20).
-    // Wide prefill calls `hostPicks` (with `evalPoint`) so the arena host ring reclaims per-layer host asks
-    // across all streamed paths; decode/verify calls `hostPicksAsync` to leave `lat_down` + `moeShared` in flight during SSD fills.
+    // Wide prefill calls `hostPicksInto` (with `evalPoint`) so the arena host ring reclaims per-layer host asks
+    // across all streamed paths; decode/verify calls `hostPicksAsyncInto` to leave `lat_down` + `moeShared` in flight during SSD fills.
     const host = if (is_wide)
         try fwd.hostPicksInto(self.gpa, &self.stream_scratch.picks, o, picks_c, @intCast(experts))
     else
