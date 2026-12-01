@@ -359,6 +359,21 @@ fn buildFzPartBArm(a: std.mem.Allocator, raw_b: []const u8, shared_rows_cap: ?u3
     return common.fcSingleRateNhw(a, b);
 }
 
+// Narrow FFN shards have few shared groups. Put them in flight before the routed work.
+fn narrowShardGrid(comptime shape: []const u8) []const u8 {
+    return "uint fz_lin = uint(threadgroup_position_in_grid.x);\n" ++
+        "if (FC_I34 == 1 && S_ROWS == 1 && FZ_B_FIRST == 0 && " ++ shape ++ ") {\n" ++
+        \\  fz_lin = fz_lin < uint(FZ_NB) ? uint(FZ_NA) + fz_lin : fz_lin - uint(FZ_NB);
+        \\}
+        \\
+        \\
+    ;
+}
+
+const narrow_down_grid = narrowShardGrid("FZ_AY == 6 && ODIM == 5120 && S_ODIM == ODIM && S_IDIM == IDIM && (IDIM == 640 || IDIM == 512)");
+
+const narrow_pair_grid = narrowShardGrid("TOPK == 6 && IDIM == 5120 && S_IDIM == IDIM && S_ODIM == ODIM && (ODIM == 640 || ODIM == 512)");
+
 fn srcFzStage(comptime is_down: bool, comptime group: u32, comptime a_pair1: bool) ?custom.SourceFn {
     if (!custom.is_codegen) return null;
     return struct {
@@ -387,7 +402,8 @@ fn srcFzStage(comptime is_down: bool, comptime group: u32, comptime a_pair1: boo
             else
                 &.{ "xg", "xu", "tg", "tu", "slots", "yg", "yu" };
             const b_ints: []const []const u8 = &.{ "IDIM", "ODIM", "NHW", "ROWS", "SHARED_ROWS" };
-            return common.buildFusedSource(a, a_body, b_body, b_io, b_ints);
+            const grid = if (group != 0 or !a_pair1) common.linear_grid else if (is_down) narrow_down_grid else narrow_pair_grid;
+            return common.buildFusedSourceGrid(a, a_body, b_body, b_io, b_ints, grid);
         }
     }.f;
 }

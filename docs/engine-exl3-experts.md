@@ -606,6 +606,8 @@ or from 1024 rows the decoded path below.
 four groups per layer (five where one expert's down sits below its gate/up: layer 23 has gate/up n32, down n26), streamed;
 trunk SPEC1 (`spec1-w15`) n64, head n96, DSpark stage experts PAIR1 n32 resident, embedding affine 4/64.
 
+The one-row 640- and 512-wide FFN shards schedule all shared gate/up and down groups first. A 16-block interleaved M5 Max microbenchmark against the full a0c83519 library found median gate/up time reductions of 9.22% and 17.57% at those widths and down reductions of 3.53% and 4.06%. All ten mixed-rate banks matched byte for byte. TP4 end-to-end timing is pending.
+
 | tensor (per layer) | codec, n | in -> out | 1 row | verify 2-8 | prefill |
 |---|---|---|---|---|---|
 | routed gate, up / down | PAIR1 n24, n26, n32, n40 (+ mixed class) | 5120 -> 2304 / 2304 -> 5120, 384 experts, top-6 | grouped pair GEMV, fused-mid down, reduce (`moeDecodeClamped`) | same chain, up to 16 rows | per-group NAX GEMM (`moePrefillClamped`, <= 512 experts) |
