@@ -40,6 +40,12 @@ const TokenLogprob = generate_mod.TokenLogprob;
 const GenerationResult = generate_mod.GenerationResult;
 const testing = std.testing;
 
+/// Waits for the pass that wrote `a` on the engine, leaving later passes queued; MLX evaluates its graph.
+fn waitWritten(a: mlx.mlx_array) !void {
+    if (mlx.engine.isOurs(a)) return mlx.engine.waitWritten(a);
+    try mlx.check(mlx.mlx_array_eval(a));
+}
+
 /// What the caches give the next chunk, read where the width is asked at `kv_len` rows in (`bills.chunkGrowthBytes`
 /// prices the growth from it): the KV buffers' rows, the QSA history's and the arch's own row stores' (`Room.rows`).
 fn chunkRoom(xfm: *Trunk, ctx: *const ForwardCtx, config: *const model_mod.ModelConfig, kv_len: usize) !trunk.Room {
@@ -974,6 +980,10 @@ pub const PrefillJob = struct {
                 },
             );
         }
+
+        // The prefill's clock stops when this returns: a first token that may not read the tail logits (masked later,
+        // or forced) would leave their passes for the first decode read to wait on.
+        if (self.sampling.constraint != null or self.sampling.call_force != null) try waitWritten(logits);
 
         // Constrained generation skips the lazy first-sample fast path: we cannot
         // sample the first token until we have applied the grammar mask, and we

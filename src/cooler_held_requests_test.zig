@@ -1790,6 +1790,43 @@ test "cooler contract: a prefill its caller steps forwards one chunk a step, and
     }.run);
 }
 
+test "cooler contract: a prefill whose first token reads no tail logits (a grammar constraint, a forced call token) returns with its passes run, so the prefill unit's clock holds its last span" {
+    try servedOn("hy4flash", &.{"HY4_STQ_TINY"}, struct {
+        fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
+            const ld = try heldLoad(C, dir);
+            const a = testing.allocator;
+            const prefill_plan = @import("prefill_plan.zig");
+            const decode_constraints = @import("decode_constraints.zig");
+            // The scheduler's exits: no first decode forward is queued behind the tail.
+            const options: Generator.InitOptions = .{ .pinned_prefill_chunk = 512, .skip_lazy_preforward = true };
+            const width = prefill_plan.prefillWidth(&ld.xfm.config, 0, options.pinned_prefill_chunk);
+            const long = try a.alloc(u32, width + prefill_plan.TAIL_MERGE_MAX + 1);
+            defer a.free(long);
+            for (long, 0..) |*t, i| t.* = ids[i % ids.len];
+            // `finish` hands the constraint on without reading it.
+            var con: decode_constraints.Constraint = undefined;
+            var cf: decode_constraints.CallForce = .{ .forced = &.{12}, .call_at = 0, .closer_id = null, .phase = .answer, .last = long[long.len - 1] };
+            const turn = arch_handle.turnFor(ld.h, &ld.config);
+            defer turn.end();
+            defer arch_sched.endRequest(&ld.config);
+            var tok = Tokenizer.initEmpty(a);
+            defer tok.deinit();
+            defer ld.xfm.resetCache() catch {};
+            for ([_]SamplingParams{ .{ .temperature = 0.0, .constraint = &con }, .{ .temperature = 0.0, .call_force = &cf } }) |sampling| {
+                try ld.xfm.resetCache();
+                var job = try prefill_job.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, sampling, &.{}, options);
+                defer job.deinit();
+                var chunks: usize = 0;
+                while (try job.step(0) == .more) chunks += 1;
+                try testing.expect(chunks >= 1);
+                var gen = try job.finish();
+                defer gen.deinit(a);
+                try testing.expect(@import("tensor/core.zig").idle());
+            }
+        }
+    }.run);
+}
+
 test "cooler contract: PrefillJob transitions to .failed on fault-injected error in step and finish, and deinit unwinds cleanly" {
     try eachArch(struct {
         fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
