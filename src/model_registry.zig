@@ -34,6 +34,7 @@ const io_util = @import("io_util.zig");
 const generate_mod = @import("generate.zig");
 const log = @import("log.zig");
 const pack_update = @import("pack_update.zig");
+const residency_policy = @import("residency_policy.zig");
 
 /// Bumped every time a model becomes `.ready`; readers compare against the value they last acted on.
 pub var load_generation = std.atomic.Value(u64).init(0);
@@ -1743,22 +1744,121 @@ pub const ModelRegistry = struct {
         return self.pickLruEvictableFiltered(exclude_id, false);
     }
 
-    fn pickLruEvictableFiltered(self: *ModelRegistry, exclude_id: []const u8, skip_ledger: bool) ?*LoadedModel {
-        var best: ?*LoadedModel = null;
-        var best_used: i64 = std.math.maxInt(i64);
-        var it = self.entries.valueIterator();
-        while (it.next()) |entry_ptr| {
-            const entry = entry_ptr.*;
-            if (entry.state != .ready) continue;
-            if (entry.refcount.load(.acquire) != 0) continue;
-            if (std.mem.eql(u8, entry.id, exclude_id)) continue;
-            if (skip_ledger and isLedgerEntry(entry)) continue;
-            if (entry.last_used_ns < best_used) {
-                best_used = entry.last_used_ns;
-                best = entry;
+    /// Stack-backed point-in-time snapshot of active (`.ready`, `.loading`, `.evicting`) entries for
+    /// `residency_policy` decisions. Zero heap allocation up to 64 concurrently active models; falls back
+    /// seamlessly to `self.allocator` above that.
+    const ActiveSnapshot = struct {
+        const stack_cap = 64;
+
+        ptrs_stack: [stack_cap]*LoadedModel = undefined,
+        entries_stack: [stack_cap]residency_policy.Entry = undefined,
+        ptrs_heap: ?[]*LoadedModel = null,
+        entries_heap: ?[]residency_policy.Entry = null,
+        ptrs: []*LoadedModel = &.{},
+        entries: []residency_policy.Entry = &.{},
+        target_index: ?usize = null,
+        allocator: ?std.mem.Allocator = null,
+
+        fn captureLocked(self: *ActiveSnapshot, reg: *const ModelRegistry, target_id: ?[]const u8) error{OutOfMemory}!void {
+            var active_count: usize = 0;
+            var it_count = reg.entries.valueIterator();
+            while (@constCast(&it_count).next()) |entry_ptr| {
+                switch (entry_ptr.*.state) {
+                    .ready, .loading, .evicting => active_count += 1,
+                    .unloaded, .error_state => {},
+                }
+            }
+            if (active_count <= stack_cap) {
+                self.ptrs = self.ptrs_stack[0..active_count];
+                self.entries = self.entries_stack[0..active_count];
+            } else {
+                const ptrs_mem = try reg.allocator.alloc(*LoadedModel, active_count);
+                errdefer reg.allocator.free(ptrs_mem);
+                const entries_mem = try reg.allocator.alloc(residency_policy.Entry, active_count);
+                self.ptrs_heap = ptrs_mem;
+                self.entries_heap = entries_mem;
+                self.ptrs = ptrs_mem;
+                self.entries = entries_mem;
+                self.allocator = reg.allocator;
+            }
+            var idx: usize = 0;
+            var it = reg.entries.valueIterator();
+            while (@constCast(&it).next()) |entry_ptr| {
+                const entry = entry_ptr.*;
+                const pstate: residency_policy.State = switch (entry.state) {
+                    .ready => .ready,
+                    .loading => .loading,
+                    .evicting => .evicting,
+                    .unloaded, .error_state => continue,
+                };
+                if (target_id) |tid| {
+                    if (std.mem.eql(u8, entry.id, tid)) self.target_index = idx;
+                }
+                var post_cede_unseen: u64 = 0;
+                var cedable_now: u64 = 0;
+                var cedable_after_parked: u64 = 0;
+                var ledger_budget: u64 = 0;
+                var ledger_floor: u64 = 0;
+                if (entry.state == .ready) {
+                    if (entry.config) |cfg| if (cfg.static_ledger) |l| {
+                        const cs = l.cedeSnapshot();
+                        post_cede_unseen = cs.post_cede_unseen;
+                        cedable_now = cs.cedable_now;
+                        cedable_after_parked = cs.cedable_after_parked;
+                        ledger_budget = cs.budget;
+                        ledger_floor = cs.floor;
+                    };
+                }
+                self.ptrs[idx] = entry;
+                self.entries[idx] = .{
+                    .index = idx,
+                    .state = pstate,
+                    .pinned = entry.refcount.load(.acquire) != 0,
+                    .is_ledger = isLedgerEntry(entry),
+                    .last_used_ns = entry.last_used_ns,
+                    .last_used_ms = entry.last_used_ms.load(.acquire),
+                    .bytes_resident = entry.bytes_resident,
+                    .load_estimate = entry.load_estimate,
+                    .post_cede_unseen = post_cede_unseen,
+                    .cedable_now = cedable_now,
+                    .cedable_after_parked = cedable_after_parked,
+                    .ledger_budget = ledger_budget,
+                    .ledger_floor = ledger_floor,
+                };
+                idx += 1;
             }
         }
-        return best;
+
+        fn deinit(self: *ActiveSnapshot) void {
+            if (self.allocator) |a| {
+                if (self.ptrs_heap) |p| a.free(p);
+                if (self.entries_heap) |e| a.free(e);
+            }
+        }
+    };
+
+    pub fn residencyPolicyLocked(self: *const ModelRegistry) residency_policy.Policy {
+        return .{
+            .max_resident_models = self.max_resident_models,
+            .max_resident_mem = self.max_resident_mem,
+            .mem_cap_binds_alone = self.mem_cap_binds_alone,
+            .static_ceiling_bytes = self.static_ceiling_bytes,
+        };
+    }
+
+    fn totalsLocked(self: *const ModelRegistry) residency_policy.Totals {
+        return .{
+            .resident_bytes = self.current_resident_bytes,
+            .reserved_bytes = self.reserved_bytes,
+        };
+    }
+
+    fn pickLruEvictableFiltered(self: *ModelRegistry, exclude_id: []const u8, skip_ledger: bool) ?*LoadedModel {
+        var snap: ActiveSnapshot = .{};
+        snap.captureLocked(self, exclude_id) catch return null;
+        defer snap.deinit();
+        const pos = residency_policy.pickLruVictimPos(snap.entries, snap.target_index, &.{}, skip_ledger) orelse return null;
+        return snap.ptrs[pos];
     }
 
     /// Is this entry idle-evictable right now: resident, nobody holding it,
@@ -1782,27 +1882,14 @@ pub const ModelRegistry = struct {
     /// remaining idle window so `idleEvictLoop` can park at 0 wakeups/s when empty or sleep to the next expiry.
     /// Caller holds `mutex`.
     pub fn idleEvictScanLocked(self: *ModelRegistry, now_ms: i64, window_ms: i64) IdleEvictScan {
-        var best: ?*LoadedModel = null;
-        var best_used: i64 = std.math.maxInt(i64);
-        var min_rem: ?i64 = null;
-        var it = self.entries.valueIterator();
-        while (it.next()) |entry_ptr| {
-            const entry = entry_ptr.*;
-            if (entry.state != .ready) continue;
-            if (entry.refcount.load(.acquire) != 0) continue;
-            const used = entry.last_used_ms.load(.acquire);
-            const elapsed = now_ms - used;
-            if (elapsed >= window_ms) {
-                if (used < best_used) {
-                    best_used = used;
-                    best = entry;
-                }
-            } else {
-                const rem = window_ms - elapsed;
-                min_rem = if (min_rem) |cur| @min(cur, rem) else rem;
-            }
-        }
-        return .{ .victim = best, .min_remaining_ms = if (best != null) 0 else min_rem };
+        var snap: ActiveSnapshot = .{};
+        snap.captureLocked(self, null) catch return .{};
+        defer snap.deinit();
+        const scan = residency_policy.scanIdleEvictable(snap.entries, now_ms, window_ms);
+        return .{
+            .victim = if (scan.victim_index) |idx| snap.ptrs[idx] else null,
+            .min_remaining_ms = scan.min_remaining_ms,
+        };
     }
 
     /// Pick one idle-evictable entry, oldest first. Null when nothing
@@ -1891,109 +1978,260 @@ pub const ModelRegistry = struct {
 
     /// Effective static-bill ceiling under the auto cap (`mem_cap_binds_alone == false`).
     pub fn effectiveStaticCeiling(self: *const ModelRegistry) u64 {
-        return @max(self.max_resident_mem, self.static_ceiling_bytes);
+        return self.residencyPolicyLocked().effectiveStaticCeiling();
+    }
+
+    /// One surviving ledger donor's planned cede contribution in `previewLoadLocked`.
+    pub const PreviewDonor = struct {
+        entry: *LoadedModel,
+        idle_bytes: u64,
+        parked_bytes: u64,
+        total_bytes: u64,
+        budget_before: u64,
+        budget_after: u64,
+        floor_bytes: u64,
+    };
+
+    /// Dry-run residency plan for loading a target model (used by `GET /v1/models/load-preview`).
+    /// Never mutates registry state, refcounts, reservations, or donor ledgers.
+    pub const LoadPreview = struct {
+        policy: residency_policy.Policy,
+        already_loaded: bool = false,
+        in_transition: bool = false,
+        other_loading: bool = false,
+        fits: bool = false,
+        loads_alone: bool = false,
+        refusal_reason: ?residency_policy.RefusalReason = null,
+        bounds: residency_policy.RefusalBounds = .{ .cap = 0, .held = 0 },
+        unload_len: usize = 0,
+        cede_len: usize = 0,
+        pinned_len: usize = 0,
+        total_cede_bytes: u64 = 0,
+        idle_cede_bytes: u64 = 0,
+        parked_cede_bytes: u64 = 0,
+        shortfall_remaining: u64 = 0,
+    };
+
+    /// Unified eviction planner backed by `residency_policy.planLoad`: snapshots active entries atomically under
+    /// `self.mutex`, decides the exact victim list or structured refusal without speculative state mutation, and
+    /// marks chosen victims `.evicting` only on `.admit`. Caller holds `mutex`.
+    pub fn planEvictionsDetailedLocked(self: *ModelRegistry, exclude_id: []const u8, out: []*LoadedModel) residency_policy.PlanOutcome {
+        var snap: ActiveSnapshot = .{};
+        snap.captureLocked(self, exclude_id) catch {
+            return .{ .refuse = .{
+                .reason = .victim_buffer_full,
+                .bounds = .{ .cap = self.max_resident_mem, .held = self.current_resident_bytes +| self.reserved_bytes },
+                .pinned_count = 0,
+            } };
+        };
+        defer snap.deinit();
+
+        const target_entry = self.entries.get(exclude_id);
+        const incoming: residency_policy.Incoming = if (target_entry) |e| .{
+            .target_index = snap.target_index,
+            .estimate_bytes = e.load_estimate,
+            .on_ledger = e.load_on_ledger,
+            .already_reserved = e.state == .loading,
+        } else .{
+            .target_index = null,
+            .estimate_bytes = 0,
+            .on_ledger = false,
+            .already_reserved = false,
+        };
+
+        var idx_stack: [64]usize = undefined;
+        var idx_heap: ?[]usize = null;
+        defer if (idx_heap) |h| self.allocator.free(h);
+        const victim_indices: []usize = if (out.len <= idx_stack.len)
+            idx_stack[0..out.len]
+        else blk: {
+            idx_heap = self.allocator.alloc(usize, out.len) catch {
+                return .{ .refuse = .{
+                    .reason = .victim_buffer_full,
+                    .bounds = residency_policy.refusalBounds(self.residencyPolicyLocked(), self.totalsLocked(), snap.entries, incoming),
+                    .pinned_count = residency_policy.countPinned(snap.entries, snap.target_index),
+                } };
+            };
+            break :blk idx_heap.?;
+        };
+
+        const outcome = residency_policy.planLoad(
+            self.residencyPolicyLocked(),
+            self.totalsLocked(),
+            snap.entries,
+            incoming,
+            victim_indices,
+        );
+        switch (outcome) {
+            .admit => |ad| {
+                for (victim_indices[0..ad.victims_len], 0..) |v_idx, i| {
+                    const victim = snap.ptrs[v_idx];
+                    self.markEvictingLocked(victim);
+                    out[i] = victim;
+                }
+            },
+            .refuse => {},
+        }
+        return outcome;
     }
 
     /// Select LRU victims to evict so that, once `entry` (already `.loading`,
     /// with its estimate reserved) becomes resident, both caps hold. Marks each
     /// chosen victim `.evicting` and writes it into `out`; returns the count,
     /// or null if the caps can't be met (no more evictable victims, or `out`
-    /// too small) — in which case any victims marked here are rolled back so
-    /// the registry is left untouched. Caller holds `mutex` and must drain each
-    /// returned victim's refcount, then hand them to the load request to free.
-    ///
-    /// D90/D91 amendment:
-    /// - Every resident/loading model is priced with its post-cede floor (`bytes_resident + ledgerUnseenOf` for
-    ///   `.ready` ledger loads, `bytes_resident` for `.ready`/`.evicting` off-ledger loads, plus `reserved_bytes`).
-    /// - When `mem_cap_binds_alone == true` (explicit `--max-resident-mem`): `total_projected <= max_resident_mem`
-    ///   binds all models together.
-    /// - When `mem_cap_binds_alone == false` (auto 80% working-set cap): enforces BOTH
-    ///   `non_ledger_projected <= max_resident_mem` AND `total_projected <= effectiveStaticCeiling()`.
-    ///   Ledger pairs that fit under `effectiveStaticCeiling()` co-reside without eviction even past the 80% auto cap,
-    ///   while overflowing ledger or mixed ledger/MLX pairs evict idle LRU models (ledger or non-ledger) cleanly.
+    /// too small) — leaving the registry untouched on refusal. Caller holds `mutex`
+    /// and must drain each returned victim's refcount, then hand them to the load request to free.
     pub fn planEvictionsLocked(self: *ModelRegistry, exclude_id: []const u8, out: []*LoadedModel) ?usize {
-        var n: usize = 0;
-        var freed: u64 = 0;
-        var freed_non_ledger: u64 = 0;
-        const non_ledger = self.nonLedgerBytesLocked();
-        const static_ceiling = self.effectiveStaticCeiling();
-        while (true) {
-            // Recompute live post-cede unseen bytes over remaining `.ready` entries each step (victims marked
-            // `.evicting` drop out automatically), avoiding TOCTOU drift against live ledger atomics.
-            const unseen = self.ledgerUnseenLocked(exclude_id);
-            const total_projected = (self.current_resident_bytes -| freed) + self.reserved_bytes + unseen;
-            const non_ledger_projected = (non_ledger.resident -| freed_non_ledger) + non_ledger.reserved;
-            // Count: every model held now, minus the victims we'll drop, plus
-            // this load (currently `.loading`, becomes resident).
-            const projected_count = self.countHeldLocked(exclude_id) - @as(u32, @intCast(n)) + 1;
-
-            const non_ledger_ok = self.max_resident_mem == 0 or non_ledger_projected <= self.max_resident_mem;
-            const total_ok = if (self.mem_cap_binds_alone)
-                (self.max_resident_mem == 0 or total_projected <= self.max_resident_mem)
-            else
-                (self.max_resident_mem == 0 or total_projected <= static_ceiling);
-            const mem_ok = non_ledger_ok and total_ok;
-            const count_ok = projected_count <= self.max_resident_models;
-            if (mem_ok and count_ok) return n;
-
-            // Under the auto cap, if only the non-ledger auto cap is exceeded (total fits under static_ceiling and
-            // count cap holds), prefer evicting non-ledger victims first; fall back to any LRU victim (including idle
-            // ledger models) if none remain so a >auto-cap incoming model can evict idle models and load alone.
-            // Whenever total_projected exceeds static_ceiling or count cap is exceeded, any LRU model is eligible.
-            const prefer_non_ledger = !self.mem_cap_binds_alone and count_ok and total_ok and !non_ledger_ok;
-            const victim = self.pickLruEvictableFiltered(exclude_id, prefer_non_ledger) orelse
-                (if (prefer_non_ledger) self.pickLruEvictableFiltered(exclude_id, false) else null) orelse {
-                if (count_ok and self.loadsAloneLocked(exclude_id, freed)) return n;
-                // Can't satisfy the caps — roll back every marking we made.
-                for (out[0..n]) |v| self.unmarkEvictingLocked(v);
-                return null;
-            };
-            if (n >= out.len) {
-                for (out[0..n]) |v| self.unmarkEvictingLocked(v);
-                return null;
-            }
-            self.markEvictingLocked(victim); // now `.evicting` → pickLru won't repick & ledgerUnseenLocked drops it
-            freed += victim.bytes_resident;
-            if (!isLedgerEntry(victim)) freed_non_ledger += victim.bytes_resident;
-            out[n] = victim;
-            n += 1;
-        }
+        return switch (self.planEvictionsDetailedLocked(exclude_id, out)) {
+            .admit => |ad| ad.victims_len,
+            .refuse => null,
+        };
     }
 
-    const NonLedgerBytes = struct { resident: u64, reserved: u64 };
-
-    fn nonLedgerBytesLocked(self: *const ModelRegistry) NonLedgerBytes {
-        var out: NonLedgerBytes = .{ .resident = 0, .reserved = 0 };
-        var it = self.entries.valueIterator();
-        while (@constCast(&it).next()) |entry_ptr| {
-            const entry = entry_ptr.*;
-            switch (entry.state) {
-                .ready, .evicting => if (!isLedgerEntry(entry)) {
-                    out.resident +|= entry.bytes_resident;
-                },
-                .loading => if (!entry.load_on_ledger) {
-                    out.reserved +|= entry.load_estimate;
-                },
-                else => {},
-            }
+    /// Dry-run pre-load residency preview for `target` at `(estimate_bytes, on_ledger)`: reports which idle
+    /// resident models would be unloaded, which surviving ledger donors would cede headroom (idle vs parked D86),
+    /// or which pinned active models prevent admission. Never mutates registry or ledger state. Caller holds `mutex`.
+    pub fn previewLoadLocked(
+        self: *const ModelRegistry,
+        target: *LoadedModel,
+        estimate_bytes: u64,
+        on_ledger: bool,
+        fallback_ceiling: u64,
+        unload_out: []*LoadedModel,
+        cede_out: []PreviewDonor,
+        pinned_out: []*LoadedModel,
+    ) LoadPreview {
+        const policy = self.residencyPolicyLocked();
+        const other_loading = self.otherLoadInFlightLocked(target);
+        if (target.state == .ready) {
+            return .{
+                .policy = policy,
+                .already_loaded = true,
+                .other_loading = other_loading,
+                .fits = true,
+            };
         }
-        return out;
+        if (target.state == .loading or target.state == .evicting) {
+            return .{
+                .policy = policy,
+                .in_transition = true,
+                .other_loading = other_loading,
+                .fits = target.state == .loading,
+            };
+        }
+
+        var snap: ActiveSnapshot = .{};
+        snap.captureLocked(self, target.id) catch {
+            return .{
+                .policy = policy,
+                .other_loading = other_loading,
+                .fits = false,
+                .refusal_reason = .victim_buffer_full,
+            };
+        };
+        defer snap.deinit();
+
+        const incoming: residency_policy.Incoming = .{
+            .target_index = snap.target_index,
+            .estimate_bytes = estimate_bytes,
+            .on_ledger = on_ledger,
+            .already_reserved = false,
+        };
+
+        var victim_idx_stack: [64]usize = undefined;
+        const victim_cap = @min(unload_out.len, victim_idx_stack.len);
+        const outcome = residency_policy.planLoad(
+            policy,
+            self.totalsLocked(),
+            snap.entries,
+            incoming,
+            victim_idx_stack[0..victim_cap],
+        );
+        switch (outcome) {
+            .admit => |ad| {
+                for (victim_idx_stack[0..ad.victims_len], 0..) |v_idx, i| {
+                    unload_out[i] = snap.ptrs[v_idx];
+                }
+                const shortfall = residency_policy.previewCedeShortfall(
+                    policy,
+                    snap.entries,
+                    incoming,
+                    victim_idx_stack[0..ad.victims_len],
+                    fallback_ceiling,
+                );
+                var donor_act_stack: [64]residency_policy.DonorAction = undefined;
+                const donor_cap = @min(cede_out.len, donor_act_stack.len);
+                const cede = residency_policy.planDonorCede(
+                    snap.entries,
+                    snap.target_index,
+                    victim_idx_stack[0..ad.victims_len],
+                    shortfall,
+                    donor_act_stack[0..donor_cap],
+                );
+                for (donor_act_stack[0..cede.len], 0..) |act, i| {
+                    cede_out[i] = .{
+                        .entry = snap.ptrs[act.index],
+                        .idle_bytes = act.idle_bytes,
+                        .parked_bytes = act.parked_bytes,
+                        .total_bytes = act.total_bytes,
+                        .budget_before = act.budget_before,
+                        .budget_after = act.budget_after,
+                        .floor_bytes = act.floor_bytes,
+                    };
+                }
+                return .{
+                    .policy = policy,
+                    .other_loading = other_loading,
+                    .fits = true,
+                    .loads_alone = ad.loads_alone,
+                    .unload_len = ad.victims_len,
+                    .cede_len = cede.len,
+                    .total_cede_bytes = cede.total_given,
+                    .idle_cede_bytes = cede.idle_given,
+                    .parked_cede_bytes = cede.parked_given,
+                    .shortfall_remaining = cede.shortfall_remaining,
+                };
+            },
+            .refuse => |r| {
+                var pinned_idx_stack: [64]usize = undefined;
+                const pinned_cap = @min(pinned_out.len, pinned_idx_stack.len);
+                const n_pin = residency_policy.collectPinnedBlockers(snap.entries, snap.target_index, pinned_idx_stack[0..pinned_cap]);
+                for (pinned_idx_stack[0..n_pin], 0..) |p_idx, i| {
+                    pinned_out[i] = snap.ptrs[p_idx];
+                }
+                return .{
+                    .policy = policy,
+                    .other_loading = other_loading,
+                    .fits = false,
+                    .refusal_reason = r.reason,
+                    .bounds = r.bounds,
+                    .pinned_len = n_pin,
+                };
+            },
+        }
     }
 
     /// Binding cap and resident+in-flight bytes beside `exclude_id` (excluding `exclude_id`'s own reservation),
     /// matching the exact bound that tripped `planEvictionsLocked`. Caller holds `mutex`.
     pub fn memCapForRefusalLocked(self: *const ModelRegistry, exclude_id: []const u8, incoming_estimate: u64) struct { cap: u64, held: u64 } {
-        const total_held = self.current_resident_bytes +| self.ledgerUnseenLocked(exclude_id) +| (self.reserved_bytes -| incoming_estimate);
-        if (self.mem_cap_binds_alone) {
-            return .{ .cap = self.max_resident_mem, .held = total_held };
-        }
-        const static_ceil = self.effectiveStaticCeiling();
-        if (self.max_resident_mem > 0 and total_held +| incoming_estimate > static_ceil) {
-            return .{ .cap = static_ceil, .held = total_held };
-        }
-        const nl = self.nonLedgerBytesLocked();
-        const inc = if (self.entries.get(exclude_id)) |e| (if (e.load_on_ledger) @as(u64, 0) else incoming_estimate) else incoming_estimate;
-        return .{ .cap = self.max_resident_mem, .held = nl.resident +| (nl.reserved -| inc) };
+        var snap: ActiveSnapshot = .{};
+        snap.captureLocked(self, exclude_id) catch {
+            return .{ .cap = self.max_resident_mem, .held = self.current_resident_bytes +| (self.reserved_bytes -| incoming_estimate) };
+        };
+        defer snap.deinit();
+        const target = self.entries.get(exclude_id);
+        const bounds = residency_policy.refusalBounds(
+            self.residencyPolicyLocked(),
+            self.totalsLocked(),
+            snap.entries,
+            .{
+                .target_index = snap.target_index,
+                .estimate_bytes = incoming_estimate,
+                .on_ledger = if (target) |e| e.load_on_ledger else false,
+                .already_reserved = true,
+            },
+        );
+        return .{ .cap = bounds.cap, .held = bounds.held };
     }
 
     /// Resident + in-flight bytes counted by `planEvictionsLocked` beside `exclude_id` (excluding `exclude_id`'s own
@@ -2031,43 +2269,22 @@ pub const ModelRegistry = struct {
         return total;
     }
 
-    /// Collects ready ledger donors (excluding `exclude_id`) with `cedableAfterParked() > 0`, ordered largest cedable
-    /// first. Inference thread only (so returned `*LoadedModel` pointers remain `.ready` across the load).
+    /// Collects ready ledger donors (excluding `exclude_id`) with `cedableAfterParked() > 0`, ranked via
+    /// `residency_policy.rankDonors` over a single atomic per-donor snapshot (largest `cedable_after_parked`,
+    /// then largest `cedable_now`, then LRU). Inference thread only (so returned `*LoadedModel` pointers remain
+    /// `.ready` across the load).
     pub fn collectLedgerDonors(self: *ModelRegistry, exclude_id: []const u8, out: []*LoadedModel) []*LoadedModel {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        var count: usize = 0;
-        var it = self.entries.valueIterator();
-        while (it.next()) |entry_ptr| {
-            if (count >= out.len) break;
-            const entry = entry_ptr.*;
-            if (entry.state != .ready or std.mem.eql(u8, entry.id, exclude_id)) continue;
-            const cfg = entry.config orelse continue;
-            const l = cfg.static_ledger orelse continue;
-            if (l.cedableAfterParked() == 0) continue;
-            out[count] = entry;
-            count += 1;
-        }
-        // Sort descending by `cedableAfterParked()` so the largest unbudgeted donor cedes first.
-        var i: usize = 1;
-        while (i < count) : (i += 1) {
-            const key = out[i];
-            const key_c = key.config.?.static_ledger.?.cedableAfterParked();
-            var j = i;
-            while (j > 0 and out[j - 1].config.?.static_ledger.?.cedableAfterParked() < key_c) : (j -= 1) {
-                out[j] = out[j - 1];
-            }
-            out[j] = key;
-        }
+        if (out.len == 0) return out[0..0];
+        var snap: ActiveSnapshot = .{};
+        snap.captureLocked(self, exclude_id) catch return out[0..0];
+        defer snap.deinit();
+        var idx_stack: [64]usize = undefined;
+        const cap = @min(out.len, idx_stack.len);
+        const count = residency_policy.rankDonors(snap.entries, snap.target_index, &.{}, idx_stack[0..cap]);
+        for (idx_stack[0..count], 0..) |idx, i| out[i] = snap.ptrs[idx];
         return out[0..count];
-    }
-
-    /// Past the planned evictions nothing else is resident or reserved (ledger or off-ledger), and the auto cap
-    /// allows a sole model (whose own load preflight decides fit).
-    fn loadsAloneLocked(self: *ModelRegistry, id: []const u8, freed: u64) bool {
-        if (self.mem_cap_binds_alone) return false;
-        const entry = self.entries.get(id) orelse return false;
-        return (self.current_resident_bytes -| freed) == 0 and self.reserved_bytes == entry.load_estimate;
     }
 
     /// Map a stored load-failure name back to the typed error `ensureLoaded`
@@ -3442,6 +3659,77 @@ test "planEvictions: explicit --max-resident-mem (mem_cap_binds_alone=true) uses
     qwen.ledger.release(.parked, 10);
     qwen.ledger.publish();
     reg.markUnloadedLocked(hy4);
+}
+
+test "previewLoadLocked: dry-run predicts donor cede, parked flush, unload, and pinned refusal without mutating state" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var reg = try ModelRegistry.init(testing.allocator, io, null, 3, 180, null);
+    defer reg.deinit();
+    reg.mem_cap_binds_alone = false;
+    reg.static_ceiling_bytes = 220;
+
+    // Donor A: bill 55, budget 215, floor 65, parked 15 -> committed 70, cedable_now 145, cedable_after_parked 150.
+    const donor_a = try LedgerStub.make(reg, "model_a", 55, 215);
+    defer donor_a.release();
+    donor_a.ledger.sealFloor(55, 131_072, 131_072, 65);
+    try donor_a.ledger.reserve(.parked, 15, null);
+    donor_a.ledger.publish();
+
+    const target_b = try reg.registerStub("model_b", "/preview/model_b", 80);
+
+    reg.mutex.lockUncancelable(io);
+    defer reg.mutex.unlock(io);
+
+    var unload_buf: [8]*LoadedModel = undefined;
+    var cede_buf: [8]ModelRegistry.PreviewDonor = undefined;
+    var pinned_buf: [8]*LoadedModel = undefined;
+
+    // 1. Already ready target reports already_loaded = true.
+    const ready_p = reg.previewLoadLocked(donor_a.entry, 55, true, 0, &unload_buf, &cede_buf, &pinned_buf);
+    try testing.expect(ready_p.already_loaded and ready_p.fits);
+    try testing.expectEqual(@as(usize, 0), ready_p.unload_len);
+    try testing.expectEqual(@as(usize, 0), ready_p.cede_len);
+
+    // 2. Co-residence with idle-only cede (80 incoming -> 215 + 80 - 220 = 75 <= 145 idle room).
+    const p_idle = reg.previewLoadLocked(target_b, 80, true, 0, &unload_buf, &cede_buf, &pinned_buf);
+    try testing.expect(p_idle.fits and !p_idle.already_loaded);
+    try testing.expectEqual(@as(usize, 0), p_idle.unload_len);
+    try testing.expectEqual(@as(usize, 1), p_idle.cede_len);
+    try testing.expectEqualStrings("model_a", cede_buf[0].entry.id);
+    try testing.expectEqual(@as(u64, 75), cede_buf[0].idle_bytes);
+    try testing.expectEqual(@as(u64, 0), cede_buf[0].parked_bytes);
+    try testing.expectEqual(@as(u64, 140), cede_buf[0].budget_after);
+
+    // 3. Co-residence requiring parked-state flush (152 incoming -> 215 + 152 - 220 = 147: 145 idle + 2 parked).
+    const p_park = reg.previewLoadLocked(target_b, 152, true, 0, &unload_buf, &cede_buf, &pinned_buf);
+    try testing.expect(p_park.fits);
+    try testing.expectEqual(@as(usize, 0), p_park.unload_len);
+    try testing.expectEqual(@as(usize, 1), p_park.cede_len);
+    try testing.expectEqual(@as(u64, 145), p_park.idle_cede_bytes);
+    try testing.expectEqual(@as(u64, 2), p_park.parked_cede_bytes);
+
+    // 4. Overflowing floor requires unloading donor_a (160 incoming -> 65 + 160 = 225 > 220).
+    const p_evict = reg.previewLoadLocked(target_b, 160, true, 0, &unload_buf, &cede_buf, &pinned_buf);
+    try testing.expect(p_evict.fits);
+    try testing.expectEqual(@as(usize, 1), p_evict.unload_len);
+    try testing.expectEqualStrings("model_a", unload_buf[0].id);
+    try testing.expectEqual(@as(usize, 0), p_evict.cede_len);
+
+    // 5. Pinned donor_a blocks unloading -> refuses with memory_cap and lists donor_a in pinned.
+    _ = donor_a.entry.refcount.fetchAdd(1, .acq_rel);
+    defer _ = donor_a.entry.refcount.fetchSub(1, .acq_rel);
+    const p_pin = reg.previewLoadLocked(target_b, 160, true, 0, &unload_buf, &cede_buf, &pinned_buf);
+    try testing.expect(!p_pin.fits);
+    try testing.expectEqual(@as(?residency_policy.RefusalReason, .memory_cap), p_pin.refusal_reason);
+    try testing.expectEqual(@as(usize, 1), p_pin.pinned_len);
+    try testing.expectEqualStrings("model_a", pinned_buf[0].id);
+
+    // 6. Strict zero-mutation invariant: target stays unloaded, donor stays ready with untouched budget & parked.
+    try testing.expectEqual(LoadState.unloaded, target_b.state);
+    try testing.expectEqual(LoadState.ready, donor_a.entry.state);
+    try testing.expectEqual(@as(u64, 0), reg.reserved_bytes);
+    try testing.expectEqual(@as(u64, 215), donor_a.ledger.budget());
+    try testing.expectEqual(@as(u64, 15), donor_a.ledger.of(.parked));
 }
 
 test "reservation: released back to zero on markReady / markUnloaded" {

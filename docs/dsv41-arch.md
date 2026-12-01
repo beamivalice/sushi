@@ -1367,7 +1367,7 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
   `[dsv41-prefix] live points to SSD (why): N points to P, X GB staged, held T ms`. The flush needs no bill of its own: the
   points are the record's, the rows views, and the writer's bounded buffers take the bytes.
   A cancelled request (stop sequence, disconnect) publishes where the scheduler lets go of it through
-  `scheduler/prefix_ops.finalizeSlotStateOnce` (with idempotent `Slot.prefix_committed` and `Slot.state_released` guards
+  `scheduler/prefix_ops.finalizeSlotOnce` (with idempotent `Slot.prefix_committed` and `Slot.state_released` guards
   across `postPrefillTerminalWith`, `cullDecodingWith`, `commitCancelledAtCleanup`, `cleanupSlot`, and `finishSlot`;
   `commitsAtCull` also returns `true` whenever `static_ledger != null`), not at the cleanup drain alone: the next request is admitted
   over the model's state before `complete()`, and a later publish would pair this request's tokens with that request's
