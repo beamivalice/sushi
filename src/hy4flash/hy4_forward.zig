@@ -626,28 +626,48 @@ pub fn moe(gpa: std.mem.Allocator, o: *Ops, x: Arr, w: Moe, g: MoeGeometry, at: 
     return .{ .y = try moeTail(gpa, o, x, w, g, r, w.gate_up, w.down, picks, at), .routed = r };
 }
 
+fn readHostPicks(o: *Ops, picks: Arr, result: ?u32, eval_always: bool) ![]const u32 {
+    const c = if (mlx.mlx_array_dtype(picks) == .uint32) try o.contiguous(picks) else try o.contiguous(try o.cast(picks, .uint32));
+    if (eval_always or !mlx.engine.isStream(o.s)) try mlx.check(mlx.mlx_array_eval(c));
+    return if (result) |experts| try mlx.hostResult(u32, c, experts) else (mlx.mlx_array_data_uint32(c) orelse return error.HostRead)[0..mlx.mlx_array_size(c)];
+}
+
+fn copyPicksInto(gpa: std.mem.Allocator, out: *std.ArrayList(u32), raw: []const u32) ![]u32 {
+    out.clearRetainingCapacity();
+    try out.ensureTotalCapacity(gpa, raw.len);
+    out.items.len = raw.len;
+    @memcpy(out.items, raw);
+    return out.items;
+}
+
 /// The picks [T, k] as host ids, position-major. With `result` (the experts they index), a readback that steers no
 /// shape, made up in a dry recording: the resident route bounds the groups they make (`hy4_expert_mv.plan`). Without, a
 /// plain readback, which a dry recording refuses: a streamed route's groups follow the picks.
 pub fn hostPicks(gpa: std.mem.Allocator, o: *Ops, picks: Arr, result: ?u32) ![]u32 {
-    const c = if (mlx.mlx_array_dtype(picks) == .uint32) try o.contiguous(picks) else try o.contiguous(try o.cast(picks, .uint32));
-    try mlx.check(mlx.mlx_array_eval(c));
-    const raw = if (result) |experts| try mlx.hostResult(u32, c, experts) else (mlx.mlx_array_data_uint32(c) orelse return error.HostRead)[0..mlx.mlx_array_size(c)];
+    const raw = try readHostPicks(o, picks, result, true);
     const out = try gpa.alloc(u32, raw.len);
     @memcpy(out, raw);
     return out;
+}
+
+/// `hostPicks` writing into a reusable caller-owned `ArrayList(u32)` scratch buffer.
+pub fn hostPicksInto(gpa: std.mem.Allocator, out: *std.ArrayList(u32), o: *Ops, picks: Arr, result: ?u32) ![]u32 {
+    return copyPicksInto(gpa, out, try readHostPicks(o, picks, result, true));
 }
 
 /// Like `hostPicks`, but reads contiguous `uint32` picks directly and waits only on the pass that wrote `picks`
 /// (`core.hostRead` via `mlx.hostResult`), skipping `evalPoint` (`syncState`) so later submitted GPU passes
 /// (e.g. `lat_down` + `moeShared`) run concurrently with host SSD fills.
 pub fn hostPicksAsync(gpa: std.mem.Allocator, o: *Ops, picks: Arr, result: ?u32) ![]u32 {
-    const c = if (mlx.mlx_array_dtype(picks) == .uint32) try o.contiguous(picks) else try o.contiguous(try o.cast(picks, .uint32));
-    if (!mlx.engine.isStream(o.s)) try mlx.check(mlx.mlx_array_eval(c));
-    const raw = if (result) |experts| try mlx.hostResult(u32, c, experts) else (mlx.mlx_array_data_uint32(c) orelse return error.HostRead)[0..mlx.mlx_array_size(c)];
+    const raw = try readHostPicks(o, picks, result, false);
     const out = try gpa.alloc(u32, raw.len);
     @memcpy(out, raw);
     return out;
+}
+
+/// `hostPicksAsync` writing into a reusable caller-owned `ArrayList(u32)` scratch buffer.
+pub fn hostPicksAsyncInto(gpa: std.mem.Allocator, out: *std.ArrayList(u32), o: *Ops, picks: Arr, result: ?u32) ![]u32 {
+    return copyPicksInto(gpa, out, try readHostPicks(o, picks, result, false));
 }
 
 /// The latent MoE after its route: `lat = x·lat_downᵀ`, the routed experts (`routedExperts`) over `rows` (host, [T·k]:

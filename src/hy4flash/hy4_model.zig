@@ -236,6 +236,48 @@ pub const Request = struct {
     }
 };
 
+/// Reusable host scratch buffers owned by `Model` for `moeStqStreamed`, eliminating per-layer heap allocations.
+const StreamScratch = struct {
+    picks: std.ArrayList(u32) = .empty,
+    occurrences: std.ArrayList(u16) = .empty,
+    slots: std.ArrayList(u32) = .empty,
+    groups: std.ArrayList(u32) = .empty,
+    seen: std.ArrayList(u32) = .empty,
+    row_ids: std.ArrayList(u32) = .empty,
+    mask_v: std.ArrayList(f32) = .empty,
+    penalty: std.ArrayList(f32) = .empty,
+    in_use: bool = false,
+
+    fn ensure(comptime T: type, list: *std.ArrayList(T), gpa: std.mem.Allocator, n: usize) ![]T {
+        list.clearRetainingCapacity();
+        try list.ensureTotalCapacity(gpa, n);
+        list.items.len = n;
+        return list.items;
+    }
+
+    pub fn ensureCapacity(self: *StreamScratch, gpa: std.mem.Allocator, picks_len: usize, experts: usize, rows: usize) !void {
+        _ = try ensure(u32, &self.picks, gpa, picks_len);
+        _ = try ensure(u16, &self.occurrences, gpa, picks_len);
+        _ = try ensure(u32, &self.slots, gpa, picks_len);
+        _ = try ensure(u32, &self.groups, gpa, picks_len);
+        _ = try ensure(u32, &self.seen, gpa, experts);
+        _ = try ensure(u32, &self.row_ids, gpa, rows);
+        _ = try ensure(f32, &self.mask_v, gpa, picks_len);
+    }
+
+    pub fn deinit(self: *StreamScratch, gpa: std.mem.Allocator) void {
+        self.picks.deinit(gpa);
+        self.occurrences.deinit(gpa);
+        self.slots.deinit(gpa);
+        self.groups.deinit(gpa);
+        self.seen.deinit(gpa);
+        self.row_ids.deinit(gpa);
+        self.mask_v.deinit(gpa);
+        self.penalty.deinit(gpa);
+        self.* = .{};
+    }
+};
+
 pub const Model = struct {
     gpa: std.mem.Allocator,
     config: hy4_config.Config,
@@ -316,6 +358,8 @@ pub const Model = struct {
     prefetch_m: u8 = 1,
     /// Cached host copy of each MoE layer's router bias (`[E]` f32) for zero-readback prefetch ranking.
     router_bias_host: [max_layers]?[]f32 = @splat(null),
+    /// Reusable host scratch buffers for `moeStqStreamed` (picks, occurrences, slots, group mapping, masks, penalty).
+    stream_scratch: StreamScratch = .{},
     /// Temporary `[in, in]` BF16 identity matrix reused across layers during `initWith` for `decodeDense`; always freed before init returns.
     decode_eye: ?Arr = null,
     decode_eye_dim: usize = 0,
@@ -738,6 +782,7 @@ pub const Model = struct {
         for (self.stq_owned.items) |a| _ = mlx.mlx_array_free(a);
         self.stq_owned.deinit(self.gpa);
         self.stq_owned = .empty;
+        self.stream_scratch.deinit(self.gpa);
     }
 
     /// `<base>` as a trellis bank under the pack's `trunk_quant`, or null when the pack stores `<base>.weight`.
@@ -4573,9 +4618,9 @@ fn moeStqRouted(self: *Model, o: *Ops, x: Arr, m: fwd.Moe, g: fwd.MoeGeometry, r
 /// `--expert-cache-bias`'s penalty on layer `l`'s route as the forward's own host array, its bytes the same whatever the
 /// cache holds, so a planned forward asks it of its host ring (D102); null where the stream scores none.
 fn cachePenalty(self: *Model, o: *Ops, engine: *expert_stream.Engine, l: usize, router: fwd.Router) !?Arr {
+    if (!(engine.cache_bias > 0)) return null;
     const experts: usize = @intCast(mlx.getShape(router.weight)[0]);
-    const host = try self.gpa.alloc(f32, experts);
-    defer self.gpa.free(host);
+    const host = try StreamScratch.ensure(f32, &self.stream_scratch.penalty, self.gpa, experts);
     if (!try engine.cachePenaltyHost(@intCast(l), host)) return null;
     return try o.own(try mlx.newData(host.ptr, &[_]c_int{@intCast(experts)}, .float32));
 }
@@ -4636,6 +4681,9 @@ fn issueHy4Prefetch(self: *const Model, engine: *expert_stream.Engine, pred_laye
 /// the slot ids in `remapped`); every [T, k] pick runs the clamped chain, a pick outside the group on the group's first
 /// slot at weight 0 (it adds exactly nothing), and the groups' sums add.
 fn moeStqStreamed(self: *Model, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.MoeGeometry, engine: *expert_stream.Engine, at: ?fwd.At) !Arr {
+    std.debug.assert(!self.stream_scratch.in_use);
+    self.stream_scratch.in_use = true;
+    defer self.stream_scratch.in_use = false;
     const dry = mlx.engine.dryOn();
     const rows_in: usize = @intCast(mlx.getShape(x)[0]);
     const pred_layer: ?usize = blk: {
@@ -4688,15 +4736,12 @@ fn moeStqStreamed(self: *Model, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Mo
     // Wide prefill calls `hostPicks` (with `evalPoint`) so the arena host ring reclaims per-layer host asks
     // across all streamed paths; decode/verify calls `hostPicksAsync` to leave `lat_down` + `moeShared` in flight during SSD fills.
     const host = if (is_wide)
-        try fwd.hostPicks(self.gpa, o, picks_c, @intCast(experts))
+        try fwd.hostPicksInto(self.gpa, &self.stream_scratch.picks, o, picks_c, @intCast(experts))
     else
-        try fwd.hostPicksAsync(self.gpa, o, picks_c, @intCast(experts));
-    defer self.gpa.free(host);
+        try fwd.hostPicksAsyncInto(self.gpa, &self.stream_scratch.picks, o, picks_c, @intCast(experts));
     if (at) |a| try a.tap.routes(a.tap.ctx, a.layer, host, r.weights);
-    const occurrences = try self.gpa.alloc(u16, host.len);
-    defer self.gpa.free(occurrences);
-    const slots = try self.gpa.alloc(u32, host.len);
-    defer self.gpa.free(slots);
+    const occurrences = try StreamScratch.ensure(u16, &self.stream_scratch.occurrences, self.gpa, host.len);
+    const slots = try StreamScratch.ensure(u32, &self.stream_scratch.slots, self.gpa, host.len);
     if (use_split) {
         for (host, occurrences) |v, *d| d.* = @intCast(v);
         var prepared = if (dry)
@@ -4726,8 +4771,7 @@ fn moeStqStreamed(self: *Model, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Mo
         return o.contiguous(try fwd.moeFinishWithShared(o, x, m, g, acc, shared_opt.?, null));
     }
     const pools = engine.layerPools(@intCast(l));
-    const batches = try planStqBatches(self.gpa, pools, host);
-    defer self.gpa.free(batches.groups);
+    const batches = try planStqBatches(self.gpa, &self.stream_scratch, pools, host);
     const max_groups = batches.max_groups;
     const groups = batches.groups;
     const real_groups = groupCount(groups);
@@ -4759,11 +4803,9 @@ fn moeStqStreamed(self: *Model, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Mo
         }
         return fin;
     }
-    const row_ids = try self.gpa.alloc(u32, @intCast(shape[0]));
-    defer self.gpa.free(row_ids);
+    const row_ids = try StreamScratch.ensure(u32, &self.stream_scratch.row_ids, self.gpa, @intCast(shape[0]));
     for (row_ids, 0..) |*d, i| d.* = @intCast(i);
-    const mask_v = try self.gpa.alloc(f32, host.len);
-    defer self.gpa.free(mask_v);
+    const mask_v = try StreamScratch.ensure(f32, &self.stream_scratch.mask_v, self.gpa, host.len);
     var sum = try fwd.placedZeros(o.s, shape[0], 1, mlx.getShape(lat)[1]);
     var handed = false;
     errdefer if (!handed) {
@@ -4878,29 +4920,50 @@ fn mostGroupsForPools(picks: usize, pools: expert_stream.Engine.LayerPools) u32 
 /// Each pick's batch against a layer's per-rate-group pools: distinct experts of rate group `g` are assigned in order
 /// of first pick, `pools.slotsOf(g)` to a batch (`distinct_in_g / pools.slotsOf(g)`), so every pick of an expert lands
 /// in one batch and no batch asks any rate group for more distinct experts than its pool holds.
-fn expertGroupsForPools(gpa: std.mem.Allocator, picks: []const u32, pools: expert_stream.Engine.LayerPools) ![]u32 {
-    const out = try gpa.alloc(u32, picks.len);
-    errdefer gpa.free(out);
-    var seen = std.AutoHashMap(u32, u32).init(gpa);
-    defer seen.deinit();
+fn expertGroupsForPools(
+    gpa: std.mem.Allocator,
+    pools: expert_stream.Engine.LayerPools,
+    picks: []const u32,
+    seen_buf: *std.ArrayList(u32),
+    out: []u32,
+) !void {
+    std.debug.assert(out.len == picks.len);
+    if (picks.len == 0) return;
+    var pool_experts: usize = 0;
+    for (0..pools.groupCount()) |g| {
+        pool_experts = @max(pool_experts, @as(usize, pools.groups.base[g]) + pools.groups.experts[g]);
+    }
+    var max_p: u32 = 0;
+    for (picks) |p| max_p = @max(max_p, p);
+    const active_len: usize = @as(usize, max_p) + 1;
+    const seen_all = try StreamScratch.ensure(u32, seen_buf, gpa, @max(pool_experts, active_len));
+    const seen = seen_all[0..active_len];
+    const unseen = std.math.maxInt(u32);
+    @memset(seen, unseen);
     var in_group: [expert_stream.quant.rate_group_limit]u32 = @splat(0);
     for (picks, out) |p, *d| {
-        const e = try seen.getOrPut(p);
-        if (!e.found_existing) {
+        const idx: usize = @intCast(p);
+        if (seen[idx] == unseen) {
             const g: usize = pools.groupOf(@intCast(p));
             const cap = @max(@as(u32, 1), pools.slotsOf(g));
-            e.value_ptr.* = in_group[g] / cap;
+            seen[idx] = in_group[g] / cap;
             in_group[g] += 1;
         }
-        d.* = e.value_ptr.*;
+        d.* = seen[idx];
     }
-    return out;
 }
 
-fn planStqBatches(gpa: std.mem.Allocator, pools: expert_stream.Engine.LayerPools, picks: []const u32) !StqBatches {
+fn planStqBatches(
+    gpa: std.mem.Allocator,
+    scratch: *StreamScratch,
+    pools: expert_stream.Engine.LayerPools,
+    picks: []const u32,
+) !StqBatches {
+    const groups = try StreamScratch.ensure(u32, &scratch.groups, gpa, picks.len);
+    try expertGroupsForPools(gpa, pools, picks, &scratch.seen, groups);
     return .{
         .max_groups = mostGroupsForPools(picks.len, pools),
-        .groups = try expertGroupsForPools(gpa, picks, pools),
+        .groups = groups,
     };
 }
 
@@ -5145,6 +5208,8 @@ test "hy4 expert groups: a chunk's picks through a cache of fewer slots than its
 
 test "hy4 streamed STQ expert batches respect each rate group's pool capacity on multi-rate and narrow-pool layers" {
     const a = std.testing.allocator;
+    var scratch: StreamScratch = .{};
+    defer scratch.deinit(a);
     // Multi-rate-group layer: 3 rate groups with distinct pool sizes [2, 3, 1] (total 6 = slots_per_layer).
     var pools: expert_stream.Engine.LayerPools = .{};
     pools.groups.count = 3;
@@ -5155,8 +5220,7 @@ test "hy4 streamed STQ expert batches respect each rate group's pool capacity on
     // 1. Wide multi-rate pick list (all 16 experts with repeats): no batch may exceed any group's gl.slots[g],
     // every pick of the same expert lands in the same batch, and groupCount(groups) <= max_groups.
     const wide_picks = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 5, 12, 15 };
-    const wide = try planStqBatches(a, pools, &wide_picks);
-    defer a.free(wide.groups);
+    const wide = try planStqBatches(a, &scratch, pools, &wide_picks);
     const n_wide = groupCount(wide.groups);
     try std.testing.expect(n_wide >= 4);
     try std.testing.expect(n_wide <= wide.max_groups);
@@ -5183,16 +5247,14 @@ test "hy4 streamed STQ expert batches respect each rate group's pool capacity on
     // 2. Decode-width pick list (4 picks <= slots_per_layer = 6, but all in group 0 whose pool holds only 2 slots):
     // must NOT take max_groups == 1 fast path, and each batch must hold <= 2 experts from group 0.
     const decode_picks = [_]u32{ 0, 1, 2, 3 };
-    const dec = try planStqBatches(a, pools, &decode_picks);
-    defer a.free(dec.groups);
+    const dec = try planStqBatches(a, &scratch, pools, &decode_picks);
     try std.testing.expect(dec.max_groups > 1);
     try std.testing.expectEqual(@as(u32, 2), groupCount(dec.groups));
 
     // 3. Single-group fast path (`max_groups == 1`) holds when every group fits: e.g. 1 pick <= min_g(slots[g]) = 1,
     // or a layer where a smaller group is fully cached (`keptOf(0) == slots[0]`) and larger groups hold `picks.len`.
     const one_pick = [_]u32{12};
-    const one = try planStqBatches(a, pools, &one_pick);
-    defer a.free(one.groups);
+    const one = try planStqBatches(a, &scratch, pools, &one_pick);
     try std.testing.expectEqual(@as(u32, 1), one.max_groups);
     try std.testing.expectEqual(@as(u32, 1), groupCount(one.groups));
 
@@ -5202,8 +5264,7 @@ test "hy4 streamed STQ expert batches respect each rate group's pool capacity on
     resident_small.groups.experts[0..2].* = .{ 2, 12 };
     resident_small.slots[0..2].* = .{ 2, 6 };
     const four_picks = [_]u32{ 0, 1, 2, 5 };
-    const fit_one = try planStqBatches(a, resident_small, &four_picks);
-    defer a.free(fit_one.groups);
+    const fit_one = try planStqBatches(a, &scratch, resident_small, &four_picks);
     try std.testing.expectEqual(@as(u32, 1), fit_one.max_groups);
     try std.testing.expectEqual(@as(u32, 1), groupCount(fit_one.groups));
 
@@ -5214,10 +5275,152 @@ test "hy4 streamed STQ expert batches respect each rate group's pool capacity on
     cold.groups.experts[0] = 16;
     cold.slots[0] = 3;
     const six_picks = [_]u32{ 0, 1, 2, 3, 4, 5 };
-    const cold_plan = try planStqBatches(a, cold, &six_picks);
-    defer a.free(cold_plan.groups);
+    const cold_plan = try planStqBatches(a, &scratch, cold, &six_picks);
     try std.testing.expectEqual(@as(u32, 2), cold_plan.max_groups);
     try std.testing.expectEqual(@as(u32, 2), groupCount(cold_plan.groups));
+}
+
+test "hy4 caller scratch: planStqBatches and StreamScratch steady-state calls make 0 allocations and match reference grouping" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const a = failing.allocator();
+    var scratch: StreamScratch = .{};
+    defer scratch.deinit(a);
+    var pools: expert_stream.Engine.LayerPools = .{};
+    pools.groups.count = 3;
+    pools.groups.base[0..3].* = .{ 0, 4, 12 };
+    pools.groups.experts[0..3].* = .{ 4, 8, 4 };
+    pools.slots[0..3].* = .{ 2, 3, 1 };
+
+    const picks1 = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 5, 12, 15 };
+    const want1 = [_]u32{ 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 2, 2, 0, 1, 2, 3, 0, 0, 0, 3 };
+    const first = try planStqBatches(a, &scratch, pools, &picks1);
+    _ = try StreamScratch.ensure(u16, &scratch.occurrences, a, picks1.len);
+    _ = try StreamScratch.ensure(u32, &scratch.slots, a, picks1.len);
+    _ = try StreamScratch.ensure(u32, &scratch.row_ids, a, 4);
+    _ = try StreamScratch.ensure(f32, &scratch.mask_v, a, picks1.len);
+    try std.testing.expectEqual(@as(u32, 4), first.max_groups);
+    try std.testing.expectEqualSlices(u32, &want1, first.groups);
+
+    const picks2 = [_]u32{ 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 15, 10, 3, 0 };
+    const want2 = [_]u32{ 0, 1, 2, 3, 0, 0, 0, 1, 1, 1, 2, 2, 0, 0, 1, 1, 0, 0, 0, 1 };
+    const groups_ptr_before = scratch.groups.items.ptr;
+    const seen_ptr_before = scratch.seen.items.ptr;
+    const occ_ptr_before = scratch.occurrences.items.ptr;
+    const slots_ptr_before = scratch.slots.items.ptr;
+    const allocs_before = failing.alloc_index;
+    const resizes_before = failing.resize_index;
+    const second = try planStqBatches(a, &scratch, pools, &picks2);
+    const occ = try StreamScratch.ensure(u16, &scratch.occurrences, a, picks2.len);
+    const slots = try StreamScratch.ensure(u32, &scratch.slots, a, picks2.len);
+    const row_ids = try StreamScratch.ensure(u32, &scratch.row_ids, a, 4);
+    const mask_v = try StreamScratch.ensure(f32, &scratch.mask_v, a, picks2.len);
+    const alloc_delta = failing.alloc_index - allocs_before;
+    const resize_delta = failing.resize_index - resizes_before;
+
+    try std.testing.expectEqual(@as(usize, picks2.len), occ.len);
+    try std.testing.expectEqual(@as(usize, picks2.len), slots.len);
+    try std.testing.expectEqual(@as(usize, 4), row_ids.len);
+    try std.testing.expectEqual(@as(usize, picks2.len), mask_v.len);
+    try std.testing.expectEqual(groups_ptr_before, scratch.groups.items.ptr);
+    try std.testing.expectEqual(seen_ptr_before, scratch.seen.items.ptr);
+    try std.testing.expectEqual(occ_ptr_before, occ.ptr);
+    try std.testing.expectEqual(slots_ptr_before, slots.ptr);
+    try std.testing.expectEqual(@as(u32, 4), second.max_groups);
+    try std.testing.expectEqualSlices(u32, &want2, second.groups);
+    try std.testing.expectEqual(@as(usize, 0), alloc_delta);
+    try std.testing.expectEqual(@as(usize, 0), resize_delta);
+}
+
+test "hy4 caller scratch: cachePenalty with cache_bias == 0 makes 0 allocations" {
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var m: Model = undefined;
+    m.gpa = failing.allocator();
+    m.s = cpu;
+    m.stream_scratch = .{};
+    defer m.stream_scratch.deinit(m.gpa);
+    var o: Ops = .{ .s = cpu };
+    defer o.deinit();
+    const w = mlx.mlx_array_new_data(&[_]f32{ 0, 0, 0, 0, 0, 0, 0, 0 }, &[_]c_int{ 4, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(w);
+    var eng: expert_stream.Engine = undefined;
+    eng.allocator = failing.allocator();
+    eng.layers = &.{};
+    eng.cache_bias = 0;
+
+    const allocs_before = failing.alloc_index;
+    const pen = try cachePenalty(&m, &o, &eng, 0, .{ .weight = w, .bias = w });
+    const alloc_delta = failing.alloc_index - allocs_before;
+    try std.testing.expect(pen == null);
+    try std.testing.expectEqual(@as(usize, 0), alloc_delta);
+}
+
+test "hy4 caller scratch: cachePenalty with cache_bias > 0 reuses StreamScratch.penalty with 0 steady-state allocations" {
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pack = try expert_stream.writeTinyQuantCheckpoint(std.testing.allocator, tmp.dir, 0x51ab, 4, 64, 64, 32, .{ 4, 8, 4 });
+    defer pack.deinit();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+    const geom: expert_stream.Geometry = .{ .layers = 1, .experts = 4, .hidden = 64, .intermediate = 64 };
+    const per_expert = try expert_stream.expertBytesFor(std.testing.allocator, path, geom, .quantized_split);
+
+    const saved_tol = expert_stream.pick_tolerance;
+    defer expert_stream.pick_tolerance = saved_tol;
+    expert_stream.pick_tolerance = 0;
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const bias: f32 = 0.75;
+    var eng = try expert_stream.Engine.initWithOptions(failing.allocator(), path, geom, 2 * per_expert, cpu, .{
+        .io_workers = 1,
+        .bounce_size = 1 << 20,
+        .layout = .quantized_split,
+        .cache_bias = bias,
+    });
+    defer eng.deinit();
+    try eng.warmCache();
+
+    var m: Model = undefined;
+    m.gpa = failing.allocator();
+    m.s = cpu;
+    m.stream_scratch = .{};
+    defer m.stream_scratch.deinit(m.gpa);
+    var o: Ops = .{ .s = cpu };
+    defer o.deinit();
+    const w = mlx.mlx_array_new_data(&[_]f32{ 0, 0, 0, 0, 0, 0, 0, 0 }, &[_]c_int{ 4, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(w);
+
+    // Call 1 warms StreamScratch.penalty and Engine.layers[0].spec_host.
+    const pen1 = (try cachePenalty(&m, &o, &eng, 0, .{ .weight = w, .bias = w })) orelse return error.TestUnexpectedResult;
+    try mlx.check(mlx.mlx_array_eval(pen1));
+    const got1 = (mlx.mlx_array_data_float32(pen1) orelse return error.HostRead)[0..4];
+    try std.testing.expectEqualSlices(f32, &.{ 0, -bias, -bias, -bias }, got1);
+
+    // Load expert 2 into the remaining slot so call 2 writes updated penalty values into the reused buffer.
+    var prep = try eng.prepareHost(0, &.{2});
+    prep.deinit();
+    eng.drainPendingReaders();
+
+    const ptr_before = m.stream_scratch.penalty.items.ptr;
+    const cap_before = m.stream_scratch.penalty.capacity;
+    const allocs_before = failing.alloc_index;
+    const resizes_before = failing.resize_index;
+    const pen2 = (try cachePenalty(&m, &o, &eng, 0, .{ .weight = w, .bias = w })) orelse return error.TestUnexpectedResult;
+    const alloc_delta = failing.alloc_index - allocs_before;
+    const resize_delta = failing.resize_index - resizes_before;
+
+    try std.testing.expectEqual(@as(usize, 0), alloc_delta);
+    try std.testing.expectEqual(@as(usize, 0), resize_delta);
+    try std.testing.expectEqual(ptr_before, m.stream_scratch.penalty.items.ptr);
+    try std.testing.expectEqual(cap_before, m.stream_scratch.penalty.capacity);
+    try mlx.check(mlx.mlx_array_eval(pen2));
+    // First penalty array keeps its initial copy (no aliasing with StreamScratch.penalty).
+    try std.testing.expectEqualSlices(f32, &.{ 0, -bias, -bias, -bias }, got1);
+    const got2 = (mlx.mlx_array_data_float32(pen2) orelse return error.HostRead)[0..4];
+    try std.testing.expectEqualSlices(f32, &.{ 0, -bias, 0, -bias }, got2);
 }
 
 test "hy4 prefetch ranking: NaN logits leave no uninitialized candidate or score in the unfilled tail" {
