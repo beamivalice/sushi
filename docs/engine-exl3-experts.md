@@ -458,6 +458,8 @@ or from 1024 rows the decoded path below.
   applies the output H128 and svh and rounds, as `rows_finish` does, so the finish dispatch (and the transpose of a
   grouped bank) is gone at equal bytes (`a pair whose second launch sums the first's partials`). The finish then runs
   again in every threadgroup of the reader: it pays at one row only ([perf-baselines](perf-baselines.md#decode-fusions)).
+  On M5 Max and Ultra, the one-row K5 scalar reader for 2048 or 4096 inputs and 5120 outputs prepares the eight
+  input partials once per four output tile pairs. Its K split and the order of the four K phases stay fixed.
 - **A one-bank launch through bf16 can leave its partials to another kernel** (`linearParts`, `trunk.matmulThruBf16Parts`):
   `[rows * nsplit, out]` f32, for a reader that finishes them in `rows_finish_thru`'s order; null where the launch folds
   its finish. Hy4-Flash's route launch finishes its latent down this way.

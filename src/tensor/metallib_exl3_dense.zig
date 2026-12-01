@@ -156,6 +156,7 @@ fn rowsSimdPendFilter(vals: []const CtVal) bool {
     const tgrp = vals[4].int;
     const kph = vals[5].int;
     if (out_t != xt) return false;
+    if (cap == 4 and tgrp == 4 and kph == 4) return out_t == .bfloat16 and y_t == .float32;
     const geom_ok = (cap == 1 and tgrp == 1 and kph == 4) or
         ((cap == 4 or cap == 8) and tgrp == 2 and kph == 4) or
         ((cap == 4 or cap == 8) and tgrp == 4 and kph == 2);

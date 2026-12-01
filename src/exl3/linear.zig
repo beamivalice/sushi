@@ -75,7 +75,14 @@ pub fn linearPair(s: mlx.mlx_stream, x: mlx.mlx_array, a: root.Proj, b: root.Pro
     if (dt != .bfloat16 and dt != .float16 and dt != .float32) return error.BadExl3Shape;
     if (rows < 1 or rows > project_rows.rowsMax(opts.rows)) return null;
     const ga = project_rows.rowsGeometry(in, mid, rows, groups, ta[3], opts.rows);
-    const gb = project_rows.rowsGeometry(groups * mid, out, rows, 1, tb[3], opts.rows);
+    var gb = project_rows.rowsGeometry(groups * mid, out, rows, 1, tb[3], opts.rows);
+    // Four output tile pairs share one finish of the input partials. Each pair keeps its four K phases.
+    if (!gb.nax and rows == 1 and (groups == 2 or groups == 4) and mid == 1024 and out == 5120 and
+        ga.nsplit == 8 and tb[3] == 80 and dt == .bfloat16 and dec_b.codebook.isHashMask())
+    {
+        const gpu = device.current();
+        if (gpu.has(.matrix_g17) and (gpu.class == .s or gpu.class == .d)) gb.tgrp = 4;
+    }
     for ([_]project_rows.RowsGeom{ ga, gb }) |g| if (rows > (if (g.nax) project_rows.NAX_ROWS_MAX else project_rows.PROJECT_ROWS_MAX)) return null;
     if (!project_rows.hasFinish(ga)) return null;
     const lb: project_rows.RowsLaunch = .{ .in_dim = groups * mid, .out_dim = out, .rows = rows, .groups = 1, .n = (try kernels.packedRate(tb[3])).n, .out_dt = dt };
@@ -1392,10 +1399,11 @@ fn pairCase(s: mlx.mlx_stream, backend: BackendKind) !void {
     var prng = std.Random.DefaultPrng.init(0x9a17);
     const rnd = prng.random();
     const dec = exl3.Decode.tabled(.spec1, .w15);
-    // DeepSeek's wo_a and wo_b, then a one-bank first launch.
+    // DeepSeek's full and rank-local wo pair, plus a one-bank first launch.
     const shapes = [_]struct { groups: usize, in: usize, mid: usize, out: usize, n: u32 }{
         .{ .groups = 8, .in = 4096, .mid = 1024, .out = 5120, .n = 64 },
         .{ .groups = 1, .in = 384, .mid = 256, .out = 128, .n = 96 },
+        .{ .groups = 2, .in = 4096, .mid = 1024, .out = 5120, .n = 80 },
     };
     const Run = struct { opts: Opts, rows: usize };
     const wide_exact: Opts = .{ .rows = .{ .exact = true, .wide = true } };
@@ -1409,8 +1417,10 @@ fn pairCase(s: mlx.mlx_stream, backend: BackendKind) !void {
     const compact_runs = [_][]const Run{
         &.{.{ .opts = exact, .rows = 3 }},
         &.{ .{ .opts = .{}, .rows = 1 }, .{ .opts = wide_exact, .rows = 16 } },
+        &.{.{ .opts = .{}, .rows = 1 }},
     };
     for (shapes, 0..) |sh, si| {
+        if (sh.n == 80 and backend != .engine) continue;
         const runs: []const Run = if (backend == .nax) &nax_runs else compact_runs[si];
         var ha = try Host.init(alloc, rnd, sh.groups, sh.in, sh.mid, sh.n);
         defer ha.deinit();
