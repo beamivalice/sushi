@@ -91,7 +91,12 @@ pub const Gate = struct {
 
     /// One plain one-row tick: wall ms for its token.
     pub fn observePlain(self: *Gate, ms: f64) void {
-        self.plain_tokens += 1;
+        self.observePlainBatch(ms, 1);
+    }
+
+    /// One plain tick emitting `tokens` tokens at `ms` per emitted token.
+    pub fn observePlainBatch(self: *Gate, ms: f64, tokens: u32) void {
+        self.plain_tokens += tokens;
         if (self.mode == .probe) {
             self.probe_seen += 1;
             if (self.probe_seen > 1) self.probe_sum += ms;
@@ -109,6 +114,15 @@ pub const Gate = struct {
     pub fn observeLookup(self: *Gate, tokens: u32) void {
         self.plain_tokens += tokens;
         self.since_probe += tokens;
+    }
+
+    /// Replaces stale `serial_ms` with a fresh measurement and ends `.plain` early if rounds no longer lose.
+    pub fn reprice(self: *Gate, fresh_ms: f64) void {
+        if (self.mode != .plain or !std.math.isFinite(fresh_ms) or fresh_ms <= 0) return;
+        self.serial_ms = fresh_ms;
+        if (self.tokens > 0 and !roundLoses(self.ms, self.tokens, fresh_ms)) {
+            self.plain_tokens = self.retrial;
+        }
     }
 
     fn verdict(self: *Gate) void {

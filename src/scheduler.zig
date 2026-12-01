@@ -5885,6 +5885,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !?*Slot {
     };
     const arm = arm_ready orelse return error.NoBatchedKernel;
     sch.noteJoinedForward(batch.len);
+    var tick_watch = io_util.Stopwatch.init(active[0].io);
     const logits_arr = try sched.batchedForward(sch, allocator, xfm_ptr, &batch, next_tokens, ctxs, rope_offsets, arm, if (want_hidden) &hidden_rows else null);
     defer {
         for (logits_arr) |a| _ = mlx.mlx_array_free(a);
@@ -5952,6 +5953,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !?*Slot {
         var target = slot.sinkTarget();
         if (applyEmitOutcome(sch, slot, token_sink.emitBatchedRow(&target, gen, emit, sampled))) continue;
     }
+    sched.observeBatchedTick(xfm_ptr, tick_watch.read());
     if (price_clean and live_n == N) {
         for (batch) |slot| {
             if (slot.state != .decoding or slot.cancelled.load(.acquire)) return null;

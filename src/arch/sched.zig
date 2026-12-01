@@ -261,6 +261,14 @@ pub fn sampleJoinedRows(xfm: *Trunk, gens: []const *generate.Generator, rows: []
     };
 }
 
+/// Completes batched tick cost/gate observation after sampling and token-sink emit finish.
+pub fn observeBatchedTick(xfm: *Trunk, tick_ns: u64) void {
+    const tag = tagOfModel(xfm) orelse return;
+    switch (tag) {
+        inline else => |t| if (comptime has(t, "observeBatchedTick")) S(t).observeBatchedTick(xfm, tick_ns),
+    }
+}
+
 /// Whether the arch runs joined decode rows outside a scheduler (`rowsForward`); one whose rows need a request's
 /// own state from the scheduler does not.
 pub fn hasRowsForward(xfm: *const Trunk) bool {
@@ -629,7 +637,7 @@ pub fn flushResident(entry: *model_registry.LoadedModel, why: []const u8) void {
 
 const known_hooks = [_][]const u8{
     "facts",                     "batches",            "rowCap",               "modelBatches",          "padsBatch",        "batchArm",
-    "readyToBatch",              "coolerRows",         "sampleJoinedRows",     "batchedForward",        "rowsForward",      "plannerObservesPlainRows",
+    "readyToBatch",              "coolerRows",         "sampleJoinedRows",     "observeBatchedTick",    "batchedForward",   "rowsForward",      "plannerObservesPlainRows",
     "tickClass",                 "mtpGroupable",       "initRequest",          "checkKvQuant",          "coldLoadBill",     "modelStateBytes",
     "parkedStateBytes",          "releaseParked",      "commitsAtCull",        "prepareCommit",         "publishLive",      "commitOwn",
     "cancelledNeedsCheckpoints", "handoffHistory",     "mtpHeadCommit",        "restoreTarget",         "restoreEnd",       "writeThrough",

@@ -30,6 +30,8 @@ pub const State = struct {
     /// The prefill meter's mark (`SUSHI_PREFILL_UBENCH_KV`), each timed chunk rolled back to it.
     ubench_mark: ?hy4_model.Model.Mark = null,
     own_run: ?hy4_model.Model.Lent = null,
+    /// Per-model grouped decode cost/gate/calibration state (`hy4_sched`).
+    group_sched: @import("hy4_sched.zig").GroupSched = .{},
 
     pub const Verify = hy4_model.Verify;
 
