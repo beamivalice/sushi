@@ -297,8 +297,8 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
   chain, 20/20 `f64` parity). **Apple M1 (`G13`) barrier caveat**: `metal::simdgroup_barrier` does not fence
   `simdgroup_load` from threadgroup memory on G13; use `threadgroup_barrier(mem_flags::mem_threadgroup)` for shared
   score/P handoffs.
-- **M1–M4 EXL3 register/occupancy specialization** (`src/exl3/expert_exl3_kernels.zig`; transformed at build time into
-  `FC_NHW` function-constant kernels in `sushi.metallib` by `src/tensor/metallib_exl3.zig` via `fcCleanSource`,
+- **M1–M4 EXL3 register/occupancy specialization** (`src/exl3/kernels_source_{f16,fused}.zig`; transformed at build time into
+  `FC_NHW` function-constant kernels in `sushi.metallib` by `src/tensor/metallib_exl3_common.zig` and `metallib_exl3_{dense,moe,rg}.zig` via `fcCleanSource`,
   `exl3_lane_fc`, `smat_group_fc`, and `nax_wfrag_fc`):
   - `GEMM_SIMDMAT_SOURCE` specializes the run loop via `SMAT_RUN(MB_R)` (`MB_R = 1..4`) with a hoisted `xrun` base
     pointer and `fn_off`/`r0_last`/`r1_last` offsets instead of an `size_t xo[4][2]` table and fixed `acc[4][4]`,

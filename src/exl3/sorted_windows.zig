@@ -4,6 +4,7 @@ const mlx = @import("mlx_host").mlx;
 const host_side = @import("host_side.zig");
 const std = @import("std");
 const kernels = @import("expert_exl3_kernels.zig");
+const src_f16 = @import("kernels_source_f16.zig");
 const policy = @import("policy.zig");
 
 pub const GpuWindowTable = struct { table: kernels.WindowTable, inverse: mlx.mlx_array };
@@ -123,18 +124,17 @@ fn gpuWindowCapacityCase(s: mlx.mlx_stream, experts: c_int) !void {
 }
 
 pub const SORTED_INVERSE_SOURCE: [:0]const u8 = blk: {
-    const k = @import("expert_exl3_kernels.zig");
-    const with_inv = k.metalReplaceFound(
-        kernels.REDUCE_SOURCE,
+    const with_inv = src_f16.metalReplaceFound(
+        src_f16.REDUCE_SOURCE,
         "const size_t xb = (size_t)slot * (size_t)(ODIM) + base;",
         "const size_t xb = (size_t)inverse[slot] * (size_t)(ODIM) + base;",
     );
-    const guard_open = k.metalReplaceFound(
+    const guard_open = src_f16.metalReplaceFound(
         with_inv,
         "const size_t sb = (size_t)eid * (size_t)(ODIM) + base;",
         "if (eid < uint(svh_shape[0])) {\nconst size_t sb = (size_t)eid * (size_t)(ODIM) + base;",
     );
-    break :blk k.metalReplaceFound(
+    break :blk src_f16.metalReplaceFound(
         guard_open,
         "threadgroup_barrier(mem_flags::mem_threadgroup);",
         \\} else {

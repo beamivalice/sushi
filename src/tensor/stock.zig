@@ -1541,11 +1541,11 @@ test "stock metallib: precompiled FC_NHW readers match host bit-for-bit across s
     var name_buf: [128]u8 = undefined;
 
     for (cases) |cs| {
-        const smat_def = try kernel_mod.Def.create(try std.fmt.bufPrint(&name_buf, "sushi_exl3_k4_gemm_simdmat{s}", .{cs.suf}), gemm_in_names, &.{"y"}, exl3_mod.kernels.GEMM_SIMDMAT_SOURCE, "", true, false);
-        const dp_def = try kernel_mod.Def.create(try std.fmt.bufPrint(&name_buf, "sushi_exl3_down_prepared{s}", .{cs.suf}), dp_in_names, &.{"y"}, exl3_mod.kernels.DOWN_PREPARED_SOURCE, "", true, false);
-        const nax_def = if (has_nax) try kernel_mod.Def.create(try std.fmt.bufPrint(&name_buf, "sushi_exl3_k4_gemm_nax{s}", .{cs.suf}), gemm_in_names, &.{"y"}, exl3_mod.kernels.GEMM_NAX_SOURCE, "", true, false) else null;
+        const smat_def = try kernel_mod.Def.create(try std.fmt.bufPrint(&name_buf, "sushi_exl3_k4_gemm_simdmat{s}", .{cs.suf}), gemm_in_names, &.{"y"}, exl3_mod.kernels_source_f16.GEMM_SIMDMAT_SOURCE, "", true, false);
+        const dp_def = try kernel_mod.Def.create(try std.fmt.bufPrint(&name_buf, "sushi_exl3_down_prepared{s}", .{cs.suf}), dp_in_names, &.{"y"}, exl3_mod.kernels_source_fused.DOWN_PREPARED_SOURCE, "", true, false);
+        const nax_def = if (has_nax) try kernel_mod.Def.create(try std.fmt.bufPrint(&name_buf, "sushi_exl3_k4_gemm_nax{s}", .{cs.suf}), gemm_in_names, &.{"y"}, exl3_mod.kernels_source_f16.GEMM_NAX_SOURCE, "", true, false) else null;
         const dense_def = if (has_nax) try kernel_mod.Def.create(try std.fmt.bufPrint(&name_buf, "sushi_exl3_trunk_dense_nax{s}", .{cs.suf}), dense_in_names, &.{"y"}, exl3_mod.trunk_gemm.DENSE_SOURCE, "", true, false) else null;
-        const nax_u_def = if (has_nax and cs.unfolded_suf != null) try kernel_mod.Def.create(try std.fmt.bufPrint(&name_buf, "sushi_exl3_k4_gemm_nax{s}", .{cs.unfolded_suf.?}), gemm_in_names, &.{"y"}, exl3_mod.kernels.GEMM_NAX_SOURCE, "", true, false) else null;
+        const nax_u_def = if (has_nax and cs.unfolded_suf != null) try kernel_mod.Def.create(try std.fmt.bufPrint(&name_buf, "sushi_exl3_k4_gemm_nax{s}", .{cs.unfolded_suf.?}), gemm_in_names, &.{"y"}, exl3_mod.kernels_source_f16.GEMM_NAX_SOURCE, "", true, false) else null;
 
         for (cs.rates) |n| {
             const rate: format.Rate = .{ .n = n };
@@ -3218,8 +3218,8 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
         }.f;
 
         // (g.1) 128-thread prepare_h128 & finish_h128 across rows = 1, 31, 33 and 3 experts with eid transitions.
-        const prep_def = try kernel_mod.Def.create("sushi_exl3_prepare_h128", &.{ "x", "suh", "slots" }, &.{"y"}, exl3_mod.kernels.PREPARE_SOURCE, "", true, false);
-        const fin_def = try kernel_mod.Def.create("sushi_exl3_finish_h128", &.{ "inner", "svh", "slots" }, &.{"y"}, exl3_mod.kernels.FINISH_SOURCE, "", true, false);
+        const prep_def = try kernel_mod.Def.create("sushi_exl3_prepare_h128", &.{ "x", "suh", "slots" }, &.{"y"}, exl3_mod.kernels_source_f16.PREPARE_SOURCE, "", true, false);
+        const fin_def = try kernel_mod.Def.create("sushi_exl3_finish_h128", &.{ "inner", "svh", "slots" }, &.{"y"}, exl3_mod.kernels_source_f16.FINISH_SOURCE, "", true, false);
         var suh3: [3 * 128]u16 = undefined;
         var svh3: [3 * 128]u16 = undefined;
         for (&suh3, &svh3) |*a, *b| {
@@ -4202,7 +4202,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
     const dev = try metal.device();
     const l = try lib(dev);
     const catalog = @import("../metallib_catalog.zig");
-    const exl3_mod = @import("metallib_exl3.zig");
+    const exl3_mod = @import("metallib_exl3_common.zig");
     const has_nax = @import("sushi_exl3").device.current().has(.matrix_g17);
     var res: catalog.Resolved = undefined;
 
@@ -5292,7 +5292,7 @@ test "stock metallib: sushi_rg_fold pair_split, pair_prepared, and down_prepared
     defer have.deinit(testing.allocator);
     for (names) |s| try have.put(testing.allocator, s, {});
     const catalog = @import("../metallib_catalog.zig");
-    const exl3_mod = @import("metallib_exl3.zig");
+    const exl3_mod = @import("metallib_exl3_common.zig");
 
     const assertDisjointFcs = struct {
         fn check(r: *const catalog.Resolved) !void {

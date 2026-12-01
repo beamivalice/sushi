@@ -6,6 +6,7 @@ const std = @import("std");
 const mlx = @import("mlx_host").mlx;
 const exl3 = @import("expert_exl3.zig");
 const kernels = @import("expert_exl3_kernels.zig");
+const src_fused = @import("kernels_source_fused.zig");
 const rate_groups = @import("rate_groups.zig");
 const codebook_tables = @import("codebook_tables.zig");
 const fuse = @import("fuse.zig");
@@ -90,7 +91,7 @@ fn parts(alloc: std.mem.Allocator, k: Key, sh: Shared, coded_header: []const u8)
             return .{
                 .a = .{
                     .launch = .{ .tgs = .{ if (multi) @divExact(k.inter, 32) else if (k.one_row) @divExact(tiles, 2) else tiles, slots, 2 }, .threads = 128, .ints = try a_ints(alloc, k, k.hidden, k.inter), .outs = try outs(alloc, 2, .{ &.{ slots, k.inter }, &.{ slots, k.inter } }, .float16) },
-                    .body = if (multi) (if (k.rows == 3) group2.LANE_THREE_PAIR_SOURCE else group2.LANE_TILED_PAIR_SOURCE) else if (k.one_row) kernels.ONE_ROW_PAIR_SOURCE else kernels.LANE_PAIR_SOURCE,
+                    .body = if (multi) (if (k.rows == 3) group2.LANE_THREE_PAIR_SOURCE else group2.LANE_TILED_PAIR_SOURCE) else if (k.one_row) src_fused.ONE_ROW_PAIR_SOURCE else src_fused.LANE_PAIR_SOURCE,
                     .ins = &.{ "xg", "xu", "tg", "tu", "slots" },
                     .outs = &.{ "yg", "yu" },
                     .header = coded_header,
@@ -109,7 +110,7 @@ fn parts(alloc: std.mem.Allocator, k: Key, sh: Shared, coded_header: []const u8)
             return .{
                 .a = .{
                     .launch = .{ .tgs = .{ if (multi) @divExact(k.hidden, 32) else if (k.one_row) @divExact(tiles, 2) else tiles, slots, 1 }, .threads = 128, .ints = try a_ints(alloc, k, k.inter, k.hidden), .outs = try outs(alloc, 1, .{&.{ slots, k.hidden }}, .float16) },
-                    .body = if (multi) (if (k.rows == 3) group2.LANE_THREE_SOURCE else group2.LANE_TILED_SOURCE) else if (k.one_row) kernels.ONE_ROW_COOP_SOURCE else kernels.DOWN_LANE_COOP_SOURCE,
+                    .body = if (multi) (if (k.rows == 3) group2.LANE_THREE_SOURCE else group2.LANE_TILED_SOURCE) else if (k.one_row) src_fused.ONE_ROW_COOP_SOURCE else src_fused.DOWN_LANE_COOP_SOURCE,
                     .ins = &.{ "x", "trellis", "slots" },
                     .outs = &.{"y"},
                     .header = coded_header,

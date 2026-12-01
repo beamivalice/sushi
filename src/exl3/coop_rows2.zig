@@ -4,6 +4,7 @@ const std = @import("std");
 const mlx = @import("mlx_host").mlx;
 const host_side = @import("host_side.zig");
 const base = @import("expert_exl3_kernels.zig");
+const src_fused = @import("kernels_source_fused.zig");
 const support = base.Group2Support;
 const Arr = mlx.mlx_array;
 pub const Reduction = enum { parallel, serial };
@@ -101,7 +102,7 @@ fn outputTiles(comptime source: []const u8, comptime members: usize) [:0]const u
 }
 fn groupedSource(comptime triples: bool, comptime tiled: bool) [:0]const u8 {
     @setEvalBranchQuota(1000000);
-    const original = replace(support.cooperative_source, "threadgroup float partial[4 * 256];", "");
+    const original = replace(src_fused.INDEXED_COOP_SOURCE, "threadgroup float partial[4 * 256];", "");
     const cut = std.mem.indexOf(u8, original, "for (uint si = 0u; si < 8u; si++)").?;
     var paired: []const u8 = original[0..cut];
     paired = replace(paired, "float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};", "float acc[2][8] = {};");

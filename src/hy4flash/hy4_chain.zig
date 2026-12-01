@@ -4,7 +4,7 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const Arr = mlx.mlx_array;
 const kcfg = @import("hy4_kcfg.zig");
-const exl3_kernels = @import("sushi_exl3").kernels;
+const exl3_i8 = @import("sushi_exl3").kernels_source_i8;
 
 /// MLX's `Sigmoid` functor (`unary_ops.h`, the engine's `sushi_sigmoid`) on a float, plus the KV8 affine unpacker
 /// compiled outside `#pragma clang fp contract(off)` so its bf16 multiply-add matches `hy4_latent.zig` byte for byte.
@@ -279,7 +279,7 @@ pub const swiglu_finish_prepare_i8_source: [:0]const u8 = blk: {
         \\out[xb + lane + 64u] = half((s0 - s2) * sc);
         \\out[xb + lane + 96u] = half((s1 - s3) * sc);
     ;
-    const new = exl3_kernels.i8QuantBlock("out", "out_s", "o", "DIM", "xb", "false");
+    const new = exl3_i8.i8QuantBlock("out", "out_s", "o", "DIM", "xb", "false");
     const at = std.mem.indexOf(u8, swiglu_finish_prepare_source, old).?;
     break :blk swiglu_finish_prepare_source[0..at] ++ new ++ swiglu_finish_prepare_source[at + old.len ..];
 };

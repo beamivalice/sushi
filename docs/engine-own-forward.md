@@ -774,11 +774,12 @@ calls `newLibraryWithSource` at runtime and never falls back to `mlx.metallib`:
   MLX kernel (`fence`, which uses `#pragma METAL internals : enable`) in `lib/mlx-src`, and **21** generated Cooler
   units emitted at build time by `src/metallib_gen_main.zig` (18 shared/EXL3/NAX/`ops` shards plus 3 per-arch
   `arch_{dsv41,hy4flash,qwen4}_simd` units) from `src/tensor/metallib_spec.zig` (`ops` / chains) and
-  `src/metallib_catalog.zig` (`src/tensor/metallib_shared.zig`, `src/tensor/metallib_exl3.zig`, and each enabled arch's
+  `src/metallib_catalog.zig` (`src/tensor/metallib_shared.zig`, `src/tensor/metallib_exl3.zig` backed by acyclic
+  `metallib_exl3_{common,dense,moe,rg}.zig`, and each enabled arch's
   `src/<arch>/metallib.zig` registered in `src/arch/registry.zig`), compiled with `-fmetal-math-mode=safe` so FP32
   transcendentals match `MTLCompileOptions.mathMode = Safe` bit-for-bit.
 - **Function-constant-first `KernelSpec` design.** Register every new or changed Cooler custom kernel in
-  `metallib_shared.zig`, `metallib_exl3.zig`, or `src/<arch>/metallib.zig`. **Default to Metal function constants
+  `metallib_shared.zig`, `metallib_exl3_{dense,moe,rg}.zig` (via `metallib_exl3.zig`), or `src/<arch>/metallib.zig`. **Default to Metal function constants
   (`fc_int` / `fc_bool` / `fc_dtype` / `fc_io_dtype`, `[[function_constant]]`) for most parameters** — rates (`FC_NHW`),
   dimensions, row/tile counts (`R`, `RT`, `TL`), threadgroup sizes (`TG`), partition counts (`NPART`), mode flags,
   direct per-rate codec constants, and (when a kernel has a high-arity dtype cross-product like `sushi_hy4_rms`) raw-byte

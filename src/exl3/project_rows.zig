@@ -6,6 +6,7 @@ const mlx = @import("mlx_host").mlx;
 const host_side = @import("host_side.zig");
 const std = @import("std");
 const kernels = @import("expert_exl3_kernels.zig");
+const src_f16 = @import("kernels_source_f16.zig");
 
 /// The suh + H128 (or svh + H128) butterfly of one 128-block over a simdgroup, unscaled: lane l holds
 /// elements l, l+32, l+64, l+96, in `PREPARE_SOURCE`'s arithmetic order.
@@ -189,7 +190,7 @@ const ROWS_HEAD: []const u8 =
 /// splitting its k range; it prepares that range for every row in threadgroup memory, in GEMV lane
 /// order. With one 128-wide output block per threadgroup and no k split (FOLD) it also applies the output
 /// H128 + svh; otherwise each k split stores f32 partials that `ROWS_FINISH_SOURCE` sums.
-pub const ROWS_SOURCE: [:0]const u8 = kernels.metalReplaceFound(ROWS_BODY, "PREP_SLOT", kernels.LANE_ORDER_SLOT);
+pub const ROWS_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_BODY, "PREP_SLOT", src_f16.LANE_ORDER_SLOT);
 
 /// The k walk of a chunk: each k-tile's weights decode once, into registers, and every row multiplies them. A row
 /// loop runs at most `ROWS_LOOP_MAX` rows: Metal compiles a longer one 2 to 3x slower (the sums leave registers).
@@ -300,7 +301,7 @@ pub const ROWS_BODY: [:0]const u8 =
 /// (rows past ROWS repeat the last row; their sums are never stored), so a row costs no ALU of its own.
 /// A threadgroup owns one 128-wide output block; FOLD as in `ROWS_SOURCE`. UNR k-tiles' fragments are read
 /// before their MMAs run, in the one-tile walk's order; R32 reads them on 32-bit funnels where they fit.
-pub const ROWS_NAX_SOURCE: [:0]const u8 = kernels.metalReplaceFound(ROWS_NAX_BODY, "PREP_SLOT", "lane");
+pub const ROWS_NAX_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_NAX_BODY, "PREP_SLOT", "lane");
 
 const ROWS_NAX_BODY: [:0]const u8 =
     \\static_assert(UNR == 1 || UNR == 2, "unrolled walk is 1 or 2 k-tiles");
@@ -503,9 +504,9 @@ pub const ROWS_FINISH_SOURCE: [:0]const u8 =
 ;
 
 /// `ROWS_FINISH_SOURCE` storing each output as its OutT (bf16) rounding into f32 rows (`Mode.thru_bf16`).
-pub const ROWS_FINISH_THRU_SOURCE: [:0]const u8 = kernels.metalReplaceFound(ROWS_FINISH_SOURCE, "device OutT *yr", "device float *yr");
+pub const ROWS_FINISH_THRU_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_FINISH_SOURCE, "device OutT *yr", "device float *yr");
 
-pub const ROWS_FINISH_ROW_MAJOR_SOURCE: [:0]const u8 = kernels.metalReplaceFound(ROWS_FINISH_SOURCE, ROWS_FINISH_AT, ROWS_FINISH_AT_ROW_MAJOR);
+pub const ROWS_FINISH_ROW_MAJOR_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_FINISH_SOURCE, ROWS_FINISH_AT, ROWS_FINISH_AT_ROW_MAJOR);
 
 /// `ROWS_FINISH_SOURCE` for a one-bank query projection whose `HD`-channel heads leave tail-rotated by `RD`.
 pub const ROWS_FINISH_ROPE_SOURCE: [:0]const u8 =
@@ -769,15 +770,15 @@ pub const ROWS_FINISH_RMS_RING_IP_SOURCE: [:0]const u8 =
     \\
 ++ ROWS_FINISH_RMS_RING_BODY;
 
-pub const ROWS_NAX_ROPE_SOURCE: [:0]const u8 = kernels.metalReplaceFound(ROWS_NAX_SOURCE, ROWS_FOLD, ROWS_FOLD_ROPE);
+pub const ROWS_NAX_ROPE_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_NAX_SOURCE, ROWS_FOLD, ROWS_FOLD_ROPE);
 
 /// `ROWS_FINISH_RMS_SOURCE` of a launch through bf16 (`Mode.thru_bf16`): each finished output rounded to bf16 and widened,
 /// the norm in f32 over `w` widened as stored, the rows f32 (OutT): the through launch, then MLX's f32 rms norm.
 pub const ROWS_FINISH_RMS_THRU_SOURCE: [:0]const u8 = blk: {
     var t: []const u8 = ROWS_FINISH_RMS_SOURCE;
-    for ([_][]const u8{ "o0", "o1", "o2", "o3" }) |o| t = kernels.metalReplaceFound(t, "const OutT " ++ o ++ " = OutT(", "const float " ++ o ++ " = THRU_BF16(");
-    t = kernels.metalReplaceFound(t, "yr[i] = w[c0 + uint(i)] * OutT(tx[i] * inv_mean[0]);", "yr[i] = float(w[c0 + uint(i)]) * (tx[i] * inv_mean[0]);");
-    break :blk kernels.metalReplaceFound(t, "#pragma clang fp contract(off)\n", "#pragma clang fp contract(off)\n#define THRU_BF16(v) float(bfloat16_t(v))\n");
+    for ([_][]const u8{ "o0", "o1", "o2", "o3" }) |o| t = src_f16.metalReplaceFound(t, "const OutT " ++ o ++ " = OutT(", "const float " ++ o ++ " = THRU_BF16(");
+    t = src_f16.metalReplaceFound(t, "yr[i] = w[c0 + uint(i)] * OutT(tx[i] * inv_mean[0]);", "yr[i] = float(w[c0 + uint(i)]) * (tx[i] * inv_mean[0]);");
+    break :blk src_f16.metalReplaceFound(t, "#pragma clang fp contract(off)\n", "#pragma clang fp contract(off)\n#define THRU_BF16(v) float(bfloat16_t(v))\n");
 };
 
 pub const PROJECT_ROWS_MAX: c_int = policy.PROJECT_ROWS_MAX;
@@ -840,12 +841,12 @@ var rows_finish_dyn_cfgs: kernel_src.CfgCache(RowsFinishKey, 64) = .{};
 /// `src` with its row count `RN`, read at run time as `rn`; the threadgroup arrays keep the compiled ROWS (the cap).
 fn dynRowsSource(comptime src: []const u8, comptime rn: []const u8) [:0]const u8 {
     comptime {
-        var t: []const u8 = kernels.metalReplaceFound(src, "uint(ROWS)", "RN");
+        var t: []const u8 = src_f16.metalReplaceFound(src, "uint(ROWS)", "RN");
         // Past eight rows is decided at compile time on an eight-row pipeline, at run time on the cap's.
-        if (std.mem.indexOf(u8, t, "ROWS > 8") != null) t = kernels.metalReplaceFound(t, "ROWS > 8", "(ROWS > 8 && RN > 8u)");
+        if (std.mem.indexOf(u8, t, "ROWS > 8") != null) t = src_f16.metalReplaceFound(t, "ROWS > 8", "(ROWS > 8 && RN > 8u)");
         for ([_][]const u8{ "PREP_F", "PART_F" }) |f| {
             if (std.mem.indexOf(u8, t, "constexpr uint " ++ f ++ " = RN") != null)
-                t = kernels.metalReplaceFound(t, "constexpr uint " ++ f ++ " = RN", "constexpr uint " ++ f ++ " = uint(ROWS)");
+                t = src_f16.metalReplaceFound(t, "constexpr uint " ++ f ++ " = RN", "constexpr uint " ++ f ++ " = uint(ROWS)");
         }
         return "const uint RN = " ++ rn ++ ";\n" ++ t;
     }
@@ -965,7 +966,7 @@ var rows_finish_row_major_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 pub const ROWS_INS = [_][*:0]const u8{ "x", "trellis", "suh", "svh" };
 
-pub const ROWS_NAX_FRAGS: [:0]const u8 = kernels.GEMM_NAX_INCLUDES ++ kernels.GEMM_NAX_FRAGS ++ ROWS_HELPERS ++ W32_FRAGS;
+pub const ROWS_NAX_FRAGS: [:0]const u8 = src_f16.GEMM_NAX_INCLUDES ++ src_f16.GEMM_NAX_FRAGS ++ ROWS_HELPERS ++ W32_FRAGS;
 
 /// `rows_wfrag` delegates to `nax_wfrag_k`, which now carries all branchless funnel fast paths across n16..n128.
 const W32_FRAGS: [:0]const u8 =
@@ -978,9 +979,9 @@ const W32_FRAGS: [:0]const u8 =
 
 const ROWS_PEND_INS = ROWS_INS ++ [_][*:0]const u8{"xsvh"};
 
-pub const ROWS_PEND_SOURCE: [:0]const u8 = kernels.metalReplaceFound(ROWS_SOURCE, ROWS_X_PLAIN, ROWS_X_PENDING);
+pub const ROWS_PEND_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_SOURCE, ROWS_X_PLAIN, ROWS_X_PENDING);
 
-pub const ROWS_NAX_PEND_SOURCE: [:0]const u8 = kernels.metalReplaceFound(ROWS_NAX_SOURCE, ROWS_X_PLAIN, ROWS_X_PENDING);
+pub const ROWS_NAX_PEND_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_NAX_SOURCE, ROWS_X_PLAIN, ROWS_X_PENDING);
 
 /// `rowsKernel` for a launch whose input is another launch's partials (`Pending`).
 pub fn rowsPendKernel(g: RowsGeom) !mlx.mlx_fast_metal_kernel {
@@ -988,9 +989,9 @@ pub fn rowsPendKernel(g: RowsGeom) !mlx.mlx_fast_metal_kernel {
     return kernel_src.codebookKernelWith(&rows_pend_kernel, "sushi_exl3_rows_pend", &ROWS_PEND_INS, &.{"y"}, ROWS_PEND_SOURCE, ROWS_HELPERS);
 }
 
-pub const ROWS_THRU_SOURCE: [:0]const u8 = kernels.metalReplaceFound(ROWS_SOURCE, ROWS_X_PLAIN, ROWS_X_THRU);
+pub const ROWS_THRU_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_SOURCE, ROWS_X_PLAIN, ROWS_X_THRU);
 
-pub const ROWS_NAX_THRU_SOURCE: [:0]const u8 = kernels.metalReplaceFound(ROWS_NAX_SOURCE, ROWS_X_PLAIN, ROWS_X_THRU);
+pub const ROWS_NAX_THRU_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_NAX_SOURCE, ROWS_X_PLAIN, ROWS_X_THRU);
 
 var rows_thru_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 
@@ -1166,7 +1167,7 @@ const COUNTED_PAIR_FIN: [:0]const u8 =
     \\  constexpr uint RPS = (uint(ROWS) + SGS - 1u) / SGS;
     \\  float4 gv[RPS];
     \\  for (uint h = 0u; h < 2u; h++) {
-++ kernels.metalReplaceFound(COUNTED_SUM, "PB", "(y0 + (size_t)h * uint(ROWS) * uint(NSPLIT) * uint(ODIM))") ++
+++ src_f16.metalReplaceFound(COUNTED_SUM, "PB", "(y0 + (size_t)h * uint(ROWS) * uint(NSPLIT) * uint(ODIM))") ++
     \\    const auto sv = h == 0u ? svh : svh2;
     \\    #pragma clang loop unroll(full)
     \\    for (uint q = 0u; q < RPS; q++) {
@@ -1194,24 +1195,24 @@ const COUNTED_PAIR_FIN: [:0]const u8 =
 
 /// The tail a counted launch appends to its rows kernel, `fin` its finished rows.
 const COUNTED_TAIL: [:0]const u8 = "{\n  static_assert(PART_F >= uint(ROWS) * 128u, \"the finish sums a block's rows in tgm\");\n" ++
-    kernels.metalReplaceFound(COUNTED_ENTER, "ARRIVALS", "BT * uint(NSPLIT)") ++ kernels.metalReplaceFound(COUNTED_SUM, "PB", "y") ++ COUNTED_FIN ++ "}\n";
+    src_f16.metalReplaceFound(COUNTED_ENTER, "ARRIVALS", "BT * uint(NSPLIT)") ++ src_f16.metalReplaceFound(COUNTED_SUM, "PB", "y") ++ COUNTED_FIN ++ "}\n";
 
 const COUNTED_NORM_TAIL: [:0]const u8 = "{\n  static_assert(PART_F >= uint(ROWS) * 128u, \"the finish sums a block's rows in tgm\");\n" ++
-    kernels.metalReplaceFound(COUNTED_ENTER, "ARRIVALS", "BT * uint(NSPLIT)") ++ kernels.metalReplaceFound(COUNTED_SUM, "PB", "y") ++
-    kernels.metalReplaceFound(COUNTED_FIN, "exl3_fin(", "exl3_fin_atomic(") ++ COUNTED_NORM ++ "}\n";
+    src_f16.metalReplaceFound(COUNTED_ENTER, "ARRIVALS", "BT * uint(NSPLIT)") ++ src_f16.metalReplaceFound(COUNTED_SUM, "PB", "y") ++
+    src_f16.metalReplaceFound(COUNTED_FIN, "exl3_fin(", "exl3_fin_atomic(") ++ COUNTED_NORM ++ "}\n";
 
 const COUNTED_PAIR_TAIL: [:0]const u8 = "{\n  static_assert(PART_F >= uint(ROWS) * 128u, \"the finish sums a block's rows in tgm\");\n  static_assert(GROUPS == 2, \"a pair is two banks\");\n" ++
-    kernels.metalReplaceFound(COUNTED_ENTER, "ARRIVALS", "2u * BT * uint(NSPLIT)") ++ COUNTED_PAIR_FIN ++ "}\n";
+    src_f16.metalReplaceFound(COUNTED_ENTER, "ARRIVALS", "2u * BT * uint(NSPLIT)") ++ COUNTED_PAIR_FIN ++ "}\n";
 
 /// A rows source whose partials leave by `exl3_store_part`.
 fn countedRows(comptime src: [:0]const u8) [:0]const u8 {
-    return kernels.metalReplaceFound(src, "exl3_store(y + ", "exl3_store_part(y + ");
+    return src_f16.metalReplaceFound(src, "exl3_store(y + ", "exl3_store_part(y + ");
 }
 
 /// `countedRows` of a pair: bank 1's threadgroups (grid z) read `trellis2` and `suh2` over the one input and store
 /// their partials past bank 0's; `y0` keeps where bank 0's start.
 fn pairRows(comptime src: [:0]const u8) [:0]const u8 {
-    return kernels.metalReplaceFound(countedRows(src),
+    return src_f16.metalReplaceFound(countedRows(src),
         \\if constexpr (GROUPS > 1) {
         \\  const size_t grp = threadgroup_position_in_grid.z;
         \\  x += grp * uint(ROWS) * uint(IDIM);
@@ -1911,8 +1912,167 @@ fn rowsFinish(s: mlx.mlx_stream, part: mlx.mlx_array, svh: mlx.mlx_array, l: Row
     return y;
 }
 
-fn rowsVerdict(c: kernels.RowsCase) !?kernels.Exl3GemmParityFail {
-    const st = try kernels.rowsParityStats(c);
+/// The multi-row kernels preparing each row from the next row's activations: the defect the
+/// multi-row parity bar must convict.
+const ROWS_ROW_MUTANT = .{ "x + (size_t)r * uint(IDIM) + k;", "x + (size_t)((r + 1u) % uint(ROWS)) * uint(IDIM) + k;" };
+
+var rows_mutant_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+
+var rows_nax_mutant_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+
+fn rowsMutantKernel(g: RowsGeom) !mlx.mlx_fast_metal_kernel {
+    if (g.nax) return kernel_src.codebookKernelWith(&rows_nax_mutant_kernel, "sushi_exl3_rows_nax_row_mutant", &ROWS_INS, &.{"y"}, src_f16.metalReplaceFound(ROWS_NAX_SOURCE, ROWS_ROW_MUTANT[0], ROWS_ROW_MUTANT[1]), ROWS_NAX_FRAGS);
+    return kernel_src.codebookKernelWith(&rows_mutant_kernel, "sushi_exl3_rows_row_mutant", &ROWS_INS, &.{"y"}, src_f16.metalReplaceFound(ROWS_SOURCE, ROWS_ROW_MUTANT[0], ROWS_ROW_MUTANT[1]), ROWS_HELPERS);
+}
+
+/// The unnormalized 128-point Walsh-Hadamard transform, in f64.
+fn hadamard128F64(v: *[exl3.HAD_DIM]f64) void {
+    var h: usize = 1;
+    while (h < exl3.HAD_DIM) : (h *= 2) {
+        var i: usize = 0;
+        while (i < exl3.HAD_DIM) : (i += 2 * h) {
+            for (i..i + h) |j| {
+                const a = v[j];
+                v[j] = a + v[j + h];
+                v[j + h] = a - v[j + h];
+            }
+        }
+    }
+}
+
+pub const RowsCase = struct {
+    n: u32,
+    in_dim: usize,
+    out_dim: usize,
+    rows: usize,
+    seed: u64,
+    geom: ?RowsGeom = null,
+    mutate: kernels.Exl3Mutation = .none,
+    mutant_rows: bool = false,
+};
+
+/// `projectRows` and `projectIndexed` (each row its own slot) against the f64 projection of the same
+/// decoded weights. A projection's output is an orthonormal rotation (psc * H128) of its inner sums, so
+/// each 128-wide output block is scored in inner space: its error L2 (over svh) against the L2 of the
+/// block's summand magnitudes, the inner bar's scale. A correct arm carries the prepared input's and the
+/// output's f16 stores, `projectIndexed` also the inner's, and f32 accumulations `in_dim` and 128 deep.
+pub fn rowsParityStats(c: RowsCase) !kernels.Exl3GemmParityStats {
+    const dec: exl3.Decode = .{ .codebook = .mcg, .window = .w15 };
+    kernels.setDecodeParams(dec);
+    defer kernels.setDecodeParams(.mul1);
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const rate: exl3.Rate = .{ .n = c.n };
+    const it = c.in_dim / 16;
+    const ot = c.out_dim / 16;
+    const nh = rate.halfwords();
+    var prng = std.Random.DefaultPrng.init(c.seed);
+    const rnd = prng.random();
+    const tr = try alloc.alloc(u16, it * ot * nh);
+    rnd.bytes(std.mem.sliceAsBytes(tr));
+    const suh = try alloc.alloc(u16, c.in_dim);
+    const svh = try alloc.alloc(u16, c.out_dim);
+    for ([2][]u16{ suh, svh }) |v| for (v) |*e| {
+        const mag = std.math.exp2(rnd.float(f32) * 4 - 2);
+        e.* = exl3.f32ToF16Bits(if (rnd.boolean()) mag else -mag);
+    };
+    const xh = try alloc.alloc(u16, c.rows * c.in_dim);
+    for (xh) |*v| v.* = exl3.f32ToF16Bits(rnd.float(f32) * 2 - 1);
+    const zeros = try alloc.alloc(u32, c.rows);
+    @memset(zeros, 0);
+    const x_a = try host_side.made(mlx.mlx_array_new_data(xh.ptr, &[_]c_int{ @intCast(c.rows), @intCast(c.in_dim) }, 2, .float16));
+    defer _ = mlx.mlx_array_free(x_a);
+    const tr3 = try host_side.made(mlx.mlx_array_new_data(tr.ptr, &[_]c_int{ @intCast(it), @intCast(ot), @intCast(nh) }, 3, .uint16));
+    defer _ = mlx.mlx_array_free(tr3);
+    const tr4 = try host_side.made(mlx.mlx_array_new_data(tr.ptr, &[_]c_int{ 1, @intCast(it), @intCast(ot), @intCast(nh) }, 4, .uint16));
+    defer _ = mlx.mlx_array_free(tr4);
+    const suh_a = try host_side.made(mlx.mlx_array_new_data(suh.ptr, &[_]c_int{ 1, @intCast(c.in_dim) }, 2, .float16));
+    defer _ = mlx.mlx_array_free(suh_a);
+    const svh_a = try host_side.made(mlx.mlx_array_new_data(svh.ptr, &[_]c_int{ 1, @intCast(c.out_dim) }, 2, .float16));
+    defer _ = mlx.mlx_array_free(svh_a);
+    const slots = try host_side.made(mlx.mlx_array_new_data(zeros.ptr, &[_]c_int{@intCast(c.rows)}, 1, .uint32));
+    defer _ = mlx.mlx_array_free(slots);
+    const geom = c.geom orelse rowsGeometry(@intCast(c.in_dim), @intCast(c.out_dim), @intCast(c.rows), 1, @intCast(nh), .{});
+    const got_a = try projectRowsWith(s, x_a, tr3, suh_a, svh_a, geom, if (c.mutant_rows) try rowsMutantKernel(geom) else try rowsKernel(geom), null);
+    defer _ = mlx.mlx_array_free(got_a);
+    const comp_a = try kernels.projectIndexed(s, x_a, tr4, suh_a, svh_a, slots);
+    defer _ = mlx.mlx_array_free(comp_a);
+    var got_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(got_c);
+    var comp_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(comp_c);
+    const got = try kernels.evalF16(s, got_a, &got_c);
+    const comp = try kernels.evalF16(s, comp_a, &comp_c);
+
+    const ref_dec = kernels.mutatedDecode(dec, c.mutate);
+    const w = try alloc.alloc(f32, c.in_dim * c.out_dim);
+    var tile: [exl3.TILE_VALUES]u16 = undefined;
+    for (0..it) |tk| for (0..ot) |tn| {
+        exl3.decodeTile(tr[(tk * ot + tn) * nh ..][0..nh], rate, ref_dec, &tile);
+        for (0..16) |r| for (0..16) |cc| {
+            w[(tk * 16 + r) * c.out_dim + tn * 16 + cc] = exl3.f16BitsToF32(tile[r * 16 + cc]);
+        };
+    };
+    const psc: f64 = exl3.HAD_SCALE;
+    const prep = try alloc.alloc(f64, c.in_dim);
+    const inner = try alloc.alloc(f64, c.out_dim);
+    const amag = try alloc.alloc(f64, c.out_dim);
+    var st = kernels.Exl3GemmParityStats{ .n = c.rows * c.out_dim, .ceiling = 3 * kernels.Exl3GemmParity.U_F16 + @as(f64, @floatFromInt(c.in_dim + exl3.HAD_DIM)) * kernels.Exl3GemmParity.U_F32 };
+    var se_k: f64 = 0;
+    var se_c: f64 = 0;
+    var blocks: usize = 0;
+    for (0..c.rows) |r| {
+        for (prep, 0..) |*p, k| p.* = @as(f64, exl3.f16BitsToF32(xh[r * c.in_dim + k])) * exl3.f16BitsToF32(suh[k]);
+        var b: usize = 0;
+        while (b < c.in_dim) : (b += exl3.HAD_DIM) {
+            hadamard128F64(prep[b..][0..exl3.HAD_DIM]);
+            for (prep[b..][0..exl3.HAD_DIM]) |*p| p.* *= psc;
+        }
+        @memset(inner, 0);
+        @memset(amag, 0);
+        for (prep, 0..) |p, k| for (w[k * c.out_dim ..][0..c.out_dim], inner, amag) |wv, *i, *a| {
+            i.* += p * wv;
+            a.* += @abs(p * wv);
+        };
+        b = 0;
+        while (b < c.out_dim) : (b += exl3.HAD_DIM) {
+            const blk = inner[b..][0..exl3.HAD_DIM];
+            hadamard128F64(blk);
+            var a2: f64 = 0;
+            var ek: f64 = 0;
+            var ec: f64 = 0;
+            for (b..b + exl3.HAD_DIM) |o| {
+                const sv: f64 = exl3.f16BitsToF32(svh[o]);
+                const want = inner[o] * psc * sv;
+                const g: f64 = @floatCast(got[r * c.out_dim + o]);
+                const cv: f64 = @floatCast(comp[r * c.out_dim + o]);
+                if (!std.math.isFinite(g) or !std.math.isFinite(cv)) {
+                    st.finite = false;
+                    return st;
+                }
+                a2 += amag[o] * amag[o];
+                ek += ((g - want) / sv) * ((g - want) / sv);
+                ec += ((cv - want) / sv) * ((cv - want) / sv);
+            }
+            const mk = @sqrt(ek / a2);
+            const mc = @sqrt(ec / a2);
+            st.kern_max = @max(st.kern_max, mk);
+            st.comp_max = @max(st.comp_max, mc);
+            se_k += mk * mk;
+            se_c += mc * mc;
+            blocks += 1;
+        }
+    }
+    st.rms_kern = @sqrt(se_k / @as(f64, @floatFromInt(blocks)));
+    st.rms_comp = @sqrt(se_c / @as(f64, @floatFromInt(blocks)));
+    return st;
+}
+
+fn rowsVerdict(c: RowsCase) !?kernels.Exl3GemmParityFail {
+    const st = try rowsParityStats(c);
     return kernels.exl3GemmParityVerdict(st.finite, st.kern_max, st.rms_kern, st.rms_comp, st.ceiling);
 }
 
@@ -2006,7 +2166,7 @@ test "exl3 multi-row projection matches projectIndexed per row against the f64 p
     for ([_]u32{ 40, 64, 112 }) |n| {
         for (shapes) |sh| {
             for ([_]usize{ 1, 3 }) |rows| {
-                try kernels.reportGemmParity(try kernels.rowsParityStats(.{ .n = n, .out_dim = sh[0], .in_dim = sh[1], .rows = rows, .seed = 1301 }));
+                try kernels.reportGemmParity(try rowsParityStats(.{ .n = n, .out_dim = sh[0], .in_dim = sh[1], .rows = rows, .seed = 1301 }));
             }
         }
     }
@@ -2032,7 +2192,7 @@ test "exl3 multi-row projection holds the bar on every launch geometry and at ei
             if (g.nax) g.chunk = rowsChunk(384, @intCast(rows), g.nsplit);
             // n48 takes the 64-bit reader, n96 the 32-bit one with its four-word read.
             for ([_]u32{ 48, 96 }) |n| {
-                try kernels.reportGemmParity(try kernels.rowsParityStats(.{ .n = n, .out_dim = 512, .in_dim = 384, .rows = rows, .seed = 1401 + gi, .geom = g }));
+                try kernels.reportGemmParity(try rowsParityStats(.{ .n = n, .out_dim = 512, .in_dim = 384, .rows = rows, .seed = 1401 + gi, .geom = g }));
             }
         }
     }
@@ -2042,8 +2202,8 @@ test "exl3 multi-row projection holds the bar at every admitted rate on both ker
     if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
     const nax = rowsGeometryFor(256, 256, 3, 1, 0, true);
     for ([_]u32{ 16, 24, 32, 42, 48, 64, 80, 96, 128 }) |n| {
-        try kernels.reportGemmParity(try kernels.rowsParityStats(.{ .n = n, .out_dim = 256, .in_dim = 256, .rows = 3, .seed = 1601 + n, .geom = .{ .tgrp = 1, .kph = 4, .nsplit = 2, .chunk = 128 } }));
-        if (kernels.gemmNaxOn()) try kernels.reportGemmParity(try kernels.rowsParityStats(.{ .n = n, .out_dim = 256, .in_dim = 256, .rows = 3, .seed = 1601 + n, .geom = nax }));
+        try kernels.reportGemmParity(try rowsParityStats(.{ .n = n, .out_dim = 256, .in_dim = 256, .rows = 3, .seed = 1601 + n, .geom = .{ .tgrp = 1, .kph = 4, .nsplit = 2, .chunk = 128 } }));
+        if (kernels.gemmNaxOn()) try kernels.reportGemmParity(try rowsParityStats(.{ .n = n, .out_dim = 256, .in_dim = 256, .rows = 3, .seed = 1601 + n, .geom = nax }));
     }
 }
 

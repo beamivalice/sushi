@@ -13,6 +13,9 @@ pub const policy = @import("policy.zig");
 pub const format = @import("expert_exl3.zig");
 pub const pack = @import("pack.zig");
 pub const kernels = @import("expert_exl3_kernels.zig");
+pub const kernels_source_f16 = @import("kernels_source_f16.zig");
+pub const kernels_source_i8 = @import("kernels_source_i8.zig");
+pub const kernels_source_fused = @import("kernels_source_fused.zig");
 pub const kernel_source = @import("kernel_source.zig");
 pub const sorted_windows = @import("sorted_windows.zig");
 pub const fuse = @import("fuse.zig");
@@ -35,6 +38,7 @@ pub const Proj = struct { trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.m
 pub const group_layout = @import("layout.zig");
 pub const GroupLayout = group_layout.Layout;
 pub const rate_groups = @import("rate_groups.zig");
+pub const rate_groups_kernels = @import("rate_groups_kernels.zig");
 pub const Ragged = rate_groups.Ragged;
 pub const linear = @import("linear.zig");
 pub const trunk_gemm = @import("trunk_gemm.zig");
@@ -842,6 +846,8 @@ test { _ = coop_rows2; }
 
 test {
     _ = rate_groups;
+    _ = @import("expert_exl3_kernels_test.zig");
+    _ = @import("rate_groups_test.zig");
     _ = linear;
     _ = trunk_gemm;
     _ = @import("geometry_5120x2304_test.zig");
