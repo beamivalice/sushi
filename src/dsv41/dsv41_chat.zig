@@ -24,6 +24,10 @@ pub const image_atom = "<\xef\xbd\x9cdeepseek_image\xef\xbd\x9c>";
 /// declares the role (`arch_chat.reminderRole`); every other arch refuses it at the render, by name.
 pub const reminder_role = "latest_reminder";
 
+/// The quick instructions the encoder writes as a token of their own (`task` on a message), which only this arch's
+/// template renders (`arch_chat.taskNames`); every other arch refuses the field at the render, by name.
+pub const tasks = arch_chat.task_names;
+
 // The checkpoint's template merges dicts with `**`, which the template engine cannot parse; this one is pinned to the
 // encoder.
 pub const fixtures = @import("dsv41_fixtures.zig");

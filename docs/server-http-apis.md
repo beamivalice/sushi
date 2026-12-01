@@ -103,6 +103,16 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-tool-calling](serv
   reaches every served template's prompt, never a fallback. A role outside system, user, assistant and tool is a 400
   naming it (`request_fields.fault` / `conversationFault` on chat and Responses; Messages carries `user`, `assistant` and `system` turns), and
   `renderChatSpans` refuses it too (`ChatRoleUnknown`), so no reader can reach the ChatML fallback with one.
+- **DeepSeek-V4.1's own controls** are two more chat keys, and each is refused by name where the arch does not render
+  it: the `latest_reminder` role (a standing reminder rendered as `<｜latest_reminder｜>` after the turn's assistant
+  header, so in thinking mode the reminder stands inside the thought the model is generating from) is admitted by
+  `chat.chat_roles` and rendered only by the arch whose chat face declares `reminder_role` (`arch_chat.reminderRole`;
+  every other arch answers `ChatRoleUnknown`), and a message's `task` (`action`, `query`, `authority`, `domain`,
+  `title`, `read_url`) turns that message's tail into the instruction's own token instead of an assistant turn. A name
+  outside the six is a `messages[].task` 400 at the request boundary, a `task` on a model whose template writes no
+  such token is a 400 naming it (`ChatTaskUnsupported`), and a `task` on a `tool` message is refused rather than
+  dropped, as the encoder never reads one there. The reminder and the six tokens are pinned to the release's
+  `encoding/encoding.py` by `tests/dsv41/dump_dsv41_template_cases.py`.
 - **`/v1/messages/count_tokens`** takes a `/v1/messages` body (`max_tokens` optional, ignored) and answers
   `{"input_tokens": N}`: the prompt `/v1/messages` prefills for it, through the same `renderAnthropicPrompt`.
   Image and video rows count as `placeMedia` expands them, without the tower (`placeRequestMedia`); a body

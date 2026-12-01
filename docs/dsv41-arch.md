@@ -38,6 +38,19 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-expert-streaming](
   of the calls the assistant made, whatever order the client sent them, an unknown id first. The server orders the
   messages themselves as they are read (`dsv41_chat.orderMessages`, through `chat.orderMessages` on all three APIs), so
   a result's image keeps its place too. A call with no arguments is an invoke with one empty line.
+- Standing reminder: a `latest_reminder` turn renders as `<｜latest_reminder｜>` behind the turn's `<｜Assistant｜><think>`
+  header, so in thinking mode the reminder stands INSIDE the thought the model generates from; its text is never a
+  turn of its own and never advances `last_user_index` (`find_last_user_index`, `encoding.py`). The server therefore
+  reads an unclosed opener as open reasoning however far back it sits (`promptOpensThink` walks back to the last
+  opener, closer, or turn/task boundary, not a fixed window), and a reminder turn that carries a quick instruction is
+  answered by that instruction: its task token is the turn's tail, so the block the reminder sits inside is cut.
+- Quick instructions: a message's `task` (`action`, `query`, `authority`, `domain`, `title`, `read_url`) replaces the
+  assistant turn with the instruction's own token, and only this arch's chat face declares them (`arch_chat.taskNames`;
+  every other arch refuses the field by name, `ChatTaskUnsupported`). `action` is the one that keeps the
+  `<｜Assistant｜><think>` header and drops the thought; the other five write the token alone with no header and no
+  reasoning. A task closes the merged turn, so it absorbs tool results but no further user turn, and a tool result
+  renders the task its user turn carries. Pinned to `encoding/encoding.py` by
+  `tests/dsv41/dump_dsv41_template_cases.py` ([server-http-apis](server-http-apis.md) for the request side).
 
 ## Checkpoint geometry
 

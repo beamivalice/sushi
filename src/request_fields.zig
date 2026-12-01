@@ -660,8 +660,8 @@ fn roleList(comptime roles: []const []const u8) []const u8 {
     return out;
 }
 
-/// DeepSeek-V4.1's six quick instructions: the names its template turns into a token.
-const task_names = [_][]const u8{ "action", "query", "authority", "domain", "title", "read_url" };
+/// DeepSeek-V4.1's six quick instructions: the names its template turns into a token (`chat.task_names`).
+const task_names = chat_mod.task_names;
 
 /// The first `task` that is no name the template renders: a chat-only key, refused here before a reader runs.
 fn taskFault(buf: []u8, items: []const std.json.Value) ?[]const u8 {

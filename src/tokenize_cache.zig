@@ -254,9 +254,15 @@ test "TokenizeCache key distinguishes a message's task" {
     const query = [_]chat_mod.Message{
         .{ .role = "user", .content = "hello", .task = "query" },
     };
+    const domain = [_]chat_mod.Message{
+        .{ .role = "user", .content = "hello", .task = "domain" },
+    };
     const k_plain = (try testKey(&plain, null, null, false, null, false, null));
     const k_query = (try testKey(&query, null, null, false, null, false, null));
+    const k_domain = (try testKey(&domain, null, null, false, null, false, null));
     try std.testing.expect(k_plain != k_query);
+    // Six instructions render six different prompts.
+    try std.testing.expect(k_query != k_domain);
 }
 
 test "TokenizeCache key distinguishes reasoning_effort" {

@@ -239,6 +239,16 @@ pub fn mapGenerationError(allocator: std.mem.Allocator, err: anyerror) !GenError
                 break :blk said.written();
             },
         },
+        error.ChatTaskUnsupported => .{
+            .status_line = "400 Bad Request",
+            .code = 400,
+            .openai_type = "invalid_request_error",
+            .anthropic_type = "invalid_request_error",
+            .message = blk: {
+                try said.writer.print("messages[].task: {s}", .{chat_mod.taskRefusal()});
+                break :blk said.written();
+            },
+        },
         error.ContinuationThoughtInContent => .{
             .status_line = "400 Bad Request",
             .code = 400,
@@ -2487,6 +2497,19 @@ test "a refused message role is a 400 that names the role, on both dialects" {
     try t.expectEqualStrings("invalid_request_error", w.openai_type);
     try t.expectEqualStrings("invalid_request_error", w.anthropic_type);
     try t.expect(std.mem.indexOf(u8, w.message, "\"narrator\"") != null);
+}
+
+test "a refused message task is a 400 that names the task, on both dialects" {
+    const t = std.testing;
+    var config = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = t.allocator };
+    const msgs = [_]chat_mod.Message{.{ .role = "user", .content = "x", .task = "query" }};
+    try t.expectError(error.ChatTaskUnsupported, chat_mod.renderChatTemplate(t.allocator, &msgs, &config, null, null, true, null, false));
+    const w = try mapGenerationError(t.allocator, error.ChatTaskUnsupported);
+    defer w.deinit(t.allocator);
+    try t.expectEqual(@as(u32, 400), w.code);
+    try t.expectEqualStrings("invalid_request_error", w.openai_type);
+    try t.expectEqualStrings("invalid_request_error", w.anthropic_type);
+    try t.expect(std.mem.indexOf(u8, w.message, "\"query\"") != null);
 }
 
 test "a streaming fault answers with the SAME mapped error a non-streaming one does" {

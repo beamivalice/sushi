@@ -68,6 +68,20 @@ pub fn reminderRole(model_type: []const u8) ?[]const u8 {
     }
 }
 
+/// The six quick instructions an encoder writes as a token of their own (a message's `task`). The vocabulary is the
+/// encoder's, so the request reader refuses a name outside it on every surface; an arch that renders none of them has
+/// no `tasks` declaration and the render refuses the field itself, by name.
+pub const task_names = [_][]const u8{ "action", "query", "authority", "domain", "title", "read_url" };
+
+/// The `task` names `model_type`'s template renders, when its chat face declares them (`tasks`); null where the arch
+/// has no such field, and the render refuses it by name.
+pub fn taskNames(model_type: []const u8) ?[]const []const u8 {
+    const tag = registry.ofModelType(model_type) orelse return null;
+    switch (tag) {
+        inline else => |t| return if (@hasDecl(faceOf(t), "tasks")) &faceOf(t).tasks else null,
+    }
+}
+
 /// The template with a late system turn rendered in place, when `model_type`'s own face edits it (`lateSystemTemplate`
 /// of its chat face); null leaves the template and the fold to the caller. No arch's edit reaches another's template.
 /// The caller frees it.

@@ -444,7 +444,7 @@ fn dsv41Cases(arena: std.mem.Allocator, out: *std.ArrayList(Request)) !void {
                 .tool_calls = tcs,
                 .tool_call_id = if (m.get("tool_call_id")) |t| t.string else null,
                 .reasoning_content = if (m.get("reasoning_content")) |r| r.string else null,
-                .task = if (m.get("task")) |t| t.string else null,
+                .task = if (m.get("task")) |t| (if (t == .string) t.string else null) else null,
             });
         }
         const effort = o.get("reasoning_effort").?;
@@ -452,12 +452,18 @@ fn dsv41Cases(arena: std.mem.Allocator, out: *std.ArrayList(Request)) !void {
             .thinking = std.mem.eql(u8, o.get("thinking_mode").?.string, "thinking"),
             .effort = if (effort == .string) effort.string else try std.fmt.allocPrint(arena, "{d}", .{effort.integer}),
         }});
+        // A reminder turn and a quick instruction are shapes only the arch that declares them renders: every other
+        // served template refuses the role or the field, by name. The rest of the encoder's cases are ordinary
+        // conversation, and cross-check every served template as they always did.
+        const own_shape = for (history.items) |m| {
+            if (std.mem.eql(u8, m.role, "latest_reminder") or m.task != null) break true;
+        } else false;
         try out.append(arena, .{
             .label = try std.fmt.allocPrint(arena, "dsv41 case {s}", .{o.get("label").?.string}),
             .messages = history.items,
             .tools = if (o.get("tools").? == .null) null else try std.json.Stringify.valueAlloc(arena, o.get("tools").?, .{}),
             .arms = arm,
-            .only = "dsv41",
+            .only = if (own_shape) "dsv41" else null,
         });
     }
 }

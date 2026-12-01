@@ -1043,8 +1043,37 @@ pub fn isChannelMarkerToken(reading: Reading, tt: []const u8) bool {
 pub const BARE_THINK_OPENER = "<think>";
 pub const BARE_THINK_CLOSER = "</think>";
 
-/// template opened (Qwen 3.5/3.6 style: `…assistant\n<think>\n`). Callers
-/// decode the last few prompt tokens and pass the tail here. A thinking-off
+/// A token an encoder writes DIRECTLY after a turn's think opener, and whether the block is still open behind it.
+/// DeepSeek-V4.1's turn tail is `<｜Assistant｜><think>` plus one of these: its `latest_reminder` turn stands inside
+/// the thought, so every token after the reminder's text is the model's reasoning (`opens = true`), while its
+/// quick-instruction `action` turn is answered with no reasoning at all — the opener is written and the label follows
+/// (`opens = false`, the encoder's own `prev_has_task` rule drops the thought of such a turn).
+/// A tokenizer that has neither (every pack but that one) reads the opener's own trailing whitespace rule.
+pub const opener_followers = [_]struct { text: []const u8, opens: bool }{
+    .{ .text = "<｜latest_reminder｜>", .opens = true },
+    .{ .text = "<｜action｜>", .opens = false },
+};
+
+/// A token that ends the turn a think opener belongs to. The encoder writes one when the conversation moves on, so a
+/// prompt holding one AFTER its last opener holds no open block: the model writes a new turn's first token now, not
+/// the reasoning of the turn the opener belongs to. DeepSeek-V4.1's reminder turn carries a quick instruction as its
+/// own tail (`<｜latest_reminder｜>r<｜query｜>`: the answer is the instruction's output, written with no reasoning), so
+/// a task token cuts the block the reminder sits inside. The turn headers cut the same way: a trailer turn that a
+/// truncated block left open is still closed by the next `<｜User｜>`/`<｜Assistant｜>`/`<｜System｜>` the template writes.
+pub const turn_boundaries = [_][]const u8{
+    "<｜User｜>",
+    "<｜Assistant｜>",
+    "<｜System｜>",
+    "<｜end▁of▁sentence｜>",
+    "<｜action｜>",
+    "<｜query｜>",
+    "<｜authority｜>",
+    "<｜domain｜>",
+    "<｜title｜>",
+    "<｜read_url｜>",
+};
+
+/// template opened (Qwen 3.5/3.6 style: `…assistant\n<think>\n`). Callers/// decode the last few prompt tokens and pass the tail here. A thinking-off
 /// render ends with a CLOSED `</think>` block and must not match.
 pub fn promptTailOpensThink(tail: []const u8) bool {
     const trimmed = std.mem.trimEnd(u8, tail, "\n\r\t ");
@@ -1130,6 +1159,10 @@ pub fn continuationPrefill(messages: []const Message, continue_final: bool) ?[]c
     // A reply that ended in a tool call has no prose to resume — splicing a
     // continuation onto it would re-run the parse chain over half a call.
     if (last.tool_calls != null) return null;
+    // A turn carrying a quick instruction renders the instruction's own token
+    // after its text, and the continuation cut rebuilds the turn without the
+    // field: continuing one would silently drop the token the client asked for.
+    if (last.task != null) return null;
     const trimmed = std.mem.trimEnd(u8, last.content, " \t\r\n");
     if (trimmed.len > 0) return trimmed;
     const thought = std.mem.trim(u8, last.reasoning_content orelse "", " \t\r\n");
