@@ -1676,7 +1676,7 @@ pub fn blockQmmMultiPreQuant(
     for (weights, scales) |w, sc| {
         if (w.ctx == null) return false;
         const wsh = mlx.getShape(w);
-        if (wsh.len != 2) return false;
+        if (wsh.len != 2 or wsh[0] <= 0) return false;
         if (!blockWeightEligible(w, sc, fp8_block.RowSplit.dense(@intCast(wsh[0])), qa.k)) return false;
     }
     @memset(outs[0..weights.len], .{});
@@ -1745,7 +1745,7 @@ pub fn projectBlockMulti(
     for (weights, scales) |w, sc| {
         if (w.ctx == null) return false;
         const wsh = mlx.getShape(w);
-        if (wsh.len != 2) return false;
+        if (wsh.len != 2 or wsh[0] <= 0) return false;
         if (!blockWeightEligible(w, sc, fp8_block.RowSplit.dense(@intCast(wsh[0])), k)) return false;
     }
     const qa = (try quantizeRowsGs(s, x, false, 128)) orelse return false;
@@ -2038,9 +2038,11 @@ pub fn gatherBlockMatmulQuantized(
 ) !?mlx.mlx_array {
     if (!blockEnabled() or !nax_gate.verifyQmmNaxAvailable() or !mlx.streamIsGpu(s)) return null;
     if (qa.group_size != 128) return null;
-    if (qa.batch != 1 or qa.rows <= 0 or qa.rpad < qa.rows + 16 or @mod(qa.k, 64) != 0) return null;
-    if (offsets.ctx == null) return null;
-    const experts = mlx.getShape(offsets)[0];
+    if (qa.batch != 1 or qa.rows <= 0 or @as(i64, qa.rpad) < @as(i64, qa.rows) + 16 or @mod(qa.k, 64) != 0) return null;
+    if (offsets.ctx == null or mlx.mlx_array_dtype(offsets) != .int32) return null;
+    const osh = mlx.getShape(offsets);
+    if (osh.len != 1 or osh[0] <= 0) return null;
+    const experts = osh[0];
     const n = gatherBlockWeightEligible(w, scales, experts, qa.k) orelse return null;
 
     const use_128 = @divTrunc(qa.rows, experts) >= 96;
@@ -2196,9 +2198,11 @@ pub fn gatherMxfp8MatmulQuantized(
 ) !?mlx.mlx_array {
     if (!mxfp8Enabled() or !nax_gate.verifyQmmNaxAvailable() or !mlx.streamIsGpu(s)) return null;
     if (qa.group_size != 32) return null;
-    if (qa.batch != 1 or qa.rows <= 0 or qa.rpad < qa.rows + 16 or @mod(qa.k, 64) != 0) return null;
-    if (offsets.ctx == null) return null;
-    const experts = mlx.getShape(offsets)[0];
+    if (qa.batch != 1 or qa.rows <= 0 or @as(i64, qa.rpad) < @as(i64, qa.rows) + 16 or @mod(qa.k, 64) != 0) return null;
+    if (offsets.ctx == null or mlx.mlx_array_dtype(offsets) != .int32) return null;
+    const osh = mlx.getShape(offsets);
+    if (osh.len != 1 or osh[0] <= 0) return null;
+    const experts = osh[0];
     const n = gatherMxfp8WeightEligible(w, scales, experts, qa.k) orelse return null;
 
     const use_128 = @divTrunc(qa.rows, experts) >= 96;
@@ -2244,6 +2248,7 @@ pub fn gatherMxfp8Matmul(
 ) !?mlx.mlx_array {
     if (lhs_idx.ctx != null or rhs_idx.ctx == null) return null;
     if (!mxfp8Enabled() or !nax_gate.verifyQmmNaxAvailable() or !mlx.streamIsGpu(s)) return null;
+    if (x.ctx == null or w.ctx == null or scales.ctx == null) return null;
     var xb: [8]c_int = undefined;
     var wb: [8]c_int = undefined;
     const xsh = readShape(x, &xb) orelse return null;
@@ -3972,4 +3977,64 @@ test "fp8_int8_nax: Cooler metallib engine parity across all 6 fused producers a
     }
     side_cache.dropAll(1);
     try testing.expect(!affine_int8_nax.swigluSigTableCached(1, .bfloat16));
+}
+
+test "fp8_int8_nax: gather entrypoints guard malformed offsets, row overflow, and null handles" {
+    try mlx.requireGpu();
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const saved_blk = block_override;
+    const saved_mx = mxfp8_override;
+    defer {
+        block_override = saved_blk;
+        mxfp8_override = saved_mx;
+    }
+    block_override = true;
+    mxfp8_override = true;
+
+    const w_zeros: [2 * 64 * 128]u8 = @splat(0);
+    const dummy_w = try mlx.newData(&w_zeros, &[_]c_int{ 2, 64, 128 }, .uint8);
+    defer _ = mlx.mlx_array_free(dummy_w);
+    const dummy_sc = try mlx.newData(&[_]f32{ 1.0, 1.0 }, &[_]c_int{ 2, 1, 1 }, .float32);
+    defer _ = mlx.mlx_array_free(dummy_sc);
+    const mx_w_zeros: [2 * 64 * 32]u32 = @splat(0);
+    const dummy_mx_w = try mlx.newData(&mx_w_zeros, &[_]c_int{ 2, 64, 32 }, .uint32);
+    defer _ = mlx.mlx_array_free(dummy_mx_w);
+    const mx_sc_ones: [2 * 64 * 4]u8 = @splat(127);
+    const dummy_mx_sc = try mlx.newData(&mx_sc_ones, &[_]c_int{ 2, 64, 4 }, .uint8);
+    defer _ = mlx.mlx_array_free(dummy_mx_sc);
+
+    const qa128: QuantizedActivation = .{ .xq = dummy_w, .xs = dummy_sc, .batch = 1, .rows = 64, .k = 128, .rpad = 128, .dtype = .bfloat16, .group_size = 128 };
+    const qa32: QuantizedActivation = .{ .xq = dummy_w, .xs = dummy_sc, .batch = 1, .rows = 64, .k = 128, .rpad = 128, .dtype = .bfloat16, .group_size = 32 };
+
+    // 0-D scalar offsets, 2-D offsets, and non-int32 offsets must decline cleanly with null (never panic OOB).
+    const off_0d = try mlx.newInt(0);
+    defer _ = mlx.mlx_array_free(off_0d);
+    const off_2d = try mlx.newData(&[_]i32{ 0, 32 }, &[_]c_int{ 2, 1 }, .int32);
+    defer _ = mlx.mlx_array_free(off_2d);
+    const off_u32 = try mlx.newData(&[_]u32{ 0, 32 }, &[_]c_int{2}, .uint32);
+    defer _ = mlx.mlx_array_free(off_u32);
+    for ([_]mlx.mlx_array{ off_0d, off_2d, off_u32 }) |bad_off| {
+        try testing.expect((try gatherBlockMatmulQuantized(s, qa128, bad_off, dummy_w, dummy_sc)) == null);
+        try testing.expect((try gatherMxfp8MatmulQuantized(s, qa32, bad_off, dummy_mx_w, dummy_mx_sc)) == null);
+    }
+
+    // Near-maxInt(c_int) rows must not trigger signed overflow UB in rpad < rows + 16.
+    const valid_off = try mlx.newData(&[_]i32{ 0, 32 }, &[_]c_int{2}, .int32);
+    defer _ = mlx.mlx_array_free(valid_off);
+    var huge_qa128 = qa128;
+    huge_qa128.rows = std.math.maxInt(c_int);
+    huge_qa128.rpad = std.math.maxInt(c_int);
+    try testing.expect((try gatherBlockMatmulQuantized(s, huge_qa128, valid_off, dummy_w, dummy_sc)) == null);
+    var huge_qa32 = qa32;
+    huge_qa32.rows = std.math.maxInt(c_int);
+    huge_qa32.rpad = std.math.maxInt(c_int);
+    try testing.expect((try gatherMxfp8MatmulQuantized(s, huge_qa32, valid_off, dummy_mx_w, dummy_mx_sc)) == null);
+
+    // Null-ctx x, w, or scales in gatherMxfp8Matmul must decline cleanly with null.
+    const null_arr = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(null_arr);
+    try testing.expect((try gatherMxfp8Matmul(s, null_arr, dummy_mx_w, dummy_mx_sc, null_arr, off_u32, true)) == null);
+    try testing.expect((try gatherMxfp8Matmul(s, dummy_w, null_arr, dummy_mx_sc, null_arr, off_u32, true)) == null);
+    try testing.expect((try gatherMxfp8Matmul(s, dummy_w, dummy_mx_w, null_arr, null_arr, off_u32, true)) == null);
 }

@@ -352,7 +352,9 @@ fn hcReadNormedPreQuant(self: *Trunk, n4: mlx.mlx_array, w: *const HcWeights, ba
 /// bypassing `[B, S, hidden]` BF16 `mixed` materialization. Returns `null` without mutating `h`
 /// or `pending` when ineligible.
 pub fn hcReadPendingPreQuant(self: *Trunk, h: *mlx.mlx_array, w: *const HcWeights, batch: c_int, seq_len: c_int, pending: *?HcPending, plan: PreQuantPlan) !?HcReadPreQuant {
-    if (!mlx.streamIsGpu(self.s) or !hcMixPreQuantEligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, mlx.mlx_array_dtype(h.*), plan)) {
+    if (!mlx.streamIsGpu(self.s) or w.norm_w.ctx == null or mlx.mlx_array_dtype(w.norm_w) != .bfloat16 or
+        !hcMixPreQuantEligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, mlx.mlx_array_dtype(h.*), plan))
+    {
         return null;
     }
     if (self.scalars.rms_eps_arr.ctx != null and hc_prefill.eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, w.inject_flat, mlx.mlx_array_dtype(h.*))) {
@@ -360,9 +362,9 @@ pub fn hcReadPendingPreQuant(self: *Trunk, h: *mlx.mlx_array, w: *const HcWeight
         if (try hc_prefill.norm(self.s, h.*, w.norm_w, w.inject_flat, self.scalars.rms_eps_arr, batch, seq_len, pend_in)) |n| {
             defer n.deinit();
             if (pending.*) |*pd| {
+                const next_stream = try standinRef(n.stream);
                 pd.deinit();
                 pending.* = null;
-                const next_stream = try standinRef(n.stream);
                 _ = mlx.mlx_array_free(h.*);
                 h.* = next_stream;
             }

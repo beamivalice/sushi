@@ -224,3 +224,39 @@ test "hc mix -> int8: bit-exact parity across HC 1..8, affine/fp8/mxfp8, tiny/Na
         }
     }
 }
+
+test "hc prefill: hcReadPendingPreQuant declines non-bf16 norm_w cleanly without mutating h or pending" {
+    try mlx.requireGpu();
+    const nax_gate = @import("../nax_gate.zig");
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const qwen4_hc = @import("qwen4_hc.zig");
+    const s = mlx.gpuStream();
+    var cache = try KVCache.init(testing.allocator, 0);
+    defer cache.deinit();
+    var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator, .cache = cache });
+    xfm.config.hc_count = 4;
+    xfm.config.hidden_size = 128;
+    xfm.config.rms_norm_eps = 1e-6;
+
+    var prng = std.Random.DefaultPrng.init(0x9C11);
+    const rnd = prng.random();
+    var h = try hcRandBf16(rnd, &.{ 1, 20, 4 * 128 });
+    defer _ = mlx.mlx_array_free(h);
+    const pend_out = try hcRandBf16(rnd, &.{ 1, 20, 128 });
+    const pend_inj = try hcRandBf16(rnd, &.{ 1, 20, 4, 1 });
+    var pending: ?qwen4_hc.HcPending = .{ .out = pend_out, .inj = pend_inj };
+    defer if (pending) |*pd| pd.deinit();
+
+    var norm_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(norm_f32);
+    try mlx.check(mlx.mlx_ones(&norm_f32, &[_]c_int{ 4, 128 }, 2, .float32, s));
+    const w: trunk.HcWeights = .{ .norm_w = norm_f32, .down_w = .{}, .down_s = .{}, .down_b = .{}, .up_w = .{}, .up_s = .{}, .up_b = .{} };
+
+    const orig_h_ctx = h.ctx;
+    const orig_out_ctx = pend_out.ctx;
+    const res = try qwen4_hc.hcReadPendingPreQuant(&xfm, &h, &w, 1, 20, &pending, .affine_g64);
+    try testing.expect(res == null);
+    try testing.expectEqual(orig_h_ctx, h.ctx);
+    try testing.expect(pending != null);
+    try testing.expectEqual(orig_out_ctx, pending.?.out.ctx);
+}

@@ -189,6 +189,7 @@ pub fn warmup(xfm: Model) !void {
         return;
     };
     try xfm.warmupTrunk();
+    if (!mlx.engine.isStream(xfm.s)) try qwen4_forward.warmMlxProducerInt8Kernels(xfm);
     if (marker) |mk| mlx.engine.pipeline_registry.recordMarker("qwen4 trunk warm", &mk);
 }
 

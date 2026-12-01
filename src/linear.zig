@@ -239,41 +239,113 @@ pub const Linear = union(enum) {
     }
 
     fn applySharedFp8(ctx: Ctx, x: mlx.mlx_array, linears: []const *const Linear, outs: []mlx.mlx_array) !bool {
-        if (fp8_block.reference_route or linears.len < 2 or linears.len > 3 or outs.len < linears.len) return false;
+        if (fp8_block.reference_route or linears.len < 2 or outs.len < linears.len) return false;
         if (!nax_gate.verifyQmmNaxAvailable() or x.ctx == null or !mlx.streamIsGpu(ctx.s)) return false;
         const xsh = mlx.getShape(x);
         if (xsh.len < 2 or xsh.len > 8 or xsh[xsh.len - 1] <= 0) return false;
-        const rows = mlx.mlx_array_size(x) / @as(usize, @intCast(xsh[xsh.len - 1]));
+        const k = xsh[xsh.len - 1];
+        const rows = mlx.mlx_array_size(x) / @as(usize, @intCast(k));
         if (rows < @min(fp8_int8_nax.block_min_m, fp8_int8_nax.mxfp8_min_m)) return false;
-        var ws: [3]mlx.mlx_array = undefined;
-        var scs: [3]mlx.mlx_array = undefined;
-        switch (linears[0].*) {
-            .fp8_block => {
-                if (!fp8_int8_nax.takesBlock(rows)) return false;
-                for (linears, 0..) |l, i| switch (l.*) {
-                    .fp8_block => |f| {
-                        ws[i] = f.w;
-                        scs[i] = f.s;
-                    },
-                    else => return false,
-                };
-                return fp8_int8_nax.projectBlockMulti(ctx.s, x, ws[0..linears.len], scs[0..linears.len], outs);
-            },
-            .affine => {
-                if (!fp8_int8_nax.takesMxfp8(rows)) return false;
-                for (linears, 0..) |l, i| switch (l.*) {
-                    .affine => |*a| {
-                        const qp = a.params(ctx, x) catch return false;
-                        if (!isMxfp8Compat(qp, a)) return false;
-                        ws[i] = a.w;
-                        scs[i] = a.s;
-                    },
-                    else => return false,
-                };
-                return fp8_int8_nax.matmulMxfp8Multi(ctx.s, x, ws[0..linears.len], scs[0..linears.len], outs);
-            },
-            else => return false,
+        if (@mod(k, 64) != 0) return false;
+        const dt = mlx.mlx_array_dtype(x);
+        if (dt != .bfloat16 and dt != .float16) return false;
+
+        var eligible_block: usize = 0;
+        var eligible_mxfp8: usize = 0;
+        var last_block: usize = 0;
+        var last_mxfp8: usize = 0;
+        for (linears, 0..) |lin, idx| {
+            switch (lin.*) {
+                .fp8_block => |f| {
+                    if (f.w.ctx != null) {
+                        const wsh = mlx.getShape(f.w);
+                        if (wsh.len == 2 and wsh[0] > 0 and
+                            fp8_int8_nax.canProjectBlock(rows, k, dt, f.w, f.s, fp8_block.RowSplit.dense(@intCast(wsh[0]))))
+                        {
+                            eligible_block += 1;
+                            last_block = idx;
+                        }
+                    }
+                },
+                .affine => |*a| {
+                    const qp = a.solve(ctx.config, @intCast(k)) catch continue;
+                    if (isMxfp8Compat(qp, a) and fp8_int8_nax.canMatmulMxfp8(rows, k, dt, a.w, a.s)) {
+                        eligible_mxfp8 += 1;
+                        last_mxfp8 = idx;
+                    }
+                },
+                else => {},
+            }
         }
+        if (eligible_block < 2 and eligible_mxfp8 < 2) return false;
+
+        var qa_block_opt: ?fp8_int8_nax.QuantizedActivation = null;
+        defer if (qa_block_opt) |qa| qa.deinit();
+        var qa_mxfp8_opt: ?fp8_int8_nax.QuantizedActivation = null;
+        defer if (qa_mxfp8_opt) |qa| qa.deinit();
+        var block_failed = false;
+        var mxfp8_failed = false;
+
+        var done: usize = 0;
+        errdefer for (outs[0..done]) |o| {
+            _ = mlx.mlx_array_free(o);
+        };
+        for (linears, outs[0..linears.len], 0..) |lin, *out, idx| {
+            switch (lin.*) {
+                .fp8_block => |f| if (eligible_block >= 2 and !block_failed and f.w.ctx != null) {
+                    const wsh = mlx.getShape(f.w);
+                    if (wsh.len == 2 and wsh[0] > 0) {
+                        const split = fp8_block.RowSplit.dense(@intCast(wsh[0]));
+                        if (fp8_int8_nax.canProjectBlock(rows, k, dt, f.w, f.s, split)) {
+                            if (qa_block_opt == null) {
+                                qa_block_opt = try fp8_int8_nax.quantizeRowsGs(ctx.s, x, false, 128);
+                                if (qa_block_opt == null) block_failed = true;
+                            }
+                            if (qa_block_opt) |qa| {
+                                var one: [1]mlx.mlx_array = .{.{}};
+                                const ok = try fp8_int8_nax.projectBlockQuantized(ctx.s, qa, xsh, f.w, f.s, split, &one);
+                                if (idx == last_block) {
+                                    qa.deinit();
+                                    qa_block_opt = null;
+                                }
+                                if (ok) {
+                                    out.* = one[0];
+                                    done += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                },
+                .affine => |*a| if (eligible_mxfp8 >= 2 and !mxfp8_failed) {
+                    const qp = a.solve(ctx.config, @intCast(k)) catch null;
+                    if (qp) |p| {
+                        if (isMxfp8Compat(p, a) and fp8_int8_nax.canMatmulMxfp8(rows, k, dt, a.w, a.s)) {
+                            if (qa_mxfp8_opt == null) {
+                                qa_mxfp8_opt = try fp8_int8_nax.quantizeRows(ctx.s, x, false);
+                                if (qa_mxfp8_opt == null) mxfp8_failed = true;
+                            }
+                            if (qa_mxfp8_opt) |qa| {
+                                const my = try fp8_int8_nax.matmulMxfp8Quantized(ctx.s, qa, xsh, a.w, a.s);
+                                if (idx == last_mxfp8) {
+                                    qa.deinit();
+                                    qa_mxfp8_opt = null;
+                                }
+                                if (my) |y| {
+                                    out.* = y;
+                                    done += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                },
+                else => {},
+            }
+            out.* = try lin.apply(ctx, x);
+            done += 1;
+        }
+        return true;
     }
 
     /// Project multiple `linears` from the same `x`, sharing one canonical-K INT8 activation
@@ -561,7 +633,7 @@ pub const Linear = union(enum) {
                 const dq = verify_moe.prefillDqGemmTakes(rows, qp.bits);
                 break :blk if (dq) pool(in * out * 2) else 0;
             },
-            .fp8_block => if (!fp8_block.reference_route and fp8_int8_nax.takesBlock(rows)) fp8_int8_nax.scratchBytes(rows, in) else 0,
+            .fp8_block => if (!fp8_block.reference_route and fp8_int8_nax.takesBlock(rows)) fp8_int8_nax.scratchBytesBlock(rows, in) else 0,
             .absent, .dense => 0,
         };
     }
@@ -1319,4 +1391,154 @@ test "linear: PreQuantPlan and applyPreQuant/applySharedPreQuant match apply acr
     defer _ = mlx.mlx_array_free(wd);
     const ld = try Linear.bind(&cfg64, wd, none, none);
     try testing.expectEqual(PreQuantPlan.none, Linear.sharedPreQuantPlan(ctx64, &.{ &la0, &ld }, @intCast(m), k, .bfloat16));
+}
+
+test "linear: applyShared shares one INT8 quant across 4-linear and mixed fp8_block/mxfp8 bundles and bills GS=128 fp8_block scratch" {
+    try mlx.requireGpu();
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0xF84B);
+    const rnd = prng.random();
+    const none = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(none);
+
+    const saved_ref = fp8_block.reference_route;
+    const saved_blk = fp8_int8_nax.block_override;
+    const saved_mx = fp8_int8_nax.mxfp8_override;
+    defer {
+        fp8_block.reference_route = saved_ref;
+        fp8_int8_nax.block_override = saved_blk;
+        fp8_int8_nax.mxfp8_override = saved_mx;
+    }
+    fp8_block.reference_route = false;
+    fp8_int8_nax.block_override = true;
+    fp8_int8_nax.mxfp8_override = true;
+
+    const m: c_int = 256;
+    const k: c_int = 1024;
+    const n: c_int = 256;
+    const x = try randBf16(rnd, &.{ 1, m, k }, 1.0, s);
+    defer _ = mlx.mlx_array_free(x);
+    const w_dense = try randBf16(rnd, &.{ k, 64 }, 0.25, s);
+    defer _ = mlx.mlx_array_free(w_dense);
+    const cfg_blk = ModelConfig{ .fp8_block128_trunk = true };
+    const ctx_blk: Ctx = .{ .s = s, .config = &cfg_blk };
+    const dense_lin = try Linear.bind(&cfg_blk, w_dense, none, none);
+    const dense_ref = try dense_lin.apply(ctx_blk, x);
+    defer _ = mlx.mlx_array_free(dense_ref);
+
+    // 1. 4-linear fp8_block bundle (e.g. GDN qkv/z/a/b) and mixed fp8_block + dense bundle.
+    var blk_ws: [4]mlx.mlx_array = .{ .{}, .{}, .{}, .{} };
+    var blk_scs: [4]mlx.mlx_array = .{ .{}, .{}, .{}, .{} };
+    defer for (blk_ws) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
+    defer for (blk_scs) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
+    var blk_lins: [4]Linear = undefined;
+    var blk_refs: [4]mlx.mlx_array = .{ .{}, .{}, .{}, .{} };
+    defer for (blk_refs) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
+    const srows: c_int = @divTrunc(n + 127, 128);
+    const scols: c_int = @divTrunc(k + 127, 128);
+    const w_host = try testing.allocator.alloc(u8, @intCast(n * k));
+    defer testing.allocator.free(w_host);
+    const sc_host = try testing.allocator.alloc(f32, @intCast(srows * scols));
+    defer testing.allocator.free(sc_host);
+    for (0..4) |i| {
+        for (w_host) |*b| {
+            const v = rnd.int(u8);
+            b.* = if ((v & 0x7f) == 0x7f) 0 else v;
+        }
+        for (sc_host) |*v| v.* = 0.01 + rnd.float(f32) * 0.15;
+        blk_ws[i] = try mlx.newData(w_host.ptr, &[_]c_int{ n, k }, .uint8);
+        blk_scs[i] = try mlx.newData(sc_host.ptr, &[_]c_int{ srows, scols }, .float32);
+        blk_lins[i] = try Linear.bind(&cfg_blk, blk_ws[i], blk_scs[i], none);
+        blk_refs[i] = try blk_lins[i].apply(ctx_blk, x);
+    }
+
+    // scratchBytes for fp8_block must bill GS=128 (scratchBytesBlock), not GS=32 (scratchBytes).
+    const blk_scratch = blk_lins[0].scratchBytes(ctx_blk, 2048, 4096, 512);
+    try testing.expectEqual(fp8_int8_nax.scratchBytesBlock(2048, 4096), blk_scratch);
+    try testing.expect(blk_scratch < fp8_int8_nax.scratchBytes(2048, 4096));
+
+    var blk_outs4: [4]mlx.mlx_array = undefined;
+    const q_before_blk4 = fp8_int8_nax.quant_calls;
+    const e_before_blk4 = fp8_int8_nax.block_engaged;
+    try Linear.applyShared(ctx_blk, x, &.{ &blk_lins[0], &blk_lins[1], &blk_lins[2], &blk_lins[3] }, &blk_outs4);
+    defer for (blk_outs4) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    try testing.expectEqual(q_before_blk4 + 1, fp8_int8_nax.quant_calls);
+    try testing.expectEqual(e_before_blk4 + 4, fp8_int8_nax.block_engaged);
+    for (0..4) |i| try testing.expect(try bitsEqual(s, blk_outs4[i], blk_refs[i]));
+
+    var blk_mix_outs: [3]mlx.mlx_array = undefined;
+    const q_before_blkm = fp8_int8_nax.quant_calls;
+    const e_before_blkm = fp8_int8_nax.block_engaged;
+    try Linear.applyShared(ctx_blk, x, &.{ &blk_lins[0], &blk_lins[1], &dense_lin }, &blk_mix_outs);
+    defer for (blk_mix_outs) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    try testing.expectEqual(q_before_blkm + 1, fp8_int8_nax.quant_calls);
+    try testing.expectEqual(e_before_blkm + 2, fp8_int8_nax.block_engaged);
+    try testing.expect(try bitsEqual(s, blk_mix_outs[0], blk_refs[0]));
+    try testing.expect(try bitsEqual(s, blk_mix_outs[1], blk_refs[1]));
+    try testing.expect(try bitsEqual(s, blk_mix_outs[2], dense_ref));
+
+    // 2. 4-linear mxfp8 bundle and mixed mxfp8 + dense bundle.
+    const cfg_mx = ModelConfig{ .quant_bits = 8, .quant_group_size = 32, .quant_mode = .mxfp8 };
+    const ctx_mx: Ctx = .{ .s = s, .config = &cfg_mx };
+    var mx_ws: [4]mlx.mlx_array = .{ .{}, .{}, .{}, .{} };
+    var mx_scs: [4]mlx.mlx_array = .{ .{}, .{}, .{}, .{} };
+    defer for (mx_ws) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
+    defer for (mx_scs) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
+    var mx_lins: [4]Linear = undefined;
+    var mx_refs: [4]mlx.mlx_array = .{ .{}, .{}, .{}, .{} };
+    defer for (mx_refs) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
+    for (0..4) |i| {
+        const w_src = try randBf16(rnd, &.{ n, k }, 0.5, s);
+        defer _ = mlx.mlx_array_free(w_src);
+        var vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        try mlx.check(mlx.mlx_quantize(&vec, w_src, .{ .value = 32, .has_value = true }, .{ .value = 8, .has_value = true }, "mxfp8", .{ .ctx = null }, s));
+        mx_ws[i] = mlx.mlx_array_new();
+        mx_scs[i] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&mx_ws[i], vec, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&mx_scs[i], vec, 1));
+        mx_lins[i] = try Linear.bind(&cfg_mx, mx_ws[i], mx_scs[i], none);
+        mx_refs[i] = try mx_lins[i].apply(ctx_mx, x);
+    }
+
+    var mx_outs4: [4]mlx.mlx_array = undefined;
+    const q_before_mx4 = fp8_int8_nax.quant_calls;
+    const e_before_mx4 = fp8_int8_nax.mxfp8_engaged;
+    try Linear.applyShared(ctx_mx, x, &.{ &mx_lins[0], &mx_lins[1], &mx_lins[2], &mx_lins[3] }, &mx_outs4);
+    defer for (mx_outs4) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    try testing.expectEqual(q_before_mx4 + 1, fp8_int8_nax.quant_calls);
+    try testing.expectEqual(e_before_mx4 + 4, fp8_int8_nax.mxfp8_engaged);
+    for (0..4) |i| try testing.expect(try bitsEqual(s, mx_outs4[i], mx_refs[i]));
+
+    var mx_mix_outs: [3]mlx.mlx_array = undefined;
+    const q_before_mxm = fp8_int8_nax.quant_calls;
+    const e_before_mxm = fp8_int8_nax.mxfp8_engaged;
+    try Linear.applyShared(ctx_mx, x, &.{ &mx_lins[0], &mx_lins[1], &dense_lin }, &mx_mix_outs);
+    defer for (mx_mix_outs) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    try testing.expectEqual(q_before_mxm + 1, fp8_int8_nax.quant_calls);
+    try testing.expectEqual(e_before_mxm + 2, fp8_int8_nax.mxfp8_engaged);
+    try testing.expect(try bitsEqual(s, mx_mix_outs[0], mx_refs[0]));
+    try testing.expect(try bitsEqual(s, mx_mix_outs[1], mx_refs[1]));
+    try testing.expect(try bitsEqual(s, mx_mix_outs[2], dense_ref));
 }
