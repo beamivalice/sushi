@@ -2,7 +2,7 @@
 
 How prompts are rendered and how model output is split into reasoning, content and tool calls: the Jinja render and
 its silent fallback, the tool-call parse chain and its one chokepoint, think-tag handling, loop stops, and the
-replay-pinned invariants. Read this before touching `src/chat.zig`, `src/tool_calls.zig`, `src/tool_schema.zig`, `src/think_tags.zig`, `src/tool_reading.zig`, `src/reply.zig`, `src/reply_stream.zig`, `src/stream_pump.zig`, the tool paths in `src/server.zig`, or
+replay-pinned invariants. Read this before touching `src/reply_tags.zig`, `src/tool_syntax.zig`, `src/tool_reading.zig`, `src/think_tags.zig`, `src/tool_calls.zig`, `src/tool_schema.zig`, `src/chat.zig`, `src/reply.zig`, `src/reply_stream.zig`, `src/stream_pump.zig`, the tool paths in `src/server.zig`, or
 `src/format_corpus_test.zig`.
 
 Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-http-apis.md),
@@ -30,7 +30,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   where the parser would read one (a name attribute and a `<param`, a `<parameter=`, a JSON body), so text that
   mentions the markup stays text. Bare JSON with no marker follows the same rule (`tool_calls.parseToolCallsOpen`): an object, or an array element, that runs to the end of the text unclosed is declined and named once its `"name"` is whole and
   declared, never repaired, and an array, after prose too, ships the elements complete before the cut; the repair of a dropped closer (`completeUnbalancedJsonObject`) holds only for a
-  call the model finished, its own close tag after it. A closer a parameter value spells (`print("</function>")`, a `</tool_call>` in a JSON string) closes no call: `tool_calls.closerValueEnd` judges it by the
+  call the model finished, its own close tag after it. A closer a parameter value spells (`print("</function>")`, a `</tool_call>` in a JSON string) closes no call: `tool_syntax.closerValueEnd` judges it by the
   dialect's own value end, the one the parser ends its call by (`<invoke>`'s `invokeCloserOutsideValue`, Gemma's `gemmaCloserOutsideValue`, MiniCPM5's `miniCpm5CallClose`: a call ends at its first closer outside every value, never at the first one in the text), so a call cut in such a value is open, and so is one whose last parameter lost its close (declined, never shipped without that parameter). The stop is read once, by `reply.settle` (`stop_sequences.cut`): a stream's reply carries
   its gate's match (`GenerationResult.stop_source`), never a stop searched for again in text the gate already cut. Lint
   `reply-bypass`: a surface never calls the raw `parseToolCalls`, never builds a `GenerationResult` literal outside
@@ -295,9 +295,9 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   `argValueEndsAt`, `dsmlParamEndsAt`); a close that another close follows is the value's own bytes. A value that forges
   its own next parameter is the one ambiguity left.
 - **The text is read once, by `tool_reading.Reader`**: closed thoughts, then calls from their opener to the closer outside every value (the dialect's own value end), so a foreign opener, a closer or a think tag inside a value is payload, an opener inside a closed thought is text, and so is one quoted in an inline code span that no closer follows (the span state and every searched needle are kept forward: the read is linear in the text, never a rescan per candidate opener), and the open-call finder reads nothing else. A DSML or `<function_calls>` container is read through to its `<invoke>` calls; a `<tool_call>` whose `<function=…>` closed ships without its own close once the model ended the generation (`Origin.model_ended`), and is declined at a cut end. A value never runs across a call: a closer a value is still open at, with the next call's opener after it, ends a call that lost its value's close, and the reply ships the other calls and declines that one (`tool_reading.defects`; the parser reads the text without the unfinished calls). A GLM `<arg_key>` call that is still open where another `<tool_call>NAME<arg_key>` opens, a value open or only the call's close lost, ends there (`nextArgCallOpener`): the next call ships and that one is declined, with or without a close in between; a value may spell `<tool_call>x</tool_call>`, never a call with an argument.
-- **Reading work is metered and linear in the text** (`tool_reading.work`: every search of a reading pass, the think-tag passes included, charges it): a pass over a text costs a bounded number of sweeps however many calls or spelled closers it holds, so no pass rereads the text per call (the Reader asks for its next thought once, a think or channel tag is searched with a search kept forward per text, `think_tags.Tags`, a call ends at a closer found by a search kept forward and a value that spells closers is judged once, `closerValueEnd`). Cells `r173-f-settle-linear` and `r173-f-callend-linear` count work, never a clock.
+- **Reading work is metered and linear in the text** (`reply_tags.work`: every search of a reading pass, the think-tag passes included, charges it): a pass over a text costs a bounded number of sweeps however many calls or spelled closers it holds, so no pass rereads the text per call (the Reader asks for its next thought once, a think or channel tag is searched with a search kept forward per text, `reply_tags.Tags`, a call ends at a closer found by a search kept forward and a value that spells closers is judged once, `tool_syntax.closerValueEnd`). Cells `r173-f-settle-linear` and `r173-f-callend-linear` count work, never a clock.
 - **The content cut and the stream hold read the same family table** (`tool_reading.families`; `markupStart` cuts at the first opener of any family, a dialect whose opener alone is prose counting where it reads as a call; DSML markup always): `<function=`, `<tool name=>`, `<tool_request>` and `<function_calls>` leave no markup in a finished call's preamble or a declined call's content, and the hold keeps a bare `<function=` back from its opener on. A bare `<tool_call>` the reading takes for prose (a mention, no body) is not declined, and the cut still strips it.
-- **A spelling the parse chain reads, the reading reads** (`tool_reading.families` last entry, `think_tags.callTagLenAt`):
+- **A spelling the parse chain reads, the reading reads** (`tool_reading.families` last entry, `reply_tags.callTagLenAt`):
   Hy4's `<tool_calls:opensource>` wrapper and `<tag:opensource>` tags open, end and hold values as GLM's `arg_key` call
   does; a call whole before its wrapper's close ships, and every `dialect_calls` corpus table carries both spellings.
 - **A family's parser reads only its own calls** (`tool_reading.maskedExcept`): the tagged families (DSML, GLM `<arg_key>`) read the text with every other family's call blanked, so a Hermes JSON string or a `<parameter=>` value that spells `<tool_call>x</tool_call>` never ships a phantom call `x`.
@@ -425,25 +425,25 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
 - **An open thought streams only what its closed split delivers** (`trim(thought, "\n ")`): a trailing `"\n "` run and
   a close tag still arriving wait (`think_tags.settledReasoning` on the tools path, `think_tags.openThoughtFlush` /
   `closedThoughtDelta` on raw flushes). Streaming the newline before `</think>` made stream and non-stream differ.
-- **A think tag is the model's own special token, never plain pieces that spell it** (`think_tags.Reading`): where
+- **A think tag is the model's own special token, never plain pieces that spell it** (`reply_tags.Reading`): where
   `<think>` and `</think>` are both added tokens of the tokenizer (Qwen, GLM, DeepSeek, MiMo; Hy4's `:opensource` pair
-  aliases to them; `think_tags.readingOf`), `decodeReply` writes each such token as `tag_lead` (U+FDD1) before its tag,
+  aliases to them; `reply_tags.readingOf`), `decodeReply` writes each such token as `tag_lead` (U+FDD1) before its tag,
   and `Tags.find`, the one scan, takes only that spelling. A quote spelled by plain pieces is text in a thought or an
   answer, in a code span or not, and a token in a code span is still a tag; the stream arms and the whole reply
   read the same text, so they cannot disagree. A U+FDD1 a plain piece spells decodes as U+FFFD (streaming uses
-  `think_tags.ReplyDecoder` to carry partial lead prefixes across plain byte tokens, so split `0xEF`/`0xB7`/`0x91`
+  `reply_tags.ReplyDecoder` to carry partial lead prefixes across plain byte tokens, so split `0xEF`/`0xB7`/`0x91`
   tokens sanitize to U+FFFD identically to whole `decodeReply` and never reassemble a lead in `stop_sequences.Gate`).
   The lead never reaches a
   client, stored history, continuation prompt, budget encoder or token counter: every JSON string the server writes
   (`http.jsonEscape`, `responses.jsonEscape`), every parsed call (`tool_calls.dropLeads`), and every non-JSON exit
   (`responses_api.storeResponse`, `reply.soleThought`, `think_tags.reasoningWithinBudget`, `formatReasoningDetails`,
-  `responsesReasoningTokenCount`) takes `think_tags.withoutLead`, `stop_sequences` matches client stops across `tag_lead`
+  `responsesReasoningTokenCount`) takes `reply_tags.withoutLead`, `stop_sequences` matches client stops across `tag_lead`
   and cuts before any immediately preceding lead (`EarlyStop`, `reply.settle` and every streaming `Gate` agree byte for
   byte), and lint
-  `tag-lead-named` keeps `tag_lead` in `think_tags.zig`; a tag no scan consumed (an opener in a thought, a stop cut inside a tag) is the tag as the model wrote it. A tokenizer without the
+  `tag-lead-named` keeps `tag_lead` in `reply_tags.zig`; a tag no scan consumed (an opener in a thought, a stop cut inside a tag) is the tag as the model wrote it. A tokenizer without the
   pair, a constrained reply (`generation_stream.replyReading`) and a client's own text (a continuation prefill) keep the
   text reading below. Pins: the `token_cells` corpus test and the text-reading cell beside it.
-- **A reply is read by ONE value, resolved from the tokenizer** (`think_tags.Reading`, `readingOf`): `.text` (no think
+- **A reply is read by ONE value, resolved from the tokenizer** (`reply_tags.Reading`, `readingOf`): `.text` (no think
   token pair: every tag is its text), `.token` (think tags are tokens, call openers text), `.call_token` (the call
   opener is an added token too: `<tool_call>` on Qwen and GLM, Hy4's `:opensource` pair), `.dsml` (DeepSeek: think
   tokens, and a DSML opener that is a plain `<` before the `｜DSML｜` token, so it is read as text). No flag stands
@@ -452,9 +452,9 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   gives a think tag, and `tool_reading.nextOpener` (every reading, the cut and the stream hold) takes a `<tool_call…`
   only behind it; `<tool_call` spelled by plain pieces is text in a thought, an answer or a value, quoted or not, whole
   call or not. A call's markup starts at its lead (`Call.start`). The parsers know no lead: at their one entry
-  (`parseToolCallsLead`) the text becomes `think_tags.tokenOpenersAsText` (token openers bare, spelled ones hidden by a
+  (`parseToolCallsLead`) the text becomes `reply_tags.tokenOpenersAsText` (token openers bare, spelled ones hidden by a
   lead after their `<` — skipping Gemma's `<tool_call|>` closer so `Reader` closes Gemma examples — which `dropLeads`, `parseToolCallsOpen`'s `open_bare` cleanup and the JSON escapers take off
-  again), and `tool_calls.closerValueEnd` (`hermesParamEndsAt`, `argValueEndsAt`) applies the same `.call_token` lead
+  again), and `tool_syntax.closerValueEnd` (`hermesParamEndsAt`, `argValueEndsAt`) applies the same `.call_token` lead
   rule so `tool_reading` and `tool_calls` end values at the same byte. Only the opener is marked: a closer is
   still read by the call's value rules. Not covered: a function-tag body spelled whole in prose
   (`<function=NAME>` with a `<parameter=`) still reads as the wrapper-less call the parser accepts, and DeepSeek cannot

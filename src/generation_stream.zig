@@ -6,6 +6,8 @@ const trunk = @import("trunk.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const generate_mod = @import("generate.zig");
 const chat_mod = @import("chat.zig");
+const reply_tags = @import("reply_tags.zig");
+const tool_syntax = @import("tool_syntax.zig");
 const think_tags = @import("think_tags.zig");
 const stop_seq_mod = @import("stop_sequences.zig");
 const rp_mod = @import("reasoning_protocol.zig");
@@ -353,8 +355,8 @@ fn deliveredReasoning(capped: ?[]const u8, raw: ?[]const u8) ?[]const u8 {
 
 /// How a chat reply's text spells its think tags. A constrained reply's payload is data, so its text is the model's bytes
 /// as decoded.
-pub fn replyReading(tok: *const Tokenizer, sampling: sampler.SamplingParams) think_tags.Reading {
-    return if (generate_mod.payloadRouted(sampling.constraint)) .text else think_tags.readingOf(tok);
+pub fn replyReading(tok: *const Tokenizer, sampling: sampler.SamplingParams) reply_tags.Reading {
+    return if (generate_mod.payloadRouted(sampling.constraint)) .text else reply_tags.readingOf(tok);
 }
 
 /// Client stop sequences a non-stream surface hands the scheduler wait, so generation ends when one completes.
@@ -374,7 +376,7 @@ const EarlyStop = struct {
     tok: *const Tokenizer,
     gate: stop_seq_mod.Gate,
     completion_skip_special: ?bool,
-    decoder: think_tags.ReplyDecoder = .{ .reading = .text },
+    decoder: reply_tags.ReplyDecoder = .{ .reading = .text },
     spent: bool = false,
 
     /// `ids` holds every token so far; the last one is new. True once the generation can end.
@@ -390,7 +392,7 @@ const EarlyStop = struct {
         const text = if (self.completion_skip_special) |skip|
             try completionText(allocator, self.tok, ids, skip)
         else
-            try think_tags.decodeReply(allocator, self.tok, self.decoder.reading, ids);
+            try reply_tags.decodeReply(allocator, self.tok, self.decoder.reading, ids);
         defer allocator.free(text);
         return stop_seq_mod.earliest(text, self.gate.stops) != null;
     }
@@ -439,8 +441,8 @@ fn continueAfterThought(allocator: std.mem.Allocator, sch: *scheduler_mod.Schedu
     if (!std.mem.eql(u8, slot.finish_reason, "stop") or slot.finish_details != null) return .none;
     const stop = slot.stopToken() orelse return .none;
     if (!generate_mod.isEosId(stop, slot.eos_token_ids) or !server_state.continueAfterThought()) return .none;
-    const reading = think_tags.readingOf(tok);
-    const text = try think_tags.decodeReply(allocator, tok, reading, generated);
+    const reading = reply_tags.readingOf(tok);
+    const text = try reply_tags.decodeReply(allocator, tok, reading, generated);
     defer allocator.free(text);
     const ask: reply_mod.Ask = .{
         .reading = reading,
@@ -644,8 +646,8 @@ pub fn nonStreamingViaScheduler(
     var output_ids = std.ArrayList(u32).empty;
     defer output_ids.deinit(allocator);
 
-    // A completion's text is the model's raw bytes; a chat reply's spells its think tag tokens (`think_tags.decodeReply`).
-    const reading: think_tags.Reading = if (stop.completion_skip_special == null) replyReading(tok, sampling) else .text;
+    // A completion's text is the model's raw bytes; a chat reply's spells its think tag tokens (`reply_tags.decodeReply`).
+    const reading: reply_tags.Reading = if (stop.completion_skip_special == null) replyReading(tok, sampling) else .text;
     var early: ?EarlyStop = if (stop.stops.len > 0) .{
         .tok = tok,
         .gate = .{ .stops = stop.stops },
@@ -701,7 +703,7 @@ pub fn nonStreamingViaScheduler(
     // Only reachable non-streaming: a delta cannot be retracted, so a
     // streaming client has already received the tail.
     const emit_ids = loopTrimmedIds(output_ids.items, if (last.loop_trim_start) |t| cont_from + t else null);
-    const text = try think_tags.decodeReply(allocator, tok, reading, emit_ids);
+    const text = try reply_tags.decodeReply(allocator, tok, reading, emit_ids);
     const token_ids = try output_ids.toOwnedSlice(allocator);
 
     // Convert the generator's (token index, byte offset) payload boundary
@@ -712,7 +714,7 @@ pub fn nonStreamingViaScheduler(
         var pb: ?usize = ps.byte_offset;
         if (ps.token_index > 0) {
             if (ps.token_index <= emit_ids.len) {
-                const prefix = think_tags.decodeReply(allocator, tok, reading, emit_ids[0..ps.token_index]) catch null;
+                const prefix = reply_tags.decodeReply(allocator, tok, reading, emit_ids[0..ps.token_index]) catch null;
                 if (prefix) |p| {
                     pb = p.len + ps.byte_offset;
                     allocator.free(p);
@@ -1577,7 +1579,7 @@ pub fn handleStreamingGeneration(
     }
 
     const constrained_proto = generate_mod.payloadRouted(sampling.constraint);
-    const dialect: ?tool_calls_mod.Dialect = if (has_tools) (if (lm.chat_config) |cc| try chat_mod.callDialect(allocator, cc) else null) else null;
+    const dialect: ?tool_syntax.Dialect = if (has_tools) (if (lm.chat_config) |cc| try chat_mod.callDialect(allocator, cc) else null) else null;
     var rs = reply_stream.ReplyStream.init(.{
         .reading = reading,
         .prompt_opened_think = prompt_opened_think,
@@ -2250,7 +2252,7 @@ pub fn contextOverflowMessage(buf: []u8, prompt_tokens: usize, ctx: usize, kv_ca
 fn formatReasoningDetails(
     allocator: std.mem.Allocator,
     tok: *const tokenizer_mod.Tokenizer,
-    reading: think_tags.Reading,
+    reading: reply_tags.Reading,
     opens_think: bool,
     generated: []const u32,
     text: []const u8,
@@ -3047,7 +3049,7 @@ test "EarlyStop and reply.settle agree on a stop spanning a structural token lea
     defer out.deinit(a);
     try std.testing.expectEqual(DrainEnd.stopped, try drainSlotTokens(&slot, null, a, &out, &early));
     try std.testing.expectEqual(@as(usize, 6), out.items.len);
-    const text = try think_tags.decodeReply(a, &tok, .call_token, out.items);
+    const text = try reply_tags.decodeReply(a, &tok, .call_token, out.items);
     defer a.free(text);
     const settled = try reply_mod.settle(a, .{ .text = text, .source = .whole, .finish_reason = "stop", .finish_details = null }, .{
         .reading = .call_token,
@@ -3092,7 +3094,7 @@ test "reasoning usage counts the tokens the model generated, where the tokenizer
     try tok.vocab.put("ab", 300);
     try tok.id_to_token.put(300, "ab");
     try tok.merge_ranks.put(.{ .left = "a", .right = "b" }, 0);
-    const reading = think_tags.readingOf(&tok);
+    const reading = reply_tags.readingOf(&tok);
     const generated = [_]u32{ 256, 'a', 'b', 'c', 257, 'a', 'b' };
     const by_text = try tok.encode(a, "abc");
     defer a.free(by_text);
@@ -3123,7 +3125,7 @@ test "reasoningTokens avoids think tag and visible content collisions and multi-
     try tok.merge_ranks.put(.{ .left = "o", .right = "k" }, 2);
     const open_id = tok.special_tokens.get("<think>").?;
     const close_id = tok.special_tokens.get("</think>").?;
-    const reading = think_tags.readingOf(&tok);
+    const reading = reply_tags.readingOf(&tok);
 
     // (a) Thought "think" inside <think>think</think>ok split into 5 tokens -> 5 (not 1 inside <think>).
     try std.testing.expectEqual(@as(usize, 5), try reasoningTokens(a, &tok, reading, false, &.{ open_id, 't', 'h', 'i', 'n', 'k', close_id, 302 }, "think"));
@@ -3310,7 +3312,7 @@ test "reasoning usage tokenization ignores SSE boundaries" {
 
 test "formatReasoningDetails strips structural tag leads before counting tokens" {
     const a = std.testing.allocator;
-    const lead = think_tags.Reading.call_token.lead();
+    const lead = reply_tags.Reading.call_token.lead();
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
     var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>" });
@@ -3318,7 +3320,7 @@ test "formatReasoningDetails strips structural tag leads before counting tokens"
     const open_id = tok.special_tokens.get("<think>").?;
     const close_id = tok.special_tokens.get("</think>").?;
     const call_id = tok.special_tokens.get("<tool_call>").?;
-    const reading = think_tags.readingOf(&tok);
+    const reading = reply_tags.readingOf(&tok);
     const generated = [_]u32{ open_id, 'a', 'b', call_id, close_id };
     const with_lead = try std.mem.concat(a, u8, &.{ "ab", lead, "<tool_call>" });
     defer a.free(with_lead);

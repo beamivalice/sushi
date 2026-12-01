@@ -40,6 +40,8 @@ const std = @import("std");
 const testing = std.testing;
 const chat = @import("chat.zig");
 const arch_fx = @import("arch_fixtures_test.zig");
+const reply_tags = @import("reply_tags.zig");
+const tool_syntax = @import("tool_syntax.zig");
 const think_tags = @import("think_tags.zig");
 const tool_calls_mod = @import("tool_calls.zig");
 const tool_schema = @import("tool_schema.zig");
@@ -294,7 +296,7 @@ const Expect = struct {
     /// in multi-call outputs).
     last_tool_name: ?[]const u8 = null,
     /// The served template's call dialect, as `chat.callDialect` reads it; null reads the families in the legacy order.
-    dialect: ?tool_calls_mod.Dialect = null,
+    dialect: ?tool_syntax.Dialect = null,
 };
 
 /// Claude Code's Edit tool, post `server.buildOpenAIToolsJson`. `replace_all`
@@ -3526,13 +3528,13 @@ test "format corpus: streamed reasoning adds up to the non-stream reasoning, on 
 }
 
 /// The (reasoning, content) a no-tools stream delivers for these tokens through `ReplyStream`.
-fn streamedReply(reading: think_tags.Reading, allocator: std.mem.Allocator, tokens: []const []const u8, opened: bool) ![2][]u8 {
+fn streamedReply(reading: reply_tags.Reading, allocator: std.mem.Allocator, tokens: []const []const u8, opened: bool) ![2][]u8 {
     return driveReplyStream(allocator, .{ .reading = reading, .prompt_opened_think = opened, .has_tools = false }, tokens);
 }
 
 /// The non-stream (reasoning, content) of `raw` must equal the stream's for `tokens`; a stream may still
 /// ship exactly the same bytes.
-fn expectStreamMatchesReply(reading: think_tags.Reading, allocator: std.mem.Allocator, raw: []const u8, tokens: []const []const u8, opened: bool) !void {
+fn expectStreamMatchesReply(reading: reply_tags.Reading, allocator: std.mem.Allocator, raw: []const u8, tokens: []const []const u8, opened: bool) !void {
     const norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, raw, opened);
     defer if (norm) |n| allocator.free(n);
     const split = think_tags.splitThinkBlock(reading, norm orelse raw, true, opened);
@@ -4196,13 +4198,13 @@ test "format corpus: an opener the model wrote and nothing more is a cut call: d
 
 /// The bytes the reading's searches covered over `text`, and the open call it left.
 fn readWork(text: []const u8) struct { work: usize, open: ?usize } {
-    const before = tool_reading.work;
+    const before = reply_tags.work;
     var reader = tool_reading.Reader.init(.text, text, false);
     var open: ?usize = null;
     while (reader.next()) |c| if (c.end == null) {
         open = c.start;
     };
-    return .{ .work = tool_reading.work - before, .open = open };
+    return .{ .work = reply_tags.work - before, .open = open };
 }
 
 test "format corpus: the reading is linear in the text: quoted and prose openers cost their own bytes, however many, and the calls after them are found" {
@@ -4274,7 +4276,7 @@ test "format corpus: a call whose value spells another call's markup is read as 
         hy4_open ++ "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.md</arg_value><arg_key>content</arg_key><arg_value>" ++ glm_value ++ "</arg_value></tool_call>" ++ hy4_close,
         "<" ++ dsml ++ "tool_calls>\n<" ++ dsml ++ "invoke name=\"write_file\">\n<" ++ dsml ++ "parameter name=\"path\" string=\"true\">a.md</" ++ dsml ++ "parameter>\n<" ++ dsml ++ "parameter name=\"content\" string=\"true\">" ++ value ++ "</" ++ dsml ++ "parameter>\n</" ++ dsml ++ "invoke>\n</" ++ dsml ++ "tool_calls>",
     };
-    for (calls, 0..) |call, k| for ([_]?tool_calls_mod.Dialect{ null, .function_tag, .arg_key, .dsml }) |dialect| {
+    for (calls, 0..) |call, k| for ([_]?tool_syntax.Dialect{ null, .function_tag, .arg_key, .dsml }) |dialect| {
         const want = if (k == 2 or k == 3) glm_value else value;
         errdefer std.debug.print("[{?s}] {f}\n", .{ if (dialect) |d| @tagName(d) else null, std.zig.fmtString(call) });
         const read = (try tool_calls_mod.parseToolCallsAs(.text, allocator, call, dialect)) orelse return error.WholeCallDropped;
@@ -4461,12 +4463,12 @@ test "r173-f-callend-linear: a value that spells its call's closer thousands of 
             for (0..k) |_| try text.appendSlice(allocator, c.spelled);
             try text.appendSlice(allocator, c.tail);
             errdefer std.debug.print("{f} x{d}\n", .{ std.zig.fmtString(c.head), k });
-            const before = tool_reading.work;
+            const before = reply_tags.work;
             var reader = tool_reading.Reader.init(.text, text.items, false);
             const call = reader.next() orelse return error.CallNotRead;
             try testing.expectEqual(@as(?usize, text.items.len), call.end);
             try testing.expect(reader.next() == null);
-            work[i] = tool_reading.work - before;
+            work[i] = reply_tags.work - before;
             try testing.expect(work[i] <= 24 * text.items.len);
         }
         errdefer std.debug.print("{f}: work {d} then {d}\n", .{ std.zig.fmtString(c.head), work[0], work[1] });
@@ -4628,7 +4630,7 @@ test "r174-f-closer-monotone: a string value that spells braces before a closer 
     // before the closer can say of a dropped quote; a later quote never rereads it.
     const open_value = "<tool_call>{\"name\":\"w\",\"arguments\":{\"c\":\"x = {}</tool_call> y</think>\"}}</tool_call>";
     const closed_value = "<tool_call>{\"name\":\"w\",\"arguments\":{\"c\":\"}}</tool_call> y</think>\"}}</tool_call>";
-    try testing.expectEqual(@as(?think_tags.TagAt, null), think_tags.indexOfThinkCloseTag(.text, open_value, 0));
+    try testing.expectEqual(@as(?reply_tags.TagAt, null), think_tags.indexOfThinkCloseTag(.text, open_value, 0));
     const read = think_tags.indexOfThinkCloseTag(.text, closed_value, 0) orelse return error.CloseNotRead;
     try testing.expectEqual(std.mem.indexOf(u8, closed_value, "</think>").?, read.pos);
     // The same at every length of the text that holds the closer.
@@ -4797,12 +4799,12 @@ test "format corpus: a stream and the whole reply agree at every cut of two arg_
 /// The (reasoning, content) a chat stream WITH tools delivers: the tools arm (`generation_stream`'s gated path) keeps the
 /// text whole, streams an open thought through `heldThoughtSoFarScan`, splits at a close the gate sees, flushes prose
 /// through the content arm, and splits what is left once the reply ends.
-fn streamedToolsReply(reading: think_tags.Reading, allocator: std.mem.Allocator, tokens: []const []const u8, opens_think: bool) ![2][]u8 {
+fn streamedToolsReply(reading: reply_tags.Reading, allocator: std.mem.Allocator, tokens: []const []const u8, opens_think: bool) ![2][]u8 {
     return driveReplyStream(allocator, .{ .reading = reading, .prompt_opened_think = opens_think, .enable_thinking = true, .has_tools = true }, tokens);
 }
 
-const tk_open = think_tags.Reading.token.open();
-const tk_close = think_tags.Reading.token.close();
+const tk_open = reply_tags.Reading.token.open();
+const tk_close = reply_tags.Reading.token.close();
 
 /// The model's own think tokens, as a reply's text spells them, around text a plain piece spells.
 const TokenCell = struct {
@@ -4829,7 +4831,7 @@ const token_cells = [_]TokenCell{
     .{ .name = "an opener token inside a thought is text of the thought", .opened = false, .reasoning = "a <think>b", .content = "c", .tokens = &.{ tk_open, "a ", tk_open, "b", tk_close, "c" } },
 };
 
-fn wholeReply(reading: think_tags.Reading, allocator: std.mem.Allocator, raw: []const u8, opened: bool) ![2][]u8 {
+fn wholeReply(reading: reply_tags.Reading, allocator: std.mem.Allocator, raw: []const u8, opened: bool) ![2][]u8 {
     const norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, raw, opened);
     defer if (norm) |n| allocator.free(n);
     const split = think_tags.splitThinkBlock(reading, norm orelse raw, true, opened);
@@ -4871,13 +4873,13 @@ const tk_call = tk_lead ++ "<tool_call>";
 /// A reply in a reading where think tags are tokens: what its thought and its answer deliver, on every arm.
 const StructureCell = struct {
     name: []const u8,
-    readings: []const think_tags.Reading,
+    readings: []const reply_tags.Reading,
     tokens: []const []const u8,
     reasoning: []const u8,
     content: []const u8,
 };
 
-const token_readings = [_]think_tags.Reading{ .token, .call_token, .dsml };
+const token_readings = [_]reply_tags.Reading{ .token, .call_token, .dsml };
 
 const structure_cells = [_]StructureCell{
     // DeepSeek-V4.1 (#156 L1): a thought that quotes an opener in a string, in a code span, or with no quote at all.
@@ -4964,7 +4966,7 @@ const read_tools =
 /// A reply of a model whose call opener is its token, settled whole and as a stream's text: the calls it ships.
 const CallTokenCell = struct {
     name: []const u8,
-    dialect: tool_calls_mod.Dialect,
+    dialect: tool_syntax.Dialect,
     text: []const u8,
     calls: []const []const u8,
     /// Text every shipped call's arguments hold, and the content the reply keeps.
@@ -5211,14 +5213,14 @@ test "format corpus: the lead of a think tag reaches no call and no stop-cut tai
     try testing.expectEqualStrings("\"reasoning\"", reasoning);
 }
 
-fn expectToolsStreamMatchesReply(reading: think_tags.Reading, allocator: std.mem.Allocator, raw: []const u8, tokens: []const []const u8, opened: bool) !void {
+fn expectToolsStreamMatchesReply(reading: reply_tags.Reading, allocator: std.mem.Allocator, raw: []const u8, tokens: []const []const u8, opened: bool) !void {
     const whole = try wholeReply(reading, allocator, raw, opened);
     defer for (whole) |g| allocator.free(g);
     const tools = try streamedToolsReply(reading, allocator, tokens, opened);
     defer for (tools) |g| allocator.free(g);
     var stripped: [2][2][]const u8 = undefined;
     for ([_][2][]u8{ whole, tools }, 0..) |a, i| for (a, 0..) |g, j| {
-        stripped[i][j] = (try think_tags.withoutLead(allocator, g)) orelse try allocator.dupe(u8, g);
+        stripped[i][j] = (try reply_tags.withoutLead(allocator, g)) orelse try allocator.dupe(u8, g);
     };
     defer for (stripped) |a| for (a) |g| allocator.free(g);
     errdefer std.debug.print("\nraw={f} opened={}\n  whole r={f} c={f}\n  tools r={f} c={f}\n", .{ std.zig.fmtString(raw), opened, std.zig.fmtString(stripped[0][0]), std.zig.fmtString(stripped[0][1]), std.zig.fmtString(stripped[1][0]), std.zig.fmtString(stripped[1][1]) });
@@ -5296,7 +5298,7 @@ test "format corpus: a tools stream delivers the whole reply's answer bytes for 
     }
 }
 
-fn fuzzStreamParity(reading: think_tags.Reading, comptime tools: bool, seed: u64, iterations: usize, force_opened: ?bool) !void {
+fn fuzzStreamParity(reading: reply_tags.Reading, comptime tools: bool, seed: u64, iterations: usize, force_opened: ?bool) !void {
     const allocator = testing.allocator;
     const L = tk_lead;
     const frags = [_][]const u8{ L ++ "<think>", L ++ "</think>", "<think>", "</think>", "`", "``", "```", "\n", " ", "a", "b c", "\n\n", "x\n" };
@@ -5314,7 +5316,7 @@ fn fuzzStreamParity(reading: think_tags.Reading, comptime tools: bool, seed: u64
             // Non-stream/buffered paths treat a leading orphan closer as closing an implicit
             // thought, whereas unbuffered plain streaming starts in content mode.
             if (think_tags.indexOfThinkCloseTag(reading, raw.items, 0)) |lc| {
-                const open_pos = if (think_tags.nextThinkOpen(reading, raw.items, 0)) |o| o.pos else raw.items.len;
+                const open_pos = if (tool_reading.nextThinkOpen(reading, raw.items, 0)) |o| o.pos else raw.items.len;
                 if (lc.pos < open_pos) continue;
             }
         }
@@ -5453,10 +5455,44 @@ test "format corpus fuzz: .text reading plain and tools streams match whole repl
             try expectStreamMatchesReply(.text, allocator, raw.items, tokens, true);
         } else {
             const lc = think_tags.indexOfThinkCloseTag(.text, raw.items, 0);
-            const open_pos = if (think_tags.nextThinkOpen(.text, raw.items, 0)) |o| o.pos else raw.items.len;
+            const open_pos = if (tool_reading.nextThinkOpen(.text, raw.items, 0)) |o| o.pos else raw.items.len;
             if (lc == null or lc.?.pos >= open_pos) {
                 try expectStreamMatchesReply(.text, allocator, raw.items, tokens, false);
             }
+        }
+    }
+}
+
+test "streamShouldBufferForTools: the gate is a strict SUPERSET of parseMiniCpm5ToolCalls" {
+    // The load-bearing invariant, checked by DERIVATION rather than by a
+    // hand-listed set: for every text the parser turns into a real call, every
+    // prefix from the marker onward must hold. Any prefix that flushed would be
+    // content already on the wire (SSE is append-only) followed by the same call
+    // arriving properly at end of stream.
+    const accepted = [_][]const u8{
+        "<function name=\"shell\">\n  <param name=\"command\">pwd</param>\n</function>",
+        "<function name=\"get_weather\">\n  <param name=\"city\">Paris</param>\n  <param name=\"unit\">c</param>\n</function>",
+        "<function foo name=\"x\"><param name=\"a\">1</param></function>",
+    };
+    for (accepted) |text| {
+        const calls = (try tool_calls_mod.parseToolCalls(testing.allocator, text)) orelse {
+            std.debug.print("fixture is not parser-accepted: '{s}'\n", .{text});
+            return error.ExpectedToolCall;
+        };
+        defer {
+            for (calls) |tc| {
+                testing.allocator.free(tc.name);
+                testing.allocator.free(tc.arguments);
+            }
+            testing.allocator.free(calls);
+        }
+        const start = std.mem.indexOf(u8, text, "<function").?;
+        var end = start + 2; // shortest rung the ladder covers
+        while (end <= text.len) : (end += 1) {
+            testing.expect(think_tags.streamShouldBufferForTools(.text, text[start..end])) catch |e| {
+                std.debug.print("gate flushed a prefix of an ACCEPTED call: '{s}'\n", .{text[start..end]});
+                return e;
+            };
         }
     }
 }

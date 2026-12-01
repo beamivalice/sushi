@@ -24,6 +24,8 @@ test {
     if (comptime @hasField(registry.Tag, "qwen4")) { inline for (@import("qwen4/arch_tests.zig").host_tests) |file| _ = file; } // arch:qwen4
     _ = @import("test_env.zig");
     _ = @import("chat.zig");
+    _ = @import("reply_tags.zig");
+    _ = @import("tool_syntax.zig");
     _ = @import("tool_schema.zig");
     _ = @import("tool_calls.zig");
     _ = @import("think_tags.zig");
@@ -70,6 +72,7 @@ test {
     _ = @import("flag_value.zig");
     _ = @import("cli_error.zig");
     _ = @import("http.zig");
+    _ = @import("request_model.zig");
     _ = @import("request_parse.zig");
     _ = @import("request_fields.zig");
     _ = @import("server_state.zig");

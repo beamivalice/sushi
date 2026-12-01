@@ -3,7 +3,7 @@
 const std = @import("std");
 const tokenizer_mod = @import("tokenizer.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
-const think_tags = @import("think_tags.zig");
+const reply_tags = @import("reply_tags.zig");
 const stop_seq_mod = @import("stop_sequences.zig");
 const scheduler_mod = @import("scheduler.zig");
 const slot_admission = @import("slot_admission.zig");
@@ -85,7 +85,7 @@ pub fn run(
 
     var stop_gate = stop_seq_mod.Gate{ .stops = rs.cfg.stop_sequences };
     defer stop_gate.deinit(allocator);
-    var reply_dec: think_tags.ReplyDecoder = .{ .reading = rs.cfg.reading };
+    var reply_dec: reply_tags.ReplyDecoder = .{ .reading = rs.cfg.reading };
     var stopped = false;
     var tail_flush = false;
     var reply_over = false;

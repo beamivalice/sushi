@@ -1,6 +1,8 @@
 //! What a generation's text means to every reply surface, decided in one place: whether it holds tool calls and the
 //! finish that goes with them. Chat, Anthropic and Responses, streamed or not, ask here.
 const std = @import("std");
+const reply_tags = @import("reply_tags.zig");
+const tool_syntax = @import("tool_syntax.zig");
 const think_tags = @import("think_tags.zig");
 const tool_reading = @import("tool_reading.zig");
 const tool_calls_mod = @import("tool_calls.zig");
@@ -91,11 +93,11 @@ pub fn soleThought(allocator: std.mem.Allocator, text: []const u8, ask: Ask) !?[
     defer settled.deinit(allocator);
     if (settled.reply != null) return null;
     const split = think_tags.splitThinkBlock(ask.reading, settled.text, true, ask.opens_think);
-    const bare_content = try think_tags.withoutLead(allocator, split.content);
+    const bare_content = try reply_tags.withoutLead(allocator, split.content);
     defer if (bare_content) |b| allocator.free(b);
     if (std.mem.trim(u8, bare_content orelse split.content, " \t\r\n").len > 0) return null;
     const raw_thought = split.reasoning_content orelse return null;
-    const bare_thought = try think_tags.withoutLead(allocator, raw_thought);
+    const bare_thought = try reply_tags.withoutLead(allocator, raw_thought);
     defer if (bare_thought) |b| allocator.free(b);
     const thought = std.mem.trim(u8, bare_thought orelse raw_thought, " \t\r\n");
     if (thought.len == 0) return null;
@@ -126,10 +128,10 @@ pub fn appendRawToolDump(path: []const u8, tools_json: ?[]const u8, text: []cons
 
 /// How the text came to be.
 pub const Origin = struct {
-    /// How the text spells its think tags (`think_tags.readingOf`).
-    reading: think_tags.Reading,
+    /// How the text spells its think tags (`reply_tags.readingOf`).
+    reading: reply_tags.Reading,
     /// The served template's call dialect (`chat.callDialect`), read first; null reads the families in the legacy order.
-    dialect: ?tool_calls_mod.Dialect,
+    dialect: ?tool_syntax.Dialect,
     /// The prompt ended inside a think block (`promptOpensThink`): text with no closer is reasoning.
     opens_think: bool = false,
     /// The model itself ended the generation (its stop token): a wrapper whose call closed ships without its own close.
@@ -170,7 +172,7 @@ pub fn detailsField(allocator: std.mem.Allocator, comptime key: []const u8, decl
 pub const ToolReply = struct {
     /// The text before the markup, byte for byte as a stream flushes it; empty when there is none.
     preamble: []const u8,
-    calls: []tool_schema.ParsedToolCall,
+    calls: []tool_syntax.ParsedToolCall,
 
     pub fn deinit(self: ToolReply, allocator: std.mem.Allocator) void {
         for (self.calls) |tc| {
@@ -190,8 +192,8 @@ fn leadingThoughtEnd(origin: Origin, text: []const u8) usize {
     if (prompt_end > 0) return prompt_end;
     const trimmed = std.mem.trimStart(u8, text, " \t\r\n");
     const pad = text.len - trimmed.len;
-    const open_len = think_tags.thinkOpenLenAt(origin.reading, trimmed) orelse return 0;
-    var tags: think_tags.Tags = .{ .reading = origin.reading, .opened = origin.opens_think };
+    const open_len = reply_tags.thinkOpenLenAt(origin.reading, trimmed) orelse return 0;
+    var tags: reply_tags.Tags = .{ .reading = origin.reading, .opened = origin.opens_think };
     const close = tool_reading.firstOutsideCalls(text, pad + open_len, origin.model_ended, &tags, .think_close) orelse return 0;
     return close.pos + close.len;
 }
@@ -208,7 +210,7 @@ pub fn toolReply(allocator: std.mem.Allocator, text: []const u8, tools_json: ?[]
 /// The text the model said before its calls: `content` (the split of `text`) up to the markup the split cuts, and, when
 /// the calls are bare JSON (no markup after any leading closed thought), up to the JSON, a fence around it included,
 /// which is the call and not content.
-pub fn preambleOf(origin: Origin, text: []const u8, content: []const u8, calls: []const tool_schema.ParsedToolCall) []const u8 {
+pub fn preambleOf(origin: Origin, text: []const u8, content: []const u8, calls: []const tool_syntax.ParsedToolCall) []const u8 {
     var from_bare_json = calls.len > 0;
     for (calls) |c| from_bare_json = from_bare_json and c.inferred;
     const post = text[leadingThoughtEnd(origin, text)..];
@@ -228,8 +230,8 @@ pub const Generated = struct {
 
 /// What the request asks of the end handling.
 pub const Ask = struct {
-    /// How the generation's text spells its think tags (`think_tags.readingOf`).
-    reading: think_tags.Reading,
+    /// How the generation's text spells its think tags (`reply_tags.readingOf`).
+    reading: reply_tags.Reading,
     stops: []const []const u8,
     /// Merge re-opened mid-text thought channels into the leading block so no parse below leaks raw tags (Gemma 12B
     /// re-opens channels mid-turn). A span-routed constrained response sets false: its payload is authoritative and
@@ -238,7 +240,7 @@ pub const Ask = struct {
     has_tools: bool,
     tools_json: ?[]const u8,
     allow_parallel: bool,
-    dialect: ?tool_calls_mod.Dialect,
+    dialect: ?tool_syntax.Dialect,
     opens_think: bool,
 };
 
@@ -329,7 +331,7 @@ fn declinedBareCall(allocator: std.mem.Allocator, text: []const u8, origin: Orig
         allocator.free(calls);
     }
     const name = open orelse return null;
-    if (tools_json) |tj| if (!tool_schema.toolNameIsDeclared(allocator, tj, name)) {
+    if (tools_json) |tj| if (!tool_syntax.toolNameIsDeclared(allocator, tj, name)) {
         allocator.free(name);
         return null;
     };
@@ -339,7 +341,7 @@ fn declinedBareCall(allocator: std.mem.Allocator, text: []const u8, origin: Orig
 /// The call a generation is still writing, and the calls it finished before it.
 pub const Pending = struct {
     /// The calls `text` finished before the pending one, in order: the end delivers them as they are.
-    finished: []tool_schema.ParsedToolCall,
+    finished: []tool_syntax.ParsedToolCall,
     /// The tool the pending call names, a name the request declares.
     name: []u8,
     /// Where its markup starts in `text`: what precedes it is what the stream has already delivered or still owes.
@@ -405,11 +407,11 @@ pub fn pendingCall(allocator: std.mem.Allocator, text: []const u8, origin: Origi
     const open = try unfinishedCall(allocator, text, origin, defects[0]);
     const name = open.name orelse return null;
     errdefer allocator.free(name);
-    if (!tool_schema.toolNameIsDeclared(allocator, tools, name)) {
+    if (!tool_syntax.toolNameIsDeclared(allocator, tools, name)) {
         allocator.free(name);
         return null;
     }
-    const finished: []tool_schema.ParsedToolCall = if (try toolReply(allocator, text, tools_json, true, origin)) |done| done.calls else try allocator.alloc(tool_schema.ParsedToolCall, 0);
+    const finished: []tool_syntax.ParsedToolCall = if (try toolReply(allocator, text, tools_json, true, origin)) |done| done.calls else try allocator.alloc(tool_syntax.ParsedToolCall, 0);
     return .{ .finished = finished, .name = name, .start = defects[0].start };
 }
 
@@ -431,7 +433,7 @@ pub fn parseToolCallsForRequest(
     /// client-requested behavior, not a repair heuristic.
     allow_parallel: bool,
     origin: Origin,
-) !?[]tool_schema.ParsedToolCall {
+) !?[]tool_syntax.ParsedToolCall {
     // An unfinished call is never shipped, whatever ended the generation (the model's own end included): the calls the
     // model finished stay, and `declinedCall` names the first unfinished one.
     const defects = try tool_reading.defects(origin.reading, origin.opens_think, allocator, text, origin.model_ended);
@@ -1273,8 +1275,8 @@ test "a reply holds only its thought when it has no visible text and no call, it
 
 test "soleThought strips structural tag leads and drops a lone lead" {
     const a = testing.allocator;
-    const lead = think_tags.Reading.call_token.lead();
-    const close = think_tags.Reading.call_token.close();
+    const lead = reply_tags.Reading.call_token.lead();
+    const close = reply_tags.Reading.call_token.close();
     const ask: Ask = .{ .reading = .call_token, .stops = &.{}, .normalize = true, .has_tools = false, .tools_json = null, .allow_parallel = true, .dialect = null, .opens_think = true };
 
     const with_opener = try std.mem.concat(a, u8, &.{ "plan ", lead, "<tool_call> is text", close });
@@ -1299,8 +1301,8 @@ test "soleThought strips structural tag leads and drops a lone lead" {
 
 test "settle matches client stop sequences across structural tag leads with no false tool_call_cut or empty thought" {
     const a = testing.allocator;
-    const lead = think_tags.Reading.call_token.lead();
-    const close = think_tags.Reading.call_token.close();
+    const lead = reply_tags.Reading.call_token.lead();
+    const close = reply_tags.Reading.call_token.close();
 
     const newline_call = try std.mem.concat(a, u8, &.{ "plan", close, "hello\n", lead, "<tool_call>\n<function=read_file>" });
     defer a.free(newline_call);
@@ -1367,7 +1369,7 @@ test "r173-f-foreign-opener: an opener mentioned inside a thought that closed is
 
 test "r173-f-foreign-opener: served dialects: a finished call whose value spells a foreign opener keeps every argument" {
     const a = testing.allocator;
-    const Case = struct { dialect: tool_calls_mod.Dialect, text: []const u8 };
+    const Case = struct { dialect: tool_syntax.Dialect, text: []const u8 };
     const value = "x = 1\nif s.startswith(\"<|tool_call>\"): pass";
     const cases = [_]Case{
         .{ .dialect = .function_tag, .text = "<tool_call>\n<function=write_file>\n<parameter=path>\nparse.py\n</parameter>\n<parameter=content>\n" ++ value ++ "\n</parameter>\n</function>\n</tool_call>" },
@@ -1436,7 +1438,7 @@ test "r173-f-foreign-opener: a finished call followed by prose that mentions an 
 test "r173-f-lost-close-wrapper: a call whose inner call closed but whose wrapper did not ships at the model's own end" {
     const a = testing.allocator;
     const dsml = "\u{ff5c}DSML\u{ff5c}";
-    const Case = struct { dialect: ?tool_calls_mod.Dialect, text: []const u8 };
+    const Case = struct { dialect: ?tool_syntax.Dialect, text: []const u8 };
     const cases = [_]Case{
         .{ .dialect = .function_tag, .text = "<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n" },
         .{ .dialect = .dsml, .text = "<" ++ dsml ++ "tool_calls>\n<" ++ dsml ++ "invoke name=\"get_weather\">\n<" ++ dsml ++ "parameter name=\"city\" string=\"true\">Tokyo</" ++ dsml ++ "parameter>\n</" ++ dsml ++ "invoke>\n" },
@@ -1467,7 +1469,7 @@ test "r173-f-lost-close-merge: a call that lost its last parameter close, follow
         "<function name=\"write_file\"><param name=\"path\">a.md</function>\n<function name=\"get_weather\"><param name=\"city\">Osaka</param></function>",
     };
     var bad: usize = 0;
-    for (texts) |text| for ([_]?tool_calls_mod.Dialect{ null, .function_tag, .dsml }) |dialect| {
+    for (texts) |text| for ([_]?tool_syntax.Dialect{ null, .function_tag, .dsml }) |dialect| {
         const ask: Ask = .{ .reading = .text, .stops = &.{}, .normalize = true, .has_tools = true, .tools_json = test_tools, .allow_parallel = true, .dialect = dialect, .opens_think = false };
         const s = try settle(a, .{ .text = text, .source = .whole, .finish_reason = "stop", .finish_details = null }, ask);
         defer s.deinit(a);
@@ -1533,7 +1535,7 @@ test "r173-f-foreign-opener: Hermes JSON: a string value ending in a brace right
 
 test "r173-f-foreign-opener: a finished call whose value spells its own dialect's opener ships whole" {
     const a = testing.allocator;
-    const Case = struct { dialect: ?tool_calls_mod.Dialect, text: []const u8, want: []const u8 };
+    const Case = struct { dialect: ?tool_syntax.Dialect, text: []const u8, want: []const u8 };
     const cases = [_]Case{
         .{ .dialect = null, .text = "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"a.md\",\"content\":\"see <tool_call> tag\"}}</tool_call>", .want = "see <tool_call> tag" },
         .{ .dialect = null, .text = "<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"a.md\", \"content\": \"wrap: <tool_call>x</tool_call> done\"}}\n</tool_call>", .want = "wrap: <tool_call>x</tool_call> done" },
@@ -1572,7 +1574,7 @@ test "r173-f-foreign-opener: a finished Hermes JSON call whose string spells the
         "<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"a.md\", \"content\": \"wrap: <tool_call>x</tool_call> done\"}}\n</tool_call>",
     };
     var bad: usize = 0;
-    for (texts) |text| for ([_]?tool_calls_mod.Dialect{ null, .function_tag, .arg_key, .dsml }) |dialect| {
+    for (texts) |text| for ([_]?tool_syntax.Dialect{ null, .function_tag, .arg_key, .dsml }) |dialect| {
         const ask: Ask = .{ .reading = .text, .stops = &.{}, .normalize = true, .has_tools = true, .tools_json = test_tools, .allow_parallel = true, .dialect = dialect, .opens_think = false };
         const s = try settle(a, .{ .text = text, .source = .whole, .finish_reason = "stop", .finish_details = null }, ask);
         defer s.deinit(a);
@@ -1612,7 +1614,7 @@ test "r173-f-foreign-opener: a finished function-tag call whose value spells its
     const a = testing.allocator;
     const values = [_][]const u8{ "print(\"</tool_call>\")", "print(\"</function>\")", "print(\"</function></tool_call>\")" };
     var bad: usize = 0;
-    for (values) |v| for ([_]?tool_calls_mod.Dialect{ .function_tag, null }) |dialect| {
+    for (values) |v| for ([_]?tool_syntax.Dialect{ .function_tag, null }) |dialect| {
         const text = try std.mem.concat(a, u8, &.{ "<tool_call>\n<function=write_file>\n<parameter=content>\n", v, "\n</parameter>\n<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>" });
         defer a.free(text);
         const ask: Ask = .{ .reading = .text, .stops = &.{}, .normalize = true, .has_tools = true, .tools_json = test_tools, .allow_parallel = true, .dialect = dialect, .opens_think = false };
@@ -1654,7 +1656,7 @@ test "r173-f-foreign-opener: a finished call whose value spells think tags keeps
     const value = "a <think>b</think> c";
     const leads = [_][]const u8{ "", "<think>plan</think>\n\n", "plan</think>\n\n" };
     var bad: usize = 0;
-    for (leads, [_]bool{ false, false, true }) |lead, opens| for ([_]?tool_calls_mod.Dialect{ .function_tag, .arg_key, .dsml }) |dialect| {
+    for (leads, [_]bool{ false, false, true }) |lead, opens| for ([_]?tool_syntax.Dialect{ .function_tag, .arg_key, .dsml }) |dialect| {
         const call = switch (dialect.?) {
             .function_tag => "<tool_call>\n<function=write_file>\n<parameter=path>\na.md\n</parameter>\n<parameter=content>\n" ++ value ++ "\n</parameter>\n</function>\n</tool_call>",
             .arg_key => "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.md</arg_value><arg_key>content</arg_key><arg_value>" ++ value ++ "</arg_value></tool_call>",
@@ -1773,7 +1775,7 @@ test "r173-f-array-after-prose: a bare JSON array of calls after prose ships eve
 test "r173-f-span-cut-call: a call a model backticks ships whole, and its value's foreign markup is no call, under every dialect" {
     const a = testing.allocator;
     const dsml = "\u{ff5c}DSML\u{ff5c}";
-    const Case = struct { text: []const u8, dialect: ?tool_calls_mod.Dialect, name: []const u8 };
+    const Case = struct { text: []const u8, dialect: ?tool_syntax.Dialect, name: []const u8 };
     const hermes_dsml_value = "<tool_call>{\"name\": \"write_file\", \"arguments\": {\"path\": \"a.md\", \"content\": \"<" ++ dsml ++ "invoke name=\\\"get_weather\\\"><" ++ dsml ++ "parameter name=\\\"city\\\" string=\\\"true\\\">X</" ++ dsml ++ "parameter></" ++ dsml ++ "invoke>\"}}</tool_call>";
     const hermes_glm_value = "<tool_call>{\"name\": \"write_file\", \"arguments\": {\"path\": \"a.md\", \"content\": \"<tool_call>get_weather<arg_key>city</arg_key><arg_value>X</arg_value></tool_call>\"}}</tool_call>";
     const cases = [_]Case{
@@ -1800,13 +1802,13 @@ test "r173-f-span-cut-call: a call a model backticks ships whole, and its value'
 /// passes (the normalize, the parse, the unfinished-call reading, the split, the decline).
 const settle_work_per_byte = 140;
 
-/// The reading work of one `settle` of `text`: every byte a reading search covered (`tool_reading.work`).
+/// The reading work of one `settle` of `text`: every byte a reading search covered (`reply_tags.work`).
 fn settleWork(allocator: std.mem.Allocator, text: []const u8, finish: []const u8) !usize {
     const ask: Ask = .{ .reading = .text, .stops = &.{}, .normalize = true, .has_tools = true, .tools_json = test_tools, .allow_parallel = true, .dialect = null, .opens_think = false };
-    const before = tool_reading.work;
+    const before = reply_tags.work;
     const s = try settle(allocator, .{ .text = text, .source = .whole, .finish_reason = finish, .finish_details = null }, ask);
     defer s.deinit(allocator);
-    return tool_reading.work - before;
+    return reply_tags.work - before;
 }
 
 test "r173-f-settle-linear: settling k whole calls and a think tag reads the text a bounded number of times, however many calls" {
@@ -1994,7 +1996,7 @@ test "a reply whose turn is probed for a sole thought writes its cut-markup note
 test "closed thought quoting an opener never fabricates or hides declined bare calls, logs no cut note, and keeps bare-JSON preamble clean" {
     const a = std.testing.allocator;
     const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}}]";
-    for ([_]think_tags.Reading{ .token, .call_token, .dsml }) |reading| {
+    for ([_]reply_tags.Reading{ .token, .call_token, .dsml }) |reading| {
         const open = reading.open();
         const close = reading.close();
 

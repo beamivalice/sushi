@@ -1,14 +1,16 @@
 const std = @import("std");
 const json_text = @import("json_text.zig");
+const request_model = @import("request_model.zig");
 const request_parse = @import("request_parse.zig");
 const request_fields = @import("request_fields.zig");
 const http = @import("http.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const generate_mod = @import("generate.zig");
 const chat_mod = @import("chat.zig");
+const reply_tags = @import("reply_tags.zig");
+const tool_syntax = @import("tool_syntax.zig");
 const think_tags = @import("think_tags.zig");
 const tool_calls_mod = @import("tool_calls.zig");
-const tool_schema = @import("tool_schema.zig");
 const rp_mod = @import("reasoning_protocol.zig");
 const expert_plan = @import("expert_plan.zig");
 const model_mod = @import("model.zig");
@@ -129,7 +131,7 @@ fn responsesStoresFinish(finish_reason: []const u8, requested: bool) bool {
     return requested;
 }
 
-pub fn splitConstrainedResponse(reading: think_tags.Reading, allocator: std.mem.Allocator, routed: *?rp_mod.Delivery, sampling: sampler.SamplingParams, text: []const u8, payload_byte: ?usize, keep_markup: bool, opened: bool) !think_tags.ThinkSplit {
+pub fn splitConstrainedResponse(reading: reply_tags.Reading, allocator: std.mem.Allocator, routed: *?rp_mod.Delivery, sampling: sampler.SamplingParams, text: []const u8, payload_byte: ?usize, keep_markup: bool, opened: bool) !think_tags.ThinkSplit {
     if (sampling.constraint) |c| {
         if (c.proto) |p| {
             routed.* = rp_mod.Delivery.init(p);
@@ -248,7 +250,7 @@ fn shouldInjectResponsesJsonInstruction(wants_json: bool, tools_active: bool, to
 
 /// The text of the message item, or null when the reply has none: beside a call it is the text before the call,
 /// and a call that survives the two drops of the output loop (an undeclared name, non-object arguments) is one.
-fn responsesMessageText(reading: think_tags.Reading, opens_think: bool, allocator: std.mem.Allocator, tools_val: ?std.json.Value, calls: ?[]const tool_schema.ParsedToolCall, text: []const u8, content: []const u8) ?[]const u8 {
+fn responsesMessageText(reading: reply_tags.Reading, opens_think: bool, allocator: std.mem.Allocator, tools_val: ?std.json.Value, calls: ?[]const tool_syntax.ParsedToolCall, text: []const u8, content: []const u8) ?[]const u8 {
     for (calls orelse return content) |tc| {
         if (!responsesToolExists(tools_val, tc.name) or !isJsonObjectString(allocator, tc.arguments)) continue;
         const preamble = reply_mod.preambleOf(.{ .reading = reading, .dialect = null, .opens_think = opens_think }, text, content, calls.?);
@@ -296,17 +298,25 @@ pub fn handleResponsesCompact(
     stream: *Conn,
     body: []const u8,
 ) !void {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
-        log.warn("POST /v1/responses/compact -> 400 (invalid JSON)\n", .{});
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON in request body", 400);
-        return;
+    const parsed = switch (try request_model.parseBodyObject(allocator, body)) {
+        .ok => |doc| doc,
+        .duplicate_model => {
+            log.warn("POST /v1/responses/compact -> 400 (duplicate top-level model key)\n", .{});
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_model.duplicate_model_message, 400);
+            return;
+        },
+        .invalid_json => {
+            log.warn("POST /v1/responses/compact -> 400 (invalid JSON)\n", .{});
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON in request body", 400);
+            return;
+        },
+        .not_object => {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
+            return;
+        },
     };
     defer parsed.deinit();
-    if (parsed.value != .object) {
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
-        return;
-    }
-    const root = parsed.value.object;
+    const root = parsed.object;
 
     var fault_buf: [384]u8 = undefined;
     const req = switch (request_fields.check(.compact, &fault_buf, root)) {
@@ -417,18 +427,26 @@ fn handleResponsesInner(
     const tok = lm.tokenizer.?;
     const chat_config = lm.chat_config.?;
     const config = lm.config.?;
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
-        log.warn("POST /v1/responses -> 400 (invalid JSON)\n", .{});
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON in request body", 400);
-        return;
+    const parsed = switch (try request_model.parseBodyObject(allocator, body)) {
+        .ok => |doc| doc,
+        .duplicate_model => {
+            log.warn("POST /v1/responses -> 400 (duplicate top-level model key)\n", .{});
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_model.duplicate_model_message, 400);
+            return;
+        },
+        .invalid_json => {
+            log.warn("POST /v1/responses -> 400 (invalid JSON)\n", .{});
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON in request body", 400);
+            return;
+        },
+        .not_object => {
+            log.warn("POST /v1/responses -> 400 (body is not a JSON object)\n", .{});
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
+            return;
+        },
     };
     defer parsed.deinit();
-    if (parsed.value != .object) {
-        log.warn("POST /v1/responses -> 400 (body is not a JSON object)\n", .{});
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
-        return;
-    }
-    const root = parsed.value.object;
+    const root = parsed.object;
     // The input and the tools are read with numbers as spelled (`request_parse.parseSpelled`).
     const spelled = try request_parse.parseSpelled(allocator, body);
     defer spelled.deinit();
@@ -610,10 +628,7 @@ fn handleResponsesInner(
         }
     };
     // ── model name ──
-    const model_name = if (root.get("model")) |v|
-        (if (v == .string) v.string else servedModelId(lm, config))
-    else
-        servedModelId(lm, config);
+    const model_name = req.text("model") orelse servedModelId(lm, config);
 
     // ── previous response — fetch stored history ──
     // Held to the end: the parsed input borrows it, and the stored record copies it only once the reply is done.
@@ -903,7 +918,7 @@ fn handleResponsesInner(
     const opens_think = promptOpensThink(allocator, tok, prompt_ids);
     const reading = generation_stream.replyReading(tok, sampling);
     const constrained_proto = generate_mod.payloadRouted(sampling.constraint);
-    const dialect: ?tool_calls_mod.Dialect = if (active_has_tools) try chat_mod.callDialect(allocator, chat_config) else null;
+    const dialect: ?tool_syntax.Dialect = if (active_has_tools) try chat_mod.callDialect(allocator, chat_config) else null;
 
     // Streaming bookkeeping. When we live-stream a reasoning, message, or
     // early-opened function_call item, the sink tracks its id + monotonic
@@ -1089,7 +1104,7 @@ fn handleResponsesInner(
     );
     const visible_text: []const u8 = think_split.content;
 
-    const tool_calls: ?[]tool_schema.ParsedToolCall = if (ended.reply) |r| r.calls else null;
+    const tool_calls: ?[]tool_syntax.ParsedToolCall = if (ended.reply) |r| r.calls else null;
 
     // ── build output[] array (shared between streaming + non-streaming) ──
     var out_buf = std.ArrayList(u8).empty;
@@ -1105,7 +1120,7 @@ fn handleResponsesInner(
     const message_item = try resolvedStreamMessageText(allocator, stream, seq_num, is_stream, &sink, raw_message_item);
     const message_text = message_item orelse "";
 
-    const reply_calls: []const tool_schema.ParsedToolCall = tool_calls orelse &.{};
+    const reply_calls: []const tool_syntax.ParsedToolCall = tool_calls orelse &.{};
     const active_tool_stream: *tool_progress.Progress = if (rs_opt) |*rs| &rs.tool_stream else &nonstream_tool_stream;
     try emitResponsesOutputItems(
         allocator,
@@ -1799,14 +1814,14 @@ fn emitResponsesOutputItems(
     emitted_tool_calls: *std.ArrayList(chat_mod.ToolCall),
     reasoning_text: ?[]const u8,
     message_item: ?[]const u8,
-    reply_calls: []const tool_schema.ParsedToolCall,
+    reply_calls: []const tool_syntax.ParsedToolCall,
 ) !void {
     try out_buf.append(allocator, '[');
     var emitted: usize = 0;
     var output_index: u32 = 0;
 
     // The reply's first call that ships: the call the stream opened early is that one, or it is cut.
-    var first_kept: ?tool_schema.ParsedToolCall = null;
+    var first_kept: ?tool_syntax.ParsedToolCall = null;
     for (reply_calls) |tc| if (responsesCallDropped(allocator, tools_val, tc) == null) {
         first_kept = tc;
         break;
@@ -2028,7 +2043,7 @@ fn emitResponsesReasoningEvents(
 }
 
 /// Why the reply drops a call of its own (a call the request does not declare, arguments that are no object), or null.
-fn responsesCallDropped(allocator: std.mem.Allocator, tools_val: ?std.json.Value, tc: tool_schema.ParsedToolCall) ?[]const u8 {
+fn responsesCallDropped(allocator: std.mem.Allocator, tools_val: ?std.json.Value, tc: tool_syntax.ParsedToolCall) ?[]const u8 {
     if (!responsesToolExists(tools_val, tc.name)) return "undeclared tool call";
     if (!isJsonObjectString(allocator, tc.arguments)) return "tool call with non-object arguments";
     return null;
@@ -2241,9 +2256,9 @@ fn storeResponse(
         };
     }
     if (keep_assistant) {
-        const assistant_content = (try think_tags.withoutLead(a, visible_text)) orelse try a.dupe(u8, visible_text);
+        const assistant_content = (try reply_tags.withoutLead(a, visible_text)) orelse try a.dupe(u8, visible_text);
         const assistant_reasoning: ?[]const u8 = if (reasoning_text) |rt| blk: {
-            if (try think_tags.withoutLead(a, rt)) |bare| break :blk if (bare.len > 0) bare else null;
+            if (try reply_tags.withoutLead(a, rt)) |bare| break :blk if (bare.len > 0) bare else null;
             break :blk try a.dupe(u8, rt);
         } else null;
 
@@ -2488,7 +2503,7 @@ test "Responses history keeps reasoning as reasoning_content, as an input replay
 fn responsesReasoningTokenCount(
     allocator: std.mem.Allocator,
     tok: *const tokenizer_mod.Tokenizer,
-    reading: think_tags.Reading,
+    reading: reply_tags.Reading,
     opens_think: bool,
     generated: []const u32,
     reasoning_text: ?[]const u8,
@@ -2513,7 +2528,7 @@ test "responsesReasoningTokenCount counts generated tokens rather than re-encodi
     try tok.merge_ranks.put(.{ .left = "c", .right = "d" }, 1);
     const open_id = tok.special_tokens.get("<think>").?;
     const close_id = tok.special_tokens.get("</think>").?;
-    const reading = think_tags.readingOf(&tok);
+    const reading = reply_tags.readingOf(&tok);
     // Model wrote 'a' and 'b' apart (2 tokens), while tok.encode("ab") merges them into 1.
     try testing.expectEqual(@as(u32, 2), responsesReasoningTokenCount(a, &tok, reading, false, &.{ open_id, 'a', 'b', close_id, 'x' }, "ab"));
     // Multi-thought turn joined by "\n\n" counts all 4 split generated tokens, never merging or billing "\n\n".
@@ -2522,7 +2537,7 @@ test "responsesReasoningTokenCount counts generated tokens rather than re-encodi
 
 test "storeResponse strips structural tag leads from stored history" {
     const a = testing.allocator;
-    const lead = think_tags.Reading.call_token.lead();
+    const lead = reply_tags.Reading.call_token.lead();
     var store = responses_mod.ResponseStore.init(testing.io, a, 8);
     defer store.deinit();
     const messages = [_]chat_mod.Message{.{ .role = "user", .content = "hi" }};
@@ -2548,7 +2563,7 @@ test "storeResponse strips structural tag leads from stored history" {
     const open_id = tok.special_tokens.get("<think>").?;
     const close_id = tok.special_tokens.get("</think>").?;
     const call_id = tok.special_tokens.get("<tool_call>").?;
-    const reading = think_tags.readingOf(&tok);
+    const reading = reply_tags.readingOf(&tok);
     const generated = [_]u32{ open_id, 'a', 'b', call_id, close_id };
     const rtext = try std.mem.concat(a, u8, &.{ "ab", lead, "<tool_call>" });
     defer a.free(rtext);
@@ -2594,9 +2609,9 @@ test "a Responses reply with a call carries the text before it as a message item
         \\[{"type":"function","name":"lookup","parameters":{"type":"object"}}]
     , .{});
     defer tools.deinit();
-    const declared = [_]tool_schema.ParsedToolCall{.{ .name = "lookup", .arguments = "{\"id\":1}" }};
-    const undeclared = [_]tool_schema.ParsedToolCall{.{ .name = "other", .arguments = "{}" }};
-    const not_object = [_]tool_schema.ParsedToolCall{.{ .name = "lookup", .arguments = "[1]" }};
+    const declared = [_]tool_syntax.ParsedToolCall{.{ .name = "lookup", .arguments = "{\"id\":1}" }};
+    const undeclared = [_]tool_syntax.ParsedToolCall{.{ .name = "other", .arguments = "{}" }};
+    const not_object = [_]tool_syntax.ParsedToolCall{.{ .name = "lookup", .arguments = "[1]" }};
     try testing.expectEqualStrings("I will look it up.", responsesMessageText(.text, false, a, tools.value, &declared, "I will look it up.", "I will look it up.").?);
     try testing.expect(responsesMessageText(.text, false, a, tools.value, &declared, " \n", " \n") == null);
     try testing.expect(responsesMessageText(.text, false, a, tools.value, &declared, "", "") == null);
@@ -2615,7 +2630,7 @@ test "a Responses output replayed as input renders the prompt its stored chain d
         \\[{"type":"function","name":"lookup","parameters":{"type":"object"}}]
     , .{});
     defer tools.deinit();
-    const parsed = [_]tool_schema.ParsedToolCall{.{ .name = "lookup", .arguments = "{\"id\":1}" }};
+    const parsed = [_]tool_syntax.ParsedToolCall{.{ .name = "lookup", .arguments = "{\"id\":1}" }};
     const text = responsesMessageText(.text, false, a, tools.value, &parsed, "I will look it up.", "I will look it up.").?;
     const calls = [_]chat_mod.ToolCall{.{ .id = "c1", .name = "lookup", .arguments = "{\"id\":1}" }};
     const first = [_]chat_mod.Message{.{ .role = "user", .content = "compare" }};
@@ -4351,7 +4366,7 @@ test "responses live_tool_gate: responsesCallDropped handles same-name, differen
 
         var buf: [8192]u8 = undefined;
         _ = wire.read(&buf);
-        const reply_calls = [_]tool_schema.ParsedToolCall{
+        const reply_calls = [_]tool_syntax.ParsedToolCall{
             .{ .name = "lookup", .arguments = "[1]" },
             .{ .name = "lookup", .arguments = "{\"id\":2}" },
         };
@@ -4409,7 +4424,7 @@ test "responses live_tool_gate: responsesCallDropped handles same-name, differen
 
         var buf: [8192]u8 = undefined;
         _ = wire.read(&buf);
-        const reply_calls = [_]tool_schema.ParsedToolCall{
+        const reply_calls = [_]tool_syntax.ParsedToolCall{
             .{ .name = "undeclared_fn", .arguments = "{}" },
             .{ .name = "write_file", .arguments = "{\"path\":\"a.txt\"}" },
         };
@@ -4467,7 +4482,7 @@ test "responses live_tool_gate: responsesCallDropped handles same-name, differen
         var buf: [8192]u8 = undefined;
         _ = wire.read(&buf);
 
-        const reply_calls = [_]tool_schema.ParsedToolCall{
+        const reply_calls = [_]tool_syntax.ParsedToolCall{
             .{ .name = "lookup", .arguments = "[1]" },
         };
         const raw_msg = responsesMessageText(.text, false, a, parsed_tools.value, &reply_calls, rs.raw_text.items, "");

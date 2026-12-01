@@ -1,5 +1,7 @@
 const std = @import("std");
 const log = @import("log.zig");
+const reply_tags = @import("reply_tags.zig");
+const tool_syntax = @import("tool_syntax.zig");
 const tool_calls_mod = @import("tool_calls.zig");
 const parseToolCalls = tool_calls_mod.parseToolCalls;
 const balancedJsonObject = tool_calls_mod.balancedJsonObject;
@@ -7,38 +9,15 @@ const looseRepairContainer = tool_calls_mod.looseRepairContainer;
 const think_tags = @import("think_tags.zig");
 const tool_reading = @import("tool_reading.zig");
 const trimLeakedToolMarkup = think_tags.trimLeakedToolMarkup;
+const ParsedToolCall = tool_syntax.ParsedToolCall;
+const parseArgs = tool_syntax.parseArgs;
+const toolNameIsDeclared = tool_syntax.toolNameIsDeclared;
+const freeParsedCalls = tool_syntax.freeParsedCalls;
 const testing = std.testing;
-
-/// True when `s` strict-parses as a JSON object. Cheap arbiter for the
-/// parseToolCalls safety net.
-pub fn jsonIsValidObject(allocator: std.mem.Allocator, s: []const u8) bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, s, .{}) catch return false;
-    defer parsed.deinit();
-    return parsed.value == .object;
-}
-
-/// JSON read so that a rewrite never reprints a number: every number stays its spelling (`number_string`), `1.50` is
-/// not `1.5`.
-pub fn parseArgs(allocator: std.mem.Allocator, text: []const u8) !std.json.Parsed(std.json.Value) {
-    return std.json.parseFromSlice(std.json.Value, allocator, text, .{ .parse_numbers = false });
-}
 
 fn isIntegerSpelling(number: []const u8) bool {
     return std.mem.indexOfAny(u8, number, ".eE") == null;
 }
-
-pub const ParsedToolCall = struct {
-    name: []const u8,
-    arguments: []const u8, // JSON string
-    /// True when the call was HEURISTICALLY inferred from bare JSON in the
-    /// output (no tag syntax — the model never said "this is a tool call").
-    /// The request chokepoint validates inferred names against the declared
-    /// tools schema: a truncated DATA object like {"name": "George
-    /// Washington", "num": 1, …} must never become a tool call (live pi
-    /// capture 2026-07-13). Explicit tag-format calls keep flowing even with
-    /// unknown names — "tool not found" is feedback the model corrects from.
-    inferred: bool = false,
-};
 
 /// Locate a tool's `properties` map in an OpenAI-shaped tools array. Accepts
 /// both the wrapped (`{"type":"function","function":{…}}`) and flat forms.
@@ -253,7 +232,7 @@ fn coerceValueToType(
         return switch (v) {
             .string => |s| blk: {
                 const t = std.mem.trim(u8, s, " \t\r\n");
-                if (tool_calls_mod.isJsonNumber(t) and isIntegerSpelling(t)) break :blk std.json.Value{ .number_string = t };
+                if (tool_syntax.isJsonNumber(t) and isIntegerSpelling(t)) break :blk std.json.Value{ .number_string = t };
                 const n = std.fmt.parseInt(i64, t, 10) catch break :blk null;
                 break :blk std.json.Value{ .integer = n };
             },
@@ -264,7 +243,7 @@ fn coerceValueToType(
         return switch (v) {
             .string => |s| blk: {
                 const t = std.mem.trim(u8, s, " \t\r\n");
-                if (tool_calls_mod.isJsonNumber(t)) break :blk std.json.Value{ .number_string = t };
+                if (tool_syntax.isJsonNumber(t)) break :blk std.json.Value{ .number_string = t };
                 if (std.fmt.parseInt(i64, t, 10)) |n| break :blk std.json.Value{ .integer = n } else |_| {}
                 const f = std.fmt.parseFloat(f64, t) catch break :blk null;
                 if (std.math.isNan(f) or std.math.isInf(f)) break :blk null; // not representable in JSON
@@ -605,28 +584,6 @@ pub fn hoistMisplacedRequiredParams(
     }
 }
 
-/// Does the OpenAI-shaped tools array declare a function with this name?
-/// Accepts both the wrapped ({"type":"function","function":{…}}) and flat
-/// forms, mirroring `toolPropertiesFor`. An unparseable/odd `tools_json`
-/// returns TRUE — never drop a call because OUR schema parse failed.
-pub fn toolNameIsDeclared(allocator: std.mem.Allocator, tools_json: []const u8, name: []const u8) bool {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, tools_json, .{}) catch return true;
-    defer parsed.deinit();
-    if (parsed.value != .array) return true;
-    for (parsed.value.array.items) |tool_val| {
-        if (tool_val != .object) continue;
-        const func = blk: {
-            if (tool_val.object.get("function")) |f| {
-                if (f == .object) break :blk f.object;
-            }
-            break :blk tool_val.object;
-        };
-        const nv = func.get("name") orelse continue;
-        if (nv == .string and std.mem.eql(u8, nv.string, name)) return true;
-    }
-    return false;
-}
-
 /// Drop HEURISTICALLY-inferred raw-JSON calls (`ParsedToolCall.inferred`)
 /// whose name the request never declared. The George Washington class: a
 /// generation truncated mid-data-script leaves `{"name": "George Washington",
@@ -674,10 +631,10 @@ pub fn filterInferredBySchema(
 ///   • the object's keys must satisfy exactly ONE tool in `tools_json`
 ///     (OpenAI shape): required ⊆ keys AND keys ⊆ properties;
 ///   • zero or multiple matching tools → null (ambiguity never guesses).
-pub fn inferBareJsonToolCalls(reading: think_tags.Reading, allocator: std.mem.Allocator, text: []const u8, tools_json: []const u8) !?[]ParsedToolCall {
+pub fn inferBareJsonToolCalls(reading: reply_tags.Reading, allocator: std.mem.Allocator, text: []const u8, tools_json: []const u8) !?[]ParsedToolCall {
     // Strip a leading think block, mirroring parseToolCalls.
     var effective_text = text;
-    var tags: think_tags.Tags = .{ .reading = reading };
+    var tags: reply_tags.Tags = .{ .reading = reading };
     if (tool_reading.firstOutsideCalls(text, 0, true, &tags, .channel_close)) |end| {
         effective_text = std.mem.trimStart(u8, text[end.pos + end.len ..], "\n ");
     } else if (tool_reading.firstOutsideCalls(text, 0, true, &tags, .think_close)) |close| {
@@ -764,14 +721,14 @@ const test_tools_write_bash =
 ;
 
 pub const RequestOptions = struct {
-    /// How the text spells its think tags (`think_tags.readingOf`).
-    reading: think_tags.Reading,
+    /// How the text spells its think tags (`reply_tags.readingOf`).
+    reading: reply_tags.Reading,
     /// false keeps only the first parsed call (client-requested, never a repair heuristic).
     allow_parallel: bool,
     /// `--no-tool-autocorrect` turns this off: the hoist and the schema coercion.
     autocorrect: bool,
     /// The served template's call dialect; null reads the families in the legacy order.
-    dialect: ?tool_calls_mod.Dialect,
+    dialect: ?tool_syntax.Dialect,
 };
 
 /// The ONE tool-call extraction path: parse in the served dialect, fall back to bare-JSON inference, clamp to
@@ -865,7 +822,7 @@ test "inferBareJsonToolCalls ignores JSON that does not lead the content" {
 
 test "inferBareJsonToolCalls: channel close never splits thoughts or prose in token readings" {
     const allocator = testing.allocator;
-    for ([_]think_tags.Reading{ .token, .call_token, .dsml }) |reading| {
+    for ([_]reply_tags.Reading{ .token, .call_token, .dsml }) |reading| {
         const prose = "The channel close marker is <channel|>{\"file_path\":\"a.txt\",\"content\":\"hi\"}";
         if (try inferBareJsonToolCalls(reading, allocator, prose, test_tools_write_bash)) |cs| {
             for (cs) |tc| {
@@ -1849,15 +1806,6 @@ test "toolCallConformsToSchema: a value matching any anyOf branch conforms" {
 
 // ── DeepSeek-V4 native DSML tool calls ─────────────────────────────────
 
-/// Tests only: frees calls parsed with `testing.allocator`.
-pub fn freeParsedCalls(calls: []ParsedToolCall) void {
-    for (calls) |tc| {
-        testing.allocator.free(tc.name);
-        testing.allocator.free(tc.arguments);
-    }
-    testing.allocator.free(calls);
-}
-
 test "parseToolCalls dsml: canonical two-call block, string and JSON params" {
     const raw = "I'll check the weather.\n\n<｜DSML｜tool_calls>\n" ++
         "<｜DSML｜invoke name=\"get_weather\">\n" ++
@@ -2138,4 +2086,22 @@ test "parseToolCalls minicpm5: an UNCLOSED named opener in prose is not a call" 
     defer parsed.deinit();
     try testing.expectEqualStrings("ls", parsed.value.object.get("command").?.string);
     try testing.expect(parsed.value.object.get("cwd") == null);
+}
+
+test "parseHermesToolCall: the schema types a space-padded scalar, the call carries it as written" {
+    // A value is a string until the chokepoint types it: whitespace around a number or boolean carries no meaning
+    // there, so `<parameter=limit> 5 </parameter>` still ships JSON 5 for an integer param.
+    const allocator = testing.allocator;
+    const tools =
+        \\[{"type":"function","function":{"name":"ls","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"},"recursive":{"type":"boolean"}}}}}]
+    ;
+    const text = "<tool_call>\n<function=ls>\n<parameter=path>\n./src\n</parameter>\n" ++
+        "<parameter=limit> 5 </parameter>\n<parameter=recursive>\n true \n</parameter>\n" ++
+        "</function>\n</tool_call>";
+    const raw = (try parseToolCalls(allocator, text)).?;
+    defer freeParsedCalls(raw);
+    try testing.expectEqualStrings("{\"path\":\"./src\",\"limit\":\" 5 \",\"recursive\":\" true \"}", raw[0].arguments);
+    const typed = (try parseForRequest(allocator, text, tools, .{ .reading = .text, .allow_parallel = true, .autocorrect = true, .dialect = .function_tag })).?;
+    defer freeParsedCalls(typed);
+    try testing.expectEqualStrings("{\"path\":\"./src\",\"limit\":5,\"recursive\":true}", typed[0].arguments);
 }

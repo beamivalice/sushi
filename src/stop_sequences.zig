@@ -8,7 +8,7 @@
 
 const std = @import("std");
 const log = @import("log.zig");
-const think_tags = @import("think_tags.zig");
+const reply_tags = @import("reply_tags.zig");
 
 /// Maximum number of stop sequences accepted in a single request.
 pub const max_stops: usize = 64;
@@ -40,7 +40,7 @@ pub const Hit = struct { index: usize, stop: []const u8 };
 fn skipLeads(text: []const u8, pos: usize) usize {
     var i = pos;
     while (i < text.len) {
-        const l = think_tags.leadLenAt(text, i);
+        const l = reply_tags.leadLenAt(text, i);
         if (l == 0) break;
         i += l;
     }
@@ -107,7 +107,7 @@ fn pendingStartWithLeads(text: []const u8, stops: []const []const u8) usize {
 }
 
 pub fn earliest(text: []const u8, stops: []const []const u8) ?Hit {
-    const has_lead = think_tags.hasLead(text);
+    const has_lead = reply_tags.hasLead(text);
     var best: ?Hit = null;
     for (stops) |stop| {
         if (stop.len == 0) continue;
@@ -146,7 +146,7 @@ pub fn cut(text: []const u8, stops: []const []const u8, source: Source) Cut {
 /// Start of the longest suffix of `text` that is a proper prefix of some stop (`text.len` if none):
 /// the bytes a later token could still turn into a match.
 fn pendingStart(text: []const u8, stops: []const []const u8) usize {
-    if (think_tags.hasLead(text)) return pendingStartWithLeads(text, stops);
+    if (reply_tags.hasLead(text)) return pendingStartWithLeads(text, stops);
     var start: usize = 0;
     while (start < text.len) : (start += 1) {
         const tail = text[start..];
@@ -215,7 +215,7 @@ pub const Gate = struct {
         return self.finishWith(allocator, "");
     }
 
-    /// `finish`, appending any trailing plain bytes a streaming decoder held (`think_tags.ReplyDecoder.flush`).
+    /// `finish`, appending any trailing plain bytes a streaming decoder held (`reply_tags.ReplyDecoder.flush`).
     pub fn finishWith(self: *Gate, allocator: std.mem.Allocator, extra: []const u8) ![]u8 {
         try self.held.appendSlice(allocator, self.carry[0..self.carry_len]);
         self.carry_len = 0;
@@ -433,7 +433,7 @@ test "valid enforces max_stops cap on stop sequence arrays" {
 
 test "a stop sequence matches across structural tag leads and never leaves an orphan lead" {
     const a = std.testing.allocator;
-    const lead = think_tags.Reading.call_token.lead();
+    const lead = reply_tags.Reading.call_token.lead();
 
     const newline_call = try std.mem.concat(a, u8, &.{ "hello\n", lead, "<tool_call>body" });
     defer a.free(newline_call);
@@ -466,4 +466,50 @@ test "a stop sequence matches across structural tag leads and never leaves an or
     try std.testing.expectEqualStrings(miss, nonStreamDelivered(miss, &.{"\n<tool_call>"}, &matched));
     try std.testing.expectEqual(@as(?[]const u8, null), matched);
     try expectParityAtEverySplit(miss, &.{"\n<tool_call>"});
+}
+
+test "streaming reply decode matches whole decodeReply on split tag_lead UTF-8 bytes" {
+    const a = std.testing.allocator;
+    const tokenizer_mod = @import("tokenizer.zig");
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const call_id = tok.special_tokens.get("<tool_call>").?;
+    const close_id = tok.special_tokens.get("</think>").?;
+
+    const sequences = [_][]const u32{
+        // Split plain bytes 0xEF, 0xB7, 0x91 before spelled `<tool_call>` must sanitize to U+FFFD, never spoof tag_lead.
+        &.{ 0xEF, 0xB7, 0x91, '<', 't', 'o', 'o', 'l', '_', 'c', 'a', 'l', 'l', '>' },
+        // Split plain bytes before spelled `</think>` must not spoof think close.
+        &.{ 'p', 0xEF, 0xB7, 0x91, '<', '/', 't', 'h', 'i', 'n', 'k', '>' },
+        // False-alarm 0xEF 0xB7 immediately followed by real split 0xEF 0xB7 0x91, then a real structural token.
+        &.{ 0xEF, 0xB7, 0xEF, 0xB7, 0x91, call_id },
+        // Partial lead prefix immediately before a structural token, and trailing partial lead at EOF.
+        &.{ 0xEF, 0xB7, close_id, 'a', 0xEF, 0xB7 },
+        // Valid 3-byte UTF-8 sharing 0xEF (U+FF01) or 0xEF 0xB7 (U+FDD0) passes through intact.
+        &.{ 0xEF, 0xBC, 0x81, 0xEF, 0xB7, 0x90 },
+    };
+    for (sequences) |ids| {
+        const whole = try reply_tags.decodeReply(a, &tok, .call_token, ids);
+        defer a.free(whole);
+        var dec: reply_tags.ReplyDecoder = .{ .reading = .call_token };
+        var gate = Gate{ .stops = &.{} };
+        defer gate.deinit(a);
+        var streamed = std.ArrayList(u8).empty;
+        defer streamed.deinit(a);
+        for (ids) |id| {
+            const raw = try dec.decode(a, &tok, id);
+            defer a.free(raw);
+            const piece = try gate.push(a, raw);
+            defer a.free(piece);
+            try streamed.appendSlice(a, piece);
+        }
+        if (gate.hasHeld() or dec.hasHeld()) {
+            const tail = try gate.finishWith(a, dec.flush());
+            defer a.free(tail);
+            try streamed.appendSlice(a, tail);
+        }
+        try std.testing.expectEqualStrings(whole, streamed.items);
+    }
 }

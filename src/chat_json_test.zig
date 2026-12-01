@@ -3,7 +3,7 @@
 //! never compiles this file (the check below fails any build that does).
 const std = @import("std");
 const builtin = @import("builtin");
-const chat = @import("chat.zig");
+const json_text = @import("json_text.zig");
 const template_engine = @import("template/template.zig");
 const Value = template_engine.Value;
 
@@ -15,14 +15,14 @@ comptime {
 pub fn write(gpa: std.mem.Allocator, buf: *std.ArrayList(u8), v: anytype) !void {
     const T = @TypeOf(v);
     if (T == Value) return writeValue(gpa, buf, v);
-    if (T == []const u8) return chat.appendJsonString(gpa, buf, v);
-    if (T == template_engine.Str) return chat.appendJsonString(gpa, buf, v.bytes);
+    if (T == []const u8) return json_text.appendJsonString(gpa, buf, v);
+    if (T == template_engine.Str) return json_text.appendJsonString(gpa, buf, v.bytes);
     if (comptime (@typeInfo(T) == .@"struct" or @typeInfo(T) == .@"union") and @hasDecl(T, "templateText")) return buf.appendSlice(gpa, v.templateText());
     switch (@typeInfo(T)) {
         .bool => try buf.appendSlice(gpa, if (v) "true" else "false"),
         .int, .comptime_int => try buf.print(gpa, "{d}", .{v}),
         .optional => if (v) |x| try write(gpa, buf, x) else try buf.appendSlice(gpa, "null"),
-        .@"enum" => try chat.appendJsonString(gpa, buf, @tagName(v)),
+        .@"enum" => try json_text.appendJsonString(gpa, buf, @tagName(v)),
         .void => try buf.appendSlice(gpa, "null"),
         .pointer => |p| switch (p.size) {
             .one => try write(gpa, buf, v.*),
@@ -47,7 +47,7 @@ pub fn write(gpa: std.mem.Allocator, buf: *std.ArrayList(u8), v: anytype) !void 
                 if (!(@typeInfo(F) == .optional and field == null)) {
                     if (!first) try buf.append(gpa, ',');
                     first = false;
-                    try chat.appendJsonString(gpa, buf, name);
+                    try json_text.appendJsonString(gpa, buf, name);
                     try buf.append(gpa, ':');
                     try write(gpa, buf, field);
                 }
@@ -70,7 +70,7 @@ pub fn writeValue(gpa: std.mem.Allocator, buf: *std.ArrayList(u8), v: Value) !vo
             try buf.print(gpa, "{d}", .{f});
             if (std.mem.indexOfAny(u8, buf.items[start..], ".en") == null) try buf.appendSlice(gpa, ".0");
         },
-        .string, .markup => |s| try chat.appendJsonString(gpa, buf, s.bytes),
+        .string, .markup => |s| try json_text.appendJsonString(gpa, buf, s.bytes),
         .list => |l| {
             try buf.append(gpa, '[');
             for (l.items.items, 0..) |item, i| {

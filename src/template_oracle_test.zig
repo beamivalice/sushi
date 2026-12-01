@@ -12,6 +12,7 @@ const std = @import("std");
 const testing = std.testing;
 const zig_template = @import("template/template.zig");
 const chat = @import("chat.zig");
+const json_text = @import("json_text.zig");
 const arch_chat = @import("arch/chat.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const tool_calls_mod = @import("tool_calls.zig");
@@ -1085,7 +1086,7 @@ fn specialIds(a: std.mem.Allocator, ids: []const u32) ![]u32 {
 
 fn jsonText(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
     var buf = std.ArrayList(u8).empty;
-    try chat.appendJsonString(arena, &buf, s);
+    try json_text.appendJsonString(arena, &buf, s);
     return buf.items;
 }
 

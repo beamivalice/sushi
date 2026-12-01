@@ -1,20 +1,14 @@
 //! The one reading of a generation's tool-call text. Thoughts, calls and the spans of a call's values are read
-//! here once, by the served dialect's own value ends (`tool_calls.closerInsideValue`), so the open-call finder
+//! here once, by the served dialect's own value ends (`tool_syntax.closerValueEnd`), so the open-call finder
 //! and every think-tag pass agree on which text is structure and which is a call's payload.
 const std = @import("std");
-const think_tags = @import("think_tags.zig");
-const tool_calls = @import("tool_calls.zig");
-const BARE_INVOKE = tool_calls.BARE_INVOKE;
-const FUNCTION_CALLS_TAG = tool_calls.FUNCTION_CALLS_TAG;
-
-/// Bytes every reading search has covered on this thread (the tool-call reading and the think-tag passes beside it): a
-/// test holds the work of a whole reply to a multiple of its text, so a pass that rereads the text per call shows.
-pub threadlocal var work: usize = 0;
-
-/// Records that a reading search covered `n` bytes.
-pub fn charge(n: usize) void {
-    work +|= n;
-}
+const reply_tags = @import("reply_tags.zig");
+const tool_syntax = @import("tool_syntax.zig");
+const charge = reply_tags.charge;
+const Next = reply_tags.Next;
+const Spans = reply_tags.Spans;
+const BARE_INVOKE = tool_syntax.BARE_INVOKE;
+const FUNCTION_CALLS_TAG = tool_syntax.FUNCTION_CALLS_TAG;
 
 /// One call dialect: the openers that may start a call, the closers that end it, and for a dialect whose opener
 /// alone is prose, what the text from the opener on must hold for the parser to read a call there.
@@ -31,15 +25,15 @@ pub const Family = struct {
     /// parser declined is still markup, so the cut reads looser than a call does.
     cut_reads: ?*const fn (text: []const u8, at: usize, scan: *Scan) bool = null,
     /// How the dialect writes a parameter value: a closer spelled inside one is the value's text, not the call's close.
-    values: tool_calls.ValueSpans,
+    values: tool_syntax.ValueSpans,
     /// Holds calls of other families (`<｜DSML｜tool_calls>`, `<function_calls>`): they are read where they stand,
     /// and the container is a call of its own only when none follows.
     container: bool = false,
     /// A wrapper whose body is `<function=…>` is whole at the function's own close once the model ended the
     /// generation itself: the wrapper's close is optional then.
     body_closers: []const []const u8 = &.{},
-    /// The opener is one added token on the models that teach it (`think_tags.call_opener_tokens`): in the
-    /// `.call_token` reading it opens a call only behind the lead `think_tags.decodeReply` gives that token.
+    /// The opener is one added token on the models that teach it (`reply_tags.call_opener_tokens`): in the
+    /// `.call_token` reading it opens a call only behind the lead `reply_tags.decodeReply` gives that token.
     token_opener: bool = false,
 };
 
@@ -67,9 +61,9 @@ pub const families = [_]Family{
 
 /// How many bytes of a tag's lead stand before the opener of `f` at `at`, or null when the reading takes that opener
 /// only as the model's token and plain pieces spell this one.
-fn leadBefore(reading: think_tags.Reading, f: *const Family, text: []const u8, at: usize) ?usize {
+fn leadBefore(reading: reply_tags.Reading, f: *const Family, text: []const u8, at: usize) ?usize {
     if (reading != .call_token or !f.token_opener) return 0;
-    const lead = think_tags.leadLenBefore(text, at);
+    const lead = reply_tags.leadLenBefore(text, at);
     return if (lead > 0) lead else null;
 }
 
@@ -114,7 +108,7 @@ fn genericToolTagReadsAsCall(text: []const u8, at: usize, _: *Scan) bool {
 fn dsmlInvokeReadsAsCall(text: []const u8, at: usize, scan: *Scan) bool {
     const tail = text[at..];
     const gt = std.mem.indexOfScalar(u8, tail[0..@min(tail.len, 512)], '>') orelse return tail.len < 512;
-    if ((tool_calls.dsmlAttr(tail[0..gt], "name") orelse return false).len == 0) return false;
+    if ((tool_syntax.dsmlAttr(tail[0..gt], "name") orelse return false).len == 0) return false;
     const from = at + gt + 1;
     const next = earliestOf(scan.dsml_invoke.find(text, from), scan.dsml_invoke_spaced.find(text, from)) orelse return true;
     const own = text[from..next];
@@ -127,7 +121,7 @@ fn invokeReadsAsCall(text: []const u8, at: usize, _: *Scan) bool {
     const tail = text[at..];
     const after = BARE_INVOKE.invoke.len;
     if (tail.len <= after or !std.ascii.isWhitespace(tail[after])) return false;
-    const name = tool_calls.dsmlAttr(tail[after..@min(tail.len, after + 512)], "name") orelse return false;
+    const name = tool_syntax.dsmlAttr(tail[after..@min(tail.len, after + 512)], "name") orelse return false;
     if (name.len == 0) return false;
     const own = tail[after .. std.mem.indexOfPos(u8, tail, after, BARE_INVOKE.invoke) orelse tail.len];
     charge(own.len);
@@ -142,7 +136,7 @@ fn functionReadsAsCall(text: []const u8, at: usize, scan: *Scan) bool {
     if (text[after] == '=') return scan.parameter_eq.find(text, after) != null;
     if (!std.ascii.isWhitespace(text[after])) return false;
     const gt = scan.gt.find(text, after) orelse return false;
-    const name = tool_calls.miniCpm5AttrValue(text[after..gt], "name") orelse return false;
+    const name = tool_syntax.miniCpm5AttrValue(text[after..gt], "name") orelse return false;
     return name.len > 0 and (scan.param.find(text, gt + 1) != null or scan.function_close.find(text, gt + 1) != null);
 }
 
@@ -176,47 +170,6 @@ pub const Opener = struct {
     family: *const Family,
     /// Bytes of the token's lead before `at`: the markup starts there.
     lead: usize = 0,
-};
-
-/// The first place a needle stands at or after a byte, asked for rising bytes: an answer stays valid for every byte
-/// between the one asked and the place found (or, with none found, for every later byte up to where the search looked),
-/// so a needle is searched once however many candidates ask.
-pub const Next = struct {
-    needle: []const u8,
-    from: usize = 0,
-    at: ?usize = null,
-    /// With none found: the text up to here holds none from `from` on.
-    to: usize = 0,
-    known: bool = false,
-
-    pub fn find(self: *Next, text: []const u8, p: usize) ?usize {
-        return self.findBefore(text, p, text.len);
-    }
-
-    /// `find` that looks no further than `limit`: a caller that only wants an occurrence before it never pays for the
-    /// text beyond. An occurrence at or after `limit` may come back (a cached one), never a nearer one missed.
-    fn findBefore(self: *Next, text: []const u8, p: usize, limit: usize) ?usize {
-        const end = @min(limit, text.len);
-        var start = p;
-        if (self.known and p >= self.from) {
-            if (self.at) |at| {
-                if (at >= p) return at;
-            } else {
-                if (end <= self.to) return null;
-                start = @max(p, self.to -| (self.needle.len - 1));
-                const found = if (start < end) std.mem.indexOfPos(u8, text[0..end], start, self.needle) else null;
-                charge((found orelse end) -| start);
-                if (found != null) self.at = found else self.to = end;
-                return found;
-            }
-        }
-        self.from = p;
-        self.known = true;
-        self.at = if (start < end) std.mem.indexOfPos(u8, text[0..end], start, self.needle) else null;
-        self.to = end;
-        charge((self.at orelse end) -| p);
-        return self.at;
-    }
 };
 
 /// Every distinct closer spelling a family ends a call with.
@@ -271,9 +224,9 @@ pub const Scan = struct {
     /// than committing an irreversible cut before its next byte arrives.
     complete: bool = true,
     /// Which openers the text's reading takes (`leadBefore`).
-    reading: think_tags.Reading,
+    reading: reply_tags.Reading,
 
-    pub fn init(reading: think_tags.Reading) Scan {
+    pub fn init(reading: reply_tags.Reading) Scan {
         var scan: Scan = .{ .closers = undefined, .reading = reading };
         for (closer_spellings, 0..) |c, i| scan.closers[i] = .{ .needle = c };
         return scan;
@@ -288,91 +241,6 @@ pub const Scan = struct {
         return self.spans.read(text, at, true) == .inside;
     }
 };
-
-/// Where a byte stands against the inline code spans of its line.
-pub const Quote = enum {
-    outside,
-    inside,
-    /// A backtick no run has paired yet opens before the byte and the text may still grow: the next bytes decide.
-    unresolved,
-};
-
-/// The inline code spans of one text, asked for rising bytes and kept forward. Runs of one or two backticks pair up in
-/// order along the line (three or more are a fence and pair with nothing); a run no later run pairs with is a literal
-/// backtick and hides nothing, so a byte is inside a span only where the closing run follows on its line.
-pub const Spans = struct {
-    tick: Next = .{ .needle = "`" },
-    newline: Next = .{ .needle = "\n" },
-    /// Where the reading stands: the first byte after the last pair it settled, and the first pair at or after it.
-    cursor: usize = 0,
-    found: Found = .none,
-    found_known: bool = false,
-    started: bool = false,
-
-    const Found = union(enum) {
-        none,
-        /// An opening run with no closing run on the line yet.
-        stray: usize,
-        pair: Pair,
-    };
-
-    /// Where the byte at `at` stands. `complete`: no bytes follow the text; otherwise they may, so a byte after an
-    /// opening run that no closing run follows on the text so far is `.unresolved`, never judged on bytes to come. A
-    /// text that grows needs a new `Spans` for each look.
-    pub fn read(self: *Spans, text: []const u8, at: usize, complete: bool) Quote {
-        if (!self.started or at < self.cursor) {
-            self.cursor = if (std.mem.lastIndexOfScalar(u8, text[0..at], '\n')) |nl| nl + 1 else 0;
-            charge(at - self.cursor);
-            self.found_known = false;
-            self.started = true;
-        }
-        while (true) {
-            const eol = self.newline.find(text, self.cursor) orelse text.len;
-            if (eol < at) {
-                self.cursor = eol + 1;
-                self.found_known = false;
-                continue;
-            }
-            if (!self.found_known) {
-                self.found = self.findPair(text, eol);
-                self.found_known = true;
-            }
-            const open_line = !complete and eol == text.len;
-            switch (self.found) {
-                .none => return .outside,
-                .stray => |open| return if (open_line and at > open) .unresolved else .outside,
-                .pair => |p| {
-                    if (at < p.open) return .outside;
-                    // A closing run at the end of the text may still grow into a fence.
-                    if (at < p.close) return if (open_line and p.end == text.len) .unresolved else .inside;
-                    self.cursor = p.end;
-                    self.found_known = false;
-                },
-            }
-        }
-    }
-
-    fn findPair(self: *Spans, text: []const u8, eol: usize) Found {
-        const open = self.tickRun(text, self.cursor, eol) orelse return .none;
-        const close = self.tickRun(text, open.at + open.len, eol) orelse return .{ .stray = open.at };
-        return .{ .pair = .{ .open = open.at, .close = close.at, .end = close.at + close.len } };
-    }
-
-    /// The first run of one or two backticks in `[from, eol)`.
-    fn tickRun(self: *Spans, text: []const u8, from: usize, eol: usize) ?struct { at: usize, len: usize } {
-        var p = from;
-        while (self.tick.find(text, p)) |t| {
-            if (t >= eol) return null;
-            var len: usize = 1;
-            while (t + len < text.len and text[t + len] == '`') len += 1;
-            if (len < 3) return .{ .at = t, .len = len };
-            p = t + len;
-        }
-        return null;
-    }
-};
-
-const Pair = struct { open: usize, close: usize, end: usize };
 
 /// The first call opener at or after `from`.
 pub fn nextOpener(text: []const u8, from: usize, scan: *Scan) ?Opener {
@@ -434,7 +302,7 @@ fn argKeysBody(text: []const u8, at: usize) ?usize {
 
 /// `<tool_call>NAME<arg_key` at `q`: a call that carries an argument.
 fn opensArgKeyCall(text: []const u8, q: usize) bool {
-    var i = q + (think_tags.callTagLenAt(text[q..], "<tool_call") orelse return false);
+    var i = q + (reply_tags.callTagLenAt(text[q..], "<tool_call") orelse return false);
     i = skipSpace(text, i);
     const name_at = i;
     while (i < text.len and (std.ascii.isAlphanumeric(text[i]) or text[i] == '_' or text[i] == '-' or text[i] == '.')) i += 1;
@@ -466,7 +334,7 @@ fn firstEnd(f: *const Family, text: []const u8, at: usize, closer: []const u8, b
         p = c + 1;
         if (c >= inside_until) {
             charge(c - at);
-            inside_until = tool_calls.closerValueEnd(scan.reading, f.values, text, at, c) orelse return .{ .at = c + closer.len };
+            inside_until = tool_syntax.closerValueEnd(scan.reading, f.values, text, at, c) orelse return .{ .at = c + closer.len };
             charge(@min(inside_until, text.len) -| c);
         }
         if (exact) {
@@ -496,7 +364,7 @@ fn valueQuotesAreExact(f: *const Family, text: []const u8, at: usize) bool {
 fn nextCallAfterClosers(f: *const Family, text: []const u8, from: usize, scan: *Scan) ?usize {
     var p = skipSpace(text, from);
     while (closerAt(f, text, p)) |c| p = skipSpace(text, p + c.len);
-    const at = p + think_tags.leadLenAt(text, p);
+    const at = p + reply_tags.leadLenAt(text, p);
     for (&families) |*g| {
         if (g.values != f.values) continue;
         if (scan.reading == .call_token and f.token_opener and !g.token_opener) continue;
@@ -539,6 +407,25 @@ pub const Call = struct {
     family: *const Family,
 };
 
+pub const ThinkOpen = struct { pos: usize, after: usize, is_think_style: bool };
+
+/// Earliest think/thought opener at or after `from` (either tag family).
+pub fn nextThinkOpen(reading: reply_tags.Reading, text: []const u8, from: usize) ?ThinkOpen {
+    var tags: reply_tags.Tags = .{ .reading = reading };
+    return nextThinkOpenIn(&tags, text, from);
+}
+
+/// `nextThinkOpen` over the searches `tags` keeps for this text.
+pub fn nextThinkOpenIn(tags: *reply_tags.Tags, text: []const u8, from: usize) ?ThinkOpen {
+    const chan = if (firstOutsideCalls(text, from, true, tags, .channel_thought)) |c| c.pos else null;
+    const think = firstOutsideCalls(text, from, true, tags, .think_open);
+    if (chan == null and think == null) return null;
+    if (think == null or (chan != null and chan.? < think.?.pos)) {
+        return .{ .pos = chan.?, .after = chan.? + "<|channel>thought".len, .is_think_style = false };
+    }
+    return .{ .pos = think.?.pos, .after = think.?.pos + think.?.len, .is_think_style = true };
+}
+
 /// The calls of a text, in order, outside every thought that closed. A thought still open at the end of the text
 /// holds calls as the rest of the text does; the one the prompt opened ends at its first close.
 pub const Reader = struct {
@@ -547,18 +434,18 @@ pub const Reader = struct {
     started: bool = false,
     model_ended: bool,
     scan: Scan,
-    tags: think_tags.Tags,
+    tags: reply_tags.Tags,
     /// The first thought opener at or after `think_from`, asked once and kept while the reading stands between the two.
-    think: ?think_tags.ThinkOpen = null,
+    think: ?ThinkOpen = null,
     think_from: usize = 0,
     think_known: bool = false,
 
-    pub fn init(reading: think_tags.Reading, text: []const u8, model_ended: bool) Reader {
+    pub fn init(reading: reply_tags.Reading, text: []const u8, model_ended: bool) Reader {
         return .{ .text = text, .model_ended = model_ended, .scan = Scan.init(reading), .tags = .{ .reading = reading } };
     }
 
     /// `init` for a text that starts inside a thought the prompt opened when `opened`.
-    pub fn initIn(reading: think_tags.Reading, opened: bool, text: []const u8, model_ended: bool) Reader {
+    pub fn initIn(reading: reply_tags.Reading, opened: bool, text: []const u8, model_ended: bool) Reader {
         var r = init(reading, text, model_ended);
         r.tags.opened = opened;
         return r;
@@ -575,10 +462,10 @@ pub const Reader = struct {
 
     /// The first thought opener at or after the reading's place that no call spans. A thought is found once for the calls
     /// the reading steps over on its way to it, never once per call.
-    fn thinkOpen(self: *Reader) ?think_tags.ThinkOpen {
+    fn thinkOpen(self: *Reader) ?ThinkOpen {
         const stale = !self.think_known or self.pos < self.think_from or (if (self.think) |t| self.pos > t.pos else false);
         if (stale) {
-            self.think = think_tags.nextThinkOpenIn(&self.tags, self.text, self.pos);
+            self.think = nextThinkOpenIn(&self.tags, self.text, self.pos);
             self.think_from = self.pos;
             self.think_known = true;
         }
@@ -644,7 +531,7 @@ fn nextCall(text: []const u8, from: usize, model_ended: bool, scan: *Scan) ?Call
 }
 
 /// Where the call the text leaves open starts: the first call that has no end. Null when the text stops outside one.
-pub fn openCallStart(reading: think_tags.Reading, text: []const u8, model_ended: bool) ?usize {
+pub fn openCallStart(reading: reply_tags.Reading, text: []const u8, model_ended: bool) ?usize {
     var reader = Reader.init(reading, text, model_ended);
     while (reader.next()) |c| if (c.end == null) return c.start;
     return null;
@@ -654,7 +541,7 @@ pub fn openCallStart(reading: think_tags.Reading, text: []const u8, model_ended:
 pub const Defect = struct { start: usize, end: usize };
 
 /// The unfinished calls of the text, in order: the parser reads the text without them and the reply names the first.
-pub fn defects(reading: think_tags.Reading, opened: bool, allocator: std.mem.Allocator, text: []const u8, model_ended: bool) ![]Defect {
+pub fn defects(reading: reply_tags.Reading, opened: bool, allocator: std.mem.Allocator, text: []const u8, model_ended: bool) ![]Defect {
     var out = std.ArrayList(Defect).empty;
     errdefer out.deinit(allocator);
     var reader = Reader.initIn(reading, opened, text, model_ended);
@@ -669,15 +556,15 @@ const Style = enum { any, think, channel };
 
 /// The first `tag` at or after `from` that no call's value holds: a think or channel tag inside a call is the call's
 /// payload, wherever its closer stands.
-pub fn outsideCalls(reading: think_tags.Reading, opened: bool, text: []const u8, from: usize, tag: think_tags.Tag) ?think_tags.TagAt {
-    var tags: think_tags.Tags = .{ .reading = reading, .opened = opened };
+pub fn outsideCalls(reading: reply_tags.Reading, opened: bool, text: []const u8, from: usize, tag: reply_tags.Tag) ?reply_tags.TagAt {
+    var tags: reply_tags.Tags = .{ .reading = reading, .opened = opened };
     return firstOutsideCalls(text, from, true, &tags, tag);
 }
 
 /// A thought's close at or after `from` that no call spans: a call that opens before it and ends after it holds it
 /// as payload, and so does a call the text stops inside unless a thought is open where it starts: that thought's text may
 /// mention an opener.
-fn thoughtClose(text: []const u8, from: usize, model_ended: bool, style: Style, tags: *think_tags.Tags) ?think_tags.TagAt {
+fn thoughtClose(text: []const u8, from: usize, model_ended: bool, style: Style, tags: *reply_tags.Tags) ?reply_tags.TagAt {
     const think = if (style == .channel) null else firstOutsideCalls(text, from, model_ended, tags, .think_close);
     const channel = if (style == .think) null else firstOutsideCalls(text, from, model_ended, tags, .channel_close);
     const t = think orelse return channel;
@@ -687,7 +574,7 @@ fn thoughtClose(text: []const u8, from: usize, model_ended: bool, style: Style, 
 
 /// The first `tag` of `tags` (the searches of this one text) at or after `from` that no call spans: a call that opens
 /// before it and ends after it holds it as payload.
-pub fn firstOutsideCalls(text: []const u8, from: usize, model_ended: bool, tags: *think_tags.Tags, tag: think_tags.Tag) ?think_tags.TagAt {
+pub fn firstOutsideCalls(text: []const u8, from: usize, model_ended: bool, tags: *reply_tags.Tags, tag: reply_tags.Tag) ?reply_tags.TagAt {
     var i = from;
     var q = from;
     var scan = Scan.init(tags.reading);
@@ -719,13 +606,13 @@ pub fn firstOutsideCalls(text: []const u8, from: usize, model_ended: bool, tags:
 }
 
 /// Whether a thought has opened and not closed by `at`, by the tags alone; `opened`: the text starts inside one.
-fn thoughtOpenAt(reading: think_tags.Reading, opened: bool, text: []const u8, at: usize) bool {
+fn thoughtOpenAt(reading: reply_tags.Reading, opened: bool, text: []const u8, at: usize) bool {
     // In `.text`, include the rest of `at`'s line so inline code spans closing after `at` still quote earlier tags.
     const scope = if (reading == .text) text[0 .. std.mem.indexOfScalarPos(u8, text, at, '\n') orelse text.len] else text[0..at];
-    var tags: think_tags.Tags = .{ .reading = reading };
+    var tags: reply_tags.Tags = .{ .reading = reading };
     var open: ?usize = null;
     var close: ?usize = null;
-    inline for (.{ .{ think_tags.Tag.think_open, think_tags.Tag.think_close }, .{ think_tags.Tag.channel_thought, think_tags.Tag.channel_close } }) |kind| {
+    inline for (.{ .{ reply_tags.Tag.think_open, reply_tags.Tag.think_close }, .{ reply_tags.Tag.channel_thought, reply_tags.Tag.channel_close } }) |kind| {
         var p: usize = 0;
         while (tags.find(kind[0], scope, p)) |t| : (p = t.pos + t.len) {
             if (t.pos >= at) break;
@@ -744,16 +631,16 @@ fn thoughtOpenAt(reading: think_tags.Reading, opened: bool, text: []const u8, at
 
 /// Where the thought the text starts with ends (just past its close): a close before any opener is the template-opened
 /// thought's.
-fn leadingThoughtEnd(text: []const u8, model_ended: bool, tags: *think_tags.Tags) ?usize {
+fn leadingThoughtEnd(text: []const u8, model_ended: bool, tags: *reply_tags.Tags) ?usize {
     const c = thoughtClose(text, 0, model_ended, .any, tags) orelse return null;
-    if (think_tags.nextThinkOpenIn(tags, text, 0)) |o| if (o.pos < c.pos) return null;
+    if (nextThinkOpenIn(tags, text, 0)) |o| if (o.pos < c.pos) return null;
     return c.pos + c.len;
 }
 
 /// `text` with every call the reading finds that `keep` does not accept blanked to spaces (the bytes keep their
 /// places), or null when nothing is blanked: a family's parser then reads only its own calls, and a value that spells
 /// another family's markup never decides the call. The caller frees the copy.
-pub fn maskedExcept(reading: think_tags.Reading, allocator: std.mem.Allocator, text: []const u8, keep: *const fn (text: []const u8, call: Call) bool) !?[]u8 {
+pub fn maskedExcept(reading: reply_tags.Reading, allocator: std.mem.Allocator, text: []const u8, keep: *const fn (text: []const u8, call: Call) bool) !?[]u8 {
     var out: ?[]u8 = null;
     errdefer if (out) |o| allocator.free(o);
     var reader = Reader.init(reading, text, true);
@@ -784,16 +671,16 @@ pub const lone_markup = [_][]const u8{ "<｜DSML｜", "</｜DSML｜" };
 
 /// Where unparsed call markup starts in `text`: the first call opener of any family the reading takes (one whose opener
 /// alone is prose counts where its own reading holds, a wrapper's opener always) or DSML markup; null with none.
-pub fn markupStart(reading: think_tags.Reading, text: []const u8) ?usize {
+pub fn markupStart(reading: reply_tags.Reading, text: []const u8) ?usize {
     return markupStartIn(reading, text, true);
 }
 
 /// Like `markupStart` for an in-flight stream buffer where more bytes may still decide a trailing opener.
-pub fn markupStartStreaming(reading: think_tags.Reading, text: []const u8) ?usize {
+pub fn markupStartStreaming(reading: reply_tags.Reading, text: []const u8) ?usize {
     return markupStartIn(reading, text, false);
 }
 
-fn markupStartIn(reading: think_tags.Reading, text: []const u8, complete: bool) ?usize {
+fn markupStartIn(reading: reply_tags.Reading, text: []const u8, complete: bool) ?usize {
     var scan = Scan.init(reading);
     scan.strict = false;
     scan.complete = complete;
@@ -804,7 +691,7 @@ fn markupStartIn(reading: think_tags.Reading, text: []const u8, complete: bool) 
     return cut;
 }
 
-fn isOwnOpener(reading: think_tags.Reading, o: Opener) bool {
+fn isOwnOpener(reading: reply_tags.Reading, o: Opener) bool {
     return switch (reading) {
         .text, .token => true,
         .call_token => o.lead > 0,
@@ -823,7 +710,7 @@ fn isThoughtContainer(text: []const u8, o: Opener) bool {
 }
 
 /// First `</tool_calls:opensource>` outside any argument value after the wrapper at `at`.
-fn opensourceContainerEnd(reading: think_tags.Reading, text: []const u8, at: usize) ?usize {
+fn opensourceContainerEnd(reading: reply_tags.Reading, text: []const u8, at: usize) ?usize {
     const closer = "</tool_calls:opensource>";
     var p = at + "<tool_calls:opensource>".len;
     var inside_until: usize = 0;
@@ -831,7 +718,7 @@ fn opensourceContainerEnd(reading: think_tags.Reading, text: []const u8, at: usi
         charge(c -| p);
         p = c + 1;
         if (c >= inside_until) {
-            inside_until = tool_calls.closerValueEnd(reading, .wrapper, text, at, c) orelse return c + closer.len;
+            inside_until = tool_syntax.closerValueEnd(reading, .wrapper, text, at, c) orelse return c + closer.len;
             charge(@min(inside_until, text.len) -| c);
         }
         p = @max(p, @min(inside_until, text.len));
@@ -840,7 +727,7 @@ fn opensourceContainerEnd(reading: think_tags.Reading, text: []const u8, at: usi
 }
 
 /// Whether `body` immediately opens a complete (`!c.lost`) non-container own call.
-fn immediateOwnCallComplete(reading: think_tags.Reading, text: []const u8, body: usize) bool {
+fn immediateOwnCallComplete(reading: reply_tags.Reading, text: []const u8, body: usize) bool {
     var scan = Scan.init(reading);
     const inner = nextOpener(text, body, &scan) orelse return false;
     if (inner.at - inner.lead != body or isThoughtContainer(text, inner) or !isOwnOpener(reading, inner)) return false;
@@ -853,7 +740,7 @@ fn immediateOwnCallComplete(reading: think_tags.Reading, text: []const u8, body:
 /// Whether `slice`, the body of a closed `own` container of `container`, holds at least one complete non-container call
 /// of the model's own dialect; returns `.nested` if another opener of `container` appears first (an earlier mention
 /// matched a later container's closer).
-fn scanContainerForOwnCall(reading: think_tags.Reading, container: *const Family, slice: []const u8) ContainerScan {
+fn scanContainerForOwnCall(reading: reply_tags.Reading, container: *const Family, slice: []const u8) ContainerScan {
     var scan = Scan.init(reading);
     var pos: usize = 0;
     while (nextOpener(slice, pos, &scan)) |o| {
@@ -879,7 +766,7 @@ fn scanContainerForOwnCall(reading: think_tags.Reading, container: *const Family
 /// is markup (behind its lead in `.call_token`, a DSML call in `.dsml`; a container cuts only when it closes around at
 /// least one complete non-container own call), so an opener the thought quotes, an empty/unfinished container, an
 /// example call of another dialect and a call the thought never finished are its text.
-pub fn closedThoughtMarkupStart(reading: think_tags.Reading, thought: []const u8) ?usize {
+pub fn closedThoughtMarkupStart(reading: reply_tags.Reading, thought: []const u8) ?usize {
     if (reading == .text) return markupStart(reading, thought);
     var scan = Scan.init(reading);
     var pos: usize = 0;
@@ -938,7 +825,7 @@ pub fn attributeName(text: []const u8, start: usize) ?[]const u8 {
     const tail = text[start..];
     const gt = std.mem.indexOfScalar(u8, tail[0..@min(tail.len, 512)], '>') orelse return null;
     const attrs_at = std.mem.indexOfAny(u8, tail[0..gt], " \t\n") orelse return null;
-    const name = tool_calls.miniCpm5AttrValue(tail[attrs_at..gt], "name") orelse return null;
+    const name = tool_syntax.miniCpm5AttrValue(tail[attrs_at..gt], "name") orelse return null;
     if (name.len == 0 or std.mem.indexOfAny(u8, name, "<>\r\n") != null) return null;
     return name;
 }

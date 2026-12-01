@@ -1,5 +1,5 @@
-//! Reading a request: the model id out of a raw body or query, the sampling and budget fields, the cache key, the
-//! content parts and the tool definitions. Pure functions of the bytes, so the host tier tests them.
+//! Reading a request: query parameters, sampling and budget fields, cache key,
+//! content parts and tool definitions. Pure functions of the bytes, so the host tier tests them.
 const chat_mod = @import("chat.zig");
 const log = @import("log.zig");
 const std = @import("std");
@@ -8,80 +8,6 @@ const jsonEscape = @import("http.zig").jsonEscape;
 const trunk = @import("trunk.zig");
 const json_schema = @import("json_schema.zig");
 const testing = std.testing;
-
-/// The top-level `"model"` string of a JSON object body, as a borrowed raw slice (escapes undecoded); null when the
-/// key is missing, not a string, or the body is not a well-formed object up to that key. Nested objects, arrays and
-/// string values that spell "model" are skipped, never read. The handler's full parse rejects a malformed body later.
-pub fn parseModelFromBody(body: []const u8) ?[]const u8 {
-    var pos = skipSpace(body, 0);
-    if (pos >= body.len or body[pos] != '{') return null;
-    pos = skipSpace(body, pos + 1);
-    while (pos < body.len and body[pos] != '}') {
-        const key_end = skipString(body, pos) orelse return null;
-        const key = body[pos + 1 .. key_end - 1];
-        pos = skipSpace(body, key_end);
-        if (pos >= body.len or body[pos] != ':') return null;
-        pos = skipSpace(body, pos + 1);
-        if (std.mem.eql(u8, key, "model")) {
-            // A string or nothing: null and absence mean the default, and a value of another type is refused by
-            // `request_fields` before any handler reads the body.
-            if (pos >= body.len or body[pos] != '"') return null;
-            const end = skipString(body, pos) orelse return null;
-            return body[pos + 1 .. end - 1];
-        }
-        pos = skipSpace(body, skipValue(body, pos) orelse return null);
-        if (pos < body.len and body[pos] == ',') pos = skipSpace(body, pos + 1) else break;
-    }
-    return null;
-}
-
-fn skipSpace(body: []const u8, from: usize) usize {
-    var pos = from;
-    while (pos < body.len and std.ascii.isWhitespace(body[pos])) pos += 1;
-    return pos;
-}
-
-/// The index after the string that opens at `body[from]`, or null when it is not one or never closes.
-fn skipString(body: []const u8, from: usize) ?usize {
-    if (from >= body.len or body[from] != '"') return null;
-    var pos = from + 1;
-    while (pos < body.len) : (pos += 1) {
-        switch (body[pos]) {
-            '\\' => pos += 1,
-            '"' => return pos + 1,
-            else => {},
-        }
-    }
-    return null;
-}
-
-/// The index after the JSON value that starts at `body[from]`; a scalar ends at the next structural byte.
-fn skipValue(body: []const u8, from: usize) ?usize {
-    if (from >= body.len) return null;
-    var depth: usize = 0;
-    var pos = from;
-    while (pos < body.len) {
-        switch (body[pos]) {
-            '"' => pos = skipString(body, pos) orelse return null,
-            '{', '[' => {
-                depth += 1;
-                pos += 1;
-            },
-            '}', ']' => {
-                if (depth == 0) return pos;
-                depth -= 1;
-                pos += 1;
-            },
-            ',' => {
-                if (depth == 0) return pos;
-                pos += 1;
-            },
-            else => pos += 1,
-        }
-        if (depth == 0 and pos > from and (body[from] == '{' or body[from] == '[' or body[from] == '"')) return pos;
-    }
-    return if (depth == 0) pos else null;
-}
 
 /// `?model=<id>` for bodiless GETs (`/props`), percent-decoded into `buf`.
 pub fn queryModel(buf: []u8, raw_path: []const u8) ?[]const u8 {
@@ -623,37 +549,6 @@ test "strictSchemaFault refuses a strict schema the grammar cannot enforce or to
     }
 }
 
-/// Collapse JSON's optional `\/` escape to `/`. Swift's JSONSerialization
-/// (and PHP's json_encode) escape every slash, and a model id is read out of
-/// the RAW body, so `org\/name` would miss the registry. Returns the input
-/// verbatim (zero-copy) when there is nothing to collapse or the scratch
-/// buffer is too small.
-pub fn unescapeJsonSlashes(buf: []u8, s: []const u8) []const u8 {
-    if (std.mem.indexOf(u8, s, "\\/") == null or s.len > buf.len) return s;
-    var n: usize = 0;
-    var i: usize = 0;
-    while (i < s.len) : (i += 1) {
-        if (s[i] == '\\' and i + 1 < s.len and s[i + 1] == '/') continue;
-        buf[n] = s[i];
-        n += 1;
-    }
-    return buf[0..n];
-}
-
-test "JSON-escaped slashes in a model id canonicalize (Swift clients send org\\/name)" {
-    const t = std.testing;
-    var buf: [256]u8 = undefined;
-    try t.expectEqualStrings("ddalcu/gemma-e2b", unescapeJsonSlashes(&buf, "ddalcu\\/gemma-e2b"));
-    // No escapes → the INPUT slice comes back verbatim (zero-copy).
-    const plain = "ddalcu/gemma-e2b";
-    try t.expect(unescapeJsonSlashes(&buf, plain).ptr == plain.ptr);
-    // Only the two-byte sequence `\/` collapses; other backslashes survive.
-    try t.expectEqualStrings("a\\b/c", unescapeJsonSlashes(&buf, "a\\b\\/c"));
-    // Oversized input degrades to verbatim rather than truncating.
-    var tiny: [4]u8 = undefined;
-    try t.expectEqualStrings("x\\/y", unescapeJsonSlashes(tiny[0..2], "x\\/y"));
-}
-
 /// Wave 1.A — parse the optional per-request `kv_quant` body field. Accepts
 /// the string forms `"off"`, `"0"`, `"4"`, `"6"`, `"8"` and the integer forms `0`,
 /// `4`, `6`, `8`. Returns null when the field is absent or unrecognized (the
@@ -816,43 +711,6 @@ test "messageReasoningFromObj: reasoning_content round-trip, reasoning fallback,
             try t.expectEqualStrings(w, got.?);
         } else {
             try t.expect(got == null);
-        }
-    }
-}
-
-test "the model id is the key, not a value spelled \"model\"" {
-    try testing.expectEqualStrings("a/b", parseModelFromBody("{\"model\":\"a/b\",\"messages\":[]}").?);
-    try testing.expectEqualStrings("m", parseModelFromBody("{\"role\":\"model\", \"model\" :\n \"m\"}").?);
-    try testing.expect(parseModelFromBody("{\"model\":null}") == null);
-    try testing.expect(parseModelFromBody("{\"messages\":[]}") == null);
-}
-
-test "the model id is read from the top-level key only, whatever nests or spells \"model\"" {
-    const cases = [_]struct { body: []const u8, want: ?[]const u8 }{
-        .{ .body = "{\"metadata\":{\"model\":\"X\"},\"messages\":[]}", .want = null },
-        .{ .body = "{\"model\":\"top\",\"metadata\":{\"model\":\"X\"}}", .want = "top" },
-        .{ .body = "{\"metadata\":{\"model\":\"X\"},\"model\":\"top\"}", .want = "top" },
-        .{ .body = "{\"messages\":[{\"model\":\"X\"}]}", .want = null },
-        .{ .body = "{\"messages\":[{\"model\":\"X\"}],\"model\":\"top\"}", .want = "top" },
-        .{ .body = "{\"tools\":[{\"parameters\":{\"properties\":{\"model\":{\"type\":\"string\"}}}}]}", .want = null },
-        .{ .body = "{\"messages\":[{\"content\":\"{\\\"model\\\":\\\"X\\\"}\"}]}", .want = null },
-        .{ .body = "{\"content\":\"a, \\\"model\\\": \\\"X\\\"\",\"model\":\"top\"}", .want = "top" },
-        .{ .body = "{\"a\":\"}\",\"model\":\"top\"}", .want = "top" },
-        .{ .body = "{\"a\":\"\\\\\",\"model\":\"top\"}", .want = "top" },
-        .{ .body = "{\"model\":{\"model\":\"X\"}}", .want = null },
-        .{ .body = "[{\"model\":\"X\"}]", .want = null },
-        .{ .body = "{\"stream\":true,\"n\":-1.5e3,\"x\":null,\"model\":\"top\"}", .want = "top" },
-        .{ .body = " {\n \"a\" : [1, [2, \"]\"]] ,\n \"model\" : \"top\" }", .want = "top" },
-        .{ .body = "{\"a\":{\"b\":[{}]},\"model\":\"a\\\"b\"}", .want = "a\\\"b" },
-        .{ .body = "{\"a\":{\"model\":\"X\"", .want = null },
-        .{ .body = "{\"a\":", .want = null },
-        .{ .body = "", .want = null },
-    };
-    for (cases) |c| {
-        const got = parseModelFromBody(c.body);
-        if (c.want) |w| try testing.expectEqualStrings(w, got orelse return error.TestExpectedModel) else if (got) |g| {
-            std.debug.print("{s} -> {s}\n", .{ c.body, g });
-            return error.TestUnexpectedModel;
         }
     }
 }

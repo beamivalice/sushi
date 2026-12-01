@@ -8,8 +8,6 @@ std-xxhash3 src/xxh3.zig:- the short inputs (240 bytes and under) and the tests'
 scope-state src/dsv41/dsv41_pipelines.zig:init a test fixture's load, in a file that is not a test file: it turns the engine on for its tests' span
 template-superlinear-std src/template/template.zig:expectLimit a test helper: finds the expected words in a diagnostic
 template-superlinear-std src/template/template.zig:expectFinderAgrees a test helper: std.mem is the oracle the finder must agree with
-json-unchecked-shape src/anthropic.zig:handleAnthropicMessages parseAnthropicBody answers 400 to a body that is not an object
-json-unchecked-shape src/anthropic.zig:handleAnthropicCountTokens parseAnthropicBody answers 400 to a body that is not an object
 json-unchecked-shape src/completions.zig:completeIds parses the object literal it formats one line above
 json-unchecked-shape src/opencode_persist.zig:merged `generated` is sushi's own provider config, of a fixed shape
 json-unchecked-shape src/server.zig:handleChatCompletions parseReasoningEffort refuses only a string reasoning_effort

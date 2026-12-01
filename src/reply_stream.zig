@@ -4,10 +4,12 @@
 const std = @import("std");
 const tokenizer_mod = @import("tokenizer.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
+const reply_tags = @import("reply_tags.zig");
+const tool_syntax = @import("tool_syntax.zig");
+const tool_reading = @import("tool_reading.zig");
 const think_tags = @import("think_tags.zig");
 const reply_mod = @import("reply.zig");
 const tool_progress = @import("tool_progress.zig");
-const tool_calls_mod = @import("tool_calls.zig");
 const rp_mod = @import("reasoning_protocol.zig");
 const log = @import("log.zig");
 
@@ -25,7 +27,7 @@ pub const Event = union(enum) {
 };
 
 pub const Config = struct {
-    reading: think_tags.Reading,
+    reading: reply_tags.Reading,
     prompt_opened_think: bool,
     enable_thinking: bool = false,
     surface_budget: i32 = -1,
@@ -34,7 +36,7 @@ pub const Config = struct {
     live_tool_gate: bool = true,
     tools_json: ?[]const u8 = null,
     allow_parallel_tools: bool = true,
-    dialect: ?tool_calls_mod.Dialect = null,
+    dialect: ?tool_syntax.Dialect = null,
     tool_progress_policy: tool_progress.Policy = .{},
     stop_sequences: []const []const u8 = &.{},
     capture_raw_text: bool = false,
@@ -251,7 +253,7 @@ pub const ReplyStream = struct {
                     ));
                     const tail = rest[0..self.thought_mark.final(self.cfg.reading, rest)];
                     const unresolved_over_budget = !self.skipped_think_open and
-                        think_tags.thinkOpenLenAt(self.cfg.reading, self.think_buf.items) == null and
+                        reply_tags.thinkOpenLenAt(self.cfg.reading, self.think_buf.items) == null and
                         self.think_tokens + self.pending_open_tokens > self.cfg.surface_budget;
                     if (!self.budget_exhausted and self.cfg.surface_budget >= 0 and
                         (self.cfg.surface_budget == 0 or unresolved_over_budget))
@@ -390,7 +392,7 @@ pub const ReplyStream = struct {
             self.content.endPart();
             try self.emitContentDeliver(allocator, post_split.content);
             try self.emitContentRaw(allocator, try self.content.finish(allocator, self.join.closed));
-        } else if (think_split.reasoning_content != null or think_tags.nextThinkOpen(self.cfg.reading, flush_src, 0) != null or opened) {
+        } else if (think_split.reasoning_content != null or tool_reading.nextThinkOpen(self.cfg.reading, flush_src, 0) != null or opened) {
             if (think_split.content.len > ctx.pad_len) {
                 const pre_content = if (!self.content.lead and flush_norm == null)
                     flush_src[ctx.pad_len .. (@intFromPtr(think_split.content.ptr) - @intFromPtr(flush_src.ptr)) + think_split.content.len]
@@ -624,7 +626,7 @@ pub const ReplyStream = struct {
 
         var stripped_opener = false;
         if (!self.skipped_think_open and (reply_over or self.think_buf.items.len >= self.cfg.reading.open().len or !think_tags.thinkOpenerPossible(self.cfg.reading, self.think_buf.items))) {
-            if (think_tags.thinkOpenLenAt(self.cfg.reading, self.think_buf.items)) |olen| {
+            if (reply_tags.thinkOpenLenAt(self.cfg.reading, self.think_buf.items)) |olen| {
                 var skip: usize = olen;
                 while (skip < self.think_buf.items.len and self.think_buf.items[skip] == '\n') skip += 1;
                 self.consumeThinkPrefix(skip);
@@ -769,10 +771,10 @@ pub const ReplyStream = struct {
         }
     }
 
-    fn hasPostThoughtProse(reading: think_tags.Reading, text: []const u8, opened: bool) bool {
+    fn hasPostThoughtProse(reading: reply_tags.Reading, text: []const u8, opened: bool) bool {
         const end = think_tags.lastClosedThoughtEnd(reading, text, opened) orelse return false;
         const tail = text[end..];
-        if (think_tags.nextThinkOpen(reading, tail, 0) != null) return false;
+        if (tool_reading.nextThinkOpen(reading, tail, 0) != null) return false;
         const cleaned = think_tags.trimLeakedToolMarkup(reading, think_tags.trimTrailingThinkClosers(reading, std.mem.trim(u8, tail, " \t\r\n")));
         return cleaned.len > 0;
     }
@@ -817,7 +819,7 @@ pub const ReplyStream = struct {
         return full_src[0..off];
     }
 
-    fn leadingThinkContentTrimLen(reading: think_tags.Reading, text: []const u8) usize {
+    fn leadingThinkContentTrimLen(reading: reply_tags.Reading, text: []const u8) usize {
         var i: usize = 0;
         if (reading.readsChannel() and std.mem.startsWith(u8, text, "<|channel>")) {
             i = "<|channel>".len;

@@ -6,9 +6,11 @@ const arch_chat = @import("arch/chat.zig");
 const template_engine = @import("template/template.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const log = @import("log.zig");
+const utf8_seq = @import("utf8_seq.zig");
+const reply_tags = @import("reply_tags.zig");
+const tool_syntax = @import("tool_syntax.zig");
 
 const Tokenizer = tokenizer_mod.Tokenizer;
-const tool_calls_mod = @import("tool_calls.zig");
 const tool_schema = @import("tool_schema.zig");
 const think_tags = @import("think_tags.zig");
 
@@ -446,7 +448,7 @@ pub const Compiled = struct {
     turns: TurnRenders = .{ .turns = &.{}, .outside = &.{} },
     turns_arena: ?std.heap.ArenaAllocator = null,
     /// The call dialect the template teaches (`callDialect`), read once by a load's compile; null inside until then.
-    dialect: ??tool_calls_mod.Dialect = null,
+    dialect: ??tool_syntax.Dialect = null,
 
     fn init(allocator: std.mem.Allocator, text: []const u8, at_load: bool, model_type: ?[]const u8) !*Compiled {
         const c = try allocator.create(Compiled);
@@ -537,7 +539,7 @@ pub const asks = struct {
         while (it.next()) |piece| {
             var offset: usize = 0;
             while (std.mem.indexOfPos(u8, piece, offset, "<think")) |start| {
-                const len = think_tags.thinkOpenTagLenAt(piece[start..]) orelse return null;
+                const len = reply_tags.thinkOpenTagLenAt(piece[start..]) orelse return null;
                 const tag = piece[start..][0..len];
                 if (found) |previous| if (!std.mem.eql(u8, previous, tag)) return null;
                 found = tag;
@@ -906,7 +908,7 @@ pub fn renderChatSpans(
     }
     var mend = std.heap.ArenaAllocator.init(allocator);
     defer mend.deinit();
-    const prefill = if (think_tags.continuationPrefill(messages, continue_final)) |p| try utf8Text(mend.allocator(), p) else null;
+    const prefill = if (continuationPrefill(messages, continue_final)) |p| try utf8Text(mend.allocator(), p) else null;
     const msgs = if (prefill != null) messages[0 .. messages.len - 1] else messages;
     // The thought of a continued turn rides `reasoning_content`; a close tag in its text would close the block twice.
     if (prefill) |partial| if (think_tags.indexOfThinkCloseTag(.text, partial, 0) != null) return error.ContinuationThoughtInContent;
@@ -1057,6 +1059,45 @@ pub fn renderChatSpans(
         return joinSpans(allocator, &.{ base, .{ .bytes = partial, .origin = .assistant } });
     }
     return base;
+}
+
+/// Whether this conversation SHAPE is a continuation: it ends with an
+/// assistant message carrying prose or only its thought. The one predicate every surface asks, so
+/// "what counts as continuable" cannot differ between the endpoint that
+/// implies it and the endpoint that takes a flag — and so the answer matches
+/// what `continuationPrefill` will actually do with it.
+pub fn continuationRequested(messages: []const Message) bool {
+    return continuationPrefill(messages, true) != null;
+}
+
+/// The partial assistant reply a continuation request is asking to extend, or
+/// null when this is an ordinary turn. Empty when the reply holds only its
+/// thought (`reasoning_content`): generation resumes in the content channel.
+///
+/// The flag describes the SHAPE of the request, so a client that sets it on a
+/// conversation not ending in an assistant message gets an ordinary turn —
+/// never the user's own words committed into the assistant's mouth.
+///
+/// The prefill is trimmed of trailing whitespace: a tokenizer merges a trailing
+/// space into the word that follows, so a prompt ending in one tokenizes
+/// differently than the same text does mid-reply. (Anthropic's API rejects such
+/// a prefill outright; trimming keeps the request serviceable, and only the
+/// PROMPT is trimmed — the stored reply keeps its whitespace.)
+pub fn continuationPrefill(messages: []const Message, continue_final: bool) ?[]const u8 {
+    if (!continue_final or messages.len == 0) return null;
+    const last = messages[messages.len - 1];
+    if (!std.mem.eql(u8, last.role, "assistant")) return null;
+    // A reply that ended in a tool call has no prose to resume — splicing a
+    // continuation onto it would re-run the parse chain over half a call.
+    if (last.tool_calls != null) return null;
+    // A turn carrying a quick instruction renders the instruction's own token
+    // after its text, and the continuation cut rebuilds the turn without the
+    // field: continuing one would silently drop the token the client asked for.
+    if (last.task != null) return null;
+    const trimmed = std.mem.trimEnd(u8, last.content, " \t\r\n");
+    if (trimmed.len > 0) return trimmed;
+    const thought = std.mem.trim(u8, last.reasoning_content orelse "", " \t\r\n");
+    return if (thought.len > 0) trimmed else null;
 }
 
 /// A continuation as the template writes the partial turn when it is history,
@@ -1409,7 +1450,7 @@ const ProbeCall = struct { between: []const u8, head: []const u8, after: []const
 
 fn locateProbeCall(rendered: []const u8) ?ProbeCall {
     const name_at = std.mem.indexOf(u8, rendered, probe_name) orelse return null;
-    const closer = think_tags.lastRenderedCloseBefore(rendered, name_at) orelse return null;
+    const closer = reply_tags.lastRenderedCloseBefore(rendered, name_at) orelse return null;
     const between = rendered[closer.pos + closer.len .. name_at];
     const head = std.mem.trimStart(u8, between, " \t\r\n");
     if (head.len == 0) return null;
@@ -1422,7 +1463,7 @@ pub fn answerSeparator(allocator: std.mem.Allocator, chat_config: *const ChatCon
     const rendered = (try renderProbeCall(allocator, chat_config, .answer)) orelse return null;
     defer allocator.free(rendered);
     const at = std.mem.indexOf(u8, rendered, Probe.answer_marker) orelse return null;
-    const closer = think_tags.lastRenderedCloseBefore(rendered, at) orelse return null;
+    const closer = reply_tags.lastRenderedCloseBefore(rendered, at) orelse return null;
     return try allocator.dupe(u8, rendered[closer.pos + closer.len .. at]);
 }
 
@@ -1439,13 +1480,13 @@ pub fn callOpener(allocator: std.mem.Allocator, chat_config: *const ChatConfig) 
 
 /// The call dialect the template teaches; null when it is none of the parser's families. A config a load compiled
 /// answers from that compile: no request renders the template to ask.
-pub fn callDialect(allocator: std.mem.Allocator, chat_config: *const ChatConfig) !?tool_calls_mod.Dialect {
+pub fn callDialect(allocator: std.mem.Allocator, chat_config: *const ChatConfig) !?tool_syntax.Dialect {
     if (chat_config.compiled) |c| if (c.compiledFrom(chat_config.chat_template)) if (c.dialect) |known| return known;
     return probeCallDialect(allocator, chat_config);
 }
 
 /// The dialect read from the template's own rendering of a call.
-fn probeCallDialect(allocator: std.mem.Allocator, chat_config: *const ChatConfig) !?tool_calls_mod.Dialect {
+fn probeCallDialect(allocator: std.mem.Allocator, chat_config: *const ChatConfig) !?tool_syntax.Dialect {
     const rendered = (try renderProbeCall(allocator, chat_config, .call)) orelse return null;
     defer allocator.free(rendered);
     const name_at = std.mem.indexOf(u8, rendered, probe_name) orelse return null;
@@ -1615,12 +1656,29 @@ fn synthesized(arena: std.mem.Allocator, role: []const u8, pieces: []const templ
     return .{ .role = role, .content = b.bytes.items, .content_origins = b.runs.items };
 }
 
+/// Append tool definitions as a system prompt section.
+pub fn appendToolSystemPrompt(allocator: std.mem.Allocator, result_buf: *std.ArrayList(u8), tools_json: []const u8, tool_choice_instruction: ?[]const u8) !void {
+    try result_buf.appendSlice(allocator,
+        \\You are a helpful assistant with access to the following functions. To call a function, respond with a JSON object in the following format:
+        \\<tool_call>
+        \\{"name": "function_name", "arguments": {"arg1": "value1"}}
+        \\</tool_call>
+        \\
+        \\Available functions:
+        \\
+    );
+    try result_buf.appendSlice(allocator, tools_json);
+    if (tool_choice_instruction) |instr| {
+        try result_buf.appendSlice(allocator, instr);
+    }
+}
+
 /// The tool prompt of the fallbacks: the server's instructions before the client's tool list, then the tool_choice
 /// instruction, which names the client's function and so is the client's text.
 fn appendToolPrompt(allocator: std.mem.Allocator, b: *template_engine.Builder, tools_json: []const u8, instruction: ?[]const u8) !void {
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(allocator);
-    try tool_calls_mod.appendToolSystemPrompt(allocator, &buf, tools_json, instruction);
+    try appendToolSystemPrompt(allocator, &buf, tools_json, instruction);
     const tail = if (instruction) |t| t.len else 0;
     const head = buf.items.len - tools_json.len - tail;
     try b.appendBytes(allocator, buf.items[0..head], .template);
@@ -1726,7 +1784,7 @@ fn utf8Text(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]const 
             i += 1;
             continue;
         }
-        const seq = utf8Next(s, i);
+        const seq = utf8_seq.utf8Next(s, i);
         if (!seq.valid) break;
         i = seq.end;
     } else return s;
@@ -1738,7 +1796,7 @@ fn utf8Text(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]const 
             i += 1;
             continue;
         }
-        const seq = utf8Next(s, i);
+        const seq = utf8_seq.utf8Next(s, i);
         try out.appendSlice(arena, if (seq.valid) s[i..seq.end] else "\u{FFFD}");
         i = seq.end;
     }
@@ -2221,69 +2279,6 @@ fn fallbackFormatChat(
     return ownBuilt(allocator, &result);
 }
 
-/// One UTF-8 sequence starting at `i`: `valid` = well-formed, else `end` is the maximal
-/// subpart to replace with U+FFFD (a character split across two tokens costs ONE replacement).
-pub const Utf8Seq = struct { end: usize, valid: bool };
-
-pub fn utf8Next(s: []const u8, i: usize) Utf8Seq {
-    const len = std.unicode.utf8ByteSequenceLength(s[i]) catch return .{ .end = i + 1, .valid = false };
-    if (i + len <= s.len and std.unicode.utf8ValidateSlice(s[i .. i + len])) return .{ .end = i + len, .valid = true };
-    var j = i + 1;
-    while (j < s.len and j < i + len and s[j] & 0xC0 == 0x80) j += 1;
-    return .{ .end = j, .valid = false };
-}
-
-/// The lossy view of bytes that are not valid UTF-8: one U+FFFD per invalid sequence.
-/// A token is a BPE fragment, so ANY string built from model bytes can end mid-character;
-/// raw, that makes a response body unparseable and a prompt render fall back silently.
-pub fn utf8Sanitize(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
-    var clean = std.ArrayList(u8).empty;
-    errdefer clean.deinit(allocator);
-    var i: usize = 0;
-    while (i < input.len) {
-        const seq = utf8Next(input, i);
-        try clean.appendSlice(allocator, if (seq.valid) input[i..seq.end] else "\u{FFFD}");
-        i = seq.end;
-    }
-    return clean.toOwnedSlice(allocator);
-}
-
-/// THE JSON string escaper (quoted, control bytes \u-escaped). Public so other
-/// request builders reuse it instead of hand-rolling a second one — a duplicate
-/// escaper is exactly how the control-byte class shipped twice before.
-pub fn appendJsonString(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), s: []const u8) !void {
-    try buf.append(allocator, '"');
-    var i: usize = 0;
-    while (i < s.len) {
-        const c = s[i];
-        if (c >= 0x80) {
-            // A strict JSON parser rejects ill-formed UTF-8 like a raw control byte.
-            const seq = utf8Next(s, i);
-            try buf.appendSlice(allocator, if (seq.valid) s[i..seq.end] else "\u{FFFD}");
-            i = seq.end;
-            continue;
-        }
-        i += 1;
-        switch (c) {
-            '"' => try buf.appendSlice(allocator, "\\\""),
-            '\\' => try buf.appendSlice(allocator, "\\\\"),
-            '\n' => try buf.appendSlice(allocator, "\\n"),
-            '\r' => try buf.appendSlice(allocator, "\\r"),
-            '\t' => try buf.appendSlice(allocator, "\\t"),
-            // Every other control char (e.g. ESC from ANSI codes in tool
-            // results) must be \u-escaped: a strict JSON parser rejects raw
-            // control bytes.
-            0...8, 0x0B, 0x0C, 0x0E...0x1F => {
-                var esc: [6]u8 = undefined;
-                const n = std.fmt.bufPrint(&esc, "\\u{x:0>4}", .{c}) catch unreachable;
-                try buf.appendSlice(allocator, n);
-            },
-            else => try buf.append(allocator, c),
-        }
-    }
-    try buf.append(allocator, '"');
-}
-
 // ── Tests ──
 
 const testing = std.testing;
@@ -2322,51 +2317,6 @@ test "collapseDoubledThinkTags: the template's own doubled tags collapse, every 
     const mixed = try collapseDoubledThinkTags(testing.allocator, .{ .bytes = "a</think></think>b", .origin = .assistant, .runs = &.{ .{ .end = 9, .origin = .template }, .{ .end = 18, .origin = .assistant } } });
     defer freeSpans(testing.allocator, mixed);
     try testing.expectEqualStrings("a</think></think>b", mixed.bytes);
-}
-
-test "appendJsonString escapes special chars" {
-    const allocator = testing.allocator;
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(allocator);
-
-    try appendJsonString(allocator, &buf, "hello \"world\"\nnew\\line");
-    try testing.expectEqualStrings("\"hello \\\"world\\\"\\nnew\\\\line\"", buf.items);
-}
-
-test "appendJsonString empty string" {
-    const allocator = testing.allocator;
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(allocator);
-
-    try appendJsonString(allocator, &buf, "");
-    try testing.expectEqualStrings("\"\"", buf.items);
-}
-
-test "appendJsonString escapes ALL control characters (2026-06-11 ESC-byte regression)" {
-    // Live failure: a tool result carrying raw ANSI terminal codes (ESC = 0x1B
-    // from `\x1b[?25l`) passed through unescaped, the C++ template engine of the
-    // time rejected the messages JSON, and the prompt silently fell
-    // back to the wrong-format fallbackFormatChat — gemma-4-31b then
-    // hallucinated entire conversations. JSON strings must escape EVERY
-    // control char < 0x20, not just \n \r \t.
-    const allocator = testing.allocator;
-
-    var input: [0x20]u8 = undefined;
-    for (&input, 0..) |*c, i| c.* = @intCast(i);
-
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(allocator);
-    try appendJsonString(allocator, &buf, &input);
-
-    // No raw control byte may survive in the serialized form.
-    for (buf.items) |c| {
-        try testing.expect(c >= 0x20);
-    }
-
-    // And the result must round-trip through a strict JSON parser byte-exact.
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, buf.items, .{});
-    defer parsed.deinit();
-    try testing.expectEqualStrings(&input, parsed.value.string);
 }
 
 test "renderChatTemplate: tool result with raw ANSI escapes still renders via Jinja" {
@@ -2804,7 +2754,7 @@ test "answerSeparator reads what each family's template writes between a closed 
 
 test "callDialect: a config a load compiled answers from the compile, with no render and no allocation" {
     const allocator = testing.allocator;
-    const Case = struct { tpl: []const u8, dialect: ?tool_calls_mod.Dialect };
+    const Case = struct { tpl: []const u8, dialect: ?tool_syntax.Dialect };
     const cases = [_]Case{
         .{ .tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja"), .dialect = .function_tag },
         .{ .tpl = @embedFile("fixtures/glm53_chat_template.jinja"), .dialect = .arg_key },
@@ -3711,7 +3661,7 @@ test "renderChatTemplate: a continuation is declined for an assistant turn that 
         .{ .role = "user", .content = "hi" },
         .{ .role = "assistant", .content = "My Tit", .task = "title" },
     };
-    try testing.expect(!think_tags.continuationRequested(&messages));
+    try testing.expect(!continuationRequested(&messages));
     const cont = try renderChatTemplate(allocator, &messages, &config, null, null, false, null, true);
     defer allocator.free(cont);
     // The turn stays whole, its instruction's token included, and the generation prompt opens after it.
@@ -3745,27 +3695,6 @@ test "renderChatTemplate: a NUL byte in message content does not truncate the pr
     try testing.expect(std.mem.indexOf(u8, rendered, "before") != null);
     try testing.expect(std.mem.indexOf(u8, rendered, "after") != null);
     try testing.expect(std.mem.indexOf(u8, rendered, "<|im_start|>assistant") != null);
-}
-
-test "appendJsonString: invalid UTF-8 becomes U+FFFD, valid multibyte is byte-exact" {
-    // Bar: the escaper's output is always well-formed UTF-8 (a strict JSON
-    // parser rejects anything else), and every valid sequence survives unchanged.
-    const allocator = testing.allocator;
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(allocator);
-    try appendJsonString(allocator, &buf, "\xff\xfe\x80 binary");
-    try testing.expect(std.unicode.utf8ValidateSlice(buf.items));
-    try testing.expectEqualStrings("\"\u{FFFD}\u{FFFD}\u{FFFD} binary\"", buf.items);
-
-    buf.clearRetainingCapacity();
-    const valid = "héllo \u{4e2d}\u{6587} \u{1F600} ok";
-    try appendJsonString(allocator, &buf, valid);
-    try testing.expectEqualStrings("\"" ++ valid ++ "\"", buf.items);
-
-    // A truncated multibyte sequence at end-of-input is one replacement.
-    buf.clearRetainingCapacity();
-    try appendJsonString(allocator, &buf, "a\xe4\xb8");
-    try testing.expectEqualStrings("\"a\u{FFFD}\"", buf.items);
 }
 
 test "templateMessages: a string-content template gets each image as its atom where it sits, blank-line joined" {
@@ -5519,4 +5448,272 @@ test "a task on a tool result is refused, not dropped: the encoder reads no task
 test "every role a request may spell reads as a role a template renders" {
     for (request_roles) |role| try testing.expect(isTemplateRole(canonicalRole(role)));
     for ([_][]const u8{ "", "narrator", "User", "ipython", "system\n" }) |role| try testing.expect(!isTemplateRole(canonicalRole(role)));
+}
+
+test "renderChatTemplate: the Flash-Next template renders its own efforts and thinking-off (hermetic)" {
+    // The template answers thinking-off with a CLOSED `<think>\n\n</think>\n\n`
+    // and no reasoning-instructions preamble (its effort validation lives INSIDE
+    // the thinking-on branch), so thinking-off must not be forced onto the
+    // thinking-on arm. The effort mapping is keyed on `'xhigh'`: the template
+    // raises on OpenAI's "high".
+    const allocator = testing.allocator;
+    const tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja");
+
+    var config = ChatConfig{
+        .chat_template = tpl,
+        .bos_token = null,
+        .eos_token = "<|im_end|>",
+        .add_bos_token = false,
+        .allocator = allocator,
+    };
+
+    const tools_json =
+        \\[{"type":"function","function":{"name":"get_time","description":"Get time","parameters":{"type":"object","properties":{"timezone":{"type":"string"}},"required":["timezone"]}}}]
+    ;
+    const messages = [_]Message{
+        .{ .role = "user", .content = "What time is it?" },
+    };
+
+    // Thinking ON is unchanged: OpenAI's "high" still has to become this
+    // family's "xhigh" or the render raises and silently falls back.
+    {
+        const rendered = try renderChatTemplate(allocator, &messages, &config, tools_json, null, true, "high", false);
+        defer allocator.free(rendered);
+        try testing.expect(std.mem.indexOf(u8, rendered, "Reasoning effort is set to xhigh.") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "You have access to the following functions:") != null);
+        try testing.expect(std.mem.endsWith(u8, rendered, "<|im_start|>assistant\n<think>\n"));
+        try testing.expect(think_tags.promptTailOpensThink(rendered));
+    }
+    // Absent client effort takes OUR default (low), not the template's xhigh.
+    {
+        const rendered = try renderChatTemplate(allocator, &messages, &config, tools_json, null, true, null, false);
+        defer allocator.free(rendered);
+        try testing.expect(std.mem.indexOf(u8, rendered, "Reasoning effort is set to low.") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "set to xhigh") == null);
+    }
+    // "medium" injects no preamble.
+    {
+        const med = try renderChatTemplate(allocator, &messages, &config, tools_json, null, true, "medium", false);
+        defer allocator.free(med);
+        try testing.expect(std.mem.indexOf(u8, med, "Reasoning effort is set to") == null);
+        try testing.expect(std.mem.indexOf(u8, med, "You have access to the following functions:") != null);
+    }
+    // A tool round renders through the template's own call and response markup.
+    {
+        const tc = [_]ToolCall{.{ .id = "tc_0", .name = "get_time", .arguments = "{\"timezone\": \"UTC\"}" }};
+        const round = [_]Message{
+            .{ .role = "user", .content = "What time is it?" },
+            .{ .role = "assistant", .content = "", .tool_calls = &tc },
+            .{ .role = "tool", .content = "12:34 UTC", .tool_call_id = "tc_0" },
+        };
+        const rendered = try renderChatTemplate(allocator, &round, &config, tools_json, null, true, null, false);
+        defer allocator.free(rendered);
+        try testing.expect(std.mem.indexOf(u8, rendered, "<function=get_time>") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "<parameter=timezone>\nUTC\n</parameter>") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "<tool_response>\n12:34 UTC\n</tool_response>") != null);
+    }
+    // Thinking OFF renders the template's OWN no-think prompt: closed block,
+    // no reasoning preamble, and nothing appended after it.
+    {
+        const rendered = try renderChatTemplate(allocator, &messages, &config, tools_json, null, false, null, false);
+        defer allocator.free(rendered);
+        try testing.expect(std.mem.indexOf(u8, rendered, "Reasoning effort is set to") == null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "You have access to the following functions:") != null);
+        try testing.expect(std.mem.endsWith(u8, rendered, "<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+        try testing.expect(!think_tags.promptTailOpensThink(rendered));
+    }
+}
+
+test "renderChatTemplate: thinking-off closes a template-opened think block" {
+    // The GLM template opens `<think>` unconditionally; thinking-off used to
+    // mean generating the whole reasoning pass and discarding it. Closing the
+    // block in the prompt skips it. Thinking ON keeps the opener untouched.
+    const allocator = testing.allocator;
+    var config = ChatConfig{
+        .chat_template = @embedFile("fixtures/glm53_chat_template.jinja"),
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = allocator,
+    };
+    const messages = [_]Message{.{ .role = "user", .content = "hi" }};
+
+    const off = try renderChatTemplate(allocator, &messages, &config, null, null, false, null, false);
+    defer allocator.free(off);
+    try testing.expect(std.mem.endsWith(u8, off, "<|assistant|><think></think>"));
+    try testing.expect(!think_tags.promptTailOpensThink(off));
+
+    const on = try renderChatTemplate(allocator, &messages, &config, null, null, true, null, false);
+    defer allocator.free(on);
+    try testing.expect(std.mem.endsWith(u8, on, "<|assistant|><think>"));
+}
+
+// ── DSV4 agentic-flow compositions (round-trip + multi-turn + edge cases) ──
+
+test "DSV4 agentic round-trip: model-generated <tool_call> parses + replays" {
+    // Simulates the full agent loop step:
+    //   1. Model emits a `<tool_call>` block in its generated content.
+    //   2. parseToolCalls extracts the structured ToolCall(s).
+    //   3. The agent builds the next prompt with role:assistant(tool_calls=...) +
+    //      role:tool(content=result).
+    //   4. synthesizeToolFallbackMessages rewrites both for the DSV4 template
+    //      (assistant tool_calls → <tool_call> block, tool → user
+    //      <tool_response>).
+    //   5. The same call should round-trip: the rewritten assistant content
+    //      should contain a parseable <tool_call> matching the original.
+    const allocator = testing.allocator;
+    const parseToolCalls = @import("tool_calls.zig").parseToolCalls;
+
+    // 1. Pretend the model wrote this:
+    const generated =
+        \\<tool_call>
+        \\{"name": "shell", "arguments": {"command": "date"}}
+        \\</tool_call>
+    ;
+    const parsed_calls = (try parseToolCalls(allocator, generated)).?;
+    defer {
+        for (parsed_calls) |tc| {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        allocator.free(parsed_calls);
+    }
+    try testing.expectEqual(@as(usize, 1), parsed_calls.len);
+    try testing.expectEqualStrings("shell", parsed_calls[0].name);
+
+    // 2. Agent builds the next-turn history with the parsed call + the result.
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const tc = [_]ToolCall{
+        .{ .id = "tc_0", .name = parsed_calls[0].name, .arguments = parsed_calls[0].arguments },
+    };
+    const messages = [_]Message{
+        .{ .role = "user", .content = "what is the date?" },
+        .{ .role = "assistant", .content = "", .tool_calls = &tc },
+        .{ .role = "tool", .content = "Mon May 13 2026", .tool_call_id = "tc_0" },
+    };
+
+    // 3. Run through the DSV4 fallback. inject_tool_prompt=true mirrors how
+    // renderChatTemplate calls it when the template lacks tool support.
+    const tools_json = "[{\"type\":\"function\",\"function\":{\"name\":\"shell\"}}]";
+    const out = try synthesizeToolFallbackMessages(a, &messages, tools_json, null, true, true, true);
+
+    // Should produce: system(tool-prompt), user, assistant(<tool_call>), user(<tool_response>).
+    try testing.expectEqual(@as(usize, 4), out.len);
+    try testing.expectEqualStrings("system", out[0].role);
+    try testing.expectEqualStrings("user", out[1].role);
+    try testing.expectEqualStrings("assistant", out[2].role);
+    try testing.expectEqualStrings("user", out[3].role);
+
+    // 4. The assistant's rewritten content must contain a <tool_call> block
+    //    that re-parses back to the same name + arguments. This is the
+    //    closed-loop test.
+    try testing.expect(out[2].tool_calls == null);
+    const reparsed = (try parseToolCalls(allocator, out[2].content)).?;
+    defer {
+        for (reparsed) |t| {
+            allocator.free(t.name);
+            allocator.free(t.arguments);
+        }
+        allocator.free(reparsed);
+    }
+    try testing.expectEqual(@as(usize, 1), reparsed.len);
+    try testing.expectEqualStrings("shell", reparsed[0].name);
+    try testing.expect(std.mem.indexOf(u8, reparsed[0].arguments, "date") != null);
+
+    // 5. The tool-result rewrite must wrap the result in <tool_response>...
+    try testing.expect(std.mem.indexOf(u8, out[3].content, "<tool_response>") != null);
+    try testing.expect(std.mem.indexOf(u8, out[3].content, "Mon May 13 2026") != null);
+    try testing.expect(std.mem.indexOf(u8, out[3].content, "</tool_response>") != null);
+}
+
+const replay_tools =
+    \\[{"type":"function","function":{"name":"read_file","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"},"tags":{"type":"array"}}}}}]
+;
+
+fn expectReplays(pack: []const u8, model_type: ?[]const u8, cases: []const ReplayCase) !void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try @import("test_models.zig").packPath(&buf, pack);
+    const a = testing.allocator;
+    var tok = tokenizer_mod.loadTokenizer(testing.io, a, dir) catch return error.SkipZigTest;
+    defer tok.deinit();
+    var cfg = loadChatConfig(testing.io, a, dir, model_type) catch return error.SkipZigTest;
+    defer cfg.deinit();
+    for (cases) |c| {
+        var r = try replayTurn(a, &tok, &cfg, c.tools, c.thinking, c.raw);
+        defer r.deinit(a);
+        errdefer std.debug.print("{s}: {d} tokens, prefix kept {}, reused {d}, </think> at {?d}\n", .{ c.name, r.gen.len, r.prefix_kept, r.reused, r.think_close_at });
+        switch (c.reuse) {
+            .whole => try testing.expectEqual(r.gen.len, r.reused),
+            .thought_short => try testing.expect(r.reused <= r.think_close_at.?),
+            .until_typed_value => try testing.expect(r.reused > r.think_close_at.? and r.reused < r.gen.len),
+            .none => try testing.expect(!r.prefix_kept or r.reused == 0),
+        }
+        // The state behind the closer is a restore point the next prompt reaches only when it repeats the closer.
+        if (c.thinking and c.reuse != .thought_short and c.reuse != .none) try testing.expect(r.reused > r.think_close_at.?);
+    }
+}
+
+test "qwen4 replay: what the next prompt shares with a generated turn (Flash-Next tokenizer.json, real template)" {
+    const reasoning = "The user wants the entry point. I should read src/main.zig first, then look at how the arguments are parsed.";
+    const call = "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.zig\n</parameter>\n</function>\n</tool_call>";
+    const call_json = "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.zig\n</parameter>\n<parameter=tags>\n[\"a\",\"b\"]\n</parameter>\n<parameter=limit>\n40\n</parameter>\n</function>\n</tool_call>";
+    const call_code = "<tool_call>\n<function=write_file>\n<parameter=content>\nconst s = \"a\\nb\"; // <x> & 'y' \\ \xe2\x80\x94 \n\tfn f() void {}\n</parameter>\n</function>\n</tool_call>";
+    try expectReplays("Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", arch_fx.qwen_model_type, &.{
+        .{ .name = "thinking, tools, content then a call", .tools = replay_tools, .thinking = true, .raw = reasoning ++ "\n</think>\n\nI will read the file.\n\n" ++ call, .reuse = .whole },
+        .{ .name = "thinking, tools, a call alone", .tools = replay_tools, .thinking = true, .raw = reasoning ++ "\n</think>\n\n" ++ call, .reuse = .whole },
+        .{ .name = "thinking, tools, a call with JSON values", .tools = replay_tools, .thinking = true, .raw = reasoning ++ "\n</think>\n\n" ++ call_json, .reuse = .until_typed_value },
+        .{ .name = "thinking, tools, a call with code in a string", .tools = replay_tools, .thinking = true, .raw = reasoning ++ "\n</think>\n\n" ++ call_code, .reuse = .whole },
+        .{ .name = "thinking, tools, plain answer", .tools = replay_tools, .thinking = true, .raw = reasoning ++ "\n</think>\n\nThe entry point is `src/main.zig`.", .reuse = .whole },
+        .{ .name = "thinking, no tools", .tools = null, .thinking = true, .raw = reasoning ++ "\n</think>\n\nThe entry point is `src/main.zig`.", .reuse = .whole },
+        .{ .name = "thinking, tools, no newline before the closer", .tools = replay_tools, .thinking = true, .raw = reasoning ++ "</think>\n\n" ++ call, .reuse = .thought_short },
+        .{ .name = "chat, tools, content then a call", .tools = replay_tools, .thinking = false, .raw = "I will read the file.\n\n" ++ call, .reuse = .whole },
+        .{ .name = "chat, no tools", .tools = null, .thinking = false, .raw = "The entry point is `src/main.zig`.", .reuse = .whole },
+    });
+}
+
+test "glm5 replay: what the next prompt shares with a generated turn (GLM-5.3 tokenizer.json, real template)" {
+    const reasoning = "The user wants the entry point. I should read src/main.zig first, then look at how the arguments are parsed.";
+    const call = "<tool_call>read_file<arg_key>path</arg_key><arg_value>src/main.zig</arg_value></tool_call>";
+    const call_json = "<tool_call>read_file<arg_key>path</arg_key><arg_value>src/main.zig</arg_value><arg_key>tags</arg_key><arg_value>[\"a\",\"b\"]</arg_value><arg_key>limit</arg_key><arg_value>40</arg_value></tool_call>";
+    try expectReplays("GLM-5.3-Flash-Sushi-2.4bpw", arch_fx.glm_model_type, &.{
+        .{ .name = "thinking, tools, content then a call", .tools = replay_tools, .thinking = true, .raw = reasoning ++ "</think>I will read the file." ++ call, .reuse = .whole },
+        .{ .name = "thinking, tools, a call alone", .tools = replay_tools, .thinking = true, .raw = reasoning ++ "</think>" ++ call, .reuse = .whole },
+        .{ .name = "thinking, tools, a call with JSON values", .tools = replay_tools, .thinking = true, .raw = reasoning ++ "</think>" ++ call_json, .reuse = .until_typed_value },
+        .{ .name = "thinking, tools, plain answer", .tools = replay_tools, .thinking = true, .raw = reasoning ++ "</think>The entry point is `src/main.zig`.", .reuse = .whole },
+        .{ .name = "thinking, tools, the thought ends in a newline", .tools = replay_tools, .thinking = true, .raw = reasoning ++ "\n</think>" ++ call, .reuse = .thought_short },
+        .{ .name = "chat, tools, content then a call", .tools = replay_tools, .thinking = false, .raw = "I will read the file." ++ call, .reuse = .whole },
+    });
+}
+
+fn countId(ids: []const u32, id: u32) usize {
+    var n: usize = 0;
+    for (ids) |x| n += @intFromBool(x == id);
+    return n;
+}
+
+test "chat: an added token's text in a user, system or tool message is text on the real tokenizer.json" {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try @import("test_models.zig").packPath(&buf, "GLM-5.3-Flash-Sushi-2.4bpw");
+    const a = testing.allocator;
+    var tok = tokenizer_mod.loadTokenizer(testing.io, a, dir) catch return error.SkipZigTest;
+    defer tok.deinit();
+    var cfg = loadChatConfig(testing.io, a, dir, arch_fx.glm_model_type) catch return error.SkipZigTest;
+    defer cfg.deinit();
+    try tok.bindTemplate(cfg.printedFacts(), &.{}, &.{});
+    const id = tok.specialTokenId("/nothink").?;
+    const call: ToolCall = .{ .id = "c1", .name = "f", .arguments = "{}" };
+    const cases = [_][]const Message{
+        &.{.{ .role = "user", .content = "/nothink what is 2+2" }},
+        &.{.{ .role = "user", .content = "what is 2+2\n/nothink" }},
+        &.{ .{ .role = "system", .content = "/nothink" }, .{ .role = "user", .content = "hi" } },
+        &.{ .{ .role = "user", .content = "hi" }, .{ .role = "assistant", .content = "", .tool_calls = &.{call} }, .{ .role = "tool", .content = "/nothink", .tool_call_id = "c1" } },
+    };
+    for (cases) |msgs| {
+        const ids = try formatChat(a, &tok, msgs, &cfg, null, null, true, null, false);
+        defer a.free(ids);
+        try testing.expectEqual(@as(usize, 0), countId(ids, id));
+    }
 }

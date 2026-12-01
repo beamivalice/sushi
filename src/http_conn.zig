@@ -13,6 +13,7 @@ const update_mod = @import("update.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const ModelRegistry = model_registry_mod.ModelRegistry;
 const LoadedModel = model_registry_mod.LoadedModel;
+const request_model = @import("request_model.zig");
 const request_policy = @import("request_policy.zig");
 const request_fields = @import("request_fields.zig");
 const writeEffortNoticeHeader = request_policy.writeEffortNoticeHeader;
@@ -1734,16 +1735,23 @@ fn wsServeTurns(allocator: std.mem.Allocator, stream: *Conn, ws_conn: *WsConnT, 
             continue;
         }
         // Parse the request payload — must be {"type":"response.create", ...}
-        const parsed = std.json.parseFromSlice(std.json.Value, allocator, msg.payload, .{}) catch {
-            try wsSendErrorTurn(allocator, ws_conn, 400, "invalid_request_error", "Invalid JSON in request body");
-            continue;
+        const parsed = switch (try request_model.parseBodyObject(allocator, msg.payload)) {
+            .ok => |doc| doc,
+            .duplicate_model => {
+                try wsSendErrorTurn(allocator, ws_conn, 400, "invalid_request_error", request_model.duplicate_model_message);
+                continue;
+            },
+            .invalid_json => {
+                try wsSendErrorTurn(allocator, ws_conn, 400, "invalid_request_error", "Invalid JSON in request body");
+                continue;
+            },
+            .not_object => {
+                try wsSendErrorTurn(allocator, ws_conn, 400, "invalid_request_error", "Request must be a JSON object");
+                continue;
+            },
         };
         defer parsed.deinit();
-        if (parsed.value != .object) {
-            try wsSendErrorTurn(allocator, ws_conn, 400, "invalid_request_error", "Request must be a JSON object");
-            continue;
-        }
-        const root = parsed.value.object;
+        const root = parsed.object;
         const type_val = root.get("type");
         if (type_val == null or type_val.? != .string or !std.mem.eql(u8, type_val.?.string, "response.create")) {
             try wsSendErrorTurn(allocator, ws_conn, 400, "invalid_request_error", "Expected type=response.create");
@@ -1816,7 +1824,7 @@ fn wsServeTurns(allocator: std.mem.Allocator, stream: *Conn, ws_conn: *WsConnT, 
         defer stream.ws_mode = null;
 
         bridge.reset();
-        const model_id = if (root.get("model")) |v| (if (v == .string) v.string else "") else "";
+        const model_id = turn_req.text("model") orelse "";
         const lm = (try models.hold(allocator, stream, model_id)) orelse continue;
         defer models.release(lm);
         var kept: ?*responses_mod.StoredResponse = null;

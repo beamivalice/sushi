@@ -69,7 +69,7 @@ test "Hy4's template teaches GLM's arg_key calls under its :opensource spelling"
     const chat = @import("../chat.zig");
     const a = std.testing.allocator;
     const config = chat.ChatConfig{ .chat_template = release_template, .bos_token = "<\u{ff5c}hy_start:opensource\u{ff5c}>", .eos_token = "<\u{ff5c}hy_end:opensource\u{ff5c}>", .add_bos_token = false, .allocator = a, .model_type = "hy_v4_flash" };
-    try std.testing.expectEqual(@as(?@import("../tool_calls.zig").Dialect, .arg_key), try chat.callDialect(a, &config));
+    try std.testing.expectEqual(@as(?@import("../tool_syntax.zig").Dialect, .arg_key), try chat.callDialect(a, &config));
 }
 
 test "Hy4's tokenizer.json pre-tokenizer is read as DeepSeek's grammar" {

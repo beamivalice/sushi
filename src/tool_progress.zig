@@ -8,7 +8,8 @@
 //! ships at all (a stop cut, a repetition loop, `parallel_tool_calls: false`), and a client cannot take one back.
 const std = @import("std");
 const reply = @import("reply.zig");
-const tool_schema = @import("tool_schema.zig");
+const reply_tags = @import("reply_tags.zig");
+const tool_syntax = @import("tool_syntax.zig");
 const think_tags = @import("think_tags.zig");
 const io_util = @import("io_util.zig");
 const http = @import("http.zig");
@@ -77,7 +78,7 @@ pub const Progress = struct {
     /// Decides once, when the generation has ended, whether the call that went out is the reply's first: the reply
     /// holds a first call of that name. It is then completed; otherwise it stays as it was sent, and the reply's calls
     /// follow it, each at its own place (`at`).
-    pub fn settle(self: *Progress, first: ?tool_schema.ParsedToolCall) void {
+    pub fn settle(self: *Progress, first: ?tool_syntax.ParsedToolCall) void {
         const o = self.opened orelse return;
         self.detached = if (first) |f| !std.mem.eql(u8, o.name, f.name) else true;
     }
@@ -109,7 +110,7 @@ pub const Progress = struct {
 pub const Thought = enum { none, closed, open };
 
 /// The thought in the text before a call: none, one that closed, or one the call stands inside.
-pub fn thoughtBefore(reading: think_tags.Reading, before_call: []const u8, opens_think: bool) Thought {
+pub fn thoughtBefore(reading: reply_tags.Reading, before_call: []const u8, opens_think: bool) Thought {
     const split = think_tags.splitThinkBlock(reading, before_call, true, opens_think);
     if (split.reasoning_content == null) return .none;
     return if (split.closed) .closed else .open;
@@ -153,7 +154,7 @@ pub fn chatBeat(allocator: std.mem.Allocator, progress: *const Progress, beat: B
 }
 
 /// The `tool_calls` array that delivers call `index` of the reply on the chat surface at the end.
-pub fn chatEnd(allocator: std.mem.Allocator, io: std.Io, progress: *const Progress, index: usize, call: tool_schema.ParsedToolCall) ![]u8 {
+pub fn chatEnd(allocator: std.mem.Allocator, io: std.Io, progress: *const Progress, index: usize, call: tool_syntax.ParsedToolCall) ![]u8 {
     switch (progress.owed(index)) {
         .arguments => return fragment(allocator, 0, call.arguments),
         .whole => {
@@ -252,7 +253,7 @@ const Client = struct {
     }
 };
 
-fn freeCalls(allocator: std.mem.Allocator, calls: []tool_schema.ParsedToolCall) void {
+fn freeCalls(allocator: std.mem.Allocator, calls: []tool_syntax.ParsedToolCall) void {
     for (calls) |c| {
         allocator.free(c.name);
         allocator.free(c.arguments);
@@ -334,7 +335,7 @@ test "tool progress: a call opened and then ended inside is cut, and the calls o
         var other = Progress{};
         defer other.deinit(allocator);
         _ = (try other.beat(allocator, testing.io, shape.head, .{ .reading = .text, .dialect = null }, weather_tools, .{})).?;
-        const call: tool_schema.ParsedToolCall = .{ .name = "get_stock", .arguments = "{\"symbol\":\"AAPL\"}" };
+        const call: tool_syntax.ParsedToolCall = .{ .name = "get_stock", .arguments = "{\"symbol\":\"AAPL\"}" };
         other.settle(call);
         try testing.expect(other.cut() != null);
         const end = try chatEnd(allocator, testing.io, &other, 0, call);
@@ -415,7 +416,7 @@ test "tool progress: a call delta escapes the function name" {
 
 test "thoughtBefore: channel close inside an unclosed token-reading thought stays open" {
     const a = testing.allocator;
-    for ([_]think_tags.Reading{ .token, .call_token, .dsml }) |reading| {
+    for ([_]reply_tags.Reading{ .token, .call_token, .dsml }) |reading| {
         const model_open = try std.mem.concat(a, u8, &.{ reading.open(), "mention <channel|> still thinking " });
         defer a.free(model_open);
         try testing.expectEqual(Thought.open, thoughtBefore(reading, model_open, false));

@@ -1,6 +1,7 @@
 //! A text value as a JSON string, for the response bodies that splice a name the server did not write
 //! (a model folder, an error name, a flag as typed).
 const std = @import("std");
+const utf8_seq = @import("utf8_seq.zig");
 
 /// `{f}` writes `s` quoted and escaped; each invalid UTF-8 byte becomes U+FFFD, as `server.jsonEscape` does.
 pub const Str = struct {
@@ -59,6 +60,42 @@ pub fn innerAlloc(allocator: std.mem.Allocator, s: []const u8) std.mem.Allocator
     defer out.deinit();
     write(&out.writer, s) catch return error.OutOfMemory;
     return allocator.dupe(u8, out.written()[1 .. out.written().len - 1]);
+}
+
+/// THE JSON string escaper (quoted, control bytes \u-escaped). Public so other
+/// request builders reuse it instead of hand-rolling a second one — a duplicate
+/// escaper is exactly how the control-byte class shipped twice before.
+pub fn appendJsonString(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), s: []const u8) !void {
+    try buf.append(allocator, '"');
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c >= 0x80) {
+            // A strict JSON parser rejects ill-formed UTF-8 like a raw control byte.
+            const seq = utf8_seq.utf8Next(s, i);
+            try buf.appendSlice(allocator, if (seq.valid) s[i..seq.end] else "\u{FFFD}");
+            i = seq.end;
+            continue;
+        }
+        i += 1;
+        switch (c) {
+            '"' => try buf.appendSlice(allocator, "\\\""),
+            '\\' => try buf.appendSlice(allocator, "\\\\"),
+            '\n' => try buf.appendSlice(allocator, "\\n"),
+            '\r' => try buf.appendSlice(allocator, "\\r"),
+            '\t' => try buf.appendSlice(allocator, "\\t"),
+            // Every other control char (e.g. ESC from ANSI codes in tool
+            // results) must be \u-escaped: a strict JSON parser rejects raw
+            // control bytes.
+            0...8, 0x0B, 0x0C, 0x0E...0x1F => {
+                var esc: [6]u8 = undefined;
+                const n = std.fmt.bufPrint(&esc, "\\u{x:0>4}", .{c}) catch unreachable;
+                try buf.appendSlice(allocator, n);
+            },
+            else => try buf.append(allocator, c),
+        }
+    }
+    try buf.append(allocator, '"');
 }
 
 const testing = std.testing;
@@ -136,4 +173,70 @@ test "json text: call arguments sent as a JSON object are the object's text, a s
         const c = try callArguments(a, other);
         try testing.expectEqualStrings("{}", c.text);
     }
+}
+
+test "appendJsonString escapes special chars" {
+    const allocator = testing.allocator;
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
+
+    try appendJsonString(allocator, &buf, "hello \"world\"\nnew\\line");
+    try testing.expectEqualStrings("\"hello \\\"world\\\"\\nnew\\\\line\"", buf.items);
+}
+
+test "appendJsonString empty string" {
+    const allocator = testing.allocator;
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
+
+    try appendJsonString(allocator, &buf, "");
+    try testing.expectEqualStrings("\"\"", buf.items);
+}
+
+test "appendJsonString escapes ALL control characters (2026-06-11 ESC-byte regression)" {
+    // Live failure: a tool result carrying raw ANSI terminal codes (ESC = 0x1B
+    // from `\x1b[?25l`) passed through unescaped, the C++ template engine of the
+    // time rejected the messages JSON, and the prompt silently fell
+    // back to the wrong-format fallbackFormatChat — gemma-4-31b then
+    // hallucinated entire conversations. JSON strings must escape EVERY
+    // control char < 0x20, not just \n \r \t.
+    const allocator = testing.allocator;
+
+    var input: [0x20]u8 = undefined;
+    for (&input, 0..) |*c, i| c.* = @intCast(i);
+
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
+    try appendJsonString(allocator, &buf, &input);
+
+    // No raw control byte may survive in the serialized form.
+    for (buf.items) |c| {
+        try testing.expect(c >= 0x20);
+    }
+
+    // And the result must round-trip through a strict JSON parser byte-exact.
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, buf.items, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings(&input, parsed.value.string);
+}
+
+test "appendJsonString: invalid UTF-8 becomes U+FFFD, valid multibyte is byte-exact" {
+    // Bar: the escaper's output is always well-formed UTF-8 (a strict JSON
+    // parser rejects anything else), and every valid sequence survives unchanged.
+    const allocator = testing.allocator;
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
+    try appendJsonString(allocator, &buf, "\xff\xfe\x80 binary");
+    try testing.expect(std.unicode.utf8ValidateSlice(buf.items));
+    try testing.expectEqualStrings("\"\u{FFFD}\u{FFFD}\u{FFFD} binary\"", buf.items);
+
+    buf.clearRetainingCapacity();
+    const valid = "héllo \u{4e2d}\u{6587} \u{1F600} ok";
+    try appendJsonString(allocator, &buf, valid);
+    try testing.expectEqualStrings("\"" ++ valid ++ "\"", buf.items);
+
+    // A truncated multibyte sequence at end-of-input is one replacement.
+    buf.clearRetainingCapacity();
+    try appendJsonString(allocator, &buf, "a\xe4\xb8");
+    try testing.expectEqualStrings("\"a\u{FFFD}\"", buf.items);
 }
