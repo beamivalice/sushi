@@ -809,9 +809,6 @@ pub fn compute(
     const streamed_mtp_supported = if (streaming_layout) |lay| arch_admission.streamedMtpHead(&config, lay) else false;
     config.stream_mtp_head = mtp_on and streamed_mtp_supported;
     if (!mtp_on) server_state.configured_mtp = false;
-    if (std.mem.eql(u8, config.model_type, "hy_v4_flash") and config.hy4flash != null) {
-        if (!mtp_on) config.hy4flash.?.dfly.layers = 0;
-    }
 
     const is_ledger = bills_ledger.ledgerArch(&config);
     const wired_margin = opts.wired_margin_bytes orelse if (is_ledger)
@@ -1156,6 +1153,10 @@ pub fn compute(
             report.weights_trunk_bytes = split.trunk;
             report.weights_resident_total_bytes = split.trunk +| split.mtp +| split.vision +| extra_resident;
         }
+    }
+
+    if (std.mem.eql(u8, config.model_type, "hy_v4_flash") and config.hy4flash != null) {
+        if (!report.mtp_on) config.hy4flash.?.dfly.layers = 0;
     }
 
     report.weights_and_slots_total_bytes = report.weights_resident_total_bytes +| report.expert_cache_bytes +| report.expert_stream_scratch_bytes;
@@ -2488,4 +2489,105 @@ test "memory-bill: cached envelope auto-discovery skips visionless envelopes for
     defer txt_vis.deinit();
     try writeText(&r_vis_hit, &txt_vis.writer);
     try testing.expect(std.mem.indexOf(u8, txt_vis.written(), "covered by shared wide arena") != null);
+}
+
+test "memory-bill: streamed Hy4 fills slabs in place so analytical wide_arena_bytes matches resident at the same chunk" {
+    if (comptime !@hasField(arch_registry.Tag, "hy4flash")) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const hy4_cfg_json = @import("hy4flash/hy4_config.zig").release_config;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = hy4_cfg_json });
+
+    const trunk_bytes: u64 = 64 * MiB;
+    const vision_bytes: u64 = 16 * MiB;
+    const dfly_bytes: u64 = 8 * MiB;
+    // BF16 fused routed experts for Hy4 release: 41 MoE layers (1..41), 512 experts, moe_inter=1536, latent=1536.
+    // gate_up_proj: [512, 3072, 1536] BF16, down_proj: [512, 1536, 1536] BF16 -> 14,155,776 B/expert.
+    const gu_bytes: u64 = 512 * 3072 * 1536 * 2;
+    const dn_bytes: u64 = 512 * 1536 * 1536 * 2;
+    const per_expert_bytes: u64 = (gu_bytes + dn_bytes) / 512;
+
+    var hdr: std.Io.Writer.Allocating = .init(a);
+    defer hdr.deinit();
+    var idx: std.Io.Writer.Allocating = .init(a);
+    defer idx.deinit();
+
+    var off: u64 = 0;
+    try hdr.writer.writeAll("{");
+    try idx.writer.writeAll("{\"weight_map\":{");
+    try hdr.writer.print("\"model.embed_tokens.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ trunk_bytes / 2, off, off + trunk_bytes });
+    try idx.writer.writeAll("\"model.embed_tokens.weight\":\"model-00001-of-00001.safetensors\"");
+    off += trunk_bytes;
+    try hdr.writer.print(",\"vit.embeddings.patch_embedding.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ vision_bytes / 2, off, off + vision_bytes });
+    try idx.writer.writeAll(",\"vit.embeddings.patch_embedding.weight\":\"model-00001-of-00001.safetensors\"");
+    off += vision_bytes;
+    try hdr.writer.print(",\"model.dfly_layers.0.input_layernorm.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ dfly_bytes / 2, off, off + dfly_bytes });
+    try idx.writer.writeAll(",\"model.dfly_layers.0.input_layernorm.weight\":\"model-00001-of-00001.safetensors\"");
+    off += dfly_bytes;
+    for (1..42) |layer| {
+        try hdr.writer.print(",\"model.layers.{d}.mlp.experts.gate_up_proj\":{{\"dtype\":\"BF16\",\"shape\":[512,3072,1536],\"data_offsets\":[{d},{d}]}}", .{ layer, off, off + gu_bytes });
+        try idx.writer.print(",\"model.layers.{d}.mlp.experts.gate_up_proj\":\"model-00001-of-00001.safetensors\"", .{layer});
+        off += gu_bytes;
+        try hdr.writer.print(",\"model.layers.{d}.mlp.experts.down_proj\":{{\"dtype\":\"BF16\",\"shape\":[512,1536,1536],\"data_offsets\":[{d},{d}]}}", .{ layer, off, off + dn_bytes });
+        try idx.writer.print(",\"model.layers.{d}.mlp.experts.down_proj\":\"model-00001-of-00001.safetensors\"", .{layer});
+        off += dn_bytes;
+    }
+    try hdr.writer.writeAll("}");
+    try idx.writer.writeAll("}}");
+
+    try writeSparseSafetensors(io, tmp.dir, "model-00001-of-00001.safetensors", hdr.written(), off);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx.written() });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const m_ultra = MachineProfile.fromSynthetic("applegpu_g17d", 256 * GiB, 240 * GiB, 240 * GiB);
+
+    // 1. Streamed text-only (--no-vision) at chunk 512: zero expert_fill_peak_bytes so streamed == resident.
+    var r_stream = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .ssd_budget_bytes = 20 * GiB,
+        .prefill_chunk_max = 512,
+        .ctx_size = 4096,
+        .vision_flag = false,
+        .mtp_flag = false,
+    }, m_ultra);
+    defer r_stream.deinit(a);
+    try testing.expect(r_stream.fits);
+    try testing.expect(!r_stream.resident_experts);
+    try testing.expect(r_stream.expert_slots_per_layer >= 20);
+    try testing.expectEqual(ArenaSource.analytical_preload_bound, r_stream.arena_source);
+
+    // Compare against the same Hy4 config's resident warmChunkPeakBytes at chunk 512 (zero expert_fill_peak_bytes).
+    var cfg_res = try model_mod.parseConfigText(io, a, "", hy4_cfg_json);
+    defer cfg_res.deinit(a);
+    cooler_side.forTest(&cfg_res, true);
+    const saved_kv = server_state.configured_kv_quant;
+    defer server_state.configured_kv_quant = saved_kv;
+    server_state.configured_kv_quant = kv_quant.KVQuantConfig.engine_default;
+    const expected_wide = bills_mlx.warmChunkPeakBytes(&cfg_res, 8, 512);
+    try testing.expectEqual(expected_wide, r_stream.wide_arena_bytes);
+    try testing.expectEqual(16 * per_expert_bytes + expert_plan.BOUNCE_BYTES, r_stream.expert_stream_scratch_bytes);
+
+    // 2. Streamed with vision=on at chunk 512: analytical wide_arena_bytes honestly covers the D97 vision encode
+    //    arena (~2.74 GiB measured on release at 9,216 patches) and still matches resident with keeps_tower=true.
+    var r_vis = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .ssd_budget_bytes = 20 * GiB,
+        .prefill_chunk_max = 512,
+        .ctx_size = 4096,
+        .vision_flag = true,
+        .mtp_flag = false,
+    }, m_ultra);
+    defer r_vis.deinit(a);
+    try testing.expect(r_vis.fits);
+    try testing.expect(r_vis.vision_on);
+    try testing.expectEqual(ArenaSource.analytical_preload_bound, r_vis.arena_source);
+    try testing.expect(r_vis.wide_arena_bytes >= 2_792 * MiB);
+    try testing.expect(r_vis.wide_arena_bytes < 3_100 * MiB);
+    var cfg_res_vis = cfg_res;
+    cfg_res_vis.keeps_tower = true;
+    try testing.expectEqual(bills_mlx.warmChunkPeakBytes(&cfg_res_vis, 8, 512), r_vis.wide_arena_bytes);
 }

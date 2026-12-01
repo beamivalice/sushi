@@ -9,6 +9,7 @@ const log = @import("../log.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const vision_common = @import("../vision_common.zig");
 const arch_media = @import("../arch/media.zig");
+const hy4_config = @import("hy4_config.zig");
 const hy4_vision = @import("hy4_vision.zig");
 const hy4_encode_plan = @import("hy4_encode_plan.zig");
 
@@ -16,8 +17,8 @@ pub const mode = .hy4flash;
 
 /// An image's pixel bounds, from the release's processor_config.json; the engine caps the top at
 /// `vision_common.ENGINE_MAX_PIXELS`, as it does Qwen's.
-const min_pixels: u32 = 4096;
-const max_pixels: u32 = 4194304;
+const min_pixels: u32 = hy4_config.vision_min_pixels;
+const max_pixels: u32 = hy4_config.vision_max_pixels;
 
 pub const Tower = struct {
     tower: hy4_vision.Tower,

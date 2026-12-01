@@ -665,7 +665,8 @@ pub fn fp8ExpertScratchBytes(layout: expert_plan.quant.Layout, geometry: expert_
 
 /// The expert fill peak a streamed load and its requests bill. Flash-Next's streamed prefill peaked no higher than
 /// its resident one, the union workspace and bounce already inside the budget (engine-expert-streaming.md#budget).
-/// DeepSeek fills preallocated slabs in place: its fill stages nothing beyond the workspace and bounce the budget holds.
+/// Architectures with `fills_slabs_in_place` (DeepSeek, Hy4-Flash) fill preallocated slabs in place: their fill stages
+/// nothing beyond the workspace and bounce the budget holds.
 pub fn billedFillPeakBytes(config: *const model_mod.ModelConfig, prefill_peak_bytes: u64) u64 {
     return if (config.longCtxGated() or arch_config.fact(config, "fills_slabs_in_place")) 0 else prefill_peak_bytes;
 }
@@ -1150,6 +1151,25 @@ test "a streamed Flash-Next load bills no expert fill peak; MiMo and GLM keep th
     try testing.expectEqual(@as(u64, 0), billedFillPeakBytes(&qwen, fill));
     try testing.expectEqual(fill, billedFillPeakBytes(&mimo, fill));
     try testing.expectEqual(fill, billedFillPeakBytes(&glm, fill));
+}
+
+test "a streamed Hy4-Flash load fills preallocated slabs in place: zero fill peak, loadStagingBytes bills workspace only" {
+    try test_note.needArchs(&.{"hy4flash"});
+    const fill: u64 = 3_500_000_000;
+    const workspace: u64 = 1_821_392_896;
+    const hy4 = model_mod.ModelConfig{ .model_type = "hy_v4_flash", .expert_streaming = true };
+    try testing.expectEqual(@as(u64, 0), billedFillPeakBytes(&hy4, fill));
+    // Served Hy4 routes within its cache (no union workspace -> 0 or tiny union_meta_bytes);
+    // offline layer-major capture disables union_within_cache and bills its union workspace once.
+    try testing.expectEqual(@as(u64, 0), loadStagingBytes(&hy4, billedFillPeakBytes(&hy4, fill), 0));
+    try testing.expectEqual(workspace, loadStagingBytes(&hy4, billedFillPeakBytes(&hy4, fill), workspace));
+    // Non-in-place archs keep their fill peak unchanged.
+    const mimo = model_mod.ModelConfig{ .model_type = "mimo_v2", .expert_streaming = true };
+    const glm = model_mod.ModelConfig{ .model_type = "glm5_next", .expert_streaming = true };
+    try testing.expectEqual(fill, billedFillPeakBytes(&mimo, fill));
+    try testing.expectEqual(fill, loadStagingBytes(&mimo, billedFillPeakBytes(&mimo, fill), workspace));
+    try testing.expectEqual(fill, billedFillPeakBytes(&glm, fill));
+    try testing.expectEqual(fill, loadStagingBytes(&glm, billedFillPeakBytes(&glm, fill), workspace));
 }
 
 test "settings precedence: a prefix-cache number the operator named is used as given" {

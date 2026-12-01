@@ -131,9 +131,9 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
 - The load's fit check prices serving at the per-request ladder's floor rung (512), since a request picks its own
   rung against free memory; a pinned chunk is priced as given; an explicit
   `--prefill-chunk-min` sets the floor the load proves.
-- **A streamed Flash-Next bills no expert fill peak** (`bills.billedFillPeakBytes`); MiMo and GLM keep theirs. The
+- **Streamed Flash-Next, DeepSeek-V4.1, and Hy4-Flash bill no expert fill peak** (`bills.billedFillPeakBytes`); MiMo and GLM keep theirs. The
   fill peak (`fillPeakBytes`: two union workspaces, a cache layer, a batch) rode on top of a budget that already holds
-  the union workspace and the bounce. M1 Max, `--ssd-budget-gb 23`, kv8, lean: a cold 8k prompt peaked 1,224 MiB over
+  the union workspace and the bounce. DeepSeek-V4.1 and Hy4-Flash declare `fills_slabs_in_place = true` in their `arch.zig` `config_facts` because `expert_stream.Engine` fills their preallocated zero-copy Metal slabs in place; `bills.loadStagingBytes` bills `workspace_bytes` once at load (plus `expertPoolBytes()` where used — full union workspace on DeepSeek and Hy4 `--layer-major` capture, ~0.64 MiB `union_meta_bytes` or 0 on served Hy4 with `union_within_cache = true`). M1 Max, `--ssd-budget-gb 23`, kv8, lean: a cold 8k prompt peaked 1,224 MiB over
   the loaded weights and a 45k 1,683, the resident pack's own peak, against bills of 3,270 and 3,821 that carried it.
 - Admission `budget + planned KV (+ the largest image encode under --vision) <= wired limit`; the refusal names the
   `iogpu.wired_limit_mb` that would admit.
