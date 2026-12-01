@@ -20,6 +20,7 @@ const slot_admission = @import("slot_admission.zig");
 const model_registry_mod = @import("model_registry.zig");
 const bills_mod = @import("bills.zig");
 const bills_machine = @import("bills_machine.zig");
+const bills_refusal = @import("bills_refusal.zig");
 const forward_refusal_mod = @import("forward_refusal.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const Generator = generate_mod.Generator;
@@ -2034,7 +2035,7 @@ test "a fixed refusal text, which knows no pack, offers no smaller pack" {
         loadRefusalFor(error.ExpertCacheDoesNotFit).?.message,
         loadRefusalFor(error.SsdBudgetExceedsWiredLimit).?.message,
         // Past what this Mac may wire: the process's wired bytes span every loaded model.
-        bills_mod.userWireWarning(&buf, 117 * gib, .{ 116 * gib, 116 * gib }, 0, 128 * gib).?,
+        bills_refusal.userWireWarning(&buf, 117 * gib, .{ 116 * gib, 116 * gib }, 0, 128 * gib).?,
     };
     for (texts) |text| {
         errdefer std.debug.print("{s}\n", .{text});
@@ -2183,7 +2184,7 @@ test "a memory-refused load's 503 carries the check's whole text, its lines inta
     const a = std.testing.allocator;
     var text_buf: [2048]u8 = undefined;
     const gib: u64 = 1 << 30;
-    const text = bills_mod.loadMemoryRefusalText(&text_buf, .{ .needed = 20 * gib, .avail = bills_machine.sushiAvailable(12 * gib, 0, 29 * gib, 0, 28 * gib), .wired_beside = 0 });
+    const text = bills_refusal.loadMemoryRefusalText(&text_buf, .{ .needed = 20 * gib, .avail = bills_machine.sushiAvailable(12 * gib, 0, 29 * gib, 0, 28 * gib), .wired_beside = 0 });
     const context = model_registry_mod.MemoryContextRefusal{ .requested = 9, .maximum = 4, .needed = 1, .available = 0, .kv_bits = 8, .chunk = 512 };
     const message = try loadRefusalMessage(a, error.InsufficientMemory, loadRefusalFor(error.InsufficientMemory).?, context, text);
     defer a.free(message);

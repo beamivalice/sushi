@@ -85,6 +85,7 @@ pub const token_sink = @import("scheduler/token_sink.zig");
 const vision_queue = @import("vision_queue.zig");
 const model_load = @import("model_load.zig");
 const bills = @import("bills.zig");
+const bills_refusal = @import("bills_refusal.zig");
 const sched = @import("arch/sched.zig");
 const arch_prefix = @import("arch/prefix.zig");
 
@@ -2251,7 +2252,7 @@ pub const Scheduler = struct {
                 };
                 switch (gate_solved) {
                     .too_small => |ts| {
-                        const src: bills.BudgetSource = if (settings_choice.origin == .flag) .flag else .setting;
+                        const src: bills_refusal.BudgetSource = if (settings_choice.origin == .flag) .flag else .setting;
                         var text_buf: [640]u8 = undefined;
                         if (ts.below_vision) {
                             const text = model_load.memoryBudgetVisionRefusal(&text_buf, settings_choice.tenths, pack.split.vision, ts.min_tenths, src);
@@ -2259,7 +2260,7 @@ pub const Scheduler = struct {
                             rep.record(text);
                             return error.SsdBudgetBelowVision;
                         }
-                        const text = bills.memoryBudgetBelowText(&text_buf, settings_choice.tenths, .{
+                        const text = bills_refusal.memoryBudgetBelowText(&text_buf, settings_choice.tenths, .{
                             .min_tenths = ts.min_tenths,
                             .total_need_bytes = ts.floor.total_need_bytes,
                             .weights_and_scratch_bytes = ts.floor.weights_budget_bytes -| ts.floor.cache_bytes,
@@ -2364,7 +2365,7 @@ pub const Scheduler = struct {
                 } else {
                     var text_buf: [768]u8 = undefined;
                     const refusal_mem = self.registry.memCapForRefusalLocked(entry.id, estimated);
-                    const text = bills.residentBudgetRefusalText(&text_buf, estimated, refusal_mem.cap, refusal_mem.held, self.registry.countLoadedLocked());
+                    const text = bills_refusal.residentBudgetRefusalText(&text_buf, estimated, refusal_mem.cap, refusal_mem.held, self.registry.countLoadedLocked());
                     log.err("Refusing to load {s}: {s}\n", .{ entry.id, text });
                     rep.record(text);
                 }

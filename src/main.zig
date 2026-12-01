@@ -39,6 +39,7 @@ const server_mod = @import("server.zig");
 const server_state = @import("server_state.zig");
 const bills_mod = @import("bills.zig");
 const bills_machine = @import("bills_machine.zig");
+const bills_refusal = @import("bills_refusal.zig");
 const scheduler_mod = @import("scheduler.zig");
 const model_load = @import("model_load.zig");
 const expert_stream_mod = @import("expert_stream.zig");
@@ -1625,7 +1626,7 @@ fn pinLaunchFlags(given: struct { ctx_size: u32, kv_quant: ?[]const u8, mtp: ?bo
     if (given.mtp) |m| locks.modelMut("mtp").pin("{s}", .{if (m) "on" else "off"});
     if (memory_budget_tenths != 0) {
         var mbuf: [16]u8 = undefined;
-        const text = bills_mod.formatTenthsGb(&mbuf, memory_budget_tenths);
+        const text = bills_refusal.formatTenthsGb(&mbuf, memory_budget_tenths);
         locks.modelMut("memory_budget_gb").pin("{s}", .{text});
         locks.modelMut("ssd_budget_gb").pin("--memory-budget-gb {s}", .{text});
     }

@@ -19,6 +19,7 @@ const model_load = @import("model_load.zig");
 const model_registry_mod = @import("model_registry.zig");
 const model_discovery = @import("model_discovery.zig");
 const bills = @import("bills.zig");
+const bills_refusal = @import("bills_refusal.zig");
 const model_settings = @import("model_settings.zig");
 const metrics = @import("status.zig");
 const arch_chat = @import("arch/chat.zig");
@@ -86,7 +87,7 @@ pub fn streamingRowPartWith(buf: []u8, candidate: bool, required: bool, memory_b
     w.writeAll(head) catch return head;
     if (memory_budget_tenths > 0) {
         var mbuf: [16]u8 = undefined;
-        w.print(",\"memory_budget_gb\":{s}", .{bills.formatTenthsGb(&mbuf, memory_budget_tenths)}) catch return head;
+        w.print(",\"memory_budget_gb\":{s}", .{bills_refusal.formatTenthsGb(&mbuf, memory_budget_tenths)}) catch return head;
     }
     if (ssd_budget_gb > 0) {
         w.print(",\"ssd_budget_gb\":{d}", .{ssd_budget_gb}) catch return head;

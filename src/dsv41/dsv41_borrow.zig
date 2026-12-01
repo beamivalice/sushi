@@ -13,7 +13,7 @@ const cfg_mod = @import("dsv41_config.zig");
 const ModelConfig = @import("../model.zig").ModelConfig;
 const Config = cfg_mod.Config;
 const cooler_side = @import("../cooler_side.zig");
-const Mem = @import("../bills.zig").Mem;
+const Mem = @import("../bills_refusal.zig").Mem;
 const dsv41_model = @import("dsv41_model.zig");
 
 /// The live headroom (`bills.headroomNow`), installed by the server. Unset (tests, `sushi kld`), nothing is ever released.

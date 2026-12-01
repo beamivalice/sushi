@@ -3,6 +3,7 @@
 const std = @import("std");
 const bills = @import("../bills.zig");
 const bills_machine = @import("../bills_machine.zig");
+const bills_refusal = @import("../bills_refusal.zig");
 const dsv41_bill = @import("dsv41_bill.zig");
 const dsv41_borrow = @import("dsv41_borrow.zig");
 const dsv41_wide_bytes = @import("dsv41_wide_bytes.zig");
@@ -486,7 +487,7 @@ test "DeepSeek: the iogpu.wired_limit_mb a refused ssd budget names admits that 
         raised.ceiling.declared = mb * MiB;
         if (bills.expertCacheRefusal(&config, 0, raised)) |again| {
             var buf: [2048]u8 = undefined;
-            std.debug.print("margin {d} GiB, iogpu.wired_limit_mb {d}, --ssd-budget-gb {d}: the refusal names {d}, under which the same check refuses again:\n{s}\n", .{ margin_gib, wired_mb, config.expert_ssd_budget_bytes / GiB, mb, bills.loadMemoryRefusalText(&buf, again.refusal) });
+            std.debug.print("margin {d} GiB, iogpu.wired_limit_mb {d}, --ssd-budget-gb {d}: the refusal names {d}, under which the same check refuses again:\n{s}\n", .{ margin_gib, wired_mb, config.expert_ssd_budget_bytes / GiB, mb, bills_refusal.loadMemoryRefusalText(&buf, again.refusal) });
             return error.TestUnexpectedResult;
         }
     };
@@ -731,7 +732,7 @@ test "DeepSeek: the RAM default a load takes passes every check the load runs on
     const at = plan.planAt(d.bytes).?;
     if (bills.expertCacheRefusal(&at.config, at.resident, readings)) |refused| {
         var buf: [2048]u8 = undefined;
-        std.debug.print("the RAM default {d} GiB is refused at the load:\n{s}\n", .{ d.bytes >> 30, bills.loadMemoryRefusalText(&buf, refused.refusal) });
+        std.debug.print("the RAM default {d} GiB is refused at the load:\n{s}\n", .{ d.bytes >> 30, bills_refusal.loadMemoryRefusalText(&buf, refused.refusal) });
         return error.TestUnexpectedResult;
     }
     try t.expect(!bills_machine.memInsufficientForLoad(at.resident, readings.preflightAvailable().bytes, plan.needAt(d.bytes).?));

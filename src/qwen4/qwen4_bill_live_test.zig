@@ -1,6 +1,7 @@
 //! Flash-Next bills against live memory: the request chunk chooser, SSD-first and the reservation clamp.
 const bills = @import("../bills.zig");
 const bills_machine = @import("../bills_machine.zig");
+const bills_refusal = @import("../bills_refusal.zig");
 const fixtures = @import("../bills_fixtures_test.zig");
 const launch_state = @import("../server_state.zig");
 const model_mod = @import("../model.zig");
@@ -600,7 +601,7 @@ test "Flash-Next: the ssd budget a resident or streamed preflight refusal names 
         const at = plan_at.planAt(fits << 30).?;
         if (bills.expertCacheRefusal(&at.config, at.resident, readings)) |refused| {
             var buf: [2048]u8 = undefined;
-            std.debug.print("--ctx-size {d}, wired {d} MB, free {d} GiB: the named --ssd-budget-gb {d} is refused by the fit check:\n{s}\n", .{ ctx, wired_mb, free_gib, fits, bills.loadMemoryRefusalText(&buf, refused.refusal) });
+            std.debug.print("--ctx-size {d}, wired {d} MB, free {d} GiB: the named --ssd-budget-gb {d} is refused by the fit check:\n{s}\n", .{ ctx, wired_mb, free_gib, fits, bills_refusal.loadMemoryRefusalText(&buf, refused.refusal) });
             return error.TestUnexpectedResult;
         }
         try t.expect(plan_at.needAt(fits << 30).? <= readings.preflightAvailable().bytes.?);

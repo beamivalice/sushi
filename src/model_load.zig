@@ -57,6 +57,7 @@ const sampler = @import("sampler.zig");
 const testing = std.testing;
 const bills = @import("bills.zig");
 const bills_machine = @import("bills_machine.zig");
+const bills_refusal = @import("bills_refusal.zig");
 const static_bill = @import("static_bill.zig");
 const ledger_mod = @import("ledger.zig");
 const slot_admission = @import("slot_admission.zig");
@@ -961,7 +962,7 @@ fn limitsDefault(tier: RamTier, resident_need: u64, beside: u64, limits: BudgetL
 pub fn budgetOriginLine(buf: []u8, choice: SsdBudgetChoice, resident: bool) []const u8 {
     if (choice.mode == .total_memory) {
         var tbuf: [16]u8 = undefined;
-        const ts = bills.formatTenthsGb(&tbuf, choice.tenths);
+        const ts = bills_refusal.formatTenthsGb(&tbuf, choice.tenths);
         return (switch (choice.origin) {
             .flag => std.fmt.bufPrint(buf, "[expert-stream] memory budget {s} GiB (--memory-budget-gb)", .{ts}),
             .model_settings => std.fmt.bufPrint(buf, "[expert-stream] memory budget {s} GiB (model-settings.json)", .{ts}),
@@ -1232,7 +1233,7 @@ pub const StreamingPack = struct {
 
 /// Budget-invariant streaming geometry computed ONCE from a `CheckpointCatalog` so every
 /// `planFromGeometry`, `packFromGeometry`, `solveMemoryBudgetForPack`, `memoryBudgetThatFits`,
-/// `bills.streamedBudgetThatFits`, and `bills.smallestBudgetGb` step is pure O(1) in-memory
+/// `bills.streamedBudgetThatFits`, and `bills_refusal.smallestBudgetGb` step is pure O(1) in-memory
 /// arithmetic with zero syscalls and zero allocations.
 pub const StreamingGeometry = struct {
     layout: expert_stream_mod.quant.Layout,
@@ -1616,7 +1617,7 @@ fn totalMemoryPlanFitsReadings(eval: TotalMemoryEval, beside_drafter: u64, mtp_o
 }
 
 /// PURE: largest `--memory-budget-gb` (in tenths of GiB) strictly below `upper_tenths` whose solved plan passes all
-/// three checks on `readings`; 0 when none does. Pass `bills.memory_budget_max_tenths + 1` to include `512.0`.
+/// three checks on `readings`; 0 when none does. Pass `bills_refusal.memory_budget_max_tenths + 1` to include `512.0`.
 pub fn memoryBudgetThatFits(
     upper_tenths: u32,
     pack: *const StreamingPack,
@@ -1626,7 +1627,7 @@ pub fn memoryBudgetThatFits(
     readings: bills_machine.FitReadings,
 ) u32 {
     if (upper_tenths <= 1) return 0;
-    const cap_tenths: u32 = @min(upper_tenths - 1, bills.memory_budget_max_tenths);
+    const cap_tenths: u32 = @min(upper_tenths - 1, bills_refusal.memory_budget_max_tenths);
     const probe = solveMemoryBudgetForPack(pack, 1, vision, beside_drafter, mtp_on) catch return 0;
     const min_tenths: u32 = switch (probe) {
         .fits => 1,
@@ -1665,7 +1666,7 @@ pub fn memoryBudgetBreakdownLine(buf: []u8, asked_tenths: u32, plan: StreamingPl
     var tbuf: [16]u8 = undefined;
     var kept_buf: [48]u8 = undefined;
     return std.fmt.bufPrint(buf, "[expert-stream] memory budget {s} GiB -> weights/cache {d:.2} GB (trunk {d:.2} GB, mtp {d:.2} GB, vision {d:.2} GB, workspace {d:.2} GB, selected {d:.2} GB, bounce {d:.2} GB, mlx pool {d:.2} GB{s}, expert cache {d:.2} GB = {d} slots/layer{s}) + serving/KV/arena {d:.2} GB = {d:.2} GB total", .{
-        bills.formatTenthsGb(&tbuf, asked_tenths),
+        bills_refusal.formatTenthsGb(&tbuf, asked_tenths),
         @as(f64, @floatFromInt(b.weights_budget_bytes)) / 1e9,
         @as(f64, @floatFromInt(led.trunk_bytes)) / 1e9,
         @as(f64, @floatFromInt(led.mtp_bytes)) / 1e9,
@@ -1689,7 +1690,7 @@ pub fn memoryBudgetBreakdownLine(buf: []u8, asked_tenths: u32, plan: StreamingPl
 pub fn residentContextTradeDownLine(buf: []u8, asked_tenths: u32, budget_bytes: u64, ev: TotalMemoryEval) ?[]const u8 {
     if (!ev.breakdown.resident or bills.expertStreamingPinnedContext(&ev.config) > 0) return null;
     var tbuf: [16]u8 = undefined;
-    const budget_s = bills.formatTenthsGb(&tbuf, asked_tenths);
+    const budget_s = bills_refusal.formatTenthsGb(&tbuf, asked_tenths);
     const default_ctx = bills.ledgerWindow(&ev.config);
     if (bills.ledgerArch(&ev.config)) {
         const min_chunk = bills.chunkBoundsOf(&ev.config).min;
@@ -1707,11 +1708,11 @@ pub fn residentContextTradeDownLine(buf: []u8, asked_tenths: u32, budget_bytes: 
 }
 
 /// Refusal text when `--memory-budget-gb` fits text-only but cannot hold the vision tower + encode reserve.
-pub fn memoryBudgetVisionRefusal(buf: []u8, asked_tenths: u32, tower_bytes: u64, min_tenths: u32, source: bills.BudgetSource) []const u8 {
+pub fn memoryBudgetVisionRefusal(buf: []u8, asked_tenths: u32, tower_bytes: u64, min_tenths: u32, source: bills_refusal.BudgetSource) []const u8 {
     var asked_buf: [16]u8 = undefined;
     var min_buf: [16]u8 = undefined;
-    const asked_s = bills.formatTenthsGb(&asked_buf, asked_tenths);
-    const min_s = bills.formatTenthsGbDecimal(&min_buf, min_tenths);
+    const asked_s = bills_refusal.formatTenthsGb(&asked_buf, asked_tenths);
+    const min_s = bills_refusal.formatTenthsGbDecimal(&min_buf, min_tenths);
     const tower_gb = @as(f64, @floatFromInt(tower_bytes)) / 1e9;
     return (switch (source) {
         .flag => std.fmt.bufPrint(buf, "[vision] --memory-budget-gb {s} cannot hold the vision tower ({d:.2} GB) beside two expert slots per layer and serving; raise to --memory-budget-gb {s} or pass --no-vision", .{ asked_s, tower_gb, min_s }),
@@ -1762,7 +1763,7 @@ fn visionLoadLine(buf: []u8, choice: model_settings.VisionChoice, streamed: bool
 }
 
 /// The streamed preflight's need at another ssd budget, as this load's planner plans it (null: the planner refuses it).
-fn smallerPackOf(model_dir: []const u8) bills.LoadMemoryRefusal.SmallerPack {
+fn smallerPackOf(model_dir: []const u8) bills_refusal.LoadMemoryRefusal.SmallerPack {
     const smaller = arch_packs.smallerPack(model_dir) orelse return .unknown;
     return if (smaller) .exists else .none;
 }
@@ -1802,7 +1803,7 @@ pub fn LoadPlannerOf(comptime Plan: type) type {
     };
 }
 
-/// Zero-syscall refusal text over a precomputed `StreamingGeometry` (`bills.smallestBudgetGb` runs purely in memory).
+/// Zero-syscall refusal text over a precomputed `StreamingGeometry` (`bills_refusal.smallestBudgetGb` runs purely in memory).
 pub fn ssdBudgetBelowRefusalFromGeometry(
     buf: []u8,
     config: *const ModelConfig,
@@ -1812,20 +1813,20 @@ pub fn ssdBudgetBelowRefusalFromGeometry(
     vision: bool,
     assistant: u64,
 ) []const u8 {
-    const floor = bills.smallestBudgetGb(budget.bytes >> 30, PreparedPlanFloor{
+    const floor = bills_refusal.smallestBudgetGb(budget.bytes >> 30, PreparedPlanFloor{
         .config = config,
         .geom = if (geom) |g| g.* else null,
         .vision = vision,
         .assistant = assistant,
     });
-    return bills.ssdBudgetBelowText(buf, budget.bytes >> 30, floor, switch (budget.origin) {
+    return bills_refusal.ssdBudgetBelowText(buf, budget.bytes >> 30, floor, switch (budget.origin) {
         .flag => .flag,
         .ram_default => .ram_default,
         .model_settings, .none => .setting,
     }, smallerPackOf(model_dir) == .exists);
 }
 
-/// What a budget's plan holds beside its expert cache, null when the plan refuses it (`bills.smallestBudgetGb`).
+/// What a budget's plan holds beside its expert cache, null when the plan refuses it (`bills_refusal.smallestBudgetGb`).
 /// The refusal of a streamed load whose ssd budget holds less than its pack beside two cache slots per layer, naming
 /// the smallest budget its planner makes; in `buf`. The load and its registry gate refuse in this one text.
 pub fn ssdBudgetBelowRefusal(buf: []u8, io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, model_dir: []const u8, budget: SsdBudgetChoice, vision: bool, assistant: u64) []const u8 {
@@ -3405,7 +3406,7 @@ pub fn resolveStreamingBudgetPlan(
         const solved = try solveMemoryBudgetForPack(&pack, budget.bytes, req.load_vision, 0, mtp_on);
         switch (solved) {
             .too_small => |ts| {
-                const src: bills.BudgetSource = switch (budget.origin) {
+                const src: bills_refusal.BudgetSource = switch (budget.origin) {
                     .flag => .flag,
                     .ram_default => .ram_default,
                     .model_settings, .none => .setting,
@@ -3418,7 +3419,7 @@ pub fn resolveStreamingBudgetPlan(
                     return error.SsdBudgetBelowVision;
                 }
                 const smaller_exists = if (req.profile == .serve) smallerPackOf(req.model_dir) == .exists else false;
-                const text = bills.memoryBudgetBelowText(&text_buf, budget.tenths, .{
+                const text = bills_refusal.memoryBudgetBelowText(&text_buf, budget.tenths, .{
                     .min_tenths = ts.min_tenths,
                     .total_need_bytes = ts.floor.total_need_bytes,
                     .weights_and_scratch_bytes = ts.floor.weights_budget_bytes -| ts.floor.cache_bytes,
@@ -4005,7 +4006,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 }
             }
             var text_buf: [2048]u8 = undefined;
-            const text = bills.loadMemoryRefusalText(&text_buf, refusal);
+            const text = bills_refusal.loadMemoryRefusalText(&text_buf, refusal);
             log.err("{s}\n", .{text});
             if (@TypeOf(params) == *LoadRequest) params.recordRefusalText(text);
             return refused.err;
@@ -4118,13 +4119,13 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         }
         var avail_buf: [192]u8 = undefined;
         const wired_mb = (reader.readings.ceiling.declared orelse 0) >> 20;
-        const avail_line = bills.sushiAvailableLine(&avail_buf, reader.last.?, wired_mb);
+        const avail_line = bills_refusal.sushiAvailableLine(&avail_buf, reader.last.?, wired_mb);
         var line_buf: [384]u8 = undefined;
-        log.info("[preflight] {s}\n", .{bills.preflightLine(&line_buf, params.config, weights_bytes, needed, avail_line)});
+        log.info("[preflight] {s}\n", .{bills_refusal.preflightLine(&line_buf, params.config, weights_bytes, needed, avail_line)});
         // Every bound that was read refuses here, an exhausted one (read as 0) included.
         if (bills_machine.memInsufficientForLoad(weights_bytes, avail_bytes, needed)) {
             const avail = avail_bytes.?;
-            var refusal = bills.LoadMemoryRefusal{
+            var refusal = bills_refusal.LoadMemoryRefusal{
                 .needed = needed,
                 .avail = reader.last.?,
                 .wired_limit_mb = wired_mb,
@@ -4157,11 +4158,11 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 else
                     inspectStreamingPack(sch.io, sch.allocator, params.config, params.model_dir, assistant);
                 if (pack_res) |pack| {
-                    refusal.stream_fits_tenths = memoryBudgetThatFits(bills.memory_budget_max_tenths + 1, &pack, load_vision, 0, mtp_on, ref_readings);
+                    refusal.stream_fits_tenths = memoryBudgetThatFits(bills_refusal.memory_budget_max_tenths + 1, &pack, load_vision, 0, mtp_on, ref_readings);
                 } else |_| {}
             }
             var text_buf: [2048]u8 = undefined;
-            const text = bills.loadMemoryRefusalText(&text_buf, refusal);
+            const text = bills_refusal.loadMemoryRefusalText(&text_buf, refusal);
             log.err("{s}\n", .{text});
             if (@TypeOf(params) == *LoadRequest) params.recordRefusalText(text);
             return error.InsufficientMemory;
@@ -6178,7 +6179,7 @@ test "solveMemoryBudgetForPack: zero gap between planner and all three checks ac
             .too_small => |ts| ts.min_tenths,
             .fits => return error.TestExpectedTooSmall,
         };
-        try testing.expect(min_tenths > 100 and min_tenths < bills.memory_budget_max_tenths);
+        try testing.expect(min_tenths > 100 and min_tenths < bills_refusal.memory_budget_max_tenths);
         if (min_tenths > 1) {
             const just_below = try solveMemoryBudgetForPack(&pack, bills.memoryBudgetTenthsToBytes(min_tenths - 1), false, 0, false);
             try testing.expect(just_below == .too_small);
@@ -6540,7 +6541,7 @@ test "StreamingGeometry: budget bisection & solveMemoryBudgetForPack run in-memo
     const top_budget: u64 = 64 << 30;
     const need_16 = planner_fast.needAt(16 << 30).?;
     const fits_fast = bills.streamedBudgetThatFits(top_budget, need_16, planner_fast);
-    const floor_fast = bills.smallestBudgetGb(0, PreparedPlanFloor{
+    const floor_fast = bills_refusal.smallestBudgetGb(0, PreparedPlanFloor{
         .config = &cfg,
         .geom = geom,
         .vision = false,
