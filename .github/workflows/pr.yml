@@ -50,7 +50,9 @@ jobs:
       - run: bash tests/hermetic_guards.sh
 
   # Each leg compiles and runs its test binaries (scripts/ci_legs.py; a binary no leg names runs in the last). The
-  # declared step bounds are a big box's: on this 7 GiB runner a ReleaseFast test compile peaks near 3 GiB.
+  # runner's GPU is Apple's paravirtual device, which faults or answers wrongly on the kernels here, so the legs run as a
+  # box without Metal (SUSHI_TEST_NO_GPU): GPU tests skip, as fixture tests do without their packs. The declared step
+  # bounds are a big box's; on this 7 GiB runner a test compile peaks near 1 GiB in Debug.
   test:
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.zig == 'true') }}
@@ -63,6 +65,8 @@ jobs:
     timeout-minutes: 60
     env:
       LEG: ${{ matrix.leg }}
+      OPTIMIZE: Debug
+      SUSHI_TEST_NO_GPU: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -74,12 +78,12 @@ jobs:
       - name: Plan the leg
         id: plan
         run: |
-          zig build test-plan -Doptimize=ReleaseFast
+          zig build test-plan -Doptimize="$OPTIMIZE"
           steps=$(python3 scripts/ci_legs.py --plan zig-out/test-plan.json --leg "$LEG")
           echo "steps=$steps" >> "$GITHUB_OUTPUT"
 
       # The host leg also builds what ships (sushi, sushibar, sushi.metallib), the microbenches and the exl3 host-only
-      # module, as tests/gate.sh does, and runs the model-free scripts on the shipped binary.
+      # module, as tests/gate.sh does.
       - name: Build and test
         env:
           STEPS: ${{ steps.plan.outputs.steps }}
@@ -87,12 +91,14 @@ jobs:
           targets=test
           if [ "$LEG" = host ]; then targets="install ubench exl3-host-check test"; fi
           # shellcheck disable=SC2086
-          zig build $targets $STEPS -Doptimize=ReleaseFast --maxrss 12G --summary all \
+          /usr/bin/time -l zig build $targets $STEPS -Doptimize="$OPTIMIZE" --maxrss 24G --summary all \
             -Dtest-log="$RUNNER_TEMP/tests.tsv" 2>&1 | tee "$RUNNER_TEMP/build.log"
 
       - name: Test report
         if: ${{ !cancelled() }}
-        run: python3 tests/lib/test_log.py summary "$RUNNER_TEMP/tests.tsv" "$RUNNER_TEMP/build.log" | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          python3 tests/lib/test_log.py summary "$RUNNER_TEMP/tests.tsv" "$RUNNER_TEMP/build.log" | tee -a "$GITHUB_STEP_SUMMARY"
+          du -sh .zig-cache ~/.cache/zig || true
 
       - name: Shipped binary checks
         if: ${{ matrix.leg == 'host' }}
@@ -100,7 +106,6 @@ jobs:
           ./zig-out/bin/sushi --version
           ./zig-out/bin/sushi --help > /dev/null
           bash tests/test_mlx_staged_nax.sh
-          bash tests/run.sh --no-build --keep-going
 
   # The one check to require: a prose-only change skips the legs, and a skipped matrix job never reports its legs' names.
   ci:

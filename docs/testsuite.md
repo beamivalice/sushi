@@ -543,13 +543,16 @@ arch domain when it reaches that arch widely. A rebase that touched none of its 
 - `guards` runs `tests/hermetic_guards.sh` and `test_no_local_paths.sh` on a macOS runner without zig, where the
   quiet-runner guard skips; the release and gate guards stub macOS tools, so Linux cannot run them.
 - `test` is five legs, each the test binaries `scripts/ci_legs.py` gives it (a binary no leg names runs in the last),
-  compiled and run ReleaseFast as the gate does. The host leg also builds what ships, checks the staged mlx, and runs
-  `tests/run.sh` (the hermetic and host scripts). Each leg prints `tests/lib/test_log.py`'s summary.
+  compiled and run in Debug, whose safety checks the gate's ReleaseFast run lacks. The host leg also builds what ships,
+  the microbenches and `exl3-host-check`, and checks the staged mlx. Each leg prints `tests/lib/test_log.py`'s summary.
+  `tests/run.sh` stays local: on the runner its hermetic and host scripts need tools it lacks (bun, torch, a PyYAML
+  python) and `test_arch_drop.sh` alone took 23 minutes.
 - The runner (3 cores, 7 GiB, `VirtualMac2,1`) has an Apple Paravirtual GPU, which faults or answers wrongly on the
-  kernels here: `mlx.requireGpu` skips there, and a fixture test skips without its fixture. A green run proves the
-  build, the CPU tests and every test's compile, never a kernel's bytes.
-- A test step declares the RSS of a big box's compile (up to 10 GiB); on the runner a ReleaseFast test compile peaks
-  near 3 GiB, so the legs pass `--maxrss 12G`. A Debug compile is no faster there.
+  kernels here, so the legs set `SUSHI_TEST_NO_GPU=1`: GPU tests skip, and a fixture test skips without its fixture. A
+  green run proves the build, the CPU tests and every test's compile, never a kernel's bytes.
+- A test step declares the RSS of a big box's compile (up to 10 GiB); on the runner a test compile peaks near 3 GiB in
+  ReleaseFast and 1 GiB in Debug, so the legs pass `--maxrss 24G` and two compiles overlap. `test-kernels` compiled
+  in 2 minutes in Debug and 5 in ReleaseFast.
 
 ## Integration scripts
 

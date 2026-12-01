@@ -1781,7 +1781,6 @@ test "under a budget the pool hands the open pass over for the free buffers it b
 }
 
 test "what is built with the cap lifted stays, and the cap comes back raised by it" {
-    try mlx.requireGpu();
     const t = std.testing;
     const s = try st();
     const was = s.pool.pool_limit;
