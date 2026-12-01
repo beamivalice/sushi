@@ -3,7 +3,9 @@
 const std = @import("std");
 const qwen4_common = @import("qwen4_common.zig");
 const model_mod = @import("../model.zig");
-const bills = @import("../bills.zig");
+const bills_policy = @import("../bills_policy.zig");
+const bills_mlx = @import("../bills_mlx.zig");
+const bills_server_state = @import("../server_state.zig");
 const trunk_mod = @import("../trunk.zig");
 const qwen4_exp = @import("qwen4_exp.zig");
 const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
@@ -21,7 +23,7 @@ const pool_class = @import("../tensor/pool_class.zig");
 /// A Qwen request commits its whole cache at admission (`bills.cacheCommitBytes`), as GLM's does: admission counts
 /// what it is still to grow beside the requests it admits after it.
 pub fn commitBytes(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_bits: u64, chunk: u64, mtp_on: bool) ?u64 {
-    return bills.cacheCommitBytes(config, prompt_len, max_tokens, kv_bits, chunk, mtp_on);
+    return bills_mlx.cacheCommitBytes(config, prompt_len, max_tokens, kv_bits, chunk, mtp_on);
 }
 
 /// The recurrent state sets a speculative round keeps past its new state from the verify to the rollback, at its
@@ -46,14 +48,14 @@ pub const joined_round_states: u64 = 2;
 pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) ?ledger.RequestTerms {
     const attn_layers: u64 = config.attnCacheLayerCount();
     const linear_layers: u64 = @as(u64, config.num_hidden_layers) -| attn_layers;
-    const trunk_kv = bills.kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
+    const trunk_kv = bills_policy.kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
     const has_qsa = config.indexer_budget > 0 and config.indexer_head_dim > 0;
     // `qwen4_store.ensureQsaLayerFixed` allocates one sole `qsa_pooled_buf` per layer (no `qsa_pooled_alt`)
     // plus primary and alt raw key rings (`qsa_key_buf` + `qsa_key_alt`).
     const trunk_qsa = config.qsaHistoryBytesPerToken() +| config.qsaScoreBankBytesPerToken();
-    const has_mtp = bills.mtpHeadDefaultOn(config);
+    const has_mtp = bills_policy.mtpHeadDefaultOn(config);
     const head_bits: u64 = if (has_mtp and qwen4_common.mtpHeadKvQuantEnabled()) kv_bits else 16;
-    const head_kv = if (has_mtp and attn_layers > 0) bills.kvBytesPerTokenAtBits(config.kvBytesPerToken() / attn_layers, head_bits) else 0;
+    const head_kv = if (has_mtp and attn_layers > 0) bills_policy.kvBytesPerTokenAtBits(config.kvBytesPerToken() / attn_layers, head_bits) else 0;
     const head_qsa = if (has_mtp and attn_layers > 0) trunk_qsa / attn_layers else 0;
 
     const raw_rate = trunk_kv +| trunk_qsa +| head_kv +| head_qsa;
@@ -100,13 +102,13 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
         (kv_bufs +| qsa_bufs +| ssm_bufs) *| pool_class.page_bytes;
 
     const per_cp = config.ssmCheckpointBytes();
-    const base = bills.launchCheckpointStride(config);
-    const stride: u64 = bills.walkStride(config, base, chunk);
-    const disk_on = stride > 0 and bills.diskTierOn(config) and !bills.launch_state.prefix_cache_ram_enabled;
-    const copy_cap: u64 = if (disk_on) bills.launch_state.disk_writer_permit_bytes else 0;
+    const base = bills_policy.launchCheckpointStride(config);
+    const stride: u64 = bills_mlx.walkStride(config, base, chunk);
+    const disk_on = stride > 0 and bills_policy.diskTierOn(config) and !bills_server_state.prefix_cache_ram_enabled;
+    const copy_cap: u64 = if (disk_on) bills_server_state.disk_writer_permit_bytes else 0;
     // With a disk tier, `ssmCheckpointCap` caps prefill retention to `SSM_RESIDENT_MAX - 1`, so peak simultaneous
     // checkpoints (pre-thin or with 1 thought point during decode) is `SSM_RESIDENT_MAX`, never `SSM_RESIDENT_MAX + 1`.
-    const cp_max: u64 = if (per_cp == 0 or stride == 0) 0 else if (residentCheckpointCap(config)) |cap| cap else if (bills.launch_state.ssm_checkpoint_max > 0) @as(u64, bills.launch_state.ssm_checkpoint_max) + 1 else 0;
+    const cp_max: u64 = if (per_cp == 0 or stride == 0) 0 else if (residentCheckpointCap(config)) |cap| cap else if (bills_server_state.ssm_checkpoint_max > 0) @as(u64, bills_server_state.ssm_checkpoint_max) + 1 else 0;
     const points = cp_max *| per_cp +| (if (per_cp > 0 and stride > 0) config.qsaRingBytes() else 0);
     const persist_from: u64 = if (disk_on) kv_disk_cache.MIN_PERSIST_TOKENS else 0;
 
@@ -140,12 +142,12 @@ pub fn gatheredMaskBytes(config: *const model_mod.ModelConfig, fwd: u64, kv: u64
 pub fn headKvPerToken(config: *const model_mod.ModelConfig) ?u64 {
     const n = config.attnCacheLayerCount();
     if (n == 0) return 0;
-    return bills.kvBytesPerTokenAtBits(config.kvBytesPerToken() / n, headKvBits(config).?);
+    return bills_policy.kvBytesPerTokenAtBits(config.kvBytesPerToken() / n, headKvBits(config).?);
 }
 
 /// The bits the MTP head's cache stores at (16: dense), which its rows grow on (`bills.cacheStorage`).
 pub fn headKvBits(config: *const model_mod.ModelConfig) ?u64 {
-    const head_cfg = qwen4_common.qwen4MtpHeadKvConfig(bills.configuredKvQuantFor(config));
+    const head_cfg = qwen4_common.qwen4MtpHeadKvConfig(bills_policy.configuredKvQuantFor(config));
     return if (head_cfg.scheme == .off) 16 else head_cfg.bits;
 }
 
@@ -158,13 +160,13 @@ pub fn headQsaRing(config: *const model_mod.ModelConfig) ?u64 {
 pub fn headStatePerToken(config: *const model_mod.ModelConfig) ?u64 {
     const n = config.attnCacheLayerCount();
     if (n == 0) return 0;
-    return bills.statePerTokenBilled(config) / n;
+    return bills_policy.statePerTokenBilled(config) / n;
 }
 
 /// The checkpoint state a thinking request holds past its prefill's: the restore point behind its thought's closer, taken
 /// mid-decode and held to the commit (`generate.ThoughtPoint`).
-pub fn thoughtPoint(config: *const model_mod.ModelConfig, warm: bills.WarmPrefix) ?u64 {
-    if (!warm.thought or bills.launchCheckpointStride(config) == 0) return 0;
+pub fn thoughtPoint(config: *const model_mod.ModelConfig, warm: bills_mlx.WarmPrefix) ?u64 {
+    if (!warm.thought or bills_policy.launchCheckpointStride(config) == 0) return 0;
     return config.ssmCheckpointBytes();
 }
 
@@ -172,6 +174,6 @@ pub fn thoughtPoint(config: *const model_mod.ModelConfig, warm: bills.WarmPrefix
 /// frees each one once its file is written, and a request it cannot serve is thinned to the same number
 /// (`scheduler.ssmCheckpointCap`). Null = every checkpoint stays in RAM.
 pub fn residentCheckpointCap(config: *const model_mod.ModelConfig) ?u64 {
-    if (!bills.diskTierOn(config)) return null;
+    if (!bills_policy.diskTierOn(config)) return null;
     return trunk_mod.SSM_RESIDENT_MAX;
 }

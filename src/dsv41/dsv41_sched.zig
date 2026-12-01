@@ -888,7 +888,7 @@ pub fn afterSpecBlock(slot: *Slot, gen: *Generator, block: []const u32) void {
 }
 
 pub fn endRequest(config: *const ModelConfig) void {
-    if (!@import("../bills.zig").ledgerArch(config)) dsv41_borrow.endRequestMlx(config);
+    if (!@import("../bills_ledger.zig").ledgerArch(config)) dsv41_borrow.endRequestMlx(config);
 }
 
 pub fn flushResident(entry: *model_registry.LoadedModel, why: []const u8) void {

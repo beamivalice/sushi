@@ -8,7 +8,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const arch_cooler = @import("arch/cooler.zig");
 const arch_handle = @import("arch/handle.zig");
-const bills = @import("bills.zig");
+const bills_mlx = @import("bills_mlx.zig");
 const generate = @import("generate.zig");
 const group_policy = @import("group_spec_policy.zig");
 const io_util = @import("io_util.zig");
@@ -247,7 +247,7 @@ pub fn syncAndTrim() void {
 
 /// Speculative rows past `prompt + max_tokens` billed for `slot` on `xfm`.
 pub fn slotPastEnd(slot: *const Slot, xfm: *const Trunk) u64 {
-    return bills.speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = slot.enable_mtp and slot.mtp != null });
+    return bills_mlx.speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = slot.enable_mtp and slot.mtp != null });
 }
 
 /// Reserved sequence length end for `slot` on `xfm` (including speculative tail).

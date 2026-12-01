@@ -5,6 +5,7 @@ const model_settings = @import("model_settings.zig");
 const model_mod = @import("model.zig");
 const arch_config = @import("arch/config.zig");
 const arch_sched = @import("arch/sched.zig");
+const cooler_side = @import("cooler_side.zig");
 const sched_policy = @import("sched_policy.zig");
 const prefill_plan = @import("prefill_plan.zig");
 
@@ -68,7 +69,7 @@ pub const ChunkBounds = struct {
 /// The widest chunk a model's prefill runs when no bound names its max: the static bill's own default (Hy4's 4096),
 /// else the widest ladder rung at or below the width the arch starts its prefill at.
 pub fn defaultChunkMax(config: *const model_mod.ModelConfig) u32 {
-    if (bills.ledgerArch(config)) {
+    if (arch_config.hasLedgerTerms(config) and cooler_side.onEngine(config)) {
         const widest = arch_config.staticChunkMax(config);
         if (widest != 0) return arch_config.staticChunkDefault(config);
     }
@@ -172,7 +173,6 @@ pub fn resolveConcurrency(config: *model_mod.ModelConfig) void {
 
 const testing = std.testing;
 const kv_quant = @import("kv_quant.zig");
-const bills = @import("bills.zig");
 const http = @import("http.zig");
 const server_state = @import("server_state.zig");
 
@@ -285,36 +285,6 @@ test "settings precedence: the server keys are flag > file > default" {
         const bind = http.resolveBind(r.host, r.port, r.file_port);
         try testing.expectEqualStrings(r.want_host, bind.host);
         try testing.expectEqual(r.want_port, bind.port);
-    }
-}
-
-test "settings precedence: a prefix-cache number the operator named is used as given" {
-    const config = model_mod.ModelConfig{};
-    const default = server_state.PREFIX_CACHE_MEM_DEFAULT;
-    try testing.expectEqual(default * 4, bills.defaultPrefixCacheAsk(default, false, default * 4));
-    try testing.expectEqual(default, bills.defaultPrefixCacheAsk(default, true, default * 4));
-    try testing.expectEqual(default * 2, bills.defaultPrefixCacheAsk(default * 2, false, default * 4));
-    try testing.expectEqual(default, bills.defaultPrefixCacheAskFor(&config, default, true, default * 4));
-}
-
-test "settings precedence: the SSD ask names who set it" {
-    const saved_bytes = server_state.prefix_cache_disk_bytes;
-    const saved_source = server_state.prefix_cache_disk_source;
-    defer {
-        server_state.prefix_cache_disk_bytes = saved_bytes;
-        server_state.prefix_cache_disk_source = saved_source;
-    }
-    const rows = [_]struct { source: Source, explicit: bool, name: []const u8 }{
-        .{ .source = .default, .explicit = false, .name = "--prefix-cache-disk" },
-        .{ .source = .flag, .explicit = true, .name = "--prefix-cache-disk" },
-        .{ .source = .model_settings, .explicit = true, .name = "model-settings.json" },
-    };
-    for (rows) |r| {
-        server_state.setDiskAsk(40 << 30, r.source);
-        const ask = bills.diskAsk();
-        try testing.expectEqual(@as(u64, 40 << 30), ask.bytes);
-        try testing.expectEqual(r.explicit, ask.explicit());
-        try testing.expectEqualStrings(r.name, ask.sourceName());
     }
 }
 

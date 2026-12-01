@@ -86,7 +86,8 @@ pub const slot_mod = @import("scheduler/slot.zig");
 pub const token_sink = @import("scheduler/token_sink.zig");
 const vision_queue = @import("vision_queue.zig");
 const model_load = @import("model_load.zig");
-const bills = @import("bills.zig");
+const bills_policy = @import("bills_policy.zig");
+const bills_mlx = @import("bills_mlx.zig");
 const bills_refusal = @import("bills_refusal.zig");
 const streaming_budget = @import("streaming_budget.zig");
 const sched = @import("arch/sched.zig");
@@ -430,7 +431,7 @@ const PrefillOps = struct {
         hot_checked_out: bool,
         enable_mtp: bool,
     ) u64 {
-        const warm: bills.WarmPrefix = .{
+        const warm: bills_mlx.WarmPrefix = .{
             .matched_tokens = hot_matched,
             .capacity_tokens = capacity_tokens,
             .will_donate = hot_checked_out,
@@ -2123,7 +2124,7 @@ fn respellAgainst(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, stamp: u64)
     // request never asks for more than it was admitted with.
     if (next.len > slot.full_prompt.len) {
         const cfg = slot.model.config;
-        var limit: u64 = if (cfg) |c| bills.getEffectiveContextLength(c) else std.math.maxInt(u64);
+        var limit: u64 = if (cfg) |c| bills_mlx.getEffectiveContextLength(c) else std.math.maxInt(u64);
         if (cfg) |c| if (c.max_kv_tokens > 0) {
             limit = @min(limit, c.max_kv_tokens);
         };
@@ -8169,13 +8170,13 @@ test "two schedulers hold distinct Services and test seams without cross-talk" {
 
 test "coldLoadDisk with bills takes the SSD ask and the checkpoint stride the settings hold now, not the boot snapshot" {
     const server_state = @import("server_state.zig");
-    const saved = bills.diskAsk();
+    const saved = bills_policy.diskAsk();
     defer server_state.setDiskAsk(saved.bytes, saved.source);
 
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
     sch.services.storage = .{
-        .disk_ask = &bills.diskAsk,
-        .effective_ssm_stride = &bills.effectiveSsmCheckpointStride,
+        .disk_ask = &bills_policy.diskAsk,
+        .effective_ssm_stride = &bills_policy.effectiveSsmCheckpointStride,
     };
 
     server_state.setDiskAsk(0, .model_settings);

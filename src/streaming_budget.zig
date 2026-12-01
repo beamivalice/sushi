@@ -9,7 +9,10 @@ const settings_resolve = @import("settings_resolve.zig");
 const log = @import("log.zig");
 const status = @import("status.zig");
 const expert_plan = @import("expert_plan.zig");
-const bills = @import("bills.zig");
+const bills_policy = @import("bills_policy.zig");
+const bills_ledger = @import("bills_ledger.zig");
+const bills_mlx = @import("bills_mlx.zig");
+const bills_server_state = @import("server_state.zig");
 const bills_machine = @import("bills_machine.zig");
 const bills_refusal = @import("bills_refusal.zig");
 const ledger_mod = @import("ledger.zig");
@@ -100,13 +103,13 @@ pub fn expertStreamingLoadFits(ceiling: u64, active_mem: u64, resident_bytes: u6
 /// What a streamed load must leave under its ceiling beside what it holds: a request's working set at the planned
 /// context, the served warm's narrowest chunk (which lends no decoder pool), and an image encode.
 fn expertStreamingBesideLoadBytes(config: *const model_mod.ModelConfig) u64 {
-    const warm = if (bills.ledgerArch(config)) 0 else bills.warmFloorChunkBytes(config);
-    return @max(@max(bills.expertStreamingServingBytes(config), warm), config.expert_vision_encode_bytes);
+    const warm = if (bills_ledger.ledgerArch(config)) 0 else bills_mlx.warmFloorChunkBytes(config);
+    return @max(@max(bills_mlx.expertStreamingServingBytes(config), warm), config.expert_vision_encode_bytes);
 }
 
 /// What a streamed load holds beside its ssd budget: the planned KV and, under `--vision`, its largest image encode.
 pub fn expertStreamingBesideBudgetBytes(config: *const model_mod.ModelConfig) u64 {
-    return bills.expertStreamingPlannedKvBytes(config) +| config.expert_vision_encode_bytes;
+    return bills_mlx.expertStreamingPlannedKvBytes(config) +| config.expert_vision_encode_bytes;
 }
 
 pub const ExpertCacheRefusal = struct {
@@ -160,14 +163,14 @@ pub fn expertCacheRefusal(config: *const model_mod.ModelConfig, resident_bytes: 
 
 /// The live check a streamed load runs once its plan is applied (`FitResolver`).
 pub fn expertCacheFitForLoad(config: *const model_mod.ModelConfig, resident_bytes: u64) ?ExpertCacheRefusal {
-    return expertCacheRefusal(config, resident_bytes, bills_machine.FitReadings.nowFor(bills.ledgerArch(config)));
+    return expertCacheRefusal(config, resident_bytes, bills_machine.FitReadings.nowFor(bills_ledger.ledgerArch(config)));
 }
 
 /// What the streamed load's fit check holds under its ceiling: `active` and the load's resident, cache, workspace,
 /// bounce and the request or warm beside it.
 pub fn expertStreamingFitNeed(config: *const model_mod.ModelConfig, active_mem: u64, resident_bytes: u64) u64 {
     return active_mem +| resident_bytes +| config.expert_cache_bytes +| config.expert_bounce_bytes +|
-        bills.loadStagingBytes(config, config.expert_fill_peak_bytes, config.expert_workspace_bytes) +| expertStreamingBesideLoadBytes(config);
+        bills_policy.loadStagingBytes(config, config.expert_fill_peak_bytes, config.expert_workspace_bytes) +| expertStreamingBesideLoadBytes(config);
 }
 
 pub fn expertStreamingConfigFits(config: *const model_mod.ModelConfig, ceiling: u64, active_mem: u64, resident_bytes: u64) bool {
@@ -177,7 +180,7 @@ pub fn expertStreamingConfigFits(config: *const model_mod.ModelConfig, ceiling: 
         resident_bytes,
         config.expert_cache_bytes,
         config.expert_bounce_bytes,
-        bills.loadStagingBytes(config, config.expert_fill_peak_bytes, config.expert_workspace_bytes),
+        bills_policy.loadStagingBytes(config, config.expert_fill_peak_bytes, config.expert_workspace_bytes),
         expertStreamingBesideLoadBytes(config),
     );
 }
@@ -522,7 +525,7 @@ pub fn packFromGeometry(
     var streamed = config.*;
     streamed.expert_layout = geom.layout;
     var split = geom.raw_split;
-    split.trunk +|= bills.coarseHeadBytes(&streamed) +| bills.fp8ExpertScratchBytes(geom.layout, geometry) +| assistant_bytes +|
+    split.trunk +|= bills_policy.coarseHeadBytes(&streamed) +| bills_policy.fp8ExpertScratchBytes(geom.layout, geometry) +| assistant_bytes +|
         admission.residentExtra(&streamed);
     if (!config.has_vision) split.vision = 0;
     if (!config.stream_mtp_head) split.mtp = 0;
@@ -620,8 +623,8 @@ pub fn evaluateWeightsBudget(
     const weights = resident +| beside_drafter;
     const budget_need = weights_budget_bytes +| expertStreamingBesideBudgetBytes(&planned);
     const fit_need = expertStreamingFitNeed(&planned, 0, resident);
-    const preflight_need = bills.loadRequirementBytes(&planned, weights, mtp_on, 0);
-    const cooler = bills.ledgerBesideLoadBytes(&planned);
+    const preflight_need = bills_mlx.loadRequirementBytes(&planned, weights, mtp_on, 0);
+    const cooler = bills_mlx.ledgerBesideLoadBytes(&planned);
     const total_need = @max(budget_need, @max(fit_need, preflight_need)) +| cooler;
     const scratch = led.workspace_bytes +| led.selected_bytes +| led.bounce_bytes +| led.pool_bytes +| led.kept_bytes;
     return .{
@@ -787,7 +790,7 @@ pub fn resolveStreamedColdLoadGate(
     var planned = pack.streamed;
     applyStreamingPlan(&planned, plan, budget_bytes);
     const resident = plan.split.trunk +| plan.split.mtp +| plan.split.vision;
-    return .{ .gate_bytes = bills.loadRequirementBytes(&planned, resident, mtp_on, 0) +| bills.ledgerBesideLoadBytes(&planned) };
+    return .{ .gate_bytes = bills_mlx.loadRequirementBytes(&planned, resident, mtp_on, 0) +| bills_mlx.ledgerBesideLoadBytes(&planned) };
 }
 
 /// PURE: returns true if a solved total-RAM plan passes all three live checks on `readings`, with room for what a load
@@ -796,7 +799,7 @@ fn totalMemoryPlanFitsReadings(eval: TotalMemoryEval, beside_drafter: u64, mtp_o
     if (expertCacheRefusal(&eval.config, eval.resident, readings) != null) return false;
     const weights = eval.resident +| beside_drafter;
     const avail = readings.preflightAvailable().bytes;
-    if (bills_machine.memInsufficientForLoad(weights, avail, bills.loadRequirementBytes(&eval.config, weights, mtp_on, 0))) return false;
+    if (bills_machine.memInsufficientForLoad(weights, avail, bills_mlx.loadRequirementBytes(&eval.config, weights, mtp_on, 0))) return false;
     // What a load on the ledger commits beside its weights stands under the same reading as its dearest check.
     const dearest = @max(eval.breakdown.budget_need_bytes, @max(eval.breakdown.fit_need_bytes, eval.breakdown.preflight_need_bytes));
     if (eval.breakdown.cooler_bytes > 0) if (avail) |a| if (dearest +| eval.breakdown.cooler_bytes > a) return false;
@@ -875,21 +878,21 @@ pub fn memoryBudgetBreakdownLine(buf: []u8, asked_tenths: u32, plan: StreamingPl
 /// below the model's default context rather than demoting to expert streaming. Null when streamed, pinned,
 /// or when the budget holds the full default context.
 pub fn residentContextTradeDownLine(buf: []u8, asked_tenths: u32, budget_bytes: u64, ev: TotalMemoryEval) ?[]const u8 {
-    if (!ev.breakdown.resident or bills.expertStreamingPinnedContext(&ev.config) > 0) return null;
+    if (!ev.breakdown.resident or bills_ledger.expertStreamingPinnedContext(&ev.config) > 0) return null;
     var tbuf: [16]u8 = undefined;
     const budget_s = bills_refusal.formatTenthsGb(&tbuf, asked_tenths);
-    const default_ctx = bills.ledgerWindow(&ev.config);
-    if (bills.ledgerArch(&ev.config)) {
-        const min_chunk = bills.chunkBoundsOf(&ev.config).min;
-        const terms = bills.ledgerTermsAt(&ev.config, bills.defaultKvBits(&ev.config), min_chunk) orelse return null;
+    const default_ctx = bills_ledger.ledgerWindow(&ev.config);
+    if (bills_ledger.ledgerArch(&ev.config)) {
+        const min_chunk = bills_ledger.chunkBoundsOf(&ev.config).min;
+        const terms = bills_ledger.ledgerTermsAt(&ev.config, bills_policy.defaultKvBits(&ev.config), min_chunk) orelse return null;
         const room = budget_bytes -| ev.breakdown.weights_budget_bytes -| ev.breakdown.cooler_bytes;
         const est = ledger_mod.contextFor(room, terms, default_ctx);
         if (est >= default_ctx) return null;
         return std.fmt.bufPrint(buf, "[expert-stream] keeping all routed experts resident inside --memory-budget-gb {s} GiB (trades down context from {d} default to ~{d} tokens; exact context fixed at seal)", .{ budget_s, default_ctx, est }) catch null;
     }
     const full_seq = @min(ev.config.contextCap(), @as(u64, 65_536));
-    const kv_bits = bills.defaultKvBits(&ev.config);
-    const full_kv = bills.sessionBytesPerToken(&ev.config, kv_bits) *| full_seq +| bills.slotRingBytes(&ev.config, kv_bits);
+    const kv_bits = bills_policy.defaultKvBits(&ev.config);
+    const full_kv = bills_policy.sessionBytesPerToken(&ev.config, kv_bits) *| full_seq +| bills_policy.slotRingBytes(&ev.config, kv_bits);
     if (ev.breakdown.weights_budget_bytes +| full_kv +| ev.config.expert_vision_encode_bytes <= budget_bytes) return null;
     return std.fmt.bufPrint(buf, "[expert-stream] keeping all routed experts resident inside --memory-budget-gb {s} GiB with reduced context headroom (vs {d} default)", .{ budget_s, default_ctx }) catch null;
 }
@@ -972,7 +975,7 @@ pub fn LoadPlannerOf(comptime Plan: type) type {
             if (expertCacheRefusal(&at.config, at.resident, r) != null) return std.math.maxInt(u64);
             const weights = at.resident +| p.plan.beside;
             const avail = r.preflightAvailable().bytes;
-            if (bills_machine.memInsufficientForLoad(weights, avail, bills.loadRequirementBytes(&at.config, weights, p.plan.mtp_on, 0))) return std.math.maxInt(u64);
+            if (bills_machine.memInsufficientForLoad(weights, avail, bills_mlx.loadRequirementBytes(&at.config, weights, p.plan.mtp_on, 0))) return std.math.maxInt(u64);
             return 0;
         }
     };
@@ -1013,7 +1016,7 @@ pub const PreparedBudgetPlanner = struct {
 
     pub fn needAt(p: PreparedBudgetPlanner, budget_bytes: u64) ?u64 {
         const at = p.planAt(budget_bytes) orelse return null;
-        return bills.loadRequirementBytes(&at.config, at.resident +| p.beside, p.mtp_on, 0);
+        return bills_mlx.loadRequirementBytes(&at.config, at.resident +| p.beside, p.mtp_on, 0);
     }
 };
 
@@ -1029,7 +1032,7 @@ pub fn applyStreamingPlan(config: *ModelConfig, plan: StreamingPlan, budget_byte
     config.expert_ssd_budget_bytes = if (plan.resolved.ledger != null) budget_bytes else 0;
     config.expert_workspace_bytes = plan.cache.workspace_bytes;
     config.expert_bounce_bytes = plan.cache.bounce_bytes;
-    config.expert_fill_peak_bytes = bills.billedFillPeakBytes(config, plan.cache.prefill_peak_bytes);
+    config.expert_fill_peak_bytes = bills_policy.billedFillPeakBytes(config, plan.cache.prefill_peak_bytes);
     config.expert_borrow_bytes = arch_serve.plannedBorrowBytes(config, plan.layout == .exl3_k4, plan.cache.cache_bytes);
     config.expert_vision_tower_bytes = plan.split.vision;
     config.expert_vision_encode_bytes = if (plan.vision.on) plan.vision.encode_bytes else 0;
@@ -1312,11 +1315,11 @@ test "resolveStreamedColdLoadGate: total_memory keeps ev.breakdown.total_need_by
         },
     };
     const pack = packFromGeometry(&geom, &cfg, assistant_bytes);
-    try t.expect(bills.ledgerArch(&pack.streamed));
+    try t.expect(bills_ledger.ledgerArch(&pack.streamed));
     const total_budget: u64 = 48 * gib;
     const ev = (try solveMemoryBudgetForPack(&pack, total_budget, false, 0, false)).fits;
     try t.expect(ev.breakdown.cooler_bytes >= bills_machine.billMarginBytes());
-    try t.expectEqual(bills.ledgerBesideLoadBytes(&ev.config), ev.breakdown.cooler_bytes);
+    try t.expectEqual(bills_mlx.ledgerBesideLoadBytes(&ev.config), ev.breakdown.cooler_bytes);
 
     // (a) Under .total_memory: Stage-1 eviction estimate MUST equal ev.breakdown.total_need_bytes (including cooler_bytes).
     const gate_total = (try resolveStreamedColdLoadGate(&pack, .total_memory, total_budget, false, false, false)).gate_bytes;
@@ -1328,10 +1331,10 @@ test "resolveStreamedColdLoadGate: total_memory keeps ev.breakdown.total_need_by
     var planned = pack.streamed;
     applyStreamingPlan(&planned, plan, w_budget);
     const resident = plan.split.trunk +| plan.split.mtp +| plan.split.vision;
-    const want_weights = bills.loadRequirementBytes(&planned, resident, false, 0) +| bills.ledgerBesideLoadBytes(&planned);
+    const want_weights = bills_mlx.loadRequirementBytes(&planned, resident, false, 0) +| bills_mlx.ledgerBesideLoadBytes(&planned);
     const gate_weights = (try resolveStreamedColdLoadGate(&pack, .weights_only, w_budget, false, false, false)).gate_bytes;
     try t.expectEqual(want_weights, gate_weights);
-    try t.expect(gate_weights >= resident +| bills.ledgerBesideLoadBytes(&planned));
+    try t.expect(gate_weights >= resident +| bills_mlx.ledgerBesideLoadBytes(&planned));
 }
 
 test "the expert cache resolves from --ssd-budget-gb" {
@@ -1837,55 +1840,55 @@ test "solveMemoryBudgetForPack: unpinned resident arm prices heldPointsBill and 
     pack.streamed.overrides.max_concurrent = 4;
     pack.streamed.max_concurrent = 4;
 
-    const saved_disk = bills.launch_state.prefix_cache_disk_bytes;
-    const saved_ram = bills.launch_state.prefix_cache_ram_enabled;
-    const saved_cap = bills.launch_state.prefix_cache_capacity;
-    const saved_stride = bills.launch_state.ssm_checkpoint_stride;
+    const saved_disk = bills_server_state.prefix_cache_disk_bytes;
+    const saved_ram = bills_server_state.prefix_cache_ram_enabled;
+    const saved_cap = bills_server_state.prefix_cache_capacity;
+    const saved_stride = bills_server_state.ssm_checkpoint_stride;
     const saved_min_chunk = settings_resolve.launch.prefill_chunk_min;
     defer {
-        bills.launch_state.prefix_cache_disk_bytes = saved_disk;
-        bills.launch_state.prefix_cache_ram_enabled = saved_ram;
-        bills.launch_state.prefix_cache_capacity = saved_cap;
-        bills.launch_state.ssm_checkpoint_stride = saved_stride;
+        bills_server_state.prefix_cache_disk_bytes = saved_disk;
+        bills_server_state.prefix_cache_ram_enabled = saved_ram;
+        bills_server_state.prefix_cache_capacity = saved_cap;
+        bills_server_state.ssm_checkpoint_stride = saved_stride;
         settings_resolve.launch.prefill_chunk_min = saved_min_chunk;
     }
 
     // 1. Enable SSD-first tier with max_concurrent=4 so heldPointsBill > 0 (committed on `bill.host` at seal).
-    bills.launch_state.prefix_cache_disk_bytes = 64 * GiB;
-    bills.launch_state.prefix_cache_ram_enabled = false;
-    bills.launch_state.prefix_cache_capacity = 4;
-    bills.launch_state.ssm_checkpoint_stride = 8192;
+    bills_server_state.prefix_cache_disk_bytes = 64 * GiB;
+    bills_server_state.prefix_cache_ram_enabled = false;
+    bills_server_state.prefix_cache_capacity = 4;
+    bills_server_state.ssm_checkpoint_stride = 8192;
     settings_resolve.launch.prefill_chunk_min = null;
 
     const ev_512 = (try solveMemoryBudgetForPack(&pack, 120 * GiB, false, 0, false)).fits;
     try testing.expect(ev_512.breakdown.resident);
-    const held_pts = bills.heldPointsBill(&ev_512.config);
+    const held_pts = bills_policy.heldPointsBill(&ev_512.config);
     try testing.expect(held_pts > 0);
     const margin = bills_machine.billMarginBytes();
-    const warm_512 = bills.warmFloorChunkBytes(&ev_512.config);
+    const warm_512 = bills_mlx.warmFloorChunkBytes(&ev_512.config);
     try testing.expectEqual(margin +| held_pts +| warm_512, ev_512.breakdown.cooler_bytes);
 
     // At the exact solved budget `B = ev_512.breakdown.total_need_bytes`, `static_bill.open` subtracts
     // `weights + billMarginBytes + heldPointsBill`; remaining room must still hold `warm_512` + one 512-tok request.
-    const terms_512 = bills.ledgerTermsAt(&ev_512.config, bills.defaultKvBits(&ev_512.config), 512).?;
+    const terms_512 = bills_ledger.ledgerTermsAt(&ev_512.config, bills_policy.defaultKvBits(&ev_512.config), 512).?;
     const open_room_512 = ev_512.breakdown.total_need_bytes -| ev_512.breakdown.weights_budget_bytes -| margin -| held_pts;
     try testing.expect(open_room_512 >= warm_512 +| terms_512.at(512));
 
     // Verify `ledgerDesiredBudget` does NOT double-count `heldPointsBill` (both at resolved concurrency and at max_concurrent=4).
     const conc: u64 = @max(1, ev_512.config.max_concurrent);
-    const desired = bills.ledgerDesiredBudget(&ev_512.config, ev_512.breakdown.weights_budget_bytes);
-    const full_req = bills.ledgerRequestBeforeLoad(&ev_512.config, bills.ledgerWindow(&ev_512.config)).?;
+    const desired = bills_mlx.ledgerDesiredBudget(&ev_512.config, ev_512.breakdown.weights_budget_bytes);
+    const full_req = bills_ledger.ledgerRequestBeforeLoad(&ev_512.config, bills_ledger.ledgerWindow(&ev_512.config)).?;
     try testing.expectEqual(
         ev_512.breakdown.weights_budget_bytes +| margin +| held_pts +| warm_512 +| conc *| full_req,
         desired,
     );
     var cfg_4 = ev_512.config;
     cfg_4.max_concurrent = 4;
-    const held_pts_4 = bills.heldPointsBill(&cfg_4);
+    const held_pts_4 = bills_policy.heldPointsBill(&cfg_4);
     try testing.expect(held_pts_4 > held_pts);
     try testing.expectEqual(
         ev_512.breakdown.weights_budget_bytes +| margin +| held_pts_4 +| warm_512 +| 4 *| full_req,
-        bills.ledgerDesiredBudget(&cfg_4, ev_512.breakdown.weights_budget_bytes),
+        bills_mlx.ledgerDesiredBudget(&cfg_4, ev_512.breakdown.weights_budget_bytes),
     );
 
     // `residentContextTradeDownLine` subtracts `cooler_bytes` (including `heldPointsBill`): at `B = total_need_bytes`
@@ -1900,11 +1903,73 @@ test "solveMemoryBudgetForPack: unpinned resident arm prices heldPointsBill and 
     settings_resolve.launch.prefill_chunk_min = 2048;
     const ev_2048 = (try solveMemoryBudgetForPack(&pack, 120 * GiB, false, 0, false)).fits;
     try testing.expect(ev_2048.breakdown.resident);
-    const warm_2048 = bills.warmFloorChunkBytes(&ev_2048.config);
+    const warm_2048 = bills_mlx.warmFloorChunkBytes(&ev_2048.config);
     try testing.expect(warm_2048 > warm_512);
     try testing.expectEqual(margin +| held_pts +| warm_2048, ev_2048.breakdown.cooler_bytes);
-    const terms_2048 = bills.ledgerTermsAt(&ev_2048.config, bills.defaultKvBits(&ev_2048.config), 2048).?;
+    const terms_2048 = bills_ledger.ledgerTermsAt(&ev_2048.config, bills_policy.defaultKvBits(&ev_2048.config), 2048).?;
     const open_room_2048 = ev_2048.breakdown.total_need_bytes -| ev_2048.breakdown.weights_budget_bytes -| margin -| held_pts;
     try testing.expect(open_room_2048 >= warm_2048 +| terms_2048.at(2048));
     try testing.expect(ev_2048.breakdown.total_need_bytes > ev_512.breakdown.total_need_bytes);
+}
+
+test "bill pin: the machine-limit arithmetic" {
+    var got = fixtures.PinGot{};
+    const mb: u64 = 1 << 20;
+    got.add(bills_machine.physicalMemoryCeiling(100 * fixtures.pin_gib, 10 * fixtures.pin_gib, 20 * fixtures.pin_gib));
+    got.add(bills_machine.physicalMemoryCeiling(100 * fixtures.pin_gib, 90 * fixtures.pin_gib, 20 * fixtures.pin_gib));
+    got.add(bills_machine.wiredLimitFloor(120_000 * mb, 128 * fixtures.pin_gib, fixtures.pin_gib));
+    got.add(bills_machine.wiredLimitFloor(90 * fixtures.pin_gib, 128 * fixtures.pin_gib, fixtures.pin_gib));
+    got.add(bills_machine.wiredLimitFloor(null, 128 * fixtures.pin_gib, fixtures.pin_gib));
+    got.add((bills_machine.Ceiling{ .working_set = 100 * fixtures.pin_gib }).planning());
+    got.add((bills_machine.Ceiling{ .declared = 110 * fixtures.pin_gib, .working_set = 100 * fixtures.pin_gib }).planning());
+    got.add(ssdBudgetAdmits(80 * fixtures.pin_gib, 10 * fixtures.pin_gib, 100 * fixtures.pin_gib));
+    got.add(ssdBudgetAdmits(95 * fixtures.pin_gib, 10 * fixtures.pin_gib, 100 * fixtures.pin_gib));
+    got.add(wiredLimitMbForBudget(80 * fixtures.pin_gib, 10 * fixtures.pin_gib));
+    got.add(bills_machine.wiredUnplannedBytes(fixtures.pin_gib, 0));
+    got.add(bills_machine.wiredUnplannedBytes(fixtures.pin_gib, 900 * mb));
+    got.add(bills_machine.gpuFloorFrom(28_960 * mb, 28_280 * mb, 60 * mb));
+    got.add(bills_machine.gpuCeilingWithWiredFloor(100 * fixtures.pin_gib, 10 * fixtures.pin_gib, 20 * fixtures.pin_gib, null));
+    got.add(bills_machine.gpuCeilingWithWiredFloor(100 * fixtures.pin_gib, 10 * fixtures.pin_gib, 20 * fixtures.pin_gib, 90 * fixtures.pin_gib));
+    got.add(bills_machine.cadenceInflightBytes(50));
+    got.add(bills_machine.cadenceInflightBytes(1000));
+    got.add(bills_machine.mlxDefaultMbPerBuffer(.s));
+    got.add(bills_machine.mlxDefaultOpsPerBuffer(.p));
+    got.add(bills_machine.mlxPerBufferFromEnv("1000", 50));
+    got.add(bills_machine.mlxCacheLimitBytes(128 * fixtures.pin_gib));
+    got.add(bills_machine.mlxCacheLimitBytes(16 * fixtures.pin_gib));
+    got.add(bills_machine.wireLimitMbFor(100 * fixtures.pin_gib));
+    got.add(rowSsdBudgetGb(96 * fixtures.pin_gib, 80));
+    got.add(rowSsdBudgetGb(0, 80));
+    got.add(bills_policy.effectiveSsmCheckpointStride(256, 32, false, 4 * fixtures.pin_gib));
+    got.add(bills_policy.effectiveSsmCheckpointStride(256, 0, true, 4 * fixtures.pin_gib));
+    try fixtures.pinEq("machineLimits", &.{
+        32212254720, 107374182400, 124755378176, 95563022336, 0,          107374182400, 118111600640, 1,
+        0,           92160,        1073741824,   1480589312,  650117120,  32212254720,  96636764160,  0,
+        1120665600,  50,           20,           1000,        8589934592, 2147483648,   102400,       96,
+        80,          256,          0,
+    }, got.slice());
+}
+
+
+test "bill pin: the streamed-load fit" {
+    try fixtures.pinConfigs("expertStreaming", &.{
+        65536,      1006731264, 4679639040, 3154214912, 1,          0,          65536,      978283392,
+        5371112800, 3125767040, 1,          0,          65536,      585941504,  5012268760, 2733425152,
+        1,          0,          65536,      64630784,   6293757765, 2212114432, 1,          0,
+    }, struct {
+        fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
+            var s = c.*;
+            s.expert_streaming = true;
+            s.expert_cache_bytes = 10 * fixtures.pin_gib;
+            s.expert_bounce_bytes = fixtures.pin_gib;
+            s.expert_workspace_bytes = fixtures.pin_gib;
+            s.expert_vision_encode_bytes = 2 * fixtures.pin_gib;
+            g.add(bills_ledger.expertStreamingPlannedSeq(&s));
+            g.add(bills_mlx.expertStreamingPlannedKvBytes(&s));
+            g.add(bills_mlx.expertStreamingServingBytes(&s));
+            g.add(expertStreamingBesideBudgetBytes(&s));
+            g.add(expertStreamingConfigFits(&s, 100 * fixtures.pin_gib, 5 * fixtures.pin_gib, 20 * fixtures.pin_gib));
+            g.add(expertStreamingConfigFits(&s, 20 * fixtures.pin_gib, 5 * fixtures.pin_gib, 20 * fixtures.pin_gib));
+        }
+    }.run);
 }

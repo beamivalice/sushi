@@ -1736,9 +1736,9 @@ test "a QSA pooled bank re-seeded at a reservation off MLX's page grid appends i
 test "a short Flash-Next request's QSA pooled bank holds no more tokens' blocks than its bill's history rows" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
-    const bills = @import("bills.zig");
+    const bills_mlx = @import("bills_mlx.zig");
     const cfg = @import("bills_fixtures_test.zig").qwen4ExpOomConfig();
-    const ctx = bills.getEffectiveContextLength(&cfg);
+    const ctx = bills_mlx.getEffectiveContextLength(&cfg);
     // A cold 300-token prompt in one chunk (no reservation), one reply token: 75 blocks of 128-wide BF16 keys, grown as
     // the engine bounds the request (`reserveQsaHistoryWithHead`).
     const seq: c_int = 300;
@@ -1752,7 +1752,7 @@ test "a short Flash-Next request's QSA pooled bank holds no more tokens' blocks 
     var count: c_int = 0;
     try capBufAppend(s, &buf, &view, &count, chunk, 1, .{ .end = @intCast(seq + 1) }, 4);
     const blocks: u64 = @intCast(mlx.getShape(buf.array)[1]);
-    const state_rows = @max(bills.cacheCapacityTokens(&cfg, @intCast(seq), 1, 2048, ctx, 0, null), @as(u64, @intCast(seq)));
+    const state_rows = @max(bills_mlx.cacheCapacityTokens(&cfg, @intCast(seq), 1, 2048, ctx, 0, null), @as(u64, @intCast(seq)));
     try testing.expect(blocks * 4 <= state_rows);
 }
 

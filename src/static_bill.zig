@@ -5,6 +5,8 @@
 const std = @import("std");
 const ledger = @import("ledger.zig");
 const bills = @import("bills.zig");
+const bills_policy = @import("bills_policy.zig");
+const bills_ledger = @import("bills_ledger.zig");
 const bills_machine = @import("bills_machine.zig");
 const bills_refusal = @import("bills_refusal.zig");
 const streaming_budget = @import("streaming_budget.zig");
@@ -120,7 +122,7 @@ pub const Before = struct {
 
 /// Whether a load of `config` serves on the ledger: its arch bills only there (`bills.ledgerArch`) and it warms.
 pub fn onLedger(config: *const ModelConfig, warms: bool) bool {
-    return warms and bills.ledgerArch(config);
+    return warms and bills_ledger.ledgerArch(config);
 }
 
 /// B (part 9): the static-bill planning ceiling (`bills_machine.ceilingNowStatic`, 0 GiB default wired margin unless
@@ -162,7 +164,7 @@ pub fn open(config: *ModelConfig, b: Before) error{OutOfMemory}!u64 {
         log.info("[ledger] budget {d} MB (--memory-budget-gb, inside the {d} MB the planning ceiling leaves beside MLX and the other models); the load holds {d} MB so far\n", .{ l.budget() / mb, room / mb, held / mb })
     else
         log.info("[ledger] budget {d} MB (the planning ceiling less what MLX and the other models hold); the load holds {d} MB so far\n", .{ l.budget() / mb, held / mb });
-    return l.budget() -| held -| bills_machine.billMarginBytes() -| bills.heldPointsBill(config);
+    return l.budget() -| held -| bills_machine.billMarginBytes() -| bills_policy.heldPointsBill(config);
 }
 
 /// The load ends or fails: its ledger goes with it.
@@ -182,7 +184,7 @@ pub fn seal(config: *ModelConfig, b: Before, arena: bills.ArenaAt) !void {
     const l = config.static_ledger.?;
     var bill = b.modelBill();
     // The restore points the SSD tier holds in RAM: a fixed budget, never released for an admission.
-    bill.host = bills.heldPointsBill(config);
+    bill.host = bills_policy.heldPointsBill(config);
     var why: ledger.Refusal = undefined;
     bill.reserveOn(l, &why) catch {
         log.err("[ledger] the model bill of {d} MB is past the budget of {d} MB ({t} refused at {d} MB committed)\n", .{ bill.sum() / mb, l.budget() / mb, why.line, why.committed / mb });
@@ -190,16 +192,16 @@ pub fn seal(config: *ModelConfig, b: Before, arena: bills.ArenaAt) !void {
     };
     const terms = l.terms.?;
     const room = l.room();
-    const fits = ledger.contextFor(room, terms, bills.ledgerWindow(config));
-    const ctx = bills.ledgerContext(config, fits);
+    const fits = ledger.contextFor(room, terms, bills_ledger.ledgerWindow(config));
+    const ctx = bills_ledger.ledgerContext(config, fits);
     if (ctx.tokens == 0 or ctx.tokens > fits) {
         var rung: ?u32 = null;
         var chunks_buf: [256]u8 = undefined;
         var min: u32 = 0;
-        switch (bills.prefillChunkBounds(&chunks_buf, config)) {
+        switch (bills_ledger.prefillChunkBounds(&chunks_buf, config)) {
             .bounds => |bounds| {
                 min = bounds.min;
-                rung = try bills.chunkHoldingContext(config, bounds, config.static_prefill_chunk, @max(ctx.tokens, 1), bill.sum() - bill.arena, l.budget(), arena);
+                rung = try bills_ledger.chunkHoldingContext(config, bounds, config.static_prefill_chunk, @max(ctx.tokens, 1), bill.sum() - bill.arena, l.budget(), arena);
             },
             .refused => {},
         }
@@ -209,7 +211,7 @@ pub fn seal(config: *ModelConfig, b: Before, arena: bills.ArenaAt) !void {
     }
     if (ctx.source == .auto) config.pinned_context = ctx.tokens;
     l.context.store(fits, .release);
-    const window = bills.ledgerWindow(config);
+    const window = bills_ledger.ledgerWindow(config);
     // `bill.sum()` already includes `bill.host = bills.heldPointsBill(config)`.
     const floor = @min(l.budget(), bill.sum() +| @as(u64, @max(1, config.max_concurrent)) *| terms.at(ctx.tokens));
     l.sealFloor(bill.sum(), ctx.tokens, window, floor);
@@ -233,7 +235,7 @@ pub fn seal(config: *ModelConfig, b: Before, arena: bills.ArenaAt) !void {
 /// What a seal's refusal of a context says: the context and where it came from, what it needs beside the model bill at
 /// the load's chunk, the room the budget leaves and the tokens that hold, and the widest narrower chunk (down to `min`)
 /// that would hold it.
-const ContextRefusal = struct { context: bills.LedgerContext, needed: u64, bill: u64, budget: u64, room: u64, fits: u32, chunk: u64, min: u32, rung: ?u32 };
+const ContextRefusal = struct { context: bills_ledger.LedgerContext, needed: u64, bill: u64, budget: u64, room: u64, fits: u32, chunk: u64, min: u32, rung: ?u32 };
 
 fn contextRefusalLine(buf: []u8, r: ContextRefusal) []const u8 {
     var remedy_buf: [192]u8 = undefined;
@@ -245,7 +247,7 @@ fn contextRefusalLine(buf: []u8, r: ContextRefusal) []const u8 {
         .pinned => "no prefill chunk holds it, and the session keeps the context it advertised: free memory, or restart the server",
         .auto => "not one token fits at any prefill chunk: free memory",
     };
-    return std.fmt.bufPrint(buf, "[ledger] {s} of {d} tokens needs {d} MB beside the model bill of {d} MB at a prefill chunk of {d} rows; the budget of {d} MB leaves {d} MB, which holds {d} tokens; {s}", .{ label, r.context.tokens, bills.mbUp(r.needed), r.bill / mb, r.chunk, r.budget / mb, r.room / mb, r.fits, remedy }) catch "[ledger] the context does not fit";
+    return std.fmt.bufPrint(buf, "[ledger] {s} of {d} tokens needs {d} MB beside the model bill of {d} MB at a prefill chunk of {d} rows; the budget of {d} MB leaves {d} MB, which holds {d} tokens; {s}", .{ label, r.context.tokens, bills_policy.mbUp(r.needed), r.bill / mb, r.chunk, r.budget / mb, r.room / mb, r.fits, remedy }) catch "[ledger] the context does not fit";
 }
 
 /// Why a request's `kv_quant` is refused, in one text (D103), or null when the load takes it. A load on the ledger serves
@@ -255,7 +257,7 @@ fn contextRefusalLine(buf: []u8, r: ContextRefusal) []const u8 {
 pub fn kvRefusal(buf: []u8, config: *const ModelConfig, kv: kv_quant.KVQuantConfig) !?[]const u8 {
     const arch_says = arch_flags.kvQuantRequestRefusal(config, kv);
     if (config.static_ledger == null) return arch_says;
-    const own = bills.configuredKvQuantFor(config);
+    const own = bills_policy.configuredKvQuantFor(config);
     if (kv.scheme == own.scheme and (kv.scheme == .off or kv.bits == own.bits)) return arch_says;
     return try std.fmt.bufPrint(buf, "This model serves only kv_quant {s}, the width it was loaded with (--kv-quant): a request may not name another.{s}{s}", .{ own.wireName(), if (arch_says != null) " " else "", arch_says orelse "" });
 }
@@ -317,7 +319,7 @@ pub fn check(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, med
     if (ledger.decide(s, r.total()) != .refuse) return .proceed;
     const room = s.roomAfter(.running);
     // The reach that fits is what the room leaves past the encode's rows and the pixels.
-    const maximum = ledger.contextFor(room -| r.encode -| r.media, l.terms.?, bills.ledgerWindow(config));
+    const maximum = ledger.contextFor(room -| r.encode -| r.media, l.terms.?, bills_ledger.ledgerWindow(config));
     const prompt: u64 = prompt_len;
     log.warn("  prompt {d} tokens needs {d} MB, {d} MB is free once the running request ends and the parked state is released - rejecting\n", .{ prompt_len, r.total() / mb, room / mb });
     return .{ .refused = .{
@@ -325,7 +327,7 @@ pub fn check(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, med
         .maximum = maximum,
         .needed = r.total(),
         .available = room,
-        .kv_bits = bills.defaultKvBits(config),
+        .kv_bits = bills_policy.defaultKvBits(config),
         .chunk = config.static_prefill_chunk,
         .asked_max_tokens = max_tokens,
         .fitting_max_tokens = @intCast(@min(@as(u64, max_tokens), @as(u64, maximum) -| prompt)),
@@ -585,7 +587,7 @@ test "static bill: a load given --memory-budget-gb opens its ledger at that budg
 test "static bill: a request at another KV width than its load's is refused naming the load's width on a load on the ledger, and passes at the load's width or on a load off it" {
     var config: ModelConfig = .{};
     var buf: [384]u8 = undefined;
-    const own = bills.configuredKvQuantFor(&config);
+    const own = bills_policy.configuredKvQuantFor(&config);
     const other: kv_quant.KVQuantConfig = if (own.scheme == .off) .affine(8) else .dense;
     try testing.expect(try kvRefusal(&buf, &config, other) == null);
     var l: ledger.Ledger = .{};

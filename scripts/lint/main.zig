@@ -74,6 +74,7 @@ const rules = .{
     @import("expert_stream_leaf_import.zig"),
     @import("qwen4_forward_leaf_import.zig"),
     @import("exl3_layer_import.zig"),
+    @import("bills_leaf_import.zig"),
 };
 
 const skipped_dirs = [_][]const u8{ "zig-cache", ".zig-cache", "zig-out", "lib" };

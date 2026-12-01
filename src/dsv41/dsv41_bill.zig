@@ -1,7 +1,9 @@
 //! DeepSeek-V4.1's own terms of the bill: the compressed state, the restore points and the forward cap.
 const std = @import("std");
 const model_mod = @import("../model.zig");
-const bills = @import("../bills.zig");
+const bills_policy = @import("../bills_policy.zig");
+const bills_mlx = @import("../bills_mlx.zig");
+const bills_server_state = @import("../server_state.zig");
 const dsv41_borrow = @import("dsv41_borrow.zig");
 const dsv41_config = @import("dsv41_config.zig");
 const dsv41_prefix = @import("dsv41_prefix.zig");
@@ -23,22 +25,22 @@ comptime {
 /// the tier. Zero with no prefix cache at all.
 pub fn checkpointReserve(config: *const model_mod.ModelConfig, seq: u64, chunk: u64) u64 {
     const c = config.dsv41 orelse return 0;
-    const base = bills.launchCheckpointStride(config);
-    const stride = bills.walkStride(config, base, chunk);
+    const base = bills_policy.launchCheckpointStride(config);
+    const stride = bills_mlx.walkStride(config, base, chunk);
     if (stride == 0) return 0;
     const one = c.stateFixedBytes(config.drafterOn()) +| seq *| c.stateBytesPerToken();
     // SSD-first, a point the tier takes shares the request's rows and leaves RAM as the writer copies it: what is in
     // flight is the writer's bounded host buffer, and the fixed rings each point copies; the deepest few of those
     // stay in RAM as the next turn's rollback points (`dsv41_prefix.Live`).
-    if (seq >= kv_disk_cache.MIN_PERSIST_TOKENS and prefix_cache_mod.ssdFirstActive(config, bills.diskTierOn(config), bills.launch_state.prefix_cache_ram_enabled))
-        return @min(bills.launch_state.disk_writer_permit_bytes, one) +| (1 + @as(u64, dsv41_prefix.live_point_cap)) *| c.stateFixedBytes(config.drafterOn());
-    const held = @min(@as(u64, dsv41_prefix.checkpointMax(bills.launch_state.ssm_checkpoint_max)), seq / stride + 1) + 1;
+    if (seq >= kv_disk_cache.MIN_PERSIST_TOKENS and prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_server_state.prefix_cache_ram_enabled))
+        return @min(bills_server_state.disk_writer_permit_bytes, one) +| (1 + @as(u64, dsv41_prefix.live_point_cap)) *| c.stateFixedBytes(config.drafterOn());
+    const held = @min(@as(u64, dsv41_prefix.checkpointMax(bills_server_state.ssm_checkpoint_max)), seq / stride + 1) + 1;
     return held *| one;
 }
 
 // Hooks: bills.zig reaches these through the arch's `bill` declaration; a hook returns null where it has no say.
 
-pub fn requestBill(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u32, kv_bits: u64, chunk: u64, warm: bills.WarmPrefix) ?u64 {
+pub fn requestBill(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u32, kv_bits: u64, chunk: u64, warm: bills_mlx.WarmPrefix) ?u64 {
     _ = kv_bits;
     const c = config.dsv41 orelse return null;
     // The row stores are made at the request's last row, so it holds them whole from its first chunk on.
@@ -49,7 +51,7 @@ pub fn requestBill(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u
     // last runs at the reply's end, its verify block past it. On MLX the decode pool is parked beside either. On a
     // Cooler load the engine's pool is the cap itself (its free buffers are inside it) and MLX holds nothing.
     const decode_end = seq +| max_tokens +| dsv41_borrow.verify_rows;
-    const capped = @max(c.forwardCap(dsv41_borrow.verify_rows, decode_end), c.forwardCapOn(engine, bills.requestForwardRows(config, seq, chunk, warm.matched_tokens), seq) -| bills.lendableBytes(config));
+    const capped = @max(c.forwardCap(dsv41_borrow.verify_rows, decode_end), c.forwardCapOn(engine, bills_mlx.requestForwardRows(config, seq, chunk, warm.matched_tokens), seq) -| bills_mlx.lendableBytes(config));
     // A Cooler cap carries the bill's one margin, which `bills.billMargin` adds to the bill: the bill takes the cost.
     const forward = if (engine) capped -| dsv41_config.BILL_MARGIN_BYTES else capped;
     const work = forward +| (if (engine) 0 else config.expertPoolBytes());
@@ -137,8 +139,8 @@ pub fn diskTokenBytes(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {
 /// DeepSeek's request bill grows with the prompt (the indexer's scores), so its context is the longest that bill admits.
 pub fn memoryContext(config: *const model_mod.ModelConfig, kv_bits: u64, ceiling: u64, active_mem: u64, chunk: u64) ?u32 {
     // Searched past the checkpoint's window, up to the memory a margined default needs, so the margin is judged against memory.
-    const upper = @max(config.contextCap(), bills.memoryContextForMargined(config.defaultContext()));
-    return bills.maxSushiContextUpTo(config, upper, kv_bits, bills.contextBudget(config, ceiling, active_mem), chunk, .{});
+    const upper = @max(config.contextCap(), bills_policy.memoryContextForMargined(config.defaultContext()));
+    return bills_mlx.maxSushiContextUpTo(config, upper, kv_bits, bills_mlx.contextBudget(config, ceiling, active_mem), chunk, .{});
 }
 
 
@@ -152,13 +154,13 @@ pub fn prefillChunkLoadLine(config: *const model_mod.ModelConfig, buf: []u8, pin
 }
 
 /// `dsv41_borrow.headroom_fn`: the live headroom of the lessee of the pools it releases (`bills.leaseHolderHeadroomNow`).
-pub fn dsv41Headroom(config: *const model_mod.ModelConfig) bills.Headroom {
-    return bills.leaseHolderHeadroomNow(config);
+pub fn dsv41Headroom(config: *const model_mod.ModelConfig) bills_mlx.Headroom {
+    return bills_mlx.leaseHolderHeadroomNow(config);
 }
 
 /// PURE: `dsv41Headroom` over the readings. `active` is `gpu_mem.activeBytes`, MLX's and the engine's bytes in use.
 pub fn dsv41HeadroomFrom(ceiling: u64, active: u64, engine_free: u64, config: *const model_mod.ModelConfig) u64 {
-    return bills.liveHeadroomFrom(config, ceiling, active, 0, engine_free);
+    return bills_mlx.liveHeadroomFrom(config, ceiling, active, 0, engine_free);
 }
 
 /// On a Cooler load the engine's free buffers are parked (`parkedBytes`) and a forward or an encode under its own cap
@@ -236,9 +238,9 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const point_slots: u64 = @import("dsv41_store.zig").point_slots;
     const point_slot_bytes = live_rings +| pend_slot_bytes;
     const points = point_slots *| point_slot_bytes;
-    const base = bills.launchCheckpointStride(config);
-    const stride: u64 = bills.walkStride(config, base, chunk);
-    const copy_cap: u64 = if (stride == 0 or bills.launch_state.prefix_cache_ram_enabled or bills.diskBytesFor(config) == 0) 0 else bills.launch_state.disk_writer_permit_bytes;
+    const base = bills_policy.launchCheckpointStride(config);
+    const stride: u64 = bills_mlx.walkStride(config, base, chunk);
+    const copy_cap: u64 = if (stride == 0 or bills_server_state.prefix_cache_ram_enabled or bills_policy.diskBytesFor(config) == 0) 0 else bills_server_state.disk_writer_permit_bytes;
     return .{
         .per_token = rate,
         .fixed = live_rings +| floors +| logits_fixed +| owners_fixed,

@@ -3,6 +3,9 @@ const fixtures = @import("bills_fixtures_test.zig");
 const arch_prefix = @import("arch/prefix.zig");
 const arch_media = @import("arch/media.zig");
 const bills = @import("bills.zig");
+const bills_policy = @import("bills_policy.zig");
+const bills_ledger = @import("bills_ledger.zig");
+const bills_mlx = @import("bills_mlx.zig");
 const bills_machine = @import("bills_machine.zig");
 const chat_mod = @import("chat.zig");
 const launch_state = @import("server_state.zig");
@@ -22,22 +25,22 @@ test "GLM serving memory bills one latent at the request's KV width and pooled i
     const saved = launch_state.configured_kv_quant;
     defer launch_state.configured_kv_quant = saved;
     launch_state.configured_kv_quant = null;
-    try std.testing.expectEqual(@as(u64, 8), bills.defaultKvBits(&cfg));
-    try std.testing.expectEqual(@as(u64, 11968), bills.sessionBytesPerToken(&cfg, 16));
+    try std.testing.expectEqual(@as(u64, 8), bills_policy.defaultKvBits(&cfg));
+    try std.testing.expectEqual(@as(u64, 11968), bills_policy.sessionBytesPerToken(&cfg, 16));
     // kv8: 11 layers x (512 codes + 8 BF16 scale/bias pairs) beside the BF16 pooled index.
-    try std.testing.expectEqual(@as(u64, 11 * 544 + 704), bills.sessionBytesPerToken(&cfg, 8));
+    try std.testing.expectEqual(@as(u64, 11 * 544 + 704), bills_policy.sessionBytesPerToken(&cfg, 8));
     launch_state.configured_kv_quant = trunk.KVQuantConfig.dense;
-    try std.testing.expectEqual(@as(u64, 16), bills.defaultKvBits(&cfg));
+    try std.testing.expectEqual(@as(u64, 16), bills_policy.defaultKvBits(&cfg));
     launch_state.configured_kv_quant = null;
     // kv8 retains 480 fewer growth bytes per token and adds the pending MLA layer's dequant and quantizer scratch.
-    try std.testing.expectEqual(bills.prefillTransientReserveAtKv(&cfg, 16, 2048, 65536) + (2051 * 1024 + 2048 * 544), bills.prefillTransientReserveAtKv(&cfg, 8, 2048, 65536) + 65536 * 480);
-    try std.testing.expect(bills.prefillNeededAtChunk(&cfg, 65536, 1024, 8, 2048, .{}) < bills.prefillNeededAtChunk(&cfg, 65536, 1024, 16, 2048, .{}));
-    try std.testing.expectEqual(cfg.ssmCheckpointBytes() + cfg.qsaRingBytes(), bills.slotRingBytes(&cfg, 16));
-    try std.testing.expectEqual(@as(u64, 0), bills.ctxSizingCacheReserve(&cfg));
-    try std.testing.expectEqual(@as(u64, 704), bills.statePerTokenBilled(&cfg));
+    try std.testing.expectEqual(bills_mlx.prefillTransientReserveAtKv(&cfg, 16, 2048, 65536) + (2051 * 1024 + 2048 * 544), bills_mlx.prefillTransientReserveAtKv(&cfg, 8, 2048, 65536) + 65536 * 480);
+    try std.testing.expect(bills_mlx.prefillNeededAtChunk(&cfg, 65536, 1024, 8, 2048, .{}) < bills_mlx.prefillNeededAtChunk(&cfg, 65536, 1024, 16, 2048, .{}));
+    try std.testing.expectEqual(cfg.ssmCheckpointBytes() + cfg.qsaRingBytes(), bills_policy.slotRingBytes(&cfg, 16));
+    try std.testing.expectEqual(@as(u64, 0), bills_policy.ctxSizingCacheReserve(&cfg));
+    try std.testing.expectEqual(@as(u64, 704), bills_policy.statePerTokenBilled(&cfg));
     try std.testing.expectEqual(@as(u64, 0), cfg.layerKvBytes(0));
     try std.testing.expectEqual(@as(u64, 1024), cfg.layerKvBytes(3));
-    try std.testing.expect(bills.prefillTransientReserveAtKv(&cfg, 16, 2048, 500000) < 6 * 1024 * 1024 * 1024);
+    try std.testing.expect(bills_mlx.prefillTransientReserveAtKv(&cfg, 16, 2048, 500000) < 6 * 1024 * 1024 * 1024);
 }
 
 test "a streamed GLM bills its fill peak per request and its latent at the KV width plus the pooled index per planned token" {
@@ -48,14 +51,14 @@ test "a streamed GLM bills its fill peak per request and its latent at the KV wi
     var planned: [2]u64 = undefined;
     for ([_]trunk.KVQuantConfig{ .dense, trunk.KVQuantConfig.affine(8) }, [_]u64{ 16, 8 }, &planned) |kv, bits, *bytes| {
         launch_state.configured_kv_quant = kv;
-        try std.testing.expectEqual(bits, bills.defaultKvBits(&cfg));
+        try std.testing.expectEqual(bits, bills_policy.defaultKvBits(&cfg));
         cfg.expert_streaming = false;
-        const resident = bills.prefillNeededAtChunk(&cfg, 4096, 2048, bits, 2048, .{});
+        const resident = bills_mlx.prefillNeededAtChunk(&cfg, 4096, 2048, bits, 2048, .{});
         cfg.expert_streaming = true;
         cfg.expert_fill_peak_bytes = 3 << 30;
-        try std.testing.expectEqual(resident + (3 << 30), bills.prefillNeededAtChunk(&cfg, 4096, 2048, bits, 2048, .{}));
-        bytes.* = bills.expertStreamingPlannedKvBytes(&cfg);
-        try std.testing.expectEqual(bills.sessionBytesPerToken(&cfg, bits) * bills.expertStreamingPlannedSeq(&cfg) + bills.slotRingBytes(&cfg, bits), bytes.*);
+        try std.testing.expectEqual(resident + (3 << 30), bills_mlx.prefillNeededAtChunk(&cfg, 4096, 2048, bits, 2048, .{}));
+        bytes.* = bills_mlx.expertStreamingPlannedKvBytes(&cfg);
+        try std.testing.expectEqual(bills_policy.sessionBytesPerToken(&cfg, bits) * bills_ledger.expertStreamingPlannedSeq(&cfg) + bills_policy.slotRingBytes(&cfg, bits), bytes.*);
     }
     try std.testing.expect(planned[1] < planned[0]);
 }
@@ -66,32 +69,32 @@ test "GLM requests prefill at 2048 and step down a rung only where a chunk stops
     const cfg = try fixtures.glmAssistantFixture();
     const kv_bits: u64 = 8;
     try t.expect(cfg.perRequestPrefillChunk());
-    try t.expectEqual(@as(u32, 2048), bills.chooseRequestPrefillChunk(&cfg, 4096, 256, kv_bits, 1 << 40, 2048, .{}));
-    const unpinned = !bills.chunkBoundsOf(&cfg).max_given;
-    try t.expectEqual(unpinned, bills.adaptivePrefillChunkEnabled(&cfg));
+    try t.expectEqual(@as(u32, 2048), bills_mlx.chooseRequestPrefillChunk(&cfg, 4096, 256, kv_bits, 1 << 40, 2048, .{}));
+    const unpinned = !bills_ledger.chunkBoundsOf(&cfg).max_given;
+    try t.expectEqual(unpinned, bills_mlx.adaptivePrefillChunkEnabled(&cfg));
 
     // Release defaults: a 1M request is admitted with a 2048-row tail, and 2048 still fits there.
     const available: u64 = 115_904 * 1024 * 1024 - 104_350_000_000;
     const top: u64 = 1_048_576 - 256;
-    try t.expectEqual(@as(u32, 2048), bills.chooseRequestPrefillChunk(&cfg, top, 256, kv_bits, available, 2048, .{}));
+    try t.expectEqual(@as(u32, 2048), bills_mlx.chooseRequestPrefillChunk(&cfg, top, 256, kv_bits, available, 2048, .{}));
     var st: mtp_plan.AdaptiveWidthState = .{};
-    const kv_top = bills.sessionBytesPerToken(&cfg, kv_bits) * top;
-    try t.expectEqual(@as(u32, 2048), bills.adaptivePrefillWidth(&cfg, kv_bits, top, available - kv_top, 2048, 2048, &st));
+    const kv_top = bills_policy.sessionBytesPerToken(&cfg, kv_bits) * top;
+    try t.expectEqual(@as(u32, 2048), bills_mlx.adaptivePrefillWidth(&cfg, kv_bits, top, available - kv_top, 2048, 2048, &st));
 
     // A tighter box: the top only fits at 1024 rows, and that tail's bill is what admits it.
-    const at_2048 = bills.prefillNeededAtChunk(&cfg, top, 256, kv_bits, 2048, .{});
-    try t.expectEqual(@as(u32, 1024), bills.chooseRequestPrefillChunk(&cfg, top, 256, kv_bits, at_2048 - 1, 2048, .{}));
-    try t.expect(bills.prefillNeededAtChunk(&cfg, top, 256, kv_bits, 1024, .{}) <= at_2048 - 1);
+    const at_2048 = bills_mlx.prefillNeededAtChunk(&cfg, top, 256, kv_bits, 2048, .{});
+    try t.expectEqual(@as(u32, 1024), bills_mlx.chooseRequestPrefillChunk(&cfg, top, 256, kv_bits, at_2048 - 1, 2048, .{}));
+    try t.expect(bills_mlx.prefillNeededAtChunk(&cfg, top, 256, kv_bits, 1024, .{}) <= at_2048 - 1);
     // Early chunks keep 2048; the chunk that no longer fits beside the KV steps down one rung.
     st = .{};
-    try t.expectEqual(@as(u32, 2048), bills.adaptivePrefillWidth(&cfg, kv_bits, 4096, bills.prefillChunkCost(&cfg, kv_bits, 2048, 4096, .{}), 2048, 2048, &st));
-    try t.expectEqual(@as(u32, 1024), bills.adaptivePrefillWidth(&cfg, kv_bits, top, bills.prefillChunkCost(&cfg, kv_bits, 2048, top, .{}) - 1, 2048, 2048, &st));
+    try t.expectEqual(@as(u32, 2048), bills_mlx.adaptivePrefillWidth(&cfg, kv_bits, 4096, bills_mlx.prefillChunkCost(&cfg, kv_bits, 2048, 4096, .{}), 2048, 2048, &st));
+    try t.expectEqual(@as(u32, 1024), bills_mlx.adaptivePrefillWidth(&cfg, kv_bits, top, bills_mlx.prefillChunkCost(&cfg, kv_bits, 2048, top, .{}) - 1, 2048, 2048, &st));
     // Once stepped down, a request never widens again.
-    try t.expectEqual(@as(u32, 1024), bills.adaptivePrefillWidth(&cfg, kv_bits, top, available, 1024, 2048, &st));
+    try t.expectEqual(@as(u32, 1024), bills_mlx.adaptivePrefillWidth(&cfg, kv_bits, top, available, 1024, 2048, &st));
 
     // A small box narrows from the first chunk.
     st = .{};
-    try t.expectEqual(@as(u32, 512), bills.adaptivePrefillWidth(&cfg, kv_bits, 0, bills.prefillChunkCost(&cfg, kv_bits, 512, 0, .{}), 2048, 2048, &st));
+    try t.expectEqual(@as(u32, 512), bills_mlx.adaptivePrefillWidth(&cfg, kv_bits, 0, bills_mlx.prefillChunkCost(&cfg, kv_bits, 512, 0, .{}), 2048, 2048, &st));
 }
 
 test "GLM near the top of its context keeps fewer checkpoints at the start width instead of being refused" {
@@ -109,7 +112,7 @@ test "GLM near the top of its context keeps fewer checkpoints at the start width
     launch_state.ssm_checkpoint_max = 16;
     launch_state.prefix_cache_capacity = 32;
     const seq: u64 = 1_040_000;
-    const width: u64 = bills.rungWidth(&cfg, seq, cfg.prefillStartWidth(), false);
+    const width: u64 = bills_mlx.rungWidth(&cfg, seq, cfg.prefillStartWidth(), false);
     // Free memory admits the prompt with its prompt-end checkpoint and one grid copy, no more.
     const Fits = struct {
         cfg: *const model_mod.ModelConfig,
@@ -118,17 +121,17 @@ test "GLM near the top of its context keeps fewer checkpoints at the start width
         available: u64,
         fn at(ctx: ?*anyopaque, n: u32) bool {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            return bills.prefillNeededAtChunk(self.cfg, self.seq, 2048, 8, self.width, .{ .checkpoints = n }) <= self.available;
+            return bills_mlx.prefillNeededAtChunk(self.cfg, self.seq, 2048, 8, self.width, .{ .checkpoints = n }) <= self.available;
         }
     };
-    var probe = Fits{ .cfg = &cfg, .seq = seq, .width = width, .available = bills.prefillNeededAtChunk(&cfg, seq, 2048, 8, width, .{ .checkpoints = 1 }) };
+    var probe = Fits{ .cfg = &cfg, .seq = seq, .width = width, .available = bills_mlx.prefillNeededAtChunk(&cfg, seq, 2048, 8, width, .{ .checkpoints = 1 }) };
     const cap = arch_prefix.checkpointMax(&cfg, 16);
-    try std.testing.expect(bills.prefillNeededAtChunk(&cfg, seq, 2048, 8, width, .{ .checkpoints = cap }) > probe.available);
+    try std.testing.expect(bills_mlx.prefillNeededAtChunk(&cfg, seq, 2048, 8, width, .{ .checkpoints = cap }) > probe.available);
     try std.testing.expectEqual(@as(?u32, 1), slot_admission.fewerCheckpointsToAdmit(cap, &probe, Fits.at));
     // The checkpoints yield to the width: the prefill still starts at the start width.
-    try std.testing.expectEqual(@as(u32, @intCast(width)), bills.chooseRequestPrefillChunk(&cfg, seq, 2048, 8, probe.available, cfg.pinned_prefill_chunk, .{ .checkpoints = cap }));
+    try std.testing.expectEqual(@as(u32, @intCast(width)), bills_mlx.chooseRequestPrefillChunk(&cfg, seq, 2048, 8, probe.available, cfg.pinned_prefill_chunk, .{ .checkpoints = cap }));
     // Room for the prompt alone keeps none; less than that is refused for the prompt, not the hold.
-    probe.available = bills.prefillNeededAtChunk(&cfg, seq, 2048, 8, width, .{ .checkpoints = 0 });
+    probe.available = bills_mlx.prefillNeededAtChunk(&cfg, seq, 2048, 8, width, .{ .checkpoints = 0 });
     try std.testing.expectEqual(@as(?u32, 0), slot_admission.fewerCheckpointsToAdmit(cap, &probe, Fits.at));
     probe.available -= 1;
     try std.testing.expectEqual(@as(?u32, null), slot_admission.fewerCheckpointsToAdmit(cap, &probe, Fits.at));
@@ -144,7 +147,7 @@ test "diskContextForLoad pins the served context, so the Allocating line names w
     const ctx = bills.diskContextForLoad(&cfg);
     try t.expect(cfg.pinned_context != 0);
     try t.expectEqual(@as(u64, cfg.pinned_context), ctx);
-    try t.expectEqual(@as(u64, bills.getEffectiveContextLength(&cfg)), ctx);
+    try t.expectEqual(@as(u64, bills_mlx.getEffectiveContextLength(&cfg)), ctx);
 }
 
 test "autoContextFor: the safety margin applies to MEMORY, never to the model's own max" {
@@ -164,21 +167,21 @@ test "autoContextFor: the safety margin applies to MEMORY, never to the model's 
     small.head_dim = 64;
     small.hidden_size = 512;
     small.intermediate_size = 1024;
-    try testing.expectEqual(@as(u32, 4096), bills.autoContextFor(&small));
+    try testing.expectEqual(@as(u32, 4096), bills_mlx.autoContextFor(&small));
 
     // No declared max: fall back to the margined memory ceiling.
     var unbounded = small;
     unbounded.max_position_embeddings = 0;
-    try testing.expect(bills.autoContextFor(&unbounded) > 0);
-    const memory_ctx = bills.memoryContextAt(&unbounded, 96 << 30, 40 << 30);
-    try testing.expectEqual(bills.safeAutoContext(memory_ctx), bills.autoContextFrom(memory_ctx, unbounded.contextCap(), 0));
+    try testing.expect(bills_mlx.autoContextFor(&unbounded) > 0);
+    const memory_ctx = bills_mlx.memoryContextAt(&unbounded, 96 << 30, 40 << 30);
+    try testing.expectEqual(bills_policy.safeAutoContext(memory_ctx), bills_policy.autoContextFrom(memory_ctx, unbounded.contextCap(), 0));
 }
 
 test "an unpinned model with no --ctx-size still has a concrete effective context" {
     const original = launch_state.server_config.max_context_size;
     defer launch_state.server_config.max_context_size = original;
     launch_state.server_config.max_context_size = 0;
-    try testing.expect(bills.getEffectiveContextLength(&model_mod.ModelConfig{}) > 0);
+    try testing.expect(bills_mlx.getEffectiveContextLength(&model_mod.ModelConfig{}) > 0);
 }
 
 test "pinAutoContext is idempotent and a no-op under --ctx-size" {
@@ -220,13 +223,13 @@ test "getEffectiveContextLength computes safe default from GPU memory" {
     config.num_key_value_heads = 2;
     config.head_dim = 256;
     // Should compute a value based on GPU memory, not hardcoded 16K
-    const computed = bills.getEffectiveContextLength(&config);
+    const computed = bills_mlx.getEffectiveContextLength(&config);
     try testing.expect(computed > 0);
     try testing.expect(computed <= config.max_position_embeddings);
 
     // Explicit --ctx-size overrides the computed default
     launch_state.server_config.max_context_size = 32768;
-    try testing.expectEqual(@as(u32, 32768), bills.getEffectiveContextLength(&config));
+    try testing.expectEqual(@as(u32, 32768), bills_mlx.getEffectiveContextLength(&config));
 }
 
 test "a second GLM admission leaves free the cache growth the first was admitted to allocate" {
@@ -239,7 +242,7 @@ test "a second GLM admission leaves free the cache growth the first was admitted
     for ([_]u64{ 16, 8 }) |kv_bits| {
         const bill = bills.prefillAdmissionBill(&cfg, null, prompt, max_tokens, if (kv_bits == 16) trunk.KVQuantConfig.dense else trunk.KVQuantConfig.affine(8), false, null, .{});
         const nums = bills.prefillBillNumbersNow(&cfg, prompt, max_tokens, if (kv_bits == 16) trunk.KVQuantConfig.dense else trunk.KVQuantConfig.affine(8), false, false);
-        const commit = bills.admissionCommitBytes(&cfg, prompt, max_tokens, kv_bits, bill.chunk, .{});
+        const commit = bills_mlx.admissionCommitBytes(&cfg, prompt, max_tokens, kv_bits, bill.chunk, .{});
         try std.testing.expectEqual(commit, nums.commit);
         // What the request retains is most of its bill, and it is not resident at admission.
         try std.testing.expect(commit > bill.needed / 2 and commit <= bill.needed);
@@ -250,9 +253,9 @@ test "a second GLM admission leaves free the cache growth the first was admitted
         try std.testing.expectEqual(@as(usize, 0), slot_admission.admitsWithinMemory(&.{b}, true, commit));
     }
     // kv8 audit shape: one request's eventual state is 6.669 GiB.
-    const kv8 = bills.admissionCommitBytes(&cfg, prompt, max_tokens, 8, 2048, .{});
+    const kv8 = bills_mlx.admissionCommitBytes(&cfg, prompt, max_tokens, 8, 2048, .{});
     try std.testing.expect(kv8 > 6 * gib + gib * 2 / 3 and kv8 < 6 * gib + gib * 7 / 10);
-    try std.testing.expect(bills.admissionCommitBytes(&cfg, prompt, max_tokens, 16, 2048, .{}) > kv8);
+    try std.testing.expect(bills_mlx.admissionCommitBytes(&cfg, prompt, max_tokens, 16, 2048, .{}) > kv8);
 }
 
 test "GPU memory readings are MLX's plus the engine's pool: tensors in use as active, free buffers as cache" {
@@ -410,7 +413,7 @@ test "the width the scheduler runs a request at is the one its admission bill wa
         const bill = bills.prefillAdmissionBill(&cfg, null, prompt, 4096, trunk.KVQuantConfig.affine(8), false, null, .{});
         const width = bills.requestPrefillChunkNow(&cfg, prompt, 4096, trunk.KVQuantConfig.affine(8), false, 0, 0, false, false);
         try testing.expectEqual(bills.admissionAvailableNow(&cfg), bill.available);
-        try testing.expectEqual(bills.requestPrefillPick(&cfg, prompt, 4096, 8, bill.available, false, .{}), width);
+        try testing.expectEqual(bills_mlx.requestPrefillPick(&cfg, prompt, 4096, 8, bill.available, false, .{}), width);
     }
 }
 
@@ -426,7 +429,7 @@ test "a model loaded while decoder pools are lent pins its auto-context and pref
         fn at(c: *const model_mod.ModelConfig) Pin {
             var fresh = c.*;
             fresh.pinned_prefill_chunk = 0;
-            return .{ .chunk = bills.pinPrefillChunk(&fresh), .context = bills.computeMemoryContext(c), .admission = bills.admissionAvailableNow(c) };
+            return .{ .chunk = bills_mlx.pinPrefillChunk(&fresh), .context = bills_mlx.computeMemoryContext(c), .admission = bills.admissionAvailableNow(c) };
         }
     }.at;
     const rest = pin(&qwen);
@@ -516,7 +519,7 @@ test "a request's prefill phase and its decode phase less the decode transient n
         const guard = fixtures.TierGuard.pin(false, if (tier) launch_state.prefix_cache_disk_bytes else 0);
         defer guard.restore();
         for (cfgs) |*c| for ([_]bool{ false, true }) |mtp| for ([_]u64{ 512, 8192 }) |chunk| for ([_]u64{ 16_383, 32_768, 70_001, 262_144 }) |ctx| {
-            const warm: bills.WarmPrefix = .{ .mtp_on = mtp };
+            const warm: bills_mlx.WarmPrefix = .{ .mtp_on = mtp };
             var probe = c.cfg;
             probe.pinned_context = @intCast(ctx);
             var prev_prefill: u64 = 0;
@@ -526,15 +529,15 @@ test "a request's prefill phase and its decode phase less the decode transient n
             for (billSweepPoints(&pts_buf, ctx, chunk, edge)) |p| {
                 const terms = bills.prefillRequestTerms(&probe, p, ctx - p, 8, chunk, warm);
                 // A ringed arch bills its rings' compaction at every prompt, which no prompt's capacity holds: that floor is not the regrow.
-                const regrow = (terms.decode_regrow_bytes -| bills.ringCompactionBytes(&probe, 8)) * terms.uplift_16ths / 16;
+                const regrow = (terms.decode_regrow_bytes -| bills_mlx.ringCompactionBytes(&probe, 8)) * terms.uplift_16ths / 16;
                 // An arch that prices its own request has one bill, and no regrow.
                 var prefill: u64 = undefined;
                 var common: u64 = undefined;
                 if (bills.archBillsRequest(&probe)) {
-                    prefill = bills.prefillNeededAtChunk(&probe, p, @intCast(ctx - p), 8, chunk, warm);
+                    prefill = bills_mlx.prefillNeededAtChunk(&probe, p, @intCast(ctx - p), 8, chunk, warm);
                     common = prefill;
                 } else {
-                    const phases = bills.requestPhasesForTerms(&probe, p, 8, chunk, warm, terms);
+                    const phases = bills_mlx.requestPhasesForTerms(&probe, p, 8, chunk, warm, terms);
                     prefill = phases.prefill;
                     // What the decode phase holds past the terms both phases hold: the cache's regrow.
                     common = phases.decode - terms.decode_regrow_bytes * terms.uplift_16ths / 16;
@@ -567,7 +570,7 @@ test "the width the max-context search prices never narrows as the context grows
         var ctx: u64 = 1;
         while (ctx <= 1 << 20) : (ctx += @max(1, ctx / 64)) {
             probe.pinned_context = @intCast(ctx);
-            const w = bills.sushiContextWidth(&probe, @intCast(ctx));
+            const w = bills_mlx.sushiContextWidth(&probe, @intCast(ctx));
             if (w < prev) {
                 narrows += 1;
                 if (narrows < 10) std.debug.print("{s} pin {d}: context {d} priced at width {d}, under {d} a shorter context priced\n", .{ c.name, pin, ctx, w, prev });
@@ -732,7 +735,7 @@ test "a 64 GB Mac at a declared 59,000 MB serves the 2.75 pack at kv8 to 262,144
         const was = (Machine{ .total = 64 << 30, .wired_mb = 59_000, .margin = 1 << 30, .avail = free_mb * MiB, .gpu_floor = 340 * MiB }).pin();
         defer _ = was.pin();
         cfg.pinned_context = 0;
-        const advertised = bills.getEffectiveContextLength(&cfg);
+        const advertised = bills_mlx.getEffectiveContextLength(&cfg);
         const bill = bills.prefillAdmissionBill(&cfg, null, 124_000, 32_000, kv8, false, null, .{ .mtp_on = true });
         const image_bill = request_media.visionEncodeBill(&cfg, &shot, &.{}, shot_rows).bytes;
         errdefer std.debug.print("free {d} MB: advertised {d}; the 124K request needs {d} MB of {d} MB; the image encode needs {d} MB of {d} MB\n", .{ free_mb, advertised, bill.needed >> 20, bill.available >> 20, image_bill >> 20, request_media.visionEncodeAvailable(&cfg) >> 20 });
@@ -752,10 +755,10 @@ test "a 64 GB Mac at a declared 59,000 MB serves the 2.75 pack at kv8 to 262,144
         };
         var st_ungrown: mtp_plan.AdaptiveWidthState = .{};
         var st_reserved: mtp_plan.AdaptiveWidthState = .{ .room = .{ .hold = hold } };
-        const ungrown = bills.adaptivePrefillWidth(&cooler, 8, 0, bill.available, chunk, chunk, &st_ungrown);
-        const reserved = bills.adaptivePrefillWidth(&cooler, 8, 0, bill.available, chunk, chunk, &st_reserved);
+        const ungrown = bills_mlx.adaptivePrefillWidth(&cooler, 8, 0, bill.available, chunk, chunk, &st_ungrown);
+        const reserved = bills_mlx.adaptivePrefillWidth(&cooler, 8, 0, bill.available, chunk, chunk, &st_reserved);
         errdefer std.debug.print("free {d} MB: admitted at {d} rows, first chunk {d} without the reservation's growth, {d} with it\n", .{ free_mb, chunk, ungrown, reserved });
-        try testing.expectEqual(@as(u64, 0), bills.chunkGrowthBytes(&cooler, 8, chunk, 0, .{ .hold = hold }));
+        try testing.expectEqual(@as(u64, 0), bills_mlx.chunkGrowthBytes(&cooler, 8, chunk, 0, .{ .hold = hold }));
         try testing.expectEqual(chunk, reserved);
         try testing.expectEqual(ungrown, reserved);
         // The context is the model's own, so the request is the whole window, as the user's client sent it.
@@ -791,7 +794,7 @@ test "DeepSeek streamed under a declared wired limit reads the limit's floor as 
     const was = (Machine{ .total = 128 << 30, .wired_mb = 125_000, .margin = 1 << 30, .avail = 3_000 * MiB, .gpu_floor = 0 }).pin();
     defer _ = was.pin();
     const active: u64 = live_gpu.activeBytes() + live_gpu.lentBytes();
-    try testing.expectEqual(bills.liveHeadroomFrom(&cfg, 123_976 * MiB, active, 0, live_gpu.engineFree()), bills.headroomNow(&cfg, 0).live);
+    try testing.expectEqual(bills_mlx.liveHeadroomFrom(&cfg, 123_976 * MiB, active, 0, live_gpu.engineFree()), bills_mlx.headroomNow(&cfg, 0).live);
 }
 
 test "a Qwen request commits the cache its admitted width reserves, not the default chunk's" {
@@ -807,7 +810,7 @@ test "a Qwen request commits the cache its admitted width reserves, not the defa
     const bill = bills.prefillAdmissionBill(&cfg, null, seq, 4096, kv8, false, null, .{});
     try testing.expect(bill.chunk < @import("settings_resolve.zig").chunk_rung_top);
     const nums = bills.prefillBillNumbersNow(&cfg, seq, 4096, kv8, false, false);
-    try testing.expectEqual(bills.cacheCommitBytes(&cfg, seq, 4096, 8, bill.chunk, false), nums.commit);
+    try testing.expectEqual(bills_mlx.cacheCommitBytes(&cfg, seq, 4096, 8, bill.chunk, false), nums.commit);
 }
 
 test "owner ruling: #109 at a declared limit equal to the macOS default and under it: admission reads the same room whatever free RAM moves to" {
@@ -835,8 +838,8 @@ fn readsDeclaredFloor(cfg: *const model_mod.ModelConfig, machine: Machine, floor
     const was = machine.pin();
     defer _ = was.pin();
     const active: u64 = live_gpu.activeBytes() + live_gpu.lentBytes();
-    errdefer std.debug.print("{s} at iogpu.wired_limit_mb={?d}: headroom {d} MB, the floor less active {d} MB\n", .{ cfg.model_type, machine.wired_mb, bills.headroomNow(cfg, 0).live >> 20, (floor -| active) >> 20 });
-    try testing.expectEqual(bills.liveHeadroomFrom(cfg, floor, active, 0, live_gpu.engineFree()), bills.headroomNow(cfg, 0).live);
+    errdefer std.debug.print("{s} at iogpu.wired_limit_mb={?d}: headroom {d} MB, the floor less active {d} MB\n", .{ cfg.model_type, machine.wired_mb, bills_mlx.headroomNow(cfg, 0).live >> 20, (floor -| active) >> 20 });
+    try testing.expectEqual(bills_mlx.liveHeadroomFrom(cfg, floor, active, 0, live_gpu.engineFree()), bills_mlx.headroomNow(cfg, 0).live);
     // The load preflight reads the same Ceiling, whichever engine loads the model.
     try testing.expect(bills_machine.FitReadings.now().preflightAvailable().bytes.? <= floor -| active);
 }
@@ -1012,7 +1015,7 @@ test "a Qwen request's growth commit covers the cache it reserves at the width t
         _ = after_pin.pin();
         if (reasked <= admitted) continue;
         widened += 1;
-        const reserved = bills.cacheCommitBytes(&cfg, seq, 4096, 8, reasked, false);
+        const reserved = bills_mlx.cacheCommitBytes(&cfg, seq, 4096, 8, reasked, false);
         const commit = slot_admission.growthCommitAt(&cfg, seq, 4096, 8, nums.commit, slot_admission.postEvictionPrefillChunk(admitted, reasked), .{});
         if (commit < reserved) {
             bad += 1;
@@ -1066,7 +1069,7 @@ test "a served load whose memory sizes its prefill width below a given min refus
     var cfg = fixtures.qwen4RequestTestConfig();
     settings_resolve.launch = .{ .prefill_chunk_min = 8192 };
     // The arch runs 8192 rows at a short prompt, so the bounds accept the min.
-    const b = bills.chunkBoundsOf(&cfg);
+    const b = bills_ledger.chunkBoundsOf(&cfg);
     try t.expectEqual(@as(u32, 8192), b.min);
     // A small box: a declared 2048 MB ceiling less the 1 GiB margin, with 900 MB already held. Every live reading is
     // a seam, so the host tier never reads the GPU.
@@ -1087,10 +1090,10 @@ test "a served load whose memory sizes its prefill width below a given min refus
     gpu_mem.cache_bytes_override = 0;
     bills_machine.static_ceiling_override = 4 << 30;
     launch_state.wired_margin_flag_bytes = 1 << 30;
-    const sized = bills.sizerPrefillChunkNow(&cfg);
+    const sized = bills_mlx.sizerPrefillChunkNow(&cfg);
     try t.expect(sized < b.min);
     // The refusal the load must give exists and names the min and the width that fits...
-    const pick = bills.loadChunkWithin(b, sized);
+    const pick = bills_ledger.loadChunkWithin(b, sized);
     switch (pick) {
         .refused => |r| try t.expectEqual(b.min, r.min),
         .chunk => return error.TestUnexpectedResult,
@@ -1511,19 +1514,19 @@ test "bills: affine INT8 NAX zeros prefillDequantWeightBytes and bills quantized
     defer affine_int8.override = saved;
 
     // NAX INT8 eliminates the decoded BF16 weight copy at all forward widths.
-    try testing.expectEqual(@as(u64, 0), bills.prefillDequantWeightBytes(&cfg));
+    try testing.expectEqual(@as(u64, 0), bills_mlx.prefillDequantWeightBytes(&cfg));
     // Below MIN_M (256), no INT8 activation scratch is billed; at MIN_M (256+), activation scratch is billed.
-    try testing.expectEqual(@as(u64, 0), bills.affineInt8ScratchBytes(&cfg, 128));
-    const scratch_256 = bills.affineInt8ScratchBytes(&cfg, 256);
+    try testing.expectEqual(@as(u64, 0), bills_mlx.affineInt8ScratchBytes(&cfg, 128));
+    const scratch_256 = bills_mlx.affineInt8ScratchBytes(&cfg, 256);
     try testing.expect(scratch_256 > 0);
     // MoE grouped scratch kicks in when sorted_rows / num_experts >= 16 (fwd >= 820 for top_k=10, E=512).
-    const scratch_1024 = bills.affineInt8ScratchBytes(&cfg, 1024);
-    try testing.expect(scratch_1024 > bills.affineInt8ScratchBytes(&cfg, 512) * 2);
+    const scratch_1024 = bills_mlx.affineInt8ScratchBytes(&cfg, 1024);
+    try testing.expect(scratch_1024 > bills_mlx.affineInt8ScratchBytes(&cfg, 512) * 2);
 
     // Turning INT8 NAX off restores the DQ fallback weight bill and drops INT8 scratch to 0.
     affine_int8.override = false;
-    try testing.expect(bills.prefillDequantWeightBytes(&cfg) > 0);
-    try testing.expectEqual(@as(u64, 0), bills.affineInt8ScratchBytes(&cfg, 256));
+    try testing.expect(bills_mlx.prefillDequantWeightBytes(&cfg) > 0);
+    try testing.expectEqual(@as(u64, 0), bills_mlx.affineInt8ScratchBytes(&cfg, 256));
 }
 
 test "bills: Trunk-billed affine INT8 NAX covers gs={64,128} {4,5,6,8}-bit and excludes 3-bit/gs=32 in prefillNeededAtChunk" {
@@ -1543,26 +1546,26 @@ test "bills: Trunk-billed affine INT8 NAX covers gs={64,128} {4,5,6,8}-bit and e
             cfg.quant_mode = .affine;
 
             affine_int8.override = true;
-            try testing.expect(bills.affineInt8NaxCoversConfig(&cfg));
-            try testing.expectEqual(@as(u64, 0), bills.prefillDequantWeightBytes(&cfg));
-            const fwd_512 = bills.requestForwardRows(&cfg, 4096, 512, 0);
-            const scratch_512 = bills.affineInt8ScratchBytes(&cfg, fwd_512);
-            const scratch_2048 = bills.affineInt8ScratchBytes(&cfg, 2048);
+            try testing.expect(bills_mlx.affineInt8NaxCoversConfig(&cfg));
+            try testing.expectEqual(@as(u64, 0), bills_mlx.prefillDequantWeightBytes(&cfg));
+            const fwd_512 = bills_mlx.requestForwardRows(&cfg, 4096, 512, 0);
+            const scratch_512 = bills_mlx.affineInt8ScratchBytes(&cfg, fwd_512);
+            const scratch_2048 = bills_mlx.affineInt8ScratchBytes(&cfg, 2048);
             try testing.expect(scratch_512 > 0);
             try testing.expect(scratch_2048 > scratch_512);
-            const fwd_on = bills.forwardWidthBytes(&cfg, 8, fwd_512, 4096, false);
-            const need_on_512 = bills.prefillNeededAtChunk(&cfg, 4096, 0, 8, 512, .{});
-            const need_on_2048 = bills.prefillNeededAtChunk(&cfg, 4096, 256, 8, 2048, .{});
+            const fwd_on = bills_mlx.forwardWidthBytes(&cfg, 8, fwd_512, 4096, false);
+            const need_on_512 = bills_mlx.prefillNeededAtChunk(&cfg, 4096, 0, 8, 512, .{});
+            const need_on_2048 = bills_mlx.prefillNeededAtChunk(&cfg, 4096, 256, 8, 2048, .{});
 
             affine_int8.override = false;
-            try testing.expect(!bills.affineInt8NaxCoversConfig(&cfg));
-            const dq_off = bills.prefillDequantWeightBytes(&cfg);
+            try testing.expect(!bills_mlx.affineInt8NaxCoversConfig(&cfg));
+            const dq_off = bills_mlx.prefillDequantWeightBytes(&cfg);
             try testing.expect(dq_off > scratch_2048);
-            try testing.expectEqual(@as(u64, 0), bills.affineInt8ScratchBytes(&cfg, fwd_512));
-            try testing.expectEqual(fwd_on - scratch_512, bills.forwardWidthBytes(&cfg, 8, fwd_512, 4096, false));
+            try testing.expectEqual(@as(u64, 0), bills_mlx.affineInt8ScratchBytes(&cfg, fwd_512));
+            try testing.expectEqual(fwd_on - scratch_512, bills_mlx.forwardWidthBytes(&cfg, 8, fwd_512, 4096, false));
             // Below PREFILL_DQ_GEMM_MIN_M (2048), DQ weight bytes are unbilled; at 2048+, DQ savings exceed scratch.
-            try testing.expectEqual(need_on_512 - scratch_512, bills.prefillNeededAtChunk(&cfg, 4096, 0, 8, 512, .{}));
-            try testing.expect(bills.prefillNeededAtChunk(&cfg, 4096, 256, 8, 2048, .{}) > need_on_2048);
+            try testing.expectEqual(need_on_512 - scratch_512, bills_mlx.prefillNeededAtChunk(&cfg, 4096, 0, 8, 512, .{}));
+            try testing.expect(bills_mlx.prefillNeededAtChunk(&cfg, 4096, 256, 8, 2048, .{}) > need_on_2048);
         }
     }
 
@@ -1575,7 +1578,7 @@ test "bills: Trunk-billed affine INT8 NAX covers gs={64,128} {4,5,6,8}-bit and e
         cfg64.quant_mode = .affine;
         var cfg128 = cfg64;
         cfg128.quant_group_size = 128;
-        try testing.expect(bills.affineInt8ScratchBytes(&cfg128, 2048) < bills.affineInt8ScratchBytes(&cfg64, 2048));
+        try testing.expect(bills_mlx.affineInt8ScratchBytes(&cfg128, 2048) < bills_mlx.affineInt8ScratchBytes(&cfg64, 2048));
     }
 
     // MiMo-V2-Flash Trunk-billed config: (5, 128) and (6, 64) covered vs (3, 64), (2, 64), (4, 32) uncovered.
@@ -1585,12 +1588,12 @@ test "bills: Trunk-billed affine INT8 NAX covers gs={64,128} {4,5,6,8}-bit and e
         mimo.quant_bits = 5;
         mimo.quant_group_size = 128;
         affine_int8.override = true;
-        try testing.expect(bills.affineInt8NaxCoversConfig(&mimo));
-        try testing.expectEqual(@as(u64, 0), bills.prefillDequantWeightBytes(&mimo));
-        const mimo_scratch = bills.affineInt8ScratchBytes(&mimo, 2048);
+        try testing.expect(bills_mlx.affineInt8NaxCoversConfig(&mimo));
+        try testing.expectEqual(@as(u64, 0), bills_mlx.prefillDequantWeightBytes(&mimo));
+        const mimo_scratch = bills_mlx.affineInt8ScratchBytes(&mimo, 2048);
         try testing.expect(mimo_scratch > 0);
-        const mimo_fwd = bills.forwardWidthBytes(&mimo, 8, 2048, 4096, false);
-        const mimo_need = bills.prefillNeededAtChunk(&mimo, 4096, 256, 8, 2048, .{});
+        const mimo_fwd = bills_mlx.forwardWidthBytes(&mimo, 8, 2048, 4096, false);
+        const mimo_need = bills_mlx.prefillNeededAtChunk(&mimo, 4096, 256, 8, 2048, .{});
 
         for ([_]struct { bits: u32, gs: u32 }{
             .{ .bits = 3, .gs = 64 },
@@ -1599,12 +1602,12 @@ test "bills: Trunk-billed affine INT8 NAX covers gs={64,128} {4,5,6,8}-bit and e
         }) |uncov| {
             mimo.quant_bits = uncov.bits;
             mimo.quant_group_size = uncov.gs;
-            try testing.expect(!bills.affineInt8NaxCoversConfig(&mimo));
-            const dq = bills.prefillDequantWeightBytes(&mimo);
+            try testing.expect(!bills_mlx.affineInt8NaxCoversConfig(&mimo));
+            const dq = bills_mlx.prefillDequantWeightBytes(&mimo);
             try testing.expect(dq > mimo_scratch);
-            try testing.expectEqual(@as(u64, 0), bills.affineInt8ScratchBytes(&mimo, 2048));
-            try testing.expectEqual(mimo_fwd - mimo_scratch, bills.forwardWidthBytes(&mimo, 8, 2048, 4096, false));
-            try testing.expect(bills.prefillNeededAtChunk(&mimo, 4096, 256, 8, 2048, .{}) > mimo_need);
+            try testing.expectEqual(@as(u64, 0), bills_mlx.affineInt8ScratchBytes(&mimo, 2048));
+            try testing.expectEqual(mimo_fwd - mimo_scratch, bills_mlx.forwardWidthBytes(&mimo, 8, 2048, 4096, false));
+            try testing.expect(bills_mlx.prefillNeededAtChunk(&mimo, 4096, 256, 8, 2048, .{}) > mimo_need);
         }
     }
 }
@@ -1624,22 +1627,22 @@ test "bills: prefillTransientReserve and prefillTransientReserveAtKv match forwa
 
     for ([_]u64{ 512, 1024 }) |chunk| {
         affine_int8.override = false;
-        const reserve_off = bills.prefillTransientReserve(&cfg, 8, chunk);
-        const reserve_kv_off = bills.prefillTransientReserveAtKv(&cfg, 8, chunk, 65_536);
-        const fw_off = bills.forwardWidthBytes(&cfg, 8, chunk, 65_536, false);
+        const reserve_off = bills_mlx.prefillTransientReserve(&cfg, 8, chunk);
+        const reserve_kv_off = bills_mlx.prefillTransientReserveAtKv(&cfg, 8, chunk, 65_536);
+        const fw_off = bills_mlx.forwardWidthBytes(&cfg, 8, chunk, 65_536, false);
 
         affine_int8.override = true;
-        const reserve_on = bills.prefillTransientReserve(&cfg, 8, chunk);
-        const reserve_kv_on = bills.prefillTransientReserveAtKv(&cfg, 8, chunk, 65_536);
-        const fw_on = bills.forwardWidthBytes(&cfg, 8, chunk, 65_536, false);
-        const expected_scratch = bills.affineInt8ScratchBytes(&cfg, chunk);
+        const reserve_on = bills_mlx.prefillTransientReserve(&cfg, 8, chunk);
+        const reserve_kv_on = bills_mlx.prefillTransientReserveAtKv(&cfg, 8, chunk, 65_536);
+        const fw_on = bills_mlx.forwardWidthBytes(&cfg, 8, chunk, 65_536, false);
+        const expected_scratch = bills_mlx.affineInt8ScratchBytes(&cfg, chunk);
 
         try testing.expect(expected_scratch > 0);
         try testing.expectEqual(expected_scratch, fw_on - fw_off);
         try testing.expectEqual(expected_scratch, reserve_on - reserve_off);
         try testing.expectEqual(expected_scratch, reserve_kv_on - reserve_kv_off);
         try testing.expectEqual(reserve_kv_on - fw_on, reserve_kv_off - fw_off);
-        try testing.expectEqual(reserve_on, bills.prefillTransientReserveAtKv(&cfg, 8, chunk, chunk));
+        try testing.expectEqual(reserve_on, bills_mlx.prefillTransientReserveAtKv(&cfg, 8, chunk, chunk));
     }
 }
 
@@ -1686,8 +1689,8 @@ test "bills: mixed-quant 5-bit/gs=128 override is covered, 3-bit override keeps 
     ;
     const covered_cfg = try model_mod.parseConfigFromJson(testing.allocator, covered_override_json);
     try testing.expect(!covered_cfg.affine_prefill.has_dq_fallback);
-    try testing.expect(bills.affineInt8NaxCoversConfig(&covered_cfg));
-    try testing.expectEqual(@as(u64, 0), bills.prefillDequantWeightBytes(&covered_cfg));
+    try testing.expect(bills_mlx.affineInt8NaxCoversConfig(&covered_cfg));
+    try testing.expectEqual(@as(u64, 0), bills_mlx.prefillDequantWeightBytes(&covered_cfg));
 
     // Uncovered 3-bit / gs=64 override keeps the DQ weight reserve.
     const mixed_dq_json =
@@ -1723,13 +1726,13 @@ test "bills: mixed-quant 5-bit/gs=128 override is covered, 3-bit override keeps 
     ;
     var mixed_cfg = try model_mod.parseConfigFromJson(testing.allocator, mixed_dq_json);
     try testing.expect(mixed_cfg.affine_prefill.has_dq_fallback);
-    try testing.expect(!bills.affineInt8NaxCoversConfig(&mixed_cfg));
+    try testing.expect(!bills_mlx.affineInt8NaxCoversConfig(&mixed_cfg));
     try testing.expectEqual(
-        3 * bills.prefillFfnWidth(&mixed_cfg) * @as(u64, mixed_cfg.hidden_size) * 2,
-        bills.prefillDequantWeightBytes(&mixed_cfg),
+        3 * bills_mlx.prefillFfnWidth(&mixed_cfg) * @as(u64, mixed_cfg.hidden_size) * 2,
+        bills_mlx.prefillDequantWeightBytes(&mixed_cfg),
     );
-    try testing.expect(bills.prefillDequantWeightBytes(&mixed_cfg) > 0);
-    try testing.expect(bills.affineInt8ScratchBytes(&mixed_cfg, 512) > 0);
+    try testing.expect(bills_mlx.prefillDequantWeightBytes(&mixed_cfg) > 0);
+    try testing.expect(bills_mlx.affineInt8ScratchBytes(&mixed_cfg, 512) > 0);
 
     // Scanned profile uses the exact max DQ tensor size when NAX is active, and conservative full FFN when NAX is off.
     mixed_cfg.affine_prefill = .{
@@ -1741,12 +1744,12 @@ test "bills: mixed-quant 5-bit/gs=128 override is covered, 3-bit override keeps 
         .max_int8_moe_in = 2560,
         .max_dq_weight_bytes = 5120 * 2560 * 2,
     };
-    try testing.expect(!bills.affineInt8NaxCoversConfig(&mixed_cfg));
-    try testing.expectEqual(@as(u64, 3 * 5120 * 2560 * 2), bills.prefillDequantWeightBytes(&mixed_cfg));
+    try testing.expect(!bills_mlx.affineInt8NaxCoversConfig(&mixed_cfg));
+    try testing.expectEqual(@as(u64, 3 * 5120 * 2560 * 2), bills_mlx.prefillDequantWeightBytes(&mixed_cfg));
     affine_int8.override = false;
     try testing.expectEqual(
-        3 * bills.prefillFfnWidth(&mixed_cfg) * @as(u64, mixed_cfg.hidden_size) * 2,
-        bills.prefillDequantWeightBytes(&mixed_cfg),
+        3 * bills_mlx.prefillFfnWidth(&mixed_cfg) * @as(u64, mixed_cfg.hidden_size) * 2,
+        bills_mlx.prefillDequantWeightBytes(&mixed_cfg),
     );
     affine_int8.override = true;
 
@@ -1785,9 +1788,9 @@ test "bills: mixed-quant 5-bit/gs=128 override is covered, 3-bit override keeps 
     try testing.expectEqual(model_mod.QuantMode.mxfp4, mxfp4_cfg.quant_mode);
     try testing.expect(mxfp4_cfg.affine_prefill.has_int8_dense);
     try testing.expect(!mxfp4_cfg.affine_prefill.has_dq_fallback);
-    try testing.expect(!bills.affineInt8NaxCoversConfig(&mxfp4_cfg));
-    try testing.expectEqual(@as(u64, 0), bills.prefillDequantWeightBytes(&mxfp4_cfg));
-    try testing.expect(bills.affineInt8ScratchBytes(&mxfp4_cfg, 512) > 0);
+    try testing.expect(!bills_mlx.affineInt8NaxCoversConfig(&mxfp4_cfg));
+    try testing.expectEqual(@as(u64, 0), bills_mlx.prefillDequantWeightBytes(&mxfp4_cfg));
+    try testing.expect(bills_mlx.affineInt8ScratchBytes(&mxfp4_cfg, 512) > 0);
 }
 
 test "bills: Qwen HC (K=10240) and grouped MoE +16 pad boundary billing on M5" {
@@ -1810,11 +1813,11 @@ test "bills: Qwen HC (K=10240) and grouped MoE +16 pad boundary billing on M5" {
     no_hc.hc_count = 1;
 
     // Qwen HC down projects from hc_count * hidden_size = 4 * 2560 = 10240 (vs FFN width 7040).
-    try testing.expectEqual(@as(u64, 10_240), bills.maxDenseAffineInDim(&cfg));
-    try testing.expectEqual(@as(u64, 7_040), bills.maxDenseAffineInDim(&no_hc));
+    try testing.expectEqual(@as(u64, 10_240), bills_mlx.maxDenseAffineInDim(&cfg));
+    try testing.expectEqual(@as(u64, 7_040), bills_mlx.maxDenseAffineInDim(&no_hc));
     var dense_hc = cfg;
     dense_hc.num_experts = 0;
-    try testing.expectEqual(affine_int8.scratchBytes(8192, 10_240), bills.affineInt8ScratchBytes(&dense_hc, 8192));
+    try testing.expectEqual(affine_int8.scratchBytes(8192, 10_240), bills_mlx.affineInt8ScratchBytes(&dense_hc, 8192));
     try testing.expectEqual(
         @as(u64, 28_311_552),
         affine_int8.scratchBytes(8192, 10_240) - affine_int8.scratchBytes(8192, 7040),
@@ -1825,20 +1828,20 @@ test "bills: Qwen HC (K=10240) and grouped MoE +16 pad boundary billing on M5" {
     // fwd=1024, top_k=10, E=512 -> sorted_rows=10240 (exact multiple of 64) pads to rpad=10304 (+1,179,648 bytes).
     const dense_1024 = affine_int8.scratchBytes(1024, 10_240);
     const unpadded_moe_1024 = affine_int8.scratchBytes(10_240, 2560);
-    const total_1024 = bills.affineInt8ScratchBytes(&cfg, 1024);
+    const total_1024 = bills_mlx.affineInt8ScratchBytes(&cfg, 1024);
     try testing.expectEqual(@as(u64, 1_179_648) + pool(512 * 4), total_1024 - (dense_1024 + unpadded_moe_1024));
 
     // Boundary where sorted_rows % 64 in 49..63 (fwd=825, sorted_rows=8250, % 64 == 58 -> rpad=8320 vs 8256).
     const dense_825 = affine_int8.scratchBytes(825, 10_240);
     const expected_825 = dense_825 + affine_int8.scratchBytes(8250 + 16, 2560) + pool(512 * 4);
-    try testing.expectEqual(expected_825, bills.affineInt8ScratchBytes(&cfg, 825));
+    try testing.expectEqual(expected_825, bills_mlx.affineInt8ScratchBytes(&cfg, 825));
 
     // At K=5056 (79*64), rpad jumping from 8256 to 8320 also crosses the 2560-page pool size class.
     var cfg_cross = cfg;
     cfg_cross.hc_count = 1;
     cfg_cross.hidden_size = 5056;
-    const dense_cross = affine_int8.scratchBytes(825, bills.maxDenseAffineInDim(&cfg_cross));
-    const padded_cross = bills.affineInt8ScratchBytes(&cfg_cross, 825);
+    const dense_cross = affine_int8.scratchBytes(825, bills_mlx.maxDenseAffineInDim(&cfg_cross));
+    const padded_cross = bills_mlx.affineInt8ScratchBytes(&cfg_cross, 825);
     const unpadded_cross = dense_cross + affine_int8.scratchBytes(8250, 5056) + pool(512 * 4);
     try testing.expectEqual(dense_cross + affine_int8.scratchBytes(8250 + 16, 5056) + pool(512 * 4), padded_cross);
     try testing.expect(padded_cross > unpadded_cross);
@@ -1903,8 +1906,8 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
         try testing.expectEqual(@as(u64, 128), cfg.affine_prefill.max_int8_dense_in);
         try testing.expectEqual(@as(u32, 64), cfg.affine_prefill.min_int8_dense_gs);
         try testing.expect(cfg.affine_prefill.int8_dense_mask != 0);
-        try testing.expect(bills.affineInt8NaxCoversConfig(&cfg));
-        try testing.expectEqual(@as(u64, 0), bills.prefillDequantWeightBytes(&cfg));
+        try testing.expect(bills_mlx.affineInt8NaxCoversConfig(&cfg));
+        try testing.expectEqual(@as(u64, 0), bills_mlx.prefillDequantWeightBytes(&cfg));
     }
 
     // Case 2: Uncovered 3-bit / gs=64 override on lm_head inside 4-bit model -> stamps has_dq_fallback and exact weight size.
@@ -1938,8 +1941,8 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
         try testing.expect(!cfg.affine_prefill.has_int8_dense);
         try testing.expect(cfg.affine_prefill.has_dq_fallback);
         try testing.expectEqual(@as(u64, 512 * 128 * 2), cfg.affine_prefill.max_dq_weight_bytes);
-        try testing.expect(!bills.affineInt8NaxCoversConfig(&cfg));
-        try testing.expectEqual(@as(u64, 3 * 512 * 128 * 2), bills.prefillDequantWeightBytes(&cfg));
+        try testing.expect(!bills_mlx.affineInt8NaxCoversConfig(&cfg));
+        try testing.expectEqual(@as(u64, 3 * 512 * 128 * 2), bills_mlx.prefillDequantWeightBytes(&cfg));
     }
 
     // Case 3: Wide 5-bit / gs=128 lm_head -> INT8 NAX covered with min_int8_dense_gs == 128 (halved xs billing).
@@ -1973,8 +1976,8 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
         try testing.expect(cfg.affine_prefill.has_int8_dense);
         try testing.expect(!cfg.affine_prefill.has_dq_fallback);
         try testing.expectEqual(@as(u32, 128), cfg.affine_prefill.min_int8_dense_gs);
-        try testing.expect(bills.affineInt8NaxCoversConfig(&cfg));
-        try testing.expectEqual(@as(u64, 0), bills.prefillDequantWeightBytes(&cfg));
-        try testing.expectEqual(affine_int8.scratchBytesForGroup(2048, 128, 128), bills.affineInt8ScratchBytes(&cfg, 2048));
+        try testing.expect(bills_mlx.affineInt8NaxCoversConfig(&cfg));
+        try testing.expectEqual(@as(u64, 0), bills_mlx.prefillDequantWeightBytes(&cfg));
+        try testing.expectEqual(affine_int8.scratchBytesForGroup(2048, 128, 128), bills_mlx.affineInt8ScratchBytes(&cfg, 2048));
     }
 }

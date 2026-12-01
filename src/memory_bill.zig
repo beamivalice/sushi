@@ -8,7 +8,9 @@ const builtin = @import("builtin");
 const model_mod = @import("model.zig");
 const model_weights = @import("model_weights.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
-const bills = @import("bills.zig");
+const bills_policy = @import("bills_policy.zig");
+const bills_ledger = @import("bills_ledger.zig");
+const bills_mlx = @import("bills_mlx.zig");
 const bills_machine = @import("bills_machine.zig");
 const bills_refusal = @import("bills_refusal.zig");
 const gpu_mem = @import("gpu_mem.zig");
@@ -811,7 +813,7 @@ pub fn compute(
         if (!mtp_on) config.hy4flash.?.dfly.layers = 0;
     }
 
-    const is_ledger = bills.ledgerArch(&config);
+    const is_ledger = bills_ledger.ledgerArch(&config);
     const wired_margin = opts.wired_margin_bytes orelse if (is_ledger)
         server_state.STATIC_WIRED_LIMIT_MARGIN_BYTES
     else
@@ -847,8 +849,8 @@ pub fn compute(
     config.keeps_tower = vision_on;
 
     // KV quantization setup.
-    const kv_cfg = bills.configuredKvQuantFor(&config);
-    const kv_bits = bills.defaultKvBits(&config);
+    const kv_cfg = bills_policy.configuredKvQuantFor(&config);
+    const kv_bits = bills_policy.defaultKvBits(&config);
     const kv_name: []const u8 = if (arch_config.fact(&config, "own_kv_state")) "own" else kv_cfg.wireName();
 
     var model_type_owned: ?[]u8 = try allocator.dupe(u8, config.model_type);
@@ -883,7 +885,7 @@ pub fn compute(
         .streaming_layout = streaming_layout,
         .margin_bytes = if (is_ledger) machine.margin.bytes else 0,
         .margin_source = machine.margin.source,
-        .window_tokens = if (is_ledger) bills.ledgerWindow(&config) else config.contextCap(),
+        .window_tokens = if (is_ledger) bills_ledger.ledgerWindow(&config) else config.contextCap(),
         .requested_context_tokens = opts.ctx_size,
     };
     abs_dir_owned = null;
@@ -922,7 +924,7 @@ pub fn compute(
     // 3) Requested `--ctx-size` above model window / served Cooler window.
     if (early_refusal == null and opts.ctx_size > 0) {
         var win_buf: [384]u8 = undefined;
-        if (bills.ledgerWindowRefusal(&win_buf, &config, opts.ctx_size)) |why| {
+        if (bills_ledger.ledgerWindowRefusal(&win_buf, &config, opts.ctx_size)) |why| {
             early_refusal = try allocator.dupe(u8, why);
         } else if (report.window_tokens > 0 and opts.ctx_size > report.window_tokens) {
             early_refusal = try std.fmt.allocPrint(
@@ -1157,12 +1159,12 @@ pub fn compute(
     }
 
     report.weights_and_slots_total_bytes = report.weights_resident_total_bytes +| report.expert_cache_bytes +| report.expert_stream_scratch_bytes;
-    report.host_restore_points_bytes = if (is_ledger) bills.heldPointsBill(&config) else 0;
+    report.host_restore_points_bytes = if (is_ledger) bills_policy.heldPointsBill(&config) else 0;
     report.vision_encode_bytes = if (vision_on) arch_media.largestImageEncodeBytes(&config) else 0;
 
     // Resolve chunk bounds (`--prefill-chunk-min` / `--prefill-chunk-max` or arch defaults).
     var bounds_buf: [256]u8 = undefined;
-    const chunk_bounds: settings_resolve.ChunkBounds = switch (bills.prefillChunkBounds(&bounds_buf, &config)) {
+    const chunk_bounds: settings_resolve.ChunkBounds = switch (bills_ledger.prefillChunkBounds(&bounds_buf, &config)) {
         .bounds => |b| b,
         .refused => |msg| blk: {
             if (early_refusal == null) early_refusal = try allocator.dupe(u8, msg);
@@ -1196,12 +1198,12 @@ pub fn compute(
                         return .{ .narrow = e.narrowBytes(), .wide = w, .cached = true };
                     }
                 }
-                return .{ .narrow = 0, .wide = bills.warmChunkPeakBytes(cfg, kv_b, rows), .cached = false };
+                return .{ .narrow = 0, .wide = bills_mlx.warmChunkPeakBytes(cfg, kv_b, rows), .cached = false };
             }
         }.bytes;
 
         const env_ptr: ?*const CachedEnvelope = if (cached_env != null) &cached_env.? else null;
-        const narrow_terms = bills.ledgerTermsAt(&config, kv_bits, chunk_bounds.min).?;
+        const narrow_terms = bills_ledger.ledgerTermsAt(&config, kv_bits, chunk_bounds.min).?;
         const min_arena = arenaForChunk(env_ptr, &config, kv_bits, vision_on, chunk_bounds.min);
         const min_arena_total = min_arena.narrow +| min_arena.wide;
         const room_at_min = room_before_arena -| min_arena_total;
@@ -1212,7 +1214,7 @@ pub fn compute(
         const target_ctx: u32 = if (opts.ctx_size > 0) opts.ctx_size else max_fits_conc;
 
         var cands_buf: [settings_resolve.static_chunk_rungs.len]u32 = undefined;
-        const cands = bills.staticChunkCandidates(chunk_bounds, &cands_buf);
+        const cands = bills_ledger.staticChunkCandidates(chunk_bounds, &cands_buf);
 
         var chosen_chunk: u32 = 0;
         var chosen_narrow: u64 = min_arena.narrow;
@@ -1223,7 +1225,7 @@ pub fn compute(
         if (!budget_too_small_refusal and early_refusal == null and target_ctx > 0) {
             for (cands) |rows| {
                 const a = arenaForChunk(env_ptr, &config, kv_bits, vision_on, rows);
-                const t = bills.ledgerTermsAt(&config, kv_bits, rows).?;
+                const t = bills_ledger.ledgerTermsAt(&config, kv_bits, rows).?;
                 const need_beside = a.narrow +| a.wide +| conc *| t.at(target_ctx);
                 if (need_beside <= room_before_arena and fixed_before_arena <= effective_budget) {
                     chosen_chunk = rows;
@@ -1272,7 +1274,7 @@ pub fn compute(
                     "--ctx-size {d} needs {d} MiB for {d} slot(s) beside model bill ({d} MiB); budget ({d} MiB) leaves {d} MiB (max fitting context: {d} tokens at chunk {d}; single-slot max: {d})",
                     .{
                         opts.ctx_size,
-                        bills.mbUp(report.kv_total_bytes),
+                        bills_policy.mbUp(report.kv_total_bytes),
                         opts.max_concurrent,
                         report.model_bill_bytes / MiB,
                         effective_budget / MiB,
@@ -1295,34 +1297,34 @@ pub fn compute(
     } else {
         // Off-ledger / MLX path (dense checkpoints, GLM-5, MiMo-V2, or Cooler opt-out flags).
         report.arena_source = .mlx_transient_reserve;
-        const per_tok = bills.sessionBytesPerToken(&config, kv_bits);
-        const fixed_req = bills.slotRingBytes(&config, kv_bits);
+        const per_tok = bills_policy.sessionBytesPerToken(&config, kv_bits);
+        const fixed_req = bills_policy.slotRingBytes(&config, kv_bits);
         report.kv_bytes_per_token = per_tok;
         report.request_fixed_bytes = fixed_req;
         report.request_points_bytes = 0;
 
         const base_weights = report.weights_and_slots_total_bytes;
-        const sizer_chunk: u32 = bills.billedPrefillChunk(
+        const sizer_chunk: u32 = bills_mlx.billedPrefillChunk(
             &config,
             kv_bits,
             effective_budget,
             base_weights,
-            bills.sizerCtxKvBytes(&config, kv_bits),
+            bills_mlx.sizerCtxKvBytes(&config, kv_bits),
             0,
             0,
         );
-        const pick = bills.loadChunkWithin(chunk_bounds, sizer_chunk);
+        const pick = bills_ledger.loadChunkWithin(chunk_bounds, sizer_chunk);
         var chosen_chunk: u32 = switch (pick) {
             .chunk => |c| c,
             .refused => 0,
         };
         const eval_chunk: u32 = if (chosen_chunk > 0) chosen_chunk else chunk_bounds.min;
-        const transient = bills.prefillTransientReserve(&config, kv_bits, eval_chunk);
+        const transient = bills_mlx.prefillTransientReserve(&config, kv_bits, eval_chunk);
         report.wide_arena_bytes = transient;
         report.arena_total_bytes = transient;
         report.model_bill_bytes = base_weights +| transient;
 
-        const max_fits_raw = bills.memoryContextAtChunk(&config, kv_bits, effective_budget, base_weights, eval_chunk);
+        const max_fits_raw = bills_mlx.memoryContextAtChunk(&config, kv_bits, effective_budget, base_weights, eval_chunk);
         const room_for_kv = effective_budget -| report.model_bill_bytes;
         const max_fits_exact: u32 = if (per_tok == 0)
             report.window_tokens
@@ -1368,7 +1370,7 @@ pub fn compute(
                 report.refusal_reason = try std.fmt.allocPrint(
                     allocator,
                     "--ctx-size {d} needs {d} MiB for {d} slot(s) beside model bill ({d} MiB); budget ({d} MiB) holds at most {d} tokens",
-                    .{ opts.ctx_size, bills.mbUp(report.kv_total_bytes), opts.max_concurrent, report.model_bill_bytes / MiB, effective_budget / MiB, max_fits },
+                    .{ opts.ctx_size, bills_policy.mbUp(report.kv_total_bytes), opts.max_concurrent, report.model_bill_bytes / MiB, effective_budget / MiB, max_fits },
                 );
             } else {
                 report.refusal_reason = try std.fmt.allocPrint(

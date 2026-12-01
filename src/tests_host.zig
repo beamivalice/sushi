@@ -52,6 +52,9 @@ test {
     _ = @import("bills.zig");
     _ = @import("bills_machine.zig");
     _ = @import("bills_refusal.zig");
+    _ = @import("bills_policy.zig");
+    _ = @import("bills_ledger.zig");
+    _ = @import("bills_mlx.zig");
     _ = @import("streaming_budget.zig");
     _ = @import("memory_bill.zig");
     _ = @import("effort.zig");

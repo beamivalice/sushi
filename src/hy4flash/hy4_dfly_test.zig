@@ -432,7 +432,8 @@ test "hy4 dfly: coolerPipelineScope distinguishes DFly2 on vs off (HY4_STQ_TINY)
 }
 
 test "hy4 bill: warmNeedBytes and warmRequestBill bill Hy4 DFly2 warm request with drafting on" {
-    const bills = @import("../bills.zig");
+    const bills_policy = @import("../bills_policy.zig");
+    const bills_mlx = @import("../bills_mlx.zig");
     const c = try hy4_config.parseText(hy4_config.release_config);
     var mc = @import("../model.zig").ModelConfig{
         .model_type = "hy_v4_flash",
@@ -443,13 +444,13 @@ test "hy4 bill: warmNeedBytes and warmRequestBill bill Hy4 DFly2 warm request wi
         .hidden_size = c.dim,
         .num_hidden_layers = c.layers,
     };
-    const floor: u64 = bills.PREFILL_CHUNK_LADDER[bills.PREFILL_CHUNK_LADDER.len - 1];
+    const floor: u64 = bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1];
     var plain = mc;
     plain.stream_mtp_head = false;
-    const bill_plain = bills.warmRequestBill(&plain, 8, floor, false);
-    const bill_off = bills.warmRequestBill(&mc, 8, floor, false);
-    const bill_on = bills.warmRequestBill(&mc, 8, floor, true);
-    const warm_need = bills.warmNeedBytes(&mc);
+    const bill_plain = bills_mlx.warmRequestBill(&plain, 8, floor, false);
+    const bill_off = bills_mlx.warmRequestBill(&mc, 8, floor, false);
+    const bill_on = bills_mlx.warmRequestBill(&mc, 8, floor, true);
+    const warm_need = bills_mlx.warmNeedBytes(&mc);
     errdefer std.debug.print("hy4 release floor=512: warmRequestBill(no DFly2)={d} MB, (DFly2, mtp=false)={d} MB, (DFly2, mtp=true)={d} MB, warmNeedBytes={d} MB\n", .{
         bill_plain >> 20, bill_off >> 20, bill_on >> 20, warm_need >> 20,
     });

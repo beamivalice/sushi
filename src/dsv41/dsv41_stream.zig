@@ -2179,7 +2179,7 @@ const BorrowProbe = struct {
     var base: u64 = 0;
 
     /// A box whose free memory is `base` plus what the decoder pools have given back, less a resident pack's union.
-    fn headroom(_: *const @import("../model.zig").ModelConfig) @import("../bills.zig").Headroom {
+    fn headroom(_: *const @import("../model.zig").ModelConfig) @import("../bills_mlx.zig").Headroom {
         const e = engine.?;
         var lent: u64 = 0;
         for (e.borrow_from..e.layers.len) |li| lent += e.lentBytes(@intCast(li));
@@ -3271,7 +3271,7 @@ test "dsv41 stream: the ssd budget a refused streamed load names is priced by th
     const dir = try stqDir();
     const model_mod = @import("../model.zig");
     const model_load = @import("../model_load.zig");
-    const bills = @import("../bills.zig");
+    const bills_mlx = @import("../bills_mlx.zig");
     const streaming_budget = @import("../streaming_budget.zig");
     const io = std.Io.Threaded.global_single_threaded.io();
     var config = try model_mod.parseConfig(io, testing.allocator, dir);
@@ -3283,7 +3283,7 @@ test "dsv41 stream: the ssd budget a refused streamed load names is priced by th
     const resident = plan.split.trunk +| plan.split.mtp +| plan.split.vision;
     const planner = model_load.BudgetPlanner{ .io = io, .allocator = testing.allocator, .config = &applied, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
     // Planned again from the config the load applied, its own budget costs what the preflight billed.
-    try testing.expectEqual(bills.loadRequirementBytes(&applied, resident, false, 0), planner.needAt(budget).?);
+    try testing.expectEqual(bills_mlx.loadRequirementBytes(&applied, resident, false, 0), planner.needAt(budget).?);
     var b: u64 = 1;
     while (b < budget >> 30) : (b += 1) {
         const need = planner.needAt(b << 30) orelse continue;

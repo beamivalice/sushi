@@ -217,7 +217,7 @@ pub fn warmEnded(xfm: *Trunk) void {
     mlx.engine.trim();
     // Past the seal a load on the engine closes the pool for its turns: an ask outside a wide phase is
     // refused by name (D64).
-    xfm.cooler_budget.gate = if (@import("../bills.zig").ledgerArch(&xfm.config)) .refuse else .open;
+    xfm.cooler_budget.gate = if (@import("../bills_ledger.zig").ledgerArch(&xfm.config)) .refuse else .open;
 }
 
 /// What a load on the engine of our own owes the engine while it reads its weights and builds its model, in one place

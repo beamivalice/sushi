@@ -5,6 +5,10 @@ const std = @import("std");
 const model_mod = @import("../model.zig");
 const ledger = @import("../ledger.zig");
 const bills = @import("../bills.zig");
+const bills_policy = @import("../bills_policy.zig");
+const bills_ledger = @import("../bills_ledger.zig");
+const bills_mlx = @import("../bills_mlx.zig");
+const bills_server_state = @import("../server_state.zig");
 const hy4_config = @import("hy4_config.zig");
 const hy4_model = @import("hy4_model.zig");
 const pool_class = @import("../tensor/pool_class.zig");
@@ -136,10 +140,10 @@ pub fn logitsBytes(c: *const hy4_config.Config, joined: u64) u64 {
 /// this); with none, a point is its position alone, its live point a slot `pointsBytes` bills. 0 where no checkpoint
 /// is taken.
 pub fn checkpointCap(config: *const model_mod.ModelConfig, chunk: u64) u64 {
-    const base = bills.effectiveSsmCheckpointStride(bills.launch_state.ssm_checkpoint_stride, bills.launch_state.prefix_cache_capacity, bills.launch_state.prefix_cache_ram_enabled, bills.diskBytesFor(config));
-    const stride: u64 = bills.walkStride(config, base, chunk);
-    if (stride == 0 or bills.launch_state.prefix_cache_ram_enabled or bills.diskBytesFor(config) == 0) return 0;
-    return bills.launch_state.disk_writer_permit_bytes;
+    const base = bills_policy.effectiveSsmCheckpointStride(bills_server_state.ssm_checkpoint_stride, bills_server_state.prefix_cache_capacity, bills_server_state.prefix_cache_ram_enabled, bills_policy.diskBytesFor(config));
+    const stride: u64 = bills_mlx.walkStride(config, base, chunk);
+    if (stride == 0 or bills_server_state.prefix_cache_ram_enabled or bills_policy.diskBytesFor(config) == 0) return 0;
+    return bills_server_state.disk_writer_permit_bytes;
 }
 
 /// A state store reserved for `rows` holds `capRows` of them (`rows + rows / rows_grow_div`, at least 64), each array a
@@ -153,7 +157,7 @@ fn heldRate(rate: u64) u64 {
 /// for another arch. `chunk` is the load's prefill chunk, which decides where its restore points are written.
 pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) ?Terms {
     const c = config.hy4flash orelse return null;
-    const drafts = @import("arch.zig").drafterOn(config) and bills.mtpHeadDefaultOn(config);
+    const drafts = @import("arch.zig").drafterOn(config) and bills_policy.mtpHeadDefaultOn(config);
     const rate = heldRate(stateBytesPerToken(&c, kv_bits));
     // Each sparse layer's stores (latent parts, rope rows, pooled keys): their 64-row floor and the one-row grow of a
     // short reach, a pooled row a group of tokens, and a page apiece.
@@ -186,7 +190,7 @@ test "hy4 bill: a refusal beside a running request names the max_tokens a re-sen
     config.pinned_prefill_chunk = 4096;
     config.static_ledger = &l;
     config.pinned_context = 1 << 20;
-    l.terms = ledgerTerms(&config, bills.defaultKvBits(&config), 4096).?;
+    l.terms = ledgerTerms(&config, bills_policy.defaultKvBits(&config), 4096).?;
     l.setBudget(64 << 30);
     try l.reserve(.weights, 56 << 30, null);
     // The running request's line.
@@ -253,18 +257,18 @@ test "hy4 bill: a load on the ledger prices its context first at the min's terms
     const io = std.Io.Threaded.global_single_threaded.io();
     var config = try model_mod.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
     defer config.deinit(a);
-    const kv = bills.defaultKvBits(&config);
-    const b: bills.ChunkBounds = .{ .min = 512, .max = 8192 };
+    const kv = bills_policy.defaultKvBits(&config);
+    const b: bills_ledger.ChunkBounds = .{ .min = 512, .max = 8192 };
     var cand_buf: [@import("../settings_resolve.zig").static_chunk_rungs.len]u32 = undefined;
-    const candidates = bills.staticChunkCandidates(b, &cand_buf);
+    const candidates = bills_ledger.staticChunkCandidates(b, &cand_buf);
     const narrow = ledgerTerms(&config, kv, b.min).?;
     const narrow_arena = LinearArena.of(b.min);
     var seen: [6]bool = @splat(false);
     var last: u32 = 0;
     var room: u64 = 128 << 20;
     while (room < 64 << 30) : (room += 64 << 20) {
-        const ctx = ledger.contextFor(room -| narrow_arena, narrow, bills.ledgerWindow(&config));
-        switch (try bills.chooseLedgerPrefillChunk(&config, b, .{ .room = room, .arena = LinearArena.arena })) {
+        const ctx = ledger.contextFor(room -| narrow_arena, narrow, bills_ledger.ledgerWindow(&config));
+        switch (try bills_ledger.chooseLedgerPrefillChunk(&config, b, .{ .room = room, .arena = LinearArena.arena })) {
             .chunk => |chunk| {
                 try testing.expect(ctx > 0);
                 const t = ledgerTerms(&config, kv, chunk).?;
@@ -279,7 +283,7 @@ test "hy4 bill: a load on the ledger prices its context first at the min's terms
             },
             .refused => |r| {
                 try testing.expectEqual(@as(u32, 0), last);
-                try testing.expectEqual(bills.ContextSource.auto, r.context);
+                try testing.expectEqual(bills_ledger.ContextSource.auto, r.context);
                 try testing.expectEqual(narrow_arena + narrow.at(@max(ctx, 1)), r.needed);
                 try testing.expect(r.needed > r.free);
                 seen[5] = true;
@@ -291,16 +295,16 @@ test "hy4 bill: a load on the ledger prices its context first at the min's terms
     // An explicit context is priced as given, and its refusal names where it came from: the model's setting, then the flag.
     config.overrides.ctx = 65536;
     const exact = narrow_arena + narrow.at(65536);
-    const setting = try bills.chooseLedgerPrefillChunk(&config, b, .{ .room = exact - 1, .arena = LinearArena.arena });
-    try testing.expectEqual(bills.ContextSource.setting, setting.refused.context);
+    const setting = try bills_ledger.chooseLedgerPrefillChunk(&config, b, .{ .room = exact - 1, .arena = LinearArena.arena });
+    try testing.expectEqual(bills_ledger.ContextSource.setting, setting.refused.context);
     try testing.expectEqual(exact, setting.refused.needed);
     const launch = &@import("../server_state.zig").server_config;
     const flag0 = launch.max_context_size;
     defer launch.max_context_size = flag0;
     launch.max_context_size = 65536;
-    const flagged = try bills.chooseLedgerPrefillChunk(&config, b, .{ .room = exact - 1, .arena = LinearArena.arena });
-    try testing.expectEqual(bills.ContextSource.flag, flagged.refused.context);
-    try testing.expectEqual(@as(u32, 512), (try bills.chooseLedgerPrefillChunk(&config, b, .{ .room = exact, .arena = LinearArena.arena })).chunk);
+    const flagged = try bills_ledger.chooseLedgerPrefillChunk(&config, b, .{ .room = exact - 1, .arena = LinearArena.arena });
+    try testing.expectEqual(bills_ledger.ContextSource.flag, flagged.refused.context);
+    try testing.expectEqual(@as(u32, 512), (try bills_ledger.chooseLedgerPrefillChunk(&config, b, .{ .room = exact, .arena = LinearArena.arena })).chunk);
 }
 
 test "hy4 bill: a load on the ledger refuses before it records its plans only where its choice refuses with no arena at all, a refusal every measured arena then gives too; an auto context only when not one token fits" {
@@ -308,8 +312,8 @@ test "hy4 bill: a load on the ledger refuses before it records its plans only wh
     const io = std.Io.Threaded.global_single_threaded.io();
     var config = try model_mod.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
     defer config.deinit(a);
-    const b: bills.ChunkBounds = .{ .min = 512, .max = 8192 };
-    const narrow = ledgerTerms(&config, bills.defaultKvBits(&config), b.min).?;
+    const b: bills_ledger.ChunkBounds = .{ .min = 512, .max = 8192 };
+    const narrow = ledgerTerms(&config, bills_policy.defaultKvBits(&config), b.min).?;
     const launch = &@import("../server_state.zig").server_config;
     const flag0 = launch.max_context_size;
     defer launch.max_context_size = flag0;
@@ -319,8 +323,8 @@ test "hy4 bill: a load on the ledger refuses before it records its plans only wh
         var plans_decide_seen = false;
         var room: u64 = 0;
         while (room < 48 << 30) : (room += 16 << 20) {
-            const full = try bills.chooseLedgerPrefillChunk(&config, b, .{ .room = room, .arena = LinearArena.arena });
-            const early = try bills.refusedBeforePlans(&config, b, room) orelse {
+            const full = try bills_ledger.chooseLedgerPrefillChunk(&config, b, .{ .room = room, .arena = LinearArena.arena });
+            const early = try bills_ledger.refusedBeforePlans(&config, b, room) orelse {
                 if (full == .refused) plans_decide_seen = true;
                 continue;
             };
@@ -335,8 +339,8 @@ test "hy4 bill: a load on the ledger refuses before it records its plans only wh
     // A manual context no chunk's request holds in the whole room is refused before the plans, one byte short; at the
     // byte, the plans decide.
     launch.max_context_size = 65536;
-    try testing.expect(try bills.refusedBeforePlans(&config, b, narrow.at(65536) - 1) != null);
-    try testing.expect(try bills.refusedBeforePlans(&config, b, narrow.at(65536)) == null);
+    try testing.expect(try bills_ledger.refusedBeforePlans(&config, b, narrow.at(65536) - 1) != null);
+    try testing.expect(try bills_ledger.refusedBeforePlans(&config, b, narrow.at(65536)) == null);
 }
 
 test "hy4 bill: before its load a request on the ledger is priced by one function at the widest chunk the load may fix: the default and the planned context's, and the warm's longest" {
@@ -346,13 +350,13 @@ test "hy4 bill: before its load a request on the ledger is priced by one functio
     defer config.deinit(a);
     @import("../cooler_side.zig").forTest(&config, true);
     const widest = @import("../arch/config.zig").staticChunkMax(&config);
-    const terms = bills.ledgerTermsAt(&config, bills.defaultKvBits(&config), widest).?;
-    const planned = terms.at(bills.expertStreamingPlannedSeq(&config));
+    const terms = bills_ledger.ledgerTermsAt(&config, bills_policy.defaultKvBits(&config), widest).?;
+    const planned = terms.at(bills_ledger.expertStreamingPlannedSeq(&config));
     try testing.expectEqual(terms.at(config.defaultContext()), bills.defaultRequestBill(&config));
-    try testing.expectEqual(planned, bills.expertStreamingPlannedKvBytes(&config));
-    try testing.expectEqual(planned, bills.expertStreamingServingBytes(&config));
+    try testing.expectEqual(planned, bills_mlx.expertStreamingPlannedKvBytes(&config));
+    try testing.expectEqual(planned, bills_mlx.expertStreamingServingBytes(&config));
     // The warm runs its longest request at the chunk the load fixes, which the widest bounds.
-    try testing.expectEqual(terms.at(bills.warmLongestPrompt(&config, widest) + bills.WARM_REPLY_TOKENS), bills.warmNeedBytes(&config));
+    try testing.expectEqual(terms.at(bills_policy.warmLongestPrompt(&config, widest) + bills_policy.WARM_REPLY_TOKENS), bills_mlx.warmNeedBytes(&config));
 }
 
 test "hy4 bill: the widest chunk below the chosen one whose arena and request hold a context beside the model bill, and none when no narrower rung does" {
@@ -360,17 +364,17 @@ test "hy4 bill: the widest chunk below the chosen one whose arena and request ho
     const io = std.Io.Threaded.global_single_threaded.io();
     var config = try model_mod.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
     defer config.deinit(a);
-    const kv = bills.defaultKvBits(&config);
-    var b: bills.ChunkBounds = .{ .min = 512, .max = 8192 };
+    const kv = bills_policy.defaultKvBits(&config);
+    var b: bills_ledger.ChunkBounds = .{ .min = 512, .max = 8192 };
     const ctx: u64 = 65536;
     const held: u64 = 1 << 30;
     const exact = held + LinearArena.of(2048) + ledgerTerms(&config, kv, 2048).?.at(ctx);
-    try testing.expectEqual(@as(?u32, 2048), try bills.chunkHoldingContext(&config, b, 8192, ctx, held, exact, LinearArena.arena));
-    try testing.expectEqual(@as(?u32, 1024), try bills.chunkHoldingContext(&config, b, 8192, ctx, held, exact - 1, LinearArena.arena));
+    try testing.expectEqual(@as(?u32, 2048), try bills_ledger.chunkHoldingContext(&config, b, 8192, ctx, held, exact, LinearArena.arena));
+    try testing.expectEqual(@as(?u32, 1024), try bills_ledger.chunkHoldingContext(&config, b, 8192, ctx, held, exact - 1, LinearArena.arena));
     // Only the rungs below the chosen one count, and none below the min.
-    try testing.expectEqual(@as(?u32, null), try bills.chunkHoldingContext(&config, b, 512, ctx, held, exact, LinearArena.arena));
+    try testing.expectEqual(@as(?u32, null), try bills_ledger.chunkHoldingContext(&config, b, 512, ctx, held, exact, LinearArena.arena));
     b.min = 4096;
-    try testing.expectEqual(@as(?u32, null), try bills.chunkHoldingContext(&config, b, 8192, ctx, held, exact, LinearArena.arena));
+    try testing.expectEqual(@as(?u32, null), try bills_ledger.chunkHoldingContext(&config, b, 8192, ctx, held, exact, LinearArena.arena));
 }
 
 test "hy4 bill: a request's copy of its state is billed at its own size up to the writer's permit, not at the permit whatever its length" {
@@ -378,10 +382,10 @@ test "hy4 bill: a request's copy of its state is billed at its own size up to th
     const io = std.Io.Threaded.global_single_threaded.io();
     var config = try model_mod.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
     defer config.deinit(a);
-    const kv = bills.defaultKvBits(&config);
+    const kv = bills_policy.defaultKvBits(&config);
     const c = config.hy4flash.?;
     const terms = ledgerTerms(&config, kv, 8192).?;
-    try testing.expectEqual(bills.launch_state.disk_writer_permit_bytes, terms.copy_cap);
+    try testing.expectEqual(bills_server_state.disk_writer_permit_bytes, terms.copy_cap);
     // A short request's copy is as short as its state; the points are the Points slots alone, whatever the reach.
     const state_4k = terms.per_token * 4096 + terms.fixed;
     try testing.expectEqual(pointsBytes(&c, kv, @import("arch.zig").drafterOn(&config)), terms.points);
@@ -401,7 +405,7 @@ test "hy4 bill: a joining load's logits pair is billed at the joined cap, a one-
     config.expert_resident = true;
     config.cooler.for_test = true;
     const c = config.hy4flash.?;
-    const kv = bills.defaultKvBits(&config);
+    const kv = bills_policy.defaultKvBits(&config);
     const verify: u64 = @intCast(@import("hy4_forward.zig").verify_rows_max);
     var joined: u64 = 0;
     const v = blk: {

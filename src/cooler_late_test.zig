@@ -35,7 +35,7 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
     const beside = cooler.config.interleave_prefill_chunk;
     if (@import("cooler_warm.zig").runs_for_test != warms and beside != 0 and beside < cooler.config.static_prefill_chunk)
         try testing.expectEqual(beside, @import("cooler_warm.zig").beside_rows_for_test);
-    if (!std.meta.eql(cooler.xfm.cache.config, @import("bills.zig").kvCacheForLaunch(&cooler.config, null).config)) {
+    if (!std.meta.eql(cooler.xfm.cache.config, @import("bills_policy.zig").kvCacheForLaunch(&cooler.config, null).config)) {
         const turn = arch_handle.turnFor(cooler.h, &cooler.config);
         defer turn.end();
         const cap: ?u32 = if (verify_cap) |v| @intCast(v) else null;
@@ -267,7 +267,7 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
     // context-depth-keyed attention kernels are exercised after the served warm.
     {
         const chunk: usize = if (cooler.config.static_prefill_chunk != 0) cooler.config.static_prefill_chunk else 4096;
-        const plan_reach: usize = @max(@as(usize, @import("bills.zig").planReach(&cooler.config)), 2 * chunk + 128);
+        const plan_reach: usize = @max(@as(usize, @import("bills_ledger.zig").planReach(&cooler.config)), 2 * chunk + 128);
         const follow_len: usize = if (plan_reach >= 8192 + 805 + 16)
             8192 + 805 + 1
         else if (plan_reach >= 8192 + 69 + 16)
@@ -396,7 +396,7 @@ const LendProbe = struct {
     /// The most pools out on loan at one read.
     var most: usize = 0;
 
-    fn headroom(_: *const @import("model.zig").ModelConfig) @import("bills.zig").Headroom {
+    fn headroom(_: *const @import("model.zig").ModelConfig) @import("bills_mlx.zig").Headroom {
         const e = engine.?;
         var lent: u64 = 0;
         var out: usize = 0;
@@ -416,7 +416,7 @@ fn lendingPrefill(ld: *Load, dir: []const u8, ids: []const u32) !?struct { relea
     const xfm = arch_handle.trunk(ld.h);
     const engine = xfm.expert_stream orelse return null;
     if (engine.borrow_from >= engine.layers.len) return null;
-    if (@import("bills.zig").ledgerArch(&ld.config)) {
+    if (@import("bills_ledger.zig").ledgerArch(&ld.config)) {
         var aliased: usize = 0;
         for (engine.borrow_from..engine.layers.len) |li| aliased += @intFromBool(engine.layers[li].aliased);
         // Static-bill loads alias the decoder pools on every wide chunk (from chunk 1) and plan tiny fixtures to

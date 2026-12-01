@@ -145,7 +145,7 @@ pub const Load = struct {
     pub fn serveWith(self: *Load, verify_cap_override: ?usize) !void {
         const job = JobTurn.begin(self.h, &self.config);
         defer job.end();
-        const kv = @import("bills.zig").kvCacheForLaunch(&self.config, null).config;
+        const kv = @import("bills_policy.zig").kvCacheForLaunch(&self.config, null).config;
         try model_load.applyRuntimeSetup(.{
             .profile = .contract_test,
             .config = &self.config,
@@ -234,7 +234,7 @@ pub fn heldLoad(comptime C: type, dir: []const u8) !*Load {
 /// A cell of the pool-cap regime skips a load on the ledger, whose forwards run under no cap: its narrow phases on its
 /// plans, its wide ones in its region (D97), its pool its turn's gate (D64). The cell names the ledger's test of the same.
 pub fn requirePoolCap(config: *const model_mod.ModelConfig) error{SkipZigTest}!void {
-    if (!@import("bills.zig").ledgerArch(config)) return;
+    if (!@import("bills_ledger.zig").ledgerArch(config)) return;
     @import("test_note.zig").notePartSkipped("a load on the ledger: its forwards run under no pool cap");
     return error.SkipZigTest;
 }
@@ -349,7 +349,7 @@ pub fn heldRest(w: *std.Io.Writer) bool {
             w.writeAll(" a held load's cache not reset;") catch {};
             left = true;
         };
-        h.ld.xfm.cache.reinit(h.ld.config.num_hidden_layers, @import("bills.zig").kvCacheForLaunch(&h.ld.config, null).config) catch {
+        h.ld.xfm.cache.reinit(h.ld.config.num_hidden_layers, @import("bills_policy.zig").kvCacheForLaunch(&h.ld.config, null).config) catch {
             w.writeAll(" a held load's cache not made again;") catch {};
             left = true;
         };
@@ -672,7 +672,7 @@ test "cooler contract: test_skip_warm skips the warm on a light load and never r
             const cooler_warm = @import("cooler_warm.zig");
             const prompt = ids[0..@min(ids.len, 16)];
             var cfg = try prepareConfig(C, dir, true);
-            const is_ledger = @import("bills.zig").ledgerArch(&cfg);
+            const is_ledger = @import("bills_ledger.zig").ledgerArch(&cfg);
             cfg.deinit(testing.allocator);
             if (is_ledger) {
                 const light_before = cooler_warm.runs_for_test;
