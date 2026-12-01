@@ -6,6 +6,7 @@ const std = @import("std");
 const ledger = @import("ledger.zig");
 const bills = @import("bills.zig");
 const bills_machine = @import("bills_machine.zig");
+const bills_refusal = @import("bills_refusal.zig");
 const gpu_mem = @import("gpu_mem.zig");
 const model_mod = @import("model.zig");
 const expert_io = @import("expert_io.zig");
@@ -215,7 +216,7 @@ pub fn seal(config: *ModelConfig, b: Before, arena: bills.ArenaAt) !void {
     if (ctx.source == .auto and config.expert_memory_budget_tenths > 0 and config.expert_resident and ctx.tokens < window) {
         var tbuf: [16]u8 = undefined;
         log.info("[ledger] kept all routed experts resident inside --memory-budget-gb {s} GiB by trading down context from {d} default to {d} tokens\n", .{
-            bills.formatTenthsGb(&tbuf, config.expert_memory_budget_tenths),
+            bills_refusal.formatTenthsGb(&tbuf, config.expert_memory_budget_tenths),
             window,
             ctx.tokens,
         });

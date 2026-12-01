@@ -58,6 +58,7 @@ const json_text = @import("json_text.zig");
 const settings_api = @import("settings_api.zig");
 const bills = @import("bills.zig");
 const bills_machine = @import("bills_machine.zig");
+const bills_refusal = @import("bills_refusal.zig");
 const static_bill = @import("static_bill.zig");
 const vision_queue = @import("vision_queue.zig");
 const arch_fx = @import("arch_fixtures_test.zig");
@@ -85,7 +86,7 @@ pub const parseSsdBudgetGb = bills.parseSsdBudgetGb;
 pub const parseMemoryBudgetGbTenths = bills.parseMemoryBudgetGbTenths;
 pub const parseMemoryBudgetGb = bills.parseMemoryBudgetGb;
 const ssdBudgetAdmits = bills.ssdBudgetAdmits;
-const warnUserWireLimit = bills.warnUserWireLimit;
+const warnUserWireLimit = bills_refusal.warnUserWireLimit;
 const mlxCacheLimitBytes = bills_machine.mlxCacheLimitBytes;
 pub const currentGpuMemoryCeiling = bills_machine.currentGpuMemoryCeiling;
 pub const expertCacheFitForLoad = bills.expertCacheFitForLoad;
@@ -1816,9 +1817,9 @@ pub fn checkAttentionMemory(allocator: std.mem.Allocator, stream: *http_conn.Con
     // Evict to admit (#353): when the bill only fails because the cache is holding memory, admit;
     // the inference thread evicts LRU entries until it fits and refuses by name only if it still does not.
     if (needed > available and bill.fitsAfterEviction()) {
-        const u = bills.Mem.unitOf(needed, available +| bill.evictable);
+        const u = bills_refusal.Mem.unitOf(needed, available +| bill.evictable);
         log.info("  prompt {d} tokens needs {f}, {f} available + {f} reclaimable hot cache (of {f} resident) — admitting, the prefill will evict\n", .{
-            prompt_len, bills.Mem.need(needed, u), bills.Mem.have(available, u), bills.Mem.have(bill.evictionCredit(), u), bills.Mem.have(bill.evictable, u),
+            prompt_len, bills_refusal.Mem.need(needed, u), bills_refusal.Mem.have(available, u), bills_refusal.Mem.have(bill.evictionCredit(), u), bills_refusal.Mem.have(bill.evictable, u),
         });
         return true;
     }
@@ -1826,9 +1827,9 @@ pub fn checkAttentionMemory(allocator: std.mem.Allocator, stream: *http_conn.Con
     // this prompt would restore from is holding bytes that will neither be allocated nor
     // reclaimed. How many is knowable only on the inference thread, which bills with `WarmPrefix`.
     if (needed > available and pinnedResidentBytes(bill) > 0) {
-        const u = bills.Mem.unitOf(needed, available +| pinnedResidentBytes(bill));
+        const u = bills_refusal.Mem.unitOf(needed, available +| pinnedResidentBytes(bill));
         log.info("  prompt {d} tokens needs {f} cold, {f} available, and {f} of hot cache is a prefix this prompt would SHARE — deferring to the prefill, which bills the warm request\n", .{
-            prompt_len, bills.Mem.need(needed, u), bills.Mem.have(available, u), bills.Mem.have(pinnedResidentBytes(bill), u),
+            prompt_len, bills_refusal.Mem.need(needed, u), bills_refusal.Mem.have(available, u), bills_refusal.Mem.have(pinnedResidentBytes(bill), u),
         });
         return true;
     }
@@ -1843,17 +1844,17 @@ pub fn checkAttentionMemory(allocator: std.mem.Allocator, stream: *http_conn.Con
     if (bill.needed > bill.available) if (server_state.global_scheduler) |sch| {
         const live = slot_admission.liveHold(sch);
         if (live.requests > 0 and bill.fitsOnceAlone(live.bytes)) {
-            const u = bills.Mem.unitOf(bill.needed, bill.available +| bill.evictionCredit() +| live.bytes);
+            const u = bills_refusal.Mem.unitOf(bill.needed, bill.available +| bill.evictionCredit() +| live.bytes);
             log.info("[admission] prompt {d} tokens needs {f}, {f} available + {f} reclaimable hot cache + {f} the running requests hold — deferring until {d} running requests finish\n", .{
-                prompt_len, bills.Mem.need(bill.needed, u), bills.Mem.have(bill.available, u), bills.Mem.have(bill.evictionCredit(), u), bills.Mem.have(live.bytes, u), live.requests,
+                prompt_len, bills_refusal.Mem.need(bill.needed, u), bills_refusal.Mem.have(bill.available, u), bills_refusal.Mem.have(bill.evictionCredit(), u), bills_refusal.Mem.have(live.bytes, u), live.requests,
             });
             return true;
         }
     };
     if (bill.needed > bill.available) {
-        const u = bills.Mem.unitOf(bill.needed, bill.available +| bill.evictable);
+        const u = bills_refusal.Mem.unitOf(bill.needed, bill.available +| bill.evictable);
         log.warn("  prompt {d} tokens needs {f} (KV+working+margin) at prefill chunk {d}, {f} available + {f} reclaimable of {f} resident hot cache — rejecting\n", .{
-            prompt_len, bills.Mem.need(bill.needed, u), bill.chunk, bills.Mem.have(bill.available, u), bills.Mem.have(bill.evictionCredit(), u), bills.Mem.have(bill.evictable, u),
+            prompt_len, bills_refusal.Mem.need(bill.needed, u), bill.chunk, bills_refusal.Mem.have(bill.available, u), bills_refusal.Mem.have(bill.evictionCredit(), u), bills_refusal.Mem.have(bill.evictable, u),
         });
         // A refusal quotes the numbers it compared, hot cache included; everything the cache holds
         // is evictable here by construction (the withheld case took the deferral arm). Where a refusal can name the
@@ -3528,8 +3529,8 @@ pub fn towerFitFault(config: *const model_mod.ModelConfig, images: []const chat_
     const worst = bill.largest_group_patches;
     const needed = bill.bytes;
     if (needed <= available) return null;
-    const u = bills.Mem.unitOf(needed, available);
-    return request_media.MediaFault.init(false, "This image or video needs {f} of GPU memory to encode, and {f} is available (its largest block is {d} patches).\nTo send it:\n- Send a smaller image or a shorter video, or fewer at once.\n- Quit other apps or unload another model on the Models page, then retry.", .{ bills.Mem.need(needed, u), bills.Mem.have(available, u), worst });
+    const u = bills_refusal.Mem.unitOf(needed, available);
+    return request_media.MediaFault.init(false, "This image or video needs {f} of GPU memory to encode, and {f} is available (its largest block is {d} patches).\nTo send it:\n- Send a smaller image or a shorter video, or fewer at once.\n- Quit other apps or unload another model on the Models page, then retry.", .{ bills_refusal.Mem.need(needed, u), bills_refusal.Mem.have(available, u), worst });
 }
 
 /// Qwen3-VL interleaved M-RoPE position-id table for a request. `pos` (owned) is

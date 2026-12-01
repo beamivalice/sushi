@@ -1,6 +1,7 @@
 //! Flash-Next bills: the QSA mask, sheet and history, the MTP head and the long-context admission.
 const bills = @import("../bills.zig");
 const bills_machine = @import("../bills_machine.zig");
+const bills_refusal = @import("../bills_refusal.zig");
 const CTX_SIZING_CACHE_RESERVE = bills.CTX_SIZING_CACHE_RESERVE;
 const PREFILL_CHUNK_LADDER = bills.PREFILL_CHUNK_LADDER;
 const PREFILL_RUNTIME_FLOOR_BYTES = bills.PREFILL_RUNTIME_FLOOR_BYTES;
@@ -2315,11 +2316,11 @@ test "a request refused by its bill names the bill, what is available and the la
     try t.expect(prefillNeededAtChunk(&cfg, seq, fit + 1, 8, 2048, .{}) > room);
     const msg = try bills.memoryContextRefusalMessage(std.testing.allocator, refusal);
     defer std.testing.allocator.free(msg);
-    const u = bills.Mem.unitOf(bill.needed, room);
+    const u = bills_refusal.Mem.unitOf(bill.needed, room);
     var want: [3][64]u8 = undefined;
     for ([_][]const u8{
-        try std.fmt.bufPrint(&want[0], "needs {f}", .{bills.Mem.need(bill.needed, u)}),
-        try std.fmt.bufPrint(&want[1], "{f} is available", .{bills.Mem.have(room, u)}),
+        try std.fmt.bufPrint(&want[0], "needs {f}", .{bills_refusal.Mem.need(bill.needed, u)}),
+        try std.fmt.bufPrint(&want[1], "{f} is available", .{bills_refusal.Mem.have(room, u)}),
         try std.fmt.bufPrint(&want[2], "max_tokens {d}", .{fit}),
     }) |part| if (std.mem.indexOf(u8, msg, part) == null) {
         std.debug.print("refusal \"{s}\" does not name \"{s}\"\n", .{ msg, part });
