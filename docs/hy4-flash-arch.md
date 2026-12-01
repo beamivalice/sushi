@@ -588,10 +588,11 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
   `hy4_plan.groupDraftWidth` bounding per-slot drafts by `by_batch = (64 / slots) -| 1` and uniform `share = groupRows -| 1`,
   clamped pre-`draftBatch` by `slotMaxDrafts` to `--mtp-max-depth`, `drafter_diag`, `draftLimit()`, and `max_tokens` remaining;
   `warmDrafter` and `warmJoinedGroups` warm all `1..max_n_use` widths so clamped runs compile 0 late Metal pipelines).
-  Verify widths are allocated by calibrated marginal-gain confidence knapsack (`allocateGroupWidths` + `pickPlannedTemplate`,
+  Verify widths are allocated by calibrated marginal-gain confidence knapsack (`group_spec_policy.allocateGroupWidthsWithCensus` + `pickPlannedTemplate`,
   treating non-finite probabilities as 0 and disarming finished verify slots from error rollback) and ordered descending to
-  match recorded `groupWidthTemplates` (`joinedGroupProbeSlots`), online cost/gating runs via `GroupCost` (`GroupCost.forLoad`:
-  `12.4 / 2.5 / 4.5` ms resident and `35.0 / 14.0 / 5.0` ms streamed) and `group_gates` (`reprobe_scale = n`), batched
+  match recorded `groupWidthTemplates` (`joinedGroupProbeSlots`), online cost/gating runs via per-model
+  `hy4_state.State.group_sched` (`group_spec_policy.GroupSchedState`: `GroupCost` parameterized with
+  `12.4 / 2.5 / 4.5` ms resident and `35.0 / 14.0 / 5.0` ms streamed priors via `CostPolicy`, plus `gates[n]` with `reprobe_scale = n`), batched
   verdicts and draws run on the sample arena (`hy4_sample_plan.zig`, `hy4_sched.sampleJoinedRows`), LM-head NAX batching
   opts in when eligible (`hy4_sched.batchAllowsLmHeadNax` / `hy4_plan.pushRowsLmHeadNax`), and sliding-window layers past
   the window run batched attention across all verify rows in three launches (`hy4_latent.ringWindows` +
@@ -1249,8 +1250,8 @@ reference difference (the Engram norm ε and rows, the streams' dtype, image pos
    Drafting requests in company run grouped DFly2 (`hy4_dfly.draftBatch` + `hy4_model.extendGroups` with
    `hy4_plan.groupDraftWidth` `(64 / slots) -| 1` & `share` caps, batched sliding-window attention
    `hy4_latent.ringWindows` + `attendJoinedLatentStacked`, calibrated marginal-gain width knapsack
-   `hy4_sched.allocateGroupWidths`, descending planned width templates, online `GroupCost.forLoad` / `group_gates`
-   gating with `reprobe_scale = n`, `hy4_sched.batchAllowsLmHeadNax`, and `hy4_sample_plan.zig`), on both resident
+   `group_spec_policy.allocateGroupWidthsWithCensus`, descending planned width templates, per-model
+   `group_spec_policy.GroupSchedState` (`GroupCost` / `gates` with `reprobe_scale = n`), `hy4_sched.batchAllowsLmHeadNax`, and `hy4_sample_plan.zig`), on both resident
    and concurrent streamed loads (`rows >= 2 * top_k`).
 
 ## Implementation plan

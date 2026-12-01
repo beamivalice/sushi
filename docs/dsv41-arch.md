@@ -776,11 +776,12 @@ accept), the serial sampler's distribution (`Generator.dsparkSampledVerdict`, MT
 - **Grouped DSpark** (`dsv41_sched.groupForward`, `dsv41_model.draftBatch`, `finishVerifyJoined`): when two or more
   slots decode together (`rows_company_min = 2`), eligible DSpark slots draft in one batched stage + shared LM-head
   pass (`draftBatch`), verify rows are allocated across slots by calibrated marginal-gain confidence knapsack
-  (`allocateGroupWidths`, pruning low-confidence or non-finite-confidence slots to 1 plain row with zero rollback overhead while concentrating
+  (`group_spec_policy.allocateGroupWidthsWithCensus`, pruning low-confidence or non-finite-confidence slots to 1 plain row with zero rollback overhead while concentrating
   rows on high-confidence slots), all slots verify in one joined trunk forward and one joined `finishVerifyJoined`
-  main-row commit (disarming verify rollback on completion), guarded by per-concurrency `GroupCost` (`12.5 / 3.8 / 4.0` ms
-  resident, `35.0 / 14.0 / 5.0` ms streamed via `GroupCost.forLoad`) and cost gates (`group_gates[n]`)
-  with fresh-batch reset. Cooperative fill-wait hosting runs via `dsv41_sched.allowsHostedNarrow` in the per-model narrow
+  main-row commit (disarming verify rollback on completion), guarded by per-model `dsv41_state.State.group_sched`
+  (`group_spec_policy.GroupSchedState`: `GroupCost` parameterized with `12.5 / 3.8 / 4.0` ms resident and
+  `35.0 / 14.0 / 5.0` ms streamed priors via `CostPolicy`, plus per-concurrency `gates[n]` with `observePlainBatch`,
+  `.plain`-episode `reprice`, zero-token verify guard, and `resetGateOnBatchChange`). Cooperative fill-wait hosting runs via `dsv41_sched.allowsHostedNarrow` in the per-model narrow
   arena without releasing tail lease, `dsv41_sched.batchAllowsLmHeadNax` opts into NAX LM head projections when eligible
   (paired with `lm_head_nax` plan probes in `dsv41_plan`), and `dsv41_sched.evalGroupVerdicts` evaluates all verifying
   slots' verdicts in one batched scope + single `mlx_eval` wait (`dsv41.joined_decode`, `dsv41.joined_shape`, and
