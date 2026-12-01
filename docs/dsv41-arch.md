@@ -773,7 +773,7 @@ accept), the serial sampler's distribution (`Generator.dsparkSampledVerdict`, MT
   row never overwrites a row a later query reads; the compressed rows and index keys roll back by their row count; an open
   pooling group is re-cut from the concatenation the verify saved; Engram history is truncated; the stage rings take the main rows of the
   kept positions only. The tests check every accepted count 0..block against serial decode, then a second round, then the next draft.
-- **Grouped DSpark** (`dsv41_sched.groupForward`, `dsv41_model.draftBatch`, `finishVerifyJoined`): when two or more
+- **Grouped DSpark** (`group_sched.Runtime` bound by `dsv41_sched.zig`, `dsv41_model.draftBatch`, `finishVerifyJoined`): when two or more
   slots decode together (`rows_company_min = 2`), eligible DSpark slots draft in one batched stage + shared LM-head
   pass (`draftBatch`), verify rows are allocated across slots by calibrated marginal-gain confidence knapsack
   (`group_spec_policy.allocateGroupWidthsWithCensus`, pruning low-confidence or non-finite-confidence slots to 1 plain row with zero rollback overhead while concentrating
@@ -782,8 +782,9 @@ accept), the serial sampler's distribution (`Generator.dsparkSampledVerdict`, MT
   (`group_spec_policy.GroupSchedState`: `GroupCost` parameterized with `12.5 / 3.8 / 4.0` ms resident and
   `35.0 / 14.0 / 5.0` ms streamed priors via `CostPolicy`, plus per-concurrency `gates[n]` with `observePlainBatch`,
   `.plain`-episode `reprice`, zero-token verify guard, and `resetGateOnBatchChange`). Cooperative fill-wait hosting runs via `dsv41_sched.allowsHostedNarrow` in the per-model narrow
-  arena without releasing tail lease, `dsv41_sched.batchAllowsLmHeadNax` opts into NAX LM head projections when eligible
-  (paired with `lm_head_nax` plan probes in `dsv41_plan`), and `dsv41_sched.evalGroupVerdicts` evaluates all verifying
+  arena without releasing tail lease, `group_sched.batchAllowsLmHeadNax` opts into NAX LM head projections when eligible
+  (NaN-safe for `temperature`/`top_p`/`min_p`, paired with `lm_head_nax` plan probes in `dsv41_plan`), and `group_sched.Runtime.evalGroupVerdicts`
+  (exported via `dsv41_sched.evalGroupVerdicts`) evaluates all verifying
   slots' verdicts in one batched scope + single `mlx_eval` wait (`dsv41.joined_decode`, `dsv41.joined_shape`, and
   `ubench_experts.zig` in `src/dsv41/ubench.zig` cover the joined/expert microbenches).
   - **On the plans a grouped tick is narrow executions on the arena** (`dsv41_plan.groupPlanned`: the plans measured

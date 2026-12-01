@@ -581,7 +581,7 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
     slot 1 and slot j-1's draft (its argmax) after that.
   - Each slot's logits are the target's head over `h'_j`, with no other norm. Its confidence is `σ(proj(h'_j))`.
   - The chain is 5 head passes and 5 host reads a draft, one after another.
-- **Grouped DFly2** (`hy4_sched.groupForward`, `hy4_dfly.draftBatch`, `hy4_plan.groupWidthTemplates`, `hy4_model.extendGroups`):
+- **Grouped DFly2** (`group_sched.Runtime` bound by `hy4_sched.zig`, `hy4_dfly.draftBatch`, `hy4_plan.groupWidthTemplates`, `hy4_model.extendGroups`):
   when two or more slots decode together on a resident or `>= 2 * top_k`-slot streamed Cooler load (`arch/sched.streamedRowsCap`,
   `hy4_sched.joined_rows_min = 2`), eligible handover-ready slots (`Model.hasHandover`) draft in one batched 5-layer DFly2
   pass running `draft_w + 1` causal rows/slot on the static arena (`hy4_plan.runDraftBatch`, capping `total <= 64` rows, with
@@ -589,12 +589,12 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
   clamped pre-`draftBatch` by `slotMaxDrafts` to `--mtp-max-depth`, `drafter_diag`, `draftLimit()`, and `max_tokens` remaining;
   `warmDrafter` and `warmJoinedGroups` warm all `1..max_n_use` widths so clamped runs compile 0 late Metal pipelines).
   Verify widths are allocated by calibrated marginal-gain confidence knapsack (`group_spec_policy.allocateGroupWidthsWithCensus` + `pickPlannedTemplate`,
-  treating non-finite probabilities as 0 and disarming finished verify slots from error rollback) and ordered descending to
+  treating non-finite probabilities as 0 and disarming finished verify slots from error rollback via `group_sched.Runtime.unwindGroupForwardOnError`) and ordered descending to
   match recorded `groupWidthTemplates` (`joinedGroupProbeSlots`), online cost/gating runs via per-model
   `hy4_state.State.group_sched` (`group_spec_policy.GroupSchedState`: `GroupCost` parameterized with
-  `12.4 / 2.5 / 4.5` ms resident and `35.0 / 14.0 / 5.0` ms streamed priors via `CostPolicy`, plus `gates[n]` with `reprobe_scale = n`), batched
-  verdicts and draws run on the sample arena (`hy4_sample_plan.zig`, `hy4_sched.sampleJoinedRows`), LM-head NAX batching
-  opts in when eligible (`hy4_sched.batchAllowsLmHeadNax` / `hy4_plan.pushRowsLmHeadNax`), and sliding-window layers past
+  `12.4 / 2.5 / 4.5` ms resident and `35.0 / 14.0 / 5.0` ms streamed priors via `CostPolicy`, plus `gates[n]` with `reprobe_scale = n` and deferred `observeBatchedTick`), batched
+  verdicts and draws run on the sample arena (`hy4_sample_plan.zig`, `hy4_sched.sampleJoinedRows`, `group_sched.Runtime.evalGroupVerdicts`), LM-head NAX batching
+  opts in when eligible (`group_sched.batchAllowsLmHeadNax` / `hy4_plan.pushRowsLmHeadNax`), and sliding-window layers past
   the window run batched attention across all verify rows in three launches (`hy4_latent.ringWindows` +
   `attendJoinedLatentStacked`). Any slot missing handover (e.g. joining mid-plain-pipeline) rides as a plain 1-row slot
   for one tick to refresh `last_hidden` and sparse `last_picks` with zero `PlanMiss`.
@@ -1251,7 +1251,7 @@ reference difference (the Engram norm ε and rows, the streams' dtype, image pos
    `hy4_plan.groupDraftWidth` `(64 / slots) -| 1` & `share` caps, batched sliding-window attention
    `hy4_latent.ringWindows` + `attendJoinedLatentStacked`, calibrated marginal-gain width knapsack
    `group_spec_policy.allocateGroupWidthsWithCensus`, descending planned width templates, per-model
-   `group_spec_policy.GroupSchedState` (`GroupCost` / `gates` with `reprobe_scale = n`), `hy4_sched.batchAllowsLmHeadNax`, and `hy4_sample_plan.zig`), on both resident
+   `group_spec_policy.GroupSchedState` (`GroupCost` / `gates` with `reprobe_scale = n`), `group_sched.Runtime` / `group_sched.batchAllowsLmHeadNax`, and `hy4_sample_plan.zig`), on both resident
    and concurrent streamed loads (`rows >= 2 * top_k`).
 
 ## Implementation plan

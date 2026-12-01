@@ -19,6 +19,7 @@ test {
     _ = @import("drafter_round.zig");
     _ = @import("forward_diag.zig");
     _ = @import("generate.zig");
+    _ = @import("group_sched.zig");
     _ = @import("hc_prefill.zig");
     _ = @import("kv_cache.zig");
     _ = @import("kv_quant.zig");
