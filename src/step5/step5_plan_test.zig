@@ -1,0 +1,519 @@
+//! Step-5-Preview D97 static-bill plan, envelope/scope/warm-marker collision resistance,
+//! wide image splice probe & OOB rejection, zero-double-billed `qkv_packed`, CPU `EmbedGather`,
+//! and SSD prefetch ranking tests.
+const std = @import("std");
+const testing = std.testing;
+const mlx = @import("../mlx.zig");
+const test_support = @import("../test_support.zig");
+const model_mod = @import("../model.zig");
+const Ops = @import("../mlx_ops.zig").Ops;
+const core = @import("../tensor/core.zig");
+const kv_quant = @import("../kv_quant.zig");
+const manifest = @import("../pipeline_manifest.zig");
+const arch = @import("arch.zig");
+const step5_config = @import("step5_config.zig");
+const step5_fixtures = @import("step5_fixtures.zig");
+const step5_model = @import("step5_model.zig");
+const step5_plan = @import("step5_plan.zig");
+const step5_stq = @import("step5_stq.zig");
+const step5_held = @import("step5_held.zig");
+const fwd = @import("step5_forward.zig");
+
+const Tiny = struct {
+    pack: model_mod.Weights,
+    config: step5_config.Config,
+    cpu: mlx.mlx_stream,
+
+    fn openOn(s: ?mlx.mlx_stream) !Tiny {
+        const dir = std.mem.span(std.c.getenv("STEP5_BF16_TINY") orelse return error.SkipZigTest);
+        const a = testing.allocator;
+        var t: Tiny = .{
+            .pack = model_mod.Weights.init(a),
+            .config = undefined,
+            .cpu = mlx.mlx_default_cpu_stream_new(),
+        };
+        errdefer _ = mlx.mlx_stream_free(t.cpu);
+        errdefer t.pack.deinit();
+        const path = try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors", .{dir}, 0);
+        defer a.free(path);
+        try model_mod.loadSafetensorsFile(a, &t.pack, path.ptr, s orelse t.cpu, true);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var d = try std.Io.Dir.openDirAbsolute(io, dir, .{});
+        defer d.close(io);
+        const text = try d.readFileAlloc(io, "config.json", a, .limited(1 << 20));
+        defer a.free(text);
+        t.config = try step5_config.parseText(text);
+        return t;
+    }
+
+    fn open() !Tiny {
+        return openOn(null);
+    }
+
+    fn close(t: *Tiny) void {
+        t.pack.deinit();
+        _ = mlx.mlx_stream_free(t.cpu);
+    }
+};
+
+fn fillPrompt(c: *const step5_config.Config, buf: []u32, seed: usize) void {
+    for (buf, 0..) |*d, i| {
+        var v: u32 = @intCast(((i + seed * 29) * 97 + 5) % c.vocab_size);
+        if (c.vision_config != null and v == c.image_token_id) v = (v + 1) % c.vocab_size;
+        d.* = v;
+    }
+}
+
+test "step5 plan: coolerPipelineScope, archWarmMarker, and envelopeKey distinguish quant, vision, resident, drop, and prefetch" {
+    const own = try step5_config.parseText(step5_fixtures.config);
+    const kv = kv_quant.KVQuantConfig.engine_default;
+    const base_cfg: model_mod.ModelConfig = .{
+        .model_type = "step5_vl",
+        .vocab_size = own.vocab_size,
+        .step5 = own,
+        .has_vision = true,
+        .keeps_tower = true,
+        .expert_streaming = true,
+        .expert_layout = .exl3_k4,
+        .expert_tile_order = .pair_major,
+        .trunk_quant_rate = .{ .n = 80 }, // K5
+        .expert_quant_rate = .{ .n = 40 }, // K2.5
+        .expert_quant_rates = (@as(u128, 1) << 32) | (@as(u128, 1) << 40),
+        .expert_quant_codebook = .pair1,
+        .expert_quant_window = .w16,
+        .expert_quant_table = 0,
+        .expert_resident = false,
+        .drop_expert = 0,
+    };
+
+    const base_scope = arch.coolerPipelineScope(&base_cfg);
+    const base_mark = arch.archWarmMarker(base_scope, &base_cfg, 4, kv, &.{ 80, 80 });
+
+    // K5 vs K6 trunk_quant_rate.
+    {
+        var k6 = base_cfg;
+        k6.trunk_quant_rate = .{ .n = 96 };
+        try testing.expect(!std.mem.eql(u8, &base_scope, &arch.coolerPipelineScope(&k6)));
+        try testing.expect(!std.mem.eql(u8, &base_mark, &arch.archWarmMarker(base_scope, &k6, 4, kv, &.{ 80, 80 })));
+        try testing.expect(!std.mem.eql(u8, &base_mark, &arch.archWarmMarker(base_scope, &base_cfg, 4, kv, &.{ 80, 96 })));
+    }
+    // expert_quant_rate / rates / codebook / window / table.
+    {
+        var c1 = base_cfg;
+        c1.expert_quant_rate = .{ .n = 48 };
+        try testing.expect(!std.mem.eql(u8, &base_scope, &arch.coolerPipelineScope(&c1)));
+        try testing.expect(!std.mem.eql(u8, &base_mark, &arch.archWarmMarker(base_scope, &c1, 4, kv, &.{ 80, 80 })));
+
+        var c2 = base_cfg;
+        c2.expert_quant_rates = (@as(u128, 1) << 32);
+        try testing.expect(!std.mem.eql(u8, &base_scope, &arch.coolerPipelineScope(&c2)));
+
+        var c3 = base_cfg;
+        c3.expert_quant_codebook = .spec1;
+        try testing.expect(!std.mem.eql(u8, &base_scope, &arch.coolerPipelineScope(&c3)));
+
+        var c4 = base_cfg;
+        c4.expert_quant_window = .w15;
+        try testing.expect(!std.mem.eql(u8, &base_scope, &arch.coolerPipelineScope(&c4)));
+
+        var c5 = base_cfg;
+        c5.expert_quant_table = 1;
+        try testing.expect(!std.mem.eql(u8, &base_scope, &arch.coolerPipelineScope(&c5)));
+    }
+    // expert_resident & drop_expert & ssd_prefetch.
+    {
+        var c_res = base_cfg;
+        c_res.expert_resident = true;
+        try testing.expect(!std.mem.eql(u8, &base_scope, &arch.coolerPipelineScope(&c_res)));
+        try testing.expect(!std.mem.eql(u8, &base_mark, &arch.archWarmMarker(base_scope, &c_res, 4, kv, &.{ 80, 80 })));
+
+        var c_drop = base_cfg;
+        c_drop.drop_expert = 4;
+        try testing.expect(!std.mem.eql(u8, &base_scope, &arch.coolerPipelineScope(&c_drop)));
+        try testing.expect(!std.mem.eql(u8, &base_mark, &arch.archWarmMarker(base_scope, &c_drop, 4, kv, &.{ 80, 80 })));
+
+        var c_pf = base_cfg;
+        c_pf.overrides.ssd_prefetch = 0;
+        var c_pf_on = base_cfg;
+        c_pf_on.overrides.ssd_prefetch = 50;
+        try testing.expect(!std.mem.eql(u8, &arch.coolerPipelineScope(&c_pf), &arch.coolerPipelineScope(&c_pf_on)));
+    }
+    // vision_config.{mlp_inter, quant.{bits, group}}.
+    {
+        var c_mlp = base_cfg;
+        c_mlp.step5.?.vision_config.?.mlp_inter = 4096;
+        try testing.expect(!std.mem.eql(u8, &base_scope, &arch.coolerPipelineScope(&c_mlp)));
+        try testing.expect(!std.mem.eql(u8, &base_mark, &arch.archWarmMarker(base_scope, &c_mlp, 4, kv, &.{ 80, 80 })));
+
+        var c_vq = base_cfg;
+        c_vq.step5.?.vision_config.?.quant = .{ .bits = 8, .group = 64 };
+        try testing.expect(!std.mem.eql(u8, &base_scope, &arch.coolerPipelineScope(&c_vq)));
+        try testing.expect(!std.mem.eql(u8, &base_mark, &arch.archWarmMarker(base_scope, &c_vq, 4, kv, &.{ 80, 80 })));
+
+        var c_vq2 = c_vq;
+        c_vq2.step5.?.vision_config.?.quant = .{ .bits = 8, .group = 128 };
+        try testing.expect(!std.mem.eql(u8, &arch.coolerPipelineScope(&c_vq), &arch.coolerPipelineScope(&c_vq2)));
+    }
+
+    // EnvelopeKeyInput differentiation: vision mlp_inter, vision quant, trunk_rates_hash, expert_rates_hash, prefetch_lead_rows, image_id.
+    const mk: manifest.Key = .{ .scope = base_scope, .build = @splat('a') };
+    const env_base: step5_plan.EnvelopeKeyInput = .{
+        .manifest_key = mk,
+        .reach = 2048,
+        .joined = 4,
+        .kv = kv,
+        .has_encode = true,
+        .max_patches = 64,
+        .vision = own.vision_config.?,
+        .image_id = own.image_token_id,
+    };
+    const k0 = step5_plan.envelopeKey(env_base);
+    {
+        var e1 = env_base;
+        e1.vision.mlp_inter += 64;
+        try testing.expect(!std.mem.eql(u8, &k0, &step5_plan.envelopeKey(e1)));
+
+        var e2 = env_base;
+        e2.vision.quant = .{ .bits = 8, .group = 64 };
+        try testing.expect(!std.mem.eql(u8, &k0, &step5_plan.envelopeKey(e2)));
+
+        var e3 = env_base;
+        e3.trunk_rates_hash = @splat('1');
+        try testing.expect(!std.mem.eql(u8, &k0, &step5_plan.envelopeKey(e3)));
+
+        var e4 = env_base;
+        e4.expert_rates_hash = @splat('2');
+        try testing.expect(!std.mem.eql(u8, &k0, &step5_plan.envelopeKey(e4)));
+
+        var e5 = env_base;
+        e5.prefetch_lead_rows = 1;
+        try testing.expect(!std.mem.eql(u8, &k0, &step5_plan.envelopeKey(e5)));
+
+        var e6 = env_base;
+        e6.image_id += 1;
+        try testing.expect(!std.mem.eql(u8, &k0, &step5_plan.envelopeKey(e6)));
+    }
+}
+
+test "step5 plan: coveringProbes includes image_rows probes only when vision_config is present" {
+    const vl = try step5_config.parseText(step5_fixtures.config);
+    const vl_probes = try step5_plan.coveringProbes(testing.allocator, &vl, 256, 64, 16);
+    defer testing.allocator.free(vl_probes);
+    var vl_img_probes: usize = 0;
+    for (vl_probes) |sp| if (sp.image_rows > 0) {
+        vl_img_probes += 1;
+    };
+    try testing.expect(vl_img_probes >= 2);
+
+    var text_only = vl;
+    text_only.vision_config = null;
+    const tx_probes = try step5_plan.coveringProbes(testing.allocator, &text_only, 256, 64, 16);
+    defer testing.allocator.free(tx_probes);
+    for (tx_probes) |sp| try testing.expectEqual(@as(u32, 0), sp.image_rows);
+}
+
+test "step5 plan: dry recording is fill-invariant and arena execution matches pool with zero closed-pool asks (STEP5_BF16_TINY)" {
+    try mlx.requireGpu();
+    step5_held.releaseHeld();
+    const was = mlx.engine.enabled;
+    const was_own = mlx.engine.own_weights;
+    defer {
+        mlx.engine.own_weights = was_own;
+        test_support.restoreEngine(was);
+    }
+    mlx.engine.enabled = true;
+    mlx.engine.own_weights = true;
+    defer {
+        mlx.engine.close();
+        mlx.engine.trim();
+    }
+
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+    var tiny = try Tiny.openOn(es);
+    defer tiny.close();
+    var m = try step5_model.Model.initWith(testing.allocator, tiny.config, &tiny.pack, es, .{});
+    defer m.deinit();
+
+    const reach: usize = 64;
+    const kv = kv_quant.KVQuantConfig.engine_default;
+
+    // 1. Dry recording determinism across zeros vs ramp (narrow decode, wide prefill, and wide image splice!).
+    {
+        var p_narrow = try step5_plan.recordChecked(m, testing.allocator, .{ .rows = 1, .readout = .last, .kv = kv, .n = 7 }, reach);
+        p_narrow.deinit();
+        var p_wide = try step5_plan.recordChecked(m, testing.allocator, .{ .rows = 12, .readout = .last, .kv = kv, .n = 11, .phase = .wide }, reach);
+        p_wide.deinit();
+        var p_img = try step5_plan.recordChecked(m, testing.allocator, .{ .rows = 12, .readout = .last, .kv = kv, .n = 11, .phase = .wide, .image_rows = 4 }, reach);
+        p_img.deinit();
+    }
+
+    // 2. Build arena & compare planned run (0 closed-pool asks) against un-planned pool run.
+    var ids: [24]u32 = undefined;
+    fillPrompt(&tiny.config, &ids, 7);
+
+    m.own.kv = kv;
+    m.reset();
+    try m.reserveFor(reach);
+    const ref_pre = try m.forwardServed(ids[0..12], null, .last);
+    _ = mlx.mlx_array_free(ref_pre);
+    const ref_dec = try m.forwardServed(ids[12..13], null, .last);
+    defer _ = mlx.mlx_array_free(ref_dec);
+
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const ref_c = try o.contiguous(try o.cast(ref_dec, .float32));
+    try mlx.check(mlx.mlx_array_eval(ref_c));
+    const ref_host = try testing.allocator.dupe(f32, (mlx.mlx_array_data_float32(ref_c) orelse return error.HostRead)[0..mlx.mlx_array_size(ref_c)]);
+    defer testing.allocator.free(ref_host);
+
+    const plans = try step5_plan.build(m, testing.allocator, reach, kv, 12);
+    m.plans = plans;
+    m.own.kv = kv;
+    m.reset();
+    try m.reserveFor(reach);
+
+    const got_dec = blk: {
+        try core.closePool(.census);
+        defer core.closePool(.open) catch {};
+        const asks_before = core.stats().closed_asks;
+        const got_pre = try step5_plan.run(m, ids[0..12], null, .last);
+        _ = mlx.mlx_array_free(got_pre);
+        const dec = try step5_plan.run(m, ids[12..13], null, .last);
+        errdefer _ = mlx.mlx_array_free(dec);
+        try mlx.check(mlx.mlx_array_eval(dec));
+        try testing.expectEqual(asks_before, core.stats().closed_asks);
+        break :blk dec;
+    };
+    defer _ = mlx.mlx_array_free(got_dec);
+
+    const got_c = try o.contiguous(try o.cast(got_dec, .float32));
+    try mlx.check(mlx.mlx_array_eval(got_c));
+    const got_slice = (mlx.mlx_array_data_float32(got_c) orelse return error.HostRead)[0..mlx.mlx_array_size(got_c)];
+    for (ref_host, got_slice) |a, b| try testing.expect(@abs(a - b) <= 1e-4);
+}
+
+test "step5 plan: image splice runs on wide arena, rejects OOB offset+count, and decodes post-image narrow (STEP5_BF16_TINY)" {
+    try mlx.requireGpu();
+    const held = try step5_held.acquire(.bf16_openLight);
+    const ld = held.ld;
+    const m = ld.xfm.arch_state.step5.model.?;
+    const es = ld.xfm.s;
+    const h = m.config.hidden_size;
+    const img_id = m.config.image_token_id;
+
+    // 1. OOB splice rejection (`vr.offset + img_count > n_img`) returns `Step5ImageSpliceMismatch`.
+    {
+        var o: Ops = .{ .s = es };
+        defer o.deinit();
+        const short_rows = try o.zeros(&.{ 1, 2, @intCast(h) }, .bfloat16);
+        try testing.expectError(
+            error.Step5ImageSpliceMismatch,
+            m.embedRowsWith(&.{ 0, img_id, img_id }, .{ .rows = short_rows, .offset = 1 }),
+        );
+    }
+
+    // 2. Valid BF16 `[1, 4, H]` splice at non-zero offset = 1 with 2 image tokens runs cleanly on the wide arena,
+    //    advances `vision_splice_offset`, and a subsequent generated `image_token_id` runs narrow (no splice).
+    {
+        const own = m.lendOwn();
+        defer own.end();
+        m.reset();
+    }
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const rows_bf16 = try o.zeros(&.{ 1, 3, @intCast(h) }, .bfloat16);
+    var ctx = ld.xfm.defaultCtx();
+    ctx.vision_embeddings = rows_bf16;
+    ctx.vision_splice_offset = 1;
+    ctx.cache.end_tokens = 32;
+
+    var prompt: [10]i32 = undefined;
+    for (&prompt, 0..) |*d, i| d.* = @intCast((i * 17 + 1) % m.config.vocab_size);
+    prompt[6] = @intCast(img_id);
+    prompt[7] = @intCast(img_id);
+    const prompt_arr = mlx.mlx_array_new_data(&prompt, &[_]c_int{ 1, 10 }, 2, .int32);
+    defer _ = mlx.mlx_array_free(prompt_arr);
+    const lg1 = try ld.xfm.forwardWith(&ctx, prompt_arr);
+    defer _ = mlx.mlx_array_free(lg1);
+    try mlx.check(mlx.mlx_array_eval(lg1));
+    try testing.expectEqual(@as(usize, 3), ctx.vision_splice_offset);
+
+    // Next token is `image_token_id`, past all 3 image rows (`offset == 3 == n_img`): runs narrow text decode cleanly!
+    const tok = [_]i32{@intCast(img_id)};
+    const tok_arr = mlx.mlx_array_new_data(&tok, &[_]c_int{ 1, 1 }, 2, .int32);
+    defer _ = mlx.mlx_array_free(tok_arr);
+    const lg2 = try ld.xfm.forwardWith(&ctx, tok_arr);
+    defer _ = mlx.mlx_array_free(lg2);
+    try mlx.check(mlx.mlx_array_eval(lg2));
+    try testing.expectEqual(@as(usize, 3), ctx.vision_splice_offset);
+}
+
+test "step5 plan: qkv_packed drops originals on GPU with kernels_on=false fallback intact, and skips packing on CPU (STEP5_BF16_TINY)" {
+    try mlx.requireGpu();
+    step5_held.releaseHeld();
+    const was = mlx.engine.enabled;
+    defer test_support.restoreEngine(was);
+
+    // 1. GPU stream: qkv_packed is built in an owned region, originals q/k/v_proj.weight are dropped from `pack`,
+    //    and `kernels_on=false` fallback still works via zero-copy slices.
+    {
+        const was_own = mlx.engine.own_weights;
+        defer mlx.engine.own_weights = was_own;
+        mlx.engine.enabled = true;
+        mlx.engine.own_weights = true;
+        defer {
+            mlx.engine.close();
+            mlx.engine.trim();
+        }
+        const es = mlx.engine.stream();
+        const scope = mlx.engine.enter(es);
+        defer scope.end();
+        var tiny = try Tiny.openOn(es);
+        defer tiny.close();
+        var m = try step5_model.Model.init(testing.allocator, tiny.config, &tiny.pack, es);
+        defer m.deinit();
+
+        for (0..tiny.config.num_hidden_layers) |l| {
+            try testing.expect(m.layers[l].attn.qkv != null);
+            var buf: [128]u8 = undefined;
+            for ([_][]const u8{ "q_proj", "k_proj", "v_proj" }) |proj| {
+                const name = try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.{s}.weight", .{ l, proj });
+                try testing.expect(tiny.pack.get(name) == null);
+            }
+        }
+
+        // Verify both fused (`kernels_on = true`) and fallback (`kernels_on = false`, using zero-copy slices of qkv_packed) match closely.
+        const prev_k = fwd.kernels_on;
+        defer fwd.kernels_on = prev_k;
+        var ids = [_]u32{ 1, 2, 3, 4 };
+        var o: Ops = .{ .s = es };
+        defer o.deinit();
+
+        fwd.kernels_on = true;
+        var req_gpu = m.newRequest(.dense);
+        defer req_gpu.deinit();
+        const lg_gpu = try m.forward(&o, &req_gpu, &ids, .{ .all_logits = false });
+        const gc = try o.contiguous(try o.cast(lg_gpu, .float32));
+        try mlx.check(mlx.mlx_array_eval(gc));
+        const gpu_vals = try testing.allocator.dupe(f32, (mlx.mlx_array_data_float32(gc) orelse return error.HostRead)[0..mlx.mlx_array_size(gc)]);
+        defer testing.allocator.free(gpu_vals);
+
+        fwd.kernels_on = false;
+        var req_ref = m.newRequest(.dense);
+        defer req_ref.deinit();
+        const lg_ref = try m.forward(&o, &req_ref, &ids, .{ .all_logits = false });
+        const rc = try o.contiguous(try o.cast(lg_ref, .float32));
+        try mlx.check(mlx.mlx_array_eval(rc));
+        const ref_vals = (mlx.mlx_array_data_float32(rc) orelse return error.HostRead)[0..mlx.mlx_array_size(rc)];
+        var sq_diff: f64 = 0;
+        var sq_ref: f64 = 0;
+        var arg_g: usize = 0;
+        var arg_r: usize = 0;
+        for (gpu_vals, ref_vals, 0..) |a, b, i| {
+            const d: f64 = @as(f64, a) - @as(f64, b);
+            sq_diff += d * d;
+            sq_ref += @as(f64, b) * @as(f64, b);
+            if (a > gpu_vals[arg_g]) arg_g = i;
+            if (b > ref_vals[arg_r]) arg_r = i;
+        }
+        try testing.expectApproxEqAbs(@as(f64, 0.0), @sqrt(sq_diff) / @max(@sqrt(sq_ref), 1e-6), 5e-2);
+        try testing.expectEqual(arg_r, arg_g);
+    }
+
+    // 2. CPU stream: qkv_packed is NOT allocated and original q/k/v_proj.weight remain untouched in `pack`.
+    {
+        mlx.engine.enabled = false;
+        var tiny = try Tiny.open();
+        defer tiny.close();
+        var m = try step5_model.Model.init(testing.allocator, tiny.config, &tiny.pack, tiny.cpu);
+        defer m.deinit();
+        for (0..tiny.config.num_hidden_layers) |l| {
+            try testing.expect(m.layers[l].attn.qkv == null);
+            var buf: [128]u8 = undefined;
+            const q_name = try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.q_proj.weight", .{l});
+            try testing.expect(tiny.pack.get(q_name) != null);
+        }
+    }
+}
+
+test "step5 plan: rankStep5Picks ranks sigmoid+bias+penalty descending and skips NaNs" {
+    const logits = [_]f32{ 0.0, 2.0, std.math.nan(f32), -2.0, 1.0 };
+    const bias = [_]f32{ 0.5, 0.0, 10.0, 2.0, 0.0 };
+    const pen = [_]f32{ 0.0, -0.5, 0.0, 0.0, 0.25 };
+    // Scores:
+    // e=0: sigmoid(0) + 0.5 + 0 = 1.0
+    // e=1: sigmoid(2) + 0 - 0.5 ≈ 0.3808
+    // e=2: NaN -> skipped
+    // e=3: sigmoid(-2) + 2.0 + 0 ≈ 2.1192
+    // e=4: sigmoid(1) + 0 + 0.25 ≈ 0.9811
+    var out: [5]u16 = undefined;
+    var best: [5]f32 = undefined;
+    step5_model.rankStep5Picks(&logits, &bias, &pen, &out, &best);
+    try testing.expectEqual(@as(u16, 3), out[0]);
+    try testing.expectEqual(@as(u16, 0), out[1]);
+    try testing.expectEqual(@as(u16, 4), out[2]);
+    try testing.expectEqual(@as(u16, 1), out[3]);
+    try testing.expectEqual(std.math.maxInt(u16), out[4]);
+    try testing.expect(best[4] == -std.math.inf(f32));
+}
+
+test "step5 plan: CPU stream wires EmbedGather for STQ embed_tokens bank" {
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    // Minimal 1-layer all-dense Step-5 config on the 128 grid (`trunk_stq.load` requires in % 128 == 0 and out % 128 == 0).
+    const cfg = try step5_config.parseText(
+        \\{"model_type":"step5","vocab_size":128,"hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,
+        \\ "rms_norm_eps":1e-5,"max_position_embeddings":256,"bos_token_id":0,"eos_token_id":[1],
+        \\ "num_attention_heads":2,"num_attention_groups":1,"head_dim":64,"sliding_window":8,
+        \\ "layer_types":["sliding_attention"],"rope_theta":10000.0,"use_moe":false,"use_head_wise_attn_gate":false}
+    );
+    const quant = try step5_stq.parseQuantText(testing.allocator,
+        \\{"trunk_quant":{"format":"stq","k":4,"codebook":"spec1","window":15,"codebook_table":"spec1-w15","codebook_digest":"37f72431"}}
+    );
+
+    var w = model_mod.Weights.init(testing.allocator);
+    defer w.deinit();
+
+    const putZeros = struct {
+        fn add(wt: *model_mod.Weights, s: mlx.mlx_stream, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype) !void {
+            var arr = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(arr);
+            try mlx.check(mlx.mlx_zeros(&arr, shape.ptr, shape.len, dt, s));
+            const k = try testing.allocator.dupe(u8, name);
+            errdefer testing.allocator.free(k);
+            try wt.map.put(k, arr);
+        }
+    }.add;
+
+    // One-bank STQ embed_tokens: 3D [dim/16=8, vocab/16=8, n=64] U16 + 1D suh [128] F16 + 1D svh [128] F16.
+    try putZeros(&w, cpu, "model.embed_tokens.trellis", &.{ 8, 8, 64 }, .uint16);
+    try putZeros(&w, cpu, "model.embed_tokens.suh", &.{128}, .float16);
+    try putZeros(&w, cpu, "model.embed_tokens.svh", &.{128}, .float16);
+    try putZeros(&w, cpu, "model.norm.weight", &.{128}, .float32);
+    try putZeros(&w, cpu, "lm_head.weight", &.{ 128, 128 }, .bfloat16);
+    try putZeros(&w, cpu, "model.layers.0.input_layernorm.weight", &.{128}, .float32);
+    try putZeros(&w, cpu, "model.layers.0.post_attention_layernorm.weight", &.{128}, .float32);
+    try putZeros(&w, cpu, "model.layers.0.self_attn.q_proj.weight", &.{ 128, 128 }, .bfloat16);
+    try putZeros(&w, cpu, "model.layers.0.self_attn.k_proj.weight", &.{ 64, 128 }, .bfloat16);
+    try putZeros(&w, cpu, "model.layers.0.self_attn.v_proj.weight", &.{ 64, 128 }, .bfloat16);
+    try putZeros(&w, cpu, "model.layers.0.self_attn.o_proj.weight", &.{ 128, 128 }, .bfloat16);
+    try putZeros(&w, cpu, "model.layers.0.self_attn.q_norm.weight", &.{64}, .float32);
+    try putZeros(&w, cpu, "model.layers.0.self_attn.k_norm.weight", &.{64}, .float32);
+    try putZeros(&w, cpu, "model.layers.0.mlp.gate_proj.weight", &.{ 128, 128 }, .bfloat16);
+    try putZeros(&w, cpu, "model.layers.0.mlp.up_proj.weight", &.{ 128, 128 }, .bfloat16);
+    try putZeros(&w, cpu, "model.layers.0.mlp.down_proj.weight", &.{ 128, 128 }, .bfloat16);
+
+    var m = try step5_model.Model.initWith(testing.allocator, cfg, &w, cpu, .{ .quant = quant });
+    defer m.deinit();
+    try testing.expect(m.embed_gpu == null);
+    try testing.expect(m.embed_gather != null);
+    try testing.expect(m.layers[0].attn.qkv == null);
+
+    const emb = try m.embedRows(&.{ 0, 5, 127 });
+    defer _ = mlx.mlx_array_free(emb);
+    try testing.expectEqualSlices(c_int, &.{ 3, 128 }, mlx.getShape(emb));
+    try testing.expectError(error.TokenOutOfRange, m.embedRows(&.{ 0, 128 }));
+}

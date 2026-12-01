@@ -20,4 +20,5 @@ test {
     _ = @import("cooler_prefill_bill_test.zig");
     _ = @import("cooler_load_fault_test.zig");
     if (comptime @hasField(@import("arch/registry.zig").Tag, "hy4flash")) { _ = @import("hy4flash/hy4_late_test.zig"); } // arch:hy4flash
+    if (comptime @hasField(@import("arch/registry.zig").Tag, "step5")) { _ = @import("step5/step5_late_test.zig"); } // arch:step5
 }

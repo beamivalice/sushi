@@ -640,7 +640,7 @@ test "flags: --prefill-chunk-max and --prefill-chunk-min parse 512, 1024, 2048, 
     i = 0;
     try testing.expect(parseOption(&.{"--prefill-chunk-min"}, &i) == null);
     // Every served model takes them, its settings page offers them, and no arch refuses them.
-    for ([_][]const u8{ "qwen4_exp", "mimo_v2", "glm5_next", "deepseek_v41", "hy_v4_flash" }) |arch| {
+    for ([_][]const u8{ "qwen4_exp", "mimo_v2", "glm5_next", "deepseek_v41", "hy_v4_flash", "step5_vl" }) |arch| {
         if (!built(arch)) continue;
         const cfg = model.ModelConfig{ .model_type = arch };
         try testing.expect(archFlagRefusal(&cfg, .{}) == null);
@@ -688,5 +688,19 @@ test "arch flags: uniform MTP depth cap validation across deepseek_v41, hy_v4_fl
         try testing.expectEqualStrings("--mtp-max-depth 9 is above qwen4_exp's MTP head of 8 drafts; use 8 or lower", archFlagRefusal(&qw, .{ .mtp_max_depth = 9 }).?);
         try testing.expectEqualStrings("--mtp-min-depth 9 is above qwen4_exp's MTP head of 8 drafts; use 8 or lower", archFlagRefusal(&qw, .{ .mtp_min_depth = 9 }).?);
         try testing.expectEqualStrings("--mtp-max-depth 9 is above qwen4_exp's MTP head of 8 drafts; use 8 or lower", archFlagRefusal(&qw, .{ .mtp_max_depth = 9, .drafter = true }).?);
+    }
+
+    // Step-5: capped by MTP head depth (up to 3 drafts) and bounded by verify window.
+    if (comptime @hasField(registry.Tag, "step5")) {
+        var s5 = model.ModelConfig{ .model_type = "step5_vl" };
+        try testing.expect(archFlagRefusal(&s5, .{ .mtp_max_depth = 4 }) == null);
+
+        s5.step5 = .{ .num_nextn_predict_layers = 3 };
+        try testing.expectEqualStrings("--mtp-max-depth 4 is above step5_vl's MTP head of 3 drafts; use 3 or lower", archFlagRefusal(&s5, .{ .mtp_max_depth = 4 }).?);
+        try testing.expectEqualStrings("--mtp-min-depth 4 is above step5_vl's MTP head of 3 drafts; use 3 or lower", archFlagRefusal(&s5, .{ .mtp_min_depth = 4 }).?);
+        try testing.expect(archFlagRefusal(&s5, .{ .mtp_min_depth = 1, .mtp_max_depth = 3 }) == null);
+
+        s5.step5 = .{ .num_nextn_predict_layers = 5 };
+        try testing.expectEqualStrings("--mtp-max-depth 4 is above step5_vl's verify window of 3 drafts; use 3 or lower", archFlagRefusal(&s5, .{ .mtp_max_depth = 4 }).?);
     }
 }

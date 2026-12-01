@@ -505,10 +505,11 @@ pub fn Controller(comptime B: type, comptime A: type) type {
         }
 
         fn modelLayers(m: A.Model) u32 {
+            if (comptime @hasDecl(A, "modelLayers")) return A.modelLayers(m);
             const M = @typeInfo(A.Model).pointer.child;
             if (comptime @hasField(M, "cfg")) return m.cfg.layers;
             if (comptime @hasField(M, "config")) return m.config.layers;
-            return A.modelLayers(m);
+            @compileError("prefix_controller Adapter must define modelLayers");
         }
 
         fn unseatedRowsBase(m: A.Model) usize {

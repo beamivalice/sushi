@@ -3073,7 +3073,7 @@ test "a request whose prompt does not fill the context holds no more cache than 
 
 
 test "no flag: every arch family's chunk bounds are the ones it ran with before (max = its ladder top, min = 512)" {
-    if (!fixtures.archBuilt("qwen4") or !fixtures.archBuilt("mimo2") or !fixtures.archBuilt("glm5") or !fixtures.archBuilt("dsv41") or !fixtures.archBuilt("hy4flash")) return error.SkipZigTest;
+    if (!fixtures.archBuilt("qwen4") or !fixtures.archBuilt("mimo2") or !fixtures.archBuilt("glm5") or !fixtures.archBuilt("dsv41") or !fixtures.archBuilt("hy4flash") or !fixtures.archBuilt("step5")) return error.SkipZigTest;
     const t = std.testing;
     const saved = settings_resolve.launch;
     defer settings_resolve.launch = saved;
@@ -3084,6 +3084,7 @@ test "no flag: every arch family's chunk bounds are the ones it ran with before 
         .{ .config = try fixtures.glmAssistantFixture(), .max = 2048 },
         .{ .config = model_mod.ModelConfig{ .model_type = "deepseek_v41" }, .max = 8192 },
         .{ .config = model_mod.ModelConfig{ .model_type = "hy_v4_flash" }, .max = 4096 },
+        .{ .config = model_mod.ModelConfig{ .model_type = "step5_vl" }, .max = 4096 },
     };
     for (cases) |c| {
         const b = bills_ledger.chunkBoundsOf(&c.config);
@@ -3101,7 +3102,7 @@ test "prefill chunk bounds: every served model takes both flags and both keys, a
     const saved = settings_resolve.launch;
     defer settings_resolve.launch = saved;
     var buf: [256]u8 = undefined;
-    const served = [_][]const u8{ "qwen4_exp", "mimo_v2", "glm5_next", "deepseek_v41", "hy_v4_flash" };
+    const served = [_][]const u8{ "qwen4_exp", "mimo_v2", "glm5_next", "deepseek_v41", "hy_v4_flash", "step5_vl" };
     var seen: usize = 0;
     for (served) |model_type| {
         if (arch_registry.ofModelType(model_type) == null) continue;

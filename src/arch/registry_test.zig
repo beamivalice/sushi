@@ -21,7 +21,7 @@ test "an empty arch list builds every arch, a named one only itself" {
 
 test "a model type resolves to the arch that claims it" {
     const testing = std.testing;
-    inline for (.{ .{ "qwen4_exp", "qwen4" }, .{ "mimo_v2", "mimo2" }, .{ "glm5_next", "glm5" }, .{ "deepseek_v41", "dsv41" } }) |c| {
+    inline for (.{ .{ "qwen4_exp", "qwen4" }, .{ "mimo_v2", "mimo2" }, .{ "glm5_next", "glm5" }, .{ "deepseek_v41", "dsv41" }, .{ "hy_v4_flash", "hy4flash" }, .{ "step5_vl", "step5" } }) |c| {
         if (comptime registry.selected(opts.archs, c[1])) try testing.expectEqualStrings(c[1], @tagName(registry.ofModelType(c[0]).?));
     }
     try testing.expectEqual(@as(?Tag, null), registry.ofModelType("mistral"));

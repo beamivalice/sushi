@@ -607,7 +607,7 @@ fn archWarmDryPipelines(xfm: *Trunk, chunk: u32, beside: u32) !bool {
 
 /// Output logit dtypes emitted by an architecture name's forward path, preserving sample-arena sizing contracts.
 pub fn logitsDtypesForArchName(arch_name: []const u8) []const mlx.mlx_dtype {
-    if (std.mem.eql(u8, arch_name, "hy4flash") or std.mem.eql(u8, arch_name, "dsv41")) return &.{.float32};
+    if (std.mem.eql(u8, arch_name, "hy4flash") or std.mem.eql(u8, arch_name, "dsv41") or std.mem.eql(u8, arch_name, "step5")) return &.{.float32};
     if (std.mem.eql(u8, arch_name, "qwen4")) return &.{.bfloat16};
     return &.{ .float32, .bfloat16 };
 }
@@ -1088,6 +1088,7 @@ test "cooler warm: logitsDtypesForArchName returns exact model logit dtypes per 
     const t = std.testing;
     try t.expectEqualSlices(mlx.mlx_dtype, &.{.float32}, logitsDtypesForArchName("hy4flash"));
     try t.expectEqualSlices(mlx.mlx_dtype, &.{.float32}, logitsDtypesForArchName("dsv41"));
+    try t.expectEqualSlices(mlx.mlx_dtype, &.{.float32}, logitsDtypesForArchName("step5"));
     try t.expectEqualSlices(mlx.mlx_dtype, &.{.bfloat16}, logitsDtypesForArchName("qwen4"));
     try t.expectEqualSlices(mlx.mlx_dtype, &.{ .float32, .bfloat16 }, logitsDtypesForArchName("mimo2"));
     try t.expectEqualSlices(mlx.mlx_dtype, &.{ .float32, .bfloat16 }, logitsDtypesForArchName("glm5"));
@@ -1096,7 +1097,7 @@ test "cooler warm: logitsDtypesForArchName returns exact model logit dtypes per 
 test "cooler warm: archWarmDryPipelines returns false on non-hy4 trunks" {
     const t = std.testing;
     const registry = @import("arch/registry.zig");
-    for ([_][]const u8{ "qwen4_exp", "deepseek_v41", "mimo_v2", "glm5_next" }) |model_type| {
+    for ([_][]const u8{ "qwen4_exp", "deepseek_v41", "mimo_v2", "glm5_next", "step5_vl" }) |model_type| {
         if (registry.ofModelType(model_type)) |tag| {
             var xfm = @import("test_support.zig").testTrunk(model_type);
             xfm.arch = tag;

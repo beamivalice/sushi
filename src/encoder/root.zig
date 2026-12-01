@@ -6,6 +6,7 @@ pub const convert = @import("convert.zig");
 pub const driver = @import("driver.zig");
 pub const dsv41 = @import("dsv41.zig");
 pub const hy4 = @import("hy4.zig");
+pub const step5 = @import("step5.zig");
 pub const encode = @import("encode.zig");
 pub const fisher = @import("fisher.zig");
 pub const pack = @import("pack.zig");
@@ -39,6 +40,7 @@ test {
     _ = driver;
     _ = dsv41;
     _ = hy4;
+    if (comptime !@hasDecl(@import("mlx_host"), "has_step5") or @import("mlx_host").has_step5) _ = step5;
     _ = encode;
     _ = fisher;
     _ = hessians;

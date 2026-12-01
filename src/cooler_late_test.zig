@@ -388,6 +388,10 @@ test "cooler contract: after a Cooler load's served warm, lengths, restore and b
     try contract.servedOn("hy4flash", &.{ "HY4_BF16_TINY", "HY4_STQ_TINY" }, checkLateFixture);
 }
 
+test "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Step5" {
+    try contract.servedOn("step5", &.{"STEP5_BF16_TINY"}, checkLateFixture);
+}
+
 /// A box whose free memory is `base` plus what the decoder pools gave back: a prefill chunk that does not fit it
 /// releases pools until it does (the lend `dsv41_borrow.beforeForward` makes).
 const LendProbe = struct {

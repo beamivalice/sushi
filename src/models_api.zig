@@ -2362,7 +2362,7 @@ test "models_api: estimateForPreview classifies ledger eligibility across quanti
     }
 }
 
-test "models_api: unloaded streaming step5_vl stub keeps vision capability while qwen4_exp strips it" {
+test "models_api: unloaded streaming stub preserves vision when vision_on_streamed is set" {
     try test_note.needArchs(&.{ "step5", "qwen4" });
     const t = std.testing;
     var tmp = t.tmpDir(.{ .iterate = true });

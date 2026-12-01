@@ -9,20 +9,21 @@ pub const Arch = enum {
     glm5_next,
     deepseek_v41,
     hy_v4_flash,
+    step5_vl,
 
     pub fn defaultTrunkBits(self: Arch) u32 {
         return switch (self) {
             .qwen4_exp, .mimo_v2 => 8,
             .glm5_next => 6,
             .deepseek_v41 => 4,
-            .hy_v4_flash => 6,
+            .hy_v4_flash, .step5_vl => 6,
         };
     }
 
     pub fn defaultTrunkGroup(self: Arch) u32 {
         return switch (self) {
             .qwen4_exp, .mimo_v2 => 64,
-            .glm5_next, .deepseek_v41, .hy_v4_flash => 128,
+            .glm5_next, .deepseek_v41, .hy_v4_flash, .step5_vl => 128,
         };
     }
 
@@ -32,7 +33,7 @@ pub const Arch = enum {
             .mimo_v2 => "model",
             .glm5_next => "model.language_model",
             .deepseek_v41 => "layers",
-            .hy_v4_flash => "model.layers",
+            .hy_v4_flash, .step5_vl => "model.layers",
         };
     }
 };
@@ -100,6 +101,7 @@ pub fn identifyConfigJson(allocator: std.mem.Allocator, raw_json: []const u8) !A
     if (std.mem.eql(u8, mt, "glm5_next") or std.mem.eql(u8, mt, "glm5_next_text")) return .glm5_next;
     if (std.mem.eql(u8, mt, "deepseek_v41")) return .deepseek_v41;
     if (std.mem.eql(u8, mt, "hy_v4_flash")) return .hy_v4_flash;
+    if (std.mem.eql(u8, mt, "step5_vl") or std.mem.eql(u8, mt, "step5")) return .step5_vl;
     return error.ArchitectureUnsupported;
 }
 
@@ -366,7 +368,7 @@ pub fn trunkSpecForTensor(arch: Arch, key: []const u8, dtype: []const u8, shape:
             }
             return .{ .affine = .{ .bits = trunk_bits, .group_size = trunk_group, .override_in_config = true } };
         },
-        .deepseek_v41, .hy_v4_flash => return .retain_source,
+        .deepseek_v41, .hy_v4_flash, .step5_vl => return .retain_source,
         .mimo_v2 => {
             if (std.mem.eql(u8, key, "lm_head.weight") or
                 std.mem.eql(u8, key, "model.embed_tokens.weight") or
@@ -573,6 +575,19 @@ pub const SafetensorsSource = struct {
                 const wkey = try std.fmt.bufPrint(&key_buf, "model.layers.{d}.mlp.experts.{d}.{s}.weight", .{ layer, expert, role.suffix() });
                 const skey = try std.fmt.bufPrint(&skey_buf, "model.layers.{d}.mlp.experts.{d}.{s}.weight_scale", .{ layer, expert, role.suffix() });
                 try self.readMxfp4Public(allocator, wkey, "U8", skey, "U8", out_dim, in_dim, dst_public);
+            },
+            .step5_vl => {
+                // Step-5 stores 3 separate 3D BF16 banks: `model.layers.{L}.moe.{gate,up,down}_proj.weight` (`[E, out, in]`).
+                if (mtp) return error.MissingTensor;
+                const key = try std.fmt.bufPrint(&key_buf, "model.layers.{d}.moe.{s}.weight", .{ layer, role.suffix() });
+                const loc = self.tensors.get(key) orelse return error.MissingTensor;
+                if (!std.mem.eql(u8, loc.dtype, "BF16") or loc.shape.len != 3) return error.UnknownDtype;
+                if (expert >= loc.shape[0] or loc.shape[1] != out_dim or loc.shape[2] != in_dim) return error.BadShape;
+                const byte_offset: u64 = @intCast(expert * out_dim * in_dim * 2);
+                const raw_u16 = try allocator.alloc(u16, out_dim * in_dim);
+                defer allocator.free(raw_u16);
+                try self.readRange(loc, byte_offset, std.mem.sliceAsBytes(raw_u16));
+                try publicFromBf16(raw_u16, out_dim, in_dim, dst_public);
             },
             .deepseek_v41 => {
                 // `mtp` reads DSpark stage `layer`'s experts.
@@ -931,4 +946,68 @@ test "source: a DeepSeek-V4.1 FP8 linear (E4M3 codes, one E8M0 scale per 32 x 32
 
 fn bfValue(i: usize) f32 {
     return @as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) * 0.25;
+}
+
+test "source: Step-5 bf16_split 3D routed experts identify and read as public [in, out]" {
+    const t = std.testing;
+    const io = t.io;
+    try t.expectEqual(Arch.step5_vl, try identifyConfigJson(t.allocator, "{\"model_type\":\"step5_vl\"}"));
+    try t.expectEqual(Arch.step5_vl, try identifyConfigJson(t.allocator, "{\"model_type\":\"step5\"}"));
+    try t.expectEqual(@as(u32, 6), Arch.step5_vl.defaultTrunkBits());
+    try t.expectEqual(@as(u32, 128), Arch.step5_vl.defaultTrunkGroup());
+    try t.expectEqualStrings("model.layers", Arch.step5_vl.expertPrefix(false));
+    try t.expect(trunkSpecForTensor(.step5_vl, "model.layers.0.self_attn.q_proj.weight", "BF16", &.{ 128, 128 }, 6, 128) == .retain_source);
+
+    const E = 2;
+    const H = 64;
+    const I = 32;
+    var gate_bf: [E * I * H]u16 = undefined;
+    var up_bf: [E * I * H]u16 = undefined;
+    var down_bf: [E * H * I]u16 = undefined;
+    for (&gate_bf, 0..) |*v, i| v.* = @truncate(@as(u32, @bitCast(bfValue(i + 1))) >> 16);
+    for (&up_bf, 0..) |*v, i| v.* = @truncate(@as(u32, @bitCast(bfValue(i + 3))) >> 16);
+    for (&down_bf, 0..) |*v, i| v.* = @truncate(@as(u32, @bitCast(bfValue(i + 5))) >> 16);
+
+    const g_bytes = gate_bf.len * 2;
+    const u_bytes = up_bf.len * 2;
+    const d_bytes = down_bf.len * 2;
+    const header = try std.fmt.allocPrint(
+        t.allocator,
+        "{{\"model.layers.3.moe.gate_proj.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d},{d}],\"data_offsets\":[0,{d}]}}," ++
+            "\"model.layers.3.moe.up_proj.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d},{d}],\"data_offsets\":[{d},{d}]}}," ++
+            "\"model.layers.3.moe.down_proj.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d},{d}],\"data_offsets\":[{d},{d}]}}}}",
+        .{ E, I, H, g_bytes, E, I, H, g_bytes, g_bytes + u_bytes, E, H, I, g_bytes + u_bytes, g_bytes + u_bytes + d_bytes },
+    );
+    defer t.allocator.free(header);
+    var raw = std.ArrayList(u8).empty;
+    defer raw.deinit(t.allocator);
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, header.len, .little);
+    try raw.appendSlice(t.allocator, &len_buf);
+    try raw.appendSlice(t.allocator, header);
+    try raw.appendSlice(t.allocator, std.mem.sliceAsBytes(&gate_bf));
+    try raw.appendSlice(t.allocator, std.mem.sliceAsBytes(&up_bf));
+    try raw.appendSlice(t.allocator, std.mem.sliceAsBytes(&down_bf));
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"step5_vl\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = raw.items });
+    try t.expectEqual(Arch.step5_vl, try identifySourceDir(t.allocator, io, tmp.dir));
+    var src = try SafetensorsSource.open(t.allocator, io, tmp.dir);
+    defer src.deinit();
+
+    var got_gu: [H * I]f32 = undefined;
+    var got_dn: [I * H]f32 = undefined;
+    for (0..E) |e| {
+        try src.readExpertPublic(t.allocator, .step5_vl, 3, false, .gate, e, H, I, &got_gu);
+        for (0..I) |r| for (0..H) |c| try t.expectEqual(bfValue((e * I + r) * H + c + 1), got_gu[c * I + r]);
+        try src.readExpertPublic(t.allocator, .step5_vl, 3, false, .up, e, H, I, &got_gu);
+        for (0..I) |r| for (0..H) |c| try t.expectEqual(bfValue((e * I + r) * H + c + 3), got_gu[c * I + r]);
+        try src.readExpertPublic(t.allocator, .step5_vl, 3, false, .down, e, I, H, &got_dn);
+        for (0..H) |r| for (0..I) |c| try t.expectEqual(bfValue((e * H + r) * I + c + 5), got_dn[c * H + r]);
+    }
+    try t.expectError(error.BadShape, src.readExpertPublic(t.allocator, .step5_vl, 3, false, .gate, E, H, I, &got_gu));
+    try t.expectError(error.MissingTensor, src.readExpertPublic(t.allocator, .step5_vl, 3, true, .gate, 0, H, I, &got_gu));
+    try t.expectError(error.MissingTensor, src.readExpertPublic(t.allocator, .step5_vl, 0, false, .gate, 0, H, I, &got_gu));
 }

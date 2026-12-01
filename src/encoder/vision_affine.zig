@@ -1,10 +1,10 @@
-//! `sushi convert vision-affine8`: a Hy4-Flash pack's vision tower rewritten as MLX affine 8 (docs/pack-format.md#hy4-stq).
-//! The tower's matrices (`hy4_census.visionAffine`) become affine triples at the tower's group
-//! (`hy4_config.visionGroup`); a matrix no group fits stays BF16 and `vision_quant.bf16_kept` names it; the tower's
-//! other tensors are kept as stored. Every vision tensor moves into
-//! `model-vision.safetensors`. A shard that held one is written again without it (its metadata and other tensors'
-//! bytes as they were); every other file is cloned copy-on-write. The index points the tower at the new shard and
-//! `config.json` gains `vision_quant`. The source pack is never written.
+//! `sushi convert vision-affine8`: a Hy4-Flash or Step-5-Preview pack's vision tower rewritten as MLX affine 8
+//! (`docs/pack-format.md#hy4-stq`, `docs/step5-arch.md`).
+//! The tower's matrices (`visionAffine`) become affine triples at the tower's group (`visionGroup`); a matrix no
+//! group fits stays BF16 and `vision_quant.bf16_kept` names it; the tower's other tensors are kept as stored. Every
+//! vision tensor moves into `model-vision.safetensors`. A shard that held one is written again without it (its
+//! metadata and other tensors' bytes as they were); every other file is cloned copy-on-write. The index points the
+//! tower at the new shard and `config.json` gains `vision_quant`. The source pack is never written.
 const std = @import("std");
 const io_util = @import("mlx_host").io_util;
 const host = @import("mlx_host");
@@ -14,6 +14,7 @@ const trunk_from = @import("trunk_from.zig");
 
 const hy4_config = host.hy4_config;
 const census = host.hy4_census;
+const has_step5 = !@hasDecl(host, "has_step5") or host.has_step5;
 
 pub const vision_file = "model-vision.safetensors";
 pub const bits: u32 = 8;
@@ -67,8 +68,8 @@ const Shard = struct {
         return Entry.of(name, v);
     }
 
-    fn read(self: *const Shard, a: std.mem.Allocator, e: Entry) ![]u8 {
-        const bytes = try a.alloc(u8, e.end - e.start);
+    fn read(self: *const Shard, a: std.mem.Allocator, e: Entry) ![]align(2) u8 {
+        const bytes = try a.alignedAlloc(u8, .of(u16), e.end - e.start);
         errdefer a.free(bytes);
         try source.preadAll(self.fd, bytes, 8 + self.header.len + e.start);
         return bytes;
@@ -121,6 +122,43 @@ fn isVision(name: []const u8) bool {
     return std.mem.startsWith(u8, name, "vit.");
 }
 
+fn isStep5Vision(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "vision_model.") or std.mem.startsWith(u8, name, "vit_large_projector.");
+}
+
+const TowerKind = union(enum) {
+    hy4: hy4_config.Vision,
+    step5: if (has_step5) host.step5_config.VisionConfig else void,
+
+    fn isVisionName(self: TowerKind, name: []const u8) bool {
+        return switch (self) {
+            .hy4 => isVision(name),
+            .step5 => isStep5Vision(name),
+        };
+    }
+
+    fn affineMatrix(self: TowerKind, name: []const u8) ?[2]u64 {
+        return switch (self) {
+            .hy4 => |v| census.visionAffine(v, name),
+            .step5 => |v| if (comptime has_step5) host.step5_census.visionAffine(v, name) else unreachable,
+        };
+    }
+
+    fn isKeptMatrix(self: TowerKind, name: []const u8) bool {
+        return switch (self) {
+            .hy4 => |v| census.visionKept(v, name),
+            .step5 => |v| if (comptime has_step5) host.step5_census.visionKept(v, name) else unreachable,
+        };
+    }
+
+    fn keptInter(self: TowerKind) u32 {
+        return switch (self) {
+            .hy4 => |v| v.inter,
+            .step5 => |v| if (comptime has_step5) v.mlp_inter else unreachable,
+        };
+    }
+};
+
 pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Summary {
     const cwd = std.Io.Dir.cwd();
     var src = try cwd.openDir(io, opts.model_dir, .{ .iterate = true });
@@ -130,18 +168,32 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Summary {
 
     const config_raw = try src.readFileAlloc(io, "config.json", a, .limited(16 << 20));
     defer a.free(config_raw);
-    if (try source.identifyConfigJson(a, config_raw) != .hy_v4_flash) return error.ArchitectureNotConvertible;
+    const arch = try source.identifyConfigJson(a, config_raw);
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
     const ar = arena_state.allocator();
     const config = std.json.parseFromSliceLeaky(std.json.Value, ar, config_raw, .{}) catch return error.SourceConfigInvalid;
     if (config != .object) return error.SourceConfigInvalid;
-    const text = config.object.get("text_config") orelse return error.SourceConfigInvalid;
-    if (text != .object) return error.SourceConfigInvalid;
-    const cfg = try hy4_config.parse(text.object, config.object);
-    const v = cfg.vision orelse return error.Hy4NoVisionTower;
-    if (v.quant != null) return error.VisionAlreadyAffine;
-    const group = hy4_config.visionGroup(v.hidden) orelse return error.VisionGroupUnsupported;
+    var tower: TowerKind = undefined;
+    var group: u32 = 0;
+    if (arch == .hy_v4_flash) {
+        const text = config.object.get("text_config") orelse return error.SourceConfigInvalid;
+        if (text != .object) return error.SourceConfigInvalid;
+        const cfg = try hy4_config.parse(text.object, config.object);
+        const v = cfg.vision orelse return error.Hy4NoVisionTower;
+        if (v.quant != null) return error.VisionAlreadyAffine;
+        group = hy4_config.visionGroup(v.hidden) orelse return error.VisionGroupUnsupported;
+        tower = .{ .hy4 = v };
+    } else if (arch == .step5_vl) {
+        if (comptime !has_step5) return error.ArchitectureNotConvertible;
+        const cfg = try host.step5_config.parseSlice(a, config_raw);
+        const v = cfg.vision_config orelse return error.Step5NoVisionTower;
+        if (v.quant != null) return error.VisionAlreadyAffine;
+        group = host.step5_config.visionGroup(v.width) orelse return error.VisionGroupUnsupported;
+        tower = .{ .step5 = v };
+    } else {
+        return error.ArchitectureNotConvertible;
+    }
     if (src.statFile(io, vision_file, .{})) |_| return error.VisionShardExists else |_| {}
 
     const index_raw = src.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 << 20)) catch |err|
@@ -163,12 +215,12 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Summary {
         var it = wm.iterator();
         while (it.next()) |e| {
             if (e.value_ptr.* != .string) return error.BadSafetensorsIndex;
-            if (!isVision(e.key_ptr.*)) continue;
+            if (!tower.isVisionName(e.key_ptr.*)) continue;
             try names.append(a, .{ .name = e.key_ptr.*, .file = e.value_ptr.string });
             try owners.put(a, e.value_ptr.string, {});
         }
     }
-    if (names.items.len == 0) return error.Hy4NoVisionTower;
+    if (names.items.len == 0) return if (arch == .step5_vl) error.Step5NoVisionTower else error.Hy4NoVisionTower;
     std.mem.sortUnstable(Owned, names.items, {}, struct {
         fn lt(_: void, x: Owned, y: Owned) bool {
             return std.mem.lessThan(u8, x.name, y.name);
@@ -213,12 +265,13 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Summary {
             }
             const en = try Entry.of(e.key_ptr.*, e.value_ptr.*);
             const owner = wm.get(e.key_ptr.*) orelse std.json.Value{ .null = {} };
-            if (isVision(e.key_ptr.*) and owner == .string and std.mem.eql(u8, owner.string, file)) {
+            if (tower.isVisionName(e.key_ptr.*) and owner == .string and std.mem.eql(u8, owner.string, file)) {
                 removed += en.end - en.start;
                 continue;
             }
             try kept.append(a, en);
         }
+        if (kept.items.len == 0) continue;
         std.mem.sortUnstable(Entry, kept.items, {}, Entry.lessThan);
         var b = pack.ShardBuilder.init(a);
         defer b.deinit();
@@ -236,7 +289,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Summary {
     defer b.deinit();
     var bf16_kept = std.json.Array.init(ar);
     var reason_buf: [96]u8 = undefined;
-    const reason = try std.fmt.bufPrint(&reason_buf, "input width {d} divides by no MLX affine group (32, 64, 128)", .{v.inter});
+    const reason = try std.fmt.bufPrint(&reason_buf, "input width {d} divides by no MLX affine group (32, 64, 128)", .{tower.keptInter()});
     for (names.items) |owned| {
         const name = owned.name;
         const sh = shards.getPtr(owned.file).?;
@@ -244,8 +297,8 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Summary {
         const bytes = try sh.read(a, en);
         defer a.free(bytes);
         summary.bytes_before += bytes.len;
-        const matrix = census.visionAffine(v, name) orelse {
-            if (census.visionKept(v, name)) {
+        const matrix = tower.affineMatrix(name) orelse {
+            if (tower.isKeptMatrix(name)) {
                 if (!std.mem.eql(u8, en.dtype, "BF16")) return error.VisionMatrixShape;
                 var k = std.json.ObjectMap.empty;
                 try k.put(ar, "tensor", .{ .string = name });
@@ -264,9 +317,9 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Summary {
         }
         const out_rows: usize = @intCast(matrix[0]);
         const in: usize = @intCast(matrix[1]);
-        var t = try source.quantizeAffineBf16(a, std.mem.bytesAsSlice(u16, @as([]align(2) u8, @alignCast(bytes))), out_rows, in, bits, group);
+        var t = try source.quantizeAffineBf16(a, std.mem.bytesAsSlice(u16, bytes), out_rows, in, bits, group);
         defer t.deinit(a);
-        const base = name[0 .. name.len - ".weight".len];
+        const base = if (std.mem.endsWith(u8, name, ".weight")) name[0 .. name.len - ".weight".len] else name;
         var nb: [2][160]u8 = undefined;
         try b.add(name, "U32", &.{ out_rows, t.w_cols }, std.mem.sliceAsBytes(t.weight));
         try b.add(try std.fmt.bufPrint(&nb[0], "{s}.scales", .{base}), "BF16", &.{ out_rows, t.s_cols }, std.mem.sliceAsBytes(t.scales));
@@ -560,4 +613,181 @@ test "hy4 vision affine8: the tower moves into model-vision as affine-8 triples 
     defer a.free(again);
     try testing.expectError(error.VisionAlreadyAffine, run(a, io, .{ .model_dir = out_dir, .out_dir = again, .version = "test" }));
     try testing.expectError(error.OutputNotEmpty, run(a, io, .{ .model_dir = std.mem.span(src_env), .out_dir = out_dir, .version = "test" }));
+}
+
+test "step5 vision affine8: tower moves into model-vision as affine-8 triples validated by step5_config and step5_census (STEP5_BF16_TINY)" {
+    if (comptime !has_step5) return;
+    const src_env = std.c.getenv("STEP5_BF16_TINY") orelse return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const out_dir = try std.fmt.allocPrint(a, "{s}/step5-va8", .{root});
+    defer a.free(out_dir);
+
+    const summary = try run(a, io, .{ .model_dir = std.mem.span(src_env), .out_dir = out_dir, .version = "test" });
+    var out = try std.Io.Dir.cwd().openDir(io, out_dir, .{ .iterate = true });
+    defer out.close(io);
+    const config_raw = try out.readFileAlloc(io, "config.json", a, .limited(1 << 20));
+    defer a.free(config_raw);
+    const cfg = try host.step5_config.parseSlice(a, config_raw);
+    const v = cfg.vision_config.?;
+    try testing.expectEqual(@as(?host.step5_config.VisionQuant, .{ .bits = 8, .group = 64 }), v.quant);
+    // Tiny vision: 2 blocks * 4 linears + 2 downsamplers + 1 projector = 11 affine-8 matrices; 0 kept BF16 matrices.
+    try testing.expectEqual(@as(usize, 11), summary.quantized);
+    try testing.expectEqual(@as(usize, 0), summary.kept);
+    try testing.expect(summary.bytes_after < summary.bytes_before);
+
+    // Every tensor in `model-vision.safetensors` is admitted by `step5_census.roleOf` under the stamped config.
+    var vis_w = try Whole.open(io, out, vision_file);
+    defer vis_w.close();
+    var vit = vis_w.file.tensors.keyIterator();
+    while (vit.next()) |name| {
+        const e = try host.step5_census.roleOf(&cfg, name.*);
+        try testing.expect(e.role == .vision or e.role == .projector);
+    }
+    try testing.expect(vis_w.file.tensors.get("vision_model.transformer.resblocks.0.attn.in_proj_weight.scales") != null);
+    try testing.expect(vis_w.file.tensors.get("vision_model.vit_downsampler1.scales") != null);
+    try testing.expect(vis_w.file.tensors.get("vit_large_projector.scales") != null);
+    try testing.expect(vis_w.file.tensors.get("vision_model.conv1.scales") == null);
+
+    // Repeat run is refused as `VisionAlreadyAffine`.
+    const again = try std.fmt.allocPrint(a, "{s}/again", .{root});
+    defer a.free(again);
+    try testing.expectError(error.VisionAlreadyAffine, run(a, io, .{ .model_dir = out_dir, .out_dir = again, .version = "test" }));
+}
+
+test "step5 vision affine8: vision-only shard produces no orphan empty shard and preserves clean index" {
+    if (comptime !has_step5) return;
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try a.dupe(u8, path_buf[0..try tmp.dir.realPath(io, &path_buf)]);
+    defer a.free(root);
+    const src_dir = try std.fmt.allocPrint(a, "{s}/src", .{root});
+    defer a.free(src_dir);
+    const out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root});
+    defer a.free(out_dir);
+    try tmp.dir.createDirPath(io, "src");
+    var sd = try tmp.dir.openDir(io, "src", .{});
+    defer sd.close(io);
+
+    // Minimal valid Step-5 config with a 1-block vision tower (width=64 -> group=64).
+    const cfg_json =
+        \\{
+        \\  "model_type": "step5_vl",
+        \\  "image_token_id": 200,
+        \\  "text_config": {
+        \\    "model_type": "step5",
+        \\    "hidden_size": 128,
+        \\    "intermediate_size": 256,
+        \\    "num_hidden_layers": 1,
+        \\    "vocab_size": 256,
+        \\    "rms_norm_eps": 1e-5,
+        \\    "max_position_embeddings": 1024,
+        \\    "rope_theta": 10000.0,
+        \\    "eos_token_id": [1, 2],
+        \\    "num_attention_heads": 4,
+        \\    "num_attention_groups": 2,
+        \\    "head_dim": 32,
+        \\    "layer_types": ["sliding_attention"],
+        \\    "sliding_window": 8,
+        \\    "use_moe": false
+        \\  },
+        \\  "vision_config": {
+        \\    "model_type": "perception_encoder",
+        \\    "image_size": 28,
+        \\    "patch_size": 14,
+        \\    "width": 64,
+        \\    "layers": 1,
+        \\    "heads": 2,
+        \\    "mlp_ratio": 2.0
+        \\  }
+        \\}
+    ;
+    try sd.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+
+    // Shard 1: text-only shard (cloned untouched).
+    var text_b = pack.ShardBuilder.init(a);
+    defer text_b.deinit();
+    const norm_f32: [128]f32 = @splat(0.0);
+    try text_b.add("model.norm.weight", "F32", &.{128}, std.mem.sliceAsBytes(&norm_f32));
+    try text_b.flush(io, sd, "model-text-00001.safetensors", &.{});
+
+    // Shard 2: vision-only shard (all tensors move to model-vision.safetensors -> zero kept tensors!).
+    var vit_b = pack.ShardBuilder.init(a);
+    defer vit_b.deinit();
+    var prng = std.Random.DefaultPrng.init(0x51a8_0001);
+    const conv1 = try a.alloc(u16, 64 * 3 * 14 * 14);
+    defer a.free(conv1);
+    @memset(conv1, 0x3c00);
+    const in_proj = try a.alloc(u16, 192 * 64);
+    defer a.free(in_proj);
+    for (in_proj) |*v| v.* = @truncate(@as(u32, @bitCast(prng.random().floatNorm(f32) * 0.25)) >> 16);
+    const ln1: [64]u16 = @splat(0x3f80);
+    const proj = try a.alloc(u16, 128 * 256);
+    defer a.free(proj);
+    for (proj) |*v| v.* = @truncate(@as(u32, @bitCast(prng.random().floatNorm(f32) * 0.25)) >> 16);
+    try vit_b.add("vision_model.conv1.weight", "BF16", &.{ 64, 3, 14, 14 }, std.mem.sliceAsBytes(conv1));
+    try vit_b.add("vision_model.transformer.resblocks.0.attn.in_proj_weight", "BF16", &.{ 192, 64 }, std.mem.sliceAsBytes(in_proj));
+    try vit_b.add("vision_model.transformer.resblocks.0.ln_1.weight", "BF16", &.{64}, std.mem.sliceAsBytes(&ln1));
+    try vit_b.add("vit_large_projector.weight", "BF16", &.{ 128, 256 }, std.mem.sliceAsBytes(proj));
+    try vit_b.flush(io, sd, "model-vit-00001.safetensors", &.{});
+
+    const total_src: u64 = 128 * 4 + (conv1.len + in_proj.len + ln1.len + proj.len) * 2;
+    const idx_json = try std.fmt.allocPrint(a,
+        \\{{
+        \\  "metadata": {{"total_size": {d}}},
+        \\  "weight_map": {{
+        \\    "model.norm.weight": "model-text-00001.safetensors",
+        \\    "vision_model.conv1.weight": "model-vit-00001.safetensors",
+        \\    "vision_model.transformer.resblocks.0.attn.in_proj_weight": "model-vit-00001.safetensors",
+        \\    "vision_model.transformer.resblocks.0.ln_1.weight": "model-vit-00001.safetensors",
+        \\    "vit_large_projector.weight": "model-vit-00001.safetensors"
+        \\  }}
+        \\}}
+    , .{total_src});
+    defer a.free(idx_json);
+    try sd.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx_json });
+
+    const summary = try run(a, io, .{ .model_dir = src_dir, .out_dir = out_dir, .version = "test" });
+    try testing.expectEqual(@as(usize, 0), summary.rewritten);
+    try testing.expectEqual(@as(usize, 1), summary.cloned);
+    try testing.expectEqual(@as(usize, 2), summary.quantized);
+    try testing.expectEqual(@as(usize, 2), summary.stored);
+
+    var out = try std.Io.Dir.cwd().openDir(io, out_dir, .{ .iterate = true });
+    defer out.close(io);
+    // Vision-only shard must NOT exist as an orphan 0-tensor shard on disk.
+    try testing.expectError(error.FileNotFound, out.statFile(io, "model-vit-00001.safetensors", .{}));
+    _ = try out.statFile(io, "model-text-00001.safetensors", .{});
+    _ = try out.statFile(io, vision_file, .{});
+
+    // Index references only model-text-00001.safetensors and model-vision.safetensors, with exact total_size.
+    const out_idx_raw = try out.readFileAlloc(io, "model.safetensors.index.json", a, .limited(1 << 20));
+    defer a.free(out_idx_raw);
+    const out_idx = try std.json.parseFromSlice(std.json.Value, a, out_idx_raw, .{});
+    defer out_idx.deinit();
+    const wm = out_idx.value.object.get("weight_map").?.object;
+    try testing.expectEqual(@as(usize, 1 + 2 * 3 + 2), wm.count());
+    var wit = wm.iterator();
+    var files = std.StringHashMap(Whole).init(a);
+    defer {
+        var fit = files.valueIterator();
+        while (fit.next()) |f| f.close();
+        files.deinit();
+    }
+    var sum_bytes: u64 = 0;
+    while (wit.next()) |e| {
+        const fname = e.value_ptr.string;
+        try testing.expect(!std.mem.eql(u8, fname, "model-vit-00001.safetensors"));
+        const g = try files.getOrPut(fname);
+        if (!g.found_existing) g.value_ptr.* = try Whole.open(io, out, fname);
+        sum_bytes += g.value_ptr.file.tensors.get(e.key_ptr.*).?.bytes.len;
+    }
+    try testing.expectEqual(@as(i64, @intCast(sum_bytes)), out_idx.value.object.get("metadata").?.object.get("total_size").?.integer);
 }

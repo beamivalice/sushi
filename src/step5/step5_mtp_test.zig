@@ -1,0 +1,745 @@
+//! Step-5-Preview MTP-3 parity, multi-round rollback, batched drafting, missing-weights, billing, and drafter-slot tests.
+//!
+//! Invoked via `step5_state.zig`'s test blocks (so `arch_tests.zig` stays untouched during Wave 4 while every test
+//! executes under `STEP5_BF16_TINY_MTP=... zig build test -Doptimize=ReleaseFast -Dmodel=step5 -Dtest-step=test-step5`).
+//! Fixture-backed tests skip cleanly (`error.SkipZigTest`) when `STEP5_BF16_TINY_MTP` is unset.
+const std = @import("std");
+const testing = std.testing;
+const mlx = @import("../mlx.zig");
+const model_mod = @import("../model.zig");
+const kv_quant = @import("../kv_quant.zig");
+const Ops = @import("../mlx_ops.zig").Ops;
+const trunk_mod = @import("../trunk.zig");
+const KVCache = @import("../kv_cache.zig").KVCache;
+const test_support = @import("../test_support.zig");
+const step5_config = @import("step5_config.zig");
+const step5_model = @import("step5_model.zig");
+const step5_mtp = @import("step5_mtp.zig");
+const step5_drafter = @import("step5_drafter.zig");
+const step5_state = @import("step5_state.zig");
+const step5_contract = @import("step5_contract.zig");
+const step5_fixtures = @import("step5_fixtures.zig");
+const fwd = @import("step5_forward.zig");
+const Arr = mlx.mlx_array;
+
+const MtpTiny = struct {
+    pack: model_mod.Weights,
+    mtp_oracle: model_mod.Weights,
+    config: step5_config.Config,
+    s: mlx.mlx_stream,
+
+    fn open(s: mlx.mlx_stream) !MtpTiny {
+        const dir = std.mem.span(std.c.getenv("STEP5_BF16_TINY_MTP") orelse return error.SkipZigTest);
+        const a = testing.allocator;
+        var pack = try loadSafetensors(dir, "model.safetensors", s);
+        errdefer pack.deinit();
+        var mtp_oracle = try loadSafetensors(dir, "mtp_oracle.safetensors", s);
+        errdefer mtp_oracle.deinit();
+
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var d = try std.Io.Dir.openDirAbsolute(io, dir, .{});
+        defer d.close(io);
+        const text = try d.readFileAlloc(io, "config.json", a, .limited(1 << 20));
+        defer a.free(text);
+        const cfg = try step5_config.parseText(text);
+        return .{
+            .pack = pack,
+            .mtp_oracle = mtp_oracle,
+            .config = cfg,
+            .s = s,
+        };
+    }
+
+    fn close(self: *MtpTiny) void {
+        self.mtp_oracle.deinit();
+        self.pack.deinit();
+    }
+
+    fn ref(self: *const MtpTiny, comptime fmt: []const u8, args: anytype) !Arr {
+        var buf: [96]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, fmt, args);
+        return self.mtp_oracle.get(name) orelse {
+            std.debug.print("step5 mtp oracle missing tensor: {s}\n", .{name});
+            return error.MissingOracleTensor;
+        };
+    }
+};
+
+fn loadSafetensors(dir: []const u8, name: []const u8, s: mlx.mlx_stream) !model_mod.Weights {
+    const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/{s}", .{ dir, name }, 0);
+    defer testing.allocator.free(path);
+    var w = model_mod.Weights.init(testing.allocator);
+    errdefer w.deinit();
+    try model_mod.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
+    return w;
+}
+
+fn hostF32(o: *Ops, a: Arr) ![]const f32 {
+    const f = try o.contiguous(try o.cast(a, .float32));
+    try mlx.check(mlx.mlx_array_eval(f));
+    return (mlx.mlx_array_data_float32(f) orelse return error.HostRead)[0..mlx.mlx_array_size(f)];
+}
+
+fn hostU32FromI32(o: *Ops, a: Arr, out: []u32) !void {
+    const c = try o.contiguous(try o.cast(a, .int32));
+    try mlx.check(mlx.mlx_array_eval(c));
+    const data = (mlx.mlx_array_data_int32(c) orelse return error.HostRead)[0..mlx.mlx_array_size(c)];
+    try testing.expectEqual(out.len, data.len);
+    for (data, out) |v, *dst| dst.* = @intCast(v);
+}
+
+fn expectMaxAbs(label: []const u8, o: *Ops, got: Arr, want: Arr, max_bar: f64) !void {
+    const g = try hostF32(o, got);
+    const r = try hostF32(o, want);
+    if (g.len != r.len) {
+        std.debug.print("{s}: len {d} != want {d}\n", .{ label, g.len, r.len });
+        return error.ShapeMismatch;
+    }
+    var worst: f64 = 0.0;
+    var at: usize = 0;
+    for (g, r, 0..) |x, y, i| {
+        const d = @abs(@as(f64, x) - @as(f64, y));
+        if (std.math.isNan(d)) {
+            std.debug.print("{s}: NaN at {d}\n", .{ label, i });
+            return error.OutsideBar;
+        }
+        if (d > worst) {
+            worst = d;
+            at = i;
+        }
+    }
+    if (worst > max_bar) {
+        std.debug.print("{s}: max_abs={e} > bar={e} at {d} (got={d}, want={d})\n", .{
+            label, worst, max_bar, at, g[at], r[at],
+        });
+        return error.OutsideBar;
+    }
+}
+
+fn expectL2Close(label: []const u8, o: *Ops, got: Arr, want: Arr, l2_bar: f64) !void {
+    const g = try hostF32(o, got);
+    const r = try hostF32(o, want);
+    if (g.len != r.len) {
+        std.debug.print("{s}: len {d} != want {d}\n", .{ label, g.len, r.len });
+        return error.ShapeMismatch;
+    }
+    var num: f64 = 0.0;
+    var den: f64 = 1e-30;
+    for (g, r) |x, y| {
+        const d = @as(f64, x) - @as(f64, y);
+        if (std.math.isNan(d)) {
+            std.debug.print("{s}: NaN in output\n", .{label});
+            return error.OutsideBar;
+        }
+        num += d * d;
+        den += @as(f64, y) * @as(f64, y);
+    }
+    const rel = @sqrt(num / den);
+    if (rel > l2_bar) {
+        std.debug.print("{s}: l2_rel={e} > bar={e}\n", .{ label, rel, l2_bar });
+        return error.OutsideBar;
+    }
+}
+
+fn expectRelPeak(label: []const u8, o: *Ops, got: Arr, want: Arr, rel_bar: f64) !void {
+    const g = try hostF32(o, got);
+    const r = try hostF32(o, want);
+    if (g.len != r.len) {
+        std.debug.print("{s}: len {d} != want {d}\n", .{ label, g.len, r.len });
+        return error.ShapeMismatch;
+    }
+    var peak: f64 = 1e-30;
+    for (r) |v| peak = @max(peak, @abs(@as(f64, v)));
+    var worst: f64 = 0.0;
+    var at: usize = 0;
+    for (g, r, 0..) |x, y, i| {
+        const d = @abs(@as(f64, x) - @as(f64, y));
+        if (std.math.isNan(d)) {
+            std.debug.print("{s}: NaN at {d}\n", .{ label, i });
+            return error.OutsideBar;
+        }
+        if (d > worst) {
+            worst = d;
+            at = i;
+        }
+    }
+    if (worst / peak > rel_bar) {
+        std.debug.print("{s}: max_abs={e} rel_peak={e} > bar={e} at {d} (got={d}, want={d}, peak={d})\n", .{
+            label, worst, worst / peak, rel_bar, at, g[at], r[at], peak,
+        });
+        return error.OutsideBar;
+    }
+}
+
+const ParityBars = struct {
+    hidden0_abs: f64,
+    hidden_abs: f64,
+    logits_abs: ?f64 = null,
+    l2_rel: f64,
+    rel_peak: f64,
+};
+
+fn checkDraftParity(
+    label: []const u8,
+    o: *Ops,
+    draft: *const step5_mtp.Draft,
+    caps: []const step5_mtp.StepCapture,
+    tiny: *const MtpTiny,
+    comptime prefix: []const u8,
+    want_ids: []const u32,
+    bars: ParityBars,
+) !void {
+    try testing.expectEqual(want_ids.len, draft.n);
+    try testing.expectEqualSlices(u32, want_ids, draft.drafts());
+    for (0..want_ids.len) |k| {
+        try testing.expect(std.math.isFinite(draft.conf[k]) and draft.conf[k] > 0.0 and draft.conf[k] <= 1.0001);
+        var lbl_h: [64]u8 = undefined;
+        var lbl_l: [64]u8 = undefined;
+        const lh = try std.fmt.bufPrint(&lbl_h, "{s} hidden[{d}]", .{ label, k });
+        const ll = try std.fmt.bufPrint(&lbl_l, "{s} logits[{d}]", .{ label, k });
+        const ref_h = try tiny.ref(prefix ++ "mtp_hidden_{d}", .{k});
+        const ref_l = try tiny.ref(prefix ++ "mtp_logits_{d}", .{k});
+        try expectMaxAbs(lh, o, caps[k].hidden, ref_h, if (k == 0) bars.hidden0_abs else bars.hidden_abs);
+        try expectL2Close(lh, o, caps[k].hidden, ref_h, bars.l2_rel);
+        if (bars.logits_abs) |la| try expectMaxAbs(ll, o, caps[k].logits, ref_l, la);
+        try expectL2Close(ll, o, caps[k].logits, ref_l, bars.l2_rel);
+        try expectRelPeak(ll, o, caps[k].logits, ref_l, bars.rel_peak);
+    }
+}
+
+// ── 1. PyTorch CPU Oracle Parity (Solo, Full Prefill, Chunked Sync, Round 2) ─────────────────────
+
+pub fn testOracleParity() !void {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var tiny = try MtpTiny.open(s);
+    defer tiny.close();
+
+    const m = try step5_model.Model.init(testing.allocator, tiny.config, &tiny.pack, s);
+    defer m.deinit();
+
+    var drafter = (try step5_mtp.Drafter.init(testing.allocator, &tiny.config, &tiny.pack, .{}, s)) orelse
+        return error.Step5MtpMissing;
+    defer drafter.deinit();
+    try testing.expectEqual(@as(usize, 3), drafter.num_layers);
+    try drafter.warmKernels(m, .dense);
+
+    var o: Ops = .{ .s = s };
+    defer o.deinit();
+
+    const prompt_arr = try tiny.ref("prompt_ids", .{});
+    const prompt_len: usize = @intCast(mlx.getShape(prompt_arr)[0]);
+    const prompt_ids = try testing.allocator.alloc(u32, prompt_len);
+    defer testing.allocator.free(prompt_ids);
+    try hostU32FromI32(&o, prompt_arr, prompt_ids);
+
+    var t1_buf: [1]u32 = undefined;
+    try hostU32FromI32(&o, try tiny.ref("t1", .{}), &t1_buf);
+    const t1 = t1_buf[0];
+
+    var want_r1: [3]u32 = undefined;
+    try hostU32FromI32(&o, try tiny.ref("draft_ids", .{}), &want_r1);
+    var want_solo: [3]u32 = undefined;
+    try hostU32FromI32(&o, try tiny.ref("solo_draft_ids", .{}), &want_solo);
+    var want_r2: [3]u32 = undefined;
+    try hostU32FromI32(&o, try tiny.ref("round2_draft_ids", .{}), &want_r2);
+
+    // Teacher-forced PyTorch oracle `h_target_all` (exact un-normed FP32 backbone output before `model.norm`),
+    // isolating MTP-3 numerical parity against `vllm/models/step5/nvidia/mtp.py` verbatim.
+    const h_target_all = try tiny.ref("h_target_all", .{});
+    const h_target_last = try tiny.ref("h_target", .{});
+
+    // Tight solo bars (T=1 has trivial softmax weight 1.0: BF16 SDPA == FP32 online softmax) and chained
+    // 3-layer sliding-window bars (comparing Metal FP32 online softmax vs upstream PyTorch CPU BF16 SDPA,
+    // where PyTorch FP32 SDPA itself sits at ~0.016/0.023/0.039 max_abs and ~0.003..0.010 L2 across k=0..2).
+    const solo_bars: ParityBars = .{
+        .hidden0_abs = 2e-2,
+        .hidden_abs = 2e-2,
+        .logits_abs = 2e-2,
+        .l2_rel = 5e-3,
+        .rel_peak = 5e-3,
+    };
+    const chain_bars: ParityBars = .{
+        .hidden0_abs = 2e-2,
+        .hidden_abs = 5e-2,
+        .logits_abs = null,
+        .l2_rel = 1.2e-2,
+        .rel_peak = 1.5e-2,
+    };
+
+    // 1a. Solo T=1 cold start (pos = 0, no history).
+    {
+        var cold = drafter.newState(tiny.config, .dense);
+        defer cold.deinit();
+        try cold.reserve(s);
+        var caps: [3]step5_mtp.StepCapture = @splat(.{});
+        defer for (&caps) |*c| c.deinit();
+        var draft = try drafter.draftBlockDebug(m, &cold, t1, h_target_last, 3, &caps);
+        defer draft.deinit();
+        try checkDraftParity("solo", &o, &draft, &caps, &tiny, "solo_", &want_solo, solo_bars);
+        try testing.expectEqual(@as(usize, 0), cold.committed_pos);
+        for (0..3) |k| try testing.expectEqual(@as(usize, 0), cold.layers[k].sliding.pos);
+    }
+
+    // 1b. Full prompt syncCommitted (P = 48, 6x sliding_window = 8) + Round 1 3-step draft.
+    var st = drafter.newState(tiny.config, .dense);
+    defer st.deinit();
+    try st.reserve(s);
+    try st.syncCommitted(&drafter, m, prompt_ids, h_target_all);
+    try testing.expectEqual(prompt_len, st.committed_pos);
+    for (0..3) |k| try testing.expectEqual(prompt_len - (k + 1), st.layers[k].sliding.pos);
+
+    var r1_caps: [3]step5_mtp.StepCapture = @splat(.{});
+    defer for (&r1_caps) |*c| c.deinit();
+    {
+        var draft = try drafter.draftBlockDebug(m, &st, t1, h_target_last, 3, &r1_caps);
+        defer draft.deinit();
+        try checkDraftParity("round1", &o, &draft, &r1_caps, &tiny, "", &want_r1, chain_bars);
+        // draftBlock must leave committed state and layer positions completely untouched.
+        try testing.expectEqual(prompt_len, st.committed_pos);
+        for (0..3) |k| try testing.expectEqual(prompt_len - (k + 1), st.layers[k].sliding.pos);
+    }
+
+    // 1c. Irregular chunked syncCommitted ([1, 1, 2, 7, 13, 24] = 48) matches full-prompt sync + PyTorch oracle.
+    {
+        var chunked = drafter.newState(tiny.config, .dense);
+        defer chunked.deinit();
+        try chunked.reserve(s);
+        const chunks = [_]usize{ 1, 1, 2, 7, 13, 24 };
+        var off: usize = 0;
+        for (chunks) |clen| {
+            const h_chunk = try o.slice(h_target_all, 0, @intCast(off), @intCast(off + clen));
+            try chunked.syncCommitted(&drafter, m, prompt_ids[off .. off + clen], h_chunk);
+            off += clen;
+        }
+        try testing.expectEqual(prompt_len, off);
+        var caps: [3]step5_mtp.StepCapture = @splat(.{});
+        defer for (&caps) |*c| c.deinit();
+        var draft = try drafter.draftBlockDebug(m, &chunked, t1, null, 3, &caps);
+        defer draft.deinit();
+        try checkDraftParity("chunked", &o, &draft, &caps, &tiny, "", &want_r1, chain_bars);
+        // Direct Metal-vs-Metal parity: chunked sync matches full-prompt sync to GEMM BF16 rounding!
+        for (0..3) |k| {
+            try expectL2Close("chunked vs full hidden", &o, caps[k].hidden, r1_caps[k].hidden, 3e-3);
+            try expectL2Close("chunked vs full logits", &o, caps[k].logits, r1_caps[k].logits, 3e-3);
+        }
+    }
+
+    // 1d. Round 2: commit 2 verified tokens + re-draft matches PyTorch round2 oracle.
+    {
+        var r2_ids: [2]u32 = undefined;
+        try hostU32FromI32(&o, try tiny.ref("round2_commit_ids", .{}), &r2_ids);
+        var r2_t1_buf: [1]u32 = undefined;
+        try hostU32FromI32(&o, try tiny.ref("round2_t1", .{}), &r2_t1_buf);
+        const r2_h = try tiny.ref("round2_commit_h", .{});
+        const r2_h_last = try o.slice(r2_h, 0, 1, 2);
+
+        try st.syncCommitted(&drafter, m, &r2_ids, r2_h);
+        try testing.expectEqual(prompt_len + 2, st.committed_pos);
+
+        var caps: [3]step5_mtp.StepCapture = @splat(.{});
+        defer for (&caps) |*c| c.deinit();
+        var draft = try drafter.draftBlockDebug(m, &st, r2_t1_buf[0], r2_h_last, 3, &caps);
+        defer draft.deinit();
+        try checkDraftParity("round2", &o, &draft, &caps, &tiny, "round2_", &want_r2, chain_bars);
+    }
+
+    // 1e. Live Step-5 backbone prefill -> un-normed FP32 residual handover into MTP drafter matches greedy draft IDs.
+    {
+        var req = m.newRequest(.dense);
+        defer req.deinit();
+        var dbgs: [step5_config.max_layers]fwd.LayerDebug = @splat(.{});
+        _ = try m.forward(&o, &req, prompt_ids, .{ .all_logits = false, .debug = dbgs[0..tiny.config.num_hidden_layers] });
+        const live_h_all = dbgs[tiny.config.num_hidden_layers - 1].layer_out orelse return error.MissingBackboneHidden;
+        var live_st = drafter.newState(tiny.config, .dense);
+        defer live_st.deinit();
+        try live_st.reserve(s);
+        try live_st.syncCommitted(&drafter, m, prompt_ids, live_h_all);
+        var live_draft = try drafter.draftBlock(m, &live_st, t1, null, 3);
+        defer live_draft.deinit();
+        try testing.expectEqualSlices(u32, &want_r1, live_draft.drafts());
+    }
+
+    // 1f. Stock-op reference path (`fwd.kernels_on = false`) matches PyTorch oracle and GPU kernels.
+    {
+        const prev_k = fwd.kernels_on;
+        fwd.kernels_on = false;
+        defer fwd.kernels_on = prev_k;
+
+        var ref_st = drafter.newState(tiny.config, .dense);
+        defer ref_st.deinit();
+        try ref_st.reserve(s);
+        try ref_st.syncCommitted(&drafter, m, prompt_ids, h_target_all);
+        var caps: [3]step5_mtp.StepCapture = @splat(.{});
+        defer for (&caps) |*c| c.deinit();
+        var draft = try drafter.draftBlockDebug(m, &ref_st, t1, h_target_last, 3, &caps);
+        defer draft.deinit();
+        try checkDraftParity("ref_round1", &o, &draft, &caps, &tiny, "", &want_r1, chain_bars);
+    }
+}
+
+// ── 2. Multi-Round Draft -> Partial Accept -> Rollback -> Re-Draft Zero-Drift (BF16 & kv8) ──────
+
+pub fn testMultiRoundRollbackZeroDrift() !void {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var tiny = try MtpTiny.open(s);
+    defer tiny.close();
+
+    const m = try step5_model.Model.init(testing.allocator, tiny.config, &tiny.pack, s);
+    defer m.deinit();
+
+    var drafter = (try step5_mtp.Drafter.init(testing.allocator, &tiny.config, &tiny.pack, .{}, s)) orelse
+        return error.Step5MtpMissing;
+    defer drafter.deinit();
+
+    var o: Ops = .{ .s = s };
+    defer o.deinit();
+
+    const prompt_arr = try tiny.ref("prompt_ids", .{});
+    const prompt_len: usize = @intCast(mlx.getShape(prompt_arr)[0]);
+    const prompt_ids = try testing.allocator.alloc(u32, prompt_len);
+    defer testing.allocator.free(prompt_ids);
+    try hostU32FromI32(&o, prompt_arr, prompt_ids);
+    const h_all = try tiny.ref("h_target_all", .{});
+    const h_last = try tiny.ref("h_target", .{});
+
+    var t1_buf: [1]u32 = undefined;
+    try hostU32FromI32(&o, try tiny.ref("t1", .{}), &t1_buf);
+    var r2_ids: [2]u32 = undefined;
+    try hostU32FromI32(&o, try tiny.ref("round2_commit_ids", .{}), &r2_ids);
+    var r2_t1_buf: [1]u32 = undefined;
+    try hostU32FromI32(&o, try tiny.ref("round2_t1", .{}), &r2_t1_buf);
+    var want_r2: [3]u32 = undefined;
+    try hostU32FromI32(&o, try tiny.ref("round2_draft_ids", .{}), &want_r2);
+    const r2_h = try tiny.ref("round2_commit_h", .{});
+    const r2_h_last = try o.slice(r2_h, 0, 1, 2);
+
+    // Extra 10-token commit span (> sliding_window = 8) to force full ring wrap before rollback.
+    const wrap_ids = prompt_ids[0..10];
+    const wrap_h = try o.slice(h_all, 0, 0, 10);
+
+    for ([_]struct { kv: kv_quant.KVQuantConfig, bits: u64 }{
+        .{ .kv = .dense, .bits = 16 },
+        .{ .kv = kv_quant.KVQuantConfig.affine(8), .bits = 8 },
+        .{ .kv = kv_quant.KVQuantConfig.affine(6), .bits = 6 },
+        .{ .kv = kv_quant.KVQuantConfig.affine(4), .bits = 4 },
+    }) |arm| {
+        var st = drafter.newState(tiny.config, arm.kv);
+        defer st.deinit();
+        try st.reserve(s);
+
+        // Exact pool-classed state billing equality after reserve().
+        try testing.expectEqual(step5_mtp.drafterStateBytes(&tiny.config, arm.bits), st.residentBytes());
+
+        try st.syncCommitted(&drafter, m, prompt_ids, h_all);
+
+        // Mark at P = 48 (already wrapped 6x around window = 8), double-mark must fail cleanly.
+        const mk1 = try st.mark(s);
+        try testing.expectError(error.Step5MtpMarkHeld, st.mark(s));
+
+        var ref_caps1: [3]step5_mtp.StepCapture = @splat(.{});
+        defer for (&ref_caps1) |*c| c.deinit();
+        var ref_d1 = try drafter.draftBlockDebug(m, &st, t1_buf[0], h_last, 3, &ref_caps1);
+        defer ref_d1.deinit();
+
+        // Advance past another full sliding window wrap (2 + 10 = 12 tokens > window = 8), drafting in between.
+        try st.syncCommitted(&drafter, m, &r2_ids, r2_h);
+        var mid = try drafter.draftBlock(m, &st, r2_t1_buf[0], r2_h_last, 3);
+        mid.deinit();
+        try st.syncCommitted(&drafter, m, wrap_ids, wrap_h);
+        var post = try drafter.draftBlock(m, &st, prompt_ids[11], null, 3);
+        post.deinit();
+
+        // Rollback to mk1 and re-draft: must be BIT-IDENTICAL (0.0 max_abs drift!).
+        try st.rollback(&mk1, s);
+        try testing.expectEqual(prompt_len, st.committed_pos);
+        var got_caps1: [3]step5_mtp.StepCapture = @splat(.{});
+        defer for (&got_caps1) |*c| c.deinit();
+        var got_d1 = try drafter.draftBlockDebug(m, &st, t1_buf[0], h_last, 3, &got_caps1);
+        defer got_d1.deinit();
+
+        try testing.expectEqualSlices(u32, ref_d1.ids, got_d1.ids);
+        for (0..3) |k| {
+            try expectMaxAbs("rollback1 hidden", &o, got_caps1[k].hidden, ref_caps1[k].hidden, 0.0);
+            try expectMaxAbs("rollback1 logits", &o, got_caps1[k].logits, ref_caps1[k].logits, 0.0);
+        }
+        st.dropMark(&mk1);
+
+        // Partial accept (accepted = 1 -> commit 2 tokens), mark, wrap again, rollback, re-draft.
+        try st.syncCommitted(&drafter, m, &r2_ids, r2_h);
+        const mk2 = try st.mark(s);
+        var ref_caps2: [3]step5_mtp.StepCapture = @splat(.{});
+        defer for (&ref_caps2) |*c| c.deinit();
+        var ref_d2 = try drafter.draftBlockDebug(m, &st, r2_t1_buf[0], r2_h_last, 3, &ref_caps2);
+        defer ref_d2.deinit();
+        if (arm.bits == 16) try testing.expectEqualSlices(u32, &want_r2, ref_d2.drafts());
+
+        try st.syncCommitted(&drafter, m, wrap_ids, wrap_h);
+        try st.rollback(&mk2, s);
+        var got_caps2: [3]step5_mtp.StepCapture = @splat(.{});
+        defer for (&got_caps2) |*c| c.deinit();
+        var got_d2 = try drafter.draftBlockDebug(m, &st, r2_t1_buf[0], r2_h_last, 3, &got_caps2);
+        defer got_d2.deinit();
+
+        try testing.expectEqualSlices(u32, ref_d2.ids, got_d2.ids);
+        for (0..3) |k| {
+            try expectMaxAbs("rollback2 hidden", &o, got_caps2[k].hidden, ref_caps2[k].hidden, 0.0);
+            try expectMaxAbs("rollback2 logits", &o, got_caps2[k].logits, ref_caps2[k].logits, 0.0);
+        }
+
+        // Stale epoch rollback fails cleanly.
+        var stale = mk2;
+        stale.epoch +%= 1;
+        try testing.expectError(error.Step5MtpMarkMismatch, st.rollback(&stale, s));
+        st.dropMark(&mk2);
+    }
+}
+
+// ── 3. Batched `draftBatch` Parity vs Solo `draftBlock` Across Heterogeneous Contexts ────────────
+
+pub fn testDraftBatchParity() !void {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var tiny = try MtpTiny.open(s);
+    defer tiny.close();
+
+    const m = try step5_model.Model.init(testing.allocator, tiny.config, &tiny.pack, s);
+    defer m.deinit();
+
+    var drafter = (try step5_mtp.Drafter.init(testing.allocator, &tiny.config, &tiny.pack, .{}, s)) orelse
+        return error.Step5MtpMissing;
+    defer drafter.deinit();
+
+    var o: Ops = .{ .s = s };
+    defer o.deinit();
+
+    const prompt_arr = try tiny.ref("prompt_ids", .{});
+    const prompt_len: usize = @intCast(mlx.getShape(prompt_arr)[0]);
+    const prompt_ids = try testing.allocator.alloc(u32, prompt_len);
+    defer testing.allocator.free(prompt_ids);
+    try hostU32FromI32(&o, prompt_arr, prompt_ids);
+    const h_all = try tiny.ref("h_target_all", .{});
+    const h_last = try tiny.ref("h_target", .{});
+
+    var t1_buf: [1]u32 = undefined;
+    try hostU32FromI32(&o, try tiny.ref("t1", .{}), &t1_buf);
+    var r2_ids: [2]u32 = undefined;
+    try hostU32FromI32(&o, try tiny.ref("round2_commit_ids", .{}), &r2_ids);
+    var r2_t1_buf: [1]u32 = undefined;
+    try hostU32FromI32(&o, try tiny.ref("round2_t1", .{}), &r2_t1_buf);
+    const r2_h = try tiny.ref("round2_commit_h", .{});
+    const r2_h_last = try o.slice(r2_h, 0, 1, 2);
+
+    // 4 heterogeneous slots: slot 0 = cold (P=0), slot 1 = partial warm-up (P=2, has_tail=[T,T,F]),
+    // slot 2 = Round 1 (P=48), slot 3 = Round 2 (P=50).
+    var s0 = drafter.newState(tiny.config, .dense);
+    defer s0.deinit();
+    var s1 = drafter.newState(tiny.config, .dense);
+    defer s1.deinit();
+    var s2 = drafter.newState(tiny.config, .dense);
+    defer s2.deinit();
+    var s3 = drafter.newState(tiny.config, .dense);
+    defer s3.deinit();
+    try s0.reserve(s);
+    try s1.reserve(s);
+    try s2.reserve(s);
+    try s3.reserve(s);
+    const h_p2 = try o.slice(h_all, 0, 0, 2);
+    const h_p2_last = try o.slice(h_all, 0, 1, 2);
+    try s1.syncCommitted(&drafter, m, prompt_ids[0..2], h_p2);
+    try s2.syncCommitted(&drafter, m, prompt_ids, h_all);
+    try s3.syncCommitted(&drafter, m, prompt_ids, h_all);
+    try s3.syncCommitted(&drafter, m, &r2_ids, r2_h);
+
+    var states = [_]*step5_mtp.MtpRequestState{ &s0, &s1, &s2, &s3 };
+    const t1s = [_]u32{ t1_buf[0], prompt_ids[2], t1_buf[0], r2_t1_buf[0] };
+    const hs = [_]Arr{ h_last, h_p2_last, h_last, r2_h_last };
+
+    var solo: [4]step5_mtp.Draft = undefined;
+    var solo_made: usize = 0;
+    defer for (solo[0..solo_made]) |*d| d.deinit();
+    for (0..4) |i| {
+        solo[i] = try drafter.draftBlock(m, states[i], t1s[i], hs[i], 3);
+        solo_made = i + 1;
+    }
+
+    for ([_]bool{ true, false }) |use_gpu| {
+        const prev_k = fwd.kernels_on;
+        fwd.kernels_on = use_gpu;
+        defer fwd.kernels_on = prev_k;
+
+        var batched: [4]step5_mtp.Draft = undefined;
+        try drafter.draftBatch(m, &states, &t1s, &hs, 3, &batched);
+        defer for (&batched) |*d| d.deinit();
+
+        for (0..4) |i| {
+            try testing.expectEqualSlices(u32, solo[i].ids, batched[i].ids);
+            for (0..3) |k| {
+                try testing.expect(@abs(solo[i].conf[k] - batched[i].conf[k]) < 5e-3);
+            }
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), s0.committed_pos);
+    try testing.expectEqual(@as(usize, 2), s1.committed_pos);
+    try testing.expectEqual(prompt_len, s2.committed_pos);
+    try testing.expectEqual(prompt_len + 2, s3.committed_pos);
+}
+
+// ── 4. Missing MTP Weights Returns null Cleanly + Exact Billing Helpers ──────────────────────────
+
+pub fn testMissingMtpWeightsAndBilling() !void {
+    const a = testing.allocator;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    const release = try step5_config.parseSlice(a, step5_fixtures.config);
+    try testing.expectEqual(@as(u32, 3), release.num_nextn_predict_layers);
+
+    // Empty weights map -> Drafter.init returns null cleanly (Phase 1 packs continue working!).
+    var empty_w = model_mod.Weights.init(a);
+    defer empty_w.deinit();
+    try testing.expect(!step5_mtp.Drafter.hasMtpWeights(&release, &empty_w));
+    try testing.expectEqual(@as(?step5_mtp.Drafter, null), try step5_mtp.Drafter.init(a, &release, &empty_w, .{}, cpu));
+    try testing.expectEqual(@as(u64, 0), step5_mtp.drafterResidentBytes(&empty_w));
+
+    // Config with num_nextn_predict_layers = 0 -> zero state & packed billing.
+    var no_mtp = release;
+    no_mtp.num_nextn_predict_layers = 0;
+    try testing.expectEqual(@as(?step5_mtp.Drafter, null), try step5_mtp.Drafter.init(a, &no_mtp, &empty_w, .{}, cpu));
+    try testing.expectEqual(@as(u64, 0), step5_mtp.drafterStateBytes(&no_mtp, 16));
+    try testing.expectEqual(@as(u64, 0), step5_mtp.drafterPackedBytes(&no_mtp, false));
+
+    // Release state billing monotonicity across BF16 > kv8 > kv6 > kv4.
+    const b16 = step5_mtp.drafterStateBytes(&release, 16);
+    const b8 = step5_mtp.drafterStateBytes(&release, 8);
+    const b6 = step5_mtp.drafterStateBytes(&release, 6);
+    const b4 = step5_mtp.drafterStateBytes(&release, 4);
+    try testing.expect(b16 > b8 and b8 > b6 and b6 > b4 and b4 > 0);
+    // 3 layers x 2 (active + mark) x (512 * 4 * 192 * 2 * 2 = 1.5 MiB) + tails (~9.5 MiB BF16).
+    try testing.expect(b16 > 9 * 1024 * 1024 and b16 < 11 * 1024 * 1024);
+    try testing.expect(step5_mtp.drafterPackedBytes(&release, false) > step5_mtp.drafterPackedBytes(&release, true));
+
+    // If STEP5_BF16_TINY_MTP is available, verify backbone-only subset returns null while full pack reports exact bytes.
+    if (std.c.getenv("STEP5_BF16_TINY_MTP")) |env_dir| {
+        const dir = std.mem.span(env_dir);
+        var full = try loadSafetensors(dir, "model.safetensors", cpu);
+        defer full.deinit();
+        const mtp_bytes = step5_mtp.drafterResidentBytes(&full);
+        try testing.expect(mtp_bytes > 0);
+
+        // Strip layers 8, 9, 10 into a backbone-only borrowed map (no ownership transfer).
+        var backbone = model_mod.Weights.init(a);
+        defer backbone.map.deinit();
+        var it = full.map.iterator();
+        while (it.next()) |e| {
+            const key = e.key_ptr.*;
+            if (std.mem.startsWith(u8, key, "model.layers.8.") or
+                std.mem.startsWith(u8, key, "model.layers.9.") or
+                std.mem.startsWith(u8, key, "model.layers.10.")) continue;
+            try backbone.map.put(key, e.value_ptr.*);
+        }
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var d = try std.Io.Dir.openDirAbsolute(io, dir, .{});
+        defer d.close(io);
+        const text = try d.readFileAlloc(io, "config.json", a, .limited(1 << 20));
+        defer a.free(text);
+        const cfg = try step5_config.parseText(text);
+        try testing.expect(!step5_mtp.Drafter.hasMtpWeights(&cfg, &backbone));
+        try testing.expectEqual(@as(?step5_mtp.Drafter, null), try step5_mtp.Drafter.init(a, &cfg, &backbone, .{}, cpu));
+        try testing.expectEqual(@as(u64, 0), step5_mtp.drafterResidentBytes(&backbone));
+    }
+}
+
+// ── 5. `step5_drafter.zig` Slot Contract, `drafter_round.Rounds`, & Abort Semantics ──────────────
+
+pub fn testDrafterContractAndAbort() !void {
+    try testing.expectEqual(@as(usize, 1), step5_drafter.kinds.len);
+    try testing.expectEqual(@import("../spec_types.zig").Kind.mtp, step5_drafter.kinds[0]);
+    try testing.expectEqual(@import("../spec_types.zig").Kind.mtp, step5_drafter.head_kind);
+    try testing.expectEqual(@as(usize, 4), step5_drafter.max_rows);
+    // Reference `rounds` so `drafter_round.Rounds(Hooks)` is fully type-checked.
+    _ = &step5_drafter.nextDrafterRound;
+    _ = &step5_drafter.draftBlock;
+    _ = &step5_drafter.draftBatch;
+    _ = &step5_drafter.groupEligible;
+
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var m = step5_model.Model{
+        .gpa = testing.allocator,
+        .config = .{ .num_hidden_layers = 0, .sliding_window = 8, .vocab_size = 256, .hidden_size = 128, .num_nextn_predict_layers = 3 },
+        .s = s,
+    };
+    var req = step5_model.Request{
+        .gpa = testing.allocator,
+        .model = &m,
+        .pos = 4,
+        .marked = true,
+        .epoch = 1,
+    };
+    defer req.deinit();
+
+    var xfm = test_support.testTrunk("step5_vl");
+    xfm.s = s;
+    xfm.expert_stream = null;
+    xfm.arch_state.step5.model = &m;
+    defer xfm.arch_state.step5.model = null;
+
+    // Without drafter loaded: headOf returns null, headLoaded and specRollsBack are false.
+    try testing.expectEqual(@as(?step5_drafter.Head, null), step5_drafter.headOf(&xfm, true, null));
+    try testing.expect(!step5_contract.headLoaded(&xfm));
+    try testing.expect(!xfm.arch_state.step5.specRollsBack());
+
+    // With a non-null drafter shell: headOf honors mtp_enabled, headLoaded & specRollsBack are true.
+    xfm.arch_state.step5.drafter = .{ .gpa = testing.allocator, .num_layers = 3 };
+    defer {
+        if (xfm.arch_state.step5.drafter) |*dr| dr.deinit();
+        xfm.arch_state.step5.drafter = null;
+    }
+    try testing.expectEqual(@as(?step5_drafter.Head, null), step5_drafter.headOf(&xfm, false, null));
+    try testing.expectEqual(@as(?step5_drafter.Head, &xfm), step5_drafter.headOf(&xfm, true, null));
+    try testing.expect(step5_contract.headLoaded(&xfm));
+    try testing.expect(xfm.arch_state.step5.specRollsBack());
+    try testing.expectEqual(@as(u32, 3), step5_drafter.Hooks.stageBlock(&xfm));
+
+    // Stale mark epoch causes finishGroupVerify -> error.Step5PointMismatch while keeping verify open for abort().
+    var verify: step5_state.Verify = .{
+        .mark = .{ .pos = 2, .epoch = 999 },
+        .ids = @splat(0),
+        .n = 2,
+    };
+    verify.ids[0] = 1;
+    verify.ids[1] = 2;
+    xfm.arch_state.step5.verify = verify;
+
+    var kv = try KVCache.init(testing.allocator, 0);
+    defer kv.deinit();
+    kv.step = 2;
+    var off: usize = 0;
+    var ctx = trunk_mod.ForwardCtx{
+        .cache = &kv,
+        .moe_seq_offset = &off,
+        .ssm_entries = null,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
+    ctx.arch_ctx.step5.request = &req;
+
+    try testing.expectError(error.Step5PointMismatch, step5_drafter.finishGroupVerify(&xfm, &ctx, 0));
+    try testing.expect(xfm.arch_state.step5.verify != null);
+    try testing.expectEqual(@as(usize, 4), req.pos);
+
+    step5_drafter.Hooks.abort(&xfm, &ctx);
+    try testing.expect(xfm.arch_state.step5.verify == null);
+    try testing.expectEqual(@as(usize, 0), req.pos);
+    try testing.expectEqual(@as(usize, 0), kv.step);
+    try testing.expect(!req.marked);
+}

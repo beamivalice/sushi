@@ -480,7 +480,7 @@ pub const text = blk: {
 };
 
 test "--help is byte for byte what it has always printed, every arch built" {
-    if (registry.served_model_types.len != 5) return error.SkipZigTest;
+    if (registry.served_model_types.len != 6) return error.SkipZigTest;
     try std.testing.expectEqualStrings(@embedFile("fixtures/help.txt"), text);
 }
 
@@ -521,12 +521,12 @@ test "the --think words follow each arch's effort offer" {
 }
 
 test "the arch gate order and the packs' product names make the refusal lists" {
-    if (registry.served_model_types.len != 5) return error.SkipZigTest;
+    if (registry.served_model_types.len != 6) return error.SkipZigTest;
     try std.testing.expectEqualStrings(
-        "qwen4_exp (Qwen3.8-Flash-Next), mimo_v2 (MiMo-V2.6-Flash), glm5_next (GLM-5.3-Flash), deepseek_v41 (DeepSeek-V4.1-Flash), and hy_v4_flash (Hy4-Flash)",
+        "qwen4_exp (Qwen3.8-Flash-Next), mimo_v2 (MiMo-V2.6-Flash), glm5_next (GLM-5.3-Flash), deepseek_v41 (DeepSeek-V4.1-Flash), hy_v4_flash (Hy4-Flash), and step5_vl (Step-5)",
         packs.served_list,
     );
-    try std.testing.expectEqualStrings("qwen4_exp, mimo_v2, glm5_next, deepseek_v41 or hy_v4_flash", packs.served_types_or);
-    try std.testing.expectEqualStrings("GLM low|high|max, Hy4 off|high|max, Qwen off|low|medium|xhigh, MiMo off or any level (on)", think_values);
+    try std.testing.expectEqualStrings("qwen4_exp, mimo_v2, glm5_next, deepseek_v41, hy_v4_flash or step5_vl", packs.served_types_or);
+    try std.testing.expectEqualStrings("GLM low|high|max, Hy4 off|high|max, Step-5 low|medium|high, Qwen off|low|medium|xhigh, MiMo off or any level (on)", think_values);
     try std.testing.expectEqualStrings("run, pull, list, launch, kld, bench, convert, repack, memory-bill, update, or serve", known_commands);
 }

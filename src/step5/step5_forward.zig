@@ -1,0 +1,1656 @@
+//! Step-5-Preview Cooler-only forward engine (attention, DSA indexer, dense MLP, MoE, and per-layer entry).
+//!
+//! Reference semantics verified from Step-5-Preview-BF16 `inference/{model,kernel}.py`:
+//! - Residual stream stays **FP32** across all layers (`residual = embed_tokens(ids).float()`).
+//! - `input_layernorm` and `post_attention_layernorm` normalize FP32 `residual` directly with `(1.0 + w.float())`,
+//!   casting to **BF16** (`narrow_in = false`). Only final `model.norm` narrows `residual` to BF16 first (`narrow_in = true`).
+//! - Attention (`3 sliding : 1 full`, GQA): packed QKV -> per-head `q_norm`/`k_norm` -> BF16 -> NeoX partial RoPE -> BF16
+//!   -> sliding ring or DSA sparse region attention -> pre-`o_proj` sigmoid head gate -> `o_proj` -> FP32 residual add.
+//! - Dense MLP & shared expert: post-SiLU `clamped_swiglu(7.0)` (`min(silu(gate), limit) * clamp(up, -limit, limit)` -> BF16).
+//! - MoE: FP32 router (`sigmoid + router_bias`, `weights = (s + b) - b`, renorm `1e-20`, `* scaling_factor`),
+//!   BF16 multi-vector expert GEMV (`step5_expert_mv`), slot-order FP32 accumulate -> BF16, FP32 combine with `share_expert`.
+const std = @import("std");
+const mlx = @import("../mlx.zig");
+const mlx_pages = @import("../mlx_pages.zig");
+const Ops = @import("../mlx_ops.zig").Ops;
+const exl3 = @import("sushi_exl3");
+const step5_config = @import("step5_config.zig");
+const step5_norm = @import("step5_norm.zig");
+const step5_rope = @import("step5_rope.zig");
+const step5_route = @import("step5_route.zig");
+const step5_index = @import("step5_index.zig");
+const step5_attn = @import("step5_attn.zig");
+const step5_store = @import("step5_store.zig");
+const step5_stq = @import("step5_stq.zig");
+const step5_expert_mv = @import("step5_expert_mv.zig");
+const Arr = mlx.mlx_array;
+
+/// Test seam: toggle custom Metal kernels vs pure stock-op reference path on GPU streams.
+pub var kernels_on: bool = true;
+
+/// Maximum concurrent decode rows joined in one tick (16 with NAX matrix units, 8 on SIMD).
+pub fn joinedRowsMax() c_int {
+    return exl3.project_rows.rowsMax(.{ .exact = true, .wide = true });
+}
+
+fn useGpuKernels(o: *const Ops) bool {
+    return kernels_on and mlx.streamIsGpu(o.s);
+}
+
+fn ci(v: usize) c_int {
+    return @intCast(v);
+}
+
+// ── Weights & Tap Structs ────────────────────────────────────────────────────────────────────────
+
+/// A trunk linear projection (`[out, in]` BF16 weight or STQ trellis bank).
+pub const Lin = step5_stq.Lin;
+
+pub const DenseMlp = struct {
+    gate: Lin,
+    up: Lin,
+    down: Lin,
+};
+
+pub const Moe = struct {
+    gate: Arr,
+    router_bias: ?Arr = null,
+    gate_proj: Arr,
+    up_proj: Arr,
+    down_proj: Arr,
+    share: DenseMlp,
+};
+
+pub const Indexer = struct {
+    q: Lin,
+    q_norm: Arr,
+    k: Lin,
+    k_norm_w: Arr,
+    k_norm_b: Arr,
+    z: Lin,
+    /// `sparse_indexer_w.weight` `[num_heads, hidden]` F32 (rounded to BF16 before linear per `kernel.py:1995`).
+    w: Arr,
+    /// Optional pre-cast BF16 copy of `w` (`[num_heads, hidden]` BF16) populated at load to avoid per-token casts.
+    w_bf16: ?Arr = null,
+};
+
+pub const Attn = struct {
+    /// Optional packed `[q_size + 2 * kv_size, hidden]` BF16 weight (assembled at load for dense BF16 layers).
+    qkv: ?Arr = null,
+    /// Optional packed `[2 * kv_size, hidden]` BF16 weight (assembled at load when `q` is STQ and `k`/`v` are BF16).
+    kv_packed: ?Arr = null,
+    q: Lin,
+    k: Lin,
+    v: Lin,
+    o: Lin,
+    g: ?Lin = null,
+    q_norm: Arr,
+    k_norm: Arr,
+    indexer: ?Indexer = null,
+};
+
+pub const Ffn = union(enum) {
+    dense: DenseMlp,
+    moe: Moe,
+};
+
+pub const Layer = struct {
+    idx: usize,
+    input_norm: Arr,
+    post_norm: Arr,
+    attn: Attn,
+    /// Precomputed `inv_freq` `[rotary_span / 2]` FP32 for attention Q/K RoPE.
+    attn_inv_freq: Arr,
+    /// Precomputed `inv_freq` `[rope_dim / 2]` FP32 for sparse indexer Q/K RoPE (when sparse).
+    idx_inv_freq: ?Arr = null,
+    ffn: Ffn,
+};
+
+/// Calibration tap points for `step5_layer_major.zig` (STQ/AWQ/Hessian capture).
+pub const TapKind = enum {
+    attn_in,
+    o_in,
+    ffn_in,
+    shared_act,
+    head_in,
+};
+
+pub const Tap = struct {
+    ctx: *anyopaque,
+    input: *const fn (ctx: *anyopaque, layer: usize, kind: TapKind, x: Arr) anyerror!void,
+    routes: *const fn (ctx: *anyopaque, layer: usize, picks: []const u32, weights: Arr) anyerror!void,
+    expert_act: *const fn (ctx: *anyopaque, layer: usize, act: Arr, experts: []const u32) anyerror!void,
+};
+
+pub const At = struct {
+    tap: *const Tap,
+    layer: usize,
+
+    pub fn input(at: ?At, kind: TapKind, x: Arr) !void {
+        if (at) |a| try a.tap.input(a.tap.ctx, a.layer, kind, x);
+    }
+};
+
+/// Optional per-layer debug captures for oracle verification (arrays owned by caller's `Ops` arena).
+pub const LayerDebug = struct {
+    /// Attention output before residual add `[T, hidden]` F32.
+    attn_out: ?Arr = null,
+    /// Feed-forward output before residual add `[T, hidden]` F32 (`mlp` or `moe + share_expert`).
+    mlp_out: ?Arr = null,
+    /// Post-layer FP32 residual `[T, hidden]` F32.
+    layer_out: ?Arr = null,
+    /// MoE router picks `[T, top_k]` U32.
+    router_ids: ?Arr = null,
+    /// MoE router weights `[T, top_k]` F32.
+    router_weights: ?Arr = null,
+    /// DSA completed FP8 E4M3fn summaries `[R_comp, 1, D_p]` U8.
+    summary_fp8: ?Arr = null,
+    /// DSA selected logical region IDs `[G, T, topk + 1]` I32 (`-1` padded, current region appended).
+    topk_regions: ?Arr = null,
+};
+
+// ── Primitive Helpers ────────────────────────────────────────────────────────────────────────────
+
+pub fn linearBf16(o: *Ops, x: Arr, lin: Lin) !Arr {
+    if (lin.stq) |bank| return step5_stq.applyStored(o, x, bank);
+    const xb = if (mlx.mlx_array_dtype(x) == .bfloat16) x else try o.cast(x, .bfloat16);
+    return o.binary(.mm, xb, try o.transpose(lin.w, &.{ 1, 0 }));
+}
+
+pub fn linearF32(o: *Ops, x: Arr, lin: Lin, lm_head_nax: bool) !Arr {
+    if (lin.stq) |bank| return step5_stq.applyWith(o, x, bank, lm_head_nax);
+    const xb = if (mlx.mlx_array_dtype(x) == .bfloat16) x else try o.cast(x, .bfloat16);
+    return o.cast(try o.binary(.mm, xb, try o.transpose(lin.w, &.{ 1, 0 })), .float32);
+}
+
+pub const Routed = struct {
+    picks: Arr,
+    weights: Arr,
+    slots: ?Arr = null,
+};
+
+/// Dynamic DSA prefill score span keeping `[G * span, n_comp]` FP32 score scratch <= 64 MiB up to 1M context.
+pub fn dsaScoreSpan(g: usize, n_comp: usize) usize {
+    const max_elems: usize = 16 * 1024 * 1024;
+    return std.math.clamp(max_elems / @max(@as(usize, 1), g * @max(n_comp, 1)), 1, 256);
+}
+
+fn readHostPicks(o: *Ops, picks: Arr, result: ?u32, eval_always: bool) ![]const u32 {
+    const c = if (mlx.mlx_array_dtype(picks) == .uint32) try o.contiguous(picks) else try o.contiguous(try o.cast(picks, .uint32));
+    if (eval_always or !mlx.engine.isStream(o.s)) try mlx.check(mlx.mlx_array_eval(c));
+    return if (result) |experts|
+        try mlx.hostResult(u32, c, experts)
+    else
+        (mlx.mlx_array_data_uint32(c) orelse return error.HostRead)[0..mlx.mlx_array_size(c)];
+}
+
+fn copyPicksInto(gpa: std.mem.Allocator, out: *std.ArrayList(u32), raw: []const u32) ![]u32 {
+    out.clearRetainingCapacity();
+    try out.ensureTotalCapacity(gpa, raw.len);
+    out.items.len = raw.len;
+    @memcpy(out.items, raw);
+    return out.items;
+}
+
+/// Reads router picks `[T, k]` as flat host u32 ids (dry-safe when `result` = expert count is given).
+pub fn hostPicks(gpa: std.mem.Allocator, o: *Ops, picks: Arr, result: ?u32) ![]u32 {
+    const raw = try readHostPicks(o, picks, result, true);
+    const out = try gpa.alloc(u32, raw.len);
+    @memcpy(out, raw);
+    return out;
+}
+
+pub fn hostPicksInto(gpa: std.mem.Allocator, out: *std.ArrayList(u32), o: *Ops, picks: Arr, result: ?u32) ![]u32 {
+    return copyPicksInto(gpa, out, try readHostPicks(o, picks, result, true));
+}
+
+pub fn hostPicksAsyncInto(gpa: std.mem.Allocator, out: *std.ArrayList(u32), o: *Ops, picks: Arr, result: ?u32) ![]u32 {
+    return copyPicksInto(gpa, out, try readHostPicks(o, picks, result, false));
+}
+
+/// Allocates a zero-initialized `[rows, cols]` FP32 ring buffer for multi-group streamed MoE accumulation.
+pub fn placedZeros(s: mlx.mlx_stream, rows: c_int, cols: c_int) !Arr {
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    if (mlx.engine.isStream(s)) {
+        const rb = try mlx_pages.ringBuffer(&.{ rows, cols }, .float32, s);
+        out = rb.array;
+        var z = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(z);
+        try mlx.check(mlx.mlx_zeros(&z, &[_]c_int{ rows, cols }, 2, .float32, s));
+        var up = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(up);
+        const written = try mlx_pages.InPlace.adopt(out, .ring).write(&up, z, &.{ 0, 0 }, &.{ rows, cols }, s);
+        _ = mlx.mlx_array_free(out);
+        out = written.array;
+        try written.landed(s);
+    } else {
+        try mlx.check(mlx.mlx_zeros(&out, &[_]c_int{ rows, cols }, 2, .float32, s));
+    }
+    return out;
+}
+
+/// Writes `val` `[rows, cols]` FP32 into `dst.*` in place.
+pub fn landRowsAsync(s: mlx.mlx_stream, dst: *Arr, val: Arr) !void {
+    const sh = mlx.getShape(val);
+    if (mlx.engine.isStream(s)) {
+        const written = blk: {
+            var up = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(up);
+            break :blk try mlx_pages.InPlace.adopt(dst.*, .ring).write(&up, val, &.{ 0, 0 }, &.{ sh[0], sh[1] }, s);
+        };
+        _ = mlx.mlx_array_free(dst.*);
+        dst.* = written.array;
+        try written.landed(s);
+    } else {
+        try mlx.check(mlx.mlx_array_set(dst, val));
+    }
+}
+
+/// Zero-centered `Step5RMSNorm`: `x * rsqrt(mean(x^2) + eps) * (1.0 + w.float())` -> `out_dt`.
+pub fn rmsNorm(o: *Ops, x: Arr, w: Arr, eps: f32, narrow_in: bool, out_dt: mlx.mlx_dtype) !Arr {
+    if (useGpuKernels(o) and step5_norm.rmsApplies(o.s, x, w)) {
+        return o.own(try step5_norm.rms(o.s, x, w, eps, 1.0, narrow_in, out_dt));
+    }
+    var xf = if (narrow_in)
+        try o.cast(try o.cast(x, .bfloat16), .float32)
+    else
+        try o.cast(x, .float32);
+    const mean_sq = try o.reduce(try o.binary(.mul, xf, xf), -1, true, true);
+    const inv = try o.unary(.rsqrt, try o.binary(.add, mean_sq, try o.scalar(eps, .float32)));
+    const wf = try o.binary(.add, try o.cast(w, .float32), try o.scalar(1.0, .float32));
+    xf = try o.binary(.mul, try o.binary(.mul, xf, inv), wf);
+    return o.cast(xf, out_dt);
+}
+
+/// Post-SiLU `clamped_swiglu`: `min(silu(gate.float()), limit) * clamp(up.float(), -limit, limit)` -> BF16.
+pub fn clampedSwiglu(o: *Ops, gate: Arr, up: Arr, limit: f32) !Arr {
+    if (useGpuKernels(o) and step5_norm.clampedSwigluApplies(o.s, gate, up)) {
+        return o.own(try step5_norm.clampedSwiglu(o.s, try o.contiguous(gate), try o.contiguous(up), limit, .bfloat16));
+    }
+    const gf = try o.cast(gate, .float32);
+    const uf = try o.cast(up, .float32);
+    const silu = try o.binary(.mul, gf, try o.unary(.sigmoid, gf));
+    const lim_hi = try o.scalar(limit, .float32);
+    const lim_lo = try o.scalar(-limit, .float32);
+    const act = try o.binary(.min, silu, lim_hi);
+    const bnd = try o.binary(.max, try o.binary(.min, uf, lim_hi), lim_lo);
+    return o.cast(try o.binary(.mul, act, bnd), .bfloat16);
+}
+
+/// Fused dense MLP (`Step5MLP`): `down(clamped_swiglu(gate(x), up(x), limit))` -> `[T, H]` BF16.
+pub fn forwardDenseMlp(o: *Ops, x: Arr, mlp: DenseMlp, limit: f32, at: ?At) !Arr {
+    const g = try linearBf16(o, x, mlp.gate);
+    const u = try linearBf16(o, x, mlp.up);
+    const act = try clampedSwiglu(o, g, u, limit);
+    try At.input(at, .shared_act, act);
+    return linearBf16(o, act, mlp.down);
+}
+
+// ── Layer Forward ────────────────────────────────────────────────────────────────────────────────
+
+pub const PostAttn = struct {
+    residual_mid: Arr,
+    ffn_in: Arr,
+};
+
+/// Pre-attention zero-centered RMSNorm (FP32 residual -> BF16 normed).
+pub fn preAttn(o: *Ops, cfg: *const step5_config.Config, layer: *const Layer, residual_in: Arr, at: ?At) !Arr {
+    const attn_in = try rmsNorm(o, residual_in, layer.input_norm, cfg.rms_norm_eps, false, .bfloat16);
+    try At.input(at, .attn_in, attn_in);
+    return attn_in;
+}
+
+/// Fused FP32 residual add + `post_attention_layernorm` (FP32 residual_mid -> BF16 ffn_in).
+pub fn postAttn(o: *Ops, cfg: *const step5_config.Config, layer: *const Layer, residual_in: Arr, attn_out: Arr, at: ?At) !PostAttn {
+    const eps = cfg.rms_norm_eps;
+    const use_gpu = useGpuKernels(o);
+    var residual_mid: Arr = undefined;
+    var ffn_in: Arr = undefined;
+    if (use_gpu and step5_norm.addRmsApplies(o.s, residual_in, attn_out, null, layer.post_norm)) {
+        const ar = try step5_norm.addRms(
+            o.s,
+            try o.contiguous(residual_in),
+            try o.contiguous(attn_out),
+            null,
+            layer.post_norm,
+            eps,
+            1.0,
+            false,
+            .bfloat16,
+        );
+        residual_mid = try o.own(ar.residual);
+        ffn_in = try o.own(ar.normed);
+    } else {
+        residual_mid = try o.binary(.add, residual_in, try o.cast(attn_out, .float32));
+        ffn_in = try rmsNorm(o, residual_mid, layer.post_norm, eps, false, .bfloat16);
+    }
+    try At.input(at, .ffn_in, ffn_in);
+    return .{ .residual_mid = residual_mid, .ffn_in = ffn_in };
+}
+
+/// Executes one Step-5 decoder layer on FP32 `residual_in [T, H]`, returning FP32 `residual_out [T, H]`.
+pub fn forwardLayer(
+    o: *Ops,
+    gpa: std.mem.Allocator,
+    cfg: *const step5_config.Config,
+    layer: *const Layer,
+    residual_in: Arr,
+    state: *step5_store.LayerState,
+    pos: usize,
+    at: ?At,
+    dbg: ?*LayerDebug,
+) !Arr {
+    const attn_in = try preAttn(o, cfg, layer, residual_in, at);
+    const attn_out = try forwardAttn(o, gpa, cfg, layer, attn_in, state, pos, at, dbg);
+    if (dbg) |d| d.attn_out = try o.cast(attn_out, .float32);
+
+    const mid = try postAttn(o, cfg, layer, residual_in, attn_out, at);
+
+    // 4. Feed-forward (Dense MLP or MoE + Shared Expert) + FP32 residual add.
+    const residual_out = switch (layer.ffn) {
+        .dense => |mlp| blk: {
+            const mlp_out = try forwardDenseMlp(o, mid.ffn_in, mlp, cfg.swigluLimit(layer.idx), at);
+            const mlp_f32 = try o.cast(mlp_out, .float32);
+            if (dbg) |d| d.mlp_out = mlp_f32;
+            break :blk try o.binary(.add, mid.residual_mid, mlp_f32);
+        },
+        .moe => |moe| blk: {
+            const combined = try forwardMoe(o, gpa, cfg, layer.idx, moe, mid.ffn_in, at, dbg);
+            if (dbg) |d| d.mlp_out = combined;
+            break :blk try o.binary(.add, mid.residual_mid, combined);
+        },
+    };
+    if (dbg) |d| d.layer_out = residual_out;
+    return residual_out;
+}
+
+/// Final `model.norm` (`model.py:2199`: narrows FP32 residual to BF16 FIRST!) + `lm_head`.
+pub fn forwardHead(
+    o: *Ops,
+    cfg: *const step5_config.Config,
+    residual: Arr,
+    final_norm: Arr,
+    lm_head: Lin,
+    all_logits: bool,
+    at: ?At,
+) !Arr {
+    return forwardHeadWith(o, cfg, residual, final_norm, lm_head, all_logits, false, false, at);
+}
+
+pub fn forwardHeadWith(
+    o: *Ops,
+    cfg: *const step5_config.Config,
+    residual: Arr,
+    final_norm: Arr,
+    lm_head: Lin,
+    all_logits: bool,
+    hidden_last: bool,
+    lm_head_nax: bool,
+    at: ?At,
+) !Arr {
+    const sh = mlx.getShape(residual);
+    const t = sh[0];
+    const target = if (!all_logits and t > 1 and at == null)
+        try o.slice(residual, 0, t - 1, t)
+    else
+        residual;
+    const normed = try rmsNorm(o, target, final_norm, cfg.rms_norm_eps, true, .bfloat16);
+    try At.input(at, .head_in, normed);
+    const to_head = if (!all_logits and t > 1 and at != null)
+        try o.slice(normed, 0, t - 1, t)
+    else
+        normed;
+    if (hidden_last) return o.cast(to_head, .float32);
+    return linearF32(o, to_head, lm_head, lm_head_nax);
+}
+
+// ── Attention & DSA ──────────────────────────────────────────────────────────────────────────────
+
+pub fn forwardAttn(
+    o: *Ops,
+    gpa: std.mem.Allocator,
+    cfg: *const step5_config.Config,
+    layer: *const Layer,
+    normed: Arr,
+    state: *step5_store.LayerState,
+    pos: usize,
+    at: ?At,
+    dbg: ?*LayerDebug,
+) !Arr {
+    const use_gpu = useGpuKernels(o);
+    const sh = mlx.getShape(normed);
+    const t: usize = @intCast(sh[0]);
+    const hq: usize = cfg.num_attention_heads;
+    const g: usize = cfg.num_attention_groups;
+    const d: usize = cfg.head_dim;
+    const rot_span: usize = cfg.rotarySpan(layer.idx);
+    const half: usize = rot_span / 2;
+    const eps = cfg.rms_norm_eps;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
+    const attn = layer.attn;
+
+    // 1. QKV projection + QK-Norm + BF16 barrier + NeoX partial RoPE -> BF16 `[T, H_q/G, D]`.
+    var q: Arr = undefined;
+    var k: Arr = undefined;
+    var v: Arr = undefined;
+    if (use_gpu) {
+        if (attn.qkv) |qkv_w| {
+            const qkv = try linearBf16(o, normed, .{ .w = qkv_w });
+            const res = try step5_rope.qknormRope(
+                o.s,
+                try o.contiguous(qkv),
+                attn.q_norm,
+                attn.k_norm,
+                layer.attn_inv_freq,
+                ci(pos),
+                ci(hq),
+                ci(g),
+                ci(d),
+                ci(half),
+                eps,
+            );
+            q = try o.own(res.q);
+            k = try o.own(res.k);
+            v = try o.own(res.v);
+        } else {
+            const q_raw = try linearBf16(o, normed, attn.q);
+            var k_raw: Arr = undefined;
+            var v_raw: Arr = undefined;
+            if (attn.kv_packed) |kv_w| {
+                const kv_dim: c_int = ci(g * d);
+                const kv_raw = try linearBf16(o, normed, .{ .w = kv_w });
+                k_raw = try o.slice(kv_raw, 1, 0, kv_dim);
+                v_raw = try o.contiguous(try o.slice(kv_raw, 1, kv_dim, 2 * kv_dim));
+            } else {
+                k_raw = try linearBf16(o, normed, attn.k);
+                v_raw = try linearBf16(o, normed, attn.v);
+            }
+            const pv = [_]c_int{ci(pos)};
+            q = try o.own(try step5_rope.headNormRope(o.s, try o.contiguous(q_raw), attn.q_norm, layer.attn_inv_freq, &pv, false, ci(hq), ci(d), ci(half), eps));
+            k = try o.own(try step5_rope.headNormRope(o.s, try o.contiguous(k_raw), attn.k_norm, layer.attn_inv_freq, &pv, false, ci(g), ci(d), ci(half), eps));
+            v = try o.reshape(v_raw, &.{ ci(t), ci(g), ci(d) });
+        }
+    } else {
+        var q_2d: Arr = undefined;
+        var k_2d: Arr = undefined;
+        var v_2d: Arr = undefined;
+        if (attn.qkv) |qkv_w| {
+            const q_dim: c_int = ci(hq * d);
+            const kv_dim: c_int = ci(g * d);
+            const qkv = try linearBf16(o, normed, .{ .w = qkv_w });
+            q_2d = try o.contiguous(try o.slice(qkv, 1, 0, q_dim));
+            k_2d = try o.contiguous(try o.slice(qkv, 1, q_dim, q_dim + kv_dim));
+            v_2d = try o.contiguous(try o.slice(qkv, 1, q_dim + kv_dim, q_dim + 2 * kv_dim));
+        } else if (attn.kv_packed) |kv_w| {
+            const kv_dim: c_int = ci(g * d);
+            q_2d = try linearBf16(o, normed, attn.q);
+            const kv_raw = try linearBf16(o, normed, .{ .w = kv_w });
+            k_2d = try o.contiguous(try o.slice(kv_raw, 1, 0, kv_dim));
+            v_2d = try o.contiguous(try o.slice(kv_raw, 1, kv_dim, 2 * kv_dim));
+        } else {
+            q_2d = try linearBf16(o, normed, attn.q);
+            k_2d = try linearBf16(o, normed, attn.k);
+            v_2d = try linearBf16(o, normed, attn.v);
+        }
+        const q_raw = try o.reshape(q_2d, &.{ ci(t), ci(hq), ci(d) });
+        const k_raw = try o.reshape(k_2d, &.{ ci(t), ci(g), ci(d) });
+        const v_raw = try o.reshape(v_2d, &.{ ci(t), ci(g), ci(d) });
+        const qn = try rmsNorm3dRef(o, q_raw, attn.q_norm, eps);
+        const kn = try rmsNorm3dRef(o, k_raw, attn.k_norm, eps);
+        q = try neoxRopeRef(o, gpa, qn, layer.attn_inv_freq, pos, rot_span);
+        k = try neoxRopeRef(o, gpa, kn, layer.attn_inv_freq, pos, rot_span);
+        v = v_raw;
+    }
+
+    // 2. Attention core (Sliding ring OR Full / DSA sparse).
+    var attn_out_3d: Arr = undefined;
+    switch (state.*) {
+        .sliding => |*sl| {
+            const window = cfg.sliding_window;
+            if (t == 1) {
+                try sl.append(k, v, o.s);
+                if (use_gpu) {
+                    if (sl.rawQuantKv()) |qkv_q| {
+                        if (step5_attn.appliesQuant(o.s, q, qkv_q)) {
+                            attn_out_3d = try o.own(try step5_attn.slidingRangeQuant(o.s, try o.contiguous(q), qkv_q, 0, -1, 0, 0, scale));
+                        } else {
+                            const kv = try sl.readBf16(o, false);
+                            attn_out_3d = try runSlidingAttn(o, gpa, q, kv.k, kv.v, 0, -1, scale, use_gpu);
+                        }
+                    } else {
+                        const kv = try sl.readBf16(o, false);
+                        attn_out_3d = try runSlidingAttn(o, gpa, q, kv.k, kv.v, 0, -1, scale, use_gpu);
+                    }
+                } else {
+                    const kv = try sl.readBf16(o, false);
+                    attn_out_3d = try runSlidingAttn(o, gpa, q, kv.k, kv.v, 0, -1, scale, use_gpu);
+                }
+            } else if (sl.pos > 0 and sl.pos + t <= window and use_gpu and sl.kv_cfg.isQuant() and
+                step5_attn.quantParamsSupported(o.s, q, sl.hkv, sl.head_dim, sl.kv_cfg.bits, sl.kv_cfg.group_size))
+            {
+                const prev_pos = sl.pos;
+                try sl.append(k, v, o.s);
+                const qkv_q = sl.rawQuantKv().?;
+                attn_out_3d = try o.own(try step5_attn.slidingRangeQuant(o.s, try o.contiguous(q), qkv_q, ci(prev_pos), ci(window), 0, 0, scale));
+            } else {
+                var k_all = k;
+                var v_all = v;
+                var p0: usize = 0;
+                if (sl.pos > 0) {
+                    var po: Ops = .{ .s = o.s };
+                    defer po.deinit();
+                    const prior = try sl.readBf16(&po, true);
+                    const live = sl.liveLen();
+                    const keep = @min(live, window - 1);
+                    const drop = live - keep;
+                    const pk = if (drop > 0) try po.slice(prior.k, 0, ci(drop), ci(live)) else prior.k;
+                    const pv = if (drop > 0) try po.slice(prior.v, 0, ci(drop), ci(live)) else prior.v;
+                    k_all = try o.own(try po.result(try po.concat(&.{ pk, k }, 0)));
+                    v_all = try o.own(try po.result(try po.concat(&.{ pv, v }, 0)));
+                    p0 = keep;
+                }
+                attn_out_3d = try runSlidingAttn(o, gpa, q, k_all, v_all, ci(p0), ci(window), scale, use_gpu);
+                try sl.append(k, v, o.s);
+            }
+        },
+        .dsa => |*dsa| {
+            try dsa.appendKv(k, v, o.s);
+            const dsa_qkv = if (use_gpu) dsa.rawQuantKv() else null;
+            const use_quant_attn = if (dsa_qkv) |qkv_q| step5_attn.appliesQuant(o.s, q, qkv_q) else false;
+            const kv_bf16: step5_store.DsaState.KvPair = if (!use_quant_attn) try dsa.readAllKvBf16(o) else undefined;
+
+            if (cfg.isSparseLayer(layer.idx)) {
+                const idx = attn.indexer orelse return error.Step5MissingIndexer;
+                const sc = cfg.sparse_config;
+                const dp: usize = sc.proxy_dim;
+                const h_idx: usize = sc.num_heads;
+                const hpg_idx: usize = sc.headsPerGroup();
+                const rsize: usize = sc.region_block_size;
+                const topk: usize = sc.topk;
+                const idx_half: usize = if (sc.use_rope) sc.rope_dim / 2 else 0;
+                const idx_inv = layer.idx_inv_freq orelse return error.Step5MissingIndexer;
+
+                // Indexer projections + norm + RoPE (weights rounded to BF16 per kernel.py:1977-1979, 1995).
+                const iq_raw = try linearBf16(o, normed, idx.q);
+                const ik_raw = try linearBf16(o, normed, idx.k);
+                const iz = try linearBf16(o, normed, idx.z);
+
+                var iq: Arr = undefined;
+                var ik: Arr = undefined;
+                if (use_gpu) {
+                    const pv = [_]c_int{ci(pos)};
+                    iq = try o.own(try step5_index.normRope(o.s, try o.contiguous(iq_raw), idx.q_norm, null, idx_inv, &pv, false, ci(h_idx), ci(dp), ci(idx_half), eps, 1.0, false));
+                    ik = try o.own(try step5_index.normRope(o.s, try o.contiguous(ik_raw), idx.k_norm_w, idx.k_norm_b, idx_inv, &pv, false, 1, ci(dp), ci(idx_half), eps, 0.0, true));
+                } else {
+                    iq = try idxNormRopeRef(o, gpa, iq_raw, idx.q_norm, null, idx_inv, pos, h_idx, dp, idx_half, eps, 1.0, false);
+                    ik = try idxNormRopeRef(o, gpa, ik_raw, idx.k_norm_w, idx.k_norm_b, idx_inv, pos, 1, dp, idx_half, eps, 0.0, true);
+                }
+
+                // Append index_k & index_z -> compresses every completed 8-token region into FP8 E4M3fn.
+                try dsa.appendIndex(ik, iz, o.s, use_gpu);
+
+                const n_comp = dsa.completeRegions();
+                if (dbg) |db| if (n_comp > 0) {
+                    const sf = try dsa.readSummariesFp8(o);
+                    db.summary_fp8 = try o.reshape(sf, &.{ ci(n_comp), 1, ci(dp) });
+                };
+
+                // Indexer head weights: linear(normed, sparse_indexer_w.to(bf16)).float() * (hpg_idx ** -0.5).
+                const iw_bf = idx.w_bf16 orelse try o.cast(idx.w, .bfloat16);
+                const w_lin = try o.cast(try o.binary(.mm, normed, try o.transpose(iw_bf, &.{ 1, 0 })), .float32);
+                const w_scale = try o.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(hpg_idx))), .float32);
+                const weights = try o.contiguous(try o.binary(.mul, w_lin, w_scale));
+
+                // Score completed regions & select per-group top-k + force-append current region.
+                // Span wide prefills (`t > dsa_score_span`) so `[G * span, n_comp]` score scratch stays <= 64 MiB.
+                const dsa_score_span = dsaScoreSpan(g, n_comp);
+                if (use_gpu and dbg == null and t > dsa_score_span) {
+                    const sf_opt: ?Arr = if (n_comp > 0) try o.contiguous(try dsa.readSummariesFp8(o)) else null;
+                    const n_spans = (t + dsa_score_span - 1) / dsa_score_span;
+                    const parts = try gpa.alloc(Arr, n_spans);
+                    defer gpa.free(parts);
+                    var q0: usize = 0;
+                    var si: usize = 0;
+                    while (q0 < t) : ({
+                        q0 += dsa_score_span;
+                        si += 1;
+                    }) {
+                        const q1 = @min(t, q0 + dsa_score_span);
+                        const span = q1 - q0;
+                        var so: Ops = .{ .s = o.s };
+                        defer so.deinit();
+                        const pv = [_]c_int{ci(pos + q0)};
+                        const q_s = try so.slice(q, 0, ci(q0), ci(q1));
+                        const iq_s = try so.slice(iq, 0, ci(q0), ci(q1));
+                        const w_s = try so.slice(weights, 0, ci(q0), ci(q1));
+                        const scores = if (sf_opt) |sf|
+                            try so.own(try step5_index.scoreRegions(
+                                so.s,
+                                try so.contiguous(iq_s),
+                                sf,
+                                try so.contiguous(w_s),
+                                &pv,
+                                false,
+                                ci(g),
+                                ci(hpg_idx),
+                                ci(dp),
+                                ci(rsize),
+                            ))
+                        else
+                            try so.zeros(&.{ ci(g * span), 1 }, .float32);
+                        const sel = try step5_index.selectRegions(
+                            so.s,
+                            scores,
+                            &pv,
+                            false,
+                            ci(span),
+                            ci(g),
+                            ci(rsize),
+                            ci(n_comp),
+                            ci(topk),
+                        );
+                        const pr = try so.own(sel.packed_regions);
+                        const cnt = try so.own(sel.counts);
+                        const part = if (use_quant_attn)
+                            try so.own(try step5_attn.sparseRegionsQuant(
+                                so.s,
+                                try so.contiguous(q_s),
+                                dsa_qkv.?,
+                                try so.contiguous(pr),
+                                try so.contiguous(cnt),
+                                ci(rsize),
+                                scale,
+                            ))
+                        else
+                            try runSparseAttn(&so, gpa, q_s, kv_bf16.k, kv_bf16.v, pr, cnt, ci(rsize), scale, true);
+                        parts[si] = try o.own(try so.result(part));
+                    }
+                    attn_out_3d = try o.concat(parts[0..si], 0);
+                } else {
+                    var packed_regions: Arr = undefined;
+                    var counts: Arr = undefined;
+                    if (use_gpu) {
+                        const pv = [_]c_int{ci(pos)};
+                        const scores = if (n_comp > 0) blk: {
+                            const sf = try dsa.readSummariesFp8(o);
+                            break :blk try o.own(try step5_index.scoreRegions(
+                                o.s,
+                                try o.contiguous(iq),
+                                try o.contiguous(sf),
+                                weights,
+                                &pv,
+                                false,
+                                ci(g),
+                                ci(hpg_idx),
+                                ci(dp),
+                                ci(rsize),
+                            ));
+                        } else try o.zeros(&.{ ci(g * t), 1 }, .float32);
+                        const sel = try step5_index.selectRegions(
+                            o.s,
+                            scores,
+                            &pv,
+                            false,
+                            ci(t),
+                            ci(g),
+                            ci(rsize),
+                            ci(n_comp),
+                            ci(topk),
+                        );
+                        packed_regions = try o.own(sel.packed_regions);
+                        counts = try o.own(sel.counts);
+                    } else {
+                        const sel = try dsaSelectRef(o, gpa, iq, if (n_comp > 0) try dsa.readSummariesFp8(o) else null, weights, pos, t, g, hpg_idx, dp, rsize, n_comp, topk);
+                        packed_regions = sel.packed_regions;
+                        counts = sel.counts;
+                    }
+
+                    if (dbg) |db| {
+                        db.topk_regions = try unpackLogicalRegions(o, gpa, packed_regions, g, t, topk + 1);
+                    }
+
+                    attn_out_3d = if (use_quant_attn)
+                        try o.own(try step5_attn.sparseRegionsQuant(
+                            o.s,
+                            try o.contiguous(q),
+                            dsa_qkv.?,
+                            try o.contiguous(packed_regions),
+                            try o.contiguous(counts),
+                            ci(rsize),
+                            scale,
+                        ))
+                    else
+                        try runSparseAttn(o, gpa, q, kv_bf16.k, kv_bf16.v, packed_regions, counts, ci(rsize), scale, use_gpu);
+                }
+            } else {
+                // Non-sparse full causal attention.
+                attn_out_3d = if (use_quant_attn)
+                    try o.own(try step5_attn.slidingRangeQuant(o.s, try o.contiguous(q), dsa_qkv.?, ci(pos), 0, 0, 0, scale))
+                else
+                    try runSlidingAttn(o, gpa, q, kv_bf16.k, kv_bf16.v, ci(pos), 0, scale, use_gpu);
+            }
+        },
+    }
+
+    // 3. Pre-`o_proj` per-head sigmoid gate (`use_head_wise_attn_gate`).
+    var o_in: Arr = undefined;
+    if (cfg.use_head_wise_attn_gate) {
+        const g_lin = attn.g orelse return error.Step5MissingHeadGate;
+        const g_logits = try linearBf16(o, normed, g_lin);
+        if (use_gpu and step5_norm.headGateApplies(o.s, attn_out_3d, g_logits)) {
+            o_in = try o.own(try step5_norm.headGate(o.s, try o.contiguous(attn_out_3d), try o.contiguous(g_logits)));
+        } else {
+            const gate = try o.reshape(try o.cast(try o.unary(.sigmoid, try o.cast(g_logits, .float32)), .bfloat16), &.{ ci(t), ci(hq), 1 });
+            o_in = try o.reshape(try o.binary(.mul, attn_out_3d, gate), &.{ ci(t), ci(hq * d) });
+        }
+    } else {
+        o_in = try o.reshape(attn_out_3d, &.{ ci(t), ci(hq * d) });
+    }
+
+    try At.input(at, .o_in, o_in);
+    return linearBf16(o, o_in, attn.o);
+}
+
+/// Joined single-token decode attention for `N` concurrent requests (`1 <= N <= joinedRowsMax()`):
+/// batches QKV, per-row RoPE, indexer projections, head gate, and `o_proj` across all `N` rows while
+/// running each request's independent KV append and attention core.
+pub fn forwardAttnJoined(
+    o: *Ops,
+    gpa: std.mem.Allocator,
+    cfg: *const step5_config.Config,
+    layer: *const Layer,
+    normed: Arr,
+    states: []*step5_store.LayerState,
+    positions: []const c_int,
+) !Arr {
+    const use_gpu = useGpuKernels(o);
+    const n = states.len;
+    const hq: usize = cfg.num_attention_heads;
+    const g: usize = cfg.num_attention_groups;
+    const d: usize = cfg.head_dim;
+    const rot_span: usize = cfg.rotarySpan(layer.idx);
+    const half: usize = rot_span / 2;
+    const eps = cfg.rms_norm_eps;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
+    const attn = layer.attn;
+
+    // 1. Batched QKV projection + QK-Norm + per-row NeoX RoPE across all `N` decode rows.
+    var q: Arr = undefined;
+    var k: Arr = undefined;
+    var v: Arr = undefined;
+    if (use_gpu) {
+        if (attn.qkv) |qkv_w| {
+            const qkv = try linearBf16(o, normed, .{ .w = qkv_w });
+            const res = try step5_rope.qknormRopePerRow(
+                o.s,
+                try o.contiguous(qkv),
+                attn.q_norm,
+                attn.k_norm,
+                layer.attn_inv_freq,
+                positions,
+                ci(hq),
+                ci(g),
+                ci(d),
+                ci(half),
+                eps,
+            );
+            q = try o.own(res.q);
+            k = try o.own(res.k);
+            v = try o.own(res.v);
+        } else {
+            const q_raw = try linearBf16(o, normed, attn.q);
+            var k_raw: Arr = undefined;
+            var v_raw: Arr = undefined;
+            if (attn.kv_packed) |kv_w| {
+                const kv_dim: c_int = ci(g * d);
+                const kv_raw = try linearBf16(o, normed, .{ .w = kv_w });
+                k_raw = try o.slice(kv_raw, 1, 0, kv_dim);
+                v_raw = try o.contiguous(try o.slice(kv_raw, 1, kv_dim, 2 * kv_dim));
+            } else {
+                k_raw = try linearBf16(o, normed, attn.k);
+                v_raw = try linearBf16(o, normed, attn.v);
+            }
+            q = try o.own(try step5_rope.headNormRope(o.s, try o.contiguous(q_raw), attn.q_norm, layer.attn_inv_freq, positions, true, ci(hq), ci(d), ci(half), eps));
+            k = try o.own(try step5_rope.headNormRope(o.s, try o.contiguous(k_raw), attn.k_norm, layer.attn_inv_freq, positions, true, ci(g), ci(d), ci(half), eps));
+            v = try o.reshape(v_raw, &.{ ci(n), ci(g), ci(d) });
+        }
+    } else {
+        var q_2d: Arr = undefined;
+        var k_2d: Arr = undefined;
+        var v_2d: Arr = undefined;
+        if (attn.qkv) |qkv_w| {
+            const q_dim: c_int = ci(hq * d);
+            const kv_dim: c_int = ci(g * d);
+            const qkv = try linearBf16(o, normed, .{ .w = qkv_w });
+            q_2d = try o.contiguous(try o.slice(qkv, 1, 0, q_dim));
+            k_2d = try o.contiguous(try o.slice(qkv, 1, q_dim, q_dim + kv_dim));
+            v_2d = try o.contiguous(try o.slice(qkv, 1, q_dim + kv_dim, q_dim + 2 * kv_dim));
+        } else if (attn.kv_packed) |kv_w| {
+            const kv_dim: c_int = ci(g * d);
+            q_2d = try linearBf16(o, normed, attn.q);
+            const kv_raw = try linearBf16(o, normed, .{ .w = kv_w });
+            k_2d = try o.contiguous(try o.slice(kv_raw, 1, 0, kv_dim));
+            v_2d = try o.contiguous(try o.slice(kv_raw, 1, kv_dim, 2 * kv_dim));
+        } else {
+            q_2d = try linearBf16(o, normed, attn.q);
+            k_2d = try linearBf16(o, normed, attn.k);
+            v_2d = try linearBf16(o, normed, attn.v);
+        }
+        const q_raw = try o.reshape(q_2d, &.{ ci(n), ci(hq), ci(d) });
+        const k_raw = try o.reshape(k_2d, &.{ ci(n), ci(g), ci(d) });
+        const v_raw = try o.reshape(v_2d, &.{ ci(n), ci(g), ci(d) });
+        const qn = try rmsNorm3dRef(o, q_raw, attn.q_norm, eps);
+        const kn = try rmsNorm3dRef(o, k_raw, attn.k_norm, eps);
+        var q_parts: [16]Arr = undefined;
+        var k_parts: [16]Arr = undefined;
+        for (0..n) |i| {
+            const ri: c_int = @intCast(i);
+            q_parts[i] = try neoxRopeRef(o, gpa, try o.slice(qn, 0, ri, ri + 1), layer.attn_inv_freq, @intCast(positions[i]), rot_span);
+            k_parts[i] = try neoxRopeRef(o, gpa, try o.slice(kn, 0, ri, ri + 1), layer.attn_inv_freq, @intCast(positions[i]), rot_span);
+        }
+        q = if (n == 1) q_parts[0] else try o.concat(q_parts[0..n], 0);
+        k = if (n == 1) k_parts[0] else try o.concat(k_parts[0..n], 0);
+        v = v_raw;
+    }
+
+    // Hoist batched sparse indexer projections across all `N` rows when this is a sparse layer.
+    var iq_all: ?Arr = null;
+    var ik_all: ?Arr = null;
+    var iz_all: ?Arr = null;
+    var iw_all: ?Arr = null;
+    if (cfg.isSparseLayer(layer.idx)) {
+        const idx = attn.indexer orelse return error.Step5MissingIndexer;
+        const sc = cfg.sparse_config;
+        const dp: usize = sc.proxy_dim;
+        const h_idx: usize = sc.num_heads;
+        const hpg_idx: usize = sc.headsPerGroup();
+        const idx_half: usize = if (sc.use_rope) sc.rope_dim / 2 else 0;
+        const idx_inv = layer.idx_inv_freq orelse return error.Step5MissingIndexer;
+
+        const iq_raw = try linearBf16(o, normed, idx.q);
+        const ik_raw = try linearBf16(o, normed, idx.k);
+        iz_all = try linearBf16(o, normed, idx.z);
+        if (use_gpu) {
+            iq_all = try o.own(try step5_index.normRope(o.s, try o.contiguous(iq_raw), idx.q_norm, null, idx_inv, positions, true, ci(h_idx), ci(dp), ci(idx_half), eps, 1.0, false));
+            ik_all = try o.own(try step5_index.normRope(o.s, try o.contiguous(ik_raw), idx.k_norm_w, idx.k_norm_b, idx_inv, positions, true, 1, ci(dp), ci(idx_half), eps, 0.0, true));
+        } else {
+            var iq_p: [16]Arr = undefined;
+            var ik_p: [16]Arr = undefined;
+            for (0..n) |i| {
+                const ri: c_int = @intCast(i);
+                iq_p[i] = try idxNormRopeRef(o, gpa, try o.slice(iq_raw, 0, ri, ri + 1), idx.q_norm, null, idx_inv, @intCast(positions[i]), h_idx, dp, idx_half, eps, 1.0, false);
+                ik_p[i] = try idxNormRopeRef(o, gpa, try o.slice(ik_raw, 0, ri, ri + 1), idx.k_norm_w, idx.k_norm_b, idx_inv, @intCast(positions[i]), 1, dp, idx_half, eps, 0.0, true);
+            }
+            iq_all = if (n == 1) iq_p[0] else try o.concat(iq_p[0..n], 0);
+            ik_all = if (n == 1) ik_p[0] else try o.concat(ik_p[0..n], 0);
+        }
+        const iw_bf = idx.w_bf16 orelse try o.cast(idx.w, .bfloat16);
+        const w_lin = try o.cast(try o.binary(.mm, normed, try o.transpose(iw_bf, &.{ 1, 0 })), .float32);
+        const w_scale = try o.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(hpg_idx))), .float32);
+        iw_all = try o.contiguous(try o.binary(.mul, w_lin, w_scale));
+    }
+
+    // 2. Per-request KV append and attention core (`T = 1` per request).
+    var row_outs: [16]Arr = undefined;
+    for (states, positions, 0..) |st, pos_i, i| {
+        const ri: c_int = @intCast(i);
+        var ro: Ops = .{ .s = o.s };
+        defer ro.deinit();
+        const qi = try ro.slice(q, 0, ri, ri + 1);
+        const ki = try ro.slice(k, 0, ri, ri + 1);
+        const vi = try ro.slice(v, 0, ri, ri + 1);
+        const out_i: Arr = switch (st.*) {
+            .sliding => |*sl| blk: {
+                try sl.append(ki, vi, ro.s);
+                if (use_gpu) {
+                    if (sl.rawQuantKv()) |qkv_q| {
+                        if (step5_attn.appliesQuant(ro.s, qi, qkv_q)) {
+                            break :blk try ro.own(try step5_attn.slidingRangeQuant(ro.s, try ro.contiguous(qi), qkv_q, 0, -1, 0, 0, scale));
+                        }
+                    }
+                }
+                const kv = try sl.readBf16(&ro, false);
+                break :blk try runSlidingAttn(&ro, gpa, qi, kv.k, kv.v, 0, -1, scale, use_gpu);
+            },
+            .dsa => |*dsa| blk: {
+                try dsa.appendKv(ki, vi, ro.s);
+                const dsa_qkv = if (use_gpu) dsa.rawQuantKv() else null;
+                const use_quant_attn = if (dsa_qkv) |qkv_q| step5_attn.appliesQuant(ro.s, qi, qkv_q) else false;
+                const kv_bf16: step5_store.DsaState.KvPair = if (!use_quant_attn) try dsa.readAllKvBf16(&ro) else undefined;
+                if (cfg.isSparseLayer(layer.idx)) {
+                    const sc = cfg.sparse_config;
+                    const dp: usize = sc.proxy_dim;
+                    const hpg_idx: usize = sc.headsPerGroup();
+                    const rsize: usize = sc.region_block_size;
+                    const topk: usize = sc.topk;
+                    const iq_i = try ro.slice(iq_all.?, 0, ri, ri + 1);
+                    const ik_i = try ro.slice(ik_all.?, 0, ri, ri + 1);
+                    const iz_i = try ro.slice(iz_all.?, 0, ri, ri + 1);
+                    const iw_i = try ro.slice(iw_all.?, 0, ri, ri + 1);
+                    try dsa.appendIndex(ik_i, iz_i, ro.s, use_gpu);
+                    const n_comp = dsa.completeRegions();
+                    var packed_regions: Arr = undefined;
+                    var counts: Arr = undefined;
+                    if (use_gpu) {
+                        const pv = [_]c_int{pos_i};
+                        const scores = if (n_comp > 0) sc_blk: {
+                            const sf = try dsa.readSummariesFp8(&ro);
+                            break :sc_blk try ro.own(try step5_index.scoreRegions(
+                                ro.s,
+                                try ro.contiguous(iq_i),
+                                try ro.contiguous(sf),
+                                try ro.contiguous(iw_i),
+                                &pv,
+                                false,
+                                ci(g),
+                                ci(hpg_idx),
+                                ci(dp),
+                                ci(rsize),
+                            ));
+                        } else try ro.zeros(&.{ ci(g), 1 }, .float32);
+                        const sel = try step5_index.selectRegions(
+                            ro.s,
+                            scores,
+                            &pv,
+                            false,
+                            1,
+                            ci(g),
+                            ci(rsize),
+                            ci(n_comp),
+                            ci(topk),
+                        );
+                        packed_regions = try ro.own(sel.packed_regions);
+                        counts = try ro.own(sel.counts);
+                    } else {
+                        const sel = try dsaSelectRef(&ro, gpa, iq_i, if (n_comp > 0) try dsa.readSummariesFp8(&ro) else null, iw_i, @intCast(pos_i), 1, g, hpg_idx, dp, rsize, n_comp, topk);
+                        packed_regions = sel.packed_regions;
+                        counts = sel.counts;
+                    }
+                    break :blk if (use_quant_attn)
+                        try ro.own(try step5_attn.sparseRegionsQuant(
+                            ro.s,
+                            try ro.contiguous(qi),
+                            dsa_qkv.?,
+                            try ro.contiguous(packed_regions),
+                            try ro.contiguous(counts),
+                            ci(rsize),
+                            scale,
+                        ))
+                    else
+                        try runSparseAttn(&ro, gpa, qi, kv_bf16.k, kv_bf16.v, packed_regions, counts, ci(rsize), scale, use_gpu);
+                } else {
+                    break :blk if (use_quant_attn)
+                        try ro.own(try step5_attn.slidingRangeQuant(ro.s, try ro.contiguous(qi), dsa_qkv.?, pos_i, 0, 0, 0, scale))
+                    else
+                        try runSlidingAttn(&ro, gpa, qi, kv_bf16.k, kv_bf16.v, pos_i, 0, scale, use_gpu);
+                }
+            },
+        };
+        row_outs[i] = try o.own(try ro.result(out_i));
+    }
+    const attn_out_3d = if (n == 1) row_outs[0] else try o.concat(row_outs[0..n], 0);
+
+    // 3. Batched pre-`o_proj` per-head sigmoid gate + `o_proj`.
+    var o_in: Arr = undefined;
+    if (cfg.use_head_wise_attn_gate) {
+        const g_lin = attn.g orelse return error.Step5MissingHeadGate;
+        const g_logits = try linearBf16(o, normed, g_lin);
+        if (use_gpu and step5_norm.headGateApplies(o.s, attn_out_3d, g_logits)) {
+            o_in = try o.own(try step5_norm.headGate(o.s, try o.contiguous(attn_out_3d), try o.contiguous(g_logits)));
+        } else {
+            const gate = try o.reshape(try o.cast(try o.unary(.sigmoid, try o.cast(g_logits, .float32)), .bfloat16), &.{ ci(n), ci(hq), 1 });
+            o_in = try o.reshape(try o.binary(.mul, attn_out_3d, gate), &.{ ci(n), ci(hq * d) });
+        }
+    } else {
+        o_in = try o.reshape(attn_out_3d, &.{ ci(n), ci(hq * d) });
+    }
+    return linearBf16(o, o_in, attn.o);
+}
+
+fn runSlidingAttn(o: *Ops, gpa: std.mem.Allocator, q: Arr, k: Arr, v: Arr, p0: c_int, window: c_int, scale: f32, use_gpu: bool) !Arr {
+    if (use_gpu and step5_attn.applies(o.s, q, k, v)) {
+        return o.own(try step5_attn.slidingRange(o.s, try o.contiguous(q), try o.contiguous(k), try o.contiguous(v), p0, window, scale));
+    }
+    return slidingAttnRef(o, gpa, q, k, v, p0, window, scale);
+}
+
+fn runSparseAttn(o: *Ops, gpa: std.mem.Allocator, q: Arr, k: Arr, v: Arr, packed_regions: Arr, counts: Arr, rsize: c_int, scale: f32, use_gpu: bool) !Arr {
+    if (use_gpu and step5_attn.applies(o.s, q, k, v)) {
+        return o.own(try step5_attn.sparseRegions(
+            o.s,
+            try o.contiguous(q),
+            try o.contiguous(k),
+            try o.contiguous(v),
+            try o.contiguous(packed_regions),
+            try o.contiguous(counts),
+            rsize,
+            scale,
+        ));
+    }
+    return sparseAttnRef(o, gpa, q, k, v, packed_regions, counts, @intCast(rsize), scale);
+}
+
+// ── MoE Forward ──────────────────────────────────────────────────────────────────────────────────
+
+/// Computes FP32 router top-k picks and weights, with optional cache-bias penalty and resident slot map.
+pub fn routeLayer(
+    o: *Ops,
+    gpa: std.mem.Allocator,
+    cfg: *const step5_config.Config,
+    moe: Moe,
+    ffn_in: Arr,
+    penalty: ?Arr,
+    slot_map: ?Arr,
+) !Routed {
+    const use_gpu = useGpuKernels(o);
+    const e_num: usize = cfg.moe_num_experts;
+    const top_k: usize = cfg.moe_top_k;
+
+    const logits = try o.binary(.mm, try o.cast(ffn_in, .float32), try o.transpose(try o.cast(moe.gate, .float32), &.{ 1, 0 }));
+    const base_bias = moe.router_bias orelse try o.zeros(&.{ci(e_num)}, .float32);
+    const bias = if (penalty) |p| try o.binary(.add, base_bias, p) else base_bias;
+
+    if (use_gpu and step5_route.applies(o.s, logits, bias, ci(top_k))) {
+        const picked = try step5_route.pick(
+            o.s,
+            try o.contiguous(logits),
+            try o.contiguous(bias),
+            ci(top_k),
+            cfg.norm_expert_weight,
+            cfg.moe_router_scaling_factor,
+            slot_map,
+        );
+        const picks = o.own(picked.picks) catch |e| {
+            _ = mlx.mlx_array_free(picked.weights);
+            if (picked.slots) |sl| _ = mlx.mlx_array_free(sl);
+            return e;
+        };
+        const weights = o.own(picked.weights) catch |e| {
+            if (picked.slots) |sl| _ = mlx.mlx_array_free(sl);
+            return e;
+        };
+        const slots = if (picked.slots) |sl| try o.own(sl) else null;
+        return .{ .picks = picks, .weights = weights, .slots = slots };
+    }
+    const picked = try routeRef(o, gpa, logits, bias, top_k, cfg.norm_expert_weight, cfg.moe_router_scaling_factor);
+    if (slot_map) |sm| {
+        const flat = try o.reshape(picked.picks, &.{@intCast(mlx.mlx_array_size(picked.picks))});
+        const mapped = try o.reshape(try o.cast(try o.take(sm, flat, 0), .uint32), mlx.getShape(picked.picks));
+        return .{ .picks = picked.picks, .weights = picked.weights, .slots = mapped };
+    }
+    return .{ .picks = picked.picks, .weights = picked.weights, .slots = null };
+}
+
+/// Runs routed BF16 expert banks (`[S, I, H]`, `[S, I, H]`, `[S, H, I]`) over host slot ids `slot_ids [T * top_k]`,
+/// returning `[T, H]` in `out_dt`.
+pub fn forwardBf16Banks(
+    o: *Ops,
+    gpa: std.mem.Allocator,
+    ffn_in: Arr,
+    slot_ids: []const u32,
+    weights_arr: Arr,
+    gate_bank: Arr,
+    up_bank: Arr,
+    down_bank: Arr,
+    top_k: usize,
+    limit: f32,
+    out_dt: mlx.mlx_dtype,
+    at: ?At,
+) !Arr {
+    const use_gpu = useGpuKernels(o);
+    const sh = mlx.getShape(ffn_in);
+    const t: usize = @intCast(sh[0]);
+    const h: usize = @intCast(sh[1]);
+    const p_len = t * top_k;
+    if (use_gpu) {
+        const pl = try step5_expert_mv.planMoe(gpa, slot_ids, t, top_k);
+        defer pl.deinit();
+        const ffn_c = try o.contiguous(ffn_in);
+        const act = try o.own(try step5_expert_mv.gateUpSwiglu(
+            o.s,
+            gate_bank,
+            up_bank,
+            ffn_c,
+            pl.upPlan(),
+            ci(p_len),
+            limit,
+        ));
+        if (at) |a| try a.tap.expert_act(a.tap.ctx, a.layer, act, pl.experts_sorted);
+        const slot_out = try o.own(try step5_expert_mv.product(
+            o.s,
+            down_bank,
+            act,
+            pl.downPlan(),
+            ci(p_len),
+            .bfloat16,
+        ));
+        return o.own(try step5_expert_mv.topkGather(o.s, slot_out, try o.contiguous(weights_arr), out_dt));
+    }
+    const tmp_moe: Moe = .{
+        .gate = gate_bank,
+        .gate_proj = gate_bank,
+        .up_proj = up_bank,
+        .down_proj = down_bank,
+        .share = undefined,
+    };
+    const out = try moeRef(o, gpa, tmp_moe, ffn_in, slot_ids, weights_arr, t, h, top_k, limit, at);
+    return if (out_dt == .bfloat16) out else o.cast(out, out_dt);
+}
+
+/// Runs `share_expert` alone (`[T, H]` BF16) so streamed STQ can launch it on GPU ahead of SSD fills.
+pub fn forwardShared(
+    o: *Ops,
+    cfg: *const step5_config.Config,
+    layer_idx: usize,
+    moe: Moe,
+    ffn_in: Arr,
+    at: ?At,
+) !Arr {
+    return forwardDenseMlp(o, ffn_in, moe.share, cfg.swigluLimitShared(layer_idx), at);
+}
+
+fn forwardMoe(
+    o: *Ops,
+    gpa: std.mem.Allocator,
+    cfg: *const step5_config.Config,
+    layer_idx: usize,
+    moe: Moe,
+    ffn_in: Arr,
+    at: ?At,
+    dbg: ?*LayerDebug,
+) !Arr {
+    const e_num: usize = cfg.moe_num_experts;
+    const top_k: usize = cfg.moe_top_k;
+    const limit = cfg.swigluLimit(layer_idx);
+
+    const routed = try routeLayer(o, gpa, cfg, moe, ffn_in, null, null);
+    if (dbg) |d| {
+        d.router_ids = routed.picks;
+        d.router_weights = routed.weights;
+    }
+
+    const ids_host = try hostPicks(gpa, o, routed.picks, @intCast(e_num));
+    defer gpa.free(ids_host);
+    if (at) |a| try a.tap.routes(a.tap.ctx, a.layer, ids_host, routed.weights);
+
+    const moe_out = try forwardBf16Banks(
+        o,
+        gpa,
+        ffn_in,
+        ids_host,
+        routed.weights,
+        moe.gate_proj,
+        moe.up_proj,
+        moe.down_proj,
+        top_k,
+        limit,
+        .bfloat16,
+        at,
+    );
+    const shared_out = try forwardShared(o, cfg, layer_idx, moe, ffn_in, at);
+    return o.binary(.add, try o.cast(moe_out, .float32), try o.cast(shared_out, .float32));
+}
+
+// ── CPU / Reference Fallbacks (`!useGpuKernels`) ─────────────────────────────────────────────────
+
+fn rmsNorm3dRef(o: *Ops, x: Arr, w: Arr, eps: f32) !Arr {
+    const xf = try o.cast(x, .float32);
+    const mean_sq = try o.reduce(try o.binary(.mul, xf, xf), -1, true, true);
+    const inv = try o.unary(.rsqrt, try o.binary(.add, mean_sq, try o.scalar(eps, .float32)));
+    const wf = try o.binary(.add, try o.cast(w, .float32), try o.scalar(1.0, .float32));
+    return o.cast(try o.binary(.mul, try o.binary(.mul, xf, inv), wf), .bfloat16);
+}
+
+fn neoxRopeRef(o: *Ops, gpa: std.mem.Allocator, x: Arr, inv_freq: Arr, pos0: usize, rot_span: usize) !Arr {
+    const sh = mlx.getShape(x);
+    const t: usize = @intCast(sh[0]);
+    const d: usize = @intCast(sh[2]);
+    const half = rot_span / 2;
+    if (half == 0) return x;
+
+    const inv_c = try o.contiguous(try o.cast(inv_freq, .float32));
+    try mlx.check(mlx.mlx_array_eval(inv_c));
+    const inv_d = (mlx.mlx_array_data_float32(inv_c) orelse return error.HostRead)[0..half];
+
+    const cos_host = try gpa.alloc(f32, t * half);
+    defer gpa.free(cos_host);
+    const sin_host = try gpa.alloc(f32, t * half);
+    defer gpa.free(sin_host);
+    for (0..t) |ti| {
+        const p: f32 = @floatFromInt(pos0 + ti);
+        for (0..half) |i| {
+            const ang = p * inv_d[i];
+            cos_host[ti * half + i] = bf16Round(@cos(ang));
+            sin_host[ti * half + i] = bf16Round(@sin(ang));
+        }
+    }
+    const cos_a = try o.own(try mlx.newData(cos_host.ptr, &.{ ci(t), 1, ci(half) }, .float32));
+    const sin_a = try o.own(try mlx.newData(sin_host.ptr, &.{ ci(t), 1, ci(half) }, .float32));
+
+    const xf = try o.cast(x, .float32);
+    const x0 = try o.slice(xf, 2, 0, ci(half));
+    const x1 = try o.slice(xf, 2, ci(half), ci(rot_span));
+    const r0 = try o.cast(try o.binary(.sub, try o.binary(.mul, x0, cos_a), try o.binary(.mul, x1, sin_a)), .bfloat16);
+    const r1 = try o.cast(try o.binary(.add, try o.binary(.mul, x0, sin_a), try o.binary(.mul, x1, cos_a)), .bfloat16);
+    if (rot_span == d) return o.concat(&.{ r0, r1 }, 2);
+    const tail = try o.slice(x, 2, ci(rot_span), ci(d));
+    return o.concat(&.{ r0, r1, tail }, 2);
+}
+
+fn idxNormRopeRef(
+    o: *Ops,
+    gpa: std.mem.Allocator,
+    x: Arr,
+    w: Arr,
+    b: ?Arr,
+    inv_freq: Arr,
+    pos0: usize,
+    nh: usize,
+    d: usize,
+    half: usize,
+    eps: f32,
+    w_bias: f32,
+    subtract_mean: bool,
+) !Arr {
+    const sh = mlx.getShape(x);
+    const t: usize = @intCast(sh[0]);
+    const x3 = try o.cast(try o.reshape(x, &.{ ci(t), ci(nh), ci(d) }), .float32);
+    const centered = if (subtract_mean) blk: {
+        const mean = try o.reduce(x3, -1, true, true);
+        break :blk try o.binary(.sub, x3, mean);
+    } else x3;
+    const var_v = try o.reduce(try o.binary(.mul, centered, centered), -1, true, true);
+    const inv = try o.unary(.rsqrt, try o.binary(.add, var_v, try o.scalar(eps, .float32)));
+    // Round weight/bias through BF16 per kernel.py:1977-1979.
+    const wf_bf = try o.cast(try o.cast(w, .bfloat16), .float32);
+    const scale_w = if (w_bias != 0.0) try o.binary(.add, wf_bf, try o.scalar(w_bias, .float32)) else wf_bf;
+    var y = try o.binary(.mul, try o.binary(.mul, centered, inv), scale_w);
+    if (b) |bias_arr| {
+        const bf_bf = try o.cast(try o.cast(bias_arr, .bfloat16), .float32);
+        y = try o.binary(.add, y, bf_bf);
+    }
+    const y_bf = try o.cast(y, .bfloat16);
+    const rot = try neoxRopeRef(o, gpa, y_bf, inv_freq, pos0, half * 2);
+    return o.reshape(rot, &.{ ci(t), ci(nh * d) });
+}
+
+fn dsaSelectRef(
+    o: *Ops,
+    gpa: std.mem.Allocator,
+    iq: Arr,
+    summary_fp8: ?Arr,
+    weights: Arr,
+    pos0: usize,
+    t: usize,
+    g: usize,
+    hpg: usize,
+    dp: usize,
+    rsize: usize,
+    n_comp: usize,
+    topk: usize,
+) !step5_index.SelectedRegions {
+    const rows = g * t;
+    const stride = topk + 1;
+    const packed_host = try gpa.alloc(i32, rows * stride);
+    defer gpa.free(packed_host);
+    @memset(packed_host, -1);
+    const counts_host = try gpa.alloc(i32, rows);
+    defer gpa.free(counts_host);
+
+    var q_e4: []f32 = &.{};
+    defer if (q_e4.len > 0) gpa.free(q_e4);
+    var s_f32: []f32 = &.{};
+    defer if (s_f32.len > 0) gpa.free(s_f32);
+    var w_host: []const f32 = &.{};
+
+    if (n_comp > 0) {
+        const qf = try o.contiguous(try o.cast(iq, .float32));
+        const wf = try o.contiguous(weights);
+        const sf = try o.contiguous(summary_fp8.?);
+        try mlx.check(mlx.mlx_array_eval(qf));
+        try mlx.check(mlx.mlx_array_eval(wf));
+        try mlx.check(mlx.mlx_array_eval(sf));
+        const qd = (mlx.mlx_array_data_float32(qf) orelse return error.HostRead)[0 .. t * g * hpg * dp];
+        const sd = (mlx.mlx_array_data_uint8(sf) orelse return error.HostRead)[0 .. n_comp * dp];
+        w_host = (mlx.mlx_array_data_float32(wf) orelse return error.HostRead)[0 .. t * g * hpg];
+
+        q_e4 = try gpa.alloc(f32, qd.len);
+        for (qd, q_e4) |qv, *dst| dst.* = step5_index.hostE4m3ToF32(step5_index.hostF32ToE4m3(qv));
+        s_f32 = try gpa.alloc(f32, sd.len);
+        for (sd, s_f32) |sv, *dst| dst.* = step5_index.hostE4m3ToF32(sv);
+    }
+
+    const ScoreItem = struct { score: f32, reg: usize };
+    const items = try gpa.alloc(ScoreItem, @max(n_comp, 1));
+    defer gpa.free(items);
+    const chosen = try gpa.alloc(usize, topk);
+    defer gpa.free(chosen);
+
+    for (0..g) |gi| {
+        for (0..t) |ti| {
+            const row = gi * t + ti;
+            const q_pos = pos0 + ti;
+            const cur_reg = q_pos / rsize;
+            const visible = @min(cur_reg, n_comp);
+            const valid_curr = @min(q_pos + 1 - cur_reg * rsize, rsize);
+
+            if (visible <= topk) {
+                for (0..visible) |r| {
+                    packed_host[row * stride + r] = @intCast(r | (rsize << 24));
+                }
+                packed_host[row * stride + visible] = @intCast(cur_reg | (valid_curr << 24));
+                counts_host[row] = @intCast(visible + 1);
+            } else {
+                for (0..visible) |r| {
+                    var total: f32 = 0.0;
+                    for (0..hpg) |hi| {
+                        const qb = ((ti * g + gi) * hpg + hi) * dp;
+                        const sb = r * dp;
+                        var dot: f32 = 0.0;
+                        for (0..dp) |c| dot += q_e4[qb + c] * s_f32[sb + c];
+                        total += @max(dot, 0.0) * w_host[(ti * g + gi) * hpg + hi];
+                    }
+                    items[r] = .{ .score = total, .reg = r };
+                }
+                std.mem.sort(ScoreItem, items[0..visible], {}, struct {
+                    fn less(_: void, a: ScoreItem, b: ScoreItem) bool {
+                        return a.score > b.score or (a.score == b.score and a.reg < b.reg);
+                    }
+                }.less);
+                for (0..topk) |k| chosen[k] = items[k].reg;
+                std.mem.sort(usize, chosen, {}, std.sort.asc(usize));
+                for (0..topk) |k| {
+                    packed_host[row * stride + k] = @intCast(chosen[k] | (rsize << 24));
+                }
+                packed_host[row * stride + topk] = @intCast(cur_reg | (valid_curr << 24));
+                counts_host[row] = @intCast(topk + 1);
+            }
+        }
+    }
+
+    return .{
+        .packed_regions = try o.own(try mlx.newData(packed_host.ptr, &.{ ci(rows), ci(stride) }, .int32)),
+        .counts = try o.own(try mlx.newData(counts_host.ptr, &.{ci(rows)}, .int32)),
+    };
+}
+
+fn unpackLogicalRegions(o: *Ops, gpa: std.mem.Allocator, packed_regions: Arr, g: usize, t: usize, stride: usize) !Arr {
+    const pc = try o.contiguous(packed_regions);
+    try mlx.check(mlx.mlx_array_eval(pc));
+    const total = g * t * stride;
+    const src = (mlx.mlx_array_data_int32(pc) orelse return error.HostRead)[0..total];
+    const dst = try gpa.alloc(i32, total);
+    defer gpa.free(dst);
+    for (src, dst) |v, *d| {
+        d.* = if (v < 0) -1 else (v & ((1 << 24) - 1));
+    }
+    return o.own(try mlx.newData(dst.ptr, &.{ ci(g), ci(t), ci(stride) }, .int32));
+}
+
+pub fn slidingAttnRef(o: *Ops, gpa: std.mem.Allocator, q: Arr, k: Arr, v: Arr, p0: c_int, window: c_int, scale: f32) !Arr {
+    const qs = mlx.getShape(q);
+    const ks = mlx.getShape(k);
+    const t: usize = @intCast(qs[0]);
+    const hq: usize = @intCast(qs[1]);
+    const d: usize = @intCast(qs[2]);
+    const n_kv: usize = @intCast(ks[0]);
+    const g: usize = @intCast(ks[1]);
+    const hpg = hq / g;
+
+    const qf = try o.contiguous(try o.cast(q, .float32));
+    const kf = try o.contiguous(try o.cast(k, .float32));
+    const vf = try o.contiguous(try o.cast(v, .float32));
+    try mlx.check(mlx.mlx_array_eval(qf));
+    try mlx.check(mlx.mlx_array_eval(kf));
+    try mlx.check(mlx.mlx_array_eval(vf));
+    const qd = (mlx.mlx_array_data_float32(qf) orelse return error.HostRead)[0 .. t * hq * d];
+    const kd = (mlx.mlx_array_data_float32(kf) orelse return error.HostRead)[0 .. n_kv * g * d];
+    const vd = (mlx.mlx_array_data_float32(vf) orelse return error.HostRead)[0 .. n_kv * g * d];
+
+    const out = try gpa.alloc(f32, t * hq * d);
+    defer gpa.free(out);
+    @memset(out, 0.0);
+    const sc = try gpa.alloc(f32, n_kv);
+    defer gpa.free(sc);
+
+    for (0..t) |ti| {
+        const pos_i: c_int = p0 + @as(c_int, @intCast(ti));
+        const c0: usize = if (window < 0) 0 else if (window > 0) @intCast(@max(0, pos_i - window + 1)) else 0;
+        const c1_excl: usize = if (window < 0) n_kv else @intCast(@min(pos_i + 1, @as(c_int, @intCast(n_kv))));
+        if (c1_excl <= c0) continue;
+        for (0..hq) |hi| {
+            const gi = hi / hpg;
+            const qb = (ti * hq + hi) * d;
+            var max_s: f32 = -std.math.inf(f32);
+            for (c0..c1_excl) |ki| {
+                const kb = (ki * g + gi) * d;
+                var dot: f32 = 0.0;
+                for (0..d) |di| dot += qd[qb + di] * kd[kb + di];
+                const s_val = dot * scale;
+                sc[ki] = s_val;
+                max_s = @max(max_s, s_val);
+            }
+            var sum_p: f32 = 0.0;
+            for (c0..c1_excl) |ki| {
+                const p = @exp(sc[ki] - max_s);
+                sc[ki] = p;
+                sum_p += p;
+            }
+            const inv_s = 1.0 / sum_p;
+            const ob = (ti * hq + hi) * d;
+            for (c0..c1_excl) |ki| {
+                const w = sc[ki] * inv_s;
+                const vb = (ki * g + gi) * d;
+                for (0..d) |di| out[ob + di] += w * vd[vb + di];
+            }
+        }
+    }
+    return o.cast(try o.own(try mlx.newData(out.ptr, &.{ ci(t), ci(hq), ci(d) }, .float32)), .bfloat16);
+}
+
+fn sparseAttnRef(
+    o: *Ops,
+    gpa: std.mem.Allocator,
+    q: Arr,
+    k: Arr,
+    v: Arr,
+    packed_regions: Arr,
+    counts: Arr,
+    rsize: usize,
+    scale: f32,
+) !Arr {
+    const qs = mlx.getShape(q);
+    const ks = mlx.getShape(k);
+    const ps = mlx.getShape(packed_regions);
+    const t: usize = @intCast(qs[0]);
+    const hq: usize = @intCast(qs[1]);
+    const d: usize = @intCast(qs[2]);
+    const n_kv: usize = @intCast(ks[0]);
+    const g: usize = @intCast(ks[1]);
+    const hpg = hq / g;
+    const stride: usize = @intCast(ps[1]);
+
+    const qf = try o.contiguous(try o.cast(q, .float32));
+    const kf = try o.contiguous(try o.cast(k, .float32));
+    const vf = try o.contiguous(try o.cast(v, .float32));
+    const pc = try o.contiguous(packed_regions);
+    const cc = try o.contiguous(counts);
+    try mlx.check(mlx.mlx_array_eval(qf));
+    try mlx.check(mlx.mlx_array_eval(kf));
+    try mlx.check(mlx.mlx_array_eval(vf));
+    try mlx.check(mlx.mlx_array_eval(pc));
+    try mlx.check(mlx.mlx_array_eval(cc));
+    const qd = (mlx.mlx_array_data_float32(qf) orelse return error.HostRead)[0 .. t * hq * d];
+    const kd = (mlx.mlx_array_data_float32(kf) orelse return error.HostRead)[0 .. n_kv * g * d];
+    const vd = (mlx.mlx_array_data_float32(vf) orelse return error.HostRead)[0 .. n_kv * g * d];
+    const pd = (mlx.mlx_array_data_int32(pc) orelse return error.HostRead)[0 .. g * t * stride];
+    const cd = (mlx.mlx_array_data_int32(cc) orelse return error.HostRead)[0 .. g * t];
+
+    const out = try gpa.alloc(f32, t * hq * d);
+    defer gpa.free(out);
+    @memset(out, 0.0);
+    var toks: std.ArrayList(usize) = .empty;
+    defer toks.deinit(gpa);
+    var sc: std.ArrayList(f32) = .empty;
+    defer sc.deinit(gpa);
+
+    for (0..g) |gi| {
+        for (0..t) |ti| {
+            const row = gi * t + ti;
+            const cnt: usize = @intCast(cd[row]);
+            toks.clearRetainingCapacity();
+            for (0..cnt) |sl| {
+                const meta = pd[row * stride + sl];
+                if (meta < 0) continue;
+                const valid: usize = @intCast(meta >> 24);
+                const reg: usize = @intCast(meta & ((1 << 24) - 1));
+                const base = reg * rsize;
+                for (0..valid) |off| {
+                    if (base + off < n_kv) try toks.append(gpa, base + off);
+                }
+            }
+            if (toks.items.len == 0) continue;
+            try sc.resize(gpa, toks.items.len);
+            for (0..hpg) |lh| {
+                const hi = gi * hpg + lh;
+                const qb = (ti * hq + hi) * d;
+                var max_s: f32 = -std.math.inf(f32);
+                for (toks.items, 0..) |ki, j| {
+                    const kb = (ki * g + gi) * d;
+                    var dot: f32 = 0.0;
+                    for (0..d) |di| dot += qd[qb + di] * kd[kb + di];
+                    const s_val = dot * scale;
+                    sc.items[j] = s_val;
+                    max_s = @max(max_s, s_val);
+                }
+                var sum_p: f32 = 0.0;
+                for (sc.items) |*sv| {
+                    sv.* = @exp(sv.* - max_s);
+                    sum_p += sv.*;
+                }
+                const inv_s = 1.0 / sum_p;
+                const ob = (ti * hq + hi) * d;
+                for (toks.items, sc.items) |ki, pv| {
+                    const w = pv * inv_s;
+                    const vb = (ki * g + gi) * d;
+                    for (0..d) |di| out[ob + di] += w * vd[vb + di];
+                }
+            }
+        }
+    }
+    return o.cast(try o.own(try mlx.newData(out.ptr, &.{ ci(t), ci(hq), ci(d) }, .float32)), .bfloat16);
+}
+
+fn routeRef(
+    o: *Ops,
+    gpa: std.mem.Allocator,
+    logits: Arr,
+    bias: Arr,
+    top_k: usize,
+    renorm: bool,
+    scale: f32,
+) !struct { picks: Arr, weights: Arr } {
+    const sh = mlx.getShape(logits);
+    const t: usize = @intCast(sh[0]);
+    const e: usize = @intCast(sh[1]);
+    const lc = try o.contiguous(logits);
+    const bc = try o.contiguous(try o.cast(bias, .float32));
+    try mlx.check(mlx.mlx_array_eval(lc));
+    try mlx.check(mlx.mlx_array_eval(bc));
+    const ld = (mlx.mlx_array_data_float32(lc) orelse return error.HostRead)[0 .. t * e];
+    const bd = (mlx.mlx_array_data_float32(bc) orelse return error.HostRead)[0..e];
+
+    const picks = try gpa.alloc(u32, t * top_k);
+    defer gpa.free(picks);
+    const weights = try gpa.alloc(f32, t * top_k);
+    defer gpa.free(weights);
+
+    const Item = struct { score: f32, idx: u32 };
+    const row_items = try gpa.alloc(Item, e);
+    defer gpa.free(row_items);
+
+    for (0..t) |ti| {
+        for (0..e) |ei| {
+            const x = ld[ti * e + ei];
+            const prob = 1.0 / (1.0 + @exp(-x));
+            row_items[ei] = .{ .score = prob + bd[ei], .idx = @intCast(ei) };
+        }
+        std.mem.sort(Item, row_items, {}, struct {
+            fn less(_: void, a: Item, b: Item) bool {
+                return a.score > b.score or (a.score == b.score and a.idx < b.idx);
+            }
+        }.less);
+        var sum_w: f32 = 0.0;
+        for (0..top_k) |k| {
+            const id = row_items[k].idx;
+            picks[ti * top_k + k] = id;
+            const w = row_items[k].score - bd[id];
+            weights[ti * top_k + k] = w;
+            sum_w += w;
+        }
+        const denom = if (renorm) (sum_w + 1e-20) else 1.0;
+        for (0..top_k) |k| {
+            weights[ti * top_k + k] = (weights[ti * top_k + k] / denom) * scale;
+        }
+    }
+    return .{
+        .picks = try o.own(try mlx.newData(picks.ptr, &.{ ci(t), ci(top_k) }, .uint32)),
+        .weights = try o.own(try mlx.newData(weights.ptr, &.{ ci(t), ci(top_k) }, .float32)),
+    };
+}
+
+fn moeRef(
+    o: *Ops,
+    gpa: std.mem.Allocator,
+    moe: Moe,
+    ffn_in: Arr,
+    ids_host: []const u32,
+    weights_arr: Arr,
+    t: usize,
+    h: usize,
+    top_k: usize,
+    limit: f32,
+    at: ?At,
+) !Arr {
+    const wc = try o.contiguous(weights_arr);
+    try mlx.check(mlx.mlx_array_eval(wc));
+    const wd = (mlx.mlx_array_data_float32(wc) orelse return error.HostRead)[0 .. t * top_k];
+
+    const out = try gpa.alloc(f32, t * h);
+    defer gpa.free(out);
+    @memset(out, 0.0);
+
+    // Exact slot-order accumulation matching Step5MoE.forward (`model.py:2070-2077`).
+    for (0..top_k) |slot| {
+        for (0..t) |ti| {
+            var lo: Ops = .{ .s = o.s };
+            defer lo.deinit();
+            const e = ids_host[ti * top_k + slot];
+            const row = try lo.slice(ffn_in, 0, ci(ti), ci(ti + 1));
+            const gw = try lo.reshape(try lo.slice(moe.gate_proj, 0, ci(e), ci(e + 1)), &.{ mlx.getShape(moe.gate_proj)[1], ci(h) });
+            const uw = try lo.reshape(try lo.slice(moe.up_proj, 0, ci(e), ci(e + 1)), &.{ mlx.getShape(moe.up_proj)[1], ci(h) });
+            const dw = try lo.reshape(try lo.slice(moe.down_proj, 0, ci(e), ci(e + 1)), &.{ ci(h), mlx.getShape(moe.down_proj)[2] });
+            const g_out = try lo.binary(.mm, row, try lo.transpose(gw, &.{ 1, 0 }));
+            const u_out = try lo.binary(.mm, row, try lo.transpose(uw, &.{ 1, 0 }));
+            const act = try clampedSwiglu(&lo, g_out, u_out, limit);
+            if (at) |a| {
+                const ex_arr = [_]u32{e};
+                try a.tap.expert_act(a.tap.ctx, a.layer, act, &ex_arr);
+            }
+            const contrib = try lo.contiguous(try lo.cast(try lo.binary(.mm, act, try lo.transpose(dw, &.{ 1, 0 })), .float32));
+            try mlx.check(mlx.mlx_array_eval(contrib));
+            const cd = (mlx.mlx_array_data_float32(contrib) orelse return error.HostRead)[0..h];
+            const w = wd[ti * top_k + slot];
+            for (0..h) |hi| out[ti * h + hi] += cd[hi] * w;
+        }
+    }
+    return o.cast(try o.own(try mlx.newData(out.ptr, &.{ ci(t), ci(h) }, .float32)), .bfloat16);
+}
+
+fn bf16Round(x: f32) f32 {
+    const bits: u32 = @bitCast(x);
+    if ((bits & 0x7FFF_FFFF) > 0x7F80_0000) return x;
+    const lsb = (bits >> 16) & 1;
+    return @bitCast((bits +% 0x7FFF +% lsb) & 0xFFFF_0000);
+}

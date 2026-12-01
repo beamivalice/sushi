@@ -820,6 +820,7 @@ test "only Flash-Next gates its long-context rules and caps its checkpoints; onl
         .{ .model_type = "deepseek_v41", .long_ctx = false, .caps = false, .thought = .off, .release = false, .always = true },
         .{ .model_type = "mimo_v2", .long_ctx = false, .caps = false, .thought = .off, .release = false, .always = false },
         .{ .model_type = "hy_v4_flash", .long_ctx = false, .caps = false, .thought = .off, .release = false, .always = true },
+        .{ .model_type = "step5_vl", .long_ctx = false, .caps = false, .thought = .off, .release = false, .always = true },
     };
     for (rows) |r| {
         if (registry.ofModelType(r.model_type) == null) continue;
@@ -1043,6 +1044,7 @@ test "row-width policy: every arch row_cap_override names a positive cap and non
         .{ .model_type = "qwen4_exp", .override_rows = null },
         .{ .model_type = "deepseek_v41", .override_rows = null },
         .{ .model_type = "hy_v4_flash", .override_rows = null },
+        .{ .model_type = "step5_vl", .override_rows = null },
         .{ .model_type = "mistral", .override_rows = null },
     };
     for (cases) |c| {

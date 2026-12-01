@@ -7,6 +7,9 @@ pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
 pub const hy4_config = @import("hy4flash/hy4_config.zig");
 pub const hy4_census = @import("hy4flash/hy4_census.zig");
+pub const has_step5 = @hasField(@import("arch/registry.zig").Tag, "step5");
+pub const step5_config = @import("step5/step5_config.zig");
+pub const step5_census = @import("step5/step5_census.zig");
 
 comptime {
     _ = @import("test_rest.zig");

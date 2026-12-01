@@ -1,0 +1,2578 @@
+//! Step-5-Preview Cooler-only model wrapper, weight loader (BF16 + STQ pair_major, resident + streamed),
+//! per-request state, seats, live restore points, joined decode ticks, and multimodal splice.
+const std = @import("std");
+const mlx = @import("../mlx.zig");
+const log = @import("../log.zig");
+const mlx_pages = @import("../mlx_pages.zig");
+const Ops = @import("../mlx_ops.zig").Ops;
+const model_mod = @import("../model.zig");
+const owned_weights = @import("../owned_weights.zig");
+const kv_quant = @import("../kv_quant.zig");
+const expert_stream = @import("../expert_stream.zig");
+const expert_quant = @import("../expert_quant.zig");
+const arch_seats = @import("../arch/seats.zig");
+const plan_api = @import("../tensor/plan/plan_api.zig");
+const fixed_ring = plan_api.fixed_ring;
+pub const plan = @import("step5_plan.zig");
+const exl3 = @import("sushi_exl3");
+const step5_config = @import("step5_config.zig");
+const step5_index = @import("step5_index.zig");
+const step5_rope = @import("step5_rope.zig");
+const step5_store = @import("step5_store.zig");
+const step5_stq = @import("step5_stq.zig");
+const step5_embed = @import("step5_embed.zig");
+const step5_vision = @import("step5_vision.zig");
+const step5_bill = @import("step5_bill.zig");
+const fwd = @import("step5_forward.zig");
+const Arr = mlx.mlx_array;
+
+const max_layers = step5_config.max_layers;
+const none: Arr = .{ .ctx = null };
+
+pub const rows_grow_div: usize = step5_store.rows_grow_div;
+pub const point_arrays: usize = 9;
+pub const point_fields = .{ "k", "v", "k_scales", "k_biases", "v_scales", "v_biases", "summary", "pending_k", "pending_z" };
+pub const point_slots: usize = step5_bill.point_slots;
+pub const live_point_cap: usize = 4;
+
+fn ci(v: usize) c_int {
+    return @intCast(v);
+}
+
+// ── Reusable Stream Scratch ──────────────────────────────────────────────────────────────────────
+
+const StreamScratch = struct {
+    in_use: bool = false,
+    picks: std.ArrayList(u32) = .empty,
+    occurrences: std.ArrayList(u16) = .empty,
+    slots: std.ArrayList(u32) = .empty,
+    groups: std.ArrayList(u32) = .empty,
+    mask_v: std.ArrayList(f32) = .empty,
+    penalty: std.ArrayList(f32) = .empty,
+
+    fn ensure(comptime T: type, list: *std.ArrayList(T), gpa: std.mem.Allocator, n: usize) ![]T {
+        list.clearRetainingCapacity();
+        try list.ensureTotalCapacity(gpa, n);
+        list.items.len = n;
+        return list.items;
+    }
+
+    fn deinit(self: *StreamScratch, gpa: std.mem.Allocator) void {
+        self.picks.deinit(gpa);
+        self.occurrences.deinit(gpa);
+        self.slots.deinit(gpa);
+        self.groups.deinit(gpa);
+        self.mask_v.deinit(gpa);
+        self.penalty.deinit(gpa);
+    }
+};
+
+// ── Request State ────────────────────────────────────────────────────────────────────────────────
+
+/// Per-request KV & DSA summary cache state across all layers, plus live restore points and logits blocks.
+pub const Request = struct {
+    gpa: ?std.mem.Allocator = null,
+    model: ?*Model = null,
+    config: step5_config.Config = .{},
+    kv: kv_quant.KVQuantConfig = .dense,
+    state: [max_layers]step5_store.LayerState = undefined,
+    num_layers: usize = 0,
+    pos: usize = 0,
+    reach: usize = 0,
+    version: u64 = 0,
+    epoch: u64 = 1,
+    live_points: std.ArrayList(Model.Point) = .empty,
+    point_fixed: [point_slots][max_layers][point_arrays]?Arr = @splat(@splat(@splat(null))),
+    point_take: [point_slots]u64 = @splat(0),
+    point_takes: u64 = 0,
+    mark_fixed: [max_layers][point_arrays]?Arr = @splat(@splat(null)),
+    marked: bool = false,
+    rows_base: usize = 0,
+    pending_turn: arch_seats.Turn = .{},
+    logits_fixed: [2]?Arr = .{ null, null },
+    logits_turn: u1 = 0,
+    seat: ?u8 = null,
+
+    /// Slot-request constructor matching `arch/arch_state.zig` (`RequestType(t).init(allocator, n)`).
+    pub fn init(gpa: std.mem.Allocator, _: usize) !Request {
+        return .{ .gpa = gpa };
+    }
+
+    /// Standalone constructor with explicit geometry and KV width (Wave 1 / oracle tests).
+    pub fn initConfig(cfg: step5_config.Config, kv: kv_quant.KVQuantConfig) Request {
+        var req_: Request = .{
+            .config = cfg,
+            .kv = kv,
+            .num_layers = cfg.num_hidden_layers,
+            .pos = 0,
+        };
+        req_.initStates();
+        return req_;
+    }
+
+    /// Served constructor with allocator for live points.
+    pub fn initServed(gpa: std.mem.Allocator, cfg: step5_config.Config, kv: kv_quant.KVQuantConfig) Request {
+        var req_ = Request.initConfig(cfg, kv);
+        req_.gpa = gpa;
+        return req_;
+    }
+
+    pub fn ensureInit(self: *Request, cfg: step5_config.Config) void {
+        if (self.num_layers == 0 and cfg.num_hidden_layers > 0) {
+            self.config = cfg;
+            self.num_layers = cfg.num_hidden_layers;
+            self.initStates();
+        }
+    }
+
+    fn initStates(self: *Request) void {
+        const sc = self.config.sparse_config;
+        for (0..self.num_layers) |l| {
+            if (self.config.isSlidingLayer(l)) {
+                self.state[l] = .{ .sliding = step5_store.SlidingState.init(
+                    self.config.sliding_window,
+                    self.config.num_attention_groups,
+                    self.config.head_dim,
+                    self.kv,
+                ) };
+            } else {
+                self.state[l] = .{ .dsa = step5_store.DsaState.init(
+                    self.config.num_attention_groups,
+                    self.config.head_dim,
+                    if (sc.enabled) sc.proxy_dim else 0,
+                    if (sc.enabled) sc.region_block_size else 8,
+                    self.kv,
+                ) };
+            }
+        }
+    }
+
+    pub fn freeLogits(self: *Request) void {
+        for (&self.logits_fixed) |*b| if (b.*) |a| {
+            _ = mlx.mlx_array_free(a);
+            b.* = null;
+        };
+        self.logits_turn = 0;
+    }
+
+    pub fn reset(self: *Request) void {
+        self.version += 1;
+        self.epoch += 1;
+        self.dropLive();
+        for (&self.point_fixed) |*slot| Model.freeArrays(slot[0..self.num_layers]);
+        self.point_take = @splat(0);
+        Model.freeArrays(self.mark_fixed[0..self.num_layers]);
+        self.marked = false;
+        self.freeLogits();
+        for (0..self.num_layers) |l| self.state[l].deinit();
+        self.pos = 0;
+        self.reach = 0;
+        self.rows_base = 0;
+        self.initStates();
+    }
+
+    pub fn empty(self: *Request) void {
+        self.version += 1;
+        self.epoch += 1;
+        self.dropLive();
+        self.point_take = @splat(0);
+        self.marked = false;
+        for (0..self.num_layers) |l| self.state[l].empty();
+        self.pos = 0;
+    }
+
+    pub fn deinit(self: *Request) void {
+        self.dropLive();
+        if (self.gpa) |a| self.live_points.deinit(a);
+        for (&self.point_fixed) |*slot| Model.freeArrays(slot[0..self.num_layers]);
+        Model.freeArrays(self.mark_fixed[0..self.num_layers]);
+        self.freeLogits();
+        for (0..self.num_layers) |l| self.state[l].deinit();
+        self.num_layers = 0;
+        self.pos = 0;
+        if (self.model) |m| {
+            if (m.bound == self) m.bound = null;
+            self.model = null;
+        }
+    }
+
+    pub fn position(self: *const Request) usize {
+        return self.pos;
+    }
+
+    pub fn residentBytes(self: *const Request) u64 {
+        return @import("step5_prefix.zig").requestHeldBytes(self);
+    }
+
+    pub fn dropLive(self: *Request) void {
+        for (self.live_points.items) |*p| self.releasePoint(p);
+        self.live_points.clearRetainingCapacity();
+    }
+
+    pub fn releasePoint(self: *Request, p: *const Model.Point) void {
+        if (p.slot < point_slots and self.point_take[p.slot] == p.take) self.point_take[p.slot] = 0;
+    }
+
+    pub fn holdsPoint(self: *const Request, p: *const Model.Point) bool {
+        return p.slot < point_slots and p.take != 0 and self.point_take[p.slot] == p.take;
+    }
+
+    pub fn needsReserve(self: *const Request, need: usize) bool {
+        for (self.state[0..self.num_layers]) |*st| {
+            switch (st.*) {
+                .sliding => |*sl| {
+                    if (!sl.kv_cfg.isQuant()) {
+                        if (sl.k_bf16 == null or sl.v_bf16 == null) return true;
+                    } else {
+                        if (sl.k_q == null or sl.v_q == null) return true;
+                    }
+                },
+                .dsa => |*d| {
+                    if (need > 0) {
+                        if (d.kv_bf16) |kv| if (kv.cap < need) return true;
+                        if (d.k_qstore) |ks| if (ks.cap < need) return true;
+                        if (d.v_qstore) |vs| if (vs.cap < need) return true;
+                    }
+                    if (d.proxy_dim > 0 and d.region_size > 0) {
+                        if (need / d.region_size > d.summary.cap) return true;
+                        if (d.region_size > 1 and (d.pending_k_buf == null or d.pending_z_buf == null)) return true;
+                    }
+                },
+            }
+        }
+        return false;
+    }
+
+    pub fn truncate(self: *Request, new_pos: usize) !void {
+        if (new_pos > self.pos) return error.Step5TruncatePastPos;
+        if (new_pos == 0) {
+            self.reset();
+            return;
+        }
+        // Validate all layers before mutating any layer so failure leaves the request intact.
+        for (0..self.num_layers) |l| {
+            switch (self.state[l]) {
+                .sliding => return error.Step5CannotTruncateSlidingRing,
+                .dsa => |*d| {
+                    if (new_pos > d.pos) return error.Step5TruncatePastPos;
+                    if (d.proxy_dim > 0 and d.region_size > 0 and
+                        new_pos / d.region_size < d.pos / d.region_size and
+                        new_pos % d.region_size != 0)
+                        return error.Step5TruncateMidRegion;
+                },
+            }
+        }
+        for (0..self.num_layers) |l| {
+            switch (self.state[l]) {
+                .dsa => |*d| try d.truncate(new_pos),
+                .sliding => unreachable,
+            }
+        }
+        self.pos = new_pos;
+    }
+};
+
+// ── Forward Options & Model ──────────────────────────────────────────────────────────────────────
+
+pub const ForwardOpts = struct {
+    all_logits: bool = false,
+    tap: ?*const fwd.Tap = null,
+    debug: ?[]fwd.LayerDebug = null,
+};
+
+pub const Model = struct {
+    gpa: std.mem.Allocator,
+    config: step5_config.Config,
+    s: mlx.mlx_stream,
+    embed: Arr = none,
+    embed_gpu: ?step5_embed.Gather = null,
+    embed_gather: ?step5_stq.EmbedGather = null,
+    final_norm: Arr = none,
+    lm_head: fwd.Lin = .{},
+    layers: [max_layers]fwd.Layer = undefined,
+    stq_experts: [max_layers]?exl3.Ragged = @splat(null),
+    vision: ?step5_vision.Tower = null,
+    owned_arrays: std.ArrayList(Arr) = .empty,
+    experts: ?*expert_stream.Engine = null,
+    streamed: bool = false,
+    quant: step5_stq.Quant = .{},
+    serves_requests: bool = false,
+    plans: ?*@import("step5_plan.zig").Set = null,
+    recorded: ?*@import("step5_plan.zig").Set = null,
+    placeholder: ?Arr = null,
+    tap: ?*const fwd.Tap = null,
+    pinned: ?Pinned = null,
+    own: Request = .{},
+    bound: ?*Request = null,
+    own_lent: bool = false,
+    seats: []Seat = &.{},
+    seat_clock: u64 = 0,
+    logits_fixed: [2]?Arr = .{ null, null },
+    logits_turn: u1 = 0,
+    logits_rows: c_int = 1,
+    ids_fixed: ?Arr = null,
+    rows_lm_head_nax: ?bool = null,
+    last_moe_acc: ?Arr = null,
+    stream_scratch: StreamScratch = .{},
+    prefetch_lead_rows: u8 = 0,
+    prefetch_n: u8 = 12,
+    prefetch_m: u8 = 1,
+    router_bias_host: [max_layers]?[]f32 = @splat(null),
+
+    pub const Sources = struct {
+        experts: ?*expert_stream.Engine = null,
+        dir: ?[]const u8 = null,
+        quant: step5_stq.Quant = .{},
+        served: bool = false,
+    };
+
+    pub const Pinned = struct {
+        layer: u16,
+        prepared: expert_stream.Prepared,
+    };
+
+    pub const Readout = enum { all, last, none, hidden_last };
+
+    pub const VisionRows = struct {
+        rows: Arr,
+        offset: usize = 0,
+    };
+
+    pub const Seg = struct {
+        request: *Request,
+        id: u32,
+    };
+
+    pub const Point = struct {
+        pos: usize,
+        slot: u8,
+        take: u64,
+        held: [max_layers]u16 = @splat(0),
+        pending: [max_layers]u8 = @splat(0),
+        disk_id: ?u64 = null,
+    };
+
+    pub const Mark = struct {
+        pos: usize,
+        epoch: u64,
+        held: [max_layers]u16 = @splat(0),
+        pending: [max_layers]u8 = @splat(0),
+    };
+
+    pub const Seat = struct {
+        req: Request = .{},
+        holder: ?*Request = null,
+        used: u64 = 0,
+        turn: arch_seats.Turn = .{},
+    };
+
+    pub const Lent = struct {
+        model: *Model,
+        was: ?*Request,
+        was_own: bool = false,
+
+        pub fn end(self: Lent) void {
+            self.model.bound = self.was;
+            self.model.own_lent = self.was_own;
+        }
+
+        pub fn endForward(self: Lent) void {
+            if (self.model.serves_requests) self.end();
+        }
+    };
+
+    // ── Seats & Request Binding ──────────────────────────────────────────────────────────────────
+
+    pub fn setSeats(self: *Model, n: usize) !void {
+        for (self.seats) |*seat| if (seat.holder != null or seat.req.pos > 0) return error.Step5SeatsInUse;
+        const seats = try self.gpa.alloc(Seat, @min(n, arch_seats.max));
+        for (self.seats) |*seat| seat.req.deinit();
+        self.gpa.free(self.seats);
+        for (seats, 0..) |*seat, i| {
+            var r = Request.initServed(self.gpa, self.config, self.own.kv);
+            r.seat = @intCast(i);
+            seat.* = .{ .req = r };
+        }
+        self.seats = seats;
+    }
+
+    pub fn takeSeat(self: *Model, r: *Request, i: usize) void {
+        const seat = &self.seats[i];
+        std.debug.assert(seat.holder == null and r.seat == null and r.pos == 0 and self.bound != r);
+        r.ensureInit(self.config);
+        self.seat_clock += 1;
+        seat.used = self.seat_clock;
+        seat.holder = r;
+        std.mem.swap(Request, r, &seat.req);
+        std.mem.swap([2]?Arr, &r.logits_fixed, &seat.req.logits_fixed);
+        std.mem.swap(u1, &r.logits_turn, &seat.req.logits_turn);
+        seat.req.seat = r.seat;
+        seat.req.model = null;
+        r.seat = @intCast(i);
+        r.model = self;
+        r.pending_turn = .{};
+        r.reach = 0;
+    }
+
+    pub fn parkSeat(self: *Model, r: *Request) void {
+        const seat = &self.seats[r.seat orelse return];
+        std.debug.assert(seat.holder == r);
+        if (r.marked or r.pos == 0) {
+            r.marked = false;
+            r.reset();
+        }
+        if (self.bound == r) self.bound = null;
+        seat.holder = null;
+        if (r.pos > 0) {
+            self.seat_clock += 1;
+            seat.used = self.seat_clock;
+        } else {
+            seat.turn = .{};
+        }
+        std.mem.swap(Request, r, &seat.req);
+        std.mem.swap([2]?Arr, &r.logits_fixed, &seat.req.logits_fixed);
+        std.mem.swap(u1, &r.logits_turn, &seat.req.logits_turn);
+        seat.req.model = null;
+        seat.req.pending_turn = .{};
+        r.pending_turn = .{};
+        r.seat = null;
+    }
+
+    pub fn isParkedSeat(self: *const Model, r: *const Request) bool {
+        const i = r.seat orelse return false;
+        return i < self.seats.len and &self.seats[i].req == r;
+    }
+
+    pub fn dropSeat(self: *Model, i: usize) void {
+        if (i >= self.seats.len) return;
+        const seat = &self.seats[i];
+        if (seat.holder != null) return;
+        seat.req.reset();
+        seat.turn = .{};
+    }
+
+    pub fn keepsRecord(self: *const Model) bool {
+        if (!self.serves_requests) return true;
+        const r = self.bound orelse return false;
+        return r.seat != null;
+    }
+
+    pub fn bind(self: *Model, r: *Request) void {
+        r.ensureInit(self.config);
+        r.model = self;
+        self.bound = r;
+        self.own_lent = false;
+    }
+
+    pub fn unbind(self: *Model, was: ?*Request) void {
+        self.bound = was;
+        self.own_lent = false;
+    }
+
+    pub fn lend(self: *Model, r: *Request) Lent {
+        const was: Lent = .{ .model = self, .was = self.bound, .was_own = self.own_lent };
+        r.ensureInit(self.config);
+        r.model = self;
+        self.bound = r;
+        self.own_lent = false;
+        return was;
+    }
+
+    pub fn lendOwn(self: *Model) Lent {
+        const was: Lent = .{ .model = self, .was = self.bound, .was_own = self.own_lent };
+        self.bound = null;
+        self.own_lent = true;
+        return was;
+    }
+
+    pub fn lendFor(self: *Model, r: ?*Request) ?Lent {
+        return self.lend(r orelse return null);
+    }
+
+    pub fn enterForward(self: *Model, r: ?*Request) Lent {
+        return if (r) |req_| self.lend(req_) else self.lendOwn();
+    }
+
+    pub fn checkLent(self: *const Model) !void {
+        if (self.serves_requests and self.bound == null and !self.own_lent) return error.Step5NoBoundRequest;
+    }
+
+    pub fn req(self: *Model) *Request {
+        return self.bound orelse &self.own;
+    }
+
+    pub fn reqConst(self: *const Model) *const Request {
+        return self.bound orelse &self.own;
+    }
+
+    pub fn liveReq(self: *Model) !*Request {
+        try self.checkLent();
+        return self.req();
+    }
+
+    pub fn liveReqConst(self: *const Model) !*const Request {
+        try self.checkLent();
+        return self.reqConst();
+    }
+
+    // ── Pinning (Layer-Major Capture) ────────────────────────────────────────────────────────────
+
+    pub fn pin(self: *Model, layer: u16) !void {
+        self.unpin();
+        const engine = self.experts orelse return;
+        if (!self.config.isMoeLayer(layer)) return;
+        const e_num = self.config.moe_num_experts;
+        const ids = try self.gpa.alloc(u16, e_num);
+        defer self.gpa.free(ids);
+        for (ids, 0..) |*d, i| d.* = @intCast(i);
+        self.pinned = .{ .layer = layer, .prepared = try engine.prepareHost(layer, ids) };
+    }
+
+    pub fn unpin(self: *Model) void {
+        if (self.pinned) |*p| {
+            p.prepared.deinit();
+            self.pinned = null;
+        }
+    }
+
+    pub fn probeWide(_: *Model) !void {}
+
+    // ── Construction & Teardown ──────────────────────────────────────────────────────────────────
+
+    /// Wave 1 compatible constructor (standalone BF16/STQ tests).
+    pub fn init(gpa: std.mem.Allocator, cfg: step5_config.Config, w: *model_mod.Weights, s: mlx.mlx_stream) !*Model {
+        return initWith(gpa, cfg, w, s, .{});
+    }
+
+    pub fn initWith(gpa: std.mem.Allocator, cfg: step5_config.Config, w: *model_mod.Weights, s: mlx.mlx_stream, src: Sources) !*Model {
+        const m = try gpa.create(Model);
+        m.* = .{
+            .gpa = gpa,
+            .config = cfg,
+            .s = s,
+            .experts = src.experts,
+            .streamed = src.experts != null,
+            .quant = src.quant,
+            .serves_requests = src.served,
+            .own = Request.initServed(gpa, cfg, .dense),
+        };
+        errdefer m.deinit();
+
+        const on_gpu = mlx.streamIsGpu(s);
+        if (on_gpu) {
+            if (comptime @hasDecl(step5_index, "probeTopk")) {
+                if (comptime @typeInfo(@TypeOf(step5_index.probeTopk(s))) == .error_union) {
+                    try step5_index.probeTopk(s);
+                } else {
+                    step5_index.probeTopk(s);
+                }
+            }
+        }
+
+        // Reject pack-order routed expert tensors early by name on any MoE layer.
+        for (0..cfg.num_hidden_layers) |l| if (cfg.isMoeLayer(l)) {
+            var chk: [128]u8 = undefined;
+            const pack_name = std.fmt.bufPrint(&chk, "model.layers.{d}.mlp.switch_mlp.gate_proj.g0.trellis", .{l}) catch continue;
+            if (w.get(pack_name) != null) {
+                log.err("step5_vl: pack-order expert tensor {s} refused (Step-5 is pair_major .trellis_pm only)\n", .{pack_name});
+                return error.Step5PackOrderRefused;
+            }
+        };
+
+        // Embedding: STQ trellis bank (GPU gather on GPU streams, host LRU EmbedGather on CPU) or dense BF16.
+        if (try m.loadStq(w, "model.embed_tokens", .{})) |eb| {
+            if (on_gpu) {
+                m.embed_gpu = .{ .bank = eb };
+            } else {
+                m.embed_gather = try step5_stq.EmbedGather.of(gpa, eb);
+            }
+        } else {
+            m.embed = try getReq(w, "model.embed_tokens.weight", .{});
+        }
+        m.final_norm = try getReq(w, "model.norm.weight", .{});
+        m.lm_head = try m.lin(w, "lm_head", .{});
+
+        const RopeCacheKey = struct {
+            span: u32,
+            theta_bits: u64,
+            has_scaling: bool,
+            factor_bits: u64,
+            low_bits: u64,
+            high_bits: u64,
+            orig: u32,
+        };
+        var rope_cache: std.AutoHashMapUnmanaged(RopeCacheKey, Arr) = .empty;
+        defer rope_cache.deinit(gpa);
+
+        for (0..cfg.num_hidden_layers) |l| {
+            const pfx = "model.layers.{d}.";
+            var q_lin = try m.lin(w, pfx ++ "self_attn.q_proj", .{l});
+            var k_lin = try m.lin(w, pfx ++ "self_attn.k_proj", .{l});
+            var v_lin = try m.lin(w, pfx ++ "self_attn.v_proj", .{l});
+
+            // Pack [q_proj, k_proj, v_proj] along axis 0 for fused QKV GEMM on GPU when all 3 are dense BF16,
+            // replacing q/k/v.w with zero-copy slices of `qkv_packed` and dropping the originals from `w`
+            // so zero bytes are double-billed. Similarly pack [k_proj, v_proj] when `q` is STQ and `k`/`v` are BF16.
+            var qkv_packed: ?Arr = null;
+            var kv_packed: ?Arr = null;
+            if (on_gpu and q_lin.stq == null and k_lin.stq == null and v_lin.stq == null and
+                mlx.mlx_array_dtype(q_lin.w) == .bfloat16 and mlx.mlx_array_dtype(k_lin.w) == .bfloat16 and mlx.mlx_array_dtype(v_lin.w) == .bfloat16)
+            {
+                const q_rows = mlx.getShape(q_lin.w)[0];
+                const k_rows = mlx.getShape(k_lin.w)[0];
+                const v_rows = mlx.getShape(v_lin.w)[0];
+                const cols = mlx.getShape(q_lin.w)[1];
+                const packed_qkv = try m.packRowsOwned(&.{ q_lin.w, k_lin.w, v_lin.w }, s);
+                q_lin.w = try m.sliceRowsOwned(packed_qkv, 0, q_rows, cols, s);
+                k_lin.w = try m.sliceRowsOwned(packed_qkv, q_rows, q_rows + k_rows, cols, s);
+                v_lin.w = try m.sliceRowsOwned(packed_qkv, q_rows + k_rows, q_rows + k_rows + v_rows, cols, s);
+                dropWeight(w, pfx ++ "self_attn.q_proj.weight", .{l});
+                dropWeight(w, pfx ++ "self_attn.k_proj.weight", .{l});
+                dropWeight(w, pfx ++ "self_attn.v_proj.weight", .{l});
+                qkv_packed = packed_qkv;
+            } else if (comptime @hasField(fwd.Attn, "kv_packed")) {
+                if (on_gpu and q_lin.stq != null and k_lin.stq == null and v_lin.stq == null and
+                    mlx.mlx_array_dtype(k_lin.w) == .bfloat16 and mlx.mlx_array_dtype(v_lin.w) == .bfloat16)
+                {
+                    const k_rows = mlx.getShape(k_lin.w)[0];
+                    const v_rows = mlx.getShape(v_lin.w)[0];
+                    const cols = mlx.getShape(k_lin.w)[1];
+                    const packed_kv = try m.packRowsOwned(&.{ k_lin.w, v_lin.w }, s);
+                    k_lin.w = try m.sliceRowsOwned(packed_kv, 0, k_rows, cols, s);
+                    v_lin.w = try m.sliceRowsOwned(packed_kv, k_rows, k_rows + v_rows, cols, s);
+                    dropWeight(w, pfx ++ "self_attn.k_proj.weight", .{l});
+                    dropWeight(w, pfx ++ "self_attn.v_proj.weight", .{l});
+                    kv_packed = packed_kv;
+                }
+            }
+
+            const rot_span = cfg.rotarySpan(l);
+            const theta = cfg.ropeTheta(l);
+            const sc_opt = cfg.ropeScalingFor(l);
+            const attn_key: RopeCacheKey = .{
+                .span = rot_span,
+                .theta_bits = @bitCast(theta),
+                .has_scaling = sc_opt != null,
+                .factor_bits = @bitCast(if (sc_opt) |sc| sc.factor else 1.0),
+                .low_bits = @bitCast(if (sc_opt) |sc| sc.low_freq_factor else 1.0),
+                .high_bits = @bitCast(if (sc_opt) |sc| sc.high_freq_factor else 1.0),
+                .orig = if (sc_opt) |sc| sc.original_max_position_embeddings else 0,
+            };
+            const attn_inv = rope_cache.get(attn_key) orelse blk: {
+                const rs: ?step5_rope.RopeScaling = if (sc_opt) |sc| .{
+                    .factor = sc.factor,
+                    .low_freq_factor = sc.low_freq_factor,
+                    .high_freq_factor = sc.high_freq_factor,
+                    .original_max_position_embeddings = @floatFromInt(sc.original_max_position_embeddings),
+                } else null;
+                try m.owned_arrays.ensureUnusedCapacity(gpa, 1);
+                try rope_cache.ensureUnusedCapacity(gpa, 1);
+                const inv = try step5_rope.buildInvFreqArray(gpa, rot_span, theta, rs);
+                m.owned_arrays.appendAssumeCapacity(inv);
+                rope_cache.putAssumeCapacity(attn_key, inv);
+                break :blk inv;
+            };
+
+            var indexer: ?fwd.Indexer = null;
+            var idx_inv: ?Arr = null;
+            if (cfg.isSparseLayer(l)) {
+                var idx_w = try getReq(w, pfx ++ "self_attn.sparse_indexer_w.weight", .{l});
+                var idx: fwd.Indexer = .{
+                    .q = .{ .w = try getReq(w, pfx ++ "self_attn.sparse_indexer_q.weight", .{l}) },
+                    .q_norm = try getReq(w, pfx ++ "self_attn.sparse_indexer_q_norm.weight", .{l}),
+                    .k = .{ .w = try getReq(w, pfx ++ "self_attn.sparse_indexer_k.weight", .{l}) },
+                    .k_norm_w = try getReq(w, pfx ++ "self_attn.sparse_indexer_k_norm.weight", .{l}),
+                    .k_norm_b = try getReq(w, pfx ++ "self_attn.sparse_indexer_k_norm.bias", .{l}),
+                    .z = .{ .w = try getReq(w, pfx ++ "self_attn.sparse_indexer_z.weight", .{l}) },
+                    .w = idx_w,
+                };
+                if (comptime @hasField(fwd.Indexer, "w_bf16")) {
+                    if (mlx.mlx_array_dtype(idx_w) == .float32) {
+                        const wb = try m.cacheBf16Owned(idx_w, s);
+                        dropWeight(w, pfx ++ "self_attn.sparse_indexer_w.weight", .{l});
+                        idx_w = wb;
+                        idx.w = wb;
+                    }
+                    idx.w_bf16 = idx_w;
+                }
+                indexer = idx;
+                const idx_span = cfg.sparse_config.rope_dim;
+                const idx_key: RopeCacheKey = .{
+                    .span = idx_span,
+                    .theta_bits = attn_key.theta_bits,
+                    .has_scaling = attn_key.has_scaling,
+                    .factor_bits = attn_key.factor_bits,
+                    .low_bits = attn_key.low_bits,
+                    .high_bits = attn_key.high_bits,
+                    .orig = attn_key.orig,
+                };
+                idx_inv = rope_cache.get(idx_key) orelse blk: {
+                    const rs: ?step5_rope.RopeScaling = if (sc_opt) |sc| .{
+                        .factor = sc.factor,
+                        .low_freq_factor = sc.low_freq_factor,
+                        .high_freq_factor = sc.high_freq_factor,
+                        .original_max_position_embeddings = @floatFromInt(sc.original_max_position_embeddings),
+                    } else null;
+                    try m.owned_arrays.ensureUnusedCapacity(gpa, 1);
+                    try rope_cache.ensureUnusedCapacity(gpa, 1);
+                    const inv = try step5_rope.buildInvFreqArray(gpa, idx_span, theta, rs);
+                    m.owned_arrays.appendAssumeCapacity(inv);
+                    rope_cache.putAssumeCapacity(idx_key, inv);
+                    break :blk inv;
+                };
+            }
+
+            const ffn: fwd.Ffn = if (cfg.isMoeLayer(l)) blk: {
+                const need_bf16_experts = !m.streamed and m.quant.expert == null;
+                if (m.quant.expert != null and !m.streamed) {
+                    m.stq_experts[l] = try step5_stq.loadExperts(w, l, s, gpa) orelse {
+                        log.err("step5_vl: pack stamps expert_quant and layer {d} has no pair_major expert group\n", .{l});
+                        return error.Step5ExpertLayout;
+                    };
+                }
+                break :blk .{ .moe = .{
+                    .gate = try getReq(w, pfx ++ "moe.gate.weight", .{l}),
+                    .router_bias = if (cfg.use_moe_router_bias) try getReq(w, pfx ++ "moe.router_bias", .{l}) else getOpt(w, pfx ++ "moe.router_bias", .{l}),
+                    .gate_proj = if (need_bf16_experts) try getReq(w, pfx ++ "moe.gate_proj.weight", .{l}) else none,
+                    .up_proj = if (need_bf16_experts) try getReq(w, pfx ++ "moe.up_proj.weight", .{l}) else none,
+                    .down_proj = if (need_bf16_experts) try getReq(w, pfx ++ "moe.down_proj.weight", .{l}) else none,
+                    .share = .{
+                        .gate = try m.lin(w, pfx ++ "share_expert.gate_proj", .{l}),
+                        .up = try m.lin(w, pfx ++ "share_expert.up_proj", .{l}),
+                        .down = try m.lin(w, pfx ++ "share_expert.down_proj", .{l}),
+                    },
+                } };
+            } else .{ .dense = .{
+                .gate = try m.lin(w, pfx ++ "mlp.gate_proj", .{l}),
+                .up = try m.lin(w, pfx ++ "mlp.up_proj", .{l}),
+                .down = try m.lin(w, pfx ++ "mlp.down_proj", .{l}),
+            } };
+
+            var attn: fwd.Attn = .{
+                .qkv = qkv_packed,
+                .q = q_lin,
+                .k = k_lin,
+                .v = v_lin,
+                .o = try m.lin(w, pfx ++ "self_attn.o_proj", .{l}),
+                .g = if (cfg.use_head_wise_attn_gate) .{ .w = try getReq(w, pfx ++ "self_attn.g_proj.weight", .{l}) } else null,
+                .q_norm = try getReq(w, pfx ++ "self_attn.q_norm.weight", .{l}),
+                .k_norm = try getReq(w, pfx ++ "self_attn.k_norm.weight", .{l}),
+                .indexer = indexer,
+            };
+            if (comptime @hasField(fwd.Attn, "kv_packed")) {
+                attn.kv_packed = kv_packed;
+            }
+            m.layers[l] = .{
+                .idx = l,
+                .input_norm = try getReq(w, pfx ++ "input_layernorm.weight", .{l}),
+                .post_norm = try getReq(w, pfx ++ "post_attention_layernorm.weight", .{l}),
+                .attn = attn,
+                .attn_inv_freq = attn_inv,
+                .idx_inv_freq = idx_inv,
+                .ffn = ffn,
+            };
+        }
+
+        if (!src.served) if (cfg.vision_config) |vc| {
+            if (w.get("vision_model.conv1.weight") != null) {
+                m.vision = try step5_vision.Tower.init(gpa, vc, w);
+            }
+        };
+        {
+            const owned_scope = mlx.engine.widePhase();
+            defer owned_scope.end();
+            const z = [_]u8{0};
+            m.placeholder = try mlx.newData(&z, &.{1}, .uint8);
+        }
+        return m;
+    }
+
+    pub fn deinit(self: *Model) void {
+        self.unpin();
+        self.dropLastMoeAcc();
+        self.freeLogitsBlocks();
+        if (self.ids_fixed) |a| {
+            _ = mlx.mlx_array_free(a);
+            self.ids_fixed = null;
+        }
+        if (self.placeholder) |a| {
+            _ = mlx.mlx_array_free(a);
+            self.placeholder = null;
+        }
+        if (self.recorded) |p| {
+            p.destroy(self.gpa);
+            self.recorded = null;
+        }
+        if (self.plans) |p| {
+            p.destroy(self.gpa);
+            self.plans = null;
+        }
+        for (self.seats) |*seat| seat.req.deinit();
+        if (self.seats.len > 0) self.gpa.free(self.seats);
+        self.seats = &.{};
+        self.own.deinit();
+        for (&self.stq_experts) |*rb| if (rb.*) |*b| {
+            b.deinit();
+            rb.* = null;
+        };
+        if (self.embed_gather) |*g| {
+            g.deinit(self.gpa);
+            self.embed_gather = null;
+        }
+        self.freePrefetchBias();
+        if (self.vision) |*v| v.deinit();
+        self.vision = null;
+        for (self.owned_arrays.items) |a| _ = mlx.mlx_array_free(a);
+        self.owned_arrays.deinit(self.gpa);
+        self.stream_scratch.deinit(self.gpa);
+        self.gpa.destroy(self);
+    }
+
+    pub fn initPrefetchBias(self: *Model) !void {
+        var o: Ops = .{ .s = self.s };
+        defer o.deinit();
+        var layers: [max_layers]usize = undefined;
+        var bfs: [max_layers]Arr = undefined;
+        var count: usize = 0;
+        for (0..self.config.num_hidden_layers) |l| {
+            const moe = switch (self.layers[l].ffn) {
+                .moe => |m| m,
+                .dense => continue,
+            };
+            if (self.router_bias_host[l] != null) continue;
+            if (moe.router_bias) |rb| {
+                bfs[count] = try o.contiguous(try o.cast(rb, .float32));
+                layers[count] = l;
+                count += 1;
+            } else {
+                const zeros = try self.gpa.alloc(f32, self.config.moe_num_experts);
+                @memset(zeros, 0);
+                self.router_bias_host[l] = zeros;
+            }
+        }
+        if (count == 0) return;
+        const vec = mlx.mlx_vector_array_new_data(&bfs, count);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        try mlx.check(mlx.mlx_eval(vec));
+        for (layers[0..count], bfs[0..count]) |l, bf| {
+            const raw = try mlx.hostResult(f32, bf, null);
+            const copy = try self.gpa.alloc(f32, raw.len);
+            @memcpy(copy, raw);
+            self.router_bias_host[l] = copy;
+        }
+    }
+
+    fn freePrefetchBias(self: *Model) void {
+        for (&self.router_bias_host) |*slot| {
+            if (slot.*) |b| self.gpa.free(b);
+            slot.* = null;
+        }
+    }
+
+    fn packRowsOwned(self: *Model, parts: []const Arr, s: mlx.mlx_stream) !Arr {
+        if (try owned_weights.stack(parts, .rows)) |stacked| {
+            errdefer _ = mlx.mlx_array_free(stacked);
+            try self.owned_arrays.append(self.gpa, stacked);
+            return stacked;
+        }
+        const owned_scope = mlx.engine.widePhase();
+        defer owned_scope.end();
+        var o: Ops = .{ .s = s };
+        defer o.deinit();
+        const cat = try o.result(try o.contiguous(try o.concat(parts, 0)));
+        errdefer _ = mlx.mlx_array_free(cat);
+        try mlx.check(mlx.mlx_array_eval(cat));
+        try self.owned_arrays.append(self.gpa, cat);
+        return cat;
+    }
+
+    fn sliceRowsOwned(self: *Model, src: Arr, start_row: c_int, stop_row: c_int, cols: c_int, s: mlx.mlx_stream) !Arr {
+        var view = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(view);
+        try mlx.check(mlx.mlx_slice(&view, src, &[_]c_int{ start_row, 0 }, 2, &[_]c_int{ stop_row, cols }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        try mlx.check(mlx.mlx_array_eval(view));
+        try self.owned_arrays.append(self.gpa, view);
+        return view;
+    }
+
+    fn cacheBf16Owned(self: *Model, src: Arr, s: mlx.mlx_stream) !Arr {
+        const n = mlx.mlx_array_size(src);
+        if (n * 2 >= model_mod.importFloor(mlx.engine.own_weights)) {
+            try mlx.check(mlx.mlx_array_eval(src));
+            const raw = (mlx.mlx_array_data_float32(src) orelse return error.HostRead)[0..n];
+            var region: ?*model_mod.MappedRegion = try model_mod.ownedRegion(n * 2);
+            errdefer if (region) |r| model_mod.destroyRegion(r);
+            const dst = std.mem.bytesAsSlice(u16, region.?.ptr[0 .. n * 2]);
+            for (raw, dst) |v, *d| d.* = f32ToBf16Rne(v);
+            const wrapped = try model_mod.wrapOwned(&region, mlx.getShape(src), .bfloat16);
+            errdefer _ = mlx.mlx_array_free(wrapped);
+            try self.owned_arrays.append(self.gpa, wrapped);
+            return wrapped;
+        }
+        const owned_scope = mlx.engine.widePhase();
+        defer owned_scope.end();
+        var o: Ops = .{ .s = s };
+        defer o.deinit();
+        const cast = try o.result(try o.contiguous(try o.cast(src, .bfloat16)));
+        errdefer _ = mlx.mlx_array_free(cast);
+        try mlx.check(mlx.mlx_array_eval(cast));
+        try self.owned_arrays.append(self.gpa, cast);
+        return cast;
+    }
+
+    fn loadStq(self: *Model, w: *const model_mod.Weights, comptime fmt: []const u8, args: anytype) !?step5_stq.Bank {
+        var buf: [160]u8 = undefined;
+        const base = std.fmt.bufPrint(&buf, fmt, args) catch return error.Step5WeightName;
+        return step5_stq.load(w, base, self.quant.trunk, &self.owned_arrays, self.gpa, self.s);
+    }
+
+    pub fn lin(self: *Model, w: *const model_mod.Weights, comptime fmt: []const u8, args: anytype) !fwd.Lin {
+        if (try self.loadStq(w, fmt, args)) |b| return .{ .stq = b };
+        return fwd.Lin.dense(try getReq(w, fmt ++ ".weight", args));
+    }
+
+    fn dropLastMoeAcc(self: *Model) void {
+        if (self.last_moe_acc) |a| {
+            _ = mlx.mlx_array_free(a);
+            self.last_moe_acc = null;
+        }
+    }
+
+    pub fn reset(self: *Model) void {
+        self.dropLastMoeAcc();
+        const r = self.req();
+        const was_bound = self.bound;
+        r.reset();
+        if (was_bound == r) self.bound = r;
+    }
+
+    pub fn empty(self: *Model) void {
+        self.dropLastMoeAcc();
+        self.req().empty();
+    }
+
+    pub fn newRequest(self: *const Model, kv: kv_quant.KVQuantConfig) Request {
+        return Request.initConfig(self.config, kv);
+    }
+
+    // ── Logits & Input Fixed Blocks (D19 / D97) ──────────────────────────────────────────────────
+
+    pub const RowsLmHeadNax = struct {
+        m: *Model,
+        prev: ?bool,
+
+        pub fn end(self: RowsLmHeadNax) void {
+            self.m.rows_lm_head_nax = self.prev;
+        }
+    };
+
+    pub fn pushRowsLmHeadNax(self: *Model, v: ?bool) RowsLmHeadNax {
+        const saved: RowsLmHeadNax = .{ .m = self, .prev = self.rows_lm_head_nax };
+        self.rows_lm_head_nax = v;
+        return saved;
+    }
+
+    pub fn makeLogitsBlocks(self: *Model) !void {
+        try fixed_ring.ensureShapeSlice(&self.logits_fixed, &.{ self.logits_rows, ci(self.config.vocab_size) }, .float32, self.s);
+        self.logits_turn = 0;
+    }
+
+    pub fn freeLogitsBlocks(self: *Model) void {
+        fixed_ring.freeSlice(&self.logits_fixed);
+    }
+
+    pub fn makeRequestLogits(self: *Model, r: *Request) !void {
+        if (r.logits_fixed[0] != null and r.logits_fixed[1] != null) return;
+        const owned = mlx.engine.widePhase();
+        defer owned.end();
+        try fixed_ring.ensureShapeSlice(&r.logits_fixed, &.{ self.logits_rows, ci(self.config.vocab_size) }, .float32, self.s);
+    }
+
+    pub const ids_rows: c_int = @import("../bills.zig").PREFILL_CHUNK_LADDER[0];
+
+    pub fn makeIdsBlock(self: *Model) !void {
+        try fixed_ring.ensureShape(&self.ids_fixed, &.{ 1, ids_rows }, .uint32, self.s);
+    }
+
+    pub fn idsInput(self: *Model, ids: []const i32) !Arr {
+        if (ids.len > ids_rows) return error.Step5IdsPastBlock;
+        const block = self.ids_fixed orelse return error.Step5IdsBlockMissing;
+        const host = std.mem.bytesAsSlice(u32, try mlx.engine.hostWritable(block));
+        for (host[0..ids.len], ids) |*d, v| d.* = @bitCast(v);
+        var view = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(view);
+        try mlx.check(mlx.mlx_slice(&view, block, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 1, ci(ids.len) }, 2, &[_]c_int{ 1, 1 }, 2, self.s));
+        return view;
+    }
+
+    // ── Embedding & Splice ───────────────────────────────────────────────────────────────────────
+
+    pub fn splicesImage(self: *const Model, ids: []const u32, image: ?VisionRows) bool {
+        const vr = image orelse return false;
+        const n_img = mlx.mlx_array_size(vr.rows) / self.config.hidden_size;
+        return vr.offset < n_img and std.mem.indexOfScalar(u32, ids, self.config.image_token_id) != null;
+    }
+
+    /// Embeds token ids to FP32 `[ids.len, hidden]` residual rows (caller owns).
+    pub fn embedRows(self: *Model, ids: []const u32) !Arr {
+        return self.embedRowsWith(ids, null);
+    }
+
+    fn embedTextRows(self: *const Model, o: *Ops, ids: []const u32) !Arr {
+        if (self.embed_gpu) |g| return o.own(try g.rows(self.gpa, o.s, ids));
+        if (self.embed_gather) |g| {
+            const out = try self.gpa.alloc(f32, ids.len * g.dim);
+            defer self.gpa.free(out);
+            try g.rows(self.gpa, ids, out);
+            const arr = try o.own(try mlx.newData(out.ptr, &.{ ci(ids.len), ci(g.dim) }, .float32));
+            try mlx.check(mlx.mlx_array_eval(arr));
+            return arr;
+        }
+        const id_arr = try o.own(try mlx.newData(ids.ptr, &.{ci(ids.len)}, .uint32));
+        return o.cast(try o.take(self.embed, id_arr, 0), .float32);
+    }
+
+    /// Embeds `ids` with optional `VisionRows` spliced at `image_token_id`, returning FP32 `[ids.len, hidden]` (caller owns).
+    pub fn embedRowsWith(self: *Model, ids: []const u32, image: ?VisionRows) !Arr {
+        if (ids.len == 0) return error.Step5EmptyInput;
+        const splicing = self.splicesImage(ids, image);
+        var safe_ids: []const u32 = ids;
+        var safe_buf: ?[]u32 = null;
+        defer if (safe_buf) |b| self.gpa.free(b);
+        var img_count: usize = 0;
+        if (splicing) {
+            const b = try self.gpa.alloc(u32, ids.len);
+            safe_buf = b;
+            for (ids, b) |id, *dst| {
+                if (id == self.config.image_token_id) {
+                    dst.* = 0;
+                    img_count += 1;
+                } else dst.* = id;
+            }
+            safe_ids = b;
+            const vr = image.?;
+            const total_elems = mlx.mlx_array_size(vr.rows);
+            if (total_elems % self.config.hidden_size != 0) return error.Step5ImageSpliceMismatch;
+            const n_img = total_elems / self.config.hidden_size;
+            const end = std.math.add(usize, vr.offset, img_count) catch return error.Step5ImageSpliceMismatch;
+            if (end > n_img) return error.Step5ImageSpliceMismatch;
+        }
+
+        var o: Ops = .{ .s = self.s };
+        defer o.deinit();
+        const text_f32 = try self.embedTextRows(&o, safe_ids);
+
+        if (!splicing or img_count == 0) return o.result(text_f32);
+
+        const vr = image.?;
+        const flat_img = try o.reshape(vr.rows, &.{ @intCast(mlx.mlx_array_size(vr.rows) / self.config.hidden_size), ci(self.config.hidden_size) });
+        const img_slice = try o.cast(try o.slice(flat_img, 0, ci(vr.offset), ci(vr.offset + img_count)), .float32);
+        const combined = try o.concat(&.{ text_f32, img_slice }, 0);
+        const gather_idx = try self.gpa.alloc(u32, ids.len);
+        defer self.gpa.free(gather_idx);
+        var img_cursor: usize = 0;
+        for (ids, gather_idx, 0..) |id, *dst, ti| {
+            if (id == self.config.image_token_id) {
+                dst.* = @intCast(ids.len + img_cursor);
+                img_cursor += 1;
+            } else dst.* = @intCast(ti);
+        }
+        const idx_arr = try o.own(try mlx.newData(gather_idx.ptr, &.{ci(ids.len)}, .uint32));
+        return o.result(try o.take(combined, idx_arr, 0));
+    }
+
+    // ── Per-Layer Pass & MoE Dispatch (BF16 / STQ × Resident / Streamed) ─────────────────────────
+
+    /// Runs layer `l` on `self.req()` at position `pos`, returning `[T, hidden]` FP32 (caller owns).
+    pub fn passLayer(self: *Model, l: usize, hs: Arr, pos: usize) !Arr {
+        var lo: Ops = .{ .s = self.s };
+        defer lo.deinit();
+        const req_ = self.req();
+        const layer = &self.layers[l];
+        const at: ?fwd.At = if (self.tap) |tp| .{ .tap = tp, .layer = l } else null;
+        const attn_in = try fwd.preAttn(&lo, &self.config, layer, hs, at);
+        const attn_out = try fwd.forwardAttn(&lo, self.gpa, &self.config, layer, attn_in, &req_.state[l], pos, at, null);
+        const mid = try fwd.postAttn(&lo, &self.config, layer, hs, attn_out, at);
+        const ffn_out = try self.runFfn(&lo, l, mid.ffn_in, at);
+        const out = try lo.binary(.add, mid.residual_mid, ffn_out);
+        return lo.result(out);
+    }
+
+    /// Releases layer `l`'s state (used by `step5_layer_major.zig` immediately after finishing a layer).
+    pub fn releaseLayer(self: *Model, l: usize) void {
+        if (l < self.config.num_hidden_layers) self.req().state[l].deinit();
+    }
+
+    /// Final RMSNorm + `lm_head` according to `mode`, tapping `.head_in` when `self.tap != null`. Caller owns result.
+    pub fn readout(self: *Model, hs: Arr, mode: Readout) !Arr {
+        if (mode == .none) {
+            if (self.tap) |tp| {
+                var o: Ops = .{ .s = self.s };
+                defer o.deinit();
+                const normed = try fwd.rmsNorm(&o, hs, self.final_norm, self.config.rms_norm_eps, true, .bfloat16);
+                try fwd.At.input(.{ .tap = tp, .layer = self.config.num_hidden_layers }, .head_in, normed);
+            }
+            return none;
+        }
+        var o: Ops = .{ .s = self.s };
+        defer o.deinit();
+        const at: ?fwd.At = if (self.tap) |tp| .{ .tap = tp, .layer = self.config.num_hidden_layers } else null;
+        const all_logits = mode == .all;
+        const hidden_last = mode == .hidden_last;
+        const out = try fwd.forwardHeadWith(&o, &self.config, hs, self.final_norm, self.lm_head, all_logits, hidden_last, self.rows_lm_head_nax orelse false, at);
+        return o.result(out);
+    }
+
+    fn runFfn(self: *Model, o: *Ops, l: usize, ffn_in: Arr, at: ?fwd.At) !Arr {
+        const layer = &self.layers[l];
+        return switch (layer.ffn) {
+            .dense => |mlp| blk: {
+                const mlp_out = try fwd.forwardDenseMlp(o, ffn_in, mlp, self.config.swigluLimit(l), at);
+                break :blk try o.cast(mlp_out, .float32);
+            },
+            .moe => |moe| try self.runMoe(o, l, moe, ffn_in, at),
+        };
+    }
+
+    fn runMoe(self: *Model, o: *Ops, l: usize, moe: fwd.Moe, ffn_in: Arr, at: ?fwd.At) !Arr {
+        if (self.stq_experts[l]) |*rb| return self.moeStqRouted(o, l, moe, ffn_in, rb, null, at);
+        const engine = self.experts orelse return self.moeBf16Resident(o, l, moe, ffn_in, at);
+        if (self.quant.expert != null) {
+            if (engine.residentRoute(@intCast(l))) |rr| return self.moeStqRouted(o, l, moe, ffn_in, rr.bank, rr.map, at);
+            return self.moeStqStreamed(o, l, moe, ffn_in, engine, at);
+        }
+        return self.moeBf16Streamed(o, l, moe, ffn_in, engine, at);
+    }
+
+    fn moeBf16Resident(self: *Model, o: *Ops, l: usize, moe: fwd.Moe, ffn_in: Arr, at: ?fwd.At) !Arr {
+        const e_num = self.config.moe_num_experts;
+        const top_k = self.config.moe_top_k;
+        const limit = self.config.swigluLimit(l);
+        const routed = try fwd.routeLayer(o, self.gpa, &self.config, moe, ffn_in, null, null);
+        const ids_host = try fwd.hostPicks(self.gpa, o, routed.picks, @intCast(e_num));
+        defer self.gpa.free(ids_host);
+        if (at) |a| try a.tap.routes(a.tap.ctx, a.layer, ids_host, routed.weights);
+        const moe_out = try fwd.forwardBf16Banks(o, self.gpa, ffn_in, ids_host, routed.weights, moe.gate_proj, moe.up_proj, moe.down_proj, top_k, limit, .bfloat16, at);
+        const shared_out = try fwd.forwardShared(o, &self.config, l, moe, ffn_in, at);
+        return o.binary(.add, try o.cast(moe_out, .float32), try o.cast(shared_out, .float32));
+    }
+
+    fn moeBf16Streamed(self: *Model, o: *Ops, l: usize, moe: fwd.Moe, ffn_in: Arr, engine: *expert_stream.Engine, at: ?fwd.At) !Arr {
+        const e_num = self.config.moe_num_experts;
+        const top_k = self.config.moe_top_k;
+        const limit = self.config.swigluLimit(l);
+        const rows_in: usize = @intCast(mlx.getShape(ffn_in)[0]);
+        const pen = if (rows_in <= exl3.kernels.DECODE_ROWS_MAX) try self.cachePenalty(o, engine, l) else null;
+        const routed = try fwd.routeLayer(o, self.gpa, &self.config, moe, ffn_in, pen, null);
+        const ids_host = try fwd.hostPicks(self.gpa, o, routed.picks, @intCast(e_num));
+        defer self.gpa.free(ids_host);
+        if (at) |a| try a.tap.routes(a.tap.ctx, a.layer, ids_host, routed.weights);
+
+        // Pinned all-experts layer (layer-major capture).
+        if (self.pinned) |*p| if (p.layer == l) {
+            const slot_ids = try self.gpa.alloc(u32, ids_host.len);
+            defer self.gpa.free(slot_ids);
+            for (ids_host, slot_ids) |e, *d| d.* = p.prepared.remapped[e];
+            const moe_out = try fwd.forwardBf16Banks(
+                o,
+                self.gpa,
+                ffn_in,
+                slot_ids,
+                routed.weights,
+                p.prepared.quantOperand(.gate_w),
+                p.prepared.quantOperand(.up_w),
+                p.prepared.quantOperand(.down_w),
+                top_k,
+                limit,
+                .bfloat16,
+                at,
+            );
+            const shared_out = try fwd.forwardShared(o, &self.config, l, moe, ffn_in, at);
+            return o.binary(.add, try o.cast(moe_out, .float32), try o.cast(shared_out, .float32));
+        };
+
+        const slots_cap = engine.slotsPerLayer();
+        const has_union = !engine.geometry.union_within_cache;
+        const t = mlx.getShape(ffn_in)[0];
+        const h = mlx.getShape(ffn_in)[1];
+
+        // When a union workspace is available, or all picks fit within cache slots in one group, run in a single pass.
+        if (has_union or ids_host.len <= slots_cap) {
+            const occurrences = try self.gpa.alloc(u16, ids_host.len);
+            defer self.gpa.free(occurrences);
+            const slot_ids = try self.gpa.alloc(u32, ids_host.len);
+            defer self.gpa.free(slot_ids);
+            for (ids_host, occurrences) |v, *d| d.* = @intCast(v);
+            var prepared = try prepareRoute(engine, @intCast(l), occurrences, @min(ids_host.len, e_num));
+            defer prepared.deinit();
+            for (prepared.remapped, slot_ids) |v, *d| d.* = v;
+            const moe_out = try fwd.forwardBf16Banks(
+                o,
+                self.gpa,
+                ffn_in,
+                slot_ids,
+                routed.weights,
+                prepared.quantOperand(.gate_w),
+                prepared.quantOperand(.up_w),
+                prepared.quantOperand(.down_w),
+                top_k,
+                limit,
+                .bfloat16,
+                at,
+            );
+            const shared_out = try fwd.forwardShared(o, &self.config, l, moe, ffn_in, at);
+            return o.binary(.add, try o.cast(moe_out, .float32), try o.cast(shared_out, .float32));
+        }
+
+        // Cache-only multi-group batching (`union_within_cache == true`): partition distinct experts into cache-sized groups.
+        const groups = try expertGroups(self.gpa, ids_host, slots_cap);
+        defer self.gpa.free(groups);
+        const max_g = mostGroups(ids_host.len, e_num, slots_cap);
+        const real_g = groupCount(groups);
+        const n_groups: u32 = if (max_g > 1)
+            if (plan_api.choose(@src(), bool, real_g > 1)) @intCast(plan_api.bound(real_g, max_g)) else 1
+        else
+            1;
+        const occurrences = try self.gpa.alloc(u16, ids_host.len);
+        defer self.gpa.free(occurrences);
+        const slot_ids = try self.gpa.alloc(u32, ids_host.len);
+        defer self.gpa.free(slot_ids);
+        const mask_v = try self.gpa.alloc(f32, ids_host.len);
+        defer self.gpa.free(mask_v);
+
+        var sum = try fwd.placedZeros(o.s, t, h);
+        var handed = false;
+        errdefer if (!handed) {
+            _ = mlx.mlx_array_free(sum);
+        };
+        var gi: u32 = 0;
+        while (gi < n_groups) : (gi += 1) {
+            var first: u16 = 0;
+            for (ids_host, groups) |v, gv| if (gv == gi) {
+                first = @intCast(v);
+                break;
+            };
+            for (ids_host, groups, occurrences, mask_v) |v, gv, *d, *mv| {
+                d.* = if (gv == gi) @intCast(v) else first;
+                mv.* = if (gv == gi) 1 else 0;
+            }
+            var prepared = try prepareRoute(engine, @intCast(l), occurrences, @min(ids_host.len, slots_cap));
+            defer prepared.deinit();
+            for (prepared.remapped, slot_ids) |v, *d| d.* = v;
+            {
+                var go: Ops = .{ .s = o.s };
+                defer go.deinit();
+                const mask = try go.own(mlx.mlx_array_new_data(mask_v.ptr, &[_]c_int{ t, ci(top_k) }, 2, .float32));
+                const w = try go.binary(.mul, routed.weights, mask);
+                const part = try fwd.forwardBf16Banks(
+                    &go,
+                    self.gpa,
+                    ffn_in,
+                    slot_ids,
+                    w,
+                    prepared.quantOperand(.gate_w),
+                    prepared.quantOperand(.up_w),
+                    prepared.quantOperand(.down_w),
+                    top_k,
+                    limit,
+                    .float32,
+                    at,
+                );
+                const val = try go.binary(.add, sum, part);
+                try fwd.landRowsAsync(o.s, &sum, val);
+            }
+            if (gi + 1 < n_groups and mlx.engine.isStream(o.s)) try mlx.check(mlx.mlx_array_eval(sum));
+        }
+        handed = true;
+        const acc = try o.own(sum);
+        const shared_out = try fwd.forwardShared(o, &self.config, l, moe, ffn_in, at);
+        return o.binary(.add, try o.cast(try o.cast(acc, .bfloat16), .float32), try o.cast(shared_out, .float32));
+    }
+
+    fn moeStqRouted(self: *Model, o: *Ops, l: usize, moe: fwd.Moe, ffn_in: Arr, rb: *const exl3.Ragged, slot_map: ?Arr, at: ?fwd.At) !Arr {
+        const routed = try fwd.routeLayer(o, self.gpa, &self.config, moe, ffn_in, null, slot_map);
+        if (at) |a| {
+            const host = try fwd.hostPicks(self.gpa, o, routed.picks, @intCast(self.config.moe_num_experts));
+            defer self.gpa.free(host);
+            try a.tap.routes(a.tap.ctx, a.layer, host, routed.weights);
+        }
+        const slots = if (comptime @hasField(fwd.Routed, "slots")) routed.slots orelse routed.picks else routed.picks;
+        const limit = self.config.swigluLimit(l);
+        const moe_out = try o.own(try step5_stq.routedAs(o.s, self.quant.expert.?, limit, rb, ffn_in, slots, routed.weights, .bfloat16));
+        const shared_out = try fwd.forwardShared(o, &self.config, l, moe, ffn_in, at);
+        return o.binary(.add, try o.cast(moe_out, .float32), try o.cast(shared_out, .float32));
+    }
+
+    fn cachePenalty(self: *Model, o: *Ops, engine: *expert_stream.Engine, l: usize) !?Arr {
+        if (!(engine.cache_bias > 0)) return null;
+        const experts = self.config.moe_num_experts;
+        const host = try StreamScratch.ensure(f32, &self.stream_scratch.penalty, self.gpa, experts);
+        if (!try engine.cachePenaltyHost(@intCast(l), host)) return null;
+        return try o.own(try mlx.newData(host.ptr, &[_]c_int{ci(experts)}, .float32));
+    }
+
+    fn moeStqStreamed(self: *Model, o: *Ops, l: usize, moe: fwd.Moe, ffn_in: Arr, engine: *expert_stream.Engine, at: ?fwd.At) !Arr {
+        std.debug.assert(!self.stream_scratch.in_use);
+        self.stream_scratch.in_use = true;
+        defer self.stream_scratch.in_use = false;
+        const dry = mlx.engine.dryOn();
+        const rows_in: usize = @intCast(mlx.getShape(ffn_in)[0]);
+        const limit = self.config.swigluLimit(l);
+
+        const pred_layer: ?usize = blk: {
+            if (at != null or self.prefetch_lead_rows == 0 or rows_in == 0 or rows_in > exl3.kernels.DECODE_ROWS_MAX) break :blk null;
+            const target = l + self.prefetch_lead_rows;
+            if (target >= self.config.num_hidden_layers or self.layers[target].ffn != .moe) break :blk null;
+            if (!dry and !engine.canPrefetch(@intCast(target))) break :blk null;
+            break :blk target;
+        };
+        if (mlx.engine.isStream(o.s) and !dry and rows_in <= exl3.kernels.DECODE_ROWS_MAX and engine.cache_bias > 0 and self.prefetch_lead_rows > 0 and engine.prefetchPending(@intCast(l))) try mlx.engine.submit();
+        const pen = if (rows_in <= exl3.kernels.DECODE_ROWS_MAX) try self.cachePenalty(o, engine, l) else null;
+        const routed = try fwd.routeLayer(o, self.gpa, &self.config, moe, ffn_in, pen, null);
+        const picks_c = if (mlx.mlx_array_dtype(routed.picks) == .uint32) try o.contiguous(routed.picks) else try o.contiguous(try o.cast(routed.picks, .uint32));
+        // Predict layer `l + prefetch_lead_rows` router logits in pass 1 alongside `routeLayer(l)` so reading them
+        // after `prepareRoute(l)` needs zero GPU wait and overlaps background SSD prefetch with GPU `routed(l) + Attn(l+1)`.
+        const pred_logits: ?Arr = if (pred_layer) |pl| blk: {
+            const pg = self.layers[pl].ffn.moe.gate;
+            break :blk try o.contiguous(try o.binary(.mm, try o.cast(ffn_in, .float32), try o.transpose(try o.cast(pg, .float32), &.{ 1, 0 })));
+        } else null;
+        if (mlx.engine.isStream(o.s) and !dry) try mlx.engine.submit();
+
+        const shape = mlx.getShape(routed.weights);
+        const dec = self.quant.expert.?;
+        const is_wide = shape[0] > exl3.kernels.DECODE_ROWS_MAX;
+        const use_split = at == null and is_wide and engine.grouped_union.len == expert_quant.component_count;
+        const shared_opt: ?Arr = if (at == null) try fwd.forwardShared(o, &self.config, l, moe, ffn_in, null) else null;
+        if (mlx.engine.isStream(o.s) and !dry) try mlx.engine.submit();
+
+        const pre_async = use_split and shape[0] >= 512 and mlx.engine.isStream(o.s) and !dry and engine.geometry.drop == null and !engine.warm_cache_only;
+        if (pre_async) {
+            if (self.last_moe_acc) |prev| {
+                self.last_moe_acc = null;
+                defer _ = mlx.mlx_array_free(prev);
+                try mlx.engine.waitWritten(prev);
+            } else if (engine.pendingReaders() > 0) {
+                try mlx.check(mlx.mlx_synchronize(o.s));
+            }
+            engine.drainPendingReaders();
+            try engine.startPrefillSplit(@intCast(l));
+        }
+        errdefer if (pre_async) engine.cancelPrefillSplit();
+
+        const e_num: u32 = @intCast(self.config.moe_num_experts);
+        const host = if (is_wide)
+            try fwd.hostPicksInto(self.gpa, &self.stream_scratch.picks, o, picks_c, e_num)
+        else
+            try fwd.hostPicksAsyncInto(self.gpa, &self.stream_scratch.picks, o, picks_c, e_num);
+        if (at) |a| try a.tap.routes(a.tap.ctx, a.layer, host, routed.weights);
+
+        const occurrences = try StreamScratch.ensure(u16, &self.stream_scratch.occurrences, self.gpa, host.len);
+        const slots = try StreamScratch.ensure(u32, &self.stream_scratch.slots, self.gpa, host.len);
+
+        if (use_split) {
+            for (host, occurrences) |v, *d| d.* = @intCast(v);
+            var prepared = if (dry)
+                try engine.prepareDrySplit(@intCast(l), occurrences)
+            else if (pre_async)
+                try engine.finishPrefillSplit(occurrences)
+            else
+                try engine.prepareHostWide(@intCast(l), occurrences);
+            defer prepared.deinit();
+            const rb = prepared.ragged orelse return error.Step5ExpertLayout;
+            for (prepared.remapped, slots) |v, *d| d.* = v;
+            var ko: Ops = .{ .s = o.s };
+            defer ko.deinit();
+            const pk = try ko.own(mlx.mlx_array_new_data(slots.ptr, &[_]c_int{ shape[0], shape[1] }, 2, .uint32));
+            const acc = try o.own(try step5_stq.routed(ko.s, dec, limit, rb, ffn_in, pk, routed.weights));
+            if (pre_async and l + 1 < self.config.num_hidden_layers) {
+                var keep_acc = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(keep_acc);
+                try mlx.check(mlx.mlx_array_set(&keep_acc, acc));
+                try mlx.engine.submit();
+                self.dropLastMoeAcc();
+                self.last_moe_acc = keep_acc;
+            }
+            return o.binary(.add, acc, try o.cast(shared_opt.?, .float32));
+        }
+
+        const pools = engine.layerPools(@intCast(l));
+        const batches = try planStqBatches(self.gpa, &self.stream_scratch, pools, host);
+        const max_groups = batches.max_groups;
+        const groups = batches.groups;
+        const real_groups = groupCount(groups);
+        const n_groups: u32 = if (!is_wide and max_groups > 1)
+            if (plan_api.choose(@src(), bool, real_groups > 1)) @intCast(plan_api.bound(real_groups, max_groups)) else 1
+        else
+            @intCast(plan_api.bound(real_groups, max_groups));
+
+        if (max_groups == 1 and at == null) {
+            for (host, occurrences) |v, *d| d.* = @intCast(v);
+            var prepared = try prepareRoute(engine, @intCast(l), occurrences, @min(host.len, pools.minSlots()));
+            defer prepared.deinit();
+            const rb = prepared.ragged orelse return error.Step5ExpertLayout;
+            for (prepared.remapped, slots) |v, *d| d.* = v;
+            var go: Ops = .{ .s = o.s };
+            defer go.deinit();
+            const pk = try go.own(mlx.mlx_array_new_data(slots.ptr, &[_]c_int{ shape[0], shape[1] }, 2, .uint32));
+            const acc = try o.own(try step5_stq.routed(o.s, dec, limit, rb, ffn_in, pk, routed.weights));
+            const fin = try o.binary(.add, acc, try o.cast(shared_opt.?, .float32));
+            if (pred_logits) |pl_arr| {
+                if (mlx.engine.isStream(o.s) and !dry) try mlx.engine.submit();
+                issueStep5Prefetch(self, engine, pred_layer.?, pl_arr, self.config.moe_top_k);
+            }
+            return fin;
+        }
+
+        const mask_v = try StreamScratch.ensure(f32, &self.stream_scratch.mask_v, self.gpa, host.len);
+        var sum = try fwd.placedZeros(o.s, shape[0], mlx.getShape(ffn_in)[1]);
+        var handed = false;
+        errdefer if (!handed) {
+            _ = mlx.mlx_array_free(sum);
+        };
+        if (mlx.engine.isStream(o.s) and !dry) try mlx.engine.submit();
+        var gi: u32 = 0;
+        while (gi < n_groups) : (gi += 1) {
+            var first: u16 = 0;
+            for (host, groups) |v, gv| if (gv == gi) {
+                first = @intCast(v);
+                break;
+            };
+            for (host, groups, occurrences, mask_v) |v, gv, *d, *mv| {
+                d.* = if (gv == gi) @intCast(v) else first;
+                mv.* = if (gv == gi) 1 else 0;
+            }
+            var prepared = try prepareRoute(engine, @intCast(l), occurrences, @min(host.len, pools.minSlots()));
+            defer prepared.deinit();
+            const rb = prepared.ragged orelse return error.Step5ExpertLayout;
+            const skip_slot: ?u32 = if (is_wide) @intCast(rb.experts) else null;
+            for (prepared.remapped, groups, slots) |v, gv, *d| d.* = if (gv == gi) v else (skip_slot orelse v);
+            {
+                var go: Ops = .{ .s = o.s };
+                defer go.deinit();
+                const pk = try go.own(mlx.mlx_array_new_data(slots.ptr, &[_]c_int{ shape[0], shape[1] }, 2, .uint32));
+                const mask = try go.own(mlx.mlx_array_new_data(mask_v.ptr, &[_]c_int{ shape[0], shape[1] }, 2, .float32));
+                const w = try go.binary(.mul, routed.weights, mask);
+                var ko: Ops = .{ .s = o.s };
+                defer ko.deinit();
+                const part = try ko.own(try step5_stq.routed(ko.s, dec, limit, rb, ffn_in, pk, w));
+                const val = try ko.binary(.add, sum, part);
+                try fwd.landRowsAsync(ko.s, &sum, val);
+            }
+            if (gi + 1 < n_groups and mlx.engine.isStream(o.s)) try mlx.check(mlx.mlx_array_eval(sum));
+        }
+        handed = true;
+        const acc = try o.own(sum);
+        const sh_out = shared_opt orelse try fwd.forwardShared(o, &self.config, l, moe, ffn_in, at);
+        const fin = try o.binary(.add, acc, try o.cast(sh_out, .float32));
+        if (pred_logits) |pl_arr| {
+            if (mlx.engine.isStream(o.s) and !dry) try mlx.engine.submit();
+            issueStep5Prefetch(self, engine, pred_layer.?, pl_arr, self.config.moe_top_k);
+        }
+        return fin;
+    }
+
+    // ── Served Forward & Joined Decode Ticks ─────────────────────────────────────────────────────
+
+    pub fn forwardReadout(self: *Model, ids: []const u32, mode: Readout) !Arr {
+        return self.forwardSplicedServed(ids, null, mode);
+    }
+
+    pub fn forwardServed(self: *Model, ids: []const u32, image: ?VisionRows, mode: Readout) !Arr {
+        if (self.logits_fixed[0] != null and mode == .all and ids.len > @as(usize, @intCast(self.logits_rows)) and plan_api.planned()) {
+            @import("../log.zig").err("[plan] a round of {d} rows reads out more than the {d} rows the planned load's logits blocks hold\n", .{ ids.len, self.logits_rows });
+            return error.Step5ReadoutPastBlock;
+        }
+        const logits = try self.forwardSplicedServed(ids, image, mode);
+        if (!plan_api.planned() or self.logits_fixed[0] == null or mode == .none) return logits;
+        defer _ = mlx.mlx_array_free(logits);
+        const blocks: *[2]?Arr = if (self.bound) |r| &r.logits_fixed else &self.logits_fixed;
+        const turn_ptr: *u1 = if (self.bound) |r| &r.logits_turn else &self.logits_turn;
+        const turn = try pickSolePair(blocks, turn_ptr, self.s);
+        const block = &blocks[turn];
+        try writeFixed(block, logits, &.{ self.logits_rows, ci(self.config.vocab_size) }, self.s);
+        var view = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(view);
+        try mlx.check(mlx.mlx_slice(&view, block.*.?, &[_]c_int{ 0, 0 }, 2, mlx.getShape(logits).ptr, 2, &[_]c_int{ 1, 1 }, 2, self.s));
+        return view;
+    }
+
+    pub fn forwardSplicedServed(self: *Model, ids: []const u32, image: ?VisionRows, mode: Readout) !Arr {
+        const req_ = self.req();
+        const p0 = req_.pos;
+        var hs = try self.embedRowsWith(ids, image);
+        errdefer if (hs.ctx != null) {
+            _ = mlx.mlx_array_free(hs);
+        };
+        errdefer self.reset();
+        defer self.dropLastMoeAcc();
+        req_.version += 1;
+        for (0..self.config.num_hidden_layers) |l| {
+            const next = try self.passLayer(l, hs, p0);
+            _ = mlx.mlx_array_free(hs);
+            hs = next;
+        }
+        self.dropLastMoeAcc();
+        if (mode == .none and !mlx.engine.dryOn()) if (self.experts) |eng| if (eng.pendingReaders() > 0) {
+            try mlx.check(mlx.mlx_array_eval(hs));
+            eng.drainPendingReaders();
+        };
+        const logits = try self.readout(hs, mode);
+        errdefer if (mode != .none) {
+            _ = mlx.mlx_array_free(logits);
+        };
+        _ = mlx.mlx_array_free(hs);
+        hs = none;
+        try self.submitState(if (mode == .none) null else logits);
+        req_.pos = p0 + ids.len;
+        return logits;
+    }
+
+    /// Joined single-token decode across `segs[0..N]` concurrent requests (`1 <= N <= joinedRowsMax()`).
+    pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
+        const max_rows: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
+        const n = segs.len;
+        if (n == 0 or n > @as(usize, @intCast(fwd.joinedRowsMax()))) return error.Step5RowsWidth;
+        for (segs, 0..) |sg, i| for (segs[0..i]) |other| {
+            if (other.request == sg.request) return error.Step5RowsSameRequest;
+        };
+        errdefer for (segs) |sg| sg.request.reset();
+
+        var ids_buf: [max_rows]u32 = undefined;
+        var pos_buf: [max_rows]c_int = undefined;
+        var state_ptrs: [max_rows]*step5_store.LayerState = undefined;
+        for (segs, 0..) |sg, i| {
+            ids_buf[i] = sg.id;
+            pos_buf[i] = @intCast(sg.request.pos);
+            sg.request.version += 1;
+        }
+
+        var hs = try self.embedRows(ids_buf[0..n]);
+        errdefer if (hs.ctx != null) {
+            _ = mlx.mlx_array_free(hs);
+        };
+        defer self.dropLastMoeAcc();
+
+        for (0..self.config.num_hidden_layers) |l| {
+            var lo: Ops = .{ .s = self.s };
+            defer lo.deinit();
+            for (segs, 0..) |sg, i| state_ptrs[i] = &sg.request.state[l];
+            const layer = &self.layers[l];
+            const attn_in = try fwd.preAttn(&lo, &self.config, layer, hs, null);
+            const attn_out = try fwd.forwardAttnJoined(&lo, self.gpa, &self.config, layer, attn_in, state_ptrs[0..n], pos_buf[0..n]);
+            const mid = try fwd.postAttn(&lo, &self.config, layer, hs, attn_out, null);
+            const ffn_out = try self.runFfn(&lo, l, mid.ffn_in, null);
+            const next = try lo.result(try lo.binary(.add, mid.residual_mid, ffn_out));
+            _ = mlx.mlx_array_free(hs);
+            hs = next;
+        }
+        self.dropLastMoeAcc();
+        const logits = try self.readout(hs, .all);
+        errdefer _ = mlx.mlx_array_free(logits);
+        _ = mlx.mlx_array_free(hs);
+        hs = none;
+        try self.submitStates(segs, logits);
+        for (segs) |sg| sg.request.pos += 1;
+        return logits;
+    }
+
+    // ── Wave 1 Oracle-Compatible Entry Points ────────────────────────────────────────────────────
+
+    pub fn forwardLayer(
+        self: *const Model,
+        o: *Ops,
+        req_: *Request,
+        layer_idx: usize,
+        residual: Arr,
+        pos: usize,
+        opts: ForwardOpts,
+    ) !Arr {
+        const at: ?fwd.At = if (opts.tap) |tp| .{ .tap = tp, .layer = layer_idx } else null;
+        const dbg: ?*fwd.LayerDebug = if (opts.debug) |ds| (if (layer_idx < ds.len) &ds[layer_idx] else null) else null;
+        return fwd.forwardLayer(o, self.gpa, &self.config, &self.layers[layer_idx], residual, &req_.state[layer_idx], pos, at, dbg);
+    }
+
+    pub fn forward(self: *const Model, o: *Ops, req_: *Request, ids: []const u32, opts: ForwardOpts) !Arr {
+        if (ids.len == 0) return error.Step5EmptyInput;
+        const embeds = try self.embedTextRows(o, ids);
+        return self.forwardEmbeds(o, req_, embeds, opts);
+    }
+
+    pub fn forwardSpliced(
+        self: *const Model,
+        o: *Ops,
+        req_: *Request,
+        ids: []const u32,
+        image_embeds: Arr,
+        opts: ForwardOpts,
+    ) !Arr {
+        if (ids.len == 0) return error.Step5EmptyInput;
+        const img_id = self.config.image_token_id;
+        const safe_ids = try self.gpa.alloc(u32, ids.len);
+        defer self.gpa.free(safe_ids);
+        var img_count: usize = 0;
+        for (ids, safe_ids) |id, *dst| {
+            if (id == img_id) {
+                dst.* = 0;
+                img_count += 1;
+            } else dst.* = id;
+        }
+        const img_sh = mlx.getShape(image_embeds);
+        if (img_sh.len != 2 or @as(usize, @intCast(img_sh[0])) != img_count or @as(usize, @intCast(img_sh[1])) != self.config.hidden_size) {
+            return error.Step5ImageSpliceMismatch;
+        }
+        const text_embeds = try self.embedTextRows(o, safe_ids);
+        if (img_count == 0) return self.forwardEmbeds(o, req_, text_embeds, opts);
+
+        const img_cast = try o.cast(image_embeds, mlx.mlx_array_dtype(text_embeds));
+        const combined = try o.concat(&.{ text_embeds, img_cast }, 0);
+        const gather_idx = try self.gpa.alloc(u32, ids.len);
+        defer self.gpa.free(gather_idx);
+        var img_cursor: usize = 0;
+        for (ids, gather_idx, 0..) |id, *dst, ti| {
+            if (id == img_id) {
+                dst.* = @intCast(ids.len + img_cursor);
+                img_cursor += 1;
+            } else dst.* = @intCast(ti);
+        }
+        const idx_arr = try o.own(try mlx.newData(gather_idx.ptr, &.{ci(ids.len)}, .uint32));
+        const spliced = try o.take(combined, idx_arr, 0);
+        return self.forwardEmbeds(o, req_, spliced, opts);
+    }
+
+    pub fn forwardEmbeds(self: *const Model, o: *Ops, req_: *Request, embeds: Arr, opts: ForwardOpts) !Arr {
+        const sh = mlx.getShape(embeds);
+        if (sh.len != 2 or sh[0] <= 0 or @as(usize, @intCast(sh[1])) != self.config.hidden_size) return error.Step5EmbedShape;
+        const t: usize = @intCast(sh[0]);
+        const pos = req_.pos;
+
+        var residual = try o.cast(embeds, .float32);
+        for (0..self.config.num_hidden_layers) |l| {
+            var lo: Ops = .{ .s = o.s };
+            defer lo.deinit();
+            var local_dbg: fwd.LayerDebug = .{};
+            const want_dbg = if (opts.debug) |ds| l < ds.len else false;
+            const at: ?fwd.At = if (opts.tap) |tp| .{ .tap = tp, .layer = l } else null;
+            const next = try fwd.forwardLayer(
+                &lo,
+                self.gpa,
+                &self.config,
+                &self.layers[l],
+                residual,
+                &req_.state[l],
+                pos,
+                at,
+                if (want_dbg) &local_dbg else null,
+            );
+            residual = try o.own(try lo.result(next));
+            if (want_dbg) {
+                const dst = &opts.debug.?[l];
+                dst.* = .{
+                    .attn_out = if (local_dbg.attn_out) |a| try o.own(try lo.result(a)) else null,
+                    .mlp_out = if (local_dbg.mlp_out) |a| try o.own(try lo.result(a)) else null,
+                    .layer_out = residual,
+                    .router_ids = if (local_dbg.router_ids) |a| try o.own(try lo.result(a)) else null,
+                    .router_weights = if (local_dbg.router_weights) |a| try o.own(try lo.result(a)) else null,
+                    .summary_fp8 = if (local_dbg.summary_fp8) |a| try o.own(try lo.result(a)) else null,
+                    .topk_regions = if (local_dbg.topk_regions) |a| try o.own(try lo.result(a)) else null,
+                };
+            }
+        }
+        req_.pos = pos + t;
+
+        const head_at: ?fwd.At = if (opts.tap) |tp| .{ .tap = tp, .layer = self.config.num_hidden_layers } else null;
+        return fwd.forwardHead(o, &self.config, residual, self.final_norm, self.lm_head, opts.all_logits, head_at);
+    }
+
+    pub fn encodeImages(self: *const Model, o: *Ops, pixel_values: Arr, stages: ?*step5_vision.Stages) !Arr {
+        const tower = &(self.vision orelse return error.Step5NoVisionTower);
+        return tower.encodeImages(o, pixel_values, stages);
+    }
+
+    pub fn getMultimodalEmbeddings(
+        self: *const Model,
+        o: *Ops,
+        overview_pixels: Arr,
+        crop_pixels: ?Arr,
+        num_patches: ?[]const u32,
+    ) !Arr {
+        const tower = &(self.vision orelse return error.Step5NoVisionTower);
+        return tower.getMultimodalEmbeddings(o, overview_pixels, crop_pixels, num_patches);
+    }
+
+    // ── D97 State Reservation, Dry State, Live Points, Prefix Capture & Restore ────────────────────
+
+    pub fn reserveFor(self: *Model, reach: usize) !void {
+        const req_ = self.req();
+        if (reach < req_.pos) return error.Step5ReachBelowState;
+        req_.reach = reach;
+        const owned = mlx.engine.widePhase();
+        defer owned.end();
+        for (req_.state[0..self.config.num_hidden_layers]) |*st| try st.reserveFor(reach, self.s);
+        for (&req_.point_fixed) |*slot| try self.smallBlocks(slot);
+        if (self.bound != null and !self.isParkedSeat(req_) and (self.plans != null or self.logits_fixed[0] != null)) {
+            try self.makeRequestLogits(req_);
+        }
+    }
+
+    pub fn dryState(self: *Model, n: usize, reach: usize) !void {
+        if (!mlx.engine.dryOn()) return error.Step5DryStateNotDry;
+        self.reset();
+        errdefer self.reset();
+        try self.reserveFor(@max(n, reach));
+        const req_ = self.req();
+        const rsize: usize = if (self.config.sparse_config.enabled) self.config.sparse_config.region_block_size else 8;
+        for (req_.state[0..self.config.num_hidden_layers]) |*st| {
+            switch (st.*) {
+                .sliding => |*sl| sl.pos = n,
+                .dsa => |*d| {
+                    d.pos = n;
+                    if (d.kv_bf16) |*kv| kv.used = n;
+                    if (d.k_qstore) |*kv| kv.used = n;
+                    if (d.v_qstore) |*kv| kv.used = n;
+                    if (d.proxy_dim > 0 and rsize > 0) {
+                        d.summary.used = n / rsize;
+                        d.pending_len = n % rsize;
+                    }
+                },
+            }
+        }
+        req_.pos = n;
+    }
+
+    pub fn storesExceed(self: *const Model, reach: usize) bool {
+        const req_ = self.reqConst();
+        for (req_.state[0..self.config.num_hidden_layers]) |*st| {
+            if (st.storesExceed(reach, self.s)) return true;
+        }
+        return false;
+    }
+
+    fn smallBlocks(self: *Model, blocks: *[max_layers][point_arrays]?Arr) !void {
+        const req_ = self.req();
+        for (req_.state[0..self.config.num_hidden_layers], blocks[0..self.config.num_hidden_layers]) |*st, *slots| {
+            switch (st.*) {
+                .sliding => |*sl| {
+                    const srcs = slidingBlocks(sl);
+                    for (0..6) |i| if (srcs[i]) |b| if (slots[i] == null) {
+                        slots[i] = (try mlx_pages.ringBuffer(mlx.getShape(b), mlx.mlx_array_dtype(b), self.s)).array;
+                    };
+                },
+                .dsa => |*d| {
+                    if (d.pending_k_buf) |b| if (slots[7] == null) {
+                        slots[7] = (try mlx_pages.ringBuffer(mlx.getShape(b), mlx.mlx_array_dtype(b), self.s)).array;
+                    };
+                    if (d.pending_z_buf) |b| if (slots[8] == null) {
+                        slots[8] = (try mlx_pages.ringBuffer(mlx.getShape(b), mlx.mlx_array_dtype(b), self.s)).array;
+                    };
+                },
+            }
+        }
+    }
+
+    pub fn keepLivePoint(self: *Model) !void {
+        const req_ = try self.liveReq();
+        if (req_.live_points.items.len == live_point_cap) {
+            const old = req_.live_points.orderedRemove(0);
+            req_.releasePoint(&old);
+        }
+        try req_.live_points.ensureUnusedCapacity(req_.gpa orelse self.gpa, 1);
+        req_.live_points.appendAssumeCapacity(try self.point());
+    }
+
+    pub fn dropLive(self: *Model) void {
+        self.req().dropLive();
+    }
+
+    pub fn releasePoint(self: *Model, p: *const Point) void {
+        self.req().releasePoint(p);
+    }
+
+    pub fn holdsPoint(self: *const Model, p: *const Point) bool {
+        return self.reqConst().holdsPoint(p);
+    }
+
+    pub fn freeArrays(arrays: [][point_arrays]?Arr) void {
+        for (arrays) |*row| for (row) |*a| if (a.*) |x| {
+            _ = mlx.mlx_array_free(x);
+            a.* = null;
+        };
+    }
+
+    pub fn point(self: *Model) !Point {
+        const req_ = try self.liveReq();
+        const slot = try self.freeSlot();
+        req_.point_takes +%= 1;
+        if (req_.point_takes == 0) req_.point_takes = 1;
+        var p: Point = .{ .pos = req_.pos, .slot = slot, .take = req_.point_takes };
+        try self.copySmall(&req_.point_fixed[slot], &p.held, &p.pending);
+        req_.point_take[slot] = p.take;
+        return p;
+    }
+
+    fn freeSlot(self: *const Model) !u8 {
+        const req_ = self.reqConst();
+        next: for (req_.point_take, 0..) |take, i| {
+            if (take != 0) continue;
+            for (req_.point_fixed[i][0..self.config.num_hidden_layers]) |blocks| for (blocks) |b| if (b) |x| if (!try mlx.engine.sole(x)) continue :next;
+            return @intCast(i);
+        }
+        return error.Step5PointsFull;
+    }
+
+    fn copySmall(self: *Model, blocks: *[max_layers][point_arrays]?Arr, held: *[max_layers]u16, pending: *[max_layers]u8) !void {
+        const req_ = self.req();
+        const n = self.config.num_hidden_layers;
+        for (req_.state[0..n], blocks[0..n], 0..) |*st, *slots, l| {
+            held[l] = 0;
+            pending[l] = 0;
+            switch (st.*) {
+                .sliding => |*sl| {
+                    const srcs = slidingBlocks(sl);
+                    for (0..6) |i| if (srcs[i]) |b| {
+                        try writeFixed(&slots[i], b, mlx.getShape(b), self.s);
+                        held[l] |= @as(u16, 1) << @intCast(i);
+                    };
+                },
+                .dsa => |*d| {
+                    if (d.pending_len > 0) {
+                        if (d.pending_k_buf) |bk| {
+                            try writeFixed(&slots[7], bk, mlx.getShape(bk), self.s);
+                            held[l] |= 1 << 7;
+                        }
+                        if (d.pending_z_buf) |bz| {
+                            try writeFixed(&slots[8], bz, mlx.getShape(bz), self.s);
+                            held[l] |= 1 << 8;
+                        }
+                        pending[l] = @intCast(d.pending_len);
+                    }
+                },
+            }
+        }
+    }
+
+    fn heldBlocks(self: *const Model, blocks: *const [max_layers][point_arrays]?Arr, held: *const [max_layers]u16) [max_layers][point_arrays]?Arr {
+        var out: [max_layers][point_arrays]?Arr = @splat(@splat(null));
+        for (out[0..self.config.num_hidden_layers], blocks[0..self.config.num_hidden_layers], held[0..self.config.num_hidden_layers]) |*row, slots, h| {
+            for (row, slots, 0..) |*a, s, i| a.* = if (h & (@as(u16, 1) << @intCast(i)) != 0) s else null;
+        }
+        return out;
+    }
+
+    pub fn pointArrays(self: *const Model, p: *const Point, out: [][point_arrays]?Arr) !void {
+        const req_ = try self.liveReqConst();
+        const n = self.config.num_hidden_layers;
+        if (out.len != n or !req_.holdsPoint(p)) return error.Step5PointMismatch;
+        for (out) |*row| row.* = @splat(null);
+        errdefer freeArrays(out);
+        const blocks = self.heldBlocks(&req_.point_fixed[p.slot], &p.held);
+        for (out, blocks[0..n], p.pending[0..n]) |*row, src, pend| {
+            for (0..6) |i| try shareInto(&row[i], src[i]);
+            if (pend > 0) {
+                if (src[7]) |bk| row[7] = try step5_store.headRows(bk, pend, self.s);
+                if (src[8]) |bz| row[8] = try step5_store.headRows(bz, pend, self.s);
+            }
+        }
+    }
+
+    pub fn rollbackPoint(self: *Model, p: *const Point, for_rows: usize) !void {
+        const req_ = try self.liveReq();
+        if (!req_.holdsPoint(p)) return error.Step5PointMismatch;
+        const n = self.config.num_hidden_layers;
+        const arrays = self.heldBlocks(&req_.point_fixed[p.slot], &p.held);
+        return self.rollbackFrom(p.pos, arrays[0..n], p.pending[0..n], for_rows);
+    }
+
+    fn rollbackFrom(self: *Model, pos: usize, arrays: []const [point_arrays]?Arr, pending_rows: []const u8, for_rows: usize) !void {
+        const req_ = self.req();
+        const n = self.config.num_hidden_layers;
+        if (arrays.len != n or pos > req_.pos or for_rows < pos) return error.Step5PointMismatch;
+        for (req_.state[0..n], arrays, pending_rows) |*st, row, pend| switch (st.*) {
+            .sliding => {},
+            .dsa => |*d| {
+                if (pos > 0 and d.pos < pos) return error.Step5PointMismatch;
+                if (d.proxy_dim > 0 and d.region_size > 0) {
+                    const want_pend = pos % d.region_size;
+                    if (pend != want_pend) return error.Step5PointMismatch;
+                    if (want_pend > 0 and (row[7] == null or row[8] == null)) return error.Step5PointMismatch;
+                }
+            },
+        };
+        errdefer self.reset();
+        req_.version += 1;
+        for (req_.state[0..n], arrays, pending_rows) |*st, row, pend| {
+            switch (st.*) {
+                .sliding => |*sl| {
+                    const dsts = slidingBlockPtrs(sl);
+                    for (0..6) |i| if (row[i]) |src| try writeFixed(dsts[i], src, mlx.getShape(src), self.s);
+                    sl.pos = pos;
+                },
+                .dsa => |*d| {
+                    if (comptime @hasDecl(step5_store.DsaState, "truncateForRollback")) {
+                        try d.truncateForRollback(pos);
+                    } else {
+                        try d.truncate(pos);
+                    }
+                    try d.setPendingFromBlock(row[7], row[8], pend, self.s);
+                },
+            }
+        }
+        req_.pos = pos;
+        var i: usize = 0;
+        while (i < req_.live_points.items.len) {
+            if (req_.live_points.items[i].pos > pos) {
+                const q = req_.live_points.orderedRemove(i);
+                req_.releasePoint(&q);
+            } else i += 1;
+        }
+        const keep = @max(for_rows, req_.reach);
+        var need_trim = false;
+        for (req_.state[0..n]) |*st| if (st.storesExceed(keep, self.s)) {
+            need_trim = true;
+            break;
+        };
+        if (need_trim) {
+            const owned = mlx.engine.widePhase();
+            defer owned.end();
+            const cap = mlx.engine.uncapped();
+            defer mlx.engine.capped(cap);
+            for (req_.state[0..n]) |*st| try st.trimTo(keep, self.s);
+        }
+    }
+
+    pub fn capturePoint(self: *const Model, out: [][point_arrays]?Arr) !void {
+        const req_ = try self.liveReqConst();
+        try self.captureFixed(out);
+        errdefer freeArrays(out);
+        try self.captureRows(out, req_.pos);
+    }
+
+    pub fn captureFixed(self: *const Model, out: [][point_arrays]?Arr) !void {
+        const req_ = try self.liveReqConst();
+        const n = self.config.num_hidden_layers;
+        if (out.len != n) return error.Step5PointMismatch;
+        for (out) |*row| row.* = @splat(null);
+        errdefer freeArrays(out);
+        for (req_.state[0..n], out) |*st, *row| {
+            switch (st.*) {
+                .sliding => |*sl| {
+                    const srcs = slidingBlocks(sl);
+                    for (0..6) |i| row[i] = try copyOf(srcs[i], self.s);
+                },
+                .dsa => |*d| {
+                    if (d.pending_len > 0) {
+                        if (d.pending_k_buf) |pkb| {
+                            const v = try step5_store.headRows(pkb, d.pending_len, self.s);
+                            defer _ = mlx.mlx_array_free(v);
+                            row[7] = try copyOf(v, self.s);
+                        }
+                        if (d.pending_z_buf) |pzb| {
+                            const v = try step5_store.headRows(pzb, d.pending_len, self.s);
+                            defer _ = mlx.mlx_array_free(v);
+                            row[8] = try copyOf(v, self.s);
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    pub fn captureRows(self: *const Model, out: [][point_arrays]?Arr, pos: usize) !void {
+        const req_ = try self.liveReqConst();
+        const n = self.config.num_hidden_layers;
+        for (req_.state[0..n], out) |*st, *row| {
+            switch (st.*) {
+                .sliding => {},
+                .dsa => |*d| {
+                    if (pos > 0) {
+                        if (d.pos < pos) return error.Step5PointMismatch;
+                        if (d.kv_bf16) |kv| {
+                            row[0] = try step5_store.headRows(kv.buf(0), pos, self.s);
+                            row[1] = try step5_store.headRows(kv.buf(1), pos, self.s);
+                        } else if (d.k_qstore != null and d.v_qstore != null) {
+                            const ks = d.k_qstore.?;
+                            const vs = d.v_qstore.?;
+                            row[0] = try step5_store.headRows(ks.buf(0), pos, self.s);
+                            row[1] = try step5_store.headRows(vs.buf(0), pos, self.s);
+                            row[2] = try step5_store.headRows(ks.buf(1), pos, self.s);
+                            row[3] = try step5_store.headRows(ks.buf(2), pos, self.s);
+                            row[4] = try step5_store.headRows(vs.buf(1), pos, self.s);
+                            row[5] = try step5_store.headRows(vs.buf(2), pos, self.s);
+                        }
+                    }
+                    if (d.proxy_dim > 0 and d.region_size > 0) {
+                        const n_reg = pos / d.region_size;
+                        if (d.summary.used < n_reg) return error.Step5PointMismatch;
+                        if (n_reg > 0) row[6] = try step5_store.headRows(d.summary.buf(0), n_reg, self.s);
+                    }
+                },
+            }
+        }
+    }
+
+    pub fn restorePoint(self: *Model, from: []const [point_arrays]?Arr, pos: usize, ids: []const u32) !void {
+        if (ids.len < pos) return error.Step5PointMismatch;
+        const req_ = try self.liveReq();
+        const n = self.config.num_hidden_layers;
+        if (from.len != n) return error.Step5PointMismatch;
+        const kv = inferPointKv(&self.config, from);
+        const reach = req_.reach;
+        if (std.meta.eql(kv, req_.kv)) {
+            self.empty();
+        } else {
+            self.reset();
+            req_.kv = kv;
+            req_.initStates();
+        }
+        errdefer self.reset();
+        try self.reserveFor(@max(pos, reach));
+        for (req_.state[0..n], from) |*st, row| {
+            switch (st.*) {
+                .sliding => |*sl| {
+                    const dsts = slidingBlockPtrs(sl);
+                    for (0..6) |i| if (row[i]) |src| try writeFixed(dsts[i], src, mlx.getShape(src), self.s);
+                    sl.pos = pos;
+                },
+                .dsa => |*d| {
+                    if (pos > 0) {
+                        if (d.kv_bf16) |*kvb| {
+                            if (row[0] == null or row[1] == null) return error.Step5PointMismatch;
+                            const s0 = mlx.getShape(row[0].?);
+                            const s1 = mlx.getShape(row[1].?);
+                            if (s0.len != 2 or s1.len != 2 or s0[0] != ci(pos) or s1[0] != ci(pos)) return error.Step5PointMismatch;
+                            try kvb.append(&.{ row[0].?, row[1].? }, self.s);
+                        } else {
+                            if (row[0] == null or row[1] == null or row[2] == null or row[3] == null or row[4] == null or row[5] == null) return error.Step5PointMismatch;
+                            for (0..6) |fi| {
+                                const sh = mlx.getShape(row[fi].?);
+                                if (sh.len != 2 or sh[0] != ci(pos)) return error.Step5PointMismatch;
+                            }
+                            try d.k_qstore.?.append(&.{ row[0].?, row[2].?, row[3].? }, self.s);
+                            try d.v_qstore.?.append(&.{ row[1].?, row[4].?, row[5].? }, self.s);
+                        }
+                    }
+                    if (d.proxy_dim > 0 and d.region_size > 0) {
+                        const want_reg = pos / d.region_size;
+                        const want_pend = pos % d.region_size;
+                        if (want_reg > 0) {
+                            const sum_arr = row[6] orelse return error.Step5PointMismatch;
+                            const ssh = mlx.getShape(sum_arr);
+                            if (ssh.len != 2 or ssh[0] != ci(want_reg) or ssh[1] != ci(d.proxy_dim) or mlx.mlx_array_dtype(sum_arr) != .uint8)
+                                return error.Step5PointMismatch;
+                            try d.summary.append(&.{sum_arr}, self.s);
+                        } else if (row[6] != null) {
+                            return error.Step5PointMismatch;
+                        }
+                        if (want_pend > 0) {
+                            const pk = row[7] orelse return error.Step5PointMismatch;
+                            const pz = row[8] orelse return error.Step5PointMismatch;
+                            const ksh = mlx.getShape(pk);
+                            const zsh = mlx.getShape(pz);
+                            if (ksh.len != 2 or zsh.len != 2 or ksh[0] != ci(want_pend) or zsh[0] != ci(want_pend) or
+                                ksh[1] != ci(d.proxy_dim) or zsh[1] != ci(d.proxy_dim))
+                                return error.Step5PointMismatch;
+                            try d.setPendingFromBlock(pk, pz, want_pend, self.s);
+                        } else {
+                            if (row[7] != null or row[8] != null) return error.Step5PointMismatch;
+                            try d.setPendingFromBlock(null, null, 0, self.s);
+                        }
+                    } else {
+                        if (row[6] != null or row[7] != null or row[8] != null) return error.Step5PointMismatch;
+                    }
+                    d.pos = pos;
+                },
+            }
+        }
+        req_.pos = pos;
+    }
+
+    pub fn restoreBegin(self: *Model, kv: kv_quant.KVQuantConfig, pos: usize) !void {
+        const req_ = try self.liveReq();
+        if (!mlx.engine.isStream(self.s)) return error.Step5RestoreOffEngine;
+        const reach = req_.reach;
+        if (std.meta.eql(kv, req_.kv)) self.empty() else {
+            self.reset();
+            req_.kv = kv;
+            req_.initStates();
+        }
+        errdefer self.reset();
+        for (req_.state[0..self.config.num_hidden_layers]) |*st| try st.dropNonSole();
+        try self.reserveFor(@max(pos, reach));
+    }
+
+    pub fn restoreDest(self: *Model, l: usize, field: usize, row: usize, dtype: mlx.mlx_dtype, shape: []const c_int) ![]u8 {
+        const req_ = try self.liveReq();
+        if (l >= self.config.num_hidden_layers or shape.len != 2) return error.Step5PointMismatch;
+        const st = &req_.state[l];
+        const block: ?Arr = switch (st.*) {
+            .sliding => |*sl| if (field < 6) slidingBlocks(sl)[field] else null,
+            .dsa => |*d| switch (field) {
+                0 => if (d.kv_bf16) |kv| kv.buf(0) else if (d.k_qstore) |ks| ks.buf(0) else null,
+                1 => if (d.kv_bf16) |kv| kv.buf(1) else if (d.v_qstore) |vs| vs.buf(0) else null,
+                2 => if (d.k_qstore) |ks| ks.buf(1) else null,
+                3 => if (d.k_qstore) |ks| ks.buf(2) else null,
+                4 => if (d.v_qstore) |vs| vs.buf(1) else null,
+                5 => if (d.v_qstore) |vs| vs.buf(2) else null,
+                6 => if (d.summary.cap > 0) d.summary.buf(0) else null,
+                7 => d.pending_k_buf,
+                8 => d.pending_z_buf,
+                else => null,
+            },
+        };
+        const b = block orelse return error.Step5PointMismatch;
+        const bs = mlx.getShape(b);
+        if (shape[0] < 0 or bs.len != 2 or bs[0] <= 0 or bs[1] != shape[1] or mlx.mlx_array_dtype(b) != dtype) return error.Step5PointMismatch;
+        const n: usize = @intCast(shape[0]);
+        const cap: usize = @intCast(bs[0]);
+        const is_sliding = st.* == .sliding;
+        const whole = is_sliding or field == 7 or field == 8;
+        const end = std.math.add(usize, row, n) catch return error.Step5PointMismatch;
+        if ((whole and row != 0) or (is_sliding and n != cap) or end > cap) return error.Step5PointMismatch;
+        const bytes = try mlx.engine.hostWritable(b);
+        const row_bytes = bytes.len / cap;
+        return bytes[row * row_bytes ..][0 .. n * row_bytes];
+    }
+
+    pub fn restoreEnd(self: *Model, pos: usize, ids: []const u32, rows: []const [point_arrays]usize) !void {
+        const req_ = try self.liveReq();
+        errdefer self.reset();
+        const n = self.config.num_hidden_layers;
+        if (ids.len < pos or rows.len != n) return error.Step5PointMismatch;
+        const scaled = req_.kv.isQuant();
+        for (req_.state[0..n], rows) |*st, got| {
+            switch (st.*) {
+                .sliding => |*sl| {
+                    const w = sl.window;
+                    const want = [point_arrays]usize{ w, w, if (scaled) w else 0, if (scaled) w else 0, if (scaled) w else 0, if (scaled) w else 0, 0, 0, 0 };
+                    if (!std.mem.eql(usize, &want, &got)) return error.Step5PointMismatch;
+                    sl.pos = pos;
+                },
+                .dsa => |*d| {
+                    const has_sparse = d.proxy_dim > 0 and d.region_size > 0;
+                    const n_reg = if (has_sparse) pos / d.region_size else 0;
+                    const pend = if (has_sparse and d.region_size > 1) pos % d.region_size else 0;
+                    const want = [point_arrays]usize{
+                        pos,
+                        pos,
+                        if (scaled) pos else 0,
+                        if (scaled) pos else 0,
+                        if (scaled) pos else 0,
+                        if (scaled) pos else 0,
+                        n_reg,
+                        pend,
+                        pend,
+                    };
+                    if (!std.mem.eql(usize, &want, &got)) return error.Step5PointMismatch;
+                    if (d.kv_bf16) |*kv| {
+                        if (pos > kv.cap) return error.Step5PointMismatch;
+                        kv.used = pos;
+                    }
+                    if (d.k_qstore) |*ks| {
+                        if (pos > ks.cap) return error.Step5PointMismatch;
+                        ks.used = pos;
+                    }
+                    if (d.v_qstore) |*vs| {
+                        if (pos > vs.cap) return error.Step5PointMismatch;
+                        vs.used = pos;
+                    }
+                    if (n_reg > 0) {
+                        if (n_reg > d.summary.cap) return error.Step5PointMismatch;
+                        d.summary.used = n_reg;
+                    } else d.summary.used = 0;
+                    d.pending_len = pend;
+                    if (pend > 0 and (d.pending_k_buf == null or d.pending_z_buf == null)) return error.Step5PointMismatch;
+                    d.pos = pos;
+                },
+            }
+        }
+        req_.pos = pos;
+    }
+
+    // ── Mark / Rollback (ubenchMark) ─────────────────────────────────────────────────────────────
+
+    pub fn mark(self: *Model) !Mark {
+        const req_ = self.req();
+        if (req_.marked) return error.Step5MarkHeld;
+        var mk: Mark = .{ .pos = req_.pos, .epoch = req_.epoch };
+        try self.copySmall(&req_.mark_fixed, &mk.held, &mk.pending);
+        req_.marked = true;
+        return mk;
+    }
+
+    pub fn dropMark(self: *Model, mk: *Mark) void {
+        const req_ = self.req();
+        if (mk.epoch == req_.epoch) req_.marked = false;
+    }
+
+    pub fn rollbackTo(self: *Model, mk: *const Mark, replay: []const u32) !void {
+        const req_ = self.req();
+        if (!req_.marked or mk.epoch != req_.epoch) return error.Step5PointMismatch;
+        const n = self.config.num_hidden_layers;
+        const arrays = self.heldBlocks(&req_.mark_fixed, &mk.held);
+        try self.rollbackFrom(mk.pos, arrays[0..n], mk.pending[0..n], req_.pos);
+        if (replay.len > 0) _ = mlx.mlx_array_free(try @import("step5_plan.zig").run(self, replay, null, .none));
+    }
+
+    // ── Kernel & Joined-Row Warmup ───────────────────────────────────────────────────────────────
+
+    pub fn warmJoined(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig) !void {
+        const cap = @min(rows, @as(usize, @intCast(fwd.joinedRowsMax())));
+        if (cap < 2) return;
+        const max_rows = exl3.project_rows.NAX_ROWS_MAX;
+        var reqs: [max_rows]Request = undefined;
+        var made: usize = 0;
+        defer for (reqs[0..made]) |*r| r.deinit();
+        for (0..cap) |i| {
+            reqs[i] = Request.initServed(self.gpa, self.config, kv);
+            made = i + 1;
+            const lent = self.lend(&reqs[i]);
+            defer lent.end();
+            if (self.experts) |e| e.beginForward();
+            defer if (self.experts) |e| e.finishForward(1);
+            const logits = try self.forwardReadout(&.{0}, .last);
+            _ = mlx.mlx_array_free(logits);
+        }
+        var segs: [max_rows]Seg = undefined;
+        var w: usize = 2;
+        while (w <= cap) : (w += 1) {
+            for (0..w) |i| segs[i] = .{ .request = &reqs[i], .id = 0 };
+            for ([_]bool{ false, true }) |nax| {
+                if (nax and (w <= @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) or !exl3.kernels.gemmNaxOn())) continue;
+                const push = self.pushRowsLmHeadNax(if (nax) true else null);
+                defer push.end();
+                if (self.experts) |e| e.beginForward();
+                defer if (self.experts) |e| e.finishForward(w);
+                const out = try self.extendRows(segs[0..w]);
+                defer _ = mlx.mlx_array_free(out);
+                try mlx.check(mlx.mlx_array_eval(out));
+            }
+        }
+    }
+
+    pub fn warmKernels(self: *Model) !void {
+        if (self.embed_gpu) |g| {
+            var ids: [step5_embed.group_blocks]u32 = undefined;
+            for (&ids, 0..) |*id, b| id.* = @intCast((b * 128) % self.config.vocab_size);
+            var n: usize = 1;
+            while (n <= ids.len) : (n *= 2) {
+                const e = try g.rows(self.gpa, self.s, ids[0..n]);
+                defer _ = mlx.mlx_array_free(e);
+                try mlx.check(mlx.mlx_array_eval(e));
+            }
+            var many: [ids.len + 1]u32 = undefined;
+            for (&many, 0..) |*id, b| id.* = @intCast(((b * 7 % many.len) * 128) % self.config.vocab_size);
+            const e = try g.rows(self.gpa, self.s, &many);
+            defer _ = mlx.mlx_array_free(e);
+            try mlx.check(mlx.mlx_array_eval(e));
+        }
+        // Image prompt splice gather pipeline (matches `step5_encode_plan.makeMedia`: BF16 `[1, N, H]` at non-zero offset).
+        if (self.config.vision_config != null) {
+            var o: Ops = .{ .s = self.s };
+            defer o.deinit();
+            const rows = try o.zeros(&.{ 1, 2, ci(self.config.hidden_size) }, .bfloat16);
+            const emb = try self.embedRowsWith(&.{ 0, self.config.image_token_id }, .{ .rows = rows, .offset = 1 });
+            defer _ = mlx.mlx_array_free(emb);
+            try mlx.check(mlx.mlx_array_eval(emb));
+        }
+        // Sort/argpartition block variants for routed STQ slots & large contexts.
+        var size: c_int = 16;
+        while (size <= 16384) : (size *= 2) {
+            var o: Ops = .{ .s = self.s };
+            defer o.deinit();
+            const range = try o.slot();
+            try mlx.check(mlx.mlx_arange(range, 0, @floatFromInt(size), 1, .float32, o.s));
+            const ids = try o.slot();
+            try mlx.check(mlx.mlx_astype(ids, range.*, .uint32, o.s));
+            const by = try o.slot();
+            try mlx.check(mlx.mlx_argsort_axis(by, ids.*, 0, o.s));
+            try mlx.check(mlx.mlx_array_eval(by.*));
+        }
+    }
+
+    // ── Async Submit Helpers ─────────────────────────────────────────────────────────────────────
+
+    fn submitState(self: *Model, logits: ?Arr) !void {
+        const req_ = self.req();
+        const vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var count: usize = 0;
+        if (logits) |l| {
+            try mlx.check(mlx.mlx_vector_array_append_value(vec, l));
+            count += 1;
+        }
+        var arrays: [max_state_arrays]Arr = undefined;
+        for (req_.state[0..self.config.num_hidden_layers]) |*st| for (stateArrays(st, &arrays)) |arr| {
+            var ready = false;
+            try mlx.check(mlx._mlx_array_is_available(&ready, arr));
+            if (!ready) {
+                try mlx.check(mlx.mlx_vector_array_append_value(vec, arr));
+                count += 1;
+            }
+        };
+        if (count > 0) try mlx.check(mlx.mlx_async_eval(vec));
+    }
+
+    fn submitStates(self: *Model, segs: []const Seg, logits: ?Arr) !void {
+        const vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var count: usize = 0;
+        if (logits) |l| {
+            try mlx.check(mlx.mlx_vector_array_append_value(vec, l));
+            count += 1;
+        }
+        var arrays: [max_state_arrays]Arr = undefined;
+        for (segs) |sg| {
+            for (sg.request.state[0..self.config.num_hidden_layers]) |*st| for (stateArrays(st, &arrays)) |arr| {
+                var ready = false;
+                try mlx.check(mlx._mlx_array_is_available(&ready, arr));
+                if (!ready) {
+                    try mlx.check(mlx.mlx_vector_array_append_value(vec, arr));
+                    count += 1;
+                }
+            };
+        }
+        if (count > 0) try mlx.check(mlx.mlx_async_eval(vec));
+    }
+};
+
+// ── Shared Static Helpers ────────────────────────────────────────────────────────────────────────
+
+pub fn writeFixed(buf: *?Arr, value: Arr, full: []const c_int, s: mlx.mlx_stream) !void {
+    return fixed_ring.writeFixed(buf, value, full, s);
+}
+
+pub fn pickSolePair(blocks: *[2]?Arr, turn_ptr: *u1, s: mlx.mlx_stream) !u1 {
+    return fixed_ring.pickSolePair(blocks, turn_ptr, s, plan_api.planned()) catch |e| switch (e) {
+        error.FixedBlocksHeld => error.Step5LogitsBlocksHeld,
+        else => e,
+    };
+}
+
+/// Writes rows `[start, stop)` of `joined` (`[total_rows, vocab]`) into `req`'s next sole logits ring block
+/// and returns a `[1, stop - start, vocab]` view.
+pub fn writeGroupBlock(req: *Request, joined: Arr, start: c_int, stop: c_int, rows: c_int, s: mlx.mlx_stream) !Arr {
+    return fixed_ring.writeGroupBlock(&req.logits_fixed, &req.logits_turn, joined, start, stop, rows, s) catch |e| switch (e) {
+        error.FixedBlocksHeld => error.Step5LogitsBlocksHeld,
+        else => e,
+    };
+}
+
+pub const max_state_arrays: usize = 12;
+
+pub fn stateArrays(st: *const step5_store.LayerState, buf: *[max_state_arrays]Arr) []Arr {
+    var n: usize = 0;
+    switch (st.*) {
+        .sliding => |*sl| {
+            for (slidingBlocks(sl)) |opt| if (opt) |a| {
+                buf[n] = a;
+                n += 1;
+            };
+        },
+        .dsa => |*d| {
+            if (d.kv_bf16) |kv| for (kv.bufs[0..kv.n]) |b| if (b.array.ctx != null) {
+                buf[n] = b.array;
+                n += 1;
+            };
+            if (d.k_qstore) |ks| for (ks.bufs[0..ks.n]) |b| if (b.array.ctx != null) {
+                buf[n] = b.array;
+                n += 1;
+            };
+            if (d.v_qstore) |vs| for (vs.bufs[0..vs.n]) |b| if (b.array.ctx != null) {
+                buf[n] = b.array;
+                n += 1;
+            };
+            if (d.summary_init and d.summary.cap > 0 and d.summary.bufs[0].array.ctx != null) {
+                buf[n] = d.summary.bufs[0].array;
+                n += 1;
+            }
+            if (d.pending_k_buf) |a| {
+                buf[n] = a;
+                n += 1;
+            }
+            if (d.pending_z_buf) |a| {
+                buf[n] = a;
+                n += 1;
+            }
+        },
+    }
+    return buf[0..n];
+}
+
+fn slidingBlocks(sl: *const step5_store.SlidingState) [6]?Arr {
+    if (!sl.kv_cfg.isQuant()) return .{ sl.k_bf16, sl.v_bf16, null, null, null, null };
+    return .{ sl.k_q, sl.v_q, sl.k_s, sl.k_b, sl.v_s, sl.v_b };
+}
+
+fn slidingBlockPtrs(sl: *step5_store.SlidingState) [6]*?Arr {
+    if (!sl.kv_cfg.isQuant()) return .{ &sl.k_bf16, &sl.v_bf16, &sl.k_s, &sl.k_b, &sl.v_s, &sl.v_b };
+    return .{ &sl.k_q, &sl.v_q, &sl.k_s, &sl.k_b, &sl.v_s, &sl.v_b };
+}
+
+fn inferPointKv(cfg: *const step5_config.Config, from: []const [point_arrays]?Arr) kv_quant.KVQuantConfig {
+    if (from.len == 0 or from[0][2] == null) return .dense;
+    const q = from[0][0] orelse return .engine_default;
+    const cols: usize = @intCast(mlx.getShape(q)[1]);
+    const full_elems = @as(usize, cfg.num_attention_groups) * cfg.head_dim;
+    if (full_elems == 0) return .engine_default;
+    const bits: u8 = @intCast((cols * 32) / full_elems);
+    return switch (bits) {
+        4, 6, 8 => kv_quant.KVQuantConfig.affine(bits),
+        else => .engine_default,
+    };
+}
+
+fn shareInto(dst: *?Arr, src: ?Arr) !void {
+    const a = src orelse return;
+    var view = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(view);
+    try mlx.check(mlx.mlx_array_set(&view, a));
+    dst.* = view;
+}
+
+fn copyOf(src: ?Arr, s: mlx.mlx_stream) !?Arr {
+    const a = src orelse return null;
+    if (a.ctx == null) return null;
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_copy(&out, a, s));
+    return out;
+}
+
+fn prepareRoute(engine: *expert_stream.Engine, layer: u16, occurrences: []const u16, distinct: usize) !expert_stream.Prepared {
+    if (plan_api.session.mode != .dry) return engine.prepareHost(layer, occurrences);
+    const workspace = engine.routeMayOverflow(layer, distinct) and plan_api.choose(@src(), bool, false);
+    return engine.prepareDry(layer, occurrences, workspace);
+}
+
+fn mostGroups(picks: usize, experts: usize, slots: u16) u32 {
+    return @intCast(@max(1, (@min(picks, experts) + slots - 1) / slots));
+}
+
+fn expertGroups(gpa: std.mem.Allocator, picks: []const u32, slots: u16) ![]u32 {
+    const out = try gpa.alloc(u32, picks.len);
+    errdefer gpa.free(out);
+    var seen = std.AutoHashMap(u32, u32).init(gpa);
+    defer seen.deinit();
+    for (picks, out) |p, *d| {
+        const e = try seen.getOrPut(p);
+        if (!e.found_existing) e.value_ptr.* = seen.count() - 1;
+        d.* = e.value_ptr.* / slots;
+    }
+    return out;
+}
+
+fn groupCount(groups: []const u32) u32 {
+    var n: u32 = 0;
+    for (groups) |g| n = @max(n, g + 1);
+    return n;
+}
+
+const StqBatches = struct {
+    max_groups: u32,
+    groups: []u32,
+};
+
+fn mostGroupsForPools(picks: usize, pools: expert_stream.Engine.LayerPools) u32 {
+    var most: u32 = 1;
+    for (0..pools.groupCount()) |g| {
+        const cap = @max(@as(u32, 1), pools.slotsOf(g));
+        const bound = @min(picks, @as(usize, pools.keptOf(g)));
+        if (bound == 0) continue;
+        most = @max(most, @as(u32, @intCast((bound + cap - 1) / cap)));
+    }
+    return most;
+}
+
+fn planStqBatches(gpa: std.mem.Allocator, scratch: *StreamScratch, pools: expert_stream.Engine.LayerPools, picks: []const u32) !StqBatches {
+    const groups = try StreamScratch.ensure(u32, &scratch.groups, gpa, picks.len);
+    const max_g = mostGroupsForPools(picks.len, pools);
+    var seen_in_group: [expert_quant.rate_group_limit]u32 = @splat(0);
+    var seen = std.AutoHashMap(u32, u32).init(gpa);
+    defer seen.deinit();
+    for (picks, groups) |p, *d| {
+        const entry = try seen.getOrPut(p);
+        if (!entry.found_existing) {
+            const rg = pools.groupOf(@intCast(p));
+            const cap = @max(@as(u32, 1), pools.slotsOf(rg));
+            const rank = seen_in_group[rg];
+            seen_in_group[rg] = rank + 1;
+            entry.value_ptr.* = rank / cap;
+        }
+        d.* = entry.value_ptr.*;
+    }
+    return .{ .max_groups = max_g, .groups = groups };
+}
+
+fn getReq(w: *const model_mod.Weights, comptime fmt: []const u8, args: anytype) !Arr {
+    var buf: [160]u8 = undefined;
+    const name = std.fmt.bufPrint(&buf, fmt, args) catch return error.Step5WeightName;
+    return w.get(name) orelse return error.MissingWeight;
+}
+
+fn getOpt(w: *const model_mod.Weights, comptime fmt: []const u8, args: anytype) ?Arr {
+    var buf: [160]u8 = undefined;
+    const name = std.fmt.bufPrint(&buf, fmt, args) catch return null;
+    return w.get(name);
+}
+
+fn dropWeight(w: *model_mod.Weights, comptime fmt: []const u8, args: anytype) void {
+    var buf: [160]u8 = undefined;
+    const name = std.fmt.bufPrint(&buf, fmt, args) catch return;
+    w.drop(name);
+}
+
+fn f32ToBf16Rne(v: f32) u16 {
+    const bits: u32 = @bitCast(v);
+    if ((bits & 0x7f80_0000) == 0x7f80_0000) {
+        const low = bits & 0x007f_ffff;
+        return @truncate((bits >> 16) | (if (low != 0) @as(u32, 0x0040) else 0));
+    }
+    const lsb = (bits >> 16) & 1;
+    const rounded = bits +% (0x7fff + lsb);
+    return @truncate(rounded >> 16);
+}
+
+/// Ranks speculative next-layer router picks by `sigmoid(logit) + router_bias + cache_penalty`, descending;
+/// ignores NaN scores and fills unfilled slots with `maxInt(u16)` / `-inf` (skipped by `Engine.rankedWanted`).
+pub fn rankStep5Picks(logits: []const f32, bias: []const f32, penalty: ?[]const f32, out: []u16, best: []f32) void {
+    if (out.len == 0) return;
+    var filled: usize = 0;
+    for (logits, bias, 0..) |x, b, e| {
+        const sig = 1.0 / (1.0 + std.math.exp(-x));
+        const score = sig + b + (if (penalty) |p| p[e] else 0);
+        if (std.math.isNan(score)) continue;
+        if (filled == out.len and score <= best[filled - 1]) continue;
+        var at_i = if (filled < out.len) filled else filled - 1;
+        while (at_i > 0 and best[at_i - 1] < score) : (at_i -= 1) {
+            best[at_i] = best[at_i - 1];
+            out[at_i] = out[at_i - 1];
+        }
+        best[at_i] = score;
+        out[at_i] = @intCast(e);
+        if (filled < out.len) filled += 1;
+    }
+    for (filled..out.len) |i| {
+        out[i] = std.math.maxInt(u16);
+        best[i] = -std.math.inf(f32);
+    }
+}
+
+fn issueStep5Prefetch(self: *const Model, engine: *expert_stream.Engine, pred_layer: usize, pred_logits: Arr, top_k: usize) void {
+    if (mlx.engine.dryOn()) return;
+    const had_error = mlx.errorPending();
+    defer mlx.dropLatchedErrorUnless(had_error);
+    if (!mlx.engine.isStream(self.s)) mlx.check(mlx.mlx_array_eval(pred_logits)) catch return;
+    const logits = mlx.hostResult(f32, pred_logits, null) catch return;
+    const bias = self.router_bias_host[pred_layer] orelse return;
+    const rows: usize = @intCast(mlx.getShape(pred_logits)[0]);
+    const e_num = bias.len;
+    if (rows == 0 or rows > 16 or logits.len != rows * e_num) return;
+    var pen_stack: [1024]f32 = undefined;
+    const pen: ?[]const f32 = if (e_num <= pen_stack.len and engine.prefetchPenalty(@intCast(pred_layer), pen_stack[0..e_num])) pen_stack[0..e_num] else null;
+    const cand_max: usize = 12;
+    const n: usize = @min(if (pen != null) @min(@as(usize, self.prefetch_n), top_k) else @as(usize, self.prefetch_n), cand_max, e_num);
+    if (n == 0) return;
+    var cand: [16 * cand_max]u16 = undefined;
+    var score: [16 * cand_max]f32 = undefined;
+    for (0..rows) |r| rankStep5Picks(logits[r * e_num ..][0..e_num], bias, pen, cand[r * n ..][0..n], score[r * n ..][0..n]);
+    engine.prefetch(@intCast(pred_layer), cand[0 .. rows * n], score[0 .. rows * n], rows, n, self.prefetch_m);
+}

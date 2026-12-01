@@ -22,6 +22,7 @@ test {
     if (comptime @hasField(registry.Tag, "hy4flash")) { inline for (@import("hy4flash/arch_tests.zig").host_tests) |file| _ = file; } // arch:hy4flash
     if (comptime @hasField(registry.Tag, "mimo2")) { inline for (@import("mimo2/arch_tests.zig").host_tests) |file| _ = file; } // arch:mimo2
     if (comptime @hasField(registry.Tag, "qwen4")) { inline for (@import("qwen4/arch_tests.zig").host_tests) |file| _ = file; } // arch:qwen4
+    if (comptime @hasField(registry.Tag, "step5")) { inline for (@import("step5/arch_tests.zig").host_tests) |file| _ = file; } // arch:step5
     _ = @import("test_env.zig");
     _ = @import("chat.zig");
     _ = @import("reply_tags.zig");

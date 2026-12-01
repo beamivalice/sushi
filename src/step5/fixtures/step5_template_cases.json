@@ -1,0 +1,307 @@
+{
+ "generator": "tests/dump_step5_template.py: transformers 5.12.0 PreTrainedTokenizerFast.apply_chat_template",
+ "cases": [
+  {
+   "label": "system and user with omitted reasoning_effort",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "sends": null,
+   "preserve": true,
+   "want": "<｜begin▁of▁sentence｜><|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "label": "reasoning_effort low without system",
+   "effort": "low",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "sends": "low",
+   "preserve": true,
+   "want": "<｜begin▁of▁sentence｜><|im_start|>system\nReasoning: low\n\n<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "label": "reasoning_effort medium with system",
+   "effort": "medium",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "sends": "medium",
+   "preserve": true,
+   "want": "<｜begin▁of▁sentence｜><|im_start|>system\nReasoning: medium\n\nBe brief.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "label": "reasoning_effort high with system",
+   "effort": "high",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "sends": "high",
+   "preserve": true,
+   "want": "<｜begin▁of▁sentence｜><|im_start|>system\nReasoning: high\n\nBe brief.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "label": "history thinking kept when preserve_thinking is true",
+   "preserve": true,
+   "effort": "high",
+   "messages": [
+    {
+     "role": "user",
+     "content": "2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": "add them"
+    },
+    {
+     "role": "user",
+     "content": "and 3+3?"
+    }
+   ],
+   "sends": "high",
+   "want": "<｜begin▁of▁sentence｜><|im_start|>system\nReasoning: high\n\n<|im_end|>\n<|im_start|>user\n2+2?<|im_end|>\n<|im_start|>assistant\n<think>add them</think>4<|im_end|>\n<|im_start|>user\nand 3+3?<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "label": "history thinking dropped when preserve_thinking is false",
+   "preserve": false,
+   "effort": "high",
+   "messages": [
+    {
+     "role": "user",
+     "content": "2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": "add them"
+    },
+    {
+     "role": "user",
+     "content": "and 3+3?"
+    }
+   ],
+   "sends": "high",
+   "want": "<｜begin▁of▁sentence｜><|im_start|>system\nReasoning: high\n\n<|im_end|>\n<|im_start|>user\n2+2?<|im_end|>\n<|im_start|>assistant\n4<|im_end|>\n<|im_start|>user\nand 3+3?<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "label": "tools, tool call with JSON-string arguments, and tool_response",
+   "effort": "high",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "units": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "meta": {
+         "type": "object"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "system",
+     "content": "You help."
+    },
+    {
+     "role": "user",
+     "content": "Weather in Paris and Lyon?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "use the tool twice",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Paris\", \"units\": [\"c\", \"f\"], \"meta\": {\"day\": 1}}"
+      },
+      {
+       "id": "call_2",
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Lyon\"}"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "{\"temp\": 18}",
+     "tool_call_id": "call_1"
+    },
+    {
+     "role": "tool",
+     "content": "{\"temp\": 21}",
+     "tool_call_id": "call_2"
+    }
+   ],
+   "sends": "high",
+   "preserve": true,
+   "want": "<｜begin▁of▁sentence｜><|im_start|>system\nReasoning: high\n\nYou help.\n\n# Tools\n\nYou have access to the following functions in JSONSchema format:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"units\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"meta\": {\"type\": \"object\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...>\n...\n</function> block must be nested within <tool_call>\n...\n</tool_call> XML tags\n- Required parameters MUST be specified\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWeather in Paris and Lyon?<|im_end|>\n<|im_start|>assistant\n<think>use the tool twice</think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=units>\n[\"c\", \"f\"]\n</parameter>\n<parameter=meta>\n{\"day\": 1}\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=get_weather>\n<parameter=city>\nLyon\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool_response\n<tool_response>{\"temp\": 18}</tool_response><tool_response>{\"temp\": 21}</tool_response><|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "label": "multi-turn with history and active tool step, preserve false",
+   "preserve": false,
+   "effort": "medium",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "units": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "meta": {
+         "type": "object"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "check paris",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Paris\", \"units\": [\"c\", \"f\"], \"meta\": {\"day\": 1}}"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "{\"temp\": 18}",
+     "tool_call_id": "call_1"
+    },
+    {
+     "role": "assistant",
+     "content": "It is 18C.",
+     "reasoning_content": "report 18C"
+    },
+    {
+     "role": "user",
+     "content": "Now Lyon?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "check lyon",
+     "tool_calls": [
+      {
+       "id": "call_2",
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Lyon\"}"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "{\"temp\": 21}",
+     "tool_call_id": "call_2"
+    }
+   ],
+   "sends": "medium",
+   "want": "<｜begin▁of▁sentence｜><|im_start|>system\nReasoning: medium\n\n# Tools\n\nYou have access to the following functions in JSONSchema format:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"units\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"meta\": {\"type\": \"object\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...>\n...\n</function> block must be nested within <tool_call>\n...\n</tool_call> XML tags\n- Required parameters MUST be specified\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=units>\n[\"c\", \"f\"]\n</parameter>\n<parameter=meta>\n{\"day\": 1}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool_response\n<tool_response>{\"temp\": 18}</tool_response><|im_end|>\n<|im_start|>assistant\nIt is 18C.<|im_end|>\n<|im_start|>user\nNow Lyon?<|im_end|>\n<|im_start|>assistant\n<think>check lyon</think><tool_call>\n<function=get_weather>\n<parameter=city>\nLyon\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool_response\n<tool_response>{\"temp\": 21}</tool_response><|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "label": "image user message renders <im_patch>",
+   "effort": "high",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is in this photo?",
+     "media_parts": [
+      {
+       "at": 0,
+       "kind": "image"
+      }
+     ]
+    }
+   ],
+   "sends": "high",
+   "preserve": true,
+   "want": "<｜begin▁of▁sentence｜><|im_start|>system\nReasoning: high\n\n<|im_end|>\n<|im_start|>user\n<im_patch>What is in this photo?<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "label": "interleaved text and image renders <im_patch> in place",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Look:  describe.",
+     "media_parts": [
+      {
+       "at": 6,
+       "kind": "image"
+      }
+     ]
+    }
+   ],
+   "sends": null,
+   "preserve": true,
+   "want": "<｜begin▁of▁sentence｜><|im_start|>user\nLook: <im_patch> describe.<|im_end|>\n<|im_start|>assistant\n<think>"
+  }
+ ]
+}

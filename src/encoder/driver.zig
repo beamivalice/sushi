@@ -209,11 +209,15 @@ pub fn planShape(allocator: std.mem.Allocator, config_json: []const u8) !struct 
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, config_json, .{}) catch return error.SourceConfigInvalid;
     defer parsed.deinit();
     if (parsed.value != .object) return error.SourceConfigInvalid;
-    const text = parsed.value.object.get("text_config") orelse return error.SourceConfigInvalid;
-    if (text != .object) return error.SourceConfigInvalid;
-    // DeepSeek-V4.1 names its routed experts `n_routed_experts`.
-    const experts = textConfigInt(text.object, "num_experts") catch try textConfigInt(text.object, "n_routed_experts");
-    return .{ .experts = experts, .layers = @intCast(try textConfigInt(text.object, "num_hidden_layers")) };
+    const text_obj = if (parsed.value.object.get("text_config")) |tc| blk: {
+        if (tc != .object) return error.SourceConfigInvalid;
+        break :blk tc.object;
+    } else parsed.value.object;
+    // DeepSeek-V4.1 names its routed experts `n_routed_experts`; Step-5 names them `moe_num_experts`.
+    const experts = textConfigInt(text_obj, "num_experts") catch
+        textConfigInt(text_obj, "n_routed_experts") catch
+        try textConfigInt(text_obj, "moe_num_experts");
+    return .{ .experts = experts, .layers = @intCast(try textConfigInt(text_obj, "num_hidden_layers")) };
 }
 
 fn pleLayer(text: std.json.ObjectMap) u32 {

@@ -21,9 +21,10 @@ pub const RowsHessians = struct {
     starts: []usize,
     order: []i32,
     /// The checkpoint the source experts come from, and its SwiGLU clamp (0 = none): gate capped at the limit,
-    /// up clipped to +-limit, as DeepSeek-V4.1 runs them.
+    /// up clipped to +-limit (`post_silu_clamp` caps `silu(gate)` for Step-5; false caps `gate` pre-SiLU for DSV41/Hy4).
     arch: source.Arch = .qwen4_exp,
     limit: f32 = 0,
+    post_silu_clamp: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -118,15 +119,17 @@ pub const RowsHessians = struct {
         defer _ = mlx.mlx_array_free(capped);
         var clipped = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(clipped);
+        const hi = if (self.limit > 0) mlx.mlx_array_new_float(self.limit) else mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(hi);
         if (self.limit > 0) {
-            const hi = mlx.mlx_array_new_float(self.limit);
-            defer _ = mlx.mlx_array_free(hi);
             const lo = mlx.mlx_array_new_float(-self.limit);
             defer _ = mlx.mlx_array_free(lo);
-            try mlx.check(mlx.mlx_minimum(&capped, g, hi, self.s));
             try mlx.check(mlx.mlx_clip(&clipped, u, lo, hi, self.s));
-            g = capped;
             u = clipped;
+            if (!self.post_silu_clamp) {
+                try mlx.check(mlx.mlx_minimum(&capped, g, hi, self.s));
+                g = capped;
+            }
         }
         var sig = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(sig);
@@ -134,9 +137,16 @@ pub const RowsHessians = struct {
         var silu = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(silu);
         try mlx.check(mlx.mlx_multiply(&silu, g, sig, self.s));
+        var silu_use = silu;
+        var post_capped = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(post_capped);
+        if (self.limit > 0 and self.post_silu_clamp) {
+            try mlx.check(mlx.mlx_minimum(&post_capped, silu, hi, self.s));
+            silu_use = post_capped;
+        }
         var act = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(act);
-        try mlx.check(mlx.mlx_multiply(&act, silu, u, self.s));
+        try mlx.check(mlx.mlx_multiply(&act, silu_use, u, self.s));
         return act;
     }
 
@@ -420,4 +430,53 @@ test "hessians: a down Hessian at Flash-Next geometry over a ragged row count is
     try t.expectEqual(@as(u64, n_rows), try hs.down(hs.ctx, 0, got));
     for (got) |v| try t.expect(std.math.isFinite(v));
     try expectGramClose(want, got, I);
+}
+
+test "hessians: post-SiLU clamping differs from pre-SiLU clamping and matches Step-5 min(silu(g), limit) * clamp(u, -limit, limit)" {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    // Choose g = [7.2, -2.0, 20.0, 0.5] and u = [10.0, -9.0, 2.0, 3.0] with limit = 7.0:
+    // At g = 7.2: pre-SiLU gives silu(7.0) = 6.9936; post-SiLU gives min(silu(7.2), 7.0) = 7.0!
+    const g_vals = [_]f32{ 7.2, -2.0, 20.0, 0.5 };
+    const u_vals = [_]f32{ 10.0, -9.0, 2.0, 3.0 };
+    const ga = mlx.mlx_array_new_data(&g_vals, &[_]c_int{ 1, 4 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(ga);
+    const ua = mlx.mlx_array_new_data(&u_vals, &[_]c_int{ 1, 4 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(ua);
+
+    var rh = RowsHessians{
+        .allocator = t.allocator,
+        .s = s,
+        .src = undefined,
+        .layer = 3,
+        .mtp = false,
+        .geom = .{ .experts = 1, .hidden = 4, .inter = 4 },
+        .x = ga,
+        .starts = &.{},
+        .order = &.{},
+        .arch = .step5_vl,
+        .limit = 7.0,
+        .post_silu_clamp = true,
+    };
+    const act_post = try rh.swiglu(ga, ua);
+    defer _ = mlx.mlx_array_free(act_post);
+    try mlx.check(mlx.mlx_array_eval(act_post));
+    const got_post = (mlx.mlx_array_data_float32(act_post) orelse return error.TestUnexpectedResult)[0..4];
+
+    rh.post_silu_clamp = false;
+    const act_pre = try rh.swiglu(ga, ua);
+    defer _ = mlx.mlx_array_free(act_pre);
+    try mlx.check(mlx.mlx_array_eval(act_pre));
+    const got_pre = (mlx.mlx_array_data_float32(act_pre) orelse return error.TestUnexpectedResult)[0..4];
+
+    for (g_vals, u_vals, got_post, got_pre) |gv, uv, pv, qv| {
+        const u_c = std.math.clamp(uv, -7.0, 7.0);
+        const want_post = @min(gv / (1.0 + @exp(-gv)), @as(f32, 7.0)) * u_c;
+        const g_c = @min(gv, @as(f32, 7.0));
+        const want_pre = (g_c / (1.0 + @exp(-g_c))) * u_c;
+        try t.expectApproxEqAbs(want_post, pv, 1e-4);
+        try t.expectApproxEqAbs(want_pre, qv, 1e-4);
+    }
+    // Index 0 (g=7.2, u=10.0) distinguishes post-SiLU (7.0 * 7.0 = 49.0) from pre-SiLU (silu(7.0) * 7.0 ~ 48.955).
+    try t.expect(@abs(got_post[0] - got_pre[0]) > 0.03);
 }

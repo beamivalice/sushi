@@ -12,6 +12,7 @@ const gpu_factor = @import("gpu_factor.zig");
 const source = @import("source.zig");
 const dsv41 = @import("dsv41.zig");
 const hy4 = @import("hy4.zig");
+const step5 = @import("step5.zig");
 const trunk = @import("trunk.zig");
 const trunk_stq = @import("trunk_stq.zig");
 const vision_affine = @import("vision_affine.zig");
@@ -622,7 +623,7 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
     };
     defer model_dir.close(io);
     const arch = source.identifySourceDir(allocator, io, model_dir) catch |err| {
-        printOut("sushi convert: {s}: {s} is not a checkpoint this tool converts (Qwen3.8-Flash-Next, MiMo-V2.6-Flash, GLM-5.3-Flash)\n", .{ @errorName(err), opts.model });
+        printOut("sushi convert: {s}: {s} is not a checkpoint this tool converts (Qwen3.8-Flash-Next, MiMo-V2.6-Flash, GLM-5.3-Flash, DeepSeek-V4.1, Hy4-Flash, Step-5-Preview)\n", .{ @errorName(err), opts.model });
         return err;
     };
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -658,6 +659,12 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
         std.process.exit(1);
     }
     if (arch == .hy_v4_flash) return convertHy4(allocator, io, opts, model_abs, if (plan) |*p| p else null);
+    if (arch == .step5_vl) {
+        if (comptime !@hasDecl(host, "has_step5") or host.has_step5) {
+            return convertStep5(allocator, io, opts, model_abs, if (plan) |*p| p else null);
+        }
+        return error.ArchitectureNotConvertible;
+    }
     if (arch == .deepseek_v41) return convertDsv41(allocator, io, opts, model_abs, if (plan) |*p| p else null);
     if (opts.trunk == .stq) return convertStqTrunk(allocator, io, opts, model_abs, arch, trunk_abs);
 
@@ -720,14 +727,14 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
 /// The refusal of a flag the source's arch does not honor, or null: every flag a convert takes is either used by
 /// that arch's writer or refused by name before anything runs.
 fn archRefusal(opts: Options, arch: source.Arch) ?[]const u8 {
-    if ((opts.synthetic_codes or opts.identity_hessian) and arch != .hy_v4_flash)
-        return "Hy4CodesOnly (--synthetic-codes and --identity-hessian write Hy4-Flash packs only)";
+    if ((opts.synthetic_codes or opts.identity_hessian) and arch != .hy_v4_flash and arch != .step5_vl)
+        return "Hy4CodesOnly (--synthetic-codes and --identity-hessian write Hy4-Flash and Step-5 packs only)";
     if (opts.drafter_rate != null and arch != .hy_v4_flash and arch != .deepseek_v41)
         return "DrafterKUnsupported (--drafter-k sets the drafter's rate of Hy4-Flash and DeepSeek-V4.1)";
     if (opts.drafter_experts_n != null and arch != .deepseek_v41)
         return "DrafterExpertsKDsv41Only (--drafter-experts-k sets the DeepSeek-V4.1 DSpark experts' rate)";
-    if (opts.trunk_from.len != 0 and (arch == .hy_v4_flash or arch == .deepseek_v41))
-        return "TrunkFromUnsupported (--trunk-from takes a Qwen3.8-Flash-Next pack's trunk; Hy4-Flash and DeepSeek-V4.1 write theirs from the source)";
+    if (opts.trunk_from.len != 0 and (arch == .hy_v4_flash or arch == .deepseek_v41 or arch == .step5_vl))
+        return "TrunkFromUnsupported (--trunk-from takes a Qwen3.8-Flash-Next pack's trunk; Hy4-Flash, DeepSeek-V4.1 and Step-5 write theirs from the source)";
     return unhonoredFlag(opts, arch);
 }
 
@@ -735,9 +742,9 @@ fn archRefusal(opts: Options, arch: source.Arch) ?[]const u8 {
 const DriverFlag = struct { name: []const u8, given: bool };
 
 /// The refusal of a flag only the generic driver reads, given to a writer that never calls it; `--calib*` is built
-/// for Qwen alone, and `--capture` is read by the Hy4-Flash and DeepSeek-V4.1 writers alone.
+/// for Qwen alone, and `--capture` is read by the Hy4-Flash, DeepSeek-V4.1 and Step-5 writers alone.
 fn unhonoredFlag(opts: Options, arch: source.Arch) ?[]const u8 {
-    const own_writer = arch == .hy_v4_flash or arch == .deepseek_v41;
+    const own_writer = arch == .hy_v4_flash or arch == .deepseek_v41 or arch == .step5_vl;
     const stq = opts.trunk == .stq;
     const flags = [_]DriverFlag{
         .{ .name = "--layer-cooldown", .given = opts.layer_cooldown != 0 },
@@ -747,7 +754,7 @@ fn unhonoredFlag(opts: Options, arch: source.Arch) ?[]const u8 {
         .{ .name = "--trunk-bits", .given = opts.trunk_bits != null },
         .{ .name = "--trunk-group", .given = opts.trunk_group != null },
         .{ .name = "--factor-precision", .given = opts.factor_precision != .f64 },
-        .{ .name = "--trunk", .given = opts.trunk != .gptq },
+        .{ .name = "--trunk", .given = opts.trunk != .gptq and !(opts.trunk == .stq and opts.trunk_k_given) },
     };
     if (own_writer) for (flags) |f| if (f.given) return driverFlagRefusal(f.name);
     const calib_flags = [_]DriverFlag{
@@ -867,6 +874,62 @@ fn convertHy4(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs
     printOut("wrote pack {s} into {s} in {d:.1} s: {d} expert layers ({d} rate groups), {d} trunk banks, {d} tensors as stored, {d} Engram tables cloned, {d} bytes written\n", .{ summary.revision(), opts.out, secs, summary.expert_layers, summary.expert_groups, summary.trunk_banks, summary.stored, summary.engram_tables, summary.bytes_written });
     if (opts.resuming) printOut("resumed: kept {d} expert layers and {d} trunk, drafter or globals shards of {s}\n", .{ summary.experts_resumed, summary.units_resumed, summary.revision() });
     if (opts.capture.len > 0) printOut("against the identity: {d} banks the capture taps no input of (the embedding, the DFly2 drafter), {d} banks under {d} rows\n", .{ summary.untapped_banks, summary.short_banks, hy4.default_min_rows });
+}
+
+fn convertStep5(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs: []const u8, plan: ?*const rate_plan.Plan) !void {
+    const given = @as(u32, @intFromBool(opts.synthetic_codes)) + @intFromBool(opts.identity_hessian) + @intFromBool(opts.capture.len > 0);
+    if (given != 1) {
+        printOut("sushi convert: Step5NeedsCodes (a step5_vl checkpoint converts with exactly one of --capture <calib dir>, --identity-hessian and --synthetic-codes)\n", .{});
+        return error.Step5NeedsCodes;
+    }
+    var cap_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var cap_abs: []const u8 = "";
+    if (opts.capture.len > 0) {
+        var cap = std.Io.Dir.cwd().openDir(io, opts.capture, .{}) catch |err| {
+            printOut("sushi convert: cannot open --capture {s}: {s}\n", .{ opts.capture, @errorName(err) });
+            return err;
+        };
+        defer cap.close(io);
+        cap_abs = cap_buf[0..try cap.realPath(io, &cap_buf)];
+    }
+    const expert_dec: format.Decode = switch (opts.expert_codebook) {
+        .pair1 => step5.default_expert_dec,
+        .spec1 => .{ .codebook = .spec1, .window = opts.window, .table = codebook_tables.index(opts.expert_codebook_table.?) },
+        else => {
+            printOut("sushi convert: Step5ExpertCodec (--expert-codebook stq-pair1, or stq-spec1 with its table)\n", .{});
+            return error.Step5ExpertCodec;
+        },
+    };
+    var only = std.ArrayList(u32).empty;
+    defer only.deinit(allocator);
+    if (std.c.getenv("SUSHI_ENCODER_STEP5_LAYERS")) |raw| {
+        var it = std.mem.splitScalar(u8, std.mem.span(raw), ',');
+        while (it.next()) |part| try only.append(allocator, try std.fmt.parseInt(u32, std.mem.trim(u8, part, " "), 10));
+    }
+    pool.setCpuCap(opts.cpu_threads);
+    const started = std.Io.Timestamp.now(io, .awake);
+    const summary = step5.run(allocator, io, .{
+        .model_dir = model_abs,
+        .out_dir = opts.out,
+        .rate = .{ .n = opts.experts_n },
+        .plan = plan,
+        .codes = if (opts.synthetic_codes) .synthetic else if (opts.identity_hessian) .identity_hessian else .capture,
+        .capture_dir = cap_abs,
+        .pin_pass = opts.pin_pass,
+        .batch = opts.batch,
+        .expert_dec = expert_dec,
+        .trunk_rate = if (opts.trunk_k_given) opts.trunk_rate else step5.default_trunk_rate,
+        .only_layers = if (only.items.len > 0) only.items else null,
+        .version = version,
+        .resuming = opts.resuming,
+    }, .{ .write = progress }) catch |err| {
+        printOut("sushi convert: {s} (step5_vl)\n", .{@errorName(err)});
+        return err;
+    };
+    const secs = @as(f64, @floatFromInt(started.untilNow(io, .awake).nanoseconds)) / 1e9;
+    printOut("wrote pack {s} into {s} in {d:.1} s: {d} expert layers ({d} rate groups), {d} trunk banks, {d} tensors as stored, {d} MTP tensors skipped, {d} bytes written\n", .{ summary.revision(), opts.out, secs, summary.expert_layers, summary.expert_groups, summary.trunk_banks, summary.stored, summary.skipped_mtp, summary.bytes_written });
+    if (opts.resuming) printOut("resumed: kept {d} expert layers and {d} trunk or globals shards of {s}\n", .{ summary.experts_resumed, summary.units_resumed, summary.revision() });
+    if (opts.capture.len > 0) printOut("against the identity: {d} banks the capture taps no input of (the embedding), {d} banks under {d} rows\n", .{ summary.untapped_banks, summary.short_banks, step5.default_min_rows });
 }
 
 const Dsv41Rates = struct { trunk: format.Rate, drafter: ?format.Rate, drafter_experts: format.Rate };
@@ -1270,7 +1333,7 @@ test "convert cli: a flag only the generic driver reads is refused on the Hy4-Fl
         }
     };
     const setters = [_]*const fn (*Options) void{ set.cooldown, set.calibFile, set.calibTokens, set.calibIds, set.fisher, set.boundaries, set.target, set.trunkMode, set.bits, set.group, set.precision };
-    for ([_]source.Arch{ .hy_v4_flash, .deepseek_v41 }) |arch| for (setters) |apply| {
+    for ([_]source.Arch{ .hy_v4_flash, .deepseek_v41, .step5_vl }) |arch| for (setters) |apply| {
         var o: Options = .{};
         apply(&o);
         try t.expect(std.mem.startsWith(u8, archRefusal(o, arch) orelse return error.TestUnexpectedResult, "FlagUnsupported"));
@@ -1291,8 +1354,20 @@ test "convert cli: --capture is refused on a source whose writer does not read i
         try t.expect(std.mem.startsWith(u8, archRefusal(o, arch) orelse return error.TestUnexpectedResult, "FlagUnsupported"));
     try t.expect(archRefusal(o, .hy_v4_flash) == null);
     try t.expect(archRefusal(o, .deepseek_v41) == null);
+    try t.expect(archRefusal(o, .step5_vl) == null);
+    o = .{};
+    o.trunk_from = "served";
+    try t.expect(std.mem.startsWith(u8, archRefusal(o, .step5_vl).?, "TrunkFromUnsupported"));
+    o = .{};
+    o.drafter_rate = .{ .n = 64 };
+    try t.expect(std.mem.startsWith(u8, archRefusal(o, .step5_vl).?, "DrafterKUnsupported"));
+    o = .{};
+    o.trunk = .stq;
+    o.trunk_k_given = true;
+    o.trunk_rate = .{ .n = 64 };
+    try t.expect(archRefusal(o, .step5_vl) == null);
     o = .{};
     o.calib = "c.txt";
-    for ([_]source.Arch{ .glm5_next, .mimo_v2 }) |arch|
+    for ([_]source.Arch{ .glm5_next, .mimo_v2, .step5_vl }) |arch|
         try t.expect(std.mem.startsWith(u8, archRefusal(o, arch) orelse return error.TestUnexpectedResult, "FlagUnsupported"));
 }
