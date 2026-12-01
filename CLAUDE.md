@@ -268,8 +268,8 @@ commit + settings beside every new number; raw-file paths go to `docs/private/me
 **Coordinator.** Reports partial work to the owner every :00 and :30 while work runs; relays owner decisions and rule
 changes to ALL live workers at once; checks each landing updated its matching doc, and this index when a doc appears.
 
-**Remote CI.** Only `release.yml`: a clean checkout builds, packages, signs. Every other check runs locally: a
-landing's subset, the full suite at a series' end, `tests/gate.sh` on the commit a release cuts.
+**Remote CI.** `pr.yml` runs per PR what a runner without packs proves ([testsuite](docs/testsuite.md#remote-ci));
+`release.yml` builds, packages, signs. Fixture and pack tests stay local: a landing's subset, `tests/gate.sh` per release.
 
 **Workers.** Report progress and blockers to the coordinator; commit per step; don't push or merge unless told; put new
 knowledge in the matching doc in the branch.
