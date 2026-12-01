@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const test_note = @import("test_note.zig");
-const expert_stream_mod = @import("expert_stream.zig");
+const expert_stream_fixtures = @import("expert_stream_fixtures_test.zig");
 const imatrix_capture = @import("imatrix.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const mlx = @import("mlx.zig");
@@ -24,7 +24,7 @@ test "a streamed expert engine whose imatrix collector fails is deinit'd, not on
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    const raw = try expert_stream_mod.writeTinyExpertCheckpoint(t.allocator, tmp.dir, 4, 64, 64);
+    const raw = try expert_stream_fixtures.writeTinyExpertCheckpoint(t.allocator, tmp.dir, 4, 64, 64);
     defer t.allocator.free(raw);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path_len = try tmp.dir.realPath(t.io, &path_buf);

@@ -11,7 +11,7 @@
 
 const std = @import("std");
 const io_util = @import("../io_util.zig");
-const expert_stream = @import("../expert_stream.zig");
+const ngram_store = @import("../ngram_store.zig");
 const log = @import("../log.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
 const trunk_mod = @import("../trunk.zig");
@@ -223,7 +223,7 @@ pub const NgramTable = struct {
     warm_thread: ?std.Thread = null,
     warm_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     warm_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    bf16: ?expert_stream.Bf16NgramStore = null,
+    bf16: ?ngram_store.Bf16NgramStore = null,
     /// Set by `calibrateArm` when the pool measured faster than the serial walk.
     prefer_pool: bool = false,
     /// What the calibration read, for the one line that reports it.
@@ -255,7 +255,7 @@ pub const NgramTable = struct {
     }
 
     pub fn openBf16(allocator: std.mem.Allocator, model_dir: []const u8) !NgramTable {
-        const store = try expert_stream.Bf16NgramStore.open(allocator, model_dir);
+        const store = try ngram_store.Bf16NgramStore.open(allocator, model_dir);
         var table = NgramTable{
             .map = empty_ngram_map[0..],
             .rows = store.rows,

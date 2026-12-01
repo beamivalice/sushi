@@ -13,6 +13,8 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
 | File | Role |
 |---|---|
 | `src/expert_stream.zig` | `ExpertStore` spans, per-layer group-exact LRU + union bridge, zero-copy slabs, `GroupedLayer` (a rate-grouped layer's pools), `BudgetLedger` (`--memory-budget-gb` / legacy `--ssd-budget-gb`), `prepareDrySplit`, `startPrefillSplit`/`finishPrefillSplit`, MTP refusal |
+| `src/expert_stream_fixtures_test.zig` | Test-only tiny safetensors expert and quantized pack checkpoint writers (`writeTinyExpertCheckpoint`, `TinyQuantPack`, `writeTinyQuantCheckpoint`, `writeTinyMxfp4Checkpoint`) |
+| `src/ngram_store.zig` | `Bf16NgramStore`: BF16 safetensors n-gram embedding table reader used by Flash-Next PLE and model discovery |
 | `src/expert_store.zig` | `QuantStore`: every routed bank of every layout as per-expert byte spans in the source shards, opened once per load from the safetensors index; `src/expert_quant.zig` re-exports it. EXL3/STQ key and span reading is `src/exl3/pack.zig`; the `--drop-expert` set it bills against is `src/expert_drop.zig` |
 | `src/expert_usage.zig` | Per-layer routed-expert usage (`expert_usage.json`), `--drop-expert` ranking (`granularity = 8`), and ranked cache warm order |
 | `src/expert_stats.zig` | process counters every engine's `finishForward` adds to (routes, hits, fill bytes and time, every SSD read, the live engines' cache bytes); `/metrics`, `/metrics.json` `expert_stream` and the dashboard's Expert streaming card read them ([server-http-apis](server-http-apis.md#expert-stream-counters)) |

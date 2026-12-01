@@ -31,6 +31,7 @@ test {
     _ = @import("model_load.zig");
     _ = @import("model_registry.zig");
     _ = @import("model_test.zig");
+    _ = @import("ngram_store.zig");
     _ = @import("owned_weights.zig");
     _ = @import("pack_index.zig");
     _ = @import("repack_stamp_test.zig");

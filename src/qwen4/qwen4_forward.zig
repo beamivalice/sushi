@@ -30,6 +30,7 @@ const qwen4_qsa = @import("qwen4_qsa.zig");
 const qwen4_hc = @import("qwen4_hc.zig");
 const qwen4_mod = @import("qwen4_exp.zig");
 const expert_stream_mod = @import("../expert_stream.zig");
+const expert_stream_fixtures = @import("../expert_stream_fixtures_test.zig");
 const imatrix_capture = @import("../imatrix.zig");
 const expert_exl3 = sushi_exl3.format;
 const expert_quant_mod = @import("../expert_quant.zig");
@@ -4429,7 +4430,7 @@ const StreamDeferredRig = struct {
         return a;
     }
 
-    pub fn init(self: *StreamDeferredRig, pack: *const expert_stream_mod.TinyQuantPack) !void {
+    pub fn init(self: *StreamDeferredRig, pack: *const expert_stream_fixtures.TinyQuantPack) !void {
         try self.fx.init();
         const x = self.fx.xfm();
         x.config = .{
@@ -4533,7 +4534,7 @@ const StreamDeferredRig = struct {
     }
 };
 
-fn streamDeferredCheckpoint(dir: std.Io.Dir, pack: *const expert_stream_mod.TinyQuantPack) !void {
+fn streamDeferredCheckpoint(dir: std.Io.Dir, pack: *const expert_stream_fixtures.TinyQuantPack) !void {
     const a = testing.allocator;
     var index: std.ArrayList(u8) = .empty;
     defer index.deinit(a);
@@ -6625,7 +6626,7 @@ test "streamed deferred verification preserves outputs states and accounting on 
     const a = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var pack = try expert_stream_mod.writeTinyQuantCheckpoint(a, tmp.dir, 32, 4, 64, 64, 32, .{ 4, 4, 4 });
+    var pack = try expert_stream_fixtures.writeTinyQuantCheckpoint(a, tmp.dir, 32, 4, 64, 64, 32, .{ 4, 4, 4 });
     defer pack.deinit();
     try streamDeferredCheckpoint(tmp.dir, &pack);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
