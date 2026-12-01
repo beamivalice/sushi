@@ -1,4 +1,5 @@
-//! D97 address-ordered first-fit region sizing and placement (used uniformly for both narrow and wide executions).
+//! D97 address-ordered first-fit region sizing and placement for narrow and wide executions (a wide one may split
+//! its small asks into a top band, `Split`).
 //! Each scratch ask takes the lowest gap that holds it (adjacent dead asks coalesce); each host-filled ask bumps a
 //! linear host-ring replica cursor, which drops back at each eval wait to the highest live host ask. Pure: host tier.
 const std = @import("std");
@@ -83,6 +84,21 @@ pub const Fit = struct {
 
     pub fn deinit(f: *Fit, gpa: std.mem.Allocator) void {
         f.gaps.deinit(gpa);
+    }
+
+    /// Empties the placement, keeping the gap list's capacity.
+    pub fn reset(f: *Fit) void {
+        var gaps = f.gaps;
+        gaps.clearRetainingCapacity();
+        f.* = .{ .gaps = gaps };
+    }
+
+    /// Undoes a `take` of `[at, at + len)` made from state `prev`: gives the bytes back and restores the rest.
+    pub fn untake(f: *Fit, gpa: std.mem.Allocator, at: u64, len: u64, mark: u64, prev: Fit) void {
+        f.give(gpa, at, at + len, mark) catch {};
+        const gaps = f.gaps;
+        f.* = prev;
+        f.gaps = gaps;
     }
 
     /// Lowest gap that holds `len` (already aligned), or the top; returns placement offset and carried mark.
@@ -286,6 +302,49 @@ pub const Fit = struct {
     }
 };
 
+/// Wide band split: span temporaries that grow with the chunk's position peak at 32 MiB (256-row span x 32768-key
+/// score tile x f32) and long-lived prefill blocks start at 96 MiB, so 64 MiB parts the two with margin on each side.
+pub const wide_band_limit: u64 = 64 << 20;
+
+/// Scratch placement in two first-fit halves: asks of at most `limit` bytes go to `band`, which the arena lays down
+/// from its top, and larger ones to `low` from offset 0, so small asks never move a large block. `limit = 0` is
+/// plain first fit. The halves never share a byte within an execution (each `Fit` carries only its own tenants'
+/// barrier marks), so the region needs the sum of their peaks.
+pub const Split = struct {
+    low: Fit = .{},
+    band: Fit = .{},
+    limit: u64 = 0,
+
+    pub fn deinit(s: *Split, gpa: std.mem.Allocator) void {
+        s.low.deinit(gpa);
+        s.band.deinit(gpa);
+    }
+
+    pub fn reset(s: *Split, limit: u64) void {
+        s.low.reset();
+        s.band.reset();
+        s.limit = limit;
+    }
+
+    pub fn high(s: *const Split) u64 {
+        return s.low.high + s.band.high;
+    }
+
+    pub fn inBand(s: *const Split, len: u64) bool {
+        return len <= s.limit;
+    }
+
+    /// Places `len` bytes in its half; a band `at` counts down from the top to the block's far end.
+    pub fn take(s: *Split, len: u64) Fit.Taken {
+        return if (s.inBand(len)) s.band.take(len) else s.low.take(len);
+    }
+
+    pub fn give(s: *Split, gpa: std.mem.Allocator, lo: u64, hi: u64, mark: u64) Error!void {
+        const f = if (s.inBand(hi - lo)) &s.band else &s.low;
+        try f.give(gpa, lo, hi, mark);
+    }
+};
+
 /// Region demand for `t` without canary guards.
 pub fn need(gpa: std.mem.Allocator, t: *const Trace, alignment: u64) Error!Need {
     return needWithGuard(gpa, t, alignment, 0);
@@ -293,10 +352,15 @@ pub fn need(gpa: std.mem.Allocator, t: *const Trace, alignment: u64) Error!Need 
 
 /// Region demand for `t`, adding `guard` bytes to each scratch allocation to match `core` test canary sizing.
 pub fn needWithGuard(gpa: std.mem.Allocator, t: *const Trace, alignment: u64, guard: u64) Error!Need {
-    var w: Walk = .{ .gpa = gpa, .t = t, .alignment = alignment, .guard = guard };
+    return needSplit(gpa, t, alignment, guard, 0);
+}
+
+/// Region demand for `t` placed by `Split` with `band_limit`, as a wide execution begun with that limit places it.
+pub fn needSplit(gpa: std.mem.Allocator, t: *const Trace, alignment: u64, guard: u64, band_limit: u64) Error!Need {
+    var w: Walk = .{ .gpa = gpa, .t = t, .alignment = alignment, .guard = guard, .split = .{ .limit = band_limit } };
     defer w.deinit();
     try w.run();
-    return .{ .scratch = w.fit.high, .host = w.host_high };
+    return .{ .scratch = w.split.high(), .host = w.host_high };
 }
 
 const HostEntry = struct { end: u64, death: u32 };
@@ -307,14 +371,14 @@ const Walk = struct {
     alignment: u64,
     guard: u64,
     places: std.AutoHashMapUnmanaged(trace_mod.Ref, [2]u64) = .empty,
-    fit: Fit = .{},
+    split: Split,
     host_live: std.AutoHashMapUnmanaged(trace_mod.Ref, HostEntry) = .empty,
     host_top: u64 = 0,
     host_high: u64 = 0,
 
     fn deinit(w: *Walk) void {
         w.places.deinit(w.gpa);
-        w.fit.deinit(w.gpa);
+        w.split.deinit(w.gpa);
         w.host_live.deinit(w.gpa);
     }
 
@@ -347,14 +411,14 @@ const Walk = struct {
             return;
         }
         const len = aligned + w.guard;
-        const got = w.fit.take(len);
+        const got = w.split.take(len);
         try w.places.put(w.gpa, ref, .{ got.at, got.at + len });
     }
 
     fn free(w: *Walk, ref: trace_mod.Ref) Error!void {
         if (w.host_live.remove(ref)) return;
         const p = w.places.fetchRemove(ref) orelse return;
-        try w.fit.give(w.gpa, p.value[0], p.value[1], 0);
+        try w.split.give(w.gpa, p.value[0], p.value[1], 0);
     }
 };
 
@@ -404,6 +468,60 @@ test "region: first-fit takes lowest gap, coalesces neighbours, and reclaims hos
         errdefer std.debug.print("[region] {s}: scratch {d} pages, host {d}\n", .{ c.script, got.scratch / page, got.host / page });
         try testing.expectEqual(c.scratch * page, got.scratch);
         try testing.expectEqual(c.host * page, got.host);
+    }
+}
+
+const ScriptedChunk = struct { big_at: u64, high: u64 };
+
+/// A wide chunk at start `p0`, placed live by `Split` and sized dry by `needSplit`: a 96 MiB block pins a 166 MiB
+/// gap, then a span temporary that grows with `p0` until the scan streams is alive when a 160 MiB block arrives.
+fn scriptedWideChunk(p0: u64) !ScriptedChunk {
+    const a = testing.allocator;
+    const mib: u64 = 1 << 20;
+    const rows: u64 = 8192;
+    const dense_end: u64 = 32768;
+    const temp: u64 = if (p0 + rows <= dense_end) @max(p0 * 512, default_alignment) else mib;
+    const sizes = [_]u64{ 166 * mib, 96 * mib, temp, 160 * mib };
+    const order = "abAcdCDB";
+
+    var s: Split = .{ .limit = wide_band_limit };
+    defer s.deinit(a);
+    var r = trace_mod.Recorder.begin(a);
+    defer r.deinit();
+    var placed: [4]Fit.Taken = undefined;
+    var refs: [4]trace_mod.Ref = undefined;
+    for (order) |ch| switch (ch) {
+        'a'...'d' => {
+            placed[ch - 'a'] = s.take(sizes[ch - 'a']);
+            refs[ch - 'a'] = try r.ask(sizes[ch - 'a'], false, false);
+        },
+        else => {
+            const i = ch - 'A';
+            try s.give(a, placed[i].at, placed[i].at + sizes[i], 0);
+            r.free(refs[i]);
+        },
+    };
+    var tr = try r.end();
+    defer tr.deinit();
+    const dry = try needSplit(a, &tr, default_alignment, 0, wide_band_limit);
+    try testing.expectEqual(s.high(), dry.scratch);
+    return .{ .big_at = placed[3].at, .high = s.high() };
+}
+
+test "region: a wide split keeps a long-lived block's offset at every chunk start and its peak under the recorded starts" {
+    const p0_hi: u64 = 319488;
+    const last_dense: u64 = 32768 - 8192;
+    var bound: u64 = 0;
+    for ([_]u64{ 0, last_dense, p0_hi }) |p0| bound = @max(bound, (try scriptedWideChunk(p0)).high);
+    const at0 = (try scriptedWideChunk(0)).big_at;
+    const named = [_]u64{ 8192, 16384, 8192 + 1000 };
+    var i: u64 = 0;
+    while (i <= p0_hi / 1000 + named.len) : (i += 1) {
+        const p0 = if (i < named.len) named[i] else (i - named.len) * 1000;
+        const got = try scriptedWideChunk(p0);
+        errdefer std.debug.print("[region] p0 {d}: big block at {d} (at 0: {d}), peak {d} (bound {d})\n", .{ p0, got.big_at, at0, got.high, bound });
+        try testing.expectEqual(at0, got.big_at);
+        try testing.expect(got.high <= bound);
     }
 }
 

@@ -1015,3 +1015,33 @@ test "dsv41 plan: recordPasses preserves preallocated pick_fixed and logits_fixe
     try testing.expect(m.pick_fixed[0] != null and m.pick_fixed[0].?.ctx == p0.ctx);
     try testing.expect(m.pick_fixed[1] != null and m.pick_fixed[1].?.ctx == p1.ctx);
 }
+
+test "dsv41 plan: the wide region holds a chunk at every aligned start below reach (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    const plan = @import("../tensor/plan/plan_api.zig");
+    var pk = try Packed.open("DSV41_STQ_TINY", false);
+    defer pk.deinit();
+    const m = pk.mdl;
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+    const lent = dsv41_model.lendOwn(m);
+    defer lent.end();
+
+    try @import("arch.zig").planRecord(pk.loaded.xfm, null);
+    const p = m.recorded orelse return error.MissingPlans;
+    const rows: usize = @min(@as(usize, 24), p.reach);
+    const region = try dsv41_plan.regionAt(m, p, rows);
+    // A cold prefill starts its chunks at every multiple of the chunk width: the region recorded at a few starts
+    // must hold each of them.
+    var start: usize = 0;
+    while (start + rows <= p.reach) : (start += rows) {
+        var passes = try dsv41_plan.recordPasses(m, testing.allocator, .{ .phase = .wide, .rows = rows, .n = start, .want = .last, .route_spec = false }, p.reach, .zeros, .zeros);
+        defer passes.deinit();
+        var one: plan.region.Need = .{};
+        try plan.probe.foldNeedSplit(testing.allocator, &one, &passes, p.alignment, p.guard, plan.region.wide_band_limit);
+        testing.expect(one.scratch <= region.scratch) catch |err| {
+            std.log.err("chunk at {d}: scratch {d} past the region's {d}", .{ start, one.scratch, region.scratch });
+            return err;
+        };
+    }
+}

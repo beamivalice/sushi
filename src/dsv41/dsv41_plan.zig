@@ -735,6 +735,26 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, chunk_max: usize,
     return p;
 }
 
+/// Folds `passes` into `most` as a wide chunk places them (`wideAhead` / `wideState` begin with the same band).
+fn foldWide(p: *const Plans, most: *plan.region.Need, passes: *const plan.probe.Passes) !void {
+    try plan.probe.foldNeedSplit(p.gpa, most, passes, p.alignment, p.guard, plan.region.wide_band_limit);
+}
+
+/// Per index ratio below `below`, the last chunk start whose every span still scans its keys densely (at most
+/// `index_stream_tile` of them); `0` is left out, being recorded anyway.
+fn lastDenseStarts(m: *const Model, rows: usize, below: usize, out: *[8]usize) []const usize {
+    var n: usize = 0;
+    for (0..m.cfg.layers) |li| {
+        const r: usize = m.cfg.ratios[li];
+        if (r == 0 or !m.cfg.isIndexSource(li) or n == out.len) continue;
+        const p0 = (m.index_stream_tile * r + r - 1) -| rows;
+        if (p0 == 0 or p0 >= below or std.mem.indexOfScalar(usize, out[0..n], p0) != null) continue;
+        out[n] = p0;
+        n += 1;
+    }
+    return out[0..n];
+}
+
 /// Measures the wide scratch and host-ring bytes needed by `rows`-row prefill chunks (normal + vision + CED split).
 pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
     const gpa = p.gpa;
@@ -758,7 +778,7 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
     inline for (.{ .{ .zeros, .zeros }, .{ .ramp, .spread } }) |seed| {
         var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0_hi, .want = .last, .route_spec = false }, p.reach, seed[0], seed[1]);
         defer passes.deinit();
-        try plan.probe.foldNeed(gpa, &most, &passes, p.alignment, p.guard);
+        try foldWide(p, &most, &passes);
     }
     // Shallow & pending-KV-boundary wide chunks.
     const extra_pos = [_]usize{ 0, p0_pend };
@@ -767,7 +787,14 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         if (pi > 0 and p0 == extra_pos[0]) continue;
         var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0, .want = .last, .route_spec = false }, p.reach, .zeros, .zeros);
         defer passes.deinit();
-        try plan.probe.foldNeed(gpa, &most, &passes, p.alignment, p.guard);
+        try foldWide(p, &most, &passes);
+    }
+    // The band's span temporaries grow with the start until the indexer streams, so the last dense start bounds them.
+    var dense_buf: [8]usize = undefined;
+    for (lastDenseStarts(m, rows, p0_hi, &dense_buf)) |p0| {
+        var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0, .want = .last, .route_spec = false }, p.reach, .zeros, .zeros);
+        defer passes.deinit();
+        try foldWide(p, &most, &passes);
     }
     // Near-chunk tails (final span, chunk - 1, and BM=64 MXFP8 INT8 width when rows >= 128).
     const span = @min(@as(usize, @import("../prefill_plan.zig").final_span_rows), rows);
@@ -786,13 +813,13 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         const p0 = p.reach -| extra_rows;
         var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = extra_rows, .n = p0, .want = .last, .route_spec = false }, p.reach, .zeros, .zeros);
         defer passes.deinit();
-        try plan.probe.foldNeed(gpa, &most, &passes, p.alignment, p.guard);
+        try foldWide(p, &most, &passes);
     }
     // Vision-spliced wide chunk.
     if (m.cfg.image_token_id != 0 and m.layers[0].gate_bias_vl.ctx != null and p.reach >= rows) {
         var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0_hi, .want = .last, .has_img = true, .route_spec = false }, p.reach, .zeros, .zeros);
         defer passes.deinit();
-        try plan.probe.foldNeed(gpa, &most, &passes, p.alignment, p.guard);
+        try foldWide(p, &most, &passes);
     }
     // CED split wide chunk.
     if (m.ced_split != null and rows > m.cfg.window and p.reach >= rows) {
@@ -802,7 +829,7 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
             inline for (.{ .{ .zeros, .zeros }, .{ .ramp, .spread } }) |seed| {
                 var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0, .want = .last, .ced_skip = true, .route_spec = false }, p.reach, seed[0], seed[1]);
                 defer passes.deinit();
-                try plan.probe.foldNeed(gpa, &most, &passes, p.alignment, p.guard);
+                try foldWide(p, &most, &passes);
             }
         }
     }
@@ -891,7 +918,7 @@ pub fn wideAhead(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.V
     defer m.route_spec = spec_was;
     m.route_spec = false;
     const p = m.plans orelse return dsv41_model.extendAhead(m, ids, want, dsv41_weights.SPAN, vision, ahead);
-    var wide_guard = try p.host.beginWide();
+    var wide_guard = try p.host.beginWideBand(plan.region.wide_band_limit);
     defer wide_guard.deinit();
     const logits = blk: {
         const scope = try GemmScope.begin();
@@ -910,7 +937,7 @@ pub fn wideState(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, a
     defer m.route_spec = spec_was;
     m.route_spec = false;
     const p = m.plans orelse return dsv41_forward.extendState(m, ids, dsv41_weights.SPAN, vision, ahead);
-    var wide_guard = try p.host.beginWide();
+    var wide_guard = try p.host.beginWideBand(plan.region.wide_band_limit);
     defer wide_guard.deinit();
     {
         const scope = try GemmScope.begin();

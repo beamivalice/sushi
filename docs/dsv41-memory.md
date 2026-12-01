@@ -341,6 +341,20 @@ take. `/props` `memory.owned_bytes` and the `[dsv41-mem]` load line report it, t
   release layout holds (`the trunk bill is what the release layout's load holds`). MLX refuses no page-aligned mapping; it also accepts a start inside a page, so the
   `OwnedImportCopied` check is the data-pointer test, not an alignment rule.
 
+## The prefill region's band
+
+A prefill chunk keeps its small scratch asks apart from its large ones, so a large block sits at the same offset at
+every chunk start. The chunk runs as a wide execution begun with `plan.region.wide_band_limit`, 64 MiB
+(`ArenaHost.beginWideBand`). Asks up to that size take first fit in a band laid down from the region's top, and larger
+asks take first fit from offset 0 (`plan_region.Split`). The indexer's span temporaries grow with the chunk's start and
+peak at 32 MiB (a 256-row span against a 32,768-key score tile in f32). The long-lived prefill blocks start at 96 MiB,
+and in the band the temporaries never split a gap one of them needs. The two halves never share a byte within a chunk,
+because each carries only its own tenants' barrier marks, so the region is the sum of their peaks
+(`plan_region.needSplit`). `regionAt` records it at the state's start, its deepest chunk, the pending-KV boundary and,
+per index ratio, the last start whose spans all still scan densely, where the band's temporaries are largest.
+Fragmentation inside the band can still move the band's own peak with the start. Other wide executions keep plain
+first fit.
+
 ## Plans that lost
 
 Replayed on recorded routes, two plans were dropped. Pinning the encoder's experts resident (layers 0-19) saves prefill

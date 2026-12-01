@@ -49,7 +49,7 @@ pub const Arena = struct {
     ring_seq: [ring_replicas]u64 = @splat(0),
     /// Per replica of the host ring, the highest RDMA sequence submitted during the execution that filled it last.
     ring_rdma_seq: [ring_replicas]u64 = @splat(0),
-    /// Highest unwaited RDMA source sequence from a previous execution's scratch before `region.fit` reset.
+    /// Highest unwaited RDMA source sequence from a previous execution's scratch before `region.split` reset.
     scratch_rdma_seq: u64 = 0,
     /// Active host-ring replica and persistent bump cursor across narrow executions.
     host_replica: u32 = 0,
@@ -81,15 +81,26 @@ pub const Arena = struct {
     }
 };
 
+/// Scratch bytes an execution on `ar` may place: up to `Layout.keep` unless the tail past it is leased.
+fn scratchCap(ar: *const Arena) u64 {
+    return if (ar.tail_leased) ar.layout.g else (ar.layout.keep orelse ar.layout.g);
+}
+
+/// Maps a `len`-byte block between band offsets (counted down from the cap) and scratch offsets, both ways.
+fn bandMirror(ar: *const Arena, off: u64, len: u64) u64 {
+    return std.mem.alignBackward(u64, scratchCap(ar), ar.layout.alignment) - off - len;
+}
+
 /// A per-model narrow arena (`[narrow_host_ring x ring_replicas | narrow_scratch]`) with its own Metal buffer,
 /// live-store list, host-ring replica fence tracking, and execution counter. Isolates hosted narrow executions
 /// while another model is suspended mid-wide or mid-narrow.
 pub const NarrowArena = Arena;
 
-/// An execution's placement in the arena: scratch from the scratch region by address-ordered first fit, and
-/// host-filled asks sequentially in the host ring's replica. A reused place goes above prior dispatches on it.
+/// An execution's placement in the arena: scratch from the scratch region by address-ordered first fit (a wide one
+/// begun with a band limit keeps its small asks in a band down from the cap), and host-filled asks sequentially in
+/// the host ring's replica. A reused place goes above prior dispatches on it.
 pub const Region = struct {
-    fit: plan_region.Fit = .{},
+    split: plan_region.Split = .{},
     /// Host bytes asked by this execution since its start or last `evalPoint` (enforces single-execution `WideFull`).
     host_asked: u64 = 0,
     begin: u64 = 0,
@@ -513,14 +524,15 @@ pub const Manager = struct {
         self.suspended_depth = 0;
         self.suspended_arena = null;
         self.active_arena = null;
-        self.region.fit.gaps.clearRetainingCapacity();
-        self.hosted_region.fit.gaps.clearRetainingCapacity();
+        self.region.split.reset(0);
+        self.hosted_region.split.reset(0);
     }
 
     pub fn beginRegion(
         self: *Manager,
         kind: ExecutionKind,
         target: ?*NarrowArena,
+        band_limit: u64,
         session_active: bool,
         into_armed: bool,
         sched: *Scheduler,
@@ -537,15 +549,7 @@ pub const Manager = struct {
             if (na == self.suspended_arena) return refusal.refusing("re-entering the suspended arena", error.TensorUnsupported);
         }
         const ar: *Arena = if (target) |na| na else &(self.arena orelse return refusal.refusing("an execution with no arena made", error.TensorUnsupported));
-        self.region.fit.gaps.clearRetainingCapacity();
-        self.region.fit.top = 0;
-        self.region.fit.top_mark = 0;
-        self.region.fit.top_mark_lo = 0;
-        self.region.fit.top_mark_hi = 0;
-        self.region.fit.cold_lo = std.math.maxInt(u64);
-        self.region.fit.recycle_lo = 0;
-        self.region.fit.untouch_lo = std.math.maxInt(u64);
-        self.region.fit.high = 0;
+        self.region.split.reset(if (kind == .wide) band_limit else 0);
         self.region.host_asked = 0;
         self.region.begin = sched.markNow();
         self.region.host_replicas_used = 0;
@@ -611,7 +615,7 @@ pub const Manager = struct {
     ) void {
         if (comptime builtin.is_test) guards.ended(guard_byte, guard_hits, sched, env, ar);
         if (was_wide) {
-            const high = self.region.fit.high;
+            const high = self.region.split.high();
             env.stats.wide_high = @max(env.stats.wide_high, high);
             env.stats.wide_last_high = high;
         }
@@ -691,41 +695,29 @@ pub const Manager = struct {
             }
             at = ar.host_replica * ar.layout.h + ar.host_top;
         } else {
-            const cap = if (ar.tail_leased) ar.layout.g else (ar.layout.keep orelse ar.layout.g);
-            const band_limit = std.mem.alignBackward(u64, cap / 8, ar.layout.alignment);
-            const small_limit = @min(@as(u64, 4 << 20), band_limit);
-            const prev_high = self.region.fit.high;
-            const prev_top_mark = self.region.fit.top_mark;
-            const prev_top_mark_lo = self.region.fit.top_mark_lo;
-            const prev_top_mark_hi = self.region.fit.top_mark_hi;
-            const prev_cold_lo = self.region.fit.cold_lo;
-            const prev_recycle_lo = self.region.fit.recycle_lo;
-            const prev_untouch_lo = self.region.fit.untouch_lo;
-            const got = if (narrow_mode)
-                (self.region.fit.takePreferColdBand(gpa, place_len, (sched.seq << 32) | 1, cap, small_limit, band_limit) catch return error.OutOfMemory)
-            else
-                self.region.fit.take(place_len);
-            if (got.at + place_len > cap) {
-                self.region.fit.give(gpa, got.at, got.at + place_len, got.mark) catch {};
-                self.region.fit.high = prev_high;
-                self.region.fit.top_mark = prev_top_mark;
-                self.region.fit.top_mark_lo = prev_top_mark_lo;
-                self.region.fit.top_mark_hi = prev_top_mark_hi;
-                self.region.fit.cold_lo = prev_cold_lo;
-                self.region.fit.recycle_lo = prev_recycle_lo;
-                self.region.fit.untouch_lo = prev_untouch_lo;
-                if (!ar.tail_leased and ar.layout.keep != null and got.at + place_len <= ar.layout.g)
+            const cap = scratchCap(ar);
+            const split = &self.region.split;
+            const in_band = split.inBand(place_len);
+            const fit = if (in_band) &split.band else &split.low;
+            const prev = fit.*;
+            const got = if (narrow_mode) blk: {
+                const band_limit = std.mem.alignBackward(u64, cap / 8, ar.layout.alignment);
+                const small_limit = @min(@as(u64, 4 << 20), band_limit);
+                break :blk fit.takePreferColdBand(gpa, place_len, (sched.seq << 32) | 1, cap, small_limit, band_limit) catch return error.OutOfMemory;
+            } else split.take(place_len);
+            const reach = if (narrow_mode) got.at + place_len else split.high();
+            if (reach > cap) {
+                fit.untake(gpa, got.at, place_len, got.mark, prev);
+                if (!ar.tail_leased and ar.layout.keep != null and reach <= ar.layout.g)
                     return refusal.refusing("an execution's scratch past Layout.keep without the tail lease", error.PlanNeedsLease);
-                if (refused_wide.* == null) refused_wide.* = .{ .asked = got.at + place_len, .room = cap, .host = false };
+                if (refused_wide.* == null) refused_wide.* = .{ .asked = reach, .room = cap, .host = false };
                 return refusal.refusing("an execution's scratch past the region the load holds", error.WideFull);
             }
-            at = ar.layout.h * ar.layout.replicas + got.at;
+            at = ar.layout.h * ar.layout.replicas + (if (in_band) bandMirror(ar, got.at, place_len) else got.at);
             gap_mark = got.mark;
             after = @max(after, got.mark);
         }
-        errdefer if (!for_host) {
-            self.region.fit.give(gpa, at - ar.layout.h * ar.layout.replicas, at - ar.layout.h * ar.layout.replicas + place_len, after) catch {};
-        };
+        errdefer if (!for_host) self.giveScratch(ar, at, place_len, after);
         try ar.live.ensureUnusedCapacity(gpa, 1);
         const store = ar.spare.pop() orelse (gpa.create(Store) catch return error.OutOfMemory);
         errdefer ar.spare.append(gpa, store) catch gpa.destroy(store);
@@ -758,6 +750,14 @@ pub const Manager = struct {
         return store;
     }
 
+    /// Returns the scratch store `[at, at + len)` (arena offsets) to the half of the region that placed it.
+    fn giveScratch(self: *Manager, ar: *const Arena, at: u64, len: u64, mark: u64) void {
+        const split = &self.region.split;
+        const rel = at - ar.layout.h * ar.layout.replicas;
+        const lo = if (split.inBand(len)) bandMirror(ar, rel, len) else rel;
+        split.give(gpa, lo, lo + len, mark) catch {};
+    }
+
     pub fn dropArenaStore(
         self: *Manager,
         store: *Store,
@@ -775,7 +775,7 @@ pub const Manager = struct {
             ar.escaped -= 1;
         } else {
             std.debug.assert(self.active_arena == ar);
-            if (!host) self.region.fit.give(gpa, at - ar.layout.h * ar.layout.replicas, at - ar.layout.h * ar.layout.replicas + len, pass_mod.markOf(store)) catch {};
+            if (!host) self.giveScratch(ar, at, len, pass_mod.markOf(store));
             const last = ar.live.pop().?;
             if (last != store) {
                 ar.live.items[store.live_at] = last;
