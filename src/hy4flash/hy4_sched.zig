@@ -66,7 +66,7 @@ pub fn flushResident(entry: *@import("../model_registry.zig").LoadedModel, why: 
 }
 
 pub fn batches(config: *const model.ModelConfig) bool {
-    return @import("hy4_plan.zig").joinedRows(config) > 1;
+    return coolerRows(config).rows > 1;
 }
 
 pub fn allowsHostedNarrow(slot: *const Slot) bool {
@@ -182,18 +182,27 @@ pub fn sampleJoinedRows(
     return true;
 }
 
-/// A resident Hy4-Flash Cooler load joins requests up to `joinedRowsMax`; a streamed Cooler load joins up to
-/// `min(joinedRowsMax, slots / top_k)` rows when the expert cache holds at least `2 * top_k` slots per layer
+/// A resident Hy4-Flash Cooler load joins requests up to `hwJoinedRowsMax`; a streamed Cooler load joins up to
+/// `min(hwJoinedRowsMax, slots / top_k)` rows when the expert cache holds at least `2 * top_k` slots per layer
 /// (fitting one tick in a single route group without intra-tick eviction), else stays exclusive (1 row).
-pub fn coolerRows(config: *const model.ModelConfig) @import("../arch/sched.zig").CoolerRows {
-    const rows = @import("hy4_plan.zig").joinedRows(config);
-    if (rows <= 1) return .{ .rows = 1, .why = "its routed experts stream from SSD with fewer than 2 * top_k cached slots per layer, or its decode runs off Sushi Cooler" };
-    if (!config.expert_resident) return .{ .rows = rows, .note = "streamed expert cache holds >= 2 * top_k slots/layer; joined rows amortize dense trunk and coalesce SSD fills" };
-    return .{ .rows = rows, .note = "each row its own request's exact step; a next turn restores from the SSD tier" };
+pub fn coolerRows(config: *const model.ModelConfig) sched.CoolerRows {
+    const c = config.hy4flash;
+    const exclusive_why = "its routed experts stream from SSD with fewer than 2 * top_k cached slots per layer, or its decode runs off Sushi Cooler";
+    return sched.joinedCoolerRows(.{
+        .expert_resident = config.expert_resident,
+        .experts = if (c) |h| h.experts else 0,
+        .top_k = if (c) |h| h.top_k else 0,
+        .cache_slots = config.expert_cache_slots,
+        .on_engine = @import("../cooler_side.zig").onEngine(config),
+        .resident_note = "each row its own request's exact step; a next turn restores from the SSD tier",
+        .streamed_note = "streamed expert cache holds >= 2 * top_k slots/layer; joined rows amortize dense trunk and coalesce SSD fills",
+        .streamed_why = exclusive_why,
+        .mlx_why = exclusive_why,
+    });
 }
 
 pub fn rowCap(config: *const model.ModelConfig) ?usize {
-    const rows = @import("hy4_plan.zig").joinedRows(config);
+    const rows = coolerRows(config).rows;
     return if (rows > 1) rows else null;
 }
 
@@ -518,9 +527,9 @@ fn batchSignature(ctxs: []const *ForwardCtx) u64 {
 
 fn joinedCap(xfm: *const Trunk, m: *const hy4_model.Model) usize {
     if (m.plans) |p| return p.joined;
-    const cfg_cap = @import("hy4_plan.zig").joinedRows(&xfm.config);
+    const cfg_cap = coolerRows(&xfm.config).rows;
     if (cfg_cap > 1) return cfg_cap;
-    return @intCast(@import("hy4_forward.zig").joinedRowsMax());
+    return sched.hwJoinedRowsMax();
 }
 
 fn groupForward(
@@ -1810,17 +1819,16 @@ test "hy4 rows: a resident Cooler load declares the shared ops' joined rows, its
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&config).rows);
     try std.testing.expect(!batches(&config));
     try std.testing.expectEqual(@as(?usize, null), rowCap(&config));
-    // Streamed Cooler load with >= 2 * top_k slots/layer joins min(joinedRowsMax, slots / top_k) rows.
-    const hy4_plan = @import("hy4_plan.zig");
-    try std.testing.expectEqual(@as(usize, 1), hy4_plan.streamedRowsCap(512, 16, 0, 16));
-    try std.testing.expectEqual(@as(usize, 1), hy4_plan.streamedRowsCap(512, 16, 31, 16));
-    try std.testing.expectEqual(@as(usize, 2), hy4_plan.streamedRowsCap(512, 16, 32, 16));
-    try std.testing.expectEqual(@as(usize, 8), hy4_plan.streamedRowsCap(512, 16, 128, 16));
-    try std.testing.expectEqual(@as(usize, 16), hy4_plan.streamedRowsCap(512, 16, 256, 16));
-    try std.testing.expectEqual(@as(usize, 16), hy4_plan.streamedRowsCap(512, 16, 390, 16));
-    try std.testing.expectEqual(@as(usize, 1), hy4_plan.streamedRowsCap(8, 2, 3, 16));
-    try std.testing.expectEqual(@as(usize, 2), hy4_plan.streamedRowsCap(8, 2, 4, 16));
-    try std.testing.expectEqual(@as(usize, 3), hy4_plan.streamedRowsCap(8, 2, 6, 16));
+    // Streamed Cooler load with >= 2 * top_k slots/layer joins min(hwJoinedRowsMax, slots / top_k) rows.
+    try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(512, 16, 0, 16));
+    try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(512, 16, 31, 16));
+    try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(512, 16, 32, 16));
+    try std.testing.expectEqual(@as(usize, 8), sched.streamedRowsCap(512, 16, 128, 16));
+    try std.testing.expectEqual(@as(usize, 16), sched.streamedRowsCap(512, 16, 256, 16));
+    try std.testing.expectEqual(@as(usize, 16), sched.streamedRowsCap(512, 16, 390, 16));
+    try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(8, 2, 3, 16));
+    try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(8, 2, 4, 16));
+    try std.testing.expectEqual(@as(usize, 3), sched.streamedRowsCap(8, 2, 6, 16));
     config.hy4flash = try @import("hy4_config.zig").parseText(@import("hy4_config.zig").release_file);
     config.cooler.for_test = true;
     config.expert_cache_slots = 31;

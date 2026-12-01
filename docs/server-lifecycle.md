@@ -377,8 +377,10 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
 - **The scheduler names no arch.** What differs per arch is the `sched` decl of its `arch.zig` (`<arch>_sched.zig`),
   reached through `src/arch/sched.zig`; a hook an arch omits leaves the default stated on its dispatch function, and a
   test fails on a declaration no dispatch reads. It answers:
-  - what batches (`batches`, `rowCap`, `modelBatches`, `padsBatch`; the row cap and whether a group pads are in
-    `Slot.facts`). A Sushi Cooler load also answers through `coolerRows(config)`, the rows one forward of it carries
+  - what batches (`batches`, `rowCap`, `rowCapOverride`, `modelBatches`, `padsBatch`; the row cap and whether a group pads are in
+    `Slot.facts`). `src/arch/sched.zig` owns the single row-width & streamed-cap policy (`hwJoinedRowsMax`,
+    `streamedRowsCap`, `joinedCoolerRows`, and `RowCapOverride` for arch-explicit caps such as GLM and MiMo's
+    `row_cap_override` of 4). A Sushi Cooler load also answers through `coolerRows(config)`, the rows one forward of it carries
     or why one (no default for an arch on Sushi Cooler): it batches only past one row, under the smaller cap, and its
     load line says `[cooler] one forward carries ...`; and the kernel a group takes (`batchArm`,
     `batchedForward`: the arch's arm says whether rows are positioned by `moe_seq_offset` and whether the tick moves
@@ -500,7 +502,7 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
 - **A GLM slot owns its `glm5_forward.Request`** (`Slot.request`, handed to the forward as
   `ForwardCtx.arch_ctx.glm5.request`; a GLM forward without one is `GlmRequestMissing`), so GLM requests share a model; only a
   streamed GLM load stays exclusive. Streamed DeepSeek and Hy4-Flash Cooler loads whose expert cache holds at least
-  `2 * top_k` slots per layer (`dsv41_config.streamedRowsCap`, `hy4_plan.streamedRowsCap`) batch concurrently up to
+  `2 * top_k` slots per layer (`arch/sched.streamedRowsCap`) batch concurrently up to
   `min(hw_max, slots / top_k)` rows so each tick fits in the cache without intra-tick eviction; tighter streamed
   budgets stay exclusive. The boot line and `/props batching.reason` (`ok` vs `exclusive`) say which.
 - **An exclusive slot blocks admission until the inference thread releases it** (`heldExclusive`: `prefilling`,

@@ -25,22 +25,8 @@ const GemmScope = exl3.linear.GemmScope;
 const joined_rows_max: usize = @intCast(@import("sushi_exl3").project_rows.NAX_ROWS_MAX);
 pub const max_group_templates: usize = 32;
 
-/// Maximum joined rows for a streamed Cooler load whose expert cache holds `slots` experts per layer:
-/// requires at least `2 * top_k` slots so >= 2 concurrent rows fit in one cache working set without intra-tick
-/// eviction, capped at `min(hw_max, slots / top_k)`. Tighter caches stay exclusive (1 row).
-pub fn streamedRowsCap(experts: usize, top_k: usize, slots: usize, hw_max: usize) usize {
-    if (experts == 0 or top_k == 0 or hw_max <= 1) return 1;
-    const by_slots = slots / top_k;
-    if (by_slots < 2) return 1;
-    return @min(hw_max, by_slots);
-}
-
 pub fn joinedRows(config: *const @import("../model.zig").ModelConfig) usize {
-    if (!@import("../cooler_side.zig").onEngine(config)) return 1;
-    const hw_max: usize = @intCast(fwd.joinedRowsMax());
-    if (config.expert_resident) return hw_max;
-    const c = config.hy4flash orelse return 1;
-    return streamedRowsCap(c.experts, c.top_k, config.expert_cache_slots, hw_max);
+    return @import("hy4_sched.zig").coolerRows(config).rows;
 }
 
 /// One shape a dry probe executes: `rows` rows after a state `n` rows deep.

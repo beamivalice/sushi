@@ -40,8 +40,13 @@ pub fn batches(config: *const ModelConfig) bool {
     return glm5_config.supportsBatchedRows(config);
 }
 
+pub const row_cap_override: sched.RowCapOverride = .{
+    .rows = 4,
+    .why = "GLM MLX batched decode runs through verifyGroups and 4-row affine projection tiles",
+};
+
 pub fn rowCap(config: *const ModelConfig) ?usize {
-    return if (glm5_config.supportsBatchedRows(config)) 4 else null;
+    return if (glm5_config.supportsBatchedRows(config)) row_cap_override.rows else null;
 }
 
 pub fn modelBatches(xfm: *const Trunk) bool {

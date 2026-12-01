@@ -124,7 +124,9 @@ without it. An arch added later joins the list in the landing that adds it.
   speculative head: [engine-mtp](engine-mtp.md#the-drafter-seam)), `media` (tower, processor, prompt rows, M-RoPE; the
   config picks the arch whose `media.claims` holds), `prefix` (the prefix cache's restore target, per-entry
   rows and disk sections: [engine-prefix-cache](engine-prefix-cache.md#arch-seam)), `sched` (what the scheduler asks of
-  an arch: [server-lifecycle](server-lifecycle.md#scheduler-and-batching)), `moe` (the MoE family's routing hooks), `load` (an
+  an arch, plus the unified row-width & streamed-cap policy — `hwJoinedRowsMax`, `streamedRowsCap`, `joinedCoolerRows`,
+  and `RowCapOverride` / optional `row_cap_override` hook via `rowCapOverride` — so no arch duplicates hardware row
+  ceilings or streamed-cache caps: [server-lifecycle](server-lifecycle.md#scheduler-and-batching)), `moe` (the MoE family's routing hooks), `load` (an
   arch's own weights loader, what it keeps resident, a head allocated beside the trunk, the load-time build and spec
   warmup, the verify warm-up, the PLE placement check, the key map and norm folds of a native fused BF16 checkpoint the
   streamed loader reads), `kernels` (the kernel arms shared code sizes by), and `spec` (the config side: `Spec`, the arch of a `model_type`). No vtables, no function pointers, and no layer loop crosses the seam, so the GPU

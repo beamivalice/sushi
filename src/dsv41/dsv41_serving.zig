@@ -711,7 +711,7 @@ pub fn applyRowsWithSlots(mdl: *dsv41_model.Model, rows: usize, plan_resident: b
     if (rows <= 1) return;
     const hw_max = mdl.maxJoinedRows();
     if (!plan_resident) {
-        const allowed = @import("dsv41_config.zig").streamedRowsCap(mdl.cfg.experts, mdl.cfg.top_k, slots_per_layer, hw_max);
+        const allowed = @import("../arch/sched.zig").streamedRowsCap(mdl.cfg.experts, mdl.cfg.top_k, slots_per_layer, hw_max);
         if (allowed <= 1 or rows > allowed) {
             log.err("[cooler] the DeepSeek config claims {d} joined rows over a streamed plan ({d}/{d} slots/layer, allows {d})\n", .{ rows, slots_per_layer, mdl.cfg.experts, allowed });
             return error.Dsv41ResidencyMismatch;

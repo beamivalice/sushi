@@ -582,7 +582,7 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
   - Each slot's logits are the target's head over `h'_j`, with no other norm. Its confidence is `σ(proj(h'_j))`.
   - The chain is 5 head passes and 5 host reads a draft, one after another.
 - **Grouped DFly2** (`hy4_sched.groupForward`, `hy4_dfly.draftBatch`, `hy4_plan.groupWidthTemplates`, `hy4_model.extendGroups`):
-  when two or more slots decode together on a resident or `>= 2 * top_k`-slot streamed Cooler load (`hy4_plan.streamedRowsCap`,
+  when two or more slots decode together on a resident or `>= 2 * top_k`-slot streamed Cooler load (`arch/sched.streamedRowsCap`,
   `hy4_sched.joined_rows_min = 2`), eligible handover-ready slots (`Model.hasHandover`) draft in one batched 5-layer DFly2
   pass running `draft_w + 1` causal rows/slot on the static arena (`hy4_plan.runDraftBatch`, capping `total <= 64` rows, with
   `hy4_plan.groupDraftWidth` bounding per-slot drafts by `by_batch = (64 / slots) -| 1` and uniform `share = groupRows -| 1`,
@@ -1239,7 +1239,7 @@ reference difference (the Engram norm ε and rows, the streams' dtype, image pos
 1. **Indexer ties**: torch's `topk` order among equal scores. Exact ties are common, since relu zeroes whole groups.
    DeepSeek's kernels tie to the lower index; the tiny oracle's ties are held to the reference's own margins.
 2. **Batched decode**: a resident Cooler load joins up to `joinedRowsMax` (16 on NAX, 8 on SIMD) rows, and a streamed
-   Cooler load whose expert cache holds at least `2 * top_k` slots per layer (`hy4_plan.streamedRowsCap`) joins up to
+   Cooler load whose expert cache holds at least `2 * top_k` slots per layer (`arch/sched.streamedRowsCap`) joins up to
    `min(joinedRowsMax, slots / top_k)` rows so every joined tick fits in a single route group without intra-tick
    eviction while amortizing dense trunk reads and coalescing SSD expert fills; tighter streamed caches stay at 1
    (`Facts.exclusive_decode_of`). The `max_concurrent` fit answers by load, as DeepSeek's does: a load that joins rows
