@@ -285,7 +285,7 @@ pub const LinearTap = struct {
     record: *const fn (ctx: *anyopaque, w: mlx.mlx_array, x: mlx.mlx_array) void,
 };
 pub fn sharedGateRowsEligible(widths: []const c_int) bool {
-    if (widths.len < 2 or widths.len > 8) return false;
+    if (widths.len < 2 or widths.len > 16) return false;
     var total: c_int = 0;
     for (widths) |width| {
         if (width < 1 or width > 7) return false;

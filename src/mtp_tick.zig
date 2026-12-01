@@ -598,7 +598,7 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
     }
     if (!planner_engaged_logged) {
         planner_engaged_logged = true;
-        log.info("[mtp-planner] engaged: margin=5% noise=2sigma latency_ms={d:.1} max_rows=8\n", .{sched_policy.STALL_CEILING_MS});
+        log.info("[mtp-planner] engaged: margin=5% noise=2sigma latency_ms={d:.1} max_rows={d}\n", .{ sched_policy.STALL_CEILING_MS, Planner.MAX_ROWS });
     }
     if (plannerLineLevel(prime, probe, choice_changed, changed)) |level| {
         if (level == .info) for (active, decision.widths[0..active.len]) |slot, width| {

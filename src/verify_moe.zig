@@ -315,7 +315,7 @@ pub fn mtpCoarsePairs(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc:
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);
     const ss = mlx.getShape(sc);
-    if (xs.len != 3 or xs[0] < 2 or xs[0] > 8 or xs[1] != 1 or xs[2] != 2560) return null;
+    if (xs.len != 3 or xs[0] < 2 or xs[0] > 16 or xs[1] != 1 or xs[2] != 2560) return null;
     if (!std.mem.eql(c_int, ws, &.{ 248320, 240 }) or !std.mem.eql(c_int, ss, &.{ 248320, 40 }) or !std.mem.eql(c_int, ss, mlx.getShape(bi))) return null;
     const kernel = blk: {
         if (mtp_coarse_pairs_kernel) |value| break :blk value;
@@ -467,7 +467,7 @@ pub fn verifySharedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_ar
 }
 
 pub fn verifyJoinedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, widths: []const c_int, comptime kind: VerifyProjectionKind) !?mlx.mlx_array {
-    if (!mlx.streamIsGpu(s) or !verifySharedHardware() or widths.len < 2 or widths.len > 8) return null;
+    if (!mlx.streamIsGpu(s) or !verifySharedHardware() or widths.len < 2 or widths.len > 16) return null;
     if (x.ctx == null or w.ctx == null or sc.ctx == null or bi.ctx == null) return null;
     if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .uint32 or
         mlx.mlx_array_dtype(sc) != .bfloat16 or mlx.mlx_array_dtype(bi) != .bfloat16) return null;
@@ -496,7 +496,7 @@ pub fn verifyJoinedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_ar
             mixedNaxShapeEnabled(8, 64, n) and width >= naxMinMForBits(8) and @mod(k, 256) == 0) return null;
         total += width;
     }
-    if (total != xs[1] or total > (if (wide) @as(c_int, 12) else 24)) return null;
+    if (total != xs[1] or total > (if (wide) @as(c_int, 16) else 24)) return null;
     const value = (try @import("mtp_qmv.zig").matmul(s, x, w, sc, bi)) orelse return error.Affine8SerialProjectionUnsupported;
     trunk.mtp_verify_kernel_calls[0] +%= 1;
     return value;
@@ -504,7 +504,7 @@ pub fn verifyJoinedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_ar
 
 /// One row per slot's decode tick, any affine8 group size: each row is computed as the single-row qmv computes it.
 pub fn decodeRowsProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, widths: []const c_int) !?mlx.mlx_array {
-    if (!mlx.streamIsGpu(s) or widths.len < 2 or widths.len > 8) return null;
+    if (!mlx.streamIsGpu(s) or widths.len < 2 or widths.len > 16) return null;
     if (x.ctx == null or w.ctx == null or sc.ctx == null or bi.ctx == null) return null;
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);
@@ -890,7 +890,7 @@ test "verify GDN projections preserve solo qmv values across request widths" {
             for (lengths[0..count]) |width| total += width;
             const x = try attn256RandBf16(prng.random(), &.{ 1, total, k }, s);
             defer _ = mlx.mlx_array_free(x);
-            if (total > 12 or lengths[0] > 6) {
+            if (total > 16 or lengths[0] > 6) {
                 try testing.expect((try verifyJoinedProjection(s, x, w, sc, bi, lengths[0..count], .gdn)) == null);
                 continue;
             }
@@ -952,7 +952,7 @@ test "verify attention projections preserve solo qmv values across request width
             for (lengths[0..count]) |width| total += width;
             const x = try attn256RandBf16(prng.random(), &.{ 1, total, k }, s);
             defer _ = mlx.mlx_array_free(x);
-            if (total > 12 or lengths[0] > 6) {
+            if (total > 16 or lengths[0] > 6) {
                 try testing.expect((try verifyJoinedProjection(s, x, w, sc, bi, lengths[0..count], .attention)) == null);
                 continue;
             }

@@ -1,7 +1,7 @@
 const std = @import("std");
 const testing = std.testing;
 
-pub const MAX_ROWS = 8;
+pub const MAX_ROWS = 16;
 pub const MAX_DEPTH = 16;
 pub const MIN_SAMPLES = 3;
 
@@ -306,9 +306,9 @@ test "considers bounded width cohorts and zero-width members" {
     try testing.expect(fixture.calls <= 256);
 }
 
-test "declines unmeasured rounds and row counts above eight" {
+test "declines unmeasured rounds and row counts above MAX_ROWS" {
     const history = healthy();
-    const rows: [9]Row = @splat(.{ .history = &history, .latency_ms = test_ceiling });
+    const rows: [MAX_ROWS + 1]Row = @splat(.{ .history = &history, .latency_ms = test_ceiling });
     var fixture = Fixture{ .mode = .unknown };
     const decision = choose(rows[0..2], &fixture);
     try testing.expectEqualSlices(u8, &.{ 0, 0 }, decision.widths[0..2]);
@@ -475,8 +475,8 @@ test "execution primes fresh hidden before any selected row speculates" {
     try testing.expectEqual(@as(usize, 0), plan.speculative_n);
     try testing.expectEqualSlices(usize, &.{ 0, 1, 2 }, plan.plain[0..plan.plain_n]);
     try testing.expectEqualSlices(bool, &.{ false, true, true }, plan.capture[0..3]);
-    const overflow: [9]u8 = @splat(1);
-    const stale: [9]bool = @splat(false);
+    const overflow: [MAX_ROWS + 1]u8 = @splat(1);
+    const stale: [MAX_ROWS + 1]bool = @splat(false);
     try testing.expectEqual(@as(usize, 0), execution(&overflow, &stale).n);
 }
 

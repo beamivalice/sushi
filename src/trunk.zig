@@ -503,10 +503,17 @@ pub const Trunk = struct {
     /// forward so `gatedDeltaNet`/`conv1dWithCache` (which don't take the ctx)
     /// can capture per-position state. Set+reset only inside `forwardMoeWith`.
     spec_capture_ssm: bool = false,
+    /// Set during multi-slot plain decode or batched MTP head ticks so STQ
+    /// exact trunk projections keep the NAX arm up to 16 rows alongside verify.
+    wide_rows: bool = false,
 
     /// Lazily-filled per-trunk caches (`bits_cache`, `consts`) behind heap pointers so `*const Trunk`
     /// lookups can populate them. Null on hand-built trunks (resolves directly without caching).
     cells: TrunkCells = .{},
+
+    pub inline fn wideRows(self: *const Trunk) bool {
+        return self.spec_capture_ssm or self.wide_rows;
+    }
 
     // The loaded-model operations live in model_handle.zig; they keep their method names.
     pub const defaultCtx = model_handle.defaultCtx;

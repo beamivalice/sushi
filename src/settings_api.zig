@@ -1896,10 +1896,11 @@ test "settings api: max_concurrent and max_kv_tokens are offered with their defa
     // A non-exclusive model takes no more rows than its own batched tick carries.
     const qwen = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
     const qfit = arch_flags.settingsFit(&qwen);
-    try testing.expectEqual(@as(u32, 8), model_settings.limit("max_concurrent", qfit).max);
-    const cap_why = refusalMessage(arena_state.allocator(), qfit, null, &.{.{ .key = "max_concurrent", .value = .{ .integer = 9 } }}).?;
+    const qcap = qfit.max_concurrent_cap;
+    try testing.expectEqual(qcap, model_settings.limit("max_concurrent", qfit).max);
+    const cap_why = refusalMessage(arena_state.allocator(), qfit, null, &.{.{ .key = "max_concurrent", .value = .{ .integer = @intCast(qcap + 1) } }}).?;
     try testing.expect(std.mem.indexOf(u8, cap_why, "joins at most this many") != null);
-    try testing.expect(refusalMessage(arena_state.allocator(), qfit, null, &.{.{ .key = "max_concurrent", .value = .{ .integer = 8 } }}) == null);
+    try testing.expect(refusalMessage(arena_state.allocator(), qfit, null, &.{.{ .key = "max_concurrent", .value = .{ .integer = @intCast(qcap) } }}) == null);
 }
 
 test "settings api: a model's default max_concurrent is the value it inherits from the launch flag or the saved server key" {

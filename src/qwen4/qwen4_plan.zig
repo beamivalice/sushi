@@ -40,14 +40,15 @@ pub const verify_logits_slots = MAX_BATCH_ROWS + 2;
 pub const hidden_slots = MAX_BATCH_ROWS + 8;
 pub const hidden_all_slots = MAX_BATCH_ROWS + 8;
 pub const mtp_stream_slots = 4;
-pub const draft_tok_slots = 48;
-pub const glue_i32_slots = 48;
-pub const glue_i64_slots = 32;
-pub const glue_u32_slots = 64;
-pub const glue_f32_small_slots = 64;
-pub const glue_f32_vocab_slots = 64;
+pub const draft_tok_slots = 128;
+pub const shortlist_slots = 128;
+pub const glue_i32_slots = 128;
+pub const glue_i64_slots = 128;
+pub const glue_u32_slots = 128;
+pub const glue_f32_small_slots = 128;
+pub const glue_f32_vocab_slots = 96;
 pub const glue_f32_verify_slots = MAX_BATCH_ROWS + 4;
-pub const glue_bf16_small_slots = 48;
+pub const glue_bf16_small_slots = 128;
 pub const glue_bf16_slots = MAX_BATCH_ROWS + 4;
 
 const arena_host = plan.arena_host;
@@ -111,8 +112,8 @@ pub const Plans = struct {
 
     draft_tok_fixed: [draft_tok_slots]?Arr = @splat(null),
     draft_tok_turn: usize = 0,
-    shortlist_idx_fixed: [32]?Arr = @splat(null),
-    shortlist_lp_fixed: [32]?Arr = @splat(null),
+    shortlist_idx_fixed: [shortlist_slots]?Arr = @splat(null),
+    shortlist_lp_fixed: [shortlist_slots]?Arr = @splat(null),
     shortlist_turn: usize = 0,
 
     glue_i32: [glue_i32_slots]?Arr = @splat(null),
@@ -203,8 +204,8 @@ pub const Plans = struct {
         mtp_mixed_turn: [MAX_BATCH_ROWS]usize,
         draft_tok_fixed: [draft_tok_slots]?Arr,
         draft_tok_turn: usize,
-        shortlist_idx_fixed: [32]?Arr,
-        shortlist_lp_fixed: [32]?Arr,
+        shortlist_idx_fixed: [shortlist_slots]?Arr,
+        shortlist_lp_fixed: [shortlist_slots]?Arr,
         shortlist_turn: usize,
         glue_i32: [glue_i32_slots]?Arr,
         glue_i32_turn: usize,
@@ -1403,7 +1404,7 @@ fn prepareSharedCaches(xfm: *Trunk, joined: usize) !void {
     try warmLinearDims(xfm);
     const vr_cap: usize = mtp_mod.MAX_DEPTH + 1;
     const j_cap: usize = @min(joined, MAX_BATCH_ROWS);
-    try warmMlpRows(cfg, &.{ 1, 2, 3, 4, 5, 6, 7, 8, mtp_mod.MAX_DEPTH + 1, mtp_mod.MAX_DEPTH + 2, j_cap, vr_cap * j_cap, vr_cap * 2 });
+    try warmMlpRows(cfg, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, mtp_mod.MAX_DEPTH + 1, mtp_mod.MAX_DEPTH + 2, j_cap, vr_cap * j_cap, vr_cap * 2 });
 }
 
 fn dimHint(d: u32) ?u32 {
@@ -1652,24 +1653,21 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
         }
         if (p.has_mtp) {
             const v_row_cap: usize = @min(mtp_mod.MAX_DEPTH + 1, reach);
-            // Joined lm_head (`row.seq <= 6` and `total <= 12`) and narrow `rows == 2` joined verify
-            // (covering `CAP == 2` GDN nocap fold) are not reached at `v_row_cap == 9`, so probe them explicitly.
+            // Joined lm_head (`row.seq <= 6` and `total <= 16`) and narrow `rows == 2` / `rows == 4` joined verify
+            // (covering `CAP == 2` GDN nocap fold and 16-row joined projections) are not all reached at `v_row_cap == 9`.
             const join_rows: usize = @min(6, v_row_cap);
             if (join_rows >= 2 and join_rows < v_row_cap) {
                 try measureProbe(xfm, p, &p.narrow, .{ .kind = .verify_rows, .rows = join_rows, .batch_n = 2, .n = deep -| join_rows });
                 probes += 1;
             }
-            const fold_bn: usize = @min(p.joined, 6);
+            if (v_row_cap >= 4 and p.joined >= 4) {
+                try measureProbe(xfm, p, &p.narrow, .{ .kind = .verify_rows, .rows = 4, .batch_n = 4, .n = deep -| 4 });
+                probes += 1;
+            }
+            const fold_bn: usize = @min(p.joined, 8);
             if (v_row_cap > 2 and fold_bn >= 2) {
                 try measureProbe(xfm, p, &p.narrow, .{ .kind = .verify_rows, .rows = 2, .batch_n = fold_bn, .n = deep -| 2 });
                 probes += 1;
-            }
-            // Widest batched MTP head (`hc * batch_n <= 16`) when `p.joined` exceeds it and falls back to solo slots.
-            const mtp_bn: usize = @min(p.joined, @max(@divTrunc(16, @max(@as(usize, cfg.hc_count), 1)), 1));
-            if (mtp_bn > 2 and mtp_bn < p.joined) {
-                try measureProbe(xfm, p, &p.narrow, .{ .kind = .mtp_batch, .rows = 1, .batch_n = mtp_bn, .n = deep, .mtp_project = .mixed_last_row });
-                try measureProbe(xfm, p, &p.narrow, .{ .kind = .mtp_batch, .rows = 1, .batch_n = mtp_bn, .n = deep, .mtp_project = .last_row });
-                probes += 2;
             }
         }
     } else {

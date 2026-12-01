@@ -227,11 +227,11 @@ pub fn addVerifyPle(self: *Trunk, row: anytype, pw: *const PleWeights, layer: us
 }
 
 pub fn hcReadVerifyRows(self: *Trunk, rows: anytype, w: *const HcWeights) !?[]HcRead {
-    if (self.arch_state.qwen4.model == null or self.config.hc_count != 4 or self.config.hidden_size != 2560 or rows.len < 2 or rows.len > 8) return null;
+    if (self.arch_state.qwen4.model == null or self.config.hc_count != 4 or self.config.hidden_size != 2560 or rows.len < 2 or rows.len > @as(usize, @intCast(HC_FUSED_MAX_ROWS))) return null;
     const width = rows[0].seq;
     const has_pending = rows[0].pending != null;
-    var inputs: [8]mlx.mlx_array = undefined;
-    var pending: [8]HcPending = undefined;
+    var inputs: [@intCast(HC_FUSED_MAX_ROWS)]mlx.mlx_array = undefined;
+    var pending: [@intCast(HC_FUSED_MAX_ROWS)]HcPending = undefined;
     for (rows, 0..) |row, i| {
         if (row.seq != width or (row.pending != null) != has_pending) return null;
         inputs[i] = row.h;
@@ -1084,7 +1084,7 @@ pub fn hcReadPreparedWidth(s: mlx.mlx_stream, x: mlx.mlx_array, w: HcWeights, wi
 }
 
 pub fn hcReadJoined(a: std.mem.Allocator, s: mlx.mlx_stream, inputs: []const mlx.mlx_array, w: HcWeights, width: c_int, eps: f32, pending: ?[]const HcPending) !?[]HcFusedOut {
-    if (!mlx.streamIsGpu(s) or !verifySharedHardware() or inputs.len < 2 or inputs.len > 8 or width < 1) return null;
+    if (!mlx.streamIsGpu(s) or !verifySharedHardware() or inputs.len < 2 or inputs.len > @as(usize, @intCast(HC_FUSED_MAX_ROWS)) or width < 1) return null;
     const total = @as(c_int, @intCast(inputs.len)) * width;
     if (total > HC_FUSED_MAX_ROWS or w.inject_flat.ctx == null) return null;
     for (inputs) |input| {
@@ -1115,8 +1115,8 @@ pub fn hcReadJoined(a: std.mem.Allocator, s: mlx.mlx_stream, inputs: []const mlx
         _ = mlx.mlx_array_free(p.inj);
     };
     if (pending) |values| {
-        var outs: [8]mlx.mlx_array = undefined;
-        var injs: [8]mlx.mlx_array = undefined;
+        var outs: [@intCast(HC_FUSED_MAX_ROWS)]mlx.mlx_array = undefined;
+        var injs: [@intCast(HC_FUSED_MAX_ROWS)]mlx.mlx_array = undefined;
         for (values, 0..) |p, i| {
             outs[i] = p.out;
             injs[i] = p.inj;
