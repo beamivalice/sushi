@@ -6,6 +6,7 @@ earlier history is mlx-serve's, in that project's changelog.
 
 ## Unreleased
 
+- **A long cold DeepSeek-V4.1 prompt no longer fails with WideFull**: the wide prefill region now holds a chunk at every aligned start, and its large blocks keep one offset whatever the chunk start, where it used to be sized from three sampled starts and could fall short at a chunk start in between.
 - **Correct prefill and decode speeds for JSON-schema and forced tool-call requests**: on Sushi Cooler, the time a grammar-constrained or forced-tool-call request spent reading the end of its prompt is no longer counted as decode time, so its logged and reported prompt speed is no longer inflated and its decode speed no longer deflated.
 - **Reading a long conversation back from SSD no longer holds up other replies**: a Hy4-Flash or DeepSeek-V4.1 conversation restored from the SSD cache is read in a few large reads in the order it lies on the disk instead of one small read per block, and the requests already streaming keep streaming between its parts; every model's cache files load with fewer reads.
 - **DeepSeek-V4.1 with several requests drafting at once**: grouped DSpark rounds now run on the model's fixed memory plan like single-request rounds, and their GPU kernels are built at load, so the first such round no longer compiles inside a request; a rebuilt `sushi.metallib` always invalidates the saved pipeline cache.
