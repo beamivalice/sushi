@@ -329,6 +329,7 @@ pub const RamTier = enum {
     gb128,
     gb192,
     gb256,
+    gb512,
 
     fn gib(self: RamTier) u64 {
         return switch (self) {
@@ -338,6 +339,7 @@ pub const RamTier = enum {
             .gb128 => 128,
             .gb192 => 192,
             .gb256 => 256,
+            .gb512 => 512,
         };
     }
 
@@ -345,7 +347,7 @@ pub const RamTier = enum {
     /// resident, one that cannot streams at the largest budget its limits and preflight admit.
     fn wantsResident(self: RamTier) bool {
         return switch (self) {
-            .gb48, .gb64, .gb192, .gb256 => true,
+            .gb48, .gb64, .gb192, .gb256, .gb512 => true,
             .gb96, .gb128 => false,
         };
     }
@@ -412,7 +414,7 @@ fn limitsDefault(tier: RamTier, resident_need: u64, beside: u64, limits: bills_m
     const wanted: u64 = switch (tier) {
         .gb96 => 80 * GiB,
         .gb128 => if (limits.wired_limit >= wired_limit_for_108) 108 * GiB else 96 * GiB,
-        .gb48, .gb64, .gb192, .gb256 => resident_need,
+        .gb48, .gb64, .gb192, .gb256, .gb512 => resident_need,
     };
     const by_ceiling = limits.ceiling -| limits.margin -| beside;
     const by_wire = if (limits.user_wire > 0) limits.user_wire -| limits.user_wire_margin -| beside else std.math.maxInt(u64);
@@ -1446,7 +1448,8 @@ test "a load with no flag and no setting takes its RAM tier's budget" {
     try t.expectEqual(RamTier.gb192, ramTier(192 * GiB).?);
     try t.expectEqual(RamTier.gb256, ramTier(256 * GiB).?);
     // Any other size has no default: the budget stays required.
-    try t.expectEqual(@as(?RamTier, null), ramTier(512 * GiB));
+    try t.expectEqual(RamTier.gb512, ramTier(512 * GiB).?);
+    try t.expectEqual(@as(?RamTier, null), ramTier(1024 * GiB));
     try t.expectEqual(@as(?RamTier, null), ramTier(0));
 
     // Roomy limits: 96 GB takes 80; 128 GB takes 108 only with the wired limit raised to 120000 MB or more.

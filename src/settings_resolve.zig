@@ -71,7 +71,11 @@ pub const ChunkBounds = struct {
 pub fn defaultChunkMax(config: *const model_mod.ModelConfig) u32 {
     if (arch_config.hasLedgerTerms(config) and cooler_side.onEngine(config)) {
         const widest = arch_config.staticChunkMax(config);
-        if (widest != 0) return arch_config.staticChunkDefault(config);
+        if (widest != 0) {
+            if (@import("status.zig").getTotalMemBytes() >= 384 * (@as(u64, 1) << 30))
+                return @min(widest, @max(arch_config.staticChunkDefault(config), config.prefillStartWidth()));
+            return arch_config.staticChunkDefault(config);
+        }
     }
     const start = config.prefillStartWidth();
     for (static_chunk_rungs) |r| if (r <= start) return r;
