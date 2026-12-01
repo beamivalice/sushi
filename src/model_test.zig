@@ -2447,7 +2447,7 @@ test "CheckpointCatalog parity: pack_index, weights_where, QuantStore, and Exper
     const weights_where = @import("weights_where.zig");
     const expert_store = @import("expert_store.zig");
     const expert_plan = @import("expert_plan.zig");
-    const expert_stream = @import("expert_stream.zig");
+    const expert_stream_store = @import("expert_stream/store.zig");
 
     var tmp = t.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -2527,7 +2527,7 @@ test "CheckpointCatalog parity: pack_index, weights_where, QuantStore, and Exper
         .first_moe_layer = 0,
     };
     const bill_cat = try expert_plan.expertBillFromCatalog(a, &cat, geom, .bf16_fused);
-    var store_cat = try expert_stream.ExpertStore.openFromCatalog(a, &cat, geom);
+    var store_cat = try expert_stream_store.ExpertStore.openFromCatalog(a, &cat, geom);
     defer store_cat.deinit();
     try t.expectEqual(bill_cat.expert_bytes, store_cat.span(0, 0, .gate_up).len + store_cat.span(0, 0, .down).len);
     try t.expectEqual(opens0, catalog_mod.open_count.load(.monotonic));
@@ -2541,7 +2541,7 @@ test "CheckpointCatalog parity: pack_index, weights_where, QuantStore, and Exper
     }
 
     // 5. Verify span parity against path-based ExpertStore.open.
-    var store_path = try expert_stream.ExpertStore.open(a, root, geom);
+    var store_path = try expert_stream_store.ExpertStore.open(a, root, geom);
     defer store_path.deinit();
     try t.expectEqualSlices(expert_quant.SourceSpan, store_path.spans, store_cat.spans);
 }

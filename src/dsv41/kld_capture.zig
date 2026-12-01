@@ -33,7 +33,7 @@ const imatrix_capture = @import("../imatrix.zig");
 const trunk_mod = @import("../trunk.zig");
 const tokenizer_mod = @import("../tokenizer.zig");
 const expert_plan = @import("../expert_plan.zig");
-const expert_stream = @import("../expert_stream.zig");
+const expert_metrics = @import("../expert_stream/metrics.zig");
 const util = @import("../kld_capture_util.zig");
 const model_load = @import("../model_load.zig");
 const streaming_budget = @import("../streaming_budget.zig");
@@ -904,7 +904,7 @@ const Run = struct {
         const fill_ns = engine.fill_ns_total;
         const pin_ns = self.pin_ns;
         const extra_ns = self.capture.extra_ns;
-        var clock = expert_stream.Clock.init();
+        var clock = expert_metrics.Clock.init();
         const windows = try a.alloc(Window, end - first);
         defer a.free(windows);
         var made: usize = 0;
@@ -989,7 +989,7 @@ const Run = struct {
         var offset = self.committed_tokens;
         if (!self.mode.lean) try self.restoreImatrix(next);
         self.dropStale(next);
-        const run_clock = expert_stream.Clock.init();
+        const run_clock = expert_metrics.Clock.init();
         var run_tokens: u64 = 0;
         var remaining: u64 = 0;
         for (self.inputs[next..]) |ids| remaining += ids.len;

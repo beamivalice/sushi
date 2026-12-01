@@ -71,6 +71,7 @@ const rules = .{
     @import("chat_parse_layer.zig"),
     @import("generate_layer_import.zig"),
     @import("tensor_leaf_import.zig"),
+    @import("expert_stream_leaf_import.zig"),
 };
 
 const skipped_dirs = [_][]const u8{ "zig-cache", ".zig-cache", "zig-out", "lib" };

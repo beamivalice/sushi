@@ -535,7 +535,7 @@ const Ledger = struct {
         if (b.imatrix) |c| try self.restoreImatrix(b.io, c, covered(b, self.records.len));
         var next = self.records.len;
         var offset = self.committed_tokens;
-        const run_clock = @import("../expert_stream.zig").Clock.init();
+        const run_clock = @import("../expert_stream/metrics.zig").Clock.init();
         var run_tokens: u64 = 0;
         var remaining: u64 = 0;
         for (b.inputs[next..]) |ids| remaining += ids.len;

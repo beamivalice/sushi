@@ -244,7 +244,7 @@ fn quietOn(prof: hy4_held.Profile) !bool {
 
 const hy4_plan = @import("hy4_plan.zig");
 
-fn resetGroupCache(c: *@import("../expert_stream.zig").GroupCache) void {
+fn resetGroupCache(c: *@import("../expert_stream/cache.zig").GroupCache) void {
     @memset(c.expert_to_slot, -1);
     @memset(c.slot_to_expert, std.math.maxInt(u16));
     @memset(c.ages, 0);

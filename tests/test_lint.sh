@@ -1386,6 +1386,53 @@ printf '%s\n' 'const pass_mod = @import("pass.zig");' 'const pr = @import("plan/
 printf '%s\n' 'const core = @import("core.zig");' 'pub fn ok() void { _ = core; }' > "$TMP/t/src/tensor/ops.zig"
 expect_green "valid acyclic tensor core leaf imports and non-leaf tensor import of core.zig"
 
+# rule expert-stream-leaf-import
+tree
+mkdir -p "$TMP/t/src/expert_stream"
+printf '%s\n' 'const es = @import("../expert_stream.zig");' 'pub fn f() void { _ = es; }' > "$TMP/t/src/expert_stream/leaf.zig"
+expect_red "expert_stream leaf file-scope import of ../expert_stream.zig" 'src/expert_stream/leaf.zig:1:12 \[expert-stream-leaf-import\] -: forbidden leaf @import("../expert_stream.zig")'
+
+tree
+mkdir -p "$TMP/t/src/expert_stream"
+printf '%s\n' 'pub fn f() void {' '    const srv = @import("./../server.zig");' '    _ = srv;' '}' > "$TMP/t/src/expert_stream/fn_leaf.zig"
+expect_red "expert_stream leaf function import of server.zig" 'src/expert_stream/fn_leaf.zig:2:17 \[expert-stream-leaf-import\] f: forbidden leaf @import("./../server.zig")'
+
+tree
+mkdir -p "$TMP/t/src/expert_stream"
+printf '%s\n' 'const m = @import("../myarch/myarch_stream.zig");' 'pub fn f() void { _ = m; }' > "$TMP/t/src/expert_stream/arch_folder.zig"
+expect_red "expert_stream leaf import of concrete arch folder" 'src/expert_stream/arch_folder.zig:1:11 \[expert-stream-leaf-import\] -: forbidden leaf @import("../myarch/myarch_stream.zig")'
+
+tree
+mkdir -p "$TMP/t/src/expert_stream"
+printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/expert_stream/cache.zig"
+expect_red "host-tier expert_stream/cache.zig import of ../mlx.zig" 'src/expert_stream/cache.zig:1:13 \[expert-stream-leaf-import\] -: forbidden leaf @import("../mlx.zig")'
+
+tree
+mkdir -p "$TMP/t/src/expert_stream"
+printf '%s\n' 'const cache = @import("cache.zig");' 'pub fn f() void { _ = cache; }' > "$TMP/t/src/expert_stream/metrics.zig"
+expect_red "host-tier expert_stream/metrics.zig cross-import of cache.zig" 'src/expert_stream/metrics.zig:1:15 \[expert-stream-leaf-import\] -: forbidden leaf @import("cache.zig")'
+
+tree
+mkdir -p "$TMP/t/src/expert_stream"
+printf '%s\n' 'const slabs = @import("slabs.zig");' 'pub fn f() void { _ = slabs; }' > "$TMP/t/src/expert_stream/store.zig"
+expect_red "expert_stream/store.zig upward import of slabs.zig" 'src/expert_stream/store.zig:1:15 \[expert-stream-leaf-import\] -: forbidden leaf @import("slabs.zig")'
+
+tree
+mkdir -p "$TMP/t/src/expert_stream"
+printf '%s\n' 'const pf = @import("prefetch.zig");' 'pub fn f() void { _ = pf; }' > "$TMP/t/src/expert_stream/txn.zig"
+expect_red "expert_stream/txn.zig upward import of prefetch.zig" 'src/expert_stream/txn.zig:1:12 \[expert-stream-leaf-import\] -: forbidden leaf @import("prefetch.zig")'
+
+tree
+printf '%s\n' 'const c = @import("expert_stream/cache.zig");' 'pub fn f() void { _ = c; }' > "$TMP/t/src/expert_plan.zig"
+expect_red "sibling streaming leaf import of expert_stream/cache.zig" 'src/expert_plan.zig:1:11 \[expert-stream-leaf-import\] -: forbidden leaf @import("expert_stream/cache.zig")'
+
+tree
+mkdir -p "$TMP/t/src/expert_stream" "$TMP/t/src/other"
+printf '%s\n' 'const std = @import("std");' 'pub fn ok() void { _ = std; }' > "$TMP/t/src/expert_stream/cache.zig"
+printf '%s\n' 'const cache = @import("cache.zig");' 'const store = @import("store.zig");' 'pub fn ok() void { _ = cache; _ = store; }' > "$TMP/t/src/expert_stream/slabs.zig"
+printf '%s\n' 'const es = @import("../expert_stream.zig");' 'pub fn ok() void { _ = es; }' > "$TMP/t/src/other/caller.zig"
+expect_green "expert_stream DAG downward imports and non-leaf expert_stream import"
+
 # the allowlist
 tree
 printf '%s\n' 'const S = struct { x: u32 };' 'fn handleOf(s: *S) *S { return s; }' 'fn f(self: *const S) *S {' \

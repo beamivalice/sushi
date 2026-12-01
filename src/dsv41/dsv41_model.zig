@@ -37,7 +37,7 @@ const dim = sc_mod.dim;
 const ci = sc_mod.ci;
 const evalAll = sc_mod.evalAll;
 const Config = cfg_mod.Config;
-const prefetch_cand_max = @import("../expert_stream.zig").Prefetcher.cand_max;
+const prefetch_cand_max = @import("../expert_stream/prefetch.zig").Prefetcher.cand_max;
 
 /// Rows one attention span handles: the compressed rows each query gathers are its largest
 /// transient (`[span, index_topk, head_dim]` in f32).

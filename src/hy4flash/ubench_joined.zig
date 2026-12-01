@@ -265,7 +265,7 @@ fn sampleForward(s: *Sample, _: usize) !f64 {
     var ids: [max_cap]u32 = undefined;
     var prng = std.Random.DefaultPrng.init(0x4879);
     const start = mlx.engine.stats();
-    var clock = @import("../expert_stream.zig").Clock.init();
+    var clock = @import("../expert_stream/metrics.zig").Clock.init();
     var elapsed: u64 = 0;
     for (0..s.steps) |step| {
         fillStepIds(&prng, s.vocab, ids[0..total]);

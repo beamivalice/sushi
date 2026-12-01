@@ -2,7 +2,7 @@
 
 How a checkpoint whose routed experts do not fit in memory is served from SSD: the budget ledger, the per-layer LRU,
 the zero-copy slab I/O and the correctness bars. Read this before touching `src/expert_plan.zig`,
-`src/streaming_budget.zig`, `src/expert_stream.zig`, `src/expert_io.zig` or `src/glm5/glm5_stream.zig`.
+`src/streaming_budget.zig`, `src/expert_stream.zig`, `src/expert_stream/`, `src/expert_io.zig` or `src/glm5/glm5_stream.zig`.
 
 Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engine-exl3-experts.md),
 [engine-memory-admission](engine-memory-admission.md), [qwen4-arch](qwen4-arch.md),
@@ -14,7 +14,13 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
 |---|---|
 | `src/expert_plan.zig` | Host-tier MLX-free cache plan (`Span`, `TensorLayout`, `CachePlan`), byte/bill math (`expertBytes`, `mxfp4ExpertBytes`, `exl3ExpertBytes`, `expertBillFor`/`expertBillFromCatalog`, `servedShape`, `makesGroupedUnion`), `BudgetLedger` (`--memory-budget-gb` / legacy `--ssd-budget-gb`), MTP-under-streaming policy/refusal, `CacheProfile` / `profileAllot`, warm ranking (`rankedWarm`/`unrankedGroupedWarm`), and pick-tolerance / cache-bias helpers (`substituteMisses`, `biasPenalty`) |
 | `src/streaming_budget.zig` | Host-tier MLX-free budget parsers (`parseMemoryBudgetGbTenths`, `parseSsdBudgetGb`), conflict/deprecation checks, budget/fit admission (`expertCacheRefusal`, `expertCacheFitForLoad`, `streamedBudgetThatFits`), mode-switching precedence (`resolveBudget`, `resolveBudgetChecked`), RAM-tier defaults (`RamTier`, `ramDefaultBudget`, `ramDefaultAtLoad`, `limitsDefault`), pure pack/total-memory solver (`StreamingGeometry`, `packFromGeometry`, `planFromPack`, `evaluateWeightsBudget`, `solveMemoryBudgetForPack`, `resolveStreamedColdLoadGate`, `resolveStreamedVision`, `resolveExpertCache`, `applyStreamingPlan`) |
-| `src/expert_stream.zig` | `ExpertStore` spans, per-layer group-exact LRU + union bridge (`GroupCache`, `RouteScratch`), zero-copy slabs, `GroupedLayer` (a rate-grouped layer's pools), `Engine`, `prepareDrySplit`, `startPrefillSplit`/`finishPrefillSplit` |
+| `src/expert_stream.zig` | Top-level streaming orchestrator (`Engine`, `Prepared`, `FillWaitHook`/`FillWaitGuard`, `lent_total`/`lentReading`, `prepareHost*`, `prepareDrySplit`, `startPrefillSplit`/`finishPrefillSplit`, `borrowLayer`/`restoreLayer`, `warmCache`) |
+| `src/expert_stream/cache.zig` | Host-tier MLX/IO-free per-layer LRU & spec-map core (`GroupCache`, `RouteScratch`, `CacheSnapshot`, `CacheUndo`, `refreshSpecMap`, `specMatches`, `specPickHeld`, `clampCacheToReady`) |
+| `src/expert_stream/metrics.zig` | Host-tier MLX/IO-free timing & route telemetry (`Clock`, `RouteDetail`, `RouteClass`, `Breakdown`, `LayerStats`, `BREAKDOWN_EVERY`) |
+| `src/expert_stream/store.zig` | Shard/safetensors byte-span store (`ExpertStore`, `SlabSpec`, `Component`, `profiledAllot`) |
+| `src/expert_stream/slabs.zig` | Metal zero-copy slab lifecycle, rate-grouped pools, kept scales, and per-layer state (`SlabOperand`, `GroupedLayer`, `KeptScales`, `LayerState`, `FusedViews`, `slab_release_timeouts`) |
+| `src/expert_stream/txn.zig` | RAII fill/staged/alias transactions & fill scratch (`FillScratch`, `Staged`, `FillTxn`, `AliasTransaction`) |
+| `src/expert_stream/prefetch.zig` | Background SSD prefetch worker, read-rate probe, and async split prefill tasks (`Prefetcher`, `PrefillTask`, `AsyncTask`, `ProbeReading`, `FILL_WORKERS`) |
 | `src/expert_stream_fixtures_test.zig` | Test-only tiny safetensors expert and quantized pack checkpoint writers (`writeTinyExpertCheckpoint`, `TinyQuantPack`, `writeTinyQuantCheckpoint`, `writeTinyMxfp4Checkpoint`) |
 | `src/ngram_store.zig` | `Bf16NgramStore`: BF16 safetensors n-gram embedding table reader used by Flash-Next PLE and model discovery |
 | `src/expert_store.zig` | `QuantStore`: every routed bank of every layout as per-expert byte spans in the source shards, opened once per load from the safetensors index; `src/expert_quant.zig` re-exports it. EXL3/STQ key and span reading is `src/exl3/pack.zig`; the `--drop-expert` set it bills against is `src/expert_drop.zig` |

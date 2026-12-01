@@ -21,7 +21,7 @@ const fixture_mod = @import("../kld_fixture.zig");
 const util = @import("../kld_capture_util.zig");
 const calib = @import("../kld_calib.zig");
 const expert_plan = @import("../expert_plan.zig");
-const expert_stream = @import("../expert_stream.zig");
+const expert_metrics = @import("../expert_stream/metrics.zig");
 const hy4_config = @import("hy4_config.zig");
 const hy4_model = @import("hy4_model.zig");
 const fwd = @import("hy4_forward.zig");
@@ -656,7 +656,7 @@ const Run = struct {
         const fill_ns = if (engine) |e| e.fill_ns_total else 0;
         const extra_ns = self.capture.extra_ns;
         var pin_ns: u64 = 0;
-        var clock = expert_stream.Clock.init();
+        var clock = expert_metrics.Clock.init();
         var pieces: std.ArrayList(Piece) = .empty;
         defer {
             for (pieces.items) |*p| {
@@ -796,7 +796,7 @@ const Run = struct {
             @import("../log.zig").err("[kld] layer-major: {d} GB still to write, {d} GB free (16 GiB margin)\n", .{ needed / 1_000_000_000, space.free / 1_000_000_000 });
             return error.Hy4CaptureDiskTooSmall;
         };
-        const run_clock = expert_stream.Clock.init();
+        const run_clock = expert_metrics.Clock.init();
         var run_tokens: u64 = 0;
         const results = try a.alloc(Result, batch);
         defer a.free(results);

@@ -3,6 +3,8 @@
 const std = @import("std");
 const expert_plan = @import("expert_plan.zig");
 const expert_stream_mod = @import("expert_stream.zig");
+const expert_cache = @import("expert_stream/cache.zig");
+const expert_metrics = @import("expert_stream/metrics.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const chains = @import("tensor/chains.zig");
 const mlx = @import("mlx.zig");
@@ -475,7 +477,7 @@ pub const StreamMoe = struct {
     result: mlx.mlx_array,
     picked: mlx.mlx_array = .{ .ctx = null },
     map: ?[]const i32,
-    detail: expert_stream_mod.RouteDetail,
+    detail: expert_metrics.RouteDetail,
 
     fn retain(self: *const StreamMoe) !StreamMoe {
         var out = self.*;
@@ -526,7 +528,7 @@ fn swapMissedExperts(self: *Trunk, engine: *expert_stream_mod.Engine, layer: u16
 fn streamedMoeResult(self: *Trunk, stream_ctx: MoeStreamCtx, expert_x: mlx.mlx_array, inds: mlx.mlx_array, norm_scores: mlx.mlx_array, router_logits: mlx.mlx_array, mw: *const MoeMlpWeights) anyerror!mlx.mlx_array {
     try arch_state_mod.flushDeferred(self, stream_ctx.ctx);
     const engine = self.expert_stream orelse return error.MissingExpertStream;
-    var detail = expert_stream_mod.RouteDetail{};
+    var detail = expert_metrics.RouteDetail{};
     var sync_clock = ProfClock.init();
     var ids_i32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ids_i32);
@@ -718,8 +720,8 @@ pub fn finishStreamedMoe(self: *Trunk, work: *const StreamMoe, mw: *const MoeMlp
                 dst.* = @intCast(@max(gpu, 0));
                 if (gpu != host) agree = false;
             };
-            kept = agree and prepared.quantized and expert_stream_mod.specMatches(map, picked[0..n], prepared.remapped, prepared.workspace);
-        } else kept = prepared.quantized and expert_stream_mod.specMatches(map, routed_ids, prepared.remapped, prepared.workspace);
+            kept = agree and prepared.quantized and expert_cache.specMatches(map, picked[0..n], prepared.remapped, prepared.workspace);
+        } else kept = prepared.quantized and expert_cache.specMatches(map, routed_ids, prepared.remapped, prepared.workspace);
         noteExpertSpec(kept);
         if (kept) {
             if (kept_out) |flag| flag.* = true;

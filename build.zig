@@ -703,7 +703,7 @@ const test_domains = [_]TestDomain{
         "spec_types",    "ssm_cache",    "trunk_helpers_test", "trunk_stq",    "trunk_test",
     } },
     // `tests` is the `load` domain's root: its own test only names the files `test-load` reaches.
-    .{ .name = "load", .root = "src/tests.zig", .folders = &.{"arch"}, .compile_gib = 8, .run_gib = 7, .weight = 25, .files = &.{
+    .{ .name = "load", .root = "src/tests.zig", .folders = &.{ "arch", "expert_stream" }, .compile_gib = 8, .run_gib = 7, .weight = 25, .files = &.{
         "arch_host_stub", "bills_live_test", "cooler_side", "cooler_warm", "engram", "exl3_flat_layout_test", "expert_io",     "expert_store", "expert_stream",
         "hidden_capture", "imatrix",         "kld",                   "layer_weights", "model_test",   "model_discovery",
         "model_load",     "model_registry",  "ngram_store",           "owned_weights", "pack_index",    "tests",        "tp",             "transient_peak",
@@ -828,7 +828,7 @@ const host_run_gib: u64 = 1;
 const gib: u64 = 1 << 30;
 
 /// The model folders hold their own test files beside the root's; src/exl3 and src/encoder are modules of their own.
-const test_dirs = [_][]const u8{ "src", "src/scheduler", "src/arch", "src/tensor", "src/tensor/plan", "src/tp", "src/qwen4", "src/mimo2", "src/glm5", "src/dsv41", "src/hy4flash" };
+const test_dirs = [_][]const u8{ "src", "src/scheduler", "src/expert_stream", "src/arch", "src/tensor", "src/tensor/plan", "src/tp", "src/qwen4", "src/mimo2", "src/glm5", "src/dsv41", "src/hy4flash" };
 
 /// A test's model is its file's folder; the src root is shared.
 const TestModel = enum { qwen4, mimo2, glm5, dsv41, hy4flash, exl3, enc };
@@ -930,7 +930,7 @@ fn scanTestFiles(b: *std.Build, model: ?TestModel) []TestFile {
     var files: std.ArrayList(TestFile) = .empty;
     for (test_dirs) |dir_path| {
         const folder = if (std.mem.eql(u8, dir_path, "src")) "" else dir_path["src/".len..];
-        const in_scope = !archLeftOut(b, folder) and if (model) |m| folder.len == 0 or std.mem.eql(u8, folder, "scheduler") or std.mem.eql(u8, folder, "arch") or std.mem.eql(u8, folder, "tensor") or std.mem.eql(u8, folder, "tensor/plan") or std.mem.eql(u8, folder, @tagName(m)) else true;
+        const in_scope = !archLeftOut(b, folder) and if (model) |m| folder.len == 0 or std.mem.eql(u8, folder, "scheduler") or std.mem.eql(u8, folder, "expert_stream") or std.mem.eql(u8, folder, "arch") or std.mem.eql(u8, folder, "tensor") or std.mem.eql(u8, folder, "tensor/plan") or std.mem.eql(u8, folder, @tagName(m)) else true;
         // A dropped architecture has no folder.
         var src = buildRootHandle(b).openDir(io, dir_path, .{ .iterate = true }) catch |e| switch (e) {
             error.FileNotFound => continue,
@@ -1356,13 +1356,13 @@ fn hostFilters(b: *std.Build) []const []const u8 {
     const io = b.graph.io;
     var out: std.ArrayList([]const u8) = .empty;
     for (hostPaths(b)) |path| {
-        const stem = path[if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| i + 1 else 0..];
+        const prefix = std.mem.replaceOwned(u8, b.allocator, path, "/", ".") catch @panic("OOM");
         // A dropped arch's file is missing: the import then fails the compile, naming it, instead of the configure.
         const file = buildRootHandle(b).readFileAlloc(io, b.fmt("src/{s}.zig", .{path}), b.allocator, .limited(16 << 20)) catch |e| switch (e) {
             error.FileNotFound => continue,
             else => std.debug.panic("src/{s}.zig: {t}", .{ path, e }),
         };
-        out.append(b.allocator, b.fmt("{s}.test.", .{stem})) catch @panic("OOM");
+        out.append(b.allocator, b.fmt("{s}.test.", .{prefix})) catch @panic("OOM");
         b.dependOnFileContents(b.path(b.fmt("src/{s}.zig", .{path})));
         var owner: []const u8 = "";
         var rows = std.mem.splitScalar(u8, file, '\n');
@@ -1370,7 +1370,7 @@ fn hostFilters(b: *std.Build) []const []const u8 {
             if ((std.mem.startsWith(u8, row, "pub const ") or std.mem.startsWith(u8, row, "const ")) and std.mem.endsWith(u8, row, " = struct {"))
                 owner = row[std.mem.indexOf(u8, row, "const ").? + "const ".len .. row.len - " = struct {".len];
             if (std.mem.startsWith(u8, row, "    test \"") and owner.len != 0)
-                out.append(b.allocator, b.fmt("{s}.{s}.test.", .{ stem, owner })) catch @panic("OOM");
+                out.append(b.allocator, b.fmt("{s}.{s}.test.", .{ prefix, owner })) catch @panic("OOM");
         }
     }
     out.append(b.allocator, arch_bill_suffix ++ ".test.") catch @panic("OOM");
@@ -1398,13 +1398,13 @@ fn hostUserFilters(b: *std.Build, user: []const []const u8) []const []const u8 {
     const io = b.graph.io;
     var names: std.ArrayList([]const u8) = .empty;
     for (hostPaths(b)) |path| {
-        const stem = path[if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| i + 1 else 0..];
+        const prefix = std.mem.replaceOwned(u8, b.allocator, path, "/", ".") catch @panic("OOM");
         const file = buildRootHandle(b).readFileAlloc(io, b.fmt("src/{s}.zig", .{path}), b.allocator, .limited(16 << 20)) catch |e| switch (e) {
             error.FileNotFound => continue,
             else => std.debug.panic("src/{s}.zig: {t}", .{ path, e }),
         };
         b.dependOnFileContents(b.path(b.fmt("src/{s}.zig", .{path})));
-        appendTestNames(b, &names, stem, file);
+        appendTestNames(b, &names, prefix, file);
     }
     for (test_dirs) |dir_path| {
         var dir = buildRootHandle(b).openDir(io, dir_path, .{ .iterate = true }) catch |e| switch (e) {
