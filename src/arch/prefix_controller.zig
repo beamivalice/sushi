@@ -57,7 +57,9 @@ pub fn Lives(comptime Record: type) type {
 
         pub fn forSeat(self: *@This(), seated: bool, seat: ?usize) ?*Record {
             if (!seated) return &self.recs[0];
-            return &self.recs[seat orelse return null];
+            const idx = seat orelse return null;
+            if (idx >= self.recs.len) return null;
+            return &self.recs[idx];
         }
     };
 }
@@ -182,7 +184,7 @@ pub fn trimPointsForAppend(
     ctx: anytype,
     comptime releaseFn: fn (@TypeOf(ctx), *P) void,
 ) void {
-    while (list.items.len >= cap) {
+    while (list.items.len > 0 and list.items.len >= cap) {
         var p = list.orderedRemove(evictionIndex(list.items, open, base));
         releaseFn(ctx, &p);
     }
@@ -1791,6 +1793,23 @@ test "prefix controller primitives: evictionIndex, anchor preservation, point dr
     try testing.expectEqual(@as(usize, 2), list.items.len);
     try testing.expectEqual(@as(usize, 400), list.items[0].pos);
     try testing.expectEqual(@as(usize, 500), list.items[1].pos);
+
+    // cap == 0 must drain without underflowing or removing from an empty list.
+    const before_zero_cap = rc.released;
+    trimPointsForAppend(TestPoint, &list, 0, true, 400, &rc, ReleaseCounter.release);
+    try testing.expectEqual(@as(usize, 0), list.items.len);
+    try testing.expectEqual(before_zero_cap + 2, rc.released);
+    trimPointsForAppend(TestPoint, &list, 0, false, 0, &rc, ReleaseCounter.release);
+    try testing.expectEqual(@as(usize, 0), list.items.len);
+    try testing.expectEqual(before_zero_cap + 2, rc.released);
+
+    // Lives.forSeat must bounds-check seat indices instead of panicking.
+    var lives: Lives(TestLive) = .{};
+    defer lives.deinit(a);
+    try testing.expectEqual(&lives.recs[0], lives.forSeat(false, null).?);
+    try testing.expectEqual(@as(?*TestLive, null), lives.forSeat(true, null));
+    try testing.expectEqual(@as(?*TestLive, null), lives.forSeat(true, arch_seats.max));
+    try testing.expectEqual(&lives.recs[1], lives.forSeat(true, 1).?);
 
     // commitPendingTurn: zero asked does nothing; positive asked transfers and clears.
     var seat_turn: arch_seats.Turn = .{ .asked = 50, .landed = 10 };
