@@ -8,7 +8,7 @@ In `@STRML`'s 2026-11-26 PR #128 measurements (recorded with the deprecated weig
 
 ## Building from `main` vs. Homebrew
 
-[PR #128](https://github.com/beamivalice/sushi/pull/128) is merged on `beamivalice/sushi` `main` (`1.9.0-dev1`), along with Sushi Cooler (`ds41_cooler`, on by default), D97 static-ledger chunking, and automatic `48/64/96 GB` RAM budgeting (`model_load.RamTier`). Building from `main` (or installing a release newer than `1.8.0` on Homebrew) gives you three fixes that matter directly for 64 GB streaming decode:
+[PR #128](https://github.com/beamivalice/sushi/pull/128) is merged on `beamivalice/sushi` `main` (`1.9.0-dev1`), along with Sushi Cooler (`ds41_cooler`, on by default), D97 static-ledger chunking, and automatic `48/64/96 GB` RAM budgeting (`streaming_budget.RamTier`). Building from `main` (or installing a release newer than `1.8.0` on Homebrew) gives you three fixes that matter directly for 64 GB streaming decode:
 
 1. **Fractional-share prefetch pacing (`PrefetchCredit.nextAffords` + enqueue reservation).** On 40-layer DS4.1 packs (`37` target layers at `lead = 3`, ~`11.7 MB` per expert), normal decode rounds grant less than one expert per layer, which left `--ssd-prefetch` at `0` queued jobs during decode. Carrying skipped layers' shares and reserving `min_bytes` on enqueue keeps prefetching active without burst-queuing into the worker.
 2. **Pre-faulted SSD read-rate probe (`Engine.probeReadRate`).** Previously, probing newly mapped virtual slab pages across every layer and dividing by loop wall time let first-touch VM page faults drag readings down to `3.5-3.6 GB/s` on a `12 GB/s` SSD. Pre-faulting one layer's probe slots and measuring `fill_ns` keeps the probe steady at true NVMe speed.
@@ -109,7 +109,7 @@ An interrupted pull resumes from `.partial` checksums when you rerun the command
 
 Current Sushi uses `--memory-budget-gb` (total unified RAM budget covering resident weights, expert cache, streaming
 scratch, planned D97 arena, KV/state, and vision overhead via `solveMemoryBudgetForPack`), and **auto-selects a default
-budget when `--memory-budget-gb` is omitted on 48, 64, and 96 GB Macs** (`model_load.RamTier`: `96 GB -> 80 GiB`; `48/64 GB`
+budget when `--memory-budget-gb` is omitted on 48, 64, and 96 GB Macs** (`streaming_budget.RamTier`: `96 GB -> 80 GiB`; `48/64 GB`
 try resident then the largest streamed budget that fits). On default Sushi Cooler (`ds41_cooler`, on by default),
 `bills.fixStaticPrefillChunk` also fixes one static prefill chunk at load (`static_chunk_default = 2048`, up to `--prefill-chunk-max 8192`).
 
