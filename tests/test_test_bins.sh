@@ -70,7 +70,7 @@ ALONE="engine kernels a request's lengths pick by size: an elementwise op's and 
 while [ -e "$QUIET" ]; do sleep 5; done
 taskpolicy -a "$ZIG" build test -Doptimize=ReleaseFast "-Dtest-filter=$ALONE" "-Dtest-filter=$KERNELS" \
   "-Dtest-log=$TMP/alone.tsv" >"$TMP/out" 2>&1 || fail "an alone test and a test of its domain run green"
-want="kernels-late-by-size PASS tensor.route.test.$ALONE
+want="kernels-late-by-size PASS tensor.route_test.test.$ALONE
 test-kernels-core PASS mlx_util.test.$KERNELS"
 [ "$(steps "$TMP/alone.tsv")" = "$want" ] || fail "an alone test runs in its own step; got: $(steps "$TMP/alone.tsv")"
 

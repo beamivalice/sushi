@@ -1,0 +1,1269 @@
+//! Cooler Metal pass scheduling, dependency-level hazard tracking, RDMA fence sync,
+//! fill-mark refusal guard, GPU span timing, kernel profiling, and late-pipeline tracking.
+//!
+//! Strictly acyclic leaf under `src/tensor/`: imports only `storage.zig` inside `src/tensor/`
+//! and never imports `core.zig`, `route.zig`, `pool.zig`, `arena.zig`, `ops.zig`, `kernel.zig`,
+//! `matmul.zig`, `stock.zig`, or architecture folders.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const metal = @import("../metal.zig");
+const io_util = @import("../io_util.zig");
+const fill_marks = @import("../fill_marks.zig");
+const log = @import("../log.zig");
+const storage = @import("storage.zig");
+
+const Error = storage.Error;
+const Range = storage.Range;
+const Refusal = storage.Refusal;
+const Stats = storage.Stats;
+const Store = storage.Store;
+const Stores = storage.Stores;
+const Tensor = storage.Tensor;
+const gpa = storage.gpa;
+const phases = storage.phases;
+
+/// The first early hand-over of a burst comes after this many dispatches; each one after takes twice as many.
+pub const kick_first = 4;
+
+/// Bytes the open pass may free yet still bind before it is handed over: the pool cannot hand them out again until
+/// then, so a pass grown by the kicks' doubling held every buffer it freed. MLX commits a command buffer by bytes too.
+pub const pass_freed_cap: u64 = 64 * 1024 * 1024;
+
+/// A longer pause is the host between forwards (sampling, a request's end), not a pass the GPU waited for.
+const gap_limit_s: f64 = 0.05;
+
+pub const site_frames = 40;
+const key_sep = 0;
+
+/// An execution's passes on the arena (docs/bill_redesign.md#arena): at most `dispatches` in one, since the pool's
+/// `pass_freed_cap` no longer cuts them and a pass the kicks' doubling grew would hold every reuse of the arena under a
+/// floor; and at most `passes` committed and unfinished, so Metal's memory for command buffers is bounded. Tests set them.
+pub const PassBounds = struct {
+    dispatches: u32 = 512,
+    passes: u32 = 16,
+};
+
+/// What the engine refused last for a fill in flight: the bytes a dispatch of the pass binds, the range the fill is
+/// writing, and how many dispatches the dropped pass held. For the refusal's message.
+pub const RefusedFill = struct {
+    read: usize = 0,
+    read_len: usize = 0,
+    fill: usize = 0,
+    fill_len: usize = 0,
+    dispatches: u64 = 0,
+};
+
+pub const RdmaSync = struct {
+    gpu_done_buf: metal.Buffer,
+    rdma_done_buf: metal.Buffer,
+    gpu_done_ptr: *std.atomic.Value(u32),
+    rdma_done_ptr: *std.atomic.Value(u32),
+    fence_wait: metal.Pipeline,
+    input_coherent: metal.Pipeline,
+    fence_update: metal.Pipeline,
+    wait_fn: *const fn (ctx: *anyopaque, seq: u64) Error!void,
+    ctx: *anyopaque,
+};
+
+pub const RdmaState = struct {
+    /// Zero-host-drain RDMA overlap watermarks.
+    gpu_waited_rdma: u64 = 0,
+    rdma_seq_submitted: u64 = 0,
+    pass_wait_rdma: u64 = 0,
+    pass_rdma_ops: u32 = 0,
+    rdma_pending_src_seq: u64 = 0,
+    rdma_pending_src_rdma_seq: u64 = 0,
+
+    pub fn reset(self: *RdmaState) void {
+        self.gpu_waited_rdma = 0;
+        self.rdma_seq_submitted = 0;
+        self.pass_wait_rdma = 0;
+        self.rdma_pending_src_seq = 0;
+        self.rdma_pending_src_rdma_seq = 0;
+    }
+
+    pub fn doneCached(cfg: ?RdmaSync) u64 {
+        return if (cfg) |rs| @as(u64, rs.rdma_done_ptr.load(.acquire)) else std.math.maxInt(u64);
+    }
+
+    pub fn flushWait(self: *RdmaState, open_pass: *metal.Pass, cfg: ?RdmaSync) bool {
+        var waited_rdma = false;
+        if (self.pass_wait_rdma > self.gpu_waited_rdma) {
+            if (cfg) |rs| {
+                open_pass.ensureEncoder();
+                const saved_rec = open_pass.rec;
+                open_pass.rec = null;
+                open_pass.pipeline(rs.fence_wait);
+                open_pass.buffer(rs.rdma_done_buf, 0, 0);
+                open_pass.constant(@as(u32, @truncate(self.pass_wait_rdma)), 1);
+                open_pass.dispatch(.{ .x = 1 }, .{ .x = 1 });
+                open_pass.memoryBarrier();
+                open_pass.rec = saved_rec;
+                waited_rdma = true;
+            }
+            self.gpu_waited_rdma = self.pass_wait_rdma;
+            if (self.gpu_waited_rdma >= self.rdma_pending_src_rdma_seq) self.rdma_pending_src_rdma_seq = 0;
+        }
+        self.pass_wait_rdma = 0;
+        return waited_rdma;
+    }
+
+    pub fn encodeSignal(
+        open_pass: *metal.Pass,
+        cfg: ?RdmaSync,
+        use_input_coherent: bool,
+        rdma_src: ?*const Tensor,
+        rdma_sig: u64,
+        need_barrier: bool,
+    ) void {
+        const rs = cfg orelse return;
+        if (rdma_sig == 0) return;
+        open_pass.ensureEncoder();
+        if (need_barrier) open_pass.memoryBarrier();
+        if (use_input_coherent) {
+            if (rdma_src) |src| {
+                const byte_start = src.store.at + src.offset;
+                const word_start = byte_start & ~@as(usize, 3);
+                const byte_end = byte_start + src.nbytes();
+                const words: u32 = if (byte_end > word_start) @intCast((byte_end - word_start + 3) / 4) else 0;
+                if (words > 0) {
+                    open_pass.pipeline(rs.input_coherent);
+                    open_pass.buffer(src.store.buffer, word_start, 0);
+                    open_pass.constant(words, 1);
+                    open_pass.dispatch(.{ .x = words }, .{ .x = @min(@as(usize, words), 1024) });
+                    open_pass.memoryBarrier();
+                }
+            }
+        }
+        open_pass.pipeline(rs.fence_update);
+        open_pass.buffer(rs.gpu_done_buf, 0, 0);
+        open_pass.constant(@as(u32, @truncate(rdma_sig)), 1);
+        open_pass.dispatch(.{ .x = 1 }, .{ .x = 1 });
+    }
+};
+
+/// The kernels a pass dispatched, by name, and the bytes they bind to read and to write (each store once a dispatch);
+/// filled only while the kernel profile is on.
+pub const Kernels = struct {
+    n: u32 = 0,
+    named: u8 = 0,
+    names: [8][]const u8 = undefined,
+    read: u64 = 0,
+    write: u64 = 0,
+    /// The return addresses above the op's first dispatch: the code that made it.
+    site: [site_frames]usize = undefined,
+    site_n: u8 = 0,
+
+    pub fn add(k: *Kernels, name: []const u8) void {
+        if (k.named < k.names.len) {
+            k.names[k.named] = name;
+            k.named += 1;
+        }
+        k.n += 1;
+    }
+};
+
+pub const KernelStat = struct {
+    name: []const u8,
+    dispatches: u64,
+    total_ns: u64,
+    max_ns: u64,
+    read_bytes: u64 = 0,
+    write_bytes: u64 = 0,
+    site: [site_frames]usize = undefined,
+    site_n: u8 = 0,
+};
+
+/// A submitted pass: its command buffer, the fence it reaches when it has run, and its number.
+pub const Flying = struct {
+    cmd: metal.Committed,
+    fence: metal.Fence,
+    seq: u64,
+    phase: u8 = 0,
+    kernels: Kernels = .{},
+};
+
+pub const Finished = struct {
+    cmd: metal.Committed,
+    phase: u8,
+    kernels: Kernels,
+};
+
+pub fn nowNs() u64 {
+    var t: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &t);
+    return @as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.nsec));
+}
+
+/// The mark of an arena store's last dispatches: the next tenant of its bytes goes above them.
+pub fn markOf(store: *const Store) u64 {
+    return (store.level_seq << 32) | store.level_hi;
+}
+
+pub fn noteArenaLevel(store: *Store, seq: u64, lev: u32) void {
+    if (store.level_seq == seq) {
+        store.level_hi = @max(store.level_hi, lev);
+    } else {
+        store.level_seq = seq;
+        store.level_hi = lev;
+    }
+}
+
+// ── Kernel profile & double-dispatch switch ──
+
+pub const KernelProfiler = struct {
+    kernel_prof_env: ?bool = null,
+    double_env: ?[]const u8 = null,
+    /// Pipeline handle to the name it was made by.
+    pipeline_names: std.AutoHashMapUnmanaged(usize, []const u8) = .empty,
+    profile: std.StringHashMapUnmanaged(KernelStat) = .empty,
+    profile_view: std.ArrayList(KernelStat) = .empty,
+
+    /// With the profile on, every op's pass is handed over on its own when the next op's begins, without a wait, so
+    /// the GPU stays fed and the time from the end of the buffer before to the end of the op's is the op's. Timing
+    /// changes; values do not.
+    pub fn kernelProfOn(self: *KernelProfiler, hook: ?bool) bool {
+        return hook orelse io_util.diagEnvOnCached(&self.kernel_prof_env, "SUSHI_ENGINE_KERNEL_PROF");
+    }
+
+    pub fn pipelineName(self: *const KernelProfiler, raw: metal.id) []const u8 {
+        return self.pipeline_names.get(@intFromPtr(raw)) orelse "(unnamed)";
+    }
+
+    pub fn nameOf(self: *KernelProfiler, name: []const u8, pipeline: metal.Pipeline) void {
+        if (gpa.dupe(u8, name)) |owned|
+            self.pipeline_names.put(gpa, @intFromPtr(pipeline.raw), owned) catch gpa.free(owned)
+        else |_| {}
+    }
+
+    /// One entry per distinct name and site; a pass of several dispatches is one entry named by all of them, joined by " + ".
+    pub fn noteKernels(self: *KernelProfiler, k: Kernels, ns: u64) void {
+        var buf: [1024 + 1 + 8]u8 = undefined;
+        var len: usize = 0;
+        for (k.names[0..k.named], 0..) |name, i| {
+            const sep = if (i > 0) " + " else "";
+            if (len + sep.len + name.len > 1024) break;
+            @memcpy(buf[len..][0..sep.len], sep);
+            len += sep.len;
+            @memcpy(buf[len..][0..name.len], name);
+            len += name.len;
+        }
+        const name_len = len;
+        buf[len] = key_sep;
+        len += 1;
+        const site_hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(k.site[0..k.site_n]));
+        @memcpy(buf[len..][0..8], std.mem.asBytes(&site_hash));
+        len += 8;
+        const key = buf[0..len];
+        if (self.profile.getPtr(key)) |e| {
+            e.dispatches += k.n;
+            e.total_ns += ns;
+            e.max_ns = @max(e.max_ns, ns);
+            e.read_bytes += k.read;
+            e.write_bytes += k.write;
+            return;
+        }
+        const owned = gpa.dupe(u8, key) catch return;
+        self.profile.put(gpa, owned, .{
+            .name = owned[0..name_len],
+            .dispatches = k.n,
+            .total_ns = ns,
+            .max_ns = ns,
+            .read_bytes = k.read,
+            .write_bytes = k.write,
+            .site = k.site,
+            .site_n = k.site_n,
+        }) catch gpa.free(owned);
+    }
+
+    pub fn sortedView(self: *KernelProfiler) []const KernelStat {
+        self.profile_view.clearRetainingCapacity();
+        var it = self.profile.valueIterator();
+        while (it.next()) |e| self.profile_view.append(gpa, e.*) catch break;
+        std.mem.sort(KernelStat, self.profile_view.items, {}, struct {
+            fn longer(_: void, a: KernelStat, b: KernelStat) bool {
+                return a.total_ns > b.total_ns;
+            }
+        }.longer);
+        return self.profile_view.items;
+    }
+
+    pub fn reset(self: *KernelProfiler) void {
+        var it = self.profile.keyIterator();
+        while (it.next()) |k| gpa.free(k.*);
+        self.profile.clearRetainingCapacity();
+    }
+
+    /// Kernels a profile lists by name before it sums the rest as one line: every kernel where the switch reads `all`.
+    pub fn profileTop(raw: ?[*:0]const u8) usize {
+        const v = raw orelse return 40;
+        return if (std.mem.eql(u8, std.mem.span(v), "all")) std.math.maxInt(usize) else 40;
+    }
+
+    /// The executable's own address of a return address (the load's slide taken off), which `atos -i -o <binary>` reads
+    /// back to its function, inlined callers and lines.
+    pub fn fileAddress(addr: usize) usize {
+        return if (comptime builtin.os.tag.isDarwin()) addr -% std.c._dyld_get_image_vmaddr_slide(0) else addr;
+    }
+
+    /// Debug lines for the profile, `per` forwards to the totals; nothing while the switch is off.
+    pub fn logProfile(self: *KernelProfiler, hook: ?bool, rows: []const KernelStat, per: f64) void {
+        if (!self.kernelProfOn(hook)) return;
+        const top = profileTop(std.c.getenv("SUSHI_ENGINE_KERNEL_PROF"));
+        var other: KernelStat = .{ .name = "", .dispatches = 0, .total_ns = 0, .max_ns = 0 };
+        var more: usize = 0;
+        for (rows, 0..) |k, i| {
+            if (i >= top) {
+                other.dispatches += k.dispatches;
+                other.total_ns += k.total_ns;
+                other.read_bytes += k.read_bytes;
+                other.write_bytes += k.write_bytes;
+                more += 1;
+                continue;
+            }
+            logKernelLine(k.name, k, per);
+        }
+        if (more > 0) {
+            var buf: [48]u8 = undefined;
+            logKernelLine(std.fmt.bufPrint(&buf, "(other, {d} kernels)", .{more}) catch "(other)", other, per);
+        }
+    }
+
+    fn logKernelLine(name: []const u8, k: KernelStat, per: f64) void {
+        const n: f64 = @floatFromInt(k.dispatches);
+        const ns: f64 = @floatFromInt(k.total_ns);
+        const r: f64 = @floatFromInt(k.read_bytes);
+        const w: f64 = @floatFromInt(k.write_bytes);
+        var site: [site_frames * 19]u8 = undefined;
+        var sw = std.Io.Writer.fixed(&site);
+        for (k.site[0..k.site_n]) |addr| sw.print(" 0x{x}", .{fileAddress(addr)}) catch break;
+        log.debug("[engine-prof] {s}: {d:.1} dispatches, {d:.3} ms total, {d:.2} us each, reads {d:.0} B, writes {d:.0} B a forward; at{s}\n", .{ name, n / per, ns / 1e6 / per, ns / 1e3 / @max(n, 1), r / per, w / per, sw.buffered() });
+    }
+
+    /// The double switch's text: unset, empty, `0` or `off` is off; otherwise a piece of a pipeline name. A bare number
+    /// is refused, since it would match every name holding that digit rather than switch the doubling on or off.
+    pub fn doubleSwitch(raw: ?[*:0]const u8) error{EnvUnparsed}!?[]const u8 {
+        const v = std.mem.span(raw orelse return null);
+        if (v.len == 0 or std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "off")) return null;
+        var digits = true;
+        for (v) |c| {
+            if (!std.ascii.isAlphanumeric(c) and c != '_') return error.EnvUnparsed;
+            digits = digits and std.ascii.isDigit(c);
+        }
+        return if (digits) error.EnvUnparsed else v;
+    }
+
+    pub fn initDoubleEnv(self: *KernelProfiler) error{EnvUnparsed}!void {
+        self.double_env = doubleSwitch(std.c.getenv("SUSHI_ENGINE_KERNEL_DOUBLE")) catch |e| {
+            std.log.err("SUSHI_ENGINE_KERNEL_DOUBLE takes text from a kernel's pipeline name (letters, digits, _; not a number), or 0 or off", .{});
+            return e;
+        };
+    }
+
+    /// Whether the dispatch just encoded runs again behind a barrier: its pipeline name holds the switch's text. A
+    /// forward then pays that kernel twice, so the forward meter's difference is what the kernel costs inside the forward,
+    /// overlap and all. Its outputs are written twice from the same inputs; a kernel that reads what it writes is off.
+    pub fn kernelDoubled(self: *const KernelProfiler, hook: ?[]const u8, stats: *Stats) bool {
+        const sub = hook orelse self.double_env orelse return false;
+        if (std.mem.indexOf(u8, self.pipelineName(metal.bound_pipeline), sub) == null) return false;
+        stats.doubled += 1;
+        return true;
+    }
+};
+
+// ── Late pipeline tracker (test builds) ──
+
+/// Tests: a pipeline made after the seal fails the test that made it, by name (`route.leftByTest`), unless the test
+/// said it means to make one (`allowLate`, with why) or a live load skipped its warm (`warm_skipped`), so its
+/// requests make every pipeline. A served miss is a stall in a request; production warns.
+/// Guarded by `mu` (pthread mutex: no `Io` needed) because server tests touch these across inference and test
+/// threads.
+pub const LateUnallowed = struct {
+    count: u64,
+    first_buf: [96]u8,
+    first_len: usize,
+
+    pub fn first(self: *const LateUnallowed) []const u8 {
+        return self.first_buf[0..self.first_len];
+    }
+};
+
+pub const LateNamesSnapshot = struct {
+    buf: [16384]u8,
+    len: usize,
+
+    pub fn slice(self: *const LateNamesSnapshot) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    pub fn format(self: LateNamesSnapshot, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.writeAll(self.buf[0..self.len]);
+    }
+};
+
+pub const LateTracker = struct {
+    mu: std.c.pthread_mutex_t = .{},
+    allowed: ?[]const u8 = null,
+    /// The live loads of a test that sealed with no warm (`ModelConfig.test_skip_warm`), each until it unloads.
+    warm_skipped: usize = 0,
+    unallowed: u64 = 0,
+    first_buf: [96]u8 = undefined,
+    first_len: usize = 0,
+    names_buf: [16384]u8 = undefined,
+    names_len: usize = 0,
+
+    pub fn allowLate(self: *LateTracker, why: []const u8) void {
+        if (comptime !builtin.is_test) return;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        self.allowed = why;
+    }
+
+    pub fn warmSkipped(self: *LateTracker) void {
+        if (comptime !builtin.is_test) return;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        self.warm_skipped += 1;
+    }
+
+    pub fn warmSkippedEnd(self: *LateTracker) void {
+        if (comptime !builtin.is_test) return;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        std.debug.assert(self.warm_skipped > 0);
+        self.warm_skipped -= 1;
+    }
+
+    pub fn warmSkippedLoads(self: *LateTracker) usize {
+        if (comptime !builtin.is_test) return 0;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.warm_skipped;
+    }
+
+    pub fn takeLeakedWarmSkipped(self: *LateTracker, kept: usize) usize {
+        if (comptime !builtin.is_test) return 0;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.warm_skipped <= kept) return 0;
+        const leaked = self.warm_skipped - kept;
+        self.warm_skipped = kept;
+        return leaked;
+    }
+
+    pub fn setWarmSkippedForTest(self: *LateTracker, n: usize) void {
+        if (comptime !builtin.is_test) return;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        self.warm_skipped = n;
+    }
+
+    pub fn noteLate(self: *LateTracker, name: []const u8) void {
+        if (comptime !builtin.is_test) return;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        self.addNameLocked(name);
+        if (self.allowed != null or self.warm_skipped > 0) return;
+        if (self.unallowed == 0) {
+            self.first_len = @min(name.len, self.first_buf.len);
+            @memcpy(self.first_buf[0..self.first_len], name[0..self.first_len]);
+        }
+        self.unallowed += 1;
+    }
+
+    pub fn takeLateUnallowed(self: *LateTracker) ?LateUnallowed {
+        if (comptime !builtin.is_test) return null;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        defer self.unallowed = 0;
+        defer self.allowed = null;
+        if (self.unallowed == 0) return null;
+        var out: LateUnallowed = .{ .count = self.unallowed, .first_buf = undefined, .first_len = self.first_len };
+        @memcpy(out.first_buf[0..self.first_len], self.first_buf[0..self.first_len]);
+        return out;
+    }
+
+    fn addNameLocked(self: *LateTracker, name: []const u8) void {
+        const line = name[0..@min(name.len, 120)];
+        if (self.names_len + line.len + 1 > self.names_buf.len) return;
+        @memcpy(self.names_buf[self.names_len..][0..line.len], line);
+        self.names_buf[self.names_len + line.len] = '\n';
+        self.names_len += line.len + 1;
+    }
+
+    pub fn copyNames(self: *LateTracker, out: []u8) []const u8 {
+        if (comptime !builtin.is_test) return "";
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        const n = @min(self.names_len, out.len);
+        @memcpy(out[0..n], self.names_buf[0..n]);
+        return out[0..n];
+    }
+
+    pub fn snapshotNames(self: *LateTracker) LateNamesSnapshot {
+        var out: LateNamesSnapshot = .{ .buf = undefined, .len = 0 };
+        out.len = self.copyNames(&out.buf).len;
+        return out;
+    }
+
+    pub fn clearNames(self: *LateTracker) void {
+        if (comptime !builtin.is_test) return;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        self.names_len = 0;
+    }
+};
+
+// ── Pass Scheduler ──
+
+/// Explicit execution environment passed into pass commit/wait/sync operations so `pass.zig` stays global-free.
+pub const ExecEnv = struct {
+    dev: *const metal.Device,
+    stats: *Stats,
+    narrow_mode: bool,
+    pass_bounds: PassBounds,
+    phase: u8,
+    rdma_cfg: ?RdmaSync,
+    use_input_coherent: bool,
+    rdma_cb_stride: u32,
+    refused_fill: *RefusedFill,
+    counters: ?*const Tensor,
+    profiler: *KernelProfiler,
+    retired: *std.ArrayList(*Store),
+    mapped_counters: *storage.MappedCounters,
+    take_back_fn: *const fn () void,
+};
+
+pub const Scheduler = struct {
+    pass: ?metal.Pass = null,
+    /// Submitted and not yet waited on, oldest first.
+    flying: std.ArrayList(Flying) = .empty,
+    /// The pass being encoded; a submit moves it on.
+    seq: u64 = 1,
+    /// Every pass up to this one has run.
+    done: u64 = 0,
+    /// The stores the dispatch being encoded reads and writes, which give its level (`dispatchLevel`).
+    next_in: Stores = .empty,
+    next_out: Stores = .empty,
+    /// Every store the open pass reads or writes, and those it writes. No buffer of ours is hazard-tracked, so a
+    /// pass waits for the fence of each earlier pass, not yet run, that wrote a store it binds (MLX's rule).
+    pass_binds: Stores = .empty,
+    pass_writes: Stores = .empty,
+    /// The byte ranges the open pass binds of mappings the engine wraps: a slab's views share its one store, and a
+    /// host fill of one part of it must not refuse a pass that reads another (`refuseFillingReads`).
+    pass_mapped: std.ArrayList(Range) = .empty,
+    writers: std.AutoHashMapUnmanaged(*Store, Flying) = .empty,
+    /// Dispatches in the open pass, and how many an early hand-over waits for (`openPass`).
+    pass_dispatches: u32 = 0,
+    kick_after: u32 = kick_first,
+    /// Pool bytes freed while the open pass still binds them (`pass_freed_cap`).
+    pass_freed: u64 = 0,
+    /// A pass was handed over early since the host last waited: the ones after it follow without the GPU being idle.
+    burst: bool = false,
+    /// When the GPU ended the last command buffer whose times were read; 0 after one that had none.
+    gpu_last_end: f64 = 0,
+    /// `Stats.gpu_busy_ns` and `gpu_gap_ns` at the last `takeGpuTime`.
+    gpu_taken: [2]u64 = .{ 0, 0 },
+    /// Command buffers that have run and whose GPU times are still to read, oldest first: Metal sets them a moment
+    /// after the event a wait returns on.
+    untimed: std.ArrayList(Finished) = .empty,
+    pass_kernels: Kernels = .{},
+    /// The open pass's dispatches, held until its hand-over encodes them by level (`metal.Recorder`).
+    rec: metal.Recorder = .{},
+    /// The highest level of a dispatch in the open pass: with its number, the engine's mark (`markNow`).
+    pass_level_hi: u32 = 0,
+    rdma: RdmaState = .{},
+
+    /// The engine's mark: the open pass and the highest level of its dispatches so far; with no pass open, the next pass
+    /// at level 0, which orders nothing.
+    pub fn markNow(self: *const Scheduler) u64 {
+        return (self.seq << 32) | (if (self.pass != null) self.pass_level_hi else 0);
+    }
+
+    /// Whether every pass handed to the GPU has run.
+    pub fn gpuIdle(self: *const Scheduler) bool {
+        return self.flying.items.len == 0 or self.flying.items[self.flying.items.len - 1].cmd.ended();
+    }
+
+    /// Dispatches encoded into the open pass and not yet handed to the GPU.
+    pub fn openDispatches(self: *const Scheduler) u32 {
+        return if (self.pass != null) self.pass_dispatches else 0;
+    }
+
+    /// No pass is open and none is running.
+    pub fn idle(self: *const Scheduler) bool {
+        return self.pass == null and self.flying.items.len == 0;
+    }
+
+    /// True while a Metal compute pass is currently open on the engine queue.
+    pub fn hasOpenPass(self: *const Scheduler) bool {
+        return self.pass != null;
+    }
+
+    /// Whether every pass that binds `t`'s bytes has run.
+    pub fn settled(self: *const Scheduler, t: *const Tensor) bool {
+        return t.store.seq <= self.done;
+    }
+
+    /// GPU busy and idle-between-passes time, in ns, since the last take: what the forwards between two calls took.
+    pub fn takeGpuTime(self: *Scheduler, stats: *const Stats) [2]u64 {
+        const now = [2]u64{ stats.gpu_busy_ns, stats.gpu_gap_ns };
+        defer self.gpu_taken = now;
+        return .{ now[0] - self.gpu_taken[0], now[1] - self.gpu_taken[1] };
+    }
+
+    /// The most dispatches one pass held and the most passes in flight at once since the last take; both start again.
+    pub const PassHighs = struct { longest: u64, flying: u64 };
+
+    pub fn takePassHighs(stats: *Stats) PassHighs {
+        defer {
+            stats.longest_pass = 0;
+            stats.most_flying = 0;
+        }
+        return .{ .longest = stats.longest_pass, .flying = stats.most_flying };
+    }
+
+    pub fn appendPassMapped(self: *Scheduler, ptr: usize, len: usize) void {
+        const range: Range = .{ .ptr = ptr, .len = len };
+        const n = self.pass_mapped.items.len;
+        if (n == 0 or !std.meta.eql(self.pass_mapped.items[n - 1], range))
+            self.pass_mapped.append(gpa, range) catch @panic("engine: out of memory tracking a pass");
+    }
+
+    pub fn clearPassBinds(self: *Scheduler) void {
+        self.pass_binds.clearRetainingCapacity();
+        self.pass_writes.clearRetainingCapacity();
+        self.pass_mapped.clearRetainingCapacity();
+    }
+
+    pub fn clearHazards(self: *Scheduler) void {
+        self.next_in.clearRetainingCapacity();
+        self.next_out.clearRetainingCapacity();
+    }
+
+    /// The open pass, begun now if none is. Work encoded while the GPU has none of ours to run is handed over early,
+    /// in steps that double, so the GPU starts on a draft or a layer while the host still builds the rest of it.
+    pub fn openPass(self: *Scheduler, env: ExecEnv, kernel_prof_on: bool) Error!metal.Pass {
+        if (self.pass) |open| {
+            if (kernel_prof_on and self.pass_dispatches > 0 and self.next_in.count() == 0 and self.next_out.count() == 0) {
+                self.pass = null;
+                try self.commitPass(open, env);
+            } else if (self.pass_dispatches >= self.kick_after and self.next_in.count() == 0 and self.next_out.count() == 0 and (self.burst or self.gpuIdle())) {
+                self.pass = null;
+                try self.commitPass(open, env);
+                self.kick_after *|= 2;
+                self.burst = true;
+                env.stats.kicks += 1;
+            } else if (self.pass_freed >= pass_freed_cap and self.next_in.count() == 0 and self.next_out.count() == 0) {
+                // What it freed goes back to the pool once handed over: a later pass may take it.
+                self.pass = null;
+                try self.commitPass(open, env);
+                env.stats.freed_kicks += 1;
+            } else if (env.narrow_mode and self.pass_dispatches >= env.pass_bounds.dispatches and self.next_in.count() == 0 and self.next_out.count() == 0) {
+                self.pass = null;
+                try self.commitPass(open, env);
+                env.stats.bound_kicks += 1;
+            }
+        }
+        if (self.pass == null) {
+            if (self.flying.items.len >= 254) {
+                try self.waitFor(self.flying.items[self.flying.items.len - 254].seq, env);
+            }
+            self.pass = env.dev.beginConcurrent(&self.rec);
+        }
+        return self.pass.?;
+    }
+
+    /// Binds the bytes of `t`, which the dispatch being encoded reads, at `index` of the open pass.
+    pub fn bind(
+        self: *Scheduler,
+        p: metal.Pass,
+        t: *const Tensor,
+        index: usize,
+        dry_on: bool,
+        kernel_prof_on: bool,
+        arena_tail_range: ?Range,
+    ) void {
+        const g = self.next_in.getOrPut(gpa, t.store) catch @panic("engine: out of memory tracking a pass");
+        if (dry_on) return;
+        if (!g.found_existing and kernel_prof_on) self.pass_kernels.read += t.reach();
+        self.bindBuffer(p, t, index, arena_tail_range);
+    }
+
+    /// `bind` for bytes the dispatch being encoded writes.
+    pub fn bindOut(
+        self: *Scheduler,
+        p: metal.Pass,
+        t: *const Tensor,
+        index: usize,
+        dry_on: bool,
+        kernel_prof_on: bool,
+        arena_tail_range: ?Range,
+    ) void {
+        self.next_in.put(gpa, t.store, {}) catch @panic("engine: out of memory tracking a pass");
+        if (dry_on) return self.next_out.put(gpa, t.store, {}) catch @panic("engine: out of memory tracking a pass");
+        self.bindBuffer(p, t, index, arena_tail_range);
+        self.bindOutTail(t, kernel_prof_on);
+    }
+
+    /// `bindOut` for a write that misses every element the dispatches before it write to `t`: it waits for their reads,
+    /// not their writes, and is not a read itself, so writes to disjoint rows of one plane run together. A reader of `t`
+    /// after waits for them all.
+    pub fn bindOutDisjoint(
+        self: *Scheduler,
+        p: metal.Pass,
+        t: *const Tensor,
+        index: usize,
+        dry_on: bool,
+        kernel_prof_on: bool,
+        arena_tail_range: ?Range,
+    ) void {
+        if (dry_on) return self.next_out.put(gpa, t.store, {}) catch @panic("engine: out of memory tracking a pass");
+        self.bindBuffer(p, t, index, arena_tail_range);
+        self.bindOutTail(t, kernel_prof_on);
+    }
+
+    fn bindBuffer(self: *Scheduler, p: metal.Pass, t: *const Tensor, index: usize, arena_tail_range: ?Range) void {
+        if (t.store.origin == .dry or t.store.dry_written) @panic("engine: a real dispatch binds a store a dry recording made or wrote: reset the state it ran on");
+        if (t.store.escaped) @panic("engine: a dispatch binds an arena store its execution left alive: its bytes are another execution's");
+        if (t.store.rdma_write_seq > self.rdma.gpu_waited_rdma) {
+            self.rdma.pass_wait_rdma = @max(self.rdma.pass_wait_rdma, t.store.rdma_write_seq);
+        }
+        t.store.seq = self.seq;
+        self.pass_binds.put(gpa, t.store, {}) catch @panic("engine: out of memory tracking a pass");
+        if (t.store.origin == .mapped) {
+            self.appendPassMapped(@intFromPtr(t.store.ptr) + t.offset, t.reach());
+        } else if (arena_tail_range) |range| {
+            self.appendPassMapped(range.ptr, range.len);
+        }
+        p.buffer(t.store.buffer, t.store.at + t.offset, index);
+    }
+
+    fn bindOutTail(self: *Scheduler, t: *const Tensor, kernel_prof_on: bool) void {
+        const g = self.next_out.getOrPut(gpa, t.store) catch @panic("engine: out of memory tracking a pass");
+        if (!g.found_existing and kernel_prof_on) self.pass_kernels.write += t.reach();
+        self.pass_writes.put(gpa, t.store, {}) catch @panic("engine: out of memory tracking a pass");
+    }
+
+    pub fn beforeDispatch(
+        self: *Scheduler,
+        stats: *Stats,
+        dry_on: bool,
+        dry_rec: *metal.Recorder,
+        counters: ?*const Tensor,
+        recording_on: bool,
+        recording_gen: u32,
+        kernel_prof_on: bool,
+        profiler: *const KernelProfiler,
+    ) void {
+        if (dry_on) {
+            self.noteDispatch(recording_gen);
+            var it = self.next_out.keyIterator();
+            while (it.next()) |k| if (k.*.origin != .dry and (counters == null or k.* != counters.?.store)) {
+                k.*.dry_written = true;
+            };
+            self.next_in.clearRetainingCapacity();
+            self.next_out.clearRetainingCapacity();
+            dry_rec.clear();
+            return;
+        }
+        stats.dispatches += 1;
+        self.pass_dispatches += 1;
+        if (kernel_prof_on) {
+            if (self.pass_kernels.n == 0) {
+                const trace = std.debug.captureCurrentStackTrace(.{}, &self.pass_kernels.site);
+                self.pass_kernels.site_n = @intCast(trace.return_addresses.len);
+            }
+            self.pass_kernels.add(profiler.pipelineName(metal.bound_pipeline));
+        }
+        if (recording_on) self.noteDispatch(recording_gen);
+        self.rec.next_level = 2 * self.dispatchLevel();
+        self.next_in.clearRetainingCapacity();
+        self.next_out.clearRetainingCapacity();
+    }
+
+    /// Marks stores written by the dispatch just encoded so dry/real readback checks recognize GPU writes.
+    fn noteDispatch(self: *const Scheduler, recording_gen: u32) void {
+        var it = self.next_out.keyIterator();
+        while (it.next()) |k| k.*.wrote_gen = recording_gen;
+    }
+
+    fn levOf(store: *const Store, seq: u64) struct { read: u32, write: u32, whole: u32 } {
+        if (store.lev_seq != seq) return .{ .read = 0, .write = 0, .whole = 0 };
+        return .{ .read = store.lev_read, .write = store.lev_write, .whole = store.lev_whole };
+    }
+
+    fn levSet(store: *Store, seq: u64, lev: u32) void {
+        if (store.lev_seq != seq) {
+            store.lev_seq = seq;
+            store.lev_read = 0;
+            store.lev_write = 0;
+            store.lev_whole = 0;
+        }
+        store.lev_read = @max(store.lev_read, lev);
+    }
+
+    fn levSetWrite(store: *Store, seq: u64, lev: u32, whole: bool) void {
+        if (store.lev_seq != seq) {
+            store.lev_seq = seq;
+            store.lev_read = 0;
+            store.lev_write = 0;
+            store.lev_whole = 0;
+        }
+        store.lev_write = if (whole) lev else @max(store.lev_write, lev);
+        if (whole) {
+            store.lev_whole = lev;
+            store.lev_read = 0;
+        }
+    }
+
+    /// The level in the open pass of the dispatch whose stores were just bound (`Scheduler.rec`), noted for its stores.
+    fn dispatchLevel(self: *Scheduler) u32 {
+        var lev: u32 = 0;
+        var it = self.next_in.keyIterator();
+        while (it.next()) |k| lev = @max(lev, levOf(k.*, self.seq).write);
+        it = self.next_out.keyIterator();
+        while (it.next()) |k| {
+            const l = levOf(k.*, self.seq);
+            const after = if (self.next_in.contains(k.*)) l.write else l.whole;
+            lev = @max(lev, @max(after, l.read));
+        }
+        lev += 1;
+        self.pass_level_hi = @max(self.pass_level_hi, lev);
+        it = self.next_in.keyIterator();
+        while (it.next()) |k| {
+            if (k.*.origin == .arena) noteArenaLevel(k.*, self.seq, lev);
+            if (self.next_out.contains(k.*)) continue;
+            levSet(k.*, self.seq, lev);
+        }
+        it = self.next_out.keyIterator();
+        while (it.next()) |k| {
+            if (k.*.origin == .arena) noteArenaLevel(k.*, self.seq, lev);
+            levSetWrite(k.*, self.seq, lev, self.next_in.contains(k.*));
+        }
+        return lev;
+    }
+
+    /// A doubled dispatch runs after its first run and before the next level.
+    pub fn doubledLevel(self: *Scheduler) void {
+        self.rec.next_level += 1;
+    }
+
+    pub fn discardOpenPass(self: *Scheduler, open: metal.Pass) void {
+        open.discard();
+        self.clearHazards();
+        // The pass never runs, so nothing it bound waits for it: left at this pass, a freed buffer could not leave the pool
+        // until a later pass ran, and a request whose first buffer needs that room would be refused for good.
+        var binds = self.pass_binds.keyIterator();
+        while (binds.next()) |store| if (store.*.seq == self.seq) {
+            store.*.seq = self.seq -| 1;
+        };
+        self.clearPassBinds();
+        self.pass_kernels = .{};
+        self.pass_dispatches = 0;
+        self.pass_level_hi = 0;
+        self.pass_freed = 0;
+        self.rdma.pass_wait_rdma = 0;
+        self.rdma.pass_rdma_ops = 0;
+    }
+
+    /// A pass that binds bytes a host fill is still writing is dropped unrun: the GPU would read them half written.
+    fn refuseFillingReads(self: *Scheduler, open: metal.Pass, refused_fill: *RefusedFill) Error!void {
+        const marks = fill_marks.snapshot();
+        var binds = self.pass_binds.keyIterator();
+        const read: Range, const mark: [2]usize = blk: {
+            for (self.pass_mapped.items) |range| if (marks.met(range.ptr, range.len)) |m| break :blk .{ range, m };
+            // An import is of one MLX array, so its store is the range it reads; a pool buffer is never a host fill's.
+            while (binds.next()) |store| if (store.*.origin == .mlx) {
+                const range: Range = .{ .ptr = @intFromPtr(store.*.ptr), .len = store.*.len };
+                if (marks.met(range.ptr, range.len)) |m| break :blk .{ range, m };
+            };
+            return;
+        };
+        refused_fill.* = .{ .read = read.ptr, .read_len = read.len, .fill = mark[0], .fill_len = mark[1] - mark[0], .dispatches = self.pass_dispatches };
+        self.discardOpenPass(open);
+        return error.ReadsFillingSlab;
+    }
+
+    /// Ends the open pass's encoding rules and hands it to the GPU: it waits for the passes that wrote what it binds
+    /// and marks what it writes.
+    pub fn commitPass(self: *Scheduler, open: metal.Pass, env: ExecEnv) Error!void {
+        return self.commitPassWithSignal(open, env, null, 0);
+    }
+
+    fn flushPassForRdma(self: *Scheduler, open: metal.Pass, env: ExecEnv, rdma_src: *const Tensor, rdma_sig: u64) Error!metal.Pass {
+        if (self.rdma.pass_rdma_ops == 0 and fill_marks.live.load(.acquire) != 0) try self.refuseFillingReads(open, env.refused_fill);
+        var open_pass = open;
+        const waited_rdma = self.rdma.flushWait(&open_pass, env.rdma_cfg);
+        const had_work = self.rec.cmds.items.len > 0 or waited_rdma;
+        env.stats.barriers += open_pass.replay();
+        const saved_rec = open_pass.rec;
+        open_pass.rec = null;
+        RdmaState.encodeSignal(&open_pass, env.rdma_cfg, env.use_input_coherent, rdma_src, rdma_sig, had_work);
+        open_pass.memoryBarrier();
+        open_pass.rec = saved_rec;
+        self.rdma.pass_rdma_ops += 1;
+        return open_pass;
+    }
+
+    pub fn commitPassWithSignal(self: *Scheduler, open: metal.Pass, env: ExecEnv, rdma_src: ?*const Tensor, rdma_sig: u64) Error!void {
+        if (self.rdma.pass_rdma_ops == 0 and fill_marks.live.load(.acquire) != 0) try self.refuseFillingReads(open, env.refused_fill);
+        errdefer self.discardOpenPass(open);
+        // At most `passes` committed and unfinished once this one is: the open pass is not one of them, so no wait commits it.
+        // Keep flying command buffers strictly below `newCommandQueueWithMaxCommandBufferCount: 256` across all modes.
+        const max_flying_cb: usize = 254;
+        const pass_cap = @min(if (env.rdma_cfg != null) @max(env.pass_bounds.passes, max_flying_cb) else env.pass_bounds.passes, max_flying_cb);
+        if (self.flying.items.len >= max_flying_cb) {
+            try self.waitFor(self.flying.items[self.flying.items.len - max_flying_cb].seq, env);
+        } else if (env.narrow_mode and self.flying.items.len >= pass_cap) {
+            try self.waitFor(self.flying.items[self.flying.items.len - pass_cap].seq, env);
+        }
+        const fence = try env.dev.fence();
+        errdefer fence.release();
+        self.writers.ensureUnusedCapacity(gpa, self.pass_writes.count()) catch return error.OutOfMemory;
+        self.flying.ensureUnusedCapacity(gpa, 1) catch return error.OutOfMemory;
+        var open_pass = open;
+        const waited_rdma = self.rdma.flushWait(&open_pass, env.rdma_cfg);
+        const had_work = self.rec.cmds.items.len > 0 or waited_rdma;
+        env.stats.barriers += open_pass.replay();
+        open_pass.rec = null;
+        RdmaState.encodeSignal(&open_pass, env.rdma_cfg, env.use_input_coherent, rdma_src, rdma_sig, had_work);
+        self.clearHazards();
+        // Each pass also waits for the one before it, so passes finish in the order of their numbers and the event's
+        // value says that every pass up to it has run.
+        var waited: [16]metal.Fence = undefined;
+        var n_waited: usize = 0;
+        if (self.flying.items.len > 0) {
+            waited[0] = self.flying.items[self.flying.items.len - 1].fence;
+            open_pass.waitFence(waited[0]);
+            n_waited = 1;
+        }
+        var binds = self.pass_binds.keyIterator();
+        while (binds.next()) |store| {
+            const writer = self.writers.get(store.*) orelse continue;
+            if (writer.seq <= self.done) continue;
+            var seen = false;
+            for (waited[0..n_waited]) |w| seen = seen or w.raw == writer.fence.raw;
+            if (seen) continue;
+            open_pass.waitFence(writer.fence);
+            if (n_waited < waited.len) {
+                waited[n_waited] = writer.fence;
+                n_waited += 1;
+            }
+        }
+        const t0 = nowNs();
+        const flying: Flying = .{ .cmd = undefined, .fence = fence, .seq = self.seq };
+        const kernels = self.pass_kernels;
+        self.pass_kernels = .{};
+        var writes = self.pass_writes.keyIterator();
+        while (writes.next()) |store| self.writers.putAssumeCapacity(store.*, flying);
+        open_pass.updateFence(fence);
+        self.clearPassBinds();
+        self.flying.appendAssumeCapacity(.{ .cmd = open_pass.commit(), .fence = fence, .seq = self.seq, .phase = env.phase, .kernels = kernels });
+        env.stats.commit_ns += nowNs() - t0;
+        env.stats.longest_pass = @max(env.stats.longest_pass, self.pass_dispatches);
+        self.seq += 1;
+        self.pass_dispatches = 0;
+        self.pass_level_hi = 0;
+        self.pass_freed = 0;
+        self.rdma.pass_rdma_ops = 0;
+        env.stats.submits += 1;
+        env.stats.most_flying = @max(env.stats.most_flying, self.flying.items.len);
+    }
+
+    /// Hands the open pass to the GPU without waiting for it.
+    pub fn submit(self: *Scheduler, env: ExecEnv) Error!void {
+        const open = self.pass orelse return;
+        self.pass = null;
+        try self.commitPass(open, env);
+        env.stats.handovers += 1;
+    }
+
+    /// Hands the open pass to the GPU signaling `gpu_done_buf` at `rdma_seq` after making `src` coherent,
+    /// and records RDMA read/write watermarks so subsequent GPU passes and host reads synchronize without draining the host thread.
+    pub fn submitForRdma(self: *Scheduler, src: *const Tensor, dst: *Tensor, rdma_seq: u64, env: ExecEnv, kernel_prof_on: bool) Error!void {
+        if (env.rdma_cfg == null) return self.submit(env);
+        if (self.pass == null) _ = try self.openPass(env, kernel_prof_on);
+        const open = self.pass.?;
+        self.pass = null;
+        const src_gpu_seq = if (src.store.seq == self.seq or self.pass_binds.contains(src.store)) self.seq else src.store.seq;
+        if (env.rdma_cb_stride > 1 and self.rdma.pass_rdma_ops + 1 < env.rdma_cb_stride and self.pass_dispatches < env.pass_bounds.dispatches and self.pass_freed < pass_freed_cap) {
+            self.pass = try self.flushPassForRdma(open, env, src, rdma_seq);
+        } else {
+            try self.commitPassWithSignal(open, env, src, rdma_seq);
+        }
+        src.store.rdma_read_seq = @max(src.store.rdma_read_seq, rdma_seq);
+        dst.store.rdma_write_seq = @max(dst.store.rdma_write_seq, rdma_seq);
+        self.rdma.rdma_seq_submitted = @max(self.rdma.rdma_seq_submitted, rdma_seq);
+        self.rdma.rdma_pending_src_seq = @max(self.rdma.rdma_pending_src_seq, src_gpu_seq);
+        self.rdma.rdma_pending_src_rdma_seq = @max(self.rdma.rdma_pending_src_rdma_seq, rdma_seq);
+        env.stats.handovers += 1;
+    }
+
+    /// Reads the times of the finished command buffers in order, stopping at one Metal has not timed yet unless more
+    /// than `backlog` wait behind it.
+    pub fn readGpuSpans(self: *Scheduler, stats: *Stats, profiler: *KernelProfiler, backlog: usize) void {
+        var n: usize = 0;
+        for (self.untimed.items) |done| {
+            const span = done.cmd.gpuSpan();
+            if ((span[0] <= 0 or span[1] < span[0]) and self.untimed.items.len - n <= backlog) break;
+            // An op's time starts where the buffer before it ended: a buffer begun early waits there for its fence.
+            const from = @max(span[0], self.gpu_last_end);
+            self.noteGpuSpan(stats, span, done.phase);
+            if (done.kernels.n > 0 and span[0] > 0 and span[1] >= span[0])
+                profiler.noteKernels(done.kernels, if (span[1] > from) @intFromFloat((span[1] - from) * 1e9) else 0);
+            done.cmd.release();
+            n += 1;
+        }
+        self.untimed.replaceRangeAssumeCapacity(0, n, &.{});
+    }
+
+    pub fn noteGpuSpan(self: *Scheduler, stats: *Stats, span: [2]f64, before: u8) void {
+        if (span[0] <= 0 or span[1] < span[0]) {
+            stats.gpu_untimed += 1;
+            self.gpu_last_end = 0;
+            return;
+        }
+        const from = @max(span[0], self.gpu_last_end);
+        if (span[1] > from) stats.gpu_busy_ns += @intFromFloat((span[1] - from) * 1e9);
+        if (self.gpu_last_end > 0 and span[0] > self.gpu_last_end and span[0] - self.gpu_last_end < gap_limit_s) {
+            const gap: u64 = @intFromFloat((span[0] - self.gpu_last_end) * 1e9);
+            stats.gpu_gap_ns += gap;
+            const bin: usize = if (gap < 20_000) 0 else if (gap < 100_000) 1 else if (gap < 1_000_000) 2 else 3;
+            stats.gpu_gap_count[bin] += 1;
+            stats.gpu_gap_sum[bin] += gap;
+            stats.gpu_gap_phase[@min(before, phases - 1)] += gap;
+        }
+        self.gpu_last_end = @max(self.gpu_last_end, span[1]);
+    }
+
+    /// Reads the times of every finished command buffer, waiting a moment for the ones Metal has not timed yet.
+    pub fn flushSpans(self: *Scheduler, stats: *Stats, profiler: *KernelProfiler) void {
+        const nap: std.c.timespec = .{ .sec = 0, .nsec = 50 * std.time.ns_per_us };
+        var tries: u32 = 0;
+        while (true) {
+            self.readGpuSpans(stats, profiler, 0);
+            if (self.untimed.items.len == 0 or tries >= 2000) return;
+            tries += 1;
+            _ = std.c.nanosleep(&nap, null);
+        }
+    }
+
+    pub fn syncState(self: *Scheduler, env: ExecEnv) Error!void {
+        try self.waitFor(self.seq, env);
+        if (self.rdma.rdma_seq_submitted > 0) if (env.rdma_cfg) |rs| try rs.wait_fn(rs.ctx, self.rdma.rdma_seq_submitted);
+    }
+
+    /// Waits until pass `upto` and every pass before it have run; the open pass is submitted first when it is one of
+    /// them. Later passes keep running. Even if committing the open pass fails (e.g. OOM or `ReadsFillingSlab`, which
+    /// discards the open pass), every already-committed pass up to `upto` is still waited on so callers releasing a
+    /// buffer on an OOM fallback never free memory still bound by live GPU passes.
+    pub fn waitFor(self: *Scheduler, upto_in: u64, env: ExecEnv) Error!void {
+        var commit_err: ?Error = null;
+        if (self.pass) |open| {
+            if (upto_in >= self.seq) {
+                self.pass = null;
+                self.commitPass(open, env) catch |e| {
+                    commit_err = e;
+                };
+            }
+        }
+        const upto = @min(upto_in, self.seq - 1);
+        if (upto <= self.done) {
+            if (commit_err) |e| return e;
+            return;
+        }
+        env.stats.waits += 1;
+        self.kick_after = kick_first;
+        self.burst = false;
+        var failed: ?Error = null;
+        const t0 = nowNs();
+        // Oldest first: the passes behind one that failed may never run, and it is found before they are waited for.
+        for (self.flying.items) |f| {
+            if (f.seq > upto) break;
+            f.cmd.waitDone();
+            if (f.cmd.failed()) {
+                failed = error.MetalCommand;
+                break;
+            }
+        }
+        // A failed pass ends the rest for the caller, not for the GPU: the passes behind it run on, and each still binds
+        // its buffers until it ends.
+        if (failed != null) {
+            if (env.rdma_cfg) |rs| if (self.rdma.rdma_seq_submitted > 0) {
+                rs.gpu_done_ptr.store(@truncate(self.rdma.rdma_seq_submitted), .release);
+                rs.rdma_done_ptr.store(@truncate(self.rdma.rdma_seq_submitted), .release);
+            };
+            for (self.flying.items) |f| f.cmd.waitDone();
+            if (env.rdma_cfg) |rs| if (self.rdma.rdma_seq_submitted > 0) {
+                rs.wait_fn(rs.ctx, self.rdma.rdma_seq_submitted) catch {};
+            };
+        }
+        // A pass that failed may have stopped a counted launch part way: its counters start again from zero.
+        if (failed != null) if (env.counters) |c| @memset(c.store.ptr[0 .. storage.counter_words * 4], 0);
+        env.stats.wait_ns += nowNs() - t0;
+        self.done = if (failed == null) upto else self.seq - 1;
+        // Passes end in the order of their numbers: the ones behind that have ended too are done.
+        if (failed == null) for (self.flying.items) |f| {
+            if (f.seq <= self.done) continue;
+            if (!f.cmd.ended()) break;
+            self.done = f.seq;
+        };
+        var kept: usize = 0;
+        for (self.flying.items) |f| {
+            if (f.seq > self.done) {
+                self.flying.items[kept] = f;
+                kept += 1;
+                continue;
+            }
+            if (failed == null and f.cmd.failed()) failed = error.MetalCommand;
+            self.untimed.append(gpa, .{ .cmd = f.cmd, .phase = f.phase, .kernels = f.kernels }) catch {
+                env.stats.gpu_untimed += 1;
+                self.gpu_last_end = 0;
+                f.cmd.release();
+            };
+            f.fence.release();
+        }
+        self.flying.shrinkRetainingCapacity(kept);
+        self.readGpuSpans(env.stats, env.profiler, 64);
+        if (kept == 0) self.writers.clearRetainingCapacity();
+        kept = 0;
+        const WriterRemover = struct {
+            writers: *std.AutoHashMapUnmanaged(*Store, Flying),
+            pub fn removeWriter(r: @This(), st: *Store) void {
+                _ = r.writers.remove(st);
+            }
+        };
+        const remover: WriterRemover = .{ .writers = &self.writers };
+        for (env.retired.items) |store| {
+            if (store.seq > self.done) {
+                env.retired.items[kept] = store;
+                kept += 1;
+            } else {
+                if (store.rdma_read_seq > 0) if (env.rdma_cfg) |rs| rs.wait_fn(rs.ctx, store.rdma_read_seq) catch {};
+                storage.MappedStorage.freeAlias(env.mapped_counters, env.stats, store, remover);
+            }
+        }
+        env.retired.shrinkRetainingCapacity(kept);
+        metal.commitResident();
+        env.take_back_fn();
+        if (commit_err) |e| return e;
+        if (failed) |e| return e;
+    }
+
+    pub fn waitRdmaForStore(self: *Scheduler, store: *const Store, env: ExecEnv) Error!void {
+        const rseq = @max(store.rdma_write_seq, store.rdma_read_seq);
+        if (rseq == 0) return;
+        const rs = env.rdma_cfg orelse return;
+        // When rdma_cb_stride > 1, flushPassForRdma may hold an uncommitted GPU->RDMA fence update in self.pass.
+        // Hand it over before blocking on the RDMA worker so wait_fn can observe completion.
+        if (self.pass) |open| {
+            self.pass = null;
+            try self.commitPass(open, env);
+            env.stats.handovers += 1;
+        }
+        try rs.wait_fn(rs.ctx, rseq);
+    }
+
+    /// `t`'s bytes for the host to read once the pass that last wrote them has run: a queued pass that only reads them
+    /// may still be running. Row-contiguous tensors only. A host write takes `hostBytes`.
+    pub fn hostRead(self: *Scheduler, t: *const Tensor, dry_on: bool, refusal: Refusal, env: ExecEnv) Error![]u8 {
+        // In a dry recording this is a wait (`mlx_array_eval`) and reads nothing.
+        if (!dry_on and (t.store.origin == .dry or t.store.dry_written))
+            return refusal.refusing("a host read of a store a dry recording made or wrote: reset the state it ran on", error.DryStore);
+        if (t.store.escaped) return refusal.refusing("a host read of an arena store its execution left alive", error.PlanEscape);
+        if (!t.rowContiguous()) return error.NotRowContiguous;
+        if (t.store.seq > self.done) {
+            if (self.pass != null and self.pass_writes.contains(t.store)) {
+                try self.waitFor(self.seq, env);
+            } else if (self.writers.get(t.store)) |w| {
+                if (w.seq > self.done) try self.waitFor(w.seq, env);
+            }
+        }
+        try self.waitRdmaForStore(t.store, env);
+        return (t.store.ptr + t.offset)[0..t.nbytes()];
+    }
+
+    /// Waits only until the submitted pass that last wrote `t` finishes on the GPU, leaving later submitted passes
+    /// in flight and skipping `evalPoint`.
+    pub fn waitWritten(self: *Scheduler, t: *const Tensor, env: ExecEnv) Error!void {
+        if (t.store.seq > self.done) {
+            if (self.pass != null and self.pass_writes.contains(t.store)) {
+                try self.waitFor(self.seq, env);
+            } else if (self.writers.get(t.store)) |w| {
+                if (w.seq > self.done) try self.waitFor(w.seq, env);
+            }
+        }
+        try self.waitRdmaForStore(t.store, env);
+    }
+
+    /// `t`'s bytes on the host once every pass that binds them has run, for the host to write. Row-contiguous tensors only.
+    pub fn hostBytes(self: *Scheduler, t: *const Tensor, dry_on: bool, refusal: Refusal, env: ExecEnv) Error![]u8 {
+        if (!t.rowContiguous()) return error.NotRowContiguous;
+        if (dry_on) {
+            if (t.store.origin != .dry or t.store.origin.dry == null)
+                return refusal.refusing("a host write in a dry recording into a tensor that is no host ask", error.DryHostWrite);
+            return (t.store.ptr + t.offset)[0..t.nbytes()];
+        }
+        // The host writes only what it filled: arena scratch is reused under the GPU's own order, which no host write follows.
+        if (t.store.origin == .arena and !t.store.origin.arena.host)
+            return refusal.refusing("a host write into an arena execution's scratch", error.TensorUnsupported);
+        if (t.store.escaped) return refusal.refusing("a host write into an arena store its execution left alive", error.PlanEscape);
+        if (t.store.seq > self.done) try self.waitFor(t.store.seq, env);
+        t.store.known_zero = false;
+        try self.waitRdmaForStore(t.store, env);
+        return (t.store.ptr + t.offset)[0..t.nbytes()];
+    }
+};
+
+test "a kernel profile names its top 40 kernels, and every kernel where the switch reads all" {
+    try std.testing.expectEqual(@as(usize, 40), KernelProfiler.profileTop(null));
+    try std.testing.expectEqual(@as(usize, 40), KernelProfiler.profileTop("1"));
+    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), KernelProfiler.profileTop("all"));
+}
+
+test "the double switch is off at 0, off or empty, names a kernel by its text, and refuses a number or other characters" {
+    for ([_]?[*:0]const u8{ null, "", "0", "off" }) |v| try std.testing.expectEqual(@as(?[]const u8, null), try KernelProfiler.doubleSwitch(v));
+    try std.testing.expectEqualStrings("exl3_k4_gemm", (try KernelProfiler.doubleSwitch("exl3_k4_gemm")).?);
+    try std.testing.expectEqualStrings("k4", (try KernelProfiler.doubleSwitch("k4")).?);
+    for ([_][*:0]const u8{ "1", "00", "gemm,rms", "rms ", "gemm*" }) |v| try std.testing.expectError(error.EnvUnparsed, KernelProfiler.doubleSwitch(v));
+}
+
+test "GPU time is the union of the command buffers' spans, and a short pause between two is idle time" {
+    const t = std.testing;
+    var sched: Scheduler = .{};
+    var stats: Stats = .{};
+    sched.noteGpuSpan(&stats, .{ 1.000, 1.002 }, 0);
+    sched.noteGpuSpan(&stats, .{ 1.003, 1.004 }, 2);
+    // A buffer that began before the last one ended adds only what runs past it.
+    sched.noteGpuSpan(&stats, .{ 1.0035, 1.005 }, 0);
+    try t.expectEqual(@as(u64, 4_000_000), (stats.gpu_busy_ns + 500) / 1000 * 1000);
+    try t.expectEqual(@as(u64, 1_000_000), (stats.gpu_gap_ns + 500) / 1000 * 1000);
+    try t.expectEqual(stats.gpu_gap_ns, stats.gpu_gap_phase[2]);
+    // The host between forwards is not the GPU waiting for a pass.
+    sched.noteGpuSpan(&stats, .{ 2.000, 2.001 }, 0);
+    try t.expectEqual(@as(u64, 1_000_000), (stats.gpu_gap_ns + 500) / 1000 * 1000);
+    // A buffer Metal has not timed yet says nothing, and neither does the pause after it.
+    sched.noteGpuSpan(&stats, .{ 0, 0 }, 0);
+    sched.noteGpuSpan(&stats, .{ 2.002, 2.003 }, 0);
+    try t.expectEqual(@as(u64, 1), stats.gpu_untimed);
+    try t.expectEqual(@as(u64, 1_000_000), (stats.gpu_gap_ns + 500) / 1000 * 1000);
+    try t.expectEqual(@as(u64, 6_000_000), (stats.gpu_busy_ns + 500) / 1000 * 1000);
+}
+
+test "GPU time taken is what ran since the last take" {
+    const t = std.testing;
+    var sched: Scheduler = .{};
+    var stats: Stats = .{};
+    sched.noteGpuSpan(&stats, .{ 1.000, 1.002 }, 0);
+    sched.noteGpuSpan(&stats, .{ 1.003, 1.004 }, 0);
+    const first = sched.takeGpuTime(&stats);
+    try t.expectEqual(@as(u64, 3_000_000), (first[0] + 500) / 1000 * 1000);
+    try t.expectEqual(@as(u64, 1_000_000), (first[1] + 500) / 1000 * 1000);
+    try t.expectEqual([2]u64{ 0, 0 }, sched.takeGpuTime(&stats));
+    sched.noteGpuSpan(&stats, .{ 1.006, 1.007 }, 0);
+    const second = sched.takeGpuTime(&stats);
+    try t.expectEqual(@as(u64, 1_000_000), (second[0] + 500) / 1000 * 1000);
+    try t.expectEqual(@as(u64, 2_000_000), (second[1] + 500) / 1000 * 1000);
+}

@@ -1,0 +1,813 @@
+//! Cooler D97 static arena execution: shared wide arena and per-model narrow arenas,
+//! address-ordered first-fit scratch placement, multi-replica host ring, mapped tail lease
+//! binding/transfer, execution suspend/resume state, and test guard-canary checks.
+//!
+//! Strictly acyclic leaf under `src/tensor/`: imports only `plan/plan_region.zig`, `storage.zig`,
+//! and `pass.zig` inside `src/tensor/` and never imports `core.zig`, `route.zig`, `pool.zig`,
+//! `ops.zig`, `kernel.zig`, `matmul.zig`, `stock.zig`, `plan/plan_api.zig`, or architecture folders.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const metal = @import("../metal.zig");
+const fill_marks = @import("../fill_marks.zig");
+const plan_region = @import("plan/plan_region.zig");
+const storage = @import("storage.zig");
+const pass_mod = @import("pass.zig");
+
+const ArenaHandle = storage.ArenaHandle;
+const Error = storage.Error;
+const Range = storage.Range;
+const Refusal = storage.Refusal;
+const Stats = storage.Stats;
+const Store = storage.Store;
+const Tensor = storage.Tensor;
+const gpa = storage.gpa;
+const ExecEnv = pass_mod.ExecEnv;
+const RdmaState = pass_mod.RdmaState;
+const RdmaSync = pass_mod.RdmaSync;
+const Scheduler = pass_mod.Scheduler;
+
+/// The host ring's replicas: narrow executions bump persistently within the active replica and flip to the next
+/// replica on overflow (wide executions flip per execution), so host writes wait only when wrapping onto a replica
+/// whose prior GPU/RDMA work is still in flight.
+pub const ring_replicas = 2;
+comptime {
+    std.debug.assert(ring_replicas <= 8);
+}
+
+pub const ExecutionKind = enum { narrow, wide };
+
+pub const WideRefusal = struct { asked: u64, room: u64, host: bool };
+
+/// The engine's arena, `[host ring x replicas | scratch]`, shared by planned models (wide) or dedicated per model
+/// (`NarrowArena`): executions never overlap on the same arena.
+pub const Arena = struct {
+    buffer: metal.Buffer,
+    base: [*]u8,
+    layout: plan_region.Layout,
+    /// Per replica of the host ring, the last pass of the execution that filled it last.
+    ring_seq: [ring_replicas]u64 = @splat(0),
+    /// Per replica of the host ring, the highest RDMA sequence submitted during the execution that filled it last.
+    ring_rdma_seq: [ring_replicas]u64 = @splat(0),
+    /// Highest unwaited RDMA source sequence from a previous execution's scratch before `region.fit` reset.
+    scratch_rdma_seq: u64 = 0,
+    /// Active host-ring replica and persistent bump cursor across narrow executions.
+    host_replica: u32 = 0,
+    host_top: u64 = 0,
+    /// Completed or started arena executions.
+    executions: u64 = 0,
+    /// The arena stores alive now, each at its `live_at`: one alive when its execution ends escaped.
+    live: std.ArrayList(*Store) = .empty,
+    /// Escaped stores not yet dropped: the arena may not go under them.
+    escaped: u32 = 0,
+    spare: std.ArrayList(*Store) = .empty,
+    /// The planned loads that hold it (`arenaFor`): it goes with the last one's `arenaRelease`.
+    holders: u32 = 0,
+    /// Non-null when `layout.keep != null`: `base` is an `mmap` mapping of `mapped.len` bytes wrapped via `dev.wrap`.
+    mapped: ?[]align(std.heap.page_size_max) u8 = null,
+    /// True while a borrower (e.g. `expert_stream.Engine`) has aliased slabs over the tail past `layout.keep`.
+    tail_bound: bool = false,
+    /// True while the tail past `layout.keep` is leased from its borrower for GPU use.
+    tail_leased: bool = false,
+    /// Highest pass sequence that bound bytes reaching into `[h * replicas + keep ..)`: waited before returning lease.
+    tail_end_seq: u64 = 0,
+
+    pub fn asHandle(self: *Arena) *ArenaHandle {
+        return @ptrCast(self);
+    }
+
+    pub fn fromHandle(h: *ArenaHandle) *Arena {
+        return @ptrCast(@alignCast(h));
+    }
+};
+
+/// A per-model narrow arena (`[narrow_host_ring x ring_replicas | narrow_scratch]`) with its own Metal buffer,
+/// live-store list, host-ring replica fence tracking, and execution counter. Isolates hosted narrow executions
+/// while another model is suspended mid-wide or mid-narrow.
+pub const NarrowArena = Arena;
+
+/// An execution's placement in the arena: scratch from the scratch region by address-ordered first fit, and
+/// host-filled asks sequentially in the host ring's replica. A reused place goes above prior dispatches on it.
+pub const Region = struct {
+    fit: plan_region.Fit = .{},
+    /// Host bytes asked by this execution since its start or last `evalPoint` (enforces single-execution `WideFull`).
+    host_asked: u64 = 0,
+    begin: u64 = 0,
+    /// Bitmask of host-ring replicas written during this execution (`1 << replica`); 0 means zero host asks.
+    host_replicas_used: u8 = 0,
+};
+
+/// Arena portion of a suspended execution context, stored inside `core.SavedExecution`.
+pub const SavedArena = struct {
+    region: Region,
+    active_arena: *Arena,
+};
+
+/// Updates `tail_end_seq` when a pass binds an arena tensor reaching into the mapped tail past `Layout.keep`,
+/// and returns its host address range for `pass_mapped` fill-mark checking when the arena is mmap-backed.
+pub fn noteBindTail(t: *const Tensor, seq: u64) ?Range {
+    if (t.store.origin != .arena) return null;
+    const ar = Arena.fromHandle(t.store.origin.arena.owner);
+    if (ar.layout.keep) |keep| {
+        const tail_off = ar.layout.h * ar.layout.replicas + keep;
+        const start = t.store.at + t.offset;
+        const end = start + t.reach();
+        if (end > tail_off) {
+            ar.tail_end_seq = @max(ar.tail_end_seq, seq);
+            if (ar.mapped != null) return .{ .ptr = @intFromPtr(t.store.ptr) + t.offset, .len = t.reach() };
+        }
+    }
+    return null;
+}
+
+/// TEST-ONLY guard-canary tracker for arena scratch overruns (`core.arena_check`).
+pub const GuardCheck = struct {
+    pub const canary: u8 = 0xA5;
+
+    /// A guard's bytes in `ar`, and its store while that is alive.
+    pub const Guard = struct { ar: *const Arena, lo: u64, hi: u64, store: ?*const Store };
+
+    guards: std.ArrayList(Guard) = .empty,
+
+    pub fn handOut(
+        self: *GuardCheck,
+        byte: ?u8,
+        hits: *u64,
+        skipped: *u64,
+        sched: *Scheduler,
+        env: ExecEnv,
+        ar: *Arena,
+        store: *const Store,
+        place_bytes: u64,
+        after: u64,
+    ) Error!void {
+        const b = byte orelse return;
+        const lo = store.at;
+        const hi = lo + place_bytes;
+        // An op may ask for scratch with its pass open: only passes already handed over are waited for, never that one,
+        // so a place whose last tenant ran in the open pass goes unpoisoned. A mark at level 0 names no dispatch at all.
+        const ran = after >> 32 < sched.seq or @as(u32, @truncate(after)) == 0;
+        if (ran and sched.flying.items.len > 0) try sched.waitFor(sched.seq - 1, env);
+        const pending_rdma = @max(sched.rdma.rdma_pending_src_rdma_seq, ar.scratch_rdma_seq);
+        if (ran and pending_rdma > 0) if (env.rdma_cfg) |rs| try rs.wait_fn(rs.ctx, pending_rdma);
+        var i: usize = 0;
+        while (i < self.guards.items.len) {
+            const g = self.guards.items[i];
+            if (g.ar == ar and g.store == null and g.lo < hi and lo < g.hi) {
+                if (ran) check(ar, g, hits);
+                _ = self.guards.swapRemove(i);
+            } else i += 1;
+        }
+        if (!ran) {
+            skipped.* += 1;
+            return;
+        }
+        @memset(ar.base[lo..][0..store.len], b);
+        @memset(ar.base[lo + store.len .. hi], canary);
+        self.guards.append(gpa, .{ .ar = ar, .lo = lo + store.len, .hi = hi, .store = store }) catch return error.OutOfMemory;
+    }
+
+    fn check(ar: *const Arena, g: Guard, hits: *u64) void {
+        for (ar.base[g.lo..g.hi]) |c| if (c != canary) {
+            hits.* += 1;
+            return;
+        };
+    }
+
+    pub fn died(self: *GuardCheck, store: *const Store) void {
+        for (self.guards.items) |*g| if (g.store == store) {
+            g.store = null;
+        };
+    }
+
+    pub fn purge(self: *GuardCheck, ar: *const Arena) void {
+        var i: usize = 0;
+        while (i < self.guards.items.len) {
+            if (self.guards.items[i].ar == ar) {
+                _ = self.guards.swapRemove(i);
+            } else i += 1;
+        }
+    }
+
+    pub fn ended(self: *GuardCheck, byte: ?u8, hits: *u64, sched: *Scheduler, env: ExecEnv, ar: *const Arena) void {
+        if (byte == null) {
+            self.purge(ar);
+            return;
+        }
+        sched.syncState(env) catch {};
+        var i: usize = 0;
+        while (i < self.guards.items.len) {
+            const g = self.guards.items[i];
+            if (g.ar == ar) {
+                check(ar, g, hits);
+                _ = self.guards.swapRemove(i);
+            } else i += 1;
+        }
+    }
+};
+
+/// Owns the shared wide arena, live region placement, suspension state, and cross-thread arena byte counters.
+pub const Manager = struct {
+    arena: ?Arena = null,
+    wide_arena_bytes: u64 = 0,
+    narrow_arena_bytes: u64 = 0,
+    arena_total: std.atomic.Value(u64) = .init(0),
+    wide_arena_total: std.atomic.Value(u64) = .init(0),
+    narrow_arena_total: std.atomic.Value(u64) = .init(0),
+    region: Region = .{},
+    /// Secondary region scratchpad swapped into `region` while an outer execution is suspended so hosted narrow
+    /// executions keep a completely disjoint `Fit.gaps` buffer with zero steady-state heap allocation.
+    hosted_region: Region = .{},
+    /// The arena serving the currently active narrow or wide execution (either `&arena.?` or a per-model `NarrowArena`).
+    active_arena: ?*Arena = null,
+    /// The suspended execution's arena (used to reject re-entering it while suspended).
+    suspended_arena: ?*Arena = null,
+    suspended_depth: u32 = 0,
+
+    fn publishTotals(self: *Manager) void {
+        self.wide_arena_total.store(self.wide_arena_bytes, .monotonic);
+        self.narrow_arena_total.store(self.narrow_arena_bytes, .monotonic);
+        self.arena_total.store(self.wide_arena_bytes + self.narrow_arena_bytes, .monotonic);
+    }
+
+    pub fn resetRdmaSeqs(self: *Manager) void {
+        if (self.arena) |*ar| {
+            ar.ring_rdma_seq = @splat(0);
+            ar.scratch_rdma_seq = 0;
+        }
+    }
+
+    pub fn arenaTotal(self: *const Manager) u64 {
+        return self.arena_total.load(.monotonic);
+    }
+
+    pub fn wideArenaTotal(self: *const Manager) u64 {
+        return self.wide_arena_total.load(.monotonic);
+    }
+
+    pub fn narrowArenaTotal(self: *const Manager) u64 {
+        return self.narrow_arena_total.load(.monotonic);
+    }
+
+    pub fn arenaLayout(self: *const Manager) ?plan_region.Layout {
+        return if (self.arena) |ar| ar.layout else null;
+    }
+
+    pub fn narrowArenaBytes(na: *const NarrowArena) u64 {
+        return na.buffer.allocatedSize();
+    }
+
+    pub fn narrowArenaLayout(na: *const NarrowArena) plan_region.Layout {
+        return na.layout;
+    }
+
+    pub fn isSuspended(self: *const Manager) bool {
+        return self.suspended_depth > 0;
+    }
+
+    /// Allocates a dedicated per-model narrow arena (`[narrow_host_ring x ring_replicas | narrow_scratch]`).
+    pub fn narrowArenaCreate(
+        self: *Manager,
+        layout: plan_region.Layout,
+        session_active: bool,
+        dev: *const metal.Device,
+        refusal: Refusal,
+    ) Error!*NarrowArena {
+        if (self.suspended_depth > 0) return refusal.refusing("a narrow arena made while an execution is suspended", error.TensorUnsupported);
+        if (session_active) return refusal.refusing("a narrow arena made inside a recording or an execution", error.TensorUnsupported);
+        if (layout.replicas != ring_replicas) return refusal.refusing("a narrow arena of another number of ring replicas than the engine's", error.TensorUnsupported);
+        if (layout.keep != null) return refusal.refusing("a per-model narrow arena does not support a mapped tail lease", error.TensorUnsupported);
+        const na = gpa.create(NarrowArena) catch return error.OutOfMemory;
+        errdefer gpa.destroy(na);
+        const buffer = try dev.allocArena(layout.arenaBytes());
+        na.* = .{ .buffer = buffer, .base = buffer.bytes().ptr, .layout = layout, .holders = 1 };
+        self.narrow_arena_bytes += buffer.allocatedSize();
+        self.publishTotals();
+        return na;
+    }
+
+    /// Destroys a per-model narrow arena once none of its stores is alive, returning its exact bytes from `arenaTotal()`.
+    pub fn narrowArenaDestroy(
+        self: *Manager,
+        na: *NarrowArena,
+        sched: *Scheduler,
+        env: ExecEnv,
+        guards: *GuardCheck,
+        refusal: Refusal,
+    ) Error!void {
+        if (self.suspended_depth > 0) return refusal.refusing("a narrow arena dropped while an execution is suspended", error.TensorUnsupported);
+        if (self.active_arena == na) return refusal.refusing("a narrow arena dropped inside its execution", error.TensorUnsupported);
+        if (na.live.items.len > 0 or na.escaped > 0) return refusal.refusing("a narrow arena dropped while a store of it is alive", error.TensorUnsupported);
+        sched.syncState(env) catch {};
+        if (comptime builtin.is_test) guards.purge(na);
+        const bytes = na.buffer.allocatedSize();
+        na.buffer.release();
+        metal.commitResident();
+        for (na.spare.items) |store| gpa.destroy(store);
+        na.spare.deinit(gpa);
+        na.live.deinit(gpa);
+        gpa.destroy(na);
+        self.narrow_arena_bytes -= bytes;
+        self.publishTotals();
+    }
+
+    /// Makes the shared wide arena `layout` asks for, or keeps the one held where it holds each part at least as large.
+    pub fn arenaFor(
+        self: *Manager,
+        layout: plan_region.Layout,
+        session_active: bool,
+        arena_active: bool,
+        sched: *Scheduler,
+        env: ExecEnv,
+        guards: *GuardCheck,
+        refusal: Refusal,
+    ) Error!void {
+        if (self.suspended_depth > 0) return refusal.refusing("an arena made while an execution is suspended", error.TensorUnsupported);
+        if (session_active) return refusal.refusing("an arena made inside a recording or an execution", error.TensorUnsupported);
+        if (layout.replicas != ring_replicas) return refusal.refusing("an arena of another number of ring replicas than the engine's", error.TensorUnsupported);
+        var want = layout;
+        var holders: u32 = 1;
+        if (self.arena) |*ar| {
+            if (ar.layout.alignment != layout.alignment or ar.layout.guard != layout.guard)
+                return refusal.refusing("an arena of another alignment, lease, or guard than the one held", error.TensorUnsupported);
+            if (ar.layout.keep != layout.keep) {
+                // An unaliased second model that fits inside an already-mounted tail-aliased wide arena shares it
+                // without reallocating; `arena_host.shared_tail_owner` guards the tail lease around its wide forwards.
+                if (layout.keep == null and ar.layout.keep != null and layout.g <= ar.layout.g and layout.h <= ar.layout.h) {
+                    ar.holders += 1;
+                    return;
+                }
+                return refusal.refusing("an arena of another alignment, lease, or guard than the one held", error.TensorUnsupported);
+            }
+            if (layout.g <= ar.layout.g and layout.h <= ar.layout.h) {
+                ar.holders += 1;
+                return;
+            }
+            try self.arenaDroppable(ar, arena_active, refusal);
+            want.g = @max(want.g, ar.layout.g);
+            want.h = @max(want.h, ar.layout.h);
+            holders += ar.holders;
+        }
+        const buffer, const mapped_slice = try allocArenaBuffer(env.dev, want, refusal);
+        errdefer {
+            buffer.release();
+            metal.commitResident();
+            if (mapped_slice) |m| std.posix.munmap(m);
+        }
+        if (self.arena != null) self.arenaDrop(sched, env, guards);
+        self.arena = .{ .buffer = buffer, .base = buffer.bytes().ptr, .mapped = mapped_slice, .layout = want, .holders = holders };
+        self.wide_arena_bytes = buffer.allocatedSize();
+        self.publishTotals();
+    }
+
+    fn allocArenaBuffer(dev: *const metal.Device, want: plan_region.Layout, refusal: Refusal) Error!struct { metal.Buffer, ?[]align(std.heap.page_size_max) u8 } {
+        const keep = want.keep orelse return .{ try dev.allocArena(want.arenaBytes()), null };
+        const page: u64 = @max(std.heap.pageSize(), std.heap.page_size_max);
+        const tail_off = want.h * want.replicas + keep;
+        if (keep > want.g or tail_off % page != 0)
+            return refusal.refusing("an arena whose tail is not page-aligned inside the scratch region", error.TensorUnsupported);
+        const mapped_len = std.mem.alignForward(usize, @max(want.arenaBytes(), 1), page);
+        const mapped = std.posix.mmap(null, mapped_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return error.OutOfMemory;
+        errdefer std.posix.munmap(mapped);
+        const aligned: []align(std.heap.page_size_max) u8 = @alignCast(mapped);
+        const buffer = try dev.wrap(aligned.ptr, aligned.len);
+        return .{ buffer, aligned };
+    }
+
+    /// A planned load lets go of the arena: it goes with the last holder, when none of its stores is alive.
+    pub fn arenaRelease(
+        self: *Manager,
+        arena_active: bool,
+        sched: *Scheduler,
+        env: ExecEnv,
+        guards: *GuardCheck,
+        refusal: Refusal,
+    ) Error!void {
+        if (self.suspended_depth > 0) return refusal.refusing("the arena released while an execution is suspended", error.TensorUnsupported);
+        const ar = &(self.arena orelse return);
+        if (ar.holders > 1) {
+            ar.holders -= 1;
+            return;
+        }
+        try self.arenaDroppable(ar, arena_active, refusal);
+        self.arenaDrop(sched, env, guards);
+    }
+
+    fn arenaDroppable(self: *const Manager, ar: *const Arena, arena_active: bool, refusal: Refusal) Error!void {
+        if (self.suspended_depth > 0) return refusal.refusing("the arena dropped while an execution is suspended", error.TensorUnsupported);
+        if (arena_active and self.active_arena == ar) return refusal.refusing("the arena dropped inside an execution", error.TensorUnsupported);
+        if (ar.tail_bound) return refusal.refusing("the arena dropped while its tail is bound by a borrower", error.TensorUnsupported);
+        if (ar.tail_leased) return refusal.refusing("the arena dropped while its tail lease is held", error.TensorUnsupported);
+        if (ar.live.items.len > 0 or ar.escaped > 0) return refusal.refusing("the arena dropped while a store of it is alive", error.TensorUnsupported);
+    }
+
+    fn arenaDrop(self: *Manager, sched: *Scheduler, env: ExecEnv, guards: *GuardCheck) void {
+        const ar = &self.arena.?;
+        // The passes that bind it run before it goes; a pass that failed still ran.
+        sched.syncState(env) catch {};
+        if (comptime builtin.is_test) guards.purge(ar);
+        ar.buffer.release();
+        metal.commitResident();
+        if (ar.mapped) |m| std.posix.munmap(m);
+        for (ar.spare.items) |store| gpa.destroy(store);
+        ar.spare.deinit(gpa);
+        ar.live.deinit(gpa);
+        self.arena = null;
+        self.wide_arena_bytes = 0;
+        self.publishTotals();
+    }
+
+    /// The page-aligned tail past `Layout.keep` in a mapped arena, ready to alias as `PageSlab`s; null without a kept tail.
+    pub fn arenaTail(self: *const Manager) ?[]align(std.heap.page_size_max) u8 {
+        const ar = &(self.arena orelse return null);
+        const keep = ar.layout.keep orelse return null;
+        const mapped = ar.mapped orelse return null;
+        const tail_off: usize = @intCast(ar.layout.h * ar.layout.replicas + keep);
+        return @alignCast(mapped[tail_off..]);
+    }
+
+    /// Claims exclusive ownership of the mapped arena tail for aliasing (`expert_stream.installAliasedLayers`).
+    pub fn arenaBindTail(self: *Manager, refusal: Refusal) Error![]align(std.heap.page_size_max) u8 {
+        if (self.suspended_depth > 0) return refusal.refusing("arena tail bound while an execution is suspended", error.TensorUnsupported);
+        const ar = &(self.arena orelse return refusal.refusing("no arena held to bind its tail", error.TensorUnsupported));
+        if (ar.tail_bound) return refusal.refusing("the arena tail is already bound by another borrower", error.TensorUnsupported);
+        const tail = self.arenaTail() orelse return refusal.refusing("the arena has no mapped tail to bind", error.TensorUnsupported);
+        ar.tail_bound = true;
+        return tail;
+    }
+
+    /// Releases the borrower's claim on the mapped arena tail after all aliased slabs have been destroyed.
+    pub fn arenaUnbindTail(self: *Manager) void {
+        std.debug.assert(self.suspended_depth == 0);
+        const ar = &(self.arena orelse return);
+        ar.tail_bound = false;
+        if (!ar.tail_leased) ar.layout.keep = null;
+    }
+
+    /// True while the tail past `Layout.keep` is leased from its borrower for GPU use.
+    pub fn arenaLeaseHeld(self: *const Manager) bool {
+        const ar = &(self.arena orelse return false);
+        return ar.tail_leased;
+    }
+
+    /// Leases the arena's tail past `Layout.keep` to the GPU after its borrower drains its aliased slabs.
+    pub fn arenaTakeLease(self: *Manager, arena_active: bool, refusal: Refusal) Error!void {
+        if (self.suspended_depth > 0) return refusal.refusing("a tail lease taken while an execution is suspended", error.TensorUnsupported);
+        const ar = &(self.arena orelse return refusal.refusing("a tail lease without an arena", error.TensorUnsupported));
+        if (ar.layout.keep == null or ar.mapped == null)
+            return refusal.refusing("a tail lease on an arena without Layout.keep", error.TensorUnsupported);
+        if (arena_active)
+            return refusal.refusing("a tail lease taken inside an execution", error.TensorUnsupported);
+        if (ar.tail_leased) return;
+        if (self.arenaTail()) |tail| {
+            if (fill_marks.live.load(.acquire) != 0 and fill_marks.snapshot().met(@intFromPtr(tail.ptr), tail.len) != null)
+                return error.ReadsFillingSlab;
+        }
+        ar.tail_leased = true;
+    }
+
+    /// Waits for any pass touching the arena's tail to complete and returns the tail lease to the borrower.
+    pub fn arenaReturnLease(self: *Manager, arena_active: bool, sched: *Scheduler, env: ExecEnv, refusal: Refusal) Error!void {
+        if (self.suspended_depth > 0) return refusal.refusing("a tail lease returned while an execution is suspended", error.TensorUnsupported);
+        const ar = &(self.arena orelse return);
+        if (!ar.tail_leased) return;
+        if (arena_active)
+            return refusal.refusing("a tail lease returned inside an execution", error.TensorUnsupported);
+        const tail_off = ar.layout.h * ar.layout.replicas + (ar.layout.keep orelse ar.layout.g);
+        for (ar.live.items) |store| {
+            if (store.at + store.len > tail_off)
+                return refusal.refusing("a tail lease returned while a store in the tail is alive", error.TensorUnsupported);
+        }
+        if (sched.pass != null and ar.tail_end_seq >= sched.seq) try sched.submit(env);
+        if (ar.tail_end_seq > sched.done) sched.waitFor(ar.tail_end_seq, env) catch |e| {
+            if (ar.tail_end_seq <= sched.done) ar.tail_leased = false;
+            return e;
+        };
+        ar.tail_leased = false;
+    }
+
+    /// Swaps out live region state for execution suspension (preconditions already verified by caller).
+    pub fn suspendState(self: *Manager, ar: *Arena) SavedArena {
+        const saved: SavedArena = .{ .region = self.region, .active_arena = ar };
+        self.region = self.hosted_region;
+        self.hosted_region = .{};
+        self.suspended_arena = ar;
+        self.active_arena = null;
+        self.suspended_depth = 1;
+        return saved;
+    }
+
+    /// Restores arena state after a suspended execution resumes.
+    pub fn resumeState(self: *Manager, saved: SavedArena) void {
+        std.debug.assert(self.suspended_depth == 1);
+        std.debug.assert(self.active_arena == null);
+        std.debug.assert(self.suspended_arena == saved.active_arena);
+        self.hosted_region = self.region;
+        self.region = saved.region;
+        self.active_arena = saved.active_arena;
+        self.suspended_arena = null;
+        self.suspended_depth = 0;
+    }
+
+    pub fn resetSuspendedForTest(self: *Manager) void {
+        self.suspended_depth = 0;
+        self.suspended_arena = null;
+        self.active_arena = null;
+        self.region.fit.gaps.clearRetainingCapacity();
+        self.hosted_region.fit.gaps.clearRetainingCapacity();
+    }
+
+    pub fn beginRegion(
+        self: *Manager,
+        kind: ExecutionKind,
+        target: ?*NarrowArena,
+        session_active: bool,
+        into_armed: bool,
+        sched: *Scheduler,
+        rdma_cfg: ?RdmaSync,
+        stats: *Stats,
+        refused_wide: *?WideRefusal,
+        refusal: Refusal,
+    ) Error!void {
+        if (session_active) return refusal.refusing("an execution begun inside a recording or another execution", error.TensorUnsupported);
+        if (into_armed) return refusal.refusing("an execution begun with an `into` armed", error.TensorUnsupported);
+        if (self.suspended_depth > 0) {
+            if (kind == .wide) return refusal.refusing("a wide execution while another execution is suspended", error.TensorUnsupported);
+            const na = target orelse return refusal.refusing("a narrow execution without a dedicated NarrowArena while suspended", error.TensorUnsupported);
+            if (na == self.suspended_arena) return refusal.refusing("re-entering the suspended arena", error.TensorUnsupported);
+        }
+        const ar: *Arena = if (target) |na| na else &(self.arena orelse return refusal.refusing("an execution with no arena made", error.TensorUnsupported));
+        self.region.fit.gaps.clearRetainingCapacity();
+        self.region.fit.top = 0;
+        self.region.fit.top_mark = 0;
+        self.region.fit.top_mark_lo = 0;
+        self.region.fit.top_mark_hi = 0;
+        self.region.fit.cold_lo = std.math.maxInt(u64);
+        self.region.fit.recycle_lo = 0;
+        self.region.fit.untouch_lo = std.math.maxInt(u64);
+        self.region.fit.high = 0;
+        self.region.host_asked = 0;
+        self.region.begin = sched.markNow();
+        self.region.host_replicas_used = 0;
+        ar.executions += 1;
+        if (ar.scratch_rdma_seq > sched.rdma.gpu_waited_rdma) {
+            sched.rdma.pass_wait_rdma = @max(sched.rdma.pass_wait_rdma, ar.scratch_rdma_seq);
+        }
+        if (sched.rdma.rdma_pending_src_rdma_seq > sched.rdma.gpu_waited_rdma) {
+            sched.rdma.pass_wait_rdma = @max(sched.rdma.pass_wait_rdma, sched.rdma.rdma_pending_src_rdma_seq);
+        }
+        if (ar.escaped == 0 and ar.host_top > 0) {
+            if (kind == .wide) {
+                ar.host_replica = (ar.host_replica + 1) % ar.layout.replicas;
+                ar.host_top = 0;
+            } else if (ar.ring_seq[ar.host_replica] <= sched.done and (ar.ring_rdma_seq[ar.host_replica] == 0 or rdma_cfg == null or ar.ring_rdma_seq[ar.host_replica] <= RdmaState.doneCached(rdma_cfg))) {
+                ar.host_top = 0;
+            }
+        }
+        refused_wide.* = null;
+        self.active_arena = ar;
+        if (kind == .narrow) stats.executions += 1 else stats.wide_executions += 1;
+    }
+
+    pub fn endRegion(
+        self: *Manager,
+        was_wide: bool,
+        sched: *Scheduler,
+        env: ExecEnv,
+        guards: *GuardCheck,
+        guard_byte: ?u8,
+        guard_hits: *u64,
+        refusal: Refusal,
+    ) Error!void {
+        const ar = self.active_arena.?;
+        const alive = ar.live.items.len;
+        self.leaveRegion(ar, was_wide, sched, env, guards, guard_byte, guard_hits);
+        if (alive > 0) return refusal.refusing("an execution ended with a store of it still alive", error.PlanEscape);
+    }
+
+    pub fn abortRegion(
+        self: *Manager,
+        was_wide: bool,
+        sched: *Scheduler,
+        env: ExecEnv,
+        guards: *GuardCheck,
+        guard_byte: ?u8,
+        guard_hits: *u64,
+    ) bool {
+        const ar = self.active_arena orelse return false;
+        self.leaveRegion(ar, was_wide, sched, env, guards, guard_byte, guard_hits);
+        return true;
+    }
+
+    fn leaveRegion(
+        self: *Manager,
+        ar: *Arena,
+        was_wide: bool,
+        sched: *Scheduler,
+        env: ExecEnv,
+        guards: *GuardCheck,
+        guard_byte: ?u8,
+        guard_hits: *u64,
+    ) void {
+        if (comptime builtin.is_test) guards.ended(guard_byte, guard_hits, sched, env, ar);
+        if (was_wide) {
+            const high = self.region.fit.high;
+            env.stats.wide_high = @max(env.stats.wide_high, high);
+            env.stats.wide_last_high = high;
+        }
+        if (self.region.host_replicas_used != 0) {
+            const end_seq = if (sched.pass != null) sched.seq else sched.seq - 1;
+            for (0..ar.layout.replicas) |rep| {
+                if ((self.region.host_replicas_used & (@as(u8, 1) << @intCast(rep))) != 0) {
+                    ar.ring_seq[rep] = @max(ar.ring_seq[rep], end_seq);
+                    ar.ring_rdma_seq[rep] = @max(ar.ring_rdma_seq[rep], sched.rdma.rdma_seq_submitted);
+                }
+            }
+        }
+        if (sched.rdma.rdma_pending_src_rdma_seq > sched.rdma.gpu_waited_rdma) {
+            ar.scratch_rdma_seq = @max(ar.scratch_rdma_seq, sched.rdma.rdma_pending_src_rdma_seq);
+        }
+        for (ar.live.items) |store| store.escaped = true;
+        ar.escaped += @intCast(ar.live.items.len);
+        ar.live.clearRetainingCapacity();
+        self.active_arena = null;
+    }
+
+    pub fn arenaStore(
+        self: *Manager,
+        len: usize,
+        for_host: bool,
+        narrow_mode: bool,
+        sched: *Scheduler,
+        env: ExecEnv,
+        guards: *GuardCheck,
+        guard_byte: ?u8,
+        guard_hits: *u64,
+        guard_skipped: *u64,
+        refused_wide: *?WideRefusal,
+        refusal: Refusal,
+    ) Error!*Store {
+        const ar = self.active_arena.?;
+        const aligned = std.mem.alignForward(u64, @max(len, 1), ar.layout.alignment);
+        const place_len = if (for_host) aligned else aligned + (if (comptime builtin.is_test) ar.layout.guard else 0);
+        var at: u64 = undefined;
+        var after: u64 = self.region.begin;
+        var gap_mark: u64 = 0;
+        if (for_host) {
+            if (self.region.host_asked + place_len > ar.layout.h) {
+                if (refused_wide.* == null) refused_wide.* = .{ .asked = self.region.host_asked + place_len, .room = ar.layout.h, .host = true };
+                return refusal.refusing("an execution's host asks past the region the load holds", error.WideFull);
+            }
+            if (ar.host_top + place_len > ar.layout.h) {
+                const cur_rep = ar.host_replica;
+                if ((self.region.host_replicas_used & (@as(u8, 1) << @intCast(cur_rep))) != 0) {
+                    ar.ring_seq[cur_rep] = @max(ar.ring_seq[cur_rep], if (sched.pass != null) sched.seq else sched.seq - 1);
+                    ar.ring_rdma_seq[cur_rep] = @max(ar.ring_rdma_seq[cur_rep], sched.rdma.rdma_seq_submitted);
+                }
+                const next_rep: u32 = (cur_rep + 1) % ar.layout.replicas;
+                const next_base = next_rep * ar.layout.h;
+                var next_top: u64 = 0;
+                for (ar.live.items) |live_store| switch (live_store.origin) {
+                    .arena => |a| if (a.host and a.at >= next_base and a.at < next_base + ar.layout.h) {
+                        next_top = @max(next_top, a.at - next_base + a.len);
+                    },
+                    else => {},
+                };
+                if (next_top + place_len > ar.layout.h) {
+                    if (refused_wide.* == null) refused_wide.* = .{ .asked = next_top + place_len, .room = ar.layout.h, .host = true };
+                    return refusal.refusing("an execution's host asks past the region the load holds", error.WideFull);
+                }
+                const seq = ar.ring_seq[next_rep];
+                if (seq > sched.done) try sched.waitFor(seq, env);
+                const rseq = ar.ring_rdma_seq[next_rep];
+                if (rseq > 0) if (env.rdma_cfg) |rs| try rs.wait_fn(rs.ctx, rseq);
+                ar.host_replica = next_rep;
+                ar.host_top = next_top;
+            } else if (ar.host_top == 0 and (self.region.host_replicas_used & (@as(u8, 1) << @intCast(ar.host_replica))) == 0) {
+                const seq = ar.ring_seq[ar.host_replica];
+                if (seq > sched.done) try sched.waitFor(seq, env);
+                const rseq = ar.ring_rdma_seq[ar.host_replica];
+                if (rseq > 0) if (env.rdma_cfg) |rs| try rs.wait_fn(rs.ctx, rseq);
+            }
+            at = ar.host_replica * ar.layout.h + ar.host_top;
+        } else {
+            const cap = if (ar.tail_leased) ar.layout.g else (ar.layout.keep orelse ar.layout.g);
+            const band_limit = std.mem.alignBackward(u64, cap / 8, ar.layout.alignment);
+            const small_limit = @min(@as(u64, 4 << 20), band_limit);
+            const prev_high = self.region.fit.high;
+            const prev_top_mark = self.region.fit.top_mark;
+            const prev_top_mark_lo = self.region.fit.top_mark_lo;
+            const prev_top_mark_hi = self.region.fit.top_mark_hi;
+            const prev_cold_lo = self.region.fit.cold_lo;
+            const prev_recycle_lo = self.region.fit.recycle_lo;
+            const prev_untouch_lo = self.region.fit.untouch_lo;
+            const got = if (narrow_mode)
+                (self.region.fit.takePreferColdBand(gpa, place_len, (sched.seq << 32) | 1, cap, small_limit, band_limit) catch return error.OutOfMemory)
+            else
+                self.region.fit.take(place_len);
+            if (got.at + place_len > cap) {
+                self.region.fit.give(gpa, got.at, got.at + place_len, got.mark) catch {};
+                self.region.fit.high = prev_high;
+                self.region.fit.top_mark = prev_top_mark;
+                self.region.fit.top_mark_lo = prev_top_mark_lo;
+                self.region.fit.top_mark_hi = prev_top_mark_hi;
+                self.region.fit.cold_lo = prev_cold_lo;
+                self.region.fit.recycle_lo = prev_recycle_lo;
+                self.region.fit.untouch_lo = prev_untouch_lo;
+                if (!ar.tail_leased and ar.layout.keep != null and got.at + place_len <= ar.layout.g)
+                    return refusal.refusing("an execution's scratch past Layout.keep without the tail lease", error.PlanNeedsLease);
+                if (refused_wide.* == null) refused_wide.* = .{ .asked = got.at + place_len, .room = cap, .host = false };
+                return refusal.refusing("an execution's scratch past the region the load holds", error.WideFull);
+            }
+            at = ar.layout.h * ar.layout.replicas + got.at;
+            gap_mark = got.mark;
+            after = @max(after, got.mark);
+        }
+        errdefer if (!for_host) {
+            self.region.fit.give(gpa, at - ar.layout.h * ar.layout.replicas, at - ar.layout.h * ar.layout.replicas + place_len, after) catch {};
+        };
+        try ar.live.ensureUnusedCapacity(gpa, 1);
+        const store = ar.spare.pop() orelse (gpa.create(Store) catch return error.OutOfMemory);
+        errdefer ar.spare.append(gpa, store) catch gpa.destroy(store);
+        store.* = .{ .buffer = ar.buffer, .at = at, .ptr = ar.base + at, .len = len, .origin = .{ .arena = .{ .owner = ar.asHandle(), .at = at, .len = place_len, .host = for_host } } };
+        const floor: u32 = @truncate(after);
+        if (after >> 32 == sched.seq and floor > 0) {
+            store.lev_seq = sched.seq;
+            store.lev_read = floor;
+            store.lev_write = floor;
+            store.lev_whole = floor;
+            env.stats.arena_floors += 1;
+        }
+        if (!for_host) {
+            if (ar.scratch_rdma_seq > sched.rdma.gpu_waited_rdma) {
+                sched.rdma.pass_wait_rdma = @max(sched.rdma.pass_wait_rdma, ar.scratch_rdma_seq);
+            }
+            if (gap_mark > 0 and (gap_mark >> 32) <= sched.rdma.rdma_pending_src_seq and sched.rdma.rdma_pending_src_rdma_seq > sched.rdma.gpu_waited_rdma) {
+                sched.rdma.pass_wait_rdma = @max(sched.rdma.pass_wait_rdma, sched.rdma.rdma_pending_src_rdma_seq);
+            }
+        }
+        if (comptime builtin.is_test) if (!for_host) try guards.handOut(guard_byte, guard_hits, guard_skipped, sched, env, ar, store, place_len, after);
+        if (for_host) {
+            ar.host_top += place_len;
+            self.region.host_asked += place_len;
+            self.region.host_replicas_used |= @as(u8, 1) << @intCast(ar.host_replica);
+        }
+        store.live_at = @intCast(ar.live.items.len);
+        ar.live.appendAssumeCapacity(store);
+        if (narrow_mode) env.stats.arena_asks += 1 else env.stats.wide_asks += 1;
+        return store;
+    }
+
+    pub fn dropArenaStore(
+        self: *Manager,
+        store: *Store,
+        owner_handle: *ArenaHandle,
+        at: u64,
+        len: u64,
+        host: bool,
+        sched: *Scheduler,
+        env: ExecEnv,
+        guards: *GuardCheck,
+    ) void {
+        const ar = Arena.fromHandle(owner_handle);
+        if (comptime builtin.is_test) if (!host) guards.died(store);
+        if (store.escaped) {
+            ar.escaped -= 1;
+        } else {
+            std.debug.assert(self.active_arena == ar);
+            if (!host) self.region.fit.give(gpa, at - ar.layout.h * ar.layout.replicas, at - ar.layout.h * ar.layout.replicas + len, pass_mod.markOf(store)) catch {};
+            const last = ar.live.pop().?;
+            if (last != store) {
+                ar.live.items[store.live_at] = last;
+                last.live_at = store.live_at;
+            }
+        }
+        ar.spare.append(gpa, store) catch {
+            if (store.seq > sched.done) sched.waitFor(store.seq, env) catch {};
+            _ = sched.writers.remove(store);
+            gpa.destroy(store);
+        };
+    }
+
+    /// Reclaims host-ring bytes past the highest host ask still alive after a synchronized `evalPoint`.
+    pub fn resetHostRingAfterEval(self: *Manager) void {
+        const ar = self.active_arena.?;
+        const base = ar.host_replica * ar.layout.h;
+        var cur_top: u64 = 0;
+        var live_host_bytes: u64 = 0;
+        var live_reps: u8 = 0;
+        for (ar.live.items) |store| switch (store.origin) {
+            .arena => |a| if (a.host) {
+                live_host_bytes += a.len;
+                if (ar.layout.h > 0) live_reps |= @as(u8, 1) << @intCast(a.at / ar.layout.h);
+                if (a.at >= base and a.at < base + ar.layout.h) {
+                    cur_top = @max(cur_top, a.at - base + a.len);
+                }
+            },
+            else => {},
+        };
+        ar.host_top = cur_top;
+        self.region.host_asked = live_host_bytes;
+        self.region.host_replicas_used = live_reps;
+    }
+};
