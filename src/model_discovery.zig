@@ -22,7 +22,7 @@ const pack_state = @import("pack_state.zig");
 // dflash.zig's mlx FFI out of this filesystem-only module.
 const dflash = @import("dflash.zig");
 const mtp = @import("mtp.zig");
-const expert_stream = @import("expert_stream.zig");
+const expert_stream_store = @import("expert_stream/store.zig");
 const expert_stream_fixtures = @import("expert_stream_fixtures_test.zig");
 const ngram_store = @import("ngram_store.zig");
 const expert_quant = @import("expert_quant.zig");
@@ -298,7 +298,7 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
     }
     switch (layout) {
         .bf16_fused => {
-            var experts = expert_stream.ExpertStore.open(allocator, model_dir, .{
+            var experts = expert_stream_store.ExpertStore.open(allocator, model_dir, .{
                 .layers = geometry.layers,
                 .experts = geometry.experts,
                 .hidden = geometry.hidden,

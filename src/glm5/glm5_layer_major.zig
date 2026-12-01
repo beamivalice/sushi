@@ -21,7 +21,7 @@ pub const Stats = struct { fill_bytes: u64 = 0, fill_ns: u64 = 0, wall_ns: u64 =
 /// state and kernels, so every output is the same bytes.
 pub fn prefill(a: std.mem.Allocator, net: *const forward.Model, windows: []const []const u32, chunk: usize, sink: Sink) !Stats {
     if (windows.len == 0 or chunk == 0) return error.InvalidGlmLayerMajorBatch;
-    const clock_start = @import("../expert_stream.zig").Clock.init();
+    const clock_start = @import("../expert_stream/metrics.zig").Clock.init();
     const engine = if (net.expert_stream) |store| store.engine else null;
     const fill_bytes = if (engine) |e| e.fill_bytes_total else 0;
     const fill_ns = if (engine) |e| e.fill_ns_total else 0;

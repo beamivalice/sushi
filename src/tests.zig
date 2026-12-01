@@ -23,6 +23,10 @@ test {
     _ = @import("expert_io.zig");
     _ = @import("expert_store.zig");
     _ = @import("expert_stream.zig");
+    _ = @import("expert_stream/store.zig");
+    _ = @import("expert_stream/slabs.zig");
+    _ = @import("expert_stream/txn.zig");
+    _ = @import("expert_stream/prefetch.zig");
     _ = @import("hidden_capture.zig");
     _ = @import("imatrix.zig");
     _ = @import("kld.zig");

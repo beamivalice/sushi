@@ -15,109 +15,52 @@ const sushi_exl3 = @import("sushi_exl3");
 const expert_usage = @import("expert_usage.zig");
 const prefetch_plan = @import("prefetch_plan.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
+const cache_mod = @import("expert_stream/cache.zig");
+const metrics = @import("expert_stream/metrics.zig");
+const store_mod = @import("expert_stream/store.zig");
+const slabs_mod = @import("expert_stream/slabs.zig");
+const txn_mod = @import("expert_stream/txn.zig");
+const prefetch_mod = @import("expert_stream/prefetch.zig");
+
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const PrefetchCredit = prefetch_plan.PrefetchCredit;
 const Ragged = sushi_exl3.Ragged;
-
-/// Each layer's cache bytes under the pack's profile, indexed by layer, or null for the uniform split: no valid profile,
-/// or a routed layer that is not rate-grouped. The layers share the uniform total, so the ledger's bill holds.
-fn profiledAllot(allocator: std.mem.Allocator, model_dir: []const u8, store: *const ExpertStore, geometry: Geometry, plan: plan_mod.CachePlan) !?[]u64 {
-    const q = if (store.quantized) |*q| q else return null;
-    var routed: usize = 0;
-    for (0..geometry.layers) |li| {
-        if (!store.hasExpertLayer(@intCast(li))) continue;
-        if (q.groupsOf(@intCast(li)) == null) return null;
-        routed += 1;
-    }
-    var profile = plan_mod.readCacheProfile(allocator, model_dir, routed, geometry.experts) orelse return null;
-    defer profile.deinit(allocator);
-    const uniform = @as(u64, plan.slots_per_layer) * plan.expert_bytes;
-    const per = try allocator.alloc(u64, 4 * routed);
-    defer allocator.free(per);
-    const mean = per[0..routed];
-    const full = per[routed .. 2 * routed];
-    const floor = per[2 * routed .. 3 * routed];
-    const split = per[3 * routed ..];
-    var r: usize = 0;
-    for (0..geometry.layers) |li| {
-        const g = if (store.hasExpertLayer(@intCast(li))) q.groupsOf(@intCast(li)).? else continue;
-        full[r] = 0;
-        for (0..g.count) |gi| full[r] += @as(u64, g.keptOf(gi)) * g.expertBytes(gi, geometry.hidden, geometry.intermediate);
-        mean[r] = full[r] / geometry.kept();
-        // A quarter of the uniform share keeps a cold layer from thrashing on a prompt unlike the calibration routes.
-        floor[r] = @max(g.floorBytes(geometry.hidden, geometry.intermediate), uniform / 4);
-        r += 1;
-    }
-    if (!plan_mod.profileAllot(split, profile.counts, mean, full, floor, uniform * routed)) return null;
-    const out = try allocator.alloc(u64, geometry.layers);
-    @memset(out, 0);
-    r = 0;
-    for (0..geometry.layers) |li| {
-        if (!store.hasExpertLayer(@intCast(li))) continue;
-        out[li] = split[r];
-        r += 1;
-    }
-    return out;
-}
-
-pub const FILL_WORKERS: usize = 4;
-pub const COALESCE_MAX: u64 = 64 * 1024 * 1024;
-
-pub const BREAKDOWN_EVERY: u64 = 64;
-
-/// Leases one prepared route holds: a split route leases its layer's cache and the union workspace.
-const HELD_MAX: usize = 2 * quant.component_count;
-const PENDING_READERS_MAX: usize = 2 * HELD_MAX;
-
-pub const RouteDetail = struct {
-    build_ns: u64 = 0,
-    x_wait_ns: u64 = 0,
-    ids_wait_ns: u64 = 0,
-    read_ns: u64 = 0,
-
-    pub fn totalNs(self: RouteDetail) u64 {
-        return self.build_ns +| self.x_wait_ns +| self.ids_wait_ns +| self.read_ns;
-    }
-};
-
-pub const RouteClass = struct {
-    layers: u32 = 0,
-    build_ns: u64 = 0,
-    x_wait_ns: u64 = 0,
-    ids_wait_ns: u64 = 0,
-    read_ns: u64 = 0,
-
-    fn add(self: *RouteClass, detail: RouteDetail) void {
-        self.layers += 1;
-        self.build_ns +|= detail.build_ns;
-        self.x_wait_ns +|= detail.x_wait_ns;
-        self.ids_wait_ns +|= detail.ids_wait_ns;
-        self.read_ns +|= detail.read_ns;
-    }
-};
-
-pub const Breakdown = struct {
-    forward: u64 = 0,
-    rows: usize = 0,
-    wall_ns: u64 = 0,
-    route_ns: u64 = 0,
-    fill_ns: u64 = 0,
-    compute_ns: u64 = 0,
-    fill_bytes: u64 = 0,
-    hits: u64 = 0,
-    union_members: u64 = 0,
-    copy_ns: u64 = 0,
-    unions: u64 = 0,
-    hosted_ns: u64 = 0,
-    route_linear: RouteClass = .{},
-    route_full: RouteClass = .{},
-    probe: bool = false,
-
-    pub fn otherNs(self: Breakdown) u64 {
-        const accounted = self.route_ns +| self.fill_ns +| self.compute_ns +| self.copy_ns;
-        return if (self.wall_ns > accounted) self.wall_ns - accounted else 0;
-    }
-};
+const Geometry = quant.Geometry;
+const GroupCache = cache_mod.GroupCache;
+const GroupResolution = cache_mod.GroupResolution;
+const RouteScratch = cache_mod.RouteScratch;
+const CacheSnapshot = cache_mod.CacheSnapshot;
+const AgedSlot = cache_mod.AgedSlot;
+const Clock = metrics.Clock;
+const RouteDetail = metrics.RouteDetail;
+const RouteClass = metrics.RouteClass;
+const Breakdown = metrics.Breakdown;
+const LayerStats = metrics.LayerStats;
+const BREAKDOWN_EVERY = metrics.BREAKDOWN_EVERY;
+const Component = store_mod.Component;
+const ExpertStore = store_mod.ExpertStore;
+const SlabOperand = slabs_mod.SlabOperand;
+const HeldLease = slabs_mod.HeldLease;
+const ScaleRead = slabs_mod.ScaleRead;
+const KeptScales = slabs_mod.KeptScales;
+const GroupedLayer = slabs_mod.GroupedLayer;
+const LayerState = slabs_mod.LayerState;
+const FusedViews = slabs_mod.FusedViews;
+const rate_groups_pool = slabs_mod.rate_groups_pool;
+const HELD_MAX = slabs_mod.HELD_MAX;
+const PENDING_READERS_MAX = slabs_mod.PENDING_READERS_MAX;
+const FillScratch = txn_mod.FillScratch;
+const Staged = txn_mod.Staged;
+const FillTxn = txn_mod.FillTxn;
+const AliasTransaction = txn_mod.AliasTransaction;
+const Prefetcher = prefetch_mod.Prefetcher;
+const PrefillTask = prefetch_mod.PrefillTask;
+const AsyncTask = prefetch_mod.AsyncTask;
+const ProbeReading = prefetch_mod.ProbeReading;
+const FILL_WORKERS = prefetch_mod.FILL_WORKERS;
+const COALESCE_MAX = prefetch_mod.COALESCE_MAX;
+const probe_widths = prefetch_mod.probe_widths;
+const probe_ns = prefetch_mod.probe_ns;
 
 /// Cooperative fill-wait yield hook armed by the scheduler around a streamed model's prefill or decode forward.
 /// When an SSD fill is in flight and another resident model has ready narrow decoding slots, the inference thread
@@ -173,601 +116,6 @@ pub const Options = struct {
     catalog: ?*const CheckpointCatalog = null,
 };
 
-pub const Binding = struct {
-    expert: u16,
-    slot: ?u16,
-    hit: bool,
-};
-
-pub const GroupResolution = struct {
-    union_ids: []u16,
-    remapped: []u16,
-    bindings: []Binding,
-    hits: usize,
-    misses: usize,
-    declined: usize,
-    workspace: bool,
-
-    pub fn deinit(self: *GroupResolution, allocator: std.mem.Allocator) void {
-        allocator.free(self.union_ids);
-        allocator.free(self.remapped);
-        allocator.free(self.bindings);
-        self.* = undefined;
-    }
-};
-
-pub const RouteScratch = struct {
-    // Indexed by expert count (grown up to `max_experts = self.geometry.experts`, never sized by `picks`).
-    last: []usize = &.{},
-    counts: []u32 = &.{},
-    union_slots: []u16 = &.{},
-    position: []i32 = &.{},
-    to_slot: []u16 = &.{},
-    // Append-only regions sized by `picks` across rate groups.
-    local: std.ArrayList(u16) = .empty,
-    order: std.ArrayList(usize) = .empty,
-    union_ids: std.ArrayList(u16) = .empty,
-    bindings: std.ArrayList(Binding) = .empty,
-    remapped: std.ArrayList(u16) = .empty,
-    // Fill miss staging (written after `resolveInto`; sized up to `min(picks, max_experts) * quant.component_count`).
-    spans: std.ArrayList(io_mod.FillSpan) = .empty,
-    scale_reads: std.ArrayList(ScaleRead) = .empty,
-    in_route: bool = false,
-
-    fn ensureSlice(comptime T: type, allocator: std.mem.Allocator, buf: *[]T, need: usize) !void {
-        if (buf.*.len >= need) return;
-        const fresh = try allocator.alloc(T, need);
-        if (buf.*.len != 0) allocator.free(buf.*);
-        buf.* = fresh;
-    }
-
-    /// Resets scratch cursors and reserves worst-case capacities so `resolveInto` never resizes or fails mid-route.
-    pub fn begin(self: *RouteScratch, allocator: std.mem.Allocator, picks: usize, max_experts: usize) !void {
-        std.debug.assert(!self.in_route);
-        self.local.clearRetainingCapacity();
-        self.order.clearRetainingCapacity();
-        self.union_ids.clearRetainingCapacity();
-        self.bindings.clearRetainingCapacity();
-        self.remapped.clearRetainingCapacity();
-        self.spans.clearRetainingCapacity();
-        self.scale_reads.clearRetainingCapacity();
-
-        try ensureSlice(usize, allocator, &self.last, max_experts);
-        try ensureSlice(u32, allocator, &self.counts, max_experts);
-        try ensureSlice(u16, allocator, &self.union_slots, max_experts);
-        try ensureSlice(i32, allocator, &self.position, max_experts);
-        try ensureSlice(u16, allocator, &self.to_slot, max_experts);
-
-        try self.local.ensureTotalCapacity(allocator, picks);
-        try self.order.ensureTotalCapacity(allocator, picks);
-        try self.union_ids.ensureTotalCapacity(allocator, picks);
-        try self.bindings.ensureTotalCapacity(allocator, picks);
-        try self.remapped.ensureTotalCapacity(allocator, picks);
-
-        self.in_route = true;
-    }
-
-    pub fn end(self: *RouteScratch) void {
-        std.debug.assert(self.in_route);
-        self.in_route = false;
-    }
-
-    pub fn deinit(self: *RouteScratch, allocator: std.mem.Allocator) void {
-        if (self.last.len != 0) allocator.free(self.last);
-        if (self.counts.len != 0) allocator.free(self.counts);
-        if (self.union_slots.len != 0) allocator.free(self.union_slots);
-        if (self.position.len != 0) allocator.free(self.position);
-        if (self.to_slot.len != 0) allocator.free(self.to_slot);
-        self.local.deinit(allocator);
-        self.order.deinit(allocator);
-        self.union_ids.deinit(allocator);
-        self.bindings.deinit(allocator);
-        self.remapped.deinit(allocator);
-        self.spans.deinit(allocator);
-        self.scale_reads.deinit(allocator);
-        self.* = undefined;
-    }
-};
-
-pub const GroupCache = struct {
-    allocator: std.mem.Allocator,
-    expert_to_slot: []i32,
-    slot_to_expert: []u16,
-    ages: []u64,
-    ready: []bool,
-    swap_starved: []u8,
-    tick: u64 = 0,
-
-    fn empty(allocator: std.mem.Allocator) GroupCache {
-        return .{
-            .allocator = allocator,
-            .expert_to_slot = &.{},
-            .slot_to_expert = &.{},
-            .ages = &.{},
-            .ready = &.{},
-            .swap_starved = &.{},
-        };
-    }
-
-    pub fn init(allocator: std.mem.Allocator, capacity: u16, expert_count: u16) !GroupCache {
-        if (capacity == 0 or capacity > expert_count) return error.InvalidCacheCapacity;
-        const expert_to_slot = try allocator.alloc(i32, expert_count);
-        errdefer allocator.free(expert_to_slot);
-        const slot_to_expert = try allocator.alloc(u16, capacity);
-        errdefer allocator.free(slot_to_expert);
-        const ages = try allocator.alloc(u64, capacity);
-        errdefer allocator.free(ages);
-        const ready = try allocator.alloc(bool, capacity);
-        errdefer allocator.free(ready);
-        const swap_starved = try allocator.alloc(u8, expert_count);
-        @memset(swap_starved, 0);
-        @memset(expert_to_slot, -1);
-        @memset(slot_to_expert, std.math.maxInt(u16));
-        @memset(ages, 0);
-        @memset(ready, false);
-        return .{ .allocator = allocator, .expert_to_slot = expert_to_slot, .slot_to_expert = slot_to_expert, .ages = ages, .ready = ready, .swap_starved = swap_starved };
-    }
-
-    pub fn deinit(self: *GroupCache) void {
-        self.allocator.free(self.expert_to_slot);
-        self.allocator.free(self.slot_to_expert);
-        self.allocator.free(self.ages);
-        self.allocator.free(self.ready);
-        self.allocator.free(self.swap_starved);
-        self.* = undefined;
-    }
-
-    pub fn cachedMask(self: *const GroupCache, out: []bool) void {
-        for (out, 0..) |*flag, expert| {
-            const raw_slot = if (expert < self.expert_to_slot.len) self.expert_to_slot[expert] else -1;
-            flag.* = raw_slot >= 0 and self.ready[@intCast(raw_slot)];
-        }
-    }
-
-    pub fn markReady(self: *GroupCache, slot: u16) void {
-        self.ready[slot] = true;
-    }
-
-    fn collectReady(self: *const GroupCache, out: []u16) []u16 {
-        var n: usize = 0;
-        for (self.slot_to_expert, self.ready) |e, r| {
-            if (r and e != std.math.maxInt(u16) and n < out.len) {
-                out[n] = e;
-                n += 1;
-            }
-        }
-        return out[0..n];
-    }
-
-    fn invalidateUnready(self: *GroupCache) void {
-        for (self.ready, 0..) |flag, i| {
-            if (!flag) self.evict(@intCast(i));
-        }
-    }
-
-    fn evict(self: *GroupCache, slot: u16) void {
-        const old = self.slot_to_expert[slot];
-        if (old != std.math.maxInt(u16)) self.expert_to_slot[old] = -1;
-        self.slot_to_expert[slot] = std.math.maxInt(u16);
-        self.ready[slot] = false;
-        self.ages[slot] = 0;
-    }
-
-    fn touch(self: *GroupCache, slot: u16) void {
-        self.tick +%= 1;
-        if (self.tick == 0) self.tick = 1;
-        self.ages[slot] = self.tick;
-    }
-
-    fn victim(self: *const GroupCache) u16 {
-        var best: u16 = 0;
-        for (self.slot_to_expert, 0..) |expert, i| {
-            if (expert == std.math.maxInt(u16)) return @intCast(i);
-            if (self.ages[i] < self.ages[best]) best = @intCast(i);
-        }
-        return best;
-    }
-
-    fn admit(self: *GroupCache, expert: u16) u16 {
-        const slot = self.victim();
-        const old = self.slot_to_expert[slot];
-        if (old != std.math.maxInt(u16)) self.expert_to_slot[old] = -1;
-        self.slot_to_expert[slot] = expert;
-        self.expert_to_slot[expert] = slot;
-        self.ready[slot] = false;
-        self.touch(slot);
-        return slot;
-    }
-
-    const RemapMode = enum { none, workspace_only, always };
-
-    /// Valid until the scratch's next `begin`. When `write_remapped` is true, populates `remapped` only when
-    /// `workspace` is true; when false, skips `union_slots` memset and `remapped` population unconditionally.
-    pub fn resolveInto(self: *GroupCache, scratch: *RouteScratch, occurrences: []const u16, comptime write_remapped: bool) error{ExpertOutOfRange}!GroupResolution {
-        return self.resolveIntoImpl(scratch, occurrences, if (write_remapped) .workspace_only else .none);
-    }
-
-    fn resolveIntoImpl(self: *GroupCache, scratch: *RouteScratch, occurrences: []const u16, comptime remap: RemapMode) error{ExpertOutOfRange}!GroupResolution {
-        std.debug.assert(scratch.in_route);
-        const expert_count = self.expert_to_slot.len;
-        std.debug.assert(scratch.last.len >= expert_count);
-        std.debug.assert(scratch.counts.len >= expert_count);
-        std.debug.assert(scratch.union_ids.capacity - scratch.union_ids.items.len >= occurrences.len);
-        std.debug.assert(scratch.bindings.capacity - scratch.bindings.items.len >= occurrences.len);
-        std.debug.assert(scratch.order.capacity >= occurrences.len);
-
-        const last = scratch.last[0..expert_count];
-        @memset(last, std.math.maxInt(usize));
-        const counts = scratch.counts[0..expert_count];
-        @memset(counts, 0);
-        for (occurrences, 0..) |expert, i| {
-            if (expert >= expert_count) return error.ExpertOutOfRange;
-            last[expert] = i;
-            counts[expert] += 1;
-        }
-
-        const union_start = scratch.union_ids.items.len;
-        for (occurrences, 0..) |expert, i| {
-            if (last[expert] == i) scratch.union_ids.appendAssumeCapacity(expert);
-        }
-        const union_ids = scratch.union_ids.items[union_start..];
-
-        const bindings_start = scratch.bindings.items.len;
-        var hits: usize = 0;
-        var misses: usize = 0;
-        for (union_ids) |expert| {
-            const raw_slot = self.expert_to_slot[expert];
-            if (raw_slot >= 0 and self.ready[@intCast(raw_slot)]) {
-                const slot: u16 = @intCast(raw_slot);
-                scratch.bindings.appendAssumeCapacity(.{ .expert = expert, .slot = slot, .hit = true });
-                self.touch(slot);
-                hits += 1;
-            } else {
-                if (raw_slot >= 0) self.evict(@intCast(raw_slot));
-                scratch.bindings.appendAssumeCapacity(.{ .expert = expert, .slot = null, .hit = false });
-                misses += 1;
-            }
-        }
-        const bindings = scratch.bindings.items[bindings_start..];
-
-        const workspace = union_ids.len > self.slot_to_expert.len;
-        const admission_cap = self.slot_to_expert.len - hits;
-        const admit_count = @min(admission_cap, misses);
-        scratch.order.clearRetainingCapacity();
-        for (bindings, 0..) |binding, i| {
-            if (binding.hit) continue;
-            scratch.order.appendAssumeCapacity(i);
-        }
-        const order = scratch.order.items;
-        if (workspace) {
-            const Sorter = struct {
-                counts: []const u32,
-                bindings: []const Binding,
-                fn less(ctx: @This(), a: usize, b: usize) bool {
-                    const ca = ctx.counts[ctx.bindings[a].expert];
-                    const cb = ctx.counts[ctx.bindings[b].expert];
-                    if (ca != cb) return ca > cb;
-                    return a < b;
-                }
-            };
-            std.sort.pdq(usize, order, Sorter{ .counts = counts, .bindings = bindings }, Sorter.less);
-        }
-        if (workspace) {
-            var taken = admit_count;
-            while (taken > 0) {
-                taken -= 1;
-                const i = order[taken];
-                bindings[i].slot = self.admit(bindings[i].expert);
-            }
-        } else {
-            for (order[0..admit_count]) |i| bindings[i].slot = self.admit(bindings[i].expert);
-        }
-
-        var remapped: []u16 = &.{};
-        if (switch (remap) {
-            .none => false,
-            .workspace_only => workspace,
-            .always => true,
-        }) {
-            std.debug.assert(scratch.union_slots.len >= expert_count);
-            std.debug.assert(scratch.remapped.capacity - scratch.remapped.items.len >= occurrences.len);
-            const union_slots = scratch.union_slots[0..expert_count];
-            @memset(union_slots, std.math.maxInt(u16));
-            for (union_ids, 0..) |expert, i| union_slots[expert] = @intCast(i);
-            const remapped_start = scratch.remapped.items.len;
-            for (occurrences) |expert| scratch.remapped.appendAssumeCapacity(union_slots[expert]);
-            remapped = scratch.remapped.items[remapped_start..];
-        }
-
-        return .{
-            .union_ids = union_ids,
-            .remapped = remapped,
-            .bindings = bindings,
-            .hits = hits,
-            .misses = misses,
-            .declined = misses - admit_count,
-            .workspace = workspace,
-        };
-    }
-
-    pub fn resolve(self: *GroupCache, allocator: std.mem.Allocator, occurrences: []const u16) !GroupResolution {
-        var scratch: RouteScratch = .{};
-        defer scratch.deinit(allocator);
-        try scratch.begin(allocator, occurrences.len, self.expert_to_slot.len);
-        defer scratch.end();
-        const borrowed = try self.resolveIntoImpl(&scratch, occurrences, .always);
-        const union_ids = try allocator.dupe(u16, borrowed.union_ids);
-        errdefer allocator.free(union_ids);
-        const remapped = try allocator.dupe(u16, borrowed.remapped);
-        errdefer allocator.free(remapped);
-        const bindings = try allocator.dupe(Binding, borrowed.bindings);
-        return .{
-            .union_ids = union_ids,
-            .remapped = remapped,
-            .bindings = bindings,
-            .hits = borrowed.hits,
-            .misses = borrowed.misses,
-            .declined = borrowed.declined,
-            .workspace = borrowed.workspace,
-        };
-    }
-};
-
-const Geometry = quant.Geometry;
-
-pub const Component = enum(u1) {
-    gate_up,
-    down,
-};
-
-pub const SourceSpan = quant.SourceSpan;
-
-const SourceFile = struct {
-    name: []u8,
-    fd: std.c.fd_t,
-};
-
-pub const readExact = io_mod.readExact;
-
-fn tensorLayoutFromCatalog(catalog: *const CheckpointCatalog, shard_name: []const u8, key: []const u8, shape_expected: [3]u64) !plan_mod.TensorLayout {
-    const shard = catalog.shardByName(shard_name) orelse return error.MissingExpertShard;
-    const entry = catalog.get(key) orelse return error.MissingExpertTensor;
-    if (!std.mem.eql(u8, catalog.shardOf(entry).name, shard_name)) return error.MissingExpertTensor;
-    const region = io_mod.tensorRegionFromEntry(shard, entry) catch return error.InvalidExpertTensor;
-    if (region.dtype != .bf16 or region.rank != 3 or !std.mem.eql(u64, region.shape[0..3], &shape_expected)) return error.InvalidExpertTensor;
-    if (region.tensor_bytes != 2 * shape_expected[0] * shape_expected[1] * shape_expected[2]) return error.InvalidExpertTensor;
-    return .{ .data_offset = region.data_offset, .tensor_offset = region.tensor_offset, .tensor_bytes = region.tensor_bytes, .experts = @intCast(shape_expected[0]) };
-}
-
-pub const SlabSpec = struct {
-    rows: u32,
-    cols: u32,
-    dtype: mlx.mlx_dtype,
-    elem_bytes: u8,
-    slot_bytes: u64,
-    exl3: bool = false,
-    packed_n: u32 = 0,
-};
-
-pub const ExpertStore = struct {
-    allocator: std.mem.Allocator,
-    geometry: Geometry,
-    files: []SourceFile,
-    spans: []SourceSpan,
-    quantized: ?quant.QuantStore = null,
-
-    fn sourceIndex(self: *const ExpertStore, layer: u16, expert: u16, component: Component) usize {
-        return (@as(usize, layer) * self.geometry.experts + expert) * 2 + @backingInt(component);
-    }
-
-    pub fn span(self: *const ExpertStore, layer: u16, expert: u16, component: Component) SourceSpan {
-        return self.spans[self.sourceIndex(layer, expert, component)];
-    }
-
-    pub fn layout(self: *const ExpertStore) quant.Layout {
-        return if (self.quantized) |*q| q.layout else .bf16_fused;
-    }
-
-    pub fn componentCount(self: *const ExpertStore) usize {
-        return if (self.quantized == null) 2 else quant.component_count;
-    }
-
-    pub fn spanAt(self: *const ExpertStore, layer: u16, expert: u16, ci: usize) SourceSpan {
-        if (self.quantized) |*q| return q.span(layer, expert, @fromBackingInt(@intCast(ci)));
-        return self.spans[(@as(usize, layer) * self.geometry.experts + expert) * 2 + ci];
-    }
-
-    pub fn hasExpertLayer(self: *const ExpertStore, layer: u16) bool {
-        if (self.quantized) |*q| return q.hasExpertLayer(layer);
-        return layer < self.geometry.layers and layer >= self.geometry.first_moe_layer;
-    }
-
-    pub fn componentPresent(self: *const ExpertStore, ci: usize) bool {
-        if (self.quantized) |*q| return q.componentPresent(@fromBackingInt(@intCast(ci)));
-        return ci < 2;
-    }
-
-    pub fn slabSpec(self: *const ExpertStore, ci: usize) SlabSpec {
-        if (self.quantized) |*q| {
-            const c: quant.Component = @fromBackingInt(@intCast(ci));
-            const dtype: mlx.mlx_dtype = switch (q.dtypeOf(c)) {
-                .bf16 => .bfloat16,
-                .f16 => .float16,
-                .u16 => .uint16,
-                .u8, .f8e4m3 => .uint8,
-                .u32 => .uint32,
-                .f32 => .float32,
-                .other => .bfloat16,
-            };
-            const elem: u8 = switch (q.dtypeOf(c)) {
-                .u8, .f8e4m3 => 1,
-                .u32, .f32 => 4,
-                .bf16, .f16, .u16 => 2,
-                .other => 0,
-            };
-            return .{ .rows = q.rowsOf(c), .cols = q.colsOf(c), .dtype = dtype, .elem_bytes = elem, .slot_bytes = q.slotBytes(c), .exl3 = q.layout == .exl3_k4, .packed_n = q.packed_n[ci] };
-        }
-        const rows: u32 = if (ci == 0) 2 * self.geometry.intermediate else self.geometry.hidden;
-        const cols: u32 = if (ci == 0) self.geometry.hidden else self.geometry.intermediate;
-        return .{ .rows = rows, .cols = cols, .dtype = .bfloat16, .elem_bytes = 2, .slot_bytes = @as(u64, rows) * cols * 2 };
-    }
-
-    pub fn slabSpecAt(self: *const ExpertStore, layer: u16, ci: usize) SlabSpec {
-        var spec = self.slabSpec(ci);
-        if (!spec.exl3) return spec;
-        spec.slot_bytes = self.spanAt(layer, 0, ci).len;
-        if (spec.packed_n != 0) {
-            const tiles = @as(u64, spec.rows) * (spec.cols / spec.packed_n);
-            spec.packed_n = @intCast(spec.slot_bytes / (tiles * spec.elem_bytes));
-            spec.cols = @intCast(spec.slot_bytes / (spec.rows * spec.elem_bytes));
-        }
-        return spec;
-    }
-
-    pub fn perExpertBytes(self: *const ExpertStore) u64 {
-        if (self.quantized) |*q| return q.expertBytes();
-        var total: u64 = 0;
-        for (0..2) |ci| total += self.slabSpec(ci).slot_bytes;
-        return total;
-    }
-
-    pub fn fileCount(self: *const ExpertStore) usize {
-        if (self.quantized) |*q| return q.files.len;
-        return self.files.len;
-    }
-
-    pub fn fdAt(self: *const ExpertStore, i: usize) std.c.fd_t {
-        if (self.quantized) |*q| return q.files[i].fd;
-        return self.files[i].fd;
-    }
-
-    pub fn openLayoutFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, geometry: Geometry, chosen: quant.Layout) !ExpertStore {
-        if (chosen == .bf16_fused) return openFromCatalog(allocator, catalog, geometry);
-        const q = try quant.QuantStore.openForLayoutFromCatalog(allocator, catalog, geometry, chosen);
-        return .{ .allocator = allocator, .geometry = geometry, .files = &.{}, .spans = &.{}, .quantized = q };
-    }
-
-    pub fn openLayout(allocator: std.mem.Allocator, model_dir: []const u8, geometry: Geometry, chosen: quant.Layout) !ExpertStore {
-        if (CheckpointCatalog.currentFor(model_dir)) |cat| {
-            return openLayoutFromCatalog(allocator, cat, geometry, chosen);
-        }
-        if (chosen == .bf16_fused) return open(allocator, model_dir, geometry);
-        const q = try quant.QuantStore.openForLayout(allocator, model_dir, geometry, chosen);
-        return .{ .allocator = allocator, .geometry = geometry, .files = &.{}, .spans = &.{}, .quantized = q };
-    }
-
-    pub fn openFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, geometry: Geometry) !ExpertStore {
-        if (geometry.drop_n != 0) return error.ExpertDropUnsupported;
-        if (geometry.layers == 0 or geometry.experts == 0 or geometry.hidden == 0 or geometry.intermediate == 0) return error.InvalidExpertGeometry;
-        if (!catalog.has_index) return if (catalog.index_raw != null) error.InvalidSafetensorsIndex else error.FileNotFound;
-        const weight_map = &catalog.weight_map;
-
-        var files_list: std.ArrayList(SourceFile) = .empty;
-        errdefer {
-            for (files_list.items) |file| {
-                _ = std.c.close(file.fd);
-                allocator.free(file.name);
-            }
-            files_list.deinit(allocator);
-        }
-        const span_count = std.math.mul(usize, std.math.mul(usize, geometry.layers, geometry.experts) catch return error.InvalidExpertGeometry, 2) catch return error.InvalidExpertGeometry;
-        const spans = try allocator.alloc(SourceSpan, span_count);
-        errdefer allocator.free(spans);
-
-        const openSource = struct {
-            fn call(a: std.mem.Allocator, list: *std.ArrayList(SourceFile), dir_path: []const u8, name: []const u8) !u16 {
-                for (list.items, 0..) |file, i| {
-                    if (std.mem.eql(u8, file.name, name)) return @intCast(i);
-                }
-                if (list.items.len >= std.math.maxInt(u16)) return error.TooManyExpertShards;
-                const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir_path, name }, 0);
-                defer a.free(path);
-                const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-                if (fd < 0) return error.MissingExpertShard;
-                errdefer _ = std.c.close(fd);
-                _ = std.c.fcntl(fd, std.c.F.NOCACHE, @as(c_int, 1));
-                const owned_name = try a.dupe(u8, name);
-                errdefer a.free(owned_name);
-                try list.append(a, .{ .name = owned_name, .fd = fd });
-                return @intCast(list.items.len - 1);
-            }
-        }.call;
-
-        var key_buf: [192]u8 = undefined;
-        @memset(spans, .{ .file = 0, .offset = 0, .len = 0 });
-        for (geometry.first_moe_layer..geometry.layers) |layer_usize| {
-            const layer: u16 = @intCast(layer_usize);
-            const gate_key = std.fmt.bufPrint(&key_buf, "{s}{d}.mlp.experts.gate_up_proj", .{ geometry.fused_prefix, layer }) catch return error.InvalidExpertGeometry;
-            const gate_shard = weight_map.get(gate_key) orelse return error.MissingExpertTensor;
-            const gate_layout = try tensorLayoutFromCatalog(catalog, gate_shard, gate_key, .{ geometry.experts, 2 * @as(u64, geometry.intermediate), geometry.hidden });
-            const gate_file = try openSource(allocator, &files_list, catalog.dir_path, gate_shard);
-
-            const down_key = std.fmt.bufPrint(&key_buf, "{s}{d}.mlp.experts.down_proj", .{ geometry.fused_prefix, layer }) catch return error.InvalidExpertGeometry;
-            const down_shard = weight_map.get(down_key) orelse return error.MissingExpertTensor;
-            const down_layout = try tensorLayoutFromCatalog(catalog, down_shard, down_key, .{ geometry.experts, geometry.hidden, geometry.intermediate });
-            const down_file = try openSource(allocator, &files_list, catalog.dir_path, down_shard);
-
-            for (0..geometry.experts) |expert_usize| {
-                const expert: u16 = @intCast(expert_usize);
-                const gate_span = try gate_layout.expertSpan(expert);
-                const down_span = try down_layout.expertSpan(expert);
-                const base = (@as(usize, layer) * geometry.experts + expert) * 2;
-                spans[base] = .{ .file = gate_file, .offset = gate_span.offset, .len = gate_span.len };
-                spans[base + 1] = .{ .file = down_file, .offset = down_span.offset, .len = down_span.len };
-            }
-        }
-
-        return .{ .allocator = allocator, .geometry = geometry, .files = try files_list.toOwnedSlice(allocator), .spans = spans };
-    }
-
-    pub fn open(allocator: std.mem.Allocator, model_dir: []const u8, geometry: Geometry) !ExpertStore {
-        if (geometry.drop_n != 0) return error.ExpertDropUnsupported;
-        if (geometry.layers == 0 or geometry.experts == 0 or geometry.hidden == 0 or geometry.intermediate == 0) return error.InvalidExpertGeometry;
-        if (CheckpointCatalog.currentFor(model_dir)) |cat| {
-            return openFromCatalog(allocator, cat, geometry);
-        }
-        const io = std.Io.Threaded.global_single_threaded.io();
-        var cat = CheckpointCatalog.openWithOptions(allocator, io, model_dir, .{ .require_index = true }) catch |err| return switch (err) {
-            error.SafetensorsTensorOutOfBounds => error.ExpertTensorOutOfBounds,
-            error.SafetensorsHeaderTooLarge,
-            error.InvalidSafetensorsHeader,
-            error.SafetensorsPayloadMismatch,
-            error.SafetensorsUnexpectedEof,
-            => error.InvalidExpertTensor,
-            else => err,
-        };
-        defer cat.deinit();
-        return openFromCatalog(allocator, &cat, geometry);
-    }
-
-    pub fn deinit(self: *ExpertStore) void {
-        if (self.quantized) |*q| q.deinit();
-        for (self.files) |file| {
-            _ = std.c.close(file.fd);
-            self.allocator.free(file.name);
-        }
-        if (self.files.len != 0) self.allocator.free(self.files);
-        if (self.spans.len != 0) self.allocator.free(self.spans);
-        self.* = undefined;
-    }
-
-    pub fn readSpan(self: *const ExpertStore, span_value: SourceSpan, dst: []u8) !void {
-        if (span_value.file >= self.files.len or span_value.len != dst.len) return error.InvalidExpertRead;
-        try readExact(self.files[span_value.file].fd, dst, span_value.offset);
-    }
-
-    pub fn readExpert(self: *const ExpertStore, layer: u16, expert: u16, dst: []u8) !void {
-        if (layer >= self.geometry.layers or expert >= self.geometry.experts) return error.ExpertOutOfRange;
-        const gate = self.span(layer, expert, .gate_up);
-        const down = self.span(layer, expert, .down);
-        if (dst.len != gate.len + down.len) return error.InvalidExpertRead;
-        try self.readSpan(gate, dst[0..@intCast(gate.len)]);
-        try self.readSpan(down, dst[@intCast(gate.len)..]);
-    }
-};
-
-pub var slab_release_timeouts: std.atomic.Value(u64) = .init(0);
-
 /// Every engine's lent decoder pools (`Engine.lentOutstanding`), the process's: a promise that outlives a lease counts
 /// them in use (`gpu_mem.lentBytes`). Written only by `Engine.publishLent`.
 pub var lent_total: std.atomic.Value(u64) = .init(0);
@@ -778,1262 +126,6 @@ pub var lent_total: std.atomic.Value(u64) = .init(0);
 fn lentReading() i64 {
     return -@as(i64, @intCast(gpu_mem.activeBytes())) + @as(i64, @intCast(gpu_mem.engineFree()));
 }
-
-const SlabOperand = struct {
-    present: bool = false,
-    slab: ?*io_mod.PageSlab = null,
-    payload: ?*io_mod.ImportPayload = null,
-    array: mlx.mlx_array = .{ .ctx = null },
-    stride: usize,
-    count: u32,
-
-    fn absent() SlabOperand {
-        return .{ .stride = 0, .count = 0 };
-    }
-
-    fn create(allocator: std.mem.Allocator, count: u32, d0: u32, d1: u32, s: mlx.mlx_stream) !SlabOperand {
-        return createTyped(allocator, count, d0, d1, .bfloat16, 2, s);
-    }
-
-    fn createTyped(allocator: std.mem.Allocator, count: u32, d0: u32, d1: u32, dtype: mlx.mlx_dtype, elem_bytes: u8, s: mlx.mlx_stream) !SlabOperand {
-        return createShaped(allocator, count, &.{ @intCast(d0), @intCast(d1) }, dtype, elem_bytes, s);
-    }
-
-    /// One flat axis of `elems` elements: a rate-grouped layer's trellis storage, pools back to back.
-    fn createFlat(allocator: std.mem.Allocator, elems: usize, dtype: mlx.mlx_dtype, elem_bytes: u8, s: mlx.mlx_stream) !SlabOperand {
-        return createFlatWithSlab(allocator, elems, dtype, elem_bytes, s, null);
-    }
-
-    pub fn createFlatAliased(allocator: std.mem.Allocator, elems: usize, dtype: mlx.mlx_dtype, elem_bytes: u8, s: mlx.mlx_stream, backing: []align(io_mod.align_bytes) u8) !SlabOperand {
-        return createFlatWithSlab(allocator, elems, dtype, elem_bytes, s, backing);
-    }
-
-    fn createFlatWithSlab(allocator: std.mem.Allocator, elems: usize, dtype: mlx.mlx_dtype, elem_bytes: u8, s: mlx.mlx_stream, backing: ?[]align(io_mod.align_bytes) u8) !SlabOperand {
-        if (elems == 0 or elems > std.math.maxInt(c_int) or elem_bytes == 0) return error.InvalidExpertGeometry;
-        const stride = elems * elem_bytes;
-        const slab = if (backing) |buf| blk: {
-            if (buf.len < io_mod.pageRoundUp(stride)) return error.InvalidExpertGeometry;
-            break :blk try io_mod.PageSlab.createAliased(allocator, buf);
-        } else try io_mod.PageSlab.create(allocator, stride);
-        errdefer slab.destroy();
-        const payload = try allocator.create(io_mod.ImportPayload);
-        errdefer allocator.destroy(payload);
-        payload.* = .{};
-        const operand = try io_mod.importSlab(slab, &.{@intCast(elems)}, dtype, payload, .{ .engine = mlx.engine.isStream(s) });
-        if (!operand.aliased) {
-            _ = mlx.mlx_array_free(operand.array);
-            return error.ExpertSlabImportCopied;
-        }
-        return .{ .present = true, .slab = slab, .payload = payload, .array = operand.array, .stride = stride, .count = 1 };
-    }
-
-    fn createShaped(allocator: std.mem.Allocator, count: u32, inner: []const c_int, dtype: mlx.mlx_dtype, elem_bytes: u8, s: mlx.mlx_stream) !SlabOperand {
-        return createShapedWithSlab(allocator, count, inner, dtype, elem_bytes, s, null);
-    }
-
-    pub fn createShapedAliased(allocator: std.mem.Allocator, count: u32, inner: []const c_int, dtype: mlx.mlx_dtype, elem_bytes: u8, s: mlx.mlx_stream, backing: []align(io_mod.align_bytes) u8) !SlabOperand {
-        return createShapedWithSlab(allocator, count, inner, dtype, elem_bytes, s, backing);
-    }
-
-    fn createShapedWithSlab(allocator: std.mem.Allocator, count: u32, inner: []const c_int, dtype: mlx.mlx_dtype, elem_bytes: u8, s: mlx.mlx_stream, backing: ?[]align(io_mod.align_bytes) u8) !SlabOperand {
-        if (count == 0 or inner.len == 0 or inner.len > 3 or elem_bytes == 0) return error.InvalidExpertGeometry;
-        var stride: usize = elem_bytes;
-        var shape: [4]c_int = undefined;
-        shape[0] = @intCast(count);
-        for (inner, 0..) |d, j| {
-            if (d <= 0) return error.InvalidExpertGeometry;
-            stride = try std.math.mul(usize, stride, @intCast(d));
-            shape[j + 1] = d;
-        }
-        const total = try std.math.mul(usize, stride, count);
-        const slab = if (backing) |buf| blk: {
-            if (buf.len < io_mod.pageRoundUp(total)) return error.InvalidExpertGeometry;
-            break :blk try io_mod.PageSlab.createAliased(allocator, buf);
-        } else try io_mod.PageSlab.create(allocator, total);
-        errdefer slab.destroy();
-        const payload = try allocator.create(io_mod.ImportPayload);
-        errdefer allocator.destroy(payload);
-        payload.* = .{};
-        const operand = try io_mod.importSlab(slab, shape[0 .. inner.len + 1], dtype, payload, .{ .engine = mlx.engine.isStream(s) });
-        if (!operand.aliased) {
-            _ = mlx.mlx_array_free(operand.array);
-            return error.ExpertSlabImportCopied;
-        }
-        return .{ .present = true, .slab = slab, .payload = payload, .array = operand.array, .stride = stride, .count = count };
-    }
-
-    fn destroy(self: *SlabOperand, allocator: std.mem.Allocator, s: mlx.mlx_stream) void {
-        _ = self.release(allocator, s);
-    }
-
-    /// `destroy`, and whether this slab's pages left: false when its release timed out and they stay mapped.
-    fn release(self: *SlabOperand, allocator: std.mem.Allocator, s: mlx.mlx_stream) bool {
-        if (!self.present) return true;
-        const slab = self.slab orelse return true;
-        const payload = self.payload orelse return true;
-        _ = mlx.mlx_array_free(self.array);
-        // The engine's imports of the array end when its passes have run, which only its own wait lets it know.
-        if (mlx.engine.enabled) mlx.engine.close();
-        var attempt: usize = 0;
-        while (payload.released.load(.acquire) == 0 and attempt < 32) : (attempt += 1) {
-            _ = mlx.mlx_synchronize(s);
-            _ = mlx.mlx_clear_cache();
-            std.Thread.yield() catch {};
-        }
-        if (payload.released.load(.acquire) == 0) {
-            const timeouts = slab_release_timeouts.fetchAdd(1, .monotonic) + 1;
-            log.warn("[expert-stream] slab release timed out: {d} bytes stay mapped for MLX and are never freed (timeouts so far {d})\n", .{ slab.bytes.len, timeouts });
-            self.* = undefined;
-            return false;
-        }
-        slab.destroy();
-        allocator.destroy(payload);
-        self.* = undefined;
-        return true;
-    }
-
-    pub fn slotBytes(self: *const SlabOperand, slot: usize) []u8 {
-        if (!self.present) return &.{};
-        const slab = self.slab orelse return &.{};
-        return slab.bytes[slot * self.stride ..][0..self.stride];
-    }
-
-    fn viewAs(self: *const SlabOperand, template: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
-        const own = mlx.getShape(self.array);
-        const dims = mlx.getShape(template);
-        if (own.len == dims.len and std.mem.eql(c_int, own[1..], dims[1..])) {
-            // Same slot shape: slice the slot axis; one flat axis can pass MLX's 32-bit dimensions.
-            var start: [4]c_int = @splat(0);
-            var stop: [4]c_int = undefined;
-            @memcpy(stop[0..own.len], own);
-            stop[0] = @intCast(self.count);
-            const step: [4]c_int = @splat(1);
-            var view = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(view);
-            try mlx.check(mlx.mlx_slice(&view, self.array, &start, own.len, &stop, own.len, &step, own.len, s));
-            return view;
-        }
-        var flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(flat);
-        try mlx.check(mlx.mlx_reshape(&flat, self.array, &.{-1}, 1, s));
-        var prefix = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(prefix);
-        const elements: c_int = @intCast(self.count * self.stride / mlx.mlx_array_itemsize(self.array));
-        try mlx.check(mlx.mlx_slice(&prefix, flat, &.{0}, 1, &.{elements}, 1, &.{1}, 1, s));
-        var shape: [4]c_int = undefined;
-        @memcpy(shape[0..dims.len], dims);
-        shape[0] = @intCast(self.count);
-        var view = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(view);
-        try mlx.check(mlx.mlx_reshape(&view, prefix, &shape, dims.len, s));
-        return view;
-    }
-
-    fn borrow(self: *const SlabOperand) !mlx.mlx_array {
-        if (!self.present) return error.MissingExpertSlab;
-        var handle = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(handle);
-        try mlx.check(mlx.mlx_array_set(&handle, self.array));
-        return handle;
-    }
-};
-
-pub const Clock = struct {
-    io: std.Io,
-    start: std.Io.Timestamp,
-    mark_ns: u64 = 0,
-
-    pub fn init() Clock {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        return .{ .io = io, .start = std.Io.Timestamp.now(io, .boot) };
-    }
-
-    pub fn lap(self: *Clock) u64 {
-        const cumulative: u64 = @intCast(self.start.untilNow(self.io, .boot).nanoseconds);
-        const delta = cumulative - self.mark_ns;
-        self.mark_ns = cumulative;
-        return delta;
-    }
-};
-
-const HeldLease = struct {
-    slab: *io_mod.PageSlab,
-    lease: io_mod.Lease,
-};
-
-const CacheSnapshot = struct {
-    expert_to_slot: []i32,
-    slot_to_expert: []u16,
-    ages: []u64,
-    ready: []bool,
-    tick: u64,
-
-    fn take(allocator: std.mem.Allocator, cache: *const GroupCache) !CacheSnapshot {
-        const expert_to_slot = try allocator.dupe(i32, cache.expert_to_slot);
-        errdefer allocator.free(expert_to_slot);
-        const slot_to_expert = try allocator.dupe(u16, cache.slot_to_expert);
-        errdefer allocator.free(slot_to_expert);
-        const ages = try allocator.dupe(u64, cache.ages);
-        errdefer allocator.free(ages);
-        return .{ .expert_to_slot = expert_to_slot, .slot_to_expert = slot_to_expert, .ages = ages, .ready = try allocator.dupe(bool, cache.ready), .tick = cache.tick };
-    }
-
-    fn restore(self: *const CacheSnapshot, cache: *GroupCache) void {
-        @memcpy(cache.expert_to_slot, self.expert_to_slot);
-        @memcpy(cache.slot_to_expert, self.slot_to_expert);
-        @memcpy(cache.ages, self.ages);
-        @memcpy(cache.ready, self.ready);
-        cache.tick = self.tick;
-    }
-
-    fn deinit(self: *CacheSnapshot, allocator: std.mem.Allocator) void {
-        allocator.free(self.expert_to_slot);
-        allocator.free(self.slot_to_expert);
-        allocator.free(self.ages);
-        allocator.free(self.ready);
-        self.* = undefined;
-    }
-};
-
-const AgedSlot = struct { slot: u16, age: u64 };
-
-/// What puts a cache back as it was before a `resolve`. Experts that all sit ready only touch their slots' ages and
-/// the tick, which a log of those ages undoes; a miss can move any slot and takes a full copy.
-const CacheUndo = union(enum) {
-    touched: struct { tick: u64, first: usize, end: usize },
-    full: CacheSnapshot,
-
-    /// The log is the caller's, kept across routes; `experts` are the group-local ids about to be resolved.
-    fn begin(allocator: std.mem.Allocator, aged: *std.ArrayList(AgedSlot), cache: *const GroupCache, experts: []const u16) !CacheUndo {
-        if (allReady(cache, experts) and experts.len <= cache.ages.len) {
-            const first = aged.items.len;
-            for (experts) |expert| {
-                const slot: u16 = @intCast(cache.expert_to_slot[expert]);
-                try aged.append(allocator, .{ .slot = slot, .age = cache.ages[slot] });
-            }
-            return .{ .touched = .{ .tick = cache.tick, .first = first, .end = aged.items.len } };
-        }
-        return .{ .full = try CacheSnapshot.take(allocator, cache) };
-    }
-
-    fn allReady(cache: *const GroupCache, experts: []const u16) bool {
-        for (experts) |expert| {
-            if (expert >= cache.expert_to_slot.len) return false;
-            const raw = cache.expert_to_slot[expert];
-            if (raw < 0 or !cache.ready[@intCast(raw)]) return false;
-        }
-        return true;
-    }
-
-    fn restore(self: *const CacheUndo, aged: []const AgedSlot, cache: *GroupCache) void {
-        switch (self.*) {
-            .touched => |t| {
-                for (aged[t.first..t.end]) |entry| cache.ages[entry.slot] = entry.age;
-                cache.tick = t.tick;
-            },
-            .full => |*snapshot| snapshot.restore(cache),
-        }
-    }
-
-    fn deinit(self: *CacheUndo, allocator: std.mem.Allocator) void {
-        switch (self.*) {
-            .touched => {},
-            .full => |*snapshot| snapshot.deinit(allocator),
-        }
-    }
-};
-
-fn abortFill(operand: *SlabOperand) void {
-    if (!operand.present) return;
-    const slab = operand.slab orelse return;
-    _ = slab.publish() catch {};
-    slab.retire() catch {};
-}
-
-fn releaseHeld(held: []const ?HeldLease) void {
-    for (held) |entry| {
-        const taken = entry orelse continue;
-        taken.slab.release(taken.lease) catch {};
-        taken.slab.retire() catch {};
-    }
-}
-
-/// RAII transaction guarding a fill's slab fill-locks, cache-map undo state, range marks, and published leases.
-///
-/// Structural guarantees:
-/// 1. `beginSlabs` acquires slab fill-locks one by one and aborts any partially acquired slabs immediately if
-///    slab `k` fails (e.g. `SlabLeased`/`SlabFilling`/`MissingExpertSlab`) — no slab can remain wedged in `.filling`.
-/// 2. `markIoStarted` is the write barrier called immediately before any cache-slot byte or kept-scale overwrite.
-///    Before the barrier, rollback restores the pre-fill `GroupCache` via `CacheUndo`; after it, rollback empties
-///    unready slots (`invalidateUnready`) and never puts the old map back over overwritten bytes.
-/// 3. `publishAndLease` tracks acquired leases inside the transaction until `commit()` hands them off, so any
-///    subsequent allocation or view failure releases and retires them automatically.
-/// 4. `markRange` reserves storage before `fill_marks.add` so no range mark can leak on OOM.
-const FillTxn = struct {
-    const max_sets = 2;
-    const BeginMode = enum { all, present_only };
-    const State = enum { active, committed, rolled_back };
-
-    const SlabSet = struct {
-        slabs: []SlabOperand = &.{},
-        begun: usize = 0,
-        skip_absent: bool = false,
-        retired: bool = false,
-        leased: bool = false,
-    };
-
-    const CacheSlot = struct {
-        cache: *GroupCache,
-        undo: CacheUndo,
-    };
-
-    allocator: std.mem.Allocator,
-    age_log: ?*std.ArrayList(AgedSlot) = null,
-    caches: [quant.rate_group_limit]CacheSlot = undefined,
-    cache_count: usize = 0,
-    sets: [max_sets]SlabSet = @splat(.{}),
-    set_count: usize = 0,
-    held: [HELD_MAX]?HeldLease = @splat(null),
-    held_count: usize = 0,
-    marks: std.ArrayList(usize) = .empty,
-    io_started: bool = false,
-    state: State = .active,
-
-    fn init(allocator: std.mem.Allocator, age_log: ?*std.ArrayList(AgedSlot)) FillTxn {
-        return .{ .allocator = allocator, .age_log = age_log };
-    }
-
-    fn deinit(self: *FillTxn) void {
-        if (self.state == .active) self.rollback();
-        for (self.caches[0..self.cache_count]) |*entry| entry.undo.deinit(self.allocator);
-        self.marks.deinit(self.allocator);
-        self.* = undefined;
-    }
-
-    fn abortSlabSet(slabs: []SlabOperand, skip_absent: bool) void {
-        for (slabs) |*operand| {
-            if (skip_absent and !operand.present) continue;
-            const slab = operand.slab orelse continue;
-            _ = slab.publish() catch {};
-            slab.retire() catch {};
-        }
-    }
-
-    /// Captures a `CacheUndo` for `cache` before resolving `experts` (uses `age_log` for the hit-only fast path).
-    fn captureUndo(self: *FillTxn, cache: *GroupCache, experts: []const u16, snapshot_counter: ?*u64) !void {
-        std.debug.assert(self.cache_count < self.caches.len);
-        const undo: CacheUndo = if (self.age_log) |log_list|
-            try CacheUndo.begin(self.allocator, log_list, cache, experts)
-        else
-            .{ .full = try CacheSnapshot.take(self.allocator, cache) };
-        if (snapshot_counter) |counter| counter.* += @intFromBool(undo == .full);
-        self.caches[self.cache_count] = .{ .cache = cache, .undo = undo };
-        self.cache_count += 1;
-    }
-
-    /// Captures a full `CacheSnapshot` for `cache` (for paths that do not share `age_log`).
-    fn captureSnapshot(self: *FillTxn, cache: *GroupCache, snapshot_counter: ?*u64) !void {
-        std.debug.assert(self.cache_count < self.caches.len);
-        const snap = try CacheSnapshot.take(self.allocator, cache);
-        if (snapshot_counter) |counter| counter.* += 1;
-        self.caches[self.cache_count] = .{ .cache = cache, .undo = .{ .full = snap } };
-        self.cache_count += 1;
-    }
-
-    /// Atomically acquires fill-locks on `slabs`, returning the set index.
-    /// If slab `k` fails, slabs `0..k-1` are aborted before returning the error.
-    fn beginSlabs(self: *FillTxn, slabs: []SlabOperand, mode: BeginMode) !usize {
-        std.debug.assert(self.set_count < max_sets);
-        const idx = self.set_count;
-        const skip_absent = mode == .present_only;
-        var begun: usize = 0;
-        errdefer abortSlabSet(slabs[0..begun], skip_absent);
-        while (begun < slabs.len) : (begun += 1) {
-            if (skip_absent and !slabs[begun].present) continue;
-            const slab = slabs[begun].slab orelse return error.MissingExpertSlab;
-            _ = try slab.tryBeginFill();
-        }
-        self.sets[idx] = .{ .slabs = slabs, .begun = slabs.len, .skip_absent = skip_absent };
-        self.set_count += 1;
-        return idx;
-    }
-
-    /// Write barrier: call immediately before overwriting any cache-slot byte or kept scale.
-    fn markIoStarted(self: *FillTxn) void {
-        self.io_started = true;
-    }
-
-    /// Marks `[range[0], range[1])` in `fill_marks`, reserving storage first so no mark leaks on OOM.
-    fn markRange(self: *FillTxn, range: [2]usize) !void {
-        try self.marks.ensureUnusedCapacity(self.allocator, 1);
-        fill_marks.add(range[0], range[1] - range[0]);
-        self.marks.appendAssumeCapacity(range[0]);
-    }
-
-    /// Drops whole-slab `fill_marks` on all active filling sets when switching to per-stage range marks.
-    fn dropWholeMarks(self: *FillTxn) void {
-        for (self.sets[0..self.set_count]) |set| {
-            if (set.retired or set.leased) continue;
-            for (set.slabs[0..set.begun]) |*operand| {
-                if (set.skip_absent and !operand.present) continue;
-                if (operand.slab) |slab| slab.dropMark();
-            }
-        }
-    }
-
-    /// Publishes and retires every acquired slab in `set_idx` (no lease retained).
-    fn retireSet(self: *FillTxn, set_idx: usize) !void {
-        const set = &self.sets[set_idx];
-        std.debug.assert(!set.retired and !set.leased);
-        for (set.slabs[0..set.begun]) |*operand| {
-            if (set.skip_absent and !operand.present) continue;
-            const slab = operand.slab orelse return error.MissingExpertSlab;
-            _ = try slab.publish();
-            try slab.retire();
-        }
-        set.retired = true;
-    }
-
-    /// Publishes and leases every acquired slab in `set_idx`, keeping leases inside `self.held` until `commit()`.
-    fn publishAndLease(self: *FillTxn, set_idx: usize) !void {
-        const set = &self.sets[set_idx];
-        std.debug.assert(!set.retired and !set.leased);
-        for (set.slabs[0..set.begun]) |*operand| {
-            if (set.skip_absent and !operand.present) continue;
-            const slab = operand.slab orelse return error.MissingExpertSlab;
-            _ = try slab.publish();
-            const lease = try slab.lease();
-            std.debug.assert(self.held_count < HELD_MAX);
-            self.held[self.held_count] = .{ .slab = slab, .lease = lease };
-            self.held_count += 1;
-        }
-        set.leased = true;
-    }
-
-    /// Hands active filling slab ownership to a `Staged` route and disarms rollback.
-    fn commitToStaged(self: *FillTxn, st: *Staged) void {
-        std.debug.assert(self.state == .active);
-        std.debug.assert(self.set_count == st.sets);
-        std.debug.assert(self.marks.items.len == 0);
-        for (0..self.set_count) |k| st.begun[k] = self.sets[k].begun;
-        self.state = .committed;
-    }
-
-    /// Disarms rollback, removes any fill range marks owned by the transaction, and returns leases from `publishAndLease`.
-    fn commit(self: *FillTxn) [HELD_MAX]?HeldLease {
-        std.debug.assert(self.state == .active);
-        for (self.marks.items) |begin| fill_marks.remove(begin);
-        self.marks.clearRetainingCapacity();
-        self.state = .committed;
-        return self.held;
-    }
-
-    fn rollback(self: *FillTxn) void {
-        if (self.state != .active) return;
-        self.state = .rolled_back;
-
-        releaseHeld(self.held[0..self.held_count]);
-        self.held = @splat(null);
-        self.held_count = 0;
-
-        for (self.sets[0..self.set_count]) |*set| {
-            if (set.retired or set.leased) continue;
-            abortSlabSet(set.slabs[0..set.begun], set.skip_absent);
-            set.begun = 0;
-            set.retired = true;
-        }
-
-        for (self.marks.items) |begin| fill_marks.remove(begin);
-        self.marks.clearRetainingCapacity();
-
-        const aged: []const AgedSlot = if (self.age_log) |log_list| log_list.items else &.{};
-        if (self.io_started) {
-            for (self.caches[0..self.cache_count]) |entry| entry.cache.invalidateUnready();
-        } else {
-            for (self.caches[0..self.cache_count]) |*entry| entry.undo.restore(aged, entry.cache);
-        }
-    }
-};
-
-const LayerStats = struct {
-    groups: u64 = 0,
-    union_members: u64 = 0,
-    /// Host copies between a grouped layer's cache and the union workspace, and the routes that took that path.
-    copy_ns: u64 = 0,
-    unions: u64 = 0,
-    hits: u64 = 0,
-    misses: u64 = 0,
-    fill_bytes: u64 = 0,
-    host_sync_ns: u64 = 0,
-    /// Routes whose picks the host read before the experts ran.
-    host_routes: u64 = 0,
-    fill_ns: u64 = 0,
-    /// Inference-thread wall time spent waiting on fills (including any overlapped or overshooting hosted ticks).
-    fill_wait_ns: u64 = 0,
-    compute_ns: u64 = 0,
-    hosted_ns: u64 = 0,
-};
-
-/// A rate-grouped layer under streaming: one slot pool per rate group, each with its own cache over the group's
-/// experts. The layer's nine slabs hold the pools back to back (trellis flat per projection, scale rows per slot),
-/// and a `Ragged` bank over them serves the layer's routed experts by GLOBAL slot id: pool g's slots follow pool
-/// g-1's, so the bank's meta table is a function of the pool structure alone. The union workspace has the same
-/// structure with every expert of a group as a slot.
-const GroupedLayer = struct {
-    groups: quant.LayerGroups,
-    hidden: u32,
-    inter: u32,
-    slots: [quant.rate_group_limit]u32 = @splat(0),
-    slot_base: [quant.rate_group_limit]u32 = @splat(0),
-    /// Where group g's union slots start in the layer's union bank: the kept experts of the groups before it.
-    union_base: [quant.rate_group_limit]u32 = @splat(0),
-    cache_slots: u32 = 0,
-    cache_off: [quant.rate_group_limit][3]u64 = @splat(@splat(0)),
-    union_off: [quant.rate_group_limit][3]u64 = @splat(@splat(0)),
-    caches: [quant.rate_group_limit]GroupCache = undefined,
-    caches_made: usize = 0,
-    cache_ragged: Ragged = .{},
-    union_ragged: Ragged = .{},
-    tile_major: bool = false,
-    /// The source stores trellis tiles already in the pools' tile-major order: a fill reads them as they are.
-    source_tile_major: bool = false,
-
-    fn init(allocator: std.mem.Allocator, groups: quant.LayerGroups, hidden: u32, inter: u32, allot_bytes: u64, tile_major: bool, source_tile_major: bool) !GroupedLayer {
-        var self: GroupedLayer = .{ .groups = groups, .hidden = hidden, .inter = inter, .tile_major = tile_major, .source_tile_major = source_tile_major };
-        errdefer self.deinitCaches();
-        try self.sizePools(allot_bytes);
-        var union_at: [3]u64 = @splat(0);
-        var cache_at: [3]u64 = @splat(0);
-        var union_slots: u32 = 0;
-        for (0..groups.count) |g| {
-            self.slot_base[g] = self.cache_slots;
-            self.cache_slots += self.slots[g];
-            self.union_base[g] = union_slots;
-            union_slots += groups.keptOf(g);
-            for (0..3) |pi| {
-                cache_at[pi] = self.padTo(cache_at[pi]);
-                union_at[pi] = self.padTo(union_at[pi]);
-                self.cache_off[g][pi] = cache_at[pi];
-                self.union_off[g][pi] = union_at[pi];
-                cache_at[pi] += self.slots[g] * self.trellisBytes(g, pi);
-                union_at[pi] += @as(u64, groups.keptOf(g)) * self.trellisBytes(g, pi);
-            }
-        }
-        try self.initCaches(allocator);
-        return self;
-    }
-
-    /// `at` moved up to the next pool start; every pool of a layer whose pack lies page-aligned starts on a page.
-    fn padTo(self: *const GroupedLayer, at: u64) u64 {
-        return if (self.groups.align_bytes == 0) at else std.mem.alignForward(u64, at, self.groups.align_bytes);
-    }
-
-    fn alignWords(self: *const GroupedLayer) u64 {
-        return @max(1, self.groups.align_bytes / 2);
-    }
-
-    fn expertCount(self: *const GroupedLayer) usize {
-        const last = self.groups.count - 1;
-        return @as(usize, self.groups.base[last]) + self.groups.experts[last];
-    }
-
-    fn expertBytes(self: *const GroupedLayer, g: usize) u64 {
-        return self.groups.expertBytes(g, self.hidden, self.inter);
-    }
-
-    /// Splits `allot_bytes` (the ledger's bill for the layer) so every pool caches the same fraction of its experts and
-    /// the pools never hold more than was billed. A group that cannot afford one expert of its share is pinned at one
-    /// slot, paid first; `ExpertCacheTooSmall` when one slot per group does not fit.
-    fn sizePools(self: *GroupedLayer, allot_bytes: u64) !void {
-        const count: usize = self.groups.count;
-        const pad = self.groups.padBytes();
-        var pinned: [quant.rate_group_limit]bool = @splat(false);
-        while (true) {
-            var spare = std.math.sub(u64, allot_bytes, pad) catch return error.ExpertCacheTooSmall;
-            var free_bytes: u64 = 0;
-            for (0..count) |g| {
-                if (!pinned[g]) {
-                    free_bytes += @as(u64, self.groups.keptOf(g)) * self.expertBytes(g);
-                    continue;
-                }
-                self.slots[g] = 1;
-                spare = std.math.sub(u64, spare, self.expertBytes(g)) catch return error.ExpertCacheTooSmall;
-            }
-            var changed = false;
-            for (0..count) |g| {
-                if (pinned[g]) continue;
-                const fit = spare * self.groups.keptOf(g) / free_bytes;
-                if (fit == 0) {
-                    pinned[g] = true;
-                    changed = true;
-                } else self.slots[g] = @intCast(@min(fit, self.groups.keptOf(g)));
-            }
-            if (!changed) return;
-        }
-    }
-
-    fn deinitCaches(self: *GroupedLayer) void {
-        for (self.caches[0..self.caches_made]) |*cache| cache.deinit();
-        self.caches_made = 0;
-    }
-
-    fn resetCaches(self: *GroupedLayer) void {
-        for (self.caches[0..self.caches_made]) |*cache| {
-            cache.tick = 0;
-            @memset(cache.expert_to_slot, -1);
-            @memset(cache.slot_to_expert, std.math.maxInt(u16));
-            @memset(cache.ages, 0);
-            @memset(cache.ready, false);
-            @memset(cache.swap_starved, 0);
-        }
-    }
-
-    fn deinitBanks(self: *GroupedLayer) void {
-        self.cache_ragged.deinit();
-        self.union_ragged.deinit();
-    }
-
-    fn tiles(self: *const GroupedLayer) u64 {
-        return @as(u64, self.hidden / 16) * (self.inter / 16);
-    }
-
-    fn trellisBytes(self: *const GroupedLayer, g: usize, pi: usize) u64 {
-        return self.tiles() * self.groups.n[g][pi] * 2;
-    }
-
-    /// Elements of projection pi's flat trellis storage holding `per_group[g]` slots of every group.
-    fn trellisElems(self: *const GroupedLayer, pi: usize, per_group: []const u32) usize {
-        var bytes: u64 = 0;
-        for (0..self.groups.count) |g| bytes = self.padTo(bytes) + @as(u64, per_group[g]) * self.trellisBytes(g, pi);
-        return @intCast(bytes / 2);
-    }
-
-    /// Bytes of one slot's piece of component `ci` in group g.
-    fn pieceBytes(self: *const GroupedLayer, g: usize, ci: usize) u64 {
-        const pi = ci / 3;
-        return switch (ci % 3) {
-            0 => self.trellisBytes(g, pi),
-            1 => @as(u64, if (pi == 2) self.inter else self.hidden) * 2,
-            else => @as(u64, if (pi == 2) self.hidden else self.inter) * 2,
-        };
-    }
-
-    fn region(self: *const GroupedLayer, operand: *const SlabOperand, g: usize, ci: usize, row: u64, in_cache: bool) []u8 {
-        const bytes = operand.slab.?.bytes;
-        const len = self.pieceBytes(g, ci);
-        const at = if (ci % 3 == 0)
-            (if (in_cache) self.cache_off[g][ci / 3] else self.union_off[g][ci / 3]) + row * len
-        else
-            ((if (in_cache) self.slot_base[g] else self.union_base[g]) + row) * len;
-        return bytes[@intCast(at)..][0..@intCast(len)];
-    }
-
-    /// The fill of component `ci` of one expert of group `g` from `source` into `dst`; a trellis lands tile-major
-    /// when the layer is, by a reshuffle unless the source already is.
-    fn fillSpan(self: *const GroupedLayer, source: SourceSpan, dst: []u8, g: usize, ci: usize) io_mod.FillSpan {
-        var span: io_mod.FillSpan = .{ .file = source.file, .offset = source.offset, .len = source.len, .dst = dst.ptr, .strided = source.strided };
-        if (self.tile_major and !self.source_tile_major and ci % 3 == 0) {
-            const pi = ci / 3;
-            const it: u32 = (if (pi == 2) self.inter else self.hidden) / 16;
-            const ot: u32 = (if (pi == 2) self.hidden else self.inter) / 16;
-            span.tile = .{ .it = it, .ot = ot, .n = self.groups.n[g][pi] };
-        }
-        return span;
-    }
-
-    fn cacheRegion(self: *const GroupedLayer, operand: *const SlabOperand, g: usize, ci: usize, slot: u64) []u8 {
-        return self.region(operand, g, ci, slot, true);
-    }
-
-    fn unionRegion(self: *const GroupedLayer, operand: *const SlabOperand, g: usize, ci: usize, position: u64) []u8 {
-        return self.region(operand, g, ci, position, false);
-    }
-
-    fn pools(self: *const GroupedLayer, in_union: bool, out: *[quant.rate_group_limit]rate_groups_pool) []const rate_groups_pool {
-        for (0..self.groups.count) |g| out[g] = .{ .slots = if (in_union) self.groups.keptOf(g) else self.slots[g], .rates = self.groups.n[g] };
-        return out[0..self.groups.count];
-    }
-
-    fn buildBanks(self: *GroupedLayer, s: mlx.mlx_stream, cache: []const SlabOperand, union_set: []const SlabOperand) !void {
-        try self.buildCacheBank(s, cache);
-        errdefer self.cache_ragged.deinit();
-        var pool_buf: [quant.rate_group_limit]rate_groups_pool = undefined;
-        self.union_ragged = try Ragged.initPoolsAligned(s, self.hidden, self.inter, self.pools(true, &pool_buf), self.alignWords(), slabTriple(union_set, 0), slabTriple(union_set, 1), slabTriple(union_set, 2));
-        self.union_ragged.tile_major = self.tile_major;
-    }
-
-    fn makeCacheBank(self: *const GroupedLayer, s: mlx.mlx_stream, cache: []const SlabOperand) !Ragged {
-        if (@import("builtin").is_test) {
-            if (alias_bank_fail_after_for_test) |left| {
-                if (left == 0) {
-                    alias_bank_fail_after_for_test = null;
-                    return error.AliasCacheBankFailed;
-                }
-                alias_bank_fail_after_for_test = left - 1;
-            }
-        }
-        var pool_buf: [quant.rate_group_limit]rate_groups_pool = undefined;
-        var bank = try Ragged.initPoolsAligned(s, self.hidden, self.inter, self.pools(false, &pool_buf), self.alignWords(), slabTriple(cache, 0), slabTriple(cache, 1), slabTriple(cache, 2));
-        bank.tile_major = self.tile_major;
-        return bank;
-    }
-
-    fn buildCacheBank(self: *GroupedLayer, s: mlx.mlx_stream, cache: []const SlabOperand) !void {
-        self.cache_ragged = try self.makeCacheBank(s, cache);
-    }
-
-    fn initCaches(self: *GroupedLayer, allocator: std.mem.Allocator) !void {
-        errdefer self.deinitCaches();
-        for (0..self.groups.count) |g| {
-            self.caches[g] = try GroupCache.init(allocator, @intCast(self.slots[g]), self.groups.experts[g]);
-            self.caches_made += 1;
-        }
-    }
-};
-
-const rate_groups_pool = sushi_exl3.rate_groups.Pool;
-
-/// The arrays of part `part` (0 trellis, 1 suh, 2 svh) of the three projections.
-fn slabTriple(set: []const SlabOperand, part: usize) [3]mlx.mlx_array {
-    return .{ set[part].array, set[3 + part].array, set[6 + part].array };
-}
-
-const LayerState = struct {
-    cache: GroupCache,
-    /// Set for a rate-grouped layer: its pools replace `cache`.
-    grouped: ?*GroupedLayer = null,
-    active: bool = false,
-    /// Released for a prefill's working set (`Engine.borrowLayer`): no pool, every route reads into the union workspace.
-    borrowed: bool = false,
-    /// True while this layer's pool slabs alias sub-slices of the shared static arena tail.
-    aliased: bool = false,
-    /// Sub-slices of the shared arena tail assigned to each component slab while `aliased` is true.
-    alias_slices: [][]align(io_mod.align_bytes) u8 = &.{},
-    /// The experts the pool held when it was released (global ids), read back by `Engine.restoreLayer`, and the bytes the
-    /// release gave back.
-    saved: []u16 = &.{},
-    lent: u64 = 0,
-    /// What the pool's release moved in `lentReading` (`Engine.lentOutstanding`), its union workspace not netted out.
-    lent_read: i64 = 0,
-    /// A resident pack's int32 `[experts]` map from expert id to its global slot in the cache bank; null while released.
-    resident_map: mlx.mlx_array = .{ .ctx = null },
-    /// A rate-grouped layer's `substituteMisses` starvation counts, by global expert id.
-    starved: []u8 = &.{},
-    slabs: []SlabOperand = &.{},
-    stats: LayerStats = .{},
-    spec_host: []i32 = &.{},
-    spec_slots: mlx.mlx_array = .{ .ctx = null },
-    spec_raw: mlx.mlx_array = .{ .ctx = null },
-    /// f32 `[experts]` pick-score penalty of `spec_host` (`biasPenalty`); null context while the engine's bias is off.
-    spec_pen: mlx.mlx_array = .{ .ctx = null },
-    /// True once pre-allocated on Cooler so subsequent updates overwrite in place (`hostWritable`) with zero allocs.
-    spec_fixed: bool = false,
-    spec_dirty: bool = false,
-
-    /// Brings the host map and its GPU copy up to the cache. The pair only ever
-    /// changes together: a failure leaves no GPU map and a host map that forces
-    /// the next call to rebuild.
-    /// `cache_bias` > 0 also builds the map's pick-score penalty (`spec_pen`).
-    fn refreshSpec(self: *LayerState, allocator: std.mem.Allocator, s: mlx.mlx_stream, cache_bias: f32) !void {
-        try self.refreshSpecHost(allocator);
-        if (self.spec_fixed and self.spec_slots.ctx != null) {
-            if (!self.spec_dirty) return;
-            const slots_dst = std.mem.bytesAsSlice(i32, @as([]align(4) u8, @alignCast(try mlx.engine.hostWritable(self.spec_slots))));
-            for (slots_dst, self.spec_host) |*dst, host| dst.* = @max(host, 0);
-            if (self.spec_raw.ctx != null) {
-                const raw_dst = std.mem.bytesAsSlice(i32, @as([]align(4) u8, @alignCast(try mlx.engine.hostWritable(self.spec_raw))));
-                @memcpy(raw_dst, self.spec_host);
-            }
-            if (cache_bias > 0 and self.spec_pen.ctx != null) {
-                const pen_dst = std.mem.bytesAsSlice(f32, @as([]align(4) u8, @alignCast(try mlx.engine.hostWritable(self.spec_pen))));
-                plan_mod.biasPenalty(self.spec_host, cache_bias, pen_dst);
-            }
-            self.spec_dirty = false;
-            return;
-        }
-        if (self.spec_slots.ctx != null) return;
-        const experts = self.spec_host.len;
-        errdefer {
-            if (self.spec_slots.ctx != null) _ = mlx.mlx_array_free(self.spec_slots);
-            self.spec_slots = .{ .ctx = null };
-            if (self.spec_raw.ctx != null) _ = mlx.mlx_array_free(self.spec_raw);
-            self.spec_raw = .{ .ctx = null };
-            if (self.spec_pen.ctx != null) _ = mlx.mlx_array_free(self.spec_pen);
-            self.spec_pen = .{ .ctx = null };
-            @memset(self.spec_host, -2);
-        }
-        const gpu = try allocator.alloc(i32, experts);
-        defer allocator.free(gpu);
-        for (gpu, self.spec_host) |*slot, host| slot.* = @max(host, 0);
-        if (@import("builtin").is_test and spec_alloc_fail_for_test) {
-            spec_alloc_fail_for_test = false;
-            return error.ExpertSpecMapAlloc;
-        }
-        const scope = mlx.engine.enter(s);
-        defer scope.end();
-        const fresh = try mlx.newData(gpu.ptr, &[_]c_int{@intCast(experts)}, .int32);
-        if (fresh.ctx == null) return error.ExpertSpecMapAlloc;
-        errdefer _ = mlx.mlx_array_free(fresh);
-        var pen: mlx.mlx_array = .{ .ctx = null };
-        if (cache_bias > 0) {
-            const host_pen = try allocator.alloc(f32, experts);
-            defer allocator.free(host_pen);
-            plan_mod.biasPenalty(self.spec_host, cache_bias, host_pen);
-            pen = try mlx.newData(host_pen.ptr, &[_]c_int{@intCast(experts)}, .float32);
-        }
-        errdefer if (pen.ctx != null) {
-            _ = mlx.mlx_array_free(pen);
-        };
-        const raw = try mlx.newData(self.spec_host.ptr, &[_]c_int{@intCast(experts)}, .int32);
-        if (raw.ctx == null) return error.ExpertSpecMapAlloc;
-        if (self.spec_slots.ctx != null) _ = mlx.mlx_array_free(self.spec_slots);
-        self.spec_slots = fresh;
-        if (self.spec_raw.ctx != null) _ = mlx.mlx_array_free(self.spec_raw);
-        self.spec_raw = raw;
-        if (self.spec_pen.ctx != null) _ = mlx.mlx_array_free(self.spec_pen);
-        self.spec_pen = pen;
-        // Freshly allocated `spec_slots`/`spec_raw`/`spec_pen` already match `spec_host`.
-        self.spec_dirty = false;
-    }
-
-    /// Brings the host map up to the cache; a GPU copy it no longer matches goes, for `refreshSpec` to make again.
-    fn refreshSpecHost(self: *LayerState, allocator: std.mem.Allocator) !void {
-        const experts = if (self.grouped) |gl| gl.expertCount() else self.cache.expert_to_slot.len;
-        if (self.spec_host.len != experts) {
-            if (self.spec_host.len != 0) allocator.free(self.spec_host);
-            self.spec_host = &.{};
-            self.spec_host = try allocator.alloc(i32, experts);
-            @memset(self.spec_host, -2);
-        }
-        const changed = if (self.grouped) |gl| refreshGroupedSpecMap(gl, self.spec_host) else refreshSpecMap(self.cache.expert_to_slot, self.cache.ready, self.spec_host);
-        if (!changed) return;
-        if (self.spec_fixed) {
-            self.spec_dirty = true;
-            return;
-        }
-        for ([_]*mlx.mlx_array{ &self.spec_slots, &self.spec_raw, &self.spec_pen }) |a| {
-            if (a.ctx != null) _ = mlx.mlx_array_free(a.*);
-            a.* = .{ .ctx = null };
-        }
-    }
-};
-
-var spec_alloc_fail_for_test = false;
-var alias_bank_fail_after_for_test: ?usize = null;
-
-/// RAII staging transactions for arena-tail aliasing (`installAliasedLayers`) and lease handoff (`acquireAliasLease`).
-/// Every fallible allocation, Metal wrapper build, or arena lease acquisition completes BEFORE any `LayerState`
-/// is mutated; the final commit loop is infallible so UAF, double-free, and partial layer mutation are impossible.
-const AliasTransaction = struct {
-    const Install = struct {
-        const Entry = struct {
-            layer_index: u16,
-            slices: [][]align(io_mod.align_bytes) u8,
-            slabs: []SlabOperand,
-            bank: Ragged,
-        };
-
-        engine: *Engine,
-        entries: std.ArrayList(Entry) = .empty,
-        created_union: bool = false,
-        committed: bool = false,
-
-        fn init(engine: *Engine) Install {
-            return .{ .engine = engine };
-        }
-
-        fn deinit(self: *Install) void {
-            const allocator = self.engine.allocator;
-            if (!self.committed) {
-                for (self.entries.items) |*entry| {
-                    // Release bank references to `entry.slabs` before destroying the slab operands.
-                    entry.bank.deinit();
-                    for (entry.slabs) |*operand| operand.destroy(allocator, self.engine.s);
-                    allocator.free(entry.slabs);
-                    allocator.free(entry.slices);
-                }
-                if (self.created_union) self.engine.dropUnion();
-            }
-            self.entries.deinit(allocator);
-            self.* = undefined;
-        }
-
-        fn ensureUnion(self: *Install, borrow_from: u16) !void {
-            if (self.engine.grouped_union.len != 0) return;
-            try self.engine.ensureUnionFrom(@min(self.engine.borrow_from, borrow_from));
-            self.created_union = true;
-        }
-
-        fn stageLayer(self: *Install, li: u16, gl: *GroupedLayer, tail: []align(io_mod.align_bytes) u8, offset: usize) !usize {
-            const allocator = self.engine.allocator;
-            try self.entries.ensureUnusedCapacity(allocator, 1);
-
-            const slices = try allocator.alloc([]align(io_mod.align_bytes) u8, quant.component_count);
-            errdefer allocator.free(slices);
-            var cursor = offset;
-            const per_group = gl.slots[0..gl.groups.count];
-            for (slices, 0..) |*dst_slice, ci| {
-                const sz = groupedSlabBytes(gl, per_group, gl.cache_slots, null, ci);
-                dst_slice.* = @alignCast(tail[cursor..][0..sz]);
-                cursor += sz;
-            }
-
-            const new_slabs = try createGroupedSlabsAliased(allocator, gl, per_group, gl.cache_slots, self.engine.s, slices);
-            errdefer {
-                for (new_slabs) |*operand| operand.destroy(allocator, self.engine.s);
-                allocator.free(new_slabs);
-            }
-
-            const new_bank = try gl.makeCacheBank(self.engine.s, new_slabs);
-
-            self.entries.appendAssumeCapacity(.{
-                .layer_index = li,
-                .slices = slices,
-                .slabs = new_slabs,
-                .bank = new_bank,
-            });
-            return cursor;
-        }
-
-        /// Infallibly copies warm slab bytes into `tail` and swaps all staged layers into `engine.layers`.
-        /// When zero layers were staged, leaves `committed == false` so `deinit()` tears down any `created_union`.
-        fn commit(self: *Install) usize {
-            if (self.entries.items.len == 0) return 0;
-            const allocator = self.engine.allocator;
-            for (self.entries.items) |entry| {
-                const layer = &self.engine.layers[entry.layer_index];
-                const gl = layer.grouped.?;
-                if (layer.slabs.len == quant.component_count) {
-                    for (layer.slabs, entry.slabs) |old, new| {
-                        if (!old.present or !new.present) continue;
-                        const ob = (old.slab orelse continue).bytes;
-                        const nb = (new.slab orelse continue).bytes;
-                        const copy_len = @min(ob.len, nb.len);
-                        @memcpy(nb[0..copy_len], ob[0..copy_len]);
-                    }
-                }
-                gl.cache_ragged.deinit();
-                for (layer.slabs) |*operand| operand.destroy(allocator, self.engine.s);
-                if (layer.slabs.len != 0) allocator.free(layer.slabs);
-                layer.slabs = entry.slabs;
-                layer.alias_slices = entry.slices;
-                layer.aliased = true;
-                gl.cache_ragged = entry.bank;
-            }
-            self.committed = true;
-            return self.entries.items.len;
-        }
-    };
-
-    const Lease = struct {
-        const Entry = struct {
-            layer_index: u16,
-            saved: []u16,
-        };
-
-        engine: *Engine,
-        entries: std.ArrayList(Entry) = .empty,
-        committed: bool = false,
-
-        fn init(engine: *Engine) Lease {
-            return .{ .engine = engine };
-        }
-
-        fn deinit(self: *Lease) void {
-            if (self.entries.capacity != 0) {
-                const allocator = self.engine.allocator;
-                if (!self.committed) {
-                    for (self.entries.items) |entry| {
-                        if (entry.saved.len != 0) allocator.free(entry.saved);
-                    }
-                }
-                self.entries.deinit(allocator);
-            }
-            self.* = undefined;
-        }
-
-        fn stageLayers(self: *Lease) !void {
-            var eligible: usize = 0;
-            for (self.engine.layers) |*layer| {
-                if (layer.aliased and layer.active and !layer.borrowed and layer.grouped != null) eligible += 1;
-            }
-            if (eligible == 0) return;
-            const allocator = self.engine.allocator;
-            try self.entries.ensureTotalCapacity(allocator, eligible);
-            for (self.engine.layers, 0..) |*layer, li| {
-                if (!layer.aliased or !layer.active or layer.borrowed) continue;
-                const gl = layer.grouped orelse continue;
-                self.engine.prefetchWait(@intCast(li));
-                var ready_count: usize = 0;
-                for (gl.caches[0..gl.caches_made]) |*cache| {
-                    for (cache.slot_to_expert, cache.ready) |expert, ready| {
-                        if (ready and expert != std.math.maxInt(u16)) ready_count += 1;
-                    }
-                }
-                const saved: []u16 = if (ready_count == 0) &.{} else try allocator.alloc(u16, ready_count);
-                var at: usize = 0;
-                for (gl.caches[0..gl.caches_made], 0..) |*cache, g| {
-                    for (cache.slot_to_expert, cache.ready) |expert, ready| {
-                        if (ready and expert != std.math.maxInt(u16)) {
-                            saved[at] = @intCast(gl.groups.base[g] + expert);
-                            at += 1;
-                        }
-                    }
-                }
-                self.entries.appendAssumeCapacity(.{ .layer_index = @intCast(li), .saved = saved });
-            }
-        }
-
-        /// Acquires the arena tail lease first, then infallibly commits every staged layer's saved list and cache reset.
-        fn takeAndCommit(self: *Lease) !void {
-            try core.arenaTakeLease();
-            if (self.entries.items.len == 0) {
-                self.committed = true;
-                return;
-            }
-            const allocator = self.engine.allocator;
-            for (self.entries.items) |entry| {
-                const layer = &self.engine.layers[entry.layer_index];
-                const gl = layer.grouped.?;
-                if (layer.saved.len != 0) allocator.free(layer.saved);
-                layer.saved = entry.saved;
-                gl.resetCaches();
-                layer.borrowed = true;
-                layer.spec_dirty = true;
-            }
-            self.committed = true;
-        }
-    };
-};
-
-/// Writes the slot each expert reads from as the cache stands (-1 = not a ready
-/// hit) into `out`; returns whether any entry changed.
-pub fn refreshSpecMap(expert_to_slot: []const i32, ready: []const bool, out: []i32) bool {
-    var changed = false;
-    for (out, expert_to_slot) |*cached, raw| {
-        const now: i32 = if (raw >= 0 and ready[@intCast(raw)]) raw else -1;
-        if (cached.* != now) {
-            cached.* = now;
-            changed = true;
-        }
-    }
-    return changed;
-}
-
-/// `refreshSpecMap` for a rate-grouped layer: the GLOBAL slot of each expert (its pool's base plus its slot).
-fn refreshGroupedSpecMap(gl: *const GroupedLayer, out: []i32) bool {
-    var changed = false;
-    for (0..gl.groups.count) |g| {
-        const cache = &gl.caches[g];
-        const base = gl.groups.base[g];
-        for (cache.expert_to_slot, 0..) |raw, local| {
-            const now: i32 = if (raw >= 0 and cache.ready[@intCast(raw)]) @as(i32, @intCast(gl.slot_base[g])) + raw else -1;
-            if (out[base + local] != now) {
-                out[base + local] = now;
-                changed = true;
-            }
-        }
-    }
-    return changed;
-}
-
-/// A speculative expert result is exact only when the host resolution read
-/// every routed id from the slot the GPU gathered for it.
-pub fn specMatches(map: []const i32, ids: []const u16, remapped: []const u16, workspace: bool) bool {
-    if (workspace or ids.len != remapped.len) return false;
-    for (ids, remapped) |expert, slot| if (!specPickHeld(map, expert, slot)) return false;
-    return true;
-}
-
-/// Whether the GPU read `expert` from `slot`, the slot the host resolved it to.
-pub fn specPickHeld(map: []const i32, expert: u16, slot: u16) bool {
-    return expert < map.len and map[expert] >= 0 and map[expert] == slot;
-}
-
-fn createSlabSet(allocator: std.mem.Allocator, store: *const ExpertStore, count: u32, s: mlx.mlx_stream) ![]SlabOperand {
-    return createSlabSetAt(allocator, store, null, count, s);
-}
-
-fn createSlabSetAt(allocator: std.mem.Allocator, store: *const ExpertStore, layer: ?u16, count: u32, s: mlx.mlx_stream) ![]SlabOperand {
-    const n = store.componentCount();
-    const slabs = try allocator.alloc(SlabOperand, n);
-    errdefer allocator.free(slabs);
-    var made: usize = 0;
-    errdefer for (slabs[0..made]) |*operand| operand.destroy(allocator, s);
-    while (made < n) : (made += 1) {
-        const spec = if (layer) |li| store.slabSpecAt(li, made) else store.slabSpec(made);
-        slabs[made] = if (!store.componentPresent(made) or spec.slot_bytes == 0)
-            SlabOperand.absent()
-        else if (spec.exl3 and spec.packed_n != 0)
-            try SlabOperand.createShaped(allocator, count, &.{ @intCast(spec.rows), @intCast(spec.cols / spec.packed_n), @intCast(spec.packed_n) }, spec.dtype, spec.elem_bytes, s)
-        else if (spec.exl3)
-            try SlabOperand.createShaped(allocator, count, &.{@intCast(spec.cols)}, spec.dtype, spec.elem_bytes, s)
-        else
-            try SlabOperand.createTyped(allocator, count, spec.rows, spec.cols, spec.dtype, spec.elem_bytes, s);
-    }
-    return slabs;
-}
-
-/// The nine slabs of a rate-grouped layer's cache (`slots` per group) or, with `slots` null, of the union workspace
-/// (`elems` trellis elements per projection): trellis flat per projection, `rows` scale rows. Scale widths and
-/// dtypes come from `layer`.
-fn groupedSlabBytes(layer: *const GroupedLayer, slots: ?[]const u32, rows: u32, elems: ?[3]usize, made: usize) usize {
-    const pi = made / 3;
-    const raw: usize = if (made % 3 == 0)
-        (if (slots) |per_group| layer.trellisElems(pi, per_group) else elems.?[pi]) * 2
-    else
-        @as(usize, rows) * @as(usize, @intCast(layer.pieceBytes(0, made)));
-    return io_mod.pageRoundUp(raw);
-}
-
-/// Page-rounded total backing bytes required to alias all rate-grouped cache slabs for `layer`.
-pub fn layerSlabBytes(layer: *const GroupedLayer) u64 {
-    const per_group = layer.slots[0..layer.groups.count];
-    var total: u64 = 0;
-    for (0..quant.component_count) |ci| total += groupedSlabBytes(layer, per_group, layer.cache_slots, null, ci);
-    return total;
-}
-
-fn createGroupedSlabsWith(
-    allocator: std.mem.Allocator,
-    layer: *const GroupedLayer,
-    slots: ?[]const u32,
-    rows: u32,
-    s: mlx.mlx_stream,
-    elems: ?[3]usize,
-    slices: ?[]const []align(io_mod.align_bytes) u8,
-) ![]SlabOperand {
-    const n = quant.component_count;
-    if (slices) |sl| if (sl.len != n) return error.InvalidExpertGeometry;
-    const slabs = try allocator.alloc(SlabOperand, n);
-    errdefer allocator.free(slabs);
-    var made: usize = 0;
-    errdefer for (slabs[0..made]) |*operand| operand.destroy(allocator, s);
-    while (made < n) : (made += 1) {
-        const pi = made / 3;
-        const backing: ?[]align(io_mod.align_bytes) u8 = if (slices) |sl| sl[made] else null;
-        slabs[made] = if (made % 3 == 0)
-            try SlabOperand.createFlatWithSlab(allocator, if (slots) |per_group| layer.trellisElems(pi, per_group) else elems.?[pi], .uint16, 2, s, backing)
-        else
-            try SlabOperand.createShapedWithSlab(allocator, rows, &.{@intCast(layer.pieceBytes(0, made) / 2)}, .float16, 2, s, backing);
-    }
-    return slabs;
-}
-
-fn createGroupedSlabs(allocator: std.mem.Allocator, layer: *const GroupedLayer, slots: ?[]const u32, rows: u32, s: mlx.mlx_stream, elems: ?[3]usize) ![]SlabOperand {
-    return createGroupedSlabsWith(allocator, layer, slots, rows, s, elems, null);
-}
-
-fn createGroupedSlabsAliased(
-    allocator: std.mem.Allocator,
-    layer: *const GroupedLayer,
-    slots: []const u32,
-    rows: u32,
-    s: mlx.mlx_stream,
-    slices: []const []align(io_mod.align_bytes) u8,
-) ![]SlabOperand {
-    return createGroupedSlabsWith(allocator, layer, slots, rows, s, null, slices);
-}
-
-fn presentSlabCount(slabs: []const SlabOperand) u64 {
-    var count: u64 = 0;
-    for (slabs) |operand| {
-        if (operand.present) count += 1;
-    }
-    return count;
-}
-
-/// A wide route's SSD fill in stages: stage 0 every miss's scale pieces, stage 1 + g rate group g's trellis.
-/// A missed expert whose scales are being read from the SSD: where each scale component lands.
-const ScaleRead = struct { expert: u16, dst: [quant.component_count][]u8 = @splat(&.{}) };
-
-/// The scale vectors of every expert the engine has read them for (`Engine.keepScales`), in host memory: a later miss
-/// of the expert copies them from here and reads only its trellis. One entry an expert, its scale components in
-/// component order.
-pub const KeptScales = struct {
-    entries: []?[]u8,
-    experts: usize,
-    bytes: u64 = 0,
-    /// Experts whose scales were read from the SSD and kept.
-    read: u64 = 0,
-    /// Misses filled from here.
-    served: u64 = 0,
-
-    fn at(self: *KeptScales, layer: u16, expert: usize) *?[]u8 {
-        return &self.entries[@as(usize, layer) * self.experts + expert];
-    }
-
-    fn deinit(self: *KeptScales, allocator: std.mem.Allocator) void {
-        for (self.entries) |entry| if (entry) |bytes| allocator.free(bytes);
-        allocator.free(self.entries);
-    }
-};
-
-pub const Staged = struct {
-    layer: u16,
-    gl: *GroupedLayer,
-    groups: usize,
-    /// Slab sets the route fills and leases: the layer's cache, then the union workspace when a group spills.
-    sets: usize,
-    begun: [2]usize = @splat(0),
-    spans: [1 + quant.rate_group_limit]std.ArrayList(io_mod.FillSpan) = @splat(.empty),
-    /// Admitted misses as (group, slot), ready once every stage has landed.
-    admitted: std.ArrayList([2]u16) = .empty,
-    /// The scales stage 0 reads, kept once it has landed.
-    scale_reads: std.ArrayList(ScaleRead) = .empty,
-    misses: u64 = 0,
-    /// Stages read so far.
-    done: usize = 0,
-    ended: bool = false,
-    /// The ranges each stage is still writing, marked in `fill_marks` (keyed by their start) when the route's caller reads
-    /// stage by stage on the engine; empty otherwise, where the slabs are marked whole.
-    marks: [1 + quant.rate_group_limit]std.ArrayList(usize) = @splat(.empty),
-    /// Each group's overflow into the union, kept for the bank a ranged route builds once the scales have landed.
-    overflow: [quant.rate_group_limit]u32 = @splat(0),
-
-    pub fn stages(self: *const Staged) usize {
-        return 1 + self.groups;
-    }
-
-    /// Stage `stage` writes `range` until it lands: marked, and kept to unmark. The room to keep it comes first, so a
-    /// range is never marked with nothing to unmark it.
-    fn mark(self: *Staged, allocator: std.mem.Allocator, stage: usize, range: [2]usize) !void {
-        try self.marks[stage].ensureUnusedCapacity(allocator, 1);
-        self.markAssumeCapacity(stage, range);
-    }
-
-    fn markAssumeCapacity(self: *Staged, stage: usize, range: [2]usize) void {
-        fill_marks.add(range[0], range[1] - range[0]);
-        self.marks[stage].appendAssumeCapacity(range[0]);
-    }
-
-    /// Stage `stage` has landed: its ranges may be read.
-    fn unmark(self: *Staged, stage: usize) void {
-        for (self.marks[stage].items) |begin| fill_marks.remove(begin);
-        self.marks[stage].clearRetainingCapacity();
-    }
-
-    fn slabSets(self: *const Staged, engine: *Engine) [2][]SlabOperand {
-        return .{ engine.layers[self.layer].slabs, engine.grouped_union };
-    }
-
-    /// Gives the slabs back unpublished and drops the admitted misses from the caches.
-    fn abort(self: *Staged, engine: *Engine) void {
-        for (self.slabSets(engine)[0..self.sets], self.begun[0..self.sets]) |set, begun| for (set[0..begun]) |*operand| abortFill(operand);
-        self.begun = @splat(0);
-        for (0..self.stages()) |stage| self.unmark(stage);
-        for (self.gl.caches[0..self.groups]) |*cache| cache.invalidateUnready();
-    }
-
-    fn destroy(self: *Staged, allocator: std.mem.Allocator) void {
-        for (0..self.stages()) |stage| self.unmark(stage);
-        for (&self.marks) |*list| list.deinit(allocator);
-        for (&self.spans) |*list| list.deinit(allocator);
-        self.admitted.deinit(allocator);
-        self.scale_reads.deinit(allocator);
-        allocator.destroy(self);
-    }
-};
 
 pub const Prepared = struct {
     allocator: std.mem.Allocator,
@@ -2078,7 +170,7 @@ pub const Prepared = struct {
             held.slab.retire() catch {};
         }
         if (self.staged) |st| {
-            if (!st.ended) if (self.defer_to) |engine| st.abort(engine);
+            if (!st.ended) if (self.defer_to) |engine| st.abort(engine.layers[st.layer].slabs, engine.grouped_union);
             st.destroy(self.allocator);
         }
         if (self.split) |bank| {
@@ -2089,63 +181,6 @@ pub const Prepared = struct {
         self.* = undefined;
     }
 };
-
-const FusedViews = struct {
-    gate: mlx.mlx_array,
-    up: mlx.mlx_array,
-    down: mlx.mlx_array,
-};
-
-/// Reads experts a later layer is expected to pick into that layer's pool, on a thread of its own, so a miss the router
-/// has not made yet is a hit when the layer is queued. A job owns its layer's cache until `Engine.prefetchWait` returns.
-pub const Prefetcher = struct {
-    pub const rows_max = 16;
-    pub const cand_max = 12;
-    const jobs_max = 32;
-    comptime {
-        std.debug.assert(rows_max * cand_max <= prefetch_plan.candidates_max);
-    }
-
-    const Job = struct {
-        layer: u16,
-        rows: u8,
-        n: u8,
-        m: u8,
-        reserved: u64 = 0,
-        /// `rows` rows of `n` ranked candidates, and the router pick score predicted for each.
-        cand: [prefetch_plan.candidates_max]u16,
-        score: [prefetch_plan.candidates_max]f32,
-    };
-
-    pool: *io_mod.FillPool,
-    thread: std.Thread,
-    mu: std.Io.Mutex = .init,
-    /// Read budget; `mu` guards it, the host refills it and the thread spends it.
-    credit: PrefetchCredit,
-    /// The fewest bytes one expert read takes; below it in credit no prediction is worth making.
-    min_bytes: u64 = 0,
-    cv: std.Io.Condition = .init,
-    jobs: [jobs_max]Job = undefined,
-    head: usize = 0,
-    len: usize = 0,
-    busy: i32 = -1,
-    quit: bool = false,
-    /// Jobs queued or running; zero lets the host skip the lock.
-    live: std.atomic.Value(u32) = .init(0),
-    jobs_queued: std.atomic.Value(u64) = .init(0),
-    jobs_run: std.atomic.Value(u64) = .init(0),
-    experts_read: std.atomic.Value(u64) = .init(0),
-    /// Wanted experts a job did not read for lack of credit.
-    experts_skipped: std.atomic.Value(u64) = .init(0),
-    host_wait_ns: std.atomic.Value(u64) = .init(0),
-    job_ns: std.atomic.Value(u64) = .init(0),
-};
-
-pub const probe_widths = [_]usize{ 2, 4, 8 };
-const probe_ns: u64 = 50 * std.time.ns_per_ms;
-
-/// What `Engine.probeReadRate` read: the rate at each of `probe_widths` and the best of them, in bytes a second.
-pub const ProbeReading = struct { bps: [probe_widths.len]f64, max_bps: f64 };
 
 /// Below this share of the routed rows kept, a drop's answers say nothing of the model's quality (`kept_share`).
 const drop_quality_floor = 0.5;
@@ -2191,6 +226,7 @@ pub const Engine = struct {
     age_log: std.ArrayList(AgedSlot) = .empty,
     /// Reused per-route buffers for host routes (`prepareSlab`, `prepareGrouped`, `prepareSplit`, `prepareBorrowed`).
     route_scratch: RouteScratch = .{},
+    fill_scratch: FillScratch = .{},
     copy_ns_total: u64 = 0,
     copy_bytes_total: u64 = 0,
     /// Wide routes whose fill the caller staged (`prepareHostStaged`).
@@ -2231,51 +267,6 @@ pub const Engine = struct {
     prefill_task: ?*PrefillTask = null,
     prefill_prep: ?Prepared = null,
     prefill_spans: ?[]io_mod.FillSpan = null,
-
-    const AsyncKind = enum { resident, warm_cache };
-    const AsyncTask = struct {
-        thread: std.Thread,
-        kind: AsyncKind,
-        err: ?anyerror = null,
-        handled: bool = false,
-        bytes: u64 = 0,
-        elapsed_ns: u64 = 0,
-    };
-
-    const PrefillTask = struct {
-        thread: std.Thread = undefined,
-        mu: std.Io.Mutex = .init,
-        cv: std.Io.Condition = .init,
-        quit: bool = false,
-        has_job: bool = false,
-        done: std.atomic.Value(bool) = .init(true),
-        pool: *io_mod.FillPool,
-        fds: []const std.c.fd_t,
-        plan: ?io_mod.FillPlan = null,
-        err: ?anyerror = null,
-        elapsed_ns: u64 = 0,
-
-        fn main(self: *PrefillTask) void {
-            const io = std.Io.Threaded.global_single_threaded.io();
-            self.mu.lockUncancelable(io);
-            defer self.mu.unlock(io);
-            while (!self.quit) {
-                while (!self.has_job and !self.quit) self.cv.wait(io, &self.mu) catch {};
-                if (self.quit) break;
-                self.has_job = false;
-                var plan = self.plan.?;
-                self.mu.unlock(io);
-                var clock = Clock.init();
-                const outcome = self.pool.run(self.fds, &plan);
-                const elapsed = clock.lap();
-                self.mu.lockUncancelable(io);
-                self.elapsed_ns = elapsed;
-                self.err = if (outcome) |_| null else |e| e;
-                self.done.store(true, .release);
-                self.cv.broadcast(io);
-            }
-        }
-    };
 
     pub fn pendingReaders(self: *const Engine) usize {
         var n: usize = 0;
@@ -2328,6 +319,7 @@ pub const Engine = struct {
         errdefer engine.releaseSlabs();
         errdefer engine.age_log.deinit(allocator);
         errdefer engine.route_scratch.deinit(allocator);
+        errdefer engine.fill_scratch.deinit(allocator);
         const fds = try allocator.alloc(std.c.fd_t, engine.store.fileCount());
         for (fds, 0..) |*fd, i| fd.* = engine.store.fdAt(i);
         engine.fds = fds;
@@ -2348,7 +340,7 @@ pub const Engine = struct {
             engine.layers = &.{};
             allocator.free(layers);
         }
-        const allot = if (plan.resident) null else try profiledAllot(allocator, model_dir, &engine.store, geometry, plan);
+        const allot = if (plan.resident) null else try store_mod.profiledAllot(allocator, model_dir, &engine.store, geometry, plan);
         defer if (allot) |bytes| allocator.free(bytes);
         var any_uniform = false;
         for (layers, 0..) |*layer, layer_index| {
@@ -2366,14 +358,14 @@ pub const Engine = struct {
                 layer.* = .{ .cache = GroupCache.empty(allocator), .grouped = grouped, .active = true };
                 var per_group: [quant.rate_group_limit]u32 = undefined;
                 @memcpy(per_group[0..groups.count], grouped.slots[0..groups.count]);
-                layer.slabs = try createGroupedSlabs(allocator, grouped, per_group[0..groups.count], grouped.cache_slots, s, null);
-                engine.slab_imports += presentSlabCount(layer.slabs);
+                layer.slabs = try slabs_mod.createGroupedSlabs(allocator, grouped, per_group[0..groups.count], grouped.cache_slots, s, null);
+                engine.slab_imports += slabs_mod.presentSlabCount(layer.slabs);
                 continue;
             };
             any_uniform = true;
             layer.* = .{ .cache = try GroupCache.init(allocator, plan.slots_per_layer, geometry.experts), .active = true };
-            layer.slabs = try createSlabSetAt(allocator, &engine.store, @intCast(layer_index), plan.slots_per_layer, s);
-            engine.slab_imports += presentSlabCount(layer.slabs);
+            layer.slabs = try slabs_mod.createSlabSetAt(allocator, &engine.store, @intCast(layer_index), plan.slots_per_layer, s);
+            engine.slab_imports += slabs_mod.presentSlabCount(layer.slabs);
         }
         // The grouped layers share one union workspace, each projection sized for the layer that needs most of it.
         var widest: ?*const GroupedLayer = null;
@@ -2385,15 +377,15 @@ pub const Engine = struct {
             for (0..3) |pi| union_elems[pi] = @max(union_elems[pi], g.trellisElems(pi, every[0..g.groups.count]));
         };
         if ((any_uniform or widest == null) and !geometry.union_within_cache) {
-            engine.union_slabs = try createSlabSet(allocator, &engine.store, geometry.kept(), s);
-            engine.slab_imports += presentSlabCount(engine.union_slabs);
+            engine.union_slabs = try slabs_mod.createSlabSet(allocator, &engine.store, geometry.kept(), s);
+            engine.slab_imports += slabs_mod.presentSlabCount(engine.union_slabs);
         }
         engine.union_elems = union_elems;
         if (widest != null and !plan_mod.makesGroupedUnion(geometry, plan.resident)) {
             for (layers) |*layer| if (layer.grouped) |g| try g.buildCacheBank(s, layer.slabs);
         } else if (widest) |shape| {
-            engine.grouped_union = try createGroupedSlabs(allocator, shape, null, geometry.kept(), s, union_elems);
-            engine.slab_imports += presentSlabCount(engine.grouped_union);
+            engine.grouped_union = try slabs_mod.createGroupedSlabs(allocator, shape, null, geometry.kept(), s, union_elems);
+            engine.slab_imports += slabs_mod.presentSlabCount(engine.grouped_union);
             for (layers) |*layer| if (layer.grouped) |g| try g.buildBanks(s, layer.slabs, engine.grouped_union);
         }
         engine.fallback_imports = io_mod.fallback_imports.load(.monotonic) - before_fallback;
@@ -2505,6 +497,7 @@ pub const Engine = struct {
         self.allocator.free(self.layers);
         self.age_log.deinit(self.allocator);
         self.route_scratch.deinit(self.allocator);
+        self.fill_scratch.deinit(self.allocator);
         self.store.deinit();
         for (self.drop_masks) |m| if (m.ctx != null) {
             _ = mlx.mlx_array_free(m);
@@ -2694,12 +687,7 @@ pub const Engine = struct {
         const read_total = self.fillStats().bytes_read;
         expert_stats.process.recordForward(.{ .wall_ns = wall_ns, .routes = acc.union_members, .hits = acc.hits, .fill_bytes = acc.fill_bytes, .fill_ns = acc.fill_ns, .ssd_read_bytes = read_total -| self.read_reported });
         self.read_reported = read_total;
-        if (self.prefetcher) |pf| {
-            const io = std.Io.Threaded.global_single_threaded.io();
-            pf.mu.lockUncancelable(io);
-            pf.credit.refill(wall_ns, acc.fill_bytes);
-            pf.mu.unlock(io);
-        }
+        if (self.prefetcher) |pf| pf.refillCredit(wall_ns, acc.fill_bytes);
         // A load whose every expert is resident streams nothing: its breakdown is all zeros, shown only at debug level.
         if (!log.isDebug() and self.allResident()) return;
         const scheduled = self.forward_count <= 2 or self.forward_count % BREAKDOWN_EVERY == 0;
@@ -2720,7 +708,7 @@ pub const Engine = struct {
             acc.fill_bytes / @max(rows, 1),
             acc.hits,
             acc.union_members,
-            slab_release_timeouts.load(.monotonic),
+            slabs_mod.slab_release_timeouts.load(.monotonic),
             @as(f64, @floatFromInt(acc.copy_ns)) / 1e6,
             acc.unions,
             self.staged_routes,
@@ -3068,10 +1056,7 @@ pub const Engine = struct {
     fn ensurePrefillTask(self: *Engine) !*PrefillTask {
         if (self.prefill_task) |task| return task;
         const pool = self.io_pool orelse return error.MissingFillPool;
-        const task = try self.allocator.create(PrefillTask);
-        errdefer self.allocator.destroy(task);
-        task.* = .{ .pool = pool, .fds = self.fds };
-        task.thread = try std.Thread.spawn(.{ .stack_size = 128 * 1024 }, PrefillTask.main, .{task});
+        const task = try PrefillTask.create(self.allocator, pool, self.fds);
         self.prefill_task = task;
         return task;
     }
@@ -3079,13 +1064,7 @@ pub const Engine = struct {
     fn stopPrefillTask(self: *Engine) void {
         self.cancelPrefillSplit();
         const task = self.prefill_task orelse return;
-        const io = std.Io.Threaded.global_single_threaded.io();
-        task.mu.lockUncancelable(io);
-        task.quit = true;
-        task.cv.broadcast(io);
-        task.mu.unlock(io);
-        task.thread.join();
-        self.allocator.destroy(task);
+        task.stop(self.allocator);
         self.prefill_task = null;
     }
 
@@ -3131,15 +1110,7 @@ pub const Engine = struct {
         errdefer plan.deinit();
         self.prefill_spans = spans;
         self.prefill_prep = prepared;
-        const io = std.Io.Threaded.global_single_threaded.io();
-        task.mu.lockUncancelable(io);
-        task.plan = plan;
-        task.err = null;
-        task.elapsed_ns = 0;
-        task.done.store(false, .release);
-        task.has_job = true;
-        task.cv.broadcast(io);
-        task.mu.unlock(io);
+        task.submit(plan);
     }
 
     const TaskWaitResult = struct {
@@ -3190,29 +1161,16 @@ pub const Engine = struct {
                 }
             }
         }
-        const io = std.Io.Threaded.global_single_threaded.io();
-        task.mu.lockUncancelable(io);
-        var waited_after_yield = false;
-        while (!task.done.load(.acquire)) {
-            waited_after_yield = true;
-            task.cv.wait(io, &task.mu) catch {};
-        }
-        var plan = task.plan;
-        task.plan = null;
-        const fill_err = task.err;
-        task.err = null;
-        const elapsed = task.elapsed_ns;
-        task.mu.unlock(io);
+        const out = task.waitAndTake();
         const wait_wall_ns = wait_clock.lap();
-        if (plan) |*p| p.deinit();
         // Only the wall-clock extension past the background SSD read counts as overshoot; completely overlapped
-        // hosted ticks that finished before the SSD read (`waited_after_yield`) add 0 ns of wall-clock extension.
-        const overshoot_ns: u64 = if (yielded_hook != null and !waited_after_yield) wait_wall_ns -| elapsed else 0;
+        // hosted ticks that finished before the SSD read (`out.waited`) add 0 ns of wall-clock extension.
+        const overshoot_ns: u64 = if (yielded_hook != null and !out.waited) wait_wall_ns -| out.elapsed_ns else 0;
         self.hosted_overshoot_ns_forward +|= overshoot_ns;
         if (overshoot_ns > 0) {
             if (yielded_hook) |hook| if (hook.note_overshoot) |cb| cb(hook.ctx, overshoot_ns);
         }
-        return .{ .elapsed_ns = elapsed, .wait_wall_ns = wait_wall_ns, .overshoot_ns = overshoot_ns, .err = fill_err };
+        return .{ .elapsed_ns = out.elapsed_ns, .wait_wall_ns = wait_wall_ns, .overshoot_ns = overshoot_ns, .err = out.err };
     }
 
     /// Joins an active `startPrefillSplit`, publishes filled slabs, and remaps `occurrences` via the split map.
@@ -3255,16 +1213,7 @@ pub const Engine = struct {
     }
 
     pub fn cancelPrefillSplit(self: *Engine) void {
-        if (self.prefill_task) |task| {
-            const io = std.Io.Threaded.global_single_threaded.io();
-            task.mu.lockUncancelable(io);
-            while (!task.done.load(.acquire)) task.cv.wait(io, &task.mu) catch {};
-            var plan = task.plan;
-            task.plan = null;
-            task.err = null;
-            task.mu.unlock(io);
-            if (plan) |*p| p.deinit();
-        }
+        if (self.prefill_task) |task| task.cancel();
         if (self.prefill_spans) |spans| {
             self.allocator.free(spans);
             self.prefill_spans = null;
@@ -3296,20 +1245,8 @@ pub const Engine = struct {
         };
         if (can_yield) {
             if (self.ensurePrefillTask()) |task| {
-                const io = std.Io.Threaded.global_single_threaded.io();
-                task.mu.lockUncancelable(io);
-                const idle = task.done.load(.acquire) and task.plan == null;
-                if (idle) {
-                    task.plan = plan;
+                if (task.trySubmitIfIdle(plan)) {
                     plan_owned = false;
-                    task.err = null;
-                    task.elapsed_ns = 0;
-                    task.done.store(false, .release);
-                    task.has_job = true;
-                    task.cv.broadcast(io);
-                }
-                task.mu.unlock(io);
-                if (!plan_owned) {
                     const res = self.waitPrefillTaskWithYield(task, layer_index);
                     self.fill_ns_total += res.elapsed_ns;
                     self.layers[layer_index].stats.fill_ns += res.elapsed_ns;
@@ -3334,26 +1271,21 @@ pub const Engine = struct {
     /// Starts the prefetch thread, reading within `credit`; a no-op where one runs already.
     pub fn startPrefetch(self: *Engine, credit: PrefetchCredit) !void {
         if (self.prefetcher != null) return;
-        const pf = try self.allocator.create(Prefetcher);
-        errdefer self.allocator.destroy(pf);
         const serving = (self.io_pool orelse return error.MissingFillPool).opts;
-        const pool = try io_mod.FillPool.create(self.allocator, .{ .workers = @min(serving.workers, FILL_WORKERS), .bounce_cap = serving.bounce_cap, .coalesce_max = COALESCE_MAX });
-        errdefer pool.destroy();
-        pf.* = .{ .pool = pool, .thread = undefined, .credit = credit, .min_bytes = self.smallestExpertBytes() };
-        pf.thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, prefetchMain, .{ self, pf });
-        self.prefetcher = pf;
+        const host: Prefetcher.Host = .{
+            .allocator = self.allocator,
+            .store = &self.store,
+            .fds = self.fds,
+            .layers = self.layers,
+            .drop = self.geometry.drop,
+            .cache_snapshots = &self.cache_snapshots,
+        };
+        self.prefetcher = try Prefetcher.create(host, serving, credit, self.smallestExpertBytes());
     }
 
     fn stopPrefetch(self: *Engine) void {
         const pf = self.prefetcher orelse return;
-        const io = std.Io.Threaded.global_single_threaded.io();
-        pf.mu.lockUncancelable(io);
-        pf.quit = true;
-        pf.cv.broadcast(io);
-        pf.mu.unlock(io);
-        pf.thread.join();
-        pf.pool.destroy();
-        self.allocator.destroy(pf);
+        pf.stop();
         self.prefetcher = null;
     }
 
@@ -3364,10 +1296,7 @@ pub const Engine = struct {
     pub fn canPrefetch(self: *const Engine, layer: u16) bool {
         const pf = self.prefetcher orelse return false;
         if (!self.prefetchable(layer)) return false;
-        const io = std.Io.Threaded.global_single_threaded.io();
-        pf.mu.lockUncancelable(io);
-        defer pf.mu.unlock(io);
-        return pf.credit.nextAffords(pf.min_bytes);
+        return pf.nextAffords();
     }
 
     fn smallestExpertBytes(self: *const Engine) u64 {
@@ -3410,212 +1339,39 @@ pub const Engine = struct {
         if (self.warm_cache_only) return;
         const pf = self.prefetcher orelse return;
         if (!self.prefetchable(layer) or rows == 0 or rows > Prefetcher.rows_max or n == 0 or n > Prefetcher.cand_max or cand.len != rows * n or score.len != cand.len) return;
-        const io = std.Io.Threaded.global_single_threaded.io();
-        pf.mu.lockUncancelable(io);
-        defer pf.mu.unlock(io);
-        if (!pf.credit.affords(pf.min_bytes) or pf.len == Prefetcher.jobs_max) return;
-        // With no job on the layer the host owns its cache map, so a prediction that holds nothing new queues and wakes nothing.
-        if (!prefetchTouches(pf, layer)) {
-            var want: [prefetch_plan.candidates_max]u16 = undefined;
-            if (self.rankedWanted(layer, cand, score, rows, n, m, &want) == 0) {
-                pf.credit.beginJob();
-                return;
-            }
-        }
-        pf.credit.beginJob();
-        pf.credit.reserve(pf.min_bytes);
-        const job = &pf.jobs[(pf.head + pf.len) % Prefetcher.jobs_max];
-        job.layer = layer;
-        job.rows = @intCast(rows);
-        job.n = @intCast(n);
-        job.m = @intCast(@min(m, n));
-        job.reserved = pf.min_bytes;
-        @memcpy(job.cand[0..cand.len], cand);
-        @memcpy(job.score[0..score.len], score);
-        pf.len += 1;
-        _ = pf.live.fetchAdd(1, .release);
-        _ = pf.jobs_queued.fetchAdd(1, .monotonic);
-        pf.cv.broadcast(io);
+        pf.tryEnqueue(layer, cand, score, rows, n, m);
     }
 
     /// Blocks until no prefetch job reads or writes `layer`'s cache.
     pub fn prefetchPending(self: *const Engine, layer: u16) bool {
         const pf = self.prefetcher orelse return false;
-        if (pf.live.load(.acquire) == 0) return false;
-        const io = std.Io.Threaded.global_single_threaded.io();
-        pf.mu.lockUncancelable(io);
-        const busy = prefetchTouches(pf, layer);
-        pf.mu.unlock(io);
-        return busy;
+        return pf.pending(layer);
     }
 
     pub fn prefetchWait(self: *Engine, layer: u16) void {
         const pf = self.prefetcher orelse return;
-        if (pf.live.load(.acquire) == 0) return;
-        var clock = Clock.init();
-        const io = std.Io.Threaded.global_single_threaded.io();
-        pf.mu.lockUncancelable(io);
-        while (prefetchTouches(pf, layer)) pf.cv.wait(io, &pf.mu) catch {};
-        pf.mu.unlock(io);
-        _ = pf.host_wait_ns.fetchAdd(clock.lap(), .monotonic);
-    }
-
-    fn prefetchTouches(pf: *const Prefetcher, layer: u16) bool {
-        if (pf.busy == layer) return true;
-        for (0..pf.len) |i| {
-            if (pf.jobs[(pf.head + i) % Prefetcher.jobs_max].layer == layer) return true;
-        }
-        return false;
+        pf.waitLayer(layer);
     }
 
     /// Blocks until every prefetch job is done.
     pub fn prefetchQuiesce(self: *Engine) void {
         const pf = self.prefetcher orelse return;
-        if (pf.live.load(.acquire) == 0) return;
-        const io = std.Io.Threaded.global_single_threaded.io();
-        pf.mu.lockUncancelable(io);
-        while (pf.len != 0 or pf.busy >= 0) pf.cv.wait(io, &pf.mu) catch {};
-        pf.mu.unlock(io);
-    }
-
-    fn prefetchMain(self: *Engine, pf: *Prefetcher) void {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        while (true) {
-            pf.mu.lockUncancelable(io);
-            while (pf.len == 0 and !pf.quit) pf.cv.wait(io, &pf.mu) catch {};
-            if (pf.len == 0) {
-                pf.mu.unlock(io);
-                return;
-            }
-            const job = pf.jobs[pf.head];
-            pf.head = (pf.head + 1) % Prefetcher.jobs_max;
-            pf.len -= 1;
-            pf.busy = job.layer;
-            pf.mu.unlock(io);
-            var clock = Clock.init();
-            self.prefetchFill(pf, &job) catch {};
-            _ = pf.job_ns.fetchAdd(clock.lap(), .monotonic);
-            pf.mu.lockUncancelable(io);
-            pf.busy = -1;
-            _ = pf.live.fetchSub(1, .release);
-            pf.cv.broadcast(io);
-            pf.mu.unlock(io);
-        }
+        pf.quiesce();
     }
 
     /// Pick-score penalty (`--expert-cache-bias`) for prefetch ranking; false when bias is off or a job owns the layer.
     pub fn prefetchPenalty(self: *Engine, layer_index: u16, out: []f32) bool {
         if (!(self.cache_bias > 0) or layer_index >= self.layers.len) return false;
         if (self.prefetcher) |pf| {
-            const io = std.Io.Threaded.global_single_threaded.io();
-            pf.mu.lockUncancelable(io);
-            const busy = prefetchTouches(pf, layer_index);
-            pf.mu.unlock(io);
-            if (busy) return false;
+            if (pf.isLayerBusy(layer_index)) return false;
         }
         return self.cachePenaltyHost(layer_index, out) catch false;
-    }
-
-    /// The experts the rows want of `layer`, best first, into `want` (`prefetch_plan.rankWanted`); the pool's ready
-    /// experts and the dropped ones are not wanted.
-    fn rankedWanted(self: *const Engine, layer: u16, cand: []const u16, score: []const f32, rows: usize, n: usize, m: usize, want: []u16) usize {
-        const gl = self.layers[layer].grouped.?;
-        var held: [prefetch_plan.candidates_max]bool = undefined;
-        for (cand, held[0..cand.len]) |expert, *h| {
-            h.* = expert >= gl.expertCount() or self.isDropped(layer, expert) or blk: {
-                const g = gl.groups.groupOf(expert);
-                const raw = gl.caches[g].expert_to_slot[expert - gl.groups.base[g]];
-                break :blk raw >= 0 and gl.caches[g].ready[@intCast(raw)];
-            };
-        }
-        return prefetch_plan.rankWanted(cand, score, held[0..cand.len], rows, n, m, want);
     }
 
     pub fn expertReadBytes(self: *const Engine, layer: u16, expert: u16) u64 {
         var bytes: u64 = 0;
         for (0..quant.component_count) |ci| bytes += self.store.spanAt(layer, expert, ci).len;
         return bytes;
-    }
-
-    /// Reads the job's uncached experts into their pools. Where anything fails before the read the pool is left as it
-    /// was; a read that fails has written into the slots it took, which are then left empty.
-    fn prefetchFill(self: *Engine, pf: *Prefetcher, job: *const Prefetcher.Job) !void {
-        var reserved = job.reserved;
-        defer if (reserved != 0) {
-            const io = std.Io.Threaded.global_single_threaded.io();
-            pf.mu.lockUncancelable(io);
-            pf.credit.unreserve(reserved);
-            pf.mu.unlock(io);
-        };
-        const layer = &self.layers[job.layer];
-        const gl = layer.grouped orelse return;
-        const n = quant.component_count;
-        const count: usize = gl.groups.count;
-        var want: [prefetch_plan.candidates_max]u16 = undefined;
-        const total = @as(usize, job.rows) * job.n;
-        const ranked = self.rankedWanted(job.layer, job.cand[0..total], job.score[0..total], job.rows, job.n, job.m, &want);
-        if (ranked == 0) return;
-        var wanted: usize = 0;
-        {
-            const io = std.Io.Threaded.global_single_threaded.io();
-            pf.mu.lockUncancelable(io);
-            defer pf.mu.unlock(io);
-            pf.credit.unreserve(reserved);
-            reserved = 0;
-            while (wanted < ranked and pf.credit.take(self.expertReadBytes(job.layer, want[wanted]))) wanted += 1;
-        }
-        _ = pf.experts_skipped.fetchAdd(ranked - wanted, .monotonic);
-        if (wanted == 0) return;
-
-        if (layer.slabs.len != n) return error.MissingExpertSlab;
-        var txn = FillTxn.init(self.allocator, null);
-        defer txn.deinit();
-        for (0..count) |g| try txn.captureSnapshot(&gl.caches[g], &self.cache_snapshots);
-
-        var resolutions: [quant.rate_group_limit]GroupResolution = undefined;
-        var resolved: usize = 0;
-        defer for (resolutions[0..resolved]) |*resolution| resolution.deinit(self.allocator);
-        var local: std.ArrayList(u16) = .empty;
-        defer local.deinit(self.allocator);
-        while (resolved < count) {
-            local.clearRetainingCapacity();
-            for (want[0..wanted]) |expert| {
-                if (gl.groups.groupOf(expert) == resolved) try local.append(self.allocator, expert - gl.groups.base[resolved]);
-            }
-            resolutions[resolved] = try gl.caches[resolved].resolve(self.allocator, local.items);
-            resolved += 1;
-            if (resolutions[resolved - 1].workspace) return error.PrefetchTooWide;
-        }
-
-        const slab_set = try txn.beginSlabs(layer.slabs, .all);
-
-        var spans: std.ArrayList(io_mod.FillSpan) = .empty;
-        defer spans.deinit(self.allocator);
-        for (resolutions[0..count], 0..) |resolution, g| {
-            for (resolution.bindings) |binding| {
-                if (binding.hit) continue;
-                for (0..n) |ci| {
-                    const source = self.store.spanAt(job.layer, gl.groups.base[g] + binding.expert, ci);
-                    const dst = gl.cacheRegion(&layer.slabs[ci], g, ci, binding.slot orelse return error.ExpertBindingMissing);
-                    try spans.append(self.allocator, gl.fillSpan(source, dst, g, ci));
-                }
-            }
-        }
-        {
-            var plan = try io_mod.FillPlan.init(self.allocator, spans.items, COALESCE_MAX, pf.pool.opts.workers, false);
-            defer plan.deinit();
-            txn.markIoStarted();
-            try pf.pool.run(self.fds, &plan);
-        }
-        try txn.retireSet(slab_set);
-        for (resolutions[0..count], 0..) |resolution, g| {
-            for (resolution.bindings) |binding| {
-                if (!binding.hit) gl.caches[g].markReady(binding.slot.?);
-            }
-        }
-        _ = txn.commit();
-        _ = pf.jobs_run.fetchAdd(1, .monotonic);
-        _ = pf.experts_read.fetchAdd(wanted, .monotonic);
     }
 
     pub fn cancelFills(self: *Engine) void {
@@ -4153,12 +1909,12 @@ pub const Engine = struct {
             widest = g;
         };
         const shape = widest orelse return error.ExpertLayerNotGrouped;
-        self.grouped_union = try createGroupedSlabs(self.allocator, shape, null, self.geometry.kept(), self.s, self.union_elems);
+        self.grouped_union = try slabs_mod.createGroupedSlabs(self.allocator, shape, null, self.geometry.kept(), self.s, self.union_elems);
         errdefer self.dropUnion();
         var pool_buf: [quant.rate_group_limit]rate_groups_pool = undefined;
         const start: usize = @min(@as(usize, from), self.layers.len);
         for (self.layers[start..]) |*layer| if (layer.grouped) |g| {
-            g.union_ragged = try Ragged.initPoolsAligned(self.s, g.hidden, g.inter, g.pools(true, &pool_buf), g.alignWords(), slabTriple(self.grouped_union, 0), slabTriple(self.grouped_union, 1), slabTriple(self.grouped_union, 2));
+            g.union_ragged = try Ragged.initPoolsAligned(self.s, g.hidden, g.inter, g.pools(true, &pool_buf), g.alignWords(), slabs_mod.slabTriple(self.grouped_union, 0), slabs_mod.slabTriple(self.grouped_union, 1), slabs_mod.slabTriple(self.grouped_union, 2));
             g.union_ragged.tile_major = g.tile_major;
         };
     }
@@ -4423,7 +2179,7 @@ pub const Engine = struct {
     }
 
     fn rebuildPool(self: *Engine, layer: *LayerState, gl: *GroupedLayer) !void {
-        layer.slabs = try createGroupedSlabs(self.allocator, gl, gl.slots[0..gl.groups.count], gl.cache_slots, self.s, null);
+        layer.slabs = try slabs_mod.createGroupedSlabs(self.allocator, gl, gl.slots[0..gl.groups.count], gl.cache_slots, self.s, null);
         errdefer {
             for (layer.slabs) |*operand| operand.destroy(self.allocator, self.s);
             self.allocator.free(layer.slabs);
@@ -4447,7 +2203,7 @@ pub const Engine = struct {
         for (self.layers, 0..) |*layer, li| {
             if (li < borrow_from or !layer.active) continue;
             const gl = layer.grouped orelse continue;
-            const need = layerSlabBytes(gl);
+            const need = slabs_mod.layerSlabBytes(gl);
             if (budget) |cap| if (total + need > cap) break;
             total += need;
             count += 1;
@@ -4455,19 +2211,44 @@ pub const Engine = struct {
         return .{ .borrow_from = borrow_from, .layer_count = count, .total_bytes = total };
     }
 
+    fn aliasHasUnion(ctx: *anyopaque) bool {
+        const self: *const Engine = @ptrCast(@alignCast(ctx));
+        return self.grouped_union.len != 0;
+    }
+
+    fn aliasEnsureUnionFrom(ctx: *anyopaque, from: u16) anyerror!void {
+        const self: *Engine = @ptrCast(@alignCast(ctx));
+        try self.ensureUnionFrom(from);
+    }
+
+    fn aliasDropUnion(ctx: *anyopaque) void {
+        const self: *Engine = @ptrCast(@alignCast(ctx));
+        self.dropUnion();
+    }
+
+    fn aliasPrefetchWait(ctx: *anyopaque, li: u16) void {
+        const self: *Engine = @ptrCast(@alignCast(ctx));
+        self.prefetchWait(li);
+    }
+
     /// Replaces pool slabs for active grouped layers `[borrow_from..)` that fit in `tail` with aliases over `tail`,
     /// preserving any already-warm slab contents and caches while keeping Metal wrappers fixed for zero-churn leasing.
     pub fn installAliasedLayers(self: *Engine, borrow_from: u16, tail: []align(io_mod.align_bytes) u8) !usize {
-        var txn = AliasTransaction.Install.init(self);
+        var txn = AliasTransaction.Install.init(self.allocator, self.s, self.layers, .{
+            .ctx = self,
+            .has_union = aliasHasUnion,
+            .ensure_union_from = aliasEnsureUnionFrom,
+            .drop_union = aliasDropUnion,
+        });
         defer txn.deinit();
-        try txn.ensureUnion(borrow_from);
+        try txn.ensureUnion(@min(self.borrow_from, borrow_from));
         self.drainPendingReaders();
         _ = mlx.mlx_synchronize(self.s);
         var offset: usize = 0;
         for (self.layers, 0..) |*layer, li| {
             if (li < borrow_from or !layer.active or layer.borrowed or layer.aliased) continue;
             const gl = layer.grouped orelse continue;
-            const need: usize = @intCast(layerSlabBytes(gl));
+            const need: usize = @intCast(slabs_mod.layerSlabBytes(gl));
             if (need > tail.len - offset) break;
             self.prefetchWait(@intCast(li));
             offset = try txn.stageLayer(@intCast(li), gl, tail, offset);
@@ -4481,7 +2262,7 @@ pub const Engine = struct {
         if (core.arenaLeaseHeld()) return;
         self.drainPendingReaders();
         _ = mlx.mlx_synchronize(self.s);
-        var txn = AliasTransaction.Lease.init(self);
+        var txn = AliasTransaction.Lease.init(self.allocator, self.layers, self, aliasPrefetchWait);
         defer txn.deinit();
         try txn.stageLayers();
         try txn.takeAndCommit();
@@ -4543,6 +2324,7 @@ pub const Engine = struct {
         for (occurrences) |expert| if (expert >= self.geometry.experts) return error.ExpertOutOfRange;
         try self.route_scratch.begin(self.allocator, occurrences.len, self.geometry.experts);
         defer self.route_scratch.end();
+        self.fill_scratch.clear();
         const position = self.route_scratch.position[0..self.geometry.experts];
         @memset(position, -1);
 
@@ -4558,12 +2340,12 @@ pub const Engine = struct {
             for (0..n) |ci| {
                 const source = self.store.spanAt(layer_index, expert, ci);
                 const dst = gl.unionRegion(&self.grouped_union[ci], g, ci, next[g]);
-                try self.route_scratch.spans.append(self.allocator, gl.fillSpan(source, dst, g, ci));
+                try self.fill_scratch.spans.append(self.allocator, gl.fillSpan(source, dst, g, ci));
             }
             next[g] += 1;
         }
         txn.markIoStarted();
-        try self.runFill(layer_index, self.route_scratch.spans.items);
+        try self.runFill(layer_index, self.fill_scratch.spans.items);
         var distinct: u64 = 0;
         for (next[0..gl.groups.count]) |count| distinct += count;
 
@@ -4579,7 +2361,7 @@ pub const Engine = struct {
         layer.stats.union_members += distinct;
         layer.stats.misses += distinct;
         layer.stats.groups += 1;
-        for (self.route_scratch.spans.items) |span_value| layer.stats.fill_bytes += span_value.len;
+        for (self.fill_scratch.spans.items) |span_value| layer.stats.fill_bytes += span_value.len;
         return .{
             .allocator = self.allocator,
             .remapped = remapped,
@@ -4606,6 +2388,7 @@ pub const Engine = struct {
 
         try self.route_scratch.begin(self.allocator, occurrences.len, self.geometry.experts);
         defer self.route_scratch.end();
+        self.fill_scratch.clear();
 
         var resolutions: [quant.rate_group_limit]GroupResolution = undefined;
         var resolved: usize = 0;
@@ -4657,17 +2440,17 @@ pub const Engine = struct {
                         if (self.copyKeptScale(&txn, !use_union, layer_index, global, ci, dst[0..source.len])) continue;
                         read.dst[ci] = dst[0..source.len];
                     }
-                    try self.route_scratch.spans.append(self.allocator, gl.fillSpan(source, dst, g, ci));
+                    try self.fill_scratch.spans.append(self.allocator, gl.fillSpan(source, dst, g, ci));
                 }
-                if (self.kept != null and read.dst[1].len > 0) try self.route_scratch.scale_reads.append(self.allocator, read);
+                if (self.kept != null and read.dst[1].len > 0) try self.fill_scratch.scale_reads.append(self.allocator, read);
             }
         }
         const copied = copy_clock.lap();
         layer.stats.copy_ns += copied;
         self.copy_ns_total += copied;
-        if (!use_union and self.route_scratch.spans.items.len > 0) txn.markIoStarted();
-        try self.runFill(layer_index, self.route_scratch.spans.items);
-        try self.keepRead(layer_index, self.route_scratch.scale_reads.items);
+        if (!use_union and self.fill_scratch.spans.items.len > 0) txn.markIoStarted();
+        try self.runFill(layer_index, self.fill_scratch.spans.items);
+        try self.keepRead(layer_index, self.fill_scratch.scale_reads.items);
 
         if (use_union) {
             _ = copy_clock.lap();
@@ -4729,7 +2512,7 @@ pub const Engine = struct {
             layer.stats.misses += resolution.misses;
         }
         layer.stats.groups += 1;
-        for (self.route_scratch.spans.items) |span_value| layer.stats.fill_bytes += span_value.len;
+        for (self.fill_scratch.spans.items) |span_value| layer.stats.fill_bytes += span_value.len;
         return .{
             .allocator = self.allocator,
             .remapped = remapped,
@@ -4769,7 +2552,7 @@ pub const Engine = struct {
         const st = try self.allocator.create(Staged);
         st.* = .{ .layer = layer_index, .gl = gl, .groups = resolutions.len, .sets = if (spills) 2 else 1 };
         errdefer st.destroy(self.allocator);
-        const sets = st.slabSets(self);
+        const sets: [2][]SlabOperand = .{ layer.slabs, self.grouped_union };
         for (sets[0..st.sets]) |set| {
             if (set.len != n) return error.MissingExpertSlab;
             _ = try txn.beginSlabs(set[0..n], .all);
@@ -4966,11 +2749,12 @@ pub const Engine = struct {
         var held: [HELD_MAX]?HeldLease = @splat(null);
         var leased: usize = 0;
         errdefer {
-            releaseHeld(held[0..leased]);
-            st.abort(self);
+            slabs_mod.releaseHeld(held[0..leased]);
+            st.abort(layer.slabs, self.grouped_union);
             st.ended = true;
         }
-        for (st.slabSets(self)[0..st.sets], st.begun[0..st.sets]) |set, begun| for (set[0..begun]) |operand| {
+        const sets: [2][]SlabOperand = .{ layer.slabs, self.grouped_union };
+        for (sets[0..st.sets], st.begun[0..st.sets]) |set, begun| for (set[0..begun]) |operand| {
             const slab = operand.slab orelse return error.MissingExpertSlab;
             _ = try slab.publish();
             held[leased] = .{ .slab = slab, .lease = try slab.lease() };
@@ -4996,58 +2780,6 @@ pub const Engine = struct {
         return self.prepareSlab(layer_index, occurrences, true);
     }
 
-    fn clampCacheToReady(allocator: std.mem.Allocator, cache: *const GroupCache, src: []const u16, dst: []u16) !void {
-        std.debug.assert(src.len == dst.len);
-        const pool = try allocator.alloc(u16, cache.slot_to_expert.len);
-        defer allocator.free(pool);
-        const list = cache.collectReady(pool);
-        for (src, dst) |expert, *out| {
-            if (expert >= cache.expert_to_slot.len) return error.ExpertOutOfRange;
-            if (list.len == 0) {
-                out.* = expert;
-                continue;
-            }
-            const raw = cache.expert_to_slot[expert];
-            if (raw >= 0 and cache.ready[@intCast(raw)]) {
-                out.* = expert;
-            } else {
-                out.* = list[@as(usize, expert) % list.len];
-            }
-        }
-    }
-
-    fn clampGroupedToReady(allocator: std.mem.Allocator, gl: *const GroupedLayer, src: []const u16, dst: []u16) !void {
-        std.debug.assert(src.len == dst.len);
-        const count: usize = gl.groups.count;
-        var total_cap: usize = 0;
-        for (0..count) |g| total_cap += gl.caches[g].slot_to_expert.len;
-        const pool = try allocator.alloc(u16, total_cap);
-        defer allocator.free(pool);
-        var ready_lists: [quant.rate_group_limit][]u16 = @splat(&.{});
-        var off: usize = 0;
-        for (0..count) |g| {
-            const cap = gl.caches[g].slot_to_expert.len;
-            ready_lists[g] = gl.caches[g].collectReady(pool[off..][0..cap]);
-            off += cap;
-        }
-        for (src, dst) |expert, *out| {
-            const g = gl.groups.groupOf(expert);
-            const local = expert - gl.groups.base[g];
-            const cache = &gl.caches[g];
-            if (local >= cache.expert_to_slot.len) return error.ExpertOutOfRange;
-            const raw = cache.expert_to_slot[local];
-            if (raw >= 0 and cache.ready[@intCast(raw)]) {
-                out.* = expert;
-                continue;
-            }
-            const list = ready_lists[g];
-            out.* = if (list.len > 0)
-                gl.groups.base[g] + list[@as(usize, local) % list.len]
-            else
-                expert;
-        }
-    }
-
     fn prepareSlab(self: *Engine, layer_index: u16, occurrences: []const u16, wide: bool) !Prepared {
         const layer = &self.layers[layer_index];
         if (!layer.active) return error.ExpertLayerAbsent;
@@ -5057,7 +2789,7 @@ pub const Engine = struct {
             if (self.warm_cache_only and !self.plan.resident) {
                 const clamped = try self.allocator.alloc(u16, occurrences.len);
                 defer self.allocator.free(clamped);
-                try clampGroupedToReady(self.allocator, grouped, occurrences, clamped);
+                try slabs_mod.clampGroupedToReady(self.allocator, grouped, occurrences, clamped);
                 return self.prepareGrouped(layer_index, grouped, clamped, wide);
             }
             return self.prepareGrouped(layer_index, grouped, occurrences, wide);
@@ -5070,7 +2802,7 @@ pub const Engine = struct {
         const eff_occurrences: []const u16 = if (self.warm_cache_only and !self.plan.resident) blk: {
             const b = try self.allocator.alloc(u16, occurrences.len);
             clamped_buf = b;
-            try clampCacheToReady(self.allocator, &layer.cache, occurrences, b);
+            try cache_mod.clampCacheToReady(self.allocator, &layer.cache, occurrences, b);
             break :blk b;
         } else occurrences;
 
@@ -5080,6 +2812,7 @@ pub const Engine = struct {
 
         try self.route_scratch.begin(self.allocator, eff_occurrences.len, self.geometry.experts);
         defer self.route_scratch.end();
+        self.fill_scratch.clear();
 
         const resolution = try layer.cache.resolveInto(&self.route_scratch, eff_occurrences, true);
         const use_union = resolution.workspace;
@@ -5114,11 +2847,11 @@ pub const Engine = struct {
                     read_set[ci].slotBytes(position)
                 else
                     layer.slabs[ci].slotBytes(binding.slot orelse return error.ExpertBindingMissing);
-                try self.route_scratch.spans.append(self.allocator, .{ .file = source.file, .offset = source.offset, .len = source.len, .dst = dst.ptr });
+                try self.fill_scratch.spans.append(self.allocator, .{ .file = source.file, .offset = source.offset, .len = source.len, .dst = dst.ptr });
             }
         }
-        if (!use_union and self.route_scratch.spans.items.len > 0) txn.markIoStarted();
-        try self.runFill(layer_index, self.route_scratch.spans.items);
+        if (!use_union and self.fill_scratch.spans.items.len > 0) txn.markIoStarted();
+        try self.runFill(layer_index, self.fill_scratch.spans.items);
 
         if (use_union) {
             for (resolution.bindings, 0..) |binding, position| {
@@ -5192,7 +2925,7 @@ pub const Engine = struct {
         layer.stats.union_members += resolution.union_ids.len;
         layer.stats.hits += resolution.hits;
         layer.stats.misses += resolution.misses;
-        for (self.route_scratch.spans.items) |span_value| layer.stats.fill_bytes += span_value.len;
+        for (self.fill_scratch.spans.items) |span_value| layer.stats.fill_bytes += span_value.len;
         return .{
             .allocator = self.allocator,
             .gate = views.gate,
@@ -5218,153 +2951,6 @@ fn markResolvedReady(cache: *GroupCache, resolution: *const GroupResolution) voi
         if (binding.hit) continue;
         if (binding.slot) |slot| cache.markReady(slot);
     }
-}
-
-test "expert stream group exact LRU matches replay counts" {
-    const t = std.testing;
-    var cache = try GroupCache.init(t.allocator, 2, 4);
-    defer cache.deinit();
-
-    var r1 = try cache.resolve(t.allocator, &.{ 0, 1 });
-    defer r1.deinit(t.allocator);
-    markResolvedReady(&cache, &r1);
-    try t.expectEqual(@as(usize, 0), r1.hits);
-    try t.expectEqual(@as(usize, 2), r1.misses);
-    try t.expectEqual(@as(usize, 0), r1.declined);
-
-    var r2 = try cache.resolve(t.allocator, &.{ 0, 2 });
-    defer r2.deinit(t.allocator);
-    markResolvedReady(&cache, &r2);
-    try t.expectEqual(@as(usize, 1), r2.hits);
-    try t.expectEqual(@as(usize, 1), r2.misses);
-    try t.expectEqual(@as(usize, 0), r2.declined);
-
-    var r3 = try cache.resolve(t.allocator, &.{ 1, 0, 2 });
-    defer r3.deinit(t.allocator);
-    try t.expectEqual(@as(usize, 2), r3.hits);
-    try t.expectEqual(@as(usize, 1), r3.misses);
-    try t.expectEqual(@as(usize, 1), r3.declined);
-    try t.expect(r3.workspace);
-    try t.expectEqualSlices(u16, &.{ 1, 0, 2 }, r3.union_ids);
-    try t.expectEqualSlices(u16, &.{ 0, 1, 2 }, r3.remapped);
-}
-
-test "expert stream union orders experts by last occurrence and remaps rows" {
-    const t = std.testing;
-    var cache = try GroupCache.init(t.allocator, 4, 8);
-    defer cache.deinit();
-    var result = try cache.resolve(t.allocator, &.{ 1, 2, 1, 3, 2 });
-    defer result.deinit(t.allocator);
-    markResolvedReady(&cache, &result);
-    try t.expectEqualSlices(u16, &.{ 1, 3, 2 }, result.union_ids);
-    try t.expectEqualSlices(u16, &.{ 0, 2, 0, 1, 2 }, result.remapped);
-    try t.expect(!result.workspace);
-
-    var reordered = try cache.resolve(t.allocator, &.{ 1, 2, 3 });
-    defer reordered.deinit(t.allocator);
-    try t.expectEqualSlices(u16, &.{ 1, 2, 3 }, reordered.union_ids);
-    try t.expectEqualSlices(u16, &.{ 0, 1, 2 }, reordered.remapped);
-    try t.expectEqual(@as(usize, 3), reordered.hits);
-}
-
-test "expert stream rate-grouped pools stay within the layer's bill and pin a group that cannot afford its share at one slot" {
-    const t = std.testing;
-    var groups: quant.LayerGroups = .{ .count = 3 };
-    groups.experts[0..3].* = .{ 1, 40, 200 };
-    groups.n[0] = .{ 48, 48, 48 };
-    groups.n[1] = .{ 32, 32, 40 };
-    groups.n[2] = .{ 24, 24, 24 };
-    var layer: GroupedLayer = .{ .groups = groups, .hidden = 2560, .inter = 640 };
-    var all: u64 = 0;
-    var minimum: u64 = 0;
-    for (0..3) |g| {
-        all += @as(u64, groups.experts[g]) * layer.expertBytes(g);
-        minimum += layer.expertBytes(g);
-    }
-    const average = (all + 240) / 241;
-
-    for ([_]u64{ 16, 40, 120, 240 }) |slots| {
-        try layer.sizePools(slots * average);
-        var held: u64 = 0;
-        for (0..3) |g| {
-            try t.expect(layer.slots[g] >= 1 and layer.slots[g] <= groups.experts[g]);
-            held += @as(u64, layer.slots[g]) * layer.expertBytes(g);
-        }
-        try t.expect(held <= slots * average);
-    }
-    try layer.sizePools(241 * average);
-    try t.expectEqualSlices(u32, &.{ 1, 40, 200 }, layer.slots[0..3]);
-
-    try layer.sizePools(minimum);
-    try t.expectEqualSlices(u32, &.{ 1, 1, 1 }, layer.slots[0..3]);
-    try t.expectError(error.ExpertCacheTooSmall, layer.sizePools(minimum - 1));
-}
-
-test "expert stream rate-grouped pools and the union hold the kept experts of each group only" {
-    const t = std.testing;
-    var groups: quant.LayerGroups = .{ .count = 3 };
-    groups.experts[0..3].* = .{ 3, 30, 100 };
-    groups.dropped[0..3].* = .{ 0, 10, 6 };
-    groups.n[0] = .{ 48, 48, 48 };
-    groups.n[1] = .{ 32, 32, 40 };
-    groups.n[2] = .{ 24, 24, 24 };
-    groups.base[0..3].* = .{ 0, 3, 33 };
-    var layer = try GroupedLayer.init(t.allocator, groups, 2560, 640, 1 << 40, false, false);
-    defer layer.deinitCaches();
-    // A bill that holds everything caps every pool at its kept experts, never its stored ones.
-    try t.expectEqualSlices(u32, &.{ 3, 20, 94 }, layer.slots[0..3]);
-    try t.expectEqualSlices(u32, &.{ 0, 3, 23 }, layer.union_base[0..3]);
-    var pools: [quant.rate_group_limit]rate_groups_pool = undefined;
-    const union_pools = layer.pools(true, &pools);
-    try t.expectEqual(@as(u32, 3), union_pools[0].slots);
-    try t.expectEqual(@as(u32, 20), union_pools[1].slots);
-    try t.expectEqual(@as(u32, 94), union_pools[2].slots);
-    var undropped = groups;
-    undropped.dropped = @splat(0);
-    var whole: GroupedLayer = .{ .groups = undropped, .hidden = 2560, .inter = 640 };
-    var kept_elems: u64 = 0;
-    var whole_elems: u64 = 0;
-    for (0..3) |g| {
-        kept_elems += @as(u64, groups.keptOf(g)) * layer.trellisBytes(g, 0);
-        whole_elems += @as(u64, groups.experts[g]) * whole.trellisBytes(g, 0);
-    }
-    try t.expect(kept_elems < whole_elems);
-    try t.expectEqual(@as(u64, kept_elems), layer.union_off[2][0] + @as(u64, groups.keptOf(2)) * layer.trellisBytes(2, 0));
-    // A tight bill splits by kept bytes and still pins a group at one slot.
-    var min_bill: u64 = 0;
-    for (0..3) |g| min_bill += layer.expertBytes(g);
-    try layer.sizePools(min_bill);
-    try t.expectEqualSlices(u32, &.{ 1, 1, 1 }, layer.slots[0..3]);
-}
-
-test "expert store maps fused safetensors spans and reads identical bytes" {
-    const t = std.testing;
-    const io = t.io;
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    const header = "{\"model.language_model.layers.0.mlp.experts.gate_up_proj\":{\"dtype\":\"BF16\",\"shape\":[3,2,2],\"data_offsets\":[0,24]},\"model.language_model.layers.0.mlp.experts.down_proj\":{\"dtype\":\"BF16\",\"shape\":[3,2,1],\"data_offsets\":[24,36]}}";
-    const file_bytes = try t.allocator.alloc(u8, 8 + header.len + 36);
-    defer t.allocator.free(file_bytes);
-    std.mem.writeInt(u64, file_bytes[0..8], header.len, .little);
-    @memcpy(file_bytes[8 .. 8 + header.len], header);
-    for (file_bytes[8 + header.len ..], 0..) |*b, i| b.* = @intCast(i);
-    try tmp.dir.writeFile(io, .{ .sub_path = "model-00001-of-00001.safetensors", .data = file_bytes });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "model.safetensors.index.json",
-        .data = "{\"weight_map\":{\"model.language_model.layers.0.mlp.experts.gate_up_proj\":\"model-00001-of-00001.safetensors\",\"model.language_model.layers.0.mlp.experts.down_proj\":\"model-00001-of-00001.safetensors\"}}",
-    });
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path_len = try tmp.dir.realPath(io, &path_buf);
-    var store = try ExpertStore.open(t.allocator, path_buf[0..path_len], .{ .layers = 1, .experts = 3, .hidden = 2, .intermediate = 1 });
-    defer store.deinit();
-    const data_offset: u64 = 8 + header.len;
-    try t.expectEqual(SourceSpan{ .file = 0, .offset = data_offset, .len = 8 }, store.span(0, 0, .gate_up));
-    try t.expectEqual(SourceSpan{ .file = 0, .offset = data_offset + 16, .len = 8 }, store.span(0, 2, .gate_up));
-    try t.expectEqual(SourceSpan{ .file = 0, .offset = data_offset + 24 + 8, .len = 4 }, store.span(0, 2, .down));
-    var got: [12]u8 = undefined;
-    try store.readExpert(0, 1, &got);
-    try t.expectEqualSlices(u8, file_bytes[8 + header.len + 8 .. 8 + header.len + 16], got[0..8]);
-    try t.expectEqualSlices(u8, file_bytes[8 + header.len + 28 .. 8 + header.len + 32], got[8..12]);
 }
 
 test "expert stream slab operand preserves direct gather output" {
@@ -5429,34 +3015,6 @@ test "expert stream slab operand preserves direct gather output" {
     try mlx.check(mlx.mlx_contiguous(&workspace_gate, workspace.gate, false, s));
     try mlx.check(mlx.mlx_array_eval(workspace_gate));
     try t.expectEqualSlices(u16, &.{ 0x3f80, 0x4000, 0x4100, 0x4110 }, mlx.mlx_array_data_bfloat16(workspace_gate).?[0..4]);
-}
-
-test "real qwen expert store spans and source bytes are exact" {
-    const t = std.testing;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try @import("test_models.zig").packPath(&path_buf, "Qwen/Qwen3.8-Flash-Next");
-    var dir = std.Io.Dir.openDirAbsolute(t.io, path, .{}) catch return error.SkipZigTest;
-    dir.close(t.io);
-    var store = try ExpertStore.open(t.allocator, path, .{ .layers = 48, .experts = 512, .hidden = 2560, .intermediate = 640 });
-    defer store.deinit();
-    const gate_first = store.span(2, 0, .gate_up);
-    const gate_last = store.span(2, 511, .gate_up);
-    const down_first = store.span(2, 0, .down);
-    const down_last = store.span(2, 511, .down);
-    try t.expectEqual(@as(u64, 6_553_600), gate_first.len);
-    try t.expectEqual(@as(u64, 3_276_800), down_first.len);
-    try t.expectEqual(@as(u64, 511 * 6_553_600), gate_last.offset - gate_first.offset);
-    try t.expectEqual(@as(u64, 511 * 3_276_800), down_last.offset - down_first.offset);
-    const combined = try t.allocator.alloc(u8, 9_830_400);
-    defer t.allocator.free(combined);
-    const direct = try t.allocator.alloc(u8, 9_830_400);
-    defer t.allocator.free(direct);
-    try store.readExpert(2, 17, combined);
-    const gate = store.span(2, 17, .gate_up);
-    const down = store.span(2, 17, .down);
-    try readExact(store.files[gate.file].fd, direct[0..@intCast(gate.len)], gate.offset);
-    try readExact(store.files[down.file].fd, direct[@intCast(gate.len)..], down.offset);
-    try t.expectEqualSlices(u8, direct, combined);
 }
 
 fn writeTinyExpertCheckpointLayers(allocator: std.mem.Allocator, dir: std.Io.Dir, layers: u16, experts: u16, hidden: u32, inter: u32) ![]u8 {
@@ -5557,7 +3115,7 @@ test "expert stream zero copy hit refills nothing and keeps the slab operand" {
     try t.expectEqualSlices(u8, raw[@intCast(gate_span.offset)..][0..@intCast(gate_span.len)], zero.cacheSlotBytes(0, slot, .gate_up));
     const down_span = zero.store.span(0, 1, .down);
     try t.expectEqualSlices(u8, raw[@intCast(down_span.offset)..][0..@intCast(down_span.len)], zero.cacheSlotBytes(0, slot, .down));
-    try t.expectEqual(@as(u64, 0), slab_release_timeouts.load(.monotonic));
+    try t.expectEqual(@as(u64, 0), slabs_mod.slab_release_timeouts.load(.monotonic));
 }
 
 const TinyEngine = struct {
@@ -5779,7 +3337,7 @@ test "expert stream never serves a hit from a slab that is still filling" {
 
     _ = try engine.layers[0].slabs[0].slab.?.tryBeginFill();
     try expectError(error.SlabFilling, engine.prepareHost(0, &.{2}));
-    abortFill(&engine.layers[0].slabs[0]);
+    slabs_mod.abortFill(&engine.layers[0].slabs[0]);
 }
 
 test "expert stream a failure after the first lease leaves every slab reusable" {
@@ -5799,20 +3357,6 @@ test "expert stream a failure after the first lease leaves every slab reusable" 
     const slot = after.remapped[0];
     const gate_span = engine.store.span(0, 2, .gate_up);
     try t.expectEqualSlices(u8, fixture.raw[@intCast(gate_span.offset)..][0..@intCast(gate_span.len)], engine.cacheSlotBytes(0, slot, .gate_up));
-}
-
-test "expert stream a union view past 2^31 elements keeps its slot axes" {
-    const s = mlx.gpuStream();
-    var slab = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(slab);
-    try mlx.check(mlx.mlx_zeros(&slab, &[_]c_int{ 3, 32768, 32768 }, 3, .uint8, s));
-    var layer = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(layer);
-    try mlx.check(mlx.mlx_zeros(&layer, &[_]c_int{ 5, 32768, 32768 }, 3, .uint8, s));
-    const operand = SlabOperand{ .present = true, .array = slab, .stride = 32768 * 32768, .count = 2 };
-    const view = try operand.viewAs(layer, s);
-    defer _ = mlx.mlx_array_free(view);
-    try std.testing.expectEqualSlices(c_int, &.{ 2, 32768, 32768 }, mlx.getShape(view));
 }
 
 test "expert stream union workspace refuses reuse while the previous reader holds it" {
@@ -6069,75 +3613,6 @@ test "expert stream a streamed reader holds its slab lease until the next route 
     try t.expectEqual(@as(usize, 0), slab.readerCount());
 }
 
-test "expert stream MXFP4 header spans and fills preserve native bytes" {
-    const t = std.testing;
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    const raw = try fixtures.writeTinyMxfp4Checkpoint(t.allocator, tmp.dir, 2, 32, 32);
-    defer t.allocator.free(raw);
-
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path_len = try tmp.dir.realPath(t.io, &path_buf);
-    const geometry = Geometry{
-        .layers = 2,
-        .experts = 2,
-        .hidden = 32,
-        .intermediate = 32,
-        .first_moe_layer = 1,
-    };
-    var store = try ExpertStore.openLayout(t.allocator, path_buf[0..path_len], geometry, .mxfp4_split);
-    defer store.deinit();
-
-    try t.expectEqual(quant.Layout.mxfp4_split, store.layout());
-    try t.expect(!store.hasExpertLayer(0));
-    try t.expect(store.hasExpertLayer(1));
-    try t.expectEqual(@as(usize, quant.component_count), store.componentCount());
-    for (0..quant.component_count) |ci| {
-        const c: quant.Component = @fromBackingInt(@intCast(ci));
-        try t.expectEqual(@as(u64, 0), store.spanAt(0, 0, ci).len);
-        if (quant.partOf(c) == .biases) {
-            try t.expect(!store.componentPresent(ci));
-            try t.expectEqual(@as(u64, 0), store.slabSpec(ci).slot_bytes);
-            try t.expectEqual(@as(u8, 0), store.slabSpec(ci).elem_bytes);
-        } else if (quant.partOf(c) == .scales) {
-            try t.expectEqual(mlx.mlx_dtype.uint8, store.slabSpec(ci).dtype);
-            try t.expectEqual(@as(u8, 1), store.slabSpec(ci).elem_bytes);
-        }
-    }
-
-    var destination = try t.allocator.alloc(u8, @intCast(store.perExpertBytes()));
-    defer t.allocator.free(destination);
-    var fills: std.ArrayList(io_mod.FillSpan) = .empty;
-    defer fills.deinit(t.allocator);
-    var at: usize = 0;
-    for (0..quant.component_count) |ci| {
-        if (!store.componentPresent(ci)) continue;
-        const source = store.spanAt(1, 1, ci);
-        const len: usize = @intCast(source.len);
-        try fills.append(t.allocator, .{ .file = source.file, .offset = source.offset, .len = source.len, .dst = destination[at..][0..len].ptr });
-        at += len;
-    }
-    try t.expectEqual(destination.len, at);
-
-    const fds = try t.allocator.alloc(std.c.fd_t, store.fileCount());
-    defer t.allocator.free(fds);
-    for (fds, 0..) |*fd, i| fd.* = store.fdAt(i);
-    var fill_plan = try io_mod.FillPlan.init(t.allocator, fills.items, 64 * 1024 * 1024, 1, false);
-    defer fill_plan.deinit();
-    const pool = try io_mod.FillPool.create(t.allocator, .{ .workers = 1 });
-    defer pool.destroy();
-    try pool.run(fds, &fill_plan);
-
-    at = 0;
-    for (0..quant.component_count) |ci| {
-        if (!store.componentPresent(ci)) continue;
-        const source = store.spanAt(1, 1, ci);
-        const len: usize = @intCast(source.len);
-        try t.expectEqualSlices(u8, raw[@intCast(source.offset)..][0..len], destination[at..][0..len]);
-        at += len;
-    }
-}
-
 test "expert stream original MiMo source warms exact MXFP4 bytes" {
     const t = std.testing;
     try mlx.requireGpu();
@@ -6302,16 +3777,6 @@ test "expert stream quantized slabs alias the nine pack tensors and remap ids" {
     for (handles, 0..) |handle, ci| try t.expectEqual(handle, again.quantOperand(@fromBackingInt(@intCast(ci))).ctx);
 }
 
-test "a uniform EXL3 layout reaches its shards: only grouped or pruned packs refuse streaming" {
-    const t = std.testing;
-    const opened = ExpertStore.openLayout(t.allocator, "/missing-sushi-coder-pack", .{ .layers = 2, .experts = 4, .hidden = 128, .intermediate = 128 }, .exl3_k4);
-    if (opened) |store| {
-        var s = store;
-        s.deinit();
-        return error.TestUnexpectedResult;
-    } else |err| try t.expect(err != error.Exl3RaggedStreamingUnsupported and err != error.Exl3RateGroupsStreamingUnsupported);
-}
-
 fn writeMimoExl3StreamFixture(dir: std.Io.Dir) !void {
     const a = std.testing.allocator;
     var header: std.ArrayList(u8) = .empty;
@@ -6388,7 +3853,7 @@ fn checkMimoExl3Streaming(model_type: []const u8, runtime: bool) !void {
                 try t.expectEqual(spec.slot_bytes, span_value.len);
                 const bytes = try t.allocator.alloc(u8, @intCast(span_value.len));
                 defer t.allocator.free(bytes);
-                try readExact(store.fdAt(span_value.file), bytes, span_value.offset);
+                try io_mod.readExact(store.fdAt(span_value.file), bytes, span_value.offset);
                 try t.expectEqualSlices(u8, source_file[@intCast(span_value.offset)..][0..bytes.len], bytes);
             }
         }
@@ -6424,7 +3889,7 @@ fn checkMimoExl3Streaming(model_type: []const u8, runtime: bool) !void {
                     const source = engine.store.spanAt(layer, expert, ci);
                     const bytes = try t.allocator.alloc(u8, @intCast(source.len));
                     defer t.allocator.free(bytes);
-                    try readExact(engine.store.fdAt(source.file), bytes, source.offset);
+                    try io_mod.readExact(engine.store.fdAt(source.file), bytes, source.offset);
                     const actual = if (prepared.workspace) engine.unionSlotBytesAt(slot, ci) else engine.cacheSlotBytesAt(layer, slot, ci);
                     try t.expectEqualSlices(u8, bytes, actual);
                     try t.expectEqualSlices(u8, bytes, data[@as(usize, slot) * bytes.len ..][0..bytes.len]);
@@ -6452,39 +3917,6 @@ test "MiMo EXL3 streaming imported slabs warm and reuse different layer rates" {
     try checkMimoExl3Streaming("mimo_v2", true);
 }
 
-test "a cache undo puts a cache back after a resolve of hits or of misses, and copies the cache only for the misses" {
-    const t = std.testing;
-    var cache = try GroupCache.init(t.allocator, 3, 6);
-    defer cache.deinit();
-    var warm = try cache.resolve(t.allocator, &.{ 0, 1, 2 });
-    defer warm.deinit(t.allocator);
-    markResolvedReady(&cache, &warm);
-    var aged: std.ArrayList(AgedSlot) = .empty;
-    defer aged.deinit(t.allocator);
-    try aged.ensureTotalCapacity(t.allocator, 8);
-
-    var before = try CacheSnapshot.take(t.allocator, &cache);
-    defer before.deinit(t.allocator);
-    // Hits need no allocation at all, repeats of an expert included.
-    var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
-    const hit_undo = try CacheUndo.begin(failing.allocator(), &aged, &cache, &.{ 2, 0, 2 });
-    try t.expect(hit_undo == .touched);
-    var hit = try cache.resolve(t.allocator, &.{ 2, 0, 2 });
-    hit.deinit(t.allocator);
-    try t.expect(!std.mem.eql(u64, before.ages, cache.ages));
-    hit_undo.restore(aged.items, &cache);
-    try expectCacheIs(&before, &cache);
-
-    var miss_undo = try CacheUndo.begin(t.allocator, &aged, &cache, &.{ 0, 4 });
-    defer miss_undo.deinit(t.allocator);
-    try t.expect(miss_undo == .full);
-    var miss = try cache.resolve(t.allocator, &.{ 0, 4 });
-    miss.deinit(t.allocator);
-    try t.expect(cache.expert_to_slot[4] >= 0);
-    miss_undo.restore(aged.items, &cache);
-    try expectCacheIs(&before, &cache);
-}
-
 fn expectCacheIs(want: *const CacheSnapshot, cache: *const GroupCache) !void {
     const t = std.testing;
     try t.expectEqualSlices(i32, want.expert_to_slot, cache.expert_to_slot);
@@ -6492,157 +3924,6 @@ fn expectCacheIs(want: *const CacheSnapshot, cache: *const GroupCache) !void {
     try t.expectEqualSlices(u64, want.ages, cache.ages);
     try t.expectEqualSlices(bool, want.ready, cache.ready);
     try t.expectEqual(want.tick, cache.tick);
-}
-
-test "group cache reports only ready residents as cached" {
-    const t = std.testing;
-    var cache = try GroupCache.init(t.allocator, 3, 8);
-    defer cache.deinit();
-    var first = try cache.resolve(t.allocator, &.{ 0, 1, 2 });
-    defer first.deinit(t.allocator);
-    var mask: [8]bool = undefined;
-    cache.cachedMask(&mask);
-    try t.expectEqualSlices(bool, &@as([8]bool, @splat(false)), &mask);
-    cache.markReady(first.bindings[0].slot.?);
-    cache.markReady(first.bindings[1].slot.?);
-    cache.cachedMask(&mask);
-    try t.expect(mask[0] and mask[1] and !mask[2] and !mask[3]);
-}
-
-test "spec map follows the ready cache slots and reports changes" {
-    const t = std.testing;
-    const expert_to_slot = [_]i32{ 2, -1, 0, 1 };
-    const ready = [_]bool{ true, false, true };
-    var out = [_]i32{ -2, -2, -2, -2 };
-    try t.expect(refreshSpecMap(&expert_to_slot, &ready, &out));
-    try t.expectEqualSlices(i32, &.{ 2, -1, 0, -1 }, &out);
-    try t.expect(!refreshSpecMap(&expert_to_slot, &ready, &out));
-}
-
-test "a rate-grouped spec map holds the global slot of each ready expert of its pool and nothing else" {
-    const t = std.testing;
-    var groups: quant.LayerGroups = .{ .count = 2 };
-    groups.experts[0..2].* = .{ 3, 5 };
-    groups.base[1] = 3;
-    var gl: GroupedLayer = .{ .groups = groups, .hidden = 0, .inter = 0 };
-    gl.slots[0..2].* = .{ 2, 3 };
-    gl.slot_base[1] = 2;
-    gl.caches[0] = try GroupCache.init(t.allocator, 2, 3);
-    gl.caches[1] = try GroupCache.init(t.allocator, 3, 5);
-    gl.caches_made = 2;
-    defer gl.deinitCaches();
-    try t.expectEqual(@as(usize, 8), gl.expertCount());
-    var first = try gl.caches[0].resolve(t.allocator, &.{1});
-    defer first.deinit(t.allocator);
-    var second = try gl.caches[1].resolve(t.allocator, &.{ 0, 3 });
-    defer second.deinit(t.allocator);
-    var out: [8]i32 = @splat(-2);
-    // Admitted but not yet read from the SSD: no GPU read may use the slot.
-    try t.expect(refreshGroupedSpecMap(&gl, &out));
-    try t.expectEqualSlices(i32, &@as([8]i32, @splat(-1)), &out);
-    markResolvedReady(&gl.caches[0], &first);
-    markResolvedReady(&gl.caches[1], &second);
-    try t.expect(refreshGroupedSpecMap(&gl, &out));
-    try t.expectEqualSlices(i32, &.{ -1, 0, -1, 2, -1, -1, 3, -1 }, &out);
-    try t.expect(!refreshGroupedSpecMap(&gl, &out));
-}
-
-test "spec result is kept only when every id resolved to its gathered slot" {
-    const t = std.testing;
-    const map = [_]i32{ 3, -1, 0, 7 };
-    try t.expect(specMatches(&map, &.{ 0, 2, 3 }, &.{ 3, 0, 7 }, false));
-    try t.expect(!specMatches(&map, &.{ 0, 2, 3 }, &.{ 3, 0, 7 }, true));
-    try t.expect(!specMatches(&map, &.{ 0, 1 }, &.{ 3, 5 }, false));
-    try t.expect(!specMatches(&map, &.{ 0, 2 }, &.{ 3, 1 }, false));
-    try t.expect(!specMatches(&map, &.{9}, &.{0}, false));
-}
-
-test "a failed spec map refresh leaves no GPU map until a rebuild matches the cache" {
-    const t = std.testing;
-    var layer = LayerState{ .cache = try GroupCache.init(t.allocator, 2, 4) };
-    defer {
-        if (layer.spec_slots.ctx != null) _ = mlx.mlx_array_free(layer.spec_slots);
-        t.allocator.free(layer.spec_host);
-        layer.cache.deinit();
-    }
-    var first = try layer.cache.resolve(t.allocator, &.{ 0, 1 });
-    defer first.deinit(t.allocator);
-    markResolvedReady(&layer.cache, &first);
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
-    try layer.refreshSpec(t.allocator, s, 0);
-    var second = try layer.cache.resolve(t.allocator, &.{ 0, 2 });
-    defer second.deinit(t.allocator);
-    markResolvedReady(&layer.cache, &second);
-    spec_alloc_fail_for_test = true;
-    try t.expectError(error.ExpertSpecMapAlloc, layer.refreshSpec(t.allocator, s, 0));
-    try t.expect(layer.spec_slots.ctx == null);
-    try layer.refreshSpec(t.allocator, s, 0);
-    const gpu = mlx.mlx_array_data_int32(layer.spec_slots).?;
-    for (layer.spec_host, 0..) |host, e| try t.expectEqual(@max(host, 0), gpu[e]);
-    try t.expectEqual(layer.cache.expert_to_slot[2], layer.spec_host[2]);
-}
-
-test "the spec map refresh builds the cache-bias penalty only while the bias is on" {
-    const t = std.testing;
-    var layer = LayerState{ .cache = try GroupCache.init(t.allocator, 2, 4) };
-    defer {
-        if (layer.spec_slots.ctx != null) _ = mlx.mlx_array_free(layer.spec_slots);
-        if (layer.spec_raw.ctx != null) _ = mlx.mlx_array_free(layer.spec_raw);
-        if (layer.spec_pen.ctx != null) _ = mlx.mlx_array_free(layer.spec_pen);
-        t.allocator.free(layer.spec_host);
-        layer.cache.deinit();
-    }
-    var resolved = try layer.cache.resolve(t.allocator, &.{ 0, 1 });
-    defer resolved.deinit(t.allocator);
-    markResolvedReady(&layer.cache, &resolved);
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
-    try layer.refreshSpec(t.allocator, s, 0);
-    try t.expect(layer.spec_pen.ctx == null);
-    layer.spec_host[0] = -2;
-    try layer.refreshSpec(t.allocator, s, 0.25);
-    const pen = mlx.mlx_array_data_float32(layer.spec_pen).?;
-    for (layer.spec_host, 0..) |host, e| try t.expectEqual(if (host >= 0) @as(f32, 0) else -0.25, pen[e]);
-}
-
-test "expert stream: a slab an engine pass bound is unmapped by its release, though the engine has not waited since" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
-    const gpu = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(gpu);
-    var operand = try SlabOperand.createFlat(std.testing.allocator, 1 << 16, .float16, 2, gpu);
-    const timeouts = slab_release_timeouts.load(.monotonic);
-    var sum = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_add(&sum, operand.array, operand.array, mlx.engine.stream()));
-    _ = mlx.mlx_array_free(sum);
-    operand.destroy(std.testing.allocator, gpu);
-    try std.testing.expectEqual(timeouts, slab_release_timeouts.load(.monotonic));
-}
-
-test "expert stream: a slab made on the engine's stream is the engine's buffer over the slab's own bytes, and its release asks nothing of MLX" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
-    const s = mlx.engine.stream();
-    const mapped = mlx.engine.mappedTotal();
-    var operand = try SlabOperand.createFlat(std.testing.allocator, 1 << 16, .float16, 2, s);
-    try std.testing.expectEqual(mapped + (2 << 16), mlx.engine.mappedTotal());
-    @memset(std.mem.bytesAsSlice(u16, operand.slotBytes(0)), 0x3c00);
-    var sum = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_add(&sum, operand.array, operand.array, s));
-    try mlx.check(mlx.mlx_array_eval(sum));
-    try std.testing.expectEqual(@as(u16, 0x4000), mlx.mlx_array_data_uint16(sum).?[1]);
-    _ = mlx.mlx_array_free(sum);
-    const timeouts = slab_release_timeouts.load(.monotonic);
-    const calls = mlx.engine.mlxCalls();
-    operand.destroy(std.testing.allocator, s);
-    try std.testing.expectEqual(calls, mlx.engine.mlxCalls());
-    try std.testing.expectEqual(timeouts, slab_release_timeouts.load(.monotonic));
-    try std.testing.expectEqual(mapped, mlx.engine.mappedTotal());
 }
 
 fn writeGroupedExl3Fixture(dir: std.Io.Dir) !void {
@@ -6706,23 +3987,6 @@ fn writeGroupedExl3FixtureWith(dir: std.Io.Dir, experts_per_group: usize) !void 
     for (file[8 + header.items.len ..], 0..) |*byte, i| byte.* = @truncate((i *% 37) +% (i / 19) +% 7);
     try dir.writeFile(std.testing.io, .{ .sub_path = "grouped.safetensors", .data = file });
     try dir.writeFile(std.testing.io, .{ .sub_path = "model.safetensors.index.json", .data = index.items });
-}
-
-test "expert stream: a staged route's range whose record cannot be kept is not left marked" {
-    const t = std.testing;
-    const live = fill_marks.live.load(.acquire);
-    var st: Staged = .{ .layer = 0, .gl = undefined, .groups = 1, .sets = 1 };
-    defer for (&st.marks) |*list| list.deinit(t.allocator);
-    var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
-    try t.expectError(error.OutOfMemory, st.mark(failing.allocator(), 1, .{ 1 << 20, 2 << 20 }));
-    // Nothing unmarks a range the route does not hold: left marked, every pass that binds it is refused for good.
-    try t.expectEqual(live, fill_marks.live.load(.acquire));
-    try t.expect(!fill_marks.snapshot().meets(1 << 20, 1));
-
-    try st.mark(t.allocator, 1, .{ 1 << 20, 2 << 20 });
-    try t.expect(fill_marks.snapshot().meets(1 << 20, 1));
-    st.unmark(1);
-    try t.expectEqual(live, fill_marks.live.load(.acquire));
 }
 
 test "expert stream bulkFillGrouped: resident and async warm fill byte-identical grouped slabs with zero bounce" {
@@ -6980,7 +4244,7 @@ test "expert stream a warm that fails before its read leaves each ready slot the
     // Layer 2 cannot begin its fill: the warm ends after layer 1's slots are taken and before anything is read.
     _ = try eng.layers[2].slabs[0].slab.?.tryBeginFill();
     try t.expectError(error.SlabFilling, eng.warmCache());
-    abortFill(&eng.layers[2].slabs[0]);
+    slabs_mod.abortFill(&eng.layers[2].slabs[0]);
     try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
 }
 
@@ -7074,178 +4338,6 @@ test "expert stream prepareDry: quantized uniform MXFP4 supports cache and works
     try t.expectEqual(@as(u64, 0), engine.fill_bytes_total);
     for ([_]quant.Component{ .gate_w, .gate_s, .up_w, .up_s, .down_w, .down_s }) |c| {
         try t.expect(union_route.quantOperand(c).ctx != null);
-    }
-}
-
-test "FillTxn: partial beginSlabs failure, pre-barrier restore vs post-barrier invalidate, lease rollback, and markRange OOM" {
-    const t = std.testing;
-    const base_marks = fill_marks.live.load(.acquire);
-
-    // Build 4 standalone PageSlabs wrapped as present SlabOperands (no MLX needed).
-    var slabs: [4]SlabOperand = undefined;
-    var made: usize = 0;
-    defer for (slabs[0..made]) |*op| op.slab.?.destroy();
-    while (made < slabs.len) : (made += 1) {
-        const s = try io_mod.PageSlab.create(t.allocator, io_mod.align_bytes);
-        slabs[made] = .{ .present = true, .slab = s, .stride = io_mod.align_bytes, .count = 1 };
-    }
-
-    // 1. beginSlabs hitting SlabLeased on slab 2 aborts slabs 0..1 immediately and leaves zero fill_marks.
-    _ = try slabs[2].slab.?.tryBeginFill();
-    _ = try slabs[2].slab.?.publish();
-    const blocker = try slabs[2].slab.?.lease();
-    {
-        var txn = FillTxn.init(t.allocator, null);
-        defer txn.deinit();
-        try t.expectError(error.SlabLeased, txn.beginSlabs(&slabs, .all));
-        try t.expectEqual(io_mod.SlabState.reclaimable, slabs[0].slab.?.stateOf());
-        try t.expectEqual(io_mod.SlabState.reclaimable, slabs[1].slab.?.stateOf());
-        try t.expectEqual(io_mod.SlabState.leased, slabs[2].slab.?.stateOf());
-        try t.expectEqual(io_mod.SlabState.free, slabs[3].slab.?.stateOf());
-        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
-    }
-    try slabs[2].slab.?.release(blocker);
-    try slabs[2].slab.?.retire();
-
-    // 2. Rollback BEFORE markIoStarted restores both .touched (age_log) and .full (miss) caches cleanly.
-    var cache = try GroupCache.init(t.allocator, 2, 4);
-    defer cache.deinit();
-    var warm = try cache.resolve(t.allocator, &.{ 0, 1 });
-    defer warm.deinit(t.allocator);
-    markResolvedReady(&cache, &warm);
-    var before = try CacheSnapshot.take(t.allocator, &cache);
-    defer before.deinit(t.allocator);
-
-    var age_log: std.ArrayList(AgedSlot) = .empty;
-    defer age_log.deinit(t.allocator);
-    {
-        var txn = FillTxn.init(t.allocator, &age_log);
-        defer txn.deinit();
-        try txn.captureUndo(&cache, &.{ 1, 0 }, null);
-        var hit = try cache.resolve(t.allocator, &.{ 1, 0 });
-        hit.deinit(t.allocator);
-        _ = try txn.beginSlabs(&slabs, .all);
-        try t.expectEqual(io_mod.SlabState.filling, slabs[0].slab.?.stateOf());
-        // Drop without commit -> restores touched ages and aborts slabs.
-    }
-    try expectCacheIs(&before, &cache);
-    for (&slabs) |*op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
-
-    {
-        var txn = FillTxn.init(t.allocator, &age_log);
-        defer txn.deinit();
-        try txn.captureUndo(&cache, &.{2}, null);
-        var miss = try cache.resolve(t.allocator, &.{2});
-        miss.deinit(t.allocator);
-        try t.expect(cache.expert_to_slot[2] >= 0);
-        _ = try txn.beginSlabs(&slabs, .all);
-        // Drop without markIoStarted or commit -> restores full snapshot cleanly.
-    }
-    try expectCacheIs(&before, &cache);
-    for (&slabs) |*op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
-
-    // 3. Rollback AFTER markIoStarted invalidates unready slots instead of restoring old map over overwritten bytes.
-    {
-        var txn = FillTxn.init(t.allocator, &age_log);
-        defer txn.deinit();
-        try txn.captureUndo(&cache, &.{2}, null);
-        var miss = try cache.resolve(t.allocator, &.{2});
-        miss.deinit(t.allocator);
-        const set_idx = try txn.beginSlabs(&slabs, .all);
-        txn.markIoStarted();
-        // Simulate publishAndLease succeeding before a later failure -> leases must also be released on rollback.
-        try txn.publishAndLease(set_idx);
-        for (&slabs) |*op| try t.expectEqual(io_mod.SlabState.leased, op.slab.?.stateOf());
-    }
-    // Slot 0 (evicted for expert 2 and overwritten) MUST be empty, NOT restored as ready expert 0; slot 1 stays ready!
-    try t.expectEqual(@as(i32, -1), cache.expert_to_slot[0]);
-    try t.expectEqual(@as(i32, -1), cache.expert_to_slot[2]);
-    try t.expect(!cache.ready[0]);
-    try t.expectEqual(@as(i32, 1), cache.expert_to_slot[1]);
-    try t.expect(cache.ready[1]);
-    for (&slabs) |*op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
-
-    // 4. markRange reserves capacity before adding to fill_marks (no leak on OOM) and removes marks on rollback.
-    var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
-    {
-        var txn = FillTxn.init(failing.allocator(), null);
-        defer txn.deinit();
-        try t.expectError(error.OutOfMemory, txn.markRange(.{ 4 << 20, 5 << 20 }));
-        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
-    }
-    {
-        var txn = FillTxn.init(t.allocator, null);
-        defer txn.deinit();
-        try txn.markRange(.{ 4 << 20, 5 << 20 });
-        try t.expect(fill_marks.snapshot().meets(4 << 20, 1));
-    }
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
-    try t.expect(!fill_marks.snapshot().meets(4 << 20, 1));
-
-    // 5. Explicit rollback() + deinit() is strictly idempotent: deinit() does not re-restore caches or double-abort.
-    {
-        var txn = FillTxn.init(t.allocator, &age_log);
-        defer txn.deinit();
-        try txn.captureUndo(&cache, &.{3}, null);
-        var miss = try cache.resolve(t.allocator, &.{3});
-        miss.deinit(t.allocator);
-        _ = try txn.beginSlabs(&slabs, .all);
-        txn.rollback();
-        try t.expectEqual(@as(i32, -1), cache.expert_to_slot[3]);
-        for (&slabs) |*op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
-        // Mutate cache after explicit rollback; deinit() must NOT clobber the new state.
-        var after_rb = try cache.resolve(t.allocator, &.{3});
-        defer after_rb.deinit(t.allocator);
-        markResolvedReady(&cache, &after_rb);
-        try t.expect(cache.expert_to_slot[3] >= 0 and cache.ready[@intCast(cache.expert_to_slot[3])]);
-    }
-    try t.expect(cache.expert_to_slot[3] >= 0 and cache.ready[@intCast(cache.expert_to_slot[3])]);
-
-    // 6. commit() removes fill_marks and makes deinit() a strict rollback no-op (leases stay held).
-    var committed_held: [HELD_MAX]?HeldLease = @splat(null);
-    {
-        var txn = FillTxn.init(t.allocator, &age_log);
-        defer txn.deinit();
-        const set_idx = try txn.beginSlabs(&slabs, .all);
-        try txn.markRange(.{ 6 << 20, 7 << 20 });
-        try txn.publishAndLease(set_idx);
-        committed_held = txn.commit();
-    }
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
-    for (&slabs) |*op| try t.expectEqual(io_mod.SlabState.leased, op.slab.?.stateOf());
-    releaseHeld(&committed_held);
-    for (&slabs) |*op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
-
-    // 7. publishAndLease mid-set OOM releases leased slabs 0..k-1, retires ready slab k, and aborts filling slabs k+1..end.
-    {
-        var lease_fail = std.testing.FailingAllocator.init(t.allocator, .{});
-        var oom_slabs: [4]SlabOperand = undefined;
-        var oom_made: usize = 0;
-        defer for (oom_slabs[0..oom_made]) |*op| op.slab.?.destroy();
-        while (oom_made < oom_slabs.len) : (oom_made += 1) {
-            const s = try io_mod.PageSlab.create(lease_fail.allocator(), io_mod.align_bytes);
-            oom_slabs[oom_made] = .{ .present = true, .slab = s, .stride = io_mod.align_bytes, .count = 1 };
-        }
-        {
-            var txn = FillTxn.init(t.allocator, null);
-            defer txn.deinit();
-            const set_idx = try txn.beginSlabs(&oom_slabs, .all);
-            lease_fail.fail_index = lease_fail.alloc_index + 2;
-            defer lease_fail.fail_index = std.math.maxInt(usize);
-            try t.expectError(error.OutOfMemory, txn.publishAndLease(set_idx));
-            try t.expectEqual(io_mod.SlabState.leased, oom_slabs[0].slab.?.stateOf());
-            try t.expectEqual(io_mod.SlabState.leased, oom_slabs[1].slab.?.stateOf());
-            try t.expectEqual(io_mod.SlabState.ready, oom_slabs[2].slab.?.stateOf());
-            try t.expectEqual(io_mod.SlabState.filling, oom_slabs[3].slab.?.stateOf());
-        }
-        for (&oom_slabs) |*op| {
-            try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
-            try t.expectEqual(@as(usize, 0), op.slab.?.readerCount());
-        }
-        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
     }
 }
 
@@ -7411,8 +4503,8 @@ test "expert stream installAliasedLayers rolls back cleanly on buildCacheBank fa
         for ([_]usize{ 0, 1 }) |fail_after| {
             const orig_slabs_1 = eng.layers[1].slabs.ptr;
             const orig_slabs_2 = eng.layers[2].slabs.ptr;
-            alias_bank_fail_after_for_test = fail_after;
-            defer alias_bank_fail_after_for_test = null;
+            slabs_mod.alias_bank_fail_after_for_test = fail_after;
+            defer slabs_mod.alias_bank_fail_after_for_test = null;
             try t.expectError(error.AliasCacheBankFailed, eng.installAliasedLayers(1, tail));
             for ([_]u16{ 1, 2 }) |li| {
                 try t.expect(!eng.layers[li].aliased);
@@ -7475,8 +4567,8 @@ test "expert stream installAliasedLayers rolls back cleanly on buildCacheBank fa
         try t.expectEqual(@as(usize, 0), eng.grouped_union.len);
 
         // buildCacheBank failure after staging layer 1 tears down both layer 1's staging and created_union.
-        alias_bank_fail_after_for_test = 1;
-        defer alias_bank_fail_after_for_test = null;
+        slabs_mod.alias_bank_fail_after_for_test = 1;
+        defer slabs_mod.alias_bank_fail_after_for_test = null;
         try t.expectError(error.AliasCacheBankFailed, eng.installAliasedLayers(1, tail));
         try t.expectEqual(@as(usize, 0), eng.grouped_union.len);
         for ([_]u16{ 1, 2 }) |li| try t.expect(!eng.layers[li].aliased);
@@ -7741,10 +4833,10 @@ test "expert stream: warm_cache_only clamps uncached picks per rate group with z
         // Speculative route map rejects uncached picks even after clamping, and matches when all picks are ready.
         const spec = (try eng.specGrouped(1)).?;
         var mixed = try eng.prepareHost(1, &.{ 0, 2, 4 });
-        try t.expect(!specMatches(spec.host, &.{ 0, 2, 4 }, mixed.remapped, mixed.workspace));
+        try t.expect(!cache_mod.specMatches(spec.host, &.{ 0, 2, 4 }, mixed.remapped, mixed.workspace));
         mixed.deinit();
         var hit_only = try eng.prepareHost(1, &.{ 0, 1, 4 });
-        try t.expect(specMatches(spec.host, &.{ 0, 1, 4 }, hit_only.remapped, hit_only.workspace));
+        try t.expect(cache_mod.specMatches(spec.host, &.{ 0, 1, 4 }, hit_only.remapped, hit_only.workspace));
         hit_only.deinit();
 
         // Background prefetch is suppressed while warm_cache_only is enabled and resumes when disabled.
@@ -7830,9 +4922,9 @@ test "expert stream: warm_cache_only clamps uncached picks per rate group with z
         var dst: [6]u16 = undefined;
         const src = [_]u16{ 0, 1, 2, 3, 4, 5 };
         // Empty cache -> unchanged, and out-of-range fails.
-        try Engine.clampCacheToReady(t.allocator, &cache, &src, &dst);
+        try cache_mod.clampCacheToReady(t.allocator, &cache, &src, &dst);
         try t.expectEqualSlices(u16, &src, &dst);
-        try t.expectError(error.ExpertOutOfRange, Engine.clampCacheToReady(t.allocator, &cache, &.{6}, dst[0..1]));
+        try t.expectError(error.ExpertOutOfRange, cache_mod.clampCacheToReady(t.allocator, &cache, &.{6}, dst[0..1]));
         // Mark experts 1 and 4 ready.
         cache.slot_to_expert[0] = 1;
         cache.expert_to_slot[1] = 0;
@@ -7840,13 +4932,13 @@ test "expert stream: warm_cache_only clamps uncached picks per rate group with z
         cache.slot_to_expert[1] = 4;
         cache.expert_to_slot[4] = 1;
         cache.ready[1] = true;
-        try Engine.clampCacheToReady(t.allocator, &cache, &src, &dst);
+        try cache_mod.clampCacheToReady(t.allocator, &cache, &src, &dst);
         try t.expectEqual(@as(u16, 1), dst[1]);
         try t.expectEqual(@as(u16, 4), dst[4]);
         for (dst) |e| try t.expect(e == 1 or e == 4);
         // Deterministic spread hits both ready experts across uncached ids.
         try t.expect(dst[0] != dst[3]);
-        try t.expectError(error.ExpertOutOfRange, Engine.clampCacheToReady(t.allocator, &cache, &.{6}, dst[0..1]));
+        try t.expectError(error.ExpertOutOfRange, cache_mod.clampCacheToReady(t.allocator, &cache, &.{6}, dst[0..1]));
     }
 }
 
@@ -8055,180 +5147,6 @@ test "expert stream: FillWaitHook bypasses when idle and yields hosted ticks dur
     try t.expect(eng.layers[1].stats.fill_wait_ns >= eng.layers[1].stats.fill_ns + active_ctx.overshoot_ns);
     try t.expectEqual(@as(u64, 3), eng.hosted_ticks_total.load(.acquire));
     try expectReadySlotsHoldTheirExperts(&eng, source_file);
-}
-
-test "expert stream GroupCache.resolve characterization over empty, misses, hits, duplicates, and overflowing union" {
-    const t = std.testing;
-    const Case = struct {
-        occurrences: []const u16,
-        mark_ready: bool = true,
-        union_ids: []const u16,
-        remapped: []const u16,
-        bindings: []const Binding,
-        hits: usize,
-        misses: usize,
-        declined: usize,
-        workspace: bool,
-        expert_to_slot: [5]i32,
-        slot_to_expert: [2]u16,
-        ages: [2]u64,
-        ready: [2]bool,
-        tick: u64,
-    };
-    const max_u16 = std.math.maxInt(u16);
-    const cases = [_]Case{
-        .{
-            .occurrences = &.{},
-            .union_ids = &.{},
-            .remapped = &.{},
-            .bindings = &.{},
-            .hits = 0,
-            .misses = 0,
-            .declined = 0,
-            .workspace = false,
-            .expert_to_slot = .{ -1, -1, -1, -1, -1 },
-            .slot_to_expert = .{ max_u16, max_u16 },
-            .ages = .{ 0, 0 },
-            .ready = .{ false, false },
-            .tick = 0,
-        },
-        .{
-            .occurrences = &.{ 1, 3, 1 },
-            .union_ids = &.{ 3, 1 },
-            .remapped = &.{ 1, 0, 1 },
-            .bindings = &.{
-                .{ .expert = 3, .slot = 0, .hit = false },
-                .{ .expert = 1, .slot = 1, .hit = false },
-            },
-            .hits = 0,
-            .misses = 2,
-            .declined = 0,
-            .workspace = false,
-            .expert_to_slot = .{ -1, 1, -1, 0, -1 },
-            .slot_to_expert = .{ 3, 1 },
-            .ages = .{ 1, 2 },
-            .ready = .{ true, true },
-            .tick = 2,
-        },
-        .{
-            .occurrences = &.{ 3, 1, 3 },
-            .union_ids = &.{ 1, 3 },
-            .remapped = &.{ 1, 0, 1 },
-            .bindings = &.{
-                .{ .expert = 1, .slot = 1, .hit = true },
-                .{ .expert = 3, .slot = 0, .hit = true },
-            },
-            .hits = 2,
-            .misses = 0,
-            .declined = 0,
-            .workspace = false,
-            .expert_to_slot = .{ -1, 1, -1, 0, -1 },
-            .slot_to_expert = .{ 3, 1 },
-            .ages = .{ 4, 3 },
-            .ready = .{ true, true },
-            .tick = 4,
-        },
-        .{
-            .occurrences = &.{2},
-            .union_ids = &.{2},
-            .remapped = &.{0},
-            .bindings = &.{
-                .{ .expert = 2, .slot = 1, .hit = false },
-            },
-            .hits = 0,
-            .misses = 1,
-            .declined = 0,
-            .workspace = false,
-            .expert_to_slot = .{ -1, -1, 1, 0, -1 },
-            .slot_to_expert = .{ 3, 2 },
-            .ages = .{ 4, 5 },
-            .ready = .{ true, true },
-            .tick = 5,
-        },
-        .{
-            .occurrences = &.{ 0, 3, 4, 0, 4, 1, 4 },
-            .union_ids = &.{ 3, 0, 1, 4 },
-            .remapped = &.{ 1, 0, 3, 1, 3, 2, 3 },
-            .bindings = &.{
-                .{ .expert = 3, .slot = 0, .hit = true },
-                .{ .expert = 0, .slot = null, .hit = false },
-                .{ .expert = 1, .slot = null, .hit = false },
-                .{ .expert = 4, .slot = 1, .hit = false },
-            },
-            .hits = 1,
-            .misses = 3,
-            .declined = 2,
-            .workspace = true,
-            .expert_to_slot = .{ -1, -1, -1, 0, 1 },
-            .slot_to_expert = .{ 3, 4 },
-            .ages = .{ 6, 7 },
-            .ready = .{ true, true },
-            .tick = 7,
-        },
-        .{
-            .occurrences = &.{0},
-            .mark_ready = false,
-            .union_ids = &.{0},
-            .remapped = &.{0},
-            .bindings = &.{
-                .{ .expert = 0, .slot = 0, .hit = false },
-            },
-            .hits = 0,
-            .misses = 1,
-            .declined = 0,
-            .workspace = false,
-            .expert_to_slot = .{ 0, -1, -1, -1, 1 },
-            .slot_to_expert = .{ 0, 4 },
-            .ages = .{ 8, 7 },
-            .ready = .{ false, true },
-            .tick = 8,
-        },
-        .{
-            .occurrences = &.{0},
-            .union_ids = &.{0},
-            .remapped = &.{0},
-            .bindings = &.{
-                .{ .expert = 0, .slot = 0, .hit = false },
-            },
-            .hits = 0,
-            .misses = 1,
-            .declined = 0,
-            .workspace = false,
-            .expert_to_slot = .{ 0, -1, -1, -1, 1 },
-            .slot_to_expert = .{ 0, 4 },
-            .ages = .{ 9, 7 },
-            .ready = .{ true, true },
-            .tick = 9,
-        },
-    };
-
-    var cache = try GroupCache.init(t.allocator, 2, 5);
-    defer cache.deinit();
-
-    for (cases) |c| {
-        var res = try cache.resolve(t.allocator, c.occurrences);
-        defer res.deinit(t.allocator);
-        if (c.mark_ready) markResolvedReady(&cache, &res);
-
-        try t.expectEqualSlices(u16, c.union_ids, res.union_ids);
-        try t.expectEqualSlices(u16, c.remapped, res.remapped);
-        try t.expectEqualSlices(Binding, c.bindings, res.bindings);
-        try t.expectEqual(c.hits, res.hits);
-        try t.expectEqual(c.misses, res.misses);
-        try t.expectEqual(c.declined, res.declined);
-        try t.expectEqual(c.workspace, res.workspace);
-
-        try t.expectEqualSlices(i32, &c.expert_to_slot, cache.expert_to_slot);
-        try t.expectEqualSlices(u16, &c.slot_to_expert, cache.slot_to_expert);
-        try t.expectEqualSlices(u64, &c.ages, cache.ages);
-        try t.expectEqualSlices(bool, &c.ready, cache.ready);
-        try t.expectEqual(c.tick, cache.tick);
-    }
-
-    var before_err = try CacheSnapshot.take(t.allocator, &cache);
-    defer before_err.deinit(t.allocator);
-    try t.expectError(error.ExpertOutOfRange, cache.resolve(t.allocator, &.{ 0, 5 }));
-    try expectCacheIs(&before_err, &cache);
 }
 
 test "expert stream hit-only host route on OneSlotPools makes at most 1 allocation and zero scratch resizes" {

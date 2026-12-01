@@ -7,6 +7,7 @@ const kernels = @import("dsv41_kernels.zig");
 const dsv41_borrow = @import("dsv41_borrow.zig");
 const dsv41_config = @import("dsv41_config.zig");
 const expert_stream_mod = @import("../expert_stream.zig");
+const expert_metrics = @import("../expert_stream/metrics.zig");
 const PrefetchCredit = @import("../prefetch_plan.zig").PrefetchCredit;
 const sushi_exl3 = @import("sushi_exl3");
 const expert_exl3_kernels = sushi_exl3.kernels;
@@ -160,7 +161,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
         _ = mlx.mlx_clear_cache();
         return shell;
     }
-    var clock = expert_stream_mod.Clock.init();
+    var clock = expert_metrics.Clock.init();
     const had_error = mlx.errorPending();
     const made_before = mlx.engine.pipelinesMade();
     if (made_before.count > made_at_init.count) {
@@ -229,7 +230,7 @@ fn warmForwards(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqSt
         try st.warmDecodeFallback(mdl);
     };
     if (after.wide) {
-        var clock = expert_stream_mod.Clock.init();
+        var clock = expert_metrics.Clock.init();
         try warmWide(self, mdl, stq, width);
         log.info("[dsv41] wide kernels warmed in {d} ms\n", .{clock.lap() / std.time.ns_per_ms});
         // A prefill that lends decoder pools takes a route no forward over resident pools does (`warmLentRoutes`).
@@ -293,7 +294,7 @@ pub fn warmWide(self: *Trunk, m: *dsv41_model.Model, stq: ?*dsv41_stream.StqStre
     for (plans) |plan| {
         const chunks = if (plan[1] == 0) plan[0..1] else plan[0..2];
         if (!planFits(chunks, eff_width)) continue;
-        var plan_clock = expert_stream_mod.Clock.init();
+        var plan_clock = expert_metrics.Clock.init();
         try self.resetCache();
         const reset_ms = plan_clock.lap() / std.time.ns_per_ms;
         defer log.debug("[dsv41] wide warm {any}: reset {d} ms, forwards {d} ms\n", .{ chunks, reset_ms, plan_clock.lap() / std.time.ns_per_ms });

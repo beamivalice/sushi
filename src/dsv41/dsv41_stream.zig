@@ -6,6 +6,8 @@ const dsv41_state = @import("dsv41_state.zig");
 const mlx = @import("../mlx.zig");
 const expert_plan = @import("../expert_plan.zig");
 const stream = @import("../expert_stream.zig");
+const expert_cache = @import("../expert_stream/cache.zig");
+const expert_metrics = @import("../expert_stream/metrics.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const model = @import("dsv41_model.zig");
 const sc_mod = @import("dsv41_scope.zig");
@@ -343,7 +345,7 @@ pub const StqStream = struct {
     fn settleOpaque(ctx: *anyopaque, sc: *Scope, layer: usize, x: A, idx: A, wts: A, shared: model.SharedOp, map: []const i32, kept: exl3.rate_groups.Kept) anyerror!?A {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
         const gpa = self.engine.allocator;
-        var clock = stream.Clock.init();
+        var clock = expert_metrics.Clock.init();
         const ids = try sc_mod.hostResultI32(idx, @intCast(self.cfg.experts));
         const host = try self.fillPicks(gpa, ids);
         const dry = plan_api.session.mode == .dry;
@@ -360,7 +362,7 @@ pub const StqStream = struct {
             }
             self.engine.noteRoute(@intCast(layer), false, .{ .ids_wait_ns = clock.lap() });
             const p = try self.engine.prepareHost(@intCast(layer), host);
-            if (stream.specMatches(map, host, p.remapped, p.workspace)) {
+            if (expert_cache.specMatches(map, host, p.remapped, p.workspace)) {
                 var pd = p;
                 pd.deinit();
                 return null;
@@ -386,7 +388,7 @@ pub const StqStream = struct {
             }
         } else {
             for (host, prepared.remapped, 0..) |expert, slot, i| {
-                if (stream.specPickHeld(map, expert, slot)) continue;
+                if (expert_cache.specPickHeld(map, expert, slot)) continue;
                 bad[n_bad] = @intCast(i);
                 n_bad += 1;
             }
@@ -466,7 +468,7 @@ pub const StqStream = struct {
             return model.stqRouted(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rr.bank, x, local, wts, shared);
         }
         const gpa = self.engine.allocator;
-        var clock = stream.Clock.init();
+        var clock = expert_metrics.Clock.init();
         const wide = @as(usize, @intCast(mlx.getShape(x)[0])) > exl3.kernels.DECODE_ROWS_MAX;
         const tolerance = expert_plan.pick_tolerance;
         // The pick compares sqrt-softplus scores, the weights' own scale: log of the score is half log softplus.
@@ -1477,9 +1479,9 @@ fn enablePrefetch(served: *StqServed, lead_rows: u8, n: u8, m: u8) !void {
 }
 
 /// Every pool of a layer: recency, residency and the tick.
-fn poolState(layer: anytype) ![]stream.GroupCache {
+fn poolState(layer: anytype) ![]expert_cache.GroupCache {
     const gl = layer.grouped.?;
-    const out = try testing.allocator.alloc(stream.GroupCache, gl.groups.count);
+    const out = try testing.allocator.alloc(expert_cache.GroupCache, gl.groups.count);
     for (out, gl.caches[0..gl.groups.count]) |*o, c| {
         o.* = c;
         o.expert_to_slot = try testing.allocator.dupe(i32, c.expert_to_slot);
@@ -1490,7 +1492,7 @@ fn poolState(layer: anytype) ![]stream.GroupCache {
     return out;
 }
 
-fn freePoolState(pools: []stream.GroupCache) void {
+fn freePoolState(pools: []expert_cache.GroupCache) void {
     for (pools) |c| {
         testing.allocator.free(c.expert_to_slot);
         testing.allocator.free(c.slot_to_expert);
@@ -1500,7 +1502,7 @@ fn freePoolState(pools: []stream.GroupCache) void {
     testing.allocator.free(pools);
 }
 
-fn expectPoolsAre(want: []const stream.GroupCache, layer: anytype) !void {
+fn expectPoolsAre(want: []const expert_cache.GroupCache, layer: anytype) !void {
     const gl = layer.grouped.?;
     for (want, gl.caches[0..gl.groups.count]) |w, c| {
         try testing.expectEqualSlices(i32, w.expert_to_slot, c.expert_to_slot);

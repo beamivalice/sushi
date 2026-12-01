@@ -703,8 +703,8 @@ fn wideChunkProof(dir: []const u8, plans: []const []const usize, cache_bytes: u6
     // A refused forward unwinds without freeing what it held: it runs on an allocator that does not report that, and the
     // slabs it still holds time out their release at the end.
     const a = if (refused != null) std.heap.smp_allocator else testing.allocator;
-    const timeouts = @import("../expert_stream.zig").slab_release_timeouts.load(.monotonic);
-    defer if (refused != null) @import("../expert_stream.zig").slab_release_timeouts.store(timeouts, .monotonic);
+    const timeouts = @import("../expert_stream/slabs.zig").slab_release_timeouts.load(.monotonic);
+    defer if (refused != null) @import("../expert_stream/slabs.zig").slab_release_timeouts.store(timeouts, .monotonic);
     const io = std.Io.Threaded.global_single_threaded.io();
     const dsv41_model = @import("dsv41_model.zig");
     const was = mlx.engine.enabled;
@@ -5975,6 +5975,7 @@ test "dsv41 engine: on a Cooler load a prefill that releases the decoder's pools
     try mlx.requireGpu();
     const a = testing.allocator;
     const es = @import("../expert_stream.zig");
+    const es_slabs = @import("../expert_stream/slabs.zig");
     const fx = try heldStq();
     const m = fx.model();
     const engine = fx.xfm.expert_stream.?;
@@ -6009,14 +6010,14 @@ test "dsv41 engine: on a Cooler load a prefill that releases the decoder's pools
     const borrow_was = engine.borrow_from;
     engine.borrow_from = @intCast(m.ced_split.?);
     defer engine.borrow_from = borrow_was;
-    const timeouts = es.slab_release_timeouts.load(.monotonic);
+    const timeouts = es_slabs.slab_release_timeouts.load(.monotonic);
     const mapped = Sheet.now().mapped;
     var c = try Census.begin();
     errdefer c.names.deinit(a);
     var got = try Steps.run(a, fx, prompt, engine);
     defer got.deinit(a);
     try testing.expectEqual(Asked{ .calls = 0, .ops = 0 }, try c.end("a decoder's pools borrowed and restored"));
-    try testing.expectEqual(timeouts, es.slab_release_timeouts.load(.monotonic));
+    try testing.expectEqual(timeouts, es_slabs.slab_release_timeouts.load(.monotonic));
     try testing.expectEqual(mapped, Sheet.now().mapped);
     try testing.expectEqualSlices(u8, want.items, got.items);
 }

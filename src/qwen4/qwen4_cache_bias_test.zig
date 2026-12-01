@@ -11,6 +11,7 @@ const prefix_arch = @import("../arch/prefix.zig");
 const contract = @import("../cooler_contract_test.zig");
 const expert_plan = @import("../expert_plan.zig");
 const expert_stream = @import("../expert_stream.zig");
+const expert_cache = @import("../expert_stream/cache.zig");
 const Slot = @import("qwen4_test_support.zig").Qwen4TestSlot;
 const io = std.Io.Threaded.global_single_threaded.io();
 
@@ -42,7 +43,7 @@ fn bytesHash(arr: mlx.mlx_array, s: mlx.mlx_stream) !u64 {
     return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(mlx.mlx_array_data_float32(wide).?[0..n]));
 }
 
-fn resetGroupCache(c: *expert_stream.GroupCache) void {
+fn resetGroupCache(c: *expert_cache.GroupCache) void {
     @memset(c.expert_to_slot, -1);
     @memset(c.slot_to_expert, std.math.maxInt(u16));
     @memset(c.ages, 0);
