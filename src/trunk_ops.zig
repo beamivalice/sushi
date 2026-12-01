@@ -841,6 +841,79 @@ pub fn warmupTrunk(self: *Trunk) !void {
         }
         try mlx.check(mlx.mlx_eval(eval_vec));
     }
+    // Pre-compile active FP8/MXFP8 INT8 NAX prefill kernels on legacy MLX paths
+    // (no-op on Cooler where `sushi.metallib` precompiles them, or on non-FP8 models).
+    {
+        const fp8_block = @import("fp8_block.zig");
+        var has_fp8_block_dense = self.config.fp8_block128_trunk;
+        var qkv_splits: [8]fp8_block.RowSplit = undefined;
+        var qkv_split_len: usize = 0;
+        if (self.moe_layers) |layers| {
+            for (layers, 0..) |*lw, li| {
+                switch (lw.attn) {
+                    .full => |*fa| {
+                        if (fa.q == .fp8_block or fa.k == .fp8_block or fa.v == .fp8_block or fa.o == .fp8_block) {
+                            has_fp8_block_dense = true;
+                        }
+                        if (fa.q == .fp8_block and fa.k == .absent and fa.v == .absent and fa.q_s.ctx != null) {
+                            const cfg = &self.config;
+                            const l: u32 = @intCast(li);
+                            const h_count: usize = cfg.layerNumHeads(l);
+                            const kv_h: usize = cfg.layerKVHeads(l);
+                            const hd: usize = cfg.layerHeadDim(l);
+                            const vhd: usize = cfg.layerVHeadDim(l);
+                            const s_sh = mlx.getShape(fa.q_s);
+                            if (s_sh.len >= 1 and s_sh[0] > 0 and h_count > 0 and kv_h > 0 and hd > 0 and vhd > 0) {
+                                if (fp8_block.RowSplit.qkv(h_count * hd, kv_h * hd, kv_h * vhd, @intCast(s_sh[0]))) |raw_split| {
+                                    var split = raw_split;
+                                    split.v_scale = cfg.attention_value_scale;
+                                    const vsb: u32 = @bitCast(split.v_scale);
+                                    var seen = false;
+                                    for (qkv_splits[0..qkv_split_len]) |prev| {
+                                        if (prev.tp == split.tp and std.mem.eql(u32, &prev.parts, &split.parts) and @as(u32, @bitCast(prev.v_scale)) == vsb) {
+                                            seen = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!seen and qkv_split_len < qkv_splits.len) {
+                                        qkv_splits[qkv_split_len] = split;
+                                        qkv_split_len += 1;
+                                    }
+                                } else |_| {}
+                            }
+                        }
+                    },
+                    .linear => |*la| {
+                        if (la.qkv == .fp8_block or la.z == .fp8_block or la.out == .fp8_block) has_fp8_block_dense = true;
+                    },
+                }
+                switch (lw.mlp) {
+                    .dense => |*dm| {
+                        if (dm.gate == .fp8_block or dm.up == .fp8_block or dm.down == .fp8_block) has_fp8_block_dense = true;
+                    },
+                    .moe => |*mm| {
+                        if (mm.shared_gate == .fp8_block or mm.shared_up == .fp8_block or mm.shared_down == .fp8_block) has_fp8_block_dense = true;
+                    },
+                }
+            }
+        }
+        const has_fp8_block_gather = self.config.expert_layout == .fp8_individual and self.config.num_experts > 0;
+        const has_mxfp8_dense = self.config.quant_mode == .mxfp8;
+        if (has_fp8_block_dense or qkv_split_len > 0 or has_fp8_block_gather or has_mxfp8_dense) {
+            const res_dtype: mlx.mlx_dtype = if (self.emb.s.ctx == null and self.emb.w.ctx != null and arch_config.fact(&self.config, "residual_from_embedding"))
+                mlx.mlx_array_dtype(self.emb.w)
+            else
+                .bfloat16;
+            try @import("fp8_int8_nax.zig").warmMlxKernels(self.s, .{
+                .dtype = res_dtype,
+                .fp8_block_dense = has_fp8_block_dense,
+                .fp8_block_qkv_splits = qkv_splits[0..qkv_split_len],
+                .fp8_block_gather = has_fp8_block_gather,
+                .mxfp8_dense = has_mxfp8_dense,
+                .mxfp8_gather = false,
+            });
+        }
+    }
     _ = mlx.mlx_clear_cache();
     try self.resetCache();
 

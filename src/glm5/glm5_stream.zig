@@ -8,7 +8,8 @@ const stream = @import("../expert_stream.zig");
 const imatrix_capture = @import("../imatrix.zig");
 const exl3 = @import("sushi_exl3");
 const fp8_block = @import("../fp8_block.zig");
-const Ops = @import("glm5_model.zig").Ops;
+const glm5_model = @import("glm5_model.zig");
+const Ops = glm5_model.Ops;
 const Arr = mlx.mlx_array;
 
 pub const Budget = struct { total: u64, trunk: u64, reserve: u64, cache: u64, fixed: u64, carried: u64 = 0 };
@@ -363,8 +364,13 @@ fn fp8RoutedInt8(
     if (!(try fp8_int8.gatherBlockPairMatmul(ops.s, x_rep, sorted_arr, parts[0], parts[1], parts[2], parts[3], true, &gu_pair))) {
         return null;
     }
+    errdefer if (gu_pair[1].ctx != null) {
+        _ = mlx.mlx_array_free(gu_pair[1]);
+    };
     const g = try ops.own(gu_pair[0]);
-    const u = try ops.own(gu_pair[1]);
+    const u_raw = gu_pair[1];
+    gu_pair[1] = .{};
+    const u = try ops.own(u_raw);
 
     const hi = try ops.scalar(limit, .bfloat16);
     const lo = try ops.scalar(-limit, .bfloat16);
@@ -402,7 +408,8 @@ pub fn fp8Routed(ops: *Ops, a: std.mem.Allocator, x: Arr, bank: *const [stream.q
     const contiguous = used[used.len - 1] == used.len - 1;
     const pick = try ops.own(mlx.mlx_array_new_data(used.ptr, &.{n}, 1, .uint32));
     const xs = mlx.getShape(x);
-    if (!fp8_block.reference_route and mlx.streamIsGpu(ops.s) and xs.len == 3 and ids_shape.len == 3 and
+    if (!fp8_block.reference_route and !glm5_model.reference_numerics and !glm5_model.teacher and
+        mlx.streamIsGpu(ops.s) and xs.len == 3 and ids_shape.len == 3 and
         @import("../fp8_int8_nax.zig").takesBlockGather(slots.len, used.len, true) and @mod(xs[2], 64) == 0)
     {
         if (try fp8RoutedInt8(ops, a, x, bank, pick, contiguous, n, dense, ids_shape, scores, limit)) |y| return y;
@@ -754,12 +761,33 @@ test "GLM stream GPU FP8 routed INT8 NAX path matches bf16-dequant routed at >= 
     defer ops.deinit();
 
     const prev_ref = fp8_block.reference_route;
-    defer fp8_block.reference_route = prev_ref;
+    const prev_ref_num = glm5_model.reference_numerics;
+    const prev_teacher = glm5_model.teacher;
+    defer {
+        fp8_block.reference_route = prev_ref;
+        glm5_model.reference_numerics = prev_ref_num;
+        glm5_model.teacher = prev_teacher;
+    }
 
     fp8_block.reference_route = true;
+    glm5_model.reference_numerics = false;
+    glm5_model.teacher = false;
     const ref = try fp8Routed(&ops, a, x, &bank, slots, &.{ 1, rows, topk }, scores, 10.0);
 
+    // Reference-numerics and teacher modes must also bypass INT8 NAX routed MoE.
     fp8_block.reference_route = false;
+    glm5_model.reference_numerics = true;
+    const before_ref_num = fp8_int8_nax.block_gather_engaged;
+    _ = try fp8Routed(&ops, a, x, &bank, slots, &.{ 1, rows, topk }, scores, 10.0);
+    try t.expectEqual(before_ref_num, fp8_int8_nax.block_gather_engaged);
+
+    glm5_model.reference_numerics = false;
+    glm5_model.teacher = true;
+    const before_teacher = fp8_int8_nax.block_gather_engaged;
+    _ = try fp8Routed(&ops, a, x, &bank, slots, &.{ 1, rows, topk }, scores, 10.0);
+    try t.expectEqual(before_teacher, fp8_int8_nax.block_gather_engaged);
+
+    glm5_model.teacher = false;
     const before = fp8_int8_nax.block_gather_engaged;
     const got = try fp8Routed(&ops, a, x, &bank, slots, &.{ 1, rows, topk }, scores, 10.0);
     try t.expect(fp8_int8_nax.block_gather_engaged >= before + 3);

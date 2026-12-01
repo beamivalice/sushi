@@ -380,3 +380,72 @@ test "GLM affine INT8 NAX transient bill replaces A6 dense-once at 2048 and cove
     defer matrix_off.end();
     try t.expectEqual(@as(u64, 0), try glm_bill.glm5AffinePrefillTransientBytes(&cfg, 2048, 2));
 }
+
+test "GLM FP8 INT8 NAX scratch bill guards tail-merge cap cliffs, mla_v_width, and reference modes" {
+    const t = std.testing;
+    const fp8_block = @import("../fp8_block.zig");
+    const fp8_int8_nax = @import("../fp8_int8_nax.zig");
+    const glm5_model = @import("glm5_model.zig");
+    var cfg = try model_mod.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
+    defer cfg.deinit(t.allocator);
+    cfg.fp8_block128_trunk = true;
+
+    const saved_ov = fp8_int8_nax.block_override;
+    const saved_max = fp8_int8_nax.block_max_m;
+    const saved_ref_route = fp8_block.reference_route;
+    const saved_ref_num = glm5_model.reference_numerics;
+    const saved_teacher = glm5_model.teacher;
+    defer {
+        fp8_int8_nax.block_override = saved_ov;
+        fp8_int8_nax.block_max_m = saved_max;
+        fp8_block.reference_route = saved_ref_route;
+        glm5_model.reference_numerics = saved_ref_num;
+        glm5_model.teacher = saved_teacher;
+    }
+    fp8_int8_nax.block_override = null;
+    fp8_block.reference_route = false;
+    glm5_model.reference_numerics = false;
+    glm5_model.teacher = false;
+
+    const bf16_bytes: u64 = 576 * 1024 * 1024;
+    {
+        const matrix_on = @import("sushi_exl3").device.forceMatrix(true);
+        defer matrix_on.end();
+
+        try t.expect(fp8_int8_nax.takesBlock(256));
+        fp8_int8_nax.block_max_m = std.math.maxInt(usize);
+        const at_256 = glm_bill.glmFp8DequantScratchBytes(&cfg, 256, 2);
+        const at_2048 = glm_bill.glmFp8DequantScratchBytes(&cfg, 2048, 2);
+        try t.expect(at_256 > 0 and at_256 < 64 * 1024 * 1024);
+        try t.expect(at_2048 > at_256 and at_2048 < bf16_bytes);
+
+        // Widening MLA v_head_dim increases the billed INT8 scratch (`mla_v_width` is priced).
+        var wide_mla = cfg;
+        wide_mla.mla_v_head_dim = cfg.mla_v_head_dim * 2;
+        try t.expect(glm_bill.glmFp8DequantScratchBytes(&wide_mla, 256, 2) > at_256);
+
+        // Tail-merge cliff guard: a finite cap admitting 512 but not 512 + TAIL_MERGE_MAX retains BF16 dequant.
+        fp8_int8_nax.block_max_m = 512;
+        try t.expectEqual(bf16_bytes, glm_bill.glmFp8DequantScratchBytes(&cfg, 512, 2));
+        fp8_int8_nax.block_max_m = std.math.maxInt(usize);
+
+        // Reference and teacher modes must retain the full BF16 dequant bill.
+        fp8_block.reference_route = true;
+        try t.expectEqual(bf16_bytes, glm_bill.glmFp8DequantScratchBytes(&cfg, 2048, 2));
+        fp8_block.reference_route = false;
+
+        glm5_model.reference_numerics = true;
+        try t.expectEqual(bf16_bytes, glm_bill.glmFp8DequantScratchBytes(&cfg, 2048, 2));
+        glm5_model.reference_numerics = false;
+
+        glm5_model.teacher = true;
+        try t.expectEqual(bf16_bytes, glm_bill.glmFp8DequantScratchBytes(&cfg, 2048, 2));
+        glm5_model.teacher = false;
+    }
+    {
+        const matrix_off = @import("sushi_exl3").device.forceMatrix(false);
+        defer matrix_off.end();
+        try t.expect(!fp8_int8_nax.takesBlock(256));
+        try t.expectEqual(bf16_bytes, glm_bill.glmFp8DequantScratchBytes(&cfg, 2048, 2));
+    }
+}

@@ -766,12 +766,20 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         defer passes.deinit();
         try plan.probe.foldNeed(gpa, &most, &passes, p.alignment, p.guard);
     }
-    // Near-chunk tails (final span and chunk - 1).
+    // Near-chunk tails (final span, chunk - 1, and BM=64 MXFP8 INT8 width when rows >= 128).
     const span = @min(@as(usize, @import("../prefill_plan.zig").final_span_rows), rows);
-    const tails = [_]usize{ rows -| 1, span };
+    const bm64_tail: usize = if (m.cfg.trunk_dec == null and rows >= 128) 64 else 0;
+    const tails = [_]usize{ rows -| 1, span, bm64_tail };
     for (tails, 0..) |extra_rows, ti| {
         if (extra_rows <= 16 or extra_rows >= rows) continue;
-        if (ti > 0 and extra_rows == tails[0]) continue;
+        var dup = false;
+        for (tails[0..ti]) |prev| {
+            if (prev == extra_rows) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
         const p0 = p.reach -| extra_rows;
         var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = extra_rows, .n = p0, .want = .last, .route_spec = false }, p.reach, .zeros, .zeros);
         defer passes.deinit();

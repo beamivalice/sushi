@@ -4589,12 +4589,30 @@ pub fn warmKernelsFor(m: *Model, scope: WarmScope) !void {
     // start from.
     if (m.onEngine() and scope == .mlx) return;
     // The last is the held-back span a prompt's last forward runs (`prefill_plan.ssmSnapshotBackoff` + its last token).
-    for ([_]usize{ n, n / 6, @import("../prefill_plan.zig").SSM_SNAPSHOT_BACKOFF + 1 }) |w| {
-        const was = if (m.onEngine()) ownBegin(m) else m.s;
-        try warmBudget(m, w);
-        const chunk = extend(m, wide[0..w], .last);
-        if (m.onEngine()) ownEnd(m, was);
-        try warmRun(try chunk);
+    const bm64: usize = if (m.cfg.trunk_dec == null and n >= 64) 64 else 0;
+    const wide_ws = [_]usize{ n, bm64, n / 6, @import("../prefill_plan.zig").SSM_SNAPSHOT_BACKOFF + 1 };
+    {
+        const armed = m.arm(.prefill);
+        defer armed.end();
+        for (wide_ws, 0..) |w, wi| {
+            if (w == 0) continue;
+            var dup = false;
+            for (wide_ws[0..wi]) |prev| {
+                if (prev == w) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            const was = if (m.onEngine()) ownBegin(m) else m.s;
+            try warmBudget(m, w);
+            const chunk = extend(m, wide[0..w], .last);
+            if (m.onEngine()) ownEnd(m, was);
+            try warmRun(try chunk);
+        }
+    }
+    if (!m.onEngine() and m.cfg.trunk_dec == null) {
+        try @import("../fp8_int8_nax.zig").warmMlxKernels(m.s, .{ .dtype = m.act, .mxfp8_dense = true });
     }
     if (!m.onEngine()) {
         for ([_]usize{ 1, 6 }) |w| try warmRun(try extend(m, ids[0..w], .last));
