@@ -1467,13 +1467,13 @@ pick their plan by row count, so a greedy or seeded DSpark request there verifie
 (`drafterFixedRows`; the `[spec] ... decodes with DSpark` boot line ends `fixed width: this layout is not width-exact`):
 the same request gives the same text whatever the timings, at the cost of the adaptive width's speed and the copy rounds
 on the release checkpoint (STQ packs keep both). An unseeded sampled request repeats nothing and keeps the adaptive width. A row's bytes depend on the arm of each linear it passes through, so each linear has one arm at
-every width. The trunk linears (`projectRows`) were the only arms that changed with the width: the one-row step took the SIMD
+every width. In the trunk linears (`projectRows`), the one-row step used to take the SIMD
 rows arm and 2 or more rows the NAX arm, whose k sums differ. A DSpark round now runs the NAX arm at one row too
 (`project_rows.Mode.exact`, carried by the scopes `verify` opens), except the lm_head, whose SIMD rows arm equals its one-row launch bit for bit and
-is the faster one up to 5 rows, so it takes the SIMD arm at every width. The rest is already width-invariant, by test: the shared
-expert's one-row coop chain against the lane chain (`STQ shared expert at DeepSeek's shape`), the expert-grouped routed chain
-(proven against the per-row chain, then cut), the per-row commit, router and indexer rows (the indexer's
-top-k split changes no pick). The indexer's head weights were not: a dense `[32, 5120]` weight on MLX's matmul, which runs
+is the faster one up to 5 rows, so it takes the SIMD arm at every width. Exact rows use the one-row shared-expert
+reduction at every width. Prefill and inexact rows can use the multi-row shared NAX reduction. A verify commit
+uses the verify mode for the surviving rows' DSpark window projections. The expert-grouped routed chain, the router
+and the indexer's top-k split preserve each row's result across widths. The indexer's head weights were not: a dense `[32, 5120]` weight on MLX's matmul, which runs
 one row on its vector kernel and two or more on its matrix kernel, so a weight sometimes rounded to the other bf16 value and
 moved an index pick (seen at 25.8k context, layer 8). At decode width `indexWeights` sums them in `dsv41_dense_f32x`. The decode attention is not width-invariant by itself: it splits a row's window and picked columns
 across threadgroups, and a block's pick width is its last row's, so a row sat in a wider block would split elsewhere than its

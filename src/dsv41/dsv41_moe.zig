@@ -386,6 +386,10 @@ fn routedTapped(sc: *Scope, ctx: MoeCtx, t: TapSink, li: usize, h: A, r: kernels
 fn routedWithShared(sc: *Scope, ly: *const Layer, out_dt: mlx.mlx_dtype, limit: c_int, rb: *const exl3.Ragged, x: A, flat: A, scores: A, k: c_int, expand: ?Expand, keep: ?*exl3.rate_groups.Kept) !?A {
     const se = w_mod.sharedBank(ly) orelse return null;
     const epi: ?exl3.rate_groups.StreamExpand = if (expand) |e| .{ .x = e.x, .post = e.post, .comb = e.comb } else null;
+    // The multi-row shared NAX reduction has a different sum order from the one-row chain.
+    const shared_nax_off = exl3.rate_groups.shared_nax_off;
+    exl3.rate_groups.shared_nax_off = shared_nax_off or sc.rows.exact;
+    defer exl3.rate_groups.shared_nax_off = shared_nax_off;
     const y = try exl3.rate_groups.moeDecodeClampedSharedFusedKeep(sc.s, x, rb, flat, scores, k, out_dt, se, limit, epi, keep) orelse return null;
     shared_rides += 1;
     return try sc.keep(y);
