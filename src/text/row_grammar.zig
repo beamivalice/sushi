@@ -279,3 +279,230 @@ test "advance: the close reports the payload it carried and the state moves into
     _ = try advance(v, Fixture.quote);
     try testing.expect(!fx.grammar.dead);
 }
+
+test "row_grammar: masks { and [ at depth 63 so constraints stay enforced through closing (M-01)" {
+    const a = testing.allocator;
+    const eos: u32 = 1;
+    const open_brace: u32 = 2;
+    const close_brace: u32 = 3;
+    const open_bracket: u32 = 4;
+    const close_bracket: u32 = 5;
+    const quote: u32 = 6;
+    const key_a: u32 = 7;
+    const colon: u32 = 8;
+    const yes: u32 = 9;
+    const prose: u32 = 10;
+    const words = [_]?[]const u8{ null, null, "{", "}", "[", "]", "\"", "a", ":", "true", "x" };
+
+    var tb = try token_mask.TokenBytes.init(std.heap.ArenaAllocator.init(a), &words, eos);
+    defer tb.deinit();
+
+    // Free-form object (`additionalProperties: true`): previously advancing to depth 64 opened `{`
+    // and then dead-ended on `"a":` (0 allowed tokens -> `grammar.dead = true` -> `.open`).
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"object\",\"additionalProperties\":true}", .{});
+    defer parsed.deinit();
+    var schema = try json_schema.parse(a, parsed.value);
+    defer schema.deinit();
+    var grammar = try json_grammar.Grammar.init(a, &schema);
+    defer grammar.deinit();
+    var pstate: rp.State = .{ .phase = .json_body };
+    const v: View = .{ .grammar = &grammar, .token_bytes = &tb, .proto = null, .pstate = &pstate, .eos_ids = &.{eos} };
+
+    // Advance 63 nested `{"a":` levels (MAX_STACK - 1 = 63).
+    const max_depth: usize = json_grammar.MAX_STACK - 1;
+    for (0..max_depth) |_| {
+        _ = try advance(v, open_brace);
+        _ = try advance(v, quote);
+        _ = try advance(v, key_a);
+        _ = try advance(v, quote);
+        _ = try advance(v, colon);
+    }
+    try testing.expect(!grammar.dead);
+
+    var mask: [words.len]bool = undefined;
+    try testing.expectEqual(Mask.masked, try maskFor(v, &mask));
+    try testing.expect(!grammar.dead);
+    try testing.expect(!mask[open_brace]);
+    try testing.expect(!mask[open_bracket]);
+    try testing.expect(!mask[prose]);
+    try testing.expect(mask[yes]);
+
+    // Speculative plan attempting `{` or `[` at depth 63 must cut the draft without disabling masks.
+    var plan_masks: [3 * words.len]bool = undefined;
+    const planned_brace = try plan(v, yes, &.{ close_brace, open_brace }, &plan_masks, words.len);
+    try testing.expectEqual(@as(usize, 2), planned_brace.rows);
+    try testing.expect(planned_brace.masked);
+    try testing.expect(!grammar.dead);
+
+    // Also test direct plan at depth 63 when t1 is `:` and draft tries `{` or `[`.
+    var grammar2 = try json_grammar.Grammar.init(a, &schema);
+    defer grammar2.deinit();
+    var pstate2: rp.State = .{ .phase = .json_body };
+    const v2: View = .{ .grammar = &grammar2, .token_bytes = &tb, .proto = null, .pstate = &pstate2, .eos_ids = &.{eos} };
+    for (0..max_depth - 1) |_| {
+        _ = try advance(v2, open_brace);
+        _ = try advance(v2, quote);
+        _ = try advance(v2, key_a);
+        _ = try advance(v2, quote);
+        _ = try advance(v2, colon);
+    }
+    _ = try advance(v2, open_brace);
+    _ = try advance(v2, quote);
+    _ = try advance(v2, key_a);
+    _ = try advance(v2, quote);
+    const cut_brace = try plan(v2, colon, &.{ open_brace, quote }, &plan_masks, words.len);
+    try testing.expectEqual(@as(usize, 1), cut_brace.rows);
+    try testing.expect(cut_brace.masked);
+    try testing.expect(!plan_masks[open_brace]);
+    try testing.expect(!plan_masks[open_bracket]);
+    const cut_bracket = try plan(v2, colon, &.{ open_bracket, close_bracket }, &plan_masks, words.len);
+    try testing.expectEqual(@as(usize, 1), cut_bracket.rows);
+
+    // Emit leaf scalar and close all 63 objects; constraints stay active through EOS.
+    _ = try advance(v, yes);
+    for (0..max_depth) |_| {
+        try testing.expectEqual(Mask.masked, try maskFor(v, &mask));
+        try testing.expect(mask[close_brace]);
+        try testing.expect(!mask[prose]);
+        _ = try advance(v, close_brace);
+    }
+    try testing.expect(!grammar.dead);
+    try testing.expect(grammar.isComplete());
+    try testing.expectEqual(Mask.masked, try maskFor(v, &mask));
+    try testing.expect(mask[eos]);
+    try testing.expect(!mask[open_brace]);
+    try testing.expect(!mask[prose]);
+}
+
+test "row_grammar: min_depth prevents dead-ends on required nested containers and minItems>=1 container arrays (M-01)" {
+    const a = testing.allocator;
+    const eos: u32 = 1;
+    const open_brace: u32 = 2;
+    const close_brace: u32 = 3;
+    const open_bracket: u32 = 4;
+    const close_bracket: u32 = 5;
+    const quote: u32 = 6;
+    const key_c: u32 = 7;
+    const key_meta: u32 = 8;
+    const key_items: u32 = 9;
+    const colon: u32 = 10;
+    const comma: u32 = 11;
+    const prose: u32 = 12;
+    const words = [_]?[]const u8{ null, null, "{", "}", "[", "]", "\"", "c", "meta", "items", ":", ",", "x" };
+
+    var tb = try token_mask.TokenBytes.init(std.heap.ArenaAllocator.init(a), &words, eos);
+    defer tb.deinit();
+
+    // Repro 1: recursive object with required nested object `meta` (`min_depth = 2`).
+    {
+        const parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            a,
+            "{\"type\":\"object\",\"properties\":{\"c\":{\"$ref\":\"#\"},\"meta\":{\"type\":\"object\",\"additionalProperties\":false}},\"required\":[\"meta\"],\"additionalProperties\":false}",
+            .{},
+        );
+        defer parsed.deinit();
+        var schema = try json_schema.parse(a, parsed.value);
+        defer schema.deinit();
+        var grammar = try json_grammar.Grammar.init(a, &schema);
+        defer grammar.deinit();
+        var pstate: rp.State = .{ .phase = .json_body };
+        const v: View = .{ .grammar = &grammar, .token_bytes = &tb, .proto = null, .pstate = &pstate, .eos_ids = &.{eos} };
+
+        for (0..json_grammar.MAX_STACK - 3) |_| {
+            _ = try advance(v, open_brace);
+            _ = try advance(v, quote);
+            _ = try advance(v, key_c);
+            _ = try advance(v, quote);
+            _ = try advance(v, colon);
+        }
+        _ = try advance(v, open_brace);
+        _ = try advance(v, quote);
+
+        var mask: [words.len]bool = undefined;
+        try testing.expectEqual(Mask.masked, try maskFor(v, &mask));
+        try testing.expect(!grammar.dead);
+        try testing.expect(!mask[key_c]);
+        try testing.expect(mask[key_meta]);
+        try testing.expect(!mask[prose]);
+
+        // Emit `"meta":{}` and close all outer levels with `,"meta":{}}` while staying masked.
+        _ = try advance(v, key_meta);
+        _ = try advance(v, quote);
+        _ = try advance(v, colon);
+        _ = try advance(v, open_brace);
+        _ = try advance(v, close_brace);
+        try testing.expectEqual(Mask.masked, try maskFor(v, &mask));
+        try testing.expect(!mask[comma]);
+        try testing.expect(mask[close_brace]);
+        _ = try advance(v, close_brace);
+        for (0..json_grammar.MAX_STACK - 3) |_| {
+            _ = try advance(v, comma);
+            _ = try advance(v, quote);
+            _ = try advance(v, key_meta);
+            _ = try advance(v, quote);
+            _ = try advance(v, colon);
+            _ = try advance(v, open_brace);
+            _ = try advance(v, close_brace);
+            _ = try advance(v, close_brace);
+        }
+        try testing.expect(!grammar.dead);
+        try testing.expect(grammar.isComplete());
+        try testing.expectEqual(Mask.masked, try maskFor(v, &mask));
+        try testing.expect(mask[eos]);
+    }
+
+    // Repro 2: recursive object with optional `items` (`minItems: 1`, `items: {type: object}`, `min_depth = 2`).
+    {
+        const parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            a,
+            "{\"type\":\"object\",\"properties\":{\"c\":{\"$ref\":\"#\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\"},\"minItems\":1}},\"additionalProperties\":false}",
+            .{},
+        );
+        defer parsed.deinit();
+        var schema = try json_schema.parse(a, parsed.value);
+        defer schema.deinit();
+        var grammar = try json_grammar.Grammar.init(a, &schema);
+        defer grammar.deinit();
+        var pstate: rp.State = .{ .phase = .json_body };
+        const v: View = .{ .grammar = &grammar, .token_bytes = &tb, .proto = null, .pstate = &pstate, .eos_ids = &.{eos} };
+
+        for (0..json_grammar.MAX_STACK - 3) |_| {
+            _ = try advance(v, open_brace);
+            _ = try advance(v, quote);
+            _ = try advance(v, key_c);
+            _ = try advance(v, quote);
+            _ = try advance(v, colon);
+        }
+        _ = try advance(v, open_brace);
+        _ = try advance(v, quote);
+
+        var mask: [words.len]bool = undefined;
+        try testing.expectEqual(Mask.masked, try maskFor(v, &mask));
+        try testing.expect(!grammar.dead);
+        try testing.expect(!mask[key_items]);
+        try testing.expect(mask[key_c]);
+        try testing.expect(!mask[open_bracket]);
+        try testing.expect(!mask[close_bracket]);
+
+        // Speculative plan attempting `items` at frame 62 must be cut immediately without disabling masks.
+        var plan_masks: [3 * words.len]bool = undefined;
+        const cut_items = try plan(v, key_c, &.{ quote, colon }, &plan_masks, words.len);
+        try testing.expectEqual(@as(usize, 3), cut_items.rows);
+        try testing.expect(cut_items.masked);
+        try testing.expect(!grammar.dead);
+
+        _ = try advance(v, key_c);
+        _ = try advance(v, quote);
+        _ = try advance(v, colon);
+        _ = try advance(v, open_brace);
+        try testing.expectEqual(Mask.masked, try maskFor(v, &mask));
+        try testing.expect(!mask[quote]);
+        try testing.expect(mask[close_brace]);
+        _ = try advance(v, close_brace);
+        for (0..json_grammar.MAX_STACK - 2) |_| _ = try advance(v, close_brace);
+        try testing.expect(!grammar.dead);
+        try testing.expect(grammar.isComplete());
+    }
+}
