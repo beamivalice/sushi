@@ -879,7 +879,10 @@ test "shared expert gate tail admits the joined verifier envelope only" {
     try testing.expect(trunk_kernels.sharedGateRowsEligible(&.{ 2, 2, 2, 2 }));
     try testing.expect(trunk_kernels.sharedGateRowsEligible(&.{ 5, 5, 5, 5 }));
     try testing.expect(trunk_kernels.sharedGateRowsEligible(&.{ 2, 3 }));
-    try testing.expect(!trunk_kernels.sharedGateRowsEligible(&.{ 7, 7, 7, 7 }));
+    try testing.expect(trunk_kernels.sharedGateRowsEligible(&.{ 4, 4, 4, 4, 4, 4, 4, 4 }));
+    try testing.expect(trunk_kernels.sharedGateRowsEligible(&@as([32]c_int, @splat(1))));
+    try testing.expect(!trunk_kernels.sharedGateRowsEligible(&.{ 7, 7, 7, 7, 7 }));
+    try testing.expect(!trunk_kernels.sharedGateRowsEligible(&@as([33]c_int, @splat(1))));
     try testing.expect(!trunk_kernels.sharedGateRowsEligible(&.{1}));
 }
 

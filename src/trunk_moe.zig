@@ -325,8 +325,8 @@ fn moeSharedProject(self: *Trunk, comptime proj: trunk_kernels.SharedProjKind, x
         // Only an affine bank rides the joined kernels; every other kind declines them.
         .verify_rows => switch (lin.*) {
             .affine => |a| (try decodeRowsProjection(self.s, x, a.w, a.s, a.b, widths)) orelse try verifySharedProjection(self.s, x, a.w, a.s, a.b, widths),
-            // The rows launch gives each row its one-row bytes.
-            .trellis => try self.qmatmul(x, lin),
+            // The rows launch gives each row its one-row bytes (and routes 17..32 Cooler rows through projectRowsI8).
+            .trellis => try self.qmatmulJoinedTrellis(x, lin),
             else => null,
         },
     };
@@ -422,8 +422,9 @@ fn moeVerifyRowsSolo(self: *Trunk, inputs: []const mlx.mlx_array, mw: *const Moe
 }
 
 pub fn moeVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, mw: *const MoeMlpWeights) ![]mlx.mlx_array {
+    const max_slots: usize = if (mlx.engine.isStream(self.s)) MAX_BATCH_ROWS else 16;
     if (!arch_state_mod.rowVerify(&self.arch_state) or !mlx.streamIsGpu(self.s) or !moeRouterFusedEnabled() or
-        inputs.len < 2 or inputs.len > 16 or self.config.hidden_size < 32 or self.config.num_experts_per_tok >= 32 or
+        inputs.len < 2 or inputs.len > max_slots or self.config.hidden_size < 32 or self.config.num_experts_per_tok >= 32 or
         mw.shared_expert_gate == .absent or arch_kernels.moeStandin().moe_shared or
         self.config.num_experts == 0 or self.config.num_experts_per_tok == 0 or
         mw.expert_bias != null)

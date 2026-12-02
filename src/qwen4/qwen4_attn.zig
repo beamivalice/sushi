@@ -40,7 +40,6 @@ const log = trunk_mod.log;
 const standinRef = trunk_mod.standinRef;
 const verifyJoinedProjection = trunk_mod.verifyJoinedProjection;
 
-const JOIN_LMHEAD_MAX_ROWS = qwen4_common.JOIN_LMHEAD_MAX_ROWS;
 const Qwen4AttnProf = qwen4_common.Qwen4AttnProf;
 const Qwen4Trace = qwen4_common.Qwen4Trace;
 const qkAngleFor = qwen4_common.qkAngleFor;
@@ -895,7 +894,8 @@ pub fn verifyRowsJoined(
         .gdn => *const LinearAttnWeights,
     },
 ) !?[]mlx.mlx_array {
-    if (inputs.len < 2 or inputs.len > 16) return null;
+    const max_rows = qwen4_common.joinedMaxRows(self.s);
+    if (inputs.len < 2 or inputs.len > @as(usize, @intCast(max_rows))) return null;
     // The joined affine kernel and the trellis rows launch both give a row its one-row bytes: one look at the group's
     // kinds, not a query per projection.
     var trellis = false;
@@ -915,7 +915,7 @@ pub fn verifyRowsJoined(
         widths[i] = shape[1];
         total += shape[1];
     }
-    if (total > JOIN_LMHEAD_MAX_ROWS) return null;
+    if (total > max_rows) return null;
     // Past the rows launch the trellis GEMM serves, in other bytes than a row's own tick.
     if (trellis and sushi_exl3.trunk.gemmRows(@intCast(total), self.wideRows())) return null;
     // Joined trellis groups run every row total through one pipeline so n=3..15 compiles nothing late.
@@ -946,7 +946,7 @@ pub fn verifyRowsJoined(
     if (kind == .gdn) {
         if (w.ab != .absent) {
             const ab_opt: ?mlx.mlx_array = if (w.ab == .trellis)
-                try self.qmatmul(joined, &w.ab)
+                try self.qmatmulJoinedTrellis(joined, &w.ab)
             else
                 try projectRows(self.s, decode, .gdn, joined, &w.ab, widths[0..inputs.len]);
             if (ab_opt) |ab| {
@@ -961,7 +961,7 @@ pub fn verifyRowsJoined(
         .gdn => .{ "qkv", "z", "a", "b" },
     }) |name| {
         if (@field(projections, name).ctx == null) @field(projections, name) = if (@field(w, name) == .trellis)
-            try self.qmatmul(joined, &@field(w, name))
+            try self.qmatmulJoinedTrellis(joined, &@field(w, name))
         else
             try projectRows(self.s, decode, switch (kind) {
                 .attention => .attention,
@@ -999,7 +999,7 @@ pub fn verifyRowsJoined(
     var joined_flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(joined_flat);
     try mlx.check(mlx.mlx_concatenate_axis(&joined_flat, flat_vec, 1, self.s));
-    const projected = if (out.* == .trellis) try self.qmatmul(joined_flat, out) else try projectRows(self.s, decode, kind, joined_flat, out, widths[0..inputs.len]);
+    const projected = if (out.* == .trellis) try self.qmatmulJoinedTrellis(joined_flat, out) else try projectRows(self.s, decode, kind, joined_flat, out, widths[0..inputs.len]);
     defer if (projected) |value| {
         _ = mlx.mlx_array_free(value);
     };

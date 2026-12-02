@@ -562,3 +562,144 @@ test "qwen4 cooler: ownBuiltWeights discovers and slab-owns every Linear-only we
     try t.expectEqual(owned0, model.owned_bytes.load(.monotonic));
     try t.expectEqual(mapped0, mlx.engine.stats().mapped_bytes);
 }
+
+test "qwen4 plan_exec: 32-row joined decode decouples MTP/verify-only fixed rings and sizes verify_joined_fixed by joined" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const qwen4_plan = @import("qwen4_plan_exec.zig");
+    const mtp_mod = @import("../mtp.zig");
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const vocab: usize = 64;
+    const verify_max: usize = @min(mtp_mod.MAX_DEPTH + 1, 17);
+    const nonNull = struct {
+        fn count(slice: []const ?mlx.mlx_array) usize {
+            var n: usize = 0;
+            for (slice) |slot| if (slot != null) {
+                n += 1;
+            };
+            return n;
+        }
+    }.count;
+
+    // 1. M5 NAX joined=32 with max_concurrent=4: decode_logits_fixed & verify_joined_fixed cover 32 rows,
+    // while MTP/verify-only rings stay decoupled at max_mtp_joined_slots (16) instead of doubling.
+    {
+        var xfm = @import("../test_support.zig").testTrunk("qwen4_exp");
+        xfm.s = s;
+        xfm.config.vocab_size = vocab;
+        xfm.config.hidden_size = 64;
+        xfm.config.hc_count = 4;
+        xfm.config.max_concurrent = 4;
+        const p = try t.allocator.create(qwen4_plan.Plans);
+        p.* = .{ .gpa = t.allocator, .reach = 64, .joined = 32, .has_mtp = true };
+        defer {
+            p.deinit();
+            t.allocator.destroy(p);
+        }
+        try p.makeLogitsBlocks(&xfm);
+        try p.makePassFixed(&xfm);
+
+        try t.expectEqual(@as(usize, 36), nonNull(&p.decode_logits_fixed));
+        try t.expectEqual(@as(usize, qwen4_plan.max_mtp_joined_slots + 2), nonNull(&p.verify_logits_fixed));
+        try t.expectEqual(@as(usize, 40), nonNull(&p.hidden_fixed));
+        try t.expectEqual(@as(usize, 4 + qwen4_plan.max_mtp_joined_slots + 4), nonNull(&p.hidden_all_fixed));
+        try t.expect(p.mtp_logits_fixed[qwen4_plan.max_mtp_joined_slots - 1][0] != null);
+        try t.expect(p.mtp_logits_fixed[qwen4_plan.max_mtp_joined_slots][0] == null);
+        try t.expectEqual(@as(usize, qwen4_plan.max_mtp_joined_slots), nonNull(&p.glue_f32_verify));
+        try t.expectEqual(@as(usize, 32 * vocab), mlx.mlx_array_size(p.verify_joined_fixed[0].?));
+    }
+
+    // 2. M1 / SIMD joined=8 with max_concurrent=4: verify_joined_fixed sizes to verify_max (9), not 32.
+    {
+        var xfm = @import("../test_support.zig").testTrunk("qwen4_exp");
+        xfm.s = s;
+        xfm.config.vocab_size = vocab;
+        xfm.config.hidden_size = 64;
+        xfm.config.hc_count = 4;
+        xfm.config.max_concurrent = 4;
+        const p = try t.allocator.create(qwen4_plan.Plans);
+        p.* = .{ .gpa = t.allocator, .reach = 64, .joined = 8, .has_mtp = true };
+        defer {
+            p.deinit();
+            t.allocator.destroy(p);
+        }
+        try p.makeLogitsBlocks(&xfm);
+        try p.makePassFixed(&xfm);
+
+        try t.expectEqual(verify_max * vocab, mlx.mlx_array_size(p.verify_joined_fixed[0].?));
+        try t.expectEqual(@as(usize, 10), nonNull(&p.verify_logits_fixed));
+        try t.expectEqual(@as(usize, 16), nonNull(&p.hidden_fixed));
+        try t.expectEqual(@as(usize, 16), nonNull(&p.hidden_all_fixed));
+    }
+
+    // 3. Explicit max_concurrent=32 scales per-slot rings to match (including 2*N+4 hidden_fixed so 32 crowded
+    // MTP slots holding live last_hidden views can keep 32 new hidden tensors on a sealed pool without FixedBlocksHeld).
+    {
+        const core = @import("../tensor/core.zig");
+        var xfm = @import("../test_support.zig").testTrunk("qwen4_exp");
+        xfm.s = s;
+        xfm.config.vocab_size = vocab;
+        xfm.config.hidden_size = 64;
+        xfm.config.hc_count = 4;
+        xfm.config.max_concurrent = 32;
+        const p = try t.allocator.create(qwen4_plan.Plans);
+        p.* = .{ .gpa = t.allocator, .reach = 64, .joined = 32, .has_mtp = true };
+        defer {
+            p.deinit();
+            t.allocator.destroy(p);
+        }
+        try p.makeLogitsBlocks(&xfm);
+        try p.makePassFixed(&xfm);
+
+        try t.expectEqual(@as(usize, 34), nonNull(&p.verify_logits_fixed));
+        try t.expectEqual(@as(usize, 68), nonNull(&p.hidden_fixed));
+        try t.expectEqual(@as(usize, 52), nonNull(&p.hidden_all_fixed));
+        try t.expect(p.mtp_logits_fixed[31][0] != null);
+        try t.expectEqual(@as(usize, 32), nonNull(&p.glue_f32_verify));
+
+        var src = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(src);
+        {
+            const w = core.widePhase();
+            defer w.end();
+            try mlx.check(mlx.mlx_zeros(&src, &[_]c_int{ 1, 1, 256 }, 3, .bfloat16, s));
+            try mlx.check(mlx.mlx_array_eval(src));
+        }
+        const prev_gate = core.poolGate();
+        try core.closePool(.refuse);
+        defer core.gatePool(prev_gate);
+        const asks0 = core.stats().closed_asks;
+
+        var held_prev: [32]mlx.mlx_array = @splat(.{});
+        defer for (&held_prev) |*a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a.*);
+            a.* = .{};
+        };
+        for (&held_prev) |*out| {
+            var copy = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&copy, src));
+            errdefer _ = mlx.mlx_array_free(copy);
+            try qwen4_plan.keepInFixedSlice(&p.hidden_fixed, &p.hidden_turn, &copy, 1, s);
+            out.* = copy;
+        }
+        var held_next: [32]mlx.mlx_array = @splat(.{});
+        defer for (&held_next) |*a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a.*);
+            a.* = .{};
+        };
+        for (&held_next) |*out| {
+            var copy = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&copy, src));
+            errdefer _ = mlx.mlx_array_free(copy);
+            try qwen4_plan.keepInFixedSlice(&p.hidden_fixed, &p.hidden_turn, &copy, 1, s);
+            out.* = copy;
+        }
+        try t.expectEqual(asks0, core.stats().closed_asks);
+    }
+}

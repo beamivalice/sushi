@@ -73,13 +73,19 @@ hidden 2560, expert intermediate 640. Served STQ packs and the BF16 checkpoint d
     (`stackProjs`), up to eight rows one launch, the parts views of it for a wider chunk. `Trunk.initTrunk` consumes the
     stored banks of a stack from the weight map (held once), so a second `initTrunk` on the same map needs a fresh load. A
     stacked row is not bitwise a separate launch's, but it is the same row at every width.
-  - **Joined trellis slot rows**: joined attention, GDN (`qwen4_attn.verifyRowsJoined` backing `attnDecodeRows`,
-    `attnVerifyRows`, `gdnDecodeRows`, `gdnVerifyRows`), and `.verify_rows` shared-expert projections (`trunk_moe.moeSharedDown`)
-    execute `.trellis` batches together (setting `joinedRows` where needed, [qwen4-perf](qwen4-perf.md#cooler-joined-trellis);
-    shared-expert fold runs on NAX, elsewhere separate chain), falling back per slot only if `gemmRows` or stack limits apply.
-    Only **LM-head** joined projections (`decodeRowsProjection`, `verifyLmHeadProjection` / `verifyJoinedProjection`) still
-    require affine-8 and fall back per slot on STQ heads; the trellis lm_head is read whole by the draft (`fullReadoutArgmax`),
-    with no coarse rerank copy.
+  - **Joined trellis and affine slot rows (up to 32 rows on Sushi Cooler M5 NAX)**: joined attention, GDN
+    (`qwen4_attn.verifyRowsJoined` backing `attnDecodeRows`, `attnVerifyRows`, `gdnDecodeRows`, `gdnVerifyRows`),
+    `.verify_rows` shared-expert projections (`trunk_moe.moeSharedDown`), hyper-connection reads (`qwen4_hc`,
+    `HC_FUSED_MAX_ROWS = 32` via `HC_ROW_GROUP = 8`), and joined LM-head projections (`forwardQwen4DecodeRows`,
+    `forwardQwen4VerifyRows`) execute up to **32 total rows** on Sushi Cooler M5 NAX (8 on SIMD; legacy MLX
+    `--qwen-mlx-engine` stays capped at 16). Contiguous unstacked `.trellis` linears (`fa.o`, `la.out`, `la.ab`,
+    `mw.shared_down`, `head.linear`) route `17..32` rows through precompiled `projectRowsI8`
+    (`Linear.applyJoinedTrellis` -> `sushi_exl3_dense_row32_i8` inside `GemmScope`), stacked banks (`qkv_stack`,
+    `qkvz_stack`, `shared_gate_up_stack`) chunk cleanly via `projectRowsSegmented` (`2×9..16` BF16 NAX with zero
+    weight copies), and affine packs stay on Cooler `mtp_qmv.matmul` (`2..32` rows) with +0 B metallib delta and 0
+    late pipelines. MTP/verify-only fixed rings in `qwen4_plan_exec.zig` stay decoupled at `max_mtp_joined_slots = 16`
+    unless `max_concurrent > 16`, while `verify_joined_fixed` scales with `min(JOIN_LMHEAD_MAX_ROWS, max(joined, verify_max))`.
+    The trellis `lm_head` is read whole by the draft (`fullReadoutArgmax`), with no coarse rerank copy.
   - Load logs `[trunk-stq] N trellis projections (M stacked), lm_head trellis|affine; <codebook> window W`.
 - **A GDN trunk's `KVCache.step` is 0 forever**: see [engine-kv-cache](engine-kv-cache.md#gdn).
 

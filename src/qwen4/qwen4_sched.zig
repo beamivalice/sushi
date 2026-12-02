@@ -41,10 +41,10 @@ pub fn facts(config: *const ModelConfig) sched.Facts {
     };
 }
 
-/// A Cooler load joins as many decode rows as on MLX (`rowCap`), each its solo request's tokens.
+/// A Cooler load joins up to `hwJoinedRowsMax()` decode rows (32 on M5 NAX, 8 on SIMD), each its solo request's tokens.
 pub fn coolerRows(config: *const ModelConfig) sched.CoolerRows {
-    const rows = rowCap(config) orelse return .{ .rows = 1, .why = "this Flash-Next pack has no joined decode rows" };
-    return .{ .rows = rows };
+    if (!qwen4_config.supportsBatchedRows(config)) return .{ .rows = 1, .why = "this Flash-Next pack has no joined decode rows" };
+    return .{ .rows = sched.hwJoinedRowsMax() };
 }
 
 pub fn batches(config: *const ModelConfig) bool {
@@ -62,13 +62,11 @@ pub fn sampleJoinedRows(
     return @import("../arch/cooler.zig").sampleJoinedRows(xfm, &p.sample, 0, gens, rows, params, out);
 }
 
-pub const row_cap_override: sched.RowCapOverride = .{
-    .rows = @intCast(@import("qwen4_common.zig").JOIN_LMHEAD_MAX_ROWS),
-    .why = "Flash-Next joined decode and LM head cap at 16 rows",
-};
-
+/// Joined decode row ceiling: 32 on Sushi Cooler (M5 NAX), 16 on legacy MLX, 8 without matrix units.
 pub fn rowCap(config: *const ModelConfig) ?usize {
-    return if (qwen4_config.supportsBatchedRows(config)) @min(sched.hwJoinedRowsMax(), row_cap_override.rows) else null;
+    if (!qwen4_config.supportsBatchedRows(config)) return null;
+    const hw = sched.hwJoinedRowsMax();
+    return if (@import("../cooler_side.zig").onEngine(config)) hw else @min(hw, @as(usize, @intCast(@import("qwen4_common.zig").MLX_JOINED_MAX_ROWS)));
 }
 
 pub fn modelBatches(xfm: *const Trunk) bool {
@@ -201,21 +199,37 @@ pub fn resetForRetry(slot: *const Slot, xfm: *Trunk) void {
     qwen4_mtp.qwen4MtpResetOwned(xfm, slot.enable_mtp);
 }
 
-test "qwen4_sched: rowCap and coolerRows stay capped at JOIN_LMHEAD_MAX_ROWS (16) even when hwJoinedRowsMax is 32" {
+test "qwen4_sched: Cooler joins up to 32 rows on NAX (8 on SIMD) while legacy MLX stays capped at 16" {
     const exl3 = @import("sushi_exl3");
-    var cfg = ModelConfig{ .model_type = "qwen4_exp", .full_attention_interval = 4 };
+    const cooler_side = @import("../cooler_side.zig");
+    var cooler_cfg = ModelConfig{
+        .model_type = "qwen4_exp",
+        .full_attention_interval = 4,
+        .expert_layout = .exl3_k4,
+        .expert_quant_codebook = .spec1,
+    };
+    cooler_side.forTest(&cooler_cfg, true);
+    var mlx_cfg = ModelConfig{
+        .model_type = "qwen4_exp",
+        .full_attention_interval = 4,
+        .expert_layout = .exl3_k4,
+        .expert_quant_codebook = .spec1,
+    };
+    cooler_side.forTest(&mlx_cfg, false);
     {
         const scope = exl3.device.forceMatrix(true);
         defer scope.end();
         try std.testing.expectEqual(@as(usize, 32), sched.hwJoinedRowsMax());
-        try std.testing.expectEqual(@as(?usize, 16), rowCap(&cfg));
-        try std.testing.expectEqual(@as(usize, 16), coolerRows(&cfg).rows);
+        try std.testing.expectEqual(@as(?usize, 32), rowCap(&cooler_cfg));
+        try std.testing.expectEqual(@as(usize, 32), coolerRows(&cooler_cfg).rows);
+        try std.testing.expectEqual(@as(?usize, 16), rowCap(&mlx_cfg));
     }
     {
         const scope = exl3.device.forceMatrix(false);
         defer scope.end();
         try std.testing.expectEqual(@as(usize, 8), sched.hwJoinedRowsMax());
-        try std.testing.expectEqual(@as(?usize, 8), rowCap(&cfg));
-        try std.testing.expectEqual(@as(usize, 8), coolerRows(&cfg).rows);
+        try std.testing.expectEqual(@as(?usize, 8), rowCap(&cooler_cfg));
+        try std.testing.expectEqual(@as(usize, 8), coolerRows(&cooler_cfg).rows);
+        try std.testing.expectEqual(@as(?usize, 8), rowCap(&mlx_cfg));
     }
 }

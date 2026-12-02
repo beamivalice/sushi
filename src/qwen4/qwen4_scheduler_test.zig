@@ -106,16 +106,23 @@ test "a non-qwen4 checkpoint never engages streaming: the flag is dropped, the p
 }
 
 test "a resident qwen4_exp decodes rows of one forward without padding; a streamed one keeps the padded batch" {
+    const cooler_side = @import("../cooler_side.zig");
+    const hw_cap: usize = @intCast(@import("sushi_exl3").project_rows.rowsMax(.{ .exact = true, .wide = true }));
     var cfg = std.mem.zeroes(model_mod.ModelConfig);
     cfg.model_type = "qwen4_exp";
     try testing.expect(qwen4_config.supportsBatchedRows(cfg));
-    const want_cap: usize = @min(
-        @as(usize, @intCast(@import("sushi_exl3").project_rows.rowsMax(.{ .exact = true, .wide = true }))),
-        @import("qwen4_common.zig").JOIN_LMHEAD_MAX_ROWS,
-    );
-    try testing.expectEqual(want_cap, batchGroupCap(&cfg));
+    // Legacy MLX load stays capped at 16 rows on NAX (8 on SIMD).
+    try testing.expectEqual(@min(hw_cap, @as(usize, @intCast(@import("qwen4_common.zig").MLX_JOINED_MAX_ROWS))), batchGroupCap(&cfg));
+    // Cooler STQ load widens to full hardware joined-row cap (32 on M5 NAX, 8 on SIMD).
+    cfg.expert_layout = .exl3_k4;
+    cfg.expert_quant_codebook = .spec1;
+    cooler_side.forTest(&cfg, true);
+    try testing.expectEqual(hw_cap, batchGroupCap(&cfg));
+    // A streamed Qwen4 pack has no joined rows: Cooler stays at 1 row while MLX keeps the padded batch.
     cfg.expert_streaming = true;
     try testing.expect(!qwen4_config.supportsBatchedRows(cfg));
+    try testing.expectEqual(@as(usize, 1), batchGroupCap(&cfg));
+    cooler_side.forTest(&cfg, false);
     try testing.expectEqual(MAX_BATCH_GROUP, batchGroupCap(&cfg));
 }
 

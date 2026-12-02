@@ -138,6 +138,11 @@ pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, lin: *const Linear) 
     return lin.apply(self.linearCtx(), x);
 }
 
+pub inline fn qmatmulJoinedTrellis(self: *const Trunk, x: mlx.mlx_array, lin: *const Linear) !mlx.mlx_array {
+    if (trunk.linear_tap) |tap| tap.record(tap.ctx, lin.weight(), x);
+    return lin.applyJoinedTrellis(self.linearCtx(), x);
+}
+
 pub inline fn qmatmulShared(self: *const Trunk, x: mlx.mlx_array, linears: []const *const Linear, outs: []mlx.mlx_array) !void {
     if (trunk.linear_tap) |tap| {
         for (linears) |lin| tap.record(tap.ctx, lin.weight(), x);

@@ -2811,18 +2811,24 @@ test "settings api: unloaded stubFit uses static hardware concurrency cap instea
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const sched = @import("arch/sched.zig");
+    const hw_cap: u32 = @intCast(sched.hwJoinedRowsMax());
     const want_slot_cap: u32 = @intCast(@min(sched.hwJoinedRowsMax(), 16));
 
-    for ([_][]const u8{ "hy_v4_flash", "step5_vl", "deepseek_v41", "qwen4_exp" }) |arch_name| {
-        if (arch_config.ofConfigType(arch_name) == null) continue;
-        const row: ModelRow = .{ .id = arch_name, .path = root, .state = "unloaded", .bytes = 0, .fit = .{ .arch = arch_name, .streams_experts = false, .has_vision = false } };
+    for ([_]struct { arch: []const u8, cap: u32 }{
+        .{ .arch = "hy_v4_flash", .cap = want_slot_cap },
+        .{ .arch = "step5_vl", .cap = want_slot_cap },
+        .{ .arch = "deepseek_v41", .cap = want_slot_cap },
+        .{ .arch = "qwen4_exp", .cap = hw_cap },
+    }) |tc| {
+        if (arch_config.ofConfigType(tc.arch) == null) continue;
+        const row: ModelRow = .{ .id = tc.arch, .path = root, .state = "unloaded", .bytes = 0, .fit = .{ .arch = tc.arch, .streams_experts = false, .has_vision = false } };
         const fit = stubFit(io, a, &row);
         try testing.expect(!fit.exclusive_decode);
-        try testing.expectEqual(want_slot_cap, fit.max_concurrent_cap);
+        try testing.expectEqual(tc.cap, fit.max_concurrent_cap);
         const lim = model_settings.limit("max_concurrent", fit);
-        try testing.expectEqual(want_slot_cap, lim.max);
+        try testing.expectEqual(tc.cap, lim.max);
         try testing.expect(refusalMessage(arena, fit, null, &.{.{ .key = "max_concurrent", .value = .{ .integer = 4 } }}) == null);
-        try testing.expect(refusalMessage(arena, fit, null, &.{.{ .key = "max_concurrent", .value = .{ .integer = @intCast(want_slot_cap + 1) } }}) != null);
+        try testing.expect(refusalMessage(arena, fit, null, &.{.{ .key = "max_concurrent", .value = .{ .integer = @intCast(tc.cap + 1) } }}) != null);
     }
     if (arch_config.ofConfigType("glm5_next") != null) {
         const row: ModelRow = .{ .id = "glm5", .path = root, .state = "unloaded", .bytes = 0, .fit = .{ .arch = "glm5_next", .streams_experts = false, .has_vision = false } };

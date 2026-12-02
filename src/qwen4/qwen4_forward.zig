@@ -51,7 +51,6 @@ const ssmFreeSpecCapture = trunk_mod.ssmFreeSpecCapture;
 const ssmSplitAll = qwen4_ssm_group.ssmSplitAll;
 const standinRef = trunk_mod.standinRef;
 
-const JOIN_LMHEAD_MAX_ROWS = qwen4_common.JOIN_LMHEAD_MAX_ROWS;
 const Qwen4AttnProf = qwen4_common.Qwen4AttnProf;
 const Qwen4FwdProf = qwen4_common.Qwen4FwdProf;
 const Qwen4Trace = qwen4_common.Qwen4Trace;
@@ -194,7 +193,7 @@ pub fn forwardQwen4VerifyRows(
                     group_projection = group_projection and row.seq >= 2 and row.seq <= 6;
                     total += row.seq;
                 }
-                group_projection = group_projection and total <= JOIN_LMHEAD_MAX_ROWS;
+                group_projection = group_projection and total <= qwen4_common.joinedMaxRows(self.s);
             }
             var attn_reads: [MAX_BATCH_ROWS]qwen4_hc.HcRead = undefined;
             var attn_count: usize = 0;
@@ -297,7 +296,7 @@ pub fn forwardQwen4VerifyRows(
                 lmhead_widths[i] = row.seq;
                 lmhead_total += row.seq;
             }
-            join_lmhead = join_lmhead and lmhead_total <= JOIN_LMHEAD_MAX_ROWS;
+            join_lmhead = join_lmhead and lmhead_total <= qwen4_common.joinedMaxRows(self.s);
         }
         var lmhead_inputs: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{});
         defer for (lmhead_inputs[0..initialized]) |value| {
@@ -343,7 +342,7 @@ pub fn forwardQwen4VerifyRows(
                 if (comptime builtin.is_test) trunk_mod.head_rows_for_test +%= @intCast(lmhead_total);
                 const joined_was = sushi_exl3.trunk.joinedRows(true);
                 defer _ = sushi_exl3.trunk.joinedRows(joined_was);
-                break :blk try self.qmatmul(joined, &self.head.linear);
+                break :blk try self.qmatmulJoinedTrellis(joined, &self.head.linear);
             } else try verifyLmHeadProjection(self.s, joined, self.head.w, self.head.s, self.head.b, lmhead_widths[0..initialized]);
             if (joined_logits_opt) |logits_raw| {
                 var logits = logits_raw;
@@ -579,7 +578,7 @@ pub fn forwardQwen4DecodeRows(
         defer if (joined_logits) |value| {
             _ = mlx.mlx_array_free(value);
         };
-        if (n >= 2) {
+        if (n >= 2 and n <= @as(usize, @intCast(qwen4_common.joinedMaxRows(self.s)))) {
             const vec = mlx.mlx_vector_array_new_data(&mixed, n);
             defer _ = mlx.mlx_vector_array_free(vec);
             var joined = mlx.mlx_array_new();
@@ -590,7 +589,7 @@ pub fn forwardQwen4DecodeRows(
                     if (comptime builtin.is_test) trunk_mod.head_rows_for_test +%= n;
                     const joined_was = sushi_exl3.trunk.joinedRows(true);
                     defer _ = sushi_exl3.trunk.joinedRows(joined_was);
-                    joined_logits = try self.qmatmul(joined, &self.head.linear);
+                    joined_logits = try self.qmatmulJoinedTrellis(joined, &self.head.linear);
                 }
             } else {
                 const widths: [MAX_BATCH_ROWS]c_int = @splat(1);
