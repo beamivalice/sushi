@@ -377,309 +377,382 @@ fn readyCapsJson(allocator: std.mem.Allocator, c: ReadyCaps) !std.ArrayList(u8) 
 }
 
 /// pulls full capabilities/dimensions off the resident config/chat_config;
-/// for non-ready entries renders a lightweight stub with state +
-/// bytes_on_disk only. Returns an allocator-owned string; caller frees.
-/// Called from `handleModels` per registry entry. Registry mutex must be
-/// held by the caller (entry fields are read directly).
+/// Pure in-memory snapshot of a `LoadedModel` captured under `registry.mutex` (no `std.Io`, so disk I/O is
+/// structurally impossible while the registry lock is held). Rendered outside the lock by `renderModelSnapshot`.
+const ModelRowSnapshot = union(enum) {
+    ready: Ready,
+    stub: Stub,
+
+    const Ready = struct {
+        path: []const u8,
+        model_id: []const u8,
+        model_type: []const u8,
+        quantization: []const u8,
+        ctx_str: []const u8,
+        caps: []const u8,
+        efforts_part: []const u8,
+        mods: []const u8,
+        drafter_loaded: bool,
+        drafter_path_json: []const u8,
+        mtp_loaded: bool,
+        bytes_resident: u64,
+        bytes_on_disk_str: []const u8,
+        linked_part: []const u8,
+        streaming_part: []const u8,
+        batched_decode: bool,
+        vocab_size: usize,
+        hidden_size: usize,
+        num_hidden_layers: usize,
+        max_position_embeddings: usize,
+        is_moe: bool,
+        kv_wire: []const u8,
+        kv_label: []const u8,
+        kv_source: []const u8,
+        gen_temp_str: []const u8,
+        gen_top_p_str: []const u8,
+        gen_top_k_str: []const u8,
+        defaults_str: []const u8,
+        pack_revision_str: []const u8,
+    };
+
+    const Stub = struct {
+        id: []const u8,
+        path: []const u8,
+        arch_hint: []const u8,
+        error_name: ?[]const u8,
+        state: model_registry_mod.LoadState,
+        bytes_on_disk: ?u64,
+        bytes_total: ?u64,
+        bytes_linked: u64,
+        streaming_index_complete: bool,
+    };
+
+    /// Captures everything needed to render `entry` using memory only (`arena` owns every copy).
+    /// Caller holds `registry.mutex`.
+    fn capture(arena: std.mem.Allocator, entry: *LoadedModel) !ModelRowSnapshot {
+        if (entry.state == .ready and entry.config != null and entry.chat_config != null) {
+            const config = entry.config.?;
+            const chat_config = entry.chat_config.?;
+            const quantization = try modelQuantizationLabel(arena, config);
+            const ctx_len = bills_mlx.getEffectiveContextLength(config);
+            const ctx_str = if (ctx_len > 0)
+                try std.fmt.allocPrint(arena, "{d}", .{ctx_len})
+            else
+                try arena.dupe(u8, "null");
+
+            const has_chat = chat_config.chat_template.len > 0;
+            const has_vision = entry.vision_encoder != null;
+            var caps = try readyCapsJson(arena, .{
+                .has_chat = has_chat,
+                .has_vision = has_vision,
+                .has_reasoning = has_chat and chat_mod.templateSupportsThinking(chat_config),
+            });
+
+            var mods = std.ArrayList(u8).empty;
+            try mods.appendSlice(arena, "[\"text\"");
+            if (has_vision) try mods.appendSlice(arena, ",\"image\"");
+            if (has_vision and config.video_token_id != 0) try mods.appendSlice(arena, ",\"video\"");
+            try mods.append(arena, ']');
+
+            const model_id = try arena.dupe(u8, if (entry.id.len > 0) entry.id else config.model_type);
+            const efforts_part = try request_policy.reasoningEffortsJson(arena, config);
+            const drafter_loaded = entry.dflash != null;
+            const mtp_loaded = entry.mtp != null;
+            const drafter_path_json = if (drafter_loaded)
+                try json_text.jsonEscape(arena, entry.drafter_path)
+            else
+                try arena.dupe(u8, "null");
+            const bytes_on_disk_str = if (entry.bytes_on_disk) |b|
+                try std.fmt.allocPrint(arena, "{d}", .{b})
+            else
+                try arena.dupe(u8, "null");
+            const total_part = try bytesTotalPart(arena, entry.bytes_total);
+            const linked_part = try std.fmt.allocPrint(arena, "{d}{s}", .{ entry.bytes_linked, total_part });
+
+            const gen_temp_str = try request_policy.optSamplingRecJson(arena, f32, config.gen_temperature);
+            const gen_top_p_str = try request_policy.optSamplingRecJson(arena, f32, config.gen_top_p);
+            const gen_top_k_str = try request_policy.optSamplingRecJson(arena, u32, config.gen_top_k);
+            const defaults_str = try std.fmt.allocPrint(arena, "\"default_max_tokens\":{d},\"default_temperature\":{d},\"default_top_p\":{d},\"default_top_k\":{d}", .{
+                request_policy.filledMaxTokens(config),
+                request_policy.samplingTemperature(config, null),
+                request_policy.samplingTopP(config, null),
+                request_policy.samplingTopK(config, null),
+            });
+            const pack_revision_str = try packRevisionJson(arena, config);
+
+            var streaming_buf: [128]u8 = undefined;
+            const row_memory_tenths: u32 = if (config.expert_memory_budget_tenths > 0) config.expert_memory_budget_tenths else config.overrides.memory_budget_tenths;
+            const streaming_part = try arena.dupe(u8, streamingRowPartWith(
+                &streaming_buf,
+                config.expert_streaming or config.expertStreamingRequired(),
+                config.expertStreamingRequired(),
+                row_memory_tenths,
+                if (row_memory_tenths > 0) 0 else streaming_budget.rowSsdBudgetGb(config.expert_ssd_budget_bytes, config.overrides.ssd_budget_gb),
+            ));
+            const kv_info = bills_policy.kvCacheFor(config);
+            return .{ .ready = .{
+                .path = try arena.dupe(u8, entry.path),
+                .model_id = model_id,
+                .model_type = try arena.dupe(u8, config.model_type),
+                .quantization = quantization,
+                .ctx_str = ctx_str,
+                .caps = try caps.toOwnedSlice(arena),
+                .efforts_part = efforts_part,
+                .mods = try mods.toOwnedSlice(arena),
+                .drafter_loaded = drafter_loaded,
+                .drafter_path_json = drafter_path_json,
+                .mtp_loaded = mtp_loaded,
+                .bytes_resident = entry.bytes_resident,
+                .bytes_on_disk_str = bytes_on_disk_str,
+                .linked_part = linked_part,
+                .streaming_part = streaming_part,
+                .batched_decode = request_admission.batchVerdictFor(entry) == .ok,
+                .vocab_size = config.vocab_size,
+                .hidden_size = config.hidden_size,
+                .num_hidden_layers = config.num_hidden_layers,
+                .max_position_embeddings = config.max_position_embeddings,
+                .is_moe = config.isMoe(),
+                .kv_wire = kv_info.config.wireName(),
+                .kv_label = kv_info.label(),
+                .kv_source = kv_info.sourceName(),
+                .gen_temp_str = gen_temp_str,
+                .gen_top_p_str = gen_top_p_str,
+                .gen_top_k_str = gen_top_k_str,
+                .defaults_str = defaults_str,
+                .pack_revision_str = pack_revision_str,
+            } };
+        }
+        return .{ .stub = .{
+            .id = try arena.dupe(u8, entry.id),
+            .path = try arena.dupe(u8, entry.path),
+            .arch_hint = try arena.dupe(u8, entry.archHint()),
+            .error_name = if (entry.error_name) |n| try arena.dupe(u8, n) else null,
+            .state = entry.state,
+            .bytes_on_disk = entry.bytes_on_disk,
+            .bytes_total = entry.bytes_total,
+            .bytes_linked = entry.bytes_linked,
+            .streaming_index_complete = entry.streaming_index_complete,
+        } };
+    }
+};
+
+/// Renders a captured `ModelRowSnapshot` OUTSIDE `registry.mutex` (performs all disk I/O:
+/// `readStubMeta`, `pack_update.rowFragment`, and `model-settings.json` lookup).
+fn renderModelSnapshot(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    snap: *const ModelRowSnapshot,
+    shared_settings: ?*const model_settings.Settings,
+) ![]u8 {
+    switch (snap.*) {
+        .ready => |s| {
+            const pack_update_part = try pack_update.rowFragment(io, allocator, s.path);
+            defer allocator.free(pack_update_part);
+            const pack_tail = try std.fmt.allocPrint(allocator, "{s},{s}{s}", .{ s.pack_revision_str, s.defaults_str, pack_update_part });
+            defer allocator.free(pack_tail);
+            return std.fmt.allocPrint(allocator,
+                \\{{"id":{f},"object":"model","created":{d},"owned_by":"sushi","loaded":true,"state":"ready","bytes_resident":{d},"bytes_on_disk":{s},"bytes_linked":{s},"context_length":{s},"max_model_len":{s}{s},"batched_decode":{s},"capabilities":{s}{s},"input_modalities":{s},"meta":{{"architecture":{f},"engine":"{s}","vocab_size":{d},"hidden_size":{d},"num_layers":{d},"quantization":{f},"context_length":{s},"model_max_tokens":{d},"is_moe":{s},"drafter_loaded":{s},"drafter_path":{s},"mtp_loaded":{s},"mtp_available":{s},"kv_quant":"{s}","kv_cache":{{"scheme":"{s}","source":"{s}"}},"gen_temperature":{s},"gen_top_p":{s},"gen_top_k":{s},"pack_revision":{s}}}}}
+            , .{
+                json_text.Str{ .s = s.model_id },
+                nowSecs(io),
+                s.bytes_resident,
+                s.bytes_on_disk_str,
+                s.linked_part,
+                s.ctx_str,
+                s.ctx_str,
+                s.streaming_part,
+                if (s.batched_decode) "true" else "false",
+                s.caps,
+                s.efforts_part,
+                s.mods,
+                json_text.Str{ .s = s.model_type },
+                "mlx",
+                s.vocab_size,
+                s.hidden_size,
+                s.num_hidden_layers,
+                json_text.Str{ .s = s.quantization },
+                s.ctx_str,
+                s.max_position_embeddings,
+                if (s.is_moe) "true" else "false",
+                if (s.drafter_loaded) "true" else "false",
+                s.drafter_path_json,
+                if (s.mtp_loaded) "true" else "false",
+                if (s.mtp_loaded or model_discovery.readStubMeta(io, allocator, s.path).has_mtp) "true" else "false",
+                s.kv_wire,
+                s.kv_label,
+                s.kv_source,
+                s.gen_temp_str,
+                s.gen_top_p_str,
+                s.gen_top_k_str,
+                pack_tail,
+            });
+        },
+        .stub => |s| {
+            const state_str = switch (s.state) {
+                .unloaded => "unloaded",
+                .loading => "loading",
+                .ready => "ready",
+                .error_state => "error",
+                .evicting => "evicting",
+            };
+            const bytes_on_disk_str = if (s.bytes_on_disk) |b|
+                try std.fmt.allocPrint(allocator, "{d}", .{b})
+            else
+                try allocator.dupe(u8, "null");
+            defer allocator.free(bytes_on_disk_str);
+            const bytes_total_part = try bytesTotalPart(allocator, s.bytes_total);
+            defer allocator.free(bytes_total_part);
+            const err_part: []const u8 = if (s.error_name) |name| blk: {
+                break :blk try std.fmt.allocPrint(allocator, ",\"error\":{f}", .{json_text.Str{ .s = name }});
+            } else &[_]u8{};
+            defer if (err_part.len > 0) allocator.free(err_part);
+
+            const sm = model_discovery.readStubMeta(io, allocator, s.path);
+            const streaming_geometry = sm.found and sm.hidden_size > 0 and sm.num_hidden_layers > 0 and
+                sm.num_experts > 0 and sm.num_experts_per_tok > 0 and sm.moe_intermediate_size > 0;
+            const streaming_precheck = expert_quant.isExpertStreamingArch(s.arch_hint) and streaming_geometry;
+            const streaming_candidate = streamingStubMarker(
+                s.arch_hint,
+                streaming_geometry,
+                streaming_precheck and s.streaming_index_complete,
+            );
+            const streaming_required = streamingRequiredMarker(
+                s.arch_hint,
+                sm.quant_bits,
+                sm.quantized_experts,
+                streaming_geometry,
+                streaming_precheck and s.streaming_index_complete,
+            );
+            var streaming_buf: [128]u8 = undefined;
+            const stub_budgets: struct { mem_tenths: u32 = 0, ssd_gb: u32 = 0 } = if (streaming_candidate) blk: {
+                if (shared_settings) |settings| {
+                    const o = settings.lookup(s.path);
+                    break :blk .{ .mem_tenths = o.memory_budget_gb orelse 0, .ssd_gb = o.ssd_budget_gb orelse 0 };
+                }
+                var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+                var settings = model_settings.load(allocator, io, model_settings.defaultPath(&path_buf));
+                defer settings.deinit();
+                const o = settings.lookup(s.path);
+                break :blk .{ .mem_tenths = o.memory_budget_gb orelse 0, .ssd_gb = o.ssd_budget_gb orelse 0 };
+            } else .{};
+            const streaming_part = streamingRowPartWith(&streaming_buf, streaming_candidate, streaming_required, stub_budgets.mem_tenths, stub_budgets.ssd_gb);
+
+            const strip_vision = streaming_required and !(arch_config.factsOfType(s.arch_hint) orelse arch_config.Facts{}).vision_on_streamed;
+            const caps_part: []const u8 = blk: {
+                if (!sm.found or !(sm.has_chat or (sm.has_vision and !strip_vision))) break :blk try allocator.dupe(u8, "");
+                var b = std.ArrayList(u8).empty;
+                errdefer b.deinit(allocator);
+                try b.appendSlice(allocator, ",\"capabilities\":[");
+                var n: usize = 0;
+                const add = struct {
+                    fn call(a: std.mem.Allocator, list: *std.ArrayList(u8), cnt: *usize, name: []const u8) !void {
+                        if (cnt.* > 0) try list.append(a, ',');
+                        try list.append(a, '"');
+                        try list.appendSlice(a, name);
+                        try list.append(a, '"');
+                        cnt.* += 1;
+                    }
+                }.call;
+                if (sm.has_chat) {
+                    try add(allocator, &b, &n, "chat");
+                    try add(allocator, &b, &n, "tool_use");
+                    try add(allocator, &b, &n, "streaming");
+                    try add(allocator, &b, &n, "json_schema");
+                }
+                if (sm.has_vision and !strip_vision) try add(allocator, &b, &n, "vision");
+                try b.append(allocator, ']');
+                break :blk try b.toOwnedSlice(allocator);
+            };
+            defer allocator.free(caps_part);
+            const efforts_part = try request_policy.reasoningEffortsJson(allocator, &.{ .model_type = s.arch_hint, .gen_enable_thinking = sm.enable_thinking });
+            defer allocator.free(efforts_part);
+
+            const mods_part: []const u8 = if (strip_vision)
+                ",\"input_modalities\":[\"text\"]"
+            else if (sm.found and sm.has_vision and sm.has_video)
+                ",\"input_modalities\":[\"text\",\"image\",\"video\"]"
+            else if (sm.found and sm.has_vision)
+                ",\"input_modalities\":[\"text\",\"image\"]"
+            else if (sm.found and sm.has_chat)
+                ",\"input_modalities\":[\"text\"]"
+            else
+                "";
+
+            const arch_part: []const u8 = if (s.arch_hint.len > 0) blk: {
+                break :blk try std.fmt.allocPrint(allocator, "\"architecture\":{f},", .{json_text.Str{ .s = s.arch_hint }});
+            } else &[_]u8{};
+            defer if (arch_part.len > 0) allocator.free(arch_part);
+
+            const engine_part = "";
+
+            const top_ctx_part: []const u8 = if (sm.found) blk: {
+                break :blk try std.fmt.allocPrint(allocator, ",\"context_length\":{d},\"max_model_len\":{d}", .{
+                    sm.max_position_embeddings,
+                    sm.max_position_embeddings,
+                });
+            } else &[_]u8{};
+            defer if (top_ctx_part.len > 0) allocator.free(top_ctx_part);
+
+            const dims_part: []const u8 = if (sm.found) blk: {
+                const quantization = try modelQuantizationLabel(allocator, &.{
+                    .quant_bits = sm.quant_bits,
+                    .expert_layout = if (sm.expert_quant_rate != null) .exl3_k4 else .bf16_fused,
+                    .expert_quant_rate = sm.expert_quant_rate orelse .{ .n = 64 },
+                    .expert_quant_codebook = sm.expert_quant_codebook,
+                    .trunk_quant_rate = sm.trunk_quant_rate,
+                });
+                defer allocator.free(quantization);
+                break :blk try std.fmt.allocPrint(allocator, "\"vocab_size\":{d},\"hidden_size\":{d},\"num_layers\":{d},\"quantization\":{f},\"context_length\":{d},\"model_max_tokens\":{d},\"is_moe\":{s},\"mtp_available\":{s},", .{
+                    sm.vocab_size,
+                    sm.hidden_size,
+                    sm.num_hidden_layers,
+                    json_text.Str{ .s = quantization },
+                    sm.max_position_embeddings,
+                    sm.max_position_embeddings,
+                    if (sm.is_moe) "true" else "false",
+                    if (sm.has_mtp) "true" else "false",
+                });
+            } else &[_]u8{};
+            defer if (dims_part.len > 0) allocator.free(dims_part);
+
+            return std.fmt.allocPrint(allocator,
+                \\{{"id":{f},"object":"model","created":0,"owned_by":"sushi","loaded":false,"state":"{s}","bytes_resident":0,"bytes_on_disk":{s},"bytes_linked":{d}{s}{s}{s}{s}{s}{s}{s},"meta":{{{s}{s}{s}"bytes_on_disk":{s}}}}}
+            , .{ json_text.Str{ .s = s.id }, state_str, bytes_on_disk_str, s.bytes_linked, bytes_total_part, streaming_part, err_part, top_ctx_part, caps_part, efforts_part, mods_part, arch_part, engine_part, dims_part, bytes_on_disk_str });
+        },
+    }
+}
+
+/// Renders one `/v1/models` row for `entry` (used by unit tests calling directly with a single entry).
 pub fn renderModelEntry(
     allocator: std.mem.Allocator,
     io: std.Io,
     entry: *LoadedModel,
 ) ![]u8 {
-    if (entry.state == .ready and entry.config != null and entry.chat_config != null) {
-        const config = entry.config.?;
-        const chat_config = entry.chat_config.?;
-        const quantization = try modelQuantizationLabel(allocator, config);
-        defer allocator.free(quantization);
-        const ctx_len = bills_mlx.getEffectiveContextLength(config);
-        const ctx_str = if (ctx_len > 0)
-            try std.fmt.allocPrint(allocator, "{d}", .{ctx_len})
-        else
-            try std.fmt.allocPrint(allocator, "null", .{});
-        defer allocator.free(ctx_str);
-
-        const has_chat = chat_config.chat_template.len > 0;
-        const has_vision = entry.vision_encoder != null;
-        var caps = try readyCapsJson(allocator, .{
-            .has_chat = has_chat,
-            .has_vision = has_vision,
-            .has_reasoning = has_chat and chat_mod.templateSupportsThinking(chat_config),
-        });
-        defer caps.deinit(allocator);
-
-        var mods = std.ArrayList(u8).empty;
-        defer mods.deinit(allocator);
-        try mods.appendSlice(allocator, "[\"text\"");
-        if (has_vision) try mods.appendSlice(allocator, ",\"image\"");
-        if (has_vision and config.video_token_id != 0) try mods.appendSlice(allocator, ",\"video\"");
-        try mods.append(allocator, ']');
-
-        const model_id: []const u8 = if (entry.id.len > 0) entry.id else config.model_type;
-        const efforts_part = try request_policy.reasoningEffortsJson(allocator, config);
-        defer allocator.free(efforts_part);
-        const drafter_loaded = entry.dflash != null;
-        const mtp_loaded = entry.mtp != null;
-        const drafter_path_json = if (drafter_loaded)
-            try json_text.jsonEscape(allocator, entry.drafter_path)
-        else
-            try allocator.dupe(u8, "null");
-        defer allocator.free(drafter_path_json);
-        const bytes_on_disk_str = if (entry.bytes_on_disk) |b|
-            try std.fmt.allocPrint(allocator, "{d}", .{b})
-        else
-            try allocator.dupe(u8, "null");
-        defer allocator.free(bytes_on_disk_str);
-        const total_part = try bytesTotalPart(allocator, entry.bytes_total);
-        defer allocator.free(total_part);
-        // The format call takes 32 arguments at most: the linked count and the total ride one.
-        const linked_part = try std.fmt.allocPrint(allocator, "{d}{s}", .{ entry.bytes_linked, total_part });
-        defer allocator.free(linked_part);
-
-        // Model-author sampling recommendations from generation_config.json,
-        // surfaced so the Swift Settings UI can show "model recommends" pills
-        // next to the per-request sampling sliders. `null` when the model
-        // ships no value for that field.
-        const gen_temp_str = try request_policy.optSamplingRecJson(allocator, f32, config.gen_temperature);
-        defer allocator.free(gen_temp_str);
-        const gen_top_p_str = try request_policy.optSamplingRecJson(allocator, f32, config.gen_top_p);
-        defer allocator.free(gen_top_p_str);
-        const gen_top_k_str = try request_policy.optSamplingRecJson(allocator, u32, config.gen_top_k);
-        defer allocator.free(gen_top_k_str);
-        const defaults_str = try std.fmt.allocPrint(allocator, "\"default_max_tokens\":{d},\"default_temperature\":{d},\"default_top_p\":{d},\"default_top_k\":{d}", .{
-            request_policy.filledMaxTokens(config),
-            request_policy.samplingTemperature(config, null),
-            request_policy.samplingTopP(config, null),
-            request_policy.samplingTopK(config, null),
-        });
-        defer allocator.free(defaults_str);
-        const pack_revision_str = try packRevisionJson(allocator, config);
-        defer allocator.free(pack_revision_str);
-
-        const pack_update_part = try pack_update.rowFragment(io, allocator, entry.path);
-        defer allocator.free(pack_update_part);
-        const pack_tail = try std.fmt.allocPrint(allocator, "{s},{s}{s}", .{ pack_revision_str, defaults_str, pack_update_part });
-        defer allocator.free(pack_tail);
-
-        var streaming_buf: [128]u8 = undefined;
-        const row_memory_tenths: u32 = if (config.expert_memory_budget_tenths > 0) config.expert_memory_budget_tenths else config.overrides.memory_budget_tenths;
-        const streaming_part = streamingRowPartWith(
-            &streaming_buf,
-            config.expert_streaming or config.expertStreamingRequired(),
-            config.expertStreamingRequired(),
-            row_memory_tenths,
-            if (row_memory_tenths > 0) 0 else streaming_budget.rowSsdBudgetGb(config.expert_ssd_budget_bytes, config.overrides.ssd_budget_gb),
-        );
-
-        return std.fmt.allocPrint(allocator,
-            \\{{"id":{f},"object":"model","created":{d},"owned_by":"sushi","loaded":true,"state":"ready","bytes_resident":{d},"bytes_on_disk":{s},"bytes_linked":{s},"context_length":{s},"max_model_len":{s}{s},"batched_decode":{s},"capabilities":{s}{s},"input_modalities":{s},"meta":{{"architecture":{f},"engine":"{s}","vocab_size":{d},"hidden_size":{d},"num_layers":{d},"quantization":{f},"context_length":{s},"model_max_tokens":{d},"is_moe":{s},"drafter_loaded":{s},"drafter_path":{s},"mtp_loaded":{s},"mtp_available":{s},"kv_quant":"{s}","kv_cache":{{"scheme":"{s}","source":"{s}"}},"gen_temperature":{s},"gen_top_p":{s},"gen_top_k":{s},"pack_revision":{s}}}}}
-        , .{
-            json_text.Str{ .s = model_id },
-            nowSecs(io),
-            entry.bytes_resident,
-            bytes_on_disk_str,
-            linked_part,
-            // Top-level twins of meta.context_length: openai-models-list
-            // discovery clients (oh-my-pi, vLLM-shaped readers) look for
-            // row-level max_model_len/context_length and substitute their own
-            // defaults when absent (issue #188).
-            ctx_str,
-            ctx_str,
-            streaming_part,
-            if (request_admission.batchVerdictFor(entry) == .ok) "true" else "false",
-            caps.items,
-            efforts_part,
-            mods.items,
-            json_text.Str{ .s = config.model_type },
-            "mlx",
-            config.vocab_size,
-            config.hidden_size,
-            config.num_hidden_layers,
-            json_text.Str{ .s = quantization },
-            ctx_str,
-            config.max_position_embeddings,
-            if (config.isMoe()) "true" else "false",
-            if (drafter_loaded) "true" else "false",
-            drafter_path_json,
-            if (mtp_loaded) "true" else "false",
-            if (mtp_loaded or model_discovery.readStubMeta(io, allocator, entry.path).has_mtp) "true" else "false",
-            bills_policy.kvCacheFor(config).config.wireName(),
-            bills_policy.kvCacheFor(config).label(),
-            bills_policy.kvCacheFor(config).sourceName(),
-            gen_temp_str,
-            gen_top_p_str,
-            gen_top_k_str,
-            pack_tail,
-        });
-    }
-
-    // Non-ready entry: stub form with state + bytes_on_disk.
-    const state_str = switch (entry.state) {
-        .unloaded => "unloaded",
-        .loading => "loading",
-        .ready => "ready",
-        .error_state => "error",
-        .evicting => "evicting",
-    };
-    const bytes_on_disk_str = if (entry.bytes_on_disk) |b|
-        try std.fmt.allocPrint(allocator, "{d}", .{b})
-    else
-        try allocator.dupe(u8, "null");
-    defer allocator.free(bytes_on_disk_str);
-    const bytes_total_part = try bytesTotalPart(allocator, entry.bytes_total);
-    defer allocator.free(bytes_total_part);
-    const err_part: []const u8 = if (entry.error_name) |name| blk: {
-        break :blk try std.fmt.allocPrint(
-            allocator,
-            ",\"error\":{f}",
-            .{json_text.Str{ .s = name }},
-        );
-    } else &[_]u8{};
-    defer if (err_part.len > 0) allocator.free(err_part);
-    // Stub metadata sourced from config.json (+ chat-template presence) WITHOUT
-    // faulting in weights: dims, context window, MoE-ness, and capabilities.
-    // `/v1/models` isn't hot, so reading a small JSON per unloaded entry is fine.
-    const sm = model_discovery.readStubMeta(io, allocator, entry.path);
-    const streaming_geometry = sm.found and sm.hidden_size > 0 and sm.num_hidden_layers > 0 and
-        sm.num_experts > 0 and sm.num_experts_per_tok > 0 and sm.moe_intermediate_size > 0;
-    const streaming_precheck = expert_quant.isExpertStreamingArch(entry.archHint()) and streaming_geometry;
-    const streaming_candidate = streamingStubMarker(
-        entry.archHint(),
-        streaming_geometry,
-        streaming_precheck and entry.streaming_index_complete,
-    );
-    const streaming_required = streamingRequiredMarker(
-        entry.archHint(),
-        sm.quant_bits,
-        sm.quantized_experts,
-        streaming_geometry,
-        streaming_precheck and entry.streaming_index_complete,
-    );
-    var streaming_buf: [128]u8 = undefined;
-    const stub_budgets: struct { mem_tenths: u32 = 0, ssd_gb: u32 = 0 } = if (streaming_candidate) blk: {
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        var settings = model_settings.load(allocator, io, model_settings.defaultPath(&path_buf));
-        defer settings.deinit();
-        const o = settings.lookup(entry.path);
-        break :blk .{ .mem_tenths = o.memory_budget_gb orelse 0, .ssd_gb = o.ssd_budget_gb orelse 0 };
-    } else .{};
-    const streaming_part = streamingRowPartWith(&streaming_buf, streaming_candidate, streaming_required, stub_budgets.mem_tenths, stub_budgets.ssd_gb);
-
-    // Capabilities: chat/tool_use/streaming/json_schema (gated on chat-template
-    // presence, the same rule the loaded path uses) plus "vision" when a vision
-    // config is present. Reasoning/audio stay load-gated (they need the live
-    // template / encoder), so an unloaded stub may under-report those two.
-    const strip_vision = streaming_required and !(arch_config.factsOfType(entry.archHint()) orelse arch_config.Facts{}).vision_on_streamed;
-    const caps_part: []const u8 = blk: {
-        if (!sm.found or !(sm.has_chat or (sm.has_vision and !strip_vision))) break :blk try allocator.dupe(u8, "");
-        var b = std.ArrayList(u8).empty;
-        errdefer b.deinit(allocator);
-        try b.appendSlice(allocator, ",\"capabilities\":[");
-        var n: usize = 0;
-        const add = struct {
-            fn call(a: std.mem.Allocator, list: *std.ArrayList(u8), cnt: *usize, name: []const u8) !void {
-                if (cnt.* > 0) try list.append(a, ',');
-                try list.append(a, '"');
-                try list.appendSlice(a, name);
-                try list.append(a, '"');
-                cnt.* += 1;
-            }
-        }.call;
-        if (sm.has_chat) {
-            try add(allocator, &b, &n, "chat");
-            try add(allocator, &b, &n, "tool_use");
-            try add(allocator, &b, &n, "streaming");
-            try add(allocator, &b, &n, "json_schema");
-        }
-        if (sm.has_vision and !strip_vision) try add(allocator, &b, &n, "vision");
-        try b.append(allocator, ']');
-        break :blk try b.toOwnedSlice(allocator);
-    };
-    defer allocator.free(caps_part);
-    const efforts_part = try request_policy.reasoningEffortsJson(allocator, &.{ .model_type = entry.archHint(), .gen_enable_thinking = sm.enable_thinking });
-    defer allocator.free(efforts_part);
-
-    const mods_part: []const u8 = if (strip_vision)
-        ",\"input_modalities\":[\"text\"]"
-    else if (sm.found and sm.has_vision and sm.has_video)
-        ",\"input_modalities\":[\"text\",\"image\",\"video\"]"
-    else if (sm.found and sm.has_vision)
-        ",\"input_modalities\":[\"text\",\"image\"]"
-    else if (sm.found and sm.has_chat)
-        ",\"input_modalities\":[\"text\"]"
-    else
-        "";
-
-    const arch_part: []const u8 = if (entry.archHint().len > 0) blk: {
-        break :blk try std.fmt.allocPrint(allocator, "\"architecture\":{f},", .{json_text.Str{ .s = entry.archHint() }});
-    } else &[_]u8{};
-    defer if (arch_part.len > 0) allocator.free(arch_part);
-
-    // An unloaded model has no side yet: the load decides Sushi Cooler or MLX from its flags and settings.
-    const engine_part = "";
-
-    // Top-level twins of meta.context_length (issue #188): openai-models-list
-    // discovery clients read row-level max_model_len/context_length. Unloaded
-    // stubs advertise the architectural max — the same number meta carries here.
-    const top_ctx_part: []const u8 = if (sm.found) blk: {
-        break :blk try std.fmt.allocPrint(allocator, ",\"context_length\":{d},\"max_model_len\":{d}", .{
-            sm.max_position_embeddings,
-            sm.max_position_embeddings,
-        });
-    } else &[_]u8{};
-    defer if (top_ctx_part.len > 0) allocator.free(top_ctx_part);
-
-    // Dimensions/context/quant/MoE — emitted only when config.json was readable.
-    const dims_part: []const u8 = if (sm.found) blk: {
-        const quantization = try modelQuantizationLabel(allocator, &.{
-            .quant_bits = sm.quant_bits,
-            .expert_layout = if (sm.expert_quant_rate != null) .exl3_k4 else .bf16_fused,
-            .expert_quant_rate = sm.expert_quant_rate orelse .{ .n = 64 },
-            .expert_quant_codebook = sm.expert_quant_codebook,
-            .trunk_quant_rate = sm.trunk_quant_rate,
-        });
-        defer allocator.free(quantization);
-        break :blk try std.fmt.allocPrint(allocator, "\"vocab_size\":{d},\"hidden_size\":{d},\"num_layers\":{d},\"quantization\":{f},\"context_length\":{d},\"model_max_tokens\":{d},\"is_moe\":{s},\"mtp_available\":{s},", .{
-            sm.vocab_size,
-            sm.hidden_size,
-            sm.num_hidden_layers,
-            json_text.Str{ .s = quantization },
-            sm.max_position_embeddings,
-            sm.max_position_embeddings,
-            if (sm.is_moe) "true" else "false",
-            if (sm.has_mtp) "true" else "false",
-        });
-    } else &[_]u8{};
-    defer if (dims_part.len > 0) allocator.free(dims_part);
-
-    return std.fmt.allocPrint(allocator,
-        \\{{"id":{f},"object":"model","created":0,"owned_by":"sushi","loaded":false,"state":"{s}","bytes_resident":0,"bytes_on_disk":{s},"bytes_linked":{d}{s}{s}{s}{s}{s}{s}{s},"meta":{{{s}{s}{s}"bytes_on_disk":{s}}}}}
-    , .{ json_text.Str{ .s = entry.id }, state_str, bytes_on_disk_str, entry.bytes_linked, bytes_total_part, streaming_part, err_part, top_ctx_part, caps_part, efforts_part, mods_part, arch_part, engine_part, dims_part, bytes_on_disk_str });
+    var snap_arena = std.heap.ArenaAllocator.init(allocator);
+    defer snap_arena.deinit();
+    const snap = try ModelRowSnapshot.capture(snap_arena.allocator(), entry);
+    return renderModelSnapshot(allocator, io, &snap, null);
 }
 
 pub fn handleModels(allocator: std.mem.Allocator, stream: *Conn) !void {
-    // Plan 05 Phase E: emit every registry entry (loaded + unloaded), not
-    // just the default model + flat discovery list. Default model is sorted
-    // first so single-model clients reading `data[0]` continue to work.
-    // The mutex is held for the whole render so eviction can't fire under
-    // us; each rendered entry is at most a few hundred bytes. This handler
-    // does NOT route through `scheduler.ensureLoaded` — listing metadata
-    // shouldn't trigger a cold load of the default model.
     const registry = server_state.global_registry orelse {
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
 
-    var entries_buf = std.ArrayList(u8).empty;
-    defer entries_buf.deinit(allocator);
+    var snap_arena = std.heap.ArenaAllocator.init(allocator);
+    defer snap_arena.deinit();
+    const arena = snap_arena.allocator();
 
-    // Collect entries while holding the mutex so iteration is safe.
-    // Sort: default first, then by last_used_ns desc.
-    var ordered = std.ArrayList(*LoadedModel).empty;
-    defer ordered.deinit(allocator);
+    // Snapshot entry metadata in memory under the registry lock, then release before any disk I/O
+    // (`readStubMeta`, `pack_update.rowFragment`, `model-settings.json`) so polls never stall the registry.
+    var snaps = std.ArrayList(ModelRowSnapshot).empty;
+    var has_stub = false;
     {
         registry.mutex.lockUncancelable(stream.io);
         defer registry.mutex.unlock(stream.io);
-        try ordered.ensureTotalCapacity(allocator, registry.entries.count());
+        var ordered = std.ArrayList(*LoadedModel).empty;
+        try ordered.ensureTotalCapacity(arena, registry.entries.count());
         var it = registry.entries.valueIterator();
         while (it.next()) |entry_ptr| ordered.appendAssumeCapacity(entry_ptr.*);
         const default_id = registry.default_id;
@@ -693,12 +766,29 @@ pub fn handleModels(allocator: std.mem.Allocator, stream: *Conn) !void {
         };
         std.sort.pdq(*LoadedModel, ordered.items, default_id, Cmp.lt);
 
+        try snaps.ensureTotalCapacity(arena, ordered.items.len);
         for (ordered.items) |entry| {
-            if (entries_buf.items.len > 0) try entries_buf.append(allocator, ',');
-            const json = try renderModelEntry(allocator, stream.io, entry);
-            defer allocator.free(json);
-            try entries_buf.appendSlice(allocator, json);
+            const snap = try ModelRowSnapshot.capture(arena, entry);
+            if (snap == .stub) has_stub = true;
+            snaps.appendAssumeCapacity(snap);
         }
+    }
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var loaded_settings: ?model_settings.Settings = if (has_stub)
+        model_settings.load(allocator, stream.io, model_settings.defaultPath(&path_buf))
+    else
+        null;
+    defer if (loaded_settings) |*s| s.deinit();
+    const settings_ptr: ?*const model_settings.Settings = if (loaded_settings) |*s| s else null;
+
+    var entries_buf = std.ArrayList(u8).empty;
+    defer entries_buf.deinit(allocator);
+    for (snaps.items) |*snap| {
+        if (entries_buf.items.len > 0) try entries_buf.append(allocator, ',');
+        const json = try renderModelSnapshot(allocator, stream.io, snap, settings_ptr);
+        defer allocator.free(json);
+        try entries_buf.appendSlice(allocator, json);
     }
 
     const body = try std.fmt.allocPrint(allocator,
@@ -719,13 +809,17 @@ pub fn handleModelGet(allocator: std.mem.Allocator, stream: *Conn, raw_id: []con
         @memcpy(id_buf[0..raw_id.len], raw_id);
         break :blk std.Uri.percentDecodeInPlace(id_buf[0..raw_id.len]);
     } else raw_id;
-    var json: ?[]const u8 = null;
+
+    var snap_arena = std.heap.ArenaAllocator.init(allocator);
+    defer snap_arena.deinit();
+    var snap_opt: ?ModelRowSnapshot = null;
     {
         registry.mutex.lockUncancelable(stream.io);
         defer registry.mutex.unlock(stream.io);
-        if (registry.peekLocked(id)) |entry| json = try renderModelEntry(allocator, stream.io, entry);
+        if (registry.peekLocked(id)) |entry| snap_opt = try ModelRowSnapshot.capture(snap_arena.allocator(), entry);
     }
-    if (json) |row| {
+    if (snap_opt) |*snap| {
+        const row = try renderModelSnapshot(allocator, stream.io, snap, null);
         defer allocator.free(row);
         try http_conn.sendResponse(stream, "200 OK", "application/json", row);
         return;
@@ -2437,4 +2531,110 @@ test "models_api: unloaded streaming stub preserves vision when vision_on_stream
     try t.expect(std.mem.indexOf(u8, qwen4_row, "\"streaming_required\":true") != null);
     try t.expect(std.mem.indexOf(u8, qwen4_row, "\"vision\"") == null);
     try t.expect(std.mem.indexOf(u8, qwen4_row, "\"input_modalities\":[\"text\"]") != null);
+}
+
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+test "models_api: GET /v1/models and /v1/models/{id} release registry mutex before disk I/O (M-19)" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "slow-model");
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+    const model_path = try std.fmt.allocPrint(a, "{s}/slow-model", .{root_abs});
+    defer a.free(model_path);
+    const fifo_z = try std.fmt.allocPrintSentinel(a, "{s}/slow-model/config.json", .{root_abs}, 0);
+    defer a.free(fifo_z);
+    try testing.expectEqual(@as(c_int, 0), mkfifo(fifo_z.ptr, 0o600));
+
+    const reg = try model_registry_mod.ModelRegistry.init(a, io, null, 2, 0, 0);
+    defer reg.deinit();
+    const entry = try a.create(LoadedModel);
+    entry.* = .{
+        .allocator = a,
+        .id = try a.dupe(u8, "slow-model"),
+        .path = try a.dupe(u8, model_path),
+        .bytes_on_disk = 1 << 30,
+        .arch_hint = .static("qwen4_exp"),
+        .config = null,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .unloaded,
+        .error_name = null,
+    };
+    try reg.entries.put(entry.id, entry);
+
+    const prev_reg = server_state.global_registry;
+    server_state.global_registry = reg;
+    defer server_state.global_registry = prev_reg;
+
+    const Mode = enum { list, single };
+    inline for ([_]Mode{ .list, .single }) |mode| {
+        var sv: [2]std.posix.fd_t = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.socketpair(1, 1, 0, &sv));
+        defer _ = std.c.close(sv[1]);
+
+        const Worker = struct {
+            alloc: std.mem.Allocator,
+            io: std.Io,
+            fd: std.posix.fd_t,
+            err: ?anyerror = null,
+            fn run(self: *@This()) void {
+                var conn: Conn = undefined;
+                Conn.init(&conn, .{ .socket = .{ .handle = self.fd, .address = .{ .ip4 = .loopback(0) } } }, self.io);
+                const r = switch (mode) {
+                    .list => handleModels(self.alloc, &conn),
+                    .single => handleModelGet(self.alloc, &conn, "slow-model"),
+                };
+                if (r) |_| {} else |e| self.err = e;
+                _ = std.c.close(self.fd);
+            }
+        };
+        var worker: Worker = .{ .alloc = a, .io = io, .fd = sv[0] };
+        const th = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+
+        // Open FIFO write-end non-blocking: succeeds only once `readStubMeta` has entered open(config.json, O_RDONLY).
+        var wfd: c_int = -1;
+        var spins: usize = 0;
+        while (spins < 500) : (spins += 1) {
+            wfd = std.c.open(fifo_z.ptr, .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, @as(std.c.mode_t, 0));
+            if (wfd >= 0) break;
+            std.Io.sleep(io, .fromMilliseconds(5), .real) catch {};
+        }
+        try testing.expect(wfd >= 0);
+
+        // Deterministically while the handler is blocked inside `config.json` disk I/O, the registry mutex MUST be free.
+        const mutex_free_during_io = reg.mutex.tryLock();
+        if (mutex_free_during_io) reg.mutex.unlock(io);
+
+        // Unblock the handler by feeding config.json and closing the FIFO write-end before joining.
+        const cfg = "{\"model_type\":\"qwen4_exp\",\"vocab_size\":100,\"hidden_size\":64,\"num_hidden_layers\":2,\"max_position_embeddings\":4096}";
+        _ = std.c.write(wfd, cfg.ptr, cfg.len);
+        _ = std.c.close(wfd);
+
+        var resp = std.ArrayList(u8).empty;
+        defer resp.deinit(a);
+        var rbuf: [4096]u8 = undefined;
+        while (true) {
+            const n = std.c.read(sv[1], &rbuf, rbuf.len);
+            if (n <= 0) break;
+            try resp.appendSlice(a, rbuf[0..@intCast(n)]);
+        }
+        th.join();
+        try testing.expect(worker.err == null);
+        try testing.expect(std.mem.indexOf(u8, resp.items, "200 OK") != null);
+        try testing.expect(std.mem.indexOf(u8, resp.items, "slow-model") != null);
+        try testing.expect(mutex_free_during_io);
+    }
 }

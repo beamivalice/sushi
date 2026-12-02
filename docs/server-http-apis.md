@@ -975,8 +975,13 @@ catalog, thread) and `src/download_progress.zig` (host tier: names, space, byte 
 - The **Edit chip** after Tools shows only while Tools is on and turns `write_file` and `edit_file` on for that
   chat only. A new chat starts from the server's `--edit` (off unless launched with `--edit on`); the state
   travels with the saved chat and returns to that default when the chat's folder changes.
-- The browser sends definitions, assembles streamed tool calls, executes them through `POST /v1/tools`, and
-  sends results back to the model. Eight tool rounds maximum, then the REPL's nudge (never saved to the chat) and a final request without tools.
+- The browser sends definitions, assembles streamed tool calls, gates each model-requested call behind an explicit
+  approval dialog (**Allow**, **Allow always (session)**, or **Deny**, with **Deny** focused by default; session
+  approval is in-memory only and resets when Tools turns off, the folder changes, or Edit toggles), executes approved
+  calls through `POST /v1/tools`, and sends results (or denial notices) back to the model. Once a local file tool has
+  run in the session, outbound `fetch_url` and `view_image` URLs that can carry data out (matching `repl_tools.urlCarriesData`)
+  always prompt per call without an "Allow always" option, and data-carrying Markdown image previews wait for an explicit
+  click. Eight tool rounds maximum, then the REPL's nudge (never saved to the chat) and a final request without tools.
   Results are collapsible in the transcript. Tool rows show the query, URL or file argument on one line,
   ellipsized to fit with the full label on hover (including saved conversations).
   Stop cancels browser requests and records cancelled results for
@@ -1080,14 +1085,19 @@ catalog, thread) and `src/download_progress.zig` (host tier: names, space, byte 
 - **Web tools reach public hosts only**: http/https, no userinfo, local names refused, EVERY resolved address and the
   connected peer (`getpeername`, defeats DNS rebinding) must classify public (`classifyIp4/6`; mapped, NAT64 and 6to4
   judged by their IPv4); each redirect hop re-checked; no cookies, auth headers or POST.
-- **Once a file tool has run in the session, a `fetch_url` whose URL has a query string or a path over 80 characters asks
-  the user y/N** with the sanitized full URL (`fetchNeedingApproval`; a non-tty stdin answers no): a page-steered model
-  must not carry file content out in a URL.
+- **Once a file tool has run in the session, any outbound `fetch_url` or `view_image` whose URL has a query string,
+  userinfo, suspicious/exfil hostname labels, a path over 40 characters, or short encoded/high-entropy path segments
+  asks the user y/N** with the sanitized full URL (`fetchNeedingApproval`; a non-tty stdin answers no): a page-steered
+  model must not carry file content out in a URL.
 - **Everything the model chose reaches the terminal through `TermFilter`** (trace lines, thought, answer, server
   errors): ESC/CSI/OSC sequences, C0 other than `\n` `\t`, DEL, C1 and invalid UTF-8 are dropped, with state across
   stream deltas, so a tool argument or a fetched page cannot rewrite the trace line.
 - **The prompt reads a tty line with ICANON off** (`repl_input.zig`): a canonical line stops at 1024 bytes on macOS, so a
   pasted stack trace never submitted. Echo, backspace and Ctrl-U are ours; raw mode is held only while a line is read,
   and an `atexit` hook restores the terminal when Ctrl-C ends the process mid-read.
+- **Local REPL auth & streaming**: `sushi run` forwards the server's `--api-key` / `--api-key-env` (or `SUSHI_API_KEY`
+  when connecting without a flag) as `Authorization: Bearer <key>` on its local `/v1/models` and `/v1/chat/completions`
+  requests, so `--api-key-strict` works out of the box. Its SSE line reader grows dynamically up to 16 MiB (surfacing
+  an explicit overflow error past the cap) so large tool calls and replies are never silently dropped at 64 KiB.
 - Every failure is a short tool-result string; results are data, never executed. A DuckDuckGo bot check (HTTP 202,
   `anomaly-modal`) reads as "search unavailable", never as zero results.

@@ -193,27 +193,66 @@ pub fn fetchRemoteConfig(arena: Allocator, io: std.Io, repo: []const u8) ?[]cons
 
 fn getBody(arena: Allocator, io: std.Io, url: []const u8) ?[]const u8 {
     const token = resolveHfToken(arena, io, HfEnv.fromProcess()) catch null;
+    return getBodyWithToken(arena, io, url, token);
+}
+
+fn defaultPortForScheme(scheme: []const u8) ?u16 {
+    if (std.ascii.eqlIgnoreCase(scheme, "https")) return 443;
+    if (std.ascii.eqlIgnoreCase(scheme, "http")) return 80;
+    return null;
+}
+
+fn sameOrigin(a: std.Uri, b: std.Uri) bool {
+    if (!std.ascii.eqlIgnoreCase(a.scheme, b.scheme)) return false;
+    const pa = a.port orelse (defaultPortForScheme(a.scheme) orelse return false);
+    const pb = b.port orelse (defaultPortForScheme(b.scheme) orelse return false);
+    if (pa != pb) return false;
+    var ha_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    var hb_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    const ha = (a.host orelse return false).toRaw(&ha_buf) catch return false;
+    const hb = (b.host orelse return false).toRaw(&hb_buf) catch return false;
+    return std.ascii.eqlIgnoreCase(ha, hb);
+}
+
+fn getBodyWithToken(arena: Allocator, io: std.Io, url: []const u8, token: ?[]const u8) ?[]const u8 {
+    const origin_uri = std.Uri.parse(url) catch return null;
+    if (defaultPortForScheme(origin_uri.scheme) == null) return null;
     const bearer = if (token) |t| std.fmt.allocPrint(arena, "Bearer {s}", .{t}) catch return null else null;
     var client: std.http.Client = .{ .allocator = arena, .io = io };
     defer client.deinit();
-    var req = client.request(.GET, std.Uri.parse(url) catch return null, .{
-        .keep_alive = false,
-        .headers = .{
-            .user_agent = .{ .override = "sushi" },
-            .accept_encoding = .{ .override = "identity" },
-            .authorization = if (bearer) |b| .{ .override = b } else .default,
-        },
-    }) catch return null;
-    defer req.deinit();
-    req.sendBodiless() catch return null;
-    var redirect_buf: [8 * 1024]u8 = undefined;
-    var response = req.receiveHead(&redirect_buf) catch return null;
-    if (response.head.status != .ok) return null;
-    var transfer_buf: [64]u8 = undefined;
-    const reader = response.reader(&transfer_buf);
-    var body = std.ArrayList(u8).empty;
-    reader.appendRemaining(arena, &body, .limited(4 * 1024 * 1024)) catch return null;
-    return body.items;
+    var cur_url: []const u8 = url;
+    var hops: usize = 0;
+    while (true) {
+        const cur_uri = std.Uri.parse(cur_url) catch return null;
+        if (defaultPortForScheme(cur_uri.scheme) == null) return null;
+        const send_auth = bearer != null and sameOrigin(origin_uri, cur_uri);
+        var req = client.request(.GET, cur_uri, .{
+            .keep_alive = false,
+            .redirect_behavior = .unhandled,
+            .headers = .{
+                .user_agent = .{ .override = "sushi" },
+                .accept_encoding = .{ .override = "identity" },
+                .authorization = if (send_auth) .{ .override = bearer.? } else .omit,
+            },
+        }) catch return null;
+        defer req.deinit();
+        req.sendBodiless() catch return null;
+        var head_buf: [8 * 1024]u8 = undefined;
+        var response = req.receiveHead(&head_buf) catch return null;
+        if (response.head.status.class() == .redirect) {
+            if (hops >= 5) return null;
+            const loc = response.head.location orelse return null;
+            cur_url = (@import("repl_tools.zig").resolveUrl(arena, cur_url, loc) catch return null) orelse return null;
+            hops += 1;
+            continue;
+        }
+        if (response.head.status != .ok) return null;
+        var transfer_buf: [64]u8 = undefined;
+        const reader = response.reader(&transfer_buf);
+        var body = std.ArrayList(u8).empty;
+        reader.appendRemaining(arena, &body, .limited(4 * 1024 * 1024)) catch return null;
+        return body.items;
+    }
 }
 
 fn readSmall(arena: Allocator, io: std.Io, dir: []const u8, name: []const u8) ?[]const u8 {
@@ -792,4 +831,89 @@ test "pack update: nextWatchSleepSecs parks when off, caps at 1 h when waiting, 
     try testing.expectEqual(@as(?i64, 0), nextWatchSleepSecs(true, 1000, 1000 + day_s + 1));
     try testing.expectEqual(@as(?i64, 45), nextWatchSleepSecs(true, 1000, 1045));
     try testing.expectEqual(@as(?i64, max_sleep_s), nextWatchSleepSecs(true, 1000, 1000 + day_s));
+}
+
+fn bindLoopbackForTest() !struct { fd: c_int, port: u16 } {
+    const fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+    if (fd < 0) return error.SocketFailed;
+    errdefer _ = std.c.close(fd);
+    var addr: std.c.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    var len: std.c.socklen_t = @sizeOf(@TypeOf(addr));
+    if (std.c.bind(fd, @ptrCast(&addr), len) != 0) return error.BindFailed;
+    if (std.c.listen(fd, 4) != 0) return error.ListenFailed;
+    if (std.c.getsockname(fd, @ptrCast(&addr), &len) != 0) return error.SocknameFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, addr.port) };
+}
+
+test "pack update: cross-origin redirect strips Authorization while same-origin redirect preserves it" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const origin_srv = try bindLoopbackForTest();
+    defer _ = std.c.close(origin_srv.fd);
+    const target_srv = try bindLoopbackForTest();
+    defer _ = std.c.close(target_srv.fd);
+
+    const Capture = struct {
+        fd: c_int,
+        response: []const u8,
+        req_buf: [2048]u8 = undefined,
+        req_len: usize = 0,
+        fn serveOne(self: *@This()) void {
+            const c = std.c.accept(self.fd, null, null);
+            if (c < 0) return;
+            defer _ = std.c.close(c);
+            while (self.req_len < self.req_buf.len) {
+                const n = std.c.read(c, self.req_buf[self.req_len..].ptr, self.req_buf.len - self.req_len);
+                if (n <= 0) break;
+                self.req_len += @intCast(n);
+                if (std.mem.indexOf(u8, self.req_buf[0..self.req_len], "\r\n\r\n") != null) break;
+            }
+            var off: usize = 0;
+            while (off < self.response.len) {
+                const w = std.c.write(c, self.response[off..].ptr, self.response.len - off);
+                if (w <= 0) break;
+                off += @intCast(w);
+            }
+        }
+        fn headers(self: *const @This()) []const u8 {
+            return self.req_buf[0..self.req_len];
+        }
+    };
+
+    // 1. Cross-origin redirect (origin_srv -> target_srv, distinct port = distinct origin) MUST strip Authorization.
+    const redirect_resp = try std.fmt.allocPrint(a, "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{d}/config.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{target_srv.port});
+    defer a.free(redirect_resp);
+    const ok_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 30\r\nConnection: close\r\n\r\n{\"pack_revision\":{\"id\":\"2.0\"}}";
+
+    var cap_origin: Capture = .{ .fd = origin_srv.fd, .response = redirect_resp };
+    var cap_target: Capture = .{ .fd = target_srv.fd, .response = ok_resp };
+    const t1 = try std.Thread.spawn(.{}, Capture.serveOne, .{&cap_origin});
+    const t2 = try std.Thread.spawn(.{}, Capture.serveOne, .{&cap_target});
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const start_url = try std.fmt.allocPrint(arena_state.allocator(), "http://127.0.0.1:{d}/repo/resolve/main/config.json", .{origin_srv.port});
+    const body = getBodyWithToken(arena_state.allocator(), io, start_url, "hf_secret_test_token") orelse return error.TestExpectedBody;
+    t1.join();
+    t2.join();
+
+    try testing.expectEqualStrings("{\"pack_revision\":{\"id\":\"2.0\"}}", body);
+    try testing.expect(std.mem.indexOf(u8, cap_origin.headers(), "Bearer hf_secret_test_token") != null);
+    try testing.expect(std.mem.indexOf(u8, cap_target.headers(), "hf_secret_test_token") == null);
+    try testing.expect(@import("http_head.zig").value(cap_target.headers(), "authorization") == null);
+
+    // 2. Same-origin relative redirect MUST still carry Authorization.
+    const same_redir = "HTTP/1.1 302 Found\r\nLocation: /final/config.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    var cap_hop1: Capture = .{ .fd = origin_srv.fd, .response = same_redir };
+    var cap_hop2: Capture = .{ .fd = origin_srv.fd, .response = ok_resp };
+    const t3 = try std.Thread.spawn(.{}, struct {
+        fn run(h1: *Capture, h2: *Capture) void {
+            h1.serveOne();
+            h2.serveOne();
+        }
+    }.run, .{ &cap_hop1, &cap_hop2 });
+    const same_body = getBodyWithToken(arena_state.allocator(), io, start_url, "hf_secret_test_token") orelse return error.TestExpectedBody;
+    t3.join();
+    try testing.expectEqualStrings("{\"pack_revision\":{\"id\":\"2.0\"}}", same_body);
+    try testing.expect(std.mem.indexOf(u8, cap_hop2.headers(), "Bearer hf_secret_test_token") != null);
 }

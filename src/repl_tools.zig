@@ -1010,26 +1010,116 @@ pub fn sanitizeForTerminal(allocator: std.mem.Allocator, bytes: []const u8) ![]u
     return out.toOwnedSlice();
 }
 
-/// Longest URL path a `fetch_url` may carry without asking, once file content is in the session.
-pub const max_quiet_path = 80;
+/// Longest URL path an outbound tool may carry without asking, once file content is in the session.
+pub const max_quiet_path = 40;
 
-/// Whether a URL can carry data to its host: a query string or a long path.
+/// Whether `src` is an outbound URL rather than a local filesystem path (shared by `viewImage` and the exfil gate).
+pub fn isOutboundUrl(src: []const u8) bool {
+    return hasHttpScheme(src) or std.mem.indexOf(u8, src, "://") != null;
+}
+
+fn isIpv4Literal(host: []const u8) bool {
+    var dots: usize = 0;
+    var saw_digit = false;
+    for (host) |c| {
+        if (c == '.') {
+            if (!saw_digit) return false;
+            dots += 1;
+            saw_digit = false;
+        } else if (std.ascii.isDigit(c)) {
+            saw_digit = true;
+        } else return false;
+    }
+    return dots == 3 and saw_digit;
+}
+
+fn hostCarriesData(authority: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, authority, '@') != null) return true;
+    const host_raw = if (authority.len > 0 and authority[0] == '[')
+        authority[1 .. std.mem.indexOfScalar(u8, authority, ']') orelse authority.len]
+    else
+        authority[0 .. std.mem.indexOfScalar(u8, authority, ':') orelse authority.len];
+    const host = std.mem.trimEnd(u8, host_raw, ".");
+    if (host.len == 0 or std.mem.indexOfScalar(u8, host, ':') != null or isIpv4Literal(host)) return false;
+
+    var count: usize = 0;
+    var it_count = std.mem.tokenizeScalar(u8, host, '.');
+    while (it_count.next()) |_| count += 1;
+    if (count > 3) return true;
+
+    var idx: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, host, '.');
+    while (it.next()) |label| : (idx += 1) {
+        if (label.len > 20) return true;
+        // Non-apex subdomain labels: flag long or digit/underscore-bearing labels used for DNS exfiltration.
+        if (idx + 2 < count) {
+            if (label.len > 10) return true;
+            for (label) |c| if (std.ascii.isDigit(c) or c == '_') return true;
+        }
+    }
+    return false;
+}
+
+fn pathSegmentCarriesData(seg: []const u8) bool {
+    if (seg.len < 12) return false;
+    var has_digit = false;
+    var has_lower = false;
+    var has_upper = false;
+    var seen: [256]bool = @splat(false);
+    var distinct: usize = 0;
+    for (seg) |c| {
+        if (std.ascii.isDigit(c)) has_digit = true;
+        if (std.ascii.isLower(c)) has_lower = true;
+        if (std.ascii.isUpper(c)) has_upper = true;
+        if (!seen[c]) {
+            seen[c] = true;
+            distinct += 1;
+        }
+    }
+    return (has_digit and (has_lower or has_upper) and distinct >= 4) or (has_digit and has_lower and has_upper);
+}
+
+/// Whether a URL can carry data to its host: a query string, userinfo, deep/encoded hostname labels,
+/// percent-encoded/structured/high-entropy short paths, or a path longer than `max_quiet_path`.
 pub fn urlCarriesData(url: []const u8) bool {
     const sent = url[0 .. std.mem.indexOfScalar(u8, url, '#') orelse url.len];
     if (std.mem.indexOfScalar(u8, sent, '?') != null) return true;
     const rest = if (std.mem.indexOf(u8, sent, "://")) |i| sent[i + 3 ..] else sent;
-    const path = rest[std.mem.indexOfScalar(u8, rest, '/') orelse return false ..];
-    return path.len > max_quiet_path;
+    const slash = std.mem.indexOfScalar(u8, rest, '/');
+    const authority = rest[0 .. slash orelse rest.len];
+    if (hostCarriesData(authority)) return true;
+    const path = rest[slash orelse return false ..];
+    if (path.len > max_quiet_path) return true;
+    for (path) |c| if (c == '%' or c == '=' or c == ';' or c == ',') return true;
+    var seg_count: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        seg_count += 1;
+        if (seg_count > 3) return true;
+        if (pathSegmentCarriesData(seg)) return true;
+    }
+    return false;
+}
+
+/// The outbound URL requested by `name` (either `fetch_url` or an HTTP/scheme `view_image`), or null.
+fn outboundToolUrl(name: []const u8, args: std.json.Value) ?[]const u8 {
+    if (std.mem.eql(u8, name, "fetch_url")) return stringArg(args, "url");
+    if (std.mem.eql(u8, name, "view_image")) {
+        const src = stringArg(args, "path_or_url") orelse return null;
+        return if (isOutboundUrl(src)) src else null;
+    }
+    return null;
 }
 
 /// The URL (sanitized, owned) the user must approve before `name` runs, or null when the call needs no asking:
-/// a `fetch_url` that `urlCarriesData`, after a file tool has returned content in this session.
+/// any outbound `fetch_url` or `view_image` that `urlCarriesData`, after a file tool has returned content in this session.
 pub fn fetchNeedingApproval(allocator: std.mem.Allocator, name: []const u8, args_json: []const u8, file_content_seen: bool) !?[]u8 {
-    if (!file_content_seen or !std.mem.eql(u8, name, "fetch_url")) return null;
+    if (!file_content_seen) return null;
+    if (!std.mem.eql(u8, name, "fetch_url") and !std.mem.eql(u8, name, "view_image")) return null;
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, args_json, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
-    const url = stringArg(parsed.value, "url") orelse return null;
+    const url = outboundToolUrl(name, parsed.value) orelse return null;
     if (!urlCarriesData(url)) return null;
     return try sanitizeForTerminal(allocator, url);
 }
@@ -1569,7 +1659,7 @@ pub fn loadUserImage(allocator: std.mem.Allocator, io: std.Io, root: []const u8,
 fn viewImage(ctx: Context, src: []const u8) !Output {
     const a = ctx.allocator;
     if (!ctx.vision) return textOut(a, "error: this model cannot see images", .{});
-    if (hasHttpScheme(src) or std.mem.indexOf(u8, src, "://") != null) {
+    if (isOutboundUrl(src)) {
         const got = try webGet(ctx, src, max_image_bytes);
         const page = switch (got) {
             .fail => |f| return .{ .text = f },
@@ -2559,4 +2649,38 @@ test "repl tools: fetch_url asks first when file content is in the session and t
     try testing.expect(try fetchNeedingApproval(allocator, "web_search", "{\"query\":\"a?b\"}", true) == null);
     try testing.expect(try fetchNeedingApproval(allocator, "fetch_url", "not json", true) == null);
     try testing.expect(isFileTool("read_file") and isFileTool("search_files") and !isFileTool("fetch_url"));
+}
+
+test "repl tools: view_image and fetch_url share one tightened outbound-URL exfiltration gate" {
+    const allocator = testing.allocator;
+    // Local image paths do not trigger outbound approval.
+    try testing.expect(try fetchNeedingApproval(allocator, "view_image", "{\"path_or_url\":\"diagram.png\"}", true) == null);
+    try testing.expect(try fetchNeedingApproval(allocator, "view_image", "{\"path_or_url\":\"https://evil.test/img.png?secret=1\"}", false) == null);
+    // Outbound view_image URLs carrying data MUST require approval once file content is in the session.
+    const img_query = (try fetchNeedingApproval(allocator, "view_image", "{\"path_or_url\":\"https://evil.test/img.png?secret=1\\u001b[2K\"}", true)) orelse return error.TestExpectedApproval;
+    defer allocator.free(img_query);
+    try testing.expectEqualStrings("https://evil.test/img.png?secret=1", img_query);
+    // Subdomain / DNS label exfiltration, percent-encoded short paths, and encoded token segments are caught for both tools.
+    for ([_][]const u8{
+        "https://leakedsecret.evil.test/a.png",
+        "https://a.b.evil.test/a.png",
+        "https://s1.evil.test/a.png",
+        "https://secret@evil.test/a.png",
+        "https://evil.test/sec%20ret",
+        "https://evil.test/k=secret",
+        "https://evil.test/c2VjcmV0MTIzNA.png",
+        "https://evil.test/a/b/c/d.png",
+    }) |u| {
+        try testing.expect(urlCarriesData(u));
+        const fetch_args = try std.fmt.allocPrint(allocator, "{{\"url\":\"{s}\"}}", .{u});
+        defer allocator.free(fetch_args);
+        const f_hit = (try fetchNeedingApproval(allocator, "fetch_url", fetch_args, true)) orelse return error.TestExpectedApproval;
+        allocator.free(f_hit);
+        const img_args = try std.fmt.allocPrint(allocator, "{{\"path_or_url\":\"{s}\"}}", .{u});
+        defer allocator.free(img_args);
+        const i_hit = (try fetchNeedingApproval(allocator, "view_image", img_args, true)) orelse return error.TestExpectedApproval;
+        allocator.free(i_hit);
+    }
+    // Benign public image URL stays quiet.
+    try testing.expect(try fetchNeedingApproval(allocator, "view_image", "{\"path_or_url\":\"https://example.com/photo.png\"}", true) == null);
 }

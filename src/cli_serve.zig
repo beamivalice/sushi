@@ -344,7 +344,9 @@ pub fn prepareServeEnv(
     // before discovery, so streamed tokens aren't interleaved with [info]
     // lines.)
     if (repl_after_serve.* and launch.serve_mode) {
-        const t = std.Thread.spawn(.{}, replThreadMain, .{ allocator, io, launch.port, launch.run_opts }) catch |err| blk: {
+        var repl_opts = launch.run_opts;
+        repl_opts.api_key = server_state.g_api_key;
+        const t = std.Thread.spawn(.{}, replThreadMain, .{ allocator, io, launch.port, repl_opts }) catch |err| blk: {
             log.warn("could not start chat REPL: {s}\n", .{@errorName(err)});
             break :blk null;
         };

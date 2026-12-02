@@ -154,10 +154,25 @@ pub fn loadPrompts(allocator: std.mem.Allocator, io: std.Io, path: []const u8, l
                 if (limit > 0 and items.items.len >= limit) break;
                 const text_path = try std.fmt.allocPrint(allocator, "{s}/{s}/prompt.txt", .{ path, fp.dir });
                 defer allocator.free(text_path);
-                const text = try std.Io.Dir.cwd().readFileAlloc(io, text_path, allocator, .limited(MAX_PROMPT_BYTES));
+                const text = std.Io.Dir.cwd().readFileAlloc(io, text_path, allocator, .limited(MAX_PROMPT_BYTES)) catch |err| switch (err) {
+                    error.FileNotFound => try allocator.dupe(u8, ""),
+                    else => return err,
+                };
                 errdefer allocator.free(text);
-                try items.ensureUnusedCapacity(allocator, 1);
-                items.appendAssumeCapacity(.{ .id = try allocator.dupe(u8, fp.id), .text = text });
+                // Ids-based fixtures (e.g. 8-category token-window sets) store empty prompt.txt and keep exact
+                // token ids in prompt_tokens.txt; preserve them instead of silently capturing on an empty prompt.
+                const ids: ?[]u32 = if (text.len == 0) blk: {
+                    const tokens_path = try std.fmt.allocPrint(allocator, "{s}/{s}/prompt_tokens.txt", .{ path, fp.dir });
+                    defer allocator.free(tokens_path);
+                    const loaded = try readIdList(allocator, io, tokens_path);
+                    errdefer allocator.free(loaded);
+                    if (loaded.len == 0) return error.EmptyFixturePrompt;
+                    break :blk loaded;
+                } else null;
+                errdefer if (ids) |i| allocator.free(i);
+                const id = try allocator.dupe(u8, fp.id);
+                errdefer allocator.free(id);
+                try items.append(allocator, .{ .id = id, .text = text, .ids = ids });
             }
         },
         .text_dir => {
@@ -1345,4 +1360,64 @@ test "kld fixture: the RoPE a teacher ran under is stamped in baseline.json and 
     try testing.expectEqualStrings("yarn x2 over 262144, window 524288 [override: yarn_factor]", yarn.text(&buf));
     const native: Rope = .{ .yarn = false, .factor = 1, .original = 262144, .window = 262144 };
     try testing.expectEqualStrings("native, window 262144", native.text(&buf));
+}
+
+test "kld fixture: loadPrompts preserves non-empty prompt_ids from an ids-based fixture (M-72)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    var w0 = try PromptWriter.begin(allocator, io, root, 0, "cat_code_00");
+    defer w0.deinit();
+    try w0.appendRow(&.{ 0.1, 2.0, -0.5, 0.0 }, 1);
+    const r0 = try w0.finish("", "decoded code prompt", &.{ 101, 202, 303 }, &.{1});
+    defer r0.deinit(allocator);
+
+    var w1 = try PromptWriter.begin(allocator, io, root, 1, "text_prompt_01");
+    defer w1.deinit();
+    try w1.appendRow(&.{ 0.1, 2.0, -0.5, 0.0 }, 1);
+    const r1 = try w1.finish("Write a poem.", "rendered poem", &.{ 7, 8 }, &.{1});
+    defer r1.deinit(allocator);
+
+    const meta: BaselineMeta = .{
+        .label = "t",
+        .model = "m",
+        .run = "t",
+        .kv_cache_format = "bf16",
+        .inference_profile = "greedy",
+        .prompt_set = "8cat",
+        .ssd_budget_gb = 0,
+        .tokens_per_prompt = 1,
+        .top_k = 1,
+        .elapsed_secs = 0,
+    };
+    try writeBaseline(allocator, io, root, meta, &.{ r0, r1 });
+
+    var loaded = try loadPrompts(allocator, io, root, 0);
+    defer loaded.deinit();
+    try testing.expectEqual(@as(usize, 2), loaded.items.len);
+    // ids-based fixture entry: prompt.txt is empty -> MUST preserve non-empty prompt_tokens.txt ids.
+    try testing.expectEqualStrings("cat_code_00", loaded.items[0].id);
+    try testing.expect(loaded.items[0].ids != null);
+    try testing.expectEqualSlices(u32, &.{ 101, 202, 303 }, loaded.items[0].ids.?);
+    // text-based fixture entry: keeps its text and leaves ids null so another tokenizer re-encodes text.
+    try testing.expectEqualStrings("text_prompt_01", loaded.items[1].id);
+    try testing.expectEqualStrings("Write a poem.", loaded.items[1].text);
+    try testing.expect(loaded.items[1].ids == null);
+
+    // An ids-based fixture with empty prompt.txt AND empty prompt_tokens.txt must fail explicitly.
+    var bad_tmp = testing.tmpDir(.{});
+    defer bad_tmp.cleanup();
+    var bad_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const bad_root = bad_buf[0..try bad_tmp.dir.realPath(io, &bad_buf)];
+    var wb = try PromptWriter.begin(allocator, io, bad_root, 0, "empty_both");
+    defer wb.deinit();
+    try wb.appendRow(&.{ 0.1, 2.0 }, 1);
+    const rb = try wb.finish("", "", &.{}, &.{1});
+    defer rb.deinit(allocator);
+    try writeBaseline(allocator, io, bad_root, meta, &.{rb});
+    try testing.expectError(error.EmptyFixturePrompt, loadPrompts(allocator, io, bad_root, 0));
 }

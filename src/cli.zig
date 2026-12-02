@@ -1415,11 +1415,29 @@ pub const ReplOptions = struct {
     /// `write_file` and `edit_file` inside the tools' folder; off unless asked for, and only ever
     /// offered together with `tools`.
     edit: bool = false,
+    /// API key forwarded as `Authorization: Bearer` on local REPL requests (`--api-key` / `--api-key-env` / `SUSHI_API_KEY`).
+    api_key: ?[]const u8 = null,
 
     pub fn toolsJson(o: ReplOptions, vision: bool) ?[]const u8 {
         return if (o.tools) repl_tools.definitionsJson(vision, o.edit) else null;
     }
 };
+
+fn nonEmpty(s: ?[]const u8) ?[]const u8 {
+    const v = s orelse return null;
+    return if (v.len > 0) v else null;
+}
+
+fn resolveReplApiKeyWithEnv(explicit: ?[]const u8, global_key: ?[]const u8, env_key: ?[]const u8) ?[]const u8 {
+    return nonEmpty(explicit) orelse nonEmpty(global_key) orelse nonEmpty(env_key);
+}
+
+/// Resolves the API key for local `sushi run` / REPL HTTP requests: explicit option, else server launch
+/// `--api-key`/`--api-key-env`, else `SUSHI_API_KEY` environment variable.
+pub fn resolveReplApiKey(explicit: ?[]const u8) ?[]const u8 {
+    const env_val: ?[]const u8 = if (std.c.getenv("SUSHI_API_KEY")) |v| std.mem.span(v) else null;
+    return resolveReplApiKeyWithEnv(explicit, @import("server_state.zig").g_api_key, env_val);
+}
 
 /// The one switch for the prompt-lookup drafts in MTP rounds and GLM DFlash2; `--no-mtp` is a separate flag and never implies it.
 pub fn isNoMtpLookupFlag(arg: []const u8) bool {
@@ -1956,14 +1974,11 @@ pub fn runRepl(allocator: std.mem.Allocator, io: std.Io, port: u16, launch: Repl
     var stdout_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const w = &stdout_w.interface;
 
+    const api_key = resolveReplApiKey(opts.api_key);
+
     const models_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/v1/models", .{port});
     defer allocator.free(models_url);
-    var models_body: std.Io.Writer.Allocating = .init(allocator);
-    defer models_body.deinit();
-    const models_info: ?ModelEfforts = if (client.fetch(.{ .location = .{ .url = models_url }, .keep_alive = false, .response_writer = &models_body.writer })) |_|
-        parseModelEfforts(allocator, models_body.written()) catch null
-    else |_|
-        null;
+    const models_info: ?ModelEfforts = fetchReplModels(allocator, io, models_url, api_key);
     defer if (models_info) |m| m.deinit(allocator);
     const accepted: []const effort_mod.Effort = if (models_info) |m| m.efforts else &.{};
     const arms: []const effort_mod.EffortArm = if (models_info) |m| m.arms.slice() else &.{};
@@ -2000,6 +2015,7 @@ pub fn runRepl(allocator: std.mem.Allocator, io: std.Io, port: u16, launch: Repl
         .allocator = allocator,
         .io = io,
         .url = chat_url,
+        .api_key = api_key,
         .w = w,
         .input = &input,
         .tools = .{ .allocator = allocator, .io = io, .root = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator), .vision = vision, .writable = opts.tools and opts.edit },
@@ -2197,24 +2213,65 @@ fn attachImage(allocator: std.mem.Allocator, w: *std.Io.Writer, tools: repl_tool
     try w.print("attached {s}; it goes with your next message\n", .{path});
 }
 
+/// Upper bound on a single SSE line in terminal chat / one-shot prompt (16 MiB).
+pub const max_sse_line_bytes: usize = 16 * 1024 * 1024;
+
+/// Reads one `\n`-delimited SSE line into a reusable growing buffer, returning null on clean EOF.
+/// Surfaces `error.SseLineTooLong` when a line exceeds `max_bytes` instead of silently truncating or dropping.
+fn readSseLine(r: *std.Io.Reader, line_buf: *std.Io.Writer.Allocating, max_bytes: usize) !?[]const u8 {
+    line_buf.clearRetainingCapacity();
+    const limit = std.Io.Limit.limited(std.math.add(usize, max_bytes, 1) catch std.math.maxInt(usize));
+    const n = r.streamDelimiterLimit(&line_buf.writer, '\n', limit) catch |err| switch (err) {
+        error.StreamTooLong => return error.SseLineTooLong,
+        else => |e| return e,
+    };
+    const next = r.peekByte() catch |err| switch (err) {
+        error.EndOfStream => return if (n == 0) null else line_buf.written(),
+        else => |e| return e,
+    };
+    if (next == '\n') r.toss(1);
+    return line_buf.written();
+}
+
+fn fetchReplModels(allocator: std.mem.Allocator, io: std.Io, models_url: []const u8, api_key: ?[]const u8) ?ModelEfforts {
+    var client: std.http.Client = .{ .allocator = allocator, .io = io };
+    defer client.deinit();
+    const auth = if (api_key) |k| std.fmt.allocPrint(allocator, "Bearer {s}", .{k}) catch return null else null;
+    defer if (auth) |v| allocator.free(v);
+    var models_body: std.Io.Writer.Allocating = .init(allocator);
+    defer models_body.deinit();
+    const res = client.fetch(.{
+        .location = .{ .url = models_url },
+        .keep_alive = false,
+        .redirect_behavior = .unhandled,
+        .headers = .{
+            .authorization = if (auth) |v| .{ .override = v } else .omit,
+        },
+        .response_writer = &models_body.writer,
+    }) catch return null;
+    if (res.status != .ok) return null;
+    return parseModelEfforts(allocator, models_body.written()) catch null;
+}
+
 /// The live `TurnDriver`: streams from the in-process server and prints one
 /// dim line per tool call.
 const ReplDriver = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     url: []const u8,
+    api_key: ?[]const u8 = null,
     w: *std.Io.Writer,
     input: *repl_input.Input,
     tools: repl_tools.Context,
     requests: usize = 0,
-    /// Set once a file tool has run: from then on a `fetch_url` that can carry data out needs the user's yes.
+    /// Set once a file tool has run: from then on an outbound URL that can carry data out needs the user's yes.
     file_content_seen: bool = false,
 
     fn complete(ptr: *anyopaque, body: []const u8) anyerror!Reply {
         const d: *ReplDriver = @ptrCast(@alignCast(ptr));
         if (d.requests > 0) try d.w.writeAll("\n");
         d.requests += 1;
-        return streamOneTurn(d.allocator, d.io, d.url, body, d.w);
+        return streamOneTurnWithKey(d.allocator, d.io, d.url, body, d.api_key, d.w);
     }
 
     fn runTool(ptr: *anyopaque, name: []const u8, args_json: []const u8) anyerror!repl_tools.Output {
@@ -2242,6 +2299,12 @@ const ReplDriver = struct {
 /// POST the body, stream SSE, print content deltas as they arrive.
 /// Returns the full assistant reply and its tool calls (owned).
 fn streamOneTurn(allocator: std.mem.Allocator, io: std.Io, url: []const u8, body: []const u8, w: *std.Io.Writer) !Reply {
+    return streamOneTurnWithKey(allocator, io, url, body, resolveReplApiKey(null), w);
+}
+
+fn streamOneTurnWithKey(allocator: std.mem.Allocator, io: std.Io, url: []const u8, body: []const u8, api_key: ?[]const u8, w: *std.Io.Writer) !Reply {
+    const auth = if (api_key) |k| try std.fmt.allocPrint(allocator, "Bearer {s}", .{k}) else null;
+    defer if (auth) |v| allocator.free(v);
     var client: std.http.Client = .{ .allocator = allocator, .io = io };
     defer client.deinit();
     var req = try client.request(.POST, try std.Uri.parse(url), .{
@@ -2250,6 +2313,7 @@ fn streamOneTurn(allocator: std.mem.Allocator, io: std.Io, url: []const u8, body
         .headers = .{
             .content_type = .{ .override = "application/json" },
             .accept_encoding = .{ .override = "identity" },
+            .authorization = if (auth) |v| .{ .override = v } else .omit,
         },
     });
     defer req.deinit();
@@ -2260,6 +2324,7 @@ fn streamOneTurn(allocator: std.mem.Allocator, io: std.Io, url: []const u8, body
     try req.connection.?.flush();
     var head_buffer: [8192]u8 = undefined;
     var response = try req.receiveHead(&head_buffer);
+    if (response.head.status == .ok) try writeResponseEffortNotice(w, response.head);
     var out_buf: [64 * 1024]u8 = undefined;
     const r = response.reader(&out_buf);
     if (response.head.status != .ok) {
@@ -2272,8 +2337,10 @@ fn streamOneTurn(allocator: std.mem.Allocator, io: std.Io, url: []const u8, body
         try w.flush();
         return error.ReplHttpStatus;
     }
-    try writeResponseEffortNotice(w, response.head);
+    return readReplStreamWithLimit(allocator, r, w, max_sse_line_bytes);
+}
 
+fn readReplStreamWithLimit(allocator: std.mem.Allocator, r: *std.Io.Reader, w: *std.Io.Writer, max_line_bytes: usize) !Reply {
     var full = std.ArrayList(u8).empty;
     errdefer full.deinit(allocator);
     var calls = std.ArrayList(ToolCall).empty;
@@ -2288,9 +2355,10 @@ fn streamOneTurn(allocator: std.mem.Allocator, io: std.Io, url: []const u8, body
     // The model's text reaches the terminal only through these: a page it read can steer what it emits.
     var thought_filter: repl_tools.TermFilter = .{};
     var answer_filter: repl_tools.TermFilter = .{};
+    var line_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer line_buf.deinit();
 
-    while (true) {
-        const line = r.takeDelimiter('\n') catch break orelse break;
+    while (try readSseLine(r, &line_buf, max_line_bytes)) |line| {
         if (line.len == 0) continue;
         const delta = parseReplLine(allocator, line) orelse continue;
         defer delta.deinit(allocator);
@@ -3354,6 +3422,9 @@ pub fn runPrompt(allocator: std.mem.Allocator, io: std.Io, port: u16, body: []co
     try req.connection.?.flush();
     var head_buffer: [8192]u8 = undefined;
     var response = try req.receiveHead(&head_buffer);
+    var out_buf: [16 * 1024]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &out_buf);
+    if (response.head.status == .ok) try writeResponseEffortNotice(&stdout.interface, response.head);
     var read_buffer: [64 * 1024]u8 = undefined;
     const r = response.reader(&read_buffer);
     if (response.head.status != .ok) {
@@ -3363,9 +3434,6 @@ pub fn runPrompt(allocator: std.mem.Allocator, io: std.Io, port: u16, body: []co
         return error.PromptHttpStatus;
     }
 
-    var out_buf: [16 * 1024]u8 = undefined;
-    var stdout = std.Io.File.stdout().writerStreaming(io, &out_buf);
-    try writeResponseEffortNotice(&stdout.interface, response.head);
     var buffered: std.Io.Writer.Allocating = .init(allocator);
     defer buffered.deinit();
     const target = if (stream) &stdout.interface else &buffered.writer;
@@ -3376,7 +3444,9 @@ pub fn runPrompt(allocator: std.mem.Allocator, io: std.Io, port: u16, body: []co
 
 fn readPromptStream(allocator: std.mem.Allocator, r: *std.Io.Reader, w: *std.Io.Writer) !void {
     var in_thought = false;
-    while (try r.takeDelimiter('\n')) |line| {
+    var line_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer line_buf.deinit();
+    while (try readSseLine(r, &line_buf, max_sse_line_bytes)) |line| {
         const delta = parseReplLine(allocator, line) orelse continue;
         defer delta.deinit(allocator);
         if (delta.err) |e| {
@@ -4016,4 +4086,184 @@ test "cli: ensureModelAvailable resolves models in HF_HUB_CACHE without pulling 
     const via_settings = try ensureModelAvailableWithOptions(testing.allocator, io, "mlx-community/Cached-Test", .{});
     defer testing.allocator.free(via_settings);
     try testing.expectEqualStrings(via_flag, via_settings);
+}
+
+fn bindLoopbackForReplTest() !struct { fd: c_int, port: u16 } {
+    const fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+    if (fd < 0) return error.SocketFailed;
+    errdefer _ = std.c.close(fd);
+    var addr: std.c.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    var len: std.c.socklen_t = @sizeOf(@TypeOf(addr));
+    if (std.c.bind(fd, @ptrCast(&addr), len) != 0) return error.BindFailed;
+    if (std.c.listen(fd, 4) != 0) return error.ListenFailed;
+    if (std.c.getsockname(fd, @ptrCast(&addr), &len) != 0) return error.SocknameFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, addr.port) };
+}
+
+test "cli: REPL sends Authorization Bearer key to strict local server (L-49)" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const srv = try bindLoopbackForReplTest();
+    defer _ = std.c.close(srv.fd);
+
+    const old_key = @import("server_state.zig").g_api_key;
+    defer @import("server_state.zig").g_api_key = old_key;
+    @import("server_state.zig").g_api_key = "strict-test-key";
+
+    const Handler = struct {
+        fd: c_int,
+        saw_auth: bool = false,
+        fn run(self: *@This()) void {
+            const c = std.c.accept(self.fd, null, null);
+            if (c < 0) return;
+            defer _ = std.c.close(c);
+            var buf: [4096]u8 = undefined;
+            var total: usize = 0;
+            while (total < buf.len) {
+                const n = std.c.read(c, buf[total..].ptr, buf.len - total);
+                if (n <= 0) break;
+                total += @intCast(n);
+                if (std.mem.indexOf(u8, buf[0..total], "\r\n\r\n") != null) break;
+            }
+            const req = buf[0..total];
+            self.saw_auth = std.mem.indexOf(u8, req, "Bearer strict-test-key") != null;
+            const resp = if (self.saw_auth)
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n"
+            else
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 26\r\nConnection: close\r\n\r\n{\"error\":\"missing api key\"}";
+            var off: usize = 0;
+            while (off < resp.len) {
+                const w = std.c.write(c, resp[off..].ptr, resp.len - off);
+                if (w <= 0) break;
+                off += @intCast(w);
+            }
+        }
+    };
+    var handler: Handler = .{ .fd = srv.fd };
+    const th = try std.Thread.spawn(.{}, Handler.run, .{&handler});
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1/chat/completions", .{srv.port});
+    defer a.free(url);
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    const reply = try streamOneTurn(a, io, url, "{\"messages\":[]}", &out.writer);
+    defer reply.deinit(a);
+    th.join();
+
+    try testing.expect(handler.saw_auth);
+    try testing.expectEqualStrings("hi", reply.content);
+
+    // Also verify /v1/models fetch forwards Authorization: Bearer and SUSHI_API_KEY precedence.
+    try testing.expectEqualStrings("exp", resolveReplApiKeyWithEnv("exp", "glob", "env").?);
+    try testing.expectEqualStrings("glob", resolveReplApiKeyWithEnv(null, "glob", "env").?);
+    try testing.expectEqualStrings("env", resolveReplApiKeyWithEnv("", null, "env").?);
+    try testing.expect(resolveReplApiKeyWithEnv("", "", "") == null);
+
+    const ModelsHandler = struct {
+        fd: c_int,
+        saw_auth: bool = false,
+        fn run(self: *@This()) void {
+            const c = std.c.accept(self.fd, null, null);
+            if (c < 0) return;
+            defer _ = std.c.close(c);
+            var buf: [4096]u8 = undefined;
+            var total: usize = 0;
+            while (total < buf.len) {
+                const n = std.c.read(c, buf[total..].ptr, buf.len - total);
+                if (n <= 0) break;
+                total += @intCast(n);
+                if (std.mem.indexOf(u8, buf[0..total], "\r\n\r\n") != null) break;
+            }
+            self.saw_auth = std.mem.indexOf(u8, buf[0..total], "Bearer env-strict-key") != null;
+            const body = "{\"data\":[{\"id\":\"m1\",\"capabilities\":[\"vision\"]}]}";
+            const resp = if (self.saw_auth)
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 49\r\nConnection: close\r\n\r\n" ++ body
+            else
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            var off: usize = 0;
+            while (off < resp.len) {
+                const w = std.c.write(c, resp[off..].ptr, resp.len - off);
+                if (w <= 0) break;
+                off += @intCast(w);
+            }
+        }
+    };
+    @import("server_state.zig").g_api_key = null;
+    const old_env_z: ?[:0]u8 = if (std.c.getenv("SUSHI_API_KEY")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer {
+        if (old_env_z) |z| {
+            _ = setenv("SUSHI_API_KEY", z.ptr, 1);
+            a.free(z);
+        } else _ = unsetenv("SUSHI_API_KEY");
+    }
+    _ = setenv("SUSHI_API_KEY", "env-strict-key", 1);
+
+    var mh: ModelsHandler = .{ .fd = srv.fd };
+    const mth = try std.Thread.spawn(.{}, ModelsHandler.run, .{&mh});
+    const models_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1/models", .{srv.port});
+    defer a.free(models_url);
+    const info = fetchReplModels(a, io, models_url, resolveReplApiKey(null)) orelse return error.TestExpectedModels;
+    defer info.deinit(a);
+    mth.join();
+    try testing.expect(mh.saw_auth);
+    try testing.expectEqualStrings("m1", info.id);
+    try testing.expect(info.vision);
+}
+
+test "cli: REPL preserves >128 KiB SSE tool-call lines instead of silently dropping at 64 KiB (L-57)" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const srv = try bindLoopbackForReplTest();
+    defer _ = std.c.close(srv.fd);
+
+    const payload_len: usize = 140 * 1024;
+    const big_payload = try a.alloc(u8, payload_len);
+    defer a.free(big_payload);
+    @memset(big_payload, 'x');
+    const sse_resp = try std.fmt.allocPrint(
+        a,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" ++
+            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_big\",\"function\":{{\"name\":\"write_file\",\"arguments\":\"{{\\\"path\\\":\\\"big.txt\\\",\\\"content\\\":\\\"{s}\\\"}}\"}}}}]}}}}]}}\n\n" ++
+            "data: [DONE]\n\n",
+        .{big_payload},
+    );
+    defer a.free(sse_resp);
+
+    const Handler = struct {
+        fd: c_int,
+        resp: []const u8,
+        fn run(self: *const @This()) void {
+            const c = std.c.accept(self.fd, null, null);
+            if (c < 0) return;
+            defer _ = std.c.close(c);
+            var req_buf: [2048]u8 = undefined;
+            _ = std.c.read(c, &req_buf, req_buf.len);
+            var off: usize = 0;
+            while (off < self.resp.len) {
+                const w = std.c.write(c, self.resp[off..].ptr, self.resp.len - off);
+                if (w <= 0) break;
+                off += @intCast(w);
+            }
+        }
+    };
+    const handler: Handler = .{ .fd = srv.fd, .resp = sse_resp };
+    const th = try std.Thread.spawn(.{}, Handler.run, .{&handler});
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1/chat/completions", .{srv.port});
+    defer a.free(url);
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    const reply = try streamOneTurn(a, io, url, "{\"messages\":[]}", &out.writer);
+    defer reply.deinit(a);
+    th.join();
+
+    try testing.expectEqual(@as(usize, 1), reply.tool_calls.len);
+    try testing.expectEqualStrings("write_file", reply.tool_calls[0].name);
+    try testing.expect(reply.tool_calls[0].arguments.len > payload_len);
+
+    // Exceeding the configured SSE line ceiling surfaces error.SseLineTooLong explicitly (never silently drops).
+    var over_reader: std.Io.Reader = .fixed("data: 0123456789abcdef0123456789abcdef\n\n");
+    var over_out: std.Io.Writer.Allocating = .init(a);
+    defer over_out.deinit();
+    try testing.expectError(error.SseLineTooLong, readReplStreamWithLimit(a, &over_reader, &over_out.writer, 16));
 }

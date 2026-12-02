@@ -205,6 +205,19 @@ pub fn rowCapOverride(config: *const ModelConfig) ?RowCapOverride {
     };
 }
 
+/// An arch's static/hardware decode row cap before a model is loaded, independent of runtime cache slots or residency.
+pub fn staticRowCap(config: *const ModelConfig) ?usize {
+    const tag = tagOfConfig(config) orelse return null;
+    const hw_max = hwJoinedRowsMax();
+    return switch (tag) {
+        inline else => |t| blk: {
+            if (comptime has(t, "row_cap_override")) break :blk @min(hw_max, S(t).row_cap_override.rows);
+            if (comptime has(t, "coolerRows")) break :blk hw_max;
+            break :blk null;
+        },
+    };
+}
+
 const no_cooler_rows = "its arch declares no Cooler rows";
 
 /// The rows of a Cooler load of `config`. An arch with Sushi Cooler declares them (a compile error otherwise,

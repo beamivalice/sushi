@@ -94,7 +94,7 @@ function makeServer(opts = {}) {
       case '/v1/settings':
         if (method === 'POST') {
           const m = state.models.find((x) => x.id === body.model);
-          if (opts.limits && body.set && 'max_concurrent' in body.set) return route.fulfill(json({ error: { message: 'max_concurrent is not supported by this model' } }, 400));
+          if (opts.limits && body.set && 'max_concurrent' in body.set && body.set.max_concurrent !== null) return route.fulfill(json({ error: { message: 'max_concurrent is not supported by this model' } }, 400));
           for (const [k, v] of Object.entries(body.set ?? {})) if (m) m.settings[k] = keyState({ file: v, source: v === null ? 'default' : 'file' });
           if (body.server && 'models_dir' in body.server && body.server.models_dir !== null && !(body.server.models_dir in state.folders)) return route.fulfill(json({ error: { message: 'models_dir: no such folder' } }, 400));
           for (const [k, v] of Object.entries(body.server ?? {})) { state.server[k] = { ...state.server[k], file: v, source: v === null ? 'default' : 'file' }; if (k === 'prefix_cache_disk_gb') state.server[k].effective_bytes = state.server[k].ask_bytes = (v ?? 20) * GiB; }
@@ -1881,6 +1881,24 @@ async function main() {
       assert.equal(await page.isDisabled(box), true);
       assert.equal(await page.inputValue(box), '1');
       assert.match(await page.textContent(`${row('max_concurrent')} .help`), /one request at a time/);
+    });
+    await scenario('a fixed setting with a saved override displays the saved value, conflict notice, and Remove saved value', { path: '/models#Qwen-A', open: { mode: 'advanced' }, serverOpts: { limits: true }, setup: (s) => {
+      s.state.models[0].keys = [...BASE_KEYS, 'max_concurrent'];
+      s.state.models[0].limits = { max_concurrent: { max: 1, why: 'This model serves one request at a time.' } };
+      s.state.models[0].settings.max_concurrent = { file: 4, flag: null, source: 'file', locked: false };
+    } }, async ({ page, server }) => {
+      await page.waitForSelector(`${row('max_concurrent')} input`);
+      const box = `${row('max_concurrent')} input`;
+      const removeBtn = `${row('max_concurrent')} button:text-is("Remove saved value")`;
+      assert.equal(await page.isDisabled(box), true);
+      assert.equal(await page.inputValue(box), '4', 'saved override is not overwritten with 1');
+      assert.match(await page.textContent(`${row('max_concurrent')} .badges`), /Saved/);
+      assert.match(await page.textContent(`${row('max_concurrent')} .hint`), /4.*1|capped at 1/i);
+      assert.equal(await page.isVisible(removeBtn), true, 'Remove saved value stays visible on a fixed row');
+      await page.click(removeBtn);
+      await page.waitForFunction((sel) => document.querySelector(sel)?.value === '1', box);
+      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'Qwen-A', set: { max_concurrent: null } });
+      assert.equal(await page.isVisible(removeBtn), false, 'Remove saved value hides once cleared');
     });
 
     // One refresh rule: an action that moves server state re-reads what it moved, and every view shows the latest answer.

