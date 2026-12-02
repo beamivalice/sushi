@@ -341,6 +341,35 @@ take. `/props` `memory.owned_bytes` and the `[dsv41-mem]` load line report it, t
   release layout holds (`the trunk bill is what the release layout's load holds`). MLX refuses no page-aligned mapping; it also accepts a start inside a page, so the
   `OwnedImportCopied` check is the data-pointer test, not an alignment rule.
 
+## The prefill region's band
+
+A prefill chunk keeps its small scratch asks apart from its large ones, so a large block sits at the same offset at
+every chunk start. The chunk runs as a wide execution begun with `plan.region.wide_band_limit`, 64 MiB
+(`ArenaHost.beginWideBand`). Asks up to that size take first fit in a band laid down from the region's top, and larger
+asks take first fit from offset 0 (`plan_region.Split`). The indexer's span temporaries grow with the chunk's start and
+peak at 32 MiB (a 256-row span against a 32,768-key score tile in f32). The long-lived prefill blocks start at 96 MiB,
+and in the band the temporaries never split a gap one of them needs. The two halves never share a byte within a chunk,
+because each carries only its own tenants' barrier marks, so the region is the sum of their peaks
+(`plan_region.needSplit`). `regionAt` records it at the state's start, its deepest chunk, the pending-KV boundary and,
+per index ratio, the last start whose spans all still scan densely, where the band's temporaries are largest.
+Fragmentation inside the band still moves the band's own peak with the start: on the STQ 2.7 pack at TP4 the 512-row
+region from the sampled starts fell 3.8% short of the worst aligned start. So `regionAt` also sweeps every aligned
+multiple of the chunk width below reach (plain and CED split independently) via exact structural boundaries, verified
+affine trace interpolation across clean intervals, and live-verified steady-state streaming periodicity (`sweepRegion`),
+keeping cold-load dry probes O(1) in context length while covering every aligned start; the cached envelope (keyed on
+`wide_band_limit`) skips it after. A warning names any ask whose size changes with the start past the band limit (each
+plain/CED mode checks against its own deepest-start sizes). `SUSHI_DSV41_REGION_SWEEP=1` logs the sweep's worst start
+against what the sampled starts alone recorded. Other wide executions keep plain first fit.
+
+The sweep covers aligned starts only. A chunk after a prefix or SSD restore can start anywhere, and nothing proves those
+starts fit. A refused wide chunk logs its rows, its start (read non-mutatingly from existing state) and the matching
+recorded scratch or host-ring bound, so a field refusal names this case. The structural fix is still open: split the
+band itself into long-lived and span-lived asks, so the band's peak stops depending on the start.
+
+On the STQ 2.7 pack at TP4 (upstream INT8 prefill defaults), the band raised the arena from 6,489 to 6,835 MB on the
+640-wide rank 0 (+346 MB) and from 6,580 to 6,796 MB on the 512-wide rank 2 (+216 MB, 0.43% of its model bill). On
+rank 2 about 50 MB of that is chunk-16384 scratch the three sampled starts used to miss.
+
 ## Plans that lost
 
 Replayed on recorded routes, two plans were dropped. Pinning the encoder's experts resident (layers 0-19) saves prefill

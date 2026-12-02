@@ -1015,3 +1015,214 @@ test "dsv41 plan: recordPasses preserves preallocated pick_fixed and logits_fixe
     try testing.expect(m.pick_fixed[0] != null and m.pick_fixed[0].?.ctx == p0.ctx);
     try testing.expect(m.pick_fixed[1] != null and m.pick_fixed[1].?.ctx == p1.ctx);
 }
+
+test "dsv41 plan: the wide region holds a chunk at every aligned start below reach (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    const plan = @import("../tensor/plan/plan_api.zig");
+    var pk = try Packed.open("DSV41_STQ_TINY", false);
+    defer pk.deinit();
+    const m = pk.mdl;
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+    const lent = dsv41_model.lendOwn(m);
+    defer lent.end();
+
+    try @import("arch.zig").planRecord(pk.loaded.xfm, null);
+    const p = m.recorded orelse return error.MissingPlans;
+    const rows: usize = @min(@as(usize, 24), p.reach);
+    const region = try dsv41_plan.regionAt(m, p, rows);
+    // A cold prefill starts its chunks at every multiple of the chunk width: the region recorded at a few starts
+    // must hold each of them.
+    var start: usize = 0;
+    while (start + rows <= p.reach) : (start += rows) {
+        var passes = try dsv41_plan.recordPasses(m, testing.allocator, .{ .phase = .wide, .rows = rows, .n = start, .want = .last, .route_spec = false }, p.reach, .zeros, .zeros);
+        defer passes.deinit();
+        var one: plan.region.Need = .{};
+        try plan.probe.foldNeedSplit(testing.allocator, &one, &passes, p.alignment, p.guard, plan.region.wide_band_limit);
+        testing.expect(one.scratch <= region.scratch) catch |err| {
+            std.log.err("chunk at {d}: scratch {d} past the region's {d}", .{ start, one.scratch, region.scratch });
+            return err;
+        };
+    }
+}
+
+test "dsv41 plan: wideRefusalInfo reads state without allocating and reports matching scratch or host bound" {
+    try mlx.requireGpu();
+    var pk = try Packed.open("DSV41_STQ_TINY", false);
+    defer pk.deinit();
+    const m = pk.mdl;
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+    const lent = dsv41_model.lendOwn(m);
+    defer lent.end();
+
+    dsv41_model.resetState(m);
+    try testing.expect(m.dec_state == null);
+
+    var plans: dsv41_plan.Plans = .{
+        .gpa = testing.allocator,
+        .reach = 128,
+        .region = .{ .scratch = 123_456, .host = 7_890 },
+        .region_rows = 24,
+    };
+
+    const scratch_info = dsv41_plan.wideRefusalInfo(m, &plans, .{ .asked = 200_000, .room = 123_456, .host = false });
+    try testing.expect(m.dec_state == null);
+    try testing.expectEqual(@as(usize, 0), scratch_info.start);
+    try testing.expectEqual(@as(u64, 123_456), scratch_info.recorded);
+
+    const host_info = dsv41_plan.wideRefusalInfo(m, &plans, .{ .asked = 9_000, .room = 7_890, .host = true });
+    try testing.expect(m.dec_state == null);
+    try testing.expectEqual(@as(usize, 0), host_info.start);
+    try testing.expectEqual(@as(u64, 7_890), host_info.recorded);
+
+    const st = try dsv41_model.ensureState(m);
+    defer dsv41_model.resetState(m);
+    st.n = 37;
+    const active_info = dsv41_plan.wideRefusalInfo(m, &plans, .{ .asked = 200_000, .room = 123_456, .host = false });
+    try testing.expectEqual(@as(usize, 37), active_info.start);
+    try testing.expectEqual(@as(u64, 123_456), active_info.recorded);
+}
+
+test "dsv41 plan: bounded affine region sweep matches exhaustive full sweep and stays O(1) at 320k-1M reach" {
+    try mlx.requireGpu();
+    const plan = @import("../tensor/plan/plan_api.zig");
+    var pk = try Packed.open("DSV41_STQ_TINY", false);
+    defer pk.deinit();
+    const m = pk.mdl;
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+    const lent = dsv41_model.lendOwn(m);
+    defer lent.end();
+
+    const saved_tile = m.index_stream_tile;
+    const saved_pack = m.pack_kv;
+    defer {
+        m.index_stream_tile = saved_tile;
+        m.pack_kv = saved_pack;
+    }
+
+    const bruteSweep = struct {
+        fn run(mdl: *dsv41_model.Model, pl: *const dsv41_plan.Plans, rows: usize) !plan.region.Need {
+            const p0_hi = pl.reach -| rows;
+            const ced = mdl.ced_split != null and rows > mdl.cfg.window;
+            var worst: plan.region.Need = .{};
+            var start: usize = 0;
+            while (start <= p0_hi) : (start += rows) {
+                for ([_]bool{ false, true }) |ced_skip| {
+                    if (ced_skip and !ced) continue;
+                    var passes = try dsv41_plan.recordPasses(mdl, testing.allocator, .{
+                        .phase = .wide,
+                        .rows = rows,
+                        .n = start,
+                        .want = .last,
+                        .ced_skip = ced_skip,
+                        .route_spec = false,
+                    }, pl.reach, .zeros, .zeros);
+                    defer passes.deinit();
+                    try plan.probe.foldNeedSplit(testing.allocator, &worst, &passes, pl.alignment, pl.guard, plan.region.wide_band_limit);
+                }
+            }
+            return worst;
+        }
+    }.run;
+
+    // 1. Streaming regime (`index_stream_tile = 64`, `reach = 1024`) across multiple widths, including odd `rows = 25`
+    // where `ratio = 2` does not divide `rows`, proving exact equality against exhaustive brute-force sweep.
+    m.index_stream_tile = 64;
+    for ([_]usize{ 24, 25, 32, 64 }) |rows| {
+        var pl: dsv41_plan.Plans = .{ .gpa = testing.allocator, .reach = 1024 };
+        defer pl.deinit();
+        const fast = try dsv41_plan.sweepRegionWithStats(m, &pl, rows);
+        const brute = try bruteSweep(m, &pl, rows);
+        try testing.expectEqual(brute.scratch, fast.need.scratch);
+        try testing.expectEqual(brute.host, fast.need.host);
+        try testing.expectEqual(((pl.reach -| rows) / rows) + 1, fast.starts);
+    }
+
+    // 2. Non-periodic growth path (`pack_kv = false`, so bool candidate masks grow linearly with position).
+    m.pack_kv = false;
+    {
+        var pl: dsv41_plan.Plans = .{ .gpa = testing.allocator, .reach = 1024 };
+        defer pl.deinit();
+        const fast = try dsv41_plan.sweepRegionWithStats(m, &pl, 32);
+        const brute = try bruteSweep(m, &pl, 32);
+        try testing.expectEqual(brute.scratch, fast.need.scratch);
+        try testing.expectEqual(brute.host, fast.need.host);
+    }
+    m.pack_kv = saved_pack;
+
+    // 3. O(1) periodic scalability (`cand_source = -1`, `ced_split = null` so every layer runs wide `rows > 16`,
+    // matching real DeepSeek-V4.1 where `window = 128 > 16` and NAX `ids_only` keeps candidate state constant-size):
+    // dry probe count stays identical across 4k->16k (tile 64) and 320k->1M->2M (production tile 32768) while proving
+    // 100% of aligned starts.
+    const saved_cand = m.cfg.cand_source;
+    const saved_ced = m.ced_split;
+    m.cfg.cand_source = -1;
+    m.ced_split = null;
+    m.index_stream_tile = 64;
+    {
+        defer {
+            m.cfg.cand_source = saved_cand;
+            m.ced_split = saved_ced;
+        }
+        var pl_1k: dsv41_plan.Plans = .{ .gpa = testing.allocator, .reach = 1024 };
+        defer pl_1k.deinit();
+        const fast_1k = try dsv41_plan.sweepRegionWithStats(m, &pl_1k, 32);
+        const brute_1k = try bruteSweep(m, &pl_1k, 32);
+        try testing.expectEqual(brute_1k.scratch, fast_1k.need.scratch);
+        try testing.expectEqual(brute_1k.host, fast_1k.need.host);
+
+        var pl_4k: dsv41_plan.Plans = .{ .gpa = testing.allocator, .reach = 4096 };
+        defer pl_4k.deinit();
+        const s4k = try dsv41_plan.sweepRegionWithStats(m, &pl_4k, 32);
+
+        var pl_16k: dsv41_plan.Plans = .{ .gpa = testing.allocator, .reach = 16384 };
+        defer pl_16k.deinit();
+        const s16k = try dsv41_plan.sweepRegionWithStats(m, &pl_16k, 32);
+
+        try testing.expectEqual(@as(usize, (4096 - 32) / 32 + 1), s4k.starts);
+        try testing.expectEqual(@as(usize, (16384 - 32) / 32 + 1), s16k.starts);
+        try testing.expectEqual(s4k.dry_probes, s16k.dry_probes);
+        try testing.expect(s16k.dry_probes < 80);
+        try testing.expectEqual(s4k.need.scratch, s16k.need.scratch);
+
+        m.index_stream_tile = saved_tile;
+        var pl_p320k: dsv41_plan.Plans = .{ .gpa = testing.allocator, .reach = 320_000 };
+        defer pl_p320k.deinit();
+        const sp320k = try dsv41_plan.sweepRegionWithStats(m, &pl_p320k, 512);
+
+        var pl_p1m: dsv41_plan.Plans = .{ .gpa = testing.allocator, .reach = 1_048_576 };
+        defer pl_p1m.deinit();
+        const sp1m = try dsv41_plan.sweepRegionWithStats(m, &pl_p1m, 512);
+
+        var pl_p2m: dsv41_plan.Plans = .{ .gpa = testing.allocator, .reach = 2_097_152 };
+        defer pl_p2m.deinit();
+        const sp2m = try dsv41_plan.sweepRegionWithStats(m, &pl_p2m, 512);
+
+        try testing.expectEqual(@as(usize, (320_000 - 512) / 512 + 1), sp320k.starts);
+        try testing.expectEqual(@as(usize, (1_048_576 - 512) / 512 + 1), sp1m.starts);
+        try testing.expectEqual(@as(usize, (2_097_152 - 512) / 512 + 1), sp2m.starts);
+        try testing.expectEqual(sp320k.dry_probes, sp1m.dry_probes);
+        try testing.expectEqual(sp1m.dry_probes, sp2m.dry_probes);
+        try testing.expect(sp2m.dry_probes < 80);
+        try testing.expectEqual(sp320k.need.scratch, sp2m.need.scratch);
+    }
+
+    // 4. Real-scale 320k -> 1M full tiny fixture (including CED split + non-periodic growing bool candidate mask):
+    // still covers 100% of aligned starts with >10x fewer dry probes than brute force.
+    m.index_stream_tile = saved_tile;
+    var pl_320k: dsv41_plan.Plans = .{ .gpa = testing.allocator, .reach = 320_000 };
+    defer pl_320k.deinit();
+    const s320k = try dsv41_plan.sweepRegionWithStats(m, &pl_320k, 512);
+
+    var pl_1m: dsv41_plan.Plans = .{ .gpa = testing.allocator, .reach = 1_048_576 };
+    defer pl_1m.deinit();
+    const s1m = try dsv41_plan.sweepRegionWithStats(m, &pl_1m, 512);
+
+    try testing.expectEqual(@as(usize, (320_000 - 512) / 512 + 1), s320k.starts);
+    try testing.expectEqual(@as(usize, (1_048_576 - 512) / 512 + 1), s1m.starts);
+    try testing.expect(s320k.dry_probes < 160);
+    try testing.expect(s1m.dry_probes < 300);
+    try testing.expect(s1m.need.scratch >= s320k.need.scratch);
+}

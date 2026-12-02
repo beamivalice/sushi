@@ -122,8 +122,20 @@ pub fn foldNeed(
     alignment: u64,
     guard: u64,
 ) !void {
+    return foldNeedSplit(gpa, target, passes, alignment, guard, 0);
+}
+
+/// `foldNeed` for wide executions begun with `band_limit` (`region.Split`).
+pub fn foldNeedSplit(
+    gpa: std.mem.Allocator,
+    target: *region.Need,
+    passes: *const Passes,
+    alignment: u64,
+    guard: u64,
+    band_limit: u64,
+) !void {
     for (passes.traces) |*tr| {
-        target.* = target.*.max(try region.needWithGuard(gpa, tr, alignment, guard));
+        target.* = target.*.max(try region.needSplit(gpa, tr, alignment, guard, band_limit));
     }
 }
 

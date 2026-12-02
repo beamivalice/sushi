@@ -6,6 +6,7 @@ earlier history is mlx-serve's, in that project's changelog.
 
 ## Unreleased
 
+- **A long cold DeepSeek-V4.1 prompt no longer fails with WideFull**: the wide prefill region now holds a chunk at every aligned start, and its large blocks keep one offset whatever the chunk start, where it used to be sized from three sampled starts and could fall short at a chunk start in between.
 - **Faster INT8 NAX prefill with fused producer kernels on M5 Macs**: Affine, MXFP8, and STQ packs prefill faster on M5 GPUs with lower peak activation memory, combining fused norm/activation-to-INT8 Metal kernels across DeepSeek-V4.1, Qwen3.8, GLM-5.3, and Hy4-Flash with double-buffered dense STQ INT8 NAX and precompiled `sushi.metallib` coverage so warm and cold prefills compile nothing late.
 - **Offline memory breakdown and multi-model load preview**: `sushi memory-bill <pack>` prints a pack's memory breakdown without waking the GPU or loading weights (text and `--json`), and `/v1/models/load-preview` plus the WebUI Models view preview how a new load fits beside already-resident models before loading it.
 - **More cached experts per layer on Hy4-Flash**: Hy4-Flash now fills expert slabs in place and sizes its vision encode arena in closed form, freeing multi-gigabyte staging memory for additional cached expert slots per layer on streamed loads.

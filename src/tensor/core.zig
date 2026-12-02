@@ -958,12 +958,12 @@ pub fn resumeExecution(saved: SavedExecution) void {
 
 /// Begins a planned narrow execution (decode, verify, draft, joined, sample) on the shared D97 arena region.
 pub fn beginNarrow() Error!void {
-    return beginRegion(.narrow, null);
+    return beginRegion(.narrow, null, 0);
 }
 
 /// Begins a planned narrow execution on a dedicated per-model `NarrowArena`.
 pub fn beginNarrowOn(target: *NarrowArena) Error!void {
-    return beginRegion(.narrow, target);
+    return beginRegion(.narrow, target, 0);
 }
 
 /// Ends a planned narrow execution; refuses with `PlanEscape` if any store of it remains alive.
@@ -978,7 +978,13 @@ pub fn abortNarrow() void {
 
 /// Begins a planned wide execution (prefill chunk, vision encode) on the shared D97 arena region.
 pub fn beginWide() Error!void {
-    return beginRegion(.wide, null);
+    return beginWideBand(0);
+}
+
+/// Begins a planned wide execution whose scratch asks of at most `band_limit` bytes take the band down from the
+/// region's top (`plan.region.Split`); its region is sized by `plan.region.needSplit` with the same limit.
+pub fn beginWideBand(band_limit: u64) Error!void {
+    return beginRegion(.wide, null, band_limit);
 }
 
 /// Ends a planned wide execution; refuses with `PlanEscape` if any store of it remains alive.
@@ -991,13 +997,13 @@ pub fn abortWide() void {
     abortRegion();
 }
 
-fn beginRegion(mode: plan.Mode, target: ?*NarrowArena) Error!void {
+fn beginRegion(mode: plan.Mode, target: ?*NarrowArena, band_limit: u64) Error!void {
     std.debug.assert(mode == .narrow or mode == .wide);
     if (plan.session.mode != .off) return refusing("an execution begun inside a recording or another execution", error.TensorUnsupported);
     if (into_next != null) return refusing("an execution begun with an `into` armed", error.TensorUnsupported);
     const kind: arena_mod.ExecutionKind = if (mode == .narrow) .narrow else .wide;
     const s = try st();
-    try arena_mgr.beginRegion(kind, target, false, false, &s.sched, rdma_sync, &s.stats, &refused_wide, refusal());
+    try arena_mgr.beginRegion(kind, target, band_limit, false, false, &s.sched, rdma_sync, &s.stats, &refused_wide, refusal());
     plan.session = .{ .mode = mode };
 }
 
@@ -2991,7 +2997,7 @@ test "suspend/resume: mid-wide execution with live scratch and host-ring tensors
         const w_gap = try ops.binary(.add, w_host, w_host);
         const w_mid = try ops.binary(.multiply, w_gap, w_host);
         defer release(w_mid);
-        release(w_gap); // leaves a live first-fit gap inside suspended `region.fit.gaps`
+        release(w_gap); // leaves a live first-fit gap inside suspended `region.split`
         // Close open Metal pass (matching route readback / submit before suspension).
         try submit();
         try t.expect(canSuspendExecution());
@@ -3421,7 +3427,7 @@ test "submitForRdma protects D97 arena scratch reuse, hostRead, and host-ring wr
     const s = try st();
     const seq_before_submit = s.sched.seq;
     try submitForRdma(xc, y, 1);
-    // Dropping xc returns its scratch to region.fit.gaps with mark = seq_before_submit.
+    // Dropping xc returns its scratch to region.split gaps with mark = seq_before_submit.
     release(xc);
 
     // Reusing xc's gap in the next pass arms pass_wait_rdma and binds y without a host wait.
@@ -3560,7 +3566,7 @@ test "evict and poolStore(for_host) wait for rdma_done_buf even when gpu_waited_
     try t.expectEqual(@as(?usize, null), std.mem.indexOfScalar(*Store, s.pool.free[src_class].items, src_store));
 }
 
-test "cross-region beginNarrow -> leaveNarrow -> beginNarrow protects rdma_pending_src_rdma_seq after region.fit reset" {
+test "cross-region beginNarrow -> leaveNarrow -> beginNarrow protects rdma_pending_src_rdma_seq after region.split reset" {
     const t = std.testing;
     try mlx.requireGpu();
     const stock = @import("stock.zig");
@@ -3631,7 +3637,7 @@ test "cross-region beginNarrow -> leaveNarrow -> beginNarrow protects rdma_pendi
     narrow_open = false;
     try t.expectEqual(@as(u64, 1), ar.scratch_rdma_seq);
 
-    // Execution 2: region.fit resets to offset 0 (gap_mark == 0), yet pass_wait_rdma must still arm for RDMA 1.
+    // Execution 2: region.split resets to offset 0 (gap_mark == 0), yet pass_wait_rdma must still arm for RDMA 1.
     try beginNarrow();
     narrow_open = true;
     try t.expect(s.sched.rdma.pass_wait_rdma >= 1);

@@ -301,13 +301,18 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
         /// Always pair with `defer wide.deinit();` and call `try wide.finish();` on the success path:
         /// any early exit automatically runs `abortWide()` followed by `releaseAliasLease()`.
         pub fn beginWide(self: *const Self) !WideGuard {
+            return self.beginWideBand(0);
+        }
+
+        /// `beginWide` placing scratch asks of at most `band_limit` bytes in the region's top band (`Split`).
+        pub fn beginWideBand(self: *const Self, band_limit: u64) !WideGuard {
             if (Plan.session.mode != .off or Core.isSuspended()) {
-                try Core.beginWide();
+                try Core.beginWideBand(band_limit);
                 return Core.refusing("an execution begun inside a recording or another execution", error.TensorUnsupported);
             }
             try self.acquireAliasLease();
             errdefer self.releaseAliasLease() catch {};
-            try Core.beginWide();
+            try Core.beginWideBand(band_limit);
             return .{ .host = self, .active = true };
         }
 

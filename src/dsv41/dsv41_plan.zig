@@ -735,6 +735,26 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, chunk_max: usize,
     return p;
 }
 
+/// Folds `passes` into `most` as a wide chunk places them (`wideAhead` / `wideState` begin with the same band).
+fn foldWide(p: *const Plans, most: *plan.region.Need, passes: *const plan.probe.Passes) !void {
+    try plan.probe.foldNeedSplit(p.gpa, most, passes, p.alignment, p.guard, plan.region.wide_band_limit);
+}
+
+/// Per index ratio below `below`, the last chunk start whose every span still scans its keys densely (at most
+/// `index_stream_tile` of them); `0` is left out, being recorded anyway.
+fn lastDenseStarts(m: *const Model, rows: usize, below: usize, out: *[8]usize) []const usize {
+    var n: usize = 0;
+    for (0..m.cfg.layers) |li| {
+        const r: usize = m.cfg.ratios[li];
+        if (r == 0 or !m.cfg.isIndexSource(li) or n == out.len) continue;
+        const p0 = (m.index_stream_tile * r + r - 1) -| rows;
+        if (p0 == 0 or p0 >= below or std.mem.indexOfScalar(usize, out[0..n], p0) != null) continue;
+        out[n] = p0;
+        n += 1;
+    }
+    return out[0..n];
+}
+
 /// Measures the wide scratch and host-ring bytes needed by `rows`-row prefill chunks (normal + vision + CED split).
 pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
     const gpa = p.gpa;
@@ -758,7 +778,7 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
     inline for (.{ .{ .zeros, .zeros }, .{ .ramp, .spread } }) |seed| {
         var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0_hi, .want = .last, .route_spec = false }, p.reach, seed[0], seed[1]);
         defer passes.deinit();
-        try plan.probe.foldNeed(gpa, &most, &passes, p.alignment, p.guard);
+        try foldWide(p, &most, &passes);
     }
     // Shallow & pending-KV-boundary wide chunks.
     const extra_pos = [_]usize{ 0, p0_pend };
@@ -767,7 +787,14 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         if (pi > 0 and p0 == extra_pos[0]) continue;
         var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0, .want = .last, .route_spec = false }, p.reach, .zeros, .zeros);
         defer passes.deinit();
-        try plan.probe.foldNeed(gpa, &most, &passes, p.alignment, p.guard);
+        try foldWide(p, &most, &passes);
+    }
+    // The band's span temporaries grow with the start until the indexer streams, so the last dense start bounds them.
+    var dense_buf: [8]usize = undefined;
+    for (lastDenseStarts(m, rows, p0_hi, &dense_buf)) |p0| {
+        var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0, .want = .last, .route_spec = false }, p.reach, .zeros, .zeros);
+        defer passes.deinit();
+        try foldWide(p, &most, &passes);
     }
     // Near-chunk tails (final span, chunk - 1, and BM=64 MXFP8 INT8 width when rows >= 128).
     const span = @min(@as(usize, @import("../prefill_plan.zig").final_span_rows), rows);
@@ -786,13 +813,13 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         const p0 = p.reach -| extra_rows;
         var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = extra_rows, .n = p0, .want = .last, .route_spec = false }, p.reach, .zeros, .zeros);
         defer passes.deinit();
-        try plan.probe.foldNeed(gpa, &most, &passes, p.alignment, p.guard);
+        try foldWide(p, &most, &passes);
     }
     // Vision-spliced wide chunk.
     if (m.cfg.image_token_id != 0 and m.layers[0].gate_bias_vl.ctx != null and p.reach >= rows) {
         var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0_hi, .want = .last, .has_img = true, .route_spec = false }, p.reach, .zeros, .zeros);
         defer passes.deinit();
-        try plan.probe.foldNeed(gpa, &most, &passes, p.alignment, p.guard);
+        try foldWide(p, &most, &passes);
     }
     // CED split wide chunk.
     if (m.ced_split != null and rows > m.cfg.window and p.reach >= rows) {
@@ -802,16 +829,527 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
             inline for (.{ .{ .zeros, .zeros }, .{ .ramp, .spread } }) |seed| {
                 var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0, .want = .last, .ced_skip = true, .route_spec = false }, p.reach, seed[0], seed[1]);
                 defer passes.deinit();
-                try plan.probe.foldNeed(gpa, &most, &passes, p.alignment, p.guard);
+                try foldWide(p, &most, &passes);
             }
         }
     }
+
+    // The band's own first fit still moves its peak with the start, so the region holds every aligned start.
+    most = most.max(try sweepRegion(m, p, rows, most));
 
     try p.wide_cache.put(gpa, rows, most);
     p.envelope_dirty = true;
     p.region = most;
     p.region_rows = rows;
     return most;
+}
+
+pub const SweepStats = struct {
+    need: plan.region.Need = .{},
+    worst_at: usize = 0,
+    moving_ask: u64 = 0,
+    starts: usize = 0,
+    dry_probes: usize = 0,
+};
+
+fn lcmUsize(a: usize, b: usize) usize {
+    if (a == 0 or b == 0) return @max(a, b);
+    return (a / std.math.gcd(a, b)) *| b;
+}
+
+const IndexSpec = struct {
+    r: usize,
+    shift: usize,
+    L_eff: usize,
+    cand: bool,
+};
+
+const AffineAsk = struct {
+    idx: usize,
+    base: i128,
+    slope: i128,
+};
+
+fn recordSweepAt(m: *Model, p: *const Plans, rows: usize, start: usize, ced_skip: bool, stats: *SweepStats) !Passes {
+    stats.dry_probes += 1;
+    return recordPasses(m, p.gpa, .{ .phase = .wide, .rows = rows, .n = start, .want = .last, .ced_skip = ced_skip, .route_spec = false }, p.reach, .zeros, .zeros);
+}
+
+fn foldSweepTrace(
+    p: *const Plans,
+    tr: *const plan_trace.Trace,
+    start: usize,
+    fixed_sizes: *const std.AutoHashMapUnmanaged(u64, void),
+    stats: *SweepStats,
+) !plan.region.Need {
+    const one = try plan.region.needSplit(p.gpa, tr, p.alignment, p.guard, plan.region.wide_band_limit);
+    if (one.scratch > stats.need.scratch) stats.worst_at = start;
+    stats.need = stats.need.max(one);
+    for (tr.asks) |a| {
+        if (!a.host and !a.external and !fixed_sizes.contains(a.bytes)) {
+            stats.moving_ask = @max(stats.moving_ask, a.bytes);
+        }
+    }
+    return one;
+}
+
+fn foldSweepPasses(
+    p: *const Plans,
+    passes: *const Passes,
+    start: usize,
+    fixed_sizes: *const std.AutoHashMapUnmanaged(u64, void),
+    stats: *SweepStats,
+) !plan.region.Need {
+    var one: plan.region.Need = .{};
+    for (passes.traces) |*tr| {
+        one = one.max(try foldSweepTrace(p, tr, start, fixed_sizes, stats));
+    }
+    stats.starts += 1;
+    return one;
+}
+
+fn sameScratchAskSizes(gpa: std.mem.Allocator, a: *const Passes, b: *const Passes) !bool {
+    if (a.traces.len != b.traces.len) return false;
+    var sizes_a: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer sizes_a.deinit(gpa);
+    var sizes_b: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer sizes_b.deinit(gpa);
+    for (a.traces, b.traces) |ta, tb| {
+        sizes_a.clearRetainingCapacity();
+        sizes_b.clearRetainingCapacity();
+        for (tb.asks) |ask| {
+            if (!ask.host and !ask.external) try sizes_b.put(gpa, ask.bytes, {});
+        }
+        for (ta.asks) |ask| {
+            if (!ask.host and !ask.external) {
+                if (!sizes_b.contains(ask.bytes)) return false;
+                try sizes_a.put(gpa, ask.bytes, {});
+            }
+        }
+        if (sizes_a.count() != sizes_b.count()) return false;
+    }
+    return true;
+}
+
+/// Verifies that every pass in `lo_passes`, `mid_passes`, `hi_passes` has identical trace structure and exact integer
+/// affine ask sizes along the arithmetic progression `k_lo, k_lo + step_k, ..., k_hi`. When verified, evaluates all
+/// remaining interior points directly in `plan.region.needSplit` without further dry recordings and returns `true`.
+fn tryEvalAffineInterval(
+    p: *const Plans,
+    rows: usize,
+    k_lo: usize,
+    lo_passes: *const Passes,
+    k_mid: usize,
+    mid_passes: *const Passes,
+    k_hi: usize,
+    hi_passes: *const Passes,
+    step_k: usize,
+    fixed_sizes: *const std.AutoHashMapUnmanaged(u64, void),
+    stats: *SweepStats,
+) !bool {
+    if (lo_passes.traces.len != mid_passes.traces.len or lo_passes.traces.len != hi_passes.traces.len) return false;
+    const d_k: i128 = @intCast((k_hi - k_lo) / step_k);
+    const d_m: i128 = @intCast((k_mid - k_lo) / step_k);
+    if (d_k <= 2) return true;
+
+    for (lo_passes.traces, mid_passes.traces, hi_passes.traces) |a, mid, b| {
+        if (a.asks.len != mid.asks.len or a.asks.len != b.asks.len) return false;
+        if (a.events.len != mid.events.len or a.events.len != b.events.len) return false;
+        for (a.events, mid.events, b.events) |ea, em, eb| {
+            if (!std.meta.eql(ea, em) or !std.meta.eql(ea, eb)) return false;
+        }
+        for (a.asks, mid.asks, b.asks) |aa, am, ab| {
+            if (aa.host != am.host or aa.host != ab.host) return false;
+            if (aa.external != am.external or aa.external != ab.external) return false;
+            if (aa.death != am.death or aa.death != ab.death) return false;
+            const delta: i128 = @as(i128, ab.bytes) - @as(i128, aa.bytes);
+            if (@rem(delta, d_k) != 0) return false;
+            const slope = @divExact(delta, d_k);
+            if (@as(i128, aa.bytes) + slope * d_m != @as(i128, am.bytes)) return false;
+        }
+    }
+
+    const gpa = p.gpa;
+    const total_steps: usize = @intCast(d_k);
+    const mid_step: usize = @intCast(d_m);
+    for (lo_passes.traces, hi_passes.traces) |a, b| {
+        var changing: std.ArrayList(AffineAsk) = .empty;
+        defer changing.deinit(gpa);
+        for (a.asks, b.asks, 0..) |aa, ab, idx| {
+            if (aa.bytes != ab.bytes) {
+                const delta: i128 = @as(i128, ab.bytes) - @as(i128, aa.bytes);
+                try changing.append(gpa, .{
+                    .idx = idx,
+                    .base = @intCast(aa.bytes),
+                    .slope = @divExact(delta, d_k),
+                });
+                if (!aa.host and !aa.external) {
+                    stats.moving_ask = @max(stats.moving_ask, @max(aa.bytes, ab.bytes));
+                }
+            }
+        }
+        if (changing.items.len == 0) continue;
+
+        const asks_buf = try gpa.dupe(plan_trace.Ask, a.asks);
+        defer gpa.free(asks_buf);
+        const synth: plan_trace.Trace = .{ .gpa = gpa, .asks = asks_buf, .events = a.events };
+        var j: usize = 1;
+        while (j < total_steps) : (j += 1) {
+            if (j == mid_step) continue;
+            const j_i: i128 = @intCast(j);
+            for (changing.items) |ch| {
+                asks_buf[ch.idx].bytes = @intCast(ch.base + ch.slope * j_i);
+            }
+            const start = (k_lo + j * step_k) * rows;
+            const one = try plan.region.needSplit(gpa, &synth, p.alignment, p.guard, plan.region.wide_band_limit);
+            if (one.scratch > stats.need.scratch) stats.worst_at = start;
+            stats.need = stats.need.max(one);
+            for (changing.items) |ch| {
+                const ask = asks_buf[ch.idx];
+                if (!ask.host and !ask.external and !fixed_sizes.contains(ask.bytes)) {
+                    stats.moving_ask = @max(stats.moving_ask, ask.bytes);
+                }
+            }
+        }
+    }
+    stats.starts += total_steps - 2;
+    return true;
+}
+
+fn sweepProg(
+    m: *Model,
+    p: *const Plans,
+    rows: usize,
+    ced_skip: bool,
+    k_lo: usize,
+    lo_passes: *const Passes,
+    k_hi: usize,
+    hi_passes: *const Passes,
+    step_k: usize,
+    fixed_sizes: *const std.AutoHashMapUnmanaged(u64, void),
+    stats: *SweepStats,
+) !void {
+    const d_k = (k_hi - k_lo) / step_k;
+    if (d_k <= 1) return;
+    const d_m = d_k / 2;
+    const k_mid = k_lo + d_m * step_k;
+    var mid_passes = try recordSweepAt(m, p, rows, k_mid * rows, ced_skip, stats);
+    defer mid_passes.deinit();
+    _ = try foldSweepPasses(p, &mid_passes, k_mid * rows, fixed_sizes, stats);
+    if (d_k == 2) return;
+    if (try tryEvalAffineInterval(p, rows, k_lo, lo_passes, k_mid, &mid_passes, k_hi, hi_passes, step_k, fixed_sizes, stats)) {
+        return;
+    }
+    try sweepProg(m, p, rows, ced_skip, k_lo, lo_passes, k_mid, &mid_passes, step_k, fixed_sizes, stats);
+    try sweepProg(m, p, rows, ced_skip, k_mid, &mid_passes, k_hi, hi_passes, step_k, fixed_sizes, stats);
+}
+
+fn addCutPoint(gpa: std.mem.Allocator, cuts: *std.ArrayList(usize), k: usize, lo_k: usize, hi_k: usize) !void {
+    if (k < lo_k or k > hi_k) return;
+    try cuts.append(gpa, k);
+}
+
+fn addThresholdCuts(
+    gpa: std.mem.Allocator,
+    cuts: *std.ArrayList(usize),
+    rows: usize,
+    lo_k: usize,
+    hi_k: usize,
+    sp: IndexSpec,
+    boundary_keys: usize,
+) !void {
+    const b0 = @min(sp.L_eff, dsv41_weights.SPAN);
+    const b_last = sp.L_eff;
+    const tok_lo = boundary_keys *| sp.r;
+    const tok_hi = (boundary_keys +| 1) *| sp.r;
+    const k_start = (tok_lo -| (sp.shift + b_last)) / rows;
+    const k_end = ((tok_hi -| (sp.shift + b0)) +| (rows - 1)) / rows;
+    var k = k_start;
+    while (k <= k_end and k <= hi_k) : (k += 1) {
+        try addCutPoint(gpa, cuts, k, lo_k, hi_k);
+    }
+}
+
+fn sweepRange(
+    m: *Model,
+    p: *const Plans,
+    rows: usize,
+    ced_skip: bool,
+    lo_k: usize,
+    hi_k: usize,
+    step_k: usize,
+    specs: []const IndexSpec,
+    fixed_sizes: *const std.AutoHashMapUnmanaged(u64, void),
+    stats: *SweepStats,
+) !void {
+    if (lo_k > hi_k) return;
+    const gpa = p.gpa;
+    const T = @max(m.index_stream_tile, 1);
+    const cs = m.cfg.cand_source;
+    const bs: usize = if (cs >= 0) m.cfg.cand_block_size else 0;
+    const kb: usize = if (cs >= 0) m.cfg.cand_blocks else 0;
+
+    var cuts: std.ArrayList(usize) = .empty;
+    defer cuts.deinit(gpa);
+    try addCutPoint(gpa, &cuts, lo_k, lo_k, hi_k);
+    try addCutPoint(gpa, &cuts, lo_k +| 1, lo_k, hi_k);
+    try addCutPoint(gpa, &cuts, hi_k, lo_k, hi_k);
+
+    // Window-read saturation (`p0 < window - 1` -> `p0 >= window - 1`).
+    if (m.cfg.window > 1) {
+        const wk = (m.cfg.window - 1) / rows;
+        try addCutPoint(gpa, &cuts, wk, lo_k, hi_k);
+        try addCutPoint(gpa, &cuts, wk +| 1, lo_k, hi_k);
+    }
+
+    const lo_tok = lo_k *| rows;
+    const hi_tok = hi_k *| rows +| rows;
+    for (specs) |sp| {
+        try addThresholdCuts(gpa, &cuts, rows, lo_k, hi_k, sp, 1);
+        if (m.cfg.index_topk > 0) try addThresholdCuts(gpa, &cuts, rows, lo_k, hi_k, sp, m.cfg.index_topk);
+        if (sp.cand and bs > 0 and kb > 0) {
+            try addThresholdCuts(gpa, &cuts, rows, lo_k, hi_k, sp, kb * bs);
+            try addThresholdCuts(gpa, &cuts, rows, lo_k, hi_k, sp, 2 * kb * bs);
+        }
+        const last_span = ((sp.L_eff - 1) % dsv41_weights.SPAN) + 1;
+        if (last_span == 1 and m.index_nax_keys > 0) {
+            try addThresholdCuts(gpa, &cuts, rows, lo_k, hi_k, sp, m.index_nax_keys);
+        }
+        if (last_span <= dsv41_weights.NARROW_ROWS) {
+            for ([_]usize{ 16384, 32768, 131072, 262144 }) |split_b| {
+                try addThresholdCuts(gpa, &cuts, rows, lo_k, hi_k, sp, split_b);
+            }
+        }
+        // Streaming tile boundaries `m * T` falling inside `[lo_tok, hi_tok]` (only when a span exceeds `NARROW_ROWS`).
+        if (sp.L_eff > dsv41_weights.NARROW_ROWS) {
+            const tile_tok = T *| sp.r;
+            const m_first = @max(@as(usize, 1), lo_tok / tile_tok);
+            const m_last = (hi_tok / tile_tok) + 1;
+            var tile_m = m_first;
+            while (tile_m <= m_last) : (tile_m += 1) {
+                try addThresholdCuts(gpa, &cuts, rows, lo_k, hi_k, sp, tile_m *| T);
+            }
+        }
+    }
+
+    std.mem.sort(usize, cuts.items, {}, std.sort.asc(usize));
+    var unique_n: usize = 0;
+    for (cuts.items) |k| {
+        if (unique_n == 0 or cuts.items[unique_n - 1] != k) {
+            cuts.items[unique_n] = k;
+            unique_n += 1;
+        }
+    }
+    const uniq = cuts.items[0..unique_n];
+
+    for (uniq, 0..) |c, ci| {
+        var cut_passes = try recordSweepAt(m, p, rows, c * rows, ced_skip, stats);
+        defer cut_passes.deinit();
+        _ = try foldSweepPasses(p, &cut_passes, c * rows, fixed_sizes, stats);
+        if (ci + 1 >= uniq.len) break;
+        const gap_lo = c + 1;
+        const gap_hi = uniq[ci + 1] - 1;
+        if (gap_lo > gap_hi) continue;
+        for (0..step_k) |cls| {
+            const rem_lo = gap_lo % step_k;
+            const delta_lo = if (cls >= rem_lo) cls - rem_lo else step_k - (rem_lo - cls);
+            const k_lo = gap_lo + delta_lo;
+            if (k_lo > gap_hi) continue;
+            const k_hi = k_lo + ((gap_hi - k_lo) / step_k) * step_k;
+            var lo_passes = try recordSweepAt(m, p, rows, k_lo * rows, ced_skip, stats);
+            defer lo_passes.deinit();
+            _ = try foldSweepPasses(p, &lo_passes, k_lo * rows, fixed_sizes, stats);
+            if (k_hi == k_lo) continue;
+            var hi_passes = try recordSweepAt(m, p, rows, k_hi * rows, ced_skip, stats);
+            defer hi_passes.deinit();
+            _ = try foldSweepPasses(p, &hi_passes, k_hi * rows, fixed_sizes, stats);
+            try sweepProg(m, p, rows, ced_skip, k_lo, &lo_passes, k_hi, &hi_passes, step_k, fixed_sizes, stats);
+        }
+    }
+}
+
+fn sweepMode(m: *Model, p: *const Plans, rows: usize, ced_skip: bool, stats: *SweepStats) !void {
+    const gpa = p.gpa;
+    const p0_hi = p.reach -| rows;
+    const k_max = p0_hi / rows;
+
+    // Build `fixed_sizes` from this mode's own deepest aligned start so CED-only asks never false-warn.
+    var ref_passes = try recordSweepAt(m, p, rows, k_max * rows, ced_skip, stats);
+    defer ref_passes.deinit();
+    var fixed_sizes: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer fixed_sizes.deinit(gpa);
+    for (ref_passes.traces) |*tr| for (tr.asks) |a| {
+        if (!a.host and !a.external) try fixed_sizes.put(gpa, a.bytes, {});
+    };
+    const ref_need = try foldSweepPasses(p, &ref_passes, k_max * rows, &fixed_sizes, stats);
+    if (k_max == 0) return;
+
+    if (k_max <= 8) {
+        var k: usize = 0;
+        while (k < k_max) : (k += 1) {
+            var passes = try recordSweepAt(m, p, rows, k * rows, ced_skip, stats);
+            defer passes.deinit();
+            _ = try foldSweepPasses(p, &passes, k * rows, &fixed_sizes, stats);
+        }
+        return;
+    }
+
+    const ced_active = m.ced_split != null and rows > m.cfg.window;
+    const end_layer = if (ced_skip) m.ced_split.? else m.cfg.layers;
+    const T = @max(m.index_stream_tile, 1);
+    const cs = m.cfg.cand_source;
+    const bs: usize = if (cs >= 0) m.cfg.cand_block_size else 0;
+    const kb: usize = if (cs >= 0) m.cfg.cand_blocks else 0;
+
+    var specs_buf: [16]IndexSpec = undefined;
+    var n_specs: usize = 0;
+    var kv_r_lcm: usize = 1;
+    var idx_r_lcm: usize = 1;
+    var idx_r_max: usize = 1;
+    var r_cs: usize = 0;
+
+    for (0..end_layer) |li| {
+        const r: usize = m.cfg.ratios[li];
+        if (r == 0) continue;
+        if (m.cfg.isKvSource(li) and r > 1) kv_r_lcm = lcmUsize(kv_r_lcm, r);
+        if (!m.cfg.isIndexSource(li)) continue;
+        idx_r_lcm = lcmUsize(idx_r_lcm, r);
+        idx_r_max = @max(idx_r_max, r);
+        const is_cand = cs >= 0 and li >= @as(usize, @intCast(cs));
+        if (cs >= 0 and li == @as(usize, @intCast(cs))) r_cs = r;
+        const in_dec = ced_active and li >= m.ced_split.?;
+        const spec: IndexSpec = .{
+            .r = r,
+            .shift = if (in_dec) rows - m.cfg.window else 0,
+            .L_eff = if (in_dec) m.cfg.window else rows,
+            .cand = is_cand,
+        };
+        var seen = false;
+        for (specs_buf[0..n_specs]) |prev| {
+            if (std.meta.eql(prev, spec)) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen and n_specs < specs_buf.len) {
+            specs_buf[n_specs] = spec;
+            n_specs += 1;
+        }
+    }
+    const specs = specs_buf[0..n_specs];
+    const all_r_lcm = lcmUsize(kv_r_lcm, idx_r_lcm);
+
+    const with_bs = if (r_cs > 0 and bs > 1) lcmUsize(all_r_lcm, r_cs * bs) else all_r_lcm;
+    const mod_with_bs = with_bs / std.math.gcd(rows, with_bs);
+    const mod_base = all_r_lcm / std.math.gcd(rows, all_r_lcm);
+    const step_k: usize = if (mod_with_bs <= 8) mod_with_bs else @min(mod_base, 8);
+
+    // Steady-state streaming threshold and 2-tile periodic window (`2 * T * all_r_lcm` advances every ratio's full
+    // tile count by an even integer while preserving `nb % T` and `p0 % r`).
+    var steady_floor: usize = m.cfg.window;
+    if (n_specs > 0) {
+        steady_floor = @max(steady_floor, @as(usize, m.cfg.index_topk) *| idx_r_max);
+        if (r_cs > 0 and bs > 0 and kb > 0) steady_floor = @max(steady_floor, 2 *| kb *| bs *| r_cs);
+        steady_floor = @max(steady_floor, 2 *| T *| idx_r_max);
+        for (specs) |sp| {
+            const last_span = ((sp.L_eff - 1) % dsv41_weights.SPAN) + 1;
+            if (last_span == 1 and m.index_nax_keys > 0) {
+                const thr = m.index_nax_keys *| sp.r;
+                if (thr <= p.reach) steady_floor = @max(steady_floor, thr);
+            }
+            if (last_span <= dsv41_weights.NARROW_ROWS) {
+                for ([_]usize{ 16384, 32768, 131072, 262144 }) |split_b| {
+                    const thr = split_b *| sp.r;
+                    if (thr <= p.reach) steady_floor = @max(steady_floor, thr);
+                }
+            }
+        }
+    }
+    const period_tokens: usize = if (n_specs > 0) 2 *| T *| all_r_lcm else all_r_lcm;
+    const aligned_period_tokens = lcmUsize(period_tokens, rows);
+    const period_k = aligned_period_tokens / rows;
+    const steady_floor_k = (steady_floor + rows - 1) / rows;
+    const steady_end_k = steady_floor_k +| period_k;
+
+    const use_period = period_k > 0 and aligned_period_tokens <= 4 *| period_tokens and k_max > steady_end_k + 2;
+    if (!use_period) {
+        try sweepRange(m, p, rows, ced_skip, 0, k_max - 1, step_k, specs, &fixed_sizes, stats);
+        return;
+    }
+
+    try sweepRange(m, p, rows, ced_skip, 0, steady_end_k, step_k, specs, &fixed_sizes, stats);
+
+    // Verify periodic invariance live against `[steady_floor_k, steady_end_k)` at both `k_max` and `k_max - 1`.
+    // Scratch is 2-tile periodic because `submitAll` recycles tile buffers; host ring asks grow monotonically with
+    // tile count so `k_max` (already folded above) bounds every earlier aligned start.
+    const twin_k = steady_floor_k + ((k_max - steady_floor_k) % period_k);
+    var twin_passes = try recordSweepAt(m, p, rows, twin_k * rows, ced_skip, stats);
+    defer twin_passes.deinit();
+    var twin_need: plan.region.Need = .{};
+    try foldWide(p, &twin_need, &twin_passes);
+    var periodic_ok = try sameScratchAskSizes(gpa, &ref_passes, &twin_passes) and
+        ref_need.scratch == twin_need.scratch and
+        ref_need.host >= twin_need.host;
+
+    var prev_passes = try recordSweepAt(m, p, rows, (k_max - 1) * rows, ced_skip, stats);
+    defer prev_passes.deinit();
+    const prev_need = try foldSweepPasses(p, &prev_passes, (k_max - 1) * rows, &fixed_sizes, stats);
+    if (periodic_ok) {
+        const twin_prev_k = steady_floor_k + (((k_max - 1) - steady_floor_k) % period_k);
+        var twin_prev = try recordSweepAt(m, p, rows, twin_prev_k * rows, ced_skip, stats);
+        defer twin_prev.deinit();
+        var twin_prev_need: plan.region.Need = .{};
+        try foldWide(p, &twin_prev_need, &twin_prev);
+        periodic_ok = try sameScratchAskSizes(gpa, &prev_passes, &twin_prev) and
+            prev_need.scratch == twin_prev_need.scratch and
+            prev_need.host >= twin_prev_need.host;
+    }
+
+    if (periodic_ok) {
+        stats.starts += (k_max - 2) - steady_end_k;
+        return;
+    }
+
+    // Non-periodic growth past `steady_end_k` (e.g. non-NAX growing bool candidate mask): sweep every remaining aligned
+    // start via affine interval verification (`O(reach / T)` dry probes instead of `O(reach / rows)`).
+    if (steady_end_k + 1 <= k_max - 2) {
+        try sweepRange(m, p, rows, ced_skip, steady_end_k + 1, k_max - 2, step_k, specs, &fixed_sizes, stats);
+    }
+}
+
+/// Sweeps every aligned multiple of `rows` below reach (plain and CED split) using exact structural boundaries,
+/// verified affine trace interpolation, and live-verified steady-state periodicity so cold-load stays O(1) in reach.
+pub fn sweepRegionWithStats(m: *Model, p: *const Plans, rows: usize) !SweepStats {
+    var total: SweepStats = .{};
+    const ced = m.ced_split != null and rows > m.cfg.window;
+    try sweepMode(m, p, rows, false, &total);
+    const plain_starts = total.starts;
+    if (ced) {
+        var ced_stats: SweepStats = .{};
+        try sweepMode(m, p, rows, true, &ced_stats);
+        if (ced_stats.need.scratch > total.need.scratch) total.worst_at = ced_stats.worst_at;
+        total.need = total.need.max(ced_stats.need);
+        total.moving_ask = @max(total.moving_ask, ced_stats.moving_ask);
+        total.dry_probes += ced_stats.dry_probes;
+    }
+    total.starts = plain_starts;
+    return total;
+}
+
+/// The most a chunk at any multiple of `rows` below reach needs (plain and CED split). Warns when an ask whose size
+/// changes with the start outgrows the band; `SUSHI_DSV41_REGION_SWEEP` logs the sweep against the `sampled` region.
+fn sweepRegion(m: *Model, p: *Plans, rows: usize, sampled: plan.region.Need) !plan.region.Need {
+    const res = try sweepRegionWithStats(m, p, rows);
+    if (res.moving_ask > plan.region.wide_band_limit) {
+        log.warn("[dsv41-plan] rows={d}: an ask of {d} B changes with the chunk start past the {d} B band limit, so large blocks can move again\n", .{ rows, res.moving_ask, plan.region.wide_band_limit });
+    }
+    if (@import("../io_util.zig").diagEnvOn("SUSHI_DSV41_REGION_SWEEP")) {
+        const sampled_ok = if (res.need.scratch <= sampled.scratch) "ok" else "OVER";
+        log.info("[dsv41-plan] region sweep rows={d}: {d} starts ({d} dry probes), worst at {d}: scratch {d} B against the sampled starts' {d} ({s}); largest start-dependent ask {d} B\n", .{
+            rows, res.starts, res.dry_probes, res.worst_at, res.need.scratch, sampled.scratch, sampled_ok, res.moving_ask,
+        });
+    }
+    return res.need;
 }
 
 pub const Encode = struct {
@@ -891,16 +1429,42 @@ pub fn wideAhead(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.V
     defer m.route_spec = spec_was;
     m.route_spec = false;
     const p = m.plans orelse return dsv41_model.extendAhead(m, ids, want, dsv41_weights.SPAN, vision, ahead);
-    var wide_guard = try p.host.beginWide();
+    var wide_guard = try p.host.beginWideBand(plan.region.wide_band_limit);
     defer wide_guard.deinit();
     const logits = blk: {
         const scope = try GemmScope.begin();
         defer scope.end();
-        break :blk try dsv41_model.extendAhead(m, ids, want, dsv41_weights.SPAN, vision, ahead);
+        break :blk dsv41_model.extendAhead(m, ids, want, dsv41_weights.SPAN, vision, ahead) catch |e| {
+            noteWideRefusal(m, p, ids.len);
+            return e;
+        };
     };
     errdefer _ = mlx.mlx_array_free(logits);
     try wide_guard.finish();
     return logits;
+}
+
+pub const WideRefusalInfo = struct {
+    start: usize,
+    recorded: u64,
+};
+
+/// Reads the active request's position without allocating or mutating state, and picks the matching recorded bound.
+pub fn wideRefusalInfo(m: *const Model, p: *const Plans, refused: core.WideRefusal) WideRefusalInfo {
+    const start: usize = if (dsv41_model.currentState(m) catch null) |st| st.n else 0;
+    return .{
+        .start = start,
+        .recorded = if (refused.host) p.region.host else p.region.scratch,
+    };
+}
+
+/// Names a refused wide chunk's start, so a chunk past the recorded region reads as this case and not as a new bug.
+fn noteWideRefusal(m: *const Model, p: *const Plans, rows: usize) void {
+    const refused = core.refused_wide orelse return;
+    const info = wideRefusalInfo(m, p, refused);
+    log.warn("[dsv41-plan] wide chunk of {d} rows at start {d} refused: asked {d} B of {d} ({s}); the region was recorded for {d}-row chunks at {d} B\n", .{
+        rows, info.start, refused.asked, refused.room, if (refused.host) "host ring" else "scratch", p.region_rows, info.recorded,
+    });
 }
 
 pub fn wideState(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, ahead: []const u32) !void {
@@ -910,12 +1474,13 @@ pub fn wideState(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, a
     defer m.route_spec = spec_was;
     m.route_spec = false;
     const p = m.plans orelse return dsv41_forward.extendState(m, ids, dsv41_weights.SPAN, vision, ahead);
-    var wide_guard = try p.host.beginWide();
+    var wide_guard = try p.host.beginWideBand(plan.region.wide_band_limit);
     defer wide_guard.deinit();
     {
         const scope = try GemmScope.begin();
         defer scope.end();
         dsv41_forward.extendState(m, ids, dsv41_weights.SPAN, vision, ahead) catch |e| {
+            noteWideRefusal(m, p, ids.len);
             dsv41_moe.pipeDrain(m.pipeCtx()) catch {};
             return e;
         };
@@ -1312,6 +1877,7 @@ pub const EnvelopeKeyInput = struct {
     has_suppress: bool = false,
     alignment: u64 = plan.region.default_alignment,
     guard: u64 = plan.region.test_guard,
+    wide_band_limit: u64 = plan.region.wide_band_limit,
     act_dtype: u32 = 0,
     qat_on: bool = false,
     spill_pools: bool = false,
@@ -1393,6 +1959,7 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     d.addInt("has suppress", @intFromBool(in.has_suppress));
     d.addInt("alignment", in.alignment);
     d.addInt("guard", in.guard);
+    d.addInt("wide band limit", in.wide_band_limit);
     d.addInt("act dtype", in.act_dtype);
     d.addInt("qat on", @intFromBool(in.qat_on));
     d.addInt("spill pools", @intFromBool(in.spill_pools));
@@ -1462,6 +2029,7 @@ pub fn envelopeKeyFor(
         .vision_downsample = if (v) |vis| vis.downsample else 0,
         .vision_max_tokens = if (v) |vis| vis.max_tokens else 0,
         .has_suppress = has_suppress,
+        .wide_band_limit = plan.region.wide_band_limit,
         .act_dtype = @bitCast(@intFromEnum(m.act)),
         .qat_on = m.qat_on,
         .spill_pools = m.cfg.spill_pools,
@@ -1620,4 +2188,69 @@ test "dsv41 plan: envelopeKey invalidates on every key input mutation" {
     var m_vq = base;
     m_vq.vision_quantized = !base.vision_quantized;
     try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_vq)));
+
+    var m_band = base;
+    m_band.wide_band_limit = 0;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_band)));
+}
+
+test "dsv41 plan: per-mode fixed_sizes keeps CED-only large fixed asks from triggering moving_ask warnings" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const mib: u64 = 1 << 20;
+    const ced_only_fixed: u64 = 96 * mib; // > wide_band_limit (64 MiB), fixed across starts in CED mode only
+
+    const makeTrace = struct {
+        fn build(alloc: std.mem.Allocator, big: u64, small: u64) !plan_trace.Trace {
+            var r = plan_trace.Recorder.begin(alloc);
+            defer r.deinit();
+            const a = try r.ask(big, false, false);
+            const b = try r.ask(small, false, false);
+            r.free(b);
+            r.free(a);
+            return r.end();
+        }
+    }.build;
+
+    var plain_deep_tr = [_]plan_trace.Trace{try makeTrace(gpa, 128 * mib, 4 * mib)};
+    defer plain_deep_tr[0].deinit();
+    var ced_lo_tr = [_]plan_trace.Trace{try makeTrace(gpa, ced_only_fixed, 2 * mib)};
+    defer ced_lo_tr[0].deinit();
+    var ced_mid_tr = [_]plan_trace.Trace{try makeTrace(gpa, ced_only_fixed, 4 * mib)};
+    defer ced_mid_tr[0].deinit();
+    var ced_hi_tr = [_]plan_trace.Trace{try makeTrace(gpa, ced_only_fixed, 6 * mib)};
+    defer ced_hi_tr[0].deinit();
+
+    const plain_deep: Passes = .{ .gpa = gpa, .traces = &plain_deep_tr };
+    const ced_lo: Passes = .{ .gpa = gpa, .traces = &ced_lo_tr };
+    const ced_mid: Passes = .{ .gpa = gpa, .traces = &ced_mid_tr };
+    const ced_hi: Passes = .{ .gpa = gpa, .traces = &ced_hi_tr };
+
+    // Verify a CED-only fixed ask checked against CED's own deepest fixed_sizes stays below wide_band_limit,
+    // while the genuinely start-dependent small ask (2..6 MiB) is still tracked accurately.
+    var ced_fixed: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer ced_fixed.deinit(gpa);
+    for (ced_hi.traces) |*tr| for (tr.asks) |a| {
+        if (!a.host and !a.external) try ced_fixed.put(gpa, a.bytes, {});
+    };
+    var pl: Plans = .{ .gpa = gpa, .reach = 4096 };
+    defer pl.deinit();
+    var stats: SweepStats = .{};
+    _ = try foldSweepPasses(&pl, &ced_lo, 0, &ced_fixed, &stats);
+    _ = try foldSweepPasses(&pl, &ced_mid, 1024, &ced_fixed, &stats);
+    _ = try foldSweepPasses(&pl, &ced_hi, 2048, &ced_fixed, &stats);
+    const ok = try tryEvalAffineInterval(&pl, 512, 0, &ced_lo, 2, &ced_mid, 4, &ced_hi, 1, &ced_fixed, &stats);
+    try t.expect(ok);
+    try t.expectEqual(@as(usize, 5), stats.starts);
+    try t.expectEqual(@as(u64, 6 * mib), stats.moving_ask);
+    try t.expect(stats.moving_ask <= plan.region.wide_band_limit);
+
+    // Contrast: checking CED traces against plain's fixed_sizes would have falsely flagged `ced_only_fixed`.
+    var plain_fixed: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer plain_fixed.deinit(gpa);
+    for (plain_deep.traces) |*tr| for (tr.asks) |a| {
+        if (!a.host and !a.external) try plain_fixed.put(gpa, a.bytes, {});
+    };
+    try t.expect(!plain_fixed.contains(ced_only_fixed));
+    try t.expect(ced_fixed.contains(ced_only_fixed));
 }
