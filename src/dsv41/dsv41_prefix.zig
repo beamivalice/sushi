@@ -791,7 +791,8 @@ pub fn captureCheckpoint(allocator: std.mem.Allocator, xfm: *transformer.Trunk, 
 /// Gives the SSD tier this model's split of its restore points.
 /// On Cooler, marks `points_hold_state = true` so commits persist without allocating `[1, 1, n, 1]` row marker arrays.
 pub fn setDiskGrownSpec(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, disk: *kv_disk_cache.DiskTier) !void {
-    return setDiskGrownSpecWithExtra(allocator, config, disk, 0);
+    const extra: usize = if (config.loop.active) (if (config.dsv41) |c| c.loopExtraLayers() else 0) else 0;
+    return setDiskGrownSpecWithExtra(allocator, config, disk, extra);
 }
 
 /// `setDiskGrownSpec` with `extra_layers` pass window rings (0 extra when loop is off).
@@ -856,8 +857,19 @@ pub const LoopKey = struct {
 
 /// The SSD namespace of a loaded DeepSeek model: `layoutKey` over the boot's arms, TP world size, and the expert drop list it names,
 /// and the Engram token map it runs (the pack's `engram_token_map.json` or the built-in one): every Engram row reads it.
+/// Salts with `LoopKey` whenever looped reasoning (`depth > 1` or a `control` adapter) is active on the model.
 pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, model_dir: []const u8, xfm: *transformer.Trunk) !?[]u8 {
-    return diskLayoutKeyWithLoop(allocator, config, model_dir, xfm, .{});
+    const m = xfm.arch_state.dsv41.model.?;
+    const lk: LoopKey = if (m.loop) |lp|
+        (if (lp.depth > 1 or lp.meta.control) .{
+            .digest = lp.digest,
+            .depth = @intCast(lp.depth),
+            .cd_omega_bits = @bitCast(lp.cd_omega),
+            .cd_ref = @backingInt(lp.cd_ref),
+        } else .{})
+    else
+        .{};
+    return diskLayoutKeyWithLoop(allocator, config, model_dir, xfm, lk);
 }
 
 /// `diskLayoutKey` salted with `loop_key` so looped and stock prefix entries never collide on SSD/RAM.
@@ -1478,6 +1490,7 @@ test "diskLayoutKey: L-70 separates single-node and TP boots sharing one SSD pre
     mdl.dspark_exact = true;
     mdl.hc_mix_nax = true;
     mdl.token_map = &.{};
+    mdl.loop = null;
 
     var xfm: transformer.Trunk = undefined;
     xfm.arch_state = .{};
@@ -1573,6 +1586,7 @@ test "diskLayoutKeyWithLoop: bit-exact invariant when loop is off and strictly d
     mdl.dspark_exact = true;
     mdl.hc_mix_nax = true;
     mdl.token_map = &.{};
+    mdl.loop = null;
 
     var xfm: transformer.Trunk = undefined;
     xfm.arch_state = .{};

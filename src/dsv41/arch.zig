@@ -149,8 +149,9 @@ pub fn adoptPlan(config: *Config) void {
     if (config.dsv41) |*c| c.spill_pools = !config.expert_resident;
 }
 
-/// The wide forward's arms the load recorded (`dsv41_model.setFused`), which admission prices.
+/// The wide forward's arms and loop metadata the load recorded, which admission and billing read.
 pub fn adoptLoaded(config: *Config, loaded: *const Config) void {
+    config.loop = loaded.loop;
     if (config.dsv41) |*c| {
         c.wide_arms = loaded.dsv41.?.wide_arms;
         c.spill_pools = loaded.dsv41.?.spill_pools;
@@ -175,7 +176,8 @@ pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir
 
 pub fn residentExtra(config: *const Config) u64 {
     const c = config.dsv41 orelse return 0;
-    return @import("dsv41_engram.zig").cacheBytes(c.engram);
+    const loop_bytes: u64 = if (config.loop.active) bill.loopResidentBytes(c.loopResidentBytes()) else 0;
+    return @import("dsv41_engram.zig").cacheBytes(c.engram) +| loop_bytes;
 }
 
 pub const media = @import("dsv41_media.zig"); // slot:media (S2f)
@@ -254,14 +256,14 @@ fn archWarmMarker(
     d.add("dsv41 arch warm", &scope);
     d.addInt("width", width);
     d.addInt("joined", if (m.serves_rows) m.servedJoinedRows() else 1);
-    d.addInt("act", @as(u32, @bitCast(@intFromEnum(m.act))));
+    d.addInt("act", @as(u32, @bitCast(@backingInt(m.act))));
     d.addInt("embed affine", @intFromBool(m.embed.scales.ctx != null));
     d.addInt("embed bits", @intCast(@max(m.embed.bits, 0)));
     d.addInt("embed group", @intCast(@max(m.embed.group, 0)));
     d.addInt("head lin", linRateTag(m.head));
     for (m.layers) |*ly| {
         for ([_]@import("dsv41_weights.zig").Lin{
-            ly.wq_a,      ly.wq_b,      ly.wkv,       ly.wo_a,      ly.wo_b,
+            ly.wq_a,      ly.wq_b,      ly.wkv,       ly.wo_a, ly.wo_b,
             ly.shared[0], ly.shared[1], ly.shared[2],
         }) |l| d.addInt("trunk lin", linRateTag(l));
         if (ly.comp) |cw| {
@@ -300,6 +302,13 @@ fn archWarmMarker(
     if (tp.on()) {
         d.addInt("tp rank", tp.rank);
         d.addInt("tp world_size", tp.size);
+    }
+    if (m.loop) |lp| {
+        d.addInt("loop active", 1);
+        d.addInt("loop depth", lp.depth);
+        d.addInt("loop core start", lp.meta.core_start);
+        d.addInt("loop core end", lp.meta.core_end);
+        d.addInt("loop cd armed", @intFromBool(lp.cdArmed()));
     }
     return d.hex();
 }

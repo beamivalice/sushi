@@ -433,6 +433,9 @@ pub const State = struct {
     layers: []LState,
     /// Heap-allocated extra window rings for looped passes (q >= 1); empty when loop is off (0 extra allocs).
     extra_rings: []LState = &.{},
+    /// Pre-allocated external verify snapshot rings for `extra_rings` (0 allocs when loop or DSpark is off),
+    /// so `initVerifyExtra` inside a D97 narrow frame copies in place with zero `PlanEscape`.
+    verify_extra_rings: []Ring = &.{},
     /// Per-extra-ring SSD restore row counts (`2 * extra_rings.len`), allocated only when `extra_rings.len > 0`.
     restore_extra_counts: [][2]usize = &.{},
     /// The request's compressed token ids (Engram look-back).
@@ -476,7 +479,21 @@ pub const State = struct {
             l.* = .{ .win = try Ring.init(cap, width, dt, s) };
             made += 1;
         }
+        var v_rings: []Ring = &.{};
+        var v_made: usize = 0;
+        errdefer {
+            for (v_rings[0..v_made]) |*r| r.deinit();
+            if (v_rings.len != 0) self.gpa.free(v_rings);
+        }
+        if (self.ds.len > 0 and mlx.engine.isStream(s)) {
+            v_rings = try self.gpa.alloc(Ring, count);
+            for (v_rings) |*r| {
+                r.* = try Ring.init(cap, width, dt, s);
+                v_made += 1;
+            }
+        }
         self.extra_rings = rings;
+        self.verify_extra_rings = v_rings;
         self.restore_extra_counts = counts;
     }
 
@@ -489,6 +506,11 @@ pub const State = struct {
         if (self.restore_extra_counts.len != 0) {
             self.gpa.free(self.restore_extra_counts);
             self.restore_extra_counts = &.{};
+        }
+        if (self.verify_extra_rings.len != 0) {
+            for (self.verify_extra_rings) |*r| r.deinit();
+            self.gpa.free(self.verify_extra_rings);
+            self.verify_extra_rings = &.{};
         }
         if (self.extra_rings.len != 0) {
             for (self.extra_rings) |*l| l.deinit();
@@ -543,9 +565,10 @@ pub const State = struct {
         const v = &(self.verify orelse return error.Dsv41NoVerify);
         const n = self.extra_rings.len;
         if (n == 0 or v.extra_rings.len != 0) return;
-        const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+        const use_fixed = mlx.engine.isStream(s) and self.verify_extra_rings.len == n;
+        const owned = if (!use_fixed and mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
         defer if (owned) |o| o.end();
-        if (mlx.engine.isStream(s)) {
+        if (!use_fixed and mlx.engine.isStream(s)) {
             const lens = try self.gpa.alloc(usize, 3 * n);
             defer self.gpa.free(lens);
             for (self.extra_rings, 0..) |*ls, i| {
@@ -582,22 +605,28 @@ pub const State = struct {
             };
         }
         for (self.extra_rings, 0..) |*ls, i| {
-            var snap = try Ring.init(ls.win.cap, ls.win.width, ls.win.dt, s);
-            errdefer snap.deinit();
-            if (mlx.engine.isStream(s)) {
-                try snap.writeAll(ls.win.buf.array, s);
+            if (use_fixed) {
+                var dst = &self.verify_extra_rings[i];
+                try dst.writeAll(ls.win.buf.array, s);
+                rings[i] = .{ .win = .{ .buf = dst.buf.share(), .cap = dst.cap, .width = dst.width, .dt = ls.win.dt } };
             } else {
-                const copy = try ownedRows(ls.win.buf.array, ls.win.cap, s);
-                errdefer _ = mlx.mlx_array_free(copy);
-                try mlx.check(mlx.mlx_array_eval(copy));
-                snap.replace(copy);
+                var snap = try Ring.init(ls.win.cap, ls.win.width, ls.win.dt, s);
+                errdefer snap.deinit();
+                if (mlx.engine.isStream(s)) {
+                    try snap.writeAll(ls.win.buf.array, s);
+                } else {
+                    const copy = try ownedRows(ls.win.buf.array, ls.win.cap, s);
+                    errdefer _ = mlx.mlx_array_free(copy);
+                    try mlx.check(mlx.mlx_array_eval(copy));
+                    snap.replace(copy);
+                }
+                rings[i] = .{ .win = snap };
             }
-            rings[i] = .{ .win = snap };
             made += 1;
             comp_used[i] = if (ls.comp) |r| r.used else 0;
             idx_used[i] = if (ls.idx_k) |r| r.used else 0;
-            pend_kv[i] = try ownedRows(ls.pend_kv, rowsOf(ls.pend_kv), s);
-            pend_gate[i] = try ownedRows(ls.pend_gate, rowsOf(ls.pend_gate), s);
+            pend_kv[i] = if (ls.pend_kv.ctx != null) try ownedRows(ls.pend_kv, rowsOf(ls.pend_kv), s) else none;
+            pend_gate[i] = if (ls.pend_gate.ctx != null) try ownedRows(ls.pend_gate, rowsOf(ls.pend_gate), s) else none;
             p_made += 1;
         }
         v.extra_rings = rings;
@@ -1400,6 +1429,13 @@ pub const PassFixed = struct {
     urows: [max_joined_slots]?A = @splat(null),
     cand_i32: [max_joined_slots]?A = @splat(null),
     cand_bool: [max_joined_slots]?A = @splat(null),
+    /// Loop-active (`loop_extra_layers > 0`) fixed owners for anchor stream, CD reference, and anchor selection.
+    anchor_x: ?A = null,
+    anchor_pre: ?A = null,
+    cd_ref: ?A = null,
+    sel_topk: [max_joined_slots]?A = @splat(null),
+    sel_cand_i32: [max_joined_slots]?A = @splat(null),
+    sel_cand_bool: [max_joined_slots]?A = @splat(null),
     x_cap: c_int = 0,
     cpre_cap: c_int = 0,
     target_cap: c_int = 0,
@@ -1493,6 +1529,14 @@ pub const PassFixed = struct {
             try fixed_ring.ensureSlice(self.cand_i32[0..n_slots], self.cand_i32_cap, .int32, s);
             try fixed_ring.ensureSlice(self.cand_bool[0..n_slots], self.cand_bool_cap, .bool_, s);
         }
+        if (c.loopExtraLayers() > 0) {
+            try fixed_ring.ensureCap(&self.anchor_x, self.x_cap, act, s);
+            try fixed_ring.ensureCap(&self.anchor_pre, self.cpre_cap, .float32, s);
+            try fixed_ring.ensureCap(&self.cd_ref, self.x_cap, act, s);
+            if (self.topk_cap > 0) try fixed_ring.ensureSlice(self.sel_topk[0..n_slots], self.topk_cap, .int32, s);
+            if (self.cand_i32_cap > 0) try fixed_ring.ensureSlice(self.sel_cand_i32[0..n_slots], self.cand_i32_cap, .int32, s);
+            if (self.cand_bool_cap > 0) try fixed_ring.ensureSlice(self.sel_cand_bool[0..n_slots], self.cand_bool_cap, .bool_, s);
+        }
         return self;
     }
 
@@ -1507,6 +1551,12 @@ pub const PassFixed = struct {
         fixed_ring.freeSlice(&self.urows);
         fixed_ring.freeSlice(&self.cand_i32);
         fixed_ring.freeSlice(&self.cand_bool);
+        fixed_ring.freeOne(&self.anchor_x);
+        fixed_ring.freeOne(&self.anchor_pre);
+        fixed_ring.freeOne(&self.cd_ref);
+        fixed_ring.freeSlice(&self.sel_topk);
+        fixed_ring.freeSlice(&self.sel_cand_i32);
+        fixed_ring.freeSlice(&self.sel_cand_bool);
     }
 
     pub fn bytes(self: *const PassFixed) u64 {
@@ -1521,6 +1571,12 @@ pub const PassFixed = struct {
         for (self.urows) |b| total += optBytes(b);
         for (self.cand_i32) |b| total += optBytes(b);
         for (self.cand_bool) |b| total += optBytes(b);
+        total += optBytes(self.anchor_x);
+        total += optBytes(self.anchor_pre);
+        total += optBytes(self.cd_ref);
+        for (self.sel_topk) |b| total += optBytes(b);
+        for (self.sel_cand_i32) |b| total += optBytes(b);
+        for (self.sel_cand_bool) |b| total += optBytes(b);
         return total;
     }
 };

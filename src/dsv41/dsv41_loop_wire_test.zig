@@ -1,0 +1,976 @@
+//! End-to-end Cooler-native looped reasoning tests for DeepSeek-V4.1 (`DSV41_STQ_TINY`):
+//! synthetic in-test loop exports (zero binary blobs) covering T=1 stock parity, T=2/T=3
+//! forward & reference parity, shared-input LoRA stacking, grouped wo_a, joined multi-row
+//! decode with mixed `thinking_mask`, DSpark verify + `extra_rings` rollback, prefix-cache
+//! namespace isolation & capture/restore, billing/refusals, and D97 sealed plans (0 late
+//! pipelines, 0 PlanEscape, 0 leaks).
+const std = @import("std");
+const testing = std.testing;
+const mlx = @import("../mlx.zig");
+const core = @import("../tensor/core.zig");
+const loop_ops = @import("../tensor/loop_ops.zig");
+const trunk_mod = @import("../trunk.zig");
+const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
+const cooler_side = @import("../cooler_side.zig");
+const test_support = @import("../test_support.zig");
+const exl3 = @import("sushi_exl3");
+
+const arch = @import("arch.zig");
+const dsv41_bill = @import("dsv41_bill.zig");
+const dsv41_config = @import("dsv41_config.zig");
+const dsv41_forward = @import("dsv41_forward.zig");
+const dsv41_loop = @import("dsv41_loop.zig");
+const dsv41_lora = @import("dsv41_lora.zig");
+const dsv41_model = @import("dsv41_model.zig");
+const dsv41_plan = @import("dsv41_plan.zig");
+const dsv41_prefix = @import("dsv41_prefix.zig");
+const dsv41_state = @import("dsv41_state.zig");
+const dsv41_warm = @import("dsv41_warm.zig");
+const dsv41_weights = @import("dsv41_weights.zig");
+
+const A = mlx.mlx_array;
+
+fn evalSlice(a: A) ![]const f32 {
+    try mlx.check(mlx.mlx_array_eval(a));
+    const n = mlx.mlx_array_size(a);
+    return (mlx.mlx_array_data_float32(a) orelse return error.InvalidDsv41Input)[0..n];
+}
+
+fn fillDet(dst: []f32, seed: u64, scale: f32) void {
+    var x = seed | 1;
+    for (dst) |*v| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        const u: f32 = @floatFromInt(x & 0xFFFF);
+        v.* = ((u / 32768.0) - 1.0) * scale;
+    }
+}
+
+const TensorSpec = struct {
+    name: []const u8,
+    shape: []const usize,
+    data: []const f32,
+};
+
+fn buildSafetensors(gpa: std.mem.Allocator, specs: []const TensorSpec) ![]u8 {
+    var hdr: std.ArrayList(u8) = .empty;
+    defer hdr.deinit(gpa);
+    try hdr.append(gpa, '{');
+    var off: usize = 0;
+    for (specs, 0..) |sp, idx| {
+        if (idx > 0) try hdr.append(gpa, ',');
+        const nbytes = sp.data.len * @sizeOf(f32);
+        var buf: [256]u8 = undefined;
+        const head = try std.fmt.bufPrint(&buf, "\"{s}\":{{\"dtype\":\"F32\",\"shape\":[", .{sp.name});
+        try hdr.appendSlice(gpa, head);
+        for (sp.shape, 0..) |d, si| {
+            const s = try std.fmt.bufPrint(&buf, "{s}{d}", .{ if (si > 0) "," else "", d });
+            try hdr.appendSlice(gpa, s);
+        }
+        const tail = try std.fmt.bufPrint(&buf, "],\"data_offsets\":[{d},{d}]}}", .{ off, off + nbytes });
+        try hdr.appendSlice(gpa, tail);
+        off += nbytes;
+    }
+    try hdr.append(gpa, '}');
+
+    const total = 8 + hdr.items.len + off;
+    const out = try gpa.alloc(u8, total);
+    errdefer gpa.free(out);
+    std.mem.writeInt(u64, out[0..8], hdr.items.len, .little);
+    @memcpy(out[8 .. 8 + hdr.items.len], hdr.items);
+    var pos = 8 + hdr.items.len;
+    for (specs) |sp| {
+        const bytes = std.mem.sliceAsBytes(sp.data);
+        @memcpy(out[pos .. pos + bytes.len], bytes);
+        pos += bytes.len;
+    }
+    return out;
+}
+
+const SyntheticOpts = struct {
+    core: [2]u32 = .{ 6, 7 },
+    coda_layers: []const u32 = &.{7},
+    passes: u32 = 3,
+    entry_rank: u32 = 4,
+    lora_rank: u32 = 4,
+    lora_alpha: f32 = 2.0,
+    round: dsv41_loop.Round = .trainer,
+    control: bool = false,
+    zero_entry: bool = false,
+    zero_lora_b: bool = false,
+    seed: u64 = 0x51A7,
+};
+
+fn writeSyntheticWideAdapter(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    sub: []const u8,
+    c: *const dsv41_config.Config,
+    layers: []const u32,
+    rank: u32,
+    alpha: f32,
+    zero_b: bool,
+    seed_base: u64,
+) !void {
+    try dir.createDirPath(io, sub);
+    const geom = dsv41_lora.Geometry.of(c);
+    const targets = [_]dsv41_lora.Target{ .shexp_w1, .shexp_w2, .shexp_w3, .wkv, .wo_a, .wo_b, .wq_a, .wq_b };
+
+    var specs: std.ArrayList(TensorSpec) = .empty;
+    defer {
+        for (specs.items) |sp| {
+            gpa.free(sp.name);
+            gpa.free(sp.shape);
+            gpa.free(sp.data);
+        }
+        specs.deinit(gpa);
+    }
+
+    var seed = seed_base;
+    for (layers) |li| {
+        for (targets) |t| {
+            const dims: [2]usize = switch (t) {
+                .wq_a => .{ geom.dim, geom.q_lora },
+                .wq_b => .{ geom.q_lora, geom.q_out },
+                .wkv => .{ geom.dim, geom.kv_out },
+                .wo_a => .{ geom.gin, geom.o_lora },
+                .wo_b => .{ geom.o_in, geom.dim },
+                .shexp_w1, .shexp_w3 => .{ geom.dim, geom.inter },
+                .shexp_w2 => .{ geom.inter, geom.dim },
+                else => unreachable,
+            };
+            const groups: usize = if (t == .wo_a) geom.o_groups else 1;
+            for (0..groups) |g| {
+                const prefix = switch (t) {
+                    .wq_a, .wq_b, .wkv, .wo_b => try std.fmt.allocPrint(gpa, "blocks.{d}.attn.linears.{s}", .{ li, @tagName(t) }),
+                    .wo_a => try std.fmt.allocPrint(gpa, "blocks.{d}.attn.linears.wo_a.g{d}", .{ li, g }),
+                    .shexp_w1, .shexp_w2, .shexp_w3 => try std.fmt.allocPrint(gpa, "blocks.{d}.ffn.shared_experts.{s}", .{ li, @tagName(t)[6..] }),
+                    else => unreachable,
+                };
+                defer gpa.free(prefix);
+
+                // lora_a: [in, rank]
+                {
+                    const nm = try std.fmt.allocPrint(gpa, "{s}.lora_a", .{prefix});
+                    errdefer gpa.free(nm);
+                    const sh = try gpa.dupe(usize, &.{ dims[0], rank });
+                    errdefer gpa.free(sh);
+                    const dat = try gpa.alloc(f32, dims[0] * rank);
+                    errdefer gpa.free(dat);
+                    seed +%= 0x9E37_79B9;
+                    fillDet(dat, seed, 0.08);
+                    try specs.append(gpa, .{ .name = nm, .shape = sh, .data = dat });
+                }
+                // lora_b: [rank, out]
+                {
+                    const nm = try std.fmt.allocPrint(gpa, "{s}.lora_b", .{prefix});
+                    errdefer gpa.free(nm);
+                    const sh = try gpa.dupe(usize, &.{ rank, dims[1] });
+                    errdefer gpa.free(sh);
+                    const dat = try gpa.alloc(f32, rank * dims[1]);
+                    errdefer gpa.free(dat);
+                    seed +%= 0x85EB_CA6B;
+                    if (zero_b) @memset(dat, 0) else fillDet(dat, seed, 0.08);
+                    try specs.append(gpa, .{ .name = nm, .shape = sh, .data = dat });
+                }
+            }
+        }
+    }
+
+    const payload = try buildSafetensors(gpa, specs.items);
+    defer gpa.free(payload);
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(payload, &sha, .{});
+    const sha_hex = std.fmt.bytesToHex(sha, .lower);
+
+    var layers_json: std.ArrayList(u8) = .empty;
+    defer layers_json.deinit(gpa);
+    for (layers, 0..) |li, i| {
+        var lb: [32]u8 = undefined;
+        const s = try std.fmt.bufPrint(&lb, "{s}{d}", .{ if (i > 0) "," else "", li });
+        try layers_json.appendSlice(gpa, s);
+    }
+
+    const cfg_json = try std.fmt.allocPrint(
+        gpa,
+        "{{\"format\":\"{s}\",\"engine_semantics\":\"{s}\",\"activation_mode\":\"checkpoint\"," ++
+            "\"rank\":{d},\"alpha\":{d},\"adapter_layers\":[{s}],\"wo_a_groups\":{d}," ++
+            "\"targets\":[\"shexp_w1\",\"shexp_w2\",\"shexp_w3\",\"wkv\",\"wo_a\",\"wo_b\",\"wq_a\",\"wq_b\"]," ++
+            "\"adapter_sha256\":\"{s}\"}}",
+        .{
+            dsv41_lora.format_wide,
+            dsv41_lora.engine_semantics,
+            rank,
+            alpha,
+            layers_json.items,
+            geom.o_groups,
+            sha_hex,
+        },
+    );
+    defer gpa.free(cfg_json);
+
+    const cfg_path = try std.fs.path.join(gpa, &.{ sub, "adapter_config.json" });
+    defer gpa.free(cfg_path);
+    const bin_path = try std.fs.path.join(gpa, &.{ sub, "adapter.safetensors" });
+    defer gpa.free(bin_path);
+    try dir.writeFile(io, .{ .sub_path = cfg_path, .data = cfg_json });
+    try dir.writeFile(io, .{ .sub_path = bin_path, .data = payload });
+}
+
+fn writeSyntheticLoopExport(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    sub: []const u8,
+    c: *const dsv41_config.Config,
+    opts: SyntheticOpts,
+) ![:0]u8 {
+    try dir.createDirPath(io, sub);
+    const n_entries = opts.passes - 1;
+    var specs: std.ArrayList(TensorSpec) = .empty;
+    defer {
+        for (specs.items) |sp| {
+            gpa.free(sp.name);
+            gpa.free(sp.shape);
+            gpa.free(sp.data);
+        }
+        specs.deinit(gpa);
+    }
+    var seed = opts.seed;
+    const D: usize = c.dim;
+    const hc: usize = c.hc_mult;
+    const er: usize = opts.entry_rank;
+    for (1..n_entries + 1) |q| {
+        const entries = [_]struct { []const u8, [2]usize, f32 }{
+            .{ "gs", .{ hc, D }, if (opts.zero_entry) 0.0 else 0.35 },
+            .{ "gm", .{ hc, D }, if (opts.zero_entry) 0.0 else 0.20 },
+            .{ "a", .{ 2 * D, er }, 0.08 },
+            .{ "b", .{ er, D }, 0.08 },
+        };
+        for (entries) |en| {
+            const nm = try std.fmt.allocPrint(gpa, "entry.p{d}.{s}", .{ q, en[0] });
+            errdefer gpa.free(nm);
+            const sh = try gpa.dupe(usize, &en[1]);
+            errdefer gpa.free(sh);
+            const dat = try gpa.alloc(f32, en[1][0] * en[1][1]);
+            errdefer gpa.free(dat);
+            seed +%= 0xC2B2_AE35;
+            if (en[2] == 0.0) @memset(dat, 0) else fillDet(dat, seed, en[2]);
+            try specs.append(gpa, .{ .name = nm, .shape = sh, .data = dat });
+        }
+    }
+    const entry_bin = try buildSafetensors(gpa, specs.items);
+    defer gpa.free(entry_bin);
+    var entry_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(entry_bin, &entry_sha, .{});
+    const entry_hex = std.fmt.bytesToHex(entry_sha, .lower);
+
+    var core_layers: std.ArrayList(u32) = .empty;
+    defer core_layers.deinit(gpa);
+    for (opts.core[0]..opts.core[1]) |li| try core_layers.append(gpa, @intCast(li));
+
+    const core_sub = try std.fs.path.join(gpa, &.{ sub, "core" });
+    defer gpa.free(core_sub);
+    try writeSyntheticWideAdapter(gpa, io, dir, core_sub, c, core_layers.items, opts.lora_rank, opts.lora_alpha, opts.zero_lora_b, opts.seed ^ 0x1111);
+
+    const has_coda = opts.coda_layers.len > 0;
+    if (has_coda) {
+        const coda_sub = try std.fs.path.join(gpa, &.{ sub, "coda" });
+        defer gpa.free(coda_sub);
+        try writeSyntheticWideAdapter(gpa, io, dir, coda_sub, c, opts.coda_layers, opts.lora_rank, opts.lora_alpha, opts.zero_lora_b, opts.seed ^ 0x2222);
+    }
+
+    const scale = opts.lora_alpha / @as(f32, @floatFromInt(opts.lora_rank));
+    const adapters_json: []const u8 = if (has_coda) "{\"core\":{},\"coda\":{}}" else "{\"core\":{}}";
+    const loop_json = try std.fmt.allocPrint(
+        gpa,
+        "{{\"format\":\"{s}\",\"core\":[{d},{d}],\"passes\":{d},\"entry_rank\":{d},\"hidden\":{d},\"hc_mult\":{d}," ++
+            "\"lora_scale\":{d},\"lora_round\":\"{s}\",\"control\":{s},\"entry_sha256\":\"{s}\",\"adapters\":{s}}}",
+        .{
+            dsv41_loop.format,
+            opts.core[0],
+            opts.core[1],
+            opts.passes,
+            opts.entry_rank,
+            c.dim,
+            c.hc_mult,
+            scale,
+            @tagName(opts.round),
+            if (opts.control) "true" else "false",
+            entry_hex,
+            adapters_json,
+        },
+    );
+    defer gpa.free(loop_json);
+
+    const json_path = try std.fs.path.join(gpa, &.{ sub, "loop.json" });
+    defer gpa.free(json_path);
+    const st_path = try std.fs.path.join(gpa, &.{ sub, "entry.safetensors" });
+    defer gpa.free(st_path);
+    try dir.writeFile(io, .{ .sub_path = json_path, .data = loop_json });
+    try dir.writeFile(io, .{ .sub_path = st_path, .data = entry_bin });
+    return dir.realPathFileAlloc(io, sub, gpa);
+}
+
+const TinyServed = struct {
+    gpa: std.mem.Allocator,
+    config: model_mod.ModelConfig,
+    weights: model_weights.Weights,
+    xfm: trunk_mod.Trunk,
+    was_engine: bool,
+
+    fn open(gpa: std.mem.Allocator, loop_spec: dsv41_loop.LoopSpec, dspark: bool, on_engine: bool) !TinyServed {
+        const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const was_engine = mlx.engine.enabled;
+        mlx.engine.enabled = on_engine;
+        errdefer test_support.restoreEngine(was_engine);
+
+        var cfg = try model_parse.parseConfig(io, gpa, dir);
+        errdefer cfg.deinit(gpa);
+        cfg.expert_streaming = true;
+        cfg.stream_mtp_head = dspark;
+        cfg.expert_cache_bytes = 64 << 20;
+        cfg.expert_source_dir = try gpa.dupe(u8, dir);
+        cfg.test_skip_warm = true;
+        cfg.loop.spec = loop_spec;
+        cooler_side.forTest(&cfg, on_engine);
+
+        var weights = try model_weights.loadWeightsForConfig(io, gpa, dir, &cfg, false);
+        errdefer weights.deinit();
+        var xfm = try trunk_mod.Trunk.init(io, gpa, cfg, &weights);
+        errdefer xfm.deinit();
+        arch.adoptLoaded(&cfg, &xfm.config);
+        return .{ .gpa = gpa, .config = cfg, .weights = weights, .xfm = xfm, .was_engine = was_engine };
+    }
+
+    fn deinit(self: *TinyServed) void {
+        self.xfm.deinit();
+        self.weights.deinit();
+        self.config.deinit(self.gpa);
+        test_support.restoreEngine(self.was_engine);
+    }
+
+    fn model(self: *TinyServed) *dsv41_model.Model {
+        return dsv41_state.modelOf(&self.xfm).?;
+    }
+};
+
+fn maxAbsDiff(a: []const f32, b: []const f32) f32 {
+    var m: f32 = 0;
+    for (a, b) |x, y| m = @max(m, @abs(x - y));
+    return m;
+}
+
+/// Independent host/f32 reference for `LoopCD-Hidden` (per-stream RMS rescale) on `[L, hc, D]`.
+fn refLoopCdHost(gpa: std.mem.Allocator, final_h: []const f32, ref_h: []const f32, L: usize, hc: usize, D: usize, omega: f32, mask: u32) ![]f32 {
+    const out = try gpa.alloc(f32, final_h.len);
+    for (0..L) |r| {
+        const apply = omega != 0 and (mask == 0xFFFF_FFFF or (r < 32 and ((mask >> @intCast(r)) & 1) != 0));
+        for (0..hc) |h| {
+            const base = (r * hc + h) * D;
+            if (!apply) {
+                @memcpy(out[base..][0..D], final_h[base..][0..D]);
+                continue;
+            }
+            var sf: f64 = 0;
+            var sh: f64 = 0;
+            for (0..D) |d| {
+                const ff: f64 = final_h[base + d];
+                const rf: f64 = ref_h[base + d];
+                const hv = ff + @as(f64, omega) * (ff - rf);
+                sf += ff * ff;
+                sh += hv * hv;
+            }
+            const rms_f = @sqrt(sf / @as(f64, @floatFromInt(D)) + 1e-6);
+            const rms_h = @sqrt(sh / @as(f64, @floatFromInt(D)) + 1e-6);
+            const ratio = rms_f / rms_h;
+            for (0..D) |d| {
+                const ff: f64 = final_h[base + d];
+                const rf: f64 = ref_h[base + d];
+                out[base + d] = @floatCast((ff + @as(f64, omega) * (ff - rf)) * ratio);
+            }
+        }
+    }
+    return out;
+}
+
+test "dsv41 loop wire: T=1 bit-exact stock, T=2/T=3 forward, stacked vs unstacked LoRA, zero-B no-op, and visit order (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+
+    var tiny_cfg = try dsv41_config.readFile(io, gpa, dir);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const exp_trainer = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_trainer", &tiny_cfg, .{ .round = .trainer });
+    defer gpa.free(exp_trainer);
+    const exp_sushi = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_sushi", &tiny_cfg, .{ .round = .sushi });
+    defer gpa.free(exp_sushi);
+    const exp_zero = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_zero", &tiny_cfg, .{ .zero_entry = true, .zero_lora_b = true });
+    defer gpa.free(exp_zero);
+
+    const prompt = [_]u32{ 1, 5, 9, 13, 17, 21 };
+    const step_tok = [_]u32{7};
+
+    // 1. Stock baseline (loop OFF)
+    const stock_prefill, const stock_step = blk: {
+        var srv = try TinyServed.open(gpa, .{}, false, true);
+        defer srv.deinit();
+        try testing.expect(!srv.config.loop.active);
+        try testing.expectEqual(@as(u32, 0), srv.config.dsv41.?.loopExtraLayers());
+        try testing.expectEqual(@as(u64, 0), srv.config.dsv41.?.loopResidentBytes());
+        const m = srv.model();
+        try testing.expect(m.loop == null);
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+        const lp = try dsv41_model.extend(m, &prompt, .last);
+        defer _ = mlx.mlx_array_free(lp);
+        const p_copy = try gpa.dupe(f32, try evalSlice(lp));
+        errdefer gpa.free(p_copy);
+        const ls = try dsv41_model.extend(m, &step_tok, .last);
+        defer _ = mlx.mlx_array_free(ls);
+        const s_copy = try gpa.dupe(f32, try evalSlice(ls));
+        break :blk .{ p_copy, s_copy };
+    };
+    defer gpa.free(stock_prefill);
+    defer gpa.free(stock_step);
+
+    // 2. T=1 (!control) MUST be bit-exact identical to stock, and zero-B+zero-entry at T=2 leaves sites unbound.
+    {
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_trainer, .depth = 1 }, false, true);
+        defer srv.deinit();
+        try testing.expect(srv.config.loop.active);
+        try testing.expectEqual(@as(u32, 1), srv.config.loop.depth);
+        try testing.expectEqual(@as(u32, 0), srv.config.dsv41.?.loopExtraLayers());
+        const m = srv.model();
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+        const lp = try dsv41_model.extend(m, &prompt, .last);
+        defer _ = mlx.mlx_array_free(lp);
+        try testing.expectEqualSlices(f32, stock_prefill, try evalSlice(lp));
+        const ls = try dsv41_model.extend(m, &step_tok, .last);
+        defer _ = mlx.mlx_array_free(ls);
+        try testing.expectEqualSlices(f32, stock_step, try evalSlice(ls));
+    }
+
+    // Zero-B + zero-entry: all LoRA sites stay null (zero-B skipped) and stacked down is null.
+    {
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_zero, .depth = 2 }, false, true);
+        defer srv.deinit();
+        const m = srv.model();
+        const lp = m.loop.?;
+        try testing.expect(lp.entries[0].zero);
+        try testing.expect(lp.core[0].q == null and lp.core[0].kv == null and lp.core[0].attn_in_stack == null and lp.core[0].ffn_in_stack == null);
+        try testing.expect(lp.coda[0].q == null and lp.coda[0].oa == null);
+    }
+
+    // 3. T=2 and T=3 (both .trainer and .sushi): verify stacked == unstacked BIT-FOR-BIT, visit schedule, and non-trivial delta.
+    for ([_]struct { []const u8, dsv41_loop.Round }{ .{ exp_trainer, .trainer }, .{ exp_sushi, .sushi } }) |case| {
+        var srv2 = try TinyServed.open(gpa, .{ .enabled = true, .dir = case[0], .depth = 2 }, false, true);
+        defer srv2.deinit();
+        try testing.expect(srv2.config.loop.active);
+        try testing.expectEqual(@as(u32, 2), srv2.config.loop.depth);
+        try testing.expectEqual(@as(u32, 3), srv2.config.loop.trained_passes);
+        try testing.expectEqual(@as(u32, 1), srv2.config.dsv41.?.loopExtraLayers());
+        try testing.expect(srv2.config.dsv41.?.loopResidentBytes() > 0);
+        // Visit schedule installed on expert_stream: 8 layers + 1 extra core visit = 9 visits.
+        const eng = srv2.xfm.expert_stream.?;
+        try testing.expectEqual(@as(usize, 9), eng.visitCount());
+        const want_visits = [_]u16{ 0, 1, 2, 3, 4, 5, 6, 6, 7 };
+        for (want_visits, 0..) |w, v| try testing.expectEqual(@as(?u16, w), eng.visitLayer(v));
+
+        const m = srv2.model();
+        const lp = m.loop.?;
+        try testing.expect(lp.core[0].attn_in_stack != null and lp.core[0].ffn_in_stack != null);
+        try testing.expect(lp.coda[0].attn_in_stack != null and lp.coda[0].ffn_in_stack != null);
+
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+
+        var visits_rec: std.ArrayList(usize) = .empty;
+        defer visits_rec.deinit(gpa);
+        m.visits_built = &visits_rec;
+        defer m.visits_built = null;
+
+        const lg_stacked = blk: {
+            const p = try dsv41_model.extend(m, &prompt, .last);
+            _ = mlx.mlx_array_free(p);
+            const s = try dsv41_model.extend(m, &step_tok, .last);
+            defer _ = mlx.mlx_array_free(s);
+            break :blk try gpa.dupe(f32, try evalSlice(s));
+        };
+        defer gpa.free(lg_stacked);
+
+        // Two forwards (prefill + step) => 2 * 9 = 18 visits: [0..8, 0..8].
+        try testing.expectEqual(@as(usize, 18), visits_rec.items.len);
+        for (0..9) |v| try testing.expectEqual(v, visits_rec.items[v]);
+        for (0..9) |v| try testing.expectEqual(v, visits_rec.items[9 + v]);
+        try testing.expect(maxAbsDiff(lg_stacked, stock_step) > 1e-4);
+
+        // Temporarily disable shared-input stacking & verify bit-exact parity vs unstacked LoRA.
+        const saved_core_attn = lp.core[0].attn_in_stack;
+        const saved_core_ffn = lp.core[0].ffn_in_stack;
+        const saved_coda_attn = lp.coda[0].attn_in_stack;
+        const saved_coda_ffn = lp.coda[0].ffn_in_stack;
+        lp.core[0].attn_in_stack = null;
+        lp.core[0].ffn_in_stack = null;
+        lp.coda[0].attn_in_stack = null;
+        lp.coda[0].ffn_in_stack = null;
+        defer {
+            lp.core[0].attn_in_stack = saved_core_attn;
+            lp.core[0].ffn_in_stack = saved_core_ffn;
+            lp.coda[0].attn_in_stack = saved_coda_attn;
+            lp.coda[0].ffn_in_stack = saved_coda_ffn;
+        }
+        dsv41_model.resetState(m);
+        const lg_unstacked = blk: {
+            const p = try dsv41_model.extend(m, &prompt, .last);
+            _ = mlx.mlx_array_free(p);
+            const s = try dsv41_model.extend(m, &step_tok, .last);
+            defer _ = mlx.mlx_array_free(s);
+            break :blk try gpa.dupe(f32, try evalSlice(s));
+        };
+        defer gpa.free(lg_unstacked);
+        try testing.expectEqualSlices(f32, lg_stacked, lg_unstacked);
+
+        // T=3 produces a distinct trajectory from T=2.
+        if (case[1] == .trainer) {
+            var srv3 = try TinyServed.open(gpa, .{ .enabled = true, .dir = case[0], .depth = 3 }, false, true);
+            defer srv3.deinit();
+            try testing.expectEqual(@as(u32, 2), srv3.config.dsv41.?.loopExtraLayers());
+            try testing.expectEqual(@as(usize, 10), srv3.xfm.expert_stream.?.visitCount());
+            const m3 = srv3.model();
+            const own3 = dsv41_model.ownBegin(m3);
+            defer dsv41_model.ownEnd(m3, own3);
+            const lent3 = dsv41_model.lendOwn(m3);
+            defer lent3.end();
+            const p3 = try dsv41_model.extend(m3, &prompt, .last);
+            _ = mlx.mlx_array_free(p3);
+            const s3 = try dsv41_model.extend(m3, &step_tok, .last);
+            defer _ = mlx.mlx_array_free(s3);
+            try testing.expect(maxAbsDiff(try evalSlice(s3), lg_stacked) > 1e-4);
+        }
+    }
+
+    // 4. Independent LoopCD-Hidden kernel parity check vs host f64 reference (mixed thinking_mask).
+    {
+        const s = mlx.engine.stream();
+        const was_eng = mlx.engine.enabled;
+        mlx.engine.enabled = true;
+        defer test_support.restoreEngine(was_eng);
+        const host = mlx.engine.enter(s);
+        defer host.end();
+        const wide = mlx.engine.widePhase();
+        defer wide.end();
+
+        const L: usize = 3;
+        const hc: usize = 4;
+        const D: usize = 64;
+        var f_buf: [L * hc * D]f32 = undefined;
+        var r_buf: [L * hc * D]f32 = undefined;
+        fillDet(&f_buf, 0xA1, 1.2);
+        fillDet(&r_buf, 0xB2, 1.2);
+        const fa = try mlx.newData(&f_buf, &.{ L, hc, D }, .float32);
+        defer _ = mlx.mlx_array_free(fa);
+        const ra = try mlx.newData(&r_buf, &.{ L, hc, D }, .float32);
+        defer _ = mlx.mlx_array_free(ra);
+        const mask: u32 = 0b101; // rows 0 & 2 thinking, row 1 non-thinking
+        const out = try loop_ops.loopCdHidden(s, fa, ra, 0.5, mask);
+        defer _ = mlx.mlx_array_free(out);
+        const got = try evalSlice(out);
+        const want = try refLoopCdHost(gpa, &f_buf, &r_buf, L, hc, D, 0.5, mask);
+        defer gpa.free(want);
+        try testing.expect(maxAbsDiff(got, want) < 1e-5);
+    }
+}
+
+test "dsv41 loop wire: joined multi-row decode with mixed thinking_mask is bit-exact vs solo M=1 (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+
+    var tiny_cfg = try dsv41_config.readFile(io, gpa, dir);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exp_dir = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_cd", &tiny_cfg, .{});
+    defer gpa.free(exp_dir);
+
+    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.5, .cd_ref = .prev }, false, true);
+    defer srv.deinit();
+    const m = srv.model();
+    m.serves_rows = true;
+
+    const prompt = [_]u32{ 2, 6, 10, 14, 18, 22 };
+    const step_tok = [_]u32{9};
+
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+
+    // Solo M=1 with thinking=true (cd_on=true) vs thinking=false (cd_on=false).
+    const solo_think = blk: {
+        var req: dsv41_model.Request = .{ .thinking = true };
+        defer req.deinit();
+        const sc = try dsv41_model.enterForward(m, &req);
+        defer sc.endForward();
+        m.loop.?.cd_on = true;
+        const armed_p = m.arm(.prefill);
+        const p = try dsv41_model.extend(m, &prompt, .last);
+        armed_p.end();
+        _ = mlx.mlx_array_free(p);
+        const armed_s = m.arm(.step);
+        defer armed_s.end();
+        const s = try dsv41_model.extend(m, &step_tok, .last);
+        defer _ = mlx.mlx_array_free(s);
+        break :blk try gpa.dupe(f32, try evalSlice(s));
+    };
+    defer gpa.free(solo_think);
+
+    const solo_direct = blk: {
+        var req: dsv41_model.Request = .{ .thinking = false };
+        defer req.deinit();
+        const sc = try dsv41_model.enterForward(m, &req);
+        defer sc.endForward();
+        m.loop.?.cd_on = false;
+        const armed_p = m.arm(.prefill);
+        const p = try dsv41_model.extend(m, &prompt, .last);
+        armed_p.end();
+        _ = mlx.mlx_array_free(p);
+        const armed_s = m.arm(.step);
+        defer armed_s.end();
+        const s = try dsv41_model.extend(m, &step_tok, .last);
+        defer _ = mlx.mlx_array_free(s);
+        break :blk try gpa.dupe(f32, try evalSlice(s));
+    };
+    defer gpa.free(solo_direct);
+    try testing.expect(maxAbsDiff(solo_think, solo_direct) > 1e-4);
+
+    // Joined 3-row decode mixing [thinking, non-thinking, thinking].
+    var reqs: [3]dsv41_model.Request = .{ .{ .thinking = true }, .{ .thinking = false }, .{ .thinking = true } };
+    defer for (&reqs) |*r| r.deinit();
+    for (&reqs) |*r| {
+        const sc = try dsv41_model.enterForward(m, r);
+        defer sc.endForward();
+        m.loop.?.cd_on = r.thinking;
+        const armed_p = m.arm(.prefill);
+        defer armed_p.end();
+        const p = try dsv41_model.extend(m, &prompt, .last);
+        _ = mlx.mlx_array_free(p);
+    }
+
+    const armed_r = m.arm(.rows);
+    defer armed_r.end();
+    const segs = [_]dsv41_forward.Seg{
+        .{ .request = &reqs[0], .ids = &step_tok, .loop_cd = true },
+        .{ .request = &reqs[1], .ids = &step_tok, .loop_cd = false },
+        .{ .request = &reqs[2], .ids = &step_tok, .loop_cd = true },
+    };
+    const joined = try dsv41_forward.extendRows(m, &segs);
+    defer _ = mlx.mlx_array_free(joined);
+    const jvals = try evalSlice(joined);
+    const V = m.cfg.vocab;
+    try testing.expectEqualSlices(f32, solo_think, jvals[0..V]);
+    try testing.expectEqualSlices(f32, solo_direct, jvals[V .. 2 * V]);
+    try testing.expectEqualSlices(f32, solo_think, jvals[2 * V .. 3 * V]);
+}
+
+test "dsv41 loop wire: DSpark verify partial accept and abortVerifyReq rollback of extra_rings (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+
+    var tiny_cfg = try dsv41_config.readFile(io, gpa, dir);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exp_dir = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_ds", &tiny_cfg, .{});
+    defer gpa.free(exp_dir);
+
+    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2 }, true, true);
+    defer srv.deinit();
+    const m = srv.model();
+    m.serves_rows = true;
+
+    const prompt = [_]u32{ 3, 7, 11, 15, 19, 23 };
+    const verify_ids = [_]u32{ 5, 12, 20, 28 };
+    const next_tok = [_]u32{31};
+
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+
+    // Reference: prefill + serial accept of verify_ids[0..2] + next_tok.
+    const ref_after_partial = blk: {
+        var req: dsv41_model.Request = .{};
+        defer req.deinit();
+        const sc = try dsv41_model.enterForward(m, &req);
+        defer sc.endForward();
+        const p = try dsv41_model.extend(m, &prompt, .last);
+        _ = mlx.mlx_array_free(p);
+        const a_s = m.arm(.step);
+        defer a_s.end();
+        for (verify_ids[0..2]) |tok| {
+            const x = try dsv41_model.extend(m, &.{tok}, .last);
+            _ = mlx.mlx_array_free(x);
+        }
+        const lg = try dsv41_model.extend(m, &next_tok, .last);
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try gpa.dupe(f32, try evalSlice(lg));
+    };
+    defer gpa.free(ref_after_partial);
+
+    // Reference: prefill + immediate next_tok (used to prove abortVerifyReq rolls back extra_rings cleanly).
+    const ref_after_abort = blk: {
+        var req: dsv41_model.Request = .{};
+        defer req.deinit();
+        const sc = try dsv41_model.enterForward(m, &req);
+        defer sc.endForward();
+        const p = try dsv41_model.extend(m, &prompt, .last);
+        _ = mlx.mlx_array_free(p);
+        const a_s = m.arm(.step);
+        defer a_s.end();
+        const lg = try dsv41_model.extend(m, &next_tok, .last);
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try gpa.dupe(f32, try evalSlice(lg));
+    };
+    defer gpa.free(ref_after_abort);
+
+    // 1. Verify 4 rows + partial accept (accepted = 1 -> keep 2 rows) + next decode step.
+    {
+        var req: dsv41_model.Request = .{};
+        defer req.deinit();
+        const sc = try dsv41_model.enterForward(m, &req);
+        defer sc.endForward();
+        const p = try dsv41_model.extend(m, &prompt, .last);
+        _ = mlx.mlx_array_free(p);
+        try testing.expectEqual(@as(usize, 1), req.state.?.extra_rings.len);
+
+        const v_lg = try dsv41_forward.verify(m, &verify_ids);
+        _ = mlx.mlx_array_free(v_lg);
+        try testing.expectEqual(@as(usize, 1), req.state.?.verify.?.extra_rings.len);
+        try dsv41_forward.finishVerify(m, 1);
+        try testing.expect(req.state.?.verify == null);
+        try testing.expectEqual(@as(usize, prompt.len + 2), req.state.?.n);
+
+        const a_s = m.arm(.step);
+        defer a_s.end();
+        const lg = try dsv41_model.extend(m, &next_tok, .last);
+        defer _ = mlx.mlx_array_free(lg);
+        try testing.expectEqualSlices(f32, ref_after_partial, try evalSlice(lg));
+    }
+
+    // 2. Grouped verify + abortVerifyReq: extra_rings must roll back to pre-verify bytes identically.
+    {
+        var req: dsv41_model.Request = .{};
+        defer req.deinit();
+        {
+            const sc = try dsv41_model.enterForward(m, &req);
+            defer sc.endForward();
+            const p = try dsv41_model.extend(m, &prompt, .last);
+            _ = mlx.mlx_array_free(p);
+        }
+        try dsv41_forward.beginVerifyReq(m, &req, verify_ids.len);
+        {
+            const a_r = m.arm(.rows);
+            defer a_r.end();
+            const j = try dsv41_forward.extendRows(m, &.{.{ .request = &req, .ids = &verify_ids }});
+            _ = mlx.mlx_array_free(j);
+        }
+        dsv41_forward.abortVerifyReq(m, &req);
+        try testing.expect(req.state.?.verify == null);
+        try testing.expectEqual(prompt.len, req.state.?.n);
+
+        const sc = try dsv41_model.enterForward(m, &req);
+        defer sc.endForward();
+        const a_s = m.arm(.step);
+        defer a_s.end();
+        const lg = try dsv41_model.extend(m, &next_tok, .last);
+        defer _ = mlx.mlx_array_free(lg);
+        try testing.expectEqualSlices(f32, ref_after_abort, try evalSlice(lg));
+    }
+}
+
+test "dsv41 loop wire: prefix-cache namespace isolation, extra_rings capture/restore, billing, and refusals (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+
+    var tiny_cfg = try dsv41_config.readFile(io, gpa, dir);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exp_dir = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_pfx", &tiny_cfg, .{});
+    defer gpa.free(exp_dir);
+
+    // 1. Refusal: --loop on MLX engine opt-out is refused cleanly.
+    try testing.expectError(error.LoopRequiresCooler, TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2 }, false, false));
+
+    // 2. Prefix namespace isolation: stock vs T=2 vs T=2+cd_omega produce distinct diskLayoutKey strings.
+    var srv_stock = try TinyServed.open(gpa, .{}, false, true);
+    defer srv_stock.deinit();
+    var srv_t2 = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2 }, false, true);
+    defer srv_t2.deinit();
+    var srv_cd = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.4 }, false, true);
+    defer srv_cd.deinit();
+
+    const k_stock = (try dsv41_prefix.diskLayoutKey(gpa, &srv_stock.config, dir, &srv_stock.xfm)).?;
+    defer gpa.free(k_stock);
+    const k_t2 = (try dsv41_prefix.diskLayoutKey(gpa, &srv_t2.config, dir, &srv_t2.xfm)).?;
+    defer gpa.free(k_t2);
+    const k_cd = (try dsv41_prefix.diskLayoutKey(gpa, &srv_cd.config, dir, &srv_cd.xfm)).?;
+    defer gpa.free(k_cd);
+    try testing.expect(!std.mem.eql(u8, k_stock, k_t2));
+    try testing.expect(!std.mem.eql(u8, k_t2, k_cd));
+    try testing.expect(!std.mem.eql(u8, k_stock, k_cd));
+
+    // 3. Billing: active loop bills loopResidentBytes + loopExtraRingBytes; stock stays strictly lower and byte-identical.
+    try testing.expect(arch.residentExtra(&srv_t2.config) > arch.residentExtra(&srv_stock.config));
+    try testing.expectEqual(
+        arch.residentExtra(&srv_stock.config) + srv_t2.config.dsv41.?.loopResidentBytes(),
+        arch.residentExtra(&srv_t2.config),
+    );
+    const t_stock = dsv41_bill.ledgerTerms(&srv_stock.config, 0, 64).?;
+    const t_t2 = dsv41_bill.ledgerTerms(&srv_t2.config, 0, 64).?;
+    try testing.expect(t_t2.fixed > t_stock.fixed);
+    try testing.expect(t_t2.points > t_stock.points);
+    try testing.expect(dsv41_bill.slotRing(&srv_t2.config, 0).? > dsv41_bill.slotRing(&srv_stock.config, 0).?);
+    try testing.expect(dsv41_bill.diskTokenBytes(&srv_t2.config, 0).? >= dsv41_bill.diskTokenBytes(&srv_stock.config, 0).?);
+    // At release-scale window (128x512), extra rings strictly increase per-token SSD bytes too.
+    const rel = try dsv41_config.parseText(dsv41_config.release_config);
+    try testing.expect(dsv41_prefix.diskBytesPerTokenWithExtra(&rel, true, 12) > dsv41_prefix.diskBytesPerToken(&rel, true));
+
+    // 4. Multi-turn capture & restore preserves extra_rings bit-exact.
+    const m = srv_t2.model();
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+    const lent = dsv41_model.lendOwn(m);
+    defer lent.end();
+
+    const prompt = [_]u32{ 4, 8, 12, 16, 20, 24 };
+    const follow = [_]u32{ 29, 33 };
+
+    const p0 = try dsv41_model.extend(m, &prompt, .last);
+    _ = mlx.mlx_array_free(p0);
+    var ckpt = try dsv41_prefix.capture(gpa, m, prompt.len);
+    defer ckpt.deinit(gpa);
+    try testing.expectEqual(dsv41_prefix.snapshotLayers(m), ckpt.layers.len);
+
+    const cont_uninterrupted = blk: {
+        const l1 = try dsv41_model.extend(m, follow[0..1], .last);
+        _ = mlx.mlx_array_free(l1);
+        const l2 = try dsv41_model.extend(m, follow[1..2], .last);
+        defer _ = mlx.mlx_array_free(l2);
+        break :blk try gpa.dupe(f32, try evalSlice(l2));
+    };
+    defer gpa.free(cont_uninterrupted);
+
+    dsv41_model.resetState(m);
+    try dsv41_prefix.restore(m, &ckpt, &prompt);
+    const l1_r = try dsv41_model.extend(m, follow[0..1], .last);
+    _ = mlx.mlx_array_free(l1_r);
+    const l2_r = try dsv41_model.extend(m, follow[1..2], .last);
+    defer _ = mlx.mlx_array_free(l2_r);
+    try testing.expectEqualSlices(f32, cont_uninterrupted, try evalSlice(l2_r));
+}
+
+test "dsv41 loop wire: D97 sealed plans warm with 0 late pipelines, 0 PlanEscape, and exact replay parity (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+
+    var tiny_cfg = try dsv41_config.readFile(io, gpa, dir);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exp_dir = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_plan", &tiny_cfg, .{});
+    defer gpa.free(exp_dir);
+
+    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.35 }, true, true);
+    defer srv.deinit();
+    const m = srv.model();
+    const reach: usize = @min(@as(usize, m.cfg.max_pos), 128);
+
+    // 1. Two-fill plan verification (recordChecked) across decode, verify, joined, and wide chunks under loop.
+    {
+        var p1 = try dsv41_plan.recordChecked(m, gpa, .{ .phase = .forward, .rows = 1, .n = @min(reach - 1, m.cfg.window), .want = .last, .route_spec = m.route_spec }, reach);
+        defer p1.deinit();
+        var pv = try dsv41_plan.recordChecked(m, gpa, .{ .phase = .forward, .rows = 3, .n = 1, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec }, reach);
+        defer pv.deinit();
+        const groups = [_]u32{ 1, 1 };
+        const ns = [_]usize{ 0, 4 };
+        var pj = try dsv41_plan.recordChecked(m, gpa, .{ .phase = .joined, .rows = 2, .groups = &groups, .ns = &ns, .lazy_head = true }, reach);
+        defer pj.deinit();
+        var pw = try dsv41_plan.recordChecked(m, gpa, .{ .phase = .wide, .rows = 24, .n = 0, .want = .last, .route_spec = false }, reach);
+        defer pw.deinit();
+    }
+
+    // 2. Reference decode + verify outputs on pool before installing D97 plans.
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+    const lent = dsv41_model.lendOwn(m);
+    defer lent.end();
+
+    const prompt = [_]u32{ 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61, 65, 69 };
+    const step_ref = blk: {
+        try dsv41_model.reserveNew(m, reach);
+        const a_pre = m.arm(.prefill);
+        const lg_p = try dsv41_model.extendVision(m, &prompt, .last, dsv41_weights.SPAN, null);
+        a_pre.end();
+        _ = mlx.mlx_array_free(lg_p);
+        const a_step = m.arm(.step);
+        defer a_step.end();
+        const lg_s = try dsv41_model.extend(m, &.{7}, .last);
+        defer _ = mlx.mlx_array_free(lg_s);
+        break :blk try gpa.dupe(f32, try evalSlice(lg_s));
+    };
+    defer gpa.free(step_ref);
+    dsv41_model.resetState(m);
+
+    // 3. Record + build D97 arena + warm loop & model pipelines, then seal + refuse pool asks.
+    const plans = try dsv41_plan.record(m, gpa, reach, 24, 0);
+    m.plans = plans;
+    try dsv41_plan.makeArena(m, plans);
+    try loop_ops.warmLoopPipelines(dsv41_model.stateStream(m), m.act);
+    try dsv41_warm.warmKernelsFor(m, .all);
+
+    const pool_was = core.poolGate();
+    const pipelines_sealed = core.pipelines;
+    try core.closePool(.refuse);
+    defer core.closePool(pool_was) catch {};
+
+    try dsv41_model.reserveNew(m, reach);
+    {
+        const wide_lg = try dsv41_plan.wide(m, &prompt, .last, null);
+        _ = mlx.mlx_array_free(wide_lg);
+    }
+    {
+        const step_lg = try dsv41_plan.run(m, &.{7}, .last, null);
+        defer _ = mlx.mlx_array_free(step_lg);
+        try testing.expectEqualSlices(f32, step_ref, try evalSlice(step_lg));
+    }
+    {
+        const ver_lg = try dsv41_plan.runVerify(m, &.{ 11, 13, 15 });
+        defer _ = mlx.mlx_array_free(ver_lg);
+        _ = try evalSlice(ver_lg);
+        try dsv41_plan.runFinishVerify(m, 1);
+    }
+    // Zero late pipelines compiled after warm/seal!
+    try testing.expectEqual(pipelines_sealed, core.pipelines);
+}

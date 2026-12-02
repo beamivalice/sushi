@@ -6,6 +6,7 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const mlx_pages = @import("../mlx_pages.zig");
 const core = @import("../tensor/core.zig");
+const loop_ops = @import("../tensor/loop_ops.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
 const log = @import("../log.zig");
@@ -1805,6 +1806,7 @@ pub fn makeGroupPipelines(m: *Model, gpa: std.mem.Allocator) !bool {
     if (!groupHeld(m, p)) return false;
     if (!m.serves_rows) return true;
     if (m.plans != null) try p.releaseAliasLease();
+    if (m.loop != null) try loop_ops.warmLoopPipelines(dsv41_model.stateStream(m), m.act);
     const was = core.dry_makes;
     core.dry_makes = true;
     defer core.dry_makes = was;
@@ -1902,6 +1904,11 @@ pub const EnvelopeKeyInput = struct {
     tp_moe_inter: u32 = 0,
     tp_vocab_lo: u32 = 0,
     tp_vocab_hi: u32 = 0,
+    loop_active: bool = false,
+    loop_depth: u32 = 1,
+    loop_core_start: u32 = 0,
+    loop_core_end: u32 = 0,
+    loop_cd_armed: bool = false,
 };
 
 fn modelFlagsMask(m: *const Model) u32 {
@@ -1980,6 +1987,13 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
         d.addInt("tp vocab_lo", in.tp_vocab_lo);
         d.addInt("tp vocab_hi", in.tp_vocab_hi);
     }
+    if (in.loop_active) {
+        d.addInt("loop active", 1);
+        d.addInt("loop depth", in.loop_depth);
+        d.addInt("loop core start", in.loop_core_start);
+        d.addInt("loop core end", in.loop_core_end);
+        d.addInt("loop cd armed", @intFromBool(in.loop_cd_armed));
+    }
     return d.final();
 }
 
@@ -2019,7 +2033,7 @@ pub fn envelopeKeyFor(
         .vision_max_tokens = if (v) |vis| vis.max_tokens else 0,
         .has_suppress = has_suppress,
         .wide_band_limit = plan.region.wide_band_limit,
-        .act_dtype = @bitCast(@intFromEnum(m.act)),
+        .act_dtype = @bitCast(@backingInt(m.act)),
         .qat_on = m.qat_on,
         .spill_pools = m.cfg.spill_pools,
         .wide_arms_mask = if (m.cfg.wide_arms) |wa|
@@ -2051,6 +2065,11 @@ pub fn envelopeKeyFor(
         .tp_moe_inter = m.cfg.moe_inter,
         .tp_vocab_lo = m.vocab_lo,
         .tp_vocab_hi = m.vocab_hi,
+        .loop_active = m.loop != null,
+        .loop_depth = if (m.loop) |lp| @intCast(lp.depth) else 1,
+        .loop_core_start = if (m.loop) |lp| lp.meta.core_start else 0,
+        .loop_core_end = if (m.loop) |lp| lp.meta.core_end else 0,
+        .loop_cd_armed = if (m.loop) |lp| lp.cdArmed() else false,
     });
 }
 

@@ -309,7 +309,7 @@ pub const StqStream = struct {
     }
 
     pub fn hook(self: *StqStream) w_mod.Experts.Hook {
-        return .{ .ctx = self, .apply = applyOpaque, .lease = leaseOpaque, .release = releaseOpaque, .host_ns = hostNsOpaque, .slot_map = slotMapOpaque, .prefetch = prefetchOpaque, .can_prefetch = canPrefetchOpaque, .spec = .{
+        return .{ .ctx = self, .apply = applyOpaque, .lease = leaseOpaque, .release = releaseOpaque, .host_ns = hostNsOpaque, .slot_map = slotMapOpaque, .prefetch = prefetchOpaque, .prefetch_visit = prefetchVisitOpaque, .can_prefetch = canPrefetchOpaque, .spec = .{
             .can = canQueue,
             .queue = queueOpaque,
             .settle = settleOpaque,
@@ -461,6 +461,11 @@ pub const StqStream = struct {
     fn prefetchOpaque(ctx: *anyopaque, layer: usize, cand: []const u16, score: []const f32, rows: usize, n: usize, m: usize) void {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
         self.engine.prefetch(@intCast(layer), cand, score, rows, n, m);
+    }
+
+    fn prefetchVisitOpaque(ctx: *anyopaque, visit: usize, cand: []const u16, score: []const f32, rows: usize, n: usize, m: usize) void {
+        const self: *StqStream = @ptrCast(@alignCast(ctx));
+        self.engine.prefetchVisit(visit, cand, score, rows, n, m);
     }
 
     fn canPrefetchOpaque(ctx: *anyopaque, layer: usize) bool {

@@ -20,6 +20,7 @@ const dsv41_prefix = @import("dsv41_prefix.zig");
 const dsv41_borrow = @import("dsv41_borrow.zig");
 const thought_point = @import("dsv41_thought_point.zig");
 const dsv41_config = @import("dsv41_config.zig");
+const dsv41_loop = @import("dsv41_loop.zig");
 const dsv41_model = @import("dsv41_model.zig");
 const dsv41_forward = @import("dsv41_forward.zig");
 const dsv41_snapshot = @import("dsv41_snapshot.zig");
@@ -336,7 +337,7 @@ const GroupTraits = struct {
         var ids: [max_rows][1]u32 = undefined;
         for (reqs, next_tokens, 0..) |req, t, i| {
             ids[i] = .{t};
-            segs[i] = .{ .request = req, .ids = &ids[i] };
+            segs[i] = .{ .request = req, .ids = &ids[i], .loop_cd = dsv41_loop.cdApplies(req.thinking, true) };
         }
         if (m.plans != null) {
             if (m.logits_fixed[0] != null) for (segs[0..n]) |sg| try m.makeRequestLogits(sg.request);
@@ -511,7 +512,7 @@ const GroupTraits = struct {
     ) !mlx.mlx_array {
         const n = reqs.len;
         var segs: [max_rows]dsv41_forward.Seg = undefined;
-        for (0..n) |i| segs[i] = .{ .request = reqs[i], .ids = seg_ids[i] };
+        for (0..n) |i| segs[i] = .{ .request = reqs[i], .ids = seg_ids[i], .loop_cd = dsv41_loop.cdApplies(reqs[i].thinking, true) };
         // On the plans each request's rows land in its own logits block (`[1, rows, vocab]`); in the wide region they
         // are views of the one joined array.
         if (scope.planned and m.logits_fixed[0] != null) for (segs[0..n]) |sg| try m.makeRequestLogits(sg.request);
@@ -630,6 +631,9 @@ pub fn batchedForward(
     arm: sched.BatchArm,
     hidden_rows: ?*?[]mlx.mlx_array,
 ) ![]mlx.mlx_array {
+    for (batch.*) |slot| {
+        if (slotRequest(slot)) |r| r.thinking = slot.enable_thinking;
+    }
     return group_rt.batchedForward(sch, allocator, xfm, batch, next_tokens, ctxs, rope_offsets, arm, hidden_rows);
 }
 
@@ -701,6 +705,11 @@ pub fn cancelledNeedsCheckpoints() bool {
 /// On Cooler, reserves the state to the request's end before lookup so a restore asks the pool for nothing.
 pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
     const dsv = xfm.arch_state.dsv41.model orelse return null;
+    if (slotRequest(slot)) |r| r.thinking = slot.enable_thinking;
+    if (dsv.loop) |lp| if (lp.cdArmed() and !slot.enable_thinking) {
+        if (slot.exec_phase == .prefilling) slot.exec_phase.prefilling.skip_prefix_cache = true;
+        return null;
+    };
     if (dsv.serves_rows) {
         // Nothing is lent at a lookup, so `restoreEnd` ends this lend by clearing it.
         std.debug.assert(dsv.bound == null);
@@ -932,7 +941,7 @@ test "streamed DeepSeek coolerRows joins rows when the expert cache holds at lea
     try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(8, 2, 4, 16));
     try std.testing.expectEqual(@as(usize, 3), sched.streamedRowsCap(8, 2, 6, 16));
     try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(8, 2, 3, 16));
-    var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .cooler = .{ .for_test = true }};
+    var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .cooler = .{ .for_test = true } };
     cfg.dsv41 = try dsv41_config.releaseStqForTest();
     // Unset or tight streamed cache (< 2 * top_k; release top_k == 6) stays exclusive (1 row).
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&cfg).rows);

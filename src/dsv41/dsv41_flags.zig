@@ -17,13 +17,13 @@ pub const supports_loop = true;
 
 pub const help = [_]flags.HelpChunk{
     .{ .before = "  --kv-quant", .text =
-        \\  --ds41-mlx-engine   DeepSeek-V4.1 only: decode on MLX instead of Sushi Cooler,
-        \\                      the engine of our own (the default on an STQ pack
-        \\                      with a matrix-unit GPU). An opt-out if Sushi Cooler
-        \\                      misbehaves; report it at
-        \\                      https://github.com/beamivalice/sushi/issues/new.
-        \\                      Outranks the model's ds41_cooler setting.
-        \\
+    \\  --ds41-mlx-engine   DeepSeek-V4.1 only: decode on MLX instead of Sushi Cooler,
+    \\                      the engine of our own (the default on an STQ pack
+    \\                      with a matrix-unit GPU). An opt-out if Sushi Cooler
+    \\                      misbehaves; report it at
+    \\                      https://github.com/beamivalice/sushi/issues/new.
+    \\                      Outranks the model's ds41_cooler setting.
+    \\
     },
 };
 
@@ -67,6 +67,14 @@ pub const serve = struct {
         } else {
             const why: []const u8 = if (c.dspark.block == 0 or !source.shipsDspark(ctx.io, ctx.allocator, ctx.model_dir)) "no DSpark stages in this checkpoint" else "--no-mtp or model-settings mtp:false";
             log.info("[spec] DeepSeek-V4.1-Flash decodes with plain ticks ({s})\n", .{why});
+        }
+        if (config.loop.active) {
+            log.info("[dsv41] loop: active at depth {d} ({d} trained, {d} extra ring(s), cd_omega={d:.2})\n", .{
+                config.loop.depth,
+                config.loop.trained_passes,
+                c.loopExtraLayers(),
+                config.loop.cd_omega,
+            });
         }
     }
 };

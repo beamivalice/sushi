@@ -11,6 +11,10 @@ const dsv41_stream = @import("dsv41_stream.zig");
 const kernels = @import("dsv41_kernels.zig");
 const dsv41_borrow = @import("dsv41_borrow.zig");
 const dsv41_config = @import("dsv41_config.zig");
+const dsv41_loop = @import("dsv41_loop.zig");
+const dsv41_lora = @import("dsv41_lora.zig");
+const dsv41_flags = @import("dsv41_flags.zig");
+const loop_ops = @import("../tensor/loop_ops.zig");
 const expert_stream_mod = @import("../expert_stream.zig");
 const expert_metrics = @import("../expert_stream/metrics.zig");
 const sushi_exl3 = @import("sushi_exl3");
@@ -41,6 +45,21 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     if (!config.expert_streaming or config.expert_layout != (if (stq) expert_quant_mod.Layout.exl3_k4 else .mxfp4_w123)) return error.ExpertStreamingRequired;
     // Decided before any kernel is made: the engine records each kernel as it is created.
     const own_decode = @import("../cooler_side.zig").onEngine(&config);
+    const tp_plan_check = try config.tpSlicePlan();
+    if (config.loop.spec.isRequested()) {
+        if (!own_decode) {
+            log.err("[dsv41] --loop requires Sushi Cooler (drop --ds41-mlx-engine / ds41_cooler: false)\n", .{});
+            return error.LoopRequiresCooler;
+        }
+        if (tp_plan_check != null or tp.on()) {
+            log.err("[dsv41] --loop is not supported with tensor parallelism\n", .{});
+            return error.LoopUnsupportedTp;
+        }
+        if (dsv41_loop.refusal(config.loop.spec, null, config.dsv41.?.layers)) |why| {
+            log.err("[dsv41] {s}\n", .{why});
+            return error.LoopRefused;
+        }
+    }
     // A Cooler load's weights and expert slabs are the engine's own buffers, bound, sliced and cast by the engine: an op
     // on MLX's stream would take one as a second buffer over its pages. The engine's hold, budget and seal are the
     // shared load scope's (`arch_cooler.LoadScope`).
@@ -114,6 +133,51 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     log.info("{s}\n", .{@import("../cooler_side.zig").line(&line_buf, "[dsv41] decode forwards (one row, DSpark draft and verify rows)", &config)});
     if (own_decode) log.info("{s}\n", .{dsv41_borrow.prefill_line});
     dsv41_model.setFused(mdl, diagEnvOn("SUSHI_DSV41_COMPOSED"));
+    if (config.loop.spec.isRequested()) {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const model_dir = config.expert_source_dir orelse "";
+        const loop_dir = (dsv41_loop.resolveDir(allocator, io, model_dir, config.loop.spec.dir) catch |e| {
+            log.err("[dsv41] --loop: {s}\n", .{dsv41_loop.describe(e)});
+            return e;
+        }) orelse {
+            log.err("[dsv41] --loop requested but no loop export found under {s}/{s}\n", .{ model_dir, dsv41_loop.baked_subdir });
+            return error.LoopMissing;
+        };
+        defer allocator.free(loop_dir);
+        var ex = dsv41_loop.load(allocator, io, loop_dir, dsv41_lora.Geometry.of(&mdl.cfg)) catch |e| {
+            log.err("[dsv41] --loop ({s}): {s}\n", .{ loop_dir, dsv41_loop.describe(e) });
+            return e;
+        };
+        defer ex.deinit();
+        if (dsv41_loop.refusal(config.loop.spec, ex.meta, mdl.cfg.layers)) |why| {
+            log.err("[dsv41] {s}\n", .{why});
+            return error.LoopRefused;
+        }
+        const eff_depth = config.loop.spec.effectiveDepth(ex.meta.passes, ex.meta.control);
+        try dsv41_model.attachLoop(mdl, &ex, eff_depth);
+        mdl.loop.?.cd_omega = config.loop.spec.cd_omega;
+        mdl.loop.?.cd_ref = config.loop.spec.cd_ref;
+        shell.config.loop.active = true;
+        shell.config.loop.depth = @intCast(eff_depth);
+        shell.config.loop.trained_passes = ex.meta.passes;
+        shell.config.loop.cd_omega = config.loop.spec.cd_omega;
+        shell.config.loop.cd_ref = config.loop.spec.cd_ref;
+        shell.config.dsv41.?.setLoopStats(mdl.cfg.loopExtraLayers(), mdl.cfg.loopResidentBytes());
+        var loop_line_buf: [256]u8 = undefined;
+        if (dsv41_flags.loopBootLine(&shell.config, .{ .loop = config.loop.spec }, ex.meta, &loop_line_buf)) |ln| {
+            log.info("{s}\n", .{ln});
+        }
+        if (eff_depth > 1) {
+            const n_visits = dsv41_loop.visits(ex.meta, mdl.cfg.layers, eff_depth);
+            const sched = try allocator.alloc(u16, n_visits);
+            defer allocator.free(sched);
+            for (sched, 0..) |*dst, v| dst.* = @intCast(dsv41_loop.visitLayer(ex.meta, eff_depth, v));
+            try engine.setVisitSchedule(sched);
+        }
+    } else {
+        shell.config.loop.active = false;
+        shell.config.loop.depth = 1;
+    }
     if (diagEnvOn("SUSHI_DSV41_NO_DECODE_ENGRAM_AHEAD")) mdl.decode_engram_ahead = false;
     dsv41_model.setDsparkExact(mdl, if (std.c.getenv("SUSHI_DSV41_DSPARK_EXACT")) |v| diagEnvValueOn(v) else true);
     try dsv41_model.setAttnNax(mdl, kernels.attn_nax_bar);
@@ -222,6 +286,7 @@ fn warmForwards(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqSt
     const own = dsv41_model.lendOwn(mdl);
     defer own.end();
     const on_ledger = mdl.plans != null or self.config.static_ledger != null;
+    if (mdl.loop != null and mdl.onEngine()) try loop_ops.warmLoopPipelines(dsv41_model.stateStream(mdl), mdl.act);
     try dsv41_warm.warmKernelsFor(mdl, scope);
     const after = warmAfter(scope, mdl.onEngine());
     if (after.sampled_verdict) {
@@ -506,8 +571,10 @@ pub fn tailUnread(window: usize, rows: usize, ahead_min_rows: usize, holds_point
 /// A forward over one request's state, which `cache.step` mirrors. Logits are the last row. A slot's forward runs its
 /// request's state; a context without one (a load's warm, the CLI) runs the state lent around it, else the model's own.
 pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *dsv41_model.Model) !mlx.mlx_array {
-    const scope = try dsv41_model.enterForward(m, dsv41_state.requestOf(ctx));
+    const req_opt = dsv41_state.requestOf(ctx);
+    const scope = try dsv41_model.enterForward(m, req_opt);
     defer scope.endForward();
+    if (m.loop) |lp| lp.cd_on = dsv41_loop.cdApplies(if (req_opt) |r| r.thinking else false, req_opt != null);
     const is_fresh = ctx.cache.step == 0;
     const reset_needed = is_fresh and !dsv41_model.takeBoundState(m);
     if (reset_needed) dsv41_model.resetState(m);
@@ -916,6 +983,7 @@ pub fn dsv41VerifyImpl(self: *Trunk, ctx: *ForwardCtx, ids: []const u32) !mlx.ml
     const req = dsv41_state.requestOf(ctx);
     const scope = try dsv41_model.enterForward(m, req);
     defer scope.endForward();
+    if (m.loop) |lp| lp.cd_on = dsv41_loop.cdApplies(if (req) |r| r.thinking else false, req != null);
     m.s = self.s;
     const st = try dsv41_model.ensureState(m);
     if (st.n != ctx.cache.step) return error.Dsv41CachePositionMismatch;
@@ -1045,7 +1113,7 @@ fn leadForward(
         const sh = mlx.mlx_array_shape(ve);
         for (0..@min(vis_ndim, 3)) |i| vis_shape[i] = @intCast(sh[i]);
         const dt = mlx.mlx_array_dtype(ve);
-        vis_dtype = @intCast(@intFromEnum(dt));
+        vis_dtype = @intCast(@backingInt(dt));
         const n_bytes = mlx.mlx_array_size(ve) * @as(usize, mlx.dtypeBytes(dt) orelse 0);
         if (n_bytes > 0) {
             if (mlx.mlx_array_data_uint8(ve)) |p| vis_bytes = p[0..n_bytes];
@@ -1546,10 +1614,10 @@ test "dsv41 follow wire decode: M-30 rejects corrupt op and media_dtype without 
     for ([_]u32{ 0, 1, 7, 99, 0x8000_0000, std.math.maxInt(u32) }) |bad| {
         try t.expectError(error.Dsv41InvalidTpPayload, decodeMediaDtype(bad));
     }
-    const bf = try decodeMediaDtype(@intCast(@intFromEnum(mlx.mlx_dtype.bfloat16)));
+    const bf = try decodeMediaDtype(@intCast(@backingInt(mlx.mlx_dtype.bfloat16)));
     try t.expectEqual(mlx.mlx_dtype.bfloat16, bf.dt);
     try t.expectEqual(@as(usize, 2), bf.elem_bytes);
-    const f32_dt = try decodeMediaDtype(@intCast(@intFromEnum(mlx.mlx_dtype.float32)));
+    const f32_dt = try decodeMediaDtype(@intCast(@backingInt(mlx.mlx_dtype.float32)));
     try t.expectEqual(mlx.mlx_dtype.float32, f32_dt.dt);
     try t.expectEqual(@as(usize, 4), f32_dt.elem_bytes);
 

@@ -14,6 +14,8 @@ const engram = @import("dsv41_engram.zig");
 const exl3 = @import("sushi_exl3");
 const transient_peak = @import("../transient_peak.zig");
 const store_mod = @import("dsv41_store.zig");
+const loop_mod = @import("dsv41_loop.zig");
+const loop_ops = @import("../tensor/loop_ops.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
 const tp = @import("../tp.zig");
 const w_mod = @import("dsv41_weights.zig");
@@ -42,8 +44,8 @@ const Request = dsv41_model.Request;
 const Pass = dsv41_model.Pass;
 const VisionRows = dsv41_model.VisionRows;
 
-/// One request in a joined forward: its own state, and the ids it steps by.
-pub const Seg = struct { request: *Request, ids: []const u32 };
+/// One request in a joined forward: its own state, the ids it steps by, and whether LoopCD-Hidden applies to its rows.
+pub const Seg = struct { request: *Request, ids: []const u32, loop_cd: bool = true };
 
 /// Advances each request of `segs` by its `ids` (1 row for plain decode, or `1..ring_slack` rows for grouped DSpark
 /// verify) in one forward, and returns the logits of every row (f32 `[sum(sg.ids.len), vocab]` in `segs` order; the
@@ -81,7 +83,7 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
     var rows: JoinedRows = .{};
     defer rows.deinit();
     prefetchJoinedEngram(m, passes, &rows, total_rows);
-    for (0..m.cfg.layers) |li| try passLayerRows(m, passes, &joined, li, &rows, total_rows);
+    try runLayersRows(m, passes, segs, &joined, &rows, total_rows);
     _ = try settleLastRows(m, &rows);
     // One vocabulary projection and one wait for every joined row; a tap, trace or profile keeps each pass's own head.
     if (m.head.stq != null and m.tap == null and m.trace == null and m.profile == null and w_mod.width_probe == null) {
@@ -177,6 +179,7 @@ const JoinedRows = struct {
     unres_turn: u1 = 0,
     engram_pf: ?*engram.Prefetch = null,
     engram_rows: [cfg_mod.max_engram]A = @splat(none),
+    loop_q: usize = 0,
 
     fn deinitArrays(self: *JoinedRows) void {
         if (self.x.ctx != null) _ = mlx.mlx_array_free(self.x);
@@ -339,6 +342,119 @@ fn settleLastRows(m: *Model, rows: *JoinedRows) !bool {
     return true;
 }
 
+/// Runs all backbone layers for a joined multi-request pass, executing the Cooler-native loop core
+/// (`entryApply`, per-pass `swapPassRings`, core/coda LoRAs, and per-row masked `loopCdHidden`) when `m.loop != null`.
+fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows: *JoinedRows, total_rows: usize) !void {
+    const lp = m.loop orelse {
+        for (0..m.cfg.layers) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
+        return;
+    };
+    const cs: usize = lp.meta.core_start;
+    const ce: usize = lp.meta.core_end;
+    defer {
+        dsv41_model.setLora(m, 0, null, m.cfg.layers);
+        rows.loop_q = 0;
+    }
+
+    dsv41_model.setLora(m, 0, null, m.cfg.layers);
+    rows.loop_q = 0;
+    for (0..cs) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
+
+    var thinking_mask: u32 = 0;
+    if (lp.cd_omega != 0) {
+        var row_idx: usize = 0;
+        for (segs) |sg| {
+            if (sg.loop_cd) {
+                for (0..sg.ids.len) |_| {
+                    if (row_idx < 32) thinking_mask |= @as(u32, 1) << @intCast(row_idx);
+                    row_idx += 1;
+                }
+            } else {
+                row_idx += sg.ids.len;
+            }
+        }
+    }
+    const cd_at: ?usize = if (thinking_mask != 0) loop_mod.cdRefPass(lp.cd_omega, lp.cd_ref, lp.depth) else null;
+
+    var anchor_x = none;
+    var anchor_pre = none;
+    var cd_ref = none;
+    defer {
+        w_mod.freeHandle(&anchor_x);
+        w_mod.freeHandle(&anchor_pre);
+        w_mod.freeHandle(&cd_ref);
+    }
+    var sels: [store_mod.max_joined_slots]dsv41_model.Selection = undefined;
+    var sels_n: usize = 0;
+    defer for (sels[0..sels_n]) |*sl| sl.deinit(m.gpa);
+
+    const use_fixed = total_rows <= JOINED_NARROW_ROWS and m.activePassFixed() != null;
+    const s_state = dsv41_model.stateStream(m);
+
+    for (0..lp.depth) |q| {
+        if (q == 0 and lp.depth > 1) {
+            _ = try settleLastRows(m, rows);
+            if (use_fixed) {
+                const pf = m.pass_fixed.?;
+                anchor_x = try store_mod.storeFixed(&pf.anchor_x, rows.x, pf.x_cap, s_state);
+                anchor_pre = try store_mod.storeFixed(&pf.anchor_pre, rows.pre, pf.cpre_cap, s_state);
+            } else {
+                anchor_x = w_mod.handle(rows.x);
+                anchor_pre = w_mod.handle(rows.pre);
+            }
+            for (ps) |*p| {
+                sels[sels_n] = try dsv41_model.Selection.take(m, &p.sh);
+                sels_n += 1;
+            }
+        } else if (q > 0) {
+            const e = lp.entries[lp.meta.entryOf(q) - 1];
+            const next_x = if (e.zero) w_mod.handle(anchor_x) else try loop_ops.entryApply(m.s, anchor_x, rows.x, e.bufs);
+            if (use_fixed) {
+                try w_mod.adoptFixedStream(m.pass_fixed.?, &rows.x_turn, &rows.cpre_turn, &rows.x, &rows.pre, next_x, w_mod.handle(anchor_pre), s_state);
+            } else {
+                w_mod.freeHandle(&rows.x);
+                rows.x = next_x;
+                w_mod.freeHandle(&rows.pre);
+                rows.pre = w_mod.handle(anchor_pre);
+            }
+            for (ps, sels[0..sels_n]) |*p, *sl| try sl.put(m, &p.sh);
+        }
+        rows.loop_q = q;
+        dsv41_model.setLora(m, cs, if (q > 0 or lp.meta.control) lp.core else null, ce - cs);
+        if (q > 0) for (ps) |*p| dsv41_model.swapPassRings(p.st, lp, q);
+        defer if (q > 0) for (ps) |*p| dsv41_model.swapPassRings(p.st, lp, q);
+        for (cs..ce) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
+        _ = try settleLastRows(m, rows);
+        if (cd_at) |at| if (at == q) {
+            w_mod.freeHandle(&cd_ref);
+            cd_ref = if (use_fixed)
+                try store_mod.storeFixed(&m.pass_fixed.?.cd_ref, rows.x, m.pass_fixed.?.x_cap, s_state)
+            else
+                w_mod.handle(rows.x);
+        };
+    }
+
+    if (cd_ref.ctx != null) {
+        const next_x = try loop_ops.loopCdHidden(m.s, rows.x, cd_ref, lp.cd_omega, thinking_mask);
+        if (use_fixed) {
+            defer _ = mlx.mlx_array_free(next_x);
+            const pf = m.pass_fixed.?;
+            const nxt = rows.x_turn ^ 1;
+            const fx = try store_mod.storeFixed(&pf.x[nxt], next_x, pf.x_cap, s_state);
+            w_mod.freeHandle(&rows.x);
+            rows.x = fx;
+            rows.x_turn = nxt;
+        } else {
+            w_mod.freeHandle(&rows.x);
+            rows.x = next_x;
+        }
+    }
+
+    rows.loop_q = 0;
+    dsv41_model.setLora(m, ce, if (lp.depth > 1 or lp.meta.control) lp.coda else null, m.cfg.layers - ce);
+    for (ce..m.cfg.layers) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
+}
+
 /// Layer `li` of a joined forward with overlapped route speculation (`passLayer` over all joined requests): submits
 /// layer `li` before settling layer `li - 1`'s streamed cache map, rolling back every pass's layer-`li` state on miss.
 fn passLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *JoinedRows, total_rows: usize) !void {
@@ -357,6 +473,8 @@ fn passLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Joine
         }
     }
     joined.spec_on = on;
+    joined.visit = dsv41_model.visitOf(m, rows.loop_q, li);
+    for (ps) |*p| p.sh.visit = joined.visit;
     try buildLayerRows(m, ps, joined, li, rows);
     if (prior == null) return;
     const u = &prior.?;
@@ -455,9 +573,10 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
     try w_mod.asyncEval(vec);
 }
 
-/// Whether a decode forward can queue its layer 0 before the host has read its token: that layer reads no Engram rows.
+/// Whether a decode forward can queue its layer 0 before the host has read its token: that layer reads no Engram rows
+/// and sits in the prelude when `--loop` is active.
 pub fn lazyStartOk(m: *const Model) bool {
-    return m.lazy_start and m.lazy_head and m.cfg.engram.layerAt(0) == null and m.trace == null and m.profile == null and m.tap == null and !m.sync_layers;
+    return m.lazy_start and m.lazy_head and m.cfg.engram.layerAt(0) == null and (m.loop == null or m.loop.?.meta.core_start > 0) and m.trace == null and m.profile == null and m.tap == null and !m.sync_layers;
 }
 
 /// `extendAhead` of one token that is still being computed on the GPU: `id` (`[1, 1]` u32, queued by the caller) feeds
@@ -489,7 +608,7 @@ pub fn extendLazy(m: *Model, id: A, host: *[1]u32) !A {
         try st.hist.append(m.gpa, comp);
     }
     try dsv41_model.prefetchEngram(m, &pass);
-    for (1..m.cfg.layers) |li| try dsv41_model.passLayer(m, &pass, li);
+    try dsv41_model.runLayers(m, &pass, 1, m.cfg.layers);
     m.lazy_starts += 1;
     const logits = try dsv41_model.finishPass(m, &pass, .last);
     return logits;
@@ -945,8 +1064,11 @@ fn initVerify(gpa: std.mem.Allocator, st: *const State, nl: usize, rows: usize) 
 pub fn beginVerifyState(m: *Model, st: *State, rows: usize) !void {
     if (st.verify != null) return error.Dsv41VerifyOpen;
     if (rows <= 1) return;
-    if (rows > cfg_mod.ring_slack or (st.layers.len > 0 and st.layers[0].win.cap < m.cfg.window + rows - 1)) return error.Dsv41VerifyTooWide;
+    if (rows > cfg_mod.ring_slack or (st.layers.len > 0 and st.layers[0].win.cap < m.cfg.window + rows - 1) or
+        (st.extra_rings.len > 0 and st.extra_rings[0].win.cap < m.cfg.window + rows - 1)) return error.Dsv41VerifyTooWide;
     st.verify = try initVerify(m.gpa, st, m.cfg.layers, rows);
+    errdefer st.dropVerify();
+    try st.initVerifyExtra(dsv41_model.stateStream(m));
 }
 
 /// Opens a verify snapshot on `req`'s state before a grouped multi-row `extendRows` (no-op when `rows == 1`).
@@ -1011,6 +1133,7 @@ pub fn abortVerifyReq(m: *Model, req: *Request) void {
                     }
                 }
             }
+            try state.rollbackVerifyExtra(dsv41_model.stateStream(mdl));
             state.n = end;
             if (state.hist.items.len > end) state.hist.shrinkRetainingCapacity(end);
         }

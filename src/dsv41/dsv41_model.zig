@@ -24,6 +24,9 @@ const exl3 = @import("sushi_exl3");
 const expert_usage = @import("../expert_usage.zig");
 const transient_peak = @import("../transient_peak.zig");
 const store_mod = @import("dsv41_store.zig");
+const loop_mod = @import("dsv41_loop.zig");
+const lora_mod = @import("dsv41_lora.zig");
+const loop_ops = @import("../tensor/loop_ops.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
 const fixed_ring = plan_api.fixed_ring;
 const tp = @import("../tp.zig");
@@ -148,6 +151,32 @@ pub fn fusedOn(sc: *const Scope, m: *const Model) bool {
 fn tapInput(m: *const Model, layer: usize, kind: TapKind, x: A) !void {
     if (m.tap) |t| try t.input(t.ctx, layer, kind, x);
 }
+
+pub const Loop = struct {
+    meta: loop_mod.Meta,
+    depth: usize,
+    entries: []w_mod.EntryW,
+    core: []w_mod.LayerLora,
+    coda: []w_mod.LayerLora,
+    digest: u64,
+    resident_bytes: u64 = 0,
+    cd_omega: f32 = 0,
+    cd_ref: loop_mod.CdRef = .prev,
+    /// Single-request forwards apply LoopCD-Hidden iff `cd_on` is true (stamped from request thinking state).
+    cd_on: bool = true,
+
+    pub fn cdPass(self: *const Loop) ?usize {
+        return if (self.cd_on) loop_mod.cdRefPass(self.cd_omega, self.cd_ref, self.depth) else null;
+    }
+
+    pub fn cdArmed(self: *const Loop) bool {
+        return loop_mod.cdRefPass(self.cd_omega, self.cd_ref, self.depth) != null;
+    }
+
+    pub fn extraLayers(self: *const Loop) usize {
+        return loop_mod.extraLayers(self.meta, self.depth);
+    }
+};
 
 pub const Model = struct {
     gpa: std.mem.Allocator,
@@ -313,6 +342,10 @@ pub const Model = struct {
     suppress_slice: ?A = null,
     suppress_src: ?*anyopaque = null,
     prefill_int8: bool = false,
+    /// `--loop`: attached Cooler-native looped reasoning weights and schedule; null when off (stock path).
+    loop: ?*Loop = null,
+    /// Test hook: records every logical visit index executed by `passLayer`.
+    visits_built: if (builtin.is_test) ?*std.ArrayList(usize) else void = if (builtin.is_test) null else {},
 
     pub fn vocabSharded(self: *const Model) bool {
         return self.head_plan != null and self.head_plan.?.headShardActive();
@@ -417,7 +450,7 @@ pub const Model = struct {
     pub fn tapSink(self: *const Model) ?w_mod.TapSink {
         const ptr = &(self.tap orelse return null);
         return .{
-            .ctx = @constCast(@ptrCast(ptr)),
+            .ctx = @ptrCast(@constCast(ptr)),
             .input = tapInputBridge,
             .routes = tapRoutesBridge,
             .expert_act = tapExpertActBridge,
@@ -508,6 +541,8 @@ pub const Model = struct {
             .trace = self.trace,
             .tap = self.tapSink(),
             .profile = self.profile,
+            .loop_meta = if (self.loop) |lp| lp.meta else null,
+            .loop_depth = if (self.loop) |lp| lp.depth else 1,
         };
     }
 
@@ -548,6 +583,7 @@ pub const Model = struct {
         has_dspark: bool,
         attn_apart: bool,
         route_spec: bool,
+        lora_active: bool,
     };
 
     pub fn layerKey(self: *const Model, li: usize, p0: usize, L: usize, has_img: bool, has_tail: bool, has_verify: bool, has_dspark: bool) LayerKey {
@@ -595,6 +631,7 @@ pub const Model = struct {
             .has_dspark = has_dspark,
             .attn_apart = self.attn_apart,
             .route_spec = self.route_spec,
+            .lora_active = self.layers[li].lora != null,
         };
     }
 
@@ -648,6 +685,7 @@ pub const Model = struct {
             self.gpa.destroy(p);
             self.plans = null;
         }
+        self.freeLoop();
         for (self.owned.items) |x| _ = mlx.mlx_array_free(x);
         self.owned.deinit(self.gpa);
         self.gpa.free(self.layers);
@@ -742,6 +780,16 @@ pub const Model = struct {
             self.gpa.destroy(pf);
             self.pass_fixed = null;
         }
+    }
+
+    pub fn freeLoop(self: *Model) void {
+        const lp = self.loop orelse return;
+        for (self.layers) |*ly| ly.lora = null;
+        self.gpa.free(lp.entries);
+        self.gpa.free(lp.core);
+        self.gpa.free(lp.coda);
+        self.gpa.destroy(lp);
+        self.loop = null;
     }
 
     pub fn idsInput(self: *Model, ids: []const i32) !A {
@@ -948,7 +996,13 @@ pub fn newState(m: *const Model) !State {
         }
     }
     state_ids += 1;
-    return .{ .gpa = m.gpa, .id = state_ids, .layers = layers, .ds = ds };
+    var st: State = .{ .gpa = m.gpa, .id = state_ids, .layers = layers, .ds = ds };
+    errdefer st.deinit();
+    if (m.loop) |lp| {
+        const extra = lp.extraLayers();
+        if (extra > 0) try st.initExtraRings(extra, c.window + slack, c.head_dim, m.act, s);
+    }
+    return st;
 }
 
 // ── transformer block ────────────────────────────────────────────────────
@@ -1097,6 +1151,8 @@ pub const Request = struct {
     pick_fixed: [2]?A = .{ null, null },
     pick_turn: u1 = 0,
     tp_led: bool = false,
+    /// Per-request thinking mode used by `--loopcd-omega` (stamped from `Slot.enable_thinking`).
+    thinking: bool = true,
 
     pub fn init(_: std.mem.Allocator, _: usize) !Request {
         return .{};
@@ -1145,6 +1201,7 @@ pub const Request = struct {
         self.logits_turn = 0;
         if (self.model) |m| if (m.serves_rows) self.parkSeat(m);
         self.pending_turn = .{};
+        self.thinking = true;
         self.park();
         self.dropRemote();
     }
@@ -1467,6 +1524,10 @@ pub fn ownEnd(m: *Model, was: S) void {
 fn setWideArms(m: *Model) void {
     var arms = cfg_mod.WideArms.of(m.fused, kernels.hcExpandProbed());
     arms.grouped_heads = m.fused and m.act == .bfloat16 and m.attn_epilogue;
+    if (m.cfg.wide_arms) |prev| {
+        arms.loop_extra_layers = prev.loop_extra_layers;
+        arms.loop_resident_bytes = prev.loop_resident_bytes;
+    }
     m.cfg.wide_arms = arms;
 }
 
@@ -1552,6 +1613,8 @@ pub const Pass = struct {
     unres_turn: u1 = 0,
     targets_fixed: bool = true,
     pend_ex: ?PendEx = null,
+    /// Current core pass index inside `runLayers` (`0` outside the core or when loop is off).
+    loop_q: usize = 0,
 
     pub fn deinit(self: *Pass, gpa: std.mem.Allocator) void {
         if (self.pend_ex) |ex| ex.deinit();
@@ -1705,6 +1768,382 @@ pub fn settleLast(m: *Model, p: *Pass) !bool {
     return true;
 }
 
+// ── Cooler-native looped reasoning (`--loop`) ───────────────────────────
+
+fn ownHostF32(m: *Model, data: []const f32, shape: []const c_int, resident_bytes: *u64) !A {
+    const a = try mlx.newData(data.ptr, shape, .float32);
+    errdefer _ = mlx.mlx_array_free(a);
+    try mlx.check(mlx.mlx_array_eval(a));
+    try m.owned.append(m.gpa, a);
+    resident_bytes.* += @as(u64, data.len) * @sizeOf(f32);
+    return a;
+}
+
+fn ownLoraPair(m: *Model, s: S, opt: ?lora_mod.Pair, scale: f32, round: loop_mod.Round, resident_bytes: *u64) !?w_mod.LoraPair {
+    const p = opt orelse return null;
+    if (p.b.zero) return null;
+    const ash: [3]c_int = if (p.a.groups > 1) .{ ci(p.a.groups), ci(p.a.rows), ci(p.a.cols) } else .{ ci(p.a.rows), ci(p.a.cols), 0 };
+    const bsh: [3]c_int = if (p.b.groups > 1) .{ ci(p.b.groups), ci(p.b.rows), ci(p.b.cols) } else .{ ci(p.b.rows), ci(p.b.cols), 0 };
+    const a_ndim: usize = if (p.a.groups > 1) 3 else 2;
+    const b_ndim: usize = if (p.b.groups > 1) 3 else 2;
+    const a_raw = try mlx.newData(p.a.data.ptr, ash[0..a_ndim], .float32);
+    defer _ = mlx.mlx_array_free(a_raw);
+    const a_t = try loop_ops.prepareLoraAT(s, a_raw);
+    errdefer _ = mlx.mlx_array_free(a_t);
+    try mlx.check(mlx.mlx_array_eval(a_t));
+    try m.owned.append(m.gpa, a_t);
+    resident_bytes.* += @as(u64, p.a.data.len) * @sizeOf(f32);
+    const b = try ownHostF32(m, p.b.data, bsh[0..b_ndim], resident_bytes);
+    return .{
+        .a_t = a_t,
+        .b = b,
+        .scale = scale,
+        .round = w_mod.toOpsRound(round),
+        .zero = false,
+    };
+}
+
+fn stackDownPairs(m: *Model, s: S, p0: ?w_mod.LoraPair, p1: ?w_mod.LoraPair, resident_bytes: *u64) !?w_mod.StackedDown {
+    const a0 = (p0 orelse return null).a_t;
+    const a1 = (p1 orelse return null).a_t;
+    const r0 = dim(a0, 0);
+    const r1 = dim(a1, 0);
+    const k0 = dim(a0, 1);
+    if (k0 != dim(a1, 1)) return error.LoraShape;
+    const pair_arr = [2]A{ a0, a1 };
+    const vec = mlx.mlx_vector_array_new_data(&pair_arr, 2);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var stacked = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(stacked);
+    try mlx.check(mlx.mlx_concatenate_axis(&stacked, vec, 0, s));
+    try mlx.check(mlx.mlx_array_eval(stacked));
+    try m.owned.append(m.gpa, stacked);
+    resident_bytes.* += @as(u64, (r0 + r1) * k0) * @sizeOf(f32);
+    return .{ .a_t = stacked, .r0 = r0, .r1 = r1 };
+}
+
+fn bindLoopAdapter(m: *Model, s: S, ad: *const lora_mod.Adapter, first: usize, out: []w_mod.LayerLora, round: loop_mod.Round, resident_bytes: *u64) !void {
+    if (ad.hasRouted()) return error.LoraRoutedUnsupported;
+    for (ad.layers) |al| {
+        if (al.index < first or al.index - first >= out.len) return error.LoopAdapterLayers;
+        const ly = &m.layers[al.index];
+        if (al.q.b.cols != ly.wq_a.outDim() or al.o.b.cols != ly.wo_b.outDim()) return error.LoraShape;
+        if (al.wide.q_b) |p| if (p.b.cols != ly.wq_b.outDim()) return error.LoraShape;
+        if (al.wide.kv) |p| if (p.b.cols != ly.wkv.outDim()) return error.LoraShape;
+        if (al.wide.o_a) |p| if (p.a.groups != m.cfg.o_groups or p.b.groups != m.cfg.o_groups or p.b.cols != m.cfg.o_lora) return error.LoraShape;
+        for (al.wide.sh, ly.shared) |op, l| if (op) |p| if (p.b.cols != l.outDim()) return error.LoraShape;
+    }
+    for (ad.layers) |al| {
+        const sc = ad.scale;
+        const q = try ownLoraPair(m, s, al.q, sc, round, resident_bytes);
+        const o = try ownLoraPair(m, s, al.o, sc, round, resident_bytes);
+        const qb = try ownLoraPair(m, s, al.wide.q_b, sc, round, resident_bytes);
+        const kv = try ownLoraPair(m, s, al.wide.kv, sc, round, resident_bytes);
+        const oa = try ownLoraPair(m, s, al.wide.o_a, sc, round, resident_bytes);
+        const sh0 = try ownLoraPair(m, s, al.wide.sh[0], sc, round, resident_bytes);
+        const sh1 = try ownLoraPair(m, s, al.wide.sh[1], sc, round, resident_bytes);
+        const sh2 = try ownLoraPair(m, s, al.wide.sh[2], sc, round, resident_bytes);
+        out[al.index - first] = .{
+            .q = q,
+            .o = o,
+            .qb = qb,
+            .kv = kv,
+            .oa = oa,
+            .sh = .{ sh0, sh1, sh2 },
+            .attn_in_stack = try stackDownPairs(m, s, q, kv, resident_bytes),
+            .ffn_in_stack = try stackDownPairs(m, s, sh0, sh1, resident_bytes),
+        };
+    }
+}
+
+/// Attaches a validated loop export `ex` at pass depth `depth` once at load time before any state is created.
+/// Uploads pre-baked `tanh(gs)` (f32, `gs_is_tanh = true`), pre-transposed `a_t` (`loop_ops.prepareLoraAT`),
+/// and pre-stacked shared-input LoRA down-projections (`wq_a`+`wkv` and `shexp_w1`+`shexp_w3`).
+pub fn attachLoop(m: *Model, ex: *const loop_mod.Loaded, depth: usize) !void {
+    const mt = ex.meta;
+    const c = &m.cfg;
+    if (m.loop != null or m.dec_state != null or m.bound != null) return error.LoopAttachLate;
+    if (depth < 1 or depth > loop_mod.max_depth or (mt.control and depth > 1)) return error.LoopDepth;
+    if (mt.core_end > c.layers or mt.dim != c.dim or mt.hc != c.hc_mult or ex.entries.len + 1 != mt.passes) return error.LoopGeometry;
+    for (mt.core_start..mt.core_end) |li| if (m.layers[li].comp != null or c.isKvSource(li) or c.ratios[li] != 1) return error.LoopCoreNotConsumer;
+    if (m.ced_split) |sp| if (mt.core_start <= sp) return error.LoopCoreNotConsumer;
+    if (ex.core) |*a| if (a.hasRouted()) return error.LoraRoutedUnsupported;
+    if (ex.coda) |*a| if (a.hasRouted()) return error.LoraRoutedUnsupported;
+
+    const lp = try m.gpa.create(Loop);
+    errdefer m.gpa.destroy(lp);
+    const entries = try m.gpa.alloc(w_mod.EntryW, ex.entries.len);
+    errdefer m.gpa.free(entries);
+    const core = try m.gpa.alloc(w_mod.LayerLora, mt.coreLen());
+    errdefer m.gpa.free(core);
+    const coda = try m.gpa.alloc(w_mod.LayerLora, c.layers - mt.core_end);
+    errdefer m.gpa.free(coda);
+    @memset(core, .{});
+    @memset(coda, .{});
+
+    const s = stateStream(m);
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    var resident_bytes: u64 = 0;
+    const D: c_int = ci(mt.dim);
+    const gs_tmp = try m.gpa.alloc(f32, @as(usize, mt.hc) * mt.dim);
+    defer m.gpa.free(gs_tmp);
+    for (ex.entries, entries) |e, *w| {
+        for (e.gs, gs_tmp) |v, *o| o.* = std.math.tanh(v);
+        const gs_tanh = try ownHostF32(m, gs_tmp, &.{ ci(mt.hc), D }, &resident_bytes);
+        const gm = try ownHostF32(m, e.gm, &.{ ci(mt.hc), D }, &resident_bytes);
+        const a_raw = try mlx.newData(e.a.ptr, &.{ 2 * D, ci(mt.entry_rank) }, .float32);
+        defer _ = mlx.mlx_array_free(a_raw);
+        const a_t = try loop_ops.prepareLoraAT(s, a_raw);
+        errdefer _ = mlx.mlx_array_free(a_t);
+        try mlx.check(mlx.mlx_array_eval(a_t));
+        try m.owned.append(m.gpa, a_t);
+        resident_bytes += @as(u64, e.a.len) * @sizeOf(f32);
+        const b = try ownHostF32(m, e.b, &.{ ci(mt.entry_rank), D }, &resident_bytes);
+        w.* = .{
+            .bufs = .{
+                .gs = gs_tanh,
+                .gm = gm,
+                .a_t = a_t,
+                .b = b,
+                .s_hat_mode = .rms_match,
+                .gs_is_tanh = true,
+                .eps = 1e-6,
+            },
+            .zero = e.zero,
+        };
+    }
+    if (ex.core) |*a| try bindLoopAdapter(m, s, a, mt.core_start, core, mt.round, &resident_bytes);
+    if (ex.coda) |*a| try bindLoopAdapter(m, s, a, mt.core_end, coda, mt.round, &resident_bytes);
+
+    lp.* = .{
+        .meta = mt,
+        .depth = depth,
+        .entries = entries,
+        .core = core,
+        .coda = coda,
+        .digest = ex.digestAt(depth),
+        .resident_bytes = resident_bytes,
+    };
+    c.setLoopStats(@intCast(lp.extraLayers()), resident_bytes);
+    m.loop = lp;
+}
+
+/// Each layer from `first` on runs `set[li - first]` (null: stock layer).
+pub fn setLora(m: *Model, first: usize, set: ?[]const w_mod.LayerLora, n: usize) void {
+    for (first..first + n) |li| m.layers[li].lora = if (set) |s| &s[li - first] else null;
+}
+
+/// Swaps the core layers' window rings with pass `q`'s `extra_rings` slots (`q >= 1`); pair with `defer` swap-back.
+pub fn swapPassRings(st: *State, lp: *const Loop, q: usize) void {
+    const cs: usize = lp.meta.core_start;
+    const core_len: usize = lp.meta.coreLen();
+    const base_extra = (q - 1) * core_len;
+    for (0..core_len) |j| st.swapPassRing(cs + j, base_extra + j);
+}
+
+/// Logical visit index of physical layer `li` in core pass `q` (`li` when loop is off or `depth <= 1`).
+pub fn visitOf(m: *const Model, q: usize, li: usize) usize {
+    const lp = m.loop orelse return li;
+    return loop_mod.visitOf(lp.meta, lp.depth, q, li);
+}
+
+/// The selection the index sources hand down (`Shared.topk` / `Shared.cand`), saved at the core anchor
+/// so every core pass re-reads the exact anchor selection (and clears unpacked KV caches on restore).
+pub const Selection = struct {
+    topk: []A,
+    ratio: []u8,
+    cand: []A,
+    fixed: bool = false,
+
+    pub fn take(m: *const Model, sh: *const Shared) !Selection {
+        const gpa = m.gpa;
+        const t = try gpa.alloc(A, sh.topk.len);
+        errdefer gpa.free(t);
+        const r = try gpa.dupe(u8, sh.topk_ratio);
+        errdefer gpa.free(r);
+        const cd = try gpa.alloc(A, sh.cand.len);
+        errdefer gpa.free(cd);
+        @memset(t, none);
+        @memset(cd, none);
+        if (m.activePassFixed()) |pf| if (sh.topk.len == 1 and sh.slot < store_mod.max_joined_slots) {
+            const s = stateStream(m);
+            const slot = sh.slot;
+            if (sh.topk[0].ctx != null and pf.sel_topk[slot] != null) {
+                t[0] = try store_mod.storeFixed(&pf.sel_topk[slot], sh.topk[0], pf.topk_cap, s);
+            } else {
+                t[0] = w_mod.handle(sh.topk[0]);
+            }
+            if (sh.cand[0].ctx != null) {
+                if (mlx.mlx_array_dtype(sh.cand[0]) == .int32 and pf.sel_cand_i32[slot] != null) {
+                    cd[0] = try store_mod.storeFixed(&pf.sel_cand_i32[slot], sh.cand[0], pf.cand_i32_cap, s);
+                } else if (mlx.mlx_array_dtype(sh.cand[0]) == .bool_ and pf.sel_cand_bool[slot] != null) {
+                    cd[0] = try store_mod.storeFixed(&pf.sel_cand_bool[slot], sh.cand[0], pf.cand_bool_cap, s);
+                } else {
+                    cd[0] = w_mod.handle(sh.cand[0]);
+                }
+            }
+            return .{ .topk = t, .ratio = r, .cand = cd, .fixed = true };
+        };
+        for (sh.topk, t) |x, *o| o.* = w_mod.handle(x);
+        for (sh.cand, cd) |x, *o| o.* = w_mod.handle(x);
+        return .{ .topk = t, .ratio = r, .cand = cd, .fixed = false };
+    }
+
+    pub fn put(self: *const Selection, m: *const Model, sh: *Shared) !void {
+        if (self.fixed) if (m.activePassFixed()) |pf| if (sh.topk.len == 1 and sh.slot < store_mod.max_joined_slots) {
+            const s = stateStream(m);
+            const slot = sh.slot;
+            if (sh.topk[0].ctx != null) {
+                _ = mlx.mlx_array_free(sh.topk[0]);
+                sh.topk[0] = none;
+            }
+            if (self.topk[0].ctx != null) {
+                sh.topk[0] = if (pf.topk[slot] != null)
+                    try store_mod.storeFixed(&pf.topk[slot], self.topk[0], pf.topk_cap, s)
+                else
+                    w_mod.handle(self.topk[0]);
+            }
+            if (sh.cand[0].ctx != null) {
+                _ = mlx.mlx_array_free(sh.cand[0]);
+                sh.cand[0] = none;
+            }
+            if (self.cand[0].ctx != null) {
+                if (mlx.mlx_array_dtype(self.cand[0]) == .int32 and pf.cand_i32[slot] != null) {
+                    sh.cand[0] = try store_mod.storeFixed(&pf.cand_i32[slot], self.cand[0], pf.cand_i32_cap, s);
+                } else if (mlx.mlx_array_dtype(self.cand[0]) == .bool_ and pf.cand_bool[slot] != null) {
+                    sh.cand[0] = try store_mod.storeFixed(&pf.cand_bool[slot], self.cand[0], pf.cand_bool_cap, s);
+                } else {
+                    sh.cand[0] = w_mod.handle(self.cand[0]);
+                }
+            }
+            @memcpy(sh.topk_ratio, self.ratio);
+            sh.clearUnpackedAll();
+            return;
+        };
+        for (sh.topk, self.topk) |*x, a| {
+            if (x.ctx != null) _ = mlx.mlx_array_free(x.*);
+            x.* = w_mod.handle(a);
+        }
+        for (sh.cand, self.cand) |*x, a| {
+            if (x.ctx != null) _ = mlx.mlx_array_free(x.*);
+            x.* = w_mod.handle(a);
+        }
+        @memcpy(sh.topk_ratio, self.ratio);
+        sh.clearUnpackedAll();
+    }
+
+    pub fn deinit(self: *Selection, gpa: std.mem.Allocator) void {
+        for (self.topk) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        for (self.cand) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        gpa.free(self.topk);
+        gpa.free(self.ratio);
+        gpa.free(self.cand);
+    }
+};
+
+/// Runs backbone layers `[from, to)` for single-request `p`, inserting the Cooler-native loop core
+/// (`entryApply`, `swapPassRings`, core/coda LoRAs, and `loopCdHidden`) when `m.loop != null`.
+pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
+    const lp = m.loop orelse {
+        for (from..to) |li| try passLayer(m, p, li);
+        return;
+    };
+    const cs: usize = lp.meta.core_start;
+    const ce: usize = lp.meta.core_end;
+    std.debug.assert(from <= cs and to == m.cfg.layers);
+    defer {
+        setLora(m, 0, null, m.cfg.layers);
+        p.loop_q = 0;
+    }
+
+    setLora(m, 0, null, m.cfg.layers);
+    p.loop_q = 0;
+    for (from..cs) |li| try passLayer(m, p, li);
+
+    var anchor_x = none;
+    var anchor_pre = none;
+    var cd_ref = none;
+    defer {
+        w_mod.freeHandle(&anchor_x);
+        w_mod.freeHandle(&anchor_pre);
+        w_mod.freeHandle(&cd_ref);
+    }
+    var sel: ?Selection = null;
+    defer if (sel) |*sl| sl.deinit(m.gpa);
+
+    const use_fixed = m.activePassFixed() != null and p.ids.len <= NARROW_ROWS;
+    const s_state = stateStream(m);
+    const cd_at = lp.cdPass();
+    for (0..lp.depth) |q| {
+        if (q == 0 and lp.depth > 1) {
+            _ = try settleLast(m, p);
+            if (use_fixed) {
+                const pf = m.pass_fixed.?;
+                anchor_x = try store_mod.storeFixed(&pf.anchor_x, p.x, pf.x_cap, s_state);
+                anchor_pre = try store_mod.storeFixed(&pf.anchor_pre, p.cpre, pf.cpre_cap, s_state);
+            } else {
+                anchor_x = w_mod.handle(p.x);
+                anchor_pre = w_mod.handle(p.cpre);
+            }
+            sel = try Selection.take(m, &p.sh);
+        } else if (q > 0) {
+            const e = lp.entries[lp.meta.entryOf(q) - 1];
+            const next_x = if (e.zero) w_mod.handle(anchor_x) else try loop_ops.entryApply(m.s, anchor_x, p.x, e.bufs);
+            if (use_fixed) {
+                try w_mod.adoptFixedStream(m.pass_fixed.?, &p.x_turn, &p.cpre_turn, &p.x, &p.cpre, next_x, w_mod.handle(anchor_pre), s_state);
+            } else {
+                w_mod.freeHandle(&p.x);
+                p.x = next_x;
+                w_mod.freeHandle(&p.cpre);
+                p.cpre = w_mod.handle(anchor_pre);
+            }
+            try sel.?.put(m, &p.sh);
+        }
+        p.loop_q = q;
+        setLora(m, cs, if (q > 0 or lp.meta.control) lp.core else null, ce - cs);
+        if (q > 0) swapPassRings(p.st, lp, q);
+        defer if (q > 0) swapPassRings(p.st, lp, q);
+        for (cs..ce) |li| try passLayer(m, p, li);
+        // Settle the core's last layer before swapping pass `q`'s rings back so a miss rebuilds on pass `q`'s rings.
+        _ = try settleLast(m, p);
+        if (cd_at) |at| if (at == q) {
+            w_mod.freeHandle(&cd_ref);
+            cd_ref = if (use_fixed)
+                try store_mod.storeFixed(&m.pass_fixed.?.cd_ref, p.x, m.pass_fixed.?.x_cap, s_state)
+            else
+                w_mod.handle(p.x);
+        };
+    }
+
+    if (cd_ref.ctx != null) {
+        const next_x = try loop_ops.loopCdHidden(m.s, p.x, cd_ref, lp.cd_omega, 0xFFFF_FFFF);
+        if (use_fixed) {
+            defer _ = mlx.mlx_array_free(next_x);
+            const pf = m.pass_fixed.?;
+            const nxt = p.x_turn ^ 1;
+            const fx = try store_mod.storeFixed(&pf.x[nxt], next_x, pf.x_cap, s_state);
+            w_mod.freeHandle(&p.x);
+            p.x = fx;
+            p.x_turn = nxt;
+        } else {
+            w_mod.freeHandle(&p.x);
+            p.x = next_x;
+        }
+    }
+
+    p.loop_q = 0;
+    setLora(m, ce, if (lp.depth > 1 or lp.meta.control) lp.coda else null, m.cfg.layers - ce);
+    for (ce..to) |li| try passLayer(m, p, li);
+}
+
 /// Layer `li` over the pass's rows, evaluated, with the new state arrays. At decode widths the layer's routed chain is
 /// queued from the stream's cache map and the previous layer's is checked after this one is submitted, so the host
 /// never waits on a layer's own picks; a miss in the previous layer rebuilds this one from its exact output.
@@ -1719,6 +2158,8 @@ pub fn passLayer(m: *Model, p: *Pass, li: usize) !void {
     defer if (undo) |*u| u.deinit();
     if (prior != null) undo = try w_mod.Undo.take(&m.cfg, p.st, li, p.ids.len, m.s);
     p.sh.spec_on = on;
+    p.sh.visit = visitOf(m, p.loop_q, li);
+    if (comptime builtin.is_test) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
     try buildLayer(m, p, li);
     if (prior == null) return;
     const u = &prior.?;
@@ -1857,7 +2298,7 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !void {
         p.sh.img = p.img;
         if (w_mod.width_probe) |t| try t.put("x_in_{d}", .{li}, p.x);
         const in_ex: ?HcPrev = if (p.pend_ex) |ex| .{ .y = ex.y, .prev = .{ .sp = .{ .pre = p.cpre, .post = ex.post, .comb = ex.comb } } } else null;
-        const can_defer = tp.on() and li + 1 < m.cfg.layers and !p.sh.spec_on and L >= 2 and L <= NARROW_ROWS and m.activePassFixed() == null and
+        const can_defer = tp.on() and m.loop == null and li + 1 < m.cfg.layers and !p.sh.spec_on and L >= 2 and L <= NARROW_ROWS and m.activePassFixed() == null and
             mlx.engine.isStream(m.s) and !piped and !wait and m.trace == null and m.tap == null and w_mod.width_probe == null and
             prof(m, L) == null and p.img.ctx == null and m.cfg.engram.layerAt(li + 1) == null and
             !(p.st.ds.len > 0 and m.cfg.isDsparkTarget(li + 1)) and !(m.ced_split != null and p.tail != null and li + 1 == m.ced_split.?) and
@@ -2071,7 +2512,7 @@ pub fn extendAhead(m: *Model, ids: []const u32, want: Want, span: usize, vision:
     pass.ahead = ahead;
     planCed(m, &pass, want);
     try prefetchEngram(m, &pass);
-    for (0..m.cfg.layers) |li| try passLayer(m, &pass, li);
+    try runLayers(m, &pass, 0, m.cfg.layers);
     const logits = try finishPass(m, &pass, want);
     return logits;
 }
