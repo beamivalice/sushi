@@ -23,8 +23,15 @@ const ropeAngleRows = trunk_mod.ropeAngleRows;
 const scalarOf = trunk_mod.scalarOf;
 const verifyJoinedProjection = trunk_mod.verifyJoinedProjection;
 
-/// Maximum summed verify tokens eligible for joined projections and a single joined lm_head projection.
-pub const JOIN_LMHEAD_MAX_ROWS: c_int = 16;
+/// Maximum summed decode/verify tokens eligible for joined projections and a single joined lm_head projection
+/// on Sushi Cooler (32 on M5 NAX). Legacy MLX (`--qwen-mlx-engine`) stays capped at `MLX_JOINED_MAX_ROWS` (16).
+pub const JOIN_LMHEAD_MAX_ROWS: c_int = 32;
+pub const MLX_JOINED_MAX_ROWS: c_int = 16;
+
+/// Joined-row ceiling for `s`: 32 on Sushi Cooler, 16 on legacy MLX.
+pub inline fn joinedMaxRows(s: mlx.mlx_stream) c_int {
+    return if (mlx.engine.isStream(s)) JOIN_LMHEAD_MAX_ROWS else MLX_JOINED_MAX_ROWS;
+}
 
 // ── Shared instrumentation counters & test seams ──
 

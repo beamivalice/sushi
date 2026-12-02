@@ -748,6 +748,181 @@ test "trunk STQ: a Qwen verify plans no more rows than the trellis trunk keeps a
     try testing.expectEqual(@as(u32, mtp_mod.MAX_DEPTH), mtp_policy.mtpVerifyDraftsMax(&affine));
 }
 
+test "trunk STQ: Linear.applyJoinedTrellis routes Cooler 17..32 rows via projectRowsI8 while keeping <=16 exact and legacy MLX untouched" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+
+    const dec = expert_exl3.Decode.tabled(.spec1, .w15);
+    var cfg = ModelConfig{ .model_type = "qwen4_exp", .trunk_quant = dec };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var prng = std.Random.DefaultPrng.init(0x9432_0108);
+    const rnd = prng.random();
+    const in_dim: usize = 256;
+    const out_dim: usize = 384;
+    const bank = try trunk_stq.TestBank.init(arena.allocator(), rnd, in_dim, out_dim, 64);
+
+    // 1. Sushi Cooler stream: 16 stays bit-identical to apply(); 17/24/32 route through projectRowsI8 inside GemmScope.
+    {
+        const s = mlx.engine.stream();
+        const scope = mlx.engine.enter(s);
+        defer scope.end();
+        const gs = try sushi_exl3.linear.GemmScope.begin();
+        defer gs.end();
+        const tr = try bank.triple(s);
+        defer free(tr);
+        const twin = try bank.twin(arena.allocator(), dec, s);
+        defer free(twin);
+        const lin = try Linear.bind(&cfg, tr.w, tr.s, tr.b);
+        const lin_twin = try Linear.bind(&cfg, twin.w, twin.s, twin.b);
+        const ctx: @import("../linear.zig").Ctx = .{ .s = s, .config = &cfg, .wide = true };
+
+        for ([_]c_int{ 16, 17, 24, 32 }) |rows| {
+            const x = try rand(rnd, &.{ 1, rows, @intCast(in_dim) }, 2.0, s);
+            defer _ = mlx.mlx_array_free(x);
+            const joined_was = sushi_exl3.trunk.joinedRows(true);
+            defer _ = sushi_exl3.trunk.joinedRows(joined_was);
+            const got = try lin.applyJoinedTrellis(ctx, x);
+            defer _ = mlx.mlx_array_free(got);
+            try testing.expectEqualSlices(c_int, &.{ 1, rows, @intCast(out_dim) }, mlx.getShape(got));
+
+            const want = try lin_twin.apply(ctx, x);
+            defer _ = mlx.mlx_array_free(want);
+            const rms = try relRms(s, got, want);
+            if (rows <= sushi_exl3.project_rows.ROWS_NAX_BF16_MAX) {
+                const exact = try lin.apply(ctx, x);
+                defer _ = mlx.mlx_array_free(exact);
+                try testing.expect(try relRms(s, got, exact) == 0.0);
+                try testing.expect(rms < STQ_PROJECTION_BAR);
+            } else {
+                try testing.expect(rms < STQ_PROJECTION_PREFILL_BAR);
+                var x2 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(x2);
+                try mlx.check(mlx.mlx_reshape(&x2, x, &.{ rows, @intCast(in_dim) }, 2, s));
+                const prev_dyn = sushi_exl3.trunk.joinedRows(false);
+                defer _ = sushi_exl3.trunk.joinedRows(prev_dyn);
+                try dec.requireTable();
+                sushi_exl3.kernels.setDecodeParams(dec);
+                const mode: sushi_exl3.project_rows.Mode = .{ .exact = true, .wide = true, .i8_row32 = true };
+                if (sushi_exl3.project_rows.projectRowsI8Serves(x2, tr.w, tr.s, tr.b, mode)) {
+                    const direct2 = try sushi_exl3.project_rows.projectRowsI8(s, x2, tr.w, tr.s, tr.b, null);
+                    defer _ = mlx.mlx_array_free(direct2);
+                    var direct = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(direct);
+                    try mlx.check(mlx.mlx_reshape(&direct, direct2, &.{ 1, rows, @intCast(out_dim) }, 3, s));
+                    try testing.expect(try relRms(s, got, direct) == 0.0);
+                }
+            }
+        }
+    }
+
+    // 2. Legacy MLX stream: applyJoinedTrellis stays on exact apply() (never switches to Cooler INT8 path).
+    {
+        const s = mlx.gpuStream();
+        const tr = try bank.triple(s);
+        defer free(tr);
+        const lin = try Linear.bind(&cfg, tr.w, tr.s, tr.b);
+        const ctx: @import("../linear.zig").Ctx = .{ .s = s, .config = &cfg, .wide = true };
+        const x = try rand(rnd, &.{ 1, 24, @intCast(in_dim) }, 2.0, s);
+        defer _ = mlx.mlx_array_free(x);
+        const got = try lin.applyJoinedTrellis(ctx, x);
+        defer _ = mlx.mlx_array_free(got);
+        const want = try lin.apply(ctx, x);
+        defer _ = mlx.mlx_array_free(want);
+        try testing.expect(try relRms(s, got, want) == 0.0);
+    }
+}
+
+test "verify_moe: Cooler affine joined projections scale to 32 rows while legacy MLX stays capped at 16" {
+    try mlx.requireGpu();
+    const verify_moe = @import("../verify_moe.zig");
+    verify_moe.group_rows = 8;
+    defer verify_moe.group_rows = 1;
+    if (!verify_moe.verifySharedHardware()) return error.SkipZigTest;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+
+    var prng = std.Random.DefaultPrng.init(0xAF32_0001);
+    const rnd = prng.random();
+    const k: c_int = 2560;
+    const n: c_int = 640;
+
+    // 1. Cooler stream: 24-row and 32-row decodeRowsProjection + 8x4=32 verifyJoinedProjection match solo qmatmulBits.
+    {
+        const s = mlx.engine.stream();
+        const scope = mlx.engine.enter(s);
+        defer scope.end();
+        const w_bf = try rand(rnd, &.{ n, k }, 0.25, s);
+        defer _ = mlx.mlx_array_free(w_bf);
+        var triple = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(triple);
+        try mlx.check(mlx.mlx_quantize(&triple, w_bf, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{}, s));
+        var w = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w);
+        var sc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sc);
+        var bi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bi);
+        try mlx.check(mlx.mlx_vector_array_get(&w, triple, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&sc, triple, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&bi, triple, 2));
+
+        const widths32: [32]c_int = @splat(1);
+        const x32 = try rand(rnd, &.{ 1, 32, k }, 1.0, s);
+        defer _ = mlx.mlx_array_free(x32);
+        const dec32 = (try verify_moe.decodeRowsProjection(s, x32, w, sc, bi, &widths32)) orelse return error.DecodeRows32Declined;
+        defer _ = mlx.mlx_array_free(dec32);
+        try testing.expectEqualSlices(c_int, &.{ 1, 32, n }, mlx.getShape(dec32));
+        for ([_]c_int{ 0, 17, 31 }) |r| {
+            var x_r = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x_r);
+            try mlx.check(mlx.mlx_slice(&x_r, x32, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, k }, 3, &.{ 1, 1, 1 }, 3, s));
+            const solo = try verify_moe.qmatmulBits(x_r, w, sc, bi, 8, 64, .affine, s);
+            defer _ = mlx.mlx_array_free(solo);
+            var got_r = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got_r);
+            try mlx.check(mlx.mlx_slice(&got_r, dec32, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, n }, 3, &.{ 1, 1, 1 }, 3, s));
+            try testing.expect(try test_support.qsaArraysAllEqual(solo, got_r, s));
+        }
+
+        const v_widths = [_]c_int{ 4, 4, 4, 4, 4, 4, 4, 4 };
+        const ver32 = (try verify_moe.verifyJoinedProjection(s, x32, w, sc, bi, &v_widths, .shared)) orelse return error.VerifyJoined32Declined;
+        defer _ = mlx.mlx_array_free(ver32);
+        try testing.expect(try test_support.qsaArraysAllEqual(dec32, ver32, s));
+    }
+
+    // 2. Legacy MLX stream: >16 decode rows and >24 shared verify rows stay declined.
+    {
+        const s = mlx.gpuStream();
+        const w_bf = try rand(rnd, &.{ n, k }, 0.25, s);
+        defer _ = mlx.mlx_array_free(w_bf);
+        var triple = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(triple);
+        try mlx.check(mlx.mlx_quantize(&triple, w_bf, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{}, s));
+        var w = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w);
+        var sc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sc);
+        var bi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bi);
+        try mlx.check(mlx.mlx_vector_array_get(&w, triple, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&sc, triple, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&bi, triple, 2));
+
+        const widths24: [24]c_int = @splat(1);
+        const x24 = try rand(rnd, &.{ 1, 24, k }, 1.0, s);
+        defer _ = mlx.mlx_array_free(x24);
+        try testing.expect((try verify_moe.decodeRowsProjection(s, x24, w, sc, bi, &widths24)) == null);
+        const x32 = try rand(rnd, &.{ 1, 32, k }, 1.0, s);
+        defer _ = mlx.mlx_array_free(x32);
+        const v_widths = [_]c_int{ 4, 4, 4, 4, 4, 4, 4, 4 };
+        try testing.expect((try verify_moe.verifyJoinedProjection(s, x32, w, sc, bi, &v_widths, .shared)) == null);
+    }
+}
+
 /// A unit test's cache stands for one request whose end lies past every row the test writes: the +25% policy alone
 /// sizes its grows (`KVCache.heldRows`).
 const test_request_end: usize = 1 << 20;

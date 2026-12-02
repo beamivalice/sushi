@@ -1189,6 +1189,7 @@ fn scanAffinePrefillProfile(
     pub const compileGeglu = trunk_ops.compileGeglu;
     pub const linearCtx = trunk_ops.linearCtx;
     pub const qmatmul = trunk_ops.qmatmul;
+    pub const qmatmulJoinedTrellis = trunk_ops.qmatmulJoinedTrellis;
     pub const qmatmulShared = trunk_ops.qmatmulShared;
     pub const lmHeadProject = trunk_ops.lmHeadProject;
     pub const lmHeadLogits = trunk_ops.lmHeadLogits;

@@ -3248,3 +3248,156 @@ test "qwen4 plan: abortExec on wide Exec and qwen4_sample_plan.begin both releas
     try testing.expect(!plans.glue_guard.active);
     qwen4_arch.glueAbort(&xfm); // idempotent no-op after glueEnd failure
 }
+
+fn checkCoolerRow32OnFixture(comptime fixture_env: [:0]const u8, comptime verify_slots: usize, comptime verify_seq: usize, comptime expect_trellis: bool) !void {
+    const contract = @import("../cooler_contract_test.zig");
+    const core = @import("../tensor/core.zig");
+    const arch_handle = @import("../arch/handle.zig");
+    const arch_sched = @import("../arch/sched.zig");
+    const arch_state = @import("../arch/arch_state.zig");
+    const mtp_policy = @import("../mtp_policy.zig");
+    const qwen4_plan = @import("qwen4_plan.zig");
+    const qwen4_store = @import("qwen4_store.zig");
+
+    if (arch_sched.hwJoinedRowsMax() <= 16) return error.SkipZigTest;
+
+    const Runner = struct {
+        fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            var ld: contract.Load = undefined;
+            try ld.prepare(C, dir, true);
+            const verify_cap: ?usize = if (@hasDecl(C, "specTokens")) mtp_policy.mtpVerifyDraftsMax(&ld.config) else null;
+            try ld.loadServedWith(dir, verify_cap);
+            defer _ = ld.close();
+
+            try testing.expectEqual(@as(?usize, 32), arch_sched.rowCap(&ld.config));
+            try testing.expectEqual(@as(usize, 32), arch_sched.coolerRows(&ld.config).rows);
+
+            const turn = arch_handle.turnFor(ld.h, &ld.config);
+            defer turn.end();
+            defer arch_sched.endRequest(&ld.config);
+
+            const max_slots: usize = 32;
+            const slots = try a.alloc(*Trunk.SpecWarmSlot, max_slots);
+            defer a.free(slots);
+            var made: usize = 0;
+            defer for (slots[0..made]) |sl| {
+                arch_state.releaseGroup(ld.xfm, &sl.ctx) catch {};
+                sl.deinit(ld.xfm.allocator);
+            };
+            const prompt_len: usize = @min(ids.len, 12);
+            const prompt_i32 = try a.alloc(i32, prompt_len);
+            defer a.free(prompt_i32);
+            for (prompt_i32, 0..) |*dst, i| dst.* = @intCast(ids[i]);
+            for (0..max_slots) |i| {
+                slots[i] = try Trunk.SpecWarmSlot.init(ld.xfm, ld.xfm.cache.config, prompt_len + 16);
+                made += 1;
+                try qwen4_store.reserveFor(ld.xfm, &slots[i].cache, slots[i].entries, prompt_len + 16, null);
+                const p_arr = (try qwen4_plan.idsInput(ld.xfm, prompt_i32)) orelse return error.UnexpectedNull;
+                defer _ = mlx.mlx_array_free(p_arr);
+                const lg = try ld.xfm.forwardWith(&slots[i].ctx, p_arr);
+                defer _ = mlx.mlx_array_free(lg);
+                try mlx.check(mlx.mlx_array_eval(lg));
+            }
+
+            const ctxs = try a.alloc(*ForwardCtx, max_slots);
+            defer a.free(ctxs);
+            const toks = try a.alloc(u32, max_slots);
+            defer a.free(toks);
+            for (0..max_slots) |i| {
+                ctxs[i] = &slots[i].ctx;
+                toks[i] = ids[i % ids.len];
+            }
+
+            const tok_rows = try a.alloc(mlx.mlx_array, verify_slots);
+            defer a.free(tok_rows);
+            var built_rows: usize = 0;
+            defer for (tok_rows[0..built_rows]) |arr| {
+                _ = mlx.mlx_array_free(arr);
+            };
+            const row_buf = try a.alloc(i32, verify_seq);
+            defer a.free(row_buf);
+            for (0..verify_slots) |i| {
+                for (row_buf, 0..) |*dst, j| dst.* = @intCast(ids[(i + j) % ids.len]);
+                tok_rows[i] = (try qwen4_plan.idsInput(ld.xfm, row_buf)) orelse return error.UnexpectedNull;
+                built_rows += 1;
+            }
+
+            try testing.expect(core.poolGate() == .refuse);
+            const late0 = mlx.engine.latePipelines();
+            const asks0 = core.stats().closed_asks;
+
+            // 1. Joined decode at 17, 23, 31 (64-expert joined-MoE cliff), and 32 concurrent slots on sealed Cooler plans.
+            for ([_]usize{ 17, 23, 31, 32 }) |n| {
+                const trellis0 = qwen4_common.trellis_rows_joined;
+                var hidden_out: ?[]mlx.mlx_array = null;
+                const lgs = try qwen4_forward.forwardQwen4DecodeRows(ld.xfm, toks[0..n], ctxs[0..n], &hidden_out);
+                defer {
+                    for (lgs) |arr| _ = mlx.mlx_array_free(arr);
+                    ld.xfm.allocator.free(lgs);
+                    if (hidden_out) |hs| {
+                        for (hs) |arr| _ = mlx.mlx_array_free(arr);
+                        ld.xfm.allocator.free(hs);
+                    }
+                }
+                for (lgs) |arr| try mlx.check(mlx.mlx_array_eval(arr));
+                if (hidden_out) |hs| for (hs) |arr| try mlx.check(mlx.mlx_array_eval(arr));
+                try testing.expectEqual(n, lgs.len);
+                if (expect_trellis) try testing.expect(qwen4_common.trellis_rows_joined > trellis0);
+            }
+
+            // 2. Joined verify at >16 total rows (`verify_slots * verify_seq`).
+            {
+                const out_lgs = try a.alloc(mlx.mlx_array, verify_slots);
+                defer a.free(out_lgs);
+                const out_last = try a.alloc(mlx.mlx_array, verify_slots);
+                defer a.free(out_last);
+                const out_all = try a.alloc(mlx.mlx_array, verify_slots);
+                defer a.free(out_all);
+                const grp0 = qwen4_common.mtp_verify_moe_group_graphs;
+                const trellis_v0 = qwen4_common.trellis_rows_joined;
+                const lm0 = qwen4_common.mtp_verify_lmhead_rows_calls;
+                const attn0 = qwen4_common.mtp_verify_attn_rows_calls;
+                const gdn0 = qwen4_common.mtp_verify_gdn_rows_calls;
+                try ld.xfm.forwardRowAxisVerify(tok_rows, ctxs[0..verify_slots], out_lgs, out_last, out_all, null, null);
+                defer {
+                    ld.xfm.releaseJoinedVerifyLogits();
+                    for (0..verify_slots) |i| {
+                        _ = mlx.mlx_array_free(out_lgs[i]);
+                        _ = mlx.mlx_array_free(out_last[i]);
+                        _ = mlx.mlx_array_free(out_all[i]);
+                    }
+                }
+                for (0..verify_slots) |i| {
+                    try mlx.check(mlx.mlx_array_eval(out_lgs[i]));
+                    try mlx.check(mlx.mlx_array_eval(out_last[i]));
+                    try mlx.check(mlx.mlx_array_eval(out_all[i]));
+                    try testing.expectEqual(@as(c_int, verify_seq), mlx.getShape(out_lgs[i])[1]);
+                }
+                try testing.expectEqual(grp0 + 1, qwen4_common.mtp_verify_moe_group_graphs);
+                if (expect_trellis) {
+                    try testing.expect(qwen4_common.trellis_rows_joined > trellis_v0);
+                    try testing.expect(qwen4_common.mtp_verify_attn_rows_calls > attn0);
+                    try testing.expect(qwen4_common.mtp_verify_lmhead_rows_calls > lm0);
+                    if (ld.config.hidden_size == 2560) try testing.expect(qwen4_common.mtp_verify_gdn_rows_calls > gdn0);
+                } else if (qwen4_test_support.joinedRowsTrunk(ld.xfm)) {
+                    try testing.expect(qwen4_common.mtp_verify_lmhead_rows_calls > lm0);
+                    try testing.expect(qwen4_common.mtp_verify_attn_rows_calls > attn0);
+                    try testing.expect(qwen4_common.mtp_verify_gdn_rows_calls > gdn0);
+                }
+            }
+
+            try testing.expectEqual(late0, mlx.engine.latePipelines());
+            try testing.expectEqual(asks0, core.stats().closed_asks);
+        }
+    };
+    try contract.servedOn("qwen4", &.{fixture_env}, Runner.run);
+}
+
+test "qwen4 cooler: planned 32-row joined decode and 24-row joined verify run on STQ trunk with zero PlanEscape and zero late pipelines (QWEN4_STQ_TINY)" {
+    try checkCoolerRow32OnFixture("QWEN4_STQ_TINY", 6, 4, true);
+}
+
+test "qwen4 cooler: planned 32-row joined decode and 32-row joined verify run on affine trunk with zero PlanEscape and zero late pipelines (QWEN4_TEST_MODEL)" {
+    try checkCoolerRow32OnFixture("QWEN4_TEST_MODEL", 8, 4, false);
+}

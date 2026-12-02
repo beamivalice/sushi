@@ -761,7 +761,7 @@ fn prepareSharedCaches(xfm: *Trunk, joined: usize) !void {
     try warmLinearDims(xfm);
     const vr_cap: usize = mtp_mod.MAX_DEPTH + 1;
     const j_cap: usize = @min(joined, MAX_BATCH_ROWS);
-    try warmMlpRows(cfg, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, mtp_mod.MAX_DEPTH + 1, mtp_mod.MAX_DEPTH + 2, j_cap, vr_cap * j_cap, vr_cap * 2 });
+    try warmMlpRows(cfg, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, mtp_mod.MAX_DEPTH + 1, mtp_mod.MAX_DEPTH + 2, j_cap, vr_cap * j_cap, vr_cap * 2 });
 }
 
 fn dimHint(d: u32) ?u32 {
@@ -996,11 +996,16 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
     // 3. Grouped decode and grouped verify rows.
     if (p.joined > 1) {
         const deep = reach -| 1;
-        for ([_]usize{ 2, p.joined }, 0..) |bn, bi| {
-            if (bi > 0 and bn == 2) continue;
+        const mtp_bn: usize = @min(p.joined, qwen4_plan_exec.max_mtp_joined_slots);
+        // Probe the 16-row exact BF16 NAX ceiling (`mtp_bn`), the widest joined-MoE width below
+        // `moeVerifyRows`'s solo-fallback cliff (`(4*E - 1) / top_k`), and the full `p.joined` ceiling
+        // so `p.narrow` covers BF16 k-split partials, joined-MoE `>16` scratch (even with `--no-mtp`),
+        // and `p.joined` `projectRowsI8` scratch.
+        const decode_bns = decodeProbeWidths(p.joined, cfg.num_experts, cfg.num_experts_per_tok);
+        for (decode_bns.vals[0..decode_bns.len]) |bn| {
             try measureProbe(xfm, p, &p.narrow, .{ .kind = .decode_rows, .rows = 1, .batch_n = bn, .n = deep });
             probes += 1;
-            if (p.has_mtp) {
+            if (p.has_mtp and (bn == 2 or bn == mtp_bn)) {
                 const v_row_cap: usize = @min(mtp_mod.MAX_DEPTH + 1, reach);
                 try measureProbe(xfm, p, &p.narrow, .{ .kind = .verify_rows, .rows = v_row_cap, .batch_n = bn, .n = deep -| v_row_cap });
                 try measureProbe(xfm, p, &p.narrow, .{ .kind = .mtp_batch, .rows = 1, .batch_n = bn, .n = deep, .mtp_project = .mixed_last_row });
@@ -1010,18 +1015,28 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
         }
         if (p.has_mtp) {
             const v_row_cap: usize = @min(mtp_mod.MAX_DEPTH + 1, reach);
-            // Joined lm_head (`row.seq <= 6` and `total <= 16`) and narrow `rows == 2` / `rows == 4` joined verify
-            // (covering `CAP == 2` GDN nocap fold and 16-row joined projections) are not all reached at `v_row_cap == 9`.
+            // Joined lm_head (`row.seq <= 6` and `total <= p.joined`) and narrow `rows == 2` / `rows == 4` joined verify
+            // (covering `CAP == 2` GDN nocap fold and up to 32-row joined projections) are not all reached at `v_row_cap == 9`.
             const join_rows: usize = @min(6, v_row_cap);
             if (join_rows >= 2 and join_rows < v_row_cap) {
                 try measureProbe(xfm, p, &p.narrow, .{ .kind = .verify_rows, .rows = join_rows, .batch_n = 2, .n = deep -| join_rows });
                 probes += 1;
+                const wide_join_bn: usize = @min(p.joined / join_rows, mtp_bn);
+                if (wide_join_bn > 2) {
+                    try measureProbe(xfm, p, &p.narrow, .{ .kind = .verify_rows, .rows = join_rows, .batch_n = wide_join_bn, .n = deep -| join_rows });
+                    probes += 1;
+                }
             }
             if (v_row_cap >= 4 and p.joined >= 4) {
+                const four_bn: usize = @min(p.joined / 4, mtp_bn);
                 try measureProbe(xfm, p, &p.narrow, .{ .kind = .verify_rows, .rows = 4, .batch_n = 4, .n = deep -| 4 });
                 probes += 1;
+                if (four_bn > 4) {
+                    try measureProbe(xfm, p, &p.narrow, .{ .kind = .verify_rows, .rows = 4, .batch_n = four_bn, .n = deep -| 4 });
+                    probes += 1;
+                }
             }
-            const fold_bn: usize = @min(p.joined, 8);
+            const fold_bn: usize = @min(p.joined / 2, mtp_bn);
             if (v_row_cap > 2 and fold_bn >= 2) {
                 try measureProbe(xfm, p, &p.narrow, .{ .kind = .verify_rows, .rows = 2, .batch_n = fold_bn, .n = deep -| 2 });
                 probes += 1;
@@ -1814,4 +1829,46 @@ test "qwen4 plan: wideProbeWidths covers pre-threshold INT8 NAX cliffs and int8N
     var ref_key = base_key;
     ref_key.int8_nax_flags = f_on;
     try t.expect(!std.mem.eql(u8, &envelopeKey(base_key), &envelopeKey(ref_key)));
+}
+
+const DecodeProbeWidths = struct { vals: [4]usize = @splat(0), len: usize = 0 };
+
+fn decodeProbeWidths(joined: usize, num_experts: u32, top_k: u32) DecodeProbeWidths {
+    var out: DecodeProbeWidths = .{};
+    if (joined < 2) return out;
+    const mtp_bn: usize = @min(joined, qwen4_plan_exec.max_mtp_joined_slots);
+    const max_joined_moe: usize = if (num_experts > 0 and top_k > 0)
+        @min(joined, (4 * @as(usize, num_experts) -| 1) / @as(usize, top_k))
+    else
+        joined;
+    for ([_]usize{ 2, mtp_bn, max_joined_moe, joined }) |bn| {
+        if (bn < 2) continue;
+        var dup = false;
+        for (out.vals[0..out.len]) |prev| if (prev == bn) {
+            dup = true;
+            break;
+        };
+        if (dup) continue;
+        out.vals[out.len] = bn;
+        out.len += 1;
+    }
+    return out;
+}
+
+test "qwen4 plan: decodeProbeWidths covers BF16 NAX ceiling, joined-MoE solo-fallback cliff, and full joined cap" {
+    const t = std.testing;
+    // 512-expert Qwen3.8 (top-10) on M5 NAX: max_joined_moe (32) deduplicates with joined (32).
+    const q38 = decodeProbeWidths(32, 512, 10);
+    try t.expectEqualSlices(usize, &.{ 2, 16, 32 }, q38.vals[0..q38.len]);
+    // 64-expert top-8 model on M5 NAX: includes bn=31 right below the solo-fallback cliff at 32.
+    const tiny64 = decodeProbeWidths(32, 64, 8);
+    try t.expectEqualSlices(usize, &.{ 2, 16, 31, 32 }, tiny64.vals[0..tiny64.len]);
+    // M1 / SIMD joined=8: unchanged {2, 8}.
+    const m1 = decodeProbeWidths(8, 512, 10);
+    try t.expectEqualSlices(usize, &.{ 2, 8 }, m1.vals[0..m1.len]);
+    // Dense (no experts) and degenerate tiny expert cliff (<2): skips invalid widths cleanly.
+    const dense = decodeProbeWidths(32, 0, 0);
+    try t.expectEqualSlices(usize, &.{ 2, 16, 32 }, dense.vals[0..dense.len]);
+    const tiny_cliff = decodeProbeWidths(32, 2, 8);
+    try t.expectEqualSlices(usize, &.{ 2, 16, 32 }, tiny_cliff.vals[0..tiny_cliff.len]);
 }

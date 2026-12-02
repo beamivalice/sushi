@@ -468,7 +468,9 @@ pub fn verifySharedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_ar
 }
 
 pub fn verifyJoinedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, widths: []const c_int, comptime kind: VerifyProjectionKind) !?mlx.mlx_array {
-    if (!mlx.streamIsGpu(s) or !verifySharedHardware() or widths.len < 2 or widths.len > 16) return null;
+    const on_engine = mlx.engine.isStream(s);
+    const max_slots: usize = if (on_engine) 32 else 16;
+    if (!mlx.streamIsGpu(s) or !verifySharedHardware() or widths.len < 2 or widths.len > max_slots) return null;
     if (x.ctx == null or w.ctx == null or sc.ctx == null or bi.ctx == null) return null;
     if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .uint32 or
         mlx.mlx_array_dtype(sc) != .bfloat16 or mlx.mlx_array_dtype(bi) != .bfloat16) return null;
@@ -497,7 +499,8 @@ pub fn verifyJoinedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_ar
             mixedNaxShapeEnabled(8, 64, n) and width >= naxMinMForBits(8) and @mod(k, 256) == 0) return null;
         total += width;
     }
-    if (total != xs[1] or total > (if (wide) @as(c_int, 16) else 24)) return null;
+    const max_total: c_int = if (on_engine) 32 else if (wide) 16 else 24;
+    if (total != xs[1] or total > max_total) return null;
     const value = (try @import("mtp_qmv.zig").matmul(s, x, w, sc, bi)) orelse return error.Affine8SerialProjectionUnsupported;
     trunk.mtp_verify_kernel_calls[0] +%= 1;
     return value;
@@ -505,7 +508,8 @@ pub fn verifyJoinedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_ar
 
 /// One row per slot's decode tick, any affine8 group size: each row is computed as the single-row qmv computes it.
 pub fn decodeRowsProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, widths: []const c_int) !?mlx.mlx_array {
-    if (!mlx.streamIsGpu(s) or widths.len < 2 or widths.len > 16) return null;
+    const max_slots: usize = if (mlx.engine.isStream(s)) 32 else 16;
+    if (!mlx.streamIsGpu(s) or widths.len < 2 or widths.len > max_slots) return null;
     if (x.ctx == null or w.ctx == null or sc.ctx == null or bi.ctx == null) return null;
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);

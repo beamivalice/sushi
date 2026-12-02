@@ -18,10 +18,14 @@ const KVQuantConfig = kv_quant.KVQuantConfig;
 const MAX_BATCH_ROWS = trunk_mod.MAX_BATCH_ROWS;
 const Arr = mlx.mlx_array;
 
+/// Maximum concurrent request slots in MTP/verify-only fixed rings when decoupling them from the
+/// 32-row joined decode/verify ceiling; explicit `max_concurrent > 16` still scales per-slot rings to match.
+pub const max_mtp_joined_slots: usize = 16;
+
 pub const ids_slots = 16;
 pub const verify_logits_slots = MAX_BATCH_ROWS + 2;
-pub const hidden_slots = MAX_BATCH_ROWS + 8;
-pub const hidden_all_slots = MAX_BATCH_ROWS + 8;
+pub const hidden_slots = 2 * MAX_BATCH_ROWS + 4;
+pub const hidden_all_slots = MAX_BATCH_ROWS + max_mtp_joined_slots + 4;
 pub const mtp_stream_slots = 4;
 pub const draft_tok_slots = 128;
 pub const shortlist_slots = 128;
@@ -373,11 +377,14 @@ pub const Plans = struct {
         }
         // Ungrouped multi-slot verify (`forwardRowAxisVerify` when `verifyRowsGrouped == false`, e.g. streamed
         // BF16/STQ during `warmupSpecVerify` or live planner ticks) and grouped fallback both hold up to N verify
-        // logits banks simultaneously (+2 for double-buffering / in-flight penalty shift).
+        // logits banks simultaneously (+2 for double-buffering / in-flight penalty shift). Decouple MTP/verify-only
+        // slot counts from the 32-row joined decode ceiling (`max_mtp_joined_slots = 16`) unless `max_concurrent`
+        // explicitly exceeds 16.
+        const mtp_joined: usize = @min(p.joined, max_mtp_joined_slots);
         const v_slots: usize = if (p.has_mtp)
-            @min(verify_logits_slots, @max(@max(p.joined, @as(usize, xfm.config.max_concurrent)), 8) + 2)
+            @min(verify_logits_slots, @max(@max(mtp_joined, @as(usize, xfm.config.max_concurrent)), 8) + 2)
         else if (p.joined > 1)
-            @min(verify_logits_slots, p.joined + 2)
+            @min(verify_logits_slots, mtp_joined + 2)
         else
             2;
         try fixed_ring.ensureSlice(p.verify_logits_fixed[0..v_slots], verify_max * vocab, .bfloat16, xfm.s);
@@ -399,11 +406,12 @@ pub const Plans = struct {
         const verify_max: c_int = @intCast(@min(mtp_mod.MAX_DEPTH + 1, 17));
         const stream_rows: c_int = @max(@as(c_int, 64), verify_max);
         const wide_cap: c_int = @max(p.wide_rows_cap, @max(@as(c_int, @intCast(p.region_rows)), @as(c_int, 64)));
+        const mtp_joined: usize = @min(p.joined, max_mtp_joined_slots);
 
         const h_slots: usize = @min(hidden_slots, @max(@as(usize, cfg.max_concurrent) + @max(p.joined, 1) + 4, 16));
         try fixed_ring.ensureSlice(p.hidden_fixed[0..h_slots], hc_hidden, .bfloat16, s);
         const ha_slots: usize = if (p.has_mtp)
-            @min(hidden_all_slots, @max(@as(usize, cfg.max_concurrent) + @max(p.joined, 1) + 4, 16))
+            @min(hidden_all_slots, @max(@as(usize, cfg.max_concurrent) + @max(mtp_joined, 1) + 4, 16))
         else
             4;
         try fixed_ring.ensureSlice(p.hidden_all_fixed[0..ha_slots], verify_max * hc_hidden, .bfloat16, s);
@@ -412,14 +420,14 @@ pub const Plans = struct {
             try fixed_ring.ensureCap(&p.wide_hidden_all_fixed, wide_cap * hc_hidden, .bfloat16, s);
         }
         if (p.joined > 1) {
-            const joined_verify_rows: c_int = @max(qwen4_common.JOIN_LMHEAD_MAX_ROWS, verify_max);
+            const joined_verify_rows: c_int = @min(qwen4_common.JOIN_LMHEAD_MAX_ROWS, @max(@as(c_int, @intCast(p.joined)), verify_max));
             try fixed_ring.ensureSlice(&p.verify_joined_fixed, joined_verify_rows * vocab, .bfloat16, s);
         }
         const small_cap: c_int = @intCast(@max(MAX_BATCH_ROWS * 16, 128));
         try fixed_ring.ensureSlice(&p.glue_u32, small_cap, .uint32, s);
         if (p.has_mtp) {
             const mtp_head_max: c_int = @intCast(@min(mtp_mod.MAX_DEPTH + 2, 18));
-            const mtp_rows: usize = @max(@min(@max(p.joined, @as(usize, cfg.max_concurrent)), MAX_BATCH_ROWS), 8);
+            const mtp_rows: usize = @max(@min(@max(mtp_joined, @as(usize, cfg.max_concurrent)), MAX_BATCH_ROWS), 8);
             for (0..mtp_rows) |ri| {
                 try fixed_ring.ensureSlice(&p.mtp_logits_fixed[ri], vocab, .bfloat16, s);
                 try fixed_ring.ensureSlice(&p.mtp_stream_fixed[ri], mtp_head_max * hc_hidden, .bfloat16, s);
@@ -432,13 +440,13 @@ pub const Plans = struct {
             try fixed_ring.ensureSlice(&p.glue_i32, small_cap, .int32, s);
             try fixed_ring.ensureSlice(&p.glue_i64, small_cap, .int64, s);
             try fixed_ring.ensureSlice(&p.glue_f32_small, small_cap, .float32, s);
-            const f32_rows: usize = @max(@max(p.joined, @as(usize, cfg.max_concurrent)), 1);
+            const f32_rows: usize = @max(@max(mtp_joined, @as(usize, cfg.max_concurrent)), 1);
             const f32_vocab_slots: usize = @min(glue_f32_vocab_slots, f32_rows * mtp_mod.MAX_DEPTH);
             try fixed_ring.ensureSlice(p.glue_f32_vocab[0..f32_vocab_slots], vocab, .float32, s);
             const f32_v_slots: usize = @min(glue_f32_verify_slots, @max(f32_rows, 2));
             try fixed_ring.ensureSlice(p.glue_f32_verify[0..f32_v_slots], verify_max * vocab, .float32, s);
             try fixed_ring.ensureSlice(&p.glue_bf16_small, small_cap, .bfloat16, s);
-            const bf16_slots: usize = @min(glue_bf16_slots, @max(@max(p.joined, @as(usize, cfg.max_concurrent)) + 4, 12));
+            const bf16_slots: usize = @min(glue_bf16_slots, @max(@max(mtp_joined, @as(usize, cfg.max_concurrent)) + 4, 12));
             try fixed_ring.ensureSlice(p.glue_bf16[0..bf16_slots], mtp_head_max * hc_hidden, .bfloat16, s);
         }
     }

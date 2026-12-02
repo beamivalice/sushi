@@ -777,6 +777,17 @@ test "batching per model type: what batches, and the rows one forward carries" {
         try std.testing.expectEqual(r.batches, batches(&config));
         try std.testing.expectEqual(r.cap, rowCap(&config));
     }
+    if (registry.ofModelType("qwen4_exp") != null) {
+        var cooler_q4 = ModelConfig{
+            .model_type = "qwen4_exp",
+            .full_attention_interval = 4,
+            .expert_layout = .exl3_k4,
+            .expert_quant_codebook = .spec1,
+        };
+        @import("../cooler_side.zig").forTest(&cooler_q4, true);
+        try std.testing.expect(batches(&cooler_q4));
+        try std.testing.expectEqual(@as(?usize, hwJoinedRowsMax()), rowCap(&cooler_q4));
+    }
 }
 
 test "Cooler rows: an arch that declares none serves one row on Sushi Cooler, and says why" {
@@ -1059,7 +1070,7 @@ test "row-width policy: every arch row_cap_override names a positive cap and non
     const cases = [_]Case{
         .{ .model_type = "glm5_next", .override_rows = 4 },
         .{ .model_type = "mimo_v2", .override_rows = 4 },
-        .{ .model_type = "qwen4_exp", .override_rows = 16 },
+        .{ .model_type = "qwen4_exp", .override_rows = null },
         .{ .model_type = "deepseek_v41", .override_rows = null },
         .{ .model_type = "hy_v4_flash", .override_rows = 16 },
         .{ .model_type = "step5_vl", .override_rows = null },

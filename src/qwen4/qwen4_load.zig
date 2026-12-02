@@ -175,7 +175,10 @@ fn warmupSpecVerify(self: *Trunk, max_width: u32, kv_config: KVQuantConfig) !voi
     defer forward_diag.moe_dump_warmup_depth -= 1;
     var lap = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
     const width_cap: usize = @min(@max(max_width, 1), MAX_WIDTH_WARM);
-    const group_cap: usize = if (verifyQmmNaxAvailable()) 16 else 7;
+    const group_cap: usize = if (verifyQmmNaxAvailable())
+        (if (mlx.engine.isStream(self.s)) @min(@import("qwen4_sched.zig").rowCap(&self.config) orelse 16, MAX_BATCH_ROWS) else 16)
+    else
+        7;
     const max_rows: usize = @min(specWarmGroupRows(group_cap), MAX_BATCH_ROWS);
 
     var slots: [MAX_BATCH_ROWS]*SpecWarmSlot = undefined;
@@ -237,9 +240,9 @@ fn warmupSpecVerify(self: *Trunk, max_width: u32, kv_config: KVQuantConfig) !voi
 }
 
 // Mirror of `mtp_tick.mtpSubGroupSize`: the slots one row-axis tick can carry at this row
-// budget (NAX wide lane 16, stock lane 7) and the drafts each slot gets.
+// budget (Cooler NAX wide lane 32, legacy MLX NAX lane 16, stock SIMD lane 7) and the drafts each slot gets.
 fn specWarmGroupRows(group_cap: usize) usize {
-    return if (group_cap >= 16) 4 else 3;
+    return if (group_cap >= 32) 8 else if (group_cap >= 16) 4 else 3;
 }
 
 fn specWarmGroupSeq(group_cap: usize, rows: usize, width_cap: usize) usize {
@@ -266,8 +269,11 @@ fn specWarmHead(self: *Trunk, stream_row: mlx.mlx_array) !void {
 }
 
 test "spec warm-up covers exactly the group shapes the scheduler can build" {
+    try testing.expectEqual(@as(usize, 8), specWarmGroupRows(32));
     try testing.expectEqual(@as(usize, 4), specWarmGroupRows(16));
     try testing.expectEqual(@as(usize, 3), specWarmGroupRows(7));
+    try testing.expectEqual(@as(usize, 6), specWarmGroupSeq(32, 5, 6));
+    try testing.expectEqual(@as(usize, 4), specWarmGroupSeq(32, 8, 6));
     try testing.expectEqual(@as(usize, 7), specWarmGroupSeq(16, 2, 6));
     try testing.expectEqual(@as(usize, 5), specWarmGroupSeq(16, 3, 6));
     try testing.expectEqual(@as(usize, 4), specWarmGroupSeq(16, 4, 6));

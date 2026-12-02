@@ -218,6 +218,52 @@ pub const Linear = union(enum) {
         return self.applyImpl(ctx, x, null, true);
     }
 
+    /// Joined `17..32`-row trellis projection on Sushi Cooler: routes eligible contiguous EXL3 banks through
+    /// precompiled `projectRowsI8` (`sushi_exl3_dense_row32_i8`) inside the caller's `GemmScope`, leaving
+    /// `<= 16` rows, stacked banks, non-NAX hardware, and legacy MLX streams on `apply`.
+    pub fn applyJoinedTrellis(self: *const Linear, ctx: Ctx, x: mlx.mlx_array) !mlx.mlx_array {
+        if (!mlx.engine.isStream(ctx.s) or !ctx.wide) return self.apply(ctx, x);
+        const t = switch (self.*) {
+            .trellis => |*tr| tr,
+            else => return self.apply(ctx, x),
+        };
+        const sh = mlx.getShape(x);
+        if (sh.len < 2 or sh.len > 8) return self.apply(ctx, x);
+        const in_dim = sh[sh.len - 1];
+        var rows: c_int = 1;
+        for (sh[0 .. sh.len - 1]) |d| rows *= d;
+        const mode: sushi_exl3.project_rows.Mode = .{ .exact = true, .wide = true, .i8_row32 = true };
+        if (rows <= sushi_exl3.project_rows.ROWS_NAX_BF16_MAX or rows > sushi_exl3.project_rows.rowsMax(mode)) {
+            return self.apply(ctx, x);
+        }
+        var flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(flat);
+        try mlx.check(mlx.mlx_reshape(&flat, x, &[_]c_int{ rows, in_dim }, 2, ctx.s));
+        const joined_was = exl3_trunk.joinedRows(false);
+        defer _ = exl3_trunk.joinedRows(joined_was);
+        try t.dec.requireTable();
+        sushi_exl3.kernels.setDecodeParams(t.dec);
+        if (!sushi_exl3.project_rows.projectRowsI8Serves(flat, t.w, t.suh, t.svh, mode)) {
+            _ = exl3_trunk.joinedRows(joined_was);
+            return self.apply(ctx, x);
+        }
+        const y = try sushi_exl3.linear.linearWith(
+            ctx.s,
+            flat,
+            .{ .trellis = t.w, .suh = t.suh, .svh = t.svh },
+            t.dec,
+            .{ .rows = mode, .decoded_billed = true },
+        );
+        defer _ = mlx.mlx_array_free(y);
+        var out_shape: [8]c_int = undefined;
+        @memcpy(out_shape[0..sh.len], sh);
+        out_shape[sh.len - 1] = @intCast(exl3_trunk.outDim(t.w));
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_reshape(&out, y, &out_shape, sh.len, ctx.s));
+        return out;
+    }
+
     fn applyImpl(self: *const Linear, ctx: Ctx, x: mlx.mlx_array, in_hint: ?u32, comptime check_prefill: bool) !mlx.mlx_array {
         switch (self.*) {
             .absent => return error.LinearUnbound,
