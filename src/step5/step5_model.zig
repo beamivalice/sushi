@@ -1020,12 +1020,19 @@ pub const Model = struct {
         fixed_ring.freeSlice(&self.logits_fixed);
     }
 
+    /// Rows held by each request's double-buffered logits block (`verify_rows_max` when MTP/keep_hidden is active,
+    /// `1` otherwise), decoupled from `logits_rows` (sample arena) and from 32-row joined ticks.
+    pub fn requestLogitsRows(self: *const Model) c_int {
+        return if (self.keep_hidden or self.mtp_layers > 0) fwd.verify_rows_max else 1;
+    }
+
     pub fn makeRequestLogits(self: *Model, r: *Request) !void {
         if (self.keep_hidden or self.mtp_layers > 0) try self.makeHiddenBlocks(r);
-        if (r.logits_fixed[0] != null and r.logits_fixed[1] != null) return;
+        const want_rows = self.requestLogitsRows();
+        if (r.logits_fixed[0]) |b0| if (r.logits_fixed[1] != null and mlx.getShape(b0)[0] >= want_rows) return;
         const owned = mlx.engine.widePhase();
         defer owned.end();
-        try fixed_ring.ensureShapeSlice(&r.logits_fixed, &.{ self.logits_rows, ci(self.config.vocab_size) }, .float32, self.s);
+        try fixed_ring.ensureShapeSlice(&r.logits_fixed, &.{ want_rows, ci(self.config.vocab_size) }, .float32, self.s);
     }
 
     pub fn makeHiddenBlocks(self: *Model, r: *Request) !void {
@@ -1587,8 +1594,9 @@ pub const Model = struct {
     }
 
     pub fn forwardServed(self: *Model, ids: []const u32, image: ?VisionRows, mode: Readout) !Arr {
-        if (self.logits_fixed[0] != null and mode == .all and ids.len > @as(usize, @intCast(self.logits_rows)) and plan_api.planned()) {
-            @import("../log.zig").err("[plan] a round of {d} rows reads out more than the {d} rows the planned load's logits blocks hold\n", .{ ids.len, self.logits_rows });
+        const target_rows: c_int = if (self.bound != null) self.requestLogitsRows() else self.logits_rows;
+        if (self.logits_fixed[0] != null and mode == .all and ids.len > @as(usize, @intCast(target_rows)) and plan_api.planned()) {
+            @import("../log.zig").err("[plan] a round of {d} rows reads out more than the {d} rows the planned load's logits blocks hold\n", .{ ids.len, target_rows });
             return error.Step5ReadoutPastBlock;
         }
         const logits = try self.forwardSplicedServed(ids, image, mode);
@@ -1598,7 +1606,7 @@ pub const Model = struct {
         const turn_ptr: *u1 = if (self.bound) |r| &r.logits_turn else &self.logits_turn;
         const turn = try pickSolePair(blocks, turn_ptr, self.s);
         const block = &blocks[turn];
-        try writeFixed(block, logits, &.{ self.logits_rows, ci(self.config.vocab_size) }, self.s);
+        try writeFixed(block, logits, &.{ target_rows, ci(self.config.vocab_size) }, self.s);
         var view = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(view);
         try mlx.check(mlx.mlx_slice(&view, block.*.?, &[_]c_int{ 0, 0 }, 2, mlx.getShape(logits).ptr, 2, &[_]c_int{ 1, 1 }, 2, self.s));
@@ -2449,47 +2457,84 @@ pub const Model = struct {
         }
     }
 
+    fn seedWarmReq(self: *Model, req_: *Request) !void {
+        const lent = self.lend(req_);
+        defer lent.end();
+        if (self.experts) |e| e.beginForward();
+        defer if (self.experts) |e| e.finishForward(1);
+        const logits = try self.forwardReadout(&.{0}, .last);
+        _ = mlx.mlx_array_free(logits);
+    }
+
+    fn warmGroupRun(self: *Model, groups: []const Group, total_w: usize) !void {
+        for ([_]bool{ false, true }) |nax| {
+            if (nax and (total_w <= @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) or !exl3.kernels.gemmNaxOn())) continue;
+            const push = self.pushRowsLmHeadNax(if (nax) true else null);
+            defer push.end();
+            const scope = try exl3.linear.GemmScope.begin();
+            defer scope.end();
+            if (self.experts) |e| e.beginForward();
+            defer if (self.experts) |e| e.finishForward(total_w);
+            const out = try self.extendGroups(groups);
+            defer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_array_eval(out));
+        }
+    }
+
     pub fn warmJoinedGroups(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig, drafter: ?*const @import("step5_mtp.zig").Drafter) !void {
         const mtp = @import("step5_mtp.zig");
         const cap = @min(rows, @as(usize, @intCast(fwd.joinedRowsMax())));
         if (cap < 4) return;
-        const max_rows: usize = @intCast(exl3.project_rows.ROWS_NAX_BF16_MAX);
         const n_slots: usize = @min(cap / 2, mtp.max_batch_slots);
-        var reqs: [max_rows]Request = undefined;
+        const reqs = try self.gpa.alloc(Request, n_slots);
+        defer self.gpa.free(reqs);
         var made: usize = 0;
         defer for (reqs[0..made]) |*r| r.deinit();
         for (0..n_slots) |i| {
             reqs[i] = Request.initServed(self.gpa, self.config, kv);
             made = i + 1;
-            const lent = self.lend(&reqs[i]);
-            defer lent.end();
-            if (self.experts) |e| e.beginForward();
-            defer if (self.experts) |e| e.finishForward(1);
-            const logits = try self.forwardReadout(&.{0}, .last);
-            _ = mlx.mlx_array_free(logits);
+            try self.seedWarmReq(&reqs[i]);
         }
         const ids_pool = [_]u32{ 0, 0, 0, 0 };
-        var groups: [max_rows]Group = undefined;
+        var groups: [fwd.max_joined_slots]Group = undefined;
+        // 1. Uniform 2/3/4-row groups at max slots (`16x2=32`, `10x3=30`, `8x4=32` on NAX) + exact-NAX `4x4=16` boundary.
         for ([_]usize{ 2, 3, 4 }) |w| {
             const ns = @min(n_slots, cap / w);
             if (ns < 2) continue;
             for (0..ns) |i| groups[i] = .{ .request = &reqs[i], .ids = ids_pool[0..w] };
-            const total_w = ns * w;
-            for ([_]bool{ false, true }) |nax| {
-                if (nax and (total_w <= @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) or !exl3.kernels.gemmNaxOn())) continue;
-                const push = self.pushRowsLmHeadNax(if (nax) true else null);
-                defer push.end();
-                if (self.experts) |e| e.beginForward();
-                defer if (self.experts) |e| e.finishForward(total_w);
-                const out = try self.extendGroups(groups[0..ns]);
-                defer _ = mlx.mlx_array_free(out);
-                try mlx.check(mlx.mlx_array_eval(out));
+            try self.warmGroupRun(groups[0..ns], ns * w);
+            if (w == 4 and cap > fwd.max_joined_slots) {
+                const ns16 = @min(n_slots, fwd.max_joined_slots / w);
+                if (ns16 >= 2 and ns16 != ns) {
+                    for (0..ns16) |i| groups[i] = .{ .request = &reqs[i], .ids = ids_pool[0..w] };
+                    try self.warmGroupRun(groups[0..ns16], ns16 * w);
+                }
+            }
+        }
+        // 2. Every total width `17..=cap` so `projectRowsI8`'s `ROWS` function constant compiles zero late PSOs.
+        if (cap > fwd.max_joined_slots) {
+            const v_max: usize = @intCast(fwd.verify_rows_max);
+            for (fwd.max_joined_slots + 1..cap + 1) |total_rows| {
+                const k: usize = @max(2, (total_rows + v_max - 1) / v_max);
+                if (k > n_slots) continue;
+                var rem = total_rows;
+                for (0..k) |i| {
+                    if (reqs[i].pos + v_max > self.config.max_position_embeddings) {
+                        reqs[i].empty();
+                        try self.seedWarmReq(&reqs[i]);
+                    }
+                    const slots_left = k - i;
+                    const w = @min(v_max, (rem + slots_left - 1) / slots_left);
+                    groups[i] = .{ .request = &reqs[i], .ids = ids_pool[0..w] };
+                    rem -= w;
+                }
+                try self.warmGroupRun(groups[0..k], total_rows);
             }
         }
 
         // Warm batched MTP drafting (`draftBatch`) across every valid slot count (2..=n_slots) in uniform warm,
-        // mixed (`has_tail` false + true), and uniform cold states so STQ/BF16 pipelines above PROJECT_ROWS_MAX
-        // are compiled before seal.
+        // mixed (`has_tail` false + true), and uniform cold states, plus exact `17..=24` mixed `(cold, half)`
+        // totals so `eh_proj` / `shared_head` row-32 INT8 PSOs compile before seal.
         if (drafter) |d| if (n_slots >= 2) {
             var o: Ops = .{ .s = self.s };
             defer o.deinit();
@@ -2497,6 +2542,7 @@ pub const Model = struct {
             var hist_ids: [hist_len]u32 = undefined;
             for (&hist_ids, 0..) |*id, i| id.* = @intCast(i % self.config.vocab_size);
             const h_hist = try o.zeros(&.{ ci(hist_len), ci(self.config.hidden_size) }, .float32);
+            const h_hist_half = try o.zeros(&.{ 2, ci(self.config.hidden_size) }, .float32);
             const h_last = try o.zeros(&.{ 1, ci(self.config.hidden_size) }, .float32);
 
             var mtp_states: [mtp.max_batch_slots]mtp.MtpRequestState = undefined;
@@ -2528,8 +2574,50 @@ pub const Model = struct {
                 for (2..n_slots + 1) |ns| {
                     const n_use = plan.groupDraftWidth(d.num_layers, cap, ns);
                     if (n_use == 0 or ns * (n_use + 1) > 64) continue;
+                    const scope = try exl3.linear.GemmScope.begin();
+                    defer scope.end();
                     try d.draftBatch(self, ptrs[0..ns], t1s[0..ns], h_targets[0..ns], n_use, batch_out[0..ns]);
                     for (batch_out[0..ns]) |*b| b.deinit();
+                }
+            }
+
+            // Cover every `17..=24` (`k=2`, `ns=8`) and `17..=20` (`k=1`, `ns=10`) row total in `draftBatch`.
+            if (cap > fwd.max_joined_slots and d.num_layers >= 2) {
+                const ns3 = @min(n_slots, cap / @as(usize, @intCast(fwd.verify_rows_max)));
+                const n_use3 = if (ns3 >= 2) plan.groupDraftWidth(d.num_layers, cap, ns3) else 0;
+                if (n_use3 >= 3 and ns3 * 3 > fwd.max_joined_slots) {
+                    for (fwd.max_joined_slots + 1..ns3 * 3 + 1) |total_rows| {
+                        const deficit = ns3 * 3 - total_rows;
+                        const cold = deficit / 2;
+                        const half = deficit % 2;
+                        for (0..ns3) |i| {
+                            mtp_states[i].empty();
+                            if (i >= cold + half) {
+                                try mtp_states[i].syncCommitted(d, self, &hist_ids, h_hist);
+                            } else if (i >= cold) {
+                                try mtp_states[i].syncCommitted(d, self, hist_ids[0..2], h_hist_half);
+                            }
+                        }
+                        const scope = try exl3.linear.GemmScope.begin();
+                        defer scope.end();
+                        try d.draftBatch(self, ptrs[0..ns3], t1s[0..ns3], h_targets[0..ns3], n_use3, batch_out[0..ns3]);
+                        for (batch_out[0..ns3]) |*b| b.deinit();
+                    }
+                }
+                const ns2 = @min(n_slots, cap / 3);
+                const n_use2 = if (ns2 >= 2) plan.groupDraftWidth(d.num_layers, cap, ns2) else 0;
+                if (n_use2 >= 2 and ns2 * 2 > fwd.max_joined_slots) {
+                    for (fwd.max_joined_slots + 1..ns2 * 2 + 1) |total_rows| {
+                        const cold = ns2 * 2 - total_rows;
+                        for (0..ns2) |i| {
+                            mtp_states[i].empty();
+                            if (i >= cold) try mtp_states[i].syncCommitted(d, self, &hist_ids, h_hist);
+                        }
+                        const scope = try exl3.linear.GemmScope.begin();
+                        defer scope.end();
+                        try d.draftBatch(self, ptrs[0..ns2], t1s[0..ns2], h_targets[0..ns2], n_use2, batch_out[0..ns2]);
+                        for (batch_out[0..ns2]) |*b| b.deinit();
+                    }
                 }
             }
         };
@@ -2538,23 +2626,18 @@ pub const Model = struct {
     // ── Kernel & Joined-Row Warmup ───────────────────────────────────────────────────────────────
 
     pub fn warmJoined(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig) !void {
-        const cap = @min(rows, @as(usize, @intCast(fwd.joinedRowsMax())));
+        const cap = @min(@min(rows, @as(usize, @intCast(fwd.joinedRowsMax()))), fwd.max_joined_slots);
         if (cap < 2) return;
-        const max_rows = exl3.project_rows.ROWS_NAX_BF16_MAX;
-        var reqs: [max_rows]Request = undefined;
+        const reqs = try self.gpa.alloc(Request, cap);
+        defer self.gpa.free(reqs);
         var made: usize = 0;
         defer for (reqs[0..made]) |*r| r.deinit();
         for (0..cap) |i| {
             reqs[i] = Request.initServed(self.gpa, self.config, kv);
             made = i + 1;
-            const lent = self.lend(&reqs[i]);
-            defer lent.end();
-            if (self.experts) |e| e.beginForward();
-            defer if (self.experts) |e| e.finishForward(1);
-            const logits = try self.forwardReadout(&.{0}, .last);
-            _ = mlx.mlx_array_free(logits);
+            try self.seedWarmReq(&reqs[i]);
         }
-        var segs: [max_rows]Seg = undefined;
+        var segs: [fwd.max_joined_slots]Seg = undefined;
         var w: usize = 2;
         while (w <= cap) : (w += 1) {
             for (0..w) |i| segs[i] = .{ .request = &reqs[i], .id = 0 };
@@ -2562,6 +2645,8 @@ pub const Model = struct {
                 if (nax and (w <= @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) or !exl3.kernels.gemmNaxOn())) continue;
                 const push = self.pushRowsLmHeadNax(if (nax) true else null);
                 defer push.end();
+                const scope = try exl3.linear.GemmScope.begin();
+                defer scope.end();
                 if (self.experts) |e| e.beginForward();
                 defer if (self.experts) |e| e.finishForward(w);
                 const out = try self.extendRows(segs[0..w]);

@@ -88,7 +88,7 @@ test "step5 late: after a Cooler load's served warm, image encode + splice and j
     }
     errdefer if (first_grid) |fg| std.debug.print("step5 late: from grid {d}x{d}, an image request compiled:\n{f}", .{ fg, fg, mlx.engine.late_names.snapshot() });
 
-    // 2. Joined decode ticks across concurrent requests.
+    // 2. Joined decode ticks across concurrent requests up to `max_joined_slots` (16 on NAX, 8 on SIMD).
     const rows = step5_plan.joinedRows(&cooler.config);
     if (rows >= 2) {
         const prompt_ids = try step5_contract.prompt(a, dir);
@@ -96,21 +96,21 @@ test "step5 late: after a Cooler load's served warm, image encode + splice and j
         var sv: contract.Served = undefined;
         try sv.init(&cooler, dir);
         defer sv.deinit();
-        const max_rows = @import("sushi_exl3").project_rows.NAX_ROWS_MAX;
-        const n_conc = @min(rows, @as(usize, 4));
+        const max_slots = @import("step5_forward.zig").max_joined_slots;
+        const n_conc = @min(rows, max_slots);
         sv.sch.queue_cap = @intCast(n_conc);
-        var slots: [max_rows]*contract.Served.scheduler.Slot = undefined;
+        var slots: [max_slots]*contract.Served.scheduler.Slot = undefined;
         var made: usize = 0;
         defer for (0..made) |i| endSlot(&sv, slots[i]);
         for (0..n_conc) |i| {
-            slots[i] = try submitPending(&sv, prompt_ids[i % 4 .. @min(prompt_ids.len, 12 + i % 4)], @intCast(2 + i));
+            slots[i] = try submitPending(&sv, prompt_ids[i % 4 .. @min(prompt_ids.len, 12 + i % 4)], @intCast(2 + (i % 4)));
             made = i + 1;
             try contract.Served.scheduler.runPrefill(&sv.sch, slots[i]);
             try sv.sch.decoding.append(a, slots[i]);
         }
         var ticks: usize = 0;
-        while (ticks < 4 * max_rows) : (ticks += 1) {
-            var act: [max_rows]*contract.Served.scheduler.Slot = undefined;
+        while (ticks < 4 * max_slots) : (ticks += 1) {
+            var act: [max_slots]*contract.Served.scheduler.Slot = undefined;
             var k: usize = 0;
             for (slots[0..made]) |s| if (s.joinsTick()) {
                 act[k] = s;

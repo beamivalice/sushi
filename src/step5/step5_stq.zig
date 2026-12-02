@@ -106,8 +106,17 @@ fn wideRows(x: Arr) bool {
 }
 
 fn joinedWide(x: Arr) bool {
-    const rows = mlx.getShape(x)[0];
+    const sh = mlx.getShape(x);
+    if (sh.len != 2) return false;
+    const rows = sh[0];
     return rows > exl3.project_rows.PROJECT_ROWS_MAX and rows <= @import("step5_forward.zig").joinedRowsMax();
+}
+
+fn joinedRow32(x: Arr) bool {
+    const sh = mlx.getShape(x);
+    if (sh.len != 2) return false;
+    const rows = sh[0];
+    return rows > exl3.project_rows.ROWS_NAX_BF16_MAX and rows <= @import("step5_forward.zig").joinedRowsMax();
 }
 
 fn applyPreparedInner(o: *Ops, prepared: Arr, b: Bank) !Arr {
@@ -176,14 +185,40 @@ pub fn apply(o: *Ops, x: Arr, b: Bank) !Arr {
     return applyWith(o, x, b, false);
 }
 
-/// `apply` with explicit `lm_head_nax` opt-in for `9..16`-row joined `lm_head` paths.
+/// `apply` with explicit `lm_head_nax` opt-in for `9..32`-row joined `lm_head` paths.
+/// Routes `17..32`-row joined projections on NAX through precompiled `projectRowsI8` (`i8_row32 = true`)
+/// while keeping `1..16` rows on exact BF16 NAX (`trunk_stq`) and `> 32` rows on decoded/sorted GEMM.
 pub fn applyWith(o: *Ops, x: Arr, b: Bank, lm_head_nax: bool) !Arr {
+    if (joinedRow32(x)) {
+        // Preserve BF16 input rounding while letting `projectRowsI8` write FP32 output directly without BF16 output quantization.
+        const xf = if (mlx.mlx_array_dtype(x) == .float32)
+            try o.cast(try o.cast(x, .bfloat16), .float32)
+        else
+            try o.cast(x, .float32);
+        return o.own(try exl3.linear.linearWith(
+            o.s,
+            xf,
+            .{ .trellis = b.w, .suh = b.suh, .svh = b.svh },
+            b.dec,
+            .{ .rows = .{ .exact = true, .wide = true, .lm_head_nax = lm_head_nax, .i8_row32 = true }, .decoded_billed = true },
+        ));
+    }
     if (!joinedWide(x)) if (try applyWideDecoded(o, x, b)) |y| return o.cast(y, .float32);
     return o.own(try trunk_stq.matmulThruBf16With(o.s, x, b.w, b.suh, b.svh, b.dec, wideRows(x), lm_head_nax));
 }
 
-/// `apply` returning BF16 rows directly.
+/// `apply` returning BF16 rows directly (`1..16` exact BF16 NAX, `17..32` `projectRowsI8`, `> 32` decoded/sorted GEMM).
 pub fn applyStored(o: *Ops, x: Arr, b: Bank) !Arr {
+    if (joinedRow32(x)) {
+        const xb = try o.cast(x, .bfloat16);
+        return o.own(try exl3.linear.linearWith(
+            o.s,
+            xb,
+            .{ .trellis = b.w, .suh = b.suh, .svh = b.svh },
+            b.dec,
+            .{ .rows = .{ .exact = true, .wide = true, .i8_row32 = true }, .decoded_billed = true },
+        ));
+    }
     if (!joinedWide(x)) {
         if (try applyWideDecoded(o, x, b)) |y| return y;
         if (mlx.mlx_array_dtype(x) == .float32) return o.own(try trunk_stq.matmulThruBf16Stored(o.s, x, b.w, b.suh, b.svh, b.dec));
@@ -549,4 +584,123 @@ test "step5 stq: routedAs rejects non-whole swiglu limit" {
     try testing.expectError(error.SwigluLimitNotWhole, routedAs(s, dec, 7.5, &empty_rb, x, picks, weights, .float32));
     try testing.expectError(error.SwigluLimitNotWhole, routedAs(s, dec, 0.0, &empty_rb, x, picks, weights, .float32));
     try testing.expectError(error.SwigluLimitNotWhole, routedAs(s, dec, std.math.nan(f32), &empty_rb, x, picks, weights, .float32));
+}
+
+test "step5 stq: 17..32-row applyStored and applyWith route through projectRowsI8 with parity and clean fallback" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const in_dim: usize = 256;
+    const out_dim: usize = 256;
+    const n_pack: u32 = 64; // K4
+    var prng = std.Random.DefaultPrng.init(0x5732);
+    const tb = try trunk_stq.TestBank.init(alloc, prng.random(), in_dim, out_dim, n_pack);
+    const raw = try tb.tensors();
+    defer for (raw) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+
+    var o: Ops = .{ .s = s };
+    defer o.deinit();
+    const w4 = try o.reshape(raw[0], &.{ 1, @intCast(in_dim / 16), @intCast(out_dim / 16), @intCast(n_pack) });
+    const suh2 = try o.reshape(raw[1], &.{ 1, @intCast(in_dim) });
+    const svh2 = try o.reshape(raw[2], &.{ 1, @intCast(out_dim) });
+    const dec = exl3.format.Decode.tabled(.spec1, .w15);
+    const bank: Bank = .{ .w = w4, .suh = suh2, .svh = svh2, .dec = dec };
+
+    const max_m: usize = 32;
+    const x_host = try alloc.alloc(f32, max_m * in_dim);
+    for (x_host) |*v| v.* = (prng.random().float(f32) * 2.0 - 1.0) * 0.5;
+    const x_f32_all = try o.own(mlx.mlx_array_new_data(x_host.ptr, &[_]c_int{ @intCast(max_m), @intCast(in_dim) }, 2, .float32));
+    const x_bf16_all = try o.cast(x_f32_all, .bfloat16);
+
+    // 1-row exact reference across all 32 rows.
+    const ref_rows = try alloc.alloc(f32, max_m * out_dim);
+    for (0..max_m) |r| {
+        var ro: Ops = .{ .s = s };
+        defer ro.deinit();
+        const xr = try ro.slice(x_f32_all, 0, @intCast(r), @intCast(r + 1));
+        const yr = try ro.contiguous(try applyWith(&ro, xr, bank, false));
+        try mlx.check(mlx.mlx_array_eval(yr));
+        const ptr = mlx.mlx_array_data_float32(yr) orelse return error.HostRead;
+        @memcpy(ref_rows[r * out_dim ..][0..out_dim], ptr[0..out_dim]);
+    }
+
+    const on_nax = exl3.kernels.gemmNaxOn();
+    const Check = struct {
+        fn relL2(got_arr: Arr, ref: []const f32, rows: usize, cols: usize, stream: mlx.mlx_stream) !f64 {
+            var co: Ops = .{ .s = stream };
+            defer co.deinit();
+            const gf = try co.contiguous(try co.cast(got_arr, .float32));
+            try mlx.check(mlx.mlx_array_eval(gf));
+            const gp = mlx.mlx_array_data_float32(gf) orelse return error.HostRead;
+            var sq_diff: f64 = 0;
+            var sq_ref: f64 = 0;
+            for (0..rows * cols) |i| {
+                const d: f64 = @as(f64, gp[i]) - @as(f64, ref[i]);
+                sq_diff += d * d;
+                sq_ref += @as(f64, ref[i]) * @as(f64, ref[i]);
+            }
+            return @sqrt(sq_diff) / @max(@sqrt(sq_ref), 1e-6);
+        }
+    };
+
+    try dec.requireTable();
+    exl3.kernels.setDecodeParams(dec);
+
+    const gscope = try exl3.linear.GemmScope.begin();
+    defer gscope.end();
+
+    for ([_]usize{ 16, 17, 24, 32 }) |m| {
+        var mo: Ops = .{ .s = s };
+        defer mo.deinit();
+        const xm_f32 = try mo.slice(x_f32_all, 0, 0, @intCast(m));
+        const xm_bf16 = try mo.slice(x_bf16_all, 0, 0, @intCast(m));
+
+        const expect_row32 = on_nax and m > @as(usize, @intCast(exl3.project_rows.ROWS_NAX_BF16_MAX));
+        try testing.expectEqual(expect_row32, joinedRow32(xm_bf16));
+        try testing.expectEqual(
+            expect_row32 and exl3.kernels.int8PrefillActive(),
+            exl3.project_rows.projectRowsI8Serves(xm_bf16, bank.w, bank.suh, bank.svh, .{ .exact = true, .wide = true, .i8_row32 = true }),
+        );
+
+        const tol: f64 = if (expect_row32) 0.05 else 0.02;
+
+        const y_stored = try applyStored(&mo, xm_bf16, bank);
+        try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(y_stored));
+        try testing.expectEqualSlices(c_int, &.{ @intCast(m), @intCast(out_dim) }, mlx.getShape(y_stored));
+        try testing.expect(try Check.relL2(y_stored, ref_rows, m, out_dim, s) <= tol);
+
+        for ([_]bool{ false, true }) |lm_nax| {
+            const y_f32 = try applyWith(&mo, xm_f32, bank, lm_nax);
+            try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(y_f32));
+            try testing.expectEqualSlices(c_int, &.{ @intCast(m), @intCast(out_dim) }, mlx.getShape(y_f32));
+            try testing.expect(try Check.relL2(y_f32, ref_rows, m, out_dim, s) <= tol);
+        }
+    }
+
+    // Verify clean chunked BF16/SIMD fallback when INT8 prefill is disabled (0 BadExl3Shape).
+    if (on_nax) {
+        const prev_i8 = exl3.kernels.int8_prefill_force;
+        exl3.kernels.int8_prefill_force = false;
+        defer exl3.kernels.int8_prefill_force = prev_i8;
+        for ([_]usize{ 17, 24, 32 }) |m| {
+            var mo: Ops = .{ .s = s };
+            defer mo.deinit();
+            const xm_f32 = try mo.slice(x_f32_all, 0, 0, @intCast(m));
+            const xm_bf16 = try mo.slice(x_bf16_all, 0, 0, @intCast(m));
+            try testing.expect(!exl3.project_rows.projectRowsI8Serves(xm_bf16, bank.w, bank.suh, bank.svh, .{ .exact = true, .wide = true, .i8_row32 = true }));
+            const ys = try applyStored(&mo, xm_bf16, bank);
+            try testing.expect(try Check.relL2(ys, ref_rows, m, out_dim, s) <= 0.02);
+            for ([_]bool{ false, true }) |lm_nax| {
+                const yf = try applyWith(&mo, xm_f32, bank, lm_nax);
+                try testing.expect(try Check.relL2(yf, ref_rows, m, out_dim, s) <= 0.02);
+            }
+        }
+    }
 }

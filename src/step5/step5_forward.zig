@@ -29,9 +29,12 @@ const Arr = mlx.mlx_array;
 /// Test seam: toggle custom Metal kernels vs pure stock-op reference path on GPU streams.
 pub var kernels_on: bool = true;
 
-/// Maximum concurrent decode rows joined in one tick (capped at 16 on NAX, 8 on SIMD).
+/// Maximum concurrent request slots joined in one tick (decoupled from the 32-row grouped verify ceiling).
+pub const max_joined_slots: usize = 16;
+
+/// Maximum concurrent decode rows joined in one tick (32 with NAX matrix units, 8 on SIMD).
 pub fn joinedRowsMax() c_int {
-    return @min(exl3.project_rows.rowsMax(.{ .exact = true, .wide = true }), exl3.project_rows.ROWS_NAX_BF16_MAX);
+    return exl3.project_rows.rowsMax(.{ .exact = true, .wide = true });
 }
 
 /// Widest solo speculative verify window (pending `t1` + up to 3 MTP drafts).
@@ -773,7 +776,9 @@ pub fn forwardAttnJoined(
     states: []*step5_store.LayerState,
     positions: []const c_int,
 ) !Arr {
-    var lens: [16]u16 = @splat(1);
+    const max_rows: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
+    if (states.len == 0 or states.len > max_rows) return error.Step5RowsWidth;
+    var lens: [max_rows]u16 = @splat(1);
     return forwardAttnJoinedGroups(o, gpa, cfg, layer, normed, states, lens[0..states.len], positions);
 }
 
@@ -790,9 +795,11 @@ pub fn forwardAttnJoinedGroups(
     row_lens: []const u16,
     positions: []const c_int,
 ) !Arr {
+    const max_rows: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
     const use_gpu = useGpuKernels(o);
     const n_reqs = states.len;
     const total_rows = positions.len;
+    if (n_reqs == 0 or n_reqs > max_rows or row_lens.len != n_reqs or total_rows == 0 or total_rows > max_rows) return error.Step5RowsWidth;
     const hq: usize = cfg.num_attention_heads;
     const g: usize = cfg.num_attention_groups;
     const d: usize = cfg.head_dim;
@@ -870,8 +877,8 @@ pub fn forwardAttnJoinedGroups(
         const v_raw = try o.reshape(v_2d, &.{ ci(total_rows), ci(g), ci(d) });
         const qn = try rmsNorm3dRef(o, q_raw, attn.q_norm, eps);
         const kn = try rmsNorm3dRef(o, k_raw, attn.k_norm, eps);
-        var q_parts: [16]Arr = undefined;
-        var k_parts: [16]Arr = undefined;
+        var q_parts: [max_rows]Arr = undefined;
+        var k_parts: [max_rows]Arr = undefined;
         for (0..total_rows) |i| {
             const ri: c_int = @intCast(i);
             q_parts[i] = try neoxRopeRef(o, gpa, try o.slice(qn, 0, ri, ri + 1), layer.attn_inv_freq, @intCast(positions[i]), rot_span);
@@ -903,8 +910,8 @@ pub fn forwardAttnJoinedGroups(
             iq_all = try o.own(try step5_index.normRope(o.s, try o.contiguous(iq_raw), idx.q_norm, null, idx_inv, positions, true, ci(h_idx), ci(dp), ci(idx_half), eps, 1.0, false));
             ik_all = try o.own(try step5_index.normRope(o.s, try o.contiguous(ik_raw), idx.k_norm_w, idx.k_norm_b, idx_inv, positions, true, 1, ci(dp), ci(idx_half), eps, 0.0, true));
         } else {
-            var iq_p: [16]Arr = undefined;
-            var ik_p: [16]Arr = undefined;
+            var iq_p: [max_rows]Arr = undefined;
+            var ik_p: [max_rows]Arr = undefined;
             for (0..total_rows) |i| {
                 const ri: c_int = @intCast(i);
                 iq_p[i] = try idxNormRopeRef(o, gpa, try o.slice(iq_raw, 0, ri, ri + 1), idx.q_norm, null, idx_inv, @intCast(positions[i]), h_idx, dp, idx_half, eps, 1.0, false);
@@ -920,7 +927,7 @@ pub fn forwardAttnJoinedGroups(
     }
 
     // 2. Per-request KV append and attention core (`t_i = row_lens[i]` rows per request).
-    var row_outs: [16]Arr = undefined;
+    var row_outs: [max_rows]Arr = undefined;
     var r0: usize = 0;
     for (states, row_lens, 0..) |st, len_u16, i| {
         const t_i: usize = len_u16;

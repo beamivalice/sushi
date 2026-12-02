@@ -173,15 +173,25 @@ fn kvBufsPerLayer(kv_bits: u64) u64 {
     return if (kv_bits >= 16) 2 else 6;
 }
 
-/// MLX-free joined-rows cap matching `step5_plan.joinedRows`.
+/// MLX-free joined-rows cap matching `step5_plan.joinedRows` (`32` on NAX, `8` on SIMD).
 pub fn joinedRowsCap(config: *const model_mod.ModelConfig) u64 {
     if (!@import("../cooler_side.zig").onEngine(config)) return 1;
-    const hw_max: usize = if (@import("sushi_exl3").kernels.gemmNaxOn()) 16 else 8;
+    const exl3 = @import("sushi_exl3");
+    const hw_max: usize = if (exl3.kernels.gemmNaxOn()) @intCast(exl3.policy.NAX_ROWS_MAX) else @intCast(exl3.policy.PROJECT_ROWS_MAX);
     if (config.expert_resident) return hw_max;
     const c = config.step5 orelse return 1;
     if (c.moe_num_experts == 0 or c.moe_top_k == 0 or hw_max <= 1) return 1;
     const by_slots = config.expert_cache_slots / c.moe_top_k;
     return if (by_slots < 2) 1 else @min(hw_max, by_slots);
+}
+
+/// Maximum concurrent request slots joined in one tick (decoupled from the 32-row grouped verify ceiling).
+pub const max_joined_slots: u64 = 16;
+
+/// Rows held by each request's double-buffered logits block (`step5_model.Model.requestLogitsRows`):
+/// `max_verify_rows` (`4`) when MTP is active, `1` otherwise, decoupled from `joined` (up to `32` rows across slots).
+pub fn requestLogitsRows(mtp_active: bool) u64 {
+    return if (mtp_active) max_verify_rows else 1;
 }
 
 /// SSD write-through copy permit for restore points (0 when off or RAM prefix cache is active).
@@ -253,7 +263,10 @@ pub fn ledgerTermsForWithMtp(c: *const step5_config.Config, kv_bits: u64, joined
     const store_bufs = full *| kvBufsPerLayer(kv_bits) +| sparse;
     const floors = heldRate(kv_floor_raw) +| heldRate(summary_floor_raw) +| store_bufs *| pool_class.page_bytes;
     const mtp_active = mtp_on and c.num_nextn_predict_layers > 0;
-    const logits_rows = if (mtp_active) @max(joined, max_verify_rows) else joined;
+    // Per-request `logits_fixed` holds only that request's own slice (`4` with MTP, `1` without),
+    // decoupled from `joined` (up to 32 total rows across slots) so 32-row widening adds 0 B per slot.
+    _ = joined;
+    const logits_rows = requestLogitsRows(mtp_active);
     const mtp_fixed = if (mtp_active)
         drafterStateBytes(c, kv_bits) +| drafterHandoverBytes(c, kv_bits) +| rate *| max_verify_rows
     else
@@ -326,28 +339,57 @@ test "step5 bill: ledgerTerms upper-bounds pool-classed stateBytes + logitsBytes
     const reaches = [_]u64{ 0, 1, 2, 7, 8, 9, 15, 16, 31, 63, 64, 65, 127, 128, 511, 512, 513, 1024, 4096, 8192, 65_536, 262_144, 1_048_576 };
     for ([_]step5_config.Config{ release, tiny }) |c| {
         for ([_]u64{ 16, 8, 6, 4 }) |bits| {
-            const joined: u64 = 16;
-            const terms = ledgerTermsFor(&c, bits, joined, 0);
-            const logits = logitsBytes(&c, joined);
-            var prev_state: u64 = 0;
-            for (reaches) |r| {
-                const actual = stateBytes(&c, bits, r);
-                try testing.expect(actual >= prev_state);
-                prev_state = actual;
-                const billed = terms.per_token * r + terms.fixed;
-                try testing.expect(billed >= actual + logits);
-            }
-            // Monotonicity across kv_bits: tighter quant never bills more per token; on release (arrays > 1 page) points also shrink.
-            if (bits < 16) {
-                try testing.expect(terms.per_token < ledgerTermsFor(&c, 16, joined, 0).per_token);
-                if (c.sliding_window >= 64) try testing.expect(terms.points < ledgerTermsFor(&c, 16, joined, 0).points);
+            for ([_]bool{ false, true }) |mtp_on| {
+                const mtp_active = mtp_on and c.num_nextn_predict_layers > 0;
+                const terms_16 = ledgerTermsForWithMtp(&c, bits, 16, 0, mtp_on);
+                const terms_32 = ledgerTermsForWithMtp(&c, bits, 32, 0, mtp_on);
+                // Decoupled per-request logits (1 plain / 4 MTP): widening joined from 16 to 32 adds 0 B per slot.
+                try testing.expectEqual(terms_16.fixed, terms_32.fixed);
+                try testing.expectEqual(terms_16.per_token, terms_32.per_token);
+                const logits = logitsBytes(&c, requestLogitsRows(mtp_active));
+                const mtp_actual = if (mtp_active) drafterStateBytes(&c, bits) +| drafterHandoverBytes(&c, bits) else 0;
+                var prev_state: u64 = 0;
+                for (reaches) |r| {
+                    const actual = stateBytes(&c, bits, r);
+                    try testing.expect(actual >= prev_state);
+                    prev_state = actual;
+                    const billed = terms_32.per_token * r + terms_32.fixed;
+                    try testing.expect(billed >= actual + logits + mtp_actual);
+                }
+                // Monotonicity across kv_bits: tighter quant never bills more per token; on release (arrays > 1 page) points also shrink.
+                if (bits < 16) {
+                    try testing.expect(terms_32.per_token < ledgerTermsForWithMtp(&c, 16, 32, 0, mtp_on).per_token);
+                    if (c.sliding_window >= 64) try testing.expect(terms_32.points < ledgerTermsForWithMtp(&c, 16, 32, 0, mtp_on).points);
+                }
             }
         }
     }
 
+    // `joinedRowsCap` matches NAX = 32 vs SIMD = 8 (and streamed cache scaling).
+    {
+        const exl3 = @import("sushi_exl3");
+        var cfg = model_mod.ModelConfig{ .model_type = "step5_vl", .expert_resident = true, .cooler = .{ .for_test = true }, .step5 = release };
+        {
+            const scope = exl3.device.forceMatrix(true);
+            defer scope.end();
+            try testing.expectEqual(@as(u64, 32), joinedRowsCap(&cfg));
+            cfg.expert_resident = false;
+            cfg.expert_cache_slots = 128;
+            try testing.expectEqual(@as(u64, 16), joinedRowsCap(&cfg));
+            cfg.expert_cache_slots = 256;
+            try testing.expectEqual(@as(u64, 32), joinedRowsCap(&cfg));
+        }
+        {
+            const scope = exl3.device.forceMatrix(false);
+            defer scope.end();
+            cfg.expert_resident = true;
+            try testing.expectEqual(@as(u64, 8), joinedRowsCap(&cfg));
+        }
+    }
+
     // Sanity check context sizing via `ledger.contextFor` on 256G/512G rooms at kv8 & kv4.
-    const kv8 = ledgerTermsFor(&release, 8, 16, 0);
-    const kv4 = ledgerTermsFor(&release, 4, 16, 0);
+    const kv8 = ledgerTermsFor(&release, 8, 32, 0);
+    const kv4 = ledgerTermsFor(&release, 4, 32, 0);
     const ctx_64g_kv8 = ledger.contextFor(64 << 30, kv8, release.max_position_embeddings);
     const ctx_64g_kv4 = ledger.contextFor(64 << 30, kv4, release.max_position_embeddings);
     try testing.expect(ctx_64g_kv8 > 1_000_000 or ctx_64g_kv8 == release.max_position_embeddings);

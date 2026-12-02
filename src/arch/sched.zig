@@ -1062,7 +1062,7 @@ test "row-width policy: every arch row_cap_override names a positive cap and non
         .{ .model_type = "qwen4_exp", .override_rows = 16 },
         .{ .model_type = "deepseek_v41", .override_rows = null },
         .{ .model_type = "hy_v4_flash", .override_rows = 16 },
-        .{ .model_type = "step5_vl", .override_rows = 16 },
+        .{ .model_type = "step5_vl", .override_rows = null },
         .{ .model_type = "mistral", .override_rows = null },
     };
     for (cases) |c| {

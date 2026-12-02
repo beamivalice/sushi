@@ -945,6 +945,118 @@ test "step5 mtp: end-to-end Cooler speculative rounds and grouped MTP-3 match se
     try testing.expectEqual(asks0, core.stats().closed_asks);
 }
 
+test "step5 mtp: 32-row grouped MTP-3 verify (8x4 and 16x2) and 24-row draftBatch match serial with 0 late pipelines and decoupled request logits (STEP5_BF16_TINY_MTP)" {
+    try mlx.requireGpu();
+    step5_held.releaseHeld();
+    const a = testing.allocator;
+    const dir = std.mem.span(std.c.getenv("STEP5_BF16_TINY_MTP") orelse return error.SkipZigTest);
+    var stage: []const u8 = "open";
+    errdefer {
+        var eb: [512]u8 = undefined;
+        std.debug.print("step5 mtp row32 failed at stage={s}: {s}\n", .{ stage, mlx.takeError(&eb) orelse "none" });
+    }
+
+    var cooler: contract.Load = undefined;
+    try cooler.open(ResidentStep5Mtp, dir, true);
+    defer _ = cooler.close();
+    stage = "checks";
+
+    const m = cooler.xfm.arch_state.step5.model.?;
+    const joined = @import("step5_plan.zig").joinedRows(&cooler.config);
+    const on_nax = @import("sushi_exl3").kernels.gemmNaxOn();
+    try testing.expectEqual(@as(usize, if (on_nax) 32 else 8), joined);
+    try testing.expectEqual(@as(?usize, if (on_nax) 16 else 8), @import("step5_sched.zig").rowCap(&cooler.config));
+    try testing.expectEqual(@as(c_int, if (on_nax) 16 else 8), m.logits_rows);
+    try testing.expectEqual(fwd.verify_rows_max, m.requestLogitsRows());
+
+    const prompt_ids = try step5_contract.prompt(a, dir);
+    defer a.free(prompt_ids);
+    const n_gen: u32 = 8;
+
+    // 4 distinct prompt shapes covering cold (len=1), half-warm (len=2), and full-warm (len>=8) MTP states.
+    const base_prompts = [_][]const u32{
+        prompt_ids[0..1],
+        prompt_ids[0..2],
+        prompt_ids[0..@min(prompt_ids.len, 16)],
+        prompt_ids[2..@min(prompt_ids.len, 20)],
+    };
+    var refs: [base_prompts.len]std.ArrayList(u32) = @splat(.empty);
+    defer for (&refs) |*r| r.deinit(a);
+    stage = "serial_refs";
+    for (base_prompts, 0..) |pr, bi| {
+        refs[bi] = try contract.greedy(&cooler, pr, n_gen);
+        try testing.expectEqual(@as(usize, n_gen), refs[bi].items.len);
+    }
+
+    const late0 = mlx.engine.latePipelines();
+    mlx.engine.late_names.clear();
+    const asks0 = core.stats().closed_asks;
+
+    // On NAX run c = 8 (8 x 4 = 32 verify rows, up to 24-row mixed draftBatch) and c = 16 (16 x 2 = 32 verify rows);
+    // on SIMD run c = 4 (4 x 2 = 8 verify rows).
+    const conc_list = if (on_nax) [_]usize{ 8, 16 } else [_]usize{ 4, 0 };
+    const n_cases: usize = if (on_nax) 2 else 1;
+    for (conc_list[0..n_cases]) |n_conc| {
+        stage = if (n_conc == 16) "grouped_16x2" else if (n_conc == 8) "grouped_8x4" else "grouped_4x2";
+        var sv: contract.Served = undefined;
+        try sv.init(&cooler, dir);
+        defer sv.deinit();
+        sv.sch.queue_cap = @intCast(n_conc);
+
+        const group_ticks0 = step5_state.group_ticks_for_test;
+        var slots: [fwd.max_joined_slots]*contract.Served.scheduler.Slot = undefined;
+        var ref_idx: [fwd.max_joined_slots]usize = undefined;
+        var made: usize = 0;
+        defer for (0..made) |i| endSlot(&sv, slots[i]);
+
+        for (0..n_conc) |i| {
+            // Keep slot 0 cold (len=1) and slot 1 half-warm (len=2) to exercise mixed has_tail totals in draftBatch.
+            const bi: usize = if (i == 0) 0 else if (i == 1) 1 else 2 + (i % 2);
+            ref_idx[i] = bi;
+            slots[i] = try submitSlot(&sv, base_prompts[bi], n_gen, true);
+            made = i + 1;
+            try contract.Served.scheduler.runPrefill(&sv.sch, slots[i]);
+            try sv.sch.decoding.append(a, slots[i]);
+        }
+
+        var ticks: usize = 0;
+        while (ticks < 64) : (ticks += 1) {
+            var act: [fwd.max_joined_slots]*contract.Served.scheduler.Slot = undefined;
+            var k: usize = 0;
+            for (slots[0..made]) |s| if (s.joinsTick()) {
+                act[k] = s;
+                k += 1;
+            };
+            if (k == 0) break;
+            try contract.Served.scheduler.runDecodeTick(&sv.sch, act[0..k]);
+            contract.Served.scheduler.cullDecoding(&sv.sch);
+        }
+        try testing.expect(step5_state.group_ticks_for_test > group_ticks0);
+        for (slots[0..made], 0..) |s, i| {
+            try testing.expect(s.error_code == null);
+            const g = &s.legacy_gen.?;
+            // BF16 / SIMD matches solo serial greedy byte-for-byte; STQ NAX 17..32 routes through INT8 `projectRowsI8`
+            // so greedy tokens on synthetic weights may differ at close ties while staying full-length and error-free.
+            if (m.quant.trunk == null or !on_nax) {
+                try testing.expectEqualSlices(u32, refs[ref_idx[i]].items, g.generated_ids.items);
+            } else {
+                try testing.expectEqual(@as(usize, n_gen), g.generated_ids.items.len);
+            }
+            // Verify per-request logits_fixed stayed decoupled at verify_rows_max (4), not widened to 32.
+            if (s.request) |*req_union| {
+                const r = req_union.as(.step5).?;
+                if (r.logits_fixed[0]) |lb| {
+                    try testing.expectEqual(fwd.verify_rows_max, mlx.getShape(lb)[0]);
+                }
+            }
+        }
+    }
+
+    errdefer std.debug.print("step5 mtp row32: late pipelines compiled:\n{f}", .{mlx.engine.late_names.snapshot()});
+    try testing.expectEqual(late0, mlx.engine.latePipelines());
+    try testing.expectEqual(asks0, core.stats().closed_asks);
+}
+
 test "step5 mtp: checkpoint without MTP weights loads cleanly with drafter == null (STEP5_BF16_TINY)" {
     try mlx.requireGpu();
     var stage: []const u8 = "acquire";
