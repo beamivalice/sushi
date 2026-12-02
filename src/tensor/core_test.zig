@@ -2637,3 +2637,111 @@ test "poolStore removes candidate from free list before poisonHandOut waits, pre
     try t.expectEqual(@as(usize, 0), s.pool.free[class].items.len);
     try core.sync();
 }
+
+test "M-25 RdmaState.doneCached and fence epoch rollover stay monotonic past 2^32 on Metal GPU and pool reuse" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const stock = @import("stock.zig");
+    const ops = @import("ops.zig");
+    try core.sync();
+    core.trim();
+
+    const prev_sync = core.test_hooks.rdmaSyncPtr().*;
+    const prev_stride = core.rdma_cb_stride;
+    defer {
+        core.sync() catch {};
+        core.setRdmaSync(prev_sync);
+        core.rdma_cb_stride = prev_stride;
+    }
+
+    const dev = try metal.device();
+    const gbuf = try dev.alloc(64);
+    defer gbuf.release();
+    @memset(gbuf.bytes(), 0);
+    const rbuf = try dev.alloc(64);
+    defer rbuf.release();
+    @memset(rbuf.bytes(), 0);
+    const gpu_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(gbuf.bytes().ptr));
+    const rdma_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(rbuf.bytes().ptr));
+
+    const pre_epoch: u64 = 0xFFFF_FFFF;
+    const post_seq: u64 = 0x1_0000_0000;
+    var done_seq = std.atomic.Value(u64).init(pre_epoch);
+    var epoch_base = std.atomic.Value(u64).init(pre_epoch);
+
+    const Ctx = struct {
+        fn waitFn(_: *anyopaque, _: u64) core.Error!void {}
+    };
+    var ctx: Ctx = .{};
+    const rs: core.RdmaSync = .{
+        .gpu_done_buf = gbuf,
+        .rdma_done_buf = rbuf,
+        .gpu_done_ptr = gpu_ptr,
+        .rdma_done_ptr = rdma_ptr,
+        .rdma_done_seq = &done_seq,
+        .fence_epoch_base = &epoch_base,
+        .fence_wait = try stock.kernel("fence_wait"),
+        .input_coherent = try stock.kernel("input_coherent"),
+        .fence_update = try stock.kernel("fence_update"),
+        .wait_fn = Ctx.waitFn,
+        .ctx = &ctx,
+    };
+    core.rdma_cb_stride = 1;
+    core.setRdmaSync(rs);
+
+    // 1. Hardware fence token for seq 0x1_0000_0000 after epoch rollover is 1 (never 0).
+    try t.expectEqual(@as(u32, 1), rs.fenceToken(post_seq));
+    try t.expectEqual(@as(u32, 2), rs.fenceToken(post_seq + 1));
+    try t.expectEqual(pre_epoch, pass_mod.RdmaState.doneCached(rs));
+
+    // 2. Real Metal fence_update signals gpu_done_buf = 1 (not 0), and downstream GPU op reading y
+    //    waits on fence_wait(rdma_done_buf, 1) rather than reading stale memory before RDMA finishes.
+    const a = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 1, 2, 3, 4 }), .float32, &.{4});
+    defer core.release(a);
+    const x = try ops.binary(.add, a, a);
+    defer core.release(x);
+    const y = try core.freshHost(.float32, &.{4});
+    defer core.release(y);
+    @memset(y.store.ptr[y.offset..][0..16], 0);
+
+    try core.submitForRdma(x, y, post_seq);
+    // Wait for Metal fence_update to write epoch-relative token 1 into gpu_done_buf.
+    while (gpu_ptr.load(.acquire) < 1) std.atomic.spinLoopHint();
+    try t.expectEqual(@as(u32, 1), gpu_ptr.load(.acquire));
+
+    // Encode downstream GPU consumer z = y + y; it MUST block inside fence_wait(rdma_done_buf, 1).
+    const z = try ops.binary(.add, y, y);
+    defer core.release(z);
+    try core.submit();
+    const s = try core.test_hooks.getState();
+    try t.expectEqual(post_seq, s.sched.rdma.gpu_waited_rdma);
+
+    // Write RDMA payload into y AFTER submitting z, then signal rdma_done_buf = 1 and 64-bit done_seq = 0x1_0000_0000.
+    const rdma_vals = [_]f32{ 10, 20, 30, 40 };
+    @memcpy(y.store.ptr[y.offset..][0..16], std.mem.sliceAsBytes(&rdma_vals));
+    rdma_ptr.store(1, .release);
+    done_seq.store(post_seq, .release);
+
+    const z_bytes = try core.hostRead(z);
+    const z_f32: *const [4]f32 = @ptrCast(@alignCast(z_bytes.ptr));
+    try t.expectEqualSlices(f32, &[_]f32{ 20, 40, 60, 80 }, z_f32);
+
+    // 3. RdmaState.doneCached returns full 64-bit 0x1_0000_0000, so pool reuse/evict never leaks past 2^32.
+    try t.expectEqual(post_seq, pass_mod.RdmaState.doneCached(rs));
+    try t.expect(y.store.rdma_write_seq <= pass_mod.RdmaState.doneCached(rs));
+
+    // 4. Pre-epoch tensor (rdma_write_seq <= epoch_base) never emits a stale fence_wait after rollover.
+    const old_t = try core.freshHost(.float32, &.{4});
+    defer core.release(old_t);
+    const old_vals = [_]f32{ 3, 4, 5, 6 };
+    @memcpy(old_t.store.ptr[old_t.offset..][0..16], std.mem.sliceAsBytes(&old_vals));
+    old_t.store.rdma_write_seq = pre_epoch;
+    s.sched.rdma.gpu_waited_rdma = pre_epoch - 1;
+    rdma_ptr.store(0, .release); // Hardware fence is 0: a stale fence_wait(0xFFFF_FFFF) would deadlock!
+    const w = try ops.binary(.add, old_t, old_t);
+    defer core.release(w);
+    const w_bytes = try core.hostRead(w);
+    const w_f32: *const [4]f32 = @ptrCast(@alignCast(w_bytes.ptr));
+    try t.expectEqualSlices(f32, &[_]f32{ 6, 8, 10, 12 }, w_f32);
+    try core.sync();
+}

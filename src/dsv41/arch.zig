@@ -169,7 +169,7 @@ pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir
         config.has_vision,
         @import("../vision_common.zig").vision_bf16,
         engine,
-        config.tpSlicePlan(),
+        try config.tpSlicePlan(),
     );
 }
 
@@ -205,9 +205,10 @@ pub fn deinit(xfm: Model) void {
         tp.markShutdown();
         tp.lead(.shutdown, .{}, &.{}) catch {};
     }
+    tp.cancelForShutdown();
     xfm.arch_state.dsv41.deinit(xfm.allocator);
     xfm.deinitTrunk();
-    if (tp.on()) tp.deinit();
+    tp.deinit();
     if (!held) return;
     const breaks = mlx.rest_breaks.load(.monotonic);
     const swallows = mlx.rest_swallows.load(.monotonic);
@@ -215,6 +216,7 @@ pub fn deinit(xfm: Model) void {
 }
 
 pub fn resetCache(xfm: Model) !void {
+    if (tp.isLost()) return error.TpLost;
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         try tp.lead(.reset_cache, .{}, &.{});
     }
@@ -303,6 +305,7 @@ fn archWarmMarker(
 }
 
 pub fn warmup(xfm: Model) !void {
+    if (tp.isLost()) return error.TpLost;
     const was_suppressed = tp.leadSuppressed();
     if (tp.on()) tp.setSuppressLead(true);
     defer if (tp.on()) tp.setSuppressLead(was_suppressed);

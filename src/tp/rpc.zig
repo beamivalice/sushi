@@ -28,6 +28,118 @@ pub const Book = enum(u32) {
     restore,
 };
 
+pub const wire_magic: [4]u8 = .{ 'S', 'T', 'P', '1' };
+pub const protocol_version: u32 = 1;
+pub const max_body_words: usize = 64 * 1024 * 1024;
+
+pub fn decodeOp(raw: u32) error{SushiTpInvalidOp}!Op {
+    return std.enums.fromInt(Op, raw) orelse return error.SushiTpInvalidOp;
+}
+
+pub fn decodeBook(raw: u32) error{SushiTpInvalidBook}!Book {
+    return std.enums.fromInt(Book, raw) orelse return error.SushiTpInvalidBook;
+}
+
+/// Deterministic 64-bit fingerprint of the TP RPC wire ABI (`protocol_version`, `Header` layout,
+/// `inline_words`, `record_words`, and every `Op`/`Book` tag name and discriminant).
+/// Any build with changed wire ops or header fields yields a different digest and fails connect.
+pub fn wireAbiDigest() [8]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(&wire_magic);
+    h.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, protocol_version)));
+    h.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, @sizeOf(Header))));
+    h.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, inline_words)));
+    h.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, record_words)));
+    const op_info = @typeInfo(Op).@"enum";
+    inline for (op_info.field_names, op_info.field_values) |f_name, f_val| {
+        h.update("op:");
+        h.update(f_name);
+        h.update("=");
+        h.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, @intCast(f_val))));
+    }
+    const book_info = @typeInfo(Book).@"enum";
+    inline for (book_info.field_names, book_info.field_values) |f_name, f_val| {
+        h.update("book:");
+        h.update(f_name);
+        h.update("=");
+        h.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, @intCast(f_val))));
+    }
+    var full: [32]u8 = undefined;
+    h.final(&full);
+    return full[0..8].*;
+}
+
+pub const Handshake = struct {
+    magic: [4]u8 = wire_magic,
+    protocol_version: u32 = protocol_version,
+    world_size: u32 = 1,
+    rank: u32 = 0,
+    config_digest: [16]u8 = @splat(0),
+    build_digest: [8]u8 = @splat(0),
+
+    pub const wire_bytes: usize = 40;
+
+    pub fn init(rank: u32, world_size: u32, config_digest: [16]u8) Handshake {
+        return .{
+            .magic = wire_magic,
+            .protocol_version = protocol_version,
+            .world_size = world_size,
+            .rank = rank,
+            .config_digest = config_digest,
+            .build_digest = wireAbiDigest(),
+        };
+    }
+
+    pub fn encode(self: Handshake) [wire_bytes]u8 {
+        var out: [wire_bytes]u8 = undefined;
+        @memcpy(out[0..4], &self.magic);
+        std.mem.writeInt(u32, out[4..8], self.protocol_version, .little);
+        std.mem.writeInt(u32, out[8..12], self.world_size, .little);
+        std.mem.writeInt(u32, out[12..16], self.rank, .little);
+        @memcpy(out[16..32], &self.config_digest);
+        @memcpy(out[32..40], &self.build_digest);
+        return out;
+    }
+
+    pub fn decode(raw: *const [wire_bytes]u8) error{SushiTpHandshakeBadMagic}!Handshake {
+        if (!std.mem.eql(u8, raw[0..4], &wire_magic)) return error.SushiTpHandshakeBadMagic;
+        return .{
+            .magic = raw[0..4].*,
+            .protocol_version = std.mem.readInt(u32, raw[4..8], .little),
+            .world_size = std.mem.readInt(u32, raw[8..12], .little),
+            .rank = std.mem.readInt(u32, raw[12..16], .little),
+            .config_digest = raw[16..32].*,
+            .build_digest = raw[32..40].*,
+        };
+    }
+
+    pub fn verifyCluster(local: Handshake, gathered: []const u8) !void {
+        if (local.world_size < 2 or local.rank >= local.world_size) return error.SushiTpWorldSizeMismatch;
+        const expected_len = @as(usize, local.world_size) * wire_bytes;
+        if (gathered.len != expected_len) return error.SushiTpWorldSizeMismatch;
+        for (0..local.world_size) |r| {
+            const peer = try decode(gathered[r * wire_bytes ..][0..wire_bytes]);
+            if (peer.protocol_version != local.protocol_version) return error.SushiTpVersionMismatch;
+            if (peer.world_size != local.world_size) return error.SushiTpWorldSizeMismatch;
+            if (peer.rank != r) return error.SushiTpRankMismatch;
+            if (!std.mem.eql(u8, &peer.build_digest, &local.build_digest)) return error.SushiTpBuildMismatch;
+            if (!std.mem.eql(u8, &peer.config_digest, &local.config_digest)) return error.SushiTpConfigMismatch;
+        }
+    }
+};
+
+/// Exchanges startup handshakes across all ranks via any `allGather(src, dst)` channel
+/// and fails loudly if builds, protocol versions, ranks/world_size, or model configs diverge.
+pub fn exchangeHandshake(channel: anytype, local: Handshake) !void {
+    const max_ranks = 8;
+    if (local.world_size < 2 or local.world_size > max_ranks) return error.SushiTpWorldSizeMismatch;
+    const encoded = local.encode();
+    var gathered: [max_ranks * Handshake.wire_bytes]u8 = undefined;
+    const total = @as(usize, local.world_size) * Handshake.wire_bytes;
+    try channel.allGather(&encoded, gathered[0..total]);
+    try Handshake.verifyCluster(local, gathered[0..total]);
+}
+
 pub const Header = extern struct {
     seq: u32 = 0,
     pos: u32 = 0,
@@ -81,6 +193,10 @@ pub const Header = extern struct {
     pub fn hasVerifyOpen(self: Header) bool {
         return (self.flags & flag_verify_open) != 0;
     }
+
+    pub fn decodeOp(self: Header) error{SushiTpInvalidOp}!Op {
+        return std.enums.fromInt(Op, self.op) orelse return error.SushiTpInvalidOp;
+    }
 };
 
 comptime {
@@ -133,17 +249,28 @@ pub const StreamState = struct {
     }
 
     pub fn followWith(self: *StreamState, recv_fn: anytype) !Call {
+        return self.followWithSplit(recv_fn, recv_fn);
+    }
+
+    pub fn followWithSplit(self: *StreamState, recv_head_fn: anytype, recv_overflow_fn: anytype) !Call {
         var pkt: [packet_words]u32 = undefined;
-        try recv_fn(&pkt);
+        try recv_head_fn(&pkt);
         const h = unpackHeader(&pkt);
         self.seq +%= 1;
         if (h.seq != self.seq) return error.SushiTpSequence;
+        _ = try h.decodeOp();
+        if (h.book_words % record_words != 0) return error.SushiTpInvalidBook;
         const total_body: usize = @as(usize, h.book_words) + @as(usize, h.payload_words);
+        if (total_body > max_body_words) return error.SushiTpPayloadTooLarge;
         const body = try std.heap.c_allocator.alloc(u32, total_body);
         errdefer std.heap.c_allocator.free(body);
         const inlined = @min(total_body, inline_words);
         @memcpy(body[0..inlined], pkt[Header.words..][0..inlined]);
-        if (total_body > inline_words) try recv_fn(body[inline_words..]);
+        if (total_body > inline_words) try recv_overflow_fn(body[inline_words..]);
+        var bi: usize = 0;
+        while (bi < h.book_words) : (bi += record_words) {
+            _ = try decodeBook(body[bi]);
+        }
         return .{ .h = h, .body = body };
     }
 };
@@ -360,4 +487,93 @@ test "rpc: beginGroupVerify suppresses follower broadcast on local error and rol
     try t.expectEqual(@as(usize, 0), Wire.send_n);
     try t.expectEqual(@as(?usize, 4), h.leader_verify);
     try t.expectEqual(@as(?usize, 4), follower_verify);
+}
+
+test "rpc: followWith rejects invalid op, invalid book tags, misaligned book_words, and oversized body" {
+    const t = std.testing;
+    const BadWire = struct {
+        var pkt: [packet_words]u32 = @splat(0);
+        fn recv(words: []u32) !void {
+            @memcpy(words, pkt[0..words.len]);
+        }
+    };
+    var st: StreamState = .{};
+    defer st.book.deinit(std.heap.c_allocator);
+
+    // Invalid op tags (0, 999, max u32) must fail with structured protocol error, never @enumFromInt.
+    for ([_]u32{ 0, 999, std.math.maxInt(u32) }) |bad_op| {
+        st.seq = 0;
+        try t.expectError(error.SushiTpInvalidOp, decodeOp(bad_op));
+        packPacket(.{ .seq = 1, .op = bad_op }, &.{}, &.{}, &BadWire.pkt, null);
+        try t.expectError(error.SushiTpInvalidOp, st.followWith(BadWire.recv));
+    }
+
+    // Valid ops decode cleanly.
+    const op_info = @typeInfo(Op).@"enum";
+    inline for (op_info.field_names, op_info.field_values) |f_name, f_val| {
+        try t.expectEqual(@field(Op, f_name), try decodeOp(@intCast(f_val)));
+    }
+
+    // Misaligned book_words (not multiple of record_words=5) must fail cleanly.
+    st.seq = 0;
+    packPacket(.{ .seq = 1, .op = @intFromEnum(Op.end), .book_words = 3 }, &.{}, &.{}, &BadWire.pkt, null);
+    try t.expectError(error.SushiTpInvalidBook, st.followWith(BadWire.recv));
+
+    // Unknown Book tag inside inline bookkeeping record must fail cleanly without leaking body.
+    st.seq = 0;
+    const bad_book = [_]u32{ 99, 1, 2, 3, 4 };
+    packPacket(.{ .seq = 1, .op = @intFromEnum(Op.end), .book_words = record_words }, &bad_book, &.{}, &BadWire.pkt, null);
+    try t.expectError(error.SushiTpInvalidBook, st.followWith(BadWire.recv));
+
+    // Oversized body claim must fail before allocating multi-GiB buffers.
+    st.seq = 0;
+    packPacket(.{ .seq = 1, .op = @intFromEnum(Op.end), .payload_words = @intCast(max_body_words + 1) }, &.{}, &.{}, &BadWire.pkt, null);
+    try t.expectError(error.SushiTpPayloadTooLarge, st.followWith(BadWire.recv));
+}
+
+test "rpc: startup Handshake rejects mismatched version, wire ABI, config digest, rank, or magic" {
+    const t = std.testing;
+    const cfg_a: [16]u8 = @splat(0x41);
+    const cfg_b: [16]u8 = @splat(0x42);
+
+    const Channel = struct {
+        peer_bytes: [Handshake.wire_bytes]u8,
+        fn allGather(self: @This(), src: []const u8, dst: []u8) !void {
+            @memcpy(dst[0..Handshake.wire_bytes], src);
+            @memcpy(dst[Handshake.wire_bytes .. 2 * Handshake.wire_bytes], &self.peer_bytes);
+        }
+    };
+
+    const h0 = Handshake.init(0, 2, cfg_a);
+    const h1_ok = Handshake.init(1, 2, cfg_a);
+    try exchangeHandshake(Channel{ .peer_bytes = h1_ok.encode() }, h0);
+
+    // Mismatched protocol version.
+    var h1_ver = h1_ok;
+    h1_ver.protocol_version += 1;
+    try t.expectError(error.SushiTpVersionMismatch, exchangeHandshake(Channel{ .peer_bytes = h1_ver.encode() }, h0));
+
+    // Mismatched wire ABI / build digest.
+    var h1_abi = h1_ok;
+    h1_abi.build_digest[0] ^= 0xff;
+    try t.expectError(error.SushiTpBuildMismatch, exchangeHandshake(Channel{ .peer_bytes = h1_abi.encode() }, h0));
+
+    // Mismatched model/config digest.
+    const h1_cfg = Handshake.init(1, 2, cfg_b);
+    try t.expectError(error.SushiTpConfigMismatch, exchangeHandshake(Channel{ .peer_bytes = h1_cfg.encode() }, h0));
+
+    // Mismatched world_size.
+    var h1_ws = h1_ok;
+    h1_ws.world_size = 4;
+    try t.expectError(error.SushiTpWorldSizeMismatch, exchangeHandshake(Channel{ .peer_bytes = h1_ws.encode() }, h0));
+
+    // Mismatched rank slot.
+    var h1_rk = h1_ok;
+    h1_rk.rank = 0;
+    try t.expectError(error.SushiTpRankMismatch, exchangeHandshake(Channel{ .peer_bytes = h1_rk.encode() }, h0));
+
+    // Corrupt magic bytes.
+    var bad_magic = h1_ok.encode();
+    bad_magic[0] = 'X';
+    try t.expectError(error.SushiTpHandshakeBadMagic, exchangeHandshake(Channel{ .peer_bytes = bad_magic }, h0));
 }

@@ -11,6 +11,9 @@ pub const Slice = struct { axis: u8, lo: u32, hi: u32, grains: u32 };
 
 pub const RankSize = struct { rank: u32, size: u32 };
 
+pub const max_peers: usize = 8;
+pub const max_wires: usize = 4;
+
 fn envStr(name: [*:0]const u8) ?[]const u8 {
     const raw = std.c.getenv(name) orelse return null;
     const s = std.mem.span(raw);
@@ -22,24 +25,100 @@ fn envU32(name: [*:0]const u8) ?u32 {
     return std.fmt.parseInt(u32, std.mem.trim(u8, s, " \t\r\n"), 10) catch null;
 }
 
-/// Counts matrix rows from an inline JSON string or file path without importing ibv_shim.
+fn forceRingEnv() bool {
+    if (envStr("JACCL_RING")) |v| if (std.mem.eql(u8, v, "1")) return true;
+    if (envStr("MLX_JACCL_RING")) |v| if (std.mem.eql(u8, v, "1")) return true;
+    return false;
+}
+
+/// Validates and counts matrix rows from an inline JSON string or file path without importing ibv_shim.
+/// Enforces the exact device-matrix schema and mesh/ring topology rules that `jaccl.JacclGroup.init`
+/// requires, so load-time weight slicing and TP transport can never silently disagree.
 pub fn countDevicesJson(allocator: std.mem.Allocator, raw_or_path: []const u8) !u32 {
+    return countDevicesJsonWithTopology(allocator, raw_or_path, forceRingEnv());
+}
+
+fn countDevicesJsonWithTopology(allocator: std.mem.Allocator, raw_or_path: []const u8, force_ring: bool) !u32 {
     const trimmed = std.mem.trim(u8, raw_or_path, " \t\r\n");
-    const json_text: []const u8 = if (std.mem.startsWith(u8, trimmed, "["))
+    if (trimmed.len == 0) return error.SushiTpInvalidDevices;
+    const is_inline = std.mem.startsWith(u8, trimmed, "[");
+    const json_text: []const u8 = if (is_inline)
         trimmed
     else blk: {
         const io = std.Io.Threaded.global_single_threaded.io();
-        break :blk try std.Io.Dir.cwd().readFileAlloc(io, trimmed, allocator, .limited(1 << 20));
+        break :blk std.Io.Dir.cwd().readFileAlloc(io, trimmed, allocator, .limited(1 << 20)) catch return error.SushiTpDevicesFileError;
     };
-    defer if (!std.mem.startsWith(u8, trimmed, "[")) allocator.free(json_text);
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_text, .{});
+    defer if (!is_inline) allocator.free(json_text);
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, json_text, .{}) catch return error.SushiTpInvalidDevices;
     defer parsed.deinit();
     if (parsed.value != .array) return error.SushiTpGeometry;
-    return @intCast(parsed.value.array.items.len);
+    const rows = parsed.value.array.items;
+    const n = rows.len;
+    if (n < 2 or n > max_peers) return error.SushiTpGeometry;
+
+    var counts: [max_peers][max_peers]usize = @splat(@splat(0));
+    for (rows, 0..) |row_val, i| {
+        if (row_val != .array or row_val.array.items.len != n) return error.SushiTpGeometry;
+        for (row_val.array.items, 0..) |entry, j| {
+            switch (entry) {
+                .null => counts[i][j] = 0,
+                .string => |s| {
+                    if (i == j or s.len == 0) return error.SushiTpGeometry;
+                    counts[i][j] = 1;
+                },
+                .array => |arr_val| {
+                    if (i == j or arr_val.items.len == 0) return error.SushiTpGeometry;
+                    for (arr_val.items) |elem| {
+                        if (elem != .string or elem.string.len == 0) return error.SushiTpGeometry;
+                    }
+                    counts[i][j] = arr_val.items.len;
+                },
+                else => return error.SushiTpGeometry,
+            }
+        }
+    }
+
+    var is_mesh = true;
+    var min_wires: usize = std.math.maxInt(usize);
+    var max_found: usize = 0;
+    for (0..n) |i| {
+        for (0..n) |j| {
+            const c_len = counts[i][j];
+            if (i == j) {
+                if (c_len != 0) is_mesh = false;
+            } else {
+                if (c_len == 0) {
+                    is_mesh = false;
+                } else {
+                    min_wires = @min(min_wires, c_len);
+                    max_found = @max(max_found, c_len);
+                }
+            }
+        }
+    }
+    is_mesh = is_mesh and min_wires >= 1 and min_wires != std.math.maxInt(usize) and max_found <= max_wires;
+
+    const ring_nl = counts[0][n - 1];
+    var is_ring = ring_nl >= 1 and ring_nl <= max_wires;
+    if (is_ring) {
+        for (0..n) |r| {
+            const left = (r + n - 1) % n;
+            const right = (r + 1) % n;
+            if (counts[r][left] != ring_nl or counts[r][right] != ring_nl) {
+                is_ring = false;
+                break;
+            }
+        }
+    }
+
+    if ((force_ring or !is_mesh) and !is_ring) return error.SushiTpGeometry;
+    return @intCast(n);
 }
 
 /// Pure-host rank/world-size resolver (CLI overrides > MLX_RANK/MLX_WORLD_SIZE > IBV devices JSON).
-pub fn resolveRankSize(rank_ov: ?u32, size_ov: ?u32, ibv_ov: ?[]const u8) RankSize {
+/// Fails loudly on malformed/unreadable `--ibv-devices`, world-size mismatch, or `rank >= size`
+/// instead of silently falling back to single-node `size = 1`.
+pub fn resolveRankSize(rank_ov: ?u32, size_ov: ?u32, ibv_ov: ?[]const u8) !RankSize {
     const rk = rank_ov orelse
         envU32("MLX_RANK") orelse
         envU32("OMPI_COMM_WORLD_RANK") orelse
@@ -49,11 +128,34 @@ pub fn resolveRankSize(rank_ov: ?u32, size_ov: ?u32, ibv_ov: ?[]const u8) RankSi
         envU32("MLX_WORLD_SIZE") orelse
         envU32("WORLD_SIZE") orelse
         envU32("SLURM_NTASKS");
-    if (explicit_sz) |s| return .{ .rank = rk, .size = @max(s, 1) };
-    const ibv = ibv_ov orelse envStr("MLX_IBV_DEVICES") orelse envStr("JACCL_IBV_DEVICES");
-    if (ibv) |src| {
-        const sz = countDevicesJson(std.heap.c_allocator, src) catch 1;
-        return .{ .rank = rk, .size = @max(sz, 1) };
+    if (explicit_sz) |s| {
+        if (s == 0) return error.SushiTpGeometry;
+    }
+    if (ibv_ov) |src| {
+        const ibv_sz = try countDevicesJson(std.heap.c_allocator, src);
+        if (explicit_sz) |s| {
+            if (s != ibv_sz) return error.SushiTpGeometry;
+        }
+        const final_sz = explicit_sz orelse ibv_sz;
+        if (final_sz > 1 and rk >= final_sz) return error.SushiTpGeometry;
+        return .{ .rank = rk, .size = final_sz };
+    }
+    if (explicit_sz) |s| {
+        if (s == 1) return .{ .rank = rk, .size = 1 };
+    }
+    const env_ibv = envStr("MLX_IBV_DEVICES") orelse envStr("JACCL_IBV_DEVICES");
+    if (env_ibv) |src| {
+        const ibv_sz = try countDevicesJson(std.heap.c_allocator, src);
+        if (explicit_sz) |s| {
+            if (s != ibv_sz) return error.SushiTpGeometry;
+        }
+        const final_sz = explicit_sz orelse ibv_sz;
+        if (final_sz > 1 and rk >= final_sz) return error.SushiTpGeometry;
+        return .{ .rank = rk, .size = final_sz };
+    }
+    if (explicit_sz) |s| {
+        if (s > 1 and rk >= s) return error.SushiTpGeometry;
+        return .{ .rank = rk, .size = s };
     }
     return .{ .rank = rk, .size = 1 };
 }
@@ -269,4 +371,62 @@ test "slice_plan: grain ranges, rules, and vocab shards match stq-tp-split.py fo
     try t.expectEqual(@as(?Slice, .{ .axis = 1, .lo = 506, .hi = 758, .grains = 1010 }), try p4.sliceFor("head.trellis"));
     try t.expectEqual(@as(?Slice, .{ .axis = 0, .lo = 506, .hi = 758, .grains = 1010 }), try p4.sliceFor("head.svh"));
     try t.expectEqual(@as(?Slice, null), try p4.sliceFor("head.suh"));
+}
+
+test "slice_plan: countDevicesJson and resolveRankSize fail loudly on malformed or mismatched ibv-devices" {
+    const t = std.testing;
+    try t.expectError(error.SushiTpInvalidDevices, countDevicesJson(t.allocator, ""));
+    try t.expectError(error.SushiTpInvalidDevices, countDevicesJson(t.allocator, "   "));
+    try t.expectError(error.SushiTpInvalidDevices, countDevicesJson(t.allocator, "[not valid json"));
+    try t.expectError(error.SushiTpDevicesFileError, countDevicesJson(t.allocator, "/nonexistent/sushi-missing-ibv-devices.json"));
+    try t.expectError(error.SushiTpGeometry, countDevicesJson(t.allocator, "[]"));
+    try t.expectError(error.SushiTpGeometry, countDevicesJson(t.allocator, "[[null]]"));
+    try t.expectError(error.SushiTpGeometry, countDevicesJson(t.allocator, "[1, 2]"));
+    try t.expectError(error.SushiTpGeometry, countDevicesJson(t.allocator, "[[null, \"rdma_en4\"]]"));
+    try t.expectError(error.SushiTpGeometry, countDevicesJson(t.allocator, "[[\"rdma_en4\", \"rdma_en4\"], [\"rdma_en4\", null]]"));
+    try t.expectError(error.SushiTpGeometry, countDevicesJson(t.allocator, "[[null, null], [null, null]]"));
+    try t.expectError(error.SushiTpGeometry, countDevicesJson(t.allocator, "[[null, \"\"], [\"\", null]]"));
+    try t.expectError(error.SushiTpGeometry, countDevicesJson(t.allocator, "[[null, [\"a\",\"b\",\"c\",\"d\",\"e\"]], [[\"a\",\"b\",\"c\",\"d\",\"e\"], null]]"));
+
+    const valid_mesh2 = "[[null, \"rdma_en4\"], [\"rdma_en4\", null]]";
+    const valid_ring4 =
+        \\[[null, "rdma_en2", null, "rdma_en5"],
+        \\ ["rdma_en2", null, "rdma_en3", null],
+        \\ [null, "rdma_en3", null, "rdma_en4"],
+        \\ ["rdma_en5", null, "rdma_en4", null]]
+    ;
+    const asym_mesh4 =
+        \\[[null, ["rdma_en2", "rdma_en3"], "rdma_en4", "rdma_en5"],
+        \\ ["rdma_en2", null, "rdma_en4", "rdma_en5"],
+        \\ ["rdma_en2", "rdma_en3", null, "rdma_en5"],
+        \\ ["rdma_en2", "rdma_en3", "rdma_en4", null]]
+    ;
+    try t.expectEqual(@as(u32, 2), try countDevicesJson(t.allocator, valid_mesh2));
+    try t.expectEqual(@as(u32, 4), try countDevicesJson(t.allocator, valid_ring4));
+    try t.expectEqual(@as(u32, 4), try countDevicesJsonWithTopology(t.allocator, asym_mesh4, false));
+    try t.expectError(error.SushiTpGeometry, countDevicesJsonWithTopology(t.allocator, asym_mesh4, true));
+
+    // Malformed file on disk must also fail loudly through resolveRankSize.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.json", .data = "{\"not\": \"a matrix\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "good.json", .data = valid_mesh2 });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const bad_path = try std.fmt.allocPrint(t.allocator, "{s}/bad.json", .{dir_buf[0..dir_len]});
+    defer t.allocator.free(bad_path);
+    const good_path = try std.fmt.allocPrint(t.allocator, "{s}/good.json", .{dir_buf[0..dir_len]});
+    defer t.allocator.free(good_path);
+
+    try t.expectError(error.SushiTpGeometry, resolveRankSize(0, null, bad_path));
+    try t.expectError(error.SushiTpDevicesFileError, resolveRankSize(0, null, "/nonexistent/sushi-missing-ibv-devices.json"));
+    try t.expectError(error.SushiTpGeometry, resolveRankSize(0, 4, good_path));
+    try t.expectError(error.SushiTpGeometry, resolveRankSize(2, 2, good_path));
+    try t.expectError(error.SushiTpGeometry, resolveRankSize(0, 0, null));
+    try t.expectError(error.SushiTpGeometry, resolveRankSize(0, 1, good_path));
+
+    try t.expectEqual(RankSize{ .rank = 1, .size = 2 }, try resolveRankSize(1, null, good_path));
+    try t.expectEqual(RankSize{ .rank = 1, .size = 2 }, try resolveRankSize(1, 2, good_path));
+    try t.expectEqual(RankSize{ .rank = 0, .size = 1 }, try resolveRankSize(0, 1, null));
 }

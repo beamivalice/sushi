@@ -547,13 +547,20 @@ pub fn rowDivisors(allocator: std.mem.Allocator, c: *const @import("dsv41_config
     return divs;
 }
 
-/// The SSD namespace of a loaded DeepSeek model: `layoutKey` over the boot's arms and the expert drop list it names,
+/// The SSD namespace of a loaded DeepSeek model: `layoutKey` over the boot's arms, TP world size, and the expert drop list it names,
 /// and the Engram token map it runs (the pack's `engram_token_map.json` or the built-in one): every Engram row reads it.
 pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, model_dir: []const u8, xfm: *transformer.Trunk) !?[]u8 {
     var drop: ?expert_usage.Drop = if (config.drop_expert == 0) null else try expert_usage.load(allocator, model_dir, config.expertDropRequest());
     defer if (drop) |*d| d.deinit();
     const m = xfm.arch_state.dsv41.model.?;
-    const key = try layoutKey(allocator, config.drafterOn(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan.zig").pick_tolerance, m.hc_mix_nax, config.expertCacheBias());
+    const tp = @import("../tp.zig");
+    const tp_world_size: u32 = if (tp.effSize() > 1)
+        tp.effSize()
+    else if (try config.tpSlicePlan()) |pl|
+        pl.size
+    else
+        1;
+    const key = try layoutKey(allocator, config.drafterOn(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan.zig").pick_tolerance, m.hc_mix_nax, config.expertCacheBias(), tp_world_size);
     if (m.token_map.len == 0) return key;
     defer allocator.free(key);
     return try std.fmt.allocPrint(allocator, "{s}-map{x:0>16}", .{ key, std.hash.XxHash64.hash(0, std.mem.sliceAsBytes(m.token_map)) });
@@ -563,9 +570,10 @@ pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../mo
 /// under. `drop` is the ranked list in use; a non-zero `pick_tolerance` (or `--expert-cache-bias`) stores states built on cache-dependent
 /// picks, so no exact boot reads them. `attn_nax` is the attention arm that serves: the SIMD arm sums in another
 /// order, so its states are no NAX boot's, and so does the ALU hyper-connection mix (`hc_mix_nax` off). A composed boot (`fused` off) runs the op chains, and DSpark rounds that
-/// sum by width (`dspark_exact` off) change the verify rows; neither writes into the served namespace. A boot with
+/// sum by width (`dspark_exact` off) change the verify rows; neither writes into the served namespace. Tensor-parallel boots (`tp_world_size > 1`) reduce across ranks with TP-specific
+/// kernel paths, so each world size keeps its own `-tp<N>` namespace (dsv41 state is replicated across ranks, not rank-sharded). A single-node boot with
 /// none of these keeps `namespaceTag`.
-pub fn layoutKey(allocator: std.mem.Allocator, dspark: bool, attn_nax: bool, fused: bool, dspark_exact: bool, drop: ?*const expert_usage.Drop, pick_tolerance: f32, hc_mix_nax: bool, cache_bias: f32) ![]u8 {
+pub fn layoutKey(allocator: std.mem.Allocator, dspark: bool, attn_nax: bool, fused: bool, dspark_exact: bool, drop: ?*const expert_usage.Drop, pick_tolerance: f32, hc_mix_nax: bool, cache_bias: f32, tp_world_size: u32) ![]u8 {
     var key = std.ArrayList(u8).empty;
     errdefer key.deinit(allocator);
     try key.appendSlice(allocator, namespaceTag(dspark));
@@ -576,6 +584,7 @@ pub fn layoutKey(allocator: std.mem.Allocator, dspark: bool, attn_nax: bool, fus
     if (drop) |d| try key.print(allocator, "-drop{d}-{x:0>16}", .{ d.n, d.digest() });
     if (pick_tolerance > 0) try key.print(allocator, "-pick{x:0>8}", .{@as(u32, @bitCast(pick_tolerance))});
     if (cache_bias > 0) try key.print(allocator, "-cbias{x:0>8}", .{@as(u32, @bitCast(cache_bias))});
+    if (tp_world_size > 1) try key.print(allocator, "-tp{d}", .{tp_world_size});
     return key.toOwnedSlice(allocator);
 }
 
@@ -1033,7 +1042,7 @@ test "snapshotBackoff: the last forward starts at the prompt's last assistant op
 
 test "layoutKey: a boot that drops other experts or picks leniently has its own namespace" {
     const a = testing.allocator;
-    const full = try layoutKey(a, false, true, true, true, null, 0, true, 0);
+    const full = try layoutKey(a, false, true, true, true, null, 0, true, 0, 1);
     defer a.free(full);
     try testing.expectEqualStrings(namespaceTag(false), full);
 
@@ -1047,61 +1056,105 @@ test "layoutKey: a boot that drops other experts or picks leniently has its own 
     var d16 = try expert_usage.fixedDrop(a, 1, &.{ &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }, &.{ 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31 } });
     defer d16.deinit();
 
-    const k8 = try layoutKey(a, false, true, true, true, &d8, 0, true, 0);
+    const k8 = try layoutKey(a, false, true, true, true, &d8, 0, true, 0, 1);
     defer a.free(k8);
-    const k8_same = try layoutKey(a, false, true, true, true, &d8_same, 0, true, 0);
+    const k8_same = try layoutKey(a, false, true, true, true, &d8_same, 0, true, 0, 1);
     defer a.free(k8_same);
-    const k8_other = try layoutKey(a, false, true, true, true, &d8_other, 0, true, 0);
+    const k8_other = try layoutKey(a, false, true, true, true, &d8_other, 0, true, 0, 1);
     defer a.free(k8_other);
-    const k16 = try layoutKey(a, false, true, true, true, &d16, 0, true, 0);
+    const k16 = try layoutKey(a, false, true, true, true, &d16, 0, true, 0, 1);
     defer a.free(k16);
-    const k8_dspark = try layoutKey(a, true, true, true, true, &d8, 0, true, 0);
+    const k8_dspark = try layoutKey(a, true, true, true, true, &d8, 0, true, 0, 1);
     defer a.free(k8_dspark);
-    const k_lossy = try layoutKey(a, false, true, true, true, null, 0.3, true, 0);
+    const k_lossy = try layoutKey(a, false, true, true, true, null, 0.3, true, 0, 1);
     defer a.free(k_lossy);
-    const k_lossier = try layoutKey(a, false, true, true, true, null, 0.4, true, 0);
+    const k_lossier = try layoutKey(a, false, true, true, true, null, 0.4, true, 0, 1);
     defer a.free(k_lossier);
-    const k8_lossy = try layoutKey(a, false, true, true, true, &d8, 0.3, true, 0);
+    const k8_lossy = try layoutKey(a, false, true, true, true, &d8, 0.3, true, 0, 1);
     defer a.free(k8_lossy);
-    const k_simd = try layoutKey(a, false, false, true, true, null, 0, true, 0);
+    const k_simd = try layoutKey(a, false, false, true, true, null, 0, true, 0, 1);
     defer a.free(k_simd);
-    const k8_simd = try layoutKey(a, false, false, true, true, &d8, 0, true, 0);
+    const k8_simd = try layoutKey(a, false, false, true, true, &d8, 0, true, 0, 1);
     defer a.free(k8_simd);
 
-    const k_composed = try layoutKey(a, false, true, false, true, null, 0, true, 0);
+    const k_composed = try layoutKey(a, false, true, false, true, null, 0, true, 0, 1);
     defer a.free(k_composed);
-    const k_composed_simd = try layoutKey(a, false, false, false, true, null, 0, true, 0);
+    const k_composed_simd = try layoutKey(a, false, false, false, true, null, 0, true, 0, 1);
     defer a.free(k_composed_simd);
-    const k_dspark = try layoutKey(a, true, true, true, true, null, 0, true, 0);
+    const k_dspark = try layoutKey(a, true, true, true, true, null, 0, true, 0, 1);
     defer a.free(k_dspark);
-    const k_dspark_inexact = try layoutKey(a, true, true, true, false, null, 0, true, 0);
+    const k_dspark_inexact = try layoutKey(a, true, true, true, false, null, 0, true, 0, 1);
     defer a.free(k_dspark_inexact);
-    const k_dspark_composed = try layoutKey(a, true, true, false, false, null, 0, true, 0);
+    const k_dspark_composed = try layoutKey(a, true, true, false, false, null, 0, true, 0, 1);
     defer a.free(k_dspark_composed);
+    const k_tp2 = try layoutKey(a, false, true, true, true, null, 0, true, 0, 2);
+    defer a.free(k_tp2);
+    const k_tp4 = try layoutKey(a, false, true, true, true, null, 0, true, 0, 4);
+    defer a.free(k_tp4);
+    const k_dspark_tp2 = try layoutKey(a, true, true, true, true, null, 0, true, 0, 2);
+    defer a.free(k_dspark_tp2);
 
     // The served keys are unchanged, and a model without DSpark has no verify rows to sum differently.
     try testing.expectEqualStrings("dsv41-state-v6", full);
     try testing.expectEqualStrings("dsv41-state-v6-simd", k_simd);
     try testing.expectEqualStrings("dsv41-state-v6-dspark", k_dspark);
+    try testing.expectEqualStrings("dsv41-state-v6-tp2", k_tp2);
+    try testing.expectEqualStrings("dsv41-state-v6-tp4", k_tp4);
+    try testing.expectEqualStrings("dsv41-state-v6-dspark-tp2", k_dspark_tp2);
     // The ALU mix sums in another order than the matrix-unit one: its states are their own, beside either attention arm.
-    const k_hcalu = try layoutKey(a, false, true, true, true, null, 0, false, 0);
+    const k_hcalu = try layoutKey(a, false, true, true, true, null, 0, false, 0, 1);
     defer a.free(k_hcalu);
-    const k_simd_hcalu = try layoutKey(a, false, false, true, true, null, 0, false, 0);
+    const k_simd_hcalu = try layoutKey(a, false, false, true, true, null, 0, false, 0, 1);
     defer a.free(k_simd_hcalu);
     try testing.expectEqualStrings("dsv41-state-v6-hcalu", k_hcalu);
     try testing.expectEqualStrings("dsv41-state-v6-simd-hcalu", k_simd_hcalu);
-    const no_dspark = try layoutKey(a, false, true, true, false, null, 0, true, 0);
+    const no_dspark = try layoutKey(a, false, true, true, false, null, 0, true, 0, 1);
     defer a.free(no_dspark);
     try testing.expectEqualStrings(full, no_dspark);
 
     try testing.expectEqualStrings(k8, k8_same);
-    const distinct = [_][]const u8{ full, k8, k8_other, k16, k8_dspark, k_lossy, k_lossier, k8_lossy, k_simd, k8_simd, k_composed, k_composed_simd, k_dspark, k_dspark_inexact, k_dspark_composed };
+    const distinct = [_][]const u8{ full, k8, k8_other, k16, k8_dspark, k_lossy, k_lossier, k8_lossy, k_simd, k8_simd, k_composed, k_composed_simd, k_dspark, k_dspark_inexact, k_dspark_composed, k_tp2, k_tp4, k_dspark_tp2 };
     for (distinct, 0..) |x, i| for (distinct[i + 1 ..]) |y| try testing.expect(!std.mem.eql(u8, x, y));
 
     // A cache-biased boot stores states no exact boot may read.
-    const k_bias = try layoutKey(a, false, true, true, true, null, 0, true, 0.2);
+    const k_bias = try layoutKey(a, false, true, true, true, null, 0, true, 0.2, 1);
     defer a.free(k_bias);
     try testing.expect(std.mem.startsWith(u8, k_bias, full) and k_bias.len > full.len);
+}
+
+test "diskLayoutKey: L-70 separates single-node and TP boots sharing one SSD prefix-cache dir" {
+    const a = testing.allocator;
+    const tp = @import("../tp.zig");
+    const saved_planned = tp.planned_size;
+    defer tp.planned_size = saved_planned;
+
+    var mdl: dsv41_model.Model = undefined;
+    mdl.attn_nax = true;
+    mdl.fused = true;
+    mdl.dspark_exact = true;
+    mdl.hc_mix_nax = true;
+    mdl.token_map = &.{};
+
+    var xfm: transformer.Trunk = undefined;
+    xfm.arch_state = .{};
+    xfm.arch_state.dsv41.model = &mdl;
+
+    const cfg: @import("../model.zig").ModelConfig = .{ .model_type = "deepseek_v41" };
+
+    tp.planned_size = 1;
+    const k1 = (try diskLayoutKey(a, &cfg, "", &xfm)).?;
+    defer a.free(k1);
+    try testing.expectEqualStrings("dsv41-state-v6", k1);
+
+    tp.planned_size = 2;
+    const k2 = (try diskLayoutKey(a, &cfg, "", &xfm)).?;
+    defer a.free(k2);
+    try testing.expectEqualStrings("dsv41-state-v6-tp2", k2);
+
+    tp.planned_size = 4;
+    const k4 = (try diskLayoutKey(a, &cfg, "", &xfm)).?;
+    defer a.free(k4);
+    try testing.expectEqualStrings("dsv41-state-v6-tp4", k4);
 }
 
 /// Thought tokens under which the prompt-end snapshot's re-prefill is cheap enough to skip a decode restore point.

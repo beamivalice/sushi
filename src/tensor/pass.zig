@@ -59,11 +59,26 @@ pub const RdmaSync = struct {
     rdma_done_buf: metal.Buffer,
     gpu_done_ptr: *std.atomic.Value(u32),
     rdma_done_ptr: *std.atomic.Value(u32),
+    /// Optional 64-bit monotonic completed RDMA sequence (e.g. `&tp.rdma_queue.tail`).
+    /// When set, `RdmaState.doneCached` reads full 64-bit progress so sequences past 2^32 never truncate.
+    rdma_done_seq: ?*const std.atomic.Value(u64) = null,
+    /// Optional epoch base subtracted from 64-bit RDMA sequences before encoding 32-bit Metal fence tokens.
+    /// Advanced only while GPU passes and the RDMA worker are quiesced so hardware `fence_wait` / `fence_update`
+    /// values stay strictly monotonic inside `[1 .. epoch_limit)` and never wrap across `0xFFFF_FFFF -> 0`.
+    fence_epoch_base: ?*const std.atomic.Value(u64) = null,
     fence_wait: metal.Pipeline,
     input_coherent: metal.Pipeline,
     fence_update: metal.Pipeline,
     wait_fn: *const fn (ctx: *anyopaque, seq: u64) Error!void,
     ctx: *anyopaque,
+
+    pub fn epochBase(self: RdmaSync) u64 {
+        return if (self.fence_epoch_base) |ptr| ptr.load(.acquire) else 0;
+    }
+
+    pub fn fenceToken(self: RdmaSync, seq: u64) u32 {
+        return @truncate(seq -| self.epochBase());
+    }
 };
 
 pub const RdmaState = struct {
@@ -84,23 +99,29 @@ pub const RdmaState = struct {
     }
 
     pub fn doneCached(cfg: ?RdmaSync) u64 {
-        return if (cfg) |rs| @as(u64, rs.rdma_done_ptr.load(.acquire)) else std.math.maxInt(u64);
+        const rs = cfg orelse return std.math.maxInt(u64);
+        if (rs.rdma_done_seq) |seq_ptr| return seq_ptr.load(.acquire);
+        return @as(u64, rs.rdma_done_ptr.load(.acquire));
     }
 
     pub fn flushWait(self: *RdmaState, open_pass: *metal.Pass, cfg: ?RdmaSync) bool {
         var waited_rdma = false;
         if (self.pass_wait_rdma > self.gpu_waited_rdma) {
             if (cfg) |rs| {
-                open_pass.ensureEncoder();
-                const saved_rec = open_pass.rec;
-                open_pass.rec = null;
-                open_pass.pipeline(rs.fence_wait);
-                open_pass.buffer(rs.rdma_done_buf, 0, 0);
-                open_pass.constant(@as(u32, @truncate(self.pass_wait_rdma)), 1);
-                open_pass.dispatch(.{ .x = 1 }, .{ .x = 1 });
-                open_pass.memoryBarrier();
-                open_pass.rec = saved_rec;
-                waited_rdma = true;
+                // Sequences at or below `epochBase()` finished before the quiesced epoch rollover,
+                // so their writes are already visible on GPU without encoding a stale fence_wait.
+                if (self.pass_wait_rdma > rs.epochBase()) {
+                    open_pass.ensureEncoder();
+                    const saved_rec = open_pass.rec;
+                    open_pass.rec = null;
+                    open_pass.pipeline(rs.fence_wait);
+                    open_pass.buffer(rs.rdma_done_buf, 0, 0);
+                    open_pass.constant(rs.fenceToken(self.pass_wait_rdma), 1);
+                    open_pass.dispatch(.{ .x = 1 }, .{ .x = 1 });
+                    open_pass.memoryBarrier();
+                    open_pass.rec = saved_rec;
+                    waited_rdma = true;
+                }
             }
             self.gpu_waited_rdma = self.pass_wait_rdma;
             if (self.gpu_waited_rdma >= self.rdma_pending_src_rdma_seq) self.rdma_pending_src_rdma_seq = 0;
@@ -138,7 +159,7 @@ pub const RdmaState = struct {
         }
         open_pass.pipeline(rs.fence_update);
         open_pass.buffer(rs.gpu_done_buf, 0, 0);
-        open_pass.constant(@as(u32, @truncate(rdma_sig)), 1);
+        open_pass.constant(rs.fenceToken(rdma_sig), 1);
         open_pass.dispatch(.{ .x = 1 }, .{ .x = 1 });
     }
 };
@@ -1128,9 +1149,10 @@ pub const Scheduler = struct {
         // A failed pass ends the rest for the caller, not for the GPU: the passes behind it run on, and each still binds
         // its buffers until it ends.
         if (failed != null) {
-            if (env.rdma_cfg) |rs| if (self.rdma.rdma_seq_submitted > 0) {
-                rs.gpu_done_ptr.store(@truncate(self.rdma.rdma_seq_submitted), .release);
-                rs.rdma_done_ptr.store(@truncate(self.rdma.rdma_seq_submitted), .release);
+            if (env.rdma_cfg) |rs| if (self.rdma.rdma_seq_submitted > rs.epochBase()) {
+                const tok = rs.fenceToken(self.rdma.rdma_seq_submitted);
+                rs.gpu_done_ptr.store(tok, .release);
+                rs.rdma_done_ptr.store(tok, .release);
             };
             for (self.flying.items) |f| f.cmd.waitDone();
             if (env.rdma_cfg) |rs| if (self.rdma.rdma_seq_submitted > 0) {

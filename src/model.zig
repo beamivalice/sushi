@@ -1043,20 +1043,67 @@ pub const ModelConfig = struct {
             self.num_experts_per_tok > 0 and self.hidden_size > 0 and self.moe_intermediate_size > 0;
     }
 
-    pub fn tpSlicePlan(self: *const ModelConfig) ?@import("tp/slice_plan.zig").SlicePlan {
-        if (comptime !@hasField(arch_config.Tag, "dsv41")) return null;
-        const d = self.dsv41 orelse return null;
+    pub fn tpSlicePlan(self: *const ModelConfig) !?@import("tp/slice_plan.zig").SlicePlan {
         const tp_slice = @import("tp/slice_plan.zig");
-        const rs = tp_slice.resolveRankSize(self.tp_rank, self.tp_size, self.ibv_devices);
+        const rs = try tp_slice.resolveRankSize(self.tp_rank, self.tp_size, self.ibv_devices);
         if (rs.size <= 1) return null;
-        return tp_slice.SlicePlan.initWithVocab(rs.rank, rs.size, d.o_groups, d.moe_inter, d.vocab) catch null;
+        if (comptime !@hasField(arch_config.Tag, "dsv41")) return error.SushiTpUnsupportedArch;
+        const d = self.dsv41 orelse return error.SushiTpUnsupportedArch;
+        return try tp_slice.SlicePlan.initWithVocab(rs.rank, rs.size, d.o_groups, d.moe_inter, d.vocab);
+    }
+
+    /// 128-bit digest of model architecture, quantization, and TP-relevant serving options exchanged
+    /// in the TP startup handshake so mismatched checkpoints or flags fail loudly at connect time.
+    pub fn tpConfigDigest(self: *const ModelConfig) [16]u8 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update("sushi-tp-cfg-v1:");
+        h.update(self.model_type);
+        h.update(&.{0});
+        const fields = [_]u64{
+            self.num_hidden_layers,
+            self.hidden_size,
+            self.head_dim,
+            self.num_attention_heads,
+            self.num_key_value_heads,
+            self.vocab_size,
+            self.moe_intermediate_size,
+            self.num_experts,
+            self.num_experts_per_tok,
+            self.quant_bits,
+            @intFromEnum(self.expert_layout),
+            @intFromEnum(self.expert_tile_order),
+            self.drop_expert,
+            @intFromBool(self.keeps_tower),
+            @intFromBool(self.drafterOn()),
+        };
+        for (fields) |v| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, v)));
+        if (comptime @hasField(arch_config.Tag, "dsv41")) {
+            if (self.dsv41) |d| {
+                const df = [_]u64{
+                    d.layers,
+                    d.dim,
+                    d.heads,
+                    d.o_groups,
+                    d.moe_inter,
+                    d.experts,
+                    d.top_k,
+                    d.vocab,
+                    d.dspark.block,
+                    d.dspark.n_targets,
+                };
+                for (df) |v| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, v)));
+            }
+        }
+        var full: [32]u8 = undefined;
+        h.final(&full);
+        return full[0..16].*;
     }
 
     /// The routed-expert geometry every streamed store, cache and bill reads.
     pub fn expertGeometry(self: *const ModelConfig) expert_quant.Geometry {
         var inter = self.moe_intermediate_size;
         var tp_moe: ?expert_quant.TpMoeSlice = null;
-        if (self.tpSlicePlan()) |pl| {
+        if (self.tpSlicePlan() catch null) |pl| {
             if (pl.moeRange()) |mr| {
                 inter = (mr.hi - mr.lo) * 128;
                 tp_moe = .{ .lo = mr.lo, .hi = mr.hi, .grains = pl.moe_grains };
