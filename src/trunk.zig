@@ -57,8 +57,8 @@ pub const MoeDecodeDispatchArm = moe_gqmv.MoeDecodeDispatchArm;
 pub const MoeLayerWeights = layer_weights.MoeLayerWeights;
 pub const MoeMlpWeights = layer_weights.MoeMlpWeights;
 pub const PersistentSsmGroup = ssm_cache.PersistentSsmGroup;
-pub const QsaHeadMark = ssm_cache.QsaHeadMark;
-pub const QsaHeadMarkSet = ssm_cache.QsaHeadMarkSet;
+pub const QsaHeadMark = prefix_arch.aux.QsaHeadMark;
+pub const QsaHeadMarkSet = prefix_arch.aux.QsaHeadMarkSet;
 pub const nextSsmMemberGen = ssm_cache.nextSsmMemberGen;
 pub const ssmDetachFromGroup = ssm_cache.ssmDetachFromGroup;
 pub const PACKED_KV_SLICE_MAX = attn_kernels.PACKED_KV_SLICE_MAX;
@@ -66,8 +66,8 @@ pub const QSA_ATTN_BK = attn_kernels.QSA_ATTN_BK;
 pub const PREFILL_DQ_GEMM_MIN_M = verify_moe.PREFILL_DQ_GEMM_MIN_M;
 pub const PleWeights = layer_weights.PleWeights;
 pub const ProfClock = forward_diag.ProfClock;
-pub const QSA_MAX_COMPRESS_RATIO = ssm_cache.QSA_MAX_COMPRESS_RATIO;
-pub const QSA_RING_ROWS = ssm_cache.QSA_RING_ROWS;
+pub const QSA_MAX_COMPRESS_RATIO = prefix_arch.aux.QSA_MAX_COMPRESS_RATIO;
+pub const QSA_RING_ROWS = prefix_arch.aux.QSA_RING_ROWS;
 pub const PLE_PREV_MAX = ssm_cache.PLE_PREV_MAX;
 pub const QSA_SCORE_KERNEL_HEADER = attn_kernels.QSA_SCORE_KERNEL_HEADER;
 pub const QsaAttnCfgKey = attn_kernels.QsaAttnCfgKey;
@@ -90,11 +90,15 @@ pub const appendHybridMlpWeights = layer_weights.appendHybridMlpWeights;
 pub const appendLinearAttnWeights = layer_weights.appendLinearAttnWeights;
 pub const appendStructArrays = layer_weights.appendStructArrays;
 pub const arrayBytes = ssm_cache.arrayBytes;
-pub const capBufAppend = ssm_cache.capBufAppend;
+pub const capBufAppend = prefix_arch.aux.capBufAppend;
 pub const capturePrefillHidden = ssm_cache.capturePrefillHidden;
 pub const capturePrefillHiddenLast = ssm_cache.capturePrefillHiddenLast;
-pub const captureSsmCheckpoint = ssm_cache.captureSsmCheckpoint;
-pub const handOverSsmCheckpoint = ssm_cache.handOverSsmCheckpoint;
+pub fn captureSsmCheckpoint(allocator: std.mem.Allocator, ssm_entries: []const SSMCacheEntry, pos: usize, s: mlx.mlx_stream) !SSMCheckpoint {
+    return ssm_cache.captureSsmCheckpointWith(allocator, ssm_entries, pos, s, prefix_arch.aux.ssm_hooks);
+}
+pub fn handOverSsmCheckpoint(allocator: std.mem.Allocator, ssm_entries: []SSMCacheEntry, pos: usize, s: mlx.mlx_stream) !SSMCheckpoint {
+    return ssm_cache.handOverSsmCheckpointWith(allocator, ssm_entries, pos, s, prefix_arch.aux.ssm_hooks);
+}
 pub const attn256Base16Aligned = attn_kernels.attn256Base16Aligned;
 pub const bf16Scalar = mlx_util.bf16Scalar;
 
@@ -145,8 +149,10 @@ pub const qsaProbeCorruptFirst = nax_gate.qsaProbeCorruptFirst;
 pub const qsaProbeLcgBf16 = nax_gate.qsaProbeLcgBf16;
 pub const qsaProbeMaxAbsDiff = nax_gate.qsaProbeMaxAbsDiff;
 pub const resetKVEntry = kv_cache.resetKVEntry;
-pub const restoreSsmCheckpoint = ssm_cache.restoreSsmCheckpoint;
-pub const seedCapBuf = ssm_cache.seedCapBuf;
+pub fn restoreSsmCheckpoint(ssm_entries: []SSMCacheEntry, cp: *const SSMCheckpoint, s: mlx.mlx_stream) !void {
+    return ssm_cache.restoreSsmCheckpointWith(ssm_entries, cp, s, prefix_arch.aux.ssm_hooks);
+}
+pub const seedCapBuf = prefix_arch.aux.seedCapBuf;
 pub const shareSsmCheckpoint = ssm_cache.shareSsmCheckpoint;
 pub const sliceAttentionSeq = mlx_util.sliceAttentionSeq;
 pub const scalarOf = mlx_util.scalarOf;
@@ -158,7 +164,9 @@ pub const spanPreservingDropIndex = ssm_cache.spanPreservingDropIndex;
 pub const splitSpecCaptures = ssm_cache.splitSpecCaptures;
 pub const ssmCheckpointBytes = ssm_cache.ssmCheckpointBytes;
 pub const ssmCheckpointDropIndex = ssm_cache.ssmCheckpointDropIndex;
-pub const ssmEntryBytes = ssm_cache.ssmEntryBytes;
+pub fn ssmEntryBytes(e: *const SSMCacheEntry) u64 {
+    return ssm_cache.ssmEntryBytesWith(e, prefix_arch.aux.ssm_hooks);
+}
 pub const ssmEvalHandles = ssm_cache.ssmEvalHandles;
 pub const ssmFreeMergedLayer = ssm_cache.ssmFreeMergedLayer;
 pub const splitKAttnDispatch = attn_kernels.splitKAttnDispatch;
@@ -166,15 +174,21 @@ pub const ssmFreeSpecCapture = ssm_cache.ssmFreeSpecCapture;
 pub const ssmHasSpecCapture = ssm_cache.ssmHasSpecCapture;
 pub const ssmLiveAux = ssm_cache.ssmLiveAux;
 pub const ssmMaterializeLive = ssm_cache.ssmMaterializeLive;
-pub const ssmRestore = ssm_cache.ssmRestore;
-pub const ssmRollbackFromCapture = ssm_cache.ssmRollbackFromCapture;
+pub fn ssmRestore(dst: *SSMCacheEntry, snap: *const SSMCacheEntrySnapshot, s: mlx.mlx_stream) !void {
+    return ssm_cache.ssmRestoreWith(dst, snap, s, prefix_arch.aux.ssm_hooks);
+}
+pub fn ssmRollbackFromCapture(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.mlx_stream) !void {
+    return ssm_cache.ssmRollbackFromCaptureWith(entry, accepted, verify_len, s, prefix_arch.aux.ssm_hooks);
+}
 pub const ssmRowView = ssm_cache.ssmRowView;
-pub const ssmSnapshot = ssm_cache.ssmSnapshot;
+pub fn ssmSnapshot(src: *const SSMCacheEntry, s: mlx.mlx_stream) SSMCacheEntrySnapshot {
+    return ssm_cache.ssmSnapshotWith(src, s, prefix_arch.aux.ssm_hooks);
+}
 pub const ssmSnapshotDeinit = ssm_cache.ssmSnapshotDeinit;
 pub const ssmUnbindAll = ssm_cache.ssmUnbindAll;
 pub const ssmUnbindEntries = ssm_cache.ssmUnbindEntries;
-pub const truncatePooled = ssm_cache.truncatePooled;
-pub const keptPooledBlocks = ssm_cache.keptPooledBlocks;
+pub const truncatePooled = prefix_arch.aux.truncatePooled;
+pub const keptPooledBlocks = prefix_arch.aux.keptPooledBlocks;
 pub const verifyQmmNaxAvailable = nax_gate.verifyQmmNaxAvailable;
 pub const verifyQmmEnabled = verify_qmm.verifyQmmEnabled;
 pub const vqmmLaneFor = verify_qmm.vqmmLaneFor;

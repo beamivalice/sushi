@@ -7,7 +7,7 @@ const encode_media = plan.encode_media;
 const matmul = @import("../tensor/matmul.zig");
 const qwen_vision = @import("qwen_vision.zig");
 const QwenVision = qwen_vision.QwenVision;
-const Plans = @import("qwen4_plan.zig").Plans;
+const Plans = @import("qwen4_plan_exec.zig").Plans;
 const Arr = mlx.mlx_array;
 
 pub const Grid = encode_media.Grid;

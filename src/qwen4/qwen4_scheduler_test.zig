@@ -433,8 +433,7 @@ test "handoffHistory settles the MLX error latch and leaves no partial QSA banks
             .initialized = true,
             .qsa_ratio = 4,
             .qsa_hist_rows = 16,
-            .qsa_key_rows = 0,
-            .qsa_pooled_blocks = 4,
+            .aux_ext = qsa_state.qsaAccelSlot(.{ .key_rows = 0, .pooled_blocks = 4 }),
         };
         e.qsa_pooled = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_zeros(&e.qsa_pooled, &[_]c_int{ 1, 4, hd }, 3, .bfloat16, s));

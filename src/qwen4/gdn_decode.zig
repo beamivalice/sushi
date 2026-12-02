@@ -13,6 +13,7 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const log = @import("../log.zig");
 const trunk_mod = @import("../trunk.zig");
+const ssm_cache = @import("../ssm_cache.zig");
 const testing = std.testing;
 const qwen4_test_support = @import("qwen4_test_support.zig");
 const logicalSsmCapture = qwen4_test_support.logicalSsmCapture;
@@ -778,6 +779,35 @@ pub fn replayState(rep: Replay, conv_input: mlx.mlx_array, rows: c_int, s: mlx.m
     const state = r.ssm_state;
     r.ssm_state = .{ .ctx = null };
     return state;
+}
+
+pub const replay_vtable: ssm_cache.ReplayVTable = .{
+    .held = struct {
+        fn f(raw: *const anyopaque) bool {
+            const rep: *const Replay = @ptrCast(@alignCast(raw));
+            return rep.held();
+        }
+    }.f,
+    .deinit = struct {
+        fn f(raw: *anyopaque) void {
+            const rep: *Replay = @ptrCast(@alignCast(raw));
+            rep.deinit();
+        }
+    }.f,
+    .replay_state = struct {
+        fn f(raw: *const anyopaque, conv_input: mlx.mlx_array, rows: c_int, s: mlx.mlx_stream) anyerror!mlx.mlx_array {
+            const rep: *const Replay = @ptrCast(@alignCast(raw));
+            return replayState(rep.*, conv_input, rows, s);
+        }
+    }.f,
+};
+
+pub fn replaySlot(slot: *ssm_cache.ReplaySlot) *Replay {
+    return slot.init(Replay, &replay_vtable);
+}
+
+pub fn replayConst(slot: *const ssm_cache.ReplaySlot) ?*const Replay {
+    return slot.getConst(Replay, &replay_vtable);
 }
 
 pub const Fold = struct {

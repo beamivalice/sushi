@@ -8,7 +8,6 @@ const test_note = @import("../test_note.zig");
 const mlx = @import("../mlx.zig");
 const kv_quant = @import("../kv_quant.zig");
 const trunk_mod = @import("../trunk.zig");
-const qwen4_qsa = @import("qwen4_qsa.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const model = @import("../model.zig");
 const KVCache = trunk_mod.KVCache;
@@ -1529,7 +1528,7 @@ test "DiskTier: v8 persists the head's checkpoint leftovers; a sidecar without t
     defer trunk_mod.ssmSnapshotDeinit(&head_snap);
 
     // Two trunk checkpoint positions, both mid-block.
-    var marks: qwen4_qsa.QsaHeadMarkSet = .{};
+    var marks: qwen4_qsa_state.QsaHeadMarkSet = .{};
     defer marks.deinit();
     marks.put(26, try filledArray(&[_]c_int{ 1, 2, 8 }, 7.5, s));
     marks.put(46, try filledArray(&[_]c_int{ 1, 2, 8 }, -3.25, s));

@@ -2454,7 +2454,7 @@ test "qwen vision: qwen4_encode_plan.run acquires the wide-arena tail lease when
     defer @import("../test_support.zig").restoreEngine(was_enabled);
     const core = @import("../tensor/core.zig");
     const encode_plan = @import("qwen4_encode_plan.zig");
-    const qwen4_plan = @import("qwen4_plan.zig");
+    const qwen4_plan = @import("qwen4_plan_exec.zig");
     const expert_stream = @import("../expert_stream.zig");
 
     var we = try tinyTowerOnEngine();

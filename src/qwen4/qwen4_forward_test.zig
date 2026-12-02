@@ -2524,7 +2524,7 @@ test "qwen4AttnProjected: shares INT8 activation across Q/K/V/idx_qk and gates o
         kv.bound(test_request_end);
         var seq_off: usize = 0;
         var ctx: ForwardCtx = .{ .cache = &kv, .moe_seq_offset = &seq_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
-        var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .qsa_end_rows = test_request_end };
+        var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .aux_ext = qwen4_qsa_state.qsaAccelSlot(.{ .end_rows = test_request_end }) };
         defer ssmFreeQsaState(&entry);
         const x_in = try rig.weight(r, &.{ 1, @intCast(affine_int8.MIN_M), 128 });
         const eng_before = affine_int8.engaged;
@@ -2566,7 +2566,7 @@ test "qwen4AttnProjected: shares INT8 activation across Q/K/V/idx_qk and gates o
         kv.bound(test_request_end);
         var seq_off: usize = 0;
         var ctx: ForwardCtx = .{ .cache = &kv, .moe_seq_offset = &seq_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
-        var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .qsa_end_rows = test_request_end };
+        var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .aux_ext = qwen4_qsa_state.qsaAccelSlot(.{ .end_rows = test_request_end }) };
         defer ssmFreeQsaState(&entry);
         const x_in = try rig.weight(r, &.{ 1, @intCast(affine_int8.MIN_M), 128 });
         const eng_before = affine_int8.engaged;
@@ -3136,7 +3136,7 @@ test "qwen4 prefill producer -> int8 fusion: end-to-end parity across affine, fp
             .mixer = try makeHc(&owned, r, &xfm.config, s, false),
             .owned = &.{},
             .cache = mtp_cache,
-            .entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_end_rows = test_request_end },
+            .entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .aux_ext = qwen4_qsa_state.qsaAccelSlot(.{ .end_rows = test_request_end }) },
         };
         defer {
             const m = &xfm.arch_state.qwen4.mtp.?;

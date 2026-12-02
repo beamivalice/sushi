@@ -1,19 +1,28 @@
-//! Rule `qwen4-forward-leaf-import`: enforces the strict acyclic downward DAG among the extracted
-//! `src/qwen4/` forward leaf modules and guards decoupled Qwen4 low-level leaves against upward
-//! imports back into `src/qwen4/qwen4_forward.zig` or cross-architecture imports:
+//! Rule `qwen4-forward-leaf-import`: enforces strict acyclic layering across:
 //!
-//!   Tier 0 (pure leaves; ZERO sibling `src/qwen4/*.zig` imports):
-//!     - `src/qwen4/qwen4_common.zig`
-//!     - `src/qwen4/qwen4_attn_kernels.zig`
-//!   Tier 1 (disjoint forward leaves; strictly downward to Tier 0 + listed Qwen4 subsystems):
-//!     - `src/qwen4/qwen4_attn.zig` -> Tier 0 + `qwen4_{gdn,qsa,qsa_attn,qsa_gather}.zig`
-//!     - `src/qwen4/qwen4_moe.zig`  -> `qwen4_common.zig` + `qwen4_hc.zig` (disjoint from `qwen4_attn`)
-//!   Tier 2 (MTP head & draft rerank leaf; never imports `qwen4_forward.zig` or upper seams):
-//!     - `src/qwen4/qwen4_mtp.zig`  -> Tier 0-1 (`qwen4_common`, `qwen4_attn`, `qwen4_moe`) +
-//!                                     `qwen4_{hc,qsa_state,store,plan}.zig`
-//!   Decoupled Qwen4 low-level leaves (never import `qwen4_forward.zig`, `qwen4_attn.zig`, `qwen4_moe.zig`,
-//!   or cross-arch folders; all except `qwen4_qsa_state.zig` tests also never import `qwen4_mtp.zig`):
-//!     - `qwen4_{exp,gdn,hc,qsa,qsa_attn,qsa_gather,qsa_state,store,bill}.zig`, `metallib.zig`
+//!   1. Shared SSM cache leaf (`src/ssm_cache.zig`):
+//!      - Zero QSA, arch, trunk, cache, test_support, or bill imports; allows only pure utility leaves
+//!        (`mlx.zig`, `mlx_util.zig`, `tensor/plan/fixed_ring.zig`, `prefix_policy.zig`).
+//!
+//!   2. 4-tier QSA DAG (`src/qwen4/qwen4_qsa*.zig`):
+//!      - Tier 0 (`qwen4_qsa_state.zig`):  ZERO sibling `src/qwen4/*.zig` imports.
+//!      - Tier 1a (`qwen4_qsa_select.zig`): inside `src/qwen4/`, ONLY `qwen4_qsa_state.zig`.
+//!      - Tier 1b (`qwen4_qsa_gather.zig`): inside `src/qwen4/`, ONLY `qwen4_qsa_state.zig` (disjoint from `qwen4_qsa_select`).
+//!      - Tier 2 (`qwen4_qsa_attn.zig`):   inside `src/qwen4/`, ONLY Tiers 0-1 + `qwen4_common.zig`, `qwen4_attn_kernels.zig`.
+//!      - Tier 3 (`qwen4_qsa.zig`):        inside `src/qwen4/`, ONLY Tiers 0-2 + `qwen4_common.zig`.
+//!
+//!   3. Forward / plan / MTP acyclic DAG (`src/qwen4/`):
+//!      - Tier 0 (`qwen4_common.zig`, `qwen4_attn_kernels.zig`): ZERO sibling `src/qwen4/*.zig` imports.
+//!      - Plan exec leaf (`qwen4_plan_exec.zig`): inside `src/qwen4/`, ONLY `qwen4_common.zig`.
+//!      - Tier 1 (`qwen4_attn.zig`, `qwen4_moe.zig`): disjoint forward leaves, strictly downward.
+//!      - Tier 2 (`qwen4_mtp.zig`): strictly downward to `qwen4_{common,attn,moe,hc,qsa_state,store,plan_exec}.zig`
+//!        (NEVER `qwen4_forward.zig` or `qwen4_plan.zig`).
+//!      - Forward & plan-exec consumers (`qwen4_forward.zig`, `qwen4_sample_plan.zig`, `qwen4_encode_plan.zig`,
+//!        `qwen4_state.zig`, `qwen4_drafter.zig`, `qwen_vision.zig`): NEVER import `qwen4_plan.zig`
+//!        (top-level or fn-body), preventing any `qwen4_forward <-> qwen4_plan` cycle.
+//!      - Decoupled Qwen4 low-level leaves (`qwen4_{exp,gdn,hc,store,bill}.zig`, `metallib.zig`):
+//!        NEVER import `qwen4_forward.zig`, `qwen4_plan.zig`, `qwen4_state.zig`, `qwen4_attn.zig`, `qwen4_moe.zig`,
+//!        `qwen4_mtp.zig`, or foreign architecture modules.
 //!
 //! Checked across top-level imports, function bodies, and test blocks.
 const std = @import("std");
@@ -21,36 +30,88 @@ const Ast = std.zig.Ast;
 const rule = @import("rule.zig");
 
 pub const name = "qwen4-forward-leaf-import";
-pub const reason = "extracted qwen4 forward leaves obey a strict acyclic downward DAG and never @import qwen4_forward.zig, upper seams, or other architecture modules";
+pub const reason = "ssm_cache, qwen4_qsa*, qwen4_plan_exec, qwen4_forward, and extracted qwen4 forward leaves obey strict acyclic layering";
 
 const Role = enum {
+    ssm_cache,
     common,
     attn_kernels,
+    qsa_state,
+    qsa_select,
+    qsa_gather,
+    qsa_attn,
+    qsa,
+    plan_exec,
     attn,
     moe,
     mtp,
+    forward_no_plan,
+    vision_no_plan,
     decoupled_low,
-    qsa_state,
 };
 
 fn roleOf(file: []const u8) ?Role {
+    if (std.mem.eql(u8, file, "src/ssm_cache.zig")) return .ssm_cache;
     if (std.mem.eql(u8, file, "src/qwen4/qwen4_common.zig")) return .common;
     if (std.mem.eql(u8, file, "src/qwen4/qwen4_attn_kernels.zig")) return .attn_kernels;
+    if (std.mem.eql(u8, file, "src/qwen4/qwen4_qsa_state.zig")) return .qsa_state;
+    if (std.mem.eql(u8, file, "src/qwen4/qwen4_qsa_select.zig")) return .qsa_select;
+    if (std.mem.eql(u8, file, "src/qwen4/qwen4_qsa_gather.zig")) return .qsa_gather;
+    if (std.mem.eql(u8, file, "src/qwen4/qwen4_qsa_attn.zig")) return .qsa_attn;
+    if (std.mem.eql(u8, file, "src/qwen4/qwen4_qsa.zig")) return .qsa;
+    if (std.mem.eql(u8, file, "src/qwen4/qwen4_plan_exec.zig")) return .plan_exec;
     if (std.mem.eql(u8, file, "src/qwen4/qwen4_attn.zig")) return .attn;
     if (std.mem.eql(u8, file, "src/qwen4/qwen4_moe.zig")) return .moe;
     if (std.mem.eql(u8, file, "src/qwen4/qwen4_mtp.zig")) return .mtp;
-    if (std.mem.eql(u8, file, "src/qwen4/qwen4_qsa_state.zig")) return .qsa_state;
+    if (contains(&forward_no_plan_files, file)) return .forward_no_plan;
+    if (std.mem.eql(u8, file, "src/qwen4/qwen_vision.zig")) return .vision_no_plan;
     if (contains(&decoupled_low_leaves, file)) return .decoupled_low;
     return null;
 }
+
+const allowed_ssm_cache = [_][]const u8{
+    "src/mlx.zig",
+    "src/mlx_util.zig",
+    "src/tensor/plan/fixed_ring.zig",
+    "src/prefix_policy.zig",
+};
+
+const allowed_qsa_tier1 = [_][]const u8{
+    "src/qwen4/qwen4_qsa_state.zig",
+};
+
+const allowed_qsa_attn_qwen4 = [_][]const u8{
+    "src/qwen4/qwen4_qsa_state.zig",
+    "src/qwen4/qwen4_qsa_select.zig",
+    "src/qwen4/qwen4_qsa_gather.zig",
+    "src/qwen4/qwen4_common.zig",
+    "src/qwen4/qwen4_attn_kernels.zig",
+};
+
+const allowed_qsa_qwen4 = [_][]const u8{
+    "src/qwen4/qwen4_qsa_state.zig",
+    "src/qwen4/qwen4_qsa_select.zig",
+    "src/qwen4/qwen4_qsa_gather.zig",
+    "src/qwen4/qwen4_qsa_attn.zig",
+    "src/qwen4/qwen4_common.zig",
+};
+
+const allowed_plan_exec_qwen4 = [_][]const u8{
+    "src/qwen4/qwen4_common.zig",
+};
+
+const forward_no_plan_files = [_][]const u8{
+    "src/qwen4/qwen4_forward.zig",
+    "src/qwen4/qwen4_sample_plan.zig",
+    "src/qwen4/qwen4_encode_plan.zig",
+    "src/qwen4/qwen4_state.zig",
+    "src/qwen4/qwen4_drafter.zig",
+};
 
 const decoupled_low_leaves = [_][]const u8{
     "src/qwen4/qwen4_exp.zig",
     "src/qwen4/qwen4_gdn.zig",
     "src/qwen4/qwen4_hc.zig",
-    "src/qwen4/qwen4_qsa.zig",
-    "src/qwen4/qwen4_qsa_attn.zig",
-    "src/qwen4/qwen4_qsa_gather.zig",
     "src/qwen4/qwen4_store.zig",
     "src/qwen4/qwen4_bill.zig",
     "src/qwen4/metallib.zig",
@@ -77,7 +138,7 @@ const allowed_mtp_qwen4 = [_][]const u8{
     "src/qwen4/qwen4_hc.zig",
     "src/qwen4/qwen4_qsa_state.zig",
     "src/qwen4/qwen4_store.zig",
-    "src/qwen4/qwen4_plan.zig",
+    "src/qwen4/qwen4_plan_exec.zig",
 };
 
 const forbidden_upper_shared = [_][]const u8{
@@ -87,15 +148,11 @@ const forbidden_upper_shared = [_][]const u8{
 
 const forbidden_upward_qwen4_low = [_][]const u8{
     "src/qwen4/qwen4_forward.zig",
+    "src/qwen4/qwen4_plan.zig",
+    "src/qwen4/qwen4_state.zig",
     "src/qwen4/qwen4_attn.zig",
     "src/qwen4/qwen4_moe.zig",
     "src/qwen4/qwen4_mtp.zig",
-};
-
-const forbidden_upward_qsa_state = [_][]const u8{
-    "src/qwen4/qwen4_forward.zig",
-    "src/qwen4/qwen4_attn.zig",
-    "src/qwen4/qwen4_moe.zig",
 };
 
 /// Non-architecture shared subdirectories under `src/`. Any other `src/<subdir>/...` besides `qwen4`
@@ -152,16 +209,26 @@ fn isForbiddenImport(arena: std.mem.Allocator, role: Role, self_file: []const u8
     if (!std.mem.endsWith(u8, target, ".zig")) return false;
     const resolved = try std.fs.path.resolvePosix(arena, &.{ dir, target });
     if (std.mem.eql(u8, resolved, self_file)) return false;
+
+    if (role == .ssm_cache) {
+        return !contains(&allowed_ssm_cache, resolved);
+    }
+
     if (isOtherArchPath(resolved)) return true;
-    if (contains(&forbidden_upper_shared, resolved)) return true;
+    if (role != .vision_no_plan and contains(&forbidden_upper_shared, resolved)) return true;
 
     const in_qwen4 = std.mem.startsWith(u8, resolved, "src/qwen4/");
     return switch (role) {
-        .common, .attn_kernels => in_qwen4,
+        .ssm_cache => unreachable,
+        .common, .attn_kernels, .qsa_state => in_qwen4,
+        .qsa_select, .qsa_gather => in_qwen4 and !contains(&allowed_qsa_tier1, resolved),
+        .qsa_attn => in_qwen4 and !contains(&allowed_qsa_attn_qwen4, resolved),
+        .qsa => in_qwen4 and !contains(&allowed_qsa_qwen4, resolved),
+        .plan_exec => in_qwen4 and !contains(&allowed_plan_exec_qwen4, resolved),
         .attn => in_qwen4 and !contains(&allowed_attn_qwen4, resolved),
         .moe => in_qwen4 and !contains(&allowed_moe_qwen4, resolved),
         .mtp => in_qwen4 and !contains(&allowed_mtp_qwen4, resolved),
+        .forward_no_plan, .vision_no_plan => std.mem.eql(u8, resolved, "src/qwen4/qwen4_plan.zig"),
         .decoupled_low => contains(&forbidden_upward_qwen4_low, resolved),
-        .qsa_state => contains(&forbidden_upward_qsa_state, resolved),
     };
 }

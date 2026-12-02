@@ -194,8 +194,9 @@ pub fn greedyRows(a: std.mem.Allocator, xfm: *Trunk, prompts: []const []const u3
 fn lastArgmax(xfm: *Trunk, logits: mlx.mlx_array) !u32 {
     const s = xfm.s;
     const shape = mlx.getShape(logits);
-    var ex = try @import("qwen4_plan.zig").beginExec(xfm, false);
-    errdefer @import("qwen4_plan.zig").abortExec(&ex);
+    const qwen4_plan_exec = @import("qwen4_plan_exec.zig");
+    var ex = try qwen4_plan_exec.beginExec(xfm, false);
+    errdefer qwen4_plan_exec.abortExec(&ex);
     const tok: u32 = blk: {
         var flat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(flat);
@@ -207,7 +208,7 @@ fn lastArgmax(xfm: *Trunk, logits: mlx.mlx_array) !u32 {
         const ids = mlx.mlx_array_data_uint32(am) orelse return error.NoArgmax;
         break :blk ids[mlx.mlx_array_size(am) - 1];
     };
-    try @import("qwen4_plan.zig").endExec(&ex);
+    try qwen4_plan_exec.endExec(&ex);
     return tok;
 }
 

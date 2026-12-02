@@ -21,7 +21,7 @@ const qwen4_config = @import("qwen4_config.zig");
 const qwen4_gdn = @import("qwen4_gdn.zig");
 const qwen4_hc = @import("qwen4_hc.zig");
 const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
-const qwen4_plan = @import("qwen4_plan.zig");
+const qwen4_plan = @import("qwen4_plan_exec.zig");
 const qwen4_store = @import("qwen4_store.zig");
 
 const Trunk = trunk_mod.Trunk;

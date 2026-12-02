@@ -528,17 +528,45 @@ pub fn adoptSpecHead(xfm: *trunk.Trunk, plan: pc.SpecAdopt, snap: *const pc.Dfla
 
 /// SSM entry accelerators (the QSA history buffers, the GDN replay) belong to the arch that carries that state.
 pub const aux = firstWith("aux") orelse struct {
-    pub const Replay = struct {
-        pub fn held(_: Replay) bool {
-            return false;
-        }
-        pub fn deinit(_: *Replay) void {}
+    const mlx_pages = @import("../mlx_pages.zig");
+    pub const QSA_RING_ROWS: c_int = 32;
+    pub const QSA_MAX_COMPRESS_RATIO: c_int = 8;
+    pub const QSA_HEAD_MARKS_MAX: usize = 0;
+    pub const QsaHeadMark = struct {
+        pos: c_int = 0,
+        rows: mlx.mlx_array = .{ .ctx = null },
     };
-    pub fn replayState(_: Replay, _: mlx.mlx_array, _: c_int, _: mlx.mlx_stream) !mlx.mlx_array {
-        return .{ .ctx = null };
+    pub const QsaHeadMarkSet = struct {
+        pub fn slice(_: *const @This()) []const QsaHeadMark {
+            return &.{};
+        }
+        pub fn share(_: []const QsaHeadMark) @This() {
+            return .{};
+        }
+        pub fn deinit(_: *@This()) void {}
+        pub fn bytes(_: *const @This()) u64 {
+            return 0;
+        }
+        pub fn put(_: *@This(), _: c_int, rows: mlx.mlx_array) void {
+            if (rows.ctx != null) _ = mlx.mlx_array_free(rows);
+        }
+    };
+    pub const ssm_hooks: ?*const ssm_cache.AuxHooks = null;
+    pub const VerifyQsaSaved = struct {};
+    pub fn verifyQsaCapture(_: *const ssm_cache.SSMCacheEntry, _: *ssm_cache.SSMCacheEntrySnapshot) VerifyQsaSaved {
+        return .{};
     }
-    pub fn noteHistorySeed() void {}
-    pub fn noteCapBufAlloc() void {}
+    pub fn verifyQsaRestore(_: *ssm_cache.SSMCacheEntry, _: *VerifyQsaSaved, _: mlx.mlx_stream) void {}
+    pub fn verifyQsaDeinit(_: *VerifyQsaSaved) void {}
+    pub fn clearQsaReservation(_: *ssm_cache.SSMCacheEntry) void {}
+    pub fn keptPooledBlocks(keep_rows: c_int, ratio: c_int) c_int {
+        return @divTrunc(keep_rows, ratio);
+    }
+    pub fn truncatePooled(_: *mlx.mlx_array, _: c_int, _: c_int, _: mlx.mlx_stream, _: bool) !void {}
+    pub fn seedCapBuf(_: mlx.mlx_stream, _: mlx.mlx_array, _: usize, _: usize) !mlx_pages.InPlace {
+        return .none;
+    }
+    pub fn capBufAppend(_: mlx.mlx_stream, _: *mlx_pages.InPlace, _: *mlx.mlx_array, _: *c_int, _: mlx.mlx_array, _: usize, _: trunk.Hold, _: usize) !void {}
     pub fn qsaHistoryRows(_: *const ssm_cache.SSMCacheEntry) c_int {
         return 0;
     }

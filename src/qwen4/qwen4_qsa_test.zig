@@ -1,0 +1,1319 @@
+//! Cross-tier QSA integration tests (kept outside the 4-tier QSA DAG so lower tiers stay
+//! strictly acyclic with zero upward imports).
+
+const std = @import("std");
+const testing = std.testing;
+const trunk_mod = @import("../trunk.zig");
+const mlx = @import("../mlx.zig");
+const mlx_pages = @import("../mlx_pages.zig");
+const attn_kernels = @import("../attn_kernels.zig");
+const kv_quant = @import("../kv_quant.zig");
+const test_support = @import("../test_support.zig");
+const qwen4_common = @import("qwen4_common.zig");
+const qwen4_exp = @import("qwen4_exp.zig");
+const qwen4_mtp = @import("qwen4_mtp.zig");
+const qwen4_store = @import("qwen4_store.zig");
+const qwen4_test_support = @import("qwen4_test_support.zig");
+const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
+const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
+const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
+const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
+const qwen4_qsa = @import("qwen4_qsa.zig");
+
+const Trunk = trunk_mod.Trunk;
+const ForwardCtx = trunk_mod.ForwardCtx;
+const FullAttnWeights = trunk_mod.FullAttnWeights;
+const KVCache = trunk_mod.KVCache;
+const DenseKVView = trunk_mod.DenseKVView;
+const SSMCacheEntry = trunk_mod.SSMCacheEntry;
+const Qwen4Mtp = qwen4_mtp.Qwen4Mtp;
+const Qwen4TestSlot = qwen4_test_support.Qwen4TestSlot;
+const rollbackRowToAccepted = qwen4_test_support.rollbackRowToAccepted;
+const attn256QsaMask = qwen4_test_support.attn256QsaMask;
+
+const testTrunk = test_support.testTrunk;
+const attn256MaxDiff = test_support.attn256MaxDiff;
+const attn256RandBf16 = test_support.attn256RandBf16;
+const attn256Reference = test_support.attn256Reference;
+const qsaArraysAllEqual = test_support.qsaArraysAllEqual;
+const testRandUniformBf16 = test_support.testRandUniformBf16;
+const testRandWeightBf16 = test_support.testRandWeightBf16;
+
+const QSA_RING_ROWS = qwen4_qsa_state.QSA_RING_ROWS;
+const QsaHeadMarkSet = qwen4_qsa_state.QsaHeadMarkSet;
+const capBufAppend = qwen4_qsa_state.capBufAppend;
+const ssmFreeQsaState = qwen4_qsa_state.ssmFreeQsaState;
+const qsaHistoryRows = qwen4_qsa_state.qsaHistoryRows;
+const qsaLeftoverAt = qwen4_qsa_state.qsaLeftoverAt;
+const qsaTestAppendPool = qwen4_qsa_state.qsaTestAppendPool;
+const qsaTestMeanBlocks = qwen4_qsa_state.qsaTestMeanBlocks;
+const qsaAppendKeys = qwen4_qsa_state.qsaAppendKeys;
+const qsaAppendPooled = qwen4_qsa_state.qsaAppendPooled;
+const qsaAccel = qwen4_qsa_state.qsaAccel;
+const qsaAccelConst = qwen4_qsa_state.qsaAccelConst;
+const qsaAccelSlot = qwen4_qsa_state.qsaAccelSlot;
+const ssmSnapshot = trunk_mod.ssmSnapshot;
+const ssmSnapshotDeinit = trunk_mod.ssmSnapshotDeinit;
+const ssmRestore = trunk_mod.ssmRestore;
+
+const QsaPoolTestTrunk = qwen4_qsa_select.QsaPoolTestTrunk;
+const qsaPoolTestKeys = qwen4_qsa_select.qsaPoolTestKeys;
+const qsaPoolBitMismatches = qwen4_qsa_select.qsaPoolBitMismatches;
+const qsaAllBlocksVisible = qwen4_qsa_select.qsaAllBlocksVisible;
+const qsaRandScoresF32 = qwen4_qsa_select.qsaRandScoresF32;
+const qsaTieBiasForTest = qwen4_qsa_select.qsaTieBiasForTest;
+const qsaVisSheetForTest = qwen4_qsa_select.qsaVisSheetForTest;
+const qsaSelectCfgBuilds = qwen4_qsa_select.qsaSelectCfgBuilds;
+
+const QsaBlockFixture = qwen4_qsa_gather.QsaBlockFixture;
+const fusedSdpa256Masked = qwen4_qsa_gather.fusedSdpa256Masked;
+const gatherQsa256 = qwen4_qsa_gather.gatherQsa256;
+const gatherQsa256Packed = qwen4_qsa_gather.gatherQsa256Packed;
+const qsaNaxEnabled = qwen4_qsa_gather.qsaNaxEnabled;
+const qsaNaxAssertNoWorseThanStock = qwen4_qsa_gather.qsaNaxAssertNoWorseThanStock;
+const attn256SliceLastDim = qwen4_qsa_gather.attn256SliceLastDim;
+const attn256Contiguous = qwen4_qsa_gather.attn256Contiguous;
+const attn256ReferenceRows = qwen4_qsa_gather.attn256ReferenceRows;
+
+const attn256Cosine = qwen4_qsa_attn.attn256Cosine;
+const attn256UlpBar = qwen4_qsa_attn.attn256UlpBar;
+const qsaAttnCacheFixture = qwen4_qsa_attn.qsaAttnCacheFixture;
+const qsaBoostLastTileK = qwen4_qsa_attn.qsaBoostLastTileK;
+const qsaDecodeGatherAttn = qwen4_qsa_attn.qsaDecodeGatherAttn;
+const qsaMaskFromBlocks = qwen4_qsa_attn.qsaMaskFromBlocks;
+const qsaVerifyBlocksHost = qwen4_qsa_attn.qsaVerifyBlocksHost;
+const qsaBatchedGatherAttn = qwen4_qsa_attn.qsaBatchedGatherAttn;
+const qsaBatchedGatherOn = qwen4_qsa_attn.qsaBatchedGatherOn;
+const qsaPackedGatherServes = qwen4_qsa_attn.qsaPackedGatherServes;
+
+const qsaNaxOsOk = trunk_mod.qsaNaxOsOk;
+const verifyQmmNaxAvailable = trunk_mod.verifyQmmNaxAvailable;
+const qwen4_mod = qwen4_exp;
+
+const test_request_end: usize = 1 << 20;
+
+
+test "a short Flash-Next request's QSA pooled bank holds no more tokens' blocks than its bill's history rows" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const bills_policy = @import("../bills_policy.zig");
+    const bills_mlx = @import("../bills_mlx.zig");
+    const cfg = @import("../bills_fixtures_test.zig").qwen4ExpOomConfig();
+    const ctx = bills_mlx.getEffectiveContextLength(&cfg);
+    // A cold 300-token prompt in one chunk (no reservation), one reply token: 75 blocks of 128-wide BF16 keys, grown as
+    // the engine bounds the request (`reserveQsaHistoryWithHead`).
+    const seq: c_int = 300;
+    var chunk = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(chunk);
+    try mlx.check(mlx.mlx_ones(&chunk, &[_]c_int{ 1, @divTrunc(seq, 4), 128 }, 3, .bfloat16, s));
+    var buf: mlx_pages.InPlace = .none;
+    var view: mlx.mlx_array = .{ .ctx = null };
+    defer buf.deinit();
+    defer _ = mlx.mlx_array_free(view);
+    var count: c_int = 0;
+    try capBufAppend(s, &buf, &view, &count, chunk, 1, .{ .end = @intCast(seq + 1) }, 4);
+    const blocks: u64 = @intCast(mlx.getShape(buf.array)[1]);
+    const state_rows = @max(bills_policy.cacheCapacityTokens(&cfg, @intCast(seq), 1, 2048, ctx, 0, null), @as(u64, @intCast(seq)));
+    try testing.expect(blocks * 4 <= state_rows);
+}
+
+
+test "qwen4 MTP head: a clamp below the raw ring is named, not an emptied history" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    var xfm = testTrunk("qwen4_exp");
+    xfm.s = s;
+    xfm.allocator = t.allocator;
+
+    const hd: c_int = 16;
+    const ratio: c_int = 4;
+    // The live warm turn: the head commits at L, the trunk restores at its checkpoint
+    // (SSM_SNAPSHOT_BACKOFF below the prompt end, plus the tokens this turn generated), and
+    // `qwen4MtpAdopt` clamps the head to that. The gap is wider than the ring and mid-block.
+    const L: c_int = 200;
+    const want: c_int = 43;
+    try t.expect(L - want > QSA_RING_ROWS and @mod(want, ratio) != 0);
+
+    var prng = std.Random.DefaultPrng.init(0x4D7F_1105);
+    const keys = try attn256RandBf16(prng.random(), &[_]c_int{ 1, L, hd }, s);
+    defer _ = mlx.mlx_array_free(keys);
+
+    var live: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .qsa_ratio = ratio };
+    defer ssmFreeQsaState(&live);
+    try qsaTestAppendPool(&xfm, &live, keys, 0, s);
+
+    // What `commitWithState` stores for the head, and what `qwen4MtpAdopt` seeds it back from.
+    var head_aux = ssmSnapshot(&live, s);
+    defer ssmSnapshotDeinit(&head_aux);
+
+    const head_cache = try KVCache.init(t.allocator, 1);
+    var head: Qwen4Mtp = undefined;
+    head.cache = head_cache;
+    head.entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+    head.qsa_marks = .{};
+    head.seq_offset = 0;
+    head.pos_base = 0;
+    xfm.arch_state.qwen4.mtp = head;
+    const m = &xfm.arch_state.qwen4.mtp.?;
+    defer {
+        ssmFreeQsaState(&m.entry);
+        m.qsa_marks.deinit();
+        m.cache.deinit();
+    }
+
+    try ssmRestore(&m.entry, &head_aux, s);
+    m.seq_offset = @intCast(L);
+    m.cache.step = @intCast(L);
+    try t.expectError(error.MtpHeadQsaRingGap, qwen4_mtp.qwen4MtpTruncate(&xfm, @intCast(want)));
+
+    // The guard is not the ring: a clamp the ring CAN serve still trims, and the append after
+    // it re-pools from that leftover exactly as a full bank would.
+    const near: c_int = L - 5;
+    try t.expect(@mod(near, ratio) != 0);
+    try ssmRestore(&m.entry, &head_aux, s);
+    m.seq_offset = @intCast(L);
+    m.cache.step = @intCast(L);
+    try qwen4_mtp.qwen4MtpTruncate(&xfm, @intCast(near));
+    try t.expectEqual(near, m.entry.qsa_hist_rows);
+    {
+        var again = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(again);
+        try mlx.check(mlx.mlx_slice(&again, keys, &[_]c_int{ 0, near, 0 }, 3, &[_]c_int{ 1, L, hd }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        try qsaTestAppendPool(&xfm, &m.entry, again, near, s);
+    }
+    const n_blocks = @divTrunc(L, ratio);
+    const ref = try qsaTestMeanBlocks(keys, 0, n_blocks, ratio, s);
+    defer _ = mlx.mlx_array_free(ref);
+    try t.expectEqual(n_blocks, qsaAccelConst(&m.entry).pooled_blocks);
+    try t.expectEqual(@as(f32, 0.0), try attn256MaxDiff(m.entry.qsa_pooled, ref, s));
+}
+
+
+test "qwen4 MTP head: a warm clamp restores exactly from the leftover marked at the trunk's checkpoint" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    var xfm = testTrunk("qwen4_exp");
+    xfm.s = s;
+    xfm.allocator = t.allocator;
+
+    const hd: c_int = 16;
+    const ratio: c_int = 4;
+    // The live warm turn: the trunk checkpoints at a stride boundary and at its always-on
+    // backoff position, and the head runs on to L (prompt end plus the generated tail). Both
+    // clamps are mid-block and more than QSA_RING_ROWS below the head's committed length —
+    // the second is the live gap (SSM_SNAPSHOT_BACKOFF 30 + 124 generated).
+    const L: c_int = 400;
+    const cp_lo: c_int = 46;
+    const cp_hi: c_int = L - 154;
+    inline for (.{ cp_lo, cp_hi }) |cp| {
+        try t.expect(L - cp > QSA_RING_ROWS and @mod(cp, ratio) != 0);
+    }
+
+    var prng = std.Random.DefaultPrng.init(0x51A_C0DE);
+    const keys = try attn256RandBf16(prng.random(), &[_]c_int{ 1, L, hd }, s);
+    defer _ = mlx.mlx_array_free(keys);
+
+    const head_cache = try KVCache.init(t.allocator, 1);
+    var head: Qwen4Mtp = undefined;
+    head.cache = head_cache;
+    head.entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .qsa_ratio = ratio };
+    head.qsa_marks = .{};
+    head.seq_offset = 0;
+    head.pos_base = 0;
+    xfm.arch_state.qwen4.mtp = head;
+    const m = &xfm.arch_state.qwen4.mtp.?;
+    defer {
+        ssmFreeQsaState(&m.entry);
+        m.qsa_marks.deinit();
+        m.cache.deinit();
+    }
+
+    // The head appends in chunks and the trunk checkpoints at the end of each, exactly as the
+    // prefill loop does: the mark is taken while the ring still ends at that row.
+    var from: c_int = 0;
+    inline for (.{ cp_lo, cp_hi, L }) |to| {
+        var chunk = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(chunk);
+        try mlx.check(mlx.mlx_slice(&chunk, keys, &[_]c_int{ 0, from, 0 }, 3, &[_]c_int{ 1, to, hd }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        try qsaTestAppendPool(&xfm, &m.entry, chunk, from, s);
+        m.seq_offset = @intCast(to);
+        if (to != L) try qwen4_mtp.qwen4MtpMarkQsaLeftover(&xfm, @intCast(to));
+        from = to;
+    }
+
+    // What `commitWithState` stores for the head, and what `qwen4MtpAdopt` seeds it back from.
+    var head_aux = ssmSnapshot(&m.entry, s);
+    defer ssmSnapshotDeinit(&head_aux);
+    var committed_marks = QsaHeadMarkSet.share(qwen4_mtp.qwen4MtpMarks(&xfm));
+    defer committed_marks.deinit();
+    try t.expectEqual(@as(usize, 2), committed_marks.len);
+
+    inline for (.{ cp_hi, cp_lo }) |want| {
+        // A head that appended straight to `want` — the state the clamp must reproduce.
+        var refe: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .qsa_ratio = ratio };
+        defer ssmFreeQsaState(&refe);
+        {
+            var upto = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(upto);
+            try mlx.check(mlx.mlx_slice(&upto, keys, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, want, hd }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            try qsaTestAppendPool(&xfm, &refe, upto, 0, s);
+        }
+
+        try ssmRestore(&m.entry, &head_aux, s);
+        m.qsa_marks.deinit();
+        m.qsa_marks = QsaHeadMarkSet.share(committed_marks.slice());
+        m.seq_offset = @intCast(L);
+        m.cache.step = @intCast(L);
+        try qwen4_mtp.qwen4MtpTruncate(&xfm, @intCast(want));
+
+        try t.expectEqual(@as(usize, @intCast(want)), m.seq_offset);
+        try t.expectEqual(want, m.entry.qsa_hist_rows);
+        try t.expectEqual(@mod(want, ratio), mlx.getShape(m.entry.aux_state)[1]);
+        const ref_lv = try qsaLeftoverAt(refe.aux_state, qsaHistoryRows(&refe), want, ratio, s);
+        defer _ = mlx.mlx_array_free(ref_lv);
+        try t.expectEqual(@as(f32, 0.0), try attn256MaxDiff(m.entry.aux_state, ref_lv, s));
+        try t.expectEqual(@divTrunc(want, ratio), mlx.getShape(m.entry.qsa_pooled)[1]);
+        try t.expectEqual(@as(f32, 0.0), try attn256MaxDiff(m.entry.qsa_pooled, refe.qsa_pooled, s));
+
+        // ...and the leftover is live: the next append re-pools through it to the full bank.
+        {
+            var rest = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rest);
+            try mlx.check(mlx.mlx_slice(&rest, keys, &[_]c_int{ 0, want, 0 }, 3, &[_]c_int{ 1, L, hd }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            try qsaTestAppendPool(&xfm, &m.entry, rest, want, s);
+        }
+        const full = try qsaTestMeanBlocks(keys, 0, @divTrunc(L, ratio), ratio, s);
+        defer _ = mlx.mlx_array_free(full);
+        try t.expectEqual(@divTrunc(L, ratio), qsaAccelConst(&m.entry).pooled_blocks);
+        try t.expectEqual(@as(f32, 0.0), try attn256MaxDiff(m.entry.qsa_pooled, full, s));
+    }
+}
+
+
+test "qwen4 MTP head: a clamp whose retained ring is shorter than the kept leftover is not resliced" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    var xfm = testTrunk("qwen4_exp");
+    xfm.s = s;
+    xfm.allocator = t.allocator;
+
+    const hd: c_int = 16;
+    const ratio: c_int = 4;
+    // The band a live head's own ring can hold and still not serve: a clamp of nearly the
+    // whole ring leaves fewer rows than a mid-block `keep` needs re-pooled. Its low end
+    // (`QSA_RING_ROWS - ratio + 1`) the ring still serves — the same clamp must be exact
+    // either way.
+    const keep: c_int = 199;
+    try t.expect(@mod(keep, ratio) == ratio - 1);
+
+    var prng = std.Random.DefaultPrng.init(0xBA4D_0007);
+    var drop_tail: c_int = QSA_RING_ROWS - ratio + 1;
+    while (drop_tail <= QSA_RING_ROWS) : (drop_tail += 1) {
+        const L: c_int = keep + drop_tail;
+        const keys = try attn256RandBf16(prng.random(), &[_]c_int{ 1, L, hd }, s);
+        defer _ = mlx.mlx_array_free(keys);
+        const ref_pooled = try qsaTestMeanBlocks(keys, 0, @divTrunc(keep, ratio), ratio, s);
+        defer _ = mlx.mlx_array_free(ref_pooled);
+        const full = try qsaTestMeanBlocks(keys, 0, @divTrunc(L, ratio), ratio, s);
+        defer _ = mlx.mlx_array_free(full);
+        const ref_lv = try qsaLeftoverAt(keys, L, keep, ratio, s);
+        defer _ = mlx.mlx_array_free(ref_lv);
+
+        for ([_]bool{ true, false }) |with_mark| {
+            const head_cache = try KVCache.init(t.allocator, 1);
+            var head: Qwen4Mtp = undefined;
+            head.cache = head_cache;
+            head.entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .qsa_ratio = ratio };
+            head.qsa_marks = .{};
+            head.seq_offset = 0;
+            head.pos_base = 0;
+            xfm.arch_state.qwen4.mtp = head;
+            const m = &xfm.arch_state.qwen4.mtp.?;
+            defer {
+                ssmFreeQsaState(&m.entry);
+                m.qsa_marks.deinit();
+                m.cache.deinit();
+            }
+
+            // The head runs live to L — its ring and capacity buffer are its own, the state a
+            // commit-time trim clamps — and the trunk checkpoints at `keep` on the way.
+            var from: c_int = 0;
+            for ([_]c_int{ keep, L }) |to| {
+                var chunk = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(chunk);
+                try mlx.check(mlx.mlx_slice(&chunk, keys, &[_]c_int{ 0, from, 0 }, 3, &[_]c_int{ 1, to, hd }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+                try qsaTestAppendPool(&xfm, &m.entry, chunk, from, s);
+                m.seq_offset = @intCast(to);
+                if (to == keep and with_mark) try qwen4_mtp.qwen4MtpMarkQsaLeftover(&xfm, @intCast(keep));
+                from = to;
+            }
+            m.cache.step = @intCast(L);
+            try t.expectEqual(QSA_RING_ROWS, mlx.getShape(m.entry.aux_state)[1]);
+
+            const ring_serves = QSA_RING_ROWS - drop_tail >= @mod(keep, ratio);
+            if (!with_mark and !ring_serves) {
+                try t.expectError(error.MtpHeadQsaRingGap, qwen4_mtp.qwen4MtpTruncate(&xfm, @intCast(keep)));
+                continue;
+            }
+            try qwen4_mtp.qwen4MtpTruncate(&xfm, @intCast(keep));
+            try t.expectEqual(keep, m.entry.qsa_hist_rows);
+            try t.expect(mlx.getShape(m.entry.aux_state)[1] >= @mod(keep, ratio));
+            const got_lv = try qsaLeftoverAt(m.entry.aux_state, qsaHistoryRows(&m.entry), keep, ratio, s);
+            defer _ = mlx.mlx_array_free(got_lv);
+            try t.expectEqual(@as(f32, 0.0), try attn256MaxDiff(got_lv, ref_lv, s));
+            try t.expectEqual(@as(f32, 0.0), try attn256MaxDiff(m.entry.qsa_pooled, ref_pooled, s));
+
+            // ...and the leftover is live: the append after the clamp re-pools through it.
+            {
+                var rest = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(rest);
+                try mlx.check(mlx.mlx_slice(&rest, keys, &[_]c_int{ 0, keep, 0 }, 3, &[_]c_int{ 1, L, hd }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+                try qsaTestAppendPool(&xfm, &m.entry, rest, keep, s);
+            }
+            try t.expectEqual(@divTrunc(L, ratio), qsaAccelConst(&m.entry).pooled_blocks);
+            try t.expectEqual(@as(f32, 0.0), try attn256MaxDiff(m.entry.qsa_pooled, full, s));
+        }
+    }
+}
+
+
+test "rollback fixture preserves the separate final state at full acceptance" {
+    const allocator = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    for ([_]u32{ 0, 1, 2 }) |accepted| {
+        const slot = try Qwen4TestSlot.init(allocator, 1);
+        defer slot.deinit(allocator);
+        const entry = &slot.entries[0];
+        _ = mlx.mlx_array_free(entry.ssm_state);
+        entry.ssm_state = mlx.mlx_array_new_data(&[_]f32{33}, &.{ 1, 1, 1, 1 }, 4, .float32);
+        entry.spec_state_seq = mlx.mlx_array_new_data(&[_]f32{ 11, 22, -999 }, &.{ 3, 1, 1, 1, 1 }, 5, .float32);
+        try rollbackRowToAccepted(slot, accepted, 3, 0, 0, s);
+        try mlx.check(mlx.mlx_array_eval(entry.ssm_state));
+        const values = mlx.mlx_array_data_float32(entry.ssm_state) orelse return error.Unreadable;
+        try testing.expectEqual(@as(f32, @floatFromInt((accepted + 1) * 11)), values[0]);
+    }
+}
+
+
+test "qsa pooled keys: the pooled bank after prefill, decode and verify is bit-identical with the kernel on and off" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    defer qwen4_qsa_select.qsa_pool_rope_fused_override = null;
+    var tr: QsaPoolTestTrunk = undefined;
+    try tr.init(s, true);
+    defer tr.deinit();
+    var prng = std.Random.DefaultPrng.init(0xB4_2CE);
+    const rnd = prng.random();
+    const none: mlx.mlx_array = .{ .ctx = null };
+    var fa: FullAttnWeights = .{ .q_w = none, .q_s = none, .q_b = none, .k_w = none, .k_s = none, .k_b = none, .v_w = none, .v_s = none, .v_b = none, .o_w = none, .o_s = none, .o_b = none, .q_norm = none, .k_norm = none };
+    fa.idx_k_norm = try testRandUniformBf16(rnd, &[_]c_int{128}, 0.25, 1.75, s);
+    defer _ = mlx.mlx_array_free(fa.idx_k_norm);
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    cache.bound(test_request_end);
+    var seq_off: usize = 0;
+    var ctx: ForwardCtx = .{ .cache = &cache, .moe_seq_offset = &seq_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    // A 37-row prefill leaves a 1-row tail; 36 is block-aligned, so its later 4-row verifies read strided views.
+    const widths = [_][]const c_int{ &.{ 37, 1, 1, 1, 3, 3, 3, 5, 5, 5, 5, 1, 2 }, &.{ 36, 4, 4, 1, 1, 1, 1, 5, 3, 3, 5, 4 } };
+    for ([_]c_int{ 0, 262_101, 999_937 }) |pos_base| for (widths) |seq| {
+        var arms: [2]SSMCacheEntry = @splat(.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .aux_ext = qsaAccelSlot(.{ .end_rows = test_request_end }) });
+        defer for (&arms) |*e| ssmFreeQsaState(e);
+        const launched = qwen4_qsa_select.qsa_pool_rope_dispatches;
+        var offset: c_int = 0;
+        for (seq) |w| {
+            const qk = try qsaPoolTestKeys(rnd, 1, 1, w, -1, 0.5, .bfloat16, s);
+            defer _ = mlx.mlx_array_free(qk);
+            var qk3 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(qk3);
+            const wide = try attn256RandBf16(rnd, &[_]c_int{ 1, w, 4 * 128 }, s);
+            defer _ = mlx.mlx_array_free(wide);
+            var raw = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(raw);
+            try mlx.check(mlx.mlx_reshape(&raw, qk, &[_]c_int{ 1, w, 128 }, 3, s));
+            const parts = [_]mlx.mlx_array{ wide, raw };
+            const vec = mlx.mlx_vector_array_new_data(&parts, 2);
+            defer _ = mlx.mlx_vector_array_free(vec);
+            try mlx.check(mlx.mlx_concatenate_axis(&qk3, vec, 2, s));
+            for (&arms, [_]bool{ true, false }) |*e, fused| {
+                qwen4_qsa_select.qsa_pool_rope_fused_override = fused;
+                const m = try qwen4_qsa.qsaMaskFromQk(&tr.t, &ctx, qk3, &fa, e, offset, pos_base, 1, w, 0);
+                if (m.ctx != null) _ = mlx.mlx_array_free(m);
+            }
+            offset += w;
+        }
+        try testing.expect(qwen4_qsa_select.qsa_pool_rope_dispatches > launched);
+        try testing.expectEqual(@as(c_int, @divTrunc(offset, 4)), mlx.getShape(arms[0].qsa_pooled)[1]);
+        try testing.expectEqual(@as(usize, 0), try qsaPoolBitMismatches(arms[0].qsa_pooled, arms[1].qsa_pooled, s));
+    };
+}
+
+
+test "qsa mask: the all-visible skip must not hand a NULL sheet to an mlx op (kv just past the budget)" {
+    // `mlx_logical_and(&blk_sel, picked, vis3)` in the nb > block_topk arm passed the null
+    // all-visible sheet straight to mlx-c and killed the process. At decode width all-visible
+    // is always true, so every generated token past kv = (block_topk + 1) * ratio crashed.
+    // Bar: where the predicate claims all-visible, the real sheet is all-true and the null-sheet
+    // arm produces the same mask.
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const ratio: c_int = 4;
+    const batch: c_int = 1;
+    var prng = std.Random.DefaultPrng.init(0x2068_B0DE);
+    const rnd = prng.random();
+
+    var checked_skip: usize = 0;
+    // 2049..2051 sit just below the selection boundary; 2052 is the first kv that can crash.
+    for ([_]c_int{ 2049, 2052, 2068, 2100, 4100 }) |kv| {
+        // `nb` is the complete-block count, floor(kv/ratio).
+        const nb = @divTrunc(kv, ratio);
+        for ([_]c_int{ 1, 31, 1024 }) |seq_len| {
+            if (seq_len > kv) continue;
+            const offset = kv - seq_len;
+            if (!qsaAllBlocksVisible(offset, nb, ratio)) continue;
+            const topk_buf = [_]c_int{ nb, nb + 4, nb - 1, nb - 8, 512 };
+
+            for (topk_buf) |block_topk| {
+                if (block_topk <= 0) continue;
+                const scores = try qsaRandScoresF32(rnd, &[_]c_int{ batch, seq_len, nb });
+                defer _ = mlx.mlx_array_free(scores);
+                const tie = try qsaTieBiasForTest(s, nb);
+                defer _ = mlx.mlx_array_free(tie);
+                const sheet = try qsaVisSheetForTest(s, offset, seq_len, nb, ratio);
+                defer _ = mlx.mlx_array_free(sheet);
+
+                const ref = try qwen4_qsa.qsaSelectMaskOps(std.testing.allocator, s, scores, sheet, tie, offset, seq_len, kv, nb, ratio, block_topk, batch);
+                defer _ = mlx.mlx_array_free(ref);
+                try mlx.check(mlx.mlx_array_eval(ref));
+
+                if (!qsaAllBlocksVisible(offset, nb, ratio)) continue;
+                var ones = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(ones);
+                try mlx.check(mlx.mlx_ones(&ones, &[_]c_int{ 1, seq_len, nb }, 3, .bool_, s));
+                try std.testing.expect(try qsaArraysAllEqual(sheet, ones, s));
+                const null_vis = mlx.mlx_array{ .ctx = null };
+                const got = try qwen4_qsa.qsaSelectMaskOps(std.testing.allocator, s, scores, null_vis, tie, offset, seq_len, kv, nb, ratio, block_topk, batch);
+                defer _ = mlx.mlx_array_free(got);
+                try std.testing.expect(try qsaArraysAllEqual(got, ref, s));
+                checked_skip += 1;
+            }
+        }
+    }
+    errdefer std.debug.print("[qsa-boundary] all-visible skip exercised in {d} cases\n", .{checked_skip});
+    try std.testing.expect(checked_skip >= 8);
+}
+
+
+test "qsa selection: the mask arm and the gather path use ONE tie rule" {
+    // Two selection paths with two different tie rules would let two slots with identical
+    // scores attend different blocks. The signal: the mask arm now dispatches the select kernel.
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const ta = std.testing.allocator;
+    const ratio: c_int = 4;
+    const batch: c_int = 1;
+    // All-visible at width S needs S <= (kv % ratio) + 1, so kv must not be a multiple of ratio.
+    const seq_len: c_int = 4;
+    const kv: c_int = 4099;
+    const nb = @divTrunc(kv, ratio);
+    // 511 so this test owns a config key no other test builds.
+    const block_topk: c_int = 511;
+    var prng = std.Random.DefaultPrng.init(0x71E5_10FF);
+    const rnd = prng.random();
+
+    const scores = try qsaRandScoresF32(rnd, &[_]c_int{ batch, seq_len, nb });
+    defer _ = mlx.mlx_array_free(scores);
+    const tie = try qsaTieBiasForTest(s, nb);
+    defer _ = mlx.mlx_array_free(tie);
+    const offset = kv - seq_len;
+    try std.testing.expect(qsaAllBlocksVisible(offset, nb, ratio));
+    const null_vis = mlx.mlx_array{ .ctx = null };
+
+    const before = qsaSelectCfgBuilds();
+    const got = try qwen4_qsa.qsaSelectMaskOps(ta, s, scores, null_vis, tie, offset, seq_len, kv, nb, ratio, block_topk, batch);
+    defer _ = mlx.mlx_array_free(got);
+    try mlx.check(mlx.mlx_array_eval(got));
+    // A build, not a hit: this key is unique to this test, so the counter moving IS the dispatch.
+    try std.testing.expect(qsaSelectCfgBuilds() > before);
+
+    try std.testing.expectEqual(@as(usize, 4), @as(usize, @intCast(mlx.mlx_array_ndim(got))));
+    const gsh = mlx.getShape(got);
+    try std.testing.expectEqual(batch, gsh[0]);
+    try std.testing.expectEqual(seq_len, gsh[2]);
+    try std.testing.expectEqual(kv, gsh[3]);
+
+    // With the kernel off both arms fall to the chain: still one rule.
+    qwen4_qsa_select.qsa_select_kernel_override = false;
+    defer qwen4_qsa_select.qsa_select_kernel_override = null;
+    const chain = try qwen4_qsa.qsaSelectMaskOps(ta, s, scores, null_vis, tie, offset, seq_len, kv, nb, ratio, block_topk, batch);
+    defer _ = mlx.mlx_array_free(chain);
+    try mlx.check(mlx.mlx_array_eval(chain));
+    try std.testing.expectEqual(kv, mlx.getShape(chain)[3]);
+}
+
+
+test "qsa visibility skip: bit-identical selection where it is an identity, and a REAL difference where it is not" {
+    // Where every block is visible the two arms must agree bit for bit; where they are not,
+    // the arms must differ (else a blanket "always skip" would pass).
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+
+    var t = testTrunk("qwen4_exp");
+    t.s = s;
+    t.allocator = testing.allocator;
+    t.arch_state.qwen4.qsa_consts = .{};
+    defer t.arch_state.qwen4.qsa_consts.deinit();
+
+    const ratio: c_int = 4;
+    const nb: c_int = 24;
+    const block_topk: c_int = 8;
+    const rows: c_int = 6;
+    var prng = std.Random.DefaultPrng.init(0x5EED_9E11);
+    const rnd = prng.random();
+    var sc_buf: [@as(usize, @intCast(rows)) * @as(usize, @intCast(nb))]f32 = undefined;
+    for (&sc_buf) |*v| v.* = if (rnd.boolean()) 0.0 else rnd.float(f32) * 4.0;
+    const sc_shape = [_]c_int{ 1, rows, nb };
+    const scores = mlx.mlx_array_new_data(&sc_buf, &sc_shape, 3, .float32);
+    defer _ = mlx.mlx_array_free(scores);
+    const none = mlx.mlx_array{ .ctx = null };
+
+    const row0_all: c_int = nb * ratio - 1;
+    try testing.expect(qsaAllBlocksVisible(row0_all, nb, ratio));
+    const a = try qwen4_qsa.qsaChunkSelect(&t, scores, none, row0_all, rows, nb, ratio, block_topk, block_topk, true);
+    defer _ = mlx.mlx_array_free(a);
+    const b = try qwen4_qsa.qsaChunkSelect(&t, scores, none, row0_all, rows, nb, ratio, block_topk, block_topk, false);
+    defer _ = mlx.mlx_array_free(b);
+    try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(a, b, s));
+
+    // One row earlier is not all-visible: the two arms must disagree.
+    const row0_partial: c_int = 4;
+    try testing.expect(!qsaAllBlocksVisible(row0_partial, nb, ratio));
+    const c = try qwen4_qsa.qsaChunkSelect(&t, scores, none, row0_partial, rows, nb, ratio, block_topk, block_topk, true);
+    defer _ = mlx.mlx_array_free(c);
+    const d = try qwen4_qsa.qsaChunkSelect(&t, scores, none, row0_partial, rows, nb, ratio, block_topk, block_topk, false);
+    defer _ = mlx.mlx_array_free(d);
+    try testing.expect(try attn256MaxDiff(c, d, s) > 0.0);
+
+    // The `nb <= block_topk` arm takes the same skip.
+    var ar = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ar);
+    try mlx.check(mlx.mlx_arange(&ar, 0, @floatFromInt(nb), 1.0, .int32, s));
+    var canonical = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(canonical);
+    try mlx.check(mlx.mlx_reshape(&canonical, ar, &[_]c_int{ 1, 1, nb }, 3, s));
+    const e = try qwen4_qsa.qsaChunkSelect(&t, scores, canonical, row0_all, rows, nb, ratio, nb, nb, true);
+    defer _ = mlx.mlx_array_free(e);
+    const f = try qwen4_qsa.qsaChunkSelect(&t, scores, canonical, row0_all, rows, nb, ratio, nb, nb, false);
+    defer _ = mlx.mlx_array_free(f);
+    try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(e, f, s));
+}
+
+
+test "fusedSdpa256Masked: QSA bool-mask parity vs composed 'array' SDPA (GQA, ragged tiles, kv chunking)" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    attn_kernels.fused256_override = true;
+    defer attn_kernels.fused256_override = null;
+    var prng = std.Random.DefaultPrng.init(0x45a45a);
+    const rnd = prng.random();
+
+    const q_shape = [_]c_int{ 1, 6, 70, 256 };
+    const kv_shape = [_]c_int{ 1, 2, 193, 256 };
+    const q = try attn256RandBf16(rnd, &q_shape, s);
+    defer _ = mlx.mlx_array_free(q);
+    const k = try attn256RandBf16(rnd, &kv_shape, s);
+    defer _ = mlx.mlx_array_free(k);
+    const v = try attn256RandBf16(rnd, &kv_shape, s);
+    defer _ = mlx.mlx_array_free(v);
+    const mask = try attn256QsaMask(rnd, 70, 193);
+    defer _ = mlx.mlx_array_free(mask);
+    const scale: f32 = 1.0 / 16.0;
+
+    const fused = (try fusedSdpa256Masked(s, q, k, v, scale, mask)) orelse return error.FusedDeclined;
+    defer _ = mlx.mlx_array_free(fused);
+    const ref = try attn256Reference(q, k, v, scale, "array", mask, s);
+    defer _ = mlx.mlx_array_free(ref);
+    try std.testing.expect(try attn256MaxDiff(fused, ref, s) < 0.005);
+
+    // Wrong mask shape declines.
+    const bad_shape = [_]c_int{ 1, 1, 70, 192 };
+    const bad = try attn256RandBf16(rnd, &bad_shape, s);
+    defer _ = mlx.mlx_array_free(bad);
+    try std.testing.expect((try fusedSdpa256Masked(s, q, k, v, scale, bad)) == null);
+}
+
+
+test "fusedSdpa256Masked: an unaligned last-axis slice declines and the fallback reads exactly; aligned is bit-identical to a contiguous copy" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    attn_kernels.fused256_override = true;
+    defer attn_kernels.fused256_override = null;
+    var prng = std.Random.DefaultPrng.init(0x5E7_5E7);
+    const rnd = prng.random();
+
+    const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 6, 70, 256 }, s);
+    defer _ = mlx.mlx_array_free(q);
+    const k_pad = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, 193, 264 }, s);
+    defer _ = mlx.mlx_array_free(k_pad);
+    const v_pad = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, 193, 264 }, s);
+    defer _ = mlx.mlx_array_free(v_pad);
+    try mlx.check(mlx.mlx_array_eval(k_pad));
+    try mlx.check(mlx.mlx_array_eval(v_pad));
+    const mask = try attn256QsaMask(rnd, 70, 193);
+    defer _ = mlx.mlx_array_free(mask);
+    const scale: f32 = 1.0 / 16.0;
+
+    const k = try attn256SliceLastDim(k_pad, 3, s);
+    defer _ = mlx.mlx_array_free(k);
+    const v = try attn256SliceLastDim(v_pad, 3, s);
+    defer _ = mlx.mlx_array_free(v);
+    try std.testing.expect((try fusedSdpa256Masked(s, q, k, v, scale, mask)) == null);
+    const ref = try attn256Reference(q, k, v, scale, "array", mask, s);
+    defer _ = mlx.mlx_array_free(ref);
+    const kc = try attn256Contiguous(k, s);
+    defer _ = mlx.mlx_array_free(kc);
+    const vc = try attn256Contiguous(v, s);
+    defer _ = mlx.mlx_array_free(vc);
+    const on_copy = (try fusedSdpa256Masked(s, q, kc, vc, scale, mask)) orelse return error.FusedDeclined;
+    defer _ = mlx.mlx_array_free(on_copy);
+    try std.testing.expect(try attn256MaxDiff(on_copy, ref, s) < 0.005);
+
+    const k_al = try attn256SliceLastDim(k_pad, 0, s);
+    defer _ = mlx.mlx_array_free(k_al);
+    const v_al = try attn256SliceLastDim(v_pad, 0, s);
+    defer _ = mlx.mlx_array_free(v_al);
+    const fast = (try fusedSdpa256Masked(s, q, k_al, v_al, scale, mask)) orelse return error.FusedDeclined;
+    defer _ = mlx.mlx_array_free(fast);
+    const kac = try attn256Contiguous(k_al, s);
+    defer _ = mlx.mlx_array_free(kac);
+    const vac = try attn256Contiguous(v_al, s);
+    defer _ = mlx.mlx_array_free(vac);
+    const twin = (try fusedSdpa256Masked(s, q, kac, vac, scale, mask)) orelse return error.FusedDeclined;
+    defer _ = mlx.mlx_array_free(twin);
+    try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(fast, twin, s));
+}
+
+
+test "gatherQsa256 NAX: online softmax rescale across 32-key tiles vs f32 gather-softmax" {
+    try mlx.requireGpu();
+    if (!verifyQmmNaxAvailable()) return error.SkipZigTest;
+    if (!qsaNaxOsOk()) return error.SkipZigTest;
+    qwen4_qsa_gather.qsa_nax_override = true;
+    defer qwen4_qsa_gather.qsa_nax_override = null;
+    if (!qsaNaxEnabled()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    qwen4_qsa_gather.qsa_gather_override = true;
+    defer qwen4_qsa_gather.qsa_gather_override = null;
+    var prng = std.Random.DefaultPrng.init(0xc0ff);
+    const rnd = prng.random();
+    const qL: c_int = 40;
+    const kL: c_int = 203;
+    const kb: c_int = 512;
+    const q_shape = [_]c_int{ 1, 24, qL, 256 };
+    const kv_shape = [_]c_int{ 1, 2, kL, 256 };
+    const q = try attn256RandBf16(rnd, &q_shape, s);
+    defer _ = mlx.mlx_array_free(q);
+    const k0 = try attn256RandBf16(rnd, &kv_shape, s);
+    defer _ = mlx.mlx_array_free(k0);
+    const v = try attn256RandBf16(rnd, &kv_shape, s);
+    defer _ = mlx.mlx_array_free(v);
+    var fx = try QsaBlockFixture.build(rnd, qL, kL, kb, 4);
+    defer fx.deinit();
+    const k = try qsaBoostLastTileK(q, k0, fx.blocks, 4, s);
+    defer _ = mlx.mlx_array_free(k);
+    const scale: f32 = 1.0 / 16.0;
+    try qsaNaxAssertNoWorseThanStock(s, q, k, v, scale, fx.blocks, 4, 4.9e-4);
+}
+
+
+test "gatherQsa256: block-gathered QSA parity vs composed 'array' SDPA over the expanded mask (gqa 12, sentinel rows)" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    qwen4_qsa_gather.qsa_gather_override = true;
+    defer qwen4_qsa_gather.qsa_gather_override = null;
+    qwen4_qsa_gather.qsa_nax_override = false;
+    defer qwen4_qsa_gather.qsa_nax_override = null;
+    var prng = std.Random.DefaultPrng.init(0x9a7e);
+    const rnd = prng.random();
+
+    // qwen4_exp geometry (24/2 heads, hd 256, ratio 4) with a tiny block
+    // budget so the chunk's rows cross from "every block fits" to top-k.
+    const qL: c_int = 40;
+    const kL: c_int = 101;
+    const kb: c_int = 6;
+    const q_shape = [_]c_int{ 1, 24, qL, 256 };
+    const kv_shape = [_]c_int{ 1, 2, kL, 256 };
+    const q = try attn256RandBf16(rnd, &q_shape, s);
+    defer _ = mlx.mlx_array_free(q);
+    const k = try attn256RandBf16(rnd, &kv_shape, s);
+    defer _ = mlx.mlx_array_free(k);
+    const v = try attn256RandBf16(rnd, &kv_shape, s);
+    defer _ = mlx.mlx_array_free(v);
+    var fx = try QsaBlockFixture.build(rnd, qL, kL, kb, 4);
+    defer fx.deinit();
+    const scale: f32 = 1.0 / 16.0;
+
+    const ref = try attn256Reference(q, k, v, scale, "array", fx.mask, s);
+    defer _ = mlx.mlx_array_free(ref);
+    const out = (try gatherQsa256(s, q, k, v, scale, fx.blocks, 4)) orelse return error.GatherDeclined;
+    defer _ = mlx.mlx_array_free(out);
+    try std.testing.expect(!qwen4_qsa_gather.qsa_gather_used_nax);
+    try std.testing.expect(try attn256MaxDiff(out, ref, s) < 0.005);
+
+    // The production expansion (fallback arm + fixture trace) is the same mask.
+    const expanded = try qsaMaskFromBlocks(s, fx.blocks, kL, 4);
+    defer _ = mlx.mlx_array_free(expanded);
+    var ours32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ours32);
+    try mlx.check(mlx.mlx_astype(&ours32, expanded, .float32, s));
+    var ref32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ref32);
+    try mlx.check(mlx.mlx_astype(&ref32, fx.mask, .float32, s));
+    try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(ours32, ref32, s));
+
+    // Kill switch declines; so does a non-int32 selection.
+    qwen4_qsa_gather.qsa_gather_override = false;
+    try std.testing.expect((try gatherQsa256(s, q, k, v, scale, fx.blocks, 4)) == null);
+    qwen4_qsa_gather.qsa_gather_override = true;
+    try std.testing.expect((try gatherQsa256(s, q, k, v, scale, ours32, 4)) == null);
+}
+
+
+test "qsa batched gather S=1: N=1 is byte-identical to solo, N=2 matches per-slot solos" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const ta = std.testing.allocator;
+    qwen4_qsa_gather.qsa_decode_gather_override = true;
+    defer qwen4_qsa_gather.qsa_decode_gather_override = null;
+    qwen4_qsa_gather.qsa_batched_gather_override = true;
+    defer qwen4_qsa_gather.qsa_batched_gather_override = null;
+    var prng = std.Random.DefaultPrng.init(0xb07a);
+    const rnd = prng.random();
+    const ratio: c_int = 4;
+    const kb: c_int = 3;
+    const hq: c_int = 4;
+    const hkv: c_int = 2;
+    const hd: c_int = 64;
+    const scale: f32 = 1.0 / 8.0;
+
+    const kL0: c_int = 50;
+    const kL1: c_int = 36;
+    const q0 = try attn256RandBf16(rnd, &[_]c_int{ 1, hq, 1, hd }, s);
+    defer _ = mlx.mlx_array_free(q0);
+    const q1 = try attn256RandBf16(rnd, &[_]c_int{ 1, hq, 1, hd }, s);
+    defer _ = mlx.mlx_array_free(q1);
+    const k0 = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, kL0, hd }, s);
+    defer _ = mlx.mlx_array_free(k0);
+    const v0 = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, kL0, hd }, s);
+    defer _ = mlx.mlx_array_free(v0);
+    const k1 = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, kL1, hd }, s);
+    defer _ = mlx.mlx_array_free(k1);
+    const v1 = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, kL1, hd }, s);
+    defer _ = mlx.mlx_array_free(v1);
+    var fx0 = try QsaBlockFixture.build(rnd, 1, kL0, kb, ratio);
+    defer fx0.deinit();
+    var fx1 = try QsaBlockFixture.build(rnd, 1, kL1, kb, ratio);
+    defer fx1.deinit();
+    const view0 = DenseKVView{ .k = k0, .v = v0, .owned = false };
+    const view1 = DenseKVView{ .k = k1, .v = v1, .owned = false };
+
+    const solo0 = (try qsaDecodeGatherAttn(s, q0, &view0, fx0.blocks, ratio, scale)) orelse return error.GatherDeclined;
+    defer _ = mlx.mlx_array_free(solo0);
+    var one_view = [_]DenseKVView{view0};
+    const bat1 = try qsaBatchedGatherAttn(ta, s, q0, &one_view, &.{fx0.blocks}, &.{}, ratio, scale, &.{}, 0);
+    defer _ = mlx.mlx_array_free(bat1);
+    try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(bat1, solo0, s));
+
+    var q_n2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_n2);
+    const qparts = [_]mlx.mlx_array{ q0, q1 };
+    const qvec = mlx.mlx_vector_array_new_data(&qparts, 2);
+    defer _ = mlx.mlx_vector_array_free(qvec);
+    try mlx.check(mlx.mlx_concatenate_axis(&q_n2, qvec, 0, s));
+    var views = [_]DenseKVView{ view0, view1 };
+    const blks = [_]mlx.mlx_array{ fx0.blocks, fx1.blocks };
+    const bat2 = try qsaBatchedGatherAttn(ta, s, q_n2, &views, &blks, &.{}, ratio, scale, &.{}, 0);
+    defer _ = mlx.mlx_array_free(bat2);
+    const solo1 = (try qsaDecodeGatherAttn(s, q1, &view1, fx1.blocks, ratio, scale)) orelse return error.GatherDeclined;
+    defer _ = mlx.mlx_array_free(solo1);
+    var want = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(want);
+    const wparts = [_]mlx.mlx_array{ solo0, solo1 };
+    const wvec = mlx.mlx_vector_array_new_data(&wparts, 2);
+    defer _ = mlx.mlx_vector_array_free(wvec);
+    try mlx.check(mlx.mlx_concatenate_axis(&want, wvec, 0, s));
+    try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(bat2, want, s));
+}
+
+
+test "qsa batched gather mixed group: a mask-only slot matches its solo masked SDPA" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const ta = std.testing.allocator;
+    qwen4_qsa_gather.qsa_decode_gather_override = true;
+    defer qwen4_qsa_gather.qsa_decode_gather_override = null;
+    qwen4_qsa_gather.qsa_batched_gather_override = true;
+    defer qwen4_qsa_gather.qsa_batched_gather_override = null;
+    var prng = std.Random.DefaultPrng.init(0x51a0);
+    const rnd = prng.random();
+    const ratio: c_int = 4;
+    const kb: c_int = 3;
+    const hq: c_int = 4;
+    const hkv: c_int = 2;
+    const hd: c_int = 64;
+    const scale: f32 = 1.0 / 8.0;
+    const kL0: c_int = 50;
+    const kL1: c_int = 36;
+    const q0 = try attn256RandBf16(rnd, &[_]c_int{ 1, hq, 1, hd }, s);
+    defer _ = mlx.mlx_array_free(q0);
+    const q1 = try attn256RandBf16(rnd, &[_]c_int{ 1, hq, 1, hd }, s);
+    defer _ = mlx.mlx_array_free(q1);
+    const k0 = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, kL0, hd }, s);
+    defer _ = mlx.mlx_array_free(k0);
+    const v0 = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, kL0, hd }, s);
+    defer _ = mlx.mlx_array_free(v0);
+    const k1 = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, kL1, hd }, s);
+    defer _ = mlx.mlx_array_free(k1);
+    const v1 = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, kL1, hd }, s);
+    defer _ = mlx.mlx_array_free(v1);
+    var fx0 = try QsaBlockFixture.build(rnd, 1, kL0, kb, ratio);
+    defer fx0.deinit();
+    var fx1 = try QsaBlockFixture.build(rnd, 1, kL1, kb, ratio);
+    defer fx1.deinit();
+    const view0 = DenseKVView{ .k = k0, .v = v0, .owned = false };
+    const view1 = DenseKVView{ .k = k1, .v = v1, .owned = false };
+    const solo0 = (try qsaDecodeGatherAttn(s, q0, &view0, fx0.blocks, ratio, scale)) orelse return error.GatherDeclined;
+    defer _ = mlx.mlx_array_free(solo0);
+    const solo1 = try attn256Reference(q1, k1, v1, scale, "array", fx1.mask, s);
+    defer _ = mlx.mlx_array_free(solo1);
+    var q_n2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_n2);
+    const qparts = [_]mlx.mlx_array{ q0, q1 };
+    const qvec = mlx.mlx_vector_array_new_data(&qparts, 2);
+    defer _ = mlx.mlx_vector_array_free(qvec);
+    try mlx.check(mlx.mlx_concatenate_axis(&q_n2, qvec, 0, s));
+    var views = [_]DenseKVView{ view0, view1 };
+    const blks = [_]mlx.mlx_array{ fx0.blocks, .{ .ctx = null } };
+    const masks = [_]mlx.mlx_array{ .{ .ctx = null }, fx1.mask };
+    const bat = try qsaBatchedGatherAttn(ta, s, q_n2, &views, &blks, &masks, ratio, scale, &.{}, 0);
+    defer _ = mlx.mlx_array_free(bat);
+    var want = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(want);
+    const wparts = [_]mlx.mlx_array{ solo0, solo1 };
+    const wvec = mlx.mlx_vector_array_new_data(&wparts, 2);
+    defer _ = mlx.mlx_vector_array_free(wvec);
+    try mlx.check(mlx.mlx_concatenate_axis(&want, wvec, 0, s));
+    try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(bat, want, s));
+}
+
+
+test "qsaBatchedAttn: the kill switch refuses the gather arm" {
+    try mlx.requireGpu();
+    var xfm_bytes: [@sizeOf(Trunk)]u8 align(@alignOf(Trunk)) = @splat(0);
+    const xfm: *Trunk = @ptrCast(&xfm_bytes);
+    xfm.allocator = std.testing.allocator;
+    var q4_bytes: [@sizeOf(qwen4_mod.Qwen4State)]u8 align(@alignOf(qwen4_mod.Qwen4State)) = @splat(0);
+    xfm.arch_state.qwen4.model = @ptrCast(&q4_bytes);
+    var cache_bytes: [@sizeOf(KVCache)]u8 align(@alignOf(KVCache)) = @splat(0);
+    const cache: *KVCache = @ptrCast(&cache_bytes);
+    var off: usize = 0;
+    var ctx: ForwardCtx = .{ .cache = cache, .moe_seq_offset = &off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    var slot: ForwardCtx = .{ .cache = cache, .moe_seq_offset = &off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    const slots = [_]*ForwardCtx{&slot};
+    const dummy = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dummy);
+
+    const prev_g = qwen4_qsa_gather.qsa_batched_gather_override;
+    defer qwen4_qsa_gather.qsa_batched_gather_override = prev_g;
+    qwen4_qsa_gather.qsa_batched_gather_override = false;
+    try std.testing.expect((try qwen4_qsa.qsaBatchedAttn(xfm, &ctx, &slots, dummy, 0, 4, 1.0)) == null);
+}
+
+
+test "qsaBatchedAttn: an M-RoPE slot takes the gather arm, byte-identical to the same slot without positions" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const ta = std.testing.allocator;
+    const prev_d = qwen4_qsa_gather.qsa_decode_gather_override;
+    defer qwen4_qsa_gather.qsa_decode_gather_override = prev_d;
+    qwen4_qsa_gather.qsa_decode_gather_override = true;
+    const prev_b = qwen4_qsa_gather.qsa_batched_gather_override;
+    defer qwen4_qsa_gather.qsa_batched_gather_override = prev_b;
+    qwen4_qsa_gather.qsa_batched_gather_override = true;
+    var prng = std.Random.DefaultPrng.init(0x3b0e);
+    const rnd = prng.random();
+    const ratio: c_int = 4;
+    const kb: c_int = 3;
+    const hq: c_int = 4;
+    const hkv: c_int = 2;
+    const hd: c_int = 64;
+    const kls = [_]c_int{ 50, 36 };
+
+    var xfm_bytes: [@sizeOf(Trunk)]u8 align(@alignOf(Trunk)) = @splat(0);
+    const xfm: *Trunk = @ptrCast(&xfm_bytes);
+    xfm.allocator = ta;
+    xfm.s = s;
+    xfm.config.indexer_compress_ratio = @intCast(ratio);
+    var q4_bytes: [@sizeOf(qwen4_mod.Qwen4State)]u8 align(@alignOf(qwen4_mod.Qwen4State)) = @splat(0);
+    xfm.arch_state.qwen4.model = @ptrCast(&q4_bytes);
+
+    var caches: [2]KVCache = undefined;
+    var fxs: [2]QsaBlockFixture = undefined;
+    var offs: [2]usize = undefined;
+    var ctxs: [2]ForwardCtx = undefined;
+    var qs: [2]mlx.mlx_array = undefined;
+    for (0..2) |i| {
+        caches[i] = try KVCache.init(ta, 1);
+        caches[i].bound(test_request_end);
+        const k = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, kls[i], hd }, s);
+        defer _ = mlx.mlx_array_free(k);
+        const v = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, kls[i], hd }, s);
+        defer _ = mlx.mlx_array_free(v);
+        var view = try caches[i].update(0, k, v, s, 128);
+        view.deinit();
+        fxs[i] = try QsaBlockFixture.build(rnd, 1, kls[i], kb, ratio);
+        offs[i] = @intCast(kls[i]);
+        ctxs[i] = .{ .cache = &caches[i], .moe_seq_offset = &offs[i], .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+        ctxs[i].arch_ctx.qwen4.qsa_blocks = fxs[i].blocks;
+        qs[i] = try attn256RandBf16(rnd, &[_]c_int{ 1, hq, 1, hd }, s);
+    }
+    defer for (0..2) |i| {
+        caches[i].deinit();
+        fxs[i].deinit();
+        _ = mlx.mlx_array_free(qs[i]);
+    };
+    var q_n2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_n2);
+    const qvec = mlx.mlx_vector_array_new_data(&qs, 2);
+    defer _ = mlx.mlx_vector_array_free(qvec);
+    try mlx.check(mlx.mlx_concatenate_axis(&q_n2, qvec, 0, s));
+
+    const slots = [_]*ForwardCtx{ &ctxs[0], &ctxs[1] };
+    const plain = (try qwen4_qsa.qsaBatchedAttn(xfm, &ctxs[0], &slots, q_n2, 0, 1, 0.125)) orelse return error.GatherDeclined;
+    defer _ = mlx.mlx_array_free(plain);
+    const pos = [_]i32{ 0, 1, 2 };
+    ctxs[1].arch_ctx.qwen4.mrope_pos = &pos;
+    const with_pos = (try qwen4_qsa.qsaBatchedAttn(xfm, &ctxs[0], &slots, q_n2, 0, 1, 0.125)) orelse return error.GatherDeclined;
+    defer _ = mlx.mlx_array_free(with_pos);
+    try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(with_pos, plain, s));
+}
+
+
+test "qsaBatchedGatherOn matches the arm's switches" {
+    const prev_b = qwen4_qsa_gather.qsa_batched_gather_override;
+    const prev_g = qwen4_qsa_gather.qsa_gather_override;
+    const prev_d = qwen4_qsa_gather.qsa_decode_gather_override;
+    const prev_v = qwen4_qsa_attn.qsa_verify_gather_override;
+    defer {
+        qwen4_qsa_gather.qsa_batched_gather_override = prev_b;
+        qwen4_qsa_gather.qsa_gather_override = prev_g;
+        qwen4_qsa_gather.qsa_decode_gather_override = prev_d;
+        qwen4_qsa_attn.qsa_verify_gather_override = prev_v;
+    }
+    qwen4_qsa_gather.qsa_batched_gather_override = true;
+    qwen4_qsa_gather.qsa_gather_override = true;
+    qwen4_qsa_gather.qsa_decode_gather_override = true;
+    qwen4_qsa_attn.qsa_verify_gather_override = true;
+    try std.testing.expect(qsaBatchedGatherOn(1));
+    try std.testing.expect(qsaBatchedGatherOn(4));
+    qwen4_qsa_gather.qsa_batched_gather_override = false;
+    try std.testing.expect(!qsaBatchedGatherOn(1));
+    qwen4_qsa_gather.qsa_batched_gather_override = true;
+    qwen4_qsa_gather.qsa_gather_override = false;
+    try std.testing.expect(!qsaBatchedGatherOn(1));
+    qwen4_qsa_gather.qsa_gather_override = true;
+    qwen4_qsa_gather.qsa_decode_gather_override = false;
+    try std.testing.expect(!qsaBatchedGatherOn(1));
+    try std.testing.expect(qsaBatchedGatherOn(4));
+    qwen4_qsa_gather.qsa_decode_gather_override = true;
+    qwen4_qsa_attn.qsa_verify_gather_override = false;
+    try std.testing.expect(qsaBatchedGatherOn(1));
+    try std.testing.expect(!qsaBatchedGatherOn(4));
+    qwen4_qsa_attn.qsa_verify_gather_override = true;
+    const prev_st = qwen4_common.qwen4_standin_override;
+    defer qwen4_common.qwen4_standin_override = prev_st;
+    qwen4_common.qwen4_standin_override = .{ .attn_qsa = true };
+    try std.testing.expect(!qsaBatchedGatherOn(1));
+    qwen4_common.qwen4_standin_override = .{ .attn_sdpa = true };
+    try std.testing.expect(!qsaBatchedGatherOn(1));
+    qwen4_common.qwen4_standin_override = .{};
+    try std.testing.expect(qsaBatchedGatherOn(1));
+}
+
+
+test "qsa packed gather: prefill widths read the packed cache as precisely as the gather over its dense rebuild" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const ta = std.testing.allocator;
+    const ratio: c_int = 4;
+    var prng = std.Random.DefaultPrng.init(0x9A7E_D0A1);
+    const rnd = prng.random();
+    qwen4_qsa_gather.qsa_gather_override = true;
+    defer qwen4_qsa_gather.qsa_gather_override = null;
+    defer qwen4_qsa_gather.qsa_nax_override = null;
+
+    const cases = [_]struct { s: c_int, kv: c_int, kb: c_int, bits: u8 }{
+        .{ .s = 16, .kv = 70001, .kb = 512, .bits = 8 },
+        .{ .s = 64, .kv = 33333, .kb = 512, .bits = 4 },
+        .{ .s = 256, .kv = 20002, .kb = 512, .bits = 8 },
+        .{ .s = 1024, .kv = 12345, .kb = 512, .bits = 8 },
+        .{ .s = 128, .kv = 20003, .kb = 512, .bits = 6 },
+        .{ .s = 1024, .kv = 12347, .kb = 512, .bits = 6 },
+        // Fewer visible blocks than the budget: the INT_MAX pads must never be read.
+        .{ .s = 512, .kv = 4097, .kb = 2048, .bits = 4 },
+        .{ .s = 512, .kv = 4099, .kb = 2048, .bits = 6 },
+        // A first chunk: the early rows see every block they have.
+        .{ .s = 3001, .kv = 3001, .kb = 512, .bits = 8 },
+    };
+    for (cases) |c| {
+        const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 24, c.s, 256 }, s);
+        defer _ = mlx.mlx_array_free(q);
+        const k_dense = try testRandWeightBf16(rnd, &[_]c_int{ 1, 2, c.kv, 256 }, s);
+        defer _ = mlx.mlx_array_free(k_dense);
+        const v_dense = try testRandWeightBf16(rnd, &[_]c_int{ 1, 2, c.kv, 256 }, s);
+        defer _ = mlx.mlx_array_free(v_dense);
+        const blocks_host = try qsaVerifyBlocksHost(ta, rnd, c.s, c.kv, c.kb, ratio);
+        defer ta.free(blocks_host);
+        const blocks = mlx.mlx_array_new_data(blocks_host.ptr, &[_]c_int{ 1, c.s, c.kb }, 3, .int32);
+        defer _ = mlx.mlx_array_free(blocks);
+        const mask = try qsaMaskFromBlocks(s, blocks, c.kv, ratio);
+        defer _ = mlx.mlx_array_free(mask);
+        var cache = try KVCache.initWithConfig(ta, 1, kv_quant.KVQuantConfig.affine(c.bits));
+        defer cache.deinit();
+        cache.bound(test_request_end);
+        var view = try qsaAttnCacheFixture(ta, s, k_dense, v_dense, c.kv, @divTrunc(c.kv, 2), kv_quant.KVQuantConfig.affine(c.bits), &cache);
+        defer view.deinit();
+        const scale: f32 = 1.0 / 16.0;
+        const ref = try attn256ReferenceRows(q, view.k, view.v, scale, mask, 64, s);
+        defer _ = mlx.mlx_array_free(ref);
+        const bar = try attn256UlpBar(ref, s);
+
+        for ([_]bool{ false, true }) |nax| {
+            if (nax and !(verifyQmmNaxAvailable() and qsaNaxOsOk())) continue;
+            qwen4_qsa_gather.qsa_nax_override = nax;
+            const old = (try gatherQsa256(s, q, view.k, view.v, scale, blocks, ratio)) orelse return error.GatherDeclined;
+            defer _ = mlx.mlx_array_free(old);
+            try std.testing.expectEqual(nax and c.kb == 512, qwen4_qsa_gather.qsa_gather_used_nax);
+            const got = (try gatherQsa256Packed(s, q, &view, scale, blocks, ratio)) orelse return error.PackedGatherDeclined;
+            defer _ = mlx.mlx_array_free(got);
+            try std.testing.expectEqual(nax, qwen4_qsa_gather.qsa_gather_used_nax);
+            const d_old = try attn256MaxDiff(old, ref, s);
+            const d = try attn256MaxDiff(got, ref, s);
+            const cs = try attn256Cosine(got, ref, s);
+            errdefer std.debug.print("[qsa-packed-gather] nax={} S={d} kv={d} kb={d} bits={d}: max diff {d:.6} (dense rebuild {d:.6}) cos {d:.7} (bar {d:.6})\n", .{ nax, c.s, c.kv, c.kb, c.bits, d, d_old, cs, bar });
+            try std.testing.expect(cs > 0.99999);
+            try std.testing.expect(d <= bar);
+            try std.testing.expect(d <= 1.5 * d_old + 1.0e-6);
+        }
+    }
+}
+
+
+test "qsa packed gather: serves while each packed row is staged at most 4 times (the measured crossover)" {
+    // kb 512 blocks of 4: every query row stages 2048 selected keys.
+    try std.testing.expect(qsaPackedGatherServes(64, 32768, 512, 4));
+    try std.testing.expect(qsaPackedGatherServes(256, 131072, 512, 4));
+    try std.testing.expect(!qsaPackedGatherServes(128, 32768, 512, 4));
+    try std.testing.expect(!qsaPackedGatherServes(64, 8192, 512, 4));
+    try std.testing.expect(!qsaPackedGatherServes(8192, 65536, 512, 4));
+    // Above QSA_DENSE_REBUILD_MAX_KV, packed gather always serves so prefill never dequantizes long KV dense.
+    try std.testing.expect(qsaPackedGatherServes(4096, 131_072, 512, 4));
+    try std.testing.expect(qsaPackedGatherServes(4096, 1_048_576, 512, 4));
+}
+
+
+test "qsaBatchedAttn: allocation failure after views does not deinit uninitialized DenseKVView entries" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const prev_b = qwen4_qsa_gather.qsa_batched_gather_override;
+    defer qwen4_qsa_gather.qsa_batched_gather_override = prev_b;
+    qwen4_qsa_gather.qsa_batched_gather_override = true;
+
+    // Simulate reused non-zero heap memory for `views` (alloc 1) and OOM on `blks` (alloc 2).
+    const PoisonFailAlloc = struct {
+        backing: std.mem.Allocator,
+        count: usize = 0,
+        fn alloc(ctx_ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            self.count += 1;
+            if (self.count == 2) return null;
+            const ptr = self.backing.rawAlloc(len, alignment, ret_addr) orelse return null;
+            @memset(ptr[0..len], 0x01);
+            return ptr;
+        }
+        fn resize(ctx_ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+        }
+        fn remap(ctx_ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+        fn free(ctx_ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+        const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+    };
+    var pf: PoisonFailAlloc = .{ .backing = testing.allocator };
+
+    var xfm_bytes: [@sizeOf(Trunk)]u8 align(@alignOf(Trunk)) = @splat(0);
+    const xfm: *Trunk = @ptrCast(&xfm_bytes);
+    xfm.s = s;
+    xfm.config.indexer_compress_ratio = 4;
+    xfm.allocator = .{ .ptr = &pf, .vtable = &PoisonFailAlloc.vtable };
+    var q4_bytes: [@sizeOf(@import("qwen4_exp.zig").Qwen4State)]u8 align(@alignOf(@import("qwen4_exp.zig").Qwen4State)) = @splat(0);
+    xfm.arch_state.qwen4.model = @ptrCast(&q4_bytes);
+    var cache_bytes: [@sizeOf(KVCache)]u8 align(@alignOf(KVCache)) = @splat(0);
+    const cache: *KVCache = @ptrCast(&cache_bytes);
+    var off: usize = 0;
+    var ctx: ForwardCtx = .{ .cache = cache, .moe_seq_offset = &off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    var slot: ForwardCtx = .{ .cache = cache, .moe_seq_offset = &off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    var dummy = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dummy);
+    try mlx.check(mlx.mlx_zeros(&dummy, &[_]c_int{1}, 1, .int32, s));
+    slot.arch_ctx.qwen4.qsa_blocks = dummy;
+    const slots = [_]*ForwardCtx{&slot};
+
+    try testing.expectError(error.OutOfMemory, qwen4_qsa.qsaBatchedAttn(xfm, &ctx, &slots, dummy, 0, 1, 1.0));
+}
+
+
+test "VerifyRollback: restoring after a verify ring swap preserves qsa_key_buf contents for qsaResliceToKeep" {
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const page: u64 = 1 << 20;
+    try core.arenaFor(.{ .g = page, .h = page });
+    defer core.arenaRelease() catch {};
+
+    var xfm = testTrunk("qwen4_exp");
+    xfm.allocator = testing.allocator;
+    xfm.s = s;
+    xfm.config.num_hidden_layers = 1;
+    xfm.config.indexer_compress_ratio = 32;
+    xfm.config.indexer_head_dim = 8;
+    xfm.config.indexer_n_heads = 2;
+
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    var entries = [_]SSMCacheEntry{.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false }};
+    defer qwen4_qsa_state.ssmFreeQsaState(&entries[0]);
+    entries[0].qsa_ratio = 32;
+    qsaAccel(&entries[0]).reserve_rows = 512;
+    qsaAccel(&entries[0]).end_rows = 512;
+
+    // Pre-allocate fixed QSA ring buffers (primary + alt) as a Cooler load does.
+    {
+        const w = core.widePhase();
+        defer w.end();
+        try qwen4_store.ensureQsaLayerFixed(&entries[0], 1, 8, 2, 32, 512, &xfm.config, true, s);
+    }
+    try testing.expect(qsaAccelConst(&entries[0]).key_buf.array.ctx != null);
+    try testing.expect(qsaAccelConst(&entries[0]).key_alt.array.ctx != null);
+
+    // Seed 256 distinct raw key rows: row r filled with f32(r + 1).
+    const hd: usize = 8;
+    const n_init: usize = @intCast(QSA_RING_ROWS);
+    const init_vals = try testing.allocator.alloc(f32, n_init * hd);
+    defer testing.allocator.free(init_vals);
+    for (0..n_init) |r| {
+        const v: f32 = @floatFromInt(r + 1);
+        for (0..hd) |c| init_vals[r * hd + c] = v;
+    }
+    const k_init_f32 = try mlx.newData(init_vals.ptr, &[_]c_int{ 1, @intCast(n_init), @intCast(hd) }, .float32);
+    defer _ = mlx.mlx_array_free(k_init_f32);
+    var k_init = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k_init);
+    try mlx.check(mlx.mlx_astype(&k_init, k_init_f32, .bfloat16, s));
+
+    // Seed 8 pooled blocks matching the 256 rows so `VerifyRollback` takes the `reslice_buf` fast path.
+    const n_blks: usize = n_init / 32;
+    var p_vals: [n_blks * hd]f32 = undefined;
+    for (0..n_blks) |b| {
+        const v: f32 = @floatFromInt(b + 10);
+        for (0..hd) |c| p_vals[b * hd + c] = v;
+    }
+    const p_init_f32 = try mlx.newData(&p_vals, &[_]c_int{ 1, @intCast(n_blks), @intCast(hd) }, .float32);
+    defer _ = mlx.mlx_array_free(p_init_f32);
+    var p_init = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(p_init);
+    try mlx.check(mlx.mlx_astype(&p_init, p_init_f32, .bfloat16, s));
+
+    {
+        const w = core.widePhase();
+        defer w.end();
+        try qsaAppendKeys(&xfm, &entries[0], k_init, 0);
+        try qsaAppendPooled(&xfm, &entries[0], p_init, 0);
+        entries[0].qsa_hist_rows = @intCast(n_init);
+    }
+
+    var off: usize = n_init;
+    var ctx: ForwardCtx = .{
+        .cache = &cache,
+        .moe_seq_offset = &off,
+        .ssm_entries = &entries,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
+
+    // Capture rollback snapshot (holds a view into qsa_key_buf, making it non-sole).
+    var rb = try Trunk.VerifyRollback.capture(&xfm, &ctx);
+    defer rb.deinit();
+
+    // Simulate verify appending 4 rows (triggers ring shift + swap to qsa_key_alt).
+    const n_ver: usize = 4;
+    var ver_vals: [n_ver * hd]f32 = undefined;
+    for (0..n_ver) |r| {
+        const v: f32 = @floatFromInt(1000 + r);
+        for (0..hd) |c| ver_vals[r * hd + c] = v;
+    }
+    const k_ver_f32 = try mlx.newData(&ver_vals, &[_]c_int{ 1, @intCast(n_ver), @intCast(hd) }, .float32);
+    defer _ = mlx.mlx_array_free(k_ver_f32);
+    var k_ver = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k_ver);
+    try mlx.check(mlx.mlx_astype(&k_ver, k_ver_f32, .bfloat16, s));
+
+    {
+        const w = core.widePhase();
+        defer w.end();
+        try qsaAppendKeys(&xfm, &entries[0], k_ver, @intCast(n_init));
+        entries[0].qsa_hist_rows = @intCast(n_init + n_ver);
+    }
+
+    // Roll back verify completely (0 accepted).
+    rb.restore();
+    try testing.expectEqual(@as(c_int, @intCast(n_blks)), qwen4_qsa_state.qsaAccelConst(&entries[0]).pooled_blocks);
+    try testing.expect(entries[0].qsa_pooled.ctx != null);
+
+    // Downstream qsaResliceToKeep slices entry.qsa_key_buf: must still hold rows [1..256], NOT shifted [5..256, 1000..1003].
+    {
+        const w = core.widePhase();
+        defer w.end();
+        try testing.expect(try qwen4_qsa_state.qsaResliceToKeep(&entries[0], @intCast(n_init), s));
+    }
+    var out_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out_f32);
+    try mlx.check(mlx.mlx_astype(&out_f32, entries[0].aux_state, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(out_f32));
+    const got = mlx.mlx_array_data_float32(out_f32).?[0 .. n_init * hd];
+    try testing.expectApproxEqAbs(@as(f32, 1.0), got[0], 0.01);
+    try testing.expectApproxEqAbs(@as(f32, @floatFromInt(n_init)), got[(n_init - 1) * hd], 0.01);
+
+    // `ssmFreeQsaState` must also release `qsa_key_alt` and `qsa_pooled_alt` (no VRAM leak on teardown).
+    qwen4_qsa_state.ssmFreeQsaState(&entries[0]);
+    try testing.expect(qsaAccelConst(&entries[0]).key_buf.array.ctx == null);
+    try testing.expect(qsaAccelConst(&entries[0]).key_alt.array.ctx == null);
+    try testing.expect(qsaAccelConst(&entries[0]).pooled_buf.array.ctx == null);
+    try testing.expect(qsaAccelConst(&entries[0]).pooled_alt.array.ctx == null);
+}
+

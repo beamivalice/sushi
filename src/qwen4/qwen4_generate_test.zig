@@ -1499,8 +1499,8 @@ test "PrefillJob.init reserves Qwen4 MTP head QSA only for its own MTP cache and
         .{ .ctx = slot_a.ctx, .pinned_prefill_chunk = 8, .mtp_enabled = true, .mtp = mtp_head },
     );
     defer job_a.deinit();
-    const a_head_reserve = q4.mtp.?.entry.qsa_reserve_rows;
-    const a_head_end = q4.mtp.?.entry.qsa_end_rows;
+    const a_head_reserve = qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows;
+    const a_head_end = qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).end_rows;
     try testing.expectEqual(@as(usize, 16), a_head_reserve);
     try testing.expectEqual(slot_a.cache.end_tokens, a_head_end);
 
@@ -1521,10 +1521,10 @@ test "PrefillJob.init reserves Qwen4 MTP head QSA only for its own MTP cache and
         .{ .ctx = slot_b.ctx, .pinned_prefill_chunk = 8, .mtp_enabled = false, .mtp = null },
     );
     defer job_b.deinit();
-    try testing.expectEqual(@as(usize, 64), slot_b.entries[0].qsa_reserve_rows);
-    try testing.expectEqual(slot_b.cache.end_tokens, slot_b.entries[0].qsa_end_rows);
-    try testing.expectEqual(a_head_reserve, q4.mtp.?.entry.qsa_reserve_rows);
-    try testing.expectEqual(a_head_end, q4.mtp.?.entry.qsa_end_rows);
+    try testing.expectEqual(@as(usize, 64), qwen4_qsa_state.qsaAccelConst(&slot_b.entries[0]).reserve_rows);
+    try testing.expectEqual(slot_b.cache.end_tokens, qwen4_qsa_state.qsaAccelConst(&slot_b.entries[0]).end_rows);
+    try testing.expectEqual(a_head_reserve, qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows);
+    try testing.expectEqual(a_head_end, qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).end_rows);
 
     job_b.deinit();
     job_a.deinit();
@@ -1553,9 +1553,9 @@ test "PrefillJob.init reserves Qwen4 MTP head QSA only for its own MTP cache and
     );
     defer job_c.deinit();
     try testing.expectEqual(@as(usize, 64), job_c.mtp_position_base);
-    try testing.expectEqual(@as(usize, 88 - 64), q4.mtp.?.entry.qsa_reserve_rows);
-    try testing.expectEqual(slot_c.cache.end_tokens - 64, q4.mtp.?.entry.qsa_end_rows);
-    try testing.expectEqual(slot_c.cache.end_tokens, slot_c.entries[0].qsa_end_rows);
+    try testing.expectEqual(@as(usize, 88 - 64), qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows);
+    try testing.expectEqual(slot_c.cache.end_tokens - 64, qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).end_rows);
+    try testing.expectEqual(slot_c.cache.end_tokens, qwen4_qsa_state.qsaAccelConst(&slot_c.entries[0]).end_rows);
 }
 
 test "PrefillJob.init on Qwen4 Cooler keeps another slot MTP head QSA hold intact and subtracts mtp_position_base (QWEN4_STQ_TINY)" {
@@ -1597,8 +1597,8 @@ test "PrefillJob.init on Qwen4 Cooler keeps another slot MTP head QSA hold intac
                 .{ .ctx = slot_a.ctx, .mtp_enabled = true, .mtp = mtp_head },
             );
             defer job_a.deinit();
-            const a_head_reserve = q4.mtp.?.entry.qsa_reserve_rows;
-            const a_head_end = q4.mtp.?.entry.qsa_end_rows;
+            const a_head_reserve = qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows;
+            const a_head_end = qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).end_rows;
             try testing.expectEqual(slot_a.cache.end_tokens, a_head_reserve);
             try testing.expectEqual(slot_a.cache.end_tokens, a_head_end);
 
@@ -1617,8 +1617,8 @@ test "PrefillJob.init on Qwen4 Cooler keeps another slot MTP head QSA hold intac
                 .{ .ctx = slot_b.ctx, .mtp_enabled = false, .mtp = null },
             );
             defer job_b.deinit();
-            try testing.expectEqual(a_head_reserve, q4.mtp.?.entry.qsa_reserve_rows);
-            try testing.expectEqual(a_head_end, q4.mtp.?.entry.qsa_end_rows);
+            try testing.expectEqual(a_head_reserve, qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows);
+            try testing.expectEqual(a_head_end, qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).end_rows);
 
             job_b.deinit();
             job_a.deinit();
@@ -1643,9 +1643,9 @@ test "PrefillJob.init on Qwen4 Cooler keeps another slot MTP head QSA hold intac
                 },
             );
             defer job_c.deinit();
-            try testing.expectEqual(slot_c.cache.end_tokens - 64, q4.mtp.?.entry.qsa_reserve_rows);
-            try testing.expectEqual(slot_c.cache.end_tokens - 64, q4.mtp.?.entry.qsa_end_rows);
-            try testing.expectEqual(slot_c.cache.end_tokens, slot_c.entries[0].qsa_end_rows);
+            try testing.expectEqual(slot_c.cache.end_tokens - 64, qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows);
+            try testing.expectEqual(slot_c.cache.end_tokens - 64, qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).end_rows);
+            try testing.expectEqual(slot_c.cache.end_tokens, qwen4_qsa_state.qsaAccelConst(&slot_c.entries[0]).end_rows);
         }
     }.run);
 }
@@ -1695,15 +1695,15 @@ test "qwen4MtpStateNew starts with clean QSA reservation metadata instead of inh
         .{ .ctx = slot_a.ctx, .pinned_prefill_chunk = 8, .mtp_enabled = true, .mtp = mtp_head },
     );
     defer job_a.deinit();
-    try testing.expectEqual(@as(usize, 64), q4.mtp.?.entry.qsa_reserve_rows);
-    try testing.expectEqual(slot_a.cache.end_tokens, q4.mtp.?.entry.qsa_end_rows);
+    try testing.expectEqual(@as(usize, 64), qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows);
+    try testing.expectEqual(slot_a.cache.end_tokens, qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).end_rows);
 
     // Direct qwen4MtpStateNew while Slot A is active must preserve qsa_ratio only and zero QSA holds.
     var fresh = try qwen4_mtp.qwen4MtpStateNew(&xfm);
     defer fresh.deinit();
     try testing.expectEqual(@as(c_int, 8), fresh.entry.qsa_ratio);
-    try testing.expectEqual(@as(usize, 0), fresh.entry.qsa_reserve_rows);
-    try testing.expectEqual(@as(usize, 0), fresh.entry.qsa_end_rows);
+    try testing.expectEqual(@as(usize, 0), qwen4_qsa_state.qsaAccelConst(&fresh.entry).reserve_rows);
+    try testing.expectEqual(@as(usize, 0), qwen4_qsa_state.qsaAccelConst(&fresh.entry).end_rows);
 
     // Slot B: short MTP request initialized while Slot A is active must get its own reservation (16), not Slot A's (64).
     var slot_b = try SpecWarmSlot.init(&xfm, .dense, 1);
@@ -1721,8 +1721,8 @@ test "qwen4MtpStateNew starts with clean QSA reservation metadata instead of inh
         .{ .ctx = slot_b.ctx, .pinned_prefill_chunk = 8, .mtp_enabled = true, .mtp = mtp_head },
     );
     defer job_b.deinit();
-    try testing.expectEqual(@as(usize, 16), q4.mtp.?.entry.qsa_reserve_rows);
-    try testing.expectEqual(slot_b.cache.end_tokens, q4.mtp.?.entry.qsa_end_rows);
+    try testing.expectEqual(@as(usize, 16), qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows);
+    try testing.expectEqual(slot_b.cache.end_tokens, qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).end_rows);
 }
 
 test "PrefillJob DFlash stepping, mid-prefill abort, and fault unwind (QWEN4_STQ_TINY)" {
@@ -1946,15 +1946,16 @@ test "qwen4: qwen4MtpShrinkToRows settles and evicts oversized stores under a ti
     const used_blocks: c_int = 8; // 2 KiB live slice
     const hd: c_int = 128;
 
-    // Case 1: direct view over oversized qsa_pooled_buf.
+    // Case 1: direct view over oversized pooled_buf.
     // Under a zero-slack pool budget (`budget(0)`), shrink must take room via `roomFor`,
     // evaluate the copy, and settle/evict the 512 KiB store immediately WITHOUT `mlx.engine.close()`.
     {
-        live_entry.qsa_pooled_buf = try mlx_pages.reserveBuffer(&.{ 1, cap_blocks, hd }, .bfloat16, s);
+        const qa = qwen4_qsa_state.qsaAccel(live_entry);
+        qa.pooled_buf = try mlx_pages.reserveBuffer(&.{ 1, cap_blocks, hd }, .bfloat16, s);
         live_entry.qsa_pooled = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_slice(
             &live_entry.qsa_pooled,
-            live_entry.qsa_pooled_buf.array,
+            qa.pooled_buf.array,
             &[_]c_int{ 0, 0, 0 },
             3,
             &[_]c_int{ 1, used_blocks, hd },
@@ -1963,7 +1964,7 @@ test "qwen4: qwen4MtpShrinkToRows settles and evicts oversized stores under a ti
             3,
             s,
         ));
-        live_entry.qsa_pooled_blocks = used_blocks;
+        qa.pooled_blocks = used_blocks;
         mlx.engine.close();
         mlx.engine.trim();
 
@@ -1980,7 +1981,7 @@ test "qwen4: qwen4MtpShrinkToRows settles and evicts oversized stores under a ti
         // Still NO `mlx.engine.close()` before `trim()`: the old 512 KiB store must already be settled and evicted.
         mlx.engine.trim();
         const after_total = mlx.engine.poolTotal();
-        try testing.expect(live_entry.qsa_pooled_buf.array.ctx == null);
+        try testing.expect(qwen4_qsa_state.qsaAccelConst(live_entry).pooled_buf.array.ctx == null);
         try testing.expectEqual(small_len, core.of(live_entry.qsa_pooled).store.len);
         try testing.expect(after_total < before_total);
         try testing.expect(before_total - after_total >= 256 * 1024);
@@ -1995,20 +1996,21 @@ test "qwen4: qwen4MtpShrinkToRows settles and evicts oversized stores under a ti
     }
 
     // Case 2: detached view left by `qwen4MtpTruncate` staying within the same QSA block
-    // (`qsa_pooled_buf == .none` while `qsa_pooled` still pins the 512 KiB reservation store).
+    // (`pooled_buf == .none` while `qsa_pooled` still pins the 512 KiB reservation store).
     {
         const m = &t.arch_state.qwen4.mtp.?;
         m.seq_offset = 35;
         live_entry.qsa_ratio = 4;
         live_entry.qsa_hist_rows = 35;
-        live_entry.qsa_key_rows = 3;
+        const qa = qwen4_qsa_state.qsaAccel(live_entry);
+        qa.key_rows = 3;
         live_entry.aux_state = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_zeros(&live_entry.aux_state, &[_]c_int{ 1, 3, hd }, 3, .bfloat16, s));
-        live_entry.qsa_pooled_buf = try mlx_pages.reserveBuffer(&.{ 1, cap_blocks, hd }, .bfloat16, s);
+        qa.pooled_buf = try mlx_pages.reserveBuffer(&.{ 1, cap_blocks, hd }, .bfloat16, s);
         live_entry.qsa_pooled = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_slice(
             &live_entry.qsa_pooled,
-            live_entry.qsa_pooled_buf.array,
+            qa.pooled_buf.array,
             &[_]c_int{ 0, 0, 0 },
             3,
             &[_]c_int{ 1, used_blocks, hd },
@@ -2017,16 +2019,16 @@ test "qwen4: qwen4MtpShrinkToRows settles and evicts oversized stores under a ti
             3,
             s,
         ));
-        live_entry.qsa_pooled_blocks = used_blocks;
+        qa.pooled_blocks = used_blocks;
         mlx.engine.close();
         mlx.engine.trim();
 
-        // Truncate 35 -> 34 stays in block 8 (`34 / 4 == 8 == used_blocks`): `qsa_pooled_buf` is cleared
+        // Truncate 35 -> 34 stays in block 8 (`34 / 4 == 8 == used_blocks`): `pooled_buf` is cleared
         // to `.none` and `truncatePooled` returns early, leaving `qsa_pooled` as a detached view over 512 KiB.
         try qwen4_mtp.qwen4MtpTruncate(&t, 34);
         mlx.engine.close();
         mlx.engine.trim();
-        try testing.expect(live_entry.qsa_pooled_buf.array.ctx == null);
+        try testing.expect(qwen4_qsa_state.qsaAccelConst(live_entry).pooled_buf.array.ctx == null);
         try testing.expect(live_entry.qsa_pooled.ctx != null);
         const small_len = core.of(live_entry.qsa_pooled).nbytes();
         try testing.expect(core.of(live_entry.qsa_pooled).store.len > small_len);
@@ -2046,23 +2048,24 @@ test "qwen4: qwen4MtpShrinkToRows settles and evicts oversized stores under a ti
 
     // Case 3: rank < 2 or zero-block pooled bank cleanly frees to null instead of panicking or copying 0 elements.
     {
-        live_entry.qsa_pooled_buf = try mlx_pages.reserveBuffer(&.{ 1, cap_blocks, hd }, .bfloat16, s);
+        const qa = qwen4_qsa_state.qsaAccel(live_entry);
+        qa.pooled_buf = try mlx_pages.reserveBuffer(&.{ 1, cap_blocks, hd }, .bfloat16, s);
         live_entry.qsa_pooled = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_zeros(&live_entry.qsa_pooled, &[_]c_int{4}, 1, .bfloat16, s));
-        live_entry.qsa_pooled_blocks = 1;
+        qa.pooled_blocks = 1;
         try qwen4_mtp.qwen4MtpShrinkToRows(&t);
         try testing.expect(live_entry.qsa_pooled.ctx == null);
-        try testing.expect(live_entry.qsa_pooled_buf.array.ctx == null);
-        try testing.expectEqual(@as(c_int, 0), live_entry.qsa_pooled_blocks);
+        try testing.expect(qwen4_qsa_state.qsaAccelConst(live_entry).pooled_buf.array.ctx == null);
+        try testing.expectEqual(@as(c_int, 0), qwen4_qsa_state.qsaAccelConst(live_entry).pooled_blocks);
 
-        live_entry.qsa_pooled_buf = try mlx_pages.reserveBuffer(&.{ 1, cap_blocks, hd }, .bfloat16, s);
+        qwen4_qsa_state.qsaAccel(live_entry).pooled_buf = try mlx_pages.reserveBuffer(&.{ 1, cap_blocks, hd }, .bfloat16, s);
         live_entry.qsa_pooled = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_zeros(&live_entry.qsa_pooled, &[_]c_int{ 1, 0, hd }, 3, .bfloat16, s));
-        live_entry.qsa_pooled_blocks = 1;
+        qwen4_qsa_state.qsaAccel(live_entry).pooled_blocks = 1;
         try qwen4_mtp.qwen4MtpShrinkToRows(&t);
         try testing.expect(live_entry.qsa_pooled.ctx == null);
-        try testing.expect(live_entry.qsa_pooled_buf.array.ctx == null);
-        try testing.expectEqual(@as(c_int, 0), live_entry.qsa_pooled_blocks);
+        try testing.expect(qwen4_qsa_state.qsaAccelConst(live_entry).pooled_buf.array.ctx == null);
+        try testing.expectEqual(@as(c_int, 0), qwen4_qsa_state.qsaAccelConst(live_entry).pooled_blocks);
     }
 }
 

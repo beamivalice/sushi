@@ -15,7 +15,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-kv-cache](engine-k
 | `src/prefix_cache.zig` | Hot prefix cache struct, public types, lifecycle, and method delegations (`--prefix-cache-mem`, `max_kv_tokens` eviction) |
 | `src/prefix_cache_index.zig`, `src/prefix_cache_evict.zig`, `src/prefix_cache_commit.zig` | Hot prefix cache focused modules: RAM lookup/restore (resetting target cache on failed spec clamp or `QsaHistoryGap`) & digests; takeover/checkout, trim math (skipping released checkpoints on all arms, strict reclaim progress) & eviction; commit, SSD spill/flush & checkpoint donors |
 | `src/scheduler/prefix_ops.zig` | Scheduler-level commit, SSD-only/Cooler `shrinkForCommit` guard (`hc.ram_enabled`), `finalizeSlotOnce`, and state release orchestration |
-| `src/ssm_cache.zig` | GDN/SSM checkpoint capture, RAM/disk checkpoint retention, and Qwen4 QSA history auxiliary helpers |
+| `src/ssm_cache.zig` | Shared GDN/SSM checkpoint capture, RAM/disk checkpoint retention, and type-erased `ReplaySlot`/`AuxSlot`/`AuxHooks` seams (QSA accelerator state lives in `src/qwen4/qwen4_qsa_state.zig`) |
 | `src/live_points.zig` | Live restore-point tracking (`onDisk`, `markOnDisk`, `anyUnflushed`, `write`, `releaseOffGrid`, `flush`) shared by DeepSeek-V4.1 and Hy4-Flash |
 | `src/arch/prefix_controller.zig` | Unified arch-agnostic restore-point & seat prefix controller (`Lives`, `Controller`, `EngineBridge`, pure cursor/point invariants, seat lifecycle, write-through, flush, rollback, and whole/stepped SSD restore `DiskJob`), host-tier tested |
 | `src/kv_disk_cache.zig` | SSD tier struct, public types, lifecycle, and method delegations (`--prefix-cache-disk`) |

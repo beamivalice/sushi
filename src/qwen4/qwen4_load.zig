@@ -251,7 +251,7 @@ fn specWarmHead(self: *Trunk, stream_row: mlx.mlx_array) !void {
     defer st.deinit();
     // No request runs the warm: its head state is bound at the two one-row steps it writes.
     st.cache.bound(2);
-    st.entry.qsa_end_rows = 2;
+    @import("qwen4_qsa_state.zig").qsaAccel(&st.entry).end_rows = 2;
     if (self.arch_state.qwen4.plans != null) {
         var live = qwen4_mtp.qwen4MtpLiveState(&st);
         try @import("qwen4_store.zig").reserveMtpLive(self, &live, 2);

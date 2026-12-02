@@ -889,7 +889,7 @@ pub const ModelConfig = struct {
     }
 
     /// f32 bytes per token of the QSA block-score operand a live slot holds
-    /// (`SSMCacheEntry.qsa_score_bank`). Never in an entry. Zero without an indexer.
+    /// (`QsaEntryAccel.score_bank`). Never in an entry. Zero without an indexer.
     pub fn qsaScoreBankBytesPerToken(self: *const ModelConfig) u64 {
         if (self.fact("latent_kv")) return 0;
         if (self.indexer_budget == 0 or self.indexer_head_dim == 0) return 0;

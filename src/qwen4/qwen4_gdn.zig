@@ -1,7 +1,8 @@
 const trunk_mod = @import("../trunk.zig");
 const QsaCfgCache = trunk_mod.QsaCfgCache;
 const qwen4_common = @import("qwen4_common.zig");
-const qwen4_state = @import("qwen4_state.zig");
+const model = @import("../model.zig");
+const mtp_mod = @import("../mtp.zig");
 const trunk_helpers_test = @import("../trunk_helpers_test.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const fixed_ring = @import("../tensor/plan/fixed_ring.zig");
@@ -27,6 +28,14 @@ const attn256RandBf16Scaled = test_support.attn256RandBf16Scaled;
 const bf16Trunc = test_support.bf16Trunc;
 const evalToF32 = test_support.evalToF32;
 const qkvExpectBitsEqual = test_support.qkvExpectBitsEqual;
+/// The widest verify block whose rows keep their decode tick's arithmetic: a trellis trunk's linears keep a row's
+/// one-row arm only to `rowsMax` rows, past which they take the sorted GEMM; an affine trunk's, at every width.
+pub fn verifyRowsMax(config: *const model.ModelConfig) ?usize {
+    if (config.trunk_quant == null) return null;
+    const rows = sushi_exl3.project_rows.rowsMax(.{ .exact = true, .wide = true });
+    return @min(mtp_mod.MAX_DEPTH + 1, @as(usize, @intCast(rows)));
+}
+
 const GDN_KERNEL_HEADER = trunk_mod.GDN_KERNEL_HEADER;
 const KVCache = trunk_mod.KVCache;
 const LinearAttnWeights = trunk_mod.LinearAttnWeights;
@@ -2660,7 +2669,7 @@ fn gdnRecurLayerCase(wide: bool, projs: []const GdnProjections) !void {
     const state0 = try gdnRecurRand(rnd, &.{ 1, hv, 128, 128 }, 1.0, if (wide) .float32 else .bfloat16, s);
     defer _ = mlx.mlx_array_free(state0);
     // The widest verify the engine plans for this trunk, where every row still has its decode tick's bits.
-    const rows_max = qwen4_state.Ctx.verifyRowsMax(&xfm.config) orelse gdn_decode.MAX_SEQ;
+    const rows_max = verifyRowsMax(&xfm.config) orelse gdn_decode.MAX_SEQ;
     const widest: c_int = @min(gdn_decode.MAX_SEQ, @as(c_int, @intCast(rows_max)));
     const seqs = [_]c_int{ 1, 2, 3, widest };
 
@@ -2731,10 +2740,10 @@ fn gdnRecurLayerCase(wide: bool, projs: []const GdnProjections) !void {
                         .spec_state_seq = if (e.spec_state_seq.ctx != null) try gdnRecurRef(e.spec_state_seq) else .{ .ctx = null },
                         .spec_conv_input = try gdnRecurRef(e.spec_conv_input),
                     };
-                    if (e.spec_replay.held()) {
-                        var rep = e.spec_replay;
+                    if (gdn_decode.replayConst(&e.spec_replay)) |src_rep| {
+                        var rep = src_rep.*;
                         rep.pre_state = try gdnRecurRef(rep.pre_state);
-                        try back.spec_replay.hold(rep.pre_state, rep.geo, .{
+                        try gdn_decode.replaySlot(&back.spec_replay).hold(rep.pre_state, rep.geo, .{
                             .qkv = .{},
                             .a = rep.a,
                             .b = rep.b,
@@ -3132,6 +3141,718 @@ pub fn prepareSharedConstants(self: *Trunk) !void {
     }
 }
 
+const GdnStageDims = struct {
+    num_k_heads: c_int,
+    num_v_heads: c_int,
+    dk: c_int,
+    dv: c_int,
+    key_dim: c_int,
+    value_dim: c_int,
+    conv_dim: c_int,
+    kernel: c_int,
+    batch: c_int,
+    seq_len: c_int,
+    is_prefill: bool,
+    skip_output: bool,
+};
+
+const GdnProjected = struct {
+    qkv: mlx.mlx_array = .{},
+    z: mlx.mlx_array = .{},
+    a: mlx.mlx_array = .{},
+    b: mlx.mlx_array = .{},
+    ab_packed: bool = false,
+
+    fn deinit(self: *GdnProjected) void {
+        if (self.qkv.ctx != null) _ = mlx.mlx_array_free(self.qkv);
+        if (self.z.ctx != null) _ = mlx.mlx_array_free(self.z);
+        if (self.a.ctx != null) _ = mlx.mlx_array_free(self.a);
+        if (self.b.ctx != null) _ = mlx.mlx_array_free(self.b);
+        self.* = .{};
+    }
+};
+
+const GdnStagePrework = struct {
+    q_scaled: mlx.mlx_array = .{},
+    k_scaled: mlx.mlx_array = .{},
+    v_heads: mlx.mlx_array = .{},
+    g: mlx.mlx_array = .{},
+    beta: mlx.mlx_array = .{},
+    fused_prework: bool = false,
+
+    fn deinit(self: *GdnStagePrework) void {
+        if (self.q_scaled.ctx != null) _ = mlx.mlx_array_free(self.q_scaled);
+        if (self.k_scaled.ctx != null) _ = mlx.mlx_array_free(self.k_scaled);
+        if (self.v_heads.ctx != null) _ = mlx.mlx_array_free(self.v_heads);
+        if (self.g.ctx != null) _ = mlx.mlx_array_free(self.g);
+        if (self.beta.ctx != null) _ = mlx.mlx_array_free(self.beta);
+        self.* = .{};
+    }
+};
+
+fn storeConvState(ssm: *SSMCacheEntry, next: *mlx.mlx_array, s: mlx.mlx_stream) !void {
+    if (ssm.conv_state.ctx != null) _ = mlx.mlx_array_free(ssm.conv_state);
+    ssm.conv_state = .{ .ctx = null };
+    if (ssm.conv_fixed[0] != null) {
+        ssm.conv_state = try fixed_ring.storeFixedPair(&ssm.conv_fixed, &ssm.conv_turn, next.*, @intCast(mlx.mlx_array_size(next.*)), s);
+    } else {
+        ssm.conv_state = next.*;
+        next.* = .{ .ctx = null };
+    }
+}
+
+fn storeSsmState(ssm: *SSMCacheEntry, next: *mlx.mlx_array, clear_replay: bool, s: mlx.mlx_stream) !void {
+    if (ssm.ssm_state.ctx != null) _ = mlx.mlx_array_free(ssm.ssm_state);
+    ssm.ssm_state = .{ .ctx = null };
+    if (clear_replay) ssm.spec_replay.deinit();
+    if (ssm.ssm_fixed[0] != null) {
+        ssm.ssm_state = try fixed_ring.storeFixedPair(&ssm.ssm_fixed, &ssm.ssm_turn, next.*, @intCast(mlx.mlx_array_size(next.*)), s);
+    } else {
+        ssm.ssm_state = next.*;
+        next.* = .{ .ctx = null };
+    }
+}
+
+fn storeSpecConvInput(ssm: *SSMCacheEntry, next: *mlx.mlx_array, s: mlx.mlx_stream) !void {
+    if (ssm.spec_conv_input.ctx != null) _ = mlx.mlx_array_free(ssm.spec_conv_input);
+    ssm.spec_conv_input = .{ .ctx = null };
+    if (ssm.spec_conv_fixed != null) {
+        ssm.spec_conv_input = try fixed_ring.storeFixed(&ssm.spec_conv_fixed, next.*, @intCast(mlx.mlx_array_size(next.*)), s);
+    } else {
+        ssm.spec_conv_input = next.*;
+        next.* = .{ .ctx = null };
+    }
+}
+
+fn storeSpecStateSeq(ssm: *SSMCacheEntry, next: *mlx.mlx_array, s: mlx.mlx_stream) !void {
+    if (ssm.spec_state_seq.ctx != null) _ = mlx.mlx_array_free(ssm.spec_state_seq);
+    ssm.spec_state_seq = .{ .ctx = null };
+    ssm.spec_replay.deinit();
+    if (ssm.spec_state_fixed != null) {
+        ssm.spec_state_seq = try fixed_ring.storeFixed(&ssm.spec_state_fixed, next.*, @intCast(mlx.mlx_array_size(next.*)), s);
+    } else {
+        ssm.spec_state_seq = next.*;
+        next.* = .{ .ctx = null };
+    }
+}
+
+fn holdSpecReplay(ssm: *SSMCacheEntry, geo: gdn_decode.Geometry, inputs: gdn_decode.Inputs, ab_packed: bool, s: mlx.mlx_stream) !void {
+    if (ssm.spec_state_seq.ctx != null) _ = mlx.mlx_array_free(ssm.spec_state_seq);
+    ssm.spec_state_seq = .{ .ctx = null };
+    ssm.spec_replay.deinit();
+    if (ab_packed and ssm.spec_ab_fixed != null) {
+        const ab_view = try fixed_ring.storeFixed(&ssm.spec_ab_fixed, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), s);
+        defer _ = mlx.mlx_array_free(ab_view);
+        var fixed_inputs = inputs;
+        fixed_inputs.a = ab_view;
+        fixed_inputs.b = ab_view;
+        const pre_state = ssm.ssm_state;
+        ssm.ssm_state = .{ .ctx = null };
+        try gdn_decode.replaySlot(&ssm.spec_replay).hold(pre_state, geo, fixed_inputs);
+    } else if (!ab_packed and (ssm.spec_a_fixed != null or ssm.spec_ab_fixed != null) and ssm.spec_b_fixed != null) {
+        const a_slot = if (ssm.spec_a_fixed != null) &ssm.spec_a_fixed else &ssm.spec_ab_fixed;
+        const a_view = try fixed_ring.storeFixed(a_slot, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), s);
+        defer _ = mlx.mlx_array_free(a_view);
+        const b_view = try fixed_ring.storeFixed(&ssm.spec_b_fixed, inputs.b, @intCast(mlx.mlx_array_size(inputs.b)), s);
+        defer _ = mlx.mlx_array_free(b_view);
+        var fixed_inputs = inputs;
+        fixed_inputs.a = a_view;
+        fixed_inputs.b = b_view;
+        const pre_state = ssm.ssm_state;
+        ssm.ssm_state = .{ .ctx = null };
+        try gdn_decode.replaySlot(&ssm.spec_replay).hold(pre_state, geo, fixed_inputs);
+    } else {
+        const pre_state = ssm.ssm_state;
+        ssm.ssm_state = .{ .ctx = null };
+        try gdn_decode.replaySlot(&ssm.spec_replay).hold(pre_state, geo, inputs);
+    }
+}
+
+/// Stage 1: Resolve or compute GDN input projections (`qkv`, `z`, `a`, `b`), taking ownership of
+/// caller-supplied `projected` slices when present.
+fn projectGdnInputs(
+    self: *Trunk,
+    x: mlx.mlx_array,
+    la: *const LinearAttnWeights,
+    dims: GdnStageDims,
+    projected: ?GdnVerifyInputs,
+) !GdnProjected {
+    var out: GdnProjected = .{};
+    errdefer out.deinit();
+    if (projected) |values| {
+        out.qkv = values.qkv;
+        out.z = values.z;
+        out.a = values.a;
+        out.b = values.b;
+        out.ab_packed = la.ab != .absent and mlx.getShape(out.a)[2] == 2 * dims.num_v_heads;
+    } else if (dims.batch > 0 and dims.seq_len > 0 and
+        @as(usize, @intCast(dims.batch)) * @as(usize, @intCast(dims.seq_len)) >= @min(affine_int8.MIN_M, @min(fp8_int8.block_min_m, fp8_int8.mxfp8_min_m)))
+    {
+        if (la.ab != .absent) {
+            var outs3: [3]mlx.mlx_array = undefined;
+            try self.qmatmulShared(x, &.{ &la.qkv, &la.z, &la.ab }, &outs3);
+            out.qkv = outs3[0];
+            out.z = outs3[1];
+            out.a = outs3[2];
+            out.b = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&out.b, out.a));
+            out.ab_packed = true;
+        } else {
+            var outs4: [4]mlx.mlx_array = undefined;
+            try self.qmatmulShared(x, &.{ &la.qkv, &la.z, &la.a, &la.b }, &outs4);
+            out.qkv = outs4[0];
+            out.z = outs4[1];
+            out.a = outs4[2];
+            out.b = outs4[3];
+        }
+    } else {
+        const proj = try gdnProjGpu(self, x, la);
+        out.qkv = proj.qkv;
+        out.z = proj.z;
+        if (la.ab != .absent) {
+            out.a = try self.qmatmul(x, &la.ab);
+            out.b = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&out.b, out.a));
+            out.ab_packed = true;
+        } else {
+            out.a = try self.qmatmul(x, &la.a);
+            out.b = try self.qmatmul(x, &la.b);
+        }
+    }
+    return out;
+}
+
+/// Stage 2: Fused decode/verify recurrence fast path (mlx-serve #517 port). Returns `null` when
+/// geometry or runtime switches decline to the general prework + recurrence chain.
+fn tryGdnDecodeRecur(
+    self: *Trunk,
+    la: *const LinearAttnWeights,
+    ssm: *SSMCacheEntry,
+    dims: GdnStageDims,
+    proj: *const GdnProjected,
+    inv_scale_sq: mlx.mlx_array,
+    inv_sqrt_sc: mlx.mlx_array,
+) !?mlx.mlx_array {
+    const cfg = &self.config;
+    if (!(dims.batch == 1 and dims.kernel == 4 and ssm.initialized and ssm.conv_state.ctx != null and
+        ssm.ssm_state.ctx != null and (if (self.spec_capture_ssm) dims.seq_len >= 2 else dims.seq_len == 1) and
+        !cfg.kda_vector_gate and !qwen4Standin().gdn_recur and
+        !diagEnvOnCached(&gdn_check_env, "QWEN4_GDN_CHECK") and gdnDecodeRecurEnabled()))
+    {
+        return null;
+    }
+    const geo = gdn_decode.Geometry{ .hk = dims.num_k_heads, .hv = dims.num_v_heads, .dk = dims.dk, .dv = dims.dv };
+    const inputs = gdn_decode.Inputs{
+        .qkv = proj.qkv,
+        .a = proj.a,
+        .b = proj.b,
+        .conv_state = ssm.conv_state,
+        .ssm_state = ssm.ssm_state,
+        .conv_w = la.conv1d_w,
+        .A_log = la.A_log,
+        .dt_bias = la.dt_bias,
+        .q_scale = inv_scale_sq,
+        .k_scale = inv_sqrt_sc,
+        .gate_dtype = cfg.gdnGateDtype(),
+    };
+    if (self.arch_state.qwen4.gdn_eps == null) self.arch_state.qwen4.gdn_eps = try mlx.newFloat(cfg.rms_norm_eps);
+    const eps = self.arch_state.qwen4.gdn_eps.?;
+
+    if (self.spec_capture_ssm and gdnVerifyFoldFor(dims.seq_len)) {
+        if (try gdn_decode.stepFold(geo, dims.seq_len, inputs, proj.z, la.norm_w, eps, !cfg.kda_sigmoid_out_gate, self.s)) |result| {
+            var f = result;
+            defer f.deinit();
+            try storeSpecConvInput(ssm, &f.conv_input, self.s);
+            try storeSpecStateSeq(ssm, &f.state_seq, self.s);
+            try storeConvState(ssm, &f.conv_state, self.s);
+            try storeSsmState(ssm, &f.ssm_state, false, self.s);
+            gdn_verify_recur_engaged = true;
+            if (!gdn_verify_fold_engaged) {
+                gdn_verify_fold_engaged = true;
+                log.info("[gdn] verify fold engaged: S={d} Hk={d} Hv={d}\n", .{ dims.seq_len, dims.num_k_heads, dims.num_v_heads });
+            }
+            return if (dims.skip_output) try standinRef(f.gated) else try self.qmatmul(f.gated, &la.out);
+        }
+    }
+    if (dims.seq_len == 1 and !self.spec_capture_ssm and gdnDecodeFusedEnabled()) {
+        if (try gdn_decode.stepFoldDecode(geo, inputs, proj.z, la.norm_w, eps, !cfg.kda_sigmoid_out_gate, self.s)) |result| {
+            var f = result;
+            defer f.deinit();
+            try storeConvState(ssm, &f.conv_state, self.s);
+            try storeSsmState(ssm, &f.ssm_state, true, self.s);
+            if (!gdn_decode_recur_engaged) {
+                gdn_decode_recur_engaged = true;
+                log.info("[gdn] decode fold engaged: Hk={d} Hv={d}\n", .{ dims.num_k_heads, dims.num_v_heads });
+            }
+            return if (dims.skip_output) try standinRef(f.gated) else try self.qmatmul(f.gated, &la.out);
+        }
+    }
+    if (self.spec_capture_ssm and dims.seq_len >= 2 and gdnDecodeFusedEnabled()) {
+        if (try gdn_decode.stepFoldNocap(geo, dims.seq_len, inputs, proj.z, la.norm_w, eps, !cfg.kda_sigmoid_out_gate, self.s)) |result| {
+            var f = result;
+            defer f.deinit();
+            try storeSpecConvInput(ssm, &f.conv_input, self.s);
+            try holdSpecReplay(ssm, geo, inputs, proj.ab_packed, self.s);
+            try storeConvState(ssm, &f.conv_state, self.s);
+            try storeSsmState(ssm, &f.ssm_state, false, self.s);
+            gdn_verify_recur_engaged = true;
+            if (!gdn_verify_nocap_fold_engaged) {
+                gdn_verify_nocap_fold_engaged = true;
+                log.info("[gdn] verify nocap fold engaged: S={d} Hk={d} Hv={d}\n", .{ dims.seq_len, dims.num_k_heads, dims.num_v_heads });
+            }
+            return if (dims.skip_output) try standinRef(f.gated) else try self.qmatmul(f.gated, &la.out);
+        }
+    }
+    var r = (try gdn_decode.step(geo, dims.seq_len, inputs, false, self.s)) orelse return null;
+    defer r.deinit();
+    const flat = (try gdnNormGateFused(self.s, r.y, proj.z, 0, dims.value_dim, la.norm_w, eps, !cfg.kda_sigmoid_out_gate, dims.num_v_heads, dims.dv, 1, dims.seq_len)) orelse return null;
+    defer _ = mlx.mlx_array_free(flat);
+    if (self.spec_capture_ssm) {
+        // Rollback slices the conv INPUT, as the chain stashes it.
+        var conv_input = blk: {
+            var made = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(made);
+            const arr = [_]mlx.mlx_array{ ssm.conv_state, proj.qkv };
+            const vec = mlx.mlx_vector_array_new_data(&arr, 2);
+            defer _ = mlx.mlx_vector_array_free(vec);
+            try mlx.check(mlx.mlx_concatenate_axis(&made, vec, 1, self.s));
+            break :blk made;
+        };
+        defer if (conv_input.ctx != null) {
+            _ = mlx.mlx_array_free(conv_input);
+        };
+        try storeSpecConvInput(ssm, &conv_input, self.s);
+        try holdSpecReplay(ssm, geo, inputs, proj.ab_packed, self.s);
+    }
+    try storeConvState(ssm, &r.conv_state, self.s);
+    try storeSsmState(ssm, &r.ssm_state, !self.spec_capture_ssm, self.s);
+    const once = if (dims.seq_len == 1) &gdn_decode_recur_engaged else &gdn_verify_recur_engaged;
+    if (!once.*) {
+        once.* = true;
+        log.info("[gdn] {s} recur engaged: S={d} Hk={d} Hv={d}\n", .{ if (dims.seq_len == 1) "decode" else "verify", dims.seq_len, dims.num_k_heads, dims.num_v_heads });
+    }
+    return if (dims.skip_output) try standinRef(flat) else try self.qmatmul(flat, &la.out);
+}
+
+/// Stage 3: Conv1d + Q/K RMS norm + gate/beta prework (fused kernel or composed chain).
+fn runGdnPrework(
+    self: *Trunk,
+    la: *const LinearAttnWeights,
+    ssm: *SSMCacheEntry,
+    layer_idx: usize,
+    dims: GdnStageDims,
+    proj: *const GdnProjected,
+    inv_scale_sq: mlx.mlx_array,
+    inv_sqrt_sc: mlx.mlx_array,
+) !GdnStagePrework {
+    const cfg = &self.config;
+    var out: GdnStagePrework = .{};
+    errdefer out.deinit();
+    var g_fused: ?mlx.mlx_array = null;
+    var beta_fused: ?mlx.mlx_array = null;
+    errdefer if (g_fused) |arr| {
+        _ = mlx.mlx_array_free(arr);
+    };
+    errdefer if (beta_fused) |arr| {
+        _ = mlx.mlx_array_free(arr);
+    };
+
+    // Wide prework is token-local; a cold chunk supplies the same zero history as conv1dWithCache.
+    const prefill_fused = cfg.longCtxGated() and dims.is_prefill and gdnPrefillFusedFor(dims.seq_len, dims.batch);
+    if (!cfg.kda_vector_gate and
+        (dims.batch * dims.seq_len <= GDN_FUSED_MAX_ROWS or prefill_fused) and
+        dims.kernel == 4 and (ssm.initialized or prefill_fused))
+    blk: {
+        var zero_conv = mlx.mlx_array{ .ctx = null };
+        defer if (zero_conv.ctx != null) {
+            _ = mlx.mlx_array_free(zero_conv);
+        };
+        const cold = !ssm.initialized;
+        const shared_zero = if (cold and dims.batch == 1) self.arch_state.qwen4.gdn_zero_conv else null;
+        if (cold and shared_zero == null) {
+            zero_conv = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_zeros(&zero_conv, &[_]c_int{ dims.batch, 3, dims.conv_dim }, 3, .bfloat16, self.s));
+        }
+        const incoming_conv = if (!cold) ssm.conv_state else (shared_zero orelse zero_conv);
+        var pre = (try gdnPreworkFused(self.s, .{
+            .qkv = proj.qkv,
+            .qkv_off = 0,
+            .qkv_stride = dims.conv_dim,
+            .b = proj.b,
+            .b_off = if (proj.ab_packed) dims.num_v_heads else 0,
+            .b_stride = if (proj.ab_packed) 2 * dims.num_v_heads else dims.num_v_heads,
+            .a = proj.a,
+            .a_off = 0,
+            .a_stride = if (proj.ab_packed) 2 * dims.num_v_heads else dims.num_v_heads,
+            .A_log = la.A_log,
+            .dt_bias = la.dt_bias,
+            .conv_state = incoming_conv,
+            .conv_w = la.conv1d_w,
+            .q_scale = inv_scale_sq,
+            .k_scale = inv_sqrt_sc,
+            .hk = dims.num_k_heads,
+            .hv = dims.num_v_heads,
+            .dk = dims.dk,
+            .dv = dims.dv,
+            .seq = dims.seq_len,
+            .batch = dims.batch,
+            .gate_dtype = cfg.gdnGateDtype(),
+        })) orelse break :blk;
+        errdefer {
+            if (pre.q.ctx != null) _ = mlx.mlx_array_free(pre.q);
+            if (pre.k.ctx != null) _ = mlx.mlx_array_free(pre.k);
+            if (pre.v.ctx != null) _ = mlx.mlx_array_free(pre.v);
+            if (pre.conv_state.ctx != null) _ = mlx.mlx_array_free(pre.conv_state);
+            if (pre.g.ctx != null) _ = mlx.mlx_array_free(pre.g);
+            if (pre.beta.ctx != null) _ = mlx.mlx_array_free(pre.beta);
+        }
+        // Spec-capture rollback slices the conv INPUT; build the concat
+        // the composed path would have stashed (lazy, one launch).
+        if (self.spec_capture_ssm) {
+            const arr = [_]mlx.mlx_array{ incoming_conv, proj.qkv };
+            const vec = mlx.mlx_vector_array_new_data(&arr, 2);
+            defer _ = mlx.mlx_vector_array_free(vec);
+            var conv_input = mlx.mlx_array_new();
+            defer if (conv_input.ctx != null) {
+                _ = mlx.mlx_array_free(conv_input);
+            };
+            try mlx.check(mlx.mlx_concatenate_axis(&conv_input, vec, 1, self.s));
+            try storeSpecConvInput(ssm, &conv_input, self.s);
+        }
+        if (diagEnvOnCached(&gdn_check_env, "QWEN4_GDN_CHECK")) {
+            var ck_a: mlx.mlx_array = .{};
+            var ck_b: mlx.mlx_array = .{};
+            defer if (ck_a.ctx != null) {
+                _ = mlx.mlx_array_free(ck_a);
+            };
+            defer if (ck_b.ctx != null) {
+                _ = mlx.mlx_array_free(ck_b);
+            };
+            if (proj.ab_packed) {
+                const strides3 = [_]c_int{ 1, 1, 1 };
+                ck_a = mlx.mlx_array_new();
+                ck_b = mlx.mlx_array_new();
+                mlx.check(mlx.mlx_slice(&ck_a, proj.a, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ dims.batch, dims.seq_len, dims.num_v_heads }, 3, &strides3, 3, self.s)) catch {};
+                mlx.check(mlx.mlx_slice(&ck_b, proj.b, &[_]c_int{ 0, 0, dims.num_v_heads }, 3, &[_]c_int{ dims.batch, dims.seq_len, 2 * dims.num_v_heads }, 3, &strides3, 3, self.s)) catch {};
+            }
+            gdnCheckFused(self, la, proj.qkv, incoming_conv, if (ck_b.ctx != null) ck_b else proj.b, if (ck_a.ctx != null) ck_a else proj.a, &pre, layer_idx, dims.num_k_heads, dims.num_v_heads, dims.dk, dims.dv, dims.batch, dims.seq_len) catch |e| log.warn("[gdn-check] failed: {s}\n", .{@errorName(e)});
+        }
+        try storeConvState(ssm, &pre.conv_state, self.s);
+        if (pre.conv_state.ctx != null) {
+            _ = mlx.mlx_array_free(pre.conv_state);
+            pre.conv_state = .{ .ctx = null };
+        }
+        ssm.initialized = true;
+        if (prefill_fused and dims.seq_len >= 512 and !gdn_prefill_engaged) {
+            gdn_prefill_engaged = true;
+            log.info("[gdn-prefill] engaged: S={d} B={d} cold={}\n", .{ dims.seq_len, dims.batch, cold });
+        }
+        out.q_scaled = pre.q;
+        pre.q = .{ .ctx = null };
+        out.k_scaled = pre.k;
+        pre.k = .{ .ctx = null };
+        out.v_heads = pre.v;
+        pre.v = .{ .ctx = null };
+        out.fused_prework = true;
+        if (gdnDecodeFusedEnabled()) {
+            g_fused = pre.g;
+            pre.g = .{ .ctx = null };
+            beta_fused = pre.beta;
+            pre.beta = .{ .ctx = null };
+        } else {
+            _ = mlx.mlx_array_free(pre.g);
+            pre.g = .{ .ctx = null };
+            _ = mlx.mlx_array_free(pre.beta);
+            pre.beta = .{ .ctx = null };
+        }
+    }
+
+    if (!out.fused_prework) {
+        const conv_out = try conv1dWithCache(self, proj.qkv, la.conv1d_w, null, ssm, dims.batch, dims.conv_dim, dims.kernel, true);
+        defer _ = mlx.mlx_array_free(conv_out);
+
+        const strides3 = [_]c_int{ 1, 1, 1 };
+        var q_flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_flat);
+        {
+            const start = [_]c_int{ 0, 0, 0 };
+            const stop = [_]c_int{ dims.batch, dims.seq_len, dims.key_dim };
+            try mlx.check(mlx.mlx_slice(&q_flat, conv_out, &start, 3, &stop, 3, &strides3, 3, self.s));
+        }
+        var k_flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k_flat);
+        {
+            const start = [_]c_int{ 0, 0, dims.key_dim };
+            const stop = [_]c_int{ dims.batch, dims.seq_len, dims.key_dim * 2 };
+            try mlx.check(mlx.mlx_slice(&k_flat, conv_out, &start, 3, &stop, 3, &strides3, 3, self.s));
+        }
+        var v_flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v_flat);
+        {
+            const start = [_]c_int{ 0, 0, dims.key_dim * 2 };
+            const stop = [_]c_int{ dims.batch, dims.seq_len, dims.key_dim * 2 + dims.value_dim };
+            try mlx.check(mlx.mlx_slice(&v_flat, conv_out, &start, 3, &stop, 3, &strides3, 3, self.s));
+        }
+
+        const q_shape = [_]c_int{ dims.batch, dims.seq_len, dims.num_k_heads, dims.dk };
+        const k_shape = [_]c_int{ dims.batch, dims.seq_len, dims.num_k_heads, dims.dk };
+        const v_shape = [_]c_int{ dims.batch, dims.seq_len, dims.num_v_heads, dims.dv };
+        var q_heads = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_heads);
+        var k_heads = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k_heads);
+        try mlx.check(mlx.mlx_reshape(&q_heads, q_flat, &q_shape, 4, self.s));
+        try mlx.check(mlx.mlx_reshape(&k_heads, k_flat, &k_shape, 4, self.s));
+        out.v_heads = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_reshape(&out.v_heads, v_flat, &v_shape, 4, self.s));
+
+        if (self.arch_state.qwen4.gdn_ones_w == null) {
+            const ones_shape = [_]c_int{dims.dk};
+            var w = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_ones(&w, &ones_shape, 1, .bfloat16, self.s));
+            self.arch_state.qwen4.gdn_ones_w = w;
+        }
+        const ones_w = self.arch_state.qwen4.gdn_ones_w.?;
+
+        var q_norm = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_norm);
+        try mlx.check(mlx.mlx_fast_rms_norm(&q_norm, q_heads, ones_w, 1e-6, self.s));
+        out.q_scaled = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_multiply(&out.q_scaled, q_norm, inv_scale_sq, self.s));
+
+        var k_norm = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k_norm);
+        try mlx.check(mlx.mlx_fast_rms_norm(&k_norm, k_heads, ones_w, 1e-6, self.s));
+        out.k_scaled = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_multiply(&out.k_scaled, k_norm, inv_sqrt_sc, self.s));
+    }
+
+    var a_unpacked: mlx.mlx_array = .{};
+    defer if (a_unpacked.ctx != null) {
+        _ = mlx.mlx_array_free(a_unpacked);
+    };
+    var b_unpacked: mlx.mlx_array = .{};
+    defer if (b_unpacked.ctx != null) {
+        _ = mlx.mlx_array_free(b_unpacked);
+    };
+    if (proj.ab_packed and (g_fused == null or beta_fused == null)) {
+        const strides3 = [_]c_int{ 1, 1, 1 };
+        if (g_fused == null) {
+            a_unpacked = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&a_unpacked, proj.a, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ dims.batch, dims.seq_len, dims.num_v_heads }, 3, &strides3, 3, self.s));
+        }
+        if (beta_fused == null) {
+            b_unpacked = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&b_unpacked, proj.b, &[_]c_int{ 0, 0, dims.num_v_heads }, 3, &[_]c_int{ dims.batch, dims.seq_len, 2 * dims.num_v_heads }, 3, &strides3, 3, self.s));
+        }
+    }
+    if (g_fused) |gf| {
+        out.g = gf;
+        g_fused = null;
+    } else {
+        out.g = try computeGdnGate(self, la.A_log, if (a_unpacked.ctx != null) a_unpacked else proj.a, la.dt_bias);
+    }
+    if (beta_fused) |bf| {
+        out.beta = bf;
+        beta_fused = null;
+    } else {
+        var bt = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(bt);
+        try mlx.check(mlx.mlx_sigmoid(&bt, if (b_unpacked.ctx != null) b_unpacked else proj.b, self.s));
+        out.beta = bt;
+    }
+    return out;
+}
+
+/// Stage 4: Initialize recurrent state when cold and dispatch either the spec-capture sequence
+/// kernel or the normal/prefill blocked recurrence kernel.
+fn runGdnRecurrence(
+    self: *Trunk,
+    ssm: *SSMCacheEntry,
+    dims: GdnStageDims,
+    pre: *const GdnStagePrework,
+    state_dtype: mlx.mlx_dtype,
+) !mlx.mlx_array {
+    const cfg = &self.config;
+    const vector_gate = cfg.kda_vector_gate;
+    // Check `ssm_state.ctx == null`, not `ssm.initialized` (`conv1dWithCache` already set it).
+    if (ssm.ssm_state.ctx == null) {
+        if (dims.batch == 1 and self.arch_state.qwen4.gdn_zero_state != null) {
+            try mlx.check(mlx.mlx_array_set(&ssm.ssm_state, self.arch_state.qwen4.gdn_zero_state.?));
+        } else {
+            const state_shape = [_]c_int{ dims.batch, dims.num_v_heads, dims.dv, dims.dk };
+            ssm.ssm_state = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_zeros(&ssm.ssm_state, &state_shape, 4, state_dtype, self.s));
+        }
+        if (state_dtype == .float32 and !gdn_state_f32_logged) {
+            gdn_state_f32_logged = true;
+            log.info("[gdn] recurrent state f32\n", .{});
+        }
+    }
+
+    const T_scalar = try mlx.newInt(dims.seq_len);
+    defer _ = mlx.mlx_array_free(T_scalar);
+
+    const y_shape = [_]c_int{ dims.batch, dims.seq_len, dims.num_v_heads, dims.dv };
+    const gdn_in_dtype = mlx.mlx_array_dtype(pre.q_scaled);
+    const gdn_in_itemsize = mlx.mlx_array_itemsize(pre.q_scaled);
+    const gdn_state_dtype = mlx.mlx_array_dtype(ssm.ssm_state);
+
+    const config = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &y_shape, 4, .bfloat16));
+
+    var y_bthd = mlx.mlx_array_new();
+    errdefer if (y_bthd.ctx != null) {
+        _ = mlx.mlx_array_free(y_bthd);
+    };
+
+    if (self.spec_capture_ssm) {
+        const state_seq_shape = [_]c_int{ dims.seq_len, dims.batch, dims.num_v_heads, dims.dv, dims.dk };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &state_seq_shape, 5, gdn_state_dtype));
+        const state_out_shape = [_]c_int{ dims.batch, dims.num_v_heads, dims.dv, dims.dk };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &state_out_shape, 4, gdn_state_dtype));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32, dims.dv, dims.batch * dims.num_v_heads));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, 4, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "InT", gdn_in_dtype));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "StT", gdn_state_dtype));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "OutT", .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Dk", dims.dk));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Dv", dims.dv));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Hk", dims.num_k_heads));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Hv", dims.num_v_heads));
+
+        const seq_stride = try mlx.newInt(dims.batch * dims.num_v_heads * dims.dv * dims.dk);
+        defer _ = mlx.mlx_array_free(seq_stride);
+        const inputs_arr = [_]mlx.mlx_array{ pre.q_scaled, pre.k_scaled, pre.v_heads, pre.g, pre.beta, ssm.ssm_state, T_scalar, seq_stride };
+        const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+        defer _ = mlx.mlx_vector_array_free(inputs_vec);
+
+        const gdn_kernel = try getGdnKernelSeq(vector_gate);
+        var outputs_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(outputs_vec);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, gdn_kernel, inputs_vec, config, self.s));
+        if (mlx.mlx_vector_array_size(outputs_vec) != 3) return error.MetalKernelBadOutputCount;
+        try mlx.check(mlx.mlx_vector_array_get(&y_bthd, outputs_vec, 0));
+
+        var state_seq = mlx.mlx_array_new();
+        defer if (state_seq.ctx != null) {
+            _ = mlx.mlx_array_free(state_seq);
+        };
+        try mlx.check(mlx.mlx_vector_array_get(&state_seq, outputs_vec, 1));
+        try storeSpecStateSeq(ssm, &state_seq, self.s);
+
+        var final_state = mlx.mlx_array_new();
+        defer if (final_state.ctx != null) {
+            _ = mlx.mlx_array_free(final_state);
+        };
+        try mlx.check(mlx.mlx_vector_array_get(&final_state, outputs_vec, 2));
+        try storeSsmState(ssm, &final_state, false, self.s);
+    } else {
+        const state_shape_out = [_]c_int{ dims.batch, dims.num_v_heads, dims.dv, dims.dk };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &state_shape_out, 4, gdn_state_dtype));
+        const prefill = gdnPrefillRoute(cfg.model_type, dims.seq_len, dims.dk, dims.dv, dims.num_k_heads, dims.num_v_heads, vector_gate, gdn_in_itemsize);
+        try gdnSetGrid(config, prefill.route, dims.dv, dims.num_v_heads, dims.batch);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "InT", gdn_in_dtype));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "StT", gdn_state_dtype));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "OutT", .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Dk", dims.dk));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Dv", dims.dv));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Hk", dims.num_k_heads));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Hv", dims.num_v_heads));
+
+        const inputs_arr = [_]mlx.mlx_array{ pre.q_scaled, pre.k_scaled, pre.v_heads, pre.g, pre.beta, ssm.ssm_state, T_scalar };
+        const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+        defer _ = mlx.mlx_vector_array_free(inputs_vec);
+
+        const gdn_kernel = try gdnRouteKernel(prefill.route, prefill.tb, vector_gate);
+        var outputs_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(outputs_vec);
+        if (qwen4Standin().gdn_recur) {
+            _ = mlx.mlx_array_free(y_bthd);
+            y_bthd = try standinRef(pre.v_heads);
+        } else {
+            try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, gdn_kernel, inputs_vec, config, self.s));
+            if (mlx.mlx_vector_array_size(outputs_vec) != 2) return error.MetalKernelBadOutputCount;
+            try mlx.check(mlx.mlx_vector_array_get(&y_bthd, outputs_vec, 0));
+
+            var new_state = mlx.mlx_array_new();
+            defer if (new_state.ctx != null) {
+                _ = mlx.mlx_array_free(new_state);
+            };
+            try mlx.check(mlx.mlx_vector_array_get(&new_state, outputs_vec, 1));
+            try storeSsmState(ssm, &new_state, true, self.s);
+        }
+    }
+    return y_bthd;
+}
+
+/// Stage 5: RMSNormGated epilogue (pre-quantized fused, fused BF16, or composed) + output projection.
+fn finishGdnOutput(
+    self: *Trunk,
+    la: *const LinearAttnWeights,
+    dims: GdnStageDims,
+    y_bthd: *mlx.mlx_array,
+    z_proj: *mlx.mlx_array,
+    fused_prework: bool,
+) !mlx.mlx_array {
+    const cfg = &self.config;
+    // Fused epilogue -> int8: rms_norm(y) * gate(z) -> (xq, xs) straight into `la.out`,
+    // eliminating the `[B, S, Hv*128]` BF16 buffer and freeing `y_bthd`/`z_proj` before `la.out`.
+    if (!dims.skip_output and trunk_mod.linear_tap == null and dims.dv == 128 and dims.batch > 0 and dims.seq_len > 0 and
+        mlx.mlx_array_dtype(y_bthd.*) == .bfloat16 and mlx.mlx_array_dtype(z_proj.*) == .bfloat16 and
+        mlx.mlx_array_dtype(la.norm_w) == .bfloat16)
+    {
+        const rows: usize = @as(usize, @intCast(dims.batch)) * @as(usize, @intCast(dims.seq_len));
+        const lctx = self.linearCtx();
+        const plan = la.out.preQuantPlan(lctx, rows, dims.value_dim, .bfloat16, false);
+        if (plan != .none) {
+            if (self.arch_state.qwen4.gdn_eps == null) self.arch_state.qwen4.gdn_eps = try mlx.newFloat(cfg.rms_norm_eps);
+            if (try gdnNormGatePreQuant(self.s, y_bthd.*, z_proj.*, 0, dims.value_dim, la.norm_w, self.arch_state.qwen4.gdn_eps.?, !cfg.kda_sigmoid_out_gate, dims.num_v_heads, dims.dv, dims.batch, dims.seq_len, plan)) |qa| {
+                defer qa.deinit();
+                _ = mlx.mlx_array_free(y_bthd.*);
+                y_bthd.* = .{};
+                _ = mlx.mlx_array_free(z_proj.*);
+                z_proj.* = .{};
+                const out_flat_shape = [_]c_int{ dims.batch, dims.seq_len, dims.value_dim };
+                return (try la.out.applyPreQuant(lctx, qa, &out_flat_shape)) orelse return error.PreQuantApplyFailed;
+            }
+        }
+    }
+
+    if (fused_prework) {
+        if (self.arch_state.qwen4.gdn_eps == null) self.arch_state.qwen4.gdn_eps = try mlx.newFloat(cfg.rms_norm_eps);
+        if (try gdnNormGateFused(self.s, y_bthd.*, z_proj.*, 0, dims.value_dim, la.norm_w, self.arch_state.qwen4.gdn_eps.?, !cfg.kda_sigmoid_out_gate, dims.num_v_heads, dims.dv, dims.batch, dims.seq_len)) |flat| {
+            defer _ = mlx.mlx_array_free(flat);
+            return if (dims.skip_output) standinRef(flat) else self.qmatmul(flat, &la.out);
+        }
+    }
+
+    const z_shape = [_]c_int{ dims.batch, dims.seq_len, dims.num_v_heads, dims.dv };
+    var z_heads = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(z_heads);
+    try mlx.check(mlx.mlx_reshape(&z_heads, z_proj.*, &z_shape, 4, self.s));
+
+    const y_normed = try self.rmsNorm(y_bthd.*, la.norm_w);
+    defer _ = mlx.mlx_array_free(y_normed);
+    const out_gated = if (cfg.kda_sigmoid_out_gate) blk: {
+        var gate = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gate);
+        try mlx.check(mlx.mlx_sigmoid(&gate, z_heads, self.s));
+        var gated = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_multiply(&gated, y_normed, gate, self.s));
+        break :blk gated;
+    } else try self.swiglu(z_heads, y_normed);
+    defer _ = mlx.mlx_array_free(out_gated);
+
+    const out_flat_shape = [_]c_int{ dims.batch, dims.seq_len, dims.value_dim };
+    var out_flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out_flat);
+    try mlx.check(mlx.mlx_reshape(&out_flat, out_gated, &out_flat_shape, 3, self.s));
+
+    return if (dims.skip_output) standinRef(out_flat) else self.qmatmul(out_flat, &la.out);
+}
+
 /// Takes ownership of supplied projection slices; recurrent state remains per request.
 pub fn gatedDeltaNetProjected(
     self: *Trunk,
@@ -3152,63 +3873,24 @@ pub fn gatedDeltaNetProjected(
     const dv: c_int = @intCast(cfg.linear_value_head_dim);
     const key_dim: c_int = dk * num_k_heads;
     const value_dim: c_int = dv * num_v_heads;
-    const conv_dim: c_int = key_dim * 2 + value_dim;
-    const kernel: c_int = @intCast(cfg.linear_conv_kernel_dim);
-
-    // Projections: the caller's, or separate (qkv+z+a+b)
-    // Empty until set, so a projection that fails frees only what was made.
-    var qkv: mlx.mlx_array = .{};
-    var z_proj: mlx.mlx_array = .{};
-    var a_proj: mlx.mlx_array = .{};
-    var b_proj: mlx.mlx_array = .{};
-    defer _ = mlx.mlx_array_free(qkv);
-    defer if (z_proj.ctx != null) {
-        _ = mlx.mlx_array_free(z_proj);
+    const dims: GdnStageDims = .{
+        .num_k_heads = num_k_heads,
+        .num_v_heads = num_v_heads,
+        .dk = dk,
+        .dv = dv,
+        .key_dim = key_dim,
+        .value_dim = value_dim,
+        .conv_dim = key_dim * 2 + value_dim,
+        .kernel = @intCast(cfg.linear_conv_kernel_dim),
+        .batch = batch,
+        .seq_len = seq_len,
+        .is_prefill = is_prefill,
+        .skip_output = skip_output,
     };
-    defer _ = mlx.mlx_array_free(a_proj);
-    defer _ = mlx.mlx_array_free(b_proj);
-    var ab_packed = false;
-    if (projected) |values| {
-        qkv = values.qkv;
-        z_proj = values.z;
-        a_proj = values.a;
-        b_proj = values.b;
-        ab_packed = la.ab != .absent and mlx.getShape(a_proj)[2] == 2 * num_v_heads;
-    } else if (batch > 0 and seq_len > 0 and @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len)) >= @min(affine_int8.MIN_M, @min(fp8_int8.block_min_m, fp8_int8.mxfp8_min_m))) {
-        if (la.ab != .absent) {
-            var outs3: [3]mlx.mlx_array = undefined;
-            try self.qmatmulShared(x, &.{ &la.qkv, &la.z, &la.ab }, &outs3);
-            qkv = outs3[0];
-            z_proj = outs3[1];
-            a_proj = outs3[2];
-            b_proj = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_array_set(&b_proj, a_proj));
-            ab_packed = true;
-        } else {
-            var outs4: [4]mlx.mlx_array = undefined;
-            try self.qmatmulShared(x, &.{ &la.qkv, &la.z, &la.a, &la.b }, &outs4);
-            qkv = outs4[0];
-            z_proj = outs4[1];
-            a_proj = outs4[2];
-            b_proj = outs4[3];
-        }
-    } else {
-        const proj = try gdnProjGpu(self, x, la);
-        qkv = proj.qkv;
-        z_proj = proj.z;
-        if (la.ab != .absent) {
-            a_proj = try self.qmatmul(x, &la.ab);
-            b_proj = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_array_set(&b_proj, a_proj));
-            ab_packed = true;
-        } else {
-            a_proj = try self.qmatmul(x, &la.a);
-            b_proj = try self.qmatmul(x, &la.b);
-        }
-    }
-    // Scale scalars + the parameter-free rms_norm ones-weight (mlx-c
-    // requires a non-empty weight) are cached on the Trunk — they
-    // used to be rebuilt every layer every decode step.
+
+    var proj = try projectGdnInputs(self, x, la, dims, projected);
+    defer proj.deinit();
+
     try prepareSharedConstants(self);
     const inv_scale_sq = self.arch_state.qwen4.gdn_q_scale.?;
     const inv_sqrt_sc = self.arch_state.qwen4.gdn_k_scale.?;
@@ -3223,686 +3905,19 @@ pub fn gatedDeltaNetProjected(
         ssm.ssm_state = cast;
     }
 
-    // Port of mlx-serve #517: prework + recurrence in one dispatch, then the norm-gate,
-    // at decode (S=1) and capturing verify widths (solo and joined, S 2..MAX_SEQ); the chain below otherwise.
-    if (batch == 1 and kernel == 4 and ssm.initialized and ssm.conv_state.ctx != null and
-        ssm.ssm_state.ctx != null and (if (self.spec_capture_ssm) seq_len >= 2 else seq_len == 1) and
-        !cfg.kda_vector_gate and !qwen4Standin().gdn_recur and
-        !diagEnvOnCached(&gdn_check_env, "QWEN4_GDN_CHECK") and gdnDecodeRecurEnabled())
-    recur: {
-        const geo = gdn_decode.Geometry{ .hk = num_k_heads, .hv = num_v_heads, .dk = dk, .dv = dv };
-        const inputs = gdn_decode.Inputs{
-            .qkv = qkv,
-            .a = a_proj,
-            .b = b_proj,
-            .conv_state = ssm.conv_state,
-            .ssm_state = ssm.ssm_state,
-            .conv_w = la.conv1d_w,
-            .A_log = la.A_log,
-            .dt_bias = la.dt_bias,
-            .q_scale = inv_scale_sq,
-            .k_scale = inv_sqrt_sc,
-            .gate_dtype = cfg.gdnGateDtype(),
-        };
-        if (self.arch_state.qwen4.gdn_eps == null) self.arch_state.qwen4.gdn_eps = try mlx.newFloat(cfg.rms_norm_eps);
-        if (self.spec_capture_ssm and gdnVerifyFoldFor(seq_len)) {
-            if (try gdn_decode.stepFold(geo, seq_len, inputs, z_proj, la.norm_w, self.arch_state.qwen4.gdn_eps.?, !cfg.kda_sigmoid_out_gate, self.s)) |result| {
-                var f = result;
-                defer f.deinit();
-                if (ssm.spec_conv_input.ctx != null) _ = mlx.mlx_array_free(ssm.spec_conv_input);
-                ssm.spec_conv_input = .{ .ctx = null };
-                if (ssm.spec_conv_fixed != null) {
-                    ssm.spec_conv_input = try fixed_ring.storeFixed(&ssm.spec_conv_fixed, f.conv_input, @intCast(mlx.mlx_array_size(f.conv_input)), self.s);
-                } else {
-                    ssm.spec_conv_input = f.conv_input;
-                    f.conv_input = .{ .ctx = null };
-                }
-                if (ssm.spec_state_seq.ctx != null) _ = mlx.mlx_array_free(ssm.spec_state_seq);
-                ssm.spec_state_seq = .{ .ctx = null };
-                ssm.spec_replay.deinit();
-                if (ssm.spec_state_fixed != null) {
-                    ssm.spec_state_seq = try fixed_ring.storeFixed(&ssm.spec_state_fixed, f.state_seq, @intCast(mlx.mlx_array_size(f.state_seq)), self.s);
-                } else {
-                    ssm.spec_state_seq = f.state_seq;
-                    f.state_seq = .{ .ctx = null };
-                }
-                _ = mlx.mlx_array_free(ssm.conv_state);
-                ssm.conv_state = .{ .ctx = null };
-                if (ssm.conv_fixed[0] != null) {
-                    ssm.conv_state = try fixed_ring.storeFixedPair(&ssm.conv_fixed, &ssm.conv_turn, f.conv_state, @intCast(mlx.mlx_array_size(f.conv_state)), self.s);
-                } else {
-                    ssm.conv_state = f.conv_state;
-                    f.conv_state = .{ .ctx = null };
-                }
-                _ = mlx.mlx_array_free(ssm.ssm_state);
-                ssm.ssm_state = .{ .ctx = null };
-                if (ssm.ssm_fixed[0] != null) {
-                    ssm.ssm_state = try fixed_ring.storeFixedPair(&ssm.ssm_fixed, &ssm.ssm_turn, f.ssm_state, @intCast(mlx.mlx_array_size(f.ssm_state)), self.s);
-                } else {
-                    ssm.ssm_state = f.ssm_state;
-                    f.ssm_state = .{ .ctx = null };
-                }
-                gdn_verify_recur_engaged = true;
-                if (!gdn_verify_fold_engaged) {
-                    gdn_verify_fold_engaged = true;
-                    log.info("[gdn] verify fold engaged: S={d} Hk={d} Hv={d}\n", .{ seq_len, num_k_heads, num_v_heads });
-                }
-                return if (skip_output) standinRef(f.gated) else self.qmatmul(f.gated, &la.out);
-            }
-        }
-        if (seq_len == 1 and !self.spec_capture_ssm and gdnDecodeFusedEnabled()) {
-            if (try gdn_decode.stepFoldDecode(geo, inputs, z_proj, la.norm_w, self.arch_state.qwen4.gdn_eps.?, !cfg.kda_sigmoid_out_gate, self.s)) |result| {
-                var f = result;
-                defer f.deinit();
-                _ = mlx.mlx_array_free(ssm.conv_state);
-                ssm.conv_state = .{ .ctx = null };
-                if (ssm.conv_fixed[0] != null) {
-                    ssm.conv_state = try fixed_ring.storeFixedPair(&ssm.conv_fixed, &ssm.conv_turn, f.conv_state, @intCast(mlx.mlx_array_size(f.conv_state)), self.s);
-                } else {
-                    ssm.conv_state = f.conv_state;
-                    f.conv_state = .{ .ctx = null };
-                }
-                if (ssm.ssm_state.ctx != null) _ = mlx.mlx_array_free(ssm.ssm_state);
-                ssm.ssm_state = .{ .ctx = null };
-                ssm.spec_replay.deinit();
-                if (ssm.ssm_fixed[0] != null) {
-                    ssm.ssm_state = try fixed_ring.storeFixedPair(&ssm.ssm_fixed, &ssm.ssm_turn, f.ssm_state, @intCast(mlx.mlx_array_size(f.ssm_state)), self.s);
-                } else {
-                    ssm.ssm_state = f.ssm_state;
-                    f.ssm_state = .{ .ctx = null };
-                }
-                if (!gdn_decode_recur_engaged) {
-                    gdn_decode_recur_engaged = true;
-                    log.info("[gdn] decode fold engaged: Hk={d} Hv={d}\n", .{ num_k_heads, num_v_heads });
-                }
-                return if (skip_output) standinRef(f.gated) else self.qmatmul(f.gated, &la.out);
-            }
-        }
-        if (self.spec_capture_ssm and seq_len >= 2 and gdnDecodeFusedEnabled()) {
-            if (try gdn_decode.stepFoldNocap(geo, seq_len, inputs, z_proj, la.norm_w, self.arch_state.qwen4.gdn_eps.?, !cfg.kda_sigmoid_out_gate, self.s)) |result| {
-                var f = result;
-                defer f.deinit();
-                if (ssm.spec_conv_input.ctx != null) _ = mlx.mlx_array_free(ssm.spec_conv_input);
-                ssm.spec_conv_input = .{ .ctx = null };
-                if (ssm.spec_conv_fixed != null) {
-                    ssm.spec_conv_input = try fixed_ring.storeFixed(&ssm.spec_conv_fixed, f.conv_input, @intCast(mlx.mlx_array_size(f.conv_input)), self.s);
-                } else {
-                    ssm.spec_conv_input = f.conv_input;
-                    f.conv_input = .{ .ctx = null };
-                }
-                if (ssm.spec_state_seq.ctx != null) _ = mlx.mlx_array_free(ssm.spec_state_seq);
-                ssm.spec_state_seq = .{ .ctx = null };
-                ssm.spec_replay.deinit();
-                if (ab_packed and ssm.spec_ab_fixed != null) {
-                    const ab_view = try fixed_ring.storeFixed(&ssm.spec_ab_fixed, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), self.s);
-                    defer _ = mlx.mlx_array_free(ab_view);
-                    var fixed_inputs = inputs;
-                    fixed_inputs.a = ab_view;
-                    fixed_inputs.b = ab_view;
-                    const pre_state = ssm.ssm_state;
-                    ssm.ssm_state = .{ .ctx = null };
-                    try ssm.spec_replay.hold(pre_state, geo, fixed_inputs);
-                } else if (!ab_packed and (ssm.spec_a_fixed != null or ssm.spec_ab_fixed != null) and ssm.spec_b_fixed != null) {
-                    const a_slot = if (ssm.spec_a_fixed != null) &ssm.spec_a_fixed else &ssm.spec_ab_fixed;
-                    const a_view = try fixed_ring.storeFixed(a_slot, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), self.s);
-                    defer _ = mlx.mlx_array_free(a_view);
-                    const b_view = try fixed_ring.storeFixed(&ssm.spec_b_fixed, inputs.b, @intCast(mlx.mlx_array_size(inputs.b)), self.s);
-                    defer _ = mlx.mlx_array_free(b_view);
-                    var fixed_inputs = inputs;
-                    fixed_inputs.a = a_view;
-                    fixed_inputs.b = b_view;
-                    const pre_state = ssm.ssm_state;
-                    ssm.ssm_state = .{ .ctx = null };
-                    try ssm.spec_replay.hold(pre_state, geo, fixed_inputs);
-                } else {
-                    const pre_state = ssm.ssm_state;
-                    ssm.ssm_state = .{ .ctx = null };
-                    try ssm.spec_replay.hold(pre_state, geo, inputs);
-                }
-                _ = mlx.mlx_array_free(ssm.conv_state);
-                ssm.conv_state = .{ .ctx = null };
-                if (ssm.conv_fixed[0] != null) {
-                    ssm.conv_state = try fixed_ring.storeFixedPair(&ssm.conv_fixed, &ssm.conv_turn, f.conv_state, @intCast(mlx.mlx_array_size(f.conv_state)), self.s);
-                } else {
-                    ssm.conv_state = f.conv_state;
-                    f.conv_state = .{ .ctx = null };
-                }
-                if (ssm.ssm_state.ctx != null) _ = mlx.mlx_array_free(ssm.ssm_state);
-                ssm.ssm_state = .{ .ctx = null };
-                if (ssm.ssm_fixed[0] != null) {
-                    ssm.ssm_state = try fixed_ring.storeFixedPair(&ssm.ssm_fixed, &ssm.ssm_turn, f.ssm_state, @intCast(mlx.mlx_array_size(f.ssm_state)), self.s);
-                } else {
-                    ssm.ssm_state = f.ssm_state;
-                    f.ssm_state = .{ .ctx = null };
-                }
-                gdn_verify_recur_engaged = true;
-                if (!gdn_verify_nocap_fold_engaged) {
-                    gdn_verify_nocap_fold_engaged = true;
-                    log.info("[gdn] verify nocap fold engaged: S={d} Hk={d} Hv={d}\n", .{ seq_len, num_k_heads, num_v_heads });
-                }
-                return if (skip_output) standinRef(f.gated) else self.qmatmul(f.gated, &la.out);
-            }
-        }
-        var r = (try gdn_decode.step(geo, seq_len, inputs, false, self.s)) orelse break :recur;
-        defer r.deinit();
-        if (self.arch_state.qwen4.gdn_eps == null) self.arch_state.qwen4.gdn_eps = try mlx.newFloat(cfg.rms_norm_eps);
-        const flat = (try gdnNormGateFused(self.s, r.y, z_proj, 0, value_dim, la.norm_w, self.arch_state.qwen4.gdn_eps.?, !cfg.kda_sigmoid_out_gate, num_v_heads, dv, 1, seq_len)) orelse break :recur;
-        defer _ = mlx.mlx_array_free(flat);
-        if (self.spec_capture_ssm) {
-            // Rollback slices the conv INPUT, as the chain stashes it.
-            const conv_input = blk: {
-                var made = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(made);
-                const arr = [_]mlx.mlx_array{ ssm.conv_state, qkv };
-                const vec = mlx.mlx_vector_array_new_data(&arr, 2);
-                defer _ = mlx.mlx_vector_array_free(vec);
-                try mlx.check(mlx.mlx_concatenate_axis(&made, vec, 1, self.s));
-                break :blk made;
-            };
-            if (ssm.spec_conv_input.ctx != null) _ = mlx.mlx_array_free(ssm.spec_conv_input);
-            ssm.spec_conv_input = .{ .ctx = null };
-            if (ssm.spec_conv_fixed != null) {
-                defer _ = mlx.mlx_array_free(conv_input);
-                ssm.spec_conv_input = try fixed_ring.storeFixed(&ssm.spec_conv_fixed, conv_input, @intCast(mlx.mlx_array_size(conv_input)), self.s);
-            } else {
-                // The state holds the capture from here: a failure below leaves it the state's to release.
-                ssm.spec_conv_input = conv_input;
-            }
-            if (ssm.spec_state_seq.ctx != null) _ = mlx.mlx_array_free(ssm.spec_state_seq);
-            ssm.spec_state_seq = .{ .ctx = null };
-            ssm.spec_replay.deinit();
-            if (ab_packed and ssm.spec_ab_fixed != null) {
-                const ab_view = try fixed_ring.storeFixed(&ssm.spec_ab_fixed, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), self.s);
-                defer _ = mlx.mlx_array_free(ab_view);
-                var fixed_inputs = inputs;
-                fixed_inputs.a = ab_view;
-                fixed_inputs.b = ab_view;
-                const pre_state = ssm.ssm_state;
-                ssm.ssm_state = .{ .ctx = null };
-                try ssm.spec_replay.hold(pre_state, geo, fixed_inputs);
-            } else if (!ab_packed and (ssm.spec_a_fixed != null or ssm.spec_ab_fixed != null) and ssm.spec_b_fixed != null) {
-                const a_slot = if (ssm.spec_a_fixed != null) &ssm.spec_a_fixed else &ssm.spec_ab_fixed;
-                const a_view = try fixed_ring.storeFixed(a_slot, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), self.s);
-                defer _ = mlx.mlx_array_free(a_view);
-                const b_view = try fixed_ring.storeFixed(&ssm.spec_b_fixed, inputs.b, @intCast(mlx.mlx_array_size(inputs.b)), self.s);
-                defer _ = mlx.mlx_array_free(b_view);
-                var fixed_inputs = inputs;
-                fixed_inputs.a = a_view;
-                fixed_inputs.b = b_view;
-                const pre_state = ssm.ssm_state;
-                ssm.ssm_state = .{ .ctx = null };
-                try ssm.spec_replay.hold(pre_state, geo, fixed_inputs);
-            } else {
-                const pre_state = ssm.ssm_state;
-                ssm.ssm_state = .{ .ctx = null };
-                try ssm.spec_replay.hold(pre_state, geo, inputs);
-            }
-        }
-        _ = mlx.mlx_array_free(ssm.conv_state);
-        ssm.conv_state = .{ .ctx = null };
-        if (ssm.conv_fixed[0] != null) {
-            ssm.conv_state = try fixed_ring.storeFixedPair(&ssm.conv_fixed, &ssm.conv_turn, r.conv_state, @intCast(mlx.mlx_array_size(r.conv_state)), self.s);
-        } else {
-            ssm.conv_state = r.conv_state;
-            r.conv_state = .{ .ctx = null };
-        }
-        if (ssm.ssm_state.ctx != null) _ = mlx.mlx_array_free(ssm.ssm_state);
-        ssm.ssm_state = .{ .ctx = null };
-        if (!self.spec_capture_ssm) ssm.spec_replay.deinit();
-        if (ssm.ssm_fixed[0] != null) {
-            ssm.ssm_state = try fixed_ring.storeFixedPair(&ssm.ssm_fixed, &ssm.ssm_turn, r.ssm_state, @intCast(mlx.mlx_array_size(r.ssm_state)), self.s);
-        } else {
-            ssm.ssm_state = r.ssm_state;
-            r.ssm_state = .{ .ctx = null };
-        }
-        const once = if (seq_len == 1) &gdn_decode_recur_engaged else &gdn_verify_recur_engaged;
-        if (!once.*) {
-            once.* = true;
-            log.info("[gdn] {s} recur engaged: S={d} Hk={d} Hv={d}\n", .{ if (seq_len == 1) "decode" else "verify", seq_len, num_k_heads, num_v_heads });
-        }
-        return if (skip_output) standinRef(flat) else self.qmatmul(flat, &la.out);
+    if (try tryGdnDecodeRecur(self, la, ssm, dims, &proj, inv_scale_sq, inv_sqrt_sc)) |fast_out| {
+        return fast_out;
     }
 
-    var q_scaled = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(q_scaled);
-    var k_scaled = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(k_scaled);
-    var v_heads = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(v_heads);
-    var fused_prework = false;
-    var g_fused: ?mlx.mlx_array = null;
-    var beta_fused: ?mlx.mlx_array = null;
+    var pre = try runGdnPrework(self, la, ssm, layer_idx, dims, &proj, inv_scale_sq, inv_sqrt_sc);
+    defer pre.deinit();
 
-    // Wide prework is token-local; a cold chunk supplies the same zero history as conv1dWithCache.
-    const prefill_fused = cfg.longCtxGated() and is_prefill and gdnPrefillFusedFor(seq_len, batch);
-    if (!cfg.kda_vector_gate and
-        (batch * seq_len <= GDN_FUSED_MAX_ROWS or prefill_fused) and
-        kernel == 4 and (ssm.initialized or prefill_fused))
-    blk: {
-        var zero_conv = mlx.mlx_array{ .ctx = null };
-        defer if (zero_conv.ctx != null) {
-            _ = mlx.mlx_array_free(zero_conv);
-        };
-        const cold = !ssm.initialized;
-        const shared_zero = if (cold and batch == 1) self.arch_state.qwen4.gdn_zero_conv else null;
-        if (cold and shared_zero == null) {
-            zero_conv = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_zeros(&zero_conv, &[_]c_int{ batch, 3, conv_dim }, 3, .bfloat16, self.s));
-        }
-        const incoming_conv = if (!cold) ssm.conv_state else (shared_zero orelse zero_conv);
-        const pre = (try gdnPreworkFused(self.s, .{
-            .qkv = qkv,
-            .qkv_off = 0,
-            .qkv_stride = conv_dim,
-            .b = b_proj,
-            .b_off = if (ab_packed) num_v_heads else 0,
-            .b_stride = if (ab_packed) 2 * num_v_heads else num_v_heads,
-            .a = a_proj,
-            .a_off = 0,
-            .a_stride = if (ab_packed) 2 * num_v_heads else num_v_heads,
-            .A_log = la.A_log,
-            .dt_bias = la.dt_bias,
-            .conv_state = incoming_conv,
-            .conv_w = la.conv1d_w,
-            .q_scale = inv_scale_sq,
-            .k_scale = inv_sqrt_sc,
-            .hk = num_k_heads,
-            .hv = num_v_heads,
-            .dk = dk,
-            .dv = dv,
-            .seq = seq_len,
-            .batch = batch,
-            .gate_dtype = cfg.gdnGateDtype(),
-        })) orelse break :blk;
-        // Spec-capture rollback slices the conv INPUT; build the concat
-        // the composed path would have stashed (lazy, one launch).
-        if (self.spec_capture_ssm) {
-            const arr = [_]mlx.mlx_array{ incoming_conv, qkv };
-            const vec = mlx.mlx_vector_array_new_data(&arr, 2);
-            defer _ = mlx.mlx_vector_array_free(vec);
-            var conv_input = mlx.mlx_array_new();
-            mlx.check(mlx.mlx_concatenate_axis(&conv_input, vec, 1, self.s)) catch |e| {
-                _ = mlx.mlx_array_free(conv_input);
-                inline for (.{ pre.q, pre.k, pre.v, pre.conv_state, pre.g, pre.beta }) |a| _ = mlx.mlx_array_free(a);
-                return e;
-            };
-            if (ssm.spec_conv_input.ctx != null) _ = mlx.mlx_array_free(ssm.spec_conv_input);
-            ssm.spec_conv_input = .{ .ctx = null };
-            if (ssm.spec_conv_fixed != null) {
-                defer _ = mlx.mlx_array_free(conv_input);
-                ssm.spec_conv_input = try fixed_ring.storeFixed(&ssm.spec_conv_fixed, conv_input, @intCast(mlx.mlx_array_size(conv_input)), self.s);
-            } else {
-                ssm.spec_conv_input = conv_input;
-            }
-        }
-        if (diagEnvOnCached(&gdn_check_env, "QWEN4_GDN_CHECK")) {
-            var ck_a: mlx.mlx_array = .{};
-            var ck_b: mlx.mlx_array = .{};
-            defer if (ck_a.ctx != null) {
-                _ = mlx.mlx_array_free(ck_a);
-            };
-            defer if (ck_b.ctx != null) {
-                _ = mlx.mlx_array_free(ck_b);
-            };
-            if (ab_packed) {
-                const strides3 = [_]c_int{ 1, 1, 1 };
-                ck_a = mlx.mlx_array_new();
-                ck_b = mlx.mlx_array_new();
-                mlx.check(mlx.mlx_slice(&ck_a, a_proj, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ batch, seq_len, num_v_heads }, 3, &strides3, 3, self.s)) catch {};
-                mlx.check(mlx.mlx_slice(&ck_b, b_proj, &[_]c_int{ 0, 0, num_v_heads }, 3, &[_]c_int{ batch, seq_len, 2 * num_v_heads }, 3, &strides3, 3, self.s)) catch {};
-            }
-            gdnCheckFused(self, la, qkv, incoming_conv, if (ck_b.ctx != null) ck_b else b_proj, if (ck_a.ctx != null) ck_a else a_proj, &pre, layer_idx, num_k_heads, num_v_heads, dk, dv, batch, seq_len) catch |e| log.warn("[gdn-check] failed: {s}\n", .{@errorName(e)});
-        }
-        if (ssm.conv_state.ctx != null) _ = mlx.mlx_array_free(ssm.conv_state);
-        ssm.conv_state = .{ .ctx = null };
-        if (ssm.conv_fixed[0] != null) {
-            ssm.conv_state = try fixed_ring.storeFixedPair(&ssm.conv_fixed, &ssm.conv_turn, pre.conv_state, @intCast(mlx.mlx_array_size(pre.conv_state)), self.s);
-            _ = mlx.mlx_array_free(pre.conv_state);
-        } else {
-            ssm.conv_state = pre.conv_state;
-        }
-        ssm.initialized = true;
-        if (prefill_fused and seq_len >= 512 and !gdn_prefill_engaged) {
-            gdn_prefill_engaged = true;
-            log.info("[gdn-prefill] engaged: S={d} B={d} cold={}\n", .{ seq_len, batch, cold });
-        }
-        _ = mlx.mlx_array_free(q_scaled);
-        _ = mlx.mlx_array_free(k_scaled);
-        _ = mlx.mlx_array_free(v_heads);
-        q_scaled = pre.q;
-        k_scaled = pre.k;
-        v_heads = pre.v;
-        fused_prework = true;
-        if (gdnDecodeFusedEnabled()) {
-            g_fused = pre.g;
-            beta_fused = pre.beta;
-        } else {
-            _ = mlx.mlx_array_free(pre.g);
-            _ = mlx.mlx_array_free(pre.beta);
-        }
-    }
-
-    if (!fused_prework) {
-        // Conv1d with cache: prepend conv_state, apply depthwise conv + silu
-        const conv_out = try conv1dWithCache(self, qkv, la.conv1d_w, null, ssm, batch, conv_dim, kernel, true);
-        defer _ = mlx.mlx_array_free(conv_out);
-
-        // Split conv output into Q, K, V
-        // Q: [B, S, key_dim] → [B, S, num_k_heads, dk]
-        // K: [B, S, key_dim] → [B, S, num_k_heads, dk]
-        // V: [B, S, value_dim] → [B, S, num_v_heads, dv]
-        const strides3 = [_]c_int{ 1, 1, 1 };
-        var q_flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(q_flat);
-        {
-            const start = [_]c_int{ 0, 0, 0 };
-            const stop = [_]c_int{ batch, seq_len, key_dim };
-            try mlx.check(mlx.mlx_slice(&q_flat, conv_out, &start, 3, &stop, 3, &strides3, 3, self.s));
-        }
-        var k_flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(k_flat);
-        {
-            const start = [_]c_int{ 0, 0, key_dim };
-            const stop = [_]c_int{ batch, seq_len, key_dim * 2 };
-            try mlx.check(mlx.mlx_slice(&k_flat, conv_out, &start, 3, &stop, 3, &strides3, 3, self.s));
-        }
-        var v_flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(v_flat);
-        {
-            const start = [_]c_int{ 0, 0, key_dim * 2 };
-            const stop = [_]c_int{ batch, seq_len, key_dim * 2 + value_dim };
-            try mlx.check(mlx.mlx_slice(&v_flat, conv_out, &start, 3, &stop, 3, &strides3, 3, self.s));
-        }
-
-        // Reshape to head dims
-        const q_shape = [_]c_int{ batch, seq_len, num_k_heads, dk };
-        const k_shape = [_]c_int{ batch, seq_len, num_k_heads, dk };
-        const v_shape = [_]c_int{ batch, seq_len, num_v_heads, dv };
-        var q_heads = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(q_heads);
-        var k_heads = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(k_heads);
-        try mlx.check(mlx.mlx_reshape(&q_heads, q_flat, &q_shape, 4, self.s));
-        try mlx.check(mlx.mlx_reshape(&k_heads, k_flat, &k_shape, 4, self.s));
-        try mlx.check(mlx.mlx_reshape(&v_heads, v_flat, &v_shape, 4, self.s));
-
-        // Q/K normalization: q = (1/dk) * rms_norm(q, null), k = (1/sqrt(dk)) * rms_norm(k, null)
-        if (self.arch_state.qwen4.gdn_ones_w == null) {
-            const ones_shape = [_]c_int{dk};
-            var w = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_ones(&w, &ones_shape, 1, .bfloat16, self.s));
-            self.arch_state.qwen4.gdn_ones_w = w;
-        }
-        const ones_w = self.arch_state.qwen4.gdn_ones_w.?;
-
-        var q_norm = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(q_norm);
-        try mlx.check(mlx.mlx_fast_rms_norm(&q_norm, q_heads, ones_w, 1e-6, self.s));
-        try mlx.check(mlx.mlx_multiply(&q_scaled, q_norm, inv_scale_sq, self.s));
-
-        var k_norm = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(k_norm);
-        try mlx.check(mlx.mlx_fast_rms_norm(&k_norm, k_heads, ones_w, 1e-6, self.s));
-        try mlx.check(mlx.mlx_multiply(&k_scaled, k_norm, inv_sqrt_sc, self.s));
-    }
-
-    // Gating. GatedDeltaNet: g = exp(-exp(A_log) * softplus(a + dt_bias)),
-    // one scalar per (token, value head) — one fused kernel via compiled
-    // closure (mirrors mlx-lm's compute_g), raw chain as fallback.
-    // [B, S, Hv]. KDA: one value per KEY CHANNEL — [B, S, Hv*Dk], which the
-    // `_vec` kernel variant indexes.
-    const vector_gate = cfg.kda_vector_gate;
-    var a_unpacked: mlx.mlx_array = .{};
-    defer if (a_unpacked.ctx != null) {
-        _ = mlx.mlx_array_free(a_unpacked);
-    };
-    var b_unpacked: mlx.mlx_array = .{};
-    defer if (b_unpacked.ctx != null) {
-        _ = mlx.mlx_array_free(b_unpacked);
-    };
-    if (ab_packed and (g_fused == null or beta_fused == null)) {
-        const strides3 = [_]c_int{ 1, 1, 1 };
-        if (g_fused == null) {
-            a_unpacked = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_slice(&a_unpacked, a_proj, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ batch, seq_len, num_v_heads }, 3, &strides3, 3, self.s));
-        }
-        if (beta_fused == null) {
-            b_unpacked = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_slice(&b_unpacked, b_proj, &[_]c_int{ 0, 0, num_v_heads }, 3, &[_]c_int{ batch, seq_len, 2 * num_v_heads }, 3, &strides3, 3, self.s));
-        }
-    }
-    const g = g_fused orelse try computeGdnGate(self, la.A_log, if (a_unpacked.ctx != null) a_unpacked else a_proj, la.dt_bias);
-    defer _ = mlx.mlx_array_free(g);
-
-    // beta = sigmoid(b)
-    const beta = beta_fused orelse blk: {
-        var bt = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_sigmoid(&bt, if (b_unpacked.ctx != null) b_unpacked else b_proj, self.s)); // [B, S, Hv]
-        break :blk bt;
-    };
-    defer _ = mlx.mlx_array_free(beta);
-
-    // Initialize SSM state if needed.
-    // Can't use ssm.initialized — conv1dWithCache already set it to true.
-    // Check if ssm_state is empty (ctx == null) as the actual init indicator.
-    if (ssm.ssm_state.ctx == null) {
-        if (batch == 1 and self.arch_state.qwen4.gdn_zero_state != null) {
-            try mlx.check(mlx.mlx_array_set(&ssm.ssm_state, self.arch_state.qwen4.gdn_zero_state.?));
-        } else {
-            const state_shape = [_]c_int{ batch, num_v_heads, dv, dk };
-            ssm.ssm_state = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_zeros(&ssm.ssm_state, &state_shape, 4, state_dtype, self.s));
-        }
-        if (state_dtype == .float32 and !gdn_state_f32_logged) {
-            gdn_state_f32_logged = true;
-            log.info("[gdn] recurrent state f32\n", .{});
-        }
-    }
-
-    // Fused Metal kernel: runs the full T-step delta recurrence in one dispatch.
-    // Inputs (shapes): q,k [B,T,Hk,Dk] (GQA handled in kernel), v [B,T,Hv,Dv],
-    //                  g,beta [B,T,Hv], state_in [B,Hv,Dv,Dk], T scalar.
-    // Outputs: y [B,T,Hv,Dv], state_out [B,Hv,Dv,Dk].
-    const T_scalar = try mlx.newInt(seq_len);
-    defer _ = mlx.mlx_array_free(T_scalar);
-
-    const y_shape = [_]c_int{ batch, seq_len, num_v_heads, dv };
-
-    // The kernels specialize on the ACTUAL widths, never an assumed one.
-    // bf16 checkpoints land here as bf16, but an f16 checkpoint promotes
-    // its activations to f32 (f16 ⊕ f32-scalar → f32) and a hardcoded
-    // bf16 pointer type then fails to COMPILE, which is an uncatchable
-    // MLX error that kills the server mid-request. `g`/`beta` are read
-    // through their raw buffer names with an explicit float cast, so they
-    // are width-agnostic and need no template arg. Outputs are ours: y is
-    // bf16 and the state buffers keep the stored state's width (StT).
-    const gdn_in_dtype = mlx.mlx_array_dtype(q_scaled);
-    const gdn_in_itemsize = mlx.mlx_array_itemsize(q_scaled);
-    const gdn_state_dtype = mlx.mlx_array_dtype(ssm.ssm_state);
-
-    const config = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &y_shape, 4, .bfloat16));
-
-    var y_bthd = mlx.mlx_array_new();
+    var y_bthd = try runGdnRecurrence(self, ssm, dims, &pre, state_dtype);
     defer if (y_bthd.ctx != null) {
         _ = mlx.mlx_array_free(y_bthd);
     };
 
-    if (self.spec_capture_ssm) {
-        // Spec verify pass: emit per-position states so partial-accept
-        // rollback needs no re-forward. state_seq: [T, B, Hv, Dv, Dk]
-        // (last row unwritten — capture-tail trim), final state as its
-        // own [B, Hv, Dv, Dk] output.
-        const state_seq_shape = [_]c_int{ seq_len, batch, num_v_heads, dv, dk };
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &state_seq_shape, 5, gdn_state_dtype));
-        const state_out_shape = [_]c_int{ batch, num_v_heads, dv, dk };
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &state_out_shape, 4, gdn_state_dtype));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32, dv, batch * num_v_heads));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, 4, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "InT", gdn_in_dtype));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "StT", gdn_state_dtype));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "OutT", .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Dk", dk));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Dv", dv));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Hk", num_k_heads));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Hv", num_v_heads));
-
-        // seq_stride = per-timestep element stride into state_seq.
-        const seq_stride = try mlx.newInt(batch * num_v_heads * dv * dk);
-        defer _ = mlx.mlx_array_free(seq_stride);
-        const inputs_arr = [_]mlx.mlx_array{ q_scaled, k_scaled, v_heads, g, beta, ssm.ssm_state, T_scalar, seq_stride };
-        const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
-        defer _ = mlx.mlx_vector_array_free(inputs_vec);
-
-        const gdn_kernel = try getGdnKernelSeq(vector_gate);
-        var outputs_vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(outputs_vec);
-        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, gdn_kernel, inputs_vec, config, self.s));
-        if (mlx.mlx_vector_array_size(outputs_vec) != 3) return error.MetalKernelBadOutputCount;
-        try mlx.check(mlx.mlx_vector_array_get(&y_bthd, outputs_vec, 0));
-
-        // Stash the per-position sequence for rollback (takes ownership).
-        var state_seq = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_vector_array_get(&state_seq, outputs_vec, 1));
-        if (ssm.spec_state_seq.ctx != null) _ = mlx.mlx_array_free(ssm.spec_state_seq);
-        ssm.spec_state_seq = .{ .ctx = null };
-        ssm.spec_replay.deinit();
-        if (ssm.spec_state_fixed != null) {
-            defer _ = mlx.mlx_array_free(state_seq);
-            ssm.spec_state_seq = try fixed_ring.storeFixed(&ssm.spec_state_fixed, state_seq, @intCast(mlx.mlx_array_size(state_seq)), self.s);
-        } else {
-            ssm.spec_state_seq = state_seq;
-        }
-
-        // Continue normal flow with the kernel's own final state — no
-        // slice view into the capture buffer (a view would pin the whole
-        // [T,...] buffer across rounds and add 2 graph nodes per layer).
-        var final_state = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_vector_array_get(&final_state, outputs_vec, 2));
-        _ = mlx.mlx_array_free(ssm.ssm_state);
-        ssm.ssm_state = .{ .ctx = null };
-        if (ssm.ssm_fixed[0] != null) {
-            defer _ = mlx.mlx_array_free(final_state);
-            ssm.ssm_state = try fixed_ring.storeFixedPair(&ssm.ssm_fixed, &ssm.ssm_turn, final_state, @intCast(mlx.mlx_array_size(final_state)), self.s);
-        } else {
-            ssm.ssm_state = final_state;
-        }
-    } else {
-        const state_shape_out = [_]c_int{ batch, num_v_heads, dv, dk };
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &state_shape_out, 4, gdn_state_dtype));
-        // Blocked-seq kernel at prefill widths on the 128-Dk/32-aligned-Dv
-        // geometry (oMLX port, ~2x per GDN layer at 16K). Decode (T==1),
-        // spec verify widths, and off-geometry shapes keep the stock
-        // per-token kernel; the PLD capture path above is untouched.
-        // Block size and input width are ONE decision: the staging arrays
-        // are declared in the input dtype, so fp32 activations need a
-        // smaller TB to fit the threadgroup budget. A null means even the
-        // smallest block overflows — decline and stay on the stock kernel
-        // rather than emit a kernel that cannot compile.
-        // The blocked kernel reads a PER-HEAD gate; a per-channel (KDA)
-        // gate is a different indexing contract, so it declines outright
-        // rather than silently reading the wrong element.
-        const prefill = gdnPrefillRoute(cfg.model_type, seq_len, dk, dv, num_k_heads, num_v_heads, vector_gate, gdn_in_itemsize);
-        try gdnSetGrid(config, prefill.route, dv, num_v_heads, batch);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "InT", gdn_in_dtype));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "StT", gdn_state_dtype));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "OutT", .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Dk", dk));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Dv", dv));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Hk", num_k_heads));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "Hv", num_v_heads));
-
-        const inputs_arr = [_]mlx.mlx_array{ q_scaled, k_scaled, v_heads, g, beta, ssm.ssm_state, T_scalar };
-        const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
-        defer _ = mlx.mlx_vector_array_free(inputs_vec);
-
-        const gdn_kernel = try gdnRouteKernel(prefill.route, prefill.tb, vector_gate);
-        var outputs_vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(outputs_vec);
-        if (qwen4Standin().gdn_recur) {
-            _ = mlx.mlx_array_free(y_bthd);
-            y_bthd = try standinRef(v_heads);
-        } else {
-            try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, gdn_kernel, inputs_vec, config, self.s));
-            if (mlx.mlx_vector_array_size(outputs_vec) != 2) return error.MetalKernelBadOutputCount;
-            try mlx.check(mlx.mlx_vector_array_get(&y_bthd, outputs_vec, 0));
-
-            var new_state = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_vector_array_get(&new_state, outputs_vec, 1));
-            _ = mlx.mlx_array_free(ssm.ssm_state);
-            ssm.ssm_state = .{ .ctx = null };
-            ssm.spec_replay.deinit();
-            if (ssm.ssm_fixed[0] != null) {
-                defer _ = mlx.mlx_array_free(new_state);
-                ssm.ssm_state = try fixed_ring.storeFixedPair(&ssm.ssm_fixed, &ssm.ssm_turn, new_state, @intCast(mlx.mlx_array_size(new_state)), self.s);
-            } else {
-                ssm.ssm_state = new_state;
-            }
-        }
-    }
-
-    // Fused epilogue -> int8: rms_norm(y) * gate(z) -> (xq, xs) straight into `la.out`,
-    // eliminating the `[B, S, Hv*128]` BF16 buffer and freeing `y_bthd`/`z_proj` before `la.out`.
-    if (!skip_output and trunk_mod.linear_tap == null and dv == 128 and batch > 0 and seq_len > 0 and
-        mlx.mlx_array_dtype(y_bthd) == .bfloat16 and mlx.mlx_array_dtype(z_proj) == .bfloat16 and
-        mlx.mlx_array_dtype(la.norm_w) == .bfloat16)
-    {
-        const rows: usize = @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len));
-        const lctx = self.linearCtx();
-        const plan = la.out.preQuantPlan(lctx, rows, value_dim, .bfloat16, false);
-        if (plan != .none) {
-            if (self.arch_state.qwen4.gdn_eps == null) self.arch_state.qwen4.gdn_eps = try mlx.newFloat(cfg.rms_norm_eps);
-            if (try gdnNormGatePreQuant(self.s, y_bthd, z_proj, 0, value_dim, la.norm_w, self.arch_state.qwen4.gdn_eps.?, !cfg.kda_sigmoid_out_gate, num_v_heads, dv, batch, seq_len, plan)) |qa| {
-                defer qa.deinit();
-                _ = mlx.mlx_array_free(y_bthd);
-                y_bthd = .{};
-                _ = mlx.mlx_array_free(z_proj);
-                z_proj = .{};
-                const out_flat_shape = [_]c_int{ batch, seq_len, value_dim };
-                return (try la.out.applyPreQuant(lctx, qa, &out_flat_shape)) orelse return error.PreQuantApplyFailed;
-            }
-        }
-    }
-
-    // Fused epilogue: rms_norm(y) * silu(z) straight to the flat
-    // out_proj input (decode/verify widths, per-head swish gate archs).
-    if (fused_prework) {
-        if (self.arch_state.qwen4.gdn_eps == null) self.arch_state.qwen4.gdn_eps = try mlx.newFloat(cfg.rms_norm_eps);
-        if (try gdnNormGateFused(self.s, y_bthd, z_proj, 0, value_dim, la.norm_w, self.arch_state.qwen4.gdn_eps.?, !cfg.kda_sigmoid_out_gate, num_v_heads, dv, batch, seq_len)) |flat| {
-            defer _ = mlx.mlx_array_free(flat);
-            return if (skip_output) standinRef(flat) else self.qmatmul(flat, &la.out);
-        }
-    }
-
-    // Reshape z to [B, S, Hv, Dv]
-    const z_shape = [_]c_int{ batch, seq_len, num_v_heads, dv };
-    var z_heads = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(z_heads);
-    try mlx.check(mlx.mlx_reshape(&z_heads, z_proj, &z_shape, 4, self.s));
-
-    // RMSNormGated. FLA's FusedRMSNormGated applies the gate's ACTIVATION,
-    // which the checkpoint chooses: qwen3.5 uses swish (silu(z) * y), KDA
-    // uses a plain sigmoid (y * sigmoid(z)).
-    const y_normed = try self.rmsNorm(y_bthd, la.norm_w);
-    defer _ = mlx.mlx_array_free(y_normed);
-    const out_gated = if (cfg.kda_sigmoid_out_gate) blk: {
-        var gate = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(gate);
-        try mlx.check(mlx.mlx_sigmoid(&gate, z_heads, self.s));
-        var gated = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_multiply(&gated, y_normed, gate, self.s));
-        break :blk gated;
-    } else try self.swiglu(z_heads, y_normed);
-    defer _ = mlx.mlx_array_free(out_gated);
-
-    // Flatten [B, S, Hv, Dv] → [B, S, value_dim]
-    const out_flat_shape = [_]c_int{ batch, seq_len, value_dim };
-    var out_flat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(out_flat);
-    try mlx.check(mlx.mlx_reshape(&out_flat, out_gated, &out_flat_shape, 3, self.s));
-
-    return if (skip_output) standinRef(out_flat) else self.qmatmul(out_flat, &la.out);
+    return finishGdnOutput(self, la, dims, &y_bthd, &proj.z, pre.fused_prework);
 }
 
 /// Prepends cached conv state, applies depthwise conv1d, updates cache.
@@ -4808,7 +4823,7 @@ test "gdn state f32: prefill, decode, a restored bf16 state and verify capture a
     xfm.spec_capture_ssm = false;
     defer _ = mlx.mlx_array_free(out);
     try testing.expectEqual(f32_dt, mlx.mlx_array_dtype(live.ssm_state));
-    try testing.expectEqual(f32_dt, mlx.mlx_array_dtype(if (live.spec_replay.held()) live.spec_replay.pre_state else live.spec_state_seq));
+    try testing.expectEqual(f32_dt, mlx.mlx_array_dtype(if (gdn_decode.replayConst(&live.spec_replay)) |rep| rep.pre_state else live.spec_state_seq));
 
     const x0 = try gdnRecurRows(x, 0, 1, s);
     defer _ = mlx.mlx_array_free(x0);

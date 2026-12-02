@@ -693,7 +693,7 @@ test "MTP head: N=4 mlx_equal drafts/logits vs solo, with and without a stash" {
         defer warm.deinit();
         // One head step: one row.
         warm.cache.bound(1);
-        warm.entry.qsa_end_rows = 1;
+        qwen4_qsa_state.qsaAccel(&warm.entry).end_rows = 1;
         const idw = H.tok(host_ids[1]);
         defer _ = mlx.mlx_array_free(idw);
         const o = try qwen4_mtp.qwen4MtpForwardOn(xfm, &warm, ha, idw, 1, null, .last_row);
@@ -720,7 +720,7 @@ test "MTP head: N=4 mlx_equal drafts/logits vs solo, with and without a stash" {
                     // Each head writes a row per depth step.
                     for ([_]*qwen4_mtp.Qwen4MtpState{ &solo[k], &bat[k] }) |st| {
                         st.cache.bound(depth);
-                        st.entry.qsa_end_rows = depth;
+                        qwen4_qsa_state.qsaAccel(&st.entry).end_rows = depth;
                     }
                 }
                 defer for (0..n_use) |k| {
@@ -1406,7 +1406,7 @@ fn perRowDecodeEqualsSolo(model_dir: [*:0]const u8) !void {
             var snap = ssmSnapshot(se, s);
             defer ssmSnapshotDeinit(&snap);
             try ssmRestore(be, &snap, s);
-            be.qsa_end_rows = se.qsa_end_rows;
+            qwen4_qsa_state.qsaAccel(be).end_rows = qwen4_qsa_state.qsaAccelConst(se).end_rows;
         }
         if (slot == mrope_slot) {
             batch[slot].ctx.arch_ctx.qwen4.mrope_pos = table;
@@ -1499,7 +1499,7 @@ test "qwen4 deferred PLE: pipelined decode AND MTP verify widths match the direc
         entries: []SSMCacheEntry,
         pub fn init(a: std.mem.Allocator, n_layers: u32) !@This() {
             const entries = try a.alloc(SSMCacheEntry, n_layers);
-            for (entries) |*e| e.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false, .qsa_end_rows = test_request_end };
+            for (entries) |*e| e.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false, .aux_ext = qwen4_qsa_state.qsaAccelSlot(.{ .end_rows = test_request_end }) };
             var cache = try KVCache.init(a, n_layers);
             cache.bound(test_request_end);
             return .{ .cache = cache, .entries = entries };

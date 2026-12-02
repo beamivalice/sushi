@@ -96,13 +96,14 @@ fn dumpRestore(
             try putPooled(&map, try std.fmt.bufPrint(&key_buf, "layers.{d}.qsa_pooled", .{i}), e, s);
             try putPlePrev(&map, try std.fmt.bufPrint(&key_buf, "layers.{d}.ple_prev", .{i}), e);
             const hist: c_int = if (e.qsa_hist_rows > 0) e.qsa_hist_rows else 0;
+            const key_rows = e.aux_ext.keyRows();
             const held: c_int = if (e.aux_state.ctx != null and mlx.getShape(e.aux_state).len >= 2)
                 mlx.getShape(e.aux_state)[1]
             else
-                e.qsa_key_rows;
+                key_rows;
             const ring_start: c_int = if (held > 0 and hist >= held) hist - held else 0;
             try putInt(&map, try std.fmt.bufPrint(&key_buf, "layers.{d}.qsa_rows", .{i}), hist);
-            try putInt(&map, try std.fmt.bufPrint(&key_buf, "layers.{d}.qsa_key_rows", .{i}), e.qsa_key_rows);
+            try putInt(&map, try std.fmt.bufPrint(&key_buf, "layers.{d}.qsa_key_rows", .{i}), key_rows);
             try putInt(&map, try std.fmt.bufPrint(&key_buf, "layers.{d}.qsa_hist_rows", .{i}), hist);
             try putInt(&map, try std.fmt.bufPrint(&key_buf, "layers.{d}.qsa_ratio", .{i}), e.qsa_ratio);
             try putInt(&map, try std.fmt.bufPrint(&key_buf, "layers.{d}.ring_start", .{i}), ring_start);

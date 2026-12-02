@@ -13,7 +13,6 @@ const mrope = @import("../mrope.zig");
 const model_mod = @import("../model.zig");
 const kv_quant = @import("../kv_quant.zig");
 const mtp_mod = @import("../mtp.zig");
-const ssm_cache = @import("../ssm_cache.zig");
 const core = @import("../tensor/core.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
 const qwen4_common = @import("qwen4_common.zig");
@@ -22,7 +21,7 @@ const qwen4_moe = @import("qwen4_moe.zig");
 const qwen4_hc = @import("qwen4_hc.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const qwen4_store = @import("qwen4_store.zig");
-const qwen4_plan = @import("qwen4_plan.zig");
+const qwen4_plan = @import("qwen4_plan_exec.zig");
 
 const Trunk = trunk_mod.Trunk;
 const Linear = linear_mod.Linear;
@@ -35,8 +34,8 @@ const KVQuantConfig = kv_quant.KVQuantConfig;
 const MAX_BATCH_ROWS = trunk_mod.MAX_BATCH_ROWS;
 const ModelConfig = trunk_mod.ModelConfig;
 const MoeLayerWeights = trunk_mod.MoeLayerWeights;
-const QsaHeadMark = ssm_cache.QsaHeadMark;
-const QsaHeadMarkSet = ssm_cache.QsaHeadMarkSet;
+const QsaHeadMark = qwen4_qsa_state.QsaHeadMark;
+const QsaHeadMarkSet = qwen4_qsa_state.QsaHeadMarkSet;
 const SSMCacheEntry = trunk_mod.SSMCacheEntry;
 const SSMCacheEntrySnapshot = trunk_mod.SSMCacheEntrySnapshot;
 const Weights = trunk_mod.Weights;
@@ -432,19 +431,20 @@ pub fn qwen4MtpShrinkToRows(self: *Trunk) !void {
     const m = &(self.arch_state.qwen4.mtp orelse return);
     const e = &m.entry;
     if (e.qsa_pooled.ctx == null) return;
+    const qa = qwen4_qsa_state.qsaAccel(e);
     const ps = mlx.getShape(e.qsa_pooled);
     if (ps.len < 2 or ps[1] <= 0) {
         _ = mlx.mlx_array_free(e.qsa_pooled);
         e.qsa_pooled = .{ .ctx = null };
-        e.qsa_pooled_buf.deinit();
-        e.qsa_pooled_buf = .none;
-        e.qsa_pooled_blocks = 0;
+        qa.pooled_buf.deinit();
+        qa.pooled_buf = .none;
+        qa.pooled_blocks = 0;
         return;
     }
     const has_slack = if (mlx.engine.isOurs(e.qsa_pooled))
         core.of(e.qsa_pooled).store.len > core.of(e.qsa_pooled).nbytes()
-    else if (e.qsa_pooled_buf.array.ctx != null) blk: {
-        const bs = mlx.getShape(e.qsa_pooled_buf.array);
+    else if (qa.pooled_buf.array.ctx != null) blk: {
+        const bs = mlx.getShape(qa.pooled_buf.array);
         break :blk bs.len >= 2 and bs[1] > ps[1];
     } else true;
     if (!has_slack) return;
@@ -458,8 +458,8 @@ pub fn qwen4MtpShrinkToRows(self: *Trunk) !void {
     };
     _ = mlx.mlx_array_free(e.qsa_pooled);
     e.qsa_pooled = own;
-    e.qsa_pooled_buf.deinit();
-    e.qsa_pooled_buf = .none;
+    qa.pooled_buf.deinit();
+    qa.pooled_buf = .none;
     try mlx_pages.settleGrown(self.s);
 }
 
@@ -489,11 +489,12 @@ const PreparedQsaTruncate = struct {
 
     fn commit(self: PreparedQsaTruncate, entry: *SSMCacheEntry) void {
         ssmFreeQsaState(entry);
+        const qa = qwen4_qsa_state.qsaAccel(entry);
         entry.aux_state = self.aux;
-        entry.qsa_key_rows = self.key_rows;
+        qa.key_rows = self.key_rows;
         entry.qsa_hist_rows = self.hist_rows;
         entry.qsa_pooled = self.pooled;
-        entry.qsa_pooled_blocks = self.pooled_blocks;
+        qa.pooled_blocks = self.pooled_blocks;
     }
 };
 
