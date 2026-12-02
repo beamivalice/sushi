@@ -31,6 +31,7 @@ that architecture as its prefix (`qwen4-`, `mimo2-`, `glm5-`, `dsv41-`, `hy4-`, 
 | [docs/source-map.md](docs/source-map.md) | which `src/` file holds what, and the doc for each |
 | [docs/usage.md](docs/usage.md) | install, `sushibar`, `pull`/`list`, WebUI downloads, per-Mac launches, flags, coding agents |
 | [docs/usage-streaming.md](docs/usage-streaming.md) | pack choice, GPU/user-wire `sysctl` limits, `--memory-budget-gb`, streaming benchmarks |
+| [docs/usage-stq.md](docs/usage-stq.md) | `sushi convert stq` quick usage, codebooks, `pair_major` layout, `--hessians`, flags |
 | [docs/engine-arch-seam.md](docs/engine-arch-seam.md) | the arch seam: registry, `arch.zig`, `-Darchs`, adding and dropping an arch, the drop test |
 | [docs/qwen4-arch.md](docs/qwen4-arch.md) | Flash-Next trunk, hyper-connections, n-gram PLE, oracle and ties, packs |
 | [docs/qwen4-perf.md](docs/qwen4-perf.md) | Flash-Next tok/s: decode/MTP ladders, GDN/QSA/HC kernel A/Bs, M1/M2 Max |

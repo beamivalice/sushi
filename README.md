@@ -121,6 +121,23 @@ sushi serve --model <pack> --host 0.0.0.0 --api-key-env SUSHI_KEY
 Other computers then reach `http://<your-mac-ip>:12345/v1` (`ipconfig getifaddr en0` prints the IP) and send the key
 as `Authorization: Bearer <key>`. If `SUSHI_KEY` is unset or empty, the server runs with no key.
 
+## Quantize any tensor to STQ
+
+Quantize any `.safetensors` file or sharded directory to STQ on Apple Silicon Metal (defaults to `SPEC1` K4, 16 KiB page-aligned `pair_major` `.trellis_pm`, with automatic 128-padding and PyTorch `[out, in]` orientation):
+
+```bash
+# Quantize (SPEC1 K4, or --codebook pair1 --k 2 for 2 bpw)
+sushi convert stq --in weights.safetensors --out weights.stq.safetensors
+
+# Verify per-tensor NMSE and compression ratio
+sushi convert stq --verify --in weights.safetensors --stq weights.stq.safetensors
+
+# Reconstruct back to BF16 / F16 / F32
+sushi convert stq --dequantize --in weights.stq.safetensors --out recon.bf16.safetensors
+```
+
+Full guide (sharded directories, `--hessians` calibrated LDLQ, glob filters, `pair_major` vs `pack`, and metadata schema): [Quantizing any tensor to STQ](docs/usage-stq.md).
+
 ## Benchmarks
 
 ### Sushi bench (Speed)
