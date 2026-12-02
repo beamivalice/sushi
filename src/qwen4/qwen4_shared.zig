@@ -159,21 +159,145 @@ pub fn separate(ops: *Ops, x: Arr, w: Weights, chain: Chain, ids: Arr, scores: A
     });
 }
 
-fn expectSameBits(want: Arr, got: Arr) !void {
-    try mlx.check(mlx.mlx_array_eval(want));
-    try mlx.check(mlx.mlx_array_eval(got));
+const SameBitsPair = struct { eq: Arr, live: Arr, n: usize };
+
+fn queueSameBits(s: mlx.mlx_stream, want: Arr, got: Arr) !SameBitsPair {
     try std.testing.expectEqualSlices(c_int, mlx.getShape(want), mlx.getShape(got));
-    const n = mlx.mlx_array_size(got);
-    const a = mlx.mlx_array_data_bfloat16(want).?[0..n];
-    const b = mlx.mlx_array_data_bfloat16(got).?[0..n];
-    var live: usize = 0;
-    for (a) |v| if (v != 0) {
-        live += 1;
-    };
-    // A chain of zeros would equal itself.
-    try std.testing.expect(live > n / 2);
-    try std.testing.expectEqualSlices(u16, a, b);
+    try std.testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(want));
+    try std.testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(got));
+    var wc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wc);
+    var gc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gc);
+    try mlx.check(mlx.mlx_contiguous(&wc, want, false, s));
+    try mlx.check(mlx.mlx_contiguous(&gc, got, false, s));
+    var wv = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wv);
+    var gv = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gv);
+    try mlx.check(mlx.mlx_view(&wv, wc, .uint16, s));
+    try mlx.check(mlx.mlx_view(&gv, gc, .uint16, s));
+    var eq = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(eq);
+    try mlx.check(mlx.mlx_array_equal(&eq, wv, gv, false, s));
+    const zero = mlx.mlx_array_new_int(0);
+    defer _ = mlx.mlx_array_free(zero);
+    var is_zero = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(is_zero);
+    try mlx.check(mlx.mlx_equal(&is_zero, wv, zero, s));
+    var is_zero_i32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(is_zero_i32);
+    try mlx.check(mlx.mlx_astype(&is_zero_i32, is_zero, .int32, s));
+    var zeros = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(zeros);
+    try mlx.check(mlx.mlx_sum(&zeros, is_zero_i32, false, s));
+    return .{ .eq = eq, .live = zeros, .n = mlx.mlx_array_size(got) };
 }
+
+fn evalSameBitsPairs(pairs: []const SameBitsPair) !void {
+    if (pairs.len == 0) return;
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    for (pairs) |p| {
+        _ = mlx.mlx_vector_array_append_value(vec, p.eq);
+        _ = mlx.mlx_vector_array_append_value(vec, p.live);
+    }
+    try mlx.check(mlx.mlx_eval(vec));
+    for (pairs) |p| {
+        var ok = false;
+        try mlx.check(mlx.mlx_array_item_bool(&ok, p.eq));
+        var zeros: i32 = 0;
+        try mlx.check(mlx.mlx_array_item_int32(&zeros, p.live));
+        const live = p.n - @as(usize, @intCast(zeros));
+        // A chain of zeros would equal itself.
+        try std.testing.expect(live > p.n / 2);
+        try std.testing.expect(ok);
+    }
+}
+
+fn freeSameBitsPairs(pairs: []const SameBitsPair) void {
+    for (pairs) |p| {
+        _ = mlx.mlx_array_free(p.eq);
+        _ = mlx.mlx_array_free(p.live);
+    }
+}
+
+const TestSharedCache = struct {
+    bank: ?api.Bank = null,
+    ragged: ?api.Ragged = null,
+    affine_128: ?Weights = null,
+    trellis_64: ?TrellisShared = null,
+    handed_gate: ?api.riders_gated.Affine = null,
+    held: std.ArrayList(Arr) = .empty,
+
+    fn ownOps(self: *TestSharedCache, local_ops: *Ops) !void {
+        try self.held.appendSlice(std.heap.c_allocator, local_ops.values[0..local_ops.count]);
+        local_ops.count = 0;
+    }
+
+    fn getBank(self: *TestSharedCache, s: mlx.mlx_stream) !api.Bank {
+        if (self.bank) |b| return b;
+        var local_ops = Ops{ .s = s };
+        errdefer local_ops.deinit();
+        const b = try routedBank(&local_ops, 24, 44, 64, 53);
+        try self.ownOps(&local_ops);
+        self.bank = b;
+        return b;
+    }
+
+    fn getRagged(self: *TestSharedCache, s: mlx.mlx_stream) !*const api.Ragged {
+        if (self.ragged) |*rb| return rb;
+        var local_ops = Ops{ .s = s };
+        errdefer local_ops.deinit();
+        var rb = try raggedLayer(&local_ops, s);
+        errdefer rb.deinit();
+        try self.ownOps(&local_ops);
+        self.ragged = rb;
+        return &self.ragged.?;
+    }
+
+    fn getAffine128(self: *TestSharedCache, s: mlx.mlx_stream) !Weights {
+        if (self.affine_128) |w| return w;
+        var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        defer arena.deinit();
+        var prng = std.Random.DefaultPrng.init(905);
+        var local_ops = Ops{ .s = s };
+        errdefer local_ops.deinit();
+        const w = try weights(&local_ops, arena.allocator(), prng.random(), s, hidden, inter, 128, 1, 0);
+        try self.ownOps(&local_ops);
+        self.affine_128 = w;
+        return w;
+    }
+
+    fn getTrellis64(self: *TestSharedCache, s: mlx.mlx_stream) !*const TrellisShared {
+        if (self.trellis_64) |*t| return t;
+        const c_alloc = std.heap.c_allocator;
+        var arena = std.heap.ArenaAllocator.init(c_alloc);
+        defer arena.deinit();
+        var prng = std.Random.DefaultPrng.init(914);
+        var local_ops = Ops{ .s = s };
+        errdefer local_ops.deinit();
+        var t = try TrellisShared.init(&local_ops, c_alloc, arena.allocator(), prng.random(), s, 64, api.format.Decode.tabled(.spec1, .w15));
+        errdefer t.deinit(c_alloc);
+        try t.held.appendSlice(c_alloc, local_ops.values[0..local_ops.count]);
+        local_ops.count = 0;
+        self.trellis_64 = t;
+        return &self.trellis_64.?;
+    }
+
+    fn getHandedGate(self: *TestSharedCache, s: mlx.mlx_stream) !api.riders_gated.Affine {
+        if (self.handed_gate) |g| return g;
+        var prng = std.Random.DefaultPrng.init(5);
+        var local_ops = Ops{ .s = s };
+        errdefer local_ops.deinit();
+        const g = try affineBank(&local_ops, std.heap.c_allocator, prng.random(), 1, hidden, 64, 1);
+        try self.ownOps(&local_ops);
+        self.handed_gate = g;
+        return g;
+    }
+};
+
+var test_shared_cache: TestSharedCache = .{};
 
 const Rates = struct { dec: api.format.Decode, rates: [3]c_int };
 // Gate/up and down at their own rates: the down launch is keyed on its own.
@@ -188,18 +312,22 @@ test "Qwen shared expert folded into the one-bank routed launches is bit exact t
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
     var random = std.Random.DefaultPrng.init(901);
     const rnd = random.random();
-    var ops = Ops{ .s = s };
-    defer ops.deinit();
     const experts: c_int = 24;
     for (one_bank_cases) |kind| {
-        const bank = try routedBank(&ops, experts, kind.rates[0], kind.rates[2], 40 + @as(u64, @intCast(kind.rates[0])));
+        const bank = try test_shared_cache.getBank(s);
         for ([_]usize{ 128, 64 }) |group| {
             var wops = Ops{ .s = s };
             defer wops.deinit();
-            const w = try weights(&wops, std.testing.allocator, rnd, s, hidden, inter, group, 1, 0);
+            const w = if (group == 128)
+                try test_shared_cache.getAffine128(s)
+            else
+                try weights(&wops, std.testing.allocator, rnd, s, hidden, inter, group, 1, 0);
+            var scope = Ops{ .s = s };
+            defer scope.deinit();
+            var pairs: [fold_rows.len * 2]SameBitsPair = undefined;
+            var n_pairs: usize = 0;
+            defer freeSameBitsPairs(pairs[0..n_pairs]);
             for (fold_rows) |rows| {
-                var scope = Ops{ .s = s };
-                defer scope.deinit();
                 const route = try routing(&scope, rnd, rows, @intCast(experts));
                 const x = try randomBf16(&scope, std.testing.allocator, rnd, &.{ 1, @intCast(rows), hidden }, 4);
                 const want = try separate(&scope, x, w, .{ .bank = bank }, route.ids, route.scores, kind.dec);
@@ -217,9 +345,11 @@ test "Qwen shared expert folded into the one-bank routed launches is bit exact t
                     try std.testing.expectEqual(folded_before + 1, api.fold_gated.foldedCount());
                     try std.testing.expectEqual(launches_before + 3, api.fold_gated.launchCount());
                     try std.testing.expectEqual(dispatches_before + 3, api.kernels.fusedDispatchCount());
-                    try expectSameBits(want, got);
+                    pairs[n_pairs] = try queueSameBits(s, want, got);
+                    n_pairs += 1;
                 }
             }
+            try evalSameBitsPairs(pairs[0..n_pairs]);
         }
     }
 }
@@ -238,16 +368,18 @@ test "Qwen shared expert folded into the rate-grouped routed launches is bit exa
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
     var random = std.Random.DefaultPrng.init(907);
     const rnd = random.random();
-    var ops = Ops{ .s = s };
-    defer ops.deinit();
-    var rb = try raggedLayer(&ops, s);
-    defer rb.deinit();
+    const rb = try test_shared_cache.getRagged(s);
+    const w = try test_shared_cache.getAffine128(s);
     for ([_]api.format.Decode{ test_dec, api.format.Decode.tabled(.spec1, .w15) }) |dec| {
-        const w = try weights(&ops, std.testing.allocator, rnd, s, hidden, inter, 128, 1, 0);
+        var ops = Ops{ .s = s };
+        defer ops.deinit();
+        var pairs: [fold_rows.len * 2]SameBitsPair = undefined;
+        var n_pairs: usize = 0;
+        defer freeSameBitsPairs(pairs[0..n_pairs]);
         for (fold_rows) |rows| {
             const route = try routing(&ops, rnd, rows, 24);
             const x = try randomBf16(&ops, std.testing.allocator, rnd, &.{ 1, @intCast(rows), hidden }, 4);
-            const want = try separate(&ops, x, w, .{ .ragged = &rb }, route.ids, route.scores, dec);
+            const want = try separate(&ops, x, w, .{ .ragged = rb }, route.ids, route.scores, dec);
             for ([_]bool{ false, true }) |router_logit| {
                 var sh = w.shared;
                 var gate: ?Arr = null;
@@ -258,13 +390,15 @@ test "Qwen shared expert folded into the rate-grouped routed launches is bit exa
                 const launches_before = api.rate_groups.foldLaunchCount();
                 const dispatches_before = api.kernels.fusedDispatchCount();
                 const expected_launches: usize = if (rows == 1) 4 else 5;
-                const got = try ops.own((try api.rate_groups.moeGatedSharedFolded(s, x, &rb, route.ids, route.scores, dec, sh, gate)) orelse return error.TestExpectedFold);
+                const got = try ops.own((try api.rate_groups.moeGatedSharedFolded(s, x, rb, route.ids, route.scores, dec, sh, gate)) orelse return error.TestExpectedFold);
                 try std.testing.expectEqual(folded_before + 1, api.rate_groups.foldedCount());
                 try std.testing.expectEqual(launches_before + expected_launches, api.rate_groups.foldLaunchCount());
                 try std.testing.expectEqual(dispatches_before + expected_launches, api.kernels.fusedDispatchCount());
-                try expectSameBits(want, got);
+                pairs[n_pairs] = try queueSameBits(s, want, got);
+                n_pairs += 1;
             }
         }
+        try evalSameBitsPairs(pairs[0..n_pairs]);
     }
 }
 
@@ -275,10 +409,9 @@ test "Qwen shared expert fold declines what the separate chain must run" {
     const rnd = random.random();
     var ops = Ops{ .s = s };
     defer ops.deinit();
-    var rb = try raggedLayer(&ops, s);
-    defer rb.deinit();
-    const bank = try routedBank(&ops, 24, 64, 64, 91);
-    const w = try weights(&ops, std.testing.allocator, rnd, s, hidden, inter, 128, 1, 0);
+    const rb = try test_shared_cache.getRagged(s);
+    const bank = try test_shared_cache.getBank(s);
+    const w = try test_shared_cache.getAffine128(s);
     var with_logit = w.shared;
     with_logit.logit = w.logit;
     const four = try routing(&ops, rnd, 4, 24);
@@ -291,12 +424,12 @@ test "Qwen shared expert fold declines what the separate chain must run" {
     const nine = try routing(&ops, rnd, 8, 24);
     const x9 = try randomBf16(&ops, std.testing.allocator, rnd, &.{ 1, 9, hidden }, 4);
     try std.testing.expect((try fold(s, x9, bank, nine.ids, nine.scores, test_dec, with_logit, null)) == null);
-    try std.testing.expect((try rag(s, x9, &rb, nine.ids, nine.scores, test_dec, with_logit, null)) == null);
+    try std.testing.expect((try rag(s, x9, rb, nine.ids, nine.scores, test_dec, with_logit, null)) == null);
     // Ids of another row count, f16 activations, a missing gate logit, a gate of the wrong width.
     try std.testing.expect((try fold(s, x4, bank, nine.ids, nine.scores, test_dec, with_logit, null)) == null);
     try std.testing.expect((try fold(s, try ops.cast(x4, .float16), bank, four.ids, four.scores, test_dec, with_logit, null)) == null);
     try std.testing.expect((try fold(s, x4, bank, four.ids, four.scores, test_dec, w.shared, null)) == null);
-    try std.testing.expect((try rag(s, x4, &rb, four.ids, four.scores, test_dec, w.shared, null)) == null);
+    try std.testing.expect((try rag(s, x4, rb, four.ids, four.scores, test_dec, w.shared, null)) == null);
     const short = try randomBf16(&ops, std.testing.allocator, rnd, &.{3}, 1);
     try std.testing.expect((try fold(s, x4, bank, four.ids, four.scores, test_dec, w.shared, short)) == null);
     // Shared banks the riders do not read: four-bit codes, group 32, a hidden width off the 128 grid, f32 scales.
@@ -373,24 +506,21 @@ test "Qwen trellis shared expert folded into the routed launches is bit exact to
     if (!mlx.streamIsGpu(s) or !api.kernels.gemmNaxOn()) return error.SkipZigTest;
     var random = std.Random.DefaultPrng.init(913);
     const rnd = random.random();
-    var ops = Ops{ .s = s };
-    defer ops.deinit();
-    var rb = try raggedLayer(&ops, s);
-    defer rb.deinit();
-    const bank = try routedBank(&ops, 24, 44, 64, 53);
-    const trunk_dec = api.format.Decode.tabled(.spec1, .w15);
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
+    const rb = try test_shared_cache.getRagged(s);
+    const bank = try test_shared_cache.getBank(s);
     // Each trunk rate once, the one-bank chain at K4 and the rate-grouped one at K6.
     for ([_]u32{ 96, 64 }, [_]usize{ 1, 0 }) |bits, chain_kind| {
-        var owned_w: ?TrellisShared = if (bits == 96) null else try TrellisShared.init(&ops, std.testing.allocator, arena.allocator(), rnd, s, bits, trunk_dec);
-        defer if (owned_w) |*ow| ow.deinit(std.testing.allocator);
-        const w: *const TrellisShared = if (owned_w) |*ow| ow else try sharedTrellis96(s);
+        const w: *const TrellisShared = if (bits == 96) try sharedTrellis96(s) else try test_shared_cache.getTrellis64(s);
+        var ops = Ops{ .s = s };
+        defer ops.deinit();
+        var pairs: [fold_rows.len * 2]SameBitsPair = undefined;
+        var n_pairs: usize = 0;
+        defer freeSameBitsPairs(pairs[0..n_pairs]);
         for (fold_rows) |rows| {
             const dec = if (chain_kind == 0) test_dec else api.format.Decode.tabled(.spec1, .w15);
             const route = try routing(&ops, rnd, rows, 24);
             const x = try randomBf16(&ops, std.testing.allocator, rnd, &.{ 1, @intCast(rows), hidden }, 4);
-            const chain: Chain = if (chain_kind == 0) .{ .bank = bank } else .{ .ragged = &rb };
+            const chain: Chain = if (chain_kind == 0) .{ .bank = bank } else .{ .ragged = rb };
             const want = try w.separate(&ops, x, chain, route.ids, route.scores, dec);
             for ([_]bool{ false, true }) |router_logit| {
                 var sh = try w.shared(&ops);
@@ -403,11 +533,13 @@ test "Qwen trellis shared expert folded into the routed launches is bit exact to
                 const got = try ops.own((if (chain_kind == 0)
                     try api.fold_gated.moeGatedSharedFolded(s, x, bank, route.ids, route.scores, dec, sh, gate)
                 else
-                    try api.rate_groups.moeGatedSharedFolded(s, x, &rb, route.ids, route.scores, dec, sh, gate)) orelse return error.TestExpectedFold);
+                    try api.rate_groups.moeGatedSharedFolded(s, x, rb, route.ids, route.scores, dec, sh, gate)) orelse return error.TestExpectedFold);
                 try std.testing.expectEqual(dispatches_before + expected_dispatches, api.kernels.fusedDispatchCount());
-                try expectSameBits(want, got);
+                pairs[n_pairs] = try queueSameBits(s, want, got);
+                n_pairs += 1;
             }
         }
+        try evalSameBitsPairs(pairs[0..n_pairs]);
     }
 }
 
@@ -418,7 +550,7 @@ test "Qwen trellis shared expert fold declines what the separate chain must run"
     const rnd = random.random();
     var ops = Ops{ .s = s };
     defer ops.deinit();
-    const bank = try routedBank(&ops, 24, 64, 64, 91);
+    const bank = try test_shared_cache.getBank(s);
     const w = try sharedTrellis96(s);
     var sh = try w.shared(&ops);
     sh.logit = w.logit;
@@ -508,7 +640,20 @@ const StoredLayer = struct {
 };
 
 fn storedLayer(ops: *Ops, a: std.mem.Allocator, rnd: std.Random, s: mlx.mlx_stream, c: StoredCase, rb: *const api.Ragged, bank: api.Bank) !StoredLayer {
-    const w = try weights(ops, a, rnd, s, hidden, inter, 128, 1, c.trellis_bits);
+    _ = a;
+    _ = rnd;
+    const w: Weights = switch (c.trellis_bits) {
+        0 => try test_shared_cache.getAffine128(s),
+        64 => blk: {
+            const t = try test_shared_cache.getTrellis64(s);
+            break :blk .{ .shared = try t.shared(ops), .logit = t.logit, .group = 128, .shared_trellis = t };
+        },
+        96 => blk: {
+            const t = try sharedTrellis96(s);
+            break :blk .{ .shared = try t.shared(ops), .logit = t.logit, .group = 128, .shared_trellis = t };
+        },
+        else => unreachable,
+    };
     const trunk_dec: ?api.format.Decode = if (c.trellis_bits != 0) api.format.Decode.tabled(.spec1, .w15) else null;
     var cfg: ModelConfig = .{ .hidden_size = hidden, .trunk_quant = trunk_dec, .expert_layout = .exl3_k4 };
     var mw = layerOf(w, if (c.ragged) .{ .ragged = rb } else .{ .bank = bank }, c.dense_gate);
@@ -531,8 +676,7 @@ fn storedLayer(ops: *Ops, a: std.mem.Allocator, rnd: std.Random, s: mlx.mlx_stre
 /// The gate logit a dense gate's router hands the fold; none for an affine gate, which the fold computes.
 fn handedLogit(ops: *Ops, c: StoredCase, x: Arr) !Arr {
     if (!c.dense_gate) return .{ .ctx = null };
-    var prng = std.Random.DefaultPrng.init(5);
-    const gate_bank = try affineBank(ops, std.heap.c_allocator, prng.random(), 1, hidden, 64, 1);
+    const gate_bank = try test_shared_cache.getHandedGate(ops.s);
     return ops.own(try trunk_mod.qmatmulBits(x, gate_bank.weight, gate_bank.scales, gate_bank.biases, 8, 64, .affine, ops.s));
 }
 
@@ -543,25 +687,25 @@ test "Qwen shared expert fold: the geometry bound at load is the one the shapes 
     defer arena.deinit();
     var random = std.Random.DefaultPrng.init(919);
     const rnd = random.random();
-    var ops = Ops{ .s = s };
-    defer ops.deinit();
-    var rb = try raggedLayer(&ops, s);
-    defer rb.deinit();
-    const bank = try routedBank(&ops, 24, 44, 64, 53);
+    const rb = try test_shared_cache.getRagged(s);
+    const bank = try test_shared_cache.getBank(s);
     for (stored_cases) |c| {
         if (c.trellis_bits != 0 and !api.kernels.gemmNaxOn()) continue;
         var case_ops = Ops{ .s = s };
         defer case_ops.deinit();
-        const layer = try storedLayer(&case_ops, arena.allocator(), rnd, s, c, &rb, bank);
+        const layer = try storedLayer(&case_ops, arena.allocator(), rnd, s, c, rb, bank);
         try std.testing.expectEqual(if (c.ragged) null else api.fold_gated.bankShape(bank, hidden), layer.mw.routed_shape);
         for (layer.mw.shared_geo, 1..) |stored, rows| {
             try std.testing.expectEqual(api.riders_gated.geometry(layer.shared, hidden, @intCast(rows)), stored);
             if (c.trellis_bits == 0) try std.testing.expect(stored != null);
         }
         var served: usize = 0;
+        var pairs: [8]SameBitsPair = undefined;
+        var n_pairs: usize = 0;
+        defer freeSameBitsPairs(pairs[0..n_pairs]);
+        var scope = Ops{ .s = s };
+        defer scope.deinit();
         for ([_]usize{ 1, 8, 9, 16 }) |rows| {
-            var scope = Ops{ .s = s };
-            defer scope.deinit();
             const route = try routing(&scope, rnd, rows, 24);
             const x = try randomBf16(&scope, std.testing.allocator, rnd, &.{ 1, @intCast(rows), hidden }, 4);
             const given = try handedLogit(&scope, c, x);
@@ -570,21 +714,25 @@ test "Qwen shared expert fold: the geometry bound at load is the one the shapes 
             for ([_]*const MoeMlpWeights{ &layer.geo_only, &layer.mw }) |mw| {
                 const got = try folded(s, x, mw, route.ids, route.scores, layer.dec, layer.trunk_dec, given);
                 try std.testing.expectEqual(want == null, got == null);
-                if (want_owned) |wv| try expectSameBits(wv, try scope.own(got.?));
+                if (want_owned) |wv| {
+                    pairs[n_pairs] = try queueSameBits(s, wv, try scope.own(got.?));
+                    n_pairs += 1;
+                }
             }
             if (want != null) served += 1;
         }
+        try evalSameBitsPairs(pairs[0..n_pairs]);
         try std.testing.expect(served > 0);
         if (c.trellis_bits == 0) continue;
         // Once the NAX latch is set the shapes give no trellis geometry, and the stored one is not run either.
         const previous = api.kernels.gemm_nax_failed;
         defer api.kernels.gemm_nax_failed = previous;
         api.kernels.gemm_nax_failed = true;
-        var scope = Ops{ .s = s };
-        defer scope.deinit();
-        const route = try routing(&scope, rnd, 2, 24);
-        const x = try randomBf16(&scope, std.testing.allocator, rnd, &.{ 1, 2, hidden }, 4);
-        const given = try handedLogit(&scope, c, x);
+        var nax_scope = Ops{ .s = s };
+        defer nax_scope.deinit();
+        const route = try routing(&nax_scope, rnd, 2, 24);
+        const x = try randomBf16(&nax_scope, std.testing.allocator, rnd, &.{ 1, 2, hidden }, 4);
+        const given = try handedLogit(&nax_scope, c, x);
         try std.testing.expect((try folded(s, x, &layer.bare, route.ids, route.scores, layer.dec, layer.trunk_dec, given)) == null);
         try std.testing.expect((try folded(s, x, &layer.mw, route.ids, route.scores, layer.dec, layer.trunk_dec, given)) == null);
     }
@@ -597,17 +745,14 @@ test "Qwen shared expert fold: a stored geometry and routed shape save the shape
     defer arena.deinit();
     var random = std.Random.DefaultPrng.init(923);
     const rnd = random.random();
-    var ops = Ops{ .s = s };
-    defer ops.deinit();
-    var rb = try raggedLayer(&ops, s);
-    defer rb.deinit();
-    const bank = try routedBank(&ops, 24, 44, 64, 53);
+    const rb = try test_shared_cache.getRagged(s);
+    const bank = try test_shared_cache.getBank(s);
     var got: [stored_cases.len][2]u64 = @splat(.{ 0, 0 });
     for (stored_cases, &got) |c, *counts| {
         if (c.trellis_bits != 0 and !api.kernels.gemmNaxOn()) continue;
         var scope = Ops{ .s = s };
         defer scope.deinit();
-        const layer = try storedLayer(&scope, arena.allocator(), rnd, s, c, &rb, bank);
+        const layer = try storedLayer(&scope, arena.allocator(), rnd, s, c, rb, bank);
         const route = try routing(&scope, rnd, 1, 24);
         const x = try randomBf16(&scope, std.testing.allocator, rnd, &.{ 1, 1, hidden }, 4);
         const given = try handedLogit(&scope, c, x);

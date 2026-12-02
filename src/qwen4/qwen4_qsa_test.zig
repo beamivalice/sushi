@@ -24,6 +24,7 @@ const Trunk = trunk_mod.Trunk;
 const ForwardCtx = trunk_mod.ForwardCtx;
 const FullAttnWeights = trunk_mod.FullAttnWeights;
 const KVCache = trunk_mod.KVCache;
+const KvPrefixView = trunk_mod.KvPrefixView;
 const DenseKVView = trunk_mod.DenseKVView;
 const SSMCacheEntry = trunk_mod.SSMCacheEntry;
 const Qwen4Mtp = qwen4_mtp.Qwen4Mtp;
@@ -35,7 +36,6 @@ const testTrunk = test_support.testTrunk;
 const attn256MaxDiff = test_support.attn256MaxDiff;
 const attn256RandBf16 = test_support.attn256RandBf16;
 const attn256Reference = test_support.attn256Reference;
-const qsaArraysAllEqual = test_support.qsaArraysAllEqual;
 const testRandUniformBf16 = test_support.testRandUniformBf16;
 const testRandWeightBf16 = test_support.testRandWeightBf16;
 
@@ -75,8 +75,6 @@ const attn256SliceLastDim = qwen4_qsa_gather.attn256SliceLastDim;
 const attn256Contiguous = qwen4_qsa_gather.attn256Contiguous;
 const attn256ReferenceRows = qwen4_qsa_gather.attn256ReferenceRows;
 
-const attn256Cosine = qwen4_qsa_attn.attn256Cosine;
-const attn256UlpBar = qwen4_qsa_attn.attn256UlpBar;
 const qsaAttnCacheFixture = qwen4_qsa_attn.qsaAttnCacheFixture;
 const qsaBoostLastTileK = qwen4_qsa_attn.qsaBoostLastTileK;
 const qsaDecodeGatherAttn = qwen4_qsa_attn.qsaDecodeGatherAttn;
@@ -91,7 +89,6 @@ const verifyQmmNaxAvailable = trunk_mod.verifyQmmNaxAvailable;
 const qwen4_mod = qwen4_exp;
 
 const test_request_end: usize = 1 << 20;
-
 
 test "a short Flash-Next request's QSA pooled bank holds no more tokens' blocks than its bill's history rows" {
     try mlx.requireGpu();
@@ -116,7 +113,6 @@ test "a short Flash-Next request's QSA pooled bank holds no more tokens' blocks 
     const state_rows = @max(bills_policy.cacheCapacityTokens(&cfg, @intCast(seq), 1, 2048, ctx, 0, null), @as(u64, @intCast(seq)));
     try testing.expect(blocks * 4 <= state_rows);
 }
-
 
 test "qwen4 MTP head: a clamp below the raw ring is named, not an emptied history" {
     try mlx.requireGpu();
@@ -188,7 +184,6 @@ test "qwen4 MTP head: a clamp below the raw ring is named, not an emptied histor
     try t.expectEqual(n_blocks, qsaAccelConst(&m.entry).pooled_blocks);
     try t.expectEqual(@as(f32, 0.0), try attn256MaxDiff(m.entry.qsa_pooled, ref, s));
 }
-
 
 test "qwen4 MTP head: a warm clamp restores exactly from the leftover marked at the trunk's checkpoint" {
     try mlx.requireGpu();
@@ -291,7 +286,6 @@ test "qwen4 MTP head: a warm clamp restores exactly from the leftover marked at 
     }
 }
 
-
 test "qwen4 MTP head: a clamp whose retained ring is shorter than the kept leftover is not resliced" {
     try mlx.requireGpu();
     const t = std.testing;
@@ -379,7 +373,6 @@ test "qwen4 MTP head: a clamp whose retained ring is shorter than the kept lefto
     }
 }
 
-
 test "rollback fixture preserves the separate final state at full acceptance" {
     const allocator = testing.allocator;
     const s = mlx.mlx_default_cpu_stream_new();
@@ -397,7 +390,6 @@ test "rollback fixture preserves the separate final state at full acceptance" {
         try testing.expectEqual(@as(f32, @floatFromInt((accepted + 1) * 11)), values[0]);
     }
 }
-
 
 test "qsa pooled keys: the pooled bank after prefill, decode and verify is bit-identical with the kernel on and off" {
     try mlx.requireGpu();
@@ -451,7 +443,6 @@ test "qsa pooled keys: the pooled bank after prefill, decode and verify is bit-i
     };
 }
 
-
 test "qsa mask: the all-visible skip must not hand a NULL sheet to an mlx op (kv just past the budget)" {
     // `mlx_logical_and(&blk_sel, picked, vis3)` in the nb > block_topk arm passed the null
     // all-visible sheet straight to mlx-c and killed the process. At decode width all-visible
@@ -465,47 +456,70 @@ test "qsa mask: the all-visible skip must not hand a NULL sheet to an mlx op (kv
     var prng = std.Random.DefaultPrng.init(0x2068_B0DE);
     const rnd = prng.random();
 
+    const eqFlag = struct {
+        fn f(a: mlx.mlx_array, b: mlx.mlx_array, st: mlx.mlx_stream) !mlx.mlx_array {
+            var eq = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(eq);
+            try mlx.check(mlx.mlx_equal(&eq, a, b, st));
+            var all = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(all);
+            try mlx.check(mlx.mlx_all(&all, eq, false, st));
+            return all;
+        }
+    }.f;
+
     var checked_skip: usize = 0;
     // 2049..2051 sit just below the selection boundary; 2052 is the first kv that can crash.
     for ([_]c_int{ 2049, 2052, 2068, 2100, 4100 }) |kv| {
         // `nb` is the complete-block count, floor(kv/ratio).
         const nb = @divTrunc(kv, ratio);
+        const tie = try qsaTieBiasForTest(s, nb);
+        defer _ = mlx.mlx_array_free(tie);
         for ([_]c_int{ 1, 31, 1024 }) |seq_len| {
             if (seq_len > kv) continue;
             const offset = kv - seq_len;
             if (!qsaAllBlocksVisible(offset, nb, ratio)) continue;
             const topk_buf = [_]c_int{ nb, nb + 4, nb - 1, nb - 8, 512 };
+            const scores = try qsaRandScoresF32(rnd, &[_]c_int{ batch, seq_len, nb });
+            defer _ = mlx.mlx_array_free(scores);
+            const sheet = try qsaVisSheetForTest(s, offset, seq_len, nb, ratio);
+            defer _ = mlx.mlx_array_free(sheet);
+            var ones = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ones);
+            try mlx.check(mlx.mlx_ones(&ones, &[_]c_int{ 1, seq_len, nb }, 3, .bool_, s));
+
+            var flags: [topk_buf.len + 1]mlx.mlx_array = @splat(.{ .ctx = null });
+            var n_flags: usize = 0;
+            defer for (flags[0..n_flags]) |f| {
+                _ = mlx.mlx_array_free(f);
+            };
+            flags[n_flags] = try eqFlag(sheet, ones, s);
+            n_flags += 1;
 
             for (topk_buf) |block_topk| {
                 if (block_topk <= 0) continue;
-                const scores = try qsaRandScoresF32(rnd, &[_]c_int{ batch, seq_len, nb });
-                defer _ = mlx.mlx_array_free(scores);
-                const tie = try qsaTieBiasForTest(s, nb);
-                defer _ = mlx.mlx_array_free(tie);
-                const sheet = try qsaVisSheetForTest(s, offset, seq_len, nb, ratio);
-                defer _ = mlx.mlx_array_free(sheet);
-
                 const ref = try qwen4_qsa.qsaSelectMaskOps(std.testing.allocator, s, scores, sheet, tie, offset, seq_len, kv, nb, ratio, block_topk, batch);
                 defer _ = mlx.mlx_array_free(ref);
-                try mlx.check(mlx.mlx_array_eval(ref));
-
-                if (!qsaAllBlocksVisible(offset, nb, ratio)) continue;
-                var ones = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(ones);
-                try mlx.check(mlx.mlx_ones(&ones, &[_]c_int{ 1, seq_len, nb }, 3, .bool_, s));
-                try std.testing.expect(try qsaArraysAllEqual(sheet, ones, s));
                 const null_vis = mlx.mlx_array{ .ctx = null };
                 const got = try qwen4_qsa.qsaSelectMaskOps(std.testing.allocator, s, scores, null_vis, tie, offset, seq_len, kv, nb, ratio, block_topk, batch);
                 defer _ = mlx.mlx_array_free(got);
-                try std.testing.expect(try qsaArraysAllEqual(got, ref, s));
+                flags[n_flags] = try eqFlag(got, ref, s);
+                n_flags += 1;
                 checked_skip += 1;
+            }
+            const fvec = mlx.mlx_vector_array_new_data(&flags, n_flags);
+            defer _ = mlx.mlx_vector_array_free(fvec);
+            try mlx.check(mlx.mlx_eval(fvec));
+            for (flags[0..n_flags]) |f| {
+                var ok = false;
+                try mlx.check(mlx.mlx_array_item_bool(&ok, f));
+                try std.testing.expect(ok);
             }
         }
     }
     errdefer std.debug.print("[qsa-boundary] all-visible skip exercised in {d} cases\n", .{checked_skip});
     try std.testing.expect(checked_skip >= 8);
 }
-
 
 test "qsa selection: the mask arm and the gather path use ONE tie rule" {
     // Two selection paths with two different tie rules would let two slots with identical
@@ -553,7 +567,6 @@ test "qsa selection: the mask arm and the gather path use ONE tie rule" {
     try mlx.check(mlx.mlx_array_eval(chain));
     try std.testing.expectEqual(kv, mlx.getShape(chain)[3]);
 }
-
 
 test "qsa visibility skip: bit-identical selection where it is an identity, and a REAL difference where it is not" {
     // Where every block is visible the two arms must agree bit for bit; where they are not,
@@ -611,7 +624,6 @@ test "qsa visibility skip: bit-identical selection where it is an identity, and 
     try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(e, f, s));
 }
 
-
 test "fusedSdpa256Masked: QSA bool-mask parity vs composed 'array' SDPA (GQA, ragged tiles, kv chunking)" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
@@ -644,7 +656,6 @@ test "fusedSdpa256Masked: QSA bool-mask parity vs composed 'array' SDPA (GQA, ra
     defer _ = mlx.mlx_array_free(bad);
     try std.testing.expect((try fusedSdpa256Masked(s, q, k, v, scale, bad)) == null);
 }
-
 
 test "fusedSdpa256Masked: an unaligned last-axis slice declines and the fallback reads exactly; aligned is bit-identical to a contiguous copy" {
     try mlx.requireGpu();
@@ -696,7 +707,6 @@ test "fusedSdpa256Masked: an unaligned last-axis slice declines and the fallback
     try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(fast, twin, s));
 }
 
-
 test "gatherQsa256 NAX: online softmax rescale across 32-key tiles vs f32 gather-softmax" {
     try mlx.requireGpu();
     if (!verifyQmmNaxAvailable()) return error.SkipZigTest;
@@ -727,7 +737,6 @@ test "gatherQsa256 NAX: online softmax rescale across 32-key tiles vs f32 gather
     const scale: f32 = 1.0 / 16.0;
     try qsaNaxAssertNoWorseThanStock(s, q, k, v, scale, fx.blocks, 4, 4.9e-4);
 }
-
 
 test "gatherQsa256: block-gathered QSA parity vs composed 'array' SDPA over the expanded mask (gqa 12, sentinel rows)" {
     try mlx.requireGpu();
@@ -780,7 +789,6 @@ test "gatherQsa256: block-gathered QSA parity vs composed 'array' SDPA over the 
     qwen4_qsa_gather.qsa_gather_override = true;
     try std.testing.expect((try gatherQsa256(s, q, k, v, scale, ours32, 4)) == null);
 }
-
 
 test "qsa batched gather S=1: N=1 is byte-identical to solo, N=2 matches per-slot solos" {
     try mlx.requireGpu();
@@ -848,7 +856,6 @@ test "qsa batched gather S=1: N=1 is byte-identical to solo, N=2 matches per-slo
     try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(bat2, want, s));
 }
 
-
 test "qsa batched gather mixed group: a mask-only slot matches its solo masked SDPA" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
@@ -909,7 +916,6 @@ test "qsa batched gather mixed group: a mask-only slot matches its solo masked S
     try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(bat, want, s));
 }
 
-
 test "qsaBatchedAttn: the kill switch refuses the gather arm" {
     try mlx.requireGpu();
     var xfm_bytes: [@sizeOf(Trunk)]u8 align(@alignOf(Trunk)) = @splat(0);
@@ -931,7 +937,6 @@ test "qsaBatchedAttn: the kill switch refuses the gather arm" {
     qwen4_qsa_gather.qsa_batched_gather_override = false;
     try std.testing.expect((try qwen4_qsa.qsaBatchedAttn(xfm, &ctx, &slots, dummy, 0, 4, 1.0)) == null);
 }
-
 
 test "qsaBatchedAttn: an M-RoPE slot takes the gather arm, byte-identical to the same slot without positions" {
     try mlx.requireGpu();
@@ -1001,7 +1006,6 @@ test "qsaBatchedAttn: an M-RoPE slot takes the gather arm, byte-identical to the
     try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(with_pos, plain, s));
 }
 
-
 test "qsaBatchedGatherOn matches the arm's switches" {
     const prev_b = qwen4_qsa_gather.qsa_batched_gather_override;
     const prev_g = qwen4_qsa_gather.qsa_gather_override;
@@ -1043,7 +1047,6 @@ test "qsaBatchedGatherOn matches the arm's switches" {
     try std.testing.expect(qsaBatchedGatherOn(1));
 }
 
-
 test "qsa packed gather: prefill widths read the packed cache as precisely as the gather over its dense rebuild" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
@@ -1068,49 +1071,133 @@ test "qsa packed gather: prefill widths read the packed cache as precisely as th
         // A first chunk: the early rows see every block they have.
         .{ .s = 3001, .kv = 3001, .kb = 512, .bits = 8 },
     };
+    const q_pool = try testRandWeightBf16(rnd, &[_]c_int{ 1, 24, 3001, 256 }, s);
+    defer _ = mlx.mlx_array_free(q_pool);
+    const k_pool = try testRandWeightBf16(rnd, &[_]c_int{ 1, 2, 70001, 256 }, s);
+    defer _ = mlx.mlx_array_free(k_pool);
+    const v_pool = try testRandWeightBf16(rnd, &[_]c_int{ 1, 2, 70001, 256 }, s);
+    defer _ = mlx.mlx_array_free(v_pool);
+    const bit_specs = [_]struct { bits: u8, max_kv: c_int }{
+        .{ .bits = 8, .max_kv = 70001 },
+        .{ .bits = 6, .max_kv = 20003 },
+        .{ .bits = 4, .max_kv = 33333 },
+    };
+    var caches: [bit_specs.len]KVCache = undefined;
+    var views: [bit_specs.len]DenseKVView = undefined;
+    var caches_made: usize = 0;
+    var views_made: usize = 0;
+    defer {
+        for (views[0..views_made]) |*v| v.deinit();
+        for (caches[0..caches_made]) |*cc| cc.deinit();
+    }
+    for (bit_specs, 0..) |bs, bi| {
+        caches[bi] = try KVCache.initWithConfig(ta, 1, kv_quant.KVQuantConfig.affine(bs.bits));
+        caches_made += 1;
+        caches[bi].bound(test_request_end);
+        views[bi] = try qsaAttnCacheFixture(ta, s, k_pool, v_pool, bs.max_kv, @divTrunc(bs.max_kv, 2), kv_quant.KVQuantConfig.affine(bs.bits), &caches[bi]);
+        views_made += 1;
+    }
+    const H = struct {
+        fn toF32(st: mlx.mlx_stream, a: mlx.mlx_array) !mlx.mlx_array {
+            var ac = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ac);
+            try mlx.check(mlx.mlx_contiguous(&ac, a, false, st));
+            var a32 = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(a32);
+            try mlx.check(mlx.mlx_astype(&a32, ac, .float32, st));
+            return a32;
+        }
+        fn metrics(a32: mlx.mlx_array, b32: mlx.mlx_array) !struct { max_diff: f32, cosine: f32, ref_bar: f32 } {
+            const ad = mlx.mlx_array_data_float32(a32) orelse return error.InvalidDtype;
+            const bd = mlx.mlx_array_data_float32(b32) orelse return error.InvalidDtype;
+            const n = mlx.mlx_array_size(a32);
+            if (n != mlx.mlx_array_size(b32)) return error.ShapeMismatch;
+            var max_d: f32 = 0;
+            var max_ref: f32 = 0;
+            var dot: f64 = 0;
+            var na: f64 = 0;
+            var nb: f64 = 0;
+            for (0..n) |i| {
+                const av = ad[i];
+                const bv = bd[i];
+                if (std.math.isNan(av) or std.math.isNan(bv)) return .{ .max_diff = std.math.nan(f32), .cosine = std.math.nan(f32), .ref_bar = 0 };
+                max_d = @max(max_d, @abs(av - bv));
+                max_ref = @max(max_ref, @abs(bv));
+                dot += @as(f64, av) * @as(f64, bv);
+                na += @as(f64, av) * @as(f64, av);
+                nb += @as(f64, bv) * @as(f64, bv);
+            }
+            if (na == 0 or nb == 0) return error.ZeroNorm;
+            return .{
+                .max_diff = max_d,
+                .cosine = @floatCast(dot / (@sqrt(na) * @sqrt(nb))),
+                .ref_bar = 2.0 * max_ref * 0.00390625 + 1.0e-6,
+            };
+        }
+    };
+    const nax_ok = verifyQmmNaxAvailable() and qsaNaxOsOk();
+
     for (cases) |c| {
-        const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 24, c.s, 256 }, s);
+        var q = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(q);
-        const k_dense = try testRandWeightBf16(rnd, &[_]c_int{ 1, 2, c.kv, 256 }, s);
-        defer _ = mlx.mlx_array_free(k_dense);
-        const v_dense = try testRandWeightBf16(rnd, &[_]c_int{ 1, 2, c.kv, 256 }, s);
-        defer _ = mlx.mlx_array_free(v_dense);
+        try mlx.check(mlx.mlx_slice(&q, q_pool, &.{ 0, 0, 0, 0 }, 4, &.{ 1, 24, c.s, 256 }, 4, &.{ 1, 1, 1, 1 }, 4, s));
         const blocks_host = try qsaVerifyBlocksHost(ta, rnd, c.s, c.kv, c.kb, ratio);
         defer ta.free(blocks_host);
         const blocks = mlx.mlx_array_new_data(blocks_host.ptr, &[_]c_int{ 1, c.s, c.kb }, 3, .int32);
         defer _ = mlx.mlx_array_free(blocks);
         const mask = try qsaMaskFromBlocks(s, blocks, c.kv, ratio);
         defer _ = mlx.mlx_array_free(mask);
-        var cache = try KVCache.initWithConfig(ta, 1, kv_quant.KVQuantConfig.affine(c.bits));
-        defer cache.deinit();
-        cache.bound(test_request_end);
-        var view = try qsaAttnCacheFixture(ta, s, k_dense, v_dense, c.kv, @divTrunc(c.kv, 2), kv_quant.KVQuantConfig.affine(c.bits), &cache);
-        defer view.deinit();
+        const bi: usize = switch (c.bits) {
+            8 => 0,
+            6 => 1,
+            4 => 2,
+            else => unreachable,
+        };
+        var prefix = try KvPrefixView.init(s, views[bi], c.kv);
+        defer prefix.deinit();
+        const view = &prefix.view;
         const scale: f32 = 1.0 / 16.0;
         const ref = try attn256ReferenceRows(q, view.k, view.v, scale, mask, 64, s);
         defer _ = mlx.mlx_array_free(ref);
-        const bar = try attn256UlpBar(ref, s);
+        const ref32 = try H.toF32(s, ref);
+        defer _ = mlx.mlx_array_free(ref32);
 
-        for ([_]bool{ false, true }) |nax| {
-            if (nax and !(verifyQmmNaxAvailable() and qsaNaxOsOk())) continue;
+        const nax_arms: []const bool = if (nax_ok) &.{ false, true } else &.{false};
+        var old32s: [2]mlx.mlx_array = @splat(.{ .ctx = null });
+        var got32s: [2]mlx.mlx_array = @splat(.{ .ctx = null });
+        defer for (0..nax_arms.len) |ai| {
+            if (old32s[ai].ctx != null) _ = mlx.mlx_array_free(old32s[ai]);
+            if (got32s[ai].ctx != null) _ = mlx.mlx_array_free(got32s[ai]);
+        };
+        const ev = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ev);
+        _ = mlx.mlx_vector_array_append_value(ev, ref32);
+
+        for (nax_arms, 0..) |nax, ai| {
             qwen4_qsa_gather.qsa_nax_override = nax;
             const old = (try gatherQsa256(s, q, view.k, view.v, scale, blocks, ratio)) orelse return error.GatherDeclined;
             defer _ = mlx.mlx_array_free(old);
             try std.testing.expectEqual(nax and c.kb == 512, qwen4_qsa_gather.qsa_gather_used_nax);
-            const got = (try gatherQsa256Packed(s, q, &view, scale, blocks, ratio)) orelse return error.PackedGatherDeclined;
+            const got = (try gatherQsa256Packed(s, q, view, scale, blocks, ratio)) orelse return error.PackedGatherDeclined;
             defer _ = mlx.mlx_array_free(got);
             try std.testing.expectEqual(nax, qwen4_qsa_gather.qsa_gather_used_nax);
-            const d_old = try attn256MaxDiff(old, ref, s);
-            const d = try attn256MaxDiff(got, ref, s);
-            const cs = try attn256Cosine(got, ref, s);
-            errdefer std.debug.print("[qsa-packed-gather] nax={} S={d} kv={d} kb={d} bits={d}: max diff {d:.6} (dense rebuild {d:.6}) cos {d:.7} (bar {d:.6})\n", .{ nax, c.s, c.kv, c.kb, c.bits, d, d_old, cs, bar });
-            try std.testing.expect(cs > 0.99999);
-            try std.testing.expect(d <= bar);
-            try std.testing.expect(d <= 1.5 * d_old + 1.0e-6);
+            old32s[ai] = try H.toF32(s, old);
+            got32s[ai] = try H.toF32(s, got);
+            _ = mlx.mlx_vector_array_append_value(ev, old32s[ai]);
+            _ = mlx.mlx_vector_array_append_value(ev, got32s[ai]);
+        }
+        try mlx.check(mlx.mlx_eval(ev));
+
+        for (nax_arms, 0..) |nax, ai| {
+            const om = try H.metrics(old32s[ai], ref32);
+            const gm = try H.metrics(got32s[ai], ref32);
+            errdefer std.debug.print("[qsa-packed-gather] nax={} S={d} kv={d} kb={d} bits={d}: max diff {d:.6} (dense rebuild {d:.6}) cos {d:.7} (bar {d:.6})\n", .{ nax, c.s, c.kv, c.kb, c.bits, gm.max_diff, om.max_diff, gm.cosine, gm.ref_bar });
+            try std.testing.expect(gm.cosine > 0.99999);
+            try std.testing.expect(gm.max_diff <= gm.ref_bar);
+            try std.testing.expect(gm.max_diff <= 1.5 * om.max_diff + 1.0e-6);
         }
     }
 }
-
 
 test "qsa packed gather: serves while each packed row is staged at most 4 times (the measured crossover)" {
     // kb 512 blocks of 4: every query row stages 2048 selected keys.
@@ -1123,7 +1210,6 @@ test "qsa packed gather: serves while each packed row is staged at most 4 times 
     try std.testing.expect(qsaPackedGatherServes(4096, 131_072, 512, 4));
     try std.testing.expect(qsaPackedGatherServes(4096, 1_048_576, 512, 4));
 }
-
 
 test "qsaBatchedAttn: allocation failure after views does not deinit uninitialized DenseKVView entries" {
     try mlx.requireGpu();
@@ -1180,7 +1266,6 @@ test "qsaBatchedAttn: allocation failure after views does not deinit uninitializ
 
     try testing.expectError(error.OutOfMemory, qwen4_qsa.qsaBatchedAttn(xfm, &ctx, &slots, dummy, 0, 1, 1.0));
 }
-
 
 test "VerifyRollback: restoring after a verify ring swap preserves qsa_key_buf contents for qsaResliceToKeep" {
     try mlx.requireGpu();
@@ -1316,4 +1401,3 @@ test "VerifyRollback: restoring after a verify ring swap preserves qsa_key_buf c
     try testing.expect(qsaAccelConst(&entries[0]).pooled_buf.array.ctx == null);
     try testing.expect(qsaAccelConst(&entries[0]).pooled_alt.array.ctx == null);
 }
-
