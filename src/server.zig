@@ -67,6 +67,11 @@ const gpu_mem = @import("gpu_mem.zig");
 /// detached conn thread still in `Scheduler.complete` would otherwise race
 /// deinit's teardown of the slot queues into a use-after-free (SIGSEGV).
 var active_conn_threads = std.atomic.Value(u32).init(0);
+/// Default cap on concurrent HTTP connection threads so a connection flood
+/// cannot spawn unbounded OS threads. Scales up when `queue_cap` is larger.
+pub const DEFAULT_MAX_CONN_THREADS: u32 = 256;
+/// Test hook to lower the connection-thread cap without spawning hundreds of threads.
+pub var max_conn_threads_for_test: ?u32 = null;
 var conn_drain_mu: std.Io.Mutex = .init;
 var conn_drain_cond: std.Io.Condition = .init;
 /// A test runs this between the drain loop and the drain's verdict, to prove the verdict reads what the loop read.
@@ -518,10 +523,87 @@ fn acceptLoop(allocator: std.mem.Allocator, io: std.Io, listener: ?*std.Io.net.S
     }
 }
 
-/// Serves `accepted_stream` on a detached thread of its own; on a failure to start one, closes it.
+/// Concurrent HTTP connection thread cap. Scales above `DEFAULT_MAX_CONN_THREADS`
+/// when `queue_cap` is configured higher so valid load never starves health/UI sockets.
+pub fn maxConnThreads() u32 {
+    if (comptime @import("builtin").is_test) {
+        if (max_conn_threads_for_test) |cap| return cap;
+    }
+    const queue_cap: u32 = if (server_state.global_scheduler) |sch| sch.queue_cap else 0;
+    return @max(DEFAULT_MAX_CONN_THREADS, queue_cap +| 64);
+}
+
+fn tryAcquireConnThreadSlot(cap: u32) bool {
+    var cur = active_conn_threads.load(.acquire);
+    while (cur < cap) {
+        if (active_conn_threads.cmpxchgWeak(cur, cur + 1, .acq_rel, .acquire)) |actual| {
+            cur = actual;
+        } else return true;
+    }
+    return false;
+}
+
+fn releaseConnThreadSlot(io: std.Io) void {
+    if (active_conn_threads.fetchSub(1, .acq_rel) == 1) {
+        conn_drain_mu.lockUncancelable(io);
+        conn_drain_cond.broadcast(io);
+        conn_drain_mu.unlock(io);
+    }
+}
+
+/// Non-blocking 503 response written directly on the accept thread when the connection cap is full.
+fn rejectOverloadedConnection(io: std.Io, accepted_stream: std.Io.net.Stream) void {
+    defer accepted_stream.close(io);
+    const fd = accepted_stream.socket.handle;
+    if (comptime @import("builtin").os.tag.isDarwin()) {
+        const on: c_int = 1;
+        _ = std.posix.system.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.NOSIGPIPE, @ptrCast(&on), @sizeOf(c_int));
+    }
+    var fba_buf: [512]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
+    const env = http.ErrorEnvelope.of(
+        "503 Service Unavailable",
+        .{ .openai = "server_error", .anthropic = "overloaded_error" },
+        "Server is busy: too many concurrent connections",
+        503,
+    );
+    const body = env.body(fba.allocator(), .openai) catch return;
+    var resp_buf: [768]u8 = undefined;
+    const resp = std.fmt.bufPrint(
+        &resp_buf,
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nRetry-After: 1\r\nConnection: close\r\n\r\n{s}",
+        .{ body.len, body },
+    ) catch return;
+    var sent: usize = 0;
+    while (sent < resp.len) {
+        const iov = [_]std.posix.iovec_const{.{ .base = resp[sent..].ptr, .len = resp.len - sent }};
+        const msg: std.posix.msghdr_const = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = null, .controllen = 0, .flags = 0 };
+        const rc = std.posix.system.sendmsg(fd, &msg, std.posix.MSG.DONTWAIT | std.posix.MSG.NOSIGNAL);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {
+                if (rc <= 0) break;
+                sent += @intCast(rc);
+            },
+            .INTR => continue,
+            else => break,
+        }
+    }
+}
+
+/// Serves `accepted_stream` on a detached thread of its own; rejects with 503 when the
+/// concurrent connection cap is reached, or closes it on allocation/spawn failure.
 pub fn spawnConnection(allocator: std.mem.Allocator, io: std.Io, accepted_stream: std.Io.net.Stream) void {
+    // Count the thread before spawning so the shutdown drain can't miss a
+    // thread that's about to start and excess connections never spawn unbounded threads.
+    const cap = maxConnThreads();
+    if (!tryAcquireConnThreadSlot(cap)) {
+        log.warn("[http] connection cap reached ({d}): rejecting incoming connection with 503\n", .{cap});
+        rejectOverloadedConnection(io, accepted_stream);
+        return;
+    }
     const args = allocator.create(http_conn.ConnThreadArgs) catch |err| {
         log.err("conn thread args alloc failed: {}\n", .{err});
+        releaseConnThreadSlot(io);
         accepted_stream.close(io);
         return;
     };
@@ -530,12 +612,9 @@ pub fn spawnConnection(allocator: std.mem.Allocator, io: std.Io, accepted_stream
         .accepted_stream = accepted_stream,
         .io = io,
     };
-    // Count the thread before spawning so the shutdown drain can't miss a
-    // thread that's about to start; the thread decrements on return.
-    _ = active_conn_threads.fetchAdd(1, .acq_rel);
     const conn_thread = std.Thread.spawn(.{}, handleConnectionThread, .{args}) catch |err| {
         log.err("spawn conn thread failed: {}\n", .{err});
-        _ = active_conn_threads.fetchSub(1, .acq_rel);
+        releaseConnThreadSlot(io);
         accepted_stream.close(io);
         allocator.destroy(args);
         return;
@@ -2115,4 +2194,36 @@ test "serve keeps arch_serve installed until stopServing and scheduler.deinit fi
     try std.testing.expect(Probe.scheduler_live_during_stop);
     try std.testing.expect(Probe.installed_during_stop);
     try std.testing.expect(!arch_serve.isInstalled());
+}
+
+test "M-17: spawnConnection caps concurrent connection threads and rejects excess with 503" {
+    const t = std.testing;
+    const saved_active = active_conn_threads.swap(256, .acq_rel);
+    defer {
+        // If an un-capped implementation spawned a thread, wait briefly for it to drain after socket close.
+        active_conn_threads.store(saved_active, .release);
+    }
+
+    var sv: [2]std.posix.fd_t = undefined;
+    try t.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+
+    spawnConnection(t.allocator, t.io, .{ .socket = .{ .handle = sv[0], .address = undefined } });
+
+    const observed_active = activeConnections();
+    var pfd = [_]std.posix.pollfd{.{ .fd = sv[1], .events = std.posix.POLL.IN, .revents = 0 }};
+    var buf: [1024]u8 = undefined;
+    var n_read: usize = 0;
+    while (n_read < buf.len) {
+        const ready = std.posix.poll(&pfd, 200) catch break;
+        if (ready <= 0) break;
+        const rc = std.c.read(sv[1], buf[n_read..].ptr, buf.len - n_read);
+        if (rc <= 0) break;
+        n_read += @intCast(rc);
+    }
+    const reply = buf[0..n_read];
+    try t.expectEqual(@as(u32, 256), observed_active);
+    try t.expect(std.mem.startsWith(u8, reply, "HTTP/1.1 503 Service Unavailable\r\n"));
+    try t.expect(std.mem.indexOf(u8, reply, "Retry-After: 1\r\n") != null);
+    try t.expect(std.mem.indexOf(u8, reply, "too many concurrent connections") != null);
 }

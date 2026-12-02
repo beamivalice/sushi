@@ -254,7 +254,9 @@ answers while the weights load:
   explicit omp timeout settings, environment overrides and per-call options still take precedence (verified with
   omp 18.3.0). Non-loopback `--url` targets also have a separate first-event deadline: omp's
   `compat.streamFirstEventTimeoutMs` (and per-call `streamFirstEventTimeoutMs`) controls it, with zero allowing unlimited initial buffering.
-  `--timeout` remains a token-progress STALL timeout (`degenerate.StallClock`).
+  `--timeout` remains a token-progress STALL timeout (`degenerate.StallClock`); when it fires, generation keeps
+  `finish_reason: "length"` for SDK compatibility and emits `finish_details: {"type":"timeout"}` (`stop_details` on
+  `/v1/messages`).
 - **NO string built from model bytes is guaranteed UTF-8**: sanitizing lives INSIDE the escaper (`utf8_seq.utf8Next`
   under every `jsonEscape`/`json_text.appendJsonString`); Hand-written error text is
   escaped at the SINK.

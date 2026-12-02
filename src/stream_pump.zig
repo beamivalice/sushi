@@ -21,8 +21,9 @@ pub const Submitted = struct {
     ts: StreamingTokenStream,
 
     pub fn deinit(self: *Submitted, allocator: std.mem.Allocator, sch: *scheduler_mod.Scheduler) void {
+        const replaced = self.ts.headReplaced();
         self.ts.deinit(allocator);
-        sch.complete(self.slot);
+        if (!replaced) sch.complete(self.slot);
     }
 };
 
@@ -607,4 +608,223 @@ test "sendStreamIdleFor dispatches sse_comment and anthropic_ping styles cleanly
             },
         }
     }
+}
+
+test "M-17: 33 simultaneous streaming thought-ending requests at max_concurrent=1 never deadlock" {
+    const a = testing.allocator;
+    const generate_mod = @import("generate.zig");
+    const io_util = @import("io_util.zig");
+    const reply_mod = @import("reply.zig");
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const eos_id = tok.specialTokenId("<|im_end|>").?;
+    const eos = [_]u32{eos_id};
+    const think_open_id: u32 = 300;
+    const think_close_id: u32 = 301;
+    try tok.vocab.put("<think>", think_open_id);
+    try tok.id_to_token.put(think_open_id, "<think>");
+    try tok.vocab.put("</think>", think_close_id);
+    try tok.id_to_token.put(think_close_id, "</think>");
+
+    const tpl = "{% for m in messages %}{{ m.role }}:{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}{{ m.content }}{% endfor %}";
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+    try chat_cfg.compile();
+    defer chat_cfg.dropCompiled();
+
+    var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0 };
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.id = "";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+    lm.tokenize_cache = null;
+
+    const n_reqs: usize = 33;
+    var sch = scheduler_mod.submitTestScheduler(a, 1 + 32);
+    defer {
+        while (sch.popCleanupLocked()) |s| {
+            s.legacy_gen = null;
+            s.deinit();
+        }
+        for (sch.pending.items) |s| {
+            s.legacy_gen = null;
+            s.deinit();
+        }
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+
+    const saved_cont = server_state.continueAfterThought();
+    server_state.setContinueAfterThought(true);
+    defer server_state.setContinueAfterThought(saved_cont);
+
+    const user: chat_mod.Message = .{ .role = "user", .content = "hi" };
+    const head_prompt = try tok.encode(a, "user:hi");
+    defer a.free(head_prompt);
+    const thought: generation_stream.ThoughtResume = .{
+        .chat_config = &chat_cfg,
+        .messages = &.{user},
+        .tools_json = null,
+        .tool_choice_instruction = null,
+        .enable_thinking = true,
+        .effort = null,
+        .stops = &.{},
+        .has_tools = false,
+        .allow_parallel = false,
+        .tool_choice = .auto,
+    };
+
+    const Shared = struct {
+        sch: *scheduler_mod.Scheduler,
+        lm: *model_registry_mod.LoadedModel,
+        tok: *const Tokenizer,
+        prompt: []const u32,
+        eos: []const u32,
+        thought: *const generation_stream.ThoughtResume,
+        think_open_id: u32,
+        think_close_id: u32,
+        eos_id: u32,
+        done_count: std.atomic.Value(usize) = .init(0),
+        deadlocked: std.atomic.Value(bool) = .init(false),
+        errors: [n_reqs]?anyerror = @splat(null),
+        ok: [n_reqs]bool = @splat(false),
+    };
+    var shared = Shared{
+        .sch = &sch,
+        .lm = &lm,
+        .tok = &tok,
+        .prompt = head_prompt,
+        .eos = &eos,
+        .thought = &thought,
+        .think_open_id = think_open_id,
+        .think_close_id = think_close_id,
+        .eos_id = eos_id,
+    };
+
+    const Driver = struct {
+        shared: *Shared,
+        fn drainCleanup(s: *scheduler_mod.Scheduler) void {
+            while (s.popCleanupLocked()) |dead| {
+                dead.legacy_gen = null;
+                dead.deinit();
+            }
+        }
+        fn run(self: @This()) void {
+            const s = self.shared.sch;
+            const io = s.io;
+            const start_ms = io_util.nowMsMonotonic(io);
+            s.queue_mu.lockUncancelable(io);
+            while (s.pending.items.len < n_reqs and io_util.nowMsMonotonic(io) - start_ms < 2000) {
+                s.queue_cond.waitTimeout(io, &s.queue_mu, .{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } }) catch {};
+            }
+            s.queue_mu.unlock(io);
+            while (self.shared.done_count.load(.acquire) < n_reqs) {
+                if (io_util.nowMsMonotonic(io) - start_ms >= 2000) {
+                    self.shared.deadlocked.store(true, .release);
+                    s.beginShutdown();
+                    return;
+                }
+                s.queue_mu.lockUncancelable(io);
+                drainCleanup(s);
+                const next_slot: ?*scheduler_mod.Slot = if (s.pending.items.len > 0) s.pending.orderedRemove(0) else null;
+                if (next_slot == null) {
+                    s.queue_cond.waitTimeout(io, &s.queue_mu, .{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } }) catch {};
+                    drainCleanup(s);
+                    s.queue_mu.unlock(io);
+                    continue;
+                }
+                s.queue_mu.unlock(io);
+
+                const sl = next_slot.?;
+                if (sl.continuation_of == null) {
+                    var gen: generate_mod.Generator = undefined;
+                    gen.stop_token = self.shared.eos_id;
+                    sl.legacy_gen = gen;
+                    sl.prompt_tokens = @intCast(sl.full_prompt.len);
+                    for ([_]u32{ self.shared.think_open_id, 'h', 'm', 'm', self.shared.think_close_id }) |t_id| sl.pushToken(t_id);
+                    sl.completion_tokens = 5;
+                    sl.markFinished("stop");
+                } else {
+                    sl.prompt_tokens = @intCast(sl.full_prompt.len);
+                    for ("42") |ch| sl.pushToken(ch);
+                    sl.completion_tokens = 2;
+                    sl.markFinished("stop");
+                }
+            }
+            s.queue_mu.lockUncancelable(io);
+            drainCleanup(s);
+            s.queue_mu.unlock(io);
+        }
+    };
+
+    const Worker = struct {
+        shared: *Shared,
+        idx: usize,
+        fn run(self: @This()) void {
+            defer _ = self.shared.done_count.fetchAdd(1, .acq_rel);
+            var sub = submitStreamSlot(self.shared.sch, self.shared.tok, .{
+                .model = self.shared.lm,
+                .prompt_ids = self.shared.prompt,
+                .full_prompt = self.shared.prompt,
+                .sampling = .{},
+                .eos_token_ids = self.shared.eos,
+                .max_tokens = 64,
+            }, .regular, self.shared.eos, self.shared.thought) catch |err| {
+                self.shared.errors[self.idx] = err;
+                return;
+            };
+            defer sub.deinit(testing.allocator, self.shared.sch);
+            var got = std.ArrayList(u32).empty;
+            defer got.deinit(testing.allocator);
+            while (true) {
+                const ev = sub.ts.nextOrIdle(testing.allocator, 1000) catch |err| {
+                    self.shared.errors[self.idx] = err;
+                    return;
+                };
+                switch (ev) {
+                    .token => |tok_id| got.append(testing.allocator, tok_id) catch |err| {
+                        self.shared.errors[self.idx] = err;
+                        return;
+                    },
+                    .done => break,
+                    .idle => {},
+                }
+            }
+            sub.ts.finalize(self.shared.sch);
+            const details_ok = if (sub.ts.finish_details) |d| std.mem.eql(u8, d, reply_mod.thought_continued) else false;
+            self.shared.ok[self.idx] = details_ok and sub.ts.headReplaced() and got.items.len == 7 and sub.ts.completion_tokens == 7;
+        }
+    };
+
+    const driver_thread = try std.Thread.spawn(.{}, Driver.run, .{Driver{ .shared = &shared }});
+    var workers: [n_reqs]std.Thread = undefined;
+    var spawned: usize = 0;
+    var joined = false;
+    errdefer if (!joined) {
+        sch.beginShutdown();
+        for (workers[0..spawned]) |w| w.join();
+        driver_thread.join();
+    };
+    for (0..n_reqs) |i| {
+        workers[i] = try std.Thread.spawn(.{}, Worker.run, .{Worker{ .shared = &shared, .idx = i }});
+        spawned += 1;
+    }
+    joined = true;
+    for (workers[0..spawned]) |w| w.join();
+    driver_thread.join();
+
+    try testing.expect(!shared.deadlocked.load(.acquire));
+    for (0..n_reqs) |i| {
+        try testing.expectEqual(@as(?anyerror, null), shared.errors[i]);
+        try testing.expect(shared.ok[i]);
+    }
+    try testing.expectEqual(@as(u32, 0), sch.in_flight);
 }

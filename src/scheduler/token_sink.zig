@@ -209,6 +209,7 @@ pub fn resolveCapReason(end_turn_at_cap_for_test: bool, eos_token_ids: []const u
 fn finishFromGen(target: *const Target, gen: *Generator, stop_path: []const u8) FinishDecision {
     return .{
         .reason = resolveCapReason(target.end_turn_at_cap_for_test, target.eos_token_ids, gen, gen.finish_reason),
+        .details = gen.finish_details,
         .stop_path = stop_path,
     };
 }
@@ -1078,4 +1079,33 @@ test "token_sink: loopTrimEnabled initializes atomically across concurrent calle
     for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Runner.run, .{expected});
     for (&threads) |t| t.join();
     try testing.expectEqual(@as(u32, 0), Runner.mismatches.load(.acquire));
+}
+
+test "L-84: token_sink propagates stall timeout finish_reason=length and finish_details=timeout" {
+    var gen: Generator = undefined;
+    gen.step = 0;
+    gen.max_tokens = 64;
+    gen.completion_tokens = 0;
+    gen.done = false;
+    gen.finish_reason = "stop";
+    gen.finish_details = null;
+    gen.next_token_id = 1;
+    gen.eos_token_ids = &.{2};
+    gen.generated_ids = .empty;
+    gen.timeout_ns = 1;
+    gen.stall = .{ .last_progress_ns = 0, .last_progress_count = 0 };
+    gen.timer = io_util.Stopwatch.init(testing.io);
+    while (gen.timer.read() == 0) {}
+
+    var fix = SinkFixture{ .allocator = testing.allocator, .max_tokens = 64 };
+    defer fix.deinit();
+    var target = fix.target();
+    const out = try checkDispatchStop(&target, &gen);
+    switch (out) {
+        .finish => |d| {
+            try testing.expectEqualStrings("length", d.reason);
+            try testing.expectEqualStrings("timeout", d.details.?);
+        },
+        .continue_gen => return error.TestUnexpectedResult,
+    }
 }

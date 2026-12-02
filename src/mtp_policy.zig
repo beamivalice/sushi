@@ -280,19 +280,12 @@ pub fn mtpDepthCapForSurface(configured: u32, adaptive: bool, surface: MtpCostSu
     return depth_bounds.liftCap(cap, depth_bounds.active, mtp_mod.MAX_DEPTH);
 }
 
-pub const mtpDepthCapForProfile = mtpDepthCapForSurface;
-
 /// The cap with no per-silicon row applied: explicit wins, else the
 /// adaptive default (fixed mode keeps DEFAULT_DEPTH), never below `--mtp-min-depth`.
 pub fn mtpDepthCapFree(configured: u32) u32 {
     if (configured != 0) return @min(mtp_mod.MAX_DEPTH, @max(1, configured));
     const free = if (mtpAdaptiveEnabled()) MTP_ADAPTIVE_DEFAULT_CAP else mtp_mod.DEFAULT_DEPTH;
     return depth_bounds.liftCap(free, depth_bounds.active, mtp_mod.MAX_DEPTH);
-}
-
-/// Same, with the chip string injected (tests, and the one live caller).
-pub fn mtpDepthCapForProfileChip(configured: u32, adaptive: bool, surface: MtpCostSurface, chip: []const u8) u32 {
-    return mtpDepthCapResolved(configured, adaptive, surface, chip);
 }
 
 /// Resolve depth cap against `surface`: an explicit flag always wins, fixed mode keeps `DEFAULT_DEPTH`,
@@ -1673,15 +1666,15 @@ test "mtpDepthCapFor: auto cap follows the selected cost surface; explicit alway
     // 0 = auto (--mtp-max-depth not passed).
     // .generic's auto cap is per-silicon, so the chip must be injected here
     // or the assertion is a property of whichever Mac runs the suite.
-    try testing.expectEqual(MTP_ADAPTIVE_DEFAULT_CAP, mtpDepthCapForProfileChip(0, true, .generic, "Apple M4 Max"));
-    try testing.expectEqual(@as(u32, 6), mtpDepthCapForProfileChip(0, true, .generic, ""));
-    try testing.expectEqual(@as(u32, 4), mtpDepthCapForProfileChip(0, true, .generic, "Apple M1 Pro"));
-    try testing.expectEqual(@as(u32, 6), mtpDepthCapForProfileChip(0, true, .generic, "Apple M5 Max"));
+    try testing.expectEqual(MTP_ADAPTIVE_DEFAULT_CAP, mtpDepthCapResolved(0, true, .generic, "Apple M4 Max"));
+    try testing.expectEqual(@as(u32, 6), mtpDepthCapResolved(0, true, .generic, ""));
+    try testing.expectEqual(@as(u32, 4), mtpDepthCapResolved(0, true, .generic, "Apple M1 Pro"));
+    try testing.expectEqual(@as(u32, 6), mtpDepthCapResolved(0, true, .generic, "Apple M5 Max"));
     // An explicit depth still outranks the table on a measured chip.
-    try testing.expectEqual(@as(u32, 8), mtpDepthCapForProfileChip(8, true, .generic, "Apple M1 Pro"));
-    try testing.expectEqual(mtp_mod.DEFAULT_DEPTH, mtpDepthCapForProfileChip(0, false, .generic, "Apple M1 Pro"));
+    try testing.expectEqual(@as(u32, 8), mtpDepthCapResolved(8, true, .generic, "Apple M1 Pro"));
+    try testing.expectEqual(mtp_mod.DEFAULT_DEPTH, mtpDepthCapResolved(0, false, .generic, "Apple M1 Pro"));
     // A calibrated surface bypasses the cold-start chip cap and keeps MTP_ADAPTIVE_DEFAULT_CAP.
-    try testing.expectEqual(MTP_ADAPTIVE_DEFAULT_CAP, mtpDepthCapForProfileChip(0, true, calibrated, "Apple M1 Pro"));
+    try testing.expectEqual(MTP_ADAPTIVE_DEFAULT_CAP, mtpDepthCapResolved(0, true, calibrated, "Apple M1 Pro"));
     try testing.expectEqual(MTP_ADAPTIVE_DEFAULT_CAP, mtpDepthCapForSurface(0, true, calibrated));
     try testing.expectEqual(@as(u32, 6), mtpDepthCapForSurface(0, true, calibrated));
     for ([_]MtpCostSurface{ .generic, calibrated }) |surface| {
@@ -2742,11 +2735,16 @@ test "MTP depth bounds: a min above the default cap lifts both caps, an explicit
     const before = depth_bounds.active;
     defer depth_bounds.active = before;
     depth_bounds.active = .{ .min = 7 };
-    try testing.expectEqual(@as(u32, 7), mtpDepthCapForProfile(0, true, .generic));
+    try testing.expectEqual(@as(u32, 7), mtpDepthCapForSurface(0, true, .generic));
     try testing.expectEqual(@as(u32, 7), mtpDepthCapFree(0));
     depth_bounds.active = .{ .min = 2, .max = 4 };
-    try testing.expectEqual(@as(u32, 4), mtpDepthCapForProfile(4, true, .generic));
+    try testing.expectEqual(@as(u32, 4), mtpDepthCapForSurface(4, true, .generic));
     try testing.expectEqual(@as(u32, 4), mtpDepthCapFree(4));
+}
+
+test "L-120: dead test-only mtpDepthCapForProfile aliases are removed" {
+    try testing.expect(!@hasDecl(@This(), "mtpDepthCapForProfile"));
+    try testing.expect(!@hasDecl(@This(), "mtpDepthCapForProfileChip"));
 }
 
 test "mtpDraftSamplingFor: sharpened fixed proposal for stochastic targets, greedy stays greedy" {

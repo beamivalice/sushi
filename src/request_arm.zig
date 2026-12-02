@@ -410,6 +410,12 @@ pub fn finishDetailsField(reason: []const u8, details: ?[]const u8) []const u8 {
     const d = details orelse return "";
     // A reply whose turn ended inside its thought says what became of it whatever its finish.
     if (thoughtFinishDetails(d)) |field| return field;
+    // `--timeout` keeps `finish_reason = "length"` for SDK compatibility and names `timeout` in `finish_details`.
+    if (std.mem.eql(u8, reason, "length")) {
+        if (std.mem.eql(u8, d, reply_mod.timeout_details)) return ",\"finish_details\":{\"type\":\"timeout\"}";
+        if (std.mem.eql(u8, d, reply_mod.thought_timeout)) return ",\"finish_details\":" ++ comptime reply_mod.thoughtDetailsJson(reply_mod.thought_timeout).?;
+        return "";
+    }
     // Gate on the reason actually being emitted so a cause never accompanies length/tool/disconnect.
     if (!std.mem.eql(u8, reason, "stop")) return "";
     if (std.mem.eql(u8, d, "repetition_loop")) return ",\"finish_details\":{\"type\":\"repetition_loop\"}";
@@ -804,4 +810,19 @@ test "L-113: armThinkBound treats -1 as no cap" {
     var pack = try tokenizer_mod.packTokenizerForTests(a, arena_state.allocator(), "dsv41");
     defer tokenizer_mod.deinitTestTokenizer(&pack.tok);
     try std.testing.expectEqual(@as(?decode_constraints.ThinkBound, null), armThinkBound(a, true, null, &pack.tok, &.{}, true, -1));
+}
+
+test "L-84: finishDetailsField emits timeout beside length and gates it off non-length reasons" {
+    try std.testing.expectEqualStrings(
+        ",\"finish_details\":{\"type\":\"timeout\"}",
+        finishDetailsField("length", "timeout"),
+    );
+    try std.testing.expectEqualStrings(
+        ",\"finish_details\":{\"type\":\"timeout\",\"continued_after_thought\":true}",
+        finishDetailsField("length", "timeout_after_thought"),
+    );
+    try std.testing.expectEqualStrings("", finishDetailsField("stop", "timeout"));
+    try std.testing.expectEqualStrings("", finishDetailsField("tool_calls", "timeout"));
+    try std.testing.expectEqualStrings("", finishDetailsField("client_disconnect", "timeout"));
+    try std.testing.expectEqualStrings("", finishDetailsField("length", "repetition_loop"));
 }

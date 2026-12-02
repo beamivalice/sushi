@@ -443,13 +443,14 @@ const ThoughtStep = union(enum) {
     none,
     /// It did, and is not continued: the `finish_details` naming why.
     kept: []const u8,
-    /// The continuation's slot, and the close tag the reply carries before its tokens (empty when the model closed it).
-    continued: struct { slot: *scheduler_mod.Slot, bridge: []u32 },
+    /// The continuation's slot, the head slot's snapshotted accounting (since `replaceForContinuation`
+    /// has already released the head slot to cleanup), and the close tag carried before its tokens.
+    continued: struct { slot: *scheduler_mod.Slot, head: slot_outcome.Head, bridge: []u32 },
 };
 
 /// After `slot`'s turn ends: whether it ended on its end-of-turn token with a thought and nothing else, and if so the
-/// once-only continuation, submitted, or why none runs. `params` is what `slot` was submitted with.
-/// `force` holds the continuation's forced call, if any, until its slot completes.
+/// once-only continuation, atomically replacing `slot` in the scheduler, or why none runs. `params` is what `slot`
+/// was submitted with. `force` holds the continuation's forced call, if any, until its slot completes.
 fn continueAfterThought(allocator: std.mem.Allocator, sch: *scheduler_mod.Scheduler, tok: *const Tokenizer, r: *const ThoughtResume, slot: *scheduler_mod.Slot, generated: []const u32, params: scheduler_mod.SubmitParams, force: *?decode_constraints.CallForce) !ThoughtStep {
     if (!std.mem.eql(u8, slot.finish_reason, "stop") or slot.finish_details != null) return .none;
     const stop = slot.stopToken() orelse return .none;
@@ -485,11 +486,12 @@ fn continueAfterThought(allocator: std.mem.Allocator, sch: *scheduler_mod.Schedu
     const billed = params.prompt_ids.len + params.max_tokens;
     const left = @min(params.max_tokens -| slot.completion_tokens, billed -| prompt.len);
     if (left == 0) return keptThought(slot, .max_tokens);
+    const head = slot_outcome.Head.of(slot, @intCast(slot.request_start_ts.untilNow(sch.io, .boot).nanoseconds));
     var next = params;
     // Keep the head's request id so every log line and cancelSlotById stay correlated to one request.
-    next.request_id = slot.request_id;
+    next.request_id = head.request_id;
     next.may_continue = false;
-    next.continuation_of = slot_outcome.Head.of(slot, @intCast(slot.request_start_ts.untilNow(sch.io, .boot).nanoseconds));
+    next.continuation_of = head;
     next.prompt_ids = prompt;
     next.full_prompt = prompt;
     next.cached_tokens = 0;
@@ -497,10 +499,9 @@ fn continueAfterThought(allocator: std.mem.Allocator, sch: *scheduler_mod.Schedu
     next.sampling = continuationSampling(allocator, tok, r, prompt, params.sampling, force);
     const bridge = if (think_tags.indexOfThinkCloseTag(reading, text, 0) == null) try tok.encode(allocator, think_tags.BARE_THINK_CLOSER) else try allocator.alloc(u32, 0);
     errdefer allocator.free(bridge);
-    const cont = try sch.submit(next);
-    slot_outcome.handOver(slot);
+    const cont = try sch.replaceForContinuation(slot, next);
     log.info("  [thought] ended its turn inside its thought: continued once after its closed think block ({d} prompt tokens, {d} max_tokens left) req={d}\n", .{ prompt.len, left, cont.request_id });
-    return .{ .continued = .{ .slot = cont, .bridge = bridge } };
+    return .{ .continued = .{ .slot = cont, .head = head, .bridge = bridge } };
 }
 
 /// The request's sampling for its continuation, which starts after the closed thought.
@@ -523,9 +524,12 @@ fn logContinuation(cont: *const scheduler_mod.Slot) void {
     log.debug("  [thought] {d} of {d} prompt tokens restored, prefill {d} us req={d}\n", .{ slot_outcome.settledCachedTokens(cont), cont.prompt_tokens, cont.prefill_ns / std.time.ns_per_us, cont.request_id });
 }
 
-/// The `finish_details` of a reply its continuation ended: the continuation's own loop stop, or that it ran.
+/// The `finish_details` of a reply its continuation ended: the continuation's own loop/timeout stop, or that it ran.
 fn continuedDetails(last: ?[]const u8) []const u8 {
-    if (last) |d| if (std.mem.eql(u8, d, "repetition_loop")) return reply_mod.thought_loop;
+    if (last) |d| {
+        if (std.mem.eql(u8, d, "repetition_loop")) return reply_mod.thought_loop;
+        if (std.mem.eql(u8, d, reply_mod.timeout_details)) return reply_mod.thought_timeout;
+    }
     return reply_mod.thought_continued;
 }
 
@@ -653,8 +657,12 @@ pub fn nonStreamingViaScheduler(
         .may_continue = thought != null and server_state.continueAfterThought(),
         .top_logprobs = stop.top_logprobs,
     };
-    const slot = try sch.submit(params);
-    defer sch.complete(slot);
+    // The continuation's forced call (if any) outlives `active_slot` (`defer` runs LIFO, so
+    // `sch.complete(active_slot)` always runs before `force.deinit`).
+    var force: ?decode_constraints.CallForce = null;
+    defer if (force) |*f| f.deinit(allocator);
+    var active_slot: *scheduler_mod.Slot = try sch.submit(params);
+    defer sch.complete(active_slot);
 
     var output_ids = std.ArrayList(u32).empty;
     defer output_ids.deinit(allocator);
@@ -668,45 +676,45 @@ pub fn nonStreamingViaScheduler(
         .decoder = .{ .reading = reading },
     } else null;
     defer if (early) |*e| e.gate.deinit(allocator);
-    var end = try drainSettled(sch, slot, conn, allocator, &output_ids, if (early) |*e| e else null);
-    if (end == .failed) return slotFailure(slot);
-    // The part a continuation after the thought generates: its forced call, its slot, and where its tokens start in
-    // `output_ids`. The force outlives the slot.
-    var force: ?decode_constraints.CallForce = null;
-    defer if (force) |*f| f.deinit(allocator);
-    var cont: ?*scheduler_mod.Slot = null;
-    defer if (cont) |c| sch.complete(c);
+    var end = try drainSettled(sch, active_slot, conn, allocator, &output_ids, if (early) |*e| e else null);
+    if (end == .failed) return slotFailure(active_slot);
+    // Snapshot head-slot scalar metadata before `continueAfterThought` atomically releases the head slot to cleanup.
+    const head_restore_ns = active_slot.restore_ns;
+    const head_spec_mode = active_slot.spec_mode;
+    const head_constraint_start = active_slot.constraintPayloadStart();
+    var head: ?slot_outcome.Head = null;
     var cont_from: usize = 0;
     var bridged: usize = 0;
-    var details = slot.finish_details;
-    if (end == .done) if (thought) |r| switch (try continueAfterThought(allocator, sch, tok, r, slot, output_ids.items, params, &force)) {
+    var details = active_slot.finish_details;
+    if (end == .done) if (thought) |r| switch (try continueAfterThought(allocator, sch, tok, r, active_slot, output_ids.items, params, &force)) {
         .none => {},
         .kept => |d| details = d,
         .continued => |c| {
             defer allocator.free(c.bridge);
-            cont = c.slot;
+            active_slot = c.slot;
+            head = c.head;
             try output_ids.appendSlice(allocator, c.bridge);
             bridged = c.bridge.len;
             cont_from = output_ids.items.len;
-            end = try drainSettled(sch, c.slot, conn, allocator, &output_ids, if (early) |*e| e else null);
-            if (end == .failed) return slotFailure(c.slot);
-            logContinuation(c.slot);
-            details = continuedDetails(c.slot.finish_details);
+            end = try drainSettled(sch, active_slot, conn, allocator, &output_ids, if (early) |*e| e else null);
+            if (end == .failed) return slotFailure(active_slot);
+            logContinuation(active_slot);
+            details = continuedDetails(active_slot.finish_details);
         },
     };
-    if (cont == null) slot_outcome.settleHeld(sch.metrics, slot);
-    const last = cont orelse slot;
+    if (head == null) slot_outcome.settleHeld(sch.metrics, active_slot);
     // An early stop or a cancel reports the tokens it returned, not the ones decoded past its end.
     const returned = end == .stopped or end == .cancelled;
-    const generated: u32 = slot.completion_tokens + if (cont) |c| c.completion_tokens else 0;
-    const prefill_ns = slot.prefill_ns + if (cont) |c| c.prefill_ns else 0;
-    const decode_ns = slot.decode_ns + if (cont) |c| c.decode_ns else 0;
+    const prompt_tokens: u32 = if (head) |h| h.prompt_tokens else active_slot.prompt_tokens;
+    const generated: u32 = active_slot.completion_tokens + if (head) |h| h.completion_tokens else 0;
+    const prefill_ns = active_slot.prefill_ns + if (head) |h| h.prefill_ns else 0;
+    const decode_ns = active_slot.decode_ns + if (head) |h| h.decode_ns else 0;
 
     // The scheduler measures prefill_ns / decode_ns per-slot directly. Pull
     // those instead of the old single-wall-clock approximation, which
     // double-counted total time into both phases.
-    const settled_cached = slot_outcome.settledCachedTokens(slot);
-    const prefill_tps = generate_mod.prefillTokensPerSec(slot.prompt_tokens, settled_cached, prefill_ns);
+    const settled_cached = if (head) |h| h.cached_tokens else slot_outcome.settledCachedTokens(active_slot);
+    const prefill_tps = generate_mod.prefillTokensPerSec(prompt_tokens, settled_cached, prefill_ns);
     const decode_tps = generate_mod.tokensPerSec(generated, decode_ns);
 
     // A loop cut is a truncation, and the degenerate span is the part the
@@ -717,7 +725,7 @@ pub fn nonStreamingViaScheduler(
     // streaming client has already received the tail.
     const token_ids = try output_ids.toOwnedSlice(allocator);
     errdefer allocator.free(token_ids);
-    const emit_ids = loopTrimmedIds(token_ids, if (last.loop_trim_start) |t| cont_from + t else null);
+    const emit_ids = loopTrimmedIds(token_ids, if (active_slot.loop_trim_start) |t| cont_from + t else null);
     const text = try reply_tags.decodeReply(allocator, tok, reading, emit_ids);
     errdefer allocator.free(text);
 
@@ -725,7 +733,7 @@ pub fn nonStreamingViaScheduler(
     // into a byte offset inside `text`. The prefix decode uses the same
     // leading-space convention as the full text, so offsets are exact.
     var constraint_payload_byte: ?usize = null;
-    if (slot.constraintPayloadStart()) |ps| {
+    if (head_constraint_start) |ps| {
         var pb: ?usize = ps.byte_offset;
         if (ps.token_index > 0) {
             if (ps.token_index <= emit_ids.len) {
@@ -754,7 +762,7 @@ pub fn nonStreamingViaScheduler(
             allocator.free(list);
         }
         for (0..emit_ids.len) |i| {
-            list[i] = (try slot.takeLogprob(i, allocator)) orelse .{
+            list[i] = (try active_slot.takeLogprob(i, allocator)) orelse .{
                 .token_id = emit_ids[i],
                 .logprob = 0.0,
                 .top = try allocator.alloc(generate_mod.LogprobEntry, 0),
@@ -767,9 +775,9 @@ pub fn nonStreamingViaScheduler(
     return .{
         .text = text,
         .token_ids = token_ids,
-        .prompt_tokens = slot.prompt_tokens,
+        .prompt_tokens = prompt_tokens,
         .completion_tokens = if (returned) @intCast(token_ids.len - bridged) else generated,
-        .finish_reason = nonStreamFinishReason(end, last.finish_reason),
+        .finish_reason = nonStreamFinishReason(end, active_slot.finish_reason),
         .prefill_tps = prefill_tps,
         .decode_tps = decode_tps,
         .prefill_ns = prefill_ns,
@@ -777,8 +785,8 @@ pub fn nonStreamingViaScheduler(
         .cached_tokens = settled_cached,
         .finish_details = details,
         .constraint_payload_byte = constraint_payload_byte,
-        .restore_ns = slot.restore_ns,
-        .spec_mode = slot.spec_mode,
+        .restore_ns = head_restore_ns,
+        .spec_mode = head_spec_mode,
         .token_logprobs = token_logprobs,
     };
 }
@@ -851,8 +859,8 @@ pub const StreamingTokenStream = struct {
         params: scheduler_mod.SubmitParams,
         /// The thought part's tokens, read when its turn ends.
         ids: std.ArrayList(u32) = .empty,
-        /// The thought part's slot once the continuation runs: the handler that submitted it completes it.
-        first: ?*scheduler_mod.Slot = null,
+        /// The thought part's snapshotted accounting once the continuation replaces its slot in place.
+        head: ?slot_outcome.Head = null,
         /// The close tag handed out before the continuation's tokens.
         bridge: []u32 = &.{},
         bridge_at: usize = 0,
@@ -861,6 +869,12 @@ pub const StreamingTokenStream = struct {
         /// The continuation's forced call, freed once its slot completes.
         force: ?decode_constraints.CallForce = null,
     };
+
+    /// True once thought continuation atomically replaced the original head slot (already handed
+    /// off to scheduler cleanup); callers must skip completing the original slot when true.
+    pub fn headReplaced(self: *const StreamingTokenStream) bool {
+        return if (self.thought) |t| t.head != null else false;
+    }
 
     /// Phase A2-streaming: build a token stream backed by a scheduler Slot.
     /// `mode` is recorded for telemetry but doesn't drive next()'s dispatch
@@ -884,12 +898,13 @@ pub const StreamingTokenStream = struct {
         if (self.thought) |*t| {
             t.ids.deinit(allocator);
             allocator.free(t.bridge);
-            if (t.first != null) t.sch.complete(self.slot.?);
+            if (t.head != null) t.sch.complete(self.slot.?);
             if (t.force) |*f| f.deinit(allocator);
         }
     }
 
     /// Continue the turn once when it ends inside its thought; `params` is what the stream's slot was submitted with.
+    /// Callers must complete the original head slot only when `!self.headReplaced()`.
     pub fn armThought(self: *StreamingTokenStream, sch: *scheduler_mod.Scheduler, tok: *const Tokenizer, render: ?*const ThoughtResume, params: scheduler_mod.SubmitParams) void {
         const r = render orelse return;
         self.thought = .{ .sch = sch, .tok = tok, .render = r, .params = params };
@@ -898,7 +913,7 @@ pub const StreamingTokenStream = struct {
     /// At the end of the thought part: switch to the continuation when its turn ended inside its thought.
     fn resumeThought(self: *StreamingTokenStream, allocator: std.mem.Allocator) !bool {
         const t = if (self.thought) |*t| t else return false;
-        if (t.first != null) return false;
+        if (t.head != null) return false;
         const s = self.slot.?;
         switch (try continueAfterThought(allocator, t.sch, t.tok, t.render, s, t.ids.items, t.params, &t.force)) {
             .none => return false,
@@ -907,7 +922,7 @@ pub const StreamingTokenStream = struct {
                 return false;
             },
             .continued => |c| {
-                t.first = s;
+                t.head = c.head;
                 t.bridge = c.bridge;
                 self.slot = c.slot;
                 return true;
@@ -930,22 +945,22 @@ pub const StreamingTokenStream = struct {
     pub fn finalize(self: *StreamingTokenStream, sch: *scheduler_mod.Scheduler) void {
         if (self.slot) |s| {
             if (s.cancelled.load(.acquire)) sch.quiesce(s);
-            const first: ?*scheduler_mod.Slot = if (self.thought) |t| t.first else null;
-            if (first == null) slot_outcome.settleHeld(sch.metrics, s);
-            if (first != null) logContinuation(s);
-            const head = first orelse s;
-            self.prompt_tokens = head.prompt_tokens;
-            self.cached_tokens = slot_outcome.settledCachedTokens(head);
+            const head: ?slot_outcome.Head = if (self.thought) |t| t.head else null;
+            if (head == null) slot_outcome.settleHeld(sch.metrics, s);
+            if (head != null) logContinuation(s);
+            self.prompt_tokens = if (head) |h| h.prompt_tokens else s.prompt_tokens;
+            self.cached_tokens = if (head) |h| h.cached_tokens else slot_outcome.settledCachedTokens(s);
             // A cancel ends the stream on what it handed out; no finish set the slot's reason.
-            self.completion_tokens = if (self.cancelled) self.delivered else s.completion_tokens + if (first) |f| f.completion_tokens else 0;
+            self.completion_tokens = if (self.cancelled) self.delivered else s.completion_tokens + if (head) |h| h.completion_tokens else 0;
             self.finish_reason = if (self.cancelled) "cancelled" else s.finish_reason;
-            self.finish_details = if (first != null) continuedDetails(s.finish_details) else if (self.thought) |t| t.kept orelse s.finish_details else s.finish_details;
-            self.prefill_ns = s.prefill_ns + if (first) |f| f.prefill_ns else 0;
-            self.decode_ns = s.decode_ns + if (first) |f| f.decode_ns else 0;
+            self.finish_details = if (head != null) continuedDetails(s.finish_details) else if (self.thought) |t| t.kept orelse s.finish_details else s.finish_details;
+            self.prefill_ns = s.prefill_ns + if (head) |h| h.prefill_ns else 0;
+            self.decode_ns = s.decode_ns + if (head) |h| h.decode_ns else 0;
         } else if (self.gen) |g| {
             self.prompt_tokens = g.prompt_tokens;
             self.completion_tokens = g.completion_tokens;
             self.finish_reason = g.finish_reason;
+            self.finish_details = g.finish_details;
         }
     }
 
@@ -1001,7 +1016,7 @@ pub const StreamingTokenStream = struct {
                         self.last_logprob = try s.takeLogprob(self.delivered, allocator);
                     }
                     self.delivered += 1;
-                    if (self.thought) |*th| if (th.first == null) try th.ids.append(allocator, t);
+                    if (self.thought) |*th| if (th.head == null) try th.ids.append(allocator, t);
                     return .{ .token = t };
                 },
                 .done => {
@@ -2632,8 +2647,9 @@ test "continueAfterThought inherits the head request_id and logs [thought] lines
         .eos_token_ids = &eos,
         .max_tokens = 64,
     };
-    const slot = try sch.submit(params);
-    defer sch.complete(slot);
+    var active_slot = try sch.submit(params);
+    defer sch.complete(active_slot);
+    const slot = active_slot;
     // The turn's end-of-turn token is the generator's record (`Slot.stopToken`): nothing else of it is read here.
     var gen: generate_mod.Generator = undefined;
     gen.stop_token = eos_id;
@@ -2681,8 +2697,8 @@ test "continueAfterThought inherits the head request_id and logs [thought] lines
     switch (step) {
         .continued => |c| {
             defer a.free(c.bridge);
-            defer sch.complete(c.slot);
-            try std.testing.expectEqual(slot.request_id, c.slot.request_id);
+            active_slot = c.slot;
+            try std.testing.expectEqual(c.head.request_id, c.slot.request_id);
             logContinuation(c.slot);
         },
         else => return error.TestExpectedContinued,
@@ -2824,4 +2840,227 @@ test "the out-of-memory 503 names the cap's flag and never blames concurrency" {
     try testing.expect(std.mem.indexOf(u8, cap.message, "--max-resident-mem") == null);
     try testing.expect(cap.retry_after != null);
     try testing.expect(loadRefusalFor(error.NotEnoughMemory).?.retry_after == null);
+}
+
+test "M-17: 33 simultaneous thought-ending requests at max_concurrent=1 never deadlock the pending queue" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const eos_id = tok.specialTokenId("<|im_end|>").?;
+    const eos = [_]u32{eos_id};
+    const think_open_id: u32 = 300;
+    const think_close_id: u32 = 301;
+    try tok.vocab.put("<think>", think_open_id);
+    try tok.id_to_token.put(think_open_id, "<think>");
+    try tok.vocab.put("</think>", think_close_id);
+    try tok.id_to_token.put(think_close_id, "</think>");
+
+    const tpl = "{% for m in messages %}{{ m.role }}:{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}{{ m.content }}{% endfor %}";
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+    try chat_cfg.compile();
+    defer chat_cfg.dropCompiled();
+
+    var cfg = @import("model.zig").ModelConfig{ .num_hidden_layers = 0 };
+    var lm: LoadedModel = undefined;
+    lm.id = "";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+    lm.tokenize_cache = null;
+
+    // Default max_concurrent=1 => queue_cap = 1 + 32 = 33.
+    const n_reqs: usize = 33;
+    var sch = scheduler_mod.submitTestScheduler(a, 1 + 32);
+    defer {
+        while (sch.popCleanupLocked()) |s| {
+            s.legacy_gen = null;
+            s.deinit();
+        }
+        for (sch.pending.items) |s| {
+            s.legacy_gen = null;
+            s.deinit();
+        }
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+
+    const saved_cont = server_state.continueAfterThought();
+    server_state.setContinueAfterThought(true);
+    defer server_state.setContinueAfterThought(saved_cont);
+
+    const user: chat_mod.Message = .{ .role = "user", .content = "hi" };
+    const head_prompt = try tok.encode(a, "user:hi");
+    defer a.free(head_prompt);
+    const thought: ThoughtResume = .{
+        .chat_config = &chat_cfg,
+        .messages = &.{user},
+        .tools_json = null,
+        .tool_choice_instruction = null,
+        .enable_thinking = true,
+        .effort = null,
+        .stops = &.{},
+        .has_tools = false,
+        .allow_parallel = false,
+        .tool_choice = .auto,
+    };
+
+    const Shared = struct {
+        sch: *scheduler_mod.Scheduler,
+        lm: *LoadedModel,
+        tok: *const Tokenizer,
+        prompt: []const u32,
+        eos: []const u32,
+        thought: *const ThoughtResume,
+        think_open_id: u32,
+        think_close_id: u32,
+        eos_id: u32,
+        done_count: std.atomic.Value(usize) = .init(0),
+        ready_submitted: std.atomic.Value(bool) = .init(false),
+        deadlocked: std.atomic.Value(bool) = .init(false),
+        errors: [n_reqs]?anyerror = @splat(null),
+        continued_ok: [n_reqs]bool = @splat(false),
+    };
+    var shared = Shared{
+        .sch = &sch,
+        .lm = &lm,
+        .tok = &tok,
+        .prompt = head_prompt,
+        .eos = &eos,
+        .thought = &thought,
+        .think_open_id = think_open_id,
+        .think_close_id = think_close_id,
+        .eos_id = eos_id,
+    };
+
+    const Driver = struct {
+        shared: *Shared,
+        fn drainCleanup(s: *scheduler_mod.Scheduler) void {
+            while (s.popCleanupLocked()) |dead| {
+                dead.legacy_gen = null;
+                dead.deinit();
+            }
+        }
+        fn run(self: @This()) void {
+            const s = self.shared.sch;
+            const io = s.io;
+            const start_ms = nowMsMonotonic(io);
+            // Wait until all 33 initial requests saturate the pending queue (deterministic trigger).
+            s.queue_mu.lockUncancelable(io);
+            while (s.pending.items.len < n_reqs and nowMsMonotonic(io) - start_ms < 2000) {
+                s.queue_cond.waitTimeout(io, &s.queue_mu, .{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } }) catch {};
+            }
+            s.queue_mu.unlock(io);
+            self.shared.ready_submitted.store(true, .release);
+
+            while (self.shared.done_count.load(.acquire) < n_reqs) {
+                if (nowMsMonotonic(io) - start_ms >= 2000) {
+                    self.shared.deadlocked.store(true, .release);
+                    s.beginShutdown();
+                    return;
+                }
+                s.queue_mu.lockUncancelable(io);
+                drainCleanup(s);
+                const next_slot: ?*scheduler_mod.Slot = if (s.pending.items.len > 0) s.pending.orderedRemove(0) else null;
+                if (next_slot == null) {
+                    s.queue_cond.waitTimeout(io, &s.queue_mu, .{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } }) catch {};
+                    drainCleanup(s);
+                    s.queue_mu.unlock(io);
+                    continue;
+                }
+                s.queue_mu.unlock(io);
+
+                const sl = next_slot.?;
+                if (sl.continuation_of == null) {
+                    var gen: generate_mod.Generator = undefined;
+                    gen.stop_token = self.shared.eos_id;
+                    sl.legacy_gen = gen;
+                    sl.prompt_tokens = @intCast(sl.full_prompt.len);
+                    for ([_]u32{ self.shared.think_open_id, 'h', 'm', 'm', self.shared.think_close_id }) |t_id| sl.pushToken(t_id);
+                    sl.completion_tokens = 5;
+                    sl.markFinished("stop");
+                } else {
+                    sl.prompt_tokens = @intCast(sl.full_prompt.len);
+                    for ("ok") |ch| sl.pushToken(ch);
+                    sl.completion_tokens = 2;
+                    sl.markFinished("stop");
+                }
+            }
+            s.queue_mu.lockUncancelable(io);
+            drainCleanup(s);
+            s.queue_mu.unlock(io);
+        }
+    };
+
+    const Worker = struct {
+        shared: *Shared,
+        idx: usize,
+        fn run(self: @This()) void {
+            defer _ = self.shared.done_count.fetchAdd(1, .acq_rel);
+            var res = nonStreamingViaScheduler(
+                std.testing.allocator,
+                self.shared.sch,
+                self.shared.lm,
+                self.shared.tok,
+                self.shared.prompt,
+                self.shared.prompt,
+                64,
+                .{},
+                self.shared.eos,
+                0,
+                false,
+                true,
+                false,
+                false,
+                false,
+                0,
+                null,
+                &.{},
+                0,
+                .{},
+                null,
+                null,
+                .{},
+                self.shared.thought,
+                null,
+            ) catch |err| {
+                self.shared.errors[self.idx] = err;
+                return;
+            };
+            defer res.deinit(std.testing.allocator);
+            const details_ok = if (res.finish_details) |d| std.mem.eql(u8, d, reply_mod.thought_continued) else false;
+            self.shared.continued_ok[self.idx] = details_ok and std.mem.eql(u8, res.text, "<think>hmm</think>ok");
+        }
+    };
+
+    const driver_thread = try std.Thread.spawn(.{}, Driver.run, .{Driver{ .shared = &shared }});
+    var workers: [n_reqs]std.Thread = undefined;
+    var spawned: usize = 0;
+    var joined = false;
+    errdefer if (!joined) {
+        sch.beginShutdown();
+        for (workers[0..spawned]) |w| w.join();
+        driver_thread.join();
+    };
+    for (0..n_reqs) |i| {
+        workers[i] = try std.Thread.spawn(.{}, Worker.run, .{Worker{ .shared = &shared, .idx = i }});
+        spawned += 1;
+    }
+    joined = true;
+    for (workers[0..spawned]) |w| w.join();
+    driver_thread.join();
+
+    try std.testing.expect(!shared.deadlocked.load(.acquire));
+    for (0..n_reqs) |i| {
+        try std.testing.expectEqual(@as(?anyerror, null), shared.errors[i]);
+        try std.testing.expect(shared.continued_ok[i]);
+    }
+    try std.testing.expectEqual(@as(u32, 0), sch.in_flight);
 }

@@ -272,6 +272,7 @@ pub const Generator = struct {
     prompt_tokens: u32,
     completion_tokens: u32,
     finish_reason: []const u8,
+    finish_details: ?[]const u8 = null,
     done: bool,
     /// The EOS (or pad) that ended generation, when one did; never part of `generated_ids`' accounting. The one record
     /// of it: `endTurnOn` and `rowStop` write it, and the slot reads it (`Slot.stopToken`).
@@ -1791,6 +1792,11 @@ pub const Generator = struct {
 
     /// Feeds the model's shared `round_cost.Table` with width/shape transition tracking.
     pub fn observeSpecRound(self: *Generator, width: u32, wall_ms: f32, tokens: f32, observe: bool, shape_changed: bool) void {
+        if (!observe) {
+            self.spec_round_prev_width2 = self.spec_round_prev_width;
+            self.spec_round_prev_width = width;
+            return;
+        }
         spec_commit.specObserveRound(
             &self.xfm.spec.round_cost,
             &self.spec_round_prev_width,
@@ -1800,7 +1806,7 @@ pub const Generator = struct {
             width,
             wall_ms,
             tokens,
-            observe,
+            true,
             shape_changed,
         );
     }
@@ -2429,6 +2435,7 @@ pub const Generator = struct {
         if (self.stall.expired(self.timer.read(), self.generated_ids.items.len, self.timeout_ns)) {
             self.done = true;
             self.finish_reason = "length";
+            self.finish_details = "timeout";
             return null;
         }
         if (self.step >= self.max_tokens) {
@@ -2565,6 +2572,7 @@ pub const Generator = struct {
         if (self.stall.expired(self.timer.read(), self.generated_ids.items.len, self.timeout_ns)) {
             self.done = true;
             self.finish_reason = "length";
+            self.finish_details = "timeout";
             return true;
         }
         return false;
@@ -3225,4 +3233,43 @@ test "Tokenizer.utf8ReplaceAlloc: maximal subpart U+FFFD replacement matches Pyt
     const s2 = try Tokenizer.utf8ReplaceAlloc(a, &.{ 0x80, 0x80 });
     defer a.free(s2);
     try testing.expectEqualStrings("\xef\xbf\xbd\xef\xbf\xbd", s2);
+}
+
+test "L-84: stall timeout keeps finish_reason=length and records finish_details=timeout" {
+    var gen: Generator = undefined;
+    gen.step = 0;
+    gen.max_tokens = 64;
+    gen.done = false;
+    gen.finish_reason = "stop";
+    gen.finish_details = null;
+    gen.generated_ids = .empty;
+    gen.timeout_ns = 1;
+    gen.stall = .{ .last_progress_ns = 0, .last_progress_count = 0 };
+    gen.timer = io_util.Stopwatch.init(testing.io);
+    while (gen.timer.read() == 0) {}
+
+    try testing.expect(gen.checkBudgetStop());
+    try testing.expect(gen.done);
+    try testing.expectEqualStrings("length", gen.finish_reason);
+    try testing.expectEqualStrings("timeout", gen.finish_details.?);
+
+    // Constrained path sets the same finish_reason and finish_details on stall expiration.
+    gen.done = false;
+    gen.finish_reason = "stop";
+    gen.finish_details = null;
+    gen.pending = .{ .logits = .{} };
+    try testing.expectEqual(@as(?u32, null), try gen.nextConstrained(testing.allocator));
+    try testing.expect(gen.done);
+    try testing.expectEqualStrings("length", gen.finish_reason);
+    try testing.expectEqualStrings("timeout", gen.finish_details.?);
+
+    // Normal max_tokens cut leaves finish_details null.
+    gen.done = false;
+    gen.finish_reason = "stop";
+    gen.finish_details = null;
+    gen.step = 64;
+    gen.timeout_ns = 0;
+    try testing.expect(gen.checkBudgetStop());
+    try testing.expectEqualStrings("length", gen.finish_reason);
+    try testing.expectEqual(@as(?[]const u8, null), gen.finish_details);
 }

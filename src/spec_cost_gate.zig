@@ -319,9 +319,6 @@ pub const StickyWarmupGate = struct {
     base_attempted: u64 = 0,
     base_accepted: u64 = 0,
     base_wall_ms: f64 = 0,
-    /// Rounds and accepted tokens from rounds without an intervening epoch move.
-    clean_attempted: u64 = 0,
-    clean_accepted: u64 = 0,
 
     /// Stateless single-window verdict over `attempted` rounds, `accepted` drafts, and `wall_ms`.
     pub fn windowShouldDisable(
@@ -1044,6 +1041,11 @@ test "EpisodeGate: golden trace equivalence for grouped batch-scaled reprice and
     try std.testing.expectEqual(@as(u32, 0), g.plain_tokens);
     try std.testing.expectEqual(@as(f64, 0.0), g.reprice_first);
     try std.testing.expectApproxEqAbs(@as(f64, 33.0), g.serial_ms.?, 1e-12);
+}
+
+test "L-120: StickyWarmupGate carries no dead clean_attempted or clean_accepted fields" {
+    try std.testing.expect(!@hasField(StickyWarmupGate, "clean_attempted"));
+    try std.testing.expect(!@hasField(StickyWarmupGate, "clean_accepted"));
 }
 
 test "StickyWarmupGate: 2-phase 8+8 warmup snapshot and non-fallthrough on valid serial with non-positive wall" {
