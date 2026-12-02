@@ -17,7 +17,7 @@ FAIL=0
 FILTER="format corpus"
 
 run() { env "$@" "$ZIG" build test-host -Doptimize=ReleaseFast "-Dtest-filter=$FILTER" --summary all >"$TMP/out" 2>&1; }
-ran() { grep -q "run test-host [0-9]* pass" "$TMP/out"; }
+ran() { grep -q "run test-host-text [0-9]* pass" "$TMP/out"; }
 
 for var in QWEN4_TEST_MODEL DSV41_STQ_TINY SUSHI_MODELS_DIR; do
   run "$var=$TMP/one" || { echo "  FAIL: test-host with $var set"; FAIL=$((FAIL + 1)); continue; }

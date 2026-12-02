@@ -147,7 +147,7 @@ prepare_drop() {
     ln -s "$ROOT/lib/mlx-src/mlx" "$dir/wt/lib/mlx-src/mlx"
   fi
   rm -rf "$dir/wt/src/$arch"
-  for f in "$REGISTRY" src/tests_host.zig src/tests_cooler.zig src/tests_prefix_cache.zig; do
+  for f in "$REGISTRY" src/tests_host_bills.zig src/tests_cooler.zig src/tests_prefix_cache.zig; do
     [ -f "$dir/wt/$f" ] && sed -i.bak "/\/\/ arch:$arch\$/d" "$dir/wt/$f" && rm -f "$dir/wt/$f.bak"
   done
   # lint fails an allowlist entry whose file is gone; arch-tests.allow names shared tests, which a drop leaves in place.

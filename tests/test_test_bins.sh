@@ -61,7 +61,7 @@ test-kernels-core PASS mlx_util.test.$KERNELS
 test-load PASS pack_index.test.$LOAD
 test-mimo PASS mimo2.arch.test.$MIMO
 test-prefix-cache PASS prefix_cache.test.$PREFIX
-test-qwen PASS qwen4.qwen4_config.test.$QWEN
+test-qwen-core PASS qwen4.qwen4_config.test.$QWEN
 test-server PASS http_conn.test.$SERVER"
 [ "$(steps "$TMP/domains.tsv")" = "$want" ] || fail "each test runs in its domain's step; got: $(steps "$TMP/domains.tsv")"
 

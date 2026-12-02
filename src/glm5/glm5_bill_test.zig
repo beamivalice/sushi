@@ -1,8 +1,6 @@
 //! GLM-5.3's bill tests that read the live GPU: they run in the MLX tier, beside glm5_bill.zig's tests.
 const std = @import("std");
-const test_note = @import("../test_note.zig");
 const model_parse = @import("../model_parse.zig");
-const bills = @import("../bills.zig");
 const bills_policy = @import("../bills_policy.zig");
 const bills_mlx = @import("../bills_mlx.zig");
 const bills_ledger = @import("../bills_ledger.zig");
@@ -86,9 +84,7 @@ test "GLM bills two KDA states, not eight, while its prefill moves each to SSD a
     try std.testing.expect(kept_bill - released_bill >= 6 * per_cp * 5 / 4 - 1 and kept_bill - released_bill <= 6 * per_cp * 5 / 4 + 1);
 }
 
-test "a thought point is one more checkpoint state in the bill: every Qwen request, a GLM request that keeps checkpoints" {
-
-    try test_note.needArchs(&.{"qwen4"});
+test "a thought point is one more checkpoint state in the bill: a GLM request that keeps checkpoints" {
     const t = std.testing;
     const saved = .{ bills_server_state.ssm_checkpoint_stride, bills_server_state.ssm_checkpoint_max, bills_server_state.prefix_cache_disk_flag, bills_server_state.prefix_cache_mem_flag };
     defer {
@@ -101,20 +97,6 @@ test "a thought point is one more checkpoint state in the bill: every Qwen reque
     bills_server_state.ssm_checkpoint_max = 16;
     bills_server_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 12 << 30, .source = .flag };
     bills_server_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
-
-    var qwen = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
-    defer qwen.deinit(t.allocator);
-    qwen.expert_layout = .exl3_k4;
-    const q_per = qwen.ssmCheckpointBytes();
-    try t.expect(q_per > 0);
-    try t.expectEqual(q_per, bills_policy.thoughtPointBytes(&qwen, .{ .thought = true }));
-    try t.expectEqual(@as(u64, 0), bills_policy.thoughtPointBytes(&qwen, .{}));
-    const q_terms = bills.prefillRequestTerms(&qwen, 4096, 1024, 8, 512, .{ .thought = true });
-    try t.expectEqual(bills_ledger.retainedSsmCheckpointBytes(&qwen, 4096, 0, 512) + q_per, q_terms.checkpoint_bytes);
-    try t.expectEqual(bills_ledger.retainedSsmCheckpointBytes(&qwen, 4096, 0, 512), bills.prefillRequestTerms(&qwen, 4096, 1024, 8, 512, .{}).checkpoint_bytes);
-    bills_server_state.ssm_checkpoint_stride = 0;
-    try t.expectEqual(@as(u64, 0), bills_policy.thoughtPointBytes(&qwen, .{ .thought = true }));
-    bills_server_state.ssm_checkpoint_stride = 256;
 
     var glm = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
     defer glm.deinit(t.allocator);

@@ -90,12 +90,12 @@ elif [ ! -s "$TMP/host.tsv" ] || LC_ALL=C grep -v -E "$LINE" "$TMP/host.tsv" >/d
   echo "  FAIL: -Dtest-log wrote no log, or a line that is not '<UTC>\\t<step>\\t<status>\\t<ms>\\t<name>'"
   head -5 "$TMP/host.tsv" 2>/dev/null | sed 's/^/    | /'
   FAIL=1
-elif ! LC_ALL=C grep -E $'\ttest-host\tPASS\t[0-9]+\t.*format corpus' "$TMP/host.tsv" >/dev/null; then
-  echo "  FAIL: no PASS line of the test-host step names a format corpus test"
+elif ! LC_ALL=C grep -E $'\ttest-host-text\tPASS\t[0-9]+\t.*format corpus' "$TMP/host.tsv" >/dev/null; then
+  echo "  FAIL: no PASS line of the test-host-text step names a format corpus test"
   FAIL=1
-elif [ "$(awk -F'\t' '$2 == "test-host" && $3 == "DONE"' "$TMP/host.tsv" | cut -f2,5)" != "test-host"$'\t'"$(counts "$TMP/host.tsv" test-host)" ]; then
-  echo "  FAIL: the step's one DONE line does not carry its own totals ($(counts "$TMP/host.tsv" test-host))"
-  awk -F'\t' '$2 == "test-host" && $3 == "DONE"' "$TMP/host.tsv" | sed 's/^/    | /'
+elif [ "$(awk -F'\t' '$2 == "test-host-text" && $3 == "DONE"' "$TMP/host.tsv" | cut -f2,5)" != "test-host-text"$'\t'"$(counts "$TMP/host.tsv" test-host-text)" ]; then
+  echo "  FAIL: the step's one DONE line does not carry its own totals ($(counts "$TMP/host.tsv" test-host-text))"
+  awk -F'\t' '$2 == "test-host-text" && $3 == "DONE"' "$TMP/host.tsv" | sed 's/^/    | /'
   FAIL=1
 fi
 

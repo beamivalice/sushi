@@ -1318,3 +1318,30 @@ test "solveMemoryBudgetForPack: unpinned resident pack stays resident inside tig
         try testing.expect(!flag_tight.breakdown.resident);
     }
 }
+
+test "LoadDrafterDir: Flash-Next loads a drafter only when --drafter names it, every other model also finds the pack's own" {
+    try test_note.needArchs(&.{ "qwen4", "glm5" });
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    const model_dir = path_buf[0..root_len];
+    try tmp.dir.createDirPath(io, "dflash2");
+    var beside = try tmp.dir.openDir(io, "dflash2", .{});
+    defer beside.close(io);
+    try beside.writeFile(io, .{ .sub_path = "config.json", .data = "{\"architectures\":[\"DFlash2DraftModel\"],\"dflash_config\":{\"block_size\":8,\"mask_token_id\":7,\"target_layer_ids\":[1,3]}}" });
+    const qwen = ModelConfig{ .model_type = "qwen4_exp" };
+    const other = ModelConfig{ .model_type = "not_a_served_arch" };
+    const beside_qwen = LoadDrafterDir.resolve(io, a, &qwen, false, "", model_dir);
+    defer beside_qwen.deinit(a);
+    try testing.expectEqualStrings("", beside_qwen.dir);
+    const beside_other = LoadDrafterDir.resolve(io, a, &other, false, "", model_dir);
+    defer beside_other.deinit(a);
+    try testing.expect(std.mem.endsWith(u8, beside_other.dir, "/dflash2"));
+    const named = LoadDrafterDir.resolve(io, a, &qwen, false, "/elsewhere/drafter", model_dir);
+    try testing.expectEqualStrings("/elsewhere/drafter", named.dir);
+    const refused = LoadDrafterDir.resolve(io, a, &qwen, true, "/elsewhere/drafter", model_dir);
+    try testing.expectEqualStrings("", refused.dir);
+}

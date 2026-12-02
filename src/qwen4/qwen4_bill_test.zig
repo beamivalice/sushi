@@ -3194,3 +3194,11 @@ test "qwen4 bill: producer -> int8 unfused dim preconditions and non-NAX/host in
     fp8_cfg.fp8_block128_trunk = true;
     try t.expect(qb.fp8Scratch(&fp8_cfg, 4096).? > 0);
 }
+
+test "a streamed Qwen load bills zero fill peak and zero load staging" {
+    const fill: u64 = 9_911 << 20;
+    const workspace: u64 = 3_525 << 20;
+    const qwen = model_mod.ModelConfig{ .model_type = "qwen4_exp", .expert_streaming = true };
+    try std.testing.expectEqual(@as(u64, 0), bills_policy.billedFillPeakBytes(&qwen, fill));
+    try std.testing.expectEqual(@as(u64, 0), bills_policy.loadStagingBytes(&qwen, bills_policy.billedFillPeakBytes(&qwen, fill), workspace));
+}

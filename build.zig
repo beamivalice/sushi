@@ -20,11 +20,23 @@ pub fn build(b: *std.Build) void {
         },
     });
     const optimize = b.standardOptimizeOption(.{});
+    const strip_opt = b.option(bool, "strip", "Strip DWARF debug info (default: true for ReleaseFast/ReleaseSmall, false for Debug/ReleaseSafe)");
+    const strip = resolveStrip(strip_opt, optimize);
 
     // Setting any non-default target field disables Zig's native macOS SDK detection,
     // so we resolve the SDK path ourselves and surface its frameworks dir.
     const macos_sdk: ?[]const u8 = blk: {
         if (target.result.os.tag != .macos) break :blk null;
+        if (b.graph.environ_map.get("SDKROOT")) |raw| {
+            const sdk = std.mem.trim(u8, raw, " \n\r\t");
+            if (sdk.len > 0 and std.fs.path.isAbsolute(sdk)) {
+                const fw = b.fmt("{s}/System/Library/Frameworks", .{sdk});
+                const inc = b.fmt("{s}/usr/include", .{sdk});
+                const fw_ok = if (std.Io.Dir.accessAbsolute(b.graph.io, fw, .{})) |_| true else |_| false;
+                const inc_ok = if (std.Io.Dir.accessAbsolute(b.graph.io, inc, .{})) |_| true else |_| false;
+                if (fw_ok and inc_ok) break :blk b.dupe(sdk);
+            }
+        }
         var code: u8 = undefined;
         const stdout = b.runAllowFail(
             &.{ "xcrun", "--sdk", "macosx", "--show-sdk-path" },
@@ -58,40 +70,37 @@ pub fn build(b: *std.Build) void {
 
     const build_roots = archBuildRoots(b);
     const tool = toolRoot(b, build_roots);
-    const build_options = b.addOptions();
-    build_options.addOption([]const u8, "tool", tool orelse "");
-    build_options.addOption([]const u8, "mlx_c_version", mlx_c_version);
-    build_options.addOption([]const u8, "mlx_sha", mlx_sha);
     const git_sha = b.option([]const u8, "git-sha", "Engine build id for the round-cost table: a release sha stands for the executable bytes, which are then not hashed; the MLX dylib and metallib fingerprints are always mixed in") orelse "";
-    build_options.addOption([]const u8, "git_sha", git_sha);
     const archs = archList(b);
     built_archs = archs;
-    build_options.addOption([]const []const u8, "archs", archs);
-    build_options.addOption(bool, "host_tier", false);
-    build_options.addOption(bool, "metallib_codegen", false);
+    const opts_cfg: BuildOptionsConfig = .{
+        .tool = tool orelse "",
+        .mlx_c_version = mlx_c_version,
+        .mlx_sha = mlx_sha,
+        .git_sha = git_sha,
+    };
+    const build_options = addBuildOptions(b, opts_cfg, archs, false);
     // Keep `.version` in a dedicated 1-field options module imported only by `src/version.zig` (and attached
-    // only to targets that reach it: `sushi`, `test-host`, `test-server`), so bumping `.version` in
+    // only to targets that reach it: `sushi`, `test-host-core`, `test-server`), so bumping `.version` in
     // `build.zig.zon` keeps all other test binaries cache-warm and `--continue`-reusable.
     const version_options = b.addOptions();
     version_options.addOption([]const u8, "version", version);
     const version_options_mod = version_options.createModule();
-    // The host test root links no MLX, so gpu_mem.zig refuses a live GPU read under it.
-    const host_options = b.addOptions();
-    host_options.addOption([]const u8, "mlx_c_version", mlx_c_version);
-    host_options.addOption([]const u8, "mlx_sha", mlx_sha);
-    host_options.addOption([]const u8, "git_sha", git_sha);
-    host_options.addOption([]const []const u8, "archs", archs);
-    host_options.addOption(bool, "host_tier", true);
-    host_options.addOption(bool, "metallib_codegen", false);
+    version_options_mod.strip = strip;
+    // The host test roots link no MLX, so gpu_mem.zig refuses a live GPU read under them.
+    const host_options_mod = addBuildOptions(b, opts_cfg, archs, true).createModule();
+    host_options_mod.strip = strip;
 
     const build_options_mod = build_options.createModule();
-    const stb_mod = addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), target, optimize);
-    const webp_mod = addCHeaderModule(b, .{ .cwd_relative = "/opt/homebrew/include/webp/decode.h" }, .{ .cwd_relative = "/opt/homebrew/include" }, target, optimize);
+    build_options_mod.strip = strip;
+    const stb_mod = addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), target, optimize, strip);
+    const webp_mod = addCHeaderModule(b, .{ .cwd_relative = "/opt/homebrew/include/webp/decode.h" }, .{ .cwd_relative = "/opt/homebrew/include" }, target, optimize, strip);
 
     const mod = b.createModule(.{
         .root_source_file = b.path(if (tool != null) "src/tool_root.zig" else "src/main.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .imports = &.{
             .{ .name = "build_options", .module = build_options_mod },
             .{ .name = "version_options", .module = version_options_mod },
@@ -108,15 +117,15 @@ pub fn build(b: *std.Build) void {
 
     // The staged MLX library path must precede Homebrew's.
     addMlxLib(b, mod);
-    const exl3_mod = addExl3Module(b, mod, target, optimize);
-    mod.addImport("sushi_encoder", addEncoderModule(b, mod, exl3_mod, target, optimize));
+    const exl3_mod = addExl3Module(b, mod, target, optimize, strip);
+    mod.addImport("sushi_encoder", addEncoderModule(b, mod, exl3_mod, target, optimize, strip));
     // webp include/lib paths (homebrew)
     mod.addIncludePath(.{ .cwd_relative = "/opt/homebrew/include" });
     mod.addLibraryPath(.{ .cwd_relative = "/opt/homebrew/lib" });
     mod.linkSystemLibrary("webp", .{});
 
     linkApple(mod, macos_sdk_frameworks);
-    addTpShim(b, mod, target, optimize, macos_sdk);
+    addTpShim(b, mod, target, optimize, strip, macos_sdk);
 
     const exe = b.addExecutable(.{
         .name = "sushi",
@@ -134,7 +143,7 @@ pub fn build(b: *std.Build) void {
     metallib_step.dependOn(&install_metallib.step);
 
     b.installArtifact(exe);
-    b.installArtifact(addSushibar(b, target, optimize, macos_sdk_frameworks));
+    b.installArtifact(addSushibar(b, target, optimize, strip, macos_sdk_frameworks));
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
@@ -149,15 +158,17 @@ pub fn build(b: *std.Build) void {
         .b = b,
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .macos_sdk = macos_sdk,
         .macos_sdk_frameworks = macos_sdk_frameworks,
+        .opts_cfg = opts_cfg,
         .build_options_mod = build_options_mod,
         .version_options_mod = version_options_mod,
         .stb_mod = stb_mod,
         .webp_mod = webp_mod,
     };
-    const exl3_test_mod = makeMlxTestModule(test_env, "src/tests_exl3_host.zig", false, false).exl3;
-    const encoder_mod = makeMlxTestModule(test_env, "src/tests_encoder_host.zig", false, true).encoder.?;
+    const exl3_test_mod = makeMlxTestModule(test_env, "src/tests_exl3_host.zig", false, false, null).exl3;
+    const encoder_mod = makeMlxTestModule(test_env, "src/tests_encoder_host.zig", false, true, null).encoder.?;
 
     const test_filter = b.option([]const []const u8, "test-filter", "Only run tests whose name contains this substring (repeat for several)");
     const test_model = b.option(TestModel, "model", "Make one model folder's test step (qwen4: test-qwen, mimo2: test-mimo, glm5: test-glm, dsv41: test-deepseek, hy4flash: test-hy4, step5: test-step5) and every shared step, which `zig build test` all runs (-Dtest-step=<step> runs one alone); or only the exl3 or encoder module's");
@@ -179,37 +190,51 @@ pub fn build(b: *std.Build) void {
     const test_build = b.step("test-build", "Compile unit tests without running them");
     test_build.dependOn(&install_metallib.step);
     const test_step = b.step("test", "Run unit tests");
-    // The host root links no MLX: a file in it that reaches MLX fails the link, so this tier can run beside a live server.
+    // The host roots link no MLX: a file in them that reaches MLX fails the link, so this tier can run beside a live server.
     const test_host_step = b.step("test-host", "Run the unit tests that link no MLX");
-    const lint_step = addLint(b, target);
+    const lint_step = addLint(b, target, strip_opt);
     test_step.dependOn(lint_step);
     test_host_step.dependOn(lint_step);
-    const host_mod = b.createModule(.{
-        .root_source_file = b.path("src/tests_host.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "build_options", .module = host_options.createModule() },
-            .{ .name = "version_options", .module = version_options_mod },
-        },
-    });
-    // bills.zig reaches the transformer's and the model's pure helpers, which import these three modules; no MLX symbol is linked.
-    _ = addExl3Module(b, host_mod, target, optimize);
-    host_mod.addImport("stb", stb_mod);
-    host_mod.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{"-O2"} });
-    host_mod.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
-    host_mod.addIncludePath(b.path("lib"));
-    host_mod.addImport("webp", webp_mod);
-    linkApple(host_mod, macos_sdk_frameworks);
-    addTpShim(b, host_mod, target, optimize, macos_sdk);
-    // A user's filter narrows the host tier to its own tests that the filter selects: a bare substring would also select the
-    // MLX-tier tests of the files the host files reach, and those do not link. A filter that selects none builds no binary.
-    const host_filters = if (test_filter) |user| hostUserFilters(b, user) else hostFilters(b);
     const count_guard = addCountGuard(b, target);
-    if (host_filters.len > 0) {
-        const host_tests = b.addTest(.{ .name = "test-host", .root_module = host_mod, .filters = host_filters, .test_runner = testRunner(b), .max_rss = 6 * gib });
+    const all_host_names: []const []const u8 = allHostTestNames(b);
+    for (host_buckets) |bucket| {
+        // A user's filter narrows each host bucket to its own tests that the filter selects: a bare substring would also select
+        // MLX-tier tests of files the host files reach, and those do not link. A bucket with no matches builds no binary.
+        const host_filters = if (test_filter) |user|
+            hostBucketUserFilters(b, bucket, user, all_host_names)
+        else
+            hostBucketFilters(b, bucket, all_host_names);
+        if (host_filters.len == 0) continue;
+        const host_mod = b.createModule(.{
+            .root_source_file = b.path(bucket.root),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+            .imports = &.{
+                .{ .name = "build_options", .module = host_options_mod },
+            },
+        });
+        if (bucket.needs_version) host_mod.addImport("version_options", version_options_mod);
+        if (bucket.needs_engine_deps) {
+            // bills.zig and core helpers reach exl3/stb/webp/tp types; no MLX symbol is linked.
+            _ = addExl3Module(b, host_mod, target, optimize, strip);
+            host_mod.addImport("stb", stb_mod);
+            host_mod.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{"-O2"} });
+            host_mod.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
+            host_mod.addIncludePath(b.path("lib"));
+            host_mod.addImport("webp", webp_mod);
+            addTpShim(b, host_mod, target, optimize, strip, macos_sdk);
+        }
+        linkApple(host_mod, macos_sdk_frameworks);
+        const host_tests = b.addTest(.{
+            .name = bucket.name,
+            .root_module = host_mod,
+            .filters = host_filters,
+            .test_runner = testRunner(b),
+            .max_rss = bucket.compile_gib * gib,
+        });
         test_build.dependOn(&b.addInstallArtifact(host_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
-        if (runs.add(host_tests, host_tests.name, &.{}, false, host_run_gib, false, .{ null, null, null })) |run_host_tests| {
+        if (runs.add(host_tests, host_tests.name, &.{}, false, host_run_gib, false, .{ "test-host", null, null })) |run_host_tests| {
             test_host_step.dependOn(&run_host_tests.step);
             test_step.dependOn(&run_host_tests.step);
             if (test_filter == null) {
@@ -221,11 +246,12 @@ pub fn build(b: *std.Build) void {
     }
     // Pure, MLX-free host-tier coverage of `src/exl3/policy.zig` under `zig build test-host`
     // (on `zig build test`, `test-exl3-format` already runs it, so it stays off `test_step` and `runs.plan`).
-    if (runs.isSelected("test-host", .{ null, null, null })) if (exl3PolicyHostFilters(b, test_filter)) |policy_filters| {
+    if (runs.isSelected("test-exl3-policy-host", .{ "test-host", null, null })) if (exl3PolicyHostFilters(b, test_filter)) |policy_filters| {
         const policy_host_mod = b.createModule(.{
             .root_source_file = b.path("src/exl3/policy.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .link_libc = true,
         });
         linkApple(policy_host_mod, macos_sdk_frameworks);
@@ -333,7 +359,7 @@ pub fn build(b: *std.Build) void {
             .test_runner = testRunner(b),
             .max_rss = 1 * gib,
             .name = "test-sushibar",
-            .root_module = sushibarModule(b, target, optimize, macos_sdk_frameworks),
+            .root_module = sushibarModule(b, target, optimize, strip, macos_sdk_frameworks),
             .filters = filters,
         });
         test_build.dependOn(&b.addInstallArtifact(bar_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
@@ -366,12 +392,50 @@ pub fn build(b: *std.Build) void {
     guardBenchFiles(b, build_roots);
     const ubench_step = b.step("ubench", "Build zig-out/bin/sushi-ubench (always ReleaseFast): the microbenches, which no test step builds");
     ubench_step.dependOn(&install_metallib.step);
-    ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, build_options, target, macos_sdk, macos_sdk_frameworks), .{}).step);
+    ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, build_options, target, strip_opt, macos_sdk, macos_sdk_frameworks), .{}).step);
 
     const host_check_step = b.step("exl3-host-check", "Compile the sushi_exl3 module and its tests against the minimal host root src/exl3/host_min.zig (nothing links or runs)");
-    for (addExl3HostCheck(b, target, build_options)) |check| host_check_step.dependOn(&check.step);
+    for (addExl3HostCheck(b, target, strip_opt, build_options)) |check| host_check_step.dependOn(&check.step);
 
-    addArchSlice(b, target, optimize, build_options);
+    addArchSlice(b, target, optimize, strip, build_options);
+}
+
+fn resolveStrip(explicit: ?bool, optimize: std.builtin.OptimizeMode) bool {
+    if (explicit) |v| return v;
+    return switch (optimize) {
+        .ReleaseFast, .ReleaseSmall => true,
+        .Debug, .ReleaseSafe => false,
+    };
+}
+
+const BuildOptionsConfig = struct {
+    tool: []const u8,
+    mlx_c_version: []const u8,
+    mlx_sha: []const u8,
+    git_sha: []const u8,
+};
+
+fn addBuildOptions(
+    b: *std.Build,
+    cfg: BuildOptionsConfig,
+    archs: []const []const u8,
+    host_tier: bool,
+) *std.Build.Step.Options {
+    const opts = b.addOptions();
+    if (!host_tier) opts.addOption([]const u8, "tool", cfg.tool);
+    opts.addOption([]const u8, "mlx_c_version", cfg.mlx_c_version);
+    opts.addOption([]const u8, "mlx_sha", cfg.mlx_sha);
+    opts.addOption([]const u8, "git_sha", cfg.git_sha);
+    opts.addOption([]const []const u8, "archs", archs);
+    opts.addOption(bool, "host_tier", host_tier);
+    opts.addOption(bool, "metallib_codegen", false);
+    return opts;
+}
+
+/// Returns the single architecture a domain scopes itself to when the user did not pass `-Darchs=...`.
+fn domainScopedArch(global_archs: []const []const u8, scoped_arch: ?[]const u8) ?[]const u8 {
+    if (global_archs.len != 0) return null;
+    return scoped_arch;
 }
 
 /// `-Darchs=qwen4,glm5`: the architectures this build serves, named as `src/arch/registry.zig` names them; empty is
@@ -395,15 +459,16 @@ fn archList(b: *std.Build) []const []const u8 {
 }
 
 /// `sushibar`: the menu bar app. It links no MLX or server module, only the Objective-C runtime and AppKit.
-fn addSushibar(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, macos_sdk_frameworks: ?[]const u8) *std.Build.Step.Compile {
-    return b.addExecutable(.{ .name = "sushibar", .root_module = sushibarModule(b, target, optimize, macos_sdk_frameworks) });
+fn addSushibar(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool, macos_sdk_frameworks: ?[]const u8) *std.Build.Step.Compile {
+    return b.addExecutable(.{ .name = "sushibar", .root_module = sushibarModule(b, target, optimize, strip, macos_sdk_frameworks) });
 }
 
-fn sushibarModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, macos_sdk_frameworks: ?[]const u8) *std.Build.Module {
+fn sushibarModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool, macos_sdk_frameworks: ?[]const u8) *std.Build.Module {
     const mod = b.createModule(.{
         .root_source_file = b.path("src/sushibar_main.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .link_libc = true,
     });
     if (macos_sdk_frameworks) |fw_path| mod.addFrameworkPath(.{ .cwd_relative = fw_path });
@@ -443,36 +508,44 @@ fn exl3PolicyHostFilters(b: *std.Build, user: ?[]const []const u8) ?[]const []co
 
 /// `sushi-ubench`: the microbench harness and the bench bodies, a binary of its own. It stamps the commit it was
 /// built from so a stale or dirty binary refuses to take a number.
-fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, target: std.Build.ResolvedTarget, macos_sdk: ?[]const u8, macos_sdk_frameworks: ?[]const u8) *std.Build.Step.Compile {
+fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, target: std.Build.ResolvedTarget, strip_opt: ?bool, macos_sdk: ?[]const u8, macos_sdk_frameworks: ?[]const u8) *std.Build.Step.Compile {
+    const ubench_strip = resolveStrip(strip_opt, .ReleaseFast);
     // A run step that always runs: a configure-time read would stay cached across commits.
     const stamp_run = b.addSystemCommand(&.{ "sh", "-c", stamp_script });
     stamp_run.setCwd(b.path("."));
     stamp_run.has_side_effects = true;
-    const stamp = b.createModule(.{ .root_source_file = stamp_run.captureStdOut(.{ .basename = "ubench_stamp.zig" }) });
+    const stamp = b.createModule(.{
+        .root_source_file = stamp_run.captureStdOut(.{ .basename = "ubench_stamp.zig" }),
+        .strip = ubench_strip,
+    });
+    const opts_mod = build_options.createModule();
+    opts_mod.strip = ubench_strip;
     const mod = b.createModule(.{
         .root_source_file = b.path("src/ubench_main.zig"),
         .target = target,
         .optimize = .ReleaseFast,
+        .strip = ubench_strip,
         .link_libcpp = true,
         .imports = &.{
-            .{ .name = "build_options", .module = build_options.createModule() },
+            .{ .name = "build_options", .module = opts_mod },
             .{ .name = "ubench_stamp", .module = stamp },
         },
     });
     addMlxLib(b, mod);
-    const exl3 = addExl3Module(b, mod, target, .ReleaseFast);
-    mod.addImport("sushi_encoder", addEncoderModule(b, mod, exl3, target, .ReleaseFast));
+    const exl3 = addExl3Module(b, mod, target, .ReleaseFast, ubench_strip);
+    mod.addImport("sushi_encoder", addEncoderModule(b, mod, exl3, target, .ReleaseFast, ubench_strip));
     mod.addImport("sushi_exl3_ubench", b.createModule(.{
         .root_source_file = b.path("src/exl3_ubench/root.zig"),
         .target = target,
         .optimize = .ReleaseFast,
+        .strip = ubench_strip,
         .imports = &.{
             .{ .name = "mlx_host", .module = mod },
             .{ .name = "sushi_exl3", .module = exl3 },
         },
     }));
     linkApple(mod, macos_sdk_frameworks);
-    addTpShim(b, mod, target, .ReleaseFast, macos_sdk);
+    addTpShim(b, mod, target, .ReleaseFast, ubench_strip, macos_sdk);
     return b.addExecutable(.{ .name = "sushi-ubench", .root_module = mod });
 }
 
@@ -652,22 +725,48 @@ const test_domains = [_]TestDomain{
     .{
         .name = "deepseek",
         .root = "src/tests_deepseek.zig",
+        .scoped_arch = "dsv41",
         .folders = &.{"dsv41"},
         .compile_gib = 10,
         .run_gib = 9,
         .steps = &.{
-            .{ .name = "test-deepseek-generate", .files = &.{ "dsv41/dsv41_generate_test", "dsv41/kld_capture" }, .run_gib = 3, .weight = 75 },
-            .{ .name = "test-deepseek-core", .rest = true, .run_gib = 9, .weight = 30 },
+            .{ .name = "test-deepseek-generate", .group = "test-deepseek-generate", .files = &.{"dsv41/dsv41_generate_test"}, .run_gib = 3, .weight = 75 },
+            .{ .name = "test-deepseek-generate-kld", .group = "test-deepseek-generate", .files = &.{"dsv41/kld_capture"}, .run_gib = 3, .weight = 45 },
+            .{ .name = "test-deepseek-core-model", .group = "test-deepseek-core", .files = &.{ "dsv41/dsv41_model_test", "dsv41/dsv41_kernels", "dsv41/dsv41_vision" }, .run_gib = 6, .weight = 55 },
+            .{ .name = "test-deepseek-core", .group = "test-deepseek-core", .rest = true, .run_gib = 6, .weight = 55 },
             .{ .name = "test-deepseek-stream", .files = &.{"dsv41/dsv41_stream"}, .run_gib = 3, .weight = 15 },
         },
     },
-    .{ .name = "qwen", .root = "src/tests_qwen.zig", .folders = &.{"qwen4"}, .cut = true, .compile_gib = 7, .run_gib = 6, .weight = 35 },
-    .{ .name = "glm", .root = "src/tests_glm.zig", .folders = &.{"glm5"}, .compile_gib = 7, .run_gib = 3, .metallib = false, .weight = 10 },
-    .{ .name = "mimo", .root = "src/tests_mimo.zig", .folders = &.{"mimo2"}, .run_gib = 3, .metallib = false, .weight = 10 },
+    .{
+        .name = "qwen",
+        .root = "src/tests_qwen.zig",
+        .scoped_arch = "qwen4",
+        .folders = &.{"qwen4"},
+        .cut = true,
+        .compile_gib = 7,
+        .run_gib = 6,
+        .steps = &.{
+            .{ .name = "test-qwen-core", .rest = true, .weight = 50 },
+            .{
+                .name = "test-qwen-qsa",
+                .files = &.{
+                    "qwen4/qwen4_qsa",   "qwen4/qwen4_qsa_attn",   "qwen4/qwen4_qsa_gather", "qwen4/qwen4_qsa_select",
+                    "qwen4/qwen4_qsa_state", "qwen4/qwen4_qsa_test", "qwen4/qwen4_gdn",      "qwen4/gdn_decode",
+                    "qwen4/qwen_vision", "qwen4/qwen4_ssm_group",
+                },
+                .holds_cut = false,
+                .run_gib = 4,
+                .weight = 45,
+            },
+        },
+    },
+    .{ .name = "glm", .root = "src/tests_glm.zig", .scoped_arch = "glm5", .folders = &.{"glm5"}, .compile_gib = 7, .run_gib = 3, .metallib = false, .weight = 10 },
+    .{ .name = "mimo", .root = "src/tests_mimo.zig", .scoped_arch = "mimo2", .folders = &.{"mimo2"}, .run_gib = 3, .metallib = false, .weight = 10 },
     // Cold compile peaks at 8.85 GB: 9 GiB leaves 9% over it.
     .{
         .name = "hy4",
         .root = "src/tests_hy4.zig",
+        .scoped_arch = "hy4flash",
         .folders = &.{"hy4flash"},
         .compile_gib = 9,
         .run_gib = 3,
@@ -683,6 +782,7 @@ const test_domains = [_]TestDomain{
     .{
         .name = "step5",
         .root = "src/tests_step5.zig",
+        .scoped_arch = "step5",
         .folders = &.{"step5"},
         .compile_gib = 8,
         .run_gib = 3,
@@ -738,16 +838,16 @@ const test_domains = [_]TestDomain{
 /// Tests that run alone, each in a process of its own (a step named `step`), left out of their file's step: what they
 /// prove holds only on state the process starts with. `name` is the test's name in `src/<file>.zig`.
 const alone_tests = [_]AloneTest{
-    .{ .step = "cooler-late-qwen-tinies", .holds_cut = false, .run_gib = 5, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, widest chunk, restore and bench compile no kernel, on the Qwen tinies" },
+    .{ .step = "cooler-late-qwen-tinies", .holds_cut = false, .run_gib = 2, .weight = 97, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, widest chunk, restore and bench compile no kernel, on the Qwen tinies" },
     .{ .step = "cooler-late-qwen-cut", .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, widest chunk, restore and bench compile no kernel, on the Qwen cut" },
-    .{ .step = "cooler-late-dsv41", .holds_cut = false, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on DeepSeek" },
+    .{ .step = "cooler-late-dsv41", .holds_cut = false, .weight = 42, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on DeepSeek" },
     .{ .step = "cooler-late-dsv41-group-dspark", .holds_cut = false, .file = "cooler_requests_test", .name = "cooler contract: a warmed DeepSeek load runs grouped DSpark rounds of three requests on its plans and compiles nothing in them" },
     .{ .step = "cooler-late-hy4", .holds_cut = false, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Hy4" },
     .{ .step = "cooler-late-step5", .holds_cut = false, .env = step5_tf32_off, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Step5" },
     .{ .step = "cooler-late-lend", .holds_cut = false, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's warm, and after one whose served warm its manifest skipped, a prefill that lends decoder pools compiles no kernel" },
     .{ .step = "deepseek-late-new-row-count", .file = "dsv41/dsv41_kernels", .name = "dsv41 kernels: a new row count, pick count, split count or context width compiles no new Metal library" },
-    .{ .step = "deepseek-late-group-dspark-plans", .file = "dsv41/dsv41_close_test", .name = "dsv41 plans: the pipelines made for grouped DSpark ticks from the plans cover every way a tick splits the joined rows, keeps its blocks' rows and drafts, at each depth and at a load of few joined rows (DSV41_STQ_TINY)" },
-    .{ .step = "deepseek-late-stq", .file = "dsv41/dsv41_generate_test", .name = "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSpark, image splice, and streamed wide chunks compile nothing after warm (DSV41_STQ_TINY)" },
+    .{ .step = "deepseek-late-group-dspark-plans", .weight = 99, .file = "dsv41/dsv41_close_test", .name = "dsv41 plans: the pipelines made for grouped DSpark ticks from the plans cover every way a tick splits the joined rows, keeps its blocks' rows and drafts, at each depth and at a load of few joined rows (DSV41_STQ_TINY)" },
+    .{ .step = "deepseek-late-stq", .weight = 41, .file = "dsv41/dsv41_generate_test", .name = "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSpark, image splice, and streamed wide chunks compile nothing after warm (DSV41_STQ_TINY)" },
     .{ .step = "deepseek-late-release-layout", .file = "dsv41/dsv41_generate_test", .name = "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) on Sushi Cooler with no drafter and with DSpark on a streamed cache asks MLX nothing and compiles nothing after warm (DSV41_TINY)" },
     .{ .step = "deepseek-late-manifest", .file = "dsv41/dsv41_pipelines", .name = "dsv41 pipelines: a load with no manifest writes one with the wide chunks' recipes, and a load from it skips the engine's forwards, serves the same tokens and compiles none inside a prompt or tiled index scan (DSV41_STQ_TINY)" },
     .{ .step = "hy4-late-bf16-served", .holds_cut = false, .env = hy4_tf32_off, .file = "hy4flash/hy4_late_test", .name = "hy4 late: after a Cooler load's served warm, a chunk's short last span and an image request's encode and prompt prefill compile no kernel (HY4_BF16_TINY)" },
@@ -771,7 +871,7 @@ const alone_tests = [_]AloneTest{
 /// What every `alone_tests` entry proves: no kernel compiles after a load's warm or seal, which only a process whose
 /// pipeline cache that load filled can show (an earlier test's compiles would hide a late one).
 /// `holds_cut`: false for a test of a cut domain that never loads the Qwen cut (its runner then refuses it).
-const AloneTest = struct { step: []const u8, holds_cut: ?bool = null, run_gib: ?u64 = null, file: []const u8, name: []const u8, env: ?[2][]const u8 = null };
+const AloneTest = struct { step: []const u8, holds_cut: ?bool = null, run_gib: ?u64 = null, weight: ?u16 = null, file: []const u8, name: []const u8, env: ?[2][]const u8 = null };
 
 /// A single named test in `src/<file>.zig`, used by `RunStep.tests` / `exclude_tests` to split a heavy test file.
 const TestRef = struct { file: []const u8, name: []const u8 };
@@ -785,6 +885,9 @@ const TestDomain = struct {
     name: []const u8,
     /// Dedicated test root file (`src/tests*.zig`) so Zig's AstGen import scan only visits this domain's files.
     root: []const u8,
+    /// Optional single architecture name (`src/arch/registry.zig`) to scope this domain's `build_options.archs`
+    /// when the caller did not pass `-Darchs=...`, avoiding compiling all 6 architectures for arch-owned domains.
+    scoped_arch: ?[]const u8 = null,
     /// Optional umbrella `-Dtest-step` alias shared across split domain binaries (e.g. `test-cooler` covering both `test-cooler` and `test-cooler-requests`).
     alias_group: ?[]const u8 = null,
     folders: []const []const u8 = &.{},
@@ -830,7 +933,7 @@ const RunStep = struct {
 /// Steps with `weight >= long_pole_min_weight` launch in Wave 1 at t=0 (before `lint_step` finishes), so their RSS
 /// claim precedes fast/alone steps under `Maker.zig`'s shuffled graph and LIFO `memory_blocked_steps` stack.
 /// Their combined declared RSS stays within the 72 GiB M5 Max tier so zero long poles block on 96 GiB or 256 GiB boxes.
-const long_pole_min_weight: u16 = 40;
+const long_pole_min_weight: u16 = 66;
 
 /// The RSS a step that loads the Qwen cut declares: its measured peak is 10 GB. `--maxrss` (the box's RAM) runs as
 /// many steps at once as their declared bounds fit, so a bound past the peak keeps steps waiting.
@@ -967,6 +1070,15 @@ fn scanTestFiles(b: *std.Build, model: ?TestModel) []TestFile {
             const source = src.readFileAlloc(io, entry.name, b.allocator, .limited(16 << 20)) catch |e| std.debug.panic("{s}: {t}", .{ entry.name, e });
             const prefix = b.fmt("{s}.", .{std.mem.replaceOwned(u8, b.allocator, path, "/", ".") catch @panic("OOM")});
             const host = isHostFile(host_paths, dir_path, stem);
+            if (!host) {
+                if (domainOf(path)) |di| {
+                    if (test_domains[di].scoped_arch) |arch| {
+                        if (foreignNeedArch(source, arch)) |other| {
+                            std.debug.panic("src/{s}.zig calls needArchs(\"{s}\") inside single-arch domain test-{s} (scoped to {s}): move cross-arch checks to a host or shared test", .{ path, other, test_domains[di].name, arch });
+                        }
+                    }
+                }
+            }
             const names = scanTestNames(b, path, prefix, source, !host);
             if (names.len == 0) continue;
             files.append(b.allocator, .{ .path = path, .prefix = prefix, .names = names, .in_scope = in_scope, .host = host }) catch @panic("OOM");
@@ -1013,6 +1125,43 @@ fn scanTestFiles(b: *std.Build, model: ?TestModel) []TestFile {
     return files.items;
 }
 
+/// Returns the first arch named inside a `needArchs(...)` call in `source` that differs from `scoped_arch`
+/// (ignoring `//` line comments and handling multi-line calls), or null when every call stays within `scoped_arch`.
+fn foreignNeedArch(source: []const u8, scoped_arch: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i < source.len) {
+        if (i + 1 < source.len and source[i] == '/' and source[i + 1] == '/') {
+            i = std.mem.indexOfScalarPos(u8, source, i, '\n') orelse source.len;
+            continue;
+        }
+        if (std.mem.startsWith(u8, source[i..], "needArchs(")) {
+            i += "needArchs(".len;
+            while (i < source.len and source[i] != ')') {
+                if (i + 1 < source.len and source[i] == '/' and source[i + 1] == '/') {
+                    i = std.mem.indexOfScalarPos(u8, source, i, '\n') orelse source.len;
+                    continue;
+                }
+                if (source[i] == '"') {
+                    const start = i + 1;
+                    i += 1;
+                    while (i < source.len and source[i] != '"') : (i += 1) {}
+                    if (i < source.len) {
+                        const name = source[start..i];
+                        if (name.len > 0 and !std.mem.eql(u8, name, scoped_arch)) return name;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if (i < source.len) i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    return null;
+}
+
 /// The domain that lists `path`, else the one whose folder holds it; two that list it fail.
 fn domainOf(path: []const u8) ?usize {
     var listed: ?usize = null;
@@ -1052,8 +1201,10 @@ const MlxTestEnv = struct {
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    strip: bool,
     macos_sdk: ?[]const u8,
     macos_sdk_frameworks: ?[]const u8,
+    opts_cfg: BuildOptionsConfig,
     build_options_mod: *std.Build.Module,
     version_options_mod: *std.Build.Module,
     stb_mod: *std.Build.Module,
@@ -1068,17 +1219,31 @@ const MlxTestBundle = struct {
 
 /// Creates a per-domain test module graph rooted at `root_path` (`src/tests*.zig`) so Zig's AstGen
 /// import scanner only traverses that domain's files. Only domains with `needs_version` receive
-/// `version_options` (keeping other binaries cache-warm on `.version` bumps), and only domains with
-/// `needs_encoder` attach `sushi_encoder`.
-fn makeMlxTestModule(env: MlxTestEnv, root_path: []const u8, needs_version: bool, needs_encoder: bool) MlxTestBundle {
+/// `version_options` (keeping other binaries cache-warm on `.version` bumps), only domains with
+/// `needs_encoder` attach `sushi_encoder`, and arch-owned domains receive a single-arch `build_options`
+/// when `scoped_arch` is non-null.
+fn makeMlxTestModule(
+    env: MlxTestEnv,
+    root_path: []const u8,
+    needs_version: bool,
+    needs_encoder: bool,
+    scoped_arch: ?[]const u8,
+) MlxTestBundle {
     const b = env.b;
+    const domain_opts_mod = if (scoped_arch) |arch| blk: {
+        const single = b.allocator.dupe([]const u8, &.{arch}) catch @panic("OOM");
+        const m_opts = addBuildOptions(b, env.opts_cfg, single, false).createModule();
+        m_opts.strip = env.strip;
+        break :blk m_opts;
+    } else env.build_options_mod;
     const m = b.createModule(.{
         .root_source_file = b.path(root_path),
         .target = env.target,
         .optimize = env.optimize,
+        .strip = env.strip,
         .link_libcpp = true,
         .imports = &.{
-            .{ .name = "build_options", .module = env.build_options_mod },
+            .{ .name = "build_options", .module = domain_opts_mod },
             .{ .name = "stb", .module = env.stb_mod },
             .{ .name = "webp", .module = env.webp_mod },
         },
@@ -1090,9 +1255,9 @@ fn makeMlxTestModule(env: MlxTestEnv, root_path: []const u8, needs_version: bool
     m.addIncludePath(b.path("lib"));
     m.linkSystemLibrary("c++", .{});
     addMlxLib(b, m);
-    const exl3 = addExl3Module(b, m, env.target, env.optimize);
+    const exl3 = addExl3Module(b, m, env.target, env.optimize, env.strip);
     const encoder: ?*std.Build.Module = if (needs_encoder) blk: {
-        const enc = addEncoderModule(b, m, exl3, env.target, env.optimize);
+        const enc = addEncoderModule(b, m, exl3, env.target, env.optimize, env.strip);
         m.addImport("sushi_encoder", enc);
         break :blk enc;
     } else null;
@@ -1100,7 +1265,7 @@ fn makeMlxTestModule(env: MlxTestEnv, root_path: []const u8, needs_version: bool
     m.addLibraryPath(.{ .cwd_relative = "/opt/homebrew/lib" });
     m.linkSystemLibrary("webp", .{});
     linkApple(m, env.macos_sdk_frameworks);
-    addTpShim(b, m, env.target, env.optimize, env.macos_sdk);
+    addTpShim(b, m, env.target, env.optimize, env.strip, env.macos_sdk);
     return .{ .root = m, .exl3 = exl3, .encoder = encoder };
 }
 
@@ -1190,7 +1355,7 @@ fn addTestDomains(b: *std.Build, test_env: MlxTestEnv, model: ?TestModel, user: 
                     .env = t.env orelse d.env,
                     .holds_cut = t.holds_cut,
                     .run_gib = t.run_gib orelse if (t.holds_cut orelse d.cut) null else alone_run_gib,
-                    .weight = if (t.holds_cut orelse d.cut) 12 else 1,
+                    .weight = t.weight orelse if (t.holds_cut orelse d.cut) 12 else 1,
                 },
                 .again = false,
             }) catch @panic("OOM");
@@ -1258,7 +1423,13 @@ fn addTestDomains(b: *std.Build, test_env: MlxTestEnv, model: ?TestModel, user: 
             }
             std.debug.panic("{s} does not import src/{s}.zig (assigned to test-{s} in build.zig)", .{ d.root, f.path, d.name });
         }
-        const domain_root = makeMlxTestModule(test_env, d.root, d.needs_version, d.needs_encoder).root;
+        const domain_root = makeMlxTestModule(
+            test_env,
+            d.root,
+            d.needs_version,
+            d.needs_encoder,
+            domainScopedArch(built_archs, d.scoped_arch),
+        ).root;
         const compile = b.addTest(.{ .name = b.fmt("test-{s}", .{d.name}), .root_module = domain_root, .filters = filters.items, .test_runner = testRunner(b), .max_rss = d.compile_gib * gib });
         out.append(b.allocator, .{ .compile = compile, .domain = d, .steps = steps.items }) catch @panic("OOM");
     }
@@ -1304,29 +1475,73 @@ fn domainFilter(full: []const u8, others: []const []const u8) []const u8 {
     return best orelse std.debug.panic("rename the test \"{s}\": every quote-free part of it is in a test of another domain", .{full});
 }
 
-/// The host tier's files, as `src/`-relative paths without `.zig`: the imports of src/tests_host.zig, and each arch
-/// folder's `host_tests` in its `arch_tests.zig`.
-fn hostPaths(b: *std.Build) []const []const u8 {
-    b.dependOnFileContents(b.path("src/tests_host.zig"));
-    const source = buildRootHandle(b).readFileAlloc(b.graph.io, "src/tests_host.zig", b.allocator, .limited(1 << 20)) catch |e| std.debug.panic("src/tests_host.zig: {t}", .{e});
+const HostBucket = struct {
+    name: []const u8,
+    root: []const u8,
+    /// True on the bucket that imports each arch's `host_tests` and reaches `<arch>_bill.zig`.
+    has_arch_bills: bool = false,
+    /// True only when tests in this bucket read `version_options` (`src/update.zig`).
+    needs_version: bool = false,
+    /// True when tests in this bucket reach `sushi_exl3`, `stb`, `webp`, or `ibv_shim` types (still zero MLX linked).
+    needs_engine_deps: bool = true,
+    compile_gib: u64 = 3,
+};
+
+/// Parallel MLX-free host-tier binaries under the umbrella `-Dtest-step=test-host` group.
+const host_buckets = [_]HostBucket{
+    .{ .name = "test-host-text", .root = "src/tests_host_text.zig", .needs_engine_deps = false, .compile_gib = 3 },
+    .{ .name = "test-host-bills", .root = "src/tests_host_bills.zig", .has_arch_bills = true, .compile_gib = 4 },
+    .{ .name = "test-host-core", .root = "src/tests_host_core.zig", .needs_version = true, .compile_gib = 3 },
+};
+
+/// The `src/`-relative paths without `.zig` listed inside `test { ... }` of one host bucket root,
+/// plus each arch folder's `host_tests` when `bucket.has_arch_bills` is true.
+fn hostBucketPaths(b: *std.Build, bucket: HostBucket) []const []const u8 {
+    b.dependOnFileContents(b.path(bucket.root));
+    const source = buildRootHandle(b).readFileAlloc(b.graph.io, bucket.root, b.allocator, .limited(1 << 20)) catch |e|
+        std.debug.panic("{s}: {t}", .{ bucket.root, e });
     var paths: std.ArrayList([]const u8) = .empty;
+    var in_test = false;
     var lines = std.mem.splitScalar(u8, source, '\n');
     while (lines.next()) |line| {
+        if (!in_test) {
+            if (std.mem.eql(u8, std.mem.trim(u8, line, " \t\r"), "test {")) in_test = true;
+            continue;
+        }
+        if (std.mem.eql(u8, std.mem.trim(u8, line, " \t\r"), "}")) break;
         const head = "    _ = @import(\"";
         const tail = ".zig\");";
         if (!std.mem.startsWith(u8, line, head) or !std.mem.endsWith(u8, line, tail)) continue;
         paths.append(b.allocator, line[head.len .. line.len - tail.len]) catch @panic("OOM");
     }
-    // A folder left out of -Darchs is listed too: its host files stay out of the MLX buckets whichever arch is built.
-    for (srcFolders(b)) |folder| {
-        const arch_zig = b.fmt("src/{s}/arch_tests.zig", .{folder});
-        const arch_source = buildRootHandle(b).readFileAlloc(b.graph.io, arch_zig, b.allocator, .limited(1 << 20)) catch |e| switch (e) {
-            error.FileNotFound, error.NotDir => continue,
-            else => std.debug.panic("{s}: {t}", .{ arch_zig, e }),
-        };
-        b.dependOnFileContents(b.path(arch_zig));
-        appendArchList(b.allocator, &paths, folder, arch_source, "host_tests") catch |e|
-            std.debug.panic("{s}: `pub const host_tests = .{{` takes one `@import(\"<file>.zig\"),` a line: {t}", .{ arch_zig, e });
+    if (bucket.has_arch_bills) {
+        // A folder left out of -Darchs is listed too: its host files stay out of the MLX buckets whichever arch is built.
+        for (srcFolders(b)) |folder| {
+            const arch_zig = b.fmt("src/{s}/arch_tests.zig", .{folder});
+            const arch_source = buildRootHandle(b).readFileAlloc(b.graph.io, arch_zig, b.allocator, .limited(1 << 20)) catch |e| switch (e) {
+                error.FileNotFound, error.NotDir => continue,
+                else => std.debug.panic("{s}: {t}", .{ arch_zig, e }),
+            };
+            b.dependOnFileContents(b.path(arch_zig));
+            appendArchList(b.allocator, &paths, folder, arch_source, "host_tests") catch |e|
+                std.debug.panic("{s}: `pub const host_tests = .{{` takes one `@import(\"<file>.zig\"),` a line: {t}", .{ arch_zig, e });
+        }
+    }
+    return paths.items;
+}
+
+/// Every host-tier file across all `host_buckets`, as `src/`-relative paths without `.zig`.
+/// Panics if any file is listed in more than one host bucket.
+fn hostPaths(b: *std.Build) []const []const u8 {
+    var paths: std.ArrayList([]const u8) = .empty;
+    for (host_buckets) |bucket| {
+        for (hostBucketPaths(b, bucket)) |path| {
+            for (paths.items) |seen| {
+                if (std.mem.eql(u8, seen, path))
+                    std.debug.panic("host test file src/{s}.zig is listed in multiple host_buckets roots (including {s})", .{ path, bucket.root });
+            }
+            paths.append(b.allocator, path) catch @panic("OOM");
+        }
     }
     return paths.items;
 }
@@ -1364,30 +1579,53 @@ fn hostStems(b: *std.Build) []const []const u8 {
 /// An arch's `<arch>_bill.zig` is MLX-free and runs in the host tier; the bills test reaches each enabled arch's through the registry.
 const arch_bill_suffix = "_bill";
 
-/// The host tier's tests by name. Zig keeps a test by its name and collects the tests of every file the root reaches:
-/// bills.zig reaches the transformer and the model, whose own tests need MLX and must not join this binary.
-fn hostFilters(b: *std.Build) []const []const u8 {
+/// One host bucket's tests by name. Zig keeps a test by its name (substring match) and collects the tests of every
+/// file the root reaches: bills.zig reaches the transformer and the model, whose own tests need MLX and must not join
+/// this binary; a file prefix like `chat.test.` that is a substring of another bucket's test (e.g. `arch.chat.test.`,
+/// `dsv41.dsv41_chat.test.`) falls back to per-test `domainFilter` so every named host test runs in exactly one bucket.
+fn hostBucketFilters(b: *std.Build, bucket: HostBucket, all_host_names: []const []const u8) []const []const u8 {
     const io = b.graph.io;
+    var bucket_names: std.ArrayList([]const u8) = .empty;
+    appendHostBucketTestNames(b, bucket, &bucket_names);
+    var others: std.ArrayList([]const u8) = .empty;
+    for (all_host_names) |name| {
+        const mine = for (bucket_names.items) |bn| {
+            if (std.mem.eql(u8, bn, name)) break true;
+        } else false;
+        if (!mine) others.append(b.allocator, name) catch @panic("OOM");
+    }
     var out: std.ArrayList([]const u8) = .empty;
-    for (hostPaths(b)) |path| {
+    for (hostBucketPaths(b, bucket)) |path| {
         const prefix = std.mem.replaceOwned(u8, b.allocator, path, "/", ".") catch @panic("OOM");
         // A dropped arch's file is missing: the import then fails the compile, naming it, instead of the configure.
         const file = buildRootHandle(b).readFileAlloc(io, b.fmt("src/{s}.zig", .{path}), b.allocator, .limited(16 << 20)) catch |e| switch (e) {
             error.FileNotFound => continue,
             else => std.debug.panic("src/{s}.zig: {t}", .{ path, e }),
         };
-        out.append(b.allocator, b.fmt("{s}.test.", .{prefix})) catch @panic("OOM");
         b.dependOnFileContents(b.path(b.fmt("src/{s}.zig", .{path})));
-        var owner: []const u8 = "";
-        var rows = std.mem.splitScalar(u8, file, '\n');
-        while (rows.next()) |row| {
-            if ((std.mem.startsWith(u8, row, "pub const ") or std.mem.startsWith(u8, row, "const ")) and std.mem.endsWith(u8, row, " = struct {"))
-                owner = row[std.mem.indexOf(u8, row, "const ").? + "const ".len .. row.len - " = struct {".len];
-            if (std.mem.startsWith(u8, row, "    test \"") and owner.len != 0)
-                out.append(b.allocator, b.fmt("{s}.{s}.test.", .{ prefix, owner })) catch @panic("OOM");
+        const file_prefix = b.fmt("{s}.test.", .{prefix});
+        const exclusive = for (others.items) |o| {
+            if (std.mem.indexOf(u8, o, file_prefix) != null) break false;
+        } else true;
+        if (exclusive) {
+            out.append(b.allocator, file_prefix) catch @panic("OOM");
+            var owner: []const u8 = "";
+            var rows = std.mem.splitScalar(u8, file, '\n');
+            while (rows.next()) |row| {
+                if ((std.mem.startsWith(u8, row, "pub const ") or std.mem.startsWith(u8, row, "const ")) and std.mem.endsWith(u8, row, " = struct {"))
+                    owner = row[std.mem.indexOf(u8, row, "const ").? + "const ".len .. row.len - " = struct {".len];
+                if (std.mem.startsWith(u8, row, "    test \"") and owner.len != 0)
+                    out.append(b.allocator, b.fmt("{s}.{s}.test.", .{ prefix, owner })) catch @panic("OOM");
+            }
+        } else {
+            var file_names: std.ArrayList([]const u8) = .empty;
+            appendTestNames(b, &file_names, prefix, file);
+            for (file_names.items) |full| {
+                out.append(b.allocator, domainFilter(full, others.items)) catch @panic("OOM");
+            }
         }
     }
-    out.append(b.allocator, arch_bill_suffix ++ ".test.") catch @panic("OOM");
+    if (bucket.has_arch_bills) out.append(b.allocator, arch_bill_suffix ++ ".test.") catch @panic("OOM");
     return out.items;
 }
 
@@ -1407,35 +1645,47 @@ fn appendTestNames(b: *std.Build, out: *std.ArrayList([]const u8), stem: []const
     }
 }
 
-/// The host tier's tests that a user's `-Dtest-filter` selects, each by its own name (`selectedByUser`, as the buckets do).
-fn hostUserFilters(b: *std.Build, user: []const []const u8) []const []const u8 {
+fn appendHostBucketTestNames(b: *std.Build, bucket: HostBucket, names: *std.ArrayList([]const u8)) void {
     const io = b.graph.io;
-    var names: std.ArrayList([]const u8) = .empty;
-    for (hostPaths(b)) |path| {
+    for (hostBucketPaths(b, bucket)) |path| {
         const prefix = std.mem.replaceOwned(u8, b.allocator, path, "/", ".") catch @panic("OOM");
         const file = buildRootHandle(b).readFileAlloc(io, b.fmt("src/{s}.zig", .{path}), b.allocator, .limited(16 << 20)) catch |e| switch (e) {
             error.FileNotFound => continue,
             else => std.debug.panic("src/{s}.zig: {t}", .{ path, e }),
         };
         b.dependOnFileContents(b.path(b.fmt("src/{s}.zig", .{path})));
-        appendTestNames(b, &names, prefix, file);
+        appendTestNames(b, names, prefix, file);
     }
-    for (test_dirs) |dir_path| {
-        var dir = buildRootHandle(b).openDir(io, dir_path, .{ .iterate = true }) catch |e| switch (e) {
-            error.FileNotFound => continue,
-            else => std.debug.panic("{s}: {t}", .{ dir_path, e }),
-        };
-        defer dir.close(io);
-        var it = dir.iterate();
-        while (it.next(io) catch |e| std.debug.panic("{s}: {t}", .{ dir_path, e })) |entry| {
-            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, arch_bill_suffix ++ ".zig")) continue;
-            const file = dir.readFileAlloc(io, entry.name, b.allocator, .limited(16 << 20)) catch |e| std.debug.panic("{s}: {t}", .{ entry.name, e });
-            b.dependOnFileContents(b.path(b.fmt("{s}/{s}", .{ dir_path, entry.name })));
-            appendTestNames(b, &names, entry.name[0 .. entry.name.len - ".zig".len], file);
+    if (bucket.has_arch_bills) {
+        for (test_dirs) |dir_path| {
+            var dir = buildRootHandle(b).openDir(io, dir_path, .{ .iterate = true }) catch |e| switch (e) {
+                error.FileNotFound => continue,
+                else => std.debug.panic("{s}: {t}", .{ dir_path, e }),
+            };
+            defer dir.close(io);
+            var it = dir.iterate();
+            while (it.next(io) catch |e| std.debug.panic("{s}: {t}", .{ dir_path, e })) |entry| {
+                if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, arch_bill_suffix ++ ".zig")) continue;
+                const file = dir.readFileAlloc(io, entry.name, b.allocator, .limited(16 << 20)) catch |e| std.debug.panic("{s}: {t}", .{ entry.name, e });
+                b.dependOnFileContents(b.path(b.fmt("{s}/{s}", .{ dir_path, entry.name })));
+                appendTestNames(b, names, entry.name[0 .. entry.name.len - ".zig".len], file);
+            }
         }
     }
+}
+
+fn allHostTestNames(b: *std.Build) []const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    for (host_buckets) |bucket| appendHostBucketTestNames(b, bucket, &names);
+    return names.items;
+}
+
+/// One host bucket's tests that a user's `-Dtest-filter` selects, each by its own name (`selectedByUser`).
+fn hostBucketUserFilters(b: *std.Build, bucket: HostBucket, user: []const []const u8, all_names: []const []const u8) []const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    appendHostBucketTestNames(b, bucket, &names);
     var out: std.ArrayList([]const u8) = .empty;
-    for (names.items) |full| if (selectedByUser(user, full)) out.append(b.allocator, nameFilter(full, names.items, user)) catch @panic("OOM");
+    for (names.items) |full| if (selectedByUser(user, full)) out.append(b.allocator, nameFilter(full, all_names, user)) catch @panic("OOM");
     return out.items;
 }
 
@@ -1452,6 +1702,14 @@ fn isHostFile(host_paths: []const []const u8, dir_path: []const u8, stem: []cons
     return false;
 }
 
+/// Heavy int8/row32 NAX parity sweeps split out of `expert_exl3_kernels_test.zig` into `test-exl3-experts-kernels-nax`
+/// (sibling `test-exl3-experts-kernels` excludes this exact slice so every test runs once).
+const exl3_experts_kernels_nax_tests = [_]TestRef{
+    .{ .file = "expert_exl3_kernels_test", .name = "exl3 int8 nax parity matches f16 nax across codebooks, rates, shapes, and tile orders" },
+    .{ .file = "expert_exl3_kernels_test", .name = "exl3 row32 i8 & bf16: parity across tail M=1..32, nsplit, codebooks, rates, dtypes, and Cooler metallib" },
+    .{ .file = "expert_exl3_kernels_test", .name = "exl3 row32 i8 & bf16: groups > 1 (4 and 8) batched dense parity across tail M=17, 24, 32" },
+};
+
 /// The exl3 tests run as one binary per area, `test-exl3-<area>`: the tests of the src/exl3 files listed for it, with
 /// its compile's and its run's RSS bounds in GiB (as `test_domains`). Every file that holds a test is listed once, and
 /// every listed file holds one.
@@ -1462,8 +1720,10 @@ const exl3_test_bins = [_]Exl3Bin{
         .run_gib = 6,
         .files = &.{ "expert_exl3_kernels_test", "expert_exl3", "rate_groups_test", "project_rows", "coop_rows2", "prefill_grid", "sorted_windows", "geometry_5120x2304_test" },
         .steps = &.{
-            .{ .name = "test-exl3-experts-groups", .rest = true, .run_gib = 6, .weight = 80 },
-            .{ .name = "test-exl3-experts-kernels", .files = &.{"expert_exl3_kernels_test"}, .run_gib = 6, .weight = 78 },
+            .{ .name = "test-exl3-experts-groups", .group = "test-exl3-experts-groups", .rest = true, .run_gib = 6, .weight = 80 },
+            .{ .name = "test-exl3-experts-groups-rows", .group = "test-exl3-experts-groups", .files = &.{ "rate_groups_test", "project_rows" }, .run_gib = 6, .weight = 80 },
+            .{ .name = "test-exl3-experts-kernels", .group = "test-exl3-experts-kernels", .files = &.{"expert_exl3_kernels_test"}, .exclude_tests = &exl3_experts_kernels_nax_tests, .run_gib = 6, .weight = 80 },
+            .{ .name = "test-exl3-experts-kernels-nax", .group = "test-exl3-experts-kernels", .files = &.{"expert_exl3_kernels_test"}, .tests = &exl3_experts_kernels_nax_tests, .run_gib = 6, .weight = 75 },
         },
     },
     .{ .area = "trunk", .compile_gib = 2, .run_gib = 8, .cut = true, .weight = 35, .files = &.{ "linear", "trunk", "trunk_gemm" } },
@@ -1568,15 +1828,36 @@ fn addExl3TestBins(b: *std.Build, root: *std.Build.Module, user: ?[]const []cons
         } else {
             var rest_count: usize = 0;
             for (area.steps) |s| {
-                if (s.tests.len > 0 or s.exclude_tests.len > 0 or s.again)
-                    std.debug.panic("{s}'s step {s}: exl3 run steps support file-level splitting only (tests/exclude_tests/again are unsupported)", .{ bin_name, s.name });
+                if (s.again)
+                    std.debug.panic("{s}'s step {s}: exl3 run steps do not support .again", .{ bin_name, s.name });
                 if (s.rest) rest_count += 1;
                 for (s.files) |sf| if (exl3Bin(sf) != i)
                     std.debug.panic("{s}'s step {s} names {s}, a file of another exl3 binary", .{ bin_name, s.name, sf });
+                for (s.tests) |t| if (exl3Bin(t.file) != i)
+                    std.debug.panic("{s}'s step {s} names test in {s}, a file of another exl3 binary", .{ bin_name, s.name, t.file });
+                for (s.exclude_tests) |t| if (exl3Bin(t.file) != i)
+                    std.debug.panic("{s}'s step {s} excludes test in {s}, a file of another exl3 binary", .{ bin_name, s.name, t.file });
                 var select: std.ArrayList(u8) = .empty;
-                for (area.files) |stem| {
-                    if (!stepHolds(area.steps, s, stem)) continue;
-                    select.print(b.allocator, "{s}.\n", .{stem}) catch @panic("OOM");
+                if (s.tests.len > 0) {
+                    for (s.tests) |t| {
+                        const full = b.fmt("{s}.test.{s}", .{ t.file, t.name });
+                        var held: usize = 0;
+                        for (all_names.items) |n| held += @intFromBool(std.mem.startsWith(u8, n, full));
+                        if (held != 1) std.debug.panic("{s}'s step {s} test ref would run {d} tests, not one: {s}", .{ bin_name, s.name, held, full });
+                        select.print(b.allocator, "{s}\n", .{full}) catch @panic("OOM");
+                    }
+                } else {
+                    for (area.files) |stem| {
+                        if (!stepHolds(area.steps, s, stem)) continue;
+                        select.print(b.allocator, "{s}.\n", .{stem}) catch @panic("OOM");
+                        for (s.exclude_tests) |t| if (std.mem.eql(u8, t.file, stem)) {
+                            const full = b.fmt("{s}.test.{s}", .{ stem, t.name });
+                            var held: usize = 0;
+                            for (all_names.items) |n| held += @intFromBool(std.mem.startsWith(u8, n, full));
+                            if (held != 1) std.debug.panic("{s}'s step {s} exclude_tests ref would drop {d} tests, not one: {s}", .{ bin_name, s.name, held, full });
+                            select.print(b.allocator, "!{s}\n", .{full}) catch @panic("OOM");
+                        };
+                    }
                 }
                 var runs_one = false;
                 for (tests.items) |t| {
@@ -1640,6 +1921,7 @@ fn addCHeaderModule(
     include_dir: std.Build.LazyPath,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    strip: bool,
 ) *std.Build.Module {
     const translate = b.addTranslateC(.{
         .root_source_file = header_path,
@@ -1647,7 +1929,9 @@ fn addCHeaderModule(
         .optimize = optimize,
     });
     translate.addIncludePath(include_dir);
-    return translate.createModule();
+    const mod = translate.createModule();
+    mod.strip = strip;
+    return mod;
 }
 
 fn buildRootHandle(b: *std.Build) std.Io.Dir {
@@ -1657,11 +1941,12 @@ fn buildRootHandle(b: *std.Build) std.Io.Dir {
 /// src/exl3: the EXL3 expert engine, a module so another MLX host (mlx-serve)
 /// can root it too. It reaches mlx, log and io_util through `mlx_host`, so the
 /// host root file must expose them as `pub const`.
-fn addExl3Module(b: *std.Build, host: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+fn addExl3Module(b: *std.Build, host: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
     const exl3 = b.createModule(.{
         .root_source_file = b.path("src/exl3/root.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .link_libc = true,
         .imports = &.{
             .{ .name = "mlx_host", .module = host },
@@ -1674,23 +1959,29 @@ fn addExl3Module(b: *std.Build, host: *std.Build.Module, target: std.Build.Resol
 /// `sushi_exl3` compiled against `src/exl3/host_min.zig`, whose `mlx`, `log` and `io_util` are sushi's own files. A
 /// module that reaches any other host name fails here instead of in a host that lacks it. Two objects: the module's
 /// own tests, and host_min's walk over the module's public declarations.
-fn addExl3HostCheck(b: *std.Build, target: std.Build.ResolvedTarget, build_options: *std.Build.Step.Options) [2]*std.Build.Step.Compile {
+fn addExl3HostCheck(b: *std.Build, target: std.Build.ResolvedTarget, strip_opt: ?bool, build_options: *std.Build.Step.Options) [2]*std.Build.Step.Compile {
+    const check_strip = resolveStrip(strip_opt, .Debug);
+    const opts_mod = build_options.createModule();
+    opts_mod.strip = check_strip;
     const files = b.createModule(.{
         .root_source_file = b.path("src/arch_host_stub.zig"),
         .target = target,
         .optimize = .Debug,
-        .imports = &.{.{ .name = "build_options", .module = build_options.createModule() }},
+        .strip = check_strip,
+        .imports = &.{.{ .name = "build_options", .module = opts_mod }},
     });
     const host = b.createModule(.{
         .root_source_file = b.path("src/exl3/host_min.zig"),
         .target = target,
         .optimize = .Debug,
+        .strip = check_strip,
         .imports = &.{.{ .name = "host_files", .module = files }},
     });
     const exl3 = b.createModule(.{
         .root_source_file = b.path("src/exl3/root.zig"),
         .target = target,
         .optimize = .Debug,
+        .strip = check_strip,
         .link_libc = true,
         .imports = &.{
             .{ .name = "mlx_host", .module = host },
@@ -1707,11 +1998,12 @@ fn addExl3HostCheck(b: *std.Build, target: std.Build.ResolvedTarget, build_optio
 
 /// `zig build lint`: scripts/lint/ over src/, every rule on every file. It always runs, so a new or edited file is read.
 /// ReleaseFast: the Debug walk of src/ alone costs over half a second.
-fn addLint(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step {
+fn addLint(b: *std.Build, target: std.Build.ResolvedTarget, strip_opt: ?bool) *std.Build.Step {
     const exe = b.addExecutable(.{ .name = "lint", .root_module = b.createModule(.{
         .root_source_file = b.path("scripts/lint/main.zig"),
         .target = target,
         .optimize = .ReleaseFast,
+        .strip = resolveStrip(strip_opt, .ReleaseFast),
     }) });
     const run = b.addRunArtifact(exe);
     run.setCwd(b.path("."));
@@ -1760,7 +2052,7 @@ const TestRuns = struct {
     }
 
     fn isSelected(self: *const TestRuns, name: []const u8, groups: [3]?[]const u8) bool {
-        for (self.skip) |s| if (std.mem.eql(u8, s, name)) return false;
+        for (self.skip) |s| if (matchesStep(name, groups, s)) return false;
         if (self.only.len > 0) {
             for (self.only) |s| if (matchesStep(name, groups, s)) return true;
             return false;
@@ -1807,8 +2099,8 @@ const TestRuns = struct {
         for (self.only) |s| for (self.skip) |k| if (std.mem.eql(u8, s, k))
             std.debug.panic("-Dtest-step={s} is also named by -Dtest-skip-step", .{s});
         for (self.skip) |s| {
-            for (self.plan.items) |row| {
-                if (std.mem.eql(u8, row.step, s)) break;
+            for (self.plan.items, self.plan_groups.items) |row, grp| {
+                if (matchesStep(row.step, grp, s)) break;
             } else std.debug.panic("-Dtest-skip-step={s} names no test run step", .{s});
         }
         for (self.only) |s| {
@@ -1833,7 +2125,7 @@ fn countGuard(b: *std.Build, guard: *std.Build.Step.Compile, unit_test: *std.Bui
 /// `zig build arch-slice -Dslice-arch=<name>`: the arch's folder as a module of its own, rooted at its `arch.zig`, against
 /// `arch_host_stub.zig`. Zig refuses an import that leaves a module's folder, so every engine file the folder reaches
 /// other than through `arch_host` is a compile error; nothing links or runs.
-fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, build_options: *std.Build.Step.Options) void {
+fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool, build_options: *std.Build.Step.Options) void {
     const step = b.step("arch-slice", "Compile one arch's folder alone against the host stub (-Dslice-arch=<name>); nothing links or runs");
     const arch = b.option([]const u8, "slice-arch", "The architecture folder src/<name> that arch-slice builds") orelse {
         step.dependOn(&b.addFail("arch-slice needs -Dslice-arch=<name>, the folder under src/ that holds an arch.zig").step);
@@ -1847,20 +2139,24 @@ fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         step.dependOn(&b.addFail(b.fmt("-Dslice-arch={s}: {s} does not exist", .{ arch, root })).step);
         return;
     }
+    const opts_mod = build_options.createModule();
+    opts_mod.strip = strip;
     const host = b.createModule(.{
         .root_source_file = b.path("src/arch_host_stub.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "build_options", .module = build_options.createModule() }},
+        .strip = strip,
+        .imports = &.{.{ .name = "build_options", .module = opts_mod }},
     });
     addMlxLib(b, host);
-    const exl3 = addExl3Module(b, host, target, optimize);
+    const exl3 = addExl3Module(b, host, target, optimize, strip);
     const folder = b.createModule(.{
         .root_source_file = b.path(root),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .imports = &.{
-            .{ .name = "build_options", .module = build_options.createModule() },
+            .{ .name = "build_options", .module = opts_mod },
             .{ .name = "arch_host", .module = host },
             .{ .name = "sushi_exl3", .module = exl3 },
         },
@@ -1869,17 +2165,19 @@ fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         .root_source_file = b.path("src/arch/slice_check.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .imports = &.{.{ .name = "arch_slice", .module = folder }},
     });
     step.dependOn(&b.addTest(.{ .name = b.fmt("arch-slice-{s}", .{arch}), .root_module = check, .emit_object = true }).step);
 }
 
 /// The encoder behind `sushi convert exl3`, also tested alone as `test-encoder`.
-fn addEncoderModule(b: *std.Build, host: *std.Build.Module, exl3: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+fn addEncoderModule(b: *std.Build, host: *std.Build.Module, exl3: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
     const encoder = b.createModule(.{
         .root_source_file = b.path("src/encoder/root.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .link_libc = true,
         .imports = &.{
             .{ .name = "mlx_host", .module = host },
@@ -1890,14 +2188,16 @@ fn addEncoderModule(b: *std.Build, host: *std.Build.Module, exl3: *std.Build.Mod
 }
 
 /// Zero-MLX IBVerbs C shim for direct JACCL TB5 RDMA.
-fn addTpShim(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, macos_sdk: ?[]const u8) void {
+fn addTpShim(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool, macos_sdk: ?[]const u8) void {
     const translate = b.addTranslateC(.{
         .root_source_file = b.path("src/tp/tp_c.h"),
         .target = target,
         .optimize = optimize,
     });
     translate.addIncludePath(b.path("src/tp"));
-    module.addImport("ibv_shim", translate.createModule());
+    const shim_mod = translate.createModule();
+    shim_mod.strip = strip;
+    module.addImport("ibv_shim", shim_mod);
     module.addIncludePath(b.path("src/tp"));
     module.addCSourceFile(.{ .file = b.path("src/tp/ibv_shim.c"), .flags = &.{"-O2"} });
     if (macos_sdk) |sdk| module.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
@@ -2132,31 +2432,55 @@ const required_brew_deps = [_]BrewDep{
     .{ .name = "webp", .min = .{ .major = 1, .minor = 6, .patch = 0 } },
 };
 
+/// Parses a Homebrew version token, stripping any revision suffix (e.g., "1.6.0_2" -> 1.6.0).
+fn parseBrewVersion(raw: []const u8) ?std.SemanticVersion {
+    var ver_str = std.mem.trim(u8, raw, " \n\r\t");
+    if (std.mem.indexOfScalar(u8, ver_str, '_')) |us| ver_str = ver_str[0..us];
+    return std.SemanticVersion.parse(ver_str) catch null;
+}
+
+/// Extracts the installed SemVer from a `/opt/homebrew/opt/<dep>` symlink target (e.g., `../Cellar/webp/1.6.0`).
+fn parseBrewOptLinkVersion(link_target: []const u8) ?std.SemanticVersion {
+    const trimmed = std.mem.trimEnd(u8, link_target, "/");
+    const base = std.fs.path.basename(trimmed);
+    return parseBrewVersion(base);
+}
+
 fn verifyBrewDeps(b: *std.Build) void {
     for (required_brew_deps) |dep| {
-        var code: u8 = undefined;
-        const stdout = b.runAllowFail(
-            &.{ "brew", "list", "--versions", dep.name },
-            &code,
-            .inherit,
-        ) catch {
-            std.debug.print(
-                "\n[sushi] missing Homebrew dependency '{s}' (>= {d}.{d}.{d}). Install with: brew install webp\n\n",
-                .{ dep.name, dep.min.major, dep.min.minor, dep.min.patch },
-            );
-            std.process.exit(1);
-        };
-        const trimmed = std.mem.trim(u8, stdout, " \n\r\t");
-        const space = std.mem.indexOfScalar(u8, trimmed, ' ') orelse {
-            std.debug.print("[sushi] cannot parse `brew list --versions {s}` output: {s}\n", .{ dep.name, trimmed });
-            std.process.exit(1);
-        };
-        var ver_str = trimmed[space + 1 ..];
-        // Strip Homebrew revision suffix (e.g., "0.6.0_2" -> "0.6.0").
-        if (std.mem.indexOfScalar(u8, ver_str, '_')) |us| ver_str = ver_str[0..us];
-        const have = std.SemanticVersion.parse(ver_str) catch {
-            std.debug.print("[sushi] cannot parse '{s}' version '{s}'\n", .{ dep.name, ver_str });
-            std.process.exit(1);
+        const have: std.SemanticVersion = blk: {
+            // Fast path: verify target exists (reject dangling symlinks), then resolve `/opt/homebrew/opt/<dep>` target with zero subprocesses.
+            const opt_path = b.fmt("/opt/homebrew/opt/{s}", .{dep.name});
+            var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+            if (std.Io.Dir.accessAbsolute(b.graph.io, opt_path, .{})) |_| {
+                if (std.Io.Dir.readLinkAbsolute(b.graph.io, opt_path, &link_buf)) |n| {
+                    if (parseBrewOptLinkVersion(link_buf[0..n])) |ver| break :blk ver;
+                } else |_| {}
+            } else |_| {}
+
+            // Fallback when Homebrew uses a non-default prefix or non-symlink layout.
+            var code: u8 = undefined;
+            const stdout = b.runAllowFail(
+                &.{ "brew", "list", "--versions", dep.name },
+                &code,
+                .inherit,
+            ) catch {
+                std.debug.print(
+                    "\n[sushi] missing Homebrew dependency '{s}' (>= {d}.{d}.{d}). Install with: brew install webp\n\n",
+                    .{ dep.name, dep.min.major, dep.min.minor, dep.min.patch },
+                );
+                std.process.exit(1);
+            };
+            const trimmed = std.mem.trim(u8, stdout, " \n\r\t");
+            const space = std.mem.indexOfScalar(u8, trimmed, ' ') orelse {
+                std.debug.print("[sushi] cannot parse `brew list --versions {s}` output: {s}\n", .{ dep.name, trimmed });
+                std.process.exit(1);
+            };
+            const ver_str = trimmed[space + 1 ..];
+            break :blk parseBrewVersion(ver_str) orelse {
+                std.debug.print("[sushi] cannot parse '{s}' version '{s}'\n", .{ dep.name, ver_str });
+                std.process.exit(1);
+            };
         };
         if (have.order(dep.min) == .lt) {
             std.debug.print(
@@ -2261,13 +2585,75 @@ test "split steps claim listed files while .rest claims the rest, and -Dtest-ste
     try std.testing.expect(!skipped_host.isSelected("test-host", none));
     try std.testing.expect(skipped_host.isSelected("test-qwen", none));
     const only_qwen: TestRuns = .{ .b = undefined, .log = null, .fixture_cut = false, .skip = &.{}, .only = &.{"test-qwen"} };
-    try std.testing.expect(!only_qwen.isSelected("test-host", none));
-    try std.testing.expect(only_qwen.isSelected("test-qwen", none));
+    try std.testing.expect(!only_qwen.isSelected("test-host-text", .{ "test-host", null, null }));
+    try std.testing.expect(only_qwen.isSelected("test-qwen-core", .{ null, "test-qwen", null }));
+    const skipped_host_group: TestRuns = .{ .b = undefined, .log = null, .fixture_cut = false, .skip = &.{"test-host"}, .only = &.{} };
+    try std.testing.expect(!skipped_host_group.isSelected("test-host-text", .{ "test-host", null, null }));
+    try std.testing.expect(!skipped_host_group.isSelected("test-host-bills", .{ "test-host", null, null }));
+    try std.testing.expect(skipped_host_group.isSelected("test-qwen-core", .{ null, "test-qwen", null }));
+}
+
+test "resolveStrip defaults to true for ReleaseFast/ReleaseSmall and honors explicit override" {
+    try std.testing.expect(resolveStrip(null, .ReleaseFast));
+    try std.testing.expect(resolveStrip(null, .ReleaseSmall));
+    try std.testing.expect(!resolveStrip(null, .Debug));
+    try std.testing.expect(!resolveStrip(null, .ReleaseSafe));
+    try std.testing.expect(!resolveStrip(false, .ReleaseFast));
+    try std.testing.expect(resolveStrip(true, .Debug));
+    try std.testing.expect(resolveStrip(true, .ReleaseSafe));
+}
+
+test "domainScopedArch scopes arch-owned domains only when global -Darchs is unset" {
+    try std.testing.expectEqualStrings("dsv41", domainScopedArch(&.{}, "dsv41").?);
+    try std.testing.expect(domainScopedArch(&.{}, null) == null);
+    try std.testing.expect(domainScopedArch(&.{"qwen4"}, "dsv41") == null);
+    try std.testing.expect(domainScopedArch(&.{ "qwen4", "dsv41" }, "dsv41") == null);
+    for (test_domains) |d| {
+        const expected: ?[]const u8 = if (std.mem.eql(u8, d.name, "deepseek"))
+            "dsv41"
+        else if (std.mem.eql(u8, d.name, "qwen"))
+            "qwen4"
+        else if (std.mem.eql(u8, d.name, "glm"))
+            "glm5"
+        else if (std.mem.eql(u8, d.name, "mimo"))
+            "mimo2"
+        else if (std.mem.eql(u8, d.name, "hy4"))
+            "hy4flash"
+        else if (std.mem.eql(u8, d.name, "step5"))
+            "step5"
+        else
+            null;
+        if (expected) |want| {
+            try std.testing.expectEqualStrings(want, d.scoped_arch.?);
+        } else {
+            try std.testing.expect(d.scoped_arch == null);
+        }
+    }
+}
+
+test "foreignNeedArch rejects cross-arch needArchs calls in scoped domains while ignoring comments" {
+    try std.testing.expect(foreignNeedArch("try test_note.needArchs(&.{\"dsv41\"});\n", "dsv41") == null);
+    try std.testing.expect(foreignNeedArch("// try test_note.needArchs(&.{\"qwen4\"});\n", "dsv41") == null);
+    try std.testing.expectEqualStrings("qwen4", foreignNeedArch("try test_note.needArchs(&.{\"qwen4\"});\n", "dsv41").?);
+    try std.testing.expectEqualStrings("glm5", foreignNeedArch("try test_note.needArchs(&.{ \"qwen4\", \"glm5\" });\n", "qwen4").?);
+}
+
+test "parseBrewOptLinkVersion parses Homebrew Cellar symlink targets and revision suffixes" {
+    const v1 = parseBrewOptLinkVersion("../Cellar/webp/1.6.0").?;
+    try std.testing.expectEqual(@as(usize, 1), v1.major);
+    try std.testing.expectEqual(@as(usize, 6), v1.minor);
+    try std.testing.expectEqual(@as(usize, 0), v1.patch);
+    const v2 = parseBrewOptLinkVersion("../Cellar/webp/1.6.2_3/").?;
+    try std.testing.expectEqual(@as(usize, 1), v2.major);
+    try std.testing.expectEqual(@as(usize, 6), v2.minor);
+    try std.testing.expectEqual(@as(usize, 2), v2.patch);
+    try std.testing.expect(parseBrewOptLinkVersion("../Cellar/webp/HEAD-abc123") == null);
+    try std.testing.expect(parseBrewVersion("not-a-version") == null);
 }
 
 test "wave-1 long-pole steps fit within the 72 GiB M5 Max budget with -Dfixture-cut=true" {
-    // `test-host` is ungated so `zig build test-host` never triggers `lint_step`; count its RSS in wave 1.
-    var wave1_gib: u64 = host_run_gib;
+    // Host buckets are ungated so `zig build test-host` never triggers `lint_step`; count their RSS in wave 1.
+    var wave1_gib: u64 = host_buckets.len * host_run_gib;
     var wave1_count: usize = 0;
     for (test_domains) |d| {
         if (d.steps.len == 0) {
@@ -2281,6 +2667,16 @@ test "wave-1 long-pole steps fit within the 72 GiB M5 Max budget with -Dfixture-
                 wave1_gib += if (holds_cut) cut_run_gib else (s.run_gib orelse d.run_gib);
                 wave1_count += 1;
             }
+        }
+    }
+    for (alone_tests) |t| {
+        const domain = test_domains[domainOf(t.file).?];
+        const holds_cut = t.holds_cut orelse domain.cut;
+        const w = t.weight orelse if (holds_cut) @as(u16, 12) else @as(u16, 1);
+        if (w >= long_pole_min_weight) {
+            const gib_req = if (holds_cut) cut_run_gib else (t.run_gib orelse alone_run_gib);
+            wave1_gib += gib_req;
+            wave1_count += 1;
         }
     }
     for (exl3_test_bins) |a| {
