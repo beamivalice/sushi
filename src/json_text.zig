@@ -1,9 +1,13 @@
-//! A text value as a JSON string, for the response bodies that splice a name the server did not write
-//! (a model folder, an error name, a flag as typed).
+//! The single JSON string escaper and text helpers across the engine and HTTP surfaces:
+//! `{f}` formatting (`Str` / `write`), buffer-append (`appendJsonString`), unquoted
+//! escaping (`innerAlloc`), and model-output escaping (`jsonEscape` / `jsonEscapeOrEmpty`,
+//! stripping internal reply tag leads via `reply_tags.withoutLead`).
 const std = @import("std");
 const utf8_seq = @import("utf8_seq.zig");
+const reply_tags = @import("reply_tags.zig");
 
-/// `{f}` writes `s` quoted and escaped; each invalid UTF-8 byte becomes U+FFFD, as `server.jsonEscape` does.
+/// `{f}` writes `s` quoted and escaped; invalid UTF-8 sequences become U+FFFD and
+/// every control byte < 0x20 is escaped.
 pub const Str = struct {
     s: []const u8,
 
@@ -12,24 +16,42 @@ pub const Str = struct {
     }
 };
 
+/// THE single core JSON string escaper: wraps `s` in quotes, escapes `"`, `\`, `\n`, `\r`, `\t`,
+/// and all other control bytes < 0x20 as `\u00xx`, passes valid UTF-8 through verbatim, and
+/// replaces ill-formed UTF-8 subparts with U+FFFD.
 pub fn write(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
-    if (std.unicode.utf8ValidateSlice(s)) return std.json.Stringify.encodeJsonString(s, .{}, w);
     try w.writeByte('"');
     var i: usize = 0;
     while (i < s.len) {
-        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch 0;
-        if (n > 0 and i + n <= s.len and std.unicode.utf8ValidateSlice(s[i..][0..n])) {
-            try std.json.Stringify.encodeJsonStringChars(s[i..][0..n], .{}, w);
-            i += n;
-        } else {
-            try w.writeAll("\\ufffd");
-            i += 1;
+        const c = s[i];
+        if (c >= 0x80) {
+            // A strict JSON parser rejects ill-formed UTF-8 like a raw control byte.
+            const seq = utf8_seq.utf8Next(s, i);
+            try w.writeAll(if (seq.valid) s[i..seq.end] else "\u{FFFD}");
+            i = seq.end;
+            continue;
+        }
+        i += 1;
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            // Every other control char (e.g. ESC from ANSI codes in tool
+            // results) must be \u-escaped: a strict JSON parser rejects raw
+            // control bytes.
+            0...8, 0x0B, 0x0C, 0x0E...0x1F => {
+                var esc: [6]u8 = undefined;
+                const n = std.fmt.bufPrint(&esc, "\\u{x:0>4}", .{c}) catch unreachable;
+                try w.writeAll(n);
+            },
+            else => try w.writeByte(c),
         }
     }
     try w.writeByte('"');
 }
 
-/// The escaped content without its quotes, for a format string that supplies them. Caller frees.
 /// `value` as JSON text appended to `buf`: a number keeps its digits as the parser read them (`std.json.Stringify`),
 /// the one writer for a request's JSON that is read again later.
 pub fn appendValue(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), value: std.json.Value) std.mem.Allocator.Error!void {
@@ -55,6 +77,7 @@ pub fn callArguments(allocator: std.mem.Allocator, value: ?std.json.Value) std.m
     }
 }
 
+/// The escaped content without its outer quotes, for a format string that supplies them. Caller frees.
 pub fn innerAlloc(allocator: std.mem.Allocator, s: []const u8) std.mem.Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
@@ -62,40 +85,31 @@ pub fn innerAlloc(allocator: std.mem.Allocator, s: []const u8) std.mem.Allocator
     return allocator.dupe(u8, out.written()[1 .. out.written().len - 1]);
 }
 
-/// THE JSON string escaper (quoted, control bytes \u-escaped). Public so other
-/// request builders reuse it instead of hand-rolling a second one — a duplicate
-/// escaper is exactly how the control-byte class shipped twice before.
-pub fn appendJsonString(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), s: []const u8) !void {
-    try buf.append(allocator, '"');
-    var i: usize = 0;
-    while (i < s.len) {
-        const c = s[i];
-        if (c >= 0x80) {
-            // A strict JSON parser rejects ill-formed UTF-8 like a raw control byte.
-            const seq = utf8_seq.utf8Next(s, i);
-            try buf.appendSlice(allocator, if (seq.valid) s[i..seq.end] else "\u{FFFD}");
-            i = seq.end;
-            continue;
-        }
-        i += 1;
-        switch (c) {
-            '"' => try buf.appendSlice(allocator, "\\\""),
-            '\\' => try buf.appendSlice(allocator, "\\\\"),
-            '\n' => try buf.appendSlice(allocator, "\\n"),
-            '\r' => try buf.appendSlice(allocator, "\\r"),
-            '\t' => try buf.appendSlice(allocator, "\\t"),
-            // Every other control char (e.g. ESC from ANSI codes in tool
-            // results) must be \u-escaped: a strict JSON parser rejects raw
-            // control bytes.
-            0...8, 0x0B, 0x0C, 0x0E...0x1F => {
-                var esc: [6]u8 = undefined;
-                const n = std.fmt.bufPrint(&esc, "\\u{x:0>4}", .{c}) catch unreachable;
-                try buf.appendSlice(allocator, n);
-            },
-            else => try buf.append(allocator, c),
-        }
-    }
-    try buf.append(allocator, '"');
+/// Append `s` as a quoted, escaped JSON string to `buf`.
+pub fn appendJsonString(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), s: []const u8) std.mem.Allocator.Error!void {
+    var out: std.Io.Writer.Allocating = .fromArrayList(allocator, buf);
+    errdefer buf.* = out.toArrayList();
+    write(&out.writer, s) catch return error.OutOfMemory;
+    buf.* = out.toArrayList();
+}
+
+/// THE JSON string escaper for every response body. Strips any internal reply tag lead
+/// (`reply_tags.withoutLead`), sanitizes ill-formed UTF-8 (one U+FFFD per invalid sequence),
+/// and escapes quotes, backslashes, and control bytes < 0x20.
+pub fn jsonEscape(allocator: std.mem.Allocator, generated: []const u8) std.mem.Allocator.Error![]const u8 {
+    const bare = try reply_tags.withoutLead(allocator, generated);
+    defer if (bare) |b| allocator.free(b);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    write(&out.writer, bare orelse generated) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+pub const EscapedText = struct { slice: []const u8, owned: bool };
+
+pub fn jsonEscapeOrEmpty(allocator: std.mem.Allocator, text: []const u8) EscapedText {
+    const s = jsonEscape(allocator, text) catch return .{ .slice = "\"\"", .owned = false };
+    return .{ .slice = s, .owned = true };
 }
 
 const testing = std.testing;
@@ -239,4 +253,54 @@ test "appendJsonString: invalid UTF-8 becomes U+FFFD, valid multibyte is byte-ex
     buf.clearRetainingCapacity();
     try appendJsonString(allocator, &buf, "a\xe4\xb8");
     try testing.expectEqualStrings("\"a\u{FFFD}\"", buf.items);
+}
+
+test "jsonEscape basic, special, control, empty, and UTF-8 parity with appendJsonString" {
+    const allocator = testing.allocator;
+    const basic = try jsonEscape(allocator, "hello");
+    defer allocator.free(basic);
+    try testing.expectEqualStrings("\"hello\"", basic);
+
+    const special = try jsonEscape(allocator, "line1\nline2\t\"quoted\"\\back");
+    defer allocator.free(special);
+    try testing.expectEqualStrings("\"line1\\nline2\\t\\\"quoted\\\"\\\\back\"", special);
+
+    const ctrl = try jsonEscape(allocator, &[_]u8{ 0x01, 0x02 });
+    defer allocator.free(ctrl);
+    try testing.expectEqualStrings("\"\\u0001\\u0002\"", ctrl);
+
+    const empty = try jsonEscape(allocator, "");
+    defer allocator.free(empty);
+    try testing.expectEqualStrings("\"\"", empty);
+
+    const good = try jsonEscape(allocator, "héllo \u{1F600}");
+    defer allocator.free(good);
+    try testing.expectEqualStrings("\"héllo \u{1F600}\"", good);
+
+    for ([_][]const u8{
+        "near\xe8\x91\xe4\xb8\x89 in",
+        "\xff\xfe",
+        "tail\xf0\x9f",
+    }) |bad| {
+        const escaped = try jsonEscape(allocator, bad);
+        defer allocator.free(escaped);
+        try testing.expect(std.unicode.utf8ValidateSlice(escaped));
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(allocator);
+        try appendJsonString(allocator, &buf, bad);
+        try testing.expectEqualStrings(buf.items, escaped);
+    }
+}
+
+test "jsonEscapeOrEmpty: escaping an empty string is OWNED and OOM falls back to static" {
+    const a = testing.allocator;
+    const empty = jsonEscapeOrEmpty(a, "");
+    try testing.expect(empty.owned);
+    try testing.expectEqualStrings("\"\"", empty.slice);
+    a.free(empty.slice);
+
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    const oom = jsonEscapeOrEmpty(failing.allocator(), "anything");
+    try testing.expect(!oom.owned);
+    try testing.expectEqualStrings("\"\"", oom.slice);
 }

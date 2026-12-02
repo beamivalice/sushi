@@ -1,6 +1,5 @@
 const std = @import("std");
 const arch_fx = @import("arch_fixtures_test.zig");
-const request_model = @import("request_model.zig");
 const request_parse = @import("request_parse.zig");
 const request_fields = @import("request_fields.zig");
 const http = @import("http.zig");
@@ -13,7 +12,6 @@ const chat_mod = @import("chat.zig");
 const tool_calls_mod = @import("tool_calls.zig");
 const think_tags = @import("think_tags.zig");
 const rp_mod = @import("reasoning_protocol.zig");
-const expert_plan = @import("expert_plan.zig");
 const model_mod = @import("model.zig");
 const effort_mod = @import("effort.zig");
 const log = @import("log.zig");
@@ -25,104 +23,34 @@ const slot_admission = @import("slot_admission.zig");
 const vision_queue = @import("vision_queue.zig");
 const model_registry_mod = @import("model_registry.zig");
 const model_settings = @import("model_settings.zig");
-const Tokenizer = tokenizer_mod.Tokenizer;
-const LoadedModel = model_registry_mod.LoadedModel;
 const arch_media = @import("arch/media.zig");
 const media_fx = @import("request_media_fixtures_test.zig");
-const bills_policy = @import("bills_policy.zig");
-const bills_mlx = @import("bills_mlx.zig");
 const request_arm = @import("request_arm.zig");
 const request_admission = @import("request_admission.zig");
+const request_ingress = @import("request_ingress.zig");
 const generation_stream = @import("generation_stream.zig");
-const sendGenerationError = generation_stream.sendGenerationError;
-const nonStreamingViaScheduler = generation_stream.nonStreamingViaScheduler;
-const sendAnthropicIdle = generation_stream.sendAnthropicIdle;
-const contextOverflowMessage = generation_stream.contextOverflowMessage;
-const formatTimingsObject = generation_stream.formatTimingsObject;
-const formatPerfBracket = generation_stream.formatPerfBracket;
-const beatStreamKeepalive = generation_stream.beatStreamKeepalive;
 const http_conn = @import("http_conn.zig");
-const Conn = http_conn.Conn;
-const WsBridge = http_conn.WsBridge;
-const sendSseHeaders = http_conn.sendSseHeaders;
-const sendErrorResponse = http_conn.sendErrorResponse;
-const sendAnthropicError = http_conn.sendAnthropicError;
-const sendAnthropicEvent = http_conn.sendAnthropicEvent;
 const request_media = @import("request_media.zig");
-const flattenMedia = request_media.flattenMedia;
-const PreparedMedia = request_media.PreparedMedia;
-const placeRequestMedia = request_media.placeRequestMedia;
-const prepareRequestMedia = request_media.prepareRequestMedia;
-const visionPreprocFromConfig = request_media.visionPreprocFromConfig;
-const MropeData = request_media.MropeData;
-const ReadContent = request_media.ReadContent;
-const WireMessages = request_media.WireMessages;
-const WirePos = request_media.WirePos;
-const readContentParts = request_media.readContentParts;
-const test_png_blue = request_media.test_png_blue;
-const test_png_red = request_media.test_png_red;
 const request_policy = @import("request_policy.zig");
-const servedModelId = request_policy.servedModelId;
-const launchMaxTokensDefault = request_policy.launchMaxTokensDefault;
-const resolveRequestMaxTokens = request_policy.resolveRequestMaxTokens;
-const maxTokensOrigin = request_policy.maxTokensOrigin;
-const describeMaxTokens = request_policy.describeMaxTokens;
-const effortWordOnly = request_policy.effortWordOnly;
-const reasoningEffortFromWord = request_policy.reasoningEffortFromWord;
-const EffortNotice = request_policy.EffortNotice;
-const effortModelName = request_policy.effortModelName;
-const clearEffortNotice = request_policy.clearEffortNotice;
-const holdEffortNotice = request_policy.holdEffortNotice;
-const effortRefusalFor = request_policy.effortRefusalFor;
-const checkThinkingSupport = request_policy.checkThinkingSupport;
-const schemaMasksThinking = request_policy.schemaMasksThinking;
-const cachedFormatChat = request_policy.cachedFormatChat;
-const renderConfigFor = request_policy.renderConfigFor;
 const io_util = @import("io_util.zig");
-const prefill_plan = @import("prefill_plan.zig");
 const sampler = @import("sampler.zig");
-const nowMs = io_util.nowMs;
-const Stopwatch = io_util.Stopwatch;
-const nextCompletionId = io_util.nextCompletionId;
-const byteTokenizerForTests = tokenizer_mod.byteTokenizerForTests;
-const deinitTestTokenizer = tokenizer_mod.deinitTestTokenizer;
 const reply_mod = @import("reply.zig");
 const reply_stream = @import("reply_stream.zig");
 const stream_pump = @import("stream_pump.zig");
 const tool_progress = @import("tool_progress.zig");
 const tool_syntax = @import("tool_syntax.zig");
 const server_state = @import("server_state.zig");
-const MAX_TOKENS_DESC_LEN = request_parse.MAX_TOKENS_DESC_LEN;
-const TOOL_CHOICE_UNDECLARED = request_arm.TOOL_CHOICE_UNDECLARED;
-const admitMtpForCtx = request_admission.admitMtpForCtx;
-const armCallForce = request_arm.armCallForce;
-const buildOpenAIToolsJson = request_parse.buildOpenAIToolsJson;
-const checkAttentionMemory = request_admission.checkAttentionMemory;
-const countRejected = http.countRejected;
-const defaultEnableMtpForStreaming = request_admission.defaultEnableMtpForStreaming;
-const expectSurfaceForcesCall = request_arm.expectSurfaceForcesCall;
-const forceMtpFor = bills_policy.forceMtpFor;
-const getEffectiveContextLength = bills_mlx.getEffectiveContextLength;
-const contextKvHold = bills_policy.contextKvHold;
-const getTimeoutNs = request_admission.getTimeoutNs;
-const joinedTextParts = request_parse.joinedTextParts;
-const jsonEscape = http.jsonEscape;
-const mtpCapable = request_admission.mtpCapable;
-const nativeMeasuredMoeHead = request_admission.nativeMeasuredMoeHead;
-const noteMtpRefused = request_admission.noteMtpRefused;
-const parseKvQuantOverride = request_parse.parseKvQuantOverride;
-const pickStreamMode = request_admission.pickStreamMode;
-const promptOpensThink = request_arm.promptOpensThink;
-const readAllFromPair = http_conn.readAllFromPair;
-const reasoningWithinBudget = think_tags.reasoningWithinBudget;
-const requestBillsMtpHead = request_admission.requestBillsMtpHead;
-const requestCacheKey = request_parse.requestCacheKey;
-const requestSpecModes = request_admission.requestSpecModes;
-const responseBody = http.responseBody;
-const rowMaskedDrafter = request_admission.rowMaskedDrafter;
-const sendResponse = http_conn.sendResponse;
-const shouldParseToolCalls = reply_mod.shouldParseToolCalls;
-const toolCallFinishReason = reply_mod.toolCallFinishReason;
+
+const Tokenizer = tokenizer_mod.Tokenizer;
+const LoadedModel = model_registry_mod.LoadedModel;
+const Conn = http_conn.Conn;
+const WsBridge = http_conn.WsBridge;
+const MropeData = request_media.MropeData;
+const ReadContent = request_media.ReadContent;
+const WireMessages = request_media.WireMessages;
+const WirePos = request_media.WirePos;
+const EffortNotice = request_policy.EffortNotice;
+const Stopwatch = io_util.Stopwatch;
 
 /// Anthropic `output_config` — the 2026 spelling Claude Code sends: `effort`
 /// in place of the older `thinking` budget object, and `format` where this
@@ -177,7 +105,7 @@ fn readAnthropicConversation(wire: *WireMessages, system: ?std.json.Value, items
             .none => "",
             .text => |t| t,
             .parts => |parts| blk: {
-                const joined = try joinedTextParts(allocator, parts);
+                const joined = try request_parse.joinedTextParts(allocator, parts);
                 if (joined.owned) wire.texts.append(allocator, joined.text) catch |err| {
                     allocator.free(joined.text);
                     return err;
@@ -237,7 +165,7 @@ pub fn readAnthropicMessages(wire: *WireMessages, items: []const std.json.Value,
                         switch (try request_fields.contentOf(block.object.get("content"))) {
                             .none => {},
                             .text => |t| result.text = t,
-                            .parts => |result_parts| result = try readContentParts(allocator, &wire.media, &wire.texts, result_parts, .anthropic, pos, vp),
+                            .parts => |result_parts| result = try request_media.readContentParts(allocator, &wire.media, &wire.texts, result_parts, .anthropic, pos, vp),
                         }
                         if (request_parse.toolResultIsError(block.object)) try markToolError(wire, &result);
                         try wire.push(.{
@@ -249,7 +177,7 @@ pub fn readAnthropicMessages(wire: *WireMessages, items: []const std.json.Value,
                         });
                     }
 
-                    const read = try readContentParts(allocator, &wire.media, &wire.texts, parts, .anthropic, pos, vp);
+                    const read = try request_media.readContentParts(allocator, &wire.media, &wire.texts, parts, .anthropic, pos, vp);
                     if (read.text.len > 0 or read.images != null) {
                         try wire.push(.{
                             .role = "user",
@@ -340,7 +268,7 @@ pub fn readAnthropicMessages(wire: *WireMessages, items: []const std.json.Value,
                 .none => "",
                 .text => |t| t,
                 .parts => |parts| blk: {
-                    const joined = try joinedTextParts(allocator, parts);
+                    const joined = try request_parse.joinedTextParts(allocator, parts);
                     if (joined.owned) wire.texts.append(allocator, joined.text) catch |err| {
                         allocator.free(joined.text);
                         return err;
@@ -395,9 +323,9 @@ test "an undecodable image is refused naming its message and the reason" {
 
 test "readAnthropicMessages: a tool_result image is the tool message's placed media" {
     var t = try testAnthropicWire("{\"messages\":[" ++
-        "{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"" ++ test_png_red ++ "\"}},{\"type\":\"text\",\"text\":\"open it\"}]}," ++
+        "{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"" ++ request_media.test_png_red ++ "\"}},{\"type\":\"text\",\"text\":\"open it\"}]}," ++
         "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"screenshot\",\"input\":{}}]}," ++
-        "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":[{\"type\":\"text\",\"text\":\"here\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"" ++ test_png_blue ++ "\"}}]},{\"type\":\"text\",\"text\":\"describe it\"}]}" ++
+        "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":[{\"type\":\"text\",\"text\":\"here\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"" ++ request_media.test_png_blue ++ "\"}}]},{\"type\":\"text\",\"text\":\"describe it\"}]}" ++
         "]}");
     defer t.parsed.deinit();
     defer t.wire.deinit();
@@ -439,7 +367,7 @@ test "readAnthropicMessages: a tool_result flagged is_error keeps its media wher
     var t = try testAnthropicWire("{\"messages\":[" ++
         "{\"role\":\"user\",\"content\":\"look\"}," ++
         "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t3\",\"name\":\"shell\",\"input\":{}}]}," ++
-        "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t3\",\"is_error\":true,\"content\":[{\"type\":\"text\",\"text\":\"here\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"" ++ test_png_blue ++ "\"}}]}]}" ++
+        "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t3\",\"is_error\":true,\"content\":[{\"type\":\"text\",\"text\":\"here\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"" ++ request_media.test_png_blue ++ "\"}}]}]}" ++
         "]}");
     defer t.parsed.deinit();
     defer t.wire.deinit();
@@ -472,7 +400,7 @@ fn anthropicStopReason(finish_reason: []const u8, matched_stop_seq: ?[]const u8)
 fn appendAnswerText(allocator: std.mem.Allocator, content: *std.ArrayList(u8), block_count: usize, text: []const u8) !void {
     if (text.len == 0 and block_count > 0) return;
     if (block_count > 0) try content.append(allocator, ',');
-    const esc_text = try jsonEscape(allocator, text);
+    const esc_text = try json_text.jsonEscape(allocator, text);
     defer allocator.free(esc_text);
     const text_block = try std.fmt.allocPrint(allocator,
         \\{{"type":"text","text":{s}}}
@@ -491,23 +419,19 @@ pub fn handleAnthropicMessages(
     const tok = lm.tokenizer.?;
     const chat_config = lm.chat_config.?;
     const config = lm.config.?;
-    const parsed = (try parseAnthropicBody(allocator, stream, body, "/v1/messages")) orelse return;
+    const parsed = (try request_ingress.parseBodyObject(allocator, stream, body, "/v1/messages", true)) orelse return;
     defer parsed.deinit();
     const root = parsed.object;
     const spelled = try request_parse.parseSpelled(allocator, body);
     defer spelled.deinit();
 
-    const req = (try checkedMessagesBody(allocator, stream, root, "/v1/messages")) orelse return;
+    const req = (try request_ingress.checkFields(.messages, allocator, stream, root, "/v1/messages", true)) orelse return;
 
     // The Anthropic API requires max_tokens; an omitted one takes the filled budget like every surface.
     const requested_max_tokens = req.requestedMaxTokens();
-    const max_tokens: u32 = resolveRequestMaxTokens(requested_max_tokens, request_policy.filledMaxTokens(config));
-    const max_tokens_origin = maxTokensOrigin(requested_max_tokens, launchMaxTokensDefault(), config.defaultMaxTokens());
+    const max_tokens: u32 = request_policy.resolveRequestMaxTokens(requested_max_tokens, request_policy.filledMaxTokens(config));
+    const max_tokens_origin = request_policy.maxTokensOrigin(requested_max_tokens, request_policy.launchMaxTokensDefault(), config.defaultMaxTokens());
 
-    // Sampling parameters. Omitted fields resolve through CLI flags and the
-    // model's generation_config.json — Claude Code omits ALL of them, and the
-    // bare temp=1.0/top_p=1.0/no-top_k fallback sampled far outside Qwen's
-    // intended envelope (model card wants top_k=20, top_p=0.95).
     const temperature = request_policy.samplingTemperature(config, req.number("temperature"));
     const top_p = request_policy.samplingTopP(config, req.number("top_p"));
     const top_k = request_policy.samplingTopK(config, req.topK());
@@ -518,30 +442,19 @@ pub fn handleAnthropicMessages(
     try req.stops(allocator, &stop_sequences);
 
     const is_stream = req.flag("stream") orelse false;
-    const model_name_raw = req.text("model") orelse servedModelId(lm, config);
+    const model_name_raw = req.text("model") orelse request_policy.servedModelId(lm, config);
     const model_name = try json_text.innerAlloc(allocator, model_name_raw);
     defer allocator.free(model_name);
 
-    // Wave 1.A: per-request KV-quant override (Anthropic mirror).
-    const kv_quant_override = parseKvQuantOverride(root);
-
-    // Drafter: same disable rules as chat-completions parse site.
-    const lm_default_enable_drafter: bool = lm.dflash != null;
-    var enable_drafter: bool = req.flag("enable_drafter") orelse lm_default_enable_drafter;
-    if (enable_drafter and lm.dflash == null) enable_drafter = false;
-    const allow_batch_mtp = req.flag("enable_batch_mtp") orelse true;
-    var enable_mtp: bool = req.flag("enable_mtp") orelse
-        defaultEnableMtpForStreaming(lm.mtp != null, config.isMoe(), forceMtpFor(config), nativeMeasuredMoeHead(lm), model_mod.isServedArch(config.model_type), config.expert_streaming and !config.stream_mtp_head);
-    if (enable_mtp and lm.mtp == null) enable_mtp = false;
+    const kv_quant_override = request_parse.parseKvQuantOverride(root);
+    const spec_flags = request_ingress.resolveSpecFlags(config, lm, req.flag("enable_drafter"), req.flag("enable_mtp"), req.flag("enable_batch_mtp"));
 
     var prompt: AnthropicPrompt = .{ .wire = WireMessages.init(allocator) };
     defer prompt.deinit();
-    defer clearEffortNotice(stream);
+    defer request_policy.clearEffortNotice(stream);
     if (!try renderAnthropicPrompt(allocator, stream, lm, req, spelled.value.object, .messages, &prompt)) return;
-    if (expert_plan.mtpRefusal(config.expert_streaming, req.flag("enable_mtp") orelse false, lm.mtp != null)) |why| {
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", why, 400);
-        return;
-    }
+    if (!try request_ingress.checkMtpAllowed(allocator, stream, config, lm, req.flag("enable_mtp"))) return;
+
     const messages = &prompt.wire.messages;
     const tools_json = prompt.tools_json;
     const has_tools = prompt.has_tools;
@@ -560,173 +473,75 @@ pub fn handleAnthropicMessages(
     }
     const tools_len = if (tools_json) |tj| tj.len else 0;
 
-    var max_tokens_desc_buf: [MAX_TOKENS_DESC_LEN]u8 = undefined;
+    var max_tokens_desc_buf: [request_parse.MAX_TOKENS_DESC_LEN]u8 = undefined;
     var system_chars: usize = 0;
     for (messages.items) |msg| {
         if (std.mem.eql(u8, msg.role, "system")) system_chars += msg.content.len;
     }
     const req_id = request_admission.takeRequestId();
     log.info("POST /v1/messages ({d} msgs, max_tokens={s}, temp={d:.2}, top_p={d:.2}, top_k={d}, stream={}, thinking={}, sys={d}b, tools={d}b, tool_msgs={d}) req={d}\n", .{
-        messages.items.len, describeMaxTokens(&max_tokens_desc_buf, max_tokens, max_tokens_origin), temperature, top_p, top_k, is_stream, enable_thinking, system_chars, tools_len, tool_msg_count,
+        messages.items.len, request_policy.describeMaxTokens(&max_tokens_desc_buf, max_tokens, max_tokens_origin), temperature, top_p, top_k, is_stream, enable_thinking, system_chars, tools_len, tool_msg_count,
         req_id,
     });
     log.info("  > \"{s}{s}\"\n", .{ last_msg.content[0..preview_len], if (last_msg.content.len > 80) "..." else "" });
 
-    // Vision encoder: encode any images on the last user message and splice
-    // image tokens into the prompt at the model's configured image_token_id.
-    // Phase A8: per-request ownership.
-    const cache_key = requestCacheKey(root);
-    var req_media: PreparedMedia = .{};
-    defer req_media.deinit(allocator);
-    switch (try prepareRequestMedia(allocator, lm, messages.items, &prompt.ids, getEffectiveContextLength(config))) {
-        .ready => |r| req_media = r,
-        .refused => |fault| {
-            log.warn("POST /v1/messages -> {d} ({s})\n", .{ fault.code(), fault.text() });
-            try sendAnthropicError(allocator, stream, if (fault.server_error) "api_error" else "invalid_request_error", fault.text(), fault.code());
-            return;
-        },
-    }
-    const prompt_ids = prompt.ids;
-    enable_mtp = admitMtpForCtx(enable_mtp, prompt_ids.len);
-
-    // Context size enforcement
-    const effective_ctx = getEffectiveContextLength(config);
-    if (prompt_ids.len > effective_ctx) {
-        log.warn("POST /v1/messages -> 400 (prompt {d} tokens exceeds ctx_size {d})\n", .{ prompt_ids.len, effective_ctx });
-        countRejected();
-        var ovf_buf: [224]u8 = undefined;
-        try sendAnthropicError(allocator, stream, "invalid_request_error", contextOverflowMessage(&ovf_buf, prompt_ids.len, effective_ctx, contextKvHold(config)), 400);
-        return;
-    }
-
-    // Clamp max_tokens first: the memory guard bills the reserved generation headroom.
-    const effective_max_tokens = request_policy.clampMaxTokensFor(stream, max_tokens, max_tokens_origin == .client, prompt_ids.len, effective_ctx);
-
-    // Check if attention computation would exceed GPU memory.
-    const bill_head = requestBillsMtpHead(enable_drafter, enable_mtp, lm.dflash != null, mtpCapable(lm), .{});
-    if (!try checkAttentionMemory(allocator, stream, prompt_ids, effective_max_tokens, config, lm, true, kv_quant_override, prefill_plan.visionPrefillUnchunked(req_media.deferred != null), bill_head, req_media.deferred)) return;
-
-    log.info("  prompt={d} tokens, max_gen={d}, ctx={d} req={d}\n", .{ prompt_ids.len, effective_max_tokens, effective_ctx, req_id });
-
-    const none_end = try request_policy.noneEndFor(allocator, lm.handle != null, tok, chat_config, prompt.tool_choice, config.eosTokenSlice());
-    defer none_end.deinit(allocator);
-    const eos_slice = none_end.eos_ids;
-    var sampling = sampler.SamplingParams{
-        .temperature = temperature,
-        .top_p = top_p,
-        .top_k = top_k,
-        .repeat_penalty = 1.0,
-        .presence_penalty = 0.0,
-        .seed = seed,
-    };
-
-    // Grammar-constrained sampling for `output_config.format` json_schema —
-    // the chat-completions block, same lifetime rule: the SchemaConstraint
-    // must NOT be moved (the embedded Constraint holds pointers into it).
-    var sc: decode_constraints.SchemaConstraint = undefined;
-    var sc_init = false;
-    defer if (sc_init) sc.deinit();
-    if (output_cfg.schema) |sv| {
-        if (has_tools) {
-            log.info("[grammar] skipped JSON schema mask while tools are available (tool calls must remain reachable)\n", .{});
-        } else {
-            const tb = try lm.grammarTokenBytes(allocator, stream.io);
-            if (sc.initFromValue(allocator, sv, tb)) {
-                sc_init = true;
-                var deferred = false;
-                if (prompt.schema_proto_active) {
-                    sc.deferWithProtocol(&prompt.schema_proto);
-                    deferred = prompt.schema_proto.startState().phase != .json_body;
-                }
-                sc.constraint.row_masks = rowMaskedDrafter(lm);
-                sampling.constraint = &sc.constraint;
-                if (deferred) {
-                    log.info("[grammar] deferring JSON schema until the reasoning boundary (vocab={d}, mask={d}b)\n", .{ tb.bytes.len, sc.mask_buf.len });
-                } else {
-                    log.info("[grammar] enforcing JSON schema from token 0 (vocab={d}, mask={d}b)\n", .{ tb.bytes.len, sc.mask_buf.len });
-                }
-            } else |err| {
-                log.warn("[grammar] schema parse failed ({s}); falling back to prompt-only enforcement\n", .{@errorName(err)});
-            }
-        }
-    }
-
-    var think_bound = request_arm.armThinkBound(allocator, lm.handle != null, lm.chat_config, tok, prompt_ids, enable_thinking, reasoning_budget);
-    defer if (think_bound) |tb| allocator.free(tb.forced);
-    const surface_budget: i32 = if (think_bound != null) -1 else reasoning_budget;
-    if (think_bound) |*tb| sampling.think_bound = tb;
-    var call_force = if (has_tools and lm.handle != null and !continue_final)
-        armCallForce(allocator, tok, chat_config, prompt_ids, enable_thinking, prompt.tool_choice, tools_json)
-    else
-        null;
-    defer if (call_force) |*cf| cf.deinit(allocator);
-    if (call_force) |*cf| sampling.call_force = cf;
-
-    const thought: generation_stream.ThoughtResume = .{
-        .chat_config = &prompt.render_config,
+    const cache_key = request_parse.requestCacheKey(root);
+    var armed: request_ingress.ArmedRequest = .{};
+    defer armed.deinit(allocator);
+    if (!try request_ingress.admitAndArm(allocator, stream, .{
+        .route = "/v1/messages",
+        .is_anthropic = true,
+        .lm = lm,
+        .tok = tok,
+        .config = config,
+        .chat_config = chat_config,
         .messages = messages.items,
-        .tools_json = if (has_tools) tools_json else null,
-        .tool_choice_instruction = prompt.tool_choice_instruction,
-        .enable_thinking = enable_thinking,
-        .effort = prompt.effort_word,
-        .stops = stop_sequences.items,
+        .prompt_ids = &prompt.rendered.ids,
+        .max_tokens = max_tokens,
+        .client_max_tokens = max_tokens_origin == .client,
+        .sampling = .{
+            .temperature = temperature,
+            .top_p = top_p,
+            .top_k = top_k,
+            .repeat_penalty = 1.0,
+            .presence_penalty = 0.0,
+            .seed = seed,
+        },
+        .eos_slice = config.eosTokenSlice(),
+        .kv_quant_override = kv_quant_override,
+        .enable_drafter = spec_flags.enable_drafter,
+        .enable_mtp = spec_flags.enable_mtp,
+        .req_id = req_id,
+        .grammar_schema = output_cfg.schema,
+        .schema_proto = prompt.rendered.schemaProtoPtr(),
         .has_tools = has_tools,
-        .allow_parallel = prompt.allow_parallel_tools,
-        .tool_choice = if (has_tools) prompt.tool_choice else .auto,
-        .kept = generation_stream.ThoughtResume.keptFor(continue_final, req_media.chain.len > 0, sampling.constraint != null),
-    };
-    // Hand vision ownership to the sub-handler (slot takes it on submit).
-    const sub_ve = req_media.deferred;
-    req_media.deferred = null;
-    const sub_mrope = req_media.mrope;
-    req_media.mrope = .{}; // ownership transferred to the sub-handler → slot
+        .tools_json = tools_json,
+        .tool_choice = prompt.tool_choice,
+        .enable_thinking = enable_thinking,
+        .reasoning_budget = reasoning_budget,
+        .continue_final = continue_final,
+        .thought_resume = .{
+            .render_config = &prompt.render_config,
+            .tool_choice_instruction = prompt.tool_choice_instruction,
+            .effort = prompt.effort_word,
+            .stops = stop_sequences.items,
+            .allow_parallel = prompt.allow_parallel_tools,
+        },
+    }, &armed)) return;
+
+    const prompt_ids = prompt.rendered.ids;
+    const slot_media = armed.takeMediaForSlot();
     if (is_stream) {
-        handleAnthropicStreaming(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, prompt.allow_parallel_tools, enable_thinking, surface_budget, @intCast(prompt_ids.len), enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, req_media.chain, cache_key, sub_mrope, kv_quant_override, tokenize_ns, &thought, req_id) catch |err| {
+        handleAnthropicStreaming(allocator, stream, lm, tok, prompt_ids, armed.effective_max_tokens, armed.sampling, armed.eosIds(), stop_sequences.items, model_name, has_tools, tools_json, prompt.allow_parallel_tools, enable_thinking, armed.surface_budget, @intCast(prompt_ids.len), spec_flags.enable_drafter, armed.enable_mtp, spec_flags.allow_batch_mtp, slot_media.deferred, armed.media.chain, cache_key, slot_media.mrope, kv_quant_override, tokenize_ns, armed.thoughtPtr().?, req_id) catch |err| {
             log.err("  -> streaming error: {}\n", .{err});
-            sendGenerationError(allocator, stream, err, .anthropic) catch {};
+            generation_stream.sendGenerationError(allocator, stream, err, .anthropic) catch {};
         };
     } else {
-        handleAnthropicNonStreaming(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, prompt.allow_parallel_tools, enable_thinking, surface_budget, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, req_media.chain, cache_key, sub_mrope, kv_quant_override, tokenize_ns, &thought, req_id) catch |err| {
+        handleAnthropicNonStreaming(allocator, stream, lm, tok, prompt_ids, armed.effective_max_tokens, armed.sampling, armed.eosIds(), stop_sequences.items, model_name, has_tools, tools_json, prompt.allow_parallel_tools, enable_thinking, armed.surface_budget, spec_flags.enable_drafter, armed.enable_mtp, spec_flags.allow_batch_mtp, slot_media.deferred, armed.media.chain, cache_key, slot_media.mrope, kv_quant_override, tokenize_ns, armed.thoughtPtr().?, req_id) catch |err| {
             log.err("  -> {s}\n", .{@errorName(err)});
-            sendGenerationError(allocator, stream, err, .anthropic) catch {};
+            generation_stream.sendGenerationError(allocator, stream, err, .anthropic) catch {};
         };
     }
-}
-
-/// The fields of a /v1/messages body, checked (`request_fields`); null once the 400 is sent. count_tokens takes the
-/// same body and runs the same checks.
-fn checkedMessagesBody(allocator: std.mem.Allocator, stream: *Conn, root: std.json.ObjectMap, route: []const u8) !?request_fields.Checked(.messages) {
-    var fault_buf: [384]u8 = undefined;
-    return switch (request_fields.check(.messages, &fault_buf, root)) {
-        .fault => |reason| {
-            log.warn("POST {s} -> 400 ({s})\n", .{ route, reason });
-            try sendAnthropicError(allocator, stream, "invalid_request_error", reason, 400);
-            return null;
-        },
-        .ok => |c| c,
-    };
-}
-
-/// A /v1/messages body as a JSON object; null once the 400 is sent.
-fn parseAnthropicBody(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, route: []const u8) !?request_model.ParsedObject {
-    return switch (try request_model.parseBodyObject(allocator, body)) {
-        .ok => |doc| doc,
-        .duplicate_model => {
-            log.warn("POST {s} -> 400 (duplicate top-level model key)\n", .{route});
-            try sendAnthropicError(allocator, stream, "invalid_request_error", request_model.duplicate_model_message, 400);
-            return null;
-        },
-        .invalid_json => {
-            log.warn("POST {s} -> 400 (invalid JSON)\n", .{route});
-            try sendAnthropicError(allocator, stream, "invalid_request_error", "Invalid JSON in request body", 400);
-            return null;
-        },
-        .not_object => {
-            log.warn("POST {s} -> 400 (body is not a JSON object)\n", .{route});
-            try sendAnthropicError(allocator, stream, "invalid_request_error", "Request body must be a JSON object", 400);
-            return null;
-        },
-    };
 }
 
 /// What a /v1/messages body renders to, before media placement; /v1/messages and
@@ -743,9 +558,7 @@ const AnthropicPrompt = struct {
     reasoning_budget: i32 = -1,
     output_cfg: AnthropicOutputConfig = .{},
     continue_final: bool = false,
-    ids: []u32 = &.{},
-    schema_proto: rp_mod.Protocol = undefined,
-    schema_proto_active: bool = false,
+    rendered: request_ingress.RenderedPrompt = .{},
     tokenize_ns: u64 = 0,
     /// Armed on the connection when an effort word is served as another; the handler clears it.
     effort_notice: ?EffortNotice = null,
@@ -758,7 +571,7 @@ const AnthropicPrompt = struct {
         if (p.effort_notice) |n| n.deinit(a);
         if (p.tools_json) |tj| a.free(tj);
         if (p.tool_choice_instruction) |tci| a.free(tci);
-        a.free(p.ids);
+        p.rendered.deinit(a);
         p.wire.deinit();
     }
 };
@@ -786,23 +599,23 @@ fn renderAnthropicPrompt(allocator: std.mem.Allocator, stream: *Conn, lm: *Loade
 
     const root = req.root;
     const messages_val = spelled.get("messages") orelse {
-        try sendAnthropicError(allocator, stream, "invalid_request_error", "'messages' is required", 400);
+        try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", "'messages' is required", 400);
         return false;
     };
     if (messages_val != .array) {
-        try sendAnthropicError(allocator, stream, "invalid_request_error", "'messages' must be an array", 400);
+        try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", "'messages' must be an array", 400);
         return false;
     }
     const messages = &p.wire.messages;
-    try readAnthropicConversation(&p.wire, spelled.get("system"), messages_val.array.items, visionPreprocFromConfig(config));
+    try readAnthropicConversation(&p.wire, spelled.get("system"), messages_val.array.items, request_media.visionPreprocFromConfig(config));
     chat_mod.orderMessages(config.model_type, p.wire.messages.items);
     if (p.wire.media.refusal()) |fault| {
         log.warn("POST {s} -> 400 ({s})\n", .{ route.path(), fault.text() });
-        try sendAnthropicError(allocator, stream, if (fault.server_error) "api_error" else "invalid_request_error", fault.text(), fault.code());
+        try http_conn.sendAnthropicError(allocator, stream, if (fault.server_error) "api_error" else "invalid_request_error", fault.text(), fault.code());
         return false;
     }
     if (messages.items.len == 0) {
-        try sendAnthropicError(allocator, stream, "invalid_request_error", "No valid messages found in request", 400);
+        try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", "No valid messages found in request", 400);
         return false;
     }
 
@@ -810,7 +623,7 @@ fn renderAnthropicPrompt(allocator: std.mem.Allocator, stream: *Conn, lm: *Loade
         if (tools_val == .array and tools_val.array.items.len > 0) {
             p.has_tools = true;
             // Convert Anthropic tools to OpenAI format for chat template
-            p.tools_json = try buildOpenAIToolsJson(allocator, tools_val.array);
+            p.tools_json = try request_parse.buildOpenAIToolsJson(allocator, tools_val.array);
 
             // Anthropic spelling of the parallel clamp.
             if (request_parse.disableParallelToolUse(root)) p.allow_parallel_tools = false;
@@ -819,7 +632,7 @@ fn renderAnthropicPrompt(allocator: std.mem.Allocator, stream: *Conn, lm: *Loade
             p.tool_choice_instruction = try p.tool_choice.instruction(allocator);
             if (tool_calls_mod.toolChoiceNamesUndeclared(allocator, p.tool_choice, p.tools_json)) {
                 log.warn("POST {s} -> 400 (tool_choice names an undeclared tool)\n", .{route.path()});
-                try sendAnthropicError(allocator, stream, "invalid_request_error", TOOL_CHOICE_UNDECLARED, 400);
+                try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", request_arm.TOOL_CHOICE_UNDECLARED, 400);
                 return false;
             }
         }
@@ -834,14 +647,14 @@ fn renderAnthropicPrompt(allocator: std.mem.Allocator, stream: *Conn, lm: *Loade
     const output_cfg = parseAnthropicOutputConfig(root);
     p.output_cfg = output_cfg;
     if (output_cfg.schema_invalid) {
-        try sendAnthropicError(allocator, stream, "invalid_request_error", "output_config.format.schema must be a JSON object when format.type is json_schema", 400);
+        try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", "output_config.format.schema must be a JSON object when format.type is json_schema", 400);
         return false;
     }
     if (output_cfg.format_obj) |fmt| {
         if (request_parse.strictSchemaFault(allocator, .{ .obj = fmt, .path = "output_config.format", .implied_strict = true }, p.has_tools)) |why| {
             defer allocator.free(why);
             log.warn("POST {s} -> 400 (strict schema not enforceable)\n", .{route.path()});
-            try sendAnthropicError(allocator, stream, "invalid_request_error", why, 400);
+            try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", why, 400);
             return false;
         }
     }
@@ -853,21 +666,21 @@ fn renderAnthropicPrompt(allocator: std.mem.Allocator, stream: *Conn, lm: *Loade
     var effort_cfg: ?request_policy.ReasoningEffort = null;
     if (output_cfg.effort) |word| {
         const served_arms = effort_mod.servedArmsIn(&effort_snap, config.model_type);
-        const cfg = reasoningEffortFromWord(word, effortWordOnly(allocator, lm, tok), if (served_arms) |*a| a.slice() else null) catch {
-            const msg = try effortRefusalFor(allocator, lm, word, &effort_snap);
+        const cfg = request_policy.reasoningEffortFromWord(word, request_policy.effortWordOnly(allocator, lm, tok), if (served_arms) |*a| a.slice() else null) catch {
+            const msg = try request_policy.effortRefusalFor(allocator, lm, word, &effort_snap);
             defer allocator.free(msg);
-            try sendAnthropicError(allocator, stream, "invalid_request_error", msg, 400);
+            try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", msg, 400);
             return false;
         };
-        p.effort_notice = try holdEffortNotice(allocator, stream, effortModelName(lm), cfg);
+        p.effort_notice = try request_policy.holdEffortNotice(allocator, stream, request_policy.effortModelName(lm), cfg);
         effort_cfg = cfg;
     }
     // An absent `thinking` object takes the arch default; a present one decides (`request_policy.anthropicThinking`).
     const thinking = request_policy.anthropicThinking(req, effort_cfg, config, &effort_snap);
-    var enable_thinking = thinking.enable;
+    const enable_thinking = thinking.enable;
     const reasoning_budget = thinking.budget;
     const effort_word = thinking.template;
-    if (!try checkThinkingSupport(allocator, stream, lm, &effort_snap, enable_thinking, true)) return false;
+    if (!try request_policy.checkThinkingSupport(allocator, stream, lm, &effort_snap, enable_thinking, true)) return false;
 
     // `output_config.format` json_schema — the same two-layer enforcement as
     // chat-completions' `response_format`: a schema instruction in the system
@@ -911,52 +724,28 @@ fn renderAnthropicPrompt(allocator: std.mem.Allocator, stream: *Conn, lm: *Loade
     // sent as text), is refused by name as on the chat route.
     p.continue_final = chat_mod.continuationRequested(messages.items);
     var tokenize_sw = Stopwatch.init(stream.io);
-    // The `thinking` budget object carries no effort string, but
-    // `output_config.effort` does — templates that read the word (dsv4,
-    // qwen3.8) get it; requests without one still render their default.
-    const render_config = renderConfigFor(chat_config, req.templateKwarg("preserve_thinking"), model_settings.preserve_thinking_flag, config.overrides.preserve_thinking);
-    p.ids = (if (route == .messages)
-        cachedFormatChat(allocator, stream.io, lm, tok, &render_config, messages.items, effective_tools_json, p.tool_choice_instruction, enable_thinking, effort_word, p.continue_final)
-    else
-        chat_mod.formatChat(allocator, tok, messages.items, &render_config, effective_tools_json, p.tool_choice_instruction, enable_thinking, effort_word, p.continue_final)) catch |err| {
-        try sendGenerationError(allocator, stream, err, .anthropic);
+    const render_config = request_policy.renderConfigFor(chat_config, req.templateKwarg("preserve_thinking"), model_settings.preserve_thinking_flag, config.overrides.preserve_thinking);
+    request_ingress.renderPromptWithSchema(allocator, stream.io, .{
+        .lm = lm,
+        .tok = tok,
+        .chat_config = chat_config,
+        .render_config = &render_config,
+        .messages = messages.items,
+        .tools_json = effective_tools_json,
+        .tool_choice_instruction = p.tool_choice_instruction,
+        .enable_thinking = enable_thinking,
+        .effort = effort_word,
+        .continue_final = p.continue_final,
+        .use_cache = route == .messages,
+        .has_schema = output_cfg.schema != null,
+        .has_tools = p.has_tools,
+        .reasoning_budget = reasoning_budget,
+    }, &p.rendered) catch |err| {
+        try generation_stream.sendGenerationError(allocator, stream, err, .anthropic);
         return false;
     };
-    if (output_cfg.schema != null and !p.has_tools and enable_thinking and reasoning_budget < 0) {
-        p.schema_proto_active = request_arm.resolveReasoningProtocol(allocator, stream.io, lm.handle != null, lm, tok, chat_config, p.ids, &p.schema_proto, true);
-    }
-    switch (schemaMasksThinking(
-        output_cfg.schema != null,
-        p.has_tools,
-        enable_thinking,
-        reasoning_budget >= 0,
-        p.schema_proto_active,
-    )) {
-        .deferred => {},
-        .fallback_thinking_off => {
-            p.schema_proto_active = false;
-            allocator.free(p.ids);
-            p.ids = &.{};
-            enable_thinking = false;
-            p.ids = (if (route == .messages)
-                cachedFormatChat(allocator, stream.io, lm, tok, &render_config, messages.items, effective_tools_json, p.tool_choice_instruction, false, effort_word, p.continue_final)
-            else
-                chat_mod.formatChat(allocator, tok, messages.items, &render_config, effective_tools_json, p.tool_choice_instruction, false, effort_word, p.continue_final)) catch |err| {
-                try sendGenerationError(allocator, stream, err, .anthropic);
-                return false;
-            };
-            log.info("[grammar] {s}; rerendered with thinking off\n", .{if (reasoning_budget >= 0) "finite reasoning budget" else "reasoning protocol unsupported for this model/prompt"});
-        },
-        .no_mask, .token_zero => p.schema_proto_active = false,
-    }
-    if (output_cfg.schema != null and !p.has_tools and !enable_thinking and lm.handle != null) {
-        if (!request_arm.resolveReasoningProtocol(allocator, stream.io, lm.handle != null, lm, tok, chat_config, p.ids, &p.schema_proto, false)) {
-            p.schema_proto = rp_mod.Protocol.jsonOnly();
-        }
-        p.schema_proto_active = true;
-    }
     p.tokenize_ns = tokenize_sw.read();
-    p.enable_thinking = enable_thinking;
+    p.enable_thinking = p.rendered.enable_thinking;
     p.render_config = render_config;
     p.effort_word = effort_word;
     p.reasoning_budget = reasoning_budget;
@@ -966,25 +755,25 @@ fn renderAnthropicPrompt(allocator: std.mem.Allocator, stream: *Conn, lm: *Loade
 /// POST /v1/messages/count_tokens: the prompt tokens /v1/messages would prefill for the
 /// same body, media rows included, with no generation, queue or cache write.
 pub fn handleAnthropicCountTokens(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, lm: *LoadedModel) !void {
-    const parsed = (try parseAnthropicBody(allocator, stream, body, "/v1/messages/count_tokens")) orelse return;
+    const parsed = (try request_ingress.parseBodyObject(allocator, stream, body, "/v1/messages/count_tokens", true)) orelse return;
     defer parsed.deinit();
     const spelled = try request_parse.parseSpelled(allocator, body);
     defer spelled.deinit();
     var prompt: AnthropicPrompt = .{ .wire = WireMessages.init(allocator) };
     defer prompt.deinit();
-    defer clearEffortNotice(stream);
-    const req = (try checkedMessagesBody(allocator, stream, parsed.object, "/v1/messages/count_tokens")) orelse return;
+    defer request_policy.clearEffortNotice(stream);
+    const req = (try request_ingress.checkFields(.messages, allocator, stream, parsed.object, "/v1/messages/count_tokens", true)) orelse return;
     if (!try renderAnthropicPrompt(allocator, stream, lm, req, spelled.value.object, .count_tokens, &prompt)) return;
 
-    var input_tokens = prompt.ids.len;
-    var flat = try flattenMedia(allocator, prompt.wire.messages.items);
+    var input_tokens = prompt.rendered.ids.len;
+    var flat = try request_media.flattenMedia(allocator, prompt.wire.messages.items);
     defer flat.deinit(allocator);
     if (flat.images.len > 0 or flat.videos.len > 0 or flat.has_audio) {
-        var placed = switch (try placeRequestMedia(allocator, lm, prompt.wire.messages.items, flat, prompt.ids)) {
+        var placed = switch (try request_media.placeRequestMedia(allocator, lm, prompt.wire.messages.items, flat, prompt.rendered.ids)) {
             .placed => |pl| pl,
             .refused => |fault| {
                 log.warn("POST /v1/messages/count_tokens -> {d} ({s})\n", .{ fault.code(), fault.text() });
-                try sendAnthropicError(allocator, stream, if (fault.server_error) "api_error" else "invalid_request_error", fault.text(), fault.code());
+                try http_conn.sendAnthropicError(allocator, stream, if (fault.server_error) "api_error" else "invalid_request_error", fault.text(), fault.code());
                 return;
             },
         };
@@ -994,7 +783,7 @@ pub fn handleAnthropicCountTokens(allocator: std.mem.Allocator, stream: *Conn, b
     log.info("POST /v1/messages/count_tokens -> {d} tokens\n", .{input_tokens});
     const out = try std.fmt.allocPrint(allocator, "{{\"input_tokens\":{d}}}", .{input_tokens});
     defer allocator.free(out);
-    try sendResponse(stream, "200 OK", "application/json", out);
+    try http_conn.sendResponse(stream, "200 OK", "application/json", out);
 }
 
 fn handleAnthropicNonStreaming(
@@ -1042,7 +831,7 @@ fn handleAnthropicNonStreaming(
 
     // Speculative decoding dispatch — same `requestSpecModes` as
     // chat-completions (DFlash > MTP).
-    const spec = requestSpecModes(enable_drafter, enable_mtp, lm.dflash != null, mtpCapable(lm), sampling);
+    const spec = request_admission.requestSpecModes(enable_drafter, enable_mtp, lm.dflash != null, request_admission.mtpCapable(lm), sampling);
     const use_mtp = spec.use_mtp;
     const use_drafter = spec.use_drafter;
 
@@ -1054,12 +843,12 @@ fn handleAnthropicNonStreaming(
         break :blk v;
     };
     // Propagates to `handleAnthropicMessages`' one error arm, shared with the streaming twin.
-    const result = try nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media_chain, cache_key, mrope, kv_quant_override, stream, .{ .stops = stop_sequences }, thought, req_id);
+    const result = try generation_stream.nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_drafter, use_mtp, allow_batch_mtp, request_admission.getTimeoutNs(), slot_ve, media_chain, cache_key, mrope, kv_quant_override, stream, .{ .stops = stop_sequences }, thought, req_id);
     defer result.deinit(allocator);
 
     // The stop that ended the generation (Anthropic reports it as stop_reason "stop_sequence" + the echoed
     // `stop_sequence` field), the text it leaves and the calls in it (`reply.settle`).
-    const opens_think = promptOpensThink(allocator, tok, prompt_ids);
+    const opens_think = request_arm.promptOpensThink(allocator, tok, prompt_ids);
     const reading = generation_stream.replyReading(tok, sampling);
     const settled = try reply_mod.settle(allocator, generation_stream.generatedOf(&result), .{
         .reading = reading,
@@ -1098,10 +887,10 @@ fn handleAnthropicNonStreaming(
         // Reasoning is never fed back to the parser, so it is cut here.
         const split_reasoning = think_split.reasoningWithoutMarkup(reading);
         if (split_reasoning) |reasoning| {
-            const capped = try reasoningWithinBudget(allocator, tok, reasoning, reasoning_budget);
+            const capped = try think_tags.reasoningWithinBudget(allocator, tok, reasoning, reasoning_budget);
             defer if (capped.owned) allocator.free(capped.text);
             if (capped.text.len > 0) {
-                const esc_r = try jsonEscape(allocator, capped.text);
+                const esc_r = try json_text.jsonEscape(allocator, capped.text);
                 defer allocator.free(esc_r);
                 const thinking_block = try std.fmt.allocPrint(allocator,
                     \\{{"type":"thinking","thinking":{s},"signature":"sushi-local"}}
@@ -1115,16 +904,16 @@ fn handleAnthropicNonStreaming(
     }
 
     // Check for tool calls
-    if (has_tools and shouldParseToolCalls(result.finish_details)) {
+    if (has_tools and reply_mod.shouldParseToolCalls(result.finish_details)) {
         if (settled.reply) |tool_reply| {
             var tu_perf_buf: [160]u8 = undefined;
-            const tu_perf = formatPerfBracket(&tu_perf_buf, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns);
+            const tu_perf = generation_stream.formatPerfBracket(&tu_perf_buf, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns);
             log.info("  <- {d}+{d} tokens ({d}ms) [{s}] [tool_use: {d}] req={d}\n", .{
                 result.prompt_tokens, result.completion_tokens, elapsed_ms, tu_perf, tool_reply.calls.len,
                 req_id,
             });
             try appendToolReplyBlocks(stream.io, allocator, &content, &block_count, tool_reply);
-            finish_reason = toolCallFinishReason(finish_reason);
+            finish_reason = reply_mod.toolCallFinishReason(finish_reason);
         } else {
             // No tool calls — emit text block. Nothing parsed, so any tool
             // markup still in here is unparsed wreckage: cut it at emission.
@@ -1139,10 +928,10 @@ fn handleAnthropicNonStreaming(
     const stop_reason = anthropicStopReason(finish_reason, matched_stop_seq);
     // Echo the matched sequence exactly when the reason is "stop_sequence".
     const echo_stop_seq = std.mem.eql(u8, stop_reason, "stop_sequence");
-    const stop_seq_json: []const u8 = if (echo_stop_seq) try jsonEscape(allocator, matched_stop_seq.?) else "null";
+    const stop_seq_json: []const u8 = if (echo_stop_seq) try json_text.jsonEscape(allocator, matched_stop_seq.?) else "null";
     defer if (echo_stop_seq) allocator.free(stop_seq_json);
     var perf_buf: [160]u8 = undefined;
-    const perf = formatPerfBracket(&perf_buf, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns);
+    const perf = generation_stream.formatPerfBracket(&perf_buf, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns);
     log.info("  <- {d}+{d} tokens ({d}ms) [{s}] [{s}] req={d}\n", .{
         result.prompt_tokens, result.completion_tokens, elapsed_ms, perf, stop_reason,
         req_id,
@@ -1152,7 +941,7 @@ fn handleAnthropicNonStreaming(
     // an extension (mirrors what /v1/chat/completions already does) so bench
     // tooling can read tokenize_ms / prompt_ms / predicted_ms from either
     // surface without re-implementing the SSE accumulator.
-    const timings_obj = try formatTimingsObject(allocator, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns, tokenize_ns);
+    const timings_obj = try generation_stream.formatTimingsObject(allocator, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns, tokenize_ns);
     defer allocator.free(timings_obj);
     const timings_field = if (timings_obj.len > 0)
         try std.fmt.allocPrint(allocator, ",\"timings\":{s}", .{timings_obj})
@@ -1167,7 +956,7 @@ fn handleAnthropicNonStreaming(
     const response = try std.fmt.allocPrint(allocator,
         \\{{"id":"msg_{d}","type":"message","role":"assistant","content":{s},"model":"{s}","stop_reason":"{s}","stop_sequence":{s}{s},"usage":{s}{s}}}
     , .{
-        nextCompletionId(&server_state.completion_id_counter, nowMs(stream.io)),
+        io_util.nextCompletionId(&server_state.completion_id_counter, io_util.nowMs(stream.io)),
         content.items,
         model_name,
         stop_reason,
@@ -1177,21 +966,21 @@ fn handleAnthropicNonStreaming(
         timings_field,
     });
     defer allocator.free(response);
-    try sendResponse(stream, "200 OK", "application/json", response);
+    try http_conn.sendResponse(stream, "200 OK", "application/json", response);
 }
 
 /// The text block of what the model said before its calls, then one `tool_use` block per call.
 fn appendToolReplyBlocks(io: std.Io, allocator: std.mem.Allocator, content: *std.ArrayList(u8), block_count: *u32, tool_reply: reply_mod.ToolReply) !void {
     if (tool_reply.preamble.len > 0) {
         if (block_count.* > 0) try content.append(allocator, ',');
-        const esc_pre = try jsonEscape(allocator, tool_reply.preamble);
+        const esc_pre = try json_text.jsonEscape(allocator, tool_reply.preamble);
         defer allocator.free(esc_pre);
         try content.print(allocator, "{{\"type\":\"text\",\"text\":{s}}}", .{esc_pre});
         block_count.* += 1;
     }
     for (tool_reply.calls) |tc| {
         if (block_count.* > 0) try content.append(allocator, ',');
-        const esc_name = try jsonEscape(allocator, tc.name);
+        const esc_name = try json_text.jsonEscape(allocator, tc.name);
         defer allocator.free(esc_name);
         const tc_id = try io_util.callId(io, allocator, "toolu");
         defer allocator.free(tc_id);
@@ -1252,10 +1041,10 @@ fn handleAnthropicStreaming(
     // Pick speculative-decoding mode (regular / drafter / MTP). `stream_pump.run`
     // drives `reply_stream.ReplyStream` and `AnthropicSink` the same way for all
     // three modes.
-    const stream_mode = pickStreamMode(enable_drafter, enable_mtp, lm.dflash != null, mtpCapable(lm), sampling);
+    const stream_mode = request_admission.pickStreamMode(enable_drafter, enable_mtp, lm.dflash != null, request_admission.mtpCapable(lm), sampling);
     if (stream_mode == .drafter) log.info("  drafter=enabled (streaming, block_size={d}) req={d}\n", .{ lm.drafter_block_size, req_id });
     if (stream_mode == .mtp) log.info("  {s}=enabled (streaming, depth={d}) req={d}\n", .{ request_admission.headDrafterName(lm), lm.mtp_depth, req_id });
-    noteMtpRefused(enable_mtp, mtpCapable(lm), sampling);
+    request_admission.noteMtpRefused(enable_mtp, request_admission.mtpCapable(lm), sampling);
 
     // Transfer vision ownership into the slot.
     const slot_ve_anth = ve_local;
@@ -1272,7 +1061,7 @@ fn handleAnthropicStreaming(
         .sampling = sampling,
         .eos_token_ids = eos_token_ids,
         .max_tokens = max_tokens,
-        .timeout_ns = getTimeoutNs(),
+        .timeout_ns = request_admission.getTimeoutNs(),
         .enable_drafter = stream_mode == .drafter,
         .dflash = if (stream_mode == .drafter) lm.dflash else null,
         .drafter_block_size = lm.drafter_block_size,
@@ -1292,19 +1081,19 @@ fn handleAnthropicStreaming(
     defer submitted.deinit(allocator, sch);
 
     // SSE headers
-    try sendSseHeaders(stream, "anthropic.messages", SSE_ALLOW_HEADERS_ANTHROPIC);
+    try http_conn.sendSseHeaders(stream, "anthropic.messages", SSE_ALLOW_HEADERS_ANTHROPIC);
 
     // message_start
     {
         const data = try std.fmt.allocPrint(allocator,
             \\{{"type":"message_start","message":{{"id":"msg_{d}","type":"message","role":"assistant","content":[],"model":"{s}","stop_reason":null,"stop_sequence":null,"usage":{{"input_tokens":{d},"output_tokens":1}}{s}}}}}
-        , .{ nextCompletionId(&server_state.completion_id_counter, nowMs(stream.io)), model_name, prompt_token_count, stream.effort_notice_json orelse "" });
+        , .{ io_util.nextCompletionId(&server_state.completion_id_counter, io_util.nowMs(stream.io)), model_name, prompt_token_count, stream.effort_notice_json orelse "" });
         defer allocator.free(data);
-        try sendAnthropicEvent(stream, "message_start", data);
+        try http_conn.sendAnthropicEvent(stream, "message_start", data);
     }
-    try sendAnthropicEvent(stream, "ping", "{\"type\":\"ping\"}");
+    try http_conn.sendAnthropicEvent(stream, "ping", "{\"type\":\"ping\"}");
 
-    const prompt_opened_think = promptOpensThink(allocator, tok, prompt_ids);
+    const prompt_opened_think = request_arm.promptOpensThink(allocator, tok, prompt_ids);
     const reading = generation_stream.replyReading(tok, sampling);
     const constrained_proto = decode_constraints.payloadRouted(sampling.constraint);
     const dialect: ?tool_syntax.Dialect = if (has_tools) (if (lm.chat_config) |cc| try chat_mod.callDialect(allocator, cc) else null) else null;
@@ -1354,7 +1143,7 @@ fn handleAnthropicStreaming(
     const total_prompt = pr.prompt_tokens;
     const stop_reason = anthropicStopReason(finish_reason, pr.stop_matched);
     const echo_stop_seq = std.mem.eql(u8, stop_reason, "stop_sequence");
-    const stop_seq_json: []const u8 = if (echo_stop_seq) try jsonEscape(allocator, pr.stop_matched.?) else "null";
+    const stop_seq_json: []const u8 = if (echo_stop_seq) try json_text.jsonEscape(allocator, pr.stop_matched.?) else "null";
     defer if (echo_stop_seq) allocator.free(stop_seq_json);
 
     if (!pr.client_gone) {
@@ -1366,9 +1155,9 @@ fn handleAnthropicStreaming(
                 \\{{"type":"content_block_start","index":0,"content_block":{{"type":"text","text":""}}}}
             , .{});
             defer allocator.free(sd);
-            try sendAnthropicEvent(stream, "content_block_start", sd);
+            try http_conn.sendAnthropicEvent(stream, "content_block_start", sd);
             const sd2 = "{\"type\":\"content_block_stop\",\"index\":0}";
-            try sendAnthropicEvent(stream, "content_block_stop", sd2);
+            try http_conn.sendAnthropicEvent(stream, "content_block_stop", sd2);
         }
 
         // The prefix-cache hit count is only known after prefill, so message_delta
@@ -1380,13 +1169,13 @@ fn handleAnthropicStreaming(
                 \\{{"type":"message_delta","delta":{{"stop_reason":"{s}","stop_sequence":{s}{s}}},"usage":{s}}}
             , .{ stop_reason, stop_seq_json, if (stop_details.len > 0) stop_details else reply_mod.thoughtDetailsField("stop_details", pr.finish_details), usage });
             defer allocator.free(md);
-            try sendAnthropicEvent(stream, "message_delta", md);
+            try http_conn.sendAnthropicEvent(stream, "message_delta", md);
         }
-        try sendAnthropicEvent(stream, "message_stop", "{\"type\":\"message_stop\"}");
+        try http_conn.sendAnthropicEvent(stream, "message_stop", "{\"type\":\"message_stop\"}");
     }
 
     var perf_buf: [160]u8 = undefined;
-    const perf = formatPerfBracket(&perf_buf, pr.prompt_tokens, pr.cached_tokens, pr.completion_tokens, pr.prefill_ns, pr.decode_ns);
+    const perf = generation_stream.formatPerfBracket(&perf_buf, pr.prompt_tokens, pr.cached_tokens, pr.completion_tokens, pr.prefill_ns, pr.decode_ns);
     log.info("  <- {d}+{d} tokens streamed [{s}] [{s}] req={d}\n", .{
         total_prompt, pr.completion_tokens, perf, stop_reason,
         req_id,
@@ -1481,59 +1270,59 @@ fn endCutToolUse(stream: *Conn, progress: *const tool_progress.Progress, tool_bl
     log.info("  [tool-stream] the call \"{s}\" sent to the client was left unfinished; its block ends with an empty input\n", .{open.name});
     var buf: [64]u8 = undefined;
     const stop = try std.fmt.bufPrint(&buf, "{{\"type\":\"content_block_stop\",\"index\":{d}}}", .{tool_block});
-    try sendAnthropicEvent(stream, "content_block_stop", stop);
+    try http_conn.sendAnthropicEvent(stream, "content_block_stop", stop);
     block_index.* += 1;
 }
 
 fn sendToolUseStart(allocator: std.mem.Allocator, stream: *Conn, index: u32, id: []const u8, name: []const u8) !void {
-    const esc_name = try jsonEscape(allocator, name);
+    const esc_name = try json_text.jsonEscape(allocator, name);
     defer allocator.free(esc_name);
     const start = try std.fmt.allocPrint(allocator,
         \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"tool_use","id":"{s}","name":{s},"input":{{}}}}}}
     , .{ index, id, esc_name });
     defer allocator.free(start);
-    try sendAnthropicEvent(stream, "content_block_start", start);
+    try http_conn.sendAnthropicEvent(stream, "content_block_start", start);
 }
 
 /// An `input_json_delta` carrying `json` (empty: nothing added to the input).
 fn sendInputJsonDelta(allocator: std.mem.Allocator, stream: *Conn, index: u32, json: []const u8) !void {
-    const esc = try jsonEscape(allocator, json);
+    const esc = try json_text.jsonEscape(allocator, json);
     defer allocator.free(esc);
     const delta = try std.fmt.allocPrint(allocator,
         \\{{"type":"content_block_delta","index":{d},"delta":{{"type":"input_json_delta","partial_json":"{s}"}}}}
     , .{ index, esc[1 .. esc.len - 1] });
     defer allocator.free(delta);
-    try sendAnthropicEvent(stream, "content_block_delta", delta);
+    try http_conn.sendAnthropicEvent(stream, "content_block_delta", delta);
 }
 
 fn sendBlockStop(allocator: std.mem.Allocator, stream: *Conn, index: u32) !void {
     const stop = try std.fmt.allocPrint(allocator, "{{\"type\":\"content_block_stop\",\"index\":{d}}}", .{index});
     defer allocator.free(stop);
-    try sendAnthropicEvent(stream, "content_block_stop", stop);
+    try http_conn.sendAnthropicEvent(stream, "content_block_stop", stop);
 }
 
 /// Emit a text_delta event for Anthropic streaming.
 fn emitAnthropicTextDelta(allocator: std.mem.Allocator, stream: *Conn, index: u32, text: []const u8) !void {
-    const esc = try jsonEscape(allocator, text);
+    const esc = try json_text.jsonEscape(allocator, text);
     defer allocator.free(esc);
     const inner = esc[1 .. esc.len - 1];
     const data = try std.fmt.allocPrint(allocator,
         \\{{"type":"content_block_delta","index":{d},"delta":{{"type":"text_delta","text":"{s}"}}}}
     , .{ index, inner });
     defer allocator.free(data);
-    try sendAnthropicEvent(stream, "content_block_delta", data);
+    try http_conn.sendAnthropicEvent(stream, "content_block_delta", data);
 }
 
 /// Emit a thinking_delta event for Anthropic streaming.
 fn emitAnthropicThinkingDelta(allocator: std.mem.Allocator, stream: *Conn, index: u32, thinking: []const u8) !void {
-    const esc = try jsonEscape(allocator, thinking);
+    const esc = try json_text.jsonEscape(allocator, thinking);
     defer allocator.free(esc);
     const inner = esc[1 .. esc.len - 1];
     const data = try std.fmt.allocPrint(allocator,
         \\{{"type":"content_block_delta","index":{d},"delta":{{"type":"thinking_delta","thinking":"{s}"}}}}
     , .{ index, inner });
     defer allocator.free(data);
-    try sendAnthropicEvent(stream, "content_block_delta", data);
+    try http_conn.sendAnthropicEvent(stream, "content_block_delta", data);
 }
 
 /// A streamed thinking block opens at its first delta, so a thought that
@@ -1550,7 +1339,7 @@ fn openAnthropicThinkingBlock(allocator: std.mem.Allocator, stream: *Conn, block
         \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"thinking","thinking":"","signature":""}}}}
     , .{block_index});
     defer allocator.free(sd);
-    try sendAnthropicEvent(stream, "content_block_start", sd);
+    try http_conn.sendAnthropicEvent(stream, "content_block_start", sd);
 }
 
 fn closeAnthropicThinkingBlock(allocator: std.mem.Allocator, stream: *Conn, index: u32) !void {
@@ -1558,10 +1347,10 @@ fn closeAnthropicThinkingBlock(allocator: std.mem.Allocator, stream: *Conn, inde
         \\{{"type":"content_block_delta","index":{d},"delta":{{"type":"signature_delta","signature":"sushi-local"}}}}
     , .{index});
     defer allocator.free(sig);
-    try sendAnthropicEvent(stream, "content_block_delta", sig);
+    try http_conn.sendAnthropicEvent(stream, "content_block_delta", sig);
     const stop = try std.fmt.allocPrint(allocator, "{{\"type\":\"content_block_stop\",\"index\":{d}}}", .{index});
     defer allocator.free(stop);
-    try sendAnthropicEvent(stream, "content_block_stop", stop);
+    try http_conn.sendAnthropicEvent(stream, "content_block_stop", stop);
 }
 
 /// End the open content block, so the next block starts at its own index.
@@ -1571,7 +1360,7 @@ fn closeAnthropicBlock(allocator: std.mem.Allocator, stream: *Conn, index: *u32,
     } else if (text_open.*) {
         const stop = try std.fmt.allocPrint(allocator, "{{\"type\":\"content_block_stop\",\"index\":{d}}}", .{index.*});
         defer allocator.free(stop);
-        try sendAnthropicEvent(stream, "content_block_stop", stop);
+        try http_conn.sendAnthropicEvent(stream, "content_block_stop", stop);
     } else return;
     text_open.* = false;
     thinking_open.* = false;
@@ -1585,7 +1374,7 @@ fn emitAnthropicText(allocator: std.mem.Allocator, stream: *Conn, index: u32, te
             \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"text","text":""}}}}
         , .{index});
         defer allocator.free(sd);
-        try sendAnthropicEvent(stream, "content_block_start", sd);
+        try http_conn.sendAnthropicEvent(stream, "content_block_start", sd);
         text_open.* = true;
     }
     try emitAnthropicTextDelta(allocator, stream, index, text);
@@ -1697,10 +1486,10 @@ test "anthropic messages: a forced tool_choice is committed at the answer bounda
     ;
     const parsed = try std.json.parseFromSlice(std.json.Value, a, wire, .{});
     defer parsed.deinit();
-    const tools = try buildOpenAIToolsJson(a, parsed.value.array);
+    const tools = try request_parse.buildOpenAIToolsJson(a, parsed.value.array);
     defer a.free(tools);
-    try expectSurfaceForcesCall("{\"type\":\"tool\",\"name\":\"get_time\"}", tools, "get_time");
-    try expectSurfaceForcesCall("{\"type\":\"any\"}", tools, null);
+    try request_arm.expectSurfaceForcesCall("{\"type\":\"tool\",\"name\":\"get_time\"}", tools, "get_time");
+    try request_arm.expectSurfaceForcesCall("{\"type\":\"any\"}", tools, null);
 }
 
 /// Render one turn as the surface builds it: Responses input (with `instructions`)
@@ -1769,7 +1558,7 @@ test "completion IDs stay distinct with a repeated or backwards clock" {
     const times = [_]i64{ 100, 100, 99, 200, 200, 100 };
     var ids: [times.len]i64 = undefined;
     for (times, 0..) |now_ms, i| {
-        ids[i] = nextCompletionId(&counter, now_ms);
+        ids[i] = io_util.nextCompletionId(&counter, now_ms);
         for (ids[0..i]) |previous| try std.testing.expect(previous != ids[i]);
     }
 }
@@ -1931,7 +1720,7 @@ test "Anthropic usage uses post-respell prompt_tokens so input_tokens does not c
         _ = std.c.close(sv[0]);
         t.join();
         var buf: [4096]u8 = undefined;
-        const raw = readAllFromPair(sv[1], &buf);
+        const raw = http_conn.readAllFromPair(sv[1], &buf);
         errdefer std.debug.print("anthropic wire (streaming={}):\n{s}\n", .{ streaming, raw });
         try std.testing.expect(std.mem.indexOf(u8, raw, "\"input_tokens\":1,\"output_tokens\":1,\"cache_read_input_tokens\":101") != null);
     }
@@ -1945,11 +1734,11 @@ test "an Anthropic stream waiting in the queue gets the queue comment before eac
     defer _ = std.c.close(sv[1]);
     var conn: Conn = undefined;
     Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
-    try sendAnthropicIdle(&conn, wait);
-    try sendAnthropicIdle(&conn, null);
+    try generation_stream.sendAnthropicIdle(&conn, wait);
+    try generation_stream.sendAnthropicIdle(&conn, null);
     _ = std.c.close(sv[0]);
     var buf: [4096]u8 = undefined;
-    const raw = readAllFromPair(sv[1], &buf);
+    const raw = http_conn.readAllFromPair(sv[1], &buf);
     const ping = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
     try t.expectEqualStrings(": queued behind 1 request(s); running 8000 of 32768 tokens\n\n" ++ ping ++ ping, raw);
 }
@@ -1968,7 +1757,7 @@ pub const CountTokensFixture = struct {
         f.chat_cfg = (try arch_fx.qwenChatConfig(a)) orelse return error.SkipZigTest;
         errdefer f.chat_cfg.dropCompiled();
         f.arena = .init(a);
-        f.tok = try byteTokenizerForTests(a, f.arena.allocator(), &.{ "<|im_start|>", "<|im_end|>", "<think>", "</think>" });
+        f.tok = try tokenizer_mod.byteTokenizerForTests(a, f.arena.allocator(), &.{ "<|im_start|>", "<|im_end|>", "<think>", "</think>" });
         f.lm = undefined;
         f.lm.id = "";
         f.lm.config = &f.cfg;
@@ -1984,7 +1773,7 @@ pub const CountTokensFixture = struct {
     pub fn deinit(f: *CountTokensFixture) void {
         f.chat_cfg.dropCompiled();
         f.lm.tokenize_cache.?.deinit();
-        deinitTestTokenizer(&f.tok);
+        tokenizer_mod.deinitTestTokenizer(&f.tok);
         f.arena.deinit();
     }
 
@@ -2021,14 +1810,14 @@ pub const CountTokensFixture = struct {
         const response = try f.post(body);
         defer t.allocator.free(response);
         try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 200 "));
-        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, responseBody(response), .{});
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, http.responseBody(response), .{});
         defer parsed.deinit();
         try t.expectEqual(@as(usize, 1), parsed.value.object.count());
         return parsed.value.object.get("input_tokens").?.integer;
     }
 
     /// The oracle: `body`'s prompt rendered with the tools and thinking the test names, not resolves.
-    fn rendered(f: *CountTokensFixture, body: []const u8, tools: bool, thinking: bool, effort: ?[]const u8) !i64 {
+    fn renderedOracle(f: *CountTokensFixture, body: []const u8, tools: bool, thinking: bool, effort: ?[]const u8) !i64 {
         const a = std.testing.allocator;
         const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
         defer parsed.deinit();
@@ -2036,7 +1825,7 @@ pub const CountTokensFixture = struct {
         var wire = WireMessages.init(a);
         defer wire.deinit();
         try readAnthropicConversation(&wire, root.get("system"), root.get("messages").?.array.items, .{});
-        const tools_json: ?[]const u8 = if (tools) try buildOpenAIToolsJson(a, root.get("tools").?.array) else null;
+        const tools_json: ?[]const u8 = if (tools) try request_parse.buildOpenAIToolsJson(a, root.get("tools").?.array) else null;
         defer if (tools_json) |tj| a.free(tj);
         const ids = try chat_mod.formatChat(a, &f.tok, wire.messages.items, &f.chat_cfg, tools_json, null, thinking, effort, false);
         defer a.free(ids);
@@ -2058,7 +1847,7 @@ test "count_tokens: the sample counts its /v1/messages prompt, empty tools as no
     var f: CountTokensFixture = undefined;
     try f.init();
     defer f.deinit();
-    const want = try f.rendered(count_tokens_sample, false, false, null);
+    const want = try f.renderedOracle(count_tokens_sample, false, false, null);
     try std.testing.expectEqual(want, try f.count(count_tokens_sample));
     // Routing picks the model; an unknown name reaching the default counts the same body the same.
     const renamed = try std.mem.replaceOwned(u8, std.testing.allocator, count_tokens_sample, "Qwen3.8-Flash-Next-Sushi-2bpw", "gpt-4");
@@ -2072,8 +1861,8 @@ test "count_tokens: an absent thinking field takes the model's default, as /v1/m
     defer f.deinit();
     // Qwen's own default: thinking on at medium effort.
     f.cfg.gen_enable_thinking = null;
-    const thinking = try f.rendered(count_tokens_sample, false, true, "medium");
-    try std.testing.expect(thinking != try f.rendered(count_tokens_sample, false, false, null));
+    const thinking = try f.renderedOracle(count_tokens_sample, false, true, "medium");
+    try std.testing.expect(thinking != try f.renderedOracle(count_tokens_sample, false, false, null));
     try std.testing.expectEqual(thinking, try f.count(count_tokens_sample));
 }
 
@@ -2081,12 +1870,12 @@ test "count_tokens: tools and an enabled thinking block count as /v1/messages re
     var f: CountTokensFixture = undefined;
     try f.init();
     defer f.deinit();
-    const with_tools = try f.rendered(count_tokens_tools_body, true, false, null);
-    try std.testing.expect(with_tools != try f.rendered(count_tokens_tools_body, false, false, null));
+    const with_tools = try f.renderedOracle(count_tokens_tools_body, true, false, null);
+    try std.testing.expect(with_tools != try f.renderedOracle(count_tokens_tools_body, false, false, null));
     try std.testing.expectEqual(with_tools, try f.count(count_tokens_tools_body));
 
-    const thinking = try f.rendered(count_tokens_thinking_body, false, true, null);
-    try std.testing.expect(thinking != try f.rendered(count_tokens_thinking_body, false, false, null));
+    const thinking = try f.renderedOracle(count_tokens_thinking_body, false, true, null);
+    try std.testing.expect(thinking != try f.renderedOracle(count_tokens_thinking_body, false, false, null));
     try std.testing.expectEqual(thinking, try f.count(count_tokens_thinking_body));
 }
 
@@ -2095,7 +1884,7 @@ test "count_tokens: a prompt past the context is still counted" {
     try f.init();
     defer f.deinit();
     f.cfg.pinned_context = 8;
-    const want = try f.rendered(count_tokens_sample, false, false, null);
+    const want = try f.renderedOracle(count_tokens_sample, false, false, null);
     try std.testing.expect(want > 8);
     try std.testing.expectEqual(want, try f.count(count_tokens_sample));
 }
@@ -2112,7 +1901,7 @@ test "count_tokens: the tokenize LRU is the same before and after, on a hit and 
         var wire = WireMessages.init(a);
         defer wire.deinit();
         try readAnthropicConversation(&wire, null, parsed.value.object.get("messages").?.array.items, .{});
-        const ids = try cachedFormatChat(a, std.testing.io, &f.lm, &f.tok, &f.chat_cfg, wire.messages.items, null, null, false, null, false);
+        const ids = try request_policy.cachedFormatChat(a, std.testing.io, &f.lm, &f.tok, &f.chat_cfg, wire.messages.items, null, null, false, null, false);
         a.free(ids);
     }
     const cache = &f.lm.tokenize_cache.?;
@@ -2143,7 +1932,7 @@ test "count_tokens: a malformed body is an Anthropic invalid_request_error" {
         const response = try f.post(body);
         defer t.allocator.free(response);
         try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 400 "));
-        try t.expect(std.mem.startsWith(u8, responseBody(response), "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\""));
+        try t.expect(std.mem.startsWith(u8, http.responseBody(response), "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\""));
     }
 }
 
@@ -2154,12 +1943,12 @@ test "count_tokens: a rerouted effort word counts as served and says so, as /v1/
     defer f.deinit();
     const body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"output_config\":{\"effort\":\"high\"}}";
     // qwen4_exp has no `high`: /v1/messages serves it as `xhigh`, which renders its own preamble.
-    const want = try f.rendered(body, false, true, "xhigh");
-    try t.expect(want != try f.rendered(body, false, true, null));
+    const want = try f.renderedOracle(body, false, true, "xhigh");
+    try t.expect(want != try f.renderedOracle(body, false, true, null));
     const response = try f.post(body);
     defer t.allocator.free(response);
     try t.expect(std.mem.indexOf(u8, response, "\r\nX-Sushi-Effort-Notice: ") != null);
-    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, responseBody(response), .{});
+    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, http.responseBody(response), .{});
     defer parsed.deinit();
     try t.expectEqual(want, parsed.value.object.get("input_tokens").?.integer);
     try t.expect(parsed.value.object.get("effort_notice").? == .string);
@@ -2198,13 +1987,13 @@ test "count_tokens: both routes render a body to the same prompt, schema, tools,
         var served: AnthropicPrompt = .{ .wire = WireMessages.init(t.allocator) };
         defer served.deinit();
         try t.expect(try renderAnthropicPrompt(t.allocator, &conn, &f.lm, req, spelled.value.object, .messages, &served));
-        clearEffortNotice(&conn);
+        request_policy.clearEffortNotice(&conn);
         var counted: AnthropicPrompt = .{ .wire = WireMessages.init(t.allocator) };
         defer counted.deinit();
         try t.expect(try renderAnthropicPrompt(t.allocator, &conn, &f.lm, req, spelled.value.object, .count_tokens, &counted));
-        clearEffortNotice(&conn);
-        try t.expect(served.ids.len > 0);
-        try t.expectEqualSlices(u32, served.ids, counted.ids);
+        request_policy.clearEffortNotice(&conn);
+        try t.expect(served.rendered.ids.len > 0);
+        try t.expectEqualSlices(u32, served.rendered.ids, counted.rendered.ids);
         try t.expectEqual(served.enable_thinking, counted.enable_thinking);
         try t.expectEqual(served.has_tools, counted.has_tools);
     }
@@ -2413,7 +2202,7 @@ fn anthropicCallBuffers(call_head: []const u8, tail_and_second: []const u8) !voi
         if (beat_evs.len > 0) {
             try sink.emitEvents(beat_evs);
         } else {
-            try beatStreamKeepalive(&wire.conn, .anthropic_ping);
+            try generation_stream.beatStreamKeepalive(&wire.conn, .anthropic_ping);
         }
     }
     var buf: [8192]u8 = undefined;
@@ -2442,7 +2231,7 @@ fn anthropicCallBuffers(call_head: []const u8, tail_and_second: []const u8) !voi
     try std.testing.expect(rs.tool_stream.cut() == null);
     const calls = gs.settled.?.reply.?.calls;
     try std.testing.expectEqual(@as(usize, 2), calls.len);
-    const esc_args0 = try jsonEscape(a, calls[0].arguments);
+    const esc_args0 = try json_text.jsonEscape(a, calls[0].arguments);
     defer a.free(esc_args0);
     const expected_frag = try std.fmt.allocPrint(a, "\"index\":1,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{s}\"}}", .{esc_args0[1 .. esc_args0.len - 1]});
     defer a.free(expected_frag);
@@ -2597,8 +2386,8 @@ test "anthropic SSE characterization: message_start, thinking, text, tool_use, m
     const a = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
-    var tok = try byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>" });
-    defer deinitTestTokenizer(&tok);
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
     const eos_id = tok.specialTokenId("<|im_end|>").?;
     const open_id = tok.specialTokenId("<think>").?;
     const close_id = tok.specialTokenId("</think>").?;
@@ -2748,8 +2537,8 @@ test "anthropic stream flushes unstreamed preamble before tool_use blocks (Bug #
     const a = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
-    var tok = try byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_end|>", "sure<tool_call>" });
-    defer deinitTestTokenizer(&tok);
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_end|>", "sure<tool_call>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
     const eos_id = tok.specialTokenId("<|im_end|>").?;
     const sure_call_id = tok.specialTokenId("sure<tool_call>").?;
 
@@ -2915,8 +2704,8 @@ test "anthropic stream arms may_continue and single-counts metrics across contin
 
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
-    var tok = try byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_end|>", "<think>", "</think>" });
-    defer deinitTestTokenizer(&tok);
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_end|>", "<think>", "</think>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
     const eos_id = tok.specialTokenId("<|im_end|>").?;
     const open_id = tok.specialTokenId("<think>").?;
     const close_id = tok.specialTokenId("</think>").?;
@@ -3154,7 +2943,7 @@ test "anthropic stream arms may_continue and single-counts metrics across contin
     th2.join();
 
     var buf2: [4096]u8 = undefined;
-    const raw2 = readAllFromPair(sv2[1], &buf2);
+    const raw2 = http_conn.readAllFromPair(sv2[1], &buf2);
     try std.testing.expect(drv2.saw_may_continue);
     try std.testing.expectEqual(@as(u64, 2), m.requests_success_total.load());
     try std.testing.expectEqual(@as(u64, 14), m.generation_tokens_total.load());
@@ -3169,8 +2958,8 @@ test "anthropic stream emits zero empty thinking blocks on pre-delta budget exha
     const a = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
-    var tok = try byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_end|>", "<think>", "</think>" });
-    defer deinitTestTokenizer(&tok);
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_end|>", "<think>", "</think>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
     const eos_id = tok.specialTokenId("<|im_end|>").?;
     const open_id = tok.specialTokenId("<think>").?;
     const close_id = tok.specialTokenId("</think>").?;
@@ -3295,8 +3084,8 @@ test "anthropic non-stream emits zero empty thinking blocks on budget=0" {
     const a = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
-    var tok = try byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_end|>", "<think>", "</think>" });
-    defer deinitTestTokenizer(&tok);
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_end|>", "<think>", "</think>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
     const eos_id = tok.specialTokenId("<|im_end|>").?;
     const open_id = tok.specialTokenId("<think>").?;
     const close_id = tok.specialTokenId("</think>").?;

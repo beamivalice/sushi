@@ -51,7 +51,7 @@ const reply_stream = @import("reply_stream.zig");
 const tool_reading = @import("tool_reading.zig");
 const request_fields = @import("request_fields.zig");
 const responses_mod = @import("responses.zig");
-const http = @import("http.zig");
+const json_text = @import("json_text.zig");
 
 test "format corpus: concurrent completion IDs stay distinct within one millisecond" {
     const Worker = struct {
@@ -4853,16 +4853,16 @@ test "format corpus: a think tag is a special token the model wrote, never plain
         };
         defer for (arms) |a| for (a.got) |g| allocator.free(g);
         // What a client receives is the JSON text of these bytes: it holds what the model wrote, never a tag's lead.
-        for (arms) |a| for ([_]*const fn (std.mem.Allocator, []const u8) anyerror![]const u8{ http.jsonEscape, responses_mod.jsonEscape }) |escape| {
+        for (arms) |a| {
             errdefer std.debug.print("\ncell: {s}\narm: {s}\nwant: {s} | {s}\ngot:  {s} | {s}\n", .{ c.name, a.name, c.reasoning, c.content, a.got[0], a.got[1] });
             for ([_][2][]const u8{ .{ c.reasoning, a.got[0] }, .{ c.content, a.got[1] } }) |pair| {
-                const want = try escape(allocator, pair[0]);
+                const want = try json_text.jsonEscape(allocator, pair[0]);
                 defer allocator.free(want);
-                const got = try escape(allocator, pair[1]);
+                const got = try json_text.jsonEscape(allocator, pair[1]);
                 defer allocator.free(got);
                 try testing.expectEqualStrings(want, got);
             }
-        };
+        }
     }
 }
 
@@ -4949,9 +4949,9 @@ test "format corpus: a thought keeps what it quotes of call and channel markup, 
         for (arms) |a| {
             errdefer std.debug.print("\ncell: {s}\nreading: {s}\narm: {s}\nwant: {s} | {s}\ngot:  {s} | {s}\n", .{ c.name, @tagName(reading), a.name, c.reasoning, c.content, a.got[0], a.got[1] });
             for ([_][2][]const u8{ .{ c.reasoning, a.got[0] }, .{ c.content, a.got[1] } }) |pair| {
-                const want = try http.jsonEscape(allocator, pair[0]);
+                const want = try json_text.jsonEscape(allocator, pair[0]);
                 defer allocator.free(want);
-                const got = try http.jsonEscape(allocator, pair[1]);
+                const got = try json_text.jsonEscape(allocator, pair[1]);
                 defer allocator.free(got);
                 try testing.expectEqualStrings(want, got);
             }
@@ -5010,15 +5010,15 @@ test "format corpus: a call opens only at the model's opener token: what plain p
                 if (c.argument) |arg| try testing.expect(std.mem.indexOf(u8, got.arguments, arg) != null);
             }
             const split = think_tags.splitThinkBlock(.call_token, settled.text, true, true);
-            const content = try http.jsonEscape(allocator, if (settled.reply) |r| r.preamble else split.content);
+            const content = try json_text.jsonEscape(allocator, if (settled.reply) |r| r.preamble else split.content);
             defer allocator.free(content);
-            const want_content = try http.jsonEscape(allocator, c.content);
+            const want_content = try json_text.jsonEscape(allocator, c.content);
             defer allocator.free(want_content);
             try testing.expectEqualStrings(want_content, content);
             if (c.reasoning) |want| {
-                const got = try http.jsonEscape(allocator, split.reasoning_content orelse "");
+                const got = try json_text.jsonEscape(allocator, split.reasoning_content orelse "");
                 defer allocator.free(got);
-                const want_json = try http.jsonEscape(allocator, want);
+                const want_json = try json_text.jsonEscape(allocator, want);
                 defer allocator.free(want_json);
                 try testing.expectEqualStrings(want_json, got);
             }
@@ -5204,11 +5204,11 @@ test "format corpus: the lead of a think tag reaches no call and no stop-cut tai
     defer settled.deinit(allocator);
     const split = think_tags.splitThinkBlock(.token, settled.text, true, true);
     for ([_][]const u8{ split.reasoning_content orelse "", split.content }) |text| {
-        const sent = try http.jsonEscape(allocator, text);
+        const sent = try json_text.jsonEscape(allocator, text);
         defer allocator.free(sent);
         try testing.expect(std.mem.indexOf(u8, sent, "\u{fdd1}") == null);
     }
-    const reasoning = try http.jsonEscape(allocator, split.reasoning_content orelse "");
+    const reasoning = try json_text.jsonEscape(allocator, split.reasoning_content orelse "");
     defer allocator.free(reasoning);
     try testing.expectEqualStrings("\"reasoning\"", reasoning);
 }

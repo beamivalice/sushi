@@ -1,0 +1,234 @@
+//! Single source of truth for every HTTP route served by `sushi serve`: path matching
+//! (exact before prefix), allowed HTTP methods (`Allow` header / 405), auth exemption,
+//! cross-origin guard policy, and text-generation / status / tokenize classification.
+//!
+//! Strictly MLX-free host-tier leaf (`src/tests_host.zig`).
+const std = @import("std");
+
+pub const RouteId = enum {
+    chat_page,
+    health,
+    metrics,
+    metrics_json,
+    metrics_enable,
+    props,
+    tokenize,
+    detokenize,
+    chat_completions,
+    completions,
+    messages,
+    messages_count_tokens,
+    responses,
+    responses_compact,
+    responses_item,
+    models,
+    models_load_preview,
+    models_rescan,
+    models_item,
+    load_model,
+    unload_model,
+    settings,
+    prefix_cache,
+    prefix_cache_clear,
+    downloads,
+    downloads_cancel,
+    slots_cancel,
+    tools,
+    update,
+};
+
+pub const MatchKind = enum { exact, prefix };
+
+pub const CrossOriginGuard = enum { none, always, ws_upgrade };
+
+pub const Spec = struct {
+    id: RouteId,
+    pattern: []const u8,
+    match: MatchKind = .exact,
+    allow: []const u8,
+    auth_exempt_get: bool = false,
+    cross_origin: CrossOriginGuard = .none,
+    text_gen_post: bool = false,
+    text_gen_get: bool = false,
+    status_get: bool = false,
+    tokenize_post: bool = false,
+
+    pub fn isTextGen(self: Spec, method: []const u8) bool {
+        if (std.mem.eql(u8, method, "POST")) return self.text_gen_post;
+        if (std.mem.eql(u8, method, "GET")) return self.text_gen_get;
+        return false;
+    }
+
+    pub fn isStatus(self: Spec, method: []const u8) bool {
+        return self.status_get and std.mem.eql(u8, method, "GET");
+    }
+
+    pub fn isTokenizePost(self: Spec, method: []const u8) bool {
+        return self.tokenize_post and std.mem.eql(u8, method, "POST");
+    }
+};
+
+/// Every HTTP endpoint `server.handleConnection` dispatches.
+/// Exact routes are declared ahead of prefix routes so literal sub-paths
+/// (`/v1/models/load-preview`, `/v1/models/rescan`, `/v1/responses/compact`)
+/// always resolve ahead of `/v1/models/{id}` and `/v1/responses/{id}`.
+pub const table = [_]Spec{
+    // Web UI chat pages (open without API key on GET/HEAD).
+    .{ .id = .chat_page, .pattern = "/", .allow = "GET, HEAD", .auth_exempt_get = true },
+    .{ .id = .chat_page, .pattern = "/chat", .allow = "GET, HEAD", .auth_exempt_get = true },
+    .{ .id = .chat_page, .pattern = "/dashboard", .allow = "GET, HEAD", .auth_exempt_get = true },
+    .{ .id = .chat_page, .pattern = "/downloads", .allow = "GET, HEAD", .auth_exempt_get = true },
+    .{ .id = .chat_page, .pattern = "/models", .allow = "GET, HEAD", .auth_exempt_get = true },
+    .{ .id = .chat_page, .pattern = "/settings", .allow = "GET, HEAD", .auth_exempt_get = true },
+
+    // Health, metrics, props, tokenizer endpoints.
+    .{ .id = .health, .pattern = "/health", .allow = "GET, HEAD", .auth_exempt_get = true },
+    .{ .id = .metrics, .pattern = "/metrics", .allow = "GET, HEAD" },
+    .{ .id = .metrics_json, .pattern = "/metrics.json", .allow = "GET, HEAD" },
+    .{ .id = .metrics_enable, .pattern = "/metrics/enable", .allow = "POST", .cross_origin = .always },
+    .{ .id = .props, .pattern = "/props", .allow = "GET, HEAD", .status_get = true },
+    .{ .id = .tokenize, .pattern = "/tokenize", .allow = "POST", .tokenize_post = true },
+    .{ .id = .detokenize, .pattern = "/detokenize", .allow = "POST", .tokenize_post = true },
+
+    // Generative inference APIs.
+    .{ .id = .chat_completions, .pattern = "/v1/chat/completions", .allow = "POST", .text_gen_post = true },
+    .{ .id = .completions, .pattern = "/v1/completions", .allow = "POST", .text_gen_post = true },
+    .{ .id = .messages, .pattern = "/v1/messages", .allow = "POST", .text_gen_post = true },
+    .{ .id = .messages_count_tokens, .pattern = "/v1/messages/count_tokens", .allow = "POST", .text_gen_post = true },
+    .{ .id = .responses, .pattern = "/v1/responses", .allow = "GET, POST", .cross_origin = .ws_upgrade, .text_gen_post = true, .text_gen_get = true },
+    .{ .id = .responses_compact, .pattern = "/v1/responses/compact", .allow = "POST" },
+
+    // Model discovery, residency, settings, cache, downloads, tools, updates.
+    .{ .id = .models, .pattern = "/v1/models", .allow = "GET, HEAD" },
+    .{ .id = .models_load_preview, .pattern = "/v1/models/load-preview", .allow = "GET, HEAD" },
+    .{ .id = .models_rescan, .pattern = "/v1/models/rescan", .allow = "POST", .cross_origin = .always },
+    .{ .id = .load_model, .pattern = "/v1/load-model", .allow = "POST", .cross_origin = .always },
+    .{ .id = .unload_model, .pattern = "/v1/unload-model", .allow = "POST", .cross_origin = .always },
+    .{ .id = .settings, .pattern = "/v1/settings", .allow = "GET, HEAD, POST", .cross_origin = .always },
+    .{ .id = .prefix_cache, .pattern = "/v1/prefix-cache", .allow = "GET, HEAD", .cross_origin = .always },
+    .{ .id = .prefix_cache_clear, .pattern = "/v1/prefix-cache/clear", .allow = "POST", .cross_origin = .always },
+    .{ .id = .downloads, .pattern = "/v1/downloads", .allow = "GET, HEAD, POST", .cross_origin = .always },
+    .{ .id = .downloads_cancel, .pattern = "/v1/downloads/cancel", .allow = "POST", .cross_origin = .always },
+    .{ .id = .slots_cancel, .pattern = "/v1/slots/cancel", .allow = "POST", .cross_origin = .always },
+    .{ .id = .tools, .pattern = "/v1/tools", .allow = "POST" },
+    .{ .id = .update, .pattern = "/v1/update", .allow = "POST" },
+
+    // Prefix routes (`/v1/responses/{id}`, `/v1/models/{id}`).
+    .{ .id = .responses_item, .pattern = "/v1/responses/", .match = .prefix, .allow = "GET, HEAD, DELETE" },
+    .{ .id = .models_item, .pattern = "/v1/models/", .match = .prefix, .allow = "GET, HEAD" },
+};
+
+/// Resolve `path` (query string already stripped) against the route table, checking exact
+/// paths ahead of prefix paths.
+pub fn find(path: []const u8) ?Spec {
+    for (table) |r| {
+        if (r.match == .exact and std.mem.eql(u8, path, r.pattern)) return r;
+    }
+    for (table) |r| {
+        if (r.match == .prefix and std.mem.startsWith(u8, path, r.pattern)) return r;
+    }
+    return null;
+}
+
+/// The methods a known path answers (the `Allow` header of its 405), or null for an unknown path.
+pub fn allowedMethods(path: []const u8) ?[]const u8 {
+    return if (find(path)) |r| r.allow else null;
+}
+
+/// Whether `method` is one of the comma-separated `allow` list.
+pub fn methodAllowed(allow: []const u8, method: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, allow, ", ");
+    while (it.next()) |m| if (std.mem.eql(u8, m, method)) return true;
+    return false;
+}
+
+/// Is `path` an endpoint this server serves at all (any method)?
+pub fn routeExists(path: []const u8) bool {
+    return find(path) != null;
+}
+
+/// Cross-origin policy for `path` (`.none` for unknown paths).
+pub fn crossOriginGuard(path: []const u8) CrossOriginGuard {
+    return if (find(path)) |r| r.cross_origin else .none;
+}
+
+/// True for a read-only route that reports on a model without stamping it as used (`GET /props`).
+pub fn isStatusRoute(method: []const u8, path: []const u8) bool {
+    return if (find(path)) |r| r.isStatus(method) else false;
+}
+
+/// True for routes guarded by text-generation model checks before cold load.
+pub fn isTextGenRoute(method: []const u8, path: []const u8) bool {
+    return if (find(path)) |r| r.isTextGen(method) else false;
+}
+
+// ── Tests (MLX-free, host tier) ──
+
+const testing = std.testing;
+
+test "http_routes: table covers every RouteId, has unique patterns, and orders exact before prefix" {
+    var seen_prefix = false;
+    for (table, 0..) |r, i| {
+        if (r.match == .prefix) {
+            seen_prefix = true;
+        } else {
+            try testing.expect(!seen_prefix);
+        }
+        try testing.expect(r.allow.len > 0);
+        for (table[i + 1 ..]) |other| {
+            try testing.expect(!std.mem.eql(u8, r.pattern, other.pattern));
+        }
+        if (r.match == .exact) {
+            const matched = find(r.pattern) orelse return error.RouteNotFound;
+            try testing.expectEqual(r.id, matched.id);
+            try testing.expectEqualStrings(r.allow, allowedMethods(r.pattern).?);
+        }
+    }
+    for (std.enums.values(RouteId)) |target| {
+        var present = false;
+        for (table) |r| if (r.id == target) {
+            present = true;
+            break;
+        };
+        try testing.expect(present);
+    }
+}
+
+test "http_routes: exact sub-routes win over prefix routes and unknown paths return null" {
+    try testing.expectEqual(RouteId.models_load_preview, find("/v1/models/load-preview").?.id);
+    try testing.expectEqual(RouteId.models_rescan, find("/v1/models/rescan").?.id);
+    try testing.expectEqual(RouteId.models_item, find("/v1/models/some-model").?.id);
+    try testing.expectEqual(RouteId.responses_compact, find("/v1/responses/compact").?.id);
+    try testing.expectEqual(RouteId.responses_item, find("/v1/responses/resp_1").?.id);
+    try testing.expectEqualStrings("GET, HEAD, DELETE", allowedMethods("/v1/responses/resp_1").?);
+    try testing.expectEqualStrings("POST", allowedMethods("/v1/responses/compact").?);
+    try testing.expect(find("/nope") == null);
+    try testing.expect(!routeExists("/v1/embeddings"));
+    try testing.expect(methodAllowed("GET, HEAD", "HEAD"));
+    try testing.expect(!methodAllowed("POST", "GET"));
+}
+
+test "http_routes: text-gen, status, auth-exempt, and cross-origin classifications match contracts" {
+    try testing.expect(isTextGenRoute("POST", "/v1/chat/completions"));
+    try testing.expect(isTextGenRoute("POST", "/v1/completions"));
+    try testing.expect(isTextGenRoute("POST", "/v1/messages"));
+    try testing.expect(isTextGenRoute("POST", "/v1/messages/count_tokens"));
+    try testing.expect(isTextGenRoute("POST", "/v1/responses"));
+    try testing.expect(isTextGenRoute("GET", "/v1/responses"));
+    try testing.expect(!isTextGenRoute("GET", "/v1/models"));
+    try testing.expect(!isTextGenRoute("POST", "/v1/responses/compact"));
+
+    try testing.expect(isStatusRoute("GET", "/props"));
+    try testing.expect(!isStatusRoute("POST", "/props"));
+    try testing.expect(!isStatusRoute("GET", "/health"));
+
+    try testing.expect(find("/health").?.auth_exempt_get);
+    try testing.expect(find("/chat").?.auth_exempt_get);
+    try testing.expect(!find("/v1/models").?.auth_exempt_get);
+
+    try testing.expectEqual(CrossOriginGuard.ws_upgrade, crossOriginGuard("/v1/responses"));
+    try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/v1/load-model"));
+    try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/v1/slots/cancel"));
+    try testing.expectEqual(CrossOriginGuard.none, crossOriginGuard("/v1/chat/completions"));
+    try testing.expectEqual(CrossOriginGuard.none, crossOriginGuard("/v1/update"));
+}

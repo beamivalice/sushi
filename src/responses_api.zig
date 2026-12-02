@@ -13,7 +13,6 @@ const tool_syntax = @import("tool_syntax.zig");
 const think_tags = @import("think_tags.zig");
 const tool_calls_mod = @import("tool_calls.zig");
 const rp_mod = @import("reasoning_protocol.zig");
-const expert_plan = @import("expert_plan.zig");
 const model_mod = @import("model.zig");
 const effort_mod = @import("effort.zig");
 const log = @import("log.zig");
@@ -22,81 +21,29 @@ const prefix_cache_mod = @import("prefix_cache.zig");
 const scheduler_mod = @import("scheduler.zig");
 const model_registry_mod = @import("model_registry.zig");
 const model_settings = @import("model_settings.zig");
-const LoadedModel = model_registry_mod.LoadedModel;
 const generation_stream = @import("generation_stream.zig");
-const sendGenerationError = generation_stream.sendGenerationError;
-const nonStreamingViaScheduler = generation_stream.nonStreamingViaScheduler;
-const contextOverflowMessage = generation_stream.contextOverflowMessage;
-const formatTimingsObject = generation_stream.formatTimingsObject;
 const http_conn = @import("http_conn.zig");
-const Conn = http_conn.Conn;
-const WsBridge = http_conn.WsBridge;
-const sendSseHeaders = http_conn.sendSseHeaders;
-const sendResponsesEvent = http_conn.sendResponsesEvent;
-const sendErrorResponse = http_conn.sendErrorResponse;
-const sendResponse = http_conn.sendResponse;
 const ws_mod = @import("ws.zig");
 const bills = @import("bills.zig");
-const bills_policy = @import("bills_policy.zig");
-const bills_mlx = @import("bills_mlx.zig");
 const request_arm = @import("request_arm.zig");
 const request_admission = @import("request_admission.zig");
+const request_ingress = @import("request_ingress.zig");
 const reply_stream = @import("reply_stream.zig");
 const stream_pump = @import("stream_pump.zig");
 const request_media = @import("request_media.zig");
-const responsesMediaRefusal = request_media.responsesMediaRefusal;
-const decodeImageUrlInto = request_media.decodeImageUrlInto;
-const PreparedMedia = request_media.PreparedMedia;
-const prepareRequestMedia = request_media.prepareRequestMedia;
-const visionPreprocFromConfig = request_media.visionPreprocFromConfig;
 const request_policy = @import("request_policy.zig");
-const servedModelId = request_policy.servedModelId;
-const filledMaxTokens = request_policy.filledMaxTokens;
-const resolveRequestMaxTokens = request_policy.resolveRequestMaxTokens;
-const effortWordOnly = request_policy.effortWordOnly;
-const reasoningEffortFromWord = request_policy.reasoningEffortFromWord;
-const EffortNotice = request_policy.EffortNotice;
-const effortModelName = request_policy.effortModelName;
-const clearEffortNotice = request_policy.clearEffortNotice;
-const holdEffortNotice = request_policy.holdEffortNotice;
-const withEffortNoticeJson = request_policy.withEffortNoticeJson;
-const effortRefusalFor = request_policy.effortRefusalFor;
-const checkThinkingSupport = request_policy.checkThinkingSupport;
-const schemaMasksThinking = request_policy.schemaMasksThinking;
-const cachedFormatChat = request_policy.cachedFormatChat;
-const renderConfigFor = request_policy.renderConfigFor;
 const io_util = @import("io_util.zig");
-const prefill_plan = @import("prefill_plan.zig");
-const sampler = @import("sampler.zig");
-const nowSecs = io_util.nowSecs;
-const Stopwatch = io_util.Stopwatch;
-const testing = std.testing;
+const trunk = @import("trunk.zig");
 const reply_mod = @import("reply.zig");
 const tool_progress = @import("tool_progress.zig");
 const server_state = @import("server_state.zig");
-const SSE_ALLOW_HEADERS_DEFAULT = http.SSE_ALLOW_HEADERS_DEFAULT;
-const TOOL_CHOICE_UNDECLARED = request_arm.TOOL_CHOICE_UNDECLARED;
-const admitMtpForCtx = request_admission.admitMtpForCtx;
-const armCallForce = request_arm.armCallForce;
-const checkAttentionMemory = request_admission.checkAttentionMemory;
-const countRejected = http.countRejected;
-const defaultEnableMtpForStreaming = request_admission.defaultEnableMtpForStreaming;
-const forceMtpFor = bills_policy.forceMtpFor;
-const getEffectiveContextLength = bills_mlx.getEffectiveContextLength;
-const contextKvHold = bills_policy.contextKvHold;
-const getTimeoutNs = request_admission.getTimeoutNs;
-const jsonEscape = http.jsonEscape;
-const logHttpSseData = http.logHttpSseData;
-const nativeMeasuredMoeHead = request_admission.nativeMeasuredMoeHead;
-const noteMtpRefused = request_admission.noteMtpRefused;
-const parseKvQuantOverride = request_parse.parseKvQuantOverride;
-const pickStreamMode = request_admission.pickStreamMode;
-const promptOpensThink = request_arm.promptOpensThink;
-const requestBillsMtpHead = request_admission.requestBillsMtpHead;
-const requestCacheKey = request_parse.requestCacheKey;
-const requestSpecModes = request_admission.requestSpecModes;
-const rowMaskedDrafter = request_admission.rowMaskedDrafter;
-const shouldParseToolCalls = reply_mod.shouldParseToolCalls;
+
+const LoadedModel = model_registry_mod.LoadedModel;
+const Conn = http_conn.Conn;
+const WsBridge = http_conn.WsBridge;
+const EffortNotice = request_policy.EffortNotice;
+const Stopwatch = io_util.Stopwatch;
+const testing = std.testing;
 
 /// In-memory store for OpenAI Responses API state (`store: true` requests).
 /// Bounded LRU; lost on restart. `serve` makes it before the first connection and drops it after the last.
@@ -140,23 +87,23 @@ pub fn handleResponsesGet(allocator: std.mem.Allocator, stream: *Conn, id: []con
     const store = responseStore();
     if (store.acquire(id)) |sr| {
         defer store.release(sr);
-        try sendResponse(stream, "200 OK", "application/json", sr.body_json);
+        try http_conn.sendResponse(stream, "200 OK", "application/json", sr.body_json);
     } else {
-        try sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Response not found", 404);
+        try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Response not found", 404);
     }
 }
 
 pub fn handleResponsesDelete(allocator: std.mem.Allocator, stream: *Conn, id: []const u8) !void {
     if (responseStore().delete(id)) {
-        const esc_id = try jsonEscape(allocator, id);
+        const esc_id = try json_text.jsonEscape(allocator, id);
         defer allocator.free(esc_id);
         const body = try std.fmt.allocPrint(allocator,
             \\{{"id":{s},"object":"response","deleted":true}}
         , .{esc_id});
         defer allocator.free(body);
-        try sendResponse(stream, "200 OK", "application/json", body);
+        try http_conn.sendResponse(stream, "200 OK", "application/json", body);
     } else {
-        try sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Response not found", 404);
+        try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Response not found", 404);
     }
 }
 
@@ -250,46 +197,22 @@ pub fn handleResponsesCompact(
     stream: *Conn,
     body: []const u8,
 ) !void {
-    const parsed = switch (try request_model.parseBodyObject(allocator, body)) {
-        .ok => |doc| doc,
-        .duplicate_model => {
-            log.warn("POST /v1/responses/compact -> 400 (duplicate top-level model key)\n", .{});
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_model.duplicate_model_message, 400);
-            return;
-        },
-        .invalid_json => {
-            log.warn("POST /v1/responses/compact -> 400 (invalid JSON)\n", .{});
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON in request body", 400);
-            return;
-        },
-        .not_object => {
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
-            return;
-        },
-    };
+    const parsed = (try request_ingress.parseBodyObject(allocator, stream, body, "/v1/responses/compact", false)) orelse return;
     defer parsed.deinit();
     const root = parsed.object;
 
-    var fault_buf: [384]u8 = undefined;
-    const req = switch (request_fields.check(.compact, &fault_buf, root)) {
-        .fault => |reason| {
-            log.warn("POST /v1/responses/compact -> 400 ({s})\n", .{reason});
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
-            return;
-        },
-        .ok => |c| c,
-    };
+    const req = (try request_ingress.checkFields(.compact, allocator, stream, root, "/v1/responses/compact", false)) orelse return;
 
     // ── model (required) ──
     const model_id: []const u8 = req.text("model") orelse "";
     if (model_id.len == 0) {
-        try sendErrorResponse(allocator, stream, "422 Unprocessable Entity", "invalid_request_error", "model is required", 422);
+        try http_conn.sendErrorResponse(allocator, stream, "422 Unprocessable Entity", "invalid_request_error", "model is required", 422);
         return;
     }
 
     // ── input (required) ──
     const input_val = root.get("input") orelse {
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'input' is a required field", 400);
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'input' is a required field", 400);
         return;
     };
 
@@ -304,7 +227,7 @@ pub fn handleResponsesCompact(
     defer if (prev_held) |sr| responseStore().release(sr);
     if (prev_id) |pid| {
         prev_held = responseStore().acquire(pid) orelse {
-            try sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "previous_response_id not found", 404);
+            try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "previous_response_id not found", 404);
             return;
         };
         prev_messages = prev_held.?.history;
@@ -314,7 +237,7 @@ pub fn handleResponsesCompact(
     // Compaction drops images, so none is decoded.
     var pi = responses_mod.parseInput(allocator, input_val, instructions, prev_messages, null, .{}) catch |err| {
         log.warn("POST /v1/responses/compact -> 400 (input parse: {s})\n", .{@errorName(err)});
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Failed to parse input", 400);
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Failed to parse input", 400);
         return;
     };
     defer pi.deinit();
@@ -329,14 +252,14 @@ pub fn handleResponsesCompact(
     const item_id = try responses_mod.makeId(stream.io, allocator, "cmp");
     defer allocator.free(item_id);
 
-    const esc_resp_id = try jsonEscape(allocator, resp_id);
+    const esc_resp_id = try json_text.jsonEscape(allocator, resp_id);
     defer allocator.free(esc_resp_id);
-    const esc_item_id = try jsonEscape(allocator, item_id);
+    const esc_item_id = try json_text.jsonEscape(allocator, item_id);
     defer allocator.free(esc_item_id);
-    const esc_blob = try jsonEscape(allocator, blob);
+    const esc_blob = try json_text.jsonEscape(allocator, blob);
     defer allocator.free(esc_blob);
 
-    const created_ts = nowSecs(stream.io);
+    const created_ts = io_util.nowSecs(stream.io);
 
     const out = try std.fmt.allocPrint(allocator,
         \\{{"id":{s},"object":"response.compaction","created_at":{d},"output":[{{"type":"compaction","id":{s},"encrypted_content":{s}}}],"usage":{{"input_tokens":0,"output_tokens":0,"total_tokens":0,"input_tokens_details":{{"cached_tokens":0}},"output_tokens_details":{{"reasoning_tokens":0}}}}}}
@@ -344,7 +267,7 @@ pub fn handleResponsesCompact(
     defer allocator.free(out);
 
     log.info("POST /v1/responses/compact ({d} msgs -> {d}b blob)\n", .{ pi.messages.items.len, blob.len });
-    try sendResponse(stream, "200 OK", "application/json", out);
+    try http_conn.sendResponse(stream, "200 OK", "application/json", out);
 }
 
 /// Route entry for `/v1/responses`: gives the handler an error arm (it was the one generative
@@ -362,8 +285,771 @@ pub fn handleResponses(
         // The WS transport keeps its error: it has its own terminal frame and cleanup.
         if (stream.ws_mode != null) return err;
         log.err("  -> responses error: {s}\n", .{@errorName(err)});
-        sendGenerationError(allocator, stream, err, .{ .responses = &seq_num }) catch {};
+        generation_stream.sendGenerationError(allocator, stream, err, .{ .responses = &seq_num }) catch {};
     };
+}
+
+/// Validated `/v1/responses` request parameters, reasoning settings, and tool policy.
+/// Borrows JSON strings from `root`/`spelled`, which outlive it.
+const ResponsesRequest = struct {
+    instructions: ?[]const u8 = null,
+    prev_id: ?[]const u8 = null,
+    should_store: bool = true,
+    store_echo: bool = true,
+    is_stream: bool = false,
+    text_format: responses_mod.TextFormat = .{ .kind = "text", .schema_value = null },
+    wants_json: bool = false,
+    json_object_schema_holder: ?std.json.Parsed(std.json.Value) = null,
+    has_current_tool_output: bool = false,
+    req_max_output_tokens: ?u32 = null,
+    max_tokens: u32 = 0,
+    temperature: f32 = 1.0,
+    top_p: f32 = 1.0,
+    top_k: u32 = 0,
+    min_p: f32 = 0.0,
+    frequency_penalty: f32 = 0.0,
+    repeat_penalty: f32 = 1.0,
+    presence_penalty: f32 = 0.0,
+    max_tool_calls_echo: ?u32 = null,
+    truncation_echo: []const u8 = "disabled",
+    parallel_tool_calls_echo: bool = true,
+    background_echo: bool = false,
+    service_tier_echo: []const u8 = "default",
+    safety_identifier_echo: ?[]const u8 = null,
+    prompt_cache_key_echo: ?[]const u8 = null,
+    seed: ?u64 = null,
+    stop_sequences: std.ArrayList([]const u8) = .empty,
+    effort_notice: ?EffortNotice = null,
+    enable_thinking: bool = false,
+    reasoning_budget: i32 = -1,
+    template_effort: ?[]const u8 = null,
+    tools_json: ?[]const u8 = null,
+    tools_json_owned: bool = false,
+    has_tools: bool = false,
+    tool_choice: tool_calls_mod.ToolChoice = .auto,
+    tool_choice_instruction: ?[]const u8 = null,
+    active_has_tools: bool = false,
+    active_tools_json: ?[]const u8 = null,
+    active_tool_choice_instruction: ?[]const u8 = null,
+    model_name: []const u8 = "",
+    cache_key: u64 = 0,
+    kv_quant_override: ?trunk.KVQuantConfig = null,
+    spec_flags: request_ingress.SpecFlags = .{ .enable_drafter = false, .enable_mtp = false, .allow_batch_mtp = true },
+
+    fn deinit(self: *ResponsesRequest, allocator: std.mem.Allocator) void {
+        if (self.tools_json_owned) {
+            if (self.tools_json) |tj| allocator.free(tj);
+        }
+        if (self.tool_choice_instruction) |ins| allocator.free(ins);
+        if (self.effort_notice) |n| n.deinit(allocator);
+        self.stop_sequences.deinit(allocator);
+        if (self.json_object_schema_holder) |*p| p.deinit();
+    }
+
+    fn grammarSchema(self: *const ResponsesRequest) ?std.json.Value {
+        if (self.json_object_schema_holder) |*p| return p.value;
+        return self.text_format.schema_value;
+    }
+};
+
+fn parseResponsesTextFormat(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    root: std.json.ObjectMap,
+    out: *ResponsesRequest,
+) !bool {
+    var text_format = responses_mod.parseTextFormat(root.get("text"));
+    if (text_format.schema_value == null and !std.mem.eql(u8, text_format.kind, "json_schema") and !std.mem.eql(u8, text_format.kind, "json_object")) {
+        // Fall back to top-level `response_format` (some clients reuse their
+        // chat-completions adapter for /v1/responses).
+        const alias = responses_mod.parseResponseFormatAlias(root.get("response_format"));
+        if (alias.schema_value != null or std.mem.eql(u8, alias.kind, "json_schema") or std.mem.eql(u8, alias.kind, "json_object")) {
+            text_format = alias;
+            log.debug("[responses] using top-level response_format as text.format alias\n", .{});
+        }
+    }
+    if (std.mem.eql(u8, text_format.kind, "json_schema") and (text_format.schema_value == null or text_format.schema_value.? != .object)) {
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "text.format.schema must be a JSON object when format.type is json_schema (use {\"type\":\"json_object\"} for unconstrained JSON)", 400);
+        return false;
+    }
+    out.text_format = text_format;
+    out.wants_json = std.mem.eql(u8, text_format.kind, "json_schema") or std.mem.eql(u8, text_format.kind, "json_object");
+    // Belt + braces, mirroring the chat-completions path: bare `json_object`
+    // carries no schema, so without a synthesized permissive one there is no
+    // grammar constraint at all and prompt-ignoring models (Gemma 3 wraps the
+    // object in a ```json fence — caught live by llmprobe
+    // structured-json-mode-valid, 2026-06-10) emit invalid JSON.
+    if (text_format.schema_value == null and std.mem.eql(u8, text_format.kind, "json_object")) {
+        out.json_object_schema_holder = std.json.parseFromSlice(std.json.Value, allocator, "{\"type\":\"object\",\"additionalProperties\":true}", .{}) catch null;
+    }
+    return true;
+}
+
+fn resolveResponsesReasoning(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    lm: *LoadedModel,
+    req: request_fields.Checked(.responses),
+    effort_snap: *const effort_mod.Snapshot,
+    out: *ResponsesRequest,
+) !bool {
+    const tok = lm.tokenizer.?;
+    const config = lm.config.?;
+    const root = req.root;
+    // Budget precedence as on chat: reasoning_budget_tokens > the effort word's cap.
+    var reasoning_cfg = responses_mod.parseReasoning(root.get("reasoning"));
+    const effort_named = reasoning_cfg.effort != null;
+    if (request_policy.nonWordEffort(root, .responses)) |v| {
+        try request_policy.sendEffortValueRefusal(allocator, stream, lm, v, effort_snap, false);
+        return false;
+    }
+    reasoning_cfg.effort = request_policy.responsesEffortWord(root, reasoning_cfg, config, effort_snap);
+    var word_cfg: ?request_policy.ReasoningEffort = null;
+    if (reasoning_cfg.effort) |word| {
+        const served_arms = effort_mod.servedArmsIn(effort_snap, config.model_type);
+        const cfg = request_policy.reasoningEffortFromWord(word, request_policy.effortWordOnly(allocator, lm, tok), if (served_arms) |*a| a.slice() else null) catch {
+            const msg = try request_policy.effortRefusalFor(allocator, lm, word, effort_snap);
+            defer allocator.free(msg);
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", msg, 400);
+            return false;
+        };
+        reasoning_cfg.effort = cfg.effort;
+        out.effort_notice = try request_policy.holdEffortNotice(allocator, stream, request_policy.effortModelName(lm), cfg);
+        word_cfg = cfg;
+    }
+    const thinking = request_policy.responsesThinking(req, reasoning_cfg.enable, word_cfg, effort_named, config, effort_snap);
+    out.enable_thinking = thinking.enable;
+    out.reasoning_budget = thinking.budget;
+    out.template_effort = thinking.template;
+    return true;
+}
+
+fn resolveResponsesTools(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    lm: *LoadedModel,
+    root: std.json.ObjectMap,
+    spelled: std.json.ObjectMap,
+    effort_snap: *const effort_mod.Snapshot,
+    out: *ResponsesRequest,
+) !bool {
+    out.has_tools = request_parse.toolsDeclared(root);
+    out.tool_choice = tool_calls_mod.parseToolChoice(root.get("tool_choice"));
+    out.tool_choice_instruction = try out.tool_choice.instruction(allocator);
+    if (out.tool_choice == .none) out.has_tools = false;
+
+    if (out.has_tools) {
+        if (spelled.get("tools")) |tools_val| if (tools_val == .array) {
+            const reshaped = try responses_mod.buildToolsJson(allocator, tools_val.array);
+            out.tools_json = reshaped;
+            out.tools_json_owned = true;
+            if (reshaped.len <= 2) out.has_tools = false; // "[]" — no function tools
+        };
+    }
+    if (out.has_tools and tool_calls_mod.toolChoiceNamesUndeclared(allocator, out.tool_choice, out.tools_json)) {
+        log.warn("POST /v1/responses -> 400 (tool_choice names an undeclared function)\n", .{});
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_arm.TOOL_CHOICE_UNDECLARED, 400);
+        return false;
+    }
+
+    // Once tool outputs are supplied for a structured-output request, this turn
+    // must produce the final JSON answer. Keeping tools available lets local
+    // models reinterpret schema fields as fake tool calls and loop forever.
+    const final_answer_mode = out.wants_json and out.has_current_tool_output;
+    out.active_has_tools = out.has_tools and !final_answer_mode;
+    out.active_tools_json = if (out.active_has_tools) out.tools_json else null;
+    out.active_tool_choice_instruction = if (out.active_has_tools) out.tool_choice_instruction else null;
+    if (!try request_policy.checkThinkingSupport(allocator, stream, lm, effort_snap, out.enable_thinking, false)) return false;
+    if (final_answer_mode and out.has_tools) {
+        log.info("[responses] final-answer mode - tools disabled after function_call_output\n", .{});
+    }
+    if (std.mem.eql(u8, out.text_format.kind, "json_schema")) if (out.text_format.holder) |holder| {
+        if (request_parse.strictSchemaFault(allocator, .{ .obj = holder, .path = "text.format" }, out.active_has_tools)) |why| {
+            defer allocator.free(why);
+            log.warn("POST /v1/responses -> 400 (strict schema not enforceable)\n", .{});
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", why, 400);
+            return false;
+        }
+    };
+    return true;
+}
+
+fn parseResponsesRequest(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    lm: *LoadedModel,
+    req: request_fields.Checked(.responses),
+    spelled: std.json.ObjectMap,
+    input_val: std.json.Value,
+    turn: ResponsesTurn,
+    out: *ResponsesRequest,
+) !bool {
+    const config = lm.config.?;
+    const root = req.root;
+
+    out.instructions = req.text("instructions");
+    out.prev_id = req.text("previous_response_id");
+    out.should_store = req.flag("store") orelse true;
+    // A WebSocket `store:false` turn comes forced to store and is kept on its connection (`turn.kept`).
+    out.store_echo = out.should_store and turn.kept == null;
+    out.is_stream = req.flag("stream") orelse false;
+
+    if (!try parseResponsesTextFormat(allocator, stream, root, out)) return false;
+    out.has_current_tool_output = responses_mod.inputContainsFunctionCallOutput(input_val);
+
+    // Track whether the user explicitly supplied max_output_tokens so we can
+    // echo `null` (vs. our internal default) in the response envelope.
+    out.req_max_output_tokens = blk: {
+        const r = request_policy.resolveRequestMaxTokens(req.requestedMaxTokens(), 0);
+        break :blk if (r > 0) r else null;
+    };
+    out.max_tokens = out.req_max_output_tokens orelse
+        (if (out.wants_json) DEFAULT_STRUCTURED_OUTPUT_MAX_TOKENS else request_policy.filledMaxTokens(config));
+    out.temperature = request_policy.samplingTemperature(config, req.number("temperature"));
+    out.top_p = request_policy.samplingTopP(config, req.number("top_p"));
+    out.top_k = request_policy.samplingTopK(config, req.topK());
+    out.min_p = req.minP();
+    out.frequency_penalty = req.additivePenalty("frequency_penalty");
+    out.repeat_penalty = req.repeatPenalty();
+    out.presence_penalty = req.additivePenalty("presence_penalty");
+
+    // Echo fields (parsed but not consumed by generation; round-tripped back into the envelope).
+    out.max_tool_calls_echo = if (req.whole("max_tool_calls")) |n| @intCast(n) else null;
+    out.truncation_echo = req.truncation();
+    out.parallel_tool_calls_echo = req.flag("parallel_tool_calls") orelse true;
+    out.background_echo = req.flag("background") orelse false;
+    // Honest rejection: there is no queue/poll machinery behind `background`.
+    // Accepting it and running synchronously returns status "completed" on a
+    // request the caller expects to come back "queued" — a silent lie strict
+    // clients flag. The WS transport already rejects it at body-build time.
+    if (out.background_echo) {
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "background mode is not supported; remove \"background\": true and run the request synchronously", 400);
+        return false;
+    }
+    out.service_tier_echo = req.text("service_tier") orelse "default";
+    out.safety_identifier_echo = req.text("safety_identifier");
+    out.prompt_cache_key_echo = req.text("prompt_cache_key");
+    out.seed = req.seed();
+
+    try req.stops(allocator, &out.stop_sequences);
+
+    const effort_snap = effort_mod.snapshot();
+    if (!try resolveResponsesReasoning(allocator, stream, lm, req, &effort_snap, out)) return false;
+    if (!try resolveResponsesTools(allocator, stream, lm, root, spelled, &effort_snap, out)) return false;
+
+    out.model_name = req.text("model") orelse request_policy.servedModelId(lm, config);
+    out.cache_key = request_parse.requestCacheKey(root);
+    out.kv_quant_override = request_parse.parseKvQuantOverride(root);
+    out.spec_flags = request_ingress.resolveSpecFlags(config, lm, req.flag("enable_drafter"), req.flag("enable_mtp"), req.flag("enable_batch_mtp"));
+    return true;
+}
+
+/// Prepared `/v1/responses` conversation, retained `previous_response_id` handle, and rendered tokens.
+/// `prev_held` stays acquired until `deinit` (after `storeResponse` copies the history).
+const ResponsesPrompt = struct {
+    prev_held: ?*responses_mod.StoredResponse = null,
+    pi: responses_mod.ParsedInput = undefined,
+    pi_init: bool = false,
+    rf_allocs: std.ArrayList([]const u8) = .empty,
+    instructed: ?[]chat_mod.Message = null,
+    render_config: chat_mod.ChatConfig = undefined,
+    rendered: request_ingress.RenderedPrompt = .{},
+    tokenize_ns: u64 = 0,
+
+    fn deinit(self: *ResponsesPrompt, allocator: std.mem.Allocator) void {
+        self.rendered.deinit(allocator);
+        if (self.instructed) |m| allocator.free(m);
+        for (self.rf_allocs.items) |a| allocator.free(a);
+        self.rf_allocs.deinit(allocator);
+        if (self.pi_init) self.pi.deinit();
+        if (self.prev_held) |sr| responseStore().release(sr);
+    }
+
+    fn promptMessages(self: *const ResponsesPrompt) []const chat_mod.Message {
+        return self.instructed orelse self.pi.messages.items;
+    }
+};
+
+fn prepareResponsesPrompt(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    lm: *LoadedModel,
+    req: request_fields.Checked(.responses),
+    cfg: *ResponsesRequest,
+    input_val: std.json.Value,
+    turn: ResponsesTurn,
+    out: *ResponsesPrompt,
+) !bool {
+    const tok = lm.tokenizer.?;
+    const chat_config = lm.chat_config.?;
+    const config = lm.config.?;
+
+    // Held to the end: the parsed input borrows it, and the stored record copies it only once the reply is done.
+    var prev_messages: ?[]const chat_mod.Message = null;
+    if (cfg.prev_id) |pid| {
+        if (turn.prev_history) |h| prev_messages = h else {
+            out.prev_held = responseStore().acquire(pid) orelse {
+                try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "previous_response_id not found", 404);
+                return false;
+            };
+            prev_messages = out.prev_held.?.history;
+        }
+    }
+
+    out.pi = responses_mod.parseInput(allocator, input_val, cfg.instructions, prev_messages, request_media.decodeImageUrlInto, request_media.visionPreprocFromConfig(config)) catch |err| {
+        log.warn("POST /v1/responses -> 400 (input parse: {s})\n", .{@errorName(err)});
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Failed to parse input", 400);
+        return false;
+    };
+    out.pi_init = true;
+    chat_mod.orderMessages(config.model_type, out.pi.messages.items);
+
+    if (request_media.responsesMediaRefusal(&out.pi)) |fault| {
+        log.warn("POST /v1/responses -> 400 ({s})\n", .{fault.text()});
+        try http_conn.sendErrorResponse(allocator, stream, fault.status(), fault.errorType(), fault.text(), fault.code());
+        return false;
+    }
+    if (out.pi.messages.items.len == 0) {
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "No valid messages found in 'input'", 400);
+        return false;
+    }
+
+    // Inject json_schema instruction into system msg (prompt-side belt).
+    const grammar_schema = cfg.grammarSchema();
+    if (shouldInjectResponsesJsonInstruction(cfg.wants_json, cfg.active_has_tools, cfg.active_tool_choice_instruction)) {
+        const owned = try buildResponsesJsonInstruction(allocator, grammar_schema, cfg.active_has_tools);
+        out.rf_allocs.append(allocator, owned) catch |err| {
+            allocator.free(owned);
+            return err;
+        };
+        out.instructed = try withJsonInstruction(allocator, out.pi.messages.items, owned, &out.rf_allocs);
+        if (cfg.active_has_tools) {
+            log.info("[grammar] injected JSON schema prompt while tools are available (mask deferred for tool calls)\n", .{});
+        }
+    }
+
+    // Format chat template. Responses sees the same tokenize LRU as chat/messages
+    // because they hash the same canonical (messages, tools, flags) tuple.
+    var tokenize_sw = Stopwatch.init(stream.io);
+    out.render_config = request_policy.renderConfigFor(chat_config, req.templateKwarg("preserve_thinking"), model_settings.preserve_thinking_flag, config.overrides.preserve_thinking);
+    try request_ingress.renderPromptWithSchema(allocator, stream.io, .{
+        .lm = lm,
+        .tok = tok,
+        .chat_config = chat_config,
+        .render_config = &out.render_config,
+        .messages = out.promptMessages(),
+        .tools_json = cfg.active_tools_json,
+        .tool_choice_instruction = cfg.active_tool_choice_instruction,
+        .enable_thinking = cfg.enable_thinking,
+        .effort = cfg.template_effort,
+        .continue_final = false,
+        .use_cache = true,
+        .has_schema = grammar_schema != null,
+        .has_tools = cfg.active_has_tools,
+        .reasoning_budget = cfg.reasoning_budget,
+    }, &out.rendered);
+    cfg.enable_thinking = out.rendered.enable_thinking;
+    out.tokenize_ns = tokenize_sw.read();
+    return true;
+}
+
+/// Pre-rendered response id, escaped model name, and echoed JSON fragments shared
+/// between the streaming skeleton (`response.created` / `.in_progress`) and final envelope.
+const OwnedResponseEcho = struct {
+    resp_id: []const u8,
+    esc_resp_id: []const u8,
+    esc_model: []const u8,
+    echo_tools_json: []const u8,
+    echo_tool_choice_json: []const u8,
+    echo_text_json: []const u8,
+    echo_reasoning_json: []const u8,
+    echo_metadata_json: []const u8,
+    echo: ResponseEcho,
+
+    fn init(allocator: std.mem.Allocator, io: std.Io, root: std.json.ObjectMap, cfg: *const ResponsesRequest) !OwnedResponseEcho {
+        const resp_id = try responses_mod.makeId(io, allocator, "resp");
+        errdefer allocator.free(resp_id);
+        const esc_resp_id = try json_text.jsonEscape(allocator, resp_id);
+        errdefer allocator.free(esc_resp_id);
+        const esc_model = try json_text.jsonEscape(allocator, cfg.model_name);
+        errdefer allocator.free(esc_model);
+        const echo_tools_json = try renderResponsesToolsEcho(allocator, root.get("tools"));
+        errdefer allocator.free(echo_tools_json);
+        const echo_tool_choice_json = try renderResponsesToolChoiceEcho(allocator, root.get("tool_choice"));
+        errdefer allocator.free(echo_tool_choice_json);
+        const echo_text_json = try renderResponsesTextEcho(allocator, root);
+        errdefer allocator.free(echo_text_json);
+        const echo_reasoning_json = try renderResponsesReasoningEcho(allocator, root);
+        errdefer allocator.free(echo_reasoning_json);
+        const echo_metadata_json = try renderResponsesMetadataEcho(allocator, root);
+        errdefer allocator.free(echo_metadata_json);
+
+        return .{
+            .resp_id = resp_id,
+            .esc_resp_id = esc_resp_id,
+            .esc_model = esc_model,
+            .echo_tools_json = echo_tools_json,
+            .echo_tool_choice_json = echo_tool_choice_json,
+            .echo_text_json = echo_text_json,
+            .echo_reasoning_json = echo_reasoning_json,
+            .echo_metadata_json = echo_metadata_json,
+            .echo = .{
+                .tools_json = echo_tools_json,
+                .tool_choice_json = echo_tool_choice_json,
+                .text_json = echo_text_json,
+                .reasoning_json = echo_reasoning_json,
+                .metadata_json = echo_metadata_json,
+                .instructions = cfg.instructions,
+                .truncation = cfg.truncation_echo,
+                .service_tier = cfg.service_tier_echo,
+                .safety_identifier = cfg.safety_identifier_echo,
+                .prompt_cache_key = cfg.prompt_cache_key_echo,
+                .temperature = cfg.temperature,
+                .top_p = cfg.top_p,
+                .presence_penalty = cfg.presence_penalty,
+                .frequency_penalty = cfg.frequency_penalty,
+                .parallel_tool_calls = cfg.parallel_tool_calls_echo,
+                .background = cfg.background_echo,
+                .max_output_tokens = cfg.req_max_output_tokens,
+                .max_tool_calls = cfg.max_tool_calls_echo,
+            },
+        };
+    }
+
+    fn deinit(self: *const OwnedResponseEcho, allocator: std.mem.Allocator) void {
+        allocator.free(self.echo_metadata_json);
+        allocator.free(self.echo_reasoning_json);
+        allocator.free(self.echo_text_json);
+        allocator.free(self.echo_tool_choice_json);
+        allocator.free(self.echo_tools_json);
+        allocator.free(self.esc_model);
+        allocator.free(self.esc_resp_id);
+        allocator.free(self.resp_id);
+    }
+};
+
+fn sendResponsesStreamStart(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    seq_num: *u64,
+    cfg: *const ResponsesRequest,
+    owned_echo: *const OwnedResponseEcho,
+    tokenize_ns: u64,
+) !void {
+    if (stream.ws_mode == null) {
+        try http_conn.sendSseHeaders(stream, "responses", http.SSE_ALLOW_HEADERS_DEFAULT);
+    }
+
+    // Skeleton envelope (status:in_progress, output:[]): usage is not measured yet, so it is null; the real
+    // numbers appear on the final `response.completed` envelope after generation.
+    const skel = try buildResponsesEnvelope(
+        stream.io,
+        allocator,
+        owned_echo.esc_resp_id,
+        owned_echo.esc_model,
+        "in_progress",
+        "[]",
+        null,
+        cfg.store_echo,
+        cfg.prev_id,
+        false,
+        false,
+        null,
+        null,
+        owned_echo.echo,
+        0,
+        0,
+        tokenize_ns,
+        0,
+    );
+    defer allocator.free(skel);
+    const skel_noted = try request_policy.withEffortNoticeJson(allocator, skel, stream.effort_notice_json);
+    defer allocator.free(skel_noted);
+    const created_payload = try std.fmt.allocPrint(allocator, "{{\"type\":\"response.created\",\"response\":{s}}}", .{skel_noted});
+    defer allocator.free(created_payload);
+    try http_conn.sendResponsesEvent(allocator, stream, seq_num, "response.created", created_payload);
+    const ip_payload = try std.fmt.allocPrint(allocator, "{{\"type\":\"response.in_progress\",\"response\":{s}}}", .{skel_noted});
+    defer allocator.free(ip_payload);
+    try http_conn.sendResponsesEvent(allocator, stream, seq_num, "response.in_progress", ip_payload);
+}
+
+const ResponsesReplyContext = struct {
+    opens_think: bool,
+    reading: reply_tags.Reading,
+    constrained_proto: bool,
+    dialect: ?tool_syntax.Dialect,
+};
+
+/// Execute generation for `/v1/responses` (streaming deltas through `ReplyStream` + `ResponsesSink`,
+/// or non-streaming via scheduler). Returns `null` when a streaming client disconnected mid-decode.
+fn runResponsesGeneration(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    lm: *LoadedModel,
+    tok: *const tokenizer_mod.Tokenizer,
+    cfg: *const ResponsesRequest,
+    prompt_ids: []const u32,
+    armed: *request_ingress.ArmedRequest,
+    reply_ctx: ResponsesReplyContext,
+    rs_opt: *?reply_stream.ReplyStream,
+    sink: *ResponsesSink,
+    req_id: u64,
+) !?generate_mod.GenerationResult {
+    const eos_slice = armed.eosIds();
+    const thought = armed.thoughtPtr().?;
+    const slot_media = armed.takeMediaForSlot();
+
+    if (cfg.is_stream) {
+        const stream_mode = request_admission.pickStreamMode(cfg.spec_flags.enable_drafter, armed.enable_mtp, lm.dflash != null, request_admission.mtpCapable(lm), armed.sampling);
+        if (stream_mode == .drafter) log.info("  drafter=enabled (streaming responses, block_size={d}) req={d}\n", .{ lm.drafter_block_size, req_id });
+        if (stream_mode == .mtp) log.info("  {s}=enabled (streaming responses, depth={d}) req={d}\n", .{ request_admission.headDrafterName(lm), lm.mtp_depth, req_id });
+        request_admission.noteMtpRefused(armed.enable_mtp, request_admission.mtpCapable(lm), armed.sampling);
+
+        const sch = server_state.global_scheduler.?;
+        var submitted = try stream_pump.submitStreamSlot(sch, tok, .{
+            .request_id = req_id,
+            .model = lm,
+            .prompt_ids = prompt_ids,
+            .full_prompt = prompt_ids,
+            .cached_tokens = 0,
+            .has_tools = cfg.active_has_tools,
+            .enable_thinking = cfg.enable_thinking,
+            .sampling = armed.sampling,
+            .eos_token_ids = eos_slice,
+            .max_tokens = armed.effective_max_tokens,
+            .timeout_ns = request_admission.getTimeoutNs(),
+            .enable_drafter = stream_mode == .drafter,
+            .dflash = if (stream_mode == .drafter) lm.dflash else null,
+            .drafter_block_size = lm.drafter_block_size,
+            .allow_batch_mtp = cfg.spec_flags.allow_batch_mtp,
+            .enable_mtp = stream_mode == .mtp,
+            .mtp = if (stream_mode == .mtp) lm.mtp else null,
+            .mtp_depth = lm.mtp_depth,
+            .deferred_media = slot_media.deferred,
+            .vision_key = prefix_cache_mod.chainKey(armed.media.chain),
+            .media_chain = armed.media.chain,
+            .cache_key = cfg.cache_key,
+            .mrope_pos = slot_media.mrope.pos,
+            .mrope_total = slot_media.mrope.total,
+            .mrope_delta = slot_media.mrope.delta,
+            .kv_quant_config = cfg.kv_quant_override,
+        }, stream_mode, eos_slice, thought);
+        defer submitted.deinit(allocator, sch);
+
+        rs_opt.* = reply_stream.ReplyStream.init(.{
+            .reading = reply_ctx.reading,
+            .prompt_opened_think = reply_ctx.opens_think,
+            .enable_thinking = cfg.enable_thinking,
+            .surface_budget = armed.surface_budget,
+            .constrained_proto = if (reply_ctx.constrained_proto) armed.sampling.constraint.?.proto.? else null,
+            .has_tools = cfg.active_has_tools,
+            .live_tool_gate = true,
+            .tools_json = cfg.active_tools_json,
+            .allow_parallel_tools = cfg.parallel_tool_calls_echo,
+            .dialect = reply_ctx.dialect,
+            .tool_progress_policy = .{ .closed_thought_first = true },
+            .stop_sequences = cfg.stop_sequences.items,
+            .capture_raw_text = true,
+            .capture_delivered_reasoning = true,
+        });
+
+        var pr = try stream_pump.run(allocator, stream, &submitted.ts, &rs_opt.*.?, .{
+            .request_id = req_id,
+            .tok = tok,
+            .sch = sch,
+            .keepalive_style = .sse_comment,
+            .capture_token_ids = true,
+        }, sink);
+        defer pr.deinit(allocator);
+
+        if (pr.client_gone) {
+            // Peer disconnected mid-decode. We've already cancelled the slot;
+            // tear down without spending more I/O on terminal envelope events
+            // (which would just fail or pile into a dead socket buffer).
+            log.info("  <- {d}+{d} tokens streamed [client_disconnect] req={d}\n", .{ pr.prompt_tokens, pr.completion_tokens, req_id });
+            return null;
+        }
+
+        const raw_text_owned = try rs_opt.*.?.raw_text.toOwnedSlice(allocator);
+        errdefer allocator.free(raw_text_owned);
+        const token_ids_owned = try pr.generated_ids.toOwnedSlice(allocator);
+        return submitted.ts.result(
+            raw_text_owned,
+            token_ids_owned,
+            pr.finish_reason,
+            if (rs_opt.*.?.delivery) |d| d.payload_byte else null,
+            pr.stop_matched,
+        );
+    }
+
+    // Non-streaming Responses: `requestSpecModes` (DFlash > MTP) so /v1/responses
+    // gets the same speedup as /v1/chat/completions.
+    const spec = request_admission.requestSpecModes(cfg.spec_flags.enable_drafter, armed.enable_mtp, lm.dflash != null, request_admission.mtpCapable(lm), armed.sampling);
+    // Propagates to `handleResponses`' one error arm, shared with the streaming half.
+    return try generation_stream.nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, armed.effective_max_tokens, armed.sampling, eos_slice, 0, cfg.active_has_tools, cfg.enable_thinking, spec.use_drafter, spec.use_mtp, cfg.spec_flags.allow_batch_mtp, request_admission.getTimeoutNs(), slot_media.deferred, armed.media.chain, cfg.cache_key, slot_media.mrope, cfg.kv_quant_override, stream, .{ .stops = cfg.stop_sequences.items }, thought, req_id);
+}
+
+/// Settle generation output, build `output[]` and the final envelope, persist to the
+/// response store (or WS local cache), and write the terminal SSE/WS or HTTP JSON reply.
+fn finishResponsesTurn(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    seq_num: *u64,
+    tok: *const tokenizer_mod.Tokenizer,
+    root: std.json.ObjectMap,
+    cfg: *const ResponsesRequest,
+    prompt: *const ResponsesPrompt,
+    armed: *const request_ingress.ArmedRequest,
+    owned_echo: *const OwnedResponseEcho,
+    reply_ctx: ResponsesReplyContext,
+    rs_opt: *?reply_stream.ReplyStream,
+    sink: *ResponsesSink,
+    result: *const generate_mod.GenerationResult,
+    turn: ResponsesTurn,
+    req_id: u64,
+) !void {
+    var ended = try reply_mod.settle(allocator, generation_stream.generatedOf(result), .{
+        .reading = reply_ctx.reading,
+        .stops = cfg.stop_sequences.items,
+        .normalize = !reply_ctx.constrained_proto,
+        .has_tools = cfg.active_has_tools,
+        .tools_json = cfg.active_tools_json,
+        .allow_parallel = cfg.parallel_tool_calls_echo,
+        .dialect = reply_ctx.dialect,
+        .opens_think = reply_ctx.opens_think,
+    });
+    defer ended.deinit(allocator);
+    const final_text = ended.text;
+    const finish_reason = ended.finish_reason;
+
+    if (!responsesStoresFinish(finish_reason, true)) {
+        log.info("  <- {d}+{d} tokens [client_disconnect] req={d}\n", .{ result.prompt_tokens, result.completion_tokens, req_id });
+        return;
+    }
+    var perf_buf: [160]u8 = undefined;
+    const perf = generation_stream.formatPerfBracket(&perf_buf, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns);
+    log.info("  <- {d}+{d} tokens{s} [{s}] [{s}] req={d}\n", .{ result.prompt_tokens, result.completion_tokens, if (cfg.is_stream) " streamed" else "", perf, finish_reason, req_id });
+
+    const status_str: []const u8 = if (std.mem.eql(u8, finish_reason, "length")) "incomplete" else "completed";
+
+    // Reasoning the model actually generated is always delivered — the
+    // request's thinking flag shaped the PROMPT (think_tags.noThinkTailSuffix),
+    // never the delivery.
+    var routed: ?rp_mod.Delivery = null;
+    defer if (routed) |*d| d.deinit(allocator);
+    const think_split = try request_arm.splitConstrainedResponse(reply_ctx.reading, allocator, &routed, armed.sampling.constraint, final_text, result.constraint_payload_byte, false, reply_ctx.opens_think);
+    var reasoning_capped: ?[]const u8 = null;
+    defer if (reasoning_capped) |rc| allocator.free(rc);
+    const reasoning_text = try resolvedStreamReasoningText(
+        allocator,
+        tok,
+        stream,
+        seq_num,
+        cfg.is_stream,
+        if (routed) |*d| d else null,
+        armed.surface_budget,
+        sink,
+        if (rs_opt.*) |*rs| rs.delivered_reasoning.items else null,
+        think_split.reasoning_content,
+        &reasoning_capped,
+    );
+    const visible_text: []const u8 = think_split.content;
+
+    const tool_calls: ?[]tool_syntax.ParsedToolCall = if (ended.reply) |r| r.calls else null;
+
+    var out_buf = std.ArrayList(u8).empty;
+    defer out_buf.deinit(allocator);
+    var emitted_tool_calls = std.ArrayList(chat_mod.ToolCall).empty;
+    defer {
+        for (emitted_tool_calls.items) |tc| allocator.free(tc.id);
+        emitted_tool_calls.deinit(allocator);
+    }
+
+    // The message item carries the text before the markup beside any call, as chat does.
+    const raw_message_item = responsesMessageText(reply_ctx.reading, reply_ctx.opens_think, allocator, root.get("tools"), tool_calls, final_text, visible_text);
+    const message_item = try resolvedStreamMessageText(allocator, stream, seq_num, cfg.is_stream, sink, raw_message_item);
+    const message_text = message_item orelse "";
+
+    var nonstream_tool_stream: tool_progress.Progress = .{};
+    defer nonstream_tool_stream.deinit(allocator);
+    const reply_calls: []const tool_syntax.ParsedToolCall = tool_calls orelse &.{};
+    const active_tool_stream: *tool_progress.Progress = if (rs_opt.*) |*rs| &rs.tool_stream else &nonstream_tool_stream;
+    try emitResponsesOutputItems(
+        allocator,
+        stream,
+        seq_num,
+        cfg.is_stream,
+        root.get("tools"),
+        sink,
+        active_tool_stream,
+        &out_buf,
+        &emitted_tool_calls,
+        reasoning_text,
+        message_item,
+        reply_calls,
+    );
+
+    const is_incomplete = std.mem.eql(u8, status_str, "incomplete");
+    const is_completed_status = std.mem.eql(u8, status_str, "completed") or is_incomplete;
+    // reasoning token count for usage.output_tokens_details: counts the generated
+    // tokens backing the delivered reasoning, never a tok.encode re-encoding.
+    const reasoning_tok_count: u32 = responsesReasoningTokenCount(allocator, tok, reply_ctx.reading, reply_ctx.opens_think, result.token_ids, reasoning_text);
+    const envelope = try buildResponsesEnvelope(
+        stream.io,
+        allocator,
+        owned_echo.esc_resp_id,
+        owned_echo.esc_model,
+        status_str,
+        out_buf.items,
+        .{
+            .input_tokens = result.prompt_tokens,
+            .output_tokens = result.completion_tokens,
+            .cached_input_tokens = result.cached_tokens,
+            .reasoning_output_tokens = reasoning_tok_count,
+        },
+        cfg.store_echo,
+        cfg.prev_id,
+        is_incomplete,
+        is_completed_status,
+        result.finish_details,
+        ended.declined,
+        owned_echo.echo,
+        result.prefill_ns,
+        result.decode_ns,
+        prompt.tokenize_ns,
+        result.completion_tokens,
+    );
+    defer allocator.free(envelope);
+    const envelope_noted = try request_policy.withEffortNoticeJson(allocator, envelope, stream.effort_notice_json);
+    defer allocator.free(envelope_noted);
+
+    if (responsesStoresFinish(finish_reason, cfg.should_store)) {
+        const stored_tool_calls: ?[]const chat_mod.ToolCall = if (emitted_tool_calls.items.len > 0) emitted_tool_calls.items else null;
+        const into: KeepIn = if (turn.kept) |k| .{ .caller = k } else .{ .store = responseStore() };
+        storeResponse(stream.io, allocator, into, owned_echo.resp_id, cfg.model_name, status_str, envelope_noted, prompt.pi.messages.items, message_text, reasoning_text, stored_tool_calls, result.finish_details) catch |err| {
+            log.warn("[responses] store failed: {s}\n", .{@errorName(err)});
+        };
+    }
+
+    if (cfg.is_stream) {
+        // A reply cut by max_output_tokens ends in response.incomplete, as OpenAI's does.
+        const terminal = if (is_incomplete) "response.incomplete" else "response.completed";
+        const terminal_payload = try std.fmt.allocPrint(allocator, "{{\"type\":\"{s}\",\"response\":{s}}}", .{ terminal, envelope_noted });
+        defer allocator.free(terminal_payload);
+        try http_conn.sendResponsesEvent(allocator, stream, seq_num, terminal, terminal_payload);
+        // OpenAI terminates the Responses HTTP SSE stream with the same
+        // `data: [DONE]` sentinel as chat completions; generic SSE middleware
+        // keys stream end off it. The WS transport must NOT get one — its
+        // per-response terminator is the `response.completed` (or `.incomplete`) event, and a
+        // trailing [DONE] frame would be misread as the NEXT turn's marker
+        // on a chained session (see the WS turn loop below).
+        if (stream.ws_mode == null) {
+            http.logHttpSseData("[DONE]");
+            try stream.writeAll("data: [DONE]\n\n");
+        }
+    } else {
+        try http_conn.sendResponse(stream, "200 OK", "application/json", envelope_noted);
+    }
 }
 
 fn handleResponsesInner(
@@ -379,784 +1065,110 @@ fn handleResponsesInner(
     const tok = lm.tokenizer.?;
     const chat_config = lm.chat_config.?;
     const config = lm.config.?;
-    const parsed = switch (try request_model.parseBodyObject(allocator, body)) {
-        .ok => |doc| doc,
-        .duplicate_model => {
-            log.warn("POST /v1/responses -> 400 (duplicate top-level model key)\n", .{});
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_model.duplicate_model_message, 400);
-            return;
-        },
-        .invalid_json => {
-            log.warn("POST /v1/responses -> 400 (invalid JSON)\n", .{});
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON in request body", 400);
-            return;
-        },
-        .not_object => {
-            log.warn("POST /v1/responses -> 400 (body is not a JSON object)\n", .{});
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
-            return;
-        },
-    };
+
+    const parsed = (try request_ingress.parseBodyObject(allocator, stream, body, "/v1/responses", false)) orelse return;
     defer parsed.deinit();
     const root = parsed.object;
     // The input and the tools are read with numbers as spelled (`request_parse.parseSpelled`).
     const spelled = try request_parse.parseSpelled(allocator, body);
     defer spelled.deinit();
 
-    var fault_buf: [384]u8 = undefined;
-    const req = switch (request_fields.check(.responses, &fault_buf, root)) {
-        .fault => |reason| {
-            log.warn("POST /v1/responses -> 400 ({s})\n", .{reason});
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
-            return;
-        },
-        .ok => |c| c,
-    };
-
-    // ── input (required) ──
+    const req = (try request_ingress.checkFields(.responses, allocator, stream, root, "/v1/responses", false)) orelse return;
     const input_val = spelled.value.object.get("input") orelse {
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'input' is a required field", 400);
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'input' is a required field", 400);
         return;
     };
 
-    // ── instructions ──
-    const instructions: ?[]const u8 = req.text("instructions");
+    defer request_policy.clearEffortNotice(stream);
+    var cfg: ResponsesRequest = .{};
+    defer cfg.deinit(allocator);
+    if (!try parseResponsesRequest(allocator, stream, lm, req, spelled.value.object, input_val, turn, &cfg)) return;
 
-    // ── previous_response_id ──
-    const prev_id: ?[]const u8 = req.text("previous_response_id");
+    var prompt: ResponsesPrompt = .{};
+    defer prompt.deinit(allocator);
+    if (!try prepareResponsesPrompt(allocator, stream, lm, req, &cfg, input_val, turn, &prompt)) return;
 
-    // ── store (default true) ──
-    const should_store = req.flag("store") orelse true;
-    // A WebSocket `store:false` turn comes forced to store and is kept on its connection (`turn.kept`).
-    const store_echo = should_store and turn.kept == null;
-
-    // ── streaming ──
-    const is_stream = req.flag("stream") orelse false;
-
-    // ── text.format (or chat-style response_format alias) ──
-    var text_format = responses_mod.parseTextFormat(root.get("text"));
-    if (text_format.schema_value == null and !std.mem.eql(u8, text_format.kind, "json_schema") and !std.mem.eql(u8, text_format.kind, "json_object")) {
-        // Fall back to top-level `response_format` (some clients reuse their
-        // chat-completions adapter for /v1/responses).
-        const alias = responses_mod.parseResponseFormatAlias(root.get("response_format"));
-        if (alias.schema_value != null or std.mem.eql(u8, alias.kind, "json_schema") or std.mem.eql(u8, alias.kind, "json_object")) {
-            text_format = alias;
-            log.debug("[responses] using top-level response_format as text.format alias\n", .{});
-        }
-    }
-    if (std.mem.eql(u8, text_format.kind, "json_schema") and (text_format.schema_value == null or text_format.schema_value.? != .object)) {
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "text.format.schema must be a JSON object when format.type is json_schema (use {\"type\":\"json_object\"} for unconstrained JSON)", 400);
-        return;
-    }
-    const wants_json = std.mem.eql(u8, text_format.kind, "json_schema") or std.mem.eql(u8, text_format.kind, "json_object");
-    // Belt + braces, mirroring the chat-completions path: bare `json_object`
-    // carries no schema, so without a synthesized permissive one there is no
-    // grammar constraint at all and prompt-ignoring models (Gemma 3 wraps the
-    // object in a ```json fence — caught live by llmprobe
-    // structured-json-mode-valid, 2026-06-10) emit invalid JSON.
-    var json_object_schema_holder: ?std.json.Parsed(std.json.Value) = null;
-    defer if (json_object_schema_holder) |*p| p.deinit();
-    if (text_format.schema_value == null and std.mem.eql(u8, text_format.kind, "json_object")) {
-        json_object_schema_holder = std.json.parseFromSlice(std.json.Value, allocator, "{\"type\":\"object\",\"additionalProperties\":true}", .{}) catch null;
-    }
-    const grammar_schema_val: ?std.json.Value = if (json_object_schema_holder) |*p|
-        p.value
-    else
-        text_format.schema_value;
-    const has_current_tool_output = responses_mod.inputContainsFunctionCallOutput(input_val);
-
-    // ── sampling params ──
-    // Track whether the user explicitly supplied max_output_tokens so we can
-    // echo `null` (vs. our internal default) in the response envelope.
-    const req_max_output_tokens: ?u32 = blk: {
-        const r = resolveRequestMaxTokens(req.requestedMaxTokens(), 0);
-        break :blk if (r > 0) r else null;
-    };
-    const max_tokens: u32 = req_max_output_tokens orelse
-        (if (wants_json) DEFAULT_STRUCTURED_OUTPUT_MAX_TOKENS else filledMaxTokens(config));
-    const temperature = request_policy.samplingTemperature(config, req.number("temperature"));
-    const top_p = request_policy.samplingTopP(config, req.number("top_p"));
-    const top_k = request_policy.samplingTopK(config, req.topK());
-    const frequency_penalty = req.additivePenalty("frequency_penalty");
-    const repeat_penalty = req.repeatPenalty();
-    const presence_penalty = req.additivePenalty("presence_penalty");
-
-    // ── echo fields (parsed but not consumed by generation; round-tripped
-    // back into the response envelope to satisfy the OpenAI Responses schema) ──
-    const max_tool_calls_echo: ?u32 = if (req.whole("max_tool_calls")) |n| @intCast(n) else null;
-    const truncation_echo: []const u8 = req.truncation();
-    const parallel_tool_calls_echo = req.flag("parallel_tool_calls") orelse true;
-    const background_echo = req.flag("background") orelse false;
-    // Honest rejection: there is no queue/poll machinery behind `background`.
-    // Accepting it and running synchronously returns status "completed" on a
-    // request the caller expects to come back "queued" — a silent lie strict
-    // clients flag. The WS transport already rejects it at body-build time.
-    if (background_echo) {
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "background mode is not supported; remove \"background\": true and run the request synchronously", 400);
-        return;
-    }
-    const service_tier_echo: []const u8 = req.text("service_tier") orelse "default";
-    const safety_identifier_echo: ?[]const u8 = req.text("safety_identifier");
-    const prompt_cache_key_echo: ?[]const u8 = req.text("prompt_cache_key");
-    const seed: ?u64 = req.seed();
-
-    // ── stop sequences ──
-    var stop_sequences = std.ArrayList([]const u8).empty;
-    defer stop_sequences.deinit(allocator);
-    try req.stops(allocator, &stop_sequences);
-
-    // ── reasoning ──
-    // Budget precedence as on chat: reasoning_budget_tokens > the effort word's cap.
-    var reasoning_cfg = responses_mod.parseReasoning(root.get("reasoning"));
-    const effort_named = reasoning_cfg.effort != null;
-    const effort_snap = effort_mod.snapshot();
-    if (request_policy.nonWordEffort(root, .responses)) |v| return request_policy.sendEffortValueRefusal(allocator, stream, lm, v, &effort_snap, false);
-    reasoning_cfg.effort = request_policy.responsesEffortWord(root, reasoning_cfg, config, &effort_snap);
-    var effort_notice: ?EffortNotice = null;
-    defer if (effort_notice) |n| n.deinit(allocator);
-    defer clearEffortNotice(stream);
-    var word_cfg: ?request_policy.ReasoningEffort = null;
-    if (reasoning_cfg.effort) |word| {
-        const served_arms = effort_mod.servedArmsIn(&effort_snap, config.model_type);
-        const cfg = reasoningEffortFromWord(word, effortWordOnly(allocator, lm, tok), if (served_arms) |*a| a.slice() else null) catch {
-            const msg = try effortRefusalFor(allocator, lm, word, &effort_snap);
-            defer allocator.free(msg);
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", msg, 400);
-            return;
-        };
-        reasoning_cfg.effort = cfg.effort;
-        effort_notice = try holdEffortNotice(allocator, stream, effortModelName(lm), cfg);
-        word_cfg = cfg;
-    }
-    const thinking = request_policy.responsesThinking(req, reasoning_cfg.enable, word_cfg, effort_named, config, &effort_snap);
-    var enable_thinking = thinking.enable;
-    const reasoning_budget: i32 = thinking.budget;
-    const template_effort = thinking.template;
-
-    // ── tools ──
-    var tools_json: ?[]const u8 = null;
-    var tools_json_owned = false;
-    defer if (tools_json_owned) {
-        if (tools_json) |tj| allocator.free(tj);
-    };
-    var has_tools = request_parse.toolsDeclared(root);
-
-    const tool_choice = tool_calls_mod.parseToolChoice(root.get("tool_choice"));
-    const tool_choice_instruction = try tool_choice.instruction(allocator);
-    defer if (tool_choice_instruction) |ins| allocator.free(ins);
-    if (tool_choice == .none) has_tools = false;
-
-    if (has_tools) {
-        if (spelled.value.object.get("tools")) |tools_val| if (tools_val == .array) {
-            const reshaped = try responses_mod.buildToolsJson(allocator, tools_val.array);
-            tools_json = reshaped;
-            tools_json_owned = true;
-            if (reshaped.len <= 2) has_tools = false; // "[]" — no function tools
-        };
-    }
-    if (has_tools and tool_calls_mod.toolChoiceNamesUndeclared(allocator, tool_choice, tools_json)) {
-        log.warn("POST /v1/responses -> 400 (tool_choice names an undeclared function)\n", .{});
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", TOOL_CHOICE_UNDECLARED, 400);
-        return;
-    }
-
-    // Once tool outputs are supplied for a structured-output request, this turn
-    // must produce the final JSON answer. Keeping tools available lets local
-    // models reinterpret schema fields as fake tool calls and loop forever.
-    const final_answer_mode = wants_json and has_current_tool_output;
-    const active_has_tools = has_tools and !final_answer_mode;
-    const active_tools_json: ?[]const u8 = if (active_has_tools) tools_json else null;
-    const active_tool_choice_instruction: ?[]const u8 = if (active_has_tools) tool_choice_instruction else null;
-    if (!try checkThinkingSupport(allocator, stream, lm, &effort_snap, enable_thinking, false)) return;
-    if (final_answer_mode and has_tools) {
-        log.info("[responses] final-answer mode - tools disabled after function_call_output\n", .{});
-    }
-    if (std.mem.eql(u8, text_format.kind, "json_schema")) if (text_format.holder) |holder| {
-        if (request_parse.strictSchemaFault(allocator, .{ .obj = holder, .path = "text.format" }, active_has_tools)) |why| {
-            defer allocator.free(why);
-            log.warn("POST /v1/responses -> 400 (strict schema not enforceable)\n", .{});
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", why, 400);
-            return;
-        }
-    };
-    // ── model name ──
-    const model_name = req.text("model") orelse servedModelId(lm, config);
-
-    // ── previous response — fetch stored history ──
-    // Held to the end: the parsed input borrows it, and the stored record copies it only once the reply is done.
-    var prev_messages: ?[]const chat_mod.Message = null;
-    var prev_held: ?*responses_mod.StoredResponse = null;
-    defer if (prev_held) |sr| responseStore().release(sr);
-    if (prev_id) |pid| {
-        if (turn.prev_history) |h| prev_messages = h else {
-            prev_held = responseStore().acquire(pid) orelse {
-                try sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "previous_response_id not found", 404);
-                return;
-            };
-            prev_messages = prev_held.?.history;
-        }
-    }
-
-    // ── parse input → messages ──
-    var pi = responses_mod.parseInput(allocator, input_val, instructions, prev_messages, decodeImageUrlInto, visionPreprocFromConfig(config)) catch |err| {
-        log.warn("POST /v1/responses -> 400 (input parse: {s})\n", .{@errorName(err)});
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Failed to parse input", 400);
-        return;
-    };
-    defer pi.deinit();
-    chat_mod.orderMessages(config.model_type, pi.messages.items);
-
-    if (responsesMediaRefusal(&pi)) |fault| {
-        log.warn("POST /v1/responses -> 400 ({s})\n", .{fault.text()});
-        try sendErrorResponse(allocator, stream, fault.status(), fault.errorType(), fault.text(), fault.code());
-        return;
-    }
-    if (pi.messages.items.len == 0) {
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "No valid messages found in 'input'", 400);
-        return;
-    }
-
-    // ── inject json_schema instruction into system msg (prompt-side belt) ──
-    var rf_allocs = std.ArrayList([]const u8).empty;
-    defer {
-        for (rf_allocs.items) |a| allocator.free(a);
-        rf_allocs.deinit(allocator);
-    }
-    const inject_json_instruction = shouldInjectResponsesJsonInstruction(wants_json, active_has_tools, active_tool_choice_instruction);
-    var prompt_messages: []const chat_mod.Message = pi.messages.items;
-    var instructed: ?[]chat_mod.Message = null;
-    defer if (instructed) |m| allocator.free(m);
-    if (inject_json_instruction) {
-        const owned = try buildResponsesJsonInstruction(allocator, grammar_schema_val, active_has_tools);
-        rf_allocs.append(allocator, owned) catch |err| {
-            allocator.free(owned);
-            return err;
-        };
-        instructed = try withJsonInstruction(allocator, pi.messages.items, owned, &rf_allocs);
-        prompt_messages = instructed.?;
-        if (active_has_tools) {
-            log.info("[grammar] injected JSON schema prompt while tools are available (mask deferred for tool calls)\n", .{});
-        }
-    }
-
-    // ── format chat template ──
-    // Iteration 1 timing + Iteration 2 cache. Responses sees the same
-    // cache as chat-completions / messages because they all hash the
-    // same canonical (messages, tools, flags) tuple.
-    var tokenize_sw = Stopwatch.init(stream.io);
-    const render_config = renderConfigFor(chat_config, req.templateKwarg("preserve_thinking"), model_settings.preserve_thinking_flag, config.overrides.preserve_thinking);
-    var prompt_ids_raw = try cachedFormatChat(allocator, stream.io, lm, tok, &render_config, prompt_messages, active_tools_json, active_tool_choice_instruction, enable_thinking, template_effort, false);
-    var prompt_ids_owned = true;
-    defer if (prompt_ids_owned) allocator.free(prompt_ids_raw);
-    var schema_proto: rp_mod.Protocol = undefined;
-    var schema_proto_active = false;
-    if (grammar_schema_val != null and !active_has_tools and enable_thinking) {
-        schema_proto_active = request_arm.resolveReasoningProtocol(allocator, stream.io, lm.handle != null, lm, tok, chat_config, prompt_ids_raw, &schema_proto, true);
-    }
-    switch (schemaMasksThinking(
-        grammar_schema_val != null,
-        active_has_tools,
-        enable_thinking,
-        reasoning_budget >= 0,
-        schema_proto_active,
-    )) {
-        .deferred => {},
-        .fallback_thinking_off => {
-            schema_proto_active = false;
-            allocator.free(prompt_ids_raw);
-            prompt_ids_owned = false;
-            enable_thinking = false;
-            prompt_ids_raw = try cachedFormatChat(allocator, stream.io, lm, tok, &render_config, prompt_messages, active_tools_json, active_tool_choice_instruction, false, template_effort, false);
-            prompt_ids_owned = true;
-            log.info("[grammar] reasoning protocol unsupported for this model/prompt; rerendered with thinking off\n", .{});
-        },
-        .no_mask, .token_zero => schema_proto_active = false,
-    }
-    if (grammar_schema_val != null and !active_has_tools and !enable_thinking and lm.handle != null) {
-        if (!request_arm.resolveReasoningProtocol(allocator, stream.io, lm.handle != null, lm, tok, chat_config, prompt_ids_raw, &schema_proto, false)) {
-            schema_proto = rp_mod.Protocol.jsonOnly();
-        }
-        schema_proto_active = true;
-    }
-    const tokenize_ns = tokenize_sw.read();
     const req_id = request_admission.takeRequestId();
     log.info("POST /v1/responses ({d} msgs, max_out={d}, temp={d:.2}, stream={}, thinking={}, prev={?s}) req={d}\n", .{
-        pi.messages.items.len, max_tokens, temperature, is_stream, enable_thinking, prev_id,
+        prompt.pi.messages.items.len, cfg.max_tokens, cfg.temperature, cfg.is_stream, cfg.enable_thinking, cfg.prev_id,
         req_id,
     });
 
-    // ── media ──
-    const cache_key = requestCacheKey(root);
-    var req_media: PreparedMedia = .{};
-    defer req_media.deinit(allocator);
-    switch (try prepareRequestMedia(allocator, lm, prompt_messages, &prompt_ids_raw, getEffectiveContextLength(config))) {
-        .ready => |r| req_media = r,
-        .refused => |fault| {
-            log.warn("POST /v1/responses -> {d} ({s})\n", .{ fault.code(), fault.text() });
-            try sendErrorResponse(allocator, stream, fault.status(), fault.errorType(), fault.text(), fault.code());
-            return;
+    if (!try request_ingress.checkMtpAllowed(allocator, stream, config, lm, req.flag("enable_mtp"))) return;
+    var armed: request_ingress.ArmedRequest = .{};
+    defer armed.deinit(allocator);
+    if (!try request_ingress.admitAndArm(allocator, stream, .{
+        .route = "/v1/responses",
+        .is_anthropic = false,
+        .lm = lm,
+        .tok = tok,
+        .config = config,
+        .chat_config = chat_config,
+        .messages = prompt.promptMessages(),
+        .prompt_ids = &prompt.rendered.ids,
+        .max_tokens = cfg.max_tokens,
+        .client_max_tokens = cfg.req_max_output_tokens != null,
+        .sampling = .{
+            .temperature = cfg.temperature,
+            .top_p = cfg.top_p,
+            .top_k = cfg.top_k,
+            .min_p = cfg.min_p,
+            .repeat_penalty = cfg.repeat_penalty,
+            .presence_penalty = cfg.presence_penalty,
+            .frequency_penalty = cfg.frequency_penalty,
+            .seed = cfg.seed,
         },
-    }
-    const prompt_ids = prompt_ids_raw;
+        .eos_slice = config.eosTokenSlice(),
+        .kv_quant_override = cfg.kv_quant_override,
+        .enable_drafter = cfg.spec_flags.enable_drafter,
+        .enable_mtp = cfg.spec_flags.enable_mtp,
+        .req_id = req_id,
+        .grammar_schema = cfg.grammarSchema(),
+        .schema_proto = prompt.rendered.schemaProtoPtr(),
+        .has_tools = cfg.active_has_tools,
+        .tools_json = cfg.active_tools_json,
+        .tool_choice = cfg.tool_choice,
+        .enable_thinking = cfg.enable_thinking,
+        .reasoning_budget = cfg.reasoning_budget,
+        .continue_final = false,
+        .thought_resume = .{
+            .render_config = &prompt.render_config,
+            .tool_choice_instruction = cfg.active_tool_choice_instruction,
+            .effort = cfg.template_effort,
+            .stops = cfg.stop_sequences.items,
+            .allow_parallel = cfg.parallel_tool_calls_echo,
+        },
+    }, &armed)) return;
 
-    // ── context limit ──
-    const effective_ctx = getEffectiveContextLength(config);
-    if (prompt_ids.len > effective_ctx) {
-        countRejected();
-        var ovf_buf: [224]u8 = undefined;
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", contextOverflowMessage(&ovf_buf, prompt_ids.len, effective_ctx, contextKvHold(config)), 400);
-        return;
-    }
-    const kv_quant_override = parseKvQuantOverride(root);
-    // Clamp max_tokens first: the memory guard bills the reserved generation headroom.
-    const effective_max_tokens = request_policy.clampMaxTokensFor(stream, max_tokens, req_max_output_tokens != null, prompt_ids.len, effective_ctx);
-
-    const allow_batch_mtp = req.flag("enable_batch_mtp") orelse true;
-    if (expert_plan.mtpRefusal(config.expert_streaming, req.flag("enable_mtp") orelse false, lm.mtp != null)) |why| {
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", why, 400);
-        return;
-    }
-    var enable_mtp_resp: bool = req.flag("enable_mtp") orelse
-        defaultEnableMtpForStreaming(lm.mtp != null, config.isMoe(), forceMtpFor(config), nativeMeasuredMoeHead(lm), model_mod.isServedArch(config.model_type), config.expert_streaming and !config.stream_mtp_head);
-    if (enable_mtp_resp and lm.mtp == null) enable_mtp_resp = false;
-    enable_mtp_resp = admitMtpForCtx(enable_mtp_resp, prompt_ids.len);
-
-    // Drafter (Responses-side parsing). Same disable rules as the chat
-    // and Anthropic parse sites.
-    const lm_default_enable_drafter_resp: bool = lm.dflash != null;
-    var enable_drafter_resp: bool = req.flag("enable_drafter") orelse lm_default_enable_drafter_resp;
-    if (enable_drafter_resp and lm.dflash == null) enable_drafter_resp = false;
-
-    // Check if attention computation would exceed GPU memory.
-    const bill_head = requestBillsMtpHead(enable_drafter_resp, enable_mtp_resp, lm.dflash != null, lm.mtp != null, .{ .repeat_penalty = repeat_penalty, .presence_penalty = presence_penalty, .frequency_penalty = frequency_penalty });
-    if (!try checkAttentionMemory(allocator, stream, prompt_ids, effective_max_tokens, config, lm, false, kv_quant_override, prefill_plan.visionPrefillUnchunked(req_media.deferred != null), bill_head, req_media.deferred)) return;
-
-    log.info("  prompt={d} tokens, max_gen={d}, ctx={d} req={d}\n", .{ prompt_ids.len, effective_max_tokens, effective_ctx, req_id });
-
-    // ── sampling ──
-    var sampling = sampler.SamplingParams{
-        .temperature = temperature,
-        .top_p = top_p,
-        .top_k = top_k,
-        .min_p = req.minP(),
-        .repeat_penalty = repeat_penalty,
-        .presence_penalty = presence_penalty,
-        .frequency_penalty = frequency_penalty,
-        .seed = seed,
-    };
-    var sc: decode_constraints.SchemaConstraint = undefined;
-    var sc_init = false;
-    defer if (sc_init) sc.deinit();
-    if (grammar_schema_val) |sv| {
-        if (active_has_tools) {
-            log.info("[grammar] skipped JSON schema mask while tools are available (tool calls must remain reachable)\n", .{});
-        } else {
-            const tb = try lm.grammarTokenBytes(allocator, stream.io);
-            if (sc.initFromValue(allocator, sv, tb)) {
-                sc_init = true;
-                var deferred = false;
-                if (schema_proto_active) {
-                    sc.deferWithProtocol(&schema_proto);
-                    deferred = schema_proto.startState().phase != .json_body;
-                }
-                sc.constraint.row_masks = rowMaskedDrafter(lm);
-                sampling.constraint = &sc.constraint;
-                if (deferred) {
-                    log.info("[grammar] deferring JSON schema until the reasoning boundary (vocab={d}, mask={d}b)\n", .{ tb.bytes.len, sc.mask_buf.len });
-                } else {
-                    log.info("[grammar] enforcing JSON schema from token 0 (vocab={d}, mask={d}b)\n", .{ tb.bytes.len, sc.mask_buf.len });
-                }
-            } else |err| {
-                log.warn("[grammar] schema parse failed ({s})\n", .{@errorName(err)});
-            }
-        }
+    const owned_echo = try OwnedResponseEcho.init(allocator, stream.io, root, &cfg);
+    defer owned_echo.deinit(allocator);
+    if (cfg.is_stream) {
+        try sendResponsesStreamStart(allocator, stream, seq_num, &cfg, &owned_echo, prompt.tokenize_ns);
     }
 
-    // Enforced at decode: the bound closes the thought, so this surface parses a closed block.
-    var think_bound = request_arm.armThinkBound(allocator, lm.handle != null, lm.chat_config, tok, prompt_ids, enable_thinking, reasoning_budget);
-    defer if (think_bound) |tb| allocator.free(tb.forced);
-    if (think_bound) |*tb| sampling.think_bound = tb;
-    const surface_budget: i32 = if (sampling.think_bound != null) -1 else reasoning_budget;
-    var call_force = if (active_has_tools and lm.handle != null)
-        armCallForce(allocator, tok, chat_config, prompt_ids, enable_thinking, tool_choice, active_tools_json)
-    else
-        null;
-    defer if (call_force) |*cf| cf.deinit(allocator);
-    if (call_force) |*cf| sampling.call_force = cf;
-
-    // ── pre-allocate response id (used in streaming envelopes too) ──
-    const resp_id = try responses_mod.makeId(stream.io, allocator, "resp");
-    defer allocator.free(resp_id);
-    const esc_resp_id = try jsonEscape(allocator, resp_id);
-    defer allocator.free(esc_resp_id);
-    const esc_model = try jsonEscape(allocator, model_name);
-    defer allocator.free(esc_model);
-
-    // ── pre-render request echoes (live for both the streaming skeleton
-    // and the final completed envelope) ──
-    const echo_tools_json = try renderResponsesToolsEcho(allocator, root.get("tools"));
-    defer allocator.free(echo_tools_json);
-    const echo_tool_choice_json = try renderResponsesToolChoiceEcho(allocator, root.get("tool_choice"));
-    defer allocator.free(echo_tool_choice_json);
-    const echo_text_json = try renderResponsesTextEcho(allocator, root);
-    defer allocator.free(echo_text_json);
-    const echo_reasoning_json = try renderResponsesReasoningEcho(allocator, root);
-    defer allocator.free(echo_reasoning_json);
-    const echo_metadata_json = try renderResponsesMetadataEcho(allocator, root);
-    defer allocator.free(echo_metadata_json);
-
-    const response_echo = ResponseEcho{
-        .tools_json = echo_tools_json,
-        .tool_choice_json = echo_tool_choice_json,
-        .text_json = echo_text_json,
-        .reasoning_json = echo_reasoning_json,
-        .metadata_json = echo_metadata_json,
-        .instructions = instructions,
-        .truncation = truncation_echo,
-        .service_tier = service_tier_echo,
-        .safety_identifier = safety_identifier_echo,
-        .prompt_cache_key = prompt_cache_key_echo,
-        .temperature = temperature,
-        .top_p = top_p,
-        .presence_penalty = presence_penalty,
-        .frequency_penalty = frequency_penalty,
-        .parallel_tool_calls = parallel_tool_calls_echo,
-        .background = background_echo,
-        .max_output_tokens = req_max_output_tokens,
-        .max_tool_calls = max_tool_calls_echo,
+    const prompt_ids = prompt.rendered.ids;
+    const reply_ctx: ResponsesReplyContext = .{
+        .opens_think = request_arm.promptOpensThink(allocator, tok, prompt_ids),
+        .reading = generation_stream.replyReading(tok, armed.sampling),
+        .constrained_proto = decode_constraints.payloadRouted(armed.sampling.constraint),
+        .dialect = if (cfg.active_has_tools) try chat_mod.callDialect(allocator, chat_config) else null,
     };
 
-    // SSE event sequence counter, owned by the wrapper (see `handleResponses`).
-
-    // ── streaming: send SSE headers + response.created + response.in_progress ──
-    if (is_stream) {
-        if (stream.ws_mode == null) {
-            try sendSseHeaders(stream, "responses", SSE_ALLOW_HEADERS_DEFAULT);
-        }
-
-        // Skeleton envelope (status:in_progress, output:[]): usage is not measured yet, so it is null; the real
-        // numbers appear on the final `response.completed` envelope after generation.
-        const skel = try buildResponsesEnvelope(
-            stream.io,
-            allocator,
-            esc_resp_id,
-            esc_model,
-            "in_progress",
-            "[]",
-            null,
-            store_echo,
-            prev_id,
-            false,
-            false,
-            null,
-            null,
-            response_echo,
-            0,
-            0,
-            tokenize_ns,
-            0,
-        );
-        defer allocator.free(skel);
-        const skel_noted = try withEffortNoticeJson(allocator, skel, stream.effort_notice_json);
-        defer allocator.free(skel_noted);
-        const created_payload = try std.fmt.allocPrint(allocator, "{{\"type\":\"response.created\",\"response\":{s}}}", .{skel_noted});
-        defer allocator.free(created_payload);
-        try sendResponsesEvent(allocator, stream, seq_num, "response.created", created_payload);
-        const ip_payload = try std.fmt.allocPrint(allocator, "{{\"type\":\"response.in_progress\",\"response\":{s}}}", .{skel_noted});
-        defer allocator.free(ip_payload);
-        try sendResponsesEvent(allocator, stream, seq_num, "response.in_progress", ip_payload);
-    }
-
-    // ── generate (streaming path: emit deltas live; non-streaming: existing) ──
-    const none_end = try request_policy.noneEndFor(allocator, lm.handle != null, tok, chat_config, tool_choice, config.eosTokenSlice());
-    defer none_end.deinit(allocator);
-    const eos_slice = none_end.eos_ids;
-
-    const opens_think = promptOpensThink(allocator, tok, prompt_ids);
-    const reading = generation_stream.replyReading(tok, sampling);
-    const constrained_proto = decode_constraints.payloadRouted(sampling.constraint);
-    const dialect: ?tool_syntax.Dialect = if (active_has_tools) try chat_mod.callDialect(allocator, chat_config) else null;
-
-    // Streaming bookkeeping. When we live-stream a reasoning, message, or
-    // early-opened function_call item, the sink tracks its id + monotonic
-    // output_index so the shared post-loop tail closes or completes it in place.
-    var nonstream_tool_stream: tool_progress.Progress = .{};
-    defer nonstream_tool_stream.deinit(allocator);
     var rs_opt: ?reply_stream.ReplyStream = null;
     defer if (rs_opt) |*rs| rs.deinit(allocator);
     var sink = ResponsesSink{
         .allocator = allocator,
         .stream = stream,
         .seq = seq_num,
-        .surface_budget = surface_budget,
+        .surface_budget = armed.surface_budget,
         .request_tools = root.get("tools"),
     };
     defer sink.deinit();
 
-    // Wave 1.A: per-request KV-quant override (Responses path mirror).
-
-    const thought: generation_stream.ThoughtResume = .{
-        .chat_config = &render_config,
-        .messages = prompt_messages,
-        .tools_json = active_tools_json,
-        .tool_choice_instruction = active_tool_choice_instruction,
-        .enable_thinking = enable_thinking,
-        .effort = template_effort,
-        .stops = stop_sequences.items,
-        .has_tools = active_has_tools,
-        .allow_parallel = parallel_tool_calls_echo,
-        .tool_choice = if (active_has_tools) tool_choice else .auto,
-        .kept = generation_stream.ThoughtResume.keptFor(false, req_media.chain.len > 0, sampling.constraint != null),
-    };
-    var result: generate_mod.GenerationResult = undefined;
-    if (is_stream) {
-        // Pick speculative-decoding mode for the streaming Responses path.
-        const stream_mode = pickStreamMode(enable_drafter_resp, enable_mtp_resp, lm.dflash != null, lm.mtp != null, sampling);
-        if (stream_mode == .drafter) log.info("  drafter=enabled (streaming responses, block_size={d}) req={d}\n", .{ lm.drafter_block_size, req_id });
-        if (stream_mode == .mtp) log.info("  {s}=enabled (streaming responses, depth={d}) req={d}\n", .{ request_admission.headDrafterName(lm), lm.mtp_depth, req_id });
-        noteMtpRefused(enable_mtp_resp, lm.mtp != null, sampling);
-
-        // Transfer vision ownership into the slot.
-        const slot_ve_resp = req_media.deferred;
-        req_media.deferred = null;
-        const slot_mrope_resp = req_media.mrope;
-        req_media.mrope = .{};
-        const sch = server_state.global_scheduler.?;
-        var submitted = try stream_pump.submitStreamSlot(sch, tok, .{
-            .request_id = req_id,
-            .model = lm,
-            .prompt_ids = prompt_ids,
-            .full_prompt = prompt_ids,
-            .cached_tokens = 0,
-            .has_tools = active_has_tools,
-            .enable_thinking = enable_thinking,
-            .sampling = sampling,
-            .eos_token_ids = eos_slice,
-            .max_tokens = effective_max_tokens,
-            .timeout_ns = getTimeoutNs(),
-            .enable_drafter = stream_mode == .drafter,
-            .dflash = if (stream_mode == .drafter) lm.dflash else null,
-            .drafter_block_size = lm.drafter_block_size,
-            .allow_batch_mtp = allow_batch_mtp,
-            .enable_mtp = stream_mode == .mtp,
-            .mtp = if (stream_mode == .mtp) lm.mtp else null,
-            .mtp_depth = lm.mtp_depth,
-            .deferred_media = slot_ve_resp,
-            .vision_key = prefix_cache_mod.chainKey(req_media.chain),
-            .media_chain = req_media.chain,
-            .cache_key = cache_key,
-            .mrope_pos = slot_mrope_resp.pos,
-            .mrope_total = slot_mrope_resp.total,
-            .mrope_delta = slot_mrope_resp.delta,
-            .kv_quant_config = kv_quant_override,
-        }, stream_mode, eos_slice, &thought);
-        defer submitted.deinit(allocator, sch);
-
-        rs_opt = reply_stream.ReplyStream.init(.{
-            .reading = reading,
-            .prompt_opened_think = opens_think,
-            .enable_thinking = enable_thinking,
-            .surface_budget = surface_budget,
-            .constrained_proto = if (constrained_proto) sampling.constraint.?.proto.? else null,
-            .has_tools = active_has_tools,
-            .live_tool_gate = true,
-            .tools_json = active_tools_json,
-            .allow_parallel_tools = parallel_tool_calls_echo,
-            .dialect = dialect,
-            .tool_progress_policy = .{ .closed_thought_first = true },
-            .stop_sequences = stop_sequences.items,
-            .capture_raw_text = true,
-            .capture_delivered_reasoning = true,
-        });
-
-        var pr = try stream_pump.run(allocator, stream, &submitted.ts, &rs_opt.?, .{
-            .request_id = req_id,
-            .tok = tok,
-            .sch = sch,
-            .keepalive_style = .sse_comment,
-            .capture_token_ids = true,
-        }, &sink);
-        defer pr.deinit(allocator);
-
-        if (pr.client_gone) {
-            // Peer disconnected mid-decode. We've already cancelled the slot;
-            // tear down without spending more I/O on terminal envelope events
-            // (which would just fail or pile into a dead socket buffer).
-            log.info("  <- {d}+{d} tokens streamed [client_disconnect] req={d}\n", .{ pr.prompt_tokens, pr.completion_tokens, req_id });
-            return;
-        }
-
-        const raw_text_owned = try rs_opt.?.raw_text.toOwnedSlice(allocator);
-        errdefer allocator.free(raw_text_owned);
-        const token_ids_owned = try pr.generated_ids.toOwnedSlice(allocator);
-        result = submitted.ts.result(
-            raw_text_owned,
-            token_ids_owned,
-            pr.finish_reason,
-            if (rs_opt.?.delivery) |d| d.payload_byte else null,
-            pr.stop_matched,
-        );
-    } else {
-        // Non-streaming Responses: `requestSpecModes` (DFlash > MTP > drafter
-        // > drafter) so /v1/responses gets the same speedup as /v1/chat/completions.
-        const spec = requestSpecModes(enable_drafter_resp, enable_mtp_resp, lm.dflash != null, lm.mtp != null, sampling);
-        const use_mtp = spec.use_mtp;
-        const use_drafter = spec.use_drafter;
-        // Transfer vision ownership into the slot.
-        const slot_ve_ns = req_media.deferred;
-        req_media.deferred = null;
-        const slot_mrope_ns = req_media.mrope;
-        req_media.mrope = .{};
-        // Propagates to `handleResponses`' one error arm, shared with the streaming half.
-        result = try nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, effective_max_tokens, sampling, eos_slice, 0, active_has_tools, enable_thinking, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve_ns, req_media.chain, cache_key, slot_mrope_ns, kv_quant_override, stream, .{ .stops = stop_sequences.items }, &thought, req_id);
-    }
+    const result = (try runResponsesGeneration(allocator, stream, lm, tok, &cfg, prompt_ids, &armed, reply_ctx, &rs_opt, &sink, req_id)) orelse return;
     defer result.deinit(allocator);
 
-    // ── apply stop sequences, split calls ──
-    var ended = try reply_mod.settle(allocator, generation_stream.generatedOf(&result), .{
-        .reading = reading,
-        .stops = stop_sequences.items,
-        .normalize = !constrained_proto,
-        .has_tools = active_has_tools,
-        .tools_json = active_tools_json,
-        .allow_parallel = parallel_tool_calls_echo,
-        .dialect = dialect,
-        .opens_think = opens_think,
-    });
-    defer ended.deinit(allocator);
-    const final_text = ended.text;
-    const finish_reason = ended.finish_reason;
-
-    if (!responsesStoresFinish(finish_reason, true)) {
-        log.info("  <- {d}+{d} tokens [client_disconnect] req={d}\n", .{ result.prompt_tokens, result.completion_tokens, req_id });
-        return;
-    }
-    var perf_buf: [160]u8 = undefined;
-    const perf = generation_stream.formatPerfBracket(&perf_buf, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns);
-    log.info("  <- {d}+{d} tokens{s} [{s}] [{s}] req={d}\n", .{ result.prompt_tokens, result.completion_tokens, if (is_stream) " streamed" else "", perf, finish_reason, req_id });
-
-    const status_str: []const u8 = if (std.mem.eql(u8, finish_reason, "length")) "incomplete" else "completed";
-
-    // ── split thinking & tool calls ──
-    // Reasoning the model actually generated is always delivered — the
-    // request's thinking flag shaped the PROMPT (think_tags.noThinkTailSuffix),
-    // never the delivery.
-    var routed: ?rp_mod.Delivery = null;
-    defer if (routed) |*d| d.deinit(allocator);
-    const think_split = try request_arm.splitConstrainedResponse(reading, allocator, &routed, sampling.constraint, final_text, result.constraint_payload_byte, false, opens_think);
-    var reasoning_capped: ?[]const u8 = null;
-    defer if (reasoning_capped) |rc| allocator.free(rc);
-    const reasoning_text = try resolvedStreamReasoningText(
-        allocator,
-        tok,
-        stream,
-        seq_num,
-        is_stream,
-        if (routed) |*d| d else null,
-        surface_budget,
-        &sink,
-        if (rs_opt) |*rs| rs.delivered_reasoning.items else null,
-        think_split.reasoning_content,
-        &reasoning_capped,
-    );
-    const visible_text: []const u8 = think_split.content;
-
-    const tool_calls: ?[]tool_syntax.ParsedToolCall = if (ended.reply) |r| r.calls else null;
-
-    // ── build output[] array (shared between streaming + non-streaming) ──
-    var out_buf = std.ArrayList(u8).empty;
-    defer out_buf.deinit(allocator);
-    var emitted_tool_calls = std.ArrayList(chat_mod.ToolCall).empty;
-    defer {
-        for (emitted_tool_calls.items) |tc| allocator.free(tc.id);
-        emitted_tool_calls.deinit(allocator);
-    }
-
-    // The message item carries the text before the markup beside any call, as chat does.
-    const raw_message_item = responsesMessageText(reading, opens_think, allocator, root.get("tools"), tool_calls, final_text, visible_text);
-    const message_item = try resolvedStreamMessageText(allocator, stream, seq_num, is_stream, &sink, raw_message_item);
-    const message_text = message_item orelse "";
-
-    const reply_calls: []const tool_syntax.ParsedToolCall = tool_calls orelse &.{};
-    const active_tool_stream: *tool_progress.Progress = if (rs_opt) |*rs| &rs.tool_stream else &nonstream_tool_stream;
-    try emitResponsesOutputItems(
-        allocator,
-        stream,
-        seq_num,
-        is_stream,
-        root.get("tools"),
-        &sink,
-        active_tool_stream,
-        &out_buf,
-        &emitted_tool_calls,
-        reasoning_text,
-        message_item,
-        reply_calls,
-    );
-
-    // ── envelope ──
-    const is_incomplete = std.mem.eql(u8, status_str, "incomplete");
-    const is_completed_status = std.mem.eql(u8, status_str, "completed") or is_incomplete;
-    // reasoning token count for usage.output_tokens_details: counts the generated
-    // tokens backing the delivered reasoning, never a tok.encode re-encoding.
-    const reasoning_tok_count: u32 = responsesReasoningTokenCount(allocator, tok, reading, opens_think, result.token_ids, reasoning_text);
-    const envelope = try buildResponsesEnvelope(
-        stream.io,
-        allocator,
-        esc_resp_id,
-        esc_model,
-        status_str,
-        out_buf.items,
-        .{
-            .input_tokens = result.prompt_tokens,
-            .output_tokens = result.completion_tokens,
-            .cached_input_tokens = result.cached_tokens,
-            .reasoning_output_tokens = reasoning_tok_count,
-        },
-        store_echo,
-        prev_id,
-        is_incomplete,
-        is_completed_status,
-        result.finish_details,
-        ended.declined,
-        response_echo,
-        result.prefill_ns,
-        result.decode_ns,
-        tokenize_ns,
-        result.completion_tokens,
-    );
-    defer allocator.free(envelope);
-    const envelope_noted = try withEffortNoticeJson(allocator, envelope, stream.effort_notice_json);
-    defer allocator.free(envelope_noted);
-
-    // ── store response ──
-    if (responsesStoresFinish(finish_reason, should_store)) {
-        const stored_tool_calls: ?[]const chat_mod.ToolCall = if (emitted_tool_calls.items.len > 0) emitted_tool_calls.items else null;
-        const into: KeepIn = if (turn.kept) |k| .{ .caller = k } else .{ .store = responseStore() };
-        storeResponse(stream.io, allocator, into, resp_id, model_name, status_str, envelope_noted, pi.messages.items, message_text, reasoning_text, stored_tool_calls, result.finish_details) catch |err| {
-            log.warn("[responses] store failed: {s}\n", .{@errorName(err)});
-        };
-    }
-
-    if (is_stream) {
-        // A reply cut by max_output_tokens ends in response.incomplete, as OpenAI's does.
-        const terminal = if (is_incomplete) "response.incomplete" else "response.completed";
-        const terminal_payload = try std.fmt.allocPrint(allocator, "{{\"type\":\"{s}\",\"response\":{s}}}", .{ terminal, envelope_noted });
-        defer allocator.free(terminal_payload);
-        try sendResponsesEvent(allocator, stream, seq_num, terminal, terminal_payload);
-        // OpenAI terminates the Responses HTTP SSE stream with the same
-        // `data: [DONE]` sentinel as chat completions; generic SSE middleware
-        // keys stream end off it. The WS transport must NOT get one — its
-        // per-response terminator is the `response.completed` (or `.incomplete`) event, and a
-        // trailing [DONE] frame would be misread as the NEXT turn's marker
-        // on a chained session (see the WS turn loop below).
-        if (stream.ws_mode == null) {
-            logHttpSseData("[DONE]");
-            try stream.writeAll("data: [DONE]\n\n");
-        }
-    } else {
-        try sendResponse(stream, "200 OK", "application/json", envelope_noted);
-    }
+    try finishResponsesTurn(allocator, stream, seq_num, tok, root, &cfg, &prompt, &armed, &owned_echo, reply_ctx, &rs_opt, &sink, &result, turn, req_id);
 }
 
 // ─── Response envelope echo helpers ──────────────────────────────────────
@@ -1180,7 +1192,7 @@ fn appendFunctionToolEcho(allocator: std.mem.Allocator, buf: *std.ArrayList(u8),
 
     try buf.appendSlice(allocator, "{\"type\":\"function\",\"name\":");
     if (name_v) |nv| if (nv == .string) {
-        const e = try jsonEscape(allocator, nv.string);
+        const e = try json_text.jsonEscape(allocator, nv.string);
         defer allocator.free(e);
         try buf.appendSlice(allocator, e);
     } else {
@@ -1190,7 +1202,7 @@ fn appendFunctionToolEcho(allocator: std.mem.Allocator, buf: *std.ArrayList(u8),
     }
     try buf.appendSlice(allocator, ",\"description\":");
     if (desc_v) |dv| if (dv == .string) {
-        const e = try jsonEscape(allocator, dv.string);
+        const e = try json_text.jsonEscape(allocator, dv.string);
         defer allocator.free(e);
         try buf.appendSlice(allocator, e);
     } else {
@@ -1262,7 +1274,7 @@ fn appendNamespaceToolEcho(allocator: std.mem.Allocator, buf: *std.ArrayList(u8)
 /// A JSON string for a string value, `null` for anything else.
 fn appendEscapedString(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), v: ?std.json.Value) !void {
     const text = if (v) |x| (if (x == .string) x.string else null) else null;
-    const e = try jsonEscape(allocator, text orelse {
+    const e = try json_text.jsonEscape(allocator, text orelse {
         try buf.appendSlice(allocator, "null");
         return;
     });
@@ -1289,7 +1301,7 @@ fn renderResponsesToolChoiceEcho(allocator: std.mem.Allocator, tc_val: ?std.json
                     };
                 };
                 if (name.len > 0) {
-                    const esc = try jsonEscape(allocator, name);
+                    const esc = try json_text.jsonEscape(allocator, name);
                     defer allocator.free(esc);
                     return try std.fmt.allocPrint(allocator, "{{\"type\":\"function\",\"name\":{s}}}", .{esc});
                 }
@@ -1434,11 +1446,11 @@ fn buildResponsesEnvelope(
     try buf.appendSlice(allocator, esc_resp_id);
 
     try buf.appendSlice(allocator, ",\"object\":\"response\",\"created_at\":");
-    try buf.appendSlice(allocator, try std.fmt.bufPrint(&num_buf, "{d}", .{nowSecs(io)}));
+    try buf.appendSlice(allocator, try std.fmt.bufPrint(&num_buf, "{d}", .{io_util.nowSecs(io)}));
 
     if (completed) {
         try buf.appendSlice(allocator, ",\"completed_at\":");
-        try buf.appendSlice(allocator, try std.fmt.bufPrint(&num_buf, "{d}", .{nowSecs(io)}));
+        try buf.appendSlice(allocator, try std.fmt.bufPrint(&num_buf, "{d}", .{io_util.nowSecs(io)}));
     } else {
         try buf.appendSlice(allocator, ",\"completed_at\":null");
     }
@@ -1460,7 +1472,7 @@ fn buildResponsesEnvelope(
     try buf.appendSlice(allocator, esc_model);
 
     if (prev_id) |pid| {
-        const esc_pid = try jsonEscape(allocator, pid);
+        const esc_pid = try json_text.jsonEscape(allocator, pid);
         defer allocator.free(esc_pid);
         try buf.appendSlice(allocator, ",\"previous_response_id\":");
         try buf.appendSlice(allocator, esc_pid);
@@ -1469,7 +1481,7 @@ fn buildResponsesEnvelope(
     }
 
     if (echo.instructions) |s| {
-        const esc = try jsonEscape(allocator, s);
+        const esc = try json_text.jsonEscape(allocator, s);
         defer allocator.free(esc);
         try buf.appendSlice(allocator, ",\"instructions\":");
         try buf.appendSlice(allocator, esc);
@@ -1549,7 +1561,7 @@ fn buildResponsesEnvelope(
     try buf.appendSlice(allocator, if (echo.background) "true" else "false");
 
     {
-        const esc = try jsonEscape(allocator, echo.service_tier);
+        const esc = try json_text.jsonEscape(allocator, echo.service_tier);
         defer allocator.free(esc);
         try buf.appendSlice(allocator, ",\"service_tier\":");
         try buf.appendSlice(allocator, esc);
@@ -1559,7 +1571,7 @@ fn buildResponsesEnvelope(
     try buf.appendSlice(allocator, echo.metadata_json);
 
     if (echo.safety_identifier) |s| {
-        const esc = try jsonEscape(allocator, s);
+        const esc = try json_text.jsonEscape(allocator, s);
         defer allocator.free(esc);
         try buf.appendSlice(allocator, ",\"safety_identifier\":");
         try buf.appendSlice(allocator, esc);
@@ -1568,7 +1580,7 @@ fn buildResponsesEnvelope(
     }
 
     if (echo.prompt_cache_key) |s| {
-        const esc = try jsonEscape(allocator, s);
+        const esc = try json_text.jsonEscape(allocator, s);
         defer allocator.free(esc);
         try buf.appendSlice(allocator, ",\"prompt_cache_key\":");
         try buf.appendSlice(allocator, esc);
@@ -1579,7 +1591,7 @@ fn buildResponsesEnvelope(
     // Iteration 1 timings extension. Reuses the chat-completions
     // formatter so any future field added there appears on Responses too
     // without a second touch point.
-    const timings_obj = try formatTimingsObject(allocator, input_tokens, cached_input_tokens, completion_tokens_for_timings, prefill_ns, decode_ns, tokenize_ns);
+    const timings_obj = try generation_stream.formatTimingsObject(allocator, input_tokens, cached_input_tokens, completion_tokens_for_timings, prefill_ns, decode_ns, tokenize_ns);
     defer allocator.free(timings_obj);
     if (timings_obj.len > 0) {
         try buf.appendSlice(allocator, ",\"timings\":");
@@ -1599,21 +1611,21 @@ fn emitResponsesReasoningStart(
     output_index: u32,
     item_id: []const u8,
 ) !void {
-    const esc_id = try jsonEscape(allocator, item_id);
+    const esc_id = try json_text.jsonEscape(allocator, item_id);
     defer allocator.free(esc_id);
     {
         const item_added = try std.fmt.allocPrint(allocator,
             \\{{"type":"response.output_item.added","output_index":{d},"item":{{"type":"reasoning","id":{s},"summary":[]}}}}
         , .{ output_index, esc_id });
         defer allocator.free(item_added);
-        try sendResponsesEvent(allocator, stream, seq, "response.output_item.added", item_added);
+        try http_conn.sendResponsesEvent(allocator, stream, seq, "response.output_item.added", item_added);
     }
     {
         const part_added = try std.fmt.allocPrint(allocator,
             \\{{"type":"response.reasoning_summary_part.added","item_id":{s},"output_index":{d},"summary_index":0,"part":{{"type":"summary_text","text":""}}}}
         , .{ esc_id, output_index });
         defer allocator.free(part_added);
-        try sendResponsesEvent(allocator, stream, seq, "response.reasoning_summary_part.added", part_added);
+        try http_conn.sendResponsesEvent(allocator, stream, seq, "response.reasoning_summary_part.added", part_added);
     }
 }
 
@@ -1937,15 +1949,15 @@ fn emitResponsesReasoningDelta(
     delta_text: []const u8,
 ) !void {
     if (delta_text.len == 0) return;
-    const esc_id = try jsonEscape(allocator, item_id);
+    const esc_id = try json_text.jsonEscape(allocator, item_id);
     defer allocator.free(esc_id);
-    const esc_delta = try jsonEscape(allocator, delta_text);
+    const esc_delta = try json_text.jsonEscape(allocator, delta_text);
     defer allocator.free(esc_delta);
     const delta = try std.fmt.allocPrint(allocator,
         \\{{"type":"response.reasoning_summary_text.delta","item_id":{s},"output_index":{d},"summary_index":0,"delta":{s}}}
     , .{ esc_id, output_index, esc_delta });
     defer allocator.free(delta);
-    try sendResponsesEvent(allocator, stream, seq, "response.reasoning_summary_text.delta", delta);
+    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.reasoning_summary_text.delta", delta);
 }
 
 /// Emit reasoning_summary_text.done + reasoning_summary_part.done + output_item.done.
@@ -1957,30 +1969,30 @@ fn emitResponsesReasoningEnd(
     item_id: []const u8,
     full_text: []const u8,
 ) !void {
-    const esc_id = try jsonEscape(allocator, item_id);
+    const esc_id = try json_text.jsonEscape(allocator, item_id);
     defer allocator.free(esc_id);
-    const esc_text = try jsonEscape(allocator, full_text);
+    const esc_text = try json_text.jsonEscape(allocator, full_text);
     defer allocator.free(esc_text);
     {
         const done = try std.fmt.allocPrint(allocator,
             \\{{"type":"response.reasoning_summary_text.done","item_id":{s},"output_index":{d},"summary_index":0,"text":{s}}}
         , .{ esc_id, output_index, esc_text });
         defer allocator.free(done);
-        try sendResponsesEvent(allocator, stream, seq, "response.reasoning_summary_text.done", done);
+        try http_conn.sendResponsesEvent(allocator, stream, seq, "response.reasoning_summary_text.done", done);
     }
     {
         const part_done = try std.fmt.allocPrint(allocator,
             \\{{"type":"response.reasoning_summary_part.done","item_id":{s},"output_index":{d},"summary_index":0,"part":{{"type":"summary_text","text":{s}}}}}
         , .{ esc_id, output_index, esc_text });
         defer allocator.free(part_done);
-        try sendResponsesEvent(allocator, stream, seq, "response.reasoning_summary_part.done", part_done);
+        try http_conn.sendResponsesEvent(allocator, stream, seq, "response.reasoning_summary_part.done", part_done);
     }
     {
         const item_done = try std.fmt.allocPrint(allocator,
             \\{{"type":"response.output_item.done","output_index":{d},"item":{{"type":"reasoning","id":{s},"summary":[{{"type":"summary_text","text":{s}}}]}}}}
         , .{ output_index, esc_id, esc_text });
         defer allocator.free(item_done);
-        try sendResponsesEvent(allocator, stream, seq, "response.output_item.done", item_done);
+        try http_conn.sendResponsesEvent(allocator, stream, seq, "response.output_item.done", item_done);
     }
 }
 
@@ -2020,7 +2032,7 @@ fn sendResponsesCallItemEvent(allocator: std.mem.Allocator, stream: *Conn, seq: 
     try buf.print(allocator, "{{\"type\":\"{s}\",\"output_index\":{d},\"item\":", .{ event, output_index });
     try responses_mod.appendFunctionCallItem(allocator, &buf, call);
     try buf.append(allocator, '}');
-    try sendResponsesEvent(allocator, stream, seq, event, buf.items);
+    try http_conn.sendResponsesEvent(allocator, stream, seq, event, buf.items);
 }
 
 /// The function_call item opening: `output_item.added` with its arguments empty.
@@ -2034,22 +2046,22 @@ fn emitResponsesFunctionCallAdded(allocator: std.mem.Allocator, stream: *Conn, s
 /// A `function_call_arguments.delta` of the item (empty: nothing added to its arguments, which a client still counts
 /// as an event).
 fn emitResponsesFunctionCallDelta(allocator: std.mem.Allocator, stream: *Conn, seq: *u64, output_index: u32, fc_id: []const u8, delta_text: []const u8) !void {
-    const esc_id = try jsonEscape(allocator, fc_id);
+    const esc_id = try json_text.jsonEscape(allocator, fc_id);
     defer allocator.free(esc_id);
-    const esc_delta = try jsonEscape(allocator, delta_text);
+    const esc_delta = try json_text.jsonEscape(allocator, delta_text);
     defer allocator.free(esc_delta);
     const delta = try std.fmt.allocPrint(allocator,
         \\{{"type":"response.function_call_arguments.delta","item_id":{s},"output_index":{d},"delta":{s}}}
     , .{ esc_id, output_index, esc_delta });
     defer allocator.free(delta);
-    try sendResponsesEvent(allocator, stream, seq, "response.function_call_arguments.delta", delta);
+    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.function_call_arguments.delta", delta);
 }
 
 /// What an opened function_call item still owes: its arguments as one delta, then `.done` and `output_item.done`.
 fn emitResponsesFunctionCallRest(allocator: std.mem.Allocator, stream: *Conn, seq: *u64, output_index: u32, call: responses_mod.CallItem) !void {
-    const esc_id = try jsonEscape(allocator, call.id);
+    const esc_id = try json_text.jsonEscape(allocator, call.id);
     defer allocator.free(esc_id);
-    const esc_args = try jsonEscape(allocator, call.arguments);
+    const esc_args = try json_text.jsonEscape(allocator, call.arguments);
     defer allocator.free(esc_args);
     try emitResponsesFunctionCallDelta(allocator, stream, seq, output_index, call.id, call.arguments);
     {
@@ -2057,7 +2069,7 @@ fn emitResponsesFunctionCallRest(allocator: std.mem.Allocator, stream: *Conn, se
             \\{{"type":"response.function_call_arguments.done","item_id":{s},"output_index":{d},"arguments":{s}}}
         , .{ esc_id, output_index, esc_args });
         defer allocator.free(done);
-        try sendResponsesEvent(allocator, stream, seq, "response.function_call_arguments.done", done);
+        try http_conn.sendResponsesEvent(allocator, stream, seq, "response.function_call_arguments.done", done);
     }
     try sendResponsesCallItemEvent(allocator, stream, seq, "response.output_item.done", output_index, call);
 }
@@ -2071,21 +2083,21 @@ fn emitResponsesMessageStart(
     output_index: u32,
     item_id: []const u8,
 ) !void {
-    const esc_id = try jsonEscape(allocator, item_id);
+    const esc_id = try json_text.jsonEscape(allocator, item_id);
     defer allocator.free(esc_id);
     {
         const item_added = try std.fmt.allocPrint(allocator,
             \\{{"type":"response.output_item.added","output_index":{d},"item":{{"type":"message","id":{s},"role":"assistant","status":"in_progress","content":[]}}}}
         , .{ output_index, esc_id });
         defer allocator.free(item_added);
-        try sendResponsesEvent(allocator, stream, seq, "response.output_item.added", item_added);
+        try http_conn.sendResponsesEvent(allocator, stream, seq, "response.output_item.added", item_added);
     }
     {
         const part_added = try std.fmt.allocPrint(allocator,
             \\{{"type":"response.content_part.added","item_id":{s},"output_index":{d},"content_index":0,"part":{{"type":"output_text","text":"","annotations":[]}}}}
         , .{ esc_id, output_index });
         defer allocator.free(part_added);
-        try sendResponsesEvent(allocator, stream, seq, "response.content_part.added", part_added);
+        try http_conn.sendResponsesEvent(allocator, stream, seq, "response.content_part.added", part_added);
     }
 }
 
@@ -2099,15 +2111,15 @@ fn emitResponsesMessageDelta(
     delta_text: []const u8,
 ) !void {
     if (delta_text.len == 0) return;
-    const esc_id = try jsonEscape(allocator, item_id);
+    const esc_id = try json_text.jsonEscape(allocator, item_id);
     defer allocator.free(esc_id);
-    const esc_delta = try jsonEscape(allocator, delta_text);
+    const esc_delta = try json_text.jsonEscape(allocator, delta_text);
     defer allocator.free(esc_delta);
     const delta = try std.fmt.allocPrint(allocator,
         \\{{"type":"response.output_text.delta","item_id":{s},"output_index":{d},"content_index":0,"delta":{s}}}
     , .{ esc_id, output_index, esc_delta });
     defer allocator.free(delta);
-    try sendResponsesEvent(allocator, stream, seq, "response.output_text.delta", delta);
+    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.output_text.delta", delta);
 }
 
 /// Emit output_text.done + content_part.done + output_item.done.
@@ -2119,30 +2131,30 @@ fn emitResponsesMessageEnd(
     item_id: []const u8,
     full_text: []const u8,
 ) !void {
-    const esc_id = try jsonEscape(allocator, item_id);
+    const esc_id = try json_text.jsonEscape(allocator, item_id);
     defer allocator.free(esc_id);
-    const esc_text = try jsonEscape(allocator, full_text);
+    const esc_text = try json_text.jsonEscape(allocator, full_text);
     defer allocator.free(esc_text);
     {
         const done = try std.fmt.allocPrint(allocator,
             \\{{"type":"response.output_text.done","item_id":{s},"output_index":{d},"content_index":0,"text":{s}}}
         , .{ esc_id, output_index, esc_text });
         defer allocator.free(done);
-        try sendResponsesEvent(allocator, stream, seq, "response.output_text.done", done);
+        try http_conn.sendResponsesEvent(allocator, stream, seq, "response.output_text.done", done);
     }
     {
         const part_done = try std.fmt.allocPrint(allocator,
             \\{{"type":"response.content_part.done","item_id":{s},"output_index":{d},"content_index":0,"part":{{"type":"output_text","text":{s},"annotations":[]}}}}
         , .{ esc_id, output_index, esc_text });
         defer allocator.free(part_done);
-        try sendResponsesEvent(allocator, stream, seq, "response.content_part.done", part_done);
+        try http_conn.sendResponsesEvent(allocator, stream, seq, "response.content_part.done", part_done);
     }
     {
         const item_done = try std.fmt.allocPrint(allocator,
             \\{{"type":"response.output_item.done","output_index":{d},"item":{{"type":"message","id":{s},"role":"assistant","status":"completed","content":[{{"type":"output_text","text":{s},"annotations":[]}}]}}}}
         , .{ output_index, esc_id, esc_text });
         defer allocator.free(item_done);
-        try sendResponsesEvent(allocator, stream, seq, "response.output_item.done", item_done);
+        try http_conn.sendResponsesEvent(allocator, stream, seq, "response.output_item.done", item_done);
     }
 }
 
@@ -2188,7 +2200,7 @@ fn storeResponse(
     const a = arena.allocator();
 
     // Keep the response retrievable, but never replay a loop-cut assistant turn.
-    const keep_assistant = shouldParseToolCalls(finish_details);
+    const keep_assistant = reply_mod.shouldParseToolCalls(finish_details);
 
     // Deep-copy input messages.
     const total_msgs = input_messages.len + @intFromBool(keep_assistant);
@@ -2242,7 +2254,7 @@ fn storeResponse(
 
     sr.* = .{
         .id = try a.dupe(u8, resp_id),
-        .created_at = nowSecs(io),
+        .created_at = io_util.nowSecs(io),
         .model = try a.dupe(u8, model_name),
         .status = try a.dupe(u8, status_str),
         .body_json = try a.dupe(u8, body_json),
@@ -4671,7 +4683,7 @@ pub fn handleResponsesWebSocket(
     ws_mod.handshake(stream, headers) catch |err| switch (err) {
         error.WsHandshake => {
             log.warn("WS handshake refused: no Sec-WebSocket-Key\n", .{});
-            return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "A WebSocket upgrade needs its Sec-WebSocket-Key header", 400);
+            return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "A WebSocket upgrade needs its Sec-WebSocket-Key header", 400);
         },
         else => return err,
     };
@@ -4828,7 +4840,7 @@ fn buildResponsesBodyFromWsRequest(allocator: std.mem.Allocator, root: std.json.
         if (std.mem.eql(u8, k, "store")) store_seen = true;
         if (!first) try buf.append(allocator, ',');
         first = false;
-        const ek = try jsonEscape(allocator, k);
+        const ek = try json_text.jsonEscape(allocator, k);
         defer allocator.free(ek);
         try buf.appendSlice(allocator, ek);
         try buf.append(allocator, ':');
@@ -4902,7 +4914,7 @@ test "a generation refusal reaches the client whole: the longest of each kind, i
     for ([_]Kind{ .{ .err = error.PrefillDoesNotFit, .context = fits }, .{ .err = error.PrefillDoesNotFit, .context = alone }, .{ .err = error.PrefillChunkDoesNotFit, .forward = true }, .{ .err = error.MediaRefused, .media = true } }) |kind| {
         const want = if (kind.context) |c| try bills.memoryContextRefusalMessage(a, c) else try a.dupe(u8, if (kind.forward) &forward else media.text());
         defer a.free(want);
-        const esc = try http.jsonEscape(a, want);
+        const esc = try json_text.jsonEscape(a, want);
         defer a.free(esc);
         for ([_]?generation_stream.ErrorSurface{ .openai, .anthropic, .{ .responses = &seq }, null }) |surface| for ([_]bool{ false, true }) |streamed| {
             if (surface == null and streamed) continue;

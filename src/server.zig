@@ -40,6 +40,7 @@ const responses_api = @import("responses_api.zig");
 const generation_stream = @import("generation_stream.zig");
 const http_conn = @import("http_conn.zig");
 const http_head = @import("http_head.zig");
+const http_routes = @import("http_routes.zig");
 const boot_gate = @import("boot_gate.zig");
 const fd_limits = @import("fd_limits.zig");
 const request_media = @import("request_media.zig");
@@ -59,35 +60,6 @@ const bills_refusal = @import("bills_refusal.zig");
 const streaming_budget = @import("streaming_budget.zig");
 const gpu_mem = @import("gpu_mem.zig");
 
-const manualContext = bills_policy.manualContext;
-const resolvedPrefixCacheMem = bills_policy.resolvedPrefixCacheMem;
-const clearResolvedPrefixCacheMem = bills_policy.clearResolvedPrefixCacheMem;
-const diskAsk = bills_policy.diskAsk;
-const diskTierOn = bills_policy.diskTierOn;
-const effectiveSsmCheckpointStride = bills_policy.effectiveSsmCheckpointStride;
-const getEffectiveContextLength = bills_mlx.getEffectiveContextLength;
-const warnUserWireLimit = bills_refusal.warnUserWireLimit;
-const mlxCacheLimitBytes = bills_machine.mlxCacheLimitBytes;
-const loadServingBill = bills.loadServingBill;
-const requestPrefillChunkNow = bills.requestPrefillChunkNow;
-const adaptivePrefillChunkEnabled = bills_ledger.adaptivePrefillChunkEnabled;
-const adaptivePrefillWidenStillFits = bills.adaptivePrefillWidenStillFits;
-const adaptivePrefillWidthNow = bills.adaptivePrefillWidthNow;
-const prefillFitsNow = bills.prefillFitsNow;
-const prefillBillNumbersNow = bills.prefillBillNumbersNow;
-const logPrefillRefusal = bills.logPrefillRefusal;
-
-const startupRefusal = http.startupRefusal;
-const sendResponse = http_conn.sendResponse;
-const sendResponseQuiet = http_conn.sendResponseQuiet;
-const logHttpRequest = http.logHttpRequest;
-const peerIsLoopback = http_conn.peerIsLoopback;
-const countRejected = http.countRejected;
-const sendErrorResponse = http_conn.sendErrorResponse;
-const sendMethodNotAllowed = http_conn.sendMethodNotAllowed;
-const jsonEscape = http.jsonEscape;
-const queryModel = request_parse.queryModel;
-const parseCancelRequestId = request_parse.parseCancelRequestId;
 /// Number of live per-connection threads. Incremented before each spawn,
 /// decremented when the thread's handler returns. On shutdown, `serve` waits
 /// for this to reach 0 before returning (which runs `scheduler.deinit`) — a
@@ -98,12 +70,6 @@ var conn_drain_mu: std.Io.Mutex = .init;
 var conn_drain_cond: std.Io.Condition = .init;
 /// A test runs this between the drain loop and the drain's verdict, to prove the verdict reads what the loop read.
 pub var after_drain_loop_for_test: ?*const fn () void = null;
-
-
-
-
-
-
 
 fn signalHandler(_: std.posix.SIG) callconv(.c) void {
     server_state.shutdown_requested.store(true, .release);
@@ -127,12 +93,6 @@ pub fn requestShutdown() void {
 
 /// The browser chat page: one self-contained file that talks to this server's own API.
 const chat_page_html = @embedFile("webui/index.html");
-
-
-fn isChatPagePath(path: []const u8) bool {
-    return std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/chat") or std.mem.eql(u8, path, "/dashboard") or
-        std.mem.eql(u8, path, "/models") or std.mem.eql(u8, path, "/settings") or std.mem.eql(u8, path, "/downloads");
-}
 
 /// Installs the load gate and says why the launch folder cannot load, or null: a `--model` folder the gate refuses ends
 /// the boot, as a failed startup load does.
@@ -162,13 +122,13 @@ fn loopCloseBoundForModel(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *
 pub fn serverServices() services_mod.Services {
     return .{
         .admission = .{
-            .fits = &prefillFitsNow,
-            .numbers = &prefillBillNumbersNow,
-            .request_chunk = &requestPrefillChunkNow,
-            .adapt = &adaptivePrefillWidthNow,
-            .adaptive_enabled = &adaptivePrefillChunkEnabled,
-            .widen_ok = &adaptivePrefillWidenStillFits,
-            .refused_log = &logPrefillRefusal,
+            .fits = &bills.prefillFitsNow,
+            .numbers = &bills.prefillBillNumbersNow,
+            .request_chunk = &bills.requestPrefillChunkNow,
+            .adapt = &bills.adaptivePrefillWidthNow,
+            .adaptive_enabled = &bills_ledger.adaptivePrefillChunkEnabled,
+            .widen_ok = &bills.adaptivePrefillWidenStillFits,
+            .refused_log = &bills.logPrefillRefusal,
         },
         .vision = .{
             .encode_available = &request_media.visionEncodeAvailable,
@@ -177,10 +137,10 @@ pub fn serverServices() services_mod.Services {
             .fit_fault = &request_media.towerFitFault,
         },
         .storage = .{
-            .load_serving_bill = &loadServingBill,
-            .hot_cache_budget_invalidate = &clearResolvedPrefixCacheMem,
-            .disk_ask = &diskAsk,
-            .effective_ssm_stride = &effectiveSsmCheckpointStride,
+            .load_serving_bill = &bills.loadServingBill,
+            .hot_cache_budget_invalidate = &bills_policy.clearResolvedPrefixCacheMem,
+            .disk_ask = &bills_policy.diskAsk,
+            .effective_ssm_stride = &bills_policy.effectiveSsmCheckpointStride,
         },
         .thinking = .{
             .loop_close_bound = &loopCloseBoundForModel,
@@ -227,7 +187,7 @@ pub fn serve(
     server_state.listen_port = port;
     var listener: ?std.Io.net.Server = if (cfg.embedded_client != null) null else http_conn.startListener(host, port) catch |err| {
         var msg_buf: [512]u8 = undefined;
-        if (startupRefusal(err, host, port, &msg_buf)) |msg| {
+        if (http.startupRefusal(err, host, port, &msg_buf)) |msg| {
             log.err("{s}\n", .{msg});
             std.process.exit(1);
         }
@@ -296,7 +256,7 @@ pub fn serve(
 
     try scheduler.awaitStartupLoad();
 
-    arch_serve.install(mlxCacheLimitBytes(metrics.getTotalMemBytes()));
+    arch_serve.install(bills_machine.mlxCacheLimitBytes(metrics.getTotalMemBytes()));
     arch_hooks_installed = true;
     post_load_hooks_ready = true;
     if (!boots_model) accept_thread = try startAccepting(allocator, io, &listener, host, "", scheduler, post_load_hooks_ready);
@@ -326,17 +286,17 @@ pub fn serve(
     // using the per-LoadParams capacity + byte budget. Surface a friendly
     // log line so users see whether the cache engaged.
     if (scheduler.hotPrefixCache() != null) {
-        if (!server_state.prefix_cache_ram_enabled and diskTierOn(config)) {
+        if (!server_state.prefix_cache_ram_enabled and bills_policy.diskTierOn(config)) {
             log.info("Prefix cache: SSD ONLY (RAM retention off)\n", .{});
-        } else if (resolvedPrefixCacheMem() > 0) {
-            const cap_mb = @as(f64, @floatFromInt(resolvedPrefixCacheMem())) / (1024.0 * 1024.0);
+        } else if (bills_policy.resolvedPrefixCacheMem() > 0) {
+            const cap_mb = @as(f64, @floatFromInt(bills_policy.resolvedPrefixCacheMem())) / (1024.0 * 1024.0);
             log.info("Hot prefix cache: ENABLED (mem-cap={d:.1} MB, {d} conversations = max_concurrent)\n", .{ cap_mb, config.max_concurrent });
         } else {
             log.info("Hot prefix cache: ENABLED (mem-cap=unlimited, {d} conversations = max_concurrent)\n", .{config.max_concurrent});
         }
     } else if (server_state.prefix_cache_capacity > 0) {
         var line_buf: [192]u8 = undefined;
-        log.info("{s}\n", .{bills_policy.hotCacheDisabledLine(&line_buf, server_state.prefix_cache_ram_enabled, diskTierOn(config), config.full_attention_interval > 0)});
+        log.info("{s}\n", .{bills_policy.hotCacheDisabledLine(&line_buf, server_state.prefix_cache_ram_enabled, bills_policy.diskTierOn(config), config.full_attention_interval > 0)});
     }
 
     // `--max-concurrent N` is honored when the model can ride the batched
@@ -371,8 +331,8 @@ pub fn serve(
     // (pi/opencode bake it into a config file) and budget against it for the
     // whole session, so it must not drift with system load. `--ctx-size` wins.
     const pinned = bills.pinAutoContext(config);
-    warnUserWireLimit();
-    if (manualContext(config) > 0) {
+    bills_refusal.warnUserWireLimit();
+    if (bills_policy.manualContext(config) > 0) {
         const ctx = model_settings.contextPick(server_state.server_config.max_context_size, config.overrides.ctx);
         log.info("Context size: {d} tokens ({s})\n", .{ ctx.value, settings_resolve.sourceLabel(ctx.source, "--ctx-size") });
     } else {
@@ -713,7 +673,7 @@ pub fn handleConnection(
     // A WebSocket frame sent with the upgrade is read before the socket.
     stream.early = raw.buf[raw.end..];
     const registry = server_state.global_registry orelse {
-        try sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
     const total_read = raw.end;
@@ -730,7 +690,13 @@ pub fn handleConnection(
     // Strip query string for route matching (e.g. /v1/messages?beta=true -> /v1/messages)
     const path = if (std.mem.indexOf(u8, raw_path, "?")) |qpos| raw_path[0..qpos] else raw_path;
     const request_body = if (total_read > header_end_pos) request[header_end_pos..total_read] else "";
-    logHttpRequest(method, raw_path, request_body);
+    http.logHttpRequest(method, raw_path, request_body);
+
+    const headers = request[0..header_end_pos];
+    const route = http_routes.find(path);
+    const is_options = std.mem.eql(u8, method, "OPTIONS");
+    const is_get = std.mem.eql(u8, method, "GET");
+    const is_post = std.mem.eql(u8, method, "POST");
 
     // ── API-key auth gate. When --api-key is set, every NON-LOOPBACK request
     //    requires the key (the OpenAI/Anthropic APIs AND the metrics feed) —
@@ -741,267 +707,245 @@ pub fn handleConnection(
     //    exposure. Browser-facing pages get a `WWW-Authenticate: Basic`
     //    challenge so a browser prompts for the key; API clients
     //    pass Bearer / x-api-key. null key ⇒ fully open. See `apiKeyAuthorized`.
-    if (http_conn.apiKeyGateApplies(server_state.g_api_key != null, server_state.g_api_key_strict, peerIsLoopback(stream)) and
-        !std.mem.eql(u8, method, "OPTIONS") and
-        !(std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/health")) and
-        !(std.mem.eql(u8, method, "GET") and isChatPagePath(path)) and
-        !http_conn.apiKeyAuthorized(request[0..header_end_pos], raw_path))
+    if (http_conn.apiKeyGateApplies(server_state.g_api_key != null, server_state.g_api_key_strict, http_conn.peerIsLoopback(stream)) and
+        !is_options and
+        !(is_get and route != null and route.?.auth_exempt_get) and
+        !http_conn.apiKeyAuthorized(headers, raw_path))
     {
         log.debug("{s} {s} -> 401 (missing/invalid API key)\n", .{ method, path });
         try http_conn.sendUnauthorized(allocator, stream);
         return;
     }
 
-    if (http_conn.allowedMethods(path)) |allow| {
-        if (!std.mem.eql(u8, method, "OPTIONS") and !http_conn.methodAllowed(allow, method)) {
-            log.debug("{s} {s} -> 405 (allow: {s})\n", .{ wire_method, path, allow });
-            try sendMethodNotAllowed(allocator, stream, path, allow);
+    if (route) |r| {
+        if (!is_options and !http_routes.methodAllowed(r.allow, method)) {
+            log.debug("{s} {s} -> 405 (allow: {s})\n", .{ wire_method, path, r.allow });
+            try http_conn.sendMethodNotAllowed(allocator, stream, path, r.allow);
             return;
         }
     }
 
     if (chat_mod.jsonNestingExceeds(request_body, chat_mod.max_json_nesting)) {
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "JSON nesting is too deep", 400);
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "JSON nesting is too deep", 400);
         return;
     }
 
-    if (std.mem.eql(u8, path, "/v1/tools")) {
-        try web_tools.handleWebTools(allocator, stream, request[0..header_end_pos], request_body);
-        return;
-    }
-
-    // ── Plan 05: routes that don't depend on a loaded model (connectivity
-    //    probes + CORS preflight + listing endpoints). Handle these BEFORE
-    //    `scheduler.ensureLoaded` so they don't trigger a cold load of the
-    //    default model just to read metadata. `/v1/models` and the GET-side
-    //    of the Responses API are pure registry/store reads — no model
-    //    needed.
-    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/health")) {
-        const health = boot_gate.process.health();
-        log.debug("GET  /health -> {s}\n", .{health.status});
-        try sendResponse(stream, health.status, "application/json", health.body);
-        return;
-    }
-    // Prometheus scrape endpoint. 503 when --metrics is off. Behind the global
-    // API-key gate above when --api-key is set (auth already enforced here).
-    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/metrics")) {
-        if (instr.current()) |m| {
-            server_state.gauge_sampler.noteScrapeAndRefresh(stream.io, metrics_history.interval_ms);
-            var out: std.Io.Writer.Allocating = .init(allocator);
-            defer out.deinit();
-            try instr.renderPrometheus(m, &out.writer);
-            // Quiet: don't dump the ~3 KB scrape body every 2 s at debug level.
-            try sendResponseQuiet(stream, "200 OK", "text/plain; version=0.0.4; charset=utf-8", out.written());
-        } else {
-            try sendResponse(stream, "503 Service Unavailable", "text/plain", "metrics not enabled (start with --metrics, or POST /metrics/enable)");
-        }
-        return;
-    }
-    // JSON feed of the same counters. Behind the global API-key gate above
-    // when --api-key is set.
-    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/metrics.json")) {
-        if (instr.current()) |m| {
-            server_state.gauge_sampler.noteScrapeAndRefresh(stream.io, metrics_history.interval_ms);
-            var out: std.Io.Writer.Allocating = .init(allocator);
-            defer out.deinit();
-            var sessions: [2 * instr.MAX_SESSIONS]instr.Session = undefined;
-            var history: std.Io.Writer.Allocating = .init(allocator);
-            defer history.deinit();
-            if (metrics_history.sinceParam(raw_path)) |since| {
-                try metrics_history.process.writeSince(stream.io, since, &history.writer);
-                try history.writer.writeAll(",");
-                try m.finished.writeSince(stream.io, since, &history.writer);
-            }
-            try instr.renderJsonWith(m, liveSessions(registry, &sessions), if (history.written().len > 0) history.written() else null, &out.writer);
-            // Quiet: dashboards poll this ~1 Hz — don't log the body.
-            try sendResponseQuiet(stream, "200 OK", "application/json", out.written());
-        } else {
-            try sendErrorResponse(allocator, stream, "503 Service Unavailable", "metrics_disabled", "Metrics are off: start sushi with --metrics, or POST /metrics/enable", 503);
-        }
-        return;
-    }
-    if (std.mem.eql(u8, method, "OPTIONS")) {
+    if (is_options) {
         log.debug("OPTIONS {s} -> 204\n", .{path});
-        try sendResponse(stream, "204 No Content", "text/plain", "");
+        try http_conn.sendResponse(stream, "204 No Content", "text/plain", "");
         return;
     }
-    if (http_conn.crossOriginRefused(method, path, request[0..header_end_pos], server_state.listen_host, server_state.listen_port)) {
+    if (http_conn.crossOriginRefused(method, path, headers, server_state.listen_host, server_state.listen_port)) {
         log.debug("{s} {s} -> 403 (foreign Origin)\n", .{ method, path });
-        try sendErrorResponse(allocator, stream, "403 Forbidden", "invalid_request_error", "This route accepts browser requests from this server's own page only", 403);
+        try http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "invalid_request_error", "This route accepts browser requests from this server's own page only", 403);
         return;
     }
-    if (std.mem.eql(u8, path, "/metrics/enable")) {
-        try handleMetricsEnable(allocator, stream);
-        return;
-    }
-    if (std.mem.eql(u8, path, "/v1/update")) {
-        try handleUpdate(allocator, stream, request[0..header_end_pos], raw_path);
-        return;
-    }
-    // Every method is answered here: past this point a request resolves (and may cold-load) a model.
-    if (isChatPagePath(path)) {
-        try sendResponseQuiet(stream, "200 OK", "text/html; charset=utf-8", chat_page_html);
-        return;
-    }
-    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/models")) {
-        log.debug("GET  /v1/models -> 200\n", .{});
-        try models_api.handleModels(allocator, stream);
-        return;
-    }
-    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/models/load-preview")) {
-        log.debug("GET  /v1/models/load-preview -> 200\n", .{});
-        try models_api.handleModelsLoadPreview(allocator, stream, raw_path);
-        return;
-    }
-    if (std.mem.eql(u8, method, "GET") and std.mem.startsWith(u8, path, "/v1/models/")) {
-        try models_api.handleModelGet(allocator, stream, path["/v1/models/".len..]);
-        return;
-    }
-    if (std.mem.eql(u8, method, "GET") and std.mem.startsWith(u8, path, "/v1/responses/")) {
-        const id = path["/v1/responses/".len..];
-        if (std.mem.indexOfScalar(u8, id, '/') != null) {
-            try sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Only GET and DELETE /v1/responses/{id} are served: this sub-resource is not supported", 404);
+
+    // ── Routes that do not require resolving or holding a model. Exhaustive over
+    //    `http_routes.RouteId` so every route lives in one table (`http_routes.zig`).
+    if (route) |r| switch (r.id) {
+        .tools => {
+            try web_tools.handleWebTools(allocator, stream, headers, request_body);
             return;
-        }
-        try responses_api.handleResponsesGet(allocator, stream, id);
-        return;
-    }
-    if (std.mem.eql(u8, method, "DELETE") and std.mem.startsWith(u8, path, "/v1/responses/")) {
-        const id = path["/v1/responses/".len..];
-        try responses_api.handleResponsesDelete(allocator, stream, id);
-        return;
-    }
-    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/responses/compact")) {
-        // Compaction is a pure data transformation — no model load needed.
-        const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
-        const body = request[header_end + 4 .. total_read];
-        try responses_api.handleResponsesCompact(allocator, stream, body);
-        return;
-    }
-    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/load-model")) {
-        // Phase E: explicit cold-load. Keep strict semantics — unknown ids
-        // get a 404 here even though the main dispatch path below falls
-        // back to default for SDK compatibility.
-        log.debug("POST /v1/load-model -> 200\n", .{});
-        try handleLoadModelStrict(allocator, stream, request_body);
-        return;
-    }
-    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/unload-model")) {
-        // Free a model's resident GPU state (the app's load→generate→unload
-        // default). The stub stays registered so it can reload. Idempotent.
-        log.debug("POST /v1/unload-model -> 200\n", .{});
-        try handleUnloadModelStrict(allocator, stream, request_body);
-        return;
-    }
-    if (std.mem.eql(u8, path, "/v1/settings")) {
-        if (std.mem.eql(u8, method, "GET")) {
-            try settings_api.handleGet(allocator, stream);
-        } else if (std.mem.eql(u8, method, "POST")) {
-            try settings_api.handlePost(allocator, stream, request_body);
-        }
-        return;
-    }
-    if (std.mem.eql(u8, path, "/v1/prefix-cache")) {
-        try prefix_cache_admin.handleList(allocator, stream);
-        return;
-    }
-    if (std.mem.eql(u8, path, "/v1/prefix-cache/clear")) {
-        try prefix_cache_admin.handleClear(allocator, stream, request_body);
-        return;
-    }
-    if (std.mem.eql(u8, path, "/v1/downloads")) {
-        if (std.mem.eql(u8, method, "GET")) {
-            try downloads.handleGet(allocator, stream, raw_path);
-        } else if (std.mem.eql(u8, method, "POST")) {
-            if (@import("download_progress.zig").startRefused(peerIsLoopback(stream), server_state.g_api_key != null)) {
-                try sendErrorResponse(allocator, stream, "403 Forbidden", "invalid_request_error", "A download from another machine needs the server started with --api-key", 403);
+        },
+        .health => {
+            const health = boot_gate.process.health();
+            log.debug("GET  /health -> {s}\n", .{health.status});
+            try http_conn.sendResponse(stream, health.status, "application/json", health.body);
+            return;
+        },
+        .metrics => {
+            if (instr.current()) |m| {
+                server_state.gauge_sampler.noteScrapeAndRefresh(stream.io, metrics_history.interval_ms);
+                var out: std.Io.Writer.Allocating = .init(allocator);
+                defer out.deinit();
+                try instr.renderPrometheus(m, &out.writer);
+                // Quiet: don't dump the ~3 KB scrape body every 2 s at debug level.
+                try http_conn.sendResponseQuiet(stream, "200 OK", "text/plain; version=0.0.4; charset=utf-8", out.written());
+            } else {
+                try http_conn.sendResponse(stream, "503 Service Unavailable", "text/plain", "metrics not enabled (start with --metrics, or POST /metrics/enable)");
+            }
+            return;
+        },
+        .metrics_json => {
+            if (instr.current()) |m| {
+                server_state.gauge_sampler.noteScrapeAndRefresh(stream.io, metrics_history.interval_ms);
+                var out: std.Io.Writer.Allocating = .init(allocator);
+                defer out.deinit();
+                var sessions: [2 * instr.MAX_SESSIONS]instr.Session = undefined;
+                var history: std.Io.Writer.Allocating = .init(allocator);
+                defer history.deinit();
+                if (metrics_history.sinceParam(raw_path)) |since| {
+                    try metrics_history.process.writeSince(stream.io, since, &history.writer);
+                    try history.writer.writeAll(",");
+                    try m.finished.writeSince(stream.io, since, &history.writer);
+                }
+                try instr.renderJsonWith(m, liveSessions(registry, &sessions), if (history.written().len > 0) history.written() else null, &out.writer);
+                // Quiet: dashboards poll this ~1 Hz — don't log the body.
+                try http_conn.sendResponseQuiet(stream, "200 OK", "application/json", out.written());
+            } else {
+                try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "metrics_disabled", "Metrics are off: start sushi with --metrics, or POST /metrics/enable", 503);
+            }
+            return;
+        },
+        .metrics_enable => {
+            try handleMetricsEnable(allocator, stream);
+            return;
+        },
+        .update => {
+            try handleUpdate(allocator, stream, headers, raw_path);
+            return;
+        },
+        .chat_page => {
+            try http_conn.sendResponseQuiet(stream, "200 OK", "text/html; charset=utf-8", chat_page_html);
+            return;
+        },
+        .models => {
+            log.debug("GET  /v1/models -> 200\n", .{});
+            try models_api.handleModels(allocator, stream);
+            return;
+        },
+        .models_load_preview => {
+            log.debug("GET  /v1/models/load-preview -> 200\n", .{});
+            try models_api.handleModelsLoadPreview(allocator, stream, raw_path);
+            return;
+        },
+        .models_item => {
+            try models_api.handleModelGet(allocator, stream, path["/v1/models/".len..]);
+            return;
+        },
+        .responses_item => {
+            const id = path["/v1/responses/".len..];
+            if (is_get) {
+                if (std.mem.indexOfScalar(u8, id, '/') != null) {
+                    try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Only GET and DELETE /v1/responses/{id} are served: this sub-resource is not supported", 404);
+                    return;
+                }
+                try responses_api.handleResponsesGet(allocator, stream, id);
+            } else if (std.mem.eql(u8, method, "DELETE")) {
+                try responses_api.handleResponsesDelete(allocator, stream, id);
+            }
+            return;
+        },
+        .responses_compact => {
+            // Compaction is a pure data transformation — no model load needed.
+            try responses_api.handleResponsesCompact(allocator, stream, request_body);
+            return;
+        },
+        .load_model => {
+            log.debug("POST /v1/load-model -> 200\n", .{});
+            try handleLoadModelStrict(allocator, stream, request_body);
+            return;
+        },
+        .unload_model => {
+            log.debug("POST /v1/unload-model -> 200\n", .{});
+            try handleUnloadModelStrict(allocator, stream, request_body);
+            return;
+        },
+        .settings => {
+            if (is_get) {
+                try settings_api.handleGet(allocator, stream);
+            } else if (is_post) {
+                try settings_api.handlePost(allocator, stream, request_body);
+            }
+            return;
+        },
+        .prefix_cache => {
+            try prefix_cache_admin.handleList(allocator, stream);
+            return;
+        },
+        .prefix_cache_clear => {
+            try prefix_cache_admin.handleClear(allocator, stream, request_body);
+            return;
+        },
+        .downloads => {
+            if (is_get) {
+                try downloads.handleGet(allocator, stream, raw_path);
+            } else if (is_post) {
+                if (@import("download_progress.zig").startRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null)) {
+                    try http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "invalid_request_error", "A download from another machine needs the server started with --api-key", 403);
+                    return;
+                }
+                try downloads.handleStart(allocator, stream, request_body);
+            }
+            return;
+        },
+        .downloads_cancel => {
+            try downloads.handleCancel(allocator, stream, request_body);
+            return;
+        },
+        .slots_cancel => {
+            try handleSlotCancel(allocator, stream, request_body);
+            return;
+        },
+        .models_rescan => {
+            try models_api.handleModelsRescan(allocator, stream);
+            return;
+        },
+        .responses => {
+            // WebSocket upgrade for /v1/responses, ahead of model routing: each turn holds its own model.
+            if (is_get and ws_mod.isUpgrade(headers)) {
+                try responses_api.handleResponsesWebSocket(allocator, stream, headers, .{ .hold = &holdTurnModel, .release = &releaseTurnModel });
                 return;
             }
-            try downloads.handleStart(allocator, stream, request_body);
-        }
-        return;
-    }
-    if (std.mem.eql(u8, path, "/v1/downloads/cancel")) {
-        try downloads.handleCancel(allocator, stream, request_body);
-        return;
-    }
-    if (std.mem.eql(u8, path, "/v1/slots/cancel")) {
-        try handleSlotCancel(allocator, stream, request_body);
-        return;
-    }
-    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/models/rescan")) {
-        // Absorb models downloaded AFTER boot (the Model Browser pulls while
-        // the server runs; discovery only walks the roots at startup).
-        try models_api.handleModelsRescan(allocator, stream);
-        return;
-    }
+        },
+        // Model-backed routes proceed to model resolution below.
+        .props, .chat_completions, .completions, .messages, .messages_count_tokens, .tokenize, .detokenize => {},
+    };
 
-    // ── WebSocket upgrade for /v1/responses, ahead of the model routing: each turn routes and holds its own model
-    //    (`holdTurnModel`), so the socket holds none between turns.
-    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/responses") and ws_mod.isUpgrade(request[0..header_end_pos])) {
-        try responses_api.handleResponsesWebSocket(allocator, stream, request[0..header_end_pos], .{ .hold = &holdTurnModel, .release = &releaseTurnModel });
-        return;
-    }
-
-    // ── Plan 05 Phase D: resolve the request's target model via the
-    //    scheduler (which delegates the fast path to registry.ensureLoaded
-    //    and handles cold-load + eviction internally). Absent `model`
-    //    field → default. Unknown id → 404. Unloaded id with no room and
-    //    no LRU victim → 503 (NotEnoughMemory). Block-until-loaded is
-    //    intentional; clients targeting an unloaded model should set a
-    //    longer request timeout (or hit /v1/load-model first).
+    // ── Resolve target model via scheduler (`ensureLoaded`).
     const scheduler = server_state.global_scheduler orelse {
-        try sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
     // An endpoint that doesn't exist is a 404, and it must cost NOTHING to say
     // so. Placed above model extraction and every load: a typo like
     // `POST /v1/load` must never parse/route or cold-load a checkpoint.
-    if (!http_conn.routeExists(path)) {
-        try sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Unknown endpoint", 404);
+    const matched = route orelse {
+        try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Unknown endpoint", 404);
         return;
-    }
+    };
     // Extract and decode the top-level `"model"` key via RFC-8259 JSON scanning
     // (decodes escaped keys like `"\u006dodel"` and escaped values like Swift's
     // `org\/repo` or `\u002f`, skips nested `"model"` keys, and rejects duplicate
     // top-level `"model"` keys with 400 before any model routing or cold-load).
     var extracted_model = try request_model.extractTopLevelModel(allocator, request_body);
     defer extracted_model.deinit(allocator);
-    const is_tok_post = std.mem.eql(u8, method, "POST") and (std.mem.eql(u8, path, "/tokenize") or std.mem.eql(u8, path, "/detokenize"));
+    const is_text_gen = matched.isTextGen(method);
+    const is_tok_post = matched.isTokenizePost(method);
     const body_model_id: ?[]const u8 = switch (extracted_model) {
         .empty => null,
         .ok => |m| m.value,
         .duplicate_model => {
             log.warn("{s} {s} -> 400 (duplicate top-level model key)\n", .{ method, path });
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_model.duplicate_model_message, 400);
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_model.duplicate_model_message, 400);
             return;
         },
-        .not_object => if (http_conn.isTextGenRoute(method, path) or is_tok_post) {
+        .not_object => if (is_text_gen or is_tok_post) {
             log.warn("{s} {s} -> 400 (body is not a JSON object)\n", .{ method, path });
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
             return;
         } else null,
-        .malformed_json => if (http_conn.isTextGenRoute(method, path)) {
+        .malformed_json => if (is_text_gen) {
             log.warn("{s} {s} -> 400 (invalid JSON)\n", .{ method, path });
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON in request body", 400);
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON in request body", 400);
             return;
         } else if (is_tok_post) {
             log.warn("{s} {s} -> 400 (invalid JSON)\n", .{ method, path });
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON", 400);
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON", 400);
             return;
         } else null,
     };
     var query_model_buf: [512]u8 = undefined;
-    const requested_model_id = (try routeModel(allocator, stream, registry, body_model_id orelse queryModel(&query_model_buf, raw_path) orelse "")) orelse return;
+    const requested_model_id = (try routeModel(allocator, stream, registry, body_model_id orelse request_parse.queryModel(&query_model_buf, raw_path) orelse "")) orelse return;
     // A text-gen route aimed at a KNOWN non-text model is refused before the load it would cost; the post-load
     // `text_gen_reject` below stays the authoritative crash barrier.
-    if (http_conn.isTextGenRoute(method, path) and try refuseNonTextModel(allocator, stream, registry, requested_model_id)) return;
+    if (is_text_gen and try refuseNonTextModel(allocator, stream, registry, requested_model_id)) return;
     // `GET /props` is a STATUS read, and falling into `ensureLoaded` makes a
-    // poll cold-load the model. With idle eviction on that is a loop: the sweep
-    // hands the memory back and the next poll takes it straight again (the app's
-    // tray polls every 3s). Nothing resident means nothing to report — the same
-    // body the `NoDefaultModel` arm below already sends.
-    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/props")) {
+    // poll cold-load the model. Nothing resident means nothing to report — the
+    // same body the `NoDefaultModel` arm already sends.
+    const status_read = matched.isStatus(method);
+    if (status_read) {
         const resident = if (registry.resolveEntry(requested_model_id)) |e| blk: {
             registry.mutex.lockUncancelable(stream.io);
             defer registry.mutex.unlock(stream.io);
@@ -1012,72 +956,35 @@ pub fn handleConnection(
             return;
         }
     }
-    const lm = (try holdModel(allocator, stream, scheduler, requested_model_id, std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/props"))) orelse return;
-    // A status read must not look like use — see `isStatusRoute`.
-    const status_read = http_conn.isStatusRoute(method, path);
+    const lm = (try holdModel(allocator, stream, scheduler, requested_model_id, status_read)) orelse return;
     defer if (status_read) scheduler.releaseStatus(lm) else scheduler.release(lm);
 
-    // ── Phase C: handlers take `lm` directly and extract their own
-    //    locals. handleConnection only needs one decision for every
-    //    text-generation route: media (image/audio/video/3D) models get a clean 400 instead of reaching a prefill that has
-    //    no transformer to run (the SIGSEGV class documented on
-    //    textGenRejectReason).
     const text_gen_reject: ?[]const u8 = textGenRejectReason(textGenTargetOf(lm));
+    if (is_text_gen and is_post) {
+        if (text_gen_reject) |reason| {
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
+            return;
+        }
+    }
 
-    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/props")) {
-        log.debug("GET  /props -> 200\n", .{});
-        try models_api.handleProps(allocator, stream, lm);
-    } else if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/chat/completions")) {
-        if (text_gen_reject) |reason| {
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
-            return;
-        }
-        const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
-        const body = request[header_end + 4 .. total_read];
-        try chat_completions.handleChatCompletions(allocator, stream, body, lm);
-    } else if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/completions")) {
-        if (text_gen_reject) |reason| {
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
-            return;
-        }
-        const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
-        const body = request[header_end + 4 .. total_read];
-        try completions.handleCompletions(allocator, stream, body, lm);
-    } else if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/messages")) {
-        if (text_gen_reject) |reason| {
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
-            return;
-        }
-        const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
-        const body = request[header_end + 4 .. total_read];
-        try anthropic.handleAnthropicMessages(allocator, stream, body, lm);
-    } else if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/messages/count_tokens")) {
-        if (text_gen_reject) |reason| {
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
-            return;
-        }
-        const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
-        const body = request[header_end + 4 .. total_read];
-        try anthropic.handleAnthropicCountTokens(allocator, stream, body, lm);
-    } else if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/responses")) {
-        if (text_gen_reject) |reason| {
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
-            return;
-        }
-        const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
-        const body = request[header_end + 4 .. total_read];
-        try responses_api.handleResponses(allocator, stream, body, lm, .{});
-    } else if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/tokenize")) {
-        const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
-        const body = request[header_end + 4 .. total_read];
-        try handleTokenize(allocator, stream, body, lm);
-    } else if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/detokenize")) {
-        const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
-        const body = request[header_end + 4 .. total_read];
-        try handleDetokenize(allocator, stream, body, lm);
-    } else {
-        log.warn("{s} {s} -> 404\n", .{ method, path });
-        try sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "The requested endpoint does not exist", null);
+    switch (matched.id) {
+        .props => {
+            log.debug("GET  /props -> 200\n", .{});
+            try models_api.handleProps(allocator, stream, lm);
+        },
+        .chat_completions => try chat_completions.handleChatCompletions(allocator, stream, request_body, lm),
+        .completions => try completions.handleCompletions(allocator, stream, request_body, lm),
+        .messages => try anthropic.handleAnthropicMessages(allocator, stream, request_body, lm),
+        .messages_count_tokens => try anthropic.handleAnthropicCountTokens(allocator, stream, request_body, lm),
+        .responses => if (is_post) {
+            try responses_api.handleResponses(allocator, stream, request_body, lm, .{});
+        } else {
+            log.warn("{s} {s} -> 404\n", .{ method, path });
+            try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "The requested endpoint does not exist", null);
+        },
+        .tokenize => try handleTokenize(allocator, stream, request_body, lm),
+        .detokenize => try handleDetokenize(allocator, stream, request_body, lm),
+        else => unreachable,
     }
 }
 
@@ -1102,7 +1009,7 @@ fn liveSessions(registry: *ModelRegistry, buf: *[2 * instr.MAX_SESSIONS]instr.Se
     for (buf[0..n]) |*s| {
         const entry = registry.peekLocked(s.model()) orelse continue;
         if (entry.state != .ready) continue;
-        if (entry.config) |cfg| s.context_length = getEffectiveContextLength(cfg);
+        if (entry.config) |cfg| s.context_length = bills_mlx.getEffectiveContextLength(cfg);
     }
     return buf[0..n];
 }
@@ -1115,7 +1022,7 @@ fn routeModel(allocator: std.mem.Allocator, stream: *http_conn.Conn, registry: *
         .entry => |id| return id,
         .default => return "",
         .not_found => {
-            try sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "No model is registered at that path; POST /v1/load-model with the absolute path registers it", 404);
+            try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "No model is registered at that path; POST /v1/load-model with the absolute path registers it", 404);
             return null;
         },
     }
@@ -1132,7 +1039,7 @@ fn refuseNonTextModel(allocator: std.mem.Allocator, stream: *http_conn.Conn, reg
         break :blk textGenTargetOf(peeked);
     };
     const reason = textGenRejectReason(target orelse return false) orelse return false;
-    try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
+    try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
     return true;
 }
 
@@ -1141,17 +1048,17 @@ fn refuseNonTextModel(allocator: std.mem.Allocator, stream: *http_conn.Conn, reg
 /// when none is the default.
 fn sendModelRefusal(allocator: std.mem.Allocator, stream: *http_conn.Conn, scheduler: *scheduler_mod.Scheduler, id: []const u8, err: anyerror, report: *const scheduler_mod.LoadReport, props: bool) !void {
     switch (err) {
-        error.UnknownModelId => try sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404),
-        error.NotLoaded => try sendErrorResponse(allocator, stream, "503 Service Unavailable", "model_not_loaded", http.model_not_loaded_message, 503),
+        error.UnknownModelId => try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404),
+        error.NotLoaded => try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "model_not_loaded", http.model_not_loaded_message, 503),
         // Headless gen-only boot (media models resident, no default chat
         // model): /props keeps answering with the live memory counters —
         // the app's tray polls it, and a 503 here read as "0 MB".
         error.NoDefaultModel => if (props)
             try models_api.handlePropsNoModel(allocator, stream)
         else
-            try sendErrorResponse(allocator, stream, "503 Service Unavailable", "no_model", http.no_model_message, 503),
+            try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "no_model", http.no_model_message, 503),
         error.LoadFailed => try generation_stream.sendLoadFailedResponse(allocator, stream, report),
-        error.Shutdown => try sendErrorResponse(allocator, stream, "503 Service Unavailable", http.shutting_down_type, http.shutting_down_message, 503),
+        error.Shutdown => try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", http.shutting_down_type, http.shutting_down_message, 503),
         // Other errors (CPU-side preload failures like FileNotFound on a
         // missing tokenizer.json, JSON parse errors on a malformed
         // config.json, etc.) bubble out of `preloadCpuState`. A refusal the
@@ -1161,9 +1068,9 @@ fn sendModelRefusal(allocator: std.mem.Allocator, stream: *http_conn.Conn, sched
             if (try generation_stream.sendNamedLoadRefusal(allocator, stream, scheduler, id, err, report)) return;
             log.warn("  -> 500 ({s}) while resolving model\n", .{@errorName(err)});
             const msg = std.fmt.allocPrint(allocator, "Failed to load model: {s}", .{@errorName(err)}) catch
-                return sendErrorResponse(allocator, stream, "500 Internal Server Error", "model_load_failed", "Failed to load model", 500);
+                return http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "model_load_failed", "Failed to load model", 500);
             defer allocator.free(msg);
-            try sendErrorResponse(allocator, stream, "500 Internal Server Error", "model_load_failed", msg, 500);
+            try http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "model_load_failed", msg, 500);
         },
     }
 }
@@ -1184,7 +1091,7 @@ fn holdModel(allocator: std.mem.Allocator, stream: *http_conn.Conn, scheduler: *
     // what clients budget against, and each model has its own dims. Idempotent,
     // and a no-op under `--ctx-size`.
     if (lm.config) |c| _ = bills.pinAutoContext(c);
-    warnUserWireLimit();
+    bills_refusal.warnUserWireLimit();
     return lm;
 }
 
@@ -1198,7 +1105,7 @@ fn holdTurnModel(allocator: std.mem.Allocator, stream: *http_conn.Conn, model_id
     const lm = (try holdModel(allocator, stream, scheduler, id, false)) orelse return null;
     if (textGenRejectReason(textGenTargetOf(lm))) |reason| {
         scheduler.release(lm);
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
         return null;
     }
     return lm;
@@ -1244,7 +1151,7 @@ fn textGenTargetOf(lm: *LoadedModel) TextGenTarget {
 /// scheduler.ensureLoaded so eviction/back-pressure kicks in.
 fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn, request_body: []const u8) !void {
     const scheduler = server_state.global_scheduler orelse {
-        try sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
     // Parse the model field with std.json (NOT the quick scanner): clients
@@ -1267,20 +1174,20 @@ fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn, 
                     if (m == .string) requested_id = m.string;
                 }
                 if (doc.object.get("default")) |d| {
-                    if (d != .bool and d != .null) return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'default' must be true or false", 400);
+                    if (d != .bool and d != .null) return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'default' must be true or false", 400);
                     if (d == .bool) make_default = d.bool;
                 }
             },
             .duplicate_model => {
-                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_model.duplicate_model_message, 400);
+                try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_model.duplicate_model_message, 400);
                 return;
             },
             .not_object => {
-                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
+                try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
                 return;
             },
             .invalid_json => {
-                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON in request body", 400);
+                try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON in request body", 400);
                 return;
             },
         }
@@ -1292,24 +1199,24 @@ fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn, 
     // proceeds under the directory-basename id.
     if (std.mem.startsWith(u8, requested_id, "/")) {
         const registry = server_state.global_registry orelse {
-            try sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
+            try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
             return;
         };
         requested_id = registry.registerByPath(stream.io, requested_id) catch |err| switch (err) {
             error.IdTaken => {
-                try sendErrorResponse(allocator, stream, "409 Conflict", "model_id_taken", "Another model folder is registered under this folder's name and under its org/name: load it by its id", 409);
+                try http_conn.sendErrorResponse(allocator, stream, "409 Conflict", "model_id_taken", "Another model folder is registered under this folder's name and under its org/name: load it by its id", 409);
                 return;
             },
             error.ModelDirNotFound, error.InvalidModelPath => {
-                try sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "No loadable model directory at that path", 404);
+                try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "No loadable model directory at that path", 404);
                 return;
             },
             error.UnsupportedArch => {
-                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Model at that path has an unsupported model_type", 400);
+                try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Model at that path has an unsupported model_type", 400);
                 return;
             },
             error.UnsupportedQuantMode => {
-                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Model at that path has an unsupported quantization mode", 400);
+                try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Model at that path has an unsupported quantization mode", 400);
                 return;
             },
             else => return err,
@@ -1328,7 +1235,7 @@ fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn, 
         }
     }
     const config = lm.config orelse {
-        try sendErrorResponse(allocator, stream, "500 Internal Server Error", "model_not_ready", "Loaded model has no parsed config", 500);
+        try http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "model_not_ready", "Loaded model has no parsed config", 500);
         return;
     };
     const model_id: []const u8 = if (lm.id.len > 0) lm.id else config.model_type;
@@ -1340,7 +1247,7 @@ fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn, 
     defer allocator.free(bytes_on_disk_str);
     const drafter_loaded = lm.dflash != null;
     const drafter_path_json = if (drafter_loaded)
-        try jsonEscape(allocator, lm.drafter_path)
+        try json_text.jsonEscape(allocator, lm.drafter_path)
     else
         try allocator.dupe(u8, "null");
     defer allocator.free(drafter_path_json);
@@ -1355,7 +1262,7 @@ fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn, 
         drafter_path_json,
     });
     defer allocator.free(body);
-    try sendResponse(stream, "200 OK", "application/json", body);
+    try http_conn.sendResponse(stream, "200 OK", "application/json", body);
 }
 
 /// Does an unload body carry keys but no usable `"model"`? `{"model_id": id}`
@@ -1400,7 +1307,7 @@ test "an unload body naming an unrecognised key is a 400, not the default model"
 /// small status payload confirming the model is unloaded.
 fn handleUnloadModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn, request_body: []const u8) !void {
     const scheduler = server_state.global_scheduler orelse {
-        try sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
     // Parse the model id with std.json (handles '\/'-escaped absolute paths
@@ -1414,7 +1321,7 @@ fn handleUnloadModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn
             .ok => |doc| {
                 parsed_body = doc;
                 if (unloadBodyNamesNoModel(doc.object)) {
-                    try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Unload requires the model id as a string under the \"model\" key", 400);
+                    try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Unload requires the model id as a string under the \"model\" key", 400);
                     return;
                 }
                 if (doc.object.get("model")) |m| {
@@ -1422,15 +1329,15 @@ fn handleUnloadModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn
                 }
             },
             .duplicate_model => {
-                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_model.duplicate_model_message, 400);
+                try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_model.duplicate_model_message, 400);
                 return;
             },
             .not_object => {
-                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
+                try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
                 return;
             },
             .invalid_json => {
-                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON in request body", 400);
+                try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON in request body", 400);
                 return;
             },
         }
@@ -1439,30 +1346,30 @@ fn handleUnloadModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn
         // A discovered entry is keyed `org/name`, so the path is the only exact handle; a path no entry is at names none.
         const by_path = if (server_state.global_registry) |r| r.peekByPath(requested_id) else null;
         requested_id = (by_path orelse {
-            try sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
+            try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
             return;
         }).id;
     }
 
     scheduler.unloadModel(requested_id) catch |err| switch (err) {
         error.UnknownModelId => {
-            try sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
+            try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
             return;
         },
         error.NoDefaultModel => {
-            try sendErrorResponse(allocator, stream, "503 Service Unavailable", "no_model", http.no_model_message, 503);
+            try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "no_model", http.no_model_message, 503);
             return;
         },
         error.Shutdown => {
-            try sendErrorResponse(allocator, stream, "503 Service Unavailable", http.shutting_down_type, http.shutting_down_message, 503);
+            try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", http.shutting_down_type, http.shutting_down_message, 503);
             return;
         },
         error.ModelBusy => {
-            try sendErrorResponse(allocator, stream, "409 Conflict", "model_busy", "The model is still serving requests: unload refused", 409);
+            try http_conn.sendErrorResponse(allocator, stream, "409 Conflict", "model_busy", "The model is still serving requests: unload refused", 409);
             return;
         },
         else => {
-            try sendErrorResponse(allocator, stream, "500 Internal Server Error", "model_unload_failed", "Model unload failed", 500);
+            try http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "model_unload_failed", "Model unload failed", 500);
             return;
         },
     };
@@ -1472,7 +1379,7 @@ fn handleUnloadModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn
         \\{{"model":{{"id":{f},"object":"model","loaded":false,"state":"unloaded"}}}}
     , .{json_text.Str{ .s = id_for_body }});
     defer allocator.free(body);
-    try sendResponse(stream, "200 OK", "application/json", body);
+    try http_conn.sendResponse(stream, "200 OK", "application/json", body);
 }
 
 /// A request decoding or queued, or a model loading or evicting: an update now would cut it off.
@@ -1500,28 +1407,28 @@ fn handleMetricsEnable(allocator: std.mem.Allocator, stream: *http_conn.Conn) !v
     server_state.gauge_sampler.noteScrape(stream.io);
     startGaugeSampler() catch |err| {
         log.err("metrics gauge sampler failed to start: {s}\n", .{@errorName(err)});
-        return sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "Metrics are on, but the gauge sampler did not start: retry", 500);
+        return http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "Metrics are on, but the gauge sampler did not start: retry", 500);
     };
     if (changed) log.info("Prometheus metrics: ENABLED at runtime (POST /metrics/enable)\n", .{});
-    try sendResponse(stream, "200 OK", "application/json", if (changed) "{\"metrics\":true,\"already_enabled\":false}" else "{\"metrics\":true,\"already_enabled\":true}");
+    try http_conn.sendResponse(stream, "200 OK", "application/json", if (changed) "{\"metrics\":true,\"already_enabled\":false}" else "{\"metrics\":true,\"already_enabled\":true}");
 }
 
 
 fn handleSlotCancel(allocator: std.mem.Allocator, stream: *http_conn.Conn, request_body: []const u8) !void {
-    const target_id = parseCancelRequestId(allocator, request_body) orelse {
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Send {\"id\": <request_id>}", 400);
+    const target_id = request_parse.parseCancelRequestId(allocator, request_body) orelse {
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Send {\"id\": <request_id>}", 400);
         return;
     };
     const scheduler = server_state.global_scheduler orelse {
-        try sendErrorResponse(allocator, stream, "503 Service Unavailable", "server_error", "Server is not ready to process requests", 503);
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "server_error", "Server is not ready to process requests", 503);
         return;
     };
     if (!scheduler.cancelSlotById(target_id)) {
-        try sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "No in-flight request matches that id", 404);
+        try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "No in-flight request matches that id", 404);
         return;
     }
     log.info("[cancel] slot request_id={d} cancelled via API\n", .{target_id});
-    try sendResponse(stream, "200 OK", "application/json", "{\"ok\":true}");
+    try http_conn.sendResponse(stream, "200 OK", "application/json", "{\"ok\":true}");
 }
 
 fn handleUpdate(allocator: std.mem.Allocator, stream: *http_conn.Conn, headers: []const u8, raw_path: []const u8) !void {
@@ -1532,7 +1439,7 @@ fn handleUpdate(allocator: std.mem.Allocator, stream: *http_conn.Conn, headers: 
     const ask: update_mod.Ask = .{
         .bind_host = server_state.listen_host,
         .port = server_state.listen_port,
-        .peer_loopback = peerIsLoopback(stream),
+        .peer_loopback = http_conn.peerIsLoopback(stream),
         .origin = http_head.value(headers, "origin"),
         .key_set = server_state.g_api_key != null,
         .key_ok = http_conn.apiKeyAuthorized(headers, raw_path),
@@ -1544,11 +1451,11 @@ fn handleUpdate(allocator: std.mem.Allocator, stream: *http_conn.Conn, headers: 
     if (update_mod.guard(ask)) |r| {
         log.info("[update] POST /v1/update -> {d}: {s}\n", .{ r.code, r.message });
         if (r.code == 401) return http_conn.sendUnauthorized(allocator, stream);
-        return sendErrorResponse(allocator, stream, r.status, r.kind, r.message, r.code);
+        return http_conn.sendErrorResponse(allocator, stream, r.status, r.kind, r.message, r.code);
     }
     const body = try std.fmt.allocPrint(allocator, "{{\"status\":\"updating\",\"from\":\"{s}\",\"to\":\"{s}\"}}", .{ update_mod.version, latest.? });
     defer allocator.free(body);
-    try sendResponse(stream, "202 Accepted", "application/json", body);
+    try http_conn.sendResponse(stream, "202 Accepted", "application/json", body);
     log.info("[update] updating {s} -> {s} from the chat page; the server restarts\n", .{ update_mod.version, latest.? });
     update_mod.relaunch_requested.store(true, .release);
     server_state.shutdown_requested.store(true, .release);
@@ -1565,15 +1472,15 @@ fn handleTokenize(
     const parsed = switch (try request_model.parseBodyObject(allocator, body)) {
         .ok => |doc| doc,
         .duplicate_model => {
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_model.duplicate_model_message, 400);
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_model.duplicate_model_message, 400);
             return;
         },
         .invalid_json => {
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON", 400);
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON", 400);
             return;
         },
         .not_object => {
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
             return;
         },
     };
@@ -1582,7 +1489,7 @@ fn handleTokenize(
 
     const content = if (root.get("content")) |v| (if (v == .string) v.string else null) else null;
     if (content == null) {
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'content' is required", 400);
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'content' is required", 400);
         return;
     }
 
@@ -1601,7 +1508,7 @@ fn handleTokenize(
     try result.appendSlice(allocator, "]}");
 
     log.debug("POST /tokenize -> {d} tokens\n", .{ids.len});
-    try sendResponse(stream, "200 OK", "application/json", result.items);
+    try http_conn.sendResponse(stream, "200 OK", "application/json", result.items);
 }
 
 fn handleDetokenize(
@@ -1614,15 +1521,15 @@ fn handleDetokenize(
     const parsed = switch (try request_model.parseBodyObject(allocator, body)) {
         .ok => |doc| doc,
         .duplicate_model => {
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_model.duplicate_model_message, 400);
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_model.duplicate_model_message, 400);
             return;
         },
         .invalid_json => {
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON", 400);
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON", 400);
             return;
         },
         .not_object => {
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
             return;
         },
     };
@@ -1630,11 +1537,11 @@ fn handleDetokenize(
     const root = parsed.object;
 
     const tokens_val = root.get("tokens") orelse {
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'tokens' is required", 400);
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'tokens' is required", 400);
         return;
     };
     if (tokens_val != .array) {
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'tokens' must be an array", 400);
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'tokens' must be an array", 400);
         return;
     }
 
@@ -1642,7 +1549,7 @@ fn handleDetokenize(
     defer ids.deinit(allocator);
     var fault_buf: [128]u8 = undefined;
     if (request_parse.tokenIdFault(&fault_buf, tokens_val.array.items, @min(lm.config.?.vocab_size, tok.definedVocabSize()))) |msg| {
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", msg, 400);
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", msg, 400);
         return;
     }
     for (tokens_val.array.items) |item| try ids.append(allocator, @intCast(request_parse.wholeNumber(item).?));
@@ -1654,7 +1561,7 @@ fn handleDetokenize(
     defer allocator.free(result);
 
     log.debug("POST /detokenize -> {d} tokens -> {d} chars\n", .{ ids.items.len, text.len });
-    try sendResponse(stream, "200 OK", "application/json", result);
+    try http_conn.sendResponse(stream, "200 OK", "application/json", result);
 }
 
 /// `{"content": <text>}` with the text escaped by the SHARED escaper.
@@ -1990,11 +1897,11 @@ test "a streamed --vision load proves its largest image encode beside the budget
 test "countRejected moves only the rejected counter, and does nothing with metrics off" {
     instr.process = .{};
     defer instr.process = .{};
-    countRejected();
+    http.countRejected();
 
     _ = instr.process.enable();
     const m = instr.current().?;
-    countRejected();
+    http.countRejected();
     try std.testing.expectEqual(@as(u64, 1), m.requests_rejected_total.load());
     try std.testing.expectEqual(@as(u64, 0), m.requests_failed_total.load());
     try std.testing.expectEqual(@as(u64, 0), m.requests_cancelled_total.load());

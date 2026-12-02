@@ -77,6 +77,7 @@ test {
     _ = @import("flag_value.zig");
     _ = @import("cli_error.zig");
     _ = @import("http.zig");
+    _ = @import("http_routes.zig");
     _ = @import("request_arm.zig");
     _ = @import("request_model.zig");
     _ = @import("request_parse.zig");

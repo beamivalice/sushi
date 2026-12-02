@@ -9,53 +9,8 @@ const std = @import("std");
 const request_fields = @import("request_fields.zig");
 const request_parse = @import("request_parse.zig");
 const json_text = @import("json_text.zig");
-const utf8_seq = @import("utf8_seq.zig");
-const reply_tags = @import("reply_tags.zig");
 const chat_mod = @import("chat.zig");
-const http = @import("http.zig");
 const request_arm = @import("request_arm.zig");
-
-// ─── small json helpers (intentionally duplicated from server.zig to avoid
-// ─── a circular import; identical behavior) ──────────────────────────────
-
-/// Escape into a JSON string literal. Every string here is built from model
-/// bytes, and a token is a BPE fragment — see the same chokepoint in server.zig.
-pub fn jsonEscape(allocator: std.mem.Allocator, generated: []const u8) ![]const u8 {
-    const bare = try reply_tags.withoutLead(allocator, generated);
-    defer if (bare) |b| allocator.free(b);
-    const input = bare orelse generated;
-    if (!std.unicode.utf8ValidateSlice(input)) {
-        const clean = try utf8_seq.utf8Sanitize(allocator, input);
-        defer allocator.free(clean);
-        return jsonEscapeValid(allocator, clean);
-    }
-    return jsonEscapeValid(allocator, input);
-}
-
-fn jsonEscapeValid(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
-    var buf = std.ArrayList(u8).empty;
-    errdefer buf.deinit(allocator);
-    try buf.append(allocator, '"');
-    for (input) |c| {
-        switch (c) {
-            '"' => try buf.appendSlice(allocator, "\\\""),
-            '\\' => try buf.appendSlice(allocator, "\\\\"),
-            '\n' => try buf.appendSlice(allocator, "\\n"),
-            '\r' => try buf.appendSlice(allocator, "\\r"),
-            '\t' => try buf.appendSlice(allocator, "\\t"),
-            0x08 => try buf.appendSlice(allocator, "\\b"),
-            0x0C => try buf.appendSlice(allocator, "\\f"),
-            0...0x07, 0x0B, 0x0E...0x1F => {
-                var hex_buf: [8]u8 = undefined;
-                const s = try std.fmt.bufPrint(&hex_buf, "\\u{x:0>4}", .{c});
-                try buf.appendSlice(allocator, s);
-            },
-            else => try buf.append(allocator, c),
-        }
-    }
-    try buf.append(allocator, '"');
-    return try buf.toOwnedSlice(allocator);
-}
 
 // ─── ID generation ────────────────────────────────────────────────────────
 
@@ -191,9 +146,9 @@ pub fn buildToolsJson(allocator: std.mem.Allocator, tools_array: std.json.Array)
         emitted += 1;
         const name = if (tool.get("name")) |v| (if (v == .string) v.string else "") else "";
         const desc = if (tool.get("description")) |v| (if (v == .string) v.string else "") else "";
-        const esc_n = try jsonEscape(allocator, name);
+        const esc_n = try json_text.jsonEscape(allocator, name);
         defer allocator.free(esc_n);
-        const esc_d = try jsonEscape(allocator, desc);
+        const esc_d = try json_text.jsonEscape(allocator, desc);
         defer allocator.free(esc_d);
         try buf.appendSlice(allocator, "{\"type\":\"function\",\"function\":{\"name\":");
         try buf.appendSlice(allocator, esc_n);
@@ -219,9 +174,9 @@ pub fn appendOutputTextMessage(
     item_id: []const u8,
     text: []const u8,
 ) !void {
-    const esc_id = try jsonEscape(allocator, item_id);
+    const esc_id = try json_text.jsonEscape(allocator, item_id);
     defer allocator.free(esc_id);
-    const esc_text = try jsonEscape(allocator, text);
+    const esc_text = try json_text.jsonEscape(allocator, text);
     defer allocator.free(esc_text);
     try buf.appendSlice(allocator, "{\"type\":\"message\",\"id\":");
     try buf.appendSlice(allocator, esc_id);
@@ -236,9 +191,9 @@ pub fn appendReasoningItem(
     item_id: []const u8,
     summary_text: []const u8,
 ) !void {
-    const esc_id = try jsonEscape(allocator, item_id);
+    const esc_id = try json_text.jsonEscape(allocator, item_id);
     defer allocator.free(esc_id);
-    const esc_text = try jsonEscape(allocator, summary_text);
+    const esc_text = try json_text.jsonEscape(allocator, summary_text);
     defer allocator.free(esc_text);
     try buf.appendSlice(allocator, "{\"type\":\"reasoning\",\"id\":");
     try buf.appendSlice(allocator, esc_id);
@@ -259,7 +214,7 @@ pub const CallItem = struct {
 };
 
 fn appendEscaped(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), text: []const u8) !void {
-    const esc = try jsonEscape(allocator, text);
+    const esc = try json_text.jsonEscape(allocator, text);
     defer allocator.free(esc);
     try buf.appendSlice(allocator, esc);
 }
@@ -669,9 +624,9 @@ pub fn encodeCompactionBlob(allocator: std.mem.Allocator, messages: []const chat
         if (m.content.len == 0) continue;
         if (emitted > 0) try json_buf.append(allocator, ',');
         emitted += 1;
-        const esc_role = try jsonEscape(allocator, m.role);
+        const esc_role = try json_text.jsonEscape(allocator, m.role);
         defer allocator.free(esc_role);
-        const esc_content = try jsonEscape(allocator, m.content);
+        const esc_content = try json_text.jsonEscape(allocator, m.content);
         defer allocator.free(esc_content);
         try json_buf.appendSlice(allocator, "{\"role\":");
         try json_buf.appendSlice(allocator, esc_role);
@@ -1465,21 +1420,18 @@ test "EVERY JSON string escaper survives bytes that are not valid UTF-8" {
         "tail\xf0\x9f", // first half of a 4-byte emoji, cut by max_tokens
     };
     for (cases) |bad| {
-        const a1 = try http.jsonEscape(a, bad);
+        const a1 = try json_text.jsonEscape(a, bad);
         defer a.free(a1);
         try std.testing.expect(std.unicode.utf8ValidateSlice(a1));
-
-        const a2 = try jsonEscape(a, bad);
-        defer a.free(a2);
-        try std.testing.expect(std.unicode.utf8ValidateSlice(a2));
 
         var buf = std.ArrayList(u8).empty;
         defer buf.deinit(a);
         try json_text.appendJsonString(a, &buf, bad);
         try std.testing.expect(std.unicode.utf8ValidateSlice(buf.items));
+        try std.testing.expectEqualStrings(buf.items, a1);
     }
     // Valid input is passed through byte for byte.
-    const good = try http.jsonEscape(a, "héllo \u{1F600}");
+    const good = try json_text.jsonEscape(a, "héllo \u{1F600}");
     defer a.free(good);
     try std.testing.expectEqualStrings("\"héllo \u{1F600}\"", good);
 }

@@ -12,7 +12,7 @@ const reply_tags = @import("reply_tags.zig");
 const tool_syntax = @import("tool_syntax.zig");
 const think_tags = @import("think_tags.zig");
 const io_util = @import("io_util.zig");
-const http = @import("http.zig");
+const json_text = @import("json_text.zig");
 
 /// The first call, as the client was sent it before the end.
 pub const Opened = struct { id: []u8, name: []u8 };
@@ -123,7 +123,7 @@ pub fn emptyFragment(allocator: std.mem.Allocator, index: usize) ![]u8 {
 
 /// The arguments of call `index` as one fragment, which completes a call that was opened.
 pub fn fragment(allocator: std.mem.Allocator, index: usize, arguments: []const u8) ![]u8 {
-    const escaped = try http.jsonEscape(allocator, arguments);
+    const escaped = try json_text.jsonEscape(allocator, arguments);
     defer allocator.free(escaped);
     return std.fmt.allocPrint(allocator, "[{{\"index\":{d},\"function\":{{\"arguments\":\"{s}\"}}}}]", .{ index, quotedInner(escaped) });
 }
@@ -135,9 +135,9 @@ fn quotedInner(escaped: []const u8) []const u8 {
 
 /// A whole call as one `tool_calls` delta.
 pub fn callDelta(allocator: std.mem.Allocator, index: usize, id: []const u8, name: []const u8, arguments: []const u8) ![]u8 {
-    const escaped_name = try http.jsonEscape(allocator, name);
+    const escaped_name = try json_text.jsonEscape(allocator, name);
     defer allocator.free(escaped_name);
-    const escaped_args = try http.jsonEscape(allocator, arguments);
+    const escaped_args = try json_text.jsonEscape(allocator, arguments);
     defer allocator.free(escaped_args);
     return std.fmt.allocPrint(allocator,
         \\[{{"index":{d},"id":"{s}","type":"function","function":{{"name":"{s}","arguments":"{s}"}}}}]
