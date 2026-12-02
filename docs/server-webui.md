@@ -191,6 +191,16 @@ and the page tooltip share them.
   toast, never refuses (`adminContextWithinBudget`); the API refuses the same save by name. A `ctx_size` a launch flag
   locks is never written: a budget below `--ctx-size` is refused on the `max_kv_tokens` row before the POST, in the
   server's words.
+- **Looped reasoning** (Models tab, per-model settings): rendered as its own **Looped reasoning** group ONLY when
+  `props.settings.loop.supported && (props.settings.loop.baked_available || props.settings.loop.active)` (falling back to
+  `/v1/settings` `models[].loop` and `/v1/models` `meta.loop` for unloaded models), and hidden completely in both Compact
+  and Advanced views for unsupported architectures or models without a baked `<model-dir>/loop/` adapter. Controls:
+  **Enable looped reasoning** (`loop`, Default (Off) / On / Off), **Pass depth** (`loop_depth`, `1..8`, showing the
+  `Trained for N passes` hint and `Default (N trained)` placeholder when `trained_passes > 1`), **LoopCD ω**
+  (`loop_cd_omega`, `0..4`, step `0.05`), and **Reference pass** (`loop_cd_ref`, `prev` / `first`). Unlocked controls
+  display the **Next load** badge (and offer **Reload now** when the loaded model's settings differ); launch flags
+  (`--loop`, `--no-loop`, `--loop-depth`, `--loopcd-omega`, `--loopcd-ref`) lock the corresponding controls with the
+  **Set at launch** badge and flag note. Guards: `tests/test_webui_admin.cjs` and `tests/test_webui_admin_ui.cjs`.
 
 ## Dashboard charts
 

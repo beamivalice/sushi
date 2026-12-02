@@ -5656,3 +5656,107 @@ test "gemini_api: server route dispatch returns Gemini error envelopes for 401, 
         try t.expect(std.mem.indexOf(u8, responseBody(authed), "\"status\":\"UNAVAILABLE\"") != null);
     }
 }
+
+test "server: /props, /v1/models, and /v1/settings expose loop status and validate/persist loop settings over HTTP" {
+    const Scenario = struct {
+        var checked: usize = 0;
+
+        fn run() anyerror!void {
+            // 1. `/props` exposes `settings.loop` with strict default-off state.
+            const props_resp = try request("GET", "/props?model=tiny", "");
+            defer gpa.free(props_resp);
+            try testing.expect(std.mem.startsWith(u8, props_resp, "HTTP/1.1 200"));
+            var props_parsed = try std.json.parseFromSlice(std.json.Value, gpa, responseBody(props_resp), .{});
+            defer props_parsed.deinit();
+            const lp = props_parsed.value.object.get("settings").?.object.get("loop").?.object;
+            const supported = lp.get("supported").?.bool;
+            try testing.expect(!lp.get("baked_available").?.bool);
+            try testing.expect(!lp.get("active").?.bool);
+            try testing.expectEqual(@as(i64, 1), lp.get("depth").?.integer);
+            try testing.expectEqual(@as(i64, 1), lp.get("trained_passes").?.integer);
+            try testing.expectEqualStrings("prev", lp.get("cd_ref").?.string);
+            try testing.expectEqualStrings("default", lp.get("source").?.string);
+
+            // 2. `/v1/models` exposes `meta.loop` on ready and stub rows.
+            const models_resp = try request("GET", "/v1/models", "");
+            defer gpa.free(models_resp);
+            try testing.expect(std.mem.startsWith(u8, models_resp, "HTTP/1.1 200"));
+            var models_parsed = try std.json.parseFromSlice(std.json.Value, gpa, responseBody(models_resp), .{});
+            defer models_parsed.deinit();
+            for (models_parsed.value.object.get("data").?.array.items) |row| {
+                const ml = row.object.get("meta").?.object.get("loop").?.object;
+                try testing.expectEqual(supported, ml.get("supported").?.bool);
+                try testing.expect(!ml.get("active").?.bool);
+            }
+
+            // 3. `POST /v1/settings` rejects out-of-range / invalid loop values with HTTP 400.
+            for ([_][]const u8{
+                "{\"model\":\"tiny2\",\"set\":{\"loop_depth\":0}}",
+                "{\"model\":\"tiny2\",\"set\":{\"loop_depth\":9}}",
+                "{\"model\":\"tiny2\",\"set\":{\"loop_cd_omega\":-0.1}}",
+                "{\"model\":\"tiny2\",\"set\":{\"loop_cd_omega\":4.1}}",
+                "{\"model\":\"tiny2\",\"set\":{\"loop_cd_omega\":\"NaN\"}}",
+                "{\"model\":\"tiny2\",\"set\":{\"loop_cd_ref\":\"bogus\"}}",
+            }) |bad| {
+                const resp = try request("POST", "/v1/settings", bad);
+                defer gpa.free(resp);
+                try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 400"));
+            }
+
+            // 4. Plant a baked `<m2>/loop/loop.json` on stub `tiny2` and verify baked discovery + save/clear round-trip.
+            try SharedServer.tmp.dir.createDirPath(SharedServer.shared_io, "m2/loop");
+            try SharedServer.tmp.dir.writeFile(SharedServer.shared_io, .{ .sub_path = "m2/loop/loop.json", .data = "{}" });
+            defer {
+                SharedServer.tmp.dir.deleteFile(SharedServer.shared_io, "m2/loop/loop.json") catch {};
+                SharedServer.tmp.dir.deleteDir(SharedServer.shared_io, "m2/loop") catch {};
+            }
+
+            const get1 = try request("GET", "/v1/settings", "");
+            defer gpa.free(get1);
+            try testing.expect(std.mem.startsWith(u8, get1, "HTTP/1.1 200"));
+            var g1 = try std.json.parseFromSlice(std.json.Value, gpa, responseBody(get1), .{});
+            defer g1.deinit();
+            const t2_before = blk: {
+                for (g1.value.object.get("models").?.array.items) |m| {
+                    if (std.mem.eql(u8, m.object.get("id").?.string, "tiny2")) break :blk m.object;
+                }
+                return error.MissingTiny2;
+            };
+            try testing.expectEqual(supported, t2_before.get("loop").?.object.get("supported").?.bool);
+            try testing.expectEqual(supported, t2_before.get("loop").?.object.get("baked_available").?.bool);
+
+            const save_resp = try request("POST", "/v1/settings", "{\"model\":\"tiny2\",\"set\":{\"loop\":true,\"loop_depth\":3,\"loop_cd_omega\":0.25,\"loop_cd_ref\":\"first\"}}");
+            defer gpa.free(save_resp);
+            if (supported) {
+                try testing.expect(std.mem.startsWith(u8, save_resp, "HTTP/1.1 200"));
+                const get2 = try request("GET", "/v1/settings", "");
+                defer gpa.free(get2);
+                var g2 = try std.json.parseFromSlice(std.json.Value, gpa, responseBody(get2), .{});
+                defer g2.deinit();
+                const t2_after = blk: {
+                    for (g2.value.object.get("models").?.array.items) |m| {
+                        if (std.mem.eql(u8, m.object.get("id").?.string, "tiny2")) break :blk m.object;
+                    }
+                    return error.MissingTiny2;
+                };
+                const st = t2_after.get("settings").?.object;
+                try testing.expectEqual(true, st.get("loop").?.object.get("file").?.bool);
+                try testing.expectEqual(@as(i64, 3), st.get("loop_depth").?.object.get("file").?.integer);
+                try testing.expectApproxEqAbs(@as(f64, 0.25), st.get("loop_cd_omega").?.object.get("file").?.float, 1e-6);
+                try testing.expectEqualStrings("first", st.get("loop_cd_ref").?.object.get("file").?.string);
+
+                const clear_resp = try request("POST", "/v1/settings", "{\"model\":\"tiny2\",\"set\":{\"loop\":null,\"loop_depth\":null,\"loop_cd_omega\":null,\"loop_cd_ref\":null}}");
+                defer gpa.free(clear_resp);
+                try testing.expect(std.mem.startsWith(u8, clear_resp, "HTTP/1.1 200"));
+            } else {
+                // Non-loop arch refuses setting loop keys even if a `loop/` folder sits in its dir.
+                try testing.expect(std.mem.startsWith(u8, save_resp, "HTTP/1.1 400"));
+            }
+
+            checked += 1;
+        }
+    };
+    Scenario.checked = 0;
+    try eachArch(4, .{ .shared = true }, Scenario.run);
+    try testing.expect(Scenario.checked > 0);
+}

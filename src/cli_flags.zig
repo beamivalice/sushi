@@ -578,6 +578,7 @@ pub fn validateAndFinalize(
         });
     }
 
+    server_state.loop_flag = parsed.loop;
     pinLaunchFlags(.{
         .ctx_size = parsed.ctx_size,
         .kv_quant = if (parsed.kv_quant_flag) |q| q.wireName() else null,
@@ -592,6 +593,7 @@ pub fn validateAndFinalize(
         .memory_budget_tenths = parsed.memory_budget_tenths,
         .ssd_budget_bytes = parsed.ssd_budget_bytes,
         .serve_default_max_tokens = parsed.serve_default_max_tokens,
+        .loop = parsed.loop,
     });
     if (dflash_mod.drafter_min_depth) |lo| if (dflash_mod.drafter_max_depth) |hi| if (lo > hi) {
         log.err("--drafter-min-depth {d} is above --drafter-max-depth {d}\n", .{ lo, hi });
@@ -641,6 +643,7 @@ pub fn pinLaunchFlags(given: struct {
     memory_budget_tenths: u32 = 0,
     ssd_budget_bytes: u64 = 0,
     serve_default_max_tokens: u32 = 0,
+    loop: loop_spec.LoopSpec = .{},
 }) void {
     const locks = &model_settings_mod.launch_locks;
     if (given.ctx_size > 0) locks.modelMut("ctx_size").pin("{d}", .{given.ctx_size});
@@ -693,6 +696,20 @@ pub fn pinLaunchFlags(given: struct {
         locks.update_check.pin("--no-update-check", .{});
         locks.pack_update_check.pin("--no-update-check", .{});
     }
+    if (given.loop.no_loop) {
+        locks.modelMut("loop").pin("{s}", .{if (given.loop.loop_flag_given) "--loop off" else "--no-loop"});
+    } else if (given.loop.enabled) {
+        if (given.loop.dir) |d| {
+            locks.modelMut("loop").pin("--loop {s}", .{d});
+        } else {
+            locks.modelMut("loop").pin("--loop", .{});
+        }
+    } else if (given.loop.depth) |d| {
+        locks.modelMut("loop").pin("--loop-depth {d}", .{d});
+    }
+    if (given.loop.depth) |d| locks.modelMut("loop_depth").pin("{d}", .{d});
+    if (given.loop.cd_omega_given) locks.modelMut("loop_cd_omega").pin("{d}", .{given.loop.cd_omega});
+    if (given.loop.cd_ref_given) locks.modelMut("loop_cd_ref").pin("{s}", .{@tagName(given.loop.cd_ref)});
 }
 
 /// A flag's whole-number value, or a named error and exit: a bad value never falls back to a default.
@@ -918,4 +935,55 @@ test "launch flags: each arch's Sushi Cooler opt-out flag pins that arch's model
             try std.testing.expectEqualStrings(o.flag, model_settings_mod.launch_locks.model(o.setting).?.text());
         }
     }
+}
+
+test "launch flags: --loop, --no-loop, --loop-depth, --loopcd-omega, and --loopcd-ref pin their model settings keys" {
+    const saved = model_settings_mod.launch_locks;
+    defer model_settings_mod.launch_locks = saved;
+
+    model_settings_mod.launch_locks = .{};
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+    for ([_][]const u8{ "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref" }) |k| {
+        try std.testing.expect(!model_settings_mod.launch_locks.model(k).?.set);
+    }
+
+    model_settings_mod.launch_locks = .{};
+    pinLaunchFlags(.{
+        .ctx_size = 0,
+        .kv_quant = null,
+        .mtp = null,
+        .vision = null,
+        .models_dir = null,
+        .no_update_check = false,
+        .loop = .{ .enabled = true, .dir = "/tmp/my-loop", .loop_flag_given = true, .depth = 4, .cd_omega = 0.25, .cd_omega_given = true, .cd_ref = .first, .cd_ref_given = true },
+    });
+    try std.testing.expectEqualStrings("--loop /tmp/my-loop", model_settings_mod.launch_locks.model("loop").?.text());
+    try std.testing.expectEqualStrings("4", model_settings_mod.launch_locks.model("loop_depth").?.text());
+    try std.testing.expectEqualStrings("0.25", model_settings_mod.launch_locks.model("loop_cd_omega").?.text());
+    try std.testing.expectEqualStrings("first", model_settings_mod.launch_locks.model("loop_cd_ref").?.text());
+
+    model_settings_mod.launch_locks = .{};
+    pinLaunchFlags(.{
+        .ctx_size = 0,
+        .kv_quant = null,
+        .mtp = null,
+        .vision = null,
+        .models_dir = null,
+        .no_update_check = false,
+        .loop = .{ .no_loop = true },
+    });
+    try std.testing.expectEqualStrings("--no-loop", model_settings_mod.launch_locks.model("loop").?.text());
+    try std.testing.expect(!model_settings_mod.launch_locks.model("loop_depth").?.set);
+
+    model_settings_mod.launch_locks = .{};
+    pinLaunchFlags(.{
+        .ctx_size = 0,
+        .kv_quant = null,
+        .mtp = null,
+        .vision = null,
+        .models_dir = null,
+        .no_update_check = false,
+        .loop = .{ .no_loop = true, .loop_flag_given = true },
+    });
+    try std.testing.expectEqualStrings("--loop off", model_settings_mod.launch_locks.model("loop").?.text());
 }

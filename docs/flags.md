@@ -98,6 +98,16 @@ The map is the code's: every argument the parsers accept, at `main` 488b7573 les
 | `--top-k` | model config → serve default for requests that omit it (main.zig:458) | operator | help; 1 test | keep |
 | `--preserve-thinking` | template default → keep every turn's thinking, `on` or `off`; also in settings (main.zig:599) | user | help, usage; 0 tests (settings test) | keep |
 
+## Looped reasoning
+
+| flag | default → effect | who | documented | recommendation |
+|---|---|---|---|---|
+| `--loop [<dir\|off>]` | off → enable looped-decoder recurrent core passes on loop-capable models (`arch_flags.supportsLoop`), using the pack's baked `<model-dir>/loop/` adapter (`loop.json` or `loop_adapter_mlx.json`) when bare or `<dir>` when explicit; `--loop off` disables looping and overrides `model-settings.json` (`cli_flags.zig`, `loop_spec.zig`). Refused at load on non-loop architectures (`arch_flags.archFlagRefusal`). Outranks per-model `loop` in `model-settings.json` and locks it in the Web UI | user | help, server-http-apis, server-webui; unit + HTTP + Web UI tests | keep |
+| `--no-loop` | off → disable looped decoding and override any per-model `loop: true` in `model-settings.json` (`cli_flags.zig`, `loop_spec.zig`). Refused at load on non-loop architectures; locks `loop` in the Web UI | user | help, server-http-apis, server-webui; unit + Web UI tests | keep |
+| `--loop-depth <T>` | export's trained pass count → recurrent pass count `1..8` (`loop_spec.max_depth`); `>= 2` requests baked `<model-dir>/loop/` even without bare `--loop` unless `--no-loop` / `--loop off` is set. Outranks per-model `loop_depth` in `model-settings.json` and locks it in the Web UI | user | help, server-http-apis, server-webui; unit + Web UI tests | keep |
+| `--loopcd-omega <w>` | `0` (off) → LoopCD-Hidden extrapolation weight `0..4` (`loop_spec.max_cd_omega`), amplifying the delta between the final pass and `--loopcd-ref` at the final pass's RMS during thinking (`loop_spec.cdApplies`). Outranks per-model `loop_cd_omega` in `model-settings.json` and locks it in the Web UI | user | help, server-http-apis, server-webui; unit + Web UI tests | keep |
+| `--loopcd-ref <r>` | `prev` → LoopCD-Hidden reference pass: `prev` (pass `T - 2`) or `first` (pass `0`). Outranks per-model `loop_cd_ref` in `model-settings.json` and locks it in the Web UI | user | help, server-http-apis, server-webui; unit + Web UI tests | keep |
+
 ## Logging, diagnostics and info
 
 | flag | default → effect | who | documented | recommendation |

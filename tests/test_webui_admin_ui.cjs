@@ -31,6 +31,10 @@ const KEYS = [
   { name: 'max_concurrent', type: 'int', min: 1, max: 32 }, { name: 'max_kv_tokens', type: 'int', min: 0, max: 4294967295 },
   { name: 'prefix_cache_disk_gb', type: 'int', min: 0, max: 1048576 },
   { name: 'prefix_cache_mem_gb', type: 'number', min: 0, max: 512, max_decimals: 1 },
+  { name: 'loop', type: 'bool' },
+  { name: 'loop_depth', type: 'int', min: 1, max: 8 },
+  { name: 'loop_cd_omega', type: 'number', min: 0, max: 4 },
+  { name: 'loop_cd_ref', type: 'choice', choices: ['prev', 'first'] },
 ];
 const keyState = (extra = {}) => ({ file: null, flag: null, source: 'default', locked: false, ...extra });
 const BASE_KEYS = ['ctx_size', 'kv_quant', 'mtp', 'preserve_thinking', 'max_tokens', 'max_concurrent'];
@@ -73,9 +77,9 @@ function makeServer(opts = {}) {
       ],
     },
   };
-  const modelsBody = () => ({ data: state.models.map((m) => ({ id: m.id, object: 'model', loaded: m.state === 'ready', state: m.state === 'error_state' ? 'error' : m.state, bytes_resident: m.bytes_resident ?? 0, bytes_on_disk: m.bytes_on_disk, bytes_total: m.bytes_total, bytes_linked: m.bytes_linked ?? 0, streaming: !!m.streaming, streaming_required: !!m.streaming_required, ...(m.error ? { error: m.error } : {}), ssd_budget_gb: m.ssd_budget_gb, context_length: m.context_length, input_modalities: m.input_modalities, capabilities: ['chat'], meta: { architecture: 'qwen4_exp', quantization: '2.75-bit', ...(m.pack_update ? { pack_update: m.pack_update } : {}) } })) });
+  const modelsBody = () => ({ data: state.models.map((m) => ({ id: m.id, object: 'model', loaded: m.state === 'ready', state: m.state === 'error_state' ? 'error' : m.state, bytes_resident: m.bytes_resident ?? 0, bytes_on_disk: m.bytes_on_disk, bytes_total: m.bytes_total, bytes_linked: m.bytes_linked ?? 0, streaming: !!m.streaming, streaming_required: !!m.streaming_required, ...(m.error ? { error: m.error } : {}), ssd_budget_gb: m.ssd_budget_gb, context_length: m.context_length, input_modalities: m.input_modalities, capabilities: ['chat'], meta: { architecture: 'qwen4_exp', quantization: '2.75-bit', ...(m.pack_update ? { pack_update: m.pack_update } : {}), ...(m.loop ? { loop: m.loop } : {}) } })) });
   const settingsBody = () => ({ file: '/h/.sushi/model-settings.json', applies: 'next load of the model', model_keys: KEYS, server: state.server, gpu_limit: state.gpuLimit,
-    models: state.models.map((m) => ({ id: m.id, path: `/models/${m.id}`, state: m.state, bytes_on_disk: m.bytes_on_disk, settings: m.settings, keys: m.keys, loaded_with: m.loaded_with ?? null, rope: m.rope ?? null, defaults: m.defaults ?? null, ...(opts.limits && m.limits ? { limits: m.limits } : {}) })) });
+    models: state.models.map((m) => ({ id: m.id, path: `/models/${m.id}`, state: m.state, bytes_on_disk: m.bytes_on_disk, settings: m.settings, keys: m.keys, loaded_with: m.loaded_with ?? null, rope: m.rope ?? null, defaults: m.defaults ?? null, ...(m.loop ? { loop: m.loop } : {}), ...(opts.limits && m.limits ? { limits: m.limits } : {}) })) });
   if (opts.limits) {
     state.models[0].limits = { ctx_size: { max: 131072, why: "This model's context window is 131072 tokens." }, kv_quant: { choices: ['off', '8'], why: '4-bit and 6-bit need a different cache layout.' } };
     state.models[2].keys = ['ctx_size', 'mtp', 'memory_budget_gb', 'ssd_budget_gb', 'ssd_prefetch', 'vision'];
@@ -126,7 +130,12 @@ function makeServer(opts = {}) {
       }
       case '/v1/unload-model': { state.models.find((x) => x.id === body.model).state = 'unloaded'; return route.fulfill(json({ ok: true })); }
       case '/v1/models/rescan': return route.fulfill(json({ added: 2 }));
-      case '/props': return route.fulfill(json({ settings: { version: '9.9.9', mtp: {}, prefix_cache: {} }, memory: { available_bytes: 5e9, total_bytes: 128 * GiB }, batching: {} }));
+      case '/props': {
+        const mid = url.searchParams.get('model');
+        const pm = mid ? state.models.find((x) => x.id === mid) : state.models.find((x) => x.state === 'ready');
+        const loopProp = pm?.propsLoop ?? pm?.loop ?? { supported: false, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default' };
+        return route.fulfill(json({ settings: { version: '9.9.9', mtp: {}, prefix_cache: {}, loop: loopProp }, memory: { available_bytes: 5e9, total_bytes: 128 * GiB }, batching: {} }));
+      }
       case '/v1/tools': {
         if (!body?.browse) return route.fulfill(json({ edit_default: false }));
         if (state.browseRefused) return route.fulfill(json({ error: { message: "Tools require this Mac's chat page Origin and a loopback server bind" } }, 403));
@@ -2269,6 +2278,102 @@ async function main() {
       assert.equal(await page.inputValue(`${row('prefix_cache_disk_gb')} input`), 'off');
       assert.equal(await page.isDisabled(`${row('prefix_cache_mem_gb')} input`), true);
       assert.equal(await page.inputValue(`${row('prefix_cache_mem_gb')} input`), '4 GB');
+    });
+    await scenario('Looped reasoning section stays hidden for unsupported arches and models without a baked adapter (compact and advanced)', { path: '/models#Qwen-A', mode: 'advanced', setup: (s) => {
+      s.state.models[0].loop = { supported: false, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default' };
+      s.state.models[0].limits = { loop: { disabled: true, why: 'This model does not support looped reasoning.' } };
+      s.state.models[2].loop = { supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default' };
+    } }, async ({ page }) => {
+      await page.waitForSelector(`${row('ctx_size')} input`);
+      assert.equal(await page.locator('.grp[data-group="loop"]').count(), 0, 'hidden on unsupported arch even in advanced mode');
+      assert.equal(await page.locator(row('loop')).count(), 0);
+      await page.goto(`${ORIGIN}/models#Deep-C`);
+      await page.waitForSelector(`${row('ctx_size')} input`);
+      assert.equal(await page.locator('.grp[data-group="loop"]').count(), 0, 'hidden on supported arch with no baked adapter and inactive');
+      assert.equal(await page.locator(row('loop')).count(), 0);
+    });
+    await scenario('Looped reasoning section appears when supported + baked/active, shows trained passes hint, and round-trips save and clear', { path: '/models#Qwen-A', setup: (s) => {
+      s.state.models[0].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref'];
+      s.state.models[0].propsLoop = { supported: true, baked_available: true, active: false, depth: 1, trained_passes: 4, cd_omega: 0, cd_ref: 'prev', source: 'default' };
+      s.state.models[0].loaded_with = { ctx_size: 65536, loop: null, loop_depth: null, loop_cd_omega: null, loop_cd_ref: null };
+    } }, async ({ page, server }) => {
+      await page.waitForSelector('.grp[data-group="loop"]');
+      const grp = await page.evaluate(() => {
+        const d = document.querySelector('.grp[data-group="loop"]');
+        return { heading: d?.querySelector('h4')?.textContent ?? null, inDetails: !!d?.closest('details'), keys: [...(d?.querySelectorAll('.set') ?? [])].map((r) => r.dataset.key) };
+      });
+      assert.equal(grp.heading, 'Looped reasoning');
+      assert.equal(grp.inDetails, false);
+      assert.deepEqual(grp.keys, ['loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref']);
+      assert.equal(await page.getAttribute(`${row('loop_depth')} input`, 'placeholder'), 'Default (4 trained)');
+      assert.match(await page.textContent(`${row('loop_depth')} .hint`), /Trained for 4 passes/);
+      assert.equal(await page.getAttribute(`${row('loop_cd_omega')} input`, 'step'), '0.05');
+      assert.match(await page.textContent(`${row('loop')} .badges`), /Next load/);
+
+      // Save round-trip.
+      await page.click(`${row('loop')} button:text-is("On")`);
+      await page.fill(`${row('loop_depth')} input`, '3');
+      await page.fill(`${row('loop_cd_omega')} input`, '0.25');
+      await page.selectOption(`${row('loop_cd_ref')} select`, 'first');
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForFunction(() => document.querySelector('.set[data-key="loop"] .badges')?.textContent.includes('Saved'));
+      assert.deepEqual(
+        server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1),
+        { model: 'Qwen-A', set: { loop: true, loop_depth: 3, loop_cd_omega: 0.25, loop_cd_ref: 'first' } },
+      );
+
+      // Clear round-trip back to defaults.
+      await page.click(`${row('loop')} .tri button:first-child`);
+      await page.fill(`${row('loop_depth')} input`, '');
+      await page.fill(`${row('loop_cd_omega')} input`, '');
+      await page.selectOption(`${row('loop_cd_ref')} select`, '');
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForFunction(() => !document.querySelector('.set[data-key="loop"] .badges')?.textContent.includes('Saved'));
+      assert.deepEqual(
+        server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1),
+        { model: 'Qwen-A', set: { loop: null, loop_depth: null, loop_cd_omega: null, loop_cd_ref: null } },
+      );
+    });
+    await scenario('launch flags lock Looped reasoning controls and display Set at launch badges', { path: '/models#Qwen-A', setup: (s) => {
+      s.state.models[0].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref'];
+      s.state.models[0].propsLoop = { supported: true, baked_available: false, active: true, depth: 4, trained_passes: 4, cd_omega: 0.25, cd_ref: 'first', source: 'flag' };
+      s.state.models[0].settings.loop = keyState({ flag: '--loop', source: 'flag', locked: true });
+      s.state.models[0].settings.loop_depth = keyState({ flag: '4', source: 'flag', locked: true });
+      s.state.models[0].settings.loop_cd_omega = keyState({ flag: '0.25', source: 'flag', locked: true });
+      s.state.models[0].settings.loop_cd_ref = keyState({ flag: 'first', source: 'flag', locked: true });
+    } }, async ({ page }) => {
+      await page.waitForSelector('.grp[data-group="loop"]');
+      for (const k of ['loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref']) {
+        assert.match(await page.textContent(`${row(k)} .badges`), /Set at launch/);
+      }
+      assert.equal(await page.isDisabled(`${row('loop')} button:text-is("On")`), true);
+      assert.equal(await page.getAttribute(`${row('loop')} button:text-is("On")`, 'aria-pressed'), 'true');
+      assert.equal(await page.isDisabled(`${row('loop_depth')} input`), true);
+      assert.equal(await page.inputValue(`${row('loop_depth')} input`), '4');
+      assert.equal(await page.isDisabled(`${row('loop_cd_omega')} input`), true);
+      assert.equal(await page.inputValue(`${row('loop_cd_omega')} input`), '0.25');
+      assert.equal(await page.isDisabled(`${row('loop_cd_ref')} select`), true);
+      assert.match(await page.textContent(`${row('loop')} .help`), /--loop at launch/);
+    });
+    await scenario('unloading an active-only loop model hides Looped reasoning immediately and reloading refreshes props.settings.loop', { path: '/models#Qwen-A', setup: (s) => {
+      s.state.models[0].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref'];
+      s.state.models[0].loop = { supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default' };
+      s.state.models[0].propsLoop = { supported: true, baked_available: false, active: true, depth: 4, trained_passes: 4, cd_omega: 0, cd_ref: 'prev', source: 'flag' };
+    } }, async ({ page, server }) => {
+      await page.waitForSelector('.grp[data-group="loop"]');
+      assert.match(await page.textContent(`${row('loop_depth')} .hint`), /Trained for 4 passes/);
+
+      // Unload: stale A.props must be cleared so Looped reasoning disappears on the unloaded adapterless model.
+      await page.click('.d-actions button:text-is("Unload")');
+      await page.waitForFunction(() => !document.querySelector('.grp[data-group="loop"]'));
+      assert.equal(await page.locator('.grp[data-group="loop"]').count(), 0);
+
+      // Update /props to report a different trained pass count on reload, then Load and confirm fresh /props renders.
+      server.state.models[0].propsLoop = { supported: true, baked_available: false, active: true, depth: 6, trained_passes: 6, cd_omega: 0, cd_ref: 'prev', source: 'flag' };
+      await page.click('.d-actions button:text-is("Load")');
+      await page.waitForSelector('.grp[data-group="loop"]');
+      await page.waitForFunction(() => document.querySelector('.set[data-key="loop_depth"] .hint')?.textContent.includes('Trained for 6 passes'));
+      assert.equal(await page.getAttribute(`${row('loop_depth')} input`, 'placeholder'), 'Default (6 trained)');
     });
     if (failures.length) throw new Error(`${failures.length} admin scenario(s) failed:\n  ${failures.join('\n  ')}`);
     console.log('Web UI admin views (browser): passed');

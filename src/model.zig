@@ -10,6 +10,7 @@ const kv_quant_mod = @import("kv_quant.zig");
 const model_settings_mod = @import("model_settings.zig");
 const effort_mod = @import("effort.zig");
 const prefix_policy = @import("prefix_policy.zig");
+const loop_spec = @import("loop_spec.zig");
 const arch_config = @import("arch/config.zig");
 const registry = @import("arch/registry.zig");
 
@@ -136,6 +137,38 @@ pub const LoadOverrides = struct {
     ssd_prefetch: ?u8 = null,
     /// model-settings.json arch Cooler setting (`ds41_cooler`, `qwen_cooler`, ...); the flag wins (`coolerChoice`).
     cooler: ?bool = null,
+    /// Per-model `loop` setting from `model-settings.json` (`null` = unset/default off, `true` = enable baked `<model-dir>/loop/`, `false` = force off).
+    loop: ?bool = null,
+    /// Per-model `loop_depth` (`1..loop_spec.max_depth`); null = export's trained passes.
+    loop_depth: ?u32 = null,
+    /// Per-model `loop_cd_omega` (`0..loop_spec.max_cd_omega`, stored as f64 to avoid f32->f64 JSON drift); null = 0 (off).
+    loop_cd_omega: ?f64 = null,
+    /// Per-model `loop_cd_ref` (`prev` | `first`); null = `prev`.
+    loop_cd_ref: ?loop_spec.CdRef = null,
+};
+
+/// Resolved looped-decoder configuration, baked-adapter availability, and active runtime state
+/// stamped on `ModelConfig`. Pure value type with no owned heap allocations (`spec.dir` borrows
+/// launch argv when set), so `ModelConfig.snapshot()` and `ModelConfig.deinit()` stay trivial.
+pub const LoopConfig = struct {
+    pub const Source = enum { flag, model, default };
+
+    /// Resolved launch + per-model `LoopSpec`, stamped at load.
+    spec: loop_spec.LoopSpec = .{},
+    /// True iff `<model-dir>/loop/` contains a recognized baked loop manifest (probed only on loop-capable arches).
+    baked_available: bool = false,
+    /// True when the model loaded an active loop adapter (populated by arch loaders).
+    active: bool = false,
+    /// Active pass count (1 when inactive).
+    depth: u32 = 1,
+    /// Trained passes reported by the loaded export (1 when inactive).
+    trained_passes: u32 = 1,
+    /// Effective LoopCD-Hidden extrapolation weight (0 when off).
+    cd_omega: f32 = 0,
+    /// Effective LoopCD-Hidden reference pass (`prev` or `first`).
+    cd_ref: loop_spec.CdRef = .prev,
+    /// Provenance of the loop enablement decision (`.flag` > `.model` > `.default`).
+    source: Source = .default,
 };
 
 /// Sushi Cooler side policy and lifecycle state: launch opt-out flag, stray setting
@@ -557,6 +590,9 @@ pub const ModelConfig = struct {
     /// Per-model prefix-cache policy and runtime state (plan, SSD decline flag, resolved RAM cap,
     /// and active RAM backing status). Stamped at load so concurrent models never cross-talk.
     prefix_cache: prefix_policy.PrefixCacheState = .{},
+
+    /// Looped-decoder launch/settings resolution, baked-adapter availability, and active runtime state.
+    loop: LoopConfig = .{},
 
     // Explicit layer type map (true = full/global attention)
     has_explicit_layer_types: bool = false,
@@ -1097,8 +1133,8 @@ pub const ModelConfig = struct {
             self.num_experts,
             self.num_experts_per_tok,
             self.quant_bits,
-            @intFromEnum(self.expert_layout),
-            @intFromEnum(self.expert_tile_order),
+            @backingInt(self.expert_layout),
+            @backingInt(self.expert_tile_order),
             self.drop_expert,
             @intFromBool(self.keeps_tower),
             @intFromBool(self.drafterOn()),
@@ -1494,4 +1530,3 @@ pub var import_min_bytes: usize = 1 << 20;
 pub var owned_bytes: std.atomic.Value(u64) = .init(0);
 
 pub var refused_imports: std.atomic.Value(u64) = .init(0);
-

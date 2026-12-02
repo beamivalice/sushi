@@ -349,6 +349,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         log.err("{s}\n", .{r.line});
         return r.err;
     }
+    settings.stampLoopAvailability(sch.io, params.config, params.model_dir);
     settings.logIgnoredSettings(params.config);
     var refusal_buf: [640]u8 = undefined;
     var refusal_len: usize = 0;

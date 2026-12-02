@@ -10,6 +10,7 @@ const model_registry_mod = @import("model_registry.zig");
 const vision_queue = @import("vision_queue.zig");
 const kv_disk_writer = @import("kv_disk_writer.zig");
 const prefix_policy = @import("prefix_policy.zig");
+const loop_spec = @import("loop_spec.zig");
 
 const ModelRegistry = model_registry_mod.ModelRegistry;
 
@@ -174,6 +175,10 @@ pub const ServerConfig = struct {
 
 /// Explicit launch choice, for the bills a load runs before `global_scheduler` is published.
 pub var configured_mtp: ?bool = null;
+
+/// Launch-level looped-decoder options (`--loop`, `--no-loop`, `--loop-depth`, `--loopcd-omega`, `--loopcd-ref`).
+/// Default-initialized means no launch loop flags were passed (strict default-off unless a model's settings opt in).
+pub var loop_flag: loop_spec.LoopSpec = .{};
 
 /// Live process-wide config. Mutated by `serve()` at startup from its
 /// parameters; never written from a handler after that. Public so main.zig
