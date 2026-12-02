@@ -16,6 +16,9 @@ const ledger_mod = @import("ledger.zig");
 const log = @import("log.zig");
 const mlx = @import("mlx.zig");
 const model_registry = @import("model_registry.zig");
+const mtp_plan = @import("mtp_plan.zig");
+const prefix_cache = @import("prefix_cache.zig");
+const sample_arena = @import("tensor/plan/sample_arena.zig");
 const sampler = @import("sampler.zig");
 const sched = @import("arch/sched.zig");
 const scheduler = @import("scheduler.zig");
@@ -27,6 +30,8 @@ const Scheduler = scheduler.Scheduler;
 const Generator = generate.Generator;
 const Trunk = trunk_mod.Trunk;
 const ForwardCtx = trunk_mod.ForwardCtx;
+
+const root_group_sched = @This();
 
 pub const max_rows: usize = group_policy.max_rows;
 
@@ -255,6 +260,234 @@ pub fn slotEnd(slot: *const Slot, xfm: *const Trunk) usize {
     return @intCast(trunk_mod.KVCache.requestEnd(slot.full_prompt.len, slot.max_tokens, slot.full_prompt.len +| slot.max_tokens, slotPastEnd(slot, xfm)));
 }
 
+/// Shared `allowsHostedNarrow` check for block-drafter Cooler architectures: requires a built narrow
+/// arena, matching KV quant config, and (when drafting is active) a planned drafter with `.off`
+/// diagnostics and copy width within `verify_max`.
+pub fn allowsHostedNarrow(
+    slot: *const Slot,
+    has_narrow_arena: bool,
+    kv_matches: bool,
+    drafter_planned: bool,
+    verify_max: usize,
+) bool {
+    if (!has_narrow_arena or !kv_matches) return false;
+    if (slot.legacy_gen) |*g| {
+        if (g.drafter_on) {
+            if (!drafter_planned) return false;
+            if (g.drafter_diag != .off) return false;
+            if (g.drafter_copy_rows) |cr| if (cr > verify_max) return false;
+        }
+    }
+    return true;
+}
+
+/// Shared `sampleJoinedRows` wrapper for Cooler loads that cap batched narrow sampling to
+/// `min(sample.rows_max, sample_cap)` (or `min(joined, sample_cap)` when `logits_rows >= 2`).
+pub fn sampleJoinedRowsWithCap(
+    xfm: *Trunk,
+    sample: *const sample_arena.State,
+    joined: usize,
+    logits_rows: c_int,
+    sample_cap: usize,
+    gens: []const *Generator,
+    rows: []const mlx.mlx_array,
+    params: []sampler.SamplingParams,
+    out: []i32,
+) !bool {
+    const batch_cap: usize = if (sample.rows_max >= 2)
+        @min(@as(usize, sample.rows_max), sample_cap)
+    else if (logits_rows >= 2)
+        @min(joined, sample_cap)
+    else
+        0;
+    return arch_cooler.sampleJoinedRows(xfm, sample, batch_cap, gens, rows, params, out);
+}
+
+/// Per-slot maximum draft token count for grouped drafting under block length, verify ceiling,
+/// remaining joined row budget (`cap - n`), remaining completion tokens, diagnostic mode, and policy limits.
+pub fn slotMaxDrafts(
+    gen: *const Generator,
+    block_drafts: usize,
+    verify_rows_max: usize,
+    cap: usize,
+    n: usize,
+) usize {
+    const verify_drafts_max = verify_rows_max -| 1;
+    const rem = gen.max_tokens -| gen.completion_tokens;
+    var max_d: usize = @min(@min(block_drafts, verify_drafts_max), @min(cap -| n, rem -| 1));
+    switch (gen.drafter_diag) {
+        .rows => |r| max_d = @min(max_d, r -| 1),
+        .off, .log => {
+            max_d = @min(max_d, gen.drafter_policy.range.max_rows -| 1);
+            if (gen.drafter_policy.draftLimit()) |lim| max_d = @min(max_d, lim);
+        },
+        .sweep => {},
+    }
+    return max_d;
+}
+
+/// Shared draft-block scope for uniform-width batched block drafters.
+pub fn BlockDraftScope(comptime Draft: type) type {
+    return struct {
+        blocks: [max_rows]Draft = undefined,
+        slot_max_d: [max_rows]usize = @splat(0),
+        slot_draft_idx: [max_rows]?usize = @splat(null),
+        n_drafting: usize = 0,
+        draft_ns: u64 = 0,
+
+        pub fn deinit(self: *@This()) void {
+            for (self.blocks[0..self.n_drafting]) |*b| b.deinit();
+            self.n_drafting = 0;
+        }
+
+        pub fn idsFor(self: *const @This(), d: usize) []const u32 {
+            return self.blocks[d].ids;
+        }
+
+        pub fn confFor(self: *const @This(), d: usize) []const f32 {
+            return self.blocks[d].conf;
+        }
+    };
+}
+
+/// Shared `fillSlotBounds` implementation for template-planned grouped block drafters whose
+/// draft confidences are already sigmoid probabilities in `(0, 1)`.
+pub fn fillTemplateSlotBounds(
+    gs: *const group_policy.GroupSchedState,
+    batch: []const *Slot,
+    slot_draft_idx: []const ?usize,
+    slot_max_d: []const usize,
+    draft_ids: []const []const u32,
+    draft_confs: []const []const f32,
+    budget: usize,
+    cap: usize,
+    use_narrow: bool,
+    narrow_templates: []const [max_rows]u16,
+    min_rows_slot: []usize,
+    max_rows_slot: []usize,
+    prob_buf: *[max_rows][max_rows]f32,
+    prob_slices: [][]const f32,
+    desired_rows: []usize,
+) void {
+    const n = batch.len;
+    const cap_w: usize = if (use_narrow and narrow_templates.len > 0)
+        group_policy.maxTemplateWidth(narrow_templates, budget)
+    else
+        budget;
+    for (batch, 0..) |slot, i| {
+        const di = slot_draft_idx[i] orelse continue;
+        const gen = &slot.legacy_gen.?;
+        const ids = draft_ids[di];
+        const conf = draft_confs[di];
+        if (comptime builtin.is_test) {
+            const w = @min(ids.len, @min(budget, slot_max_d[i] + 1));
+            min_rows_slot[i] = w;
+            max_rows_slot[i] = w;
+            desired_rows[i] = w;
+        } else {
+            const wanted = @min(ids.len, (cap -| n) + 1);
+            const cut = mtp_plan.rowsThroughAny(ids[0..@min(wanted, gen.max_tokens -| gen.completion_tokens)], gen.eos_token_ids);
+            var max_w = switch (gen.drafter_diag) {
+                .rows => |r| @min(cut, @max(@as(usize, 1), r)),
+                .off, .log => @min(cut, @max(@as(usize, 1), gen.drafter_policy.range.max_rows)),
+                .sweep => cut,
+            };
+            max_w = @min(max_w, slot_max_d[i] + 1);
+            if (use_narrow) max_w = @min(max_w, cap_w);
+            max_rows_slot[i] = @max(@as(usize, 1), max_w);
+            min_rows_slot[i] = minRowsForDiag(gen, max_rows_slot[i], budget);
+            const n_conf = @min(max_rows_slot[i] -| 1, conf.len);
+            for (0..n_conf) |j| {
+                prob_buf[i][j] = gs.calib.probability(group_policy.unitProbF32(conf[j]));
+            }
+            prob_slices[i] = prob_buf[i][0..n_conf];
+        }
+    }
+}
+
+/// Shared `finalizeWidths` implementation for template-planned grouped block drafters: sorts `perm`
+/// descending by `(desired_rows, first_draft_prob)` and snaps narrow loads onto the best planned
+/// width template (or falls back to plain rows with counterfactual refusal accounting).
+pub fn finalizeTemplateWidths(
+    gs: *const group_policy.GroupSchedState,
+    n: usize,
+    any_forced: bool,
+    use_narrow: bool,
+    narrow_templates: []const [max_rows]u16,
+    min_rows_slot: []const usize,
+    max_rows_slot: []const usize,
+    prob_slices: []const []const f32,
+    desired_rows: []const usize,
+    perm: []usize,
+    final_rows: []usize,
+    on_refused: ?*const fn ([]const u16) void,
+) FinalizeWidthsDecision {
+    group_policy.sortPermByDesired(n, desired_rows, prob_slices, perm);
+    if (desired_rows[perm[0]] < 2) {
+        return .{ .plain_fallback = .{
+            .allow_plain = !builtin.is_test and !any_forced,
+            .template_cap_blocked = false,
+        } };
+    }
+    if (use_narrow) {
+        const base_ms = gs.cost.plainAt(n);
+        const allow_plain = !builtin.is_test and !any_forced;
+        if (group_policy.pickPlannedTemplate(
+            n,
+            narrow_templates,
+            null,
+            perm,
+            min_rows_slot,
+            max_rows_slot,
+            prob_slices,
+            base_ms,
+            gs.cost.row_ms,
+            allow_plain,
+        )) |best_ti| {
+            for (0..n) |k| final_rows[perm[k]] = narrow_templates[best_ti][k];
+        } else {
+            if (on_refused) |f| if (any_forced or builtin.is_test) {
+                var sorted_w: [max_rows]u16 = undefined;
+                for (0..n) |k| sorted_w[k] = @intCast(desired_rows[perm[k]]);
+                f(sorted_w[0..n]);
+            };
+            const no_template_fit = !allow_plain or group_policy.pickPlannedTemplate(
+                n,
+                narrow_templates,
+                null,
+                perm,
+                min_rows_slot,
+                max_rows_slot,
+                prob_slices,
+                base_ms,
+                gs.cost.row_ms,
+                false,
+            ) == null;
+            return .{ .plain_fallback = .{
+                .allow_plain = allow_plain,
+                .template_cap_blocked = no_template_fit,
+            } };
+        }
+    }
+    return .proceed;
+}
+
+/// Shared seated/single-row `restorePause`: releases the multi-row lend while keeping the seat.
+pub fn restorePause(comptime H: type, slot: *Slot, xfm: *Trunk) void {
+    const m = H.modelOf(xfm) orelse return;
+    if (!H.servesMulti(m)) return;
+    H.assertBound(m, slot);
+    H.unbind(m);
+}
+
+/// Shared seated/single-row `restoreResume`: re-lends the slot's request onto the model.
+pub fn restoreResume(comptime H: type, slot: *Slot, xfm: *Trunk) void {
+    const m = H.modelOf(xfm) orelse return;
+    if (!H.servesMulti(m)) return;
+    H.assertUnbound(m);
+    H.lendRestore(m, slot);
+}
+
 /// Shared seated/single-row `restoreEnd` lifecycle: preserves latched MLX errors, clears and resets on cold
 /// miss (`slot.cache.step == 0`), shrinks or drops oversized parked reserves on hit when `onEngine`, trims
 /// the engine pool, unbinds multi-row seat lend, and syncs static-ledger `.parked`.
@@ -284,6 +517,328 @@ pub fn restoreEnd(comptime H: type, slot: *Slot, xfm: *Trunk) void {
     if (on_engine and (dropped or mlx.engine.poolFree() > 0)) syncAndTrim();
     if (H.servesMulti(m)) H.unbind(m);
     static_bill.syncParked(slot.model);
+}
+
+/// Shared seated-prefix and parked-state lifecycle for swap-seated Cooler architectures whose
+/// requests swap state onto model seats on park and maintain live prefix records per seat.
+pub fn SeatedPrefix(comptime H: type) type {
+    return struct {
+        const Restore = struct {
+            pub const log_tag = H.log_tag;
+            pub fn modelOf(xfm: *Trunk) ?H.Model {
+                return H.modelOf(xfm);
+            }
+            pub fn servesMulti(m: H.Model) bool {
+                return m.serves_requests;
+            }
+            pub fn onEngine(_: H.Model) bool {
+                return true;
+            }
+            pub fn assertBound(m: H.Model, slot: *Slot) void {
+                std.debug.assert(m.bound == H.slotRequest(slot));
+            }
+            pub fn assertUnbound(m: H.Model) void {
+                std.debug.assert(m.bound == null);
+            }
+            pub fn lendRestore(m: H.Model, slot: *Slot) void {
+                _ = m.lendFor(H.slotRequest(slot));
+            }
+            pub fn clearLiveAndReset(slot: *Slot, m: H.Model) void {
+                if (slot.model.prefix_cache) |*hc| if (H.prefix.liveFor(hc, m)) |live| live.clear(m);
+                m.reset();
+            }
+            pub fn reserveSlot(m: H.Model, slot: *Slot, xfm: *Trunk) !void {
+                return H.prefix.reserveRequest(m, slot.full_prompt.len, slot.max_tokens, slotPastEnd(slot, xfm));
+            }
+            pub fn heldBytes(m: H.Model) u64 {
+                return if (m.liveReqConst() catch null) |r| H.prefix.requestHeldBytes(r) else 0;
+            }
+            pub fn storesExceed(m: H.Model, end: usize) bool {
+                return m.storesExceed(end);
+            }
+            pub fn unbind(m: H.Model) void {
+                m.unbind(null);
+            }
+        };
+
+        pub fn lendSlot(slot: *Slot) ?@typeInfo(H.Model).pointer.child.Lent {
+            const xfm = arch_handle.trunk(slot.model.handle orelse return null);
+            const m = H.modelOf(xfm) orelse return null;
+            if (!m.serves_requests) return null;
+            return m.lendFor(H.slotRequest(slot));
+        }
+
+        pub fn writeThrough(
+            hc: *prefix_cache.HotPrefixCache,
+            slot: *Slot,
+            entry_id: *?u64,
+            prompt: []const u32,
+            media: prefix_cache.MediaStamp,
+            cps: []trunk_mod.SSMCheckpoint,
+            prompt_end: bool,
+            s: mlx.mlx_stream,
+        ) bool {
+            _ = entry_id;
+            const m = H.modelOf(arch_handle.trunk(slot.model.handle orelse return false)) orelse return false;
+            const lent = lendSlot(slot);
+            defer if (lent) |l| l.end();
+            hc.commit_media_chain = slot.media_chain;
+            H.prefix.writeThrough(hc, m, &slot.cache, prompt, slot.has_tools, media, slot.restored_disk, cps, if (prompt_end) .prompt_end else .chunk, s);
+            return true;
+        }
+
+        pub fn flushResident(entry: *model_registry.LoadedModel, why: []const u8) void {
+            const hc = if (entry.prefix_cache) |*p| p else return;
+            const xfm = arch_handle.trunk(entry.handle orelse return);
+            const m = H.modelOf(xfm) orelse return;
+            if (m.serves_requests) return H.prefix.flushSeats(hc, m, why);
+            H.prefix.flushLive(hc, m, why);
+        }
+
+        pub fn restorePause(slot: *Slot, xfm: *Trunk) void {
+            root_group_sched.restorePause(Restore, slot, xfm);
+        }
+
+        pub fn restoreResume(slot: *Slot, xfm: *Trunk) void {
+            root_group_sched.restoreResume(Restore, slot, xfm);
+        }
+
+        pub fn restoreEnd(slot: *Slot, xfm: *Trunk) void {
+            root_group_sched.restoreEnd(Restore, slot, xfm);
+        }
+
+        pub fn parkedBesideLive(entry: *model_registry.LoadedModel) u64 {
+            const xfm = arch_handle.trunk(entry.handle orelse return 0);
+            const m = H.modelOf(xfm) orelse return 0;
+            return if (m.serves_requests) H.prefix.parkedBytes(m, null) else 0;
+        }
+
+        pub fn parkState(slot: *Slot) void {
+            const xfm = arch_handle.trunk(slot.model.handle orelse return);
+            const m = H.modelOf(xfm) orelse return;
+            const r = H.slotRequest(slot) orelse return;
+            const had = mlx.errorPending();
+            defer mlx.dropLatchedErrorUnless(had);
+            const seat_idx = r.seat orelse {
+                if (!m.serves_requests) return;
+                const had_bytes = H.prefix.requestHeldBytes(r) > 0;
+                r.reset();
+                if (had_bytes or mlx.engine.poolFree() > 0) syncAndTrim();
+                return;
+            };
+            const hc = if (slot.model.prefix_cache) |*p| p else {
+                const had_bytes = H.prefix.requestHeldBytes(r) > 0;
+                r.reset();
+                m.parkSeat(r);
+                if (had_bytes or mlx.engine.poolFree() > 0) syncAndTrim();
+                return;
+            };
+            const live = H.liveRec(hc, seat_idx);
+            const reusable = blk: {
+                if (slot.error_code != null or r.verify != null or r.marked) break :blk false;
+                if (r.pos == 0 or live.tokens.items.len == 0 or live.epoch != r.epoch) break :blk false;
+                if (live.version == r.version and r.pos <= live.tokens.items.len) break :blk true;
+                const bound = @min(live.tokens.items.len, r.pos);
+                for (live.points.items) |*p| if (p.pos <= bound and r.holdsPoint(p)) break :blk true;
+                break :blk false;
+            };
+            if (!reusable) {
+                const had_bytes = H.prefix.requestHeldBytes(r) > 0;
+                {
+                    const lent = m.lend(r);
+                    defer lent.end();
+                    live.clear(m);
+                    m.reset();
+                }
+                if (had_bytes or mlx.engine.poolFree() > 0) syncAndTrim();
+            }
+            m.parkSeat(r);
+            const had_logits = r.logits_fixed[0] != null or r.logits_fixed[1] != null;
+            if (had_logits) r.freeLogits();
+            if (had_logits or mlx.engine.poolFree() > 0) syncAndTrim();
+            if (hc.seats_ram_enabled and hc.seat_ram_cap > 0) {
+                const parked = H.prefix.parkedBytes(m, hc);
+                if (parked > hc.seat_ram_cap) {
+                    const rule = prefix_cache.MediaRule{
+                        .vision_key = slot.vision_key,
+                        .media_start = slot.media_start,
+                        .chain = slot.media_chain,
+                    };
+                    const live_tokens = H.liveRec(hc, seat_idx).tokens.items;
+                    if (H.prefix.releaseSeats(hc, m, parked - hc.seat_ram_cap, live_tokens, slot.has_tools, rule.limits(), slot.cache.config) > 0) {
+                        syncAndTrim();
+                        static_bill.syncParked(slot.model);
+                    }
+                }
+            }
+        }
+
+        pub fn publishLive(sch: *Scheduler, slot: *Slot, hc: *prefix_cache.HotPrefixCache, tokens: []const u32) void {
+            const xfm = arch_handle.trunk(slot.model.handle orelse return);
+            const m = H.modelOf(xfm) orelse return;
+            const media = prefix_cache.MediaStamp.of(slot.vision_key, slot.media_start);
+            const lent = lendSlot(slot);
+            defer if (lent) |l| l.end();
+            hc.commit_media_chain = slot.media_chain;
+            const live = H.prefix.liveFor(hc, m) orelse return H.prefix.writeEndPoint(hc, m, &slot.cache, tokens, slot.has_tools, media, slot.restored_disk);
+            H.prefix.publishLive(hc, m, tokens, slot.has_tools, media);
+            if (hc.disk != null and live.unflushed(if (hc.disk) |*d| d else null)) sch.live_unflushed.store(true, .release);
+        }
+
+        pub fn modelStateBytes(slot: *const Slot) u64 {
+            const xfm = arch_handle.trunk(slot.model.handle orelse return 0);
+            const m = H.modelOf(xfm) orelse return 0;
+            if (m.serves_requests) return 0;
+            return H.prefix.heldBytes(m, if (slot.model.prefix_cache) |*hc| hc else null);
+        }
+
+        pub fn releaseParked(entry: *model_registry.LoadedModel, ask: sched.ParkedAsk) void {
+            const xfm = arch_handle.trunk(entry.handle orelse return);
+            const m = H.modelOf(xfm) orelse return;
+            if (m.serves_requests) {
+                const hc = if (entry.prefix_cache) |*p| p else return;
+                if (H.prefix.releaseSeats(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits, ask.kv) > 0) syncAndTrim();
+                return;
+            }
+            if (singleRowStateActive(entry, xfm)) return;
+            if (entry.prefix_cache) |*hc| H.prefix.releaseLive(hc, m, "admission");
+            m.reset();
+            syncAndTrim();
+        }
+
+        pub fn parkedStateBytes(entry: *model_registry.LoadedModel) u64 {
+            const xfm = arch_handle.trunk(entry.handle orelse return 0);
+            const m = H.modelOf(xfm) orelse return 0;
+            if (!m.serves_requests and singleRowStateActive(entry, xfm)) return 0;
+            return H.prefix.parkedBytes(m, if (entry.prefix_cache) |*hc| hc else null);
+        }
+    };
+}
+
+/// Shared plain and grouped-verify joined forward orchestration for block-drafter Cooler
+/// architectures whose narrow/wide forward path wraps `GemmScope`, `expert_stream` forward
+/// accounting, optional NAX LM-head override, and per-request logits block writes.
+pub fn JoinedForward(comptime H: type) type {
+    const ArenaHost = @import("tensor/plan/arena_host.zig").ArenaHost;
+    const GemmScope = @import("sushi_exl3").linear.GemmScope;
+    return struct {
+        fn rowsIntoRequests(
+            allocator: std.mem.Allocator,
+            m: H.Model,
+            joined: mlx.mlx_array,
+            segs: []const H.Seg,
+            s: mlx.mlx_stream,
+        ) ![]mlx.mlx_array {
+            const out = try allocator.alloc(mlx.mlx_array, segs.len);
+            var made: usize = 0;
+            errdefer {
+                for (out[0..made]) |o| _ = mlx.mlx_array_free(o);
+                allocator.free(out);
+            }
+            for (segs, 0..) |sg, i| {
+                out[i] = try H.writeGroupBlock(m, sg.request, joined, @intCast(i), @intCast(i + 1), 1, s);
+                made = i + 1;
+            }
+            return out;
+        }
+
+        pub fn forwardPlain(
+            allocator: std.mem.Allocator,
+            xfm: *Trunk,
+            m: H.Model,
+            next_tokens: []const u32,
+            reqs: []const H.Request,
+            nax_ok: bool,
+            _: ?*io_util.Stopwatch,
+            forwarded: *bool,
+        ) !PlainForwardRaw {
+            const n = reqs.len;
+            var segs: [max_rows]H.Seg = undefined;
+            for (reqs, next_tokens, 0..) |req, t, i| {
+                segs[i] = .{ .request = req, .id = t };
+            }
+            if (m.plans != null) {
+                var narrow = try H.beginJoined(m, segs[0..n]);
+                defer narrow.deinit();
+                const out = blk: {
+                    const scope = try GemmScope.begin();
+                    defer scope.end();
+                    if (xfm.expert_stream) |engine| engine.beginForward();
+                    forwarded.* = true;
+                    const joined = blk_j: {
+                        const push_nax = if (nax_ok) m.pushRowsLmHeadNax(true) else null;
+                        defer if (push_nax) |p| p.end();
+                        defer if (xfm.expert_stream) |engine| engine.finishForward(n);
+                        break :blk_j try H.extendRows(m, segs[0..n]);
+                    };
+                    defer _ = mlx.mlx_array_free(joined);
+                    break :blk try rowsIntoRequests(allocator, m, joined, segs[0..n], xfm.s);
+                };
+                errdefer {
+                    for (out) |a| _ = mlx.mlx_array_free(a);
+                    allocator.free(out);
+                }
+                try H.endJoined(&narrow, segs[0..n]);
+                return .{ .out = out };
+            }
+            if (xfm.expert_stream) |engine| engine.beginForward();
+            defer if (xfm.expert_stream) |engine| engine.finishForward(n);
+            forwarded.* = true;
+            const joined = blk_j: {
+                const push_nax = if (nax_ok) m.pushRowsLmHeadNax(true) else null;
+                defer if (push_nax) |p| p.end();
+                break :blk_j try H.extendRows(m, segs[0..n]);
+            };
+            defer _ = mlx.mlx_array_free(joined);
+            const out = try rowsOf(allocator, joined, n, xfm.s);
+            return .{ .out = out };
+        }
+
+        pub fn forwardVerify(
+            xfm: *Trunk,
+            m: H.Model,
+            reqs: []const H.Request,
+            perm: []const usize,
+            seg_ids: []const []const u32,
+            total_rows: usize,
+            nax_ok: bool,
+            _: *const H.DraftScope,
+            rollback_reset: *bool,
+            views_out: []mlx.mlx_array,
+        ) !mlx.mlx_array {
+            const n = reqs.len;
+            const use_narrow = m.plans != null;
+            var groups: [max_rows]H.Group = undefined;
+            for (0..n) |k| {
+                const orig = perm[k];
+                groups[k] = .{ .request = reqs[orig], .ids = seg_ids[orig] };
+            }
+            var narrow: ArenaHost.NarrowGuard = if (use_narrow) try H.beginJoinedGroups(m, groups[0..n]) else .{};
+            defer narrow.deinit();
+            {
+                const scope = try GemmScope.begin();
+                defer scope.end();
+                if (xfm.expert_stream) |engine| engine.beginForward();
+                rollback_reset.* = true;
+                const joined = blk: {
+                    const push_nax = if (nax_ok) m.pushRowsLmHeadNax(true) else null;
+                    defer if (push_nax) |p| p.end();
+                    defer if (xfm.expert_stream) |engine| engine.finishForward(total_rows);
+                    break :blk try H.extendGroups(m, groups[0..n]);
+                };
+                defer _ = mlx.mlx_array_free(joined);
+                var start: usize = 0;
+                for (groups[0..n], 0..) |g, k| {
+                    const orig = perm[k];
+                    const w_k = g.ids.len;
+                    views_out[orig] = try H.writeGroupBlock(m, g.request, joined, @intCast(start), @intCast(start + w_k), w_k, xfm.s);
+                    start += w_k;
+                }
+            }
+            if (use_narrow) try H.endJoinedGroups(&narrow, groups[0..n]);
+            return mlx.mlx_array_new();
+        }
+    };
 }
 
 /// Return type of `Traits.forwardPlain`.
@@ -1178,4 +1733,62 @@ test "group_sched: slotWantsGroupDraft, recordGroupPlainBatch, and recordGroupSl
     Runtime(StubTraits).recordPlainBatch(@as(u8, 1), &.{ &s_a, &s_b }, null, 2_000_000, .gain);
     try testing.expectEqual(@as(u64, 1), s_a.legacy_gen.?.drafter_stats.group_plain_gain);
     try testing.expectEqual(@as(u64, 2), s_b.legacy_gen.?.drafter_stats.group_plain_inelig);
+}
+
+test "group_sched: allowsHostedNarrow, slotMaxDrafts, and finalizeTemplateWidths enforce arena, diag, and template bounds" {
+    var slot = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+    var gen: Generator = undefined;
+    gen.drafter_on = true;
+    gen.drafter_diag = .off;
+    gen.drafter_copy_rows = null;
+    gen.max_tokens = 20;
+    gen.completion_tokens = 15;
+    gen.drafter_policy = .{};
+    gen.drafter_policy.range.max_rows = 6;
+    slot.legacy_gen = gen;
+
+    try testing.expect(allowsHostedNarrow(&slot, true, true, true, 6));
+    try testing.expect(!allowsHostedNarrow(&slot, false, true, true, 6));
+    try testing.expect(!allowsHostedNarrow(&slot, true, false, true, 6));
+    try testing.expect(!allowsHostedNarrow(&slot, true, true, false, 6));
+    slot.legacy_gen.?.drafter_copy_rows = 7;
+    try testing.expect(!allowsHostedNarrow(&slot, true, true, true, 6));
+    slot.legacy_gen.?.drafter_copy_rows = 6;
+    slot.legacy_gen.?.drafter_diag = .log;
+    try testing.expect(!allowsHostedNarrow(&slot, true, true, true, 6));
+    slot.legacy_gen.?.drafter_on = false;
+    try testing.expect(allowsHostedNarrow(&slot, true, true, false, 6));
+
+    // slotMaxDrafts caps by block_drafts, verify_rows_max - 1, cap - n, rem - 1, and diag/policy.
+    gen.drafter_diag = .off;
+    try testing.expectEqual(@as(usize, 4), slotMaxDrafts(&gen, 5, 6, 16, 2)); // rem=5 -> rem-1=4
+    try testing.expectEqual(@as(usize, 3), slotMaxDrafts(&gen, 5, 4, 16, 2)); // verify_rows_max=4 -> 3
+    try testing.expectEqual(@as(usize, 2), slotMaxDrafts(&gen, 5, 6, 4, 2)); // cap-n=2
+    gen.drafter_diag = .{ .rows = 3 };
+    try testing.expectEqual(@as(usize, 2), slotMaxDrafts(&gen, 5, 6, 16, 2)); // diag.rows=3 -> 2
+
+    // finalizeTemplateWidths snaps narrow widths onto the best template and falls back when none fits.
+    var gs: group_policy.GroupSchedState = .{};
+    gs.cost.row_ms = 2.0;
+    var tpls: [2][max_rows]u16 = @splat(@splat(1));
+    tpls[0][0] = 4;
+    tpls[0][1] = 2;
+    tpls[1][0] = 3;
+    tpls[1][1] = 3;
+    const p_hi = [_]f32{ 0.95, 0.90, 0.85 };
+    const p_lo = [_]f32{ 0.20, 0.10 };
+    const probs = [_][]const f32{ &p_lo, &p_hi };
+    const desired = [_]usize{ 2, 4 };
+    var perm = [_]usize{ 0, 1 };
+    var final_rows = [_]usize{ 2, 4 };
+    const dec = finalizeTemplateWidths(&gs, 2, false, true, &tpls, &.{ 1, 1 }, &.{ 4, 4 }, &probs, &desired, &perm, &final_rows, null);
+    try testing.expect(dec == .proceed);
+    try testing.expectEqualSlices(usize, &.{ 1, 0 }, &perm);
+    try testing.expectEqualSlices(usize, &.{ 2, 4 }, &final_rows);
+
+    var perm2 = [_]usize{ 0, 1 };
+    var final2 = [_]usize{ 1, 1 };
+    const dec_plain = finalizeTemplateWidths(&gs, 2, false, true, &tpls, &.{ 1, 1 }, &.{ 4, 4 }, &probs, &.{ 1, 1 }, &perm2, &final2, null);
+    try testing.expect(dec_plain == .plain_fallback);
+    try testing.expect(!dec_plain.plain_fallback.template_cap_blocked);
 }

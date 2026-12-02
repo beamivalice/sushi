@@ -11,6 +11,7 @@ const plan_trace = @import("../tensor/plan/plan_trace.zig");
 const log = @import("../log.zig");
 const manifest = @import("../pipeline_manifest.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+const group_policy = @import("../group_spec_policy.zig");
 const KVQuantConfig = @import("../kv_quant.zig").KVQuantConfig;
 const exl3 = @import("sushi_exl3");
 const GemmScope = exl3.linear.GemmScope;
@@ -123,7 +124,7 @@ pub const Plans = struct {
 
 pub const Set = Plans;
 pub const Passes = plan.probe.Passes;
-pub const Ids = enum { zeros, spread };
+pub const Ids = plan.probe.Ids;
 
 fn recordPasses(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids: Ids) !Passes {
     const Ctx = struct { m: *Model, probe: Probe, reach: usize, fill: core.Fill, ids: Ids };
@@ -548,10 +549,7 @@ pub fn recordChecked(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usi
         runOne,
     ) catch |e| {
         if (e == error.ProbeDataSteers) {
-            switch (mm) {
-                .pass_count => |pc| log.err("[step5-plan] a forward of {d} rows at {d} records {d} passes over one input and {d} over another\n", .{ probe.rows, probe.n, pc.first, pc.second }),
-                .trace => |tr| log.err("[step5-plan] a forward of {d} rows at {d} records two shapes over two inputs (pass {d}, {t} at {d}: {d} B against {d} B)\n", .{ probe.rows, probe.n, tr.pass, tr.diff.what, tr.diff.at, tr.first_bytes, tr.second_bytes }),
-            }
+            plan.probe.logDataSteers("[step5-plan]", probe.rows, probe.n, mm);
             return error.Step5PlanDataSteers;
         }
         return e;
@@ -559,14 +557,7 @@ pub fn recordChecked(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usi
 }
 
 fn spreadIds(c: *const step5_config.Config, ids: []u32, kind: Ids) void {
-    switch (kind) {
-        .zeros => @memset(ids, 0),
-        .spread => for (ids, 0..) |*id, i| {
-            var v: u32 = @intCast((i * 7919 + 3) % c.vocab_size);
-            if (c.image_token_id != 0 and v == c.image_token_id) v = (v + 1) % c.vocab_size;
-            id.* = v;
-        },
-    }
+    plan.probe.fillSpreadIds(ids, kind, c.vocab_size, c.image_token_id, 7919);
 }
 
 fn measureProbe(m: *Model, p: *Plans, probe: Probe) !void {
@@ -733,28 +724,8 @@ pub fn record(
                 var templates: [max_group_templates][joined_rows_max]u16 = undefined;
                 const n_tpl = groupWidthTemplates(d.num_layers, p.joined, slots, &templates);
                 if (n_tpl > 0) {
-                    var best_sum: usize = 0;
-                    var best_ti: usize = 0;
-                    var widest_w: u16 = 0;
-                    var widest_sum: usize = 0;
-                    var widest_ti: usize = 0;
-                    for (0..n_tpl) |ti| {
-                        var sum: usize = 0;
-                        for (templates[ti][0..slots]) |tw| sum += tw;
-                        if (sum > best_sum or (sum == best_sum and templates[ti][0] > templates[best_ti][0])) {
-                            best_sum = sum;
-                            best_ti = ti;
-                        }
-                        if (templates[ti][0] > widest_w or (templates[ti][0] == widest_w and sum > widest_sum)) {
-                            widest_w = templates[ti][0];
-                            widest_sum = sum;
-                            widest_ti = ti;
-                        }
-                    }
-                    const probe_tis = [_]usize{ best_ti, widest_ti };
-                    const probe_sums = [_]usize{ best_sum, widest_sum };
-                    const n_probes: usize = if (templates[widest_ti][0] > templates[best_ti][0]) 2 else 1;
-                    for (probe_tis[0..n_probes], probe_sums[0..n_probes]) |ti, sum_ti| {
+                    const picks = group_policy.selectGroupProbeTemplates(templates[0..n_tpl], slots, null);
+                    for (picks.tis[0..picks.len], picks.sums[0..picks.len]) |ti, sum_ti| {
                         const max_w = templates[ti][0];
                         const n_deep = reach -| max_w;
                         try measureJoinedGroupProbe(m, p, kv, templates[ti][0..slots], sum_ti, n_deep, &probes);
@@ -845,9 +816,7 @@ pub fn makeArena(m: *Model, p: *Plans, wide_rows: usize) !void {
     p.region_rows = wide_rows;
     try p.host.mount(p.narrow, wide_need.max(p.encode), p.alignment, p.guard, null, .within_wide);
     const layout = p.layoutWith(wide_need);
-    log.info("[step5-plan] arena ready: wide scratch {d} KB, host ring {d} KB x {d}; own narrow {d} KB (wide chunk {d})\n", .{
-        layout.g >> 10, layout.h >> 10, layout.replicas, p.host.narrowBytes() >> 10, wide_rows,
-    });
+    plan.arena_host.logArenaReady("[step5-plan]", layout, p.host.narrowBytes(), wide_rows);
 }
 
 // ── Dry Pipeline Discovery (Zero Late Pipelines) ─────────────────────────────────────────────────
@@ -1287,12 +1256,7 @@ fn wide(m: *Model, p: *const Plans, ids: []const u32, vision: ?Model.VisionRows,
         break :blk m.forwardServed(ids, vision, readout);
     } catch |e| {
         wide_guard.deinit();
-        if (core.refused_wide) |r| {
-            log.err("[step5-plan] a forward of {d} rows at {d} asked {d} KB of the region's {s}, past the {d} KB the load holds (measured at {d}-row chunks)\n", .{
-                ids.len, at, r.asked >> 10, if (r.host) "host ring" else "scratch", r.room >> 10, p.region_rows,
-            });
-            return error.WideFull;
-        }
+        if (plan.arena_host.logWideRefusal("[step5-plan]", ids.len, at, p.region_rows)) return error.WideFull;
         return e;
     };
     errdefer _ = mlx.mlx_array_free(logits);
@@ -1416,104 +1380,58 @@ pub fn endJoined(guard: *ArenaHost.NarrowGuard, segs: []const Model.Seg) !void {
 }
 
 pub fn groupWidthTemplates(drafts: usize, joined: usize, slots: usize, out: *[max_group_templates][joined_rows_max]u16) usize {
-    const max_g = joined_rows_max;
-    if (drafts == 0 or slots < 2 or slots > max_g or slots >= joined) return 0;
+    if (drafts == 0 or slots < 2 or slots > joined_rows_max or slots >= joined) return 0;
     const uniform_max = fwd.groupRows(drafts, joined, slots);
     if (uniform_max < 2) return 0;
     const block_max = @min(drafts + 1, @as(usize, @intCast(fwd.verify_rows_max)));
     const max_w = @min(block_max, (joined - slots) + 1);
     if (max_w < 2) return 0;
-    var count: usize = 0;
-    const Helper = struct {
-        fn add(dst: *[max_group_templates][max_g]u16, cnt: *usize, sl: usize, lim: usize, cap_w: usize, vals: []const u16) void {
-            if (cnt.* >= dst.len or vals.len != sl) return;
-            var sum: usize = 0;
-            var any_multi = false;
-            for (vals, 0..) |v, i| {
-                if (v == 0 or v > cap_w) return;
-                if (i > 0 and v > vals[i - 1]) return;
-                if (v >= 2) any_multi = true;
-                sum += v;
-            }
-            if (!any_multi or sum > lim) return;
-            for (0..cnt.*) |j| if (std.mem.eql(u16, dst[j][0..sl], vals)) return;
-            @memcpy(dst[cnt.*][0..sl], vals);
-            cnt.* += 1;
-        }
-        fn addFill(dst: *[max_group_templates][max_g]u16, cnt: *usize, sl: usize, lim: usize, cap_w: usize, k: usize, hi: u16) void {
-            if (k == 0 or k > sl) return;
-            var row: [max_g]u16 = @splat(1);
-            @memset(row[0..k], hi);
-            add(dst, cnt, sl, lim, cap_w, row[0..sl]);
-        }
-    };
-    for (2..uniform_max + 1) |w| {
-        var row: [max_g]u16 = @splat(@intCast(w));
-        Helper.add(out, &count, slots, joined, max_w, row[0..slots]);
-    }
+    var list: group_policy.TemplateList = .{ .dst = out, .slots = slots, .lim = joined, .cap_w = max_w };
+    list.addUniform(uniform_max);
     switch (slots) {
         2 => {
-            for ([_]u16{ 2, 3, 4 }) |w0| Helper.add(out, &count, 2, joined, max_w, &.{ w0, 1 });
-            Helper.add(out, &count, 2, joined, max_w, &.{ 4, 2 });
-            Helper.add(out, &count, 2, joined, max_w, &.{ 4, 3 });
-            Helper.add(out, &count, 2, joined, max_w, &.{ 3, 2 });
+            for ([_]u16{ 2, 3, 4 }) |w0| list.add(&.{ w0, 1 });
+            list.add(&.{ 4, 2 });
+            list.add(&.{ 4, 3 });
+            list.add(&.{ 3, 2 });
         },
         3 => {
-            for ([_]u16{ 2, 3, 4 }) |w| Helper.add(out, &count, 3, joined, max_w, &.{ w, w, 1 });
-            for ([_]u16{ 2, 3, 4 }) |w| Helper.add(out, &count, 3, joined, max_w, &.{ w, 1, 1 });
-            Helper.add(out, &count, 3, joined, max_w, &.{ 4, 3, 1 });
-            Helper.add(out, &count, 3, joined, max_w, &.{ 4, 2, 2 });
+            for ([_]u16{ 2, 3, 4 }) |w| list.add(&.{ w, w, 1 });
+            for ([_]u16{ 2, 3, 4 }) |w| list.add(&.{ w, 1, 1 });
+            list.add(&.{ 4, 3, 1 });
+            list.add(&.{ 4, 2, 2 });
         },
         4 => {
-            for ([_]u16{ 2, 3, 4 }) |w| Helper.add(out, &count, 4, joined, max_w, &.{ w, w, 1, 1 });
-            for ([_]u16{ 4, 3, 2 }) |w| Helper.add(out, &count, 4, joined, max_w, &.{ w, w, w, 1 });
-            for ([_]u16{ 2, 3, 4 }) |w| Helper.add(out, &count, 4, joined, max_w, &.{ w, 1, 1, 1 });
-            Helper.add(out, &count, 4, joined, max_w, &.{ 4, 4, 2, 2 });
-            Helper.add(out, &count, 4, joined, max_w, &.{ 4, 3, 3, 2 });
+            for ([_]u16{ 2, 3, 4 }) |w| list.add(&.{ w, w, 1, 1 });
+            for ([_]u16{ 4, 3, 2 }) |w| list.add(&.{ w, w, w, 1 });
+            for ([_]u16{ 2, 3, 4 }) |w| list.add(&.{ w, 1, 1, 1 });
+            list.add(&.{ 4, 4, 2, 2 });
+            list.add(&.{ 4, 3, 3, 2 });
         },
         else => {
-            for (1..slots) |k| Helper.addFill(out, &count, slots, joined, max_w, k, 4);
-            for (1..slots) |k| Helper.addFill(out, &count, slots, joined, max_w, k, 3);
-            for (1..slots) |k| Helper.addFill(out, &count, slots, joined, max_w, k, 2);
-            const two_tier = [_][4]u16{
+            for (1..slots) |k| list.addFill(k, 4);
+            for (1..slots) |k| list.addFill(k, 3);
+            for (1..slots) |k| list.addFill(k, 2);
+            list.addTwoTier(&.{
                 .{ 4, 4, 3, 1 },
                 .{ 4, 3, 3, 2 },
                 .{ 4, 4, 2, 2 },
                 .{ 4, 3, 1, 1 },
-            };
-            for (two_tier) |prefix| {
-                var row: [max_g]u16 = @splat(1);
-                @memcpy(row[0..4], &prefix);
-                Helper.add(out, &count, slots, joined, max_w, row[0..slots]);
-            }
+            });
         },
     }
-    return count;
+    return list.count;
 }
 
 pub fn groupDraftWidth(drafts: usize, joined: usize, slots: usize) usize {
     if (drafts == 0 or slots < 2 or slots > step5_mtp.max_batch_slots or slots >= joined) return 0;
     var templates: [max_group_templates][joined_rows_max]u16 = undefined;
     const n_tpl = groupWidthTemplates(drafts, joined, slots, &templates);
-    var max_w: usize = 0;
-    for (templates[0..n_tpl]) |tpl| {
-        if (tpl[0] > max_w) max_w = tpl[0];
-    }
-    if (n_tpl == 0 or max_w < 2) return 0;
-    const share = fwd.groupRows(drafts, joined, slots) -| 1;
-    const by_batch = (64 / slots) -| 1;
-    return @min(share, @min(max_w -| 1, by_batch));
+    return group_policy.groupDraftWidthFrom(templates[0..n_tpl], fwd.groupRows(drafts, joined, slots), slots);
 }
 
 pub fn joinedGroupProbeSlots(joined: usize, out: *[joined_rows_max]usize) []usize {
-    if (joined < 4) return out[0..0];
-    const max_sl: usize = @min(joined / 2, step5_mtp.max_batch_slots);
-    var n: usize = 0;
-    for (2..max_sl + 1) |sl| {
-        out[n] = sl;
-        n += 1;
-    }
-    return out[0..n];
+    return group_policy.joinedGroupProbeSlots(joined, step5_mtp.max_batch_slots, out);
 }
 
 pub fn beginJoinedGroups(m: *Model, groups: []const Model.Group) !ArenaHost.NarrowGuard {
@@ -1583,14 +1501,6 @@ pub const EnvelopeKeyInput = struct {
     expert_rates_hash: [16]u8 = @splat('0'),
 };
 
-fn stqDecodeCode(dec: ?exl3.format.Decode) u32 {
-    const v = dec orelse return 0;
-    const cb: u32 = @intFromEnum(v.codebook);
-    const win: u32 = @intFromEnum(v.window);
-    const tbl: u32 = if (v.table) |t| @as(u32, t) + 1 else 0;
-    return 1 | (cb << 1) | (win << 9) | (tbl << 17);
-}
-
 fn linStqWidth(lin: fwd.Lin) u64 {
     const b = lin.stq orelse return 0;
     const sh = mlx.getShape(b.w);
@@ -1655,16 +1565,8 @@ pub fn expertRatesHash(m: *const Model) [16]u8 {
 }
 
 pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
-    var d: manifest.Digest = .{};
-    d.add("plan envelope arch", envelope_arch);
-    d.addInt("plan envelope version", manifest.envelope_version);
-    d.add("manifest scope", &in.manifest_key.scope);
-    d.add("manifest build", &in.manifest_key.build);
-    d.addInt("reach", in.reach);
-    d.addInt("joined", if (in.joined > 1) @min(in.joined, joined_rows_max) else 0);
-    d.addInt("kv scheme", @intFromEnum(in.kv.scheme));
-    d.addInt("kv bits", in.kv.bits);
-    d.addInt("kv group", in.kv.group_size);
+    var d = cooler_pipelines.beginEnvelopeDigest(envelope_arch, in.manifest_key, in.reach, in.joined, joined_rows_max);
+    cooler_pipelines.addEnvelopeKv(&d, "kv ", in.kv);
     d.addInt("has drafter", @intFromBool(in.has_drafter));
     d.addInt("mtp layers", in.mtp_layers);
     d.addInt("keep hidden", @intFromBool(in.keep_hidden));
@@ -1734,9 +1636,9 @@ pub fn envelopeKeyFor(
         .embed_gpu = m.embed_gpu != null,
         .lm_head_stq = m.lm_head.stq != null,
         .trunk_stq = m.quant.trunk != null,
-        .trunk_dec_code = stqDecodeCode(m.quant.trunk),
+        .trunk_dec_code = cooler_pipelines.stqDecodeCode(m.quant.trunk),
         .expert_stq = m.quant.expert != null,
-        .expert_dec_code = stqDecodeCode(m.quant.expert),
+        .expert_dec_code = cooler_pipelines.stqDecodeCode(m.quant.expert),
         .kernels_on = fwd.kernels_on,
         .attn_force_nax = fnax,
         .image_id = m.config.image_token_id,
@@ -1778,27 +1680,12 @@ pub fn restoreFromEnvelope(
     try m.makeIdsBlock();
     try @import("step5_sample_plan.zig").initCached(m, p, masks);
 
-    const narrow_layout = plan.region.withNarrowHeadroom(p.narrow, p.alignment);
-    const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
-    log.info("[step5-plan] loaded cached envelope ({d} KB scratch, {d} KB host ring, {d} wide widths) in {d} ms\n", .{
-        narrow_layout.scratch >> 10, narrow_layout.host >> 10, env.wide.len, ms,
-    });
+    cooler_pipelines.logEnvelopeRestored("[step5-plan]", p.narrow, p.alignment, env.wide.len, t0, "");
     return p;
 }
 
 pub fn saveEnvelope(p: *Plans) void {
-    const key = p.envelope_key orelse return;
-    const wide_entries = cooler_pipelines.collectWideEntries(p.gpa, &p.wide_cache) catch return;
-    defer p.gpa.free(wide_entries);
-    cooler_pipelines.savePlanEnvelope(p.gpa, .{
-        .arch = envelope_arch,
-        .key = key,
-        .narrow = .{ .scratch = p.narrow.scratch, .host = p.narrow.host },
-        .encode = .{ .scratch = p.encode.scratch, .host = p.encode.host },
-        .wide = wide_entries,
-        .extra = &.{},
-    });
-    p.envelope_dirty = false;
+    cooler_pipelines.saveCachedEnvelope(p.gpa, envelope_arch, p.envelope_key, p.narrow, p.encode, &p.wide_cache, &.{}, &p.envelope_dirty);
 }
 
 test "step5 plan: streamedRowsCap requires at least 2 * top_k slots per layer" {

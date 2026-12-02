@@ -14,7 +14,6 @@ const hy4_stq = @import("hy4_stq.zig");
 const hy4_weights = @import("hy4_weights.zig");
 const exl3 = @import("sushi_exl3");
 const prefetch_rows_max: usize = @import("../expert_stream/prefetch.zig").Prefetcher.rows_max;
-const prefetch_cand_max: usize = @import("../expert_stream/prefetch.zig").Prefetcher.cand_max;
 
 const Arr = mlx.mlx_array;
 const max_layers = hy4_config.max_layers;
@@ -369,49 +368,12 @@ pub fn prefillSplitAsync(use_split: bool, rows: c_int, on_engine: bool, dry: boo
 }
 
 pub fn rankHy4Picks(logits: []const f32, bias: []const f32, penalty: ?[]const f32, out: []u16, best: []f32) void {
-    if (out.len == 0) return;
-    var filled: usize = 0;
-    for (logits, bias, 0..) |x, b, e| {
-        const sig = 1.0 / (1.0 + std.math.exp(-x));
-        const score = sig + b + (if (penalty) |p| p[e] else 0);
-        if (std.math.isNan(score)) continue;
-        if (filled == out.len and score <= best[filled - 1]) continue;
-        var at_i = if (filled < out.len) filled else filled - 1;
-        while (at_i > 0 and best[at_i - 1] < score) : (at_i -= 1) {
-            best[at_i] = best[at_i - 1];
-            out[at_i] = out[at_i - 1];
-        }
-        best[at_i] = score;
-        out[at_i] = @intCast(e);
-        if (filled < out.len) filled += 1;
-    }
-    // Sentinel out-of-range expert IDs are skipped as held by `Engine.rankedWanted`.
-    for (filled..out.len) |i| {
-        out[i] = std.math.maxInt(u16);
-        best[i] = -std.math.inf(f32);
-    }
+    expert_stream.rankPicks(.sigmoid, logits, bias, penalty, out, best);
 }
 
 fn issueHy4Prefetch(ctx: MoeCtx, engine: *expert_stream.Engine, pred_layer: usize, pred_logits: Arr, top_k: usize) void {
-    if (mlx.engine.dryOn()) return;
-    const had_error = mlx.errorPending();
-    defer mlx.dropLatchedErrorUnless(had_error);
-    if (!mlx.engine.isStream(ctx.s)) mlx.check(mlx.mlx_array_eval(pred_logits)) catch return;
-    const logits = mlx.hostResult(f32, pred_logits, null) catch return;
     const bias = ctx.router_bias_host[pred_layer] orelse return;
-    const rows: usize = @intCast(mlx.getShape(pred_logits)[0]);
-    const E = bias.len;
-    const max_prefetch_rows: usize = @min(@as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX)), prefetch_rows_max);
-    if (rows == 0 or rows > max_prefetch_rows or logits.len != rows * E) return;
-    var pen_stack: [512]f32 = undefined;
-    const pen: ?[]const f32 = if (E <= pen_stack.len and engine.prefetchPenalty(@intCast(pred_layer), pen_stack[0..E])) pen_stack[0..E] else null;
-    const cand_max: usize = prefetch_cand_max;
-    const n: usize = @min(if (pen != null) @min(@as(usize, ctx.prefetch_n), top_k) else @as(usize, ctx.prefetch_n), cand_max, E);
-    if (n == 0) return;
-    var cand: [max_prefetch_rows * cand_max]u16 = undefined;
-    var score: [max_prefetch_rows * cand_max]f32 = undefined;
-    for (0..rows) |r| rankHy4Picks(logits[r * E ..][0..E], bias, pen, cand[r * n ..][0..n], score[r * n ..][0..n]);
-    engine.prefetch(@intCast(pred_layer), cand[0 .. rows * n], score[0 .. rows * n], rows, n, ctx.prefetch_m);
+    engine.issueRankedPrefetch(.sigmoid, ctx.s, pred_layer, pred_logits, bias, top_k, ctx.prefetch_n, ctx.prefetch_m);
 }
 
 /// A streamed STQ layer's MoE: the picks in groups of distinct experts the layer's cache slots hold (no union

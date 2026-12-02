@@ -82,19 +82,18 @@ pub fn makeTokens(m: *Model, st: *State) !void {
 const max_group_verdict_rows: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
 
 fn sampleRowsMax(m: *const Model, joined: usize) u8 {
-    if (m.dspark == null) return 0;
-    const single: usize = @min(@as(usize, m.cfg.dspark.block) + 1, cfg_mod.ring_slack);
-    const group: usize = if (joined > 1 and m.logits_rows >= 2) @min(joined, max_group_verdict_rows) else 0;
-    return @intCast(@max(single, group));
+    return sample_arena.sampleRowsMax(
+        m.dspark != null,
+        @min(@as(usize, m.cfg.dspark.block) + 1, cfg_mod.ring_slack),
+        joined,
+        m.logits_rows,
+        max_group_verdict_rows,
+    );
 }
 
 fn recordGroupedVerdicts(m: *Model, p: *Plans, masks: Masks) !void {
     if (m.dspark == null or p.joined < 4 or m.cfg.dspark.block == 0) return;
-    const cap = @min(p.joined, max_group_verdict_rows);
-    const v_max = @min(
-        @min(@as(usize, m.cfg.dspark.block) + 1, cfg_mod.ring_slack),
-        @min(cap, @as(usize, @intCast(@max(m.logits_rows, 0)))),
-    );
+    const caps = sample_arena.groupedVerdictCaps(m.cfg.dspark.block, cfg_mod.ring_slack, p.joined, m.logits_rows, max_group_verdict_rows);
     try sample_arena.recordGroupedVerdicts(
         max_group_verdict_rows,
         token_cfg,
@@ -106,8 +105,8 @@ fn recordGroupedVerdicts(m: *Model, p: *Plans, masks: Masks) !void {
         &p.narrow,
         p.alignment,
         p.guard,
-        cap,
-        v_max,
+        caps.cap,
+        caps.v_max,
         masks,
     );
 }

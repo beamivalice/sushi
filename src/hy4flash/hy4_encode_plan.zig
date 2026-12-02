@@ -108,25 +108,7 @@ pub fn makeMedia(v: hy4_config.Vision, rows: usize) !Arr {
 /// region the load measured where it plans (`plans`), else on the pool. An ask past the region refuses the encode by
 /// name (`WideFull`).
 pub fn run(plans: ?*const Plans, t: *const Tower, media: *Arr, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
-    const RunCtx = struct {
-        t: *const Tower,
-        media: *Arr,
-        row0: usize,
-        pixels: []const u8,
-        grid_h: u32,
-        grid_w: u32,
-        fn call(c: @This()) !void {
-            return encodeInto(c.t, c.media, c.row0, c.pixels, c.grid_h, c.grid_w);
-        }
-    };
-    return encode_media.run(
-        if (plans) |p| &p.host else null,
-        "[plan]",
-        grid_h,
-        grid_w,
-        RunCtx{ .t = t, .media = media, .row0 = row0, .pixels = pixels, .grid_h = grid_h, .grid_w = grid_w },
-        RunCtx.call,
-    );
+    return encode_media.runInto(*const Tower, if (plans) |p| &p.host else null, "[plan]", t, media, row0, pixels, grid_h, grid_w, encodeInto);
 }
 
 fn encodeInto(t: *const Tower, media: *Arr, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {

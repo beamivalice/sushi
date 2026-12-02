@@ -401,20 +401,11 @@ pub const Model = struct {
         }
     };
 
-    pub const RowsLmHeadNax = struct {
-        m: *Model,
-        prev: ?bool,
-
-        pub fn end(self: RowsLmHeadNax) void {
-            self.m.rows_lm_head_nax = self.prev;
-        }
-    };
+    pub const RowsLmHeadNax = arch_seats.ScopedOptBool;
 
     /// Scoped override of `rowsOf(.rows).lm_head_nax` until `end()`.
     pub fn pushRowsLmHeadNax(self: *Model, v: ?bool) RowsLmHeadNax {
-        const saved: RowsLmHeadNax = .{ .m = self, .prev = self.rows_lm_head_nax };
-        self.rows_lm_head_nax = v;
-        return saved;
+        return arch_seats.ScopedOptBool.push(&self.rows_lm_head_nax, v);
     }
 
     /// A scope over this model's allocator and stream, launching trellis linears in the mode of the pass in flight.
@@ -756,12 +747,7 @@ pub const Model = struct {
     pub fn idsInput(self: *Model, ids: []const i32) !A {
         if (ids.len > ids_rows) return error.Dsv41IdsPastBlock;
         const dst = self.ids_fixed orelse return error.Dsv41IdsBlockMissing;
-        const host = std.mem.bytesAsSlice(u32, try mlx.engine.hostWritable(dst));
-        for (host[0..ids.len], ids) |*d, v| d.* = @bitCast(v);
-        var view = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(view);
-        try mlx.check(mlx.mlx_slice(&view, dst, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 1, @intCast(ids.len) }, 2, &[_]c_int{ 1, 1 }, 2, stateStream(self)));
-        return view;
+        return fixed_ring.idsInputU32(dst, ids, stateStream(self));
     }
 
     pub fn ensurePlaceholder(self: *Model) !A {
@@ -1252,16 +1238,7 @@ pub const Request = struct {
 
 /// A conversation a load that joins rows keeps live between its turns: the state its last request left, which the
 /// next turn's request takes over (`takeSeat`). The cache keeps each seat's record (`dsv41_prefix.Lives`).
-pub const Seat = struct {
-    /// Holds the state while no slot request runs it, and is lent where the model reads it parked (a flush).
-    req: Request = .{},
-    /// The slot request running the seat's conversation.
-    holder: ?*Request = null,
-    /// `Model.seat_clock` when it was last taken or parked.
-    used: u64 = 0,
-    /// The last request seated here (`dsv41_prefix.seatRequest`).
-    turn: arch_seats.Turn = .{},
-};
+pub const Seat = arch_seats.Seat(Request);
 
 /// Fixes the load's seats: `n` conversations stay live between their turns (a load that joins rows: its
 /// `max_concurrent`).
@@ -1334,24 +1311,18 @@ pub fn unbindRows(m: *Model, was: ?*Request) void {
 /// The model runs `r`'s state until `end`, without taking or parking any: a joined forward's request, a hook's
 /// slot, or a test's.
 pub fn lend(m: *Model, r: *Request) Lent {
-    const was: Lent = .{ .m = m, .was = m.bound, .was_own = m.own_lent };
-    m.bound = r;
-    m.own_lent = false;
-    return was;
+    return Lent.lend(&m.bound, &m.own_lent, &m.serves_rows, r);
 }
 
 /// The model runs its own state until `end`: with joined rows, what a forward that carries no slot request runs.
 pub fn lendOwn(m: *Model) Lent {
-    const was: Lent = .{ .m = m, .was = m.bound, .was_own = m.own_lent };
-    m.bound = null;
-    m.own_lent = true;
-    return was;
+    return Lent.lendOwn(&m.bound, &m.own_lent, &m.serves_rows);
 }
 
 /// A forward's scope over the request its context carries (`bind`); with none, the state lent around it, else the model's
 /// own. With joined rows it ends with the forward (`Lent.endForward`); at one row the bound request stays bound.
 pub fn enterForward(m: *Model, r: ?*Request) !Lent {
-    const was: Lent = .{ .m = m, .was = m.bound, .was_own = m.own_lent };
+    const was = Lent.capture(&m.bound, &m.own_lent, &m.serves_rows);
     if (r) |req| try bind(m, req) else if (m.serves_rows and m.bound == null) m.own_lent = true;
     return was;
 }
@@ -1363,25 +1334,11 @@ pub fn lendFor(m: *Model, r: ?*Request) ?Lent {
     return lend(m, r orelse return null);
 }
 
-pub const Lent = struct {
-    m: *Model,
-    was: ?*Request,
-    was_own: bool = false,
-
-    pub fn end(self: Lent) void {
-        self.m.bound = self.was;
-        self.m.own_lent = self.was_own;
-    }
-
-    /// `end` of a forward's scope (`enterForward`): only joined rows close it.
-    pub fn endForward(self: Lent) void {
-        if (self.m.serves_rows) self.end();
-    }
-};
+pub const Lent = arch_seats.Lent(Request);
 
 /// A load that joins rows reads a state only where one is lent, so a hook that lends none reads no other request's.
 pub fn checkLent(m: *const Model) !void {
-    if (m.serves_rows and m.bound == null and !m.own_lent) return error.Dsv41StateNotLent;
+    if (!arch_seats.isLent(m.serves_rows, m.bound != null, m.own_lent)) return error.Dsv41StateNotLent;
 }
 
 /// Where the state the model runs is kept: the bound request's, else the model's own.

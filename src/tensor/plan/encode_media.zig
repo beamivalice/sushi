@@ -1,5 +1,5 @@
 //! Shared D97 static-bill vision encode media buffer, wide execution runner, and dry-probe measurement
-//! (`dsv41`, `hy4flash`, `qwen4`).
+//! across Cooler architectures.
 //!
 //! Every planned vision encode runs through `ArenaHost.beginWide()`, guaranteeing:
 //! - Wide-arena tail alias lease acquisition before `core.beginWide()`.
@@ -18,6 +18,19 @@ const ArenaHost = arena_host.ArenaHost;
 const Arr = mlx.mlx_array;
 
 pub const Grid = struct { h: u32, w: u32 };
+
+/// Sorts probe grids deterministically by patch count (`h * w`), then `h`, then `w`.
+pub fn sortGrids(grids: []Grid) void {
+    std.mem.sort(Grid, grids, {}, struct {
+        fn less(_: void, a: Grid, b: Grid) bool {
+            const pa = @as(u64, a.h) * a.w;
+            const pb = @as(u64, b.h) * b.w;
+            if (pa != pb) return pa < pb;
+            if (a.h != b.h) return a.h < b.h;
+            return a.w < b.w;
+        }
+    }.less);
+}
 
 /// Per-grid dry recording descriptor supplied by the architecture's vision tower.
 pub const Spec = struct {
@@ -93,20 +106,24 @@ pub fn writeRows(media: *Arr, row0: usize, rows_3d: Arr, out_dim: u32, s: mlx.ml
     try next.landed(s);
 }
 
-/// Runs one vision encode inside the measured wide arena region (with RAII tail-lease management) when `host != null`,
-/// or directly on the pool when `host == null`.
-pub fn run(
+/// Runs `encode_fn(tower, media, row0, pixels, grid_h, grid_w)` inside the measured wide arena
+/// region (with RAII tail-lease management) when `host != null`, or directly on the pool when `null`.
+pub fn runInto(
+    comptime TowerPtr: type,
     host: ?*const ArenaHost,
-    comptime log_tag: []const u8,
+    log_tag: []const u8,
+    tower: TowerPtr,
+    media: *Arr,
+    row0: usize,
+    pixels: []const u8,
     grid_h: u32,
     grid_w: u32,
-    ctx: anytype,
-    comptime encode_fn: anytype,
+    comptime encode_fn: fn (TowerPtr, *Arr, usize, []const u8, u32, u32) anyerror!void,
 ) !void {
-    const h = host orelse return encode_fn(ctx);
+    const h = host orelse return encode_fn(tower, media, row0, pixels, grid_h, grid_w);
     var wide = try h.beginWide();
     defer wide.deinit();
-    encode_fn(ctx) catch |e| {
+    encode_fn(tower, media, row0, pixels, grid_h, grid_w) catch |e| {
         wide.deinit();
         if (core.refused_wide) |r| {
             log.err("{s} an encode of {d} x {d} patches asked {d} KB of the region's {s}, past the {d} KB the load holds\n", .{

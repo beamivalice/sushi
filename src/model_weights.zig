@@ -71,6 +71,33 @@ pub const Weights = struct {
         return removed.value;
     }
 
+    /// Moves every entry for which `keep_fn(ctx, key)` is true into a newly allocated `Weights` map owned by
+    /// the caller, leaving all other entries intact in `self` without freeing moved keys or arrays.
+    pub fn takeFiltered(
+        self: *Weights,
+        allocator: std.mem.Allocator,
+        ctx: *const anyopaque,
+        keep_fn: *const fn (*const anyopaque, []const u8) bool,
+    ) !*Weights {
+        const own = try allocator.create(Weights);
+        own.* = Weights.init(allocator);
+        errdefer {
+            // On allocation failure before entries are removed from `self`, only release the map storage
+            // so `self` keeps ownership of every key and array.
+            own.map.deinit();
+            allocator.destroy(own);
+        }
+        try own.map.ensureTotalCapacity(self.map.count());
+        var it = self.map.iterator();
+        while (it.next()) |e| {
+            if (!keep_fn(ctx, e.key_ptr.*)) continue;
+            own.map.putAssumeCapacity(e.key_ptr.*, e.value_ptr.*);
+        }
+        var moved = own.map.iterator();
+        while (moved.next()) |e| _ = self.map.remove(e.key_ptr.*);
+        return own;
+    }
+
     pub fn count(self: *const Weights) u32 {
         return @intCast(self.map.count());
     }

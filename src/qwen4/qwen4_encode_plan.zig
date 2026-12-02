@@ -118,15 +118,7 @@ pub fn probeGrids(gpa: std.mem.Allocator, t: *const QwenVision, max_patches: u64
         try addTargetCellGrids(gpa, &seen, &out, m, max_patches, c);
     }
 
-    std.mem.sort(Grid, out.items, {}, struct {
-        fn less(_: void, a: Grid, b: Grid) bool {
-            const pa = @as(u64, a.h) * a.w;
-            const pb = @as(u64, b.h) * b.w;
-            if (pa != pb) return pa < pb;
-            if (a.h != b.h) return a.h < b.h;
-            return a.w < b.w;
-        }
-    }.less);
+    encode_media.sortGrids(out.items);
     return out.toOwnedSlice(gpa);
 }
 
@@ -143,25 +135,7 @@ pub fn makeMedia(out_hidden: u32, rows: usize) !Arr {
 /// Encodes one image or video temporal group into `media` starting at row `row0`, running in the
 /// measured wide region when `plans != null`.
 pub fn run(plans: ?*const Plans, t: *QwenVision, media: *Arr, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
-    const RunCtx = struct {
-        t: *QwenVision,
-        media: *Arr,
-        row0: usize,
-        pixels: []const u8,
-        grid_h: u32,
-        grid_w: u32,
-        fn call(c: @This()) !void {
-            return encodeInto(c.t, c.media, c.row0, c.pixels, c.grid_h, c.grid_w);
-        }
-    };
-    return encode_media.run(
-        if (plans) |p| &p.host else null,
-        "[qwen4-plan]",
-        grid_h,
-        grid_w,
-        RunCtx{ .t = t, .media = media, .row0 = row0, .pixels = pixels, .grid_h = grid_h, .grid_w = grid_w },
-        RunCtx.call,
-    );
+    return encode_media.runInto(*QwenVision, if (plans) |p| &p.host else null, "[qwen4-plan]", t, media, row0, pixels, grid_h, grid_w, encodeInto);
 }
 
 fn encodeInto(t: *QwenVision, media: *Arr, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {

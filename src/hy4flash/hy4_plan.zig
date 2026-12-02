@@ -16,6 +16,7 @@ const hy4_hc = @import("hy4_hc.zig");
 const fwd = @import("hy4_forward.zig");
 const manifest = @import("../pipeline_manifest.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+const group_policy = @import("../group_spec_policy.zig");
 const Model = hy4_model.Model;
 const Readout = Model.Readout;
 const KVQuantConfig = @import("../kv_quant.zig").KVQuantConfig;
@@ -92,7 +93,7 @@ pub const Plans = struct {
 
 pub const Passes = plan.probe.Passes;
 
-pub const Ids = enum { zeros, spread };
+pub const Ids = plan.probe.Ids;
 
 pub fn draftProbe(d: *const Drafter, c: *const hy4_config.Config, kv: KVQuantConfig, n: usize) Probe {
     return .{ .rows = c.dfly.draft + 1, .readout = .all, .keep_hidden = true, .kv = kv, .n = n, .phase = .draft, .drafter = d };
@@ -394,10 +395,7 @@ pub fn recordChecked(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usi
         runOne,
     ) catch |e| switch (e) {
         error.ProbeDataSteers => {
-            switch (mm) {
-                .pass_count => |pc| log.err("[plan] a forward of {d} rows at {d} records {d} passes over one input and {d} over another: its data steers a choice no `plan.choose` declares\n", .{ probe.rows, probe.n, pc.first, pc.second }),
-                .trace => |tr| log.err("[plan] a forward of {d} rows at {d} records two shapes over two inputs (pass {d}, {t} at {d}: {d} B against {d} B): its data steers a size no `plan.bound` declares\n", .{ probe.rows, probe.n, tr.pass, tr.diff.what, tr.diff.at, tr.first_bytes, tr.second_bytes }),
-            }
+            plan.probe.logDataSteers("[plan]", probe.rows, probe.n, mm);
             return error.Hy4PlanDataSteers;
         },
         else => return e,
@@ -405,14 +403,7 @@ pub fn recordChecked(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usi
 }
 
 fn spreadIds(c: *const hy4_config.Config, ids: []u32, kind: Ids) void {
-    switch (kind) {
-        .zeros => @memset(ids, 0),
-        .spread => for (ids, 0..) |*id, i| {
-            var v: u32 = @intCast((i * 7919 + 3) % c.vocab);
-            if (c.image_id != 0 and v == c.image_id) v = (v + 1) % c.vocab;
-            id.* = v;
-        },
-    }
+    plan.probe.fillSpreadIds(ids, kind, c.vocab, c.image_id, 7919);
 }
 
 fn measureProbe(m: *Model, p: *Plans, probe: Probe) !void {
@@ -556,44 +547,8 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const 
                 var templates: [max_group_templates][joined_rows_max]u16 = undefined;
                 const n_tpl = groupWidthTemplates(@as(usize, c.dfly.draft), p.joined, slots, &templates);
                 if (n_tpl > 0) {
-                    var best_sum: usize = 0;
-                    var best_ti: usize = 0;
-                    var widest_w: u16 = 0;
-                    var widest_sum: usize = 0;
-                    var widest_ti: usize = 0;
-                    var bf16_sum: usize = 0;
-                    var bf16_ti: usize = 0;
-                    for (0..n_tpl) |ti| {
-                        var sum: usize = 0;
-                        for (templates[ti][0..slots]) |w| sum += w;
-                        if (sum > best_sum or (sum == best_sum and templates[ti][0] > templates[best_ti][0])) {
-                            best_sum = sum;
-                            best_ti = ti;
-                        }
-                        if (templates[ti][0] > widest_w or (templates[ti][0] == widest_w and sum > widest_sum)) {
-                            widest_w = templates[ti][0];
-                            widest_sum = sum;
-                            widest_ti = ti;
-                        }
-                        if (sum <= bf16_cap and (sum > bf16_sum or (sum == bf16_sum and templates[ti][0] > templates[bf16_ti][0]))) {
-                            bf16_sum = sum;
-                            bf16_ti = ti;
-                        }
-                    }
-                    var probe_tis: [3]usize = .{ best_ti, widest_ti, bf16_ti };
-                    var probe_sums: [3]usize = .{ best_sum, widest_sum, bf16_sum };
-                    var n_probes: usize = 1;
-                    if (templates[widest_ti][0] > templates[best_ti][0]) {
-                        probe_tis[n_probes] = widest_ti;
-                        probe_sums[n_probes] = widest_sum;
-                        n_probes += 1;
-                    }
-                    if (best_sum > bf16_cap and bf16_sum > 0 and bf16_ti != best_ti and (n_probes < 2 or bf16_ti != probe_tis[1])) {
-                        probe_tis[n_probes] = bf16_ti;
-                        probe_sums[n_probes] = bf16_sum;
-                        n_probes += 1;
-                    }
-                    for (probe_tis[0..n_probes], probe_sums[0..n_probes]) |ti, sum_ti| {
+                    const picks = group_policy.selectGroupProbeTemplates(templates[0..n_tpl], slots, bf16_cap);
+                    for (picks.tis[0..picks.len], picks.sums[0..picks.len]) |ti, sum_ti| {
                         const max_w = templates[ti][0];
                         const n_deep = reach -| max_w;
                         try measureJoinedGroupProbe(m, p, kv, templates[ti][0..slots], sum_ti, n_deep, &probes);
@@ -668,7 +623,7 @@ pub fn makeArena(m: *Model, p: *Plans, wide_rows: usize) !void {
     p.region_rows = wide_rows;
     try p.host.mount(p.narrow, wide_need.max(p.encode), p.alignment, p.guard, null, .within_wide);
     const layout = p.layoutWith(wide_need);
-    log.info("[plan] arena ready: wide scratch {d} KB, host ring {d} KB x {d}; own narrow {d} KB (wide chunk {d})\n", .{ layout.g >> 10, layout.h >> 10, layout.replicas, p.host.narrowBytes() >> 10, wide_rows });
+    plan.arena_host.logArenaReady("[plan]", layout, p.host.narrowBytes(), wide_rows);
 }
 
 /// Deterministic shape specification for dry pipeline discovery across all served boundaries.
@@ -914,10 +869,7 @@ fn wide(m: *Model, p: *const Plans, ids: []const u32, vision: ?Model.VisionRows,
         break :blk m.forwardServed(ids, vision, readout);
     } catch |e| {
         wide_guard.deinit();
-        if (core.refused_wide) |r| {
-            log.err("[plan] a forward of {d} rows at {d} asked {d} KB of the region's {s}, past the {d} KB the load holds (measured at {d}-row chunks)\n", .{ ids.len, at, r.asked >> 10, if (r.host) "host ring" else "scratch", r.room >> 10, p.region_rows });
-            return error.WideFull;
-        }
+        if (plan.arena_host.logWideRefusal("[plan]", ids.len, at, p.region_rows)) return error.WideFull;
         return e;
     };
     errdefer _ = mlx.mlx_array_free(logits);
@@ -1016,62 +968,35 @@ pub fn endJoined(guard: *ArenaHost.NarrowGuard, segs: []const hy4_joined.Seg) !v
 }
 
 pub fn groupWidthTemplates(drafts: usize, joined: usize, slots: usize, out: *[max_group_templates][joined_rows_max]u16) usize {
-    const max_g = joined_rows_max;
-    if (drafts == 0 or slots < 2 or slots > max_g or slots >= joined) return 0;
+    if (drafts == 0 or slots < 2 or slots > joined_rows_max or slots >= joined) return 0;
     const uniform_max = fwd.groupRows(drafts, joined, slots);
     if (uniform_max < 2) return 0;
     const block_max = @min(drafts + 1, @as(usize, @intCast(fwd.verify_rows_max)));
     const max_w = @min(block_max, (joined - slots) + 1);
     if (max_w < 2) return 0;
-    var count: usize = 0;
-    const Helper = struct {
-        fn add(dst: *[max_group_templates][max_g]u16, cnt: *usize, sl: usize, lim: usize, cap_w: usize, vals: []const u16) void {
-            if (cnt.* >= dst.len or vals.len != sl) return;
-            var sum: usize = 0;
-            var any_multi = false;
-            for (vals, 0..) |v, i| {
-                if (v == 0 or v > cap_w) return;
-                if (i > 0 and v > vals[i - 1]) return;
-                if (v >= 2) any_multi = true;
-                sum += v;
-            }
-            if (!any_multi or sum > lim) return;
-            for (0..cnt.*) |j| if (std.mem.eql(u16, dst[j][0..sl], vals)) return;
-            @memcpy(dst[cnt.*][0..sl], vals);
-            cnt.* += 1;
-        }
-        fn addFill(dst: *[max_group_templates][max_g]u16, cnt: *usize, sl: usize, lim: usize, cap_w: usize, k: usize, hi: u16) void {
-            if (k == 0 or k > sl) return;
-            var row: [max_g]u16 = @splat(1);
-            @memset(row[0..k], hi);
-            add(dst, cnt, sl, lim, cap_w, row[0..sl]);
-        }
-    };
-    for (2..uniform_max + 1) |w| {
-        var row: [max_g]u16 = @splat(@intCast(w));
-        Helper.add(out, &count, slots, joined, max_w, row[0..slots]);
-    }
+    var list: group_policy.TemplateList = .{ .dst = out, .slots = slots, .lim = joined, .cap_w = max_w };
+    list.addUniform(uniform_max);
     switch (slots) {
         2 => {
-            for ([_]u16{ 2, 3, 4, 5, 6 }) |w0| Helper.add(out, &count, 2, joined, max_w, &.{ w0, 1 });
-            Helper.add(out, &count, 2, joined, max_w, &.{ 6, 2 });
-            Helper.add(out, &count, 2, joined, max_w, &.{ 6, 4 });
-            Helper.add(out, &count, 2, joined, max_w, &.{ 5, 2 });
-            Helper.add(out, &count, 2, joined, max_w, &.{ 4, 2 });
+            for ([_]u16{ 2, 3, 4, 5, 6 }) |w0| list.add(&.{ w0, 1 });
+            list.add(&.{ 6, 2 });
+            list.add(&.{ 6, 4 });
+            list.add(&.{ 5, 2 });
+            list.add(&.{ 4, 2 });
         },
         3 => {
-            for ([_]u16{ 2, 3, 4, 5, 6 }) |w| Helper.add(out, &count, 3, joined, max_w, &.{ w, w, 1 });
-            for ([_]u16{ 2, 3, 4, 5, 6 }) |w| Helper.add(out, &count, 3, joined, max_w, &.{ w, 1, 1 });
-            Helper.add(out, &count, 3, joined, max_w, &.{ 6, 4, 1 });
-            Helper.add(out, &count, 3, joined, max_w, &.{ 5, 4, 1 });
+            for ([_]u16{ 2, 3, 4, 5, 6 }) |w| list.add(&.{ w, w, 1 });
+            for ([_]u16{ 2, 3, 4, 5, 6 }) |w| list.add(&.{ w, 1, 1 });
+            list.add(&.{ 6, 4, 1 });
+            list.add(&.{ 5, 4, 1 });
         },
         4 => {
-            for ([_]u16{ 2, 3, 4, 5, 6 }) |w| Helper.add(out, &count, 4, joined, max_w, &.{ w, w, 1, 1 });
-            for ([_]u16{ 5, 4, 3, 2 }) |w| Helper.add(out, &count, 4, joined, max_w, &.{ w, w, w, 1 });
-            for ([_]u16{ 2, 3, 4, 5, 6 }) |w| Helper.add(out, &count, 4, joined, max_w, &.{ w, 1, 1, 1 });
-            Helper.add(out, &count, 4, joined, max_w, &.{ 6, 4, 4, 1 });
-            Helper.add(out, &count, 4, joined, max_w, &.{ 5, 4, 4, 1 });
-            Helper.add(out, &count, 4, joined, max_w, &.{ 4, 4, 2, 2 });
+            for ([_]u16{ 2, 3, 4, 5, 6 }) |w| list.add(&.{ w, w, 1, 1 });
+            for ([_]u16{ 5, 4, 3, 2 }) |w| list.add(&.{ w, w, w, 1 });
+            for ([_]u16{ 2, 3, 4, 5, 6 }) |w| list.add(&.{ w, 1, 1, 1 });
+            list.add(&.{ 6, 4, 4, 1 });
+            list.add(&.{ 5, 4, 4, 1 });
+            list.add(&.{ 4, 4, 2, 2 });
         },
         else => {
             for ([_]struct { hi: u16, max_k: usize }{
@@ -1081,41 +1006,26 @@ pub fn groupWidthTemplates(drafts: usize, joined: usize, slots: usize, out: *[ma
                 .{ .hi = 3, .max_k = 8 },
             }) |spec| {
                 const lim_k = @min(spec.max_k, slots - 1);
-                for (1..lim_k + 1) |k| Helper.addFill(out, &count, slots, joined, max_w, k, spec.hi);
+                for (1..lim_k + 1) |k| list.addFill(k, spec.hi);
             }
-            for (1..slots) |k| Helper.addFill(out, &count, slots, joined, max_w, k, 2);
-            const two_tier = [_][4]u16{
+            for (1..slots) |k| list.addFill(k, 2);
+            list.addTwoTier(&.{
                 .{ 5, 3, 3, 1 },
                 .{ 4, 4, 3, 1 },
                 .{ 4, 3, 3, 2 },
                 .{ 4, 4, 2, 2 },
                 .{ 4, 3, 1, 1 },
-            };
-            for (two_tier) |prefix| {
-                var row: [max_g]u16 = @splat(1);
-                @memcpy(row[0..4], &prefix);
-                Helper.add(out, &count, slots, joined, max_w, row[0..slots]);
-            }
+            });
         },
     }
-    return count;
+    return list.count;
 }
 
 pub fn groupDraftWidth(drafts: usize, joined: usize, slots: usize) usize {
     if (drafts == 0 or slots < 2 or slots > Drafter.max_batch_slots or slots >= joined) return 0;
     var templates: [max_group_templates][joined_rows_max]u16 = undefined;
     const n_tpl = groupWidthTemplates(drafts, joined, slots, &templates);
-    var max_w: usize = 0;
-    for (templates[0..n_tpl]) |tpl| {
-        if (tpl[0] > max_w) max_w = tpl[0];
-    }
-    if (n_tpl == 0 or max_w < 2) return 0;
-    // Cap batched draft depth to the per-slot uniform share so high concurrency
-    // (e.g. N=8 at cap=16) drafts 1 token in one lmHead pass rather than 5 sequential
-    // passes that get clipped by the verify row budget.
-    const share = fwd.groupRows(drafts, joined, slots) -| 1;
-    const by_batch = (64 / slots) -| 1;
-    return @min(share, @min(max_w -| 1, by_batch));
+    return group_policy.groupDraftWidthFrom(templates[0..n_tpl], fwd.groupRows(drafts, joined, slots), slots);
 }
 
 pub fn beginJoinedGroups(m: *Model, groups: []const hy4_joined.Group) !ArenaHost.NarrowGuard {
@@ -1139,14 +1049,7 @@ pub fn beginJoinedGroups(m: *Model, groups: []const hy4_joined.Group) !ArenaHost
 /// All valid slot counts (`2 <= slots <= joined / 2` and `slots <= Drafter.max_batch_slots`, where
 /// `groupRows >= 2`) so every legal multi-slot concurrency width is covered by dry probes.
 pub fn joinedGroupProbeSlots(joined: usize, out: *[joined_rows_max]usize) []usize {
-    if (joined < 4) return out[0..0];
-    const max_sl = @min(joined / 2, Drafter.max_batch_slots);
-    var n: usize = 0;
-    for (2..max_sl + 1) |sl| {
-        out[n] = sl;
-        n += 1;
-    }
-    return out[0..n];
+    return group_policy.joinedGroupProbeSlots(joined, Drafter.max_batch_slots, out);
 }
 
 pub fn endJoinedGroups(guard: *ArenaHost.NarrowGuard, groups: []const hy4_joined.Group) !void {
@@ -1270,25 +1173,9 @@ fn dflyTargetsHash(df: *const hy4_config.Dfly) [16]u8 {
     return d.hex();
 }
 
-fn stqDecodeCode(dec: ?@import("sushi_exl3").format.Decode) u32 {
-    const v = dec orelse return 0;
-    const cb: u32 = @intFromEnum(v.codebook);
-    const win: u32 = @intFromEnum(v.window);
-    const tbl: u32 = if (v.table) |t| @as(u32, t) + 1 else 0;
-    return 1 | (cb << 1) | (win << 9) | (tbl << 17);
-}
-
 pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
-    var d: manifest.Digest = .{};
-    d.add("plan envelope arch", envelope_arch);
-    d.addInt("plan envelope version", manifest.envelope_version);
-    d.add("manifest scope", &in.manifest_key.scope);
-    d.add("manifest build", &in.manifest_key.build);
-    d.addInt("reach", in.reach);
-    d.addInt("joined", if (in.joined > 1) @min(in.joined, joined_rows_max) else 0);
-    d.addInt("kv scheme", @intFromEnum(in.kv.scheme));
-    d.addInt("kv bits", in.kv.bits);
-    d.addInt("kv group", in.kv.group_size);
+    var d = cooler_pipelines.beginEnvelopeDigest(envelope_arch, in.manifest_key, in.reach, in.joined, joined_rows_max);
+    cooler_pipelines.addEnvelopeKv(&d, "kv ", in.kv);
     d.addInt("drafts", @intFromBool(in.drafts));
     d.addInt("dfly draft", in.dfly_draft);
     d.addInt("dfly layers", in.dfly_layers);
@@ -1379,9 +1266,9 @@ pub fn envelopeKeyFor(
         .embed_gather = m.embed_gather != null,
         .lm_head_stq = m.lm_head_stq != null,
         .trunk_stq = m.quant.trunk != null,
-        .trunk_dec_code = stqDecodeCode(m.quant.trunk),
+        .trunk_dec_code = cooler_pipelines.stqDecodeCode(m.quant.trunk),
         .expert_stq = m.quant.expert != null,
-        .expert_dec_code = stqDecodeCode(m.quant.expert),
+        .expert_dec_code = cooler_pipelines.stqDecodeCode(m.quant.expert),
         .dense_layers = m.config.dense_layers,
         .dense_inter = m.config.dense_inter,
         .nope_dim = m.config.nope_dim,
@@ -1435,14 +1322,7 @@ pub fn restoreFromEnvelope(
     try m.makeIdsBlock();
     try @import("hy4_sample_plan.zig").initCached(m, p, masks);
 
-    const narrow_layout = plan.region.withNarrowHeadroom(p.narrow, p.alignment);
-    const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
-    log.info("[hy4-plan] loaded cached envelope ({d} KB scratch, {d} KB host ring, {d} wide widths) in {d} ms; skipped probeWide and dry probes\n", .{
-        narrow_layout.scratch >> 10,
-        narrow_layout.host >> 10,
-        env.wide.len,
-        ms,
-    });
+    cooler_pipelines.logEnvelopeRestored("[hy4-plan]", p.narrow, p.alignment, env.wide.len, t0, "; skipped probeWide and dry probes");
     return p;
 }
 

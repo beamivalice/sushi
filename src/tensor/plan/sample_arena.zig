@@ -1,4 +1,4 @@
-//! Shared D97 static-arena sample execution and dry-probe envelope measurement (`dsv41`, `hy4flash`, `qwen4`).
+//! Shared D97 static-arena sample execution and dry-probe envelope measurement across Cooler architectures.
 //!
 //! All served narrow draws enter through `ArenaHost.beginNarrow()`, guaranteeing any held wide-arena tail alias
 //! lease is released before a narrow sample execution starts. Per-architecture probing/ring-layout knobs are
@@ -29,14 +29,14 @@ pub const Masks = struct {
 
 /// Explicit per-architecture behavior knobs for sample ring layout and envelope probing.
 pub const TokenConfig = struct {
-    /// When true (Hy4), `envelopeMixes` probes both `grammar = false` and `grammar = true`; when false (DS41, Qwen4),
+    /// When true, `envelopeMixes` probes both `grammar = false` and `grammar = true`; when false,
     /// probes worst-case `grammar = true` only.
     probe_grammar_off: bool = false,
-    /// When true (Qwen4), `logits_fixed[0]` is a flat `[cap * vocab, 1]` ring; when false (DS41, Hy4), `[cap, vocab]`.
+    /// When true, `logits_fixed[0]` is a flat `[cap * vocab, 1]` ring; when false, `[cap, vocab]`.
     flat_logits: bool = false,
-    /// When true (Qwen4), settle `.bfloat16` sampler draw kernels in addition to `.float32`.
+    /// When true, settle `.bfloat16` sampler draw kernels in addition to `.float32`.
     settle_bf16: bool = false,
-    /// Diagnostic prefix for log lines (e.g. `"[dsv41-plan]"`, `"[plan]"`, `"[qwen4-plan]"`).
+    /// Diagnostic prefix for log lines (e.g. `"[plan]"`).
     log_tag: []const u8 = "[plan]",
 };
 
@@ -216,7 +216,7 @@ pub fn mixes(gpa: std.mem.Allocator, st: *const State) ![]Mix {
 
 /// Worst-case envelope mixes probed at load time to size the narrow arena quickly.
 /// When `solo_rows_cap > 0`, solo `.verdict` probes are capped at `solo_rows_cap` so architectures whose grouped
-/// verify ceiling `st.rows_max` exceeds one request's solo block (e.g. DSv4.1 with `rows_max = 32` and solo
+/// verify ceiling `st.rows_max` exceeds one request's solo block (e.g. `rows_max = 32` with solo
 /// `ring_slack = 16`) keep solo envelopes within per-request logits/ids storage while `recordGroupedVerdicts`
 /// covers grouped rows up to `st.rows_max`.
 pub fn envelopeMixes(gpa: std.mem.Allocator, st: *const State, comptime probe_grammar_off: bool, comptime solo_rows_cap: usize) ![]Mix {
@@ -484,7 +484,7 @@ pub fn recordEnvelopes(
     });
 }
 
-/// Draw output union for architectures with speculative round verdicts (`dsv41`, `hy4flash`).
+/// Draw output union for architectures with speculative round verdicts.
 pub fn DrawnWith(comptime Verdict: type) type {
     return union(enum) {
         step: Arr,
@@ -672,6 +672,176 @@ fn recordGroupedVerdictChecked(
         return error.PlanReadbackSteers;
     }
     narrow_need.* = narrow_need.max(try plan.region.needWithGuard(gpa, &zeros, alignment, guard));
+}
+
+/// Maximum verdict rows sized into the narrow sample arena (`solo_max` solo, `joined` grouped up to `max_group_rows`).
+pub fn sampleRowsMax(
+    has_drafter: bool,
+    solo_max: usize,
+    joined: usize,
+    logits_rows: c_int,
+    max_group_rows: usize,
+) u8 {
+    if (!has_drafter) return 0;
+    const group: usize = if (joined > 1 and logits_rows >= 2) @min(joined, max_group_rows) else 0;
+    return @intCast(@max(solo_max, group));
+}
+
+/// Grouped verdict `(cap, v_max)` bounds for `recordGroupedVerdicts`.
+pub fn groupedVerdictCaps(
+    drafts: usize,
+    verify_rows_max: usize,
+    joined: usize,
+    logits_rows: c_int,
+    max_group_rows: usize,
+) struct { cap: usize, v_max: usize } {
+    const cap = @min(joined, max_group_rows);
+    const v_max = @min(
+        @min(drafts + 1, verify_rows_max),
+        @min(cap, @as(usize, @intCast(@max(logits_rows, 0)))),
+    );
+    return .{ .cap = cap, .v_max = v_max };
+}
+
+fn recordJoinedSamplesPass(
+    log_tag: []const u8,
+    logits_block: Arr,
+    vocab_size: usize,
+    s: mlx.mlx_stream,
+    n_rows: usize,
+    masks: Masks,
+    gpa: std.mem.Allocator,
+    fill: core.Fill,
+    batched: bool,
+    greedy: bool,
+) !plan_trace.Trace {
+    std.debug.assert(n_rows <= token_slots);
+    const vocab: c_int = @intCast(vocab_size);
+    var logits_views: [token_slots]Arr = @splat(mlx.mlx_array_new());
+    defer for (logits_views[0..n_rows]) |a| if (a.ctx != null) {
+        _ = mlx.mlx_array_free(a);
+    };
+    for (0..n_rows) |i| {
+        var row = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(row);
+        try mlx.check(mlx.mlx_slice(&row, logits_block, &[_]c_int{ @intCast(i), 0 }, 2, &[_]c_int{ @intCast(i + 1), vocab }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        try mlx.check(mlx.mlx_reshape(&logits_views[i], row, &[_]c_int{ 1, 1, vocab }, 3, s));
+    }
+    var params: [token_slots]sampler.SamplingParams = undefined;
+    for (params[0..n_rows], 0..) |*sp, i| {
+        sp.* = .{
+            .draw_root = 1 + @as(u64, i),
+            .suppress_mask = masks.suppress,
+            .temperature = if (greedy) 0.0 else 1.0,
+        };
+        if (!batched and !greedy) {
+            sp.top_k = 40;
+            sp.top_p = 0.9;
+            sp.min_p = 0.05;
+            sp.seed = 7;
+            sp.repeat_penalty = 1.1;
+            sp.presence_penalty = 0.5;
+        }
+    }
+
+    var driver: plan.Driver = .{ .gpa = gpa };
+    defer driver.deinit();
+    var rec = plan.Recorder.begin(gpa);
+    defer rec.deinit();
+    {
+        try core.beginRecording(.{ .dry = .{ .driver = &driver, .fill = fill } }, &rec);
+        defer core.endRecording() catch {};
+        if (batched) {
+            const lazy = try sampler.sampleRowsLazy(logits_views[0..n_rows], params[0..n_rows], s);
+            defer _ = mlx.mlx_array_free(lazy);
+            try mlx.check(mlx.mlx_array_eval(lazy));
+        } else {
+            var lazies: [token_slots]Arr = @splat(mlx.mlx_array_new());
+            var made: usize = 0;
+            defer for (lazies[0..made]) |a| if (a.ctx != null) {
+                _ = mlx.mlx_array_free(a);
+            };
+            for (0..n_rows) |i| {
+                const step: sampler.Step = .{ .logits = logits_views[i], .sampling = params[i], .generated = &few_ids };
+                lazies[i] = try sampler.sampleStep(std.heap.page_allocator, step, s);
+                made = i + 1;
+            }
+            const eval_vec = mlx.mlx_vector_array_new_data(&lazies, made);
+            defer _ = mlx.mlx_vector_array_free(eval_vec);
+            try mlx.check(mlx.mlx_eval(eval_vec));
+        }
+    }
+    return rec.end() catch |e| {
+        if (e == error.PlanEscape) {
+            const at = rec.escape.?;
+            log.err("{s} PlanEscape in joined sample rows={d} batched={any} at ordinal {d} ({d} B)\n", .{
+                log_tag,
+                n_rows,
+                batched,
+                at,
+                rec.asks.items[at].bytes,
+            });
+        }
+        return e;
+    };
+}
+
+fn recordJoinedSamplesChecked(
+    log_tag: []const u8,
+    logits_block: Arr,
+    vocab_size: usize,
+    s: mlx.mlx_stream,
+    gpa: std.mem.Allocator,
+    narrow_need: *plan.region.Need,
+    alignment: u64,
+    guard: u64,
+    n_rows: usize,
+    masks: Masks,
+    batched: bool,
+    greedy: bool,
+) !void {
+    var zeros = try recordJoinedSamplesPass(log_tag, logits_block, vocab_size, s, n_rows, masks, gpa, .zeros, batched, greedy);
+    defer zeros.deinit();
+    var ramp = try recordJoinedSamplesPass(log_tag, logits_block, vocab_size, s, n_rows, masks, gpa, .ramp, batched, greedy);
+    defer ramp.deinit();
+    if (plan_trace.firstDifference(zeros.view(), ramp.view())) |d| {
+        log.err("{s} joined sample ({d} rows, batched={any}) records two shapes under two fills ({t} at {d})\n", .{
+            log_tag,
+            n_rows,
+            batched,
+            d.what,
+            d.at,
+        });
+        return error.PlanReadbackSteers;
+    }
+    narrow_need.* = narrow_need.max(try plan.region.needWithGuard(gpa, &zeros, alignment, guard));
+}
+
+/// Measures worst-case batched and heterogeneous joined-row sampling envelopes and folds demand
+/// into `narrow_need`.
+pub fn recordJoinedSamples(
+    log_tag: []const u8,
+    logits_block: Arr,
+    vocab_size: usize,
+    s: mlx.mlx_stream,
+    gpa: std.mem.Allocator,
+    narrow_need: *plan.region.Need,
+    alignment: u64,
+    guard: u64,
+    joined: usize,
+    logits_rows: c_int,
+    sample_rows_max: u8,
+    max_rows_cap: usize,
+    masks: Masks,
+) !void {
+    if (joined < 2 or logits_rows < 2) return;
+    const row_cap: usize = if (sample_rows_max >= 2) @as(usize, sample_rows_max) else @as(usize, @intCast(logits_rows));
+    const n_rows = @min(@min(joined, @min(max_rows_cap, token_slots)), row_cap);
+    if (n_rows < 2) return;
+    try recordJoinedSamplesChecked(log_tag, logits_block, vocab_size, s, gpa, narrow_need, alignment, guard, n_rows, masks, true, false);
+    try recordJoinedSamplesChecked(log_tag, logits_block, vocab_size, s, gpa, narrow_need, alignment, guard, n_rows, masks, true, true);
+    const n_hetero = @min(n_rows, token_slots / 2);
+    try recordJoinedSamplesChecked(log_tag, logits_block, vocab_size, s, gpa, narrow_need, alignment, guard, n_hetero, masks, false, false);
 }
 
 /// Measures worst-case grouped speculative verdict demand across max-slot (`cap / 2` x 2), ascending-cut

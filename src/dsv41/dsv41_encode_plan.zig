@@ -161,15 +161,7 @@ pub fn probeGrids(gpa: std.mem.Allocator, v: cfg_mod.Vision, out_dim: u32, max_p
         }
     }
 
-    std.mem.sort(Grid, out.items, {}, struct {
-        fn less(_: void, a: Grid, b: Grid) bool {
-            const pa = @as(u64, a.h) * a.w;
-            const pb = @as(u64, b.h) * b.w;
-            if (pa != pb) return pa < pb;
-            if (a.h != b.h) return a.h < b.h;
-            return a.w < b.w;
-        }
-    }.less);
+    encode_media.sortGrids(out.items);
     return out.toOwnedSlice(gpa);
 }
 
@@ -185,25 +177,7 @@ pub fn makeMedia(out_dim: u32, rows: usize) !Arr {
 
 /// Encodes one image into `media` starting at row `row0`, running in the measured wide region when `plans != null`.
 pub fn run(plans: ?*const Plans, t: *Dsv41Vision, media: *Arr, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
-    const RunCtx = struct {
-        t: *Dsv41Vision,
-        media: *Arr,
-        row0: usize,
-        pixels: []const u8,
-        grid_h: u32,
-        grid_w: u32,
-        fn call(c: @This()) !void {
-            return encodeInto(c.t, c.media, c.row0, c.pixels, c.grid_h, c.grid_w);
-        }
-    };
-    return encode_media.run(
-        if (plans) |p| &p.host else null,
-        "[dsv41-plan]",
-        grid_h,
-        grid_w,
-        RunCtx{ .t = t, .media = media, .row0 = row0, .pixels = pixels, .grid_h = grid_h, .grid_w = grid_w },
-        RunCtx.call,
-    );
+    return encode_media.runInto(*Dsv41Vision, if (plans) |p| &p.host else null, "[dsv41-plan]", t, media, row0, pixels, grid_h, grid_w, encodeInto);
 }
 
 fn encodeInto(t: *Dsv41Vision, media: *Arr, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {

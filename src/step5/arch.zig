@@ -189,43 +189,11 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
 const prefetch_lead_rows: u8 = 1;
 
 fn startExpertPrefetch(engine: *@import("../expert_stream.zig").Engine, mdl: *step5_model.Model, pct: u8) !void {
-    const log = @import("../log.zig");
-    if (pct == 0) {
-        log.info("[step5] expert prefetch off (--ssd-prefetch 0)\n", .{});
-        return;
+    if (engine.startPrefetchWithProbe("[step5]", pct, prefetch_lead_rows, true)) |probe| {
+        try mdl.initPrefetchBias();
+        mdl.prefetch_lead_rows = prefetch_lead_rows;
+        @import("../expert_stream.zig").Engine.logPrefetchOn("[step5]", pct, probe, prefetch_lead_rows);
     }
-    if (engine.plan.resident) {
-        log.info("[step5] expert prefetch off (every routed expert is resident)\n", .{});
-        return;
-    }
-    const targets = engine.prefetchTargets(prefetch_lead_rows);
-    if (targets == 0) {
-        log.info("[step5] expert prefetch off (no rate-grouped streamed layers)\n", .{});
-        return;
-    }
-    const probe = engine.probeReadRate() catch |e| {
-        log.warn("[step5] expert prefetch off: the read-rate probe failed ({s})\n", .{@errorName(e)});
-        return;
-    };
-    if (probe.max_bps <= 0) {
-        log.warn("[step5] expert prefetch off: the read-rate probe read nothing\n", .{});
-        return;
-    }
-    const credit = @import("../prefetch_plan.zig").PrefetchCredit.init(pct, probe.max_bps, targets);
-    engine.startPrefetch(credit) catch |e| {
-        log.warn("[step5] expert prefetch off: {s}\n", .{@errorName(e)});
-        return;
-    };
-    try mdl.initPrefetchBias();
-    mdl.prefetch_lead_rows = prefetch_lead_rows;
-    log.info("[step5] expert prefetch on: {d}% of {d:.1} GB/s (probe k2/k4/k8 {d:.1}/{d:.1}/{d:.1} GB/s, lead={d})\n", .{
-        pct,
-        probe.max_bps / 1e9,
-        probe.bps[0] / 1e9,
-        probe.bps[1] / 1e9,
-        probe.bps[2] / 1e9,
-        prefetch_lead_rows,
-    });
 }
 
 pub fn deinit(xfm: Model) void {

@@ -711,6 +711,61 @@ pub fn restoreWideEntries(a: std.mem.Allocator, map: anytype, entries: []const m
     }
 }
 
+/// Encodes an optional STQ `Decode` descriptor into a stable `u32` for plan-envelope digest keys.
+pub fn stqDecodeCode(dec: ?@import("sushi_exl3").format.Decode) u32 {
+    const v = dec orelse return 0;
+    const cb: u32 = @intFromEnum(v.codebook);
+    const win: u32 = @intFromEnum(v.window);
+    const tbl: u32 = if (v.table) |t| @as(u32, t) + 1 else 0;
+    return 1 | (cb << 1) | (win << 9) | (tbl << 17);
+}
+
+/// Starts a plan-envelope digest with the common `(arch, version, manifest scope/build, reach, joined)` prefix.
+pub fn beginEnvelopeDigest(
+    arch: []const u8,
+    manifest_key: manifest.Key,
+    reach: usize,
+    joined: usize,
+    joined_max: usize,
+) manifest.Digest {
+    var d: manifest.Digest = .{};
+    d.add("plan envelope arch", arch);
+    d.addInt("plan envelope version", manifest.envelope_version);
+    d.add("manifest scope", &manifest_key.scope);
+    d.add("manifest build", &manifest_key.build);
+    d.addInt("reach", reach);
+    d.addInt("joined", if (joined > 1) @min(joined, joined_max) else 0);
+    return d;
+}
+
+/// Hashes a `KVQuantConfig`'s `(scheme, bits, group)` fields under `prefix` into a plan-envelope digest.
+pub fn addEnvelopeKv(d: *manifest.Digest, comptime prefix: []const u8, kv: @import("../kv_quant_config.zig").KVQuantConfig) void {
+    d.addInt(prefix ++ "scheme", @intFromEnum(kv.scheme));
+    d.addInt(prefix ++ "bits", kv.bits);
+    d.addInt(prefix ++ "group", kv.group_size);
+}
+
+/// Logs the standard cached plan-envelope restoration summary.
+pub fn logEnvelopeRestored(
+    log_tag: []const u8,
+    narrow: @import("../tensor/plan/plan_region.zig").Need,
+    alignment: u64,
+    wide_len: usize,
+    t0: u64,
+    suffix: []const u8,
+) void {
+    const narrow_layout = @import("../tensor/plan/plan_region.zig").withNarrowHeadroom(narrow, alignment);
+    const ms = (load_clock.now() - t0) / std.time.ns_per_ms;
+    log.info("{s} loaded cached envelope ({d} KB scratch, {d} KB host ring, {d} wide widths) in {d} ms{s}\n", .{
+        log_tag,
+        narrow_layout.scratch >> 10,
+        narrow_layout.host >> 10,
+        wide_len,
+        ms,
+        suffix,
+    });
+}
+
 /// Persists a load's narrow, encode, and `wide_cache` envelopes (plus optional arch-specific `extra` payload)
 /// beside the active manifest, clearing `dirty.*` once written.
 pub fn saveCachedEnvelope(
@@ -1406,4 +1461,32 @@ test "pipelines: failed, off-root, or write-error second load never contaminates
     try t.expect(lp.writtenKey() == null);
     lp.rewriteLate();
     try t.expectEqual(sentinel_sec, (try tmp.dir.statFile(t.io, rel_a, .{})).mtime.toSeconds());
+}
+
+test "pipelines: stqDecodeCode, beginEnvelopeDigest, and addEnvelopeKv distinguish codes, joined clamps, and KV configs" {
+    const t = std.testing;
+    const format = @import("sushi_exl3").format;
+    const kv_cfg = @import("../kv_quant_config.zig").KVQuantConfig;
+
+    try t.expectEqual(@as(u32, 0), stqDecodeCode(null));
+    const c_mul = stqDecodeCode(format.Decode.mul1);
+    const c_mcg = stqDecodeCode(format.Decode.mcg);
+    const c_tbl = stqDecodeCode(.{ .codebook = .mul1, .window = .w16, .table = 0 });
+    try t.expect(c_mul != 0 and c_mul != c_mcg and c_mul != c_tbl);
+
+    const key: manifest.Key = .{ .scope = @splat('a'), .build = @splat('1') };
+    // joined <= 1 normalizes to 0; joined > joined_max clamps to joined_max.
+    var d0 = beginEnvelopeDigest("arch_a", key, 4096, 0, 16);
+    var d1 = beginEnvelopeDigest("arch_a", key, 4096, 1, 16);
+    var d16 = beginEnvelopeDigest("arch_a", key, 4096, 16, 16);
+    var d32 = beginEnvelopeDigest("arch_a", key, 4096, 32, 16);
+    try t.expectEqualSlices(u8, &d0.final(), &d1.final());
+    try t.expectEqualSlices(u8, &d16.final(), &d32.final());
+    try t.expect(!std.mem.eql(u8, &d0.final(), &d16.final()));
+
+    var dk_dense = beginEnvelopeDigest("arch_a", key, 4096, 8, 16);
+    var dk_q8 = beginEnvelopeDigest("arch_a", key, 4096, 8, 16);
+    addEnvelopeKv(&dk_dense, "kv ", kv_cfg.dense);
+    addEnvelopeKv(&dk_q8, "kv ", kv_cfg.affine(8));
+    try t.expect(!std.mem.eql(u8, &dk_dense.final(), &dk_q8.final()));
 }

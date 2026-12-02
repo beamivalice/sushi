@@ -384,16 +384,7 @@ pub const Model = struct {
     /// Callers may opt unseeded non-greedy joined ticks (`> 8` rows) into `lm_head_nax = true` via `pushRowsLmHeadNax`.
     rows_lm_head_nax: ?bool = null,
 
-    pub const Seat = struct {
-        /// The parked request: its state, its points' slots and its history. Empty while a slot request holds the seat.
-        req: Request = .{},
-        /// The slot request running the seat's conversation.
-        holder: ?*Request = null,
-        /// `Model.seat_clock` when it was last taken or parked.
-        used: u64 = 0,
-        /// The last request seated here (`hy4_prefix.seatRequest`).
-        turn: arch_seats.Turn = .{},
-    };
+    pub const Seat = arch_seats.Seat(Request);
 
     pub fn loadCtx(self: *Model) hy4_weights.LoadCtx {
         return .{
@@ -456,22 +447,7 @@ pub const Model = struct {
     /// `r`, a slot's request before its first forward, runs seat `i`'s conversation from here: it takes what the seat
     /// parks and gives it back at its end (`parkSeat`).
     pub fn takeSeat(self: *Model, r: *Request, i: usize) void {
-        const seat = &self.seats[i];
-        std.debug.assert(seat.holder == null and r.seat == null and r.pos == 0 and self.bound != r);
-        self.seat_clock += 1;
-        seat.used = self.seat_clock;
-        seat.holder = r;
-        std.mem.swap(Request, r, &seat.req);
-        // Logits rings belong to the slot's Request (matching DSv4.1), never to the parked seat: a cancelled slot's
-        // Generator may still hold a pending logits view until cleanup/deinit.
-        std.mem.swap([2]?Arr, &r.logits_fixed, &seat.req.logits_fixed);
-        std.mem.swap(u1, &r.logits_turn, &seat.req.logits_turn);
-        seat.req.seat = r.seat;
-        seat.req.model = null;
-        r.model = self;
-        r.pending_turn = .{};
-        // Never carry the evicted conversation's `reach` into the new request's lookup (`restoreBegin` / `rollbackFrom`).
-        r.reach = 0;
+        arch_seats.swapTake(Request, Model, Arr, self.seats, &self.seat_clock, self.bound, self, r, i);
     }
 
     /// `r`'s request ended: what it holds parks on its seat for the conversation's next turn, reserve included (the
@@ -479,8 +455,8 @@ pub const Model = struct {
     /// `hy4_prefix.releaseSeats`), and `r` takes back the empty request it left there. A request with no seat keeps
     /// its state, which its `reset` frees.
     pub fn parkSeat(self: *Model, r: *Request) void {
-        const seat = &self.seats[r.seat orelse return];
-        std.debug.assert(seat.holder == r);
+        const seat_idx = r.seat orelse return;
+        std.debug.assert(self.seats[seat_idx].holder == r);
         // Open verify/mark holds unaccepted draft state; a request that never ran parks nothing.
         if (r.verify != null or r.marked) {
             if (r.verify) |*v| {
@@ -496,59 +472,26 @@ pub const Model = struct {
         } else if (r.pos == 0) {
             r.reset();
         }
-        if (self.bound == r) self.bound = null;
-        seat.holder = null;
-        if (r.pos > 0) {
-            self.seat_clock += 1;
-            seat.used = self.seat_clock;
-        } else {
-            seat.turn = .{};
-        }
-        std.mem.swap(Request, r, &seat.req);
-        std.mem.swap([2]?Arr, &r.logits_fixed, &seat.req.logits_fixed);
-        std.mem.swap(u1, &r.logits_turn, &seat.req.logits_turn);
-        seat.req.model = null;
-        seat.req.pending_turn = .{};
-        r.pending_turn = .{};
-        r.seat = null;
+        arch_seats.swapPark(Request, Arr, self.seats, &self.seat_clock, &self.bound, r);
     }
 
     /// True when `r` is the parked backing `Request` of one of `self.seats` (not a live slot request holding it).
     pub fn isParkedSeat(self: *const Model, r: *const Request) bool {
-        const i = r.seat orelse return false;
-        return i < self.seats.len and &self.seats[i].req == r;
+        return arch_seats.isParked(Request, self.seats, r);
     }
 
     /// Frees what seat `i` parks; a held seat's state is its request's, and stays.
     pub fn dropSeat(self: *Model, i: usize) void {
-        const seat = &self.seats[i];
-        if (seat.holder != null) return;
-        seat.req.reset();
-        seat.turn = .{};
+        arch_seats.drop(Request, self.seats, i);
     }
 
     /// Whether the state the model runs keeps a live record (`hy4_prefix.Lives`): a load's own always, a served
     /// request's when it holds a seat.
     pub fn keepsRecord(self: *const Model) bool {
-        if (!self.serves_requests) return true;
-        const r = self.bound orelse return false;
-        return r.seat != null;
+        return arch_seats.keepsRecord(Request, self.serves_requests, self.bound);
     }
 
-    pub const Lent = struct {
-        m: *Model,
-        was: ?*Request,
-        was_own: bool = false,
-
-        pub fn end(self: Lent) void {
-            self.m.bound = self.was;
-            self.m.own_lent = self.was_own;
-        }
-
-        pub fn endForward(self: Lent) void {
-            if (self.m.serves_requests) self.end();
-        }
-    };
+    pub const Lent = arch_seats.Lent(Request);
 
     pub fn bind(self: *Model, r: *Request) void {
         r.model = self;
@@ -562,18 +505,12 @@ pub const Model = struct {
     }
 
     pub fn lend(self: *Model, r: *Request) Lent {
-        const was: Lent = .{ .m = self, .was = self.bound, .was_own = self.own_lent };
         r.model = self;
-        self.bound = r;
-        self.own_lent = false;
-        return was;
+        return Lent.lend(&self.bound, &self.own_lent, &self.serves_requests, r);
     }
 
     pub fn lendOwn(self: *Model) Lent {
-        const was: Lent = .{ .m = self, .was = self.bound, .was_own = self.own_lent };
-        self.bound = null;
-        self.own_lent = true;
-        return was;
+        return Lent.lendOwn(&self.bound, &self.own_lent, &self.serves_requests);
     }
 
     pub fn lendFor(self: *Model, r: ?*Request) ?Lent {
@@ -581,13 +518,13 @@ pub const Model = struct {
     }
 
     pub fn enterForward(self: *Model, r: ?*Request) Lent {
-        const was: Lent = .{ .m = self, .was = self.bound, .was_own = self.own_lent };
+        const was = Lent.capture(&self.bound, &self.own_lent, &self.serves_requests);
         if (r) |req_ptr| self.bind(req_ptr) else if (self.serves_requests and self.bound == null) self.own_lent = true;
         return was;
     }
 
     pub fn checkLent(self: *const Model) !void {
-        if (self.serves_requests and self.bound == null and !self.own_lent) return error.Hy4StateNotLent;
+        if (!arch_seats.isLent(self.serves_requests, self.bound != null, self.own_lent)) return error.Hy4StateNotLent;
     }
 
     pub fn req(self: *Model) *Request {
@@ -777,20 +714,11 @@ pub const Model = struct {
         return true;
     }
 
-    pub const RowsLmHeadNax = struct {
-        m: *Model,
-        prev: ?bool,
-
-        pub fn end(self: RowsLmHeadNax) void {
-            self.m.rows_lm_head_nax = self.prev;
-        }
-    };
+    pub const RowsLmHeadNax = arch_seats.ScopedOptBool;
 
     /// Scoped override of `lmHead`'s `lm_head_nax` flag until `end()`.
     pub fn pushRowsLmHeadNax(self: *Model, v: ?bool) RowsLmHeadNax {
-        const saved: RowsLmHeadNax = .{ .m = self, .prev = self.rows_lm_head_nax };
-        self.rows_lm_head_nax = v;
-        return saved;
+        return arch_seats.ScopedOptBool.push(&self.rows_lm_head_nax, v);
     }
 
     /// The head's logits [T, vocab] f32 over the normed rows `x` [T, D]: the f32 head, or its trellis bank.
@@ -884,12 +812,7 @@ pub const Model = struct {
     pub fn idsInput(self: *Model, ids: []const i32) !Arr {
         if (ids.len > ids_rows) return error.Hy4IdsPastBlock;
         const block = self.ids_fixed orelse return error.Hy4IdsBlockMissing;
-        const host = std.mem.bytesAsSlice(u32, try mlx.engine.hostWritable(block));
-        for (host[0..ids.len], ids) |*d, v| d.* = @bitCast(v);
-        var view = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(view);
-        try mlx.check(mlx.mlx_slice(&view, block, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 1, @intCast(ids.len) }, 2, &[_]c_int{ 1, 1 }, 2, self.s));
-        return view;
+        return fixed_ring.idsInputU32(block, ids, self.s);
     }
 
     /// A prompt's image rows [rows, D] (any leading shape) and how many of them earlier chunks consumed.

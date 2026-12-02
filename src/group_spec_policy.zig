@@ -51,6 +51,230 @@ pub fn classifyGroupPlain(draft_idx: ?usize, slot_max_rows: usize, cap_blocked: 
     return if (cap_blocked) .cap else .gain;
 }
 
+/// Evaluates expected batch tokens/ms for candidate descending width `tpl` mapped onto `perm[0..n]`.
+pub fn expectedTemplateRate(
+    n: usize,
+    tpl: []const u16,
+    perm: []const usize,
+    probs: []const []const f32,
+    base_ms: f64,
+    row_ms: f64,
+) f64 {
+    if (!std.math.isFinite(base_ms) or !std.math.isFinite(row_ms) or row_ms < 0) return 0.0;
+    var total_rows: usize = 0;
+    var exp_tok: f64 = 0;
+    for (0..n) |k| {
+        const w: usize = tpl[k];
+        total_rows += w;
+        exp_tok += 1.0;
+        const orig = perm[k];
+        var surv: f64 = 1.0;
+        for (0..w -| 1) |j| {
+            const pj: f64 = if (j < probs[orig].len) unitProb(@floatCast(probs[orig][j])) else 0.0;
+            surv *= pj;
+            exp_tok += surv;
+        }
+    }
+    const exp_ms = base_ms + row_ms * @as(f64, @floatFromInt(total_rows -| n));
+    return exp_tok / @max(exp_ms, 1e-3);
+}
+
+/// Picks the planned width template in `templates` maximizing expected tokens/ms for the sorted slot order
+/// `perm[0..n]`. When `allowed` is non-null, skips entries where `!allowed[ti]`. Returns null if no eligible
+/// template beats plain `n / base_ms` (when `allow_plain`).
+pub fn pickPlannedTemplate(
+    n: usize,
+    templates: []const [max_rows]u16,
+    allowed: ?[]const bool,
+    perm: []const usize,
+    min_rows: []const usize,
+    max_rows_slot: []const usize,
+    probs: []const []const f32,
+    base_ms: f64,
+    row_ms: f64,
+    allow_plain: bool,
+) ?usize {
+    if (n == 0 or n > max_rows or !std.math.isFinite(base_ms) or !std.math.isFinite(row_ms) or row_ms < 0) return null;
+    const plain_rate = @as(f64, @floatFromInt(n)) / @max(base_ms, 1e-3);
+    const min_rate = if (allow_plain) plain_rate * 1.01 else 0.0;
+    var best: ?usize = null;
+    var best_rate: f64 = min_rate;
+    for ([_]bool{ true, false }) |enforce_min| {
+        for (templates, 0..) |tpl, ti| {
+            if (allowed) |al| if (!al[ti]) continue;
+            var fits = true;
+            for (0..n) |k| {
+                const orig = perm[k];
+                const w: usize = tpl[k];
+                if (w == 0 or w > max_rows_slot[orig]) {
+                    fits = false;
+                    break;
+                }
+                if (enforce_min and w < min_rows[orig]) {
+                    fits = false;
+                    break;
+                }
+            }
+            if (!fits) continue;
+            const rate = expectedTemplateRate(n, tpl[0..n], perm, probs, base_ms, row_ms);
+            if (rate > best_rate) {
+                best_rate = rate;
+                best = ti;
+            }
+        }
+        if (best != null or !enforce_min) break;
+    }
+    return best;
+}
+
+/// Orders `perm[0..n]` descending by `(desired_rows[slot], first_draft_prob[slot])` for descending width templates.
+pub fn sortPermByDesired(n: usize, desired_rows: []const usize, prob_slices: []const []const f32, perm: []usize) void {
+    var i_sort: usize = 1;
+    while (i_sort < n) : (i_sort += 1) {
+        const key = perm[i_sort];
+        const key_w = desired_rows[key];
+        const key_p: f32 = if (prob_slices[key].len > 0) prob_slices[key][0] else 0.0;
+        var j_sort = i_sort;
+        while (j_sort > 0) : (j_sort -= 1) {
+            const prev = perm[j_sort - 1];
+            const prev_w = desired_rows[prev];
+            const prev_p: f32 = if (prob_slices[prev].len > 0) prob_slices[prev][0] else 0.0;
+            if (prev_w > key_w or (prev_w == key_w and prev_p >= key_p)) break;
+            perm[j_sort] = prev;
+        }
+        perm[j_sort] = key;
+    }
+}
+
+/// Bounded deduplicating collector for descending multi-slot group verify width templates.
+pub const TemplateList = struct {
+    dst: [][max_rows]u16,
+    count: usize = 0,
+    slots: usize,
+    lim: usize,
+    cap_w: usize,
+
+    pub fn add(self: *TemplateList, vals: []const u16) void {
+        if (self.count >= self.dst.len or vals.len != self.slots) return;
+        var sum: usize = 0;
+        var any_multi = false;
+        for (vals, 0..) |v, i| {
+            if (v == 0 or v > self.cap_w) return;
+            if (i > 0 and v > vals[i - 1]) return;
+            if (v >= 2) any_multi = true;
+            sum += v;
+        }
+        if (!any_multi or sum > self.lim) return;
+        for (0..self.count) |j| if (std.mem.eql(u16, self.dst[j][0..self.slots], vals)) return;
+        @memcpy(self.dst[self.count][0..self.slots], vals);
+        self.count += 1;
+    }
+
+    pub fn addFill(self: *TemplateList, k: usize, hi: u16) void {
+        if (k == 0 or k > self.slots) return;
+        var row: [max_rows]u16 = @splat(1);
+        @memset(row[0..k], hi);
+        self.add(row[0..self.slots]);
+    }
+
+    pub fn addUniform(self: *TemplateList, uniform_max: usize) void {
+        if (uniform_max < 2) return;
+        for (2..uniform_max + 1) |w| {
+            var row: [max_rows]u16 = @splat(@intCast(w));
+            self.add(row[0..self.slots]);
+        }
+    }
+
+    pub fn addTwoTier(self: *TemplateList, prefixes: []const [4]u16) void {
+        if (self.slots < 4) return;
+        for (prefixes) |prefix| {
+            var row: [max_rows]u16 = @splat(1);
+            @memcpy(row[0..4], &prefix);
+            self.add(row[0..self.slots]);
+        }
+    }
+};
+
+/// Widest lead slot width across `templates`, floored at `fallback`.
+pub fn maxTemplateWidth(templates: []const [max_rows]u16, fallback: usize) usize {
+    var hi = fallback;
+    for (templates) |tpl| hi = @max(hi, tpl[0]);
+    return hi;
+}
+
+/// Batched draft depth for `slots` drafting slots given its planned width templates and per-slot `uniform_rows`.
+pub fn groupDraftWidthFrom(templates: []const [max_rows]u16, uniform_rows: usize, slots: usize) usize {
+    const max_w = maxTemplateWidth(templates, 0);
+    if (templates.len == 0 or max_w < 2 or slots == 0) return 0;
+    const share = uniform_rows -| 1;
+    const by_batch = (64 / slots) -| 1;
+    return @min(share, @min(max_w -| 1, by_batch));
+}
+
+/// All valid multi-slot concurrency counts (`2..=min(joined / 2, max_batch_slots)`) for joined-group dry probes.
+pub fn joinedGroupProbeSlots(joined: usize, max_batch_slots: usize, out: *[max_rows]usize) []usize {
+    if (joined < 4) return out[0..0];
+    const max_sl = @min(joined / 2, max_batch_slots);
+    var n: usize = 0;
+    for (2..max_sl + 1) |sl| {
+        out[n] = sl;
+        n += 1;
+    }
+    return out[0..n];
+}
+
+pub const ProbeTemplatePicks = struct {
+    tis: [3]usize = @splat(0),
+    sums: [3]usize = @splat(0),
+    len: usize = 0,
+};
+
+/// Picks the worst-case envelope templates for `slots`: highest total rows (`best_ti`), widest lead slot
+/// (`widest_ti` when strictly wider than `best_ti`), and optionally highest total within `bf16_cap`.
+pub fn selectGroupProbeTemplates(templates: []const [max_rows]u16, slots: usize, bf16_cap: ?usize) ProbeTemplatePicks {
+    if (templates.len == 0) return .{};
+    var best_sum: usize = 0;
+    var best_ti: usize = 0;
+    var widest_w: u16 = 0;
+    var widest_sum: usize = 0;
+    var widest_ti: usize = 0;
+    var bf16_sum: usize = 0;
+    var bf16_ti: usize = 0;
+    for (templates, 0..) |tpl, ti| {
+        var sum: usize = 0;
+        for (tpl[0..slots]) |w| sum += w;
+        if (sum > best_sum or (sum == best_sum and tpl[0] > templates[best_ti][0])) {
+            best_sum = sum;
+            best_ti = ti;
+        }
+        if (tpl[0] > widest_w or (tpl[0] == widest_w and sum > widest_sum)) {
+            widest_w = tpl[0];
+            widest_sum = sum;
+            widest_ti = ti;
+        }
+        if (bf16_cap) |cap| if (sum <= cap and (sum > bf16_sum or (sum == bf16_sum and tpl[0] > templates[bf16_ti][0]))) {
+            bf16_sum = sum;
+            bf16_ti = ti;
+        };
+    }
+    var out: ProbeTemplatePicks = .{
+        .tis = .{ best_ti, widest_ti, bf16_ti },
+        .sums = .{ best_sum, widest_sum, bf16_sum },
+        .len = 1,
+    };
+    if (templates[widest_ti][0] > templates[best_ti][0]) {
+        out.tis[out.len] = widest_ti;
+        out.sums[out.len] = widest_sum;
+        out.len += 1;
+    }
+    if (bf16_cap) |cap| if (best_sum > cap and bf16_sum > 0 and bf16_ti != best_ti and (out.len < 2 or bf16_ti != out.tis[1])) {
+        out.tis[out.len] = bf16_ti;
+        out.sums[out.len] = bf16_sum;
+        out.len += 1;
+    };
+    return out;
+}
+
 /// Whether a slot wants grouped drafting on this tick given its eligibility, remaining token budget,
 /// diagnostic mode, and policy row/draft bounds.
 pub fn slotWantsGroupDraft(p: SlotDraftPolicy) bool {
@@ -892,4 +1116,37 @@ test "group spec policy: observeVerify, observePlain, and completePendingTick gu
         try std.testing.expectEqual(@as(u32, 0), gs.gates[2].window);
         try std.testing.expectEqual(@as(f64, 0.0), gs.gates[2].ms);
     }
+}
+
+test "group_spec_policy: TemplateList, pickPlannedTemplate, sortPermByDesired, and selectGroupProbeTemplates" {
+    const t = std.testing;
+    var buf: [16][max_rows]u16 = undefined;
+    var list: TemplateList = .{ .dst = &buf, .slots = 4, .lim = 16, .cap_w = 6 };
+    list.addUniform(4);
+    list.add(&.{ 6, 4, 1, 1 });
+    list.add(&.{ 6, 4, 1, 1 }); // duplicate ignored
+    list.add(&.{ 2, 4, 1, 1 }); // non-descending ignored
+    list.addFill(2, 5);
+    try t.expectEqual(@as(usize, 5), list.count);
+    try t.expectEqual(@as(usize, 6), maxTemplateWidth(buf[0..list.count], 2));
+
+    const picks = selectGroupProbeTemplates(buf[0..list.count], 4, 12);
+    try t.expectEqual(@as(usize, 2), picks.len);
+    try t.expectEqual(@as(usize, 16), picks.sums[0]); // 4x4=16
+    try t.expectEqual(@as(u16, 6), buf[picks.tis[1]][0]); // widest 6,4,1,1 (sum 12 also matches bf16_cap)
+
+    const p_hi = [_]f32{ 0.95, 0.92, 0.90, 0.85, 0.80 };
+    const p_lo = [_]f32{ 0.10, 0.10, 0.10 };
+    const probs = [_][]const f32{ &p_lo, &p_hi, &p_lo, &p_hi };
+    const desired = [_]usize{ 1, 4, 1, 4 };
+    var perm = [_]usize{ 0, 1, 2, 3 };
+    sortPermByDesired(4, &desired, &probs, &perm);
+    try t.expectEqualSlices(usize, &.{ 1, 3, 0, 2 }, &perm);
+
+    const best = pickPlannedTemplate(4, buf[0..list.count], null, &perm, &.{ 1, 1, 1, 1 }, &.{ 6, 6, 6, 6 }, &probs, 30.0, 4.0, true).?;
+    try t.expectEqualSlices(u16, &.{ 5, 5, 1, 1 }, buf[best][0..4]);
+
+    var slot_buf: [max_rows]usize = undefined;
+    try t.expectEqualSlices(usize, &.{ 2, 3, 4 }, joinedGroupProbeSlots(8, 16, &slot_buf));
+    try t.expectEqual(@as(usize, 0), joinedGroupProbeSlots(3, 16, &slot_buf).len);
 }
