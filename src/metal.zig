@@ -12,10 +12,45 @@ const SEL = ?*anyopaque;
 
 extern fn sel_registerName(name: [*:0]const u8) SEL;
 extern fn objc_getClass(name: [*:0]const u8) id;
+extern fn object_getClass(obj: id) id;
+extern fn class_getInstanceMethod(cls: id, sel: SEL) ?*anyopaque;
+extern fn class_getClassMethod(cls: id, sel: SEL) ?*anyopaque;
+extern fn method_getTypeEncoding(m: ?*anyopaque) ?[*:0]const u8;
 extern fn objc_msgSend() void;
 extern fn objc_autoreleasePoolPush() ?*anyopaque;
 extern fn objc_autoreleasePoolPop(pool: ?*anyopaque) void;
 extern fn MTLCreateSystemDefaultDevice() id;
+
+/// Strips ObjC frame/argument byte offsets (`0`..`9`) and parameter qualifiers (`rnNoORV`) from a runtime
+/// `method_getTypeEncoding` string and matches it against `expected` (for example `@32@0:8@16^@24` -> `@@:@^@`).
+fn canonicalEncodingMatches(raw: [*:0]const u8, expected: []const u8) bool {
+    var out_i: usize = 0;
+    var i: usize = 0;
+    while (raw[i] != 0) : (i += 1) {
+        const c = raw[i];
+        switch (c) {
+            '0'...'9', 'r', 'n', 'N', 'o', 'O', 'R', 'V' => continue,
+            else => {
+                if (out_i >= expected.len or expected[out_i] != c) return false;
+                out_i += 1;
+            },
+        }
+    }
+    return out_i == expected.len;
+}
+
+/// Verifies that `target` implements `selector` with canonical type encoding `expected` before `objc_msgSend`
+/// is invoked, preventing uncaught Objective-C `NSInvalidArgumentException` across `callconv(.c)`.
+fn verifyObjcMethod(target: id, selector: SEL, expected: []const u8, is_class: bool) bool {
+    const obj = target orelse return false;
+    const s = selector orelse return false;
+    const method = (if (is_class)
+        class_getClassMethod(obj, s)
+    else
+        class_getInstanceMethod(object_getClass(obj) orelse return false, s)) orelse return false;
+    const enc = method_getTypeEncoding(method) orelse return false;
+    return canonicalEncodingMatches(enc, expected);
+}
 
 /// MTLSize, also the grid and the threadgroup of a dispatch.
 pub const Size = extern struct { x: usize, y: usize = 1, z: usize = 1 };
@@ -63,12 +98,69 @@ pub fn setError(what: []const u8) void {
     noteError(null, what);
 }
 
+fn nsStringText(str_obj: id) []const u8 {
+    const s = str_obj orelse return "";
+    if (!verifyObjcMethod(s, sel("UTF8String"), "*@:", false)) return "";
+    const ptr = send(?[*:0]const u8, s, "UTF8String", .{}) orelse return "";
+    return std.mem.trim(u8, std.mem.span(ptr), " \t\r\n");
+}
+
 fn noteError(ns_error: id, what: []const u8) void {
     error_len = 0;
-    const text: ?[*:0]const u8 = if (ns_error) |e| send(?[*:0]const u8, send(id, e, "localizedDescription", .{}), "UTF8String", .{}) else null;
-    const said = if (text) |t| std.mem.span(t) else what;
-    error_len = @min(said.len, error_text.len);
-    @memcpy(error_text[0..error_len], said[0..error_len]);
+    if (ns_error) |first| {
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        var w = std.Io.Writer.fixed(&error_text);
+        const under_key = if (objc_getClass("NSString")) |cls|
+            if (verifyObjcMethod(cls, sel("stringWithUTF8String:"), "@@:*", true))
+                send(id, cls, "stringWithUTF8String:", .{@as([*:0]const u8, "NSUnderlyingError")})
+            else
+                null
+        else
+            null;
+
+        var cur: id = first;
+        var depth: usize = 0;
+        while (cur != null and depth < 4) : (depth += 1) {
+            const e = cur.?;
+            if (!verifyObjcMethod(e, sel("localizedDescription"), "@@:", false)) break;
+            const desc = nsStringText(send(id, e, "localizedDescription", .{}));
+            const reason = if (verifyObjcMethod(e, sel("localizedFailureReason"), "@@:", false))
+                nsStringText(send(id, e, "localizedFailureReason", .{}))
+            else
+                "";
+            const domain = if (verifyObjcMethod(e, sel("domain"), "@@:", false))
+                nsStringText(send(id, e, "domain", .{}))
+            else
+                "";
+            const has_code = verifyObjcMethod(e, sel("code"), "q@:", false);
+            const code: isize = if (has_code) send(isize, e, "code", .{}) else 0;
+
+            if (desc.len == 0 and domain.len == 0) break;
+            if (w.end > 0) w.writeAll(" <- ") catch break;
+            if (desc.len > 0) w.writeAll(desc) catch break;
+            if (reason.len > 0 and !std.mem.eql(u8, reason, desc) and std.mem.indexOf(u8, desc, reason) == null) {
+                w.print("{s}({s})", .{ if (desc.len > 0) " " else "", reason }) catch break;
+            }
+            if (domain.len > 0 and has_code) {
+                w.print("{s}[{s}:{d}]", .{ if (desc.len > 0 or reason.len > 0) " " else "", domain, code }) catch break;
+            }
+
+            const k = under_key orelse break;
+            if (!verifyObjcMethod(e, sel("userInfo"), "@@:", false)) break;
+            const info = send(id, e, "userInfo", .{}) orelse break;
+            if (!verifyObjcMethod(info, sel("objectForKey:"), "@@:@", false)) break;
+            const next = send(id, info, "objectForKey:", .{k});
+            if (next == null or next == cur) break;
+            cur = next;
+        }
+        if (w.end > 0) {
+            error_len = w.end;
+            return;
+        }
+    }
+    error_len = @min(what.len, error_text.len);
+    @memcpy(error_text[0..error_len], what[0..error_len]);
 }
 
 /// A buffer over memory someone else owns takes MLX's options: shared storage, no hazard tracking. A pass of ours
@@ -86,8 +178,9 @@ fn rawDevice() id {
     _ = std.c.pthread_mutex_lock(&raw_device_mu);
     defer _ = std.c.pthread_mutex_unlock(&raw_device_mu);
     if (raw_device_cached.load(.monotonic)) |raw| return raw;
-    const raw = MTLCreateSystemDefaultDevice();
-    if (raw != null) raw_device_cached.store(raw, .release);
+    const raw = MTLCreateSystemDefaultDevice() orelse return null;
+    if (!verifyObjcMethod(raw, sel("currentAllocatedSize"), "Q@:", false)) return null;
+    raw_device_cached.store(raw, .release);
     return raw;
 }
 
@@ -286,8 +379,43 @@ pub const Device = struct {
     raw: id,
     queue: id,
 
+    fn checkAbi(raw: id) Error!void {
+        const dev_methods = .{
+            .{ "name", "@@:" },
+            .{ "currentAllocatedSize", "Q@:" },
+            .{ "recommendedMaxWorkingSetSize", "Q@:" },
+            .{ "newCommandQueueWithMaxCommandBufferCount:", "@@:Q" },
+            .{ "newResidencySetWithDescriptor:error:", "@@:@^@" },
+            .{ "newBinaryArchiveWithDescriptor:error:", "@@:@^@" },
+            .{ "newLibraryWithURL:error:", "@@:@^@" },
+            .{ "newComputePipelineStateWithFunction:error:", "@@:@^@" },
+            .{ "newComputePipelineStateWithDescriptor:options:reflection:error:", "@@:@Q^@^@" },
+            .{ "newSharedEvent", "@@:" },
+            .{ "newFence", "@@:" },
+        };
+        inline for (dev_methods) |m| {
+            if (!verifyObjcMethod(raw, sel(m[0]), m[1], false)) {
+                noteError(null, "Metal selector ABI mismatch on MTLDevice: " ++ m[0]);
+                return error.MetalUnavailable;
+            }
+        }
+        const classes = .{
+            "MTLResidencySetDescriptor",
+            "MTLBinaryArchiveDescriptor",
+            "MTLComputePipelineDescriptor",
+            "MTLFunctionConstantValues",
+        };
+        inline for (classes) |cls_name| {
+            if (!verifyObjcMethod(objc_getClass(cls_name), sel("alloc"), "@@:", true)) {
+                noteError(null, "Metal class ABI mismatch: " ++ cls_name);
+                return error.MetalUnavailable;
+            }
+        }
+    }
+
     fn open() Error!Device {
         const raw = rawDevice() orelse return error.MetalUnavailable;
+        try checkAbi(raw);
         const queue = send(id, raw, "newCommandQueueWithMaxCommandBufferCount:", .{@as(usize, 256)}) orelse return error.MetalUnavailable;
         const dev: Device = .{ .raw = raw, .queue = queue };
         // Every buffer of ours is in a set: a command buffer then finds its buffers resident instead of making each
@@ -1202,4 +1330,78 @@ test "shared event signals from a concurrent pass and gates a dependent pass wit
     try c2.wait();
     const cs: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, c.bytes()[0 .. n * 4]));
     for (cs, 0..) |v, i| try t.expectEqual((@as(f32, @floatFromInt(i + 1)) * 3.0 + 1.0) * 2.0, v);
+}
+
+test "selector ABI gate: canonicalEncodingMatches strips frame offsets and parameter qualifiers and verifyObjcMethod refuses missing or mistyped selectors" {
+    const t = std.testing;
+    try t.expect(canonicalEncodingMatches("@32@0:8@16^@24", "@@:@^@"));
+    try t.expect(canonicalEncodingMatches("Q16@0:8", "Q@:"));
+    try t.expect(canonicalEncodingMatches("@48@0:8@16Q24r^@32o^@40", "@@:@Q^@^@"));
+    try t.expect(canonicalEncodingMatches("v16@0:8", "v@:"));
+    try t.expect(!canonicalEncodingMatches("Q16@0:8", "@@:"));
+    try t.expect(!canonicalEncodingMatches("@24@0:8@16", "@@:@^@"));
+    try t.expect(!canonicalEncodingMatches("", "@@:"));
+
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    const ns_str_cls = objc_getClass("NSString");
+    try t.expect(verifyObjcMethod(ns_str_cls, sel("stringWithUTF8String:"), "@@:*", true));
+    const s = send(id, ns_str_cls, "stringWithUTF8String:", .{@as([*:0]const u8, "hello")});
+    try t.expect(verifyObjcMethod(s, sel("UTF8String"), "*@:", false));
+    try t.expect(verifyObjcMethod(s, sel("length"), "Q@:", false));
+    try t.expect(!verifyObjcMethod(s, sel("sushiNonExistentSelector999:"), "@@:", false));
+    try t.expect(!verifyObjcMethod(s, sel("UTF8String"), "@@:@^@", false));
+    try t.expect(!verifyObjcMethod(null, sel("UTF8String"), "*@:", false));
+    if (rawDevice()) |raw| try Device.checkAbi(raw);
+}
+
+test "noteError unwraps NSUnderlyingError chains with [domain:code] and non-duplicate localizedFailureReason" {
+    const t = std.testing;
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+
+    const ns_str = objc_getClass("NSString");
+    const ns_dict = objc_getClass("NSMutableDictionary");
+    const ns_err = objc_getClass("NSError");
+    const k_desc = send(id, ns_str, "stringWithUTF8String:", .{@as([*:0]const u8, "NSLocalizedDescription")});
+    const k_reason = send(id, ns_str, "stringWithUTF8String:", .{@as([*:0]const u8, "NSLocalizedFailureReason")});
+    const k_under = send(id, ns_str, "stringWithUTF8String:", .{@as([*:0]const u8, "NSUnderlyingError")});
+
+    const d_root = send(id, ns_dict, "dictionary", .{});
+    send(void, d_root, "setObject:forKey:", .{ send(id, ns_str, "stringWithUTF8String:", .{@as([*:0]const u8, "  metallib page fault\n")}), k_desc });
+    send(void, d_root, "setObject:forKey:", .{ send(id, ns_str, "stringWithUTF8String:", .{@as([*:0]const u8, "corrupt header")}), k_reason });
+    const e_root = send(id, ns_err, "errorWithDomain:code:userInfo:", .{
+        send(id, ns_str, "stringWithUTF8String:", .{@as([*:0]const u8, "SushiTestRoot")}),
+        @as(isize, -42),
+        d_root,
+    });
+
+    const d_mid = send(id, ns_dict, "dictionary", .{});
+    const mid_msg = send(id, ns_str, "stringWithUTF8String:", .{@as([*:0]const u8, "archive load failed")});
+    send(void, d_mid, "setObject:forKey:", .{ mid_msg, k_desc });
+    send(void, d_mid, "setObject:forKey:", .{ mid_msg, k_reason });
+    send(void, d_mid, "setObject:forKey:", .{ e_root, k_under });
+    const e_mid = send(id, ns_err, "errorWithDomain:code:userInfo:", .{
+        send(id, ns_str, "stringWithUTF8String:", .{@as([*:0]const u8, "SushiTestMid")}),
+        @as(isize, 7),
+        d_mid,
+    });
+
+    const d_top = send(id, ns_dict, "dictionary", .{});
+    send(void, d_top, "setObject:forKey:", .{ send(id, ns_str, "stringWithUTF8String:", .{@as([*:0]const u8, "pipeline compile failed")}), k_desc });
+    send(void, d_top, "setObject:forKey:", .{ e_mid, k_under });
+    const e_top = send(id, ns_err, "errorWithDomain:code:userInfo:", .{
+        send(id, ns_str, "stringWithUTF8String:", .{@as([*:0]const u8, "SushiTestTop")}),
+        @as(isize, 1),
+        d_top,
+    });
+
+    noteError(e_top, "fallback");
+    try t.expectEqualStrings(
+        "pipeline compile failed [SushiTestTop:1] <- archive load failed [SushiTestMid:7] <- metallib page fault (corrupt header) [SushiTestRoot:-42]",
+        lastError(),
+    );
+
+    noteError(null, "plain fallback");
+    try t.expectEqualStrings("plain fallback", lastError());
 }

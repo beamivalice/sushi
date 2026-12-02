@@ -80,6 +80,7 @@ that architecture as its prefix (`qwen4-`, `mimo2-`, `glm5-`, `dsv41-`, `hy4-`, 
 | [docs/pack-format.md](docs/pack-format.md) | what a pack owes the engine: tensors, `expert_quant`, metadata stamp, window, loader rules |
 | [docs/perf-baselines.md](docs/perf-baselines.md) | method, roofline, shared EXL3 kernel timings, release ladders |
 | [docs/perf-gpu-power.md](docs/perf-gpu-power.md) | GPU efficiency against clock, the power ceiling macOS moves, a 60 W limit walk; sushi never limits the GPU |
+| [docs/ane_research.md](docs/ane_research.md) | M5 Max ANE (`h17g`) vs GPU NAX cleanroom Zig probes, `IOReport` privilege audit, ObjC ABI/error & oracle patterns |
 | [docs/bench/v1.8.0/summary.md](docs/bench/v1.8.0/summary.md) | release context ladders (`v1.4.0–v1.8.0`) and per-model benchmark reports |
 | [docs/quality-kld.md](docs/quality-kld.md) | `kld` tool, teacher fixtures, the 16x512 reading, lossless teacher rule |
 | [docs/process-ubench.md](docs/process-ubench.md) | `sushi-ubench`: microbench registry, CLI, rungs x arms tables, JSON and compare, the quiet-box steps it takes |

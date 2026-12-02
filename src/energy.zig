@@ -228,7 +228,7 @@ pub const CpuTimeline = struct {
 
 // ── GPU energy (IOReport, bound at run time) ────────────────────────────
 
-pub const OpenError = error{ NoGroup, NoChannel, NoSubscription, UnknownUnit };
+pub const OpenError = error{ NoGroup, NoChannel, AmbiguousChannel, UnsupportedFormat, NoSubscription, UnknownUnit };
 
 /// The GPU energy source: cumulative nanojoules since it was opened, null when one read failed.
 pub const GpuSource = struct {
@@ -251,6 +251,7 @@ pub const symbol_names = [_][:0]const u8{
     "IOReportCreateSamplesDelta",
     "IOReportChannelGetChannelName",
     "IOReportChannelGetUnitLabel",
+    "IOReportChannelGetFormat",
     "IOReportSimpleGetIntegerValue",
 };
 
@@ -269,6 +270,8 @@ fn openErrorReason(e: OpenError) []const u8 {
     return switch (e) {
         error.NoGroup => "IOReport has no '" ++ group_name ++ "' group",
         error.NoChannel => "the '" ++ group_name ++ "' group has no '" ++ channel_name ++ "' channel",
+        error.AmbiguousChannel => "the '" ++ group_name ++ "' group has multiple '" ++ channel_name ++ "' channels",
+        error.UnsupportedFormat => "the '" ++ channel_name ++ "' channel does not report a simple integer",
         error.NoSubscription => "IOReport refused a subscription to '" ++ channel_name ++ "'",
         error.UnknownUnit => "the '" ++ channel_name ++ "' channel reports in a unit this build does not know",
     };
@@ -317,6 +320,8 @@ extern "c" fn CFArrayCreateMutable(alloc: CF, cap: isize, callbacks: *const anyo
 extern "c" fn CFArrayAppendValue(a: CF, v: CF) void;
 extern "c" fn CFRelease(o: CF) void;
 
+const simple_format: c_int = 1;
+
 const Fns = struct {
     copyGroup: *const fn (CF, CF, u64, u64, u64) callconv(.c) CF,
     createSub: *const fn (CF, CF, *CF, u64, CF) callconv(.c) CF,
@@ -324,6 +329,7 @@ const Fns = struct {
     delta: *const fn (CF, CF, CF) callconv(.c) CF,
     chName: *const fn (CF) callconv(.c) CF,
     unitLabel: *const fn (CF) callconv(.c) CF,
+    chFormat: *const fn (CF) callconv(.c) c_int,
     simpleInt: *const fn (CF, i32) callconv(.c) i64,
 };
 
@@ -345,12 +351,22 @@ fn channelUnit(f: Fns, ch: CF, buf: []u8) ?[]const u8 {
     return std.mem.sliceTo(buf, 0);
 }
 
-fn channelIndex(f: Fns, channels: CF) ?isize {
+/// Scans the entire channel array so duplicate `"GPU Energy"` channels are refused rather than silently shadowed,
+/// and requires `kIOReportFormatSimple` (`1`) before passing the channel to `IOReportSimpleGetIntegerValue`.
+fn findChannel(f: Fns, channels: CF) OpenError!CF {
+    var found: CF = null;
     var i: isize = 0;
-    while (i < CFArrayGetCount(channels)) : (i += 1) {
-        if (cfEquals(f.chName(CFArrayGetValueAtIndex(channels, i)), channel_name)) return i;
+    const count = CFArrayGetCount(channels);
+    while (i < count) : (i += 1) {
+        const ch = CFArrayGetValueAtIndex(channels, i);
+        if (cfEquals(f.chName(ch), channel_name)) {
+            if (found != null) return error.AmbiguousChannel;
+            found = ch;
+        }
     }
-    return null;
+    const ch = found orelse return error.NoChannel;
+    if (f.chFormat(ch) != simple_format) return error.UnsupportedFormat;
+    return ch;
 }
 
 const Live = struct {
@@ -358,6 +374,7 @@ const Live = struct {
     sub: CF,
     subbed: CF,
     base: CF,
+    channels_key: CF,
 
     fn read(ctx: ?*anyopaque) ?u64 {
         const self: *Live = @ptrCast(@alignCast(ctx.?));
@@ -365,11 +382,8 @@ const Live = struct {
         defer CFRelease(now);
         const diff = self.fns.delta(self.base, now, null) orelse return null;
         defer CFRelease(diff);
-        const key = cfs("IOReportChannels");
-        defer CFRelease(key);
-        const channels = CFDictionaryGetValue(diff, key) orelse return null;
-        const at = channelIndex(self.fns, channels) orelse return null;
-        const ch = CFArrayGetValueAtIndex(channels, at);
+        const channels = CFDictionaryGetValue(diff, self.channels_key) orelse return null;
+        const ch = findChannel(self.fns, channels) catch return null;
         var unit: [16]u8 = undefined;
         const label = channelUnit(self.fns, ch, &unit) orelse return null;
         return toNj(self.fns.simpleInt(ch, 0), label);
@@ -384,17 +398,17 @@ fn liveOpen(raw: Raw) OpenError!GpuSource {
         .delta = @ptrCast(@alignCast(raw.ptrs[3])),
         .chName = @ptrCast(@alignCast(raw.ptrs[4])),
         .unitLabel = @ptrCast(@alignCast(raw.ptrs[5])),
-        .simpleInt = @ptrCast(@alignCast(raw.ptrs[6])),
+        .chFormat = @ptrCast(@alignCast(raw.ptrs[6])),
+        .simpleInt = @ptrCast(@alignCast(raw.ptrs[7])),
     };
     const group = cfs(group_name);
     defer CFRelease(group);
     const all = f.copyGroup(group, null, 0, 0, 0) orelse return error.NoGroup;
     defer CFRelease(all);
-    const key = cfs("IOReportChannels");
-    defer CFRelease(key);
-    const channels = CFDictionaryGetValue(all, key) orelse return error.NoChannel;
-    const at = channelIndex(f, channels) orelse return error.NoChannel;
-    const ch = CFArrayGetValueAtIndex(channels, at);
+    const channels_key = cfs("IOReportChannels") orelse return error.NoChannel;
+    errdefer CFRelease(channels_key);
+    const channels = CFDictionaryGetValue(all, channels_key) orelse return error.NoChannel;
+    const ch = try findChannel(f, channels);
     var unit: [16]u8 = undefined;
     const label = channelUnit(f, ch, &unit) orelse return error.UnknownUnit;
     if (unitNj(label) == null) return error.UnknownUnit;
@@ -404,12 +418,12 @@ fn liveOpen(raw: Raw) OpenError!GpuSource {
     CFArrayAppendValue(kept, ch);
     const pruned = CFDictionaryCreateMutableCopy(null, 0, all) orelse return error.NoSubscription;
     defer CFRelease(pruned);
-    CFDictionarySetValue(pruned, key, kept);
+    CFDictionarySetValue(pruned, channels_key, kept);
     var subbed: CF = null;
     const sub = f.createSub(null, pruned, &subbed, 0, null) orelse return error.NoSubscription;
     const base = f.samples(sub, subbed, null) orelse return error.NoSubscription;
     const live = std.heap.page_allocator.create(Live) catch return error.NoSubscription;
-    live.* = .{ .fns = f, .sub = sub, .subbed = subbed, .base = base };
+    live.* = .{ .fns = f, .sub = sub, .subbed = subbed, .base = base, .channels_key = channels_key };
     return .{ .ctx = live, .read = Live.read };
 }
 
@@ -668,11 +682,13 @@ const fake_io = struct {
     var elems: [2]CF = .{ null, null };
     var names: [2]?[*:0]const u8 = .{ null, null };
     var units: [2]?[*:0]const u8 = .{ null, null };
+    var formats: [2]c_int = .{ 1, 1 };
 
     fn set(n0: ?[*:0]const u8, n1: ?[*:0]const u8, ua: ?[*:0]const u8, ub: ?[*:0]const u8) void {
         elems = .{ cfs("channel 0"), cfs("channel 1") };
         names = .{ n0, n1 };
         units = .{ ua, ub };
+        formats = .{ 1, 1 };
     }
 
     fn indexOf(ch: CF) usize {
@@ -711,12 +727,16 @@ const fake_io = struct {
         return cfs(u);
     }
 
+    fn format(ch: CF) callconv(.c) c_int {
+        return formats[indexOf(ch)];
+    }
+
     fn value(_: CF, _: i32) callconv(.c) i64 {
         return 5;
     }
 
     fn lookup(_: ?*anyopaque, symbol: [:0]const u8) ?*anyopaque {
-        inline for (symbol_names, .{ &group, &sub, &sample, &delta, &name, &unit, &value }) |n, f| {
+        inline for (symbol_names, .{ &group, &sub, &sample, &delta, &name, &unit, &format, &value }) |n, f| {
             if (std.mem.eql(u8, symbol, n)) return @constCast(@ptrCast(f));
         }
         return null;
@@ -726,6 +746,32 @@ const fake_io = struct {
         return openGpu(.{ .lookup = lookup }, liveOpen);
     }
 };
+
+test "energy IOReport: duplicate matching channels in the group are refused as ambiguous" {
+    if (!is_macos) return error.SkipZigTest;
+    fake_io.set("GPU Energy", "GPU Energy", "nJ", "nJ");
+    const g = fake_io.open();
+    try testing.expect(g == .unavailable);
+    try testing.expect(std.mem.indexOf(u8, g.unavailable, "multiple 'GPU Energy'") != null);
+}
+
+test "energy IOReport: a non-simple channel format is refused at open and reads null if changed later" {
+    if (!is_macos) return error.SkipZigTest;
+    fake_io.set("GPU Energy", null, "nJ", "nJ");
+    fake_io.formats[0] = 2; // state residency, not scalar integer
+    const refused = fake_io.open();
+    try testing.expect(refused == .unavailable);
+    try testing.expect(std.mem.indexOf(u8, refused.unavailable, "simple integer") != null);
+
+    fake_io.formats[0] = 1;
+    const source = switch (fake_io.open()) {
+        .source => |s| s,
+        .unavailable => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(@as(?u64, 5), source.read(source.ctx));
+    fake_io.formats[0] = 3; // histogram
+    try testing.expectEqual(@as(?u64, null), source.read(source.ctx));
+}
 
 test "energy IOReport: a channel without a name is skipped and the next one is read" {
     if (!is_macos) return error.SkipZigTest;

@@ -234,6 +234,9 @@ fn envIsOne(name: [*:0]const u8) bool {
 
 const id = ?*anyopaque;
 extern "c" fn MTLCreateSystemDefaultDevice() id;
+extern "c" fn object_getClass(obj: id) id;
+extern "c" fn class_getInstanceMethod(cls: id, sel: ?*anyopaque) ?*anyopaque;
+extern "c" fn method_getTypeEncoding(m: ?*anyopaque) ?[*:0]const u8;
 extern "c" fn objc_msgSend() void;
 extern "c" fn sel_registerName(name: [*:0]const u8) ?*anyopaque;
 extern "c" fn objc_autoreleasePoolPush() ?*anyopaque;
@@ -241,6 +244,31 @@ extern "c" fn objc_autoreleasePoolPop(pool: ?*anyopaque) void;
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: ?*usize, newp: ?*const anyopaque, newlen: usize) c_int;
+
+fn canonicalEncodingMatches(raw: [*:0]const u8, expected: []const u8) bool {
+    var out_i: usize = 0;
+    var i: usize = 0;
+    while (raw[i] != 0) : (i += 1) {
+        const c = raw[i];
+        switch (c) {
+            '0'...'9', 'r', 'n', 'N', 'o', 'O', 'R', 'V' => continue,
+            else => {
+                if (out_i >= expected.len or expected[out_i] != c) return false;
+                out_i += 1;
+            },
+        }
+    }
+    return out_i == expected.len;
+}
+
+fn hasObjcMethod(target: id, name: [*:0]const u8, expected: []const u8) bool {
+    const obj = target orelse return false;
+    const cls = object_getClass(obj) orelse return false;
+    const sel = sel_registerName(name) orelse return false;
+    const method = class_getInstanceMethod(cls, sel) orelse return false;
+    const enc = method_getTypeEncoding(method) orelse return false;
+    return canonicalEncodingMatches(enc, expected);
+}
 
 fn send(comptime R: type, target: id, name: [*:0]const u8) R {
     const f: *const fn (id, ?*anyopaque) callconv(.c) R = @ptrCast(&objc_msgSend);
@@ -269,9 +297,13 @@ fn systemArchName(buf: []u8) []const u8 {
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
     const gpu = MTLCreateSystemDefaultDevice() orelse return "";
+    if (!hasObjcMethod(gpu, "release", "v@:")) return "";
     defer send(void, gpu, "release");
+    if (!hasObjcMethod(gpu, "architecture", "@@:")) return "";
     const arch = send(id, gpu, "architecture") orelse return "";
+    if (!hasObjcMethod(arch, "name", "@@:")) return "";
     const name = send(id, arch, "name") orelse return "";
+    if (!hasObjcMethod(name, "UTF8String", "*@:")) return "";
     const text = send(?[*:0]const u8, name, "UTF8String") orelse return "";
     return copyInto(buf, std.mem.span(text));
 }
@@ -448,4 +480,22 @@ test "device: a test's matrix units follow forceMatrix, null leaves them, and sc
         try testing.expect(!current().has(.matrix_g17));
     }
     try testing.expectEqual(real, current().has(.matrix_g17));
+}
+
+test "device: selector ABI gate checks canonical type encodings and rejects missing or mistyped selectors" {
+    try testing.expect(canonicalEncodingMatches("@16@0:8", "@@:"));
+    try testing.expect(canonicalEncodingMatches("*16@0:8", "*@:"));
+    try testing.expect(canonicalEncodingMatches("v16@0:8", "v@:"));
+    try testing.expect(!canonicalEncodingMatches("Q16@0:8", "@@:"));
+
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    try testing.expect(!hasObjcMethod(null, "name", "@@:"));
+    const gpu = MTLCreateSystemDefaultDevice() orelse return error.SkipZigTest;
+    defer send(void, gpu, "release");
+    try testing.expect(hasObjcMethod(gpu, "release", "v@:"));
+    try testing.expect(hasObjcMethod(gpu, "architecture", "@@:"));
+    try testing.expect(hasObjcMethod(gpu, "name", "@@:"));
+    try testing.expect(!hasObjcMethod(gpu, "name", "Q@:"));
+    try testing.expect(!hasObjcMethod(gpu, "sushiMissingSelector999", "@@:"));
 }
