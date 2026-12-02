@@ -33,6 +33,62 @@ sushi convert stq --dequantize --in weights.stq.safetensors --out recon.bf16.saf
 
 Prefixes (`stq-spec1`, `stq-pair1`, `stq-std1`, `exl3-mcg`, `exl3-mul1`) are also accepted.
 
+### Decode Cost (Heaviest → Lightest)
+
+Measured on Apple Silicon Metal GPU (Flash-Next MoE geometry: 16 experts, `2560×640`, top-10, 1 row, `×4096` folded into the outer tile scale):
+
+| Rank | Codebook | Core Decode Ops / Pair (2 weights) | Per-Weight Breakdown | Bitstream Unpack / Notes | M5 Max Decode Chain (`K=2.0 / 2.5 / 3.0 / 4.0`) |
+|---:|---|---|---|---|---|
+| **1 (Heaviest)** | **EXL3 `MUL1`** | **~20 ops** (`2 imul, 6 and, 4 shr, 6 add, 2 fma`) | ~10 ops/wt (~14–15 asm ops) | Extracts 2 codewords + sums all 4 bytes of `cw * mult` + FP16 FMA; does not use lane fast paths | ~1.08–1.25× slower GEMV than MCG |
+| **2** | **EXL3 `MCG`** | **8 ops** (`2 imul, 2 and, 2 xor, 2 hadd`) | 4 ops/wt | Extracts 2 codewords; `+2 and` when `w < 16` | `49.1 / 50.4 / 52.0 / 50.3 µs` (`1.00×`) |
+| **3** | **STQ `SPEC1`** | **6 ops** (`2 imul, 2 and, 2 hadd`) | 3 ops/wt | Drops MCG's `xor`; `×4096` folded into outer scale (`0` ops/wt); per-rate `(mult, mask)` compiles as a PSO constant (zero overhead) | `46.3 / 47.8 / 48.2 / 47.3 µs` (**−5 to −7%** vs MCG) |
+| **4 (Lightest)** | **STQ `PAIR1`** | **6 ops** (`1 imul, 1 rotl, 2 and, 2 hadd`) | **3 ops/wt, ½ the `imul`s** | **2 weights from 1 odd codeword** — skips unpacking the even codeword, replaces 2nd `imul` with `rotate`, always `w16` (no window mask) | **`45.2 / 45.1 / 45.8 / 45.0 µs`** (**−8 to −11%** vs MCG; up to **−16%** at `K=2.625`) |
+
+### Compression & Accuracy: STQ `SPEC1` vs EXL3 (MSRE / NMSE)
+
+Measured on 16,384 held-out Gaussian tiles at each codebook's own best scale (MSRE / NMSE = $\|W - \hat{W}\|_F^2 / \|W\|_F^2$, lower is better; `Eq. Saving` is the equivalent bit-rate saving interpolated along the measured EXL3 curve).
+
+#### Window 15 (`spec1-w15`, default)
+
+| K (bpw) | EXL3 MCG MSRE | EXL3 MUL1 MSRE | STQ SPEC1 MSRE | SPEC1 vs MCG | Eq. Saving vs MCG | SPEC1 vs MUL1 | Eq. Saving vs MUL1 |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1.0 | `2.6765e-01` | `2.7036e-01` | `2.6577e-01` | **−0.70%** | +0.005 bpw | **−1.70%** | +0.013 bpw |
+| 1.5 | `1.3642e-01` | `1.3736e-01` | `1.3518e-01` | **−0.91%** | +0.007 bpw | **−1.59%** | +0.012 bpw |
+| 2.0 | `6.8968e-02` | `6.9075e-02` | `6.8356e-02` | **−0.89%** | +0.007 bpw | **−1.04%** | +0.008 bpw |
+| 2.5 | `3.5066e-02` | `3.4976e-02` | `3.4672e-02` | **−1.12%** | +0.008 bpw | **−0.87%** | +0.006 bpw |
+| 3.0 | `1.7802e-02` | `1.7678e-02` | `1.7541e-02` | **−1.47%** | +0.011 bpw | **−0.77%** | +0.006 bpw |
+| 3.5 | `9.0803e-03` | `8.9769e-03` | `8.9363e-03` | **−1.59%** | +0.012 bpw | **−0.45%** | +0.003 bpw |
+| 4.0 | `4.6428e-03` | `4.5236e-03` | `4.5343e-03` | **−2.34%** | +0.018 bpw | +0.24% | −0.002 bpw |
+| 4.5 | `2.3882e-03` | `2.3111e-03` | `2.3261e-03` | **−2.60%** | +0.020 bpw | +0.65% | −0.005 bpw |
+| 5.0 | `1.2285e-03` | `1.1755e-03` | `1.1774e-03` | **−4.16%** | +0.033 bpw | +0.16% | −0.001 bpw |
+| 5.5 | `6.3598e-04` | `6.0070e-04` | `6.0603e-04` | **−4.71%** | +0.037 bpw | +0.89% | −0.007 bpw |
+| 6.0 | `3.2956e-04` | `3.0785e-04` | `3.0996e-04` | **−5.95%** | +0.048 bpw | +0.69% | −0.005 bpw |
+| 6.5 | `1.7237e-04` | `1.6157e-04` | `1.6076e-04` | **−6.74%** | +0.054 bpw | **−0.50%** | +0.004 bpw |
+| 7.0 | `8.9986e-05` | `8.3918e-05` | `8.2330e-05` | **−8.51%** | +0.070 bpw | **−1.89%** | +0.015 bpw |
+| 7.5 | `4.7389e-05` | `4.3676e-05` | `4.3138e-05` | **−8.97%** | +0.074 bpw | **−1.23%** | +0.009 bpw |
+| 8.0 | `2.4913e-05` | `2.2161e-05` | `2.2196e-05` | **−10.91%** | +0.088 bpw | +0.16% | −0.001 bpw |
+
+#### Window 16 (`spec1-w16`)
+
+| K (bpw) | EXL3 MCG MSRE | EXL3 MUL1 MSRE | STQ SPEC1 MSRE | SPEC1 vs MCG | Eq. Saving vs MCG | SPEC1 vs MUL1 | Eq. Saving vs MUL1 |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1.5 | `1.3530e-01` | `1.3722e-01` | `1.3433e-01` | **−0.72%** | +0.005 bpw | **−2.11%** | +0.015 bpw |
+| 2.0 | `6.8502e-02` | `6.8342e-02` | `6.7818e-02` | **−1.00%** | +0.007 bpw | **−0.77%** | +0.006 bpw |
+| 2.5 | `3.4553e-02` | `3.4551e-02` | `3.4304e-02` | **−0.72%** | +0.005 bpw | **−0.71%** | +0.005 bpw |
+| 3.0 | `1.7408e-02` | `1.7392e-02` | `1.7285e-02` | **−0.71%** | +0.005 bpw | **−0.62%** | +0.005 bpw |
+| 3.5 | `8.8694e-03` | `8.8022e-03` | `8.7860e-03` | **−0.94%** | +0.007 bpw | **−0.18%** | +0.001 bpw |
+| 4.0 | `4.5298e-03` | `4.4489e-03` | `4.4479e-03` | **−1.81%** | +0.014 bpw | **−0.02%** | +0.000 bpw |
+| 4.5 | `2.3238e-03` | `2.2548e-03` | `2.2758e-03` | **−2.07%** | +0.016 bpw | +0.93% | −0.007 bpw |
+| 5.0 | `1.1923e-03` | `1.1478e-03` | `1.1612e-03` | **−2.61%** | +0.020 bpw | +1.17% | −0.009 bpw |
+| 5.5 | `6.1508e-04` | `5.8606e-04` | `5.8936e-04` | **−4.18%** | +0.032 bpw | +0.56% | −0.004 bpw |
+| 6.0 | `3.1786e-04` | `2.9973e-04` | `3.0091e-04` | **−5.33%** | +0.042 bpw | +0.39% | −0.003 bpw |
+| 6.5 | `1.6528e-04` | `1.5478e-04` | `1.5439e-04` | **−6.59%** | +0.052 bpw | **−0.25%** | +0.002 bpw |
+| 7.0 | `8.5984e-05` | `8.0492e-05` | `7.9196e-05` | **−7.89%** | +0.064 bpw | **−1.61%** | +0.013 bpw |
+| 7.5 | `4.4883e-05` | `4.1666e-05` | `4.0750e-05` | **−9.21%** | +0.075 bpw | **−2.20%** | +0.017 bpw |
+| 8.0 | `2.3421e-05` | `2.1202e-05` | `2.1106e-05` | **−9.88%** | +0.080 bpw | **−0.45%** | +0.003 bpw |
+
+*Note: `SPEC1` beats EXL3 `MCG` at every rate (`−0.7%` to `−10.9%` MSRE / `+0.005` to `+0.088` bpw) with fewer ALU ops, and beats EXL3 `MUL1` at `K ≤ 3.625` and `K = 6.375–7.875` while decoding in 3 ops/wt instead of ~10 ops/wt. `PAIR1` beats EXL3 `MCG` by `−1.1%` to `−0.2%` MSRE at `K = 1.5–2.625` while decoding 2 weights per codeword.*
+
 ## Tile Order (`pair-major` Default)
 
 By default (`--tile-order pair-major`), `sushi convert stq` writes **pair-major** trellis tensors ready for zero-copy `mmap` on Apple Silicon GPUs:
