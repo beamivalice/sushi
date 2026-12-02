@@ -15,7 +15,7 @@
 //!   L6: `generation_stream.zig`
 //!   L7: `stream_pump.zig`, `request_ingress.zig`, `models_api.zig`, `downloads.zig`
 //!   L8: `completions.zig`, `chat_completions.zig`, `anthropic.zig`, `responses_api.zig`,
-//!       `settings_api.zig`
+//!       `gemini_api.zig`, `settings_api.zig`
 //!   L9: `server.zig`
 //!   L10: `server_test.zig`
 const std = @import("std");
@@ -62,6 +62,7 @@ const layers = [_]Layer{
     .{ .path = "src/chat_completions.zig", .rank = 8 },
     .{ .path = "src/anthropic.zig", .rank = 8 },
     .{ .path = "src/responses_api.zig", .rank = 8 },
+    .{ .path = "src/gemini_api.zig", .rank = 8 },
     .{ .path = "src/settings_api.zig", .rank = 8 },
     .{ .path = "src/server.zig", .rank = 9 },
     .{ .path = "src/server_test.zig", .rank = 10 },
@@ -88,6 +89,7 @@ const generative_surfaces = [_][]const u8{
     "src/chat_completions.zig",
     "src/anthropic.zig",
     "src/responses_api.zig",
+    "src/gemini_api.zig",
 };
 
 const duplicate_escaper_fns = [_][]const u8{

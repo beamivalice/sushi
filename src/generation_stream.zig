@@ -311,6 +311,7 @@ pub const ErrorSurface = union(enum) {
     completions,
     anthropic,
     responses: *u64,
+    gemini,
 };
 
 /// The error arm for every generative surface, streaming or not: before the SSE head the
@@ -341,6 +342,11 @@ pub fn sendGenerationError(allocator: std.mem.Allocator, stream: *Conn, err: any
             try http_conn.sendResponsesEvent(allocator, stream, seq, "error", body);
             // Same gate as the success path: no `[DONE]` over the WS bridge.
             if (stream.ws_mode == null) try stream.writeAll("data: [DONE]\n\n");
+        },
+        .gemini => {
+            const body = try w.envelope().geminiStreamFrame(allocator);
+            defer allocator.free(body);
+            try stream.writeAll(body);
         },
     }
 }
@@ -1647,11 +1653,12 @@ pub fn sendStreamIdleFor(stream: *Conn, queued: ?slot_admission.QueueWait, style
     switch (style) {
         .sse_comment => try sendStreamIdle(stream, queued),
         .anthropic_ping => try sendAnthropicIdle(stream, queued),
+        .none => {},
     }
 }
 
 /// Which no-op event a surface uses to prove liveness.
-pub const KeepaliveStyle = enum { sse_comment, anthropic_ping };
+pub const KeepaliveStyle = enum { sse_comment, anthropic_ping, none };
 
 /// Emit a keepalive iff the socket has been SILENT for `STREAM_KEEPALIVE_MS`.
 ///
@@ -1663,10 +1670,11 @@ pub const KeepaliveStyle = enum { sse_comment, anthropic_ping };
 /// `TypeError: terminated`). A one-shot `write_file` of a whole source file
 /// buffers for exactly that long.
 pub fn beatStreamKeepalive(stream: *Conn, style: KeepaliveStyle) !void {
-    if (!stream.keepaliveDue()) return;
+    if (style == .none or !stream.keepaliveDue()) return;
     switch (style) {
         .sse_comment => try sendStreamKeepalive(stream),
         .anthropic_ping => try http_conn.sendAnthropicEvent(stream, "ping", "{\"type\":\"ping\"}"),
+        .none => {},
     }
     // The WS transport no-ops both senders; stamp regardless so a bridged
     // connection doesn't re-evaluate the deadline on every token.
