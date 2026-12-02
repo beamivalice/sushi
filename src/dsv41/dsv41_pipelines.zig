@@ -183,7 +183,7 @@ const Served = struct {
     /// One load's warm as `initDsv41` runs it: settle the plan, warm what it says, store after a full warm.
     fn load(self: *Served, plan: *Plan) !dsv41_warm.WarmScope {
         const scope = dsv41_serving.warmScopeOf(plan.settle());
-        try dsv41_serving.warmAllAt(&self.xfm, self.model(), null, scope, 256);
+        try dsv41_serving.warmAllAt(&self.xfm, self.model(), null, scope, 64);
         if (scope == .all) plan.store();
         return scope;
     }
@@ -200,11 +200,11 @@ const Served = struct {
         if (out.ctx != null) try mlx.check(mlx.mlx_array_eval(out));
     }
 
-    /// 24 greedy tokens of the first prompt, through DSpark rounds.
+    /// 8 greedy tokens of the first prompt, through DSpark rounds.
     fn tokens(self: *Served) ![]u32 {
         const a = self.a;
         try self.xfm.resetCache();
-        var gen = try @import("../prefill_job.zig").initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, &self.xfm, &self.tok, self.ids[0..30], 24, .{ .temperature = 0.0 }, &.{}, .{ .drafter_enabled = true });
+        var gen = try @import("../prefill_job.zig").initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, &self.xfm, &self.tok, self.ids[0..16], 8, .{ .temperature = 0.0 }, &.{}, .{ .drafter_enabled = true });
         defer gen.deinit(a);
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(a);
