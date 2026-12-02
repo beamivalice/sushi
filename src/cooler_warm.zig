@@ -605,17 +605,9 @@ fn archWarmDryPipelines(xfm: *Trunk, chunk: u32, beside: u32) !bool {
     return false;
 }
 
-/// Output logit dtypes emitted by an architecture name's forward path, preserving sample-arena sizing contracts.
-pub fn logitsDtypesForArchName(arch_name: []const u8) []const mlx.mlx_dtype {
-    if (std.mem.eql(u8, arch_name, "hy4flash") or std.mem.eql(u8, arch_name, "dsv41") or std.mem.eql(u8, arch_name, "step5")) return &.{.float32};
-    if (std.mem.eql(u8, arch_name, "qwen4")) return &.{.bfloat16};
-    return &.{ .float32, .bfloat16 };
-}
-
+/// Output logit dtypes emitted by `xfm`'s architecture forward path, preserving sample-arena sizing contracts.
 fn warmLogitsDtypes(xfm: *const Trunk) []const mlx.mlx_dtype {
-    return switch (xfm.arch) {
-        inline else => |t| logitsDtypesForArchName(@tagName(t)),
-    };
+    return @import("arch/cooler.zig").warmLogitsDtypes(xfm.arch);
 }
 
 fn warmSlice3d(src: mlx.mlx_array, start_row: c_int, stop_row: c_int, vocab: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
@@ -1084,14 +1076,26 @@ test "cooler warm: stage tracker computes per-stage deltas and formats concise s
     );
 }
 
-test "cooler warm: logitsDtypesForArchName returns exact model logit dtypes per architecture" {
+test "cooler warm: arch_cooler.warmLogitsDtypes returns exact model logit dtypes per architecture" {
     const t = std.testing;
-    try t.expectEqualSlices(mlx.mlx_dtype, &.{.float32}, logitsDtypesForArchName("hy4flash"));
-    try t.expectEqualSlices(mlx.mlx_dtype, &.{.float32}, logitsDtypesForArchName("dsv41"));
-    try t.expectEqualSlices(mlx.mlx_dtype, &.{.float32}, logitsDtypesForArchName("step5"));
-    try t.expectEqualSlices(mlx.mlx_dtype, &.{.bfloat16}, logitsDtypesForArchName("qwen4"));
-    try t.expectEqualSlices(mlx.mlx_dtype, &.{ .float32, .bfloat16 }, logitsDtypesForArchName("mimo2"));
-    try t.expectEqualSlices(mlx.mlx_dtype, &.{ .float32, .bfloat16 }, logitsDtypesForArchName("glm5"));
+    const registry = @import("arch/registry.zig");
+    const arch_cooler = @import("arch/cooler.zig");
+    const cases = [_]struct { model_type: []const u8, dtypes: []const mlx.mlx_dtype }{
+        .{ .model_type = "hy_v4_flash", .dtypes = &.{.float32} },
+        .{ .model_type = "deepseek_v41", .dtypes = &.{.float32} },
+        .{ .model_type = "step5_vl", .dtypes = &.{.float32} },
+        .{ .model_type = "qwen4_exp", .dtypes = &.{.bfloat16} },
+        .{ .model_type = "mimo_v2", .dtypes = &.{ .float32, .bfloat16 } },
+        .{ .model_type = "glm5_next", .dtypes = &.{ .float32, .bfloat16 } },
+    };
+    for (cases) |c| {
+        if (registry.ofModelType(c.model_type)) |tag| {
+            try t.expectEqualSlices(mlx.mlx_dtype, c.dtypes, arch_cooler.warmLogitsDtypes(tag));
+            var xfm = @import("test_support.zig").testTrunk(c.model_type);
+            xfm.arch = tag;
+            try t.expectEqualSlices(mlx.mlx_dtype, c.dtypes, warmLogitsDtypes(&xfm));
+        }
+    }
 }
 
 test "cooler warm: archWarmDryPipelines returns false on non-hy4 trunks" {

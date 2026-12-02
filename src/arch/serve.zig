@@ -4,6 +4,7 @@
 //! A `serve` part may declare `install`/`uninstall`, `poolCapped(prev)` (no config, so every arch is asked),
 //! `unloadModel(config)`, `enterVision(bill, config)`/`leaveVision(config)`, `plannedBorrowBytes(config, exl3,
 //! cache_bytes)` and `loadLines(config, LoadLog)`; those take a config and only its arch is asked.
+//! An arch module may also declare `followLoop(model)` for tensor-parallel follower execution.
 const std = @import("std");
 const model = @import("../model.zig");
 const registry = @import("registry.zig");
@@ -107,4 +108,13 @@ pub const LoadLog = struct {
 /// The arch's own lines of the load log, after the shared KV and MTP lines.
 pub fn loadLines(config: *const model.ModelConfig, ctx: LoadLog) void {
     serveOf(config, "loadLines", .{ config, ctx });
+}
+
+/// Runs the tensor-parallel follower loop for a loaded model whose arch declares `followLoop`;
+/// no-op when `handle` is null or the model's arch does not implement a TP follower loop.
+pub fn followLoop(handle: ?registry.Arch) anyerror!void {
+    const h = handle orelse return;
+    switch (h) {
+        inline else => |m, t| if (comptime @hasDecl(registry.Mod(t), "followLoop")) return registry.Mod(t).followLoop(m),
+    }
 }

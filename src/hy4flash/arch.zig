@@ -359,6 +359,9 @@ pub fn planBuild(xfm: Model) !void {
     m.plans = p;
 }
 
+/// Output logit dtypes emitted by forward passes, preserving sample-arena sizing contracts during warm.
+pub const warm_logits_dtypes: []const mlx.mlx_dtype = &.{.float32};
+
 /// Dry-discovers all Hy4 served Metal pipelines across covering widths, depths, and prefill chunks.
 pub fn warmDryPipelines(xfm: Model, chunk: u32, beside: u32) !bool {
     const m = xfm.arch_state.hy4flash.model orelse return false;

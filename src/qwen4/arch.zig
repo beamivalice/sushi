@@ -150,6 +150,9 @@ pub const coolerGap = qwen4_cooler.coolerGap;
 /// The served warm's packed gather past the indexer's budget (`qwen4_qsa.warmPackedGather`), over the warm's cache.
 pub const warmPackedGather = @import("qwen4_qsa.zig").warmPackedGather;
 
+/// Output logit dtypes emitted by forward passes, preserving sample-arena sizing contracts during warm.
+pub const warm_logits_dtypes: []const mlx.mlx_dtype = &.{.bfloat16};
+
 pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     const manifest = @import("../pipeline_manifest.zig");
     var d: manifest.Digest = .{};

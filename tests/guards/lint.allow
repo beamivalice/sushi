@@ -89,3 +89,60 @@ unchecked-mlx-eval src/trunk_ops.zig:specWarmEvalFree infallible warmup helper t
 unchecked-mlx-eval src/mlx.zig:gpuTouch best-effort GPU wake helper under dropLatchedErrorUnless
 unchecked-mlx-eval src/mlx.zig:printArray void debug-logging helper
 unchecked-mlx-eval src/model_load/warmup.zig:decodeFwdUbench optional load-time decode forward microbenchmark (SUSHI_DECODE_FWD_UBENCH)
+shared-arch-seam src/main.zig:dsv41_model encoder converter re-export for legacy 1.x sushi convert
+shared-arch-seam src/main.zig:dsv41_config encoder converter re-export for legacy 1.x sushi convert
+shared-arch-seam src/main.zig:dsv41_source encoder converter re-export for legacy 1.x sushi convert
+shared-arch-seam src/main.zig:dsv41_scope encoder converter re-export for legacy 1.x sushi convert
+shared-arch-seam src/main.zig:dsv41_kld_capture encoder converter re-export for legacy 1.x sushi convert
+shared-arch-seam src/main.zig:hy4_config encoder converter re-export for legacy 1.x sushi convert
+shared-arch-seam src/main.zig:hy4_census encoder converter re-export for legacy 1.x sushi convert
+shared-arch-seam src/main.zig:has_step5 encoder converter arch-presence flag for legacy 1.x sushi convert
+shared-arch-seam src/main.zig:step5_config encoder converter re-export for legacy 1.x sushi convert
+shared-arch-seam src/main.zig:step5_census encoder converter re-export for legacy 1.x sushi convert
+shared-arch-seam src/model.zig:dsv41 ModelConfig OwnConfig optional arch geometry slot (docs/engine-arch-seam.md)
+shared-arch-seam src/model.zig:hy4flash ModelConfig OwnConfig optional arch geometry slot (docs/engine-arch-seam.md)
+shared-arch-seam src/model.zig:step5 ModelConfig OwnConfig optional arch geometry slot (docs/engine-arch-seam.md)
+shared-arch-seam src/model.zig:glm5_vision legacy GLM-5.3 vision flag on ModelConfig (cut with legacy MLX in 2.0)
+shared-arch-seam src/model.zig:tpSlicePlan TP slice geometry reads dsv41 OwnConfig until TP arch seam lands
+shared-arch-seam src/model.zig:tpConfigDigest TP startup handshake digest reads dsv41 OwnConfig until TP arch seam lands
+shared-arch-seam src/model_parse.zig:parseConfig legacy GLM-5.3 vision parse flag and Qwen4 config field error
+shared-arch-seam src/layer_weights.zig:bindLinears generic comptime reflection over Linear shadow fields (field.name ++ "_w"/"_s"/"_b")
+shared-arch-seam src/layer_weights.zig:appendStructArrays generic comptime reflection over Linear shadow fields (field.name ++ "_w")
+shared-arch-seam src/layer_weights.zig:add generic comptime reflection over Linear shadow fields (field.name ++ "_w")
+shared-arch-seam src/expert_stream.zig:stageBankOn legacy Dsv41StqLayerNotGrouped error variant queued for neutral error rename
+shared-arch-seam src/request_media.zig:glm5 test-only Processors helper struct field (only used by testOnly fn processors)
+shared-arch-seam src/request_media.zig:dsv41 test-only Processors helper struct field (only used by testOnly fn processors)
+shared-arch-seam src/request_media.zig:step5 test-only Processors helper struct field (only used by testOnly fn processors)
+shared-arch-seam src/trunk.zig:scanAffinePrefillProfile INT8 NAX affine prefill scan reads qwen4 mixer/mtp state
+shared-arch-seam src/kld.zig:loadModel offline KLD tool applies --ngram-bf16-dir to qwen4 checkpoints
+shared-arch-seam src/metrics.zig:renderPrometheus Prometheus gauge help string describes the qwen4 n-gram page-cache warm
+shared-arch-seam src/metal_def.zig:NAX_HEADER shared NAX Metal helper symbols (dsv41_nax_*) queued for neutral geometry rename
+shared-arch-seam src/hc_kernels.zig:HC_HEADER shared hyper-connection Metal header (dsv41_hc_*) queued for neutral geometry rename
+shared-arch-seam src/hc_kernels.zig:HC_MIX_SOURCE shared hyper-connection Metal source (dsv41_hc_*) queued for neutral geometry rename
+shared-arch-seam src/hc_kernels.zig:HC_MIX_NAX_SOURCE shared hyper-connection Metal source (dsv41_hc_*) queued for neutral geometry rename
+shared-arch-seam src/hc_kernels.zig:HC_STAGE_TAIL shared hyper-connection Metal source (dsv41_hc_*) queued for neutral geometry rename
+shared-arch-seam src/hc_kernels.zig:HC_STAGE_SOURCE shared hyper-connection Metal source (dsv41_hc_*) queued for neutral geometry rename
+shared-arch-seam src/hc_kernels.zig:HC_STAGE_X_SOURCE shared hyper-connection Metal source (dsv41_hc_*) queued for neutral geometry rename
+shared-arch-seam src/hc_kernels.zig:HC_STAGE_Z_SOURCE shared hyper-connection Metal source (dsv41_hc_*) queued for neutral geometry rename
+shared-arch-seam src/hc_kernels.zig:hc_mix_def shared hyper-connection Metal kernel def (dsv41_hc_*) queued for neutral geometry rename
+shared-arch-seam src/hc_kernels.zig:hc_mix_nax_def shared hyper-connection Metal kernel def (dsv41_hc_*) queued for neutral geometry rename
+shared-arch-seam src/hc_kernels.zig:hc_stage_def shared hyper-connection Metal kernel def (dsv41_hc_*) queued for neutral geometry rename
+shared-arch-seam src/hc_kernels.zig:hc_stage_x_def shared hyper-connection Metal kernel def (dsv41_hc_*) queued for neutral geometry rename
+shared-arch-seam src/hc_kernels.zig:hc_stage_z_def shared hyper-connection Metal kernel def (dsv41_hc_*) queued for neutral geometry rename
+shared-arch-seam src/hc_kernels.zig:hc_split_def shared hyper-connection Metal kernel def (dsv41_hc_*) queued for neutral geometry rename
+shared-arch-seam src/hc_kernels.zig:hc_norm_def shared hyper-connection Metal kernel def (dsv41_hc_*) queued for neutral geometry rename
+shared-arch-seam src/hc_kernels.zig:hc_expand_def shared hyper-connection Metal kernel def (dsv41_hc_*) queued for neutral geometry rename
+shared-arch-seam src/sparse_select.zig:TOPK_SOURCE shared sparse-selection Metal source (dsv41_topk*) queued for neutral geometry rename
+shared-arch-seam src/sparse_select.zig:TOPK_CHUNK_SOURCE shared sparse-selection Metal source (dsv41_topk*) queued for neutral geometry rename
+shared-arch-seam src/sparse_select.zig:TOPK_BELOW_SOURCE shared sparse-selection Metal source (dsv41_topk*) queued for neutral geometry rename
+shared-arch-seam src/sparse_select.zig:TOPK_MERGE_SOURCE shared sparse-selection Metal source (dsv41_topk*) queued for neutral geometry rename
+shared-arch-seam src/sparse_select.zig:TOPK_HEADER shared sparse-selection Metal header (dsv41_topk*) queued for neutral geometry rename
+shared-arch-seam src/sparse_select.zig:topk_def shared sparse-selection Metal kernel def (dsv41_topk*) queued for neutral geometry rename
+shared-arch-seam src/sparse_select.zig:topk_below_def shared sparse-selection Metal kernel def (dsv41_topk*) queued for neutral geometry rename
+shared-arch-seam src/sparse_select.zig:topk_chunk_def shared sparse-selection Metal kernel def (dsv41_topk*) queued for neutral geometry rename
+shared-arch-seam src/sparse_select.zig:topk_merge_def shared sparse-selection Metal kernel def (dsv41_topk*) queued for neutral geometry rename
+shared-arch-seam src/sparse_select.zig:idx_score_def shared sparse-selection Metal kernel def (dsv41_index_*) queued for neutral geometry rename
+shared-arch-seam src/sparse_select.zig:idx_tile_def shared sparse-selection Metal kernel def (dsv41_index_*) queued for neutral geometry rename
+shared-arch-seam src/sparse_select.zig:IDX_TILE_NAX_SOURCE shared sparse-selection Metal source (dsv41_index_*) queued for neutral geometry rename
+shared-arch-seam src/sparse_select.zig:idx_tile_nax_def shared sparse-selection Metal kernel def (dsv41_index_*) queued for neutral geometry rename
+shared-arch-seam src/tensor/metallib_shared.zig:static_specs shared metallib catalog kernel names (dsv41_hc_*/dsv41_topk*/dsv41_index_*) queued for neutral geometry rename
