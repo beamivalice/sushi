@@ -981,6 +981,49 @@ fn readAs32(alloc: std.mem.Allocator, s: mlx.mlx_stream, arr: mlx.mlx_array) ![]
     return alloc.dupe(f32, src[0..n]);
 }
 
+/// Casts and makes contiguous every array in `arrs`, evaluates all of them in a single GPU sync,
+/// and returns owned f32 slices in matching order.
+fn readAs32Batch(alloc: std.mem.Allocator, s: mlx.mlx_stream, arrs: []const mlx.mlx_array) ![][]f32 {
+    const cs = try alloc.alloc(mlx.mlx_array, arrs.len);
+    defer alloc.free(cs);
+    var made: usize = 0;
+    defer for (cs[0..made]) |c| {
+        _ = mlx.mlx_array_free(c);
+    };
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    for (arrs) |a| {
+        var f = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(f);
+        try mlx.check(mlx.mlx_astype(&f, a, .float32, s));
+        var c = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(c);
+        try mlx.check(mlx.mlx_contiguous(&c, f, false, s));
+        cs[made] = c;
+        made += 1;
+        try mlx.check(mlx.mlx_vector_array_append_value(vec, c));
+    }
+    try mlx.check(mlx.mlx_eval(vec));
+    const out = try alloc.alloc([]f32, arrs.len);
+    var duped: usize = 0;
+    errdefer {
+        for (out[0..duped]) |sl| alloc.free(sl);
+        alloc.free(out);
+    }
+    for (cs[0..made], 0..) |c, i| {
+        const n = mlx.mlx_array_size(c);
+        const src = mlx.mlx_array_data_float32(c) orelse return error.TestUnreadable;
+        out[i] = try alloc.dupe(f32, src[0..n]);
+        duped += 1;
+    }
+    return out;
+}
+
+fn freeF32Batch(alloc: std.mem.Allocator, slices: [][]f32) void {
+    for (slices) |sl| alloc.free(sl);
+    alloc.free(slices);
+}
+
 fn randomX(alloc: std.mem.Allocator, rnd: std.Random, m: usize, k: usize) ![]f32 {
     const x = try alloc.alloc(f32, m * k);
     for (x) |*v| v.* = bfToF32(bf16Rne((rnd.float(f32) - 0.5) * 8.0));
@@ -1118,24 +1161,6 @@ fn outlierX(alloc: std.mem.Allocator, rnd: std.Random, m: usize, k: usize) ![]f3
     return x;
 }
 
-/// Every output of `got` within bf16 output rounding plus an f32 sum's error of the fp64 sum
-/// over the dequant route's own weights, `bf16(code * scale)`, each relative to its summands.
-fn expectTileWithinBar(tw: *const TestWeight, dq: *const DequantRef, x: []const f32, m: usize, part: usize, got: []const f32) !void {
-    const rows = tw.split.partRows(part);
-    const f32_sum = @as(f64, @floatFromInt(tw.k + 2)) * std.math.pow(f64, 2, -24);
-    for (0..tw.n) |row| {
-        const d = tw.destOf(row);
-        if (d.part != part) continue;
-        const w_row = dq.bf_f64_w[row * tw.k ..][0..tw.k];
-        for (0..m) |mi| {
-            const dt = dotTruthVec(x[mi * tw.k ..][0..tw.k], w_row);
-            const g: f64 = got[mi * rows + d.row];
-            try testing.expect(std.math.isFinite(g));
-            try testing.expect(@abs(g - dt.truth) <= std.math.pow(f64, 2, -8) * @abs(dt.truth) + f32_sum * dt.summands);
-        }
-    }
-}
-
 fn naxForTest() bool {
     return mlx.streamIsGpu(mlx.gpuStream()) and nax_gate.verifyQmmNaxAvailable();
 }
@@ -1163,25 +1188,67 @@ test "fp8 block serving tile stays within bf16 rounding plus an f32 sum over the
             defer tw.deinit(alloc);
             var dq = try DequantRef.init(alloc, &tw);
             defer dq.deinit(alloc);
+            var max_m: usize = 0;
+            for (ms) |m| max_m = @max(max_m, m);
+            const x_full = try outlierX(alloc, rnd, max_m, tw.k);
+            defer alloc.free(x_full);
+            const xb_full = try uploadX(s, x_full, max_m, tw.k, .bfloat16);
+            defer _ = mlx.mlx_array_free(xb_full);
+
+            const n_parts = split.outputs();
+            var outs_buf: [12]mlx.mlx_array = undefined;
+            var n_outs: usize = 0;
+            defer for (outs_buf[0..n_outs]) |a| {
+                _ = mlx.mlx_array_free(a);
+            };
             // A partial tile, one full row block, and three blocks of seven tiles.
             for (ms) |m| {
-                const x = try outlierX(alloc, rnd, m, tw.k);
-                defer alloc.free(x);
-                const xb = try uploadX(s, x, m, tw.k, .bfloat16);
+                var xb = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(xb);
-                const slot = &kernels[@intFromEnum(Kind.tile)][@intFromBool(split.outputs() == 3)];
+                try mlx.check(mlx.mlx_slice(&xb, xb_full, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, @intCast(m), @intCast(tw.k) }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+                const slot = &kernels[@backingInt(Kind.tile)][@intFromBool(n_parts == 3)];
                 slot.engaged = false;
                 var out: [3]mlx.mlx_array = .{ .{}, .{}, .{} };
                 try projectServing(s, xb, tw.w, tw.sc, split, &out);
-                defer for (out[0..split.outputs()]) |a| {
-                    _ = mlx.mlx_array_free(a);
-                };
                 try testing.expect(slot.engaged);
-                for (0..split.outputs()) |p| {
+                for (0..n_parts) |p| {
                     try testing.expectEqualSlices(c_int, &[_]c_int{ 1, @intCast(m), @intCast(split.partRows(p)) }, mlx.getShape(out[p]));
-                    const got = try readAs32(alloc, s, out[p]);
-                    defer alloc.free(got);
-                    try expectTileWithinBar(&tw, &dq, x, m, p, got);
+                    outs_buf[n_outs] = out[p];
+                    n_outs += 1;
+                }
+            }
+            const gots = try readAs32Batch(alloc, s, outs_buf[0..n_outs]);
+            defer freeF32Batch(alloc, gots);
+
+            // Compute fp64 truth once for max_m rows (prefix-shared across all ms) and check every (m, part, row, mi).
+            const TruthCell = struct { truth: f64, summands: f64 };
+            const truth_tbl = try alloc.alloc(TruthCell, tw.n * max_m);
+            defer alloc.free(truth_tbl);
+            for (0..tw.n) |row| {
+                const w_row = dq.bf_f64_w[row * tw.k ..][0..tw.k];
+                for (0..max_m) |mi| {
+                    const dt = dotTruthVec(x_full[mi * tw.k ..][0..tw.k], w_row);
+                    truth_tbl[row * max_m + mi] = .{ .truth = dt.truth, .summands = dt.summands };
+                }
+            }
+            const f32_sum = @as(f64, @floatFromInt(tw.k + 2)) * std.math.pow(f64, 2, -24);
+            const bf_eps = std.math.pow(f64, 2, -8);
+            var idx: usize = 0;
+            for (ms) |m| {
+                for (0..n_parts) |p| {
+                    const rows = split.partRows(p);
+                    const got = gots[idx];
+                    idx += 1;
+                    for (0..tw.n) |row| {
+                        const d = tw.destOf(row);
+                        if (d.part != p) continue;
+                        for (0..m) |mi| {
+                            const dt = truth_tbl[row * max_m + mi];
+                            const g: f64 = got[mi * rows + d.row];
+                            try testing.expect(std.math.isFinite(g));
+                            try testing.expect(@abs(g - dt.truth) <= bf_eps * @abs(dt.truth) + f32_sum * dt.summands);
+                        }
+                    }
                 }
             }
         }
@@ -1206,37 +1273,55 @@ test "fp8 block serving builds at every width when the scales array is small eno
         &.{ 1, 9, 64, 129 },
         &.{ 8, 20, 100, 128 },
     };
+    const bar = std.math.pow(f64, 2, -7);
     for ([_]u32{ 128, 128 * 7, 128 * 8 }, row_ms) |rows, ms| {
         var tw = try TestWeight.init(alloc, rnd, RowSplit.dense(rows), 128);
         defer tw.deinit(alloc);
         var dq = try DequantRef.init(alloc, &tw);
         defer dq.deinit(alloc);
+        var max_m: usize = 0;
+        for (ms) |m| max_m = @max(max_m, m);
+        const x_full = try outlierX(alloc, rnd, max_m, tw.k);
+        defer alloc.free(x_full);
+        const xb_full = try uploadX(s, x_full, max_m, tw.k, .bfloat16);
+        defer _ = mlx.mlx_array_free(xb_full);
+
+        var outs_buf: [8]mlx.mlx_array = undefined;
+        var out_ms: [8]usize = undefined;
+        var out_check_bar: [8]bool = undefined;
+        var n_outs: usize = 0;
+        defer for (outs_buf[0..n_outs]) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
         for (ms) |m| {
-            const x = try outlierX(alloc, rnd, m, tw.k);
-            defer alloc.free(x);
-            const xb = try uploadX(s, x, m, tw.k, .bfloat16);
+            var xb = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(xb);
+            try mlx.check(mlx.mlx_slice(&xb, xb_full, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, @intCast(m), @intCast(tw.k) }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             fp8_int8_nax.block_override = false;
             var out: [3]mlx.mlx_array = .{ .{}, .{}, .{} };
             try projectServing(s, xb, tw.w, tw.sc, tw.split, &out);
-            defer _ = mlx.mlx_array_free(out[0]);
-            const got = try readAs32(alloc, s, out[0]);
-            defer alloc.free(got);
-            const st = errStats(&tw, &dq, x, m, 0, got);
-            // A bf16 weight rounding and a bf16 output rounding per term, whichever bf16 route the width takes.
-            try testing.expect(st.finite);
-            try testing.expect(st.max_rel_summands <= std.math.pow(f64, 2, -7));
+            outs_buf[n_outs] = out[0];
+            out_ms[n_outs] = m;
+            out_check_bar[n_outs] = true;
+            n_outs += 1;
 
             if (m > @as(usize, @intCast(tile_max_rows))) {
                 fp8_int8_nax.block_override = true;
                 var out_int8: [3]mlx.mlx_array = .{ .{}, .{}, .{} };
                 try projectServing(s, xb, tw.w, tw.sc, tw.split, &out_int8);
-                defer _ = mlx.mlx_array_free(out_int8[0]);
-                const got_int8 = try readAs32(alloc, s, out_int8[0]);
-                defer alloc.free(got_int8);
-                const st_int8 = errStats(&tw, &dq, x, m, 0, got_int8);
-                try testing.expect(st_int8.finite);
+                outs_buf[n_outs] = out_int8[0];
+                out_ms[n_outs] = m;
+                out_check_bar[n_outs] = false;
+                n_outs += 1;
             }
+        }
+        const gots = try readAs32Batch(alloc, s, outs_buf[0..n_outs]);
+        defer freeF32Batch(alloc, gots);
+        for (0..n_outs) |i| {
+            const st = errStats(&tw, &dq, x_full[0 .. out_ms[i] * tw.k], out_ms[i], 0, gots[i]);
+            // A bf16 weight rounding and a bf16 output rounding per term, whichever bf16 route the width takes.
+            try testing.expect(st.finite);
+            if (out_check_bar[i]) try testing.expect(st.max_rel_summands <= bar);
         }
     }
 }
@@ -1431,41 +1516,57 @@ test "fp8 block QKV folds the value scale into V as the composed multiply rounds
     defer tw.deinit(alloc);
     var scaled_split = tw.split;
     scaled_split.v_scale = 0.707;
+    const raw = mlx.mlx_array_new_float(0.707);
+    defer _ = mlx.mlx_array_free(raw);
+    const x_full = try randomX(alloc, rnd, 24, tw.k);
+    defer alloc.free(x_full);
+
+    // Enqueue all (m, dt) pairs and evaluate all 90 outputs in one GPU sync.
+    var pairs_buf: [5 * 3 * 6]mlx.mlx_array = undefined;
+    var n_arrs: usize = 0;
+    defer for (pairs_buf[0..n_arrs]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
     // The direct GEMV, the staged GEMV and the dequant route.
-    for ([_]usize{ 1, 3, 8, 16, 24 }) |m| {
-        for ([_]mlx.mlx_dtype{ .bfloat16, .float16, .float32 }) |dt| {
-            const x = try randomX(alloc, rnd, m, tw.k);
-            defer alloc.free(x);
-            const xa = try uploadX(s, x, m, tw.k, dt);
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float16, .float32 }) |dt| {
+        const xa_full = try uploadX(s, x_full, 24, tw.k, dt);
+        defer _ = mlx.mlx_array_free(xa_full);
+        for ([_]usize{ 1, 3, 8, 16, 24 }) |m| {
+            var xa = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(xa);
+            try mlx.check(mlx.mlx_slice(&xa, xa_full, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, @intCast(m), @intCast(tw.k) }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             var plain: [3]mlx.mlx_array = .{ .{}, .{}, .{} };
             try project(s, xa, tw.w, tw.sc, tw.split, &plain);
-            defer for (plain) |a| {
-                _ = mlx.mlx_array_free(a);
-            };
             var folded: [3]mlx.mlx_array = .{ .{}, .{}, .{} };
-            try project(s, xa, tw.w, tw.sc, scaled_split, &folded);
-            defer for (folded) |a| {
+            errdefer for (plain) |a| {
                 _ = mlx.mlx_array_free(a);
             };
-            const raw = mlx.mlx_array_new_float(0.707);
-            defer _ = mlx.mlx_array_free(raw);
+            try project(s, xa, tw.w, tw.sc, scaled_split, &folded);
+            errdefer for (folded) |a| {
+                _ = mlx.mlx_array_free(a);
+            };
             var scalar = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(scalar);
             try mlx.check(mlx.mlx_astype(&scalar, raw, mlx.mlx_array_dtype(plain[2]), s));
             var composed = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(composed);
+            errdefer _ = mlx.mlx_array_free(composed);
             try mlx.check(mlx.mlx_multiply(&composed, plain[2], scalar, s));
             try testing.expectEqual(mlx.mlx_array_dtype(plain[2]), mlx.mlx_array_dtype(folded[2]));
-            const refs = [_]mlx.mlx_array{ plain[0], plain[1], composed };
-            for (refs, folded) |want_arr, got_arr| {
-                const want = try readAs32(alloc, s, want_arr);
-                defer alloc.free(want);
-                const got = try readAs32(alloc, s, got_arr);
-                defer alloc.free(got);
-                try testing.expectEqualSlices(f32, want, got);
-            }
+            _ = mlx.mlx_array_free(plain[2]);
+            pairs_buf[n_arrs] = plain[0];
+            pairs_buf[n_arrs + 1] = folded[0];
+            pairs_buf[n_arrs + 2] = plain[1];
+            pairs_buf[n_arrs + 3] = folded[1];
+            pairs_buf[n_arrs + 4] = composed;
+            pairs_buf[n_arrs + 5] = folded[2];
+            n_arrs += 6;
         }
+    }
+    const vals = try readAs32Batch(alloc, s, pairs_buf[0..n_arrs]);
+    defer freeF32Batch(alloc, vals);
+    var i: usize = 0;
+    while (i < n_arrs) : (i += 2) {
+        try testing.expectEqualSlices(f32, vals[i], vals[i + 1]);
     }
 }
 
@@ -1524,6 +1625,12 @@ test "fp8 block direct GEMV keeps each row's one-row arithmetic up to 8 rows at 
         .{ .split = RowSplit.dense(16384), .k = 4096 },
         .{ .split = RowSplit.dense(4096), .k = 16384 },
     };
+    const row_sets = [_][]const usize{
+        &.{ 2, 3, 5, 8 },
+        &.{ 2, 4, 8 },
+        &.{ 2, 6, 8 },
+        &.{ 2, 7, 8 },
+    };
     for (shapes, 0..) |shape, si| {
         const tw = try gpuRandomFp8(s, shape.split, shape.k, 0xD1EC7 + si);
         defer _ = mlx.mlx_array_free(tw.w);
@@ -1531,44 +1638,60 @@ test "fp8 block direct GEMV keeps each row's one-row arithmetic up to 8 rows at 
         var prng = std.Random.DefaultPrng.init(0x8F0 + si);
         const x = try randomX(alloc, prng.random(), 8, @intCast(shape.k));
         defer alloc.free(x);
-        const k: usize = @intCast(shape.k);
-        var ones: [8][3][]f32 = undefined;
+        const x_full = try uploadX(s, x, 8, @intCast(shape.k), .bfloat16);
+        defer _ = mlx.mlx_array_free(x_full);
+
+        const n_parts = shape.split.outputs();
+        var ones_arr: [8][3]mlx.mlx_array = undefined;
         var ones_made: usize = 0;
         defer for (0..ones_made) |r| {
-            for (0..shape.split.outputs()) |p| alloc.free(ones[r][p]);
+            for (0..n_parts) |p| _ = mlx.mlx_array_free(ones_arr[r][p]);
         };
+        const eval_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(eval_vec);
+
         for (0..8) |r| {
-            const x1 = try uploadX(s, x[r * k .. (r + 1) * k], 1, k, .bfloat16);
+            var x1 = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(x1);
+            try mlx.check(mlx.mlx_slice(&x1, x_full, &[_]c_int{ 0, @intCast(r), 0 }, 3, &[_]c_int{ 1, @intCast(r + 1), shape.k }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             var one: [3]mlx.mlx_array = .{ .{}, .{}, .{} };
             try project(s, x1, tw.w, tw.sc, shape.split, &one);
-            defer for (one[0..shape.split.outputs()]) |a| {
-                _ = mlx.mlx_array_free(a);
-            };
-            for (0..shape.split.outputs()) |p| ones[r][p] = try readAs32(alloc, s, one[p]);
+            for (0..n_parts) |p| {
+                ones_arr[r][p] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_contiguous(&ones_arr[r][p], one[p], false, s));
+                _ = mlx.mlx_array_free(one[p]);
+                try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, ones_arr[r][p]));
+            }
             ones_made += 1;
         }
-        const row_sets = [_][]const usize{
-            &.{ 2, 3, 5, 8 },
-            &.{ 2, 4, 8 },
-            &.{ 2, 6, 8 },
-            &.{ 2, 7, 8 },
+        var wides_arr: [4][3]mlx.mlx_array = undefined;
+        var wides_made: usize = 0;
+        defer for (0..wides_made) |wi| {
+            for (0..n_parts) |p| _ = mlx.mlx_array_free(wides_arr[wi][p]);
         };
-        for (row_sets[si]) |rows| {
-            const xb = try uploadX(s, x[0 .. rows * k], rows, k, .bfloat16);
+        for (row_sets[si], 0..) |rows, wi| {
+            var xb = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(xb);
+            try mlx.check(mlx.mlx_slice(&xb, x_full, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, @intCast(rows), shape.k }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             try testing.expectEqual(Kind.gemv, gemvKey(.bfloat16, @intCast(rows), shape.k, shape.split).kind);
             var wide: [3]mlx.mlx_array = .{ .{}, .{}, .{} };
             try project(s, xb, tw.w, tw.sc, shape.split, &wide);
-            defer for (wide[0..shape.split.outputs()]) |a| {
-                _ = mlx.mlx_array_free(a);
-            };
-            for (0..shape.split.outputs()) |p| {
+            for (0..n_parts) |p| {
+                wides_arr[wi][p] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_contiguous(&wides_arr[wi][p], wide[p], false, s));
+                _ = mlx.mlx_array_free(wide[p]);
+                try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, wides_arr[wi][p]));
+            }
+            wides_made += 1;
+        }
+        try mlx.check(mlx.mlx_eval(eval_vec));
+        for (row_sets[si], 0..) |rows, wi| {
+            for (0..n_parts) |p| {
                 const n = shape.split.partRows(p);
-                const got = try readAs32(alloc, s, wide[p]);
-                defer alloc.free(got);
+                const got = (mlx.mlx_array_data_bfloat16(wides_arr[wi][p]) orelse return error.TestUnreadable)[0 .. rows * n];
                 for (0..rows) |r| {
-                    try testing.expectEqualSlices(f32, ones[r][p], got[r * n .. (r + 1) * n]);
+                    const want = (mlx.mlx_array_data_bfloat16(ones_arr[r][p]) orelse return error.TestUnreadable)[0..n];
+                    try testing.expectEqualSlices(u16, want, got[r * n .. (r + 1) * n]);
                 }
             }
         }

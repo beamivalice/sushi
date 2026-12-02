@@ -1141,11 +1141,16 @@ test "an attention call MLX answers with its op chain gives MLX's bytes on the e
         const zero = mlx.mlx_array_new_float(0);
         defer _ = mlx.mlx_array_free(zero);
         try mlx.check(mlx.mlx_greater_equal(&keep, add32, zero, cpu));
-        for ([_]A{ q, k, v, add, keep }) |x| try mlx.check(mlx.mlx_array_eval(x));
-        try expectSame(Build.of("", false), &.{ q, k, v });
-        try expectSame(Build.of("causal", false), &.{ q, k, v });
-        try expectSame(Build.of("array", true), &.{ q, k, v, add });
-        try expectSame(Build.of("array", true), &.{ q, k, v, keep });
+        const in_vec = mlx.mlx_vector_array_new_data(&.{ q, k, v, add, keep }, 5);
+        defer _ = mlx.mlx_vector_array_free(in_vec);
+        try mlx.check(mlx.mlx_eval(in_vec));
+        var batch = try SameBatch.init();
+        defer batch.deinit(t_std.allocator);
+        try batch.add(t_std.allocator, "sdpa none", Build.of("", false), &.{ q, k, v });
+        try batch.add(t_std.allocator, "sdpa causal", Build.of("causal", false), &.{ q, k, v });
+        try batch.add(t_std.allocator, "sdpa add", Build.of("array", true), &.{ q, k, v, add });
+        try batch.add(t_std.allocator, "sdpa keep", Build.of("array", true), &.{ q, k, v, keep });
+        try batch.flush(false);
     }
 }
 
@@ -5371,6 +5376,98 @@ test "the penalties on the engine's stream give MLX's bytes: one row, verify row
     try expectSame(Chain.block(.{ .repeat = 1.3, .presence = 0.5, .frequency = 0.25 }), &.{ logits, counts, ids });
 }
 
+/// Batches multiple `expectSame` / `expectNamed` checks into two bulk `mlx_eval` calls (one MLX, one Cooler)
+/// while keeping identical isOurs, dtype, shape, and byte-exact assertions.
+const SameBatch = struct {
+    const Entry = struct {
+        label: [128]u8 = undefined,
+        label_len: usize = 0,
+        mlx_out: A = .{},
+        eng_out: A = .{},
+    };
+
+    entries: std.ArrayList(Entry) = .empty,
+    gpu: S = .{},
+    was_route: bool = false,
+
+    fn init() !SameBatch {
+        try mlx.requireGpu();
+        const was = route.enabled;
+        route.enabled = true;
+        return .{ .gpu = mlx.gpuStream(), .was_route = was };
+    }
+
+    fn deinit(self: *SameBatch, alloc: std.mem.Allocator) void {
+        for (self.entries.items) |e| {
+            if (e.mlx_out.ctx != null) _ = mlx.mlx_array_free(e.mlx_out);
+            if (e.eng_out.ctx != null) _ = mlx.mlx_array_free(e.eng_out);
+        }
+        self.entries.deinit(alloc);
+        if (self.gpu.ctx != null) _ = mlx.mlx_stream_free(self.gpu);
+        route.enabled = self.was_route;
+    }
+
+    fn add(self: *SameBatch, alloc: std.mem.Allocator, label: []const u8, comptime build: anytype, inputs: []const A) !void {
+        var e: Entry = .{};
+        const n = @min(label.len, e.label.len);
+        @memcpy(e.label[0..n], label[0..n]);
+        e.label_len = n;
+        errdefer {
+            if (e.mlx_out.ctx != null) _ = mlx.mlx_array_free(e.mlx_out);
+            if (e.eng_out.ctx != null) _ = mlx.mlx_array_free(e.eng_out);
+        }
+        const m_built = try build(self.gpu, inputs);
+        defer _ = mlx.mlx_array_free(m_built);
+        try mlx.check(mlx.mlx_contiguous(&e.mlx_out, m_built, false, self.gpu));
+        const e_built = try build(core.stream(), inputs);
+        defer _ = mlx.mlx_array_free(e_built);
+        try mlx.check(mlx.mlx_contiguous(&e.eng_out, e_built, false, core.stream()));
+        try self.entries.append(alloc, e);
+    }
+
+    fn flush(self: *SameBatch, record_named: bool) !void {
+        if (self.entries.items.len == 0) return;
+        defer {
+            for (self.entries.items) |*e| {
+                if (e.mlx_out.ctx != null) _ = mlx.mlx_array_free(e.mlx_out);
+                if (e.eng_out.ctx != null) _ = mlx.mlx_array_free(e.eng_out);
+                e.mlx_out = .{};
+                e.eng_out = .{};
+            }
+            self.entries.clearRetainingCapacity();
+        }
+        const m_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(m_vec);
+        const e_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(e_vec);
+        for (self.entries.items) |e| {
+            try mlx.check(mlx.mlx_vector_array_append_value(m_vec, e.mlx_out));
+            try mlx.check(mlx.mlx_vector_array_append_value(e_vec, e.eng_out));
+        }
+        try mlx.check(mlx.mlx_eval(m_vec));
+        try mlx.check(mlx.mlx_eval(e_vec));
+        for (self.entries.items) |e| {
+            const check: ?anyerror = blk: {
+                t_std.expect(!core.isOurs(e.mlx_out)) catch |err| break :blk err;
+                t_std.expect(core.isOurs(e.eng_out)) catch |err| break :blk err;
+                t_std.expectEqual(mlx.mlx_array_dtype(e.mlx_out), mlx.mlx_array_dtype(e.eng_out)) catch |err| break :blk err;
+                t_std.expectEqualSlices(c_int, mlx.getShape(e.mlx_out), mlx.getShape(e.eng_out)) catch |err| break :blk err;
+                const nb = mlx.mlx_array_size(e.mlx_out) * mlx.mlx_array_itemsize(e.mlx_out);
+                if (nb > 0) {
+                    t_std.expectEqualSlices(u8, mlx.mlx_array_data_uint8(e.mlx_out).?[0..nb], mlx.mlx_array_data_uint8(e.eng_out).?[0..nb]) catch |err| break :blk err;
+                }
+                break :blk null;
+            };
+            if (check) |err| {
+                if (!record_named) return err;
+                var said: [256]u8 = undefined;
+                std.debug.print("{s}: {s} {s}\n", .{ e.label[0..e.label_len], @errorName(err), mlx.takeError(&said) orelse "" });
+                named_failures += 1;
+            }
+        }
+    }
+};
+
 /// `expectSame` for a table of cases: a failing one is named on stderr and counted, so one run shows them all.
 var named_failures: usize = 0;
 fn expectNamed(name: []const u8, comptime build: anytype, inputs: []const A) !void {
@@ -5567,9 +5664,9 @@ test "engine binary ops, a concatenate and a where of two dtypes take MLX's prom
         }
     };
     const full_pairs = [_][2]usize{
-        .{ 0, 1 }, .{ 0, 5 }, .{ 0, 9 }, .{ 1, 4 },
-        .{ 2, 4 }, .{ 3, 6 }, .{ 3, 8 }, .{ 4, 7 },
-        .{ 5, 2 }, .{ 6, 9 }, .{ 7, 10 }, .{ 8, 9 },
+        .{ 0, 1 },  .{ 0, 5 },  .{ 0, 9 },  .{ 1, 4 },
+        .{ 2, 4 },  .{ 3, 6 },  .{ 3, 8 },  .{ 4, 7 },
+        .{ 5, 2 },  .{ 6, 9 },  .{ 7, 10 }, .{ 8, 9 },
         .{ 8, 10 }, .{ 9, 10 }, .{ 10, 0 }, .{ 9, 1 },
     };
     for (dtypes, 0..) |da, i| for (dtypes, 0..) |db, j| {
@@ -6859,6 +6956,12 @@ test "engine affine products give MLX's bytes in bits 2, 4 and 8, groups 32 and 
     defer a.free(ids);
     const picks = try expertIds(6, 8, false);
     defer a.free(picks);
+    const six = hostArray(u32, picks, &.{ 1, 6 }, .uint32);
+    defer _ = mlx.mlx_array_free(six);
+    const sorted = hostArray(u32, ids, &.{64}, .uint32);
+    defer _ = mlx.mlx_array_free(sorted);
+    var batch = try SameBatch.init();
+    defer batch.deinit(a);
     inline for (.{ 2, 4, 8 }) |bits| inline for (.{ 32, 128 }) |group| {
         for ([_]mlx.mlx_dtype{ .float16, .bfloat16 }) |dt| {
             var name: [96]u8 = undefined;
@@ -6866,13 +6969,14 @@ test "engine affine products give MLX's bytes in bits 2, 4 and 8, groups 32 and 
             // alignment, and a tiled 40-row unbatched product.
             for ([_][2]usize{ .{ 1024, 1000 }, .{ 4352, 2560 } }) |kn| {
                 const lim = try quantized.vectorLimitHere(kn[0], kn[1]);
+                const wt = try AffineWeight.make(1, kn[1], kn[0], bits, group, dt);
+                defer wt.free();
                 for ([_]usize{ 1, 2, lim - 1, lim, lim + 7 }) |m| {
                     const x = try floatArray(m * kn[0], &.{ @intCast(m), @intCast(kn[0]) }, 4, -2, dt);
                     defer _ = mlx.mlx_array_free(x);
-                    const wt = try AffineWeight.make(1, kn[1], kn[0], bits, group, dt);
-                    defer wt.free();
-                    try expectNamed(std.fmt.bufPrint(&name, "b{d} g{d} {s} {d}x{d}x{d}", .{ bits, group, @tagName(dt), m, kn[0], kn[1] }) catch "case", affineProduct(group, bits).product, &.{ x, wt.w, wt.scales, wt.biases });
+                    try batch.add(a, std.fmt.bufPrint(&name, "b{d} g{d} {s} {d}x{d}x{d}", .{ bits, group, @tagName(dt), m, kn[0], kn[1] }) catch "case", affineProduct(group, bits).product, &.{ x, wt.w, wt.scales, wt.biases });
                 }
+                try batch.flush(true);
             }
             for ([_][4]usize{ .{ 1, 1, 128, 256 }, .{ 1, 1, 640, 500 }, .{ 1, 40, 384, 96 } }) |c| {
                 const b, const m, const k, const n = c;
@@ -6881,21 +6985,18 @@ test "engine affine products give MLX's bytes in bits 2, 4 and 8, groups 32 and 
                 defer _ = mlx.mlx_array_free(x);
                 const wt = try AffineWeight.make(b, n, k, bits, group, dt);
                 defer wt.free();
-                try expectNamed(std.fmt.bufPrint(&name, "b{d} g{d} {s} batch {d} {d}x{d}x{d}", .{ bits, group, @tagName(dt), b, m, k, n }) catch "case", affineProduct(group, bits).product, &.{ x, wt.w, wt.scales, wt.biases });
+                try batch.add(a, std.fmt.bufPrint(&name, "b{d} g{d} {s} batch {d} {d}x{d}x{d}", .{ bits, group, @tagName(dt), b, m, k, n }) catch "case", affineProduct(group, bits).product, &.{ x, wt.w, wt.scales, wt.biases });
             }
             // Gathered: a decode row over six picks and the sorted rows of a wide chunk.
             const wt = try AffineWeight.make(8, 256, 384, bits, group, dt);
             defer wt.free();
             const one = try floatArray(384, &.{ 1, 1, 1, 384 }, 4, -2, dt);
             defer _ = mlx.mlx_array_free(one);
-            const six = hostArray(u32, picks, &.{ 1, 6 }, .uint32);
-            defer _ = mlx.mlx_array_free(six);
-            try expectNamed(std.fmt.bufPrint(&name, "gather b{d} g{d} {s} decode", .{ bits, group, @tagName(dt) }) catch "case", affineGather(group, bits, false).product, &.{ one, wt.w, wt.scales, wt.biases, six });
+            try batch.add(a, std.fmt.bufPrint(&name, "gather b{d} g{d} {s} decode", .{ bits, group, @tagName(dt) }) catch "case", affineGather(group, bits, false).product, &.{ one, wt.w, wt.scales, wt.biases, six });
             const rows = try floatArray(64 * 384, &.{ 64, 1, 384 }, 4, -2, dt);
             defer _ = mlx.mlx_array_free(rows);
-            const sorted = hostArray(u32, ids, &.{64}, .uint32);
-            defer _ = mlx.mlx_array_free(sorted);
-            try expectNamed(std.fmt.bufPrint(&name, "gather b{d} g{d} {s} sorted", .{ bits, group, @tagName(dt) }) catch "case", affineGather(group, bits, true).product, &.{ rows, wt.w, wt.scales, wt.biases, sorted });
+            try batch.add(a, std.fmt.bufPrint(&name, "gather b{d} g{d} {s} sorted", .{ bits, group, @tagName(dt) }) catch "case", affineGather(group, bits, true).product, &.{ rows, wt.w, wt.scales, wt.biases, sorted });
+            try batch.flush(true);
         }
     };
     try t_std.expectEqual(@as(usize, 0), named_failures);
@@ -7294,8 +7395,41 @@ test "engine affine FC full matrix matches MLX (bf16, bits 2..8, groups 32/64/12
 test "engine affine FC SIMD non-NAX kernels (qmm_t and gather_qmm_rhs) match f32 reference across all dtypes, bits, groups, and alignments" {
     try mlx.requireGpu();
     const testing = std.testing;
+    const metal = @import("../metal.zig");
     const matmul = @import("matmul.zig");
+    const manifest = @import("../pipeline_manifest.zig");
+    const pipeline_cache = @import("pipeline_cache.zig");
     const non_nax: matmul.Gpu = .{ .class = .d, .gen = 15, .nax = false, .tf32 = false };
+
+    // Pre-specialize all SIMD affine FC PSOs in parallel across CPU cores so cold Metal shards do not serialize 216 compiles.
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        var recipes: std.ArrayList(manifest.Recipe) = .empty;
+        for ([_][]const u8{ "float16_t", "bfloat16_t" }) |ct| {
+            for ([_]i32{ 32, 64, 128 }) |gs| for ([_]i32{ 2, 3, 4, 5, 6, 8 }) |bits| {
+                const gb = try aa.dupe(metal.IntConstant, &.{
+                    .{ .index = stock.affine_fc_group, .value = gs },
+                    .{ .index = stock.affine_fc_bits, .value = bits },
+                });
+                try recipes.append(aa, .{ .kind = .stock_flags, .function = try std.fmt.allocPrint(aa, "affine_quantize_fc_{s}", .{ct}), .key = try std.fmt.allocPrint(aa, "affine_quantize_{s}_gs_{d}_b_{d}", .{ ct, gs, bits }), .ints = gb });
+                try recipes.append(aa, .{ .kind = .stock_flags, .function = try std.fmt.allocPrint(aa, "affine_dequantize_fc_{s}", .{ct}), .key = try std.fmt.allocPrint(aa, "affine_dequantize_{s}_gs_{d}_b_{d}", .{ ct, gs, bits }), .ints = gb });
+                for ([_]bool{ false, true }) |al| {
+                    const fl = try aa.dupe(metal.Flag, &.{.{ .index = stock.affine_fc_aligned, .value = al }});
+                    try recipes.append(aa, .{ .kind = .stock_flags, .function = try std.fmt.allocPrint(aa, "affine_qmm_t_fc_{s}", .{ct}), .key = try std.fmt.allocPrint(aa, "affine_qmm_t_{s}_gs_{d}_b_{d}_alN_{s}", .{ ct, gs, bits, if (al) "true" else "false" }), .flags = fl, .ints = gb });
+                    const fl_g = try aa.dupe(metal.Flag, &.{
+                        .{ .index = stock.affine_fc_align_n, .value = al },
+                        .{ .index = stock.affine_fc_align_k, .value = true },
+                    });
+                    try recipes.append(aa, .{ .kind = .stock_flags, .function = try std.fmt.allocPrint(aa, "affine_gather_qmm_rhs_fc_nt_{s}_bm_16_bn_32_bk_32_wm_1_wn_2", .{ct}), .key = try std.fmt.allocPrint(aa, "affine_gather_qmm_rhs_nt_{s}_gs_{d}_b_{d}_bm_16_bn_32_bk_32_wm_1_wn_2_align_N_{c}_align_K_t", .{ ct, gs, bits, @as(u8, if (al) 't' else 'n') }), .flags = fl_g, .ints = gb });
+                }
+            };
+        }
+        const n_workers: usize = @min(std.Thread.getCpuCount() catch 8, 16);
+        const report = pipeline_cache.finish(try pipeline_cache.start(recipes.items, n_workers));
+        try testing.expectEqual(@as(usize, 0), report.failed);
+    }
 
     const k: usize = 128;
     const m_qmm: usize = 64;
@@ -7410,107 +7544,123 @@ test "engine affine FC edge cases: qmv_quad D=128 sequential associativity, extr
     named_failures = 0;
     var name: [128]u8 = undefined;
 
-    // (a) qmv_quad D=128 sequential f32 summation order (under -fno-fast-math, splitting 0..15 + 16..31
-    //     deviates from MLX's sequential left-to-right loop when lane 0 carries 4096.0 + 16 * 2^-14 and
-    //     lane 1 cancels -4096.0) AND unaligned N in {1, 3, 5, 7, 17, 63, 65}.
     {
-        var x_assoc: [128]f32 = @splat(0.0);
-        x_assoc[0] = 4096.0;
-        for (16..32) |i| x_assoc[i] = 1.0 / 16384.0; // 2^-14: exact normal f16 & bf16, 4*2^-14 = half-ULP of 4096.0f
-        x_assoc[32] = -4096.0;
-        const x_assoc_f32 = hostArray(f32, &x_assoc, &.{ 1, 128 }, .float32);
-        defer _ = mlx.mlx_array_free(x_assoc_f32);
+        var batch = try SameBatch.init();
+        defer batch.deinit(a);
+        // (a) qmv_quad D=128 sequential f32 summation order (under -fno-fast-math, splitting 0..15 + 16..31
+        //     deviates from MLX's sequential left-to-right loop when lane 0 carries 4096.0 + 16 * 2^-14 and
+        //     lane 1 cancels -4096.0) AND unaligned N in {1, 3, 5, 7, 17, 63, 65}.
+        {
+            var x_assoc: [128]f32 = @splat(0.0);
+            x_assoc[0] = 4096.0;
+            for (16..32) |i| x_assoc[i] = 1.0 / 16384.0; // 2^-14: exact normal f16 & bf16, 4*2^-14 = half-ULP of 4096.0f
+            x_assoc[32] = -4096.0;
+            const x_assoc_f32 = hostArray(f32, &x_assoc, &.{ 1, 128 }, .float32);
+            defer _ = mlx.mlx_array_free(x_assoc_f32);
 
+            for ([_]mlx.mlx_dtype{ .float16, .bfloat16 }) |dt| {
+                const x_dt = try castByMlx(x_assoc_f32, dt);
+                defer _ = mlx.mlx_array_free(x_dt);
+                inline for (.{ 32, 64, 128 }) |group| {
+                    const n_quad: usize = 7;
+                    const ng = n_quad * (128 / group);
+                    const zeros_f = try a.alloc(f32, ng);
+                    defer a.free(zeros_f);
+                    @memset(zeros_f, 0.0);
+                    const ones_f = try a.alloc(f32, ng);
+                    defer a.free(ones_f);
+                    @memset(ones_f, 1.0);
+                    const z_f32 = hostArray(f32, zeros_f, &.{ @intCast(n_quad), @intCast(128 / group) }, .float32);
+                    defer _ = mlx.mlx_array_free(z_f32);
+                    const o_f32 = hostArray(f32, ones_f, &.{ @intCast(n_quad), @intCast(128 / group) }, .float32);
+                    defer _ = mlx.mlx_array_free(o_f32);
+                    const z_dt = try castByMlx(z_f32, dt);
+                    defer _ = mlx.mlx_array_free(z_dt);
+                    const o_dt = try castByMlx(o_f32, dt);
+                    defer _ = mlx.mlx_array_free(o_dt);
+
+                    inline for (.{ 2, 4, 8 }) |bits| {
+                        // Test both bias-sum cancellation (scales=0, biases=1) and qdot-accum cancellation (scales=1, biases=0, q=1).
+                        const w_words = n_quad * 128 * bits / 32;
+                        const w_ones = try a.alloc(u32, w_words);
+                        defer a.free(w_ones);
+                        const code_word: u32 = switch (bits) {
+                            2 => 0x5555_5555,
+                            4 => 0x1111_1111,
+                            8 => 0x0101_0101,
+                            else => unreachable,
+                        };
+                        @memset(w_ones, code_word);
+                        const w_arr = hostArray(u32, w_ones, &.{ @intCast(n_quad), @intCast(128 * bits / 32) }, .uint32);
+                        defer _ = mlx.mlx_array_free(w_arr);
+
+                        try batch.add(a, std.fmt.bufPrint(&name, "qmv_quad128_sum_assoc {s} g{d} b{d}", .{ @tagName(dt), group, bits }) catch "case", affineProduct(group, bits).product, &.{ x_dt, w_arr, z_dt, o_dt });
+                        try batch.add(a, std.fmt.bufPrint(&name, "qmv_quad128_acc_assoc {s} g{d} b{d}", .{ @tagName(dt), group, bits }) catch "case", affineProduct(group, bits).product, &.{ x_dt, w_arr, o_dt, z_dt });
+                    }
+                }
+                try batch.flush(true);
+            }
+        }
+
+        // (b) Extreme unaligned N in {1, 3, 5, 7, 17, 63, 65} and odd M in {1, 2, 3, 5, 17, 31, 33, 63, 65}
+        //     + K=32 sub-block qmv in 3/5/6-bit.
+        const odd_ms = [_]usize{ 1, 2, 3, 5, 17, 31, 33, 63, 65 };
         for ([_]mlx.mlx_dtype{ .float16, .bfloat16 }) |dt| {
-            const x_dt = try castByMlx(x_assoc_f32, dt);
-            defer _ = mlx.mlx_array_free(x_dt);
-            inline for (.{ 32, 64, 128 }) |group| inline for (.{ 2, 4, 8 }) |bits| {
-                // Test both bias-sum cancellation (scales=0, biases=1) and qdot-accum cancellation (scales=1, biases=0, q=1).
-                const n_quad: usize = 7;
-                const w_words = n_quad * 128 * bits / 32;
-                const w_ones = try a.alloc(u32, w_words);
-                defer a.free(w_ones);
-                const code_word: u32 = switch (bits) {
-                    2 => 0x5555_5555,
-                    4 => 0x1111_1111,
-                    8 => 0x0101_0101,
-                    else => unreachable,
-                };
-                @memset(w_ones, code_word);
-                const w_arr = hostArray(u32, w_ones, &.{ @intCast(n_quad), @intCast(128 * bits / 32) }, .uint32);
-                defer _ = mlx.mlx_array_free(w_arr);
+            const x1_128 = try floatArray(128, &.{ 1, 128 }, 4, -2, dt);
+            defer _ = mlx.mlx_array_free(x1_128);
+            const x1_64 = try floatArray(64, &.{ 1, 64 }, 4, -2, dt);
+            defer _ = mlx.mlx_array_free(x1_64);
+            const x1_32 = try floatArray(32, &.{ 1, 32 }, 4, -2, dt);
+            defer _ = mlx.mlx_array_free(x1_32);
 
-                const ng = n_quad * (128 / group);
-                const zeros_f = try a.alloc(f32, ng);
-                defer a.free(zeros_f);
-                @memset(zeros_f, 0.0);
-                const ones_f = try a.alloc(f32, ng);
-                defer a.free(ones_f);
-                @memset(ones_f, 1.0);
-                const z_f32 = hostArray(f32, zeros_f, &.{ @intCast(n_quad), @intCast(128 / group) }, .float32);
-                defer _ = mlx.mlx_array_free(z_f32);
-                const o_f32 = hostArray(f32, ones_f, &.{ @intCast(n_quad), @intCast(128 / group) }, .float32);
-                defer _ = mlx.mlx_array_free(o_f32);
-                const z_dt = try castByMlx(z_f32, dt);
-                defer _ = mlx.mlx_array_free(z_dt);
-                const o_dt = try castByMlx(o_f32, dt);
-                defer _ = mlx.mlx_array_free(o_dt);
-
-                try expectNamed(std.fmt.bufPrint(&name, "qmv_quad128_sum_assoc {s} g{d} b{d}", .{ @tagName(dt), group, bits }) catch "case", affineProduct(group, bits).product, &.{ x_dt, w_arr, z_dt, o_dt });
-                try expectNamed(std.fmt.bufPrint(&name, "qmv_quad128_acc_assoc {s} g{d} b{d}", .{ @tagName(dt), group, bits }) catch "case", affineProduct(group, bits).product, &.{ x_dt, w_arr, o_dt, z_dt });
-            };
-        }
-    }
-
-    // (b) Extreme unaligned N in {1, 3, 5, 7, 17, 63, 65} and odd M in {1, 2, 3, 5, 17, 31, 33, 63, 65}
-    //     + K=32 sub-block qmv in 3/5/6-bit.
-    for ([_]mlx.mlx_dtype{ .float16, .bfloat16 }) |dt| {
-        const x1_128 = try floatArray(128, &.{ 1, 128 }, 4, -2, dt);
-        defer _ = mlx.mlx_array_free(x1_128);
-        const x1_64 = try floatArray(64, &.{ 1, 64 }, 4, -2, dt);
-        defer _ = mlx.mlx_array_free(x1_64);
-        const x1_32 = try floatArray(32, &.{ 1, 32 }, 4, -2, dt);
-        defer _ = mlx.mlx_array_free(x1_32);
-
-        // Unaligned N across qmv_quad (D=64/128) and qmv_slow (K=32, 3/5/6-bit).
-        for ([_]usize{ 1, 3, 5, 7, 17, 63, 65 }) |n_odd| {
-            inline for (.{ 2, 4, 8 }) |bits| {
-                const wt128 = try AffineWeight.make(1, n_odd, 128, bits, 64, dt);
-                defer wt128.free();
-                try expectNamed(std.fmt.bufPrint(&name, "qmv_quad128_odd {s} b{d} n{d}", .{ @tagName(dt), bits, n_odd }) catch "case", affineProduct(64, bits).product, &.{ x1_128, wt128.w, wt128.scales, wt128.biases });
-                const wt64 = try AffineWeight.make(1, n_odd, 64, bits, 32, dt);
-                defer wt64.free();
-                try expectNamed(std.fmt.bufPrint(&name, "qmv_quad64_odd {s} b{d} n{d}", .{ @tagName(dt), bits, n_odd }) catch "case", affineProduct(32, bits).product, &.{ x1_64, wt64.w, wt64.scales, wt64.biases });
-            }
-            inline for (.{ 3, 5, 6 }) |bits| {
-                const wt32 = try AffineWeight.make(1, n_odd, 32, bits, 32, dt);
-                defer wt32.free();
-                try expectNamed(std.fmt.bufPrint(&name, "qmv_k32_odd {s} b{d} n{d}", .{ @tagName(dt), bits, n_odd }) catch "case", affineProduct(32, bits).product, &.{ x1_32, wt32.w, wt32.scales, wt32.biases });
-            }
-        }
-
-        // Odd M in {1, 2, 3, 5, 17, 31, 33, 63, 65} with odd N in {1, 7, 63, 65} across qmv / qmv_wide / splitk / qmm_t{_nax}.
-        for ([_]usize{ 1, 7, 63, 65 }) |n_odd| {
-            inline for (.{ 3, 4, 5, 6 }) |bits| {
-                const wt = try AffineWeight.make(1, n_odd, 128, bits, 64, dt);
-                defer wt.free();
-                for ([_]usize{ 1, 2, 3, 5, 17, 31, 33, 63, 65 }) |m_odd| {
-                    const xm = try floatArray(m_odd * 128, &.{ @intCast(m_odd), 128 }, 4, -2, dt);
-                    defer _ = mlx.mlx_array_free(xm);
-                    try expectNamed(std.fmt.bufPrint(&name, "odd_mn {s} b{d} m{d} n{d}", .{ @tagName(dt), bits, m_odd, n_odd }) catch "case", affineProduct(64, bits).product, &.{ xm, wt.w, wt.scales, wt.biases });
+            // Unaligned N across qmv_quad (D=64/128) and qmv_slow (K=32, 3/5/6-bit).
+            for ([_]usize{ 1, 3, 5, 7, 17, 63, 65 }) |n_odd| {
+                inline for (.{ 2, 4, 8 }) |bits| {
+                    const wt128 = try AffineWeight.make(1, n_odd, 128, bits, 64, dt);
+                    defer wt128.free();
+                    try batch.add(a, std.fmt.bufPrint(&name, "qmv_quad128_odd {s} b{d} n{d}", .{ @tagName(dt), bits, n_odd }) catch "case", affineProduct(64, bits).product, &.{ x1_128, wt128.w, wt128.scales, wt128.biases });
+                    const wt64 = try AffineWeight.make(1, n_odd, 64, bits, 32, dt);
+                    defer wt64.free();
+                    try batch.add(a, std.fmt.bufPrint(&name, "qmv_quad64_odd {s} b{d} n{d}", .{ @tagName(dt), bits, n_odd }) catch "case", affineProduct(32, bits).product, &.{ x1_64, wt64.w, wt64.scales, wt64.biases });
+                }
+                inline for (.{ 3, 5, 6 }) |bits| {
+                    const wt32 = try AffineWeight.make(1, n_odd, 32, bits, 32, dt);
+                    defer wt32.free();
+                    try batch.add(a, std.fmt.bufPrint(&name, "qmv_k32_odd {s} b{d} n{d}", .{ @tagName(dt), bits, n_odd }) catch "case", affineProduct(32, bits).product, &.{ x1_32, wt32.w, wt32.scales, wt32.biases });
                 }
             }
+            try batch.flush(true);
+
+            var xms: [odd_ms.len]A = undefined;
+            var xms_made: usize = 0;
+            defer for (xms[0..xms_made]) |xm| {
+                _ = mlx.mlx_array_free(xm);
+            };
+            for (odd_ms, 0..) |m_odd, mi| {
+                xms[mi] = try floatArray(m_odd * 128, &.{ @intCast(m_odd), 128 }, 4, -2, dt);
+                xms_made += 1;
+            }
+            // Odd M in {1, 2, 3, 5, 17, 31, 33, 63, 65} with odd N in {1, 7, 63, 65} across qmv / qmv_wide / splitk / qmm_t{_nax}.
+            for ([_]usize{ 1, 7, 63, 65 }) |n_odd| {
+                inline for (.{ 3, 4, 5, 6 }) |bits| {
+                    const wt = try AffineWeight.make(1, n_odd, 128, bits, 64, dt);
+                    defer wt.free();
+                    for (odd_ms, 0..) |m_odd, mi| {
+                        try batch.add(a, std.fmt.bufPrint(&name, "odd_mn {s} b{d} m{d} n{d}", .{ @tagName(dt), bits, m_odd, n_odd }) catch "case", affineProduct(64, bits).product, &.{ xms[mi], wt.w, wt.scales, wt.biases });
+                    }
+                }
+                try batch.flush(true);
+            }
+            // Also verify 4-way split-K (group=32, k=128, m=33, n=65, bits=6) bit-for-bit against MLX.
+            {
+                const wt = try AffineWeight.make(1, 65, 128, 6, 32, dt);
+                defer wt.free();
+                try batch.add(a, std.fmt.bufPrint(&name, "splitk_g32_b6 {s} m33 n65", .{@tagName(dt)}) catch "case", affineProduct(32, 6).product, &.{ xms[6], wt.w, wt.scales, wt.biases });
+                try batch.flush(true);
+            }
         }
-        // Also verify 4-way split-K (group=32, k=128, m=33, n=65, bits=6) bit-for-bit against MLX.
-        {
-            const wt = try AffineWeight.make(1, 65, 128, 6, 32, dt);
-            defer wt.free();
-            const xm = try floatArray(33 * 128, &.{ 33, 128 }, 4, -2, dt);
-            defer _ = mlx.mlx_array_free(xm);
-            try expectNamed(std.fmt.bufPrint(&name, "splitk_g32_b6 {s} m33 n65", .{@tagName(dt)}) catch "case", affineProduct(32, 6).product, &.{ xm, wt.w, wt.scales, wt.biases });
-        }
+        try t_std.expectEqual(@as(usize, 0), named_failures);
     }
-    try t_std.expectEqual(@as(usize, 0), named_failures);
 
     // (c) K=32 (!align_K, K_it=0, k_remain=32) gather_qmm_rhs{_nax} with odd N in {1, 7, 63, 65} across all
     //     bits {2, 3, 4, 5, 6, 8} on both native (NAX) and forced SIMD GPUs, verified against exact f32 reference
@@ -8300,7 +8450,12 @@ test "algebraic oracle: cancellation and K-permutation prove f32 accumulation an
         defer scope.end();
 
         for ([_]mlx.mlx_dtype{ .float16, .bfloat16 }) |dt| {
-            var baseline_bits: [M * N]u16 = undefined;
+            var outs: [3]A = .{ .{}, .{}, .{} };
+            defer for (outs) |o| {
+                if (o.ctx != null) _ = mlx.mlx_array_free(o);
+            };
+            const eval_vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(eval_vec);
             for (0..3) |perm_id| {
                 var a_bits: [M * K]u16 = undefined;
                 var b_bits: [K * N]u16 = undefined;
@@ -8321,13 +8476,14 @@ test "algebraic oracle: cancellation and K-permutation prove f32 accumulation an
                 var prod: A = .{};
                 defer _ = mlx.mlx_array_free(prod);
                 try mlx.check(mlx.mlx_matmul(&prod, a, b, s));
-                var out: A = .{};
-                defer _ = mlx.mlx_array_free(out);
-                try mlx.check(mlx.mlx_contiguous(&out, prod, false, s));
-                try mlx.check(mlx.mlx_array_eval(out));
-                try t_std.expect(core.isOurs(out));
-
-                const raw_bytes = mlx.mlx_array_data_uint8(out).?[0 .. M * N * 2];
+                try mlx.check(mlx.mlx_contiguous(&outs[perm_id], prod, false, s));
+                try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, outs[perm_id]));
+            }
+            try mlx.check(mlx.mlx_eval(eval_vec));
+            var baseline_bits: [M * N]u16 = undefined;
+            for (0..3) |perm_id| {
+                try t_std.expect(core.isOurs(outs[perm_id]));
+                const raw_bytes = mlx.mlx_array_data_uint8(outs[perm_id]).?[0 .. M * N * 2];
                 const got_bits: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, raw_bytes));
                 for (0..M * N) |i| {
                     try t_std.expectEqual(@as(f32, @floatFromInt(ref[i])), decodeFloatBits(dt, got_bits[i]));
