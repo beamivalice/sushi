@@ -732,7 +732,7 @@ const test_domains = [_]TestDomain{
         .steps = &.{
             .{ .name = "test-deepseek-generate", .group = "test-deepseek-generate", .files = &.{"dsv41/dsv41_generate_test"}, .run_gib = 3, .weight = 75 },
             .{ .name = "test-deepseek-generate-kld", .group = "test-deepseek-generate", .files = &.{"dsv41/kld_capture"}, .run_gib = 3, .weight = 45 },
-            .{ .name = "test-deepseek-core-model", .group = "test-deepseek-core", .files = &.{ "dsv41/dsv41_model_test", "dsv41/dsv41_kernels", "dsv41/dsv41_vision" }, .run_gib = 6, .weight = 55 },
+            .{ .name = "test-deepseek-core-model", .group = "test-deepseek-core", .files = &.{ "dsv41/dsv41_model_test", "dsv41/dsv41_kernels", "dsv41/dsv41_vision" }, .run_gib = 9, .weight = 55 },
             .{ .name = "test-deepseek-core", .group = "test-deepseek-core", .rest = true, .run_gib = 6, .weight = 55 },
             .{ .name = "test-deepseek-stream", .files = &.{"dsv41/dsv41_stream"}, .run_gib = 3, .weight = 15 },
         },

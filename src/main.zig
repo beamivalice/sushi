@@ -35,6 +35,12 @@ const metrics_history = @import("metrics_history.zig");
 const version_mod = @import("version.zig");
 const update_mod = @import("update.zig");
 
+// Keep frame-pointer unwinding active under `-Dstrip=true` (aarch64-macos ABI preserves x29 with zero DWARF)
+// so kernel profiling and pool/fault caller diagnostics work in stripped ReleaseFast binaries.
+pub const std_options: std.Options = .{
+    .allow_stack_tracing = true,
+};
+
 pub const VERSION: []const u8 = version_mod.current;
 pub const removedFlagRefusal = cli_flags.removedFlagRefusal;
 
