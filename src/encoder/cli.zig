@@ -16,6 +16,7 @@ const step5 = @import("step5.zig");
 const hessians = @import("hessians.zig");
 const trunk = @import("trunk.zig");
 const trunk_stq = @import("trunk_stq.zig");
+const stq_tensor = @import("stq_tensor.zig");
 const vision_affine = @import("vision_affine.zig");
 
 pub const version = "sushi-encoder-1";
@@ -42,9 +43,12 @@ pub const ArgError = error{
     Pair1DrafterRateUnsupported,
     CalibWindowsMissing,
     CalibSourceConflict,
+    MissingIn,
+    MissingStq,
+    StqModeConflict,
 };
 
-pub const Subcommand = enum { exl3, vision_affine8 };
+pub const Subcommand = enum { exl3, vision_affine8, stq };
 
 pub const Options = struct {
     help: bool = false,
@@ -93,6 +97,12 @@ pub const Options = struct {
     pin_pass: u32 = encode.default_pin_pass,
     layer_cooldown: u32 = 0,
     cpu_threads: ?u32 = null,
+    /// `sushi convert stq` options; include/exclude globs live in the fixed buffers below.
+    stq: stq_tensor.Options = .{},
+    stq_include_buf: [16][]const u8 = undefined,
+    stq_include_len: usize = 0,
+    stq_exclude_buf: [16][]const u8 = undefined,
+    stq_exclude_len: usize = 0,
 };
 
 pub const Target = enum { none, compensated };
@@ -141,6 +151,9 @@ pub const max_batch: u32 = 64;
 pub const USAGE =
     \\usage:
     \\  sushi convert exl3 --model <dir> --out <dir> [options]
+    \\  sushi convert stq --in <file|dir> --out <file|dir> [options]
+    \\  sushi convert stq --dequantize --in <stq> --out <file|dir> [--dtype bf16|f16|f32]
+    \\  sushi convert stq --verify --in <src> --stq <stq>
     \\  sushi convert vision-affine8 --model <pack> --out <dir>
     \\
     \\  Converts a Qwen3.8-Flash-Next, MiMo-V2.6-Flash or GLM-5.3-Flash source
@@ -258,6 +271,29 @@ pub const USAGE =
     \\  pack; --out a new folder on the same volume: the pack's other files are
     \\  cloned. The pack itself is not changed.
     \\
+    \\stq:
+    \\  Architecture-agnostic STQ quantizer, dequantizer, and verifier for any
+    \\  .safetensors file or sharded directory. 2D/3D floating tensors matching
+    \\  the filter are padded to multiples of 128 and quantized on Metal GPU;
+    \\  all other tensors pass through untouched.
+    \\  --in <file|dir>         source .safetensors file or directory
+    \\  --out <file|dir>        output .safetensors file or directory
+    \\  --stq <file|dir>        with --verify, the STQ file or directory to check
+    \\  --k <K>                 bits per weight, 1.5 to 8 in 0.125 steps (default 4)
+    \\  --codebook <name>       spec1 (default), pair1, std1, mcg, mul1 (stq-/exl3- prefix accepted)
+    \\  --codebook-table <name> table name (default: spec1-w15, pair1-w16-v1, or std1)
+    \\  --window <12..16>       trellis window (default 15; 16 for pair1)
+    \\  --tile-order <order>    pair-major (default, 16 KiB aligned .trellis_pm) or pack (.trellis)
+    \\  --pin-pass <16..128>    search pin-pass width (default 64)
+    \\  --hessians <file>       optional .safetensors of [in,in] Grams for LDLQ (default: fast H=I)
+    \\  --include <glob>        only quantize matching tensor names (repeatable, up to 16)
+    \\  --exclude <glob>        skip matching tensor names (repeatable, up to 16)
+    \\  --min-numel <n>         minimum tensor elements to quantize (default 16384)
+    \\  --no-transpose          treat 2D/3D tensors as [in,out] instead of PyTorch [out,in]
+    \\  --seed <n>              Hadamard sign seed (default 0)
+    \\  --dequantize            reconstruct STQ tensors back to --dtype (bf16|f16|f32)
+    \\  --verify                measure per-tensor and weighted NMSE of --stq against --in
+    \\
 ;
 
 /// The CLI spelling of a codebook is `<family>-<name>`: `exl3-` for the scalar codebooks, `stq-` for the table ones; the
@@ -358,10 +394,166 @@ fn parseVisionArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     return o;
 }
 
+/// `stq`: architecture-agnostic tensor STQ quantize, dequantize, and verify.
+fn parseStqArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
+    var o = Options{ .subcommand = .stq };
+    var cb: format.Codebook = .spec1;
+    var table: ?*const codebook_tables.Table = null;
+    var win: format.Window = .w15;
+    var win_given = false;
+    var n: u32 = 64;
+    var deq = false;
+    var ver = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .{ .help = true, .subcommand = .stq };
+        if (std.mem.eql(u8, a, "--dequantize")) {
+            deq = true;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--verify")) {
+            ver = true;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--no-transpose")) {
+            o.stq.transpose = false;
+            continue;
+        }
+        if (i + 1 >= args.len) {
+            if (diag) |d| d.flag = a;
+            return error.MissingFlagValue;
+        }
+        i += 1;
+        const v = args[i];
+        if (std.mem.eql(u8, a, "--in")) {
+            o.stq.in_path = v;
+        } else if (std.mem.eql(u8, a, "--out")) {
+            o.stq.out_path = v;
+        } else if (std.mem.eql(u8, a, "--stq")) {
+            o.stq.stq_path = v;
+        } else if (std.mem.eql(u8, a, "--hessians")) {
+            o.stq.hessians_path = v;
+        } else if (std.mem.eql(u8, a, "--k")) {
+            n = parseExpertsN(v) orelse {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            };
+        } else if (std.mem.eql(u8, a, "--codebook")) {
+            cb = parseCodec(v) orelse format.Codebook.fromName(v) orelse {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            };
+        } else if (std.mem.eql(u8, a, "--codebook-table")) {
+            table = parseTable(v) orelse {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            };
+        } else if (std.mem.eql(u8, a, "--window")) {
+            const w = std.fmt.parseInt(i64, v, 10) catch {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            };
+            if (w < 12 or w > 16) {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            }
+            win = format.Window.fromBits(w) orelse {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            };
+            win_given = true;
+        } else if (std.mem.eql(u8, a, "--tile-order")) {
+            if (std.mem.eql(u8, v, "pair-major") or std.mem.eql(u8, v, "pair_major")) {
+                o.stq.tile_order = .pair_major;
+            } else if (std.mem.eql(u8, v, "pack")) {
+                o.stq.tile_order = .pack;
+            } else {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            }
+        } else if (std.mem.eql(u8, a, "--pin-pass")) {
+            const pp = std.fmt.parseInt(u32, v, 10) catch {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            };
+            if (!encode.validPinPass(pp)) {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            }
+            o.stq.pin_pass = pp;
+        } else if (std.mem.eql(u8, a, "--min-numel")) {
+            o.stq.min_numel = std.fmt.parseInt(usize, v, 10) catch {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            };
+        } else if (std.mem.eql(u8, a, "--seed")) {
+            o.stq.seed = std.fmt.parseInt(u64, v, 10) catch {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            };
+        } else if (std.mem.eql(u8, a, "--dtype")) {
+            o.stq.out_dtype = std.meta.stringToEnum(stq_tensor.OutDtype, v) orelse {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            };
+        } else if (std.mem.eql(u8, a, "--include")) {
+            if (o.stq_include_len >= o.stq_include_buf.len) {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            }
+            o.stq_include_buf[o.stq_include_len] = v;
+            o.stq_include_len += 1;
+        } else if (std.mem.eql(u8, a, "--exclude")) {
+            if (o.stq_exclude_len >= o.stq_exclude_buf.len) {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            }
+            o.stq_exclude_buf[o.stq_exclude_len] = v;
+            o.stq_exclude_len += 1;
+        } else {
+            if (diag) |d| d.flag = a;
+            return error.UnknownFlag;
+        }
+    }
+
+    if (deq and ver) return error.StqModeConflict;
+    o.stq.mode = if (deq) .dequantize else if (ver) .verify else .quantize;
+    if (o.stq.in_path.len == 0) return error.MissingIn;
+    if (o.stq.mode == .verify) {
+        if (o.stq.stq_path.len == 0) return error.MissingStq;
+    } else {
+        if (o.stq.out_path.len == 0) return error.MissingOut;
+    }
+
+    if (o.stq.mode == .quantize) {
+        if (cb == .pair1) {
+            if (win_given and win != .w16) return error.Pair1WindowNot16;
+            win = .w16;
+            if (format.pair1Pair(.{ .n = n }) == null) return error.Pair1RateUnsupported;
+            if (table == null) table = codebook_tables.lookup("pair1-w16-v1");
+        } else if (cb == .spec1) {
+            if (table == null) table = codebook_tables.lookup(if (win == .w16 and n <= 64) "spec1-w16" else "spec1-w15");
+        } else if (cb == .std1) {
+            if (table == null) table = codebook_tables.lookup("std1");
+        }
+        if (table) |tb| {
+            if (tb.codebook != cb) return error.CodebookTableMismatch;
+        } else if (encode.needsTable(cb)) return error.CodebookTableMismatch;
+
+        o.stq.rate = .{ .n = n };
+        o.stq.dec = .{ .codebook = cb, .window = win, .table = if (table) |tb| codebook_tables.index(tb) else null };
+        if (!encode.searchable(o.stq.dec, o.stq.rate)) return error.BadFlagValue;
+    }
+    return o;
+}
+
 pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     if (args.len == 0) return error.MissingSubcommand;
     if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) return .{ .help = true };
     if (std.mem.eql(u8, args[0], "vision-affine8")) return parseVisionArgs(args[1..], diag);
+    if (std.mem.eql(u8, args[0], "stq")) return parseStqArgs(args[1..], diag);
     if (!std.mem.eql(u8, args[0], "exl3")) return error.UnknownSubcommand;
     var o = Options{};
     var i: usize = 1;
@@ -582,12 +774,15 @@ fn missingFile(io: std.Io, cwd: std.Io.Dir, opts: Options) ?MissingFile {
 fn argMessage(err: ArgError) []const u8 {
     return switch (err) {
         error.MissingSubcommand => "a subcommand is required: `sushi convert exl3 ...`",
-        error.UnknownSubcommand => "unknown subcommand: `exl3` or `vision-affine8` (see `sushi convert --help`)",
+        error.UnknownSubcommand => "unknown subcommand: `exl3`, `stq`, or `vision-affine8` (see `sushi convert --help`)",
         error.UnknownFlag => "unrecognized flag",
         error.MissingFlagValue => "the flag is missing its value",
         error.BadFlagValue => "the flag has a value it cannot take",
         error.MissingModel => "--model <source checkpoint folder> is required",
-        error.MissingOut => "--out <new pack folder> is required",
+        error.MissingOut => "--out <output path> is required",
+        error.MissingIn => "--in <source .safetensors file or folder> is required",
+        error.MissingStq => "--stq <STQ .safetensors file or folder> is required with --verify",
+        error.StqModeConflict => "--dequantize and --verify cannot be used together",
         error.CalibFileMissing => "the calibration file does not exist",
         error.RatePlanFileMissing => "the --rate-plan file does not exist",
         error.TargetNoneWithBoundaries => "--target-boundaries needs a --target other than none",
@@ -615,6 +810,7 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
         return;
     }
     if (opts.subcommand == .vision_affine8) return convertVisionAffine(allocator, io, opts);
+    if (opts.subcommand == .stq) return convertStq(allocator, io, opts);
     const cwd = std.Io.Dir.cwd();
     if (missingFile(io, cwd, opts)) |missing| {
         printOut("sushi convert: {s}: {s}\n", .{ missing.path, argMessage(missing.err) });
@@ -835,6 +1031,34 @@ fn convertVisionAffine(allocator: std.mem.Allocator, io: std.Io, opts: Options) 
         return err;
     };
     printOut("wrote {s} into {s}: {d} matrices affine 8 at group {d}, {d} matrices kept BF16 ({d} bytes, named in vision_quant.bf16_kept), {d} tensors as stored in all, {d} -> {d} bytes; {d} shards rewritten without the tower, {d} files cloned\n", .{ vision_affine.vision_file, opts.out, s.quantized, s.group, s.kept, s.kept_bytes, s.stored, s.bytes_before, s.bytes_after, s.rewritten, s.cloned });
+}
+
+fn convertStq(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
+    var stq_opts = opts.stq;
+    stq_opts.include = opts.stq_include_buf[0..opts.stq_include_len];
+    stq_opts.exclude = opts.stq_exclude_buf[0..opts.stq_exclude_len];
+    stq_opts.version = version;
+    const rep = struct {
+        fn print(_: ?*anyopaque, line: []const u8) void {
+            printOut("  {s}\n", .{line});
+        }
+    }.print;
+    const s = stq_tensor.run(allocator, io, stq_opts, rep, null) catch |err| {
+        printOut("sushi convert stq: {s}\n", .{@errorName(err)});
+        return err;
+    };
+    const ratio = @as(f64, @floatFromInt(s.bytes_before)) / @as(f64, @floatFromInt(@max(s.bytes_after, 1)));
+    switch (stq_opts.mode) {
+        .quantize => printOut("stq quantize done: {d} shard(s), {d} quantized ({d} with Hessian, {d} fast H=I), {d} passthrough, {d} -> {d} bytes ({d:.2}x), tile_order={s}\n", .{
+            s.shards, s.quantized, s.hessian_used, s.quantized - s.hessian_used, s.passthrough, s.bytes_before, s.bytes_after, ratio, @tagName(stq_opts.tile_order),
+        }),
+        .dequantize => printOut("stq dequantize done: {d} shard(s), {d} reconstructed ({s}), {d} passthrough, {d} -> {d} bytes\n", .{
+            s.shards, s.quantized, @tagName(stq_opts.out_dtype), s.passthrough, s.bytes_before, s.bytes_after,
+        }),
+        .verify => printOut("stq verify done: {d} shard(s), {d} tensors, weighted_nmse={d:.6}, max_abs_err={d:.5}, {d} -> {d} bytes ({d:.2}x)\n", .{
+            s.shards, s.quantized, s.weighted_nmse, s.max_abs_err, s.bytes_before, s.bytes_after, ratio,
+        }),
+    }
 }
 
 fn convertHy4(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs: []const u8, plan: ?*const rate_plan.Plan) !void {
@@ -1298,6 +1522,40 @@ test "convert cli: vision-affine8 takes --model and --out, and no flag of exl3's
     try t.expectError(error.MissingModel, parseArgs(&.{ "vision-affine8", "--out", "o" }, null));
     try t.expectError(error.MissingFlagValue, parseArgs(&.{ "vision-affine8", "--model" }, null));
     try t.expect(std.mem.indexOf(u8, USAGE, "sushi convert vision-affine8 --model <pack> --out <dir>") != null);
+}
+
+test "convert cli: stq parses quantize, dequantize, verify, tile-order, and defaults" {
+    const t = std.testing;
+    const q = try expectParse(&.{ "stq", "--in", "w.safetensors", "--out", "w.stq.safetensors" });
+    try t.expectEqual(Subcommand.stq, q.subcommand);
+    try t.expectEqual(stq_tensor.Mode.quantize, q.stq.mode);
+    try t.expectEqual(format.Codebook.spec1, q.stq.dec.codebook);
+    try t.expectEqual(format.TileOrder.pair_major, q.stq.tile_order);
+    try t.expectEqual(@as(u32, 64), q.stq.rate.n);
+    try t.expectEqual(format.Window.w15, q.stq.dec.window);
+    try t.expect(q.stq.transpose);
+
+    const p1 = try expectParse(&.{ "stq", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "2", "--tile-order", "pack", "--no-transpose", "--include", "*.weight", "--exclude", "*norm*" });
+    try t.expectEqual(format.Codebook.pair1, p1.stq.dec.codebook);
+    try t.expectEqual(format.Window.w16, p1.stq.dec.window);
+    try t.expectEqual(format.TileOrder.pack, p1.stq.tile_order);
+    try t.expect(!p1.stq.transpose);
+    try t.expectEqual(@as(usize, 1), p1.stq_include_len);
+    try t.expectEqual(@as(usize, 1), p1.stq_exclude_len);
+
+    const dq = try expectParse(&.{ "stq", "--dequantize", "--in", "a", "--out", "b", "--dtype", "f16" });
+    try t.expectEqual(stq_tensor.Mode.dequantize, dq.stq.mode);
+    try t.expectEqual(stq_tensor.OutDtype.f16, dq.stq.out_dtype);
+
+    const ver = try expectParse(&.{ "stq", "--verify", "--in", "a", "--stq", "b" });
+    try t.expectEqual(stq_tensor.Mode.verify, ver.stq.mode);
+
+    try t.expectError(error.MissingIn, parseArgs(&.{ "stq", "--out", "b" }, null));
+    try t.expectError(error.MissingOut, parseArgs(&.{ "stq", "--in", "a" }, null));
+    try t.expectError(error.MissingStq, parseArgs(&.{ "stq", "--verify", "--in", "a" }, null));
+    try t.expectError(error.StqModeConflict, parseArgs(&.{ "stq", "--dequantize", "--verify", "--in", "a", "--out", "b", "--stq", "c" }, null));
+    try t.expectError(error.Pair1WindowNot16, parseArgs(&.{ "stq", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "2", "--window", "15" }, null));
+    try t.expectError(error.Pair1RateUnsupported, parseArgs(&.{ "stq", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "5" }, null));
 }
 
 test "convert cli: --drafter-experts-k outside PAIR1's grid is refused even when --expert-codebook is omitted" {

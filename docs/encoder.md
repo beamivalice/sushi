@@ -511,6 +511,15 @@ tower takes seconds of CPU. Tests: `hy4 vision affine8` (`HY4_STQ_TINY`) and `st
 
 Code sources are selected with exactly one of `--capture <calib dir>` (reading `calib/{mlp-in-LL.{bf16,f32},route-LL.u16,trunk-LL.safetensors,trunk-head.safetensors}` from `sushi kld capture --layer-major`, verifying the capture manifest's source hashes, enforcing `MLX_ENABLE_TF32=0` for expert Hessian recomputation, and using Step-5's post-SiLU clamped SwiGLU `limit = 7` for routed `down_proj` Hessians), `--identity-hessian`, or `--synthetic-codes`. `--resume` validates every existing shard's `pack_revision`, `tile_order`, and file size against `data_offsets` up front, refuses an empty or missing `--out` (`ResumeNothingToResume`), and resumes from the remaining shards (with `F_FULLFSYNC` before publish); `SUSHI_ENCODER_STEP5_LAYERS=<L,...>` encodes a layer subset for timing runs. Tests: `step5 convert` (`STEP5_BF16_TINY_STQ`) and `./tests/test_step5_pack_recipe.sh`.
 
+## Generic tensor quantization (`sushi convert stq`)
+
+`sushi convert stq` (`src/encoder/stq_tensor.zig`) quantizes, dequantizes, or verifies any `.safetensors` file or sharded directory with zero model-architecture assumptions:
+
+- **Modes:** default quantize (`--in`, `--out`), `--dequantize` (`--in`, `--out`, `--dtype bf16|f16|f32`), and `--verify` (`--in`, `--stq`, prints per-tensor and weighted NMSE + compression ratio).
+- **Layout:** writes **pair-major** (`.trellis_pm`, shape `[..., OT/2, IT, 2, n]`, 16 KiB page-aligned with `__sushi_pad__*` alignment entries and `"tile_order":"pair_major"` in `__metadata__`) by default, or `--tile-order pack` (`.trellis`, `[..., IT, OT, n]`). All non-quantized tensors pass through untouched.
+- **Arbitrary shapes & dtypes:** accepts `F32`, `F16`, and `BF16` 2D/3D tensors (`numel >= --min-numel`, default `16384`, filtered by `--include`/`--exclude` globs), transposes PyTorch `[out, in]` to `[in, out]` unless `--no-transpose`, and zero-pads dimensions to multiples of 128 (`orig_shape` and `transposed` are recorded in `__metadata__.stq_tensors` for exact un-padding on decode).
+- **Fast `H = I` vs calibrated LDLQ:** defaults to a fast GPU path with no `in x in` Hessian allocation or Cholesky (`regularize` -> `globalScaleBatch` -> `encodeTiles`), or runs full Cholesky/LDLQ (`prepareBatch`/`finishBatch`) for any 2D tensor whose `[in, in]` Gram is found in `--hessians <file.safetensors>`.
+
 ## Sources
 
 BF16 is read directly, FP8 e4m3 with 128x128 block scales through the `fp8_block` decode, and MXFP4 (e2m1 values with one
