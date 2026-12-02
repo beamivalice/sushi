@@ -1,0 +1,237 @@
+//! Subcommand dispatch and standalone info outputs (`--help`, `--version`, `--guest-manifest`)
+//! for `sushi` (`src/main.zig`).
+//!
+//! Rank 1 leaf in the CLI DAG (never imports `main.zig`, `cli_serve.zig`, or `cli_offline.zig`).
+const std = @import("std");
+const build_options = @import("build_options");
+const mlx = @import("mlx.zig");
+const trunk = @import("trunk.zig");
+const model_discovery = @import("model_discovery.zig");
+const streaming_budget = @import("streaming_budget.zig");
+const cli_mod = @import("cli.zig");
+const kld_mod = @import("kld.zig");
+const help = @import("help.zig");
+const flag_value = @import("flag_value.zig");
+const arch_flags = @import("arch/flags.zig");
+const bench_mod = @import("bench.zig");
+const memory_bill_mod = @import("memory_bill.zig");
+const encoder_cli = @import("sushi_encoder").cli;
+const launch_mod = @import("launch.zig");
+const log = @import("log.zig");
+const version_mod = @import("version.zig");
+const update_mod = @import("update.zig");
+const repack_mod = @import("repack.zig");
+
+pub fn printText(io: std.Io, text: []const u8) void {
+    var stdout_buf: [4096]u8 = undefined;
+    var stdout_w = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
+    stdout_w.interface.writeAll(text) catch {};
+    stdout_w.interface.flush() catch {};
+}
+
+pub fn printUsage(io: std.Io) void {
+    printText(io, help.text);
+}
+
+/// Report app + every embedded engine version WITHOUT booting the server
+/// (the macOS app spawns this and parses it — src/version.zig, Swift EngineVersions).
+/// MLX self-reports at runtime; mlx-c has no runtime API and rides build options.
+pub fn printVersion(io: std.Io, app_version: []const u8) void {
+    var mlx_ver = mlx.mlx_string_new();
+    defer _ = mlx.mlx_string_free(mlx_ver);
+    _ = mlx.mlx_version(&mlx_ver);
+    const info = version_mod.Info{
+        .app = app_version,
+        .mlx = std.mem.span(mlx.mlx_string_data(mlx_ver)),
+        .mlx_c = build_options.mlx_c_version,
+        .nax = trunk.naxStatus(),
+    };
+    var ver_buf: [512]u8 = undefined;
+    var ver_w = std.Io.File.stdout().writerStreaming(io, &ver_buf);
+    version_mod.writeReport(&ver_w.interface, info) catch {};
+    ver_w.interface.flush() catch {};
+}
+
+pub fn printGuestManifest(allocator: std.mem.Allocator, io: std.Io, app_version: []const u8) !void {
+    var mlx_ver = mlx.mlx_string_new();
+    defer _ = mlx.mlx_string_free(mlx_ver);
+    try mlx.check(mlx.mlx_version(&mlx_ver));
+    var out_buf: [1024]u8 = undefined;
+    var out_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
+    try version_mod.writeGuestManifest(&out_w.interface, allocator, .{
+        .version = app_version,
+        .commit = build_options.git_sha,
+        .mlx = std.mem.span(mlx.mlx_string_data(mlx_ver)),
+        .mlx_sha = build_options.mlx_sha,
+        .mlx_c_sha = build_options.mlx_c_version,
+        .min_macos = @import("builtin").os.version_range.semver.min,
+    });
+    try out_w.interface.flush();
+}
+
+/// False for the commands and flags that never touch MLX, so they do not wake Metal.
+pub fn commandUsesGpu(proc_args: std.process.Args) bool {
+    var it = std.process.Args.Iterator.init(proc_args);
+    _ = it.next();
+    var first = true;
+    while (it.next()) |a| {
+        if (first and (std.mem.eql(u8, a, "pull") or std.mem.eql(u8, a, "list") or std.mem.eql(u8, a, "launch") or
+            std.mem.eql(u8, a, "update") or std.mem.eql(u8, a, "repack") or std.mem.eql(u8, a, "memory-bill") or
+            arch_flags.commandSkipsGpu(a))) return false;
+        first = false;
+        if (std.mem.eql(u8, a, "--version") or std.mem.eql(u8, a, "--guest-manifest") or
+            std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return false;
+    }
+    return true;
+}
+
+/// State handed from `dispatchSubcommand` to launch-flag parsing when a subcommand falls through
+/// into serve/run/bench (`sushi run`, `sushi serve`, `sushi bench --model`, or bare flags).
+pub const DispatchState = struct {
+    args: []const []const u8,
+    arg_start: usize = 1,
+    run_model_dir: ?[]u8 = null,
+    use_default_models_root: bool = false,
+    bench_run: ?*bench_mod.InProcess = null,
+    repl_after_serve: bool = false,
+
+    pub fn deinit(self: *DispatchState, allocator: std.mem.Allocator) void {
+        if (self.bench_run) |r| r.finish();
+        if (self.run_model_dir) |d| allocator.free(d);
+        self.bench_run = null;
+        self.run_model_dir = null;
+    }
+};
+
+pub const DispatchResult = union(enum) {
+    done,
+    proceed: DispatchState,
+};
+
+/// Handles standalone subcommands (`pull`, `list`, `launch`, `kld`, `convert`, `repack`,
+/// `memory-bill`, `update`, arch commands, and subcommand `--help`) or prepares fallthrough state
+/// for `run`, `serve`, `bench --model`, and bare launch flags.
+pub fn dispatchSubcommand(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    initial_args: []const []const u8,
+) !DispatchResult {
+    var state: DispatchState = .{ .args = initial_args };
+    errdefer state.deinit(allocator);
+
+    if (initial_args.len < 2 or initial_args[1].len == 0 or initial_args[1][0] == '-') {
+        return .{ .proceed = state };
+    }
+
+    const cmd = initial_args[1];
+    const asks_help = initial_args.len > 2 and flag_value.isHelp(initial_args[2]);
+    if (asks_help and std.mem.eql(u8, cmd, "pull")) {
+        printText(io, help.pull_usage);
+        return .done;
+    } else if (asks_help and std.mem.eql(u8, cmd, "list")) {
+        printText(io, help.list_usage);
+        return .done;
+    } else if (asks_help and (std.mem.eql(u8, cmd, "run") or std.mem.eql(u8, cmd, "serve"))) {
+        printUsage(io);
+        return .done;
+    } else if (std.mem.eql(u8, cmd, "pull")) {
+        const pull_model = cli_mod.parsePullArgs(initial_args[2..]) catch |err| {
+            switch (err) {
+                error.MissingModel => log.err("usage: sushi pull <model>\n", .{}),
+                error.UnexpectedArgument => log.err("sushi pull: unexpected argument '{s}' (usage: sushi pull <model>)\n", .{initial_args[3]}),
+            }
+            std.process.exit(1);
+        };
+        try cli_mod.cmdPull(allocator, io, pull_model);
+        return .done;
+    } else if (std.mem.eql(u8, cmd, "list")) {
+        const list_opts = cli_mod.parseListArgs(initial_args[2..]) catch {
+            log.err("sushi list: unexpected argument (usage: sushi list [--hf-cache])\n", .{});
+            std.process.exit(1);
+        };
+        try cli_mod.cmdList(allocator, io, list_opts);
+        return .done;
+    } else if (std.mem.eql(u8, cmd, "run")) {
+        if (initial_args.len < 3) {
+            log.err("usage: sushi run <model> [options]\n", .{});
+            std.process.exit(1);
+        }
+        var run_hf_cache = false;
+        var has_mem_budget = false;
+        var has_ssd_budget = false;
+        var ri: usize = 3;
+        while (ri < initial_args.len) : (ri += 1) {
+            if (std.mem.eql(u8, initial_args[ri], "--prompt") or std.mem.eql(u8, initial_args[ri], "-p")) {
+                ri += 1;
+            } else if (std.mem.eql(u8, initial_args[ri], "--hf-cache")) {
+                run_hf_cache = true;
+            } else if (std.mem.eql(u8, initial_args[ri], "--memory-budget-gb")) {
+                has_mem_budget = true;
+            } else if (std.mem.eql(u8, initial_args[ri], "--ssd-budget-gb")) {
+                has_ssd_budget = true;
+            }
+        }
+        if (has_mem_budget and has_ssd_budget) {
+            log.err("{s}\n", .{streaming_budget.budget_flags_conflict_msg});
+            std.process.exit(1);
+        }
+        state.run_model_dir = try cli_mod.ensureModelAvailableWithOptions(allocator, io, initial_args[2], .{
+            .use_hf_cache = if (run_hf_cache) true else null,
+        });
+        // `run` is the chat UX — refuse non-chat models up front instead
+        // of booting a server whose chat surface can only 400.
+        if (model_discovery.classifyModelPath(io, allocator, state.run_model_dir.?)) |kind| {
+            if (kind != .chat) {
+                log.err("'{s}' is {s} — `sushi run` starts a chat REPL, which it can't serve.\n", .{ initial_args[2], kind.describe() });
+                std.process.exit(1);
+            }
+        }
+        state.arg_start = 3;
+        state.use_default_models_root = true;
+        state.repl_after_serve = std.Io.File.stdin().isTty(io) catch false;
+        return .{ .proceed = state };
+    } else if (std.mem.eql(u8, cmd, "serve")) {
+        state.arg_start = 2;
+        state.use_default_models_root = true;
+        return .{ .proceed = state };
+    } else if (std.mem.eql(u8, cmd, "launch")) {
+        if (initial_args.len < 3) {
+            log.err("usage: sushi launch <agent> — supported: {s}\n", .{launch_mod.AgentKind.names});
+            std.process.exit(1);
+        }
+        try launch_mod.cmdLaunch(allocator, io, initial_args[2..]);
+        return .done;
+    } else if (std.mem.eql(u8, cmd, "kld")) {
+        try kld_mod.cmdKld(allocator, io, initial_args[2..]);
+        return .done;
+    } else if (std.mem.eql(u8, cmd, "bench")) {
+        switch (try bench_mod.start(allocator, io, initial_args[2..])) {
+            .done => return .done,
+            .in_process => |run| {
+                state.bench_run = run;
+                bench_mod.setCurrent(run);
+                // The serve parser below reads the flags the bench left, as `sushi serve --model` does.
+                state.args = try run.argv(initial_args[0]);
+                state.arg_start = 1;
+                return .{ .proceed = state };
+            },
+        }
+    } else if (std.mem.eql(u8, cmd, "convert")) {
+        try encoder_cli.cmdConvert(allocator, io, initial_args[2..]);
+        return .done;
+    } else if (std.mem.eql(u8, cmd, "repack")) {
+        try repack_mod.cmdRepack(allocator, io, initial_args[2..]);
+        return .done;
+    } else if (std.mem.eql(u8, cmd, "memory-bill")) {
+        try memory_bill_mod.cmdMemoryBill(allocator, io, initial_args[2..]);
+        return .done;
+    } else if (std.mem.eql(u8, cmd, "update")) {
+        try update_mod.cmdUpdate(allocator, io, initial_args[2..]);
+        return .done;
+    } else if (try arch_flags.runCommand(allocator, io, cmd, initial_args[2..])) {
+        return .done;
+    } else {
+        log.err("unknown command '{s}' (expected " ++ help.known_commands ++ ")\n", .{cmd});
+        std.process.exit(1);
+    }
+}

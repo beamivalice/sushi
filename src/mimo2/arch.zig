@@ -139,6 +139,21 @@ pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
     return .{};
 }
 
+pub const memory_bill = struct {
+    pub fn catalogResidentSplit(
+        allocator: std.mem.Allocator,
+        catalog: *const @import("../checkpoint_catalog.zig").CheckpointCatalog,
+        config: *const Config,
+        _: bool,
+        want_vision: bool,
+        mtp_on: bool,
+        _: bool,
+    ) !?@import("../model_weights.zig").ResidentSplit {
+        if (!mimo_config.usesSourceTrunk(config)) return null;
+        return try @import("mimo_source.zig").splitBytesFromCatalog(allocator, catalog, config, want_vision, mtp_on);
+    }
+};
+
 test "a model stamped as mimo2 is dispatched to mimo2" {
     const tag = registry.ofModelType(model_types[0]) orelse return;
     var xfm: Trunk = undefined;

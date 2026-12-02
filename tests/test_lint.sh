@@ -2156,6 +2156,88 @@ printf '%s\n' \
   '}' > "$TMP/t/src/scheduler/leaf.zig"
 expect_green "allowed grouped, concatenated, and comptime @import expressions stay green"
 
+# rule memory-bill-arch-seam
+tree
+printf '%s\n' 'pub fn f() void { _ = @import("hy4flash/hy4_census.zig"); }' > "$TMP/t/src/memory_bill.zig"
+expect_red "memory_bill importing concrete arch folder" 'src/memory_bill.zig:1:23 \[memory-bill-arch-seam\] f: forbidden @import("hy4flash/hy4_census.zig")'
+
+tree
+printf '%s\n' 'pub fn f() void { _ = @import("dsv41/" ++ "dsv41_source.zig"); }' > "$TMP/t/src/memory_bill.zig"
+expect_red "memory_bill concatenated arch import" 'src/memory_bill.zig:1:23 \[memory-bill-arch-seam\] f: forbidden @import("dsv41/dsv41_source.zig")'
+
+tree
+printf '%s\n' 'pub fn f() void { _ = @import("mlx.zig"); }' > "$TMP/t/src/memory_bill.zig"
+expect_red "memory_bill importing mlx.zig" 'src/memory_bill.zig:1:23 \[memory-bill-arch-seam\] f: forbidden @import("mlx.zig")'
+
+tree
+printf '%s\n' 'const reg = @import("arch/registry.zig"); pub fn f() void { _ = reg; }' > "$TMP/t/src/memory_bill.zig"
+expect_red "memory_bill importing arch/registry.zig directly" 'src/memory_bill.zig:1:13 \[memory-bill-arch-seam\] -: forbidden @import("arch/registry.zig")'
+
+tree
+printf '%s\n' 'pub fn f() void { const p = "arch/memory_bill.zig"; _ = @import(p); }' > "$TMP/t/src/memory_bill.zig"
+expect_red "memory_bill non-literal @import fails closed" 'src/memory_bill.zig:1:57 \[memory-bill-arch-seam\] f: forbidden non-literal @import(...)'
+
+tree
+printf '%s\n' 'fn hy4CatalogSplit() void {}' 'pub fn f() void { hy4CatalogSplit(); }' > "$TMP/t/src/memory_bill.zig"
+expect_red "memory_bill identifier naming an architecture" "src/memory_bill.zig:1:4 \[memory-bill-arch-seam\] hy4CatalogSplit: forbidden architecture name 'hy4' in identifier 'hy4CatalogSplit'"
+
+tree
+printf '%s\n' 'pub fn f(t: []const u8) bool { return t.len == "deepseek_v41".len; }' > "$TMP/t/src/memory_bill.zig"
+expect_red "memory_bill string literal naming an architecture" "src/memory_bill.zig:1:48 \[memory-bill-arch-seam\] f: forbidden architecture name 'deepseek' in string literal"
+
+tree
+printf '%s\n' 'pub fn f() []const u8 { return "de" ++ "ep" ++ "seek_v41"; }' > "$TMP/t/src/memory_bill.zig"
+expect_red "memory_bill concatenated string literal naming an architecture" "src/memory_bill.zig:1:32 \[memory-bill-arch-seam\] f: forbidden architecture name 'deepseek' in string literal"
+
+tree
+printf '%s\n' 'pub fn f() []const u8 { return "qwen\x34_exp"; }' > "$TMP/t/src/memory_bill.zig"
+expect_red "memory_bill escaped string literal naming an architecture" "src/memory_bill.zig:1:32 \[memory-bill-arch-seam\] f: forbidden architecture name 'qwen' in string literal"
+
+tree
+printf '%s\n' 'pub fn f() []const u8 { return "GLM-5"; }' > "$TMP/t/src/memory_bill.zig"
+expect_red "memory_bill word-bounded arch term in string literal" "src/memory_bill.zig:1:32 \[memory-bill-arch-seam\] f: forbidden architecture name 'glm' in string literal"
+
+tree
+mkdir -p "$TMP/t/src/arch"
+printf '%s\n' 'pub fn f() []const u8 { return "mimo_v2"; }' > "$TMP/t/src/arch/memory_bill.zig"
+expect_red "arch/memory_bill naming an architecture" "src/arch/memory_bill.zig:1:32 \[memory-bill-arch-seam\] f: forbidden architecture name 'mimo' in string literal"
+
+tree
+mkdir -p "$TMP/t/src/arch"
+printf '%s\n' \
+  'const amb = @import("arch/memory_bill.zig");' \
+  'pub fn computeMultipleComplete() []const u8 {' \
+  '    _ = amb;' \
+  '    return "applegpu_g17d multiple complete";' \
+  '}' > "$TMP/t/src/memory_bill.zig"
+printf '%s\n' \
+  'const reg = @import("registry.zig");' \
+  'pub fn ok() usize { return @sizeOf(reg.Tag); }' > "$TMP/t/src/arch/memory_bill.zig"
+expect_green "arch-free memory_bill.zig and arch/memory_bill.zig stay green (no false positives on multiple/complete/applegpu)"
+
+# rule cli-layer-import
+tree
+printf '%s\n' 'pub fn f() void { _ = @import("main.zig"); }' > "$TMP/t/src/cli_flags.zig"
+expect_red "cli_flags importing main.zig" 'src/cli_flags.zig:1:23 \[cli-layer-import\] f: forbidden CLI upward/peer @import("main.zig")'
+
+tree
+printf '%s\n' 'pub fn f() void { _ = @import("cli_serve.zig"); }' > "$TMP/t/src/cli_dispatch.zig"
+expect_red "cli_dispatch importing peer cli_serve.zig" 'src/cli_dispatch.zig:1:23 \[cli-layer-import\] f: forbidden CLI upward/peer @import("cli_serve.zig")'
+
+tree
+printf '%s\n' 'pub fn f() void { _ = @import("cli_" ++ "offline.zig"); }' > "$TMP/t/src/cli_serve.zig"
+expect_red "cli_serve concatenated peer import of cli_offline.zig" 'src/cli_serve.zig:1:23 \[cli-layer-import\] f: forbidden CLI upward/peer @import("cli_offline.zig")'
+
+tree
+printf '%s\n' 'pub fn f() void { const p = "main.zig"; _ = @import(p); }' > "$TMP/t/src/cli_offline.zig"
+expect_red "cli_offline non-literal @import fails closed" 'src/cli_offline.zig:1:45 \[cli-layer-import\] f: forbidden non-literal @import(...)'
+
+tree
+printf '%s\n' 'pub const x: u32 = 1;' > "$TMP/t/src/cli_flags.zig"
+printf '%s\n' 'const cf = @import("cli_flags.zig"); pub fn f() u32 { return cf.x; }' > "$TMP/t/src/cli_serve.zig"
+printf '%s\n' 'const cf = @import("cli_flags.zig"); const cs = @import("cli_serve.zig"); pub fn f() u32 { return cf.x + cs.f(); }' > "$TMP/t/src/main.zig"
+expect_green "allowed downward CLI DAG imports stay green"
+
 # the allowlist
 tree
 printf '%s\n' 'const S = struct { x: u32 };' 'fn handleOf(s: *S) *S { return s; }' 'fn f(self: *const S) *S {' \

@@ -464,6 +464,35 @@ pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
     return .{ .drop_expert = true, .prefetch = true, .cache_bias = true, .tile_major = config.expert_layout == .exl3_k4, .stq_experts = if (config.dsv41) |c| c.expert_dec != null else false };
 }
 
+pub const memory_bill = struct {
+    pub const envelope_arch: []const u8 = "dsv41";
+
+    pub fn hasMtpTensors(catalog: *const @import("../checkpoint_catalog.zig").CheckpointCatalog) bool {
+        return catalog.hasPrefix("mtp.");
+    }
+
+    pub fn catalogResidentSplit(
+        allocator: std.mem.Allocator,
+        catalog: *const @import("../checkpoint_catalog.zig").CheckpointCatalog,
+        _: *const Config,
+        _: bool,
+        want_vision: bool,
+        mtp_on: bool,
+        engine: bool,
+    ) !?@import("../model_weights.zig").ResidentSplit {
+        const dsv41_source = @import("dsv41_source.zig");
+        const want_stages = mtp_on and dsv41_source.shipsDsparkFromCatalog(catalog);
+        return try dsv41_source.streamedSplitFromCatalog(
+            allocator,
+            catalog,
+            want_stages,
+            want_vision,
+            @import("../vision_common.zig").vision_bf16,
+            engine,
+        );
+    }
+};
+
 test "a model stamped as dsv41 is dispatched to dsv41" {
     const tag = registry.ofModelType(model_types[0]) orelse return;
     var xfm: Trunk = undefined;

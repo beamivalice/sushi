@@ -460,6 +460,78 @@ pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
     return .{ .prefetch = true, .stq_experts = config.expert_layout == .exl3_k4, .tile_major = config.expert_layout == .exl3_k4, .cache_bias = true };
 }
 
+pub const memory_bill = struct {
+    pub const envelope_arch: []const u8 = "hy4";
+
+    pub fn hasMtpTensors(catalog: *const @import("../checkpoint_catalog.zig").CheckpointCatalog) bool {
+        return catalog.hasPrefix("model.dfly_layers.0.");
+    }
+
+    pub fn disableDrafter(config: *Config) void {
+        if (config.hy4flash) |*c| c.dfly.layers = 0;
+    }
+
+    fn decodedAtLoad(key: []const u8) ?enum { trellis, scale } {
+        const base = for ([_][]const u8{ ".trellis", ".suh", ".svh" }) |suffix| {
+            if (std.mem.endsWith(u8, key, suffix)) break key[0 .. key.len - suffix.len];
+        } else return null;
+        if (!std.mem.endsWith(u8, base, ".self_attn.kv_b_proj")) return null;
+        return if (std.mem.endsWith(u8, key, ".trellis")) .trellis else .scale;
+    }
+
+    fn entryHeldBytes(entry: *const @import("../checkpoint_catalog.zig").TensorEntry) !u64 {
+        if (decodedAtLoad(entry.name)) |part| {
+            if (part == .trellis) {
+                if (entry.ndim != 3) return error.InvalidSafetensorsHeader;
+                const in_dim = 16 * entry.shape[0];
+                const out_dim = 16 * entry.shape[1];
+                return in_dim * out_dim * 2;
+            }
+            return 0;
+        }
+        return entry.nbytes;
+    }
+
+    pub fn catalogResidentSplit(
+        _: std.mem.Allocator,
+        catalog: *const @import("../checkpoint_catalog.zig").CheckpointCatalog,
+        config: *const Config,
+        streamed: bool,
+        want_vision: bool,
+        mtp_on: bool,
+        _: bool,
+    ) !?@import("../model_weights.zig").ResidentSplit {
+        const hy4_census = @import("hy4_census.zig");
+        const pad_prefix = @import("sushi_exl3").group_layout.pad_prefix;
+        const c = &(config.hy4flash orelse return error.InvalidModelConfig);
+        const want_dfly = mtp_on and c.dfly.layers > 0;
+        var trunk_bytes: u64 = 0;
+        var mtp: u64 = 0;
+        var vision_bytes: u64 = 0;
+        var matched_shards: usize = 0;
+        for (catalog.shards, 0..) |shard, si| {
+            if (!catalog.uses_index and (!std.mem.startsWith(u8, shard.name, "model") or !std.mem.endsWith(u8, shard.name, ".safetensors")))
+                continue;
+            matched_shards += 1;
+            for (catalog.shardTensors(@intCast(si))) |*entry| {
+                const key = entry.name;
+                if (std.mem.startsWith(u8, key, pad_prefix)) continue;
+                const role = (try hy4_census.roleOf(c, key)).role;
+                const dst: ?*u64 = switch (role) {
+                    .engram_table => null,
+                    .routed_experts => if (!streamed) &trunk_bytes else null,
+                    .vision => if (want_vision) &vision_bytes else null,
+                    .dfly2 => if (want_dfly) &mtp else null,
+                    else => &trunk_bytes,
+                };
+                if (dst) |d| d.* +|= try entryHeldBytes(entry);
+            }
+        }
+        if (matched_shards == 0) return error.NoWeightFiles;
+        return .{ .trunk = trunk_bytes, .mtp = mtp, .vision = vision_bytes };
+    }
+};
+
 test "a model stamped as hy4flash is dispatched to hy4flash" {
     const tag = registry.ofModelType(model_types[0]) orelse return;
     var xfm: Trunk = undefined;

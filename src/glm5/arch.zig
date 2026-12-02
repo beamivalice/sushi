@@ -102,6 +102,20 @@ pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
     return .{};
 }
 
+pub const memory_bill = struct {
+    pub fn catalogResidentSplit(
+        _: std.mem.Allocator,
+        catalog: *const @import("../checkpoint_catalog.zig").CheckpointCatalog,
+        config: *const Config,
+        streamed: bool,
+        want_vision: bool,
+        _: bool,
+        _: bool,
+    ) !?@import("../model_weights.zig").ResidentSplit {
+        return try @import("glm5_diagnostic.zig").selectedSplitFromCatalog(catalog, config.num_hidden_layers, streamed, want_vision);
+    }
+};
+
 test "a model stamped as glm5 is dispatched to glm5" {
     const tag = registry.ofModelType(model_types[0]) orelse return;
     var xfm: Trunk = undefined;

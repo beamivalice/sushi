@@ -710,7 +710,7 @@ const test_domains = [_]TestDomain{
         "vision_common",  "repack_stamp_test",
     } },
     .{ .name = "server", .root = "src/tests_server.zig", .compile_gib = 10, .run_gib = 5, .weight = 20, .needs_version = true, .needs_encoder = true, .files = &.{
-        "anthropic",         "bench",          "byte_budget",       "chat_completions", "cli",            "completions",  "downloads",
+        "anthropic",         "bench",          "byte_budget",       "chat_completions", "cli",            "cli_flags",      "completions",  "downloads",
         "generation_stream", "http_conn",      "http_head",         "launch",           "main",           "metrics",      "model_settings",
         "models_api",        "request_admission", "request_ingress", "request_media",   "request_policy", "responses",    "responses_api",
         "server",            "server_test",    "settings_api",      "sleep_inhibit",    "status",         "stream_pump",  "version",
