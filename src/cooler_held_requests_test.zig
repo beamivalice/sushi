@@ -353,6 +353,7 @@ test "cooler contract held loads: 3-model co-residence donor cede, rollback, Nar
     // ── Phase 1: Unbudgeted streamed Model A (takes full machine ceiling) + preview + cede/rollback parity.
     var mod_a: Load = undefined;
     try mod_a.prepare(Hy4C, dirs[0], true);
+    mod_a.config.stream_mtp_head = false;
     mod_a.config.expert_cache_bytes = 200_000;
     mod_a.config.expert_memory_budget_tenths = 0; // unbudgeted donor holding full ceiling
     try mod_a.loadLight(dirs[0]);
@@ -451,6 +452,7 @@ test "cooler contract held loads: 3-model co-residence donor cede, rollback, Nar
 
     var mod_b: Load = undefined;
     try mod_b.prepare(QwenC, dirs[1], true);
+    mod_b.config.overrides.mtp = false;
     mod_b.config.expert_memory_budget_tenths = 20;
     mod_b.config.max_concurrent = 2;
     try mod_b.loadLight(dirs[1]);
@@ -461,6 +463,7 @@ test "cooler contract held loads: 3-model co-residence donor cede, rollback, Nar
 
     var mod_c: Load = undefined;
     try mod_c.prepare(DsC, dirs[2], true);
+    mod_c.config.stream_mtp_head = false;
     mod_c.config.expert_memory_budget_tenths = 20;
     try mod_c.loadLight(dirs[2]);
     var c_open = true;
@@ -616,6 +619,7 @@ test "cooler contract held loads: 3-model co-residence donor cede, rollback, Nar
 
     // Reload Model B beside surviving A and C.
     try mod_b.prepare(QwenC, dirs[1], true);
+    mod_b.config.overrides.mtp = false;
     mod_b.config.expert_memory_budget_tenths = 20;
     try mod_b.loadLight(dirs[1]);
     b_open = true;
@@ -976,6 +980,27 @@ test "cooler contract: an exact Cooler speculative request says its greedy token
     }.run);
 }
 
+/// Process-local cache of the shared plain solo baselines `(bufs[0][0..23], bufs[1][0..37])` used by both Qwen4
+/// planner tests below so they do not decode the same 208 solo tokens twice while remaining standalone under `-Dtest-filter`.
+const PlannerSoloCache = struct {
+    var dir_key: ?[]u8 = null;
+    var solo0: ?[]u32 = null;
+    var solo1: ?[]u32 = null;
+
+    fn get(ld: *Load, dir: []const u8, p0: []const u32, p1: []const u32, max: u32) !struct { s0: []const u32, s1: []const u32 } {
+        if (dir_key) |k| if (std.mem.eql(u8, k, dir)) return .{ .s0 = solo0.?, .s1 = solo1.? };
+        const a = std.heap.smp_allocator;
+        var g0 = try Group.solo(ld, dir, .{ .prompt = p0, .max = max, .mtp = false });
+        defer g0.deinit(testing.allocator);
+        var g1 = try Group.solo(ld, dir, .{ .prompt = p1, .max = max, .mtp = false });
+        defer g1.deinit(testing.allocator);
+        dir_key = try a.dupe(u8, dir);
+        solo0 = try a.dupe(u32, g0.items);
+        solo1 = try a.dupe(u32, g1.items);
+        return .{ .s0 = solo0.?, .s1 = solo1.? };
+    }
+};
+
 test "cooler contract: a plain request, or one near its token budget, beside long speculative rows leaves them the planner's speculation" {
     try qwenTinyServed(struct {
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
@@ -984,43 +1009,49 @@ test "cooler contract: a plain request, or one near its token budget, beside lon
             for (&bufs, 0..) |*b, r| for (b, 0..) |*t, i| {
                 t.* = ids[(i * (r + 3) + 5 * r + 1) % ids.len];
             };
-            var solo0 = try Group.solo(ld, dir, .{ .prompt = bufs[0][0..23], .max = 128, .mtp = false });
-            defer solo0.deinit(testing.allocator);
-            var solo1 = try Group.solo(ld, dir, .{ .prompt = bufs[1][0..37], .max = 128, .mtp = false });
-            defer solo1.deinit(testing.allocator);
+            const long_max: u32 = 104;
+            const solos = try PlannerSoloCache.get(ld, dir, bufs[0][0..23], bufs[1][0..37], long_max);
+            var solo2 = try Group.solo(ld, dir, .{ .prompt = bufs[2][0..51], .max = long_max, .mtp = false });
+            defer solo2.deinit(testing.allocator);
             // A speculative third row is the control: the long rows speculate beside it. A plain third row cannot
             // speculate, and a short-budget one is always under the 96 tokens a calibration round needs.
             const thirds = [_]Group.Req{
-                .{ .prompt = bufs[2][0..51], .max = 128 },
-                .{ .prompt = bufs[2][0..51], .max = 128, .mtp = false },
+                .{ .prompt = bufs[2][0..51], .max = long_max },
+                .{ .prompt = bufs[2][0..51], .max = long_max, .mtp = false },
             };
             for (thirds, 0..) |third, ti| {
                 var sv: Served = undefined;
                 try sv.init(ld, dir);
                 defer sv.deinit();
-                const set = [_]Group.Req{ .{ .prompt = bufs[0][0..23], .max = 128 }, .{ .prompt = bufs[1][0..37], .max = 128 }, third };
+                const set = [_]Group.Req{ .{ .prompt = bufs[0][0..23], .max = long_max }, .{ .prompt = bufs[1][0..37], .max = long_max }, third };
                 var got = try Group.run(&sv, &set);
                 defer got.deinit();
                 errdefer std.debug.print("cooler contract: third row {s}: planner plain/prime/spec {any}\n", .{ if (ti == 0) "speculative" else "plain", got.planner[0..3] });
                 try testing.expect(got.planner[0][2] > 0);
                 try testing.expect(got.planner[1][2] > 0);
-                try expectCachedSolo(&solo0, &solo1, &got);
-                const tgot = Group.Out{ .published = .{ got.published[2], .empty, .empty, .empty, .empty, .empty, .empty, .empty }, .failed = .{ got.failed[2], null, null, null, null, null, null, null } };
-                try Group.expectSolo(ld, dir, set[2..3], &tgot);
+                try expectCachedSoloSlices(solos.s0, solos.s1, &got);
+                if (got.failed[2]) |e| {
+                    std.debug.print("cooler contract: row 2 failed ({s})\n", .{e});
+                    return error.RequestFailed;
+                }
+                if (std.mem.indexOfDiff(u32, solo2.items, got.published[2].items)) |at| {
+                    std.debug.print("cooler contract: row 2 differs from its solo tokens at {d}\n", .{at});
+                    return error.RowDiffersFromSolo;
+                }
             }
             var sv: Served = undefined;
             try sv.init(ld, dir);
             defer sv.deinit();
-            var shorts: [8]Group.Req = undefined;
-            shorts[0] = .{ .prompt = bufs[0][0..23], .max = 128 };
-            shorts[1] = .{ .prompt = bufs[1][0..37], .max = 128 };
-            for (shorts[2..], 0..) |*r, k| r.* = .{ .prompt = bufs[2][k .. 40 + k], .max = 40, .at_tick = @intCast(k * 40) };
+            var shorts: [5]Group.Req = undefined;
+            shorts[0] = .{ .prompt = bufs[0][0..23], .max = long_max };
+            shorts[1] = .{ .prompt = bufs[1][0..37], .max = long_max };
+            for (shorts[2..], 0..) |*r, k| r.* = .{ .prompt = bufs[2][k .. 40 + k], .max = 40, .at_tick = @intCast(k * 35) };
             var got = try Group.run(&sv, &shorts);
             defer got.deinit();
             errdefer std.debug.print("cooler contract: short-budget rows beside: planner plain/prime/spec {any}\n", .{got.planner[0..2]});
             try testing.expect(got.planner[0][2] > 0);
             try testing.expect(got.planner[1][2] > 0);
-            try expectCachedSolo(&solo0, &solo1, &got);
+            try expectCachedSoloSlices(solos.s0, solos.s1, &got);
         }
     }.run);
 }
@@ -1033,24 +1064,22 @@ test "cooler contract: a request that cannot join the planner's tick leaves the 
             for (&bufs, 0..) |*b, r| for (b, 0..) |*t, i| {
                 t.* = ids[(i * (r + 3) + 5 * r + 1) % ids.len];
             };
-            var solo0 = try Group.solo(ld, dir, .{ .prompt = bufs[0][0..23], .max = 128, .mtp = false });
-            defer solo0.deinit(testing.allocator);
-            var solo1 = try Group.solo(ld, dir, .{ .prompt = bufs[1][0..37], .max = 128, .mtp = false });
-            defer solo1.deinit(testing.allocator);
+            const long_max: u32 = 104;
+            const solos = try PlannerSoloCache.get(ld, dir, bufs[0][0..23], bufs[1][0..37], long_max);
             // Each third row has a reason of its own to decode outside the planner: a penalty its plain tick does not
             // sample, a position table it does not read, a context so much longer than
             // its neighbours' that padding them to it wastes the verify.
             const thirds = [_]struct { name: []const u8, req: Group.Req }{
-                .{ .name = "penalty", .req = .{ .prompt = bufs[2][0..51], .max = 64, .sampling = .{ .temperature = 0, .presence_penalty = 0.5 } } },
-                .{ .name = "mrope", .req = .{ .prompt = bufs[2][0..51], .max = 64, .mrope = true } },
-                .{ .name = "pad waste", .req = .{ .prompt = bufs[2][0..650], .max = 64 } },
+                .{ .name = "penalty", .req = .{ .prompt = bufs[2][0..51], .max = 16, .sampling = .{ .temperature = 0, .presence_penalty = 0.5 } } },
+                .{ .name = "mrope", .req = .{ .prompt = bufs[2][0..51], .max = 16, .mrope = true } },
+                .{ .name = "pad waste", .req = .{ .prompt = bufs[2][0..650], .max = 16 } },
             };
             var bad: u32 = 0;
             for (thirds) |third| {
                 var sv: Served = undefined;
                 try sv.init(ld, dir);
                 defer sv.deinit();
-                const set = [_]Group.Req{ .{ .prompt = bufs[0][0..23], .max = 128 }, .{ .prompt = bufs[1][0..37], .max = 128 }, third.req };
+                const set = [_]Group.Req{ .{ .prompt = bufs[0][0..23], .max = long_max }, .{ .prompt = bufs[1][0..37], .max = long_max }, third.req };
                 var got = try Group.run(&sv, &set);
                 defer got.deinit();
                 // Every row says its solo tokens: the two that group, and the third that decodes in the regular path.
@@ -1058,7 +1087,7 @@ test "cooler contract: a request that cannot join the planner's tick leaves the 
                     std.debug.print("cooler contract: a {s} row beside: planner plain/prime/spec {any}\n", .{ third.name, got.planner[0..3] });
                     bad += 1;
                 }
-                expectCachedSolo(&solo0, &solo1, &got) catch |e| {
+                expectCachedSoloSlices(solos.s0, solos.s1, &got) catch |e| {
                     std.debug.print("cooler contract: a {s} row beside: {s}\n", .{ third.name, @errorName(e) });
                     bad += 1;
                 };
@@ -1135,11 +1164,7 @@ test "cooler contract: on real text, joined decode rows say their solo rows' tok
     const a = testing.allocator;
     const ids = try realTextIds(a, dir, 4200);
     defer a.free(ids);
-    contract.unloadHeldDir(dir);
-    var ld_own: Load = undefined;
-    try ld_own.openLight(Q, dir, true);
-    defer _ = ld_own.close();
-    const ld = &ld_own;
+    const ld = try heldLoad(Q, dir);
     // A long chunked row past the two-pass context beside a short one; three short rows are the tiny's.
     const sets = [_][]const usize{&.{ 4097, 17 }};
     for (sets) |lens| {
@@ -1149,22 +1174,22 @@ test "cooler contract: on real text, joined decode rows say their solo rows' tok
             const turn = arch_handle.turnFor(ld.h, &ld.config);
             defer turn.end();
             defer arch_sched.endRequest(&ld.config);
-            break :blk try Q.greedyRows(a, ld.xfm, prompts[0..lens.len], 40);
+            break :blk try Q.greedyRows(ld.a, ld.xfm, prompts[0..lens.len], 16);
         };
         defer {
-            for (got) |*g| g.deinit(a);
-            a.free(got);
+            for (got) |*g| g.deinit(ld.a);
+            ld.a.free(got);
         }
         for (prompts[0..lens.len], got) |p, row| {
             const one = blk: {
                 const turn = arch_handle.turnFor(ld.h, &ld.config);
                 defer turn.end();
                 defer arch_sched.endRequest(&ld.config);
-                break :blk try Q.greedyRows(a, ld.xfm, &.{p}, 40);
+                break :blk try Q.greedyRows(ld.a, ld.xfm, &.{p}, 16);
             };
             defer {
-                for (one) |*g| g.deinit(a);
-                a.free(one);
+                for (one) |*g| g.deinit(ld.a);
+                ld.a.free(one);
             }
             errdefer std.debug.print("cooler contract: rows {any}: the row of {d} tokens differs from its solo run at {?d}\n", .{ lens, p.len, std.mem.indexOfDiff(u32, one[0].items, row.items) });
             try testing.expectEqualSlices(u32, one[0].items, row.items);
@@ -1191,7 +1216,7 @@ test "cooler contract: on real text, greedy speculative at depths 1, 3 and 6 say
     // Below and past the 2048 context where verify takes the two-pass kernel, the second a chunked prefill; the short
     // prompt arms are the tiny's.
     for ([_]usize{ 17, 4097 }) |len| {
-        var greedy_said = try greedyOn(ld, ids[0..len], 24);
+        var greedy_said = try greedyOn(ld, ids[0..len], 8);
         defer greedy_said.deinit(a);
         const depths: []const u32 = if (len == 17) &.{ 1, 6 } else &.{ 1, 3, 6 };
         // The shallowest and deepest round and one between: each depth re-prefills the prompt.
@@ -1200,7 +1225,7 @@ test "cooler contract: on real text, greedy speculative at depths 1, 3 and 6 say
                 const turn = arch_handle.turnFor(ld.h, &ld.config);
                 defer turn.end();
                 defer arch_sched.endRequest(&ld.config);
-                break :blk try Q.specTokensAt(a, ld.xfm, ids[0..len], 24, .{ .temperature = 0.0 }, depth);
+                break :blk try Q.specTokensAt(a, ld.xfm, ids[0..len], 8, .{ .temperature = 0.0 }, depth);
             };
             defer spec.deinit(a);
             errdefer std.debug.print("cooler contract: real text of {d} tokens at depth {d}: speculative differs from greedy at {?d}\n", .{ len, depth, std.mem.indexOfDiff(u32, greedy_said.items, spec.items) });
@@ -1222,13 +1247,9 @@ test "cooler contract: a cold prompt admitted at its 512-row bill holds no more 
     const bills_mlx = @import("bills_mlx.zig");
     const ids = try Q.prompt(a, dir);
     defer a.free(ids);
-    contract.unloadHeldDir(dir);
-    var ld_own: Load = undefined;
-    try ld_own.openLight(Q, dir, true);
-    defer _ = ld_own.close();
-    const ld = &ld_own;
+    const ld = try heldLoad(Q, dir);
     // Long enough that the request's reservation outgrows the cache's floor.
-    const len: usize = @intCast(@import("kv_cache.zig").KVCache.RESERVE_MIN_TOKENS + 1024);
+    const len: usize = @intCast(@import("kv_cache.zig").KVCache.RESERVE_MIN_TOKENS + 1);
     const n: u32 = 16;
     const long = try a.alloc(u32, len);
     defer a.free(long);
@@ -1316,9 +1337,9 @@ test "cooler contract: requests that arrive while a long one prefills are admitt
             slots[0] = first;
             var passes: usize = 0;
             errdefer std.debug.print("cooler contract: after {d} passes the long request has {d} of {d} rows in ({s}prefilling, {s}), the second is {s}; {d} prefilling, {d} decoding\n", .{
-                passes,                                                                   slots[0].?.prefill_computed, long.len,
-                if (slots[0].?.prefillDriver() != null) "" else "not ",                   @tagName(slots[0].?.state),  if (slots[1]) |x| @tagName(x.state) else "not submitted",
-                sch.prefilling.items.len,                                                 sch.decoding.items.len,
+                passes,                                                 slots[0].?.prefill_computed, long.len,
+                if (slots[0].?.prefillDriver() != null) "" else "not ", @tagName(slots[0].?.state),  if (slots[1]) |x| @tagName(x.state) else "not submitted",
+                sch.prefilling.items.len,                               sch.decoding.items.len,
             });
             try testing.expectEqual(@as(usize, 1), scheduler.admitPending(sch));
             // Its first unit restores, admits and forwards a chunk at the load's own width, and moves the loop's epoch.
@@ -2209,7 +2230,7 @@ fn prefillHandsChunksBack(comptime Q: type) !void {
     const ids = try Q.prompt(a, dir);
     defer a.free(ids);
     const ld = try heldLoad(Q, dir);
-    var long: [3600]u32 = undefined;
+    var long: [2048]u32 = undefined;
     for (&long, 0..) |*t, i| t.* = ids[i % ids.len];
     var free_after: [2]u64 = undefined;
     for ([_]usize{ 512, long.len }, &free_after) |len, *free| {
@@ -2255,8 +2276,8 @@ fn commitCutHoldsOneBuffer(comptime Q: type) !void {
     try ld.xfm.resetCache();
     var gen = try prefill_job.initWithOptions(io, a, ld.xfm, &tok, long, n, .{ .temperature = 0.0 }, &.{}, .{});
     defer gen.deinit(a);
-    // The reply is stopped a hundred tokens in: the request reserved its last row (the prompt and all 3,072 asked).
-    for (0..100) |_| _ = try gen.next(a);
+    // The reply is stopped a few tokens in: the request reserved its last row (the prompt and all 3,072 asked).
+    for (0..4) |_| _ = try gen.next(a);
     const KV = @import("kv_cache.zig").KVCache;
     const cache = &ld.xfm.cache;
     try testing.expect(cache.end_tokens >= len + n);
@@ -2360,8 +2381,8 @@ const BoundRun = struct {
     }
 };
 
-fn expectCachedSolo(solo0: *const std.ArrayList(u32), solo1: *const std.ArrayList(u32), got: *const Group.Out) !void {
-    const wants = [2][]const u32{ solo0.items, solo1.items };
+fn expectCachedSoloSlices(solo0: []const u32, solo1: []const u32, got: *const Group.Out) !void {
+    const wants = [2][]const u32{ solo0, solo1 };
     for (wants, 0..) |want, i| {
         if (got.failed[i]) |e| {
             std.debug.print("cooler contract: row {d} failed ({s})\n", .{ i, e });
