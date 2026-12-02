@@ -162,6 +162,105 @@ pub const PrefillTask = struct {
     }
 };
 
+/// Logical visit and resolved physical layer targeted by a lookahead prefetch.
+pub const VisitTarget = struct {
+    visit: usize,
+    layer: u16,
+};
+
+/// Optional visit-to-physical-layer schedule mapping logical forward steps (`0..visitCount() - 1`) to physical
+/// layer indices (`0..layer_count - 1`). When `visit_layers == null`, visits map 1:1 to physical layers with
+/// zero extra memory or runtime overhead.
+pub const VisitSchedule = struct {
+    layer_count: usize,
+    visit_layers: ?[]const u16 = null,
+
+    pub fn visitCount(self: VisitSchedule) usize {
+        return if (self.visit_layers) |v| v.len else self.layer_count;
+    }
+
+    pub fn visitLayer(self: VisitSchedule, visit: usize) ?u16 {
+        if (self.visit_layers) |vl| {
+            if (visit >= vl.len) return null;
+            const layer = vl[visit];
+            return if (layer < self.layer_count) layer else null;
+        }
+        if (visit >= self.layer_count) return null;
+        return @intCast(visit);
+    }
+
+    /// Resolves the visit and physical layer `lead` steps ahead of `visit`. Returns `null` when `lead == 0`,
+    /// past the end of the schedule, or when the target physical layer is visited again in `[visit, visit + lead)`
+    /// (prefetching into a layer pool while an earlier visit of that same layer is active would contend on it).
+    pub fn lookaheadTarget(self: VisitSchedule, visit: usize, lead: usize) ?VisitTarget {
+        if (lead == 0) return null;
+        const target_visit = std.math.add(usize, visit, lead) catch return null;
+        const target_layer = self.visitLayer(target_visit) orelse return null;
+        if (self.visit_layers != null) {
+            for (visit..target_visit) |w| {
+                if (self.visitLayer(w) == target_layer) return null;
+            }
+        }
+        return .{ .visit = target_visit, .layer = target_layer };
+    }
+};
+
+/// Per-visit speculative expert-pick cache: keeps distinct ranked candidates and scores per logical visit
+/// so repeated visits of the same physical layer track their own picks without overwriting earlier passes.
+pub const VisitSpecCache = struct {
+    pub const Entry = struct {
+        layer: u16 = 0,
+        rows: u8 = 0,
+        n: u8 = 0,
+        cand: [prefetch_plan.candidates_max]u16 = @splat(0),
+        score: [prefetch_plan.candidates_max]f32 = @splat(0),
+
+        pub fn candidates(self: *const Entry) []const u16 {
+            return self.cand[0 .. @as(usize, self.rows) * self.n];
+        }
+
+        pub fn scores(self: *const Entry) []const f32 {
+            return self.score[0 .. @as(usize, self.rows) * self.n];
+        }
+    };
+
+    entries: []Entry = &.{},
+
+    pub fn init(allocator: std.mem.Allocator, visit_count: usize) !VisitSpecCache {
+        if (visit_count == 0) return .{};
+        const entries = try allocator.alloc(Entry, visit_count);
+        @memset(entries, .{});
+        return .{ .entries = entries };
+    }
+
+    pub fn deinit(self: *VisitSpecCache, allocator: std.mem.Allocator) void {
+        if (self.entries.len != 0) allocator.free(self.entries);
+        self.entries = &.{};
+    }
+
+    pub fn clear(self: *VisitSpecCache) void {
+        @memset(self.entries, .{});
+    }
+
+    pub fn record(self: *VisitSpecCache, visit: usize, layer: u16, cand: []const u16, score: []const f32, rows: usize, n: usize) void {
+        if (visit >= self.entries.len) return;
+        const total = std.math.mul(usize, rows, n) catch return;
+        if (rows == 0 or rows > Prefetcher.rows_max or n == 0 or n > Prefetcher.cand_max or cand.len != total or score.len != total) return;
+        var e = &self.entries[visit];
+        e.layer = layer;
+        e.rows = @intCast(rows);
+        e.n = @intCast(n);
+        @memcpy(e.cand[0..total], cand);
+        @memcpy(e.score[0..total], score);
+    }
+
+    pub fn get(self: *const VisitSpecCache, visit: usize) ?*const Entry {
+        if (visit >= self.entries.len) return null;
+        const e = &self.entries[visit];
+        return if (e.rows > 0 and e.n > 0) e else null;
+    }
+};
+
 /// Reads experts a later layer is expected to pick into that layer's pool, on a thread of its own, so a miss the router
 /// has not made yet is a hit when the layer is queued. A job owns its layer's cache until `waitLayer` returns.
 pub const Prefetcher = struct {
@@ -174,6 +273,7 @@ pub const Prefetcher = struct {
 
     pub const Job = struct {
         layer: u16,
+        visit: u16 = 0,
         rows: u8,
         n: u8,
         m: u8,
@@ -322,6 +422,10 @@ pub const Prefetcher = struct {
     }
 
     pub fn tryEnqueue(self: *Prefetcher, layer: u16, cand: []const u16, score: []const f32, rows: usize, n: usize, m: usize) void {
+        self.tryEnqueueForVisit(layer, layer, cand, score, rows, n, m);
+    }
+
+    pub fn tryEnqueueForVisit(self: *Prefetcher, visit: u16, layer: u16, cand: []const u16, score: []const f32, rows: usize, n: usize, m: usize) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
@@ -338,6 +442,7 @@ pub const Prefetcher = struct {
         self.credit.reserve(self.min_bytes);
         const job = &self.jobs[(self.head + self.len) % jobs_max];
         job.layer = layer;
+        job.visit = visit;
         job.rows = @intCast(rows);
         job.n = @intCast(n);
         job.m = @intCast(@min(m, n));
@@ -556,4 +661,70 @@ test "PrefillTask stop releases an untaken FillPlan without leaking" {
     const plan = try io_mod.FillPlan.init(t.allocator, &.{}, COALESCE_MAX, 1, false);
     task.submit(plan);
     task.stop(t.allocator);
+}
+
+test "prefetcher: VisitSchedule and VisitSpecCache keep distinct picks across repeated physical layers and match 1:1 when null" {
+    const t = std.testing;
+
+    // 1:1 default when visit_layers == null (zero extra allocations, identical layer mapping).
+    const linear: VisitSchedule = .{ .layer_count = 4, .visit_layers = null };
+    try t.expectEqual(@as(usize, 4), linear.visitCount());
+    for (0..4) |v| try t.expectEqual(@as(?u16, @intCast(v)), linear.visitLayer(v));
+    try t.expectEqual(@as(?u16, null), linear.visitLayer(4));
+    try t.expectEqual(@as(?VisitTarget, .{ .visit = 2, .layer = 2 }), linear.lookaheadTarget(1, 1));
+    try t.expectEqual(@as(?VisitTarget, .{ .visit = 3, .layer = 3 }), linear.lookaheadTarget(1, 2));
+    try t.expectEqual(@as(?VisitTarget, null), linear.lookaheadTarget(3, 1));
+    try t.expectEqual(@as(?VisitTarget, null), linear.lookaheadTarget(1, 0));
+
+    var empty_cache = try VisitSpecCache.init(t.allocator, 0);
+    defer empty_cache.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 0), empty_cache.entries.len);
+    try t.expectEqual(@as(?*const VisitSpecCache.Entry, null), empty_cache.get(0));
+
+    // Repeated-layer schedule: [0, 1, 2, 1, 2, 3] visits physical L1 at visit 1 (pass 0) and visit 3 (pass 1).
+    const schedule = [_]u16{ 0, 1, 2, 1, 2, 3 };
+    const repeated: VisitSchedule = .{ .layer_count = 4, .visit_layers = &schedule };
+    try t.expectEqual(@as(usize, 6), repeated.visitCount());
+    try t.expectEqual(@as(?u16, 1), repeated.visitLayer(1));
+    try t.expectEqual(@as(?u16, 1), repeated.visitLayer(3));
+    try t.expectEqual(@as(?u16, 3), repeated.visitLayer(5));
+    try t.expectEqual(@as(?u16, null), repeated.visitLayer(6));
+
+    // Lookahead with lead = 1 targets the next visit's physical layer, including pass 1 of L1 from visit 2.
+    try t.expectEqual(@as(?VisitTarget, .{ .visit = 1, .layer = 1 }), repeated.lookaheadTarget(0, 1));
+    try t.expectEqual(@as(?VisitTarget, .{ .visit = 2, .layer = 2 }), repeated.lookaheadTarget(1, 1));
+    try t.expectEqual(@as(?VisitTarget, .{ .visit = 3, .layer = 1 }), repeated.lookaheadTarget(2, 1));
+    try t.expectEqual(@as(?VisitTarget, .{ .visit = 4, .layer = 2 }), repeated.lookaheadTarget(3, 1));
+    try t.expectEqual(@as(?VisitTarget, .{ .visit = 5, .layer = 3 }), repeated.lookaheadTarget(4, 1));
+    try t.expectEqual(@as(?VisitTarget, null), repeated.lookaheadTarget(5, 1));
+
+    // Lookahead with lead = 2 refuses to target a physical layer currently active in [visit, visit + lead).
+    try t.expectEqual(@as(?VisitTarget, .{ .visit = 2, .layer = 2 }), repeated.lookaheadTarget(0, 2));
+    try t.expectEqual(@as(?VisitTarget, null), repeated.lookaheadTarget(1, 2)); // visit 1 and visit 3 are both L1
+    try t.expectEqual(@as(?VisitTarget, null), repeated.lookaheadTarget(2, 2)); // visit 2 and visit 4 are both L2
+    try t.expectEqual(@as(?VisitTarget, .{ .visit = 5, .layer = 3 }), repeated.lookaheadTarget(3, 2));
+
+    // Per-visit speculative pick cache tracks visit 1 (L1 pass 0) and visit 3 (L1 pass 1) independently.
+    var cache = try VisitSpecCache.init(t.allocator, repeated.visitCount());
+    defer cache.deinit(t.allocator);
+
+    cache.record(1, repeated.visitLayer(1).?, &.{ 4, 7 }, &.{ 0.9, 0.4 }, 1, 2);
+    cache.record(3, repeated.visitLayer(3).?, &.{ 12, 15 }, &.{ 0.85, 0.5 }, 1, 2);
+
+    const pass0_target = repeated.lookaheadTarget(0, 1).?;
+    const pass1_target = repeated.lookaheadTarget(2, 1).?;
+    try t.expectEqual(@as(u16, 1), pass0_target.layer);
+    try t.expectEqual(@as(u16, 1), pass1_target.layer);
+
+    const e0 = cache.get(pass0_target.visit).?;
+    const e1 = cache.get(pass1_target.visit).?;
+    try t.expectEqual(@as(u16, 1), e0.layer);
+    try t.expectEqual(@as(u16, 1), e1.layer);
+    try t.expectEqualSlices(u16, &.{ 4, 7 }, e0.candidates());
+    try t.expectEqualSlices(u16, &.{ 12, 15 }, e1.candidates());
+
+    // Updating pass 1 (visit 3) never clobbers pass 0 (visit 1).
+    cache.record(3, 1, &.{ 19, 21 }, &.{ 0.95, 0.6 }, 1, 2);
+    try t.expectEqualSlices(u16, &.{ 4, 7 }, cache.get(1).?.candidates());
+    try t.expectEqualSlices(u16, &.{ 19, 21 }, cache.get(3).?.candidates());
 }
