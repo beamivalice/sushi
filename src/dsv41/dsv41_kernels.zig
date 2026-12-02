@@ -3435,6 +3435,159 @@ pub fn markovStepWith(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A
     return .{ .row = o[0], .pick = pick[0], .conf = o[3] };
 }
 
+/// Batched Markov step for `M` (2..8) active requests in `draftBatch`: streams `head` `[V, R]` once across all `M`
+/// requests instead of `M` separate passes, preserving bit-exact `fma` and tie-breaking.
+pub const MARKOV_ROW_BATCH_SOURCE =
+    \\const uint tid = thread_index_in_threadgroup, tgx = threadgroup_position_in_grid.x;
+    \\const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    \\const int V = logits_shape[1], D = hout_shape[1];
+    \\const int G = (V + TG - 1) / TG;
+    \\alignas(16) threadgroup float t_me[M * 256];
+    \\for (int r = 0; r < M; ++r) {
+    \\  const device T* me = embed + size_t(prevs[r]) * R;
+    \\  for (int j = int(tid); j < R; j += TG) t_me[r * 256 + j] = float(me[j]);
+    \\}
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\const int v = int(tgx) * TG + int(tid);
+    \\float val[M];
+    \\#pragma clang loop unroll(full)
+    \\for (int r = 0; r < M; ++r) val[r] = -INFINITY;
+    \\if (v < V) {
+    \\  const device T* w = head + size_t(v) * R;
+    \\  float4 s[M];
+    \\  #pragma clang loop unroll(full)
+    \\  for (int r = 0; r < M; ++r) s[r] = float4(0.0f);
+    \\  int j = 0;
+    \\  if ((R & 3) == 0) {
+    \\    for (; j + 4 <= R; j += 4) {
+    \\      const metal::vec<T, 4> wv = *(const device metal::vec<T, 4>*)(w + j);
+    \\      const float4 wf = float4(float(wv.x), float(wv.y), float(wv.z), float(wv.w));
+    \\      #pragma clang loop unroll(full)
+    \\      for (int r = 0; r < M; ++r) {
+    \\        const float4 mv = *(const threadgroup float4*)(t_me + r * 256 + j);
+    \\        s[r] = metal::fma(wf, mv, s[r]);
+    \\      }
+    \\    }
+    \\  } else {
+    \\    for (; j + 4 <= R; j += 4) {
+    \\      const float4 wf = float4(float(w[j]), float(w[j + 1]), float(w[j + 2]), float(w[j + 3]));
+    \\      #pragma clang loop unroll(full)
+    \\      for (int r = 0; r < M; ++r) s[r] = metal::fma(wf, *(const threadgroup float4*)(t_me + r * 256 + j), s[r]);
+    \\    }
+    \\    for (; j < R; ++j) {
+    \\      const float wf = float(w[j]);
+    \\      #pragma clang loop unroll(full)
+    \\      for (int r = 0; r < M; ++r) s[r].x = metal::fma(wf, t_me[r * 256 + j], s[r].x);
+    \\    }
+    \\  }
+    \\  #pragma clang loop unroll(full)
+    \\  for (int r = 0; r < M; ++r) {
+    \\    val[r] = logits[size_t(rows[r]) * V + v] + ((s[r].x + s[r].y) + (s[r].z + s[r].w));
+    \\    if (WRITE_ROW) row[size_t(r) * V + v] = val[r];
+    \\  }
+    \\}
+    \\threadgroup float sg_val[M * (TG / 32)], sg_c[M * (TG / 32)];
+    \\threadgroup int sg_idx[M * (TG / 32)];
+    \\#pragma clang loop unroll(full)
+    \\for (int r = 0; r < M; ++r) {
+    \\  const float smx = metal::simd_max(val[r]);
+    \\  const int sbi = metal::simd_min((val[r] == smx && v < V) ? int(tid) : 0x7fffffff);
+    \\  if (lane == 0u) { sg_val[r * (TG / 32) + sg] = smx; sg_idx[r * (TG / 32) + sg] = sbi; }
+    \\}
+    \\if (tgx == 0u) {
+    \\  for (int r = 0; r < M; ++r) {
+    \\    const int rk = rows[r];
+    \\    float c = 0.0f;
+    \\    for (int i = int(tid); i < D + R; i += TG) {
+    \\      const float xv = i < D ? float(hout[size_t(rk) * D + i]) : t_me[r * 256 + (i - D)];
+    \\      c = metal::fma(xv, cw[i], c);
+    \\    }
+    \\    c = metal::simd_sum(c);
+    \\    if (lane == 0u) sg_c[r * (TG / 32) + sg] = c;
+    \\  }
+    \\}
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\if (sg == 0u) {
+    \\  for (int r = 0; r < M; ++r) {
+    \\    const float lv = lane < (TG / 32u) ? sg_val[r * (TG / 32) + lane] : -INFINITY;
+    \\    const int li = lane < (TG / 32u) ? sg_idx[r * (TG / 32) + lane] : 0x7fffffff;
+    \\    const float bmx = metal::simd_max(lv);
+    \\    const int bbi = metal::simd_min(lv == bmx ? li : 0x7fffffff);
+    \\    if (lane == 0u) {
+    \\      part_val[size_t(r) * G + tgx] = bmx;
+    \\      part_idx[size_t(r) * G + tgx] = (bbi < TG) ? (int(tgx) * TG + bbi) : 0x7fffffff;
+    \\    }
+    \\    if (tgx == 0u) {
+    \\      const float cs = metal::simd_sum(lane < (TG / 32u) ? sg_c[r * (TG / 32) + lane] : 0.0f);
+    \\      if (lane == 0u) conf[r] = cs;
+    \\    }
+    \\  }
+    \\}
+;
+
+pub const MARKOV_PICK_BATCH_SOURCE =
+    \\const uint tid = thread_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    \\const int r = int(threadgroup_position_in_grid.y);
+    \\const int n = part_val_shape[1];
+    \\const size_t base = size_t(r) * size_t(n);
+    \\float bv = -INFINITY;
+    \\int bi = 0x7fffffff;
+    \\for (int i = int(tid); i < n; i += 256) {
+    \\  const float v = part_val[base + i];
+    \\  const int idx = part_idx[base + i];
+    \\  if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
+    \\}
+    \\const float smx = metal::simd_max(bv);
+    \\const int sbi = metal::simd_min(bv == smx ? bi : 0x7fffffff);
+    \\threadgroup float sg_val[8];
+    \\threadgroup int sg_idx[8];
+    \\if (lane == 0u) { sg_val[sg] = smx; sg_idx[sg] = sbi; }
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\if (sg == 0u) {
+    \\  const float lv = lane < 8u ? sg_val[lane] : -INFINITY;
+    \\  const int li = lane < 8u ? sg_idx[lane] : 0x7fffffff;
+    \\  const float bmx = metal::simd_max(lv);
+    \\  const int bbi = metal::simd_min(lv == bmx ? li : 0x7fffffff);
+    \\  if (lane == 0u) pick[r] = (bbi < 0x7fffffff) ? bbi : 0;
+    \\}
+;
+
+var markov_row_batch_def = Def{ .name = "dsv41_markov_row_batch", .ins = &.{ "logits", "head", "embed", "prevs", "hout", "cw", "rows" }, .outs = &.{ "row", "part_val", "part_idx", "conf" }, .source = MARKOV_ROW_BATCH_SOURCE };
+var markov_pick_batch_def = Def{ .name = "dsv41_markov_pick_batch", .ins = &.{ "part_val", "part_idx" }, .outs = &.{"pick"}, .source = MARKOV_PICK_BATCH_SOURCE };
+
+/// Batched Markov step across `m` (2..8) requests sharing one pass over `head` `[V, R]` (`R <= 256`).
+pub fn markovStepBatch(sc: *Scope, logits: A, head: A, embed: A, prevs: A, hout: A, cw: A, row_idxs: []const i32, write_row: bool) !MarkovStep {
+    const m = row_idxs.len;
+    const r = dim(head, 1);
+    const total_rows = dim(logits, 0);
+    if (m < 2 or m > 8 or r == 0 or r > 256 or dim(embed, 1) != r or dim(prevs, 0) != m or dim(hout, 0) < total_rows) return error.TensorShape;
+    for (row_idxs) |ri| {
+        if (ri < 0 or @as(usize, @intCast(ri)) >= total_rows) return error.TensorShape;
+    }
+    const tg: usize = 256;
+    const v = dim(logits, 1);
+    const groups = (v + tg - 1) / tg;
+    var o: [4]A = undefined;
+    try launch(sc, &markov_row_batch_def, &.{ logits, head, embed, prevs, hout, cw, try sc.ints(row_idxs, &.{ci(m)}) }, &.{
+        .{ .shape = &.{ ci(m), if (write_row) ci(v) else 1 }, .dt = .float32 },
+        .{ .shape = &.{ ci(m), ci(groups) }, .dt = .float32 },
+        .{ .shape = &.{ ci(m), ci(groups) }, .dt = .int32 },
+        .{ .shape = &.{ci(m)}, .dt = .float32 },
+    }, .{ groups * tg, 1, 1 }, .{ tg, 1, 1 }, &.{
+        .{ .name = "R", .v = ci(r) },
+        .{ .name = "TG", .v = ci(tg) },
+        .{ .name = "M", .v = ci(m) },
+        .{ .name = "WRITE_ROW", .v = @intFromBool(write_row) },
+    }, &.{
+        .{ .name = "T", .dt = mlx.mlx_array_dtype(head) },
+        .{ .name = "HT", .dt = mlx.mlx_array_dtype(hout) },
+    }, &o);
+    var pick: [1]A = undefined;
+    try launch(sc, &markov_pick_batch_def, &.{ o[1], o[2] }, &.{.{ .shape = &.{ci(m)}, .dt = .int32 }}, .{ 256, m, 1 }, .{ 256, 1, 1 }, &.{}, &.{}, &pick);
+    return .{ .row = o[0], .pick = pick[0], .conf = o[3] };
+}
+
 /// Local `(max_val_f32_bits, global_idx)` packed as `[L, 2]` uint32 (`8 B/row`) over a vocab-sharded logits slice.
 pub const LOCAL_ARGMAX_SOURCE =
     \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
@@ -7824,6 +7977,70 @@ test "dsv41 metallib: FC specs resolve valid parameters, reject OOB, and hold PS
         try testing.expect(catalog.resolve("dsv41_index_tile_nax", &tile_ins, &.{.float32}, &tile_nax_ok, &res));
         try checkPso(dev, lib, &res, 256);
     }
+
+    // dsv41_markov_row_batch & dsv41_markov_pick_batch: valid M/T/HT/R/WRITE_ROW + OOB rejection.
+    const mb_ins = [_]catalog.RuntimeInput{
+        .{ .name = "logits", .dtype = .float32 },
+        .{ .name = "head", .dtype = .bfloat16 },
+        .{ .name = "embed", .dtype = .bfloat16 },
+        .{ .name = "prevs", .dtype = .int32 },
+        .{ .name = "hout", .dtype = .bfloat16 },
+        .{ .name = "cw", .dtype = .float32 },
+        .{ .name = "rows", .dtype = .int32 },
+    };
+    const mb_outs = [_]catalog.Dtype{ .float32, .float32, .int32, .float32 };
+    for ([_]i32{ 2, 3, 4, 5, 6, 7, 8 }) |m_ok| {
+        for ([_]i32{ 1, 65, 256 }) |r_ok| {
+            for ([_]i32{ 0, 1 }) |wr_ok| {
+                const targs = [_]catalog.RuntimeTarg{
+                    .{ .name = "R", .value = .{ .int = r_ok } },
+                    .{ .name = "TG", .value = .{ .int = 256 } },
+                    .{ .name = "M", .value = .{ .int = m_ok } },
+                    .{ .name = "WRITE_ROW", .value = .{ .int = wr_ok } },
+                    .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+                    .{ .name = "HT", .value = .{ .dtype = .bfloat16 } },
+                };
+                try testing.expect(catalog.resolve("dsv41_markov_row_batch", &mb_ins, &mb_outs, &targs, &res));
+                if (r_ok == 256 and wr_ok == 0) try checkPso(dev, lib, &res, 256);
+            }
+        }
+    }
+    const mb_f32_ins = [_]catalog.RuntimeInput{
+        .{ .name = "logits", .dtype = .float32 },
+        .{ .name = "head", .dtype = .float32 },
+        .{ .name = "embed", .dtype = .float32 },
+        .{ .name = "prevs", .dtype = .int32 },
+        .{ .name = "hout", .dtype = .float32 },
+        .{ .name = "cw", .dtype = .float32 },
+        .{ .name = "rows", .dtype = .int32 },
+    };
+    const mb_f32_ok = [_]catalog.RuntimeTarg{
+        .{ .name = "R", .value = .{ .int = 255 } },
+        .{ .name = "TG", .value = .{ .int = 256 } },
+        .{ .name = "M", .value = .{ .int = 4 } },
+        .{ .name = "WRITE_ROW", .value = .{ .int = 1 } },
+        .{ .name = "T", .value = .{ .dtype = .float32 } },
+        .{ .name = "HT", .value = .{ .dtype = .float32 } },
+    };
+    try testing.expect(catalog.resolve("dsv41_markov_row_batch", &mb_f32_ins, &mb_outs, &mb_f32_ok, &res));
+    try checkPso(dev, lib, &res, 256);
+    for ([_][4]i32{ .{ 1, 256, 64, 0 }, .{ 9, 256, 64, 0 }, .{ 4, 128, 64, 0 }, .{ 4, 256, 0, 0 }, .{ 4, 256, 257, 0 }, .{ 4, 256, 64, 2 } }) |bad| {
+        const targs = [_]catalog.RuntimeTarg{
+            .{ .name = "R", .value = .{ .int = bad[2] } },
+            .{ .name = "TG", .value = .{ .int = bad[1] } },
+            .{ .name = "M", .value = .{ .int = bad[0] } },
+            .{ .name = "WRITE_ROW", .value = .{ .int = bad[3] } },
+            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "HT", .value = .{ .dtype = .bfloat16 } },
+        };
+        try testing.expect(!catalog.resolve("dsv41_markov_row_batch", &mb_ins, &mb_outs, &targs, &res));
+    }
+    const mpb_ins = [_]catalog.RuntimeInput{
+        .{ .name = "part_val", .dtype = .float32 },
+        .{ .name = "part_idx", .dtype = .int32 },
+    };
+    try testing.expect(catalog.resolve("dsv41_markov_pick_batch", &mpb_ins, &.{.int32}, &.{}, &res));
+    try checkPso(dev, lib, &res, 256);
 }
 
 test "dsv41 branchless FP4 decode helpers match reference bit-for-bit across all nibbles, E4M3 scales, and 65536 u16 patterns" {
@@ -8356,4 +8573,124 @@ test "dsv41 kernels: hcStageFastEx matches hcExpandFused + hcStageFast and local
     try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(pick_u));
     const got_u = try sc_mod.hostI32(try sc.view(pick_u, .int32));
     try testing.expectEqual(@as(u32, 13345), @as(u32, @bitCast(got_u[0])));
+}
+
+test "dsv41 markovStepBatch: matches markovStepWith bit-for-bit on Cooler and MLX across aligned/odd R, write_row, ties, and bounds" {
+    try mlx.requireGpu();
+    const Case = struct { v: usize, r: usize, d: usize, dt: mlx.mlx_dtype, hdt: mlx.mlx_dtype, ms: []const usize };
+    const cases = [_]Case{
+        .{ .v = 1024, .r = 256, .d = 128, .dt = .bfloat16, .hdt = .bfloat16, .ms = &.{ 2, 3, 4, 8 } },
+        .{ .v = 1000, .r = 65, .d = 64, .dt = .bfloat16, .hdt = .bfloat16, .ms = &.{ 2, 3, 5, 8 } },
+        .{ .v = 1000, .r = 255, .d = 96, .dt = .float32, .hdt = .float32, .ms = &.{ 2, 4, 7 } },
+        .{ .v = 517, .r = 3, .d = 32, .dt = .bfloat16, .hdt = .float32, .ms = &.{ 2, 3 } },
+    };
+    const prev_vals = [_]i32{ 17, 513, 0, 500, 42, 333, 128, 499 };
+    const row_vals = [_]i32{ 0, 2, 5, 7, 1, 3, 4, 6 };
+    const total_rows: usize = 8;
+
+    const runOnStream = struct {
+        fn run(s: mlx.mlx_stream, c: Case) !void {
+            var sc = Scope.plain(testing.allocator, s);
+            defer sc.deinit();
+            var prng = std.Random.DefaultPrng.init(0x5a17e4 ^ c.r ^ (c.v << 8));
+            const rnd = prng.random();
+            const logits_h = try testing.allocator.alloc(f32, total_rows * c.v);
+            defer testing.allocator.free(logits_h);
+            for (logits_h) |*v| v.* = rnd.float(f32) * 4.0 - 2.0;
+            const head_h = try testing.allocator.alloc(f32, c.v * c.r);
+            defer testing.allocator.free(head_h);
+            for (head_h) |*v| v.* = rnd.float(f32) * 0.2 - 0.1;
+            const embed_h = try testing.allocator.alloc(f32, c.v * c.r);
+            defer testing.allocator.free(embed_h);
+            for (embed_h) |*v| v.* = rnd.float(f32) * 0.2 - 0.1;
+            const hout_h = try testing.allocator.alloc(f32, total_rows * c.d);
+            defer testing.allocator.free(hout_h);
+            for (hout_h) |*v| v.* = rnd.float(f32) * 0.5 - 0.25;
+            const cw_h = try testing.allocator.alloc(f32, c.d + c.r);
+            defer testing.allocator.free(cw_h);
+            for (cw_h) |*v| v.* = rnd.float(f32) * 0.2 - 0.1;
+
+            const logits = try sc.floats(logits_h, &.{ ci(total_rows), ci(c.v) });
+            const head = try sc.astype(try sc.floats(head_h, &.{ ci(c.v), ci(c.r) }), c.dt);
+            const embed = try sc.astype(try sc.floats(embed_h, &.{ ci(c.v), ci(c.r) }), c.dt);
+            const hout = try sc.astype(try sc.floats(hout_h, &.{ ci(total_rows), ci(c.d) }), c.hdt);
+            const cw = try sc.floats(cw_h, &.{ 1, ci(c.d + c.r) });
+
+            for (c.ms) |m| {
+                const prevs = try sc.ints(prev_vals[0..m], &.{ci(m)});
+                for ([_]bool{ true, false }) |write_row| {
+                    const batched = try markovStepBatch(&sc, logits, head, embed, prevs, hout, cw, row_vals[0..m], write_row);
+                    const bp = try sc_mod.hostI32(batched.pick);
+                    const bc = try sc_mod.hostF32(batched.conf);
+                    const br = if (write_row) try sc_mod.hostF32(batched.row) else &[_]f32{};
+                    if (!write_row) {
+                        try testing.expectEqual(@as(c_int, ci(m)), mlx.getShape(batched.row)[0]);
+                        try testing.expectEqual(@as(c_int, 1), mlx.getShape(batched.row)[1]);
+                    }
+                    for (0..m) |i| {
+                        const single = try markovStepWith(&sc, logits, head, embed, try sc.ints(prev_vals[i .. i + 1], &.{1}), hout, cw, @intCast(row_vals[i]), write_row);
+                        const sp = try sc_mod.hostI32(single.pick);
+                        const sc_v = try sc_mod.hostF32(single.conf);
+                        try testing.expectEqual(sp[0], bp[i]);
+                        try testing.expectEqual(@as(u32, @bitCast(sc_v[0])), @as(u32, @bitCast(bc[i])));
+                        if (write_row) {
+                            const sr = try sc_mod.hostF32(single.row);
+                            try testing.expect(bitsEqual(sr, br[i * c.v .. (i + 1) * c.v]));
+                        }
+                    }
+                }
+            }
+        }
+    }.run;
+
+    // 1. Cooler stream: all cases, tie-breaking across threadgroups, and host bounds rejection.
+    {
+        const was_enabled = mlx.engine.enabled;
+        mlx.engine.enabled = true;
+        defer @import("../test_support.zig").restoreEngine(was_enabled);
+        const s = mlx.engine.stream();
+        const host = mlx.engine.enter(s);
+        defer host.end();
+        for (cases) |c| try runOnStream(s, c);
+
+        // Equal scores go to the lower vocab id across threadgroups.
+        var sc = Scope.plain(testing.allocator, s);
+        defer sc.deinit();
+        const v_tie: c_int = 1000;
+        const zeros = try sc.zeros(&.{ v_tie, 65 }, .bfloat16);
+        var flat: [4 * 1000]f32 = @splat(0);
+        flat[0 * 1000 + 700] = 1;
+        flat[0 * 1000 + 300] = 1;
+        flat[0 * 1000 + 301] = 1;
+        flat[1 * 1000 + 999] = 2;
+        flat[1 * 1000 + 512] = 2;
+        flat[2 * 1000 + 0] = 3;
+        flat[2 * 1000 + 256] = 3;
+        flat[3 * 1000 + 800] = 1;
+        flat[3 * 1000 + 799] = 1;
+        const lg = try sc.floats(&flat, &.{ 4, v_tie });
+        const hout = try sc.zeros(&.{ 4, 8 }, .bfloat16);
+        const cw = try sc.zeros(&.{ 1, 73 }, .float32);
+        const prevs4 = try sc.ints(&.{ 0, 1, 2, 3 }, &.{4});
+        const tie_step = try markovStepBatch(&sc, lg, zeros, zeros, prevs4, hout, cw, &.{ 0, 1, 2, 3 }, false);
+        try testing.expectEqualSlices(i32, &.{ 300, 512, 0, 799 }, try sc_mod.hostI32(tie_step.pick));
+
+        // Host bounds checks: m < 2, m > 8, R > 256, and OOB row_idxs return TensorShape.
+        try testing.expectError(error.TensorShape, markovStepBatch(&sc, lg, zeros, zeros, try sc.ints(&.{0}, &.{1}), hout, cw, &.{0}, false));
+        try testing.expectError(error.TensorShape, markovStepBatch(&sc, lg, zeros, zeros, try sc.ints(&.{ 0, 1, 2, 3, 4, 5, 6, 7, 8 }, &.{9}), hout, cw, &.{ 0, 1, 2, 3, 0, 1, 2, 3, 0 }, false));
+        try testing.expectError(error.TensorShape, markovStepBatch(&sc, lg, try sc.zeros(&.{ v_tie, 257 }, .bfloat16), try sc.zeros(&.{ v_tie, 257 }, .bfloat16), try sc.ints(&.{ 0, 1 }, &.{2}), hout, try sc.zeros(&.{ 1, 265 }, .float32), &.{ 0, 1 }, false));
+        try testing.expectError(error.TensorShape, markovStepBatch(&sc, lg, zeros, zeros, try sc.ints(&.{ 0, 1 }, &.{2}), hout, cw, &.{ 0, 4 }, false));
+        try testing.expectError(error.TensorShape, markovStepBatch(&sc, lg, zeros, zeros, try sc.ints(&.{ 0, 1 }, &.{2}), hout, cw, &.{ -1, 0 }, false));
+    }
+
+    // 2. Legacy MLX stream: aligned and odd R, write_row true and false.
+    {
+        const was_enabled = mlx.engine.enabled;
+        mlx.engine.enabled = false;
+        defer @import("../test_support.zig").restoreEngine(was_enabled);
+        const s = mlx.mlx_default_gpu_stream_new();
+        defer _ = mlx.mlx_stream_free(s);
+        try runOnStream(s, .{ .v = 1024, .r = 256, .d = 128, .dt = .bfloat16, .hdt = .bfloat16, .ms = &.{ 2, 4 } });
+        try runOnStream(s, .{ .v = 1000, .r = 65, .d = 64, .dt = .bfloat16, .hdt = .bfloat16, .ms = &.{ 2, 4 } });
+    }
 }

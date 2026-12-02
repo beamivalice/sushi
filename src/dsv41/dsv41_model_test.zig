@@ -1842,6 +1842,149 @@ test "dsv41 attention epilogue: a prefill on the kernel's store gives the op cha
     }
 }
 
+test "dsv41 draftBatch: NAX dsparkAttention and batched Markov match solo NAX draftMeasured across ragged windows and Heads (DSV41_EPI_TINY)" {
+    try mlx.requireGpu();
+    if (!@import("../nax_gate.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const dir = try epiFixtureDir();
+    var fx = try loadFixture(dir, "fixture_noqat.safetensors");
+    defer fx.deinit();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+    const ids = try tokens(&sc, &fx);
+    defer testing.allocator.free(ids);
+
+    w_mod.exact_matmul = true;
+    defer w_mod.exact_matmul = false;
+    const m = try tinyModel(dir, .{ .act = .bfloat16, .qat = true, .dspark = true }, s);
+    defer m.deinit();
+    if (m.dspark == null) return error.SkipZigTest;
+    m.attn_nax = true;
+    m.serves_rows = true;
+    try testing.expect(kernels.attnDecodeNaxFits(m.cfg.heads, m.cfg.head_dim, m.act, m.act, false, 0));
+    try testing.expect(kernels.attnEpilogueFits(m.cfg.heads, m.cfg.head_dim, m.cfg.o_groups));
+    try testing.expect(kernels.kvRowFits(m.cfg.head_dim));
+
+    const n = 4;
+    const lens = [n]usize{ 4, 9, 13, 18 }; // lens[0] < window (8), rest >= window
+    var reqs: [n]Request = @splat(.{});
+    defer for (&reqs) |*r| r.deinit();
+    var t1s: [n]u32 = undefined;
+    for (0..n) |i| {
+        const ef = try dsv41_model.enterForward(m, &reqs[i]);
+        defer ef.endForward();
+        const lg = try extend(m, ids[0..lens[i]], .last);
+        defer _ = mlx.mlx_array_free(lg);
+        const row = try sc_mod.hostF32(lg);
+        var best: usize = 0;
+        for (row, 0..) |v, j| if (v > row[best]) {
+            best = j;
+        };
+        t1s[i] = @intCast(best);
+    }
+
+    // 1. Direct dsparkAttention NAX batch (including W=0 and W>0, qat on and off) vs non-NAX batch & solo NAX.
+    for ([_]bool{ true, false }) |qat_on| {
+        m.qat_on = qat_on;
+        const li = m.cfg.layers;
+        const rows_b = [n]usize{ 1, 2, 1, 3 };
+        const p0s_b = [n]usize{ 0, 4, 9, 13 };
+        const total_b: usize = 7;
+        var pos_h: [total_b]i32 = undefined;
+        var off: usize = 0;
+        for (rows_b, p0s_b) |br, p0_i| {
+            for (0..br) |k| {
+                pos_h[off] = @intCast(p0_i + k);
+                off += 1;
+            }
+        }
+        const pos_all = try sc.ints(&pos_h, &.{ci(total_b)});
+        var prng = std.Random.DefaultPrng.init(0x286a);
+        const rnd = prng.random();
+        const h_host = try testing.allocator.alloc(f32, total_b * m.cfg.dim);
+        defer testing.allocator.free(h_host);
+        for (h_host) |*v| v.* = rnd.floatNorm(f32) * 0.5;
+        const h_all = try sc.astype(try sc.floats(h_host, &.{ ci(total_b), ci(m.cfg.dim) }), .bfloat16);
+        var win_keys: [n]A = undefined;
+        win_keys[0] = try sc.zeros(&.{ 0, ci(m.cfg.head_dim) }, .bfloat16); // W=0
+        for (1..n) |i| {
+            const st_i = &reqs[i].state.?;
+            const win = @min(m.cfg.window, st_i.n);
+            win_keys[i] = try st_i.ds[0].read(&sc, st_i.n - win, st_i.n);
+        }
+        const ds_b: mla.DsKeys = .{ .batch = .{ .keys = &win_keys, .rows = &rows_b, .p0s = &p0s_b, .pos = pos_all } };
+        m.attn_nax = true;
+        const out_nax = try mla.dsparkAttention(&sc, m.attnCtx(), li, h_all, ds_b, 0, null);
+        m.attn_nax = false;
+        const out_ref = try mla.dsparkAttention(&sc, m.attnCtx(), li, h_all, ds_b, 0, null);
+        m.attn_nax = true;
+        const gn = try hostRows(&sc, out_nax);
+        defer testing.allocator.free(gn);
+        const gr = try hostRows(&sc, out_ref);
+        defer testing.allocator.free(gr);
+        try compareCos("dsparkAttention NAX batch vs non-NAX batch", gn, gr, 1.0 / 32.0, 0.9999);
+        // Also compare each request slice against solo NAX dsparkAttention.
+        var r0: usize = 0;
+        for (rows_b, win_keys, p0s_b) |br, wk, p0_i| {
+            const r1 = r0 + br;
+            const out_solo = try mla.dsparkAttention(&sc, m.attnCtx(), li, try sc.slice(h_all, 0, r0, r1), .{ .keys = wk }, p0_i, null);
+            const gs = try hostRows(&sc, out_solo);
+            defer testing.allocator.free(gs);
+            try compare("dsparkAttention NAX batch vs solo NAX", gn[r0 * m.cfg.dim .. r1 * m.cfg.dim], gs, 1.0 / 64.0);
+            r0 = r1;
+        }
+    }
+
+    // 2. Full draftBatch NAX vs solo NAX draftMeasured (same NAX path + exact_matmul, qat off to avoid random
+    // FP8 midpoint cliffs across 3 tiny MoE layers) and vs non-NAX at step 0 (shared prev = t1) across .conf and .full.
+    m.qat_on = false;
+    const blk = m.cfg.dspark.block;
+    const widths = [n]u32{ 1, @min(blk, 2), 1, @min(blk, 3) };
+    var rptrs: [n]*Request = undefined;
+    for (0..n) |i| rptrs[i] = &reqs[i];
+
+    for ([_]dsv41_forward.Heads{ .conf, .full }) |heads_mode| {
+        m.attn_nax = true;
+        var batched_nax: [n]Draft = undefined;
+        var made_nax: usize = 0;
+        defer for (batched_nax[0..made_nax]) |*d| d.deinit();
+        try dsv41_forward.draftBatch(m, &rptrs, &t1s, &widths, heads_mode, &batched_nax);
+        made_nax = n;
+
+        m.attn_nax = false;
+        var batched_ref: [n]Draft = undefined;
+        var made_ref: usize = 0;
+        defer for (batched_ref[0..made_ref]) |*d| d.deinit();
+        try dsv41_forward.draftBatch(m, &rptrs, &t1s, &widths, heads_mode, &batched_ref);
+        made_ref = n;
+
+        m.attn_nax = true;
+        for (0..n) |i| {
+            const ef = try dsv41_model.enterForward(m, &reqs[i]);
+            defer ef.endForward();
+            var solo = try dsv41_forward.draftMeasured(m, t1s[i], heads_mode, widths[i], null);
+            defer solo.deinit();
+            try testing.expectEqualSlices(u32, solo.ids, batched_nax[i].ids);
+            try testing.expectEqual(solo.conf.len, batched_nax[i].conf.len);
+            try testing.expectEqual(solo.logits.len, batched_nax[i].logits.len);
+            for (solo.conf, batched_nax[i].conf) |w, g| {
+                try testing.expectApproxEqAbs(w, g, 2e-2 * @max(@as(f32, 1.0), @abs(w)));
+            }
+            // Step 0 shares identical prev = t1s[i] across NAX and non-NAX arms.
+            try testing.expectApproxEqAbs(batched_ref[i].conf[0], batched_nax[i].conf[0], 5e-2 * @max(@as(f32, 1.0), @abs(batched_ref[i].conf[0])));
+            if (heads_mode == .full) {
+                try compareCos("draftBatch NAX vs solo NAX logits", batched_nax[i].logits, solo.logits, 2e-2, 0.9999);
+                try compareCos("draftBatch NAX vs non-NAX step-0 logits", batched_nax[i].logits[0..m.cfg.vocab], batched_ref[i].logits[0..m.cfg.vocab], 5e-2, 0.999);
+            }
+        }
+    }
+}
+
 const StreamCase = struct { L: usize, nb: usize, r: usize, tile: usize, distinct: usize, masked: bool = false };
 
 

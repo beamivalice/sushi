@@ -782,7 +782,8 @@ accept), the serial sampler's distribution (`Generator.dsparkSampledVerdict`, MT
   kept positions only. The tests check every accepted count 0..block against serial decode, then a second round, then the next draft.
 - **Grouped DSpark** (`group_sched.Runtime` bound by `dsv41_sched.zig`, `dsv41_forward.draftBatch`, `finishVerifyJoined`): when two or more
   slots decode together (`rows_company_min = 2`), eligible DSpark slots draft in one batched stage + shared LM-head
-  pass (`draftBatch`), verify rows are allocated across slots by calibrated marginal-gain confidence knapsack
+  pass (`draftBatch`, using NAX `attnDsparkNax` + `linearRope` + `kvRow` in `dsparkAttention` and batched Markov
+  `kernels.markovStepBatch` / `dsv41_markov_row_batch` for `M = 2..8`, `R <= 256` to stream the Markov head once per step across active slots), verify rows are allocated across slots by calibrated marginal-gain confidence knapsack
   (`group_spec_policy.allocateGroupWidthsWithCensus`, pruning low-confidence or non-finite-confidence slots to 1 plain row with zero rollback overhead while concentrating
   rows on high-confidence slots), all slots verify in one joined trunk forward and one joined `finishVerifyJoined`
   main-row commit (disarming verify rollback on completion), guarded by per-model `dsv41_state.State.group_sched`
