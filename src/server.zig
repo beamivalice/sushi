@@ -695,9 +695,18 @@ pub fn handleConnection(
 
     const headers = request[0..header_end_pos];
     const route = http_routes.find(path);
+    stream.cors_restricted = if (route) |r| r.restrictsCors() else false;
     const is_options = std.mem.eql(u8, method, "OPTIONS");
     const is_get = std.mem.eql(u8, method, "GET");
     const is_post = std.mem.eql(u8, method, "POST");
+
+    // Handle CORS preflight cleanly ahead of auth/body/route dispatch: returns an empty 204
+    // (omitting wildcard CORS headers on restricted routes) and NEVER executes any handler.
+    if (is_options) {
+        log.debug("OPTIONS {s} -> 204\n", .{path});
+        try http_conn.sendResponse(stream, "204 No Content", "text/plain", "");
+        return;
+    }
 
     // ── API-key auth gate. When --api-key is set, every NON-LOOPBACK request
     //    requires the key (the OpenAI/Anthropic APIs AND the metrics feed) —
@@ -709,7 +718,6 @@ pub fn handleConnection(
     //    challenge so a browser prompts for the key; API clients
     //    pass Bearer / x-api-key. null key ⇒ fully open. See `apiKeyAuthorized`.
     if (http_conn.apiKeyGateApplies(server_state.g_api_key != null, server_state.g_api_key_strict, http_conn.peerIsLoopback(stream)) and
-        !is_options and
         !(is_get and route != null and route.?.auth_exempt_get) and
         !http_conn.apiKeyAuthorized(headers, raw_path))
     {
@@ -719,7 +727,7 @@ pub fn handleConnection(
     }
 
     if (route) |r| {
-        if (!is_options and !http_routes.methodAllowed(r.allow, method)) {
+        if (!http_routes.methodAllowed(r.allow, wire_method)) {
             log.debug("{s} {s} -> 405 (allow: {s})\n", .{ wire_method, path, r.allow });
             try http_conn.sendMethodNotAllowed(allocator, stream, path, r.allow);
             return;
@@ -731,11 +739,6 @@ pub fn handleConnection(
         return;
     }
 
-    if (is_options) {
-        log.debug("OPTIONS {s} -> 204\n", .{path});
-        try http_conn.sendResponse(stream, "204 No Content", "text/plain", "");
-        return;
-    }
     if (http_conn.crossOriginRefused(method, path, headers, server_state.listen_host, server_state.listen_port)) {
         log.debug("{s} {s} -> 403 (foreign Origin)\n", .{ method, path });
         try http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "invalid_request_error", "This route accepts browser requests from this server's own page only", 403);
@@ -746,6 +749,10 @@ pub fn handleConnection(
     //    `http_routes.RouteId` so every route lives in one table (`http_routes.zig`).
     if (route) |r| switch (r.id) {
         .tools => {
+            if (!is_post) {
+                try http_conn.sendMethodNotAllowed(allocator, stream, path, r.allow);
+                return;
+            }
             try web_tools.handleWebTools(allocator, stream, headers, request_body);
             return;
         },
@@ -884,9 +891,15 @@ pub fn handleConnection(
             return;
         },
         .responses => {
-            // WebSocket upgrade for /v1/responses, ahead of model routing: each turn holds its own model.
-            if (is_get and ws_mod.isUpgrade(headers)) {
-                try responses_api.handleResponsesWebSocket(allocator, stream, headers, .{ .hold = &holdTurnModel, .release = &releaseTurnModel });
+            // `GET /v1/responses` serves WebSocket upgrades only; validate Upgrade before model
+            // routing/loading so a plain GET can never trigger `ensureLoaded` or evict models.
+            if (is_get) {
+                if (ws_mod.isUpgrade(headers)) {
+                    try responses_api.handleResponsesWebSocket(allocator, stream, headers, .{ .hold = &holdTurnModel, .release = &releaseTurnModel });
+                    return;
+                }
+                log.debug("GET  /v1/responses -> 426 (missing Upgrade: websocket)\n", .{});
+                try http_conn.sendErrorResponseWithHeaders(allocator, stream, "426 Upgrade Required", "invalid_request_error", "GET /v1/responses requires a WebSocket upgrade (Upgrade: websocket)", 426, "Upgrade: websocket\r\n");
                 return;
             }
         },
@@ -977,11 +990,9 @@ pub fn handleConnection(
         .completions => try completions.handleCompletions(allocator, stream, request_body, lm),
         .messages => try anthropic.handleAnthropicMessages(allocator, stream, request_body, lm),
         .messages_count_tokens => try anthropic.handleAnthropicCountTokens(allocator, stream, request_body, lm),
-        .responses => if (is_post) {
+        .responses => {
+            std.debug.assert(is_post);
             try responses_api.handleResponses(allocator, stream, request_body, lm, .{});
-        } else {
-            log.warn("{s} {s} -> 404\n", .{ method, path });
-            try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "The requested endpoint does not exist", null);
         },
         .tokenize => try handleTokenize(allocator, stream, request_body, lm),
         .detokenize => try handleDetokenize(allocator, stream, request_body, lm),

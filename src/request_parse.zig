@@ -8,6 +8,11 @@ const trunk = @import("trunk.zig");
 const json_schema = @import("text/json_schema.zig");
 const testing = std.testing;
 
+/// Hard cap on the number of items in a Responses `input` array (and expanded compaction items).
+pub const MAX_INPUT_ITEMS: usize = 8192;
+/// Hard cap on the number of declared function tools in a single request (including namespace members).
+pub const MAX_TOOLS: usize = 512;
+
 /// `?model=<id>` for bodiless GETs (`/props`), percent-decoded into `buf`.
 pub fn queryModel(buf: []u8, raw_path: []const u8) ?[]const u8 {
     const q = raw_path[(std.mem.indexOfScalar(u8, raw_path, '?') orelse return null) + 1 ..];
@@ -50,24 +55,27 @@ pub fn parseCancelRequestId(allocator: std.mem.Allocator, body: []const u8) ?u64
     const v = obj.get("id") orelse obj.get("request_id") orelse return null;
     return switch (v) {
         .integer => |i| std.math.cast(u64, i),
+        .number_string => |s| std.fmt.parseInt(u64, s, 10) catch null,
         .string => |s| std.fmt.parseInt(u64, s, 10) catch null,
         else => null,
     };
 }
 
-/// A request body read with every number as the client spelled it (`number_string`). The readers that copy client
-/// JSON into the prompt (messages, tools) read this tree, so `1.0` and `1e22` reach the template as sent; every other
-/// field is read from the default parse.
+/// A request body read with every number as the client spelled it (`number_string`). Retained
+/// for standalone callers/tests; HTTP handlers parse once via `request_ingress.parseBodyObject`.
 pub fn parseSpelled(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(std.json.Value) {
     return std.json.parseFromSlice(std.json.Value, allocator, body, .{ .parse_numbers = false });
 }
 
-/// A number from either parse: an integer, a float, or a spelled number.
+/// A finite number from either parse: an integer, a float, or a spelled number.
 pub fn jsonNumber(v: std.json.Value) ?f64 {
     return switch (v) {
         .integer => |i| @floatFromInt(i),
-        .float => |f| f,
-        .number_string => |n| std.fmt.parseFloat(f64, n) catch null,
+        .float => |f| if (std.math.isFinite(f)) f else null,
+        .number_string => |n| blk: {
+            const f = std.fmt.parseFloat(f64, n) catch break :blk null;
+            break :blk if (std.math.isFinite(f)) f else null;
+        },
         else => null,
     };
 }
@@ -157,12 +165,30 @@ pub fn nChoicesFault(v: std.json.Value) ?[]const u8 {
 }
 
 /// A JSON integer, or a float with no fractional part (Python's `json.dumps(7.0)`), as an i64.
+/// Accepts both default-parsed values (`.integer`/`.float`) and `.number_string` from `.parse_numbers = false`.
 pub fn wholeNumber(v: std.json.Value) ?i64 {
     return switch (v) {
         .integer => |i| i,
         .float => |f| if (std.math.isFinite(f) and f == @floor(f) and @abs(f) < 9.0e15) @intFromFloat(f) else null,
+        .number_string => |s| parseWholeNumberString(s),
         else => null,
     };
+}
+
+/// An exact JSON integer (no decimal point or exponent), accepting both `.integer` and `.number_string`.
+pub fn exactInt(v: std.json.Value) ?i64 {
+    return switch (v) {
+        .integer => |i| i,
+        .number_string => |s| std.fmt.parseInt(i64, s, 10) catch null,
+        else => null,
+    };
+}
+
+fn parseWholeNumberString(s: []const u8) ?i64 {
+    if (std.fmt.parseInt(i64, s, 10)) |i| return i else |_| {}
+    const f = std.fmt.parseFloat(f64, s) catch return null;
+    if (std.math.isFinite(f) and f == @floor(f) and @abs(f) < 9.0e15) return @intFromFloat(f);
+    return null;
 }
 
 pub fn fieldFault(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
@@ -353,52 +379,15 @@ fn toolType(tool: std.json.ObjectMap) ?[]const u8 {
     return if (t == .string) t.string else null;
 }
 
-/// The name a tool declares, where `function` nests it (chat) or the tool itself holds it.
-fn declaredName(tool: std.json.ObjectMap) ?[]const u8 {
-    const holder = if (tool.get("function")) |f| (if (f == .object) f.object else tool) else tool;
-    const n = holder.get("name") orelse return null;
-    return if (n == .string) n.string else null;
-}
-
-/// Whether an entry of `items` before `upto`, or a member of the namespace `members` before `member_upto`, declares `name`.
-fn nameDeclaredBefore(items: []const std.json.Value, upto: usize, members: []const std.json.Value, member_upto: usize, name: []const u8) bool {
-    for (items[0..upto]) |prev| {
-        if (prev != .object) continue;
-        if (toolType(prev.object)) |t| if (std.mem.eql(u8, t, "namespace")) {
-            const inner = prev.object.get("tools") orelse continue;
-            if (inner != .array) continue;
-            for (inner.array.items) |m| {
-                if (m != .object) continue;
-                if (declaredName(m.object)) |n| if (std.mem.eql(u8, n, name)) return true;
-            }
-            continue;
-        };
-        if (declaredName(prev.object)) |n| if (std.mem.eql(u8, n, name)) return true;
-    }
-    for (members[0..member_upto]) |m| {
-        if (m != .object) continue;
-        if (declaredName(m.object)) |n| if (std.mem.eql(u8, n, name)) return true;
-    }
-    return false;
-}
-
-/// Where a function tool sits, for the repeats it checks: the `tools` entries before it, and the members of its
-/// namespace before it (none for a top-level tool).
-const Siblings = struct {
-    items: []const std.json.Value,
-    upto: usize,
-    members: []const std.json.Value = &.{},
-    member_upto: usize = 0,
-};
-
 /// A function tool's own faults: a name the model can call, once, and a schema that is an object. `path` names the
 /// entry (`tools[2]` or `tools[2].tools[0]`); a member holds its name flat, a top-level tool may nest it in `function`.
-fn functionFault(buf: []u8, path: []const u8, tool: std.json.ObjectMap, nested_ok: bool, sib: Siblings) ?[]const u8 {
+fn functionFault(buf: []u8, path: []const u8, tool: std.json.ObjectMap, nested_ok: bool, seen: *std.StringHashMap(void)) ?[]const u8 {
     const holder = if (nested_ok) (if (tool.get("function")) |f| (if (f == .object) f.object else tool) else tool) else tool;
     const name = holder.get("name") orelse return fieldFault(buf, "'{s}' has no function name", .{path});
     if (name != .string or name.string.len == 0) return fieldFault(buf, "'{s}' needs a function name that is a non-empty string", .{path});
     if (!toolNameCarriable(name.string)) return fieldFault(buf, "'{s}' names the function \"{s}\", which the model cannot call: a name holds no whitespace, quote or angle bracket and is at most 128 bytes", .{ path, name.string[0..@min(name.string.len, 64)] });
-    if (nameDeclaredBefore(sib.items, sib.upto, sib.members, sib.member_upto, name.string)) return fieldFault(buf, "'{s}' repeats the function name \"{s}\"", .{ path, name.string[0..@min(name.string.len, 64)] });
+    const gop = seen.getOrPutAssumeCapacity(name.string);
+    if (gop.found_existing) return fieldFault(buf, "'{s}' repeats the function name \"{s}\"", .{ path, name.string[0..@min(name.string.len, 64)] });
     for ([_][]const u8{ "parameters", "input_schema" }) |pk| {
         const p = holder.get(pk) orelse continue;
         if (p != .object and p != .null) return fieldFault(buf, "'{s}.{s}' must be a JSON schema object", .{ path, pk });
@@ -408,7 +397,7 @@ fn functionFault(buf: []u8, path: []const u8, tool: std.json.ObjectMap, nested_o
 
 /// A `namespace` tool's faults: a name, and a non-empty `tools` array of function tools, each served under its own
 /// name. A member of another type is refused, as a top-level tool of that type is.
-fn namespaceFault(buf: []u8, i: usize, ns: std.json.ObjectMap, items: []const std.json.Value) ?[]const u8 {
+fn namespaceFault(buf: []u8, i: usize, ns: std.json.ObjectMap, seen: *std.StringHashMap(void)) ?[]const u8 {
     const name = ns.get("name") orelse return fieldFault(buf, "'tools[{d}].name' is required: a namespace tool is named", .{i});
     if (name != .string or name.string.len == 0) return fieldFault(buf, "'tools[{d}].name' must be a non-empty string", .{i});
     const members = ns.get("tools") orelse return fieldFault(buf, "'tools[{d}].tools' is required: the namespace \"{s}\" holds an array of function tools", .{ i, name.string[0..@min(name.string.len, 64)] });
@@ -419,7 +408,7 @@ fn namespaceFault(buf: []u8, i: usize, ns: std.json.ObjectMap, items: []const st
         if (m != .object) return fieldFault(buf, "'{s}' must be an object", .{path});
         const t = toolType(m.object) orelse return fieldFault(buf, "'{s}.type' must be \"function\": a namespace serves function tools only", .{path});
         if (!std.mem.eql(u8, t, "function")) return fieldFault(buf, "'{s}' is a \"{s}\" tool: a namespace serves function tools only", .{ path, t[0..@min(t.len, 64)] });
-        if (functionFault(buf, path, m.object, false, .{ .items = items, .upto = i, .members = members.array.items, .member_upto = j })) |why| return why;
+        if (functionFault(buf, path, m.object, false, seen)) |why| return why;
     }
     return null;
 }
@@ -433,9 +422,39 @@ fn hostedToolFault(buf: []u8, i: usize, t: []const u8) []const u8 {
 }
 
 /// The first malformed entry of a `tools` array, as a message naming it.
+/// Enforces `MAX_TOOLS` across top-level tools and flattened namespace members, and checks duplicate
+/// function names in O(N) via `std.StringHashMap`.
 pub fn toolsFault(buf: []u8, tools: std.json.Value, shape: ToolsShape) ?[]const u8 {
     if (tools == .null) return null;
     if (tools != .array) return "'tools' must be an array";
+    if (tools.array.items.len > MAX_TOOLS) {
+        return fieldFault(buf, "'tools' may have at most {d} tools", .{MAX_TOOLS});
+    }
+    var total_fns: usize = 0;
+    for (tools.array.items) |tool| {
+        if (shape == .responses and tool == .object) {
+            if (toolType(tool.object)) |t| if (std.mem.eql(u8, t, "namespace")) {
+                if (tool.object.get("tools")) |members| if (members == .array) {
+                    total_fns +|= members.array.items.len;
+                    if (total_fns > MAX_TOOLS) {
+                        return fieldFault(buf, "'tools' may have at most {d} tools", .{MAX_TOOLS});
+                    }
+                    continue;
+                };
+            };
+        }
+        total_fns += 1;
+        if (total_fns > MAX_TOOLS) {
+            return fieldFault(buf, "'tools' may have at most {d} tools", .{MAX_TOOLS});
+        }
+    }
+
+    // `total_fns <= MAX_TOOLS` (512): a single StringHashMap(void) table of capacity <= 1024 needs < 18 KiB.
+    var seen_buf: [32 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&seen_buf);
+    var seen = std.StringHashMap(void).init(fba.allocator());
+    if (total_fns > 0) seen.ensureTotalCapacity(@intCast(total_fns)) catch unreachable;
+
     for (tools.array.items, 0..) |tool, i| {
         if (tool != .object) return fieldFault(buf, "'tools[{d}]' must be an object", .{i});
         var path_buf: [24]u8 = undefined;
@@ -445,7 +464,7 @@ pub fn toolsFault(buf: []u8, tools: std.json.Value, shape: ToolsShape) ?[]const 
             .responses => {
                 if (t != .string) return fieldFault(buf, "'tools[{d}].type' must be a string", .{i});
                 if (std.mem.eql(u8, t.string, "namespace")) {
-                    if (namespaceFault(buf, i, tool.object, tools.array.items)) |why| return why;
+                    if (namespaceFault(buf, i, tool.object, &seen)) |why| return why;
                     continue;
                 }
                 if (!std.mem.eql(u8, t.string, "function")) return hostedToolFault(buf, i, t.string);
@@ -457,7 +476,7 @@ pub fn toolsFault(buf: []u8, tools: std.json.Value, shape: ToolsShape) ?[]const 
                 if (!std.mem.eql(u8, t.string, "custom")) return fieldFault(buf, "'tools[{d}]' is a \"{s}\" tool: this server serves custom tools only (a name, a description and an input_schema)", .{ i, t.string[0..@min(t.string.len, 64)] });
             },
         };
-        if (functionFault(buf, path, tool.object, true, .{ .items = tools.array.items, .upto = i })) |why| return why;
+        if (functionFault(buf, path, tool.object, true, &seen)) |why| return why;
     }
     return null;
 }
@@ -764,6 +783,83 @@ test "toolResultIsError reads the flag, and disableParallelToolUse the Anthropic
         defer parsed.deinit();
         try testing.expectEqual(c.error_flag, toolResultIsError(parsed.value.object));
         try testing.expectEqual(c.no_parallel, disableParallelToolUse(parsed.value.object));
+    }
+}
+
+test "M-44: toolsFault enforces max tools cap across top-level and namespace tools" {
+    const a = testing.allocator;
+    // Exactly MAX_TOOLS (512) unique tools is accepted (proves stack StringHashMap capacity).
+    {
+        var body = std.ArrayList(u8).empty;
+        defer body.deinit(a);
+        try body.append(a, '[');
+        var tmp: [96]u8 = undefined;
+        for (0..MAX_TOOLS) |i| {
+            if (i > 0) try body.append(a, ',');
+            try body.appendSlice(a, try std.fmt.bufPrint(&tmp, "{{\"type\":\"function\",\"function\":{{\"name\":\"fn_{d}\"}}}}", .{i}));
+        }
+        try body.append(a, ']');
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body.items, .{});
+        defer parsed.deinit();
+        var buf: [256]u8 = undefined;
+        try testing.expectEqual(@as(?[]const u8, null), toolsFault(&buf, parsed.value, .chat));
+    }
+    // Duplicate at the tail of a full MAX_TOOLS list is still caught in O(N).
+    {
+        var body = std.ArrayList(u8).empty;
+        defer body.deinit(a);
+        try body.append(a, '[');
+        var tmp: [96]u8 = undefined;
+        for (0..MAX_TOOLS) |i| {
+            if (i > 0) try body.append(a, ',');
+            const idx = if (i == MAX_TOOLS - 1) 0 else i;
+            try body.appendSlice(a, try std.fmt.bufPrint(&tmp, "{{\"type\":\"function\",\"function\":{{\"name\":\"fn_{d}\"}}}}", .{idx}));
+        }
+        try body.append(a, ']');
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body.items, .{});
+        defer parsed.deinit();
+        var buf: [256]u8 = undefined;
+        const why = toolsFault(&buf, parsed.value, .chat) orelse return error.ExpectedDuplicateFault;
+        try testing.expect(std.mem.indexOf(u8, why, "repeats") != null);
+    }
+    // MAX_TOOLS + 1 unique top-level tools must be rejected by cap.
+    {
+        var body = std.ArrayList(u8).empty;
+        defer body.deinit(a);
+        try body.append(a, '[');
+        var tmp: [96]u8 = undefined;
+        for (0..MAX_TOOLS + 1) |i| {
+            if (i > 0) try body.append(a, ',');
+            try body.appendSlice(a, try std.fmt.bufPrint(&tmp, "{{\"type\":\"function\",\"function\":{{\"name\":\"fn_{d}\"}}}}", .{i}));
+        }
+        try body.append(a, ']');
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body.items, .{});
+        defer parsed.deinit();
+        var buf: [256]u8 = undefined;
+        const why = toolsFault(&buf, parsed.value, .chat) orelse return error.ExpectedToolsCapFault;
+        try testing.expect(std.mem.indexOf(u8, why, "'tools'") != null);
+    }
+    // 2 namespaces totaling MAX_TOOLS + 1 unique member functions must also be rejected by cap.
+    {
+        var body = std.ArrayList(u8).empty;
+        defer body.deinit(a);
+        var tmp: [96]u8 = undefined;
+        try body.appendSlice(a, "[{\"type\":\"namespace\",\"name\":\"ns0\",\"tools\":[");
+        for (0..300) |i| {
+            if (i > 0) try body.append(a, ',');
+            try body.appendSlice(a, try std.fmt.bufPrint(&tmp, "{{\"type\":\"function\",\"name\":\"m_{d}\"}}", .{i}));
+        }
+        try body.appendSlice(a, "]},{\"type\":\"namespace\",\"name\":\"ns1\",\"tools\":[");
+        for (300..MAX_TOOLS + 1) |i| {
+            if (i > 300) try body.append(a, ',');
+            try body.appendSlice(a, try std.fmt.bufPrint(&tmp, "{{\"type\":\"function\",\"name\":\"m_{d}\"}}", .{i}));
+        }
+        try body.appendSlice(a, "]}]");
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body.items, .{});
+        defer parsed.deinit();
+        var buf: [256]u8 = undefined;
+        const why = toolsFault(&buf, parsed.value, .responses) orelse return error.ExpectedNamespaceToolsCapFault;
+        try testing.expect(std.mem.indexOf(u8, why, "'tools'") != null);
     }
 }
 

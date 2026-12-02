@@ -14,12 +14,14 @@ const request_arm = @import("request_arm.zig");
 
 // ─── ID generation ────────────────────────────────────────────────────────
 
-var id_counter: std.atomic.Value(u64) = .{ .raw = 0 };
+pub const MAX_INPUT_ITEMS: usize = request_parse.MAX_INPUT_ITEMS;
 
+/// Generate an unpredictable 128-bit CSPRNG hex identifier (`<prefix>_<32 lowercase hex>`).
 pub fn makeId(io: std.Io, allocator: std.mem.Allocator, prefix: []const u8) ![]u8 {
-    const ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
-    const seq = id_counter.fetchAdd(1, .monotonic);
-    return std.fmt.allocPrint(allocator, "{s}_{d}_{x}", .{ prefix, ms, seq });
+    var bytes: [16]u8 = undefined;
+    io.random(&bytes);
+    const hex = std.fmt.bytesToHex(bytes, .lower);
+    return std.fmt.allocPrint(allocator, "{s}_{s}", .{ prefix, hex });
 }
 
 // ─── reasoning effort ────────────────────────────────────────────────────
@@ -346,8 +348,13 @@ pub fn parseInput(
             try pi.messages.append(allocator, .{ .role = "user", .content = s });
         },
         .array => |arr| {
+            if (arr.items.len > MAX_INPUT_ITEMS) return error.TooManyInputItems;
             // The assistant message the items before this one opened, still open to join.
             var open_turn: ?usize = null;
+            // Accumulate consecutive function_calls in place (linear O(N)) instead of
+            // reallocating and retaining O(N^2) slices on every join.
+            var open_calls: std.ArrayList(chat_mod.ToolCall) = .empty;
+            defer open_calls.deinit(allocator);
             for (arr.items, 0..) |item, item_index| {
                 if (item != .object) return error.InputItemWrongShape;
                 const obj = item.object;
@@ -356,29 +363,31 @@ pub fn parseInput(
                 const t_val = obj.get("type") orelse {
                     // Bare {role, content} (some clients omit "type":"message")
                     try appendMessageItem(allocator, &pi, obj, sink);
-                    joinAssistantTurn(&pi, &open_turn, before);
+                    try joinAssistantTurn(allocator, &pi, &open_turn, &open_calls, before);
                     continue;
                 };
                 if (t_val != .string) return error.InputItemWrongShape;
                 const t = t_val.string;
-                if (!std.mem.eql(u8, t, "message") and !std.mem.eql(u8, t, "function_call")) open_turn = null;
+                if (!std.mem.eql(u8, t, "message") and !std.mem.eql(u8, t, "function_call")) {
+                    try flushOpenCalls(allocator, &pi, &open_turn, &open_calls);
+                }
                 if (std.mem.eql(u8, t, "message")) {
                     try appendMessageItem(allocator, &pi, obj, sink);
-                    joinAssistantTurn(&pi, &open_turn, before);
+                    try joinAssistantTurn(allocator, &pi, &open_turn, &open_calls, before);
                 } else if (std.mem.eql(u8, t, "function_call")) {
-                    try appendFunctionCallInputItem(allocator, &pi, obj);
-                    joinAssistantTurn(&pi, &open_turn, before);
+                    try appendFunctionCallInputItem(allocator, &pi, &open_turn, &open_calls, obj);
                 } else if (std.mem.eql(u8, t, "function_call_output")) {
                     try appendFunctionCallOutputItem(allocator, &pi, obj, sink);
                 } else if (std.mem.eql(u8, t, "reasoning")) {
                     if (try appendReasoningInputItem(allocator, &pi, obj)) open_turn = pi.messages.items.len - 1;
                 } else if (std.mem.eql(u8, t, "compaction")) {
-                    appendCompactionInputItem(allocator, &pi, obj) catch {};
+                    try appendCompactionInputItem(allocator, &pi, obj);
                 } else {
                     // Unknown item type — skip silently.
                     continue;
                 }
             }
+            try flushOpenCalls(allocator, &pi, &open_turn, &open_calls);
         },
         else => return error.InputWrongShape,
     }
@@ -426,12 +435,39 @@ fn appendReasoningInputItem(
     return true;
 }
 
+/// Finalizes any tool calls accumulated in `open_calls` onto the open assistant turn (once, in O(N) total memory)
+/// and closes `turn`.
+fn flushOpenCalls(
+    allocator: std.mem.Allocator,
+    pi: *ParsedInput,
+    turn: *?usize,
+    open_calls: *std.ArrayList(chat_mod.ToolCall),
+) !void {
+    if (turn.*) |idx| {
+        if (open_calls.items.len > 0) {
+            const owned = try open_calls.toOwnedSlice(allocator);
+            pi.owned_tool_calls.append(allocator, owned) catch |e| {
+                allocator.free(owned);
+                return e;
+            };
+            pi.messages.items[idx].tool_calls = owned;
+        }
+    }
+    turn.* = null;
+}
+
 /// Folds the assistant message just appended (index `before`) into the assistant turn it follows, so
 /// reasoning, text and parallel calls render as ONE assistant turn like chat completions. Never joins
 /// across a user/tool turn or two nonempty assistant texts: the message then opens a turn of its own.
-fn joinAssistantTurn(pi: *ParsedInput, turn: *?usize, before: usize) void {
+fn joinAssistantTurn(
+    allocator: std.mem.Allocator,
+    pi: *ParsedInput,
+    turn: *?usize,
+    open_calls: *std.ArrayList(chat_mod.ToolCall),
+    before: usize,
+) !void {
     if (pi.messages.items.len != before + 1 or !std.mem.eql(u8, pi.messages.items[before].role, "assistant")) {
-        turn.* = null;
+        try flushOpenCalls(allocator, pi, turn, open_calls);
         return;
     }
     const index = turn.* orelse {
@@ -441,24 +477,9 @@ fn joinAssistantTurn(pi: *ParsedInput, turn: *?usize, before: usize) void {
     const next = pi.messages.items[before];
     const target = &pi.messages.items[index];
     if ((target.content.len > 0 and next.content.len > 0) or (target.images != null and next.images != null)) {
+        try flushOpenCalls(allocator, pi, turn, open_calls);
         turn.* = before;
         return;
-    }
-    if (next.tool_calls) |calls| {
-        if (target.tool_calls) |existing| {
-            const joined = pi.allocator.alloc(chat_mod.ToolCall, existing.len + calls.len) catch {
-                turn.* = null;
-                return;
-            };
-            pi.owned_tool_calls.append(pi.allocator, joined) catch {
-                pi.allocator.free(joined);
-                turn.* = null;
-                return;
-            };
-            @memcpy(joined[0..existing.len], existing);
-            @memcpy(joined[existing.len..], calls);
-            target.tool_calls = joined;
-        } else target.tool_calls = calls;
     }
     if (next.content.len > 0) target.content = next.content;
     if (next.images) |images| {
@@ -558,6 +579,8 @@ fn appendMessageItem(
 fn appendFunctionCallInputItem(
     allocator: std.mem.Allocator,
     pi: *ParsedInput,
+    turn: *?usize,
+    open_calls: *std.ArrayList(chat_mod.ToolCall),
     obj: std.json.ObjectMap,
 ) !void {
     const call_id = if (obj.get("call_id")) |v| (if (v == .string) v.string else "") else "";
@@ -568,15 +591,14 @@ fn appendFunctionCallInputItem(
         return e;
     };
 
-    const tcs = try allocator.alloc(chat_mod.ToolCall, 1);
-    errdefer allocator.free(tcs);
-    tcs[0] = .{ .id = call_id, .name = name, .arguments = args.text };
-    try pi.owned_tool_calls.append(allocator, tcs);
-    try pi.messages.append(allocator, .{
-        .role = "assistant",
-        .content = "",
-        .tool_calls = tcs,
-    });
+    if (turn.* == null) {
+        try pi.messages.append(allocator, .{
+            .role = "assistant",
+            .content = "",
+        });
+        turn.* = pi.messages.items.len - 1;
+    }
+    try open_calls.append(allocator, .{ .id = call_id, .name = name, .arguments = args.text });
 }
 
 fn appendFunctionCallOutputItem(
@@ -667,6 +689,9 @@ fn appendCompactionInputItem(
     if (v_val != .integer or v_val.integer != 1) return;
     const msgs_val = root.get("msgs") orelse return;
     if (msgs_val != .array) return;
+    if (msgs_val.array.items.len > MAX_INPUT_ITEMS or pi.messages.items.len + msgs_val.array.items.len > MAX_INPUT_ITEMS) {
+        return error.TooManyInputItems;
+    }
 
     for (msgs_val.array.items) |m_val| {
         if (m_val != .object) continue;
@@ -678,9 +703,15 @@ fn appendCompactionInputItem(
         // Inner JSON values are owned by `parsed` (freed at scope end).
         // Dupe both fields so they outlive this function.
         const role_owned = try allocator.dupe(u8, role_val.string);
-        try pi.owned_strings.append(allocator, role_owned);
+        pi.owned_strings.append(allocator, role_owned) catch |e| {
+            allocator.free(role_owned);
+            return e;
+        };
         const content_owned = try allocator.dupe(u8, content_val.string);
-        try pi.owned_strings.append(allocator, content_owned);
+        pi.owned_strings.append(allocator, content_owned) catch |e| {
+            allocator.free(content_owned);
+            return e;
+        };
 
         try pi.messages.append(allocator, .{
             .role = role_owned,
@@ -708,10 +739,28 @@ pub const StoredResponse = struct {
     arena: std.heap.ArenaAllocator,
 
     list_node: std.DoublyLinkedList.Node = .{},
+    /// Approximate heap bytes charged against the store's byte budget while resident.
+    cached_bytes: usize = 0,
     /// The `ResponseStore.acquire` holds not yet released, and whether the store has let the record go (deleted,
     /// evicted or replaced): the last release of a let-go record frees it. Both under the store's lock.
     holds: u32 = 0,
     dropped: bool = false,
+
+    /// Approximate resident heap bytes owned by this stored response (struct, strings, body JSON, history, tool calls).
+    pub fn approxBytes(self: *const StoredResponse) usize {
+        var total: usize = @sizeOf(StoredResponse) +| self.id.len +| self.model.len +| self.status.len +| self.body_json.len;
+        total +|= self.history.len *| @sizeOf(chat_mod.Message);
+        for (self.history) |m| {
+            total +|= m.role.len +| m.content.len;
+            if (m.reasoning_content) |rc| total +|= rc.len;
+            if (m.tool_call_id) |tid| total +|= tid.len;
+            if (m.tool_calls) |tcs| {
+                total +|= tcs.len *| @sizeOf(chat_mod.ToolCall);
+                for (tcs) |tc| total +|= tc.id.len +| tc.name.len +| tc.arguments.len;
+            }
+        }
+        return total;
+    }
 
     pub fn deinit(self: *StoredResponse) void {
         var arena = self.arena;
@@ -721,18 +770,34 @@ pub const StoredResponse = struct {
     }
 };
 
-/// The stored responses, bounded LRU. Every read and write takes its lock: a caller holds a record through
-/// `acquire`/`release`, never a bare pointer, so a delete or an eviction while it reads frees nothing under it.
+/// The stored responses, bounded LRU by both entry count (`cap`) and resident byte budget (`max_bytes`).
+/// Every read and write takes its lock: a caller holds a record through `acquire`/`release`, never a bare pointer,
+/// so a delete or an eviction while it reads frees nothing under it.
 pub const ResponseStore = struct {
+    /// Default resident memory cap for the global HTTP Responses store (64 MiB).
+    pub const default_max_bytes: usize = 64 * 1024 * 1024;
+
     mu: std.Io.Mutex = .init,
     by_id: std.StringHashMapUnmanaged(*StoredResponse) = .{},
     recency: std.DoublyLinkedList = .{},
     cap: usize,
+    max_bytes: usize,
+    used_bytes: usize = 0,
     gpa: std.mem.Allocator,
     io: std.Io,
 
     pub fn init(io: std.Io, gpa: std.mem.Allocator, cap: usize) ResponseStore {
-        return .{ .io = io, .gpa = gpa, .cap = cap };
+        return initWithByteCap(io, gpa, cap, default_max_bytes);
+    }
+
+    pub fn initWithByteCap(io: std.Io, gpa: std.mem.Allocator, cap: usize, max_bytes: usize) ResponseStore {
+        return .{ .io = io, .gpa = gpa, .cap = cap, .max_bytes = max_bytes };
+    }
+
+    pub fn usedBytes(self: *ResponseStore) usize {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.used_bytes;
     }
 
     /// Frees every record; a record still held is the holder's to release, and its release frees it.
@@ -743,16 +808,25 @@ pub const ResponseStore = struct {
         self.by_id.deinit(self.gpa);
     }
 
-    /// Take ownership of `sr`. Evicts the LRU tail if at capacity.
+    /// Take ownership of `sr`. Evicts LRU entries to satisfy both `cap` and `max_bytes`.
+    /// An entry larger than `max_bytes` (or when `cap == 0`) is dropped without evicting existing entries.
     /// `sr.id` must already be set.
     pub fn put(self: *ResponseStore, sr: *StoredResponse) !void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+        const entry_bytes = sr.approxBytes();
         if (self.by_id.get(sr.id)) |old| self.dropLocked(old);
-        if (self.by_id.count() >= self.cap) {
-            if (self.recency.last) |tail| self.dropLocked(@fieldParentPtr("list_node", tail));
+        if (self.cap == 0 or entry_bytes > self.max_bytes) {
+            sr.deinit();
+            return;
+        }
+        while (self.by_id.count() >= self.cap or self.used_bytes +| entry_bytes > self.max_bytes) {
+            const tail = self.recency.last orelse break;
+            self.dropLocked(@fieldParentPtr("list_node", tail));
         }
         try self.by_id.put(self.gpa, sr.id, sr);
+        sr.cached_bytes = entry_bytes;
+        self.used_bytes += entry_bytes;
         self.recency.prepend(&sr.list_node);
     }
 
@@ -786,6 +860,8 @@ pub const ResponseStore = struct {
     fn dropLocked(self: *ResponseStore, sr: *StoredResponse) void {
         _ = self.by_id.remove(sr.id);
         self.recency.remove(&sr.list_node);
+        self.used_bytes -|= sr.cached_bytes;
+        sr.cached_bytes = 0;
         sr.dropped = true;
         if (sr.holds == 0) sr.deinit();
     }
@@ -1448,4 +1524,136 @@ test "responses: a forced tool_choice is committed at the answer boundary on eve
     defer a.free(tools);
     try request_arm.expectSurfaceForcesCall("{\"type\":\"function\",\"name\":\"get_time\"}", tools, "get_time");
     try request_arm.expectSurfaceForcesCall("\"required\"", tools, null);
+}
+
+test "H-03: parseInput builds consecutive function_call tool_calls in linear heap memory" {
+    const a = testing.allocator;
+    const n_calls: usize = 500;
+    var body = std.ArrayList(u8).empty;
+    defer body.deinit(a);
+    try body.appendSlice(a, "[{\"role\":\"user\",\"content\":\"go\"}");
+    var tmp: [128]u8 = undefined;
+    for (0..n_calls) |i| {
+        try body.appendSlice(a, try std.fmt.bufPrint(&tmp, ",{{\"type\":\"function_call\",\"call_id\":\"c{d}\",\"name\":\"lookup\",\"arguments\":\"{{}}\"}}", .{i}));
+    }
+    try body.append(a, ']');
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, body.items, .{});
+    defer parsed.deinit();
+
+    var pi = try parseInput(a, parsed.value, null, null, null, .{});
+    defer pi.deinit();
+    try testing.expectEqual(@as(usize, 2), pi.messages.items.len);
+    try testing.expectEqual(n_calls, pi.messages.items[1].tool_calls.?.len);
+    // Linear accumulation keeps a single owned slice of N calls, never O(N^2) intermediate copies.
+    try testing.expectEqual(@as(usize, 1), pi.owned_tool_calls.items.len);
+    var retained_slots: usize = 0;
+    for (pi.owned_tool_calls.items) |s| retained_slots += s.len;
+    try testing.expectEqual(n_calls, retained_slots);
+
+    // Over-cap input arrays are rejected by parseInput as well.
+    var over = std.json.Array.init(a);
+    defer over.deinit();
+    try over.appendNTimes(.null, MAX_INPUT_ITEMS + 1);
+    try testing.expectError(error.TooManyInputItems, parseInput(a, .{ .array = over }, null, null, null, .{}));
+}
+
+test "H-06: makeId generates 128-bit CSPRNG hex IDs without predictable timestamp or counter" {
+    const a = testing.allocator;
+    const id1 = try makeId(testing.io, a, "resp");
+    defer a.free(id1);
+    const id2 = try makeId(testing.io, a, "resp");
+    defer a.free(id2);
+
+    try testing.expect(std.mem.startsWith(u8, id1, "resp_"));
+    try testing.expectEqual("resp_".len + 32, id1.len);
+    try testing.expectEqual("resp_".len + 32, id2.len);
+    for (id1["resp_".len..]) |c| {
+        try testing.expect((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
+    }
+    try testing.expect(!std.mem.eql(u8, id1, id2));
+}
+
+test "M-15: ResponseStore enforces byte budget and evicts LRU before count cap" {
+    const gpa = testing.allocator;
+    var store = ResponseStore.init(testing.io, gpa, 256);
+    defer store.deinit();
+
+    // 20 entries x 4 MiB = 80 MiB exceeds the 64 MiB default byte budget even though 20 < 256.
+    const chunk_len: usize = 4 * 1024 * 1024;
+    var id_buf: [32]u8 = undefined;
+    for (0..20) |i| {
+        const sr = try gpa.create(StoredResponse);
+        errdefer gpa.destroy(sr);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const aa = arena.allocator();
+        const id = try std.fmt.bufPrint(&id_buf, "big_{d}", .{i});
+        const payload = try aa.alloc(u8, chunk_len);
+        @memset(payload, 'a');
+        sr.* = .{
+            .id = try aa.dupe(u8, id),
+            .created_at = 0,
+            .model = try aa.dupe(u8, "m"),
+            .status = try aa.dupe(u8, "completed"),
+            .body_json = payload,
+            .history = &[_]chat_mod.Message{},
+            .arena = arena,
+        };
+        try store.put(sr);
+    }
+    // Oldest entries must have been evicted by the byte budget before hitting the 256 count cap.
+    if (store.acquire("big_0")) |sr| {
+        store.release(sr);
+        return error.ExpectedEvictedByByteCap;
+    }
+    const newest = store.acquire("big_19") orelse return error.ExpectedNewestRetained;
+    store.release(newest);
+    try testing.expect(store.usedBytes() <= ResponseStore.default_max_bytes);
+
+    // Tight byte-cap edge cases: LRU touch protection, delete accounting, and oversized single-entry rejection.
+    const makeSized = struct {
+        fn build(alloc: std.mem.Allocator, id: []const u8, payload_len: usize) !*StoredResponse {
+            const sr = try alloc.create(StoredResponse);
+            errdefer alloc.destroy(sr);
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            errdefer arena.deinit();
+            const aa = arena.allocator();
+            const payload = try aa.alloc(u8, payload_len);
+            @memset(payload, 'z');
+            sr.* = .{
+                .id = try aa.dupe(u8, id),
+                .created_at = 0,
+                .model = try aa.dupe(u8, "m"),
+                .status = try aa.dupe(u8, "completed"),
+                .body_json = payload,
+                .history = &[_]chat_mod.Message{},
+                .arena = arena,
+            };
+            return sr;
+        }
+    }.build;
+
+    const one = try makeSized(gpa, "s1", 512);
+    const one_bytes = one.approxBytes();
+    var tight = ResponseStore.initWithByteCap(testing.io, gpa, 64, one_bytes * 2 + 64);
+    defer tight.deinit();
+
+    try tight.put(one);
+    try tight.put(try makeSized(gpa, "s2", 512));
+    // Touch s1 so s2 becomes the LRU victim when s3 pushes over byte cap.
+    tight.release(tight.acquire("s1").?);
+    try tight.put(try makeSized(gpa, "s3", 512));
+    try testing.expect(tight.acquire("s2") == null);
+    tight.release(tight.acquire("s1").?);
+    tight.release(tight.acquire("s3").?);
+    try testing.expect(tight.usedBytes() <= tight.max_bytes);
+
+    // A single entry exceeding max_bytes is dropped without evicting s1/s3 or leaking.
+    try tight.put(try makeSized(gpa, "huge", one_bytes * 4));
+    try testing.expect(tight.acquire("huge") == null);
+    tight.release(tight.acquire("s1").?);
+    tight.release(tight.acquire("s3").?);
+    try testing.expect(tight.delete("s1"));
+    try testing.expect(tight.delete("s3"));
+    try testing.expectEqual(@as(usize, 0), tight.usedBytes());
 }

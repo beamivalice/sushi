@@ -61,6 +61,14 @@ pub const KVQuantConfig = struct {
                 if (i == 8) return affine(8);
                 return null;
             },
+            .number_string => |s| {
+                const i = std.fmt.parseInt(i64, s, 10) catch return null;
+                if (i == 0 or i == 16) return dense;
+                if (i == 4) return affine(4);
+                if (i == 6) return affine(6);
+                if (i == 8) return affine(8);
+                return null;
+            },
             else => return null,
         }
     }

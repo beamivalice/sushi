@@ -13,6 +13,9 @@ const repl_tools = @import("repl_tools.zig");
 
 /// The browser orchestrates calls; this local-only bridge shares the REPL's restrictions.
 pub fn handleWebTools(allocator: std.mem.Allocator, stream: *http_conn.Conn, headers: []const u8, body: []const u8) !void {
+    if (!std.mem.eql(u8, http_head.requestLine(headers).method, "POST")) {
+        return http_conn.sendMethodNotAllowed(allocator, stream, "/v1/tools", "POST");
+    }
     const origin = http_head.value(headers, "origin") orelse "";
     if (!http_conn.peerIsLoopback(stream) or !update_mod.isLoopbackHost(server_state.listen_host) or
         !update_mod.originMatches(origin, server_state.listen_host, server_state.listen_port))
@@ -205,5 +208,38 @@ test "web tools: the folder picker names why a folder will not open, and only a 
         defer t.allocator.free(response);
         try t.expect(std.mem.indexOf(u8, response, c.status) != null);
         try t.expect(std.mem.indexOf(u8, http.responseBody(response), c.contains) != null);
+    }
+}
+
+test "M-11: handleWebTools rejects non-POST methods such as OPTIONS without executing tools" {
+    const t = std.testing;
+    const old_host = server_state.listen_host;
+    const old_port = server_state.listen_port;
+    defer {
+        server_state.listen_host = old_host;
+        server_state.listen_port = old_port;
+    }
+    server_state.listen_host = "127.0.0.1";
+    server_state.listen_port = 12345;
+    for ([_][]const u8{ "OPTIONS", "GET" }) |method| {
+        const headers = try std.fmt.allocPrint(t.allocator, "{s} /v1/tools HTTP/1.1\r\nOrigin: http://localhost:12345\r\n", .{method});
+        defer t.allocator.free(headers);
+        var sv: [2]std.posix.fd_t = undefined;
+        try t.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: http_conn.Conn = undefined;
+        http_conn.Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = .loopback(0) } } }, t.io);
+        try handleWebTools(t.allocator, &conn, headers, "{\"browse\":true}");
+        _ = std.c.close(sv[0]);
+        var out = std.ArrayList(u8).empty;
+        defer out.deinit(t.allocator);
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            const n = std.c.read(sv[1], &buf, buf.len);
+            if (n <= 0) break;
+            try out.appendSlice(t.allocator, buf[0..@intCast(n)]);
+        }
+        try t.expect(std.mem.startsWith(u8, out.items, "HTTP/1.1 405 "));
+        try t.expect(std.mem.indexOf(u8, http.responseBody(out.items), "directories") == null);
     }
 }

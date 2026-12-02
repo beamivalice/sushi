@@ -49,11 +49,12 @@ const testing = std.testing;
 /// Bounded LRU; lost on restart. `serve` makes it before the first connection and drops it after the last.
 var global_response_store: ?responses_mod.ResponseStore = null;
 const RESPONSE_STORE_CAP: usize = 256;
+const RESPONSE_STORE_MAX_BYTES: usize = responses_mod.ResponseStore.default_max_bytes;
 const DEFAULT_STRUCTURED_OUTPUT_MAX_TOKENS: u32 = 2048;
 
 pub fn initGlobalResponseStore(io: std.Io, gpa: std.mem.Allocator) void {
     std.debug.assert(global_response_store == null);
-    global_response_store = responses_mod.ResponseStore.init(io, gpa, RESPONSE_STORE_CAP);
+    global_response_store = responses_mod.ResponseStore.initWithByteCap(io, gpa, RESPONSE_STORE_CAP, RESPONSE_STORE_MAX_BYTES);
 }
 
 pub fn responseStore() *responses_mod.ResponseStore {
@@ -74,6 +75,10 @@ pub const ResponsesTurn = struct {
     prev_history: ?[]const chat_mod.Message = null,
     /// A finished response that would be stored goes here, the caller's to own, instead of into the store.
     kept: ?*?*responses_mod.StoredResponse = null,
+    /// Pre-parsed root object (`.parse_numbers = false`) from WebSocket ingress so the turn is parsed once.
+    preparsed_root: ?std.json.ObjectMap = null,
+    /// WebSocket turns always stream events and store the resulting turn (into `kept` when `store: false`).
+    ws_force_stream_and_store: bool = false,
 };
 
 fn responsesStoresFinish(finish_reason: []const u8, requested: bool) bool {
@@ -237,7 +242,12 @@ pub fn handleResponsesCompact(
     // Compaction drops images, so none is decoded.
     var pi = responses_mod.parseInput(allocator, input_val, instructions, prev_messages, null, .{}) catch |err| {
         log.warn("POST /v1/responses/compact -> 400 (input parse: {s})\n", .{@errorName(err)});
-        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Failed to parse input", 400);
+        var msg_buf: [128]u8 = undefined;
+        const msg = if (err == error.TooManyInputItems)
+            request_parse.fieldFault(&msg_buf, "'input' may have at most {d} items", .{responses_mod.MAX_INPUT_ITEMS})
+        else
+            "Failed to parse input";
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", msg, 400);
         return;
     };
     defer pi.deinit();
@@ -429,7 +439,6 @@ fn resolveResponsesTools(
     stream: *Conn,
     lm: *LoadedModel,
     root: std.json.ObjectMap,
-    spelled: std.json.ObjectMap,
     effort_snap: *const effort_mod.Snapshot,
     out: *ResponsesRequest,
 ) !bool {
@@ -439,7 +448,7 @@ fn resolveResponsesTools(
     if (out.tool_choice == .none) out.has_tools = false;
 
     if (out.has_tools) {
-        if (spelled.get("tools")) |tools_val| if (tools_val == .array) {
+        if (root.get("tools")) |tools_val| if (tools_val == .array) {
             const reshaped = try responses_mod.buildToolsJson(allocator, tools_val.array);
             out.tools_json = reshaped;
             out.tools_json_owned = true;
@@ -479,7 +488,6 @@ fn parseResponsesRequest(
     stream: *Conn,
     lm: *LoadedModel,
     req: request_fields.Checked(.responses),
-    spelled: std.json.ObjectMap,
     input_val: std.json.Value,
     turn: ResponsesTurn,
     out: *ResponsesRequest,
@@ -489,10 +497,10 @@ fn parseResponsesRequest(
 
     out.instructions = req.text("instructions");
     out.prev_id = req.text("previous_response_id");
-    out.should_store = req.flag("store") orelse true;
+    out.should_store = if (turn.ws_force_stream_and_store) true else (req.flag("store") orelse true);
     // A WebSocket `store:false` turn comes forced to store and is kept on its connection (`turn.kept`).
     out.store_echo = out.should_store and turn.kept == null;
-    out.is_stream = req.flag("stream") orelse false;
+    out.is_stream = if (turn.ws_force_stream_and_store) true else (req.flag("stream") orelse false);
 
     if (!try parseResponsesTextFormat(allocator, stream, root, out)) return false;
     out.has_current_tool_output = responses_mod.inputContainsFunctionCallOutput(input_val);
@@ -535,7 +543,7 @@ fn parseResponsesRequest(
 
     const effort_snap = effort_mod.snapshot();
     if (!try resolveResponsesReasoning(allocator, stream, lm, req, &effort_snap, out)) return false;
-    if (!try resolveResponsesTools(allocator, stream, lm, root, spelled, &effort_snap, out)) return false;
+    if (!try resolveResponsesTools(allocator, stream, lm, root, &effort_snap, out)) return false;
 
     out.model_name = req.text("model") orelse request_policy.servedModelId(lm, config);
     out.cache_key = request_parse.requestCacheKey(root);
@@ -598,7 +606,12 @@ fn prepareResponsesPrompt(
 
     out.pi = responses_mod.parseInput(allocator, input_val, cfg.instructions, prev_messages, request_media.decodeImageUrlInto, request_media.visionPreprocFromConfig(config)) catch |err| {
         log.warn("POST /v1/responses -> 400 (input parse: {s})\n", .{@errorName(err)});
-        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Failed to parse input", 400);
+        var msg_buf: [128]u8 = undefined;
+        const msg = if (err == error.TooManyInputItems)
+            request_parse.fieldFault(&msg_buf, "'input' may have at most {d} items", .{responses_mod.MAX_INPUT_ITEMS})
+        else
+            "Failed to parse input";
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", msg, 400);
         return false;
     };
     out.pi_init = true;
@@ -1066,15 +1079,16 @@ fn handleResponsesInner(
     const chat_config = lm.chat_config.?;
     const config = lm.config.?;
 
-    const parsed = (try request_ingress.parseBodyObject(allocator, stream, body, "/v1/responses", false)) orelse return;
-    defer parsed.deinit();
-    const root = parsed.object;
-    // The input and the tools are read with numbers as spelled (`request_parse.parseSpelled`).
-    const spelled = try request_parse.parseSpelled(allocator, body);
-    defer spelled.deinit();
+    var parsed_owned: ?request_model.ParsedObject = null;
+    defer if (parsed_owned) |p| p.deinit();
+    const root: std.json.ObjectMap = if (turn.preparsed_root) |r| r else blk: {
+        const parsed = (try request_ingress.parseBodyObject(allocator, stream, body, "/v1/responses", false)) orelse return;
+        parsed_owned = parsed;
+        break :blk parsed.object;
+    };
 
     const req = (try request_ingress.checkFields(.responses, allocator, stream, root, "/v1/responses", false)) orelse return;
-    const input_val = spelled.value.object.get("input") orelse {
+    const input_val = root.get("input") orelse {
         try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'input' is a required field", 400);
         return;
     };
@@ -1082,7 +1096,7 @@ fn handleResponsesInner(
     defer request_policy.clearEffortNotice(stream);
     var cfg: ResponsesRequest = .{};
     defer cfg.deinit(allocator);
-    if (!try parseResponsesRequest(allocator, stream, lm, req, spelled.value.object, input_val, turn, &cfg)) return;
+    if (!try parseResponsesRequest(allocator, stream, lm, req, input_val, turn, &cfg)) return;
 
     var prompt: ResponsesPrompt = .{};
     defer prompt.deinit(allocator);
@@ -1919,17 +1933,19 @@ const ResponsesSink = struct {
             },
             .tool_beat => |tb| switch (tb.beat) {
                 .open => {
-                    const id = try responses_mod.makeId(self.stream.io, self.allocator, "fc");
-                    errdefer self.allocator.free(id);
+                    var id: ?[]u8 = try responses_mod.makeId(self.stream.io, self.allocator, "fc");
+                    errdefer if (id) |owned| self.allocator.free(owned);
                     const idx = self.claimIndex();
                     try emitResponsesFunctionCallAdded(self.allocator, self.stream, self.seq, idx, .{
-                        .id = id,
+                        .id = id.?,
                         .call_id = tb.opened.id,
                         .name = tb.opened.name,
                         .namespace = responsesCallNamespace(self.request_tools, tb.opened.name),
                         .arguments = "",
                     });
-                    self.call_item_id = id;
+                    if (self.call_item_id) |old| self.allocator.free(old);
+                    self.call_item_id = id.?;
+                    id = null;
                     self.call_item_index = idx;
                     try emitResponsesFunctionCallDelta(self.allocator, self.stream, self.seq, self.call_item_index, self.call_item_id.?, "");
                 },
@@ -2898,6 +2914,9 @@ test "responses SSE characterization: created, reasoning, message, function_call
     var sv: [2]std.posix.fd_t = undefined;
     try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
     defer _ = std.c.close(sv[1]);
+    const wide: c_int = 256 * 1024;
+    _ = std.c.setsockopt(sv[0], std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&wide), @sizeOf(c_int));
+    _ = std.c.setsockopt(sv[1], std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&wide), @sizeOf(c_int));
     var conn: Conn = undefined;
     Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
     var driver = Driver{ .sch = &sch, .tokens = seq_tokens.items };
@@ -3021,6 +3040,10 @@ fn runResponsesWireTest(
     var sv: [2]std.posix.fd_t = undefined;
     try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
     defer _ = std.c.close(sv[1]);
+    // macOS AF_UNIX default SO_SNDBUF is 8 KiB; widen so full SSE streams never deadlock before reading.
+    const wide: c_int = 256 * 1024;
+    _ = std.c.setsockopt(sv[0], std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&wide), @sizeOf(c_int));
+    _ = std.c.setsockopt(sv[1], std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&wide), @sizeOf(c_int));
     var conn: Conn = undefined;
     Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
     var driver = Driver{ .sch = sch, .tokens = tokens };
@@ -3222,6 +3245,9 @@ test "responses stream arms may_continue and single-counts metrics across contin
     var sv: [2]std.posix.fd_t = undefined;
     try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
     defer _ = std.c.close(sv[1]);
+    const wide: c_int = 256 * 1024;
+    _ = std.c.setsockopt(sv[0], std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&wide), @sizeOf(c_int));
+    _ = std.c.setsockopt(sv[1], std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&wide), @sizeOf(c_int));
     var conn: Conn = undefined;
     Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
     const think_seq = [_]u32{ open_id, 'h', 'm', 'm', close_id };
@@ -3275,6 +3301,8 @@ test "responses stream arms may_continue and single-counts metrics across contin
     var sv2: [2]std.posix.fd_t = undefined;
     try testing.expect(std.c.socketpair(1, 1, 0, &sv2) == 0);
     defer _ = std.c.close(sv2[1]);
+    _ = std.c.setsockopt(sv2[0], std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&wide), @sizeOf(c_int));
+    _ = std.c.setsockopt(sv2[1], std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&wide), @sizeOf(c_int));
     var conn2: Conn = undefined;
     Conn.init(&conn2, .{ .socket = .{ .handle = sv2[0], .address = undefined } }, testing.io);
     var drv2 = Driver{ .sch = &sch, .gen = &gen2, .slot_ref = &second_slot_ref, .first_tokens = &normal_seq };
@@ -4534,33 +4562,42 @@ test "responses live_tool_gate: responsesCallDropped handles same-name, differen
 const WsConnT = ws_mod.WsConn(Conn);
 
 /// Connection-local LRU cache for `store: false` continuations on a WS session.
-/// Bounded by `cap` (default 64) so long sessions cannot grow unboundedly.
+/// Bounded by BOTH `cap` (default 64) and `max_bytes` (default 16 MiB) so long sessions
+/// or large conversations cannot pin unbounded heap memory.
 /// Each entry owns its arena (StoredResponse.deinit frees both).
 const WsLocalCache = struct {
     const default_cap: usize = 64;
+    const default_max_bytes: usize = 16 * 1024 * 1024;
 
     map: std.StringHashMapUnmanaged(*responses_mod.StoredResponse) = .{},
     order: std.DoublyLinkedList = .{},
     cap: usize = default_cap,
+    max_bytes: usize = default_max_bytes,
+    used_bytes: usize = 0,
     gpa: std.mem.Allocator,
 
     fn put(self: *WsLocalCache, sr: *responses_mod.StoredResponse) !void {
+        const entry_bytes = sr.approxBytes();
         if (self.map.fetchRemove(sr.id)) |kv| {
             self.order.remove(&kv.value.list_node);
+            self.used_bytes -|= kv.value.cached_bytes;
             kv.value.deinit();
         }
-        if (self.cap == 0) {
+        if (self.cap == 0 or entry_bytes > self.max_bytes) {
             sr.deinit();
             return;
         }
-        while (self.map.count() >= self.cap) {
+        while (self.map.count() >= self.cap or self.used_bytes +| entry_bytes > self.max_bytes) {
             const tail = self.order.last orelse break;
             const victim: *responses_mod.StoredResponse = @fieldParentPtr("list_node", tail);
             _ = self.map.remove(victim.id);
             self.order.remove(tail);
+            self.used_bytes -|= victim.cached_bytes;
             victim.deinit();
         }
         try self.map.put(self.gpa, sr.id, sr);
+        sr.cached_bytes = entry_bytes;
+        self.used_bytes += entry_bytes;
         self.order.prepend(&sr.list_node);
     }
 
@@ -4574,6 +4611,7 @@ const WsLocalCache = struct {
     fn evict(self: *WsLocalCache, id: []const u8) void {
         if (self.map.fetchRemove(id)) |kv| {
             self.order.remove(&kv.value.list_node);
+            self.used_bytes -|= kv.value.cached_bytes;
             kv.value.deinit();
         }
     }
@@ -4585,6 +4623,7 @@ const WsLocalCache = struct {
             _ = self.map.remove(sr.id);
             sr.deinit();
         }
+        self.used_bytes = 0;
         self.map.deinit(self.gpa);
     }
 };
@@ -4798,8 +4837,6 @@ fn wsServeTurns(allocator: std.mem.Allocator, stream: *Conn, ws_conn: *WsConnT, 
             .ok => |c| c,
         };
         const want_user_store: bool = turn_req.flag("store") orelse true;
-        const body = try buildResponsesBodyFromWsRequest(allocator, root);
-        defer allocator.free(body);
 
         stream.ws_mode = &bridge;
         defer stream.ws_mode = null;
@@ -4809,7 +4846,12 @@ fn wsServeTurns(allocator: std.mem.Allocator, stream: *Conn, ws_conn: *WsConnT, 
         const lm = (try models.hold(allocator, stream, model_id)) orelse continue;
         defer models.release(lm);
         var kept: ?*responses_mod.StoredResponse = null;
-        const turn_result = handleResponses(allocator, stream, body, lm, .{ .prev_history = prev_history, .kept = if (want_user_store) null else &kept });
+        const turn_result = handleResponses(allocator, stream, "", lm, .{
+            .prev_history = prev_history,
+            .kept = if (want_user_store) null else &kept,
+            .preparsed_root = root,
+            .ws_force_stream_and_store = true,
+        });
         if (kept) |sr| local_cache.put(sr) catch sr.deinit();
         turn_result catch |err| {
             log.warn("WS handleResponses error: {s}\n", .{@errorName(err)});
@@ -4822,45 +4864,6 @@ fn wsServeTurns(allocator: std.mem.Allocator, stream: *Conn, ws_conn: *WsConnT, 
             if (turn_failed) local_cache.evict(prev_id_owned.?);
         }
     }
-}
-
-/// Reshape a WS `response.create` JSON object into an OpenAI-Responses HTTP request body.
-fn buildResponsesBodyFromWsRequest(allocator: std.mem.Allocator, root: std.json.ObjectMap) ![]u8 {
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(allocator);
-    try buf.append(allocator, '{');
-    var first = true;
-    var stream_seen = false;
-    var store_seen = false;
-    var iter = root.iterator();
-    while (iter.next()) |entry| {
-        const k = entry.key_ptr.*;
-        if (std.mem.eql(u8, k, "type")) continue;
-        if (std.mem.eql(u8, k, "stream")) stream_seen = true;
-        if (std.mem.eql(u8, k, "store")) store_seen = true;
-        if (!first) try buf.append(allocator, ',');
-        first = false;
-        const ek = try json_text.jsonEscape(allocator, k);
-        defer allocator.free(ek);
-        try buf.appendSlice(allocator, ek);
-        try buf.append(allocator, ':');
-        if (std.mem.eql(u8, k, "stream") or std.mem.eql(u8, k, "store")) {
-            try buf.appendSlice(allocator, "true");
-        } else {
-            try json_text.appendValue(allocator, &buf, entry.value_ptr.*);
-        }
-    }
-    if (!stream_seen) {
-        if (!first) try buf.append(allocator, ',');
-        first = false;
-        try buf.appendSlice(allocator, "\"stream\":true");
-    }
-    if (!store_seen) {
-        if (!first) try buf.append(allocator, ',');
-        try buf.appendSlice(allocator, "\"store\":true");
-    }
-    try buf.append(allocator, '}');
-    return try buf.toOwnedSlice(allocator);
 }
 
 fn renderQwenForResponsesTest(a: std.mem.Allocator, messages: []const chat_mod.Message) ![]const u8 {
@@ -5000,4 +5003,113 @@ test "WsLocalCache bounds entries at cap and evicts LRU cleanly without leaks" {
     try t.expect(wide.get("chain_0") == null);
     try t.expect(wide.get("chain_15") == null);
     try t.expect(wide.get("chain_16") != null);
+}
+
+test "M-38: ResponsesSink.emitEvents does not double-free call_item_id on mid-stream disconnect" {
+    const a = testing.allocator;
+    const FailOnSecond = struct {
+        writes: usize = 0,
+        fn send(impl: *anyopaque, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(impl));
+            self.writes += 1;
+            if (self.writes >= 2) return error.BrokenPipe;
+        }
+    };
+    var flaker: FailOnSecond = .{};
+    var bridge: WsBridge = .{ .impl = &flaker, .sendTextFn = &FailOnSecond.send };
+    var wire: http_conn.TestWire = undefined;
+    try wire.init();
+    defer wire.deinit();
+    wire.conn.ws_mode = &bridge;
+
+    var seq_num: u64 = 0;
+    var sink = ResponsesSink{ .allocator = a, .stream = &wire.conn, .seq = &seq_num };
+    defer sink.deinit();
+
+    var call_id = "call_1".*;
+    var call_name = "lookup".*;
+    const evs = [_]reply_stream.Event{
+        .{ .tool_beat = .{ .beat = .open, .opened = .{ .id = &call_id, .name = &call_name } } },
+    };
+    // 1st write (output_item.added) succeeds and transfers `id` to `sink.call_item_id`;
+    // 2nd write (function_call_arguments.delta) fails — errdefer must NOT free `id` again.
+    try testing.expectError(error.BrokenPipe, sink.emitEvents(&evs));
+    try testing.expect(sink.call_item_id != null);
+}
+
+test "M-15: WsLocalCache enforces byte budget and evicts LRU before count cap" {
+    const t = std.testing;
+    var cache: WsLocalCache = .{ .gpa = t.allocator };
+    defer cache.deinit();
+
+    // 10 entries x 2 MiB = 20 MiB exceeds the 16 MiB default WS byte budget even though 10 < 64.
+    const chunk_len: usize = 2 * 1024 * 1024;
+    var id_buf: [32]u8 = undefined;
+    for (0..10) |i| {
+        const sr = try t.allocator.create(responses_mod.StoredResponse);
+        errdefer t.allocator.destroy(sr);
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        errdefer arena.deinit();
+        const aa = arena.allocator();
+        const id = try std.fmt.bufPrint(&id_buf, "ws_big_{d}", .{i});
+        const payload = try aa.alloc(u8, chunk_len);
+        @memset(payload, 'w');
+        sr.* = .{
+            .id = try aa.dupe(u8, id),
+            .created_at = 0,
+            .model = try aa.dupe(u8, "m"),
+            .status = try aa.dupe(u8, "completed"),
+            .body_json = payload,
+            .history = &.{},
+            .arena = arena,
+        };
+        try cache.put(sr);
+    }
+    try t.expect(cache.get("ws_big_0") == null);
+    try t.expect(cache.get("ws_big_9") != null);
+    try t.expect(cache.used_bytes <= WsLocalCache.default_max_bytes);
+
+    // Tight byte-cap checks: LRU touch, oversized entry rejection, and evict accounting.
+    const makeWsSized = struct {
+        fn build(alloc: std.mem.Allocator, id: []const u8, payload_len: usize) !*responses_mod.StoredResponse {
+            const sr = try alloc.create(responses_mod.StoredResponse);
+            errdefer alloc.destroy(sr);
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            errdefer arena.deinit();
+            const aa = arena.allocator();
+            const payload = try aa.alloc(u8, payload_len);
+            @memset(payload, 'x');
+            sr.* = .{
+                .id = try aa.dupe(u8, id),
+                .created_at = 0,
+                .model = try aa.dupe(u8, "m"),
+                .status = try aa.dupe(u8, "completed"),
+                .body_json = payload,
+                .history = &.{},
+                .arena = arena,
+            };
+            return sr;
+        }
+    }.build;
+
+    const first = try makeWsSized(t.allocator, "w1", 512);
+    const unit_bytes = first.approxBytes();
+    var tight: WsLocalCache = .{ .gpa = t.allocator, .cap = 64, .max_bytes = unit_bytes * 2 + 64 };
+    defer tight.deinit();
+    try tight.put(first);
+    try tight.put(try makeWsSized(t.allocator, "w2", 512));
+    try t.expect(tight.get("w1") != null); // Touch w1 -> w2 becomes LRU victim.
+    try tight.put(try makeWsSized(t.allocator, "w3", 512));
+    try t.expect(tight.get("w2") == null);
+    try t.expect(tight.get("w1") != null);
+    try t.expect(tight.get("w3") != null);
+    try t.expect(tight.used_bytes <= tight.max_bytes);
+
+    // Oversized single entry is dropped cleanly without evicting w1/w3.
+    try tight.put(try makeWsSized(t.allocator, "too_big", unit_bytes * 4));
+    try t.expect(tight.get("too_big") == null);
+    try t.expect(tight.get("w1") != null);
+    tight.evict("w1");
+    tight.evict("w3");
+    try t.expectEqual(@as(usize, 0), tight.used_bytes);
 }

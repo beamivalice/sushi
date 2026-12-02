@@ -93,6 +93,8 @@ const chat_messages_responses = [_]Surface{ .chat, .messages, .responses };
 const constraint_hint = "constrain the output with a JSON schema: response_format (chat), text.format (Responses) or output_config.format (Messages)";
 const sampler_hint = "this server samples with temperature, top_k, top_p and min_p only";
 
+pub const MAX_COMPLETION_LOGPROBS: u32 = 20;
+
 pub const rows = [_]Row{
     // The routing id: every surface reads it, and only null or absence means "the default", never a value of another type.
     .{ .key = "model", .kind = .text, .on = &every_surface },
@@ -121,7 +123,7 @@ pub const rows = [_]Row{
     .{ .key = "n", .kind = .one_choice, .on = &all },
     .{ .key = "logit_bias", .kind = .{ .shaped = logitBiasFault }, .on = &chat_completions },
     .{ .key = "logprobs", .kind = .{ .not_served = .flag }, .on = &.{.chat} },
-    .{ .key = "logprobs", .kind = .{ .whole = .{ .min = 0, .max = 2048 } }, .on = &.{.completions} },
+    .{ .key = "logprobs", .kind = .{ .whole = .{ .min = 0, .max = MAX_COMPLETION_LOGPROBS } }, .on = &.{.completions} },
     .{ .key = "top_logprobs", .kind = .{ .not_served = .count }, .on = &chat_responses },
     .{ .key = "include", .kind = .{ .shaped = includeFault }, .on = &.{.responses} },
     .{ .key = "enable_mtp", .kind = .flag, .on = &all },
@@ -181,6 +183,10 @@ fn numberOf(v: std.json.Value) ?f64 {
     return switch (v) {
         .integer => |i| @floatFromInt(i),
         .float => |f| if (std.math.isFinite(f)) f else null,
+        .number_string => |s| blk: {
+            const f = std.fmt.parseFloat(f64, s) catch break :blk null;
+            break :blk if (std.math.isFinite(f)) f else null;
+        },
         else => null,
     };
 }
@@ -405,8 +411,8 @@ pub fn Checked(comptime surface: Surface) type {
             if (t != .string) unreachable;
             const kind = std.meta.stringToEnum(ThinkingKind, t.string) orelse unreachable;
             const budget: ?i32 = if (v.object.get("budget_tokens")) |b| switch (b) {
-                .integer => |i| std.math.cast(i32, i) orelse unreachable,
-                else => null,
+                .null => null,
+                else => std.math.cast(i32, request_parse.exactInt(b) orelse unreachable) orelse unreachable,
             } else null;
             return .{ .kind = kind, .budget_tokens = budget };
         }
@@ -440,6 +446,7 @@ fn numberValue(v: std.json.Value) ?f32 {
     return switch (v) {
         .float => |f| @floatCast(f),
         .integer => |i| @floatFromInt(i),
+        .number_string => |s| @floatCast(std.fmt.parseFloat(f64, s) catch unreachable),
         .null => null,
         else => unreachable,
     };
@@ -501,7 +508,8 @@ fn thinkingFault(_: []u8, _: Surface, v: std.json.Value) ?[]const u8 {
     const ok = t == .string and (std.mem.eql(u8, t.string, "enabled") or std.mem.eql(u8, t.string, "disabled") or std.mem.eql(u8, t.string, "adaptive"));
     if (!ok) return "'thinking.type' must be enabled, disabled or adaptive";
     if (v.object.get("budget_tokens")) |b| if (b != .null) {
-        if (b != .integer or b.integer < std.math.minInt(i32) or b.integer > std.math.maxInt(i32)) return "'thinking.budget_tokens' must be an integer that fits in 32 bits";
+        const i = request_parse.exactInt(b) orelse return "'thinking.budget_tokens' must be an integer that fits in 32 bits";
+        if (i < std.math.minInt(i32) or i > std.math.maxInt(i32)) return "'thinking.budget_tokens' must be an integer that fits in 32 bits";
     };
     return null;
 }
@@ -700,7 +708,12 @@ fn systemFault(_: []u8, _: Surface, v: std.json.Value) ?[]const u8 {
 fn inputFault(buf: []u8, _: Surface, v: std.json.Value) ?[]const u8 {
     return switch (v) {
         .string => null,
-        .array => |a| conversationFault(buf, "input", a.items, &chat_mod.request_roles, true),
+        .array => |a| {
+            if (a.items.len > request_parse.MAX_INPUT_ITEMS) {
+                return fieldFault(buf, "'input' may have at most {d} items", .{request_parse.MAX_INPUT_ITEMS});
+            }
+            return conversationFault(buf, "input", a.items, &chat_mod.request_roles, true);
+        },
         else => "'input' must be a string or an array of input items",
     };
 }
@@ -960,16 +973,16 @@ test "logprobs are refused by name on every surface that read them, accepted onl
         .{ .surface = .chat, .body = "{\"top_logprobs\":3}", .field = "top_logprobs" },
         .{ .surface = .chat, .body = "{\"logprobs\":false,\"top_logprobs\":3}", .field = "top_logprobs" },
         .{ .surface = .chat, .body = "{\"top_logprobs\":\"0\"}", .field = "top_logprobs" },
-        // Legacy completions: whole integer 0..2048 asks for logprobs (0 = sampled token's logprob with empty top_logprobs); absent or null is off.
+        // Legacy completions: whole integer 0..20 asks for logprobs (0 = sampled token's logprob with empty top_logprobs); absent or null is off.
         .{ .surface = .completions, .body = "{}", .field = null },
         .{ .surface = .completions, .body = "{\"logprobs\":null}", .field = null },
         .{ .surface = .completions, .body = "{\"logprobs\":0}", .field = null },
         .{ .surface = .completions, .body = "{\"logprobs\":1}", .field = null },
         .{ .surface = .completions, .body = "{\"logprobs\":20}", .field = null },
-        .{ .surface = .completions, .body = "{\"logprobs\":1024}", .field = null },
-        .{ .surface = .completions, .body = "{\"logprobs\":2048}", .field = null },
         .{ .surface = .completions, .body = "{\"logprobs\":-1}", .field = "logprobs" },
-        .{ .surface = .completions, .body = "{\"logprobs\":2049}", .field = "logprobs" },
+        .{ .surface = .completions, .body = "{\"logprobs\":21}", .field = "logprobs" },
+        .{ .surface = .completions, .body = "{\"logprobs\":1024}", .field = "logprobs" },
+        .{ .surface = .completions, .body = "{\"logprobs\":2048}", .field = "logprobs" },
         .{ .surface = .completions, .body = "{\"logprobs\":true}", .field = "logprobs" },
         .{ .surface = .completions, .body = "{\"logprobs\":\"2\"}", .field = "logprobs" },
         // Responses: `top_logprobs` is off at 0, and the output-text logprobs entry of `include` is refused.
@@ -1385,4 +1398,74 @@ test "Messages serves a custom tool and refuses every other typed tool, naming i
     var buf: [320]u8 = undefined;
     const why = fault(&buf, .messages, parsed.value.object).?;
     try testing.expect(std.mem.indexOf(u8, why, "bash_20250124") != null);
+}
+
+test "H-03: inputFault rejects over-cap Responses input arrays" {
+    const a = testing.allocator;
+    var body = std.ArrayList(u8).empty;
+    defer body.deinit(a);
+    try body.appendSlice(a, "{\"input\":[");
+    for (0..8193) |i| {
+        if (i > 0) try body.append(a, ',');
+        try body.appendSlice(a, "{\"role\":\"user\",\"content\":\"x\"}");
+    }
+    try body.appendSlice(a, "]}");
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, body.items, .{});
+    defer parsed.deinit();
+    var buf: [320]u8 = undefined;
+    const why = fault(&buf, .responses, parsed.value.object) orelse return error.ExpectedOverCapRefusal;
+    try testing.expect(std.mem.indexOf(u8, why, "'input'") != null);
+}
+
+test "M-46: /v1/completions caps logprobs at 20 and rejects higher values" {
+    try expectCases(&.{
+        .{ .surface = .completions, .body = "{\"logprobs\":0}", .field = null },
+        .{ .surface = .completions, .body = "{\"logprobs\":20}", .field = null },
+        .{ .surface = .completions, .body = "{\"logprobs\":21}", .field = "logprobs" },
+        .{ .surface = .completions, .body = "{\"logprobs\":1024}", .field = "logprobs" },
+        .{ .surface = .completions, .body = "{\"logprobs\":2048}", .field = "logprobs" },
+    });
+}
+
+test "M-87: single parseBodyObject preserves spelled numbers while passing request_fields validation" {
+    const request_model = @import("request_model.zig");
+    const a = testing.allocator;
+    const body =
+        \\{"temperature":0.5,"top_k":40.0,"max_tokens":128,"seed":-1,"kv_quant":4,
+        \\"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"default":1.0,"maximum":1e22}}}}}]}
+    ;
+    const doc = switch (try request_model.parseBodyObject(a, body)) {
+        .ok => |d| d,
+        else => return error.UnexpectedParseFailure,
+    };
+    defer doc.deinit();
+
+    // The single parsed tree must preserve number spelling for template/tool serialization.
+    const tools_json = (try request_parse.chatToolsJson(a, doc.object)).?;
+    defer a.free(tools_json);
+    try testing.expect(std.mem.indexOf(u8, tools_json, "\"default\":1.0") != null);
+    try testing.expect(std.mem.indexOf(u8, tools_json, "\"maximum\":1e22") != null);
+
+    // And the exact same parsed tree must validate and decode scalar fields cleanly.
+    var buf: [320]u8 = undefined;
+    const checked = switch (check(.chat, &buf, doc.object)) {
+        .ok => |c| c,
+        .fault => return error.UnexpectedFieldFault,
+    };
+    try testing.expectApproxEqAbs(@as(f32, 0.5), checked.number("temperature").?, 1e-6);
+    try testing.expectEqual(@as(?u32, 40), checked.topK());
+    try testing.expectEqual(@as(?u64, null), checked.seed());
+    try testing.expectEqual(@as(u8, 4), request_parse.parseKvQuantOverride(doc.object).?.bits);
+
+    // Anthropic thinking.budget_tokens must also work on the single spelled parse.
+    const msg_doc = switch (try request_model.parseBodyObject(a, "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":1024}}")) {
+        .ok => |d| d,
+        else => return error.UnexpectedParseFailure,
+    };
+    defer msg_doc.deinit();
+    const msg_checked = switch (check(.messages, &buf, msg_doc.object)) {
+        .ok => |c| c,
+        .fault => return error.UnexpectedFieldFault,
+    };
+    try testing.expectEqual(@as(?i32, 1024), msg_checked.thinking().?.budget_tokens);
 }

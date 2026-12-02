@@ -259,10 +259,13 @@ pub fn extractTopLevelModel(allocator: std.mem.Allocator, body: []const u8) std.
     return .{ .ok = model_val };
 }
 
-/// Parses a JSON request body into a root object (`std.json.Value.object`), distinguishing
-/// duplicate top-level `"model"` keys from general syntax/duplicate-field errors and non-object JSON.
+/// Parses a JSON request body ONCE into a root object (`std.json.Value.object`) with
+/// `.parse_numbers = false` so numbers preserve their exact client spelling (`1.0`, `1e22`)
+/// for prompt/tool serialization while scalar validators decode them on demand without a
+/// second full-body JSON parse. Distinguishes duplicate top-level `"model"` keys from
+/// general syntax/duplicate-field errors and non-object JSON.
 pub fn parseBodyObject(allocator: std.mem.Allocator, body: []const u8) std.mem.Allocator.Error!BodyObject {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch |err| switch (err) {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.DuplicateField => {
             var res = try extractTopLevelModel(allocator, body);
