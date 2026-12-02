@@ -3,8 +3,10 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const trunk_mod = @import("../trunk.zig");
 const mtp_mod = @import("../mtp.zig");
+const spec_kind = @import("../spec_kind.zig");
 const spec_types = @import("../spec_types.zig");
-const MtpEvCosts = spec_types.MtpEvCosts;
+const MtpCostSurface = spec_kind.MtpCostSurface;
+const MtpEvCosts = spec_kind.MtpEvCosts;
 const mimo_mtp = @import("mimo_mtp.zig");
 const arch_handle = @import("../arch/handle.zig");
 const Trunk = trunk_mod.Trunk;
@@ -131,14 +133,15 @@ pub fn draftShortlist(h: Head, target: *Trunk, x: mlx.mlx_array, suppress_mask: 
 /// MiMo MCG K2.5 w12 on M5 Max (2026-09-24, kv8, 4k): a serial forward 24.2 ms, verify
 /// forwards 34.9 / 44.7 / 59.8 ms at 2 / 3 / 4 rows, three pre-drafted head steps ~2.5-3 ms.
 /// Each position's own routed experts make a verify row ~.45 of a forward, flat to depth 3.
-const MTP_EV_MIMO_EXL3_COSTS: MtpEvCosts = .{ .draft = 0.04, .per_pos_lo = 0.44, .per_pos_hi = 0.44, .flat_max = 3, .sync = 0.02 };
+pub const MTP_EV_MIMO_EXL3_COSTS: MtpEvCosts = .{ .draft = 0.04, .per_pos_lo = 0.44, .per_pos_hi = 0.44, .flat_max = 3, .sync = 0.02 };
 
-pub fn evCosts(profile: mtp_mod.MtpCostProfile) ?spec_types.MtpEvCosts {
-    return if (profile == .mimo_exl3) MTP_EV_MIMO_EXL3_COSTS else null;
-}
+pub const MIMO_EXL3_SURFACE: MtpCostSurface = .{
+    .ev_costs = MTP_EV_MIMO_EXL3_COSTS,
+    .calibrated = true,
+};
 
-pub fn costProfile(_: Head, target: *const Trunk, _: trunk_mod.KVQuantConfig) mtp_mod.MtpCostProfile {
-    return if (target.config.expert_layout == .exl3_k4) .mimo_exl3 else .generic;
+pub fn costSurface(_: Head, target: *const Trunk, _: trunk_mod.KVQuantConfig) MtpCostSurface {
+    return if (target.config.expert_layout == .exl3_k4) MIMO_EXL3_SURFACE else .generic;
 }
 
 pub fn evSeed(h: Head) ?spec_types.EvSeed {

@@ -1,9 +1,7 @@
-//! Flash-Next MTP cost profiles: the runtime fingerprint of the packs the G17 surfaces were measured on.
-const mtp_mod = @import("../mtp.zig");
-const mtp_policy = @import("../mtp_policy.zig");
-const spec_types = @import("../spec_types.zig");
-const MtpEvCosts = spec_types.MtpEvCosts;
-const MtpCostProfile = mtp_mod.MtpCostProfile;
+//! Flash-Next MTP cost surfaces: the runtime fingerprint of the packs the G17 surfaces were measured on.
+const spec_kind = @import("../spec_kind.zig");
+const MtpCostSurface = spec_kind.MtpCostSurface;
+const MtpEvCosts = spec_kind.MtpEvCosts;
 const trunk_mod = @import("../trunk.zig");
 const Trunk = trunk_mod.Trunk;
 const arch_state = @import("../arch/arch_state.zig");
@@ -15,20 +13,30 @@ const qwen4_state = @import("qwen4_state.zig");
 const std = @import("std");
 const testing = std.testing;
 
+pub const G17_NAX_Q4_GS64_SURFACE: MtpCostSurface = .{
+    .ev_costs = MTP_EV_G17_NAX_QWEN4_Q4_GS64_COSTS,
+    .calibrated = true,
+};
+
+pub const G17_NAX_MIXED_4_8_GS64_SURFACE: MtpCostSurface = .{
+    .ev_costs = MTP_EV_G17_NAX_QWEN4_MIXED_4_8_GS64_COSTS,
+    .calibrated = true,
+};
+
 /// Pure first-stage classifier for the qwen4_exp in-checkpoint head.
-pub fn qwen4G17CostProfileForFingerprint(
+pub fn qwen4G17CostSurfaceForFingerprint(
     trunk_affine: bool,
     trunk_bits: u32,
     trunk_group_size: u32,
     head_packs_match: bool,
     nax_lane_live: bool,
     expert_layout: expert_quant.Layout,
-) MtpCostProfile {
+) MtpCostSurface {
     if (expert_layout != .quantized_split) return .generic;
     if (!trunk_affine or trunk_bits != 4 or trunk_group_size != 64) return .generic;
     if (!head_packs_match) return .generic;
     if (!nax_lane_live) return .generic;
-    return .g17_nax_qwen4_q4_gs64;
+    return G17_NAX_Q4_GS64_SURFACE;
 }
 
 const Qwen4MixedGeometry = struct {
@@ -46,9 +54,9 @@ const Qwen4MixedGeometry = struct {
     head_kv_group: u32 = 64,
 };
 
-fn qwen4MixedCostProfileForFingerprint(geometry: Qwen4MixedGeometry, packs_match: bool, rerank_ready: bool, nax_live: bool) MtpCostProfile {
+fn qwen4MixedCostSurfaceForFingerprint(geometry: Qwen4MixedGeometry, packs_match: bool, rerank_ready: bool, nax_live: bool) MtpCostSurface {
     if (!std.meta.eql(geometry, Qwen4MixedGeometry{}) or !packs_match or !rerank_ready or !nax_live) return .generic;
-    return .g17_nax_qwen4_mixed_4_8_gs64;
+    return G17_NAX_MIXED_4_8_GS64_SURFACE;
 }
 
 fn qwen4MixedPackMatches(w: mlx.mlx_array, s: mlx.mlx_array, b: mlx.mlx_array, logical: []const c_int, bits: u32) bool {
@@ -98,15 +106,15 @@ test "Qwen4 mixed pack matcher pins actual quantization geometry" {
 }
 
 test "Qwen4 mixed MTP profile requires its measured geometry and packs" {
-    try testing.expectEqual(MtpCostProfile.g17_nax_qwen4_mixed_4_8_gs64, qwen4MixedCostProfileForFingerprint(.{}, true, true, true));
+    try testing.expectEqual(G17_NAX_MIXED_4_8_GS64_SURFACE, qwen4MixedCostSurfaceForFingerprint(.{}, true, true, true));
     inline for (.{ "hidden", "layers", "hc", "experts", "top_k", "expert_width", "vocab", "ple_layer", "kv_bits", "kv_group", "head_kv_bits", "head_kv_group" }) |field| {
         var geometry: Qwen4MixedGeometry = .{};
         @field(geometry, field) += 1;
-        try testing.expectEqual(MtpCostProfile.generic, qwen4MixedCostProfileForFingerprint(geometry, true, true, true));
+        try testing.expectEqual(MtpCostSurface.generic, qwen4MixedCostSurfaceForFingerprint(geometry, true, true, true));
     }
     for ([_]bool{ false, true }) |packs| for ([_]bool{ false, true }) |rerank| for ([_]bool{ false, true }) |nax| {
         if (packs and rerank and nax) continue;
-        try testing.expectEqual(MtpCostProfile.generic, qwen4MixedCostProfileForFingerprint(.{}, packs, rerank, nax));
+        try testing.expectEqual(MtpCostSurface.generic, qwen4MixedCostSurfaceForFingerprint(.{}, packs, rerank, nax));
     };
 }
 
@@ -117,7 +125,7 @@ test "Qwen4 mixed MTP profile validates the live checkpoint (QWEN4_TEST_MODEL)" 
     const io = std.Io.Threaded.global_single_threaded.io();
     var config = try model_mod.parseConfig(io, a, std.mem.span(path));
     defer if (config.ngram_table_path) |name| a.free(name);
-    // Any other geometry answers `.generic`, field by field in the fingerprint test: only the profile's pack loads.
+    // Any other geometry answers `.generic`, field by field in the fingerprint test: only the surface's pack loads.
     const served_geometry: Qwen4MixedGeometry = .{};
     if (config.hidden_size != served_geometry.hidden or config.num_hidden_layers != served_geometry.layers) return error.SkipZigTest;
     var weights = try model_mod.loadWeights(io, a, std.mem.span(path));
@@ -130,20 +138,20 @@ test "Qwen4 mixed MTP profile validates the live checkpoint (QWEN4_TEST_MODEL)" 
     Trunk.mtp_head_kv_quant_flag = true;
     try xfm.cache.reinit(config.num_hidden_layers, trunk_mod.KVQuantConfig.affine(8));
     try arch_state.applyHeadKvQuant(&xfm, trunk_mod.KVQuantConfig.affine(8));
-    // The mixed profile's costs were measured on the served geometry over the 8-bit group-64 trunk; any other pack
+    // The mixed surface's costs were measured on the served geometry over the 8-bit group-64 trunk; any other pack
     // never takes them, whether or not its head builds a rerank.
     const served = config.hidden_size == 2560 and @import("qwen4_test_support.zig").joinedRowsTrunk(&xfm);
     const rerank = try arch_state.buildDraftRerank(&xfm);
     if (served) try testing.expect(rerank);
-    const want: MtpCostProfile = if (served) .g17_nax_qwen4_mixed_4_8_gs64 else .generic;
-    try testing.expectEqual(want, qwen4G17CostProfile(&xfm));
-    try testing.expectEqual(MtpCostProfile.generic, qwen4G17CostProfileForKv(&xfm, trunk_mod.KVQuantConfig.dense));
-    try testing.expectEqual(MtpCostProfile.generic, qwen4G17CostProfileForKv(&xfm, trunk_mod.KVQuantConfig.affine(4)));
+    const want: MtpCostSurface = if (served) G17_NAX_MIXED_4_8_GS64_SURFACE else .generic;
+    try testing.expectEqual(want, qwen4G17CostSurface(&xfm));
+    try testing.expectEqual(MtpCostSurface.generic, qwen4G17CostSurfaceForKv(&xfm, trunk_mod.KVQuantConfig.dense));
+    try testing.expectEqual(MtpCostSurface.generic, qwen4G17CostSurfaceForKv(&xfm, trunk_mod.KVQuantConfig.affine(4)));
     const head = qwen4_state.mtpOf(&xfm).?;
     const old_fc = head.fc_emb;
     defer head.fc_emb = old_fc;
     if (head.fc_emb == .affine) head.fc_emb.affine.b = .{};
-    try testing.expectEqual(MtpCostProfile.generic, qwen4G17CostProfile(&xfm));
+    try testing.expectEqual(MtpCostSurface.generic, qwen4G17CostSurface(&xfm));
 }
 
 var qwen4_g17_profile_logged: bool = false;
@@ -212,13 +220,13 @@ fn qwen4MixedModelPacksMatch(target: *const Trunk) bool {
 /// head fc packs at that width (K derived from the scales, so no input-dim
 /// formula is assumed). Revoked without matrix units like the
 /// other profiles: auto depth never assumes a lane the hardware lacks.
-pub fn qwen4G17CostProfile(target: *const Trunk) MtpCostProfile {
-    return qwen4G17CostProfileForKv(target, target.cache.config);
+pub fn qwen4G17CostSurface(target: *const Trunk) MtpCostSurface {
+    return qwen4G17CostSurfaceForKv(target, target.cache.config);
 }
 
 /// Mixed-pack prices use the request's actual KV format, including a slot
 /// override. The original all-4-bit classifier retains its existing scope.
-pub fn qwen4G17CostProfileForKv(target: *const Trunk, kv: trunk_mod.KVQuantConfig) MtpCostProfile {
+pub fn qwen4G17CostSurfaceForKv(target: *const Trunk, kv: trunk_mod.KVQuantConfig) MtpCostSurface {
     if (target.config.expert_layout == .exl3_k4) return .generic;
     const head = qwen4_state.mtpOfConst(target) orelse return .generic;
     const cfg = &target.config;
@@ -237,8 +245,8 @@ pub fn qwen4G17CostProfileForKv(target: *const Trunk, kv: trunk_mod.KVQuantConfi
         .head_kv_group = head.cache.config.group_size,
     };
     const rerank_ready = if (head.rerank) |r| r.bits == 3 and r.group_size == 64 and r.rows == 248320 else false;
-    const mixed = qwen4MixedCostProfileForFingerprint(geometry, std.meta.eql(geometry, Qwen4MixedGeometry{}) and qwen4MixedModelPacksMatch(target), rerank_ready, mlx.streamIsGpu(target.s) and trunk_mod.verifyQmmNaxAvailable());
-    if (mixed != .generic) {
+    const mixed = qwen4MixedCostSurfaceForFingerprint(geometry, std.meta.eql(geometry, Qwen4MixedGeometry{}) and qwen4MixedModelPacksMatch(target), rerank_ready, mlx.streamIsGpu(target.s) and trunk_mod.verifyQmmNaxAvailable());
+    if (mixed.calibrated) {
         if (!qwen4_mixed_profile_logged) {
             qwen4_mixed_profile_logged = true;
             log.info("[mtp] cost profile g17-nax-qwen4-mixed-4-8-gs64 engaged (affine8 target/head KV)\n", .{});
@@ -249,7 +257,7 @@ pub fn qwen4G17CostProfileForKv(target: *const Trunk, kv: trunk_mod.KVQuantConfi
     const hidden: c_int = @intCast(cfg.hidden_size);
     const packs = qwen4PackTripleMatches(head.fc_emb.weight(), head.fc_emb.scales(), head.fc_emb.biases(), hidden) and
         qwen4PackTripleMatches(head.fc_hid.weight(), head.fc_hid.scales(), head.fc_hid.biases(), hidden);
-    const profile = qwen4G17CostProfileForFingerprint(
+    const surface = qwen4G17CostSurfaceForFingerprint(
         cfg.quant_mode == .affine,
         cfg.quant_bits,
         cfg.quant_group_size,
@@ -257,11 +265,11 @@ pub fn qwen4G17CostProfileForKv(target: *const Trunk, kv: trunk_mod.KVQuantConfi
         trunk_mod.verifyQmmNaxAvailable(),
         cfg.expert_layout,
     );
-    if (profile != .generic and !qwen4_g17_profile_logged) {
+    if (surface.calibrated and !qwen4_g17_profile_logged) {
         qwen4_g17_profile_logged = true;
         log.info("[mtp] cost profile g17-nax-qwen4-q4-gs64 engaged (SUSHI_FORCE_GPU_FAMILY_FALLBACK=1 restores generic)\n", .{});
     }
-    return profile;
+    return surface;
 }
 
 /// One packed projection of the qwen4 head: uint32 codes [N, K*4/32] with
@@ -337,20 +345,22 @@ pub const MTP_EV_G17_NAX_QWEN4_MIXED_4_8_GS64_COSTS: MtpEvCosts = .{
     .per_pos_nax = 0.232929,
 };
 
-/// The EV cost surface of each Flash-Next profile.
-pub fn evCosts(profile: MtpCostProfile) ?MtpEvCosts {
-    return switch (profile) {
-        .g17_nax_qwen4_q4_gs64 => MTP_EV_G17_NAX_QWEN4_Q4_GS64_COSTS,
-        .g17_nax_qwen4_mixed_4_8_gs64 => MTP_EV_G17_NAX_QWEN4_MIXED_4_8_GS64_COSTS,
-        else => null,
-    };
-}
+test "qwen4 G17 cost surfaces carry explicit calibrated costs" {
+    try std.testing.expect(!MtpCostSurface.generic.calibrated);
+    try std.testing.expectEqual(spec_kind.MTP_EV_DEFAULT_COSTS, MtpCostSurface.generic.ev_costs);
 
-test "mtpEvCostsForProfile: G17 profiles are explicit" {
-    const generic = mtp_policy.mtpEvCostsForProfile(.generic);
-    try std.testing.expectEqual(spec_types.MTP_EV_DEFAULT_COSTS, generic);
+    try std.testing.expect(G17_NAX_Q4_GS64_SURFACE.calibrated);
+    try std.testing.expectEqual(MTP_EV_G17_NAX_QWEN4_Q4_GS64_COSTS, G17_NAX_Q4_GS64_SURFACE.ev_costs);
+    try std.testing.expect(!std.meta.eql(MtpCostSurface.generic.ev_costs, G17_NAX_Q4_GS64_SURFACE.ev_costs));
 
-    const qwen4 = mtp_policy.mtpEvCostsForProfile(.g17_nax_qwen4_q4_gs64);
-    try std.testing.expectEqual(MTP_EV_G17_NAX_QWEN4_Q4_GS64_COSTS, qwen4);
-    try std.testing.expect(!std.meta.eql(generic, qwen4));
+    try std.testing.expect(G17_NAX_MIXED_4_8_GS64_SURFACE.calibrated);
+    try std.testing.expectEqual(MTP_EV_G17_NAX_QWEN4_MIXED_4_8_GS64_COSTS, G17_NAX_MIXED_4_8_GS64_SURFACE.ev_costs);
+    try std.testing.expectEqual(
+        G17_NAX_Q4_GS64_SURFACE,
+        qwen4G17CostSurfaceForFingerprint(true, 4, 64, true, true, .quantized_split),
+    );
+    try std.testing.expectEqual(
+        MtpCostSurface.generic,
+        qwen4G17CostSurfaceForFingerprint(true, 4, 64, true, false, .quantized_split),
+    );
 }

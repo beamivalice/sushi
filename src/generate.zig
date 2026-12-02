@@ -856,7 +856,7 @@ pub const Generator = struct {
             // GLM's native path keeps its historical line: it has no yield gate and prints the old generic bar.
             var gate_buf: [16]u8 = undefined;
             var serial_buf: [32]u8 = undefined;
-            const gate_txt = std.fmt.bufPrint(&gate_buf, "{d:.2}", .{if (self.native_dflash) 1.80 else dflash_policy.dflashBreakEvenAccepted(self.dflashMeanRows())}) catch "";
+            const gate_txt = std.fmt.bufPrint(&gate_buf, "{d:.2}", .{if (self.native_dflash) 1.80 else dflash_policy.dflashBreakEvenAcceptedFor(drafter.dflashCostLadder(self.xfm), self.dflashMeanRows())}) catch "";
             const serial_txt = if (self.native_dflash) "" else std.fmt.bufPrint(&serial_buf, " serial_ms={d:.2}", .{dflash_policy.dflashSerialPrice(&self.xfm.spec.round_cost, table_bucket) orelse 0.0}) catch "";
             log.info(
                 "  [spec-stats] mode=dflash attempts={d} accepts={d} avg_per_round={d:.2} gate_min={s}{s} per_draft_pct={d:.1}% block_size={d} partial_rounds={d} runtime_disabled={s} table={s}:{s} table_drops=t{d}/c{d}/b{d}/i{d} req={d}\n",
@@ -948,7 +948,7 @@ pub const Generator = struct {
         /// The model's head before this request's opt-out (the qwen4 weights load with the trunk regardless).
         model_has_mtp: bool = false,
         /// Max tokens drafted per nextMtp round. 0 = auto (`--mtp-max-depth` not
-        /// passed): resolved by `resolveMtpDepthCapForProfile` —
+        /// passed): resolved by `resolveMtpDepthCapForSurface` —
         /// MTP_ADAPTIVE_DEFAULT_CAP under the EV controller; DEFAULT_DEPTH in
         /// fixed mode. Explicit depths remain unchanged.
         mtp_depth: u32 = 0,

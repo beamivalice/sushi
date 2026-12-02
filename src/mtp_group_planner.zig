@@ -1,4 +1,5 @@
 const std = @import("std");
+const spec_cost_gate = @import("spec_cost_gate.zig");
 const testing = std.testing;
 
 pub const MAX_ROWS = 16;
@@ -69,7 +70,7 @@ fn validPrice(price: Price) bool {
         std.math.isFinite(price.variance) and price.variance >= 0;
 }
 
-fn consider(rows: []const Row, provider: anytype, widths: []const u8, baseline: f32, decision: *Decision) void {
+fn consider(rows: []const Row, provider: anytype, widths: []const u8, base_ms_per_tok: f32, decision: *Decision) void {
     var tokens: f32 = 0;
     var speculative = false;
     for (rows, widths) |row, width| {
@@ -84,9 +85,18 @@ fn consider(rows: []const Row, provider: anytype, widths: []const u8, baseline: 
     const price = provider.price(widths) orelse return;
     if (!validPrice(price)) return;
     const upper = price.ms + 2 * @sqrt(price.variance);
-    for (rows) |row| if (upper > row.latency_ms) return;
-    const rate = 1000 * tokens / (price.mean_upper_ms orelse upper);
-    if (rate <= baseline * 1.05 or rate <= decision.rate) return;
+    var stall_ceiling: f32 = std.math.inf(f32);
+    for (rows) |row| stall_ceiling = @min(stall_ceiling, row.latency_ms);
+    const rate_ms = price.mean_upper_ms orelse upper;
+    if (!spec_cost_gate.Profitability.boundedRateBeats(
+        rate_ms / tokens,
+        base_ms_per_tok,
+        upper,
+        stall_ceiling,
+        @floatCast(spec_cost_gate.DEFAULT_MARGIN),
+    )) return;
+    const rate = 1000 * tokens / rate_ms;
+    if (rate <= decision.rate) return;
     @memcpy(decision.widths[0..rows.len], widths);
     decision.rate = rate;
     decision.upper_ms = upper;
@@ -103,18 +113,18 @@ pub fn choose(rows: []const Row, provider: anytype) Decision {
     decision.plain_rate = 1000 * @as(f32, @floatFromInt(rows.len)) / plain.ms;
     decision.rate = decision.plain_rate;
     decision.upper_ms = plain.ms + 2 * @sqrt(plain.variance);
-    const baseline = 1000 * @as(f32, @floatFromInt(rows.len)) / lower;
+    const base_ms_per_tok = lower / @as(f32, @floatFromInt(rows.len));
     var max_cap: u8 = 0;
     for (rows) |row| max_cap = @max(max_cap, row.cap);
     for ([_]u8{ 1, 2, 4, 8, 16 }) |width| {
         var base: [MAX_ROWS]u8 = @splat(0);
         for (rows, 0..) |row, i| base[i] = @min(width, row.cap);
-        consider(rows, provider, base[0..rows.len], baseline, &decision);
+        consider(rows, provider, base[0..rows.len], base_ms_per_tok, &decision);
         for (rows, 0..) |row, i| {
             for ([_]u8{ base[i] -| 1, @min(base[i] + 1, row.cap), 0 }) |near| {
                 var candidate = base;
                 candidate[i] = near;
-                consider(rows, provider, candidate[0..rows.len], baseline, &decision);
+                consider(rows, provider, candidate[0..rows.len], base_ms_per_tok, &decision);
             }
         }
         for ([_]bool{ false, true }) |drop| {
@@ -132,7 +142,7 @@ pub fn choose(rows: []const Row, provider: anytype) Decision {
             var candidate = base;
             for (order[0 .. rows.len - 1]) |i| {
                 candidate[i] = if (drop) 0 else @min(width * 2, @min(rows[i].cap, MAX_DEPTH));
-                consider(rows, provider, candidate[0..rows.len], baseline, &decision);
+                consider(rows, provider, candidate[0..rows.len], base_ms_per_tok, &decision);
             }
         }
         if (width >= max_cap) break;

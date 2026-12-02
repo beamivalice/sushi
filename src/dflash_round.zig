@@ -158,7 +158,8 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
             s,
         );
         if (adaptiveRows(self)) {
-            m = dflash_policy.pickRows(&self.dflash_calib, sel_path.?.conf, dflash_mod.minRows(), self.dflash_block_size) - 1;
+            const costs = drafter.dflashCostLadder(self.xfm).costs();
+            m = dflash_policy.pickRowsFor(&self.dflash_calib, sel_path.?.conf, dflash_mod.minRows(), self.dflash_block_size, &costs) - 1;
             self.dflash_round_width = m;
         }
         const ids_i32 = try allocator.alloc(i32, m);
@@ -456,13 +457,14 @@ fn checkRuntimeGate(self: *Generator) void {
     const serial = dflash_policy.dflashSerialPrice(&self.xfm.spec.round_cost, self.xfm.spec.round_cost.bucketOf(self.mtpKvLen()));
     const clean_attempted = self.dflash_gate_window.clean_attempted;
     const clean_accepted = self.dflash_gate_window.clean_accepted;
-    if (!self.dflash_gate_window.shouldDisable(clean_attempted, clean_accepted, self.dflash_wall_ms, self.dflashMeanRows(), serial)) return;
+    const ladder_spec = drafter.dflashCostLadder(self.xfm);
+    if (!self.dflash_gate_window.shouldDisableFor(clean_attempted, clean_accepted, self.dflash_wall_ms, self.dflashMeanRows(), serial, ladder_spec)) return;
     const w = self.dflash_gate_window;
-    const rounds = clean_attempted - w.attempted;
-    const accepted = clean_accepted - w.accepted;
+    const rounds = clean_attempted - w.baseAttempted();
+    const accepted = clean_accepted - w.baseAccepted();
     log.info(
         "  dflash=disabled (runtime yield {d:.2} accepted/round, {d:.2} ms/token against {d:.2} serial, over {d} rounds after the warmup)\n",
-        .{ @as(f32, @floatFromInt(accepted)) / @as(f32, @floatFromInt(rounds)), (self.dflash_wall_ms - w.wall_ms) / @as(f64, @floatFromInt(rounds + accepted)), serial orelse 0.0, rounds },
+        .{ @as(f32, @floatFromInt(accepted)) / @as(f32, @floatFromInt(rounds)), (self.dflash_wall_ms - w.baseWallMs()) / @as(f64, @floatFromInt(rounds + accepted)), serial orelse 0.0, rounds },
     );
     self.stopDflash();
 }

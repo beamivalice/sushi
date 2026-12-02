@@ -14,6 +14,8 @@ const Hooks = struct {
     /// A ring slack's rows.
     pub const max_verify_rows: u8 = @intCast(dsv41_config.ring_slack);
     pub const diag_env = "SUSHI_DSV41_DSPARK_ROWS";
+    pub const meter_env: [:0]const u8 = "SUSHI_DSV41_DSPARK_STAGE_TIMES";
+    pub const meter_tag: []const u8 = "[dspark-stage]";
     /// Drafts of the widest pass that still queues its routed chains: a copy round past them pays a wait a layer.
     pub const copy_narrow: usize = dsv41_config.route_spec_rows - 1;
     pub const draft = dsv41_serving.dsv41DraftImpl;

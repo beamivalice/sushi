@@ -6,9 +6,11 @@
 //!
 //! A built `@Union` cannot carry methods, so `Drafter` and `Cache` wrap the unions the registry yields.
 const std = @import("std");
+const dflash_policy = @import("../dflash_policy.zig");
 const mlx = @import("../mlx.zig");
 const mtp_mod = @import("../mtp.zig");
 const registry = @import("registry.zig");
+const spec_kind = @import("../spec_kind.zig");
 const spec_types = @import("../spec_types.zig");
 const trunk = @import("../trunk.zig");
 const Trunk = trunk.Trunk;
@@ -205,12 +207,12 @@ pub const Drafter = struct {
         };
     }
 
-    /// Every G17/NAX cost surface is calibrated against one exact runtime geometry, so a head without a surface of
-    /// its own plans under `generic`: an off-profile head served by a calibrated surface would plan depths the
-    /// measurement never covered.
-    pub fn costProfile(self: Drafter, target: *const Trunk, kv: trunk.KVQuantConfig) mtp_mod.MtpCostProfile {
+    /// Every calibrated cost surface matches one exact runtime geometry, so a head without a surface of
+    /// its own plans under `MtpCostSurface.generic`: an off-profile head served by a calibrated surface
+    /// would plan depths the measurement never covered.
+    pub fn costSurface(self: Drafter, target: *const Trunk, kv: trunk.KVQuantConfig) spec_kind.MtpCostSurface {
         return switch (self.u) {
-            inline else => |h, t| if (comptime @hasDecl(D(t), "costProfile")) D(t).costProfile(h, target, kv) else .generic,
+            inline else => |h, t| if (comptime @hasDecl(D(t), "costSurface")) D(t).costSurface(h, target, kv) else .generic,
         };
     }
 
@@ -367,14 +369,14 @@ pub const shipped_subdirs = blk: {
     break :blk final;
 };
 
-/// The EV cost surface a built arch holds for `profile`; null when none does.
-pub fn evCosts(profile: mtp_mod.MtpCostProfile) ?spec_types.MtpEvCosts {
-    inline for (comptime std.meta.fieldNames(registry.Tag)) |name| {
-        if (comptime @hasDecl(drafterOf(name), "evCosts")) {
-            if (drafterOf(name).evCosts(profile)) |costs| return costs;
-        }
-    }
-    return null;
+/// The sparse-target verify-cost ladder an arch's DFlash2 rounds use, or `dflash_policy.CostLadder.neutral`.
+pub fn dflashCostLadder(model: *const Trunk) dflash_policy.CostLadder {
+    return switch (model.arch) {
+        inline else => |t| if (comptime @hasDecl(registry.Mod(t).drafter, "dflash_cost_ladder"))
+            registry.Mod(t).drafter.dflash_cost_ladder
+        else
+            dflash_policy.CostLadder.neutral,
+    };
 }
 
 /// Whether `path`, a drafter folder the engine derived from `model_dir`, is intact. Only an arch that builds such a

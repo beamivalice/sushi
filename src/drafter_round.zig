@@ -250,12 +250,19 @@ pub fn Rounds(comptime A: type) type {
             return drafterPlainPipelineRun(self, allocator, &timer, ctx_before, !can_continue, keep_after_next);
         }
 
+        pub fn meterConfig() RoundMeter.Config {
+            return .{
+                .stage_env = if (comptime @hasDecl(A, "meter_env")) A.meter_env else null,
+                .stage_tag = if (comptime @hasDecl(A, "meter_tag")) A.meter_tag else RoundMeter.default_stage_tag,
+            };
+        }
+
         /// One drafter round (greedy): the stages draft a block from the pending token, a verify chunk `[t1, drafts]`
         /// reads it through the trunk, and the longest prefix of drafts the trunk's own argmax agrees with stays, with
         /// the trunk's token after it pending. The model cuts its state back to the kept rows.
         pub fn nextDrafterRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
             if (drafterDiag() == .off) return measuredRound(self, allocator, null);
-            var meter = RoundMeter.init(self.timer.io);
+            var meter = RoundMeter.initWith(self.timer.io, meterConfig());
             return measuredRound(self, allocator, &meter);
         }
 
@@ -1208,4 +1215,59 @@ test "drafter_round: measuredRound clamps draftMeasured pre-draft to --mtp-max-d
     } else return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u64, 3), State.calls);
     try testing.expect(gen.done);
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "RoundMeter: neutral default env and tag, plus per-arch env alias and tag forwarding" {
+    const alias_env: [:0]const u8 = "SUSHI_TEST_STAGE_TIMES_ALIAS";
+    const DefaultHooks = struct {
+        pub const max_verify_rows: u8 = 8;
+        pub const diag_env: [:0]const u8 = "SUSHI_TEST_DIAG";
+        pub const copy_narrow: usize = 4;
+        pub const row_grammar = struct {
+            pub const View = void;
+        };
+    };
+    const CustomHooks = struct {
+        pub const max_verify_rows: u8 = 8;
+        pub const diag_env: [:0]const u8 = "SUSHI_TEST_DIAG";
+        pub const copy_narrow: usize = 4;
+        pub const meter_env: [:0]const u8 = alias_env;
+        pub const meter_tag: []const u8 = "[custom-stage]";
+        pub const row_grammar = struct {
+            pub const View = void;
+        };
+    };
+
+    const def_cfg = Rounds(DefaultHooks).meterConfig();
+    try testing.expectEqual(@as(?[:0]const u8, null), def_cfg.stage_env);
+    try testing.expectEqualStrings(RoundMeter.default_stage_tag, def_cfg.stage_tag);
+    try testing.expectEqualStrings("SUSHI_SPEC_STAGE_TIMES", RoundMeter.default_stage_env);
+    try testing.expectEqualStrings("[spec-stage]", RoundMeter.default_stage_tag);
+
+    const cust_cfg = Rounds(CustomHooks).meterConfig();
+    try testing.expectEqualStrings(alias_env, cust_cfg.stage_env.?);
+    try testing.expectEqualStrings("[custom-stage]", cust_cfg.stage_tag);
+
+    _ = unsetenv(RoundMeter.default_stage_env.ptr);
+    _ = unsetenv(alias_env.ptr);
+    defer _ = unsetenv(RoundMeter.default_stage_env.ptr);
+    defer _ = unsetenv(alias_env.ptr);
+
+    const m0 = RoundMeter.initWith(testing.io, cust_cfg);
+    try testing.expect(!m0.fence_draft);
+    try testing.expectEqualStrings("[custom-stage]", m0.stage_tag);
+
+    // Alias env turns fencing on for custom config without enabling default config.
+    _ = setenv(alias_env.ptr, "1", 1);
+    try testing.expect(RoundMeter.initWith(testing.io, cust_cfg).fence_draft);
+    try testing.expect(!RoundMeter.initWith(testing.io, def_cfg).fence_draft);
+    _ = unsetenv(alias_env.ptr);
+
+    // Neutral default env turns fencing on for both default and custom configs.
+    _ = setenv(RoundMeter.default_stage_env.ptr, "1", 1);
+    try testing.expect(RoundMeter.init(testing.io).fence_draft);
+    try testing.expect(RoundMeter.initWith(testing.io, cust_cfg).fence_draft);
 }

@@ -5,6 +5,7 @@ const testing = std.testing;
 const decode_constraints = @import("decode_constraints.zig");
 const drafter_rows = @import("drafter_rows.zig");
 const sampler = @import("sampler.zig");
+const spec_kind = @import("spec_kind.zig");
 const CallForce = decode_constraints.CallForce;
 const Constraint = decode_constraints.Constraint;
 const SamplingParams = sampler.SamplingParams;
@@ -35,17 +36,7 @@ pub const AdaptiveWidthState = struct {
     room: trunk.Room = .{},
 };
 
-/// Why a request left speculative decoding for the rest of its generation.
-pub const SpecDisableReason = enum {
-    none,
-    acceptance,
-    max_ctx,
-    /// A thinking budget closed the thought through a plain forward; the spec
-    /// state is not resynced, the answer decodes regular.
-    think_bound,
-    /// The measured round cost more per token than a measured serial token (`MtpAdaptive`).
-    adaptive,
-};
+pub const SpecDisableReason = spec_kind.SpecDisableReason;
 
 /// Drafts an MTP round may carry so it emits at most `room` tokens (t1 plus accepted drafts) and the
 /// bound fires at the token serial decode fires at. Null = no draft fits: the round runs serial.

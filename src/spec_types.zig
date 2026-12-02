@@ -4,42 +4,19 @@ const std = @import("std");
 const mlx = @import("mlx.zig");
 const mtp_mod = @import("mtp.zig");
 const depth_bounds = @import("mtp_depth_bounds.zig");
+const spec_cost_gate = @import("spec_cost_gate.zig");
+const spec_kind = @import("spec_kind.zig");
 
 /// A head's last healthy acceptance surface; it dies with the head, so a seed never crosses models.
 pub const EvSeed = struct { accept: [mtp_mod.MAX_DEPTH]f32, m_lo: u32 };
 
-/// Launch settings the rounds read. A generator copies them when it starts, so a round never reads a process global.
-pub const RoundOpts = struct {
-    /// `--no-mtp-lookup`: no prompt-lookup drafts in MTP rounds or GLM DFlash2 chains.
-    lookup_disabled: bool = false,
-    /// `--max-mtp-ctx N`: MTP stays off past N context tokens (0 = unlimited).
-    max_mtp_ctx: u32 = 0,
-};
-
-/// How an arch drafts, each its own drafter: `mtp` (Qwen's and MiMo's heads), `dspark` (DeepSeek's DSpark) and `dfly2`
-/// (Hy4-Flash's DFly2) run from a `Drafter` head; `dflash2` (GLM's DFlash2) from the generator's block drafter state.
-/// DSpark and DFly2 are unrelated drafters that share only the generic block rounds (`blockDrafter`).
-pub const Kind = enum {
-    mtp,
-    dspark,
-    dfly2,
-    dflash2,
-
-    /// Drafts a block from the pending token and verifies it in the shared drafter rounds.
-    pub fn blockDrafter(k: Kind) bool {
-        return k == .dspark or k == .dfly2;
-    }
-
-    /// The drafter's name in a log line.
-    pub fn label(k: Kind) []const u8 {
-        return switch (k) {
-            .mtp => "the MTP head",
-            .dspark => "DSpark",
-            .dfly2 => "DFly2",
-            .dflash2 => "DFlash2",
-        };
-    }
-};
+pub const SpecParadigm = spec_kind.SpecParadigm;
+pub const SpecDisableReason = spec_kind.SpecDisableReason;
+pub const SpecRoundOpts = spec_kind.SpecRoundOpts;
+pub const RoundOpts = spec_kind.SpecRoundOpts;
+pub const Kind = spec_kind.Kind;
+pub const MtpCostSurface = spec_kind.MtpCostSurface;
+pub const ResumeOutcome = spec_kind.ResumeOutcome;
 
 /// What a decode step leaves for the next one. `logits` are for the position after the last token in the cache;
 /// `token`, when set, is that last token, sampled lazily and forwarded but not yet emitted. A step takes the whole
@@ -190,85 +167,13 @@ pub const MTP_DEPTH_WINDOW: u32 = 16; // rounds in the moving window
 pub const MTP_EV_PRIOR: f32 = 0.85;
 
 /// Consecutive rounds that must vote serial.
-pub const MTP_ADAPTIVE_CONFIRM: u32 = 3;
+pub const MTP_ADAPTIVE_CONFIRM: u32 = spec_cost_gate.BUCKET_CONFIRM_ROUNDS;
 
 /// Rounds in the realized price window. Full-window-only: a restore's warmup rounds must not vote.
-pub const MTP_PRICE_WINDOW: u32 = 16;
+pub const MTP_PRICE_WINDOW: u32 = spec_cost_gate.PRICE_WINDOW_LEN;
 
-/// Round-cost model in units of the fixed round cost (verify-forward
-/// floor + round eval/read + commit ≈ 1.0 ≈ 32 ms on the 27B since the
-/// deferred history append). Ratios are machine-stable where absolute ms
-/// are not. Refit via SUSHI_MTP_TRACE on a 27B GDN trunk (M4 Max,
-/// 2026-07-13, saturated fixed depths, same-session sweep AFTER the
-/// deferred-append round shape landed): T(1)=42.0, T(3)=62.6,
-/// T(6)=111.6, T(7)=114.9 ms — the surface is PIECEWISE: ~10.3 ms
-/// marginal per position in the flat verify region (seq <= 4), ~16.3
-/// ms/pos for positions 4-6, and position 7 nearly free (+3.3 ms —
-/// verify seq 8 rides the same row tile as 5-7), averaged into
-/// per_pos_hi. ATTRIBUTION (a GDN-vs-qmm microbench): the ladder is ~90% qmm
-/// ROW-COUNT cost — the
-/// GDN recurrence kernel is nearly flat over verify widths (0.13→0.26 ms
-/// per dispatch, T 2→64) and contributes <1 ms/round; the earlier
-/// "GDN sequential width ramp" reading was a mis-attribution.
-/// The old linear ~1.5 ms/pos model came from a depth-6 run whose
-/// windowed controller was silently demoting underneath — never fit
-/// costs from a run whose realized m_avg you didn't check.
-pub const MtpEvCosts = struct {
-    draft: f32, // one sequential MTP-head step (fwd + draft lm_head)
-    per_pos_lo: f32, // marginal verify+capture per position, flat region
-    per_pos_hi: f32, // ... beyond flat_max (qmm row-tile ramp)
-    flat_max: u32, // last draft index in the flat verify region
-    sync: f32, // the chunk-A confidence read-back
-    /// First draft depth whose verify forward lands on the M5 NAX tile.
-    /// Zero disables the third region. Depth k verifies k+1 rows, so the
-    /// default NAX M=8 takeover starts at draft position 7.
-    nax_from: u32 = 0,
-    per_pos_nax: f32 = 0.0,
-    /// Serial-floor cost in ms at kv ~= 0 (the probe's width-1 rung).
-    /// Zero — every hand-typed table — makes the kv term below a no-op,
-    /// so the tables keep behaving exactly as they did.
-    floor_ms: f32 = 0,
-    /// Context length the marginals above were FITTED AT. The kv term
-    /// scales relative to THIS, not to zero: refit #4 was measured at 8K,
-    /// so its 0.20 already contains 8K of KV read and re-scaling it from
-    /// a kv~=0 floor would discount it twice. Zero = unknown, which
-    /// disables the kv term for that surface rather than guessing.
-    kv_ref_tokens: u32 = 0,
-    /// Learned per-KV-token round cost B (ms/token), the term that makes
-    /// wide speculation approach FREE at long context.
-    ///
-    /// A verify forward of width k reads the weights once and the KV
-    /// once, both SHARED across all k query rows; only arithmetic scales
-    /// with k. So T(k, L) ~= W + B*L + C(k) and T(k,L)/T(1,L) -> 1 as L
-    /// grows: the optimal width RISES with context, and every constant
-    /// this controller ever shipped was fitted at ONE context length.
-    /// Learned online rather than probed — a boot probe measures at
-    /// kv ~= 0, where B is invisible, and probing it would mean
-    /// allocating a 32k KV cache purely to time it.
-    kv_ms_per_token: f32 = 0,
-};
-
-/// 2026-08-15 refit #4, AFTER the hd-256 causal sdpa split
-/// (`splitCausalSdpa` — dense verify q 6..9 now rides the vector path,
-/// invalidating the ramp the old hi partially priced): same-session
-/// saturated ECHO sweep, Jundot oQ4e 27B @8K cold reps
-/// (prefix cache off), M4 Max, SUSHI_MTP_ADAPTIVE=0 forced
-/// depths, saturated (m_avg==N) trace windows only — T(1)=44.6,
-/// T(2)=51.0, T(3)=59.2, T(4)=68.2, T(6)=95.4, T(8)=142.3 ms → floor
-/// ≈ 38.2 ms. Composite marginals in floor units: k<=4 ≈ 0.20 (6.4-9.0
-/// ms/pos — flat_max moves 3 → 4, the old hi over-priced k4 at 0.34 and
-/// under-drafted it on moderate content), k5-6 ≈ 0.36 (13.6 ms/pos),
-/// k7-8 ≈ 0.62 (23.5 ms/pos — the plain-SIMD verify-qmm register cliff
-/// at M 8/9, expressed through the generic third region; only reachable
-/// when --mtp-max-depth forces past the generic cap of 6). The G17 NAX
-/// tables below predate the sdpa split — refit them on an M5 when one
-/// is available. draft/verify split not separately identifiable; only
-/// the sums enter the controller.
-/// (Refit #3, 2026-07-22, post round-pipelining, for the record:
-/// T(1)=45.4, T(2)=53.3 → .10/.10/.24@3/.01 on a ~37.9 ms floor.
-/// Refit #2, 2026-07-13, post-verify-qmm: T(1)=44.6, T(3)=54.4,
-/// T(6)=89.9 → .06/.06/.24/.02 on a ~40 ms floor.)
-pub const MTP_EV_DEFAULT_COSTS: MtpEvCosts = .{ .draft = 0.10, .per_pos_lo = 0.10, .per_pos_hi = 0.26, .flat_max = 4, .sync = 0.01, .nax_from = 7, .per_pos_nax = 0.52 };
+pub const MtpEvCosts = spec_kind.MtpEvCosts;
+pub const MTP_EV_DEFAULT_COSTS = spec_kind.MTP_EV_DEFAULT_COSTS;
 
 /// One round's draft plan. `m_hi > m_lo` means "pay the chunk-A sync and
 /// extend to m_hi when the chain log-confidence clears tau_ln".
@@ -410,143 +315,11 @@ pub const MtpRegime = struct {
     last_force: ?bool = null,
 };
 
-/// This request's realized ms per emitted token over a trailing window of speculative
-/// rounds. Width trials are skipped, extension rounds kept. A new request starts empty.
-pub const MtpPriceWindow = struct {
-    ms: [MTP_PRICE_WINDOW]f32 = @splat(0),
-    tok: [MTP_PRICE_WINDOW]f32 = @splat(0),
-    idx: u32 = 0,
-    filled: u32 = 0,
-
-    pub fn reset(self: *MtpPriceWindow) void {
-        self.idx = 0;
-        self.filled = 0;
-    }
-
-    pub fn observe(self: *MtpPriceWindow, round_ms: f32, emitted: f32, width_trial: bool) void {
-        if (width_trial) return;
-        if (!std.math.isFinite(round_ms) or !(round_ms > 0)) return;
-        if (!std.math.isFinite(emitted) or !(emitted > 0)) return;
-        const i = self.idx % MTP_PRICE_WINDOW;
-        self.ms[i] = round_ms;
-        self.tok[i] = emitted;
-        self.idx +%= 1;
-        if (self.filled < MTP_PRICE_WINDOW) self.filled += 1;
-    }
-
-    /// Realized ms per emitted token, or null until the window is full. Summed, not averaged per round.
-    pub fn msPerTok(self: *const MtpPriceWindow) ?f32 {
-        if (self.filled < MTP_PRICE_WINDOW) return null;
-        var ms: f32 = 0;
-        var tok: f32 = 0;
-        for (self.ms, self.tok) |m, t| {
-            ms += m;
-            tok += t;
-        }
-        if (!(ms > 0) or !(tok > 0)) return null;
-        const v = ms / tok;
-        return if (std.math.isFinite(v)) v else null;
-    }
-};
-
-pub const MtpAdaptiveVote = enum { undecided, mtp, serial };
-
-pub const MtpAdaptiveArm = enum { undecided, mtp, serial };
-
-pub const MtpAdaptiveAction = enum { none, to_serial, to_mtp };
-
-/// The standing choice and the streak behind it. Pure.
-pub const MtpAdaptive = struct {
-    arm: MtpAdaptiveArm = .undecided,
-    confirm: u32 = 0,
-    bucket: ?usize = null,
-    /// A re-entry was refused because the head's position bookkeeping is out of sync; latched.
-    reentry_declined: bool = false,
-    /// The switch left MTP on a module-owned head, so the arm is sticky: no re-entry, probe
-    /// or round for the rest of the request. That is what buys the head's release.
-    sticky_serial: bool = false,
-    /// Round index of the last `round()`: `mtpRoundPlan` has two call sites per round.
-    last_round: ?u32 = null,
-    switches: u32 = 0,
-    /// The request's own KV bucket at its first serial tick. The crossing watches it: the
-    /// read bucket resolves a never-measured bucket back onto the one the switch read.
-    serial_own: ?usize = null,
-
-    pub fn round(self: *MtpAdaptive, round_idx: u32, bucket: usize, vote: MtpAdaptiveVote, need: u32) MtpAdaptiveAction {
-        if (self.sticky_serial) return .none;
-        if (self.last_round) |r| {
-            if (r == round_idx) return .none;
-        }
-        self.last_round = round_idx;
-        // A crossing invalidates the streak.
-        if (self.bucket == null or self.bucket.? != bucket) {
-            self.bucket = bucket;
-            self.confirm = 0;
-        }
-        switch (vote) {
-            .undecided => {
-                self.confirm = 0;
-                return .none;
-            },
-            .mtp => {
-                self.confirm = 0;
-                self.arm = .mtp;
-                return .none;
-            },
-            .serial => {
-                self.confirm += 1;
-                if (self.confirm < @max(@as(u32, 1), need)) return .none;
-                self.confirm = 0;
-                self.arm = .serial;
-                self.serial_own = null;
-                self.switches += 1;
-                return .to_serial;
-            },
-        }
-    }
-
-    /// Latch a refused re-entry: back to the serial arm, never ask again for this request.
-    pub fn declineReentry(self: *MtpAdaptive) void {
-        self.arm = .serial;
-        self.reentry_declined = true;
-    }
-
-    /// Make the serial arm permanent for this request (a `to_serial` on a module-owned head).
-    pub fn stickSerial(self: *MtpAdaptive) void {
-        self.arm = .serial;
-        self.sticky_serial = true;
-    }
-
-    /// `serialTick` plus a crossing of the request's own bucket (`own`).
-    pub fn serialTickAt(self: *MtpAdaptive, bucket: usize, own: usize) MtpAdaptiveAction {
-        if (self.arm == .serial and !self.sticky_serial and !self.reentry_declined) {
-            const at = self.serial_own orelse own;
-            self.serial_own = at;
-            if (own != at) return self.reopen(bucket);
-        }
-        return self.serialTick(bucket);
-    }
-
-    pub fn serialTick(self: *MtpAdaptive, bucket: usize) MtpAdaptiveAction {
-        // Sticky outranks both re-entry triggers, the bucket crossing included.
-        if (self.sticky_serial) return .none;
-        if (self.reentry_declined) return .none;
-        if (self.arm != .serial) return .none;
-        if (self.bucket) |b| {
-            if (b == bucket) return .none; // only a bucket crossing re-opens the decision
-        }
-        return self.reopen(bucket);
-    }
-
-    fn reopen(self: *MtpAdaptive, bucket: usize) MtpAdaptiveAction {
-        self.bucket = bucket;
-        self.confirm = 0;
-        self.serial_own = null;
-        self.arm = .undecided;
-        self.switches += 1;
-        return .to_mtp;
-    }
-};
+pub const MtpPriceWindow = spec_cost_gate.PriceWindow;
+pub const MtpAdaptiveVote = spec_cost_gate.BucketVote;
+pub const MtpAdaptiveArm = spec_cost_gate.BucketArm;
+pub const MtpAdaptiveAction = spec_cost_gate.BucketAction;
+pub const MtpAdaptive = spec_cost_gate.BucketConfirmGate;
 
 /// Deferred committed-history append: the round's (tokens, true verify
 /// hiddens) pair, folded into the NEXT round's first draft step as one
@@ -711,101 +484,4 @@ test "MtpTrace per-index acceptance: index i counts only rounds that drafted it"
     try testing.expectEqualStrings("0.67/0.50/0.50", t.accIdxStr(&buf));
     t.reset();
     try testing.expectEqualStrings("", t.accIdxStr(&buf));
-}
-
-test "MtpPriceWindow: reads nothing until FULL, skips width trials, prices per TOKEN" {
-    const N = MTP_PRICE_WINDOW;
-    var w = MtpPriceWindow{};
-    try testing.expect(w.msPerTok() == null);
-
-    var i: u32 = 0;
-    while (i < N - 1) : (i += 1) {
-        w.observe(20.0, 2.0, false);
-        try testing.expect(w.msPerTok() == null); // still not full
-    }
-    w.observe(20.0, 2.0, false);
-    try testing.expectApproxEqAbs(@as(f32, 10.0), w.msPerTok().?, 1e-4);
-
-    var t = MtpPriceWindow{};
-    i = 0;
-    while (i < N * 2) : (i += 1) t.observe(999.0, 1.0, true);
-    try testing.expect(t.msPerTok() == null);
-    try testing.expectEqual(@as(u32, 0), t.filled);
-
-    var d = MtpPriceWindow{};
-    d.observe(std.math.nan(f32), 2.0, false);
-    d.observe(20.0, 0.0, false);
-    d.observe(-1.0, 2.0, false);
-    try testing.expectEqual(@as(u32, 0), d.filled);
-
-    // Summed over the window: 8 rounds at 1 tok/30 ms + 8 at 4 tok/60 ms = 18.0 ms/tok, not 22.5.
-    var m = MtpPriceWindow{};
-    i = 0;
-    while (i < N / 2) : (i += 1) m.observe(30.0, 1.0, false);
-    while (i < N) : (i += 1) m.observe(60.0, 4.0, false);
-    try testing.expectApproxEqAbs(@as(f32, 18.0), m.msPerTok().?, 1e-4);
-
-    i = 0;
-    while (i < N) : (i += 1) m.observe(10.0, 2.0, false);
-    try testing.expectApproxEqAbs(@as(f32, 5.0), m.msPerTok().?, 1e-4);
-    m.reset();
-    try testing.expect(m.msPerTok() == null);
-}
-
-test "MtpAdaptive: the switch needs CONFIRM consecutive rounds, counted once per round" {
-    const need = MTP_ADAPTIVE_CONFIRM;
-    var a = MtpAdaptive{};
-    var r: u32 = 0;
-    while (r < need - 1) : (r += 1) {
-        try testing.expectEqual(MtpAdaptiveAction.none, a.round(r, 3, .serial, need));
-    }
-    try testing.expectEqual(MtpAdaptiveAction.to_serial, a.round(need - 1, 3, .serial, need));
-    try testing.expectEqual(MtpAdaptiveArm.serial, a.arm);
-    try testing.expectEqual(@as(u32, 1), a.switches);
-
-    // `mtpRoundPlan` has two call sites per round: the second call at the same index must not advance the streak.
-    var b = MtpAdaptive{};
-    var i: u32 = 0;
-    while (i < need - 1) : (i += 1) {
-        try testing.expectEqual(MtpAdaptiveAction.none, b.round(i, 3, .serial, need));
-        try testing.expectEqual(MtpAdaptiveAction.none, b.round(i, 3, .serial, need));
-    }
-    try testing.expectEqual(MtpAdaptiveArm.undecided, b.arm);
-    try testing.expectEqual(MtpAdaptiveAction.to_serial, b.round(need - 1, 3, .serial, need));
-
-    var c = MtpAdaptive{};
-    _ = c.round(0, 3, .serial, need);
-    _ = c.round(1, 3, .serial, need);
-    try testing.expectEqual(MtpAdaptiveAction.none, c.round(2, 3, .mtp, need));
-    try testing.expectEqual(MtpAdaptiveArm.mtp, c.arm);
-    try testing.expectEqual(MtpAdaptiveAction.none, c.round(3, 3, .serial, need));
-    try testing.expectEqual(MtpAdaptiveAction.none, c.round(4, 3, .serial, need));
-    try testing.expectEqual(MtpAdaptiveAction.to_serial, c.round(5, 3, .serial, need));
-
-    var d = MtpAdaptive{};
-    _ = d.round(0, 3, .serial, need);
-    _ = d.round(1, 3, .serial, need);
-    try testing.expectEqual(MtpAdaptiveAction.none, d.round(2, 3, .undecided, need));
-    try testing.expectEqual(MtpAdaptiveAction.none, d.round(3, 3, .serial, need));
-    try testing.expectEqual(MtpAdaptiveArm.undecided, d.arm);
-
-    var e = MtpAdaptive{};
-    _ = e.round(0, 3, .serial, need);
-    _ = e.round(1, 3, .serial, need);
-    try testing.expectEqual(MtpAdaptiveAction.none, e.round(2, 4, .serial, need));
-    try testing.expectEqual(@as(u32, 1), e.confirm);
-
-    var f = MtpAdaptive{};
-    try testing.expectEqual(MtpAdaptiveAction.to_serial, f.round(0, 3, .serial, 0));
-}
-
-test "MtpAdaptive: only a bucket crossing re-opens the serial decision" {
-    var off = MtpAdaptive{};
-    _ = off.round(0, 3, .serial, 1);
-    var i: u32 = 0;
-    while (i < 1024) : (i += 1) {
-        try testing.expectEqual(MtpAdaptiveAction.none, off.serialTick(3));
-    }
-    try testing.expectEqual(MtpAdaptiveArm.serial, off.arm);
-    try testing.expectEqual(MtpAdaptiveAction.to_mtp, off.serialTick(4));
 }

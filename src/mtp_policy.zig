@@ -2,6 +2,8 @@ const std = @import("std");
 const chip_mod = @import("chip.zig");
 const depth_bounds = @import("mtp_depth_bounds.zig");
 const generate_mod = @import("generate.zig");
+const spec_cost_gate = @import("spec_cost_gate.zig");
+const spec_kind = @import("spec_kind.zig");
 const spec_types = @import("spec_types.zig");
 const group_cost = @import("mtp_group_cost.zig");
 const group_planner = @import("mtp_group_planner.zig");
@@ -13,13 +15,13 @@ const round_cost = @import("round_cost.zig");
 const sampler = @import("sampler.zig");
 const arch_state = @import("arch/arch_state.zig");
 const arch_config = @import("arch/config.zig");
-const arch_drafter = @import("arch/drafter.zig");
 const arch_kernels = @import("arch/kernels.zig");
 const model_mod = @import("model.zig");
 const registry = @import("arch/registry.zig");
 const Generator = generate_mod.Generator;
 const MtpHeadRef = generate_mod.MtpHeadRef;
 const MtpWidthTrial = round_cost.TrialSchedule;
+const MtpCostSurface = spec_kind.MtpCostSurface;
 const MtpEvCosts = spec_types.MtpEvCosts;
 const MTP_EV_DEFAULT_COSTS = spec_types.MTP_EV_DEFAULT_COSTS;
 const MtpRoundPlan = spec_types.MtpRoundPlan;
@@ -267,9 +269,9 @@ pub fn mtpEvMarginalCost(costs: MtpEvCosts, k: u32) f32 {
 /// Resolve the configured depth cap (`--mtp-max-depth`). 0 = auto (flag not passed):
 /// MTP_ADAPTIVE_DEFAULT_CAP under the EV controller and DEFAULT_DEPTH in fixed mode.
 /// Explicit values always win.
-pub fn mtpDepthCapForProfile(configured: u32, adaptive: bool, profile: mtp_mod.MtpCostProfile) u32 {
+pub fn mtpDepthCapForSurface(configured: u32, adaptive: bool, surface: MtpCostSurface) u32 {
     const chip = chip_mod.chipBrand();
-    const cap = mtpDepthCapResolved(configured, adaptive, profile, chip);
+    const cap = mtpDepthCapResolved(configured, adaptive, surface, chip);
     // Name the row ONCE when a per-silicon measurement is what fenced the
     // depth. Without it `[spec-stats] depth=4` on an M1 Pro reads the same
     // as the EV controller having chosen 4, or as `--mtp-max-depth 4` — and
@@ -288,6 +290,8 @@ pub fn mtpDepthCapForProfile(configured: u32, adaptive: bool, profile: mtp_mod.M
     return depth_bounds.liftCap(cap, depth_bounds.active, mtp_mod.MAX_DEPTH);
 }
 
+pub const mtpDepthCapForProfile = mtpDepthCapForSurface;
+
 /// The cap with no per-silicon row applied: explicit wins, else the
 /// adaptive default (fixed mode keeps DEFAULT_DEPTH), never below `--mtp-min-depth`.
 pub fn mtpDepthCapFree(configured: u32) u32 {
@@ -297,44 +301,31 @@ pub fn mtpDepthCapFree(configured: u32) u32 {
 }
 
 /// Same, with the chip string injected (tests, and the one live caller).
-pub fn mtpDepthCapForProfileChip(configured: u32, adaptive: bool, profile: mtp_mod.MtpCostProfile, chip: []const u8) u32 {
-    return mtpDepthCapResolved(configured, adaptive, profile, chip);
+pub fn mtpDepthCapForProfileChip(configured: u32, adaptive: bool, surface: MtpCostSurface, chip: []const u8) u32 {
+    return mtpDepthCapResolved(configured, adaptive, surface, chip);
 }
 
-/// Same, with the machine's MEASURED verify ladder when one exists.
-///
-/// The per-silicon rows exist because the EV controller cannot see time:
-/// it scores accepted-tokens-per-round, which on an M1 Pro IMPROVED
-/// (3.65 -> 4.00) while realized tok/s fell 21%. A measured curve sees
-/// exactly the cliff those rows encode, on whatever chip and whatever
-/// quant geometry is actually resident — which the chip key cannot
-/// express (the split-K lane is 4-bit/g64 only, so a 6-bit pack on the
-/// same box is a different answer). The calibrated NAX profiles keep
-/// their own cap until a probe on that silicon is validated against it.
+/// Resolve depth cap against `surface`: an explicit flag always wins, fixed mode keeps `DEFAULT_DEPTH`,
+/// calibrated surfaces bypass the cold-start chip cap, and uncalibrated surfaces apply the per-silicon row.
 pub fn mtpDepthCapResolved(
     configured: u32,
     adaptive: bool,
-    profile: mtp_mod.MtpCostProfile,
+    surface: MtpCostSurface,
     chip: []const u8,
 ) u32 {
     if (configured != 0) return @min(mtp_mod.MAX_DEPTH, @max(1, configured));
     if (!adaptive) return mtp_mod.DEFAULT_DEPTH;
-    return switch (profile) {
-        // The per-silicon row is the COLD-START cap: the measured
-        // round-cost table may plan above it on trusted widths.
-        .generic => mtp_mod.adaptiveDepthCapForMachine(chip, MTP_ADAPTIVE_DEFAULT_CAP).cap,
-        // qwen4's measured surface has no NAX region to reach: depths 7-8
-        // price at .345/pos against sub-60% tail acceptance even on
-        // saturated echo, so the calibrated cap keeps the default.
-        .g17_nax_qwen4_q4_gs64, .g17_nax_qwen4_mixed_4_8_gs64 => MTP_ADAPTIVE_DEFAULT_CAP,
-        // Three trained heads; the depth cap clamps to them at load.
-        .mimo_exl3 => MTP_ADAPTIVE_DEFAULT_CAP,
-    };
+    return if (surface.calibrated)
+        MTP_ADAPTIVE_DEFAULT_CAP
+    else
+        mtp_mod.adaptiveDepthCapForMachine(chip, MTP_ADAPTIVE_DEFAULT_CAP).cap;
 }
 
-pub fn resolveMtpDepthCapForProfile(configured: u32, profile: mtp_mod.MtpCostProfile) u32 {
-    return mtpDepthCapForProfile(configured, mtpAdaptiveEnabled(), profile);
+pub fn resolveMtpDepthCapForSurface(configured: u32, surface: MtpCostSurface) u32 {
+    return mtpDepthCapForSurface(configured, mtpAdaptiveEnabled(), surface);
 }
+
+pub const resolveMtpDepthCapForProfile = resolveMtpDepthCapForSurface;
 
 /// Expected committed tokens for an m-deep round: the always-committed t1
 /// plus the acceptance chain sum (draft k lands iff drafts 0..k all land).
@@ -501,13 +492,6 @@ pub fn mtpTraceEnabled() bool {
     return on;
 }
 
-pub fn mtpEvCostsForProfile(profile: mtp_mod.MtpCostProfile) MtpEvCosts {
-    return switch (profile) {
-        .generic => MTP_EV_DEFAULT_COSTS,
-        else => arch_drafter.evCosts(profile) orelse MTP_EV_DEFAULT_COSTS,
-    };
-}
-
 /// Cost-aware dry-explore threshold (consecutive dry considered rounds
 /// tolerated before a cooldown), derived from the LIVE-measured sync
 /// fraction `sync_ms / round_ms`. Bounded to
@@ -618,9 +602,9 @@ pub fn mtpRegimeTwoChunkWorse(r: MtpRegime) ?bool {
 /// rounds on a box where that shape loses 10%.
 pub fn mtpRegimeVerdict(r: MtpRegime, prev: ?bool) ?bool {
     if (!mtpRegimeMeasured(r.two_n) or !mtpRegimeMeasured(r.one_n) or r.two_m != r.one_m) return null;
-    const ratio = (r.two_ms / r.two_tok) / (r.one_ms / r.one_tok);
-    if (prev == true) return ratio > 1.0;
-    return ratio > 1.0 + MTP_REGIME_MARGIN;
+    if (!(r.one_tok > 0)) return null;
+    const m: f64 = if (prev == true) 0.0 else MTP_REGIME_MARGIN;
+    return spec_cost_gate.Profitability.msPerTokLoses(r.two_ms, r.two_tok, @as(f64, r.one_ms) / @as(f64, r.one_tok), m);
 }
 
 /// Rounds between trials of the worse shape, from the measured gap.
@@ -753,26 +737,8 @@ pub fn mtpAdaptiveSyncWindow(self: *Generator, prev_bucket: ?usize, prev_arm: Mt
     }
 }
 
-/// One round's vote. Both prices must be measured: the table's cell (cross-request, but
-/// its `tok` column is a workload mixture) and this request's window (per-request, empty
-/// until full). A modeled denominator under-predicted committed tokens by 12-31% and
-/// switched where MTP was ~10% faster. `serial` needs BOTH; anything missing = `.undecided`.
-pub fn mtpAdaptiveVoteFor(
-    table_ms_tok: ?f32,
-    window_ms_tok: ?f32,
-    serial_ms_tok: ?f32,
-    margin: f32,
-) MtpAdaptiveVote {
-    const tbl = table_ms_tok orelse return .undecided;
-    const win = window_ms_tok orelse return .undecided;
-    const ser = serial_ms_tok orelse return .undecided;
-    if (!std.math.isFinite(tbl) or !(tbl > 0)) return .undecided;
-    if (!std.math.isFinite(win) or !(win > 0)) return .undecided;
-    if (!std.math.isFinite(ser) or !(ser > 0)) return .undecided;
-    if (!std.math.isFinite(margin) or margin < 0) return .undecided;
-    const bar = ser * (1.0 + margin);
-    return if (tbl > bar and win > bar) .serial else .mtp;
-}
+/// One round's vote (verbatim Rank-0 `spec_cost_gate.dualPriceVote`).
+pub const mtpAdaptiveVoteFor = spec_cost_gate.dualPriceVote;
 
 /// Arm a bounded serial probe, returning the bucket it will measure. One bucket parameter
 /// (the flag and the "already measured?" check once keyed on different buckets). The
@@ -1563,14 +1529,14 @@ pub const MTP_REGIME_EXPLORE_BLOCK: u32 = 2;
 /// few percent slow (M4 Max 27B @16k: two-chunk 13.4 ms/tok interleaved
 /// vs 13.0 homogeneous), so a throttle needs a margin the noise cannot
 /// cross; the M4 base loss it exists for is 21%.
-pub const MTP_REGIME_MARGIN: f32 = 0.05;
+pub const MTP_REGIME_MARGIN: f32 = @floatCast(spec_cost_gate.DEFAULT_MARGIN);
 
 /// Rounds each shape is measured over before a verdict: a round's tokens run 1..m+1, so a
 /// shape judged on one round is judged on its acceptance luck.
 pub const MTP_REGIME_MIN_SAMPLES: u32 = 4;
 
 /// A round worse than serial by less than this is a tie.
-pub const MTP_ADAPTIVE_MARGIN: f32 = 0.05;
+pub const MTP_ADAPTIVE_MARGIN: f32 = @floatCast(spec_cost_gate.DEFAULT_MARGIN);
 
 /// Serial ticks one probe runs; `MTP_ADAPTIVE_PROBE_WARM` of them are discarded.
 pub const MTP_ADAPTIVE_PROBE_TOKENS: u32 = 8;
@@ -1713,33 +1679,32 @@ test "mtpDepthDecision: confidence gates on disable, promote, cooldown" {
     try testing.expectEqual(@as(u32, 1), mtpDepthDecision(2, 3, 0.30, 5, true));
 }
 
-test "mtpDepthCapFor: auto cap follows the selected cost profile; explicit always wins" {
+test "mtpDepthCapFor: auto cap follows the selected cost surface; explicit always wins" {
+    const calibrated = MtpCostSurface{ .calibrated = true };
     // 0 = auto (--mtp-max-depth not passed).
     // .generic's auto cap is per-silicon, so the chip must be injected here
     // or the assertion is a property of whichever Mac runs the suite.
     try testing.expectEqual(MTP_ADAPTIVE_DEFAULT_CAP, mtpDepthCapForProfileChip(0, true, .generic, "Apple M4 Max"));
     try testing.expectEqual(@as(u32, 6), mtpDepthCapForProfileChip(0, true, .generic, ""));
     try testing.expectEqual(@as(u32, 4), mtpDepthCapForProfileChip(0, true, .generic, "Apple M1 Pro"));
-    // EXL3 packs included: the M5 Max row is the default.
     try testing.expectEqual(@as(u32, 6), mtpDepthCapForProfileChip(0, true, .generic, "Apple M5 Max"));
     // An explicit depth still outranks the table on a measured chip.
     try testing.expectEqual(@as(u32, 8), mtpDepthCapForProfileChip(8, true, .generic, "Apple M1 Pro"));
     try testing.expectEqual(mtp_mod.DEFAULT_DEPTH, mtpDepthCapForProfileChip(0, false, .generic, "Apple M1 Pro"));
-    // qwen4's calibrated surface keeps the DEFAULT cap: no NAX region exists
-    // to justify opening depths 7-8 on that arch.
-    try testing.expectEqual(MTP_ADAPTIVE_DEFAULT_CAP, mtpDepthCapForProfile(0, true, .g17_nax_qwen4_q4_gs64));
-    try testing.expectEqual(@as(u32, 6), mtpDepthCapForProfile(0, true, .g17_nax_qwen4_q4_gs64));
-    for ([_]mtp_mod.MtpCostProfile{ .generic, .g17_nax_qwen4_q4_gs64, .g17_nax_qwen4_mixed_4_8_gs64 }) |profile| {
-        try testing.expectEqual(mtp_mod.DEFAULT_DEPTH, mtpDepthCapForProfile(0, false, profile));
+    // A calibrated surface bypasses the cold-start chip cap and keeps MTP_ADAPTIVE_DEFAULT_CAP.
+    try testing.expectEqual(MTP_ADAPTIVE_DEFAULT_CAP, mtpDepthCapForProfileChip(0, true, calibrated, "Apple M1 Pro"));
+    try testing.expectEqual(MTP_ADAPTIVE_DEFAULT_CAP, mtpDepthCapForSurface(0, true, calibrated));
+    try testing.expectEqual(@as(u32, 6), mtpDepthCapForSurface(0, true, calibrated));
+    for ([_]MtpCostSurface{ .generic, calibrated }) |surface| {
+        try testing.expectEqual(mtp_mod.DEFAULT_DEPTH, mtpDepthCapForSurface(0, false, surface));
     }
-    // Explicit values ignore both controller mode and profile, and remain
-    // clamped to [1, MAX_DEPTH].
-    try testing.expectEqual(@as(u32, 5), mtpDepthCapForProfile(5, true, .generic));
-    try testing.expectEqual(@as(u32, 5), mtpDepthCapForProfile(5, false, .g17_nax_qwen4_q4_gs64));
-    try testing.expectEqual(@as(u32, 7), mtpDepthCapForProfile(7, true, .generic));
-    try testing.expectEqual(@as(u32, 8), mtpDepthCapForProfile(8, true, .generic));
-    try testing.expectEqual(@as(u32, 2), mtpDepthCapForProfile(2, true, .g17_nax_qwen4_q4_gs64));
-    try testing.expectEqual(mtp_mod.MAX_DEPTH, mtpDepthCapForProfile(12, true, .generic));
+    // Explicit values ignore both controller mode and surface, and remain clamped to [1, MAX_DEPTH].
+    try testing.expectEqual(@as(u32, 5), mtpDepthCapForSurface(5, true, .generic));
+    try testing.expectEqual(@as(u32, 5), mtpDepthCapForSurface(5, false, calibrated));
+    try testing.expectEqual(@as(u32, 7), mtpDepthCapForSurface(7, true, .generic));
+    try testing.expectEqual(@as(u32, 8), mtpDepthCapForSurface(8, true, .generic));
+    try testing.expectEqual(@as(u32, 2), mtpDepthCapForSurface(2, true, calibrated));
+    try testing.expectEqual(mtp_mod.MAX_DEPTH, mtpDepthCapForSurface(12, true, .generic));
 }
 
 test "mtpFloorDisableObserve: extension misses do not poison depth one" {

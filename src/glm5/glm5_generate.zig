@@ -412,8 +412,8 @@ test "Generator.dflashGateShouldDisable: a serial price decides by ms per token,
     try testing.expect(!dflash_policy.dflashGateShouldDisable(w, w + w / 2, round_ms * @as(f64, @floatFromInt(w)), 4.0, 13.3));
     // A slower serial token (a larger pack) keeps rounds the 13.3 ms one would drop.
     try testing.expect(!dflash_policy.dflashGateShouldDisable(w, w, round_ms * @as(f64, @floatFromInt(w)), 4.0, 20.0));
-    // No serial sample: the ladder's break-even yield, 0.69 accepted drafts at 4 rows.
-    try testing.expectApproxEqAbs(@as(f32, 0.69), dflash_policy.dflashBreakEvenAccepted(4.0), 0.01);
+    // No serial sample: the neutral ladder's break-even yield, 0.80 accepted drafts at 4 rows.
+    try testing.expectApproxEqAbs(@as(f32, 0.80), dflash_policy.dflashBreakEvenAccepted(4.0), 0.01);
     try testing.expect(dflash_policy.dflashGateShouldDisable(w, w / 2, 0, 4.0, null));
     try testing.expect(!dflash_policy.dflashGateShouldDisable(w, w * 9 / 10, 0, 4.0, null));
     // A round never offers fewer accepted drafts than its break-even asks for, up to eight rows.
@@ -423,7 +423,7 @@ test "Generator.dflashGateShouldDisable: a serial price decides by ms per token,
     const rounds = 3 * w;
     try testing.expect(!dflash_policy.dflashGateShouldDisable(rounds, rounds * 13 / 10, 0, 5.0, null));
     try testing.expect(dflash_policy.dflashGateShouldDisable(rounds, rounds * 13 / 10, 0, 8.0, null));
-    // Normandy, 15k context: 1.18 accepted per round over 3.3 rows at 15.26 ms per token, against 17.74 ms serial,
+    // 1.18 accepted per round over 3.3 rows at 15.26 ms per token, against 17.74 ms serial,
     // is a request DFlash wins, whether or not the bucket held a serial price when the gate looked.
     const emitted: f64 = 1370 + 1617;
     try testing.expect(!dflash_policy.dflashGateShouldDisable(1370, 1617, 15.26 * emitted, 3.33, 17.74));
