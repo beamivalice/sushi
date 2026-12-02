@@ -123,7 +123,14 @@ fn besideSealed(comptime ta: registry.Tag) !bool {
     if (!pairsWith(ta, sel)) return false;
     const da = std.mem.span(std.c.getenv(A.fixtures[0]) orelse return false);
     var first: Load = undefined;
-    try first.open(A, da, true);
+    try first.prepare(A, da, true);
+    // A load on the ledger holds its whole budget and refuses any second load by name; `loadLight` still opens,
+    // plans, and seals both ledger and engine without running a full served warm for a load that serves no requests.
+    if (@import("bills_ledger.zig").ledgerArch(&first.config)) {
+        try first.loadLight(da);
+    } else {
+        try first.loadServed(da);
+    }
     defer _ = first.close();
     try testing.expect(mlx.engine.sealed());
     var ran = false;
@@ -282,7 +289,9 @@ const LateUnwireHeadroom = struct {
 };
 
 test "cooler contract: the first served DeepSeek request after a Cooler load's warm starts from the state the second does, and a streamed load's first wide prefill is served through a late-unwiring borrow (issue 107)" {
-    try contract.servedOn("dsv41", &.{ "DSV41_STQ_TINY", "DSV41_TINY" }, struct {
+    // `DSV41_STQ_TINY` exercises every DeepSeek warm stage (including STQ split/fallback, joined rows, and DSpark)
+    // and is the fixture carrying `stq_experts`; `DSV41_TINY` (MXFP4) has no `stq_experts` and runs a strict subset.
+    try contract.servedOn("dsv41", &.{"DSV41_STQ_TINY"}, struct {
         fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
             var ld: Load = undefined;

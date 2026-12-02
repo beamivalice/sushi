@@ -2337,15 +2337,16 @@ test "cooler contract: a speculative request's growth commit, less its resident 
     const saved = depth_bounds.active;
     defer depth_bounds.active = saved;
     depth_bounds.active = .{ .min = 6, .max = 6 };
-    var buf: [1000]u32 = undefined;
+    var buf: [1280]u32 = undefined;
     for (&buf, 0..) |*t, i| t.* = ids[i % ids.len];
     const kv = ld.xfm.cache.config;
     const kv_bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
     var under: usize = 0;
-    for ([_]u32{ 256, 1280 }) |end| {
-        const prompt: []const u32 = if (end == 1280) &buf else ids[0..@min(ids.len, 9)];
+    // Cross each cache growth boundary (256-row step and +25% steps at 1024 and 1280), ending at and a draft block short of each.
+    for ([_]u32{ 256, 1024, 1280 }) |end| {
+        const prompt = buf[0 .. end - 32];
         for ([_]u32{ 0, 6 }) |less| {
-            const n: u32 = end - @as(u32, @intCast(prompt.len)) - less;
+            const n: u32 = 32 - less;
             const commit = bills_mlx.admissionCommitBytes(&ld.config, prompt.len, n, kv_bits, ld.config.prefillStartWidth(), .{ .mtp_on = true });
             const turn = arch_handle.turnFor(ld.h, &ld.config);
             defer turn.end();

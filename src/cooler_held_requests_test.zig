@@ -355,7 +355,7 @@ test "cooler contract held loads: 3-model co-residence donor cede, rollback, Nar
     try mod_a.prepare(Hy4C, dirs[0], true);
     mod_a.config.expert_cache_bytes = 200_000;
     mod_a.config.expert_memory_budget_tenths = 0; // unbudgeted donor holding full ceiling
-    try mod_a.loadServed(dirs[0]);
+    try mod_a.loadLight(dirs[0]);
     var a_open = true;
     defer if (a_open) {
         _ = mod_a.close();
@@ -453,7 +453,7 @@ test "cooler contract held loads: 3-model co-residence donor cede, rollback, Nar
     try mod_b.prepare(QwenC, dirs[1], true);
     mod_b.config.expert_memory_budget_tenths = 20;
     mod_b.config.max_concurrent = 2;
-    try mod_b.loadServed(dirs[1]);
+    try mod_b.loadLight(dirs[1]);
     var b_open = true;
     defer if (b_open) {
         _ = mod_b.close();
@@ -462,7 +462,7 @@ test "cooler contract held loads: 3-model co-residence donor cede, rollback, Nar
     var mod_c: Load = undefined;
     try mod_c.prepare(DsC, dirs[2], true);
     mod_c.config.expert_memory_budget_tenths = 20;
-    try mod_c.loadServed(dirs[2]);
+    try mod_c.loadLight(dirs[2]);
     var c_open = true;
     defer if (c_open) {
         _ = mod_c.close();
@@ -617,7 +617,7 @@ test "cooler contract held loads: 3-model co-residence donor cede, rollback, Nar
     // Reload Model B beside surviving A and C.
     try mod_b.prepare(QwenC, dirs[1], true);
     mod_b.config.expert_memory_budget_tenths = 20;
-    try mod_b.loadServed(dirs[1]);
+    try mod_b.loadLight(dirs[1]);
     b_open = true;
     try testing.expectEqual(base_narrow + narrow_a + narrow_b + narrow_c, mlx.engine.narrowArenaTotal());
     var b_reloaded = try greedy(&mod_b, qwen_prompt, qwen_max);

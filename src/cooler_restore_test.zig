@@ -287,7 +287,7 @@ test "cooler contract: a served Qwen takeover turn refused at each pool site it 
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
             var ld: Load = undefined;
-            try ld.open(Q, dir, true);
+            try ld.openLight(Q, dir, true);
             defer _ = ld.close();
             var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
             defer seen.deinit(a);
