@@ -614,6 +614,10 @@ Serving is bf16, where neither matters.
 <a id="fused"></a>
 ## Fused kernels
 
+At one-row HC entry, the first mix group for each stream accumulates its sum of squares alongside the two weight dots. The norm group computes the collapsed activation. Both paths preserve the FP32 lane and threadgroup reduction order.
+
+At one-row FFN entry, eight SIMD groups share one expanded and normalized activation. Each SIMD group scores one expert, reduces the two halves of its dot product independently in FP32, then adds them in order. The 384-expert gate expands the activation in 48 router threadgroups per layer.
+
 `src/dsv41/dsv41_kernels.zig` holds Metal kernels, each replacing a chain of MLX ops of `dsv41_model.zig`; the chain stays as
 the reference of its test and as the arm for a scope off the GPU stream or `Model.fused = false`. They are ported from
 mlx-serve's `deepseek_v41.zig` (49bb6be0) and adapted to the original layout: experts are separate `mxfp4` gate, up and
@@ -645,6 +649,10 @@ exp/cos/sin are MLX's (`precise`), so an elementwise kernel is bit-identical to 
 | `dsv41_engram` | the Engram gate chain after `wkv`, one threadgroup a (row, copy) | any rows on the GPU stream (the op chain's f32 copies of the stream were ~670 MB each at 8192 rows) | bit for bit (MLX's row-reduction order), up to 2048 rows on MLX's stream and the engine's |
 
 `dsv41_unpack_picks` (decode picks glue, 7 dispatches to 1): `sushi-ubench run dsv41.picks_glue` (62f2245d code, quiet, 9 rounds of 40 dependent layers, `taskpolicy -a`, AC, GPU lock; 512 picks of 512-wide FP4 rows with holes, median us a layer including a 4 us link): op chain 26.7 / 23.0 / 18.6 / 23.0 to kernel 16.1 / 14.9 / 12.2 / 15.1 at 1024 and 16384 rows x 1 and 4 query rows; 27.1 to 23.3 at 262144 rows. One kernel a layer; bytes equal to the chain.
+The unpacked NAX attention and DSpark kernels select each key row once per tile, then load both halves of the matrix fragment from it. A masked row contributes zeros.
+
+On TP2 and TP4, the NAX producer writes 16 partials per head at the 128-row window and at 512 selected rows. The merge unrolls those 16 reads so the GPU can issue them together while accumulating the softmax denominator and output in split order.
+
 Decode attention core, `sushi-ubench run dsv41.attn_decode` (`dsv41_attn_decode`/`_split`/`_merge`, 40 dependent calls, 15 rounds, quiet, `taskpolicy -a`, GPU lock, AC, 85ec48c1): 36.8 us a call at 512 picks over 4k compressed rows, 35.9 over 250k, 22.7 at 64 picks over 4k. Scoring RB of a simdgroup's rows (their dots) ahead of the serial recurrence, same expressions and bytes, was slower: RB 1/2/4/8 at 512 picks over 4k 39.2/42.0/42.0/46.0 us (a variant keeping the rows in registers 57 to 92 us). The serial walk is not what bounds the kernel.
 
 **Fewer launches a token** (a custom-kernel launch costs host CPU on the Super cores, which share the die and its heat with the GPU: MLX builds the
@@ -1465,13 +1473,13 @@ pick their plan by row count, so a greedy or seeded DSpark request there verifie
 (`drafterFixedRows`; the `[spec] ... decodes with DSpark` boot line ends `fixed width: this layout is not width-exact`):
 the same request gives the same text whatever the timings, at the cost of the adaptive width's speed and the copy rounds
 on the release checkpoint (STQ packs keep both). An unseeded sampled request repeats nothing and keeps the adaptive width. A row's bytes depend on the arm of each linear it passes through, so each linear has one arm at
-every width. The trunk linears (`projectRows`) were the only arms that changed with the width: the one-row step took the SIMD
+every width. In the trunk linears (`projectRows`), the one-row step used to take the SIMD
 rows arm and 2 or more rows the NAX arm, whose k sums differ. A DSpark round now runs the NAX arm at one row too
 (`project_rows.Mode.exact`, carried by the scopes `verify` opens), except the lm_head, whose SIMD rows arm equals its one-row launch bit for bit and
-is the faster one up to 5 rows, so it takes the SIMD arm at every width. The rest is already width-invariant, by test: the shared
-expert's one-row coop chain against the lane chain (`STQ shared expert at DeepSeek's shape`), the expert-grouped routed chain
-(proven against the per-row chain, then cut), the per-row commit, router and indexer rows (the indexer's
-top-k split changes no pick). The indexer's head weights were not: a dense `[32, 5120]` weight on MLX's matmul, which runs
+is the faster one up to 5 rows, so it takes the SIMD arm at every width. Exact rows use the one-row shared-expert
+reduction at every width. Prefill and inexact rows can use the multi-row shared NAX reduction. A verify commit
+uses the verify mode for the surviving rows' DSpark window projections. The expert-grouped routed chain, the router
+and the indexer's top-k split preserve each row's result across widths. The indexer's head weights were not: a dense `[32, 5120]` weight on MLX's matmul, which runs
 one row on its vector kernel and two or more on its matrix kernel, so a weight sometimes rounded to the other bf16 value and
 moved an index pick (seen at 25.8k context, layer 8). At decode width `indexWeights` sums them in `dsv41_dense_f32x`. The decode attention is not width-invariant by itself: it splits a row's window and picked columns
 across threadgroups, and a block's pick width is its last row's, so a row sat in a wider block would split elsewhere than its

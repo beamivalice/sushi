@@ -1167,7 +1167,6 @@ pub fn fcCleanSource(a: std.mem.Allocator, base: []const u8) ![]u8 {
     s = try replaceOptAlloc(a, s, "threadgroup float partial[SERIAL_REDUCTION?1024:3072];", "threadgroup float partial[3072];");
     s = try replaceOptAlloc(a, s, "if constexpr(SERIAL_REDUCTION)", "if (SERIAL_REDUCTION)");
     s = try replaceOptAlloc(a, s, "threadgroup float fin[NORM];", std.fmt.comptimePrint("threadgroup float fin[{d}];", .{tg_caps.rms_fin}));
-    s = try replaceOptAlloc(a, s, "threadgroup float kfin[KV_D];", std.fmt.comptimePrint("threadgroup float kfin[{d}];", .{tg_caps.rms_kfin}));
     s = try replaceOptAlloc(a, s, "constexpr uint U = uint(KV_D) * sizeof(OutT) / 16u;", "const uint U = uint(KV_D) * sizeof(OutT) / 16u;");
     s = try replaceOptAlloc(a, s, "constexpr uint Q_SGS = uint(NORM) / 128u;", "const uint Q_SGS = uint(NORM) / 128u;");
     s = try replaceOptAlloc(a, s, "constexpr uint KHEAD = uint(KV_D - RD);", "const uint KHEAD = uint(KV_D - RD);");
@@ -1217,11 +1216,17 @@ pub fn emitFuseBranch(out: *std.ArrayList(u8), a: std.mem.Allocator, ax: []const
 }
 
 pub fn buildFusedSource(a: std.mem.Allocator, a_body_raw: []const u8, b_body_raw: []const u8, b_io: []const []const u8, b_ints: []const []const u8) ![]u8 {
+    return buildFusedSourceGrid(a, a_body_raw, b_body_raw, b_io, b_ints, linear_grid);
+}
+
+pub const linear_grid = "const uint fz_lin = uint(threadgroup_position_in_grid.x);\n";
+
+pub fn buildFusedSourceGrid(a: std.mem.Allocator, a_body_raw: []const u8, b_body_raw: []const u8, b_io: []const []const u8, b_ints: []const []const u8, comptime grid: []const u8) ![]u8 {
     const a_body = try std.mem.replaceOwned(u8, a, a_body_raw, "threadgroup_position_in_grid", "fz_tgp");
     const b_body = try renamePartB(a, b_body_raw, b_io, b_ints, true);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
-    try out.appendSlice(a, "const uint fz_lin = uint(threadgroup_position_in_grid.x);\n");
+    try out.appendSlice(a, grid);
     try out.appendSlice(a, "if (FZ_B_FIRST != 0 ? fz_lin >= uint(FZ_NB) : fz_lin < uint(FZ_NA)) ");
     try emitFuseBranch(&out, a, "FZ_AX", "FZ_AY", a_body, true);
     try out.appendSlice(a, "else ");

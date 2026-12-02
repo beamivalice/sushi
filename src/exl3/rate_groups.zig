@@ -1130,6 +1130,14 @@ pub const Kept = struct {
     }
 };
 
+/// Per-call options for `moeDecodeClampedSharedFusedWith`.
+pub const SharedFusedOpts = struct {
+    expand: ?StreamExpand = null,
+    keep: ?*Kept = null,
+    /// Disables multi-row NAX shared-expert kernels for this call so rows 3..16 keep the one-row sum order.
+    shared_nax_off: bool = false,
+};
+
 /// `moeDecodeClampedSharedFused`, its sum written through `expand` into the new stream `[rows, 4, hidden]` (the sum rounded
 /// to the stream's dtype first) where given.
 pub fn moeDecodeClampedSharedFusedExpand(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, se: SharedExpert, limit: c_int, expand: ?StreamExpand) !?mlx.mlx_array {
@@ -1138,8 +1146,14 @@ pub fn moeDecodeClampedSharedFusedExpand(s: mlx.mlx_stream, x: mlx.mlx_array, rb
 
 /// `moeDecodeClampedSharedFusedExpand` that also keeps the chain's down planes in `keep`.
 pub fn moeDecodeClampedSharedFusedKeep(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, se: SharedExpert, limit: c_int, expand: ?StreamExpand, keep: ?*Kept) !?mlx.mlx_array {
+    return moeDecodeClampedSharedFusedWith(s, x, rb, slots, scores, topk, out_dtype, se, limit, .{ .expand = expand, .keep = keep });
+}
+
+/// `moeDecodeClampedSharedFused` with explicit per-call expand, plane-retention, and shared-NAX options.
+pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, se: SharedExpert, limit: c_int, opts: SharedFusedOpts) !?mlx.mlx_array {
     const geo = raggedGeometry(rb, topk);
-    const ov = raggedOverrides();
+    var ov = raggedOverrides();
+    if (opts.shared_nax_off) ov.shared_nax_off = true;
     if (topk < 1 or !policy.modeAdmitsBank(.ungated_fused, geo, ov) or mlx.mlx_array_dtype(x) != .bfloat16) return null;
     const rows = mlx.getShape(x)[0];
     const sr = sharedRate(se, rb, @intCast(rows)) orelse return null;
@@ -1245,8 +1259,8 @@ pub fn moeDecodeClampedSharedFusedKeep(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
     defer _ = mlx.mlx_array_free(down);
     const sdown = try getOut(down_ov, 1);
     defer _ = mlx.mlx_array_free(sdown);
-    if (keep) |k| k.hold(down, sdown, shared_down_nsplit);
-    return try reduceFused(s, down, rb, slots, scores, sdown, se, rows, topk, out_dtype, expand, null, shared_down_nsplit);
+    if (opts.keep) |k| k.hold(down, sdown, shared_down_nsplit);
+    return try reduceFused(s, down, rb, slots, scores, sdown, se, rows, topk, out_dtype, opts.expand, null, shared_down_nsplit);
 }
 
 /// The chain `kept` came from, over resolved `slots` (`host_slots`, flat `[rows * topk]`) that differ from its own at the

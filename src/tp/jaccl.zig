@@ -702,11 +702,15 @@ pub const Connection = struct {
         return error.JacclDeviceNotFound;
     }
 
-    pub fn deinit(self: *Connection) void {
+    fn releaseQueue(self: *Connection) void {
         if (self.qp) |qp| _ = c.ibv_shim_destroy_qp(qp);
         if (self.cq) |cq| _ = c.ibv_shim_destroy_cq(cq);
         for (self.recv_pool[0..self.recv_pool_len]) |*b| b.deinit();
         self.recv_pool_len = 0;
+    }
+
+    pub fn deinit(self: *Connection) void {
+        self.releaseQueue();
         if (self.pd) |pd| _ = c.ibv_shim_dealloc_pd(pd);
         if (self.ctx) |ctx| _ = c.ibv_shim_close_device(ctx);
         self.* = .{};
@@ -715,6 +719,11 @@ pub const Connection = struct {
     pub fn allocPdCqQp(self: *Connection) !void {
         const ctx = self.ctx orelse return;
         self.pd = c.ibv_shim_alloc_pd(ctx) orelse return error.JacclAllocPdFailed;
+        try self.allocCqQp();
+    }
+
+    fn allocCqQp(self: *Connection) !void {
+        const ctx = self.ctx.?;
         self.cq = c.ibv_shim_create_cq(ctx, @intCast(MAX_SEND_WR + MAX_RECV_WR)) orelse return error.JacclCreateCqFailed;
         self.qp = c.ibv_shim_create_qp(ctx, self.pd.?, self.cq.?, MAX_SEND_WR, MAX_RECV_WR) orelse return error.JacclCreateQpFailed;
     }
@@ -942,6 +951,123 @@ pub const Connection = struct {
 
 // ── MeshGroup ──────────────────────────────────────────────────────────────
 
+const four_exchange_alignment = 64;
+
+fn fitsFourExchange(payload: usize, capacity: usize) bool {
+    // Rounding the capacity down also handles payloads too large to round up.
+    return payload <= std.mem.alignBackward(usize, capacity, four_exchange_alignment);
+}
+
+/// Every peer posts its receives and announces them before any rank waits for readiness or sends.
+fn prepareMeshReceives(peers: anytype, rank: usize, chunks: usize, bytes: usize) !void {
+    std.debug.assert(chunks <= PIPELINE);
+    for (peers, 0..) |*conn, peer| {
+        if (peer == rank) continue;
+        for (0..chunks) |slot| try conn.postRecvBytes(slot, bytes);
+        try conn.announceReady();
+    }
+    for (peers, 0..) |*conn, peer| {
+        if (peer != rank) try conn.awaitReady(null);
+    }
+}
+
+/// One padded payload to each of three peers, then a rank-ordered BF16 sum or a gather.
+fn exchangeFour(comptime op: enum { bf16_sum, gather }, self: anytype, w: usize, input: []const u8, out: [*]u8) !void {
+    try self.drainWireSends(w);
+    const local = self.sendBuf(w, 0);
+    if (!fitsFourExchange(input.len, local.num_bytes)) return error.JacclSendTooLarge;
+    const bytes = std.mem.alignForward(usize, input.len, four_exchange_alignment);
+    @memcpy(local.data[0..input.len], input);
+    @memset(local.data[input.len..bytes], 0);
+    var parts: [4][*]const u8 = undefined;
+    parts[self.rank] = local.data;
+    try prepareMeshReceives(self.conns[w], self.rank, 1, bytes);
+    try self.postSendAllBytes(w, 0, bytes);
+    for (self.conns[w], 0..) |*conn, p| {
+        if (p == self.rank) continue;
+        while (conn.arrived_len == 0 or conn.pending_sends != 0) _ = try conn.pollEvents(null);
+        parts[p] = conn.recv_pool[conn.popArrived().?.slot].data;
+    }
+    switch (op) {
+        .bf16_sum => c.ibv_shim_bf16_sum4(@ptrCast(@alignCast(parts[0])), @ptrCast(@alignCast(parts[1])), @ptrCast(@alignCast(parts[2])), @ptrCast(@alignCast(parts[3])), @ptrCast(@alignCast(out)), input.len / 2),
+        .gather => for (parts, 0..) |part, rank| @memcpy(out[rank * input.len ..][0..input.len], part[0..input.len]),
+    }
+}
+
+/// One BF16 hidden row (5,120 elements): the size every decode layer sum carries.
+const fixed_sum_bytes = 10240;
+
+fn allFixedQueuesReady(channel: anytype, local_error: ?anyerror) !bool {
+    const ready = [1]u8{@intFromBool(local_error == null)};
+    var peers: [4]u8 = undefined;
+    try channel.allGather(&ready, &peers);
+    if (local_error) |err| log.warn("[jaccl] fixed BF16 queue unavailable: {s}\n", .{@errorName(err)});
+    return std.mem.indexOfScalar(u8, &peers, 0) == null;
+}
+
+fn primeFixedReceives(conn: anytype) !void {
+    for (0..2) |slot| try conn.postRecvBytes(slot, fixed_sum_bytes);
+}
+
+fn fixedFailureLatched(peers: anytype, rank: usize) bool {
+    for (peers, 0..) |*conn, peer| {
+        if (peer == rank) continue;
+        if (@hasField(@TypeOf(conn.*), "failure")) {
+            if (conn.failure) |f| if (f.failed.load(.acquire)) return true;
+        }
+    }
+    return false;
+}
+
+fn latchFixedFailure(peers: anytype, rank: usize) void {
+    for (peers, 0..) |*conn, peer| {
+        if (peer == rank) continue;
+        if (@hasField(@TypeOf(conn.*), "failure")) {
+            if (conn.failure) |f| f.failed.store(true, .release);
+        }
+    }
+}
+
+fn drainFixedSends(peers: anytype, rank: usize) void {
+    for (peers, 0..) |*conn, peer| {
+        if (peer == rank) continue;
+        while (conn.pending_sends > 0) {
+            _ = conn.pollEvents(null) catch break;
+        }
+    }
+}
+
+/// Sends with no readiness credit: each peer keeps two receives posted, and a slot is re-posted after its
+/// reduction and before this rank's next send, which is what lets a peer advance one more sum.
+fn sumFourFixed(peers: anytype, rank: usize, tx: *SharedBuffer, input: []const u8, out: [*]u8) !void {
+    std.debug.assert(input.len == fixed_sum_bytes);
+    if (fixedFailureLatched(peers, rank)) return error.JacclPeerFailed;
+    @memcpy(tx.data[0..fixed_sum_bytes], input);
+    var parts: [4][*]const u16 = undefined;
+    var slots: [4]u8 = undefined;
+    parts[rank] = @ptrCast(@alignCast(tx.data));
+    for (peers, 0..) |*conn, peer| {
+        if (peer != rank) try conn.postSendBytes(tx, fixed_sum_bytes, SEND_WR << 16);
+    }
+    for (peers, 0..) |*conn, peer| {
+        if (peer == rank) continue;
+        while (conn.arrived_len == 0 or conn.pending_sends != 0) _ = try conn.pollEvents(null);
+        const msg = conn.popArrived().?;
+        if (msg.byte_len != fixed_sum_bytes or msg.slot >= 2) {
+            // Drain subsequent peers' in-flight sends referencing `tx` before latching failure.
+            drainFixedSends(peers, rank);
+            latchFixedFailure(peers, rank);
+            return error.JacclUnexpectedFixedSum;
+        }
+        parts[peer] = @ptrCast(@alignCast(conn.recv_pool[msg.slot].data));
+        slots[peer] = msg.slot;
+    }
+    c.ibv_shim_bf16_sum4(parts[0], parts[1], parts[2], parts[3], @ptrCast(@alignCast(out)), fixed_sum_bytes / 2);
+    for (peers, 0..) |*conn, peer| {
+        if (peer != rank) try conn.postRecvBytes(slots[peer], fixed_sum_bytes);
+    }
+}
+
 pub const MeshGroup = struct {
     allocator: std.mem.Allocator,
     rank: usize,
@@ -952,6 +1078,8 @@ pub const MeshGroup = struct {
     failure: *FailureState,
     /// `[wire][peer]` (peer == rank has ctx == null).
     conns: [][]Connection,
+    /// Four ranks only: a second queue per peer for fixed-size BF16 sums (`sumFourFixed`).
+    fixed_sum_peers: ?[]Connection = null,
     /// `[wire][PIPELINE]` each `MAX_BUFFER_SIZE`, registered to all peer PDs on `wire`.
     send_buffers: [][]SharedBuffer,
     /// `[wire][PIPELINE * size]` (empty when size == 2), `[b * size + peer]` registered to `conns[wire][peer].pd`.
@@ -1087,8 +1215,9 @@ pub const MeshGroup = struct {
 
         const failure_state = try allocator.create(FailureState);
         failure_state.* = .{};
+        errdefer allocator.destroy(failure_state);
 
-        const self = MeshGroup{
+        var self = MeshGroup{
             .allocator = allocator,
             .rank = rank,
             .size = size,
@@ -1104,10 +1233,75 @@ pub const MeshGroup = struct {
         for (self.conns) |wire| {
             for (wire) |*cn| cn.failure = failure_state;
         }
+        if (size == 4) try self.openFixedSum();
         return self;
     }
 
+    fn closeFixedPeers(self: *MeshGroup, peers: []Connection) void {
+        for (peers) |*conn| conn.releaseQueue();
+        self.allocator.free(peers);
+    }
+
+    fn makeFixedPeers(self: *MeshGroup, local: *[4]c.ibv_shim_dest) ![]Connection {
+        const peers = try self.allocator.alloc(Connection, 4);
+        @memset(peers, .{});
+        errdefer self.closeFixedPeers(peers);
+        for (peers, self.conns[0], 0..) |*conn, *base, peer| {
+            if (peer == self.rank) continue;
+            // Each extra QP borrows the original PD. Its tentative setup must not mark the live mesh failed.
+            conn.* = .{ .ctx = base.ctx, .pd = base.pd };
+            try conn.allocCqQp();
+            for (0..2) |slot| {
+                conn.recv_pool[slot] = try SharedBuffer.init(fixed_sum_bytes);
+                conn.recv_pool_len += 1;
+                try conn.recv_pool[slot].registerPd(conn.pd.?);
+            }
+            try conn.qpInit();
+            local[peer] = try conn.queryDest();
+        }
+        return peers;
+    }
+
+    fn connectFixedPeers(self: *MeshGroup, peers: []Connection, all: *const [4][4]c.ibv_shim_dest) !void {
+        for (peers, 0..) |*conn, peer| {
+            if (peer == self.rank) continue;
+            try conn.qpRtrRts(&all[peer][self.rank]);
+            try primeFixedReceives(conn);
+        }
+    }
+
+    /// Opens a dedicated queue per peer for `sumFourFixed`; any rank's failure keeps all four on the credit mesh.
+    fn openFixedSum(self: *MeshGroup) !void {
+        var local = std.mem.zeroes([4]c.ibv_shim_dest);
+        var local_error: ?anyerror = null;
+        const peers: ?[]Connection = self.makeFixedPeers(&local) catch |err| blk: {
+            local_error = err;
+            break :blk null;
+        };
+        defer if (self.fixed_sum_peers == null) {
+            if (peers) |p| self.closeFixedPeers(p);
+        };
+        if (try allFixedQueuesReady(&self.side_channel, local_error)) {
+            var all: [4][4]c.ibv_shim_dest = undefined;
+            try self.side_channel.allGather(std.mem.asBytes(&local), std.mem.asBytes(&all));
+            self.connectFixedPeers(peers.?, &all) catch |err| {
+                local_error = err;
+            };
+            if (try allFixedQueuesReady(&self.side_channel, local_error)) {
+                for (peers.?) |*conn| conn.failure = self.failure;
+                self.fixed_sum_peers = peers;
+                log.info("[jaccl] rank {d}: TP4 fixed BF16 sum ready, bytes={d} receive_depth=2\n", .{ self.rank, fixed_sum_bytes });
+                return;
+            }
+        }
+        log.warn("[jaccl] rank {d}: TP4 fixed BF16 sum unavailable, using mesh readiness credits\n", .{self.rank});
+    }
+
     pub fn deinit(self: *MeshGroup) void {
+        if (self.fixed_sum_peers) |peers| {
+            drainFixedSends(peers, self.rank);
+            self.closeFixedPeers(peers);
+        }
         for (0..self.n_wires) |w| self.drainWireSends(w) catch {};
         for (self.staging_mem) |sm| self.allocator.free(sm);
         self.allocator.free(self.staging_mem);
@@ -1185,6 +1379,12 @@ pub const MeshGroup = struct {
         if (count == 0) return;
         const elem_b = dt.elemBytes();
         const total_bytes = count * elem_b;
+        if (dt == .bf16 and total_bytes == fixed_sum_bytes) {
+            if (self.fixed_sum_peers) |peers| {
+                try self.drainWireSends(0);
+                return sumFourFixed(peers, self.rank, self.sendBuf(0, 0), in_ptr[0..total_bytes], out_ptr);
+            }
+        }
         if (self.n_wires > 1 and total_bytes >= MESH_MULTI_WIRE_MIN_BYTES) {
             try self.allSumMultiWire(dt, in_ptr, out_ptr, count);
             return;
@@ -1246,6 +1446,7 @@ pub const MeshGroup = struct {
         const elem_b = dt.elemBytes();
         const n_bytes = count * elem_b;
         if (self.size == 2 and n_bytes <= MAX_BUFFER_SIZE) return self.allReduceTwoRankSingleChunk(dt, w, in_ptr, out_ptr, count);
+        if (dt == .bf16 and self.size == 4 and n_bytes <= MESH_RS_MIN_BYTES) return exchangeFour(.bf16_sum, self, w, in_ptr[0..n_bytes], out_ptr);
         const scatter = self.size > 2 and n_bytes > MESH_RS_MIN_BYTES;
         const window = PIPELINE * MAX_BUFFER_SIZE / elem_b;
         var off: usize = 0;
@@ -1309,15 +1510,7 @@ pub const MeshGroup = struct {
     }
 
     fn prepareReceives(self: *MeshGroup, w: usize, chunks: usize, bytes: usize) !void {
-        std.debug.assert(chunks <= PIPELINE);
-        for (self.conns[w], 0..) |*conn, peer| {
-            if (peer == self.rank) continue;
-            for (0..chunks) |slot| try conn.postRecvBytes(slot, bytes);
-            try conn.announceReady();
-        }
-        for (self.conns[w], 0..) |*conn, peer| {
-            if (peer != self.rank) try conn.awaitReady(null);
-        }
+        try prepareMeshReceives(self.conns[w], self.rank, chunks, bytes);
     }
 
     fn allReduceDirect(self: *MeshGroup, comptime dt: DType, w: usize, in_ptr: [*]const u8, out_ptr: [*]u8, count: usize) !void {
@@ -1517,6 +1710,7 @@ pub const MeshGroup = struct {
 
     pub fn allGather(self: *MeshGroup, in_ptr: [*]const u8, out_ptr: [*]u8, n_bytes: usize) !void {
         if (n_bytes == 0) return;
+        if (self.size == 4 and fitsFourExchange(n_bytes, MAX_BUFFER_SIZE)) return exchangeFour(.gather, self, 0, in_ptr[0..n_bytes], out_ptr);
         const window = PIPELINE * MAX_BUFFER_SIZE;
         var off: usize = 0;
         while (off < n_bytes) : (off += window) {
@@ -2651,4 +2845,347 @@ test "jaccl: Connection ready credit offset alternation and CQE accounting" {
     const first = cn.popArrived().?;
     try t.expectEqual(@as(u8, 0), first.slot);
     try t.expectEqual(@as(u32, FRAME_SIZE), first.byte_len);
+}
+
+test "jaccl: TP4 single exchange fits the padded SGE in the registered buffer" {
+    const expect = std.testing.expect;
+    for (MAX_BUFFER_SIZE - 63..MAX_BUFFER_SIZE + 1) |len| {
+        try expect(fitsFourExchange(len, MAX_BUFFER_SIZE));
+        try expect(!fitsFourExchange(len, MAX_BUFFER_SIZE - 1));
+    }
+    try expect(fitsFourExchange(MAX_BUFFER_SIZE - 64, MAX_BUFFER_SIZE - 1));
+    try expect(!fitsFourExchange(MAX_BUFFER_SIZE + 1, MAX_BUFFER_SIZE));
+    try expect(!fitsFourExchange(std.math.maxInt(usize), MAX_BUFFER_SIZE));
+}
+
+test "jaccl: TP4 fused bf16 sum rounds in rank order through the vector tail" {
+    const a: [17]u16 = @splat(f32ToBf16(256.0));
+    const b: [17]u16 = @splat(f32ToBf16(1.0));
+    const c0: [17]u16 = @splat(f32ToBf16(-256.0));
+    var d: [17]u16 = undefined;
+    for (&d, 0..) |*x, i| x.* = f32ToBf16(@floatFromInt(i + 1));
+    var out: [17]u16 = undefined;
+    c.ibv_shim_bf16_sum4(&a, &b, &c0, &d, &out, out.len);
+    try std.testing.expectEqualSlices(u16, &d, &out);
+    c.ibv_shim_bf16_sum4_sw(&a, &b, &c0, &d, &out, out.len);
+    try std.testing.expectEqualSlices(u16, &d, &out);
+}
+
+test "jaccl: TP4 bf16 sum equals three rounded two-rank sums on both dispatch paths" {
+    const edge = [_]u16{
+        f32ToBf16(1.0), f32ToBf16(-1.25), 0x3f81, 0x3b80, 0xbf81,             0xbb80,           0x0000,         0x8000, 0x7f80, 0xff80,
+        0x7fc1,         0xffc5,           0x7f81, 0xff81, 0x0001,             0x007f,           0x8001,         0x0040, 0x8040, 0x7f7f,
+        0xff7f,         0x7b00,           0xfb00, 0x0080, f32ToBf16(65536.0), f32ToBf16(-3.75), f32ToBf16(1.5),
+    };
+    const n = edge.len * edge.len;
+    var lanes: [4][n]u16 = undefined;
+    for (0..n) |i| {
+        lanes[0][i] = edge[i % edge.len];
+        lanes[1][i] = edge[(i / edge.len) % edge.len];
+        lanes[2][i] = edge[(i * 7 + 3) % edge.len];
+        lanes[3][i] = edge[(i * 13 + 5) % edge.len];
+    }
+    var ab: [n]u16 = undefined;
+    var abc: [n]u16 = undefined;
+    var want: [n]u16 = undefined;
+    c.ibv_shim_bf16_sum2_sw(&lanes[0], &lanes[1], &ab, n);
+    c.ibv_shim_bf16_sum2_sw(&ab, &lanes[2], &abc, n);
+    c.ibv_shim_bf16_sum2_sw(&abc, &lanes[3], &want, n);
+    var got: [n]u16 = undefined;
+    c.ibv_shim_bf16_sum4_sw(&lanes[0], &lanes[1], &lanes[2], &lanes[3], &got, n);
+    try std.testing.expectEqualSlices(u16, &want, &got);
+    // The vector path may keep either payload when two NaNs meet; every other result is bit-exact.
+    c.ibv_shim_bf16_sum4(&lanes[0], &lanes[1], &lanes[2], &lanes[3], &got, n);
+    for (want, got) |w, g| {
+        if (w & 0x7fff > 0x7f80) try std.testing.expect(g & 0x7fff > 0x7f80) else try std.testing.expectEqual(w, g);
+    }
+}
+
+test "jaccl: four TB5 ranks gather and reduce across fixed, direct and windowed mesh paths" {
+    const world = std.c.getenv("MLX_WORLD_SIZE") orelse return error.SkipZigTest;
+    if (!std.mem.eql(u8, std.mem.span(world), "4")) return error.SkipZigTest;
+    const rank = try std.fmt.parseInt(u32, std.mem.span(std.c.getenv("MLX_RANK") orelse return error.MissingMeshRank), 10);
+    const devices = std.mem.span(std.c.getenv("MLX_IBV_DEVICES") orelse return error.MissingMeshDevices);
+    const coord = std.mem.span(std.c.getenv("MLX_JACCL_COORDINATOR") orelse return error.MissingMeshCoordinator);
+    const a = std.testing.allocator;
+    var group = try JacclGroup.init(a, rank, 4, devices, coord, true);
+    defer group.deinit();
+    try std.testing.expect(group.backend == .mesh);
+    if (group.backend.mesh.fixed_sum_peers == null) return error.JacclFixedSumUnavailable;
+
+    // Hidden-row sums (5,120) alternate with every other path; each rank in turn lags 2 ms behind the rest.
+    for ([_]usize{ 5120, 2, 5120, MESH_RS_MIN_BYTES / 2 + 1, 5120, PIPELINE * MAX_BUFFER_SIZE / 2 + 3, 5120 }, 0..) |count, round| {
+        const values = try a.alloc(u16, count);
+        defer a.free(values);
+        const gathered = try a.alloc(u16, count * 4);
+        defer a.free(gathered);
+        for (values, 0..) |*v, i| v.* = f32ToBf16(@floatFromInt(i % 17 + round + rank));
+        try group.allGather(@ptrCast(values.ptr), @ptrCast(gathered.ptr), count * @sizeOf(u16));
+        for (0..4) |peer| {
+            for (gathered[peer * count ..][0..count], 0..) |v, i| {
+                try std.testing.expectEqual(f32ToBf16(@floatFromInt(i % 17 + round + peer)), v);
+            }
+        }
+        const repeats: usize = if (count == 5120) 3 else 1;
+        for (0..repeats) |pass| {
+            for (values, 0..) |*v, i| v.* = f32ToBf16(@floatFromInt(i % 17 + round + pass + rank));
+            if (repeats > 1 and (round + pass) % 4 == rank) {
+                var delay = std.c.timespec{ .sec = 0, .nsec = 2 * std.time.ns_per_ms };
+                _ = std.c.nanosleep(&delay, null);
+            }
+            try group.allSumBF16(values.ptr, values.ptr, count);
+            for (values, 0..) |v, i| try std.testing.expectEqual(f32ToBf16(@floatFromInt(4 * (i % 17 + round + pass) + 6)), v);
+        }
+    }
+}
+
+test "jaccl: TP4 peers announce posted receives before waiting or sending payloads" {
+    const t = std.testing;
+    const Buf = struct { data: [*]u8, num_bytes: usize };
+    const Peer = struct {
+        recv_pool: [1]Buf,
+        announcements: *usize,
+        announced: bool = false,
+        ready: bool = false,
+        posted: usize = 0,
+        arrived_len: usize = 0,
+        pending_sends: usize = 0,
+
+        fn postRecvBytes(self: *@This(), slot: usize, bytes: usize) !void {
+            try t.expectEqual(@as(usize, 0), slot);
+            try t.expectEqual(@as(usize, 0), self.posted);
+            self.posted = bytes;
+        }
+        fn announceReady(self: *@This()) !void {
+            try t.expect(self.posted > 0 and !self.announced);
+            self.announcements.* += 1;
+            self.announced = true;
+        }
+        fn awaitReady(self: *@This(), _: ?*[PIPELINE]usize) !void {
+            try t.expectEqual(@as(usize, 3), self.announcements.*);
+            try t.expect(self.announced and !self.ready);
+            self.ready = true;
+        }
+        fn popArrived(self: *@This()) ?ArrivedRecv {
+            if (self.arrived_len == 0) return null;
+            self.arrived_len = 0;
+            const bytes = self.posted;
+            self.posted = 0;
+            self.announced = false;
+            self.ready = false;
+            self.announcements.* -= 1;
+            return .{ .slot = 0, .byte_len = @intCast(bytes) };
+        }
+        fn pollEvents(_: *@This(), _: ?*[PIPELINE]usize) !usize {
+            return error.UnexpectedPoll;
+        }
+    };
+    const Mesh = struct {
+        rank: usize,
+        conns: [1][]Peer,
+        tx: Buf,
+        expected: usize = 0,
+        drained: usize = 0,
+
+        fn drainWireSends(self: *@This(), _: usize) !void {
+            self.drained += 1;
+        }
+        fn sendBuf(self: *@This(), _: usize, _: usize) *Buf {
+            return &self.tx;
+        }
+        fn postSendAllBytes(self: *@This(), _: usize, _: usize, bytes: usize) !void {
+            try t.expectEqual(self.expected, bytes);
+            for (self.conns[0], 0..) |*peer, rank| {
+                if (rank == self.rank) {
+                    try t.expectEqual(@as(usize, 0), peer.posted);
+                    continue;
+                }
+                try t.expect(peer.ready);
+                try t.expectEqual(bytes, peer.posted);
+                @memset(std.mem.bytesAsSlice(u16, peer.recv_pool[0].data[0..bytes]), f32ToBf16(@floatFromInt(rank + 1)));
+                peer.arrived_len = 1;
+            }
+        }
+    };
+
+    for (0..4) |rank| {
+        var tx: [10240]u8 align(16) = undefined;
+        var rx: [4][10240]u8 align(16) = undefined;
+        var peers: [4]Peer = undefined;
+        var announcements: usize = 0;
+        for (&peers, &rx) |*peer, *buf| peer.* = .{ .announcements = &announcements, .recv_pool = .{.{ .data = buf, .num_bytes = buf.len }} };
+        var mesh = Mesh{ .rank = rank, .conns = .{&peers}, .tx = .{ .data = &tx, .num_bytes = tx.len } };
+        const input: [5120]u16 = @splat(f32ToBf16(@floatFromInt(rank + 1)));
+        for ([_]usize{ 2, 33, 5120 }, [_]usize{ 64, 128, 10240 }) |count, expected| {
+            mesh.expected = expected;
+            const bytes = std.mem.sliceAsBytes(input[0..count]);
+            var gathered: [4 * input.len]u16 = undefined;
+            try exchangeFour(.gather, &mesh, 0, bytes, @ptrCast(&gathered));
+            for (0..4) |p| {
+                const value = f32ToBf16(@floatFromInt(p + 1));
+                for (gathered[p * count ..][0..count]) |v| try t.expectEqual(value, v);
+            }
+            var sum: [input.len]u16 = undefined;
+            try exchangeFour(.bf16_sum, &mesh, 0, bytes, @ptrCast(&sum));
+            for (sum[0..count]) |v| try t.expectEqual(f32ToBf16(10), v);
+            for (peers) |peer| try t.expectEqual(@as(usize, 0), peer.posted);
+        }
+        try t.expectEqual(@as(usize, 6), mesh.drained);
+    }
+}
+
+test "jaccl: fixed TP4 receives tolerate peers one sum ahead without credits" {
+    const Peer = struct {
+        recv_pool: [2]SharedBuffer,
+        rq: [2]usize = undefined,
+        rq_head: usize = 0,
+        posted: usize = 0,
+        cq: [2]ArrivedRecv = undefined,
+        cq_head: usize = 0,
+        arrived_len: usize = 0,
+        pending_sends: usize = 0,
+        sent: usize = 0,
+        received: usize = 0,
+        rank: usize,
+
+        fn postRecvBytes(self: *@This(), slot: usize, bytes: usize) !void {
+            if (self.posted == 2 or bytes != 10240) return error.InvalidReceive;
+            self.rq[(self.rq_head + self.posted) % 2] = slot;
+            self.posted += 1;
+        }
+        fn postSendBytes(self: *@This(), tx: *const SharedBuffer, bytes: usize, _: u64) !void {
+            if (bytes != 10240 or self.pending_sends != 0) return error.InvalidSend;
+            try std.testing.expectEqual(f32ToBf16(@floatFromInt(self.sent)), std.mem.bytesToValue(u16, tx.data[0..2]));
+            self.pending_sends = 1;
+            self.sent += 1;
+            // A fast peer may send its next sum as soon as it sees the current local payload.
+            while (self.received < self.sent + 1) {
+                if (self.posted == 0 or self.arrived_len == 2) return error.DroppedPacket;
+                const slot = self.rq[self.rq_head % 2];
+                self.rq_head += 1;
+                self.posted -= 1;
+                @memset(std.mem.bytesAsSlice(u16, self.recv_pool[slot].data[0..bytes]), f32ToBf16(@floatFromInt(self.received + self.rank)));
+                self.cq[(self.cq_head + self.arrived_len) % 2] = .{ .slot = @intCast(slot), .byte_len = @intCast(bytes) };
+                self.received += 1;
+                self.arrived_len += 1;
+            }
+        }
+        fn pollEvents(self: *@This(), _: ?*[PIPELINE]usize) !usize {
+            if (self.pending_sends != 1) return error.UnexpectedPoll;
+            self.pending_sends = 0;
+            return 1;
+        }
+        fn popArrived(self: *@This()) ?ArrivedRecv {
+            if (self.arrived_len == 0) return null;
+            const item = self.cq[self.cq_head % 2];
+            self.cq_head += 1;
+            self.arrived_len -= 1;
+            return item;
+        }
+    };
+    var rx: [4][2][10240]u8 align(16) = undefined;
+    var buf: [10240]u8 align(16) = undefined;
+    var tx = SharedBuffer{ .data = &buf, .num_bytes = buf.len };
+    var peers: [4]Peer = undefined;
+    for (&peers, &rx, 0..) |*peer, *buffers, rank| {
+        peer.* = .{ .rank = rank, .recv_pool = .{
+            .{ .data = &buffers[0], .num_bytes = buf.len }, .{ .data = &buffers[1], .num_bytes = buf.len },
+        } };
+        if (rank != 0) try primeFixedReceives(peer);
+    }
+    var row: [5120]u16 = undefined;
+    for (0..8) |step| {
+        @memset(&row, f32ToBf16(@floatFromInt(step)));
+        try sumFourFixed(&peers, 0, &tx, std.mem.sliceAsBytes(&row), @ptrCast(&row));
+        for (row) |value| try std.testing.expectEqual(f32ToBf16(@floatFromInt(4 * step + 6)), value);
+    }
+}
+
+test "jaccl: fixed TP4 setup requires every rank to have a working queue" {
+    const Votes = struct {
+        remote: [3]u8,
+        fn allGather(self: @This(), own: []const u8, result: []u8) !void {
+            result[0] = own[0];
+            @memcpy(result[1..], &self.remote);
+        }
+    };
+    for (0..4) |failed| {
+        var peers = Votes{ .remote = @splat(1) };
+        if (failed != 0) peers.remote[failed - 1] = 0;
+        const local_error: ?anyerror = if (failed == 0) error.JacclCreateQpFailed else null;
+        try std.testing.expect(!try allFixedQueuesReady(peers, local_error));
+    }
+    try std.testing.expect(try allFixedQueuesReady(Votes{ .remote = @splat(1) }, null));
+}
+
+test "jaccl: sumFourFixed latches failure and drains peer sends on unexpected fixed sum" {
+    const t = std.testing;
+    const BadPeer = struct {
+        recv_pool: [2]SharedBuffer,
+        failure: ?*FailureState = null,
+        arrived: ArrivedRecv = .{ .slot = 0, .byte_len = fixed_sum_bytes },
+        arrived_len: usize = 0,
+        pending_sends: usize = 0,
+        posts: usize = 0,
+
+        fn postSendBytes(self: *@This(), _: *const SharedBuffer, _: usize, _: u64) !void {
+            if (self.failure) |f| if (f.failed.load(.acquire)) return error.JacclPeerFailed;
+            self.pending_sends += 1;
+            self.posts += 1;
+            self.arrived_len = 1;
+        }
+        fn postRecvBytes(_: *@This(), _: usize, _: usize) !void {
+            return error.UnexpectedRecvPost;
+        }
+        fn pollEvents(self: *@This(), _: ?*[PIPELINE]usize) !usize {
+            if (self.failure) |f| if (f.failed.load(.acquire)) return error.JacclPeerFailed;
+            if (self.pending_sends == 0) return error.UnexpectedPoll;
+            self.pending_sends -= 1;
+            return 1;
+        }
+        fn popArrived(self: *@This()) ?ArrivedRecv {
+            if (self.arrived_len == 0) return null;
+            self.arrived_len = 0;
+            return self.arrived;
+        }
+    };
+
+    const cases = [_]ArrivedRecv{
+        .{ .slot = 0, .byte_len = fixed_sum_bytes - 64 },
+        .{ .slot = 2, .byte_len = fixed_sum_bytes },
+    };
+    for (cases) |bad| {
+        var rx: [4][2][fixed_sum_bytes]u8 align(16) = undefined;
+        var tx_mem: [fixed_sum_bytes]u8 align(16) = @splat(0);
+        var tx = SharedBuffer{ .data = &tx_mem, .num_bytes = tx_mem.len };
+        var failure: FailureState = .{};
+        var peers: [4]BadPeer = undefined;
+        for (&peers, &rx, 0..) |*peer, *bufs, p| {
+            peer.* = .{
+                .failure = &failure,
+                .arrived = if (p == 1) bad else .{ .slot = 0, .byte_len = fixed_sum_bytes },
+                .recv_pool = .{
+                    .{ .data = &bufs[0], .num_bytes = fixed_sum_bytes },
+                    .{ .data = &bufs[1], .num_bytes = fixed_sum_bytes },
+                },
+            };
+        }
+        var row: [5120]u16 = @splat(f32ToBf16(1.0));
+        try t.expectError(error.JacclUnexpectedFixedSum, sumFourFixed(&peers, 0, &tx, std.mem.sliceAsBytes(&row), @ptrCast(&row)));
+        try t.expect(failure.failed.load(.acquire));
+        for (peers, 0..) |peer, p| {
+            if (p == 0) continue;
+            try t.expectEqual(@as(usize, 0), peer.pending_sends);
+            try t.expectEqual(@as(usize, 1), peer.posts);
+        }
+        // Subsequent calls fail immediately without overwriting tx or posting sends.
+        @memset(&tx_mem, 0xaa);
+        @memset(&row, f32ToBf16(2.0));
+        try t.expectError(error.JacclPeerFailed, sumFourFixed(&peers, 0, &tx, std.mem.sliceAsBytes(&row), @ptrCast(&row)));
+        try t.expectEqual(@as(u8, 0xaa), tx_mem[0]);
+        for (peers, 0..) |peer, p| {
+            if (p == 0) continue;
+            try t.expectEqual(@as(usize, 1), peer.posts);
+        }
+    }
 }

@@ -359,6 +359,36 @@ fn buildFzPartBArm(a: std.mem.Allocator, raw_b: []const u8, shared_rows_cap: ?u3
     return common.fcSingleRateNhw(a, b);
 }
 
+const fc_b_mode_name = std.fmt.comptimePrint("FC_I{d}", .{common.fc_b_mode});
+
+// Narrow FFN shards have few shared groups. Put them in flight before the routed work.
+fn narrowShardGrid(comptime shape: []const u8) []const u8 {
+    return "uint fz_lin = uint(threadgroup_position_in_grid.x);\n" ++
+        "if (" ++ fc_b_mode_name ++ " == 1 && S_ROWS == 1 && FZ_B_FIRST == 0 && " ++ shape ++ ") {\n" ++
+        \\  fz_lin = fz_lin < uint(FZ_NB) ? uint(FZ_NA) + fz_lin : fz_lin - uint(FZ_NB);
+        \\}
+        \\
+        \\
+    ;
+}
+
+const narrow_down_grid = narrowShardGrid("FZ_AY == 6 && ODIM == 5120 && S_ODIM == ODIM && S_IDIM == IDIM && (IDIM == 1152 || IDIM == 640 || IDIM == 512)");
+
+// The one-row shared gate/up groups walk longer K spans on the TP2 shard (ODIM 1152). Start them throughout the
+// first waves. Both remaps preserve the original coordinates within each projection and never apply together.
+const pair_grid = narrowShardGrid("TOPK == 6 && IDIM == 5120 && S_IDIM == IDIM && S_ODIM == ODIM && (ODIM == 640 || ODIM == 512)") ++
+    "if (" ++ fc_b_mode_name ++ " == 1 && S_ROWS == 1 && TOPK == 6 && IDIM == 5120 && ODIM == 1152 && FZ_B_FIRST == 0 && FZ_NA >= 2 * FZ_NB) {\n" ++
+    \\  const uint shared = uint(FZ_NB);
+    \\  if (fz_lin < 3u * shared) {
+    \\    const uint group = fz_lin / 3u;
+    \\    fz_lin = fz_lin % 3u == 0u ? uint(FZ_NA) + group : fz_lin - group - 1u;
+    \\  } else {
+    \\    fz_lin -= shared;
+    \\  }
+    \\}
+    \\
+;
+
 fn srcFzStage(comptime is_down: bool, comptime group: u32, comptime a_pair1: bool) ?custom.SourceFn {
     if (!custom.is_codegen) return null;
     return struct {
@@ -387,7 +417,8 @@ fn srcFzStage(comptime is_down: bool, comptime group: u32, comptime a_pair1: boo
             else
                 &.{ "xg", "xu", "tg", "tu", "slots", "yg", "yu" };
             const b_ints: []const []const u8 = &.{ "IDIM", "ODIM", "NHW", "ROWS", "SHARED_ROWS" };
-            return common.buildFusedSource(a, a_body, b_body, b_io, b_ints);
+            const grid = if (group != 0 or !a_pair1) common.linear_grid else if (is_down) narrow_down_grid else pair_grid;
+            return common.buildFusedSourceGrid(a, a_body, b_body, b_io, b_ints, grid);
         }
     }.f;
 }

@@ -322,6 +322,18 @@ announces its posted window. Each queue pair reserves a fixed-size readiness rec
 To check both physical ranks, run `zig build test-host -Doptimize=ReleaseFast -Dtest-filter="two TB5 ranks"` on each,
 with its serving values for `MLX_RANK`, `MLX_WORLD_SIZE=2`, `MLX_IBV_DEVICES` and `MLX_JACCL_COORDINATOR`.
 
+On four ranks, a BF16 sum of up to 32 KiB, or a gather that fits one registered buffer, is one padded exchange. Every
+rank posts and announces its receives, sends one payload to each peer, then adds the four buffers in rank order and
+rounds to bf16 after each add. The ARMv8.6 path runs when `FEAT_BF16` is present. The software path gives the same bits for
+every result that is not NaN; where two NaNs meet, the vector path may keep either payload.
+The 5,120-element hidden-row sum that every decode layer makes skips the readiness credit. At startup each peer pair
+opens a second queue with two 10,240-byte receives posted. A rank re-posts the slot it consumed before its next send,
+so a peer runs at most one sum ahead. If any rank cannot open these queues, all four ranks stay on the credit mesh.
+On 4x M5 Ultra this fixed-slot exchange cut plain 4k decode from 10.21 to 9.77 ms/tok, and together with the TP4
+decode kernel improvements raised DeepSeek-V4.1 STQ 2.7bpw plain decode from 95.37 to 106.45 tok/s (+11.6% at 4k) and
+from 94.25 to 106.03 tok/s (+12.5% at 32k), 128 greedy tokens, byte-identical to `main`. To check all four ranks, run
+`-Dtest-filter="four TB5 ranks"` on each with `MLX_WORLD_SIZE=4`.
+
 ## Crossing between the two
 
 - **MLX reads ours (lend).** A tensor of ours goes to an MLX op as an MLX array over the same bytes; our queue is

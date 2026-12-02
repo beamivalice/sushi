@@ -1,5 +1,6 @@
 #include "ibv_shim.h"
 
+#include <arm_neon.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <infiniband/verbs.h>
@@ -435,6 +436,43 @@ void bf16_sum2_hw(const uint16_t* __restrict a, const uint16_t* __restrict b, ui
     __bf16* __restrict po = (__bf16*)out;
     for (size_t i = 0; i < n; i++) {
         po[i] = pa[i] + pb[i];
+    }
+}
+
+// Rank order a+b, then +c, then +d, rounding to bf16 after each add, as the two-rank path does per step.
+static __attribute__((target("arch=armv8.6-a"), noinline))
+void bf16_sum4_hw(const uint16_t* a, const uint16_t* b, const uint16_t* c, const uint16_t* d, uint16_t* out, size_t n) {
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t x = vcvt_f32_bf16(vreinterpret_bf16_u16(vld1_u16(a + i)));
+        const float32x4_t y = vcvt_f32_bf16(vreinterpret_bf16_u16(vld1_u16(b + i)));
+        const float32x4_t z = vcvt_f32_bf16(vreinterpret_bf16_u16(vld1_u16(c + i)));
+        const float32x4_t t = vcvt_f32_bf16(vreinterpret_bf16_u16(vld1_u16(d + i)));
+        const bfloat16x4_t xy = vcvt_bf16_f32(vaddq_f32(x, y));
+        const bfloat16x4_t xyz = vcvt_bf16_f32(vaddq_f32(vcvt_f32_bf16(xy), z));
+        vst1_u16(out + i, vreinterpret_u16_bf16(vcvt_bf16_f32(vaddq_f32(vcvt_f32_bf16(xyz), t))));
+    }
+    for (; i < n; i++) {
+        const __bf16 xy = ((const __bf16*)a)[i] + ((const __bf16*)b)[i];
+        const __bf16 xyz = xy + ((const __bf16*)c)[i];
+        ((__bf16*)out)[i] = xyz + ((const __bf16*)d)[i];
+    }
+}
+
+__attribute__((noinline))
+void ibv_shim_bf16_sum4_sw(const uint16_t* a, const uint16_t* b, const uint16_t* c, const uint16_t* d, uint16_t* out, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        const uint16_t xy = f32_to_bf16_sw(bf16_to_f32_sw(a[i]) + bf16_to_f32_sw(b[i]));
+        const uint16_t xyz = f32_to_bf16_sw(bf16_to_f32_sw(xy) + bf16_to_f32_sw(c[i]));
+        out[i] = f32_to_bf16_sw(bf16_to_f32_sw(xyz) + bf16_to_f32_sw(d[i]));
+    }
+}
+
+void ibv_shim_bf16_sum4(const uint16_t* a, const uint16_t* b, const uint16_t* c, const uint16_t* d, uint16_t* out, size_t n) {
+    if (ibv_shim_has_bf16()) {
+        bf16_sum4_hw(a, b, c, d, out, n);
+    } else {
+        ibv_shim_bf16_sum4_sw(a, b, c, d, out, n);
     }
 }
 
