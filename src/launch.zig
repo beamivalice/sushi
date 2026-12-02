@@ -18,6 +18,7 @@ const model_settings = @import("model_settings.zig");
 const effort_mod = @import("effort.zig");
 const fx = @import("launch_fixtures_test.zig");
 const flag_value = @import("flag_value.zig");
+const json_text = @import("text/json_text.zig");
 
 pub const Budget = struct { context: u64, output: u64 };
 
@@ -105,6 +106,7 @@ pub const AgentKind = enum {
     hermes,
     zcode,
     grok,
+    agy,
 
     pub fn fromName(name: []const u8) ?AgentKind {
         // The codex rebrand: issue #188 asks for `sushi launch chatgpt`.
@@ -115,10 +117,59 @@ pub const AgentKind = enum {
         return null;
     }
 
-    pub const names = "claude, pi, omp, opencode, dsh, codex, hermes, zcode, grok";
+    pub const names = "claude, pi, omp, opencode, dsh, codex, hermes, zcode, grok, agy";
 };
 
 pub const zcodeConfigJson = @import("zcode_launch.zig").configJson;
+
+/// Antigravity CLI (`agy`) session settings (`~/.sushi/agy/settings.json`), exposing every
+/// served Sushi model under `customModelsConfig.customModels` without touching the user's
+/// `~/.gemini/antigravity-cli/settings.json`.
+pub fn agySettingsJson(allocator: std.mem.Allocator, selected_model: []const u8, entries: []const Entry) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator,
+        \\{
+        \\  "modelProvider": "gemini",
+        \\  "customModelsConfig": {
+        \\    "customModels": {
+        \\
+    );
+    var seen = std.StringHashMap(void).init(allocator);
+    defer seen.deinit();
+    var count: usize = 0;
+
+    for (entries) |e| {
+        if (e.id.len == 0) continue;
+        const gop = try seen.getOrPut(e.id);
+        if (gop.found_existing) continue;
+        if (count > 0) try out.appendSlice(allocator, ",\n");
+        try appendAgyModelEntry(allocator, &out, e.id);
+        count += 1;
+    }
+    if (selected_model.len > 0 and !seen.contains(selected_model)) {
+        if (count > 0) try out.appendSlice(allocator, ",\n");
+        try appendAgyModelEntry(allocator, &out, selected_model);
+    }
+    try out.appendSlice(allocator,
+        \\
+        \\    }
+        \\  }
+        \\}
+        \\
+    );
+    return out.toOwnedSlice(allocator);
+}
+
+fn appendAgyModelEntry(allocator: std.mem.Allocator, out: *std.ArrayList(u8), id: []const u8) !void {
+    const model_name = try std.fmt.allocPrint(allocator, "gemini-api://{s}", .{id});
+    defer allocator.free(model_name);
+    try out.print(allocator, "      {f}: {{ \"modelName\": {f}, \"label\": {f} }}", .{
+        json_text.Str{ .s = id },
+        json_text.Str{ .s = model_name },
+        json_text.Str{ .s = id },
+    });
+}
 
 // ── Config builders (pure — unit-tested below) ──────────────────────────
 
@@ -632,6 +683,10 @@ pub fn contextFloor(kind: AgentKind) u64 {
 }
 
 pub fn scriptFor(allocator: std.mem.Allocator, kind: AgentKind, base_url: []const u8, model: []const u8, budget: Budget, opencode_config: ?[]const u8, extras: []const []const u8) ![]u8 {
+    return scriptForWithThink(allocator, kind, base_url, model, budget, opencode_config, null, extras);
+}
+
+pub fn scriptForWithThink(allocator: std.mem.Allocator, kind: AgentKind, base_url: []const u8, model: []const u8, budget: Budget, opencode_config: ?[]const u8, think: ?[]const u8, extras: []const []const u8) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     if (budget.context > 0 and budget.context < contextFloor(kind)) {
@@ -743,6 +798,19 @@ pub fn scriptFor(allocator: std.mem.Allocator, kind: AgentKind, base_url: []cons
                 \\if ! command -v zcode >/dev/null 2>&1; then echo "zcode is not installed: build or install ZCode (https://github.com/zai-org/ZCode)" >&2; exit 127; fi
                 \\zcode
             );
+        },
+        .agy => {
+            try out.print(allocator,
+                \\export GEMINI_API_KEY="${{SUSHI_API_KEY:-sushi}}"
+                \\export GOOGLE_GEMINI_BASE_URL={s}
+                \\if ! command -v agy >/dev/null 2>&1; then echo "agy is not installed: install Antigravity CLI" >&2; exit 127; fi
+                \\agy --settings "$HOME/.sushi/agy/settings.json" --model {s}
+            , .{ q_base, q_model });
+            if (think) |effort| {
+                const q_effort = try quotedAlloc(allocator, "", effort, "");
+                defer allocator.free(q_effort);
+                try out.print(allocator, " --effort {s}", .{q_effort});
+            }
         },
     }
     try appendExtras(&out, allocator, extras);
@@ -934,6 +1002,11 @@ fn writeConfigs(allocator: std.mem.Allocator, io: std.Io, kind: AgentKind, base_
             defer allocator.free(json);
             try writeAgentFile(allocator, io, "zcode", "provider_config.json", json);
         },
+        .agy => {
+            const json = try agySettingsJson(allocator, model, entries);
+            defer allocator.free(json);
+            try writeAgentFile(allocator, io, "agy", "settings.json", json);
+        },
     }
 }
 
@@ -988,7 +1061,8 @@ fn parseLaunchArgs(args: []const []const u8) !LaunchArgs {
             return error.Usage;
         }
     }
-    if ((out.think != null or out.persist) and out.kind != .opencode) return error.Usage;
+    if (out.persist and out.kind != .opencode) return error.Usage;
+    if (out.think != null and out.kind != .opencode and out.kind != .agy) return error.Usage;
     return out;
 }
 
@@ -1002,8 +1076,8 @@ const launch_usage = std.fmt.comptimePrint(
         \\  --url <base>   Server base URL (default: http://127.0.0.1:<port>)
         \\  --port <n>     Server port for the default URL (default: 12345, or
         \\                 `server.port` in ~/.sushi/model-settings.json)
-        \\  --think <word> OpenCode only: explicitly request a server-advertised
-        \\                 reasoning effort (including off when supported)
+        \\  --think <word> OpenCode / agy: explicitly request a reasoning effort
+        \\                 (OpenCode: server-advertised word; agy: --effort <word>)
         \\  --persist      OpenCode only: back up and merge into the user config
         \\  --print        Write the config files and print the launch script
         \\                 instead of running the agent
@@ -1122,7 +1196,7 @@ pub fn cmdLaunch(allocator: std.mem.Allocator, io: std.Io, args: []const []const
         log.info("saved OpenCode settings in {s}\n", .{dir_path});
     }
 
-    const script = try scriptFor(allocator, parsed.kind, base_url, chosen.id, chosen.budget, oc_config, parsed.extras);
+    const script = try scriptForWithThink(allocator, parsed.kind, base_url, chosen.id, chosen.budget, oc_config, parsed.think, parsed.extras);
     defer allocator.free(script);
 
     if (parsed.print_only) {
@@ -1868,4 +1942,73 @@ test "launch args: -h anywhere before -- asks for usage, and a port is 1..65535"
     try t.expectEqual(@as(usize, 2), (try parseLaunchArgs(&.{ "codex", "--", "-h", "--help" })).extras.len);
     try t.expectError(error.Usage, parseLaunchArgs(&.{ "codex", "--port", "0" }));
     try t.expectError(error.Usage, parseLaunchArgs(&.{ "codex", "--port", "70000" }));
+}
+
+test "launch args: agy is a named agent, accepts --think, and refuses --persist" {
+    try t.expectEqual(AgentKind.agy, AgentKind.fromName("agy").?);
+    try t.expect(std.mem.indexOf(u8, AgentKind.names, "agy") != null);
+    const parsed = try parseLaunchArgs(&.{ "agy", "--model", "org/local-model", "--think", "low", "--print", "--", "--output-format", "json" });
+    try t.expectEqual(AgentKind.agy, parsed.kind);
+    try t.expectEqualStrings("org/local-model", parsed.model.?);
+    try t.expectEqualStrings("low", parsed.think.?);
+    try t.expect(parsed.print_only);
+    try t.expectEqual(@as(usize, 2), parsed.extras.len);
+    try t.expectError(error.Usage, parseLaunchArgs(&.{ "agy", "--persist" }));
+    try t.expectError(error.Usage, parseLaunchArgs(&.{ "agy", "--think" }));
+}
+
+test "agy settings: writes gemini provider customModels for every entry, ensures selected model, and escapes special chars" {
+    const rows = [_]Entry{
+        .{ .id = "org/local-flash-stq-2.7bpw", .budget = FALLBACK_BUDGET, .vision = true, .loaded = true },
+        .{ .id = "model\"with\\quote", .budget = FALLBACK_BUDGET, .vision = false, .loaded = false },
+    };
+    const json = try agySettingsJson(t.allocator, "org/local-flash-stq-2.7bpw", &rows);
+    defer t.allocator.free(json);
+
+    var doc = try std.json.parseFromSlice(std.json.Value, t.allocator, json, .{});
+    defer doc.deinit();
+    const root = doc.value.object;
+    try t.expectEqualStrings("gemini", root.get("modelProvider").?.string);
+    const models = root.get("customModelsConfig").?.object.get("customModels").?.object;
+    try t.expectEqual(@as(usize, 2), models.count());
+    const m1 = models.get("org/local-flash-stq-2.7bpw").?.object;
+    try t.expectEqualStrings("gemini-api://org/local-flash-stq-2.7bpw", m1.get("modelName").?.string);
+    try t.expectEqualStrings("org/local-flash-stq-2.7bpw", m1.get("label").?.string);
+    const m2 = models.get("model\"with\\quote").?.object;
+    try t.expectEqualStrings("gemini-api://model\"with\\quote", m2.get("modelName").?.string);
+
+    // Fallback when entries is empty or omits the selected model.
+    const solo = try agySettingsJson(t.allocator, "selected-only", &.{});
+    defer t.allocator.free(solo);
+    var solo_doc = try std.json.parseFromSlice(std.json.Value, t.allocator, solo, .{});
+    defer solo_doc.deinit();
+    const solo_models = solo_doc.value.object.get("customModelsConfig").?.object.get("customModels").?.object;
+    try t.expectEqual(@as(usize, 1), solo_models.count());
+    try t.expectEqualStrings("gemini-api://selected-only", solo_models.get("selected-only").?.object.get("modelName").?.string);
+}
+
+test "agy script: exports GEMINI_API_KEY and GOOGLE_GEMINI_BASE_URL without /v1, supports --think and extras" {
+    const script = try scriptForWithThink(
+        t.allocator,
+        .agy,
+        "http://127.0.0.1:12345",
+        "org/local-flash",
+        FALLBACK_BUDGET,
+        null,
+        "low",
+        &.{ "--output-format", "json" },
+    );
+    defer t.allocator.free(script);
+    try t.expect(std.mem.indexOf(u8, script, "export GEMINI_API_KEY=\"${SUSHI_API_KEY:-sushi}\"\n") != null);
+    try t.expect(std.mem.indexOf(u8, script, "export GOOGLE_GEMINI_BASE_URL='http://127.0.0.1:12345'\n") != null);
+    try t.expect(std.mem.indexOf(u8, script, "/v1") == null);
+    try t.expect(std.mem.indexOf(u8, script, "command -v agy") != null);
+    try t.expect(std.mem.indexOf(u8, script, "exit 127") != null);
+    try t.expect(std.mem.indexOf(u8, script, "agy --settings \"$HOME/.sushi/agy/settings.json\" --model 'org/local-flash' --effort 'low' '--output-format' 'json'\n") != null);
+
+    // Without --think, no --effort flag is emitted; shell metacharacters in model id are safely quoted.
+    const plain = try scriptFor(t.allocator, .agy, "http://127.0.0.1:8080", "bad'$(id)", FALLBACK_BUDGET, null, &.{});
+    defer t.allocator.free(plain);
+    try t.expect(std.mem.indexOf(u8, plain, "--effort") == null);
+    try t.expect(std.mem.indexOf(u8, plain, "--model 'bad'\\''$(id)'\n") != null);
 }

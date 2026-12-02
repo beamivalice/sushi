@@ -300,13 +300,13 @@ authors recommend; `--ctx-size` and `--max-tokens` still override them.
 
 ## Coding agents
 
-With the server running, `sushi launch <agent>` starts claude, pi, omp, opencode, dsh (DeepSeek Harness), codex (alias `chatgpt`), grok, hermes or zcode against it:
+With the server running, `sushi launch <agent>` starts claude, pi, omp, opencode, dsh (DeepSeek Harness), codex (alias `chatgpt`), grok, hermes, zcode or agy (Antigravity CLI) against it:
 
 ```bash
 sushi launch omp
 ```
 
-pi, omp, codex, grok and hermes run from their own home under `~/.sushi/<agent>/`, so your usual config is untouched; dsh keeps your `~/.dsh` profile as it is and gets sushi's provider as an extra `--patch` layer (`~/.sushi/dsh/patch.yml`);
+pi, omp, codex, grok and hermes run from their own home under `~/.sushi/<agent>/`, so your usual config is untouched; dsh keeps your `~/.dsh` profile as it is and gets sushi's provider as an extra `--patch` layer (`~/.sushi/dsh/patch.yml`); agy receives a session-only `--settings "$HOME/.sushi/agy/settings.json"` with `GOOGLE_GEMINI_BASE_URL` and `GEMINI_API_KEY` (forwarding `--think <word>` to `--effort <word>`), leaving `~/.gemini/antigravity-cli/settings.json` untouched;
 claude and opencode reach the server through environment variables. `--print` writes the config and prints the
 launch script instead of running it.
 

@@ -1,8 +1,8 @@
 # Server: HTTP APIs, streaming, sampling and constrained output
 
-What each HTTP surface promises its clients: the OpenAI chat/completions/Responses and Anthropic Messages contracts,
+What each HTTP surface promises its clients: the OpenAI chat/completions/Responses, Anthropic Messages, and Gemini contracts,
 streaming and usage chunks, seeds and sampling, reasoning budgets and constrained JSON, plus the agent
-launcher. Read this before touching `src/server.zig`, `src/http.zig`, `src/http_conn.zig`, `src/request_fields.zig`, `src/request_parse.zig`, `src/request_arm.zig`, `src/request_policy.zig`, `src/request_media.zig`, `src/request_admission.zig`, `src/web_tools.zig`, `src/chat_completions.zig`, `src/anthropic.zig`, `src/responses_api.zig`, `src/completions.zig`, `src/generation_stream.zig`, `src/responses.zig`, `src/launch.zig` or the sampler.
+launcher. Read this before touching `src/server.zig`, `src/http.zig`, `src/http_conn.zig`, `src/request_fields.zig`, `src/request_parse.zig`, `src/request_arm.zig`, `src/request_policy.zig`, `src/request_media.zig`, `src/request_admission.zig`, `src/web_tools.zig`, `src/chat_completions.zig`, `src/anthropic.zig`, `src/responses_api.zig`, `src/completions.zig`, `src/gemini.zig`, `src/gemini_api.zig`, `src/generation_stream.zig`, `src/responses.zig`, `src/launch.zig` or the sampler.
 
 Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-tool-calling](server-tool-calling.md),
 [server-lifecycle](server-lifecycle.md), [engine-mtp](engine-mtp.md).
@@ -126,6 +126,27 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-tool-calling](serv
   is still counted (only `/v1/messages` 400s it). The effort word counts as the word it is served at (the template
   renders it), and a rerouted one carries the effort notice, header and field, as on `/v1/messages`. The count equals
   `usage.input_tokens + cache_read_input_tokens`.
+- **Gemini `/v1beta/models/{model}:{action}`** (`src/gemini.zig` L4 host leaf + `src/gemini_api.zig` L8 surface; used by
+  Antigravity CLI `agy` and `google-genai` SDKs): serves `:generateContent`, `:streamGenerateContent` (`?alt=sse` for
+  SSE `data: {...}\n\n` chunks, omitted or `?alt=json` for a JSON array `[...]`), and `:countTokens` (`{"totalTokens": N}`
+  through the same prompt renderer and media expansion without scheduling). `<model>` is everything between
+  `/v1beta/models/` and the final `:`, so slash-containing model IDs (`org/repo`) pass verbatim or `%2F`-encoded;
+  unknown `:action` paths 404 before any model load. Auth accepts `x-goog-api-key` alongside `Authorization: Bearer`,
+  `x-api-key`, HTTP Basic, and `?key=` / `?api_key=`. Every error on `/v1beta/models/` rides Gemini's canonical JSON
+  envelope (`{"error":{"code":N,"message":...,"status":"<GRPC_STATUS>"}}`, via `http.Api.gemini` in `http_conn.sendError`).
+  `functionResponse` parts expand into individual `tool` messages regardless of whether their enclosing `Content.role`
+  is `"model"` (what `agy` sends for parallel tool results) or `"user"` (standard Gemini SDKs); incoming
+  `thoughtSignature` fields are ignored. Tool declarations accept both `parametersJsonSchema` verbatim and legacy
+  Gemini `parameters` (normalizing uppercase `"OBJECT"`/`"STRING"`/... types and `"nullable": true` recursively within
+  the shared schema depth/visit budget). `generationConfig.thinkingConfig` maps `thinkingBudget` (`0` = off, `> 0` =
+  cap, `-1` = uncapped on), `thinkingLevel` (case-insensitive effort word against the served effort table), and
+  `includeThoughts: false` (suppressing `thought: true` parts while keeping `thoughtsTokenCount`). `usageMetadata`
+  reports `promptTokenCount`, `cachedContentTokenCount` (subset of prompt tokens when > 0), `candidatesTokenCount`
+  (non-thought output tokens), `thoughtsTokenCount` (when > 0), and `totalTokenCount`. `responseMimeType:
+  "application/json"` with optional `responseJsonSchema` / legacy `responseSchema` enforces constrained JSON through
+  `request_ingress.admitAndArm`. `sushi launch agy` writes `~/.sushi/agy/settings.json` (`modelProvider: "gemini"`,
+  `customModelsConfig.customModels`) and launches `agy --settings "$HOME/.sushi/agy/settings.json" --model <id>` with
+  `GOOGLE_GEMINI_BASE_URL` (no `/v1`) and `GEMINI_API_KEY` (forwarding `--think <word>` to `--effort <word>`).
 - **`preserve_thinking`** (templates that read it: Qwen3.8, Hy4-Flash), resolved per request as `chat_template_kwargs.preserve_thinking`
   (bool, all three surfaces) > `--preserve-thinking on|off` > `preserve_thinking` in model-settings.json > the template
   default (undefined: every turn's thinking kept). Off renders only the latest user turn's thinking.

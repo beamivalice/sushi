@@ -48,7 +48,7 @@ const shared =
     \\                      (every pulled model loads on demand by name)
     \\  launch <agent>      Configure + launch a coding agent CLI against the
     \\                      local server (claude, pi, omp, opencode, dsh,
-    \\                      codex, hermes, zcode, grok). `sushi launch <agent> -h`
+    \\                      codex, hermes, zcode, grok, agy). `sushi launch <agent> -h`
     \\                      for options
     \\  kld capture|compare Write a teacher fixture (full-vocab logits at
     \\                      every greedy position), or teacher-force one
@@ -342,12 +342,12 @@ const shared =
     \\                        `false`). Args then pass through as the model
     \\                        emitted them (still valid JSON). Default: on.
     \\  --api-key <token>   Require this key on every request (OpenAI/
-    \\                        Anthropic/Ollama APIs + metrics; the chat page
+    \\                        Anthropic/Gemini APIs + metrics; the chat page
     \\                        is served open and asks for the key).
-    \\                        Accepts Authorization: Bearer, x-api-key, HTTP
-    \\                        Basic (key = password), or ?api_key=. /health
-    \\                        stays open. Unset = no auth (default); an
-    \\                        empty key is refused.
+    \\                        Accepts Authorization: Bearer, x-api-key,
+    \\                        x-goog-api-key, HTTP Basic (key = password),
+    \\                        or ?api_key=. /health stays open. Unset = no
+    \\                        auth (default); an empty key is refused.
     \\  --api-key-strict    Require the key from loopback too (localhost is
     \\                        exempt by default). For embedders that want
     \\                        "only the key holder drives inference" on a
