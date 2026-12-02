@@ -157,7 +157,7 @@ pub fn adoptLoaded(config: *Config, loaded: *const Config) void {
 }
 pub const parseConfig = config_file.parseFamily;
 
-pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model.zig").ResidentSplit {
+pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model_weights.zig").ResidentSplit {
     const source = @import("dsv41_source.zig");
     const engine = cooler_side.onEngine(config);
     return try source.streamedSplitWithPlan(

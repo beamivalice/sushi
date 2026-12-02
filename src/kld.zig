@@ -4,6 +4,8 @@ const mlx = @import("mlx.zig");
 const gpu_mem = @import("gpu_mem.zig");
 const log = @import("log.zig");
 const model_mod = @import("model.zig");
+const model_parse = @import("model_parse.zig");
+const model_weights = @import("model_weights.zig");
 const chat_mod = @import("chat.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const model_handle = @import("model_handle.zig");
@@ -303,7 +305,7 @@ pub const Loaded = struct {
     config: model_mod.ModelConfig,
     tok: tokenizer_mod.Tokenizer,
     chat_config: chat_mod.ChatConfig,
-    weights: model_mod.Weights,
+    weights: model_weights.Weights,
     xfm: trunk.Trunk,
 
     pub fn deinit(self: *Loaded) void {
@@ -327,7 +329,7 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
     self.* = .{
         .allocator = allocator,
         .io = io,
-        .config = try model_mod.parseConfig(io, allocator, opts.model_dir),
+        .config = try model_parse.parseConfig(io, allocator, opts.model_dir),
         .tok = undefined,
         .chat_config = undefined,
         .weights = undefined,
@@ -538,7 +540,7 @@ fn forwardOne(l: *Loaded, ctx: *model_handle.ForwardCtx, token: u32) !mlx.mlx_ar
 
 /// The RoPE the loaded model runs under, as a capture stamps it and a compare reports it.
 pub fn ropeOf(config: *const model_mod.ModelConfig) fixture_mod.Rope {
-    const flag = model_mod.getConfigOverrides() != null;
+    const flag = model_parse.getConfigOverrides() != null;
     return .{
         .yarn = config.rope_yarn,
         .factor = if (config.rope_yarn) config.yarn_factor else 1,
@@ -1221,7 +1223,7 @@ test "kld records the budget that shaped the load, never the raw flag" {
 test "kld: a streamed load with no flag and no setting takes serve's RAM default on every tier" {
     const fixture = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
     const io = testing.io;
-    var cfg = try model_mod.parseConfig(io, testing.allocator, fixture);
+    var cfg = try model_parse.parseConfig(io, testing.allocator, fixture);
     defer cfg.deinit(testing.allocator);
     try testing.expect(cfg.expertStreamingRequired());
     const none = streaming_budget.resolveSsdBudget(0, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
@@ -1259,7 +1261,7 @@ test "kld: a missing fixture or prompt source is found before any model loads" {
 }
 
 test "kld: ropeOf names the RoPE a model runs under and what overrode it" {
-    defer model_mod.setConfigOverrides(null);
+    defer model_parse.setConfigOverrides(null);
     var yarn = model_mod.ModelConfig{ .max_position_embeddings = 524_288, .rope_yarn = true, .yarn_factor = 2, .yarn_orig_max_pos = 262_144, .overrides = .{ .yarn_factor = 2 }};
     const native = model_mod.ModelConfig{ .max_position_embeddings = 262_144 };
 
@@ -1276,7 +1278,7 @@ test "kld: ropeOf names the RoPE a model runs under and what overrode it" {
     try testing.expectEqual(@as(u32, 262_144), plain.original);
     try testing.expectEqual(fixture_mod.Rope.Source.none, plain.source);
 
-    model_mod.setConfigOverrides("{}");
+    model_parse.setConfigOverrides("{}");
     try testing.expectEqual(fixture_mod.Rope.Source.both, ropeOf(&yarn).source);
     try testing.expectEqual(fixture_mod.Rope.Source.launch_flag, ropeOf(&native).source);
 }

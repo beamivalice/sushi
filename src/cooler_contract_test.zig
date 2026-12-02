@@ -9,6 +9,8 @@ const std = @import("std");
 const testing = std.testing;
 const mlx = @import("mlx.zig");
 const model_mod = @import("model.zig");
+const model_parse = @import("model_parse.zig");
+const model_weights = @import("model_weights.zig");
 const Trunk = @import("trunk.zig").Trunk;
 const registry = @import("arch/registry.zig");
 const arch_handle = @import("arch/handle.zig");
@@ -39,7 +41,7 @@ var settings_from_file = false;
 pub const Load = struct {
     a: std.mem.Allocator,
     config: model_mod.ModelConfig,
-    weights: model_mod.Weights,
+    weights: model_weights.Weights,
     xfm: *Trunk,
     h: arch_handle.Handle,
     /// Whether the load keeps the arch's vision tower in its weights, as a served load asked for images does.
@@ -59,7 +61,7 @@ pub const Load = struct {
         const off = model_mod.cooler_off;
         defer model_mod.cooler_off = off;
         model_mod.cooler_off = if (cooler) .empty else .full;
-        self.config = try model_mod.parseConfig(io, a, dir);
+        self.config = try model_parse.parseConfig(io, a, dir);
         errdefer self.config.deinit(a);
         load_settings.applyModelSettings(&self.config, if (settings_from_file) @import("model_settings.zig").overrideFor(a, io, dir) else .{});
         try C.prepare(a, &self.config, dir);
@@ -405,7 +407,7 @@ pub const Sheet = struct {
             .in_use = s.pool_bytes - s.pool_free,
             .asked = s.pool_asked,
             .mapped = s.mapped_bytes,
-            .regions = model_mod.ownedRegionCount(),
+            .regions = model_weights.ownedRegionCount(),
             .owned = model_mod.owned_bytes.load(.monotonic),
         };
     }
@@ -565,7 +567,7 @@ pub fn takes(comptime which: Which, env: []const u8) bool {
 /// bit 1: they are stored pair-major.
 fn layoutOf(comptime C: type, dir: []const u8) !u2 {
     const a = testing.allocator;
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
     try C.prepare(a, &config, dir);
     const streamed = config.expert_streaming and !config.expert_resident;

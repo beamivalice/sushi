@@ -5,7 +5,7 @@
 //! `hy4_warm`, `hy4_plan`, `hy4_prefix`, `hy4_dfly`, `hy4_sched`, or other architecture folders.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
-const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const engram_mod = @import("../engram.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const trunk_stq = @import("../trunk_stq.zig");
@@ -72,7 +72,7 @@ pub const EngramCtx = struct {
     engram_pool: *?*engram_mod.ReadPool,
 };
 
-pub fn get(w: *const model_mod.Weights, comptime fmt: []const u8, args: anytype) !Arr {
+pub fn get(w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !Arr {
     var buf: [160]u8 = undefined;
     const name = try std.fmt.bufPrint(&buf, fmt, args);
     return w.get(name) orelse {
@@ -81,7 +81,7 @@ pub fn get(w: *const model_mod.Weights, comptime fmt: []const u8, args: anytype)
     };
 }
 
-pub fn mixAt(w: *const model_mod.Weights, l: usize, comptime which: []const u8) !fwd.Mix {
+pub fn mixAt(w: *const model_weights.Weights, l: usize, comptime which: []const u8) !fwd.Mix {
     return .{
         .fn_ = try get(w, "model.layers.{d}." ++ which ++ ".hc_pre.hc_fn", .{l}),
         .base = try get(w, "model.layers.{d}." ++ which ++ ".hc_pre.hc_base", .{l}),
@@ -104,11 +104,11 @@ pub fn keepStq(ctx: LoadCtx, a: Arr) !Arr {
 }
 
 /// `<base>` as a trellis bank under the pack's `trunk_quant`, or null when the pack stores `<base>.weight`.
-pub fn bankOf(ctx: LoadCtx, w: *const model_mod.Weights, base: []const u8) !?hy4_stq.Bank {
+pub fn bankOf(ctx: LoadCtx, w: *const model_weights.Weights, base: []const u8) !?hy4_stq.Bank {
     return hy4_stq.load(w, base, ctx.quant.trunk, ctx.stq_owned, ctx.gpa, ctx.s);
 }
 
-pub fn gatherOf(ctx: LoadCtx, w: *model_mod.Weights, base: []const u8) !?hy4_stq.EmbedGather {
+pub fn gatherOf(ctx: LoadCtx, w: *model_weights.Weights, base: []const u8) !?hy4_stq.EmbedGather {
     var views: std.ArrayList(Arr) = .empty;
     defer {
         for (views.items) |v| _ = mlx.mlx_array_free(v);
@@ -121,7 +121,7 @@ pub fn gatherOf(ctx: LoadCtx, w: *model_mod.Weights, base: []const u8) !?hy4_stq
 }
 
 /// A trunk linear `<base>`: its trellis bank, or its stored `<base>.weight`.
-pub fn lin(ctx: LoadCtx, w: *const model_mod.Weights, comptime fmt: []const u8, args: anytype) !fwd.Lin {
+pub fn lin(ctx: LoadCtx, w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !fwd.Lin {
     var buf: [160]u8 = undefined;
     const base = try std.fmt.bufPrint(&buf, fmt, args);
     if (try bankOf(ctx, w, base)) |b| return .{ .w = none, .stq = b };
@@ -132,7 +132,7 @@ pub fn lin(ctx: LoadCtx, w: *const model_mod.Weights, comptime fmt: []const u8, 
 /// `<base>` as a dense weight: its trellis bank decoded once to BF16 (a weight the forward slices), or as stored.
 /// The bank is dropped from `w` once decoded: the load holds the decoded rows alone (`hy4_load.residentLoadBytes`
 /// bills them in the bank's place).
-pub fn denseOf(ctx: LoadCtx, w: *model_mod.Weights, comptime fmt: []const u8, args: anytype) !Arr {
+pub fn denseOf(ctx: LoadCtx, w: *model_weights.Weights, comptime fmt: []const u8, args: anytype) !Arr {
     var buf: [160]u8 = undefined;
     const base = try std.fmt.bufPrint(&buf, fmt, args);
     var views: std.ArrayList(Arr) = .empty;
@@ -181,7 +181,7 @@ pub fn freeStq(
     stq_owned.* = .empty;
 }
 
-pub fn resolveLayer(ctx: LoadCtx, w: *model_mod.Weights, l: usize) !Layer {
+pub fn resolveLayer(ctx: LoadCtx, w: *model_weights.Weights, l: usize) !Layer {
     const c = ctx.config;
     const sparse = c.kinds[l] == .sparse;
     const p = "model.layers.{d}.self_attn.";
@@ -258,7 +258,7 @@ pub fn resolveLayer(ctx: LoadCtx, w: *model_mod.Weights, l: usize) !Layer {
 /// The Engram modules' tensors and the hash: the token map read to the host once (its largest id sets the
 /// multipliers' bound; every module ships the same map), the primes the config lists. A table the pack's tensors
 /// lack is read by row from `dir`.
-pub fn initEngram(ctx: EngramCtx, w: *const model_mod.Weights, dir: ?[]const u8) !void {
+pub fn initEngram(ctx: EngramCtx, w: *const model_weights.Weights, dir: ?[]const u8) !void {
     const e = ctx.config.engram;
     const p = "model.layers.{d}.engram_layer.";
     var c_max: u32 = 0;

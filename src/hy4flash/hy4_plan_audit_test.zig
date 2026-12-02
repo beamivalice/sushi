@@ -9,6 +9,7 @@ const core = @import("../tensor/core.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
 const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const hy4_config = @import("hy4_config.zig");
 const hy4_load = @import("hy4_load.zig");
 const hy4_model = @import("hy4_model.zig");
@@ -64,8 +65,8 @@ const Dry = struct {
 
 /// The release's tensors as a load keeps them, every one with a shape and no bytes; each Engram table resident (a
 /// served load reads it by row from the checkpoint) and each token map a ramp, the host reads it.
-fn dryWeights(gpa: std.mem.Allocator, c: *const hy4_config.Config) !model_mod.Weights {
-    var w = model_mod.Weights.init(gpa);
+fn dryWeights(gpa: std.mem.Allocator, c: *const hy4_config.Config) !model_weights.Weights {
+    var w = model_weights.Weights.init(gpa);
     errdefer w.deinit();
     var lines = std.mem.tokenizeScalar(u8, @embedFile("fixtures/hy4_tensors.txt"), '\n');
     while (lines.next()) |line| {
@@ -95,7 +96,7 @@ fn dryWeights(gpa: std.mem.Allocator, c: *const hy4_config.Config) !model_mod.We
 
 const Shared = struct {
     c: hy4_config.Config,
-    w: model_mod.Weights,
+    w: model_weights.Weights,
     m: *Model,
     drafter: hy4_dfly.Drafter,
     sheet: contract.Sheet,

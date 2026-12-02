@@ -15,6 +15,7 @@ const dsv41_wide_bytes = @import("dsv41_wide_bytes.zig");
 const dsv41_config = @import("dsv41_config.zig");
 const model_load_streaming = @import("../model_load/streaming.zig");
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
 const mtp_plan = @import("../mtp_plan.zig");
 const prefill_plan = @import("../prefill_plan.zig");
 
@@ -1009,7 +1010,7 @@ test "a resident DeepSeek load's cold bill holds its Engram row caches, as a str
     const path = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
     const io = std.testing.io;
     const a = std.testing.allocator;
-    var cfg = try model_mod.parseConfig(io, a, path);
+    var cfg = try model_parse.parseConfig(io, a, path);
     defer cfg.deinit(a);
     const caches = @import("../engram.zig").cacheBytes(cfg.dsv41.?.engram);
     try std.testing.expect(caches > 0);

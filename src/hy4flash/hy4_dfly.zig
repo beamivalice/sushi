@@ -6,7 +6,7 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
-const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const fwd = @import("hy4_forward.zig");
 const hy4_model = @import("hy4_model.zig");
 const sushi_log = @import("../log.zig");
@@ -39,7 +39,7 @@ pub const Drafter = struct {
 
     /// The drafter's tensors (`model.dfly_layers.*`) from `w`, trellis banks where the pack stores them. Sets the
     /// target to keep its last hidden state.
-    pub fn init(gpa: std.mem.Allocator, m: *Model, w: *model_mod.Weights) !Drafter {
+    pub fn init(gpa: std.mem.Allocator, m: *Model, w: *model_weights.Weights) !Drafter {
         const c = m.config;
         const d = c.dfly;
         if (d.layers == 0 or d.n_targets != d.layers) return error.Hy4DflyConfig;
@@ -585,7 +585,7 @@ fn blockMask(o: *Ops, t: c_int, p0: c_int, keep: ?Arr) !Arr {
     return o.concat(&.{ target, try fwd.causalMask(o, t, t, 0, 0) }, 1);
 }
 
-fn get(w: *const model_mod.Weights, comptime fmt: []const u8, args: anytype) !Arr {
+fn get(w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !Arr {
     var buf: [160]u8 = undefined;
     const name = try std.fmt.bufPrint(&buf, fmt, args);
     return w.get(name) orelse {

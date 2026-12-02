@@ -370,7 +370,7 @@ test "GLM DFlash KDA layer tree and replay equal serial ancestor forwards" {
     const a = std.testing.allocator;
     const s = mlx.gpuStream();
     for ([_]u32{ 1, 64 }) |heads| {
-        var weights = @import("../model.zig").Weights.init(a);
+        var weights = @import("../model_weights.zig").Weights.init(a);
         defer weights.deinit();
         var cfg = try @import("glm5_forward.zig").completeFixture(&weights);
         cfg.linear_num_value_heads = heads;

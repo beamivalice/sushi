@@ -8,6 +8,8 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const vision_common = @import("../vision_common.zig");
 const binary = vision_common.binary;
 const astype = vision_common.astype;
@@ -21,7 +23,7 @@ const arch_media = @import("../arch/media.zig");
 const parseImageUrlContent = request_media.parseImageUrlContent;
 
 const ModelConfig = model_mod.ModelConfig;
-const Weights = model_mod.Weights;
+const Weights = model_weights.Weights;
 
 pub const Resized = vision_common.Resized;
 
@@ -803,7 +805,7 @@ fn loadTinyFixture(tmp: *std.testing.TmpDir) !Weights {
     const dir_len = try tmp.dir.realPath(io, &buf);
     const path = try std.fmt.allocPrint(testing.allocator, "{s}/tiny.safetensors", .{buf[0..dir_len]});
     defer testing.allocator.free(path);
-    return model_mod.loadWeightsSingleFile(testing.allocator, path);
+    return model_weights.loadWeightsSingleFile(testing.allocator, path);
 }
 
 test "mimo vision tiny: the tower matches the reference, with the sink as a bias on key 0's logit" {
@@ -856,12 +858,12 @@ test "mimo vision real: preprocessing and the bf16 tower match the f32 reference
     const a = testing.allocator;
     const io = testing.io;
     const dir = std.mem.span(raw_dir);
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
     var weights = Weights.init(a);
     defer weights.deinit();
     try @import("mimo_source.zig").loadVisionWeightsInto(&weights, io, a, dir);
-    var fx = try model_mod.loadWeightsSingleFile(a, std.mem.span(raw_fix));
+    var fx = try model_weights.loadWeightsSingleFile(a, std.mem.span(raw_fix));
     defer fx.deinit();
     var tower = try MimoVision.init(a, config, &weights);
     defer tower.deinit();
@@ -920,7 +922,7 @@ test "mimo vision bill: encode scratch stays within encodeScratchBytes per image
     const a = testing.allocator;
     const io = testing.io;
     const dir = std.mem.span(raw_dir);
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
     var weights = Weights.init(a);
     defer weights.deinit();

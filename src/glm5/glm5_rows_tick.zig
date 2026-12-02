@@ -8,6 +8,7 @@ const arch_state = @import("../arch/arch_state.zig");
 const tokenizer_mod = @import("../tokenizer.zig");
 const glm5_generate = @import("glm5_generate.zig");
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const prefix_policy = @import("../prefix_policy.zig");
 const glm5_prefix = @import("glm5_prefix.zig");
@@ -421,7 +422,7 @@ test "a grouped GLM tick destroys every verified row whichever slot holds the tr
 
 test "a drafting GLM slot rides plain rows only in company of its own model" {
     // The company check reads each slot's arch from its model: a model with no handle yet answers from its config.
-    var cfg = try model_mod.parseConfigFromJson(testing.allocator, @embedFile("../fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     var glm_a: LoadedModel = undefined;
     var glm_b: LoadedModel = undefined;
     for ([_]*LoadedModel{ &glm_a, &glm_b }) |m| {
@@ -440,7 +441,7 @@ test "a drafting GLM slot rides plain rows only in company of its own model" {
 }
 
 test "a resident GLM batches plain rows four at a time, a streamed one stays serial" {
-    var cfg = try model_mod.parseConfigFromJson(testing.allocator, @embedFile("../fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     try testing.expect(configBatchesDecode(&cfg));
     try testing.expectEqual(@as(usize, 4), batchGroupCap(&cfg));
     cfg.expert_streaming = true;
@@ -455,7 +456,7 @@ test "every GLM slot owns its native request and hands it to its forward context
     defer sch.decoding.deinit(allocator);
     defer sch.deinitCleanupQueueForTest();
     defer sch.prefilling.deinit(allocator);
-    var cfg = try model_mod.parseConfigFromJson(allocator, @embedFile("../fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(allocator, @embedFile("../fixtures/glm5_config.json"));
     var model: LoadedModel = undefined;
     model.config = &cfg;
     model.handle = null;
@@ -480,7 +481,7 @@ test "a GLM slot submitted with a kv4 override is refused by the same name admis
     defer sch.decoding.deinit(allocator);
     defer sch.deinitCleanupQueueForTest();
     defer sch.prefilling.deinit(allocator);
-    var cfg = try model_mod.parseConfigFromJson(allocator, @embedFile("../fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(allocator, @embedFile("../fixtures/glm5_config.json"));
     var model: LoadedModel = undefined;
     model.config = &cfg;
     model.handle = null;

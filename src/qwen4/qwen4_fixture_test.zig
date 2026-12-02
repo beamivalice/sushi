@@ -17,6 +17,8 @@ const qwen4_mtp = @import("qwen4_mtp.zig");
 const verifyLmHeadProjection = qwen4_common.verifyLmHeadProjection;
 const KVQuantConfig = kv_quant.KVQuantConfig;
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const io_util_mod = @import("../io_util.zig");
 const diagEnvOn = io_util_mod.diagEnvOn;
 const testing = std.testing;
@@ -136,15 +138,15 @@ fn splitPackedGateUp(arr: mlx.mlx_array, s: mlx.mlx_stream) !struct { gate: mlx.
 }
 
 fn qwen4StreamedResidentFixtureParity(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, source_dir: []const u8) !void {
-    var config = try model_mod.parseConfig(io, allocator, model_dir);
+    var config = try model_parse.parseConfig(io, allocator, model_dir);
     defer if (config.ngram_table_path) |p| allocator.free(p);
-    var weights = try model_mod.loadWeights(io, allocator, model_dir);
+    var weights = try model_weights.loadWeights(io, allocator, model_dir);
     defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
     var xfm = try Trunk.init(io, allocator, config, &weights);
     defer xfm.deinit();
     xfm.expert_bf16_kernels = false;
-    var source = try model_mod.loadWeights(io, allocator, source_dir);
+    var source = try model_weights.loadWeights(io, allocator, source_dir);
     defer source.deinit();
     const packed_gate_up = source.get("model.language_model.layers.0.mlp.experts.gate_up_proj") orelse return error.MissingFixtureTensor;
     const down_source = source.get("model.language_model.layers.0.mlp.experts.down_proj") orelse return error.MissingFixtureTensor;
@@ -196,7 +198,7 @@ const Qwen4Ties = struct {
     /// boundary (k < E fixtures; absent or 1.0 when every expert runs).
     route_gap: ?[]const f32,
     logit_margin: ?[]const f32,
-    fn read(alloc: std.mem.Allocator, fx: *const model_mod.Weights, s: mlx.mlx_stream) !Qwen4Ties {
+    fn read(alloc: std.mem.Allocator, fx: *const model_weights.Weights, s: mlx.mlx_stream) !Qwen4Ties {
         return .{
             .qsa_gap = if (fx.get("qsa_gap")) |g| try qwen4ReadF32(alloc, g, s) else null,
             .route_gap = if (fx.get("route_gap")) |g| try qwen4ReadF32(alloc, g, s) else null,
@@ -404,7 +406,7 @@ fn qwen4RowDiff(s: mlx.mlx_stream, serial: mlx.mlx_array, verify: mlx.mlx_array,
 const SharedQwen4Model = struct {
     dir: []u8,
     config: model_mod.ModelConfig,
-    weights: model_mod.Weights,
+    weights: model_weights.Weights,
     xfm: Trunk,
 };
 
@@ -449,11 +451,11 @@ pub fn sharedQwen4TestModel(model_dir: []const u8) !*Trunk {
     errdefer a.destroy(m);
     m.dir = try a.dupe(u8, model_dir);
     errdefer a.free(m.dir);
-    m.config = try model_mod.parseConfig(io, a, model_dir);
+    m.config = try model_parse.parseConfig(io, a, model_dir);
     errdefer if (m.config.ngram_table_path) |p| a.free(p);
-    m.weights = try model_mod.loadWeights(io, a, model_dir);
+    m.weights = try model_weights.loadWeights(io, a, model_dir);
     errdefer m.weights.deinit();
-    model_mod.resolveWeightPrefix(&m.config, &m.weights);
+    model_weights.resolveWeightPrefix(&m.config, &m.weights);
     m.xfm = try Trunk.init(io, a, m.config, &m.weights);
     errdefer m.xfm.deinit();
     qwen4_hc.compileQwen4Hc(&m.xfm);
@@ -604,11 +606,11 @@ test "qwen4 MTP head: a load that fails at any allocation frees what it took (QW
     const t = std.testing;
     const s = mlx.gpuStream();
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, t.allocator, std.mem.span(model_dir));
+    var config = try model_parse.parseConfig(io, t.allocator, std.mem.span(model_dir));
     defer config.deinit(t.allocator);
-    var weights = try model_mod.loadWeights(io, t.allocator, std.mem.span(model_dir));
+    var weights = try model_weights.loadWeights(io, t.allocator, std.mem.span(model_dir));
     defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
     var name_buf: [256]u8 = undefined;
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
@@ -824,7 +826,7 @@ test "verify vocabulary projections preserve solo logits across request widths (
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x5A4E);
     const path = std.c.getenv("MTP_LMHEAD_TEST_FILE") orelse return error.SkipZigTest;
-    var weights = try model_mod.loadWeightsSingleFile(testing.allocator, std.mem.span(path));
+    var weights = try model_weights.loadWeightsSingleFile(testing.allocator, std.mem.span(path));
     defer weights.deinit();
     const w = weights.get("language_model.lm_head.weight") orelse return error.MissingLmHead;
     const sc = weights.get("language_model.lm_head.scales") orelse return error.MissingLmHead;
@@ -887,12 +889,12 @@ test "qwen4 fixture vision: tower parity, pre-tile splice + M-RoPE prefill/decod
     const s = mlx.gpuStream();
     const io = std.Io.Threaded.global_single_threaded.io();
 
-    var config = try model_mod.parseConfig(io, allocator, std.mem.span(model_dir));
+    var config = try model_parse.parseConfig(io, allocator, std.mem.span(model_dir));
     defer if (config.ngram_table_path) |p| allocator.free(p);
     try testing.expect(config.qwen_vision and config.image_token_id != 0);
-    var weights = try model_mod.loadWeightsWithVision(io, allocator, std.mem.span(model_dir));
+    var weights = try model_weights.loadWeightsWithVision(io, allocator, std.mem.span(model_dir));
     defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
     var xfm = try Trunk.init(io, allocator, config, &weights);
     defer xfm.deinit();
     try testing.expect(xfm.arch_state.qwen4.model != null);
@@ -903,7 +905,7 @@ test "qwen4 fixture vision: tower parity, pre-tile splice + M-RoPE prefill/decod
     var qv = try qwen_vision.QwenVision.init(allocator, config, &weights);
     defer qv.deinit();
 
-    var fx = try model_mod.loadWeightsSingleFile(allocator, std.mem.span(fixture_path));
+    var fx = try model_weights.loadWeightsSingleFile(allocator, std.mem.span(fixture_path));
     defer fx.deinit();
     const ids_arr = fx.get("input_ids") orelse return error.MissingFixtureTensor;
     try mlx.check(mlx.mlx_array_eval(ids_arr));
@@ -1114,17 +1116,17 @@ test "qwen4 fixture bf16: residual streams track a bf16 reference (QWEN4_FIXTURE
     const allocator = testing.allocator;
     const s = mlx.gpuStream();
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, allocator, std.mem.span(model_dir));
+    var config = try model_parse.parseConfig(io, allocator, std.mem.span(model_dir));
     defer if (config.ngram_table_path) |p| allocator.free(p);
-    var weights = try model_mod.loadWeights(io, allocator, std.mem.span(model_dir));
+    var weights = try model_weights.loadWeights(io, allocator, std.mem.span(model_dir));
     defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
     var xfm = try Trunk.init(io, allocator, config, &weights);
     defer xfm.deinit();
     qwen4_hc.compileQwen4Hc(&xfm);
     qwen4_gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
-    var fx = try model_mod.loadWeightsSingleFile(allocator, std.mem.span(fixture_path));
+    var fx = try model_weights.loadWeightsSingleFile(allocator, std.mem.span(fixture_path));
     defer fx.deinit();
     const ids_arr = fx.get("input_ids") orelse return error.MissingFixtureTensor;
     const ids_shape = mlx.getShape(ids_arr);
@@ -1238,7 +1240,7 @@ test "qwen4 batched decode: one forwardMoeBatchedDecode tick == two serial ticks
     xfm.arch_state.qwen4.stream_f32 = true;
     defer xfm.arch_state.qwen4.stream_f32 = false;
 
-    var fx = try model_mod.loadWeightsSingleFile(allocator, std.mem.span(fixture_path));
+    var fx = try model_weights.loadWeightsSingleFile(allocator, std.mem.span(fixture_path));
     defer fx.deinit();
     const ids_arr = fx.get("input_ids") orelse return error.MissingFixtureTensor;
     try mlx.check(mlx.mlx_array_eval(ids_arr));
@@ -1957,7 +1959,7 @@ test "qwen4 fixture: full prefill, chunked prefill + decode past the QSA budget 
     xfm.arch_state.qwen4.stream_f32 = true;
     defer xfm.arch_state.qwen4.stream_f32 = false;
 
-    var fx = try model_mod.loadWeightsSingleFile(allocator, std.mem.span(fixture_path));
+    var fx = try model_weights.loadWeightsSingleFile(allocator, std.mem.span(fixture_path));
     defer fx.deinit();
     const ids_arr = fx.get("input_ids") orelse return error.MissingFixtureTensor;
     const ref_full = try qwen4ReadF32(allocator, fx.get("logits_full") orelse return error.MissingFixtureTensor, s);
@@ -3011,10 +3013,10 @@ test "qwen4 checkpoint affine8 and dense projections are row-identical (QWEN4_TE
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const s = mlx.gpuStream();
-    const config = try model_mod.parseConfig(io, a, std.mem.span(path));
+    const config = try model_parse.parseConfig(io, a, std.mem.span(path));
     defer if (config.ngram_table_path) |p| a.free(p);
     if (config.quant_bits != 8 or config.quant_mode != .affine) return error.SkipZigTest;
-    var weights = try model_mod.loadWeights(io, a, std.mem.span(path));
+    var weights = try model_weights.loadWeights(io, a, std.mem.span(path));
     defer weights.deinit();
     var checked: usize = 0;
     var it = weights.map.iterator();

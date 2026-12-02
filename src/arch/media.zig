@@ -10,6 +10,8 @@ const arch_config = @import("config.zig");
 const mlx = @import("../mlx.zig");
 const chat = @import("../chat.zig");
 const model = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const tokenizer_mod = @import("../tokenizer.zig");
 const vision_common = @import("../vision_common.zig");
 const registry = @import("registry.zig");
@@ -81,7 +83,7 @@ pub const Tower = struct {
     arch: TowerUnion,
 
     /// `error.MissingVisionWeights` when no arch claims the config.
-    pub fn init(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model.Weights) !Tower {
+    pub fn init(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights) !Tower {
         const tag = ofConfig(&config) orelse return error.MissingVisionWeights;
         return switch (tag) {
             inline else => |t| .{ .arch = @unionInit(TowerUnion, @tagName(t), try M(t).initTower(allocator, config, weights)) },
@@ -332,7 +334,7 @@ test "at most one arch claims a parsed config, whatever the claim order" {
         @embedFile("../fixtures/glm5_config.json"),
     };
     for (docs) |doc| {
-        const config = try model.parseConfigFromJson(std.testing.allocator, doc);
+        const config = try model_parse.parseConfigFromJson(std.testing.allocator, doc);
         try std.testing.expect(claimCount(&config) <= 1);
     }
     const dsv = testConfig("deepseek_v41") orelse return;

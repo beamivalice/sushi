@@ -10,6 +10,8 @@ const bills_machine = @import("bills_machine.zig");
 const chat_mod = @import("chat.zig");
 const launch_state = @import("server_state.zig");
 const model_mod = @import("model.zig");
+const model_parse = @import("model_parse.zig");
+const model_weights = @import("model_weights.zig");
 const request_media = @import("request_media.zig");
 const mtp_plan = @import("mtp_plan.zig");
 const slot_admission = @import("slot_admission.zig");
@@ -20,7 +22,7 @@ const trunk = @import("trunk.zig");
 
 test "GLM serving memory bills one latent at the request's KV width and pooled index per token" {
     try test_note.needArchs(&.{"glm5"});
-    const cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
+    const cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
     const saved = launch_state.configured_kv_quant;
     defer launch_state.configured_kv_quant = saved;
     launch_state.configured_kv_quant = null;
@@ -44,7 +46,7 @@ test "GLM serving memory bills one latent at the request's KV width and pooled i
 
 test "a streamed GLM bills its fill peak per request and its latent at the KV width plus the pooled index per planned token" {
     try test_note.needArchs(&.{"glm5"});
-    var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
     const saved = launch_state.configured_kv_quant;
     defer launch_state.configured_kv_quant = saved;
     var planned: [2]u64 = undefined;
@@ -98,7 +100,7 @@ test "GLM requests prefill at 2048 and step down a rung only where a chunk stops
 
 test "GLM near the top of its context keeps fewer checkpoints at the start width instead of being refused" {
     try test_note.needArchs(&.{"glm5"});
-    var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
     cfg.dflash.loaded = true;
     cfg.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
     const saved = .{ launch_state.prefix_cache_capacity, launch_state.ssm_checkpoint_stride, launch_state.ssm_checkpoint_max };
@@ -233,7 +235,7 @@ test "getEffectiveContextLength computes safe default from GPU memory" {
 
 test "a second GLM admission leaves free the cache growth the first was admitted to allocate" {
     try test_note.needArchs(&.{"glm5"});
-    var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
     cfg.pinned_context = 1_048_576;
     const gib: u64 = 1 << 30;
     const prompt: usize = 16;
@@ -609,7 +611,7 @@ const Machine = struct {
 test "a pinned machine's room is the one it names, whatever pool MLX holds beside its active bytes" {
     const mlx = @import("mlx.zig");
     try mlx.requireGpu();
-    var cfg = try model_mod.parseConfigFromJson(testing.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+    var cfg = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(testing.allocator);
     // A freed buffer goes to MLX's pool when its command buffer completes, on a thread no test orders.
     var z: mlx.mlx_array = .{};
@@ -649,7 +651,7 @@ test "a declared wired limit is the ceiling a request is admitted under on MiMo 
 }
 
 test "#110: under a declared wired limit a Flash-Next request on MLX is admitted up to the limit, however little free RAM other apps leave" {
-    var cfg = try model_mod.parseConfigFromJson(testing.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+    var cfg = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(testing.allocator);
     cfg.pinned_context = 262_144;
     const MiB: u64 = 1 << 20;
@@ -667,7 +669,7 @@ test "#110: under a declared wired limit a Flash-Next request on MLX is admitted
 }
 
 test "#110: with no declared wired limit a request is bounded by the working set and the RAM macOS can reclaim, as on 1.6.0" {
-    var cfg = try model_mod.parseConfigFromJson(testing.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+    var cfg = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(testing.allocator);
     cfg.pinned_context = 262_144;
     const free: u64 = 2 << 30;
@@ -679,7 +681,7 @@ test "#110: with no declared wired limit a request is bounded by the working set
 }
 
 test "#109: admission under a declared wired limit reads the same room whatever free RAM moves to between requests" {
-    var cfg = try model_mod.parseConfigFromJson(testing.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+    var cfg = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(testing.allocator);
     cfg.pinned_context = 208_896;
     const MiB: u64 = 1 << 20;
@@ -703,7 +705,7 @@ test "#109: admission under a declared wired limit reads the same room whatever 
 
 test "a 64 GB Mac at a declared 59,000 MB serves the 2.75 pack at kv8 to 262,144 with a 124K prompt, and an image at 131,072 and 262,144, whatever free RAM other apps leave" {
     if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
-    var cfg = try model_mod.parseConfigFromJson(testing.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+    var cfg = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(testing.allocator);
     cfg.expert_layout = .exl3_k4;
     cfg.gdn_state_f32 = false; // --qwen-gdn 16
@@ -814,7 +816,7 @@ test "a Qwen request commits the cache its admitted width reserves, not the defa
 }
 
 test "owner ruling: #109 at a declared limit equal to the macOS default and under it: admission reads the same room whatever free RAM moves to" {
-    var cfg = try model_mod.parseConfigFromJson(testing.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+    var cfg = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(testing.allocator);
     cfg.pinned_context = 208_896;
     const MiB: u64 = 1 << 20;
@@ -847,7 +849,7 @@ fn readsDeclaredFloor(cfg: *const model_mod.ModelConfig, machine: Machine, floor
 test "owner ruling: a declared iogpu.wired_limit_mb is the ceiling of every load, GLM and MiMo resident on MLX and DeepSeek resident included, at any size" {
     try test_note.needArchs(&.{"dsv41"});
     const MiB: u64 = 1 << 20;
-    var glm = try model_mod.parseConfigFromJson(testing.allocator, @embedFile("fixtures/glm5_config.json"));
+    var glm = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("fixtures/glm5_config.json"));
     defer glm.deinit(testing.allocator);
     const mimo = fixtures.mimoV2FlashBillConfig();
     const dsv41_config = @import("dsv41/dsv41_config.zig");
@@ -1687,7 +1689,7 @@ test "bills: mixed-quant 5-bit/gs=128 override is covered, 3-bit override keeps 
         \\  }
         \\}
     ;
-    const covered_cfg = try model_mod.parseConfigFromJson(testing.allocator, covered_override_json);
+    const covered_cfg = try model_parse.parseConfigFromJson(testing.allocator, covered_override_json);
     try testing.expect(!covered_cfg.affine_prefill.has_dq_fallback);
     try testing.expect(bills_policy.affineInt8NaxCoversConfig(&covered_cfg));
     try testing.expectEqual(@as(u64, 0), bills_mlx.prefillDequantWeightBytes(&covered_cfg));
@@ -1724,7 +1726,7 @@ test "bills: mixed-quant 5-bit/gs=128 override is covered, 3-bit override keeps 
         \\  }
         \\}
     ;
-    var mixed_cfg = try model_mod.parseConfigFromJson(testing.allocator, mixed_dq_json);
+    var mixed_cfg = try model_parse.parseConfigFromJson(testing.allocator, mixed_dq_json);
     try testing.expect(mixed_cfg.affine_prefill.has_dq_fallback);
     try testing.expect(!bills_policy.affineInt8NaxCoversConfig(&mixed_cfg));
     try testing.expectEqual(
@@ -1784,7 +1786,7 @@ test "bills: mixed-quant 5-bit/gs=128 override is covered, 3-bit override keeps 
         \\  }
         \\}
     ;
-    const mxfp4_cfg = try model_mod.parseConfigFromJson(testing.allocator, mxfp4_affine_override_json);
+    const mxfp4_cfg = try model_parse.parseConfigFromJson(testing.allocator, mxfp4_affine_override_json);
     try testing.expectEqual(model_mod.QuantMode.mxfp4, mxfp4_cfg.quant_mode);
     try testing.expect(mxfp4_cfg.affine_prefill.has_int8_dense);
     try testing.expect(!mxfp4_cfg.affine_prefill.has_dq_fallback);
@@ -1862,7 +1864,7 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
     defer _ = mlx.mlx_stream_free(s);
 
     const putOnes = struct {
-        fn f(weights: *model_mod.Weights, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, st: mlx.mlx_stream) !void {
+        fn f(weights: *model_weights.Weights, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, st: mlx.mlx_stream) !void {
             var arr = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(arr);
             try mlx.check(mlx.mlx_ones(&arr, shape.ptr, @intCast(shape.len), dt, st));
@@ -1875,7 +1877,7 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
 
     // Case 1: Wide 4-bit / gs=64 quantized lm_head (vocab=512 >= MIN_UNSHARED_N) -> INT8 NAX covered, DQ zero.
     {
-        var weights = model_mod.Weights.init(testing.allocator);
+        var weights = model_weights.Weights.init(testing.allocator);
         defer weights.deinit();
         try putOnes(&weights, "model.embed_tokens.weight", &.{ 512, 128 }, .bfloat16, s);
         try putOnes(&weights, "model.norm.weight", &.{128}, .bfloat16, s);
@@ -1912,7 +1914,7 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
 
     // Case 2: Uncovered 3-bit / gs=64 override on lm_head inside 4-bit model -> stamps has_dq_fallback and exact weight size.
     {
-        var weights = model_mod.Weights.init(testing.allocator);
+        var weights = model_weights.Weights.init(testing.allocator);
         defer weights.deinit();
         try putOnes(&weights, "model.embed_tokens.weight", &.{ 512, 128 }, .bfloat16, s);
         try putOnes(&weights, "model.norm.weight", &.{128}, .bfloat16, s);
@@ -1947,7 +1949,7 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
 
     // Case 3: Wide 5-bit / gs=128 lm_head -> INT8 NAX covered with min_int8_dense_gs == 128 (halved xs billing).
     {
-        var weights = model_mod.Weights.init(testing.allocator);
+        var weights = model_weights.Weights.init(testing.allocator);
         defer weights.deinit();
         try putOnes(&weights, "model.embed_tokens.weight", &.{ 512, 128 }, .bfloat16, s);
         try putOnes(&weights, "model.norm.weight", &.{128}, .bfloat16, s);

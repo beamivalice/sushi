@@ -179,7 +179,7 @@ test "GLM DFlash FFN batch matches each target FFN row" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
     const s = mlx.gpuStream();
-    var weights = @import("../model.zig").Weights.init(a);
+    var weights = @import("../model_weights.zig").Weights.init(a);
     defer weights.deinit();
     const cfg = try forward.completeFixture(&weights);
     var iterator = weights.map.iterator();
@@ -214,7 +214,7 @@ test "GLM DFlash FFN batch matches each target FFN row" {
 
 const Group2Fixture = struct {
     fixtures: Ops,
-    weights: @import("../model.zig").Weights,
+    weights: @import("../model_weights.zig").Weights,
     target: forward.Model,
     saved_bank: ?api.Bank,
     full: Arr,
@@ -223,7 +223,7 @@ const Group2Fixture = struct {
         const stream = mlx.gpuStream();
         var fixtures = Ops{ .s = stream };
         errdefer fixtures.deinit();
-        var weights = @import("../model.zig").Weights.init(allocator);
+        var weights = @import("../model_weights.zig").Weights.init(allocator);
         errdefer weights.deinit();
         const cfg = try forward.completeFixture(&weights);
         var target = try forward.Model.load(allocator, cfg, &weights, stream);

@@ -5,13 +5,14 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const trunk = @import("../trunk.zig");
 const dflash_mod = @import("../dflash.zig");
 const tokenizer_mod = @import("../tokenizer.zig");
 const registry = @import("registry.zig");
 const arch_config = @import("config.zig");
 const ModelConfig = model.ModelConfig;
-const Weights = model.Weights;
+const Weights = model_weights.Weights;
 const Trunk = trunk.Trunk;
 
 fn has(comptime t: registry.Tag, comptime name: []const u8) bool {

@@ -10,7 +10,8 @@ const arch_state = @import("../arch/arch_state.zig");
 const expert_quant = @import("../expert_quant.zig");
 const log = @import("../log.zig");
 const mlx = @import("../mlx.zig");
-const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const qwen4_state = @import("qwen4_state.zig");
 const std = @import("std");
 const testing = std.testing;
@@ -115,14 +116,14 @@ test "Qwen4 mixed MTP profile validates the live checkpoint (QWEN4_TEST_MODEL)" 
     if (mlx.noGpuBackend() or !trunk_mod.verifyQmmNaxAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, a, std.mem.span(path));
+    var config = try model_parse.parseConfig(io, a, std.mem.span(path));
     defer if (config.ngram_table_path) |name| a.free(name);
     // Any other geometry answers `.generic`, field by field in the fingerprint test: only the profile's pack loads.
     const served_geometry: Qwen4MixedGeometry = .{};
     if (config.hidden_size != served_geometry.hidden or config.num_hidden_layers != served_geometry.layers) return error.SkipZigTest;
-    var weights = try model_mod.loadWeights(io, a, std.mem.span(path));
+    var weights = try model_weights.loadWeights(io, a, std.mem.span(path));
     defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
     const old_kv_flag = Trunk.mtp_head_kv_quant_flag;

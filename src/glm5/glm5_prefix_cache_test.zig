@@ -6,7 +6,7 @@ const glm5_prefix = @import("glm5_prefix.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const kv_quant = @import("../kv_quant.zig");
 const mlx = @import("../mlx.zig");
-const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const ssmCheckpointBytes = trunk_mod.ssmCheckpointBytes;
 const std = @import("std");
 const prefix_arch = @import("../arch/prefix.zig");
@@ -73,11 +73,11 @@ fn glmLookup(hc: *pc.HotPrefixCache, req: *glm5_forward.Request, bits: u8, promp
 }
 
 const GlmNet = struct {
-    weights: model_mod.Weights,
+    weights: model_weights.Weights,
     net: glm5_forward.Model,
 
     fn load(self: *GlmNet) !void {
-        self.weights = model_mod.Weights.init(testing.allocator);
+        self.weights = model_weights.Weights.init(testing.allocator);
         errdefer self.weights.deinit();
         var cfg = try glm5_forward.nonzeroDecodeFixture(&self.weights);
         cfg.max_position_embeddings = 4096;

@@ -5,6 +5,8 @@ const settings = @import("settings.zig");
 const test_note = @import("../test_note.zig");
 const server_state = @import("../server_state.zig");
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const model_settings = @import("../model_settings.zig");
 const model_discovery = @import("../model_discovery.zig");
 const dflash_mod = @import("../dflash.zig");
@@ -212,7 +214,7 @@ pub fn computeStreamingGeometry(
         log.err("[expert-stream] {s}; drop --mtp\n", .{expert_plan.MTP_UNSUPPORTED});
         return error.ExpertStreamingMtpUnsupported;
     }
-    const raw_split = try model_mod.streamingResidentSplitFromCatalog(io, allocator, catalog, &streamed);
+    const raw_split = try model_weights.streamingResidentSplitFromCatalog(io, allocator, catalog, &streamed);
     const bill = expert_plan.expertBillFromCatalog(allocator, catalog, geometry, streamed.expert_layout) catch |err| {
         if (err == error.DropEmptiesRateGroup) log.err("--drop-expert {d} would leave a rate group of some layer with no expert; use a smaller n\n", .{config.drop_expert});
         return err;
@@ -384,7 +386,7 @@ pub fn sushiAssistantLoadBytes(io: std.Io, allocator: std.mem.Allocator, directo
 }
 
 pub fn sushiResidentLoadBytesFromCatalog(catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !u64 {
-    const split = try model_mod.residentWeightBytesFromCatalog(catalog, load_vision, mtp_on, cooler_side.onEngine(config));
+    const split = try model_weights.residentWeightBytesFromCatalog(catalog, load_vision, mtp_on, cooler_side.onEngine(config));
     return split.trunk +| split.mtp +| bills_policy.rerankCoarseBill(split, config, mtp_on, mtp_mod.rerankCoarseBits()) +| admission.residentExtra(config);
 }
 
@@ -394,7 +396,7 @@ pub fn sushiResidentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_di
     }
     const catalog = load_clock.beginCatalog();
     defer catalog.end();
-    const split = try model_mod.residentWeightBytes(io, allocator, model_dir, load_vision, mtp_on, cooler_side.onEngine(config));
+    const split = try model_weights.residentWeightBytes(io, allocator, model_dir, load_vision, mtp_on, cooler_side.onEngine(config));
     return split.trunk +| split.mtp +| bills_policy.rerankCoarseBill(split, config, mtp_on, mtp_mod.rerankCoarseBits()) +| admission.residentExtra(config);
 }
 
@@ -456,7 +458,7 @@ pub fn residentColdLoadBillBytes(io: std.Io, allocator: std.mem.Allocator, confi
     const drafter = LoadDrafterDir.resolve(io, allocator, config, no_drafter, drafter_dir, model_dir);
     defer drafter.deinit(allocator);
     var context: u64 = 0;
-    if (model_mod.usesSushiQuantMemoryBill(config)) {
+    if (model_weights.usesSushiQuantMemoryBill(config)) {
         weights +|= try sushiAssistantLoadBytes(io, allocator, drafter.dir);
         context = coldServingBillBytes(io, allocator, config, drafter.dir, bill_fn);
     }
@@ -698,9 +700,9 @@ test "Sushi quant memory production pack CPU header audit" {
     const path = std.mem.span(raw);
     const io = std.testing.io;
     const a = std.testing.allocator;
-    var cfg = try model_mod.parseConfig(io, a, path);
+    var cfg = try model_parse.parseConfig(io, a, path);
     defer cfg.deinit(a);
-    try testing.expect(model_mod.usesSushiQuantMemoryBill(&cfg));
+    try testing.expect(model_weights.usesSushiQuantMemoryBill(&cfg));
     const text = try sushiResidentLoadBytes(io, a, path, &cfg, false, false);
     const vision = try sushiResidentLoadBytes(io, a, path, &cfg, true, false);
     const all = try sushiResidentLoadBytes(io, a, path, &cfg, true, true);
@@ -797,7 +799,7 @@ test "every real streamed pack and source on this box plans a streamed load" {
     }) |case| {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const path = try @import("../test_models.zig").packPath(&path_buf, case.name);
-        var config = model_mod.parseConfig(t.io, t.allocator, path) catch continue;
+        var config = model_parse.parseConfig(t.io, t.allocator, path) catch continue;
         defer config.deinit(t.allocator);
         planned += 1;
         const plan = try planExpertStreaming(t.io, t.allocator, &config, path, 60 << 30, false);
@@ -819,7 +821,7 @@ test "planExpertStreamingWith takes a resident drafter out of the expert cache" 
     const t = testing;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try @import("../test_models.zig").packPath(&path_buf, "Qwen3.8-Flash-Next-Sushi-2.6bpw");
-    var config = model_mod.parseConfig(t.io, t.allocator, path) catch return error.SkipZigTest;
+    var config = model_parse.parseConfig(t.io, t.allocator, path) catch return error.SkipZigTest;
     defer config.deinit(t.allocator);
     const drafter: u64 = 2 << 30;
     const without = try planExpertStreamingWith(t.io, t.allocator, &config, path, 32 << 30, false, 0);
@@ -833,7 +835,7 @@ test "max_concurrent resolves where the streaming plan decides residency: a resi
     const dir = std.mem.span(std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest);
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
     config.has_vision = false;
     const saved = server_state.max_concurrent_flag;
@@ -1119,7 +1121,7 @@ fn syntheticQwenPackForSolverTest(io: std.Io, allocator: std.mem.Allocator, on_c
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("../fixtures/model-configs/qwen4_exp.json") });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-    var cfg = try model_mod.parseConfig(io, allocator, root);
+    var cfg = try model_parse.parseConfig(io, allocator, root);
     cfg.expert_layout = .exl3_k4;
     cfg.expert_quant_codebook = .spec1;
     cooler_side.forTest(&cfg, on_cooler);

@@ -2,6 +2,7 @@
 const std = @import("std");
 const arch_config = @import("../arch/config.zig");
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
 const fixtures = @import("../bills_fixtures_test.zig");
 const bills = @import("../bills.zig");
 const bills_machine = @import("../bills_machine.zig");
@@ -385,7 +386,7 @@ pub fn dflashReserveBudget(config: *const model_mod.ModelConfig, seq: u64, max_t
 }
 
 test "GLM sizes its context with no cache reserve; its unnamed ask is its 1 GiB tier and a named one stands" {
-    var glm = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
+    var glm = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     defer glm.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u64, 0), bills_policy.ctxSizingCacheReserve(&glm));
     try std.testing.expectEqual(PREFIX_CACHE_MEM_DEFAULT, bills_policy.defaultPrefixCacheAskFor(&glm, server_state.PREFIX_CACHE_MEM_DEFAULT, false, 8 << 30));
@@ -396,7 +397,7 @@ test "GLM sizes its context with no cache reserve; its unnamed ask is its 1 GiB 
 
 test "a model whose SSD tier did not come up bills and budgets as with --prefix-cache-disk off" {
     const t = std.testing;
-    var glm = try model_mod.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
+    var glm = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
     glm.dflash.loaded = true;
     glm.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
     const saved = .{ server_state.prefix_cache_capacity, server_state.ssm_checkpoint_stride, server_state.ssm_checkpoint_max };
@@ -451,7 +452,7 @@ test "GLM MLA prefill scratch is held by the MLA layers a pending window can con
 }
 
 test "GLM serving DFlash2 bill includes the bounded window captures replay and scratch" {
-    var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     try std.testing.expectEqual(@as(u64, 0), glmDflashRequestBytes(&cfg, 2048));
     cfg.dflash.loaded = true;
     cfg.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
@@ -464,7 +465,7 @@ test "GLM serving DFlash2 bill includes the bounded window captures replay and s
 }
 
 test "GLM prefill transient bill follows the latent width: kv6 sheds 128 bytes per latent row against kv8" {
-    const cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
+    const cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     const seq: u64 = 4096;
     const chunk: u64 = 2048;
     const kv8 = glm5TransientBytes(&cfg, seq, chunk, 8);
@@ -477,7 +478,7 @@ test "GLM raw FP8 scratch bills all pending projections only beyond direct decod
     const fp8_int8_nax = @import("../fp8_int8_nax.zig");
     const prev_ov = fp8_int8_nax.block_override;
     defer fp8_int8_nax.block_override = prev_ov;
-    var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     try std.testing.expectEqual(@as(u64, 0), glmFp8DequantScratchBytes(&cfg, 2048, 2));
     cfg.fp8_block128_trunk = true;
     try std.testing.expectEqual(@as(u64, 0), glmFp8DequantScratchBytes(&cfg, @intCast(fp8_block.gemv_max_rows), 2));
@@ -487,7 +488,7 @@ test "GLM raw FP8 scratch bills all pending projections only beyond direct decod
 }
 
 test "GLM billed checkpoint peak equals the checkpoints its prefill captures, whatever stride is configured" {
-    var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     cfg.dflash.loaded = false;
     const saved = .{ server_state.prefix_cache_capacity, server_state.ssm_checkpoint_stride, server_state.prefix_cache_disk_bytes, server_state.prefix_cache_ram_enabled };
     defer {
@@ -526,7 +527,7 @@ test "GLM billed checkpoint peak equals the checkpoints its prefill captures, wh
 }
 
 test "GLM SSD-only bills its checkpoints and window, no writer term (the shared admission headroom has it), and sizes no cache" {
-    var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     cfg.dflash.loaded = true;
     cfg.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
     const saved = .{ server_state.prefix_cache_capacity, server_state.ssm_checkpoint_stride, server_state.ssm_checkpoint_max, server_state.prefix_cache_disk_bytes, server_state.prefix_cache_ram_enabled };

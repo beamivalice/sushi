@@ -7,6 +7,8 @@ const mimo_forward = @import("mimo_forward.zig");
 const MIMO_VERIFY_ROWS_MAX = mimo_forward.MIMO_VERIFY_ROWS_MAX;
 const KVQuantConfig = kv_quant.KVQuantConfig;
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const io_util_mod = @import("../io_util.zig");
 const ModelConfig = model_mod.ModelConfig;
 const diagEnvOn = io_util_mod.diagEnvOn;
@@ -94,7 +96,7 @@ test "mimo_v2 EXL3 sliced real scales and outliers match the f32 oracle" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    var weights = try model_mod.loadWeightsSingleFile(alloc, std.mem.span(path));
+    var weights = try model_weights.loadWeightsSingleFile(alloc, std.mem.span(path));
     defer weights.deinit();
     var h = try MimoExl3MoeHarness.init(alloc, s, .{ .n = 40 }, 1, 313, .{ .codebook = .mcg, .window = .w12 });
     defer h.deinit();
@@ -156,11 +158,11 @@ test "mimo v2 raw per-expert load failure releases partial construction" {
     const allocator = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
 
-    var config = try model_mod.parseConfig(io, allocator, std.mem.span(model_dir));
+    var config = try model_parse.parseConfig(io, allocator, std.mem.span(model_dir));
     defer config.deinit(allocator);
-    var weights = try model_mod.loadWeights(io, allocator, std.mem.span(model_dir));
+    var weights = try model_weights.loadWeights(io, allocator, std.mem.span(model_dir));
     defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
 
     // The fixture's dense layer 0 binds before the first MoE layer asks for
     // packed switch_mlp banks that are absent from the raw HF layout.
@@ -175,20 +177,20 @@ test "mimo v2 fixture full and cached forwards track the HF reference (MIMO_V2_M
     const s = mlx.gpuStream();
     const io = std.Io.Threaded.global_single_threaded.io();
 
-    var config = try model_mod.parseConfig(io, allocator, std.mem.span(model_dir));
+    var config = try model_parse.parseConfig(io, allocator, std.mem.span(model_dir));
     defer if (config.ngram_table_path) |p| allocator.free(p);
     try testing.expectEqualStrings("mimo_v2", config.model_type);
-    var weights = try model_mod.loadWeights(io, allocator, std.mem.span(model_dir));
+    var weights = try model_weights.loadWeights(io, allocator, std.mem.span(model_dir));
     defer weights.deinit();
     try stackMimoFixtureExperts(&weights, config, s);
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
     // Read the unsplit fused QKV source before `Trunk.init` splits and drops it.
     const source_qkv = try qwen4ReadF32(allocator, weights.get("model.layers.0.self_attn.qkv_proj.weight").?, s);
     defer allocator.free(source_qkv);
     var xfm = try Trunk.init(io, allocator, config, &weights);
     defer xfm.deinit();
 
-    var fx = try model_mod.loadWeightsSingleFile(allocator, std.mem.span(fixture_path));
+    var fx = try model_weights.loadWeightsSingleFile(allocator, std.mem.span(fixture_path));
     defer fx.deinit();
     const ids_arr = fx.get("input_ids") orelse return error.MissingFixtureTensor;
     try mlx.check(mlx.mlx_array_eval(ids_arr));
@@ -314,13 +316,13 @@ test "mimo v2 verify rows equal serial decode ticks bit for bit across the slidi
     const a = testing.allocator;
     const s = mlx.gpuStream();
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, a, std.mem.span(model_dir));
+    var config = try model_parse.parseConfig(io, a, std.mem.span(model_dir));
     defer if (config.ngram_table_path) |p| a.free(p);
     // The served loader, so a real pack (MIMO_V2_MODEL=<pack>, a heavy GPU job) runs the same check.
-    var weights = try model_mod.loadWeightsForConfig(io, a, std.mem.span(model_dir), &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, a, std.mem.span(model_dir), &config, false);
     defer weights.deinit();
     try stackMimoFixtureExperts(&weights, config, s);
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
     // Past the packed floor the global rows read the kv8 cache through matmul2d; a repeated
@@ -355,12 +357,12 @@ test "mimo batched decode rows equal each slot's own decode tick bit for bit (MI
     const a = testing.allocator;
     const s = mlx.gpuStream();
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, a, std.mem.span(model_dir));
+    var config = try model_parse.parseConfig(io, a, std.mem.span(model_dir));
     defer if (config.ngram_table_path) |p| a.free(p);
-    var weights = try model_mod.loadWeightsForConfig(io, a, std.mem.span(model_dir), &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, a, std.mem.span(model_dir), &config, false);
     defer weights.deinit();
     try stackMimoFixtureExperts(&weights, config, s);
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
     const window: usize = config.sliding_window;
@@ -455,12 +457,12 @@ test "mimo spec warm-up runs every verify row count on its own slot (MIMO_V2_MOD
     const a = testing.allocator;
     const s = mlx.gpuStream();
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, a, std.mem.span(model_dir));
+    var config = try model_parse.parseConfig(io, a, std.mem.span(model_dir));
     defer if (config.ngram_table_path) |p| a.free(p);
-    var weights = try model_mod.loadWeightsForConfig(io, a, std.mem.span(model_dir), &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, a, std.mem.span(model_dir), &config, false);
     defer weights.deinit();
     try stackMimoFixtureExperts(&weights, config, s);
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
     var want: mimo_forward.MimoWarmRows = 0;
@@ -478,11 +480,11 @@ test "mimo v2 mixed-precision streamed and resident forwards agree" {
     const a = testing.allocator;
     const io = testing.io;
     const path = std.mem.span(raw);
-    var config = try model_mod.parseConfig(io, a, path);
+    var config = try model_parse.parseConfig(io, a, path);
     defer config.deinit(a);
-    var resident_weights = try model_mod.loadWeights(io, a, path);
+    var resident_weights = try model_weights.loadWeights(io, a, path);
     defer resident_weights.deinit();
-    var streamed_weights = try model_mod.loadWeightsStreaming(io, a, path, .mxfp4_split, false, false);
+    var streamed_weights = try model_weights.loadWeightsStreaming(io, a, path, .mxfp4_split, false, false);
     defer streamed_weights.deinit();
     const per_expert = try expert_plan.mxfp4ExpertBytes(config.hidden_size, config.moe_intermediate_size);
     var stream_config = config;

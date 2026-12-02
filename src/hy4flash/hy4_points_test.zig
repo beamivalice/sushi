@@ -3,7 +3,7 @@
 const std = @import("std");
 const testing = std.testing;
 const mlx = @import("../mlx.zig");
-const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const core = @import("../tensor/core.zig");
 const fwd = @import("hy4_forward.zig");
@@ -17,19 +17,19 @@ const Arr = mlx.mlx_array;
 
 /// The BF16 tiny's pack and geometry, its arrays on the CPU stream.
 const Tiny = struct {
-    pack: model_mod.Weights,
+    pack: model_weights.Weights,
     config: hy4_config.Config,
     cpu: mlx.mlx_stream,
 
     fn open() !Tiny {
         const dir = std.mem.span(std.c.getenv("HY4_BF16_TINY") orelse return error.SkipZigTest);
         const a = testing.allocator;
-        var t: Tiny = .{ .pack = model_mod.Weights.init(a), .config = undefined, .cpu = mlx.mlx_default_cpu_stream_new() };
+        var t: Tiny = .{ .pack = model_weights.Weights.init(a), .config = undefined, .cpu = mlx.mlx_default_cpu_stream_new() };
         errdefer _ = mlx.mlx_stream_free(t.cpu);
         errdefer t.pack.deinit();
         const path = try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors", .{dir}, 0);
         defer a.free(path);
-        try model_mod.loadSafetensorsFile(a, &t.pack, path.ptr, t.cpu, true);
+        try model_weights.loadSafetensorsFile(a, &t.pack, path.ptr, t.cpu, true);
         const io = std.Io.Threaded.global_single_threaded.io();
         var d = try std.Io.Dir.openDirAbsolute(io, dir, .{});
         defer d.close(io);

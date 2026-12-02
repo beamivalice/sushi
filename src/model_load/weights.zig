@@ -5,6 +5,7 @@ const settings = @import("settings.zig");
 const mlx = @import("../mlx.zig");
 const trunk = @import("../trunk.zig");
 const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const tokenizer_mod = @import("../tokenizer.zig");
 const chat_mod = @import("../chat.zig");
 const vision_mod = @import("../vision.zig");
@@ -24,7 +25,7 @@ const arch_packs = @import("../arch/packs.zig");
 const drafter_mod = @import("../arch/drafter.zig");
 
 const ModelConfig = model_mod.ModelConfig;
-const Weights = model_mod.Weights;
+const Weights = model_weights.Weights;
 const Trunk = trunk.Trunk;
 const Tokenizer = tokenizer_mod.Tokenizer;
 const ChatConfig = chat_mod.ChatConfig;
@@ -125,12 +126,12 @@ pub fn loadTrunkCore(io: std.Io, allocator: std.mem.Allocator, args: TrunkCoreAr
     defer if (mtp_scope) |s| s.end();
 
     args.out_weights.* = if (cat_scope.active) |c|
-        try model_mod.loadWeightsForConfigWithCatalog(io, allocator, c, args.config, args.load_vision)
+        try model_weights.loadWeightsForConfigWithCatalog(io, allocator, c, args.config, args.load_vision)
     else
-        try model_mod.loadWeightsForConfig(io, allocator, args.model_dir, args.config, args.load_vision);
+        try model_weights.loadWeightsForConfig(io, allocator, args.model_dir, args.config, args.load_vision);
     errdefer args.out_weights.deinit();
 
-    model_mod.resolveWeightPrefix(args.config, args.out_weights);
+    model_weights.resolveWeightPrefix(args.config, args.out_weights);
 
     if (args.on_before_trunk) |cb| cb(args.on_before_trunk_ctx.?);
 

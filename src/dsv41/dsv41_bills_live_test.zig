@@ -6,14 +6,14 @@ const bills_mlx = @import("../bills_mlx.zig");
 const dsv41_prefix = @import("dsv41_prefix.zig");
 const launch_state = @import("../server_state.zig");
 const mlx = @import("../mlx.zig");
-const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
 
 test "dsv41 bills: a prefill holds its restore points beside the state with a RAM tier, and only the writer's in-flight bytes SSD-first (DSV41_TINY)" {
     try mlx.requireGpu();
     const dir = try @import("dsv41_model_test.zig").fixtureDir();
     const t = std.testing;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var cfg = try model_mod.parseConfig(io, t.allocator, dir);
+    var cfg = try model_parse.parseConfig(io, t.allocator, dir);
     defer cfg.deinit(t.allocator);
     const saved = .{ launch_state.prefix_cache_ram_enabled, launch_state.ssm_checkpoint_stride, launch_state.ssm_checkpoint_max, launch_state.prefix_cache_disk_bytes, launch_state.prefix_cache_capacity };
     defer {

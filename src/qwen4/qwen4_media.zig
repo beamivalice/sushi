@@ -3,6 +3,7 @@ const std = @import("std");
 const chat = @import("../chat.zig");
 const log = @import("../log.zig");
 const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const mrope = @import("../mrope.zig");
 const vision_common = @import("../vision_common.zig");
 const arch_media = @import("../arch/media.zig");
@@ -33,7 +34,7 @@ pub fn preproc(config: *const model.ModelConfig) chat.VisionPreproc {
     };
 }
 
-pub fn initTower(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model.Weights) !Tower {
+pub fn initTower(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights) !Tower {
     var tower = try Tower.init(allocator, config, weights);
     errdefer tower.deinit();
     try tower.warmEngine();

@@ -2,6 +2,8 @@
 const std = @import("std");
 const arch_config = @import("../arch/config.zig");
 const model = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const kld = @import("../kld.zig");
 const fixture_mod = @import("../kld_fixture.zig");
 const util = @import("../kld_capture_util.zig");
@@ -45,7 +47,7 @@ pub fn accepts(cfg: *const model.ModelConfig, opts: kld.Options) !bool {
 }
 pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out) !bool {
     if (opts.command != .capture) return false;
-    var cfg = try model.parseConfig(io, a, opts.model_dir);
+    var cfg = try model_parse.parseConfig(io, a, opts.model_dir);
     defer cfg.deinit(a);
     if (!try accepts(&cfg, opts)) return false;
     try run(a, io, &cfg, opts, out);
@@ -241,7 +243,7 @@ fn normalizeTeacherTf32() !void {
 
 fn teacherEnvironment() !void {
     try normalizeTeacherTf32();
-    if (model.getConfigOverrides() != null) return error.NativeGlmTeacherOverrides;
+    if (model_parse.getConfigOverrides() != null) return error.NativeGlmTeacherOverrides;
     @import("glm5_model.zig").enterTeacher();
 }
 
@@ -1187,7 +1189,7 @@ test "GLM capture writes an imatrix whose counts reconcile, that batches leave a
     var tiny = try TinyCapture.init(a);
     defer tiny.deinit();
     const arena = tiny.arena.allocator();
-    var cfg = try model.parseConfig(std.testing.io, a, tiny.model);
+    var cfg = try model_parse.parseConfig(std.testing.io, a, tiny.model);
     defer cfg.deinit(a);
     const names = [_][]const u8{ "plain", "wm", "b2", "b3" };
     const batches = [_]u32{ 2, 0, 2, 3 };
@@ -1209,7 +1211,7 @@ test "GLM layer-major resume carries the imatrix across an interruption and a ne
     var tiny = try TinyCapture.init(a);
     defer tiny.deinit();
     const arena = tiny.arena.allocator();
-    var cfg = try model.parseConfig(std.testing.io, a, tiny.model);
+    var cfg = try model_parse.parseConfig(std.testing.io, a, tiny.model);
     defer cfg.deinit(a);
     var whole = try tiny.opts("whole", 3);
     whole.imatrix_out = try std.fmt.allocPrint(arena, "{s}/whole.imatrix.safetensors", .{tiny.root});
@@ -1232,7 +1234,7 @@ test "GLM layer-major imatrix covers only the first N windows, across batches an
     var tiny = try TinyCapture.init(a);
     defer tiny.deinit();
     const arena = tiny.arena.allocator();
-    var cfg = try model.parseConfig(std.testing.io, a, tiny.model);
+    var cfg = try model_parse.parseConfig(std.testing.io, a, tiny.model);
     defer cfg.deinit(a);
     // Windows 0..3 hold 9 + 13 + 5 + 12 = 39 tokens; the batch of three must stop at the cutoff.
     var all = try tiny.opts("all-wm", 0);
@@ -1418,7 +1420,7 @@ test "kld: a GLM pack captures its BF16-latent reference in prompt chunks and co
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = try arena.dupe(u8, path_buf[0..try tmp.dir.realPath(io, &path_buf)]);
 
-    var weights = model.Weights.init(allocator);
+    var weights = model_weights.Weights.init(allocator);
     defer weights.deinit();
     var cfg = try glm.completeFixture(&weights);
     cfg.max_position_embeddings = 64;
@@ -1485,7 +1487,7 @@ test "kld: GLM full-stream hidden capture retains chunked boundaries and native 
     const arena = arena_state.allocator();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = try arena.dupe(u8, path_buf[0..try tmp.dir.realPath(io, &path_buf)]);
-    var weights = model.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     const cfg = try glm.routedFixture(&weights, 4);
     var loaded = kld.Loaded{ .allocator = a, .io = io, .config = cfg, .tok = undefined, .chat_config = undefined, .weights = undefined, .xfm = undefined };

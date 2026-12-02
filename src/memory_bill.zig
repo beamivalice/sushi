@@ -6,6 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const model_mod = @import("model.zig");
+const model_parse = @import("model_parse.zig");
 const model_weights = @import("model_weights.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const bills_policy = @import("bills_policy.zig");
@@ -427,7 +428,7 @@ fn hy4CatalogSplit(
     streamed: bool,
     want_vision: bool,
     want_dfly: bool,
-) !model_mod.ResidentSplit {
+) !model_weights.ResidentSplit {
     if (comptime !@hasField(arch_registry.Tag, "hy4flash")) return error.UnsupportedModelType;
     const hy4_census = @import("hy4flash/hy4_census.zig");
     const c = &(config.hy4flash orelse return error.InvalidModelConfig);
@@ -461,7 +462,7 @@ fn unindexedCatalogSplit(
     catalog: *const CheckpointCatalog,
     want_vision: bool,
     mtp_on: bool,
-) model_mod.ResidentSplit {
+) model_weights.ResidentSplit {
     var trunk: u64 = 0;
     var mtp: u64 = 0;
     var vision_bytes: u64 = 0;
@@ -494,7 +495,7 @@ fn catalogResidentSplit(
     streaming_layout: ?expert_quant.Layout,
     want_vision: bool,
     mtp_on: bool,
-) !model_mod.ResidentSplit {
+) !model_weights.ResidentSplit {
     const engine = cooler_side.onEngine(config);
     if (comptime @hasField(arch_registry.Tag, "hy4flash")) {
         if (std.mem.eql(u8, config.model_type, "hy_v4_flash")) {
@@ -748,7 +749,7 @@ pub fn compute(
     errdefer if (abs_dir_owned) |d| allocator.free(d);
     const abs_dir = abs_dir_owned.?;
 
-    var config = try model_mod.parseConfig(io, allocator, abs_dir);
+    var config = try model_parse.parseConfig(io, allocator, abs_dir);
     defer config.deinit(allocator);
 
     // Apply CLI options onto config and scoped globals.
@@ -2399,7 +2400,7 @@ test "memory-bill: cached envelope auto-discovery skips visionless envelopes for
     var pack_buf: [std.fs.max_path_bytes]u8 = undefined;
     const pack_path = pack_buf[0..try tmp_pack.dir.realPath(io, &pack_buf)];
 
-    var cfg = try model_mod.parseConfig(io, a, pack_path);
+    var cfg = try model_parse.parseConfig(io, a, pack_path);
     defer cfg.deinit(a);
     const scope = scopeHexForConfig(&cfg).?;
 
@@ -2568,7 +2569,7 @@ test "memory-bill: streamed Hy4 fills slabs in place so analytical wide_arena_by
     try testing.expectEqual(ArenaSource.analytical_preload_bound, r_stream.arena_source);
 
     // Compare against the same Hy4 config's resident warmChunkPeakBytes at chunk 512 (zero expert_fill_peak_bytes).
-    var cfg_res = try model_mod.parseConfigText(io, a, "", hy4_cfg_json);
+    var cfg_res = try model_parse.parseConfigText(io, a, "", hy4_cfg_json);
     defer cfg_res.deinit(a);
     cooler_side.forTest(&cfg_res, true);
     const saved_kv = server_state.configured_kv_quant;

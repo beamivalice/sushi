@@ -13,10 +13,11 @@ const transposeBf16Weight = mlx_util.transposeBf16Weight;
 const test_support = @import("test_support.zig");
 const attn256RandBf16 = test_support.attn256RandBf16;
 const model_mod = @import("model.zig");
+const model_weights = @import("model_weights.zig");
 const log = @import("log.zig");
 const ModelConfig = model_mod.ModelConfig;
 const QuantMode = model_mod.QuantMode;
-const Weights = model_mod.Weights;
+const Weights = model_weights.Weights;
 const testing = std.testing;
 const Trunk = trunk.Trunk;
 const seFillBf16 = trunk_helpers_test.seFillBf16;
@@ -1259,7 +1260,7 @@ test "floatDtypeTable: float tables are dense, packed/quantized ones are not" {
 }
 
 test "a missing weight is a load ERROR, not a process exit (issue #217)" {
-    var w = model_mod.Weights.init(std.testing.allocator);
+    var w = model_weights.Weights.init(std.testing.allocator);
     defer w.deinit();
     var buf: [256]u8 = undefined;
     try std.testing.expectError(error.MissingWeight, getLayerWeight(&w, &buf, "model", 0, "mlp.w1.weight"));

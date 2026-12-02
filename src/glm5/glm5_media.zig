@@ -2,6 +2,8 @@
 const std = @import("std");
 const chat = @import("../chat.zig");
 const model = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const tokenizer_mod = @import("../tokenizer.zig");
 const vision_common = @import("../vision_common.zig");
 const glm5_vision = @import("glm5_vision.zig");
@@ -26,7 +28,7 @@ pub fn preproc(config: *const model.ModelConfig) chat.VisionPreproc {
     };
 }
 
-pub fn initTower(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model.Weights) !Tower {
+pub fn initTower(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights) !Tower {
     return Tower.init(allocator, config, weights);
 }
 
@@ -67,5 +69,5 @@ pub fn expandVideo(allocator: std.mem.Allocator, out: *std.ArrayList(u32), confi
 }
 
 pub fn testConfig() model.ModelConfig {
-    return model.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json")) catch unreachable;
+    return model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json")) catch unreachable;
 }

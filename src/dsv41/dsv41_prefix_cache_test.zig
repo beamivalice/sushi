@@ -12,6 +12,8 @@ const disk_placement = @import("../disk_placement.zig");
 const kv_quant = @import("../kv_quant.zig");
 const mlx = @import("../mlx.zig");
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const ssmCheckpointBytes = trunk_mod.ssmCheckpointBytes;
 const std = @import("std");
 const prefix_arch = @import("../arch/prefix.zig");
@@ -21,7 +23,7 @@ const pc = @import("../prefix_cache.zig");
 const Dsv41Net = struct {
     m: *dsv41_model.Model,
     ids: []u32,
-    fx: model_mod.Weights,
+    fx: model_weights.Weights,
 
     fn load(self: *Dsv41Net) !void {
         const dir = try dsv41_model_test.fixtureDir();
@@ -1630,7 +1632,7 @@ test "DeepSeek SSD tier: the namespace names the layout and another layout's ent
     try mlx.requireGpu();
     const io = std.testing.io;
     const dir = try dsv41_model_test.fixtureDir();
-    var cfg = try model_mod.parseConfig(io, testing.allocator, dir);
+    var cfg = try model_parse.parseConfig(io, testing.allocator, dir);
     defer cfg.deinit(testing.allocator);
     cfg.stream_mtp_head = true;
     const tag = cfg.cacheLayoutNamespace() orelse return error.TestUnexpectedResult;

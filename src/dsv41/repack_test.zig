@@ -3,7 +3,7 @@ const std = @import("std");
 const testing = std.testing;
 const exl3 = @import("sushi_exl3");
 const repack = @import("../repack.zig");
-const model = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
 const dsv41_source = @import("dsv41_source.zig");
 
 const page: usize = 16384;
@@ -478,7 +478,7 @@ test "repack: an interrupted run leaves a pack the loader refuses by name, and t
 
     try testing.expectError(error.RepackInterrupted, repack.repackPack(testing.allocator, io(), cut.path, .{ .workers = 2, .fail_after_shards = 1 }));
     // Shard 1 is pair-major and the index and config still say the pack order.
-    var config = try model.parseConfig(io(), testing.allocator, cut.path);
+    var config = try model_parse.parseConfig(io(), testing.allocator, cut.path);
     defer config.deinit(testing.allocator);
     const refused = dsv41_source.validateTileOrder(io(), testing.allocator, cut.path, config.expert_tile_order, config.hidden_size, config.moe_intermediate_size);
     try testing.expect(refused == error.Exl3TileOrderMixed or refused == error.Exl3TileOrderMismatch);

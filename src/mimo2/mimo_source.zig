@@ -10,6 +10,8 @@ const std = @import("std");
 const mimo_config = @import("mimo_config.zig");
 const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const expert_exl3 = @import("sushi_exl3").format;
 const expert_quant = @import("../expert_quant.zig");
 const expert_io = @import("../expert_io.zig");
@@ -66,7 +68,7 @@ pub fn loadWeightsAndVisionFromCatalog(
     catalog: *const CheckpointCatalog,
     config: *const model.ModelConfig,
     load_vision: bool,
-) !model.Weights {
+) !model_weights.Weights {
     try validateConfig(config);
 
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -75,7 +77,7 @@ pub fn loadWeightsAndVisionFromCatalog(
     var source = try sourceIndexFromCatalog(scratch, catalog);
     try validatePlan(&source, scratch, config);
 
-    var weights = model.Weights.init(allocator);
+    var weights = model_weights.Weights.init(allocator);
     errdefer weights.deinit();
 
     var batch = BatchLoader.init(allocator, scratch, catalog.dir_path);
@@ -113,7 +115,7 @@ pub fn loadWeightsFromCatalog(
     allocator: std.mem.Allocator,
     catalog: *const CheckpointCatalog,
     config: *const model.ModelConfig,
-) !model.Weights {
+) !model_weights.Weights {
     return loadWeightsAndVisionFromCatalog(allocator, catalog, config, false);
 }
 
@@ -122,7 +124,7 @@ pub fn loadWeights(
     allocator: std.mem.Allocator,
     model_dir: []const u8,
     config: *const model.ModelConfig,
-) !model.Weights {
+) !model_weights.Weights {
     try validateConfig(config);
     if (CheckpointCatalog.currentFor(model_dir)) |cat| {
         return loadWeightsFromCatalog(allocator, cat, config);
@@ -142,12 +144,12 @@ pub fn openCatalogMapped(allocator: Allocator, io: std.Io, model_dir: []const u8
 }
 
 /// The checkpoint's MTP heads (`model.mtp.layers.*`) loaded from an already-opened `CheckpointCatalog`.
-pub fn loadMtpWeightsFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog) !model.Weights {
+pub fn loadMtpWeightsFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog) !model_weights.Weights {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
     var source = try sourceIndexFromCatalog(scratch, catalog);
-    var weights = model.Weights.init(allocator);
+    var weights = model_weights.Weights.init(allocator);
     errdefer weights.deinit();
     var batch = BatchLoader.init(allocator, scratch, catalog.dir_path);
     defer batch.deinit();
@@ -169,7 +171,7 @@ pub fn loadMtpWeightsFromCatalog(allocator: std.mem.Allocator, catalog: *const C
 /// The checkpoint's MTP heads (`model.mtp.layers.*`) as stored: FP8 projections
 /// keep their codes under `.weight` and tile scales under `.scales`, the rest is
 /// uploaded as is. Empty when the checkpoint carries none.
-pub fn loadMtpWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !model.Weights {
+pub fn loadMtpWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !model_weights.Weights {
     if (CheckpointCatalog.currentFor(model_dir)) |cat| {
         return loadMtpWeightsFromCatalog(allocator, cat);
     }
@@ -207,7 +209,7 @@ pub fn mtpResidentBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []c
 }
 
 /// Uploads the checkpoint's vision tower (`visual.*`) from an already-opened `CheckpointCatalog`.
-pub fn loadVisionWeightsIntoFromCatalog(weights: *model.Weights, allocator: std.mem.Allocator, catalog: *const CheckpointCatalog) !void {
+pub fn loadVisionWeightsIntoFromCatalog(weights: *model_weights.Weights, allocator: std.mem.Allocator, catalog: *const CheckpointCatalog) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -232,7 +234,7 @@ pub fn loadVisionWeightsIntoFromCatalog(weights: *model.Weights, allocator: std.
 /// Uploads the checkpoint's vision tower (`visual.*`) as stored into `weights`.
 /// The rank-5 Conv3d patch weight lands as the [out, C*T*P*P] Linear it is over
 /// a flattened patch.
-pub fn loadVisionWeightsInto(weights: *model.Weights, io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !void {
+pub fn loadVisionWeightsInto(weights: *model_weights.Weights, io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !void {
     if (CheckpointCatalog.currentFor(model_dir)) |cat| {
         return loadVisionWeightsIntoFromCatalog(weights, allocator, cat);
     }
@@ -279,7 +281,7 @@ pub fn splitBytesFromCatalog(
     config: *const model.ModelConfig,
     want_vision: bool,
     want_mtp: bool,
-) !model.ResidentSplit {
+) !model_weights.ResidentSplit {
     try validateConfig(config);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -293,7 +295,7 @@ pub fn splitBytesFromCatalog(
 pub fn residentBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !u64 {
     if (model_dir.len == 0 or !std.fs.path.isAbsolute(model_dir))
         return error.InvalidMimoModelPath;
-    var config = try model.parseConfig(io, allocator, model_dir);
+    var config = try model_parse.parseConfig(io, allocator, model_dir);
     defer config.deinit(allocator);
     return residentBytesWithConfig(io, allocator, model_dir, &config);
 }
@@ -707,7 +709,7 @@ fn countSplitBytes(
     config: *const model.ModelConfig,
     want_vision: bool,
     want_mtp: bool,
-) !model.ResidentSplit {
+) !model_weights.ResidentSplit {
     var trunk: u64 = 0;
     var vision: u64 = 0;
     var mtp: u64 = 0;
@@ -786,7 +788,7 @@ fn validateFp8Payload(codes: []const u8, scales: []const u8) !void {
     try validateFp8Scales(scales);
 }
 
-fn putWeight(weights: *model.Weights, allocator: Allocator, key: []const u8, arr: mlx.mlx_array) !void {
+fn putWeight(weights: *model_weights.Weights, allocator: Allocator, key: []const u8, arr: mlx.mlx_array) !void {
     if (weights.map.contains(key)) return error.DuplicateOutputWeight;
     const owned_key = try allocator.dupe(u8, key);
     errdefer allocator.free(owned_key);
@@ -808,8 +810,8 @@ const BatchLoader = struct {
         ndim: u8,
         dtype: mlx.mlx_dtype,
         validate: ValidateKind,
-        slot: ?model.WeightArena.Slot = null,
-        region: ?*model.MappedRegion = null,
+        slot: ?model_weights.WeightArena.Slot = null,
+        region: ?*model_weights.MappedRegion = null,
         host: ?[]u8 = null,
     };
 
@@ -826,7 +828,7 @@ const BatchLoader = struct {
 
     fn deinit(self: *BatchLoader) void {
         for (self.items.items) |*it| {
-            if (it.region) |r| model.destroyRegion(r);
+            if (it.region) |r| model_weights.destroyRegion(r);
             if (it.host) |h| self.allocator.free(h);
         }
         self.items.deinit(self.allocator);
@@ -886,7 +888,7 @@ const BatchLoader = struct {
         try self.addTensor(sc_key, scale_meta, null, .fp8_scales);
     }
 
-    fn finish(self: *BatchLoader, weights: *model.Weights) !void {
+    fn finish(self: *BatchLoader, weights: *model_weights.Weights) !void {
         if (self.items.items.len == 0) return;
 
         std.mem.sort(Item, self.items.items, {}, struct {
@@ -897,17 +899,17 @@ const BatchLoader = struct {
         }.lt);
 
         const own = mlx.engine.own_weights;
-        const floor = model.importFloor(own);
-        var arena = model.WeightArena.init(self.allocator);
+        const floor = model_weights.importFloor(own);
+        var arena = model_weights.WeightArena.init(self.allocator);
         defer arena.deinit();
 
         for (self.items.items) |*it| {
             if (it.len == 0 or it.len < floor) {
                 it.host = try self.allocator.alloc(u8, @max(it.len, 1));
-            } else if (own and model.WeightArena.packsSize(it.len)) {
+            } else if (own and model_weights.WeightArena.packsSize(it.len)) {
                 it.slot = try arena.reserve(it.len);
             } else {
-                it.region = try model.ownedRegion(it.len);
+                it.region = try model_weights.ownedRegion(it.len);
             }
         }
         try arena.allocateRegions();
@@ -954,10 +956,10 @@ const BatchLoader = struct {
                 try arena.wrapSlot(slot, it.len, shape, it.dtype)
             else if (it.region) |region| blk: {
                 it.region = null;
-                break :blk try model.wrapFilledRegion(region, it.len, shape, it.dtype);
+                break :blk try model_weights.wrapFilledRegion(region, it.len, shape, it.dtype);
             } else blk: {
                 const host = it.host.?;
-                break :blk try model.wrapSmallHostBytes(host, it.len, shape, it.dtype);
+                break :blk try model_weights.wrapSmallHostBytes(host, it.len, shape, it.dtype);
             };
             var arr = wrapped.array;
             errdefer if (arr.ctx != null) {
@@ -1334,7 +1336,7 @@ test "mimo source loads and bills EXL3 routed banks beside the prepared trunk" {
     const path_len = try dir.realPath(io, &path_buf);
     const path = path_buf[0..path_len];
 
-    var config = try model.parseConfig(io, t.allocator, path);
+    var config = try model_parse.parseConfig(io, t.allocator, path);
     defer config.deinit(t.allocator);
     try t.expectEqual(expert_quant.Layout.exl3_k4, config.expert_layout);
     try t.expectEqual(@as(u32, 40), config.expert_quant_rate.n);
@@ -1350,7 +1352,7 @@ test "mimo source loads and bills EXL3 routed banks beside the prepared trunk" {
     try writeTinyExl3Source(io, alloc, bare, 0);
     var bare_buf: [std.fs.max_path_bytes]u8 = undefined;
     const bare_len = try bare.realPath(io, &bare_buf);
-    var bare_config = try model.parseConfig(io, t.allocator, bare_buf[0..bare_len]);
+    var bare_config = try model_parse.parseConfig(io, t.allocator, bare_buf[0..bare_len]);
     defer bare_config.deinit(t.allocator);
     const without = try residentBytesWithConfig(io, t.allocator, bare_buf[0..bare_len], &bare_config);
     try t.expectEqual(bank_bytes, with_banks - without);
@@ -1387,7 +1389,7 @@ test "mimo source refuses an EXL3 trellis the kernels cannot decode" {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path_len = try dir.realPath(io, &path_buf);
     const path = path_buf[0..path_len];
-    var config = try model.parseConfig(io, t.allocator, path);
+    var config = try model_parse.parseConfig(io, t.allocator, path);
     defer config.deinit(t.allocator);
     config.expert_layout = .exl3_k4;
     try t.expectError(error.Exl3TrellisGeometry, residentBytesWithConfig(io, t.allocator, path, &config));
@@ -1425,7 +1427,7 @@ test "mimo source refuses an EXL3 shard whose stamp disagrees with the config" {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const path_len = try dir.realPath(io, &path_buf);
         const path = path_buf[0..path_len];
-        var config = try model.parseConfig(io, t.allocator, path);
+        var config = try model_parse.parseConfig(io, t.allocator, path);
         defer config.deinit(t.allocator);
         config.expert_quant_window = case.window;
         if (case.rate) |r| config.expert_quant_rate = r;
@@ -1655,7 +1657,7 @@ test "mimo source uploads the vision tower on request, the Conv3d patch weight a
     };
     try redirectToNewShard(io, a, &tmp, &tensors);
 
-    var weights = model.Weights.init(t.allocator);
+    var weights = model_weights.Weights.init(t.allocator);
     defer weights.deinit();
     try loadVisionWeightsInto(&weights, io, t.allocator, fixture.path);
     // `visual.fake` (F32 [1]) plus the two tower tensors; audio stays on disk.
@@ -1720,7 +1722,7 @@ test "sushi coder MiMo preflight admits independent gate and up rates" {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path_len = try tmp.dir.realPath(t.io, &path_buf);
     const path = path_buf[0..path_len];
-    var config = try model.parseConfig(t.io, alloc, path);
+    var config = try model_parse.parseConfig(t.io, alloc, path);
     defer config.deinit(alloc);
     config.expert_layout = .exl3_k4;
     config.expert_quant_rate = .{ .n = 64 };
@@ -1753,7 +1755,7 @@ test "mimo source classifies a multi-layer dense prefix's FP8 MLP as the trunk i
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path_len = try tmp.dir.realPath(io, &path_buf);
     const path = path_buf[0..path_len];
-    var config = try model.parseConfig(io, alloc, path);
+    var config = try model_parse.parseConfig(io, alloc, path);
     defer config.deinit(alloc);
     try t.expectEqual(@as(u32, 2), config.first_k_dense_replace);
     config.expert_layout = .exl3_k4;
@@ -1803,7 +1805,7 @@ test "sushi coder MiMo ragged bill equals all stored tensors" {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const len = try tmp.dir.realPath(t.io, &path_buf);
     const path = path_buf[0..len];
-    var config = try model.parseConfig(t.io, alloc, path);
+    var config = try model_parse.parseConfig(t.io, alloc, path);
     config.expert_quant_rate = .{ .n = 64 };
     var source = try loadSourceIndex(t.io, alloc, path);
     const before = try countResidentBytes(&source, alloc, &config);
@@ -1871,7 +1873,7 @@ test "sushi coder incomplete grouped EXL3 index refuses instead of guessing a la
     try tmp.dir.writeFile(t.io, .{ .sub_path = "model.safetensors.index.json", .data = broken });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const len = try tmp.dir.realPath(t.io, &buf);
-    try expectError(error.ExpertLayoutUnsupported, model.parseConfig(t.io, alloc, buf[0..len]));
+    try expectError(error.ExpertLayoutUnsupported, model_parse.parseConfig(t.io, alloc, buf[0..len]));
 }
 
 test "sushi coder legacy uniform billing preserves trunk-only config" {
@@ -1890,7 +1892,7 @@ test "sushi coder legacy uniform billing preserves trunk-only config" {
         try writeTinyExl3Source(t.io, alloc, dir, n);
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const len = try dir.realPath(t.io, &buf);
-        var config = try model.parseConfig(t.io, alloc, buf[0..len]);
+        var config = try model_parse.parseConfig(t.io, alloc, buf[0..len]);
         defer config.deinit(alloc);
         try t.expectEqual(if (n == 0) expert_quant.Layout.bf16_fused else expert_quant.Layout.exl3_k4, config.expert_layout);
         bills[i] = try residentBytesWithConfig(t.io, alloc, buf[0..len], &config);
@@ -1909,19 +1911,19 @@ fn checkMimoExl3StreamTrunk(runtime: bool) !void {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const len = try tmp.dir.realPath(t.io, &buf);
     const path = buf[0..len];
-    var cfg = try model.parseConfig(t.io, a, path);
+    var cfg = try model_parse.parseConfig(t.io, a, path);
     defer cfg.deinit(a);
     const resident_bill = try residentBytesWithConfig(t.io, a, path, &cfg);
     cfg.expert_streaming = true;
     const streamed_bill = try residentBytesWithConfig(t.io, a, path, &cfg);
     try t.expectEqual(@as(u64, 3 * (2 * 8 * 8 * 36 * 2 + 2 * 2 * 128 * 2)), resident_bill - streamed_bill);
-    try t.expectEqual(streamed_bill, (try model.streamingResidentSplit(t.io, a, path, &cfg)).trunk);
+    try t.expectEqual(streamed_bill, (try model_weights.streamingResidentSplit(t.io, a, path, &cfg)).trunk);
     if (!runtime) return;
     cfg.expert_streaming = false;
-    var resident = try model.loadWeightsForConfig(t.io, a, path, &cfg, false);
+    var resident = try model_weights.loadWeightsForConfig(t.io, a, path, &cfg, false);
     defer resident.deinit();
     cfg.expert_streaming = true;
-    var streamed = try model.loadWeightsForConfig(t.io, a, path, &cfg, false);
+    var streamed = try model_weights.loadWeightsForConfig(t.io, a, path, &cfg, false);
     defer streamed.deinit();
     var it = resident.map.iterator();
     while (it.next()) |entry| {

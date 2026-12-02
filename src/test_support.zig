@@ -14,8 +14,8 @@ const bindLinears = @import("layer_weights.zig").bindLinears;
 /// Used by tests that construct multiple `Trunk` / MTP loads from one loaded checkpoint while each load
 /// drops its own consumed transformed sources. Caller must keep the returned `Weights` alive as long as
 /// any `Trunk` or head borrowing handles from it.
-pub fn cloneWeightHandles(allocator: std.mem.Allocator, src: *const @import("model.zig").Weights) !@import("model.zig").Weights {
-    var out = @import("model.zig").Weights.init(allocator);
+pub fn cloneWeightHandles(allocator: std.mem.Allocator, src: *const @import("model_weights.zig").Weights) !@import("model_weights.zig").Weights {
+    var out = @import("model_weights.zig").Weights.init(allocator);
     errdefer out.deinit();
     var it = src.map.iterator();
     while (it.next()) |entry| {

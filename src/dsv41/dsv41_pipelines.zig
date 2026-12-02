@@ -4,6 +4,8 @@
 const std = @import("std");
 const manifest = @import("../pipeline_manifest.zig");
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const shared = @import("../arch/cooler_pipelines.zig");
 
 const ModelConfig = model_mod.ModelConfig;
@@ -130,7 +132,7 @@ const dsv41_scope = @import("dsv41_scope.zig");
 const Served = struct {
     a: std.mem.Allocator,
     config: ModelConfig,
-    weights: model_mod.Weights,
+    weights: model_weights.Weights,
     xfm: trunk_mod.Trunk,
     tok: tokenizer_mod.Tokenizer,
     ids: []u32,
@@ -149,7 +151,7 @@ const Served = struct {
         defer sc.deinit();
         self.ids = try dsv41_model_test.tokens(&sc, &fx);
         errdefer a.free(self.ids);
-        self.config = try model_mod.parseConfig(io, a, dir);
+        self.config = try model_parse.parseConfig(io, a, dir);
         errdefer self.config.deinit(a);
         self.config.expert_streaming = true;
         self.config.stream_mtp_head = true;
@@ -157,7 +159,7 @@ const Served = struct {
         self.config.expert_source_dir = try a.dupe(u8, dir);
         self.config.test_skip_warm = true;
         @import("../cooler_side.zig").forTest(&self.config, true);
-        self.weights = try model_mod.loadWeightsForConfig(io, a, dir, &self.config, false);
+        self.weights = try model_weights.loadWeightsForConfig(io, a, dir, &self.config, false);
         errdefer self.weights.deinit();
         self.xfm = try trunk_mod.Trunk.init(io, a, self.config, &self.weights);
         errdefer self.xfm.deinit();

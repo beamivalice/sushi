@@ -12,7 +12,7 @@ const mlx = @import("../mlx.zig");
 const log = @import("../log.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const ssm_cache = @import("../ssm_cache.zig");
-const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const engram_mod = @import("../engram.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const mlx_pages = @import("../mlx_pages.zig");
@@ -626,7 +626,7 @@ pub const Model = struct {
 
     /// Resolves every tensor the forward reads from `weights` (the release's names; the arrays stay owned by
     /// `weights`, which must outlive the model). A tensor the geometry needs and the pack lacks is refused by name.
-    pub fn init(gpa: std.mem.Allocator, config: hy4_config.Config, weights: *model_mod.Weights, s: mlx.mlx_stream) !*Model {
+    pub fn init(gpa: std.mem.Allocator, config: hy4_config.Config, weights: *model_weights.Weights, s: mlx.mlx_stream) !*Model {
         return initWith(gpa, config, weights, s, .{});
     }
 
@@ -636,7 +636,7 @@ pub const Model = struct {
     /// (`arch/handle`); a model made directly drops them with itself.
     pub const Sources = struct { experts: ?*expert_stream.Engine = null, dir: ?[]const u8 = null, quant: hy4_stq.Quant = .{}, served: bool = false };
 
-    pub fn initWith(gpa: std.mem.Allocator, config: hy4_config.Config, weights: *model_mod.Weights, s: mlx.mlx_stream, src: Sources) !*Model {
+    pub fn initWith(gpa: std.mem.Allocator, config: hy4_config.Config, weights: *model_weights.Weights, s: mlx.mlx_stream, src: Sources) !*Model {
         // Its f32 products keep f32 on the engine's stream (`forwardReadout`) and the CPU's; MLX's GPU may take TF32.
         if (mlx.streamIsGpu(s) and !mlx.engine.isStream(s)) return error.Hy4StreamNotCooler;
         const m = try gpa.create(Model);
@@ -745,11 +745,11 @@ pub const Model = struct {
         self.gpa.destroy(self);
     }
 
-    pub fn lin(self: *Model, w: *const model_mod.Weights, comptime fmt: []const u8, args: anytype) !fwd.Lin {
+    pub fn lin(self: *Model, w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !fwd.Lin {
         return hy4_weights.lin(self.loadCtx(), w, fmt, args);
     }
 
-    pub fn denseOf(self: *Model, w: *model_mod.Weights, comptime fmt: []const u8, args: anytype) !Arr {
+    pub fn denseOf(self: *Model, w: *model_weights.Weights, comptime fmt: []const u8, args: anytype) !Arr {
         return hy4_weights.denseOf(self.loadCtx(), w, fmt, args);
     }
 

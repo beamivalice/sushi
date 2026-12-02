@@ -7,6 +7,8 @@ const mimo_config = @import("mimo_config.zig");
 const mlx = @import("../mlx.zig");
 const log = @import("../log.zig");
 const model = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const trunk = @import("../trunk.zig");
 const bills_policy = @import("../bills_policy.zig");
 const bills_mlx = @import("../bills_mlx.zig");
@@ -18,7 +20,7 @@ const catalog_mod = @import("../checkpoint_catalog.zig");
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const Trunk = trunk.Trunk;
 const ModelConfig = model.ModelConfig;
-const Weights = model.Weights;
+const Weights = model_weights.Weights;
 
 fn logSourceLoad(config: *const ModelConfig, vision: bool) void {
     log.info("[mimo-source] loading original shards: {s} experts, FP8 trunk in source bytes{s}\n", .{
@@ -30,7 +32,7 @@ fn logSourceLoad(config: *const ModelConfig, vision: bool) void {
 /// MiMo's trunk is FP8 on disk under either routed-expert layout, so both take the source loader; an EXL3 pack's
 /// routed banks come resident beside it. Single-pass over `CheckpointCatalog`.
 pub fn individualExpertWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, vision: bool) !Weights {
-    var config = try model.parseConfig(io, allocator, model_dir);
+    var config = try model_parse.parseConfig(io, allocator, model_dir);
     defer config.deinit(allocator);
     logSourceLoad(&config, vision);
     if (CheckpointCatalog.currentFor(model_dir)) |cat| {
@@ -62,7 +64,7 @@ pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, 
 /// Resident bytes of a MiMo pack the source loader prepares: the trunk as served (FP8 codes + scale grids, bf16 rest)
 /// plus any resident routed banks, plus the vision tower as stored when it is loaded. Single-pass over `CheckpointCatalog`.
 pub fn sourceResidentBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, vision: bool) !u64 {
-    var config = try model.parseConfig(io, allocator, model_dir);
+    var config = try model_parse.parseConfig(io, allocator, model_dir);
     defer config.deinit(allocator);
     const split = if (CheckpointCatalog.currentFor(model_dir)) |cat|
         try mimo_source.splitBytesFromCatalog(allocator, cat, &config, vision, false)

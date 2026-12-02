@@ -12,6 +12,8 @@ const http = @import("http.zig");
 const http_conn = @import("http_conn.zig");
 const log = @import("log.zig");
 const model_mod = @import("model.zig");
+const model_parse = @import("model_parse.zig");
+const model_weights = @import("model_weights.zig");
 const model_registry_mod = @import("model_registry.zig");
 const mtp_mod = @import("mtp.zig");
 const mtp_plan = @import("mtp_plan.zig");
@@ -421,7 +423,7 @@ test "admitMtpForCtx: the --max-mtp-ctx ceiling outranks the request's own flag"
 
 test "the concurrency verdict: a resident GLM and qwen4 batch, an exclusive model queues, another MoE interleaves" {
     try test_note.needArchs(&.{ "qwen4", "glm5" });
-    const glm = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
+    const glm = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
     const qwen4 = model_mod.ModelConfig{ .model_type = "qwen4_exp", .full_attention_interval = 4, .num_experts = 8, .num_experts_per_tok = 2 };
     const moe = model_mod.ModelConfig{ .model_type = "qwen3_moe", .num_experts = 8, .num_experts_per_tok = 2 };
     try std.testing.expectEqual(sched_policy.BatchVerdict.ok, batchVerdictOf(&glm, false));
@@ -446,7 +448,7 @@ test "a request a non-Sushi bill refuses for its max_tokens names the max_tokens
     server_state.configured_mtp = null;
     var cfg = fixtures.qwen4RequestTestConfig();
     cfg.num_key_value_heads = 256;
-    try t.expect(!model_mod.usesSushiQuantMemoryBill(&cfg));
+    try t.expect(!model_weights.usesSushiQuantMemoryBill(&cfg));
     var prompt: [64]u32 = undefined;
     for (&prompt, 0..) |*p, i| p.* = @intCast(i + 10);
     var sv: [2]std.posix.fd_t = undefined;

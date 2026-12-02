@@ -15,6 +15,8 @@ const testing = std.testing;
 const expectError = @import("test_expect.zig").expectError;
 const arch_chat = @import("arch/chat.zig");
 const model = @import("model.zig");
+const model_parse = @import("model_parse.zig");
+const model_weights_mod = @import("model_weights.zig");
 const parseQwenGdn = model.parseQwenGdn;
 const parseSsdPrefetch = model.parseSsdPrefetch;
 const QuantMode = model.QuantMode;
@@ -25,35 +27,35 @@ const defaultEffortWord = model.defaultEffortWord;
 const defaultTemplateEffort = model.defaultTemplateEffort;
 const defaultReasoningEffort = model.defaultReasoningEffort;
 const isServedArch = model.isServedArch;
-const parseConfig = model.parseConfig;
-const parseVisionProcessorDefaultsFromJson = model.parseVisionProcessorDefaultsFromJson;
-const parseGenerationDefaultsFromJson = model.parseGenerationDefaultsFromJson;
-const setConfigOverrides = model.setConfigOverrides;
-const mergeConfigJson = model.mergeConfigJson;
-const yarnOverrideDoc = model.yarnOverrideDoc;
-const configOverridesSetRope = model.configOverridesSetRope;
-const parseConfigFromJson = model.parseConfigFromJson;
-const parseConfigFromJsonFor = model.parseConfigFromJsonFor;
-const jsonFloat = model.jsonFloat;
-const Weights = model.Weights;
-const resolveWeightPrefix = model.resolveWeightPrefix;
-const streamingWeightKey = model.streamingWeightKey;
-const streamingResidentSplit = model.streamingResidentSplit;
-const loadWeights = model.loadWeights;
-const loadWeightsForConfig = model.loadWeightsForConfig;
-const loadWeightsStreaming = model.loadWeightsStreaming;
-const loadWeightsFromOpenDir = model.loadWeightsFromOpenDir;
-const narrowsLoadedF16 = model.narrowsLoadedF16;
-const loadSafetensorsFile = model.loadSafetensorsFile;
-const readTensorArray = model.readTensorArray;
-const MappedRegion = model.MappedRegion;
-const ownsPointer = model.ownsPointer;
-const ownedRegionCount = model.ownedRegionCount;
-const ownedRegion = model.ownedRegion;
-const ownInPlace = model.ownInPlace;
-const wrapOwned = model.wrapOwned;
-const loadedKey = model.loadedKey;
-const shouldKeepWeightKey = model.shouldKeepWeightKey;
+const parseConfig = model_parse.parseConfig;
+const parseVisionProcessorDefaultsFromJson = model_parse.parseVisionProcessorDefaultsFromJson;
+const parseGenerationDefaultsFromJson = model_parse.parseGenerationDefaultsFromJson;
+const setConfigOverrides = model_parse.setConfigOverrides;
+const mergeConfigJson = model_parse.mergeConfigJson;
+const yarnOverrideDoc = model_parse.yarnOverrideDoc;
+const configOverridesSetRope = model_parse.configOverridesSetRope;
+const parseConfigFromJson = model_parse.parseConfigFromJson;
+const parseConfigFromJsonFor = model_parse.parseConfigFromJsonFor;
+const jsonFloat = model_parse.jsonFloat;
+const Weights = model_weights_mod.Weights;
+const resolveWeightPrefix = model_weights_mod.resolveWeightPrefix;
+const streamingWeightKey = model_weights_mod.streamingWeightKey;
+const streamingResidentSplit = model_weights_mod.streamingResidentSplit;
+const loadWeights = model_weights_mod.loadWeights;
+const loadWeightsForConfig = model_weights_mod.loadWeightsForConfig;
+const loadWeightsStreaming = model_weights_mod.loadWeightsStreaming;
+const loadWeightsFromOpenDir = model_weights_mod.loadWeightsFromOpenDir;
+const narrowsLoadedF16 = model_weights_mod.narrowsLoadedF16;
+const loadSafetensorsFile = model_weights_mod.loadSafetensorsFile;
+const readTensorArray = model_weights_mod.readTensorArray;
+const MappedRegion = model_weights_mod.MappedRegion;
+const ownsPointer = model_weights_mod.ownsPointer;
+const ownedRegionCount = model_weights_mod.ownedRegionCount;
+const ownedRegion = model_weights_mod.ownedRegion;
+const ownInPlace = model_weights_mod.ownInPlace;
+const wrapOwned = model_weights_mod.wrapOwned;
+const loadedKey = model_weights_mod.loadedKey;
+const shouldKeepWeightKey = model_weights_mod.shouldKeepWeightKey;
 
 test "streaming config owns and releases its expert source path" {
     var config = ModelConfig{};
@@ -1878,7 +1880,7 @@ test "WeightArena packs 200 Cooler tensors into 1 tightly-sized slab, tracks sor
 
     // 1. Tight slab sizing: a single 100-byte tensor maps exactly 1 page (16 KiB), never 64 MiB.
     {
-        var tiny_arena = model.WeightArena.init(a);
+        var tiny_arena = model_weights_mod.WeightArena.init(a);
         defer tiny_arena.deinit();
         const slot = try tiny_arena.reserve(100);
         try tiny_arena.allocateRegions();
@@ -1887,7 +1889,7 @@ test "WeightArena packs 200 Cooler tensors into 1 tightly-sized slab, tracks sor
         const t = try tiny_arena.wrapSlot(slot, 100, &.{100}, .uint8);
         defer _ = mlx.mlx_array_free(t.array);
         try testing.expectEqual(regions0 + 1, ownedRegionCount());
-        try testing.expectEqual(owned0 + expert_io.pageRoundUp(model.WeightArena.alignSize(100)), model.owned_bytes.load(.monotonic));
+        try testing.expectEqual(owned0 + expert_io.pageRoundUp(model_weights_mod.WeightArena.alignSize(100)), model.owned_bytes.load(.monotonic));
         try testing.expect(ownsPointer(mlx.engine.storePointer(t.array)));
         try testing.expect(ownsPointer(mlx.mlx_array_data_uint8(t.array)));
     }
@@ -1911,9 +1913,9 @@ test "WeightArena packs 200 Cooler tensors into 1 tightly-sized slab, tracks sor
     }
 
     {
-        var arena = model.WeightArena.init(a);
+        var arena = model_weights_mod.WeightArena.init(a);
         defer arena.deinit();
-        var slots: [N]model.WeightArena.Slot = undefined;
+        var slots: [N]model_weights_mod.WeightArena.Slot = undefined;
         for (0..N) |i| {
             // Mix of tiny odd sizes (4..1028 bytes) -> all pack tightly into 1 slab (~128 KiB).
             const elem_count = (i % 64) + 1;
@@ -2030,7 +2032,7 @@ test "ownInPlaceBatch moves multiple Cooler pool weights and views into 1 slab w
     @memcpy(batch[K .. 2 * K], &views);
 
     const waits0 = mlx.engine.stats().waits;
-    try model.ownInPlaceBatch(a, &batch);
+    try model_weights_mod.ownInPlaceBatch(a, &batch);
     const waits1 = mlx.engine.stats().waits;
     // At most ONE GPU wait for the entire batch of 12 distinct stores (not 12!).
     try testing.expect(waits1 - waits0 <= 1);
@@ -2067,13 +2069,13 @@ test "WeightArena overflow guards, sorted spans boundary probes, and ownInPlaceB
     const a = testing.allocator;
 
     // 1. WeightArena.reserve, ownedRegion, and plannedMappedBytes handle near-max sizes without overflow panics.
-    var arena = model.WeightArena.init(a);
+    var arena = model_weights_mod.WeightArena.init(a);
     defer arena.deinit();
     try testing.expectError(error.OutOfMemory, arena.reserve(std.math.maxInt(usize)));
     try testing.expectError(error.OutOfMemory, arena.reserve(std.math.maxInt(usize) - 100));
-    try testing.expectError(error.OutOfMemory, model.ownedRegion(std.math.maxInt(usize)));
-    try testing.expectEqual(std.math.maxInt(u64), model.WeightArena.plannedMappedBytes(&.{std.math.maxInt(u64)}));
-    try testing.expectEqual(@as(u64, 0), model.WeightArena.plannedMappedBytes(&.{ 0, 0 }));
+    try testing.expectError(error.OutOfMemory, model_weights_mod.ownedRegion(std.math.maxInt(usize)));
+    try testing.expectEqual(std.math.maxInt(u64), model_weights_mod.WeightArena.plannedMappedBytes(&.{std.math.maxInt(u64)}));
+    try testing.expectEqual(@as(u64, 0), model_weights_mod.WeightArena.plannedMappedBytes(&.{ 0, 0 }));
 
     // 2. Sorted spans binary search boundary probes across multiple distinct regions (lo-1, lo, hi-1, hi).
     try mlx.requireGpu();
@@ -2099,12 +2101,12 @@ test "WeightArena overflow guards, sorted spans boundary probes, and ownInPlaceB
             mlx.engine.close();
         }
         for (0..R) |i| {
-            var reg: ?*model.MappedRegion = try model.ownedRegion(4096 * (i + 1));
-            errdefer if (reg) |r| model.destroyRegion(r);
+            var reg: ?*model_weights_mod.MappedRegion = try model_weights_mod.ownedRegion(4096 * (i + 1));
+            errdefer if (reg) |r| model_weights_mod.destroyRegion(r);
             ptrs[i] = reg.?.ptr;
             lens[i] = reg.?.len;
             const n: c_int = @intCast(lens[i]);
-            arrs[i] = try model.wrapOwned(&reg, &.{n}, .uint8);
+            arrs[i] = try model_weights_mod.wrapOwned(&reg, &.{n}, .uint8);
         }
         try testing.expectEqual(regions0 + R, ownedRegionCount());
         for (0..R) |i| {
@@ -2146,7 +2148,7 @@ test "WeightArena overflow guards, sorted spans boundary probes, and ownInPlaceB
         var holder = mlx.raw.mlx_array_new();
         defer _ = mlx.raw.mlx_array_free(holder);
         try mlx.check(mlx.raw.mlx_array_set(&holder, lent));
-        try testing.expectError(error.EngineWeightWrap, model.ownInPlaceBatch(a, &.{ b0, b1 }));
+        try testing.expectError(error.EngineWeightWrap, model_weights_mod.ownInPlaceBatch(a, &.{ b0, b1 }));
         try testing.expect(!mlx.engine.isMapped(b0));
         try testing.expect(!mlx.engine.isMapped(b1));
         try testing.expectEqual(regions0, ownedRegionCount());
@@ -2647,7 +2649,7 @@ test "Weights.drop safely retires WeightArena and dedicated ownedRegion Cooler t
 
         // Two tensors packed into ONE Wave 3B WeightArena slab, plus one dedicated ownedRegion tensor.
         {
-            var arena = model.WeightArena.init(alloc);
+            var arena = model_weights_mod.WeightArena.init(alloc);
             defer arena.deinit();
             const slot_a = try arena.reserve(64 * @sizeOf(f32));
             const slot_b = try arena.reserve(64 * @sizeOf(f32));
@@ -2664,11 +2666,11 @@ test "Weights.drop safely retires WeightArena and dedicated ownedRegion Cooler t
             try w.map.put(try alloc.dupe(u8, "slab.b"), tb.array);
         }
 
-        var ded_reg: ?*model.MappedRegion = try model.ownedRegion(4096);
-        errdefer if (ded_reg) |r| model.destroyRegion(r);
+        var ded_reg: ?*model_weights_mod.MappedRegion = try model_weights_mod.ownedRegion(4096);
+        errdefer if (ded_reg) |r| model_weights_mod.destroyRegion(r);
         const dst_d = std.mem.bytesAsSlice(f32, ded_reg.?.ptr[0 .. 64 * @sizeOf(f32)]);
         for (dst_d, 0..) |*v, i| v.* = @floatFromInt(i + 200);
-        const td = try model.wrapOwned(&ded_reg, &.{ 8, 8 }, .float32);
+        const td = try model_weights_mod.wrapOwned(&ded_reg, &.{ 8, 8 }, .float32);
         try w.map.put(try alloc.dupe(u8, "dedicated.d"), td);
 
         // Tensors in `w` now solely own the slab + dedicated region.

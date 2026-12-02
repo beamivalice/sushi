@@ -16,6 +16,7 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
 const kld = @import("../kld.zig");
 const fixture_mod = @import("../kld_fixture.zig");
 const util = @import("../kld_capture_util.zig");
@@ -1186,7 +1187,7 @@ const Tiny = struct {
         const prompts = try std.fmt.allocPrint(arena, "{s}/prompts.jsonl", .{self.root});
 
         const kc = @import("hy4_kld_capture.zig");
-        self.cfg = try model.parseConfig(io, a, dir);
+        self.cfg = try model_parse.parseConfig(io, a, dir);
         errdefer self.cfg.deinit(a);
         self.opts = .{ .command = .capture, .model_dir = dir, .prompts = prompts, .tokens = 1, .no_template = true, .layer_major = true, .ssd_budget_bytes = 0 };
         var load = self.opts;

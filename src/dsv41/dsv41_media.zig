@@ -5,6 +5,8 @@ const arch_config = @import("../arch/config.zig");
 const chat = @import("../chat.zig");
 const log = @import("../log.zig");
 const model = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const arch_media = @import("../arch/media.zig");
 const dsv41_vision = @import("dsv41_vision.zig");
 
@@ -36,7 +38,7 @@ pub fn preproc(config: *const model.ModelConfig) chat.VisionPreproc {
     };
 }
 
-pub fn initTower(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model.Weights) !Tower {
+pub fn initTower(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights) !Tower {
     return Tower.init(allocator, config, weights);
 }
 
@@ -72,5 +74,5 @@ pub fn decodeImage(allocator: std.mem.Allocator, rgb: []const u8, src_h: u32, sr
 }
 
 pub fn testConfig() model.ModelConfig {
-    return model.parseConfigFromJson(std.testing.allocator, @import("dsv41_config.zig").release_config) catch unreachable;
+    return model_parse.parseConfigFromJson(std.testing.allocator, @import("dsv41_config.zig").release_config) catch unreachable;
 }

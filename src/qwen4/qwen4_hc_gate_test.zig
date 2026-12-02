@@ -2,7 +2,8 @@
 //! the (bits, group size) the fused kernels run it at, or none.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
-const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const trunk_mod = @import("../trunk.zig");
 const qwen4_hc = @import("qwen4_hc.zig");
 const Trunk = trunk_mod.Trunk;
@@ -35,11 +36,11 @@ test "qwen4 hyper-connection gate: the fused kernels' decision on every read of 
     try mlx.requireGpu();
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, a, model_dir);
+    var config = try model_parse.parseConfig(io, a, model_dir);
     defer if (config.ngram_table_path) |path| a.free(path);
-    var weights = try model_mod.loadWeights(io, a, model_dir);
+    var weights = try model_weights.loadWeights(io, a, model_dir);
     defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
     const q4 = &xfm.arch_state.qwen4;

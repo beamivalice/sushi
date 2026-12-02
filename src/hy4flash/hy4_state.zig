@@ -1,7 +1,7 @@
 //! What a Hy4-Flash model owns beyond the trunk shell (`Trunk.arch_state.hy4flash`, `arch/arch_state.zig`): its
 //! composed model and the pack's tensors the model reads, moved out of the loader's map so they live as long as it.
 const std = @import("std");
-const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const trunk = @import("../trunk.zig");
 const arch_state = @import("../arch/arch_state.zig");
 const hy4_model = @import("hy4_model.zig");
@@ -21,10 +21,10 @@ pub fn requestOf(ctx: *const trunk.ForwardCtx) ?*hy4_model.Request {
 
 pub const State = struct {
     model: ?*hy4_model.Model = null,
-    weights: ?*model_mod.Weights = null,
+    weights: ?*model_weights.Weights = null,
     /// The loader's map, which keeps the vision tower's tensors (`takeWeights`) for as long as the model: the plans
     /// record the encode over them (`hy4_encode_plan`).
-    loader_weights: ?*const model_mod.Weights = null,
+    loader_weights: ?*const model_weights.Weights = null,
     /// DFly2, when the load keeps it (`drafterOn`).
     drafter: ?hy4_dfly.Drafter = null,
     /// A DFly2 round's open verify: the state before the block and the block's ids (`hy4_drafter`).
@@ -87,9 +87,9 @@ pub const State = struct {
 
 /// Moves every entry of `from` but the vision tower's into a new map the caller owns. The tower stays in `from`, the
 /// map the shared loader builds its vision encoder from; `deinit` of `from` frees nothing the model reads.
-pub fn takeWeights(allocator: std.mem.Allocator, from: *model_mod.Weights, c: *const @import("hy4_config.zig").Config) !*model_mod.Weights {
-    const own = try allocator.create(model_mod.Weights);
-    own.* = model_mod.Weights.init(allocator);
+pub fn takeWeights(allocator: std.mem.Allocator, from: *model_weights.Weights, c: *const @import("hy4_config.zig").Config) !*model_weights.Weights {
+    const own = try allocator.create(model_weights.Weights);
+    own.* = model_weights.Weights.init(allocator);
     errdefer {
         own.deinit();
         allocator.destroy(own);
@@ -133,7 +133,7 @@ test "hy4 state: the model takes the load's tensors but the vision tower's, whic
     const mlx = @import("../mlx.zig");
     const a = testing.allocator;
     const cfg = try @import("hy4_config.zig").parseText(@import("hy4_config.zig").release_config);
-    var from = model_mod.Weights.init(a);
+    var from = model_weights.Weights.init(a);
     defer from.deinit();
     for ([_][]const u8{ "vit.embeddings.patch_embedding.weight", "model.embed_tokens.weight" }) |k| {
         try from.map.put(try a.dupe(u8, k), try mlx.newData(&[_]f32{1}, &.{1}, .float32));

@@ -6,7 +6,8 @@ const std = @import("std");
 const testing = std.testing;
 const mlx = @import("../mlx.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
-const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const hy4_config = @import("hy4_config.zig");
 const hy4_model = @import("hy4_model.zig");
 const hy4_dfly = @import("hy4_dfly.zig");
@@ -14,18 +15,18 @@ const hy4_held = @import("hy4_held.zig");
 const Arr = mlx.mlx_array;
 
 const Fixture = struct {
-    w: model_mod.Weights,
+    w: model_weights.Weights,
     config: hy4_config.Config,
 
     fn open(s: mlx.mlx_stream) !Fixture {
         hy4_held.releaseHeld();
         const dir = std.mem.span(std.c.getenv("HY4_BF16_TINY_STQ") orelse return error.SkipZigTest);
         const a = testing.allocator;
-        var f: Fixture = .{ .w = model_mod.Weights.init(a), .config = undefined };
+        var f: Fixture = .{ .w = model_weights.Weights.init(a), .config = undefined };
         errdefer f.w.deinit();
         const path = try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors", .{dir}, 0);
         defer a.free(path);
-        try model_mod.loadSafetensorsFile(a, &f.w, path.ptr, s, true);
+        try model_weights.loadSafetensorsFile(a, &f.w, path.ptr, s, true);
         const io = std.Io.Threaded.global_single_threaded.io();
         var d = try std.Io.Dir.openDirAbsolute(io, dir, .{});
         defer d.close(io);
@@ -91,12 +92,12 @@ test "hy4 dfly: a draft whose confidence rows cannot be read to the host leaves 
 }
 
 fn openStq(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream) !struct {
-    w: model_mod.Weights,
+    w: model_weights.Weights,
     config: hy4_config.Config,
     quant: @import("hy4_stq.zig").Quant,
 } {
     const hy4_stq = @import("hy4_stq.zig");
-    var w = model_mod.Weights.init(a);
+    var w = model_weights.Weights.init(a);
     errdefer w.deinit();
     for ([_][]const u8{
         "model-globals",
@@ -115,7 +116,7 @@ fn openStq(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream) !struct {
     }) |shard| {
         const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}.safetensors", .{ dir, shard }, 0);
         defer a.free(path);
-        try model_mod.loadSafetensorsFile(a, &w, path.ptr, s, true);
+        try model_weights.loadSafetensorsFile(a, &w, path.ptr, s, true);
     }
     const io = std.Io.Threaded.global_single_threaded.io();
     var d = try std.Io.Dir.openDirAbsolute(io, dir, .{});
@@ -385,7 +386,7 @@ test "hy4 dfly: a resident load keeps DFly2 by default where the pack ships it a
     const model_load_settings = @import("../model_load/settings.zig");
     const trunk_mod = @import("../trunk.zig");
     hy4_held.releaseHeld();
-    var cfg = try model_mod.parseConfig(io, a, dir);
+    var cfg = try model_parse.parseConfig(io, a, dir);
     defer cfg.deinit(a);
     cfg.expert_source_dir = try a.dupe(u8, dir);
     const mtp = model_load_settings.mtpChoiceFor(null, &cfg);
@@ -401,7 +402,7 @@ test "hy4 dfly: a resident load keeps DFly2 by default where the pack ships it a
     off_cfg.overrides.mtp = false;
     off_cfg.stream_mtp_head = (try model_load_settings.residentHead(model_load_settings.mtpChoiceFor(null, &off_cfg), ships)).kept;
     try testing.expect(!arch.drafterOn(&off_cfg));
-    var w = try model_mod.loadWeightsForConfig(io, a, dir, &load_cfg, false);
+    var w = try model_weights.loadWeightsForConfig(io, a, dir, &load_cfg, false);
     defer w.deinit();
     var xfm = try trunk_mod.Trunk.init(io, a, load_cfg, &w);
     defer xfm.deinit();
@@ -413,7 +414,7 @@ test "hy4 dfly: coolerPipelineScope distinguishes DFly2 on vs off (HY4_STQ_TINY)
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const arch = @import("arch.zig");
-    var cfg_off = try model_mod.parseConfig(io, a, dir);
+    var cfg_off = try model_parse.parseConfig(io, a, dir);
     defer cfg_off.deinit(a);
     cfg_off.expert_streaming = true;
     cfg_off.stream_mtp_head = false;

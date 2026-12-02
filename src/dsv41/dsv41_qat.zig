@@ -507,21 +507,21 @@ pub fn rotate(sc: *Scope, x: A, freqs: A, pos: A, rd: usize, inverse: bool) !A {
 // ── tests ────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
-const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 
 fn fixtureDir() ![]const u8 {
     const raw = std.c.getenv("DSV41_TINY") orelse return error.SkipZigTest;
     return std.mem.span(raw);
 }
 
-fn loadFixture(dir: []const u8, name: []const u8) !model.Weights {
+fn loadFixture(dir: []const u8, name: []const u8) !model_weights.Weights {
     const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/{s}", .{ dir, name }, 0);
     defer testing.allocator.free(path);
-    var w = model.Weights.init(testing.allocator);
+    var w = model_weights.Weights.init(testing.allocator);
     errdefer w.deinit();
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
-    try model.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
+    try model_weights.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
     return w;
 }
 

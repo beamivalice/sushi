@@ -32,6 +32,8 @@ pub const hy4_config = @import("hy4flash/hy4_config.zig");
 pub const hy4_census = @import("hy4flash/hy4_census.zig");
 pub const expert_io = @import("expert_io.zig");
 pub const model = @import("model.zig");
+pub const model_parse = @import("model_parse.zig");
+pub const model_weights = @import("model_weights.zig");
 const round_cost_mod = @import("round_cost.zig");
 const generate_mod = @import("generate.zig");
 const prefill_job = @import("prefill_job.zig");
@@ -491,7 +493,7 @@ fn runCli(init: std.process.Init) !void {
                 log.err("--config-overrides: expected a JSON object; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             }
-            model_mod.setConfigOverrides(args[i]);
+            model_parse.setConfigOverrides(args[i]);
             log.info("[args] config-overrides: {s}\n", .{args[i]});
         } else if (std.mem.eql(u8, args[i], "--timeout") and flag_value.follows(args, i)) {
             i += 1;
@@ -1139,7 +1141,7 @@ fn runCli(init: std.process.Init) !void {
         config_storage.deinit(allocator);
         allocator.destroy(config_storage);
     };
-    config_storage.* = model_mod.parseConfig(io, allocator, model_dir) catch |err| {
+    config_storage.* = model_parse.parseConfig(io, allocator, model_dir) catch |err| {
         log.err("cannot read the model at {s}: {s}{s}\n", .{ model_dir, cli_error.describe(err), if (err == error.FileNotFound) " (a model is a folder holding config.json)" else "" });
         std.process.exit(1);
     };
@@ -1355,7 +1357,7 @@ fn runCli(init: std.process.Init) !void {
         }
         load_settings.logIgnoredSettings(config);
         log.info("Loading weights...\n", .{});
-        var weights: model_mod.Weights = undefined;
+        var weights: model_weights.Weights = undefined;
         var xfm: trunk.Trunk = undefined;
         try load_weights.loadTrunkCore(io, allocator, .{
             .profile = .offline,
@@ -1657,7 +1659,7 @@ fn pinLaunchFlags(given: struct { ctx_size: u32, kv_quant: ?[]const u8, mtp: ?bo
     if (settings_resolve.launch.prefill_chunk_min) |n| locks.modelMut("prefill_chunk_min").pin("{d}", .{n});
     if (serve_default_max_tokens > 0) locks.modelMut("max_tokens").pin("{d}", .{serve_default_max_tokens});
     if (given.vision) |v| locks.modelMut("vision").pin("{s}", .{if (v) "on" else "off"});
-    if (model_mod.configOverridesSetRope()) locks.modelMut("yarn_factor").pin("--config-overrides", .{});
+    if (model_parse.configOverridesSetRope()) locks.modelMut("yarn_factor").pin("--config-overrides", .{});
     if (server_state.prefix_cache_disk_source != .default) {
         var size_buf: [32]u8 = undefined;
         locks.prefix_cache_disk_gb.pin("{s}", .{model_settings_mod.sizeText(&size_buf, server_state.prefix_cache_disk_bytes)});
@@ -1861,12 +1863,12 @@ test "a launch margin of 0 pins the saved setting instead of leaving it free" {
 test "launch flags: --config-overrides pins yarn_factor only when it names the RoPE or the window" {
     const saved = model_settings_mod.launch_locks;
     defer model_settings_mod.launch_locks = saved;
-    defer model_mod.setConfigOverrides(null);
+    defer model_parse.setConfigOverrides(null);
     model_settings_mod.launch_locks = .{};
-    model_mod.setConfigOverrides("{\"text_config\":{\"num_experts_per_tok\":4}}");
+    model_parse.setConfigOverrides("{\"text_config\":{\"num_experts_per_tok\":4}}");
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
     try std.testing.expect(!model_settings_mod.launch_locks.model("yarn_factor").?.set);
-    model_mod.setConfigOverrides("{\"text_config\":{\"rope_parameters\":{\"factor\":4}}}");
+    model_parse.setConfigOverrides("{\"text_config\":{\"rope_parameters\":{\"factor\":4}}}");
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
     try std.testing.expectEqualStrings("--config-overrides", model_settings_mod.launch_locks.model("yarn_factor").?.text());
 }

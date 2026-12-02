@@ -3,6 +3,8 @@
 //! (`arch.zig` `forward`), so a capture or compare at `--kv-quant 8` or `16` runs the width it names.
 const std = @import("std");
 const model = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const kld = @import("../kld.zig");
 const kv_quant = @import("../kv_quant.zig");
 const layer_major = @import("hy4_layer_major.zig");
@@ -66,7 +68,7 @@ pub fn accepts(config: *const model.ModelConfig, opts: kld.Options) !bool {
 /// the budget (the flag, else the setting, else serve's RAM default) buys windows a batch.
 pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out) !bool {
     if (opts.command != .capture or !opts.layer_major) return false;
-    var cfg = try model.parseConfig(io, a, opts.model_dir);
+    var cfg = try model_parse.parseConfig(io, a, opts.model_dir);
     defer cfg.deinit(a);
     if (!try accepts(&cfg, opts)) return false;
     const c = cfg.hy4flash orelse return error.Hy4ConfigMissing;
@@ -229,7 +231,7 @@ test "kld: the hy_v4_flash capture floor is the least budget the streamed load's
     const dir = std.mem.span(std.c.getenv("HY4_BF16_TINY") orelse return error.SkipZigTest);
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var cfg = try model.parseConfig(io, a, dir);
+    var cfg = try model_parse.parseConfig(io, a, dir);
     defer cfg.deinit(a);
     layerMajorLoad(&cfg);
     const floor = try captureFloor(io, a, &cfg, dir);
@@ -250,9 +252,9 @@ const Oracle = struct {
         defer a.free(path);
         const cpu = mlx.mlx_default_cpu_stream_new();
         defer _ = mlx.mlx_stream_free(cpu);
-        var w = model.Weights.init(a);
+        var w = model_weights.Weights.init(a);
         defer w.deinit();
-        try model.loadSafetensorsFile(a, &w, path.ptr, cpu, true);
+        try model_weights.loadSafetensorsFile(a, &w, path.ptr, cpu, true);
         var o: Oracle = .{ .ids = undefined, .logits = undefined, .vocab = 0 };
         const ids = try hostF32(a, w.get("ids") orelse return error.Hy4OracleIds, cpu);
         defer a.free(ids);

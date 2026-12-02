@@ -1296,7 +1296,7 @@ pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const 
 
     var meta = parseStubMeta(allocator, bytes, hasChatTemplate(io, allocator, dir));
     meta.has_mtp = mtp.dirAdvertisesMtp(io, allocator, dir);
-    if (@import("model.zig").parseConfigText(io, allocator, trimmed, bytes)) |parsed| {
+    if (@import("model_parse.zig").parseConfigText(io, allocator, trimmed, bytes)) |parsed| {
         var cfg = parsed;
         defer cfg.deinit(allocator);
         meta.context_cap = cfg.contextCap();
@@ -1309,7 +1309,7 @@ pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const 
         if (gr.interface.allocRemaining(allocator, .limited(1024 * 1024))) |gen_bytes| {
             defer allocator.free(gen_bytes);
             // A generation_config.json the load would refuse gives the listing no thinking default.
-            meta.enable_thinking = if (@import("model.zig").parseGenerationDefaultsFromJson(gen_bytes)) |gd| gd.enable_thinking else |_| null;
+            meta.enable_thinking = if (@import("model_parse.zig").parseGenerationDefaultsFromJson(gen_bytes)) |gd| gd.enable_thinking else |_| null;
         } else |_| {}
     } else |_| {}
     return meta;

@@ -3,6 +3,7 @@
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const model = @import("model.zig");
+const model_weights = @import("model_weights.zig");
 const expert_io = @import("expert_io.zig");
 const log = @import("log.zig");
 const load_clock = @import("load_clock.zig");
@@ -81,7 +82,7 @@ pub fn loadWhereFromCatalog(
     catalog: *const CheckpointCatalog,
     ctx: anytype,
     comptime keep: anytype,
-) !model.Weights {
+) !model_weights.Weights {
     return loadWhereFromCatalogWithTransient(tag, allocator, catalog, ctx, keep, null);
 }
 
@@ -95,7 +96,7 @@ pub fn loadWhereFromCatalogWithTransient(
     ctx: anytype,
     comptime keep: anytype,
     comptime transient_fn: anytype,
-) !model.Weights {
+) !model_weights.Weights {
     return loadWhereFromCatalogWithTransientSliced(tag, allocator, catalog, ctx, keep, transient_fn, {}, null);
 }
 
@@ -109,8 +110,8 @@ pub fn loadWhereFromCatalogWithTransientSliced(
     comptime transient_fn: anytype,
     slice_ctx: anytype,
     comptime slice_fn: anytype,
-) !model.Weights {
-    var weights = model.Weights.init(allocator);
+) !model_weights.Weights {
+    var weights = model_weights.Weights.init(allocator);
     errdefer weights.deinit();
 
     const Pending = struct {
@@ -119,8 +120,8 @@ pub fn loadWhereFromCatalogWithTransientSliced(
         outer: u64 = 1,
         run_bytes: u64 = 0,
         piece_bytes: u64 = 0,
-        slot: ?model.WeightArena.Slot = null,
-        region: ?*model.MappedRegion = null,
+        slot: ?model_weights.WeightArena.Slot = null,
+        region: ?*model_weights.MappedRegion = null,
         host: ?[]u8 = null,
     };
 
@@ -132,7 +133,7 @@ pub fn loadWhereFromCatalogWithTransientSliced(
     var pending: std.ArrayList(Pending) = .empty;
     defer {
         for (pending.items) |*p| {
-            if (p.region) |r| model.destroyRegion(r);
+            if (p.region) |r| model_weights.destroyRegion(r);
             if (p.host) |h| allocator.free(h);
         }
         pending.deinit(allocator);
@@ -189,8 +190,8 @@ pub fn loadWhereFromCatalogWithTransientSliced(
     }.lt);
 
     const own = mlx.engine.own_weights;
-    const floor = model.importFloor(own);
-    var arena = model.WeightArena.init(allocator);
+    const floor = model_weights.importFloor(own);
+    var arena = model_weights.WeightArena.init(allocator);
     defer arena.deinit();
 
     var total_bytes: u64 = 0;
@@ -198,10 +199,10 @@ pub fn loadWhereFromCatalogWithTransientSliced(
         const nbytes: usize = @intCast(p.entry.nbytes);
         if (nbytes == 0 or nbytes < floor) {
             p.host = try allocator.alloc(u8, @max(nbytes, 1));
-        } else if (own and model.WeightArena.packsSize(nbytes) and !isTransientEntry(transient_fn, &p.entry, ctx)) {
+        } else if (own and model_weights.WeightArena.packsSize(nbytes) and !isTransientEntry(transient_fn, &p.entry, ctx)) {
             p.slot = try arena.reserve(nbytes);
         } else {
-            p.region = try model.ownedRegion(nbytes);
+            p.region = try model_weights.ownedRegion(nbytes);
         }
         total_bytes += nbytes;
     }
@@ -250,10 +251,10 @@ pub fn loadWhereFromCatalogWithTransientSliced(
             try arena.wrapSlot(slot, nbytes, shape, p.entry.dtype)
         else if (p.region) |region| blk: {
             p.region = null;
-            break :blk try model.wrapFilledRegion(region, nbytes, shape, p.entry.dtype);
+            break :blk try model_weights.wrapFilledRegion(region, nbytes, shape, p.entry.dtype);
         } else blk: {
             const host = p.host.?;
-            break :blk try model.wrapSmallHostBytes(host, nbytes, shape, p.entry.dtype);
+            break :blk try model_weights.wrapSmallHostBytes(host, nbytes, shape, p.entry.dtype);
         };
         const value = read.array;
         var value_owned = true;
@@ -281,11 +282,11 @@ pub fn loadWhereFromCatalogWithTransientSliced(
 
 /// Every tensor of the shards at `dir_path` that `keep(key, ctx)` selects, logged under `tag`.
 /// Reuses the active `CheckpointCatalog` when available, otherwise opens a catalog once.
-pub fn loadWhere(comptime tag: []const u8, io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, ctx: anytype, comptime keep: anytype) !model.Weights {
+pub fn loadWhere(comptime tag: []const u8, io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, ctx: anytype, comptime keep: anytype) !model_weights.Weights {
     return loadWhereWithTransient(tag, io, allocator, dir_path, ctx, keep, null);
 }
 
-pub fn loadWhereWithTransient(comptime tag: []const u8, io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, ctx: anytype, comptime keep: anytype, comptime transient_fn: anytype) !model.Weights {
+pub fn loadWhereWithTransient(comptime tag: []const u8, io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, ctx: anytype, comptime keep: anytype, comptime transient_fn: anytype) !model_weights.Weights {
     if (CheckpointCatalog.currentFor(dir_path)) |cat| {
         return loadWhereFromCatalogWithTransient(tag, allocator, cat, ctx, keep, transient_fn);
     }
@@ -304,7 +305,7 @@ pub fn loadWhereWithTransientSliced(
     comptime transient_fn: anytype,
     slice_ctx: anytype,
     comptime slice_fn: anytype,
-) !model.Weights {
+) !model_weights.Weights {
     if (CheckpointCatalog.currentFor(dir_path)) |cat| {
         return loadWhereFromCatalogWithTransientSliced(tag, allocator, cat, ctx, keep, transient_fn, slice_ctx, slice_fn);
     }

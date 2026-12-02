@@ -5,6 +5,8 @@ const std = @import("std");
 const testing = std.testing;
 const mlx = @import("../mlx.zig");
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const fwd = @import("hy4_forward.zig");
 const hy4_config = @import("hy4_config.zig");
@@ -13,8 +15,8 @@ const Arr = mlx.mlx_array;
 const trace_bar = 1e-4;
 
 const Tiny = struct {
-    pack: model_mod.Weights,
-    oracle: model_mod.Weights,
+    pack: model_weights.Weights,
+    oracle: model_weights.Weights,
     config: hy4_config.Config,
     cpu: mlx.mlx_stream,
 
@@ -73,12 +75,12 @@ const Tiny = struct {
     }
 };
 
-fn load(dir: []const u8, name: []const u8, s: mlx.mlx_stream) !model_mod.Weights {
+fn load(dir: []const u8, name: []const u8, s: mlx.mlx_stream) !model_weights.Weights {
     const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/{s}", .{ dir, name }, 0);
     defer testing.allocator.free(path);
-    var w = model_mod.Weights.init(testing.allocator);
+    var w = model_weights.Weights.init(testing.allocator);
     errdefer w.deinit();
-    try model_mod.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
+    try model_weights.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
     return w;
 }
 
@@ -915,7 +917,7 @@ fn servedTiny(streamed: bool) !void {
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
     config.expert_streaming = streamed;
     // Engram's tables are read by row from the checkpoint on every load: the model reads them from here.
@@ -925,9 +927,9 @@ fn servedTiny(streamed: bool) !void {
         // 4 of 8 experts a layer: the 8 decode steps evict and refill.
         config.expert_cache_bytes = per * 4 * config.num_hidden_layers;
     }
-    var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
     defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
     try testing.expectEqual(!streamed, weights.get("model.layers.1.mlp.experts.gate_up_proj") != null);
     // No load holds Engram's table: it is read by row from the shard (the tiny's module sits at layer 1).
     try testing.expect(weights.get("model.layers.1.engram_layer.multi_head_embedding.embedding.weight") == null);
@@ -964,20 +966,20 @@ fn servedTiny(streamed: bool) !void {
 /// A streamed load of the tiny on Sushi Cooler with `slots` experts a layer in its cache.
 const StreamedTiny = struct {
     config: model_mod.ModelConfig,
-    weights: model_mod.Weights,
+    weights: model_weights.Weights,
     xfm: @import("../trunk.zig").Trunk,
 
     fn open(self: *StreamedTiny, dir: []const u8, slots: u64) !void {
         const a = testing.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
-        self.config = try model_mod.parseConfig(io, a, dir);
+        self.config = try model_parse.parseConfig(io, a, dir);
         errdefer self.config.deinit(a);
         self.config.expert_streaming = true;
         self.config.expert_source_dir = try a.dupe(u8, dir);
         self.config.expert_cache_bytes = (3 * @as(u64, self.config.moe_intermediate_size) * self.config.expert_hidden) * 2 * slots * self.config.num_hidden_layers;
-        self.weights = try model_mod.loadWeightsForConfig(io, a, dir, &self.config, false);
+        self.weights = try model_weights.loadWeightsForConfig(io, a, dir, &self.config, false);
         errdefer self.weights.deinit();
-        model_mod.resolveWeightPrefix(&self.config, &self.weights);
+        model_weights.resolveWeightPrefix(&self.config, &self.weights);
         self.xfm = try @import("../trunk.zig").Trunk.init(io, a, self.config, &self.weights);
     }
 
@@ -1614,7 +1616,7 @@ test "hy4 bill: a prefill that keeps its restore points at every chunk end leave
     defer t.close();
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, a, std.mem.span(std.c.getenv("HY4_BF16_TINY").?));
+    var config = try model_parse.parseConfig(io, a, std.mem.span(std.c.getenv("HY4_BF16_TINY").?));
     defer config.deinit(a);
     const served = ServedPoints.set();
     defer served.restore();
@@ -1906,7 +1908,7 @@ test "hy4 prefix: admission credits no Hy4 entry, whose newest points share buff
     const bills = @import("../bills.zig");
     const a = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
+    var config = try model_parse.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
     defer config.deinit(a);
     // An eviction frees less than an entry's bytes while the record stands, so none is credited: that is the premise
     // of billing an entry its whole points. Arming the evict-to-admit pass for Hy4 needs the sharing solved first.
@@ -2258,7 +2260,7 @@ test "hy4 model: a rollback to a mark taken with no hidden state clears last_hid
 test "hy4 bill: a load's preflight prices its explicit context on the room the weights leave" {
     const a = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfigText(io, a, "", hy4_config.release_config);
+    var config = try model_parse.parseConfigText(io, a, "", hy4_config.release_config);
     defer config.deinit(a);
     const Seen = struct {
         var budget: u64 = 0;
@@ -2371,7 +2373,7 @@ test "hy4 bill: a load whose chunk is fixed runs and prices exactly that chunk: 
     sr.launch = .{};
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfigText(io, a, "", hy4_config.release_config);
+    var config = try model_parse.parseConfigText(io, a, "", hy4_config.release_config);
     defer config.deinit(a);
     // Unfixed, the load keeps its per-request chooser (a load that took no chunk at load).
     try testing.expect(config.perRequestPrefillChunk());
@@ -2397,7 +2399,7 @@ test "hy4 bill: a load's fixed chunk is the width its admission bills at every p
     const prefill_plan = @import("../prefill_plan.zig");
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfigText(io, a, "", hy4_config.release_config);
+    var config = try model_parse.parseConfigText(io, a, "", hy4_config.release_config);
     defer config.deinit(a);
     config.static_prefill_chunk = 8192;
     config.pinned_prefill_chunk = 8192;

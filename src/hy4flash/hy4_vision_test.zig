@@ -4,7 +4,8 @@ const std = @import("std");
 const testing = std.testing;
 const mlx = @import("../mlx.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
-const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const hy4_config = @import("hy4_config.zig");
 const hy4_vision = @import("hy4_vision.zig");
 const fwd = @import("hy4_forward.zig");
@@ -15,8 +16,8 @@ const Arr = mlx.mlx_array;
 const tower_bar: f64 = 2e-5;
 
 const Fixture = struct {
-    pack: model_mod.Weights,
-    oracle: model_mod.Weights,
+    pack: model_weights.Weights,
+    oracle: model_weights.Weights,
     config: hy4_config.Config,
 
     fn open(s: mlx.mlx_stream) !Fixture {
@@ -52,13 +53,13 @@ const Fixture = struct {
     }
 };
 
-fn load(dir: []const u8, name: []const u8, s: mlx.mlx_stream) !model_mod.Weights {
+fn load(dir: []const u8, name: []const u8, s: mlx.mlx_stream) !model_weights.Weights {
     const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/{s}", .{ dir, name }, 0);
     defer testing.allocator.free(path);
     std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), path, .{}) catch return error.FileNotFound;
-    var w = model_mod.Weights.init(testing.allocator);
+    var w = model_weights.Weights.init(testing.allocator);
     errdefer w.deinit();
-    try model_mod.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
+    try model_weights.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
     return w;
 }
 
@@ -256,7 +257,7 @@ test "hy4 vision: an encode on Sushi Cooler holds no more than encodeHeldBytes b
     defer f.close();
     var p = try AffinePack.open(dir, es);
     defer p.close();
-    for ([_]struct { v: hy4_config.Vision, w: *model_mod.Weights }{
+    for ([_]struct { v: hy4_config.Vision, w: *model_weights.Weights }{
         .{ .v = f.config.vision orelse return error.Hy4VisionMissing, .w = &f.pack },
         .{ .v = p.config.vision.?, .w = &p.weights },
     }) |arm| {
@@ -317,7 +318,7 @@ test "hy4 media: a 70 x 45 image decodes to the patches and grid of transformers
         return e;
     };
     defer w.deinit();
-    var config = try model_mod.parseConfig(std.testing.io, a, dir);
+    var config = try model_parse.parseConfig(std.testing.io, a, dir);
     defer config.deinit(a);
     const rgb_arr = w.get("proc.rgb") orelse return error.MissingTensor;
     try mlx.check(mlx.mlx_array_eval(rgb_arr));
@@ -384,7 +385,7 @@ test "hy4 vision: after warmKernels an image prompt's prefill makes no pipeline 
 
 /// The tiny after `sushi convert vision-affine8` into `tmp`: its config and every shard's tensors.
 const AffinePack = struct {
-    weights: model_mod.Weights,
+    weights: model_weights.Weights,
     config: hy4_config.Config,
     dir: []u8,
 
@@ -404,12 +405,12 @@ const AffinePack = struct {
         const a = testing.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         errdefer a.free(dir);
-        var w = model_mod.Weights.init(a);
+        var w = model_weights.Weights.init(a);
         errdefer w.deinit();
         for ([_][]const u8{ "model.safetensors", "model-vision.safetensors" }) |name| {
             const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, name }, 0);
             defer a.free(path);
-            try model_mod.loadSafetensorsFile(a, &w, path.ptr, s, true);
+            try model_weights.loadSafetensorsFile(a, &w, path.ptr, s, true);
         }
         var d = try std.Io.Dir.openDirAbsolute(io, dir, .{});
         defer d.close(io);
@@ -425,7 +426,7 @@ const AffinePack = struct {
 };
 
 /// Replaces `name`'s array in `w` (the map keeps its key).
-fn replace(w: *model_mod.Weights, name: []const u8, value: Arr) void {
+fn replace(w: *model_weights.Weights, name: []const u8, value: Arr) void {
     const slot = w.map.getPtr(name).?;
     _ = mlx.mlx_array_free(slot.*);
     slot.* = value;
@@ -597,7 +598,7 @@ fn relRms(g: []const f32, r: []const f32) f64 {
 
 /// Each stored-affine matrix's relative weight error `‖W - Ŵ‖_F / ‖W‖_F`, its codes `Ŵ = q·s + b` against the BF16
 /// source `W`, in the tower's order: per block q, k, v, o, MLP up, MLP down, then the merger's two.
-fn weightErrors(a: std.mem.Allocator, o: *Ops, v: hy4_config.Vision, src: *const model_mod.Weights, pack: *const model_mod.Weights) ![]f64 {
+fn weightErrors(a: std.mem.Allocator, o: *Ops, v: hy4_config.Vision, src: *const model_weights.Weights, pack: *const model_weights.Weights) ![]f64 {
     var names = std.ArrayList([]const u8).empty;
     defer {
         for (names.items) |n| a.free(n);
@@ -660,11 +661,11 @@ test "hy4 vision: the tiny's pack after vision-affine8, loaded as served, keeps 
     var f = try Fixture.open(es);
     defer f.close();
     // The served load: the config, the weights the loader keeps with the tower asked for, the media slot's tower.
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
-    var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, true);
+    var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, true);
     defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
     const v = config.hy4flash.?.vision.?;
     try testing.expect(v.quant != null);
     // The bill's resident bytes are the bytes the load holds, the tower's codes and grids as stored.
@@ -774,10 +775,10 @@ fn promptLogits(a: std.mem.Allocator, o: *Ops, m: anytype, ids: []const u32, row
 
 /// One block of the release's tower (1,152 wide, 16 heads, a 4,304-wide MLP, 2 x 2 merge, 3,072 out), every value zero: the
 /// kernels an encode picks follow its shapes and dtypes. Matrices are affine codes where `v.quant` stores them so.
-fn releaseTower(w: *model_mod.Weights, v: hy4_config.Vision) !void {
+fn releaseTower(w: *model_weights.Weights, v: hy4_config.Vision) !void {
     const a = testing.allocator;
     const put = struct {
-        fn f(map: *model_mod.Weights, name: []const u8, shape: []const c_int, dtype: mlx.mlx_dtype) !void {
+        fn f(map: *model_weights.Weights, name: []const u8, shape: []const c_int, dtype: mlx.mlx_dtype) !void {
             var count: usize = 1;
             for (shape) |d| count *= @intCast(d);
             const bytes = try testing.allocator.alloc(u8, count * if (dtype == .uint32) @as(usize, 4) else 2);
@@ -848,7 +849,7 @@ fn towerAfterWarm(quantized: bool) !void {
     defer scope.end();
     var v: hy4_config.Vision = .{ .layers = 1, .hidden = 1152, .heads = 16, .inter = 4304, .patch = 16, .merge = 2, .out_hidden = 3072 };
     if (quantized) v.quant = .{ .bits = 8, .group = hy4_config.visionGroup(v.hidden).? };
-    var w = model_mod.Weights.init(a);
+    var w = model_weights.Weights.init(a);
     defer w.deinit();
     try releaseTower(&w, v);
     var tower = try hy4_vision.Tower.init(a, v, &w);
@@ -896,7 +897,7 @@ test "hy4 vision: Tower.forward on Cooler stream without outer enter keeps posit
     mlx.engine.enabled = true;
     const es = mlx.engine.stream();
     const v: hy4_config.Vision = .{ .layers = 1, .hidden = 64, .heads = 4, .inter = 128, .patch = 4, .merge = 2, .out_hidden = 64 };
-    var w = model_mod.Weights.init(a);
+    var w = model_weights.Weights.init(a);
     defer w.deinit();
     var patches: Arr = .{};
     defer if (patches.ctx != null) {

@@ -4,6 +4,7 @@ const fx = @import("request_media_fixtures_test.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const chat_mod = @import("chat.zig");
 const model_mod = @import("model.zig");
+const model_parse = @import("model_parse.zig");
 const vision_common = @import("vision_common.zig");
 const arch_media = @import("arch/media.zig");
 const log = @import("log.zig");
@@ -1661,7 +1662,7 @@ test "the largest-image encode bill covers any single image the tower's processo
 }
 
 test "the largest-image reserve covers the rows the runtime bills of any image Hy4 and DeepSeek admit" {
-    var hy4 = try model_mod.parseConfigText(std.Io.Threaded.global_single_threaded.io(), std.testing.allocator, "", @import("hy4flash/hy4_config.zig").release_config);
+    var hy4 = try model_parse.parseConfigText(std.Io.Threaded.global_single_threaded.io(), std.testing.allocator, "", @import("hy4flash/hy4_config.zig").release_config);
     defer hy4.deinit(std.testing.allocator);
     const dsv_full = arch_media.testConfig("deepseek_v41");
     const dsv: ?model_mod.ModelConfig = if (dsv_full) |f| .{ .model_type = "deepseek_v41", .dsv41 = f.dsv41 } else null;

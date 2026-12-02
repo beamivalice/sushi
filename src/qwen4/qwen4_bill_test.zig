@@ -43,6 +43,8 @@ const memoryContextAt = bills_mlx.memoryContextAt;
 const memoryRefusalMessage = bills.memoryRefusalMessage;
 const model_load_settings = @import("../model_load/settings.zig");
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const mtpHeadKvBytesPerToken = bills_policy.mtpHeadKvBytesPerToken;
 const mtp_plan = @import("../mtp_plan.zig");
 const oneSessionEntryBytes = bills_mlx.oneSessionEntryBytes;
@@ -143,7 +145,7 @@ test "diskBytesPerToken: the serialized geometry, whatever the QSA execution swi
     }
 
     // GLM: the latent rows (6,688 at kv8, 11,968 BF16) and the pooled index; DFlash2's window is fixed per entry.
-    var glm = try model_mod.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
+    var glm = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
     glm.dflash.loaded = false;
     const glm_points = (glm.ssmCheckpointBytes() + kv_disk_cache.POINT_GRID - 1) / kv_disk_cache.POINT_GRID;
     try t.expect(glm_points > 0);
@@ -2053,7 +2055,7 @@ test "a request bills SSM checkpoints only where its prefill takes them: no cach
 test "an arch without QSA bills its requests and transients free of the QSA kernel arms" {
     if (!archBuilt("qwen4") or !archBuilt("glm5")) return error.SkipZigTest;
     const t = std.testing;
-    var glm = try model_mod.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
+    var glm = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
     defer glm.deinit(t.allocator);
     glm.pinned_context = 262_144;
     glm.pinned_prefill_chunk = 2048;
@@ -2335,7 +2337,7 @@ test "a request refused by its bill names the bill, what is available and the la
 test "a rate-grouped Flash-Next prefill chunk bills every plane its widest layer's down projection combines" {
     if (!archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
-    var cfg = try model_mod.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
+    var cfg = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(t.allocator);
     cfg.expert_layout = .exl3_k4;
     var dense = cfg;
@@ -2400,7 +2402,7 @@ fn warmFits(config: *const model_mod.ModelConfig, bits: u64, chunk: u64, headroo
 }
 
 test "Flash-Next: the served warm's widest forward is its longest prompt's merged last chunk, which the warm floor prices" {
-    var config = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
+    var config = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer config.deinit(std.testing.allocator);
     @import("../cooler_side.zig").forTest(&config, true);
     config.expert_streaming = true;
@@ -2414,7 +2416,7 @@ test "Flash-Next: the served warm's widest forward is its longest prompt's merge
 
 test "Flash-Next: a streamed load the preflight and the fit admit leaves its served warm a prefill chunk" {
     const t = std.testing;
-    var config = try model_mod.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
+    var config = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer config.deinit(t.allocator);
     @import("../cooler_side.zig").forTest(&config, true);
     config.expert_streaming = true;
@@ -2449,7 +2451,7 @@ test "Flash-Next: a streamed load the preflight and the fit admit leaves its ser
 
 test "Flash-Next: a resident load the free-RAM preflight admits at its edge leaves its served warm a prefill chunk, MTP or not, under a declared floor or none" {
     const t = std.testing;
-    var config = try model_mod.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
+    var config = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer config.deinit(t.allocator);
     // An STQ pack: the format Sushi Cooler loads, whose load runs the served warm.
     config.expert_layout = .exl3_k4;
@@ -2668,7 +2670,7 @@ test "Flash-Next on Cooler: the --ctx-size a resident load refusal names loads, 
     defer launch_state.server_config.max_context_size = saved_ctx;
     var cfg = coolerFlashNext();
     cfg.pinned_context = 0;
-    try std.testing.expect(model_mod.usesSushiQuantMemoryBill(&cfg));
+    try std.testing.expect(model_weights.usesSushiQuantMemoryBill(&cfg));
     const GiB: u64 = 1 << 30;
     const MiB: u64 = 1 << 20;
     var named: u32 = 0;

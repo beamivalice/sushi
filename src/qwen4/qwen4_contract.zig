@@ -3,6 +3,7 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 const mtp_round = @import("../mtp_round.zig");
 const prefill_job = @import("../prefill_job.zig");
@@ -79,7 +80,7 @@ pub fn weightsOutsideRegions(xfm: *Trunk) !usize {
         defer _ = mlx.mlx_array_free(arr);
         try mlx.check(mlx.mlx_vector_array_get(&arr, all, i));
         try mlx.check(mlx.mlx_array_eval(arr));
-        if (!model_mod.ownsPointer(mlx.engine.storePointer(arr))) outside += 1;
+        if (!model_weights.ownsPointer(mlx.engine.storePointer(arr))) outside += 1;
     }
     return outside;
 }

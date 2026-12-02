@@ -32,11 +32,11 @@ const mlx = @import("mlx.zig");
 const safetensors = @import("safetensors.zig");
 const mlx_pages = @import("mlx_pages.zig");
 const log = @import("log.zig");
-const model_mod = @import("model.zig");
+const model_weights = @import("model_weights.zig");
 const trunk = @import("trunk.zig");
 const arch_drafter = @import("arch/drafter.zig");
 
-const Weights = model_mod.Weights;
+const Weights = model_weights.Weights;
 const Trunk = trunk.Trunk;
 const KVCache = trunk.KVCache;
 
@@ -903,7 +903,7 @@ pub fn loadDflashQuant(
     var cfg = try parseConfig(io, allocator, model_dir);
     errdefer cfg.deinit(allocator);
 
-    var weights = try model_mod.loadWeights(io, allocator, model_dir);
+    var weights = try model_weights.loadWeights(io, allocator, model_dir);
     defer weights.deinit();
 
     const hidden = cfg.hidden_size;

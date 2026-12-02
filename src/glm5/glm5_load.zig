@@ -10,6 +10,7 @@ const scheduler_mod = @import("../scheduler.zig");
 const trunk_mod = @import("../trunk.zig");
 const dflash_mod = @import("../dflash.zig");
 const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const model_load_streaming = @import("../model_load/streaming.zig");
 const arch_load = @import("../arch/load.zig");
 const tokenizer_mod = @import("../tokenizer.zig");
@@ -24,7 +25,7 @@ const rows_tick = @import("glm5_rows_tick.zig");
 const ModelConfig = model_mod.ModelConfig;
 const Trunk = trunk_mod.Trunk;
 
-pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !model_mod.Weights {
+pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !model_weights.Weights {
     return diagnostic.loadWeightsBoundedWithVision(io, allocator, model_dir, mlx.gpuStream(), config.expert_streaming, std.math.maxInt(u64), load_vision and config.glm5_vision);
 }
 

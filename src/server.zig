@@ -5,6 +5,7 @@ const generate_mod = @import("generate.zig");
 const chat_mod = @import("chat.zig");
 const decode_constraints = @import("decode_constraints.zig");
 const model_mod = @import("model.zig");
+const model_parse = @import("model_parse.zig");
 const log = @import("log.zig");
 const server_state = @import("server_state.zig");
 const http = @import("http.zig");
@@ -1883,7 +1884,7 @@ test "liveSessions copies the queue snapshot and stamps the effective context li
 }
 
 test "a streamed --vision load proves its largest image encode beside the budget, with the planned KV" {
-    var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
     if (!arch_media.claimed(&cfg)) return;
     cfg.expert_streaming = true;
     const kv = bills_mlx.expertStreamingPlannedKvBytes(&cfg);

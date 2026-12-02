@@ -17,6 +17,7 @@ const engram = @import("dsv41_engram.zig");
 const source = @import("dsv41_source.zig");
 const owned_mod = @import("../owned_weights.zig");
 const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const exl3 = @import("sushi_exl3");
 const expert_usage = @import("../expert_usage.zig");
 const store_mod = @import("dsv41_store.zig");
@@ -1307,7 +1308,7 @@ pub fn lkey(buf: *NameBuf, pfx: []const u8, id: usize, comptime tail: []const u8
     return key(buf, "{s}.{d}." ++ tail, .{ pfx, id });
 }
 
-pub fn getW(w: *const model_mod.Weights, name: []const u8) !A {
+pub fn getW(w: *const model_weights.Weights, name: []const u8) !A {
     return w.get(name) orelse {
         log.err("deepseek_v41: missing weight {s}\n", .{name});
         return error.MissingWeight;
@@ -1316,7 +1317,7 @@ pub fn getW(w: *const model_mod.Weights, name: []const u8) !A {
 
 /// `<base>.weight` as a `Lin`: the release's fp8 + 32x32 block scale becomes mxfp8, a dense one is
 /// cast to `dense` (null keeps its dtype).
-pub fn loadLin(lc: *LoadCtx, w: *model_mod.Weights, base: []const u8, dense: ?mlx.mlx_dtype) !Lin {
+pub fn loadLin(lc: *LoadCtx, w: *model_weights.Weights, base: []const u8, dense: ?mlx.mlx_dtype) !Lin {
     if (try loadStq(lc, w, base)) |q| return .{ .w = none, .stq = q };
     var b1: NameBuf = undefined;
     var b2: NameBuf = undefined;
@@ -1359,12 +1360,12 @@ pub fn loadLin(lc: *LoadCtx, w: *model_mod.Weights, base: []const u8, dense: ?ml
 }
 
 /// `name` kept in its stored dtype.
-pub fn loadStored(lc: *LoadCtx, w: *model_mod.Weights, name: []const u8) !A {
+pub fn loadStored(lc: *LoadCtx, w: *model_weights.Weights, name: []const u8) !A {
     return loadDense(lc, w, name, mlx.mlx_array_dtype(try getW(w, name)));
 }
 
 /// `embed.weight` dense, or MLX's affine triple with `embed.scales` and `embed.biases` (bits and group from the shapes).
-pub fn loadEmbed(lc: *LoadCtx, w: *model_mod.Weights) !Embed {
+pub fn loadEmbed(lc: *LoadCtx, w: *model_weights.Weights) !Embed {
     const scales = w.get("embed.scales") orelse return .{ .w = try loadDense(lc, w, "embed.weight", lc.act) };
     defer for ([_][]const u8{ "embed.weight", "embed.scales", "embed.biases" }) |n| source.drop(w, n);
     const wt = try getW(w, "embed.weight");
@@ -1389,7 +1390,7 @@ pub fn loadEmbed(lc: *LoadCtx, w: *model_mod.Weights) !Embed {
 
 /// `<base>.{trellis,suh,svh}` as a trellis bank under the pack's `trunk_quant`, or null when the pack stores `<base>`
 /// another way. A one-bank weight is stored `[in/16, out/16, n]` with `[in]` and `[out]` scales.
-pub fn loadStq(lc: *LoadCtx, w: *model_mod.Weights, base: []const u8) !?Stq {
+pub fn loadStq(lc: *LoadCtx, w: *model_weights.Weights, base: []const u8) !?Stq {
     var bt: NameBuf = undefined;
     var bu: NameBuf = undefined;
     var bv: NameBuf = undefined;
@@ -1425,13 +1426,13 @@ pub fn loadStq(lc: *LoadCtx, w: *model_mod.Weights, base: []const u8) !?Stq {
     } };
 }
 
-pub fn loadDense(lc: *LoadCtx, w: *model_mod.Weights, name: []const u8, dt: mlx.mlx_dtype) !A {
+pub fn loadDense(lc: *LoadCtx, w: *model_weights.Weights, name: []const u8, dt: mlx.mlx_dtype) !A {
     const x = try lc.ownCast(try getW(w, name), dt);
     source.drop(w, name);
     return x;
 }
 
-pub fn loadHc(lc: *LoadCtx, w: *model_mod.Weights, pfx: []const u8, id: usize, comptime which: []const u8) !Hc {
+pub fn loadHc(lc: *LoadCtx, w: *model_weights.Weights, pfx: []const u8, id: usize, comptime which: []const u8) !Hc {
     var b: NameBuf = undefined;
     const fn_w = try loadDense(lc, w, try lkey(&b, pfx, id, "hc_" ++ which ++ "_fn"), .float32);
     const scale = try loadDense(lc, w, try lkey(&b, pfx, id, "hc_" ++ which ++ "_scale"), .float32);
@@ -1440,7 +1441,7 @@ pub fn loadHc(lc: *LoadCtx, w: *model_mod.Weights, pfx: []const u8, id: usize, c
 }
 
 /// The stacked mxfp4 bank of one projection (`w1` gate, `w3` up, `w2` down) over every expert.
-pub fn loadBank(lc: *LoadCtx, w: *model_mod.Weights, pfx: []const u8, id: usize, comptime proj: []const u8, experts: usize, rows: usize, cols: usize) !Bank {
+pub fn loadBank(lc: *LoadCtx, w: *model_weights.Weights, pfx: []const u8, id: usize, comptime proj: []const u8, experts: usize, rows: usize, cols: usize) !Bank {
     var codes = try lc.gpa.alloc(A, experts);
     defer lc.gpa.free(codes);
     var scales = try lc.gpa.alloc(A, experts);
@@ -1505,7 +1506,7 @@ pub fn maskDropped(lc: *LoadCtx, bias: A, drop: *const expert_usage.Drop, layer:
 }
 
 /// Layer `li` of `m.layers` from `<pfx>.<id>.*`: backbone layer `id == li` under `layers`, or DSpark stage `id`.
-pub fn loadLayer(lc: *LoadCtx, w: *model_mod.Weights, pfx: []const u8, id: usize, li: usize) !Layer {
+pub fn loadLayer(lc: *LoadCtx, w: *model_weights.Weights, pfx: []const u8, id: usize, li: usize) !Layer {
     const c = lc.cfg;
     const act = lc.act;
     var b: NameBuf = undefined;
@@ -1654,7 +1655,7 @@ pub fn sharedApply(sc: *Scope, sh: exl3.linear.Shared, dec: exl3.format.Decode, 
 
 /// Loads and casts `name` to `dt` as a caller-owned temporary handle (not added to `m.owned`), dropping `name` from `w`.
 /// Never widens into a sushi-owned region (the temporary is only used to compute a derived tensor and then freed).
-pub fn tempCast(lc: *LoadCtx, w: *model_mod.Weights, name: []const u8, dt: mlx.mlx_dtype) !A {
+pub fn tempCast(lc: *LoadCtx, w: *model_weights.Weights, name: []const u8, dt: mlx.mlx_dtype) !A {
     const x = try getW(w, name);
     defer source.drop(w, name);
     if (mlx.mlx_array_dtype(x) == dt and (!lc.on_engine or mlx.engine.isOurs(x))) {
@@ -1669,7 +1670,7 @@ pub fn tempCast(lc: *LoadCtx, w: *model_mod.Weights, name: []const u8, dt: mlx.m
     return made;
 }
 
-pub fn initEngram(lc: *LoadCtx, w: *model_mod.Weights, dir_path: []const u8) !void {
+pub fn initEngram(lc: *LoadCtx, w: *model_weights.Weights, dir_path: []const u8) !void {
     const c = lc.cfg;
     const e = c.engram;
     const token_map = try engram.loadTokenMap(lc.gpa, dir_path, c.vocab, e.compressed_vocab);
@@ -1725,7 +1726,7 @@ pub fn closeEngram(e: *EngramLayer) void {
 
 /// DSpark stage `si`'s routed experts as trellis banks, `mtp.<si>.mlp.switch_mlp.<P>[.g<N>].{trellis,suh,svh}`, held as one
 /// ragged bank (router order is group order).
-pub fn loadStqExperts(lc: *LoadCtx, w: *model_mod.Weights, si: usize) !exl3.Ragged {
+pub fn loadStqExperts(lc: *LoadCtx, w: *model_weights.Weights, si: usize) !exl3.Ragged {
     const c = lc.cfg;
     var banks: [exl3.group_layout.max_groups]exl3.Bank = undefined;
     var names: [exl3.group_layout.max_groups * 9]NameBuf = undefined;
@@ -1757,7 +1758,7 @@ pub fn loadStqExperts(lc: *LoadCtx, w: *model_mod.Weights, si: usize) !exl3.Ragg
     }
     // A group's source is dropped once copied, so a stage's load peak is its storage plus one group.
     const drop_group = struct {
-        const Ctx = struct { w: *model_mod.Weights, names: []const NameBuf, lens: []const usize };
+        const Ctx = struct { w: *model_weights.Weights, names: []const NameBuf, lens: []const usize };
         fn run(raw: ?*anyopaque, g: usize) void {
             const ctx: *const Ctx = @ptrCast(@alignCast(raw.?));
             for (ctx.names[g * 9 ..][0..9], ctx.lens[g * 9 ..][0..9]) |*b, n| source.drop(ctx.w, b[0..n]);
@@ -1774,7 +1775,7 @@ pub fn loadStqExperts(lc: *LoadCtx, w: *model_mod.Weights, si: usize) !exl3.Ragg
     return rb;
 }
 
-pub fn initDspark(lc: *LoadCtx, w: *model_mod.Weights) !void {
+pub fn initDspark(lc: *LoadCtx, w: *model_weights.Weights) !void {
     const c = lc.cfg;
     if (c.dspark.block == 0) return error.Dsv41NoDspark;
     const stages = c.n_mtp;
@@ -1845,7 +1846,7 @@ pub fn logMemory(gpa: std.mem.Allocator, owned: []const A, dspark: ?*const Dspar
     }.of;
     const a = memoryAudit(gpa, owned, dspark) catch |e| return log.warn("[dsv41-mem] audit failed: {s}\n", .{@errorName(e)});
     log.info("[dsv41-mem] owned {d:.2} GB in {d} regions (built here: DSpark storage {d:.2}, f32 widenings {d:.2}, shared stacks {d:.2}), MLX-owned weights {d:.2} GB in {d} arrays ({d} of 1 MiB or more), in the engine's pool {d:.4} GB in {d} arrays, refused {d}\n", .{
-        gb(model_mod.owned_bytes.load(.monotonic)), model_mod.ownedRegionCount(), gb(built.ragged), gb(built.widened),                        gb(built.stacks),
+        gb(model_mod.owned_bytes.load(.monotonic)), model_weights.ownedRegionCount(), gb(built.ragged), gb(built.widened),                        gb(built.stacks),
         gb(a.mlx_bytes),                            a.mlx_arrays,                 a.mlx_large,      gb(a.pool_bytes),
         a.pool_arrays,                              model_mod.refused_imports.load(.monotonic),
     });

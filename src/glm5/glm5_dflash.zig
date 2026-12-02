@@ -396,7 +396,7 @@ test "GLM DFlash actual branch oracle and commit match independent serial states
     try mlx.requireGpu();
     const allocator = std.testing.allocator;
     const s = mlx.gpuStream();
-    var weights = @import("../model.zig").Weights.init(allocator);
+    var weights = @import("../model_weights.zig").Weights.init(allocator);
     defer weights.deinit();
     const cfg = try forward.completeFixture(&weights);
     var iter = weights.map.iterator();
@@ -578,7 +578,7 @@ test "GLM DFlash bounds proposal depth by budget and remaining context before ve
     try mlx.requireGpu();
     const allocator = std.testing.allocator;
     const s = mlx.gpuStream();
-    var weights = @import("../model.zig").Weights.init(allocator);
+    var weights = @import("../model_weights.zig").Weights.init(allocator);
     defer weights.deinit();
     const cfg = try forward.completeFixture(&weights);
     var iter = weights.map.iterator();

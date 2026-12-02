@@ -1,6 +1,7 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
-const model = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const load_cooler = @import("../model_load/cooler_lifecycle.zig");
 const load_streaming = @import("../model_load/streaming.zig");
 const load_weights = @import("../model_load/weights.zig");
@@ -469,7 +470,7 @@ fn withLoadedModel(run: *report.Run, comptime body: fn (*report.Run, *Trunk, *ds
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = run.pack.?;
     const opts = try parseOpts(run);
-    var cfg = try model.parseConfig(io, a, dir);
+    var cfg = try model_parse.parseConfig(io, a, dir);
     defer cfg.deinit(a);
     if (cfg.dsv41 == null or !cfg.dsv41.?.widthExactLayout()) return error.Dsv41RowsNotWidthExact;
     cfg.stream_mtp_head = cfg.dsv41.?.dspark.block > 0;
@@ -483,7 +484,7 @@ fn withLoadedModel(run: *report.Run, comptime body: fn (*report.Run, *Trunk, *ds
     if (!plan.cache.resident) return error.Dsv41RowsStreamed;
     streaming_budget.applyStreamingPlan(&cfg, plan, budget.bytes);
     cfg.expert_source_dir = try a.dupe(u8, dir);
-    var weights = try model.loadWeightsForConfig(io, a, dir, &cfg, false);
+    var weights = try model_weights.loadWeightsForConfig(io, a, dir, &cfg, false);
     defer weights.deinit();
     var xfm = try load_weights.initTrunk(io, a, &cfg, &weights);
     defer xfm.deinit();

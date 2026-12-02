@@ -16,6 +16,8 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const trunk_mod = @import("../trunk.zig");
 const mimo_forward = @import("mimo_forward.zig");
 const mimo2_state = @import("mimo2_state.zig");
@@ -27,7 +29,7 @@ const log = @import("../log.zig");
 const builtin = @import("builtin");
 
 const Trunk = trunk_mod.Trunk;
-const Weights = model_mod.Weights;
+const Weights = model_weights.Weights;
 const ModelConfig = model_mod.ModelConfig;
 
 pub const MAX_HEADS: usize = 3;
@@ -804,12 +806,12 @@ test "mimo mtp heads warm up every head on a throwaway state (MIMO_V2_MODEL)" {
     const s = mlx.gpuStream();
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = std.mem.span(model_dir);
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     defer if (config.ngram_table_path) |p| a.free(p);
-    var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
     defer weights.deinit();
     try mimo_forward.stackMimoFixtureExperts(&weights, config, s);
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
     var mtp_weights = try @import("mimo_source.zig").loadMtpWeights(io, a, dir);

@@ -15,7 +15,8 @@ const expert_stream_mod = @import("../expert_stream.zig");
 const expert_stream_fixtures = @import("../expert_stream_fixtures_test.zig");
 const expert_quant_mod = @import("../expert_quant.zig");
 const imatrix_capture = @import("../imatrix.zig");
-const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const arch_registry = @import("../arch/registry.zig");
 const test_support = @import("../test_support.zig");
 
@@ -1876,11 +1877,11 @@ test "verify MoE rows preserve every value with fewer graph operations" {
     const allocator = testing.allocator;
     const stream = mlx.gpuStream();
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, allocator, std.mem.span(path));
+    var config = try model_parse.parseConfig(io, allocator, std.mem.span(path));
     defer if (config.ngram_table_path) |name| allocator.free(name);
-    var weights = try model_mod.loadWeights(io, allocator, std.mem.span(path));
+    var weights = try model_weights.loadWeights(io, allocator, std.mem.span(path));
     defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
     var xfm = try Trunk.init(io, allocator, config, &weights);
     defer xfm.deinit();
     try testing.expect(xfm.arch_state.qwen4.model != null);

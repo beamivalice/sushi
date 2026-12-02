@@ -4,6 +4,8 @@ const std = @import("std");
 const testing = std.testing;
 const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const common = @import("../vision_common.zig");
 const arch_media = @import("../arch/media.zig");
 const request_media = @import("../request_media.zig");
@@ -18,10 +20,10 @@ const dsv41_encode_plan = @import("dsv41_encode_plan.zig");
 
 const test_dim: u32 = 128;
 
-fn makeWeights(v: cfg_mod.Vision, dim: u32) !model.Weights {
+fn makeWeights(v: cfg_mod.Vision, dim: u32) !model_weights.Weights {
     const d: c_int = @intCast(v.hidden);
     const inter: c_int = @intCast(v.inter);
-    var w = model.Weights.init(testing.allocator);
+    var w = model_weights.Weights.init(testing.allocator);
     errdefer w.deinit();
     var buf: [96]u8 = undefined;
     var seed: u64 = 1;
@@ -297,7 +299,7 @@ test "dsv41 encode plan: mid-encode failure releases wide-arena tail lease clean
 
 test "dsv41 media bill: Cooler returns Media + host input bytes while --ds41-mlx-engine keeps null and skips past-plan refusal" {
     const a = testing.allocator;
-    var cfg = try model.parseConfigFromJson(a, cfg_mod.release_config);
+    var cfg = try model_parse.parseConfigFromJson(a, cfg_mod.release_config);
     defer cfg.deinit(a);
 
     const rows: usize = 400;

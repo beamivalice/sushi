@@ -71,7 +71,7 @@ pub fn adoptLayout(config: *Config) void {
     if (mimo_config.usesSourceTrunk(config)) config.attn_fused_qkv = false;
 }
 
-pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model.zig").ResidentSplit {
+pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model_weights.zig").ResidentSplit {
     if (!mimo_config.usesSourceTrunk(config)) return null;
     var streamed = config.*;
     streamed.expert_streaming = true;
@@ -147,7 +147,7 @@ test "a model stamped as mimo2 is dispatched to mimo2" {
 }
 
 test "a MiMo config leaves the QSA budget zero, so the QSA arming is qwen4's alone" {
-    var config = try @import("../model.zig").parseConfigFromJson(std.testing.allocator, chat.fixtures.config);
+    var config = try @import("../model_parse.zig").parseConfigFromJson(std.testing.allocator, chat.fixtures.config);
     defer config.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u32, 0), config.indexer_budget);
 }

@@ -3,6 +3,8 @@
 const std = @import("std");
 const test_note = @import("test_note.zig");
 const model_mod = @import("model.zig");
+const model_parse = @import("model_parse.zig");
+const model_weights = @import("model_weights.zig");
 const ModelConfig = model_mod.ModelConfig;
 const model_settings = @import("model_settings.zig");
 const settings_resolve = @import("settings_resolve.zig");
@@ -483,7 +485,7 @@ pub fn requireBudgetSource(choice: SsdBudgetChoice, tier: ?RamTier) error{Expert
 pub const StreamingPlan = struct {
     layout: expert_plan.quant.Layout,
     /// `vision` is the tower only when the load keeps it.
-    split: model_mod.ResidentSplit,
+    split: model_weights.ResidentSplit,
     resolved: ExpertCacheResolution,
     cache: expert_plan.CachePlan,
     vision: VisionCost,
@@ -503,7 +505,7 @@ pub const VisionCost = struct {
 /// Disk-inspected streaming metadata of a pack, built once so any number of budget candidates can be evaluated in memory.
 pub const StreamingPack = struct {
     streamed: ModelConfig,
-    split: model_mod.ResidentSplit,
+    split: model_weights.ResidentSplit,
     per_expert: u64,
 };
 
@@ -513,7 +515,7 @@ pub const StreamingPack = struct {
 /// arithmetic with zero syscalls and zero allocations.
 pub const StreamingGeometry = struct {
     layout: expert_plan.quant.Layout,
-    raw_split: model_mod.ResidentSplit,
+    raw_split: model_weights.ResidentSplit,
     bill: expert_plan.ExpertBill,
 };
 
@@ -914,7 +916,7 @@ pub fn memoryBudgetVisionRefusal(buf: []u8, asked_tenths: u32, tower_bytes: u64,
 
 /// PURE: the expert cache with the pack's tower (`split.vision`) kept or left off, and what
 /// keeping it costs. Asked for on a budget that cannot hold it, it is refused by name.
-pub fn resolveStreamedVision(budget_bytes: u64, config: *const ModelConfig, split: model_mod.ResidentSplit, per_expert: u64, want: bool) !struct { resolved: ExpertCacheResolution, cost: VisionCost } {
+pub fn resolveStreamedVision(budget_bytes: u64, config: *const ModelConfig, split: model_weights.ResidentSplit, per_expert: u64, want: bool) !struct { resolved: ExpertCacheResolution, cost: VisionCost } {
     var text = split;
     text.vision = 0;
     const without = try resolveExpertCache(budget_bytes, config, text, config.stream_mtp_head, per_expert);
@@ -1052,7 +1054,7 @@ pub const ExpertCacheResolution = struct {
 pub fn resolveExpertCache(
     budget_bytes: u64,
     config: *const model_mod.ModelConfig,
-    split: model_mod.ResidentSplit,
+    split: model_weights.ResidentSplit,
     mtp_resident: bool,
     per_expert: u64,
 ) !ExpertCacheResolution {
@@ -1297,7 +1299,7 @@ test "resolveStreamedColdLoadGate: total_memory keeps ev.breakdown.total_need_by
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/model-configs/qwen4_exp.json") });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-    var cfg = try model_mod.parseConfig(io, a, root);
+    var cfg = try model_parse.parseConfig(io, a, root);
     defer cfg.deinit(a);
     cfg.expert_quant_codebook = .spec1;
     @import("cooler_side.zig").forTest(&cfg, true);
@@ -1348,7 +1350,7 @@ test "the expert cache resolves from --ssd-budget-gb" {
     cfg.num_experts_per_tok = 10;
     cfg.hidden_size = 2560;
     cfg.moe_intermediate_size = 640;
-    const split = model_mod.ResidentSplit{ .trunk = 9_900_000_000, .mtp = 5_200_000_000 };
+    const split = model_weights.ResidentSplit{ .trunk = 9_900_000_000, .mtp = 5_200_000_000 };
     const GiB: u64 = 1 << 30;
     const fused: u64 = 9_830_400;
 
@@ -1385,7 +1387,7 @@ test "streamed vision: the tower comes out of the ssd budget only when asked, re
         .qv_temporal_patch = 2,
         .qv_merge = 2,
     };
-    const split = model_mod.ResidentSplit{ .trunk = 9_900_000_000, .mtp = 0, .vision = 897_862_112 };
+    const split = model_weights.ResidentSplit{ .trunk = 9_900_000_000, .mtp = 0, .vision = 897_862_112 };
     const GiB: u64 = 1 << 30;
     const fused: u64 = 9_830_400;
     const encode = arch_media.largestImageEncodeBytes(&cfg);
@@ -1746,7 +1748,7 @@ test "the ssd budget falls back to the per-model setting, and a non-streaming mo
     cfg.num_experts_per_tok = 10;
     cfg.hidden_size = 2560;
     cfg.moe_intermediate_size = 640;
-    const split = model_mod.ResidentSplit{ .trunk = 9_900_000_000, .mtp = 5_200_000_000 };
+    const split = model_weights.ResidentSplit{ .trunk = 9_900_000_000, .mtp = 5_200_000_000 };
     const via_setting = try resolveExpertCache(resolveSsdBudget(0, 60, true).bytes, &cfg, split, false, 9_830_400);
     try t.expectEqual(@as(u16, 103), via_setting.ledger.?.slots_per_layer);
 }
@@ -1813,7 +1815,7 @@ fn syntheticQwenPack(io: std.Io, allocator: std.mem.Allocator, on_cooler: bool, 
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/model-configs/qwen4_exp.json") });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-    var cfg = try model_mod.parseConfig(io, allocator, root);
+    var cfg = try model_parse.parseConfig(io, allocator, root);
     cfg.expert_layout = .exl3_k4;
     cfg.expert_quant_codebook = .spec1;
     @import("cooler_side.zig").forTest(&cfg, on_cooler);

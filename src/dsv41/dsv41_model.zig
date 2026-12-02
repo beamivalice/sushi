@@ -19,7 +19,7 @@ const qat_mod = @import("dsv41_qat.zig");
 const kernels = @import("dsv41_kernels.zig");
 const engram = @import("dsv41_engram.zig");
 const owned_mod = @import("../owned_weights.zig");
-const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const exl3 = @import("sushi_exl3");
 const expert_usage = @import("../expert_usage.zig");
 const transient_peak = @import("../transient_peak.zig");
@@ -821,7 +821,7 @@ pub const Model = struct {
 
 /// Builds the model from `weights` (the resident tensors, `source.loadResident`); `dir_path` holds the
 /// Engram tables. The weight map is emptied of every tensor the model takes.
-pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_mod.Weights, dir_path: []const u8, s: S, opts: Opts) !*Model {
+pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights, dir_path: []const u8, s: S, opts: Opts) !*Model {
     const m = try gpa.create(Model);
     m.* = .{
         .gpa = gpa,

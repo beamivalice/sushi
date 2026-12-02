@@ -808,7 +808,7 @@ calls `newLibraryWithSource` at runtime and never falls back to `mlx.metallib`:
   (M1–M4) load cleanly. Any kernel or specialization missing from the catalog is refused by name (`error.MetalCompile`,
   surfaced via `metal.lastError()`). See [function-constant design rules](engine-kernels.md#function-constant-design)
   for unrolling, SROA, bounds guards, and occupancy checks.
-- **Completeness by construction.** `stock metallib` in `src/tensor/stock.zig` walks `metallib_spec.visitOps` and
+- **Completeness by construction.** `stock metallib` in `src/tensor/stock_test.zig` walks `metallib_spec.visitOps` and
   `metallib_catalog.visitAll` (the exact same tables `gen-metallib` emits from) and verifies every function resolves in
   `sushi.metallib` plus named refusal of unknown custom kernels.
 - **Parallel build and codegen gating.** `zig build` builds `sushi` and `sushi.metallib` concurrently.

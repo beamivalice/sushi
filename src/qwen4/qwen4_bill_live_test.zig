@@ -8,6 +8,7 @@ const bills_refusal = @import("../bills_refusal.zig");
 const fixtures = @import("../bills_fixtures_test.zig");
 const launch_state = @import("../server_state.zig");
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
 const model_load_settings = @import("../model_load/settings.zig");
 const model_load_streaming = @import("../model_load/streaming.zig");
 const streaming_budget = @import("../streaming_budget.zig");
@@ -454,7 +455,7 @@ test "Flash-Next streamed: a request refused at admission for its max_tokens nam
     const saved_mtp = launch_state.configured_mtp;
     defer launch_state.configured_mtp = saved_mtp;
     launch_state.configured_mtp = null;
-    var config = try model_mod.parseConfig(t.io, a, dir);
+    var config = try model_parse.parseConfig(t.io, a, dir);
     defer config.deinit(a);
     model_load_settings.applyModelSettings(&config, .{});
     launch_state.server_config.max_context_size = config.contextCap();
@@ -517,7 +518,7 @@ test "Flash-Next resident: the ssd budget a refused resident load offers loads i
     const t = std.testing;
     const a = t.allocator;
     const dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
-    var config = try model_mod.parseConfig(t.io, a, dir);
+    var config = try model_parse.parseConfig(t.io, a, dir);
     defer config.deinit(a);
     model_load_settings.applyModelSettings(&config, .{});
     try t.expect(!config.expert_streaming and config.supportsExpertStreaming());
@@ -535,7 +536,7 @@ test "Flash-Next streamed: the ssd budget a refused budget names is admitted und
     const t = std.testing;
     const a = t.allocator;
     const dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
-    var config = try model_mod.parseConfig(t.io, a, dir);
+    var config = try model_parse.parseConfig(t.io, a, dir);
     defer config.deinit(a);
     model_load_settings.applyModelSettings(&config, .{});
     const gib: u64 = 1 << 30;
@@ -558,7 +559,7 @@ test "Flash-Next streamed: an ssd budget refusal for a pack with no smaller publ
     const t = std.testing;
     const a = t.allocator;
     const dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
-    var config = try model_mod.parseConfig(t.io, a, dir);
+    var config = try model_parse.parseConfig(t.io, a, dir);
     defer config.deinit(a);
     model_load_settings.applyModelSettings(&config, .{});
     var buf: [512]u8 = undefined;
@@ -573,7 +574,7 @@ test "Flash-Next streamed: the ssd budget a fit refusal names passes the preflig
     const t = std.testing;
     const a = t.allocator;
     const dir = std.mem.span(std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest);
-    var config = try model_mod.parseConfig(t.io, a, dir);
+    var config = try model_parse.parseConfig(t.io, a, dir);
     defer config.deinit(a);
     model_load_settings.applyModelSettings(&config, .{});
     const gib: u64 = 1 << 30;
@@ -600,7 +601,7 @@ test "Flash-Next: the ssd budget a resident or streamed preflight refusal names 
     const t = std.testing;
     const a = t.allocator;
     const dir = std.mem.span(std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest);
-    var config = try model_mod.parseConfig(t.io, a, dir);
+    var config = try model_parse.parseConfig(t.io, a, dir);
     defer config.deinit(a);
     model_load_settings.applyModelSettings(&config, .{});
     try t.expect(config.supportsExpertStreaming());
@@ -636,7 +637,7 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
     // An M1 has no NAX, so its select is the composed one, whatever arm this process's forwards have tried.
     const composed = qsaScoreFusedOffGuard();
     defer composed.deinit();
-    var config = try model_mod.parseConfig(t.io, a, dir);
+    var config = try model_parse.parseConfig(t.io, a, dir);
     defer config.deinit(a);
     model_load_settings.applyModelSettings(&config, .{});
     // The recipe's M1 runs no fused QSA score kernel, so its history bills the score bank; left to the process, the

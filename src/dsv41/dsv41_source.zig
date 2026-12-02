@@ -5,6 +5,7 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const expert_io = @import("../expert_io.zig");
 const vision = @import("dsv41_vision.zig");
 const exl3 = @import("sushi_exl3");
@@ -128,7 +129,7 @@ fn transientResident(entry: *const catalog_mod.TensorEntry, ctx: LoadCtx) bool {
 }
 
 /// Every tensor of `catalog` that `keeps`, by its release name.
-pub fn loadResidentFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, parts: Parts) !model.Weights {
+pub fn loadResidentFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, parts: Parts) !model_weights.Weights {
     var pooled: std.ArrayList(u8) = .empty;
     defer pooled.deinit(allocator);
     _ = try collectPooledPrefixes(allocator, catalog, &pooled);
@@ -143,7 +144,7 @@ pub fn loadResidentFromCatalog(allocator: std.mem.Allocator, catalog: *const Che
 }
 
 /// Every tensor of the checkpoint at `dir_path` that `keeps`, by its release name.
-pub fn loadResident(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, parts: Parts) !model.Weights {
+pub fn loadResident(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, parts: Parts) !model_weights.Weights {
     if (CheckpointCatalog.currentFor(dir_path)) |cat| {
         return loadResidentFromCatalog(allocator, cat, parts);
     }
@@ -153,7 +154,7 @@ pub fn loadResident(io: std.Io, allocator: std.mem.Allocator, dir_path: []const 
 }
 
 /// `loadResident` with optional on-the-fly load-time TP slicing for an unsplit pack.
-pub fn loadResidentSliced(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, parts: Parts, plan: ?slice_plan.SlicePlan) !model.Weights {
+pub fn loadResidentSliced(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, parts: Parts, plan: ?slice_plan.SlicePlan) !model_weights.Weights {
     const pl = plan orelse return loadResident(io, allocator, dir_path, parts);
     var pooled: std.ArrayList(u8) = .empty;
     defer pooled.deinit(allocator);
@@ -185,14 +186,14 @@ pub fn loadResidentSliced(io: std.Io, allocator: std.mem.Allocator, dir_path: []
     );
 }
 
-fn sliceForPlan(key: []const u8, shape: []const u64, p: slice_plan.SlicePlan) !?model.TensorSlice {
+fn sliceForPlan(key: []const u8, shape: []const u64, p: slice_plan.SlicePlan) !?weights_where.TensorSlice {
     const s = (try p.sliceFor(key)) orelse return null;
     try slice_plan.validateGrain(key, shape, s.axis, s.grains);
     return .{ .axis = s.axis, .lo = s.lo, .hi = s.hi, .grains = s.grains };
 }
 
 /// Only the vision tower, aligner and span delimiters of the checkpoint at `dir_path`.
-pub fn loadTower(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8) !model.Weights {
+pub fn loadTower(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8) !model_weights.Weights {
     return weights_where.loadWhereWithTransient("dsv41", io, allocator, dir_path, {}, struct {
         fn f(key: []const u8, _: void) bool {
             return isTowerKey(key);
@@ -245,12 +246,12 @@ pub fn dsparkBytes(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u
 const Section = enum { trunk, stages, vision };
 
 /// Computes `(trunk, mtp, vision)` resident bytes purely in memory from `catalog` (zero syscalls).
-pub fn streamedSplitFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, want_stages: bool, want_vision: bool, keep_bf16: bool, engine: bool) !model.ResidentSplit {
+pub fn streamedSplitFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, want_stages: bool, want_vision: bool, keep_bf16: bool, engine: bool) !model_weights.ResidentSplit {
     return streamedSplitFromCatalogWithPlan(allocator, catalog, want_stages, want_vision, keep_bf16, engine, null);
 }
 
-pub fn streamedSplitFromCatalogWithPlan(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, want_stages: bool, want_vision: bool, keep_bf16: bool, engine: bool, tp_plan: ?slice_plan.SlicePlan) !model.ResidentSplit {
-    const floor = model.importFloor(engine);
+pub fn streamedSplitFromCatalogWithPlan(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, want_stages: bool, want_vision: bool, keep_bf16: bool, engine: bool, tp_plan: ?slice_plan.SlicePlan) !model_weights.ResidentSplit {
+    const floor = model_weights.importFloor(engine);
 
     var pooled: std.ArrayList(u8) = .empty;
     defer pooled.deinit(allocator);
@@ -302,7 +303,7 @@ pub fn streamedSplitFromCatalogWithPlan(allocator: std.mem.Allocator, catalog: *
                 // 256B-aligned `WeightArena` slabs; transient tensors (`widenF32`/`repeatRows`/`engram` inputs)
                 // land in dedicated regions that unmap on drop, leaving only their built storage.
                 const transient = isTransientEntry(entry, pooled.items);
-                if (!transient and stored > 0 and stored < model.WeightArena.large_threshold) {
+                if (!transient and stored > 0 and stored < model_weights.WeightArena.large_threshold) {
                     try trunk_slab_entries.append(allocator, .{
                         .shard_idx = si,
                         .file_offset = entry.file_offset,
@@ -335,7 +336,7 @@ pub fn streamedSplitFromCatalogWithPlan(allocator: std.mem.Allocator, catalog: *
         var sizes = try allocator.alloc(u64, trunk_slab_entries.items.len);
         defer allocator.free(sizes);
         for (trunk_slab_entries.items, 0..) |e, i| sizes[i] = e.nbytes;
-        totals[@intFromEnum(Section.trunk)] +|= model.WeightArena.plannedMappedBytes(sizes);
+        totals[@intFromEnum(Section.trunk)] +|= model_weights.WeightArena.plannedMappedBytes(sizes);
     }
     for (0..3) |si_idx| {
         for (ragged[si_idx]) |b| totals[si_idx] +|= if (b > 0) expert_io.pageRoundUp(b) else 0;
@@ -349,11 +350,11 @@ pub fn streamedSplitFromCatalogWithPlan(allocator: std.mem.Allocator, catalog: *
 }
 
 /// Computes `(trunk, mtp, vision)` resident bytes in a single pass over all shard headers (reusing active catalog when present).
-pub fn streamedSplit(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, want_stages: bool, want_vision: bool, keep_bf16: bool, engine: bool) !model.ResidentSplit {
+pub fn streamedSplit(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, want_stages: bool, want_vision: bool, keep_bf16: bool, engine: bool) !model_weights.ResidentSplit {
     return streamedSplitWithPlan(io, allocator, dir_path, want_stages, want_vision, keep_bf16, engine, null);
 }
 
-pub fn streamedSplitWithPlan(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, want_stages: bool, want_vision: bool, keep_bf16: bool, engine: bool, tp_plan: ?slice_plan.SlicePlan) !model.ResidentSplit {
+pub fn streamedSplitWithPlan(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, want_stages: bool, want_vision: bool, keep_bf16: bool, engine: bool, tp_plan: ?slice_plan.SlicePlan) !model_weights.ResidentSplit {
     if (CheckpointCatalog.currentFor(dir_path)) |cat| {
         return streamedSplitFromCatalogWithPlan(allocator, cat, want_stages, want_vision, keep_bf16, engine, tp_plan);
     }
@@ -450,7 +451,7 @@ fn widening(key: []const u8) u64 {
 }
 
 /// Removes `name` from the map and frees its handle (an array views of it keep their buffer).
-pub fn drop(w: *model.Weights, name: []const u8) void {
+pub fn drop(w: *model_weights.Weights, name: []const u8) void {
     if (w.map.fetchRemove(name)) |kv| {
         _ = mlx.mlx_array_free(kv.value);
         w.allocator.free(kv.key);
@@ -716,7 +717,7 @@ test "dsv41 source: Cooler load keeps transient vision/engram/rebuilt tensors ou
     const root = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
 
     const owned0 = model.owned_bytes.load(.monotonic);
-    const regions0 = model.ownedRegionCount();
+    const regions0 = model_weights.ownedRegionCount();
     var w = try loadResident(testing.io, testing.allocator, root, .{ .dspark = true, .vision = true });
     defer {
         w.deinit();
@@ -731,8 +732,8 @@ test "dsv41 source: Cooler load keeps transient vision/engram/rebuilt tensors ou
     drop(&w, "vision.blocks.0.attn.wqkv.weight");
     mlx.engine.close();
 
-    const permanent_slab = model.WeightArena.plannedMappedBytes(&.{ 8192, 128 });
-    try testing.expectEqual(regions0 + 1, model.ownedRegionCount());
+    const permanent_slab = model_weights.WeightArena.plannedMappedBytes(&.{ 8192, 128 });
+    try testing.expectEqual(regions0 + 1, model_weights.ownedRegionCount());
     try testing.expectEqual(owned0 + permanent_slab, model.owned_bytes.load(.monotonic));
 
     // Cooler trunk bill = permanent slab + widened head.weight (page-rounded) + engram.qk (f32 in pool).

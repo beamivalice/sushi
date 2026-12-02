@@ -19,6 +19,8 @@ pub const hy4_config = @import("hy4flash/hy4_config.zig");
 pub const hy4_census = @import("hy4flash/hy4_census.zig");
 pub const expert_io = @import("expert_io.zig");
 pub const model = @import("model.zig");
+pub const model_parse = @import("model_parse.zig");
+pub const model_weights = @import("model_weights.zig");
 
 comptime {
     _ = @import("test_rest.zig");

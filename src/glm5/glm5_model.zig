@@ -3,6 +3,7 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const safetensors = @import("../safetensors.zig");
 const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const primitive = @import("glm5_next.zig");
 const Arr = mlx.mlx_array;
 const fp8_block = @import("../fp8_block.zig");
@@ -98,7 +99,7 @@ pub const Linear = struct {
         return value;
     }
 
-    pub fn load(weights: *const model.Weights, base: []const u8, input: u32) !Linear {
+    pub fn load(weights: *const model_weights.Weights, base: []const u8, input: u32) !Linear {
         var buf: [256]u8 = undefined;
         const w = weights.get(try std.fmt.bufPrint(&buf, "{s}.weight", .{base})) orelse return error.MissingGlmWeight;
         const shape = mlx.getShape(w);
@@ -315,12 +316,12 @@ pub const Linear = struct {
     }
 };
 
-fn named(weights: *const model.Weights, prefix: []const u8, leaf: []const u8) !Arr {
+fn named(weights: *const model_weights.Weights, prefix: []const u8, leaf: []const u8) !Arr {
     var buf: [256]u8 = undefined;
     return weights.get(try std.fmt.bufPrint(&buf, "{s}.{s}", .{ prefix, leaf })) orelse error.MissingGlmWeight;
 }
 
-fn projection(weights: *const model.Weights, prefix: []const u8, leaf: []const u8, inputs: u32, outputs: u32) !Linear {
+fn projection(weights: *const model_weights.Weights, prefix: []const u8, leaf: []const u8, inputs: u32, outputs: u32) !Linear {
     var buf: [256]u8 = undefined;
     const value = try Linear.load(weights, try std.fmt.bufPrint(&buf, "{s}.{s}", .{ prefix, leaf }), inputs);
     if (value.output != outputs) return error.InvalidGlmLinear;
@@ -332,7 +333,7 @@ pub const DenseMlp = struct {
     up: Linear,
     down: Linear,
 
-    pub fn load(weights: *const model.Weights, prefix: []const u8, hidden: u32, intermediate: u32) !DenseMlp {
+    pub fn load(weights: *const model_weights.Weights, prefix: []const u8, hidden: u32, intermediate: u32) !DenseMlp {
         return .{
             .gate = try projection(weights, prefix, "gate_proj", hidden, intermediate),
             .up = try projection(weights, prefix, "up_proj", hidden, intermediate),
@@ -455,7 +456,7 @@ pub const Hc = struct {
         return .{ .w = w, .scale = scale, .base = base, .rms_mix = @import("glm5_hc_prefill.zig").rmsMixWeight(w) };
     }
 
-    pub fn load(weights: *const model.Weights, prefix: []const u8, label: []const u8, hidden: u32) !Hc {
+    pub fn load(weights: *const model_weights.Weights, prefix: []const u8, label: []const u8, hidden: u32) !Hc {
         var buf: [256]u8 = undefined;
         const value = Hc.of(
             try named(weights, prefix, try std.fmt.bufPrint(&buf, "{s}_fn", .{label})),
@@ -586,7 +587,7 @@ pub const KdaLayer = struct {
         return @import("glm5_kda_prefill_cluster.zig").tryProject(ops, self.prepared_cluster, x);
     }
 
-    pub fn load(weights: *const model.Weights, prefix: []const u8, cfg: *const model.ModelConfig) !KdaLayer {
+    pub fn load(weights: *const model_weights.Weights, prefix: []const u8, cfg: *const model.ModelConfig) !KdaLayer {
         const h = cfg.hidden_size;
         const d = cfg.linear_key_head_dim;
         const width = cfg.linear_num_value_heads * d;
@@ -780,7 +781,7 @@ pub const KdaLayer = struct {
 test "GLM model affine projection and transpose preserve stored grids" {
     const a = std.testing.allocator;
     const s = mlx.gpuStream();
-    var weights = model.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     const codes: [4 * 32]u32 = @splat(0x01010101);
     const scales: [4]u16 = @splat(0x3f00);
@@ -824,7 +825,7 @@ test "GLM prefill convolution tail owns its compact storage" {
     try std.testing.expect(address < @intFromPtr(pp) or address >= @intFromPtr(pp) + @sizeOf(@TypeOf(data)));
 }
 
-fn putValidationWeight(weights: *model.Weights, key: []const u8, shape: []const c_int, dtype: mlx.mlx_dtype) !void {
+fn putValidationWeight(weights: *model_weights.Weights, key: []const u8, shape: []const c_int, dtype: mlx.mlx_dtype) !void {
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_zeros(&out, shape.ptr, shape.len, dtype, mlx.gpuStream()));
@@ -833,7 +834,7 @@ fn putValidationWeight(weights: *model.Weights, key: []const u8, shape: []const 
 
 test "GLM KDA loader refuses broadcast norms and malformed preserved tensors" {
     for (0..5) |bad| {
-        var weights = model.Weights.init(std.testing.allocator);
+        var weights = model_weights.Weights.init(std.testing.allocator);
         defer weights.deinit();
         for ([_][]const u8{ "q_proj", "k_proj", "v_proj", "f_a_proj", "f_b_proj", "g_a_proj", "g_b_proj", "o_proj", "b_proj" }) |p| {
             var buf: [96]u8 = undefined;
@@ -853,7 +854,7 @@ test "GLM KDA loader refuses broadcast norms and malformed preserved tensors" {
 
 test "GLM HC loader preserves BF16 matrix and requires FP32 coefficients" {
     for ([_]bool{ false, true }) |rounded| {
-        var weights = model.Weights.init(std.testing.allocator);
+        var weights = model_weights.Weights.init(std.testing.allocator);
         defer weights.deinit();
         try putValidationWeight(&weights, "a.hc_attn_fn", &.{ 24, 512 }, .bfloat16);
         try putValidationWeight(&weights, "a.hc_attn_scale", &.{3}, if (rounded) .bfloat16 else .float32);
@@ -867,13 +868,13 @@ test "GLM HC loader preserves BF16 matrix and requires FP32 coefficients" {
     }
 }
 
-fn loadLayerFixture() !model.Weights {
+fn loadLayerFixture() !model_weights.Weights {
     const t = std.testing;
     const cpu = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(cpu);
     var loaded = try safetensors.loadBytes(t.allocator, @embedFile("../fixtures/glm5_layers.safetensors"), cpu);
     defer loaded.deinit();
-    var weights = model.Weights.init(t.allocator);
+    var weights = model_weights.Weights.init(t.allocator);
     errdefer weights.deinit();
     var it = loaded.tensors.iterator();
     while (it.next()) |e| {
@@ -1225,7 +1226,7 @@ test "GLM model A6 stored projection transpose and embedding rows preserve geome
     try mlx.requireGpu();
     const a = std.testing.allocator;
     const stream = mlx.gpuStream();
-    var weights = model.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     var codes: [4 * 24]u32 = @splat(0);
     var values: [4 * 128]f32 = undefined;
@@ -1274,7 +1275,7 @@ test "GLM model A6 stored projection transpose and embedding rows preserve geome
 test "GLM model A5 stored projection dequantizes to its codes and applies through the generic quantized matmul" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
-    var weights = model.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     var codes: [4 * 20]u32 = @splat(0);
     var values: [4 * 128]f32 = undefined;
@@ -1321,7 +1322,7 @@ test "GLM FP8 projection follows MiMo source arithmetic at decode and prefill wi
         const value = (if (code.* == 0x38) @as(f32, 1) else -1) * scales[(i / k / 128) * 2 + i % k / 128];
         weight.* = @truncate(@as(u32, @bitCast(value)) >> 16);
     }
-    var weights = model.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     try weights.map.put(try a.dupe(u8, "p.weight"), mlx.mlx_array_new_data(&codes, &.{ n, k }, 2, .uint8));
     try weights.map.put(try a.dupe(u8, "p.weight_scale_inv"), mlx.mlx_array_new_data(&scales, &.{ 2, 2 }, 2, .float32));
@@ -1404,7 +1405,7 @@ pub fn syntheticArray(ops: *Ops, shape: []const c_int, dtype: mlx.mlx_dtype, see
 const BoundKind = enum { dense_bf16, dense_f32, affine5, affine6, affine8, a6, fp8 };
 
 /// A weight of each stored kind under `p`, `n` rows by `k` inputs, in host memory the map owns.
-fn putKind(weights: *model.Weights, kind: BoundKind, n: usize, k: usize) !void {
+fn putKind(weights: *model_weights.Weights, kind: BoundKind, n: usize, k: usize) !void {
     const a = std.testing.allocator;
     const rows: c_int = @intCast(n);
     var prng = std.Random.DefaultPrng.init(0x61a0 + @as(u64, @intFromEnum(kind)));
@@ -1486,7 +1487,7 @@ test "GLM bound linear: every stored kind gives the bytes of the per-call dtype 
     affine_int8_nax.override = false;
     defer affine_int8_nax.override = saved_int8;
     for (std.enums.values(BoundKind)) |kind| {
-        var weights = model.Weights.init(std.testing.allocator);
+        var weights = model_weights.Weights.init(std.testing.allocator);
         defer weights.deinit();
         const shape = kindShape(kind);
         try putKind(&weights, kind, shape[0], shape[1]);
@@ -1515,7 +1516,7 @@ test "GLM bound linear: a projection reads no weight dtype, shape or bits per ca
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     for (std.enums.values(BoundKind)) |kind| {
-        var weights = model.Weights.init(std.testing.allocator);
+        var weights = model_weights.Weights.init(std.testing.allocator);
         defer weights.deinit();
         const shape = kindShape(kind);
         try putKind(&weights, kind, shape[0], shape[1]);
@@ -1563,7 +1564,7 @@ test "GLM affine INT8 NAX: prefill engages on A5/A6/A8 g128 with shared reuse an
     const n: usize = 512;
     const m: c_int = @intCast(affine_int8_nax.MIN_M);
     for ([_]BoundKind{ .affine5, .affine6, .affine8 }) |kind| {
-        var weights = model.Weights.init(std.testing.allocator);
+        var weights = model_weights.Weights.init(std.testing.allocator);
         defer weights.deinit();
         try putKind(&weights, kind, n, k);
         const lin = try Linear.load(&weights, "p", @intCast(k));
@@ -1620,11 +1621,11 @@ test "GLM affine INT8 NAX: prefill engages on A5/A6/A8 g128 with shared reuse an
 
     // Shared activation reuse across 3 distinct sibling linears (KDA Q/K/V pattern):
     // 3 GEMMs, 1 activation quantization, matching individual INT8 projections bit-for-bit.
-    var w0 = model.Weights.init(std.testing.allocator);
+    var w0 = model_weights.Weights.init(std.testing.allocator);
     defer w0.deinit();
-    var w1 = model.Weights.init(std.testing.allocator);
+    var w1 = model_weights.Weights.init(std.testing.allocator);
     defer w1.deinit();
-    var w2 = model.Weights.init(std.testing.allocator);
+    var w2 = model_weights.Weights.init(std.testing.allocator);
     defer w2.deinit();
     try putKind(&w0, .affine6, n, k);
     try putKind(&w1, .affine5, n, k);
@@ -1655,9 +1656,9 @@ test "GLM affine INT8 NAX: prefill engages on A5/A6/A8 g128 with shared reuse an
 
     // Narrow standalone projection (N=256 < MIN_UNSHARED_N) declines INT8 NAX, while applyShared
     // still amortizes one GS=128 quantization across narrow siblings.
-    var nw0 = model.Weights.init(std.testing.allocator);
+    var nw0 = model_weights.Weights.init(std.testing.allocator);
     defer nw0.deinit();
-    var nw1 = model.Weights.init(std.testing.allocator);
+    var nw1 = model_weights.Weights.init(std.testing.allocator);
     defer nw1.deinit();
     try putKind(&nw0, .affine5, 256, k);
     try putKind(&nw1, .affine8, 256, k);
@@ -1676,7 +1677,7 @@ test "GLM affine INT8 NAX: prefill engages on A5/A6/A8 g128 with shared reuse an
 
     // Mixed 1 narrow affine (N=256 < MIN_UNSHARED_N) + 1 dense linear has count == 1 < 2:
     // delegates to lin.apply and declines INT8 NAX cleanly without wasting quantizeRows.
-    var dw = model.Weights.init(std.testing.allocator);
+    var dw = model_weights.Weights.init(std.testing.allocator);
     defer dw.deinit();
     try putKind(&dw, .dense_bf16, 256, k);
     const mixed_lins = [_]Linear{
@@ -1728,11 +1729,11 @@ test "GLM DenseMlp fuses clamped SwiGLU -> int8 for affine and FP8 prefill and r
     try mlx.check(mlx.mlx_random_normal(x, &[_]c_int{ 1, m, @intCast(hidden) }, 3, .bfloat16, 0, 0.8, key.*, s));
 
     // 1. Affine DenseMlp: fused SwiGLU -> int8 engages and skips glm5_activation BF16 materialization.
-    var w_aff = model.Weights.init(std.testing.allocator);
+    var w_aff = model_weights.Weights.init(std.testing.allocator);
     defer w_aff.deinit();
     try putKind(&w_aff, .affine6, @intCast(inter), @intCast(hidden));
     const gate_lin = try Linear.load(&w_aff, "p", hidden);
-    var w_down = model.Weights.init(std.testing.allocator);
+    var w_down = model_weights.Weights.init(std.testing.allocator);
     defer w_down.deinit();
     try putKind(&w_down, .affine6, @intCast(hidden), @intCast(inter));
     const down_lin = try Linear.load(&w_down, "p", inter);
@@ -1766,7 +1767,7 @@ test "GLM DenseMlp fuses clamped SwiGLU -> int8 for affine and FP8 prefill and r
     try std.testing.expect(@sqrt(num / @max(den, 1e-12)) < 0.05);
 
     // 2. FP8 DenseMlp: fused SwiGLU -> int8 engages and Linear.applyShared shares 1 FP8 quant across gate+up.
-    var w_fp8 = model.Weights.init(std.testing.allocator);
+    var w_fp8 = model_weights.Weights.init(std.testing.allocator);
     defer w_fp8.deinit();
     try putKind(&w_fp8, .fp8, @intCast(inter), @intCast(hidden));
     const fp8_lin = try Linear.load(&w_fp8, "p", hidden);

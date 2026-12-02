@@ -1,10 +1,11 @@
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const model_mod = @import("model.zig");
+const model_weights = @import("model_weights.zig");
 const arch_media = @import("arch/media.zig");
 
 const ModelConfig = model_mod.ModelConfig;
-const Weights = model_mod.Weights;
+const Weights = model_weights.Weights;
 
 /// The resident image tower of a served model: exactly one patch-grid ViT of the arch that claims the config,
 /// owning its own weights and GPU stream.

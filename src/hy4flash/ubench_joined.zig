@@ -5,6 +5,8 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const core = @import("../tensor/core.zig");
 const model = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const load_cooler = @import("../model_load/cooler_lifecycle.zig");
 const load_streaming = @import("../model_load/streaming.zig");
 const load_weights = @import("../model_load/weights.zig");
@@ -101,7 +103,7 @@ const PackCtx = struct {
     a: std.mem.Allocator,
     cfg: model.ModelConfig,
     job: load_cooler.JobTurn,
-    weights: model.Weights,
+    weights: model_weights.Weights,
     xfm: Trunk,
     m: *hy4_model.Model,
     max_rows: usize,
@@ -110,7 +112,7 @@ const PackCtx = struct {
         const a = std.heap.page_allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         self.a = a;
-        self.cfg = try model.parseConfig(io, a, dir);
+        self.cfg = try model_parse.parseConfig(io, a, dir);
         errdefer self.cfg.deinit(a);
         if (self.cfg.hy4flash == null) return error.Hy4ConfigMissing;
         self.cfg.stream_mtp_head = false;
@@ -124,7 +126,7 @@ const PackCtx = struct {
         if (!plan.cache.resident) return error.Hy4RowsStreamed;
         streaming_budget.applyStreamingPlan(&self.cfg, plan, budget.bytes);
         self.cfg.expert_source_dir = try a.dupe(u8, dir);
-        self.weights = try model.loadWeightsForConfig(io, a, dir, &self.cfg, false);
+        self.weights = try model_weights.loadWeightsForConfig(io, a, dir, &self.cfg, false);
         errdefer self.weights.deinit();
         self.xfm = try load_weights.initTrunk(io, a, &self.cfg, &self.weights);
         errdefer self.xfm.deinit();

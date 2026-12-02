@@ -5,6 +5,8 @@ const std = @import("std");
 const testing = std.testing;
 const mlx = @import("mlx.zig");
 const model_mod = @import("model.zig");
+const model_parse = @import("model_parse.zig");
+const model_weights = @import("model_weights.zig");
 const Trunk = @import("trunk.zig").Trunk;
 const registry = @import("arch/registry.zig");
 const arch_handle = @import("arch/handle.zig");
@@ -361,7 +363,7 @@ test "cooler contract: a resident load beside buffers already past a declared wi
     const floor_was = bills_machine.gpu_floor_bytes.load(.monotonic);
     defer bills_machine.gpu_floor_bytes.store(floor_was, .monotonic);
 
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
     @import("cooler_side.zig").forTest(&config, true);
     const floor = bills_machine.ceilingNow().floor().?;
@@ -439,13 +441,13 @@ fn evictMlxModel(new_on_engine: bool) !usize {
         const off = model_mod.cooler_off;
         defer model_mod.cooler_off = off;
         model_mod.cooler_off = .full;
-        config.* = try model_mod.parseConfig(io, a, dir);
+        config.* = try model_parse.parseConfig(io, a, dir);
         load_settings.applyModelSettings(config, .{});
     }
     @import("cooler_side.zig").forTest(config, true);
     try testing.expect(!arch_handle.onEngine(null, config));
-    const weights = try a.create(model_mod.Weights);
-    weights.* = try model_mod.loadWeightsForConfig(io, a, dir, config, false);
+    const weights = try a.create(model_weights.Weights);
+    weights.* = try model_weights.loadWeightsForConfig(io, a, dir, config, false);
     victim.weights = weights;
     const t = try a.create(Trunk);
     t.* = try Trunk.init(io, a, config.*, weights);
@@ -469,7 +471,7 @@ fn evictMlxModel(new_on_engine: bool) !usize {
         const off = model_mod.cooler_off;
         defer model_mod.cooler_off = off;
         if (!new_on_engine) model_mod.cooler_off = .full;
-        var c = try model_mod.parseConfig(io, a, dir);
+        var c = try model_parse.parseConfig(io, a, dir);
         load_settings.applyModelSettings(&c, .{});
         break :blk c;
     };

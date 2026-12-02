@@ -7,6 +7,7 @@ const trunk_mod = @import("../trunk.zig");
 const trunk_stq = @import("../trunk_stq.zig");
 const mtp_mod = @import("../mtp.zig");
 const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const qwen4_attn = @import("qwen4_attn.zig");
 const test_support = @import("../test_support.zig");
@@ -20,7 +21,7 @@ const KVCache = trunk_mod.KVCache;
 const ModelConfig = model_mod.ModelConfig;
 const Qwen4TestSlot = qwen4_test_support.Qwen4TestSlot;
 const Trunk = trunk_mod.Trunk;
-const Weights = model_mod.Weights;
+const Weights = model_weights.Weights;
 const Linear = @import("../linear.zig").Linear;
 const layer_weights = @import("../layer_weights.zig");
 const bindLinears = layer_weights.bindLinears;
@@ -185,7 +186,7 @@ test "trunk STQ: the 1-D F16 scales of a bank survive the safetensors loader as 
 
     var weights = Weights.init(testing.allocator);
     defer weights.deinit();
-    try model_mod.loadSafetensorsFile(testing.allocator, &weights, path, cpu, false);
+    try model_weights.loadSafetensorsFile(testing.allocator, &weights, path, cpu, false);
     try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(weights.get("model.layers.0.input_layernorm.weight").?));
 
     var owned = std.ArrayList(mlx.mlx_array).empty;

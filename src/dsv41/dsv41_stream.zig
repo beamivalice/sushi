@@ -682,7 +682,8 @@ test "dsv41 shell: the transformer serves the streamed model's logits through fo
     try mlx.requireGpu();
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = try model_test.fixtureDir();
-    const model_mod = @import("../model.zig");
+    const model_parse = @import("../model_parse.zig");
+    const model_weights = @import("../model_weights.zig");
     const Trunk = @import("../trunk.zig").Trunk;
     var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
@@ -692,7 +693,7 @@ test "dsv41 shell: the transformer serves the streamed model's logits through fo
     const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
 
-    var config = try model_mod.parseConfig(io, testing.allocator, dir);
+    var config = try model_parse.parseConfig(io, testing.allocator, dir);
     defer config.deinit(testing.allocator);
     try testing.expect(arch_config.isOf(config, "dsv41") and config.expertStreamingRequired());
     try testing.expectEqual(@import("../expert_quant.zig").Layout.mxfp4_w123, config.expert_layout);
@@ -704,7 +705,7 @@ test "dsv41 shell: the transformer serves the streamed model's logits through fo
     const resident = try model_test.tinyModel(dir, .{}, s);
     defer resident.deinit();
 
-    var weights = try model_mod.loadWeightsForConfig(io, testing.allocator, dir, &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, testing.allocator, dir, &config, false);
     defer weights.deinit();
     var xfm = try Trunk.init(io, testing.allocator, config, &weights);
     defer xfm.deinit();
@@ -760,8 +761,8 @@ const StqServed = struct {
     /// it, the engine is the full-pool reference of the same mask).
     fn initBytesDrop(self: *StqServed, dir: []const u8, act: mlx.mlx_dtype, qat: bool, dspark: bool, budget_bytes: u64, s: mlx.mlx_stream, drop: ?*const expert_usage.Drop, bill: bool) !void {
         const io = std.Io.Threaded.global_single_threaded.io();
-        const model_mod = @import("../model.zig");
-        var config = try model_mod.parseConfig(io, testing.allocator, dir);
+        const model_parse = @import("../model_parse.zig");
+        var config = try model_parse.parseConfig(io, testing.allocator, dir);
         defer config.deinit(testing.allocator);
         try testing.expectEqual(@import("../expert_quant.zig").Layout.exl3_k4, config.expert_layout);
         try testing.expectEqual(@as(u32, 256), config.hidden_size);
@@ -1962,7 +1963,8 @@ test "dsv41 drop: the transformer loads the pack's usage list, bills the smaller
     try mlx.requireGpu();
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = try stqDir();
-    const model_mod = @import("../model.zig");
+    const model_parse = @import("../model_parse.zig");
+    const model_weights = @import("../model_weights.zig");
     const model_load_streaming = @import("../model_load/streaming.zig");
     const Trunk = @import("../trunk.zig").Trunk;
     var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
@@ -1977,7 +1979,7 @@ test "dsv41 drop: the transformer loads the pack's usage list, bills the smaller
     const root = try usageDir(&tmp, dir, 8, 8);
     defer testing.allocator.free(root);
 
-    var config = try model_mod.parseConfig(io, testing.allocator, dir);
+    var config = try model_parse.parseConfig(io, testing.allocator, dir);
     defer config.deinit(testing.allocator);
     try testing.expect(config.drop_expert == 0 and config.keptExperts() == 8);
     var plain = config;
@@ -2002,7 +2004,7 @@ test "dsv41 drop: the transformer loads the pack's usage list, bills the smaller
     defer d.deinit();
     try served.initDrop(dir, .bfloat16, true, config.drafterOn(), 8, s, &d, true);
     defer served.deinit();
-    var weights = try model_mod.loadWeightsForConfig(io, testing.allocator, dir, &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, testing.allocator, dir, &config, false);
     defer weights.deinit();
     var xfm = try Trunk.init(io, testing.allocator, config, &weights);
     defer xfm.deinit();
@@ -2030,7 +2032,7 @@ test "dsv41 drop: a real STQ pack's headers and its usage file plan a drop of 8 
     const io = std.Io.Threaded.global_single_threaded.io();
     const pack = std.mem.span(std.c.getenv("SUSHI_DSV41_REAL_PACK") orelse return error.SkipZigTest);
     const usage = std.mem.span(std.c.getenv("SUSHI_DSV41_REAL_USAGE") orelse return error.SkipZigTest);
-    const model_mod = @import("../model.zig");
+    const model_parse = @import("../model_parse.zig");
     const model_load_streaming = @import("../model_load/streaming.zig");
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -2039,7 +2041,7 @@ test "dsv41 drop: a real STQ pack's headers and its usage file plan a drop of 8 
     try tmp.dir.symLink(io, try std.fmt.bufPrint(&link, "{s}/{s}", .{ usage, expert_usage.file_name }), expert_usage.file_name, .{});
     const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(root);
-    var config = try model_mod.parseConfig(io, testing.allocator, pack);
+    var config = try model_parse.parseConfig(io, testing.allocator, pack);
     defer config.deinit(testing.allocator);
     const whole = try model_load_streaming.planExpertStreamingWith(io, testing.allocator, &config, root, 116 << 30, false, 0);
     for ([_]u16{ 8, 16 }) |n| {
@@ -2065,7 +2067,8 @@ test "dsv41 stq shell: the transformer loads an STQ pack through the one loader 
     try mlx.requireGpu();
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = try stqDir();
-    const model_mod = @import("../model.zig");
+    const model_parse = @import("../model_parse.zig");
+    const model_weights = @import("../model_weights.zig");
     const Trunk = @import("../trunk.zig").Trunk;
     var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
@@ -2075,7 +2078,7 @@ test "dsv41 stq shell: the transformer loads an STQ pack through the one loader 
     const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
 
-    var config = try model_mod.parseConfig(io, testing.allocator, dir);
+    var config = try model_parse.parseConfig(io, testing.allocator, dir);
     defer config.deinit(testing.allocator);
     try testing.expect(arch_config.isOf(config, "dsv41") and config.expertStreamingRequired());
     try testing.expectEqual(@import("../expert_quant.zig").Layout.exl3_k4, config.expert_layout);
@@ -2088,7 +2091,7 @@ test "dsv41 stq shell: the transformer loads an STQ pack through the one loader 
     try served.init(dir, .bfloat16, true, config.drafterOn(), 8, s);
     defer served.deinit();
 
-    var weights = try model_mod.loadWeightsForConfig(io, testing.allocator, dir, &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, testing.allocator, dir, &config, false);
     defer weights.deinit();
     var xfm = try Trunk.init(io, testing.allocator, config, &weights);
     defer xfm.deinit();
@@ -2206,7 +2209,8 @@ test "dsv41 borrow: a prefill short of memory releases the latest decoder pools,
 fn borrowCase(cache_bytes: u64) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = try stqDir();
-    const model_mod = @import("../model.zig");
+    const model_parse = @import("../model_parse.zig");
+    const model_weights = @import("../model_weights.zig");
     const Trunk = @import("../trunk.zig").Trunk;
     const borrow = @import("dsv41_borrow.zig");
     var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
@@ -2217,7 +2221,7 @@ fn borrowCase(cache_bytes: u64) !void {
     const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
 
-    var config = try model_mod.parseConfig(io, testing.allocator, dir);
+    var config = try model_parse.parseConfig(io, testing.allocator, dir);
     defer config.deinit(testing.allocator);
     config.expert_streaming = true;
     config.expert_cache_bytes = cache_bytes;
@@ -2226,7 +2230,7 @@ fn borrowCase(cache_bytes: u64) !void {
     var served: StqServed = undefined;
     try served.init(dir, .bfloat16, true, config.drafterOn(), 8, s);
     defer served.deinit();
-    var weights = try model_mod.loadWeightsForConfig(io, testing.allocator, dir, &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, testing.allocator, dir, &config, false);
     defer weights.deinit();
     var xfm = try Trunk.init(io, testing.allocator, config, &weights);
     defer xfm.deinit();
@@ -2469,7 +2473,8 @@ test "dsv41 borrow: a layer left released with no union workspace is healed befo
     try mlx.requireGpu();
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = try stqDir();
-    const model_mod = @import("../model.zig");
+    const model_parse = @import("../model_parse.zig");
+    const model_weights = @import("../model_weights.zig");
     const Trunk = @import("../trunk.zig").Trunk;
     const borrow = @import("dsv41_borrow.zig");
     var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
@@ -2480,7 +2485,7 @@ test "dsv41 borrow: a layer left released with no union workspace is healed befo
     const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
 
-    var config = try model_mod.parseConfig(io, testing.allocator, dir);
+    var config = try model_parse.parseConfig(io, testing.allocator, dir);
     defer config.deinit(testing.allocator);
     config.expert_streaming = true;
     config.expert_cache_bytes = 64 << 20;
@@ -2489,7 +2494,7 @@ test "dsv41 borrow: a layer left released with no union workspace is healed befo
     var served: StqServed = undefined;
     try served.init(dir, .bfloat16, true, config.drafterOn(), 8, s);
     defer served.deinit();
-    var weights = try model_mod.loadWeightsForConfig(io, testing.allocator, dir, &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, testing.allocator, dir, &config, false);
     defer weights.deinit();
     var xfm = try Trunk.init(io, testing.allocator, config, &weights);
     defer xfm.deinit();
@@ -3034,7 +3039,8 @@ test "dsv41 kernels: the load's warm leaves no state, and the served logits are 
     try mlx.requireGpu();
     const dir = try stqDir();
     const io = std.Io.Threaded.global_single_threaded.io();
-    const model_mod = @import("../model.zig");
+    const model_parse = @import("../model_parse.zig");
+    const model_weights = @import("../model_weights.zig");
     const Trunk = @import("../trunk.zig").Trunk;
     const ids = blk: {
         var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
@@ -3051,7 +3057,7 @@ test "dsv41 kernels: the load's warm leaves no state, and the served logits are 
     var filled: usize = 0;
     defer for (rows[0..filled]) |r| testing.allocator.free(r);
     for (&rows, [_]bool{ false, true }) |*out, warm| {
-        var config = try model_mod.parseConfig(io, testing.allocator, dir);
+        var config = try model_parse.parseConfig(io, testing.allocator, dir);
         defer config.deinit(testing.allocator);
         config.expert_streaming = true;
         config.stream_mtp_head = true;
@@ -3059,7 +3065,7 @@ test "dsv41 kernels: the load's warm leaves no state, and the served logits are 
         config.expert_source_dir = try testing.allocator.dupe(u8, dir);
         config.test_skip_warm = true;
         @import("../cooler_side.zig").forTest(&config, true);
-        var weights = try model_mod.loadWeightsForConfig(io, testing.allocator, dir, &config, false);
+        var weights = try model_weights.loadWeightsForConfig(io, testing.allocator, dir, &config, false);
         defer weights.deinit();
         var xfm = try Trunk.init(io, testing.allocator, config, &weights);
         defer xfm.deinit();
@@ -3135,8 +3141,8 @@ test "dsv41 stq: applyScored steady-state hit route makes zero caller-scratch al
     const s = mlx.gpuStream();
     var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
     const io = std.Io.Threaded.global_single_threaded.io();
-    const model_mod = @import("../model.zig");
-    var config = try model_mod.parseConfig(io, testing.allocator, dir);
+    const model_parse = @import("../model_parse.zig");
+    var config = try model_parse.parseConfig(io, testing.allocator, dir);
     defer config.deinit(testing.allocator);
     const per_expert: u64 = 256 * 128 * 3 * 64 / 128;
     var engine = try stream.Engine.initWithOptions(failing.allocator(), dir, config.expertGeometry(), 4 * 8 * per_expert, s, .{
@@ -3393,7 +3399,7 @@ test "dsv41 pair-major: a pack-order pool cannot take pair-major tiles, and a un
     var pm = try PmDir.make(dir, .none);
     defer pm.deinit();
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try @import("../model.zig").parseConfig(io, testing.allocator, pm.path);
+    var config = try @import("../model_parse.zig").parseConfig(io, testing.allocator, pm.path);
     defer config.deinit(testing.allocator);
     try testing.expectEqual(exl3.format.TileOrder.pair_major, config.expert_tile_order);
     try testing.expectError(error.Exl3TileOrderNeedsTileMajor, stream.Engine.initWithOptions(testing.allocator, pm.path, config.expertGeometry(), 1 << 30, mlx.gpuStream(), .{ .layout = .exl3_k4, .tile_major = false }));
@@ -3403,7 +3409,7 @@ test "dsv41 pair-major: a pack whose order the config, the index, the shapes or 
     if (@import("../arch/registry.zig").ofModelType("deepseek_v41") == null) return error.SkipZigTest;
     const dir = try stqDir();
     const io = std.Io.Threaded.global_single_threaded.io();
-    const model_mod = @import("../model.zig");
+    const model_parse = @import("../model_parse.zig");
     const source = @import("dsv41_source.zig");
     const Case = struct {
         fault: pm_pack.Fault,
@@ -3423,10 +3429,10 @@ test "dsv41 pair-major: a pack whose order the config, the index, the shapes or 
         var pm = try PmDir.make(dir, c.fault);
         defer pm.deinit();
         if (c.config) |want| {
-            try testing.expectError(want, model_mod.parseConfig(io, testing.allocator, pm.path));
+            try testing.expectError(want, model_parse.parseConfig(io, testing.allocator, pm.path));
             continue;
         }
-        var config = try model_mod.parseConfig(io, testing.allocator, pm.path);
+        var config = try model_parse.parseConfig(io, testing.allocator, pm.path);
         defer config.deinit(testing.allocator);
         const got = source.validateTileOrder(io, testing.allocator, pm.path, config.expert_tile_order, config.hidden_size, config.moe_intermediate_size);
         if (c.validate) |want| try testing.expectError(want, got) else try got;
@@ -3444,7 +3450,7 @@ test "dsv41 pair-major: the expert store refuses a swapped grid and an unstamped
     }) |c| {
         var pm = try PmDir.make(dir, c.fault);
         defer pm.deinit();
-        var config = try @import("../model.zig").parseConfig(io, testing.allocator, pm.path);
+        var config = try @import("../model_parse.zig").parseConfig(io, testing.allocator, pm.path);
         defer config.deinit(testing.allocator);
         try testing.expectError(c.want, stream.Engine.initWithOptions(testing.allocator, pm.path, config.expertGeometry(), 1 << 30, mlx.gpuStream(), .{ .layout = .exl3_k4, .tile_major = true }));
     }
@@ -3452,12 +3458,12 @@ test "dsv41 pair-major: the expert store refuses a swapped grid and an unstamped
 
 test "dsv41 stream: the ssd budget a refused streamed load names is priced by the load's own planner on the config it applied (DSV41_STQ_TINY)" {
     const dir = try stqDir();
-    const model_mod = @import("../model.zig");
+    const model_parse = @import("../model_parse.zig");
     const model_load_streaming = @import("../model_load/streaming.zig");
     const bills_mlx = @import("../bills_mlx.zig");
     const streaming_budget = @import("../streaming_budget.zig");
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, testing.allocator, dir);
+    var config = try model_parse.parseConfig(io, testing.allocator, dir);
     defer config.deinit(testing.allocator);
     const budget: u64 = 4 << 30;
     const plan = try model_load_streaming.planExpertStreamingWith(io, testing.allocator, &config, dir, budget, false, 0);

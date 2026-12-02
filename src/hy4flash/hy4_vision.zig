@@ -6,7 +6,7 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
-const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const hy4_config = @import("hy4_config.zig");
 const fwd = @import("hy4_forward.zig");
 const log = @import("../log.zig");
@@ -215,7 +215,7 @@ pub const Tower = struct {
     /// [heads, N, N]. A test lowers it to take several chunks on a small image.
     attn_rows: u32 = attn_query_rows,
 
-    pub fn init(gpa: std.mem.Allocator, v: hy4_config.Vision, w: *const model_mod.Weights) !Tower {
+    pub fn init(gpa: std.mem.Allocator, v: hy4_config.Vision, w: *const model_weights.Weights) !Tower {
         const blocks = try gpa.alloc(Block, v.layers);
         errdefer gpa.free(blocks);
         const l = "vit.layers.{d}.";
@@ -553,7 +553,7 @@ fn affine(o: *Ops, x: Arr, w: Lin, b: Arr) !Arr {
 /// The tower matrix `fmt` as the pack states it: under `vision_quant`, each `hy4_census.visionAffine` matrix as codes
 /// with BF16 grids of the stamped group, every other one a float; with none, every matrix a float. Any other form is
 /// `Hy4VisionTensorFormat`.
-fn matrix(v: hy4_config.Vision, w: *const model_mod.Weights, comptime fmt: []const u8, args: anytype) !Lin {
+fn matrix(v: hy4_config.Vision, w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !Lin {
     var buf: [160]u8 = undefined;
     const name = try std.fmt.bufPrint(&buf, fmt, args);
     const weight = try get(w, fmt, args);
@@ -584,7 +584,7 @@ fn matrix(v: hy4_config.Vision, w: *const model_mod.Weights, comptime fmt: []con
 }
 
 /// An affine grid beside no tower matrix the pack stores as codes.
-fn strayGrids(v: hy4_config.Vision, w: *const model_mod.Weights) !void {
+fn strayGrids(v: hy4_config.Vision, w: *const model_weights.Weights) !void {
     var it = w.map.keyIterator();
     while (it.next()) |key| {
         const name = key.*;
@@ -611,7 +611,7 @@ fn geluTanh(o: *Ops, x: Arr) !Arr {
     return o.binary(.mul, x, try o.unary(.sigmoid, z));
 }
 
-fn get(w: *const model_mod.Weights, comptime fmt: []const u8, args: anytype) !Arr {
+fn get(w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !Arr {
     var buf: [160]u8 = undefined;
     const name = try std.fmt.bufPrint(&buf, fmt, args);
     return w.get(name) orelse {

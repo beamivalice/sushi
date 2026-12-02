@@ -4,6 +4,7 @@ const trunk_mod = @import("../trunk.zig");
 const glm5_state = @import("glm5_state.zig");
 const tokenizer_mod = @import("../tokenizer.zig");
 const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const mtp_lookup = @import("../mtp_lookup.zig");
 const round_cost = @import("../round_cost.zig");
 const dflash_policy = @import("../dflash_policy.zig");
@@ -564,7 +565,7 @@ test "GLM short prompts and odd chunk widths still checkpoint only on pool bound
     const a = testing.allocator;
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
-    var weights = model_mod.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     const cfg = try glmGeneratorFixture(&weights);
     const greedy = SamplingParams{ .temperature = 0.0 };
@@ -589,7 +590,7 @@ test "an empty prompt is a typed error at the generator, never an index" {
     const a = testing.allocator;
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
-    var weights = model_mod.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     const cfg = try glmGeneratorFixture(&weights);
     var xfm = try Trunk.init(testing.io, a, cfg, &weights);
@@ -602,7 +603,7 @@ test "a serial step whose MLX call raises at any point ends the request by name 
     const a = testing.allocator;
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
-    var weights = model_mod.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     const cfg = try glmGeneratorFixture(&weights);
     var xfm = try Trunk.init(testing.io, a, cfg, &weights);
@@ -656,7 +657,7 @@ test "a serial step whose MLX call raises at any point ends the request by name 
     }
 }
 
-fn glmGeneratorFixture(weights: *model_mod.Weights) !model_mod.ModelConfig {
+fn glmGeneratorFixture(weights: *model_weights.Weights) !model_mod.ModelConfig {
     var cfg = try glm5_forward.nonzeroDecodeFixture(weights);
     cfg.max_position_embeddings = 4096;
     return cfg;
@@ -679,7 +680,7 @@ test "GLM prefill checkpoints sit on chunk boundaries, and a restore there prefi
     defer glm_checkpoint_stride = glm5_forward.prefill_chunk;
     defer glm_capture_stride = kv_disk_cache_mod.POINT_GRID;
 
-    var weights = model_mod.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     const cfg = try glmGeneratorFixture(&weights);
     var turn = try Trunk.init(testing.io, a, cfg, &weights);
@@ -755,7 +756,7 @@ test "the GLM prefill holds as many checkpoints as its schedule says, and ends o
     const a = testing.allocator;
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
-    var weights = model_mod.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     const cfg = try glmGeneratorFixture(&weights);
     const greedy = SamplingParams{ .temperature = 0.0 };
@@ -799,7 +800,7 @@ test "a GLM prefill whose hook releases landed checkpoints holds at most two sta
     const a = testing.allocator;
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
-    var weights = model_mod.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     const cfg = try glmGeneratorFixture(&weights);
     const greedy = SamplingParams{ .temperature = 0.0 };
@@ -851,7 +852,7 @@ test "GLM checkpoints stay on the grid when a request steps its chunk down, and 
     const a = testing.allocator;
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
-    var weights = model_mod.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     const cfg = try glmGeneratorFixture(&weights);
     glm_checkpoint_stride = 64;
@@ -926,7 +927,7 @@ test "GLM thought point: the round that carries the closer is cut to a pool boun
     defer glm_checkpoint_stride = glm5_forward.prefill_chunk;
     defer glm_capture_stride = kv_disk_cache_mod.POINT_GRID;
 
-    var weights = model_mod.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     const cfg = try glmGeneratorFixture(&weights);
     var turn = try Trunk.init(testing.io, a, cfg, &weights);

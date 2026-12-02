@@ -1,7 +1,7 @@
 //! GLM-5.3's bill tests that read the live GPU: they run in the MLX tier, beside glm5_bill.zig's tests.
 const std = @import("std");
 const test_note = @import("../test_note.zig");
-const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
 const bills = @import("../bills.zig");
 const bills_policy = @import("../bills_policy.zig");
 const bills_mlx = @import("../bills_mlx.zig");
@@ -13,7 +13,7 @@ const glm5_prefix = @import("glm5_prefix.zig");
 const glm_bill = @import("glm5_bill.zig");
 
 test "GLM admission bills the checkpoints and assistant window a request keeps; the context sizer reserves none of them" {
-    var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     cfg.dflash.loaded = true;
     cfg.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
     cfg.dflash.capture_bytes_per_token = (5 * 4096 + 2 * 4096) * 2 + 5 * 8 * 128 * 4;
@@ -55,7 +55,7 @@ test "GLM admission bills the checkpoints and assistant window a request keeps; 
 }
 
 test "GLM bills two KDA states, not eight, while its prefill moves each to SSD and frees the RAM copy" {
-    var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     cfg.dflash.loaded = true;
     cfg.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
     const saved = .{ bills_server_state.prefix_cache_capacity, bills_server_state.ssm_checkpoint_stride, bills_server_state.ssm_checkpoint_max, bills_server_state.prefix_cache_disk_bytes, bills_server_state.prefix_cache_ram_enabled };
@@ -108,7 +108,7 @@ test "a thought point is one more checkpoint state in the bill: every Qwen reque
     bills_server_state.prefix_cache_disk_bytes = 12 << 30;
     bills_server_state.prefix_cache_ram_enabled = false;
 
-    var qwen = try model_mod.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
+    var qwen = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer qwen.deinit(t.allocator);
     qwen.expert_layout = .exl3_k4;
     const q_per = qwen.ssmCheckpointBytes();
@@ -122,7 +122,7 @@ test "a thought point is one more checkpoint state in the bill: every Qwen reque
     try t.expectEqual(@as(u64, 0), bills_policy.thoughtPointBytes(&qwen, .{ .thought = true }));
     bills_server_state.ssm_checkpoint_stride = 256;
 
-    var glm = try model_mod.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
+    var glm = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
     defer glm.deinit(t.allocator);
     glm.dflash.loaded = true;
     const g_per = glm.ssmCheckpointBytes();
@@ -141,7 +141,7 @@ test "a thought point is one more checkpoint state in the bill: every Qwen reque
 // Each test pins one bill function's output on the committed fixture config of every served pack.
 
 test "GLM admission bills the commit's row copy, so a long generation cannot commit above the ceiling, and the copy never costs a long prompt its checkpoints" {
-    var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     cfg.dflash.loaded = true;
     cfg.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
     const saved = .{ bills_server_state.prefix_cache_capacity, bills_server_state.ssm_checkpoint_stride, bills_server_state.prefix_cache_disk_bytes, bills_server_state.prefix_cache_ram_enabled, bills_server_state.prefix_cache_mem_bytes };
@@ -207,7 +207,7 @@ test "GLM admission bills the commit's row copy, so a long generation cannot com
 }
 
 test "GLM prefill bills the packed selection planes of its history" {
-    const cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
+    const cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     const attention = @import("glm5_attention.zig");
     const short: u64 = 1 << 19;
     const long: u64 = 1 << 20;
@@ -219,7 +219,7 @@ test "GLM prefill bills the packed selection planes of its history" {
 
 test "GLM DFlash2 reserve at prefill end fits the admission bill at every request shape" {
     const reserve = @import("glm5_dflash_reserve.zig");
-    var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     cfg.dflash.loaded = true;
     const mla_layers: usize = cfg.num_hidden_layers / cfg.full_attention_interval;
     const pool_row: usize = @as(usize, cfg.indexer_head_dim) * 2;
@@ -245,7 +245,7 @@ test "GLM DFlash2 reserve at prefill end fits the admission bill at every reques
 
 test "GLM DFlash2 reserve fits the admission bill when max_tokens fills the advertised context" {
     const reserve = @import("glm5_dflash_reserve.zig");
-    var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     cfg.dflash.loaded = true;
     var mla_layers: usize = 0;
     for (0..cfg.num_hidden_layers) |l| mla_layers += @intFromBool(!cfg.isLinearLayer(@intCast(l)));
@@ -271,7 +271,7 @@ test "GLM DFlash2 reserve fits the admission bill when max_tokens fills the adve
 
 test "GLM's DFlash2 reserve holds no more latent or pooled rows than its request bill's cache rows" {
     const reserve = @import("glm5_dflash_reserve.zig");
-    var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     defer cfg.deinit(std.testing.allocator);
     cfg.dflash.loaded = true;
     cfg.pinned_context = 1048576;
@@ -293,7 +293,7 @@ test "GLM's DFlash2 reserve holds no more latent or pooled rows than its request
 }
 
 test "a native GLM decode step's regrow, one buffer's old copy and tail, fits what the request's bill holds beyond its cache, at every prompt and reply" {
-    var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     defer cfg.deinit(std.testing.allocator);
     cfg.dflash.loaded = false;
     // The pooled index grows a row per four tokens, so its row is a quarter of the latent buffers' widest part.
@@ -324,7 +324,7 @@ test "GLM affine INT8 NAX transient bill replaces A6 dense-once at 2048 and cove
     const t = std.testing;
     const affine_int8_nax = @import("../affine_int8_nax.zig");
     const glm5_model = @import("glm5_model.zig");
-    var cfg = try model_mod.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
     defer cfg.deinit(t.allocator);
 
     const saved_override = affine_int8_nax.override;
@@ -396,7 +396,7 @@ test "GLM FP8 INT8 NAX scratch bill guards tail-merge cap cliffs, mla_v_width, a
     const fp8_block = @import("../fp8_block.zig");
     const fp8_int8_nax = @import("../fp8_int8_nax.zig");
     const glm5_model = @import("glm5_model.zig");
-    var cfg = try model_mod.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
     defer cfg.deinit(t.allocator);
     cfg.fp8_block128_trunk = true;
 
@@ -467,7 +467,7 @@ test "GLM Wave-3 producer fusion reduces transient peak across affine and FP8 tr
     const fp8_int8_nax = @import("../fp8_int8_nax.zig");
     const affine_int8_nax = @import("../affine_int8_nax.zig");
     const glm5_model = @import("glm5_model.zig");
-    var cfg = try model_mod.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
     defer cfg.deinit(t.allocator);
 
     const saved_aff = affine_int8_nax.override;
