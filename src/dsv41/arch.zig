@@ -243,7 +243,7 @@ fn linRateTag(l: @import("dsv41_weights.zig").Lin) u64 {
 
 /// What the arch warm's kernels follow beside the scope: the wide prefill width, joined row count, DSpark, vision
 /// tower, spill pools, lent routes, wide arms, activation dtype, embed/trunk quant rates, engine plan, and expert cache sizing.
-fn archWarmMarker(
+pub fn archWarmMarker(
     scope: [16]u8,
     config: *const Config,
     m: *const @import("dsv41_model.zig").Model,
@@ -308,7 +308,11 @@ fn archWarmMarker(
         d.addInt("loop depth", lp.depth);
         d.addInt("loop core start", lp.meta.core_start);
         d.addInt("loop core end", lp.meta.core_end);
+        d.addInt("loop entry rank", lp.meta.entry_rank);
+        d.addInt("loop round", @backingInt(lp.meta.round));
+        d.addInt("loop control", @intFromBool(lp.meta.control));
         d.addInt("loop cd armed", @intFromBool(lp.cdArmed()));
+        d.addInt("loop digest", lp.digest);
     }
     return d.hex();
 }

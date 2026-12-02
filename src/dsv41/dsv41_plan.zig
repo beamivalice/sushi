@@ -1908,7 +1908,11 @@ pub const EnvelopeKeyInput = struct {
     loop_depth: u32 = 1,
     loop_core_start: u32 = 0,
     loop_core_end: u32 = 0,
+    loop_entry_rank: u32 = 0,
+    loop_round: u8 = 0,
+    loop_control: bool = false,
     loop_cd_armed: bool = false,
+    loop_digest: u64 = 0,
 };
 
 fn modelFlagsMask(m: *const Model) u32 {
@@ -1992,7 +1996,11 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
         d.addInt("loop depth", in.loop_depth);
         d.addInt("loop core start", in.loop_core_start);
         d.addInt("loop core end", in.loop_core_end);
+        d.addInt("loop entry rank", in.loop_entry_rank);
+        d.addInt("loop round", in.loop_round);
+        d.addInt("loop control", @intFromBool(in.loop_control));
         d.addInt("loop cd armed", @intFromBool(in.loop_cd_armed));
+        d.addInt("loop digest", in.loop_digest);
     }
     return d.final();
 }
@@ -2069,7 +2077,11 @@ pub fn envelopeKeyFor(
         .loop_depth = if (m.loop) |lp| @intCast(lp.depth) else 1,
         .loop_core_start = if (m.loop) |lp| lp.meta.core_start else 0,
         .loop_core_end = if (m.loop) |lp| lp.meta.core_end else 0,
+        .loop_entry_rank = if (m.loop) |lp| lp.meta.entry_rank else 0,
+        .loop_round = if (m.loop) |lp| @backingInt(lp.meta.round) else 0,
+        .loop_control = if (m.loop) |lp| lp.meta.control else false,
         .loop_cd_armed = if (m.loop) |lp| lp.cdArmed() else false,
+        .loop_digest = if (m.loop) |lp| lp.digest else 0,
     });
 }
 
@@ -2254,4 +2266,40 @@ test "dsv41 plan: per-mode fixed_sizes keeps CED-only large fixed asks from trig
     };
     try t.expect(!plain_fixed.contains(ced_only_fixed));
     try t.expect(ced_fixed.contains(ced_only_fixed));
+}
+
+test "dsv41 loop envelopeKey separates entry_rank, round, control, and digest" {
+    const t = std.testing;
+    const base: EnvelopeKeyInput = .{
+        .manifest_key = .{ .build = "0123456789abcdef".*, .scope = "fedcba9876543210".* },
+        .reach = 1024,
+        .joined = 4,
+        .chunk_max = 64,
+        .loop_active = true,
+        .loop_depth = 2,
+        .loop_core_start = 4,
+        .loop_core_end = 16,
+        .loop_entry_rank = 8,
+        .loop_round = @backingInt(@import("dsv41_loop.zig").Round.trainer),
+        .loop_control = false,
+        .loop_cd_armed = false,
+        .loop_digest = 0x1111_2222_3333_4444,
+    };
+    const k_base = envelopeKey(base);
+
+    var diff_rank = base;
+    diff_rank.loop_entry_rank = 64;
+    try t.expect(!std.mem.eql(u8, &k_base, &envelopeKey(diff_rank)));
+
+    var diff_round = base;
+    diff_round.loop_round = @backingInt(@import("dsv41_loop.zig").Round.sushi);
+    try t.expect(!std.mem.eql(u8, &k_base, &envelopeKey(diff_round)));
+
+    var diff_ctrl = base;
+    diff_ctrl.loop_control = true;
+    try t.expect(!std.mem.eql(u8, &k_base, &envelopeKey(diff_ctrl)));
+
+    var diff_digest = base;
+    diff_digest.loop_digest = 0x5555_6666_7777_8888;
+    try t.expect(!std.mem.eql(u8, &k_base, &envelopeKey(diff_digest)));
 }

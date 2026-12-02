@@ -777,6 +777,7 @@ pub fn heldBytes(st: *const State) u64 {
         if (gate) |a| bytes += held(a);
     }
     if (st.verify_mh) |a| bytes += held(a);
+    for (st.verify_extra_rings) |r| bytes += held(r.buf.array);
     bytes += held(st.spec_undo.win.buf.array);
     for ([_]?A{ st.spec_undo.pend_kv_buf, st.spec_undo.pend_gate_buf, st.spec_undo.verify_kv_buf, st.spec_undo.verify_gate_buf }) |x| if (x) |a| {
         bytes += held(a);

@@ -568,13 +568,21 @@ pub fn tailUnread(window: usize, rows: usize, ahead_min_rows: usize, holds_point
     return window > 0 and !holds_point and rows > window and ahead_min_rows > window;
 }
 
+fn loopCdFor(ctx: *const ForwardCtx, req: ?*dsv41_model.Request) bool {
+    if (ctx.enable_thinking) |et| {
+        if (req) |r| r.thinking = et;
+        return dsv41_loop.cdApplies(et, true);
+    }
+    return dsv41_loop.cdApplies(if (req) |r| r.thinking else false, req != null);
+}
+
 /// A forward over one request's state, which `cache.step` mirrors. Logits are the last row. A slot's forward runs its
 /// request's state; a context without one (a load's warm, the CLI) runs the state lent around it, else the model's own.
 pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *dsv41_model.Model) !mlx.mlx_array {
     const req_opt = dsv41_state.requestOf(ctx);
     const scope = try dsv41_model.enterForward(m, req_opt);
     defer scope.endForward();
-    if (m.loop) |lp| lp.cd_on = dsv41_loop.cdApplies(if (req_opt) |r| r.thinking else false, req_opt != null);
+    if (m.loop) |lp| lp.cd_on = loopCdFor(ctx, req_opt);
     const is_fresh = ctx.cache.step == 0;
     const reset_needed = is_fresh and !dsv41_model.takeBoundState(m);
     if (reset_needed) dsv41_model.resetState(m);
@@ -983,7 +991,7 @@ pub fn dsv41VerifyImpl(self: *Trunk, ctx: *ForwardCtx, ids: []const u32) !mlx.ml
     const req = dsv41_state.requestOf(ctx);
     const scope = try dsv41_model.enterForward(m, req);
     defer scope.endForward();
-    if (m.loop) |lp| lp.cd_on = dsv41_loop.cdApplies(if (req) |r| r.thinking else false, req != null);
+    if (m.loop) |lp| lp.cd_on = loopCdFor(ctx, req);
     m.s = self.s;
     const st = try dsv41_model.ensureState(m);
     if (st.n != ctx.cache.step) return error.Dsv41CachePositionMismatch;

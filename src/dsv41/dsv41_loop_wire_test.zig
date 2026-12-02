@@ -13,6 +13,7 @@ const trunk_mod = @import("../trunk.zig");
 const model_mod = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
+const kv_cache = @import("../kv_cache.zig");
 const cooler_side = @import("../cooler_side.zig");
 const test_support = @import("../test_support.zig");
 const exl3 = @import("sushi_exl3");
@@ -24,9 +25,12 @@ const dsv41_forward = @import("dsv41_forward.zig");
 const dsv41_loop = @import("dsv41_loop.zig");
 const dsv41_lora = @import("dsv41_lora.zig");
 const dsv41_model = @import("dsv41_model.zig");
+const dsv41_pipelines = @import("dsv41_pipelines.zig");
 const dsv41_plan = @import("dsv41_plan.zig");
 const dsv41_prefix = @import("dsv41_prefix.zig");
+const dsv41_serving = @import("dsv41_serving.zig");
 const dsv41_state = @import("dsv41_state.zig");
+const dsv41_store = @import("dsv41_store.zig");
 const dsv41_warm = @import("dsv41_warm.zig");
 const dsv41_weights = @import("dsv41_weights.zig");
 
@@ -687,6 +691,35 @@ test "dsv41 loop wire: joined multi-row decode with mixed thinking_mask is bit-e
     try testing.expectEqualSlices(f32, solo_think, jvals[0..V]);
     try testing.expectEqualSlices(f32, solo_direct, jvals[V .. 2 * V]);
     try testing.expectEqualSlices(f32, solo_think, jvals[2 * V .. 3 * V]);
+
+    // ForwardCtx.enable_thinking = false overrides default Request.thinking = true (the --no-prefix-cache path
+    // where restoreTarget never runs), producing exact solo_direct logits through forwardDsv41With.
+    {
+        var req: dsv41_model.Request = .{}; // default thinking = true
+        defer req.deinit();
+        var kc = try kv_cache.KVCache.init(gpa, srv.config.num_hidden_layers);
+        defer kc.deinit();
+        var off: usize = 0;
+        var ctx: trunk_mod.ForwardCtx = .{
+            .cache = &kc,
+            .moe_seq_offset = &off,
+            .ssm_entries = null,
+            .capture_hidden = null,
+            .vision_embeddings = null,
+            .enable_thinking = false,
+        };
+        ctx.arch_ctx.dsv41.request = &req;
+        const p_arr = mlx.mlx_array_new_data(&prompt, &[_]c_int{ 1, prompt.len }, 2, .uint32);
+        defer _ = mlx.mlx_array_free(p_arr);
+        const p_lg = try dsv41_serving.forwardDsv41With(&srv.xfm, &ctx, p_arr, m);
+        _ = mlx.mlx_array_free(p_lg);
+        try testing.expect(!req.thinking);
+        const s_arr = mlx.mlx_array_new_data(&step_tok, &[_]c_int{ 1, 1 }, 2, .uint32);
+        defer _ = mlx.mlx_array_free(s_arr);
+        const s_lg = try dsv41_serving.forwardDsv41With(&srv.xfm, &ctx, s_arr, m);
+        defer _ = mlx.mlx_array_free(s_lg);
+        try testing.expectEqualSlices(f32, solo_direct, try evalSlice(s_lg));
+    }
 }
 
 test "dsv41 loop wire: DSpark verify partial accept and abortVerifyReq rollback of extra_rings (DSV41_STQ_TINY)" {
@@ -759,6 +792,14 @@ test "dsv41 loop wire: DSpark verify partial accept and abortVerifyReq rollback 
         const p = try dsv41_model.extend(m, &prompt, .last);
         _ = mlx.mlx_array_free(p);
         try testing.expectEqual(@as(usize, 1), req.state.?.extra_rings.len);
+        try testing.expectEqual(@as(usize, 1), req.state.?.verify_extra_rings.len);
+        // heldBytes accounts for st.verify_extra_rings beside st.verify_mh.
+        const held_with = dsv41_store.heldBytes(&req.state.?);
+        const saved_ver = req.state.?.verify_extra_rings;
+        req.state.?.verify_extra_rings = &.{};
+        const held_without = dsv41_store.heldBytes(&req.state.?);
+        req.state.?.verify_extra_rings = saved_ver;
+        try testing.expect(held_with > held_without);
 
         const v_lg = try dsv41_forward.verify(m, &verify_ids);
         _ = mlx.mlx_array_free(v_lg);
@@ -838,6 +879,23 @@ test "dsv41 loop wire: prefix-cache namespace isolation, extra_rings capture/res
     try testing.expect(!std.mem.eql(u8, k_stock, k_t2));
     try testing.expect(!std.mem.eql(u8, k_t2, k_cd));
     try testing.expect(!std.mem.eql(u8, k_stock, k_cd));
+
+    // 2b. D97 envelopeKeyFor, archWarmMarker, and scopeKey separate different loop adapter geometries
+    // (.trainer vs .sushi with identical core_start/core_end/depth/cd_armed).
+    const exp_sushi = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_pfx_sushi", &tiny_cfg, .{ .round = .sushi });
+    defer gpa.free(exp_sushi);
+    var srv_sushi = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_sushi, .depth = 2 }, false, true);
+    defer srv_sushi.deinit();
+    const mk: @import("../pipeline_manifest.zig").Key = .{ .build = "0123456789abcdef".*, .scope = "fedcba9876543210".* };
+    const env_tr = dsv41_plan.envelopeKeyFor(mk, srv_t2.model(), srv_t2.xfm.expert_stream, 64, 16, 1, false, false, 0, false);
+    const env_su = dsv41_plan.envelopeKeyFor(mk, srv_sushi.model(), srv_sushi.xfm.expert_stream, 64, 16, 1, false, false, 0, false);
+    try testing.expect(!std.mem.eql(u8, &env_tr, &env_su));
+    const wm_tr = arch.archWarmMarker(mk.scope, &srv_t2.config, srv_t2.model(), srv_t2.xfm.expert_stream, srv_t2.xfm.arch_state.dsv41.stq_experts, 16);
+    const wm_su = arch.archWarmMarker(mk.scope, &srv_sushi.config, srv_sushi.model(), srv_sushi.xfm.expert_stream, srv_sushi.xfm.arch_state.dsv41.stq_experts, 16);
+    try testing.expect(!std.mem.eql(u8, &wm_tr, &wm_su));
+    const sk_tr = dsv41_pipelines.scopeKey(&srv_t2.config);
+    const sk_su = dsv41_pipelines.scopeKey(&srv_sushi.config);
+    try testing.expect(!std.mem.eql(u8, &sk_tr, &sk_su));
 
     // 3. Billing: active loop bills loopResidentBytes + loopExtraRingBytes; stock stays strictly lower and byte-identical.
     try testing.expect(arch.residentExtra(&srv_t2.config) > arch.residentExtra(&srv_stock.config));
