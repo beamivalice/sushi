@@ -1309,6 +1309,24 @@ test "kld: a capture and a compare run on the cut Qwen pack, each pass bound at 
     try mlx.requireGpu();
     const t = std.testing;
     const dir = std.mem.span(std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest);
+    // Earlier tests in the shared `test-load` binary may already have latched MLX's process-wide TF32 flag;
+    // isolate this test's `MLX_ENABLE_TF32` and Cooler TF32 reading so capture runs with TF32 off and restores state.
+    const matmul = @import("tensor/matmul.zig");
+    const saved_env = if (std.c.getenv("MLX_ENABLE_TF32")) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_env) |v| {
+        _ = setenv("MLX_ENABLE_TF32", v, 1);
+        t.allocator.free(v);
+    } else {
+        _ = unsetenv("MLX_ENABLE_TF32");
+    };
+    const saved_tf32 = matmul.tf32_known;
+    const saved_test_tf32 = matmul.mlx_tf32_for_test;
+    defer {
+        matmul.mlx_tf32_for_test = saved_test_tf32;
+        matmul.cacheTf32ForTest(saved_tf32);
+    }
+    _ = unsetenv("MLX_ENABLE_TF32");
+    matmul.mlx_tf32_for_test = false;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;

@@ -964,6 +964,7 @@ test "a queued vision encode is refused when its bill no longer fits, and an ear
     var cfg = ModelConfig{ .num_hidden_layers = 0 };
     var model: LoadedModel = undefined;
     model.config = &cfg;
+    model.handle = null;
     model.vision_encoder = @ptrFromInt(@alignOf(VisionEncoder));
     vision_block_test_hook = Probe.tower;
     sch.services.vision.encode_available = Probe.available;
@@ -1070,6 +1071,7 @@ test "a restored prefix lets the encode skip its images, and the rest match a fu
     var cfg = ModelConfig{ .num_hidden_layers = 0, .qv_heads = 1 };
     var model: LoadedModel = undefined;
     model.config = &cfg;
+    model.handle = null;
     var encoder: VisionEncoder = .{ .allocator = testing.allocator, .s = mlx.mlx_default_cpu_stream_new() };
     model.vision_encoder = &encoder;
     vision_block_test_hook = Probe.tower;
@@ -1121,6 +1123,7 @@ test "a restored prefix lets the encode skip its images, and the rest match a fu
 
 test "an encoder on the engine's stream joins its tower's spans there, with no MLX call and no lend" {
     try mlx.requireGpu();
+    @import("test_rest.zig").releaseHeld();
     const Probe = struct {
         fn tower(_: VisionImagePixels) anyerror!mlx.mlx_array {
             const data = [_]f32{ 1, 2, 3, 4 };
@@ -1138,6 +1141,7 @@ test "an encoder on the engine's stream joins its tower's spans there, with no M
     var cfg = ModelConfig{ .num_hidden_layers = 0 };
     var model: LoadedModel = undefined;
     model.config = &cfg;
+    model.handle = null;
     var encoder: VisionEncoder = .{ .allocator = testing.allocator, .s = mlx.engine.stream() };
     model.vision_encoder = &encoder;
     vision_block_test_hook = Probe.tower;
@@ -1199,6 +1203,7 @@ test "undecoded images are decoded a window at a time, freed after their tower c
     var cfg = ModelConfig{ .num_hidden_layers = 0 };
     var model: LoadedModel = undefined;
     model.config = &cfg;
+    model.handle = null;
     var encoder: VisionEncoder = .{ .allocator = testing.allocator, .s = mlx.mlx_default_cpu_stream_new() };
     model.vision_encoder = &encoder;
     vision_block_test_hook = Probe.tower;
@@ -1274,6 +1279,7 @@ test "an encode refused for headroom after the restore names the bill of what it
     var cfg = ModelConfig{ .num_hidden_layers = 0, .qv_heads = 1 };
     var model: LoadedModel = undefined;
     model.config = &cfg;
+    model.handle = null;
     model.vision_encoder = @ptrFromInt(@alignOf(VisionEncoder));
     vision_block_test_hook = Probe.tower;
     sch.services.vision.encode_available = Probe.available;
@@ -1294,6 +1300,7 @@ test "an encode refused for headroom after the restore names the bill of what it
 
 test "an encode the engine or MLX refused settles its error: the request gets the refusal's class and the next starts clean" {
     try mlx.requireGpu();
+    @import("test_rest.zig").releaseHeld();
     const Probe = struct {
         var latch: ?[:0]const u8 = null;
         fn tower(_: VisionImagePixels) anyerror!mlx.mlx_array {
@@ -1317,6 +1324,7 @@ test "an encode the engine or MLX refused settles its error: the request gets th
     var cfg = ModelConfig{ .num_hidden_layers = 0 };
     var model: LoadedModel = undefined;
     model.config = &cfg;
+    model.handle = null;
     var encoder: VisionEncoder = .{ .allocator = testing.allocator, .s = mlx.engine.stream() };
     model.vision_encoder = &encoder;
     vision_block_test_hook = Probe.tower;
@@ -1375,6 +1383,7 @@ test "a refused encode logs its failure, never an encoded count" {
     var cfg = ModelConfig{ .num_hidden_layers = 0 };
     var model: LoadedModel = undefined;
     model.config = &cfg;
+    model.handle = null;
     model.vision_encoder = @ptrFromInt(@alignOf(VisionEncoder));
     vision_block_test_hook = Probe.tower;
     defer vision_block_test_hook = null;

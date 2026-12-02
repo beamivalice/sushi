@@ -6406,6 +6406,19 @@ test "dsv41 engine: a finished request's state is the next turn's deepest point,
         }
         if (through_record) {
             @import("dsv41_sched.zig").publishLive(&sch, &slot, &hc, turns[0..reply_end]);
+            // Without an SSD tier, publishing keeps the reply-end point live in RAM without arming idle disk flush.
+            try testing.expect(!sch.live_unflushed.load(.acquire));
+            try testing.expect(dsv41_prefix.liveOf(&hc).unflushed(null));
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const tmp_root = tmp_buf[0..try tmp.dir.realPath(testing.io, &tmp_buf)];
+            hc.disk = try @import("../kv_disk_cache.zig").DiskTier.init(a, testing.io, tmp_root, "dsv41-reply-end", 0, 128);
+            defer if (hc.disk) |*d| {
+                d.deinit();
+                hc.disk = null;
+            };
+            @import("dsv41_sched.zig").publishLive(&sch, &slot, &hc, turns[0..reply_end]);
             try testing.expect(sch.live_unflushed.load(.acquire));
             var target = try KVCache.initWithConfig(a, m.cfg.layers, dense);
             defer target.deinit();
