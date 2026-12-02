@@ -66,6 +66,12 @@ pub const Spec = struct {
     pub fn isTokenizePost(self: Spec, method: []const u8) bool {
         return self.tokenize_post and std.mem.eql(u8, method, "POST");
     }
+
+    /// True for routes that must not advertise wildcard CORS (`Access-Control-Allow-Origin: *`):
+    /// origin-guarded state/conversation routes, `/v1/tools`, and `/v1/update`.
+    pub fn restrictsCors(self: Spec) bool {
+        return self.cross_origin == .always or self.id == .tools or self.id == .update;
+    }
 };
 
 /// Every HTTP endpoint `server.handleConnection` dispatches.
@@ -96,7 +102,7 @@ pub const table = [_]Spec{
     .{ .id = .messages, .pattern = "/v1/messages", .allow = "POST", .text_gen_post = true },
     .{ .id = .messages_count_tokens, .pattern = "/v1/messages/count_tokens", .allow = "POST", .text_gen_post = true },
     .{ .id = .responses, .pattern = "/v1/responses", .allow = "GET, POST", .cross_origin = .ws_upgrade, .text_gen_post = true, .text_gen_get = true },
-    .{ .id = .responses_compact, .pattern = "/v1/responses/compact", .allow = "POST" },
+    .{ .id = .responses_compact, .pattern = "/v1/responses/compact", .allow = "POST", .cross_origin = .always },
 
     // Model discovery, residency, settings, cache, downloads, tools, updates.
     .{ .id = .models, .pattern = "/v1/models", .allow = "GET, HEAD" },
@@ -114,7 +120,7 @@ pub const table = [_]Spec{
     .{ .id = .update, .pattern = "/v1/update", .allow = "POST" },
 
     // Prefix routes (`/v1/responses/{id}`, `/v1/models/{id}`).
-    .{ .id = .responses_item, .pattern = "/v1/responses/", .match = .prefix, .allow = "GET, HEAD, DELETE" },
+    .{ .id = .responses_item, .pattern = "/v1/responses/", .match = .prefix, .allow = "GET, HEAD, DELETE", .cross_origin = .always },
     .{ .id = .models_item, .pattern = "/v1/models/", .match = .prefix, .allow = "GET, HEAD" },
 };
 
@@ -231,4 +237,9 @@ test "http_routes: text-gen, status, auth-exempt, and cross-origin classificatio
     try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/v1/slots/cancel"));
     try testing.expectEqual(CrossOriginGuard.none, crossOriginGuard("/v1/chat/completions"));
     try testing.expectEqual(CrossOriginGuard.none, crossOriginGuard("/v1/update"));
+}
+
+test "H-06: stored Responses item and compact routes require cross-origin protection" {
+    try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/v1/responses/resp_abc"));
+    try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/v1/responses/compact"));
 }

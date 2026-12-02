@@ -26,12 +26,17 @@ For anything that is not a vulnerability, use [GitHub issues](https://github.com
 sushi is designed as a **local inference server** running on a single machine. It is not designed for production
 deployment or untrusted network exposure.
 
-### Authentication
+### Authentication & Origin Protection
 - **Off by default.** With no key set, every request is served.
 - **`--api-key <token>`** (or `--api-key-env <VAR>`, which keeps the key out of the process table) requires the key on
   every request from another machine: `Authorization: Bearer`, `x-api-key`, HTTP Basic (key = password) or
-  `?api_key=`. `GET /health` and CORS preflight stay open.
+  `?api_key=`. `GET /health` and empty `OPTIONS` preflight responses stay open (`OPTIONS` returns `204` before route
+  dispatch and never executes any handler, including `/v1/tools`).
 - Loopback requests are trusted unless **`--api-key-strict`** is also given.
+- **Cross-origin guards:** state-mutating routes, `/v1/tools`, stored Responses endpoints (`/v1/responses/{id}`,
+  `/v1/responses/compact`), and `/v1/responses` WebSocket upgrades reject foreign browser `Origin` headers with `403`
+  and omit wildcard `Access-Control-Allow-Origin: *`. Stored response IDs use 128-bit CSPRNG hex tokens (`resp_<32 hex>`),
+  and non-upgrade `GET /v1/responses` requests return `426 Upgrade Required` before any model lookup or load.
 
 ### Recommendations
 - The default bind is `127.0.0.1:12345` (this Mac only). `--host 0.0.0.0` opens the server to the network; set

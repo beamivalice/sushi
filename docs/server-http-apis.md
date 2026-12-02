@@ -75,8 +75,13 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-tool-calling](serv
   request on another arch that names NO effort gets no server budget: Qwen3.8's template renders an absent word as
   low (`chat.ladderEffortFor`), whose preamble shortens the thought without truncating it. `/v1/responses`:
   `sequence_number` on every event, stateful via
-  `ResponseStore`, WS via Upgrade. Consecutive assistant input items (a `reasoning` item, a message, `function_call`s)
-  are ONE assistant turn, with or without the reasoning item (`responses.joinAssistantTurn`; two texts in a row stay
+  `ResponseStore` (128-bit CSPRNG hex IDs `resp_<32 hex>`, bounded LRU by both 256 entries and 64 MiB resident bytes;
+  per-WebSocket `WsLocalCache` bounded by 64 entries and 16 MiB), WS via Upgrade (`GET /v1/responses` without
+  `Upgrade: websocket` is rejected with `426 Upgrade Required` before any model route/load). `/v1/responses/{id}` and
+  `/v1/responses/compact` enforce same-origin checks for browser `Origin` headers (`403` on foreign origin) and omit
+  wildcard `Access-Control-Allow-Origin: *`. `input` arrays are capped at 8,192 items (`request_parse.MAX_INPUT_ITEMS`;
+  over-cap is a 400). Consecutive assistant input items (a `reasoning` item, a message, `function_call`s)
+  are ONE assistant turn accumulated in linear O(N) memory, with or without the reasoning item (`responses.joinAssistantTurn`; two texts in a row stay
   two turns). A replayed `reasoning` input item (`content[].reasoning_text`, else `summary[].summary_text`) is that
   turn's `reasoning_content`, and the
   store keeps it in the same field, so an input replay and a `previous_response_id` chain render the same prompt;
@@ -160,8 +165,9 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-tool-calling](serv
   `anthropic.zig`): text parts, Anthropic text and thinking blocks and Responses reasoning parts join by one rule
   (`chat.TextJoin`: an empty part drops, the rest join with `\n`), and its media parts render at the offset they sat
   at; a message that carries nothing is dropped by every reader (`Message.carriesNothing`, `WireMessages.push`); the
-  messages and tools are read from the body parsed with numbers as spelled (`request_parse.parseSpelled`) and
-  written by one writer, so `1.0` and `1e22` reach the template as the client sent them. Chat's `tools` is the body's
+  messages and tools are read from the single `.parse_numbers = false` body parse (`request_model.parseBodyObject` /
+  `request_ingress.parseBodyObject`) and
+  written by one writer, so `1.0` and `1e22` reach the template as the client sent them without a second full-body JSON parse. Chat's `tools` is the body's
   own top-level field (`request_parse.chatToolsJson`), never a text scan.
 - A Responses `text.format` (or the `response_format` alias) carries a schema only as `json_schema`: a schema beside type `text`, as on chat, is plain text. `/v1/responses/compact` generates nothing, so it reads only `model`, `input`, `instructions` and `previous_response_id` and accepts the rest of a Responses request (Codex's) unchecked.
 - **A Responses `tools` entry is served or refused by name** (`request_parse.toolsFault`): a `function` is served, and a `namespace` tool (Codex's `multi_agent_v1`) serves its member functions to the model under their own names (`request_parse.responsesFunctions`, one iterator for the prompt, the echo and the call check), so a member's name must not repeat any other function's. A call to a member comes back as a `function_call` item with `"namespace":"<name>"` beside `name` (Codex routes by that pair), built by the one `responses.appendFunctionCallItem` for the envelope, `output_item.added` and `output_item.done`, so stream and non-stream agree; history items carry the bare name. A namespace with no name, no non-empty `tools` array, or a member that is not a function is a 400 naming it. A hosted `web_search` (or any other type) is a 400 naming the tool; for Codex the setting is `web_search = "disabled"` in `config.toml`, which `sushi launch codex` writes.
@@ -284,9 +290,11 @@ before reading a completed stream and requires clean EOF.
   of the rule.
   Joined rows of several requests under one sampler draw in one call, each row under its own request's root and draw
   index (`sampler.sampleRowsLazy`): a draw on the engine never takes a shared or absent key, which it refuses (#106).
-- **Logprobs are not served**: `logprobs`, `top_logprobs` and Responses' `include` of `message.output_text.logprobs` are refused
-  (the sampling-fields table below), so no decode path computes, carries or lists one, and a reply's `logprobs` is `null`. A
-  stream's chat chunks carry no `logprobs` key, the legacy completions' chunks carry `"logprobs":null` as OpenAI's do.
+- **Logprobs**: `/v1/completions` serves whole integer `logprobs` in `0..20` (`request_fields.MAX_COMPLETION_LOGPROBS`,
+  matching the OpenAI spec; higher values are a 400 naming `'logprobs'`). On chat and Responses, `logprobs`, `top_logprobs`
+  and Responses' `include` of `message.output_text.logprobs` are refused (the sampling-fields table below), and a chat reply's
+  `logprobs` is `null`. A stream's chat chunks carry no `logprobs` key; legacy completions chunks carry `"logprobs":null` when
+  logprobs are not requested.
 - Sampling defaults for omitted fields: body > launch flags > model `generation_config.json` > hardcoded.
 - <a id="sampling-fields"></a>**The sampling fields, in the order they apply** (llama.cpp's default chain, with
   temperature first as vLLM does, so min-p reads probabilities after temperature). A field another server reads that
@@ -300,7 +308,7 @@ before reading a completed stream and requires clean EOF.
   | `min_p` | chat, completions, Responses (a Messages request carrying it is a 400: Anthropic has no such field) | served, 0..1, 0 or omitted off; no launch flag or model default | 4: keeps p ≥ `min_p` × the top p |
   | `typical_p`, `tfs_z` | all | accepted only at 1 | not run |
   | `top_a`, `mirostat`, `dry_multiplier`, `xtc_probability` | all | accepted only at 0 | not run |
-  | `logprobs`, `top_logprobs`, Responses `include: ["message.output_text.logprobs"]` | chat, completions, Responses | accepted only at the value that turns them off (chat `logprobs` false, `top_logprobs` 0, null); any other value is a 400 naming the field, and so is a legacy completion's integer `logprobs` at any value, 0 included | not served |
+  | `logprobs`, `top_logprobs`, Responses `include: ["message.output_text.logprobs"]` | chat, completions, Responses | `/v1/completions` serves integer `logprobs` `0..20` (`> 20` is a 400); chat `logprobs` false, `top_logprobs` 0, or null are off and any other value is a 400 naming the field | served on `/v1/completions` only (`0..20`) |
   | `suffix` | completions | null or `""` only; fill-in-the-middle is a 400 | |
   | `best_of` | completions | 1 only | |
   | `service_tier` | all | accepted and ignored: a billing hint with no meaning on a local server (Responses echoes it, escaped like every request string its hand-built envelope carries) | |
@@ -326,7 +334,7 @@ before reading a completed stream and requires clean EOF.
   built for a JSON writer or declared as a struct, and an `ErrorEnvelope` made by hand (`ErrorEnvelope{`, `: ErrorEnvelope = .{`); a reader declares its `error` field optional.
 - **A field the server reads is used or refused by name, never read as absent** (`request_fields.fault` / `request_fields.check` over `request_fields.rows`,
   one table for chat, completions, Messages, Responses and `/v1/responses/compact`: adding roles via `conversationFault`, `response_format.type` / `text.format.type`, `tools` via `request_parse.toolsFault`,
-  `tool_choice` via `chatToolChoiceFault` / `responsesToolChoiceShape` / `anthropicToolChoiceFault` (an object is a mode `tool_calls.parseToolChoice` honours, none, auto, any or required, or a function or tool it names; `allowed_tools` is refused by name), `logprobs` (refused on chat unless false, and on completions at any value), the Responses
+  `tool_choice` via `chatToolChoiceFault` / `responsesToolChoiceShape` / `anthropicToolChoiceFault` (an object is a mode `tool_calls.parseToolChoice` honours, none, auto, any or required, or a function or tool it names; `allowed_tools` is refused by name), `logprobs` (served `0..20` on `/v1/completions`, refused on chat unless false), the Responses
   strings (`instructions`, `previous_response_id`, `safety_identifier`, `prompt_cache_key`), `truncation` (auto or
   disabled) and `max_tool_calls` (on `/v1/responses` only, not `/v1/responses/compact`; the envelope echoes the whole number accepted, `3.0` as 3)): `max_tokens`/`max_completion_tokens` (Responses: `max_output_tokens`; the first positive one wins, a null or 0 leaves the next in force) and `seed` take an integer or a whole
   float (`7.0`); `temperature`, `top_p`, `top_k`, the penalties take a number; `stop` a string or
@@ -341,7 +349,7 @@ before reading a completed stream and requires clean EOF.
   logs `max_tokens clamped` at debug, and rides back as `X-Sushi-Max-Tokens-Cut: <requested> -> <granted>` on every
   generation surface, stream and not (`request_policy.clampMaxTokensFor`); a filled `max_tokens` is cut the same way,
   logs at debug only and adds no header. A tool name the call markup cannot carry (whitespace, quote, angle bracket) or a
-  repeated one is a 400, since the model's call to it would parse to nothing. `response_format` `strict: true` with a
+  repeated one is a 400 (checked in O(N) via `std.StringHashMap`, capped at 512 total tools per request across top-level and namespace members, `request_parse.MAX_TOOLS`), since the model's call to it would parse to nothing. `response_format` `strict: true` with a
   schema the grammar cannot enforce is a 400 naming the construct, on chat, Responses `text.format` and Anthropic
   `output_config.format` alike (`request_parse.strictSchemaFault`; Anthropic's format has no `strict` and counts as
   strict); without `strict` it falls back to the prompt, logged `[grammar]`. While tools are declared (and `tool_choice`

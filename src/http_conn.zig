@@ -70,12 +70,14 @@ pub fn peerIsLoopback(conn: *const Conn) bool {
     return http.ipIsLoopback(conn.stream.socket.address);
 }
 
-/// The request line decides the error envelope and whether an answer carries a body, so it is read before the reader
-/// can answer anything (a 431, a 413, the shutdown error).
+/// The request line decides the error envelope, HEAD body-omission, and restricted-CORS policy,
+/// so it is read before the reader can answer anything (a 431, a 413, the shutdown error, or pre-registry 503).
 fn noteRequestLine(stream: *Conn, head: []const u8) void {
     const line = http_head.requestLine(head);
-    stream.api = http.apiOfPath(line.target[0 .. std.mem.indexOfScalar(u8, line.target, '?') orelse line.target.len]);
+    const path = line.target[0 .. std.mem.indexOfScalar(u8, line.target, '?') orelse line.target.len];
+    stream.api = http.apiOfPath(path);
     stream.head_only = std.mem.eql(u8, line.method, "HEAD");
+    stream.cors_restricted = if (http_routes.find(path)) |r| r.restrictsCors() else false;
 }
 
 /// Bridge that lets a Conn route OpenAI-Responses output through a WebSocket
@@ -269,6 +271,9 @@ pub const Conn = struct {
     head_only: bool = false,
     /// A Content-Length response ends by length and can release its socket immediately.
     length_framed: bool = false,
+    /// True on origin-restricted routes (`/v1/responses/{id}`, `/v1/responses/compact`, `/v1/tools`,
+    /// state-mutating endpoints): omits wildcard `Access-Control-Allow-Origin: *` headers.
+    cors_restricted: bool = false,
     /// Set for one request when Qwen `high`/`max` was served as `xhigh`. The
     /// text is the log line; `effort_notice_json` is `,"effort_notice":"..."`.
     effort_notice: ?[]const u8 = null,
@@ -288,6 +293,7 @@ pub const Conn = struct {
         c.sse_headers_sent = false;
         c.head_only = false;
         c.length_framed = false;
+        c.cors_restricted = false;
         c.effort_notice = null;
         c.effort_notice_json = null;
         c.max_tokens_cut_len = 0;
@@ -521,6 +527,8 @@ pub fn writeMaxTokensCutHeader(stream: *Conn) !void {
     try stream.writeAllNoFlush("\r\nAccess-Control-Expose-Headers: X-Sushi-Max-Tokens-Cut\r\n");
 }
 
+const CORS_WILDCARD_HEADERS = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n";
+
 /// A response whose head carries `extra_headers` (complete `Name: value\r\n` lines), then closes: the 405's
 /// `Allow` and a 503's `Retry-After`.
 pub fn sendResponseWithHeaders(stream: *Conn, status: []const u8, content_type: []const u8, body: []const u8, extra_headers: []const u8) !void {
@@ -529,9 +537,10 @@ pub fn sendResponseWithHeaders(stream: *Conn, status: []const u8, content_type: 
         if (body.len > 0) try bridge.sendText(body);
         return;
     }
+    const cors = if (stream.cors_restricted) "" else CORS_WILDCARD_HEADERS;
     var hdr_buf: [768]u8 = undefined;
-    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}Connection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n\r\n", .{
-        status, content_type, body.len, extra_headers,
+    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}Connection: close\r\n{s}\r\n", .{
+        status, content_type, body.len, extra_headers, cors,
     }) catch return error.Overflow;
     try stream.writeAllNoFlush(hdr);
     stream.length_framed = true;
@@ -549,8 +558,9 @@ pub fn sendMethodNotAllowed(allocator: std.mem.Allocator, stream: *Conn, path: [
 
 /// The body-less answer to a HEAD request: the head a GET would send, its Content-Length included.
 fn sendHeadOnly(stream: *Conn, status: []const u8, content_type: []const u8, body_len: usize) !void {
+    const cors = if (stream.cors_restricted) "" else "Access-Control-Allow-Origin: *\r\n";
     var hdr_buf: [512]u8 = undefined;
-    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n", .{ status, content_type, body_len }) catch return error.Overflow;
+    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n{s}\r\n", .{ status, content_type, body_len, cors }) catch return error.Overflow;
     try stream.writeAllNoFlush(hdr);
     stream.length_framed = true;
     try stream.flush();
@@ -580,11 +590,13 @@ pub fn sendResponseFramed(stream: *Conn, status: []const u8, content_type: []con
         return;
     }
 
+    const cors = if (stream.cors_restricted) "" else CORS_WILDCARD_HEADERS;
     var hdr_buf: [512]u8 = undefined;
-    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n", .{
+    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n{s}", .{
         status,
         content_type,
         out_len,
+        cors,
     }) catch return error.Overflow;
     try stream.writeAllNoFlush(hdr);
     try writeEffortNoticeHeader(stream);
@@ -1129,12 +1141,14 @@ pub fn sendSseHeaders(stream: *Conn, kind: []const u8, allow_headers: []const u8
     try stream.writeAllNoFlush("HTTP/1.1 200 OK\r\n" ++
         "Content-Type: text/event-stream\r\n" ++
         "Cache-Control: no-cache\r\n" ++
-        "Connection: close\r\n" ++
-        "Access-Control-Allow-Origin: *\r\n" ++
-        "Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n" ++
-        "Access-Control-Allow-Headers: ");
-    try stream.writeAllNoFlush(allow_headers);
-    try stream.writeAllNoFlush("\r\n");
+        "Connection: close\r\n");
+    if (!stream.cors_restricted) {
+        try stream.writeAllNoFlush("Access-Control-Allow-Origin: *\r\n" ++
+            "Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n" ++
+            "Access-Control-Allow-Headers: ");
+        try stream.writeAllNoFlush(allow_headers);
+        try stream.writeAllNoFlush("\r\n");
+    }
     try writeEffortNoticeHeader(stream);
     try writeMaxTokensCutHeader(stream);
     try stream.writeAll("\r\n");
@@ -1591,6 +1605,12 @@ test "cross-origin policy: a foreign Origin is refused on the state-changing rou
         .{ .method = "POST", .path = "/v1/downloads", .headers = "Origin: http://evil.test\r\n", .refused = true },
         .{ .method = "POST", .path = "/v1/downloads/cancel", .headers = "Origin: http://evil.test\r\n", .refused = true },
         .{ .method = "POST", .path = "/v1/slots/cancel", .headers = "Origin: http://evil.test\r\n", .refused = true },
+        .{ .method = "GET", .path = "/v1/responses/resp_abc", .headers = "Origin: http://evil.test\r\n", .refused = true },
+        .{ .method = "DELETE", .path = "/v1/responses/resp_abc", .headers = "Origin: http://evil.test\r\n", .refused = true },
+        .{ .method = "POST", .path = "/v1/responses/compact", .headers = "Origin: http://evil.test\r\n", .refused = true },
+        .{ .method = "GET", .path = "/v1/responses/resp_abc", .headers = "Origin: http://localhost:12345\r\n", .refused = false },
+        .{ .method = "GET", .path = "/v1/responses/resp_abc", .headers = "", .refused = false },
+        .{ .method = "POST", .path = "/v1/responses/compact", .headers = "", .refused = false },
         .{ .method = "POST", .path = "/v1/slots/cancel", .headers = "Origin: http://localhost:12345\r\n", .refused = false },
         .{ .method = "POST", .path = "/v1/downloads", .headers = "Origin: http://localhost:12345\r\n", .refused = false },
         .{ .method = "POST", .path = "/metrics/enable", .headers = "Origin: http://localhost:12345\r\n", .refused = false },

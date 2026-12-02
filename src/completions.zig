@@ -70,11 +70,15 @@ fn parseCompletionPrompt(allocator: std.mem.Allocator, v: ?std.json.Value, vocab
             }
             const ids = try allocator.alloc(u32, arr.items.len);
             for (arr.items, ids) |item, *id| {
-                if (item != .integer or item.integer < 0 or item.integer >= vocab_size) {
+                const tok_id = request_parse.exactInt(item) orelse {
+                    allocator.free(ids);
+                    return .{ .invalid = "'prompt' token ids must be integers inside the model's vocabulary" };
+                };
+                if (tok_id < 0 or tok_id >= vocab_size) {
                     allocator.free(ids);
                     return .{ .invalid = "'prompt' token ids must be integers inside the model's vocabulary" };
                 }
-                id.* = @intCast(item.integer);
+                id.* = @intCast(tok_id);
             }
             return .{ .ids = ids };
         },

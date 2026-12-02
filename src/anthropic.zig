@@ -422,8 +422,6 @@ pub fn handleAnthropicMessages(
     const parsed = (try request_ingress.parseBodyObject(allocator, stream, body, "/v1/messages", true)) orelse return;
     defer parsed.deinit();
     const root = parsed.object;
-    const spelled = try request_parse.parseSpelled(allocator, body);
-    defer spelled.deinit();
 
     const req = (try request_ingress.checkFields(.messages, allocator, stream, root, "/v1/messages", true)) orelse return;
 
@@ -452,7 +450,7 @@ pub fn handleAnthropicMessages(
     var prompt: AnthropicPrompt = .{ .wire = WireMessages.init(allocator) };
     defer prompt.deinit();
     defer request_policy.clearEffortNotice(stream);
-    if (!try renderAnthropicPrompt(allocator, stream, lm, req, spelled.value.object, .messages, &prompt)) return;
+    if (!try renderAnthropicPrompt(allocator, stream, lm, req, root, .messages, &prompt)) return;
     if (!try request_ingress.checkMtpAllowed(allocator, stream, config, lm, req.flag("enable_mtp"))) return;
 
     const messages = &prompt.wire.messages;
@@ -591,7 +589,7 @@ const AnthropicRoute = enum {
 };
 
 /// Renders `root` into `p` exactly as /v1/messages prefills it; false once a 400 is sent. The conversation and the tools
-/// are read from `spelled` (`request_parse.parseSpelled`), which outlives `p`.
+/// are read from `spelled` (the single `.parse_numbers = false` `request_ingress.parseBodyObject` root), which outlives `p`.
 fn renderAnthropicPrompt(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, req: request_fields.Checked(.messages), spelled: std.json.ObjectMap, route: AnthropicRoute, p: *AnthropicPrompt) !bool {
     const tok = lm.tokenizer.?;
     const chat_config = lm.chat_config.?;
@@ -757,13 +755,11 @@ fn renderAnthropicPrompt(allocator: std.mem.Allocator, stream: *Conn, lm: *Loade
 pub fn handleAnthropicCountTokens(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, lm: *LoadedModel) !void {
     const parsed = (try request_ingress.parseBodyObject(allocator, stream, body, "/v1/messages/count_tokens", true)) orelse return;
     defer parsed.deinit();
-    const spelled = try request_parse.parseSpelled(allocator, body);
-    defer spelled.deinit();
     var prompt: AnthropicPrompt = .{ .wire = WireMessages.init(allocator) };
     defer prompt.deinit();
     defer request_policy.clearEffortNotice(stream);
     const req = (try request_ingress.checkFields(.messages, allocator, stream, parsed.object, "/v1/messages/count_tokens", true)) orelse return;
-    if (!try renderAnthropicPrompt(allocator, stream, lm, req, spelled.value.object, .count_tokens, &prompt)) return;
+    if (!try renderAnthropicPrompt(allocator, stream, lm, req, parsed.object, .count_tokens, &prompt)) return;
 
     var input_tokens = prompt.rendered.ids.len;
     var flat = try request_media.flattenMedia(allocator, prompt.wire.messages.items);

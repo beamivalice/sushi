@@ -5009,3 +5009,104 @@ test "a message role the surface cannot carry is refused 400 by name on every ge
         try t.expect(std.mem.indexOf(u8, responseBody(response), quoted) != null);
     }
 }
+
+test "H-06: /v1/responses/{id} and /v1/responses/compact refuse foreign origins and omit wildcard CORS" {
+    const t = std.testing;
+    const old_host = server_state.listen_host;
+    const old_port = server_state.listen_port;
+    defer {
+        server_state.listen_host = old_host;
+        server_state.listen_port = old_port;
+    }
+    server_state.listen_host = "127.0.0.1";
+    server_state.listen_port = 12345;
+    responses_api.initGlobalResponseStore(t.io, t.allocator);
+    defer responses_api.deinitGlobalResponseStore();
+    for ([_][]const u8{
+        "GET /v1/responses/resp_deadbeef HTTP/1.1\r\nOrigin: http://evil.test\r\n\r\n",
+        "DELETE /v1/responses/resp_deadbeef HTTP/1.1\r\nOrigin: http://evil.test\r\n\r\n",
+        "POST /v1/responses/compact HTTP/1.1\r\nOrigin: http://evil.test\r\nContent-Length: 2\r\n\r\n{}",
+    }) |raw_req| {
+        const response = try serveOneForTest(raw_req);
+        defer t.allocator.free(response);
+        try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 403 "));
+        try t.expect(std.mem.indexOf(u8, response, "Access-Control-Allow-Origin: *") == null);
+    }
+    // Even same-origin / non-browser requests on stored Responses endpoints must omit wildcard CORS.
+    const same = try serveOneForTest("GET /v1/responses/resp_missing HTTP/1.1\r\n\r\n");
+    defer t.allocator.free(same);
+    try t.expect(std.mem.startsWith(u8, same, "HTTP/1.1 404 "));
+    try t.expect(std.mem.indexOf(u8, same, "Access-Control-Allow-Origin: *") == null);
+}
+
+test "H-06: early readRequestWithin and pre-registry errors omit wildcard CORS on restricted routes" {
+    const t = std.testing;
+    const prev_cap = server_state.max_request_bytes.swap(4096, .monotonic);
+    defer server_state.max_request_bytes.store(prev_cap, .monotonic);
+
+    // Early 413 inside readRequestWithin on CORS-restricted routes must omit wildcard CORS.
+    for ([_][]const u8{
+        "POST /v1/responses/compact HTTP/1.1\r\nOrigin: http://evil.test\r\nContent-Type: text/plain\r\nContent-Length: 999999\r\n\r\n{",
+        "POST /v1/tools HTTP/1.1\r\nOrigin: http://evil.test\r\nContent-Type: text/plain\r\nContent-Length: 999999\r\n\r\n{",
+        "GET /v1/responses/resp_deadbeef HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n",
+    }) |raw_req| {
+        const resp = try serveOneForTest(raw_req);
+        defer t.allocator.free(resp);
+        try t.expect(std.mem.indexOf(u8, resp, "Access-Control-Allow-Origin: *") == null);
+    }
+
+    // Pre-registry 503 on a restricted route must also omit wildcard CORS.
+    const no_reg = try serveWithRegistryForTest(null, "GET /v1/responses/resp_deadbeef HTTP/1.1\r\nOrigin: http://evil.test\r\n\r\n", "");
+    defer t.allocator.free(no_reg);
+    try t.expect(std.mem.startsWith(u8, no_reg, "HTTP/1.1 503 "));
+    try t.expect(std.mem.indexOf(u8, no_reg, "Access-Control-Allow-Origin: *") == null);
+
+    // Open inference routes keep wildcard CORS on early errors.
+    const open_413 = try serveOneForTest("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 999999\r\n\r\n{");
+    defer t.allocator.free(open_413);
+    try t.expect(std.mem.startsWith(u8, open_413, "HTTP/1.1 413 "));
+    try t.expect(std.mem.indexOf(u8, open_413, "Access-Control-Allow-Origin: *") != null);
+}
+
+test "M-11: OPTIONS /v1/tools under --api-key-strict returns empty preflight without tools or wildcard CORS" {
+    const t = std.testing;
+    const prev_key = server_state.g_api_key;
+    const prev_strict = server_state.g_api_key_strict;
+    const old_host = server_state.listen_host;
+    const old_port = server_state.listen_port;
+    defer {
+        server_state.g_api_key = prev_key;
+        server_state.g_api_key_strict = prev_strict;
+        server_state.listen_host = old_host;
+        server_state.listen_port = old_port;
+    }
+    server_state.listen_host = "127.0.0.1";
+    server_state.listen_port = 12345;
+    server_state.g_api_key = "s3cret";
+    server_state.g_api_key_strict = true;
+
+    const opt = try serveOneForTest("OPTIONS /v1/tools HTTP/1.1\r\nOrigin: http://localhost:12345\r\nContent-Length: 15\r\n\r\n{\"browse\":true}");
+    defer t.allocator.free(opt);
+    try t.expect(std.mem.startsWith(u8, opt, "HTTP/1.1 204 "));
+    try t.expectEqual(@as(usize, 0), responseBody(opt).len);
+    try t.expect(std.mem.indexOf(u8, opt, "Access-Control-Allow-Origin: *") == null);
+
+    const post_no_key = try serveOneForTest("POST /v1/tools HTTP/1.1\r\nOrigin: http://localhost:12345\r\nContent-Length: 15\r\n\r\n{\"browse\":true}");
+    defer t.allocator.free(post_no_key);
+    try t.expect(std.mem.startsWith(u8, post_no_key, "HTTP/1.1 401 "));
+}
+
+test "M-16: plain GET /v1/responses without Upgrade websocket is rejected before model routing or load" {
+    const t = std.testing;
+    // With no scheduler (or before ensureLoaded), a non-upgrade GET /v1/responses must be
+    // rejected immediately as 426 Upgrade Required, never reaching model resolution/ensureLoaded.
+    const resp = try serveOneForTest("GET /v1/responses?model=/nonexistent/path HTTP/1.1\r\nOrigin: http://evil.test\r\n\r\n");
+    defer t.allocator.free(resp);
+    try t.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 426 "));
+    try t.expect(std.mem.indexOf(u8, resp, "Upgrade: websocket\r\n") != null);
+
+    // HEAD /v1/responses is not allowed on a WS-upgrade-only GET route.
+    const head_resp = try serveOneForTest("HEAD /v1/responses?model=/nonexistent/path HTTP/1.1\r\n\r\n");
+    defer t.allocator.free(head_resp);
+    try t.expect(std.mem.startsWith(u8, head_resp, "HTTP/1.1 405 "));
+}

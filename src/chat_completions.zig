@@ -75,10 +75,9 @@ pub fn handleChatCompletions(
 
     const req = (try request_ingress.checkFields(.chat, allocator, stream, root, "/v1/chat/completions", false)) orelse return;
 
-    // The messages and the tools are read with numbers as spelled (`request_parse.parseSpelled`).
-    const spelled = try request_parse.parseSpelled(allocator, body);
-    defer spelled.deinit();
-    const messages_val = spelled.value.object.get("messages") orelse {
+    // `request_ingress.parseBodyObject` parses once with `.parse_numbers = false`, so `root`
+    // already preserves client number spellings for messages and tools.
+    const messages_val = root.get("messages") orelse {
         log.warn("POST /v1/chat/completions -> 400 (missing messages)\n", .{});
         try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'messages' is a required field", 400);
         return;
@@ -145,7 +144,7 @@ pub fn handleChatCompletions(
 
     defer if (tools_json) |t| allocator.free(t);
     if (has_tools) {
-        tools_json = try request_parse.chatToolsJson(allocator, spelled.value.object);
+        tools_json = try request_parse.chatToolsJson(allocator, root);
         if (tool_calls_mod.toolChoiceNamesUndeclared(allocator, tool_choice, tools_json)) {
             log.warn("POST /v1/chat/completions -> 400 (tool_choice names an undeclared function)\n", .{});
             try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_arm.TOOL_CHOICE_UNDECLARED, 400);
