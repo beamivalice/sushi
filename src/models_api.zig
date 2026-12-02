@@ -11,6 +11,8 @@ const spec_types = @import("spec_types.zig");
 const mtp_depth_bounds = @import("mtp_depth_bounds.zig");
 const chat_mod = @import("chat.zig");
 const model_mod = @import("model.zig");
+const model_parse = @import("model_parse.zig");
+const model_weights = @import("model_weights.zig");
 const expert_quant = @import("expert_quant.zig");
 const effort_mod = @import("effort.zig");
 const log = @import("log.zig");
@@ -1168,7 +1170,7 @@ fn renderMemoryObject(
 ) ![]u8 {
     return std.fmt.allocPrint(allocator,
         \\{{"active_bytes":{d},"peak_bytes":{d},"available_bytes":{d},"total_bytes":{d},"max_safe_context":{d},"cache_bytes":{d},"kv_cache_bytes":{d},"owned_bytes":{d},"process_active_bytes":{d},"process_peak_bytes":{d},"process_metal_bytes":{d}{s}}}
-    , .{ active_mem, peak_mem, available_mem, metrics.getTotalMemBytes(), safe_ctx, cache_mem, kv_cache_mem, model_mod.ownedBytesTotal(), process.active, process.peak, process.metal, memory_json });
+    , .{ active_mem, peak_mem, available_mem, metrics.getTotalMemBytes(), safe_ctx, cache_mem, kv_cache_mem, model_weights.ownedBytesTotal(), process.active, process.peak, process.metal, memory_json });
 }
 
 /// KV of the hot prefix caches and the live slots; 0 before a scheduler exists.
@@ -1333,7 +1335,7 @@ test "packRevisionJson is the id, or null for a legacy pack" {
     if (!@hasDecl(fx, "yarn")) return error.SkipZigTest;
     const stamped_json = try std.mem.concat(testing.allocator, u8, &.{ "{\"pack_revision\":{\"id\":\"2.0\"},", fx.yarn[1..] });
     defer testing.allocator.free(stamped_json);
-    var cfg = try model_mod.parseConfigFromJson(testing.allocator, stamped_json);
+    var cfg = try model_parse.parseConfigFromJson(testing.allocator, stamped_json);
     defer cfg.deinit(testing.allocator);
     const stamped = try packRevisionJson(testing.allocator, &cfg);
     defer testing.allocator.free(stamped);
@@ -1836,7 +1838,7 @@ test "/v1/models rows, loaded or not, name each model's effort words and the one
         defer t.allocator.free(config_json);
         try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = config_json });
         try tmp.dir.writeFile(io, .{ .sub_path = "generation_config.json", .data = c.gen });
-        var cfg = model_mod.ModelConfig{ .model_type = c.arch, .gen_enable_thinking = (try model_mod.parseGenerationDefaultsFromJson(c.gen)).enable_thinking };
+        var cfg = model_mod.ModelConfig{ .model_type = c.arch, .gen_enable_thinking = (try model_parse.parseGenerationDefaultsFromJson(c.gen)).enable_thinking };
         var entry = model_registry_mod.LoadedModel{
             .allocator = t.allocator,
             .id = "m",

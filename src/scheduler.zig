@@ -48,6 +48,8 @@ const mtp_policy = @import("mtp_policy.zig");
 const mtp_round = @import("mtp_round.zig");
 const prefill_job = @import("prefill_job.zig");
 const model_mod = @import("model.zig");
+const model_parse = @import("model_parse.zig");
+const model_weights = @import("model_weights.zig");
 const chat_mod = @import("chat.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
 const metrics_mod = @import("metrics.zig");
@@ -1490,7 +1492,7 @@ pub const Scheduler = struct {
                 .load_serving_bill = self.services.storage.load_serving_bill,
             })) |bill|
                 bill
-            else if (model_mod.usesSushiQuantMemoryBill(owned.config))
+            else if (model_weights.usesSushiQuantMemoryBill(owned.config))
                 try load_streaming.residentColdLoadBillBytes(
                     self.io,
                     self.allocator,
@@ -4182,7 +4184,7 @@ test "complete keeps a slot in decoding until its pass is out, so admission neve
     defer sch.decoding.deinit(allocator);
     defer sch.deinitCleanupQueueForTest();
     defer sch.prefilling.deinit(allocator);
-    var cfg = try model_mod.parseConfigFromJson(allocator, @embedFile("fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(allocator, @embedFile("fixtures/glm5_config.json"));
     var model: LoadedModel = undefined;
     model.config = &cfg;
     model.handle = null;
@@ -6088,7 +6090,7 @@ test "ensureLoaded: a streamed pack with no ssd budget is gated at its RAM-tier 
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"chat_template\":\"x\"}" });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = buf[0..try tmp.dir.realPath(io, &buf)];
-    var cfg = try model_mod.parseConfig(io, testing.allocator, dir);
+    var cfg = try model_parse.parseConfig(io, testing.allocator, dir);
     defer cfg.deinit(testing.allocator);
     if (streaming_budget.ramDefaultTierFor(&cfg) == null) return error.SkipZigTest;
 

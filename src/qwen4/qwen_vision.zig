@@ -11,8 +11,10 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const ModelConfig = model_mod.ModelConfig;
-const Weights = model_mod.Weights;
+const Weights = model_weights.Weights;
 const log = @import("../log.zig");
 const common = @import("../vision_common.zig");
 const dflash = @import("../dflash.zig");
@@ -168,10 +170,9 @@ const Load = struct {
         q.* = try common.requantize(w.*, group, self.s);
         if (mlx.engine.isStream(self.s)) {
             if (q.*) |*lin| {
-                const model = @import("../model.zig");
-                try model.ownInPlace(lin.w);
-                try model.ownInPlace(lin.scales);
-                try model.ownInPlace(lin.biases);
+                try model_weights.ownInPlace(lin.w);
+                try model_weights.ownInPlace(lin.scales);
+                try model_weights.ownInPlace(lin.biases);
             }
         }
         _ = mlx.mlx_array_free(weights.take(key).?);
@@ -283,7 +284,7 @@ pub const QwenVision = struct {
                     try mlx.check(mlx.mlx_reshape(&patch_w, transposed, &flat_shape, 2, s));
                     // The flattened copy replaces the stored weight, which the resident bill names once.
                     try mlx.check(mlx.mlx_array_eval(patch_w));
-                    if (mlx.engine.isStream(s)) try @import("../model.zig").ownInPlace(patch_w);
+                    if (mlx.engine.isStream(s)) try @import("../model_weights.zig").ownInPlace(patch_w);
                     if (weights.take(fmtKey(&kbuf, prefix, "patch_embed.proj.weight"))) |stored| _ = mlx.mlx_array_free(stored);
                 },
                 // Already [out, C, kT, ps, ps] — flatten as-is.
@@ -1266,9 +1267,9 @@ test "qwen vision parity vs reference embeddings (QWEN_VISION_TEST_MODEL)" {
     const alloc = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
 
-    const config = try model_mod.parseConfig(io, alloc, dir);
+    const config = try model_parse.parseConfig(io, alloc, dir);
     try std.testing.expect(config.qwen_vision);
-    var weights = try model_mod.loadWeightsWithVision(io, alloc, dir);
+    var weights = try model_weights.loadWeightsWithVision(io, alloc, dir);
     defer weights.deinit();
     var qv = try QwenVision.init(alloc, config, &weights);
     defer qv.deinit();
@@ -1799,7 +1800,7 @@ test "qwen vision: the requantized tower stays within bf16's drift of the bf16 t
     const io = std.testing.io;
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = try @import("../test_models.zig").packPath(&dir_buf, "Qwen3.8-Flash-Next-Sushi-4bpw");
-    var config = model_mod.parseConfig(io, a, dir) catch return error.SkipZigTest;
+    var config = model_parse.parseConfig(io, a, dir) catch return error.SkipZigTest;
     defer config.deinit(a);
     if (!config.qwen_vision) return error.SkipZigTest;
     const house = try common.loadHouse(a, io);

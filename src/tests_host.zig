@@ -49,7 +49,7 @@ test {
     _ = @import("segment_cache.zig");
     _ = @import("metallib_path.zig");
     _ = @import("round_cost.zig");
-    _ = @import("bills.zig");
+    _ = @import("bills_test.zig");
     _ = @import("bills_machine.zig");
     _ = @import("bills_refusal.zig");
     _ = @import("bills_policy.zig");

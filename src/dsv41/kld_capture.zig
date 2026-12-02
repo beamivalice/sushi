@@ -22,6 +22,8 @@ const arch_config = @import("../arch/config.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const kld = @import("../kld.zig");
 const fixture_mod = @import("../kld_fixture.zig");
 const dsv = @import("dsv41_model.zig");
@@ -105,7 +107,7 @@ pub fn accepts(cfg: *const model.ModelConfig, opts: kld.Options) !bool {
 
 pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out) !bool {
     if (opts.command != .capture or !opts.layer_major) return false;
-    var cfg = try model.parseConfig(io, a, opts.model_dir);
+    var cfg = try model_parse.parseConfig(io, a, opts.model_dir);
     defer cfg.deinit(a);
     if (!try accepts(&cfg, opts)) return false;
     _ = try modeFromEnv();
@@ -1302,7 +1304,7 @@ const TinyLoaded = struct {
     fn init(a: std.mem.Allocator, io: std.Io, root: []const u8) !*TinyLoaded {
         const self = try a.create(TinyLoaded);
         errdefer a.destroy(self);
-        var config = try model.parseConfig(io, a, root);
+        var config = try model_parse.parseConfig(io, a, root);
         errdefer config.deinit(a);
         config.expert_streaming = true;
         config.expert_cache_bytes = 3 * config.num_hidden_layers * try dsv_stream.expertBytes(&config.dsv41.?);
@@ -1310,7 +1312,7 @@ const TinyLoaded = struct {
         config.test_skip_warm = true;
         self.loaded = .{ .allocator = a, .io = io, .config = config, .tok = try @import("../tokenizer.zig").loadTokenizer(io, a, root), .chat_config = undefined, .weights = undefined, .xfm = undefined };
         errdefer self.loaded.tok.deinit();
-        self.loaded.weights = try model.loadWeightsForConfig(io, a, root, &self.loaded.config, false);
+        self.loaded.weights = try model_weights.loadWeightsForConfig(io, a, root, &self.loaded.config, false);
         errdefer self.loaded.weights.deinit();
         self.loaded.xfm = try Trunk.init(io, a, self.loaded.config, &self.loaded.weights);
         return self;
@@ -1837,7 +1839,7 @@ test "deepseek_v41 layer-major capture: flags it takes and refuses, and the batc
 
 test "deepseek_v41 layer-major capture: with no --ssd-budget-gb the capture is still taken (DSV41_TINY)" {
     const io = std.Io.Threaded.global_single_threaded.io();
-    var cfg = try model.parseConfig(io, testing.allocator, try dsv_test.fixtureDir());
+    var cfg = try model_parse.parseConfig(io, testing.allocator, try dsv_test.fixtureDir());
     defer cfg.deinit(testing.allocator);
     const no_flag = kld.Options{ .command = .capture, .layer_major = true, .no_template = true, .tokens = 1 };
     try testing.expect(try accepts(&cfg, no_flag));
@@ -1847,7 +1849,7 @@ test "deepseek_v41 layer-major capture: with no budget the batch is sized from t
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = try dsv_test.fixtureDir();
-    var cfg = try model.parseConfig(io, a, dir);
+    var cfg = try model_parse.parseConfig(io, a, dir);
     defer cfg.deinit(a);
     const dc = cfg.dsv41.?;
     const floor = try captureFloor(io, a, &cfg, dir);
@@ -1886,7 +1888,7 @@ test "deepseek_v41 layer-major capture: an explicit budget sizes the batch as be
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = try dsv_test.fixtureDir();
-    var cfg = try model.parseConfig(io, a, dir);
+    var cfg = try model_parse.parseConfig(io, a, dir);
     defer cfg.deinit(a);
     const dc = cfg.dsv41.?;
     const floor = try captureFloor(io, a, &cfg, dir);
@@ -2088,7 +2090,7 @@ test "deepseek_v41 capture: the floor budget is the least the streamed load's pl
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = try dsv_test.fixtureDir();
-    var cfg = try model.parseConfig(io, a, dir);
+    var cfg = try model_parse.parseConfig(io, a, dir);
     defer cfg.deinit(a);
     const floor = try captureFloor(io, a, &cfg, dir);
     const plan = try model_load_streaming.planExpertStreaming(io, a, &cfg, dir, floor, false);
@@ -2110,7 +2112,7 @@ test "kld: deepseek_v41 refuses by name what its module-owned state cannot honor
 test "kld: a deepseek_v41 load with no budget takes the RAM default, and a box outside the tiers is refused by name (DSV41_TINY)" {
     const dir = try dsv_test.fixtureDir();
     const io = std.Io.Threaded.global_single_threaded.io();
-    var cfg = try model.parseConfig(io, testing.allocator, dir);
+    var cfg = try model_parse.parseConfig(io, testing.allocator, dir);
     defer cfg.deinit(testing.allocator);
     if (streaming_budget.ramDefaultTierFor(&cfg) == null) {
         try testing.expectError(error.ExpertStreamingRequired, kld.loadModel(io, testing.allocator, .{ .model_dir = dir }));
@@ -2144,14 +2146,14 @@ test "kld: a deepseek_v41 teacher captures and compare reads it back (DSV41_TINY
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = try arena.dupe(u8, path_buf[0..try tmp.dir.realPath(io, &path_buf)]);
 
-    var config = try model.parseConfig(io, allocator, dir);
+    var config = try model_parse.parseConfig(io, allocator, dir);
     config.expert_streaming = true;
     config.expert_cache_bytes = 3 * config.num_hidden_layers * try dsv41_stream.expertBytes(&config.dsv41.?);
     config.expert_source_dir = try allocator.dupe(u8, dir);
     var loaded = kld.Loaded{ .allocator = allocator, .io = io, .config = config, .tok = try tokenizer_mod.loadTokenizer(io, allocator, root), .chat_config = undefined, .weights = undefined, .xfm = undefined };
     defer loaded.config.deinit(allocator);
     defer loaded.tok.deinit();
-    loaded.weights = try model.loadWeightsForConfig(io, allocator, dir, &loaded.config, false);
+    loaded.weights = try model_weights.loadWeightsForConfig(io, allocator, dir, &loaded.config, false);
     defer loaded.weights.deinit();
     loaded.xfm = try trunk_mod.Trunk.init(io, allocator, loaded.config, &loaded.weights);
     defer loaded.xfm.deinit();
@@ -2195,7 +2197,7 @@ test "deepseek_v41 layer-major capture runs end to end and resumes on a Sushi Co
     const out_dir = try std.fmt.allocPrint(a, "{s}/cap", .{root});
     defer a.free(out_dir);
 
-    var config = try model.parseConfig(io, a, root);
+    var config = try model_parse.parseConfig(io, a, root);
     config.expert_streaming = true;
     config.expert_cache_bytes = 3 * config.num_hidden_layers * try dsv_stream.expertBytes(&config.dsv41.?);
     config.expert_source_dir = try a.dupe(u8, root);
@@ -2213,7 +2215,7 @@ test "deepseek_v41 layer-major capture runs end to end and resumes on a Sushi Co
     defer loaded.config.deinit(a);
     loaded.tok = try tokenizer_mod.loadTokenizer(io, a, root);
     defer loaded.tok.deinit();
-    loaded.weights = try model.loadWeightsForConfig(io, a, root, &loaded.config, false);
+    loaded.weights = try model_weights.loadWeightsForConfig(io, a, root, &loaded.config, false);
     defer loaded.weights.deinit();
     loaded.xfm = try model_load_weights.initTrunk(io, a, &loaded.config, &loaded.weights);
     defer loaded.xfm.deinit();

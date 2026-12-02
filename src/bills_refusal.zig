@@ -2,6 +2,7 @@
 //! and budget-below texts (MLX-free, host tier).
 const std = @import("std");
 const model_mod = @import("model.zig");
+const model_weights = @import("model_weights.zig");
 const log = @import("log.zig");
 const bills_machine = @import("bills_machine.zig");
 const testing = std.testing;
@@ -49,7 +50,7 @@ pub fn warnUserWireLimit() void {
     var buf: [384]u8 = undefined;
     const limits = [2]u64{ bills_machine.readSysctlU64("vm.global_user_wire_limit"), bills_machine.readSysctlU64("vm.user_wire_limit") };
     const c = bills_machine.ceilingNow();
-    if (userWireWarning(&buf, model_mod.ownedBytesTotal(), limits, c.declared orelse 0, c.total_ram)) |line|
+    if (userWireWarning(&buf, model_weights.ownedBytesTotal(), limits, c.declared orelse 0, c.total_ram)) |line|
         log.warn("{s}\n", .{line});
 }
 

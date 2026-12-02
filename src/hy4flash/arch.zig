@@ -51,7 +51,7 @@ pub const repack: arch_config.Repack = .{ .hidden_key = "routed_expert_hidden_si
 pub const ubench = @import("ubench.zig");
 
 /// What a streamed load keeps resident, which the preflight sizes the load by (`hy4_load.streamedSplit`).
-pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model.zig").ResidentSplit {
+pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model_weights.zig").ResidentSplit {
     return try load.streamedSplit(io, allocator, model_dir, config);
 }
 /// Every Hy4-Flash load runs on Sushi Cooler: there is no MLX arm to opt out to.
@@ -484,7 +484,7 @@ test "hy4 arch: the warm's marker follows the draft count and the trunk banks' r
 
 test "hy4 arch: planRecord refuses keeps_tower without vision weights and avoids Hy4TowerUnbilled once degraded" {
     const own = try config_file.parseText(config_file.release_file);
-    var w = @import("../model.zig").Weights.init(std.testing.allocator);
+    var w = @import("../model_weights.zig").Weights.init(std.testing.allocator);
     defer w.deinit();
     var m: @import("hy4_model.zig").Model = undefined;
     m.config = own;

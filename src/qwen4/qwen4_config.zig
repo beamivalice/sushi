@@ -4,6 +4,8 @@ const qwen4_config = @import("qwen4_config.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const mlx = @import("../mlx.zig");
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const qwen4_exp = @import("qwen4_exp.zig");
 const ModelConfig = model_mod.ModelConfig;
@@ -11,14 +13,14 @@ const fixtures = @import("qwen4_fixtures.zig");
 const QWEN4_GOOD_FIELDS = fixtures.good_fields;
 const QWEN4_SHIPPED = fixtures.shipped;
 const QWEN4_YARN = fixtures.yarn;
-const cfgF32 = model_mod.cfgF32;
-const cfgField = model_mod.cfgField;
-const cfgInt = model_mod.cfgInt;
-const loadWeightsStreaming = model_mod.loadWeightsStreaming;
-const parseConfigFromJson = model_mod.parseConfigFromJson;
+const cfgF32 = model_parse.cfgF32;
+const cfgField = model_parse.cfgField;
+const cfgInt = model_parse.cfgInt;
+const loadWeightsStreaming = model_weights.loadWeightsStreaming;
+const parseConfigFromJson = model_parse.parseConfigFromJson;
 const qwen4CaseJson = fixtures.caseJson;
-const setConfigOverrides = model_mod.setConfigOverrides;
-const streamingResidentSplit = model_mod.streamingResidentSplit;
+const setConfigOverrides = model_parse.setConfigOverrides;
+const streamingResidentSplit = model_weights.streamingResidentSplit;
 const testing = std.testing;
 
 /// One qwen4_exp integer bound, read strictly: wrong-typed or negative refuses.
@@ -293,8 +295,8 @@ fn yarnMscale(factor: f32) f32 {
     return 0.1 * @log(@as(f32, factor)) + 1.0;
 }
 
-const streamingWeightKey = model_mod.streamingWeightKey;
-const fusedConvShape = model_mod.fusedConvShape;
+const streamingWeightKey = model_weights.streamingWeightKey;
+const fusedConvShape = model_weights.fusedConvShape;
 
 /// Flash-Next decodes concurrent slots as per-row decode ticks of one forward (`forwardQwen4DecodeRows`); a streamed load keeps the padded batch.
 pub fn supportsBatchedRows(config: anytype) bool {

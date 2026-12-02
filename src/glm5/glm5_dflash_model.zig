@@ -581,7 +581,7 @@ test "GLM overlay verifier past the sparse threshold on a reserved request commi
 fn verifierCommitCase(latent_bits: u8, prompt: usize) !void {
     const a = std.testing.allocator;
     const s = mlx.gpuStream();
-    var weights = @import("../model.zig").Weights.init(a);
+    var weights = @import("../model_weights.zig").Weights.init(a);
     defer weights.deinit();
     var cfg = try forward.completeFixture(&weights);
     cfg.max_position_embeddings = @max(cfg.max_position_embeddings, @as(u32, @intCast(prompt + 16)));
@@ -699,7 +699,7 @@ fn consumingCommitCase(latent_bits: u8, in_flight: bool) !void {
 fn consumingCommitCaseSeeded(latent_bits: u8, in_flight: bool, seed_bytes: usize) !void {
     const a = std.testing.allocator;
     const s = mlx.gpuStream();
-    var weights = @import("../model.zig").Weights.init(a);
+    var weights = @import("../model_weights.zig").Weights.init(a);
     defer weights.deinit();
     const cfg = try forward.completeFixture(&weights);
     var iterator = weights.map.iterator();
@@ -770,7 +770,7 @@ fn consumingCommitCaseSeeded(latent_bits: u8, in_flight: bool, seed_bytes: usize
     try std.testing.expect(!request.failed);
 }
 
-fn randomizedFixture(weights: *@import("../model.zig").Weights, s: mlx.mlx_stream) !@import("../model.zig").ModelConfig {
+fn randomizedFixture(weights: *@import("../model_weights.zig").Weights, s: mlx.mlx_stream) !@import("../model.zig").ModelConfig {
     const cfg = try forward.completeFixture(weights);
     var iterator = weights.map.iterator();
     var seed: usize = 41;
@@ -790,7 +790,7 @@ test "GLM grouped verification gives every request exactly what it gets alone" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
     const s = mlx.gpuStream();
-    var weights = @import("../model.zig").Weights.init(a);
+    var weights = @import("../model_weights.zig").Weights.init(a);
     defer weights.deinit();
     const cfg = try randomizedFixture(&weights, s);
     var target = try forward.Model.load(a, cfg, &weights, s);
@@ -845,7 +845,7 @@ test "GLM one verified row and its commit equal a serial decode step" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
     const s = mlx.gpuStream();
-    var weights = @import("../model.zig").Weights.init(a);
+    var weights = @import("../model_weights.zig").Weights.init(a);
     defer weights.deinit();
     const cfg = try randomizedFixture(&weights, s);
     var target = try forward.Model.load(a, cfg, &weights, s);
@@ -889,7 +889,7 @@ test "GLM plain rows of several requests advance each exactly as its serial deco
     try mlx.requireGpu();
     const a = std.testing.allocator;
     const s = mlx.gpuStream();
-    var weights = @import("../model.zig").Weights.init(a);
+    var weights = @import("../model_weights.zig").Weights.init(a);
     defer weights.deinit();
     const cfg = try randomizedFixture(&weights, s);
     var target = try forward.Model.load(a, cfg, &weights, s);
@@ -935,7 +935,7 @@ test "GLM plain rows of several requests advance each exactly as its serial deco
 
 /// The fixture with distinct embedding and head rows: the stock rows are all alike, so every
 /// token embeds the same and every logit ties.
-fn distinctRowsFixture(weights: *@import("../model.zig").Weights, s: mlx.mlx_stream) !@import("../model.zig").ModelConfig {
+fn distinctRowsFixture(weights: *@import("../model_weights.zig").Weights, s: mlx.mlx_stream) !@import("../model.zig").ModelConfig {
     const cfg = try randomizedFixture(weights, s);
     for ([_][]const u8{ "model.language_model.embed_tokens.weight", "lm_head.weight" }, 0..) |key, k| {
         var codes: [4 * 32]u32 = undefined;
@@ -970,7 +970,7 @@ test "GLM a round cut to a shorter budget commits the uncut path's prefix, ends 
     try mlx.requireGpu();
     const a = std.testing.allocator;
     const s = mlx.gpuStream();
-    var weights = @import("../model.zig").Weights.init(a);
+    var weights = @import("../model_weights.zig").Weights.init(a);
     defer weights.deinit();
     const cfg = try randomizedFixture(&weights, s);
     var target = try forward.Model.load(a, cfg, &weights, s);

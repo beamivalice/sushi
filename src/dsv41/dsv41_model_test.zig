@@ -10,6 +10,7 @@ const kernels = @import("dsv41_kernels.zig");
 const engram = @import("dsv41_engram.zig");
 const source = @import("dsv41_source.zig");
 const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const exl3 = @import("sushi_exl3");
 const expert_usage = @import("../expert_usage.zig");
 const store_mod = @import("dsv41_store.zig");
@@ -129,14 +130,14 @@ pub fn fixtureDir() ![]const u8 {
     return std.mem.span(raw);
 }
 
-pub fn loadFixture(dir: []const u8, name: []const u8) !model_mod.Weights {
+pub fn loadFixture(dir: []const u8, name: []const u8) !model_weights.Weights {
     const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/{s}", .{ dir, name }, 0);
     defer testing.allocator.free(path);
-    var w = model_mod.Weights.init(testing.allocator);
+    var w = model_weights.Weights.init(testing.allocator);
     errdefer w.deinit();
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
-    try model_mod.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
+    try model_weights.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
     return w;
 }
 
@@ -179,7 +180,7 @@ fn compareCos(label: []const u8, got: []const f32, want: []const f32, tol: f32, 
     }
 }
 
-pub fn tokens(sc: *Scope, fx: *model_mod.Weights) ![]u32 {
+pub fn tokens(sc: *Scope, fx: *model_weights.Weights) ![]u32 {
     const ids = try sc_mod.hostI32(try sc.astype(fx.get("ids").?, .int32));
     const out = try testing.allocator.alloc(u32, ids.len);
     for (ids, out) |v, *o| o.* = @intCast(v);
@@ -356,7 +357,7 @@ test "dsv41 fixture: with the QAT round trips on, the layers up to the first rou
 /// The fused arm's traces of layers 0 to 2 against the reference's: before a routing near-tie can flip an expert,
 /// the GPU's f32 matmul noise is all that separates them. On TF32 tiles (MLX's first reading holds for the process) a
 /// product keeps 10 mantissa bits of each operand, and by layer 2 MLX's own op chain lands 7 units of 2^-10 off.
-fn expectTracesMatchFixture(sc: *Scope, got: *const Trace, fx: *model_mod.Weights) !void {
+fn expectTracesMatchFixture(sc: *Scope, got: *const Trace, fx: *model_weights.Weights) !void {
     const tol: f32 = if ((try @import("../tensor/matmul.zig").gpu()).tf32) 16.0 / 1024.0 else 4e-3;
     var checked: usize = 0;
     for (got.items.items) |it| {
@@ -2488,12 +2489,12 @@ test "dsv41 owned: every weight array of an STQ load with DSpark lies in a sushi
     var outside: usize = 0;
     for (m.owned.items) |a| {
         try mlx.check(mlx.mlx_array_eval(a));
-        if (model_mod.ownsPointer(mlx.mlx_array_data_uint8(a))) continue;
+        if (model_weights.ownsPointer(mlx.mlx_array_data_uint8(a))) continue;
         outside += 1;
         try testing.expect(std.mem.indexOfScalar(?*anyopaque, mlx_made.items, a.ctx) != null);
     }
     try testing.expectEqual(mlx_made.items.len, outside);
-    for (m.dspark.?.stq) |rb| for (rb.storage()[0..9]) |a| try testing.expect(model_mod.ownsPointer(mlx.mlx_array_data_uint8(a)));
+    for (m.dspark.?.stq) |rb| for (rb.storage()[0..9]) |a| try testing.expect(model_weights.ownsPointer(mlx.mlx_array_data_uint8(a)));
     try testing.expect(m.built.ragged > 0 and m.built.widened > 0 and m.built.stacks > 0);
     const audit = try memoryAudit(m.gpa, m.owned.items, if (m.dspark) |*ds| ds else null);
     try testing.expectEqual(outside, audit.mlx_arrays);
@@ -3299,10 +3300,10 @@ test "dsv41 initEngram: mid-loop failure unwinds without double-free or uninitia
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
 
-    var w = model_mod.Weights.init(testing.allocator);
+    var w = model_weights.Weights.init(testing.allocator);
     defer w.deinit();
     const putZeros = struct {
-        fn run(map: *model_mod.Weights, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, st: S) !void {
+        fn run(map: *model_weights.Weights, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, st: S) !void {
             var arr = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(arr);
             try mlx.check(mlx.mlx_zeros(&arr, shape.ptr, @intCast(shape.len), dt, st));
@@ -3356,10 +3357,10 @@ test "dsv41 initDspark: head layout mismatch unwinds without double-freeing bank
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
 
-    var w = model_mod.Weights.init(testing.allocator);
+    var w = model_weights.Weights.init(testing.allocator);
     defer w.deinit();
     const putZeros = struct {
-        fn run(map: *model_mod.Weights, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, st: S) !void {
+        fn run(map: *model_weights.Weights, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, st: S) !void {
             var arr = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(arr);
             try mlx.check(mlx.mlx_zeros(&arr, shape.ptr, @intCast(shape.len), dt, st));

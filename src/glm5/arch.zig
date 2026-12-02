@@ -55,7 +55,7 @@ pub fn trailingPackLayers(config: *const Config) u32 {
 pub const pack_layout: arch_config.PackLayout = .{ .prefix = "model.language_model", .stamped = true, .head = .trailing, .refuses_rate_groups = true };
 pub const parseConfig = config_file.parseFamily;
 
-pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model.zig").ResidentSplit {
+pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model_weights.zig").ResidentSplit {
     return try @import("glm5_diagnostic.zig").streamedSplit(io, allocator, model_dir, config.num_hidden_layers);
 }
 

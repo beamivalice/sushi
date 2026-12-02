@@ -4,6 +4,7 @@
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const model = @import("model.zig");
+const model_weights = @import("model_weights.zig");
 const exl3 = @import("sushi_exl3");
 
 const A = mlx.mlx_array;
@@ -86,10 +87,10 @@ fn parallelMemcpy(dst: []u8, src: []const u8) void {
 pub fn widenF32(x: A) !?A {
     if (mlx.mlx_array_dtype(x) != .bfloat16) return null;
     const n = mlx.mlx_array_size(x);
-    if (n * 4 < model.importFloor(mlx.engine.own_weights)) return null;
+    if (n * 4 < model_weights.importFloor(mlx.engine.own_weights)) return null;
     const src = std.mem.bytesAsSlice(u16, try hostBytes(x, n * 2));
-    var region: ?*model.MappedRegion = try model.ownedRegion(n * 4);
-    errdefer if (region) |r| model.destroyRegion(r);
+    var region: ?*model_weights.MappedRegion = try model_weights.ownedRegion(n * 4);
+    errdefer if (region) |r| model_weights.destroyRegion(r);
     const dst = std.mem.bytesAsSlice(u32, region.?.ptr[0 .. n * 4]);
     const Ctx = struct { dst: []align(1) u32, src: []align(1) const u16 };
     parallelFor(n, 4 << 20, 1 << 20, Ctx{ .dst = dst, .src = src }, struct {
@@ -97,7 +98,7 @@ pub fn widenF32(x: A) !?A {
             for (c.dst[lo..hi], c.src[lo..hi]) |*d, b| d.* = @as(u32, b) << 16;
         }
     }.run);
-    return try model.wrapOwned(&region, mlx.getShape(x), .float32);
+    return try model_weights.wrapOwned(&region, mlx.getShape(x), .float32);
 }
 
 /// An fp8 weight's `[ceil(out / 32), in / 32]` block scales, each row repeated down its 32 weight rows, as
@@ -109,10 +110,10 @@ pub fn repeatRows(scales: A, out: usize) !?A {
     const cols: usize = @intCast(sh[1]);
     if (out > blocks * 32) return error.OwnedSourceLayout;
     const total = blocks * 32 * cols;
-    if (total < model.importFloor(mlx.engine.own_weights)) return null;
+    if (total < model_weights.importFloor(mlx.engine.own_weights)) return null;
     const src = try hostBytes(scales, blocks * cols);
-    var region: ?*model.MappedRegion = try model.ownedRegion(total);
-    errdefer if (region) |r| model.destroyRegion(r);
+    var region: ?*model_weights.MappedRegion = try model_weights.ownedRegion(total);
+    errdefer if (region) |r| model_weights.destroyRegion(r);
     const dst = region.?.ptr[0..total];
     const Ctx = struct { dst: []u8, src: []const u8, cols: usize };
     const min_blocks = if (cols == 0) blocks + 1 else @max(@as(usize, 1), (4 << 20) / (32 * cols));
@@ -128,7 +129,7 @@ pub fn repeatRows(scales: A, out: usize) !?A {
             }
         }
     }.run);
-    return try model.wrapOwned(&region, &.{ @intCast(out), @intCast(cols) }, mlx.mlx_array_dtype(scales));
+    return try model_weights.wrapOwned(&region, &.{ @intCast(out), @intCast(cols) }, mlx.mlx_array_dtype(scales));
 }
 
 /// How `stack` joins its parts.
@@ -152,7 +153,7 @@ pub fn stack(parts: []const A, kind: StackKind) !?A {
     const dtype = mlx.mlx_array_dtype(first);
     var total: usize = 0;
     for (parts) |p| total += mlx.mlx_array_size(p) * item;
-    if (total < model.importFloor(mlx.engine.own_weights)) return null;
+    if (total < model_weights.importFloor(mlx.engine.own_weights)) return null;
     const sh0 = mlx.getShape(first);
     if (kind == .trellis and sh0.len != 4) return error.OwnedSourceLayout;
     const ndim = sh0.len + @intFromBool(kind == .experts);
@@ -187,8 +188,8 @@ pub fn stack(parts: []const A, kind: StackKind) !?A {
             },
         }
     }
-    var region: ?*model.MappedRegion = try model.ownedRegion(total);
-    errdefer if (region) |r| model.destroyRegion(r);
+    var region: ?*model_weights.MappedRegion = try model_weights.ownedRegion(total);
+    errdefer if (region) |r| model_weights.destroyRegion(r);
     const out = region.?.ptr[0..total];
     var at: usize = 0;
     const interleaved = kind == .trellis or (kind == .cols and shape[0] > 1);
@@ -233,7 +234,7 @@ pub fn stack(parts: []const A, kind: StackKind) !?A {
             at += bytes;
         }
     }
-    return try model.wrapOwned(&region, shape[0..ndim], dtype);
+    return try model_weights.wrapOwned(&region, shape[0..ndim], dtype);
 }
 
 /// Called after group `g`'s source arrays are copied, so the caller can free them before the next group.
@@ -279,14 +280,14 @@ pub fn raggedOwned(s: mlx.mlx_stream, banks: []const exl3.Bank, order: exl3.form
         rows += @intCast(e);
     }
 
-    var regions: [9]?*model.MappedRegion = @splat(null);
-    errdefer for (regions) |r| if (r) |p| model.destroyRegion(p);
+    var regions: [9]?*model_weights.MappedRegion = @splat(null);
+    errdefer for (regions) |r| if (r) |p| model_weights.destroyRegion(p);
     for (0..3) |pi| {
         const in: usize = if (pi == 2) inter else hidden;
         const out: usize = if (pi == 2) hidden else inter;
-        regions[pi] = try model.ownedRegion(trellis_bytes[pi]);
-        regions[3 + pi] = try model.ownedRegion(rows * in * 2);
-        regions[6 + pi] = try model.ownedRegion(rows * out * 2);
+        regions[pi] = try model_weights.ownedRegion(trellis_bytes[pi]);
+        regions[3 + pi] = try model_weights.ownedRegion(rows * in * 2);
+        regions[6 + pi] = try model_weights.ownedRegion(rows * out * 2);
     }
     var at: [9]usize = @splat(0);
     for (banks, 0..) |bank, g| {
@@ -309,9 +310,9 @@ pub fn raggedOwned(s: mlx.mlx_stream, banks: []const exl3.Bank, order: exl3.form
         const in: c_int = @intCast(if (pi == 2) inter else hidden);
         const out: c_int = @intCast(if (pi == 2) hidden else inter);
         const rc: c_int = @intCast(rows);
-        arrays[pi] = try model.wrapOwned(&regions[pi], &.{@intCast(trellis_bytes[pi] / 2)}, .uint16);
-        arrays[3 + pi] = try model.wrapOwned(&regions[3 + pi], &.{ rc, in }, .float16);
-        arrays[6 + pi] = try model.wrapOwned(&regions[6 + pi], &.{ rc, out }, .float16);
+        arrays[pi] = try model_weights.wrapOwned(&regions[pi], &.{@intCast(trellis_bytes[pi] / 2)}, .uint16);
+        arrays[3 + pi] = try model_weights.wrapOwned(&regions[3 + pi], &.{ rc, in }, .float16);
+        arrays[6 + pi] = try model_weights.wrapOwned(&regions[6 + pi], &.{ rc, out }, .float16);
     }
     var rb = try exl3.Ragged.initPools(s, @intCast(hidden), @intCast(inter), pools[0..banks.len], arrays[0..3].*, arrays[3..6].*, arrays[6..9].*);
     rb.tile_major = order == .pair_major;
@@ -344,7 +345,7 @@ pub fn audit(gpa: std.mem.Allocator, arrays: []const A) !Audit {
         const bytes: u64 = mlx.mlx_array_size(a) * mlx.mlx_array_itemsize(a);
         // A weight the engine wraps may be a strided view, which has no host pointer of its own: its store's does.
         const ptr: ?[*]const u8 = if (mlx.engine.isOurs(a)) mlx.engine.storePointer(a) else mlx.mlx_array_data_uint8(a);
-        if (ptr != null and model.ownsPointer(ptr)) {
+        if (ptr != null and model_weights.ownsPointer(ptr)) {
             out.owned_arrays += 1;
             out.owned_bytes += bytes;
             continue;
@@ -428,7 +429,7 @@ test "owned weights: the owned ragged bank is exl3.Ragged.init's storage, meta, 
         try testing.expectEqual(want.rates[g], got.rates[g]);
     }
     for (want.storage(), got.storage()) |w, a| try expectSameBytes(w, a);
-    for (0..3) |pi| try testing.expect(model.ownsPointer(mlx.mlx_array_data_uint8(got.trellis[pi])) and model.ownsPointer(mlx.mlx_array_data_uint8(got.suh[pi])) and model.ownsPointer(mlx.mlx_array_data_uint8(got.svh[pi])));
+    for (0..3) |pi| try testing.expect(model_weights.ownsPointer(mlx.mlx_array_data_uint8(got.trellis[pi])) and model_weights.ownsPointer(mlx.mlx_array_data_uint8(got.suh[pi])) and model_weights.ownsPointer(mlx.mlx_array_data_uint8(got.svh[pi])));
     // Each view reads the same shape at the same offset into its storage.
     for (want.views[0..want.view_count], got.views[0..got.view_count]) |wv, gv| {
         for ([3]exl3.Proj{ wv.gate, wv.up, wv.down }, [3]exl3.Proj{ gv.gate, gv.up, gv.down }, 0..) |wp, gp, pi| {
@@ -472,7 +473,7 @@ test "owned weights: the stacks are mlx_concatenate_axis's bytes on each axis" {
         const got = (try stack(&parts, c.kind)).?;
         defer _ = mlx.mlx_array_free(got);
         try expectSameBytes(want, got);
-        try testing.expect(model.ownsPointer(mlx.mlx_array_data_uint8(got)));
+        try testing.expect(model_weights.ownsPointer(mlx.mlx_array_data_uint8(got)));
     }
     model.import_min_bytes = 1 << 20;
     const tiny = try randomArray(&rng, &.{ 1, 8 }, .float16);
@@ -501,7 +502,7 @@ test "owned weights: a bf16 tensor widens to MLX's astype f32 bits, NaN, Inf and
     const got = (try widenF32(x)).?;
     defer _ = mlx.mlx_array_free(got);
     try expectSameBytes(want, got);
-    try testing.expect(model.ownsPointer(mlx.mlx_array_data_uint8(got)));
+    try testing.expect(model_weights.ownsPointer(mlx.mlx_array_data_uint8(got)));
     const f32_bits = std.mem.bytesAsSlice(u32, mlx.mlx_array_data_uint8(got).?[0 .. special.len * 4]);
     try testing.expectEqual(@as(u32, 0x7fc00000), f32_bits[0]);
     try testing.expectEqual(@as(u32, 0xff800000), f32_bits[3]);
@@ -532,7 +533,7 @@ test "owned weights: a stack whose wrap fails gives its region back once, on MLX
         mlx.engine.own_weights = engine_side;
         defer mlx.engine.own_weights = false;
         const owned0 = model.owned_bytes.load(.monotonic);
-        const regions0 = model.ownedRegionCount();
+        const regions0 = model_weights.ownedRegionCount();
         // Each part's host read is one checked call; the next is the wrap's evaluation.
         mlx.fault.arm(parts.len + 1);
         const got = stack(&parts, .experts);
@@ -541,7 +542,7 @@ test "owned weights: a stack whose wrap fails gives its region back once, on MLX
         try testing.expectError(error.MlxError, got);
         mlx.engine.close();
         try testing.expectEqual(owned0, model.owned_bytes.load(.monotonic));
-        try testing.expectEqual(regions0, model.ownedRegionCount());
+        try testing.expectEqual(regions0, model_weights.ownedRegionCount());
     }
 }
 

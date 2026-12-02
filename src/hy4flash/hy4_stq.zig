@@ -4,7 +4,7 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
-const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const exl3 = @import("sushi_exl3");
 const trunk_stq = @import("../trunk_stq.zig");
 const Arr = mlx.mlx_array;
@@ -273,7 +273,7 @@ pub var finished_launches: u64 = 0;
 
 /// `<base>` as a trellis bank when the pack stores `<base>.trellis` (its views go to `owned`), else null. A bank in a
 /// pack without `trunk_quant` (`dec` null), off the 128 grid or at a rate the table lacks is refused by name.
-pub fn load(w: *const model_mod.Weights, base: []const u8, dec: ?exl3.format.Decode, owned: *std.ArrayList(Arr), gpa: std.mem.Allocator, s: mlx.mlx_stream) !?Bank {
+pub fn load(w: *const model_weights.Weights, base: []const u8, dec: ?exl3.format.Decode, owned: *std.ArrayList(Arr), gpa: std.mem.Allocator, s: mlx.mlx_stream) !?Bank {
     const t = (try trunk_stq.load(w, base, dec, owned, gpa, s)) orelse return null;
     return .{ .w = t.w, .suh = t.s, .svh = t.b, .dec = dec.? };
 }
@@ -322,7 +322,7 @@ pub fn decodeDense(gpa: std.mem.Allocator, s: mlx.mlx_stream, b: Bank) !Arr {
 /// the trellis `trellis_pm`, pair-major), rate groups in order, as one tile-major ragged bank the clamped chain reads, or
 /// null for a layer without them (a BF16 pack). The storage is owned regions (`owned_weights.raggedOwned`), as every
 /// engine-resident STQ load's. The pack's tensors become views of that storage, so the layer's bytes stay resident once.
-pub fn loadExperts(w: *model_mod.Weights, l: usize, s: mlx.mlx_stream, gpa: std.mem.Allocator) !?exl3.Ragged {
+pub fn loadExperts(w: *model_weights.Weights, l: usize, s: mlx.mlx_stream, gpa: std.mem.Allocator) !?exl3.Ragged {
     var banks: [exl3.group_layout.max_groups]exl3.Bank = undefined;
     var n: usize = 0;
     while (n < banks.len) : (n += 1) {

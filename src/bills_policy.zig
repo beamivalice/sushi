@@ -12,6 +12,7 @@ const cooler_side = @import("cooler_side.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const trunk = @import("trunk.zig");
 const model_mod = @import("model.zig");
+const model_weights = @import("model_weights.zig");
 const model_settings = @import("model_settings.zig");
 const log = @import("log.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
@@ -712,7 +713,7 @@ pub fn expertStreamingGateBytes(resident_bytes: u64, cache_bytes: u64, fill_peak
 /// The draft head's coarse lm_head copy: built only with MTP on, from an affine head (a trellis head has no packed rows to shrink).
 /// On a Cooler load each of its three buffers (packed rows, scales, biases) is billed at the size class the engine's pool
 /// takes for it: the Qwen STQ 2.75 cut's 227 MiB of rows take 232.
-pub fn rerankCoarseBill(split: model_mod.ResidentSplit, config: *const model_mod.ModelConfig, mtp_on: bool, coarse_bits: u32) u64 {
+pub fn rerankCoarseBill(split: model_weights.ResidentSplit, config: *const model_mod.ModelConfig, mtp_on: bool, coarse_bits: u32) u64 {
     if (!mtp_on or split.mtp == 0 or coarse_bits == 0 or split.stq_head) return 0;
     if (!cooler_side.onEngine(config))
         return mtp_mod.rerankCoarseBytes(@intCast(config.vocab_size), @intCast(config.hidden_size), coarse_bits);

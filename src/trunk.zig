@@ -189,12 +189,13 @@ pub const KVQuantConfig = kv_quant.KVQuantConfig;
 pub const KvCacheChoice = kv_quant.KvCacheChoice;
 
 const model_mod = @import("model.zig");
+const model_weights = @import("model_weights.zig");
 pub const log = @import("log.zig");
 const round_cost_mod = @import("round_cost.zig");
 const group_cost_mod = @import("mtp_group_cost.zig");
 
 pub const ModelConfig = model_mod.ModelConfig;
-pub const Weights = model_mod.Weights;
+pub const Weights = model_weights.Weights;
 
 /// The trunk's scalar constants, made together: a refused one frees those made before it.
 pub const ScalarConsts = struct {

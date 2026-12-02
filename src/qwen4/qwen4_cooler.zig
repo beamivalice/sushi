@@ -315,6 +315,7 @@ test "qwen4 plan: keepInFixedSlice refuses null slots under sealed pool and make
 const Trunk = @import("../trunk.zig").Trunk;
 const layer_weights = @import("../layer_weights.zig");
 const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 
 /// Every weight a Flash-Next load holds: the trunk's, the final mixer's and the MTP head's.
 pub fn appendWeights(xfm: *const Trunk, vec: mlx.mlx_vector_array) !void {
@@ -357,7 +358,7 @@ pub fn ownBuiltWeights(xfm: *const Trunk) !void {
     for (0..n) |i| {
         try mlx.check(mlx.mlx_vector_array_get(&items[i], all, i));
     }
-    try model.ownInPlaceBatch(xfm.allocator, items);
+    try model_weights.ownInPlaceBatch(xfm.allocator, items);
 }
 
 test "qwen4 cooler: ownBuiltWeights packs pool-built trunk weights into 1 owned slab with bit-exact bytes and zero leaks" {
@@ -371,7 +372,7 @@ test "qwen4 cooler: ownBuiltWeights packs pool-built trunk weights into 1 owned 
     defer scope.end();
     mlx.engine.close();
 
-    const regions0 = model.ownedRegionCount();
+    const regions0 = model_weights.ownedRegionCount();
     const owned0 = model.owned_bytes.load(.monotonic);
     const mapped0 = mlx.engine.stats().mapped_bytes;
 
@@ -410,9 +411,9 @@ test "qwen4 cooler: ownBuiltWeights packs pool-built trunk weights into 1 owned 
     try mlx.check(mlx.mlx_multiply(&xfm.head.w, h2, scale, s));
 
     try ownBuiltWeights(&xfm);
-    try t.expectEqual(regions0 + 1, model.ownedRegionCount());
+    try t.expectEqual(regions0 + 1, model_weights.ownedRegionCount());
     for ([_]mlx.mlx_array{ xfm.emb.w, xfm.emb.s, xfm.head.w }) |arr| {
-        try t.expect(model.ownsPointer(mlx.engine.storePointer(arr)));
+        try t.expect(model_weights.ownsPointer(mlx.engine.storePointer(arr)));
     }
     const got0 = mlx.mlx_array_data_float32(xfm.emb.w).?[0..64];
     const got1 = mlx.mlx_array_data_float32(xfm.emb.s).?[0..32];
@@ -426,7 +427,7 @@ test "qwen4 cooler: ownBuiltWeights packs pool-built trunk weights into 1 owned 
         p.* = .{};
     }
     mlx.engine.close();
-    try t.expectEqual(regions0, model.ownedRegionCount());
+    try t.expectEqual(regions0, model_weights.ownedRegionCount());
     try t.expectEqual(owned0, model.owned_bytes.load(.monotonic));
     try t.expectEqual(mapped0, mlx.engine.stats().mapped_bytes);
 }
@@ -442,7 +443,7 @@ test "qwen4 cooler: ownBuiltWeights discovers and slab-owns every Linear-only we
     defer scope.end();
     mlx.engine.close();
 
-    const regions0 = model.ownedRegionCount();
+    const regions0 = model_weights.ownedRegionCount();
     const owned0 = model.owned_bytes.load(.monotonic);
     const mapped0 = mlx.engine.stats().mapped_bytes;
 
@@ -542,9 +543,9 @@ test "qwen4 cooler: ownBuiltWeights discovers and slab-owns every Linear-only we
     }
 
     try ownBuiltWeights(&xfm);
-    try t.expectEqual(regions0 + 1, model.ownedRegionCount());
+    try t.expectEqual(regions0 + 1, model_weights.ownedRegionCount());
     for (pool_arrs, 0..) |arr, idx| {
-        try t.expect(model.ownsPointer(mlx.engine.storePointer(arr)));
+        try t.expect(model_weights.ownsPointer(mlx.engine.storePointer(arr)));
         const got = mlx.mlx_array_data_float32(arr).?[0..16];
         for (got, 0..) |g, j| {
             const want: f32 = @as(f32, @floatFromInt(idx * 100 + j + 1)) * 2.0;
@@ -557,7 +558,7 @@ test "qwen4 cooler: ownBuiltWeights discovers and slab-owns every Linear-only we
         a.* = .{};
     }
     mlx.engine.close();
-    try t.expectEqual(regions0, model.ownedRegionCount());
+    try t.expectEqual(regions0, model_weights.ownedRegionCount());
     try t.expectEqual(owned0, model.owned_bytes.load(.monotonic));
     try t.expectEqual(mapped0, mlx.engine.stats().mapped_bytes);
 }

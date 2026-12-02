@@ -2016,6 +2016,8 @@ printf '%s\n' \
   'pub fn f() void { _ = @import(("prefix_" ++ "cache\x2ezig")); const p = "prefix_cache.zig"; _ = @import(p); }' > "$TMP/t/src/prefix_cache_commit.zig"
 printf '%s\n' \
   'comptime { _ = @import(comptime "kv_disk_" ++ "cache.zig"); }' > "$TMP/t/src/kv_disk_persist.zig"
+printf '%s\n' \
+  'comptime { _ = @import(("model_" ++ "parse.zig")); }' > "$TMP/t/src/model.zig"
 expect_red "grouped @import in fn body" 'src/scheduler/evade.zig:2:15 \[scheduler-leaf-import\] f: forbidden leaf @import("../server.zig")'
 expect_red "escaped string @import in fn body" 'src/scheduler/evade.zig:3:15 \[scheduler-leaf-import\] f: forbidden leaf @import("../server.zig")'
 expect_red "concatenated string @import in fn body" 'src/scheduler/evade.zig:4:15 \[scheduler-leaf-import\] f: forbidden leaf @import("../server.zig")'
@@ -2034,6 +2036,44 @@ expect_red "arch-model-leaf-import comptime grouped concat @import" 'src/dsv41/d
 expect_red "cache-cycle-layer grouped concat escaped @import in fn body" 'src/prefix_cache_commit.zig:1:23 \[cache-cycle-layer\] f: forbidden prefix-cache upward/peer @import("prefix_cache.zig")'
 expect_red "cache-cycle-layer non-literal @import in fn body" 'src/prefix_cache_commit.zig:1:97 \[cache-cycle-layer\] f: forbidden non-literal @import(...)'
 expect_red "cache-cycle-layer comptime concat @import" 'src/kv_disk_persist.zig:1:16 \[cache-cycle-layer\] -: forbidden kv-disk upward/peer @import("kv_disk_cache.zig")'
+expect_red "model-layer-import comptime grouped concat @import" 'src/model.zig:1:16 \[model-layer-import\] -: forbidden layer @import("model_parse.zig")'
+
+# rule model-layer-import
+tree
+printf '%s\n' \
+  'const mp = @import("model_parse.zig");' \
+  'const mw = @import("model_weights.zig");' \
+  'const ww = @import("weights_where.zig");' \
+  'const log = @import("log.zig");' \
+  'pub const Log = @import("log.zig");' \
+  'pub const info = log.info;' \
+  'pub fn fwd(x: u32) u32 { return log.f(x); }' \
+  'pub fn useAll() void { _ = .{ mp, mw, ww, log }; }' > "$TMP/t/src/model.zig"
+expect_red "model.zig upward import of model_parse.zig" 'src/model.zig:1:12 \[model-layer-import\] -: forbidden layer @import("model_parse.zig")'
+expect_red "model.zig upward import of model_weights.zig" 'src/model.zig:2:12 \[model-layer-import\] -: forbidden layer @import("model_weights.zig")'
+expect_red "model.zig upward import of weights_where.zig" 'src/model.zig:3:12 \[model-layer-import\] -: forbidden layer @import("weights_where.zig")'
+expect_red "model.zig pub const module re-export shim" 'src/model.zig:5:11 \[model-layer-import\] Log: forbidden re-export shim'
+expect_red "model.zig pub const symbol re-export shim" 'src/model.zig:6:11 \[model-layer-import\] info: forbidden re-export shim'
+expect_red "model.zig pub fn forwarder shim" 'src/model.zig:7:8 \[model-layer-import\] fwd: forbidden forwarder shim'
+
+tree
+mkdir -p "$TMP/t/src/dsv41"
+printf '%s\n' 'const m = @import("mlx.zig");' 'const mw = @import("model_weights.zig");' 'pub fn f() void { _ = m; _ = mw; }' > "$TMP/t/src/model_parse.zig"
+printf '%s\n' 'const mp = @import("model_parse.zig");' 'const ww = @import("weights_where.zig");' 'pub fn f() void { _ = mp; _ = ww; }' > "$TMP/t/src/model_weights.zig"
+printf '%s\n' 'const mp = @import("model_parse.zig");' 'const d = @import("dsv41/dsv41_model.zig");' 'pub fn f() void { _ = mp; _ = d; }' > "$TMP/t/src/weights_where.zig"
+expect_red "model_parse.zig MLX import" 'src/model_parse.zig:1:11 \[model-layer-import\] -: forbidden layer @import("mlx.zig")'
+expect_red "model_parse.zig model_weights import" 'src/model_parse.zig:2:12 \[model-layer-import\] -: forbidden layer @import("model_weights.zig")'
+expect_red "model_weights.zig model_parse import" 'src/model_weights.zig:1:12 \[model-layer-import\] -: forbidden layer @import("model_parse.zig")'
+expect_red "model_weights.zig weights_where import" 'src/model_weights.zig:2:12 \[model-layer-import\] -: forbidden layer @import("weights_where.zig")'
+expect_red "weights_where.zig model_parse import" 'src/weights_where.zig:1:12 \[model-layer-import\] -: forbidden layer @import("model_parse.zig")'
+expect_red "weights_where.zig concrete arch import" 'src/weights_where.zig:2:11 \[model-layer-import\] -: forbidden layer @import("dsv41/dsv41_model.zig")'
+
+tree
+printf '%s\n' 'const reg = @import("arch/registry.zig");' 'pub const served = reg.registered_model_types;' 'pub const ModelConfig = struct { x: u32 = 0 };' > "$TMP/t/src/model.zig"
+printf '%s\n' 'const m = @import("model.zig");' 'pub fn p() m.ModelConfig { return .{}; }' > "$TMP/t/src/model_parse.zig"
+printf '%s\n' 'const m = @import("model.zig");' 'pub fn w() m.ModelConfig { return .{}; }' > "$TMP/t/src/model_weights.zig"
+printf '%s\n' 'const m = @import("model.zig");' 'const mw = @import("model_weights.zig");' 'pub fn ww() void { _ = m; _ = mw; }' > "$TMP/t/src/weights_where.zig"
+expect_green "valid acyclic model/model_parse/model_weights/weights_where DAG stays green"
 
 tree
 mkdir -p "$TMP/t/src/scheduler"

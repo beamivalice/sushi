@@ -3,6 +3,7 @@
 //! values. The rows splice inside the model's own pass (`Model.VisionRows`). Images only: no video processor.
 const std = @import("std");
 const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const mlx = @import("../mlx.zig");
 const chat = @import("../chat.zig");
 const log = @import("../log.zig");
@@ -67,7 +68,7 @@ pub fn preproc(config: *const model.ModelConfig) chat.VisionPreproc {
     return .{ .mode = .hy4flash, .patch = v.patch, .tps = 1, .merge = v.merge, .min_pixels = min_pixels, .max_pixels = max_pixels };
 }
 
-pub fn initTower(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model.Weights) !Tower {
+pub fn initTower(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights) !Tower {
     const v = (config.hy4flash orelse return error.MissingVisionWeights).vision orelse return error.MissingVisionWeights;
     if (weights.get("vit.embeddings.patch_embedding.weight") == null) return error.MissingVisionWeights;
     var tower = try hy4_vision.Tower.init(allocator, v, weights);

@@ -2,12 +2,13 @@ const std = @import("std");
 const arch_config = @import("../arch/config.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
 const ModelConfig = model_mod.ModelConfig;
-const cfgF32 = model_mod.cfgF32;
-const cfgInt = model_mod.cfgInt;
-const cfgObject = model_mod.cfgObject;
-const parseConfigFromJson = model_mod.parseConfigFromJson;
-const parseVisionProcessorDefaultsFromJson = model_mod.parseVisionProcessorDefaultsFromJson;
+const cfgF32 = model_parse.cfgF32;
+const cfgInt = model_parse.cfgInt;
+const cfgObject = model_parse.cfgObject;
+const parseConfigFromJson = model_parse.parseConfigFromJson;
+const parseVisionProcessorDefaultsFromJson = model_parse.parseVisionProcessorDefaultsFromJson;
 const testing = std.testing;
 
 /// A test that parses this arch's config needs the arch built (`-Darchs`).

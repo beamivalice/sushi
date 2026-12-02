@@ -1,7 +1,7 @@
 //! A native GLM decode step past the latent's page grid: the cache it grows holds one layer's old copy at once.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
-const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const fwd = @import("glm5_forward.zig");
 const mlxPeakOver = @import("../test_support.zig").mlxPeakOver;
 
@@ -53,7 +53,7 @@ test "a native GLM decode step past the latent's page grid holds beside the grow
     const s = mlx.gpuStream();
     var over: usize = 0;
     var grows: usize = 0;
-    var weights = model.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     const cfg = try fwd.nonzeroDecodeFixtureLayers(&weights, tiny_layers, 16384);
     var net = try fwd.Model.load(a, cfg, &weights, s);

@@ -3,6 +3,7 @@
 //! run on its plans and in the region its load measured (D97, D98), which the model bill holds.
 const std = @import("std");
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
 const ledger = @import("../ledger.zig");
 const bills = @import("../bills.zig");
 const bills_policy = @import("../bills_policy.zig");
@@ -262,7 +263,7 @@ const static_bill = @import("../static_bill.zig");
 test "hy4 bill: a refusal beside a running request names the max_tokens a re-send is held for and then served at, on the connection thread's wire too" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
+    var config = try model_parse.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
     defer config.deinit(a);
     var l: ledger.Ledger = .{};
     config.static_prefill_chunk = 4096;
@@ -310,7 +311,7 @@ test "hy4 bill: a refusal beside a running request names the max_tokens a re-sen
 test "hy4 bill: a load that streams with a cache bias plans too (D102), so it is on the ledger" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
+    var config = try model_parse.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
     defer config.deinit(a);
     config.expert_streaming = true;
     config.expert_resident = false;
@@ -335,7 +336,7 @@ const LinearArena = struct {
 test "hy4 bill: a load on the ledger prices its context first at the min's terms and arena, then fixes the widest chunk whose measured arena and request fit the room, and refuses with the numbers when the min's do not" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
+    var config = try model_parse.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
     defer config.deinit(a);
     const kv = bills_policy.defaultKvBits(&config);
     const b: bills_ledger.ChunkBounds = .{ .min = 512, .max = 8192 };
@@ -390,7 +391,7 @@ test "hy4 bill: a load on the ledger prices its context first at the min's terms
 test "hy4 bill: a load on the ledger refuses before it records its plans only where its choice refuses with no arena at all, a refusal every measured arena then gives too; an auto context only when not one token fits" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
+    var config = try model_parse.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
     defer config.deinit(a);
     const b: bills_ledger.ChunkBounds = .{ .min = 512, .max = 8192 };
     const narrow = ledgerTerms(&config, bills_policy.defaultKvBits(&config), b.min).?;
@@ -426,7 +427,7 @@ test "hy4 bill: a load on the ledger refuses before it records its plans only wh
 test "hy4 bill: the widest chunk below the chosen one whose arena and request hold a context beside the model bill, and none when no narrower rung does" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
+    var config = try model_parse.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
     defer config.deinit(a);
     const kv = bills_policy.defaultKvBits(&config);
     var b: bills_ledger.ChunkBounds = .{ .min = 512, .max = 8192 };
@@ -444,7 +445,7 @@ test "hy4 bill: the widest chunk below the chosen one whose arena and request ho
 test "hy4 bill: a request's copy of its state is billed at its own size up to the writer's permit, not at the permit whatever its length" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
+    var config = try model_parse.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
     defer config.deinit(a);
     const kv = bills_policy.defaultKvBits(&config);
     const c = config.hy4flash.?;
@@ -464,7 +465,7 @@ test "hy4 bill: a request's copy of its state is billed at its own size up to th
 test "hy4 bill: a joining load's logits pair is billed at the joined cap, a one-row load's at a verify block's" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
+    var config = try model_parse.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
     defer config.deinit(a);
     config.expert_resident = true;
     config.cooler.for_test = true;
@@ -493,7 +494,7 @@ test "hy4 bill: a joining load's logits pair is billed at the joined cap, a one-
 test "hy4 bill: visionEncodeArenaFloor and chunkTransientFloor price the D97 encode arena only when keeps_tower is set" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
+    var config = try model_parse.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
     defer config.deinit(a);
     config.cooler.for_test = true;
     const MiB: u64 = 1 << 20;
@@ -520,7 +521,7 @@ test "hy4 bill: visionEncodeArenaFloor and chunkTransientFloor price the D97 enc
 test "hy4 bill: encodeArenaBytes handles sub-cell patch counts, zero group, and non-2 merge without divide-by-zero or under-billing" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
+    var config = try model_parse.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
     defer config.deinit(a);
     const c = config.hy4flash.?;
     var v = c.vision.?;

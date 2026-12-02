@@ -11,6 +11,7 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const mrope = @import("../mrope.zig");
 const mtp = @import("../mtp.zig");
 const registry = @import("registry.zig");
@@ -307,7 +308,7 @@ pub fn rawEmbedding(s: *const State, ids: mlx.mlx_array) !?mlx.mlx_array {
 pub const InitArgs = struct {
     allocator: std.mem.Allocator,
     config: *const model.ModelConfig,
-    weights: *model.Weights,
+    weights: *model_weights.Weights,
     prefix: []const u8,
     name_buf: *[256]u8,
     s: mlx.mlx_stream,

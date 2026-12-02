@@ -1258,11 +1258,12 @@ test "the opt-out flag reaches a DeepSeek load's decode side through the parse a
     const io = std.Io.Threaded.global_single_threaded.io();
     const model_load_settings = @import("../model_load/settings.zig");
     const model_mod = @import("../model.zig");
+    const model_parse = @import("../model_parse.zig");
     const saved = model_mod.cooler_off;
     defer model_mod.cooler_off = saved;
     {
         model_mod.cooler_off = .empty;
-        var cfg = try model_mod.parseConfig(io, a, dir);
+        var cfg = try model_parse.parseConfig(io, a, dir);
         defer cfg.deinit(a);
         model_load_settings.applyModelSettings(&cfg, .{});
         try testing.expect(cooler_side.sideOf(&cfg) == .mlx_in_test);
@@ -1272,7 +1273,7 @@ test "the opt-out flag reaches a DeepSeek load's decode side through the parse a
     {
         model_mod.cooler_off = .empty;
         model_mod.cooler_off.insert(.dsv41);
-        var cfg = try model_mod.parseConfig(io, a, dir);
+        var cfg = try model_parse.parseConfig(io, a, dir);
         defer cfg.deinit(a);
         model_load_settings.applyModelSettings(&cfg, .{ .ds41_cooler = true });
         cfg.cooler.for_test = true;
@@ -1280,7 +1281,7 @@ test "the opt-out flag reaches a DeepSeek load's decode side through the parse a
     }
     {
         model_mod.cooler_off = .empty;
-        var cfg = try model_mod.parseConfig(io, a, dir);
+        var cfg = try model_parse.parseConfig(io, a, dir);
         defer cfg.deinit(a);
         model_load_settings.applyModelSettings(&cfg, .{ .ds41_cooler = false });
         try testing.expect(cooler_side.sideOf(&cfg) == .mlx_by_setting);
@@ -1316,6 +1317,7 @@ test "dsv41 borrow: a DeepSeek load on MLX that fails after its plan capped the 
         fn run() anyerror!void {
             const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
             const model_mod = @import("../model.zig");
+            const model_parse = @import("../model_parse.zig");
             const model_load = @import("../model_load.zig");
             const core = @import("../tensor/core.zig");
             const a = testing.allocator;
@@ -1338,7 +1340,7 @@ test "dsv41 borrow: a DeepSeek load on MLX that fails after its plan capped the 
             const off = model_mod.cooler_off;
             defer model_mod.cooler_off = off;
             model_mod.cooler_off = .full;
-            var config = try model_mod.parseConfig(io, a, dir);
+            var config = try model_parse.parseConfig(io, a, dir);
             defer config.deinit(a);
             const registry_mod = @import("../model_registry.zig");
             var reg = try registry_mod.ModelRegistry.init(a, io, null, 3, 0, null);

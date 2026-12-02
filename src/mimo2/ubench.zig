@@ -11,6 +11,8 @@ const attn_kernels = @import("../attn_kernels.zig");
 const kv_quant = @import("../kv_quant.zig");
 const mimo_forward = @import("mimo_forward.zig");
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const mimo_source = @import("mimo_source.zig");
 const mimo_vision = @import("mimo_vision.zig");
 
@@ -264,9 +266,9 @@ fn runVision(run: *report.Run) anyerror!void {
     const a = std.heap.page_allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = run.pack.?;
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
-    var weights = model_mod.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     try mimo_source.loadVisionWeightsInto(&weights, io, a, dir);
     var tower = try mimo_vision.MimoVision.init(a, config, &weights);

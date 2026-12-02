@@ -6,6 +6,8 @@ const testing = std.testing;
 const mlx = @import("../mlx.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const hy4_config = @import("hy4_config.zig");
 const hy4_stq = @import("hy4_stq.zig");
 const hy4_held = @import("hy4_held.zig");
@@ -19,8 +21,8 @@ fn diag(comptime fmt: []const u8, args: anytype) void {
 
 const Packs = struct {
     stq_dir: []const u8 = "",
-    stq: model_mod.Weights,
-    src: model_mod.Weights,
+    stq: model_weights.Weights,
+    src: model_weights.Weights,
     config: hy4_config.Config,
     quant: hy4_stq.Quant,
 
@@ -29,7 +31,7 @@ const Packs = struct {
         const stq_dir = std.mem.span(std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest);
         const src_dir = std.mem.span(std.c.getenv("HY4_BF16_TINY_STQ") orelse return error.SkipZigTest);
         const a = testing.allocator;
-        var p: Packs = .{ .stq = model_mod.Weights.init(a), .src = model_mod.Weights.init(a), .config = undefined, .quant = undefined };
+        var p: Packs = .{ .stq = model_weights.Weights.init(a), .src = model_weights.Weights.init(a), .config = undefined, .quant = undefined };
         errdefer p.close();
         // The pack's own shards (the Engram clone is read by the index alone).
         for ([_][]const u8{ "model-globals", "model-trunk-00", "model-trunk-01", "model-trunk-02", "model-trunk-03", "model-trunk-04", "model-trunk-05", "model-layer-01", "model-layer-02", "model-layer-03", "model-layer-04", "model-layer-05" }) |shard|
@@ -52,10 +54,10 @@ const Packs = struct {
     }
 };
 
-fn loadInto(w: *model_mod.Weights, dir: []const u8, shard: []const u8, s: mlx.mlx_stream) !void {
+fn loadInto(w: *model_weights.Weights, dir: []const u8, shard: []const u8, s: mlx.mlx_stream) !void {
     const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/{s}.safetensors", .{ dir, shard }, 0);
     defer testing.allocator.free(path);
-    try model_mod.loadSafetensorsFile(testing.allocator, w, path.ptr, s, true);
+    try model_weights.loadSafetensorsFile(testing.allocator, w, path.ptr, s, true);
 }
 
 /// Deterministic rows in [-1, 1).
@@ -405,14 +407,14 @@ const StreamedTiny = struct {
     fn load(s: *StreamedTiny, dir: []const u8, slots: u64) !void {
         const a = testing.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
-        s.config = try model_mod.parseConfig(io, a, dir);
+        s.config = try model_parse.parseConfig(io, a, dir);
         errdefer s.config.deinit(a);
         s.config.expert_streaming = true;
         s.config.expert_source_dir = try a.dupe(u8, dir);
         s.config.expert_cache_bytes = slots * s.config.num_hidden_layers * (try expertBytes(io, dir));
-        var weights = try model_mod.loadWeightsForConfig(io, a, dir, &s.config, false);
+        var weights = try model_weights.loadWeightsForConfig(io, a, dir, &s.config, false);
         defer weights.deinit();
-        model_mod.resolveWeightPrefix(&s.config, &weights);
+        model_weights.resolveWeightPrefix(&s.config, &weights);
         s.xfm = try @import("../trunk.zig").Trunk.init(io, a, s.config, &weights);
     }
 
@@ -523,14 +525,14 @@ fn residentWaits(slots: ?u64) !void {
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
     const dir = std.mem.span(std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest);
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
     config.expert_streaming = slots != null;
     config.expert_source_dir = try a.dupe(u8, dir);
     if (slots) |n| config.expert_cache_bytes = n * config.num_hidden_layers * (try expertBytes(io, dir));
-    var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
     defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
     if (xfm.expert_stream) |e| for (0..config.num_hidden_layers) |l| if (l > 0) try testing.expect(e.residentRoute(@intCast(l)) != null);
@@ -587,14 +589,14 @@ fn breakdownLines(slots: u64, level: @import("../log.zig").Level) !usize {
     {
         try log.openFile(log_path, 0);
         defer log.closeFile();
-        var config = try model_mod.parseConfig(io, a, dir);
+        var config = try model_parse.parseConfig(io, a, dir);
         defer config.deinit(a);
         config.expert_streaming = true;
         config.expert_source_dir = try a.dupe(u8, dir);
         config.expert_cache_bytes = slots * config.num_hidden_layers * (try expertBytes(io, dir));
-        var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
+        var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
         defer weights.deinit();
-        model_mod.resolveWeightPrefix(&config, &weights);
+        model_weights.resolveWeightPrefix(&config, &weights);
         var xfm = try Trunk.init(io, a, config, &weights);
         defer xfm.deinit();
         for (1..config.num_hidden_layers) |l| try testing.expectEqual(slots >= 8, xfm.expert_stream.?.residentRoute(@intCast(l)) != null);
@@ -628,15 +630,15 @@ fn streamedDecode(slots: u64, bias: f32) !DecodeRoutes {
     defer settings.expert_cache_bias_flag = flag_was;
     settings.expert_cache_bias_flag = null;
     const dir = std.mem.span(std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest);
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
     config.expert_streaming = true;
     config.expert_source_dir = try a.dupe(u8, dir);
     config.expert_cache_bytes = slots * config.num_hidden_layers * (try expertBytes(io, dir));
     config.overrides.expert_cache_bias = bias;
-    var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
     defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
     for (1..config.num_hidden_layers) |l| try testing.expect(xfm.expert_stream.?.residentRoute(@intCast(l)) == null);
@@ -656,7 +658,7 @@ fn streamedDecode(slots: u64, bias: f32) !DecodeRoutes {
 /// One routed expert's stored bytes in the pack at `dir`: layer 1's group 0, its banks and scales, over its experts.
 fn expertBytes(io: std.Io, dir: []const u8) !u64 {
     _ = io;
-    var w = model_mod.Weights.init(testing.allocator);
+    var w = model_weights.Weights.init(testing.allocator);
     defer w.deinit();
     const es = mlx.engine.stream();
     try loadInto(&w, dir, "model-layer-01", es);
@@ -781,14 +783,14 @@ fn servedStq(slots: ?u64, bar: f32) !void {
         break :blk out;
     };
     defer a.free(want);
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
     config.expert_streaming = streamed;
     config.expert_source_dir = try a.dupe(u8, dir);
     if (slots) |n| config.expert_cache_bytes = n * config.num_hidden_layers * expert_bytes;
-    var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
     defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
     try testing.expectEqual(!streamed, weights.get("model.layers.1.mlp.switch_mlp.gate_proj.g0.trellis_pm") != null);
     const billed = (try @import("hy4_load.zig").residentLoadBytes(io, a, dir, &config, false, false)).?;
     var xfm = try Trunk.init(io, a, config, &weights);
@@ -1098,7 +1100,7 @@ test "hy4 stq served: the pack's expert banks are checked at the experts' own wi
     const dir = std.mem.span(std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest);
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
     // The release's experts run at 1536 under a 3072-wide model; the tiny's latent is its width, so the model is
     // widened here to tell the two apart.
@@ -1116,7 +1118,7 @@ test "hy4 stq served: a streamed load's budget and fill peak price no union work
     const io = std.Io.Threaded.global_single_threaded.io();
     const streaming_budget = @import("../streaming_budget.zig");
     const ep = @import("../expert_plan.zig");
-    var config = try model_mod.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
+    var config = try model_parse.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
     defer config.deinit(a);
     // A K2.25 PAIR1 pack's store as it reports itself: one union set, its experts 2.0 MB; the K6 trunk 6.28 GB.
     config.expert_shape = .{ .union_sets = 1 };
@@ -1132,7 +1134,7 @@ test "hy4 stq served: a streamed load's budget and fill peak price no union work
 test "hy4 stq served: a request that omits max_tokens gets the release's served output cap, 65,536" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfigText(io, a, "", hy4_config.release_config);
+    var config = try model_parse.parseConfigText(io, a, "", hy4_config.release_config);
     defer config.deinit(a);
     try testing.expectEqual(@as(u32, 65_536), config.defaultMaxTokens());
     config.overrides.max_tokens = 8_000;
@@ -1143,7 +1145,7 @@ test "hy4 stq served: with no flag and no setting the release takes the RAM-tier
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const streaming_budget = @import("../streaming_budget.zig");
-    var config = try model_mod.parseConfigText(io, a, "", hy4_config.release_config);
+    var config = try model_parse.parseConfigText(io, a, "", hy4_config.release_config);
     defer config.deinit(a);
     try testing.expect(config.serve_defaults.ram_budget);
     try testing.expectEqual(streaming_budget.ramTier(@import("../status.zig").getTotalMemBytes()), streaming_budget.ramDefaultTierFor(&config));
@@ -1155,7 +1157,7 @@ test "hy4 stq served: the RAM-tier default holds every routed expert resident, i
     const model_load_settings = @import("../model_load/settings.zig");
     const streaming_budget = @import("../streaming_budget.zig");
     const bills_machine = @import("../bills_machine.zig");
-    var config = try model_mod.parseConfigText(io, a, "", hy4_config.release_config);
+    var config = try model_parse.parseConfigText(io, a, "", hy4_config.release_config);
     defer config.deinit(a);
     // The 4bpw pack: a 6.28 GB trunk and 512 slots a layer of 3.557 MB experts (74.68 GB), none of Engram's tables
     // (read by row from SSD), and the tower at affine 8 (0.63 GB), which a no-flag load keeps.
@@ -1164,7 +1166,7 @@ test "hy4 stq served: the RAM-tier default holds every routed expert resident, i
     try testing.expect(vision);
     const all = @as(u64, config.expertLayerCount()) * config.keptExperts() * per;
     config.expert_shape = .{ .union_sets = 1, .all_bytes = all };
-    const split: model_mod.ResidentSplit = .{ .trunk = 6_280_000_000, .mtp = 0, .vision = 630_000_000 };
+    const split: model_weights.ResidentSplit = .{ .trunk = 6_280_000_000, .mtp = 0, .vision = 630_000_000 };
     const r = try streaming_budget.resolveExpertCache(1 << 50, &config, split, vision, per);
     const need = r.ledger.?.trunk_bytes + r.ledger.?.vision_bytes + r.ledger.?.cache_bytes;
     try testing.expect(r.ledger.?.resident);

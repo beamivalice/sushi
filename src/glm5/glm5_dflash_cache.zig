@@ -3,7 +3,7 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const safetensors = @import("../safetensors.zig");
 const draft = @import("../dflash.zig");
-const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const log = @import("../log.zig");
 const schema = "sushi-glm-dflash-runtime-a4g64-v1";
 /// The folder of a GLM pack's own DFlash2 assistant, beside the model files.
@@ -199,13 +199,13 @@ pub fn prepare(io: std.Io, a: std.mem.Allocator, source: []const u8, s: mlx.mlx_
 fn build(io: std.Io, a: std.mem.Allocator, source: []const u8, stage: []const u8, s: mlx.mlx_stream, payload: u64) !void {
     const src = try std.fmt.allocPrint(a, "{s}/model.safetensors", .{source});
     defer a.free(src);
-    var weights = model.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     const src_z = try a.dupeSentinel(u8, src, 0);
     defer a.free(src_z);
     const cpu = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(cpu);
-    try model.loadSafetensorsFile(a, &weights, src_z, cpu, false);
+    try model_weights.loadSafetensorsFile(a, &weights, src_z, cpu, false);
     var map = safetensors.Loaded.init(a);
     defer map.deinit();
     var it = weights.map.iterator();
@@ -316,7 +316,7 @@ test "GLM runtime cache creates A4 group64 once and preserves the shipped BF16 s
     try std.testing.expect(made.generated and !made.fallback);
     try std.testing.expect(cacheValid(io, a, parent, made.path));
     try std.testing.expectEqual(planned, try @import("glm5_diagnostic.zig").assistantResidentBytes(io, a, made.path));
-    var weights = try model.loadWeights(io, a, made.path);
+    var weights = try model_weights.loadWeights(io, a, made.path);
     defer weights.deinit();
     try std.testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(weights.get("fc.weight").?));
     try std.testing.expectEqualSlices(c_int, &.{ 128, 4 }, mlx.getShape(weights.get("fc.scales").?));

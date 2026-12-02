@@ -2,6 +2,7 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const expert_io = @import("../expert_io.zig");
 const log = @import("../log.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
@@ -32,7 +33,7 @@ pub fn roleOf(name: []const u8, layers: usize) Role {
     return .trunk;
 }
 
-pub fn storedBytes(weights: *const model.Weights) u64 {
+pub fn storedBytes(weights: *const model_weights.Weights) u64 {
     var total: u64 = 0;
     var it = weights.map.valueIterator();
     while (it.next()) |v| total += mlx.mlx_array_size(v.*) * mlx.mlx_array_itemsize(v.*);
@@ -56,7 +57,7 @@ pub fn assistantResidentBytes(io: std.Io, allocator: std.mem.Allocator, model_di
     return bytes;
 }
 
-pub fn loadWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, s: mlx.mlx_stream) !model.Weights {
+pub fn loadWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, s: mlx.mlx_stream) !model_weights.Weights {
     return loadWeightsBounded(io, allocator, model_dir, s, false, std.math.maxInt(u64));
 }
 
@@ -101,7 +102,7 @@ fn openGlmCatalog(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u
 }
 
 /// Pure in-memory split of selected GLM tensors from `catalog` (zero syscalls).
-pub fn selectedSplitFromCatalog(catalog: *const CheckpointCatalog, layers: usize, trunk_only: bool, vision: bool) !model.ResidentSplit {
+pub fn selectedSplitFromCatalog(catalog: *const CheckpointCatalog, layers: usize, trunk_only: bool, vision: bool) !model_weights.ResidentSplit {
     if (!catalog.has_index) return error.InvalidGlmWeightIndex;
     var expected: usize = 0;
     var wm_it = catalog.weight_map.iterator();
@@ -151,7 +152,7 @@ pub fn residentBytesWithVision(io: std.Io, allocator: std.mem.Allocator, model_d
 
 /// What a streamed load keeps resident: the text trunk without its routed experts, and the tower it may add.
 /// Computed in ONE single pass over selected shards (never opens expert or MTP shards).
-pub fn streamedSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, layers: usize) !model.ResidentSplit {
+pub fn streamedSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, layers: usize) !model_weights.ResidentSplit {
     if (CheckpointCatalog.currentFor(model_dir)) |cat| {
         return selectedSplitFromCatalog(cat, layers, true, true);
     }
@@ -169,7 +170,7 @@ pub fn loadWeightsFromCatalog(
     trunk_only: bool,
     max_bytes: u64,
     vision: bool,
-) !model.Weights {
+) !model_weights.Weights {
     if (!catalog.has_index) return error.InvalidGlmWeightIndex;
     var expected: usize = 0;
     var wm_it = catalog.weight_map.iterator();
@@ -180,7 +181,7 @@ pub fn loadWeightsFromCatalog(
     }
     if (expected == 0) return error.MissingIndexedGlmWeight;
 
-    var result = model.Weights.init(allocator);
+    var result = model_weights.Weights.init(allocator);
     errdefer result.deinit();
     var io_pool = expert_io.IoPool.init(allocator, expert_io.IoPool.default_workers);
     defer io_pool.deinit();
@@ -188,13 +189,13 @@ pub fn loadWeightsFromCatalog(
     const ShardItem = struct {
         entry: *const catalog_mod.TensorEntry,
         shape: [catalog_mod.MAX_DIMS]c_int = @splat(0),
-        slot: ?model.WeightArena.Slot = null,
-        region: ?*model.MappedRegion = null,
+        slot: ?model_weights.WeightArena.Slot = null,
+        region: ?*model_weights.MappedRegion = null,
         host: ?[]u8 = null,
     };
 
     const own = mlx.engine.own_weights;
-    const floor = model.importFloor(own);
+    const floor = model_weights.importFloor(own);
     var shard_items: std.ArrayList(ShardItem) = .empty;
     defer shard_items.deinit(allocator);
     var reads: std.ArrayList(expert_io.ReadOp) = .empty;
@@ -245,12 +246,12 @@ pub fn loadWeightsFromCatalog(
             }
         }.lt);
 
-        var arena = model.WeightArena.init(allocator);
+        var arena = model_weights.WeightArena.init(allocator);
         defer arena.deinit();
         defer {
             for (shard_items.items) |*it| {
                 if (it.region) |r| {
-                    model.destroyRegion(r);
+                    model_weights.destroyRegion(r);
                     it.region = null;
                 }
                 if (it.host) |h| {
@@ -264,10 +265,10 @@ pub fn loadWeightsFromCatalog(
             const nbytes: usize = @intCast(it.entry.nbytes);
             if (nbytes == 0 or nbytes < floor) {
                 it.host = try allocator.alloc(u8, @max(nbytes, 1));
-            } else if (own and model.WeightArena.packsSize(nbytes)) {
+            } else if (own and model_weights.WeightArena.packsSize(nbytes)) {
                 it.slot = try arena.reserve(nbytes);
             } else {
-                it.region = try model.ownedRegion(nbytes);
+                it.region = try model_weights.ownedRegion(nbytes);
             }
         }
         try arena.allocateRegions();
@@ -320,10 +321,10 @@ pub fn loadWeightsFromCatalog(
                 try arena.wrapSlot(slot, nbytes, shape, it.entry.dtype)
             else if (it.region) |region| blk: {
                 it.region = null;
-                break :blk try model.wrapFilledRegion(region, nbytes, shape, it.entry.dtype);
+                break :blk try model_weights.wrapFilledRegion(region, nbytes, shape, it.entry.dtype);
             } else blk: {
                 const host = it.host.?;
-                break :blk try model.wrapSmallHostBytes(host, nbytes, shape, it.entry.dtype);
+                break :blk try model_weights.wrapSmallHostBytes(host, nbytes, shape, it.entry.dtype);
             };
             var value = read.array;
             errdefer if (value.ctx != null) {
@@ -353,15 +354,15 @@ pub fn loadWeightsFromCatalog(
 
 /// The budget is checked before each selected payload is read or uploaded.
 /// Expert-only shards are never opened; mixed shards materialize only trunk tensors.
-pub fn loadWeightsWithVision(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, s: mlx.mlx_stream, vision: bool) !model.Weights {
+pub fn loadWeightsWithVision(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, s: mlx.mlx_stream, vision: bool) !model_weights.Weights {
     return loadWeightsBoundedWithVision(io, allocator, model_dir, s, false, std.math.maxInt(u64), vision);
 }
 
-pub fn loadWeightsBounded(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, s: mlx.mlx_stream, trunk_only: bool, max_bytes: u64) !model.Weights {
+pub fn loadWeightsBounded(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, s: mlx.mlx_stream, trunk_only: bool, max_bytes: u64) !model_weights.Weights {
     return loadWeightsBoundedWithVision(io, allocator, model_dir, s, trunk_only, max_bytes, false);
 }
 
-pub fn loadWeightsBoundedWithVision(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, s: mlx.mlx_stream, trunk_only: bool, max_bytes: u64, vision: bool) !model.Weights {
+pub fn loadWeightsBoundedWithVision(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, s: mlx.mlx_stream, trunk_only: bool, max_bytes: u64, vision: bool) !model_weights.Weights {
     _ = s; // Upload leaves only; unified storage is consumed by GPU operations.
     var dir = try std.Io.Dir.openDirAbsolute(io, model_dir, .{});
     defer dir.close(io);
@@ -475,11 +476,11 @@ test "GLM streamed load and bill keep the text trunk and, only when asked, the t
     defer a.free(path);
     for ([_]@import("../expert_quant.zig").Layout{ .bf16_individual, .exl3_k4 }) |layout| {
         const cfg = model.ModelConfig{ .model_type = "glm5_next", .num_hidden_layers = 4, .expert_streaming = true, .expert_layout = layout, .glm5_vision = true };
-        try std.testing.expectEqual(model.ResidentSplit{ .trunk = 2, .mtp = 0, .vision = 2 }, try model.streamingResidentSplit(std.testing.io, a, path, &cfg));
+        try std.testing.expectEqual(model_weights.ResidentSplit{ .trunk = 2, .mtp = 0, .vision = 2 }, try model_weights.streamingResidentSplit(std.testing.io, a, path, &cfg));
     }
     const cfg = model.ModelConfig{ .model_type = "glm5_next", .num_hidden_layers = 4, .expert_streaming = true, .expert_layout = .bf16_individual, .glm5_vision = true };
     for ([_]bool{ false, true }) |vision| {
-        var weights = try model.loadWeightsForConfig(std.testing.io, a, path, &cfg, vision);
+        var weights = try model_weights.loadWeightsForConfig(std.testing.io, a, path, &cfg, vision);
         defer weights.deinit();
         try std.testing.expectEqual(@as(u32, if (vision) 2 else 1), weights.count());
         try std.testing.expect(weights.get("lm_head.weight") != null);

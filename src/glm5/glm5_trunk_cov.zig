@@ -3,7 +3,8 @@ const std = @import("std");
 const arch_config = @import("../arch/config.zig");
 const mlx = @import("../mlx.zig");
 const safetensors = @import("../safetensors.zig");
-const model = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const forward = @import("glm5_forward.zig");
 const base = @import("glm5_model.zig");
 const native = @import("glm5_diagnostic.zig");
@@ -30,7 +31,7 @@ pub const Collector = struct {
     }
 
     /// Writes `<weight name>` -> covariance for every tapped projection of `layer`, plus the shared token count.
-    pub fn save(self: *Collector, io: std.Io, weights: *const model.Weights, layer_prefix: []const u8, path: []const u8) !void {
+    pub fn save(self: *Collector, io: std.Io, weights: *const model_weights.Weights, layer_prefix: []const u8, path: []const u8) !void {
         var map = safetensors.Loaded.init(self.allocator);
         defer map.deinit();
         var tokens: u32 = 0;
@@ -85,7 +86,7 @@ pub fn main(init: std.process.Init) !void {
     const windows = try std.fmt.parseInt(usize, iterator.next() orelse return error.ExpectedWindows, 10);
     const length = try std.fmt.parseInt(usize, iterator.next() orelse return error.ExpectedWindowLength, 10);
     if (iterator.next() != null or windows == 0 or length == 0 or length > 512) return error.InvalidReplayArguments;
-    var cfg = try model.parseConfig(io, a, pack);
+    var cfg = try model_parse.parseConfig(io, a, pack);
     defer cfg.deinit(a);
     if (!arch_config.isOf(cfg, "glm5") or cfg.hc_count != 4 or cfg.expert_layout != .bf16_individual) return error.InvalidGlmConfig;
     const stream = mlx.gpuStream();

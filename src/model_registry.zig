@@ -19,6 +19,7 @@
 const std = @import("std");
 const test_note = @import("test_note.zig");
 const model_mod = @import("model.zig");
+const model_weights = @import("model_weights.zig");
 const expert_quant = @import("expert_quant.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const chat_mod = @import("chat.zig");
@@ -40,7 +41,7 @@ const residency_policy = @import("residency_policy.zig");
 pub var load_generation = std.atomic.Value(u64).init(0);
 
 const arch_handle = @import("arch/handle.zig");
-const Weights = model_mod.Weights;
+const Weights = model_weights.Weights;
 const ModelConfig = model_mod.ModelConfig;
 const Tokenizer = tokenizer_mod.Tokenizer;
 const ChatConfig = chat_mod.ChatConfig;

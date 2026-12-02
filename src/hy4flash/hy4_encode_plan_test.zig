@@ -178,7 +178,7 @@ test "hy4 plan: an encode that asks past the region its load holds is refused by
 
 test "hy4 plan: an image the processor resizes past the most patches the encode is planned for is refused by name at admission; one at the most is not" {
     const a = testing.allocator;
-    var config = try @import("../model.zig").parseConfigFromJson(a, @import("hy4_config.zig").release_file);
+    var config = try @import("../model_parse.zig").parseConfigFromJson(a, @import("hy4_config.zig").release_file);
     defer config.deinit(a);
     const request_media = @import("../request_media.zig");
     const vp = hy4_media.preproc(&config);
@@ -200,7 +200,7 @@ test "hy4 plan: an image the processor resizes past the most patches the encode 
 
 test "hy4 bill: a planned encode's request bill holds its Media and its images' host pixels" {
     const a = testing.allocator;
-    var config = try @import("../model.zig").parseConfigFromJson(a, @import("hy4_config.zig").release_file);
+    var config = try @import("../model_parse.zig").parseConfigFromJson(a, @import("hy4_config.zig").release_file);
     defer config.deinit(a);
     const v = config.hy4flash.?.vision.?;
     const pixels: u64 = 9216 * 3 * @as(u64, v.patch) * v.patch * @sizeOf(f32);

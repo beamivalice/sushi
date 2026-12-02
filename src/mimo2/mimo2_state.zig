@@ -85,7 +85,7 @@ test "MiMo state: a resident load's init makes the shortlist cell and starts no 
     var state: State = .{};
     var name_buf: [256]u8 = undefined;
     var owned: ?[]mlx.mlx_array = null;
-    var weights: @import("../model.zig").Weights = undefined;
+    var weights: @import("../model_weights.zig").Weights = undefined;
     const parts = try state.init(.{
         .allocator = std.testing.allocator,
         .config = &.{ .model_type = "mimo_v2" },

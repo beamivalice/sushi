@@ -3,6 +3,7 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const base = @import("glm5_model.zig");
 const common = @import("../vision_common.zig");
 const Arr = mlx.mlx_array;
@@ -74,7 +75,7 @@ pub fn resizeNormalizedChw(a: std.mem.Allocator, dst: []f32, rgb: []const u8, sh
 const Projection = struct {
     linear: base.Linear,
     bias: ?Arr = null,
-    fn load(weights: *const model.Weights, prefix: []const u8, input: u32, output: u32, with_bias: bool) !Projection {
+    fn load(weights: *const model_weights.Weights, prefix: []const u8, input: u32, output: u32, with_bias: bool) !Projection {
         const linear = try base.Linear.load(weights, prefix, input);
         if (linear.output != output) return error.InvalidGlmVisionWeights;
         var buf: [256]u8 = undefined;
@@ -92,7 +93,7 @@ const Mlp = struct {
     gate: Projection,
     up: Projection,
     down: Projection,
-    fn load(weights: *const model.Weights, prefix: []const u8, input: u32, middle: u32, with_bias: bool) !Mlp {
+    fn load(weights: *const model_weights.Weights, prefix: []const u8, input: u32, middle: u32, with_bias: bool) !Mlp {
         var b: [256]u8 = undefined;
         return .{
             .gate = try Projection.load(weights, try std.fmt.bufPrint(&b, "{s}.gate_proj", .{prefix}), input, middle, with_bias),
@@ -109,7 +110,7 @@ const Mlp = struct {
     }
 };
 const Block = struct { norm1: Arr, norm2: Arr, q_norm: Arr, k_norm: Arr, qkv: Projection, proj: Projection, mlp: Mlp };
-fn tensor(weights: *const model.Weights, prefix: []const u8, leaf: []const u8) !Arr {
+fn tensor(weights: *const model_weights.Weights, prefix: []const u8, leaf: []const u8) !Arr {
     var b: [256]u8 = undefined;
     return weights.get(try std.fmt.bufPrint(&b, "{s}.{s}", .{ prefix, leaf })) orelse error.MissingVisionWeights;
 }
@@ -127,7 +128,7 @@ pub const GlmVision = struct {
     merger_norm_b: Arr,
     merger_mlp: Mlp,
 
-    pub fn init(a: std.mem.Allocator, cfg: model.ModelConfig, weights: *const model.Weights) !GlmVision {
+    pub fn init(a: std.mem.Allocator, cfg: model.ModelConfig, weights: *const model_weights.Weights) !GlmVision {
         const s = mlx.mlx_default_gpu_stream_new();
         errdefer _ = mlx.mlx_stream_free(s);
         const blocks = try a.alloc(Block, cfg.qv_depth);
@@ -327,17 +328,17 @@ pub fn encodeScratchBytes(cfg: *const model.ModelConfig, patches: u64) u64 {
 fn tinyConfig() model.ModelConfig {
     return .{ .glm5_vision = true, .has_vision = true, .hidden_size = 64, .qv_depth = 2, .qv_hidden = 32, .qv_heads = 4, .qv_head_dim = 8, .qv_intermediate = 48, .qv_patch = 4, .qv_temporal_patch = 2, .qv_merge = 2, .qv_out_hidden = 64, .vision_proj_intermediate = 80, .vision_swiglu_limit = 0.7 };
 }
-fn tinyWeights(tmp: *std.testing.TmpDir) !model.Weights {
+fn tinyWeights(tmp: *std.testing.TmpDir) !model_weights.Weights {
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "tiny.safetensors", .data = @embedFile("../fixtures/glm5_vision_tiny.safetensors") });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const len = try tmp.dir.realPath(std.testing.io, &buf);
     const path = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/tiny.safetensors", .{buf[0..len]}, 0);
     defer std.testing.allocator.free(path);
-    var weights = model.Weights.init(std.testing.allocator);
+    var weights = model_weights.Weights.init(std.testing.allocator);
     errdefer weights.deinit();
     const cpu = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(cpu);
-    try model.loadSafetensorsFile(std.testing.allocator, &weights, path, cpu, true);
+    try model_weights.loadSafetensorsFile(std.testing.allocator, &weights, path, cpu, true);
     return weights;
 }
 fn assertReference(actual: Arr, expected: Arr, stream: mlx.mlx_stream) !void {

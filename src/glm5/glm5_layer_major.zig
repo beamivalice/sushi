@@ -2,7 +2,7 @@
 //! so a streamed layer's experts are read once per batch. Each window keeps its own [1, t] forwards and state.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
-const model = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
 const forward = @import("glm5_forward.zig");
 const Arr = mlx.mlx_array;
 
@@ -178,7 +178,7 @@ test "GLM layer-major prefill writes window-major's logits and every boundary by
     try fixture.writeCheckpoint(a, tmp.dir, 0x5eed);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
-    var cfg = try model.parseConfig(testing.io, a, path);
+    var cfg = try model_parse.parseConfig(testing.io, a, path);
     defer cfg.deinit(a);
     const s = mlx.gpuStream();
     var weights = try @import("glm5_diagnostic.zig").loadWeightsBounded(testing.io, a, path, s, true, std.math.maxInt(u64));

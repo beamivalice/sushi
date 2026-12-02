@@ -3,18 +3,19 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const safetensors = @import("../safetensors.zig");
 const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const base = @import("glm5_model.zig");
 const forward = @import("glm5_forward.zig");
 const attention = @import("glm5_attention.zig");
 const Arr = mlx.mlx_array;
 
-fn fixture() !model.Weights {
+fn fixture() !model_weights.Weights {
     const t = std.testing;
     const cpu = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(cpu);
     var loaded = try safetensors.loadBytes(t.allocator, @embedFile("../fixtures/glm5_mla.safetensors"), cpu);
     defer loaded.deinit();
-    var out = model.Weights.init(t.allocator);
+    var out = model_weights.Weights.init(t.allocator);
     errdefer out.deinit();
     var it = loaded.tensors.iterator();
     while (it.next()) |e| {
@@ -122,7 +123,7 @@ test "GLM MLA dense prefill eligibility excludes decode and sparse boundary" {
     try std.testing.expect(!forward.Mla.densePrefillEligible(true, 33, 0, &unsupported, .bfloat16));
 }
 
-fn putRandom(weights: *model.Weights, ops: *base.Ops, name: []const u8, shape: []const c_int, seed: u64, deviation: f32) !void {
+fn putRandom(weights: *model_weights.Weights, ops: *base.Ops, name: []const u8, shape: []const c_int, seed: u64, deviation: f32) !void {
     const key = try ops.slot();
     try mlx.check(mlx.mlx_random_key(key, seed));
     var value = mlx.mlx_array_new();
@@ -136,7 +137,7 @@ test "GLM BF16 MLA layer takes the head-batched projections after the dense wind
     try mlx.requireGpu();
     if (!base.naxArms()) return error.SkipZigTest;
     const batch = @import("glm5_mla_prefill_batch.zig");
-    var weights = model.Weights.init(std.testing.allocator);
+    var weights = model_weights.Weights.init(std.testing.allocator);
     defer weights.deinit();
     var prep = base.Ops{ .s = mlx.gpuStream() };
     defer prep.deinit();

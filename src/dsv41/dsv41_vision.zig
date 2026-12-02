@@ -15,6 +15,7 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const common = @import("../vision_common.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const sc_mod = @import("dsv41_scope.zig");
@@ -305,7 +306,7 @@ const Lin = struct {
 
 const Block = struct { norm1: A = none, norm2: A = none, wqkv: Lin = .{}, wo: Lin = .{}, w1: Lin = .{}, w2: Lin = .{} };
 
-fn tensor(weights: *const model.Weights, comptime fmt: []const u8, args: anytype) !A {
+fn tensor(weights: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !A {
     var buf: [128]u8 = undefined;
     const name = std.fmt.bufPrint(&buf, fmt, args) catch return error.MissingVisionWeights;
     return weights.get(name) orelse {
@@ -316,7 +317,7 @@ fn tensor(weights: *const model.Weights, comptime fmt: []const u8, args: anytype
 
 /// What the tower's load does to its weights: the map the linears come from, and the quantization it ran.
 const Load = struct {
-    weights: *model.Weights,
+    weights: *model_weights.Weights,
     s: mlx.mlx_stream,
     quantize: bool,
     consume: bool = true,
@@ -376,16 +377,16 @@ pub const Dsv41Vision = struct {
 
     /// The serving tower: its block and aligner matrices are requantized to affine 8-bit and their bf16 copies leave
     /// `weights`. The tower's other handles are borrowed from `weights`, which outlives it.
-    pub fn init(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model.Weights) !Dsv41Vision {
+    pub fn init(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights) !Dsv41Vision {
         return initOpts(allocator, config, weights, true);
     }
 
     /// Builds a temporary tower to record encode plans without removing bf16 weights or double-billing `mlx.engine.room`.
-    pub fn initForPlan(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model.Weights) !Dsv41Vision {
+    pub fn initForPlan(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights) !Dsv41Vision {
         return initOpts(allocator, config, weights, false);
     }
 
-    fn initOpts(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model.Weights, consume: bool) !Dsv41Vision {
+    fn initOpts(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights, consume: bool) !Dsv41Vision {
         const quantize_at_load = !common.vision_bf16;
         const c = config.dsv41 orelse return error.MissingVisionWeights;
         const v = c.vision orelse return error.MissingVisionWeights;
@@ -455,12 +456,12 @@ pub const Dsv41Vision = struct {
     }
 
     /// `quantize` false keeps every linear bf16 (the reference-parity tests).
-    pub fn initWith(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model.Weights, quantize: bool) !Dsv41Vision {
+    pub fn initWith(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights, quantize: bool) !Dsv41Vision {
         return load(allocator, config, weights, quantize, false, true);
     }
 
     /// `own`: the requantization runs on the engine of our own, which then holds the codes.
-    fn load(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model.Weights, quantize: bool, own: bool, consume: bool) !Dsv41Vision {
+    fn load(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights, quantize: bool, own: bool, consume: bool) !Dsv41Vision {
         const c = config.dsv41 orelse return error.MissingVisionWeights;
         const v = c.vision orelse return error.MissingVisionWeights;
         const d = v.hidden;
@@ -897,16 +898,16 @@ fn fixtureFile(buf: []u8, comptime name: [:0]const u8) ![:0]const u8 {
     return path;
 }
 
-fn loadFile(path: [*:0]const u8) !model.Weights {
-    var weights = model.Weights.init(testing.allocator);
+fn loadFile(path: [*:0]const u8) !model_weights.Weights {
+    var weights = model_weights.Weights.init(testing.allocator);
     errdefer weights.deinit();
     const cpu = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(cpu);
-    try model.loadSafetensorsFile(testing.allocator, &weights, path, cpu, true);
+    try model_weights.loadSafetensorsFile(testing.allocator, &weights, path, cpu, true);
     return weights;
 }
 
-fn fixtureTensor(fx: *const model.Weights, case: []const u8, comptime what: []const u8) !A {
+fn fixtureTensor(fx: *const model_weights.Weights, case: []const u8, comptime what: []const u8) !A {
     var buf: [64]u8 = undefined;
     const a = fx.get(try std.fmt.bufPrint(&buf, "{s}_" ++ what, .{case})) orelse return error.MissingFixtureTensor;
     try mlx.check(mlx.mlx_array_eval(a));
@@ -1037,7 +1038,7 @@ test "dsv41 vision: the load requantizes the block and aligner matrices of whole
     try testing.expectEqual(@as(u64, 1024 * 1024 + 4 * 1024 * 8), quantizedBytes(1024, 1024));
 }
 
-fn putBf16(w: *model.Weights, name: []const u8, shape: []const c_int, seed: u64, scale: f32, base: f32) !void {
+fn putBf16(w: *model_weights.Weights, name: []const u8, shape: []const c_int, seed: u64, scale: f32, base: f32) !void {
     try common.putRandomBf16(w.allocator, &w.map, name, shape, seed, scale, base);
 }
 
@@ -1045,14 +1046,14 @@ const tiny_vision: cfg_mod.Vision = .{ .layers = 2, .hidden = 256, .heads = 4, .
 const tiny_dim: u32 = 128;
 
 /// A synthetic tower of the release's structure at widths of whole 128-groups.
-fn tinyTower() !model.Weights {
+fn tinyTower() !model_weights.Weights {
     return towerOf(tiny_vision, tiny_dim);
 }
 
-fn towerOf(v: cfg_mod.Vision, dim: u32) !model.Weights {
+fn towerOf(v: cfg_mod.Vision, dim: u32) !model_weights.Weights {
     const d: c_int = @intCast(v.hidden);
     const inter: c_int = @intCast(v.inter);
-    var w = model.Weights.init(testing.allocator);
+    var w = model_weights.Weights.init(testing.allocator);
     errdefer w.deinit();
     var buf: [96]u8 = undefined;
     var seed: u64 = 1;
@@ -1224,7 +1225,7 @@ test "dsv41 vision: the tower on the engine's stream asks no MLX op, lends nothi
 }
 
 /// `towerOf` with every weight the engine's own tensor, as a Cooler load holds them.
-fn ownTowerOf(v: cfg_mod.Vision, dim: u32) !model.Weights {
+fn ownTowerOf(v: cfg_mod.Vision, dim: u32) !model_weights.Weights {
     var w = try towerOf(v, dim);
     errdefer w.deinit();
     var it = w.map.valueIterator();

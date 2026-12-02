@@ -26,6 +26,8 @@ const generate_mod = @import("generate.zig");
 const mtp_policy = @import("mtp_policy.zig");
 const spec_kind = @import("spec_kind.zig");
 const model_mod = @import("model.zig");
+const model_parse = @import("model_parse.zig");
+const model_weights = @import("model_weights.zig");
 const chat_mod = @import("chat.zig");
 const metrics_mod = @import("metrics.zig");
 const tokenize_cache_mod = @import("tokenize_cache.zig");
@@ -204,7 +206,7 @@ pub fn preloadCpuState(allocator: std.mem.Allocator, io: std.Io, model_dir: []co
 
     const config = try allocator.create(ModelConfig);
     errdefer allocator.destroy(config);
-    config.* = try model_mod.parseConfig(io, allocator, model_dir);
+    config.* = try model_parse.parseConfig(io, allocator, model_dir);
     errdefer config.deinit(allocator);
 
     const tok = try allocator.create(Tokenizer);
@@ -457,7 +459,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         break :blk try arch_load.residentLoadBytes(sch.io, sch.allocator, params.model_dir, params.config, load_vision, settings.mtpChoiceFor(params.mtp, params.config).on and !head_missing);
     }) |bytes| {
         streaming_resident_bytes = bytes;
-    } else if (model_mod.usesSushiQuantMemoryBill(params.config)) {
+    } else if (model_weights.usesSushiQuantMemoryBill(params.config)) {
         streaming_resident_bytes = if (load_catalog) |c|
             try streaming.sushiResidentLoadBytesFromCatalog(c, params.config, load_vision, settings.mtpChoiceFor(params.mtp, params.config).on)
         else
@@ -475,7 +477,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     defer if (prepared_drafter_path) |path| sch.allocator.free(path);
     if (drafter.owned != null) log.info("[dflash] auto-detected assistant: {s}\n", .{drafter_dir});
     if (dflash_mod.drafterDepthExplicit() and drafter_dir.len == 0) log.warn("[dflash] --drafter-min-depth/--drafter-max-depth ignored: no drafter is loaded for this model\n", .{});
-    if (model_mod.usesSushiQuantMemoryBill(params.config) and drafter_dir.len > 0 and !streamed)
+    if (model_weights.usesSushiQuantMemoryBill(params.config) and drafter_dir.len > 0 and !streamed)
         streaming_resident_bytes = streaming_resident_bytes.? +| try streaming.sushiAssistantLoadBytes(sch.io, sch.allocator, drafter_dir);
     try arch_load.drafterChosen(sch.io, sch.allocator, params.config, drafter_dir, params.no_drafter, settings.mtpChoiceFor(params.mtp, params.config).on);
     if (blk: {

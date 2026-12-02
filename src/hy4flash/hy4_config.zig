@@ -585,8 +585,8 @@ test "hy4 config: the release parses to its geometry" {
 
 test "hy4 config: a pack with no generation_config.json samples at the release's 0.9 and 1.0" {
     // The release's generation_config.json says temperature 0.9, top_p 1, no top_k; a converted pack may ship none.
-    const model_mod = @import("../model.zig");
-    var config = try model_mod.parseConfigFromJson(testing.allocator, release_file);
+    const model_parse = @import("../model_parse.zig");
+    var config = try model_parse.parseConfigFromJson(testing.allocator, release_file);
     defer config.deinit(testing.allocator);
     config.applyFamilySamplingDefaults();
     try testing.expectEqual(@as(?f32, 0.9), config.gen_temperature);

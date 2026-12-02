@@ -1035,7 +1035,7 @@ test "hy4 ledger: visionEncodeArenaFloor and warmFloorChunkBytes bound the live 
 test "hy4 bill: before its load a request on the ledger is priced by one function at the widest chunk the load may fix: the default and the planned context's, and the warm's longest" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try @import("../model.zig").parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
+    var config = try @import("../model_parse.zig").parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
     defer config.deinit(a);
     @import("../cooler_side.zig").forTest(&config, true);
     const widest = @import("../arch/config.zig").staticChunkMax(&config);
@@ -1051,7 +1051,7 @@ test "hy4 bill: before its load a request on the ledger is priced by one functio
 test "hy4 bill: prefillChunkCost honors chunkTransientFloor on release config when keeps_tower is set" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try @import("../model.zig").parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
+    var config = try @import("../model_parse.zig").parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
     defer config.deinit(a);
     config.cooler.for_test = true;
     const hy4_ledger = @import("hy4_ledger.zig");

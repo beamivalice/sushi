@@ -3,6 +3,7 @@
 //! loads when asked; the DFly stages wait for their drafter. A name the census does not know refuses the load.
 const std = @import("std");
 const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const log = @import("../log.zig");
 const census = @import("hy4_census.zig");
 const weights_where = @import("../weights_where.zig");
@@ -19,7 +20,7 @@ fn isTransientEntry(entry: *const catalog_mod.TensorEntry, k: *Keep) bool {
     return false;
 }
 
-pub fn weightsFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool) !model.Weights {
+pub fn weightsFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool) !model_weights.Weights {
     var k: Keep = .{ .config = config, .vision = load_vision and config.has_vision, .dfly = @import("arch.zig").drafterOn(config) };
     var w = try weights_where.loadWhereFromCatalogWithTransient("hy4", allocator, catalog, &k, keeps, isTransientEntry);
     errdefer w.deinit();
@@ -27,7 +28,7 @@ pub fn weightsFromCatalog(allocator: std.mem.Allocator, catalog: *const Checkpoi
     return w;
 }
 
-pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !?model.Weights {
+pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !?model_weights.Weights {
     if (CheckpointCatalog.currentFor(model_dir)) |cat| {
         return try weightsFromCatalog(allocator, cat, config, load_vision);
     }
@@ -127,7 +128,7 @@ pub fn shipsHead(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8
 }
 
 /// Pure in-memory streamed resident split over `catalog` (zero syscalls).
-pub fn streamedSplitFromCatalog(catalog: *const CheckpointCatalog, config: *const ModelConfig) !model.ResidentSplit {
+pub fn streamedSplitFromCatalog(catalog: *const CheckpointCatalog, config: *const ModelConfig) !model_weights.ResidentSplit {
     const c = &config.hy4flash.?;
     const want_vision = config.has_vision;
     const want_dfly = c.dfly.layers > 0;
@@ -168,7 +169,7 @@ pub fn streamedSplitFromCatalog(catalog: *const CheckpointCatalog, config: *cons
 /// What a streamed load of `config` keeps resident, for the preflight: the trunk as `weights` keeps it (the routed
 /// banks and Engram's tables stay on SSD), DFly2 as the head (the planner drops it when the load does not draft), and the
 /// tower as stored where the release ships one.
-pub fn streamedSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig) !model.ResidentSplit {
+pub fn streamedSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig) !model_weights.ResidentSplit {
     if (CheckpointCatalog.currentFor(model_dir)) |cat| {
         return streamedSplitFromCatalog(cat, config);
     }

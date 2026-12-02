@@ -202,7 +202,8 @@ pub fn write(allocator: std.mem.Allocator, src: []const u8, dst: []const u8, pag
 const testing = std.testing;
 const mlx = @import("../mlx.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
-const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const Arr = mlx.mlx_array;
 
 fn tinyDir(env: [:0]const u8) ?[]const u8 {
@@ -215,13 +216,13 @@ fn tmpPath(tmp: *testing.TmpDir, buf: *[std.fs.max_path_bytes]u8) ![]const u8 {
 }
 
 /// A routed-layer weight map of the tiny at `dir`: each `model-layer-NN` shard's tensors.
-fn loadLayers(dir: []const u8, s: mlx.mlx_stream) !model_mod.Weights {
-    var w = model_mod.Weights.init(testing.allocator);
+fn loadLayers(dir: []const u8, s: mlx.mlx_stream) !model_weights.Weights {
+    var w = model_weights.Weights.init(testing.allocator);
     errdefer w.deinit();
     for (1..6) |l| {
         const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/model-layer-{d:0>2}.safetensors", .{ dir, l }, 0);
         defer testing.allocator.free(path);
-        try model_mod.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
+        try model_weights.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
     }
     return w;
 }
@@ -261,9 +262,9 @@ test "hy4 pair-major: a pack of the pack order is refused by name at parse, nami
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const path = try tmpPath(&tmp, &buf);
         if (c.want) |err| {
-            try testing.expectError(err, model_mod.parseConfig(io, a, path));
+            try testing.expectError(err, model_parse.parseConfig(io, a, path));
         } else {
-            var config = try model_mod.parseConfig(io, a, path);
+            var config = try model_parse.parseConfig(io, a, path);
             defer config.deinit(a);
             try testing.expectEqual(exl3.format.TileOrder.pair_major, config.expert_tile_order);
         }
@@ -277,7 +278,7 @@ fn hostU16(a: Arr) ![]const u16 {
 }
 
 /// One routed expert's stored bytes (layer 1, group 0: the tiny's widest).
-fn expertBytes(w: *const model_mod.Weights) !u64 {
+fn expertBytes(w: *const model_weights.Weights) !u64 {
     var total: u64 = 0;
     for ([_][]const u8{ "gate", "up", "down" }) |proj| for ([_][]const u8{ "trellis_pm", "suh", "svh" }) |leaf| {
         var nb: [96]u8 = undefined;
@@ -288,7 +289,7 @@ fn expertBytes(w: *const model_mod.Weights) !u64 {
 }
 
 /// The streaming engine's pool bytes of `slot` in projection `pi` of `rb` equal expert `e`'s tiles in the pack's tensors.
-fn expectSlotIsFile(w: *const model_mod.Weights, l: usize, e: usize, rb: *const exl3.Ragged, slot: usize) !void {
+fn expectSlotIsFile(w: *const model_weights.Weights, l: usize, e: usize, rb: *const exl3.Ragged, slot: usize) !void {
     try mlx.check(mlx.mlx_array_eval(rb.meta));
     const meta = (mlx.mlx_array_data_uint32(rb.meta) orelse return error.HostRead);
     const pools = [3][]const u16{ try hostU16(rb.trellis[0]), try hostU16(rb.trellis[1]), try hostU16(rb.trellis[2]) };
@@ -325,15 +326,15 @@ fn poolsHoldFile(dir: []const u8, slots: u64) !void {
     defer @import("../test_support.zig").restoreEngine(was);
     var file = try loadLayers(dir, mlx.engine.stream());
     defer file.deinit();
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
     try testing.expectEqual(exl3.format.TileOrder.pair_major, config.expert_tile_order);
     config.expert_streaming = true;
     config.expert_source_dir = try a.dupe(u8, dir);
     config.expert_cache_bytes = slots * config.num_hidden_layers * try expertBytes(&file);
-    var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
     defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
     const engine = xfm.expert_stream.?;
@@ -382,9 +383,9 @@ test "hy4 pair-major: a page-aligned pack, its zero pads listed in the index and
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try tmpPath(&tmp, &buf);
     try write(testing.allocator, dir, path, 16384);
-    var plain = try model_mod.parseConfig(io, testing.allocator, dir);
+    var plain = try model_parse.parseConfig(io, testing.allocator, dir);
     defer plain.deinit(testing.allocator);
-    var padded = try model_mod.parseConfig(io, testing.allocator, path);
+    var padded = try model_parse.parseConfig(io, testing.allocator, path);
     defer padded.deinit(testing.allocator);
     const load = @import("hy4_load.zig");
     for ([_]bool{ true, false }) |streamed| {
@@ -426,10 +427,10 @@ test "hy4 load: resident load refuses a routed pair-major shard whose tile_order
             try std.Io.Dir.symLinkAbsolute(io, from, to, .{});
         }
     }
-    var cfg = try model_mod.parseConfig(io, a, dst);
+    var cfg = try model_parse.parseConfig(io, a, dst);
     defer cfg.deinit(a);
     cfg.expert_source_dir = try a.dupe(u8, dst);
-    const res = model_mod.loadWeightsForConfig(io, a, dst, &cfg, false);
+    const res = model_weights.loadWeightsForConfig(io, a, dst, &cfg, false);
     if (res) |*w| {
         var ww = w.*;
         ww.deinit();

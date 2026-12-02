@@ -2,6 +2,7 @@
 //! about its arch without loading it. An arch declares its part in the `slot:config` lines of its `arch.zig`.
 const std = @import("std");
 const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const registry = @import("registry.zig");
 
 pub const Tag = registry.Tag;
@@ -442,7 +443,7 @@ pub fn drafterOn(config: *const model.ModelConfig) bool {
 }
 
 /// What a streamed load keeps resident when the arch reads its own source layout; null takes the indexed scan.
-pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const model.ModelConfig) !?model.ResidentSplit {
+pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const model.ModelConfig) !?model_weights.ResidentSplit {
     const tag = tagOf(config) orelse return null;
     return switch (tag) {
         inline else => |t| if (@hasDecl(registry.Mod(t), "streamedResidentSplit"))

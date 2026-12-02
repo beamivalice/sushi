@@ -10,7 +10,7 @@ const trunk_ops = @import("../trunk_ops.zig");
 const layer_weights = @import("../layer_weights.zig");
 const linear_mod = @import("../linear.zig");
 const mrope = @import("../mrope.zig");
-const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const kv_quant = @import("../kv_quant.zig");
 const mtp_mod = @import("../mtp.zig");
 const ssm_cache = @import("../ssm_cache.zig");
@@ -1211,9 +1211,9 @@ pub fn qwen4BuildDraftRerank(self: *Trunk) !bool {
     var rc = (try mtp_mod.buildRerankCoarse(self.s, self, mtp_mod.rerankCoarseBits())) orelse return false;
     errdefer rc.deinit();
     if (mlx.engine.isStream(self.s)) {
-        try model_mod.ownInPlace(rc.q.w);
-        try model_mod.ownInPlace(rc.q.s);
-        try model_mod.ownInPlace(rc.q.b);
+        try model_weights.ownInPlace(rc.q.w);
+        try model_weights.ownInPlace(rc.q.s);
+        try model_weights.ownInPlace(rc.q.b);
     }
     m.rerank = rc;
     const bytes = mtp_mod.rerankCoarseBytes(rc.rows, @intCast(self.config.hidden_size), rc.bits);

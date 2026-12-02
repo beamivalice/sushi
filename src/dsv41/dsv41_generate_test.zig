@@ -4,6 +4,8 @@ const mlx = @import("../mlx.zig");
 const trunk_mod = @import("../trunk.zig");
 const tokenizer_mod = @import("../tokenizer.zig");
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const token_mask = @import("../token_mask.zig");
 const rp_mod = @import("../reasoning_protocol.zig");
 const depth_bounds = @import("../mtp_depth_bounds.zig");
@@ -187,7 +189,7 @@ fn emittedImageIdIsPlain(a: std.mem.Allocator, xfm: *Trunk, prompt: []const u32,
 /// The tiny STQ fixture loaded as the engine tests load it: engine decode on, the DSpark stages and a 64 MB cache.
 const EngineFixture = struct {
     config: model_mod.ModelConfig,
-    weights: model_mod.Weights,
+    weights: model_weights.Weights,
     xfm: Trunk,
     ids: []u32,
     was_enabled: bool,
@@ -238,7 +240,7 @@ const EngineFixture = struct {
         defer sc.deinit();
         self.ids = try dsv41_model_test.tokens(&sc, &fx);
         errdefer a.free(self.ids);
-        self.config = try model_mod.parseConfig(io, a, dir);
+        self.config = try model_parse.parseConfig(io, a, dir);
         errdefer self.config.deinit(a);
         self.config.expert_streaming = true;
         self.config.stream_mtp_head = true;
@@ -259,7 +261,7 @@ const EngineFixture = struct {
             a.free(self.ids);
             self.restore();
         }
-        self.weights = try model_mod.loadWeightsForConfig(io, a, dir, &self.config, false);
+        self.weights = try model_weights.loadWeightsForConfig(io, a, dir, &self.config, false);
         errdefer self.weights.deinit();
         self.xfm = try @import("../model_load/weights.zig").initTrunk(io, a, &self.config, &self.weights);
     }
@@ -732,13 +734,13 @@ fn wideChunkProof(dir: []const u8, plans: []const []const usize, cache_bytes: u6
     for ([_]bool{ false, true }) |streamed| {
         // A refusal is checked on the streamed load alone: the reference would go unread.
         if (!streamed and refused != null) continue;
-        var config = try model_mod.parseConfig(io, a, dir);
+        var config = try model_parse.parseConfig(io, a, dir);
         defer config.deinit(a);
         config.expert_streaming = true;
         config.expert_cache_bytes = if (streamed) cache_bytes else 64 << 20;
         config.expert_source_dir = try a.dupe(u8, dir);
         config.cooler.for_test = true;
-        var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
+        var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
         defer weights.deinit();
         var xfm = try Trunk.init(io, a, config, &weights);
         defer xfm.deinit();
@@ -1239,7 +1241,7 @@ fn prefetchAt(dir: []const u8, budget_gb: u64, pct: ?u8, cache_bytes: u64) !bool
     try mlx.requireGpu();
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
     config.expert_streaming = true;
     config.expert_cache_bytes = cache_bytes;
@@ -1247,7 +1249,7 @@ fn prefetchAt(dir: []const u8, budget_gb: u64, pct: ?u8, cache_bytes: u64) !bool
     config.ssd_prefetch = pct;
     config.expert_source_dir = try a.dupe(u8, dir);
     config.test_skip_warm = true;
-    var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
     defer weights.deinit();
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
@@ -1648,14 +1650,14 @@ test "dsv41 generator: on MLX's route a seeded sampled request verifies at one w
     defer sc.deinit();
     const ids = try dsv41_model_test.tokens(&sc, &fx);
     defer a.free(ids);
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
     config.expert_streaming = true;
     config.stream_mtp_head = true;
     config.expert_cache_bytes = 64 << 20;
     config.expert_source_dir = try a.dupe(u8, dir);
     config.test_skip_warm = true;
-    var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
     defer weights.deinit();
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
@@ -1730,14 +1732,14 @@ test "dsv41 generator: DSpark requests leave the MLX active memory flat (DSV41_T
     defer sc.deinit();
     const ids = try dsv41_model_test.tokens(&sc, &fx);
     defer a.free(ids);
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
     config.expert_streaming = true;
     config.stream_mtp_head = true;
     config.expert_cache_bytes = 3 * config.num_hidden_layers * try @import("dsv41_stream.zig").expertBytes(&config.dsv41.?);
     config.expert_source_dir = try a.dupe(u8, dir);
     config.test_skip_warm = true;
-    var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
     defer weights.deinit();
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
@@ -1772,14 +1774,14 @@ test "dsv41 generator: the restore point behind a thought's closer, written mid-
     defer sc.deinit();
     const ids = try dsv41_model_test.tokens(&sc, &fx);
     defer a.free(ids);
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
     config.expert_streaming = true;
     config.stream_mtp_head = true;
     config.expert_cache_bytes = 3 * config.num_hidden_layers * try @import("dsv41_stream.zig").expertBytes(&config.dsv41.?);
     config.expert_source_dir = try a.dupe(u8, dir);
     config.test_skip_warm = true;
-    var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
     defer weights.deinit();
     var xfm_own = try Trunk.init(io, a, config, &weights);
     defer xfm_own.deinit();
@@ -1933,14 +1935,14 @@ test "dsv41 generator: a one-row decode that hands its logits back unevaluated a
     defer sc.deinit();
     const ids = try dsv41_model_test.tokens(&sc, &fx);
     defer a.free(ids);
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
     config.expert_streaming = true;
     config.stream_mtp_head = true;
     config.expert_cache_bytes = 64 << 20;
     config.expert_source_dir = try a.dupe(u8, dir);
     config.test_skip_warm = true;
-    var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
     defer weights.deinit();
     var xfm_own = try Trunk.init(io, a, config, &weights);
     defer xfm_own.deinit();
@@ -2022,7 +2024,7 @@ test "dsv41 engine: the load clock times every phase of a load and the phases ad
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer test_support.restoreEngine(was);
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
     config.expert_streaming = true;
     config.stream_mtp_head = true;
@@ -2031,7 +2033,7 @@ test "dsv41 engine: the load clock times every phase of a load and the phases ad
     config.cooler.for_test = true;
     const made_before = mlx.engine.pipelinesMade();
     load_clock.begin();
-    var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
     defer weights.deinit();
     const build_clock = load_clock.outer();
     var xfm = try Trunk.init(io, a, config, &weights);
@@ -2104,14 +2106,14 @@ test "dsv41 serving: a model another model's load evicts writes its live restore
     const victim = try reg.registerStub("victim", dir, 0);
     const config = try a.create(model_mod.ModelConfig);
     victim.config = config;
-    config.* = try model_mod.parseConfig(io, a, dir);
+    config.* = try model_parse.parseConfig(io, a, dir);
     config.expert_streaming = true;
     config.stream_mtp_head = true;
     config.expert_cache_bytes = 64 << 20;
     config.expert_source_dir = try a.dupe(u8, dir);
     config.cooler.for_test = true;
-    const weights = try a.create(model_mod.Weights);
-    weights.* = try model_mod.loadWeightsForConfig(io, a, dir, config, false);
+    const weights = try a.create(model_weights.Weights);
+    weights.* = try model_weights.loadWeightsForConfig(io, a, dir, config, false);
     victim.weights = weights;
     const t = try a.create(Trunk);
     t.* = try Trunk.init(io, a, config.*, weights);
@@ -2235,7 +2237,7 @@ test "dsv41 engine: a Cooler model beside a model on MLX, in phases: the wired l
     // The policy as a model on MLX's load job applies it with no engine held.
     const alone = mlx.applyWiredPolicy() orelse return error.SkipZigTest;
     // The server's unload hook runs on a config that outlives the model: the Cooler's, which names its side.
-    var kept = try model_mod.parseConfig(std.Io.Threaded.global_single_threaded.io(), a, dir);
+    var kept = try model_parse.parseConfig(std.Io.Threaded.global_single_threaded.io(), a, dir);
     defer kept.deinit(a);
     kept.cooler.for_test = true;
     var tok = Tokenizer.initEmpty(a);
@@ -2593,12 +2595,12 @@ test "dsv41 engine: the load's warm runs every engine forward, decode-width and 
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer test_support.restoreEngine(was);
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     config.expert_streaming = true;
     config.expert_cache_bytes = 3 * 8 * (256 * 128 * 3 * 64 / 128);
     config.expert_source_dir = try a.dupe(u8, dir);
     config.cooler.for_test = true;
-    var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
     defer weights.deinit();
     // The Cooler load holds the engine's scope until it is freed: the tests after this one need it gone.
     var xfm = try Trunk.init(io, a, config, &weights);
@@ -2667,7 +2669,7 @@ test "dsv41 DSpark: on the real pack each row of a wide verify is the bits of it
     const verbose = std.c.getenv("SUSHI_DSV41_PROBE_VERBOSE") != null;
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
     config.stream_mtp_head = true;
     config.has_vision = false;
@@ -2677,7 +2679,7 @@ test "dsv41 DSpark: on the real pack each row of a wide verify is the bits of it
     const plan = try model_load_streaming.planExpertStreamingWith(io, a, &config, dir, budget, false, 0);
     streaming_budget.applyStreamingPlan(&config, plan, budget);
     config.expert_source_dir = try a.dupe(u8, dir);
-    var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
     defer weights.deinit();
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
@@ -2807,7 +2809,7 @@ test "dsv41 engine: the trunk bill is what the release layout's load holds, on S
             if (arr.ctx == null) continue;
             try mlx.check(mlx.mlx_array_eval(arr));
             const p: [*]const u8 = if (mlx.engine.isOurs(arr)) mlx.engine.storePointer(arr) else mlx.mlx_array_data_uint8(arr) orelse continue;
-            if (model_mod.ownsPointer(p)) continue;
+            if (model_weights.ownsPointer(p)) continue;
             if (arr.ctx == m.rope_plain.freqs.ctx or arr.ctx == m.rope_yarn.freqs.ctx) continue;
             const gop = try seen.getOrPut(a, @intFromPtr(p));
             const n = mlx.mlx_array_size(arr) * mlx.mlx_array_itemsize(arr);
@@ -3301,14 +3303,14 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
         defer sc.deinit();
         const ids = try dsv41_model_test.tokens(&sc, &fx_w);
         defer a.free(ids);
-        var config = try model_mod.parseConfig(io, a, dir);
+        var config = try model_parse.parseConfig(io, a, dir);
         defer config.deinit(a);
         config.expert_streaming = true;
         config.expert_cache_bytes = 3 * 8 * (256 * 128 * 3 * 64 / 128);
         config.expert_source_dir = try a.dupe(u8, dir);
         config.cooler.for_test = true;
         config.test_skip_warm = true;
-        var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
+        var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
         defer weights.deinit();
         var xfm = try Trunk.init(io, a, config, &weights);
         defer xfm.deinit();
@@ -3487,7 +3489,7 @@ const HeldFixtures = struct {
         };
         errdefer gpa.free(ids);
         fx.ids = ids;
-        fx.config = try model_mod.parseConfig(io, gpa, dir);
+        fx.config = try model_parse.parseConfig(io, gpa, dir);
         errdefer fx.config.deinit(gpa);
         fx.config.expert_streaming = true;
         fx.config.stream_mtp_head = true;
@@ -3495,7 +3497,7 @@ const HeldFixtures = struct {
         fx.config.expert_source_dir = try gpa.dupe(u8, dir);
         fx.config.cooler.for_test = true;
         fx.config.test_skip_warm = true;
-        fx.weights = try model_mod.loadWeightsForConfig(io, gpa, dir, &fx.config, false);
+        fx.weights = try model_weights.loadWeightsForConfig(io, gpa, dir, &fx.config, false);
         errdefer fx.weights.deinit();
         fx.xfm = try @import("../model_load/weights.zig").initTrunk(io, gpa, &fx.config, &fx.weights);
         fx.was_enabled = current.was_enabled;

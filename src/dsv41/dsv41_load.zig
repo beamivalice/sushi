@@ -1,6 +1,7 @@
 //! DeepSeek-V4.1's own load (the `load` slot of `arch.zig`): its resident trunk from the release's shards, read by name.
 const std = @import("std");
 const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const log = @import("../log.zig");
 const expert_quant = @import("../expert_quant.zig");
 const source = @import("dsv41_source.zig");
@@ -9,7 +10,7 @@ const trunk = @import("../trunk.zig");
 const ModelConfig = model.ModelConfig;
 
 /// The resident trunk, and the vision tower when asked for; the routed experts stream.
-pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !?model.Weights {
+pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !?model_weights.Weights {
     const stq = config.dsv41.?.expert_dec != null;
     if (config.expert_layout != (if (stq) expert_quant.Layout.exl3_k4 else .mxfp4_w123)) {
         log.err("deepseek_v41: model.safetensors.index.json does not list every routed expert (layout {s}); the download is incomplete\n", .{@tagName(config.expert_layout)});

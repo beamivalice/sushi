@@ -11,6 +11,7 @@ const Exl3MoeHarness = test_support.Exl3MoeHarness;
 const mlxSettledActiveBytes = test_support.mlxSettledActiveBytes;
 const testReadF32 = test_support.testReadF32;
 const model_mod = @import("model.zig");
+const model_weights = @import("model_weights.zig");
 const ModelConfig = model_mod.ModelConfig;
 const trunk = @import("trunk.zig");
 const trunk_kernels = @import("trunk_kernels.zig");
@@ -916,7 +917,7 @@ test "Trunk.initTrunk drops transformed offset norm and cleans up cleanly on mid
     defer _ = mlx.mlx_stream_free(s);
 
     const putOnes = struct {
-        fn f(weights: *model_mod.Weights, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, st: mlx.mlx_stream) !void {
+        fn f(weights: *model_weights.Weights, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, st: mlx.mlx_stream) !void {
             var arr = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(arr);
             try mlx.check(mlx.mlx_ones(&arr, shape.ptr, @intCast(shape.len), dt, st));
@@ -927,7 +928,7 @@ test "Trunk.initTrunk drops transformed offset norm and cleans up cleanly on mid
         }
     }.f;
 
-    var weights = model_mod.Weights.init(alloc);
+    var weights = model_weights.Weights.init(alloc);
     defer weights.deinit();
     try putOnes(&weights, "model.embed_tokens.weight", &.{ 8, 16 }, .bfloat16, s);
     try putOnes(&weights, "model.norm.weight", &.{16}, .bfloat16, s);
@@ -962,7 +963,7 @@ test "initMoeLayers drops fused QKV split sources and widened router while prese
     defer _ = mlx.mlx_stream_free(s);
 
     const putOnes = struct {
-        fn f(weights: *model_mod.Weights, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, st: mlx.mlx_stream) !void {
+        fn f(weights: *model_weights.Weights, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, st: mlx.mlx_stream) !void {
             var arr = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(arr);
             try mlx.check(mlx.mlx_ones(&arr, shape.ptr, @intCast(shape.len), dt, st));
@@ -983,7 +984,7 @@ test "initMoeLayers drops fused QKV split sources and widened router while prese
     const experts: c_int = 2;
     const inter: c_int = 16;
 
-    var weights = model_mod.Weights.init(alloc);
+    var weights = model_weights.Weights.init(alloc);
     defer weights.deinit();
     try putOnes(&weights, "model.layers.0.input_layernorm.weight", &.{hidden}, .bfloat16, s);
     try putOnes(&weights, "model.layers.0.post_attention_layernorm.weight", &.{hidden}, .bfloat16, s);

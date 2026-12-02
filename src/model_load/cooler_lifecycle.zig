@@ -6,6 +6,7 @@ const weights_mod = @import("weights.zig");
 const mlx = @import("../mlx.zig");
 const trunk = @import("../trunk.zig");
 const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const tokenizer_mod = @import("../tokenizer.zig");
 const chat_mod = @import("../chat.zig");
 const vision_mod = @import("../vision.zig");
@@ -34,7 +35,7 @@ const arch_cooler = @import("../arch/cooler.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
 
 const ModelConfig = model_mod.ModelConfig;
-const Weights = model_mod.Weights;
+const Weights = model_weights.Weights;
 const Trunk = trunk.Trunk;
 const Tokenizer = tokenizer_mod.Tokenizer;
 const ChatConfig = chat_mod.ChatConfig;

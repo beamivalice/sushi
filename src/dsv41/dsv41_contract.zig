@@ -3,6 +3,7 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 const dsv41_model = @import("dsv41_model.zig");
 const dsv41_forward = @import("dsv41_forward.zig");
@@ -309,7 +310,7 @@ pub fn weightsOutsideRegions(xfm: *Trunk) !usize {
     for (m.owned.items) |arr| {
         if (arr.ctx == null) continue;
         try mlx.check(mlx.mlx_array_eval(arr));
-        if (model_mod.ownsPointer(mlx.engine.storePointer(arr))) continue;
+        if (model_weights.ownsPointer(mlx.engine.storePointer(arr))) continue;
         var exempt = arr.ctx == m.rope_plain.freqs.ctx or arr.ctx == m.rope_yarn.freqs.ctx;
         for (m.engrams) |e| exempt = exempt or arr.ctx == e.qk.ctx;
         if (!exempt) outside += 1;

@@ -146,7 +146,7 @@ pub fn fileArray(a: std.mem.Allocator, path: []const u8, rows: usize, cols: usiz
     var pool = host.expert_io.IoPool.init(a, host.expert_io.IoPool.default_workers);
     defer pool.deinit();
     const shape = [_]c_int{ @intCast(rows), @intCast(cols) };
-    const t = try host.model.readTensorArray(&pool, fd, 0, rows * cols * itemsize, &shape, dtype);
+    const t = try host.model_weights.readTensorArray(&pool, fd, 0, rows * cols * itemsize, &shape, dtype);
     return t.array;
 }
 
@@ -1211,14 +1211,14 @@ fn stageTinySource(a: std.mem.Allocator, io: std.Io, dst: std.Io.Dir, src_dir: [
 fn loadTiny(a: std.mem.Allocator, io: std.Io, root: []const u8) !*host.kld.Loaded {
     const l = try a.create(host.kld.Loaded);
     errdefer a.destroy(l);
-    var config = try host.model.parseConfig(io, a, root);
+    var config = try host.model_parse.parseConfig(io, a, root);
     errdefer config.deinit(a);
     config.expert_streaming = true;
     config.expert_cache_bytes = 64 << 20;
     config.expert_source_dir = try a.dupe(u8, root);
     l.* = .{ .allocator = a, .io = io, .config = config, .tok = try host.tokenizer.loadTokenizer(io, a, root), .chat_config = undefined, .weights = undefined, .xfm = undefined };
     errdefer l.tok.deinit();
-    l.weights = try host.model.loadWeightsForConfig(io, a, root, &l.config, false);
+    l.weights = try host.model_weights.loadWeightsForConfig(io, a, root, &l.config, false);
     errdefer l.weights.deinit();
     l.xfm = try host.trunk.Trunk.init(io, a, l.config, &l.weights);
     return l;

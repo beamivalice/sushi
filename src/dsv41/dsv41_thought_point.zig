@@ -8,6 +8,8 @@ const mlx = @import("../mlx.zig");
 const transformer_mod = @import("../trunk.zig");
 const generate_mod = @import("../generate.zig");
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const dsv41_prefix = @import("dsv41_prefix.zig");
 const prefix_arch = @import("../arch/prefix.zig");
@@ -47,7 +49,7 @@ const visionChoiceFor = model_load_settings.visionChoiceFor;
 test "a DeepSeek ledger carries the MLX pool and gives that many bytes up from the expert cache" {
     const GiB: u64 = 1 << 30;
     var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 40, .num_experts = 384, .num_experts_per_tok = 6 };
-    const split = model_mod.ResidentSplit{ .trunk = 5_350_000_000, .mtp = 3_920_000_000 };
+    const split = model_weights.ResidentSplit{ .trunk = 5_350_000_000, .mtp = 3_920_000_000 };
     const before = try resolveExpertCache(108 * GiB, &cfg, split, true, 8_100_000);
     cfg.expert_shape.pool_bytes = cfg.expertPoolBytes();
     const after = try resolveExpertCache(108 * GiB, &cfg, split, true, 8_100_000);
@@ -72,7 +74,7 @@ test "a default-on DeepSeek-V4.1 tower is billed in the ssd budget exactly as a 
         .moe_intermediate_size = 640,
         .has_vision = true,
     };
-    const split = model_mod.ResidentSplit{ .trunk = 9_900_000_000, .mtp = 0, .vision = 970_000_000 };
+    const split = model_weights.ResidentSplit{ .trunk = 9_900_000_000, .mtp = 0, .vision = 970_000_000 };
     const GiB: u64 = 1 << 30;
     const by_default = try resolveStreamedVision(60 * GiB, &cfg, split, 9_830_400, coldLoadVision(&cfg, true));
     model_settings.vision_flag = true;
@@ -263,7 +265,7 @@ test "a DeepSeek STQ pack's ssd budget bills its tower as the requantized 8-bit 
     const t = std.testing;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try @import("../test_models.zig").packPath(&path_buf, "DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw");
-    var config = model_mod.parseConfig(t.io, t.allocator, path) catch return error.SkipZigTest;
+    var config = model_parse.parseConfig(t.io, t.allocator, path) catch return error.SkipZigTest;
     defer config.deinit(t.allocator);
     if (!config.has_vision) return error.SkipZigTest;
     const stored_tower: u64 = 970_536_960 + 40 * 1536;

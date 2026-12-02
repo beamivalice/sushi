@@ -12,6 +12,7 @@ const qkvIdentityArray = test_support.qkvIdentityArray;
 const qsaArraysAllEqual = test_support.qsaArraysAllEqual;
 const testRandWeightBf16 = test_support.testRandWeightBf16;
 const model_mod = @import("model.zig");
+const model_weights = @import("model_weights.zig");
 const log = @import("log.zig");
 const QuantMode = model_mod.QuantMode;
 const testing = std.testing;
@@ -1463,7 +1464,7 @@ test "MTP coarse pairs preserve row-kernel logits (MTP_LMHEAD_TEST_FILE)" {
     const path = std.c.getenv("MTP_LMHEAD_TEST_FILE") orelse return error.SkipZigTest;
     if (mlx.noGpuBackend() or !verifySharedHardware()) return error.SkipZigTest;
     const s = mlx.gpuStream();
-    var weights = try model_mod.loadWeightsSingleFile(testing.allocator, std.mem.span(path));
+    var weights = try model_weights.loadWeightsSingleFile(testing.allocator, std.mem.span(path));
     defer weights.deinit();
     const w = weights.get("language_model.lm_head.weight") orelse return error.MissingLmHead;
     const sc = weights.get("language_model.lm_head.scales") orelse return error.MissingLmHead;
