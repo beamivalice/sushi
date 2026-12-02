@@ -19,7 +19,7 @@ const dsv41_forward = @import("dsv41_forward.zig");
 
 /// The live headroom (`bills.headroomNow`), installed by the server. Unset (tests, `sushi kld`), nothing is ever released.
 pub var headroom_fn: ?*const fn (*const ModelConfig) Headroom = null;
-const Headroom = @import("../bills_mlx.zig").Headroom;
+const Headroom = @import("../bills_policy.zig").Headroom;
 /// The need of the wide forward `beforeForward` is sizing, which a test's `headroom_fn` reads.
 pub var forward_need: u64 = 0;
 

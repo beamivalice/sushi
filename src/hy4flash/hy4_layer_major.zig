@@ -123,7 +123,7 @@ fn ffnBatchBytes(c: *const hy4_config.Config) u64 {
 pub fn reserveBytes(c: *const hy4_config.Config, rows: u64, window: u64) u64 {
     const layer_state = rows * hy4_ledger.latentRowBytes(c, 16) + rows / c.indexer.group * c.indexer.head_dim * 4 +
         @as(u64, c.window) * hy4_ledger.latentRowBytes(c, 16);
-    return window + layer_state + sumsInFlight(c) + ffnBatchBytes(c) + @import("../bills_mlx.zig").BILL_MARGIN_BYTES;
+    return window + layer_state + sumsInFlight(c) + ffnBatchBytes(c) + @import("../bills_policy.zig").BILL_MARGIN_BYTES;
 }
 
 /// What the forwards of a window of `rows` tokens ask past its state, at BF16 KV, measured on the loaded model dry

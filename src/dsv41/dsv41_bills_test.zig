@@ -23,7 +23,7 @@ test "DeepSeek: the streamed request bill brackets the prefill peaks measured on
     config.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
-    config.expert_fill_peak_bytes = bills.billedFillPeakBytes(&config, 9_911 << 20);
+    config.expert_fill_peak_bytes = bills_policy.billedFillPeakBytes(&config, 9_911 << 20);
     // No decoder pool to lend: the bill is the working set's, as measured.
     config.expert_borrow_bytes = 0;
     // Live per-chunk `peak_bytes - active_bytes` (`SUSHI_PREFILL_CHUNK_PEAK`), CED prefill, `--ssd-budget-gb 94`, the STQ d4
@@ -72,7 +72,7 @@ test "issue 105: a raised --wired-margin-gib lowers the declared ceiling only, s
     const declared: u64 = bills_machine.wiredLimitFloor(124_518 * MiB, 128 * GiB, margin).?;
     try t.expectEqual(@as(u64, 108_134 * MiB), declared);
     const active: u64 = 99_400 * MiB;
-    const width = bills_mlx.widestChunkAdmitted(&config, 16, 8192, bills_mlx.prefillHeadroomFrom(declared, active, 0));
+    const width = bills_mlx.widestChunkAdmitted(&config, 16, 8192, bills_policy.prefillHeadroomFrom(declared, active, 0));
     try t.expect(width >= 2048);
 }
 
@@ -83,7 +83,7 @@ test "DeepSeek prices its chunk per request: 8192 while the bill fits, then each
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
     config.num_attention_heads = 64;
-    config.expert_fill_peak_bytes = bills.billedFillPeakBytes(&config, 9_911 << 20);
+    config.expert_fill_peak_bytes = bills_policy.billedFillPeakBytes(&config, 9_911 << 20);
     // No decoder pool to lend: the bill is the working set's, as measured.
     config.expert_borrow_bytes = 0;
     const MB: u64 = 1 << 20;
@@ -120,14 +120,14 @@ test "a DeepSeek load's served warm forwards at the widest width a served reques
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
     config.num_attention_heads = 64;
-    try t.expectEqual(@as(u32, 8192), bills_mlx.widestServedRung(&config));
-    try t.expectEqual(config.prefillStartWidth(), bills_mlx.widestServedRung(&config));
+    try t.expectEqual(@as(u32, 8192), bills_ledger.widestServedRung(&config));
+    try t.expectEqual(config.prefillStartWidth(), bills_ledger.widestServedRung(&config));
     // A given --prefill-chunk-max is what served requests take, so the warm follows it.
     const sr = @import("../settings_resolve.zig");
     const saved_launch = sr.launch;
     defer sr.launch = saved_launch;
     sr.launch = .{ .prefill_chunk_max = 4096 };
-    try t.expectEqual(@as(u32, 4096), bills_mlx.widestServedRung(&config));
+    try t.expectEqual(@as(u32, 4096), bills_ledger.widestServedRung(&config));
 }
 
 test "DeepSeek advertises the longest context its own request bill admits" {
@@ -137,7 +137,7 @@ test "DeepSeek advertises the longest context its own request bill admits" {
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
     config.num_attention_heads = 64;
-    config.expert_fill_peak_bytes = bills.billedFillPeakBytes(&config, 9_911 << 20);
+    config.expert_fill_peak_bytes = bills_policy.billedFillPeakBytes(&config, 9_911 << 20);
     // No decoder pool to lend: the bill is the working set's, as measured.
     config.expert_borrow_bytes = 0;
     const GB: u64 = 1_000_000_000;
@@ -163,7 +163,7 @@ test "a streamed DeepSeek bills its workspace at load and no fill peak at load o
     config.expert_cache_bytes = 93_993 << 20;
     config.expert_bounce_bytes = 512 << 20;
     config.expert_workspace_bytes = 3_525 << 20;
-    config.expert_fill_peak_bytes = bills.billedFillPeakBytes(&config, 9_911 << 20);
+    config.expert_fill_peak_bytes = bills_policy.billedFillPeakBytes(&config, 9_911 << 20);
     const mib: u64 = 1 << 20;
     // No decoder pool to lend: the bill is the working set's, as measured.
     config.expert_borrow_bytes = 0;
@@ -233,7 +233,7 @@ test "DeepSeek's request bill takes its prefill working set out of the decoder p
     const seq: u64 = 524_288;
     const state = (c.stateReservedBytes(false, seq + 2048) + c.stateFixedBytes(true) + bills.checkpointReserve(&config, seq, 2048)) * 5 / 4;
     // A load on MLX: its chunk bills MLX's per-row rate.
-    const work = c.forwardCapOn(false, bills_mlx.requestForwardRows(&config, seq, 2048, 0), seq) + config.expertPoolBytes();
+    const work = c.forwardCapOn(false, bills_ledger.requestForwardRows(&config, seq, 2048, 0), seq) + config.expertPoolBytes();
     const decode = c.forwardCap(dsv41_config.verify_rows, seq + 2048 + dsv41_config.verify_rows);
     // No pool to lend: the whole working set is billed, as before.
     try t.expectEqual(state + work, bills_mlx.prefillNeededAtChunk(&config, seq, 2048, 16, 2048, .{}));
@@ -366,7 +366,7 @@ test "DeepSeek's request bill on a Cooler load is its exact state and one forwar
         const off = bills_mlx.prefillNeededAtChunk(&config, seq, 2048, 16, 2048, .{});
         config.cooler.for_test = true;
         const net = stored_off * 5 / 4 - (c.stateReservedBytes(true, seq + 2048) + kept);
-        const rows = bills_mlx.requestForwardRows(&config, seq, 2048, 0);
+        const rows = bills_ledger.requestForwardRows(&config, seq, 2048, 0);
         const engine_chunk = c.forwardCapOn(true, rows, seq);
         try t.expectEqual(off - dsv41_config.dsv41_pool_bytes - net - c.forwardCapOn(false, rows, seq) + engine_chunk, bills_mlx.prefillNeededAtChunk(&config, seq, 2048, 16, 2048, .{}));
     }
@@ -407,7 +407,7 @@ fn warmHeadroomAfterLoad(config: *const model_mod.ModelConfig, ceiling: u64, wei
     const held = bills_policy.expertStreamingGateBytes(weights, config.expert_cache_bytes, bills_policy.loadStagingBytes(config, config.expert_fill_peak_bytes, config.expert_workspace_bytes), config.expert_bounce_bytes);
     const pool = config.expertPoolBytes();
     const engine_free: u64 = if (@import("../cooler_side.zig").onEngine(config)) pool else 0;
-    return bills_mlx.liveHeadroomFrom(config, ceiling, held - pool, 0, engine_free);
+    return bills_policy.liveHeadroomFrom(config, ceiling, held - pool, 0, engine_free);
 }
 
 /// The 32 GB ledger's planner at a smaller budget: the GiBs it gives up come out of the cache, which keeps whole slots of
@@ -442,7 +442,7 @@ test "DeepSeek: a streamed load the preflight and the fit admit on a 32 GB Mac l
     config.expert_borrow_bytes = 2_100_000_000;
     config.expert_ssd_budget_bytes = 18 << 30;
     const bits = bills_policy.defaultKvBits(&config);
-    const top = bills_mlx.widestServedRung(&config);
+    const top = bills_ledger.widestServedRung(&config);
 
     // Free memory: every reading the preflight admits leaves the warm a chunk.
     const ceiling = bills_machine.wiredLimitFloor(28_000 * MiB, 32 << 30, 1 << 30).?;
@@ -514,7 +514,7 @@ fn borrowRefusal(config: *const model_mod.ModelConfig, seq: u64, avail: u64, exp
     defer sr.launch = saved_chunk;
     if (explicit > 0) sr.launch = .{ .prefill_chunk_max = explicit };
     var free: u64 = if (cooler) pool else 0;
-    const available = bills_mlx.admissionAvailableFor(config, avail, 0, free);
+    const available = bills_policy.admissionAvailableFor(config, avail, 0, free);
     const billed = bills_mlx.chooseRequestPrefillChunk(config, seq, max_tokens, bits, available, 0, .{});
     if (bills_mlx.prefillNeededAtChunk(config, seq, max_tokens, bits, billed, .{}) > available) return null;
     const adaptive = explicit == 0;
@@ -527,12 +527,12 @@ fn borrowRefusal(config: *const model_mod.ModelConfig, seq: u64, avail: u64, exp
     const grown = c.stateFixedBytes(config.drafterOn()) + c.stateReservedBytes(cooler, seq + max_tokens);
     while (pos < loop_end) {
         if (adaptive) {
-            const next = bills_mlx.adaptivePrefillWidth(config, bits, pos, bills_mlx.headroomFrom(config, avail, grown, 0, free).bound(), cur, cap, &st);
+            const next = bills_mlx.adaptivePrefillWidth(config, bits, pos, bills_policy.headroomFrom(config, avail, grown, 0, free).bound(), cur, cap, &st);
             if (next != 0 and next < cur) cur = next;
         }
         const end = prefill_plan.nextChunkEnd(pos, loop_end, cur, false, 0, 0, adaptive);
         const need = c.forwardCapOn(cooler, end - pos, end);
-        const cover = bills_mlx.headroomFrom(config, avail, grown, 0, free).forNeed(need) +| config.expert_borrow_bytes;
+        const cover = bills_policy.headroomFrom(config, avail, grown, 0, free).forNeed(need) +| config.expert_borrow_bytes;
         if (cover < need) return .{ .rows = end - pos, .end = end, .short = need - cover };
         if (cooler) free = @max(pool, need * free_pct / 100);
         pos = end;
@@ -545,7 +545,7 @@ fn borrowAvailBoundary(config: *const model_mod.ModelConfig, free: u64, target_a
     var hi = hi_init;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        if (bills_mlx.admissionAvailableFor(config, mid, 0, free) >= target_avail) hi = mid else lo = mid + 1;
+        if (bills_policy.admissionAvailableFor(config, mid, 0, free) >= target_avail) hi = mid else lo = mid + 1;
     }
     return lo;
 }
@@ -613,11 +613,11 @@ test "DeepSeek's Cooler request bill carries its one margin once, not once in th
     const c = &config.dsv41.?;
     for ([_]u64{ 100, 9_000, 225_000, 1_000_000 }) |seq| for ([_]u64{ 512, 2048 }) |chunk| {
         const stored = c.stateReservedBytes(true, seq + 2048) + c.stateFixedBytes(config.drafterOn()) + dsv41_bill.checkpointReserve(&config, seq, chunk);
-        const cap = @max(c.forwardCap(dsv41_config.verify_rows, seq + 2048 + dsv41_config.verify_rows), c.forwardCapOn(true, bills_mlx.requestForwardRows(&config, seq, chunk, 0), seq));
-        const exact = stored + cap - bills_mlx.BILL_MARGIN_BYTES;
+        const cap = @max(c.forwardCap(dsv41_config.verify_rows, seq + 2048 + dsv41_config.verify_rows), c.forwardCapOn(true, bills_ledger.requestForwardRows(&config, seq, chunk, 0), seq));
+        const exact = stored + cap - bills_policy.BILL_MARGIN_BYTES;
         const bill = bills_mlx.prefillNeededAtChunk(&config, seq, 2048, 16, chunk, .{});
         errdefer std.debug.print("DeepSeek seq {d} chunk {d}: bill {d} MB = exact {d} MB + {d} MB of margin\n", .{ seq, chunk, bill >> 20, exact >> 20, (bill -% exact) >> 20 });
-        try t.expectEqual(exact + bills_mlx.BILL_MARGIN_BYTES, bill);
+        try t.expectEqual(exact + bills_policy.BILL_MARGIN_BYTES, bill);
     };
 }
 
@@ -648,7 +648,7 @@ test "DeepSeek: a refusal caused by max_tokens names the max_tokens and the cont
     config.max_position_embeddings = 1_048_576;
     config.num_attention_heads = 64;
     config.pinned_context = 1_048_576;
-    config.expert_fill_peak_bytes = bills.billedFillPeakBytes(&config, 9_911 << 20);
+    config.expert_fill_peak_bytes = bills_policy.billedFillPeakBytes(&config, 9_911 << 20);
     config.expert_borrow_bytes = 0;
     for ([_]bool{ false, true }) |cooler| {
         config.cooler.for_test = cooler;
@@ -680,7 +680,7 @@ test "DeepSeek: an image encode on a Cooler load reads the headroom a forward of
     const active: u64 = 30 * gb;
     // The engine keeps a prefill's scratch as free buffers past the decode pool.
     const free = config.expertPoolBytes() + 2 * gb;
-    const h = bills_mlx.headroomFrom(&config, ceiling, active, 0, free);
+    const h = bills_policy.headroomFrom(&config, ceiling, active, 0, free);
     const bill = h.live + gb;
     // What the borrow lets a forward of `bill` bytes take without releasing a pool, and what an encode of it may take.
     try std.testing.expect(h.forNeed(bill) >= bill);
@@ -721,7 +721,7 @@ test "DeepSeek: the RAM default a load takes passes every check the load runs on
     config.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
-    config.expert_fill_peak_bytes = bills.billedFillPeakBytes(&config, 9_911 << 20);
+    config.expert_fill_peak_bytes = bills_policy.billedFillPeakBytes(&config, 9_911 << 20);
     config.expert_borrow_bytes = 2_100_000_000;
     const plan = ReleasePlan{ .config = &config };
     const GiB: u64 = 1 << 30;
@@ -784,7 +784,7 @@ test "DeepSeek: a request at the advertised context is admitted at the readings 
             // The engine keeps free buffers only on Cooler.
             for ([_]u64{ 0, 512 * MiB, 1 * GiB, 2 * GiB }) |engine_free| {
                 if (!cooler and engine_free > 0) continue;
-                const available = bills_mlx.admissionAvailableFor(&probe, ceiling, active, engine_free);
+                const available = bills_policy.admissionAvailableFor(&probe, ceiling, active, engine_free);
                 for ([_][2]u64{ .{ adv - 1, 1 }, .{ 15, adv - 15 } }) |req| {
                     tried += 1;
                     const mt: u32 = @intCast(req[1]);
@@ -836,7 +836,7 @@ test "DeepSeek: a fully resident load whose ceiling fits it and its floor warm s
         const owned = resident_weights + config.expert_cache_bytes;
         const max_ceiling = owned + max_span - 1;
         const bits = bills_policy.defaultKvBits(&config);
-        const top = bills_mlx.widestServedRung(&config);
+        const top = bills_ledger.widestServedRung(&config);
         var narrowed: u32 = 0;
         var borrowed: u32 = 0;
         // Coarse 512 MiB grid plus exact fit floor, rung warm boundaries (±1 MiB), and borrow thresholds.
@@ -908,12 +908,12 @@ test "DeepSeek: a resident load with no decoder pool to lend bills its widest fo
     const t = std.testing;
     const config = try residentPack(false);
     const c = &config.dsv41.?;
-    const top = bills_mlx.widestServedRung(&config);
+    const top = bills_ledger.widestServedRung(&config);
     try t.expectEqual(@as(u64, 0), dsv41_borrow.plannedBytes(c, false, config.expert_cache_bytes));
-    try t.expectEqual(@as(u64, 0), bills_mlx.lendableBytes(&config));
+    try t.expectEqual(@as(u64, 0), bills_policy.lendableBytes(&config));
     const seq: u64 = 4096;
-    const wide = c.chunkCap(top, seq) - dsv41_config.BILL_MARGIN_BYTES;
-    try t.expect(wide >= dsv41_wide_bytes.bytes(c, bills_mlx.requestForwardRows(&config, seq, top, 0), seq));
+    const wide = c.chunkCap(top, seq) - bills_policy.BILL_MARGIN_BYTES;
+    try t.expect(wide >= dsv41_wide_bytes.bytes(c, bills_ledger.requestForwardRows(&config, seq, top, 0), seq));
     try t.expect(bills_mlx.prefillNeededAtChunk(&config, seq, 256, bills_policy.defaultKvBits(&config), top, .{}) >= wide);
 }
 
@@ -968,7 +968,7 @@ test "DeepSeek's forward caps carry no growth for the row stores: a request make
     const c = try dsv41_config.parseText(dsv41_config.release_config);
     for ([_]u64{ 8192, 1 << 20 }) |seq| {
         try t.expectEqual(dsv41_config.narrow_rows * seq * 4 * 3 + dsv41_config.cap_fixed_bytes, c.forwardCap(dsv41_config.verify_rows, seq));
-        try t.expectEqual(dsv41_wide_bytes.bytes(&c, 2048, seq) + dsv41_config.BILL_MARGIN_BYTES, c.forwardCap(2048, seq));
+        try t.expectEqual(dsv41_wide_bytes.bytes(&c, 2048, seq) + bills_policy.BILL_MARGIN_BYTES, c.forwardCap(2048, seq));
     }
 }
 
@@ -999,7 +999,7 @@ test "DeepSeek: warmNeedBytes covers warmRequestBill with DSpark on Cooler" {
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.cooler.for_test = true;
     const floor: u64 = bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1];
-    const req = bills_mlx.warmRequestBill(&config, bills_policy.defaultKvBits(&config), floor, true);
+    const req = bills.warmRequestBill(&config, bills_policy.defaultKvBits(&config), floor, true);
     const need = bills_mlx.warmNeedBytes(&config);
     errdefer std.debug.print("dsv41 floor={d}: warmNeedBytes={d} MB, warmRequestBill={d} MB\n", .{ floor, need >> 20, req >> 20 });
     try t.expect(need >= req);

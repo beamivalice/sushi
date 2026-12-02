@@ -7,7 +7,6 @@ const ledger = @import("../ledger.zig");
 const bills = @import("../bills.zig");
 const bills_policy = @import("../bills_policy.zig");
 const bills_ledger = @import("../bills_ledger.zig");
-const bills_mlx = @import("../bills_mlx.zig");
 const bills_server_state = @import("../server_state.zig");
 const hy4_config = @import("hy4_config.zig");
 const hy4_kv = @import("hy4_kv.zig");
@@ -27,7 +26,7 @@ pub fn stateBytesPerToken(c: *const hy4_config.Config, kv_bits: u64) u64 {
 }
 
 /// The part of a token's state a KV width narrows, as BF16: each sparse layer's latent (the arch's `kvBytesPerToken`;
-/// `bills.kvBytesPerTokenAtBits` takes it to the 8-bit codes with a group's scale and bias exactly).
+/// `bills_policy.kvBytesPerTokenAtBits` takes it to the 8-bit codes with a group's scale and bias exactly).
 pub fn latentBytesPerToken(c: *const hy4_config.Config) u64 {
     return @as(u64, c.sparseCount()) * c.kv_lora * bf16b;
 }
@@ -143,7 +142,7 @@ pub fn logitsBytes(c: *const hy4_config.Config, joined: u64) u64 {
 /// is taken.
 pub fn checkpointCap(config: *const model_mod.ModelConfig, chunk: u64) u64 {
     const base = bills_policy.effectiveSsmCheckpointStride(bills_server_state.ssm_checkpoint_stride, bills_server_state.prefix_cache_capacity, bills_server_state.prefix_cache_ram_enabled, bills_policy.diskBytesFor(config));
-    const stride: u64 = bills_mlx.walkStride(config, base, chunk);
+    const stride: u64 = bills_ledger.walkStride(config, base, chunk);
     if (stride == 0 or bills_server_state.prefix_cache_ram_enabled or bills_policy.diskBytesFor(config) == 0) return 0;
     return bills_server_state.disk_writer_permit_bytes;
 }
@@ -250,12 +249,11 @@ pub fn visionEncodeArenaFloor(config: *const model_mod.ModelConfig) u64 {
     return encodeArenaBytes(&c, v, patches);
 }
 
-/// Pre-load chunk transient hook (`bills_mlx.chunkCostLending` -> `warmChunkPeakBytes` / `warmFloorChunkBytes`):
-/// combines the text prefill transient with `visionEncodeArenaFloor` when the vision tower is kept (`keeps_tower`).
-pub fn chunkTransientAt(config: *const model_mod.ModelConfig, kv_bits: u64, width: u64, kv_len: u64) ?u64 {
+/// Pre-load chunk transient floor hook (`bills_mlx.chunkCostLending` -> `warmChunkPeakBytes` / `warmFloorChunkBytes`):
+/// bounds the text prefill transient from below by `visionEncodeArenaFloor` when the vision tower is kept (`keeps_tower`).
+pub fn chunkTransientFloor(config: *const model_mod.ModelConfig) ?u64 {
     if (config.hy4flash == null) return null;
-    const text = bills_mlx.prefillTransientReserveAtKv(config, kv_bits, width, kv_len);
-    return @max(text, visionEncodeArenaFloor(config));
+    return visionEncodeArenaFloor(config);
 }
 
 const testing = std.testing;
@@ -425,22 +423,6 @@ test "hy4 bill: a load on the ledger refuses before it records its plans only wh
     try testing.expect(try bills_ledger.refusedBeforePlans(&config, b, narrow.at(65536)) == null);
 }
 
-test "hy4 bill: before its load a request on the ledger is priced by one function at the widest chunk the load may fix: the default and the planned context's, and the warm's longest" {
-    const a = testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
-    defer config.deinit(a);
-    @import("../cooler_side.zig").forTest(&config, true);
-    const widest = @import("../arch/config.zig").staticChunkMax(&config);
-    const terms = bills_ledger.ledgerTermsAt(&config, bills_policy.defaultKvBits(&config), widest).?;
-    const planned = terms.at(bills_ledger.expertStreamingPlannedSeq(&config));
-    try testing.expectEqual(terms.at(config.defaultContext()), bills.defaultRequestBill(&config));
-    try testing.expectEqual(planned, bills_mlx.expertStreamingPlannedKvBytes(&config));
-    try testing.expectEqual(planned, bills_mlx.expertStreamingServingBytes(&config));
-    // The warm runs its longest request at the chunk the load fixes, which the widest bounds.
-    try testing.expectEqual(terms.at(bills_policy.warmLongestPrompt(&config, widest) + bills_policy.WARM_REPLY_TOKENS), bills_mlx.warmNeedBytes(&config));
-}
-
 test "hy4 bill: the widest chunk below the chosen one whose arena and request hold a context beside the model bill, and none when no narrower rung does" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -508,7 +490,7 @@ test "hy4 bill: a joining load's logits pair is billed at the joined cap, a one-
     try testing.expectEqual(@as(u64, want), v.fixed - one.fixed);
 }
 
-test "hy4 bill: visionEncodeArenaFloor and chunkTransientAt price the D97 encode arena only when keeps_tower is set" {
+test "hy4 bill: visionEncodeArenaFloor and chunkTransientFloor price the D97 encode arena only when keeps_tower is set" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     var config = try model_mod.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
@@ -516,22 +498,18 @@ test "hy4 bill: visionEncodeArenaFloor and chunkTransientAt price the D97 encode
     config.cooler.for_test = true;
     const MiB: u64 = 1 << 20;
 
-    // Off when keeps_tower is false: chunkTransientAt matches prefillTransientReserveAtKv directly.
+    // Off when keeps_tower is false: both floor helpers return 0.
     config.keeps_tower = false;
     try testing.expectEqual(@as(u64, 0), visionEncodeArenaFloor(&config));
-    try testing.expectEqual(
-        bills_mlx.prefillTransientReserveAtKv(&config, 8, 512, 0),
-        chunkTransientAt(&config, 8, 512, 0).?,
-    );
+    try testing.expectEqual(@as(?u64, 0), chunkTransientFloor(&config));
 
     // On when keeps_tower is true: bounds the measured release D97 encode arena (~2,789-2,805 MiB) tightly (< 3.1 GiB),
-    // identically for BF16 and affine q8 vision towers, and dominates chunk-512 text while yielding to wider chunks.
+    // identically for BF16 and affine q8 vision towers.
     config.keeps_tower = true;
     const floor_bf16 = visionEncodeArenaFloor(&config);
     try testing.expect(floor_bf16 >= 2_792 * MiB);
     try testing.expect(floor_bf16 < 3_100 * MiB);
-    try testing.expectEqual(floor_bf16, chunkTransientAt(&config, 8, 512, 0).?);
-    try testing.expect(chunkTransientAt(&config, 8, 4096, 0).? > floor_bf16);
+    try testing.expectEqual(@as(?u64, floor_bf16), chunkTransientFloor(&config));
 
     var q8_cfg = config;
     q8_cfg.hy4flash.?.vision.?.quant = .{ .bits = 8, .group = 128 };

@@ -11,7 +11,7 @@ const default_port = @import("default_port.zig");
 const model_registry_mod = @import("model_registry.zig");
 const disk_placement = @import("disk_placement.zig");
 const http_conn = @import("http_conn.zig");
-const bills = @import("bills.zig");
+const bills_policy = @import("bills_policy.zig");
 const server_state = @import("server_state.zig");
 const arch_flags = @import("arch/flags.zig");
 const model_discovery = @import("model_discovery.zig");
@@ -122,7 +122,7 @@ pub fn resolvedDefaults(config: *const model_mod.ModelConfig) model_settings.Ove
     bare.ssd_prefetch = null;
     bare.cooler.flag = null;
     var o: model_settings.Override = .{
-        .kv_quant = bills.kvCacheForLaunch(&bare, null).config,
+        .kv_quant = bills_policy.kvCacheForLaunch(&bare, null).config,
         .mtp = model_load.mtpChoiceFor(null, &bare).on,
         .ssd_prefetch = bare.ssdPrefetchPct(),
         .preserve_thinking = model_settings.default_preserve_thinking,
@@ -740,7 +740,7 @@ pub fn handleGet(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
         .default_models_dir = default_dir,
         .boot_roots = roots,
         .hf_cache_dir = hf_dir,
-        .ask_bytes = bills.diskAsk().bytes,
+        .ask_bytes = bills_policy.diskAsk().bytes,
         .think = effort_mod.think_effort_flag,
         .total_ram = status_mod.getTotalMemBytes(),
         .wired_in_use = bills_machine.ceilingNow().declared orelse 0,

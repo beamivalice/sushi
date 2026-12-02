@@ -6688,10 +6688,11 @@ test "dsv41 engine: a wide forward's in-use peak is its cap's shape sum, a resid
                     try testing.expect(!fx.config.dsv41.?.spill_pools);
                 }
                 // The context term: a grow's slack and its copy, which a chunk at the start of a request does not make.
-                const growth = cap - wide_bytes.bytes(c, w, seq) - dsv41_config.BILL_MARGIN_BYTES;
+                const bill_margin = @import("../bills_policy.zig").BILL_MARGIN_BYTES;
+                const growth = cap - wide_bytes.bytes(c, w, seq) - bill_margin;
                 errdefer std.debug.print("{s} {d} rows: peak {d}, cap {d} (shape sum {d}, growth {d})\n", .{ env, w, peak, cap, wide_bytes.bytes(c, w, seq), growth });
-                try testing.expect(peak <= cap - dsv41_config.BILL_MARGIN_BYTES);
-                try testing.expect(cap <= peak + growth + dsv41_config.BILL_MARGIN_BYTES + pages_over);
+                try testing.expect(peak <= cap - bill_margin);
+                try testing.expect(cap <= peak + growth + bill_margin + pages_over);
             }
         }
 

@@ -18,6 +18,8 @@ const model_registry_mod = @import("../model_registry.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const gpu_mem = @import("../gpu_mem.zig");
 const bills = @import("../bills.zig");
+const bills_policy = @import("../bills_policy.zig");
+const bills_ledger = @import("../bills_ledger.zig");
 const bills_machine = @import("../bills_machine.zig");
 const static_bill = @import("../static_bill.zig");
 const ledger_mod = @import("../ledger.zig");
@@ -92,7 +94,7 @@ pub fn openLedger(config: *ModelConfig, xfm: *Trunk, before: static_bill.Before,
     xfm.config.static_prefill_chunk = chunk;
     xfm.config.pinned_prefill_chunk = chunk;
     xfm.config.interleave_prefill_chunk = config.interleave_prefill_chunk;
-    config.static_ledger.?.terms = bills.ledgerTermsAt(config, bills.defaultKvBits(config), chunk).?;
+    config.static_ledger.?.terms = bills_ledger.ledgerTermsAt(config, bills_policy.defaultKvBits(config), chunk).?;
     try arch_cooler.planLoad(xfm);
 }
 
@@ -504,7 +506,7 @@ pub fn cedeDonorsToFit(
     for_streamed_fit: bool,
     protect_live: ?LiveDonorProtect,
 ) bool {
-    const is_ledger = bills.ledgerArch(config);
+    const is_ledger = bills_ledger.ledgerArch(config);
     const on_ledger = static_bill.onLedger(config, warmup_eager);
     var any_given = false;
     for (0..2) |_| {

@@ -4,8 +4,7 @@ const std = @import("std");
 const qwen4_common = @import("qwen4_common.zig");
 const model_mod = @import("../model.zig");
 const bills_policy = @import("../bills_policy.zig");
-const bills_mlx = @import("../bills_mlx.zig");
-const bills_machine = @import("../bills_machine.zig");
+const bills_ledger = @import("../bills_ledger.zig");
 const bills_server_state = @import("../server_state.zig");
 const affine_int8 = @import("../affine_int8_nax.zig");
 const fp8_block = @import("../fp8_block.zig");
@@ -25,10 +24,10 @@ const pool_class = @import("../tensor/pool_class.zig");
 // Hooks: bills.zig reaches these through the arch's `bill` declaration; a hook returns null where it has no say.
 
 /// The mapped n-gram table's GPU bytes, billed as taken whichever model asks.
-/// A Qwen request commits its whole cache at admission (`bills.cacheCommitBytes`), as GLM's does: admission counts
+/// A Qwen request commits its whole cache at admission (`bills_policy.cacheCommitBytesAt`), as GLM's does: admission counts
 /// what it is still to grow beside the requests it admits after it.
-pub fn commitBytes(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_bits: u64, chunk: u64, mtp_on: bool) ?u64 {
-    return bills_mlx.cacheCommitBytes(config, prompt_len, max_tokens, kv_bits, chunk, mtp_on);
+pub fn commitBytes(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_bits: u64, chunk: u64, mtp_on: bool, get_ctx: *const fn (*const model_mod.ModelConfig) u32) ?u64 {
+    return bills_policy.cacheCommitBytesAt(config, prompt_len, max_tokens, kv_bits, chunk, get_ctx(config), mtp_on);
 }
 
 /// The recurrent state sets a speculative round keeps past its new state from the verify to the rollback, at its
@@ -108,7 +107,7 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
 
     const per_cp = config.ssmCheckpointBytes();
     const base = bills_policy.launchCheckpointStride(config);
-    const stride: u64 = bills_mlx.walkStride(config, base, chunk);
+    const stride: u64 = bills_ledger.walkStride(config, base, chunk);
     const disk_on = stride > 0 and bills_policy.diskTierOn(config) and !bills_server_state.prefix_cache_ram_enabled;
     const copy_cap: u64 = if (disk_on) bills_server_state.disk_writer_permit_bytes else 0;
     // With a disk tier, `ssmCheckpointCap` caps prefill retention to `SSM_RESIDENT_MAX - 1`, so peak simultaneous
@@ -170,7 +169,7 @@ pub fn headStatePerToken(config: *const model_mod.ModelConfig) ?u64 {
 
 /// The checkpoint state a thinking request holds past its prefill's: the restore point behind its thought's closer, taken
 /// mid-decode and held to the commit (`generate.ThoughtPoint`).
-pub fn thoughtPoint(config: *const model_mod.ModelConfig, warm: bills_mlx.WarmPrefix) ?u64 {
+pub fn thoughtPoint(config: *const model_mod.ModelConfig, warm: bills_policy.WarmPrefix) ?u64 {
     if (!warm.thought or bills_policy.launchCheckpointStride(config) == 0) return 0;
     return config.ssmCheckpointBytes();
 }
@@ -222,7 +221,7 @@ pub fn qwen4UnfusedDenseInDim(config: *const model_mod.ModelConfig, for_fp8_bloc
     }
     // `swigluDownPreQuant` requires `hidden_act == .silu`.
     if (config.hidden_act != .silu) {
-        widest = @max(widest, bills_mlx.prefillFfnWidth(config));
+        widest = @max(widest, bills_policy.prefillFfnWidth(config));
     }
     return widest;
 }
@@ -231,11 +230,11 @@ pub fn qwen4UnfusedDenseInDim(config: *const model_mod.ModelConfig, for_fp8_bloc
 /// prefill rows: fused `gdn_out`, `attn_o`, dense/shared `down`, and routed `switch_down` replace
 /// their live BF16 intermediates (~1.06-1.125 B/elem vs 2.0 B/elem) instead of holding `(xq, xs)`
 /// beside a live BF16 buffer. Strictly 0 on non-NAX hardware, under `affine_int8.override = false`,
-/// or below INT8 NAX row floors, and strictly bounded by `bills_mlx.affineInt8ScratchBytes` so
+/// or below INT8 NAX row floors, and strictly bounded by `bills_policy.affineInt8ScratchBytes` so
 /// prompt-growth monotonicity holds everywhere.
 pub fn qwen4ProducerFusionSavedBytes(config: *const model_mod.ModelConfig, fwd: u64) u64 {
-    if (!bills_mlx.affineInt8NaxAvailable() or fwd == 0) return 0;
-    const unfused = bills_mlx.affineInt8ScratchBytes(config, fwd);
+    if (!bills_policy.affineInt8NaxAvailable() or fwd == 0) return 0;
+    const unfused = bills_policy.affineInt8ScratchBytes(config, fwd);
     if (unfused == 0) return 0;
 
     var dense_possible = false;
@@ -252,7 +251,7 @@ pub fn qwen4ProducerFusionSavedBytes(config: *const model_mod.ModelConfig, fwd: 
         const base_int8 = (config.quant_mode == .affine and affine_int8.covers(config.quant_bits, config.quant_group_size)) or config.affine_prefill.has_int8_dense;
         dense_possible = base_int8;
         moe_possible = base_int8 and config.isMoe() and !config.expert_streaming and config.expert_layout != .exl3_k4;
-        if (dense_possible) dense_in = bills_mlx.maxDenseAffineInDim(config);
+        if (dense_possible) dense_in = bills_policy.maxDenseAffineInDim(config);
         if (moe_possible) moe_in = @max(@max(@as(u64, config.hidden_size), @as(u64, config.expert_hidden)), @as(u64, config.moe_intermediate_size));
     }
 
@@ -289,35 +288,11 @@ pub fn qwen4ProducerFusionSavedBytes(config: *const model_mod.ModelConfig, fwd: 
     return unfused -| fused;
 }
 
-/// Prefill transient reserve hook: credits `qwen4ProducerFusionSavedBytes` on NAX+INT8 while
+/// Prefill transient reserve credit hook: credits `qwen4ProducerFusionSavedBytes` on NAX+INT8 while
 /// returning `null` (byte-identical generic reserve) whenever fusion savings are zero.
-pub fn transientReserve(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, seq: u64) ?u64 {
-    const fwd: u64 = @min(chunk, @max(seq, 1));
+pub fn transientReserveCredit(config: *const model_mod.ModelConfig, fwd: u64) ?u64 {
     const saved = qwen4ProducerFusionSavedBytes(config, fwd);
-    if (saved == 0) return null;
-    return bills_mlx.prefillMemoryNeeded(
-        seq,
-        config.num_attention_heads,
-        config.num_key_value_heads,
-        0,
-        config.head_dim,
-        config.prefillScoreHeadDim(),
-        config.hidden_size,
-        bills_mlx.prefillFfnWidth(config),
-        kv_bits,
-        chunk,
-        config.prefillAttnKeys(seq),
-        bills_mlx.prefillStreamBytesPerToken(config),
-        bills_mlx.prefillDequantWeightBytes(config),
-        .{
-            .state_bytes = if (bills_policy.mtpHeadDefaultOn(config)) bills_policy.mtpHeadRingBytes(config) else 0,
-            .qsa_ring_bytes = bills_policy.slotRingBytes(config, kv_bits),
-            .dequant_scratch_bytes = bills_mlx.kvDequantScratchBytes(config, seq, fwd),
-            .uplift_16ths = bills_mlx.fittedNet16ths(config, seq),
-        },
-    ) + (bills_mlx.forwardWidthBytes(config, kv_bits, fwd, seq, false) -| saved) +
-        (if (config.expert_streaming) config.expert_fill_peak_bytes else 0) +
-        bills_machine.cadenceInflightBytes(bills_machine.mlx_mb_per_buffer);
+    return if (saved == 0) null else saved;
 }
 
 /// FP8 block dequant/activation scratch hook for FP8-trunk Qwen4 checkpoints.
@@ -335,6 +310,6 @@ pub fn fp8Scratch(config: *const model_mod.ModelConfig, fwd: u64) ?u64 {
     const gdn_qkv: u64 = 2 *| @as(u64, config.linear_num_key_heads) *| config.linear_key_head_dim +|
         @as(u64, config.linear_num_value_heads) *| config.linear_value_head_dim;
     const attn_qkv: u64 = 2 *| @as(u64, config.num_attention_heads) *| config.head_dim;
-    const widest: u64 = @max(bills_mlx.prefillFfnWidth(config), @max(gdn_qkv, attn_qkv));
+    const widest: u64 = @max(bills_policy.prefillFfnWidth(config), @max(gdn_qkv, attn_qkv));
     return 2 *| widest *| @as(u64, config.hidden_size) *| 2;
 }

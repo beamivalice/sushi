@@ -44,7 +44,7 @@ const CacheLaunch = struct { capacity: u32, ram: bool, disk: u64 };
 fn checkpointsTakenAndBilled(ld: *Load, dir: []const u8, ids: []const u32, launch: CacheLaunch) !struct { taken: usize, billed: u64, walk: u32, bill_stride: u32 } {
     const a = testing.allocator;
     const bills_policy = @import("bills_policy.zig");
-    const bills_mlx = @import("bills_mlx.zig");
+    const bills_ledger = @import("bills_ledger.zig");
     const server_state = @import("server_state.zig");
     const registry_mod = @import("model_registry.zig");
     const saved = .{ server_state.prefix_cache_capacity, server_state.prefix_cache_ram_enabled, server_state.prefix_cache_disk_bytes };
@@ -76,7 +76,7 @@ fn checkpointsTakenAndBilled(ld: *Load, dir: []const u8, ids: []const u32, launc
         .mem_bytes = if (launch.ram) 1 << 30 else 0,
         .mem_resolver = null,
         .disk_resolver = null,
-        .ssm_checkpoint_stride = @import("bills.zig").effectiveSsmCheckpointStride(server_state.ssm_checkpoint_stride, launch.capacity, launch.ram, launch.disk),
+        .ssm_checkpoint_stride = bills_policy.effectiveSsmCheckpointStride(server_state.ssm_checkpoint_stride, launch.capacity, launch.ram, launch.disk),
         .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
     }, launch.disk, .load);
 
@@ -96,7 +96,7 @@ fn checkpointsTakenAndBilled(ld: *Load, dir: []const u8, ids: []const u32, launc
     defer gen.deinit(a);
     return .{
         .taken = gen.ssm_checkpoints.items.len,
-        .billed = bills_mlx.retainedSsmCheckpointBytes(&ld.config, long.len, 0, 512),
+        .billed = bills_ledger.retainedSsmCheckpointBytes(&ld.config, long.len, 0, 512),
         .walk = walk,
         .bill_stride = bills_policy.launchCheckpointStride(&ld.config),
     };

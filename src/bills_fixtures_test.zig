@@ -6,6 +6,7 @@ const model_mod = @import("model.zig");
 pub const PinCfg = model_mod.ModelConfig;
 const bills_policy = @import("bills_policy.zig");
 const bills_mlx = @import("bills_mlx.zig");
+const bills_ledger = @import("bills_ledger.zig");
 const launch_state = @import("server_state.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
 const testing = std.testing;
@@ -251,13 +252,13 @@ pub const TierGuard = struct {
 
 /// The generic admission bill for `qwen4ExpOomConfig`, minus the live-memory read a unit test cannot make.
 pub fn oomBillFor(cfg: *const model_mod.ModelConfig, seq: u64, chunk: u64, terms: bills_mlx.PrefillRequestTerms) u64 {
-    return bills_mlx.prefillMemoryNeeded(seq, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.kvBytesPerToken(), cfg.head_dim, cfg.prefillScoreHeadDim(), cfg.hidden_size, bills_mlx.prefillFfnWidth(cfg), 8, chunk, cfg.prefillAttnKeys(seq), bills_mlx.prefillStreamBytesPerToken(cfg), bills_mlx.prefillDequantWeightBytes(cfg), terms) +
-        bills_mlx.qsaMaskBytes(cfg, @min(chunk, @max(seq, 1)), seq);
+    return bills_mlx.prefillMemoryNeeded(seq, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.kvBytesPerToken(), cfg.head_dim, cfg.prefillScoreHeadDim(), cfg.hidden_size, bills_policy.prefillFfnWidth(cfg), 8, chunk, cfg.prefillAttnKeys(seq), bills_mlx.prefillStreamBytesPerToken(cfg), bills_mlx.prefillDequantWeightBytes(cfg), terms) +
+        bills_policy.qsaMaskBytes(cfg, @min(chunk, @max(seq, 1)), seq);
 }
 
 /// The widest width the adaptive chooser may take for a prompt on this config.
 pub fn adaptCapFor(cfg: *const model_mod.ModelConfig, seq: u64) u32 {
-    return bills_mlx.widthForRung(cfg, seq, bills_policy.PREFILL_CHUNK_LADDER[0]);
+    return bills_ledger.widthForRung(cfg, seq, bills_policy.PREFILL_CHUNK_LADDER[0]);
 }
 
 /// The live 768k scenario's checkout inputs, as the SSD-first lookup's up-front take reads them.
@@ -270,7 +271,7 @@ pub const CheckoutCase = struct {
     has_slot: bool = true,
 
     /// The WarmPrefix the scheduler builds, with `will_donate` from restore-move's own predicate.
-    pub fn warm(self: CheckoutCase, matched: u64, capacity: u64) bills_mlx.WarmPrefix {
+    pub fn warm(self: CheckoutCase, matched: u64, capacity: u64) bills_policy.WarmPrefix {
         return .{
             .matched_tokens = matched,
             .capacity_tokens = capacity,
@@ -321,7 +322,7 @@ pub const pin_bits = [_]u64{ 8, 16 };
 
 pub const pin_gib: u64 = 1 << 30;
 
-pub fn pinWarms() [4]bills_mlx.WarmPrefix {
+pub fn pinWarms() [4]bills_policy.WarmPrefix {
     return .{
         .{},
         .{ .mtp_on = true },

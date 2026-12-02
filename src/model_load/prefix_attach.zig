@@ -10,7 +10,7 @@ const arch_handle = @import("../arch/handle.zig");
 const arch_config = @import("../arch/config.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const disk_placement = @import("../disk_placement.zig");
-const bills = @import("../bills.zig");
+const bills_policy = @import("../bills_policy.zig");
 const static_bill = @import("../static_bill.zig");
 const server_state = @import("../server_state.zig");
 const control_plane = @import("../scheduler/control_plane.zig");
@@ -70,7 +70,7 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
     // so every bill reads the same answer as `--prefix-cache-disk off`.
     var disk_tier: ?kv_disk_cache.DiskTier = null;
     if (mode == .load and p.capacity > 0 and disk_bytes == 0) {
-        const ask = bills.diskAsk();
+        const ask = bills_policy.diskAsk();
         var off_buf: [96]u8 = undefined;
         if (ask.explicit()) log.info("{s}\n", .{disk_placement.diskOffLine(&off_buf, 0, "", ask.sourceName())});
     }
@@ -195,8 +195,8 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
             entry.prefix_cache.?.disk.?.ssd_first = true;
             entry.prefix_cache.?.disk.?.hold_stride = settings.ssdHoldStride(config, p.ssm_checkpoint_stride);
             if (traits.holds_off_grid_points) {
-                entry.prefix_cache.?.disk.?.held_cap = bills.heldPointsBudget(config);
-                entry.prefix_cache.?.disk.?.held_slack = bills.heldPointBytes(config);
+                entry.prefix_cache.?.disk.?.held_cap = bills_policy.heldPointsBudget(config);
+                entry.prefix_cache.?.disk.?.held_slack = bills_policy.heldPointBytes(config);
             }
             // Startup sweep of strays + root-wide LRU across sibling fingerprints.
             entry.prefix_cache.?.disk.?.sweepSiblings();
@@ -216,7 +216,7 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
 pub fn rearmDiskTier(allocator: std.mem.Allocator, io: std.Io, entry: *LoadedModel, p: CacheAttach, why: []const u8) bool {
     const config = entry.config orelse return false;
     if (!config.prefix_cache_disk_declined) return false;
-    const ask = bills.diskAsk();
+    const ask = bills_policy.diskAsk();
     if (ask.bytes == 0) return false;
     if (!ask.explicit()) {
         const base = disk_placement.defaultBaseDir(allocator) catch return false;
@@ -469,7 +469,7 @@ fn declinedFixture(f: *AttachFixture, ram: bool, source: @import("../settings_re
 }
 
 test "rearmDiskTier: a declined SSD tier stays off without room above the reserve and arms when it returns" {
-    const saved = bills.diskAsk();
+    const saved = bills_policy.diskAsk();
     defer server_state.setDiskAsk(saved.bytes, saved.source);
     var f: AttachFixture = undefined;
     try f.init();
@@ -497,7 +497,7 @@ test "rearmDiskTier: a declined SSD tier stays off without room above the reserv
 }
 
 test "rearmDiskTier: an SSD size named in settings arms a declined tier on a full volume, a size of zero does not" {
-    const saved = bills.diskAsk();
+    const saved = bills_policy.diskAsk();
     defer server_state.setDiskAsk(saved.bytes, saved.source);
     var f: AttachFixture = undefined;
     try f.init();
@@ -516,7 +516,7 @@ test "rearmDiskTier: an SSD size named in settings arms a declined tier on a ful
 }
 
 test "rearmDiskTier: a RAM cache the load built keeps its object and entries when the tier joins it" {
-    const saved = bills.diskAsk();
+    const saved = bills_policy.diskAsk();
     defer server_state.setDiskAsk(saved.bytes, saved.source);
     var f: AttachFixture = undefined;
     try f.init();
@@ -533,7 +533,7 @@ test "rearmDiskTier: a RAM cache the load built keeps its object and entries whe
 }
 
 test "rearmDiskTier: re-resolves ssd_idle_mem when SSD-first arms onto an existing RAM cache" {
-    const saved = bills.diskAsk();
+    const saved = bills_policy.diskAsk();
     defer server_state.setDiskAsk(saved.bytes, saved.source);
     const Resolver = struct {
         fn resolve(cfg: *ModelConfig, asked: u64, _: BudgetRevise, ssd_idle_out: *u64) u64 {

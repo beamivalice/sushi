@@ -434,7 +434,7 @@ const PrefillOps = struct {
         hot_checked_out: bool,
         enable_mtp: bool,
     ) u64 {
-        const warm: bills_mlx.WarmPrefix = .{
+        const warm: bills_policy.WarmPrefix = .{
             .matched_tokens = hot_matched,
             .capacity_tokens = capacity_tokens,
             .will_donate = hot_checked_out,

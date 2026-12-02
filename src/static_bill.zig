@@ -120,7 +120,7 @@ pub const Before = struct {
     }
 };
 
-/// Whether a load of `config` serves on the ledger: its arch bills only there (`bills.ledgerArch`) and it warms.
+/// Whether a load of `config` serves on the ledger: its arch bills only there (`bills_ledger.ledgerArch`) and it warms.
 pub fn onLedger(config: *const ModelConfig, warms: bool) bool {
     return warms and bills_ledger.ledgerArch(config);
 }

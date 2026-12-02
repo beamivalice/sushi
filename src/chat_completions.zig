@@ -16,7 +16,8 @@ const stream_pump = @import("stream_pump.zig");
 const reply_mod = @import("reply.zig");
 const reply_stream = @import("reply_stream.zig");
 const tool_progress = @import("tool_progress.zig");
-const bills = @import("bills.zig");
+const bills_policy = @import("bills_policy.zig");
+const bills_mlx = @import("bills_mlx.zig");
 const prefill_plan = @import("prefill_plan.zig");
 const expert_plan = @import("expert_plan.zig");
 const effort_mod = @import("effort.zig");
@@ -346,7 +347,7 @@ pub fn handleChatCompletions(
         return;
     }
     var enable_mtp: bool = req.flag("enable_mtp") orelse
-        request_admission.defaultEnableMtpForStreaming(lm.mtp != null, config.isMoe(), bills.forceMtpFor(config), request_admission.nativeMeasuredMoeHead(lm), model_mod.isServedArch(config.model_type), config.expert_streaming and !config.stream_mtp_head);
+        request_admission.defaultEnableMtpForStreaming(lm.mtp != null, config.isMoe(), bills_policy.forceMtpFor(config), request_admission.nativeMeasuredMoeHead(lm), model_mod.isServedArch(config.model_type), config.expert_streaming and !config.stream_mtp_head);
     if (enable_mtp and lm.mtp == null) enable_mtp = false;
 
     // Log the request
@@ -429,7 +430,7 @@ pub fn handleChatCompletions(
     const cache_key = request_parse.requestCacheKey(root);
     var req_media: request_media.PreparedMedia = .{};
     defer req_media.deinit(allocator);
-    switch (try request_media.prepareRequestMedia(allocator, lm, messages.items, &prompt_ids_raw, bills.getEffectiveContextLength(config))) {
+    switch (try request_media.prepareRequestMedia(allocator, lm, messages.items, &prompt_ids_raw, bills_mlx.getEffectiveContextLength(config))) {
         .ready => |r| req_media = r,
         .refused => |fault| {
             log.warn("POST /v1/chat/completions -> {d} ({s})\n", .{ fault.code(), fault.text() });
@@ -441,12 +442,12 @@ pub fn handleChatCompletions(
     enable_mtp = request_admission.admitMtpForCtx(enable_mtp, prompt_ids.len);
 
     // Enforce context size limit
-    const effective_ctx = bills.getEffectiveContextLength(config);
+    const effective_ctx = bills_mlx.getEffectiveContextLength(config);
     if (prompt_ids.len > effective_ctx) {
         log.warn("POST /v1/chat/completions -> 400 (prompt {d} tokens exceeds ctx_size {d})\n", .{ prompt_ids.len, effective_ctx });
         http.countRejected();
         var ovf_buf: [224]u8 = undefined;
-        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", generation_stream.contextOverflowMessage(&ovf_buf, prompt_ids.len, effective_ctx, bills.contextKvHold(config)), 400);
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", generation_stream.contextOverflowMessage(&ovf_buf, prompt_ids.len, effective_ctx, bills_policy.contextKvHold(config)), 400);
         return;
     }
 

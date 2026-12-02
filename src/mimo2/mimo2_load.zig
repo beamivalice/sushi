@@ -8,7 +8,8 @@ const mlx = @import("../mlx.zig");
 const log = @import("../log.zig");
 const model = @import("../model.zig");
 const trunk = @import("../trunk.zig");
-const bills = @import("../bills.zig");
+const bills_policy = @import("../bills_policy.zig");
+const bills_mlx = @import("../bills_mlx.zig");
 const mtp_policy = @import("../mtp_policy.zig");
 const mimo_source = @import("mimo_source.zig");
 const mimo_mtp = @import("mimo_mtp.zig");
@@ -96,7 +97,7 @@ pub fn residentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []
         defer cat.deinit();
         break :blk try mimo_source.splitBytesFromCatalog(allocator, &cat, config, want_vision, mtp_on);
     };
-    return split.trunk + split.vision + split.mtp + bills.coarseHeadBytes(config);
+    return split.trunk + split.vision + split.mtp + bills_policy.coarseHeadBytes(config);
 }
 
 /// MiMo's MTP heads from the checkpoint's own shard, bound to the trunk they share.
@@ -146,7 +147,7 @@ pub fn headDepthCap(config: *const ModelConfig, p: *anyopaque) u32 {
 /// The heads built the coarse copy for their drafts; without them the trunk's greedy readout still takes one, under the
 /// predicate of the resident bill that prices it.
 pub fn prepare(config: *const ModelConfig, xfm: *Trunk) void {
-    if (bills.coarseHeadBytes(config) > 0) _ = mimo_mtp.buildCoarseHead(mlx.gpuStream(), xfm);
+    if (bills_policy.coarseHeadBytes(config) > 0) _ = mimo_mtp.buildCoarseHead(mlx.gpuStream(), xfm);
 }
 
 /// A resident MiMo warms its verify rows with or without its heads: a PLD request verifies on them too.
@@ -179,7 +180,7 @@ test "a resident MiMo cold load reserves its load preflight's requirement" {
     defer fixture.deinit();
     fixture.config.expert_layout = .mxfp4_individual;
     const loaded = (try residentLoadBytes(io, a, fixture.path, &fixture.config, false, false)).?;
-    const preflight = bills.loadRequirementBytes(&fixture.config, loaded, false, 0);
+    const preflight = bills_mlx.loadRequirementBytes(&fixture.config, loaded, false, 0);
     try std.testing.expectEqual(preflight, try model_load_streaming.residentColdLoadBillBytes(io, a, &fixture.config, fixture.path, false, false, false, "", null));
     try std.testing.expect(loaded > 0);
 }

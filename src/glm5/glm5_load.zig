@@ -2,7 +2,8 @@
 //! binding, and the load lines.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
-const bills = @import("../bills.zig");
+const bills_policy = @import("../bills_policy.zig");
+const bills_mlx = @import("../bills_mlx.zig");
 const bills_machine = @import("../bills_machine.zig");
 const log = @import("../log.zig");
 const scheduler_mod = @import("../scheduler.zig");
@@ -67,7 +68,7 @@ pub fn coldLoadBillBytes(io: std.Io, allocator: std.mem.Allocator, config: *Mode
     const drafter = model_load_streaming.LoadDrafterDir.resolve(io, allocator, config, no_drafter, drafter_dir, model_dir);
     defer drafter.deinit(allocator);
     const resident = try residentLoadBytes(io, allocator, model_dir, config, load_vision, false);
-    return bills.loadRequirementBytes(config, resident +| try dflashLoadBytes(io, allocator, config, model_dir, drafter.dir), false, 0);
+    return bills_mlx.loadRequirementBytes(config, resident +| try dflashLoadBytes(io, allocator, config, model_dir, drafter.dir), false, 0);
 }
 
 /// The shipped assistant becomes the runtime cache built beside the pack; a build that falls back bills the BF16 bytes.
@@ -82,7 +83,7 @@ pub fn prepareDrafter(io: std.Io, allocator: std.mem.Allocator, config: *const M
         bytes = resident_bytes.? -| cached_bytes +| bf16_bytes;
         if (!scheduler_mod.skipMemPreflight()) {
             const available = bills_machine.preflightAvailableNow();
-            const needed = bills.loadRequirementBytes(config, bytes.?, false, 0);
+            const needed = bills_mlx.loadRequirementBytes(config, bytes.?, false, 0);
             log.info("[preflight] BF16 DFlash2 fallback: weights ~{d:.2} GiB, needs ~{d:.2} GiB, available {?d} MiB\n", .{ @as(f64, @floatFromInt(bytes.?)) / (1 << 30), @as(f64, @floatFromInt(needed)) / (1 << 30), if (available) |b| b >> 20 else null });
             if (bills_machine.memInsufficientForLoad(bytes.?, available, needed)) return error.InsufficientMemory;
         }
@@ -120,7 +121,7 @@ pub fn logDflashReady(block_size: u32) void {
 
 pub fn logLoad(config: *const ModelConfig, kv: trunk_mod.KVQuantConfig, mtp_on: bool, params: anytype) void {
     const latent_bits: u64 = if (kv.isQuant()) kv.bits else 16;
-    log.info("[glm] native {s} MLA: {d} latent + {d} pooled-index bytes/token; serial decode\n", .{ if (!kv.isQuant()) "BF16" else if (kv.bits == 6) "kv6" else "kv8", bills.kvBytesPerTokenAtBits(config.kvBytesPerToken(), latent_bits), config.qsaHistoryBytesPerToken() });
+    log.info("[glm] native {s} MLA: {d} latent + {d} pooled-index bytes/token; serial decode\n", .{ if (!kv.isQuant()) "BF16" else if (kv.bits == 6) "kv6" else "kv8", bills_policy.kvBytesPerTokenAtBits(config.kvBytesPerToken(), latent_bits), config.qsaHistoryBytesPerToken() });
     log.info("[glm] NAX arms {s}\n", .{if (!glm5_model.naxArms())
         "off: FP32 composite sparse and B1/B3 attention, scalar index scores, staged KDA cluster, affine QMM trunk"
     else if (glm5_model.int8NaxEnabled())

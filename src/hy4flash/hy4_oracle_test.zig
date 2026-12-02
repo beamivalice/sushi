@@ -2362,6 +2362,7 @@ test "hy4 bill: a load's chunk bounds default to 512 and 4096; a flag outranks t
 }
 
 test "hy4 bill: a load whose chunk is fixed runs and prices exactly that chunk: no per-request chooser, no adaptive width, no merged tail" {
+    const bills_ledger = @import("../bills_ledger.zig");
     const bills_mlx = @import("../bills_mlx.zig");
     const prefill_plan = @import("../prefill_plan.zig");
     const sr = @import("../settings_resolve.zig");
@@ -2377,15 +2378,15 @@ test "hy4 bill: a load whose chunk is fixed runs and prices exactly that chunk: 
     config.static_prefill_chunk = 2048;
     config.pinned_prefill_chunk = 2048;
     try testing.expect(!config.perRequestPrefillChunk());
-    try testing.expect(!bills_mlx.perRequestPrefillChunkEnabled(&config));
-    try testing.expect(!bills_mlx.adaptivePrefillChunkEnabled(&config));
+    try testing.expect(!bills_ledger.perRequestPrefillChunkEnabled(&config));
+    try testing.expect(!bills_ledger.adaptivePrefillChunkEnabled(&config));
     try testing.expectEqual(@as(u32, 2048), bills_mlx.requestPrefillPick(&config, 100_000, 64, 8, 1 << 40, false, .{}));
     try testing.expectEqual(@as(u32, 2048), bills_mlx.requestPrefillPick(&config, 100, 64, 8, 0, false, .{}));
-    try testing.expectEqual(@as(u32, 2048), bills_mlx.widestServedRung(&config));
-    try testing.expectEqual(@as(u64, 2048), bills_mlx.sushiContextWidth(&config, 65536));
+    try testing.expectEqual(@as(u32, 2048), bills_ledger.widestServedRung(&config));
+    try testing.expectEqual(@as(u64, 2048), bills_ledger.sushiContextWidth(&config, 65536));
     // A prompt one short tail past the chunk runs the chunk, then the tail: no forward is wider than 2048 rows.
-    try testing.expectEqual(@as(u64, 2048), bills_mlx.requestForwardRows(&config, 2048 + 300, 2048, 0));
-    try testing.expectEqual(@as(u64, 300), bills_mlx.requestForwardRows(&config, 300, 2048, 0));
+    try testing.expectEqual(@as(u64, 2048), bills_ledger.requestForwardRows(&config, 2048 + 300, 2048, 0));
+    try testing.expectEqual(@as(u64, 300), bills_ledger.requestForwardRows(&config, 300, 2048, 0));
     try testing.expectEqual(@as(usize, 2048), prefill_plan.chunkEndFor(true, 0, 2048 + 300, 2048, false, 0, 0, false));
     try testing.expectEqual(@as(usize, 2048 + 300), prefill_plan.chunkEndFor(true, 2048, 2048 + 300, 2048, false, 0, 0, false));
     try testing.expectEqual(@as(usize, 2048 + 300), prefill_plan.chunkEndFor(false, 0, 2048 + 300, 2048, false, 0, 0, false));

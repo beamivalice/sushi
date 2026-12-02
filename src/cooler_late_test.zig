@@ -396,7 +396,7 @@ const LendProbe = struct {
     /// The most pools out on loan at one read.
     var most: usize = 0;
 
-    fn headroom(_: *const @import("model.zig").ModelConfig) @import("bills_mlx.zig").Headroom {
+    fn headroom(_: *const @import("model.zig").ModelConfig) @import("bills_policy.zig").Headroom {
         const e = engine.?;
         var lent: u64 = 0;
         var out: usize = 0;

@@ -2188,7 +2188,7 @@ const BorrowProbe = struct {
     var base: u64 = 0;
 
     /// A box whose free memory is `base` plus what the decoder pools have given back, less a resident pack's union.
-    fn headroom(_: *const @import("../model.zig").ModelConfig) @import("../bills_mlx.zig").Headroom {
+    fn headroom(_: *const @import("../model.zig").ModelConfig) @import("../bills_policy.zig").Headroom {
         const e = engine.?;
         var lent: u64 = 0;
         for (e.borrow_from..e.layers.len) |li| lent += e.lentBytes(@intCast(li));

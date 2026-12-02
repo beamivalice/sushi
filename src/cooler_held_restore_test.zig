@@ -957,7 +957,7 @@ test "cooler contract: a served Qwen turn that shares part of the last turn's RA
 test "cooler contract: a served Qwen takeover turn, whole or partial, is credited the capacity it writes in place, and holds no more in use than the exact part of its bill" {
     try eachQwenServed(struct {
         /// The warm inputs of the last admission probe that took the entry over.
-        var taken: ?@import("bills_mlx.zig").WarmPrefix = null;
+        var taken: ?@import("bills_policy.zig").WarmPrefix = null;
         var seq: usize = 0;
 
         fn fitsTaken(_: *const @import("model.zig").ModelConfig, prompt_len: usize, _: u32, _: @import("trunk.zig").KVQuantConfig, _: bool, matched: u64, capacity: u64, will_donate: bool, mtp: bool, cps: @import("scheduler.zig").CheckpointPlan) bool {
