@@ -189,9 +189,6 @@ const SharedServer = struct {
     var cache_z: [1024:0]u8 = undefined;
     var settings_buf: [1024]u8 = undefined;
     var was_enabled: bool = false;
-    var prev_max: u32 = 1;
-    var prev_flag: ?u32 = null;
-    var prev_file: ?u32 = null;
     var unwire_was: u32 = 0;
     var prev_gpu_warm_secs: u32 = 60;
     var reg: *ModelRegistry = undefined;
@@ -307,12 +304,14 @@ const SharedServer = struct {
         scheduler_mod.control_plane.gpu_warm_secs = 0;
         errdefer scheduler_mod.control_plane.gpu_warm_secs = prev_gpu_warm_secs;
 
-        prev_max = server_state.max_concurrent;
-        prev_flag = server_state.max_concurrent_flag;
-        prev_file = server_state.maxConcurrentFile();
+        const prev_max = server_state.max_concurrent;
+        const prev_flag = server_state.max_concurrent_flag;
+        const prev_file = server_state.maxConcurrentFile();
         server_state.max_concurrent = 4;
         server_state.max_concurrent_flag = 4;
-        errdefer {
+        // Restore concurrency globals once boot+ready settle so subsequent non-server tests in test-server
+        // (such as settings_api) do not observe a leaked launch flag while SharedServer sits idle.
+        defer {
             server_state.max_concurrent = prev_max;
             server_state.max_concurrent_flag = prev_flag;
             server_state.setMaxConcurrentFile(prev_file);
@@ -371,12 +370,20 @@ const SharedServer = struct {
     }
 
     fn run(body: *const fn () anyerror!void, needs: Needs) !void {
+        const prev_max = server_state.max_concurrent;
+        const prev_flag = server_state.max_concurrent_flag;
+        const prev_file = server_state.maxConcurrentFile();
+        server_state.max_concurrent = 4;
+        server_state.max_concurrent_flag = 4;
         gpa = Poison.allocator();
         server_gpa = shared_alloc;
         scenario_limit_ms = if (needs.loads) load_limit_ms else if (needs.decodes) decode_limit_ms else read_limit_ms;
         failed = null;
         defer {
             drainQuiet();
+            server_state.max_concurrent = prev_max;
+            server_state.max_concurrent_flag = prev_flag;
+            server_state.setMaxConcurrentFile(prev_file);
         }
         try body();
     }
@@ -391,9 +398,6 @@ const SharedServer = struct {
         server_state.shutdown_requested.store(false, .release);
         model_load.freeCpuState(shared_alloc, &stub);
         reg.deinit();
-        server_state.max_concurrent = prev_max;
-        server_state.max_concurrent_flag = prev_flag;
-        server_state.setMaxConcurrentFile(prev_file);
         model_load.unwire_wait_max_ms = unwire_was;
         scheduler_mod.control_plane.gpu_warm_secs = prev_gpu_warm_secs;
         test_support.restoreEngine(was_enabled);
@@ -2131,40 +2135,41 @@ test "server: a ping sent in the same write as the WebSocket upgrade gets its po
 
 test "server: a request that asks for logprobs is refused 400 naming the field on chat, completions and Responses, and one that turns them off is served" {
     try eachArch(4, .{ .one_arch = true, .shared = true }, struct {
-        const Case = struct { path: []const u8, body: []const u8, field: ?[]const u8 };
+        const Case = struct { path: []const u8, body: []const u8, want_400: ?[]const u8 };
         const chat = "/v1/chat/completions";
         const comp = "/v1/completions";
         const resp = "/v1/responses";
         const cases = [_]Case{
-            .{ .path = chat, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .field = "logprobs" },
-            .{ .path = chat, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":true,\"top_logprobs\":2,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .field = "logprobs" },
-            .{ .path = chat, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"top_logprobs\":2,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .field = "top_logprobs" },
-            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":1,\"prompt\":\"a long tale\"}", .field = null },
-            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":5,\"stream\":true,\"prompt\":\"a long tale\"}", .field = null },
-            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":1024,\"prompt\":\"a long tale\"}", .field = null },
-            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":2048,\"stream\":true,\"prompt\":\"a long tale\"}", .field = null },
-            .{ .path = resp, .body = "{\"model\":\"tiny\",\"max_output_tokens\":2,\"top_logprobs\":3,\"input\":\"hi\"}", .field = "top_logprobs" },
-            .{ .path = resp, .body = "{\"model\":\"tiny\",\"max_output_tokens\":2,\"include\":[\"message.output_text.logprobs\"],\"input\":\"hi\"}", .field = "include" },
-            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":0,\"prompt\":\"a long tale\"}", .field = null },
+            .{ .path = chat, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .want_400 = "'logprobs' is not supported" },
+            .{ .path = chat, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":true,\"top_logprobs\":2,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .want_400 = "'logprobs' is not supported" },
+            .{ .path = chat, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"top_logprobs\":2,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .want_400 = "'top_logprobs' is not supported" },
+            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":1,\"prompt\":\"a long tale\"}", .want_400 = null },
+            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":5,\"stream\":true,\"prompt\":\"a long tale\"}", .want_400 = null },
+            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":20,\"prompt\":\"a long tale\"}", .want_400 = null },
+            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":20,\"stream\":true,\"prompt\":\"a long tale\"}", .want_400 = null },
+            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":21,\"prompt\":\"a long tale\"}", .want_400 = "'logprobs' must be a whole number from 0 to 20" },
+            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":1024,\"prompt\":\"a long tale\"}", .want_400 = "'logprobs' must be a whole number from 0 to 20" },
+            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":2048,\"stream\":true,\"prompt\":\"a long tale\"}", .want_400 = "'logprobs' must be a whole number from 0 to 20" },
+            .{ .path = resp, .body = "{\"model\":\"tiny\",\"max_output_tokens\":2,\"top_logprobs\":3,\"input\":\"hi\"}", .want_400 = "'top_logprobs' is not supported" },
+            .{ .path = resp, .body = "{\"model\":\"tiny\",\"max_output_tokens\":2,\"include\":[\"message.output_text.logprobs\"],\"input\":\"hi\"}", .want_400 = "'include' is not supported" },
+            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":0,\"prompt\":\"a long tale\"}", .want_400 = null },
             // Turned off, a request is served: a status is all this cell asks of the model.
-            .{ .path = chat, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":false,\"top_logprobs\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .field = null },
-            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":null,\"prompt\":\"a long tale\"}", .field = null },
-            .{ .path = resp, .body = "{\"model\":\"tiny\",\"max_output_tokens\":2,\"top_logprobs\":0,\"input\":\"hi\"}", .field = null },
+            .{ .path = chat, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":false,\"top_logprobs\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .want_400 = null },
+            .{ .path = comp, .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"logprobs\":null,\"prompt\":\"a long tale\"}", .want_400 = null },
+            .{ .path = resp, .body = "{\"model\":\"tiny\",\"max_output_tokens\":2,\"top_logprobs\":0,\"input\":\"hi\"}", .want_400 = null },
         };
         fn run() !void {
             var bad: usize = 0;
             for (cases) |c| {
                 const answer = try request("POST", c.path, c.body);
                 defer gpa.free(answer);
-                const field = c.field orelse {
+                const named = c.want_400 orelse {
                     if (!std.mem.startsWith(u8, answer, "HTTP/1.1 200")) {
                         std.debug.print("{s} {s}\n  -> {s}\n", .{ c.path, c.body, answer[0..@min(answer.len, 200)] });
                         bad += 1;
                     }
                     continue;
                 };
-                var want: [64]u8 = undefined;
-                const named = try std.fmt.bufPrint(&want, "'{s}' is not supported", .{field});
                 if (!std.mem.startsWith(u8, answer, "HTTP/1.1 400") or std.mem.indexOf(u8, bodyOf(answer), named) == null) {
                     std.debug.print("{s} {s}\n  -> {s}\n", .{ c.path, c.body, answer[0..@min(answer.len, 400)] });
                     bad += 1;
@@ -3463,8 +3468,17 @@ test "server: a request for the model that is not current is credited only with 
             if (other <= own) return error.SecondModelsCacheNotLarger;
             Scenario.seen += 1;
             const ids = [_]u32{ 11, 12, 13, 14 };
-            const bill = bills.prefillAdmissionBill(cfg, tiny, ids.len, 2, null, false, &ids, .{});
+            // Cooler loads price admission via static_ledger; clear the ledger on a snapshot to exercise
+            // prefillAdmissionBill's non-ledger per-model hot_gauge credit without weakening its assert.
+            var cfg_no_ledger = cfg.snapshot();
+            cfg_no_ledger.static_ledger = null;
+            const bill = bills.prefillAdmissionBill(&cfg_no_ledger, tiny, ids.len, 2, null, false, &ids, .{});
             if (bill.evictable > own or bill.reclaimable > own) return error.CreditedAnotherModelsHotCache;
+            const cfg2 = tiny2.config orelse return error.NoConfig;
+            var cfg2_no_ledger = cfg2.snapshot();
+            cfg2_no_ledger.static_ledger = null;
+            const bill2 = bills.prefillAdmissionBill(&cfg2_no_ledger, tiny2, ids.len, 2, null, false, &ids, .{});
+            if (bill2.evictable <= own) return error.OwnHotCacheNotCredited;
         }
     }.run);
     // Every arch that ran returned before the check (none evicts its hot cache to admit, or one's fixture was left
@@ -5241,7 +5255,8 @@ test "L-35: Web UI HTML responses emit X-Frame-Options: DENY and CSP frame-ances
 }
 
 test "L-24: live WebSocket /v1/responses preserves 1.0 and 1e22 number spelling identically to HTTP" {
-    try eachArch(4, .{ .one_arch = true, .shared = true }, struct {
+    // The tool schema + function_call prompt exceeds DeepSeek's 128-token tiny context, as a long reply does.
+    try eachArch(4, .{ .one_arch = true, .long_replies = true, .shared = true }, struct {
         fn run() !void {
             const payload_fields =
                 \\"model":"tiny","max_output_tokens":2,"temperature":0,"store":true,
@@ -5256,6 +5271,7 @@ test "L-24: live WebSocket /v1/responses preserves 1.0 and 1e22 number spelling 
             // HTTP POST /v1/responses
             const http_resp = try request("POST", "/v1/responses", "{" ++ payload_fields ++ "}");
             defer gpa.free(http_resp);
+            errdefer std.debug.print("L-24 http_resp: {s}\n", .{http_resp[0..@min(http_resp.len, 600)]});
             try std.testing.expect(std.mem.startsWith(u8, http_resp, "HTTP/1.1 200 "));
             const http_body = responseBody(http_resp);
             try std.testing.expect(std.mem.indexOf(u8, http_body, "\"minimum\":1.0") != null);
@@ -5272,6 +5288,7 @@ test "L-24: live WebSocket /v1/responses preserves 1.0 and 1e22 number spelling 
             while (true) {
                 const frame = try wsReadFrame(fd);
                 if (std.mem.startsWith(u8, frame, "{\"type\":\"error\"")) {
+                    std.debug.print("L-24 ws error: {s}\n", .{frame[0..@min(frame.len, 600)]});
                     gpa.free(frame);
                     return error.WsTurnFailed;
                 }
@@ -5282,10 +5299,29 @@ test "L-24: live WebSocket /v1/responses preserves 1.0 and 1e22 number spelling 
                 gpa.free(frame);
             }
             const ws_final = terminal.?;
+            errdefer std.debug.print("L-24 ws_final: {s}\n", .{ws_final[0..@min(ws_final.len, 600)]});
             try std.testing.expect(std.mem.indexOf(u8, ws_final, "\"minimum\":1.0") != null);
             try std.testing.expect(std.mem.indexOf(u8, ws_final, "\"maximum\":1e22") != null);
             try std.testing.expect(std.mem.indexOf(u8, ws_final, "\"ratio\":1.0") != null);
             try std.testing.expect(std.mem.indexOf(u8, ws_final, "\"scale\":1e22") != null);
+
+            // Both stored turns must also preserve exact object-argument spelling in history.
+            const store = responses_api.responseStore();
+            for ([_][]const u8{ try respId(http_resp), try respId(ws_final) }) |rid| {
+                const sr = store.acquire(rid) orelse return error.ResponseNotStored;
+                defer store.release(sr);
+                var found_args = false;
+                for (sr.history) |m| {
+                    if (m.tool_calls) |tcs| for (tcs) |tc| {
+                        if (std.mem.indexOf(u8, tc.arguments, "\"n\":1.0") != null and
+                            std.mem.indexOf(u8, tc.arguments, "\"e\":1e22") != null)
+                        {
+                            found_args = true;
+                        }
+                    };
+                }
+                try std.testing.expect(found_args);
+            }
         }
     }.run);
 }
