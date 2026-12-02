@@ -153,9 +153,11 @@ fn warmOwnRows(m: *Model, t1: u32) !void {
         var t1s_buf: [16]u32 = undefined;
         var widths_buf: [16]u32 = undefined;
         var drafts_buf: [16]Draft = undefined;
+        var warmed_k: [9]bool = @splat(false);
         for (2..most + 1) |total_b| {
             const k: usize = @max(2, (total_b + block_max - 1) / @max(block_max, 1));
             if (k > most) continue;
+            if (k < warmed_k.len) warmed_k[k] = true;
             var rem = total_b;
             for (0..k) |i| {
                 const slots_left = k - i;
@@ -164,6 +166,20 @@ fn warmOwnRows(m: *Model, t1: u32) !void {
                 t1s_buf[i] = t1;
                 widths_buf[i] = @intCast(w);
                 rem -= w;
+            }
+            const armed = m.arm(.rows);
+            defer armed.end();
+            dsv41_borrow.enterWarmRowsMlx(seqs[0..k], &m.cfg);
+            try dsv41_forward.draftBatch(m, rptrs_buf[0..k], t1s_buf[0..k], widths_buf[0..k], .conf, drafts_buf[0..k]);
+            for (drafts_buf[0..k]) |*d| d.deinit();
+        }
+        // Batched Markov compiles one pipeline per active count M in 2..8; cover any M not hit above.
+        for (2..@min(@as(usize, 8), most) + 1) |k| {
+            if (warmed_k[k]) continue;
+            for (0..k) |i| {
+                rptrs_buf[i] = &reqs[i];
+                t1s_buf[i] = t1;
+                widths_buf[i] = 1;
             }
             const armed = m.arm(.rows);
             defer armed.end();

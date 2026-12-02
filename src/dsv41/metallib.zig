@@ -75,6 +75,12 @@ fn denseF32xFcFilter(targs: []const custom.RuntimeTarg) bool {
     return rps == 1 or rps == 2 or rps == 4;
 }
 
+fn markovRowBatchFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const r = findIntTarg(targs, "R") orelse return false;
+    const wr = findIntTarg(targs, "WRITE_ROW") orelse return false;
+    return r >= 1 and r <= 256 and (wr == 0 or wr == 1);
+}
+
 fn hcStageFastFcFilter(targs: []const custom.RuntimeTarg) bool {
     const rblk = findIntTarg(targs, "RBLK") orelse return false;
     return rblk >= 1 and rblk <= 8;
@@ -1520,6 +1526,43 @@ pub const specs: []const KernelSpec = &.{
     .{
         .name = "dsv41_markov_pick",
         .source = k.MARKOV_PICK_SOURCE,
+        .inputs = &.{
+            .{ .name = "part_val", .ty = fix(.float32) },
+            .{ .name = "part_idx", .ty = fix(.int32) },
+        },
+        .outputs = &.{.{ .name = "pick", .ty = fix(.int32) }},
+    },
+    .{
+        .name = "dsv41_markov_row_batch",
+        .source = k.MARKOV_ROW_BATCH_SOURCE,
+        .inputs = &.{
+            .{ .name = "logits", .ty = fix(.float32) },
+            .{ .name = "head", .ty = par("T") },
+            .{ .name = "embed", .ty = par("T") },
+            .{ .name = "prevs", .ty = fix(.int32) },
+            .{ .name = "hout", .ty = par("HT") },
+            .{ .name = "cw", .ty = fix(.float32) },
+            .{ .name = "rows", .ty = fix(.int32) },
+        },
+        .outputs = &.{
+            .{ .name = "row", .ty = fix(.float32) },
+            .{ .name = "part_val", .ty = fix(.float32) },
+            .{ .name = "part_idx", .ty = fix(.int32) },
+            .{ .name = "conf", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &bf_f32 },
+            .{ .name = "HT", .kind = .ct_dtype, .dtypes = &bf_f32 },
+            .{ .name = "TG", .kind = .ct_int, .ints = &.{256} },
+            .{ .name = "M", .kind = .ct_int, .ints = &.{ 2, 3, 4, 5, 6, 7, 8 } },
+            .{ .name = "R", .kind = .fc_int },
+            .{ .name = "WRITE_ROW", .kind = .fc_int },
+        },
+        .fc_filter = markovRowBatchFcFilter,
+    },
+    .{
+        .name = "dsv41_markov_pick_batch",
+        .source = k.MARKOV_PICK_BATCH_SOURCE,
         .inputs = &.{
             .{ .name = "part_val", .ty = fix(.float32) },
             .{ .name = "part_idx", .ty = fix(.int32) },

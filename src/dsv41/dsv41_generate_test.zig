@@ -4076,8 +4076,8 @@ test "dsv41 engine: draftBatch matches solo draftMeasured bit-for-bit across rag
 
     var buf: [48]u32 = undefined;
     const base = fx.prompt(&buf);
-    const n = 4;
-    const lens = [n]usize{ 9, 14, 19, 25 };
+    const n = 8;
+    const lens = [n]usize{ 9, 14, 19, 25, 11, 16, 21, 13 };
     var solo: [n]dsv41_model.Request = @splat(.{});
     defer for (&solo) |*r| r.deinit();
     var joined: [n]dsv41_model.Request = @splat(.{});
@@ -4096,12 +4096,17 @@ test "dsv41 engine: draftBatch matches solo draftMeasured bit-for-bit across rag
     const blk = m.cfg.dspark.block;
     const Case = struct { count: usize, widths: [n]u32 };
     const cases = [_]Case{
-        .{ .count = 2, .widths = .{ 1, @min(blk, 2), 1, 1 } },
-        .{ .count = 3, .widths = .{ @min(blk, 2), 1, blk, 1 } },
-        .{ .count = 4, .widths = .{ 1, @min(blk, 2), @min(blk, 3), blk } },
+        .{ .count = 2, .widths = .{ 1, @min(blk, 2), 1, 1, 1, 1, 1, 1 } },
+        .{ .count = 3, .widths = .{ @min(blk, 2), 1, blk, 1, 1, 1, 1, 1 } },
+        .{ .count = 4, .widths = .{ 1, @min(blk, 2), @min(blk, 3), blk, 1, 1, 1, 1 } },
+        .{ .count = 5, .widths = .{ 1, @min(blk, 2), 1, @min(blk, 2), 1, 1, 1, 1 } },
+        .{ .count = 8, .widths = .{ 1, 1, 1, 1, 1, 1, 1, 1 } },
     };
     const late_before = mlx.engine.latePipelines();
     for (cases) |case| {
+        var total_w: usize = 0;
+        for (case.widths[0..case.count]) |w| total_w += w;
+        if (total_w > m.servedJoinedRows()) continue;
         var reqs: [n]*dsv41_model.Request = undefined;
         for (0..case.count) |i| reqs[i] = &joined[i];
         var got: [n]dsv41_forward.Draft = undefined;
