@@ -193,7 +193,7 @@ pub fn glmTreeNodes(slots: usize, rate: f32, cost: GlmRowCost) usize {
 /// with the assistant's taps (`Generator.glmRowCommit`).
 pub fn slotGlmRowable(slot: *const Slot) bool {
     const gen = if (slot.legacy_gen) |*g| g else return false;
-    if (!gen.native_dflash or gen.dflash_ctx == null or gen.done) return false;
+    if (!gen.native_dflash.enabled or gen.dflash_ctx == null or gen.done) return false;
     if (slot.sampling.constraint != null or sampler.penaltyActive(slot.sampling)) return false;
     const t = arch_handle.trunk(slot.model.handle orelse return false);
     return glm5_state.supportsBatchedRows(t);
@@ -220,13 +220,13 @@ pub fn glmRowsForward(sch: *Scheduler, allocator: std.mem.Allocator, xfm: *Trunk
     var proposal: @import("glm5_dflash.zig").Proposal = undefined;
     for (batch.*, 0..) |slot, i| {
         const gen = &slot.legacy_gen.?;
-        if (!gen.native_dflash or gen.dflash_ctx == null) continue;
-        if (tree_at) |best| if (batch.*[best].legacy_gen.?.native_draft_rate >= gen.native_draft_rate) continue;
+        if (!gen.native_dflash.enabled or gen.dflash_ctx == null) continue;
+        if (tree_at) |best| if (batch.*[best].legacy_gen.?.native_dflash.draft_rate >= gen.native_dflash.draft_rate) continue;
         tree_at = i;
     }
     if (tree_at) |at| tree: {
         const gen = &batch.*[at].legacy_gen.?;
-        const nodes = glmTreeNodes(batch.len, gen.native_draft_rate, .{});
+        const nodes = glmTreeNodes(batch.len, gen.native_dflash.draft_rate, .{});
         if (nodes == 0 or gen.done or gen.completion_tokens + 2 > gen.max_tokens) {
             tree_at = null;
             break :tree;
@@ -241,7 +241,7 @@ pub fn glmRowsForward(sch: *Scheduler, allocator: std.mem.Allocator, xfm: *Trunk
     var taps: []const u32 = &.{};
     for (batch.*, 0..) |slot, i| {
         const gen = &slot.legacy_gen.?;
-        if (gen.native_dflash) taps = gen.dflash.?.config.target_layer_ids;
+        if (gen.native_dflash.enabled) taps = gen.dflash.?.config.target_layer_ids;
         const request = glm5_state.requestOf(&gen.ctx) orelse return error.GlmRequestMissing;
         groups[i] = if (tree_at == i)
             .{ .request = request, .tokens = proposal.tokens[0..proposal.count], .parents = proposal.parents[0..proposal.count] }

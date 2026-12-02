@@ -1165,8 +1165,8 @@ test "a finished slot's stop token is its generator's: a stop a round recorded o
     gen.mtp = null;
     gen.dflash = null;
     gen.mtp_attempted = 0;
-    gen.mtp_lookup_rounds = 0;
-    gen.dflash_attempted = 0;
+    gen.mtp_lookup = .{};
+    gen.dflash_state = .{};
     gen.eos_token_ids = &eos;
     gen.stop_token = null;
     gen.pending = null;

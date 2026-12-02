@@ -335,34 +335,11 @@ pub const Generator = struct {
     // the trunk's capture_layers hiddens, freed in `deinit`.
     dflash: ?*DflashModel = null,
     dflash_ctx: ?dflash_mod.DflashCtx = null,
-    native_dflash: bool = false,
-    /// Accepted share of a DFlash2 round's drafts, smoothed; the grouped tick prices draft rows with it.
-    native_draft_rate: f32 = 0.8,
-    /// Verbatim-copy rounds (`glmLookupChain`) and the drafts they landed, for `[spec-stats]`.
-    native_lookup: struct { rounds: u64 = 0, landed: u64 = 0 } = .{},
-    /// The GLM assistant window as prefill left it, committed with the prefix: every GLM restore
-    /// point lies at or below the prompt end, which a window cropped at the reply's end can miss.
-    native_prefill_window: ?SpecWindow = null,
-    /// Cumulative GLM DFlash2 drafts proposed and round phases, for `[spec-stats]`.
-    native_round: struct { drafted: u64 = 0, draft_ns: u64 = 0, verify_ns: u64 = 0, replay_ns: u64 = 0, commit_ns: u64 = 0 } = .{},
-    /// Whether a DFlash2 round pays against a plain one-row tick for this request, and the plain ticks it ran.
-    native_gate: spec_cost_gate.Gate = .{},
-    dflash_plain: struct { ticks: u64 = 0, verify_ns: u64 = 0, replay_ns: u64 = 0, commit_ns: u64 = 0 } = .{},
+    native_dflash: NativeDflashState = .{},
     /// Effective block size (assistant config, capped by the machine's verify lanes).
     /// Drafts per round = dflash_block_size - 1.
     dflash_block_size: u32 = 0,
-    /// Wall ms of this request's DFlash rounds, for the cost gate.
-    dflash_wall_ms: f64 = 0,
-    dflash_gate_window: dflash_policy.DflashGateWindow = .{},
-    /// Drafts the verifies of this request carried, and the selector-confidence calibration that picks rows.
-    dflash_drafts_verified: u64 = 0,
-    dflash_calib: dflash_policy.Calibration = .{},
-    /// Drafts this round ran (0 = serial), read by the table feed.
-    dflash_round_width: u32 = 0,
-    /// Stats: count of nextDflash calls that ran a verify forward.
-    dflash_attempted: u64 = 0,
-    /// Stats: cumulative draft tokens accepted (excluding always-accepted t1).
-    dflash_accepted_tokens: u64 = 0,
+    dflash_state: DflashState = .{},
     /// This request drafts in drafter rounds (`nextDrafterRound`) over the model's own state (DeepSeek's DSpark,
     /// Hy4-Flash's DFly2).
     drafter_on: bool = false,
@@ -398,14 +375,6 @@ pub const Generator = struct {
     /// Null: the widest exactly verified block.
     drafter_copy_rows: ?usize = null,
     drafter_copy_backoff: mtp_lookup.CopyBackoff = .{},
-    /// Per-phase wall-time trace (SUSHI_DFLASH_TRACE=1; else untouched).
-    /// Unlike the MTP trace this one INSERTS eval barriers to attribute a
-    /// fully-lazy round — a traced round is slower than a real one by
-    /// whatever overlap the barriers destroy. Diagnostic only.
-    dflash_trace: DflashTrace = .{},
-    /// Trace-only stopwatch across the scheduler gap (round return → next
-    /// round entry); bills the `.gap` phase. Null when not tracing.
-    dflash_gap_watch: ?io_util.Stopwatch = null,
 
     // ── Qwen native MTP head state ──
     // The model's own one-layer multi-token-prediction head (src/mtp.zig).
@@ -438,46 +407,20 @@ pub const Generator = struct {
     mtp_attempted: u64 = 0,
     /// Stats: cumulative draft tokens accepted (excluding always-accepted t1).
     mtp_accepted_tokens: u64 = 0,
-    /// Adaptive-depth moving window: per-round drafted/accepted counts.
-    mtp_window_drafted: [spec_types.MTP_DEPTH_WINDOW]u8 = @splat(0),
-    mtp_window_accepted: [spec_types.MTP_DEPTH_WINDOW]u8 = @splat(0),
-    mtp_window_idx: u32 = 0,
-    mtp_rounds_since_switch: u32 = 0,
-    /// Rounds remaining during which promotion is blocked (set after a
-    /// demotion so a failed depth excursion isn't immediately retried).
-    mtp_promote_cooldown: u32 = 0,
+    /// Adaptive-depth moving window and promotion-cooldown state.
+    mtp_window: MtpDepthWindow = .{},
     /// Cumulative drafted tokens across rounds. The EV controller varies m
     /// per round, so `attempts x depth` no longer measures proposals — this
     /// is the honest per_draft_pct denominator.
     mtp_drafted_tokens: u64 = 0,
-    /// Prompt-lookup rounds (`mtp_lookup`), kept apart from the MTP counters so the head's
-    /// acceptance stats stay the head's.
-    mtp_lookup_rounds: u64 = 0,
-    mtp_lookup_drafted: u64 = 0,
-    mtp_lookup_accepted: u64 = 0,
-    /// Prompt + committed output, indexed up to `mtp_lookup_gen` generated tokens.
-    mtp_lookup_idx: ?mtp_lookup.Index = null,
-    mtp_lookup_gen: usize = 0,
-    /// Landed drafts per round, smoothed, for lookup and MTP rounds (`mtp_lookup.gate`).
-    mtp_lookup_ema: f32 = @floatFromInt(mtp_lookup.MAX_DRAFT),
-    mtp_round_ema: f32 = 0,
-    /// Drafts per MTP round, smoothed: the width `mtp_round_ema`'s rounds actually ran.
-    mtp_round_drafted_ema: f32 = 0,
-    /// The previous round was a lookup round.
-    mtp_after_lookup: bool = false,
-    /// The last lookup round landed every draft (`mtp_lookup.gate` streak).
-    mtp_lookup_streak: bool = false,
-    /// Rounds where the confidence gate extended into chunk B.
-    mtp_ext_rounds: u64 = 0,
+    /// Prompt-lookup drafting state (`mtp_lookup`), kept apart from MTP head counters.
+    mtp_lookup: MtpLookupState = .{},
+    /// Two-chunk MTP extension counter and dry-spell cooldown gate.
+    mtp_ext: MtpExtGate = .{},
     /// This request's round walls, for the `stalls=` field.
     mtp_round_log: round_cost.RoundLog = .{},
     /// Speculative rounds that rolled recurrent state back on a partial accept.
     partial_rounds: u64 = 0,
-    /// Extension dry-spell gate: consecutive extension-CONSIDERED rounds
-    /// whose confidence gate did not clear, and the single-chunk cooldown
-    /// that a full dry streak triggers (see mtpExtDryAllows).
-    mtp_ext_dry_streak: u32 = 0,
-    mtp_ext_cooldown: u32 = 0,
     /// EV controller: conditional acceptance EMA per draft index,
     /// a[i] = P(draft i accepted | drafts 0..i-1 accepted). Optimistic prior;
     /// warmup rounds pull the low indices to reality before it can matter.
@@ -612,10 +555,87 @@ pub const Generator = struct {
     /// Inter-tick wall clock feeding the table's serial cell. Stopped = the next read seeds.
     mtp_serial_clock: sched_policy.EpochClock = .{},
 
+    /// Native GLM DFlash2 per-request speculation state (draft rate, lookup counters, prefill snapshot,
+    /// round phase timings, cost gate, and plain-tick accounting).
+    pub const NativeDflashState = struct {
+        enabled: bool = false,
+        /// Accepted share of a DFlash2 round's drafts, smoothed; the grouped tick prices draft rows with it.
+        draft_rate: f32 = 0.8,
+        /// Verbatim-copy rounds (`glmLookupChain`) and the drafts they landed, for `[spec-stats]`.
+        lookup: struct { rounds: u64 = 0, landed: u64 = 0 } = .{},
+        /// The GLM assistant window as prefill left it, committed with the prefix: every GLM restore
+        /// point lies at or below the prompt end, which a window cropped at the reply's end can miss.
+        prefill_window: ?SpecWindow = null,
+        /// Cumulative GLM DFlash2 drafts proposed and round phases, for `[spec-stats]`.
+        round: struct { drafted: u64 = 0, draft_ns: u64 = 0, verify_ns: u64 = 0, replay_ns: u64 = 0, commit_ns: u64 = 0 } = .{},
+        /// Whether a DFlash2 round pays against a plain one-row tick for this request, and the plain ticks it ran.
+        gate: spec_cost_gate.Gate = .{},
+        plain: struct { ticks: u64 = 0, verify_ns: u64 = 0, replay_ns: u64 = 0, commit_ns: u64 = 0 } = .{},
+    };
+
+    /// External DFlash block-drafter acceptance, calibration, cost-gate window, and per-phase trace state.
+    pub const DflashState = struct {
+        /// Wall ms of this request's DFlash rounds, for the cost gate.
+        wall_ms: f64 = 0,
+        gate_window: dflash_policy.DflashGateWindow = .{},
+        /// Drafts the verifies of this request carried, and the selector-confidence calibration that picks rows.
+        drafts_verified: u64 = 0,
+        calib: dflash_policy.Calibration = .{},
+        /// Drafts this round ran (0 = serial), read by the table feed.
+        round_width: u32 = 0,
+        /// Stats: count of nextDflash calls that ran a verify forward.
+        attempted: u64 = 0,
+        /// Stats: cumulative draft tokens accepted (excluding always-accepted t1).
+        accepted_tokens: u64 = 0,
+        /// Per-phase wall-time trace (SUSHI_DFLASH_TRACE=1; else untouched).
+        trace: DflashTrace = .{},
+        /// Trace-only stopwatch across the scheduler gap (round return → next round entry).
+        gap_watch: ?io_util.Stopwatch = null,
+    };
+
+    /// Prompt-lookup drafting counters, suffix index, and smoothed yield EMAs for MTP rounds.
+    pub const MtpLookupState = struct {
+        rounds: u64 = 0,
+        drafted: u64 = 0,
+        accepted: u64 = 0,
+        /// Prompt + committed output, indexed up to `gen` generated tokens.
+        idx: ?mtp_lookup.Index = null,
+        gen: usize = 0,
+        /// Landed drafts per round, smoothed, for lookup and MTP rounds (`mtp_lookup.gate`).
+        ema: f32 = @floatFromInt(mtp_lookup.MAX_DRAFT),
+        round_ema: f32 = 0,
+        /// Drafts per MTP round, smoothed: the width `round_ema`'s rounds actually ran.
+        round_drafted_ema: f32 = 0,
+        /// The previous round was a lookup round.
+        after_lookup: bool = false,
+        /// The last lookup round landed every draft (`mtp_lookup.gate` streak).
+        streak: bool = false,
+    };
+
+    /// Adaptive MTP depth moving window and promotion-cooldown state.
+    pub const MtpDepthWindow = struct {
+        drafted: [spec_types.MTP_DEPTH_WINDOW]u8 = @splat(0),
+        accepted: [spec_types.MTP_DEPTH_WINDOW]u8 = @splat(0),
+        idx: u32 = 0,
+        rounds_since_switch: u32 = 0,
+        /// Rounds remaining during which promotion is blocked after a demotion.
+        promote_cooldown: u32 = 0,
+    };
+
+    /// Two-chunk MTP extension counter and dry-spell cooldown gate.
+    pub const MtpExtGate = struct {
+        /// Rounds where the confidence gate extended into chunk B.
+        rounds: u64 = 0,
+        /// Consecutive extension-considered rounds whose confidence gate did not clear.
+        dry_streak: u32 = 0,
+        /// Single-chunk cooldown triggered by a full dry streak.
+        cooldown: u32 = 0,
+    };
+
     /// Verifier rows a round of this request carried on average: the block's until a round has run.
     pub fn dflashMeanRows(self: *const Generator) f32 {
-        if (self.dflash_attempted == 0 or self.dflash_drafts_verified == 0) return @floatFromInt(self.dflash_block_size);
-        return 1 + @as(f32, @floatFromInt(self.dflash_drafts_verified)) / @as(f32, @floatFromInt(self.dflash_attempted));
+        if (self.dflash_state.attempted == 0 or self.dflash_state.drafts_verified == 0) return @floatFromInt(self.dflash_block_size);
+        return 1 + @as(f32, @floatFromInt(self.dflash_state.drafts_verified)) / @as(f32, @floatFromInt(self.dflash_state.attempted));
     }
 
     /// Emit a stable, easy-to-grep one-line summary of spec-decode acceptance
@@ -715,8 +735,8 @@ pub const Generator = struct {
             if (kind == .dflash2) @panic("drafter rounds ran under a dflash2 drafter");
             return spec_stats.Mode.fromKind(kind);
         }
-        if (self.mtp != null and (self.mtp_attempted > 0 or self.mtp_lookup_rounds > 0)) return .mtp;
-        if (self.dflash != null and self.dflash_attempted > 0) return .dflash;
+        if (self.mtp != null and (self.mtp_attempted > 0 or self.mtp_lookup.rounds > 0)) return .mtp;
+        if (self.dflash != null and self.dflash_state.attempted > 0) return .dflash;
         return .none;
     }
 
@@ -732,16 +752,16 @@ pub const Generator = struct {
             .dspark, .dfly2 => .{ .rounds = self.drafter_stats.rounds, .drafted = self.drafter_stats.drafted, .accepted = self.drafter_stats.accepted, .plain = self.drafter_stats.plain },
             // A prompt-lookup round is a verify forward too; `[spec-stats]` prints it apart, as `lookup=`.
             .mtp => .{
-                .rounds = self.mtp_attempted + self.mtp_lookup_rounds,
-                .drafted = self.mtpHeadDrafted() + self.mtp_lookup_drafted,
-                .accepted = self.mtp_accepted_tokens + self.mtp_lookup_accepted,
+                .rounds = self.mtp_attempted + self.mtp_lookup.rounds,
+                .drafted = self.mtpHeadDrafted() + self.mtp_lookup.drafted,
+                .accepted = self.mtp_accepted_tokens + self.mtp_lookup.accepted,
                 .plain = self.mtp_planner_plain_ticks,
             },
             .dflash => .{
-                .rounds = self.dflash_attempted,
-                .drafted = if (self.native_dflash) self.native_round.drafted else spec_stats.proposed(self.dflash_drafts_verified, self.dflash_attempted, if (self.dflash_block_size >= 1) self.dflash_block_size - 1 else 0),
-                .accepted = self.dflash_accepted_tokens,
-                .plain = self.dflash_plain.ticks,
+                .rounds = self.dflash_state.attempted,
+                .drafted = if (self.native_dflash.enabled) self.native_dflash.round.drafted else spec_stats.proposed(self.dflash_state.drafts_verified, self.dflash_state.attempted, if (self.dflash_block_size >= 1) self.dflash_block_size - 1 else 0),
+                .accepted = self.dflash_state.accepted_tokens,
+                .plain = self.native_dflash.plain.ticks,
             },
         };
     }
@@ -821,7 +841,7 @@ pub const Generator = struct {
                     per_draft_pct,
                     self.mtp_depth,
                     self.mtp_drafted_tokens,
-                    self.mtp_ext_rounds,
+                    self.mtp_ext.rounds,
                     self.partial_rounds,
                     if (self.spec_disabled_runtime) "true" else "false",
                     @tagName(self.spec_disable_reason),
@@ -843,13 +863,13 @@ pub const Generator = struct {
                     self.xfm.spec.round_cost.serial_dropped_transition,
                     self.xfm.spec.round_cost.serial_dropped_contended,
                     self.xfm.spec.round_cost.serial_dropped_bad,
-                    self.mtp_lookup_rounds,
-                    self.mtp_lookup_drafted,
-                    self.mtp_lookup_accepted,
+                    self.mtp_lookup.rounds,
+                    self.mtp_lookup.drafted,
+                    self.mtp_lookup.accepted,
                     tail_txt,
                 },
             );
-            if (self.mtp_lookup_rounds > 0) log.info("  [spec-stats] lookup_table={s}:{s} req={d}\n", .{
+            if (self.mtp_lookup.rounds > 0) log.info("  [spec-stats] lookup_table={s}:{s} req={d}\n", .{
                 round_cost.bucketName(self.xfm.spec.round_cost.layout, table_bucket),
                 self.xfm.spec.round_cost.formatLookupBucket(table_bucket, &lookup_buf),
                 req,
@@ -857,24 +877,24 @@ pub const Generator = struct {
             return;
         }
         if (mode == .dflash) {
-            const avg_per_round: f64 = @as(f64, @floatFromInt(self.dflash_accepted_tokens)) /
-                @as(f64, @floatFromInt(self.dflash_attempted));
+            const avg_per_round: f64 = @as(f64, @floatFromInt(self.dflash_state.accepted_tokens)) /
+                @as(f64, @floatFromInt(self.dflash_state.attempted));
             const drafts_proposed = self.specTotals().drafted;
             const per_draft_pct: f64 = if (drafts_proposed > 0)
-                100.0 * @as(f64, @floatFromInt(self.dflash_accepted_tokens)) /
+                100.0 * @as(f64, @floatFromInt(self.dflash_state.accepted_tokens)) /
                     @as(f64, @floatFromInt(drafts_proposed))
             else
                 0.0;
             // GLM's native path keeps its historical line: it has no yield gate and prints the old generic bar.
             var gate_buf: [16]u8 = undefined;
             var serial_buf: [32]u8 = undefined;
-            const gate_txt = std.fmt.bufPrint(&gate_buf, "{d:.2}", .{if (self.native_dflash) 1.80 else dflash_policy.dflashBreakEvenAcceptedFor(drafter.dflashCostLadder(self.xfm), self.dflashMeanRows())}) catch "";
-            const serial_txt = if (self.native_dflash) "" else std.fmt.bufPrint(&serial_buf, " serial_ms={d:.2}", .{dflash_policy.dflashSerialPrice(&self.xfm.spec.round_cost, table_bucket) orelse 0.0}) catch "";
+            const gate_txt = std.fmt.bufPrint(&gate_buf, "{d:.2}", .{if (self.native_dflash.enabled) 1.80 else dflash_policy.dflashBreakEvenAcceptedFor(drafter.dflashCostLadder(self.xfm), self.dflashMeanRows())}) catch "";
+            const serial_txt = if (self.native_dflash.enabled) "" else std.fmt.bufPrint(&serial_buf, " serial_ms={d:.2}", .{dflash_policy.dflashSerialPrice(&self.xfm.spec.round_cost, table_bucket) orelse 0.0}) catch "";
             log.info(
                 "  [spec-stats] mode=dflash attempts={d} accepts={d} avg_per_round={d:.2} gate_min={s}{s} per_draft_pct={d:.1}% block_size={d} partial_rounds={d} runtime_disabled={s} table={s}:{s} table_drops=t{d}/c{d}/b{d}/i{d} req={d}\n",
                 .{
-                    self.dflash_attempted,
-                    self.dflash_accepted_tokens,
+                    self.dflash_state.attempted,
+                    self.dflash_state.accepted_tokens,
                     avg_per_round,
                     gate_txt,
                     serial_txt,
@@ -1283,9 +1303,9 @@ pub const Generator = struct {
             dc.deinit();
             self.dflash_ctx = null;
         }
-        if (self.native_prefill_window) |*w| {
+        if (self.native_dflash.prefill_window) |*w| {
             w.snapshot.deinit();
-            self.native_prefill_window = null;
+            self.native_dflash.prefill_window = null;
         }
         if (self.mtp_hist_stash) |*st| {
             st.deinit();
@@ -1295,9 +1315,9 @@ pub const Generator = struct {
             pd.deinit(allocator);
             self.mtp_pre_draft = null;
         }
-        if (self.mtp_lookup_idx) |*idx| {
+        if (self.mtp_lookup.idx) |*idx| {
             idx.deinit();
-            self.mtp_lookup_idx = null;
+            self.mtp_lookup.idx = null;
         }
         // Publish the EV surface for the next request's seed.
         // Only healthy runs qualify — a runtime-disabled or barely-sampled
@@ -1776,8 +1796,8 @@ pub const Generator = struct {
     /// Prompt + committed-output n-gram lookup index, lazily initialized and caught up to `generated_ids`.
     pub fn ensureLookupIndex(self: *Generator, allocator: std.mem.Allocator) !*mtp_lookup.Index {
         return spec_commit.ensureLookupIndex(
-            &self.mtp_lookup_idx,
-            &self.mtp_lookup_gen,
+            &self.mtp_lookup.idx,
+            &self.mtp_lookup.gen,
             self.tok,
             self.prompt_ids_owned,
             self.generated_ids.items,
@@ -2854,7 +2874,6 @@ test "Tokenizer.definedVocabSize: highest defined id + 1, 0 when nothing is defi
 }
 
 test "a warm prefill grows its restored layers to the reservation before the first chunk writes" {
-
     try test_note.needArchs(&.{ "qwen4", "mimo2" });
     // seq <= C < R: left to the decode, the first step past C grows every layer inside one forward.
     try mlx.requireGpu();
@@ -2958,9 +2977,7 @@ test "specTotals: the prompt-lookup rounds of an MTP request count beside its he
     g.mtp_drafted_tokens = 0;
     g.mtp_accepted_tokens = 0;
     g.mtp_planner_plain_ticks = 0;
-    g.mtp_lookup_rounds = 2;
-    g.mtp_lookup_drafted = 16;
-    g.mtp_lookup_accepted = 11;
+    g.mtp_lookup = .{ .rounds = 2, .drafted = 16, .accepted = 11 };
     try testing.expectEqual(Generator.SpecMode.mtp, g.specMode());
     try testing.expectEqual(spec_stats.Totals{ .rounds = 2, .drafted = 16, .accepted = 11 }, g.specTotals());
     g.mtp_attempted = 5;
@@ -2976,11 +2993,12 @@ test "specTotals: a DFlash2 request reports the ticks it ran without a draft as 
     g.drafter_on = false;
     g.mtp = null;
     g.dflash = &model;
-    g.native_dflash = true;
-    g.dflash_attempted = 6;
-    g.dflash_accepted_tokens = 9;
-    g.native_round = .{ .drafted = 24 };
-    g.dflash_plain = .{ .ticks = 3 };
+    g.native_dflash = .{
+        .enabled = true,
+        .round = .{ .drafted = 24 },
+        .plain = .{ .ticks = 3 },
+    };
+    g.dflash_state = .{ .attempted = 6, .accepted_tokens = 9 };
     try testing.expectEqual(Generator.SpecMode.dflash, g.specMode());
     try testing.expectEqual(spec_stats.Totals{ .rounds = 6, .drafted = 24, .accepted = 9, .plain = 3 }, g.specTotals());
 }

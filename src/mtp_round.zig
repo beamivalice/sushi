@@ -202,14 +202,14 @@ pub fn mtpLookupCostsFor(src: MtpCostSource, width: u32) mtp_lookup.Costs {
 /// Count a round's accepted drafts toward its kind and that kind's EMA.
 pub fn mtpRoundAcceptObserve(self: *Generator, lookup: bool, drafted: u32, accepted: u32) void {
     if (lookup) {
-        self.mtp_lookup_streak = accepted == drafted;
-        self.mtp_lookup_accepted += accepted;
-        self.mtp_lookup_ema = mtp_lookup.emaStep(self.mtp_lookup_ema, accepted);
+        self.mtp_lookup.streak = accepted == drafted;
+        self.mtp_lookup.accepted += accepted;
+        self.mtp_lookup.ema = mtp_lookup.emaStep(self.mtp_lookup.ema, accepted);
     } else {
         self.mtp_accepted_tokens += accepted;
-        self.mtp_round_ema = mtp_lookup.emaStep(self.mtp_round_ema, accepted);
-        self.mtp_round_drafted_ema = mtp_lookup.emaStep(self.mtp_round_drafted_ema, drafted);
-        self.mtp_lookup_ema = mtp_lookup.driftStep(self.mtp_lookup_ema);
+        self.mtp_lookup.round_ema = mtp_lookup.emaStep(self.mtp_lookup.round_ema, accepted);
+        self.mtp_lookup.round_drafted_ema = mtp_lookup.emaStep(self.mtp_lookup.round_drafted_ema, drafted);
+        self.mtp_lookup.ema = mtp_lookup.driftStep(self.mtp_lookup.ema);
     }
 }
 
@@ -228,7 +228,7 @@ pub fn mtpLookupChain(self: *Generator, allocator: std.mem.Allocator, plan: MtpR
     const got = idx.match(t1, lookup_cap);
     const kv = self.mtpKvLen();
     const src = MtpCostSource.init(self.mtp_ev_costs, kv, if (mtpCostTableEnabled()) &self.xfm.spec.round_cost else null);
-    const k = mtp_lookup.gate(got, remaining, self.mtp_lookup_ema, self.mtp_round_ema, self.mtp_lookup_streak, mtpLookupCostsFor(src, mtpLookupPriceWidth(plan, self.mtp_round_drafted_ema)));
+    const k = mtp_lookup.gate(got, remaining, self.mtp_lookup.ema, self.mtp_lookup.round_ema, self.mtp_lookup.streak, mtpLookupCostsFor(src, mtpLookupPriceWidth(plan, self.mtp_lookup.round_drafted_ema)));
     if (k == 0 or k < depth_bounds.floorFor(depth_bounds.active, lookup_cap)) return null;
     const Once = struct {
         var logged = false;
@@ -1327,14 +1327,14 @@ pub fn mtpRoundAfterChain(
         }
         if (chain_ln >= plan.tau_ln) {
             chain.m = m_max;
-            self.mtp_ext_rounds += 1;
-            self.mtp_ext_dry_streak = 0;
+            self.mtp_ext.rounds += 1;
+            self.mtp_ext.dry_streak = 0;
             try mtpChainBuild(self, &chain, m_lo, m_max);
             try mtpChainDispatch(&chain, m_lo, m_max);
         } else {
             // Considered but the gate didn't clear — feeds the
             // dry-spell policy (mtpExtDryAllows).
-            self.mtp_ext_dry_streak +|= 1;
+            self.mtp_ext.dry_streak +|= 1;
         }
         if (tracing) {
             self.mtp_trace.add(.ext, ph.read());
@@ -1728,11 +1728,11 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     };
     // A lookup round is no MTP width sample, nor is the MTP round after one:
     // its first head step consumes a wider history stash than MTP makes.
-    const times_round = !chain.lookup and !self.mtp_after_lookup;
-    self.mtp_after_lookup = chain.lookup;
+    const times_round = !chain.lookup and !self.mtp_lookup.after_lookup;
+    self.mtp_lookup.after_lookup = chain.lookup;
     if (chain.lookup) {
-        self.mtp_lookup_rounds += 1;
-        self.mtp_lookup_drafted += m;
+        self.mtp_lookup.rounds += 1;
+        self.mtp_lookup.drafted += m;
     } else {
         self.mtp_attempted += 1;
         self.mtp_drafted_tokens += m;
@@ -2606,17 +2606,10 @@ test "mtpRoundFinish cuts accepted EOS drafts even when mtp_planner_owned and en
     gen.mtp_planner_owned = false;
     gen.end_point_armed = false;
     gen.thought_point = null;
-    gen.mtp_after_lookup = false;
     gen.mtp_attempted = 0;
     gen.mtp_drafted_tokens = 0;
     gen.mtp_accepted_tokens = 0;
-    gen.mtp_lookup_rounds = 0;
-    gen.mtp_lookup_drafted = 0;
-    gen.mtp_lookup_accepted = 0;
-    gen.mtp_lookup_ema = 0;
-    gen.mtp_lookup_streak = false;
-    gen.mtp_round_ema = 0;
-    gen.mtp_round_drafted_ema = 0;
+    gen.mtp_lookup = .{ .ema = 0 };
     gen.mtp_hist_stash = null;
     defer if (gen.mtp_hist_stash) |*hs| hs.deinit();
     gen.mtp_pre_draft = null;
@@ -2625,13 +2618,8 @@ test "mtpRoundFinish cuts accepted EOS drafts even when mtp_planner_owned and en
     gen.mtp_depth = 3;
     gen.mtp_depth_current = 3;
     gen.mtp_depth_free = 3;
-    gen.mtp_window_drafted = @splat(0);
-    gen.mtp_window_accepted = @splat(0);
-    gen.mtp_window_idx = 0;
-    gen.mtp_rounds_since_switch = 0;
-    gen.mtp_promote_cooldown = 0;
-    gen.mtp_ext_dry_streak = 0;
-    gen.mtp_ext_cooldown = 0;
+    gen.mtp_window = .{};
+    gen.mtp_ext = .{};
     gen.mtp_ev_rounds = 0;
     gen.mtp_ev_round_ms = 0;
     gen.mtp_ev_accept = @splat(0);
@@ -2652,7 +2640,7 @@ test "mtpRoundFinish cuts accepted EOS drafts even when mtp_planner_owned and en
     gen.spec_cost_solo = true;
     gen.trunk_stands_at = 0;
     gen.partial_rounds = 0;
-    gen.mtp_ext_rounds = 0;
+    gen.mtp_ext.rounds = 0;
 
     const h0_data = [_]f32{ 1, 2 };
     gen.last_hidden = mlx.mlx_array_new_data(&h0_data, &[_]c_int{ 1, 1, 2 }, 3, .float32);
@@ -2806,29 +2794,25 @@ test "mtpLookupCostsFor: a lookup is the MTP round at its draft count minus the 
 test "mtpRoundAcceptObserve: a lookup round feeds only the lookup counters, an MTP round only the head's" {
     var g: Generator = undefined;
     g.mtp_accepted_tokens = 0;
-    g.mtp_lookup_accepted = 0;
-    g.mtp_lookup_ema = @floatFromInt(mtp_lookup.MAX_DRAFT);
-    g.mtp_round_ema = 0;
-    g.mtp_round_drafted_ema = 0;
-    g.mtp_lookup_streak = false;
+    g.mtp_lookup = .{};
 
     mtpRoundAcceptObserve(&g, true, 8, 8);
     try testing.expectEqual(@as(u64, 0), g.mtp_accepted_tokens);
-    try testing.expectEqual(@as(u64, 8), g.mtp_lookup_accepted);
-    try testing.expect(g.mtp_lookup_streak);
-    try testing.expectApproxEqAbs(mtp_lookup.emaStep(@floatFromInt(mtp_lookup.MAX_DRAFT), 8), g.mtp_lookup_ema, 1e-6);
-    try testing.expectEqual(@as(f32, 0), g.mtp_round_ema);
+    try testing.expectEqual(@as(u64, 8), g.mtp_lookup.accepted);
+    try testing.expect(g.mtp_lookup.streak);
+    try testing.expectApproxEqAbs(mtp_lookup.emaStep(@floatFromInt(mtp_lookup.MAX_DRAFT), 8), g.mtp_lookup.ema, 1e-6);
+    try testing.expectEqual(@as(f32, 0), g.mtp_lookup.round_ema);
 
     mtpRoundAcceptObserve(&g, true, 8, 3);
-    try testing.expect(!g.mtp_lookup_streak);
+    try testing.expect(!g.mtp_lookup.streak);
 
-    const lookup_before = g.mtp_lookup_ema;
+    const lookup_before = g.mtp_lookup.ema;
     mtpRoundAcceptObserve(&g, false, 4, 2);
     try testing.expectEqual(@as(u64, 2), g.mtp_accepted_tokens);
-    try testing.expectEqual(@as(u64, 11), g.mtp_lookup_accepted);
-    try testing.expectApproxEqAbs(mtp_lookup.emaStep(0, 2), g.mtp_round_ema, 1e-6);
-    try testing.expectApproxEqAbs(mtp_lookup.emaStep(0, 4), g.mtp_round_drafted_ema, 1e-6);
-    try testing.expectApproxEqAbs(mtp_lookup.driftStep(lookup_before), g.mtp_lookup_ema, 1e-6);
+    try testing.expectEqual(@as(u64, 11), g.mtp_lookup.accepted);
+    try testing.expectApproxEqAbs(mtp_lookup.emaStep(0, 2), g.mtp_lookup.round_ema, 1e-6);
+    try testing.expectApproxEqAbs(mtp_lookup.emaStep(0, 4), g.mtp_lookup.round_drafted_ema, 1e-6);
+    try testing.expectApproxEqAbs(mtp_lookup.driftStep(lookup_before), g.mtp_lookup.ema, 1e-6);
 }
 
 test "the lookup gate prices the MTP chain at the width its rounds draft, not the plan's base width" {

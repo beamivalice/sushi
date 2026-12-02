@@ -11,6 +11,15 @@ const spec_kind = @import("../spec_kind.zig");
 const tokenizer_mod = @import("../text/tokenizer.zig");
 const trunk = @import("../trunk.zig");
 
+/// Prefill chunk width chosen after the eviction-to-admit pass re-asks live memory.
+pub const PostEvictionWidth = struct {
+    /// The width the prefill runs at. Always the re-ask.
+    width: u32,
+    widened: bool,
+    /// The re-ask came back narrower than the admitted width: memory moved between the reads.
+    moved: bool,
+};
+
 /// Per-slot checkpoint retention summary passed into memory admission checks.
 pub const CheckpointPlan = struct {
     keep: u32 = 0,

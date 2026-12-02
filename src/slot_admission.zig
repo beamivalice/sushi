@@ -23,13 +23,7 @@ const sched_policy = @import("sched_policy.zig");
 const static_bill = @import("static_bill.zig");
 const forward_refusal_mod = @import("forward_refusal.zig");
 
-pub const PostEvictionWidth = struct {
-    /// The width the prefill runs at. Always the re-ask.
-    width: u32,
-    widened: bool,
-    /// The re-ask came back narrower than the admitted width: memory moved between the reads.
-    moved: bool,
-};
+pub const PostEvictionWidth = @import("scheduler/services.zig").PostEvictionWidth;
 
 /// The prefill width to run, given the width admission was billed at before the eviction
 /// pass and the width re-asked against live memory after it. The re-ask wins in both

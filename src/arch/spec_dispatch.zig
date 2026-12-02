@@ -96,7 +96,7 @@ pub fn logNativeRoundStats(gen: *const Generator, req: u64) void {
 /// Logs `[spec-stats]` (including any native DFlash2 round-phase line).
 pub fn logSpecStats(gen: *const Generator, req: u64) void {
     gen.logSpecStats(req);
-    if (gen.specMode() == .dflash and gen.native_dflash) logNativeRoundStats(gen, req);
+    if (gen.specMode() == .dflash and gen.native_dflash.enabled) logNativeRoundStats(gen, req);
 }
 
 pub fn thinkBoundFired(gen: *const Generator) bool {
@@ -276,8 +276,7 @@ test "spec_dispatch: soloStep does not reject spec_disabled_runtime with error.S
     gen.sampling = .{};
     gen.timer = io_util.Stopwatch.init(testing.io);
     gen.generated_ids = .empty;
-    gen.dflash_attempted = 0;
-    gen.dflash_round_width = 0;
+    gen.dflash_state = .{};
     gen.spec_disabled_runtime = true;
     gen.spec_disable_reason = .max_ctx;
     gen.drafter_on = true;

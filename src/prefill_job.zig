@@ -1105,8 +1105,10 @@ pub const PrefillJob = struct {
                 .drafter_block_size = options.drafter_block_size,
                 .dflash = if (self.dflash_active) options.dflash else null,
                 .dflash_ctx = self.dflash_ctx,
-                .native_dflash = self.native_dflash,
-                .native_prefill_window = native_window,
+                .native_dflash = .{
+                    .enabled = self.native_dflash,
+                    .prefill_window = native_window,
+                },
                 .dflash_block_size = dflash_bs,
                 .mtp = if (self.mtp_active) options.mtp else null,
                 .mtp_cache = self.mtp_cache,

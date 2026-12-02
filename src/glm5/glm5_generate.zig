@@ -136,21 +136,21 @@ pub fn reserveGlmDflash(config: *const model_mod.ModelConfig, ctx: ForwardCtx, a
 
 /// The cumulative round phases of a native GLM DFlash2 run, one `[spec-stats]` line.
 pub fn logNativeRoundStats(self: *const Generator, req: u64) void {
-    const attempts: f64 = @floatFromInt(self.dflash_attempted);
-    const r = self.native_round;
-    const plain_ticks: f64 = @floatFromInt(@max(self.dflash_plain.ticks, 1));
+    const attempts: f64 = @floatFromInt(self.dflash_state.attempted);
+    const r = self.native_dflash.round;
+    const plain_ticks: f64 = @floatFromInt(@max(self.native_dflash.plain.ticks, 1));
     log.info("  [spec-stats] glm_round_ms draft={d:.2} verify={d:.2} replay={d:.2} commit={d:.2} lookup={d}/{d} plain={d} serial_ms={d:.2} plain_ms verify={d:.2} replay={d:.2} commit={d:.2} req={d}\n", .{
         @as(f64, @floatFromInt(r.draft_ns)) / attempts / 1e6,
         @as(f64, @floatFromInt(r.verify_ns)) / attempts / 1e6,
         @as(f64, @floatFromInt(r.replay_ns)) / attempts / 1e6,
         @as(f64, @floatFromInt(r.commit_ns)) / attempts / 1e6,
-        self.native_lookup.rounds,
-        self.native_lookup.landed,
-        self.dflash_plain.ticks,
-        self.native_gate.serial_ms orelse 0.0,
-        @as(f64, @floatFromInt(self.dflash_plain.verify_ns)) / plain_ticks / 1e6,
-        @as(f64, @floatFromInt(self.dflash_plain.replay_ns)) / plain_ticks / 1e6,
-        @as(f64, @floatFromInt(self.dflash_plain.commit_ns)) / plain_ticks / 1e6,
+        self.native_dflash.lookup.rounds,
+        self.native_dflash.lookup.landed,
+        self.native_dflash.plain.ticks,
+        self.native_dflash.gate.serial_ms orelse 0.0,
+        @as(f64, @floatFromInt(self.native_dflash.plain.verify_ns)) / plain_ticks / 1e6,
+        @as(f64, @floatFromInt(self.native_dflash.plain.replay_ns)) / plain_ticks / 1e6,
+        @as(f64, @floatFromInt(self.native_dflash.plain.commit_ns)) / plain_ticks / 1e6,
         req,
     });
 }
@@ -212,7 +212,7 @@ pub fn sampledGlmDecisions(raw: *anyopaque, verified: *@import("glm5_dflash_mode
 pub fn glmRowCommit(self: *Generator, verified: *const @import("glm5_dflash_model.zig").Verified) !mlx.mlx_array {
     const request = glm5_state.requestOf(&self.ctx) orelse return error.GlmRequestMissing;
     const s = self.xfm.s;
-    if (self.native_dflash) {
+    if (self.native_dflash.enabled) {
         var verification = try verified.prepareCommitConsuming(request, 1, self.eos_token_ids, s);
         defer verification.deinit();
         _ = @import("glm5_dflash.zig").commitVerified(self.dflash.?, &self.dflash_ctx.?, request, &verification, 1, self.eos_token_ids) catch |err| {
@@ -233,8 +233,8 @@ pub fn nextGlmDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterSt
     defer schedule.restore();
     var timer = io_util.Stopwatch.init(self.timer.io);
     const tick = io_util.Stopwatch.init(self.timer.io);
-    const action = self.native_gate.next();
-    const lookup = if (self.native_gate.probing()) null else try glmLookupChain(self, allocator);
+    const action = self.native_dflash.gate.next();
+    const lookup = if (self.native_dflash.gate.probing()) null else try glmLookupChain(self, allocator);
     const proposal = lookup orelse switch (action) {
         .round => try glmProposeRound(self),
         .plain => glmPlainProposal(self),
@@ -260,15 +260,15 @@ pub fn observeGlmGate(self: *Generator, wall_ms: f64, emitted: u32, proposal_cou
     const epoch_moved = self.epoch_moved;
     self.epoch_moved = false;
     if (is_lookup) {
-        self.native_lookup.rounds += 1;
-        self.native_lookup.landed += accepted_tokens;
-        self.native_gate.observeLookup(emitted);
+        self.native_dflash.lookup.rounds += 1;
+        self.native_dflash.lookup.landed += accepted_tokens;
+        self.native_dflash.gate.observeLookup(emitted);
     } else if (epoch_moved) {
         return;
     } else if (proposal_count == 1) {
-        self.native_gate.observePlain(wall_ms);
+        self.native_dflash.gate.observePlain(wall_ms);
     } else {
-        self.native_gate.observeRound(wall_ms, emitted);
+        self.native_dflash.gate.observeRound(wall_ms, emitted);
     }
 }
 
@@ -292,7 +292,7 @@ pub fn glmLookupChain(self: *Generator, allocator: std.mem.Allocator) !?@import(
     if (self.opts.lookup_disabled or isEosId(self.next_token_id, self.eos_token_ids)) return null;
     const got = (try self.ensureLookupIndex(allocator)).match(self.next_token_id, glm_lookup_drafts);
     const chain = glmLookupProposal(got, self.next_token_id, self.max_tokens -| self.completion_tokens) orelse return null;
-    if (self.native_lookup.rounds == 0) log.info("[glm-dflash] lookup chain engaged: {d} drafts, suffix {d}\n", .{ glm_lookup_drafts, got.?.suffix });
+    if (self.native_dflash.lookup.rounds == 0) log.info("[glm-dflash] lookup chain engaged: {d} drafts, suffix {d}\n", .{ glm_lookup_drafts, got.?.suffix });
     return chain;
 }
 
@@ -312,7 +312,7 @@ pub fn glmRoundReady(self: *Generator) !bool {
 pub fn glmProposeRound(self: *Generator) !@import("glm5_dflash.zig").Proposal {
     const costs = dflash_native.ladder();
     const min = dflash_mod.drafter_min_depth orelse dflash_native.MIN_ROWS;
-    return dflash_native.proposeRoundAdaptive(self.dflash.?, &self.dflash_ctx.?, glm5_state.modelOf(self.xfm).?, glm5_state.requestOf(&self.ctx).?, self.next_token_id, self.max_tokens - self.completion_tokens, self.eos_token_ids, 4, .{ .min = min, .max = std.math.clamp(dflash_native.USEFUL_ROWS, min, self.dflash_block_size) }, &self.dflash_calib, &costs);
+    return dflash_native.proposeRoundAdaptive(self.dflash.?, &self.dflash_ctx.?, glm5_state.modelOf(self.xfm).?, glm5_state.requestOf(&self.ctx).?, self.next_token_id, self.max_tokens - self.completion_tokens, self.eos_token_ids, 4, .{ .min = min, .max = std.math.clamp(dflash_native.USEFUL_ROWS, min, self.dflash_block_size) }, &self.dflash_state.calib, &costs);
 }
 
 /// This request's round draft of at most `max_nodes` nodes.
@@ -339,7 +339,7 @@ pub fn glmRoundEnd(self: *Generator, allocator: std.mem.Allocator, proposal: *co
     var round = try @import("glm5_dflash.zig").finishRound(self.timer.io, self.dflash.?, &self.dflash_ctx.?, glm5_state.modelOf(self.xfm).?, request, proposal, layerwise, round_budget, self.eos_token_ids);
     round.draft_ns = draft_ns;
     round.verify_ns = verify_ns;
-    if (!lookup and proposal.count > 1) self.dflash_calib.observeTree(&proposal.conf, &proposal.parents, proposal.count, round.rows[0..round.count]);
+    if (!lookup and proposal.count > 1) self.dflash_state.calib.observeTree(&proposal.conf, &proposal.parents, proposal.count, round.rows[0..round.count]);
     // Accepted share of the tree's depth: a fork can land one draft, a chain two.
     var depth: [16]u32 = @splat(0);
     var deepest: u32 = 0;
@@ -349,7 +349,7 @@ pub fn glmRoundEnd(self: *Generator, allocator: std.mem.Allocator, proposal: *co
     }
     if (deepest > 0 and !lookup) {
         const rate: f32 = @as(f32, @floatFromInt(round.accepted_drafts)) / @as(f32, @floatFromInt(deepest));
-        self.native_draft_rate = 0.7 * self.native_draft_rate + 0.3 * rate;
+        self.native_dflash.draft_rate = 0.7 * self.native_dflash.draft_rate + 0.3 * rate;
     }
     var emitted = round.count;
     for (round.tokens[1..round.count], 1..) |token, i| {
@@ -366,19 +366,19 @@ pub fn glmRoundEnd(self: *Generator, allocator: std.mem.Allocator, proposal: *co
     self.ctx.cache.step = request.offset;
     self.next_token_id = round.pending orelse tokens[tokens.len - 1];
     if (round.verified_rows > 1) {
-        self.dflash_attempted += 1;
-        self.dflash_accepted_tokens += round.accepted_drafts;
-        self.dflash_round_width = @intCast(round.verified_rows - 1);
-        self.native_round.drafted += round.verified_rows - 1;
-        self.native_round.draft_ns += round.draft_ns;
-        self.native_round.verify_ns += round.verify_ns;
-        self.native_round.replay_ns += round.replay_ns;
-        self.native_round.commit_ns += round.commit_ns;
+        self.dflash_state.attempted += 1;
+        self.dflash_state.accepted_tokens += round.accepted_drafts;
+        self.dflash_state.round_width = @intCast(round.verified_rows - 1);
+        self.native_dflash.round.drafted += round.verified_rows - 1;
+        self.native_dflash.round.draft_ns += round.draft_ns;
+        self.native_dflash.round.verify_ns += round.verify_ns;
+        self.native_dflash.round.replay_ns += round.replay_ns;
+        self.native_dflash.round.commit_ns += round.commit_ns;
     } else if (!lookup) {
-        self.dflash_plain.ticks += 1;
-        self.dflash_plain.verify_ns += round.verify_ns;
-        self.dflash_plain.replay_ns += round.replay_ns;
-        self.dflash_plain.commit_ns += round.commit_ns;
+        self.native_dflash.plain.ticks += 1;
+        self.native_dflash.plain.verify_ns += round.verify_ns;
+        self.native_dflash.plain.replay_ns += round.replay_ns;
+        self.native_dflash.plain.commit_ns += round.commit_ns;
     }
     if (round.stopped) {
         self.done = true;
@@ -996,8 +996,7 @@ test "GLM thought point: the round that carries the closer is cut to a pool boun
 
 test "epoch-move suppression: GLM native_gate skips observePlain and observeRound when epoch_moved" {
     var g: Generator = undefined;
-    g.native_gate = .{ .serial_ms = 10.0 };
-    g.native_lookup = .{};
+    g.native_dflash = .{ .gate = .{ .serial_ms = 10.0 } };
     g.work_epoch = 1;
     g.epoch_moved = false;
     g.mtp_regime_clock = .{};
@@ -1008,31 +1007,31 @@ test "epoch-move suppression: GLM native_gate skips observePlain and observeRoun
 
     // Clean baseline round updates native_gate.
     observeGlmGate(&g, 15.0, 3, 4, false, 2);
-    try testing.expectEqual(@as(u32, 1), g.native_gate.window);
-    const ms_after_clean = g.native_gate.ms;
+    try testing.expectEqual(@as(u32, 1), g.native_dflash.gate.window);
+    const ms_after_clean = g.native_dflash.gate.ms;
 
     // Epoch move + 500 ms round must NOT update native_gate.
     g.enterEpoch(2);
     observeGlmGate(&g, 500.0, 3, 4, false, 2);
-    try testing.expectEqual(@as(u32, 1), g.native_gate.window);
-    try testing.expectEqual(ms_after_clean, g.native_gate.ms);
+    try testing.expectEqual(@as(u32, 1), g.native_dflash.gate.window);
+    try testing.expectEqual(ms_after_clean, g.native_dflash.gate.ms);
     try testing.expect(!g.epoch_moved);
 
     // Epoch move + 500 ms plain probe must NOT update native_gate.
-    g.native_gate.mode = .probe;
-    g.native_gate.probe_seen = 1;
-    g.native_gate.probe_sum = 0;
+    g.native_dflash.gate.mode = .probe;
+    g.native_dflash.gate.probe_seen = 1;
+    g.native_dflash.gate.probe_sum = 0;
     g.enterEpoch(3);
     observeGlmGate(&g, 500.0, 1, 1, false, 0);
-    try testing.expectEqual(@as(u32, 1), g.native_gate.probe_seen);
-    try testing.expectEqual(@as(f64, 0), g.native_gate.probe_sum);
+    try testing.expectEqual(@as(u32, 1), g.native_dflash.gate.probe_seen);
+    try testing.expectEqual(@as(f64, 0), g.native_dflash.gate.probe_sum);
     try testing.expect(!g.epoch_moved);
 
     // Clean plain step in epoch 3 resumes normally.
     g.enterEpoch(3);
     observeGlmGate(&g, 10.0, 1, 1, false, 0);
-    try testing.expectEqual(@as(u32, 2), g.native_gate.probe_seen);
-    try testing.expectEqual(@as(f64, 10.0), g.native_gate.probe_sum);
+    try testing.expectEqual(@as(u32, 2), g.native_dflash.gate.probe_seen);
+    try testing.expectEqual(@as(f64, 10.0), g.native_dflash.gate.probe_sum);
 }
 
 test "logNativeRoundStats tags the glm_round_ms line with req=N" {
@@ -1053,11 +1052,13 @@ test "logNativeRoundStats tags the glm_round_ms line with req=N" {
     xfm.arch = registry.ofModelType("glm5_next").?;
     var gen: Generator = undefined;
     gen.xfm = &xfm;
-    gen.dflash_attempted = 2;
-    gen.native_round = .{ .drafted = 0, .draft_ns = 2_000_000, .verify_ns = 4_000_000, .replay_ns = 1_000_000, .commit_ns = 500_000 };
-    gen.native_lookup = .{ .rounds = 2, .landed = 1 };
-    gen.dflash_plain = .{ .ticks = 1, .verify_ns = 1_000_000, .replay_ns = 0, .commit_ns = 0 };
-    gen.native_gate = .{ .serial_ms = 3.5 };
+    gen.dflash_state = .{ .attempted = 2 };
+    gen.native_dflash = .{
+        .round = .{ .drafted = 0, .draft_ns = 2_000_000, .verify_ns = 4_000_000, .replay_ns = 1_000_000, .commit_ns = 500_000 },
+        .lookup = .{ .rounds = 2, .landed = 1 },
+        .plain = .{ .ticks = 1, .verify_ns = 1_000_000, .replay_ns = 0, .commit_ns = 0 },
+        .gate = .{ .serial_ms = 3.5 },
+    };
     @import("../arch/spec_dispatch.zig").logNativeRoundStats(&gen, 42);
     log.closeFile();
 

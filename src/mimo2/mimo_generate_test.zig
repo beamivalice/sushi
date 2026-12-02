@@ -225,8 +225,8 @@ test "mimo MTP prompt-lookup rounds decode like serial ticks, a lookup first rou
     copy[20] = (copy[20] + 1) % @as(u32, @intCast(config.vocab_size));
     try idx.extend(&copy, Lines{});
     try idx.extend(&prompt, Lines{});
-    gen.mtp_lookup_idx = idx;
-    gen.mtp_lookup_gen = 0;
+    gen.mtp_lookup.idx = idx;
+    gen.mtp_lookup.gen = 0;
 
     var got: [want]u32 = undefined;
     var n: usize = 0;
@@ -234,7 +234,7 @@ test "mimo MTP prompt-lookup rounds decode like serial ticks, a lookup first rou
     while (n < want) {
         const r = (try mtp_round.nextMtp(&gen, a)) orelse break;
         defer a.free(r.tokens);
-        if (n == 0) first_round_lookup = gen.mtp_lookup_rounds == 1;
+        if (n == 0) first_round_lookup = gen.mtp_lookup.rounds == 1;
         for (r.tokens) |t| {
             if (n == want) break;
             got[n] = t;
