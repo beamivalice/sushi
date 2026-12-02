@@ -91,6 +91,15 @@ pub const Fs = struct {
         return self.vfs.readBytes(allocator, r) catch null;
     }
 
+    /// The whole safetensors byte image reconstructed from its tagged VFS blocks (or raw bytes),
+    /// or null when missing or longer than `limit`.
+    pub fn readSafetensorsAlloc(self: *const Fs, allocator: Allocator, path: []const u8, limit: usize) ?[]u8 {
+        const r = self.rel(path) orelse return null;
+        const st = self.vfs.stat(r) orelse return null;
+        if (st.is_dir or st.size > limit) return null;
+        return vt.regenerate(self.vfs, allocator, r) catch self.readAlloc(allocator, path, limit);
+    }
+
     /// Does the file begin with `want`?
     pub fn startsWith(self: *const Fs, path: []const u8, want: []const u8) bool {
         const bytes = self.vfs.readBytes(self.allocator, self.rel(path) orelse return false) catch return false;
