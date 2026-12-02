@@ -1,15 +1,16 @@
-//! DeepSeek-V4.1's drafter: DSpark rounds over the model's own state (`dsv41_dspark`). There is no head to step, so
-//! `arch/drafter.zig` answers every head operation with its default and the rounds run from `nextDrafterRound`.
+//! DeepSeek-V4.1's trunk-level drafter face behind Rank 1 `arch/drafter.zig`. Generator-level
+//! DSpark rounds live separately in `dsv41_dspark.zig` (`spec_rounds` in `dsv41/arch.zig`) so
+//! `arch/drafter.zig` stays strictly below `generate.zig`.
+const std = @import("std");
+const drafter_rows = @import("../drafter_rows.zig");
+const spec_kind = @import("../spec_kind.zig");
 const trunk_mod = @import("../trunk.zig");
-const spec_types = @import("../spec_types.zig");
+const dsv41_config = @import("dsv41_config.zig");
+const dsv41_state = @import("dsv41_state.zig");
 const Trunk = trunk_mod.Trunk;
 
-pub const kinds = [_]spec_types.Kind{.dspark};
-pub const head_kind: spec_types.Kind = .dspark;
-
-pub const rounds = @import("dsv41_dspark.zig");
-pub const nextDrafterRound = rounds.nextDrafterRound;
-pub const drafter_rounds = rounds;
+pub const kinds = [_]spec_kind.Kind{.dspark};
+pub const head_kind: spec_kind.Kind = .dspark;
 
 /// The DSpark stages and their windows live on the model's own state, so a request that drafts with them holds the
 /// model exclusively (`ownsModuleDecodeState`).
@@ -17,4 +18,23 @@ pub const Head = *Trunk;
 
 pub fn headOf(xfm: *Trunk, _: bool, _: ?*anyopaque) ?Head {
     return if (xfm.arch_state.dsv41.model != null and xfm.arch_state.dsv41.model.?.dspark != null) xfm else null;
+}
+
+pub const diag_env: [:0]const u8 = "SUSHI_DSV41_DSPARK_ROWS";
+pub const max_verify_rows: u8 = @intCast(dsv41_config.ring_slack);
+
+var diag_cache: ?drafter_rows.Diag = null;
+
+pub fn drafterDiag() drafter_rows.Diag {
+    if (diag_cache) |d| return d;
+    const d: drafter_rows.Diag = if (std.c.getenv(diag_env)) |r|
+        drafter_rows.parseDiag(std.mem.span(r), max_verify_rows)
+    else
+        .off;
+    diag_cache = d;
+    return d;
+}
+
+pub fn stageBlock(xfm: *const Trunk) u32 {
+    return if (dsv41_state.modelOf(xfm)) |m| m.cfg.dspark.block else drafter_rows.default_block;
 }

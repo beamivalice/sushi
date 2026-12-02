@@ -38,8 +38,9 @@ pub const sched = @import("hy4_sched.zig"); // slot:sched (S2b)
 pub const chat = @import("hy4_chat.zig"); // slot:chat (S2g)
 pub const prefix = @import("hy4_prefix.zig"); // slot:prefix (S2c)
 pub const bill = @import("hy4_ledger.zig"); // slot:bill (S2d)
-/// DFly2 drafts in the shared drafter rounds over the model's own state (`hy4_drafter`).
-pub const drafter = @import("hy4_drafter.zig"); // slot:drafter
+/// DFly2 trunk-level drafter metadata (`hy4_drafter_head`) and Generator-level rounds (`hy4_drafter`).
+pub const drafter = @import("hy4_drafter_head.zig"); // slot:drafter
+pub const spec_rounds = @import("hy4_drafter.zig");
 pub const media = @import("hy4_media.zig"); // slot:media (S2f)
 pub const load = @import("hy4_load.zig");
 pub const kld = @import("hy4_kld_capture.zig");

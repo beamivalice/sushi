@@ -7,9 +7,12 @@
 //! A built `@Union` cannot carry methods, so `Drafter` and `Cache` wrap the unions the registry yields.
 const std = @import("std");
 const dflash_policy = @import("../dflash_policy.zig");
+const drafter_rows = @import("../drafter_rows.zig");
 const mlx = @import("../mlx.zig");
+const model_mod = @import("../model.zig");
 const mtp_mod = @import("../mtp.zig");
 const registry = @import("registry.zig");
+const sampler = @import("../sampler.zig");
 const spec_kind = @import("../spec_kind.zig");
 const spec_types = @import("../spec_types.zig");
 const trunk = @import("../trunk.zig");
@@ -88,10 +91,15 @@ pub const Drafter = struct {
         };
     }
 
-    /// True when this head runs through the shared `drafter_round.Rounds` loop (`drafter_rounds`).
+    fn modUsesDrafterRounds(comptime Dmod: type) bool {
+        if (!@hasDecl(Dmod, "head_kind")) return false;
+        return Dmod.head_kind.blockDrafter() or (@hasDecl(Dmod, "uses_drafter_rounds") and Dmod.uses_drafter_rounds);
+    }
+
+    /// True when this head runs through the shared `drafter_round.Rounds` loop (`spec_rounds`).
     pub fn usesDrafterRounds(self: Drafter) bool {
         return switch (self.u) {
-            inline else => |_, t| @hasDecl(D(t), "drafter_rounds"),
+            inline else => |_, t| comptime modUsesDrafterRounds(D(t)),
         };
     }
 
@@ -106,11 +114,11 @@ pub const Drafter = struct {
         };
     }
 
-    /// The drafter kind of any arch that runs `drafter_rounds` (`.dspark`, `.dfly2`, or `.mtp`), or null.
+    /// The drafter kind of any arch that runs `drafter_round.Rounds` (`.dspark`, `.dfly2`, or `.mtp`), or null.
     pub fn roundKindOf(model: *trunk.Trunk) ?spec_types.Kind {
         return switch (registry.handleOf(model)) {
             inline else => |_, t| comptime blk: {
-                if (!@hasDecl(registry.Mod(t), "drafter") or !@hasDecl(registry.Mod(t).drafter, "drafter_rounds")) break :blk null;
+                if (!@hasDecl(registry.Mod(t), "drafter") or !modUsesDrafterRounds(registry.Mod(t).drafter)) break :blk null;
                 break :blk registry.Mod(t).drafter.head_kind;
             },
         };
@@ -131,11 +139,37 @@ pub const Drafter = struct {
         };
     }
 
-    /// Builds the next draft step of several requests' chains in one head forward (see `batchesHeadRows`).
-    pub fn buildBatchedChains(self: Drafter, gens: anytype, chains: anytype, from: u32, to: u32) !void {
+    /// One batched head-forward step for `caches.len` requests (`<= 32`), populating `outs[0..caches.len]`.
+    pub fn forwardBatchedStep(
+        self: Drafter,
+        target: *Trunk,
+        caches: []const *const Cache,
+        rows: []const spec_types.MtpBatchRowView,
+        step: u32,
+        to: u32,
+        want: mtp_mod.StepWant,
+        outs: []mtp_mod.StepOut,
+    ) !void {
         return switch (self.u) {
-            inline else => |_, t| if (comptime @hasDecl(D(t), "buildBatchedChains"))
-                D(t).buildBatchedChains(gens, chains, from, to)
+            inline else => |h, t| if (comptime @hasDecl(D(t), "forwardBatchedStep")) blk: {
+                var arch_caches: [32]*const D(t).Cache = undefined;
+                if (caches.len > arch_caches.len) return error.MtpBatchTooWide;
+                for (caches, arch_caches[0..caches.len]) |c, *dst| dst.* = &@field(c.u, @tagName(t));
+                break :blk D(t).forwardBatchedStep(h, target, arch_caches[0..caches.len], rows, step, to, want, outs);
+            } else error.DrafterHasNoBatchedRows,
+        };
+    }
+
+    /// Batched coarse-rerank greedy draft selection over row-stacked `stacked_x`.
+    pub fn draftSelectBatched(
+        self: Drafter,
+        target: *Trunk,
+        stacked_x: mlx.mlx_array,
+        suppress_mask: ?mlx.mlx_array,
+    ) !mlx.mlx_array {
+        return switch (self.u) {
+            inline else => |h, t| if (comptime @hasDecl(D(t), "draftSelectBatched"))
+                D(t).draftSelectBatched(h, target, stacked_x, suppress_mask)
             else
                 error.DrafterHasNoBatchedRows,
         };
@@ -354,26 +388,42 @@ pub fn supportsDflash(model: *Trunk) bool {
     };
 }
 
+/// The block a drafter-round policy assumes before a model says its own.
+pub const default_block: u32 = drafter_rows.default_block;
+
+/// The diagnostic switch the loaded model's block drafter reads, or `.off` when the arch has none.
+pub fn drafterDiag(xfm: *const Trunk) drafter_rows.Diag {
+    return switch (xfm.arch) {
+        inline else => |t| if (comptime @hasDecl(registry.Mod(t).drafter, "drafterDiag"))
+            registry.Mod(t).drafter.drafterDiag()
+        else
+            .off,
+    };
+}
+
+/// Drafts one stage block holds on the loaded model, or `default_block` for an arch without block rounds.
+pub fn stageBlock(xfm: *const Trunk) u32 {
+    return switch (xfm.arch) {
+        inline else => |t| if (comptime @hasDecl(registry.Mod(t).drafter, "stageBlock"))
+            registry.Mod(t).drafter.stageBlock(xfm)
+        else
+            default_block,
+    };
+}
+
 /// Whether the loaded arch runs DFlash2 rounds on its own model for this request's sampling; false for an arch with none.
-pub fn nativeDflashEligible(xfm: *const Trunk, sampling: anytype) bool {
+pub fn nativeDflashEligible(xfm: *const Trunk, sampling: sampler.SamplingParams) bool {
     switch (xfm.arch) {
         inline else => |t| return if (comptime @hasDecl(registry.Mod(t).drafter, "nativeEligible")) registry.Mod(t).drafter.nativeEligible(xfm, sampling) else false,
     }
 }
 
 /// Takes the native verifier's capacity right after prefill, inside the request's admission bill.
-pub fn reserveNativeDflash(config: anytype, ctx: trunk.ForwardCtx, assistant: anytype, max_tokens: u32, s: mlx.mlx_stream) !void {
+pub fn reserveNativeDflash(config: *const model_mod.ModelConfig, ctx: trunk.ForwardCtx, assistant_cache: *const KVCache, max_tokens: u32, s: mlx.mlx_stream) !void {
     inline for (comptime std.meta.fieldNames(registry.Tag)) |name| {
-        if (comptime @hasDecl(drafterOf(name), "reserveNative")) return drafterOf(name).reserveNative(config, ctx, assistant, max_tokens, s);
+        if (comptime @hasDecl(drafterOf(name), "reserveNative")) return drafterOf(name).reserveNative(config, ctx, assistant_cache, max_tokens, s);
     }
     return error.NoNativeDflash;
-}
-
-/// The `[spec-stats]` line of the native DFlash2 round the arch runs.
-pub fn logNativeRoundStats(gen: anytype, req: u64) void {
-    inline for (comptime std.meta.fieldNames(registry.Tag)) |name| {
-        if (comptime @hasDecl(drafterOf(name), "logRoundStats")) return drafterOf(name).logRoundStats(gen, req);
-    }
 }
 
 /// The folders the built archs' packs ship a drafter in beside the model files (`shipped_subdir` of a drafter module).
@@ -435,14 +485,12 @@ test "an arch has a head prong exactly when its drafter runs from a head" {
     try std.testing.expectEqual(heads, head_names.len);
 }
 
-test "every registered arch publishes a drafter, and only an arch listing dflash2 names a DFlash2 round" {
-    inline for (comptime std.meta.fieldNames(registry.Tag)) |name| {
-        const M = drafterOf(name);
-        const dflash = comptime blk: {
-            for (M.kinds) |k| if (k == .dflash2) break :blk true;
-            break :blk false;
-        };
-        try std.testing.expectEqual(dflash, @hasDecl(M, "nextDflash"));
+test "stageBlock returns default_block for archs without block rounds" {
+    var t: Trunk = undefined;
+    if (registry.ofModelType("qwen4_exp")) |tag| {
+        t.arch = tag;
+        try std.testing.expectEqual(default_block, stageBlock(&t));
+        try std.testing.expectEqual(drafter_rows.Diag.off, drafterDiag(&t));
     }
 }
 

@@ -4,8 +4,9 @@
 //! ends, so the decode loop pays nothing. One `process` for the server; counting does not need `--metrics`.
 
 const std = @import("std");
+const spec_kind = @import("spec_kind.zig");
 
-/// What drafted for a request: DeepSeek's DSpark, Hy4-Flash's DFly2, the MTP heads (Qwen, MiMo), or DFlash2 (GLM).
+/// What drafted for a request: block drafters (`dspark`, `dfly2`), MTP heads (`mtp`), or legacy DFlash2 (`dflash`).
 pub const Mode = enum {
     none,
     dspark,
@@ -16,6 +17,26 @@ pub const Mode = enum {
     /// A block drafter's mode (DSpark, DFly2): its rounds keep the verifier rows they carried.
     pub fn block(m: Mode) bool {
         return m == .dspark or m == .dfly2;
+    }
+
+    /// Maps a drafter `spec_kind.Kind` 1:1 to its telemetry/Prometheus mode label.
+    pub fn fromKind(k: spec_kind.Kind) Mode {
+        return switch (k) {
+            .mtp => .mtp,
+            .dspark => .dspark,
+            .dfly2 => .dfly2,
+            .dflash2 => .dflash,
+        };
+    }
+
+    /// The speculation paradigm this telemetry mode belongs to.
+    pub fn paradigm(m: Mode) spec_kind.SpecParadigm {
+        return switch (m) {
+            .none => .none,
+            .mtp => .autoregressive_mtp,
+            .dspark, .dfly2 => .parallel_block,
+            .dflash => .legacy_dflash,
+        };
     }
 };
 const exported = @typeInfo(Mode).@"enum".field_names[1..];
@@ -232,4 +253,16 @@ test "proposed: the counted drafts when there are any, else the rounds at their 
 test "Totals: acceptance is accepted over drafted, and zero with nothing drafted" {
     try testing.expectEqual(@as(f64, 0.75), (Totals{ .rounds = 2, .drafted = 8, .accepted = 6 }).acceptance());
     try testing.expectEqual(@as(f64, 0), (Totals{ .rounds = 2 }).acceptance());
+}
+
+test "Mode maps 1:1 with spec_kind.Kind and SpecParadigm" {
+    try testing.expectEqual(Mode.mtp, Mode.fromKind(.mtp));
+    try testing.expectEqual(Mode.dspark, Mode.fromKind(.dspark));
+    try testing.expectEqual(Mode.dfly2, Mode.fromKind(.dfly2));
+    try testing.expectEqual(Mode.dflash, Mode.fromKind(.dflash2));
+    try testing.expectEqual(spec_kind.SpecParadigm.none, Mode.none.paradigm());
+    try testing.expectEqual(spec_kind.SpecParadigm.autoregressive_mtp, Mode.mtp.paradigm());
+    try testing.expectEqual(spec_kind.SpecParadigm.parallel_block, Mode.dspark.paradigm());
+    try testing.expectEqual(spec_kind.SpecParadigm.parallel_block, Mode.dfly2.paradigm());
+    try testing.expectEqual(spec_kind.SpecParadigm.legacy_dflash, Mode.dflash.paradigm());
 }

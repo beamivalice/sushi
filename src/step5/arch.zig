@@ -39,7 +39,8 @@ pub const packs = struct { // slot:packs
 };
 
 pub const flags = @import("step5_flags.zig");
-pub const drafter = @import("step5_drafter.zig");
+pub const drafter = @import("step5_drafter_head.zig");
+pub const spec_rounds = @import("step5_drafter.zig");
 pub const sched = @import("step5_sched.zig");
 pub const chat = @import("step5_chat.zig");
 pub const prefix = @import("step5_prefix.zig");

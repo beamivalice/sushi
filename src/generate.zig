@@ -29,7 +29,6 @@ const captureSsmCheckpoint = trunk.captureSsmCheckpoint;
 const dflash_mod = @import("dflash.zig");
 const dflash_policy = @import("dflash_policy.zig");
 const drafter_rows = @import("drafter_rows.zig");
-const arch_drafter_rounds = @import("arch/drafter_rounds.zig");
 const prefix_arch = @import("arch/prefix.zig");
 const DflashModel = dflash_mod.DflashModel;
 const KVCache = trunk.KVCache;
@@ -38,9 +37,10 @@ const prefill_plan = @import("prefill_plan.zig");
 const mtp_plan = @import("mtp_plan.zig");
 const degenerate = @import("degenerate.zig");
 const drafter = @import("arch/drafter.zig");
+const spec_commit = @import("spec_commit.zig");
+const spec_kind = @import("spec_kind.zig");
 const spec_types = @import("spec_types.zig");
 const arch_cooler = @import("arch/cooler.zig");
-const registry = @import("arch/registry.zig");
 const Constraint = decode_constraints.Constraint;
 const forcedBoundaryCanContinue = decode_constraints.forcedBoundaryCanContinue;
 const Pending = spec_types.Pending;
@@ -696,18 +696,23 @@ pub const Generator = struct {
         };
     }
 
+    /// Runtime speculation paradigm armed on this Generator (keeps autoregressive MTP,
+    /// parallel block drafters, and legacy 1.x DFlash2 strictly split).
+    pub fn specParadigm(self: *const Generator) spec_kind.SpecParadigm {
+        if (self.dflash != null) return .legacy_dflash;
+        if (self.drafter_on) return .parallel_block;
+        if (self.mtp != null) return .autoregressive_mtp;
+        return .none;
+    }
+
     pub const SpecMode = spec_stats.Mode;
 
     /// The mode `logSpecStats` reports: the first that drafted.
     pub fn specMode(self: *const Generator) SpecMode {
         if (self.drafter_on and (self.drafter_stats.rounds > 0 or self.drafter_stats.group_plain > 0 or self.drafter_stats.group_refused_drafts > 0)) {
             const kind = drafter.Drafter.roundKindOf(self.xfm) orelse @panic("drafter rounds ran on an arch with no drafter_rounds");
-            return switch (kind) {
-                .dspark => .dspark,
-                .dfly2 => .dfly2,
-                .mtp => .mtp,
-                .dflash2 => @panic("drafter rounds ran under a dflash2 drafter"),
-            };
+            if (kind == .dflash2) @panic("drafter rounds ran under a dflash2 drafter");
+            return spec_stats.Mode.fromKind(kind);
         }
         if (self.mtp != null and (self.mtp_attempted > 0 or self.mtp_lookup_rounds > 0)) return .mtp;
         if (self.dflash != null and self.dflash_attempted > 0) return .dflash;
@@ -885,7 +890,6 @@ pub const Generator = struct {
                     req,
                 },
             );
-            if (self.native_dflash) drafter.logNativeRoundStats(self, req);
             return;
         }
     }
@@ -1765,18 +1769,101 @@ pub const Generator = struct {
         accepted_tokens: u32,
     };
 
-    pub const drafterEmitPending = arch_drafter_rounds.drafterEmitPending;
-    pub const drafterResumeAfterForced = arch_drafter_rounds.drafterResumeAfterForced;
-    pub const nextDrafterRound = arch_drafter_rounds.nextDrafterRound;
+    /// Decision for a pending grammar-constrained token before committing it.
+    pub const DrafterPending = union(enum) { commit, stop, forced: u32 };
 
-    /// One DFlash2 round, answered by the loaded arch's drafter.
-    pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
-        return switch (registry.handleOf(self.xfm)) {
-            inline else => |_, t| if (comptime @hasDecl(registry.Mod(t).drafter, "nextDflash"))
-                registry.Mod(t).drafter.nextDflash(self, allocator)
-            else
-                error.DrafterUnsupported,
+    /// Prompt + committed-output n-gram lookup index, lazily initialized and caught up to `generated_ids`.
+    pub fn ensureLookupIndex(self: *Generator, allocator: std.mem.Allocator) !*mtp_lookup.Index {
+        return spec_commit.ensureLookupIndex(
+            &self.mtp_lookup_idx,
+            &self.mtp_lookup_gen,
+            self.tok,
+            self.prompt_ids_owned,
+            self.generated_ids.items,
+            allocator,
+        );
+    }
+
+    /// Wall time since the previous speculative round ended, or `round_ms` on the first round / epoch move.
+    pub fn regimeWallMs(self: *Generator, round_ms: f32) f32 {
+        return spec_commit.mtpRegimeWallMs(&self.mtp_regime_clock, self.timer.read(), self.work_epoch, round_ms);
+    }
+
+    /// Feeds the model's shared `round_cost.Table` with width/shape transition tracking.
+    pub fn observeSpecRound(self: *Generator, width: u32, wall_ms: f32, tokens: f32, observe: bool, shape_changed: bool) void {
+        spec_commit.specObserveRound(
+            &self.xfm.spec.round_cost,
+            &self.spec_round_prev_width,
+            &self.spec_round_prev_width2,
+            self.mtpKvLen(),
+            self.spec_cost_solo,
+            width,
+            wall_ms,
+            tokens,
+            observe,
+            shape_changed,
+        );
+    }
+
+    /// Evaluates pending constrained `next_token_id` before committing: EOS stops (or forces a reasoning
+    /// boundary inside reasoning), as do three consecutive pad tokens.
+    pub fn drafterJudgePending(self: *Generator, allocator: std.mem.Allocator, c: *Constraint) !DrafterPending {
+        const t = self.next_token_id;
+        return switch (spec_commit.judgeConstraintPending(t, self.eos_token_ids, &self.consecutive_pad, c)) {
+            .commit => .commit,
+            .stop => {
+                self.drafter_pending = false;
+                self.endTurnOn(t);
+                return .stop;
+            },
+            .force_boundary => {
+                self.drafter_pending = false;
+                const eos = isEosId(t, self.eos_token_ids);
+                return switch (try self.forceConstraintTransition(allocator)) {
+                    .committed => |forced| {
+                        log.info("[grammar] reasoning boundary forced after {s}\n", .{if (eos) "premature EOS" else "terminal padding"});
+                        return .{ .forced = forced };
+                    },
+                    .activated => unreachable,
+                    .refused => {
+                        self.endTurnOn(t);
+                        return .stop;
+                    },
+                };
+            },
         };
+    }
+
+    /// Advances the row-grammar constraint on committed `token` at `index`.
+    pub fn drafterObserve(self: *Generator, c: *Constraint, index: usize, token: u32) !void {
+        try spec_commit.advanceConstraintToken(c, self.eos_token_ids, index, token, &self.loop_guard_start);
+    }
+
+    /// Serial decode taking over from a constrained block-drafter round: emit the pending token, then
+    /// forward it to seed `pending.logits` for the next constrained sample.
+    pub fn drafterEmitPending(self: *Generator, allocator: std.mem.Allocator) !?u32 {
+        const c = self.sampling.constraint.?;
+        if (self.checkBudgetStop()) return null;
+        switch (try self.drafterJudgePending(allocator, c)) {
+            .stop => return null,
+            .forced => |t| return t,
+            .commit => {},
+        }
+        self.drafter_pending = false;
+        const token = self.next_token_id;
+        try self.drafterObserve(c, self.generated_ids.items.len, token);
+        self.advanceStep(1);
+        try self.generated_ids.append(allocator, token);
+        if (self.step >= self.max_tokens) {
+            self.done = true;
+            self.finish_reason = "length";
+            return token;
+        }
+        const tok_i32: i32 = @intCast(token);
+        const tok_input = try mlx.newData(&tok_i32, &[_]c_int{ 1, 1 }, .int32);
+        defer _ = mlx.mlx_array_free(tok_input);
+        self.pending = .{ .logits = try self.xfm.forwardWith(&self.ctx, tok_input) };
+        return token;
     }
 
     /// Serial decoding for the rest of the request: nothing resumes the drafter, so its window goes now.

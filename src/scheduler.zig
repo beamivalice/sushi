@@ -44,8 +44,7 @@ const trunk = @import("trunk.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const generate_mod = @import("generate.zig");
 const decode_constraints = @import("text/decode_constraints.zig");
-const mtp_policy = @import("mtp_policy.zig");
-const mtp_round = @import("mtp_round.zig");
+const spec_dispatch = @import("arch/spec_dispatch.zig");
 const prefill_job = @import("prefill_job.zig");
 const model_mod = @import("model.zig");
 const model_parse = @import("model_parse.zig");
@@ -108,6 +107,11 @@ pub const PrefillProgress = slot_mod.PrefillProgress;
 pub const CancelReason = slot_mod.CancelReason;
 pub const CheckpointPlan = services_mod.CheckpointPlan;
 pub const Services = services_mod.Services;
+
+const default_spec_hooks: services_mod.SpecHooks = .{
+    .resume_after_forced = spec_dispatch.resumeAfterForced,
+    .observe_plain_tick = spec_dispatch.observePlainTick,
+};
 
 const SlotTestCtx = struct {
     var cache: KVCache = .{ .entries = &.{}, .step = 0, .allocator = std.heap.page_allocator, .config = .dense };
@@ -789,7 +793,7 @@ pub const Scheduler = struct {
             .load_error_name = null,
             .prechecked = false,
             .startup_pin = null,
-            .services = params.services,
+            .services = params.services.withDefaults(.{ .spec = default_spec_hooks }),
             .end_turn_for_test = null,
             .cancel_after_chunks_for_test = null,
         };
@@ -1812,7 +1816,7 @@ pub const Scheduler = struct {
 
 
     /// Does this slot's next decode tick actually run the regular (non-speculative)
-    /// path? The slot's `enable_*` flags carry the REQUEST's wish; `specTickMode` is
+    /// path? The slot's `enable_*` flags carry the REQUEST's wish; `specParadigm` is
     /// the authoritative dispatch answer, and a generator can also have turned spec
     /// off at runtime. Same class as "a guard that shapes INIT options does not bind DISPATCH".
     fn slotTicksRegular(slot: *const Slot) bool {
@@ -1820,18 +1824,19 @@ pub const Scheduler = struct {
         const gen = if (slot.legacy_gen) |*g| g else return !(slot.enable_drafter or slot.enable_mtp);
         // A runtime-disabled generator is already ticking regular, so batching it
         // dispatches what it was going to dispatch anyway.
-        return gen.spec_disabled_runtime or sched_policy.specTickMode(
+        return gen.spec_disabled_runtime or sched_policy.specParadigm(
             slot.enable_mtp,
-            gen.mtp != null or gen.drafter_on,
+            gen.mtp != null,
+            gen.drafter_on,
             slot.enable_drafter,
             gen.dflash != null,
-        ) == .regular;
+        ) == .none;
     }
 
     /// Does this slot owe a module-head release? One single-slot tick lands it.
     fn slotReleasePending(slot: *const Slot) bool {
         const gen = if (slot.legacy_gen) |*g| g else return false;
-        return mtp_policy.mtpReleasePending(gen);
+        return spec_dispatch.releasePending(gen);
     }
 
     /// Active-tick gate. Decides whether a slot is eligible for the batched
@@ -1933,7 +1938,7 @@ pub const Scheduler = struct {
             .load_error_name = null,
             .prechecked = false,
             .startup_pin = null,
-            .services = .{},
+            .services = .{ .spec = default_spec_hooks },
             .end_turn_for_test = null,
             .cancel_after_chunks_for_test = null,
         };
@@ -3443,7 +3448,7 @@ fn runSideTick(sch: *Scheduler, all: []*Slot, own: bool) anyerror!void {
             if (sched_policy.crowdFits(j - i, mtp_tick.mtpCrowdThresholdFor(mtp_buf[i]), batchable_n) and !mtp_tick.anyPenalised(mtp_buf[i..j])) {
                 for (mtp_buf[i..j]) |slot| {
                     const gen = &slot.legacy_gen.?;
-                    mtp_round.mtpDetachHead(gen, slot.allocator, true) catch |e| {
+                    spec_dispatch.detachForPlainBatch(gen, slot.allocator, true) catch |e| {
                         slot.markError(mlx.settledErrorName(e));
                         continue;
                     };
@@ -3574,7 +3579,7 @@ pub const loopRecoveryAction = token_sink.loopRecoveryAction;
 /// The repetition-loop and thinking-budget guard every decode tick runs first. True = the slot is finished or spent.
 pub fn loopGuardTick(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
     var target = slot.sinkTarget();
-    switch (try token_sink.runLoopGuards(&target, gen, sch.in_hosted_tick, sch.services.thinking)) {
+    switch (try token_sink.runLoopGuards(&target, gen, sch.in_hosted_tick, sch.services.thinking, sch.services.spec)) {
         .proceed => return false,
         .spent => return true,
         .finish => |d| {
@@ -3584,32 +3589,16 @@ pub fn loopGuardTick(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
     }
 }
 
-fn thinkBoundFired(gen: *const Generator) bool {
-    if (gen.think_closed_by_loop) return true;
-    const tb = gen.sampling.think_bound orelse return false;
-    return tb.fired;
-}
-
 /// A fired bound decodes plain unless an MTP head or a block drafter resumed behind it (DFlash2 still decodes plain).
-pub fn thinkBoundForcesPlain(gen: *const Generator) bool {
-    return thinkBoundFired(gen) and (gen.spec_disable_reason == .think_bound or (gen.mtp == null and !gen.drafter_on));
-}
+pub const thinkBoundForcesPlain = spec_dispatch.thinkBoundForcesPlain;
 
 /// Drafts a thinking bound lets the slot's next MTP round carry, so it accepts no further than serial decode
 /// closes the thought: null = unbounded, 0 = the room's last token runs plain. `observe` first.
-pub fn thinkBoundDraftLimit(gen: *const Generator) ?u32 {
-    const room = (gen.sampling.think_bound orelse return null).room() orelse return null;
-    return mtp_plan.mtpDraftCapForRoom(room) orelse 0;
-}
+pub const thinkBoundDraftLimit = spec_dispatch.thinkBoundDraftLimit;
 
 /// A solo or grouped MTP round keeps the tighter of its own cap and the thought room, or runs the
 /// last room token serial.
-pub fn capMtpRoundToThinkBound(gen: *Generator) void {
-    const limit = thinkBoundDraftLimit(gen) orelse return;
-    if (limit == 0) {
-        gen.mtp_serial_left = 1;
-    } else gen.mtp_group_cap = if (gen.mtp_group_cap > 0) @min(gen.mtp_group_cap, limit) else limit;
-}
+pub const capMtpRoundToThinkBound = spec_dispatch.capMtpRoundToThinkBound;
 
 /// Drive one Generator step (regular / DFlash / MTP) and push emitted
 /// tokens into the slot's output ring. Mirrors the existing
@@ -3656,33 +3645,20 @@ fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot, guards: Guards) !void 
     if (slot.model.handle) |h| try arch_state.releaseGroup(arch_handle.trunk(h), &slot.ctx);
 
     // NOTE: no `!gen.spec_disabled_runtime` short-circuit here — the
-    // generators handle the disabled fallback internally.
-    const tick_mode: sched_policy.SpecTickMode = if ((Planner.enabled() and slot.plannerForcePlain()) or thinkBoundForcesPlain(gen)) .regular else sched_policy.specTickMode(
+    // paradigm runners handle the disabled fallback internally.
+    const paradigm = spec_dispatch.tickParadigm(
         slot.enable_mtp,
-        gen.mtp != null or gen.drafter_on,
         slot.enable_drafter,
-        gen.dflash != null,
+        gen,
+        Planner.enabled() and slot.plannerForcePlain(),
     );
-    if (tick_mode == .mtp and gen.drafter_on) {
-        const result = try gen.nextDrafterRound(slot.allocator);
+    if (paradigm != .none) {
+        const result = try spec_dispatch.soloStep(paradigm, gen, slot.allocator);
         defer if (result) |r| slot.allocator.free(r.tokens);
         publishSpeculativeResult(sch, slot, gen, result);
-        if (result) |r| sched.afterSpecBlock(slot, gen, r.tokens);
-        return;
-    }
-    if (tick_mode == .mtp) {
-        gen.mtp_group_cap = 0;
-        capMtpRoundToThinkBound(gen);
-        const result = try mtp_round.nextMtp(gen, slot.allocator);
-        defer if (result) |r| slot.allocator.free(r.tokens);
-        publishSpeculativeResult(sch, slot, gen, result);
-        return;
-    }
-
-    if (tick_mode == .dflash) {
-        const result = try gen.nextDflash(slot.allocator);
-        defer if (result) |r| slot.allocator.free(r.tokens);
-        publishSpeculativeResult(sch, slot, gen, result);
+        if (paradigm == .parallel_block) {
+            if (result) |r| sched.afterSpecBlock(slot, gen, r.tokens);
+        }
         return;
     }
 
@@ -3693,7 +3669,7 @@ fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot, guards: Guards) !void 
     const tok_opt = try gen.next(slot.allocator);
     const next_ns: u64 = if (tick_on) tick_sw.read() else 0;
     var target = slot.sinkTarget();
-    _ = applyEmitOutcome(sch, slot, token_sink.emitSerialToken(&target, gen, tok_opt, Planner.enabled() and slot.plannerForcePlain()));
+    _ = applyEmitOutcome(sch, slot, token_sink.emitSerialToken(&target, gen, tok_opt, Planner.enabled() and slot.plannerForcePlain(), sch.services.spec));
     if (tok_opt != null and tick_on) {
         const rest_ns = tick_sw.read() - next_ns;
         log.info("[tick-ubench] sched next={d:.3} ms rest={d:.3} ms\n", .{
@@ -3859,7 +3835,6 @@ fn batchedTickAction(cancelled: bool) BatchedTickAction {
 /// token we just committed to cache via the forward), and load the new
 /// sampled id back into next_token_id.
 const Planner = @import("mtp_group_planner.zig");
-const mtp_plan = @import("mtp_plan.zig");
 const sampler = @import("sampler.zig");
 
 /// One joined tick of `active`. A group the filter leaves narrower than its arch's joined width ticks its one
@@ -4154,8 +4129,8 @@ const testing = std.testing;
 pub const expectError = @import("test_expect.zig").expectError;
 
 test "a live MTP slot never ticks regular, an unarmed one always does" {
-    try testing.expectEqual(sched_policy.SpecTickMode.mtp, sched_policy.specTickMode(true, true, false, false));
-    try testing.expectEqual(sched_policy.SpecTickMode.regular, sched_policy.specTickMode(true, false, false, false));
+    try testing.expectEqual(sched_policy.SpecParadigm.autoregressive_mtp, sched_policy.specParadigm(true, true, false, false, false));
+    try testing.expectEqual(sched_policy.SpecParadigm.none, sched_policy.specParadigm(true, false, false, false, false));
 }
 
 test "a saved SSD-cache setting makes the re-arm check due at once, a declined tier otherwise waits its minute" {
@@ -4307,19 +4282,6 @@ test "a cancel mid batched tick keeps generated_ids level with the KV rows" {
         if (cancelled) try testing.expect(!act.publish);
     }
     try testing.expectEqual(kv_rows, prompt_len + ids);
-}
-
-test "retained position: a padded row can never take the full-accept arm" {
-    // Unpadded full accept commits 1+m and keeps the trunk state the forward left.
-    try testing.expect(mtp_round.mtpFullAccept(2, 2, 3));
-    try testing.expectEqual(@as(u32, 3), mtp_round.mtpRetained(2));
-    // Same accept count, row padded to a neighbour's width: rollback arm.
-    try testing.expect(!mtp_round.mtpFullAccept(2, 2, 5));
-    try testing.expectEqual(@as(u32, 3), mtp_round.mtpRetained(2));
-    // Partial and zero accepts are rollback at any width.
-    try testing.expect(!mtp_round.mtpFullAccept(1, 2, 3));
-    try testing.expect(!mtp_round.mtpFullAccept(0, 2, 3));
-    try testing.expectEqual(@as(u32, 1), mtp_round.mtpRetained(0));
 }
 
 test "single MTP slot reaches the round entry through runDecodeTick, and its refusal fails that slot alone" {

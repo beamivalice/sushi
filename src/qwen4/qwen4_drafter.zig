@@ -29,7 +29,6 @@ pub const dflash_cost_ladder: dflash_policy.CostLadder = .{
 
 /// Chains of several requests build in one head forward.
 pub const batches_head_rows = true;
-pub const nextDflash = @import("../dflash_round.zig").nextDflash;
 
 /// The head and its history live on the Trunk (`qwen4_mtp`, module-owned, so single-flight); row r of the
 /// history is (pre-mixer stream at position r, token r+1), query position r+1.
@@ -40,7 +39,27 @@ pub fn headOf(xfm: *Trunk, mtp_enabled: bool, _: ?*anyopaque) ?Head {
     return if (mtp_enabled and xfm.arch_state.qwen4.mtp != null) xfm else null;
 }
 
-pub const buildBatchedChains = @import("qwen4_mtp_batch.zig").build;
+const qwen4_mtp_batch = @import("qwen4_mtp_batch.zig");
+
+pub fn forwardBatchedStep(
+    _: Head,
+    target: *Trunk,
+    caches: []const *const Cache,
+    rows: []const spec_types.MtpBatchRowView,
+    step_idx: u32,
+    to: u32,
+    want: mtp_mod.StepWant,
+    outs: []mtp_mod.StepOut,
+) !void {
+    var states: [32]*qwen4_mtp.Qwen4MtpState = undefined;
+    if (caches.len > states.len) return error.MtpBatchTooWide;
+    for (caches, states[0..caches.len]) |c, *dst| dst.* = c.batchState();
+    return qwen4_mtp_batch.forwardStep(target, states[0..caches.len], rows, step_idx, to, want, outs);
+}
+
+pub fn draftSelectBatched(_: Head, target: *Trunk, stacked_x: mlx.mlx_array, suppress_mask: ?mlx.mlx_array) !mlx.mlx_array {
+    return qwen4_mtp.qwen4DraftSelectBatched(target, stacked_x, suppress_mask);
+}
 
 /// The in-checkpoint head plus this request's own half of it.
 pub const Cache = struct {

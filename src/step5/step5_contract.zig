@@ -124,7 +124,7 @@ fn specRounds(
     gen.drafter_diag = diag;
     var got: std.ArrayList(u32) = .empty;
     errdefer got.deinit(a);
-    while (try gen.nextDrafterRound(a)) |r| {
+    while (try @import("step5_drafter.zig").nextDrafterRound(&gen, a)) |r| {
         defer a.free(r.tokens);
         try got.appendSlice(a, r.tokens);
     }

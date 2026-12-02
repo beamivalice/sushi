@@ -33,6 +33,7 @@ const effectiveSsmCheckpointStride = prefill_plan.effectiveSsmCheckpointStride;
 const reservedPrefillTokens = prefill_plan.reservedPrefillTokens;
 const walkChunkEnds = prefill_plan.walkChunkEnds;
 const generate = @import("../generate.zig");
+const spec_dispatch = @import("../arch/spec_dispatch.zig");
 const Generator = generate.Generator;
 const mtp_round = @import("../mtp_round.zig");
 const mtp_policy = @import("../mtp_policy.zig");
@@ -1838,7 +1839,7 @@ test "PrefillJob DFlash stepping, mid-prefill abort, and fault unwind (QWEN4_STQ
                 var gen = try prefill_job.initWithOptions(io, a, ld.xfm, &tok, prompt, 6, .{ .temperature = 0.0 }, &.{}, dfl_opts);
                 defer gen.deinit(a);
                 try testing.expectEqual(prompt.len, gen.dflash_ctx.?.absLen());
-                while (try gen.nextDflash(a)) |r| {
+                while (try spec_dispatch.nextDflash(&gen, a)) |r| {
                     defer a.free(r.tokens);
                     try whole.appendSlice(a, r.tokens);
                 }
@@ -1866,7 +1867,7 @@ test "PrefillJob DFlash stepping, mid-prefill abort, and fault unwind (QWEN4_STQ
                 try testing.expectEqual(prompt.len, gen.dflash_ctx.?.absLen());
                 var got: std.ArrayList(u32) = .empty;
                 defer got.deinit(a);
-                while (try gen.nextDflash(a)) |r| {
+                while (try spec_dispatch.nextDflash(&gen, a)) |r| {
                     defer a.free(r.tokens);
                     try got.appendSlice(a, r.tokens);
                 }

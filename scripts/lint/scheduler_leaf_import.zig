@@ -1,14 +1,16 @@
 //! Rule `scheduler-leaf-import`: any module under `src/scheduler/` must remain an acyclic leaf and
 //! never `@import` `src/scheduler.zig`, `src/server.zig`, scheduler-coupled sibling callers
 //! (`slot_outcome.zig`, `slot_admission.zig`, `static_bill.zig`, `vision_queue.zig`, `mtp_tick.zig`),
-//! arch-dispatch/state seams (`arch/{sched,arch_state,registry,prefix,serve,load,cooler}.zig`), or
-//! concrete architecture folders (`src/<arch>/...`), directly, via relative paths, or in tests.
+//! speculation round/policy/dispatch modules (`mtp_round.zig`, `mtp_policy.zig`, `drafter_round.zig`,
+//! `dflash_round.zig`, `arch/spec_dispatch.zig`), arch-dispatch/state seams
+//! (`arch/{sched,arch_state,registry,prefix,serve,load,cooler}.zig`), or concrete architecture
+//! folders (`src/<arch>/...`), directly, via relative paths, or in tests.
 const std = @import("std");
 const Ast = std.zig.Ast;
 const rule = @import("rule.zig");
 
 pub const name = "scheduler-leaf-import";
-pub const reason = "scheduler/ leaf modules remain acyclic and never @import scheduler.zig, server.zig, or architecture modules";
+pub const reason = "scheduler/ leaf modules remain acyclic and never @import scheduler.zig, server.zig, spec dispatch/rounds, or architecture modules";
 
 const forbidden_files = [_][]const u8{
     "src/scheduler.zig",
@@ -18,6 +20,11 @@ const forbidden_files = [_][]const u8{
     "src/static_bill.zig",
     "src/vision_queue.zig",
     "src/mtp_tick.zig",
+    "src/mtp_round.zig",
+    "src/mtp_policy.zig",
+    "src/drafter_round.zig",
+    "src/dflash_round.zig",
+    "src/arch/spec_dispatch.zig",
     "src/arch/sched.zig",
     "src/arch/arch_state.zig",
     "src/arch/registry.zig",

@@ -346,6 +346,14 @@ pub const MtpHistStash = struct {
     }
 };
 
+/// Per-row input passed through `arch/drafter.zig` for a batched autoregressive MTP head step
+/// (`forwardBatchedStep`), avoiding `anytype` and keeping Rank 1 free of `Generator`.
+pub const MtpBatchRowView = struct {
+    h_prev: mlx.mlx_array,
+    prev_tok: mlx.mlx_array,
+    hist_stash: *?MtpHistStash,
+};
+
 /// Round origin of the MTP head cache: with a pending stash the cache
 /// still holds the PREVIOUS round's draft tail (its step is stale), so
 /// the committed length is the stash origin plus the entries the stash

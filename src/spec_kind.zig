@@ -10,6 +10,16 @@ pub const SpecParadigm = enum {
     autoregressive_mtp,
     parallel_block,
     legacy_dflash,
+
+    /// Short path label used in `[short-gen]` diagnostics.
+    pub fn logPath(p: SpecParadigm) []const u8 {
+        return switch (p) {
+            .none => "serial",
+            .autoregressive_mtp => "mtp",
+            .parallel_block => "drafter",
+            .legacy_dflash => "dflash",
+        };
+    }
 };
 
 /// How an arch drafts, each its own drafter: `mtp` runs an autoregressive MTP head,
@@ -134,6 +144,11 @@ test "spec_kind: Kind maps cleanly to SpecParadigm, blockDrafter, and log label"
     try testing.expectEqualStrings("DSpark", Kind.dspark.label());
     try testing.expectEqualStrings("DFly2", Kind.dfly2.label());
     try testing.expectEqualStrings("DFlash2", Kind.dflash2.label());
+
+    try testing.expectEqualStrings("serial", SpecParadigm.none.logPath());
+    try testing.expectEqualStrings("mtp", SpecParadigm.autoregressive_mtp.logPath());
+    try testing.expectEqualStrings("drafter", SpecParadigm.parallel_block.logPath());
+    try testing.expectEqualStrings("dflash", SpecParadigm.legacy_dflash.logPath());
 }
 
 test "spec_kind: MtpCostSurface.generic carries default costs and uncalibrated flag" {

@@ -14,7 +14,6 @@ const KVCache = trunk_mod.KVCache;
 
 pub const kinds = [_]spec_types.Kind{ .mtp, .dflash2 };
 pub const head_kind: spec_types.Kind = .mtp;
-pub const nextDflash = @import("../dflash_round.zig").nextDflash;
 
 /// The trained heads; per-request rows live in `mimo_mtp.State`.
 pub const Head = *mimo_mtp.Head;

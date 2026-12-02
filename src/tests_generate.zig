@@ -41,6 +41,7 @@ test {
     _ = @import("scheduler/token_sink.zig");
     _ = @import("slot_admission.zig");
     _ = @import("slot_outcome.zig");
+    _ = @import("spec_commit.zig");
     _ = @import("spec_types.zig");
     _ = @import("ssm_cache.zig");
     _ = @import("trunk_helpers_test.zig");

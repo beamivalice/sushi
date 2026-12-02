@@ -18,6 +18,7 @@ const prefill_job = @import("../prefill_job.zig");
 const Tokenizer = @import("../text/tokenizer.zig").Tokenizer;
 const arch_handle = @import("../arch/handle.zig");
 const arch_sched = @import("../arch/sched.zig");
+const spec_dispatch = @import("../arch/spec_dispatch.zig");
 
 const io = std.Io.Threaded.global_single_threaded.io();
 
@@ -56,7 +57,7 @@ fn generated(ld: *contract.Load, prompt: []const u32, n: u32, sampling: sampler.
     var gen = try prefill_job.initWithOptions(io, a, ld.xfm, &tok, prompt, n, sampling, &.{}, opts);
     defer gen.deinit(a);
     if (opts.drafter_enabled) {
-        while (try gen.nextDrafterRound(a)) |r| {
+        while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
             defer a.free(r.tokens);
             try out.tokens.appendSlice(a, r.tokens);
         }

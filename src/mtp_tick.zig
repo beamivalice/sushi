@@ -35,7 +35,7 @@ const decode_constraints = @import("text/decode_constraints.zig");
 const LoopAction = scheduler_mod.LoopAction;
 const Scheduler = scheduler_mod.Scheduler;
 const Slot = scheduler_mod.Slot;
-const SpecTickMode = sched_policy.SpecTickMode;
+const SpecParadigm = sched_policy.SpecParadigm;
 const batchedTickRows = scheduler_mod.batchedTickRows;
 const capMtpRoundToThinkBound = scheduler_mod.capMtpRoundToThinkBound;
 const checkDispatchStop = scheduler_mod.checkDispatchStop;
@@ -46,7 +46,7 @@ const publishSpeculativeResult = scheduler_mod.publishSpeculativeResult;
 const runBatchedDecodeTick = scheduler_mod.runBatchedDecodeTick;
 const decodeTickRows = scheduler_mod.decodeTickRows;
 const runSingleDecodeTick = scheduler_mod.runSingleDecodeTick;
-const specTickMode = sched_policy.specTickMode;
+const specParadigm = sched_policy.specParadigm;
 const thinkBoundDraftLimit = scheduler_mod.thinkBoundDraftLimit;
 const thinkBoundForcesPlain = scheduler_mod.thinkBoundForcesPlain;
 
@@ -914,11 +914,13 @@ test "a fired thinking bound keeps an MTP slot speculating and the answer in MTP
     gen.sampling = .{ .think_bound = &tb };
     gen.think_closed_by_loop = false;
     gen.mtp = MtpHeadRef.of("qwen4", &t);
+    gen.drafter_on = false;
+    gen.dflash = null;
     // What commitThoughtClose leaves behind after a head resumed.
     gen.spec_disabled_runtime = false;
     gen.spec_disable_reason = .none;
     try testing.expect(!thinkBoundForcesPlain(&gen));
-    try testing.expectEqual(SpecTickMode.mtp, specTickMode(true, gen.mtp != null, false, false));
+    try testing.expectEqual(SpecParadigm.autoregressive_mtp, specParadigm(true, gen.mtp != null, gen.drafter_on, false, false));
     // A head that may not resume leaves `.think_bound`: plain, as before.
     gen.spec_disable_reason = .think_bound;
     try testing.expect(thinkBoundForcesPlain(&gen));

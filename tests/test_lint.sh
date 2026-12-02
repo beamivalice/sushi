@@ -2324,6 +2324,71 @@ printf '%s\n' 'const js = @import("json_schema.zig"); const jg = @import("json_g
 printf '%s\n' 'const js = @import("json_schema.zig"); const jg = @import("json_grammar.zig"); const tm = @import("token_mask.zig"); const rp = @import("../reasoning_protocol.zig"); const log = @import("../log.zig"); pub fn ok() void { _ = js; _ = jg; _ = tm; _ = rp; _ = log; }' > "$TMP/t/src/text/row_grammar.zig"
 expect_green "allowed strictly downward src/text/ DAG and host-tier imports stay green"
 
+# rule spec-layer-import + scheduler-leaf-import (arch/spec_dispatch) + generate-layer-import (spec_commit / cycle lock)
+tree
+mkdir -p "$TMP/t/src/scheduler" "$TMP/t/src/arch" "$TMP/t/src/dsv41" "$TMP/t/src/qwen4" "$TMP/t/src/glm5"
+printf '%s\n' 'const sd = @import("../arch/spec_dispatch.zig");' 'pub fn f() void { _ = sd; }' > "$TMP/t/src/scheduler/token_sink.zig"
+expect_red "scheduler leaf import of ../arch/spec_dispatch.zig" 'src/scheduler/token_sink.zig:1:12 \[scheduler-leaf-import\] -: forbidden leaf @import("../arch/spec_dispatch.zig")'
+
+tree
+mkdir -p "$TMP/t/src/arch"
+printf '%s\n' 'const sd = @import("arch/spec_dispatch.zig");' 'pub fn f() void { _ = sd; }' > "$TMP/t/src/generate.zig"
+expect_red "generate.zig cycle import of arch/spec_dispatch.zig (generate-layer-import)" 'src/generate.zig:1:12 \[generate-layer-import\] -: forbidden cycle @import("arch/spec_dispatch.zig")'
+expect_red "generate.zig cycle import of arch/spec_dispatch.zig (spec-layer-import)" 'src/generate.zig:1:12 \[spec-layer-import\] -: forbidden cycle @import("arch/spec_dispatch.zig")'
+
+tree
+mkdir -p "$TMP/t/src/arch"
+printf '%s\n' 'const reg = @import("arch/registry.zig");' 'pub fn f() void { _ = reg; }' > "$TMP/t/src/generate.zig"
+expect_red "generate.zig cycle import of arch/registry.zig" 'src/generate.zig:1:13 \[spec-layer-import\] -: forbidden cycle @import("arch/registry.zig")'
+
+tree
+mkdir -p "$TMP/t/src/glm5"
+printf '%s\n' 'const mr = @import("mtp_round.zig");' 'pub fn f() void { _ = mr; }' > "$TMP/t/src/drafter_round.zig"
+printf '%s\n' 'const mp = @import("mtp_policy.zig");' 'pub fn f() void { _ = mp; }' > "$TMP/t/src/dflash_round.zig"
+printf '%s\n' 'const mr = @import("../mtp_round.zig");' 'pub fn f() void { _ = mr; }' > "$TMP/t/src/glm5/glm5_generate.zig"
+printf '%s\n' 'const dr = @import("drafter_round.zig");' 'pub fn f() void { _ = dr; }' > "$TMP/t/src/mtp_round.zig"
+printf '%s\n' 'const mp = @import("mtp_policy.zig");' 'pub fn f() void { _ = mp; }' > "$TMP/t/src/scheduler.zig"
+printf '%s\n' 'const mr = @import("mtp_round.zig");' 'pub fn f() void { _ = mr; }' > "$TMP/t/src/slot_outcome.zig"
+expect_red "drafter_round cross-paradigm import of mtp_round.zig" 'src/drafter_round.zig:1:12 \[spec-layer-import\] -: forbidden cross-paradigm @import("mtp_round.zig")'
+expect_red "dflash_round cross-paradigm import of mtp_policy.zig" 'src/dflash_round.zig:1:12 \[spec-layer-import\] -: forbidden cross-paradigm @import("mtp_policy.zig")'
+expect_red "glm5_generate cross-paradigm import of ../mtp_round.zig" 'src/glm5/glm5_generate.zig:1:12 \[spec-layer-import\] -: forbidden cross-paradigm @import("../mtp_round.zig")'
+expect_red "mtp_round cross-paradigm import of drafter_round.zig" 'src/mtp_round.zig:1:12 \[spec-layer-import\] -: forbidden cross-paradigm @import("drafter_round.zig")'
+expect_red "scheduler direct spec-round import of mtp_policy.zig" 'src/scheduler.zig:1:12 \[spec-layer-import\] -: forbidden direct spec-round @import("mtp_policy.zig")'
+expect_red "slot_outcome direct spec-round import of mtp_round.zig" 'src/slot_outcome.zig:1:12 \[spec-layer-import\] -: forbidden direct spec-round @import("mtp_round.zig")'
+
+tree
+mkdir -p "$TMP/t/src/arch" "$TMP/t/src/dsv41" "$TMP/t/src/qwen4"
+printf '%s\n' 'pub fn f(x: anytype) void { _ = x; }' > "$TMP/t/src/arch/drafter.zig"
+printf '%s\n' 'pub fn g(x: anytype) void { _ = x; }' > "$TMP/t/src/arch/spec_dispatch.zig"
+printf '%s\n' 'const g = @import("../generate.zig");' 'pub fn f() void { _ = g; }' > "$TMP/t/src/dsv41/dsv41_drafter.zig"
+printf '%s\n' 'const mr = @import("../mtp_round.zig");' 'pub fn f() void { _ = mr; }' > "$TMP/t/src/qwen4/qwen4_mtp_batch.zig"
+expect_red "anytype forbidden in arch/drafter.zig" 'src/arch/drafter.zig:1:13 \[spec-layer-import\] f: forbidden anytype in speculation seam src/arch/drafter.zig'
+expect_red "anytype forbidden in arch/spec_dispatch.zig" 'src/arch/spec_dispatch.zig:1:13 \[spec-layer-import\] g: forbidden anytype in speculation seam src/arch/spec_dispatch.zig'
+expect_red "trunk drafter dsv41_drafter importing generate.zig" 'src/dsv41/dsv41_drafter.zig:1:11 \[spec-layer-import\] -: forbidden upward/cycle @import("../generate.zig")'
+expect_red "trunk drafter qwen4_mtp_batch importing mtp_round.zig" 'src/qwen4/qwen4_mtp_batch.zig:1:12 \[spec-layer-import\] -: forbidden upward/cycle @import("../mtp_round.zig")'
+
+tree
+printf '%s\n' 'const mlx = @import("mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/spec_kind.zig"
+printf '%s\n' 'pub fn qwen4Helper() void {}' > "$TMP/t/src/spec_commit.zig"
+printf '%s\n' 'pub const tag = "dsv41";' > "$TMP/t/src/spec_stats.zig"
+expect_red "Rank 0 spec_kind importing mlx.zig" 'src/spec_kind.zig:1:13 \[spec-layer-import\] -: forbidden runtime/arch @import("mlx.zig")'
+expect_red "Rank 2 spec_commit mentioning arch name in identifier" 'src/spec_commit.zig:1:8 \[spec-layer-import\] qwen4Helper: forbidden arch name'
+expect_red "Rank 0 spec_stats mentioning arch name in string literal" 'src/spec_stats.zig:1:17 \[spec-layer-import\] -: forbidden arch name'
+
+tree
+mkdir -p "$TMP/t/src/arch" "$TMP/t/src/dsv41" "$TMP/t/src/qwen4" "$TMP/t/src/scheduler"
+printf '%s\n' 'const std = @import("std");' 'pub const SpecParadigm = enum { none, autoregressive_mtp, parallel_block, legacy_dflash };' 'pub fn ok() usize { return @sizeOf(std.mem.Allocator); }' > "$TMP/t/src/spec_kind.zig"
+printf '%s\n' 'const sk = @import("spec_kind.zig");' 'pub fn ok() sk.SpecParadigm { return .none; }' > "$TMP/t/src/spec_commit.zig"
+printf '%s\n' 'const sc = @import("spec_commit.zig");' 'pub fn ok() void { _ = sc; }' > "$TMP/t/src/drafter_round.zig"
+printf '%s\n' 'const sc = @import("spec_commit.zig");' 'pub fn ok() void { _ = sc; }' > "$TMP/t/src/dflash_round.zig"
+printf '%s\n' 'const sc = @import("spec_commit.zig");' 'pub fn ok() void { _ = sc; }' > "$TMP/t/src/mtp_round.zig"
+printf '%s\n' 'pub fn ok(x: u32) u32 { return x; }' > "$TMP/t/src/arch/drafter.zig"
+printf '%s\n' 'pub fn ok(x: u32) u32 { return x; }' > "$TMP/t/src/arch/spec_dispatch.zig"
+printf '%s\n' 'const sd = @import("arch/spec_dispatch.zig");' 'pub fn ok() void { _ = sd; }' > "$TMP/t/src/scheduler.zig"
+printf '%s\n' 'const sk = @import("../spec_kind.zig");' 'pub fn ok() void { _ = sk; }' > "$TMP/t/src/scheduler/token_sink.zig"
+printf '%s\n' 'const sk = @import("../spec_kind.zig");' 'pub fn ok() void { _ = sk; }' > "$TMP/t/src/dsv41/dsv41_drafter.zig"
+expect_green "valid paradigm-separated, arch-neutral, concrete-typed speculation DAG stays green"
+
 # the allowlist
 tree
 printf '%s\n' 'const S = struct { x: u32 };' 'fn handleOf(s: *S) *S { return s; }' 'fn f(self: *const S) *S {' \

@@ -17,8 +17,18 @@ const max_rows = dflash_policy.MAX_ROWS;
 /// Drafts a sampled drafter round can verify, with room past a stage block.
 pub const max_drafts = 16;
 
+/// The block a drafter-round policy assumes before a model says its own.
+pub const default_block: u32 = 5;
+
 /// Forces the verify width of a request's rounds (the arch's diagnostic switch, and the tests).
 pub const Diag = union(enum) { off, log, sweep, rows: u8 };
+
+/// Parses a block-drafter diagnostic env value (`sweep`, `log`, or a clamped row count).
+pub fn parseDiag(v: []const u8, max_verify_rows: u8) Diag {
+    if (std.mem.eql(u8, v, "sweep")) return .sweep;
+    if (std.mem.eql(u8, v, "log")) return .log;
+    return if (std.fmt.parseInt(u8, v, 10)) |n| .{ .rows = std.math.clamp(n, 1, max_verify_rows) } else |_| .off;
+}
 
 /// How a forced commit leaves a drafter-round request.
 pub const Resume = union(enum) {
@@ -169,8 +179,6 @@ pub const Policy = struct {
     const group_prior_min: f32 = 0.05;
     const group_prior_max: f32 = 0.98;
     const group_prior_ema: f32 = 0.75;
-    /// The drafts a stage block holds when a caller does not say.
-    const default_block: u32 = 5;
 
     pub fn init(bounds: depth_bounds.Bounds, block_drafts: u32) Policy {
         return .{ .range = Range.of(bounds, block_drafts) };

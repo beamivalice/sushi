@@ -8,7 +8,7 @@ const tokenizer_mod = @import("text/tokenizer.zig");
 const generate_mod = @import("generate.zig");
 const decode_constraints = @import("text/decode_constraints.zig");
 const spec_types = @import("spec_types.zig");
-const mtp_round = @import("mtp_round.zig");
+const spec_dispatch = @import("arch/spec_dispatch.zig");
 const chat_mod = @import("chat.zig");
 const reply_tags = @import("reply_tags.zig");
 const think_tags = @import("think_tags.zig");
@@ -1076,7 +1076,7 @@ pub const StreamingTokenStream = struct {
             .mtp => {
                 // Mirror the drafter branch — `nextMtp` returns the same
                 // `{tokens, accepted_tokens}` shape.
-                const r = (try mtp_round.nextMtp(gen, allocator)) orelse return null;
+                const r = (try spec_dispatch.nextMtp(gen, allocator)) orelse return null;
                 defer allocator.free(r.tokens);
                 if (r.tokens.len == 0) {
                     self.finished = true;
@@ -1108,7 +1108,7 @@ pub const StreamingTokenStream = struct {
                 // `{tokens, accepted_tokens}` shape (full accept yields
                 // `block_size` tokens, partial accept yields `1+j`). Walk the
                 // batch, stop at the first EOS, push the rest into pending.
-                const r = (try gen.nextDflash(allocator)) orelse return null;
+                const r = (try spec_dispatch.nextDflash(gen, allocator)) orelse return null;
                 defer allocator.free(r.tokens);
                 if (r.tokens.len == 0) {
                     self.finished = true;

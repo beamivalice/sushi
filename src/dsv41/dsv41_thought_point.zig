@@ -32,7 +32,7 @@ const model_load_streaming = @import("../model_load/streaming.zig");
 const streaming_budget = @import("../streaming_budget.zig");
 const Scheduler = scheduler_mod.Scheduler;
 const Slot = scheduler_mod.Slot;
-const SpecTickMode = sched_policy.SpecTickMode;
+const SpecParadigm = sched_policy.SpecParadigm;
 const billedFillPeakBytes = bills_policy.billedFillPeakBytes;
 const coldLoadVision = model_load_settings.coldLoadVision;
 const commitCancelledAtCleanup = scheduler_mod.commitCancelledAtCleanup;
@@ -42,7 +42,7 @@ const planExpertStreaming = model_load_streaming.planExpertStreaming;
 const resolveExpertCache = streaming_budget.resolveExpertCache;
 const resolveStreamedVision = streaming_budget.resolveStreamedVision;
 const slotStateBytes = scheduler_mod.slotStateBytes;
-const specTickMode = sched_policy.specTickMode;
+const specParadigm = sched_policy.specParadigm;
 const thinkBoundForcesPlain = scheduler_mod.thinkBoundForcesPlain;
 const visionChoiceFor = model_load_settings.visionChoiceFor;
 
@@ -250,11 +250,12 @@ test "a fired thinking bound keeps a DSpark slot in DSpark ticks, unless the clo
     gen.think_closed_by_loop = false;
     gen.mtp = null;
     gen.drafter_on = true;
+    gen.dflash = null;
     // What commitThoughtClose leaves behind after `drafterResumeAfterForced` drained the commit.
     gen.spec_disabled_runtime = false;
     gen.spec_disable_reason = .none;
     try testing.expect(!thinkBoundForcesPlain(&gen));
-    try testing.expectEqual(SpecTickMode.mtp, specTickMode(true, gen.mtp != null or gen.drafter_on, false, false));
+    try testing.expectEqual(SpecParadigm.parallel_block, specParadigm(true, gen.mtp != null, gen.drafter_on, false, false));
     // A refused resume (a grammar, `--max-mtp-ctx`) disables the slot at the close: plain.
     gen.spec_disabled_runtime = true;
     gen.spec_disable_reason = .think_bound;

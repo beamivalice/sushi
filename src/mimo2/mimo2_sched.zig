@@ -71,7 +71,7 @@ fn mtpCrowdable(slot: *const Slot) bool {
     if (slot.sampling.constraint != null or sampler.penaltyActive(slot.sampling)) return false;
     const t = arch_handle.trunk(slot.model.handle orelse return false);
     if (!mimo_forward.supportsBatchedMimoDecode(t)) return false;
-    return sched_policy.specTickMode(slot.enable_mtp, true, slot.enable_drafter, gen.dflash != null) == .mtp;
+    return sched_policy.specParadigm(slot.enable_mtp, true, false, slot.enable_drafter, gen.dflash != null) == .autoregressive_mtp;
 }
 
 pub fn tickClass(slot: *const Slot) sched.TickClass {

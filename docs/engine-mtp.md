@@ -23,13 +23,15 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [qwen4-arch](qwen4-arch.md
 | `src/round_cost.zig` | Measured per-model/width/KV-bucket spec round-cost table (`Transformer.round_cost`) |
 | `src/mtp_lookup.zig` | Prompt lookup inside the MTP round: the committed-context index and its gate |
 | `src/generate.zig` | MTP entry, `commitForcedTokens` |
-| `src/arch/drafter.zig` | the `Drafter` union (`MtpHeadRef`) and its history cache (`MtpCacheRef`): the head operations, answered by each arch's `<arch>_drafter.zig` |
-| `src/arch/drafter_rounds.zig` | dispatch seam binding block-drafter round hooks (`nextDrafterRound`, `drafterResumeAfterForced`, `drafterEmitPending`, `stageBlock`) by model tag |
+| `src/spec_commit.zig` | Rank-2 arch-neutral shared commit, budget-cap, stop-prefix, acceptance probability/draw, prompt-lookup index, regime/round observation, and constraint-pending helpers |
+| `src/arch/drafter.zig` | Rank-1 zero-`anytype` `Drafter` union (`MtpHeadRef`) and history cache (`MtpCacheRef`): trunk-level head operations, `drafterDiag`, `stageBlock`, `nativeDflashEligible`, `reserveNativeDflash`, answered by each arch's `drafter` module |
+| `src/arch/spec_dispatch.zig` | Rank-6 zero-`anytype` speculation lifecycle dispatch seam keeping autoregressive MTP, parallel block drafters, and legacy DFlash2 split (`tickParadigm`, `soloStep`, `resumeAfterForced`, `observePlainTick`, `releasePending`, `detachForPlainBatch`, `finishSlot`, `nextDrafterRound`, `drafterResumeAfterForced`, `nextDflash`, `logNativeRoundStats`) |
 | `src/drafter_round.zig`, `src/drafter_rows.zig` | shared block-drafter round loop (`Rounds`: draft, verify, finish, rollback) and verify-width cost fitting (`drafter_rows`) for DSpark and DFly2 |
 | `src/dflash_round.zig`, `src/dflash_policy.zig` | generic `.dflash2` round runner (Qwen3.8 and MiMo) and arch-parameterized verify-width / confidence policy (`MAX_ROWS = 16`, `CostLadder`, `DflashGateWindow`, `dflashSerialPrice`) |
-| `src/qwen4/qwen4_drafter.zig` | Flash-Next drafters: in-checkpoint MTP `Head` / `Cache`, measured `.dflash2` `dflash_cost_ladder`, and `.dflash2` support |
-| `src/dsv41/dsv41_drafter.zig` | DeepSeek-V4.1 drafter seam wrapping DSpark rounds (`dsv41_dspark.zig`) |
-| `src/hy4flash/hy4_drafter.zig` | Hy4-Flash drafter seam wrapping DFly2 block rounds (`hy4_dfly.zig`, `Model.mark` / `rollbackTo`) |
+| `src/qwen4/qwen4_drafter.zig` | Flash-Next trunk-level drafters: in-checkpoint MTP `Head` / `Cache`, batched head-step hooks (`qwen4_mtp_batch.zig`), measured `.dflash2` `dflash_cost_ladder`, and `.dflash2` support |
+| `src/dsv41/dsv41_drafter.zig` | DeepSeek-V4.1 trunk-level drafter metadata (`drafterDiag`, `stageBlock`); Generator-level DSpark rounds live in `dsv41_dspark.zig` (`spec_rounds`) |
+| `src/hy4flash/hy4_drafter_head.zig`, `src/hy4flash/hy4_drafter.zig` | Hy4-Flash trunk-level drafter metadata (`hy4_drafter_head.zig`) and Generator-level DFly2 block rounds (`hy4_drafter.zig`, `spec_rounds`) |
+| `src/step5/step5_drafter_head.zig`, `src/step5/step5_drafter.zig` | Step-5 trunk-level drafter metadata (`step5_drafter_head.zig`, `uses_drafter_rounds`) and Generator-level MTP-3 rounds (`step5_drafter.zig`, `spec_rounds`) |
 | `src/spec_types.zig` | what the round, the policy, the sampler and the drafters share so none imports `generate.zig` or `scheduler.zig`: re-exports `spec_kind.zig` (`RoundOpts`, `Kind`, `SpecDisableReason`, `MtpEvCosts`, `MtpCostSurface`, `ResumeOutcome`) and `spec_cost_gate.zig` (`MtpPriceWindow`, `MtpAdaptive`), plus `EvSeed`, `MtpRoundPlan`, `MtpTrace`, `MtpRegime`, `MtpHistStash`, `MtpPreDraft`, `CommittedArgmax`, `verifyArgmax`, `verifyRows2d`, `isEosId`, `readEnvBool` |
 | `src/mtp_policy.zig` | adaptive serial/MTP, regime, EV plan and cost table, depth caps, draft-sampling policy (`mtp_policy.*` free functions over `*Generator`) |
 | `src/mtp_round.zig` | round chain build and dispatch, batched accept graphs, serial ticks, group verify (`mtp_round.*` free functions over `*Generator`) |
@@ -45,10 +47,10 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [qwen4-arch](qwen4-arch.md
   default stated on the method (no step, no shortlist, `MtpCostSurface.generic`, `CostLadder.neutral`). `arch/drafter.zig` imports no arch
   folder. Shared code asks `kind()` (`mtp`, `dspark`, `dfly2`), `batchesHeadRows()` and the cache's `positionDrift`,
   `reseedAfterForcedCommit` and `rebuiltFromTail`, never an arch.
-- A DFlash2 round is `Generator.nextDflash`, which calls the loaded arch's `drafter.nextDflash`: GLM's native round
+- A DFlash2 round is `spec_dispatch.nextDflash`, which calls the loaded arch's `spec_rounds.nextDflash`: GLM's native round
   (`glm5_generate.nextGlmDflash`), or `dflash_round.zig`, the generic round Flash-Next and MiMo list. An arch whose
   `kinds` lacks `.dflash2` refuses a DFlash sidecar at load (`DrafterUnsupported`) and the round returns the same
-  error. DSpark rounds are `dsv41_drafter.nextDrafterRound`. The gate every block drafter shares (`DFLASH_GATE_WARMUP`,
+  error. Block-drafter rounds (`DSpark` / `DFly2`) run through `spec_dispatch.nextDrafterRound` -> `spec_rounds.nextDrafterRound`. The gate every block drafter shares (`DFLASH_GATE_WARMUP`,
   `DflashGateWindow`, `dflashSerialPrice`) is in `dflash_policy.zig`.
 - The launch settings a round reads (`--no-mtp-lookup`, `--max-mtp-ctx`) are copied into `Generator.opts`
   (`spec_types.RoundOpts`, a field every start path must set) when a request starts; no round reads

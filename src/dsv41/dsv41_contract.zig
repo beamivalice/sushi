@@ -338,7 +338,7 @@ pub fn specTokensWith(a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, n: u3
     gen.drafter_diag = .sweep;
     var got: std.ArrayList(u32) = .empty;
     errdefer got.deinit(a);
-    while (try gen.nextDrafterRound(a)) |r| {
+    while (try @import("dsv41_dspark.zig").nextDrafterRound(&gen, a)) |r| {
         defer a.free(r.tokens);
         try got.appendSlice(a, r.tokens);
     }

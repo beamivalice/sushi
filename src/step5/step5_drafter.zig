@@ -9,6 +9,7 @@ const trunk_mod = @import("../trunk.zig");
 const spec_types = @import("../spec_types.zig");
 const sampler = @import("../sampler.zig");
 const drafter_round = @import("../drafter_round.zig");
+const step5_drafter_head = @import("step5_drafter_head.zig");
 const step5_mtp = @import("step5_mtp.zig");
 const step5_model = @import("step5_model.zig");
 const step5_plan = @import("step5_plan.zig");
@@ -17,19 +18,14 @@ const Trunk = trunk_mod.Trunk;
 const ForwardCtx = trunk_mod.ForwardCtx;
 const Generator = @import("../generate.zig").Generator;
 
-pub const kinds = [_]spec_types.Kind{.mtp};
-pub const head_kind: spec_types.Kind = .mtp;
-
-/// Step-5 MTP-3 drafts over the model's own embedding table and per-request `MtpRequestState`.
-pub const Head = *Trunk;
-
-pub fn headOf(xfm: *Trunk, mtp_enabled: bool, _: ?*anyopaque) ?Head {
-    if (!mtp_enabled) return null;
-    return if (xfm.arch_state.step5.model != null and xfm.arch_state.step5.drafter != null) xfm else null;
-}
-
-/// Widest verify block for MTP-3: pending token `t1` plus up to `step5_mtp.max_layers` (3) drafted tokens.
-pub const max_rows: usize = 1 + step5_mtp.max_layers;
+pub const kinds = step5_drafter_head.kinds;
+pub const head_kind = step5_drafter_head.head_kind;
+pub const uses_drafter_rounds = step5_drafter_head.uses_drafter_rounds;
+pub const Head = step5_drafter_head.Head;
+pub const headOf = step5_drafter_head.headOf;
+pub const max_rows = step5_drafter_head.max_rows;
+pub const drafterDiag = step5_drafter_head.drafterDiag;
+pub const stageBlock = step5_drafter_head.stageBlock;
 
 pub fn groupEligible(gen: *const Generator) bool {
     if (!gen.drafter_on or gen.done or gen.spec_disabled_runtime) return false;
@@ -230,12 +226,8 @@ pub const Hooks = struct {
         return if (xfm.arch_state.step5.model) |m| m.config.vocab_size else 0;
     }
 
-    pub fn stageBlock(xfm: *Trunk) u32 {
-        if (xfm.arch_state.step5.drafter) |d| return @intCast(d.num_layers);
-        if (xfm.arch_state.step5.model) |m| if (m.config.num_nextn_predict_layers > 0) {
-            return @min(m.config.num_nextn_predict_layers, @as(u32, step5_mtp.max_layers));
-        };
-        return @intCast(step5_mtp.max_layers);
+    pub fn stageBlock(xfm: *const Trunk) u32 {
+        return step5_drafter_head.stageBlock(xfm);
     }
 
     pub fn copyArm(xfm: *Trunk) ?drafter_round.CopyArm {
@@ -255,3 +247,4 @@ pub const Hooks = struct {
 pub const rounds = drafter_round.Rounds(Hooks);
 pub const drafter_rounds = rounds;
 pub const nextDrafterRound = rounds.nextDrafterRound;
+pub const drafterResumeAfterForced = rounds.drafterResumeAfterForced;
