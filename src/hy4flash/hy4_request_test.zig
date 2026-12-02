@@ -404,7 +404,7 @@ test "hy4 request: a drafting slot rides rows only on a batching load, unconstra
     const gen = &slot.legacy_gen.?;
     try testing.expect(gen.drafter_on);
     try testing.expectEqual(sched.TickClass.rows_company, sched.tickClass(slot));
-    var con: @import("../decode_constraints.zig").Constraint = undefined;
+    var con: @import("../text/decode_constraints.zig").Constraint = undefined;
     slot.sampling.constraint = &con;
     try testing.expectEqual(sched.TickClass.none, sched.tickClass(slot));
     slot.sampling.constraint = null;
@@ -1111,7 +1111,7 @@ test "hy4 request: a next turn whose history came back through the tokenizer, sp
     const h = try hy4_held.acquire(.stq_resident);
     const ids = try hy4_contract.prompt(a, h.dir);
     defer a.free(ids);
-    var tok = try @import("../tokenizer.zig").loadTokenizer(testing.io, a, h.dir);
+    var tok = try @import("../text/tokenizer.zig").loadTokenizer(testing.io, a, h.dir);
     defer tok.deinit();
     const prompt = try a.alloc(u32, 600);
     defer a.free(prompt);

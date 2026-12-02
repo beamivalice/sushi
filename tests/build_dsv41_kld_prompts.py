@@ -7,7 +7,7 @@
       --out-raw16 raw16.jsonl --out-8cat 8cat.jsonl
 
 Every prompt is `prompt_ids`, so `sushi kld capture` needs no template flag. The checkpoint's tokenizer.json (HF
-`tokenizers`) is the oracle `src/tokenizer_deepseek.zig` is pinned to, and its own encoding/encoding.py renders the chat
+`tokenizers`) is the oracle `src/text/tokenizer_deepseek.zig` is pinned to, and its own encoding/encoding.py renders the chat
 formats. DeepSeek's tokenizer adds no BOS, and the model's template always opens with one, so a raw prompt is BOS + text.
 """
 import argparse

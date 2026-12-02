@@ -12,7 +12,7 @@ const reply_tags = @import("reply_tags.zig");
 const tool_syntax = @import("tool_syntax.zig");
 const think_tags = @import("think_tags.zig");
 const io_util = @import("io_util.zig");
-const json_text = @import("json_text.zig");
+const json_text = @import("text/json_text.zig");
 
 /// The first call, as the client was sent it before the end.
 pub const Opened = struct { id: []u8, name: []u8 };

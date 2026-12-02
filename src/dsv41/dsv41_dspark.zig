@@ -10,7 +10,7 @@ const Trunk = @import("../trunk.zig").Trunk;
 
 const Hooks = struct {
     pub const Draft = dsv41_forward.Draft;
-    pub const row_grammar = @import("../row_grammar.zig");
+    pub const row_grammar = @import("../text/row_grammar.zig");
     /// A ring slack's rows.
     pub const max_verify_rows: u8 = @intCast(dsv41_config.ring_slack);
     pub const diag_env = "SUSHI_DSV41_DSPARK_ROWS";

@@ -3,8 +3,8 @@
 //! server/HTTP-surface, or concrete-architecture `@import`s (including inside functions and tests).
 //!
 //! Strict topological ranks (every internal edge must satisfy `src_rank > dst_rank`):
-//!   L0: `utf8_seq.zig`, `reply_tags.zig`, `request_model.zig`
-//!   L1: `json_text.zig`, `tool_syntax.zig`, `stop_sequences.zig`
+//!   L0: `text/utf8_seq.zig`, `reply_tags.zig`, `request_model.zig`
+//!   L1: `text/json_text.zig`, `tool_syntax.zig`, `stop_sequences.zig`
 //!   L2: `tool_reading.zig`, `chat_json_test.zig`
 //!   L3: `think_tags.zig`, `tool_calls.zig` (mutually independent)
 //!   L4: `tool_schema.zig`
@@ -22,10 +22,10 @@ const Layer = struct {
 };
 
 const layers = [_]Layer{
-    .{ .path = "src/utf8_seq.zig", .rank = 0 },
+    .{ .path = "src/text/utf8_seq.zig", .rank = 0 },
     .{ .path = "src/reply_tags.zig", .rank = 0 },
     .{ .path = "src/request_model.zig", .rank = 0 },
-    .{ .path = "src/json_text.zig", .rank = 1 },
+    .{ .path = "src/text/json_text.zig", .rank = 1 },
     .{ .path = "src/tool_syntax.zig", .rank = 1 },
     .{ .path = "src/stop_sequences.zig", .rank = 1 },
     .{ .path = "src/tool_reading.zig", .rank = 2 },
@@ -37,7 +37,7 @@ const layers = [_]Layer{
 };
 
 const pure_leaves = [_][]const u8{
-    "src/utf8_seq.zig",
+    "src/text/utf8_seq.zig",
     "src/request_model.zig",
 };
 
@@ -76,6 +76,7 @@ const shared_subdirs = [_][]const u8{
     "encoder",
     "kernels",
     "template",
+    "text",
     "tp",
     "sushibar",
     "assets",

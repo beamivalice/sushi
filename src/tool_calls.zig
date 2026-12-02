@@ -1,6 +1,6 @@
 const std = @import("std");
 const log = @import("log.zig");
-const json_text = @import("json_text.zig");
+const json_text = @import("text/json_text.zig");
 const reply_tags = @import("reply_tags.zig");
 const tool_syntax = @import("tool_syntax.zig");
 const tool_reading = @import("tool_reading.zig");

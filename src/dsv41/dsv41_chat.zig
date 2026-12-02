@@ -3,7 +3,7 @@
 const std = @import("std");
 const eff = @import("../effort.zig");
 const arch_chat = @import("../arch/chat.zig");
-const pretok = @import("../tokenizer_deepseek.zig");
+const pretok = @import("../text/tokenizer_deepseek.zig");
 
 pub const model_types = [_][]const u8{"deepseek_v41"};
 

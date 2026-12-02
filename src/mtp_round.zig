@@ -47,7 +47,7 @@ comptime {
 }
 const verifyArgmax = spec_types.verifyArgmax;
 const verifyRows2d = spec_types.verifyRows2d;
-const tokenizer_mod = @import("tokenizer.zig");
+const tokenizer_mod = @import("text/tokenizer.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 
 var mtp_trace_sync_env: ?bool = null;

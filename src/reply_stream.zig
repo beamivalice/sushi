@@ -2,7 +2,7 @@
 //! Turns decoded token chunks, idle keepalives, and stream teardown into a deterministic sequence of surface-neutral
 //! events (`Event`), while keeping raw buffer / tool-settlement semantics identical to `reply.settle`.
 const std = @import("std");
-const tokenizer_mod = @import("tokenizer.zig");
+const tokenizer_mod = @import("text/tokenizer.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const reply_tags = @import("reply_tags.zig");
 const tool_syntax = @import("tool_syntax.zig");

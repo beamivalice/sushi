@@ -168,6 +168,7 @@ const shared_subdirs = [_][]const u8{
     "encoder",
     "kernels",
     "template",
+    "text",
     "tp",
     "sushibar",
     "assets",

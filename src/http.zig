@@ -2,7 +2,7 @@
 //! selection, debug body logging, and error envelopes. Connection I/O and
 //! response writers live in `http_conn.zig`, and JSON escaping lives in
 //! `json_text.zig`; no request is interpreted here.
-const json_text = @import("json_text.zig");
+const json_text = @import("text/json_text.zig");
 const instr = @import("metrics.zig");
 const log = @import("log.zig");
 const server_state = @import("server_state.zig");

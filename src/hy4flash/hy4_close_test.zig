@@ -11,7 +11,7 @@ const hy4_held = @import("hy4_held.zig");
 const sampler = @import("../sampler.zig");
 const Generator = @import("../generate.zig").Generator;
 const prefill_job = @import("../prefill_job.zig");
-const Tokenizer = @import("../tokenizer.zig").Tokenizer;
+const Tokenizer = @import("../text/tokenizer.zig").Tokenizer;
 const arch_handle = @import("../arch/handle.zig");
 
 const io = std.Io.Threaded.global_single_threaded.io();

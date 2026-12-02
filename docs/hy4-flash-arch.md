@@ -55,7 +55,7 @@ transformers is the math reference, and the tiny oracle takes llama.cpp's side a
 
 The tokenizer is a byte-level BPE (120,000 merged tokens, 832 added) whose `pre_tokenizer` is DeepSeek-V4.x's to the
 byte (three isolating Splits, then a ByteLevel that does not split; no normalizer), so Hy4 runs
-`src/tokenizer_deepseek.zig`, shared with DeepSeek's chat face.
+`src/text/tokenizer_deepseek.zig`, shared with DeepSeek's chat face.
 
 Storage: 148 shards, 1,964 tensors, 440,520,833,910 bytes, all BF16 except the f32 tensors the reference keeps in f32
 (`_keep_in_fp32_modules_strict`: the hyper-connection mixes, scales and bases, sinks, the router bias, the indexer's

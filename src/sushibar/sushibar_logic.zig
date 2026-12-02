@@ -4,7 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const default_port_mod = @import("../default_port.zig");
-const json_text = @import("../json_text.zig");
+const json_text = @import("../text/json_text.zig");
 pub const default_port = default_port_mod.port;
 
 /// Fixed-capacity UTF-8 string that truncates cleanly on a character boundary so `objc.nsText` never receives

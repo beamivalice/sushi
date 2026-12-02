@@ -23,7 +23,7 @@ const greedy = contract.greedy;
 const Generator = @import("generate.zig").Generator;
 const mtp_round = @import("mtp_round.zig");
 const prefill_job = @import("prefill_job.zig");
-const Tokenizer = @import("tokenizer.zig").Tokenizer;
+const Tokenizer = @import("text/tokenizer.zig").Tokenizer;
 const SamplingParams = @import("sampler.zig").SamplingParams;
 const ContractOf = contract.ContractOf;
 const qwenTinyServed = contract.qwenTinyServed;
@@ -1797,7 +1797,7 @@ test "cooler contract: a prefill whose first token reads no tail logits (a gramm
             const ld = try heldLoad(C, dir);
             const a = testing.allocator;
             const prefill_plan = @import("prefill_plan.zig");
-            const decode_constraints = @import("decode_constraints.zig");
+            const decode_constraints = @import("text/decode_constraints.zig");
             // The scheduler's exits: no first decode forward is queued behind the tail.
             const options: Generator.InitOptions = .{ .pinned_prefill_chunk = 512, .skip_lazy_preforward = true };
             const width = prefill_plan.prefillWidth(&ld.xfm.config, 0, options.pinned_prefill_chunk);
@@ -2318,7 +2318,7 @@ const BoundRun = struct {
         const turn = arch_handle.turnFor(ld.h, &ld.config);
         defer turn.end();
         defer arch_sched.endRequest(&ld.config);
-        var bound = @import("decode_constraints.zig").ThinkBound{ .budget = budget, .opener_id = null, .closer_id = forced[forced.len - 2], .forced = forced, .in_think = true };
+        var bound = @import("text/decode_constraints.zig").ThinkBound{ .budget = budget, .opener_id = null, .closer_id = forced[forced.len - 2], .forced = forced, .in_think = true };
         var tok = Tokenizer.initEmpty(a);
         defer tok.deinit();
         try ld.xfm.resetCache();
@@ -2489,7 +2489,7 @@ fn joinedAfterPrefill(sv: *Served, prompts: []const []const u32, mtp: []const bo
 /// `n` ids of real text: Pride and Prejudice (public domain, the bench's corpus) through the fixture's own tokenizer.
 fn realTextIds(a: std.mem.Allocator, dir: []const u8, n: usize) ![]u32 {
     const prose = @embedFile("fixtures/prose_pride_and_prejudice.txt");
-    var tok = try @import("tokenizer.zig").loadTokenizer(io, a, dir);
+    var tok = try @import("text/tokenizer.zig").loadTokenizer(io, a, dir);
     defer tok.deinit();
     const text = try tok.encode(a, prose[0..@min(prose.len, n * 8)]);
     defer a.free(text);

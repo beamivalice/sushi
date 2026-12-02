@@ -8,12 +8,12 @@
 //!
 //! Strictly MLX-free and host-tier (`src/tests_host.zig`).
 const std = @import("std");
-const tokenizer_mod = @import("tokenizer.zig");
+const tokenizer_mod = @import("text/tokenizer.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const chat_mod = @import("chat.zig");
 const think_tags = @import("think_tags.zig");
 const tool_calls_mod = @import("tool_calls.zig");
-const decode_constraints = @import("decode_constraints.zig");
+const decode_constraints = @import("text/decode_constraints.zig");
 const rp_mod = @import("reasoning_protocol.zig");
 const reply_tags = @import("reply_tags.zig");
 const reply_mod = @import("reply.zig");

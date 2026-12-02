@@ -25,7 +25,7 @@
 //! so a coarse-grained lock is fine.
 
 const std = @import("std");
-const chat_mod = @import("chat.zig");
+const chat_mod = @import("../chat.zig");
 
 pub const TokenizeCache = struct {
     allocator: std.mem.Allocator,

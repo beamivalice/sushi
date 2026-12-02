@@ -796,7 +796,7 @@ test "cooler contract: a streamed Hy4 load yields hosted narrow decode ticks to 
     const io = std.Io.Threaded.global_single_threaded.io();
     const scheduler = @import("scheduler.zig");
     const registry_mod = @import("model_registry.zig");
-    const Tokenizer = @import("tokenizer.zig").Tokenizer;
+    const Tokenizer = @import("text/tokenizer.zig").Tokenizer;
     const expert_io = @import("expert_io.zig");
     const Hy4C = registry.Mod(.hy4flash).cooler_contract;
     const QwenC = registry.Mod(.qwen4).cooler_contract;
@@ -1126,7 +1126,7 @@ test "cooler contract: a streamed DeepSeek-V4.1 load runs safely with fill-wait 
     const io = std.Io.Threaded.global_single_threaded.io();
     const scheduler = @import("scheduler.zig");
     const registry_mod = @import("model_registry.zig");
-    const Tokenizer = @import("tokenizer.zig").Tokenizer;
+    const Tokenizer = @import("text/tokenizer.zig").Tokenizer;
     const expert_io = @import("expert_io.zig");
     const DsC = registry.Mod(.dsv41).cooler_contract;
     const QwenC = registry.Mod(.qwen4).cooler_contract;

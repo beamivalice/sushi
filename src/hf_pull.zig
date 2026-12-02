@@ -2,7 +2,7 @@
 //! content ids, the manifest a finished pull leaves, and the decision to skip a file. A file is kept only when
 //! its content id matches, never by size alone. Links no MLX.
 const std = @import("std");
-const json_text = @import("json_text.zig");
+const json_text = @import("text/json_text.zig");
 
 pub const default_endpoint = "https://huggingface.co";
 

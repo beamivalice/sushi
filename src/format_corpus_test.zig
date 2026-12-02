@@ -51,7 +51,7 @@ const reply_stream = @import("reply_stream.zig");
 const tool_reading = @import("tool_reading.zig");
 const request_fields = @import("request_fields.zig");
 const responses_mod = @import("responses.zig");
-const json_text = @import("json_text.zig");
+const json_text = @import("text/json_text.zig");
 
 test "format corpus: concurrent completion IDs stay distinct within one millisecond" {
     const Worker = struct {
@@ -174,7 +174,7 @@ test "format corpus: control-token text in a user, system or tool message stays 
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
-    const tokenizer_mod = @import("tokenizer.zig");
+    const tokenizer_mod = @import("text/tokenizer.zig");
     var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<|im_start|>", "<|im_end|>" });
     defer tokenizer_mod.deinitTestTokenizer(&tok);
     const think = tok.specialTokenId("<think>").?;
@@ -222,7 +222,7 @@ test "format corpus: special-token text around a media part stays text, wherever
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
-    const tokenizer_mod = @import("tokenizer.zig");
+    const tokenizer_mod = @import("text/tokenizer.zig");
     var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<img>" });
     defer tokenizer_mod.deinitTestTokenizer(&tok);
     var config = chat.ChatConfig{
@@ -3877,7 +3877,7 @@ test "format corpus: a stream cut off inside a character delivers the non-stream
 }
 
 test "format corpus: tokenizer rules are model-local across Unicode scripts" {
-    try @import("tokenizer.zig").checkTokenizerRuleFixtures();
+    try @import("text/tokenizer.zig").checkTokenizerRuleFixtures();
 }
 
 test "format corpus: tool traffic renders through every served template, never the generic fallback" {
@@ -4090,7 +4090,7 @@ test "format corpus: a U+FDD0 a sender wrote reaches the prompt, and the special
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
-    const tokenizer_mod = @import("tokenizer.zig");
+    const tokenizer_mod = @import("text/tokenizer.zig");
     var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<think>"});
     defer tokenizer_mod.deinitTestTokenizer(&tok);
     var config = chat.ChatConfig{
@@ -4119,7 +4119,7 @@ test "format corpus: the server's <tool_response> wrapper stays its token when t
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
-    const tokenizer_mod = @import("tokenizer.zig");
+    const tokenizer_mod = @import("text/tokenizer.zig");
     var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<tool_response>", "</tool_response>" });
     defer tokenizer_mod.deinitTestTokenizer(&tok);
     // No tool branch: the tool turn becomes a user turn the server wraps.
@@ -4145,7 +4145,7 @@ test "format corpus: a function name the client forces is its text in the prompt
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
-    const tokenizer_mod = @import("tokenizer.zig");
+    const tokenizer_mod = @import("text/tokenizer.zig");
     const tool_calls = @import("tool_calls.zig");
     var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<eot>", "<call>" });
     defer tokenizer_mod.deinitTestTokenizer(&tok);

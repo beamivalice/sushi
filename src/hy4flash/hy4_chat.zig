@@ -9,7 +9,7 @@ pub const fixtures = @import("hy4_fixtures.zig");
 
 /// The release's tokenizer.json spells DeepSeek-V4.x's pre-tokenizer exactly (its three Splits and a ByteLevel that does
 /// not split; no normalizer), so it runs DeepSeek's grammar, shared in `src/tokenizer_deepseek.zig`.
-pub const pretokenizer = @import("../tokenizer_deepseek.zig").face;
+pub const pretokenizer = @import("../text/tokenizer_deepseek.zig").face;
 
 /// The template takes `no_think`, `high` and `max`; low and medium think at `high` under a budget (owner, 2026-11-18).
 pub const effort: eff.Offer = .{ .table = eff.makeSpec("hy_v4_flash", "Hy4", &.{ .high, .max }, &.{}, true, .{ .default = .high, .aliases = &.{ .{ .word = .minimal, .takes = .low }, .{ .word = .on, .takes = .high } }, .rows = .{

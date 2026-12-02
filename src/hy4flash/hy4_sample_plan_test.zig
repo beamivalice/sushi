@@ -148,8 +148,8 @@ test "hy4 sample plan: a draw of every mix the load plans runs as one execution 
 }
 
 const Generator = @import("../generate.zig").Generator;
-const CallForce = @import("../decode_constraints.zig").CallForce;
-const Tokenizer = @import("../tokenizer.zig").Tokenizer;
+const CallForce = @import("../text/decode_constraints.zig").CallForce;
+const Tokenizer = @import("../text/tokenizer.zig").Tokenizer;
 
 /// A served request's tokens, its draws as executions and the pool's asks past the
 /// seal over its decode (the census).

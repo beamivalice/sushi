@@ -3,9 +3,9 @@
 const chat_mod = @import("chat.zig");
 const log = @import("log.zig");
 const std = @import("std");
-const json_text = @import("json_text.zig");
+const json_text = @import("text/json_text.zig");
 const trunk = @import("trunk.zig");
-const json_schema = @import("json_schema.zig");
+const json_schema = @import("text/json_schema.zig");
 const testing = std.testing;
 
 /// `?model=<id>` for bodiless GETs (`/props`), percent-decoded into `buf`.

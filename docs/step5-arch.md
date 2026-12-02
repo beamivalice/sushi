@@ -8,7 +8,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [pack-format](pack-format.
 
 ## 1. Upstream Checkpoint Inventory
 
-- Verified from `stepfun-ai/Step-5-Preview-BF16`: `config.json`, `chat_template.jinja`, `model.safetensors.index.json` (all **2,449** tensors, `1,208,684,168,984` B), `tokenizer.json` (pre-tokenizer byte-identical to `src/tokenizer_deepseek.zig`), `tokenizer_config.json`, `special_tokens_map.json`, `inference/{model,kernel,vision_encoder,convert,generate,validate_vision,test_vision}.py`, and completed shards `model-00001.safetensors` (`15.18 GiB`) and `model-00010.safetensors` (`50.49 GiB`).
+- Verified from `stepfun-ai/Step-5-Preview-BF16`: `config.json`, `chat_template.jinja`, `model.safetensors.index.json` (all **2,449** tensors, `1,208,684,168,984` B), `tokenizer.json` (pre-tokenizer byte-identical to `src/text/tokenizer_deepseek.zig`), `tokenizer_config.json`, `special_tokens_map.json`, `inference/{model,kernel,vision_encoder,convert,generate,validate_vision,test_vision}.py`, and completed shards `model-00001.safetensors` (`15.18 GiB`) and `model-00010.safetensors` (`50.49 GiB`).
 - **Checkpoint Breakdown (2,449 tensors)**:
   - Non-routed main text trunk (`92` layers + globals, `1,467` tensors): `13.824 B` params = **`25.753 GiB`** BF16/F32.
   - Routed experts (`88` MoE layers `3..90` × `352` experts, `264` 3D `bf16_split` tensors): `584.652 B` params = **`1089.000 GiB`** (`12.375 GiB`/L, `36.00 MiB`/expert).

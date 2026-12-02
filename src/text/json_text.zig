@@ -4,7 +4,7 @@
 //! stripping internal reply tag leads via `reply_tags.withoutLead`).
 const std = @import("std");
 const utf8_seq = @import("utf8_seq.zig");
-const reply_tags = @import("reply_tags.zig");
+const reply_tags = @import("../reply_tags.zig");
 
 /// `{f}` writes `s` quoted and escaped; invalid UTF-8 sequences become U+FFFD and
 /// every control byte < 0x20 is escaped.

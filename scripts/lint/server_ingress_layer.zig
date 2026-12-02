@@ -1,12 +1,12 @@
 //! Rule `server-ingress-layer`: enforces the strict acyclic layer DAG across the HTTP,
 //! request-ingress, API surface, and server modules, keeps MLX-free host leaves free of
 //! GPU/MLX/engine runtime imports (including inside functions and tests), and locks the
-//! single-sourced route table (`http_routes.zig`), JSON escaper (`json_text.zig`), and
+//! single-sourced route table (`http_routes.zig`), JSON escaper (`text/json_text.zig`), and
 //! L7 admit-and-arm ingress path (`request_ingress.zig`).
 //!
 //! Strict topological ranks (every internal edge must satisfy `src_rank > dst_rank`):
 //!   L0: `server_state.zig`, `boot_gate.zig`, `http_head.zig`, `http_routes.zig`,
-//!       `json_text.zig`, `request_model.zig`, `request_media_fixtures_test.zig`
+//!       `text/json_text.zig`, `request_model.zig`, `request_media_fixtures_test.zig`
 //!   L1: `ws.zig`, `http.zig`
 //!   L2: `http_conn.zig`, `request_parse.zig`, `reply.zig`
 //!   L3: `request_fields.zig`, `tool_progress.zig`, `request_arm.zig`
@@ -35,7 +35,7 @@ const layers = [_]Layer{
     .{ .path = "src/boot_gate.zig", .rank = 0 },
     .{ .path = "src/http_head.zig", .rank = 0 },
     .{ .path = "src/http_routes.zig", .rank = 0 },
-    .{ .path = "src/json_text.zig", .rank = 0 },
+    .{ .path = "src/text/json_text.zig", .rank = 0 },
     .{ .path = "src/request_model.zig", .rank = 0 },
     .{ .path = "src/request_media_fixtures_test.zig", .rank = 0 },
     .{ .path = "src/ws.zig", .rank = 1 },
@@ -69,7 +69,7 @@ const layers = [_]Layer{
 const host_leaves = [_][]const u8{
     "src/http_head.zig",
     "src/http_routes.zig",
-    "src/json_text.zig",
+    "src/text/json_text.zig",
     "src/ws.zig",
     "src/http.zig",
     "src/request_arm.zig",
@@ -139,7 +139,7 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
     const is_host_leaf = containsPath(&host_leaves, report.file);
     const is_host_parse_leaf = containsPath(&host_parse_leaves, report.file);
     const is_gen_surface = containsPath(&generative_surfaces, report.file);
-    const allow_escaper_decl = std.mem.eql(u8, report.file, "src/json_text.zig");
+    const allow_escaper_decl = std.mem.eql(u8, report.file, "src/text/json_text.zig");
     const allow_route_decl = std.mem.eql(u8, report.file, "src/http_routes.zig");
     const owners = try rule.owners(arena, tree);
     const imports = try rule.collectImports(arena, tree);
@@ -178,7 +178,7 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
             const fn_name = tree.tokenSlice(t + 1);
             if (containsPath(&duplicate_escaper_fns, fn_name)) {
                 const key = if (rule.ownerOf(owners.items, t + 1)) |o| o.key else "-";
-                try report.add(tree, t + 1, key, "duplicate JSON escaper fn {s}: consolidate into src/json_text.zig", .{fn_name});
+                try report.add(tree, t + 1, key, "duplicate JSON escaper fn {s}: consolidate into src/text/json_text.zig", .{fn_name});
             }
         }
         if (!allow_route_decl) {

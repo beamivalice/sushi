@@ -77,7 +77,7 @@ pub fn finishGroupVerify(xfm: *Trunk, ctx: *ForwardCtx, accepted: usize) !void {
 
 const Hooks = struct {
     pub const Draft = hy4_dfly.Drafter.Draft;
-    pub const row_grammar = @import("../row_grammar.zig");
+    pub const row_grammar = @import("../text/row_grammar.zig");
     pub const max_verify_rows: u8 = max_rows;
     pub const diag_env = "SUSHI_HY4_DFLY2_ROWS";
     /// Drafts of the widest exact verify block (`verify_rows_max - 1`): copy rounds verify up to 8 rows exact.

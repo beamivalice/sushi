@@ -180,7 +180,7 @@ test "hy4 dfly: a plain round of a DFly2 request makes no more launches, waits o
     const hy4_contract = @import("hy4_contract.zig");
     const arch_handle = @import("../arch/handle.zig");
     const arch_sched = @import("../arch/sched.zig");
-    const Tokenizer = @import("../tokenizer.zig").Tokenizer;
+    const Tokenizer = @import("../text/tokenizer.zig").Tokenizer;
     const io = std.Io.Threaded.global_single_threaded.io();
     const h = try hy4_held.acquire(.stq_openLight);
     const ids = try hy4_contract.prompt(a, h.dir);
@@ -279,7 +279,7 @@ test "hy4 dfly: a plain stretch hands over fresh hidden and picks to the retrial
     const hy4_contract = @import("hy4_contract.zig");
     const arch_handle = @import("../arch/handle.zig");
     const arch_sched = @import("../arch/sched.zig");
-    const Tokenizer = @import("../tokenizer.zig").Tokenizer;
+    const Tokenizer = @import("../text/tokenizer.zig").Tokenizer;
     const io = std.Io.Threaded.global_single_threaded.io();
     const h = try hy4_held.acquire(.stq_openLight);
     const ids = try hy4_contract.prompt(a, h.dir);

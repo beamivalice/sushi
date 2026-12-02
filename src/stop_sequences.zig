@@ -470,7 +470,7 @@ test "a stop sequence matches across structural tag leads and never leaves an or
 
 test "streaming reply decode matches whole decodeReply on split tag_lead UTF-8 bytes" {
     const a = std.testing.allocator;
-    const tokenizer_mod = @import("tokenizer.zig");
+    const tokenizer_mod = @import("text/tokenizer.zig");
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
     var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>" });

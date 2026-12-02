@@ -17,7 +17,7 @@
 
 const std = @import("std");
 const test_note = @import("test_note.zig");
-const json_text = @import("json_text.zig");
+const json_text = @import("text/json_text.zig");
 const effort_mod = @import("effort.zig");
 const model_discovery = @import("model_discovery.zig");
 const log = @import("log.zig");

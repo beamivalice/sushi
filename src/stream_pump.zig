@@ -1,7 +1,7 @@
 //! Shared server-tier streaming pump driving scheduler token delivery, stop gates, idle/progress keepalives,
 //! client-disconnect cancellation, and two-phase `ReplyStream` teardown (`drainTail` BEFORE `finalize*`).
 const std = @import("std");
-const tokenizer_mod = @import("tokenizer.zig");
+const tokenizer_mod = @import("text/tokenizer.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const reply_tags = @import("reply_tags.zig");
 const stop_seq_mod = @import("stop_sequences.zig");

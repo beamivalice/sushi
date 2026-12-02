@@ -26,7 +26,7 @@ const arch_sched = @import("arch/sched.zig");
 const JobTurn = cooler_lifecycle.JobTurn;
 const Generator = @import("generate.zig").Generator;
 const prefill_job = @import("prefill_job.zig");
-const Tokenizer = @import("tokenizer.zig").Tokenizer;
+const Tokenizer = @import("text/tokenizer.zig").Tokenizer;
 const SamplingParams = @import("sampler.zig").SamplingParams;
 
 const static_bill = @import("static_bill.zig");

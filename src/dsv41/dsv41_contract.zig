@@ -12,7 +12,7 @@ const dsv41_model_test = @import("dsv41_model_test.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const prefill_job = @import("../prefill_job.zig");
-const Tokenizer = @import("../tokenizer.zig").Tokenizer;
+const Tokenizer = @import("../text/tokenizer.zig").Tokenizer;
 
 pub const fixtures = [_][:0]const u8{ "DSV41_STQ_TINY", "DSV41_STQ_TINY_PM", "DSV41_TINY" };
 

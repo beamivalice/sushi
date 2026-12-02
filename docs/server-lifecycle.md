@@ -550,8 +550,8 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   `syncParked`), latching `Slot.state_released`, and entering `ExecPhase.terminated` so `cleanupSlot` never
   double-releases, rather than waiting for its connection thread to call `complete()`: an errored request's reserve once
   held 11 GB.
-- `src/generate.zig`: generation, `commitForcedTokens`; `src/prefill_job.zig`: resumable `PrefillJob` and `initWithOptions`/`generate`; `src/decode_constraints.zig`: MLX-free `Constraint`, `SchemaConstraint`, `CallForce`, `ThinkBound`; `src/mtp_policy.zig` / `src/mtp_round.zig`: MTP policy and rounds; `src/sampler.zig`: sampling;
-  `src/prefill_plan.zig`: prefill chunking; `src/degenerate.zig`: `StallClock`, loop-stop tiers. `src/tokenize_cache.zig`: per-LoadedModel LRU of rendered+encoded prompts, a hit matched by the key's bytes, never its hash alone; `src/segment_cache.zig`: per-model token ids of prompt segments.
+- `src/generate.zig`: generation, `commitForcedTokens`; `src/prefill_job.zig`: resumable `PrefillJob` and `initWithOptions`/`generate`; `src/text/decode_constraints.zig`: MLX-free `Constraint`, `SchemaConstraint`, `CallForce`, `ThinkBound`; `src/mtp_policy.zig` / `src/mtp_round.zig`: MTP policy and rounds; `src/sampler.zig`: sampling;
+  `src/prefill_plan.zig`: prefill chunking; `src/degenerate.zig`: `StallClock`, loop-stop tiers. `src/text/tokenize_cache.zig`: per-LoadedModel LRU of rendered+encoded prompts, a hit matched by the key's bytes, never its hash alone; `src/text/segment_cache.zig`: per-model token ids of prompt segments.
 
 ## sushibar
 

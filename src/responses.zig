@@ -8,7 +8,7 @@ const arch_fx = @import("arch_fixtures_test.zig");
 const std = @import("std");
 const request_fields = @import("request_fields.zig");
 const request_parse = @import("request_parse.zig");
-const json_text = @import("json_text.zig");
+const json_text = @import("text/json_text.zig");
 const chat_mod = @import("chat.zig");
 const request_arm = @import("request_arm.zig");
 
