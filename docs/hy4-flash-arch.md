@@ -601,12 +601,22 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
   `hy4_plan.groupDraftWidth` bounding per-slot drafts by `by_batch = (64 / slots) -| 1` and uniform `share = groupRows -| 1`,
   clamped pre-`draftBatch` by `slotMaxDrafts` to `--mtp-max-depth`, `drafter_diag`, `draftLimit()`, and `max_tokens` remaining;
   `warmDrafter` and `warmJoinedGroups` warm all `1..max_n_use` widths so clamped runs compile 0 late Metal pipelines).
+  On M5 NAX hardware, `hy4_sched.coolerRows` reaches **`NAX_ROWS_MAX = 32`** joined rows per tick (`min(32, slots / top_k)` on
+  streamed loads, `8` on SIMD-only Macs) while `hy4_config.max_concurrent_slots = 16` keeps concurrent slots (`hy4_sched.rowCap`),
+  per-request `logits_fixed` (`Model.logits_rows <= 16`), solo sample mixes, and `hy4_ledger.logitsBytes` decoupled at 16 rows
+  (zero per-slot fixed-buffer doubling when joined widens from 16 to 32). At `17..32` joined rows (`8×4 = 32`, `16×2 = 32`, or
+  asymmetric templates), dense EXL3 trunk and `lm_head` projections route through precompiled `sushi_exl3_dense_row32_i8`
+  (`hy4_stq.applyWith`/`applyStored` → `exl3.linear.linearWith` with `Mode.i8_row32 = true`, paired with `GemmScope`/`Row32Scope`
+  for zero-escape reuse and zero new `sushi.metallib` functions), BF16 weights past `hy4_gemv.max_rows = 16` fall through to
+  NAX BF16 `mm`, `linearF32` chunks `17..32`-row router/indexer/Engram calls across `2×16` `hy4_row.rowF32` dispatches (staying
+  bit-exact without widening BF16 weights to f32), `hy4_absorb` tiles across `ceil(R / 8)` 8-row chunks (`joined_max_rows = 32`),
+  and `hy4_warm.warmJoinedGroups` + `warmSpanTails` precompile every `17..32`-row shape so live ticks compile 0 late pipelines.
   Verify widths are allocated by calibrated marginal-gain confidence knapsack (`group_spec_policy.allocateGroupWidthsWithCensus` + `pickPlannedTemplate`,
   treating non-finite probabilities as 0 and disarming finished verify slots from error rollback via `group_sched.Runtime.unwindGroupForwardOnError`) and ordered descending to
-  match recorded `groupWidthTemplates` (`joinedGroupProbeSlots`), online cost/gating runs via per-model
+  match recorded `groupWidthTemplates` (`joinedGroupProbeSlots`, `max_group_templates = 64`), online cost/gating runs via per-model
   `hy4_state.State.group_sched` (`group_spec_policy.GroupSchedState`: `GroupCost` parameterized with
   `12.4 / 2.5 / 4.5` ms resident and `35.0 / 14.0 / 5.0` ms streamed priors via `CostPolicy`, plus `gates[n]` with `reprobe_scale = n` and deferred `observeBatchedTick`), batched
-  verdicts and draws run on the sample arena (`hy4_sample_plan.zig`, `hy4_sched.sampleJoinedRows`, `group_sched.Runtime.evalGroupVerdicts`), LM-head NAX batching
+  verdicts and draws run on the sample arena (`hy4_sample_plan.zig` widened to `max_group_verdict_rows = 32`, `hy4_sched.sampleJoinedRows`, `group_sched.Runtime.evalGroupVerdicts`), LM-head NAX batching
   opts in when eligible (`group_sched.batchAllowsLmHeadNax` / `hy4_plan.pushRowsLmHeadNax`), and sliding-window layers past
   the window run batched attention across all verify rows in three launches (`hy4_latent.ringWindows` +
   `attendJoinedLatentStacked`). Any slot missing handover (e.g. joining mid-plain-pipeline) rides as a plain 1-row slot

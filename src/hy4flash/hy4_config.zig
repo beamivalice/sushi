@@ -18,6 +18,9 @@ pub const default_chunk: u32 = 4096;
 /// Widest speculative verify block whose rows match one-row decode (`@min(hy4_row.max_rows, hy4_absorb.max_rows)`),
 /// mirrored here MLX-free so `hy4_flags` and host tests share the verify cap.
 pub const verify_rows_max: u32 = 8;
+/// Maximum concurrent request slots joined in one tick (decoupled from the 32-row grouped DFly2 verify ceiling so
+/// per-slot fixed buffers and per-request `logits_fixed` do not double beyond 16 concurrent slots).
+pub const max_concurrent_slots: usize = 16;
 /// Image pixel bounds from the release's processor_config.json and attention chunk width, mirrored here MLX-free so
 /// `hy4_media`, `hy4_vision`, and `hy4_ledger` share one source of truth.
 pub const vision_min_pixels: u32 = 4096;

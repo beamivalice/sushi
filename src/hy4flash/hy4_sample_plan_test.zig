@@ -478,6 +478,7 @@ test "hy4 sample plan: multi-slot batched verdicts run as ONE narrow execution w
         var verify_idx: [max_slots]usize = undefined;
         var row_off: usize = 0;
         for (cs.cuts[0..cs.n], 0..) |cut, si| {
+            if (row_off + cut > @as(usize, @intCast(m.logits_rows))) row_off = 0;
             views[si] = try sliceLogitsView(m, row_off, cut);
             row_off = (row_off + cut) % @as(usize, @intCast(m.logits_rows));
             slots[si] = scheduler.Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
