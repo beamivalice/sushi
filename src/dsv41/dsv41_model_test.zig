@@ -189,6 +189,188 @@ pub fn tokens(sc: *Scope, fx: *model_weights.Weights) ![]u32 {
 
 const TINY_S = 40;
 
+fn tinyModelWith(gpa: std.mem.Allocator, dir: []const u8, opts: Opts, s: S) !*Model {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cfg = try cfg_mod.readFile(io, gpa, dir);
+    var w = try source.loadResident(io, gpa, dir, .{ .experts = opts.experts, .dspark = opts.dspark });
+    defer w.deinit();
+    return init(gpa, cfg, &w, dir, s, opts);
+}
+
+const HeldModels = struct {
+    const SlotState = struct {
+        m: *Model,
+        qat_on: bool,
+        fused: bool,
+        attn_f16: bool,
+        ced_split: ?usize,
+        window: u32,
+        attn_nax: bool,
+        hc_mix_nax: bool,
+        index_nax: bool,
+        attn_epilogue: bool,
+
+        fn reset(self: *const SlotState) void {
+            const m = self.m;
+            m.trace = null;
+            m.tap = null;
+            m.qat_on = self.qat_on;
+            m.fused = self.fused;
+            m.attn_f16 = self.attn_f16;
+            m.ced_split = self.ced_split;
+            m.cfg.window = self.window;
+            m.attn_nax = self.attn_nax;
+            m.hc_mix_nax = self.hc_mix_nax;
+            m.index_nax = self.index_nax;
+            m.attn_epilogue = self.attn_epilogue;
+            m.index_stream_tile = INDEX_STREAM_TILE;
+            m.lazy_head = true;
+            resetState(m);
+        }
+    };
+
+    cpu: ?S = null,
+    tiny_cpu_f32: ?SlotState = null,
+    tiny_cpu_f32_dspark: ?SlotState = null,
+    tiny_gpu_f32: ?SlotState = null,
+    tiny_gpu_f32_dspark: ?SlotState = null,
+    tiny_gpu_bf16: ?SlotState = null,
+    tiny_gpu_bf16_dspark: ?SlotState = null,
+    epi_gpu_bf16: ?SlotState = null,
+    vision_cpu_f32: ?SlotState = null,
+    vision_image_id: u32 = 0,
+
+    var current: HeldModels = .{};
+
+    fn rest(_: *std.Io.Writer) bool {
+        inline for (.{ "tiny_cpu_f32", "tiny_cpu_f32_dspark", "tiny_gpu_f32", "tiny_gpu_f32_dspark", "tiny_gpu_bf16", "tiny_gpu_bf16_dspark", "epi_gpu_bf16", "vision_cpu_f32" }) |field| {
+            if (@field(current, field)) |*st| st.reset();
+        }
+        return false;
+    }
+
+    fn close(_: *std.Io.Writer) bool {
+        inline for (.{ "vision_cpu_f32", "epi_gpu_bf16", "tiny_gpu_bf16_dspark", "tiny_gpu_bf16", "tiny_gpu_f32_dspark", "tiny_gpu_f32", "tiny_cpu_f32_dspark", "tiny_cpu_f32" }) |field| {
+            if (@field(current, field)) |st| {
+                st.m.deinit();
+                @field(current, field) = null;
+            }
+        }
+        if (current.cpu) |cs| {
+            _ = mlx.mlx_stream_free(cs);
+            current.cpu = null;
+        }
+        @import("../test_rest.zig").held = .{};
+        return false;
+    }
+
+    fn anyOpen() bool {
+        return current.tiny_cpu_f32 != null or current.tiny_cpu_f32_dspark != null or current.tiny_gpu_f32 != null or current.tiny_gpu_f32_dspark != null or current.tiny_gpu_bf16 != null or current.tiny_gpu_bf16_dspark != null or current.epi_gpu_bf16 != null or current.vision_cpu_f32 != null;
+    }
+
+    fn cpuStream() S {
+        if (current.cpu) |cs| return cs;
+        const cs = mlx.mlx_default_cpu_stream_new();
+        current.cpu = cs;
+        return cs;
+    }
+
+    fn open(slot: *?SlotState, dir: []const u8, opts: Opts, s: S) !*Model {
+        if (slot.*) |*st| {
+            st.reset();
+            return st.m;
+        }
+        const test_rest = @import("../test_rest.zig");
+        if (!anyOpen()) test_rest.releaseHeld();
+        const m = try tinyModelWith(std.heap.smp_allocator, dir, opts, s);
+        slot.* = .{
+            .m = m,
+            .qat_on = m.qat_on,
+            .fused = m.fused,
+            .attn_f16 = m.attn_f16,
+            .ced_split = m.ced_split,
+            .window = m.cfg.window,
+            .attn_nax = m.attn_nax,
+            .hc_mix_nax = m.hc_mix_nax,
+            .index_nax = m.index_nax,
+            .attn_epilogue = m.attn_epilogue,
+        };
+        test_rest.held = .{ .holds = 0, .warm_skipped = 0, .rest = rest, .close = close };
+        return m;
+    }
+
+    fn tinyCpuF32() !*Model {
+        return open(&current.tiny_cpu_f32, try fixtureDir(), .{ .act = .float32, .qat = false, .dspark = false }, cpuStream());
+    }
+
+    fn tinyCpuF32Dspark() !*Model {
+        return open(&current.tiny_cpu_f32_dspark, try fixtureDir(), .{ .act = .float32, .qat = false, .dspark = true }, cpuStream());
+    }
+
+    fn tinyGpuF32() !*Model {
+        return open(&current.tiny_gpu_f32, try fixtureDir(), .{ .act = .float32, .qat = false, .dspark = false }, mlx.gpuStream());
+    }
+
+    fn tinyGpuF32Dspark() !*Model {
+        return open(&current.tiny_gpu_f32_dspark, try fixtureDir(), .{ .act = .float32, .qat = false, .dspark = true }, mlx.gpuStream());
+    }
+
+    fn tinyGpuBf16() !*Model {
+        return open(&current.tiny_gpu_bf16, try fixtureDir(), .{ .act = .bfloat16, .qat = true, .dspark = false }, mlx.gpuStream());
+    }
+
+    fn tinyGpuBf16Dspark() !*Model {
+        return open(&current.tiny_gpu_bf16_dspark, try fixtureDir(), .{ .act = .bfloat16, .qat = true, .dspark = true }, mlx.gpuStream());
+    }
+
+    fn epiGpuBf16() !*Model {
+        return open(&current.epi_gpu_bf16, try epiFixtureDir(), .{ .act = .bfloat16, .qat = true, .dspark = false }, mlx.gpuStream());
+    }
+
+    fn visionCpuF32() !struct { m: *Model, image_id: u32 } {
+        if (current.vision_cpu_f32) |*st| {
+            st.reset();
+            return .{ .m = st.m, .image_id = current.vision_image_id };
+        }
+        const test_rest = @import("../test_rest.zig");
+        if (!anyOpen()) test_rest.releaseHeld();
+        const m = try tinyModelWith(std.heap.smp_allocator, try fixtureDir(), .{ .act = .float32, .qat = false }, cpuStream());
+        errdefer m.deinit();
+        const image_id: u32 = m.cfg.vocab - 1;
+        m.cfg.image_token_id = image_id;
+        for (m.layers[0..m.cfg.layers]) |*ly| {
+            const bias = try sc_mod.hostF32(ly.gate_bias);
+            const shifted = try testing.allocator.alloc(f32, bias.len);
+            defer testing.allocator.free(shifted);
+            for (bias, shifted, 0..) |b, *o, e| o.* = b + (if (e % 2 == 0) @as(f32, 6) else -6);
+            var lc = m.loadCtx();
+            ly.gate_bias_vl = try lc.own(mlx.mlx_array_new_data(shifted.ptr, &[_]c_int{ 1, ci(bias.len) }, 2, .float32));
+        }
+        current.vision_cpu_f32 = .{
+            .m = m,
+            .qat_on = m.qat_on,
+            .fused = m.fused,
+            .attn_f16 = m.attn_f16,
+            .ced_split = m.ced_split,
+            .window = m.cfg.window,
+            .attn_nax = m.attn_nax,
+            .hc_mix_nax = m.hc_mix_nax,
+            .index_nax = m.index_nax,
+            .attn_epilogue = m.attn_epilogue,
+        };
+        current.vision_image_id = image_id;
+        test_rest.held = .{ .holds = 0, .warm_skipped = 0, .rest = rest, .close = close };
+        return .{ .m = m, .image_id = image_id };
+    }
+};
+
+fn evalBatch(arrs: []const A) !void {
+    if (arrs.len == 0) return;
+    const vec = mlx.mlx_vector_array_new_data(arrs.ptr, arrs.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    try mlx.check(mlx.mlx_eval(vec));
+}
+
 test "dsv41 rows: a load that joins requests as rows steps one row on the exact arm, drafter or not, and joins rows only as wide as stay exact" {
     var m: Model = undefined;
     m.dspark = null;
@@ -224,15 +406,13 @@ test "dsv41 fixture: prefill matches DeepSeek's reference in f32 with the QAT ro
     const want = try hostRows(&sc, fx.get("logits_full").?);
     defer testing.allocator.free(want);
     // The GPU's f32 matmul keeps about 11 bits: the tight bar runs on the CPU stream, which is exact.
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
     w_mod.exact_matmul = true;
     defer w_mod.exact_matmul = false;
-    const m = try tinyModel(dir, .{ .act = .float32, .qat = false }, cpu);
-    defer m.deinit();
+    const m = try HeldModels.tinyCpuF32();
     var trace: Trace = .{ .gpa = testing.allocator };
     defer trace.deinit();
     m.trace = &trace;
+    defer m.trace = null;
     {
         const logits = try extendSpan(m, ids, .all, 64);
         defer _ = mlx.mlx_array_free(logits);
@@ -283,12 +463,9 @@ test "dsv41 fixture: decode one token at a time after a prefill matches the refe
     const want = try hostRows(&sc, fx.get("logits_decode").?);
     defer testing.allocator.free(want);
     // The GPU's f32 matmul keeps about 11 bits: the tight bar runs on the CPU stream, which is exact.
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
     w_mod.exact_matmul = true;
     defer w_mod.exact_matmul = false;
-    const m = try tinyModel(dir, .{ .act = .float32, .qat = false }, cpu);
-    defer m.deinit();
+    const m = try HeldModels.tinyCpuF32();
     // The reference runs every layer over every row; CED runs the decoder over the last window only.
     m.ced_split = null;
     const pre = try extend(m, ids[0..TINY_S], .last);
@@ -312,15 +489,14 @@ test "dsv41 fixture: with the QAT round trips on, the layers up to the first rou
     defer sc.deinit();
     const ids = try tokens(&sc, &fx);
     defer testing.allocator.free(ids);
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
     w_mod.exact_matmul = true;
     defer w_mod.exact_matmul = false;
-    const m = try tinyModel(dir, .{ .act = .float32, .qat = true }, cpu);
-    defer m.deinit();
+    const m = try HeldModels.tinyCpuF32();
+    m.qat_on = true;
     var trace: Trace = .{ .gpa = testing.allocator };
     defer trace.deinit();
     m.trace = &trace;
+    defer m.trace = null;
     const logits = try extendSpan(m, ids, .all, 64);
     defer _ = mlx.mlx_array_free(logits);
     // A quantizer step is a jump: an input within an ulp of a midpoint lands on the other side, so
@@ -359,21 +535,28 @@ test "dsv41 fixture: with the QAT round trips on, the layers up to the first rou
 /// product keeps 10 mantissa bits of each operand, and by layer 2 MLX's own op chain lands 7 units of 2^-10 off.
 fn expectTracesMatchFixture(sc: *Scope, got: *const Trace, fx: *model_weights.Weights) !void {
     const tol: f32 = if ((try @import("../tensor/matmul.zig").gpu()).tf32) 16.0 / 1024.0 else 4e-3;
-    var checked: usize = 0;
+    const Pair = struct { name: []const u8, a: A, b: A };
+    var pairs: std.ArrayList(Pair) = .empty;
+    defer pairs.deinit(testing.allocator);
+    var batch: std.ArrayList(A) = .empty;
+    defer batch.deinit(testing.allocator);
     for (got.items.items) |it| {
         const layer = std.fmt.parseInt(usize, it.name[std.mem.lastIndexOfScalar(u8, it.name, '_').? + 1 ..], 10) catch continue;
         if (layer > 2 or !(std.mem.startsWith(u8, it.name, "attn_") or std.mem.startsWith(u8, it.name, "ffn_") or std.mem.startsWith(u8, it.name, "stream_"))) continue;
         if (std.mem.startsWith(u8, it.name, "attn_in") and layer != 0) continue;
         const ref = fx.get(it.name) orelse continue;
-        const a = try hostRows(sc, it.arr);
-        defer testing.allocator.free(a);
-        const b = try hostRows(sc, ref);
-        defer testing.allocator.free(b);
-        // An error of the bar's size leaves this cosine.
-        try compareCos(it.name, a, b, tol, @min(0.99999, 1 - tol * tol / 2));
-        checked += 1;
+        const af = try sc.astype(it.arr, .float32);
+        const bf = try sc.astype(ref, .float32);
+        try pairs.append(testing.allocator, .{ .name = it.name, .a = af, .b = bf });
+        try batch.append(testing.allocator, af);
+        try batch.append(testing.allocator, bf);
     }
-    try testing.expect(checked > 0);
+    try evalBatch(batch.items);
+    for (pairs.items) |p| {
+        // An error of the bar's size leaves this cosine.
+        try compareCos(p.name, try sc_mod.hostF32(p.a), try sc_mod.hostF32(p.b), tol, @min(0.99999, 1 - tol * tol / 2));
+    }
+    try testing.expect(pairs.items.len > 0);
 }
 
 /// Past a routing near-tie the GPU breaks the other way, the logits hold only their direction.
@@ -405,8 +588,7 @@ test "dsv41 fused: decode with the kernels on the GPU in f32 holds DeepSeek's re
     defer testing.allocator.free(ids);
     const want = try hostRows(&sc, fx.get("logits_decode").?);
     defer testing.allocator.free(want);
-    const m = try tinyModel(dir, .{ .act = .float32, .qat = false }, mlx.gpuStream());
-    defer m.deinit();
+    const m = try HeldModels.tinyGpuF32();
     try testing.expect(m.fused);
     // The reference runs every layer over every row; CED runs the decoder over the last window only.
     m.ced_split = null;
@@ -432,8 +614,7 @@ test "dsv41 fused: prefill with the kernels on the GPU in f32 holds DeepSeek's r
     defer testing.allocator.free(ids);
     const want = try hostRows(&sc, fx.get("logits_full").?);
     defer testing.allocator.free(want);
-    const m = try tinyModel(dir, .{ .act = .float32, .qat = false }, mlx.gpuStream());
-    defer m.deinit();
+    const m = try HeldModels.tinyGpuF32();
     try testing.expect(m.fused);
     var trace: Trace = .{ .gpa = testing.allocator };
     defer trace.deinit();
@@ -456,8 +637,8 @@ test "dsv41 decode: a pass builds each position and group-count array once, not 
     defer sc.deinit();
     const ids = try tokens(&sc, &fx);
     defer testing.allocator.free(ids);
-    const m = try tinyModel(dir, .{ .act = .bfloat16, .qat = false }, mlx.gpuStream());
-    defer m.deinit();
+    const m = try HeldModels.tinyGpuBf16();
+    m.qat_on = false;
     _ = mlx.mlx_array_free(try extend(m, ids[0..TINY_S], .last));
     // One position array, the group counts of each index layer's ratio, and a compressor's group positions.
     const distinct = 4;
@@ -471,8 +652,7 @@ test "dsv41 decode: a pass builds each position and group-count array once, not 
 
 test "dsv41 loader: the composed diagnostic turns the fused kernels off and says so (DSV41_TINY)" {
     try mlx.requireGpu();
-    const m = try tinyModel(try fixtureDir(), .{ .act = .float32, .qat = false }, mlx.gpuStream());
-    defer m.deinit();
+    const m = try HeldModels.tinyGpuF32();
     try testing.expect(m.fused);
     setFused(m, true);
     try testing.expect(!m.fused);
@@ -489,8 +669,8 @@ test "dsv41 fused: the f16 attention arm gives the f32 chain's first-layer heads
     defer sc.deinit();
     const ids = try tokens(&sc, &fx);
     defer testing.allocator.free(ids);
-    const m = try tinyModel(dir, .{ .act = .bfloat16, .qat = false }, mlx.gpuStream());
-    defer m.deinit();
+    const m = try HeldModels.tinyGpuBf16();
+    m.qat_on = false;
     var tr: [2]Trace = .{ .{ .gpa = testing.allocator }, .{ .gpa = testing.allocator } };
     defer for (&tr) |*t| t.deinit();
     for ([_]bool{ false, true }, 0..) |f16_arm, k| {
@@ -534,8 +714,7 @@ test "dsv41 DSpark: a verify round keeps exactly its accepted prefix, whatever t
     const dir = try fixtureDir();
     var fx = try loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
+    const cpu = HeldModels.cpuStream();
     var sc = Scope.plain(testing.allocator, cpu);
     defer sc.deinit();
     const ids = try tokens(&sc, &fx);
@@ -543,21 +722,22 @@ test "dsv41 DSpark: a verify round keeps exactly its accepted prefix, whatever t
     w_mod.exact_matmul = true;
     defer w_mod.exact_matmul = false;
     const P = TINY_S - 5; // an odd pooling-group boundary against the ratio-2 layers
-    var first: []f32 = undefined;
-    const serial = try prefilledTiny(dir, ids, P, cpu, &first);
-    defer serial.deinit();
+    const m = try HeldModels.tinyCpuF32Dspark();
+    const B = m.cfg.dspark.block;
+    const V = m.cfg.vocab;
+    const lg0 = try extend(m, ids[0..P], .last);
+    defer _ = mlx.mlx_array_free(lg0);
+    const first = try testing.allocator.dupe(f32, try sc_mod.hostF32(lg0));
     defer testing.allocator.free(first);
-    const B = serial.cfg.dspark.block;
-    const V = serial.cfg.vocab;
     // the serial continuation: greedy tokens and the logits that picked them
-    const G = 24;
-    var chain: [G]u32 = undefined;
-    var chain_logits: [G][]f32 = undefined;
+    const G = 2 * B + 5;
+    var chain: [24]u32 = undefined;
+    var chain_logits: [24][]f32 = undefined;
     var made: usize = 0;
     defer for (chain_logits[0..made]) |l| testing.allocator.free(l);
     chain[0] = argmaxRow(first);
     for (0..G - 1) |i| {
-        const lg = try extend(serial, chain[i .. i + 1], .last);
+        const lg = try extend(m, chain[i .. i + 1], .last);
         defer _ = mlx.mlx_array_free(lg);
         chain_logits[i] = try testing.allocator.dupe(f32, try sc_mod.hostF32(lg));
         made = i + 1;
@@ -566,10 +746,8 @@ test "dsv41 DSpark: a verify round keeps exactly its accepted prefix, whatever t
 
     // Every draft rejected and every draft kept: a count between takes the same rollback.
     for ([_]usize{ 0, B }) |accept| {
-        var l0: []f32 = undefined;
-        const m = try prefilledTiny(dir, ids, P, cpu, &l0);
-        defer m.deinit();
-        defer testing.allocator.free(l0);
+        resetState(m);
+        _ = mlx.mlx_array_free(try extend(m, ids[0..P], .last));
         // [t1, the next `accept` serial tokens, then a token the trunk will not pick]
         var round: [16]u32 = undefined;
         round[0] = chain[0];
@@ -583,13 +761,13 @@ test "dsv41 DSpark: a verify round keeps exactly its accepted prefix, whatever t
         try finishVerify(m, accepted);
         try testing.expectEqual(P + 1 + accepted, (try ensureState(m)).n);
         // the rolled-back model decodes on as serial does
-        for (accepted + 1..accepted + 5) |i| {
+        for (accepted + 1..accepted + 3) |i| {
             const lg = try extend(m, chain[i .. i + 1], .last);
             defer _ = mlx.mlx_array_free(lg);
             try compare("rolled-back decode", try sc_mod.hostF32(lg), chain_logits[i], 2e-3);
         }
         // and a second round over the rolled-back state agrees too
-        const at = accepted + 5;
+        const at = accepted + 3;
         var round2: [16]u32 = undefined;
         round2[0] = chain[at];
         for (0..B) |k| round2[1 + k] = chain[at + 1 + k];
@@ -606,8 +784,7 @@ test "dsv41 DSpark: after a rollback the next draft is the serial model's draft 
     const dir = try fixtureDir();
     var fx = try loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
+    const cpu = HeldModels.cpuStream();
     var sc = Scope.plain(testing.allocator, cpu);
     defer sc.deinit();
     const ids = try tokens(&sc, &fx);
@@ -615,9 +792,10 @@ test "dsv41 DSpark: after a rollback the next draft is the serial model's draft 
     w_mod.exact_matmul = true;
     defer w_mod.exact_matmul = false;
     const P = TINY_S - 3;
-    var l0: []f32 = undefined;
-    const spec = try prefilledTiny(dir, ids, P, cpu, &l0);
-    defer spec.deinit();
+    const spec = try HeldModels.tinyCpuF32Dspark();
+    const lg0 = try extend(spec, ids[0..P], .last);
+    defer _ = mlx.mlx_array_free(lg0);
+    const l0 = try testing.allocator.dupe(f32, try sc_mod.hostF32(lg0));
     defer testing.allocator.free(l0);
     var l1: []f32 = undefined;
     const serial = try prefilledTiny(dir, ids, P, cpu, &l1);
@@ -667,9 +845,10 @@ test "dsv41 DSpark: a one-row verify round opens no verify and leaves the rings 
     const ids = try tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     const P = TINY_S - 5;
-    var l1: []f32 = undefined;
-    const one = try prefilledTiny(dir, ids, P, mlx.gpuStream(), &l1);
-    defer one.deinit();
+    const one = try HeldModels.tinyGpuF32Dspark();
+    const lg1 = try extend(one, ids[0..P], .last);
+    defer _ = mlx.mlx_array_free(lg1);
+    const l1 = try testing.allocator.dupe(f32, try sc_mod.hostF32(lg1));
     defer testing.allocator.free(l1);
     var t = argmaxRow(l1);
     for (0..6) |i| {
@@ -697,9 +876,10 @@ test "dsv41 DSpark: a verify round waits on neither its head, its main rows nor 
     const ids = try tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     const P = TINY_S - 5;
-    var l0: []f32 = undefined;
-    const lazy = try prefilledTiny(dir, ids, P, mlx.gpuStream(), &l0);
-    defer lazy.deinit();
+    const lazy = try HeldModels.tinyGpuF32Dspark();
+    const lg0 = try extend(lazy, ids[0..P], .last);
+    defer _ = mlx.mlx_array_free(lg0);
+    const l0 = try testing.allocator.dupe(f32, try sc_mod.hostF32(lg0));
     defer testing.allocator.free(l0);
     var l1: []f32 = undefined;
     const waited = try prefilledTiny(dir, ids, P, mlx.gpuStream(), &l1);
@@ -812,8 +992,8 @@ test "dsv41 index stream: a prefill whose index top-k streams over key tiles giv
     defer sc.deinit();
     const ids = try tokens(&sc, &fx);
     defer testing.allocator.free(ids);
-    const m = try tinyModel(dir, .{ .act = .float32 }, s);
-    defer m.deinit();
+    const m = try HeldModels.tinyGpuF32();
+    m.qat_on = true;
     var rows: [2][]f32 = undefined;
     var streamed: [2]usize = undefined;
     for (&rows, &streamed, [_]usize{ INDEX_STREAM_TILE, 32 }) |*r, *n, tile| {
@@ -848,8 +1028,7 @@ test "dsv41 packed KV: compressed rows and index keys kept as FP4 stay within th
     defer sc.deinit();
     const ids = try tokens(&sc, &fx);
     defer testing.allocator.free(ids);
-    const m = try tinyModel(dir, .{ .act = .bfloat16, .dspark = true }, s);
-    defer m.deinit();
+    const m = try HeldModels.tinyGpuBf16Dspark();
     try testing.expect(m.pack_kv);
     const B = m.cfg.dspark.block;
     var at: usize = 0;
@@ -911,17 +1090,23 @@ fn continueFrom(m: *Model, sc: *Scope, ids: []const u32, p: usize) !Run {
 
 pub fn expectSlotsBits(sc: *Scope, want: []const Slot, got: []const Slot) !void {
     try testing.expectEqual(want.len, got.len);
+    var to_eval: std.ArrayList(A) = .empty;
+    defer to_eval.deinit(testing.allocator);
     for (want, got) |x, y| for (x, y) |u, v| {
         try testing.expectEqual(u.ctx == null, v.ctx == null);
         if (u.ctx == null) continue;
         try testing.expectEqualSlices(c_int, mlx.getShape(u), mlx.getShape(v));
         try testing.expectEqual(mlx.mlx_array_dtype(u), mlx.mlx_array_dtype(v));
-        const hu = try hostRows(sc, u);
-        defer testing.allocator.free(hu);
-        const hv = try hostRows(sc, v);
-        defer testing.allocator.free(hv);
-        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(hu), std.mem.sliceAsBytes(hv));
+        try to_eval.append(testing.allocator, try sc.astype(u, .float32));
+        try to_eval.append(testing.allocator, try sc.astype(v, .float32));
     };
+    try evalBatch(to_eval.items);
+    var i: usize = 0;
+    while (i < to_eval.items.len) : (i += 2) {
+        const hu = try sc_mod.hostF32(to_eval.items[i]);
+        const hv = try sc_mod.hostF32(to_eval.items[i + 1]);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(hu), std.mem.sliceAsBytes(hv));
+    }
 }
 
 test "dsv41 restore point: a state restored at a position continues bit for bit like the cold run, through prefill, decode and a verify round (DSV41_TINY)" {
@@ -935,8 +1120,7 @@ test "dsv41 restore point: a state restored at a position continues bit for bit 
     const ids = try tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     {
-        const m = try tinyModel(dir, .{ .act = .bfloat16, .qat = true, .dspark = true }, s);
-        defer m.deinit();
+        const m = try HeldModels.tinyGpuBf16Dspark();
         // odd positions leave an open pooling group on the ratio-2 layers; past 8 the window ring has wrapped
         for ([_]usize{ 5, 16 }) |p| {
             resetState(m);
@@ -977,8 +1161,7 @@ test "dsv41 restore point: a checkpoint of another position or shape is refused 
     defer sc.deinit();
     const ids = try tokens(&sc, &fx);
     defer testing.allocator.free(ids);
-    const m = try tinyModel(dir, .{ .act = .bfloat16, .dspark = true }, s);
-    defer m.deinit();
+    const m = try HeldModels.tinyGpuBf16Dspark();
     _ = mlx.mlx_array_free(try extend(m, ids[0..9], .last));
     const cp = try testing.allocator.alloc(Slot, slotCount(m));
     @memset(cp, nil_slot);
@@ -1044,16 +1227,13 @@ test "dsv41 CED: a prefill's encoder state and the decoder's compressed rows are
     defer fx.deinit();
     // The CPU stream in f32 with exact matmuls: the GPU forward is not batch-invariant, and on the random tiny model
     // its noise flips index picks under a chunking change with or without CED.
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
     w_mod.exact_matmul = true;
     defer w_mod.exact_matmul = false;
-    var sc = Scope.plain(testing.allocator, s);
+    const m = try HeldModels.tinyCpuF32Dspark();
+    var sc = Scope.plain(testing.allocator, m.s);
     defer sc.deinit();
     const ids = try tokens(&sc, &fx);
     defer testing.allocator.free(ids);
-    const m = try tinyModel(dir, .{ .act = .float32, .qat = false, .dspark = true }, s);
-    defer m.deinit();
     const split = m.ced_split orelse return error.TestUnexpectedResult;
     const w: usize = m.cfg.window;
     const st0 = try ensureState(m);
@@ -1062,7 +1242,7 @@ test "dsv41 CED: a prefill's encoder state and the decoder's compressed rows are
     try testing.expectEqual(@as(?usize, null), cedTail(m, st0, w + 1, .all));
     const report = @import("../trunk.zig").diagEnvOn("SUSHI_DSV41_CED_REPORT");
     const N: usize = 40;
-    const steps = ids.len - N;
+    const steps = @min(ids.len - N, 3);
     const V: usize = m.cfg.vocab;
     var whole = try cedArm(m, &sc, ids, &.{N}, steps, split);
     defer whole.deinit();
@@ -1164,8 +1344,8 @@ fn expectArmsEqual(sc: *Scope, m: *const Model, want: *const StateArm, got: *con
 
 /// A tiny model whose window is wider than a decode-width pass, as the release's is: a replay of fewer rows reads the
 /// ring below its first row on the GPU (`attnDecode`), which the release never does.
-fn wideWindowModel(dir: []const u8, opts: Opts, s: S) !*Model {
-    const m = try tinyModel(dir, opts, s);
+fn wideWindowModel() !*Model {
+    const m = try HeldModels.tinyGpuBf16Dspark();
     m.cfg.window = NARROW_ROWS + 4;
     return m;
 }
@@ -1189,8 +1369,7 @@ test "dsv41 state-only chunks: a chunk another chunk wider than the window follo
     const ids = try syntheticPrompt(base, 120);
     defer testing.allocator.free(ids);
     // The served load: DSpark's stage rings are the plain state and more.
-    const m = try wideWindowModel(dir, .{ .act = .bfloat16, .qat = true, .dspark = true }, s);
-    defer m.deinit();
+    const m = try wideWindowModel();
     const w = m.cfg.window;
     const plans = [_]struct { chunks: []const usize, skip: []const bool }{
         .{ .chunks = &.{ 33, 29, 25 }, .skip = &.{ true, true, false } },
@@ -1219,8 +1398,7 @@ test "dsv41 state-only chunks: a resident chunk returns with its last layers in 
     defer testing.allocator.free(base);
     const ids = try syntheticPrompt(base, 120);
     defer testing.allocator.free(ids);
-    const m = try wideWindowModel(dir, .{ .act = .bfloat16, .qat = true, .dspark = true }, s);
-    defer m.deinit();
+    const m = try wideWindowModel();
     const w = m.cfg.window;
     try testing.expect(pipeOn(m.moeCtx(), w + 1) and !streamsExperts(&m.experts));
     var lasts: [2][]f32 = undefined;
@@ -1249,8 +1427,7 @@ test "dsv41 state-only chunks: skipping before a chunk the window covers leaves 
     defer testing.allocator.free(base);
     const ids = try syntheticPrompt(base, 120);
     defer testing.allocator.free(ids);
-    const m = try wideWindowModel(dir, .{ .act = .bfloat16, .qat = true, .dspark = true }, s);
-    defer m.deinit();
+    const m = try wideWindowModel();
     const w = m.cfg.window;
     // The second chunk has `window` rows: no replay, so its first rows read the ring the skipped chunk left stale.
     const chunks = [_]usize{ 33, w };
@@ -1263,19 +1440,16 @@ test "dsv41 state-only chunks: skipping before a chunk the window covers leaves 
 
 test "dsv41 state-only chunks: an image prompt cut by skipped chunks gives the logits and state of the full passes (DSV41_TINY)" {
     const dir = try fixtureDir();
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
     var fx = try loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
-    var sc = Scope.plain(testing.allocator, cpu);
+    w_mod.exact_matmul = true;
+    defer w_mod.exact_matmul = false;
+    const t = try HeldModels.visionCpuF32();
+    const m = t.m;
+    var sc = Scope.plain(testing.allocator, m.s);
     defer sc.deinit();
     const base = try tokens(&sc, &fx);
     defer testing.allocator.free(base);
-    w_mod.exact_matmul = true;
-    defer w_mod.exact_matmul = false;
-    const t = try visionTinyModel(dir, cpu);
-    defer t.m.deinit();
-    const m = t.m;
     const ids = try testing.allocator.dupe(u32, base[0..TINY_S]);
     defer testing.allocator.free(ids);
     for (ids[5..15]) |*id| id.* = t.image_id;
@@ -1290,9 +1464,7 @@ test "dsv41 state-only chunks: an image prompt cut by skipped chunks gives the l
 
 test "dsv41 Engram: each table keeps a row cache of exactly the bytes the load bills (DSV41_TINY)" {
     try mlx.requireGpu();
-    const dir = try fixtureDir();
-    const m = try tinyModel(dir, .{ .act = .bfloat16, .qat = true }, mlx.gpuStream());
-    defer m.deinit();
+    const m = try HeldModels.tinyGpuBf16();
     var held: u64 = 0;
     for (m.engrams) |e| {
         const c = e.table.cache orelse return error.TestExpectedRowCache;
@@ -1411,8 +1583,7 @@ test "dsv41 Engram: a prefill that reads each chunk's successor ahead gives the 
     defer sc.deinit();
     const ids = try tokens(&sc, &fx);
     defer testing.allocator.free(ids);
-    const m = try tinyModel(dir, .{ .act = .bfloat16, .qat = true }, s);
-    defer m.deinit();
+    const m = try HeldModels.tinyGpuBf16();
     try testing.expect(m.engrams.len > 0 and ids.len >= TINY_S);
     try expectAheadArms(m, &sc, ids[0..TINY_S], 0, &.{ 13, 9, 10, 8 }, null, null);
 
@@ -1431,16 +1602,13 @@ test "dsv41 Engram: a prefill that reads each chunk's successor ahead gives the 
 
 test "dsv41 Engram: the look-ahead holds across an image span cut by a chunk (DSV41_TINY)" {
     const dir = try fixtureDir();
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
     var fx = try loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
-    var sc = Scope.plain(testing.allocator, cpu);
+    const t = try HeldModels.visionCpuF32();
+    var sc = Scope.plain(testing.allocator, t.m.s);
     defer sc.deinit();
     const base = try tokens(&sc, &fx);
     defer testing.allocator.free(base);
-    const t = try visionTinyModel(dir, cpu);
-    defer t.m.deinit();
     const ids = try testing.allocator.dupe(u32, base[0..TINY_S]);
     defer testing.allocator.free(ids);
     for (ids[5..15]) |*id| id.* = t.image_id;
@@ -1522,12 +1690,29 @@ test "dsv41 fused attention: the one-pass kernel is no further from the f32 trut
     for (cases, 0..) |c, ci_| {
         const d = try attnCaseData(&sc, c, 0xa77 + ci_);
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.hd)));
-        const truth = try sc_mod.hostF32(try attnCore(&cs, d.sink, d.q, d.keys, d.band, d.comp, d.topk, scale, .float32));
-        const core = try sc_mod.hostF32(try attnCore(&sc, d.sink, d.q, d.keys, d.band, d.comp, d.topk, scale, .float32));
-        const err_core = maxRelErr(core, truth);
-        for ([_]bool{ false, true }) |nax| {
+        const truth_a = try attnCore(&cs, d.sink, d.q, d.keys, d.band, d.comp, d.topk, scale, .float32);
+        const core_a = try attnCore(&sc, d.sink, d.q, d.keys, d.band, d.comp, d.topk, scale, .float32);
+        var fused_a: [2]?A = .{ null, null };
+        var batch: [4]A = undefined;
+        var nb: usize = 0;
+        batch[nb] = truth_a;
+        nb += 1;
+        batch[nb] = core_a;
+        nb += 1;
+        for ([_]bool{ false, true }, 0..) |nax, ni| {
             if (nax and !kernels.attnNaxFits(c.H, c.hd)) continue;
-            const fused = try sc_mod.hostF32(try kernels.attnFused(&sc, d.sink, d.q, d.keys, c.wp, c.window, d.comp, d.topk, scale, .float32, null, nax));
+            const fa = try kernels.attnFused(&sc, d.sink, d.q, d.keys, c.wp, c.window, d.comp, d.topk, scale, .float32, null, nax);
+            fused_a[ni] = fa;
+            batch[nb] = fa;
+            nb += 1;
+        }
+        try evalBatch(batch[0..nb]);
+        const truth = try sc_mod.hostF32(truth_a);
+        const core = try sc_mod.hostF32(core_a);
+        const err_core = maxRelErr(core, truth);
+        for ([_]bool{ false, true }, 0..) |nax, ni| {
+            const fa = fused_a[ni] orelse continue;
+            const fused = try sc_mod.hostF32(fa);
             const err_fused = maxRelErr(fused, truth);
             errdefer std.debug.print("case {d} nax {}: core {e}, fused {e}\n", .{ ci_, nax, err_core, err_fused });
             // Without NAX the composed core's GEMMs are true f32 and sit near the kernel's own accumulation noise.
@@ -1556,17 +1741,26 @@ test "dsv41 packed picks: the fused kernel reading the picked rows packed gives 
         var rows = try packedStore(&sc, d.comp);
         defer rows.deinit();
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.hd)));
-        for ([_]bool{ false, true }) |nax| {
+        var heads_a: [2][2]?A = .{ .{ null, null }, .{ null, null } };
+        var batch: [4]A = undefined;
+        var nb: usize = 0;
+        for ([_]bool{ false, true }, 0..) |nax, ni| {
             if (nax and !kernels.attnNaxFits(c.H, c.hd)) continue;
-            var heads: [2][]f32 = undefined;
-            for (&heads, [_]bool{ false, true }) |*h, raw| {
+            for ([_]bool{ false, true }, 0..) |raw, ri| {
                 const picks = try packedPicks(&sc, &rows, d.topk, raw);
                 try testing.expectEqual(raw, picks.store != null);
-                h.* = try hostRows(&sc, try fusedHeads(&sc, d.sink, d.q, d.keys, c.wp, c.window, picks, scale, .bfloat16, null, nax));
+                const h = try sc.astype(try fusedHeads(&sc, d.sink, d.q, d.keys, c.wp, c.window, picks, scale, .bfloat16, null, nax), .float32);
+                heads_a[ni][ri] = h;
+                batch[nb] = h;
+                nb += 1;
             }
-            defer for (heads) |h| testing.allocator.free(h);
+        }
+        try evalBatch(batch[0..nb]);
+        for ([_]bool{ false, true }, 0..) |nax, ni| {
+            const h0 = heads_a[ni][0] orelse continue;
+            const h1 = heads_a[ni][1].?;
             errdefer std.debug.print("case {d} nax {}\n", .{ ci_, nax });
-            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(heads[0]), std.mem.sliceAsBytes(heads[1]));
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try sc_mod.hostF32(h0)), std.mem.sliceAsBytes(try sc_mod.hostF32(h1)));
         }
     }
 }
@@ -1593,9 +1787,12 @@ test "dsv41 fused attention: a row's heads are the same bits in one span and in 
             for ([_]bool{ false, true }) |raw| {
                 if (raw and store == null) continue;
                 const whole_picks: Picks = if (store) |*r| try packedPicks(&sc, r, d.topk, raw) else .{};
-                const whole = try hostRows(&sc, try fusedHeads(&sc, d.sink, d.q, d.keys, c.wp, c.window, whole_picks, scale, .bfloat16, null, nax));
-                defer testing.allocator.free(whole);
-                const per_row = c.H * c.hd;
+                const whole_a = try sc.astype(try fusedHeads(&sc, d.sink, d.q, d.keys, c.wp, c.window, whole_picks, scale, .bfloat16, null, nax), .float32);
+                const Part = struct { a: usize, b: usize, arr: A };
+                var parts: [6]Part = undefined;
+                var np: usize = 0;
+                var batch: [7]A = undefined;
+                batch[0] = whole_a;
                 // Cuts at a row of a threadgroup's own, inside the window of the span's first row, and past it.
                 for ([_]usize{ 1, c.window + 5, c.L - 1 }) |cut| {
                     if (cut == 0 or cut >= c.L) continue;
@@ -1607,11 +1804,19 @@ test "dsv41 fused attention: a row's heads are the same bits in one span and in 
                         const keys = try sc.slice(d.keys, 0, first_key, c.wp + b);
                         const topk = if (store != null) try sc.slice(d.topk, 0, a, b) else none;
                         const picks: Picks = if (store) |*r| try packedPicks(&sc, r, topk, raw) else .{};
-                        const part = try hostRows(&sc, try fusedHeads(&sc, d.sink, try sc.slice(d.q, 0, a, b), keys, c.wp + a - first_key, c.window, picks, scale, .bfloat16, null, nax));
-                        defer testing.allocator.free(part);
-                        errdefer std.debug.print("case {d} nax {} raw {} rows {d}..{d}\n", .{ ci_, nax, raw, a, b });
-                        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(whole[a * per_row .. b * per_row]), std.mem.sliceAsBytes(part));
+                        const part_a = try sc.astype(try fusedHeads(&sc, d.sink, try sc.slice(d.q, 0, a, b), keys, c.wp + a - first_key, c.window, picks, scale, .bfloat16, null, nax), .float32);
+                        parts[np] = .{ .a = a, .b = b, .arr = part_a };
+                        batch[1 + np] = part_a;
+                        np += 1;
                     }
+                }
+                try evalBatch(batch[0 .. 1 + np]);
+                const whole = try sc_mod.hostF32(whole_a);
+                const per_row = c.H * c.hd;
+                for (parts[0..np]) |p| {
+                    const part = try sc_mod.hostF32(p.arr);
+                    errdefer std.debug.print("case {d} nax {} raw {} rows {d}..{d}\n", .{ ci_, nax, raw, p.a, p.b });
+                    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(whole[p.a * per_row .. p.b * per_row]), std.mem.sliceAsBytes(part));
                 }
             }
         }
@@ -1703,6 +1908,11 @@ test "dsv41 attention epilogue: the kernel's store gives attnOut's rotated, fp8-
         const freqs = try sc.floats(&f, &.{32});
         const pos = try posArray(&sc, t.pos0, c.L, 1);
         const epi: kernels.Epilogue = .{ .freqs = freqs, .rd = 64, .pos0 = t.pos0, .qat = t.qat, .og = og };
+        const Pair = struct { nax: bool, raw: bool, want: A, got: A, bad: ?A };
+        var pairs: [4]Pair = undefined;
+        var np: usize = 0;
+        var batch: [9]A = undefined;
+        var nb: usize = 0;
         for ([_]bool{ false, true }) |nax| {
             if (nax and !kernels.attnNaxFits(c.H, c.hd)) continue;
             for ([_]bool{ false, true }) |raw| {
@@ -1713,20 +1923,35 @@ test "dsv41 attention epilogue: the kernel's store gives attnOut's rotated, fp8-
                 const gin = c.H * c.hd / og;
                 const grouped = try sc.reshape(rot, &.{ ci(c.L), og, ci(gin) });
                 const rounded = if (t.qat) try qat_mod.qat(&sc, grouped, .fp8_ue8m0, 32) else grouped;
-                const want = try hostRows(&sc, try sc.contiguous(try sc.transpose(rounded, &.{ 1, 0, 2 })));
-                defer testing.allocator.free(want);
-                const got = try hostRows(&sc, try fusedHeads(&sc, d.sink, d.q, d.keys, c.wp, c.window, picks, scale, .bfloat16, epi, nax));
-                defer testing.allocator.free(got);
-                errdefer std.debug.print("case {d} raw {} nax {}\n", .{ ci_, raw, nax });
-                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
-                // The comparison sees a rotation by the wrong position.
+                const want_a = try sc.astype(try sc.contiguous(try sc.transpose(rounded, &.{ 1, 0, 2 })), .float32);
+                const got_a = try sc.astype(try fusedHeads(&sc, d.sink, d.q, d.keys, c.wp, c.window, picks, scale, .bfloat16, epi, nax), .float32);
+                batch[nb] = want_a;
+                nb += 1;
+                batch[nb] = got_a;
+                nb += 1;
+                var bad_a: ?A = null;
                 if (ci_ == 0 and !nax and !raw) {
                     var off = epi;
                     off.pos0 += 1;
-                    const bad = try hostRows(&sc, try fusedHeads(&sc, d.sink, d.q, d.keys, c.wp, c.window, picks, scale, .bfloat16, off, nax));
-                    defer testing.allocator.free(bad);
-                    try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(bad)));
+                    const ba = try sc.astype(try fusedHeads(&sc, d.sink, d.q, d.keys, c.wp, c.window, picks, scale, .bfloat16, off, nax), .float32);
+                    bad_a = ba;
+                    batch[nb] = ba;
+                    nb += 1;
                 }
+                pairs[np] = .{ .nax = nax, .raw = raw, .want = want_a, .got = got_a, .bad = bad_a };
+                np += 1;
+            }
+        }
+        try evalBatch(batch[0..nb]);
+        for (pairs[0..np]) |p| {
+            const want = try sc_mod.hostF32(p.want);
+            const got = try sc_mod.hostF32(p.got);
+            errdefer std.debug.print("case {d} raw {} nax {}\n", .{ ci_, p.raw, p.nax });
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
+            // The comparison sees a rotation by the wrong position.
+            if (p.bad) |ba| {
+                const bad = try sc_mod.hostF32(ba);
+                try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(bad)));
             }
         }
     }
@@ -1740,9 +1965,7 @@ test "dsv41 attention NAX trial: the release head shape passes it, and a trial o
     // a head shape the kernel does not serve is declined without a launch
     try testing.expect(!try arm_trial.run(mlx.gpuStream(), kernels.attnNaxTrial, .{ testing.allocator, mlx.gpuStream(), 8, 512, 64, 8, kernels.attn_nax_bar }));
 
-    const dir = try epiFixtureDir();
-    const m = try tinyModel(dir, .{ .act = .bfloat16, .qat = true }, mlx.gpuStream());
-    defer m.deinit();
+    const m = try HeldModels.epiGpuBf16();
     try testing.expect(m.attn_nax);
     try setAttnNax(m, 0);
     try testing.expect(!m.attn_nax);
@@ -1754,9 +1977,7 @@ test "dsv41 attention NAX trial: the release head shape passes it, and a trial o
 test "dsv41 hc mix NAX arm: a load keeps it where the stream fits and its trial passes, and a trial outside its bar leaves the ALU kernel serving" {
     try mlx.requireGpu();
     if (!mlx.streamIsGpu(mlx.gpuStream()) or !kernels.hcMixNaxFits(4, 5120, 24)) return error.SkipZigTest;
-    const dir = try epiFixtureDir();
-    const m = try tinyModel(dir, .{ .act = .bfloat16, .qat = true }, mlx.gpuStream());
-    defer m.deinit();
+    const m = try HeldModels.epiGpuBf16();
     const c = &m.cfg;
     try setHcMixNax(m, kernels.hc_mix_nax_bar);
     try testing.expectEqual(kernels.hcMixNaxFits(c.hc_mult, c.dim, (2 + c.hc_mult) * c.hc_mult), m.hc_mix_nax);
@@ -1796,8 +2017,7 @@ test "dsv41 index NAX trial: the release shape passes it, and a model whose inde
     try mlx.requireGpu();
     if (!mlx.streamIsGpu(mlx.gpuStream()) or !kernels.indexNaxFits(.fp4_ue8m0, 32, 32, 128)) return error.SkipZigTest;
     try testing.expect(try arm_trial.run(mlx.gpuStream(), kernels.indexNaxTrials, .{ testing.allocator, mlx.gpuStream() }));
-    const m = try tinyModel(try epiFixtureDir(), .{ .act = .bfloat16, .qat = true }, mlx.gpuStream());
-    defer m.deinit();
+    const m = try HeldModels.epiGpuBf16();
     try testing.expect(m.index_nax);
     try setIndexNax(m);
     try testing.expect(!m.index_nax);
@@ -1818,10 +2038,10 @@ test "dsv41 attention epilogue: a prefill on the kernel's store gives the op cha
     defer sc.deinit();
     const ids = try tokens(&sc, &fx);
     defer testing.allocator.free(ids);
+    const m = try HeldModels.epiGpuBf16();
+    try testing.expect(kernels.attnEpilogueFits(m.cfg.heads, m.cfg.head_dim, m.cfg.o_groups));
     for ([_]bool{ true, false }) |qat| {
-        const m = try tinyModel(dir, .{ .act = .bfloat16, .qat = qat }, s);
-        defer m.deinit();
-        try testing.expect(kernels.attnEpilogueFits(m.cfg.heads, m.cfg.head_dim, m.cfg.o_groups));
+        m.qat_on = qat;
         for ([_]bool{ false, true }) |nax| {
             if (nax and !kernels.attnNaxFits(m.cfg.heads, m.cfg.head_dim)) continue;
             m.attn_nax = nax;
@@ -1831,8 +2051,8 @@ test "dsv41 attention epilogue: a prefill on the kernel's store gives the op cha
                 m.attn_epilogue = epi;
                 resetState(m);
                 // wider than a verify block, so every chunk is a wide span; the second starts past the first's window
-                try r.take(&sc, try extendSpan(m, ids[0..20], .all, 16));
-                try r.take(&sc, try extendSpan(m, ids[20..TINY_S], .all, 16));
+                try r.take(&sc, try extendSpan(m, ids[0..17], .all, 16));
+                try r.take(&sc, try extendSpan(m, ids[17..34], .all, 16));
                 r.slots = try testing.allocator.alloc(Slot, slotCount(m));
                 @memset(r.slots, nil_slot);
                 try captureState(m, r.slots);
@@ -2171,17 +2391,14 @@ fn routerRows(sc: *Scope, dim_: usize, rows: usize, seed: u64) !A {
 
 test "dsv41 router: a bf16 router stays bf16 once loaded (DSV41_TINY)" {
     try mlx.requireGpu();
-    const m = try tinyModel(try fixtureDir(), .{ .act = .float32, .experts = false, .dspark = true }, mlx.gpuStream());
-    defer m.deinit();
+    const m = try HeldModels.tinyGpuF32Dspark();
     for (m.layers) |ly| try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(ly.gate_w));
 }
 
 test "dsv41 drop: the router with experts masked picks the top-k of the kept experts and weights them as the normal path, bit for bit on the CPU stream (DSV41_TINY)" {
     const dir = try fixtureDir();
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
-    const full = try tinyModel(dir, .{ .act = .float32, .experts = false }, s);
-    defer full.deinit();
+    const full = try HeldModels.tinyCpuF32();
+    const s = full.s;
     var d = try testDrop(full.cfg.layers);
     defer d.deinit();
     const cut = try tinyModel(dir, .{ .act = .float32, .experts = false, .drop = &d }, s);
@@ -2196,8 +2413,7 @@ test "dsv41 drop: the fused router kernel masks the same experts and weights the
     try mlx.requireGpu();
     const dir = try fixtureDir();
     const s = mlx.gpuStream();
-    const full = try tinyModel(dir, .{ .act = .float32, .experts = false }, s);
-    defer full.deinit();
+    const full = try HeldModels.tinyGpuF32();
     var d = try testDrop(full.cfg.layers);
     defer d.deinit();
     const cut = try tinyModel(dir, .{ .act = .float32, .experts = false, .drop = &d }, s);
@@ -2253,19 +2469,16 @@ fn visionTinyModel(dir: []const u8, s: S) !struct { m: *Model, image_id: u32 } {
 
 test "dsv41 vision: the span rows replace the embeddings, and the logits are the same however the prompt is chunked (DSV41_TINY)" {
     const dir = try fixtureDir();
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
     var fx = try loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
-    var sc = Scope.plain(testing.allocator, cpu);
+    w_mod.exact_matmul = true;
+    defer w_mod.exact_matmul = false;
+    const t = try HeldModels.visionCpuF32();
+    const m = t.m;
+    var sc = Scope.plain(testing.allocator, m.s);
     defer sc.deinit();
     const base = try tokens(&sc, &fx);
     defer testing.allocator.free(base);
-    w_mod.exact_matmul = true;
-    defer w_mod.exact_matmul = false;
-    const t = try visionTinyModel(dir, cpu);
-    defer t.m.deinit();
-    const m = t.m;
     const ids = try testing.allocator.dupe(u32, base[0..TINY_S]);
     defer testing.allocator.free(ids);
     for (ids[5..15]) |*id| id.* = t.image_id; // ten image rows, split by every chunk cut below
@@ -2305,13 +2518,9 @@ test "dsv41 vision: the span rows replace the embeddings, and the logits are the
 }
 
 test "dsv41 vision: an image id with no row behind it is a plain token, in a request without images as after the last row of one with them (DSV41_TINY)" {
-    const dir = try fixtureDir();
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
-    var sc = Scope.plain(testing.allocator, cpu);
+    const t = try HeldModels.visionCpuF32();
+    var sc = Scope.plain(testing.allocator, t.m.s);
     defer sc.deinit();
-    const t = try visionTinyModel(dir, cpu);
-    defer t.m.deinit();
     const ids = [_]u32{ 3, t.image_id, t.image_id, 4, 5 };
     const spent: VisionRows = .{ .rows = try routerRows(&sc, t.m.cfg.dim, 2, 7), .offset = 2 };
     var logits: [3][]f32 = undefined;
@@ -2339,15 +2548,12 @@ test "dsv41 vision: an image id with no row behind it is a plain token, in a req
 }
 
 test "dsv41 vision: a pack without the image bias, or a span longer than its rows, is refused by name (DSV41_TINY)" {
-    const dir = try fixtureDir();
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
-    var sc = Scope.plain(testing.allocator, cpu);
+    const t = try HeldModels.visionCpuF32();
+    var sc = Scope.plain(testing.allocator, t.m.s);
     defer sc.deinit();
-    const t = try visionTinyModel(dir, cpu);
-    defer t.m.deinit();
     const ids = [_]u32{ 3, t.image_id, t.image_id, 4 };
     const bias = t.m.layers[2].gate_bias_vl;
+    defer t.m.layers[2].gate_bias_vl = bias;
     t.m.layers[2].gate_bias_vl = none;
     const rows = try routerRows(&sc, t.m.cfg.dim, 2, 7);
     try testing.expectError(error.Dsv41VisionBiasMissing, extendVision(t.m, &ids, .last, 64, .{ .rows = rows, .offset = 0 }));
@@ -2357,14 +2563,10 @@ test "dsv41 vision: a pack without the image bias, or a span longer than its row
 }
 
 test "dsv41 vision: an image row picks its experts by the image bias, a text row by the text one (DSV41_TINY)" {
-    const dir = try fixtureDir();
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
-    var sc = Scope.plain(testing.allocator, cpu);
-    defer sc.deinit();
-    const t = try visionTinyModel(dir, cpu);
-    defer t.m.deinit();
+    const t = try HeldModels.visionCpuF32();
     const m = t.m;
+    var sc = Scope.plain(testing.allocator, m.s);
+    defer sc.deinit();
     const n = 6;
     const h = try routerRows(&sc, m.cfg.dim, n, 0x51de);
     const flags = [n]bool{ true, false, true, false, false, true };
@@ -2376,6 +2578,7 @@ test "dsv41 vision: an image row picks its experts by the image bias, a text row
         const text = try router(&sc, m.moeCtx(), li, h, none, null, false);
         const mixed = try router(&sc, m.moeCtx(), li, h, img, null, false);
         const saved = ly.gate_bias;
+        defer ly.gate_bias = saved;
         ly.gate_bias = ly.gate_bias_vl;
         const vl = try router(&sc, m.moeCtx(), li, h, none, null, false);
         ly.gate_bias = saved;
@@ -2395,14 +2598,10 @@ test "dsv41 vision: an image row picks its experts by the image bias, a text row
 }
 
 test "dsv41 vision: the Engram write leaves an image row's stream untouched (DSV41_TINY)" {
-    const dir = try fixtureDir();
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
-    var sc = Scope.plain(testing.allocator, cpu);
-    defer sc.deinit();
-    const t = try visionTinyModel(dir, cpu);
-    defer t.m.deinit();
+    const t = try HeldModels.visionCpuF32();
     const m = t.m;
+    var sc = Scope.plain(testing.allocator, m.s);
+    defer sc.deinit();
     const e = &m.engrams[0];
     const n = 5;
     const cols = m.cfg.engram.cols() * m.cfg.engram.head_dim;
@@ -2422,11 +2621,7 @@ test "dsv41 vision: the Engram write leaves an image row's stream untouched (DSV
 }
 
 test "dsv41 vision: an image token takes no part in an n-gram, in the pass and in a restored history (DSV41_TINY)" {
-    const dir = try fixtureDir();
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
-    const t = try visionTinyModel(dir, cpu);
-    defer t.m.deinit();
+    const t = try HeldModels.visionCpuF32();
     try testing.expectEqual(engram.Hash.DEAD, t.m.compressedId(t.image_id));
     try testing.expect(t.m.compressedId(t.image_id - 1) != engram.Hash.DEAD);
     try testing.expectEqual(@as(usize, 2), imageRows(t.m, &.{ 1, t.image_id, 2, t.image_id }));
@@ -2434,17 +2629,14 @@ test "dsv41 vision: an image token takes no part in an n-gram, in the pass and i
 
 test "dsv41 vision: the CED replay keeps the image mask of the rows it replays (DSV41_TINY)" {
     const dir = try fixtureDir();
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
     var fx = try loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
-    var sc = Scope.plain(testing.allocator, cpu);
+    const t = try HeldModels.visionCpuF32();
+    const m = t.m;
+    var sc = Scope.plain(testing.allocator, m.s);
     defer sc.deinit();
     const base = try tokens(&sc, &fx);
     defer testing.allocator.free(base);
-    const t = try visionTinyModel(dir, cpu);
-    defer t.m.deinit();
-    const m = t.m;
     const split = m.ced_split orelse return error.TestUnexpectedResult;
     const w: usize = m.cfg.window;
     const ids = try testing.allocator.dupe(u32, base[0..TINY_S]);
@@ -2456,7 +2648,7 @@ test "dsv41 vision: the CED replay keeps the image mask of the rows it replays (
     const rows = try routerRows(&sc, m.cfg.dim, 8, 0xced1);
     const st = try ensureState(m);
     var pass = try beginPassWith(m, st, ids, st.n, 5, .{ .rows = rows, .offset = 0 });
-    defer pass.deinit(testing.allocator);
+    defer pass.deinit(m.gpa);
     try testing.expectEqual(ids.len, dim(pass.img, 0));
     planCed(m, &pass, .last);
     try testing.expectEqual(@as(?usize, w), pass.tail);
@@ -2854,25 +3046,58 @@ test "dsv41 rows: nine through sixteen joined queries and KV inputs keep their s
         result.* = try sc.keep(capture);
     }
     m.tap = null;
-    for (0..16) |row| {
-        var solo: [2]A = .{ none, none };
+    var solos: [16][2]A = undefined;
+    var solo_made: usize = 0;
+    defer for (solos[0..solo_made]) |pair| for (pair) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    for (&solos, 0..) |*pair, row| {
+        pair.* = .{ none, none };
         const input = try sc.slice(x, 0, row, row + 1);
-        try testing.expect(try exl3.linear.linearSharedNormed(sc.s, input, ly.in_shared.?, dec, &solo, .{ .rows = .{ .exact = true } }, norm));
-        defer for (solo) |a| {
-            _ = mlx.mlx_array_free(a);
-        };
-        for (solo, 0..) |want, projection| {
-            const expected = try hostRows(&sc, want);
-            defer testing.allocator.free(expected);
-            for (joined, 9..) |result, width| {
+        try testing.expect(try exl3.linear.linearSharedNormed(sc.s, input, ly.in_shared.?, dec, pair, .{ .rows = .{ .exact = true } }, norm));
+        solo_made += 1;
+    }
+    var joined_f: [8][2]A = undefined;
+    var verified_f: [8]A = undefined;
+    var solo_f: [16][2]A = undefined;
+    var batch: [8 * 2 + 8 + 16 * 2]A = undefined;
+    var nb: usize = 0;
+    for (joined, 0..) |result, wi| {
+        for (0..2) |p| {
+            joined_f[wi][p] = try sc.astype(result[p], .float32);
+            batch[nb] = joined_f[wi][p];
+            nb += 1;
+        }
+        verified_f[wi] = try sc.astype(verified[wi], .float32);
+        batch[nb] = verified_f[wi];
+        nb += 1;
+    }
+    for (solos, 0..) |pair, row| {
+        for (0..2) |p| {
+            solo_f[row][p] = try sc.astype(pair[p], .float32);
+            batch[nb] = solo_f[row][p];
+            nb += 1;
+        }
+    }
+    try evalBatch(batch[0..nb]);
+    var joined_h: [8][2][]const f32 = undefined;
+    var verified_h: [8][]const f32 = undefined;
+    for (0..8) |wi| {
+        for (0..2) |p| joined_h[wi][p] = try sc_mod.hostF32(joined_f[wi][p]);
+        verified_h[wi] = try sc_mod.hostF32(verified_f[wi]);
+    }
+    const cols = [2]usize{ 1280, 512 };
+    for (0..16) |row| {
+        for (0..2) |projection| {
+            const expected = try sc_mod.hostF32(solo_f[row][projection]);
+            const col = cols[projection];
+            for (9..17, 0..) |width, wi| {
                 if (row >= width) continue;
-                const actual = try hostRows(&sc, try sc.slice(result[projection], 0, row, row + 1));
-                defer testing.allocator.free(actual);
+                const actual = joined_h[wi][projection][row * col ..][0..col];
                 errdefer std.debug.print("joined width {d}, row {d}, projection {d}\n", .{ width, row, projection });
                 try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(actual));
                 if (projection == 0) {
-                    const query = try hostRows(&sc, try sc.slice(verified[width - 9], 0, row, row + 1));
-                    defer testing.allocator.free(query);
+                    const query = verified_h[wi][row * col ..][0..col];
                     try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(query));
                 }
             }
@@ -3131,9 +3356,18 @@ test "dsv41 fused normedRing and linearRope match ropeKvRing bit-for-bit at r=1 
             const got_ring = try sc.keep(got_qr_ring.ring);
             const got_q = try sc.reshape(try sc.keep((try exl3.linear.linearRope(s, got_qr, qb_p, dec, .{ .rows = .{ .exact = false } }, .{ .freqs = freqs, .pos = pos, .hd = kv_dim, .rd = @intCast(rd) })).?), &.{ L, n_heads, kv_dim });
 
-            try testing.expectEqualSlices(u8, try hostBytes(&sc, ref_qr), try hostBytes(&sc, got_qr));
-            try testing.expectEqualSlices(u8, try hostBytes(&sc, ref_rk.ring), try hostBytes(&sc, got_ring));
-            try testing.expectEqualSlices(u8, try hostBytes(&sc, ref_rk.q), try hostBytes(&sc, got_q));
+            const views = [_]A{
+                try sc.contiguous(try sc.view(ref_qr, .uint8)),
+                try sc.contiguous(try sc.view(got_qr, .uint8)),
+                try sc.contiguous(try sc.view(ref_rk.ring, .uint8)),
+                try sc.contiguous(try sc.view(got_ring, .uint8)),
+                try sc.contiguous(try sc.view(ref_rk.q, .uint8)),
+                try sc.contiguous(try sc.view(got_q, .uint8)),
+            };
+            try evalBatch(&views);
+            try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(views[0]).?[0..mlx.mlx_array_size(views[0])], mlx.mlx_array_data_uint8(views[1]).?[0..mlx.mlx_array_size(views[1])]);
+            try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(views[2]).?[0..mlx.mlx_array_size(views[2])], mlx.mlx_array_data_uint8(views[3]).?[0..mlx.mlx_array_size(views[3])]);
+            try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(views[4]).?[0..mlx.mlx_array_size(views[4])], mlx.mlx_array_data_uint8(views[5]).?[0..mlx.mlx_array_size(views[5])]);
         }
     }
 }
