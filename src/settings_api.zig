@@ -1958,6 +1958,10 @@ test "settings api: a ready model reports the default each key resolves to; an u
 
 test "settings api: max_concurrent and max_kv_tokens are offered with their defaults, and an exclusive model refuses more than one" {
     if (arch_config.ofConfigType("deepseek_v41") == null) return error.SkipZigTest;
+    const globals = SavedGlobals.take();
+    defer globals.restore();
+    server_state.max_concurrent_flag = null;
+    server_state.setMaxConcurrentFile(null);
     var file = try model_settings.parse(testing.allocator, "{}");
     defer file.deinit();
     const locks: model_settings.LaunchLocks = .{};
@@ -2516,6 +2520,8 @@ const SavedGlobals = struct {
     skip: bool,
     max_request: usize,
     flag: ?u64,
+    max_concurrent_flag: ?u32,
+    max_concurrent_file: ?u32,
     disk_flag: ?prefix_policy.DiskCacheAsk,
     mem_flag: ?prefix_policy.RamCacheAsk,
     server_disk_gb: ?u32,
@@ -2527,6 +2533,8 @@ const SavedGlobals = struct {
             .skip = scheduler.skipMemPreflight(),
             .max_request = server_state.max_request_bytes.load(.monotonic),
             .flag = server_state.wired_margin_flag_bytes,
+            .max_concurrent_flag = server_state.max_concurrent_flag,
+            .max_concurrent_file = server_state.maxConcurrentFile(),
             .disk_flag = server_state.prefix_cache_disk_flag,
             .mem_flag = server_state.prefix_cache_mem_flag,
             .server_disk_gb = server_state.serverDiskCacheGb(),
@@ -2539,12 +2547,13 @@ const SavedGlobals = struct {
         scheduler.setSkipMemPreflight(self.skip);
         server_state.max_request_bytes.store(self.max_request, .monotonic);
         server_state.wired_margin_flag_bytes = self.flag;
+        server_state.max_concurrent_flag = self.max_concurrent_flag;
+        server_state.setMaxConcurrentFile(self.max_concurrent_file);
         server_state.prefix_cache_disk_flag = self.disk_flag;
         server_state.prefix_cache_mem_flag = self.mem_flag;
         server_state.setServerDiskCacheGb(self.server_disk_gb);
         server_state.setServerRamCacheTenths(self.server_ram_tenths);
         server_state.setWiredMarginFile(null);
-        server_state.setMaxConcurrentFile(null);
         model_settings.launch_locks = self.locks;
     }
 };
