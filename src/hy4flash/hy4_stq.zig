@@ -87,7 +87,7 @@ pub const decoded_max_weights: usize = 1 << 26;
 /// its output in whole 128-column tiles.
 pub fn wideInnerApplies(x: Arr, b: Bank) bool {
     const sh = mlx.getShape(x);
-    return exl3.linear.force_arm == null and sh.len == 2 and sh[0] > @max(exl3.project_rows.NAX_ROWS_MAX, exl3.project_rows.PROJECT_ROWS_MAX) and
+    return exl3.linear.force_arm == null and sh.len == 2 and sh[0] > @max(@import("hy4_forward.zig").joinedRowsMax(), exl3.project_rows.PROJECT_ROWS_MAX) and
         sh[1] == b.inDim() and @rem(b.outDim(), 128) == 0;
 }
 
@@ -226,12 +226,12 @@ pub fn applyStored(o: *Ops, x: Arr, b: Bank) !Arr {
 }
 
 fn wideRows(x: Arr) bool {
-    return mlx.getShape(x)[0] > @import("sushi_exl3").project_rows.PROJECT_ROWS_MAX;
+    return joinedWide(x);
 }
 
 fn joinedWide(x: Arr) bool {
     const rows = mlx.getShape(x)[0];
-    return rows > @import("sushi_exl3").project_rows.PROJECT_ROWS_MAX and rows <= @import("sushi_exl3").project_rows.rowsMax(.{ .exact = true, .wide = true });
+    return rows > @import("sushi_exl3").project_rows.PROJECT_ROWS_MAX and rows <= @import("hy4_forward.zig").joinedRowsMax();
 }
 
 /// `RMSNorm_w(apply(x, b))` (`fwd.norm`'s f32 norm) with the bank's finish and the norm in one dispatch, `x` [T, in];

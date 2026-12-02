@@ -11,10 +11,11 @@
 #                             src/tensor/metallib/*.h when the step uses it, the box, lib/mlx, tracked runtime test
 #                             fixtures under src/**/fixtures/**, src/encoder/calib/**, tests/fixtures/**, and external
 #                             fixture folders) and that ended whole there; every other step runs, the front-end build
-#                             (lint, ubench, test-build, test-plan) and the guards always; the record names the reuse
+#                             (install, lint, ubench, test-build, test-plan) and the guards always; the record names the reuse
 # It refuses while the GPU lock is held: a full model load owns the box, and the suite's fixture loads would join it.
-# Steps, each under `taskpolicy -a`, stopping at the first failure: one unified front-end `zig build lint ubench
-# test-build test-plan -Doptimize=ReleaseFast`, then `zig build test -Doptimize=ReleaseFast --summary all` with the
+# Steps, each under `taskpolicy -a`, stopping at the first failure: one unified front-end `zig build install lint ubench
+# test-build test-plan -Doptimize=ReleaseFast` (building the shipped `sushi` / `sushibar` binaries and `sushi.metallib`
+# alongside lint, ubench, and the test binaries), then `zig build test -Doptimize=ReleaseFast --summary all` with the
 # tiny-fixture envs of tests/lib/fixture_envs.sh, -Dtest-log and, when they name the Qwen cut, -Dfixture-cut=true, with
 # tests/hermetic_guards.sh running beside both from the start. Each test's log line shows as it lands; at the end the
 # per-step table, the 10 slowest tests and, last, every failed test with its error block (tests/lib/test_log.py).
@@ -245,7 +246,7 @@ run_tests() {
 }
 
 start_guards
-run_step build zig build lint ubench test-build test-plan -Doptimize=ReleaseFast --cache-dir "$ZIG_CACHE" \
+run_step build zig build install lint ubench test-build test-plan -Doptimize=ReleaseFast --cache-dir "$ZIG_CACHE" \
   --maxrss $((BUDGET_GIB << 30)) ${JOBS[@]+"${JOBS[@]}"} ${CUT[@]+"${CUT[@]}"}
 run_tests
 join_guards

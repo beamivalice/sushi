@@ -756,7 +756,10 @@ pub const ROWS_FINISH_RMS_THRU_SOURCE: [:0]const u8 = blk: {
 
 pub const PROJECT_ROWS_MAX: c_int = policy.PROJECT_ROWS_MAX;
 
-/// The NAX arm runs one 16-row MMA tile whatever the row count, so it serves up to 16 rows on the same sums.
+/// The legacy BF16 NAX kernel (`ROWS_NAX_SOURCE`) runs one 16-row MMA tile, serving up to 16 rows in one launch.
+pub const ROWS_NAX_BF16_MAX: c_int = policy.ROWS_NAX_BF16_MAX;
+
+/// Maximum joined decode rows served on NAX hardware (`1..16` BF16 NAX tile, `17..32` INT8 NAX row-32 or 2x16 BF16 fallback).
 pub const NAX_ROWS_MAX: c_int = policy.NAX_ROWS_MAX;
 
 /// How a multi-row launch is built, per call.
@@ -829,9 +832,9 @@ pub const ROWS_NAX_DYN_SOURCE: [:0]const u8 = dynRowsSource(ROWS_NAX_SOURCE, "ui
 
 pub const ROWS_FINISH_DYN_SOURCE: [:0]const u8 = dynRowsSource(ROWS_FINISH_SOURCE, "uint(threadgroups_per_grid.y)");
 
-/// The rows a dynamic-rows launch of `rows` compiles at: eight or the cap, so a small total keeps a wide chunk.
+/// The rows a dynamic-rows launch of `rows` compiles at: eight or the 16-row BF16 NAX cap, so a small total keeps a wide chunk.
 fn dynCap(rows: c_int) c_int {
-    return if (rows <= 8) 8 else NAX_ROWS_MAX;
+    return if (rows <= 8) 8 else ROWS_NAX_BF16_MAX;
 }
 
 /// The geometry a dynamic-rows launch compiles at: `g`'s, staged at its cap's chunk.
@@ -844,9 +847,9 @@ fn dynGeom(l: RowsLaunch, g: RowsGeom) RowsGeom {
 /// How many template sets a dynamic-rows launch of this shape compiles over every row total: one a cap.
 fn dynTemplates(in_dim: c_int, out_dim: c_int, groups: c_int, n: u32, mode: Mode, expected: NaxSplit) !usize {
     const Set = struct { cap: c_int, geom: RowsGeom };
-    var seen: [@intCast(NAX_ROWS_MAX)]Set = undefined;
+    var seen: [@intCast(ROWS_NAX_BF16_MAX)]Set = undefined;
     var count: usize = 0;
-    for (1..@as(usize, @intCast(NAX_ROWS_MAX)) + 1) |rows| {
+    for (1..@as(usize, @intCast(ROWS_NAX_BF16_MAX)) + 1) |rows| {
         const l: RowsLaunch = .{ .in_dim = in_dim, .out_dim = out_dim, .rows = @intCast(rows), .groups = groups, .n = n, .out_dt = .bfloat16 };
         const d: Set = .{ .cap = dynCap(l.rows), .geom = dynGeom(l, rowsGeometry(in_dim, out_dim, @intCast(rows), groups, @intCast(l.n), mode)) };
         try std.testing.expectEqual(expected, NaxSplit{ .kph = d.geom.kph, .nsplit = d.geom.nsplit });
@@ -1361,6 +1364,101 @@ fn rowsGeometryFor(in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n:
     return policy.rowsGeometryFor(in_dim, out_dim, rows, groups, n, nax, device.current(), nax_geom_force);
 }
 
+/// Whether a `17..32`-row projection can route directly through the precompiled `sushi_exl3_dense_row32_i8` kernel.
+pub fn projectRowsI8Serves(x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, mode: Mode) bool {
+    if (!mode.i8_row32 or mode.thru_bf16 or dyn_rows or nax_geom_force != null) return false;
+    if (nax_force) |f| if (!f) return false;
+    const xs = mlx.getShape(x);
+    const ts = mlx.getShape(trellis);
+    if (xs.len != 2 or !(ts.len == 3 or ts.len == 4)) return false;
+    if (mlx.mlx_array_dtype(trellis) != .uint16) return false;
+    switch (mlx.mlx_array_dtype(x)) {
+        .float16, .bfloat16, .float32 => {},
+        else => return false,
+    }
+    const groups: c_int = if (ts.len == 4) ts[0] else 1;
+    if (groups < 1 or @rem(xs[0], groups) != 0) return false;
+    const rows = @divExact(xs[0], groups);
+    const in_dim = xs[1];
+    const out_tiles = ts[ts.len - 2];
+    if (rows <= ROWS_NAX_BF16_MAX or rows > ROW32_I8_MAX or in_dim <= 0 or @rem(in_dim, 128) != 0 or ts[ts.len - 3] * 16 != in_dim or out_tiles <= 0 or @rem(out_tiles, 8) != 0) return false;
+    const out_dim = out_tiles * 16;
+    if (mlx.mlx_array_dtype(suh) != .float16 or mlx.mlx_array_size(suh) != @as(usize, @intCast(groups)) * @as(usize, @intCast(in_dim))) return false;
+    if (mlx.mlx_array_dtype(svh) != .float16 or mlx.mlx_array_size(svh) != @as(usize, @intCast(groups)) * @as(usize, @intCast(out_dim))) return false;
+    const rate = kernels.packedRate(ts[ts.len - 1]) catch return false;
+    return kernels.int8NaxServes(kernels.activeDecode(), rate, out_dim);
+}
+
+/// Projects `rows > chunk_cap` by splitting along rows into `ceil(rows / chunk_cap)` balanced chunks (`<= 4`) so both
+/// SIMD (`chunk_cap = 8`) and exact-BF16 NAX (`chunk_cap = 16`) stay bit-identical to 1-row launches with zero new PSOs.
+fn projectRowsChunked(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    trellis: mlx.mlx_array,
+    suh: mlx.mlx_array,
+    svh: mlx.mlx_array,
+    groups: c_int,
+    rows: c_int,
+    in_dim: c_int,
+    out_dim: c_int,
+    rate_w: c_int,
+    chunk_cap: c_int,
+    mode: Mode,
+) !mlx.mlx_array {
+    const max_chunks = @divExact(NAX_ROWS_MAX, PROJECT_ROWS_MAX);
+    const n_chunks: usize = @intCast(@divFloor(rows + chunk_cap - 1, chunk_cap));
+    if (n_chunks < 2 or n_chunks > max_chunks) return error.BadExl3Shape;
+    const base = @divFloor(rows, @as(c_int, @intCast(n_chunks)));
+    const rem = @rem(rows, @as(c_int, @intCast(n_chunks)));
+
+    var x3: mlx.mlx_array = .{};
+    defer _ = mlx.mlx_array_free(x3);
+    if (groups > 1) try mlx.check(mlx.mlx_reshape(&x3, x, &[_]c_int{ groups, rows, in_dim }, 3, s));
+
+    var parts: [max_chunks]mlx.mlx_array = @splat(.{});
+    defer for (parts[0..n_chunks]) |part| {
+        _ = mlx.mlx_array_free(part);
+    };
+    var start: c_int = 0;
+    for (0..n_chunks) |ci| {
+        const len: c_int = base + @as(c_int, @intFromBool(@as(c_int, @intCast(ci)) < rem));
+        const stop = start + len;
+        var xp: mlx.mlx_array = .{};
+        defer _ = mlx.mlx_array_free(xp);
+        if (groups == 1) {
+            try mlx.check(mlx.mlx_slice(&xp, x, &[_]c_int{ start, 0 }, 2, &[_]c_int{ stop, in_dim }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        } else {
+            var x_sl: mlx.mlx_array = .{};
+            defer _ = mlx.mlx_array_free(x_sl);
+            try mlx.check(mlx.mlx_slice(&x_sl, x3, &[_]c_int{ 0, start, 0 }, 3, &[_]c_int{ groups, stop, in_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            try mlx.check(mlx.mlx_reshape(&xp, x_sl, &[_]c_int{ groups * len, in_dim }, 2, s));
+        }
+        const gp = rowsGeometry(in_dim, out_dim, len, groups, rate_w, mode);
+        const yp = try projectRowsThru(s, xp, trellis, suh, svh, gp, null, mode.thru_bf16);
+        if (groups == 1) {
+            parts[ci] = yp;
+        } else {
+            defer _ = mlx.mlx_array_free(yp);
+            try mlx.check(mlx.mlx_reshape(&parts[ci], yp, &[_]c_int{ groups, len, out_dim }, 3, s));
+        }
+        start = stop;
+    }
+    const joined = mlx.mlx_vector_array_new_data(&parts, n_chunks);
+    defer _ = mlx.mlx_vector_array_free(joined);
+    var cat: mlx.mlx_array = .{};
+    if (groups == 1) {
+        errdefer _ = mlx.mlx_array_free(cat);
+        try mlx.check(mlx.mlx_concatenate_axis(&cat, joined, 0, s));
+        return cat;
+    }
+    defer _ = mlx.mlx_array_free(cat);
+    try mlx.check(mlx.mlx_concatenate_axis(&cat, joined, 1, s));
+    var y: mlx.mlx_array = .{};
+    errdefer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_reshape(&y, cat, &[_]c_int{ groups * rows, out_dim }, 2, s));
+    return y;
+}
+
 /// `y[r] = svh * H128(W . H128(suh * x[r]))` for every row of `x` (`[rows, in]` f16, bf16 or f32, rows 1 to `rowsMax(mode)`), over one
 /// trellis `[in/16, out/16, n]` (or a one-matrix bank), its `suh [in]` and `svh [out]`: `projectIndexed`'s
 /// numbers, each weight decoded once for all rows. Returns `[rows, out]` in x's dtype, rounded once from the f32 sum. A bank `[G, in/16, out/16, n]` takes
@@ -1370,29 +1468,16 @@ pub fn projectRows(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, 
     const ts = mlx.getShape(trellis);
     if (xs.len != 2 or ts.len < 3) return error.BadExl3Shape;
     const groups: c_int = if (ts.len == 4) ts[0] else 1;
+    if (groups < 1 or @rem(xs[0], groups) != 0) return error.BadExl3Shape;
     const rows = @divExact(xs[0], groups);
     const out = ts[ts.len - 2] * 16;
-    const g = rowsGeometry(xs[1], out, rows, groups, ts[ts.len - 1], mode);
-    if (g.nax or groups != 1 or rows <= PROJECT_ROWS_MAX or rows > rowsMax(mode)) return projectRowsThru(s, x, trellis, suh, svh, g, null, mode.thru_bf16);
-    // A SIMD launch holds `PROJECT_ROWS_MAX` rows and sums a row the same at every count: a wider call goes in halves.
-    const half = @divFloor(rows + 1, 2);
-    var parts: [2]mlx.mlx_array = @splat(.{});
-    defer for (parts) |part| {
-        _ = mlx.mlx_array_free(part);
-    };
-    for (&parts, [_][2]c_int{ .{ 0, half }, .{ half, rows } }) |*part, span| {
-        var xp: mlx.mlx_array = .{};
-        defer _ = mlx.mlx_array_free(xp);
-        try mlx.check(mlx.mlx_slice(&xp, x, &[_]c_int{ span[0], 0 }, 2, &[_]c_int{ span[1], xs[1] }, 2, &[_]c_int{ 1, 1 }, 2, s));
-        const gp = rowsGeometry(xs[1], out, span[1] - span[0], 1, ts[ts.len - 1], mode);
-        part.* = try projectRowsThru(s, xp, trellis, suh, svh, gp, null, mode.thru_bf16);
+    if (rows > ROWS_NAX_BF16_MAX and rows <= rowsMax(mode) and projectRowsI8Serves(x, trellis, suh, svh, mode)) {
+        return projectRowsI8(s, x, trellis, suh, svh, null);
     }
-    const joined = mlx.mlx_vector_array_new_data(&parts, parts.len);
-    defer _ = mlx.mlx_vector_array_free(joined);
-    var y: mlx.mlx_array = .{};
-    errdefer _ = mlx.mlx_array_free(y);
-    try mlx.check(mlx.mlx_concatenate_axis(&y, joined, 0, s));
-    return y;
+    const g = rowsGeometry(xs[1], out, rows, groups, ts[ts.len - 1], mode);
+    const chunk_cap: c_int = if (g.nax) ROWS_NAX_BF16_MAX else PROJECT_ROWS_MAX;
+    if (rows <= chunk_cap or rows > rowsMax(mode)) return projectRowsThru(s, x, trellis, suh, svh, g, null, mode.thru_bf16);
+    return projectRowsChunked(s, x, trellis, suh, svh, groups, rows, xs[1], out, ts[ts.len - 1], chunk_cap, mode);
 }
 
 /// `projectRows` over linears that share their input, stacked along the output (one trellis `[1, in/16, out/16, n]`,
@@ -1405,19 +1490,85 @@ pub fn projectRowsSegmented(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.ml
     if (xs.len != 2 or ts.len != 4 or ts[0] != 1) return error.BadExl3Shape;
     const out = ts[2] * 16;
     var segs: usize = 1;
+    var seg_starts: [4]c_int = .{ 0, out, out, out };
+    var seg_ends: [4]c_int = .{ out, out, out, out };
     var prev: c_int = 0;
     for (bounds) |b| {
         if (b < prev or b > out or @rem(b, 128) != 0) return error.BadExl3Shape;
-        if (b > prev and b < out) segs += 1;
+        if (b > prev and b < out) {
+            seg_ends[segs - 1] = b;
+            seg_starts[segs] = b;
+            seg_ends[segs] = out;
+            segs += 1;
+        }
         prev = b;
     }
     if (mlx.mlx_array_size(suh) != segs * @as(usize, @intCast(xs[1]))) return error.BadExl3Shape;
-    const g = rowsGeometry(xs[1], out, xs[0], 1, ts[3], mode);
-    const y = try projectRowsWith(s, x, trellis, suh, svh, g, try rowsKernel(g), bounds);
-    defer _ = mlx.mlx_array_free(y);
+    const rows = xs[0];
+    const g = rowsGeometry(xs[1], out, rows, 1, ts[3], mode);
+    const chunk_cap: c_int = if (g.nax) ROWS_NAX_BF16_MAX else PROJECT_ROWS_MAX;
+    if (rows <= chunk_cap or rows > rowsMax(mode)) {
+        const y = try projectRowsWith(s, x, trellis, suh, svh, g, try rowsKernel(g), bounds);
+        defer _ = mlx.mlx_array_free(y);
+        var flat = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(flat);
+        try mlx.check(mlx.mlx_reshape(&flat, y, &[_]c_int{rows * out}, 1, s));
+        return flat;
+    }
+    // Chunk along rows (`<= 16` NAX or `<= 8` SIMD) and reassemble each segment's contiguous `[rows, width]` block.
+    const max_chunks = @divExact(NAX_ROWS_MAX, PROJECT_ROWS_MAX);
+    const n_chunks: usize = @intCast(@divFloor(rows + chunk_cap - 1, chunk_cap));
+    if (n_chunks < 2 or n_chunks > max_chunks) return error.BadExl3Shape;
+    const base = @divFloor(rows, @as(c_int, @intCast(n_chunks)));
+    const rem = @rem(rows, @as(c_int, @intCast(n_chunks)));
+    var chunk_flats: [max_chunks]mlx.mlx_array = @splat(.{});
+    var chunk_lens: [max_chunks]c_int = undefined;
+    defer for (chunk_flats[0..n_chunks]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    var start: c_int = 0;
+    for (0..n_chunks) |ci| {
+        const len: c_int = base + @as(c_int, @intFromBool(@as(c_int, @intCast(ci)) < rem));
+        const stop = start + len;
+        chunk_lens[ci] = len;
+        var xp: mlx.mlx_array = .{};
+        defer _ = mlx.mlx_array_free(xp);
+        try mlx.check(mlx.mlx_slice(&xp, x, &[_]c_int{ start, 0 }, 2, &[_]c_int{ stop, xs[1] }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        const gp = rowsGeometry(xs[1], out, len, 1, ts[3], mode);
+        const yp = try projectRowsWith(s, xp, trellis, suh, svh, gp, try rowsKernel(gp), bounds);
+        defer _ = mlx.mlx_array_free(yp);
+        try mlx.check(mlx.mlx_reshape(&chunk_flats[ci], yp, &[_]c_int{len * out}, 1, s));
+        start = stop;
+    }
+    var seg_outs: [4]mlx.mlx_array = @splat(.{});
+    defer for (seg_outs[0..segs]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    for (0..segs) |si| {
+        const lo = seg_starts[si];
+        const hi = seg_ends[si];
+        var seg_parts: [max_chunks]mlx.mlx_array = @splat(.{});
+        defer for (seg_parts[0..n_chunks]) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        for (0..n_chunks) |ci| {
+            const clen = chunk_lens[ci];
+            try mlx.check(mlx.mlx_slice(&seg_parts[ci], chunk_flats[ci], &[_]c_int{lo * clen}, 1, &[_]c_int{hi * clen}, 1, &[_]c_int{1}, 1, s));
+        }
+        const sv = mlx.mlx_vector_array_new_data(&seg_parts, n_chunks);
+        defer _ = mlx.mlx_vector_array_free(sv);
+        try mlx.check(mlx.mlx_concatenate_axis(&seg_outs[si], sv, 0, s));
+    }
+    if (segs == 1) {
+        const only = seg_outs[0];
+        seg_outs[0] = .{};
+        return only;
+    }
+    const all_v = mlx.mlx_vector_array_new_data(&seg_outs, segs);
+    defer _ = mlx.mlx_vector_array_free(all_v);
     var flat = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(flat);
-    try mlx.check(mlx.mlx_reshape(&flat, y, &[_]c_int{xs[0] * out}, 1, s));
+    try mlx.check(mlx.mlx_concatenate_axis(&flat, all_v, 0, s));
     return flat;
 }
 
@@ -1438,7 +1589,7 @@ fn projectRowsKernel(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array
     const rows = @divExact(xs[0], groups);
     const in_dim = xs[1];
     const out_tiles = ts[ts.len - 2];
-    if (rows < 1 or rows > (if (g.nax) NAX_ROWS_MAX else PROJECT_ROWS_MAX) or @rem(in_dim, 128) != 0 or ts[ts.len - 3] * 16 != in_dim or @rem(out_tiles, 8) != 0) return error.BadExl3Shape;
+    if (rows < 1 or rows > (if (g.nax) ROWS_NAX_BF16_MAX else PROJECT_ROWS_MAX) or @rem(in_dim, 128) != 0 or ts[ts.len - 3] * 16 != in_dim or @rem(out_tiles, 8) != 0) return error.BadExl3Shape;
     switch (mlx.mlx_array_dtype(x)) {
         .float16, .bfloat16, .float32 => {},
         else => return error.BadExl3Shape,
@@ -2133,7 +2284,36 @@ var rows_nax_32_cfgs: kernel_src.CfgCache(Row32F16Key, 64) = .{};
 var rows_nax_32_prep_cfgs: kernel_src.CfgCache(Row32F16Key, 64) = .{};
 
 const Row32SlotsKey = struct { groups: c_int, rows: c_int };
-var row32_slots_cache: side_cache.SideCache(Row32SlotsKey, 16) = .{};
+var row32_slots_cache: side_cache.SideCache(Row32SlotsKey, 64) = .{};
+
+pub const Row32ScopeList = std.ArrayList(struct { key: Row32SlotsKey, arr: mlx.mlx_array });
+
+/// Per-execution `projectRowsI8` slot-index table scope (mirrors `linear.GemmScope`): built once per `(groups, rows)`
+/// on the active Cooler arena so dry recording and live narrow execution share identical traces with zero `PlanEscape`.
+var row32_scope: ?Row32ScopeList = null;
+
+pub fn beginRow32Scope() void {
+    std.debug.assert(row32_scope == null);
+    row32_scope = .empty;
+}
+
+pub fn endRow32Scope() void {
+    var list = row32_scope.?;
+    for (list.items) |e| _ = mlx.mlx_array_free(e.arr);
+    list.deinit(std.heap.page_allocator);
+    row32_scope = null;
+}
+
+pub fn suspendRow32Scope() ?Row32ScopeList {
+    const saved = row32_scope;
+    row32_scope = null;
+    return saved;
+}
+
+pub fn resumeRow32Scope(saved: ?Row32ScopeList) void {
+    std.debug.assert(row32_scope == null);
+    row32_scope = saved;
+}
 
 fn buildRow32Slots(groups: c_int, rows: c_int) !mlx.mlx_array {
     const total: usize = @intCast(groups * rows);
@@ -2147,13 +2327,23 @@ fn buildRow32Slots(groups: c_int, rows: c_int) !mlx.mlx_array {
 }
 
 fn getRow32Slots(s: mlx.mlx_stream, groups: c_int, rows: c_int) !struct { arr: mlx.mlx_array, owned: bool } {
-    const side = host_side.of(s);
     const key = Row32SlotsKey{ .groups = groups, .rows = rows };
+    if (row32_scope) |*list| {
+        for (list.items) |e| if (std.meta.eql(e.key, key)) return .{ .arr = e.arr, .owned = false };
+        const scope = host_side.enter(s);
+        defer scope.end();
+        const made = try buildRow32Slots(groups, rows);
+        list.append(std.heap.page_allocator, .{ .key = key, .arr = made }) catch {
+            _ = mlx.mlx_array_free(made);
+            return error.OutOfMemory;
+        };
+        return .{ .arr = made, .owned = false };
+    }
+    const side = host_side.of(s);
     if (row32_slots_cache.get(side, key)) |hit| return .{ .arr = hit, .owned = false };
     const scope = host_side.enter(s);
     defer scope.end();
     const made = try buildRow32Slots(groups, rows);
-    if (host_side.dry()) return .{ .arr = made, .owned = true };
     const kept = try row32_slots_cache.put(side, key, made);
     return .{ .arr = kept, .owned = false };
 }
@@ -2889,7 +3079,7 @@ test "exl3 multi-row mode: at the lm_head's shape a wide exact verify of 9 to 16
         const pool: usize = @intCast(NAX_ROWS_MAX);
         const ones = try alloc.alloc(u16, pool * out);
         for (0..pool) |r| @memcpy(ones[r * out ..][0..out], try rig.project(alloc, s, r, 1, .{ .exact = true }));
-        for ([_]usize{ 9, 13, 16 }) |rows| {
+        for ([_]usize{ 9, 13, 16, 17, 25, 32 }) |rows| {
             const many = try rig.project(alloc, s, 0, rows, .{ .exact = true, .wide = true });
             try std.testing.expectEqualSlices(u16, ones[0 .. rows * out], many);
         }
@@ -2914,10 +3104,10 @@ test "exl3 NAX multi-row: at 9 to 16 rows every row equals the one-row launch bi
     for ([_][3]usize{ .{ 1024, 256, 2 }, .{ 131072, 256, 1 } }) |sh| {
         const rig = try RowsRig.init(alloc, 0x9a16 + sh[0] + n, sh[0], sh[1], sh[2], n);
         const g1 = rowsGeometry(@intCast(sh[0]), @intCast(sh[1]), 1, @intCast(sh[2]), @intCast(n), exact);
-        var alone: [@as(usize, @intCast(NAX_ROWS_MAX))][]const u16 = undefined;
+        var alone: [@as(usize, @intCast(ROWS_NAX_BF16_MAX))][]const u16 = undefined;
         for (&alone, 0..) |*a, r| a.* = try rig.run(alloc, r, 1, g1, try rowsKernel(g1));
         // 9 and 16 rows stage the two chunk widths `rowsChunk` gives past eight.
-        for ([_]usize{ 9, @intCast(NAX_ROWS_MAX) }) |rows| {
+        for ([_]usize{ 9, @intCast(ROWS_NAX_BF16_MAX) }) |rows| {
             const g = rowsGeometry(@intCast(sh[0]), @intCast(sh[1]), @intCast(rows), @intCast(sh[2]), @intCast(n), exact);
             const many = try rig.run(alloc, 0, rows, g, try rowsKernel(g));
             for (0..sh[2]) |grp| for (0..rows) |r|
@@ -2944,10 +3134,10 @@ test "exl3 NAX joined rows: one launch at every row total gives each row its one
         const rig = try RowsRig.init(alloc, 0x70a1 + sh[0] + n, sh[0], sh[1], sh[2], n);
         const g1 = rowsGeometry(@intCast(sh[0]), @intCast(sh[1]), 1, @intCast(sh[2]), @intCast(n), exact);
         dyn_rows = false;
-        var alone: [@as(usize, @intCast(NAX_ROWS_MAX))][]const u16 = undefined;
+        var alone: [@as(usize, @intCast(ROWS_NAX_BF16_MAX))][]const u16 = undefined;
         for (&alone, 0..) |*a, r| a.* = try rig.run(alloc, r, 1, g1, try rowsKernel(g1));
         dyn_rows = true;
-        for (1..@as(usize, @intCast(NAX_ROWS_MAX)) + 1) |rows| {
+        for (1..@as(usize, @intCast(ROWS_NAX_BF16_MAX)) + 1) |rows| {
             const g = rowsGeometry(@intCast(sh[0]), @intCast(sh[1]), @intCast(rows), @intCast(sh[2]), @intCast(n), exact);
             const many = try rig.run(alloc, 0, rows, g, try rowsKernel(g));
             for (0..sh[2]) |grp| for (0..rows) |r| {
@@ -3493,7 +3683,7 @@ fn checkFlashNextParity(
         a.* = try evalU16Bits(alloc, s, y1, out_dim, dt);
     }
 
-    for ([_]usize{ 2, 4, 9, max_rows }) |rows| {
+    for ([_]usize{ 2, 4, 9, @intCast(ROWS_NAX_BF16_MAX), 17, max_rows }) |rows| {
         const xm = try host_side.made(mlx.mlx_array_new_data(x_h.ptr, &.{ @intCast(rows), @intCast(in_dim) }, 2, dt));
         defer _ = mlx.mlx_array_free(xm);
         const ym = if (bounds) |b|
@@ -3508,7 +3698,7 @@ fn checkFlashNextParity(
     if (check_dyn) {
         dyn_rows = true;
         defer dyn_rows = false;
-        for ([_]usize{ 1, 2, 9, max_rows }) |rows| {
+        for ([_]usize{ 1, 2, 9, @intCast(ROWS_NAX_BF16_MAX) }) |rows| {
             const xm = try host_side.made(mlx.mlx_array_new_data(x_h.ptr, &.{ @intCast(rows), @intCast(in_dim) }, 2, dt));
             defer _ = mlx.mlx_array_free(xm);
             const ym = if (bounds) |b|
@@ -3549,7 +3739,8 @@ test "exl3 NAX_TUNED Flash-Next shapes keep UNR=2, guard Ultra and shared-expert
                     try t.expectEqual(@as(c_int, 2), g.unr);
                     try t.expectEqual(c.nsplit == 1, rowsFolds(g));
                     try t.expectEqual(@as(c_int, 0), @rem(g.chunk, 128));
-                    if (rows == @as(usize, @intCast(NAX_ROWS_MAX))) try t.expectEqual(@as(c_int, 256), g.chunk);
+                    if (rows == @as(usize, @intCast(ROWS_NAX_BF16_MAX))) try t.expectEqual(@as(c_int, 256), g.chunk);
+                    if (rows == @as(usize, @intCast(NAX_ROWS_MAX))) try t.expectEqual(@as(c_int, 128), g.chunk);
                 }
                 const g2 = rowsGeometry(c.in, c.out, 1, 2, n, exact_wide);
                 try t.expect(g2.nax);
@@ -3663,5 +3854,126 @@ test "exl3 one-row Q-up: wide NAX uses the measured GPU and shard shapes" {
         defer profile.end();
         const l: RowsLaunch = .{ .in_dim = 1280, .out_dim = case.out_dim, .rows = 1, .groups = 1, .n = 80, .out_dt = .bfloat16 };
         try std.testing.expectEqual(case.tgrp, widenedNaxGeometry(mlx.engine.stream(), l, geom).tgrp);
+    }
+}
+
+test "exl3 projectRows i8_row32: routes 17..32 rows through projectRowsI8 across groups, dtypes, and Row32Scope" {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s) or !kernels.gemmNaxOn()) return error.SkipZigTest;
+    const dec = exl3.Decode.tabled(.spec1, .w15);
+    try dec.requireTable();
+    const prev_dec = kernels.activeDecode();
+    defer kernels.setDecodeParams(prev_dec);
+    kernels.setDecodeParams(dec);
+
+    const was = mlx.engine.enabled;
+    defer mlx.engine.enabled = was;
+    mlx.engine.enabled = true;
+    const es = mlx.engine.stream();
+    const eng = mlx.engine.enter(es);
+    defer eng.end();
+
+    const Shape = struct { in: usize, out: usize, groups: usize, n: u32, dt: mlx.mlx_dtype };
+    const shapes = [_]Shape{
+        .{ .in = 512, .out = 512, .groups = 1, .n = 96, .dt = .bfloat16 },
+        .{ .in = 512, .out = 512, .groups = 1, .n = 96, .dt = .float32 },
+        .{ .in = 256, .out = 512, .groups = 8, .n = 96, .dt = .bfloat16 },
+    };
+    const mode_i8: Mode = .{ .exact = true, .wide = true, .i8_row32 = true };
+    const mode_bf16: Mode = .{ .exact = true, .wide = true, .i8_row32 = false };
+
+    beginRow32Scope();
+    defer endRow32Scope();
+
+    for (shapes, 0..) |sh, si| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const rig = try RowsRig.init(a, 0x3281 + si, sh.in, sh.out, sh.groups, sh.n);
+        const rate: exl3.Rate = .{ .n = sh.n };
+        const tr = try host_side.made(mlx.mlx_array_new_data(rig.tr.ptr, &[_]c_int{ @intCast(sh.groups), @intCast(sh.in / 16), @intCast(sh.out / 16), @intCast(rate.halfwords()) }, 4, .uint16));
+        defer _ = mlx.mlx_array_free(tr);
+        const suh = try host_side.made(mlx.mlx_array_new_data(rig.suh.ptr, &[_]c_int{ @intCast(sh.groups), @intCast(sh.in) }, 2, .float16));
+        defer _ = mlx.mlx_array_free(suh);
+        const svh = try host_side.made(mlx.mlx_array_new_data(rig.svh.ptr, &[_]c_int{ @intCast(sh.groups), @intCast(sh.out) }, 2, .float16));
+        defer _ = mlx.mlx_array_free(svh);
+
+        for ([_]usize{ 17, 24, 32 }) |rows| {
+            const xs = try a.alloc(u16, sh.groups * rows * sh.in);
+            const pool: usize = @intCast(NAX_ROWS_MAX);
+            for (0..sh.groups) |g| @memcpy(xs[g * rows * sh.in ..][0 .. rows * sh.in], rig.xh[g * pool * sh.in ..][0 .. rows * sh.in]);
+            const x16 = try host_side.made(mlx.mlx_array_new_data(xs.ptr, &[_]c_int{ @intCast(sh.groups * rows), @intCast(sh.in) }, 2, .float16));
+            defer _ = mlx.mlx_array_free(x16);
+            var x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_astype(&x, x16, sh.dt, es));
+            try mlx.check(mlx.mlx_array_eval(x));
+
+            try t.expect(projectRowsI8Serves(x, tr, suh, svh, mode_i8));
+            const y_i8 = try projectRows(es, x, tr, suh, svh, mode_i8);
+            defer _ = mlx.mlx_array_free(y_i8);
+            const y_bf = try projectRows(es, x, tr, suh, svh, mode_bf16);
+            defer _ = mlx.mlx_array_free(y_bf);
+            try t.expectEqual(sh.dt, mlx.mlx_array_dtype(y_i8));
+            try t.expectEqual(sh.dt, mlx.mlx_array_dtype(y_bf));
+
+            var y_i8_f32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(y_i8_f32);
+            try mlx.check(mlx.mlx_astype(&y_i8_f32, y_i8, .float32, es));
+            try mlx.check(mlx.mlx_array_eval(y_i8_f32));
+            var y_bf_f32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(y_bf_f32);
+            try mlx.check(mlx.mlx_astype(&y_bf_f32, y_bf, .float32, es));
+            try mlx.check(mlx.mlx_array_eval(y_bf_f32));
+
+            const n_elem = sh.groups * rows * sh.out;
+            const a_ptr = mlx.mlx_array_data_float32(y_i8_f32).?;
+            const b_ptr = mlx.mlx_array_data_float32(y_bf_f32).?;
+            var err_sq: f64 = 0;
+            var ref_sq: f64 = 0;
+            for (0..n_elem) |i| {
+                try t.expect(std.math.isFinite(a_ptr[i]));
+                const d = @as(f64, a_ptr[i]) - @as(f64, b_ptr[i]);
+                err_sq += d * d;
+                ref_sq += @as(f64, b_ptr[i]) * @as(f64, b_ptr[i]);
+            }
+            const rel_rms = @sqrt(err_sq / @max(ref_sq, 1e-12));
+            try t.expect(rel_rms < 0.03);
+        }
+    }
+
+    // Vocab-head (`lm_head`) monotonicity: with `lm_head_nax = false, i8_row32 = true` when INT8 is unavailable
+    // (`int8_prefill_force = false`), `rowsGeometry` stays SIMD (`g.nax == false`) at both 24 rows and 8-row chunks
+    // so `projectRows` falls back cleanly to 3x8 SIMD chunking without `error.BadExl3Shape`.
+    {
+        const lm_mode: Mode = .{ .exact = true, .wide = true, .lm_head_nax = false, .i8_row32 = true };
+        for ([_][2]c_int{ .{ 5120, 129280 }, .{ 3072, 120832 } }) |vh| {
+            try t.expect(!rowsGeometry(vh[0], vh[1], 24, 1, 32, lm_mode).nax);
+            try t.expect(!rowsGeometry(vh[0], vh[1], 8, 1, 32, lm_mode).nax);
+        }
+        const prev_i8 = kernels.int8_prefill_force;
+        defer kernels.int8_prefill_force = prev_i8;
+        kernels.int8_prefill_force = false;
+        const in_d: c_int = 3072;
+        const out_d: c_int = 120832;
+        const rows_v: c_int = 24;
+        var x_v = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_v);
+        try mlx.check(mlx.mlx_zeros(&x_v, &[_]c_int{ rows_v, in_d }, 2, .bfloat16, es));
+        var tr_v = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(tr_v);
+        try mlx.check(mlx.mlx_zeros(&tr_v, &[_]c_int{ 1, @divExact(in_d, 16), @divExact(out_d, 16), 32 }, 4, .uint16, es));
+        var suh_v = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(suh_v);
+        try mlx.check(mlx.mlx_zeros(&suh_v, &[_]c_int{ 1, in_d }, 2, .float16, es));
+        var svh_v = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(svh_v);
+        try mlx.check(mlx.mlx_zeros(&svh_v, &[_]c_int{ 1, out_d }, 2, .float16, es));
+        try t.expect(!projectRowsI8Serves(x_v, tr_v, suh_v, svh_v, lm_mode));
+        const y_v = try projectRows(es, x_v, tr_v, suh_v, svh_v, lm_mode);
+        defer _ = mlx.mlx_array_free(y_v);
+        try mlx.check(mlx.mlx_array_eval(y_v));
+        try t.expectEqualSlices(c_int, &.{ rows_v, out_d }, mlx.getShape(y_v));
     }
 }

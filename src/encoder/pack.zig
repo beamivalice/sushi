@@ -2,9 +2,44 @@ const std = @import("std");
 const source = @import("source.zig");
 const st = @import("safetensors.zig");
 const shard_mod = @import("shard.zig");
+const io_util = @import("mlx_host").io_util;
 const exl3 = @import("sushi_exl3");
 
 pub const Error = error{ UnknownSourceTensor, TrunkShapeUnsupported } || std.mem.Allocator.Error;
+
+/// Opens `out_dir` for a fresh or resumed conversion:
+/// - Fresh (`!resuming`): creates `out_dir` if missing and refuses non-empty directories (`error.OutputNotEmpty`).
+/// - Resumed (`resuming`): never creates a missing directory; refuses missing or empty directories
+///   (`error.ResumeNothingToResume`) and finished packs carrying `config.json` (`error.ResumePackComplete`).
+pub fn openOutputDir(io: std.Io, out_dir: []const u8, resuming: bool) !std.Io.Dir {
+    const cwd = std.Io.Dir.cwd();
+    if (!resuming) {
+        try io_util.makeDirPath(io, out_dir);
+        var out = try cwd.openDir(io, out_dir, .{ .iterate = true });
+        errdefer out.close(io);
+        var it = out.iterate();
+        if (try it.next(io) != null) return error.OutputNotEmpty;
+        return out;
+    }
+    var out = cwd.openDir(io, out_dir, .{ .iterate = true }) catch |err|
+        return if (err == error.FileNotFound) error.ResumeNothingToResume else err;
+    errdefer out.close(io);
+    if (out.statFile(io, "config.json", .{})) |_| return error.ResumePackComplete else |_| {}
+    var it = out.iterate();
+    if (try it.next(io) == null) return error.ResumeNothingToResume;
+    return out;
+}
+
+/// True when `dir` holds at least one published (non-hidden) `.safetensors` shard written by a prior run.
+pub fn hasPublishedShard(io: std.Io, dir: std.Io.Dir) !bool {
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (entry.name.len == 0 or entry.name[0] == '.') continue;
+        if (std.mem.endsWith(u8, entry.name, ".safetensors")) return true;
+    }
+    return false;
+}
 
 pub const flush_bytes: usize = 2 << 30;
 const write_chunk: usize = 1 << 30;
@@ -969,4 +1004,40 @@ test "pack: a config states an unquantized n-gram table as 16 bits, group 0" {
     const ngram = parsed.value.object.get("ngram_table").?.object;
     try t.expectEqual(@as(i64, 16), ngram.get("bits").?.integer);
     try t.expectEqual(@as(i64, 0), ngram.get("group_size").?.integer);
+}
+
+test "pack: openOutputDir refuses --resume on missing or empty dir without creating it, and hasPublishedShard ignores hidden temps" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    const missing = try std.fmt.allocPrint(t.allocator, "{s}/missing", .{root});
+    defer t.allocator.free(missing);
+    try t.expectError(error.ResumeNothingToResume, openOutputDir(io, missing, true));
+    try t.expectError(error.FileNotFound, tmp.dir.access(io, "missing", .{}));
+
+    try tmp.dir.createDirPath(io, "empty");
+    const empty_p = try std.fmt.allocPrint(t.allocator, "{s}/empty", .{root});
+    defer t.allocator.free(empty_p);
+    try t.expectError(error.ResumeNothingToResume, openOutputDir(io, empty_p, true));
+
+    // Fresh open succeeds on empty dir; non-empty dir refuses with OutputNotEmpty.
+    var fresh = try openOutputDir(io, empty_p, false);
+    defer fresh.close(io);
+    try fresh.writeFile(io, .{ .sub_path = ".layer-0.safetensors.tmp", .data = "tmp" });
+    try t.expectError(error.OutputNotEmpty, openOutputDir(io, empty_p, false));
+
+    // Hidden temp shard does not count as a published shard.
+    var resumed = try openOutputDir(io, empty_p, true);
+    defer resumed.close(io);
+    try t.expect(!try hasPublishedShard(io, resumed));
+    try resumed.writeFile(io, .{ .sub_path = "model-layer-00.safetensors", .data = "shard" });
+    try t.expect(try hasPublishedShard(io, resumed));
+
+    // Completed pack with config.json returns ResumePackComplete.
+    try resumed.writeFile(io, .{ .sub_path = "config.json", .data = "{}" });
+    try t.expectError(error.ResumePackComplete, openOutputDir(io, empty_p, true));
 }

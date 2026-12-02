@@ -28,6 +28,7 @@ pub const tests = .{
     @import("qwen4_exp.zig"),
     @import("qwen4_generate_test.zig"),
     @import("qwen4_shared.zig"),
+    @import("qwen4_sched.zig"),
     @import("qwen4_scheduler_test.zig"),
     @import("qwen4_drafter.zig"),
     @import("qwen4_pack_test.zig"),

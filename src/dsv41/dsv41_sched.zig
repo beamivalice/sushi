@@ -96,8 +96,11 @@ pub fn sampleJoinedRows(
     return @import("../arch/cooler.zig").sampleJoinedRows(xfm, &p.sample, 0, gens, rows, params, out);
 }
 
+/// Maximum concurrent request slots (decoupled from the 32-row grouped DSpark verify ceiling).
+pub const max_concurrent_slots: usize = @import("dsv41_store.zig").max_joined_slots;
+
 pub fn rowCap(config: *const ModelConfig) ?usize {
-    return group_sched.rowCapFrom(joinedRows(config));
+    return group_sched.rowCapFrom(@min(joinedRows(config), max_concurrent_slots));
 }
 
 pub fn modelBatches(xfm: *const Trunk) bool {
@@ -271,7 +274,7 @@ const GroupTraits = struct {
     }
 
     pub fn plainRowsCap(_: Model) usize {
-        return max_rows;
+        return @import("dsv41_store.zig").max_joined_slots;
     }
 
     pub fn draftBlockLen(m: Model) usize {
@@ -279,7 +282,7 @@ const GroupTraits = struct {
     }
 
     pub fn groupFitsCap(m: Model, cap: usize, n: usize) bool {
-        return m.cfg.dspark.block > 0 and n < cap;
+        return m.cfg.dspark.block > 0 and n <= @import("dsv41_store.zig").max_joined_slots and n < cap;
     }
 
     pub fn groupEligible(gen: *const Generator) bool {
@@ -956,6 +959,8 @@ test "streamed DeepSeek coolerRows joins rows when the expert cache holds at lea
     cfg.expert_cache_slots = 48;
     try std.testing.expectEqual(@min(sched.hwJoinedRowsMax(), @as(usize, 8)), coolerRows(&cfg).rows);
     cfg.expert_cache_slots = 96;
+    try std.testing.expectEqual(@min(sched.hwJoinedRowsMax(), @as(usize, 16)), coolerRows(&cfg).rows);
+    cfg.expert_cache_slots = 192;
     try std.testing.expectEqual(sched.hwJoinedRowsMax(), coolerRows(&cfg).rows);
     try std.testing.expect(batches(&cfg));
     cfg.cooler.for_test = false;
@@ -1728,4 +1733,49 @@ test "dsv41 evalGroupVerdicts batches multi-slot verdicts with greedy and seeded
         try testing.expectEqual(want[si], got[si]);
         try testing.expectEqual(@as(usize, want[si].accepted), accepteds[si]);
     }
+}
+
+test "dsv41 rows: c = 8 grouped DSpark allocates up to 32 rows while rowCap caps concurrent slots at 16" {
+    const testing = std.testing;
+    const store_mod = @import("dsv41_store.zig");
+
+    // On matrix hardware, DSv4.1 joins up to 32 total rows across at most 16 concurrent slots.
+    {
+        const scope = @import("sushi_exl3").device.forceMatrix(true);
+        defer scope.end();
+        var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_resident = true, .cooler = .{ .for_test = true } };
+        cfg.dsv41 = try dsv41_config.releaseStqForTest();
+        try testing.expectEqual(@as(usize, 32), coolerRows(&cfg).rows);
+        try testing.expectEqual(@as(?usize, store_mod.max_joined_slots), rowCap(&cfg));
+        try testing.expectEqual(@as(usize, 16), store_mod.max_joined_slots);
+    }
+
+    // c = 8 grouped DSpark with cap = 32 and block = 5 allocates 4 verify rows/slot (32 total, > 16).
+    try testing.expectEqual(@as(usize, 4), groupBudget(5, 32, 8, 8));
+    var draft_w: [8]u32 = undefined;
+    const min_d: [8]usize = @splat(1);
+    const max_d: [8]usize = @splat(5);
+    const priors: [8]f32 = @splat(0.85);
+    allocateDraftWidths(8, 32, &min_d, &max_d, &priors, 0, &draft_w);
+    var sum_draft: usize = 0;
+    for (draft_w) |w| {
+        try testing.expectEqual(@as(u32, 4), w);
+        sum_draft += w;
+    }
+    try testing.expectEqual(@as(usize, 32), sum_draft);
+
+    // Verify-row allocator (`group_policy.allocateGroupWidths`) schedules > 16 (full 32) rows for c = 8
+    // under realistic M5 NAX 32-row tile cost slope (fixed weight-stream base, low marginal row cost).
+    const high_p = [_]f32{ 0.92, 0.90, 0.88, 0.85 };
+    const probs: [8][]const f32 = @splat(&high_p);
+    const min_v: [8]usize = @splat(2);
+    const max_v: [8]usize = @splat(5);
+    var verify_w: [8]usize = undefined;
+    group_policy.allocateGroupWidths(8, 32, 35.0, 0.8, &min_v, &max_v, &probs, &verify_w);
+    var total_v: usize = 0;
+    for (verify_w) |w| {
+        try testing.expectEqual(@as(usize, 4), w);
+        total_v += w;
+    }
+    try testing.expectEqual(@as(usize, 32), total_v);
 }

@@ -341,8 +341,6 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
         self.config.ngram_bf16_dir = try allocator.dupe(u8, opts.ngram_bf16_dir);
     }
     try offline.refuse(&self.config, opts);
-    try offline.beforeLoad(&self.config, opts);
-    errdefer offline.afterUnload(&self.config);
     if (arch_flags.archFlagRefusal(&self.config, .{ .drop_expert = opts.drop_expert != 0, .ssd_prefetch = opts.ssd_prefetch != null })) |why| {
         log.err("{s}\n", .{why});
         return error.LaunchFlagUnsupported;
@@ -363,6 +361,8 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
         null,
         null,
     );
+    try offline.beforeLoad(&self.config, opts);
+    errdefer offline.afterUnload(&self.config);
     var cat_scope: load_settings.LoadCatalogScope = .{};
     cat_scope.enter(io, allocator, opts.model_dir, &self.config, null);
     defer cat_scope.deinit();
@@ -566,6 +566,27 @@ pub fn capturedSsdBudgetGb(config: *const model_mod.ModelConfig, flag_bytes: u64
     return flag_bytes >> 30;
 }
 
+/// Whether TF32 tiles are active on this process (`false` under `MLX_ENABLE_TF32=0` or on non-NAX GPUs).
+pub fn captureTf32Enabled() bool {
+    return @import("tensor/matmul.zig").tf32Units();
+}
+
+/// Atomically stamps `"tf32": <bool>` onto `<out_dir>/baseline.json` so teacher fixtures record TF32 state.
+pub fn stampBaselineTf32(allocator: std.mem.Allocator, io: std.Io, out_dir: []const u8, tf32_enabled: bool) !void {
+    var dir = try std.Io.Dir.cwd().openDir(io, out_dir, .{});
+    defer dir.close(io);
+    const raw = try dir.readFileAlloc(io, "baseline.json", allocator, .limited(16 * 1024 * 1024));
+    defer allocator.free(raw);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.BadBaselineJson;
+    try parsed.value.object.put(parsed.arena.allocator(), "tf32", .{ .bool = tf32_enabled });
+    const out_raw = try std.json.Stringify.valueAlloc(allocator, parsed.value, .{ .whitespace = .indent_2 });
+    defer allocator.free(out_raw);
+    try dir.writeFile(io, .{ .sub_path = "baseline.json.tmp", .data = out_raw });
+    try dir.rename("baseline.json.tmp", dir, "baseline.json", io);
+}
+
 pub fn runCapture(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, opts: Options, out: *Out) !void {
     fp8_block.reference_route = true;
     defer fp8_block.reference_route = false;
@@ -653,6 +674,7 @@ pub fn runCapture(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, opts: Op
         .top_k = opts.top_k,
         .elapsed_secs = elapsed_secs,
     }, records.items);
+    try stampBaselineTf32(allocator, io, opts.out_dir, captureTf32Enabled());
     const peak_bytes = gpu_mem.peakBytes();
     out.print("[kld] captured {d} prompts x {d} tokens into {s} in {d:.1}s (mean strict NLL {d:.9}, peak active {d:.2} GB)\n", .{
         records.items.len,
@@ -1400,4 +1422,46 @@ test "kld: --memory-budget-gb parses 1-decimal-digit GiB and refuses combination
     }
     try testing.expectError(error.ConflictingBudgetFlags, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--memory-budget-gb", "46", "--ssd-budget-gb", "41" }));
     try testing.expectError(error.ConflictingBudgetFlags, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--ssd-budget-gb", "41", "--memory-budget-gb", "46" }));
+}
+
+test "kld: stampBaselineTf32 records tf32 state in baseline.json and preserves readBaseline" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try fixture_mod.writeBaseline(a, io, root, .{
+        .label = "teacher",
+        .model = "/m",
+        .run = "teacher",
+        .kv_cache_format = "bf16",
+        .inference_profile = "greedy",
+        .prompt_set = "standard4",
+        .ssd_budget_gb = 0,
+        .tokens_per_prompt = 4,
+        .top_k = 10,
+        .elapsed_secs = 0.1,
+    }, &.{});
+    try stampBaselineTf32(a, io, root, false);
+    {
+        const raw = try tmp.dir.readFileAlloc(io, "baseline.json", a, .limited(1 << 20));
+        defer a.free(raw);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(false, parsed.value.object.get("tf32").?.bool);
+    }
+    var base = try fixture_mod.readBaseline(a, io, root);
+    defer base.deinit();
+    try testing.expectEqualStrings("teacher", base.label);
+    try testing.expectEqualStrings("bf16", base.kv_cache_format);
+
+    try stampBaselineTf32(a, io, root, true);
+    {
+        const raw = try tmp.dir.readFileAlloc(io, "baseline.json", a, .limited(1 << 20));
+        defer a.free(raw);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(true, parsed.value.object.get("tf32").?.bool);
+    }
 }

@@ -25,7 +25,7 @@ FAIL=0
 TOTAL=0
 
 MODEL=$(eval echo "$MODEL")
-if [ ! -d "$MODEL" ]; then echo "SKIP: model not found at $MODEL"; exit 0; fi
+if [ ! -d "$MODEL" ]; then echo "SKIP: model not found at $MODEL"; exit 3; fi
 if [ ! -x "./zig-out/bin/sushi" ]; then
     echo "FAIL: sushi not built — run 'zig build -Doptimize=ReleaseFast' first"
     exit 1

@@ -29,7 +29,7 @@ STEP=${TEST_STEP:-test}
 
 if [ ! -x "$ZIG" ]; then
   echo "SKIP: no $ZIG (run ./scripts/fetch-zig.sh)"
-  exit 0
+  exit 3
 fi
 
 # The run step is cached on success, so a second invocation would prove nothing.

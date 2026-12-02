@@ -359,7 +359,7 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
     {
         try core.beginRecording(.{ .dry = .{ .driver = driver, .fill = fill } }, &rec);
         defer core.endRecording() catch {};
-        const scope: ?GemmScope = if (probe.phase == .wide or probe.phase == .joined or probe.phase == .draft_batch or (probe.phase == .forward and probe.rows > 1)) try GemmScope.begin() else null;
+        const scope: ?GemmScope = if (probe.phase == .wide or probe.phase == .joined or probe.phase == .draft_batch or probe.phase == .finish_verify_joined or (probe.phase == .forward and probe.rows > 1)) try GemmScope.begin() else null;
         defer if (scope) |sc| sc.end();
 
         switch (probe.phase) {
@@ -499,7 +499,7 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, chunk_max: usize,
     p.* = .{
         .gpa = gpa,
         .reach = reach,
-        .joined = if (joined > 1) @min(joined, 16) else 0,
+        .joined = if (joined > 1) @min(joined, @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX))) else 0,
     };
     errdefer p.deinit();
 
@@ -634,11 +634,12 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, chunk_max: usize,
 
         const max_p0 = reach -| 1;
         const pend_p0 = pendPos(max_p0, max_r);
-        const nrows_list = [_]usize{ 2, p.joined };
+        const max_plain = @min(p.joined, store_mod.max_joined_slots);
+        const nrows_list = [_]usize{ 2, max_plain };
         for (nrows_list, 0..) |nrows, ni| {
             if (ni > 0 and nrows == nrows_list[0]) continue;
-            var groups: [16]u32 = @splat(1);
-            var ns: [16]usize = @splat(max_p0);
+            var groups: [store_mod.max_joined_slots]u32 = @splat(1);
+            var ns: [store_mod.max_joined_slots]usize = @splat(max_p0);
             try measureProbe(m, p, .{
                 .phase = .joined,
                 .rows = nrows,
@@ -648,7 +649,7 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, chunk_max: usize,
                 .route_spec = m.route_spec,
             });
             probes += 1;
-            if (nrows == p.joined) {
+            if (nrows == max_plain) {
                 if (m.lazy_head) {
                     try measureProbe(m, p, .{
                         .phase = .joined,
@@ -1579,7 +1580,11 @@ pub fn runFinishVerifyJoined(m: *Model, reqs: []const *dsv41_model.Request, acce
     const p = m.plans orelse return dsv41_forward.finishVerifyJoined(m, reqs, accepteds);
     var narrow = try p.host.beginNarrow();
     defer narrow.deinit();
-    try dsv41_forward.finishVerifyJoined(m, reqs, accepteds);
+    {
+        const scope = try GemmScope.begin();
+        defer scope.end();
+        try dsv41_forward.finishVerifyJoined(m, reqs, accepteds);
+    }
     try narrow.finish();
 }
 
@@ -1939,7 +1944,7 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     d.add("manifest scope", &in.manifest_key.scope);
     d.add("manifest build", &in.manifest_key.build);
     d.addInt("reach", in.reach);
-    d.addInt("joined", if (in.joined > 1) @min(in.joined, 16) else 0);
+    d.addInt("joined", if (in.joined > 1) @min(in.joined, @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX))) else 0);
     d.addInt("chunk max", in.chunk_max);
     d.addInt("lazy head", @intFromBool(in.lazy_head));
     d.addInt("route spec", @intFromBool(in.route_spec));
@@ -2082,7 +2087,7 @@ pub fn restoreFromEnvelope(
     p.* = .{
         .gpa = gpa,
         .reach = reach,
-        .joined = if (joined > 1) @min(joined, 16) else 0,
+        .joined = if (joined > 1) @min(joined, @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX))) else 0,
         .narrow = .{ .scratch = env.narrow.scratch, .host = env.narrow.host },
         .encode = .{ .scratch = env.encode.scratch, .host = env.encode.host },
         .envelope_key = env.key,

@@ -245,6 +245,7 @@ pub const DiskTier = struct {
         defer if (root.ptr != shared.ptr) allocator.free(shared);
         errdefer allocator.free(root);
         try io_util.makeDirPath(io, base_dir);
+        _ = disk_placement.ensureCacheRootSentinel(io, base_dir);
         // The gate keeps a stale clear from deleting the namespace between this tier's mkdir and its lock.
         const gate = try disk_placement.lockNamespaceGate(io, base_dir, fingerprint);
         var lock: ?std.Io.File = null;

@@ -1,5 +1,4 @@
 const std = @import("std");
-const io_util = @import("mlx_host").io_util;
 const mlx = @import("mlx_host").mlx;
 const api = @import("sushi_exl3");
 const format = api.format;
@@ -529,19 +528,15 @@ pub fn run(
         try checkLayerInputs(allocator, io, opts, &src, geom.layers, existing, sink);
     }
 
-    try io_util.makeDirPath(io, opts.out_dir);
-    var out = try cwd.openDir(io, opts.out_dir, .{ .iterate = true });
+    var out = try pack.openOutputDir(io, opts.out_dir, opts.resuming);
     defer out.close(io);
-    const fresh = try dirIsEmpty(io, out);
-    if (!fresh and !opts.resuming) return error.OutputNotEmpty;
 
     const key = try policyKey(allocator, opts, trunk_bits, trunk_group);
     defer allocator.free(key);
     var progress = Progress{ .policy = key };
     var stored_overrides: ?std.json.Parsed(Progress) = null;
     defer if (stored_overrides) |p| p.deinit();
-    if (!fresh) {
-        if (out.access(io, "config.json", .{})) |_| return error.ResumePackComplete else |_| {}
+    if (opts.resuming) {
         const raw = out.readFileAlloc(io, progress_name, allocator, .limited(16 << 20)) catch return error.ResumeNothingToResume;
         defer allocator.free(raw);
         const parsed = std.json.parseFromSlice(Progress, allocator, raw, .{ .allocate = .alloc_always }) catch return error.ResumeNothingToResume;
@@ -1065,6 +1060,34 @@ test "driver: a run that fails after layer 0 resumes at layer 1, and a changed p
     try empty.dir.createDirPath(io, "x");
     try empty.dir.writeFile(io, .{ .sub_path = "x/stray.txt", .data = "x" });
     try t.expectError(error.ResumeNothingToResume, run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, nothing, true), null, null));
+}
+
+test "driver: --resume into a missing or empty --out refuses with ResumeNothingToResume and creates nothing" {
+    const t = std.testing;
+    const io = t.io;
+    var work = t.tmpDir(.{});
+    defer work.cleanup();
+    try work.dir.createDirPath(io, "src");
+    var src_dir = try work.dir.openDir(io, "src", .{});
+    defer src_dir.close(io);
+    try writeTinySource(t.allocator, io, src_dir);
+    const model = try tmpPath(t.allocator, &work, "src");
+    defer t.allocator.free(model);
+
+    // Missing --out directory must be refused without creating it.
+    const missing = try tmpPath(t.allocator, &work, "missing-out");
+    defer t.allocator.free(missing);
+    try t.expectError(error.ResumeNothingToResume, run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, missing, true), null, null));
+    try t.expectError(error.FileNotFound, work.dir.access(io, "missing-out", .{}));
+
+    // Existing empty --out directory must be refused without writing progress state.
+    try work.dir.createDirPath(io, "empty-out");
+    const empty_out = try tmpPath(t.allocator, &work, "empty-out");
+    defer t.allocator.free(empty_out);
+    try t.expectError(error.ResumeNothingToResume, run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, empty_out, true), null, null));
+    var od = try work.dir.openDir(io, "empty-out", .{ .iterate = true });
+    defer od.close(io);
+    try t.expect(try dirIsEmpty(io, od));
 }
 
 test "driver: the layer kinds a calibrator reads from Info outlive the call that prepared it" {

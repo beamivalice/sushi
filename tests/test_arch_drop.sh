@@ -113,7 +113,7 @@ if [ -z "$drops$alone" ]; then
 fi
 if [ ! -x "$ZIG" ]; then
   echo "  SKIP: no $ZIG (run ./scripts/fetch-zig.sh)"
-  [ $FAIL -eq 0 ] && exit 0
+  [ $FAIL -eq 0 ] && exit 3
   exit 1
 fi
 

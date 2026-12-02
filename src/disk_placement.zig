@@ -233,6 +233,103 @@ pub fn testSpaceProbe(path: []const u8) ?VolumeSpace {
     return test_space;
 }
 
+/// Sentinel marker stamped inside a prefix-cache root directory owned by sushi (`ensureCacheRootSentinel`).
+/// `sweepBase` refuses to lock or delete entries under any directory that lacks this marker
+/// (unless it is empty or contains only genuine legacy sushi cache metadata/namespaces).
+pub const CACHE_ROOT_SENTINEL = ".sushi-kv-cache-root";
+
+/// True when `name` is an entry directory created by sushi: `e<digits>` (e.g. `e1`, `e42`).
+pub fn isEntryDirName(name: []const u8) bool {
+    if (name.len < 2 or name[0] != 'e') return false;
+    for (name[1..]) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
+/// True when `name` is a private tier root created by `ownPrivateRoot`: `p<pid>-<seq>`.
+pub fn isPrivateRootName(name: []const u8) bool {
+    if (name.len < 4 or name[0] != 'p') return false;
+    const dash = std.mem.indexOfScalar(u8, name[1..], '-') orelse return false;
+    if (dash == 0 or dash + 2 >= name.len) return false;
+    for (name[1 .. 1 + dash]) |c| if (!std.ascii.isDigit(c)) return false;
+    for (name[2 + dash ..]) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
+/// True when `dir_name` inside `base` looks like an existing sushi prefix-cache namespace
+/// (holds `.lock`, `index.json`, a `v/` CAS layer, or an `e<digits>` entry with `meta.json`/`tokens.bin`).
+fn dirLooksLikeSushiNamespace(io: std.Io, base: std.Io.Dir, dir_name: []const u8) bool {
+    var d = base.openDir(io, dir_name, .{ .iterate = true }) catch return false;
+    defer d.close(io);
+    if (d.statFile(io, ROOT_LOCK_NAME, .{})) |_| return true else |_| {}
+    if (d.statFile(io, "index.json", .{})) |_| return true else |_| {}
+    if (d.openDir(io, "v", .{})) |vd_const| {
+        var vd = vd_const;
+        defer vd.close(io);
+        if (vd.statFile(io, "journal", .{})) |_| return true else |_| {}
+        if (vd.statFile(io, "snapshot", .{})) |_| return true else |_| {}
+        if (vd.openDir(io, "packs", .{})) |pd_const| {
+            var pd = pd_const;
+            pd.close(io);
+            return true;
+        } else |_| {}
+    } else |_| {}
+    var it = d.iterate();
+    while (it.next(io) catch null) |dent| {
+        if (dent.kind != .directory or !isEntryDirName(dent.name)) continue;
+        var ed = d.openDir(io, dent.name, .{}) catch continue;
+        defer ed.close(io);
+        if (ed.statFile(io, "meta.json", .{})) |_| return true else |_| {}
+        if (ed.statFile(io, "tokens.bin", .{})) |_| return true else |_| {}
+    }
+    return false;
+}
+
+fn isNamespaceGateName(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".gate") and isNamespaceName(name[0 .. name.len - 5]);
+}
+
+/// Verifies `base_dir` is a sushi prefix-cache root and stamps `CACHE_ROOT_SENTINEL` when safe:
+/// - Already has `CACHE_ROOT_SENTINEL` -> true.
+/// - Completely empty -> stamps sentinel and returns true.
+/// - Existing genuine legacy `~/.sushi/kv-cache` (contains only sushi cache namespaces/gates/`index.json`,
+///   plus optional `.DS_Store`, with zero foreign files/dirs) -> stamps sentinel and returns true.
+/// - Any directory containing foreign files or directories without the sentinel -> returns false
+///   without stamping or modifying anything.
+pub fn ensureCacheRootSentinel(io: std.Io, base_dir: []const u8) bool {
+    var base = std.Io.Dir.openDirAbsolute(io, base_dir, .{ .iterate = true }) catch return false;
+    defer base.close(io);
+    if (base.statFile(io, CACHE_ROOT_SENTINEL, .{})) |st| {
+        if (st.kind == .file) return true;
+    } else |_| {}
+
+    var non_ds: usize = 0;
+    var saw_sushi = false;
+    var it = base.iterate();
+    while (it.next(io) catch return false) |dent| {
+        if (dent.kind == .file and std.mem.eql(u8, dent.name, CACHE_ROOT_SENTINEL)) return true;
+        if (dent.kind == .file and std.mem.eql(u8, dent.name, ".DS_Store")) continue;
+        non_ds += 1;
+        if (dent.kind == .file and std.mem.eql(u8, dent.name, "index.json")) {
+            saw_sushi = true;
+            continue;
+        }
+        if (dent.kind == .file and isNamespaceGateName(dent.name)) {
+            saw_sushi = true;
+            continue;
+        }
+        if (dent.kind == .directory and isNamespaceName(dent.name) and dirLooksLikeSushiNamespace(io, base, dent.name)) {
+            saw_sushi = true;
+            continue;
+        }
+        // Foreign file, symlink, or non-sushi directory: never stamp or sweep this root.
+        return false;
+    }
+    if (non_ds > 0 and !saw_sushi) return false;
+    const f = base.createFile(io, CACHE_ROOT_SENTINEL, .{ .truncate = false }) catch return false;
+    f.close(io);
+    return true;
+}
+
 /// Identity of the weights the persisted KV was computed against: absolute
 /// model dir + config.json size/mtime. A re-downloaded or re-quantized
 /// checkpoint rewrites config.json, which rolls the fingerprint and orphans
@@ -248,6 +345,10 @@ pub fn sweepBase(
     keep_root: []const u8,
     sibling_budget: u64,
 ) void {
+    if (!ensureCacheRootSentinel(io, base_dir)) {
+        log.warn("  [disk-cache] refusing to sweep {s}: directory is not a sushi prefix-cache root (missing {s})\n", .{ base_dir, CACHE_ROOT_SENTINEL });
+        return;
+    }
     var base = std.Io.Dir.openDirAbsolute(io, base_dir, .{ .iterate = true }) catch return;
     defer base.close(io);
 
@@ -301,7 +402,7 @@ pub fn sweepBase(
         var es = fpd.iterate();
         while (es.next(io) catch null) |dent| {
             if (dent.kind != .directory) continue;
-            if (dent.name.len < 2 or dent.name[0] != 'e') continue;
+            if (!isEntryDirName(dent.name)) continue;
             const e_abs = std.fmt.allocPrint(allocator, "{s}/{s}", .{ fp_abs, dent.name }) catch continue;
             const meta = std.fmt.allocPrint(allocator, "{s}/meta.json", .{e_abs}) catch {
                 allocator.free(e_abs);
@@ -372,7 +473,7 @@ fn sweepLayer(allocator: std.mem.Allocator, v: *prefix_vfs.Vfs, victims: anytype
     const now = v.nowNs();
     var strays: usize = 0;
     for (ents) |dent| {
-        if (!dent.is_dir or dent.name.len < 2 or dent.name[0] != 'e') continue;
+        if (!dent.is_dir or !isEntryDirName(dent.name)) continue;
         const files = v.iterate(allocator, dent.name) catch continue;
         defer prefix_vfs.Vfs.freeEntries(allocator, files);
         var bytes: u64 = 0;
@@ -453,7 +554,7 @@ pub fn privateRootIsLive(io: std.Io, ns_abs: []const u8) bool {
     defer d.close(io);
     var it = d.iterate();
     while (it.next(io) catch null) |dent| {
-        if (dent.kind != .directory or dent.name.len < 2 or dent.name[0] != 'p') continue;
+        if (dent.kind != .directory or !isPrivateRootName(dent.name)) continue;
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const sub = std.fmt.bufPrint(&buf, "{s}/{s}", .{ ns_abs, dent.name }) catch return true;
         if (rootIsLive(io, sub)) return true;
@@ -480,7 +581,7 @@ pub fn reapPrivateRoots(allocator: std.mem.Allocator, io: std.Io, root_abs: []co
     defer d.close(io);
     var it = d.iterate();
     while (it.next(io) catch null) |dent| {
-        if (dent.kind != .directory or dent.name.len < 2 or dent.name[0] != 'p') continue;
+        if (dent.kind != .directory or !isPrivateRootName(dent.name)) continue;
         const sub = std.fmt.allocPrint(allocator, "{s}/{s}", .{ root_abs, dent.name }) catch continue;
         defer allocator.free(sub);
         const lock = (lockRoot(io, sub) catch continue) orelse continue;
@@ -798,6 +899,7 @@ test "DiskTier: hard-linked chunks are counted once by the root-wide sweep and t
     const base = try testTmpRoot(&tmp, io, &buf);
 
     const chunk: [1000]u8 = @splat(0);
+    try tmp.dir.writeFile(io, .{ .sub_path = CACHE_ROOT_SENTINEL, .data = "" });
     try tmp.dir.createDirPath(io, "fp-shared/e1");
     try tmp.dir.createDirPath(io, "fp-shared/e2");
     try tmp.dir.writeFile(io, .{ .sub_path = "fp-shared/e1/c000000.safetensors", .data = &chunk });
@@ -1034,4 +1136,85 @@ test "volumeSpace: sushi_volume_free_for_use returns 0 on empty or invalid UTF-8
     try testing.expectEqual(@as(u64, 0), sushi_volume_free_for_use(""));
     try testing.expectEqual(@as(u64, 0), sushi_volume_free_for_use("\xff"));
     try testing.expect(sushi_volume_free_for_use("/") > 0);
+}
+
+test "H-05: sweepBase never locks or deletes foreign e1/p1 directories without sentinel" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try testTmpRoot(&tmp, io, &buf);
+
+    // Foreign directory layout: no sushi sentinel, contains both direct e1/p1 and nested e1/p1/p123-0 aged past STRAY_MIN_AGE_NS.
+    const dirs = [_][]const u8{
+        "e1",
+        "p1",
+        "foreign_app/e1",
+        "foreign_app/p1",
+        "foreign_app/p123-0",
+    };
+    const aged: std.Io.Timestamp = .{
+        .nanoseconds = std.Io.Timestamp.now(io, .real).nanoseconds - 2 * @as(i96, @intCast(STRAY_MIN_AGE_NS)),
+    };
+    for (dirs) |d| {
+        try tmp.dir.createDirPath(io, d);
+        const fpath = try std.fmt.allocPrint(testing.allocator, "{s}/precious.txt", .{d});
+        defer testing.allocator.free(fpath);
+        try tmp.dir.writeFile(io, .{ .sub_path = fpath, .data = "do not delete" });
+        try tmp.dir.setTimestamps(io, fpath, .{ .modify_timestamp = .{ .new = aged } });
+    }
+
+    const other = try std.fmt.allocPrint(testing.allocator, "{s}/keep-unused", .{base});
+    defer testing.allocator.free(other);
+    sweepBase(testing.allocator, io, base, other, 0);
+
+    // Every foreign directory and file must survive untouched, and NO `.lock` or sentinel may be created.
+    for (dirs) |d| {
+        const fpath = try std.fmt.allocPrint(testing.allocator, "{s}/precious.txt", .{d});
+        defer testing.allocator.free(fpath);
+        try testing.expect(tmp.dir.statFile(io, fpath, .{}) catch null != null);
+        const lpath = try std.fmt.allocPrint(testing.allocator, "{s}/.lock", .{d});
+        defer testing.allocator.free(lpath);
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, lpath, .{}));
+    }
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "foreign_app/.lock", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, ".sushi-kv-cache-root", .{}));
+}
+
+test "H-05: legacy genuine sushi cache root upgrades with sentinel while mixed foreign root is refused" {
+    const io = std.testing.io;
+    // Arm 1: genuine pre-sentinel legacy cache root (only 16-hex sushi namespace with meta.json) stamps sentinel and sweeps.
+    {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var buf: [512]u8 = undefined;
+        const base = try testTmpRoot(&tmp, io, &buf);
+        try tmp.dir.createDirPath(io, "0123456789abcdef/e1");
+        try tmp.dir.writeFile(io, .{ .sub_path = "0123456789abcdef/e1/meta.json", .data = "{}" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "0123456789abcdef/e1/c000000.safetensors", .data = "0123456789" });
+        const other = try std.fmt.allocPrint(testing.allocator, "{s}/fedcba9876543210", .{base});
+        defer testing.allocator.free(other);
+
+        sweepBase(testing.allocator, io, base, other, 0);
+        try testing.expect(tmp.dir.statFile(io, CACHE_ROOT_SENTINEL, .{}) catch null != null);
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "0123456789abcdef/e1/meta.json", .{}));
+    }
+    // Arm 2: directory containing a sushi namespace PLUS a foreign directory refuses to stamp or sweep.
+    {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var buf: [512]u8 = undefined;
+        const base = try testTmpRoot(&tmp, io, &buf);
+        try tmp.dir.createDirPath(io, "0123456789abcdef/e1");
+        try tmp.dir.writeFile(io, .{ .sub_path = "0123456789abcdef/e1/meta.json", .data = "{}" });
+        try tmp.dir.createDirPath(io, "documents/e1");
+        try tmp.dir.writeFile(io, .{ .sub_path = "documents/e1/keep.txt", .data = "keep" });
+        const other = try std.fmt.allocPrint(testing.allocator, "{s}/fedcba9876543210", .{base});
+        defer testing.allocator.free(other);
+
+        sweepBase(testing.allocator, io, base, other, 0);
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, CACHE_ROOT_SENTINEL, .{}));
+        try testing.expect(tmp.dir.statFile(io, "0123456789abcdef/e1/meta.json", .{}) catch null != null);
+        try testing.expect(tmp.dir.statFile(io, "documents/e1/keep.txt", .{}) catch null != null);
+    }
 }

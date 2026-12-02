@@ -793,6 +793,10 @@ pub fn Ops(comptime DiskTier: type) type {
             e.spec_bytes = 0;
             e.spec_dflash = null;
             e.spec_mtp = null;
+            // Trim or invalidate QSA history past `p` so stale rows from the cut tail
+            // can never survive on disk and corrupt a subsequent diverged continuation.
+            var qsa_added: u64 = 0;
+            trimOrInvalidateQsaOnCut(self, e, dir_abs, p, &freed, &qsa_added);
             const tail: u64 = @as(u64, e.tokens.len - p) * 4;
             self.allocator.free(e.tokens);
             e.tokens = tokens;
@@ -805,13 +809,342 @@ pub fn Ops(comptime DiskTier: type) type {
             };
             e.last_used = bump(self);
             e.meta_dirty = false;
-            self.total_bytes -|= freed +| tail;
+            self.total_bytes = (self.total_bytes -| (freed +| tail)) +| qsa_added;
             if (self.entries.items.len == 1) e.bytes = self.total_bytes;
             var tpath_buf: [std.fs.max_path_bytes]u8 = undefined;
             if (std.fmt.bufPrint(&tpath_buf, "{s}tokens.bin", .{dir_abs})) |tpath| {
                 self.fs.writeAt(tpath, true, 0, std.mem.sliceAsBytes(e.tokens), e.tokens.len * 4) catch {};
             } else |_| {}
             writeMeta(self, e.*) catch {};
+        }
+
+        fn safetensorsDtypeBytes(dtype: []const u8) ?usize {
+            if (std.mem.eql(u8, dtype, "F32") or std.mem.eql(u8, dtype, "I32") or std.mem.eql(u8, dtype, "U32")) return 4;
+            if (std.mem.eql(u8, dtype, "F16") or std.mem.eql(u8, dtype, "BF16") or std.mem.eql(u8, dtype, "I16") or std.mem.eql(u8, dtype, "U16")) return 2;
+            if (std.mem.eql(u8, dtype, "I8") or std.mem.eql(u8, dtype, "U8") or std.mem.eql(u8, dtype, "BOOL")) return 1;
+            if (std.mem.eql(u8, dtype, "F64") or std.mem.eql(u8, dtype, "I64") or std.mem.eql(u8, dtype, "U64")) return 8;
+            return null;
+        }
+
+        fn isSafeQsaTensorKey(key: []const u8) bool {
+            if (key.len == 0) return false;
+            for (key) |c| {
+                if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '_') return false;
+            }
+            return true;
+        }
+
+        const QsaFileMeta = struct {
+            ratio: u32 = 4,
+            rows: ?u32 = null,
+        };
+
+        /// Pure-Zig safetensors slicer for `qsa.safetensors` during `cutEntryTo`:
+        /// - `.pooled` tensors are sliced from `pooled_raw` (either `qsa.safetensors` or the kept
+        ///   cut segment `q{keep_segs}.safetensors`) to `tail_rows / ratio` blocks.
+        /// - `.aux` tensors live unsegmented in `aux_raw` (`qsa.safetensors`) as a trailing ring
+        ///   holding logical rows `[old_rows - old_dim1, old_rows)`. They are sliced to
+        ///   `[0 .. total_rows - old_ring_start)` when `total_rows > old_ring_start`, or omitted
+        ///   when `total_rows <= old_ring_start` (retaining `.pooled` without serving stale tail rows).
+        /// Rewrites `__metadata__` with `qsa_rows = total_rows`. Returns null on any mismatch so the
+        /// caller falls back to full QSA invalidation.
+        fn buildTrimmedQsaSafetensors(
+            allocator: std.mem.Allocator,
+            pooled_raw: []const u8,
+            aux_raw: []const u8,
+            old_rows_opt: ?u32,
+            total_rows: u32,
+            tail_rows: u32,
+            keep_segs: usize,
+            ratio: u32,
+        ) ?[]u8 {
+            if (pooled_raw.len < 8 or aux_raw.len < 8 or total_rows == 0 or tail_rows == 0 or ratio == 0) return null;
+            const pooled_hdr_len = std.mem.readInt(u64, pooled_raw[0..8], .little);
+            if (pooled_hdr_len == 0 or pooled_hdr_len > 16 * 1024 * 1024) return null;
+            const pooled_data_base = std.math.add(usize, 8, std.math.cast(usize, pooled_hdr_len) orelse return null) catch return null;
+            if (pooled_data_base > pooled_raw.len) return null;
+
+            var parsed_pooled = std.json.parseFromSlice(std.json.Value, allocator, pooled_raw[8..pooled_data_base], .{}) catch return null;
+            defer parsed_pooled.deinit();
+            if (parsed_pooled.value != .object) return null;
+
+            const same_src = pooled_raw.ptr == aux_raw.ptr and pooled_raw.len == aux_raw.len;
+            var parsed_aux: ?std.json.Parsed(std.json.Value) = null;
+            defer if (parsed_aux) |*pa| pa.deinit();
+            var aux_data_base: usize = pooled_data_base;
+            if (!same_src) {
+                const aux_hdr_len = std.mem.readInt(u64, aux_raw[0..8], .little);
+                if (aux_hdr_len == 0 or aux_hdr_len > 16 * 1024 * 1024) return null;
+                aux_data_base = std.math.add(usize, 8, std.math.cast(usize, aux_hdr_len) orelse return null) catch return null;
+                if (aux_data_base > aux_raw.len) return null;
+                parsed_aux = std.json.parseFromSlice(std.json.Value, allocator, aux_raw[8..aux_data_base], .{}) catch return null;
+                if (parsed_aux.?.value != .object) return null;
+            }
+
+            const Slice = struct {
+                key: []const u8,
+                dtype: []const u8,
+                new_dim1: u64,
+                tail_shape: []const std.json.Value,
+                bytes: []const u8,
+            };
+            var slices = std.ArrayList(Slice).empty;
+            defer slices.deinit(allocator);
+            var total_data: usize = 0;
+
+            const Slicer = struct {
+                fn appendFrom(
+                    alloc: std.mem.Allocator,
+                    out_slices: *std.ArrayList(Slice),
+                    out_total: *usize,
+                    raw: []const u8,
+                    data_base: usize,
+                    root_obj: std.json.ObjectMap,
+                    want_kind: enum { pooled, aux },
+                    old_rows_in: ?u32,
+                    tot_rows: u32,
+                    t_rows: u32,
+                    k_segs: usize,
+                    rat: u32,
+                ) bool {
+                    var it = root_obj.iterator();
+                    while (it.next()) |kv| {
+                        const key = kv.key_ptr.*;
+                        if (std.mem.eql(u8, key, "__metadata__")) continue;
+                        if (!isSafeQsaTensorKey(key)) return false;
+                        const is_pooled = std.mem.endsWith(u8, key, ".pooled");
+                        const is_aux = std.mem.endsWith(u8, key, ".aux");
+                        if (!is_pooled and !is_aux) return false;
+                        if (want_kind == .pooled and !is_pooled) continue;
+                        if (want_kind == .aux and !is_aux) continue;
+
+                        if (kv.value_ptr.* != .object) return false;
+                        const obj = kv.value_ptr.*.object;
+
+                        const dtype_v = obj.get("dtype") orelse return false;
+                        if (dtype_v != .string) return false;
+                        const elem_bytes = safetensorsDtypeBytes(dtype_v.string) orelse return false;
+
+                        const shape_v = obj.get("shape") orelse return false;
+                        if (shape_v != .array or shape_v.array.items.len < 2) return false;
+                        const shape_items = shape_v.array.items;
+                        if (shape_items[0] != .integer or shape_items[0].integer != 1) return false;
+                        if (shape_items[1] != .integer or shape_items[1].integer <= 0) return false;
+                        const old_dim1: u64 = @intCast(shape_items[1].integer);
+
+                        const new_dim1: u64 = switch (want_kind) {
+                            .pooled => blk: {
+                                const nb = @as(u64, t_rows) / @as(u64, rat);
+                                if (nb == 0) {
+                                    if (k_segs > 0) continue;
+                                    return false;
+                                }
+                                if (nb > old_dim1) return false;
+                                break :blk nb;
+                            },
+                            .aux => blk: {
+                                const old_rows = old_rows_in orelse return false;
+                                if (old_rows < tot_rows or old_dim1 > old_rows) return false;
+                                const old_ring_start: u64 = @as(u64, old_rows) - old_dim1;
+                                if (@as(u64, tot_rows) <= old_ring_start) continue;
+                                const keep = @as(u64, tot_rows) - old_ring_start;
+                                if (keep == 0 or keep > old_dim1) return false;
+                                break :blk keep;
+                            },
+                        };
+
+                        var inner: u64 = elem_bytes;
+                        for (shape_items[2..]) |dim_v| {
+                            if (dim_v != .integer or dim_v.integer <= 0) return false;
+                            inner = std.math.mul(u64, inner, @intCast(dim_v.integer)) catch return false;
+                        }
+                        const new_len_u64 = std.math.mul(u64, new_dim1, inner) catch return false;
+                        const new_len = std.math.cast(usize, new_len_u64) orelse return false;
+
+                        const offs_v = obj.get("data_offsets") orelse return false;
+                        if (offs_v != .array or offs_v.array.items.len != 2) return false;
+                        if (offs_v.array.items[0] != .integer or offs_v.array.items[1] != .integer) return false;
+                        if (offs_v.array.items[0].integer < 0 or offs_v.array.items[1].integer < offs_v.array.items[0].integer) return false;
+                        const off0 = std.math.cast(usize, offs_v.array.items[0].integer) orelse return false;
+                        const off1 = std.math.cast(usize, offs_v.array.items[1].integer) orelse return false;
+                        if (off1 - off0 < new_len) return false;
+                        const src_start = std.math.add(usize, data_base, off0) catch return false;
+                        const src_end = std.math.add(usize, src_start, new_len) catch return false;
+                        if (src_end > raw.len) return false;
+
+                        out_total.* = std.math.add(usize, out_total.*, new_len) catch return false;
+                        out_slices.append(alloc, .{
+                            .key = key,
+                            .dtype = dtype_v.string,
+                            .new_dim1 = new_dim1,
+                            .tail_shape = shape_items[2..],
+                            .bytes = raw[src_start..src_end],
+                        }) catch return false;
+                    }
+                    return true;
+                }
+            };
+
+            if (!Slicer.appendFrom(allocator, &slices, &total_data, pooled_raw, pooled_data_base, parsed_pooled.value.object, .pooled, old_rows_opt, total_rows, tail_rows, keep_segs, ratio)) {
+                return null;
+            }
+            const aux_obj = if (parsed_aux) |pa| pa.value.object else parsed_pooled.value.object;
+            if (!Slicer.appendFrom(allocator, &slices, &total_data, aux_raw, aux_data_base, aux_obj, .aux, old_rows_opt, total_rows, tail_rows, keep_segs, ratio)) {
+                return null;
+            }
+            if (slices.items.len == 0) return null;
+
+            std.mem.sort(Slice, slices.items, {}, struct {
+                fn lt(_: void, a: Slice, b: Slice) bool {
+                    return std.mem.lessThan(u8, a.key, b.key);
+                }
+            }.lt);
+
+            var hdr = std.ArrayList(u8).empty;
+            defer hdr.deinit(allocator);
+            hdr.print(allocator, "{{\"__metadata__\":{{\"qsa_ratio\":\"{d}\",\"qsa_rows\":\"{d}\"}}", .{ ratio, total_rows }) catch return null;
+            var cur_off: usize = 0;
+            for (slices.items) |sl| {
+                hdr.print(allocator, ",\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[1,{d}", .{ sl.key, sl.dtype, sl.new_dim1 }) catch return null;
+                for (sl.tail_shape) |dim_v| {
+                    hdr.print(allocator, ",{d}", .{dim_v.integer}) catch return null;
+                }
+                hdr.print(allocator, "],\"data_offsets\":[{d},{d}]}}", .{ cur_off, cur_off + sl.bytes.len }) catch return null;
+                cur_off += sl.bytes.len;
+            }
+            hdr.append(allocator, '}') catch return null;
+            while (hdr.items.len % 8 != 0) hdr.append(allocator, ' ') catch return null;
+
+            const out_len = std.math.add(usize, 8 + hdr.items.len, total_data) catch return null;
+            const out = allocator.alloc(u8, out_len) catch return null;
+            std.mem.writeInt(u64, out[0..8], hdr.items.len, .little);
+            @memcpy(out[8 .. 8 + hdr.items.len], hdr.items);
+            var dst: usize = 8 + hdr.items.len;
+            for (slices.items) |sl| {
+                @memcpy(out[dst .. dst + sl.bytes.len], sl.bytes);
+                dst += sl.bytes.len;
+            }
+            return out;
+        }
+
+        fn parseQsaMetaFromSafetensors(allocator: std.mem.Allocator, raw: []const u8) QsaFileMeta {
+            var out: QsaFileMeta = .{};
+            if (raw.len < 8) return out;
+            const hdr_len = std.mem.readInt(u64, raw[0..8], .little);
+            if (hdr_len == 0 or hdr_len > 16 * 1024 * 1024) return out;
+            const data_base = std.math.add(usize, 8, std.math.cast(usize, hdr_len) orelse return out) catch return out;
+            if (data_base > raw.len) return out;
+            var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw[8..data_base], .{}) catch return out;
+            defer parsed.deinit();
+            if (parsed.value != .object) return out;
+            const meta = parsed.value.object.get("__metadata__") orelse return out;
+            if (meta != .object) return out;
+            if (meta.object.get("qsa_ratio")) |rv| {
+                if (rv == .string) {
+                    if (std.fmt.parseInt(u32, rv.string, 10)) |ratio| {
+                        if (ratio >= 1 and ratio <= 64) out.ratio = ratio;
+                    } else |_| {}
+                }
+            }
+            if (meta.object.get("qsa_rows")) |rowv| {
+                if (rowv == .string) {
+                    if (std.fmt.parseInt(u32, rowv.string, 10)) |rows| {
+                        if (rows > 0) out.rows = rows;
+                    } else |_| {}
+                }
+            }
+            return out;
+        }
+
+        /// Trims `qsa.safetensors` (and any `q<j>.safetensors` segments) to `p` rows when
+        /// `cutEntryTo` shortens an entry below `e.qsa_history_rows`, or invalidates (unlinks)
+        /// them if trimming is not possible so stale rows past `p` never survive on disk.
+        fn trimOrInvalidateQsaOnCut(
+            self: *DiskTier,
+            e: *IndexEntry,
+            dir_abs: []const u8,
+            p: u32,
+            freed: *u64,
+            added: *u64,
+        ) void {
+            if (e.qsa_history_bytes == 0 and e.qsa_history_rows == 0 and e.qsa_segs.len == 0) return;
+            const segs_exceed = e.qsa_segs.len > 0 and (self.seg_span == 0 or p == 0 or @as(u64, e.qsa_segs.len) * self.seg_span >= p);
+            if (e.qsa_history_rows <= p and !segs_exceed) return;
+
+            var name_buf: [32]u8 = undefined;
+            var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const qpath = std.fmt.bufPrint(&path_buf, "{s}qsa.safetensors", .{dir_abs}) catch null;
+
+            // Attempt lossless in-place trim so the cut entry stays restorable at <= p with zero stale tail rows.
+            trim_blk: {
+                if (p == 0 or qpath == null) break :trim_blk;
+                if (e.qsa_segs.len > 0 and self.seg_span == 0) break :trim_blk;
+                const qraw = self.fs.readSafetensorsAlloc(self.allocator, qpath.?, 64 * 1024 * 1024) orelse break :trim_blk;
+                defer self.allocator.free(qraw);
+                const meta = parseQsaMetaFromSafetensors(self.allocator, qraw);
+                const keep_segs: usize = if (e.qsa_segs.len > 0)
+                    @min((@as(usize, p) - 1) / self.seg_span, e.qsa_segs.len)
+                else
+                    0;
+                const tail_rows: u32 = p - @as(u32, @intCast(keep_segs)) * self.seg_span;
+                var seg_raw: ?[]u8 = null;
+                defer if (seg_raw) |sr| self.allocator.free(sr);
+                const pooled_raw: []const u8 = if (keep_segs == e.qsa_segs.len) qraw else blk: {
+                    var sp_buf: [std.fs.max_path_bytes]u8 = undefined;
+                    const sp = std.fmt.bufPrint(&sp_buf, "{s}q{d:0>5}.safetensors", .{ dir_abs, keep_segs }) catch break :trim_blk;
+                    seg_raw = self.fs.readSafetensorsAlloc(self.allocator, sp, 64 * 1024 * 1024) orelse break :trim_blk;
+                    break :blk seg_raw.?;
+                };
+                const trimmed = buildTrimmedQsaSafetensors(self.allocator, pooled_raw, qraw, meta.rows, p, tail_rows, keep_segs, meta.ratio) orelse break :trim_blk;
+                defer self.allocator.free(trimmed);
+                const kept_segs: []SideSeg = if (keep_segs > 0)
+                    (self.allocator.dupe(SideSeg, e.qsa_segs[0..keep_segs]) catch break :trim_blk)
+                else
+                    &.{};
+
+                // Unlink old qsa.safetensors first so a hard-linked sibling's inode is never mutated.
+                freed.* += deleteCountFreed(self, dir_abs, "qsa.safetensors");
+                const new_bytes = self.fs.saveSafetensorsBytesNow(qpath.?, trimmed, .qsa) catch {
+                    if (keep_segs > 0) self.allocator.free(kept_segs);
+                    // Old qsa.safetensors was already unlinked; fall through to full invalidation.
+                    if (!e.inherited_qsa) e.bytes -|= e.qsa_history_bytes;
+                    e.qsa_history_bytes = 0;
+                    e.qsa_history_rows = 0;
+                    e.inherited_qsa = false;
+                    break :trim_blk;
+                };
+                for (keep_segs..e.qsa_segs.len) |j| {
+                    const name = std.fmt.bufPrint(&name_buf, "q{d:0>5}.safetensors", .{j}) catch continue;
+                    freed.* += deleteCountFreed(self, dir_abs, name);
+                    if (j >= e.qsa_segs_inherited) e.bytes -|= e.qsa_segs[j].bytes;
+                }
+                if (!e.inherited_qsa) e.bytes -|= e.qsa_history_bytes;
+                e.bytes +|= new_bytes;
+                added.* +|= new_bytes;
+                self.allocator.free(e.qsa_segs);
+                e.qsa_segs = kept_segs;
+                e.qsa_segs_inherited = @min(e.qsa_segs_inherited, @as(u32, @intCast(keep_segs)));
+                e.qsa_history_bytes = new_bytes;
+                e.qsa_history_rows = p;
+                e.inherited_qsa = false;
+                return;
+            }
+
+            // Fallback: invalidate QSA files wholesale so zero stale rows past `p` survive.
+            freed.* += deleteCountFreed(self, dir_abs, "qsa.safetensors");
+            for (0..e.qsa_segs.len) |j| {
+                const name = std.fmt.bufPrint(&name_buf, "q{d:0>5}.safetensors", .{j}) catch continue;
+                freed.* += deleteCountFreed(self, dir_abs, name);
+            }
+            if (!e.inherited_qsa) e.bytes -|= e.qsa_history_bytes;
+            const qsa_inh = @min(e.qsa_segs_inherited, e.qsa_segs.len);
+            for (e.qsa_segs[qsa_inh..]) |sg| e.bytes -|= sg.bytes;
+            self.allocator.free(e.qsa_segs);
+            e.qsa_segs = &.{};
+            e.qsa_segs_inherited = 0;
+            e.qsa_history_bytes = 0;
+            e.qsa_history_rows = 0;
+            e.inherited_qsa = false;
         }
 
         /// Bytes deleting `<dir_abs><name>` returns to the volume: its size when it is the last link, else 0.
@@ -1335,7 +1668,7 @@ pub fn Ops(comptime DiskTier: type) type {
                 }
                 inherited_qsa = qh.inherited;
                 qsa_history_bytes = rec_bytes;
-                qsa_history_rows = rec_rows;
+                qsa_history_rows = @min(rec_rows, @as(u32, @intCast(kv_len)));
                 if (!inherited_qsa) total += rec_bytes;
             }
 

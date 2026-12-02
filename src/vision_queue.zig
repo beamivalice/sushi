@@ -332,6 +332,22 @@ pub const VisionEncodeRequest = struct {
 /// Most image decodes that run at once, and so most decoded images the host holds for one request.
 pub const decode_workers = 8;
 
+/// Soft ceiling on decoded patch bytes held simultaneously inside one `ImageDecodeWindow`.
+/// Small images fill all `decode_workers` slots; max-grid images narrow the window so a single
+/// request (or several concurrent requests before admission) cannot pin hundreds of MiB per window.
+pub const decode_window_max_bytes: u64 = 128 * 1024 * 1024;
+
+fn estimatedDecodedPatchBytes(src: VisionImagePixels, config: ?*const model_mod.ModelConfig) u64 {
+    if (!src.undecoded) return 0;
+    if (src.grid_h > 0 and src.grid_w > 0) {
+        const patch: u64 = if (config) |c| @max(c.qv_patch, 1) else 16;
+        const tps: u64 = if (config) |c| @max(c.qv_temporal_patch, 1) else 2;
+        const patch_bytes: u64 = 3 * tps * patch * patch * 4;
+        return @as(u64, src.grid_h) * src.grid_w * patch_bytes;
+    }
+    return @as(u64, src.width) * src.height * 12;
+}
+
 /// An `undecoded` image's file to its pixels; null cannot decode.
 pub const ImageDecodeFn = *const fn (std.mem.Allocator, []const u8, *const model_mod.ModelConfig) ?chat_mod.ImageData;
 
@@ -377,7 +393,15 @@ pub const ImageDecodeWindow = struct {
         const started = nowNs();
         self.deinit();
         self.first = from;
-        self.len = @min(decode_workers, self.images.len - from);
+        const max_len = @min(decode_workers, self.images.len - from);
+        var window_len: usize = 0;
+        var window_bytes: u64 = 0;
+        while (window_len < max_len) : (window_len += 1) {
+            const need = estimatedDecodedPatchBytes(self.images[from + window_len], self.config);
+            if (window_len > 0 and window_bytes +| need > decode_window_max_bytes) break;
+            window_bytes +|= need;
+        }
+        self.len = window_len;
         var pool = Pool{ .window = self };
         var threads: [decode_workers - 1]std.Thread = undefined;
         var n_threads: usize = 0;
@@ -1537,4 +1561,39 @@ test "EncodeRun.step checks cancellation before opening headroom gate and frees 
     try testing.expectEqual(@as(usize, 1), media_freed);
     try testing.expectEqual(@as(usize, 0), run.window.len);
     try testing.expect(run.window.slots[0] == null);
+}
+
+test "H-01: ImageDecodeWindow bounds concurrent decoded patch buffers for large grids" {
+    const Probe = struct {
+        var live = std.atomic.Value(isize).init(0);
+        var peak = std.atomic.Value(isize).init(0);
+        fn decode(allocator: std.mem.Allocator, file: []const u8, _: *const ModelConfig) ?chat_mod.ImageData {
+            const pixels = allocator.alloc(u8, 1) catch return null;
+            pixels[0] = file[0];
+            const now = live.fetchAdd(1, .monotonic) + 1;
+            _ = peak.fetchMax(now, .monotonic);
+            return .{ .pixels = pixels, .width = 1536, .height = 1536, .grid_h = 96, .grid_w = 96 };
+        }
+    };
+    Probe.live.store(0, .monotonic);
+    Probe.peak.store(0, .monotonic);
+    const cfg = ModelConfig{ .qv_patch = 16, .qv_temporal_patch = 2 };
+    const stub = [_]u8{1};
+    var images: [decode_workers]VisionImagePixels = undefined;
+    for (&images) |*im| im.* = .{ .pixels = &stub, .width = 1536, .height = 1536, .grid_h = 96, .grid_w = 96, .undecoded = true };
+    var w = ImageDecodeWindow{
+        .allocator = testing.allocator,
+        .config = &cfg,
+        .decode = Probe.decode,
+        .images = &images,
+    };
+    defer w.deinit();
+    for (0..images.len) |i| {
+        const px = w.view(i) orelse return error.TestUnexpectedNull;
+        try testing.expectEqual(@as(u32, 96), px.grid_h);
+        w.release(i);
+        _ = Probe.live.fetchSub(1, .monotonic);
+    }
+    // Each 96x96 Qwen patch grid holds ~56.6 MiB f32 patches: window must NOT hold all 8 (~453 MiB) at once.
+    try testing.expect(Probe.peak.load(.monotonic) <= 2);
 }

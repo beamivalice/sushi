@@ -359,7 +359,7 @@ pub fn groupRows(drafts: usize, cap: usize, slots: usize) usize {
 }
 
 pub fn joinedRowsMax() c_int {
-    return @intCast(@import("../arch/sched.zig").hwJoinedRowsMax());
+    return @min(@as(c_int, @intCast(@import("../arch/sched.zig").hwJoinedRowsMax())), hy4_gemv.max_rows);
 }
 
 /// Whether a block (a verify block, or one span of a chunk) of `rows` rows takes the one-row shapes row by row, so

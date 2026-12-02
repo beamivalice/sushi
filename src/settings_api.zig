@@ -2810,18 +2810,19 @@ test "settings api: unloaded stubFit uses static hardware concurrency cap instea
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const hw_cap: u32 = @intCast(@import("arch/sched.zig").hwJoinedRowsMax());
+    const sched = @import("arch/sched.zig");
+    const want_slot_cap: u32 = @intCast(@min(sched.hwJoinedRowsMax(), 16));
 
     for ([_][]const u8{ "hy_v4_flash", "step5_vl", "deepseek_v41", "qwen4_exp" }) |arch_name| {
         if (arch_config.ofConfigType(arch_name) == null) continue;
         const row: ModelRow = .{ .id = arch_name, .path = root, .state = "unloaded", .bytes = 0, .fit = .{ .arch = arch_name, .streams_experts = false, .has_vision = false } };
         const fit = stubFit(io, a, &row);
         try testing.expect(!fit.exclusive_decode);
-        try testing.expectEqual(hw_cap, fit.max_concurrent_cap);
+        try testing.expectEqual(want_slot_cap, fit.max_concurrent_cap);
         const lim = model_settings.limit("max_concurrent", fit);
-        try testing.expectEqual(hw_cap, lim.max);
+        try testing.expectEqual(want_slot_cap, lim.max);
         try testing.expect(refusalMessage(arena, fit, null, &.{.{ .key = "max_concurrent", .value = .{ .integer = 4 } }}) == null);
-        try testing.expect(refusalMessage(arena, fit, null, &.{.{ .key = "max_concurrent", .value = .{ .integer = @intCast(hw_cap + 1) } }}) != null);
+        try testing.expect(refusalMessage(arena, fit, null, &.{.{ .key = "max_concurrent", .value = .{ .integer = @intCast(want_slot_cap + 1) } }}) != null);
     }
     if (arch_config.ofConfigType("glm5_next") != null) {
         const row: ModelRow = .{ .id = "glm5", .path = root, .state = "unloaded", .bytes = 0, .fit = .{ .arch = "glm5_next", .streams_experts = false, .has_vision = false } };

@@ -717,10 +717,26 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
         .layer_cooldown = opts.layer_cooldown,
         .version = version,
     }, if (capture) |*c| c.calibrator() else null, .{ .write = progress }) catch |err| {
-        printOut("sushi convert: {s} ({s})\n", .{ @errorName(err), @tagName(arch) });
+        printConvertError(err, @tagName(arch));
         return err;
     };
     printOut("converted {d} layers ({d} reused){s} into {s}\n", .{ summary.layers_written + summary.layers_reused, summary.layers_reused, if (summary.mtp_written) " and the MTP head" else "", opts.out });
+}
+
+pub fn errorDetail(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.ResumeNothingToResume => "--resume requires an existing interrupted conversion in --out; drop --resume to start fresh",
+        error.ResumePackComplete => "--out already holds a completed pack (config.json); choose a new --out directory",
+        else => null,
+    };
+}
+
+fn printConvertError(err: anyerror, context: []const u8) void {
+    if (errorDetail(err)) |detail| {
+        printOut("sushi convert: {s} ({s}): {s}\n", .{ @errorName(err), context, detail });
+    } else {
+        printOut("sushi convert: {s} ({s})\n", .{ @errorName(err), context });
+    }
 }
 
 /// `--trunk stq`: the trunk of the `--trunk-from` pack rounded onto the trellis, its experts kept.
@@ -778,7 +794,7 @@ fn driverFlagRefusal(flag: []const u8) []const u8 {
 fn convertStqTrunk(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs: []const u8, arch: source.Arch, trunk_abs: ?[]const u8) !void {
     const fail = struct {
         fn with(err: anyerror, why: []const u8) anyerror {
-            printOut("sushi convert: {s} ({s})\n", .{ @errorName(err), why });
+            printConvertError(err, why);
             return err;
         }
     }.with;
@@ -867,7 +883,7 @@ fn convertHy4(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs
         .version = version,
         .resuming = opts.resuming,
     }, .{ .write = progress }) catch |err| {
-        printOut("sushi convert: {s} (hy_v4_flash)\n", .{@errorName(err)});
+        printConvertError(err, "hy_v4_flash");
         return err;
     };
     const secs = @as(f64, @floatFromInt(started.untilNow(io, .awake).nanoseconds)) / 1e9;
@@ -923,7 +939,7 @@ fn convertStep5(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_a
         .version = version,
         .resuming = opts.resuming,
     }, .{ .write = progress }) catch |err| {
-        printOut("sushi convert: {s} (step5_vl)\n", .{@errorName(err)});
+        printConvertError(err, "step5_vl");
         return err;
     };
     const secs = @as(f64, @floatFromInt(started.untilNow(io, .awake).nanoseconds)) / 1e9;
@@ -983,7 +999,7 @@ fn convertDsv41(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_a
         .drafter_rate = rates.drafter,
         .drafter_experts_rate = rates.drafter_experts,
     }, .{ .write = progress }) catch |err| {
-        printOut("sushi convert: {s} (deepseek_v41)\n", .{@errorName(err)});
+        printConvertError(err, "deepseek_v41");
         return err;
     };
     printOut("converted {d} layers ({d} reused) and {d} DSpark stages into {s}; identity Hessians: gate/up {d}, down {d}, trunk {d}\n", .{ summary.layers_written, summary.layers_reused, summary.stages_written, opts.out, summary.gate_up_identity, summary.down_identity, summary.trunk_identity });
@@ -1370,4 +1386,14 @@ test "convert cli: --capture is refused on a source whose writer does not read i
     o.calib = "c.txt";
     for ([_]source.Arch{ .glm5_next, .mimo_v2, .step5_vl }) |arch|
         try t.expect(std.mem.startsWith(u8, archRefusal(o, arch) orelse return error.TestUnexpectedResult, "FlagUnsupported"));
+}
+
+test "convert cli: ResumeNothingToResume and ResumePackComplete carry actionable hints" {
+    const t = std.testing;
+    const nothing = errorDetail(error.ResumeNothingToResume) orelse return error.TestUnexpectedResult;
+    try t.expect(std.mem.indexOf(u8, nothing, "--resume") != null);
+    try t.expect(std.mem.indexOf(u8, nothing, "--out") != null);
+    const done = errorDetail(error.ResumePackComplete) orelse return error.TestUnexpectedResult;
+    try t.expect(std.mem.indexOf(u8, done, "config.json") != null);
+    try t.expect(errorDetail(error.OutOfMemory) == null);
 }

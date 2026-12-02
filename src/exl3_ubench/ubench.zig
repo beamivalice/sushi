@@ -3124,12 +3124,12 @@ fn runRow32I8Bench(run: *report.Run) anyerror!void {
                 defer if (x1) |a| {
                     _ = mlx.mlx_array_free(a);
                 };
-                if (rows > project_rows.NAX_ROWS_MAX) {
-                    try mlx.check(mlx.mlx_slice(&x0, x, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ project_rows.NAX_ROWS_MAX, sh.in }, 2, &[_]c_int{ 1, 1 }, 2, s));
+                if (rows > project_rows.ROWS_NAX_BF16_MAX) {
+                    try mlx.check(mlx.mlx_slice(&x0, x, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ project_rows.ROWS_NAX_BF16_MAX, sh.in }, 2, &[_]c_int{ 1, 1 }, 2, s));
                     x0_owned = true;
                     try mlx.check(mlx.mlx_array_eval(x0));
                     var h1 = mlx.mlx_array_new();
-                    try mlx.check(mlx.mlx_slice(&h1, x, &[_]c_int{ project_rows.NAX_ROWS_MAX, 0 }, 2, &[_]c_int{ rows, sh.in }, 2, &[_]c_int{ 1, 1 }, 2, s));
+                    try mlx.check(mlx.mlx_slice(&h1, x, &[_]c_int{ project_rows.ROWS_NAX_BF16_MAX, 0 }, 2, &[_]c_int{ rows, sh.in }, 2, &[_]c_int{ 1, 1 }, 2, s));
                     x1 = h1;
                     try mlx.check(mlx.mlx_array_eval(h1));
                 } else {

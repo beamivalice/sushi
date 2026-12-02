@@ -31,7 +31,7 @@ const evalAll = sc_mod.evalAll;
 const State = store_mod.State;
 const Verify = store_mod.Verify;
 const SPAN = w_mod.SPAN;
-const NARROW_ROWS = w_mod.NARROW_ROWS;
+const JOINED_NARROW_ROWS = w_mod.JOINED_NARROW_ROWS;
 const Shared = w_mod.Shared;
 const Unresolved = w_mod.Unresolved;
 const Undo = w_mod.Undo;
@@ -52,7 +52,7 @@ pub const Seg = struct { request: *Request, ids: []const u32 };
 pub fn extendRows(m: *Model, segs: []const Seg) !A {
     const n = segs.len;
     const cap = m.servedJoinedRows();
-    if (n == 0 or n > cap) return error.Dsv41RowsWidth;
+    if (n == 0 or n > store_mod.max_joined_slots or n > cap) return error.Dsv41RowsWidth;
     var total_rows: usize = 0;
     for (segs, 0..) |sg, i| {
         if (sg.ids.len == 0 or sg.ids.len > cfg_mod.ring_slack) return error.Dsv41RowsWidth;
@@ -143,7 +143,7 @@ fn captureJoinedTargets(sc: *Scope, m: *const Model, ps: []Pass, segs: []const A
     };
     if (!any) return;
     const mean_all = try sc.astype(try sc.mean(try sc.astype(x, .float32), 1, false), m.act);
-    if (m.activePassFixed()) |pf| if (dim(mean_all, 0) <= NARROW_ROWS and pf.targets[ti] != null) {
+    if (m.activePassFixed()) |pf| if (dim(mean_all, 0) <= JOINED_NARROW_ROWS and pf.targets[ti] != null) {
         // Free prior per-pass views first so `pf.targets[ti]` keeps refcount 1 during `storeFixed` (including arm1 rollback),
         // keeping all returned slices external instead of exporting `mean_all` out of `arm0`/`retry_f`.
         for (ps) |*p| if (p.targets[ti].ctx != null) {
@@ -218,19 +218,19 @@ fn prefetchJoinedEngram(m: *Model, ps: []const Pass, rows: *JoinedRows, total_ro
     if (plan_api.session.mode == .dry) return;
     const hs = &(m.hash orelse return);
     if (m.engrams.len == 0 or !m.decode_engram_ahead or ps.len <= 1 or split_every_layer or
-        m.tap != null or m.profile != null or total_rows == 0 or total_rows > NARROW_ROWS) return;
+        m.tap != null or m.profile != null or total_rows == 0 or total_rows > JOINED_NARROW_ROWS) return;
     for (m.engrams) |*e| if (e.wkv.stq == null) return;
     const cols = hs.cols();
     const n_layers = hs.n_layers;
     if (n_layers != m.engrams.len or cols > engram.MAX_COLS) return;
-    var all_ids_buf: [NARROW_ROWS * cfg_mod.max_engram * engram.MAX_COLS]u32 = undefined;
+    var all_ids_buf: [JOINED_NARROW_ROWS * cfg_mod.max_engram * engram.MAX_COLS]u32 = undefined;
     const all_ids = all_ids_buf[0 .. total_rows * n_layers * cols];
     var off: usize = 0;
     for (ps) |p| {
         @memcpy(all_ids[off..][0..p.rows.len], p.rows);
         off += p.rows.len;
     }
-    var mine_buf: [NARROW_ROWS * engram.MAX_COLS]u32 = undefined;
+    var mine_buf: [JOINED_NARROW_ROWS * engram.MAX_COLS]u32 = undefined;
     var all_cached = true;
     for (m.engrams, 0..) |*e, ei| {
         const cache = e.table.cache orelse {
@@ -293,7 +293,7 @@ fn joinedEngram(sc: *Scope, m: *Model, ps: []const Pass, rows: *JoinedRows, li: 
             if (mlx.engine.isStream(m.s)) try mlx.engine.submit();
             break :blk try e.table.gatherAs(sc.a, ids, m.act, m.s);
         };
-        if (m.activePassFixed()) |pf| if (total_tokens <= NARROW_ROWS and pf.engram_rows[ei] != null) {
+        if (m.activePassFixed()) |pf| if (total_tokens <= JOINED_NARROW_ROWS and pf.engram_rows[ei] != null) {
             defer _ = mlx.mlx_array_free(raw_eng);
             rows.engram_rows[ei] = try store_mod.storeFixed(&pf.engram_rows[ei], raw_eng, pf.engram_cap, m.s);
         } else {
@@ -347,7 +347,7 @@ fn passLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Joine
     var prior = rows.unresolved;
     rows.unresolved = null;
     defer if (prior) |*u| u.deinit();
-    var undos: [16]Undo = undefined;
+    var undos: [store_mod.max_joined_slots]Undo = undefined;
     var n_undo: usize = 0;
     defer for (undos[0..n_undo]) |*u| u.deinit();
     if (prior != null) {
@@ -369,7 +369,7 @@ fn passLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Joine
     for (undos[0..n_undo]) |*un| try un.restore();
     for (ps) |*p| p.sh.clearUnpackedAll();
     rows.deinitArrays();
-    if (if (total_rows <= NARROW_ROWS) m.activePassFixed() else null) |pf| {
+    if (if (total_rows <= JOINED_NARROW_ROWS) m.activePassFixed() else null) |pf| {
         const ex_take = exact;
         exact = none;
         try w_mod.adoptFixedStream(pf, &rows.x_turn, &rows.cpre_turn, &rows.x, &rows.pre, ex_take, w_mod.handle(u.pre), dsv41_model.stateStream(m));
@@ -430,7 +430,7 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
         try captureJoinedTargets(&sc, m, ps, segs, li, x, &ev);
     }
     const out = try dsv41_model.block(&sc, m, ps[0].st, li, x, pre, 0, joined, SPAN, null, segs);
-    if (if (dim(out.x, 0) <= NARROW_ROWS) m.activePassFixed() else null) |pf| {
+    if (if (dim(out.x, 0) <= JOINED_NARROW_ROWS) m.activePassFixed() else null) |pf| {
         try w_mod.adoptFixedStream(pf, &rows.x_turn, &rows.cpre_turn, &rows.x, &rows.pre, out.x, out.pre, sc.s);
         rows.unresolved = joined.spec;
         joined.spec = null;
@@ -724,7 +724,7 @@ pub fn draftBatch(
     const ds = &(m.dspark orelse return error.Dsv41NoDspark);
     const cap = m.servedJoinedRows();
     var total_b: usize = 0;
-    var rows_usize: [16]usize = undefined;
+    var rows_usize: [store_mod.max_joined_slots]usize = undefined;
     if (n_reqs > rows_usize.len) return error.Dsv41RowsWidth;
     for (reqs, widths, 0..) |req, b, i| {
         if (b == 0 or b > c.dspark.block) return error.Dsv41RowsWidth;
@@ -732,7 +732,7 @@ pub fn draftBatch(
         rows_usize[i] = b;
         total_b += b;
     }
-    if (total_b == 0 or total_b > cap or total_b > 16) return error.Dsv41RowsWidth;
+    if (total_b == 0 or total_b > cap or total_b > JOINED_NARROW_ROWS) return error.Dsv41RowsWidth;
 
     const gpa = m.gpa;
     const saved_profile = m.profile;
@@ -753,8 +753,8 @@ pub fn draftBatch(
     var sc = m.scope();
     defer sc.deinit();
 
-    var in_ids: [16]i32 = undefined;
-    var pos_host: [16]i32 = undefined;
+    var in_ids: [JOINED_NARROW_ROWS]i32 = undefined;
+    var pos_host: [JOINED_NARROW_ROWS]i32 = undefined;
     var off: usize = 0;
     for (reqs, t1s, widths) |req, t1, b| {
         const p0 = req.state.?.n;
@@ -771,8 +771,8 @@ pub fn draftBatch(
     var dummy = try Shared.init(gpa, 1);
     defer dummy.deinit(gpa);
 
-    var stage_keys: [16]A = undefined;
-    var stage_p0s: [16]usize = undefined;
+    var stage_keys: [store_mod.max_joined_slots]A = undefined;
+    var stage_p0s: [store_mod.max_joined_slots]usize = undefined;
     for (reqs, 0..) |req, i| stage_p0s[i] = req.state.?.n;
     for (0..c.n_mtp) |si| {
         for (reqs, 0..) |req, i| {
@@ -805,14 +805,14 @@ pub fn draftBatch(
         break :blk try sc.transpose(mh_all, &.{ 1, 0 });
     } else ds.markov_head;
 
-    var picks_all: [16]A = undefined;
-    var rows_all: [16]A = undefined;
-    var confs_all: [16]A = undefined;
+    var picks_all: [JOINED_NARROW_ROWS]A = undefined;
+    var rows_all: [JOINED_NARROW_ROWS]A = undefined;
+    var confs_all: [JOINED_NARROW_ROWS]A = undefined;
     var r0: usize = 0;
     const can_batch_markov = !use_packed and fused and n_reqs >= 2 and n_reqs <= 8 and dim(mhead, 1) >= 1 and dim(mhead, 1) <= 256;
     if (can_batch_markov) {
-        var req_r0: [16]usize = undefined;
-        var cur_ids: [16]A = undefined;
+        var req_r0: [store_mod.max_joined_slots]usize = undefined;
+        var cur_ids: [store_mod.max_joined_slots]A = undefined;
         var max_b: usize = 0;
         for (t1s, widths, 0..) |t1, b, i| {
             req_r0[i] = r0;
@@ -1025,7 +1025,7 @@ pub fn abortVerifyReq(m: *Model, req: *Request) void {
 /// Cuts back every request's open verify snapshot to `accepteds[i] + 1` rows in O(1), and joins all kept main-row
 /// commits into ONE `ds.main_proj` + stage `wkv` pass (reading the ~40 MB `ds.main_proj` once instead of N times).
 pub fn finishVerifyJoined(m: *Model, reqs: []const *Request, accepteds: []const usize) !void {
-    if (reqs.len != accepteds.len or reqs.len > 16) return error.Dsv41RowsWidth;
+    if (reqs.len != accepteds.len or reqs.len > store_mod.max_joined_slots) return error.Dsv41RowsWidth;
     for (reqs, accepteds) |req, accepted| {
         const st = &(req.state orelse return error.Dsv41NoLiveState);
         if (st.verify) |v| {
@@ -1040,10 +1040,10 @@ pub fn finishVerifyJoined(m: *Model, reqs: []const *Request, accepteds: []const 
     defer sc.deinit();
     const c = &m.cfg;
 
-    var kept_mh: [16]A = undefined;
-    var kept_st: [16]*State = undefined;
-    var kept_n0: [16]usize = undefined;
-    var kept_len: [16]usize = undefined;
+    var kept_mh: [store_mod.max_joined_slots]A = undefined;
+    var kept_st: [store_mod.max_joined_slots]*State = undefined;
+    var kept_n0: [store_mod.max_joined_slots]usize = undefined;
+    var kept_len: [store_mod.max_joined_slots]usize = undefined;
     var n_commit: usize = 0;
     var total_kept: usize = 0;
 

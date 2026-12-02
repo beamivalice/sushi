@@ -106,9 +106,15 @@ pub fn sampleJoinedRows(
     return @import("../arch/cooler.zig").sampleJoinedRows(xfm, &p.sample, batch_cap, gens, rows, params, out);
 }
 
-/// A resident Hy4-Flash Cooler load joins requests up to `hwJoinedRowsMax`; a streamed Cooler load joins up to
-/// `min(hwJoinedRowsMax, slots / top_k)` rows when the expert cache holds at least `2 * top_k` slots per layer
-/// (fitting one tick in a single route group without intra-tick eviction), else stays exclusive (1 row).
+/// Hy4-Flash caps joined decode at `hy4_gemv.max_rows` (16) until Hy4-Flash Stage 2 widens its GEMV, plans, and bill.
+pub const row_cap_override: sched.RowCapOverride = .{
+    .rows = @intCast(@import("hy4_gemv.zig").max_rows),
+    .why = "Hy4-Flash GEMV and joined verify cap at 16 rows",
+};
+
+/// A resident Hy4-Flash Cooler load joins requests up to `min(hwJoinedRowsMax, hy4_gemv.max_rows)`; a streamed Cooler
+/// load joins up to `min(hwJoinedRowsMax, hy4_gemv.max_rows, slots / top_k)` rows when the expert cache holds at least
+/// `2 * top_k` slots per layer (fitting one tick in a single route group without intra-tick eviction), else stays exclusive (1 row).
 pub fn coolerRows(config: *const model.ModelConfig) sched.CoolerRows {
     const c = config.hy4flash;
     const exclusive_why = "its routed experts stream from SSD with fewer than 2 * top_k cached slots per layer, or its decode runs off Sushi Cooler";
@@ -118,6 +124,7 @@ pub fn coolerRows(config: *const model.ModelConfig) sched.CoolerRows {
         .top_k = if (c) |h| h.top_k else 0,
         .cache_slots = config.expert_cache_slots,
         .on_engine = @import("../cooler_side.zig").onEngine(config),
+        .override = row_cap_override,
         .resident_note = "each row its own request's exact step; a next turn restores from the SSD tier",
         .streamed_note = "streamed expert cache holds >= 2 * top_k slots/layer; joined rows amortize dense trunk and coalesce SSD fills",
         .streamed_why = exclusive_why,
@@ -267,7 +274,7 @@ fn joinedCap(xfm: *const Trunk, m: *const hy4_model.Model) usize {
     if (m.plans) |p| return p.joined;
     const cfg_cap = coolerRows(&xfm.config).rows;
     if (cfg_cap > 1) return cfg_cap;
-    return sched.hwJoinedRowsMax();
+    return @min(sched.hwJoinedRowsMax(), row_cap_override.rows);
 }
 
 fn slotMaxDrafts(gen: *const Generator, block_drafts: u32, cap: usize, n: usize) usize {
@@ -1099,6 +1106,7 @@ test "hy4 rows: without matrix units the joined rows stay 8, the SIMD arm's widt
     }
     const scope = @import("sushi_exl3").device.forceMatrix(true);
     defer scope.end();
+    try std.testing.expectEqual(@as(usize, 32), sched.hwJoinedRowsMax());
     try std.testing.expectEqual(@as(usize, 16), @import("hy4_plan.zig").joinedRows(&config));
     try std.testing.expectEqual(@as(?usize, 16), rowCap(&config));
 }

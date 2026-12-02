@@ -28,7 +28,17 @@ pub const nil_slot: Slot = @splat(none);
 /// Point slots a state owns: a live record's points (`dsv41_prefix.live_point_cap`) and a prefill's
 /// (`dsv41_prefix.checkpoint_cap`), at one row and on a seat alike.
 pub const point_slots: usize = 12;
-pub const narrow_cap: usize = cfg_mod.verify_rows;
+/// Maximum concurrent requests joined in one forward (`PassFixed` slot count, decoupled from total joined rows).
+pub const max_joined_slots: usize = 16;
+
+/// Maximum rows of one narrow/joined forward pass (`x`, `cpre`, `targets`, `engram_rows`).
+pub const narrow_cap: usize = @max(cfg_mod.verify_rows, @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX)));
+
+/// Maximum rows of one speculative-routed pass (`specOn` / `specOnRows` disable route-spec past `DECODE_ROWS_MAX`).
+pub const spec_cap: usize = @max(cfg_mod.verify_rows, exl3.kernels.DECODE_ROWS_MAX);
+
+/// Maximum rows of a single request's attention segment (`<= ring_slack` joined, `<= verify_rows` solo).
+pub const slot_row_cap: usize = @max(cfg_mod.verify_rows, cfg_mod.ring_slack);
 
 /// Rows appended one chunk at a time, in a buffer made at the rows its request ends at, or for a store no request has
 /// bound, grown by `rows_grow_div`'s fraction.
@@ -1022,11 +1032,11 @@ pub const PassFixed = struct {
     targets: [cfg_mod.max_targets]?A = @splat(null),
     engram_rows: [cfg_mod.max_engram]?A = @splat(null),
     unres: [2]UnresFixed = .{ .{}, .{} },
-    topk: [narrow_cap]?A = @splat(null),
-    uids: [narrow_cap]?A = @splat(null),
-    urows: [narrow_cap]?A = @splat(null),
-    cand_i32: [narrow_cap]?A = @splat(null),
-    cand_bool: [narrow_cap]?A = @splat(null),
+    topk: [max_joined_slots]?A = @splat(null),
+    uids: [max_joined_slots]?A = @splat(null),
+    urows: [max_joined_slots]?A = @splat(null),
+    cand_i32: [max_joined_slots]?A = @splat(null),
+    cand_bool: [max_joined_slots]?A = @splat(null),
     x_cap: c_int = 0,
     cpre_cap: c_int = 0,
     target_cap: c_int = 0,
@@ -1043,7 +1053,7 @@ pub const PassFixed = struct {
     unres_kept_shared_cap: c_int = 0,
     unres_kept_shared_f32_cap: c_int = 0,
     topk_cap: c_int = 0,
-    urows_cap: [narrow_cap]c_int = @splat(0),
+    urows_cap: [max_joined_slots]c_int = @splat(0),
     cand_i32_cap: c_int = 0,
     cand_bool_cap: c_int = 0,
 
@@ -1067,17 +1077,17 @@ pub const PassFixed = struct {
             try fixed_ring.ensureSlice(self.engram_rows[0..c.engram.n], self.engram_cap, act, s);
         }
         if (has_spec) {
-            self.unres_h_cap = ci(narrow_cap * c.dim);
-            self.unres_idx_cap = ci(narrow_cap * c.top_k);
-            self.unres_wts_cap = ci(narrow_cap * c.top_k);
-            self.unres_x1_cap = ci(narrow_cap * c.hc_mult * c.dim);
-            self.unres_post_cap = ci(narrow_cap * c.hc_mult);
-            self.unres_comb_cap = ci(narrow_cap * c.hc_mult * c.hc_mult);
-            self.unres_pre_cap = ci(narrow_cap * c.hc_mult);
-            self.unres_pred_cap = ci(narrow_cap * c.experts);
-            self.unres_kept_down_cap = ci(narrow_cap * c.top_k * c.dim);
-            self.unres_kept_shared_cap = ci(narrow_cap * c.dim);
-            const nax_rows = @min(narrow_cap, @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX)));
+            self.unres_h_cap = ci(spec_cap * c.dim);
+            self.unres_idx_cap = ci(spec_cap * c.top_k);
+            self.unres_wts_cap = ci(spec_cap * c.top_k);
+            self.unres_x1_cap = ci(spec_cap * c.hc_mult * c.dim);
+            self.unres_post_cap = ci(spec_cap * c.hc_mult);
+            self.unres_comb_cap = ci(spec_cap * c.hc_mult * c.hc_mult);
+            self.unres_pre_cap = ci(spec_cap * c.hc_mult);
+            self.unres_pred_cap = ci(spec_cap * c.experts);
+            self.unres_kept_down_cap = ci(spec_cap * c.top_k * c.dim);
+            self.unres_kept_shared_cap = ci(spec_cap * c.dim);
+            const nax_rows = @min(spec_cap, @as(usize, @intCast(exl3.project_rows.ROWS_NAX_BF16_MAX)));
             const shared_nsplit: usize = @intCast(exl3.rate_groups.sharedDownNsplit(ci(c.moe_inter)));
             self.unres_kept_shared_f32_cap = ci(nax_rows * shared_nsplit * c.dim);
             for (&self.unres) |*u| {
@@ -1099,11 +1109,11 @@ pub const PassFixed = struct {
             }
         }
 
-        const n_slots: usize = if (serves_rows) narrow_cap else 1;
+        const n_slots: usize = if (serves_rows) max_joined_slots else 1;
         if (c.index_topk > 0) {
-            self.topk_cap = ci(narrow_cap * c.index_topk);
+            self.topk_cap = ci(slot_row_cap * c.index_topk);
             for (0..n_slots) |slot| {
-                const row_mul: usize = if (slot == 0) narrow_cap else 1;
+                const row_mul: usize = if (slot == 0) slot_row_cap else 1;
                 const ur_cap = ci(row_mul * c.index_topk * c.head_dim);
                 self.urows_cap[slot] = ur_cap;
                 try fixed_ring.ensureCap(&self.topk[slot], self.topk_cap, .int32, s);
@@ -1112,11 +1122,11 @@ pub const PassFixed = struct {
             }
         }
         if (c.cand_source >= 0 and c.cand_blocks > 0 and c.cand_block_size > 0) {
-            self.cand_i32_cap = ci(narrow_cap * c.cand_blocks);
+            self.cand_i32_cap = ci(slot_row_cap * c.cand_blocks);
             const cs: usize = @intCast(c.cand_source);
             const r_cs = @max(@as(usize, c.ratios[cs]), 1);
             const max_cand_blocks = @max((reach / r_cs + c.cand_block_size - 1) / c.cand_block_size, 1);
-            self.cand_bool_cap = ci(narrow_cap * max_cand_blocks);
+            self.cand_bool_cap = ci(slot_row_cap * max_cand_blocks);
             try fixed_ring.ensureSlice(self.cand_i32[0..n_slots], self.cand_i32_cap, .int32, s);
             try fixed_ring.ensureSlice(self.cand_bool[0..n_slots], self.cand_bool_cap, .bool_, s);
         }
@@ -1322,4 +1332,17 @@ test "dsv41 store: ensureFixedOwners sizes spec_undo.win to window without DSpar
     try testing.expect(st.layers[1].pend_gate_buf == null);
     try testing.expect(st.points.?.slots[0].layers[0][1] != null);
     try testing.expect(st.points.?.slots[0].layers[1][1] == null);
+}
+
+test "dsv41 store: PassFixed decouples 16 joined slots from 32-row narrow buffers" {
+    try testing.expectEqual(@as(usize, 16), max_joined_slots);
+    try testing.expectEqual(@as(usize, 32), narrow_cap);
+    try testing.expectEqual(@as(usize, 17), spec_cap);
+    try testing.expectEqual(@as(usize, 17), slot_row_cap);
+    const pf: PassFixed = .{};
+    try testing.expectEqual(@as(usize, 16), pf.topk.len);
+    try testing.expectEqual(@as(usize, 16), pf.uids.len);
+    try testing.expectEqual(@as(usize, 16), pf.urows.len);
+    try testing.expectEqual(@as(usize, 16), pf.cand_i32.len);
+    try testing.expectEqual(@as(usize, 16), pf.cand_bool.len);
 }

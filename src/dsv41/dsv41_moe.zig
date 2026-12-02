@@ -41,6 +41,7 @@ const Trace = w_mod.Trace;
 const Profile = w_mod.Profile;
 const TapSink = w_mod.TapSink;
 const NARROW_ROWS = w_mod.NARROW_ROWS;
+const JOINED_NARROW_ROWS = w_mod.JOINED_NARROW_ROWS;
 
 /// Layers whose queued or resident routed chain wrote the new stream itself (`foldsExpand`); a test counts a pass's.
 pub var expands_folded: u64 = 0;
@@ -619,7 +620,9 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
             try p.mark(.routed, &.{out});
             if (hk.host_ns) |f| p.hostShare(f(hk.ctx) - host0);
         }
-        if (!early) try if (pipeOn(ctx, dim(h, 0))) w_mod.submit(out) else mlx.check(mlx.mlx_array_eval(out));
+        if (!early and !(mlx.engine.isStream(ctx.s) and residentLayer(ctx, li) and !ctx.sync_layers and dim(h, 0) <= JOINED_NARROW_ROWS)) {
+            try if (pipeOn(ctx, dim(h, 0))) w_mod.submit(out) else mlx.check(mlx.mlx_array_eval(out));
+        }
         return out;
     }
     if (ctx.fusedOn(sc) and dim(h, 0) > 1 and c.dim % 8 == 0) return moeWide(sc, ctx, li, h, r, try w_mod.sharedExpert(sc, ctx.sharedLayer(li, null), h));

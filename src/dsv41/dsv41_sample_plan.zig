@@ -1,6 +1,7 @@
 //! DeepSeek-V4.1's samples on the static arena (D97 Everywhere), backed by `sample_arena`.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const exl3 = @import("sushi_exl3");
 const plan = @import("../tensor/plan/plan_api.zig");
 const sample_arena = plan.sample_arena;
 const sampler = @import("../sampler.zig");
@@ -50,7 +51,9 @@ pub fn forced(m: *Model, id: u32) !?Arr {
 }
 
 pub fn mixes(gpa: std.mem.Allocator, st: *const State) ![]Mix {
-    return sample_arena.mixes(gpa, st);
+    var solo = st.*;
+    solo.rows_max = @min(st.rows_max, @as(u8, @intCast(cfg_mod.ring_slack)));
+    return sample_arena.mixes(gpa, &solo);
 }
 
 pub fn makeInputs(m: *Model, st: *const State, gpa: std.mem.Allocator, probe: Probe) !Inputs {
@@ -76,19 +79,24 @@ pub fn makeTokens(m: *Model, st: *State) !void {
     try sample_arena.makeTokens(st, dsv41_model.stateStream(m));
 }
 
+const max_group_verdict_rows: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
+
 fn sampleRowsMax(m: *const Model, joined: usize) u8 {
     if (m.dspark == null) return 0;
     const single: usize = @min(@as(usize, m.cfg.dspark.block) + 1, cfg_mod.ring_slack);
-    const group: usize = if (joined > 1 and m.logits_rows >= 2) @min(joined, cfg_mod.ring_slack) else 0;
+    const group: usize = if (joined > 1 and m.logits_rows >= 2) @min(joined, max_group_verdict_rows) else 0;
     return @intCast(@max(single, group));
 }
 
 fn recordGroupedVerdicts(m: *Model, p: *Plans, masks: Masks) !void {
     if (m.dspark == null or p.joined < 4 or m.cfg.dspark.block == 0) return;
-    const cap = @min(p.joined, cfg_mod.ring_slack);
-    const v_max = @min(@as(usize, m.cfg.dspark.block) + 1, @min(cap, @as(usize, @intCast(@max(m.logits_rows, 0)))));
+    const cap = @min(p.joined, max_group_verdict_rows);
+    const v_max = @min(
+        @min(@as(usize, m.cfg.dspark.block) + 1, cfg_mod.ring_slack),
+        @min(cap, @as(usize, @intCast(@max(m.logits_rows, 0)))),
+    );
     try sample_arena.recordGroupedVerdicts(
-        cfg_mod.ring_slack,
+        max_group_verdict_rows,
         token_cfg,
         dsv41_dspark,
         m.logits_fixed[0].?,

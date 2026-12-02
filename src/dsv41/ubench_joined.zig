@@ -494,9 +494,10 @@ fn withLoadedModel(run: *report.Run, comptime body: fn (*report.Run, *Trunk, *ds
 }
 
 fn runDecodeBody(run: *report.Run, xfm: *Trunk, m: *dsv.Model, opts: RunOpts) !void {
+    const slot_cap = @min(m.maxJoinedRows(), @import("dsv41_store.zig").max_joined_slots);
     for (run.axis("rows")) |v| {
         const rows = try std.fmt.parseUnsigned(usize, v, 10);
-        if (rows == 0 or rows > m.maxJoinedRows()) return error.Dsv41RowsWidth;
+        if (rows == 0 or rows > slot_cap) return error.Dsv41RowsWidth;
         const label = try std.fmt.allocPrint(run.a, "{d} requests, {d} keys", .{ rows, opts.kv });
         try runRung(run, xfm, m, opts, rows, 1, true, label);
     }
@@ -506,7 +507,8 @@ fn parseShape(v: []const u8) !struct { n: usize, w: usize } {
     const x = std.mem.indexOfScalar(u8, v, 'x') orelse return error.BadOpt;
     const n = try std.fmt.parseUnsigned(usize, v[0..x], 10);
     const w = try std.fmt.parseUnsigned(usize, v[x + 1 ..], 10);
-    if (n == 0 or w == 0 or n * w > 16) return error.Dsv41RowsWidth;
+    const max_total: usize = @intCast(@import("sushi_exl3").project_rows.NAX_ROWS_MAX);
+    if (n == 0 or w == 0 or n > @import("dsv41_store.zig").max_joined_slots or n * w > max_total) return error.Dsv41RowsWidth;
     return .{ .n = n, .w = w };
 }
 

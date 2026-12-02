@@ -495,9 +495,11 @@ unexplained drop means tests were not built, and blocks the push.
 **The local gate.** Every check a local run can prove runs locally, once, on the exact commit a release cuts:
 `tests/gate.sh [--test-budget-gib N] [<ref>]` (default `origin/main`; fetch first) refuses while the GPU lock is held,
 makes a clean worktree of the commit (no untracked file can mask a missing one) and runs, under `taskpolicy -a`,
-`zig build lint`, `zig build ubench` and `zig build test -Doptimize=ReleaseFast --summary all` with the tiny-fixture
+one unified front-end `zig build install lint ubench test-build test-plan -Doptimize=ReleaseFast` (compiling the shipped
+`sushi` and `sushibar` binaries and `sushi.metallib` alongside `lint`, `ubench`, and the test binaries so broken shipped
+binaries fail locally before dispatching `release.yml`) and `zig build test -Doptimize=ReleaseFast --summary all` with the tiny-fixture
 envs of `tests/lib/fixture_envs.sh`, `-Dtest-log`, `--maxrss` of the test budget and, when the envs name the Qwen cut,
-`-Dfixture-cut=true`, with `tests/hermetic_guards.sh` running beside the test step. The budget is 192 GiB on a box of
+`-Dfixture-cut=true`, with `tests/hermetic_guards.sh` running beside both steps. The budget is 192 GiB on a box of
 256 GiB or more (M5 Ultra), 144 GiB on 192 GiB or more, 72 GiB on 96 GiB or more (M5 Max), 20 GiB and `-j8` on 32 GiB
 or more (M1 Max); a smaller box refuses until `--test-budget-gib` names one. Each test's log line shows as it lands; at the end
 `tests/lib/test_log.py` prints the per-step table (tests, pass, skip, fail, wall), the 10 slowest tests and, last,
@@ -510,7 +512,7 @@ folder's contents; a step whose key is the prior gate's and whose run there ende
 and its prior lines go into the log, and the record names the reuse (`reused.from`, `reused.steps`). Build version
 metadata lives in its own `version_options` module (imported only by `src/version.zig` and wired only into `sushi`,
 `test-host`, and `test-server`), so bumping `.version` in `build.zig.zon` keeps all other test binaries cache-warm and
-reusable under `--continue`. Lint, ubench and the
+reusable under `--continue`. Shipped binaries (`install`), lint, ubench and the
 guards always run; in doubt, a step reruns. With per-domain roots, an edit to one domain's tests recompiles and reruns
 only that domain. The
 worktree is `~/.sushi/runs/gate/worktree` for every gate, since a binary holds its sources' paths: one a running gate
